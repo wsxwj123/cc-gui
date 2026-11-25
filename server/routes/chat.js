@@ -581,6 +581,27 @@ export function decideIdleSlotReuse({ slotCompatKey, reuseKey, wantKeepAlive, li
   return 'defer';
 }
 
+// r214:复用块在 decideIdleSlotReuse 之后再过这一道(纯函数,export 仅为可单测)。兼容键相同、会话常驻开关也和这个进程上一回合一样
+// = 这条消息没有任何要延后生效的改动 → 按照常复用('reuse',应答不带延后生效的提示)。两种情形:①会话常驻关、为手上的新鲜活后台
+// 任务留着的进程(上面判定得 'defer');②会话常驻关、后台任务刚都结束、还在关输入前的收尾宽限里(判定得 'close',inCloseGrace
+// 为真,见 inBgTaskCloseGrace)—— 与常驻开时一致,沿用这个进程,不关旧开新、不进冷启前等待段。常驻开关这次改了(例如常驻开时
+// 起的进程收到常驻关的消息):"关常驻"要等后台任务结束才生效,'defer' 照旧带延后提示。其余原样返回。
+export function reuseModeWithoutDeferral(reuseMode, { slotCompatKey, reuseKey, slotKeepAlive, wantKeepAlive, inCloseGrace }) {
+  if (slotCompatKey !== reuseKey || slotKeepAlive !== wantKeepAlive) return reuseMode;
+  if (reuseMode === 'defer' || (reuseMode === 'close' && inCloseGrace)) return 'reuse';
+  return reuseMode;
+}
+
+// r214:会话常驻关、只为后台任务留着的空闲进程,手上的后台任务都结束以后先留这么久再关输入(见 handleChatPost 里的 armBgTaskCloseGrace):
+// 命令行通常紧接着自己起一轮通知回合,宽限覆盖"任务结束 → 通知回合第一条内容到达"这一段。
+export const BG_TASK_CLOSE_GRACE_MS = 30 * 1000;
+
+// r214:槽是否在上面那段收尾宽限里。宽限定时器挂在 idleTimer 上,同一个句柄另记进 bgGraceTimer;复用、复活、收尾转空闲、进程结束
+// 都会清掉或换掉 idleTimer,宽限随之结束,不会残留。export 仅为可单测。
+export function inBgTaskCloseGrace(slot) {
+  return !!slot?.idleTimer && slot.idleTimer === slot.bgGraceTimer;
+}
+
 // level 信号不新鲜时的降级判据(审查 R1)= 修前那支"本回合条目无限期豁免"。
 // 上面的年龄上限之所以敢做,前提是 level 信号会持续确认真活任务并刷新 createdAt。但该信号
 // 是【成员变化才发】的边沿信号,不是心跳,前提在两种情况下不成立:
@@ -2639,7 +2660,10 @@ async function handleChatPost(req, res) {
     for (const [alivePid, s] of activeProcesses) {
       if (s.reservedBy) continue; // r151g 项3:已被别的请求选中、正在派发 —— 占位期间既不算空闲,也不许再选
       if (!s.idle || s.closing || s.pumpEnded || s.exitCode !== null || s.sessionId !== sessionId) continue;
-      const reuseMode = decideIdleSlotReuse({ slotCompatKey: s.compatKey, reuseKey, wantKeepAlive, liveTasks: s.liveTasks });
+      // r214:键与常驻开关都没变的 'defer'(常驻关、为后台任务留着)和收尾宽限里的 'close' 按照常复用,见 reuseModeWithoutDeferral。
+      const reuseMode = reuseModeWithoutDeferral(
+        decideIdleSlotReuse({ slotCompatKey: s.compatKey, reuseKey, wantKeepAlive, liveTasks: s.liveTasks }),
+        { slotCompatKey: s.compatKey, reuseKey, slotKeepAlive: s.keepAlive, wantKeepAlive, inCloseGrace: inBgTaskCloseGrace(s) });
       if (reuseMode === 'close') {
         s.closing = true;
         try { s.input.close(); } catch {}
@@ -2790,8 +2814,9 @@ async function handleChatPost(req, res) {
           s.guiMode = chosenMode;
           s.permissionMode = chosenMode;
           // r214:会话常驻开关按这条消息走(它是页面本地设置、每条消息带上来;不进兼容键)。这一回合收尾时 finalize 据它决定去留:
-          // 常驻开 → 按空闲回收时长留着;常驻关 → 只在手上还有新鲜活后台任务时留着,都结束就关。不同步的话,常驻开时起的进程被
+          // 常驻开 → 按空闲回收时长留着;常驻关 → 只在手上还有新鲜活后台任务时留着,都结束、收尾宽限过后就关。不同步的话,常驻开时起的进程被
           // 常驻关的消息沿用('defer')后,后台任务结束了仍会按空闲回收时长(可能是几小时或"从不")留着。
+          // 选进程时的判定(reuseModeWithoutDeferral)读的是这里同步之前的值,即上一回合的常驻开关。
           s.keepAlive = wantKeepAlive;
           // r151a:服务端门控降级 —— 复用的进程不会再发 init,降级信号在本回合开头直接补发。
           if (autoGate.downgraded) deliverModeMismatch(s, autoGate.downgraded);
@@ -3023,6 +3048,7 @@ async function handleChatPost(req, res) {
     turnSubagentSeen: false, // 本回合是否起过子代理(关流去抖判据,回合级重置)
     revived: false,          // 本回合是否经复活守卫从 idle 翻回活跃(看门狗判据,回合级重置)
     idleTimer: null,
+    bgGraceTimer: null,      // r214:常驻关的空闲进程处在关输入前的收尾宽限里时,与 idleTimer 是同一个句柄(见 inBgTaskCloseGrace)
     // 停止兜底定时器(/stop 的 abort 兜底 setTimeout 句柄)+ 回合世代计数。回合级:复用一个
     // idle slot 时 turnEpoch 自增,上一回合武装的 stopTimer 回调进门先比对 capturedEpoch,
     // 不等即 no-op —— 即便 clear 没赶上也绝不误伤已被复用成新回合的 slot(H2 根治)。
@@ -3244,10 +3270,9 @@ async function handleChatPost(req, res) {
   // r151c:slot.suggestWaitSince = 本回合结果已出、收尾窗只为等输入预测时的结果时刻(result 分支置上);续跑或收尾报完回合结束即清
   const cancelClose = () => { if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; } };
   // r214:会话常驻关、收尾时手上还有新鲜活后台任务而转空闲的进程(见 finalize)。手上不再有新鲜活后台任务(判据同 hasFreshLiveTask)
-  // 就关输入、让进程自然结束,不等用户设置的空闲回收时长(那是常驻开的规矩)。两处触发:消息泵里每条后台任务簿记消息之后查一次
-  // (任务结束 / 对账清掉条目);收尾转空闲时武装的定时器,在手上最晚过新鲜窗的那条过窗时再查(终态通知丢了、一直没有事件的情形)。
-  // 命令行自己起的通知回合照常从空闲经复活守卫接上,它的 finalize 走关输入那一支。已在关闭中(停止、关旧开新、删除)的不碰:
-  // 关闭方自己掌握关输入的时机(停止要先经输入发 stopTask / interrupt)。返回是否关了。
+  // 就关输入、让进程自然结束,不等用户设置的空闲回收时长(那是常驻开的规矩)。两处触发:后台任务都结束后挂上的收尾宽限到点
+  // (armBgTaskCloseGrace);收尾转空闲时武装的定时器,在手上最晚过新鲜窗的那条过窗时再查(终态通知丢了、一直没有事件的情形)。
+  // 已在关闭中(停止、关旧开新、删除)的不碰:关闭方自己掌握关输入的时机(停止要先经输入发 stopTask / interrupt)。返回是否关了。
   const closeIdleWithoutBgTasks = () => {
     if (!slot.idle || slot.keepAlive || slot.closing || slot.pumpEnded) return false;
     if (hasFreshLiveTask(slot.liveTasks, Date.now())) return false;
@@ -3263,6 +3288,23 @@ async function handleChatPost(req, res) {
       // 条目被进度事件续过新鲜度 → 还没过窗,按新的到期时刻再等;复用、复活、收尾都会先清掉这个定时器
       if (!closeIdleWithoutBgTasks() && slot.idle && !slot.keepAlive && !slot.closing && !slot.pumpEnded) armBgTaskExpiryCheck();
     }, Math.max(1000, msUntilNoFreshLiveTask(slot.liveTasks, Date.now())));
+  };
+  // r214:消息泵在每条后台任务簿记消息之后调。常驻关、只为后台任务留着的空闲进程手上不再有新鲜活后台任务时,不立即关输入,先留
+  // BG_TASK_CLOSE_GRACE_MS 的宽限:命令行通常紧接着自己起一轮通知回合,这一轮里弹的确认卡要经输入回写;这段时间里用户也可能正好
+  // 发来新消息。宽限内通知回合开始 → 复活守卫清掉这个定时器,那一轮收尾时 finalize 走关输入那一支;来了新消息 → 复用块沿用这个
+  // 进程(inBgTaskCloseGrace,与常驻开时一致)并清掉定时器。宽限到点仍空闲、没有新鲜活后台任务才关;到点又有了新鲜活后台任务,
+  // 改等它们过新鲜窗。已挂着宽限的不重新计时(一次任务结束会接连来好几条簿记消息)。常驻开、不空闲、已在关闭中的一律不碰。
+  const armBgTaskCloseGrace = () => {
+    if (!slot.idle || slot.keepAlive || slot.closing || slot.pumpEnded) return;
+    if (hasFreshLiveTask(slot.liveTasks, Date.now()) || inBgTaskCloseGrace(slot)) return;
+    if (slot.idleTimer) clearTimeout(slot.idleTimer);
+    const graceTimer = setTimeout(() => {
+      slot.idleTimer = null;
+      slot.bgGraceTimer = null;
+      if (!closeIdleWithoutBgTasks() && slot.idle && !slot.keepAlive && !slot.closing && !slot.pumpEnded) armBgTaskExpiryCheck();
+    }, BG_TASK_CLOSE_GRACE_MS);
+    slot.idleTimer = graceTimer;
+    slot.bgGraceTimer = graceTimer;
   };
   const finalize = (opts) => {
     cancelClose();
@@ -3286,7 +3328,8 @@ async function handleChatPost(req, res) {
     // 正在 closing(stop、删除、配置变化)。
     // r214:常驻关、但命令行里还有新鲜的活后台任务(模型用后台方式起的命令、后台子代理等)时同样转空闲:关了输入命令行也不会
     // 退出(后台任务吊着它),进程既不空闲也不结束,/api/agents/active 一直报 streaming,页面把会话当成回复进行中(停止键常亮、
-    // 新消息进排队)。转空闲后新消息经复用块的 decideIdleSlotReuse('defer')发给这个进程;后台任务都结束就关(closeIdleWithoutBgTasks)。
+    // 新消息进排队)。转空闲后新消息经复用块沿用这个进程(键与常驻开关都没变时按照常复用,见 reuseModeWithoutDeferral);后台任务
+    // 都结束、收尾宽限过后关(armBgTaskCloseGrace)。
     const holdForBgTasks = !slot.keepAlive && hasFreshLiveTask(slot.liveTasks, Date.now());
     if ((slot.keepAlive || holdForBgTasks) && slot.sessionId && !slot.closing && !slot.pumpEnded) {
       slot.idle = true;
@@ -3515,8 +3558,8 @@ async function handleChatPost(req, res) {
         try { applyBackgroundSignals(slot, m); } catch (e) { console.warn('[bg] 转到后台簿记异常:', e?.message || e); }
         deliverLine(slot, line);
         // r214:后台任务簿记消息(task_* / background_tasks_changed)之后查一次:常驻关、只为后台任务留着的空闲进程,手上不再有
-        // 新鲜活后台任务就关输入(见 closeIdleWithoutBgTasks;常驻开、不空闲、已在关闭中的一律不碰)。
-        if (m.type === 'system' && (m.task_id || m.subtype === 'background_tasks_changed')) closeIdleWithoutBgTasks();
+        // 新鲜活后台任务就挂上关输入前的收尾宽限(见 armBgTaskCloseGrace;常驻开、不空闲、已在关闭中的一律不碰)。
+        if (m.type === 'system' && (m.task_id || m.subtype === 'background_tasks_changed')) armBgTaskCloseGrace();
         // r49b②:CLI 在 init 里自报本进程的生效档位。与本 slot 的 GUI 请求档对账,不一致
         // (guard 拒了 auto/plan)就补发一条系统行让界面当场现形——此前这种降级悄无声息,
         // 用户以为在跑自动档、实际是逐步确认。只读 + 发一行,不碰任何时序与 slot 生命周期。
