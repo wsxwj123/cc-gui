@@ -139,12 +139,28 @@ await t('2 裁剪重试有上限:一直被拒就按时间上限返回最后一�
 const { readFileSync } = await import('node:fs');
 const A = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
 const RB = A.slice(A.indexOf('const handleRollback = useCallback'), A.indexOf('useEffect(() => { handleRollbackRef.current = handleRollback; }'));
+// r211:停回合那一段(取身份、中止本地流、记已停进程、清后台标记、挂提示、带身份硬停并等回话)挪进共用的
+// stopTurnForRollback(回退菜单与「Checkpoint 时间线」回到快照共用),回退里按开始那一刻的 startPid 调它。
+const STOP_FN_AT = A.indexOf('const stopTurnForRollback = useCallback');
+const STOP_FN = A.slice(STOP_FN_AT, A.indexOf('const handleRollback = useCallback'));
 await t('3 回滚:先停(等回话)→ 还原文件 → 裁剪(带重试)', async () => {
-  const iStop = RB.indexOf('await stopTurnAndWait({ pid: _rbPid, owner: _rbOwner });');
+  const iStop = RB.indexOf('await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId });');
   const iRestore = RB.indexOf('// 1) git restore only for modes that explicitly include files.');
   const iTrim = RB.indexOf("await runHistoryOpSettled(sel.sessionId, 'trim', body)");
   assert.ok(iStop > 0 && iStop < iRestore && iRestore < iTrim, `${iStop} / ${iRestore} / ${iTrim}`);
   assert.ok(!/runHistoryOp\(sel\.sessionId, 'trim'/.test(RB), '回滚裁剪不许再走不重试的单次调用');
+  // 共用段本身:身份取自 resolveStopOwner;中止本地流、记已停进程、同步清后台标记都在发停止之前;带身份硬停并等回话。
+  assert.ok(STOP_FN_AT > 0 && STOP_FN_AT < A.indexOf('const handleRollback = useCallback'), '共用的停回合段要定义在 handleRollback 之前');
+  const seq = [
+    'const owner = pid ? resolveStopOwner({',
+    'killedRef.current = true;',
+    'if (abortRef.current) { try { abortRef.current.abort(); } catch {} }',
+    'if (pid) stoppedPidsRef.current.add(String(pid));',
+    'backgroundPidRef.current = null;',
+    'await stopTurnAndWait({ pid, owner });',
+  ].map((s) => STOP_FN.indexOf(s));
+  assert.ok(seq.every((i, k) => i > 0 && (k === 0 || i > seq[k - 1])), `共用段顺序 ${seq.join(' / ')}`);
+  assert.ok(!RB.includes('await stopTurnAndWait('), '回退里不再另写一份停回合');
 });
 await t('3 回滚裁剪最终失败:不重发、不截界面,内容放回输入框,提示写明会话记录没有改动', async () => {
   const iFail = RB.indexOf('if (trimFailed) {\n      const where = placeBackForOwner();');
@@ -189,13 +205,47 @@ await t('3 「正在停止」提示:两处显示都用常量 + 时长,回滚成�
   assert.ok(!A.includes("'正在停止当前回合"), '提示文本不许再写成字面量');
   // r188b:两处显示都带发起回退的会话键(回退用 rbKey、重做此工具用 rtKey),不带键的旧写法不许再出现。
   const show = (s) => A.split(`setProviderSwitchNotice({ text: ROLLBACK_STOPPING_NOTICE, ttlMs: ROLLBACK_STOPPING_NOTICE_MS${s} });`).length - 1;
-  assert.equal(show(', ownerKey: rbKey'), 1);
+  // r211:回退那一处挪进共用的 stopTurnForRollback,会话键由调用方传入(回退传 rbKey,时间线传该会话的键)。
+  assert.equal(show(', ownerKey'), 1);
+  assert.ok(STOP_FN.includes('setProviderSwitchNotice({ text: ROLLBACK_STOPPING_NOTICE, ttlMs: ROLLBACK_STOPPING_NOTICE_MS, ownerKey });'), '回退的那一处在共用段里');
+  assert.equal(show(', ownerKey: rbKey'), 0, '回退不再自己挂提示');
   assert.equal(show(', ownerKey: rtKey'), 1);
   assert.equal(show(''), 0, '「正在停止」提示必须带会话键');
   const CLR = 'setProviderSwitchNotice((cur) => (cur?.text === ROLLBACK_STOPPING_NOTICE ? null : cur));';
   assert.equal(A.split(CLR).length - 1, 3);
   const iT = RB.indexOf('    truncateUi();\n');
   assert.ok(iT > 0 && RB.indexOf(CLR, iT) - iT < 200, '截界面之后紧跟着撤');
+});
+
+// r211:「Checkpoint 时间线」回到快照(SessionDetail 的 restoreCheckpoint,桌面 ⋮ 与手机抽屉两个入口共用)走回退同一套保护。
+// 页面用例在 tests/acceptance/r211-checkpoint-restore-stop/;这里钉顺序与出口。
+const CP_AT = A.indexOf('const restoreCheckpoint = useCallback');
+const CP = A.slice(CP_AT, A.indexOf('// r211:手机抽屉里的时间线', CP_AT));
+await t('3 时间线回到快照:确认 → 互斥 → 挂标记 → 先停(共用段)→ 还原文件 → 带重试裁剪;finally 撤提示、清标记', async () => {
+  assert.ok(CP_AT > A.indexOf('useEffect(() => { handleRollbackRef.current = handleRollback; }') && CP.length > 0, '取不到 restoreCheckpoint');
+  const seq = [
+    'if (!(await confirmDialog(askText, { danger: true }))) return false;',
+    'if (rollbackBusyFor(rollbackBusyRef.current, rbKey)) {',
+    'rollbackBusyRef.current = rbBusy;',
+    'if (paneStillOn(rbKey)) await stopTurnForRollback({ pid: runningPidHere(), ownerKey: rbKey, sessionId });',
+    'await fetch(`/api/checkpoints/${sessionId}/restore`',
+    "await runHistoryOpSettled(sessionId, 'trim', { projectHash, fromTimestamp: new Date(ts).toISOString() });",
+    '} finally {',
+  ].map((s) => CP.indexOf(s));
+  assert.ok(seq.every((i, k) => i > 0 && (k === 0 || i > seq[k - 1])), `顺序 ${seq.join(' / ')}`);
+  assert.ok(CP.includes("+ (runningPidHere() ? '\\n· 当前回合还在进行，确认后会先停止它' : '')"), '回合在跑时确认框多一行');
+  assert.match(CP, /const runningPidHere = \(\) => \(paneStillOn\(rbKey\) \? \(activeProcRef\.current \|\| backgroundPidRef\.current\) : null\);/, '取法同回退的 startPid');
+  assert.ok(!/runHistoryOp\(sessionId, 'trim'/.test(A), '时间线裁剪不许再走不重试的单次调用');
+  const guard = CP.slice(CP.indexOf('if (rollbackBusyFor(rollbackBusyRef.current, rbKey)) {'), CP.indexOf('const rbBusy = { key: rbKey };'));
+  assert.ok(guard.includes('setProviderSwitchNotice({ text: ROLLBACK_BUSY_NOTICE, ownerKey: rbKey });') && guard.includes('return false;'));
+  assert.ok(!/await|stopTurnForRollback|rollbackBusyRef\.current =/.test(guard), '被拦下的这一次不等待、不停、不碰标记');
+  const fin = CP.slice(CP.indexOf('} finally {'));
+  assert.ok(fin.includes('setProviderSwitchNotice((cur) => (cur?.text === ROLLBACK_STOPPING_NOTICE && cur.ownerKey === rbKey ? null : cur));'), '撤本会话名下的「正在停止」');
+  assert.ok(fin.includes('if (rollbackBusyRef.current === rbBusy) rollbackBusyRef.current = null;'), '所有出口清标记');
+  // 两个入口:桌面直接传 restoreCheckpoint;手机抽屉经事件交给窗格。时间线组件自己不再还原、不再裁剪。
+  assert.ok(A.includes('onRestore={restoreCheckpoint}') && A.includes('onRestore={requestCheckpointRestoreInPane}'));
+  const CB = A.slice(A.indexOf('function CheckpointButton('), A.indexOf('// ── Theme popover'));
+  assert.ok(CB.length > 0 && !CB.includes('/restore') && !CB.includes('runHistoryOp') && !CB.includes('onRestored'), '时间线组件不再自己还原与裁剪');
 });
 
 // ── 4. r188b 重入守卫(页面用例只有 B6「连点两次仅回退消息」;下面守没有页面用例的路径)──────────
@@ -247,7 +297,8 @@ await t('4 不误拦:编辑后重发的回填、没有回退在进行、别的�
 });
 await t('4 回退函数的守卫排在定向压缩 / 只还原文件的确认框与挂标记之前、放回输入框那一段之后', async () => {
   assert.ok(RB.indexOf('const placeBackForOwner = () => {') < RBG.start);
-  for (const mark of ["if (mode === 'summarize-before' || mode === 'summarize-after') {", "if (mode === 'files') {", "if (mode === 'edit' && (composerText || hasAttach)) {", 'rollbackBusyRef.current = rbBusy;', 'killedRef.current = true;']) {
+  // r211:停回合那一段挪进共用的 stopTurnForRollback,守卫要排在回退调用它之前。
+  for (const mark of ["if (mode === 'summarize-before' || mode === 'summarize-after') {", "if (mode === 'files') {", "if (mode === 'edit' && (composerText || hasAttach)) {", 'rollbackBusyRef.current = rbBusy;', 'await stopTurnForRollback(']) {
     const i = RB.indexOf(mark);
     assert.ok(i > RBG.start, `守卫应在「${mark}」之前`);
   }
