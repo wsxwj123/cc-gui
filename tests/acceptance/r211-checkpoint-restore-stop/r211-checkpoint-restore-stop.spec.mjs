@@ -89,6 +89,10 @@ async function pickSnapshot(page, prompt, openTimeline = ui.openCheckpointTimeli
 
 /** 刷新页面、重新进入会话,返回消息区文字(先等历史回复出现,保证历史已载入)。 */
 async function reloadAndRead(page, ctx) {
+  // 刷新后看的是「会话记录已裁剪」,与布局无关;重新打开会话的 ui.openCtxSession 等的是只在桌面布局渲染的面板坞,
+  // 手机视口下先切回桌面宽度再读(B4 的手机入口与先停、还原、只发一次还原请求等断言都在这之前,期望不变)。
+  const vp = page.viewportSize();
+  if (vp && vp.width < 768) await page.setViewportSize({ width: 1280, height: 800 });
   await ui.openCtxSession(page, ctx);
   await page.waitForTimeout(1_500);
   return ui.messageList(page).innerText();
