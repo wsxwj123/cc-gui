@@ -322,7 +322,20 @@ function EditableSessionTitle({ session }) {
   );
 }
 
-function CheckpointButton({ sessionId, cwd, projectHash, onRestored, openSignal = 0 }) {
+// r211:「回到该 checkpoint」由显示该会话的窗格执行(SessionDetail 的 restoreCheckpoint:确认框要不要提示回合在跑、
+// 先停回合并等停稳、同一会话的回退互斥,都要用窗格的进程与标记)。桌面入口在 SessionDetail 里,直接传 restoreCheckpoint;
+// 手机抽屉菜单 MobileMenu 在 SessionDetail 之外,经这个事件交给窗格(同「会话内检索」的 cgui:open-search)。
+// 窗格接住时把执行结果(Promise<boolean>)写回 detail.result;没有窗格接住就不执行,如实告知。
+const CHECKPOINT_RESTORE_EVENT = 'cgui:checkpoint-restore';
+function requestCheckpointRestoreInPane(req) {
+  const detail = { ...req, result: null };
+  window.dispatchEvent(new CustomEvent(CHECKPOINT_RESTORE_EVENT, { detail }));
+  if (detail.result) return detail.result;
+  confirmDialog('这次操作没有执行：当前窗格显示的不是这个会话。');
+  return false;
+}
+
+function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal = 0 }) {
   const [open, setOpen] = useState(false);
   const [entries, setEntries] = useState([]);
   const [busy, setBusy] = useState(false);
@@ -387,56 +400,10 @@ function CheckpointButton({ sessionId, cwd, projectHash, onRestored, openSignal 
     setBusy(false);
   };
 
+  // r211:点快照 → 交给显示本会话的窗格执行(onRestore,见上面 CHECKPOINT_RESTORE_EVENT 的说明);确认框、先停回合、
+  // 还原与裁剪、结果弹窗都在那里。已执行(返回 true)才收起下拉;取消、被回退互斥拦下、还原失败时下拉保持打开。
   const restore = async (entry) => {
-    const sha = typeof entry === 'string' ? entry : entry.sha;
-    const ts = typeof entry === 'string' ? null : entry.ts;
-    if (!(await confirmDialog(`回到该 checkpoint？\n${sha.slice(0, 7)}\n· 工作目录文件还原到此快照(覆盖未提交修改)\n· 会话消息回退到该时刻之后的内容会被裁掉`, { danger: true }))) return;
-    try {
-      const r = await fetch(`/api/checkpoints/${sessionId}/restore`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sha, cwd }),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        confirmDialog(d.code === 'restore_failed'
-          ? `还原过程出错，工作区可能已部分还原，请检查改动：${d.error || r.status}`
-          : '恢复失败：' + (d.error || r.status));
-        return;
-      }
-      // #1:checkpoint 只是 git 文件快照,不含对话锚点。用快照时间戳把会话裁剪到该时刻,
-      // 消息页随之回退(否则用户点了恢复但消息页一动不动,以为"无反应")。
-      // trim 结果必须检查:失败时文件已还原会话没裁,不能谎报"已裁剪";sessionReset
-      // (裁空整个会话)必须切 draft,否则旧 sessionId 变僵尸、下次发送 CLI 报
-      // "No conversation found" 静默失败(对齐 handleRollback 的处理)。
-      let trimOk = false;
-      if (projectHash && ts) {
-        try {
-          // R25:裁剪必须走两步流(预览 → 带令牌提交);结果会话要新建时 sessionReset=true。
-          const tr = await runHistoryOp(sessionId, 'trim', { projectHash, fromTimestamp: new Date(ts).toISOString() });
-          trimOk = tr.ok;
-          // r182 / r188:会话裁到快照时刻之后的部分没了 → 只删停止时刻不早于快照时刻的留存副本并记墓碑(同 truncateUi)。
-          if (tr.ok) dropRetainedSince(sessionId, cutTsOf(new Date(ts).getTime()));
-          if (tr.sessionReset) {
-            // 扫全部 pane(不只 selectedSession=pane0 镜像):检查点按钮可能开在 1-5 号
-            // pane,或同会话开多 pane。漏扫 → 那些 pane 留僵尸 sessionId,下次发送 CLI
-            // 报 "No conversation found"(本项目"按 sessionId 清理必扫全 paneSessions"惯性坑)。
-            const st = useStore.getState();
-            (st.paneSessions || []).forEach((p, i) => {
-              if (p?.sessionId === sessionId) {
-                const _nd = newDraftId(); // r26-B5:迁移目标键必须带将创建 draft 的 draftId
-                st.migrateSessionKey(sessionId, queueKeyFor({ projectHash: p.projectHash, draftId: _nd }), true);
-                st.setPaneSession(i, { ...p, sessionId: null, draft: true, draftId: _nd });
-              }
-            });
-          }
-        } catch {}
-      }
-      setOpen(false);
-      onRestored?.();
-      confirmDialog(trimOk
-        ? `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，会话已裁剪到该时刻`
-        : `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，但会话消息未能裁剪（记录保持原样）`);
-    } catch (err) { confirmDialog('恢复失败：' + err.message); }
+    if (await onRestore?.({ entry, sessionId, cwd, projectHash })) setOpen(false);
   };
 
   // Anchor the dropdown to the button but render it in a body portal with fixed
@@ -9086,6 +9053,34 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (q?.text) handleSendRef.current?.(q.text, q.opts || {});
   }, [homeFirstDraftId]);
 
+  // r211:回滚类操作动磁盘之前,停下本窗格在跑的回合并等它停稳(r188 修法 A,原写在 handleRollback 里)。
+  // handleRollback(消息回退菜单)与 restoreCheckpoint(「Checkpoint 时间线」回到快照)共用这一份:
+  //   · pid:发起方在本窗格仍显示该会话时取的进程号(activeProcRef || backgroundPidRef,前台流或转后台);
+  //     等待之后不再读窗格 ref。没有进程号时不发停止请求、不挂提示。
+  //   · ownerKey:发起回退的会话键,「正在停止」提示挂在它名下;sessionId 用来认回合身份(与 handleStop 同一个 resolveStopOwner)。
+  // 中止本地流、记进「已停进程」、清后台标记,有进程号时发带身份的硬停并等回话(最多 5 秒,更晚由裁剪的重试接着等)。
+  // Bug8 原注释要点仍成立:被杀 pid 必须记进 stoppedPidsRef(否则轮询把刚杀的进程当「后台还在跑」);
+  // backgroundPidRef 同步清(state 有一帧延迟);转后台形态也要真发停止。
+  const stopTurnForRollback = useCallback(async ({ pid, ownerKey, sessionId }) => {
+    const owner = pid ? resolveStopOwner({
+      pid,
+      recordedPid: activeProcOwnerRef.current?.pid,
+      recordedOwner: activeProcOwnerRef.current?.owner,
+      backgroundPid: backgroundPidRef.current,
+      currentSessionId: sessionId,
+    }) : null;
+    killedRef.current = true; // 回退 = 停当前回合 → finally 收后台化子代理;被中止的半截照常进留存表
+    if (abortRef.current) { try { abortRef.current.abort(); } catch {} }
+    if (pid) stoppedPidsRef.current.add(String(pid));
+    activeProcRef.current = null;
+    setBackgroundPid(null);
+    backgroundPidRef.current = null; // state 要下一帧才同步,先同步清
+    if (pid) {
+      setProviderSwitchNotice({ text: ROLLBACK_STOPPING_NOTICE, ttlMs: ROLLBACK_STOPPING_NOTICE_MS, ownerKey });
+      await stopTurnAndWait({ pid, owner });
+    }
+  }, []);
+
   // Roll back a user message. Modes:
   //   'message' — trim on-disk jsonl + trim UI only. Files stay untouched.
   //   'both'    — restore git checkpoint + trim jsonl + auto re-send original text.
@@ -9335,27 +9330,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     let rbHandedOff = false;
     try {
     // ① 中止本地流、记进「已停进程」、清后台标记(原来在裁剪之后做的那几件,提前到这里),发带身份的硬停并等回话。
-    //    Bug8 原注释要点仍成立:被杀 pid 必须记进 stoppedPidsRef(否则轮询把刚杀的进程当「后台还在跑」);
-    //    backgroundPidRef 同步清(state 有一帧延迟);转后台形态也要真发停止。
-    const _rbPid = startPid;
-    const _rbOwner = _rbPid ? resolveStopOwner({
-      pid: _rbPid,
-      recordedPid: activeProcOwnerRef.current?.pid,
-      recordedOwner: activeProcOwnerRef.current?.owner,
-      backgroundPid: backgroundPidRef.current,
-      currentSessionId: sel?.sessionId,
-    }) : null;
-    killedRef.current = true; // 编辑重发=停当前回合 → finally 收后台化子代理;被中止的半截照常进留存表
-    if (abortRef.current) { try { abortRef.current.abort(); } catch {} }
-    if (_rbPid) stoppedPidsRef.current.add(String(_rbPid));
-    activeProcRef.current = null;
-    setBackgroundPid(null);
-    backgroundPidRef.current = null; // state 要下一帧才同步,先同步清
-    if (_rbPid) {
-      setProviderSwitchNotice({ text: ROLLBACK_STOPPING_NOTICE, ttlMs: ROLLBACK_STOPPING_NOTICE_MS, ownerKey: rbKey });
-      // 带身份时后端停下后等回合记录结算才回话;最多等 5 秒,更晚由下面裁剪的重试接着等。
-      await stopTurnAndWait({ pid: _rbPid, owner: _rbOwner });
-    }
+    //    r211:这一段挪进 stopTurnForRollback,与「Checkpoint 时间线」回到快照共用;按开始那一刻记下的 startPid 停。
+    await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId });
 
     // 1) git restore only for modes that explicitly include files.
     const shouldRestoreFiles = mode === 'both' || mode === 'edit';
@@ -9552,8 +9528,103 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // r188:没交给 resendReplacing 的所有出口(切走放弃、裁剪失败、edit 模式、没有可重发的内容、抛错)清标记。
       if (!rbHandedOff && rollbackBusyRef.current === rbBusy) rollbackBusyRef.current = null;
     }
-  }, [chatMessages, messages, fetchMessagesForTab, setLocalMessages, setSelectedSession, getLocalSession, resendReplacing, paneStillOn]);
+  }, [chatMessages, messages, fetchMessagesForTab, setLocalMessages, setSelectedSession, getLocalSession, resendReplacing, paneStillOn, stopTurnForRollback]);
   useEffect(() => { handleRollbackRef.current = handleRollback; }, [handleRollback]);
+
+  // r211:「Checkpoint 时间线」回到快照。桌面(会话头 ⋮)与手机抽屉(经 CHECKPOINT_RESTORE_EVENT 交给本窗格)两个入口
+  // 都走这里。原来时间线自己调还原与单次裁剪,绕开了回退菜单的保护:回合在跑时裁剪被拒(SESSION_RUNNING),
+  // 文件回到了快照、会话记录却没裁,回复还接着往下写。现在与 handleRollback 同一套:
+  //   · 确认框:本窗格显示的正是该会话且有回合在跑(取法同 handleRollback 的 startPid)时,原文字之后多一行提示;
+  //   · 确认那一刻:同一会话已有回退在进行 → 不执行,只给带会话键的 ROLLBACK_BUSY_NOTICE;否则挂「回退进行中」标记
+  //     (与回退菜单、重做此工具同一个互斥),所有出口在 finally 里清;
+  //   · 先停回合、等停稳(stopTurnForRollback;是否在跑以确认那一刻为准),再还原文件、带重试裁剪(runHistoryOpSettled);
+  //   · 其余照旧:删留存副本、裁空转草稿、重载本窗格消息、结果弹窗。返回 true = 已执行(时间线据此收起)。
+  const restoreCheckpoint = useCallback(async ({ entry, sessionId, cwd, projectHash } = {}) => {
+    if (!entry || !sessionId) return false;
+    const sha = typeof entry === 'string' ? entry : entry.sha;
+    const ts = typeof entry === 'string' ? null : entry.ts;
+    const rbKey = queueKeyFor({ sessionId, projectHash });
+    // 本窗格此刻显示的不是该会话时,窗格 ref 里的回合属于别的会话:不提示、不停。
+    const runningPidHere = () => (paneStillOn(rbKey) ? (activeProcRef.current || backgroundPidRef.current) : null);
+    const askText = `回到该 checkpoint？\n${sha.slice(0, 7)}\n· 工作目录文件还原到此快照(覆盖未提交修改)\n· 会话消息回退到该时刻之后的内容会被裁掉`
+      + (runningPidHere() ? '\n· 当前回合还在进行，确认后会先停止它' : '');
+    if (!(await confirmDialog(askText, { danger: true }))) return false;
+    if (rollbackBusyFor(rollbackBusyRef.current, rbKey)) {
+      setProviderSwitchNotice({ text: ROLLBACK_BUSY_NOTICE, ownerKey: rbKey });
+      return false;
+    }
+    const rbBusy = { key: rbKey };
+    rollbackBusyRef.current = rbBusy;
+    try {
+      if (paneStillOn(rbKey)) await stopTurnForRollback({ pid: runningPidHere(), ownerKey: rbKey, sessionId });
+      const r = await fetch(`/api/checkpoints/${sessionId}/restore`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sha, cwd }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        confirmDialog(d.code === 'restore_failed'
+          ? `还原过程出错，工作区可能已部分还原，请检查改动：${d.error || r.status}`
+          : '恢复失败：' + (d.error || r.status));
+        return false;
+      }
+      // #1:checkpoint 只是 git 文件快照,不含对话锚点。用快照时间戳把会话裁剪到该时刻,
+      // 消息页随之回退(否则用户点了恢复但消息页一动不动,以为"无反应")。
+      // trim 结果必须检查:失败时文件已还原会话没裁,不能谎报"已裁剪";sessionReset
+      // (裁空整个会话)必须切 draft,否则旧 sessionId 变僵尸、下次发送 CLI 报
+      // "No conversation found" 静默失败(对齐 handleRollback 的处理)。
+      let trimOk = false;
+      if (projectHash && ts) {
+        try {
+          // R25:裁剪必须走两步流(预览 → 带令牌提交);结果会话要新建时 sessionReset=true。
+          // r211:遇 SESSION_RUNNING / SESSION_CHANGED 重新预览再提交(最多约 6 秒)—— 刚停下的回合还在收尾。
+          const tr = await runHistoryOpSettled(sessionId, 'trim', { projectHash, fromTimestamp: new Date(ts).toISOString() });
+          trimOk = tr.ok;
+          // r182 / r188:会话裁到快照时刻之后的部分没了 → 只删停止时刻不早于快照时刻的留存副本并记墓碑(同 truncateUi)。
+          if (tr.ok) dropRetainedSince(sessionId, cutTsOf(new Date(ts).getTime()));
+          if (tr.sessionReset) {
+            // 扫全部 pane(不只 selectedSession=pane0 镜像):检查点按钮可能开在 1-5 号
+            // pane,或同会话开多 pane。漏扫 → 那些 pane 留僵尸 sessionId,下次发送 CLI
+            // 报 "No conversation found"(本项目"按 sessionId 清理必扫全 paneSessions"惯性坑)。
+            const st = useStore.getState();
+            (st.paneSessions || []).forEach((p, i) => {
+              if (p?.sessionId === sessionId) {
+                const _nd = newDraftId(); // r26-B5:迁移目标键必须带将创建 draft 的 draftId
+                st.migrateSessionKey(sessionId, queueKeyFor({ projectHash: p.projectHash, draftId: _nd }), true);
+                st.setPaneSession(i, { ...p, sessionId: null, draft: true, draftId: _nd });
+              }
+            });
+          }
+        } catch {}
+      }
+      // 恢复后重载本窗格消息,让消息页跟着回到该时刻(会话被裁空转草稿时没有可拉的会话,不拉)。
+      const s = getLocalSession();
+      if (s?.sessionId && s?.projectHash) fetchMessagesForTab(s.sessionId, s.projectHash, { silent: true });
+      confirmDialog(trimOk
+        ? `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，会话已裁剪到该时刻`
+        : `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，但会话消息未能裁剪（记录保持原样）`);
+      return true;
+    } catch (err) {
+      confirmDialog('恢复失败：' + err.message);
+      return false;
+    } finally {
+      // 撤掉本次挂的「正在停止」提示(只撤挂在本会话名下的那条),清「回退进行中」标记(仍是本次挂的才清)。
+      setProviderSwitchNotice((cur) => (cur?.text === ROLLBACK_STOPPING_NOTICE && cur.ownerKey === rbKey ? null : cur));
+      if (rollbackBusyRef.current === rbBusy) rollbackBusyRef.current = null;
+    }
+  }, [getLocalSession, paneStillOn, fetchMessagesForTab, stopTurnForRollback]);
+  // r211:手机抽屉里的时间线(MobileMenu,在 SessionDetail 之外)经 CHECKPOINT_RESTORE_EVENT 把「回到该 checkpoint」
+  // 交给窗格:活动窗格(手机布局只渲染一个窗格,带 mobileChrome)且显示的正是该会话才接,执行结果写回 detail.result。
+  useEffect(() => {
+    if (!paneIsActive && !mobileChrome) return undefined;
+    const onRestoreRequest = (e) => {
+      const d = e.detail;
+      if (!d || d.result || !d.sessionId || getLocalSession()?.sessionId !== d.sessionId) return;
+      d.result = restoreCheckpoint(d);
+    };
+    window.addEventListener(CHECKPOINT_RESTORE_EVENT, onRestoreRequest);
+    return () => window.removeEventListener(CHECKPOINT_RESTORE_EVENT, onRestoreRequest);
+  }, [paneIsActive, mobileChrome, getLocalSession, restoreCheckpoint]);
   // 切换会话时清掉待回滚 + 即时上下文用量 + 打开的子代理视图,避免泄漏到另一会话。
   useEffect(() => {
     setPendingEditRollback(null);
@@ -10457,11 +10528,7 @@ ${statsScopeLabel}`;
                 sessionId={selectedSession?.sessionId}
                 cwd={selectedSession?.projectPath || selectedProject?.path}
                 projectHash={selectedSession?.projectHash}
-                onRestored={() => {
-                  // #1:恢复 checkpoint 后重载本会话消息,让消息页跟着回到该时刻(裁剪在 restore 内做)。
-                  const s = getLocalSession();
-                  if (s?.sessionId && s?.projectHash) fetchMessagesForTab(s.sessionId, s.projectHash, { silent: true });
-                }}
+                onRestore={restoreCheckpoint}
               />
               {/* r11-⑤:常驻入口 —— 随时可对本会话跑只读体检/一键清理,不依赖报错瞬间。 */}
               {selectedSession?.sessionId && (
@@ -13198,12 +13265,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
                     sessionId={activeSession.sessionId}
                     cwd={activeSession.projectPath || selectedProject?.path}
                     projectHash={activeSession.projectHash}
-                    onRestored={() => {
-                      const st = useStore.getState();
-                      if (activeSession.sessionId && activeSession.projectHash) {
-                        st.fetchMessages(activeSession.sessionId, activeSession.projectHash, { silent: true, tab: activeTabIndex });
-                      }
-                    }}
+                    onRestore={requestCheckpointRestoreInPane}
                   />
                 </div>
               )}

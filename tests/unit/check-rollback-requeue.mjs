@@ -78,21 +78,26 @@ assert.match(resendBlock, /streamingRef\.current \|\| backgroundPidRef\.current/
   '重发前必须轮询本地 ref 等停止落地(不裸 await 控制类调用)');
 // 守卫3:回滚记死 pid + hard 停止 + 清本地 backgroundPid(轮询不复活死 pid)
 const rollbackBlock = app.slice(app.indexOf('const handleRollback = useCallback'), app.indexOf('useEffect(() => { handleRollbackRef.current = handleRollback; }'));
-assert.match(rollbackBlock, /stoppedPidsRef\.current\.add\(String\(_rbPid\)\);/,
+// r211:停回合那一段(记死 pid、带身份 hard 停止并等回话、同步清 backgroundPidRef)挪进 stopTurnForRollback,
+// 回退菜单与「Checkpoint 时间线」回到快照共用;回退里按开始那一刻记下的 startPid 调它。下面的保证改钉在共用段上。
+const _stopFnAt = app.indexOf('const stopTurnForRollback = useCallback');
+assert.ok(_stopFnAt > 0 && _stopFnAt < app.indexOf('const handleRollback = useCallback'), '共用的停回合段 stopTurnForRollback 要定义在 handleRollback 之前');
+const stopBlock = app.slice(_stopFnAt, app.indexOf('const handleRollback = useCallback'));
+assert.match(stopBlock, /if \(pid\) stoppedPidsRef\.current\.add\(String\(pid\)\);/,
   '回滚必须把被杀 pid 记进 stoppedPidsRef(否则轮询复活死 pid→重发被门进队列)');
 // r146b:2 → 3。第三处是"回退中途切走"那支:按回退开始那一刻记下的 pid 停掉原会话在跑的回合
 // (切走后窗格 ref 已属于别的会话,不能再用),免得它往刚裁剪的记录里继续追加。前两处原样保留。
 // r188:停止挪到破坏性阶段开头、改为「按开始那一刻的 pid 发带身份的 hard 停止并等回话」(utils/historyOps.js 的
 // stopTurnAndWait,前台流与转后台两种形态同一个 pid 变量);切走那支不再重复发停止。原来数 3 处字面
 // hard:true,现改为钉:按 startPid 停、调用在裁剪之前、请求体恒带 hard:true。
-assert.match(rollbackBlock, /const _rbPid = startPid;/, '回滚按开始那一刻记下的 pid 停(前台流或转后台)');
-const _stopAt = rollbackBlock.indexOf('await stopTurnAndWait({ pid: _rbPid, owner: _rbOwner });');
-assert.ok(_stopAt !== -1, '回滚必须真发停止并等回话');
+assert.match(rollbackBlock, /await stopTurnForRollback\(\{ pid: startPid, /, '回滚按开始那一刻记下的 pid 停(前台流或转后台)');
+const _stopAt = rollbackBlock.indexOf('await stopTurnForRollback({ pid: startPid,');
+assert.ok(_stopAt !== -1 && stopBlock.includes('await stopTurnAndWait({ pid, owner });'), '回滚必须真发停止并等回话');
 assert.ok(_stopAt < rollbackBlock.indexOf("runHistoryOpSettled(sel.sessionId, 'trim', body)"), '先停后裁');
 const ops = readFileSync(new URL('../../client/src/utils/historyOps.js', import.meta.url), 'utf8');
 const stopFn = ops.slice(ops.indexOf('export async function stopTurnAndWait'), ops.indexOf('export async function runHistoryOpSettled'));
 assert.match(stopFn, /owner \? \{ hard: true, owner \} : \{ hard: true \}/, '停止请求体恒带 hard:true');
-assert.match(rollbackBlock, /backgroundPidRef\.current = null;/,
+assert.match(stopBlock, /backgroundPidRef\.current = null;/,
   '回滚必须同步清 backgroundPidRef(state 有一帧延迟)');
 
 console.log('PASS check-rollback-requeue');
