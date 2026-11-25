@@ -37,7 +37,9 @@ export function requestAbort(workspaceName) {
 
 /** 现建一个全新工作区 + 一条带一轮完整历史的会话。tag 每个用例每次运行都不同。 */
 export function seedSession(tag) {
-  const hex = (s) => Buffer.from(s).toString('hex').padEnd(12, '0').slice(0, 12);
+  // 会话编号尾段取整段标记的摘要(2026-11-25):原来只取前 6 个字节,标记开头是 36 进制时间戳,
+  // 约 28 分钟内起的用例共用同一对会话编号,前一个用例的同号会话会串进后一个用例(r182 K14 偶发失败)。
+  const hex = (s) => process.getBuiltinModule('node:crypto').createHash('sha1').update(String(s)).digest('hex').slice(0, 12);
   const sid = `a2110001-0000-4000-8000-${hex(`s${tag}`)}`;
   const marker = `R211H${tag}`;
   const cwd = workspaceDir(tag);
