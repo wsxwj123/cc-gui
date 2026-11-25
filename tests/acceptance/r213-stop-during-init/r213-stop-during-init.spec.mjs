@@ -5,7 +5,7 @@
 import { test as base, expect } from '@playwright/test';
 import { seedPair, writeScenario, resetStatus, readStatus, requestAbort } from './helpers/fixtures.mjs';
 import {
-  openJia, openNewSessionHome, sendMessage, stopBtn, composerBox, waitView, observe, trackStopRequests, uniqueTag, armStopLabelWatch, stopLabelsSeen,
+  openApp, openWorkspaceGroup, openJia, openNewSessionHome, sendMessage, stopBtn, composerBox, waitView, observe, trackStopRequests, uniqueTag, armStopLabelWatch, stopLabelsSeen,
 } from './helpers/runtime.mjs';
 
 // 监听页面的未捕获错误(pageerror),出现即失败。
@@ -179,10 +179,15 @@ test('B5 【回归】回复已开始显示后点停止:停止键立即变成「�
 });
 
 // ───────────────────────── B6 ─────────────────────────
-test('B6 【回归】初始化期间点停止、这一轮收尾后,在同一会话再发一条(不拖初始化):照常得到完整回复(7 段各 1 次),中途没有被停止、没有新的停止请求', async ({ page }) => {
+test('B6 【回归】新会话第一条在初始化期间被停下、这一轮收尾后,在同一窗格再发一条(不拖初始化):照常得到完整回复(7 段各 1 次),没有新的停止请求,仍在同一会话(第一条用户消息与新回复同屏),侧栏里本工作区只多出 1 个会话', async ({ page }) => {
   const ctx = prepare();
   const stops = trackStopRequests(page);
-  await openJia(page, ctx);
+  // 开始前先数一次侧栏会话行数(其他工作区默认收起、数量不变,差值只反映本用例)。
+  await openApp(page);
+  await openWorkspaceGroup(page, ctx);
+  const rowsBefore = await page.locator('[data-cgui="session-row"]').count();
+  // 与 B2 相同的流程:新建会话进首页,初始化拖约 8 秒,发出后点停止,等这一轮收尾。
+  await openNewSessionHome(page, ctx);
   const first = promptOf('B6a');
   const second = promptOf('B6b');
   const prompts = [first, second];
@@ -190,6 +195,7 @@ test('B6 【回归】初始化期间点停止、这一轮收尾后,在同一会�
   const idle = await waitView(page, [first], (v) => !v.stop, 40_000);
   expect(idle.ok, 'B6:点停止后 40 秒内第一轮应收尾(停止键消失)').toBe(true);
   const stopsBefore = stops.length;
+  // 同一窗格再发一条(不拖初始化)。
   writeScenario({ chunkCount: 7, chunkIntervalMs: 100 });
   await sendMessage(page, second);
   const full = await waitView(page, prompts, (v) => v.turns[1].n === 7 && !v.stop, 30_000);
@@ -207,4 +213,16 @@ test('B6 【回归】初始化期间点停止、这一轮收尾后,在同一会�
   expect(st.interruptedAtChunks, `B6:第二轮不应被停止(interruptedAtChunks 为 null);当前状态 ${JSON.stringify(st)}`).toBeNull();
   expect(st.chunksEmitted, 'B6:第二轮假命令行应输出 7 个片段').toBe(7);
   expect(stops.length, 'B6:发第二条之后不应再有停止请求').toBe(stopsBefore);
+  // 仍在同一个会话:窗格消息区里同时有第一条(被停下的)用户消息与第二条的回复。
+  expect(full.v.turns[0].present, `B6:窗格消息区里应仍能看到第一条(被停下的)用户消息「${first}」`).toBe(true);
+  expect(full.v.turns[1].present, `B6:窗格消息区里应能看到第二条用户消息「${second}」`).toBe(true);
+  // 侧栏:本工作区因这一整个用例只多出一个会话。
+  await openWorkspaceGroup(page, ctx);
+  await expect.poll(() => page.locator('[data-cgui="session-row"]').count(), {
+    timeout: 15_000,
+    intervals: [250],
+    message: `B6:侧栏会话行数应比开始前(${rowsBefore})多 1`,
+  }).toBe(rowsBefore + 1);
+  await page.waitForTimeout(1500);
+  expect(await page.locator('[data-cgui="session-row"]').count(), `B6:稳定 1.5 秒后侧栏会话行数仍应比开始前(${rowsBefore})多 1`).toBe(rowsBefore + 1);
 });
