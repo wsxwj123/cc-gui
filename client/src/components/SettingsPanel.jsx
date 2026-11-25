@@ -503,6 +503,8 @@ function NetworkTab() {
 // 接口与界面文字见 r209 接口文件 3.4 / 3.5 / 3.7。标题:会话还在时优先用侧栏同口径的会话名,
 // 只读页面已加载的会话列表(不为此多发请求)。设置面板没有错误边界:接口返回形状不对一律按读取失败处理。
 const HISTBAK_DELETE_NOTE = '直接删除,不进废纸篓,删了找不回;不影响会话记录本身。';
+// r212:要删的备份里有 `.jsonl.bak`(不参与自动清理,在这里删除时一并删除)时,确认框在原来两行之后多写一行;没有时为空串。
+const histbakPlainBakNote = (n) => (n > 0 ? `\n其中 ${n} 份是 .jsonl.bak(旧版本留下的,也可能是手动做的备份),会一并删除。` : '');
 const HISTBAK_TAG = 'text-[10px] leading-4 px-1.5 rounded border font-body shrink-0';
 function StorageTab() {
   const [data, setData] = useState(null);
@@ -581,14 +583,14 @@ function StorageTab() {
     setDeleting(null);
   };
 
-  const deleteOne = async (projectHash, sessionId, count, bytes) => {
-    if (!(await confirmDialog(`删除这个会话的 ${count} 份备份(共 ${fmtBytes(bytes)})？\n${HISTBAK_DELETE_NOTE}`, { danger: true, confirmText: '删除' }))) return;
+  const deleteOne = async (projectHash, sessionId, count, bytes, plainBaks) => {
+    if (!(await confirmDialog(`删除这个会话的 ${count} 份备份(共 ${fmtBytes(bytes)})？\n${HISTBAK_DELETE_NOTE}${histbakPlainBakNote(plainBaks)}`, { danger: true, confirmText: '删除' }))) return;
     await runDelete(`${projectHash}/${sessionId}`, `/api/history-backups/${encodeURIComponent(projectHash)}/${encodeURIComponent(sessionId)}`);
   };
 
   const deleteAll = async () => {
     if (!data) return;
-    if (!(await confirmDialog(`删除全部 ${num(data.totalCount)} 份会话记录备份(共 ${fmtBytes(num(data.totalBytes))})？\n${HISTBAK_DELETE_NOTE}`, { danger: true, confirmText: '删除' }))) return;
+    if (!(await confirmDialog(`删除全部 ${num(data.totalCount)} 份会话记录备份(共 ${fmtBytes(num(data.totalBytes))})？\n${HISTBAK_DELETE_NOTE}${histbakPlainBakNote(num(data.plainBakCount))}`, { danger: true, confirmText: '删除' }))) return;
     await runDelete('all', '/api/history-backups/all');
   };
 
@@ -687,6 +689,7 @@ function StorageTab() {
             const key = `${projectHash}/${sessionId}`;
             const count = num(s.count);
             const bytes = num(s.bytes);
+            const plainBaks = num(s.plainBakCount);
             const title = titleOf(s, sessionId, projectHash);
             const when = count === 1 ? fmtTime(s.newestAt) : `${fmtTime(s.oldestAt)} – ${fmtTime(s.newestAt)}`;
             return (
@@ -700,6 +703,9 @@ function StorageTab() {
                     {s.state === 'elsewhere' && (
                       <span data-testid="histbak-elsewhere" className={`${HISTBAK_TAG} bg-canvas text-ink-muted border-canvas-deep`}>会话记录在别的工作区目录</span>
                     )}
+                    {plainBaks > 0 && (
+                      <span data-testid="histbak-plain-bak" className={`${HISTBAK_TAG} bg-amber-100 text-amber-700 border-amber-200`}>含 .jsonl.bak</span>
+                    )}
                     <span data-testid="histbak-title" className="truncate" title={title}>{title}</span>
                   </div>
                   <div data-testid="histbak-meta" className="text-[10px] text-ink-faint font-mono mt-0.5 truncate">
@@ -707,7 +713,7 @@ function StorageTab() {
                   </div>
                 </div>
                 <div data-testid="histbak-size" className="text-[11px] text-ink-muted font-mono shrink-0">{`${count} 份 · ${fmtBytes(bytes)}`}</div>
-                <button data-testid="histbak-delete-one" onClick={() => deleteOne(projectHash, sessionId, count, bytes)} disabled={!!deleting}
+                <button data-testid="histbak-delete-one" onClick={() => deleteOne(projectHash, sessionId, count, bytes, plainBaks)} disabled={!!deleting}
                   className="p-1 rounded hover:bg-error/10 text-ink-faint hover:text-error shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
                   title="删除这个会话的全部备份">
                   {deleting === key ? <RefreshCw size={12} className="animate-spin" /> : <Trash2 size={12} />}

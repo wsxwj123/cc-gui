@@ -212,7 +212,7 @@ async function scanDir(dirPath, now) {
     if (!st.isFile()) continue;
     const createdAt = parsed.ts ?? Math.floor(st.mtimeMs);
     if (createdAt > now) continue;
-    groupOf(parsed.sid).files.push({ name, auto: parsed.auto, createdAt, size: st.size });
+    groupOf(parsed.sid).files.push({ name, form: parsed.form, auto: parsed.auto, createdAt, size: st.size });
   }
   return groups;
 }
@@ -489,6 +489,7 @@ export async function listHistoryBackups(root) {
   const sessions = [];
   let totalCount = 0;
   let totalBytes = 0;
+  let plainBakCount = 0;
   let skippedUnknown = 0;
   let skippedDirs = 0;
   for (const dirName of top ? top.names : []) {
@@ -502,18 +503,23 @@ export async function listHistoryBackups(root) {
       if (state === 'unknown') { skippedUnknown += g.files.length; continue; }
       const sorted = [...g.files].sort(newestFirst);
       const bytes = sorted.reduce((sum, f) => sum + f.size, 0);
+      // r212:其中 `<会话编号>.jsonl.bak` 的份数(已含在 count 里)。这类文件不参与自动清理,
+      // 在设置页删除时随这一行一并删除;设置页据此在行上与确认框里写明。顶层计数与 totalCount 同口径。
+      const rowPlainBaks = sorted.filter((f) => f.form === 'bak-plain').length;
       sessions.push({
         projectHash: dirName,
         sessionId: sid,
         state,
         title: await readTitle(join(dirPath, sorted[0].name)),
         count: sorted.length,
+        plainBakCount: rowPlainBaks,
         bytes,
         oldestAt: sorted[sorted.length - 1].createdAt,
         newestAt: sorted[0].createdAt,
       });
       totalCount += sorted.length;
       totalBytes += bytes;
+      plainBakCount += rowPlainBaks;
     }
   }
   sessions.sort((a, b) => (b.bytes - a.bytes) || (b.newestAt - a.newestAt)
@@ -521,7 +527,7 @@ export async function listHistoryBackups(root) {
   return {
     status: 200,
     body: {
-      ok: true, totalCount, totalBytes, skippedUnknown, skippedDirs,
+      ok: true, totalCount, totalBytes, plainBakCount, skippedUnknown, skippedDirs,
       rules: { maxAgeDays: HISTBAK_MAX_AGE_MS / 86_400_000, maxPerSession: HISTBAK_MAX_PER_SESSION },
       sessions,
     },

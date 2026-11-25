@@ -289,7 +289,7 @@ if (POSIX_PERMS) {
   const r = await sweep(R, new Set());
   assert.match(r.lines[0], /^\[histbak\] 清理完成\(启动\): 工作区目录 0 个, 删除 0 份/);
   const list = await M.listHistoryBackups(R);
-  assert.deepEqual(list, { status: 200, body: { ok: true, totalCount: 0, totalBytes: 0, skippedUnknown: 0, skippedDirs: 0, rules: { maxAgeDays: 14, maxPerSession: 3 }, sessions: [] } });
+  assert.deepEqual(list, { status: 200, body: { ok: true, totalCount: 0, totalBytes: 0, plainBakCount: 0, skippedUnknown: 0, skippedDirs: 0, rules: { maxAgeDays: 14, maxPerSession: 3 }, sessions: [] } });
   const all = await capture(() => M.deleteAllHistoryBackups(R));
   assert.deepEqual(all.value.body, { ok: true, deleted: 0, freedBytes: 0, failed: 0, skippedBusy: 0, skippedUnknown: 0, skippedDirs: 0 });
   assert.equal((await M.deleteSessionHistoryBackups(R, 'ws', sidOf(1))).status, 404);
@@ -317,11 +317,12 @@ if (POSIX_PERMS) {
   const eBytes = fs.statSync(path.join(d, hb(E, b - H))).size;
   assert.equal(res.status, 200);
   assert.equal(res.body.totalCount, 6);
+  assert.equal(res.body.plainBakCount, 1, 'r212:顶层 .jsonl.bak 份数 = 各行之和');
   assert.deepEqual(res.body.sessions, [
-    { projectHash: 'l1', sessionId: E, state: 'present', title: '', count: 1, bytes: eBytes, oldestAt: b - H, newestAt: b - H },
-    { projectHash: 'l1', sessionId: A, state: 'present', title: '😀'.repeat(80), count: 3, bytes: aBytes, oldestAt: b - 10 * H, newestAt: b - H },
-    { projectHash: 'l1', sessionId: B, state: 'gone', title: '数组标题', count: 1, bytes: bBytes, oldestAt: b - 5 * H, newestAt: b - 5 * H },
-    { projectHash: 'l1', sessionId: C, state: 'elsewhere', title: '', count: 1, bytes: 8, oldestAt: b - 6 * H, newestAt: b - 6 * H },
+    { projectHash: 'l1', sessionId: E, state: 'present', title: '', count: 1, plainBakCount: 0, bytes: eBytes, oldestAt: b - H, newestAt: b - H },
+    { projectHash: 'l1', sessionId: A, state: 'present', title: '😀'.repeat(80), count: 3, plainBakCount: 1, bytes: aBytes, oldestAt: b - 10 * H, newestAt: b - H },
+    { projectHash: 'l1', sessionId: B, state: 'gone', title: '数组标题', count: 1, plainBakCount: 0, bytes: bBytes, oldestAt: b - 5 * H, newestAt: b - 5 * H },
+    { projectHash: 'l1', sessionId: C, state: 'elsewhere', title: '', count: 1, plainBakCount: 0, bytes: 8, oldestAt: b - 6 * H, newestAt: b - 6 * H },
   ].sort((x, y) => y.bytes - x.bytes));
   assert.doesNotMatch(JSON.stringify(res.body), /histbak|\.jsonl|not json/);
   if (CAN_LINK) {
@@ -496,6 +497,37 @@ if (POSIX_PERMS) {
   }
   assert.equal(ls(nested).length, 3, '第二层目录一份不动');
   if (backslashDir) assert.equal(ls(backslashDir).length, 2, '名字带反斜杠的不当工作区目录');
+  ok();
+}
+
+// ── t18 r212 列表的 .jsonl.bak 计数:每行 plainBakCount 只数这一行里的 `<会话编号>.jsonl.bak`(已含在 count 里),
+//    present / gone / elsewhere 都算;顶层为列出各行之和:归属不明(会话记录是软链接)的不算,晚于现在的不当备份也不算 ──
+{
+  const R = freshRoot();
+  const now = Date.now();
+  const d = path.join(R, 'p1'); const d2 = path.join(R, 'p2');
+  const [P, G, X, N, U] = [101, 102, 103, 104, 105].map(sidOf);
+  session(d, P); session(d, N); session(d2, X);
+  put(d, hb(P, now - H)); put(d, bakTs(P, now - 2 * H)); put(d, bakPlain(P), { mtimeMs: now - 3 * H });
+  put(d, bakPlain(G), { mtimeMs: now - H });
+  put(d, hbOld(X, now - H)); put(d, bakPlain(X), { mtimeMs: now - 2 * H });
+  put(d, hb(N, now - H)); put(d, bakPlain(N), { mtimeMs: now + DAY });
+  if (CAN_LINK) {
+    put(d, hb(U, now - H)); put(d, bakPlain(U), { mtimeMs: now - 2 * H });
+    fs.symlinkSync(path.join(d, hb(P, now - H)), path.join(d, `${U}.jsonl`));
+  }
+  const res = await M.listHistoryBackups(R);
+  assert.equal(res.status, 200);
+  const rows = Object.fromEntries(res.body.sessions.map((s) => [s.sessionId, [s.state, s.count, s.plainBakCount]]));
+  assert.deepEqual(rows, {
+    [P]: ['present', 3, 1],
+    [G]: ['gone', 1, 1],
+    [X]: ['elsewhere', 2, 1],
+    [N]: ['present', 1, 0],
+  }, '每行:份数含 .jsonl.bak,plainBakCount 只数 .jsonl.bak;U 归属不明不列出');
+  assert.equal(res.body.totalCount, 7);
+  assert.equal(res.body.plainBakCount, 3, '顶层 = 列出各行之和;归属不明的与晚于现在的不算');
+  assert.equal(res.body.skippedUnknown, CAN_LINK ? 2 : 0);
   ok();
 }
 
