@@ -542,6 +542,21 @@ export function hasFreshLiveTask(liveTasks, now = Date.now(), freshMsByKind) {
     .some((t) => t && now - (t.createdAt || 0) < (t.kind === 'shell' ? shellMs : otherMs));
 }
 
+// r214:离 hasFreshLiveTask 变成 false 还有多少毫秒(窗口同上,按 kind 分):各条目到期时刻取最晚的那个减 now;
+// 已经没有新鲜条目时返回 0(与 hasFreshLiveTask 互为判据:它为 true 当且仅当这里 > 0)。只算"不再有新事件时"的到期,
+// 条目因进度事件刷新 createdAt 后由调用方到点再查一次。纯函数,单测 tests/unit/check-r214-bg-only-stopbtn.mjs。
+export function msUntilNoFreshLiveTask(liveTasks, now = Date.now(), freshMsByKind) {
+  const shellMs = freshMsByKind?.shell ?? SHELL_TASK_FRESH_MS;
+  const otherMs = freshMsByKind?.other ?? LIVE_TASK_FRESH_MS;
+  let latest = 0;
+  for (const t of (liveTasks?.values() ?? [])) {
+    if (!t) continue;
+    const left = (t.createdAt || 0) + (t.kind === 'shell' ? shellMs : otherMs) - now;
+    if (left > latest) latest = left;
+  }
+  return latest;
+}
+
 // r152b:复用块对"同会话一个空闲进程"的判定(纯函数,export 仅为可单测)。
 //   'reuse' 兼容键一致且会话常驻开 → 照常复用;'close' → 关旧开新;
 //   'defer' 它手上还有新鲜的活后台任务(判据同 idleReclaim 的 hasFreshLiveTask),且两个兼容键不同的字段全在
@@ -2774,6 +2789,10 @@ async function handleChatPost(req, res) {
           s.promptPreview = turnPreview;
           s.guiMode = chosenMode;
           s.permissionMode = chosenMode;
+          // r214:会话常驻开关按这条消息走(它是页面本地设置、每条消息带上来;不进兼容键)。这一回合收尾时 finalize 据它决定去留:
+          // 常驻开 → 按空闲回收时长留着;常驻关 → 只在手上还有新鲜活后台任务时留着,都结束就关。不同步的话,常驻开时起的进程被
+          // 常驻关的消息沿用('defer')后,后台任务结束了仍会按空闲回收时长(可能是几小时或"从不")留着。
+          s.keepAlive = wantKeepAlive;
           // r151a:服务端门控降级 —— 复用的进程不会再发 init,降级信号在本回合开头直接补发。
           if (autoGate.downgraded) deliverModeMismatch(s, autoGate.downgraded);
           // r151q 第 9 项 (a)/(c):本回合是不是内部回合(跨会话自动处理)记在槽上;起的是用户回合就清掉"用户在等"。
@@ -3224,6 +3243,27 @@ async function handleChatPost(req, res) {
   let lastResultLine = null;
   // r151c:slot.suggestWaitSince = 本回合结果已出、收尾窗只为等输入预测时的结果时刻(result 分支置上);续跑或收尾报完回合结束即清
   const cancelClose = () => { if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; } };
+  // r214:会话常驻关、收尾时手上还有新鲜活后台任务而转空闲的进程(见 finalize)。手上不再有新鲜活后台任务(判据同 hasFreshLiveTask)
+  // 就关输入、让进程自然结束,不等用户设置的空闲回收时长(那是常驻开的规矩)。两处触发:消息泵里每条后台任务簿记消息之后查一次
+  // (任务结束 / 对账清掉条目);收尾转空闲时武装的定时器,在手上最晚过新鲜窗的那条过窗时再查(终态通知丢了、一直没有事件的情形)。
+  // 命令行自己起的通知回合照常从空闲经复活守卫接上,它的 finalize 走关输入那一支。已在关闭中(停止、关旧开新、删除)的不碰:
+  // 关闭方自己掌握关输入的时机(停止要先经输入发 stopTask / interrupt)。返回是否关了。
+  const closeIdleWithoutBgTasks = () => {
+    if (!slot.idle || slot.keepAlive || slot.closing || slot.pumpEnded) return false;
+    if (hasFreshLiveTask(slot.liveTasks, Date.now())) return false;
+    if (slot.idleTimer) { clearTimeout(slot.idleTimer); slot.idleTimer = null; }
+    slot.closing = true;
+    try { input.close(); } catch {}
+    return true;
+  };
+  const armBgTaskExpiryCheck = () => {
+    if (slot.idleTimer) clearTimeout(slot.idleTimer);
+    slot.idleTimer = setTimeout(() => {
+      slot.idleTimer = null;
+      // 条目被进度事件续过新鲜度 → 还没过窗,按新的到期时刻再等;复用、复活、收尾都会先清掉这个定时器
+      if (!closeIdleWithoutBgTasks() && slot.idle && !slot.keepAlive && !slot.closing && !slot.pumpEnded) armBgTaskExpiryCheck();
+    }, Math.max(1000, msUntilNoFreshLiveTask(slot.liveTasks, Date.now())));
+  };
   const finalize = (opts) => {
     cancelClose();
     // r185:这一轮结束了,回合结束广播(下面 maybeBroadcastTurnComplete)接手刷新侧栏,不再盯新会话文件。
@@ -3244,11 +3284,20 @@ async function handleChatPost(req, res) {
     // 等同会话下一条消息复用(POST /chat 的复用块)。空闲超时回收防进程堆积。
     // 不保活的情形照旧关 input 让 generator 收尾:关关开关/draft 没拿到 sessionId/
     // 正在 closing(stop、删除、配置变化)。
-    if (slot.keepAlive && slot.sessionId && !slot.closing && !slot.pumpEnded) {
+    // r214:常驻关、但命令行里还有新鲜的活后台任务(模型用后台方式起的命令、后台子代理等)时同样转空闲:关了输入命令行也不会
+    // 退出(后台任务吊着它),进程既不空闲也不结束,/api/agents/active 一直报 streaming,页面把会话当成回复进行中(停止键常亮、
+    // 新消息进排队)。转空闲后新消息经复用块的 decideIdleSlotReuse('defer')发给这个进程;后台任务都结束就关(closeIdleWithoutBgTasks)。
+    const holdForBgTasks = !slot.keepAlive && hasFreshLiveTask(slot.liveTasks, Date.now());
+    if ((slot.keepAlive || holdForBgTasks) && slot.sessionId && !slot.closing && !slot.pumpEnded) {
       slot.idle = true;
       slot.finishedAt = Date.now();
       deliverLine(slot, JSON.stringify({ type: 'done', exitCode: 0 }));
       if (slot.idleTimer) clearTimeout(slot.idleTimer);
+      // r214:常驻关时不按空闲回收时长回收,只等手上的后台任务结束(或过新鲜窗)
+      if (!slot.keepAlive) {
+        armBgTaskExpiryCheck();
+        return;
+      }
       // r151k:每次武装/重武装都现读设置 —— 用户改了 keepAliveIdle,下一次重武装就按新时长;
       // 'never' 解析成 null:不武装定时器(已武装的到点也不再重排,直接停)。
       // CGUI_KEEPALIVE_IDLE_MS 是通用可调窗口(同 CGUI_STALL_MS),验收把小时级回收缩到秒级。
@@ -3465,6 +3514,9 @@ async function handleChatPost(req, res) {
         // task_started 的条目已由上面建好,这里只往条目上补字段。只写簿记 + 不等待的转后台请求;异常吞掉只记日志,不打断消息泵。
         try { applyBackgroundSignals(slot, m); } catch (e) { console.warn('[bg] 转到后台簿记异常:', e?.message || e); }
         deliverLine(slot, line);
+        // r214:后台任务簿记消息(task_* / background_tasks_changed)之后查一次:常驻关、只为后台任务留着的空闲进程,手上不再有
+        // 新鲜活后台任务就关输入(见 closeIdleWithoutBgTasks;常驻开、不空闲、已在关闭中的一律不碰)。
+        if (m.type === 'system' && (m.task_id || m.subtype === 'background_tasks_changed')) closeIdleWithoutBgTasks();
         // r49b②:CLI 在 init 里自报本进程的生效档位。与本 slot 的 GUI 请求档对账,不一致
         // (guard 拒了 auto/plan)就补发一条系统行让界面当场现形——此前这种降级悄无声息,
         // 用户以为在跑自动档、实际是逐步确认。只读 + 发一行,不碰任何时序与 slot 生命周期。
