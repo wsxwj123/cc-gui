@@ -604,19 +604,6 @@ router.get('/recent-session', async (req, res) => {
   }
 });
 
-/**
- * POST /api/sessions/:sessionId/trim  { projectHash, uuid?, fromTimestamp? }
- * Rollback support: truncate the on-disk jsonl so that the matched line AND
- * everything after it is removed. Match strategy:
- *   - if `uuid` provided: cut at the first record whose `uuid` equals it
- *   - else if `fromTimestamp` provided (ISO): cut at the first record whose
- *     `timestamp >= fromTimestamp`
- * The timestamp variant covers freshly-sent messages whose client-side uuid
- * (`chat-user-<ts>`) never made it into the jsonl — the CLI assigns its own
- * uuid on persist, but the timestamp is preserved.
- *
- * Writes a backup copy at `<sid>.jsonl.bak` before rewriting (best-effort).
- */
 // L4/R07: POST /sessions/:sessionId/attachments { messageId, text, attachments, displayText? }
 // 把附件卡片元数据写入 sidecar。messageId 必须是该人工提交的 uuid/steerUuid：元数据按
 // sessionId+messageId 一次写入且不可变——同载荷重试/并发 200 created:false，异载荷 409。
