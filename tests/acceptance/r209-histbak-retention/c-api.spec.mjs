@@ -36,7 +36,7 @@ test('L1 列表:总数/总占用/规则、每组的份数、字节、最早最�
   expect(res.json.totalBytes).toBe(100 + 200 + 300 + 400 + 3000 + 50 + 700 + 9600);
   expect(res.json.skippedUnknown).toBe(0);
   expect(res.json.skippedDirs).toBe(0);
-  const row = (hash, sessionId, state, title, count, bytes, oldestAt, newestAt) => ({ projectHash: hash, sessionId, state, title, count, bytes, oldestAt, newestAt });
+  const row = (hash, sessionId, state, title, count, bytes, oldestAt, newestAt) => ({ projectHash: hash, sessionId, state, title, count, bytes, oldestAt, newestAt, plainBakCount: sessionId === A ? 1 : 0 });
   expect(res.json.sessions).toEqual([
     row('r209-dyn-l1', E, 'present', '', 1, 9600, b - H, b - H),
     row('r209-dyn-l1', B, 'gone', '数组标题B', 2, 3000, b - 5 * H, b - 4 * H),
@@ -76,7 +76,7 @@ test('L2 列表不算的东西:未来文件、名字对不上的、子目录、�
   fs.symlinkSync(linkTarget, path.join(mainR(), 'r209-dyn-link'));
   const res = await listBackups();
   expect(res.status).toBe(200);
-  expect(res.json.sessions).toEqual([{ projectHash: 'r209-dyn-s1', sessionId: P, state: 'present', title: '', count: 3, bytes: 300, oldestAt: b - 3 * H, newestAt: b - H }]);
+  expect(res.json.sessions).toEqual([{ projectHash: 'r209-dyn-s1', sessionId: P, state: 'present', title: '', count: 3, bytes: 300, oldestAt: b - 3 * H, newestAt: b - H, plainBakCount: 0 }]);
   expect(res.json.totalCount).toBe(3);
   expect(res.json.totalBytes).toBe(300);
   expect(res.json.skippedUnknown, '会话记录是软链接的那组(2 份)只计数不列出').toBe(2);
