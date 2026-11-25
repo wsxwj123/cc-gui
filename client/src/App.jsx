@@ -6271,7 +6271,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 当前这一代流。此时页面已经/即将由轮询另接一条,这里再接就是两条连接互相顶替、状态归属错乱。
       // 窗格此刻是否在发起会话上:既是判据之一,也决定让位时要不要置让位标记(见其声明处)。
       // r213:进程号到手,先记下它与本流身份(owner 同下面认领处)。让位(不认领)的,收尾据此补发停止请求;
-      // 照常认领的,在 killedRef 重置之后交给 handleStop,届时清掉。
+      // 照常认领的,在 killedRef 重置之后交给 stopCurrentTurn(不中止本端流),届时清掉。
       if (preStartStop) preStartStop.started = { pid: respJson.pid, owner: sid || selectedSession?.draftId || null };
       const paneOnOwnerAtYield = queueKeyFor(getLocalSession()) === sessionQueueKey;
       if (shouldYieldOrphanSend({
@@ -6302,16 +6302,17 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 新回合开始 = 会话复活:清除"已停"标记(监控页 wf 内层 agent 的 stopped 覆盖失效,
       // 新 workflow 可正常显示 running)。draft 首发 sid 在 init 事件才确定,那里再清一次。
       if (streamSid) useStore.getState().clearSessionStopped?.(streamSid);
-      // r213:拿到进程号之前(命令行初始化、服务端还没回应)用户点过停止 —— 认领之后立即按现有停止的做法停下这一轮
-      // (handleStop:记下已停进程号、置 killedRef、中止本端流、带本流身份发 POST /api/chat/<进程号>/stop)。
-      // 必须在上面「本回合起始重置」之后:先停后重置会把 killedRef 抹回假,收尾就不按停止收。被中止的本端流随后在
-      // 下面接流处以 AbortError 收尾,与回复开始后点停止同一条收尾。记号随即清掉,不带到下一轮。
+      // r213:拿到进程号之前(命令行初始化、服务端还没回应)用户点过停止 —— 认领之后立即按现有停止的做法停下这一轮,
+      // 但不中止本端流(stopCurrentTurn(false):记下已停进程号、置 killedRef、进「停止中」、带本流身份发
+      // POST /api/chat/<进程号>/stop、记这一轮异常结束)。随后照常接流:页面收得到这一轮的初始化事件(拿到会话编号、
+      // 新会话的草稿转成真会话)与被停止的结果,「停止中」由本轮收尾清掉。必须在上面「本回合起始重置」之后:先停后
+      // 重置会把 killedRef 抹回假。记号随即清掉,不带到下一轮。
       if (preStartStop) {
         const stopRequestedBeforePid = preStartStop.requested;
         preStartStop.requested = false;
         preStartStop.started = null;
         if (preStartStopRef.current === preStartStop) preStartStopRef.current = null;
-        if (stopRequestedBeforePid) handleStopRef.current?.();
+        if (stopRequestedBeforePid) stopCurrentTurnRef.current?.(false);
       }
       // attach 通道断了的统一恢复。两个调用点:①attach 非 2xx(下面);②已连上的流被静默
       // 掐断(收到 done 之前 reader 就结束,见循环之后)。两者都是【传输掉线】—— 真正的
@@ -8094,8 +8095,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 审查视线,也会碰到明令不许动的 F1 drain 本体(:5946-5956)。
       try {
       // r213:这次发送的停止记号到此作废 —— 认领进程号时已消费的,这里是空操作;发送失败 / 没起进程的(没有可停的东西)在这里清掉。
-      // 让位给重接的那次(上面 shouldYieldOrphanSend 提前返回,本窗格没认领进程号、不走 handleStop)若已被要求停止,
-      // 给它的进程号补发停止请求(请求格式与身份同 handleStop 的 stopInit),并记进已停进程号,轮询不再把它当后台在跑。
+      // 让位给重接的那次(上面 shouldYieldOrphanSend 提前返回,本窗格没认领进程号、不走 stopCurrentTurn)若已被要求停止,
+      // 给它的进程号补发停止请求(请求格式与身份同 stopCurrentTurn 的 stopInit),并记进已停进程号,轮询不再把它当后台在跑。
       if (preStartStop) {
         const yieldedStart = preStartStop.requested ? preStartStop.started : null;
         preStartStop.requested = false;
@@ -8674,17 +8675,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     setBackgroundPid(String(pid)); // 立即出「后台工作中」横幅,不等下一轮 poll
   }, [selectedSession?.sessionId]);
 
-  const handleStop = useCallback(() => {
-    // r213:这一轮已发出、还没拿到进程号(命令行初始化期间服务端还没回应,也没有后台进程号):没有可停的进程,
-    // 记下「这一轮已被要求停止」并立即进入「停止中」;拿到进程号后由发送流程再调本函数,按下面的做法停下
-    // (见 handleSend 里 killedRef 重置之后)。只认本窗格当前这一代流、发起后没切过会话的那次发送。
-    const preStart = preStartStopRef.current;
-    if (!activeProcRef.current && !backgroundPid && preStart
-      && preStart.token === streamTurnTokenRef.current && preStart.switchCount === paneSwitchCountRef.current) {
-      preStart.requested = true;
-      setStopping(true);
-      return;
-    }
+  // 停止当前回合的本体:点停止(handleStop)与 r213「初始化期间被要求停止」那一轮认领进程号之后共用这一份。
+  // abortLocalStream 为假时只少做一件事 —— 不中止本端流:r213 那一轮随后照常接流,页面才收得到这一轮的初始化事件
+  // (拿到会话编号、新会话的草稿转成真会话)与被停止的结果。记已停进程号、置 killedRef、进「停止中」、带身份发停止请求、
+  // 记这一轮异常结束都照做。
+  const stopCurrentTurn = useCallback((abortLocalStream) => {
     // 记下要停的 pid → poll/reattach 不再把它当「还在后台跑」(它在服务端 60s grace 内
     // 仍 stoppable)。持 SSE 的 activeProc 与不持 SSE 的 background 两条路径都要记。
     const pid = activeProcRef.current || backgroundPid;
@@ -8697,7 +8692,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     flushAgentDeltas(); // r148 P4:子代理的增量缓冲同样在停止这一刻落下去
     streamCommitFlushRef.current?.();
     if (pid) setStopping(true);
-    abortRef.current?.abort();
+    if (abortLocalStream) abortRef.current?.abort();
     // R13:停止请求带上期望身份(owner)。只发【能证明属于这个 pid 的 owner】:本端起流时
     // 记下的(sid 或原始 draftId),或后台 pid 那条路径按本 pane 当前会话的 sid(pid 由
     // poll 按 sessionId 匹配出来的)。宁可退老路径(不带字段)也绝不发可能不符的身份 ——
@@ -8757,6 +8752,22 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 两种情况都立即清掉本地「后台运行中」标记,不等下一轮 poll(那一轮还会误报)。
     setBackgroundPid(null);
   }, [backgroundPid, selectedSession?.sessionId]);
+  // 点停止。r213:这一轮已发出、还没拿到进程号(命令行初始化期间服务端还没回应,也没有后台进程号):没有可停的进程,
+  // 记下「这一轮已被要求停止」并立即进入「停止中」;拿到进程号后由发送流程调 stopCurrentTurn(false) 停下
+  // (见 handleSend 里 killedRef 重置之后)。只认本窗格当前这一代流、发起后没切过会话的那次发送。
+  const handleStop = useCallback(() => {
+    const preStart = preStartStopRef.current;
+    if (!activeProcRef.current && !backgroundPid && preStart
+      && preStart.token === streamTurnTokenRef.current && preStart.switchCount === paneSwitchCountRef.current) {
+      preStart.requested = true;
+      setStopping(true);
+      return;
+    }
+    stopCurrentTurn(true);
+  }, [backgroundPid, stopCurrentTurn]);
+  // r213:handleSend 声明在前,经 ref 调 stopCurrentTurn(写法同下面的 handleStopRef)。
+  const stopCurrentTurnRef = useRef(stopCurrentTurn);
+  useEffect(() => { stopCurrentTurnRef.current = stopCurrentTurn; }, [stopCurrentTurn]);
   // CQ-15:把 handleStop / backgroundPid 包成 ref,供 ESC 监听读最新值而不必进 effect deps。
   // 原来 ESC effect 依赖 [isStreaming, backgroundPid, handleStop],而 backgroundPid 每 1.5s
   // poll 抖动、handleStop 随之重建 → effect 频繁 cleanup+register,切焦点同帧有「两个 pane
