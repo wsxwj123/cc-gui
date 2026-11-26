@@ -1,5 +1,5 @@
 // r205-rollback-trim-reason 白盒单测:回滚的裁剪失败时,黄字里那句「原因：…」(trimFailureReason)。
-// 逐条对照接口文件列的每一种原因(页面用例只造得出「找不到这条消息」与「拆散工具调用」两种,其余在这里守),
+// 逐条对照接口文件列的每一种原因(页面用例只造得出「找不到这条消息」一种,其余在这里守),
 // 并核对 App.jsx 两处提示都把这句接在第一句之后。页面用例在 tests/acceptance/r205-rollback-trim-reason/。
 // 跑法:node tests/unit/check-r205-trim-failure-reason.mjs
 import assert from 'node:assert/strict';
@@ -15,7 +15,6 @@ const t = async (name, fn) => {
 // 接口文件「对外行为变化」第 1 条的原文。
 const RUNNING = '原因：这一轮还没停下来（会话里可能有后台任务在跑）。稍等几秒再点一次回滚。';
 const NOT_FOUND = '原因：会话记录里找不到这条消息。';
-const SPLIT_TOOL = '原因：从这条消息处裁开会拆散一次工具调用和它的结果，为了不损坏会话没有裁。可以回滚到更早的一条消息。';
 const CHANGED = '原因：裁剪时会话记录还在写入新内容。稍等几秒再点一次回滚。';
 const NOT_SENT = '原因：请求没有发出去。';
 
@@ -29,8 +28,8 @@ await t('1a SESSION_RUNNING', () => {
 await t('1b SESSION_NOT_FOUND(预览阶段 404)', () => {
   assert.equal(trimFailureReason(failed('SESSION_NOT_FOUND', '会话里找不到该锚点', { stage: 'preview', status: 404 })), NOT_FOUND);
 });
-await t('1c SESSION_COMPATIBILITY_UNVERIFIED', () => {
-  assert.equal(trimFailureReason(failed('SESSION_COMPATIBILITY_UNVERIFIED', '该变换的签名兼容性无法验证,已拒绝改写')), SPLIT_TOOL);
+await t('1c 没有专门文案的未知代码按「原文 + 代码括注」写', () => {
+  assert.equal(trimFailureReason(failed('SESSION_R215_UNKNOWN_CODE', '某个后端原因')), '原因：某个后端原因（代码 SESSION_R215_UNKNOWN_CODE）。');
 });
 await t('1d SESSION_CHANGED', () => {
   assert.equal(trimFailureReason(failed('SESSION_CHANGED', '会话刚有新活动,请重新预览再提交')), CHANGED);
@@ -79,10 +78,10 @@ await t('3b 拿不到失败结果(null / undefined)按没发出去写', () => {
 await t('4a 不重试的失败原样返回 → 对应原因', async () => {
   let calls = 0;
   const r = await runHistoryOpSettled('sid', 'trim', {}, {
-    runOp: async () => { calls += 1; return failed('SESSION_COMPATIBILITY_UNVERIFIED', 'x'); },
+    runOp: async () => { calls += 1; return failed('SESSION_NOT_FOUND', 'x', { stage: 'preview', status: 404 }); },
   });
   assert.equal(calls, 1, '不在重试代码里,只跑一次');
-  assert.equal(trimFailureReason(r), SPLIT_TOOL);
+  assert.equal(trimFailureReason(r), NOT_FOUND);
 });
 await t('4b SESSION_RUNNING 重试到时限仍失败 → 对应原因', async () => {
   let calls = 0;

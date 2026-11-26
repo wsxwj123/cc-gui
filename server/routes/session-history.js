@@ -47,7 +47,6 @@ const SESSION_CHANGED = 'SESSION_CHANGED';
 const SESSION_OPERATION_CONFLICT = 'SESSION_OPERATION_CONFLICT';
 const SESSION_PREVIEW_EXPIRED = 'SESSION_PREVIEW_EXPIRED';
 const SESSION_PREVIEW_BUSY = 'SESSION_PREVIEW_BUSY';
-const SESSION_COMPATIBILITY_UNVERIFIED = 'SESSION_COMPATIBILITY_UNVERIFIED';
 const SESSION_BACKUP_FAILED = 'SESSION_BACKUP_FAILED';
 const SESSION_OPERATION_TIMEOUT = 'SESSION_OPERATION_TIMEOUT';
 
@@ -117,27 +116,11 @@ export function previewBucketCount(key, now = Date.now()) {
 // 返回 {ok:false,status,code,error} 或
 //      {ok:true, changed, report, affectedRange, compatibility, requiresNewSession, newContent, extra?}
 //
-// compatibility:'compatible' = 保留下来的历史逐字未改(或只做结构裁剪)且不留下孤立的
-// 工具配对;'unverified' = 无法保证变换后的历史能继续发送 → 提交一律拒绝(数据保护)。
-
-// 工具配对完整性:保留段里每个 tool_use 都要有配对的 tool_result。
-function pairingIntact(lines) {
-  const uses = new Set();
-  const results = new Set();
-  for (const line of lines) {
-    if (!line || !line.trim()) continue;
-    let obj;
-    try { obj = JSON.parse(line); } catch { continue; }
-    const content = Array.isArray(obj?.message?.content) ? obj.message.content : null;
-    if (!content) continue;
-    for (const block of content) {
-      if (block?.type === 'tool_use' && block.id) uses.add(block.id);
-      if (block?.type === 'tool_result' && block.tool_use_id) results.add(block.tool_use_id);
-    }
-  }
-  for (const id of uses) if (!results.has(id)) return false;
-  return true;
-}
+// compatibility 是保留字段:五个操作都返回 'compatible',已不表达任何判定,调用方不要据此分支
+// (以后整理接口时删除)。保留段里没有结果的工具调用 —— 记录里本来就有的,或这次截断把调用和
+// 结果拆开的 —— 不拒绝,也不删改、不补写结果,续接时由命令行自行处理:2026-11-26 用命令行
+// 2.1.331 实测,落在末尾的调用由命令行补一条标为出错的结果,落在中间的整次丢掉,续接都不报错。
+// 若将来某个操作确实无法保证改写后的历史还能继续发送,需要在提交处重新设闸,并同步前端的失败原因文案。
 
 function parseJsonl(text) {
   return String(text || '').split('\n').map((line) => {
@@ -197,7 +180,7 @@ const OPS = {  trim: {
         changed: newContent !== normalized(raw),
         newContent,
         requiresNewSession,
-        compatibility: pairingIntact(kept) ? 'compatible' : 'unverified',
+        compatibility: 'compatible',
         affectedRange: { kind: 'lines', fromLine: cutIdx, toLine: lines.length },
         // 这几项描述截断位置(按 cutIdx 与原文行数推算);截掉段里的标题类记录会被原样补回末尾,
         // 不从这里扣,也不按补回后的 kept 长度算。
@@ -275,7 +258,7 @@ const OPS = {  trim: {
         changed: newContent !== normalized(raw),
         newContent,
         requiresNewSession,
-        compatibility: pairingIntact(r.keptLines) ? 'compatible' : 'unverified',
+        compatibility: 'compatible',
         affectedRange: { kind: 'lines', fromLine: r.removedFromLine, toLine: r.totalLines },
         report: {
           op: 'trim-before-tool',
@@ -621,12 +604,6 @@ async function runSubmitLocked(entry) {
   if (isSessionRunning(sid)) {
     return { ok: false, status: 409, code: SESSION_RUNNING, error: '该会话有回合正在运行,请先停止再做历史操作' };
   }
-  if (entry.compatibility !== 'compatible') {
-    return {
-      ok: false, status: 409, code: SESSION_COMPATIBILITY_UNVERIFIED,
-      error: '该变换的签名兼容性无法验证,已拒绝改写(可保留原始继续,或用官方新会话入口)',
-    };
-  }
 
   // 关闭常驻空闲进程(原 trim/strip 同判据:它的内存上下文与改写后的 jsonl 已分叉)。
   // 【为什么这里要认下自己的写入】关闭动作会让 CLI 落一笔收尾记录 —— 旧顺序(先备份、
@@ -714,7 +691,7 @@ async function runSubmitLocked(entry) {
   });
 }
 
-/** 提交入口:令牌/参数/版本/兼容性四道检查,同预览并发共用一次执行。 */
+/** 提交入口:令牌/参数/版本三道检查,同预览并发共用一次执行。 */
 async function submitPreview({ op, sid, projectHash, principal, params, previewToken, baseVersion }) {
   const entry = previews.get(previewToken);
   const now = Date.now();

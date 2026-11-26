@@ -64,7 +64,7 @@ secret/password/cookie/authorization/api-key/resume-token/access-token 之类字
 | R25-13 运行中 → 409 SESSION_RUNNING | 需要"回合正在跑"的会话；隔离实例的回合秒级结束 | 把一个 provider 指向只接受 TCP 不答的端点后发一条消息，在挂起期间跑该用例（填 `runningSession`） |
 | R25-17 压缩摘要 | 摘要要真实模型产出 | 设 `R2528_ALLOW_MODEL=1` + 有真实模型 |
 | R25-24 越权 403 | 回环实例只有一个完全授权主体 | 第二主体 + `secondPrincipal`（含 `backupViewPathTemplate`，合同未固定读备份路由） |
-| R25-25 兼容性未验证 409 | 需要一个"服务端判定无法验证签名兼容"的会话 | 用旧账号/跨模型历史，填 `incompatibleSession` |
+| R25-25 含没有结果的调用的会话可回滚 | 用例自带合成会话(写进清单 `dataRoot` 下的家目录),不再需要 `incompatibleSession` 清单段 | 只需 `fixture-manifest.local.json` 里的 `dataRoot`;缺清单时仍报 `ENVIRONMENT_BLOCKED` |
 | R25-26/27 查看备份 UI | 合同没固定发起历史操作的 UI 入口 | 填 `historyUi.opEntryName`（可加 `confirmNames`） |
 | R26-01/02 | 入口是仓库外脚本（`spawn-worker.sh`），跑起来会动用户的常驻 worker | `workerEntry.readonlyCommand`（只读，如该脚本的 `--help`）/ `workerDuplicateStart`（可丢弃目标） |
 | R27-01/02 | HDSI/Brain 是仓库外部署 | `bridge.baseURL` + 变更前记录的 `/health` 形状基线 |
