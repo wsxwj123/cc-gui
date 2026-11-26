@@ -124,11 +124,9 @@ export async function runHistoryOpSettled(sessionId, op, params = {}, {
 }
 
 // r205:回滚的裁剪失败时,能认出的失败代码对应的原因(写成用户看得懂的话,能做的下一步一并写上)。
-// SESSION_COMPATIBILITY_UNVERIFIED 对裁剪只有一个来源:裁开后保留段里有 tool_use 等不到它的 tool_result。
 const TRIM_FAILURE_REASONS = Object.freeze({
   SESSION_RUNNING: '原因：这一轮还没停下来（会话里可能有后台任务在跑）。稍等几秒再点一次回滚。',
   SESSION_NOT_FOUND: '原因：会话记录里找不到这条消息。',
-  SESSION_COMPATIBILITY_UNVERIFIED: '原因：从这条消息处裁开会拆散一次工具调用和它的结果，为了不损坏会话没有裁。可以回滚到更早的一条消息。',
   SESSION_CHANGED: '原因：裁剪时会话记录还在写入新内容。稍等几秒再点一次回滚。',
 });
 
