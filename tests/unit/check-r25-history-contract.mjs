@@ -57,7 +57,7 @@ const RAW = [user(U1, '第一条', 1), asst('a1', U1, 2), user(U2, '第二条', 
   assert.equal(missing.code, 'SESSION_NOT_FOUND', 't2: 未知锚点 code');
 }
 
-// ── t3 strip-thinking:只删思考块,正文一字不动;孤立配对会被标 unverified ──
+// ── t3 strip-thinking:只删思考块,正文一字不动;保留段里没有结果的 tool_use 不再拦回滚(r215) ──
 {
   const withThinking = [
     user(U1, '问题', 1),
@@ -79,14 +79,15 @@ const RAW = [user(U1, '第一条', 1), asst('a1', U1, 2), user(U2, '第二条', 
   assert.equal(r2.changed, false, 't3: 纯 thinking 行不剥离(保留原样)');
   assert.equal(r2.report.skippedThinkingOnly, 1, 't3: 报告跳过的纯思考行');
 
-  // tool_use 没配 tool_result → 结构不完整 → 提交必须被拒(unverified)
+  // 保留段里有一条没有 tool_result 的 tool_use:r215 起放行,保留段原样不动(含那条 tool_use 行),不再标 unverified
   const orphan = [
     line({ type: 'assistant', uuid: 'a1', timestamp: at(1), message: { content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] } }),
     user(U2, '后续', 2),
   ].join('\n') + '\n';
   const r3 = applyHistoryOp('trim', orphan + user(U1, '尾', 3) + '\n', { uuid: U1 });
   assert.equal(r3.ok, true, 't3: 可在尾消息处截断');
-  assert.equal(r3.compatibility, 'unverified', 't3: 留下孤立 tool_use → 兼容性未验证');
+  assert.equal(r3.compatibility, 'compatible', 't3: 留下没有结果的 tool_use → r215 起判为 compatible(不再拦回滚)');
+  assert.equal(r3.newContent, orphan, 't3: 新内容应等于原文锚点行之前的字节(含那条没有结果的 tool_use 行,逐字节原样)');
 }
 
 // ── t4 trim-before-tool / repair:锚点与报告 ────────────────────────────

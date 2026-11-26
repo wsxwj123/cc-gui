@@ -7,6 +7,9 @@
 // 观测手段：公开 HTTP（/api/sessions/:sid/{trim,compact-segment,trim-before-tool,strip-thinking,
 // repair-official-compat}）与公开 messages 读回。文件级版本用响应里的 baseVersion/resultVersion
 // 比较，不读私有 JSONL。
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { test, expect } from '@playwright/test';
 import * as rt from './helpers/r2528-runtime.mjs';
 
@@ -497,26 +500,40 @@ test.describe('R25 历史变换与官方兼容（HTTP）', () => {
     rt.expectJsonError(result, { status: 403 });
   });
 
-  test('R25-25 兼容性无法验证时 409 SESSION_COMPATIBILITY_UNVERIFIED 且零会话改写', async ({ request }) => {
-    const section = rt.fixtureSection('incompatibleSession');
+  test('R25-25 保留部分含一条没有结果的 tool_use:预览 compatible,提交 200 带备份引用,新内容是截断点之前的原文', async ({ request }) => {
+    // r215 起:没有结果的调用不再拦回滚。用例自己在隔离实例的数据目录(清单 dataRoot 下的家目录)里写一份合成会话,不再依赖 incompatibleSession。
+    const { manifest } = rt.getRuntime({ requireManifest: true });
     const baseURL = rt.getRuntime().baseURL;
-    const before = await rt.sessionSnapshot(request, baseURL, section.sessionId, section.projectHash);
-    const anchor = rt.anchorFor(before, section.anchorMarker);
+    const projectHash = 'r2528-r25-25-synthetic';
+    const sessionId = crypto.randomUUID();
+    const dir = path.join(manifest.dataRoot, 'home', '.claude', 'projects', projectHash);
+    const file = path.join(dir, `${sessionId}.jsonl`);
+    const cwd = rt.fixtureWorkspacePath();
+    const rec = (o) => JSON.stringify({ isSidechain: false, userType: 'external', cwd, sessionId, version: '2.1.331', ...o });
+    const u1 = crypto.randomUUID(); const a1 = crypto.randomUUID(); const u2 = crypto.randomUUID(); const a2 = crypto.randomUUID();
+    const kept = [
+      rec({ parentUuid: null, type: 'user', message: { role: 'user', content: 'R2528_R25_25 问题一' }, uuid: u1, timestamp: '2026-11-20T10:00:01.000Z' }),
+      rec({ parentUuid: u1, type: 'assistant', message: { id: 'msg_r2528_25', type: 'message', role: 'assistant', model: 'claude-sonnet-4-5', content: [{ type: 'tool_use', id: 'toolu_r2528_25', name: 'Bash', input: { command: 'echo x' } }], stop_reason: 'tool_use', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }, uuid: a1, timestamp: '2026-11-20T10:00:02.000Z' }),
+    ];
+    const cut = [
+      rec({ parentUuid: a1, type: 'user', message: { role: 'user', content: 'R2528_R25_25 问题二' }, uuid: u2, timestamp: '2026-11-20T10:00:03.000Z' }),
+      rec({ parentUuid: u2, type: 'assistant', message: { id: 'msg_r2528_26', type: 'message', role: 'assistant', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: '回答' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }, uuid: a2, timestamp: '2026-11-20T10:00:04.000Z' }),
+    ];
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, `${[...kept, ...cut].join('\n')}\n`);
 
-    const preview = await rt.postHistoryOp(request, baseURL, section.sessionId, 'trim', {
-      projectHash: section.projectHash, uuid: anchor, dryRun: true,
-    });
+    const preview = await rt.postHistoryOp(request, baseURL, sessionId, 'trim', { projectHash, uuid: u2, dryRun: true });
     expectSuccess(preview, 'R25-25 预览');
     rt.expectPreviewEnvelope(preview.body);
-    expect(preview.body.compatibility, '无法验证兼容的预览必须把 compatibility 标成未验证').not.toBe('compatible');
+    expect(preview.body.compatibility, '保留部分里没有结果的调用不再让预览变成未验证').toBe('compatible');
 
-    const submit = await rt.postHistoryOp(request, baseURL, section.sessionId, 'trim', {
-      projectHash: section.projectHash, uuid: anchor, dryRun: false,
-      baseVersion: preview.body.baseVersion, previewToken: preview.body.previewToken,
+    const submit = await rt.postHistoryOp(request, baseURL, sessionId, 'trim', {
+      projectHash, uuid: u2, dryRun: false, baseVersion: preview.body.baseVersion, previewToken: preview.body.previewToken,
     });
-
-    rt.expectJsonError(submit, { status: 409, code: 'SESSION_COMPATIBILITY_UNVERIFIED' });
-    const after = await rt.sessionSnapshot(request, baseURL, section.sessionId, section.projectHash);
-    rt.expectNoSessionWrite(before, after, 'R25-25 兼容性拒绝');
+    expectSuccess(submit, 'R25-25 提交');
+    rt.expectSubmitEnvelope(submit.body);
+    expect(submit.body.backupRef.length, '提交应带非空的备份引用').toBeGreaterThan(0);
+    expect(JSON.stringify([preview.body, submit.body]), '响应里不应再出现 SESSION_COMPATIBILITY_UNVERIFIED').not.toContain('SESSION_COMPATIBILITY_UNVERIFIED');
+    expect(fs.readFileSync(file, 'utf8'), '新内容应是截断点之前的原文(含没有结果的 tool_use 行),逐字节相同').toBe(`${kept.join('\n')}\n`);
   });
 });

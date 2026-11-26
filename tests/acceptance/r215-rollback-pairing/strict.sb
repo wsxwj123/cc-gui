@@ -1,0 +1,6 @@
+(version 1)
+(allow default)
+; 真实命令行专用沙箱:默认禁止一切出站网络连接,只放行本机假上游端口(6916)。
+; 后写的规则优先:先全部拒绝,再单独放行假上游。本机套接字通信不受影响。
+(deny network-outbound (remote ip "*:*"))
+(allow network-outbound (remote ip "localhost:6916"))
