@@ -83,10 +83,11 @@ function writeStatus() {
 let lastUuid = null;
 let interruptRequested = false;
 
-function transcriptUser(text) {
+function transcriptUser(text, userUuid) {
   // 新会话(不是 --resume 起的)第一次落盘时,先写一行 summary。
   if (lastUuid === null && !argOf('--resume')) append({ type: 'summary', summary: String(text || '').slice(0, 40) || '新会话', leafUuid: crypto.randomUUID() });
-  const uuid = crypto.randomUUID();
+  // r216:标准输入消息带非空字符串 uuid 时,提问行沿用它(照真实命令行 2.1.331);没有时随机
+  const uuid = (typeof userUuid === 'string' && userUuid) ? userUuid : crypto.randomUUID();
   append({
     parentUuid: lastUuid, promptId: 'r192-fake', type: 'user', isMeta: false,
     message: { role: 'user', content: text },
@@ -127,7 +128,7 @@ async function runTitleRound() {
   out({ type: 'result', subtype: 'success', is_error: false, session_id: sid, uuid: crypto.randomUUID(), result: '短标题', duration_ms: 10, num_turns: 1, total_cost_usd: 0, usage: USAGE });
 }
 
-async function runRound(userText) {
+async function runRound(userText, userUuid) {
   if (TITLE_GEN) { await runTitleRound(); return; }
   const sc = readScenario();
   interruptRequested = false;
@@ -135,7 +136,7 @@ async function runRound(userText) {
   writeStatus();
 
   // 收到用户消息立刻把提示词写进会话文件(不受任何开关影响)。
-  transcriptUser(userText);
+  transcriptUser(userText, userUuid);
 
   const interruptedEarly = await sleepInterruptible(sc.startDelayMs);
   status.openedAt = Date.now();
@@ -216,7 +217,7 @@ let running = false;
 async function pump() {
   if (running) return;
   running = true;
-  while (queue.length) await runRound(queue.shift());
+  while (queue.length) { const it = queue.shift(); await runRound(it.text, it.uuid); }
   running = false;
 }
 
@@ -232,7 +233,7 @@ rl.on('line', (line) => {
   }
   if (msg.type !== 'user') return;
   const c = msg.message && msg.message.content;
-  queue.push(typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => b.text || '').join('') : ''));
+  queue.push({ text: typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => b.text || '').join('') : ''), uuid: msg.uuid });
   void pump();
 });
 await new Promise((resolve) => rl.on('close', resolve));

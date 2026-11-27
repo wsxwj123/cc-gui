@@ -220,20 +220,25 @@ caseTest('P5 发送前快照还没拍完就回退新发的消息:无失败提示
   expect(await cardCount(page, p), 'P5:界面上只应有重发的这一条').toBe(1);
 });
 
-// P6:POST /api/chat 已发出、后端还没收到时回退(只拦第一次),回退完成后放行。「仅回退消息」会在裁剪后把这条再发一次(不拦)。
+// P6:POST /api/chat 已发出、后端还没收到时回退(只拦第一次)。「仅回退消息」会在裁剪后把这条再发一次(不拦)。
+// 接口没有规定重发要不要等原请求返回,所以放行条件 = 看到第二次 POST /api/chat,或原请求被拦满 10 秒,先到者为准。
+// 放行前把假命令行切到慢回合(20 段 × 500 毫秒):「重发先发出」时,原请求到达服务端时重发那一轮还在进行,覆盖「会话正忙时用已撤回的编号发送同样回 409 CHAT_MESSAGE_WITHDRAWN」。
 caseTest('P6 发送请求已发出后端还没收到时回退:放行后被拦的那次应答 409 CHAT_MESSAGE_WITHDRAWN,无失败提示,命令行只收到回退后重发的那一条', async (page, ctx) => {
   const p = `${ctx.marker} 请求在途时回退`;
   await ui.openCtxSession(page, ctx);
   const chat = trackChat(page);
   let release; const gate = new Promise((r) => { release = r; });
   let n = 0;
-  await page.route(/\/api\/chat$/, async (route) => { if (route.request().method() === 'POST') { n += 1; if (n === 1) await gate; } await route.continue(); });
+  let heldAt = 0;
+  await page.route(/\/api\/chat$/, async (route) => { if (route.request().method() === 'POST') { n += 1; if (n === 1) { heldAt = Date.now(); await gate; } } await route.continue(); });
   await ui.sendMessage(page, p);
+  writeScenario({ chunkCount: 20, chunkIntervalMs: 500, appendFile: null }); // 慢回合:重发那一轮要持续约 10 秒
   await ui.pickRollbackItem(page, p, ui.ROLLBACK_MESSAGE, { what: 'P6' });
+  await expect.poll(() => chat.bodies.length >= 2 || (heldAt > 0 && Date.now() - heldAt >= 10_000), { message: 'P6:应在看到第二次 POST /api/chat 或原请求被拦满 10 秒时放行', timeout: 30_000, intervals: [100] }).toBe(true);
+  release();
   await expect.poll(() => chat.bodies.length, { message: 'P6:回退后应又发出一次 POST /api/chat(重发)', timeout: 30_000 }).toBeGreaterThanOrEqual(2);
   await expect.poll(() => stdinLog(ctx.workspaceName).filter((e) => e.text === p).length, { message: 'P6:重发应交给命令行', timeout: 20_000 }).toBe(1);
   expect(await ui.bodyText(page), 'P6:页面不应出现「会话记录裁剪失败」').not.toContain(ui.TRIM_FAILED);
-  release();
   await expect.poll(() => chat.responses.filter((r) => r.status === 409).length, { message: 'P6:放行后被拦的那次应答 409', timeout: 20_000 }).toBe(1);
   const w = chat.responses.find((r) => r.status === 409);
   expect(w.json && w.json.code, 'P6:应答代码').toBe('CHAT_MESSAGE_WITHDRAWN');

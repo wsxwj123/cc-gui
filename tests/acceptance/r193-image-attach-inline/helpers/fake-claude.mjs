@@ -107,14 +107,15 @@ let interruptRequested = false;
 let roundActive = false;
 const mergedSteers = []; // 本回合里并入的 uuid,result 之后吐 completed
 
-function transcriptUser(content) {
+function transcriptUser(content, userUuid) {
   // 新会话(不是 --resume 起的)第一次落盘:先写 summary 与两行 queue-operation,使回合开头至少 3 行(侧栏才会列出;取自 r190)。
   if (lastUuid === null && !argOf('--resume')) {
     append({ type: 'summary', summary: textOf(content).slice(0, 40) || '新会话', leafUuid: crypto.randomUUID() });
     append({ type: 'queue-operation', operation: 'enqueue', timestamp: stamp(), sessionId: sid, content: textOf(content) });
     append({ type: 'queue-operation', operation: 'dequeue', timestamp: stamp(), sessionId: sid });
   }
-  const uuid = crypto.randomUUID();
+  // r216:标准输入消息带非空字符串 uuid 时,提问行沿用它(照真实命令行 2.1.331);没有时随机。并入消息走 transcriptQueuedCommand,不经这里
+  const uuid = (typeof userUuid === 'string' && userUuid) ? userUuid : crypto.randomUUID();
   const images = Array.isArray(content) ? content.filter((b) => b && b.type === 'image').length : 0;
   append({
     parentUuid: lastUuid, promptId: 'r193-fake', type: 'user', isMeta: false,
@@ -214,7 +215,7 @@ async function runRoundInner({ content, uuid }) {
 
   if (uuid) lifecycle('started', uuid);
   // 收到用户消息立刻把提示词写进会话文件。
-  transcriptUser(content);
+  transcriptUser(content, uuid);
 
   const interruptedEarly = await sleepInterruptible(sc.startDelayMs);
   status.openedAt = Date.now();

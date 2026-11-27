@@ -75,9 +75,10 @@ const assistantMsg = (text) => ({ id: `msg_r118_${crypto.randomBytes(4).toString
   content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: usageNow() });
 const say = (text) => { const msg = assistantMsg(text); out({ type: 'assistant', session_id: sid, uuid: crypto.randomUUID(), parent_tool_use_id: null, message: msg }); append({ ...base(), type: 'assistant', uuid: crypto.randomUUID(), parentUuid: null, message: msg }); };
 
-async function round(userText) {
+async function round(userText, userUuid) {
   append({ type: 'summary', summary: String(userText || '').slice(0, 40) || '新会话', leafUuid: crypto.randomUUID() });
-  append({ ...base(), type: 'user', uuid: crypto.randomUUID(), parentUuid: null, message: { role: 'user', content: userText } });
+  // r216:标准输入消息带非空字符串 uuid 时,提问行沿用它(照真实命令行 2.1.331);没有时随机
+  append({ ...base(), type: 'user', uuid: (typeof userUuid === 'string' && userUuid) ? userUuid : crypto.randomUUID(), parentUuid: null, message: { role: 'user', content: userText } });
   out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', uuid: crypto.randomUUID() });
 
   try { fs.unlinkSync(phaseFile('chunk')); fs.unlinkSync(phaseFile('done')); fs.unlinkSync(phaseFile('go')); } catch { /* 本来就没有 */ }
@@ -111,14 +112,14 @@ if (printArg && !argv.includes('--input-format')) { await round(printArg); proce
 // stdin 不能挡在回合里(控制请求要随时能答),用"回调 + 队列"
 const queue = [];
 let running = false;
-const pump = async () => { if (running) return; running = true; while (queue.length) { await waitGate(sid); await round(queue.shift()); } running = false; };
+const pump = async () => { if (running) return; running = true; while (queue.length) { await waitGate(sid); const it = queue.shift(); await round(it.text, it.uuid); } running = false; };
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   let msg; try { msg = JSON.parse(line); } catch { return; }
   if (msg.type === 'control_request') { out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } }); return; }
   if (msg.type !== 'user') return;
   const c = msg.message && msg.message.content;
-  queue.push(typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => b.text || '').join('') : ''));
+  queue.push({ text: typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => b.text || '').join('') : ''), uuid: msg.uuid });
   void pump();
 });
 rl.on('close', () => process.exit(0));
