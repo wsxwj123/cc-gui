@@ -9,6 +9,7 @@
 #
 # 端口:后端 6923、开发服务器 6924(写死);启动前用 lsof 确认空闲,被占就退出。硬拒 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799。
 # 隔离:HOME 与 USERPROFILE 指到本套件 .artifacts/runtime-data/home;后端带 tests/unit/q8-helpers/cu-preload.mjs 预加载;
+#       快照大小阈值注入成 64 KB(CGUI_CHECKPOINT_MAX_BYTES,同 r120):只有带 big.bin 的大目录夹具会弹「要不要保存快照」的询问(P5 用),其余用例的工作区只有几个字节,不受影响;
 #       后端套 sandbox-exec(禁一切对外网络与 /usr/bin/security);PATH 最前面挂假 claude;ANTHROPIC_* / CU_ALLOW_* 全部剥掉。
 # 收尾:kill 只按 .artifacts/pids 里记录的 pid,绝不 pkill / 不按端口或进程名去杀。
 # 本套件不要和别的验收套件同时运行,也不要同时跑两份。
@@ -65,6 +66,7 @@ env -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_MODEL -u ANTHROPI
   HOME="$ROOT/home" USERPROFILE="$ROOT/home" CU_TEST_HOME="$ROOT/home" PORT="$BPORT" \
   PATH="$ART/fakebin:$PATH" \
   CGUI_FAKE_CLAUDE_DIR="$ROOT/home/fake-claude" CGUI_DISABLE_FILE_WATCHER=1 \
+  CGUI_CHECKPOINT_MAX_BYTES=65536 \
   nohup sandbox-exec -f "$ART/sandbox.sb" node --import "$WORKTREE/tests/unit/q8-helpers/cu-preload.mjs" "$WORKTREE/server/index.js" > "$ROOT/server.stdout.log" 2> "$ROOT/server.stderr.log" &
 echo "backend $!" >> "$PIDFILE"
 

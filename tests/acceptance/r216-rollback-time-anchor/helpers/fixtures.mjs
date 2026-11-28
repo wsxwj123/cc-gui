@@ -54,6 +54,8 @@ export function seedSession(tag, opt) {
   const cwd = workspaceDir(tag);
   fs.mkdirSync(cwd, { recursive: true });
   fs.writeFileSync(path.join(cwd, 'note.txt'), 'v0\n');
+  // 大目录夹具:opt.bigBytes 给了就在工作区里放一个这么大的文件(须超过 run.sh 注入的快照大小阈值),发送前快照时会弹「要不要保存快照」的询问。
+  if (opt && typeof opt === 'object' && opt.bigBytes) fs.writeFileSync(path.join(cwd, 'big.bin'), Buffer.alloc(opt.bigBytes, 0x61));
   const base = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: sid, version: '2.1.331', gitBranch: '' };
   const u0 = crypto.randomUUID();
   const a0 = crypto.randomUUID();

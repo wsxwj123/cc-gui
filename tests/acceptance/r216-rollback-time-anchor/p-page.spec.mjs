@@ -195,17 +195,30 @@ for (const sk of SKEWS) {
 }
 
 // P5:发送前快照还没拍完就回退(只拦第一次 POST /api/checkpoints,延迟放行)。「仅回退消息」会在裁剪后把这条再发一次。
+// 前提(锁定后修正):新发消息的气泡要等发送前快照返回才画出来,只有「本次页面加载里已回答过一次大目录询问(选保存)」的会话才会立即画出气泡、同时照常发快照请求,
+// 所以用超阈值的大目录工作区(run.sh 注入 64 KB 阈值),先发一条并在询问里选「保存」、等这一轮跑完,再按原步骤拦快照、发 P5 这条、回退。
 caseTest('P5 发送前快照还没拍完就回退新发的消息:无失败提示、没有新备份,原发的那一条始终没交给命令行(只有回退后重发的那一条),会话记录里只有一条', async (page, ctx) => {
   const p = `${ctx.marker} 快照未完成就回退`;
+  const p0 = `${ctx.marker} 先回答询问`;
   await ui.openCtxSession(page, ctx);
+  await ui.sendMessage(page, p0, { waitPost: false });
+  await ui.answerSnapshotPromptSave(page);
+  await ui.waitRoundDone(page, 1);
   let held = 0;
+  let heldBody = null;
   await page.route(/\/api\/checkpoints$/, async (route) => {
-    if (route.request().method() === 'POST') { held += 1; if (held === 1) await new Promise((r) => setTimeout(r, 8_000)); }
+    if (route.request().method() === 'POST') {
+      held += 1;
+      if (held === 1) { try { heldBody = JSON.parse(route.request().postData() || 'null'); } catch { /* 非 JSON */ } await new Promise((r) => setTimeout(r, 8_000)); }
+    }
     await route.continue();
   });
-  const before = readFile(ctx);
+  const before = readFile(ctx); // 基准挪到先发的那一条跑完之后:「原有的会话记录」= 回退前已经在记录里的全部内容(含先发的那一轮)
   const backups = backupsOf(ctx).length;
   await ui.sendMessage(page, p, { waitPost: false });
+  await expect.poll(() => held, { message: 'P5 前提:被拦住的应是 P5 这条消息的发送前快照请求(第一次 POST /api/checkpoints)', timeout: 10_000 }).toBe(1);
+  expect(heldBody && heldBody.promptPreview, 'P5 前提:被拦的快照请求应属于 P5 这条消息(提示文字预览)').toContain(p);
+  expect(heldBody && heldBody.messageUuid, 'P5 前提:被拦的快照请求应带 messageUuid').toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   await ui.pickRollbackItem(page, p, ui.ROLLBACK_MESSAGE, { what: 'P5' });
   await page.waitForTimeout(3_000);
   expect(await ui.bodyText(page), 'P5:页面不应出现「会话记录裁剪失败」').not.toContain(ui.TRIM_FAILED);
@@ -218,7 +231,7 @@ caseTest('P5 发送前快照还没拍完就回退新发的消息:无失败提示
   expect(got.split('\n').filter((l) => l.includes('"enqueue"') && l.includes(p)).length, 'P5:会话记录里这条的入队记录应只有一条').toBe(1);
   expect(backupsOf(ctx).length, 'P5:被回退的这条本来就不在记录里,不应产生新的备份').toBe(backups);
   expect(await cardCount(page, p), 'P5:界面上只应有重发的这一条').toBe(1);
-});
+}, { seed: { bigBytes: 200 * 1024 } });
 
 // P6:POST /api/chat 已发出、后端还没收到时回退(只拦第一次)。「仅回退消息」会在裁剪后把这条再发一次(不拦)。
 // 接口没有规定重发要不要等原请求返回,所以放行条件 = 看到第二次 POST /api/chat,或原请求被拦满 10 秒,先到者为准。

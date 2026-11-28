@@ -116,9 +116,16 @@ const withApiCtx = (fn, opts) => async () => {
 
 /** 「本来就不在」的预览 + 提交(第一条消息的前一条 = prev)。返回 { pv, sub }。 */
 async function absentPreviewAndCommit(ctx, msg, prev) {
-  const total = readFile(ctx).split('\n').length;
+  // 会话开着「下一步提示建议」时,命令行写完回答后服务端还要再等最多约 4 秒,这段时间里这一轮仍算在跑,预览按 3.5.4 回 409 SESSION_RUNNING
+  // (页面的回退遇到它也是重试约 6 秒)。这里同样有上限地重试,等这一轮在服务端结算;其他状态码与应答不重试,照常断言。
+  const deadline = Date.now() + 12_000;
+  let pv = await trim(ctx, { uuid: msg, prevPromptUuid: prev, dryRun: true });
+  while (pv.status === 409 && pv.json?.code === 'SESSION_RUNNING' && Date.now() < deadline) {
+    await new Promise((res) => setTimeout(res, 300));
+    pv = await trim(ctx, { uuid: msg, prevPromptUuid: prev, dryRun: true });
+  }
   const before = readFile(ctx);
-  const pv = await trim(ctx, { uuid: msg, prevPromptUuid: prev, dryRun: true });
+  const total = before.split('\n').length;
   expect(pv.status, `预览状态(${pv.text.slice(0, 200)})`).toBe(200);
   expect(pv.json, '预览应答').toMatchObject({ ok: true, changed: false, requiresNewSession: false, report: absentReport(msg, total), affectedRange: { kind: 'lines', fromLine: total, toLine: total } });
   const sub = await trim(ctx, { uuid: msg, prevPromptUuid: prev, dryRun: false, baseVersion: pv.json.baseVersion, previewToken: pv.json.previewToken });

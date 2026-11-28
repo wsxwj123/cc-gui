@@ -150,6 +150,15 @@ export async function confirmIfAsked(page, timeout = 2_500) {
   return true;
 }
 export const bodyText = (page) => page.locator('body').innerText();
+/** 超大目录的询问(首次遇到超阈值时「要不要保存快照」的那个弹窗;同 r120 的认法)。 */
+export const snapshotPrompt = (page) => page.locator('[role="dialog"],[role="alertdialog"]').filter({ hasText: /是否为这个会话保存快照|保存快照/ }).last();
+/** 等询问弹出并选「保存」(锚定开头,别点到「不保存」)。 */
+export async function answerSnapshotPromptSave(page, timeout = 20_000) {
+  const dlg = snapshotPrompt(page);
+  await expect(dlg, '大目录首次发送应弹出「要不要保存快照」的询问').toBeVisible({ timeout });
+  await dlg.getByRole('button', { name: /^保存/ }).first().click({ timeout: 5_000 });
+  await expect(dlg, '选「保存」后询问应关闭').toHaveCount(0, { timeout: 10_000 });
+}
 
 // ───────────────────────── Checkpoint 时间线 ─────────────────────────
 /** 桌面入口:会话头部「更多会话操作」→「检查点」。幂等。 */
