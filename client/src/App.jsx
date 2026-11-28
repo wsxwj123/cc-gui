@@ -187,6 +187,7 @@ import { localEntryVisible, makeClientTurnId, resolveStopOwner } from './utils/s
 import { localTurnTakenOver, makeTurnIdentityIndex } from './utils/turnIdentity.js';   // r141 渲染期身份闸门
 import { isInitBindingOrigin, isResetBindingOrigin, isCliNoContentPlaceholder, makeProviderModelGuard, paneMessagesOwned, lastRealModelMsg, resolveHistModel, resolveSelectorModel, resolveSendModel } from './utils/routing.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody, chatCwdFor, gateThirdPartyAuto } from './utils/chatRequest.js';
+import { newMessageUuid, prevPromptUuidOf, trackDelivery, untrackDelivery, waitDeliveryGate } from './utils/messageAnchor.js';
 import { promoteDraftArtifacts } from './utils/draftPromotion.js';
 import { migrateOptimisticGoalOwner, optimisticGoalForOwner, parseGoalCommand } from './utils/goal.js';
 import { approvedPlanItems, migrateSessionVisibilityOwner } from './utils/plan.js';
@@ -5536,6 +5537,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 本 if 块外)要引用它们,声明在块内会 ReferenceError 炸掉整轮流式(v0.2.175 回归)。
     let userMsgUuid = null;
     let userMsgTimestamp = null;
+    // r216:本条消息的编号(交给命令行写成提问行的 uuid)与发送前最近一条用户消息的记录编号(回滚时证明「本来就不在」)。
+    // 同上提升到顶层:草稿首发补拍快照(流式循环内)与收尾注销交付(finally)都要用。只有带气泡的发送才有,隐藏发送与重接为 null。
+    let userMessageUuid = null;
+    let userPrevPromptUuid = null;
     if (!reattachPid && !hiddenUserMessage) {
       const cmd = (prompt || '').trim().toLowerCase();
       if (cmd === '/remote-control' || cmd === '/rc' || cmd === 'remote-control') {
@@ -5801,6 +5806,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const deferBubbleForAsk = willAskLargeSnapshot(selectedSession?.sessionId);
     userMsgUuid = 'chat-user-' + Date.now();
     userMsgTimestamp = new Date().toISOString();
+    // r216:每次调用新生成一个编号(自动重试、忙碌退回重排后再发都是新的调用 = 新编号;不从排队条目或 opts 继承:
+    // 命令行对出现过的编号整条忽略)。气泡、发送前快照、草稿补拍快照、请求体都用这一个。前一条的编号在推入本条气泡之前取:
+    // 本窗格本地消息 → 发送开头那份历史;草稿还没有会话编号,不取。登记交付:POST 之前过交付门,回退能拦下还没发出的这次。
+    userMessageUuid = newMessageUuid();
+    userPrevPromptUuid = selectedSession?.sessionId ? prevPromptUuidOf(chatMessagesRef.current, originMessagesAtStart) : null;
+    trackDelivery(userMessageUuid);
     // r146 R1:用户气泡一律带 ownerKey(发起时的会话键)。原来不带,可见性就退化成"本窗格当前
     // 消费的流是谁"(localEntryVisible 无 ownerKey 分支)—— 而气泡在多数会话里是推迟画的(下面
     // deferBubbleForAsk:要等发送前拍快照那一次往返回来),这段时间里切到一个有回合在跑的会话,
@@ -5813,6 +5824,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         uuid: userMsgUuid, type: 'user', ownerKey: bubbleOwnerKey,
         timestamp: userMsgTimestamp, text: prompt,
         checkpointSha: null,
+        // r216:回滚按它定位(uuid 仍是 chat-user-…:多处代码靠这个前缀判断「还没写进记录」)
+        messageUuid: userMessageUuid,
+        ...(userPrevPromptUuid ? { prevPromptUuid: userPrevPromptUuid } : {}),
         // L3: 附件卡片渲染数据。displayText 是去附件标签后的纯文本(气泡显示用),
         // attachments 用于渲染缩略图/文件名卡片。prompt(text)仍是给 CLI 的完整 outbound。
         attachments: meta?.attachments,
@@ -5863,6 +5877,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           clientMessageId: userMsgUuid,
           messageTimestamp: userMsgTimestamp,
           promptPreview: prompt,
+          // r216:新条目记下消息编号(回到检查点按它裁剪、挑快照按它精确命中);前一条编号取不到时不带
+          messageUuid: userMessageUuid,
+          prevPromptUuid: userPrevPromptUuid || undefined,
           allowOversize: oversizeAllowedFor(sel.sessionId) || undefined,   // 本会话已确认过"照存大目录"
         }, snapshotDeps);
         // 用户答完了(或压根没被问):这条消息现在才可以进正文。没推迟过的会话气泡
@@ -6143,6 +6160,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         }
         xsFields = xsClaimed.fields;
       }
+      // r216:交付门 —— 上面全部等待(发送前快照、取服务实例标识、凭据认领)之后、发出 POST 之前。用户在等待期间回退了这条
+      // 在途消息时,门等到裁剪结果:裁剪成功(含「本来就不在」)→ 不发,按「没有发出」静默收尾(界面已由回退处理,
+      // 不画报错、不重试、不入队);裁剪失败 → 照常发出。放行后到下面 fetch 之间没有等待(同一段同步代码)。
+      if (userMessageUuid && !(await waitDeliveryGate(userMessageUuid))) return;
       // r196:请求体由 chatRequest.buildChatRequestBody 组(后台排空共用同一函数,单测锁定同一组输入两边逐字相同;字段含义、
       // 取舍的注释在那里)。各输入取值的时刻与改前相同:档位、模型、思考强度在上面的等待之前取好;常驻、花费上限、genui
       // 开关在这里现读(改前就在请求体字面量里现读)。
@@ -6179,6 +6200,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // r66:genui 渲染开关同时门控"教不教模型这套围栏语法"。关掉时 server 不把
         // 教学段注入系统提示(开关也计入常驻进程复用键,翻完开关不会复用旧系统提示)。
         genui: useStore.getState().genuiRender !== false,
+        // r216:与气泡、发送前快照同一个编号(隐藏发送为 null,请求体与改动前相同)
+        messageUuid: userMessageUuid,
       });
       sentModel = _chatReq.model; // r146 R6:见声明处
       const res = await fetch('/api/chat', {
@@ -6192,6 +6215,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         }),
       });
       const respJson = await res.json();
+      // r216:这条消息已被一次回退判定为「本来就不在会话记录里」并登记撤回,服务端没交给命令行 —— 同交付门拦下的那种,静默收尾。
+      if (res.status === 409 && respJson.code === 'CHAT_MESSAGE_WITHDRAWN') return;
       // r197:初始化超时(504 CHAT_START_TIMEOUT 且带 pid,见 utils/chatStartTimeout.js)= 命令行进程没被结束,这一轮可能还在跑。
       // 不当发送失败(点卡片那条与普通发送一样):不抛错、不画 ❌ 回合,往下照常认领 pid、接这一轮的流,提示在认领处画;
       // 排队的消息由这条流收尾时的既有排空发出(这一轮真正结束:结果到达 / 进程退出 / 静默超时被结束 / 用户点停止)。
@@ -6724,6 +6749,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                   clientMessageId: userMsgUuid,
                   messageTimestamp: userMsgTimestamp,
                   promptPreview: prompt,
+                  // r216:与气泡同一个编号(草稿没有前一条,prevPromptUuid 恒为空、不带)
+                  messageUuid: userMessageUuid || undefined,
+                  prevPromptUuid: userPrevPromptUuid || undefined,
                   allowOversize: oversizeAllowedFor(event.session_id) || undefined,  // 本会话已确认过"照存大目录"
                 };
                 const lateSha = (sha) => {
@@ -8576,6 +8604,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // C1:收尾结束(含中途抛错)一律解锁;归零后 poll 的排队排空恢复接管。
         finalizeInFlightRef.current = Math.max(0, finalizeInFlightRef.current - 1);
         endFinalizing(); // r196
+        untrackDelivery(userMessageUuid); // r216:这次发送到此结束(含任何出口),注销交付登记
         // R13:本端已不再消费任何运行 —— data-run-id 收回(迟到的本流事件不会再写它:
         // 循环已退出)。
         if (isCurrentTurn()) setStreamRunId(null);

@@ -6,6 +6,7 @@
 import { createQueueId, firstDrainableIndex, isDraftQueueKey, withoutBgSendFields } from './steerQueue.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody } from './chatRequest.js';
 import { gateHistModel } from './routing.js';
+import { newMessageUuid } from './messageAnchor.js';
 
 // ── 共享登记:窗格 / 流收尾 / 回退写,BD 读。登记一律返回幂等的注销函数(放 finally / 副作用清理)。─────────────
 const paneDrains = new Map();  // 会话键 → 挂载着的窗格排空者个数
@@ -194,8 +195,11 @@ export function resolveBgHistModel({ histMsg, items, key, providerEpoch = 0, off
   return proc.model;
 }
 
-/** 组后台发送的请求体:与窗格同一个 buildChatRequestBody,只多 queuedDrain:true。state = 状态库此刻的状态。 */
-export function buildBgChatRequest({ key, item, state, items, serverEpoch, clientTurnId } = {}) {
+/**
+ * 组后台发送的请求体:与窗格同一个 buildChatRequestBody,只多 queuedDrain:true。state = 状态库此刻的状态。
+ * messageUuid(r216):这次交付的消息编号(sendOne 每条新生成);不给时请求体与改动前相同。
+ */
+export function buildBgChatRequest({ key, item, state, items, serverEpoch, clientTurnId, messageUuid } = {}) {
   const st = state || {};
   const official = (st.currentProvider?.providerHint || 'anthropic') === 'anthropic';
   const text = String(item?.text ?? '');
@@ -212,6 +216,7 @@ export function buildBgChatRequest({ key, item, state, items, serverEpoch, clien
     modelEffortMeta: st.modelEffortMeta,
     addDirs: st.addDirs, globalRead: st.globalRead, keepAlive: st.persistentChat, maxBudgetUsd: st.maxBudgetUsd,
     promptSuggestions: st.promptSuggestions, genui: st.genuiRender,
+    messageUuid,
   });
   return { body: { ...built.body, queuedDrain: true }, autoDowngraded: built.autoDowngraded, model: built.model };
 }
@@ -380,7 +385,8 @@ export function createBackgroundDrainer(deps = {}) {
         let epoch = null;
         try { epoch = await getServerEpoch(); } catch {}
         if (!live(g)) return;
-        const next = { ...body, serverEpoch: epoch || undefined };
+        // r216:换一个新的消息编号 —— 旧编号可能已被命令行收下,再用会被它整条忽略。同一 clientTurnId 的其余重发沿用原请求体。
+        const next = { ...body, serverEpoch: epoch || undefined, messageUuid: newMessageUuid() };
         bodies.set(queueId, next);
         return deliver(key, queueId, next, 'resend', resends, g);
       }
@@ -405,6 +411,9 @@ export function createBackgroundDrainer(deps = {}) {
     const list = st().messageQueue?.[key] || [];
     if (list[firstDrainableIndex(list, t)]?.queueId !== queueId) return;
     const bgTurnId = newTurnId();
+    // r216:这次交付的消息编号:快照条目与请求体同一个(回滚已落盘的这条时按它精确挑中快照)。每次 sendOne 新生成,
+    // 不进队列条目;没有气泡,不带 prevPromptUuid、不登记交付。
+    const messageUuid = newMessageUuid();
     const marked = st().markBgSending(key, queueId, { bgTurnId, bgStartedAt: t });
     if (!marked) return; // 写不进 / 已不是可发的队首:这一拍放弃
     // 文件快照(与窗格同一个 POST /api/checkpoints,不弹窗):目录太大、这个会话还没做过选择 → 先不在后台发,条目退回原位
@@ -415,6 +424,7 @@ export function createBackgroundDrainer(deps = {}) {
         snap = await preflightSnapshot({
           sessionId: key, cwd: marked.owner?.cwd, label: `before: ${String(marked.text).slice(0, 60)}`,
           clientMessageId: bgTurnId, messageTimestamp: new Date(t).toISOString(), promptPreview: marked.text,
+          messageUuid,
         });
       } catch { snap = null; }
       if (!live(g)) return;
@@ -448,7 +458,7 @@ export function createBackgroundDrainer(deps = {}) {
       st().settleBgSend(key, queueId, { kind: 'release' });
       return;
     }
-    const req = buildBgChatRequest({ key, item: marked, state: st(), items, serverEpoch, clientTurnId: bgTurnId });
+    const req = buildBgChatRequest({ key, item: marked, state: st(), items, serverEpoch, clientTurnId: bgTurnId, messageUuid });
     if (req.autoDowngraded) {
       try { st().setPermissionMode('default', key); } catch {}
       leaveNotice(key, AUTO_DOWNGRADE_NOTICE);
