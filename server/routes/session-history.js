@@ -22,6 +22,10 @@ import { repairOfficialCompat } from '../utils/session-repair.js';
 import { sessionTitleLinesAfter } from '../utils/session-title-carry.js';
 import { markSessionBusy, cleanupAfterHistoryOp, discardPartialBackup } from '../services/history-backup-retention.js';
 import {
+  isGiven, isRefId, markMessageWithdrawn,
+  ANCHOR_AMBIGUOUS_CODE, ANCHOR_AMBIGUOUS_ERROR, PREV_PROMPT_UUID_FORMAT_ERROR, PREV_PROMPT_UUID_WITH_TIMESTAMP_ERROR,
+} from '../utils/message-anchor.js';
+import {
   claudeSpawn, cleanChildEnv, safeModelArg, closePersistentForSession, getActiveChatProcesses,
 } from './chat.js';
 import {
@@ -139,10 +143,134 @@ export function closeWriteAbsorbable({ prevRaw, freshRaw, idleSlotsClosed } = {}
   return freshRaw.length >= prevRaw.length && freshRaw.startsWith(prevRaw);
 }
 
+// ── trim 的定位规则(r216,接口 3.0 / 3.5)──────────────────────────────────────
+// 一行 → 记录对象。空行、解析不了、解析出来不是对象(如一行 `null`)都返回 null。
+function recordOfLine(line) {
+  if (!line.trim()) return null;
+  try {
+    const obj = JSON.parse(line);
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : null;
+  } catch { return null; }
+}
+
+// 无编号记录 = 根本没有 uuid 字段(排队记录、last-prompt、cost-state、标题类等)。uuid 字段在、却不是非空字符串的
+// 记录不算无编号:附带前缀遇到它就停(宁可少截)。
+function lacksRecordUuid(obj) {
+  return !Object.prototype.hasOwnProperty.call(obj, 'uuid');
+}
+
+// 消息自带记录:命令行处理一条消息、写它的提问行之前可能先写的带编号记录,只限这四类(实验 E5、E6)。
+function isMessageOwnRecord(obj) {
+  if (obj.type === 'user') return obj.isMeta === true || obj.isCompactSummary === true;
+  if (obj.type === 'attachment') return true;
+  return obj.type === 'system' && obj.subtype === 'compact_boundary';
+}
+
+// 提问行:非 isMeta 的 user 记录,内容是非空白字符串,或至少含一个不是 tool_result 的块。
+function isPromptRecord(obj) {
+  if (!obj || obj.type !== 'user' || obj.isMeta === true) return false;
+  const content = obj.message?.content;
+  if (typeof content === 'string') return content.trim() !== '';
+  return Array.isArray(content) && content.some((block) => block?.type !== 'tool_result');
+}
+
+function isEnqueueRecord(obj) {
+  return !!obj && obj.type === 'queue-operation' && obj.operation === 'enqueue';
+}
+
+/**
+ * 附带前缀:锚点在第 anchorIdx 行,返回截断起点 S(命令行为这条消息写在提问行前面的排队记录等一并截掉)。
+ * 从锚点上一行往前看,空行跳过、解析不了的行即停:
+ *   ① 还没遇到出队记录:无编号记录、消息自带记录都越过;遇到入队记录 → 从它截;遇到出队记录(或入队以外的其他
+ *      queue-operation)→ 记下,转 ②;遇到其他带编号记录即停。
+ *   ② 出队记录之后只越过无编号记录;遇到入队记录 → 从它截;遇到任何带编号记录即停。
+ * 有入队取入队,否则有出队取出队,都没有取锚点本身(途中越过的记录一条也不截)。
+ * 出队记录是命令行开始处理这条消息时才写的,它与提问行之间不会有上一轮的记录;所以消息自带记录只在 ① 里越过,
+ * 回合进行中送达的消息(入队记录写在上一轮中间)只截到出队记录,上一轮的内容不会被带走。
+ */
+function trimPrefixStart(lines, anchorIdx) {
+  let dequeueIdx = -1;
+  for (let i = anchorIdx - 1; i >= 0; i -= 1) {
+    if (!lines[i].trim()) continue;
+    const obj = recordOfLine(lines[i]);
+    if (!obj) break;
+    if (obj.type === 'queue-operation') {
+      if (obj.operation === 'enqueue') return i;
+      if (dequeueIdx === -1) { dequeueIdx = i; continue; }
+    }
+    if (lacksRecordUuid(obj)) continue;
+    if (dequeueIdx === -1 && isMessageOwnRecord(obj)) continue;
+    break;
+  }
+  return dequeueIdx !== -1 ? dequeueIdx : anchorIdx;
+}
+
+// 从第 cutIdx 行(含)截到末尾。截掉段里的标题类记录按组取最新一条原样接回末尾(理由见 session-title-carry.js);
+// 没有时补回空数组,结果与只截断逐字节相同。
+function trimCutResult(raw, lines, cutIdx, anchor) {
+  const kept = lines.slice(0, cutIdx).concat(sessionTitleLinesAfter(lines, cutIdx));
+  const newContent = normalized(kept.join('\n'));
+  const requiresNewSession = !hasRealConversationLine(kept);
+  return {
+    ok: true,
+    changed: newContent !== normalized(raw),
+    newContent,
+    requiresNewSession,
+    compatibility: 'compatible',
+    affectedRange: { kind: 'lines', fromLine: cutIdx, toLine: lines.length },
+    // 这几项描述截断位置(按 cutIdx 与原文行数推算);截掉段里的标题类记录会被原样补回末尾,
+    // 不从这里扣,也不按补回后的 kept 长度算。
+    report: {
+      op: 'trim',
+      anchor,
+      removedFromLine: cutIdx,
+      removedRecords: lines.length - cutIdx,
+      keptRecords: cutIdx,
+    },
+  };
+}
+
+// uuid 锚点:编号重复 → 409 不截;恰好一条 → 按附带前缀截;找不到 → 有证明时判「本来就不在」(不改内容),否则 404。
+function trimByUuid(raw, params) {
+  const lines = String(raw).split('\n');
+  const records = lines.map(recordOfLine);
+  const anchor = { kind: 'uuid', uuid: params.uuid };
+  let anchorIdx = -1;
+  for (let i = 0; i < records.length; i += 1) {
+    if (records[i]?.uuid !== params.uuid) continue;
+    if (anchorIdx !== -1) return { ok: false, status: 409, code: ANCHOR_AMBIGUOUS_CODE, error: ANCHOR_AMBIGUOUS_ERROR };
+    anchorIdx = i;
+  }
+  if (anchorIdx !== -1) return trimCutResult(raw, lines, trimPrefixStart(lines, anchorIdx), anchor);
+  // 「本来就不在」的证明:发送前最近一条提问(prevPromptUuid)在记录里,且它之后既没有提问行、也没有入队记录 ——
+  // 命令行对读到的每条输入都先写入队记录,所以这条消息确实没被写下。取错「前一条」只会让它之后多出别的记录 → 判不出 → 404。
+  const prevIdx = params.prevPromptUuid ? records.findIndex((obj) => obj?.uuid === params.prevPromptUuid) : -1;
+  if (prevIdx !== -1) {
+    let laterMessage = false;
+    for (let i = prevIdx + 1; i < records.length && !laterMessage; i += 1) {
+      laterMessage = isPromptRecord(records[i]) || isEnqueueRecord(records[i]);
+    }
+    if (!laterMessage) {
+      return {
+        ok: true,
+        changed: false,
+        newContent: normalized(raw),
+        requiresNewSession: !hasRealConversationLine(lines),
+        compatibility: 'compatible',
+        affectedRange: { kind: 'lines', fromLine: lines.length, toLine: lines.length },
+        report: {
+          op: 'trim', anchor, absent: true, removedFromLine: null, removedRecords: 0, keptRecords: lines.length,
+        },
+      };
+    }
+  }
+  return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话里找不到该锚点' };
+}
+
 const OPS = {  trim: {
     anchorKind: (p) => (p.uuid ? 'uuid' : 'fromTimestamp'),
     parse(body) {
-      const { uuid, fromTimestamp } = body;
+      const { uuid, fromTimestamp, prevPromptUuid } = body;
       const hasUuid = typeof uuid === 'string' && uuid.trim() !== '';
       const hasTs = typeof fromTimestamp === 'string' && fromTimestamp.trim() !== '';
       if (hasUuid === hasTs) {
@@ -151,18 +279,25 @@ const OPS = {  trim: {
       if (hasTs && Number.isNaN(Date.parse(fromTimestamp))) {
         return { ok: false, error: 'fromTimestamp 必须是合法 ISO 时间' };
       }
-      return { ok: true, params: hasUuid ? { uuid: uuid.trim() } : { fromTimestamp: new Date(fromTimestamp).toISOString() } };
+      // r216:prevPromptUuid 只为证明「本来就不在」,只能配 uuid 锚点;给了(含空字符串)就校验格式。键序固定,
+      // 提交时按 JSON 文本与预览比对参数。
+      const hasPrev = isGiven(prevPromptUuid);
+      if (hasPrev && !isRefId(prevPromptUuid)) return { ok: false, error: PREV_PROMPT_UUID_FORMAT_ERROR };
+      if (hasPrev && !hasUuid) return { ok: false, error: PREV_PROMPT_UUID_WITH_TIMESTAMP_ERROR };
+      if (!hasUuid) return { ok: true, params: { fromTimestamp: new Date(fromTimestamp).toISOString() } };
+      return { ok: true, params: hasPrev ? { uuid: uuid.trim(), prevPromptUuid } : { uuid: uuid.trim() } };
     },
     apply(raw, params) {
+      if (params.uuid) return trimByUuid(raw, params);
+      // fromTimestamp 锚点(旧检查点与手动检查点):第一条带 timestamp 且不早于锚点时间的记录(任何类型)起截,与 r216 之前相同。
       const lines = String(raw).split('\n');
-      const cutoffMs = params.fromTimestamp ? Date.parse(params.fromTimestamp) : null;
+      const cutoffMs = Date.parse(params.fromTimestamp);
       let cutIdx = -1;
       for (let i = 0; i < lines.length; i += 1) {
         if (!lines[i].trim()) continue;
         let obj;
         try { obj = JSON.parse(lines[i]); } catch { continue; }
-        if (params.uuid && obj.uuid === params.uuid) { cutIdx = i; break; }
-        if (cutoffMs !== null && obj.timestamp) {
+        if (obj.timestamp) {
           const t = Date.parse(obj.timestamp);
           if (!Number.isNaN(t) && t >= cutoffMs) { cutIdx = i; break; }
         }
@@ -170,28 +305,7 @@ const OPS = {  trim: {
       if (cutIdx === -1) {
         return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话里找不到该锚点' };
       }
-      // 截掉段(cutIdx 起、含该行)里的标题类记录按组取最新一条原样接回末尾(理由见
-      // session-title-carry.js);没有时补回空数组,结果与只截断逐字节相同。
-      const kept = lines.slice(0, cutIdx).concat(sessionTitleLinesAfter(lines, cutIdx));
-      const newContent = normalized(kept.join('\n'));
-      const requiresNewSession = !hasRealConversationLine(kept);
-      return {
-        ok: true,
-        changed: newContent !== normalized(raw),
-        newContent,
-        requiresNewSession,
-        compatibility: 'compatible',
-        affectedRange: { kind: 'lines', fromLine: cutIdx, toLine: lines.length },
-        // 这几项描述截断位置(按 cutIdx 与原文行数推算);截掉段里的标题类记录会被原样补回末尾,
-        // 不从这里扣,也不按补回后的 kept 长度算。
-        report: {
-          op: 'trim',
-          anchor: params.uuid ? { kind: 'uuid', uuid: params.uuid } : { kind: 'fromTimestamp', fromTimestamp: params.fromTimestamp },
-          removedFromLine: cutIdx,
-          removedRecords: lines.length - cutIdx,
-          keptRecords: cutIdx,
-        },
-      };
+      return trimCutResult(raw, lines, cutIdx, { kind: 'fromTimestamp', fromTimestamp: params.fromTimestamp });
     },
   },
 
@@ -630,6 +744,36 @@ async function runSubmitLocked(entry) {
 
   const applied = applyHistoryOp(op, raw, params, entry.extra);
   if (!applied.ok) return applied;
+
+  // r216 接口 3.5.2:按当前内容重算后仍判「本来就不在」(只有 trim 的 uuid 锚点会给 absent:true)→ 不写备份、不改写
+  // 会话记录(空操作不占该会话的备份名额)。落定前再取一次文件状态,与重算所用内容的状态 before 比:变了 → 409。
+  // 从比完到登记撤回之间没有 await:「回合在跑」复查与登记在同一段同步代码里,发送接口的推入点也在同步段里查登记,
+  // 两边在同一个事件循环里互斥 —— 推入在先,这里看到回合在跑;登记在先,之后的推入被拒(409 CHAT_MESSAGE_WITHDRAWN)。
+  if (applied.report?.absent === true) {
+    let settled;
+    try { settled = await stat(file); }
+    catch { return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话不存在' }; }
+    if (settled.mtimeMs !== before.mtimeMs || settled.size !== before.size) {
+      return { ok: false, status: 409, code: SESSION_CHANGED, error: '会话刚有新活动,请重新预览再提交' };
+    }
+    if (isSessionRunning(sid)) {
+      return { ok: false, status: 409, code: SESSION_RUNNING, error: '该会话有回合正在运行,请先停止再做历史操作' };
+    }
+    markMessageWithdrawn(params.uuid);
+    return {
+      ok: true,
+      result: {
+        ok: true,
+        changed: false,
+        baseVersion: entry.baseVersion,
+        resultVersion: versionOf(raw),
+        backupRef: null,
+        resultSessionId: applied.requiresNewSession ? null : sid,
+        report: applied.report,
+        compatibility: entry.compatibility,
+      },
+    };
+  }
 
   // r209:写备份 → 改写 → 收尾 → 解除会话忙,全部经 runWithHistoryBackup(五个操作与两条自动去思考块路径都走这里)。
   // 改写前就拦下的失败必须显式标 sessionUntouched:true,收尾才会删掉本次那份;rewrite 里抛出的一律算
