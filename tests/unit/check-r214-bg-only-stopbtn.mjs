@@ -223,7 +223,8 @@ check('复活守卫清掉 idleTimer(宽限随之结束,通知回合收尾时 fin
   assert.ok(rev.includes('if (slot.idleTimer) { clearTimeout(slot.idleTimer); slot.idleTimer = null; }'));
 });
 check('复用:判定经 reuseModeWithoutDeferral(读同步之前的常驻开关与收尾宽限),在 close 分支、configDeferred 之前;选中后清掉 idleTimer', () => {
-  const blk = between('const tryReuseIdleSlot = async () => {', "s.input.push({ type: 'user', message: { role: 'user', content: turnContent } });");
+  // r216:两处推入改调 userTurnMessage(消息对象带上页面给的编号),截取终点随之换成新的推入语句。
+  const blk = between('const tryReuseIdleSlot = async () => {', 's.input.push(userTurnMessage(turnContent, messageUuid));');
   const iMode = blk.indexOf('const reuseMode = reuseModeWithoutDeferral(');
   const iDecide = blk.indexOf('decideIdleSlotReuse({ slotCompatKey: s.compatKey, reuseKey, wantKeepAlive, liveTasks: s.liveTasks }),', iMode);
   const iArgs = blk.indexOf('{ slotCompatKey: s.compatKey, reuseKey, slotKeepAlive: s.keepAlive, wantKeepAlive, inCloseGrace: inBgTaskCloseGrace(s) });', iDecide);
