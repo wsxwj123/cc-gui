@@ -95,14 +95,16 @@ const renderedText = (m) => ((m.attachments?.length && m.displayText !== undefin
   assert.equal(trim.compatibility, 'compatible', 'A2: 保留段工具配对完整 → 可继续发送');
   assert.equal(trim.requiresNewSession, false, 'A2: 前面还有真实对话,不需要新建会话');
   assert.equal(trim.report.anchor.kind, 'uuid', 'A2: 锚点形态 = 记录 uuid');
-  assert.equal(trim.affectedRange.fromLine, 5, 'A2: 正是那条 attachment 记录所在行(3 之前=回合前段保留)');
+  // r216 附带前缀(接口 3.0):锚点 attachment 在第 5 行;往前第 4 行是 remove(除入队以外的 queue-operation)→ 记 D=4、
+  // 转第 2 步;第 3 行是入队记录 → 记 E=3 并停。截断起点取 E,入队与 remove 两行随这条并入消息一起截掉。
+  assert.equal(trim.affectedRange.fromLine, 3, 'A2: 从这条并入消息的入队记录那一行截起(0–2 行=回合前段保留)');
   assert.match(trim.newContent, /sleep 20/, 'A2: 并入之前的对话原样保留');
   assert.doesNotMatch(trim.newContent, new RegExp(REC_UUID), 'A2: 并入消息那条记录本身被裁掉');
   assert.doesNotMatch(trim.newContent, /"type":"attachment"/, 'A2: attachment 记录整条不留在保留段');
   assert.doesNotMatch(trim.newContent, /收到，两图一文件/, 'A2: 并入之后的回复也一并回退(只回到这条消息之前)');
   // 落盘裁剪后的重读:并入气泡从历史里消失(回退对会话/历史的真实效果,不是只裁了内存)。
-  // 保留段里仍留着 queue-operation 记账行(CLI 自己写的书签,reader 不渲染)—— 它们带着同一段
-  // 文本却不能再合成一条并入消息,这正是 reader 只认 queued_command 的理由。
+  // 这条并入消息的 queue-operation 记账行(入队、remove)是它的附带前缀,已随它一起截掉,保留段里
+  // 不再有带同一段文本的记账行;reader 本来也只认 queued_command,不会拿记账行合成并入消息。
   write(SID, trim.newContent.split('\n').filter((l) => l.trim()));
   const after = await getSessionMessages(SID, HASH);
   assert.equal(after.messages.filter((m) => m.steered).length, 0, 'A2: 回退后历史里没有并入消息');
