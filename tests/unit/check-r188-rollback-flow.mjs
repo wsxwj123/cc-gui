@@ -229,7 +229,8 @@ await t('3 时间线回到快照:确认 → 互斥 → 挂标记 → 先停(共�
     'rollbackBusyRef.current = rbBusy;',
     'if (paneStillOn(rbKey)) await stopTurnForRollback({ pid: runningPidHere(), ownerKey: rbKey, sessionId });',
     'await fetch(`/api/checkpoints/${sessionId}/restore`',
-    "await runHistoryOpSettled(sessionId, 'trim', { projectHash, fromTimestamp: new Date(ts).toISOString() });",
+    // r216:锚点由 trimAnchorForCheckpoint(entry) 给:新条目按消息编号,旧条目照旧 fromTimestamp(见 check-r216-rollback-anchor)
+    "await runHistoryOpSettled(sessionId, 'trim', { projectHash, ...trimAnchor });",
     '} finally {',
   ].map((s) => CP.indexOf(s));
   assert.ok(seq.every((i, k) => i > 0 && (k === 0 || i > seq[k - 1])), `顺序 ${seq.join(' / ')}`);

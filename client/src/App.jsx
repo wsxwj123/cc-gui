@@ -187,7 +187,7 @@ import { localEntryVisible, makeClientTurnId, resolveStopOwner } from './utils/s
 import { localTurnTakenOver, makeTurnIdentityIndex } from './utils/turnIdentity.js';   // r141 渲染期身份闸门
 import { isInitBindingOrigin, isResetBindingOrigin, isCliNoContentPlaceholder, makeProviderModelGuard, paneMessagesOwned, lastRealModelMsg, resolveHistModel, resolveSelectorModel, resolveSendModel } from './utils/routing.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody, chatCwdFor, gateThirdPartyAuto } from './utils/chatRequest.js';
-import { newMessageUuid, prevPromptUuidOf, trackDelivery, untrackDelivery, waitDeliveryGate } from './utils/messageAnchor.js';
+import { checkpointResolveParams, newMessageUuid, prevPromptUuidOf, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery } from './utils/messageAnchor.js';
 import { promoteDraftArtifacts } from './utils/draftPromotion.js';
 import { migrateOptimisticGoalOwner, optimisticGoalForOwner, parseGoalCommand } from './utils/goal.js';
 import { approvedPlanItems, migrateSessionVisibilityOwner } from './utils/plan.js';
@@ -9279,20 +9279,19 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     let idxInStore = messages.findIndex((m) => m.uuid === msg.uuid);
     // uuid 失配兜底:流式期间点"重新编辑"拿到的是 chat-user-<ts> 临时气泡,回合
     // finalize 后 chatMessages 被清、历史换成 CLI uuid → 两处 findIndex 均 -1 →
-    // 原来直接 return 把用户已改的文本吞掉(输入框已清)。按时间戳回落匹配。
-    if (idxInChat === -1 && idxInStore === -1 && msg.timestamp) {
-      idxInStore = messages.findIndex((m) => m.type === 'user' && m.timestamp === msg.timestamp);
-      idxInChat = chatMessages.findIndex((m) => m.type === 'user' && m.timestamp === msg.timestamp);
+    // 原来直接 return 把用户已改的文本吞掉(输入框已清)。
+    // r216:按消息编号回落匹配 —— 命令行把它写成了提问行的 uuid(历史里 uuid === messageUuid),本地气泡也带着它。
+    // 原来按页面时间与会话记录时间逐字相等匹配,两边是两台设备的时钟,几乎对不上。
+    if (idxInChat === -1 && idxInStore === -1 && msg.messageUuid) {
+      idxInStore = messages.findIndex((m) => m.uuid === msg.messageUuid);
+      idxInChat = chatMessages.findIndex((m) => m.messageUuid === msg.messageUuid);
     }
     const resolveCheckpointSha = async () => {
       if (msg.checkpointSha) return msg.checkpointSha;
       if (!sel?.sessionId) return null;
-      const params = new URLSearchParams();
-      if (msg.timestamp) params.set('timestamp', msg.timestamp);
-      if (msg.text) params.set('text', msg.text);
-      // before=true:回滚语义是"回到这条消息之前",最近邻(Math.abs)在该消息自己的
-      // checkpoint 缺失时会选到之后的快照 → 文件没回退 UI 却报成功。
-      params.set('before', 'true');
+      // r216:按记录编号精确挑这条消息自己的快照;在途气泡不带发送设备的时间(见 checkpointResolveParams)。
+      // before=true 仍在:回滚语义是"回到这条消息之前",不能选到之后的快照。
+      const params = checkpointResolveParams(msg);
       try {
         const r = await fetch(`/api/checkpoints/${sel.sessionId}/resolve?${params.toString()}`);
         if (!r.ok) return null;
@@ -9415,10 +9414,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // (前面没有等待点),在跑的进程就是开始那一刻记下的 startPid;等待之后不再读窗格 ref。
     // 从这里起挂上窗格级「回退进行中」标记(排空不弹不发、普通发送进排队),交给 resendReplacing 之前的所有
     // 出口都在下面的 finally 里清掉。(为了局部改动,try 块内的原有代码沿用原缩进。)
+    // r216:撤回在途气泡的交付(见 try 开头);裁剪结束时按结果 settle,没走到那一步的出口在 finally 里按「没有裁剪成功」收尾。
+    let deliveryWithdrawal = null;
     const rbBusy = { key: rbKey }; // 只对发起回退的会话生效(会话被裁空转草稿时下面同步换键)
     rollbackBusyRef.current = rbBusy;
     let rbHandedOff = false;
     try {
+    // r216:回退的是还没写进记录的在途气泡 → 停回合之前先撤回它的交付:那次发送若还停在 POST 之前,就在交付门前等裁剪结果,
+    // 裁剪成功(含「本来就不在」)就不再发出;已经发出 POST 的,由服务端的撤回登记保证判定之后不再交给命令行。
+    // 本页面没登记这个编号(那次发送已结束)时什么都不做。
+    if (msg.messageUuid && typeof msg.uuid === 'string' && msg.uuid.startsWith('chat-')) deliveryWithdrawal = withdrawDelivery(msg.messageUuid);
     // ① 中止本地流、记进「已停进程」、清后台标记(原来在裁剪之后做的那几件,提前到这里),发带身份的硬停并等回话。
     //    r211:这一段挪进 stopTurnForRollback,与「Checkpoint 时间线」回到快照共用;按开始那一刻记下的 startPid 停。
     await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId });
@@ -9464,9 +9469,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     }
 
     // 2) trim on-disk jsonl so the resumed CLI doesn't see stale history.
-    //    Strategy: prefer uuid match (historical store messages); fall back to
-    //    timestamp for freshly-sent messages whose chat-user-<ts> uuid never
-    //    landed in the jsonl (the CLI persists its own uuid but keeps the ts).
+    //    r216:按消息编号定位(trimAnchorForMessage)。已写进记录的消息用记录 uuid;在途气泡(chat-user-…)用发送时交给命令行
+    //    的 messageUuid —— 命令行把它原样写成提问行的 uuid —— 并带上前一条的编号,让服务端能证明「这条本来就不在会话记录里」。
+    //    两样都没有(旧页面留下的 chat- 气泡)不发裁剪请求,按「找不到这条消息」失败。不再用发送设备的时间(fromTimestamp)。
     let sessionWasReset = false;
     let trimFailed = false;
     let trimFailure = null; // r205:裁剪失败的结果({code, error};请求抛了异常时是 {thrown:true}),黄字据此写原因
@@ -9474,17 +9479,22 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r206:裁剪请求已成功、之后「会话被裁空 → 转成新草稿」那几步出错(磁盘已经裁好,不算裁剪失败)。
     let trimFollowupFailed = false;
     if (sel?.sessionId && projectHash) {
-      const body = msg.uuid && !msg.uuid.startsWith('chat-')
-        ? { projectHash, uuid: msg.uuid }
-        : { projectHash, fromTimestamp: msg.timestamp };
+      const trimAnchor = trimAnchorForMessage(msg);
+      const body = trimAnchor ? { projectHash, ...trimAnchor } : null;
       // r206:只有裁剪请求本身抛异常才算裁剪失败。请求回来之后的页面处理放在下面另一个 try 里 —— 原来两段
       // 包在同一个 try 里,转草稿那几步抛错也被说成「裁剪失败、会话记录没有改动」,和磁盘上已裁好的事实相反。
       let tr = null;
       try {
+        if (!body) {
+          // r216:定位不到这条消息在会话记录里的编号 → 不猜、不截,原因按「会话记录里找不到这条消息」写。
+          trimFailed = true;
+          trimFailure = { code: 'SESSION_NOT_FOUND' };
+        } else {
         // r188:遇 SESSION_RUNNING / SESSION_CHANGED 重新预览再提交(最多约 6 秒)—— 刚停下的回合还在收尾窗里、
         // 或进程退出时又追加了一笔收尾记录。不以「本窗格发过停止」为前提。
         tr = await runHistoryOpSettled(sel.sessionId, 'trim', body);
         if (!tr.ok) { trimFailed = true; trimFailure = tr; }
+        }
       } catch { trimFailed = true; if (!trimFailure) trimFailure = { thrown: true }; }
       try {
         // If trim wiped the session (no real messages would remain), we must
@@ -9515,6 +9525,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           rbBusy.key = draftKey; // r188:「回退进行中」标记跟着换到新草稿键(同一个对象,清标记的身份比较不变)
         }
       } catch { trimFollowupFailed = true; }
+      // r216:裁剪结束 → 撤回的那次发送据此拦下(裁剪成功,含「本来就不在」:report.absent,按普通成功处理)或照常发出。
+      // 与上面的裁剪结果之间只有同步的转草稿处理,没有等待;放在这里而不是请求之后紧跟,裁剪那段代码保持原样。
+      deliveryWithdrawal?.settle(!trimFailed);
     }
     // r146 R3:裁剪期间切走 —— 磁盘已裁,窗格动作与重发全部放弃,本来要重发的内容留给本会话。
     if (!stillHere()) {
@@ -9617,6 +9630,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     } finally {
       // r188:没交给 resendReplacing 的所有出口(切走放弃、裁剪失败、edit 模式、没有可重发的内容、抛错)清标记。
       if (!rbHandedOff && rollbackBusyRef.current === rbBusy) rollbackBusyRef.current = null;
+      // r216:没走到裁剪(没有会话编号、停回合或还原文件时抛错)的出口按「没有裁剪成功」放行那次发送;已 settle 过的这里是空操作。
+      deliveryWithdrawal?.settle(false);
     }
   }, [chatMessages, messages, fetchMessagesForTab, setLocalMessages, setSelectedSession, getLocalSession, resendReplacing, paneStillOn, stopTurnForRollback]);
   useEffect(() => { handleRollbackRef.current = handleRollback; }, [handleRollback]);
@@ -9633,6 +9648,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!entry || !sessionId) return false;
     const sha = typeof entry === 'string' ? entry : entry.sha;
     const ts = typeof entry === 'string' ? null : entry.ts;
+    // r216:裁剪锚点 —— 修复后新存的条目(带 messageUuid)按消息编号,带上前一条编号作「本来就不在」的证明;旧条目与手动快照
+    // 照旧按时间(entry.ts,与修复前相同)。按编号的才有「本来就不在」与「去掉界面上对应的本地气泡」。
+    const trimAnchor = typeof entry === 'string' ? null : trimAnchorForCheckpoint(entry);
+    const trimByUuid = !!trimAnchor?.uuid;
     const rbKey = queueKeyFor({ sessionId, projectHash });
     // 本窗格此刻显示的不是该会话时,窗格 ref 里的回合属于别的会话:不提示、不停。
     const runningPidHere = () => (paneStillOn(rbKey) ? (activeProcRef.current || backgroundPidRef.current) : null);
@@ -9645,6 +9664,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     }
     const rbBusy = { key: rbKey };
     rollbackBusyRef.current = rbBusy;
+    // r216:这条消息的发送若还停在 POST 之前(本页面登记着它的交付),停回合之前先撤回;裁剪结束后 settle,其余出口在 finally
+    // 里按「没有裁剪成功」收尾。没登记过的编号(那次发送早已结束,或是别的页面发的)什么都不做。
+    const deliveryWithdrawal = trimByUuid ? withdrawDelivery(trimAnchor.uuid) : null;
     try {
       if (paneStillOn(rbKey)) await stopTurnForRollback({ pid: runningPidHere(), ownerKey: rbKey, sessionId });
       const r = await fetch(`/api/checkpoints/${sessionId}/restore`, {
@@ -9658,20 +9680,24 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           : '恢复失败：' + (d.error || r.status));
         return false;
       }
-      // #1:checkpoint 只是 git 文件快照,不含对话锚点。用快照时间戳把会话裁剪到该时刻,
+      // #1:快照条目本身不在会话记录里。把会话裁剪到这条快照对应的消息处(r216:新条目按消息编号,旧条目按快照时间),
       // 消息页随之回退(否则用户点了恢复但消息页一动不动,以为"无反应")。
       // trim 结果必须检查:失败时文件已还原会话没裁,不能谎报"已裁剪";sessionReset
       // (裁空整个会话)必须切 draft,否则旧 sessionId 变僵尸、下次发送 CLI 报
       // "No conversation found" 静默失败(对齐 handleRollback 的处理)。
       let trimOk = false;
-      if (projectHash && ts) {
+      let trimAbsent = false; // r216:按编号裁剪时这条消息本来就不在会话记录里(记录保持原样,照常算成功)
+      let trimFailure = null; // r216:裁剪失败的结果({code, error};请求抛了异常是 {thrown:true}),弹窗据此写原因
+      if (projectHash && trimAnchor) {
         try {
           // R25:裁剪必须走两步流(预览 → 带令牌提交);结果会话要新建时 sessionReset=true。
           // r211:遇 SESSION_RUNNING / SESSION_CHANGED 重新预览再提交(最多约 6 秒)—— 刚停下的回合还在收尾。
-          const tr = await runHistoryOpSettled(sessionId, 'trim', { projectHash, fromTimestamp: new Date(ts).toISOString() });
+          const tr = await runHistoryOpSettled(sessionId, 'trim', { projectHash, ...trimAnchor });
           trimOk = tr.ok;
           // r182 / r188:会话裁到快照时刻之后的部分没了 → 只删停止时刻不早于快照时刻的留存副本并记墓碑(同 truncateUi)。
           if (tr.ok) dropRetainedSince(sessionId, cutTsOf(new Date(ts).getTime()));
+          if (!tr.ok) trimFailure = tr;
+          trimAbsent = tr.ok && tr.data?.report?.absent === true;
           if (tr.sessionReset) {
             // 扫全部 pane(不只 selectedSession=pane0 镜像):检查点按钮可能开在 1-5 号
             // pane,或同会话开多 pane。漏扫 → 那些 pane 留僵尸 sessionId,下次发送 CLI
@@ -9685,14 +9711,27 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               }
             });
           }
-        } catch {}
+        } catch { if (!trimOk && !trimFailure) trimFailure = { thrown: true }; } // 请求本身抛错 = 没发出去;裁剪成功后的页面处理出错不改结论
+      }
+      // r216:裁剪结束 → 撤回的那次发送据此拦下(裁剪成功,含「本来就不在」)或照常发出。
+      deliveryWithdrawal?.settle(trimOk);
+      // r216:按编号裁剪成功(找到或本来就不在)→ 本地消息里这条的气泡及其后的本地内容去掉(旁问保留),并清掉该会话键的
+      // 本地暂存气泡,做法同回退菜单(truncateUi)。只按 messageUuid 相等定位,没有相等的就不动;按时间裁剪的旧条目不做这一步。
+      if (trimOk && trimByUuid) {
+        dropUserStash(rbKey);
+        setChatMessages((prev) => {
+          const at = prev.findIndex((m) => m.messageUuid === trimAnchor.uuid);
+          return at === -1 ? prev : prev.filter((m, i) => i < at || m.type === 'btw');
+        });
       }
       // 恢复后重载本窗格消息,让消息页跟着回到该时刻(会话被裁空转草稿时没有可拉的会话,不拉)。
       const s = getLocalSession();
       if (s?.sessionId && s?.projectHash) fetchMessagesForTab(s.sessionId, s.projectHash, { silent: true });
-      confirmDialog(trimOk
-        ? `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，会话已裁剪到该时刻`
-        : `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，但会话消息未能裁剪（记录保持原样）`);
+      confirmDialog(!trimOk
+        ? `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，但会话消息未能裁剪（记录保持原样）。${trimFailureReason(trimFailure)}`
+        : trimAbsent
+          ? `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原；会话记录里没有这条消息，记录保持原样`
+          : `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，会话已裁剪到该时刻`);
       return true;
     } catch (err) {
       confirmDialog('恢复失败：' + err.message);
@@ -9701,6 +9740,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 撤掉本次挂的「正在停止」提示(只撤挂在本会话名下的那条),清「回退进行中」标记(仍是本次挂的才清)。
       setProviderSwitchNotice((cur) => (cur?.text === ROLLBACK_STOPPING_NOTICE && cur.ownerKey === rbKey ? null : cur));
       if (rollbackBusyRef.current === rbBusy) rollbackBusyRef.current = null;
+      // r216:没走到裁剪(停回合或还原文件出错、还原失败提前返回)的出口按「没有裁剪成功」放行那次发送;已 settle 过的是空操作。
+      deliveryWithdrawal?.settle(false);
     }
   }, [getLocalSession, paneStillOn, fetchMessagesForTab, stopTurnForRollback]);
   // r211:手机抽屉里的时间线(MobileMenu,在 SessionDetail 之外)经 CHECKPOINT_RESTORE_EVENT 把「回到该 checkpoint」
