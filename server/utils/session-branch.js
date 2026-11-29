@@ -114,6 +114,18 @@ export function isBeforeLastSegment(records, uuid) {
   return pos !== undefined && pos < idx.segStart;
 }
 
+/** 开发包读取失败的类别(接口 3.0.3 第 5 步,与 branchFilter 同一判据):'sdk-unavailable' / 'sdk-empty' / 没失败 null。 */
+export function sdkReadFailureOf(records, sdkMessages) {
+  return sdkFailure(indexRecords(records), sdkMessages);
+}
+
+/** 当前分支 L 里有没有提问行(L 中 type 为 user、对应文件记录是提问行);开发包结果不是数组时看文件里有没有提问行。 */
+export function branchHasPrompt(records, sdkMessages) {
+  const idx = indexRecords(records);
+  if (!Array.isArray(sdkMessages)) return idx.firstPromptPos >= 0;
+  return sdkMessages.some((m) => isObj(m) && m.type === 'user' && typeof m.uuid === 'string' && isPromptLine(recordOf(idx, m.uuid)));
+}
+
 function pointLive(point, idx, sdkMessages) {
   if (!isObj(point) || !isRefId(point.forkAtUuid) || !isRefId(point.leafUuid)) return false;
   if (sdkFailure(idx, sdkMessages)) return false;

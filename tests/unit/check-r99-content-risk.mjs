@@ -542,12 +542,13 @@ check('§2 裁剪没有旁路实现:sessions.js 里不得再留历史改写端�
   assert.doesNotMatch(S, /router\.post\('\/sessions\/:sessionId\/(?:trim|strip-thinking|trim-before-tool|compact-segment)/,
     'sessions.js 里出现历史改写端点 = 统一引擎之外的第二套实现(必与备份/双闸/预览语义分叉)');
 });
-check('§2 trim-before-tool 端点仍在,且由统一引擎注册(路径逐字不变、走 sessions.js 的纯函数)', () => {
+check('§2 trim-before-tool 端点仍在,且由统一引擎注册(路径逐字不变;r217 起走命令行原生回退,不改写记录)', () => {
   assert.match(HH, /'trim-before-tool': \{/, '引擎里必须有 trim-before-tool 的 op 定义');
   assert.match(HH, /router\.post\(`\/sessions\/:sessionId\/\$\{opName\}`/,
     '端点必须由统一注册生成,路径仍是 /sessions/:sessionId/<op>');
-  assert.match(HH, /trimJsonlBeforeTool\(raw, params\.toolUseId\)/,
-    '裁剪必须走 sessions.js 的纯函数,不许另写一套改写');
+  // r217:截断改写(sessions.js 的 trimJsonlBeforeTool)已被原生回退取代,预览与提交走 createRewindPreview / runRewindSubmitLocked
+  assert.match(HH, /'trim-before-tool': \{\n\s+native: true,/, 'trim-before-tool 必须走原生回退分流');
+  assert.doesNotMatch(HH, /trimJsonlBeforeTool\(/, '不许再按旧做法截断改写');
 });
 check('§2 提交前必写备份、失败即拒(备份是回退重发唯一的保险绳)', () => {
   const iBackup = HH.indexOf('await writeHistoryBackup(file, raw,');   // 提交路径的调用点

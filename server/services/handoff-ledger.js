@@ -123,6 +123,28 @@ export function handoffStateOf(uuid) {
   return { known: true, sessionId: sessionOf(rec), states: [...rec.states], slotAlive: slotAlive(rec), endedAt: rec.endedAt, endedByAbort: rec.endedByAbort };
 }
 
+/**
+ * 按接口 3.0.2 判出的结论:'cancelled' 撤回成功 / 'started' 已开始 / null 无终态或不认识。
+ * cancelAsyncMessage 返回过 true 也算撤回成功(这一点只看 handoffStateOf 的 states 看不出来)。
+ */
+export function handoffVerdictOf(uuid) {
+  const rec = liveRecord(uuid);
+  return rec ? verdictOf(rec) : null;
+}
+
+/** 无终态、所在进程还活着的编号(按登记先后),可按会话与进程筛:回退提交撤回本会话剩余的排队消息(接口 3.1.3 第 6c 步)。 */
+export function pendingHandoffs({ sessionId = undefined, procId = undefined } = {}) {
+  const out = [];
+  const now = Date.now();
+  for (const rec of [...records.values()]) {
+    if (!liveRecord(rec.uuid, now) || verdictOf(rec) || !slotAlive(rec)) continue;
+    if (sessionId !== undefined && sessionOf(rec) !== (sessionId || null)) continue;
+    if (procId !== undefined && rec.procId !== key(procId)) continue;
+    out.push(rec.uuid);
+  }
+  return out;
+}
+
 // 调原生撤回并等终态(接口 3.0.2):调用之后最多等 waitMs;返回 true 即撤回成功;看到 started → 已开始、看到 cancelled → 撤回成功;
 // 调用抛错 → 未确认;调用本身迟迟不应答、或到点都没有终态 → 未确认。进程中途结束 → 按当时的状态收尾。
 function cancelAndWait(rec, slot, waitMs) {
