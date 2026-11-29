@@ -188,7 +188,7 @@ test.describe('R25 历史变换与官方兼容（HTTP）', () => {
     rt.expectNoSessionWrite(before, after, 'R25-09 未知预览 token');
   });
 
-  test('R25-10 trim 提交成功 → 200 提交信封且后文确实被截去', async ({ request }) => {
+  test('R25-10 trim 提交成功 → 200 提交信封(不写备份,backupRef 为 null)且读历史不再显示后文', async ({ request }) => {
     const baseURL = rt.getRuntime().baseURL;
     const fixture = await freshSession(request, baseURL);
     const before = await rt.sessionSnapshot(request, baseURL, fixture.sessionId, fixture.projectHash);
@@ -205,11 +205,11 @@ test.describe('R25 历史变换与官方兼容（HTTP）', () => {
       previewToken: preview.body.previewToken,
     });
     expectSuccess(submit, 'R25-10 提交');
-    rt.expectSubmitEnvelope(submit.body);
+    rt.expectSubmitEnvelope(submit.body, { noBackup: true }); // r217:回退不再改写会话记录、不写备份(接口 3.1.3)
 
     const after = await rt.sessionSnapshot(request, baseURL, fixture.sessionId, fixture.projectHash);
     expect(rt.messagesContain(after.body, fixture.markers[1]),
-      'R25-10 从第二个标记起截去后文：被截去的标记不得再出现在 messages 里').toBe(false);
+      'R25-10 从第二个标记起回退:被回退的标记不得再出现在 messages 里(r217 起靠回退点筛选,会话记录本身不被截短)').toBe(false);
     expect(rt.messagesContain(after.body, fixture.markers[0]),
       'R25-10 截断锚点之前的内容必须原样保留').toBe(true);
     expect(submit.body.report, '提交报告不得为空').toBeTruthy();
@@ -232,13 +232,13 @@ test.describe('R25 历史变换与官方兼容（HTTP）', () => {
     };
     const submit = await rt.postHistoryOp(request, baseURL, fixture.sessionId, 'trim', payload);
     expectSuccess(submit, 'R25-11 提交');
-    rt.expectSubmitEnvelope(submit.body);
+    rt.expectSubmitEnvelope(submit.body, { noBackup: true });
     const afterFirst = await rt.sessionSnapshot(request, baseURL, fixture.sessionId, fixture.projectHash);
 
     const replay = await rt.postHistoryOp(request, baseURL, fixture.sessionId, 'trim', payload);
     expectSuccess(replay, 'R25-11 重放');
     expect(replay.body.resultVersion, '重放必须返回原结果（resultVersion 相同）').toBe(submit.body.resultVersion);
-    expect(replay.body.backupRef, '重放必须返回原结果的 backupRef').toBe(submit.body.backupRef);
+    expect(replay.body.backupRef, '重放必须返回原结果的 backupRef(r217 起恰为 null)').toBeNull();
     const afterReplay = await rt.sessionSnapshot(request, baseURL, fixture.sessionId, fixture.projectHash);
     rt.expectNoSessionWrite(afterFirst, afterReplay, 'R25-11 重放');
   });
@@ -500,7 +500,7 @@ test.describe('R25 历史变换与官方兼容（HTTP）', () => {
     rt.expectJsonError(result, { status: 403 });
   });
 
-  test('R25-25 保留部分含一条没有结果的 tool_use:预览 compatible,提交 200 带备份引用,新内容是截断点之前的原文', async ({ request }) => {
+  test('R25-25 保留部分含一条没有结果的 tool_use:预览 compatible,提交 200 且不写备份(backupRef 为 null),会话记录原样保留,读历史止于回退点之前', async ({ request }) => {
     // r215 起:没有结果的调用不再拦回滚。用例自己在隔离实例的数据目录(清单 dataRoot 下的家目录)里写一份合成会话,不再依赖 incompatibleSession。
     const { manifest } = rt.getRuntime({ requireManifest: true });
     const baseURL = rt.getRuntime().baseURL;
@@ -531,9 +531,20 @@ test.describe('R25 历史变换与官方兼容（HTTP）', () => {
       projectHash, uuid: u2, dryRun: false, baseVersion: preview.body.baseVersion, previewToken: preview.body.previewToken,
     });
     expectSuccess(submit, 'R25-25 提交');
-    rt.expectSubmitEnvelope(submit.body);
-    expect(submit.body.backupRef.length, '提交应带非空的备份引用').toBeGreaterThan(0);
+    rt.expectSubmitEnvelope(submit.body, { noBackup: true });
+    expect(submit.body.backupRef, '回退提交不写备份(接口 3.1.3):backupRef 必须是 null').toBeNull();
     expect(JSON.stringify([preview.body, submit.body]), '响应里不应再出现 SESSION_COMPATIBILITY_UNVERIFIED').not.toContain('SESSION_COMPATIBILITY_UNVERIFIED');
-    expect(fs.readFileSync(file, 'utf8'), '新内容应是截断点之前的原文(含没有结果的 tool_use 行),逐字节相同').toBe(`${kept.join('\n')}\n`);
+    // r217:回退不再改写会话记录——提交前的字节原样保留(含被回退的第二问),之后命令行只会追加无编号的元数据行
+    const original = `${[...kept, ...cut].join('\n')}\n`;
+    const finalText = fs.readFileSync(file, 'utf8');
+    expect(finalText.startsWith(original), '会话记录里提交前的内容必须逐字节原样保留(不截短)').toBe(true);
+    for (const line of finalText.slice(original.length).split('\n').filter((l) => l.trim())) {
+      let o = null; try { o = JSON.parse(line); } catch { /* 解析不了的行忽略 */ }
+      expect(o && typeof o.uuid === 'string' && o.uuid, `提交之后新增的行只能是无编号记录,实际:${line.slice(0, 120)}`).toBeFalsy();
+    }
+    // 读历史只显示回退点之前:第一问还在,被回退的第二问不显示
+    const shown = await rt.readMessages(request, baseURL, sessionId, projectHash);
+    expect(rt.messagesContain(shown.body, 'R2528_R25_25 问题一'), '回退点之前的第一问必须还显示').toBe(true);
+    expect(rt.messagesContain(shown.body, 'R2528_R25_25 问题二'), '被回退的第二问不得再显示').toBe(false);
   });
 });

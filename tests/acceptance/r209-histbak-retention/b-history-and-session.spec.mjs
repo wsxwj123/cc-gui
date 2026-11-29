@@ -10,7 +10,9 @@ import { openApp, openSession, openWorkspaceGroup, rollbackOnly, sessionRows, co
 const H = 3_600_000;
 const mk = (dir, name, mtimeMs) => putFile(dir, name, { size: 200, mtimeMs });
 
-test('H1 回退成功(200)后:同会话三种形态合计只剩3份、刚写的那份在且能按引用取到、邻居不受影响', async ({ page }) => {
+test('H1 回退成功(200)后:不写新备份(backupRef 为 null)、不清理任何旧备份、邻居不受影响,会话记录没被截短', async ({ page }) => {
+  // r217 改法乙:回退改走命令行原生续接,不再改写会话记录,也不再写备份(接口 3.1.3 的 backupRef:null);
+  //   旧期望「写了 1 份 .histbak、同会话合计只剩 3 份、能按 backupRef 取到、右下角有「在访达中显示」」不再成立。
   wipeMainBackups();
   const c = STATIC.h1; const now = Date.now();
   const old = { b1: hb(c.sid, now - H, tok('a')), b2: hbOld(c.sid, now - 2 * H), b3: bakTs(c.sid, now - 3 * H), b4: hb(c.sid, now - 4 * H, tok('b')), b5: hb(c.sid, now - 20 * DAY, tok('c')) };
@@ -22,26 +24,23 @@ test('H1 回退成功(200)后:同会话三种形态合计只剩3份、刚写的�
   for (const n of elseNames) mk(elseDir, n, now);
 
   await openSession(page, c);
+  const before = names(c.dir);
   const respP = page.waitForResponse((r) => new RegExp(`/api/sessions/${c.sid}/trim(\\?|$)`).test(r.url()) && r.request().method() === 'POST' && !/"dryRun"\s*:\s*true/.test(r.request().postData() || ''), { timeout: 30_000 });
   await rollbackOnly(page, c.targetText);
   const resp = await respP;
   expect(resp.status(), '回退应成功(200)').toBe(200);
   const body = await resp.json();
-  expect(typeof body.backupRef, '响应里应有字符串 backupRef').toBe('string');
+  expect(body.backupRef, '回退不写备份:响应里的 backupRef 应恰为 null').toBeNull();
 
   const group = backupNamesOf(c.dir, c.sid).filter((n) => n !== bakPlain(c.sid));
-  const fresh = group.filter((n) => new RegExp(`^${c.sid}\\.jsonl\\.histbak-\\d{13}-[0-9a-f]{24}$`).test(n) && !Object.values(old).includes(n));
-  expect(fresh.length, `应新写了 1 份 .histbak-<时刻>-<24位令牌>;目录里该会话的备份:${JSON.stringify(group)}`).toBe(1);
-  expect(group.length, `三种形态合计应恰好 3 份;实际:${JSON.stringify(group)}`).toBe(3);
-  expect([...group].sort(), '留下的应是:本次那份 + 最新的两份旧备份').toEqual([fresh[0], old.b1, old.b2].sort());
+  expect([...group].sort(), `该会话的备份一份不多一份不少(没有新写的 .histbak、旧的也不清理,含已满 14 天的那份);实际:${JSON.stringify(group)}`).toEqual(Object.values(old).sort());
+  expect(names(c.dir).sort(), '同目录的文件名列表(含别的会话的备份)与点回退之前完全相同').toEqual([...before].sort());
   expect(exists(path.join(c.dir, bakPlain(c.sid))), '古早 .jsonl.bak 不动').toBe(true);
   expect(names(c.dir).filter((n) => n.startsWith(other)).sort(), '同目录别的会话的备份一份不少').toEqual([...otherNames].sort());
   expect(names(elseDir).sort(), '别的目录里同编号的备份一份不少').toEqual([...elseNames].sort());
   expect(exists(c.file), '会话记录本身还在').toBe(true);
-
-  const got = await api('GET', `/api/sessions/${c.sid}/backups/${encodeURIComponent(body.backupRef)}`);
-  expect(got.status, `按 backupRef 应能取到刚写的备份(${got.text.slice(0, 200)})`).toBe(200);
-  await expect(page.getByText(/在访达中显示/).first(), '右下角提示「在访达中显示」应出现').toBeVisible({ timeout: 10_000 });
+  expect(fs.readFileSync(c.file, 'utf8'), '会话记录没有被截短:被回退的那一轮的回复原文还在文件里').toContain('R209 回复二。');
+  await expect(page.getByText(/在访达中显示/), '没有备份,右下角不应出现「在访达中显示」').toHaveCount(0);
 });
 
 test('H2 回退失败(消息已不在会话记录里):磁盘上该会话的备份一份不多一份不少', async ({ page }) => {
