@@ -21,6 +21,9 @@ import { buildHistoryStats } from '../utils/history-stats.js';
 import { parseWorkflowLaunchText, parseWorkflowTranscriptDir } from '../utils/workflow-progress.js';
 import { scanProfile, PROFILE_VERSION } from './session-profile.js';
 import { getEntry, getRawEntry, putEntry, ensureProjectLoaded, noteScan } from './session-index.js';
+import { branchFilter, sdkDirOf, isRewindPointLive } from '../utils/session-branch.js';
+// rewind-points.js 也从本文件取 isSessionIdShape(循环引用);双方都只在调用时用对方的函数声明,模块加载时不调用。
+import { readRewindPoint, isRewindPointWellFormed } from './rewind-points.js';
 
 // r114:Workflow 工具的 tool_result 上附一份 workflowRun —— 前端拉磁盘快照(重建历史
 // 工作流视图)的唯一依据。两个来源:
@@ -1557,6 +1560,46 @@ function modelFallbackNotice(record) {
   };
 }
 
+// ── r217:当前分支(接口 3.0.3)与待生效回退点(接口 3.0.6)────────────────────────────
+// 开发包按需加载(只有读历史、回退、分叉的检查用得到),不拖慢只用本文件其他函数的地方。
+let sdkModulePromise = null;
+const loadSdk = () => (sdkModulePromise ??= import('@anthropic-ai/claude-agent-sdk'));
+
+/**
+ * 开发包 getSessionMessages 读出的当前分支(接口 3.0.3 第 1 步)。dir = 会话记录里最后一条带 cwd 的记录的 cwd,
+ * 没有时不给;按 dir 读到 0 条时不给 dir 再读一次(开发包按 dir 换算的目录名与会话文件所在目录不一致时返回 0 条、不报错)。
+ * 读取抛错返回 null;日志由用到结果的地方记(branchFilter 自己记一行 [session-branch]),这里不记。
+ */
+export async function readCurrentBranch(sessionId, records) {
+  try {
+    const { getSessionMessages: sdkRead } = await loadSdk();
+    const dir = sdkDirOf(records);
+    let msgs = await sdkRead(sessionId, { ...(dir ? { dir } : {}), includeSystemMessages: true });
+    if (Array.isArray(msgs) && !msgs.length && dir) msgs = await sdkRead(sessionId, { includeSystemMessages: true });
+    return Array.isArray(msgs) ? msgs : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 回退点文件里文件级有效的那份;没有文件、读不了、格式不合格都返回 null(读取方只忽略、不删,接口 3.0.6)。 */
+export function wellFormedRewindPoint(sessionId) {
+  const point = readRewindPoint(sessionId);
+  return point && isRewindPointWellFormed(point, sessionId) ? point : null;
+}
+
+/**
+ * 这个会话此刻的有效回退点(文件级 + 记录级都有效,接口 3.0.6),没有时 null。供改写或复制整份记录的操作拦截(接口 3.6)。
+ * 没有回退点文件时不读会话记录、不调开发包;开发包读不到时按无效(与读历史同一口径)。
+ */
+export async function liveRewindPointOf(sessionId, filePath) {
+  const point = wellFormedRewindPoint(sessionId);
+  if (!point) return null;
+  let records;
+  try { records = await parseJsonl(filePath); } catch { return null; }
+  return isRewindPointLive(point, records, await readCurrentBranch(sessionId, records)) ? point : null;
+}
+
 export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   const loc = await locateSessionFile(sessionId, projectHash);
   if (!loc) return { notFound: true };
@@ -1589,8 +1632,18 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
     rawRecords = await parseJsonl(filePath, { signal });
   }
   signal?.throwIfAborted();
+  // r217(接口 3.0.3、3.5):最后一段里不在当前分支上的对话记录、有效回退点之后的记录不显示;筛选在去重放记录之前
+  // (主干外的原记录先去掉,重放记录才不会被当成重复误删)。没有废弃分支也没有有效回退点时 branchFilter 原样返回同一数组。
+  // 子代理转写不是会话记录(开发包按会话编号读不到它),不筛。
+  let shownRawRecords = rawRecords;
+  if (!loc.parentSessionId) {
+    const sdkMessages = await readCurrentBranch(sessionId, rawRecords);
+    shownRawRecords = branchFilter(rawRecords, { sdkMessages, rewindPoint: wellFormedRewindPoint(sessionId) }).records;
+    signal?.throwIfAborted();
+  }
   onProgress?.({ step: 'sidecar', bytes: bytesRead });
   const records = dedupReplayedRecords(rawRecords);
+  const shownRecords = shownRawRecords === rawRecords ? records : dedupReplayedRecords(shownRawRecords);
   // L4/R07: 加载附件 sidecar,在 user 消息 push 时注入 attachments/displayText
   // (身份索引 messageId 优先,旧 textHash 兜底)。
   const attachmentsSidecar = await readAttachmentsSidecar(sessionId);
@@ -1598,6 +1651,10 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   signal?.throwIfAborted();
   onProgress?.({ step: 'assemble', bytes: bytesRead });
 
+  // r217:下面到 finalMessages 为止是按一组记录组装消息的原有逻辑,包成 assembleView 是为了对显示的记录(筛选后)与
+  // 整份文件各组装一次(usageTotals、historyStats 按整份文件,接口 3.5);没有记录被去掉时只组装一次。
+  // 函数体原样保留、不改缩进(只多了开头这一行与末尾的 return),参数名 records 遮住外层同名变量。
+  const assembleView = (records) => {
   // Collect all tool results first, keyed by tool_use_id
   const toolResultMap = new Map();
   // A 项:runId → 承载它的那次 tool_use 调用(按记录顺序 = 时间顺序)。同一 runId 可有多条
@@ -1956,6 +2013,11 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   // r32-plan-flood:goal 未达成提示折叠(见 foldRepeatedGoalNotices 注释)—— 在计划卡折叠
   // 之后串接,两者只影响 messages 的呈现,不影响按 record 汇总的真实用量。
   const finalMessages = foldRepeatedGoalNotices(foldedMessages);
+  return { finalMessages, workflowCalls, sessionUsageById };
+  };
+  const whole = assembleView(records);
+  const shown = shownRecords === records ? whole : assembleView(shownRecords);
+  const finalMessages = shown.finalMessages;
   // A 项:子代理用量按归属挂到各自回合(契约 §10.1)。只读、失败静默 —— 读不到就不挂,
   // 绝不影响既有字段与错误契约(轮末 usage/costUsd/命中率口径一个字不动)。
   onProgress?.({ step: 'subagents', bytes: bytesRead });
@@ -1963,7 +2025,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
     const agents = await readSessionSubagentUsage(projectHash, sessionId, {
       onProgress: onProgress && ((bytes) => onProgress({ step: 'subagents', bytes: bytesRead + bytes })),
     });
-    attachSubagentUsage(finalMessages, agents, workflowCalls);
+    attachSubagentUsage(finalMessages, agents, shown.workflowCalls);
+    if (whole !== shown) attachSubagentUsage(whole.finalMessages, agents, whole.workflowCalls);
   } catch { /* 子代理用量读不出来 = 这条会话没有金额可显示,历史照常返回 */ }
   // r171:必须在上面吞异常的 try/catch 之外检查,否则中止会被吞掉;读子代理用量让出过执行权,
   // 期间断开或超时的,不再做后面的切页(逐条算字节)与全量统计。
@@ -1972,8 +2035,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   // 聚合用量(R22/R23):五类量 + 缓存写 TTL 分项 + 无效/冲突 code,归一规则只在
   // utils/usage-normalize.js 一处(顶层 creation 与 5m/1h 分项不重复相加)。
   // apiCalls = 去重后的底层 API 调用次数,供前端明细展示/排查。
-  const usageTotals = accumulateUsage([...sessionUsageById.values()]);
-  usageTotals.apiCalls = sessionUsageById.size;
+  const usageTotals = accumulateUsage([...whole.sessionUsageById.values()]);
+  usageTotals.apiCalls = whole.sessionUsageById.size;
   // R12:owner 明确母归属(子代理带真实 parentSessionId+toolUseId,普通会话两者为 null);
   // view 区分本次读的是会话还是子代理视图,子代理的有序展示块在 view.blocks。
   // 既有字段 messages/usageTotals 一字不改(GUI 与两个卡片组件都在读)。
@@ -1993,7 +2056,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   // r151l 判官修正:会话徽章/弹层/手机条的费用、工具数、曾用模型必须按**全量**统计,
   // 不能只算已加载窗口(否则同一张弹层里 token 是全量、费用是窗口,数字互相矛盾)。
   // 与 usageTotals 一样在切窗前算,不受是否分页影响;不传 paging 的旧调用也随时带。
-  const historyStats = buildHistoryStats(finalMessages);
+  // r217:按整份文件(含不在当前分支上的记录;费用与 usageTotals 同口径,接口 3.5)。
+  const historyStats = buildHistoryStats(whole.finalMessages);
   return {
     messages: page.messages,
     usageTotals,
