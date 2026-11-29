@@ -45,7 +45,7 @@ for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheck
   ok(!code(RB).includes('fromTimestamp'), '回滚不再发 fromTimestamp');
   const iAnchor = at('const trimAnchor = trimAnchorForMessage(msg);');
   ok(iAnchor > 0 && at('const body = trimAnchor ? { projectHash, ...trimAnchor, ...(rbSeenUuids ? { seenUuids: rbSeenUuids } : {}) } : null;') > iAnchor, 'r217:请求体 = projectHash + 锚点 + seenUuids(有才带)');
-  ok(at('const rbSeenUuids = seenUuidsFrom(msg, chatMessages, messages);') > 0 && at('const rbWithdrawUuids = withdrawUuidsFrom(msg, chatMessages);') > 0, 'r217:seenUuids / withdrawUuids 由 messageAnchor 的两个函数给');
+  ok(at('const rbSeenUuids = seenUuidsFrom(msg, chatMessages, messages);') > 0 && at('const rbWithdrawUuids = withdrawUuidsFrom(msg, chatMessages, liveSteerItemsRef.current);') > 0, 'r217:seenUuids / withdrawUuids 由 messageAnchor 的两个函数给');
   ok(at("await previewHistoryOp(sel.sessionId, 'trim', body)") > at('} else {', at('if (!body) {')), 'r217:有锚点才预览');
   const nullBranch = RB.slice(at('if (!body) {'), at('} else {', at('if (!body) {')));
   ok(nullBranch.includes('trimFailed = true;') && nullBranch.includes("trimFailure = { code: 'SESSION_NOT_FOUND' };") && !nullBranch.includes('runHistoryOpSettled'),
@@ -56,7 +56,7 @@ for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheck
   const iWd = at(WD);
   ok(iWd > 0, '在途气泡撤回交付');
   ok(at('let deliveryWithdrawal = null;') > 0 && at('let deliveryWithdrawal = null;') < at('const rbBusy = { key: rbKey };'), '撤回句柄在 try 之外声明(finally 要用)');
-  for (const before of ["if (mode === 'edit' && (composerText || hasAttach)) {", 'if (idxInChat === -1 && idxInStore === -1) {', 'let rbHandedOff = false;\n    try {']) {
+  for (const before of ["if (mode === 'edit' && (composerText || hasAttach)) {", 'if (idxInChat === -1 && idxInStore === -1 && !steerTarget) {', 'let rbHandedOff = false;\n    try {']) {
     ok(at(before) > 0 && at(before) < iWd, `撤回在「${before.split('\n')[0]}」之后(只回填输入框 / 找不到消息的出口不撤回)`);
   }
   ok(iWd < at('await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });'), '撤回在停回合之前');
@@ -173,6 +173,27 @@ for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheck
   { const u = newMessageUuid(); eq(await send(u, Promise.resolve()), 'sent', 'T5:先发完');
     eq(await rollback(u, async () => ({ ok: true })), true, 'T5:之后回退');
     const u2 = newMessageUuid(); eq(await send(u2, Promise.resolve()), 'sent', 'T5:新的发送(新编号)照常发出'); }
+}
+
+// ── r217(接口 3.2):提交阶段(含重试器内部的重新预览)失败时,各入口都显示前缀与原因 ──────────────────────────────
+{
+  const { runHistoryOpSettled } = await import('../../client/src/utils/historyOps.js');
+  // 重试器:先 SESSION_CHANGED,重新预览得到别的失败 → 原样交回(不吞、不再重试),原因句按代码写
+  const seq = [{ ok: false, stage: 'submit', code: 'SESSION_CHANGED', error: 'x' }, { ok: false, stage: 'preview', status: 409, code: 'SESSION_VIEW_STALE', error: 'y' }];
+  let n = 0;
+  const r = await runHistoryOpSettled('s', 'trim', {}, { runOp: async () => seq[Math.min(n++, seq.length - 1)], intervalMs: 1, maxMs: 1000 });
+  eq([n, r.stage, r.code], [2, 'preview', 'SESSION_VIEW_STALE'], '重试器重新预览的失败原样交回');
+  eq(trimFailureReason(r), '原因：会话里有页面还没显示的新内容，请重新打开这个会话后再回退。', '重新预览的失败有原因句');
+  const seg = (start, end) => A.slice(A.indexOf(start), A.indexOf(end, A.indexOf(start)));
+  // 回退菜单与编辑后重发(同一个 handleRollback):提交失败 → 黄字前缀 + 原因句
+  const RB2 = seg('const handleRollback = useCallback', 'useEffect(() => { handleRollbackRef.current = handleRollback; }');
+  ok(RB2.includes("tr = await runHistoryOpSettled(sel.sessionId, 'trim', body);\n        if (!tr.ok) { trimFailed = true; trimFailure = tr; }"), '回退菜单:提交失败记下结果');
+  ok(RB2.includes("setProviderSwitchNotice({ text: ['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, fileNote].filter(Boolean).join('') });"), '回退菜单:黄字前缀 + 原因句');
+  ok(RB2.includes("leaveForOwner({ notes: diskNotes, trimOk: !trimFailed, trimReason: trimFailed ? trimFailureReason(trimFailure) : '', wiped: wipedAway });"), '回退菜单:切走时原因留给本会话');
+  // 回到检查点:提交失败 → 「没有回到 checkpoint」+ 原因句
+  ok(A.includes("if (!tr.ok) trimFailure = tr;") && A.includes('confirmDialog(`没有回到 checkpoint ${sha.slice(0, 7)}：会话回退没有完成，文件与对话都保持原样。${trimFailureReason(trimFailure)}`);'), '回到检查点:提交失败的弹窗带原因句');
+  // 报错下方的按钮(内容审核回退走 handleRetryTool):提交失败 → 「回退失败：」+ 服务端原因
+  ok(A.includes("if (!tr.ok) throw new Error(tr.error || tr.status);") && A.includes("confirmDialog(opts.contentRisk ? '回退失败：' + err.message : '工具局部重做失败：' + err.message);"), '报错下方按钮:提交失败弹窗带原因');
 }
 
 console.log(`✓ check-r216-rollback-anchor:${checks} 项断言全部通过`);

@@ -103,17 +103,33 @@ export function seenUuidsFrom(targetMsg, localMessages, persistedMessages) {
  * withdrawUuids:目标及其后、本页面发出、uuid 仍以 chat- 开头且有 messageUuid 的用户气泡的 messageUuid(服务端只收小写第 4 版
  * 编号,别的不带),按顺序去重,最多 64 个;一个都没有 → null。目标在本地消息里 → 从它起;不在本地消息里:目标是已写进记录的消息
  * (本地消息都排在它之后)→ 全部本地消息;目标本身是在途气泡(本地列表里已找不到它)→ 只看它自己。
+ * r217(接口 3.2):另加目标及其后、已被并入接口接受而读历史里还没有的并入气泡的并入编号。liveSteers 为这类并入条目
+ * ({ steerId },按显示顺序;可省略)—— 它们画在正在跑的那一轮里,排在全部本地消息之后:目标就是其中一条 → 只取它及其后的
+ * 并入(本地消息都在它之前,不带);否则全部带上。两部分合计最多 64 个。
  */
-export function withdrawUuidsFrom(targetMsg, localMessages) {
+export function withdrawUuidsFrom(targetMsg, localMessages, liveSteers) {
   const local = Array.isArray(localMessages) ? localMessages : [];
+  const steers = Array.isArray(liveSteers) ? liveSteers : [];
   if (!targetMsg) return null;
-  const li = local.findIndex((m) => isSameMessage(m, targetMsg));
-  const candidates = li !== -1 ? local.slice(li) : (isLocalUuid(targetMsg.uuid) ? [targetMsg] : local);
+  const targetIds = [targetMsg.uuid, targetMsg.steerUuid].filter((v) => typeof v === 'string' && v).map((v) => v.toLowerCase());
+  const si = targetMsg.steered === true
+    ? steers.findIndex((s) => typeof s?.steerId === 'string' && targetIds.includes(s.steerId.toLowerCase()))
+    : -1;
+  let candidates = [];
+  if (si === -1) {
+    const li = local.findIndex((m) => isSameMessage(m, targetMsg));
+    candidates = li !== -1 ? local.slice(li) : (isLocalUuid(targetMsg.uuid) ? [targetMsg] : local);
+  }
   const ids = [];
   for (const m of candidates) {
     if (m?.type !== 'user' || !isLocalUuid(m.uuid) || !MSG_UUID_RE.test(m.messageUuid || '')) continue;
     if (!ids.includes(m.messageUuid)) ids.push(m.messageUuid);
     if (ids.length >= WITHDRAW_UUIDS_MAX) break;
+  }
+  for (const s of steers.slice(Math.max(si, 0))) {
+    if (ids.length >= WITHDRAW_UUIDS_MAX) break;
+    const id = s?.steerId;
+    if (MSG_UUID_RE.test(id || '') && !ids.includes(id)) ids.push(id);
   }
   return ids.length ? ids : null;
 }

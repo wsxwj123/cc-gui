@@ -9010,6 +9010,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const liveSteerItems = useMemo(
     () => messageQueue.filter((m) => isSteered(m) && !persistedSteerIds.has(m.steerId)),
     [messageQueue, persistedSteerIds]);
+  // r217(接口 3.2):停回合的 withdrawUuids 要带上这类并入气泡的并入编号;回退各入口在调用时读最新的一份。
+  const liveSteerItemsRef = useRef([]);
+  useEffect(() => { liveSteerItemsRef.current = liveSteerItems; }, [liveSteerItems]);
   // 把流式块按切口切段:[段1, 引导气泡, 段2, …]。没有待画的引导条目时返回 null,
   // 渲染走原来的单气泡路径(零结构变化)。
   const liveSteerSegments = useMemo(() => {
@@ -9056,14 +9059,17 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       && (String(m.uuid || '').toLowerCase() === want || String(m.steerUuid || '').toLowerCase() === want)) || null;
   }, [fetchMessagesForTab, getLocalMessages, getLocalSession]);
 
+  // r217(接口 3.2):读历史里已有它 → 照旧按落盘记录回退。还没有(还在命令行队列里)→ 同样按 ①–⑤ 回退这条气泡本身,锚点
+  // 为并入编号(气泡的 uuid):预览为 absent,提交走「本来就不在」由账本撤回;命令行已开始处理时提交回 SESSION_CHANGED,
+  // 重试器重新预览后按 fold 回退那一轮。成功后的善后(排队里这条并入条目去掉)在 handleRollback 里按 steered 做。
   const handleSteerRollback = useCallback(async (msg, opts) => {
     const anchor = await resolveSteerAnchor(msg?.uuid);
     if (!anchor) {
-      setProviderSwitchNotice({ text: '这条并入消息还没有写入会话记录，暂时无法回退；稍后可再试。' });
+      handleRollbackRef.current?.(msg, opts);
       return;
     }
     handleRollbackRef.current?.(anchor, opts);
-  }, [resolveSteerAnchor, setProviderSwitchNotice]);
+  }, [resolveSteerAnchor]);
 
   // 引导气泡的统一渲染:带"已并入"小标;回退先解析落盘锚点(见 handleSteerRollback),分叉不开。
   const renderSteerBubble = (item) => (
@@ -9434,7 +9440,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       return;
     }
 
-    if (idxInChat === -1 && idxInStore === -1) {
+    // r217(接口 3.2):并入气泡(还在命令行队列里,读历史与本地列表里都没有它)不走下面这个出口,照样按 ①–⑤ 回退,
+    // 锚点为并入编号(trimAnchorForMessage 取它的 uuid)。
+    const steerTarget = msg.steered === true;
+    if (idxInChat === -1 && idxInStore === -1 && !steerTarget) {
       // 仍找不到目标消息:不能静默丢弃用户已编辑的重发文本(输入框已被 handleSend 清空)。
       // 有重发文本就当普通消息发出去,别让它凭空消失。透传 options(附件 meta 等)。
       const txt = typeof resendText === 'object' ? (resendText?.prompt) : resendText;
@@ -9457,7 +9466,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r216:撤回在途气泡的交付(见 try 开头);提交结束时按结果 settle,没走到那一步的出口在 finally 里按「没有裁剪成功」收尾。
     // r217:页面显示过的、目标及其后的用户消息编号(预览与提交带同一份)与要撤回的在途气泡编号,在第一个等待点之前取。
     const rbSeenUuids = seenUuidsFrom(msg, chatMessages, messages);
-    const rbWithdrawUuids = withdrawUuidsFrom(msg, chatMessages);
+    const rbWithdrawUuids = withdrawUuidsFrom(msg, chatMessages, liveSteerItemsRef.current);
     let deliveryWithdrawal = null;
     const rbBusy = { key: rbKey }; // 只对发起回退的会话生效(会话被裁空转草稿时下面同步换键)
     rollbackBusyRef.current = rbBusy;
@@ -9542,6 +9551,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r216:提交结束(预览就失败的也在这里)→ 撤回的那次发送据此拦下(成功,含「本来就不在」:report.absent,按普通成功处理)
     // 或照常发出。与上面的结果之间只有同步的转草稿处理,没有等待。
     deliveryWithdrawal?.settle(!trimFailed);
+    // r217(接口 3.2):回退的是并入气泡 → 成功后(含「本来就不在」)排队里这条并入条目去掉:它已撤回或被丢弃,接下来按模式
+    // 重发或回填,不留一个已撤回却仍显示「已并入」(或被对账翻成待复核)的条目。失败时不动,按排队栏现有规则对账。
+    if (!trimFailed && steerTarget) useStore.getState().dropRolledBackSteer(queueKeyFor(sel), msg.steerUuid || msg.uuid);
 
     // ④ 提交成功后才还原文件(需要还原文件的模式);提交失败时文件不动。
     //    git restore only for modes that explicitly include files.
@@ -9727,7 +9739,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 哪一条,不给。本窗格显示的不是该会话时两样都不给。
     const cpTarget = trimByUuid && paneStillOn(rbKey) ? { messageUuid: trimAnchor.uuid } : null;
     const cpSeenUuids = cpTarget ? seenUuidsFrom(cpTarget, chatMessagesRef.current, getLocalMessages()) : null;
-    const cpWithdrawUuids = cpTarget ? withdrawUuidsFrom(cpTarget, chatMessagesRef.current) : null;
+    const cpWithdrawUuids = cpTarget ? withdrawUuidsFrom(cpTarget, chatMessagesRef.current, liveSteerItemsRef.current) : null;
     const trimParams = projectHash && trimAnchor ? { projectHash, ...trimAnchor, ...(cpSeenUuids ? { seenUuids: cpSeenUuids } : {}) } : null;
     // 还原工作区文件;失败时弹窗说明(措辞同改动前)并返回 false。
     const restoreFiles = async () => {
@@ -9928,7 +9940,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const rtCutTs = cutTsOf(turn.timestamp);
     // r217(接口 3.2):页面显示过的、该回合及其后的用户消息编号与要撤回的在途气泡编号,在乐观截断之前取。
     const rtSeenUuids = seenUuidsFrom({ uuid: turn.uuid }, chatMessagesRef.current, getLocalMessages());
-    const rtWithdrawUuids = withdrawUuidsFrom({ uuid: turn.uuid }, chatMessagesRef.current);
+    const rtWithdrawUuids = withdrawUuidsFrom({ uuid: turn.uuid }, chatMessagesRef.current, liveSteerItemsRef.current);
     if (opts.contentRisk) {
       setProviderSwitchNotice({ text: '正在回退会话到该工具调用之前…' });
     } else {

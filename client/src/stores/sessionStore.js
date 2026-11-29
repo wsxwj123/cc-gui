@@ -2624,6 +2624,23 @@ export const useStore = create((set, get) => ({
     });
     return removed;
   },
+  // r217(接口 3.2):回退并入气泡成功后,按并入编号去掉这条并入条目(它已撤回或被丢弃,接下来按模式重发或回填)——
+  // 不论此刻是「已并入」还是已被对账翻成待复核。正被认领(claimDraft)、后台排空在途的不动。返回去掉没有。
+  dropRolledBackSteer: (sessionKey, steerId) => {
+    const want = typeof steerId === 'string' ? steerId.toLowerCase() : '';
+    if (!want) return false;
+    let removed = false;
+    set((s) => {
+      const list = s.messageQueue[sessionKey] || [];
+      const index = list.findIndex((item) => typeof item?.steerId === 'string' && item.steerId.toLowerCase() === want);
+      if (index < 0 || list[index].claimDraft || list[index].steerState === 'bg-sending') return s;
+      const nextQueue = { ...s.messageQueue, [sessionKey]: [...list.slice(0, index), ...list.slice(index + 1)] };
+      if (!persistQueueSnapshot(nextQueue, true)) return s;
+      removed = true;
+      return { messageQueue: nextQueue };
+    });
+    return removed;
+  },
   // r196:给刚入队的条目补写入队快照 owner(按 queueId,先落盘核验;返回写没写成)。窗格入队那句的写法被源码守卫锁着,
   // 快照在同一个同步段里另写一次。
   setQueueItemOwner: (sessionKey, queueId, owner) => {

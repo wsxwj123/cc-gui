@@ -113,6 +113,20 @@ const REC = '3e1f0c55-7b2a-4d19-a0e3-5c6d7e8f9a01'; // 命令行自己起的记�
   const bubbles = Array.from({ length: 70 }, () => ({ type: 'user', uuid: 'chat-user-n', messageUuid: newMessageUuid() }));
   eq(withdrawUuidsFrom(h2, bubbles), bubbles.slice(0, 64).map((b) => b.messageUuid), '超过 64 个只带前 64 个');
   eq(withdrawUuidsFrom(null, local), null, '没有目标 → null');
+  // r217(接口 3.2 新定义):另加目标及其后、已被并入接口接受而读历史里还没有的并入气泡的并入编号(第三个参数,可省略)
+  const S1 = '44444444-4444-4444-a444-444444444444'; const S2 = '55555555-5555-4555-b555-555555555555';
+  const steers = [{ steerId: S1, steerState: 'accepted' }, { steerId: S2, steerState: 'accepted' }];
+  eq(withdrawUuidsFrom(h2, local, steers), [M2, M3, S1, S2], '目标已写进记录:全部本地在途气泡 + 全部在队列里的并入');
+  eq(withdrawUuidsFrom(l2, local, steers), [M3, S1, S2], '目标是本地气泡:从它起的本地 + 全部并入(并入画在正在跑的那一轮里,排在本地消息之后)');
+  eq(withdrawUuidsFrom({ type: 'user', uuid: S1, steered: true }, local, steers), [S1, S2], '目标就是一条并入气泡:它及其后的并入,本地消息在它之前不带');
+  eq(withdrawUuidsFrom({ type: 'user', uuid: S2.toUpperCase(), steered: true }, local, steers), [S2], '并入编号按小写比较;最后一条只带它自己');
+  eq(withdrawUuidsFrom({ type: 'user', uuid: S1 }, local, steers), [M2, M3, S1, S2], '不是 steered 的目标不按并入认');
+  eq(withdrawUuidsFrom(h2, local, [{ steerId: 'steer-1700000000000-abc' }, { steerId: S1 }, { steerId: S1 }, null]), [M2, M3, S1], '不是小写第 4 版编号的并入不带,去重');
+  eq(withdrawUuidsFrom(h2, [], steers), [S1, S2], '没有本地在途气泡时只有并入');
+  eq(withdrawUuidsFrom(h2, local, undefined), [M2, M3], '省略第三个参数:与改动前相同');
+  const manySteers = Array.from({ length: 70 }, () => ({ steerId: newMessageUuid() }));
+  const mixed = withdrawUuidsFrom(h2, bubbles.slice(0, 60), manySteers);
+  eq(mixed, [...bubbles.slice(0, 60).map((b) => b.messageUuid), ...manySteers.slice(0, 4).map((s) => s.steerId)], '两部分合计最多 64 个');
 }
 
 // ── checkpointResolveParams(接口 3.6.4)──────────────────────────────────────────

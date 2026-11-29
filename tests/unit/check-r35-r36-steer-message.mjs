@@ -184,11 +184,17 @@ const renderedText = (m) => ((m.attachments?.length && m.displayText !== undefin
   assert.ok(app.includes('displayText: item.opts?.meta?.displayText'), 'A7: 实时并入气泡透传 displayText');
   assert.ok(app.includes('}} onRollback={handleSteerRollback} />'), 'A7: 实时并入气泡带回退入口');
 
-  // 实时气泡的回退必须先解析落盘锚点,找不到就如实提示 —— 不许静默 return(点了没反应)
+  // 实时气泡的回退先解析落盘锚点:解析到 → 按落盘记录回退;r217(接口 3.2、3.8)解析不到(还在命令行队列里)→ 同样走统一回退
+  // 链路(锚点为并入编号),不再提示「暂时无法回退」—— 两条臂都不许静默 return(点了没反应)
   assert.ok(app.includes("String(m.steerUuid || '').toLowerCase() === want"), 'A7: 锚点解析认 steerUuid(折叠形态)');
   assert.ok(app.includes("String(m.uuid || '').toLowerCase() === want"), 'A7: 锚点解析认记录 uuid(形态 B)');
-  assert.ok(app.includes('handleRollbackRef.current?.(anchor, opts)'), 'A7: 解析到锚点才走统一回退链路');
-  assert.ok(app.includes('暂时无法回退'), 'A7: 解析不到锚点时给出明确提示,不静默失败');
+  assert.ok(app.includes('handleRollbackRef.current?.(anchor, opts)'), 'A7: 解析到锚点按落盘记录回退');
+  const steerRb = app.slice(app.indexOf('const handleSteerRollback = useCallback('), app.indexOf('const renderSteerBubble = '));
+  assert.ok(/if \(!anchor\) \{\s*handleRollbackRef\.current\?\.\(msg, opts\);\s*return;\s*\}/.test(steerRb), 'A7 / r217: 解析不到锚点时回退气泡本身(走 ①–⑤)');
+  assert.ok(!app.includes('暂时无法回退'), 'r217: 「还没有写入会话记录，暂时无法回退」那句提示已删');
+  // 统一回退链路里:并入气泡不走「找不到目标消息」的出口;成功后按并入编号去掉排队里的这条并入条目
+  assert.ok(app.includes('if (idxInChat === -1 && idxInStore === -1 && !steerTarget) {'), 'r217: 并入气泡不走找不到消息的出口');
+  assert.ok(app.includes('if (!trimFailed && steerTarget) useStore.getState().dropRolledBackSteer(queueKeyFor(sel), msg.steerUuid || msg.uuid);'), 'r217: 回退成功后去掉这条并入条目');
 }
 
 // ── A8 提交闸:关闭常驻空闲进程的那笔写入不许被误判成"会话有新活动" ──────────────
