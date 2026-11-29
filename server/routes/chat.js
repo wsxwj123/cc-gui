@@ -9,7 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { query, AbortError } from '@anthropic-ai/claude-agent-sdk';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
-import { findSessionFile, readSessionTitles, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale } from '../services/session-reader.js';
+import { findSessionFile, readSessionTitles, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile } from '../services/session-reader.js';
 import { dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
 import { buildAlwaysAllowUpdates, buildDirAuthUpdates } from '../utils/permission-rules.js';
 import { stripInheritedProviderEnv } from '../utils/provider-env.js';
@@ -4044,9 +4044,10 @@ function closeIdleSessionSlots(sessionId) {
 }
 
 // r217(接口 3.3 / 3.0.6):发送前判这个会话的回退点是否有效(文件级 + 记录级);找不到会话文件或判定出错按无效。
+// 会话记录按回退点里记的 projectHash 定位(rewindPointSessionFile):同一编号在多个项目目录各有一份时,不按 readdir 的第一份判。
 async function liveRewindPointForSend(sessionId) {
   try {
-    const file = await findSessionFile(sessionId);
+    const file = await rewindPointSessionFile(sessionId);
     return file ? await liveRewindPointOf(sessionId, file) : null;
   } catch {
     return null;
@@ -4055,13 +4056,13 @@ async function liveRewindPointForSend(sessionId) {
 
 // r217(接口 3.3):发送这一轮收到 result 后复查回退点,无效即删(判不出记录级时不删,同提交时的复查)。没有回退点文件时只做一次
 // 存在检查。判定要读整份记录、让出事件循环,期间一次回退提交可能已写入新的回退点:删之前核对文件内容与判定前相同,变了就不删。
-// 不挡消息泵;出错只记一行。
+// 会话记录同发送前一样按回退点里记的 projectHash 定位。不挡消息泵;出错只记一行。
 async function recheckRewindPointAfterResult(sessionId) {
   const file = rewindPointPath(sessionId);
   if (!file || !existsSync(file)) return;
   try {
     const before = readFileSync(file, 'utf8');
-    if (!(await rewindPointIsStale(sessionId, await findSessionFile(sessionId)))) return;
+    if (!(await rewindPointIsStale(sessionId, await rewindPointSessionFile(sessionId)))) return;
     if (readFileSync(file, 'utf8') === before) await deleteRewindPoint(sessionId);
   } catch (e) {
     if (e?.code !== 'ENOENT') console.warn(`[chat] rewind-point recheck failed sid=${String(sessionId).slice(0, 8)}: ${e?.code || e?.message || e}`);

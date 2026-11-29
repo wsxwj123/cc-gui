@@ -8,7 +8,7 @@
 //   S6 init 之后给出错误结果(没写记录):不删,流里没有 cgui_rewind_cleared;result 后复查仍有效,留着
 // node tests/unit/check-r217-send.mjs(全部落在临时目录;不起真命令行、不连网络)
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, chmodSync, realpathSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, chmodSync, realpathSync, rmSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -262,6 +262,52 @@ try {
     assert.ok(lines.some((l) => l.type === 'result' && l.is_error), '错误结果照常发出');
     await sleep(800); // 等 result 后那次复查做完
     assert.equal(readFileSync(pointFile(s.sid), 'utf8'), pointText, '仍有效的回退点不删、不改');
+  });
+
+  await check('S7 同一会话编号在两个项目目录各有一份,回退点记的是 readdir 排在后面的那份:发送前按那份判有效、带续接参数;result 后按那份复查,仍有效不删;projectHash 缺失 / 不合格 / 那份不在时退回 readdir 的第一份', async () => {
+    const reader = await import('../../server/services/session-reader.js');
+    const sid = randomUUID(); const ids = {};
+    for (const n of [1, 2, 3]) { ids[`U${n}`] = randomUUID(); ids[`A${n}`] = randomUUID(); }
+    const WORK2 = join(TMP, `work-dup-${sid.slice(0, 8)}`); mkdirSync(WORK2, { recursive: true });
+    const root = join(HOME, '.claude', 'projects');
+    const dirOf = (cwd) => cwd.replace(/[^A-Za-z0-9]/g, '-');
+    mkdirSync(join(root, dirOf(WORK2)), { recursive: true });
+    // readdir 排在前面的目录放只有两轮的旧份,后面的放三轮的新份(正在用的那份);记录里的 cwd 各自对得上所在目录
+    const [firstCwd, laterCwd] = readdirSync(root).filter((d) => d === dirOf(WORK) || d === dirOf(WORK2)).map((d) => (d === dirOf(WORK) ? WORK : WORK2));
+    const copy = (cwd, turns) => {
+      let parent = null; let text = '';
+      for (let n = 1; n <= turns; n++) {
+        for (const [type, uuid, content] of [['user', ids[`U${n}`], `第${n}问`], ['assistant', ids[`A${n}`], `第${n}答`]]) {
+          text += `${JSON.stringify({ ...JSON.parse(row(sid, type, uuid, parent, content)), cwd })}\n`;
+          parent = uuid;
+        }
+      }
+      const file = join(root, dirOf(cwd), `${sid}.jsonl`);
+      writeFileSync(file, text);
+      return file;
+    };
+    const firstFile = copy(firstCwd, 2); const laterFile = copy(laterCwd, 3);
+    leafOf.set(sid, ids.A3);
+    assert.equal(await reader.findSessionFile(sid), firstFile, '前提:不带 projectHash 时找到的是排在前面的旧份');
+    const point = { v: 1, sessionId: sid, projectHash: dirOf(laterCwd), targetUuid: ids.U3, kind: 'turn', forkAtUuid: ids.A2, dropsTurnUuid: ids.U3, leafUuid: ids.A3, createdAt: Date.now() };
+    mkdirSync(join(HOME, '.claude-gui', 'rewind-points'), { recursive: true });
+    writeFileSync(pointFile(sid), JSON.stringify(point));
+    const pointText = readFileSync(pointFile(sid), 'utf8');
+    nextScenario = 'error-after-init';
+    const r = await send(sid, { cwd: laterCwd });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(calls.at(-1).options.resumeSessionAt, ids.A2, '按那份判有效,带续接参数');
+    await streamOf(r.body.pid);
+    await sleep(800); // 等 result 后那次复查做完
+    assert.equal(readFileSync(pointFile(sid), 'utf8'), pointText, '按那份复查仍有效,不删、不改');
+    assert.equal(await reader.rewindPointSessionFile(sid), laterFile, '按回退点记的 projectHash 定位');
+    for (const [projectHash, what] of [[undefined, '缺失'], [`../${dirOf(laterCwd)}`, '含路径分隔符'], ['..', '是 ..'], ['.', '是 .'], [`${dirOf(laterCwd)}.bak`, '含点'], ['-no-such-project-dir', '那份不在']]) {
+      writeFileSync(pointFile(sid), JSON.stringify({ ...point, projectHash }));
+      assert.equal(await reader.rewindPointSessionFile(sid), firstFile, `projectHash ${what}:退回 readdir 的第一份`);
+    }
+    writeFileSync(pointFile(sid), JSON.stringify({ ...point, v: 2 }));
+    assert.equal(await reader.rewindPointSessionFile(sid), firstFile, '回退点文件级无效:退回 readdir 的第一份');
+    rmSync(pointFile(sid));
   });
 
   await check('源码守卫:取回退点在复用块之前,有回退点时走关闭分支、不调复用;删之前核对文件没被换掉', () => {

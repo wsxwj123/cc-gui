@@ -352,20 +352,27 @@ export function isSessionIdShape(value) {
 }
 
 /**
- * sessionId → 会话 jsonl 绝对路径。与 SDK 省略 dir 时的行为同款:逐个项目目录探
- * `<sid>.jsonl`(sessionId 是 uuid,不可能跨项目撞名,首个命中即正解)。找不到返回 null
+ * sessionId → 会话 jsonl 绝对路径。给了 projectHash(格式合格)且该项目目录里有 `<sid>.jsonl` 时返回它;否则逐个项目目录
+ * (readdir 顺序)探 `<sid>.jsonl`,返回第一份命中的。同一编号可能在多个项目目录各有一份(例如 Claude 桌面版切进工作树时
+ * 会把会话复制进工作树的项目目录接着写),此时返回的是 readdir 顺序的第一份,不一定是正在用的那份。找不到返回 null
  * (未落盘的 draft 会话就是这种情况)。这里是唯一的路径拼接闸门,校验不过连 fs 都不碰。
  */
-export async function findSessionFile(sessionId) {
+export async function findSessionFile(sessionId, { projectHash } = {}) {
   if (!isSessionIdShape(sessionId)) return null;
+  const inProject = (dirName) => join(PROJECTS_DIR, dirName, `${sessionId}.jsonl`);
+  if (typeof projectHash === 'string' && PROJECT_DIR_NAME_RE.test(projectHash) && existsSync(inProject(projectHash))) return inProject(projectHash);
   let dirs;
   try { dirs = await readdir(PROJECTS_DIR); } catch { return null; }
   for (const d of dirs) {
-    const p = join(PROJECTS_DIR, d, `${sessionId}.jsonl`);
+    const p = inProject(d);
     if (existsSync(p)) return p;
   }
   return null;
 }
+
+// 项目目录名(projectHash)的格式:命令行按工作目录换算,只含字母、数字与 -(utils/safe-path.js 的 cwdToProjectHash;超长时
+// 截断后接 - 与 36 进制哈希,仍在这个字符集里)。不含路径分隔符、点与空字符,拼进路径不会离开 projects 目录。
+const PROJECT_DIR_NAME_RE = /^[A-Za-z0-9-]+$/;
 
 /**
  * Decode project hash back to a readable path.
@@ -1648,6 +1655,15 @@ export async function readCurrentBranch(sessionId, records, filePath) {
 export function wellFormedRewindPoint(sessionId) {
   const point = readRewindPoint(sessionId);
   return point && isRewindPointWellFormed(point, sessionId) ? point : null;
+}
+
+/**
+ * 回退点对应的会话记录(接口 3.3:发送前判回退点、收到 result 后复查):回退点文件里记的 projectHash 那一份,即回退提交时
+ * 用的那份(文件级校验不查 projectHash,格式由 findSessionFile 查)。回退点文件级无效、projectHash 缺失或格式不合格、
+ * 那份文件不存在时同 findSessionFile 不带 projectHash(readdir 顺序的第一份)。
+ */
+export async function rewindPointSessionFile(sessionId) {
+  return findSessionFile(sessionId, { projectHash: wellFormedRewindPoint(sessionId)?.projectHash });
 }
 
 /**
