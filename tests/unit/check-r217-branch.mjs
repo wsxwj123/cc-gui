@@ -263,6 +263,28 @@ await check('页面可见性:丢弃段里显示为用户消息的都要在 seenU
   assert.deepEqual(pick(await planOn(sid, recs, { uuid: im }, undefined, msgs), ['kind', 'forkAtUuid', 'validated']), { kind: 'turn', forkAtUuid: ws, validated: true });
   assert.throws(() => br.planNativeRewind({ records: recs, sdkMessages: msgs, params: {} }), TypeError);
 });
+await check('页面可见性只查提问与并入消息:D 里的中断标记、本地命令输出不判 STALE;没见过的提问、并入消息(开发包形态与读历史形态)仍判 STALE', async () => {
+  const sid = rid(); const b = builders(sid); const [u1, a1, u2, tu, tr, att, q, a2, it, lo] = Array.from({ length: 10 }, rid);
+  const recs = [b.user(u1, null, '1'), b.asst(a1, u1, '1'), b.user(u2, a1, '2'), b.tool(tu, u2, 'toolu_v'), b.result(tr, tu, 'toolu_v'),
+    b.queued(att, tr, q, '并入'), b.asst(a2, att, '2'), b.user(it, a2, [{ type: 'text', text: '[Request interrupted by user]' }]),
+    b.user(lo, it, '<local-command-stdout>x</local-command-stdout>')];
+  const msgs = await sdkRead(sid, recs);
+  const inL = new Set(L(msgs).map((m) => m.uuid));
+  assert.ok(inL.has(it) && inL.has(lo) && inL.has(q), '前提:中断标记、本地命令输出、并入消息都在当前分支里(都落在 D 中)');
+  // 读历史形态:并入是 steered:true 的 user 消息,uuid 为附件自己的编号、steerUuid 为并入编号
+  const viewOf = (ms) => L(ms).map((m) => (m.isQueuedCommand ? { uuid: att, type: 'user', steered: true, steerUuid: q } : { uuid: m.uuid, type: m.type }));
+  const plan = (seen, displayed) => br.planNativeRewind({ records: recs, sdkMessages: msgs, displayed: displayed ?? displayedOf(msgs), params: { uuid: u2 }, seenUuids: seen });
+  // 页面见过目标与并入(没见过中断标记、本地命令输出)→ 不判 STALE
+  assert.equal(plan([u2, q]).ok, true);
+  assert.equal(plan([u2, att], viewOf(msgs)).ok, true);
+  assert.equal(plan([u2, q], viewOf(msgs)).ok, true);
+  // 没见过并入消息 → STALE(两种形态都认)
+  isErr(plan([u2]), E.stale);
+  isErr(plan([u2], viewOf(msgs)), E.stale);
+  // 没见过提问 → STALE
+  isErr(plan([q]), E.stale);
+  isErr(plan([att], viewOf(msgs)), E.stale);
+});
 
 console.log('[3.1.4 classifyRewindFailure]');
 await check('表格逐行、优先级、反例;detail 取 errors[0] 前 300 个字符(不切断代理对);参数缺省 → 未确认', () => {

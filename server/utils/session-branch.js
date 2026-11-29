@@ -324,12 +324,20 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
     if (!extra) { validated = true; dropsTurnUuid = target.uuid; }
   }
 
-  // ④ 页面可见性:丢弃段里显示为用户消息的,页面都得见过
+  // ④ 页面可见性(接口 3.0.4 末条):丢弃段里显示为提问或并入消息的,页面都得见过。中断标记、本地命令输出这类
+  //    user 记录不是提问行,不查 —— 停回合发生在预览之后,提交的重试器重新预览时页面不可能先看到它们。
+  //    并入消息在读历史里是 steered:true 的 user 消息(uuid 为附件自己的编号、steerUuid 为并入编号),开发包的
+  //    isQueuedCommand 消息用并入编号:两个编号都拿来与 D、seenUuids 对(页面对读历史里的并入用 uuid,对在途并入用并入编号)。
   if (seenUuids !== undefined && seenUuids !== null && kind !== 'absent') {
     const seen = new Set(Array.isArray(seenUuids) ? seenUuids : []);
     const dropped = new Set(D.map((m) => m.uuid));
     for (const m of Array.isArray(displayed) ? displayed : []) {
-      if (isObj(m) && m.type === 'user' && dropped.has(m.uuid) && !seen.has(m.uuid)) return fail(ERR_VIEW_STALE);
+      if (!isObj(m)) continue;
+      const queued = m.isQueuedCommand === true || m.steered === true;
+      const ids = queued && typeof m.steerUuid === 'string' && m.steerUuid ? [m.uuid, m.steerUuid] : [m.uuid];
+      if (!ids.some((id) => dropped.has(id))) continue;
+      const asked = queued || (m.type === 'user' && isPromptMsg(m));
+      if (asked && !ids.some((id) => seen.has(id))) return fail(ERR_VIEW_STALE);
     }
   }
 
