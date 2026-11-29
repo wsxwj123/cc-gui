@@ -4455,9 +4455,20 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
   useEffect(() => {
     if (!selectedSession?.sessionId || !selectedSession?.projectHash) return;
+    // r217:本窗格对这个会话的回退正在进行(「回退进行中」标记,从预览起到重发发出或放弃)时,会话文件变动引起的刷新
+    // 先不做,标记清掉后再补这一次。回退在磁盘侧做完后自己拉一次历史(handleRollback 第 5 步),中途插进来的刷新与它
+    // 走同一条请求线,后发的作废先发的:回退那次被作废 → 回退在历史拉回来之前就往下走(按模式重发、「切走了就不重发、
+    // 内容留给本会话」的复查都提前做了);回退那次作废了插进来的那次 → 慢的是被作废的那条,回退照常重发。
+    // 提交前后各有一次本会话文件的变动通知(实测),每次回退都会撞上。
+    let deferTimer = null;
     const onChange = async (e) => {
       const p = e?.detail?.path || '';
       if (!p.endsWith(`/${selectedSession.sessionId}.jsonl`)) return;
+      if (rollbackBusyFor(rollbackBusyRef.current, selectedSession.sessionId)) {
+        // 每 250ms 复查一次标记;期间再来的通知并进这一次。切会话 / 卸载时由下面的清理撤掉。
+        if (!deferTimer) deferTimer = setTimeout(() => { deferTimer = null; onChange(e); }, 250);
+        return;
+      }
       // If a stream is running RIGHT NOW for this session, skip the disk
       // refresh — local streamingBlocks is the source of truth during the
       // turn. Otherwise the partial jsonl renders alongside the live
@@ -4498,6 +4509,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     window.addEventListener('cgui:sessions-changed', onChange);
     window.addEventListener('cgui:ws-reconnected', onReconnect);
     return () => {
+      clearTimeout(deferTimer);
       window.removeEventListener('cgui:sessions-changed', onChange);
       window.removeEventListener('cgui:ws-reconnected', onReconnect);
     };
