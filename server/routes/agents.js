@@ -6,7 +6,7 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { getActiveChatProcesses, claudeSpawn, cleanChildEnv, safeModelArg } from './chat.js';
-import { resolveWorkspacePath } from '../utils/safe-path.js';
+import { resolveWorkspacePath, cwdToProjectHash } from '../utils/safe-path.js';
 import { claudeCommand, resolveClaude } from '../utils/claude-resolver.js';
 import { winCmdLineBudget } from '../utils/win-cmd.js';
 import {
@@ -407,12 +407,6 @@ router.get('/workflow-run', async (req, res) => {
 // 另有 {id,state}(实测 2.1.200,--all 时已结束的 state 为 done/failed/killed 等,
 // 无 pid)。停止复用现有 /api/processes/:pid/kill(白名单=同一 ~/.claude/sessions
 // 注册表)。
-
-// cwd → ~/.claude/projects 目录名(与 CLI 同算法:非字母数字逐个替换为 -,
-// 同 settings.js 的 pathToHash)。前端拿它 + sessionId 即可打开该会话的转写。
-function cwdToProjectHash(p) {
-  return String(p || '').replace(/[^A-Za-z0-9]/g, '-');
-}
 
 // --json 输出没有结束时间/结果摘要;CLI 把后台会话的落盘状态写在
 // ~/.claude/jobs/<id>/state.json({state,detail,output.result,updatedAt,...},

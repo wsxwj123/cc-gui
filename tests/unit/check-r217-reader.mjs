@@ -148,6 +148,35 @@ for (const f of spikeFiles) {
   });
 }
 
+console.log('[读当前分支给不给 dir:对不上会话文件所在目录就不给,不触发开发包的 git 查询]');
+await check('sdkReadDirFor:目录名对得上才给(原始路径或 realpath 后;macOS / Windows 不分大小写);对不上、换算超过 200 字符不给;不给文件路径时同改动前', async () => {
+  const sid = rid(); const b = builders(sid);
+  const recs = [b.user(rid(), null, '问')];
+  const file = path.join(PROJ, `${sid}.jsonl`);
+  assert.equal(reader.sdkReadDirFor(recs, file), WS, '对得上应给');
+  assert.equal(reader.sdkReadDirFor(recs, path.join(home, '.claude', 'projects', '-other-dir', `${sid}.jsonl`)), undefined, '对不上不给');
+  assert.equal(reader.sdkReadDirFor(recs), WS, '不给文件路径同改动前');
+  assert.equal(reader.sdkReadDirFor(recs, null), WS); assert.equal(reader.sdkReadDirFor([], file), undefined, '记录里没有 cwd 时不给');
+  const upper = path.join(home, '.claude', 'projects', HASH.toUpperCase(), `${sid}.jsonl`);
+  for (const [platform, want] of [['darwin', WS], ['win32', WS], ['linux', undefined]]) assert.equal(reader.sdkReadDirFor(recs, upper, platform), want, `大小写(${platform})`);
+  const link = path.join(home, 'ws-link'); fs.symlinkSync(WS, link);
+  assert.equal(reader.sdkReadDirFor([{ ...recs[0], cwd: link }], file), link, '软链接 realpath 后对得上应给,给的仍是记录里的原始 cwd');
+  const longCwd = path.join(home, 'L'.repeat(240));
+  const longFile = path.join(home, '.claude', 'projects', longCwd.replace(/[^A-Za-z0-9]/g, '-'), `${sid}.jsonl`);
+  assert.equal(reader.sdkReadDirFor([{ ...recs[0], cwd: longCwd }], longFile), undefined, '换算超过 200 字符按对不上');
+});
+await check('readCurrentBranch 带会话文件路径:对得上按 dir 读、对不上直接不给 dir 读,都读出这个会话的当前分支;不给文件路径时与改动前相同', async () => {
+  const { sid, recs } = branched();
+  const file = path.join(PROJ, `${sid}.jsonl`);
+  const uuids = (msgs) => msgs.map((m) => m.uuid);
+  const base = await reader.readCurrentBranch(sid, recs);
+  assert.ok(Array.isArray(base) && base.length > 0, '不给文件路径应读出当前分支');
+  assert.deepEqual(uuids(await reader.readCurrentBranch(sid, recs, file)), uuids(base));
+  const moved = recs.map((r) => ({ ...r, cwd: path.join(home, 'elsewhere') }));
+  assert.equal(reader.sdkReadDirFor(moved, file), undefined);
+  assert.deepEqual(uuids(await reader.readCurrentBranch(sid, moved, file)), uuids(base), '不给 dir 时按会话编号找到同一份');
+});
+
 fs.rmSync(home, { recursive: true, force: true });
 const failed = results.filter((x) => !x).length;
 console.log(`\n${results.length - failed}/${results.length} passed`);

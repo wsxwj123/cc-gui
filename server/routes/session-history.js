@@ -211,7 +211,7 @@ async function planRewind({ sid, projectHash, params }) {
   }
   const raw = buf ? buf.toString('utf-8') : '';
   const records = buf ? parseJsonl(raw) : [];
-  let sdkMessages = buf ? await readCurrentBranch(sid, records) : null;
+  let sdkMessages = buf ? await readCurrentBranch(sid, records, sessionFile(projectHash, sid)) : null;
   if (sdkMessages && sdkReadFailureOf(records, sdkMessages)) sdkMessages = null;
   if (!sdkMessages && buf && anchorInRecords(records, anchor)) return unconfirmedFailure();
   let plan = planNativeRewind({ records, sdkMessages, params: anchor });
@@ -317,7 +317,7 @@ async function recheckAfterClose(sid, projectHash, state) {
   if (fresh.subarray(before.length).toString('utf-8').split('\n').some(lineMayBeNumbered)) return null;
   const raw = fresh.toString('utf-8');
   const records = parseJsonl(raw);
-  const sdkMessages = await readCurrentBranch(sid, records);
+  const sdkMessages = await readCurrentBranch(sid, records, sessionFile(projectHash, sid));
   if (!sdkMessages || sdkReadFailureOf(records, sdkMessages) || leafUuidOf(sdkMessages) !== state.plan.leafUuid) return null;
   return raw;
 }

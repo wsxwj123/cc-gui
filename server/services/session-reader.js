@@ -2,7 +2,7 @@ import { readdir, stat, readFile } from 'fs/promises';
 import { accumulateUsage } from '../utils/usage-normalize.js';
 import { attachUsageIssues } from './usage-issue-log.js';
 import { existsSync } from 'fs';
-import { join } from 'path';
+import { join, basename, dirname } from 'path';
 import { homedir } from 'os';
 import { createHash } from 'crypto';
 import {
@@ -24,6 +24,7 @@ import { getEntry, getRawEntry, putEntry, ensureProjectLoaded, noteScan } from '
 import { branchFilter, sdkDirOf, isRewindPointLive, sdkReadFailureOf } from '../utils/session-branch.js';
 // rewind-points.js 也从本文件取 isSessionIdShape(循环引用);双方都只在调用时用对方的函数声明,模块加载时不调用。
 import { readRewindPoint, isRewindPointWellFormed, rewindPointPath } from './rewind-points.js';
+import { canonicalCwd, cwdToProjectHash } from '../utils/safe-path.js';
 
 // r114:Workflow 工具的 tool_result 上附一份 workflowRun —— 前端拉磁盘快照(重建历史
 // 工作流视图)的唯一依据。两个来源:
@@ -1565,15 +1566,37 @@ function modelFallbackNotice(record) {
 let sdkModulePromise = null;
 const loadSdk = () => (sdkModulePromise ??= import('@anthropic-ai/claude-agent-sdk'));
 
+// 开发包按 dir 换算项目目录名:非字母数字逐个换成 -,结果超过 200 字符时截断再加哈希(这种按对不上处理)。
+const SDK_PROJECT_DIR_NAME_MAX = 200;
+
 /**
- * 开发包 getSessionMessages 读出的当前分支(接口 3.0.3 第 1 步)。dir = 会话记录里最后一条带 cwd 的记录的 cwd,
- * 没有时不给;按 dir 读到 0 条时不给 dir 再读一次(开发包按 dir 换算的目录名与会话文件所在目录不一致时返回 0 条、不报错)。
+ * 读当前分支时给开发包的 dir(接口 3.0.3 第 1 步):会话记录里最后一条带 cwd 的记录的 cwd,没有时 undefined。
+ * 给了会话文件路径时,只有 dir(原始路径或 canonicalCwd 归一后的路径)换算出的目录名就是会话文件所在目录名才给(macOS 与
+ * Windows 不分大小写);对不上返回 undefined —— 开发包按 dir 换算的目录里找不到会话文件时,会在该 cwd 下执行 git worktree list
+ * (最多 5 秒);不给 dir 时它按会话编号在全部项目里找,结果与「按 dir 读到 0 条、再不给 dir 读一次」相同。
+ * 不给文件路径时同改动前:有 dir 就给。platform 只供单测模拟其他系统。
+ */
+export function sdkReadDirFor(records, filePath, platform = process.platform) {
+  const dir = sdkDirOf(records);
+  if (!dir || typeof filePath !== 'string' || !filePath) return dir;
+  const fold = platform === 'darwin' || platform === 'win32' ? (s) => s.toLowerCase() : (s) => s;
+  const actual = fold(basename(dirname(filePath)));
+  for (const candidate of [dir, canonicalCwd(dir, platform)]) {
+    const name = cwdToProjectHash(candidate);
+    if (name && name.length <= SDK_PROJECT_DIR_NAME_MAX && fold(name) === actual) return dir;
+  }
+  return undefined;
+}
+
+/**
+ * 开发包 getSessionMessages 读出的当前分支(接口 3.0.3 第 1 步)。dir 按 sdkReadDirFor 取(filePath = 会话文件路径,可省;
+ * 省略时同改动前);给了 dir 而读到 0 条时不给 dir 再读一次(开发包按 dir 换算的目录名与会话文件所在目录不一致时返回 0 条、不报错)。
  * 读取抛错返回 null;日志由用到结果的地方记(branchFilter 自己记一行 [session-branch]),这里不记。
  */
-export async function readCurrentBranch(sessionId, records) {
+export async function readCurrentBranch(sessionId, records, filePath) {
   try {
     const { getSessionMessages: sdkRead } = await loadSdk();
-    const dir = sdkDirOf(records);
+    const dir = sdkReadDirFor(records, filePath);
     let msgs = await sdkRead(sessionId, { ...(dir ? { dir } : {}), includeSystemMessages: true });
     if (Array.isArray(msgs) && !msgs.length && dir) msgs = await sdkRead(sessionId, { includeSystemMessages: true });
     return Array.isArray(msgs) ? msgs : null;
@@ -1597,7 +1620,7 @@ export async function liveRewindPointOf(sessionId, filePath) {
   if (!point) return null;
   let records;
   try { records = await parseJsonl(filePath); } catch { return null; }
-  return isRewindPointLive(point, records, await readCurrentBranch(sessionId, records)) ? point : null;
+  return isRewindPointLive(point, records, await readCurrentBranch(sessionId, records, filePath)) ? point : null;
 }
 
 /**
@@ -1612,7 +1635,7 @@ export async function rewindPointIsStale(sessionId, filePath) {
   if (!filePath) return false;
   let records;
   try { records = await parseJsonl(filePath); } catch { return false; }
-  const sdkMessages = await readCurrentBranch(sessionId, records);
+  const sdkMessages = await readCurrentBranch(sessionId, records, filePath);
   if (!sdkMessages || sdkReadFailureOf(records, sdkMessages)) return false;
   return !isRewindPointLive(point, records, sdkMessages);
 }
@@ -1654,7 +1677,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   // 子代理转写不是会话记录(开发包按会话编号读不到它),不筛。
   let shownRawRecords = rawRecords;
   if (!loc.parentSessionId) {
-    const sdkMessages = await readCurrentBranch(sessionId, rawRecords);
+    const sdkMessages = await readCurrentBranch(sessionId, rawRecords, filePath);
     shownRawRecords = branchFilter(rawRecords, { sdkMessages, rewindPoint: wellFormedRewindPoint(sessionId) }).records;
     signal?.throwIfAborted();
   }
