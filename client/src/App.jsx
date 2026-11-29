@@ -9739,7 +9739,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r217(接口 3.2):seenUuids 与 withdrawUuids 从该条目对应的消息起算 —— 新条目按消息编号找;旧条目只有时间,页面认不出对应
     // 哪一条,不给。本窗格显示的不是该会话时两样都不给。
     const cpTarget = trimByUuid && paneStillOn(rbKey) ? { messageUuid: trimAnchor.uuid } : null;
-    const cpSeenUuids = cpTarget ? seenUuidsFrom(cpTarget, chatMessagesRef.current, getLocalMessages()) : null;
+    const cpSeenUuids = cpTarget ? seenUuidsFrom(cpTarget, chatMessagesRef.current, getLocalMessages(), liveSteerItemsRef.current) : null;
     const cpWithdrawUuids = cpTarget ? withdrawUuidsFrom(cpTarget, chatMessagesRef.current, liveSteerItemsRef.current) : null;
     const trimParams = projectHash && trimAnchor ? { projectHash, ...trimAnchor, ...(cpSeenUuids ? { seenUuids: cpSeenUuids } : {}) } : null;
     // 还原工作区文件;失败时弹窗说明(措辞同改动前)并返回 false。
@@ -9940,7 +9940,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 则整表删),并记墓碑。删在裁剪成功之后(下面 IIFE 里):裁剪失败时会话文件没动,删掉的内容就回不来了。
     const rtCutTs = cutTsOf(turn.timestamp);
     // r217(接口 3.2):页面显示过的、该回合及其后的用户消息编号与要撤回的在途气泡编号,在乐观截断之前取。
-    const rtSeenUuids = seenUuidsFrom({ uuid: turn.uuid }, chatMessagesRef.current, getLocalMessages());
+    const rtSeenUuids = seenUuidsFrom({ uuid: turn.uuid }, chatMessagesRef.current, getLocalMessages(), liveSteerItemsRef.current);
     const rtWithdrawUuids = withdrawUuidsFrom({ uuid: turn.uuid }, chatMessagesRef.current, liveSteerItemsRef.current);
     if (opts.contentRisk) {
       setProviderSwitchNotice({ text: '正在回退会话到该工具调用之前…' });

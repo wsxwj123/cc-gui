@@ -88,7 +88,7 @@ for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheck
   const CP_AT = A.indexOf('const restoreCheckpoint = useCallback');
   const CP = A.slice(CP_AT, A.indexOf('// r211:手机抽屉里的时间线', CP_AT));
   ok(CP.length > 1000, '取到 restoreCheckpoint');
-  ok(CP.includes('const cpSeenUuids = cpTarget ? seenUuidsFrom(cpTarget, chatMessagesRef.current, getLocalMessages()) : null;') && CP.includes('const cpTarget = trimByUuid && paneStillOn(rbKey) ? { messageUuid: trimAnchor.uuid } : null;'), 'r217:seenUuids 从条目对应的消息起算,旧条目不给');
+  ok(CP.includes('const cpSeenUuids = cpTarget ? seenUuidsFrom(cpTarget, chatMessagesRef.current, getLocalMessages(), liveSteerItemsRef.current) : null;') &&CP.includes('const cpTarget = trimByUuid && paneStillOn(rbKey) ? { messageUuid: trimAnchor.uuid } : null;'), 'r217:seenUuids 从条目对应的消息起算,旧条目不给');
   const at = (s, from = 0) => CP.indexOf(s, from);
   ok(CP.includes("const trimAnchor = typeof entry === 'string' ? null : trimAnchorForCheckpoint(entry);") && CP.includes('const trimByUuid = !!trimAnchor?.uuid;'), '锚点由 trimAnchorForCheckpoint 给');
   ok(!code(CP).includes('fromTimestamp'), '时间锚点只在 trimAnchorForCheckpoint 里(旧条目)');
