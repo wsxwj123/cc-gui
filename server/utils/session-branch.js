@@ -147,8 +147,9 @@ export function branchFilter(records, { sdkMessages = null, rewindPoint = null }
   const failure = sdkFailure(idx, sdkMessages);
   if (failure) {
     // 宁可少藏:读不到当前分支就一条不去,回退点也无法判有效、按无效忽略。只记会话号前 8 位与类别。
+    // 会话号取自记录内容,标识字符以外的(换行等)一律换成「?」,免得伪造日志行。
     const sid = idx.list.find((r) => isObj(r) && typeof r.sessionId === 'string')?.sessionId || '-';
-    console.warn(`[session-branch] sid=${sid.slice(0, 8)} read-failed category=${failure}`);
+    console.warn(`[session-branch] sid=${sid.slice(0, 8).replace(/[^A-Za-z0-9_-]/g, '?')} read-failed category=${failure}`);
     return { records: idx.list, hiddenUuids: hidden, leafUuid: null };
   }
   const inBranch = sdkUuidSet(sdkMessages);

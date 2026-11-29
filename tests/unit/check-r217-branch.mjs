@@ -148,6 +148,15 @@ await check('开发包读取失败:null → sdk-unavailable、0 条而最后一�
   const { value, lines } = captureWarn(() => br.branchFilter(metaOnly, { sdkMessages: [], rewindPoint: point }));
   assert.equal(lines.length, 0); assert.equal(value.hiddenUuids.size, 0); assert.equal(br.isRewindPointLive(point, metaOnly, []), false);
 });
+await check('读取失败日志里的会话号取自记录内容:前 8 位里标识字符以外的(换行、回车、括号、空格)换成「?」,不会多出伪造的日志行', () => {
+  const NL = String.fromCharCode(10); const CR = String.fromCharCode(13);
+  const evil = 'ab' + NL + '[h] x' + CR + '[session-branch] sid=forged';
+  const b = builders(evil); const [u1, a1] = [rid(), rid()];
+  const recs = [b.user(u1, null, '1'), b.asst(a1, u1, '1')];
+  const { lines } = captureWarn(() => br.branchFilter(recs, { sdkMessages: null }));
+  assert.deepEqual(lines, ['[session-branch] sid=ab??h??x read-failed category=sdk-unavailable']);
+  assert.ok(!lines[0].includes(NL) && !lines[0].includes(CR), '日志行里不应有换行或回车');
+});
 await check('leafUuidOf / sdkDirOf / isBeforeLastSegment', () => {
   assert.equal(br.leafUuidOf(crafted([['user', 'a'], ['assistant', 'b'], ['system', 'c']])), 'b');
   assert.equal(br.leafUuidOf([]), null); assert.equal(br.leafUuidOf(null), null); assert.equal(br.leafUuidOf(crafted([['system', 'c']])), null);
