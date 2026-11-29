@@ -30,7 +30,7 @@ import {
 import {
   rewindPointPath, readRewindPoint, isRewindPointWellFormed, writeRewindPoint, deleteRewindPoint, REWIND_PENDING_CODE, REWIND_PENDING_ERROR,
 } from '../services/rewind-points.js';
-import { runRewindProbe } from '../services/rewind-probe.js';
+import { createProbeGate } from '../services/rewind-probe.js';
 import { handoffStateOf, handoffVerdictOf, withdrawUuids, pendingHandoffs } from '../services/handoff-ledger.js';
 import {
   claudeSpawn, cleanChildEnv, safeModelArg, closePersistentForSession, getActiveChatProcesses, rewindProbeLaunch,
@@ -103,6 +103,7 @@ export function isSessionRunning(sessionId) {
 // 各自独立计额,互不挤占 —— 容量是内存保护,不是"用户只能攒 64 条预览"的产品限制。
 const PREVIEW_TTL_MS = 5 * 60 * 1000;
 const PREVIEW_CAP = 64;
+const previewQuotaFailure = () => ({ ok: false, status: 503, code: SESSION_PREVIEW_BUSY, error: `待提交预览已达上限(${PREVIEW_CAP}),请先提交或等待预览过期` });
 const previews = new Map(); // token -> entry
 
 function bucketOf(entry) {
@@ -225,15 +226,31 @@ async function planRewind({ sid, projectHash, params }) {
   return { ok: true, plan, buf, raw, records, sdkMessages, requiresNewSession };
 }
 
-// 起校验进程(接口 3.0.5):接受返回 null;拒绝返回按 3.1.4 分类的失败(命令行拒绝那一类带 detail)。
-async function probeRewind(sid, records, plan) {
+// 校验进程限流(r217 安全审计;规则见 rewind-probe.js 的 createProbeGate):预览与提交共用一个闸门,全局同时在跑的校验进程
+// 最多 2 个;合并键 = 会话、回退点、要丢弃的提问、会话文件内容的版本。没有名额时预览立即回 503;提交排队等名额,最多等
+// PROBE_SLOT_WAIT_MS(单次校验最长约 26 秒),到点仍没有同样回 503。
+const PROBE_RUNNING_MAX = 2;
+const PROBE_SLOT_WAIT_MS = 30_000;
+const probeGate = createProbeGate({ max: PROBE_RUNNING_MAX });
+const probeBusyFailure = () => ({ ok: false, status: 503, code: SESSION_PREVIEW_BUSY, error: '同时在核对的回退太多,请稍后再试' });
+
+// 起校验进程(接口 3.0.5),经上面的闸门:接受返回 null;拒绝返回按 3.1.4 分类的失败(命令行拒绝那一类带 detail);没有名额回 503。
+// version = 会话文件内容的版本(合并键的一部分);signal = 预览请求的连接断开(合并后还有别的请求在等时不中止进程);
+// waitMs = 没有名额时排队等多久(提交用,预览不等)。
+async function probeRewind(sid, state, plan, { version, signal = null, waitMs = 0 } = {}) {
+  const { records } = state;
   const { env, claudePath } = rewindProbeLaunch();
+  const key = JSON.stringify([sid, plan.forkAtUuid, plan.dropsTurnUuid ?? null, version]);
   let out;
   try {
-    out = await runRewindProbe({ sessionId: sid, cwd: sdkDirOf(records), env, claudePath, forkAtUuid: plan.forkAtUuid, dropsTurnUuid: plan.dropsTurnUuid });
+    out = await probeGate.probe(key, {
+      sessionId: sid, cwd: sdkDirOf(records), env, claudePath, forkAtUuid: plan.forkAtUuid, dropsTurnUuid: plan.dropsTurnUuid,
+    }, { signal, waitMs });
   } catch {
     return unconfirmedFailure();
   }
+  if (out.busy) return probeBusyFailure();
+  if (out.detached) return unconfirmedFailure(); // 预览请求已断开,这个结论没人看得到
   if (out.accepted) return null;
   const verdict = classifyRewindFailure({
     resultErrors: out.resultErrors, errorText: out.errorText, stderrTail: out.stderrTail,
@@ -614,15 +631,22 @@ function generateSegmentSummary(segment, model) {
 }
 
 // ── 预览 ───────────────────────────────────────────────────────────────────
-// r217 接口 3.1.2:trim、trim-before-tool 的预览。顺序:读会话文件 → 求计划(其错误先返回)→ probe:true 且种类为
-// turn / fold / before-tool 时起校验进程 → 待提交预览配额。不查回合在跑、不撤回、不关进程(应答带 sessionRunning)。
-async function createRewindPreview({ op, sid, projectHash, principal, params, probe }) {
+// r217 接口 3.1.2:trim、trim-before-tool 的预览。顺序:读会话文件 → 求计划(其错误先返回)→ 待提交预览配额 → probe:true 且种类为
+// turn / fold / before-tool 时起校验进程。配额在起校验之前查(安全审计:原来校验之后才查,配额满了照样起进程);校验期间同一桶里
+// 可能又进了别的预览,写入前再查一次,保住每桶上限。不查回合在跑、不撤回、不关进程(应答带 sessionRunning)。
+// signal = 预览请求的连接断开(由路由给),只传给校验。
+async function createRewindPreview({ op, sid, projectHash, principal, params, probe, signal = null }) {
   const state = await planRewind({ sid, projectHash, params });
   if (!state.ok) return state;
   const { plan } = state;
+  gcPreviews(Date.now());
+  if (previewBucketCount(bucketOf({ principal, projectHash, sid, op, anchorKind: anchorKindOf(op, params) })) >= PREVIEW_CAP) {
+    return previewQuotaFailure();
+  }
+  const baseVersion = versionOf(state.raw);
   let probed = false;
   if (probe && (plan.kind === 'turn' || plan.kind === 'fold' || plan.kind === 'before-tool')) {
-    const rejected = await probeRewind(sid, state.records, plan);
+    const rejected = await probeRewind(sid, state, plan, { version: baseVersion, signal });
     if (rejected) return rejected;
     probed = true;
   }
@@ -639,7 +663,7 @@ async function createRewindPreview({ op, sid, projectHash, principal, params, pr
     anchorKind: anchorKindOf(op, params),
     params,
     extra: {},
-    baseVersion: versionOf(state.raw),
+    baseVersion,
     changed: plan.kind !== 'absent',
     report,
     compatibility: 'compatible',
@@ -652,9 +676,7 @@ async function createRewindPreview({ op, sid, projectHash, principal, params, pr
     result: null,
     inFlight: null,
   };
-  if (previewBucketCount(bucketOf(entry), now) >= PREVIEW_CAP) {
-    return { ok: false, status: 503, code: SESSION_PREVIEW_BUSY, error: `待提交预览已达上限(${PREVIEW_CAP}),请先提交或等待预览过期` };
-  }
+  if (previewBucketCount(bucketOf(entry), now) >= PREVIEW_CAP) return previewQuotaFailure();
   previews.set(token, entry);
   return {
     ok: true,
@@ -701,8 +723,8 @@ async function runRewindSubmitLocked(entry) {
   if (isSessionRunning(sid)) return runningFailure();
   // 第 5 步:回退到第一条之前 → 转成新草稿,会话记录原样保留,不起进程、不写回退点
   if (plan.kind === 'first') return done(true, versionOf(state.raw), null);
-  // 6b:命令行校验(权威结论);拒绝时什么都还没动
-  const rejected = await probeRewind(sid, state.records, plan);
+  // 6b:命令行校验(权威结论);拒绝时什么都还没动。没有名额时排队等,到点仍没有回 503(同样什么都没动)
+  const rejected = await probeRewind(sid, state, plan, { version: versionOf(state.raw), waitMs: PROBE_SLOT_WAIT_MS });
   if (rejected) return rejected;
   // 6c:先撤回本会话剩余的排队消息(关输入会把排队消息执行掉,RESEARCH 9.3),不论结果都继续
   const queued = pendingHandoffs({ sessionId: sid });
@@ -725,9 +747,9 @@ async function runRewindSubmitLocked(entry) {
   return done(true, versionOf(freshRaw), sid); // 6f
 }
 
-async function createPreview({ op, sid, projectHash, principal, params, probe }) {
+async function createPreview({ op, sid, projectHash, principal, params, probe, signal = null }) {
   const def = OPS[op];
-  if (def.native) return createRewindPreview({ op, sid, projectHash, principal, params, probe });
+  if (def.native) return createRewindPreview({ op, sid, projectHash, principal, params, probe, signal });
   const file = sessionFile(projectHash, sid);
   let raw;
   try { raw = await readFile(file, 'utf-8'); }
@@ -999,7 +1021,16 @@ async function handleHistoryOp(req, res, opName, dryRunFlag) {
 
   if (dryRun) {
     if (dryRunFlag === 'get') return failOp(400, SESSION_INVALID_INPUT, 'dryRun 预览必须用 POST 提交参数');
-    const out = await createPreview({ op: opName, sid, projectHash, principal, params: parsed.params, probe: parsed.probe === true });
+    // 预览请求的连接断开(应答还没写完就关了)时中止它起的校验;合并后还有别的请求在等同一个结果时由闸门保留进程
+    const disconnected = new AbortController();
+    const onClose = () => { if (!res.writableEnded) disconnected.abort(); };
+    res.once('close', onClose);
+    let out;
+    try {
+      out = await createPreview({ op: opName, sid, projectHash, principal, params: parsed.params, probe: parsed.probe === true, signal: disconnected.signal });
+    } finally {
+      res.off('close', onClose);
+    }
     if (!out.ok) return failOp(out.status, out.code, out.error, out.detail);
     return res.json(out.payload);
   }

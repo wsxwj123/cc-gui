@@ -139,6 +139,112 @@ await check('参数不合格直接拒绝(TypeError),不起进程;源码:默认 2
   for (const s of ['settingSources: [],', 'strictMcpConfig: true,', 'mcpServers: {},', 'resume: sessionId,', 'resumeSessionAt: forkAtUuid,']) assert.ok(src.includes(s), s);
 });
 
+// ── 校验进程限流(安全审计):runRewindProbe 的调用方中止 + createProbeGate(桩替身代替真进程)──
+await check('调用方中止:挂住时 signal 中止 → 拒绝且 aborted:true、进程被杀掉;调用前已中止 → 不起进程', async () => {
+  const ac = new AbortController();
+  const t0 = Date.now();
+  setTimeout(() => ac.abort(), 400);
+  const r = await run({ env: envFor('hang'), signal: ac.signal });
+  const took = Date.now() - t0;
+  assert.equal(r.accepted, false); assert.equal(r.aborted, true); assert.equal(r.timedOut, false);
+  assert.ok(took >= 380 && took < 4500, `用时 ${took}ms`);
+  assert.ok(await goneSoon(lastLaunch().pid), '中止后进程应退出');
+  const before = launches().length;
+  const pre = new AbortController(); pre.abort();
+  const r2 = await run({ env: envFor('accept'), signal: pre.signal });
+  assert.equal(r2.accepted, false); assert.equal(r2.aborted, true);
+  assert.equal(launches().length, before, '已中止时不应起进程');
+});
+
+// 桩替身:每次调用记下参数并挂起,由用例手动给结论
+function stubRunner() {
+  const calls = [];
+  const runStub = (args) => new Promise((resolve) => { calls.push({ args, resolve }); });
+  return { calls, runStub };
+}
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const ARGS = { sessionId: 'x' };
+
+await check('闸门·合并:同一合并键的两个并发请求只起一次、拿到同一个结果;结束后同键再来另起;键不同(文件版本变了)各起各的', async () => {
+  const { calls, runStub } = stubRunner();
+  const gate = probe.createProbeGate({ run: runStub, max: 2 });
+  const p1 = gate.probe('k|v1', ARGS); const p2 = gate.probe('k|v1', ARGS);
+  await tick();
+  assert.equal(calls.length, 1, '同键只应起一次');
+  assert.ok(calls[0].args.signal instanceof AbortSignal, 'run 收到闸门的中止信号');
+  const verdict = { accepted: true };
+  calls[0].resolve(verdict);
+  assert.equal(await p1, verdict); assert.equal(await p2, verdict);
+  await tick();
+  assert.equal(gate.runningCount(), 0);
+  const p3 = gate.probe('k|v1', ARGS); const p4 = gate.probe('k|v2', ARGS);
+  await tick();
+  assert.equal(calls.length, 3, '结束后同键另起一次、不同键各起一次');
+  calls[1].resolve({ accepted: true }); calls[2].resolve({ accepted: false, resultErrors: ['x'] });
+  assert.deepEqual(await p3, { accepted: true }); assert.deepEqual(await p4, { accepted: false, resultErrors: ['x'] });
+});
+
+await check('闸门·上限 2:第 3 个不同键的预览立即 busy、不起进程;提交排队,名额空出后接着起;排队到点仍没有名额 → busy;run 抛错时名额照样还回', async () => {
+  const { calls, runStub } = stubRunner();
+  const gate = probe.createProbeGate({ run: runStub, max: 2 });
+  const a = gate.probe('a', ARGS); const b = gate.probe('b', ARGS);
+  await tick();
+  assert.equal(calls.length, 2); assert.equal(gate.runningCount(), 2);
+  assert.deepEqual(await gate.probe('c', ARGS), { accepted: false, busy: true });
+  assert.equal(calls.length, 2, '没有名额的预览不应起进程');
+  const t0 = Date.now();
+  assert.deepEqual(await gate.probe('d', ARGS, { waitMs: 150 }), { accepted: false, busy: true });
+  assert.ok(Date.now() - t0 >= 140, '排队应等到上限');
+  assert.equal(calls.length, 2);
+  const queued = gate.probe('e', ARGS, { waitMs: 5000 });
+  await tick();
+  assert.equal(calls.length, 2, '排队中不应起进程');
+  calls[0].resolve({ accepted: true });
+  assert.deepEqual(await a, { accepted: true });
+  await tick();
+  assert.equal(calls.length, 3, '名额空出后排队的接着起'); assert.equal(gate.runningCount(), 2, '名额直接交给排队的,总数不变');
+  calls[2].resolve({ accepted: true }); calls[1].resolve({ accepted: true });
+  await queued; await b; await tick();
+  assert.equal(gate.runningCount(), 0);
+  const boom = probe.createProbeGate({ run: async () => { throw new TypeError('bad'); }, max: 1 });
+  await assert.rejects(boom.probe('z', ARGS), TypeError);
+  await tick();
+  assert.equal(boom.runningCount(), 0, '抛错后名额应还回');
+});
+
+await check('闸门·断开中止:合并的两个请求先走一个 → 它立即 detached、进程不中止;都走了 → 中止进程并让出合并键;不带 signal 的请求(提交)在等时不中止', async () => {
+  const { calls, runStub } = stubRunner();
+  const gate = probe.createProbeGate({ run: runStub, max: 2 });
+  const sa = new AbortController(); const sb = new AbortController();
+  const pa = gate.probe('k', ARGS, { signal: sa.signal }); const pb = gate.probe('k', ARGS, { signal: sb.signal });
+  await tick();
+  assert.equal(calls.length, 1);
+  const runSignal = calls[0].args.signal;
+  sa.abort();
+  assert.deepEqual(await pa, { accepted: false, detached: true });
+  assert.equal(runSignal.aborted, false, '还有请求在等,不应中止');
+  sb.abort();
+  assert.deepEqual(await pb, { accepted: false, detached: true });
+  assert.equal(runSignal.aborted, true, '都走了应中止进程');
+  assert.equal(gate.runningCount(), 1, '进程退出前仍占名额');
+  const again = gate.probe('k', ARGS);
+  await tick();
+  assert.equal(calls.length, 2, '合并键已让出,同参另起');
+  calls[0].resolve({ accepted: false, aborted: true }); calls[1].resolve({ accepted: true });
+  assert.deepEqual(await again, { accepted: true });
+  const sc = new AbortController();
+  const commit = gate.probe('m', ARGS); const pv = gate.probe('m', ARGS, { signal: sc.signal });
+  await tick();
+  sc.abort();
+  assert.deepEqual(await pv, { accepted: false, detached: true });
+  assert.equal(calls[2].args.signal.aborted, false, '提交还在等,不应中止');
+  calls[2].resolve({ accepted: true });
+  assert.deepEqual(await commit, { accepted: true });
+  const pre = new AbortController(); pre.abort();
+  assert.deepEqual(await gate.probe('n', ARGS, { signal: pre.signal }), { accepted: false, detached: true });
+  assert.equal(calls.length, 3, '已断开的请求不应起进程');
+});
+
 fs.rmSync(tmp, { recursive: true, force: true }); // 只删本次 mkdtemp 建的临时目录
 const failed = results.filter((ok) => !ok).length;
 console.log(`\ncheck-r217-probe: ${results.length - failed} passed, ${failed} failed`);

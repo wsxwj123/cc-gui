@@ -115,6 +115,27 @@ check('改写或复制整份记录的三个操作标了回退点拦截,统一入
   assert.ok(parsed > 0 && pending > parsed && preview > pending, '顺序应为 参数校验 → 回退点拦截 → 预览 / 提交');
 });
 
+console.log('[④校验进程限流(安全审计)]');
+check('配额先查:预览先查待提交预览配额、再起校验(写入前再查一次);trim 与 trim-before-tool 都走这条预览', () => {
+  const pv = fnSource('createRewindPreview');
+  const quota = pv.indexOf('previewBucketCount(');
+  const launch = pv.indexOf('probeRewind(');
+  assert.ok(quota > 0 && launch > quota, '配额检查必须在起校验之前');
+  assert.ok(pv.lastIndexOf('previewBucketCount(') > launch, '写入前仍要再查一次配额');
+  for (const op of ['trim', 'trim-before-tool']) assert.match(SRC, new RegExp(`'?${op}'?: \\{\\n\\s+native: true,`), `${op} 应走原生回退预览`);
+  assert.ok(fnSource('createPreview').includes('if (def.native) return createRewindPreview({ op, sid, projectHash, principal, params, probe, signal });'));
+});
+check('校验都经闸门(上限 2、同参合并);没有名额回 503 SESSION_PREVIEW_BUSY;提交排队等名额;预览的连接断开传给校验', () => {
+  const pr = fnSource('probeRewind');
+  assert.ok(pr.includes('probeGate.probe(') && !pr.includes('runRewindProbe('), '校验必须经闸门起');
+  assert.ok(pr.includes('JSON.stringify([sid, plan.forkAtUuid, plan.dropsTurnUuid ?? null, version])'), '合并键 = 会话、回退点、要丢弃的提问、文件版本');
+  assert.match(SRC, /const PROBE_RUNNING_MAX = 2;/); assert.match(SRC, /createProbeGate\(\{ max: PROBE_RUNNING_MAX \}\)/);
+  assert.match(SRC, /const probeBusyFailure = \(\) => \(\{ ok: false, status: 503, code: SESSION_PREVIEW_BUSY, error: '同时在核对的回退太多,请稍后再试' \}\);/);
+  assert.ok(fnSource('runRewindSubmitLocked').includes('waitMs: PROBE_SLOT_WAIT_MS'), '提交里的校验排队等名额');
+  const route = fnSource('handleHistoryOp');
+  assert.ok(route.includes("res.once('close', onClose)") && route.includes('!res.writableEnded') && route.includes('signal: disconnected.signal'), '预览的连接断开要传给校验');
+});
+
 fs.rmSync(home, { recursive: true, force: true });
 const failed = results.filter((x) => !x).length;
 console.log(`\n${results.length - failed}/${results.length} passed`);
