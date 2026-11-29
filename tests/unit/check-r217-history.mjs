@@ -18,6 +18,7 @@ process.env.HOME = home; process.env.USERPROFILE = home; process.env.CGUI_DISABL
 for (const k of Object.keys(process.env)) if (k.startsWith('ANTHROPIC_')) delete process.env[k];
 const SRC = fs.readFileSync(path.join(ROOT, 'server/routes/session-history.js'), 'utf8');
 const h = await import('../../server/routes/session-history.js');
+const probeModule = await import('../../server/services/rewind-probe.js');
 
 const results = [];
 function check(name, fn) {
@@ -129,7 +130,8 @@ check('校验都经闸门(上限 2、同参合并);没有名额回 503 SESSION_P
   const pr = fnSource('probeRewind');
   assert.ok(pr.includes('probeGate.probe(') && !pr.includes('runRewindProbe('), '校验必须经闸门起');
   assert.ok(pr.includes('JSON.stringify([sid, plan.forkAtUuid, plan.dropsTurnUuid ?? null, version])'), '合并键 = 会话、回退点、要丢弃的提问、文件版本');
-  assert.match(SRC, /const PROBE_RUNNING_MAX = 2;/); assert.match(SRC, /createProbeGate\(\{ max: PROBE_RUNNING_MAX \}\)/);
+  assert.doesNotMatch(SRC, /const PROBE_RUNNING_MAX\b/, '上限只在 rewind-probe.js 定义一处'); assert.equal(probeModule.PROBE_RUNNING_MAX, 2);
+  assert.match(SRC, /import \{ createProbeGate, PROBE_RUNNING_MAX \} from '\.\.\/services\/rewind-probe\.js';/); assert.match(SRC, /createProbeGate\(\{ max: PROBE_RUNNING_MAX \}\)/);
   assert.match(SRC, /const probeBusyFailure = \(\) => \(\{ ok: false, status: 503, code: SESSION_PREVIEW_BUSY, error: '同时在核对的回退太多,请稍后再试' \}\);/);
   assert.ok(fnSource('runRewindSubmitLocked').includes('waitMs: PROBE_SLOT_WAIT_MS'), '提交里的校验排队等名额');
   const route = fnSource('handleHistoryOp');

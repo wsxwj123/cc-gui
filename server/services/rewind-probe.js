@@ -138,7 +138,7 @@ export async function runRewindProbe({ sessionId, cwd, env, claudePath, forkAtUu
 // - 上限:全局同时在跑的校验进程最多 max 个,从起进程到它退出都占名额;
 // - 没有名额:waitMs 不大于 0 → 立即 { busy:true };否则排队(先到先得)等名额,到点仍没有 → { busy:true };
 // - 断开:带 signal 的请求中止时立即得到 { detached:true };等这个结果的请求全都走了才中止进程,合并键同时让出(之后同参的另起)。
-const PROBE_RUNNING_MAX = 2;
+export const PROBE_RUNNING_MAX = 2;
 const PROBE_BUSY = Object.freeze({ accepted: false, busy: true });
 const PROBE_DETACHED = Object.freeze({ accepted: false, detached: true });
 

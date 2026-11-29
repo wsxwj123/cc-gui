@@ -30,7 +30,7 @@ import {
 import {
   rewindPointPath, readRewindPoint, isRewindPointWellFormed, writeRewindPoint, deleteRewindPoint, REWIND_PENDING_CODE, REWIND_PENDING_ERROR,
 } from '../services/rewind-points.js';
-import { createProbeGate } from '../services/rewind-probe.js';
+import { createProbeGate, PROBE_RUNNING_MAX } from '../services/rewind-probe.js';
 import { handoffStateOf, handoffVerdictOf, withdrawUuids, pendingHandoffs } from '../services/handoff-ledger.js';
 import {
   claudeSpawn, cleanChildEnv, safeModelArg, closePersistentForSession, getActiveChatProcesses, rewindProbeLaunch,
@@ -227,9 +227,8 @@ async function planRewind({ sid, projectHash, params }) {
 }
 
 // 校验进程限流(r217 安全审计;规则见 rewind-probe.js 的 createProbeGate):预览与提交共用一个闸门,全局同时在跑的校验进程
-// 最多 2 个;合并键 = 会话、回退点、要丢弃的提问、会话文件内容的版本。没有名额时预览立即回 503;提交排队等名额,最多等
+// 最多 PROBE_RUNNING_MAX 个(只在 rewind-probe.js 定义);合并键 = 会话、回退点、要丢弃的提问、会话文件内容的版本。没有名额时预览立即回 503;提交排队等名额,最多等
 // PROBE_SLOT_WAIT_MS(单次校验最长约 26 秒),到点仍没有同样回 503。
-const PROBE_RUNNING_MAX = 2;
 const PROBE_SLOT_WAIT_MS = 30_000;
 const probeGate = createProbeGate({ max: PROBE_RUNNING_MAX });
 const probeBusyFailure = () => ({ ok: false, status: 503, code: SESSION_PREVIEW_BUSY, error: '同时在核对的回退太多,请稍后再试' });
