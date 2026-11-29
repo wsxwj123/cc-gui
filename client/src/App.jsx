@@ -6023,6 +6023,31 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r146 R2:本流是否真的接上过服务端的流(attach 2xx)。POST 窗口里就切走的流(下面
     // 「孤儿流复判」直接 return)一个字都没收过,不代表任何直播内容 —— 它不能写直播快照。
     let streamAttached = false;
+    // r217(接口 3.2、3.3):带回退点冷启动的命令行没有按回退点续接,服务端已删掉回退点 —— 这条消息没有发出。两条来路共用这一份:
+    // 发送流里的 cgui_rewind_cleared(system/init 之前出错),以及 POST /api/chat 直接回 500 CHAT_START_FAILED 且带 rewindCleared
+    // (进程在吐出任何事件之前就退出,页面接不上发送流)。撤掉乐观气泡,文字放回发送时那个会话的输入框(合进已有草稿),黄字说明,
+    // 重拉这个会话的历史(界面回到回退前的内容);不画启动失败的 ❌、不走自动纠错重发(文字已在输入框里,由用户决定发不发)。
+    const applyRewindCleared = async (clearedSessionId) => {
+      if (userMsgUuid) {
+        setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
+        dropStashedUserBubble(sessionQueueKey, userMsgUuid);
+      }
+      const backText = (meta?.attachments?.length && meta?.displayText !== undefined) ? meta.displayText : prompt;
+      if (backText) {
+        try {
+          const dk = `cgui-draft:${sessionQueueKey}`;
+          const merged = mergeDraftText(localStorage.getItem(dk) || '', backText);
+          localStorage.setItem(dk, merged.next);
+          window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail: { text: merged.next, targetKey: sessionQueueKey } }));
+        } catch { /* 本地存储写不进:黄字照常给出 */ }
+      }
+      if (paneStillOn(sessionQueueKey)) {
+        setProviderSwitchNotice({ text: REWIND_CLEARED_NOTICE, ownerKey: sessionQueueKey });
+        const _rcSid = isSessionUuid(clearedSessionId) ? clearedSessionId : (streamSid || selectedSession?.sessionId);
+        const _rcPh = selectedSession?.projectHash;
+        if (_rcSid && _rcPh) { try { await fetchMessagesForTab(_rcSid, _rcPh, { silent: true }); } catch {} }
+      } else leaveSessionNotice(sessionQueueKey, REWIND_CLEARED_NOTICE);
+    };
     // r177:本次(最初那次)发送在 POST 返回后让位给重接(见 shouldYieldOrphanSend),并且让位时
     // 窗格已回到发起会话 —— 只有这种让位才置真。收尾据它跳过队列排空与几处不带回合守卫的窗格级
     // 写入:「切回后、轮询还没重接」时本流仍是当前这一代,isCurrentTurn() 挡不住,只能靠这个标记。
@@ -6213,6 +6238,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const respJson = await res.json();
       // r216:这条消息已被一次回退判定为「本来就不在会话记录里」并登记撤回,服务端没交给命令行 —— 同交付门拦下的那种,静默收尾。
       if (res.status === 409 && respJson.code === 'CHAT_MESSAGE_WITHDRAWN') return;
+      // r217(接口 3.2、3.3):带回退点启动的进程在吐出任何事件之前就退出 → 500 CHAT_START_FAILED 带 rewindCleared(发送流接不上,
+      // 流里那一行到不了)。与流里收到 cgui_rewind_cleared 同一份处理,不另画启动失败提示;走既有 finally 收尾。
+      if (res.status === 500 && respJson.code === 'CHAT_START_FAILED' && respJson.rewindCleared) { await applyRewindCleared(respJson.rewindCleared.sessionId); return; }
       // r197:初始化超时(504 CHAT_START_TIMEOUT 且带 pid,见 utils/chatStartTimeout.js)= 命令行进程没被结束,这一轮可能还在跑。
       // 不当发送失败(点卡片那条与普通发送一样):不抛错、不画 ❌ 回合,往下照常认领 pid、接这一轮的流,提示在认领处画;
       // 排队的消息由这条流收尾时的既有排空发出(这一轮真正结束:结果到达 / 进程退出 / 静默超时被结束 / 用户点停止)。
@@ -6571,31 +6599,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             continue;
           }
 
-          // r217(接口 3.2、3.3):带回退点冷启动的命令行在 system/init 之前出错,服务端已删掉回退点 —— 这条消息没有发出。
-          // 撤掉乐观气泡,文字放回发送时那个会话的输入框(合进已有草稿),黄字说明,重拉这个会话的历史(界面回到回退前的内容)。
-          // 之后这条流的错误结果不再处理:不画 ❌、不走自动纠错重发(文字已在输入框里,由用户决定发不发);结束事件照常认。
+          // r217(接口 3.2、3.3):带回退点冷启动的命令行在 system/init 之前出错,服务端已删掉回退点 —— 这条消息没有发出,
+          // 处理见 applyRewindCleared(与 POST 直接回 500 带 rewindCleared 共用)。之后这条流的错误结果不再处理:不画 ❌、
+          // 不走自动纠错重发;结束事件照常认。
           if (event.type === 'cgui_rewind_cleared') {
             rewindCleared = true;
             sawError = true;
-            if (userMsgUuid) {
-              setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
-              dropStashedUserBubble(sessionQueueKey, userMsgUuid);
-            }
-            const backText = (meta?.attachments?.length && meta?.displayText !== undefined) ? meta.displayText : prompt;
-            if (backText) {
-              try {
-                const dk = `cgui-draft:${sessionQueueKey}`;
-                const merged = mergeDraftText(localStorage.getItem(dk) || '', backText);
-                localStorage.setItem(dk, merged.next);
-                window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail: { text: merged.next, targetKey: sessionQueueKey } }));
-              } catch { /* 本地存储写不进:黄字照常给出 */ }
-            }
-            if (paneStillOn(sessionQueueKey)) {
-              setProviderSwitchNotice({ text: REWIND_CLEARED_NOTICE, ownerKey: sessionQueueKey });
-              const _rcSid = isSessionUuid(event.sessionId) ? event.sessionId : (streamSid || sid);
-              const _rcPh = selectedSession?.projectHash;
-              if (_rcSid && _rcPh) { try { await fetchMessagesForTab(_rcSid, _rcPh, { silent: true }); } catch {} }
-            } else leaveSessionNotice(sessionQueueKey, REWIND_CLEARED_NOTICE);
+            await applyRewindCleared(event.sessionId);
             continue;
           }
           if (rewindCleared && event.type !== 'done') continue;

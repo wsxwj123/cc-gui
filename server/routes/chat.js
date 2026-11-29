@@ -3533,8 +3533,10 @@ async function handleChatPost(req, res) {
   };
   // r217(接口 3.3):这个进程带回退点冷启动时,吐出 system/init 之前出现错误结果或报错退出(不看文字)→ 删回退点,发送流里先发一行
   // cgui_rewind_cleared,再照现有方式发错误结果与结束(只做一次;删不掉时不发这一行,记一行日志)。
+  // 删成功后记下 { sessionId, detail }:进程在吐出任何事件之前就退出、POST 直接回 500 时,应答体带上它(页面接不上发送流)。
   let rewindStartPending = !!rewindPoint;
-  const clearRewindOnStartFailure = async (detail) => {
+  let rewindClearedInfo = null;
+  const clearRewindOnStartFailure = async (detail, { deliver = true } = {}) => {
     if (!rewindStartPending) return;
     rewindStartPending = false;
     try {
@@ -3543,7 +3545,8 @@ async function handleChatPost(req, res) {
       console.warn(`[chat] rewind-point delete failed sid=${String(sessionId).slice(0, 8)}: ${e?.code || e?.message || e}`);
       return;
     }
-    deliverLine(slot, JSON.stringify({ type: 'cgui_rewind_cleared', sessionId, detail: String(detail ?? '').slice(0, 300) }));
+    rewindClearedInfo = { sessionId, detail: String(detail ?? '').slice(0, 300) };
+    if (deliver) deliverLine(slot, JSON.stringify({ type: 'cgui_rewind_cleared', ...rewindClearedInfo }));
   };
   (async () => {
     try {
@@ -3845,11 +3848,16 @@ async function handleChatPost(req, res) {
     // finishSlot 结成 completed,同 id 重试会拿到一张"已完成"的假回执)。带身份停止过的回合保留记录。
     if (slot.pumpEnded) {
       if (!turnRecord?.stopRequested) dropTurnRecord(turnRecord);
+      // r217(接口 3.3):带回退点启动的进程在吐出任何事件之前就退出 → 回退点同样删除,应答另带 rewindCleared(流里那一行到不了页面)。
+      // 泵按报错退出时已删过(这里直接用那次的结果);泵没报错就结束的在这里删,不往已收尾的流里补行。没带回退点、删不掉时不带。
+      const reason = startFailureReason(slot);
+      await clearRewindOnStartFailure(reason, { deliver: false });
       return res.status(500).json({
         ok: false,
         code: 'CHAT_START_FAILED',
-        error: `会话进程启动失败：${startFailureReason(slot)}`,
+        error: `会话进程启动失败：${reason}`,
         pid: procId, runId: procId, model, delivered: false, status: 'failed',
+        ...(rewindClearedInfo ? { rewindCleared: rewindClearedInfo } : {}),
       });
     }
     return res.status(504).json({

@@ -88,6 +88,7 @@ globalThis.__r217SendQuery = ({ prompt, options = {} }) => {
       if (next.done) { record.inputEnded = true; return; }
       record.inputs.push(next.value);
       if (record.scenario === 'throw-before-init') throw new Error(`Claude Code process exited with code 1 ${LONG}`);
+      if (record.scenario === 'exit-before-init') return; // 不报错、什么事件都不吐就结束
       if (record.scenario === 'error-before-init') { yield result(true, [`No message found with message.uuid of: ${options.resumeSessionAt} ${LONG}`]); return; }
       if (!initSent) {
         initSent = true;
@@ -219,6 +220,36 @@ try {
     assert.equal(existsSync(pointFile(s.sid)), false);
   });
 
+  await check('S5b 带回退点启动即退出(吐出任何事件之前):POST 500 CHAT_START_FAILED 另带 rewindCleared、回退点已删;不带回退点时不带该字段', async () => {
+    const s = makeSession();
+    writePoint(s.sid, { targetUuid: s.U3, forkAtUuid: s.A2, dropsTurnUuid: s.U3, leafUuid: s.A3 });
+    nextScenario = 'throw-before-init';
+    const r = await send(s.sid);
+    assert.equal(r.status, 500);
+    assert.equal(r.body?.code, 'CHAT_START_FAILED');
+    assert.deepEqual(r.body?.rewindCleared, { sessionId: s.sid, detail: `Claude Code process exited with code 1 ${LONG}`.slice(0, 300) });
+    assert.equal(existsSync(pointFile(s.sid)), false, '回退点已删');
+    // 泵没报错就结束(什么事件都没有):同样 500、同样删回退点并带 rewindCleared,detail 为启动失败的原因
+    const s2 = makeSession();
+    writePoint(s2.sid, { targetUuid: s2.U3, forkAtUuid: s2.A2, dropsTurnUuid: s2.U3, leafUuid: s2.A3 });
+    nextScenario = 'exit-before-init';
+    const r2 = await send(s2.sid);
+    assert.equal(r2.status, 500);
+    assert.equal(r2.body?.code, 'CHAT_START_FAILED');
+    assert.equal(calls.at(-1).options.resumeSessionAt, s2.A2, '这次确实带回退点启动');
+    assert.equal(r2.body?.rewindCleared?.sessionId, s2.sid);
+    assert.equal(r2.body.error, `会话进程启动失败：${r2.body.rewindCleared.detail}`);
+    assert.equal(existsSync(pointFile(s2.sid)), false, '回退点已删');
+    // 不带回退点:500 不带 rewindCleared
+    const s3 = makeSession();
+    nextScenario = 'throw-before-init';
+    const r3 = await send(s3.sid);
+    assert.equal(r3.status, 500);
+    assert.equal(r3.body?.code, 'CHAT_START_FAILED');
+    assert.equal(calls.at(-1).options.resumeSessionAt, undefined);
+    assert.equal('rewindCleared' in (r3.body || {}), false);
+  });
+
   await check('S6 init 之后给出错误结果(没写记录):不删、不发 cgui_rewind_cleared;result 后复查仍有效,留着', async () => {
     const s = makeSession();
     writePoint(s.sid, { targetUuid: s.U3, forkAtUuid: s.A2, dropsTurnUuid: s.U3, leafUuid: s.A3 });
@@ -242,6 +273,32 @@ try {
     assert.ok(iPoint > 0 && iBranch > iPoint && iElse > iBranch && iReuse > iElse, `顺序 ${[iPoint, iBranch, iElse, iReuse]}`);
     assert.equal(src.slice(iBranch, iElse).includes('tryReuseIdleSlot'), false, '有回退点时不复用');
     assert.ok(src.includes("if (readFileSync(file, 'utf8') === before) await deleteRewindPoint(sessionId);"));
+  });
+
+  await check('源码守卫(页面):500 CHAT_START_FAILED 带 rewindCleared 与流里的 cgui_rewind_cleared 共用同一份处理,不抛成启动失败', () => {
+    const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
+    const DEF = 'const applyRewindCleared = async (clearedSessionId) => {';
+    const iDef = app.indexOf(DEF);
+    assert.ok(iDef > 0 && app.indexOf(DEF, iDef + 1) === -1, '处理函数只定义一处');
+    const iDefEnd = app.indexOf('\n    };\n', iDef);
+    const body = app.slice(iDef, iDefEnd);
+    for (const piece of ['REWIND_CLEARED_NOTICE', "'cgui:composer-fill'", 'fetchMessagesForTab(', 'dropStashedUserBubble(sessionQueueKey, userMsgUuid)']) {
+      assert.ok(body.includes(piece), `处理函数里有 ${piece}`);
+    }
+    // 黄字只在这一处给出:App.jsx 里 REWIND_CLEARED_NOTICE 除导入外都在处理函数里
+    const lineStartOf = (i) => app.lastIndexOf('\n', i) + 1;
+    const uses = [...app.matchAll(/REWIND_CLEARED_NOTICE/g)].map((m) => m.index).filter((i) => !app.startsWith('import ', lineStartOf(i)));
+    assert.ok(uses.length >= 2 && uses.every((i) => i > iDef && i < iDefEnd), `黄字位置 ${uses} 应都在 [${iDef}, ${iDefEnd}] 内`);
+    // 流里:收到 cgui_rewind_cleared 调它
+    const iEv = app.indexOf("if (event.type === 'cgui_rewind_cleared') {");
+    assert.ok(iEv > iDef && app.indexOf('await applyRewindCleared(event.sessionId);', iEv) - iEv < 120, '流里收到 cgui_rewind_cleared 调共用处理');
+    // POST 应答:读应答之后、抛「发送失败」之前认 500 带 rewindCleared,调它后返回
+    const POST500 = "if (res.status === 500 && respJson.code === 'CHAT_START_FAILED' && respJson.rewindCleared) { await applyRewindCleared(respJson.rewindCleared.sessionId); return; }";
+    const iResp = app.indexOf('const respJson = await res.json();');
+    const i500 = app.indexOf(POST500);
+    const iThrow = app.indexOf('} else if (!res.ok || !respJson.pid) throw new Error(', iResp);
+    assert.ok(iDef < iResp && iResp < i500 && i500 < iThrow, `顺序 ${[iDef, iResp, i500, iThrow]}`);
+    assert.equal(app.split('applyRewindCleared(').length - 1, 3, '定义一处 + 两处调用');
   });
 } finally {
   try { chat.closeAllPersistentProcesses(); } catch {}
