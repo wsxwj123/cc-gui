@@ -12,6 +12,14 @@ const STDERR_TAIL_MAX = 4000;       // 标准错误只留尾部
 const ERROR_TEXT_MAX = 2000;
 // 开发包在命令行给出错误结果时抛出的异常文案前缀;万一结果消息没收到,从这里取回 errors[0]
 const SDK_ERROR_RESULT_PREFIX = 'Claude Code returned an error result: ';
+// 校验进程不加载设置文件(见下面 settingSources 的说明),用户在设置里关掉的非必要联网对它不生效;cleanChildEnv 又剥掉了
+// 进程环境里的 CLAUDE_CODE_* 与 DISABLE_AUTOUPDATER。校验只需要读会话记录,这里另加这四项关掉遥测、错误上报、自动更新等联网。
+const PROBE_QUIET_ENV = Object.freeze({
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+  DISABLE_TELEMETRY: '1',
+  DISABLE_ERROR_REPORTING: '1',
+  DISABLE_AUTOUPDATER: '1',
+});
 
 const settleWithin = (promise, ms) => new Promise((resolve) => {
   const timer = setTimeout(resolve, ms);
@@ -38,8 +46,10 @@ export async function runRewindProbe({ sessionId, cwd, env, claudePath, forkAtUu
     resumeSessionAt: forkAtUuid,
     ...(dropsTurnUuid ? { resumeDropsTurn: dropsTurnUuid } : {}),
     ...(cwd ? { cwd } : {}),
-    env: env || cleanChildEnv(),
+    env: { ...(env || cleanChildEnv()), ...PROBE_QUIET_ENV }, // 复制一份再加,不改调用方传入的对象
     ...(claudePath ? { pathToClaudeCodeExecutable: claudePath } : {}),
+    // 有意不加载任何设置文件:不触发用户的钩子、插件与 MCP(校验进程只为让命令行载入并校验会话);代价是设置里的
+    // 联网开关不生效,由上面的 PROBE_QUIET_ENV 补上。
     settingSources: [],
     strictMcpConfig: true,
     mcpServers: {},

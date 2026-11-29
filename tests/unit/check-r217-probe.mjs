@@ -23,7 +23,7 @@ fs.mkdirSync(WS, { recursive: true });
 fs.writeFileSync(FAKE, `import fs from 'node:fs';
 import readline from 'node:readline';
 const mode = process.env.R217_PROBE_MODE || 'accept';
-fs.appendFileSync(${JSON.stringify(LOG)}, JSON.stringify({ pid: process.pid, argv: process.argv.slice(2), cwd: process.cwd(), hostVar: process.env.CLAUDE_CODE_R217_HOST_MARK ?? null }) + '\\n');
+fs.appendFileSync(${JSON.stringify(LOG)}, JSON.stringify({ pid: process.pid, argv: process.argv.slice(2), cwd: process.cwd(), hostVar: process.env.CLAUDE_CODE_R217_HOST_MARK ?? null, quiet: ['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'DISABLE_TELEMETRY', 'DISABLE_ERROR_REPORTING', 'DISABLE_AUTOUPDATER'].map((k) => process.env[k] ?? null), keepVar: process.env.R217_KEEP_MARK ?? null }) + '\\n');
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 if (mode.startsWith('reject:')) {
   const text = mode.slice(7);
@@ -73,6 +73,18 @@ await check('不给 env 时用 cleanChildEnv():宿主会话的 CLAUDE_CODE_* 变
   process.env.CLAUDE_CODE_R217_HOST_MARK = 'host-session'; process.env.R217_PROBE_MODE = 'accept';
   try { assert.deepEqual(await run({ env: undefined }), { accepted: true }); } finally { delete process.env.CLAUDE_CODE_R217_HOST_MARK; delete process.env.R217_PROBE_MODE; }
   assert.equal(lastLaunch().hostVar, null);
+});
+await check('环境另加四项关掉非必要联网(遥测、错误上报、自动更新):给了 env 时原有键不丢、调用方的对象不被改;不给 env 时同样带上', async () => {
+  const env = { ...envFor('accept'), R217_KEEP_MARK: 'keep-1' };
+  const before = JSON.stringify(env);
+  assert.deepEqual(await run({ env }), { accepted: true });
+  let l = lastLaunch();
+  assert.deepEqual(l.quiet, ['1', '1', '1', '1'], '四项都应为 1');
+  assert.equal(l.keepVar, 'keep-1', '原有键应照传');
+  assert.equal(JSON.stringify(env), before, '调用方传入的 env 不应被改');
+  assert.deepEqual(await run({}), { accepted: true });
+  l = lastLaunch();
+  assert.deepEqual(l.quiet, ['1', '1', '1', '1'], 'cleanChildEnv 剥掉之后也应补上');
 });
 await check('拒绝:三种 drops-turn 文案与 No message found 原样进 resultErrors[0],按 3.1.4 分类;进程已退出', async () => {
   const at = rid();
