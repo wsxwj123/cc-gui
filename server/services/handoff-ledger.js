@@ -107,6 +107,18 @@ export function registerSlot(procId, { sessionId = null, cancel = null, interrup
   if (sid) for (const rec of records.values()) if (rec.procId === k && !rec.sessionId) rec.sessionId = sid;
 }
 
+/**
+ * 经这个进程登记的 interruptCancelQueued 发带 cancel_queued 的中断(停回合,接口 3.4),返回回执的 Promise。
+ * 进程没登记、泵已结束或没登记这个函数 → 同步抛错;登记的函数同步抛错照样抛出(调用方据此补发普通中断)。
+ */
+export function interruptCancelQueuedOfSlot(procId) {
+  const slot = slots.get(key(procId));
+  if (!slot || slot.endedAt !== null || typeof slot.interruptCancelQueued !== 'function') {
+    throw new Error('这个进程没有可用的带 cancel_queued 的中断');
+  }
+  return Promise.resolve(slot.interruptCancelQueued());
+}
+
 /** 进程移出(收尾或没起来):撤回函数作废;属于它的记录留着(会话编号先补进记录,endedAt 等不受影响)。 */
 export function unregisterSlot(procId) {
   const k = key(procId);

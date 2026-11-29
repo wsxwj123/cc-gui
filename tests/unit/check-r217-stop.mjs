@@ -104,6 +104,92 @@ await check('先校验(不合格 400、不停回合),再撤回,再停;cancel_que
   assert.ok(/slot\.cliCapabilities = m\.capabilities/.test(SRC), '消息泵记下 system/init 的能力表');
 });
 
+console.log('[④带 cancel_queued 的中断:回执、失败补发普通中断、没发中断时退回逐条撤回(applyStop 真函数)]');
+// 槽只给 applyStop 用到的字段;不给 sessionId(不碰挂起卡片)。applyStop 挂的 2–3 秒兜底计时器测完即清,不让它真去 abort。
+const fakeSlot = (query, extra = {}) => ({ liveTasks: new Map(), turnEpoch: 1, idle: false, query, input: { close() {} }, cliCapabilities: ['interrupt_cancel_queued_v1'], ...extra });
+const clearStopTimer = (slot) => { if (slot.stopTimer) { clearTimeout(slot.stopTimer); slot.stopTimer = null; } };
+const CQ = { withdrawUuids: null, cancelQueued: true };
+await check('支持时:中断经账本登记的那一份发 cancel_queued、不发普通中断、不逐条撤回;cancelledQueued 取回执并登记撤回', async () => {
+  ledger.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
+  const sid = rid(); const q1 = rid(); const calls = [];
+  const query = { request: (r) => { calls.push(['request', r]); return Promise.resolve({ still_queued: [], cancelled: [q1] }); }, interrupt: () => { calls.push(['interrupt']); return Promise.resolve(); } };
+  ledger.registerSlot('s1', { sessionId: sid, cancel: (u) => { calls.push(['cancel', u]); return true; }, interruptCancelQueued: () => query.request({ subtype: 'interrupt', cancel_queued: true }) });
+  ledger.beginHandoff(q1, { sessionId: sid, procId: 's1' });
+  const slot = fakeSlot(query);
+  const pre = await chat.prepareStopWithdraw('s1', slot, CQ);
+  chat.applyStop(slot, 's1', { hard: false, allTasks: false, interrupt: pre.interrupt });
+  clearStopTimer(slot);
+  chat.startQueuedFallback(pre);
+  const out = await chat.withStopExtras({ ok: true }, pre);
+  assert.deepEqual(calls, [['request', { subtype: 'interrupt', cancel_queued: true }]]);
+  assert.deepEqual(out, { ok: true, cancelledQueued: [q1] });
+  assert.equal(anchor.isMessageWithdrawn(q1), true);
+});
+await check('请求同步抛错 → 在 applyStop 里当场补发一次普通中断;cancelledQueued 只报账本里确实撤回的(这里为空)', async () => {
+  ledger.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
+  const sid = rid(); const q1 = rid(); const calls = [];
+  const query = { request: () => { throw new Error('boom'); }, interrupt: () => { calls.push('interrupt'); return Promise.reject(new Error('ignored')); } };
+  ledger.registerSlot('s2', { sessionId: sid, cancel: (u) => { calls.push(`cancel ${u}`); return true; }, interruptCancelQueued: () => query.request() });
+  ledger.beginHandoff(q1, { sessionId: sid, procId: 's2' });
+  const slot = fakeSlot(query);
+  const pre = await chat.prepareStopWithdraw('s2', slot, CQ);
+  chat.applyStop(slot, 's2', { hard: false, allTasks: false, interrupt: pre.interrupt });
+  clearStopTimer(slot);
+  assert.deepEqual(calls, ['interrupt'], '同步补发,且只发一次');
+  const out = await chat.withStopExtras({ ok: true }, pre);
+  assert.deepEqual(out, { ok: true, cancelledQueued: [] });
+  assert.deepEqual(calls, ['interrupt'], '失败时不另做逐条撤回');
+  assert.equal(anchor.isMessageWithdrawn(q1), false);
+});
+await check('请求被拒 → 拒绝一到就补发普通中断;cancelledQueued = 停回合时在排队、账本里已确认撤回的', async () => {
+  ledger.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
+  const sid = rid(); const [q1, q2] = [rid(), rid()]; const calls = [];
+  let rejectIt;
+  const query = { request: () => new Promise((_, reject) => { rejectIt = reject; }), interrupt: () => { calls.push('interrupt'); return Promise.resolve(); } };
+  ledger.registerSlot('s3', { sessionId: sid, cancel: () => true, interruptCancelQueued: () => query.request() });
+  ledger.beginHandoff(q1, { sessionId: sid, procId: 's3' });
+  ledger.beginHandoff(q2, { sessionId: sid, procId: 's3' });
+  const slot = fakeSlot(query);
+  const pre = await chat.prepareStopWithdraw('s3', slot, CQ);
+  chat.applyStop(slot, 's3', { hard: true, allTasks: false, interrupt: pre.interrupt });
+  clearStopTimer(slot);
+  assert.deepEqual(calls, [], '请求还没应答时不补发');
+  ledger.noteLifecycle({ type: 'command_lifecycle', command_uuid: q1, state: 'cancelled' });
+  rejectIt(new Error('rejected'));
+  const out = await chat.withStopExtras({ ok: true }, pre);
+  assert.deepEqual(calls, ['interrupt']);
+  assert.deepEqual(out.cancelledQueued, [q1]);
+  assert.equal(anchor.isMessageWithdrawn(q1), true);
+  assert.equal(anchor.isMessageWithdrawn(q2), false);
+});
+await check('支持、但现有逻辑这次不发中断(空闲进程)→ 不发任何中断,startQueuedFallback 当场逐条撤回;cancelledQueued 取撤回成功的', async () => {
+  ledger.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
+  const sid = rid(); const q1 = rid(); const calls = [];
+  const query = { request: () => { calls.push('request'); return Promise.resolve({ cancelled: [] }); }, interrupt: () => { calls.push('interrupt'); return Promise.resolve(); } };
+  ledger.registerSlot('s4', { sessionId: sid, cancel: (u) => { calls.push(`cancel ${u}`); return Promise.resolve(true); }, interruptCancelQueued: () => query.request() });
+  ledger.beginHandoff(q1, { sessionId: sid, procId: 's4' });
+  const slot = fakeSlot(query, { idle: true });
+  const pre = await chat.prepareStopWithdraw('s4', slot, CQ);
+  chat.applyStop(slot, 's4', { hard: false, allTasks: false, interrupt: pre.interrupt });
+  clearStopTimer(slot);
+  chat.startQueuedFallback(pre);
+  assert.deepEqual(calls, [`cancel ${q1}`], '没发中断;撤回在停回合的同步部分之后立即发出');
+  const out = await chat.withStopExtras({ ok: true }, pre);
+  assert.deepEqual(out, { ok: true, cancelledQueued: [q1] });
+  assert.deepEqual(calls, [`cancel ${q1}`], '不重复撤回');
+  assert.equal(anchor.isMessageWithdrawn(q1), true);
+});
+await check('源码守卫:cancel_queued 请求只有一份实现;带身份的停回合在等停稳之前就启动退回撤回', () => {
+  assert.equal((SRC.match(/subtype: 'interrupt', cancel_queued: true/g) || []).length, 1, '带 cancel_queued 的请求只在 registerLedgerSlot 里写一次');
+  assert.ok(SRC.includes('try { sent = interruptCancelQueuedOfSlot(pid); } catch { return sendPlainInterrupt(); }'), '经账本发,同步抛错补发普通中断');
+  const at = SRC.indexOf("router.post('/chat/:pid/stop'");
+  const body = SRC.slice(at, SRC.indexOf('\n});\n', at));
+  const iStop = body.indexOf('const stopping = stopWithIdentity(');
+  const iFallback = body.indexOf('startQueuedFallback(pre);');
+  const iAwait = body.indexOf('const out = await stopping;');
+  assert.ok(iStop > 0 && iFallback > iStop && iAwait > iFallback, `顺序 ${[iStop, iFallback, iAwait]}`);
+});
+
 fs.rmSync(home, { recursive: true, force: true });
 const failed = results.filter((x) => !x).length;
 console.log(`\n${results.length - failed}/${results.length} passed`);

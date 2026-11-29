@@ -36,7 +36,7 @@ import { isGiven, isMessageUuid, isMessageWithdrawn, markMessageWithdrawn, messa
 // r217 S0:cleanChildEnv / stripHostClaudeEnv 搬到 utils/child-env.js;这里照旧导出,原有的导入方不用改。
 import { cleanChildEnv, stripHostClaudeEnv } from '../utils/child-env.js';
 export { cleanChildEnv, stripHostClaudeEnv };
-import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, registerSlot, unregisterSlot, withdrawUuidsOfSlot, pendingHandoffs } from '../services/handoff-ledger.js';
+import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, registerSlot, unregisterSlot, withdrawUuidsOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf } from '../services/handoff-ledger.js';
 
 // T2: 回合完成 WS 通知。前端切走会话时 SSE fetch 已被 abort(I4 渲染隔离的
 // 切会话 effect),完成信号唯一可靠的来源是服务端。每次收尾(给流发 done、会话转空闲)
@@ -4849,21 +4849,47 @@ export function parseStopExtras(body) {
 // (并行,每条最多 1.5 秒)。cancelQueued:true:这个进程 system/init 的能力表含 interrupt_cancel_queued_v1、查询对象有 request 方法
 // → 中断换成带 cancel_queued 的那一种(一次停下回合并取消全部排队消息,RESEARCH 9.6);否则先逐条撤回这个进程无终态的编号,
 // 再照现有逻辑中断。request 与 cancelAsyncMessage 只在运行时存在,调用前查是否存在。
-async function prepareStopWithdraw(pid, slot, extras) {
-  const pre = {};
+// 带 cancel_queued 的中断经账本里这个进程登记的 interruptCancelQueued 发(只此一份实现,见 registerLedgerSlot),由 applyStop 在
+// 原来发中断的两处调用;请求被拒或同步抛错 → 立即补发原来那一句普通中断(发出即走、不 await),保住改动前「停回合一定发中断」。
+// export 仅为可单测(check-r217-stop.mjs)。
+export async function prepareStopWithdraw(pid, slot, extras) {
+  const pre = { pid };
   if (extras.withdrawUuids) pre.withdraw = await withdrawUuidsOfSlot(pid, extras.withdrawUuids);
   if (!extras.cancelQueued) return pre;
   if (slot?.cliCapabilities?.includes('interrupt_cancel_queued_v1') && typeof slot.query?.request === 'function') {
     pre.receipt = null;
+    pre.interruptSent = false;
+    pre.cancelQueuedFailed = false;
+    pre.queuedAtStop = pendingHandoffs({ procId: pid }); // 请求失败时据此报「实际撤回成功的」
+    const sendPlainInterrupt = () => {
+      pre.cancelQueuedFailed = true;
+      try { slot.query?.interrupt?.()?.catch?.(() => {}); } catch {}
+      return null;
+    };
     pre.interrupt = () => {
-      pre.receipt = Promise.resolve(slot.query.request({ subtype: 'interrupt', cancel_queued: true })).then((r) => r?.response ?? r);
+      pre.interruptSent = true;
+      let sent;
+      try { sent = interruptCancelQueuedOfSlot(pid); } catch { return sendPlainInterrupt(); }
+      pre.receipt = sent.then((r) => r, sendPlainInterrupt);
       return pre.receipt;
     };
   } else {
-    const queued = pendingHandoffs({ procId: pid });
-    pre.cancelledQueued = queued.length ? (await withdrawUuidsOfSlot(pid, queued)).cancelled : [];
+    pre.cancelledQueued = await withdrawQueuedOfSlot(pid);
   }
   return pre;
+}
+
+// 逐条原生撤回这个进程无终态的编号(不支持 cancel_queued 时,或这次停回合现有逻辑没发中断时),返回撤回成功的编号。不会拒绝。
+function withdrawQueuedOfSlot(pid) {
+  const queued = pendingHandoffs({ procId: pid });
+  if (!queued.length) return Promise.resolve([]);
+  return withdrawUuidsOfSlot(pid, queued).then((out) => out.cancelled, () => []);
+}
+
+// 停回合的同步部分做完后马上调:这次现有逻辑没发中断(这一轮已结束、已有一次停止在进行、进程空闲)→ 现在就退回逐条撤回,
+// 与不支持时同一做法;不等停稳再撤,免得排队的消息在等待期间被命令行开始处理。
+export function startQueuedFallback(pre) {
+  if (pre && 'interrupt' in pre && !pre.interruptSent && !pre.fallbackWithdraw) pre.fallbackWithdraw = withdrawQueuedOfSlot(pre.pid);
 }
 
 // 等一个 Promise 最多 ms 毫秒:兑现给值,拒绝或超时给 null。
@@ -4874,14 +4900,23 @@ const valueWithin = (promise, ms) => new Promise((resolve) => {
 
 // 应答在现有字段之外加 withdraw(给了 withdrawUuids 时)与 cancelledQueued(cancelQueued:true 时;取中断回执的 cancelled,
 // 或逐条撤回成功的编号)。回执里被取消的编号同样登记撤回,之后用它们发送一律 409、不再交给命令行。
-async function withStopExtras(body, pre) {
+// 带 cancel_queued 的那条路:现有逻辑这次没发中断 → 取逐条撤回成功的编号;请求失败(已补发普通中断)→ 只报账本里确实已撤回的
+// (多半为空);回执 1.5 秒内没到 → 空数组。export 仅为可单测(check-r217-stop.mjs)。
+export async function withStopExtras(body, pre) {
   if (!pre) return body;
   const out = { ...body };
   if (pre.withdraw) out.withdraw = pre.withdraw;
   if ('interrupt' in pre) {
-    const receipt = pre.receipt ? await valueWithin(pre.receipt, 1500) : null;
-    out.cancelledQueued = Array.isArray(receipt?.cancelled) ? receipt.cancelled.filter((u) => typeof u === 'string' && u) : [];
-    for (const u of out.cancelledQueued) markMessageWithdrawn(u);
+    if (!pre.interruptSent) {
+      startQueuedFallback(pre);
+      out.cancelledQueued = await pre.fallbackWithdraw;
+    } else {
+      const receipt = pre.receipt ? await valueWithin(pre.receipt, 1500) : null;
+      out.cancelledQueued = pre.cancelQueuedFailed
+        ? pre.queuedAtStop.filter((u) => handoffVerdictOf(u) === 'cancelled')
+        : (Array.isArray(receipt?.cancelled) ? receipt.cancelled.filter((u) => typeof u === 'string' && u) : []);
+      for (const u of out.cancelledQueued) markMessageWithdrawn(u);
+    }
   } else if (pre.cancelledQueued) {
     out.cancelledQueued = pre.cancelledQueued;
   }
@@ -4919,7 +4954,11 @@ router.post('/chat/:pid/stop', async (req, res) => {
     ? await prepareStopWithdraw(pid, slot, extras) : null;
   const flags = pre?.interrupt ? { hard, allTasks, interrupt: pre.interrupt } : { hard, allTasks };
   if (identity) {
-    const out = await stopWithIdentity(pid, slot, record, identity, flags);
+    // stopWithIdentity 在第一个 await 之前就决定发不发中断(调 applyStop);没发的(这一轮已结束、已有一次停止在进行)
+    // 由 startQueuedFallback 立即逐条撤回排队消息,不等停稳。pre 为 null 时与改动前的 await stopWithIdentity(...) 相同。
+    const stopping = stopWithIdentity(pid, slot, record, identity, flags);
+    startQueuedFallback(pre);
+    const out = await stopping;
     return res.status(out.status).json(await withStopExtras(out.body, pre));
   }
   return res.json(await withStopExtras(applyStop(slot, pid, flags), pre));
