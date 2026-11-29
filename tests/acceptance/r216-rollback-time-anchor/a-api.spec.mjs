@@ -200,7 +200,10 @@ test('A5a 新增 400:裁剪的 prevPromptUuid 格式错 / 与 fromTimestamp 同�
   const t2 = await trim(ctx, { fromTimestamp: '2026-11-27T10:00:00.000Z', prevPromptUuid: 'ok-id', dryRun: true });
   if (t2.status !== 400 || JSON.stringify(t2.json) !== JSON.stringify({ ok: false, code: 'SESSION_INVALID_INPUT', error: E_PREV_WITH_TS })) bad.push(`裁剪 prevPromptUuid 与 fromTimestamp 同给:应 400「${E_PREV_WITH_TS}」,实际 ${t2.status} ${t2.text.slice(0, 160)}`);
   const upper = newMsgUuid().toUpperCase();
-  const v1 = newMsgUuid().replace(/-4([0-9a-f]{3})-/, '-1$1-');
+  // 版本位固定是下标 14 的那个字符,直接改它。按「第一个以 4 开头的分段」替换的写法,
+  // 第二段恰好以 4 开头时(约 1/16)会改错位置,造出来的仍是合法的第 4 版编号。
+  const v4 = newMsgUuid();
+  const v1 = `${v4.slice(0, 14)}1${v4.slice(15)}`;
   for (const [name, val] of [['大写', upper], ['非第 4 版', v1], ['空串', ''], ['数字', 123]]) {
     const r = await chat(ctx, `A5a ${name}`, { messageUuid: val });
     if (r.status !== 400 || JSON.stringify(r.json) !== JSON.stringify({ ok: false, code: 'CHAT_INVALID_INPUT', error: E_MSG_FMT })) bad.push(`发送 messageUuid ${name}:应 400 CHAT_INVALID_INPUT「${E_MSG_FMT}」,实际 ${r.status} ${r.text.slice(0, 160)}`);
