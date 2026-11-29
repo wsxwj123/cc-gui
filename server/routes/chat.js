@@ -36,6 +36,7 @@ import { isGiven, isMessageUuid, isMessageWithdrawn, messageWithdrawnBody, userT
 // r217 S0:cleanChildEnv / stripHostClaudeEnv 搬到 utils/child-env.js;这里照旧导出,原有的导入方不用改。
 import { cleanChildEnv, stripHostClaudeEnv } from '../utils/child-env.js';
 export { cleanChildEnv, stripHostClaudeEnv };
+import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, registerSlot, unregisterSlot } from '../services/handoff-ledger.js';
 
 // T2: 回合完成 WS 通知。前端切走会话时 SSE fetch 已被 abort(I4 渲染隔离的
 // 切会话 effect),完成信号唯一可靠的来源是服务端。每次收尾(给流发 done、会话转空闲)
@@ -1185,6 +1186,25 @@ function broadcastLiveTasks(slot, liveIds, settled, added) {
       ts: Date.now(),
     });
   } catch {}
+}
+
+// r217(接口 3.0.2):向交付账本登记这个进程的原生撤回。冷启时查询对象还没建(首条消息先进输入队列),
+// 所以调用时才取 slot.query;cancelAsyncMessage 与 request 只在运行时存在、类型声明里没有,缺了就抛错(账本按「未确认」处理)。
+// 新会话在 system/init 拿到会话编号后再登记一次(合并),账本据此认「属于本会话」。
+function registerLedgerSlot(procId, slot) {
+  registerSlot(procId, {
+    sessionId: slot.sessionId || null,
+    cancel: (uuid) => {
+      const q = slot.query;
+      if (!q || typeof q.cancelAsyncMessage !== 'function') throw new Error('cancelAsyncMessage 不可用');
+      return q.cancelAsyncMessage(uuid);
+    },
+    interruptCancelQueued: () => {
+      const q = slot.query;
+      if (!q || typeof q.request !== 'function') throw new Error('查询对象没有 request 方法');
+      return Promise.resolve(q.request({ subtype: 'interrupt', cancel_queued: true })).then((r) => r?.response ?? r);
+    },
+  });
 }
 
 // 消息泵结束(result 后 generator 自然结束 / 出错 / 中断)收尾一次。
@@ -2861,7 +2881,14 @@ async function handleChatPost(req, res) {
           s.userWaitedDuringTurn = !!internal && userWaitingOnSession(sessionId);
           if (!internal) clearUserWaiting(sessionId);
           notifyTurnStart(s, alivePid, true, turnTag, undefined, turnParams); // r151b:回合开始(没挂接 = 跳过)
-          s.input.push(userTurnMessage(turnContent, messageUuid));
+          // r217(接口 3.0.2):①撤回登记上面已查 → ②记交付账本 → ③推入,三步之间没有 await;推入抛错撤销账本记录。
+          if (messageUuid) beginHandoff(messageUuid, { sessionId, procId: alivePid });
+          try {
+            s.input.push(userTurnMessage(turnContent, messageUuid));
+          } catch (err) {
+            if (messageUuid) abortHandoff(messageUuid);
+            throw err;
+          }
           // R13:复用同一进程开新回合 —— 记录绑到本回合的 turnEpoch 上(旧回合的记录早已
           // 在它自己的收尾点结算,pid→record 的映射换成这一回合,停止才不会停错回合)。
           if (turnRecord) bindTurnRecord(turnRecord, alivePid, s);
@@ -3127,6 +3154,7 @@ async function handleChatPost(req, res) {
     userWaitedDuringTurn: !!internal && userWaitingOnSession(sessionId),
   };
   activeProcesses.set(procId, slot);
+  registerLedgerSlot(procId, slot); // r217:向交付账本登记本进程的原生撤回
   // r151q 第 9 项:槽已登记(上面到这里没有 await),内部回合的占住由槽接替,撤掉冷启占位;起的是用户回合就清掉"用户在等"。
   releaseInternalColdStart(req);
   if (!internal) clearUserWaiting(sessionId);
@@ -3136,7 +3164,14 @@ async function handleChatPost(req, res) {
   notifyTurnStart(slot, procId, false, turnTag, req, turnParams); // r151b:回合开始(没挂接 = 跳过)
 
   // 首条用户消息(streaming-input);保持 input 打开作 control 通道。
-  input.push(userTurnMessage(turnContent, messageUuid));
+  // r217(接口 3.0.2):①撤回登记在起进程之前已查 → ②记交付账本 → ③推入,从那次检查到这里没有 await;推入抛错撤销账本记录。
+  if (messageUuid) beginHandoff(messageUuid, { sessionId: sessionId || null, procId });
+  try {
+    input.push(userTurnMessage(turnContent, messageUuid));
+  } catch (err) {
+    if (messageUuid) abortHandoff(messageUuid);
+    throw err;
+  }
 
   const appendText = composeAppendSystemPrompt(appendSystemPrompt);
   const fullAppend = composeGenuiAppend(appendText, genui);
@@ -3275,6 +3310,9 @@ async function handleChatPost(req, res) {
     slot.query = q;
   } catch (err) {
     activeProcesses.delete(procId);
+    // r217:进程没起来 = 首条消息没交给命令行,撤销账本记录、注销撤回函数
+    if (messageUuid) abortHandoff(messageUuid);
+    unregisterSlot(procId);
     if (slot.startupTimer) { clearTimeout(slot.startupTimer); slot.startupTimer = null; } // R13:泵没起,超时表也不留
     dropTurnRecord(turnRecord); // R13:进程没起来 = 该 turn 从未送达,撤记录让同 id 重试能重新开始
     if (acwTmpFile) { try { unlinkSync(acwTmpFile); } catch {} } // 泵未启动,finally 不会跑,就地清理(判官建议)
@@ -3476,8 +3514,10 @@ async function handleChatPost(req, res) {
         armStall(); // 任何入站消息=上游还活着,重置静默计时
         noteTurnFirstLine(slot); // R13:进程开口了 = 初始化完成,撤掉 15s 超时表(每回合只认第一条)
         const line = JSON.stringify(m);
+        if (m.type === 'command_lifecycle') noteLifecycle(m); // r217:生命周期状态记进交付账本(接口 3.0.2)
         if (!slot.sessionId && m.type === 'system' && m.subtype === 'init' && m.session_id) {
           slot.sessionId = m.session_id;
+          registerLedgerSlot(procId, slot); // r217:新会话拿到编号,账本里本进程的记录据此归到这个会话
           adoptTurnSession(slot, m.session_id); // R13:draft 回合的 owner 换成真实 sid(同一回合)
           notifyTurnSessionBound(slot, procId); // r151c:拿到会话 id 即通知(跨会话的发送档案不等回合结束)
           // r185:进这个分支 = 槽原本没有会话号 = 这一轮新建的会话。不监听会话目录时(装机版)命令行写出的
@@ -3741,6 +3781,9 @@ async function handleChatPost(req, res) {
       cancelClose();
       if (lastResultLine) maybeBroadcastTurnComplete(slot, lastResultLine);
       input.close();
+      // r217(接口 3.0.2):消息泵结束,记下时刻与是否经过中止;本进程的撤回函数随之作废
+      noteSlotEnded(procId, { aborted: abort.signal.aborted, at: Date.now() });
+      unregisterSlot(procId);
       finishSlot(slot, procId);
     }
   })();
@@ -4185,6 +4228,8 @@ export function acceptSteer(procs, request) {
     }
     return { status: 200, body: { ok: true, accepted: true, duplicate: true, pid: String(pid) } };
   }
+  // r217(接口 3.0.2,回合中并入这一处推入点):①查撤回登记 → ②记交付账本 → ③推入,整个函数是同步的。
+  if (isMessageWithdrawn(request.uuid)) return { status: 409, body: messageWithdrawnBody() };
   const hit = findBusySlot(procs, request.sessionId);
   if (!hit) {
     return { status: 409, body: { ok: false, code: 'no-active-turn', error: '当前没有可并入的回合' } };
@@ -4197,11 +4242,14 @@ export function acceptSteer(procs, request) {
     // ⑤不传 priority(见 findBusySlot 上方注释):实测默认档即"同回合工具边界折叠"。
     uuid: request.uuid,
   };
+  beginHandoff(request.uuid, { sessionId: request.sessionId, procId: hit.pid });
   try {
     if (!hit.slot.input.push(msg)) {
+      abortHandoff(request.uuid); // 输入队列已关:消息没交给命令行
       return { status: 409, body: { ok: false, code: 'no-active-turn', error: '当前没有可并入的回合' } };
     }
   } catch {
+    abortHandoff(request.uuid);
     return { status: 500, body: { ok: false, code: 'steer-acceptance-unknown', error: '并入结果无法确认' } };
   }
   if (!(hit.slot.steerReceipts instanceof Map)) hit.slot.steerReceipts = new Map();

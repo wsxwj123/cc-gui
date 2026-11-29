@@ -1,0 +1,196 @@
+// r217:交付账本与原生撤回(接口 3.0.2、3.4 用到的部分、3.7)。服务端内存,重启清空。
+// 记的是「哪条消息编号在什么时候交给了哪个命令行进程、命令行随后报了哪些生命周期状态」:
+//   routes/chat.js 在三处推入点「查撤回登记 → beginHandoff → 推入」(同一段同步代码),推入抛错 abortHandoff;
+//   消息泵收到 command_lifecycle 时 noteLifecycle;泵结束时 noteSlotEnded;每个进程 registerSlot 登记自己的撤回函数。
+// 裁剪路由与停回合路由只调本模块,路由之间不互相依赖。撤回登记(交给命令行之前拦下)仍在 utils/message-anchor.js。
+import { isRefId, isMessageWithdrawn, markMessageWithdrawn } from '../utils/message-anchor.js';
+
+const LEDGER_MAX = 2000;
+const LEDGER_TTL_MS = 24 * 60 * 60 * 1000;
+const WAIT_MS = 1500;
+
+// 编号 → { uuid, sessionId, procId, states:[], at, cancelConfirmed, endedAt, endedByAbort, waiters:Set }
+// Map 按登记顺序排列,重新登记先删后插,所以最早过期的总在最前面(与撤回登记同一做法)。
+const records = new Map();
+// 进程 → { sessionId, cancel, interruptCancelQueued, endedAt, endedByAbort }
+const slots = new Map();
+
+const key = (procId) => String(procId);
+
+function prune(now) {
+  for (const [uuid, rec] of records) {
+    if (now - rec.at < LEDGER_TTL_MS) break;
+    records.delete(uuid);
+  }
+  while (records.size > LEDGER_MAX) records.delete(records.keys().next().value);
+}
+
+function liveRecord(uuid, now = Date.now()) {
+  if (typeof uuid !== 'string') return null;
+  const rec = records.get(uuid);
+  if (!rec) return null;
+  if (now - rec.at >= LEDGER_TTL_MS) { records.delete(uuid); return null; }
+  return rec;
+}
+
+const sessionOf = (rec) => rec.sessionId ?? slots.get(rec.procId)?.sessionId ?? null;
+const slotAlive = (rec) => { const s = slots.get(rec.procId); return !!s && s.endedAt === null; };
+
+// 撤回成功 = 第一个终态信号是 cancelled(它之前没有 started),或 cancelAsyncMessage 返回过 true;已开始 = 先出现 started。
+function verdictOf(rec) {
+  for (const st of rec.states) {
+    if (st === 'started') return 'started';
+    if (st === 'cancelled') return 'cancelled';
+  }
+  return rec.cancelConfirmed ? 'cancelled' : null;
+}
+
+function wake(rec) {
+  for (const w of [...rec.waiters]) { try { w(); } catch {} }
+}
+
+/** 推入之前登记。这个编号已登记撤回 → 返回 false、不记(调用方回 409 CHAT_MESSAGE_WITHDRAWN、不推入)。 */
+export function beginHandoff(uuid, { sessionId = null, procId } = {}) {
+  if (isMessageWithdrawn(uuid)) return false;
+  if (!isRefId(uuid)) return true; // 记不了的编号(命令行也认不出)不进账本,推入照常
+  const now = Date.now();
+  records.delete(uuid);
+  records.set(uuid, {
+    uuid, sessionId: sessionId || null, procId: key(procId), states: [], at: now,
+    cancelConfirmed: false, endedAt: null, endedByAbort: false, waiters: new Set(),
+  });
+  prune(now);
+  return true;
+}
+
+/** 推入抛错(消息没交给命令行):删掉这条账本记录。 */
+export function abortHandoff(uuid) {
+  if (typeof uuid === 'string') records.delete(uuid);
+}
+
+/** 命令行的 { type:'command_lifecycle', command_uuid, state } → 追加到这条编号的状态序列;不认识的编号忽略。 */
+export function noteLifecycle(message) {
+  if (!message || message.type !== 'command_lifecycle' || typeof message.state !== 'string') return;
+  const rec = liveRecord(message.command_uuid);
+  if (!rec) return;
+  rec.states.push(message.state);
+  if (!rec.sessionId && typeof message.session_id === 'string' && message.session_id) rec.sessionId = message.session_id;
+  wake(rec);
+}
+
+/** 进程的消息泵结束:记 endedAt(服务端时钟)与是否经过中止;属于它的记录一并记下,正在等终态的立刻收尾。 */
+export function noteSlotEnded(procId, { aborted = false, at = Date.now() } = {}) {
+  const k = key(procId);
+  const slot = slots.get(k);
+  if (slot && slot.endedAt === null) { slot.endedAt = at; slot.endedByAbort = !!aborted; }
+  else if (!slot) slots.set(k, { sessionId: null, cancel: null, interruptCancelQueued: null, endedAt: at, endedByAbort: !!aborted });
+  for (const rec of records.values()) {
+    if (rec.procId !== k || rec.endedAt !== null) continue;
+    rec.endedAt = at;
+    rec.endedByAbort = !!aborted;
+    wake(rec);
+  }
+}
+
+/** 登记(或更新)一个进程的撤回函数。同一进程再次登记时合并:会话编号后来才知道(新会话在 system/init 时)也能补上。 */
+export function registerSlot(procId, { sessionId = null, cancel = null, interruptCancelQueued = null } = {}) {
+  const k = key(procId);
+  const prev = slots.get(k);
+  const sid = sessionId || prev?.sessionId || null;
+  slots.set(k, {
+    sessionId: sid,
+    cancel: typeof cancel === 'function' ? cancel : (prev?.cancel ?? null),
+    interruptCancelQueued: typeof interruptCancelQueued === 'function' ? interruptCancelQueued : (prev?.interruptCancelQueued ?? null),
+    endedAt: prev?.endedAt ?? null,
+    endedByAbort: prev?.endedByAbort ?? false,
+  });
+  if (sid) for (const rec of records.values()) if (rec.procId === k && !rec.sessionId) rec.sessionId = sid;
+}
+
+/** 进程移出(收尾或没起来):撤回函数作废;属于它的记录留着(会话编号先补进记录,endedAt 等不受影响)。 */
+export function unregisterSlot(procId) {
+  const k = key(procId);
+  const slot = slots.get(k);
+  if (!slot) return;
+  if (slot.sessionId) for (const rec of records.values()) if (rec.procId === k && !rec.sessionId) rec.sessionId = slot.sessionId;
+  slots.delete(k);
+}
+
+/** 一条编号在账本里的状态。不认识(没登记、已过期、已撤销)时 known:false。 */
+export function handoffStateOf(uuid) {
+  const rec = liveRecord(uuid);
+  if (!rec) return { known: false, sessionId: null, states: [], slotAlive: false, endedAt: null, endedByAbort: false };
+  return { known: true, sessionId: sessionOf(rec), states: [...rec.states], slotAlive: slotAlive(rec), endedAt: rec.endedAt, endedByAbort: rec.endedByAbort };
+}
+
+// 调原生撤回并等终态(接口 3.0.2):调用之后最多等 waitMs;返回 true 即撤回成功;看到 started → 已开始、看到 cancelled → 撤回成功;
+// 调用抛错 → 未确认;调用本身迟迟不应答、或到点都没有终态 → 未确认。进程中途结束 → 按当时的状态收尾。
+function cancelAndWait(rec, slot, waitMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    let timer = null;
+    const finish = (verdict) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      rec.waiters.delete(onChange);
+      resolve(verdict);
+    };
+    const onChange = () => {
+      const v = verdictOf(rec);
+      if (v) finish(v);
+      else if (rec.endedAt !== null) finish('unknown');
+    };
+    rec.waiters.add(onChange);
+    timer = setTimeout(() => finish(verdictOf(rec) || 'unknown'), Math.max(0, Number(waitMs) || 0));
+    let ret;
+    try {
+      ret = slot.cancel(rec.uuid);
+    } catch {
+      finish('unknown');
+      return;
+    }
+    Promise.resolve(ret).then((cancelled) => {
+      if (cancelled === true) { rec.cancelConfirmed = true; finish('cancelled'); }
+    }, () => finish('unknown'));
+  });
+}
+
+/**
+ * 撤回一组编号(返回 Promise)。同步段先处理:账本里没有的立刻登记撤回(beforeHandoff);已判出终态的直接归类;
+ * 属于本会话、无终态、所在进程还活着的并行调原生撤回并等终态;其余(别的会话的、进程已结束的)归 unknown。
+ * 撤回成功的同时登记撤回,之后用这个编号的发送一律 409、不再交给命令行。
+ */
+export async function withdrawUuids(sessionId, uuids, { waitMs = WAIT_MS } = {}) {
+  const out = { beforeHandoff: [], cancelled: [], started: [], unknown: [] };
+  const list = [...new Set((Array.isArray(uuids) ? uuids : []).filter((u) => typeof u === 'string' && u))];
+  const wanted = sessionId || null;
+  prune(Date.now());
+  const pending = [];
+  for (const uuid of list) {
+    const rec = liveRecord(uuid);
+    if (!rec) { markMessageWithdrawn(uuid); out.beforeHandoff.push(uuid); continue; }
+    if (sessionOf(rec) !== wanted) { out.unknown.push(uuid); continue; }
+    const verdict = verdictOf(rec);
+    if (verdict === 'cancelled') { markMessageWithdrawn(uuid); out.cancelled.push(uuid); continue; }
+    if (verdict === 'started') { out.started.push(uuid); continue; }
+    const slot = slots.get(rec.procId);
+    if (!slotAlive(rec) || typeof slot?.cancel !== 'function') { out.unknown.push(uuid); continue; }
+    pending.push(cancelAndWait(rec, slot, waitMs).then((v) => [uuid, v]));
+  }
+  for (const [uuid, verdict] of await Promise.all(pending)) {
+    if (verdict === 'cancelled') { markMessageWithdrawn(uuid); out.cancelled.push(uuid); }
+    else if (verdict === 'started') out.started.push(uuid);
+    else out.unknown.push(uuid);
+  }
+  return out;
+}
+
+// 单测用:清空账本与进程表、读条数(不给产品路径用)。
+export function __resetHandoffLedger() {
+  records.clear();
+  slots.clear();
+}
+export function __handoffCount() {
+  return records.size;
+}
