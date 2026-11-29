@@ -28,6 +28,18 @@ const E = {
 };
 const WITHDRAWN = { ok: false, code: 'CHAT_MESSAGE_WITHDRAWN', error: '这条消息已经回退，没有交给命令行' };
 
+// 用例隔离:场景文件是全套件共用的一份,前一条用例写的开关(unknownOptionExit、writeUuidLineOnExit、rowDelayMs、慢回合……)不许漏到下一条。
+// 每条用例开始前统一恢复默认场景;要别的场景的用例在自己开头再写。
+test.beforeEach(() => { writeScenario({ chunkCount: 3, chunkIntervalMs: 100 }); });
+
+/** 回合进行中补发一条:页面走的是 POST /api/chat/steer(接口 3.8),不是 POST /api/chat(后者不把消息推进在跑的那一轮)。 */
+const steer = (ctx, content, uuid) => api('POST', '/api/chat/steer', { sessionId: ctx.sid, content, uuid });
+const expectSteered = (r, firstPid, what) => {
+  expect(r.status, `${what}(${r.text.slice(0, 200)})`).toBe(200);
+  expect(r.json.accepted, `${what}应答 accepted`).toBe(true);
+  expect(r.json.pid, `${what}应答 pid 应等于第一条的进程号`).toBe(firstPid);
+};
+
 /** 一份合成会话:n 轮(问 + 答),返回 { recs, us, as }。 */
 function turns(mk, n, det) {
   const us = []; const as = []; const recs = [];
@@ -218,8 +230,8 @@ async function queuedSetup(extra) {
   expect(r1.status, `首发(${r1.text.slice(0, 200)})`).toBe(200);
   await expect.poll(() => stdinLog(ws).length, { message: '命令行应收到第一条', timeout: 20_000 }).toBe(1);
   const q = newMsgUuid();
-  const r2 = await chat(ctx, 'A8b 排队的第二条', { messageUuid: q });
-  expect(r2.status, `第二条(${r2.text.slice(0, 200)})`).toBe(200);
+  const r2 = await steer(ctx, 'A8b 排队的第二条', q); // 慢回合(无工具边界)进行中经 steer 交给同一个进程排队
+  expectSteered(r2, r1.json.pid, '第二条经 steer');
   await expect.poll(() => stdinLog(ws).some((e) => e.uuid === q), { message: '命令行应收到排队的第二条', timeout: 20_000 }).toBe(true);
   await sleepMs(600); // 让 queued 事件传到服务端账本
   return { ctx, q };
@@ -283,8 +295,8 @@ test('A9 停回合:withdrawUuids / cancelQueued 的 400 文案(不停回合);wit
   }
   if (controlLog(ws).some((c) => c.subtype === 'interrupt')) bad.push('被 400 拒绝的请求不应中断回合');
   const q = newMsgUuid(); const ghost = newMsgUuid();
-  const r2 = await chat(ctx, 'A9 排队的第二条', { messageUuid: q });
-  expect(r2.status).toBe(200);
+  const r2 = await steer(ctx, 'A9 排队的第二条', q); // 慢回合(无工具边界)进行中经 steer 交给同一个进程排队
+  expectSteered(r2, pid, '第二条经 steer');
   await expect.poll(() => stdinLog(ws).some((e) => e.uuid === q), { timeout: 20_000 }).toBe(true);
   await sleepMs(600);
   const ok = await stop({ withdrawUuids: [q, ghost], cancelQueued: true });
