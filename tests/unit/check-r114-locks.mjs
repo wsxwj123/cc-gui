@@ -176,7 +176,11 @@ green('E1-8 chat.js 停止链路两段计时器逐字未改(按 /stop、/stop-ta
   const LOG_RE = 'console\\.warn\\(`(?:[^`$]|\\$(?!\\{)|\\$\\{[\\w.]+\\})*`\\);';
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const timer = (stmts) => new RegExp(stmts.map((s) => (s === LOG ? LOG_RE : esc(s))).join(' ?'), 'g');
-  const INTERRUPT = 'try { slot.query?.interrupt?.()?.catch?.(() => {}); } catch {}'; // ① 发出即走:await 它 = abort 兜底被挡死
+  // ① 发出即走:await 它 = abort 兜底被挡死。r217(接口 3.4):中断经 sendInterrupt 发 —— 停回合带 cancelQueued 且命令行支持时
+  // 换成带 cancel_queued 的那一种,否则就是原来的 slot.query?.interrupt?.();两种都照旧发出即走(下面另锁 sendInterrupt 的定义)。
+  const INTERRUPT = 'try { sendInterrupt()?.catch?.(() => {}); } catch {}';
+  assert.ok(seg.includes("const sendInterrupt = typeof flags.interrupt === 'function' ? flags.interrupt : () => slot.query?.interrupt?.();"),
+    'sendInterrupt 不传 flags.interrupt 时就是原来的 slot.query?.interrupt?.()');
   const SETTLED = 'const settled = slot.pumpEnded || (slot.lastResultAt && slot.lastResultAt >= stopAt);'; // ④
   const ABORT = ['try { slot.abort?.abort(); } catch {}', 'try { slot.input?.close(); } catch {}']; // ③ 到点没 settled 就强停
   const WINDOW = '}, hadTasks ? 3000 : 2000);'; // ② 窗长 2s,有在飞任务 3s
@@ -214,7 +218,9 @@ green('E1-8 chat.js 停止链路两段计时器逐字未改(按 /stop、/stop-ta
   assert.equal(count(seg, 'const hadTasks = shellTasks.length + stoppableTasks.length + keptTasks.length > 0;'), 1,
     'hadTasks 决定 2s / 3s 窗长,口径不许改');
   // 区间里不许再有别的 interrupt / 进程 abort 调用,也不许清任何计时器(await 写法、/stop-task 里新加的都算)。
-  assert.equal((seg.match(/\binterrupt\s*(?:\?\.)?\s*\(/g) || []).length, 2, '停止区间里 interrupt 调用多了或少了');
+  // r217:两处中断(硬停 / 选择性)都经 sendInterrupt 发出,原始的 interrupt 调用只剩 sendInterrupt 定义里那一处。
+  assert.equal((seg.match(/\binterrupt\s*(?:\?\.)?\s*\(/g) || []).length, 1, '停止区间里 interrupt 调用多了或少了');
+  assert.equal((seg.match(/\bsendInterrupt\s*\(/g) || []).length, 2, '停止区间里经 sendInterrupt 的中断多了或少了');
   assert.equal((seg.match(/\bslot\.abort\s*\??\.\s*abort\s*(?:\?\.)?\s*\(/g) || []).length, 2,
     '停止区间里出现了计时器之外的进程 abort(/stop-task 绝不 abort)');
   assert.equal(/\bclear(?:Timeout|Interval)\s*\(/.test(seg), false, '停止区间里不许清计时器(会撤掉 abort 兜底)');

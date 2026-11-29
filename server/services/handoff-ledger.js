@@ -183,16 +183,30 @@ function cancelAndWait(rec, slot, waitMs) {
  * 属于本会话、无终态、所在进程还活着的并行调原生撤回并等终态;其余(别的会话的、进程已结束的)归 unknown。
  * 撤回成功的同时登记撤回,之后用这个编号的发送一律 409、不再交给命令行。
  */
-export async function withdrawUuids(sessionId, uuids, { waitMs = WAIT_MS } = {}) {
+export function withdrawUuids(sessionId, uuids, { waitMs = WAIT_MS } = {}) {
+  const wanted = sessionId || null;
+  return withdrawOwned(uuids, (rec) => sessionOf(rec) === wanted, waitMs);
+}
+
+/**
+ * 同 withdrawUuids,只是「属于」按进程认(停回合只作用于 pid 指定的进程,接口 3.4):账本里交给了别的进程的编号归 unknown、不撤。
+ * 返回 Promise;同步段的处理(账本没有的立刻登记撤回)与 withdrawUuids 相同。
+ */
+export function withdrawUuidsOfSlot(procId, uuids, { waitMs = WAIT_MS } = {}) {
+  const k = key(procId);
+  return withdrawOwned(uuids, (rec) => rec.procId === k, waitMs);
+}
+
+// 两个撤回入口的共用实现;belongs 判定账本记录是否属于这次请求的范围。同步段里处理完所有不用等的编号再进第一个 await。
+async function withdrawOwned(uuids, belongs, waitMs) {
   const out = { beforeHandoff: [], cancelled: [], started: [], unknown: [] };
   const list = [...new Set((Array.isArray(uuids) ? uuids : []).filter((u) => typeof u === 'string' && u))];
-  const wanted = sessionId || null;
   prune(Date.now());
   const pending = [];
   for (const uuid of list) {
     const rec = liveRecord(uuid);
     if (!rec) { markMessageWithdrawn(uuid); out.beforeHandoff.push(uuid); continue; }
-    if (sessionOf(rec) !== wanted) { out.unknown.push(uuid); continue; }
+    if (!belongs(rec)) { out.unknown.push(uuid); continue; }
     const verdict = verdictOf(rec);
     if (verdict === 'cancelled') { markMessageWithdrawn(uuid); out.cancelled.push(uuid); continue; }
     if (verdict === 'started') { out.started.push(uuid); continue; }

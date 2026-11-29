@@ -32,11 +32,11 @@ import {
 import { readKeepAliveIdleSync, readStallTimeoutSync, readThirdPartyAutoSync, readImageInlineSync } from './prefs.js';
 import { inlineImageAttachments, imageInlineAllowed, promptHasImageCandidates, IMAGE_INLINE_ERROR } from '../utils/image-attach-inline.js';
 import { upstreamNoVision } from '../services/openai-proxy.js';
-import { isGiven, isMessageUuid, isMessageWithdrawn, messageWithdrawnBody, userTurnMessage, MESSAGE_UUID_FORMAT_ERROR } from '../utils/message-anchor.js';
+import { isGiven, isMessageUuid, isMessageWithdrawn, markMessageWithdrawn, messageWithdrawnBody, userTurnMessage, MESSAGE_UUID_FORMAT_ERROR } from '../utils/message-anchor.js';
 // r217 S0:cleanChildEnv / stripHostClaudeEnv 搬到 utils/child-env.js;这里照旧导出,原有的导入方不用改。
 import { cleanChildEnv, stripHostClaudeEnv } from '../utils/child-env.js';
 export { cleanChildEnv, stripHostClaudeEnv };
-import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, registerSlot, unregisterSlot } from '../services/handoff-ledger.js';
+import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, registerSlot, unregisterSlot, withdrawUuidsOfSlot, pendingHandoffs } from '../services/handoff-ledger.js';
 
 // T2: 回合完成 WS 通知。前端切走会话时 SSE fetch 已被 abort(I4 渲染隔离的
 // 切会话 effect),完成信号唯一可靠的来源是服务端。每次收尾(给流发 done、会话转空闲)
@@ -3520,6 +3520,7 @@ async function handleChatPost(req, res) {
         noteTurnFirstLine(slot); // R13:进程开口了 = 初始化完成,撤掉 15s 超时表(每回合只认第一条)
         const line = JSON.stringify(m);
         if (m.type === 'command_lifecycle') noteLifecycle(m); // r217:生命周期状态记进交付账本(接口 3.0.2)
+        if (m.type === 'system' && m.subtype === 'init' && Array.isArray(m.capabilities)) slot.cliCapabilities = m.capabilities; // r217:停回合据此判能不能发 cancel_queued(接口 3.4)
         if (!slot.sessionId && m.type === 'system' && m.subtype === 'init' && m.session_id) {
           slot.sessionId = m.session_id;
           registerLedgerSlot(procId, slot); // r217:新会话拿到编号,账本里本进程的记录据此归到这个会话
@@ -4833,6 +4834,60 @@ router.get('/chat/:pid/stream', (req, res) => {
   });
 });
 
+// r217(接口 3.4):停回合新增的两个可选字段。不给(undefined / null)= 老请求;给了就校验,withdrawUuids 先查。
+export function parseStopExtras(body) {
+  const withdrawUuids = body?.withdrawUuids;
+  const cancelQueued = body?.cancelQueued;
+  if (isGiven(withdrawUuids) && !(Array.isArray(withdrawUuids) && withdrawUuids.length >= 1 && withdrawUuids.length <= 64 && withdrawUuids.every(isMessageUuid))) {
+    return { ok: false, error: 'withdrawUuids 必须是 1 到 64 个小写的第 4 版标准 UUID' };
+  }
+  if (isGiven(cancelQueued) && typeof cancelQueued !== 'boolean') return { ok: false, error: 'cancelQueued 必须是布尔值' };
+  return { ok: true, withdrawUuids: isGiven(withdrawUuids) ? [...withdrawUuids] : null, cancelQueued: cancelQueued === true };
+}
+
+// r217(接口 3.4 第 ①、② 步的准备)。withdrawUuids:账本没有的在同步段里登记撤回,交给这个进程、无终态的经账本原生撤回并等终态
+// (并行,每条最多 1.5 秒)。cancelQueued:true:这个进程 system/init 的能力表含 interrupt_cancel_queued_v1、查询对象有 request 方法
+// → 中断换成带 cancel_queued 的那一种(一次停下回合并取消全部排队消息,RESEARCH 9.6);否则先逐条撤回这个进程无终态的编号,
+// 再照现有逻辑中断。request 与 cancelAsyncMessage 只在运行时存在,调用前查是否存在。
+async function prepareStopWithdraw(pid, slot, extras) {
+  const pre = {};
+  if (extras.withdrawUuids) pre.withdraw = await withdrawUuidsOfSlot(pid, extras.withdrawUuids);
+  if (!extras.cancelQueued) return pre;
+  if (slot?.cliCapabilities?.includes('interrupt_cancel_queued_v1') && typeof slot.query?.request === 'function') {
+    pre.receipt = null;
+    pre.interrupt = () => {
+      pre.receipt = Promise.resolve(slot.query.request({ subtype: 'interrupt', cancel_queued: true })).then((r) => r?.response ?? r);
+      return pre.receipt;
+    };
+  } else {
+    const queued = pendingHandoffs({ procId: pid });
+    pre.cancelledQueued = queued.length ? (await withdrawUuidsOfSlot(pid, queued)).cancelled : [];
+  }
+  return pre;
+}
+
+// 等一个 Promise 最多 ms 毫秒:兑现给值,拒绝或超时给 null。
+const valueWithin = (promise, ms) => new Promise((resolve) => {
+  const timer = setTimeout(() => resolve(null), ms);
+  Promise.resolve(promise).then((v) => { clearTimeout(timer); resolve(v); }, () => { clearTimeout(timer); resolve(null); });
+});
+
+// 应答在现有字段之外加 withdraw(给了 withdrawUuids 时)与 cancelledQueued(cancelQueued:true 时;取中断回执的 cancelled,
+// 或逐条撤回成功的编号)。回执里被取消的编号同样登记撤回,之后用它们发送一律 409、不再交给命令行。
+async function withStopExtras(body, pre) {
+  if (!pre) return body;
+  const out = { ...body };
+  if (pre.withdraw) out.withdraw = pre.withdraw;
+  if ('interrupt' in pre) {
+    const receipt = pre.receipt ? await valueWithin(pre.receipt, 1500) : null;
+    out.cancelledQueued = Array.isArray(receipt?.cancelled) ? receipt.cancelled.filter((u) => typeof u === 'string' && u) : [];
+    for (const u of out.cancelledQueued) markMessageWithdrawn(u);
+  } else if (pre.cancelledQueued) {
+    out.cancelledQueued = pre.cancelledQueued;
+  }
+  return out;
+}
+
 // 停止语义(2026-07-14 用户拍板「选择性停止」)。调用方语义表:
 //   默认(hard 缺省/false)= 停当前回合 + 全部子代理(含后台化深度调研),**保留 Bash
 //   run_in_background 长任务**(训练等误杀不可恢复)。调用方:App.jsx handleStop 两分支
@@ -4845,6 +4900,9 @@ router.get('/chat/:pid/stream', (req, res) => {
 // 不带,行为与改动前一致(逻辑整段搬进 applyStop,只把 res.json 换成 return)。
 router.post('/chat/:pid/stop', async (req, res) => {
   const pid = req.params.pid;
+  // r217(接口 3.4):新增的 withdrawUuids、cancelQueued 先校验,不合格 400、什么都不动(不停回合、不撤回)。
+  const extras = parseStopExtras(req.body);
+  if (!extras.ok) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_INPUT', error: extras.error });
   const slot = activeProcesses.get(pid) || null;
   const record = stopTargetRecord(turnByPid.get(pid) || null, slot);
   // 从未存在或保留期后:没有可停的对象。有记录但进程已退净的,pin 到记录上走终态回执。
@@ -4854,13 +4912,19 @@ router.post('/chat/:pid/stop', async (req, res) => {
   const hard = req.body?.hard === true;
   const allTasks = req.body?.allTasks === true;
   const identity = stopIdentity(req.body);
+  if (!identity && !slot) return res.status(404).json(RUN_NOT_FOUND_BODY);
+  // r217:①先撤回、②再停。身份对不上的照旧由 stopWithIdentity 回 409 RUN_STALE,这里不撤回、不改中断方式。
+  // 两个新字段都不给时 pre 为 null,下面两个调用与改动前逐字相同。
+  const pre = (extras.withdrawUuids || extras.cancelQueued) && !(identity && stopIdentityMismatch(record, slot, identity))
+    ? await prepareStopWithdraw(pid, slot, extras) : null;
+  const flags = pre?.interrupt ? { hard, allTasks, interrupt: pre.interrupt } : { hard, allTasks };
   if (identity) {
-    const out = await stopWithIdentity(pid, slot, record, identity, { hard, allTasks });
-    return res.status(out.status).json(out.body);
+    const out = await stopWithIdentity(pid, slot, record, identity, flags);
+    return res.status(out.status).json(await withStopExtras(out.body, pre));
   }
-  if (!slot) return res.status(404).json(RUN_NOT_FOUND_BODY);
-  return res.json(applyStop(slot, pid, { hard, allTasks }));
+  return res.json(await withStopExtras(applyStop(slot, pid, flags), pre));
 });
+
 
 // r151q 第 9 项(安全复审):跨会话回合不带 clientTurnId,复用常驻进程时没有自己的记录,pid 上挂的还是上一条用户回合
 // 留下的(已结束,保留 24 小时)—— 拿它核对,停止只会回那条旧回合的终态,跨会话回合照跑。只在槽上当前回合是跨会话回合、
@@ -4943,6 +5007,8 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
   slot.turnStopRequested = true; // r151q:同一件事记在槽上(没挂接也有),续跑时据此不再按跨会话回合挡用户
   slot.stoppedSegment = activitySegment(slot); // r198:被停的是哪一段活动(/agents/active 下发,页面的停止闩锁据此解除)
   const hard = flags.hard === true;
+  // r217(接口 3.4):停回合带 cancelQueued 且命令行支持时,中断换成带 cancel_queued 的那一种(由路由传入);不传时与改动前相同。
+  const sendInterrupt = typeof flags.interrupt === 'function' ? flags.interrupt : () => slot.query?.interrupt?.();
   // A1:allTasks=true 只由「停止后台 N」总闸传(用户显式"停掉所有后台"),保持全量语义;
   // 主停止键 / Esc 不传 → 只停本回合派出的任务,跨回合后台子代理保留。
   const allTasks = flags.allTasks === true;
@@ -4981,7 +5047,7 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
       try { slot.input?.close(); } catch {}
       return { ok: true };
     }
-    try { slot.query?.interrupt?.()?.catch?.(() => {}); } catch {}
+    try { sendInterrupt()?.catch?.(() => {}); } catch {}
     const hardEpoch = slot.turnEpoch | 0;
     slot.stopTimer = setTimeout(() => {
       // H2:回合已被复用推进(turnEpoch 变了)→ 这个兜底属于上一回合,no-op,绝不 abort 新回合。
@@ -5032,7 +5098,7 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
     }
     // idle 仅 stoppable(无 shell):closing 已置、stopTask 已发,落到下方 interrupt+窗+abort(=hard)。
   }
-  try { slot.query?.interrupt?.()?.catch?.(() => {}); } catch {}
+  try { sendInterrupt()?.catch?.(() => {}); } catch {}
   // r199-1:停止时这一轮结果已出、收尾窗只在等输入预测(suggestWaitSince 非 0),进程又为被保留的后台任务留着:interrupt 掐掉
   // 正在生成的预测后命令行不再出结果,下面的兜底 2–3 秒后见「停止后没有结果」、后台命令若已结束就强杀进程,截断命令行随后的续跑。
   // 改为经消息泵挂在槽上的收尾入口立即收尾(入口自己再核一次窗),不武装兜底;之后的续跑走消息泵的复活守卫。只在这几条都成立时这样做:
