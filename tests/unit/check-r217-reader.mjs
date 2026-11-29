@@ -148,22 +148,66 @@ for (const f of spikeFiles) {
   });
 }
 
-console.log('[读当前分支给不给 dir:对不上会话文件所在目录就不给,不触发开发包的 git 查询]');
-await check('sdkReadDirFor:目录名对得上才给(原始路径或 realpath 后;macOS / Windows 不分大小写);对不上、换算超过 200 字符不给;不给文件路径时同改动前', async () => {
+console.log('[读当前分支给不给 dir:按开发包的规则(真实路径,macOS 上再 NFC 归一)换算,对不上会话文件所在目录就不给,不触发开发包的 git 查询]');
+const projectFileFor = (cwd, sid) => path.join(home, '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'), `${sid}.jsonl`);
+await check('sdkReadDirFor:真实路径换算的目录名对得上才给(macOS / Windows 不分大小写);原始路径对得上而真实路径对不上(符号链接)、真实路径取不到、换算超过 200 字符都不给', async () => {
   const sid = rid(); const b = builders(sid);
   const recs = [b.user(rid(), null, '问')];
   const file = path.join(PROJ, `${sid}.jsonl`);
-  assert.equal(reader.sdkReadDirFor(recs, file), WS, '对得上应给');
-  assert.equal(reader.sdkReadDirFor(recs, path.join(home, '.claude', 'projects', '-other-dir', `${sid}.jsonl`)), undefined, '对不上不给');
-  assert.equal(reader.sdkReadDirFor(recs), WS, '不给文件路径同改动前');
-  assert.equal(reader.sdkReadDirFor(recs, null), WS); assert.equal(reader.sdkReadDirFor([], file), undefined, '记录里没有 cwd 时不给');
+  assert.equal(await reader.sdkReadDirFor(recs, file), WS, '对得上应给');
+  assert.equal(await reader.sdkReadDirFor(recs, path.join(home, '.claude', 'projects', '-other-dir', `${sid}.jsonl`)), undefined, '对不上不给');
+  assert.equal(await reader.sdkReadDirFor(recs), WS, '不给文件路径同改动前');
   const upper = path.join(home, '.claude', 'projects', HASH.toUpperCase(), `${sid}.jsonl`);
-  for (const [platform, want] of [['darwin', WS], ['win32', WS], ['linux', undefined]]) assert.equal(reader.sdkReadDirFor(recs, upper, platform), want, `大小写(${platform})`);
+  for (const [platform, want] of [['darwin', WS], ['win32', WS], ['linux', undefined]]) assert.equal(await reader.sdkReadDirFor(recs, upper, platform), want, `大小写(${platform})`);
   const link = path.join(home, 'ws-link'); fs.symlinkSync(WS, link);
-  assert.equal(reader.sdkReadDirFor([{ ...recs[0], cwd: link }], file), link, '软链接 realpath 后对得上应给,给的仍是记录里的原始 cwd');
+  assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: link }], file), link, '软链接的真实路径对得上应给,给的仍是记录里的原始 cwd');
+  assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: link }], projectFileFor(link, sid)), undefined, '原始路径对得上、真实路径对不上(符号链接)不给:开发包只按真实路径找');
+  const gone = path.join(home, 'gone');
+  assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: gone }], projectFileFor(gone, sid)), undefined, '真实路径取不到(目录不在)按对不上');
   const longCwd = path.join(home, 'L'.repeat(240));
-  const longFile = path.join(home, '.claude', 'projects', longCwd.replace(/[^A-Za-z0-9]/g, '-'), `${sid}.jsonl`);
-  assert.equal(reader.sdkReadDirFor([{ ...recs[0], cwd: longCwd }], longFile), undefined, '换算超过 200 字符按对不上');
+  assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: longCwd }], projectFileFor(longCwd, sid), process.platform, async (p) => p), undefined, '换算超过 200 字符按对不上');
+});
+await check('sdkReadDirFor:真实路径异步取并限时 —— 一直不返回、出错都不给;同一路径上一次没返回时复用、不另起;不给文件路径或没有 cwd 时不解析,同改动前', async () => {
+  const sid = rid(); const b = builders(sid);
+  const recs = [b.user(rid(), null, '问')];
+  const file = path.join(PROJ, `${sid}.jsonl`);
+  let stuckCalls = 0;
+  const stuck = () => { stuckCalls += 1; return new Promise(() => {}); };
+  const t0 = Date.now();
+  assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, stuck), undefined, '解析一直不返回:到点按对不上');
+  const waited = Date.now() - t0;
+  assert.ok(waited < 2000, `应在限时内返回,实际 ${waited}ms`);
+  assert.deepEqual(await Promise.all([reader.sdkReadDirFor(recs, file, process.platform, stuck), reader.sdkReadDirFor(recs, file, process.platform, stuck)]), [undefined, undefined]);
+  assert.equal(stuckCalls, 1, '同一路径上一次没返回时复用,不另起解析');
+  await reader.sdkReadDirFor([{ ...recs[0], cwd: path.join(home, 'stuck-other') }], file, process.platform, stuck);
+  assert.equal(stuckCalls, 2, '别的路径另起');
+  assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, async () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); }), undefined, '解析出错按对不上');
+  assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, () => { throw new Error('sync'); }), undefined, '解析同步抛错按对不上');
+  assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, async () => ''), undefined, '解析出空串按对不上');
+  let settledCalls = 0;
+  const counted = async (p) => { settledCalls += 1; return p; };
+  assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, counted), WS);
+  assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, counted), WS);
+  assert.equal(settledCalls, 2, '上一次返回了就另起,不复用旧结果');
+  let idleCalls = 0;
+  const never = () => { idleCalls += 1; return new Promise(() => {}); };
+  assert.equal(await reader.sdkReadDirFor(recs, undefined, process.platform, never), WS, '不给文件路径同改动前');
+  assert.equal(await reader.sdkReadDirFor(recs, null, process.platform, never), WS);
+  assert.equal(await reader.sdkReadDirFor([], file, process.platform, never), undefined, '记录里没有 cwd 时不给');
+  assert.equal(idleCalls, 0, '不给文件路径或没有 cwd 时不解析');
+});
+await check('sdkReadDirFor:NFC 与非 NFC 写法按开发包的规则 —— 只有 macOS 先把真实路径做 NFC 归一再换算', async () => {
+  const sid = rid(); const b = builders(sid);
+  const nfdCwd = path.join(home, 'cafe' + String.fromCharCode(0x301));
+  const nfcCwd = path.join(home, 'caf' + String.fromCharCode(0xe9));
+  assert.equal(nfdCwd.normalize('NFC'), nfcCwd);
+  assert.notEqual(projectFileFor(nfdCwd, sid), projectFileFor(nfcCwd, sid), '两种写法换算出的目录名不同');
+  const recs = [{ ...b.user(rid(), null, '问'), cwd: nfdCwd }];
+  const asIs = async (p) => p;
+  for (const [platform, inNfcDir, inNfdDir] of [['darwin', nfdCwd, undefined], ['linux', undefined, nfdCwd], ['win32', undefined, nfdCwd]]) {
+    assert.equal(await reader.sdkReadDirFor(recs, projectFileFor(nfcCwd, sid), platform, asIs), inNfcDir, `会话文件在 NFC 写法的目录(${platform})`);
+    assert.equal(await reader.sdkReadDirFor(recs, projectFileFor(nfdCwd, sid), platform, asIs), inNfdDir, `会话文件在非 NFC 写法的目录(${platform})`);
+  }
 });
 await check('readCurrentBranch 带会话文件路径:对得上按 dir 读、对不上直接不给 dir 读,都读出这个会话的当前分支;不给文件路径时与改动前相同', async () => {
   const { sid, recs } = branched();
@@ -173,7 +217,7 @@ await check('readCurrentBranch 带会话文件路径:对得上按 dir 读、对�
   assert.ok(Array.isArray(base) && base.length > 0, '不给文件路径应读出当前分支');
   assert.deepEqual(uuids(await reader.readCurrentBranch(sid, recs, file)), uuids(base));
   const moved = recs.map((r) => ({ ...r, cwd: path.join(home, 'elsewhere') }));
-  assert.equal(reader.sdkReadDirFor(moved, file), undefined);
+  assert.equal(await reader.sdkReadDirFor(moved, file), undefined);
   assert.deepEqual(uuids(await reader.readCurrentBranch(sid, moved, file)), uuids(base), '不给 dir 时按会话编号找到同一份');
 });
 
