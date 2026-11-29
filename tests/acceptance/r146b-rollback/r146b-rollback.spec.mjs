@@ -3,7 +3,7 @@
 // 已有草稿、会话被裁空)、回到原会话要能看到发生了什么、磁盘侧(还原文件 + 裁剪)不能停在半截。
 // 基建照抄 r146-crosstalk(helpers 是那边的副本)。拦请求只拖延、不改响应。
 import { test, expect } from '@playwright/test';
-import { NAV, R146, countTranscriptLines, live, transcriptMentions } from './helpers/fixtures.mjs';
+import { NAV, R146, countTranscriptLines, live, readRewindPoint, transcriptMentions, userRowOf } from './helpers/fixtures.mjs';
 import {
   boot, clearSlowStart, clearSlowStartFor, composer, holdRequests, openSessionBySearch, releaseAllRuns,
   sendPrompt, sessionRow, switchTo, waitTurnRunning, releaseChunk2, releaseTurnEnd,
@@ -49,6 +49,18 @@ async function rollbackMenu(page, text, itemName) {
 
 const paneText = (page) => page.locator('[data-testid="pane"]').first().innerText();
 
+// r217(改法乙):回退不再删会话记录(接口 3.1.3 第 7 步),磁盘侧做完的标志是回退点文件(接口 3.0.6)。
+// 原先的断言「这一轮的提问行已被裁掉(0 条)」改为:提问行仍在、回退点文件指向这一轮之前。
+async function expectRewound(sid, text) {
+  await expect.poll(() => readRewindPoint(sid) !== null, { message: '回退点文件应已写下(磁盘侧做完)', timeout: 20_000 }).toBe(true);
+  const row = userRowOf(sid, text);
+  expect(row, '回退不再改写会话记录:被回退的那条提问行应仍在文件里').not.toBeNull();
+  const p = readRewindPoint(sid);
+  expect(p.kind, '回退点种类').toBe('turn');
+  expect(p.targetUuid, '回退点的目标应是被回退的那条提问').toBe(row.uuid);
+  expect(p.forkAtUuid, '回退点应是这一轮之前最后一条记录(夹具里上一轮的回复)').toBe(`${sid}-a1`);
+}
+
 // ============================================================ T0 ============================================================
 // 上面 T1 / T3 的"原文留回输入框"依赖输入框草稿本身跨会话切换不丢。探路实测(未做任何回退):
 // A 输入框写草稿 → 切到 B → 切回 A,草稿被删、输入框为空。这是"留回输入框"能否成立的前提,单列一条。
@@ -85,7 +97,7 @@ test('T1 编辑后重发、裁剪期间切走:回到 A 时输入框里是【改�
   await expect.poll(() => trim.held(), { message: '裁剪请求应已发出并被拦住', timeout: 20_000 }).toBeGreaterThan(0);
   await switchTo(page, Bx.mark);
   trim.release();
-  await expect.poll(() => countTranscriptLines(A.sid, 'user', pa1), { message: 'A 的会话记录应已裁剪(磁盘侧做完)', timeout: 20_000 }).toBe(0);
+  await expectRewound(A.sid, pa1);
   await page.waitForTimeout(5_000);   // 覆盖重发的 ≤4s 等待
   expect(transcriptMentions(Bx.sid, edited), '改后的文字被发进了 B').toBe(0);
 
@@ -106,9 +118,11 @@ test('T2 「回退消息和文件」在还原文件期间切走:还原与裁剪�
   const restore = await holdRequests(page, '**/api/checkpoints/*/restore', (u, m) => m === 'POST');
   await rollbackMenu(page, pa1, /回退消息和文件/);
   await expect.poll(() => restore.held(), { message: '还原文件的请求应已发出并被拦住(前置:这条消息有快照)', timeout: 20_000 }).toBeGreaterThan(0);
+  // r217(改法乙):顺序按接口 3.2——先预览、提交成功后才还原文件。还原请求被拦住的此刻,回退点必须已经写下。
+  expect(readRewindPoint(A.sid), '还原文件的请求发出时,回退提交应已成功(提交先于还原)').not.toBeNull();
   await switchTo(page, Bx.mark);
   restore.release();
-  await expect.poll(() => countTranscriptLines(A.sid, 'user', pa1), { message: '文件已还原、会话记录却没裁剪(半截状态)', timeout: 20_000 }).toBe(0);
+  await expectRewound(A.sid, pa1);   // 还原与回退都做完(不留半截)
   await page.waitForTimeout(5_000);
   expect(transcriptMentions(Bx.sid, pa1), 'A 的原文被发进了 B').toBe(0);
 
@@ -133,7 +147,7 @@ test('T3 A 的输入框已有未发的草稿:「仅回退消息」裁剪期间�
   await expect.poll(() => trim.held(), { message: '裁剪请求应已发出并被拦住', timeout: 20_000 }).toBeGreaterThan(0);
   await switchTo(page, Bx.mark);
   trim.release();
-  await expect.poll(() => countTranscriptLines(A.sid, 'user', pa1), { message: 'A 的会话记录应已裁剪', timeout: 20_000 }).toBe(0);
+  await expectRewound(A.sid, pa1);
   await page.waitForTimeout(5_000);
 
   await switchTo(page, A.mark);
@@ -158,11 +172,13 @@ test('T4 回退的是唯一一轮(裁剪把会话清空)、裁剪期间切走:�
   await expect.poll(() => trim.held(), { message: '裁剪请求应已发出并被拦住', timeout: 20_000 }).toBeGreaterThan(0);
   await switchTo(page, Bx.mark);
   trim.release();
-  await expect.poll(() => countTranscriptLines(A.sid, 'user', firstUser), { message: 'A 应已被裁空', timeout: 20_000 }).toBe(0);
-  await page.waitForTimeout(5_000);
+  // r217(改法乙):回退第一条消息(种类 first)不再把会话裁空:不起校验进程、不写回退点,会话记录原样(接口 3.1.3 第 5 步)。
+  await page.waitForTimeout(5_000);   // 等预览与提交走完
+  expect(countTranscriptLines(A.sid, 'user', firstUser), '回退第一条不改写会话记录:这条提问行应仍在').toBe(1);
+  expect(readRewindPoint(A.sid), '回退第一条(first)不写回退点').toBeNull();
   expect(transcriptMentions(Bx.sid, firstUser), 'A 的原文被发进了 B').toBe(0);
 
-  // A 已被裁空(侧栏不再列出它),回不去;回到首页,这条原文应作为"未发出的消息"在那里等着
+  // 页面转成新草稿(原会话仍在列表里);因为切走了,这条原文应作为"未发出的消息"在首页等着
   await page.getByTitle(/^关闭此窗格/).first().click();
   const banner = page.getByText(/条未发出的/).first();
   await expect(banner, '首页应列出未发出的消息').toBeVisible({ timeout: 15_000 });

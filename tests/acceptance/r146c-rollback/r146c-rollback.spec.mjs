@@ -4,7 +4,9 @@
 //   C4 裁剪失败时提示不说"已回退"  C6 裁空那一支告诉用户内容去了首页  C5 裁空会话后项目不从列表消失
 // 会把会话裁空的 C6 / C5 放最后:修前裁空会让同一实例里排在后面的用例打不开夹具项目(就是 C5 要锁的那个问题)。
 import { test, expect } from '@playwright/test';
-import { NAV, R146, countTranscriptLines, encodeProjectDir, fixtureCwd, live, transcriptMentions } from './helpers/fixtures.mjs';
+import {
+  NAV, R146, countTranscriptLines, encodeProjectDir, fixtureCwd, live, readRewindPoint, transcriptMentions, userRowOf,
+} from './helpers/fixtures.mjs';
 import {
   boot, clearSlowStart, clearSlowStartFor, composer, holdRequests, openSessionBySearch, releaseAllRuns,
   releaseChunk2, releaseTurnEnd, sendPrompt, sessionRow, switchTo, waitTurnRunning,
@@ -13,6 +15,23 @@ import {
 const CTL = process.env.R118_CTL;
 const LEFT_NOTICE = /原定的重发没有发出/;
 const paneText = (page) => page.locator('[data-testid="pane"]').first().innerText();
+
+// r217(改法乙):回退不再删会话记录(接口 3.1.3 第 7 步),磁盘侧做完的标志是回退点文件(接口 3.0.6)。
+// 原先的断言「这一轮的提问行已被裁掉(0 条)」改为:提问行仍在、回退点文件指向这一轮之前。
+async function expectRewound(sid, text) {
+  await expect.poll(() => readRewindPoint(sid) !== null, { message: '回退点文件应已写下(磁盘侧做完)', timeout: 20_000 }).toBe(true);
+  const row = userRowOf(sid, text);
+  expect(row, '回退不再改写会话记录:被回退的那条提问行应仍在文件里').not.toBeNull();
+  const p = readRewindPoint(sid);
+  expect(p.kind, '回退点种类').toBe('turn');
+  expect(p.targetUuid, '回退点的目标应是被回退的那条提问').toBe(row.uuid);
+  expect(p.forkAtUuid, '回退点应是这一轮之前最后一条记录(夹具里上一轮的回复)').toBe(`${sid}-a1`);
+}
+/** 回退第一条(种类 first):会话记录原样、不写回退点(接口 3.1.3 第 5 步)。 */
+function expectFirstUntouched(sid, text) {
+  expect(countTranscriptLines(sid, 'user', text), '回退第一条不改写会话记录:这条提问行应仍在').toBe(1);
+  expect(readRewindPoint(sid), '回退第一条(first)不写回退点').toBeNull();
+}
 
 const openFixture = async (page) => {
   await boot(page);
@@ -97,7 +116,7 @@ test.describe('常规', () => {
     h.release();
     await page.waitForTimeout(6_000);
     expect(transcriptMentions(Bx.sid, edited), '改后的文字被发进了 B').toBe(0);
-    expect(countTranscriptLines(A.sid, 'user', pa1), 'A 的会话记录应已裁剪').toBe(0);
+    await expectRewound(A.sid, pa1);
     await expectLeftInA(page, A, edited);
     expect(transcriptMentions(A.sid, edited), '切走后不应自动重发进 A').toBe(0);
   });
@@ -113,7 +132,7 @@ test.describe('常规', () => {
     await expect.poll(() => trim.held(), { message: '裁剪请求应已发出并被拦住', timeout: 20_000 }).toBeGreaterThan(0);
     await switchTo(page, Bx.mark);
     trim.release();
-    await expect.poll(() => countTranscriptLines(A.sid, 'user', pa1), { timeout: 20_000 }).toBe(0);
+    await expectRewound(A.sid, pa1);
     await page.waitForTimeout(4_000);
     await expectLeftInA(page, A, pa1);
     await switchTo(page, Cx.mark);
@@ -141,6 +160,7 @@ test.describe('常规', () => {
     await expect.poll(async () => /裁剪失败/.test(await paneText(page)), { message: '回到 A 应能看到"裁剪失败"', timeout: 10_000 }).toBe(true);
     expect(/会话记录已回退/.test(await paneText(page)), '裁剪失败了,提示却说"会话记录已回退"').toBe(false);
     expect(countTranscriptLines(A.sid, 'user', pa1), '裁剪失败,A 的会话记录应原样还在').toBe(1);
+    expect(readRewindPoint(A.sid), '回退失败:不应写回退点').toBeNull();
   });
 });
 
@@ -187,8 +207,8 @@ test.describe('裁空会话', () => {
     await expect.poll(() => trim.held(), { message: '裁剪请求应已发出并被拦住', timeout: 20_000 }).toBeGreaterThan(0);
     await switchTo(page, Bx.mark);
     trim.release();
-    await expect.poll(() => countTranscriptLines(A.sid, 'user', firstUser), { message: 'A 应已被裁空', timeout: 20_000 }).toBe(0);
     await expect.poll(async () => /未发出的消息/.test(await paneText(page)), { message: 'B 上应说明内容去了首页「未发出的消息」', timeout: 10_000 }).toBe(true);
+    expectFirstUntouched(A.sid, firstUser);   // r217(改法乙):原来断言「A 被裁空(0 条)」
   });
 
   test('C5 回退唯一一轮把会话裁空、裁剪期间切走(不重发)后,项目不能从项目列表消失,新开页面仍能打开同项目的会话', async ({ page, browser }) => {
@@ -203,8 +223,8 @@ test.describe('裁空会话', () => {
     await expect.poll(() => trim.held(), { message: '裁剪请求应已发出并被拦住', timeout: 20_000 }).toBeGreaterThan(0);
     await switchTo(page, Bx.mark);
     trim.release();
-    await expect.poll(() => countTranscriptLines(A.sid, 'user', firstUser), { message: 'A 应已被裁空', timeout: 20_000 }).toBe(0);
-    await page.waitForTimeout(3_000);
+    await page.waitForTimeout(3_000);   // r217(改法乙):原来先等「A 被裁空(0 条)」;回退第一条不再改写会话记录
+    expectFirstUntouched(A.sid, firstUser);
     const hash = encodeProjectDir(fixtureCwd());
     const projects = await (await page.request.get('/api/projects')).json();
     expect(Array.isArray(projects) && projects.some((p) => p.hash === hash), `项目列表里没有夹具项目了(返回 ${JSON.stringify(projects).slice(0, 200)})`).toBe(true);
