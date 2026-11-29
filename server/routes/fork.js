@@ -5,6 +5,8 @@ import { createReadStream, createWriteStream, existsSync, realpathSync } from 'f
 import { realpath } from 'fs/promises';
 import { randomUUID } from 'crypto';
 import readline from 'readline';
+import { liveRewindPointOf } from '../services/session-reader.js';
+import { REWIND_PENDING_CODE, REWIND_PENDING_ERROR } from '../services/rewind-points.js';
 
 const router = Router();
 
@@ -53,6 +55,11 @@ router.post('/fork', async (req, res) => {
   const src = join(realDir, `${sessionId}.jsonl`);
   if (!existsSync(src)) {
     return res.status(404).json({ error: 'session file not found' });
+  }
+  // r217(接口 3.6):会话有有效的待生效回退点时不分叉 —— 分叉复制整份记录,复制出的会话不带回退点,会把已回退的内容带过去。
+  // 在参数校验之后、复制之前查;没有回退点文件时不读记录、不调开发包,行为与改动前相同。
+  if (await liveRewindPointOf(String(sessionId), src)) {
+    return res.status(409).json({ ok: false, code: REWIND_PENDING_CODE, error: REWIND_PENDING_ERROR });
   }
 
   const newId = randomUUID();

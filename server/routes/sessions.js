@@ -10,6 +10,7 @@ import { accessDeniedHint, canOpenAccessSettings, isAccessDenied } from '../util
 import { removeSessionFromPrefs } from './prefs.js';
 import { dropSessionCheckpoints } from '../utils/checkpoint-paths.js';
 import { dropXsMessagesForSession, forgetXsSession } from '../services/xsession.js';
+import { deleteRewindPoint } from '../services/rewind-points.js';
 
 // Guard against path traversal: projectHash / sessionId arrive from request
 // bodies and queries, then get concatenated into fs paths. A crafted value
@@ -718,6 +719,11 @@ router.delete('/sessions/:sessionId', async (req, res) => {
         return res.status(404).json({ error: 'session not found' });
       }
       return res.status(500).json({ error: e.message });
+    }
+    // r217(接口 3.6、3.0.6):会话删了,它的待生效回退点一并删(回退点只在提交、发送、删会话三处删)。
+    // 删不掉只记日志(只记错误代码,不记路径),不改变删除会话的结果;留下的回退点对不上任何会话记录,读取时按无效忽略。
+    try { await deleteRewindPoint(req.params.sessionId); } catch (e) {
+      console.warn(`[rewind-point] 删除会话时未能删回退点:${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
     }
     // Best-effort: remove the .archived marker and the registry sidecar if present.
     try { await unlink(file + '.archived'); } catch {}

@@ -10,6 +10,10 @@ import { randomBytes } from 'node:crypto';
 import { isSessionIdShape } from './session-reader.js';
 import { isRefId } from '../utils/message-anchor.js';
 
+// 接口 3.6:会话有有效回退点时,改写或复制整份记录的操作(去思考块、分段压缩、修复、分叉)统一回 409 的代码与文案。
+export const REWIND_PENDING_CODE = 'SESSION_REWIND_PENDING';
+export const REWIND_PENDING_ERROR = '这个会话有一次回退要等下一条消息发出后才生效,请先发送消息再做这项操作';
+
 // 每次调用时取家目录(不在模块加载时定死),与 os.homedir() 的当前值一致。
 const pointsDir = () => join(homedir(), '.claude-gui', 'rewind-points');
 const isSessionId = (v) => typeof v === 'string' && isSessionIdShape(v);

@@ -27,7 +27,9 @@ import {
 import {
   planNativeRewind, classifyRewindFailure, sdkDirOf, isBeforeLastSegment, leafUuidOf, sdkReadFailureOf, branchHasPrompt, isRewindPointLive,
 } from '../utils/session-branch.js';
-import { rewindPointPath, readRewindPoint, isRewindPointWellFormed, writeRewindPoint, deleteRewindPoint } from '../services/rewind-points.js';
+import {
+  rewindPointPath, readRewindPoint, isRewindPointWellFormed, writeRewindPoint, deleteRewindPoint, REWIND_PENDING_CODE, REWIND_PENDING_ERROR,
+} from '../services/rewind-points.js';
 import { runRewindProbe } from '../services/rewind-probe.js';
 import { handoffStateOf, handoffVerdictOf, withdrawUuids, pendingHandoffs } from '../services/handoff-ledger.js';
 import {
@@ -155,8 +157,6 @@ export function closeWriteAbsorbable({ prevRaw, freshRaw, idleSlotsClosed } = {}
 const SEEN_UUIDS_MAX = 500;
 const SEEN_UUIDS_FORMAT_ERROR = 'seenUuids 必须是 1 到 500 个编号的数组,每个是 1 到 128 位字母、数字、_ 或 -';
 const PROBE_FORMAT_ERROR = 'probe 必须是布尔值';
-const SESSION_REWIND_PENDING = 'SESSION_REWIND_PENDING';
-const REWIND_PENDING_ERROR = '这个会话有一次回退要等下一条消息发出后才生效,请先发送消息再做这项操作';
 // 中止后命令行约 0.2 秒内还可能追加无编号记录(RESEARCH 9.3);经过中止的进程,收尾满 10 秒才认「这条没写下」。
 const ABORTED_SLOT_SETTLE_MS = 10_000;
 const NUMBERED_TYPES = new Set(['user', 'assistant', 'system', 'attachment', 'progress']);
@@ -993,7 +993,7 @@ async function handleHistoryOp(req, res, opName, dryRunFlag) {
   if (!parsed.ok) return failOp(400, SESSION_INVALID_INPUT, parsed.error);
   // r217 接口 3.6:改写或复制整份记录的操作,在参数校验之后、读计划之前查待生效回退点(预览与提交都查)
   if (def.rewritesWholeRecord && await liveRewindPointOf(sid, sessionFile(projectHash, sid))) {
-    return failOp(409, SESSION_REWIND_PENDING, REWIND_PENDING_ERROR);
+    return failOp(409, REWIND_PENDING_CODE, REWIND_PENDING_ERROR);
   }
   const principal = principalOf(req);
 
