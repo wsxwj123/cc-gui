@@ -97,7 +97,9 @@ test.describe('R25 历史变换与官方兼容（HTTP）', () => {
     rt.expectJsonError(badTime, { status: 400, code: 'SESSION_INVALID_INPUT' });
   });
 
-  test('R25-05 未知会话或未知锚点 → 404 SESSION_NOT_FOUND', async ({ request }) => {
+  // r217 改:会话存在而编号找不到 = 「本来就不在」(接口 3.0.4 absent),预览 200、changed:false、report.absent:true;
+  //   会话不存在(文件没有、账本与撤回登记里也没有)仍是 404 SESSION_NOT_FOUND。旧期望「未知锚点 → 404」不再成立。
+  test('R25-05 未知会话 → 404 SESSION_NOT_FOUND;会话存在但编号找不到 → 200 absent(changed:false)', async ({ request }) => {
     const baseURL = rt.getRuntime().baseURL;
     const fixture = await throwawaySession(request, baseURL);
 
@@ -106,10 +108,21 @@ test.describe('R25 历史变换与官方兼容（HTTP）', () => {
     });
     rt.expectJsonError(unknownSession, { status: 404, code: 'SESSION_NOT_FOUND' });
 
+    const before = await rt.sessionSnapshot(request, baseURL, fixture.sessionId, fixture.projectHash);
     const unknownAnchor = await rt.postHistoryOp(request, baseURL, fixture.sessionId, 'trim', {
       projectHash: fixture.projectHash, uuid: '11111111-1111-1111-1111-111111111111', dryRun: true,
     });
-    rt.expectJsonError(unknownAnchor, { status: 404, code: 'SESSION_NOT_FOUND' });
+    expect(unknownAnchor.status, `会话存在而编号找不到应 200(${JSON.stringify(unknownAnchor.body).slice(0, 200)})`).toBe(200);
+    expect(unknownAnchor.body.ok, 'ok:true').toBe(true);
+    expect(unknownAnchor.body.changed, '没有东西可回退:changed 恰为 false').toBe(false);
+    expect(unknownAnchor.body.report?.absent, 'report.absent 恰为 true').toBe(true);
+    expect(unknownAnchor.body.report?.target, 'report.target 为 absent').toBe('absent');
+    expect(unknownAnchor.body.report?.targetUuid, 'targetUuid 为请求的编号原样').toBe('11111111-1111-1111-1111-111111111111');
+    expect(unknownAnchor.body.report?.forkAtUuid, 'absent 没有回退点').toBeNull();
+    expect(unknownAnchor.body.report?.droppedEntries, 'absent 不丢任何条').toBe(0);
+    expect(unknownAnchor.body.report?.probed, 'absent 不起校验进程').toBe(false);
+    const after = await rt.sessionSnapshot(request, baseURL, fixture.sessionId, fixture.projectHash);
+    rt.expectNoSessionWrite(before, after, 'R25-05 absent 预览');
   });
 
   test('R25-06 trim 合法预览 → 200 预览信封字段齐全', async ({ request }) => {
@@ -278,7 +291,8 @@ test.describe('R25 历史变换与官方兼容（HTTP）', () => {
     expect(rt.messagesContain(after.body, fixture.markers[1]), 'R25-12 被拒绝的提交不得执行截断').toBe(true);
   });
 
-  test('R25-13 运行中的会话拒绝历史操作 → 409 SESSION_RUNNING', async ({ request }) => {
+  // r217 改:预览不查回合在跑(接口 3.1.2),应答 200 且 sessionRunning:true;409 SESSION_RUNNING 移到提交(3.1.3 第 5、6a 步)。
+  test('R25-13 运行中的会话:预览 200 且 sessionRunning:true;提交 409 SESSION_RUNNING', async ({ request }) => {
     const baseURL = rt.getRuntime().baseURL;
     const section = rt.fixtureSection('runningSession');
     const sessionId = rt.requireField(section, 'sessionId');
@@ -286,13 +300,21 @@ test.describe('R25 历史变换与官方兼容（HTTP）', () => {
     const before = await rt.sessionSnapshot(request, baseURL, sessionId, projectHash);
     const anchor = rt.firstUserAnchor(before);
 
-    const result = await rt.postHistoryOp(request, baseURL, sessionId, 'trim', {
+    const preview = await rt.postHistoryOp(request, baseURL, sessionId, 'trim', {
       projectHash, uuid: anchor, dryRun: true,
     });
+    expect(preview.status, `运行中的会话预览应 200,不再 409(${JSON.stringify(preview.body).slice(0, 200)})`).toBe(200);
+    expect(preview.body.ok, '预览 ok:true').toBe(true);
+    expect(preview.body.sessionRunning, '预览应答标明本会话有回合在跑').toBe(true);
 
-    rt.expectJsonError(result, { status: 409, code: 'SESSION_RUNNING' });
+    const submit = await rt.postHistoryOp(request, baseURL, sessionId, 'trim', {
+      projectHash, uuid: anchor, dryRun: false,
+      baseVersion: preview.body.baseVersion, previewToken: preview.body.previewToken,
+    });
+    rt.expectJsonError(submit, { status: 409, code: 'SESSION_RUNNING' });
+    expect(submit.body.error, '提交的 409 文案不变').toBe('该会话有回合正在运行,请先停止再做历史操作');
     const after = await rt.sessionSnapshot(request, baseURL, sessionId, projectHash);
-    rt.expectNoSessionWrite(before, after, 'R25-13 运行中拒绝');
+    rt.expectNoSessionWrite(before, after, 'R25-13 运行中提交被拒');
   });
 
   test('R25-14 strip-thinking 预览 → 200 预览信封且零会话改写', async ({ request }) => {
