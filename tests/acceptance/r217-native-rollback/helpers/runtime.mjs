@@ -85,16 +85,30 @@ export const userCards = (page) => messageList(page).locator('[data-cgui="messag
 const projectRow = (page, ctx) => page.locator('[data-cgui="project-row"]').filter({ hasText: ctx.workspaceName });
 const sessionRows = (page) => page.locator('[data-cgui="session-row"]');
 
-/** 展开本用例工作区在侧栏里的分组并点开会话,等历史回复显示出来。 */
-export async function openSession(page, ctx) {
+/**
+ * 展开本用例工作区在侧栏里的分组并点开会话,等历史回复显示出来。
+ * 默认点分组里的第一行;给了 rowTitle(会话行的 title 属性,形如「模型 · N 条消息 · 1 天前」)时,按它挑那一行,
+ * 用于「回退后工作区里多出新会话、第一行不再是原会话」的场景。返回被点开的那一行的 title 属性。
+ */
+export async function openSession(page, ctx, { rowTitle } = {}) {
   const pr = projectRow(page, ctx).first();
   await expect(pr, `侧栏里应有本用例的工作区 ${ctx.workspaceName}`).toBeVisible({ timeout: 30_000 });
   if ((await pr.getAttribute('aria-expanded')) !== 'true') await pr.click();
   await expect(sessionRows(page).first(), '展开工作区后应出现会话行').toBeVisible({ timeout: 15_000 });
-  await sessionRows(page).first().click({ timeout: 5_000 });
+  let row = sessionRows(page).first();
+  if (rowTitle !== undefined) {
+    // 会话行的 title 属性含消息条数,原会话与新会话的不同;按它筛出原会话那一行。
+    await expect.poll(async () => (await sessionRows(page).evaluateAll((els, t) => els.filter((e) => e.getAttribute('title') === t).length, rowTitle)),
+      { message: `侧栏里应有 title 为「${rowTitle}」的原会话行`, timeout: 15_000 }).toBe(1);
+    const idx = await sessionRows(page).evaluateAll((els, t) => els.findIndex((e) => e.getAttribute('title') === t), rowTitle);
+    row = sessionRows(page).nth(idx);
+  }
+  const title = await row.getAttribute('title');
+  await row.click({ timeout: 5_000 });
   await expect(messageList(page), '历史回复应显示').toContainText('R217 历史回复', { timeout: 20_000 });
+  return title;
 }
-export async function openCtxSession(page, ctx) { await openApp(page); await openSession(page, ctx); }
+export async function openCtxSession(page, ctx, opt) { await openApp(page); return await openSession(page, ctx, opt); }
 
 export function composerBox(page) {
   return page.getByPlaceholder(/输入消息|开始一个新会话|发消息|问点什么/).or(page.locator('textarea'));

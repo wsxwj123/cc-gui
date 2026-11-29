@@ -357,7 +357,7 @@ caseTest('P13 终端里回退过、带废弃分支的会话:打开后只显示�
 // P14:回退第一条消息。
 caseTest('P14 回退第一条消息:转成新草稿,原会话仍在会话列表里、重新打开内容不变,会话记录字节不变,没有回退点文件,命令行没被启动过', async (page, ctx) => {
   const first = `${ctx.marker} 历史第 1 条`;
-  await ui.openCtxSession(page, ctx);
+  const originalRowTitle = await ui.openCtxSession(page, ctx);
   const original = readFile(ctx);
   await ui.pickRollbackItem(page, first, ui.ROLLBACK_MESSAGE, { what: 'P14' });
   await page.waitForTimeout(5_000);
@@ -365,7 +365,8 @@ caseTest('P14 回退第一条消息:转成新草稿,原会话仍在会话列表�
   expect(readFile(ctx), '会话记录字节一个都不变(含不追加无编号行:没起校验进程)').toBe(original);
   expect(fs.existsSync(rewindFile(ctx.sid)), '回退第一条不写回退点').toBe(false);
   expect(launchLog(ctx.workspaceName).filter((l) => argValue(l.argv, '--resume-session-at') !== undefined), '没有带续接截断参数的启动').toEqual([]);
-  await ui.openCtxSession(page, ctx);
+  // 回退第一条后「仅回退消息」会自动重发,工作区里多出一个更新的会话并排到第一行:按原会话行的 title 挑,不点第一行。
+  await ui.openCtxSession(page, ctx, { rowTitle: originalRowTitle });
   expect(await cardCount(page, first), '原会话仍在列表里,重新打开后第一条仍显示').toBe(1);
   await expect(ui.messageList(page)).toContainText('R217 历史回复', { timeout: 20_000 });
 });
