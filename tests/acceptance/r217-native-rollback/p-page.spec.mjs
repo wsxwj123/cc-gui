@@ -1,12 +1,12 @@
 // r217-native-rollback 页面验收 P1–P14:回退改走命令行原生的「从那条消息处另起分支」。
 // 只依据 BRIEF 与 INTERFACE:通过页面(文案 / role / title / data-* 锚点)、页面发出的请求、会话记录文件、回退点文件、工作区文件、假命令行的三份日志观测。
-// 「仅回退消息 / 回退消息和文件」点下去之后页面是否会自动把这条消息再发一次,接口 3.2 第 ⑤ 步写的是「按模式重发或回填」、没有逐模式说明:
-// 用例用 settle() 认两种结果(重发了 / 没重发),没重发就手动发一条新消息,之后的断言(续接参数、parentUuid、回退点被删、重载后的显示)对两种结果同样成立。
+// 接口 3.2「各入口成功之后做什么」:「仅回退消息」「回退消息和文件」成功后自动重发原消息(这次发送以回退点续接,这一轮结束后回退点被删);
+// 「编辑后重发」点菜单只回填;回到检查点成功后不重发,回退点留到下一次发送。用例按此严格断言(waitResend 等不到重发即失败)。
 import fs from 'node:fs';
 import { test, expect } from '@playwright/test';
 import { seedSession, writeScenario, requestAbort, readFile, recordsOf, userRowOf, stdinLog, launchLog, controlLog, argValue, uniqueTag, rid, ISO, readRewindPoint, rewindFile, rewindDir, appendRecords } from './helpers/fixtures.mjs';
 import * as ui from './helpers/runtime.mjs';
-import { trackChat, cardCount, previewAndCommit, REASONS, REJECT_TEXT, cpFailNotice, cpFileOnlyNotice, COMPACT_CONFIRM, REWIND_CLEARED, sleepMs } from './helpers/common.mjs';
+import { trackChat, cardCount, previewAndCommit, messagesOf, REASONS, REJECT_TEXT, cpFailNotice, cpFileOnlyNotice, COMPACT_CONFIRM, REWIND_CLEARED, sleepMs } from './helpers/common.mjs';
 
 const FAST = { chunkCount: 3, chunkIntervalMs: 100 };
 const SLOW = { chunkCount: 80, chunkIntervalMs: 500 };
@@ -31,15 +31,11 @@ async function rounds(page, ctx, texts) {
 }
 const lastAssistant = (ctx) => recordsOf(readFile(ctx)).filter((r) => r && r.type === 'assistant').pop();
 const userRows = (ctx, text) => recordsOf(readFile(ctx)).filter((r) => r && r.type === 'user' && r.message && r.message.content === text);
-/** 点回退后等:页面要么把这条再发一次(假命令行收到同文字、编号不同于 oldUuid 的消息),要么 10 秒内没有动静。返回是否重发了。 */
-async function settle(page, ctx, text, oldUuid, ms = 10_000) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (stdinLog(ctx.workspaceName).some((e) => e.text === text && e.uuid && e.uuid !== oldUuid)) { await page.waitForTimeout(1_500); return true; }
-    if ((await ui.bodyText(page)).includes(ui.TRIM_FAILED)) return false;
-    await page.waitForTimeout(250);
-  }
-  return false;
+/** 点回退后等页面自动重发这条:假命令行收到同文字、编号不同于 oldUuid 的消息(接口 3.2)。等不到(或页面先出现了失败提示)即用例失败,返回新消息的编号。 */
+async function waitResend(page, ctx, text, oldUuid, ms = 30_000) {
+  const find = () => stdinLog(ctx.workspaceName).find((e) => e.text === text && e.uuid && e.uuid !== oldUuid);
+  await expect.poll(async () => (find() ? 'resent' : ((await ui.bodyText(page)).includes(ui.TRIM_FAILED) ? 'failed-notice' : 'waiting')), { message: `「${text}」应被自动重发(命令行收到同文字、新编号的消息);页面不应出现「${ui.TRIM_FAILED}」`, timeout: ms }).toBe('resent');
+  return find().uuid;
 }
 /** 等 text 的一条编号不同于 oldUuid 的提问行写下、且它之后出现 last-prompt(这一轮跑完)。 */
 async function waitNewRound(ctx, text, oldUuid) {
@@ -52,26 +48,28 @@ async function waitNewRound(ctx, text, oldUuid) {
 const chainOf = (ctx, uuid) => { const byId = new Map(recordsOf(readFile(ctx)).filter((r) => r && r.uuid).map((r) => [r.uuid, r])); const out = []; for (let c = byId.get(uuid); c; c = byId.get(c.parentUuid)) out.push(c.uuid); return out; };
 const restartedWith = (ctx, fork, drops) => launchLog(ctx.workspaceName).some((l) => argValue(l.argv, '--resume-session-at') === fork && argValue(l.argv, '--resume-drops-turn') === drops);
 
-/** 共用收尾:回退后(重发或手动发一条)那一轮的断言 + 重载后的显示。返回新文字。 */
+/** 共用收尾(接口 3.2):页面自动重发原消息;重发这一轮以回退点续接,提问行挂在回退点下,这一轮结束后回退点文件被删;界面是重发后的这一轮;重新载入后同样。 */
 async function finishAndVerify(page, ctx, { text, oldRow, original, others }) {
-  const resent = await settle(page, ctx, text, oldRow.uuid);
-  const next = resent ? text : `${ctx.marker} 回退后的新消息`;
-  if (!resent) await ui.sendMessage(page, next);
-  await waitNewRound(ctx, next, oldRow.uuid);
+  const newUuid = await waitResend(page, ctx, text, oldRow.uuid);
+  await waitNewRound(ctx, text, oldRow.uuid);
   expect(await ui.bodyText(page), '页面不应出现「会话记录裁剪失败」').not.toContain(ui.TRIM_FAILED);
   expect(readFile(ctx).startsWith(original), '回退不改写会话记录:点回退前的字节必须原样保留在文件开头').toBe(true);
-  const newRow = userRows(ctx, next).find((r) => r.uuid !== oldRow.uuid);
-  expect(newRow.parentUuid, '新提问行接在回退点之后').toBe(oldRow.parentUuid);
-  expect(restartedWith(ctx, oldRow.parentUuid, oldRow.uuid), '续接参数应含 --resume-session-at=<回退点> 与 --resume-drops-turn=<被回退那一轮的提问编号>').toBe(true);
-  await expect.poll(() => fs.existsSync(rewindFile(ctx.sid)), { message: '这一轮结束后回退点文件应被删', timeout: 25_000 }).toBe(false);
+  const newRow = userRows(ctx, text).find((r) => r.uuid === newUuid);
+  expect(newRow, '重发的那条(新编号)应写进会话记录').toBeTruthy();
+  expect(newRow.parentUuid, '重发的提问行挂在回退点之下').toBe(oldRow.parentUuid);
+  expect(restartedWith(ctx, oldRow.parentUuid, oldRow.uuid), '重发应以续接参数冷启动:--resume-session-at=<回退点> 与 --resume-drops-turn=<被回退那一轮的提问编号>').toBe(true);
+  expect(stdinLog(ctx.workspaceName).filter((e) => e.text === text && e.uuid === newUuid).length, '重发的消息只交给命令行一次').toBe(1);
+  await expect.poll(() => fs.existsSync(rewindFile(ctx.sid)), { message: '重发这一轮结束后回退点文件应被删', timeout: 25_000 }).toBe(false);
+  await expect.poll(() => cardCount(page, text), { message: `重发后界面上「${text}」只显示一次(被回退的旧那条不再显示)`, timeout: 20_000 }).toBe(1);
   await ui.openCtxSession(page, ctx);
   for (const m of others) expect(await cardCount(page, m), `重新载入后之前的「${m}」应仍在`).toBe(1);
-  expect(await cardCount(page, next), `重新载入后「${next}」只显示一次(被回退的旧那条在废弃分支上,不再显示)`).toBe(1);
-  return { resent, next, newRow };
+  expect(await cardCount(page, text), `重新载入后「${text}」只显示一次(被回退的旧那条在废弃分支上,不再显示)`).toBe(1);
+  expect(await ui.roundsDone(page), '重新载入后模型回复的轮数 = 之前的几轮 + 重发的这一轮').toBe(others.length + 1);
+  return { newUuid, newRow };
 }
 
 // P1:回合结束后「仅回退消息」。
-caseTest('P1 回合结束后仅回退第三条:点回退前的会话记录字节原样保留,再发送时按回退点续接(参数、parentUuid 正确),这一轮结束后回退点文件被删,重新载入只显示第一、二条与新消息', async (page, ctx) => {
+caseTest('P1 回合结束后仅回退第三条:页面自动重发第三条(以回退点续接、提问行挂在回退点下),点回退前的会话记录字节原样保留,这一轮结束后回退点文件被删,界面与重新载入后都只有第一、二条与重发的第三条', async (page, ctx) => {
   const [m1, m2, m3] = msgs(ctx);
   await rounds(page, ctx, [m1, m2, m3]);
   const original = readFile(ctx);
@@ -80,29 +78,33 @@ caseTest('P1 回合结束后仅回退第三条:点回退前的会话记录字节
   await finishAndVerify(page, ctx, { text: m3, oldRow: row3, original, others: [m1, m2] });
 });
 
-// P2:回退后、发送前重新载入页面(回退由接口提交,免去「仅回退消息」是否自动重发的歧义)。
-caseTest('P2 回退第三条后、发送前重新载入页面:仍不显示第三条及之后;回退点文件字段(种类、回退点、提问编号、末端编号)与权限正确;会话记录一个字节没动', async (page, ctx) => {
+// P2:回退后、发送前重新载入页面(用「回到检查点」造出待生效回退点:接口 3.2 写明它成功后不重发,回退点留到下一次发送)。
+caseTest('P2 回到第三条的检查点后、发送前重新载入页面:仍不显示第三条;回退点文件字段(种类、回退点、提问编号、末端编号)与权限正确;没有重发;会话记录一个字节没动', async (page, ctx) => {
   const [m1, m2, m3] = msgs(ctx);
   await rounds(page, ctx, [m1, m2, m3]);
   const original = readFile(ctx);
   const row3 = userRowOf(ctx, m3);
   const leaf = lastAssistant(ctx).uuid;
-  const { sub } = await previewAndCommit(ctx, { uuid: row3.uuid }, { seenUuids: [row3.uuid] });
-  expect(sub && sub.status, `提交(${sub && sub.text.slice(0, 300)})`).toBe(200);
+  const sent = stdinLog(ctx.workspaceName).length;
+  const sha = await ui.restoreCheckpoint(page, m3);
+  await expect(page.getByText(ui.successNotice(sha)).first(), `应弹出「${ui.successNotice(sha)}」`).toBeVisible({ timeout: 30_000 });
   const pt = readRewindPoint(ctx.sid);
   expect(pt, '回退点文件').toMatchObject({ v: 1, sessionId: ctx.sid, projectHash: ctx.hash, targetUuid: row3.uuid, kind: 'turn', forkAtUuid: row3.parentUuid, dropsTurnUuid: row3.uuid, leafUuid: leaf });
   expect((fs.statSync(rewindFile(ctx.sid)).mode & 0o777).toString(8), '回退点文件权限').toBe('600');
   expect((fs.statSync(rewindDir()).mode & 0o777).toString(8), '回退点目录权限').toBe('700');
   expect(readFile(ctx).startsWith(original), '原有字节不变').toBe(true);
+  await page.waitForTimeout(2_000);
+  expect(stdinLog(ctx.workspaceName).length, '回到检查点成功后不重发,命令行没有收到新消息').toBe(sent);
+  expect(readRewindPoint(ctx.sid), '回退点留到下一次发送(此时仍在)').not.toBeNull();
   await ui.openCtxSession(page, ctx);
   expect(await cardCount(page, m1), '第一条应在').toBe(1);
   expect(await cardCount(page, m2), '第二条应在').toBe(1);
   expect(await cardCount(page, m3), '第三条重新载入后不应显示').toBe(0);
   expect(await ui.roundsDone(page), '模型回复只剩两轮').toBe(2);
-});
+}, { scenario: APPEND });
 
 // P3:回合进行中回退。
-caseTest('P3 回合进行中仅回退本轮已写进记录的第二条:先停回合(命令行收到中断请求),之后结果同 P1:字节保留、按回退点续接', async (page, ctx) => {
+caseTest('P3 回合进行中仅回退本轮已写进记录的第二条:先停回合(命令行收到中断请求),之后结果同 P1:自动重发、字节保留、按回退点续接', async (page, ctx) => {
   const [m1, m2] = msgs(ctx);
   await rounds(page, ctx, [m1]);
   writeScenario(SLOW);
@@ -150,10 +152,15 @@ caseTest('P5 回退消息和文件(第三条):工作区文件回到第三轮之�
   writeScenario(FAST); // 之后重发的那一轮不再往 note.txt 追加,文件内容只反映「还原到了哪张快照」
   await ui.pickRollbackItem(page, m3, ui.ROLLBACK_BOTH, { what: 'P5' });
   await ui.confirmIfAsked(page);
-  await settle(page, ctx, m3, row3.uuid);
+  const newUuid = await waitResend(page, ctx, m3, row3.uuid);
+  await waitNewRound(ctx, m3, row3.uuid);
   expect(await ui.bodyText(page), '页面不应出现「会话记录裁剪失败」').not.toContain(ui.TRIM_FAILED);
-  expect(fs.readFileSync(ctx.note, 'utf8'), 'note.txt 应回到第三轮之前').toBe(`v0\nR:${m1}\nR:${m2}\n`);
+  expect(fs.readFileSync(ctx.note, 'utf8'), 'note.txt 应回到第三轮之前(重发的这一轮不再追加)').toBe(`v0\nR:${m1}\nR:${m2}\n`);
   expect(readFile(ctx).startsWith(original), '会话记录原有字节不变').toBe(true);
+  expect(userRows(ctx, m3).find((r) => r.uuid === newUuid).parentUuid, '重发的提问行挂在回退点之下').toBe(row3.parentUuid);
+  expect(restartedWith(ctx, row3.parentUuid, row3.uuid), '重发以回退点续接').toBe(true);
+  await expect.poll(() => fs.existsSync(rewindFile(ctx.sid)), { message: '重发这一轮结束后回退点文件应被删', timeout: 25_000 }).toBe(false);
+  await expect.poll(() => cardCount(page, m3), { message: '界面上第三条只显示重发的这一条', timeout: 20_000 }).toBe(1);
 }, { scenario: APPEND });
 
 // P6:命令行拒绝。
@@ -176,7 +183,7 @@ caseTest('P6 命令行拒绝回退(回退消息和文件):页面出现裁剪失�
 }, { scenario: APPEND });
 
 // P7:回退一条还在命令行队列里的消息。
-caseTest('P7 回退一条还在命令行队列里的第二条(慢回合、无工具边界):命令行收到撤回(撤回请求或带 cancel_queued 的中断),第二条的提问行从未写进记录,之后模型看到的对话链里没有它', async (page, ctx) => {
+caseTest('P7 回退一条还在命令行队列里的第二条(慢回合、无工具边界):命令行收到撤回(撤回请求或带 cancel_queued 的中断),被撤回的这个编号从未写进记录,页面自动重发第二条(新编号),之后模型看到的对话链里没有被撤回的编号', async (page, ctx) => {
   const [m1, m2] = msgs(ctx);
   const posts = [];
   page.on('request', (r) => { if (r.method() === 'POST') { try { const b = JSON.parse(r.postData() || 'null'); if (b && JSON.stringify(b).includes(m2)) posts.push({ url: new URL(r.url()).pathname, body: b }); } catch { /* 非 JSON */ } } });
@@ -195,12 +202,14 @@ caseTest('P7 回退一条还在命令行队列里的第二条(慢回合、无工
   await page.waitForTimeout(700);
   writeScenario(FAST);
   await ui.pickRollbackItem(page, m2, ui.ROLLBACK_MESSAGE, { what: 'P7' });
-  const resent = await settle(page, ctx, m2, q);
+  const resentUuid = await waitResend(page, ctx, m2, q); // 接口 3.2:「仅回退消息」自动重发(撤回的是还在队列里的消息,没有回退点,重发不带续接参数)
   const ctl = controlLog(ctx.workspaceName);
   expect(ctl.some((c) => (c.subtype === 'cancel_async_message' && c.message_uuid === q) || (c.subtype === 'interrupt' && c.cancel_queued === true)), '命令行应收到对这条消息的撤回').toBe(true);
   expect(recordsOf(readFile(ctx)).some((r) => r && r.uuid === q), '会话记录里不应有这条消息的提问行(或并入附件)').toBe(false);
   expect(recordsOf(readFile(ctx)).some((r) => r && r.attachment && r.attachment.source_uuid === q), '也不应被并入成附件').toBe(false);
-  expect(await cardCount(page, m2), '界面上第二条:没重发时没有,重发了则只有新发的一条').toBe(resent ? 1 : 0);
+  await expect.poll(() => cardCount(page, m2), { message: '界面上第二条只有重发的一条', timeout: 20_000 }).toBe(1);
+  await expect.poll(() => !!userRowOf(ctx, m2), { message: '重发的第二条应写进会话记录', timeout: 40_000 }).toBe(true);
+  expect(userRowOf(ctx, m2).uuid, '写进记录的是重发的新编号,不是被撤回的旧编号').toBe(resentUuid);
   const m4 = `${ctx.marker} 之后的新消息`;
   await ui.sendMessage(page, m4);
   await expect.poll(() => !!userRowOf(ctx, m4), { message: '新消息应写进会话记录', timeout: 40_000 }).toBe(true);
@@ -238,6 +247,7 @@ caseTest('P9 回到第二条的检查点:工作区文件回到第二轮之前,�
   await expect.poll(() => fs.readFileSync(ctx.note, 'utf8'), { timeout: 10_000 }).toBe(`v0\nR:${m1}\nR:${m2}\nR:${m3}\n`);
   const original = readFile(ctx);
   const row2 = userRowOf(ctx, m2);
+  const sent = stdinLog(ctx.workspaceName).length;
   const sha = await ui.restoreCheckpoint(page, m2);
   await expect(page.getByText(ui.successNotice(sha)).first(), `应弹出「${ui.successNotice(sha)}」`).toBeVisible({ timeout: 30_000 });
   await expect.poll(() => fs.readFileSync(ctx.note, 'utf8'), { message: 'note.txt 应回到第二轮之前', timeout: 10_000 }).toBe(`v0\nR:${m1}\n`);
@@ -246,6 +256,9 @@ caseTest('P9 回到第二条的检查点:工作区文件回到第二轮之前,�
   expect(await cardCount(page, m3), '界面上不应还有第三条').toBe(0);
   expect(readRewindPoint(ctx.sid), '回退点文件').toMatchObject({ v: 1, targetUuid: row2.uuid, kind: 'turn', forkAtUuid: row2.parentUuid });
   expect(readFile(ctx).startsWith(original), '会话记录原有字节不变').toBe(true);
+  await page.waitForTimeout(2_000);
+  expect(stdinLog(ctx.workspaceName).length, '回到检查点成功后不重发:命令行没有收到新消息').toBe(sent);
+  expect(readRewindPoint(ctx.sid), '回退点留到下一次发送(此时仍在)').not.toBeNull();
 }, { scenario: APPEND });
 
 // P10:回到检查点时命令行拒绝。
@@ -314,8 +327,19 @@ caseTest('P12 回退成功后发送被命令行拒绝(不认续接参数):黄字
 });
 
 // P13:带废弃分支的会话。
-caseTest('P13 终端里回退过、带废弃分支的会话:打开后只显示当前分支,旧分支上的问与答都不显示', async (page, ctx) => {
+caseTest('P13 终端里回退过、带废弃分支的会话:打开后只显示当前分支,旧分支上的问与答都不显示(会话文件所在目录与记录里 cwd 换算的目录不一致时,读历史同样只给当前分支)', async (page, ctx) => {
   const oldQ = `${ctx.marker} 旧分支的提问`; const newQ = `${ctx.marker} 新分支的提问`;
+  // 接口 3.0.3 第 1 步:按 dir 读到 0 条时不给 dir 再读。同样的分支记录,cwd 字段改成不对应会话文件所在目录的路径,读历史仍应只给当前分支。
+  const odd = seedSession(uniqueTag(), (c) => { const [u2, a2, u2b, a2b] = [rid(), rid(), rid(), rid()];
+    const m = (r) => ({ ...r, cwd: '/r217-no-such-dir/elsewhere' });
+    return [c.mk.user(c.u0, null, `${c.marker} 历史第 1 条`, ISO(1)), c.mk.asst(c.a0, c.u0, 'R217 历史回复。', ISO(2)), c.mk.user(u2, c.a0, `${c.marker} 旧分支的提问`, ISO(3)), c.mk.asst(a2, u2, '旧分支的回答', ISO(4)),
+      c.mk.user(u2b, c.a0, `${c.marker} 新分支的提问`, ISO(5)), c.mk.asst(a2b, u2b, '新分支的回答', ISO(6))].map(m); });
+  const oddRes = await messagesOf(odd);
+  expect.soft(oddRes.status, `目录不一致的会话读历史(${oddRes.text.slice(0, 200)})`).toBe(200);
+  expect.soft(oddRes.text, '目录不一致:当前分支的提问应显示').toContain(`${odd.marker} 新分支的提问`);
+  expect.soft(oddRes.text, '目录不一致:分叉点之前的提问应显示').toContain(`${odd.marker} 历史第 1 条`);
+  expect.soft(oddRes.text, '目录不一致:旧分支的提问不应出现').not.toContain(`${odd.marker} 旧分支的提问`);
+  expect.soft(oddRes.text, '目录不一致:旧分支的回答不应出现').not.toContain('旧分支的回答');
   await ui.openCtxSession(page, ctx);
   await expect(ui.userCards(page).filter({ hasText: newQ }), '当前分支的提问应显示').toHaveCount(1, { timeout: 20_000 });
   expect(await cardCount(page, `${ctx.marker} 历史第 1 条`), '分叉点之前的提问应显示').toBe(1);

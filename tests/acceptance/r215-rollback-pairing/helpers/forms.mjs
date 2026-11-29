@@ -1,4 +1,5 @@
 // 续接用例的会话形态表:build(s) 造会话并返回 { anchor(回滚到的那条用户消息的 uuid), 判据… }。
+// r217:原「结果记录被截成几行」一项随截断做法删除(原生回退不改写记录,坏行在命令行读记录时本来就不属于链)。
 import { toolUse, text } from './sessions.mjs';
 
 const P = 'msg_r215_par';
@@ -12,7 +13,6 @@ export const FORMS = {
   中间没有结果: (s) => { s.user('SPKM1A 问题一'); const a1 = s.assistant(toolUse('toolu_M1')); s.user('SPKM1B 接着问', a1); s.assistant(text('SPKM1BR 回答')); const u3 = s.user('SPKM1C 问题三'); s.assistant(text('SPKM1CR')); return { anchor: u3, dropped: ['toolu_M1'], present: ['SPKM1A', 'SPKM1B', 'SPKM1BR'], absent: ['SPKM1C'], newMarker: 'SPKM1Z' }; },
   中间并行只有一条有结果: (s) => { s.user('SPKM2A 问题一'); const a1 = s.assistant(toolUse('toolu_M2a'), { msgId: 'msg_r215_m2' }); const a2 = s.assistant(toolUse('toolu_M2b'), { parent: a1, msgId: 'msg_r215_m2' }); const r = s.result('toolu_M2a', 'SPKM2OUT 第一条的结果', a2); s.user('SPKM2B 再问', r); s.assistant(text('SPKM2BR 回答')); const u3 = s.user('SPKM2C 问题三'); s.assistant(text('SPKM2CR')); return { anchor: u3, kept: ['toolu_M2a'], dropped: ['toolu_M2b'], present: ['SPKM2A', 'SPKM2OUT', 'SPKM2B', 'SPKM2BR'], absent: ['SPKM2C'], newMarker: 'SPKM2Z' }; },
   这次回滚拆开且在中间: (s) => { s.user('SPKM3A 问题一'); const a1 = s.assistant(toolUse('toolu_M3')); const b1 = s.user('SPKM3B 工具运行时插进来的第一条', a1); const b2 = s.user('SPKM3C 工具运行时插进来的第二条', b1); const r = s.result('toolu_M3', 'SPKM3OUT 结果', a1); s.assistant(text('SPKM3AR 回答'), { parent: r }); return { anchor: b2, dropped: ['toolu_M3'], present: ['SPKM3A', 'SPKM3B'], absent: ['SPKM3C', 'SPKM3OUT', 'SPKM3AR'], newMarker: 'SPKM3Z' }; },
-  结果记录被截成几行: (s) => { s.user('SPKB1A 问题一'); s.assistant(toolUse('toolu_B1')); const rb = s.brokenResult('toolu_B1', 'SPKB1'); s.assistant(text('SPKB1AR 坏行之后的回答'), { parent: rb }); s.user('SPKB1B 问题二'); s.assistant(text('SPKB1BR 回答')); const u3 = s.user('SPKB1C 问题三'); s.assistant(text('SPKB1CR')); return { anchor: u3, dropped: ['toolu_B1', 'SPKB1OUT'], present: ['SPKB1A', 'SPKB1AR', 'SPKB1B', 'SPKB1BR'], absent: ['SPKB1C'], newMarker: 'SPKB1Z' }; },
   废弃分支: (s) => { const u1 = s.user('SPKZ1A 问题一'); s.assistant([{ type: 'text', text: 'SPKZ1X 被放弃的回答' }, ...toolUse('toolu_Z1')]); const y = s.assistant(text('SPKZ1AR 重试后的回答'), { parent: u1 }); s.user('SPKZ1B 问题二', y); s.assistant(text('SPKZ1BR 回答')); const u3 = s.user('SPKZ1C 问题三'); s.assistant(text('SPKZ1CR')); return { anchor: u3, dropped: ['toolu_Z1'], absent: ['SPKZ1X', 'SPKZ1C'], present: ['SPKZ1A', 'SPKZ1AR', 'SPKZ1B', 'SPKZ1BR'], newMarker: 'SPKZ1Z' }; },
 };
 

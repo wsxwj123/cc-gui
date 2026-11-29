@@ -114,7 +114,7 @@ test('A4 预览(probe:true):report / affectedRange 字段确切;起一次带续�
   expect(recordsOf(readFile(ctx)).filter(isNumbered), '带编号的记录一条不变').toEqual(numberedBefore);
 }));
 
-test('A4b 预览被拒:probe:true 时按接口 3.1.4 回 409(拒绝带 detail、旧版本不带),会话文件不变;不带 probe 的预览照常 200、probed 为 false、不起进程', async () => {
+test('A4b 预览被拒:probe:true 时按接口 3.1.4 回 409(拒绝带 detail、旧版本不带),会话文件不变;不带 probe 的预览照常 200、probed 为 false、不起进程;first 与 absent 带 probe 也不起进程、probed 为 false', async () => {
   const { ctx, us } = seedTurns(2);
   try {
     const before = readFile(ctx);
@@ -127,6 +127,19 @@ test('A4b 预览被拒:probe:true 时按接口 3.1.4 回 409(拒绝带 detail、
     expect(plain.status, `不带 probe 的预览(${plain.text.slice(0, 300)})`).toBe(200);
     expect(plain.json.report.probed, '没起校验进程时 probed 应为 false').toBe(false);
     expect(launchLog(ctx.workspaceName).length, '不带 probe 的预览不应起进程').toBe(n);
+    // 接口 3.1.2:first、absent 不起校验进程,probed 为 false(此时场景仍是「带续接参数的启动一律拒绝」,真起了校验进程会拿到 409)
+    const n2 = launchLog(ctx.workspaceName).length;
+    const first = await trim(ctx, { uuid: us[0], dryRun: true, probe: true, seenUuids: [us[0], us[1]] });
+    expect(first.status, `回退第一条的预览(${first.text.slice(0, 300)})`).toBe(200);
+    expect(first.json, 'first 预览').toMatchObject({ ok: true, changed: true, requiresNewSession: true });
+    expect(first.json.report, 'first 的 report').toMatchObject({ op: 'trim', mode: 'native', target: 'first', forkAtUuid: null, dropsTurnUuid: null, validated: false, droppedEntries: 4, probed: false });
+    expect(first.json.affectedRange, 'first 的 affectedRange').toEqual({ kind: 'branch', forkAtUuid: null, droppedEntries: 4 });
+    const ghost = newMsgUuid();
+    const abs = await trim(ctx, { uuid: ghost, dryRun: true, probe: true });
+    expect(abs.status, `没有这条消息的预览(${abs.text.slice(0, 300)})`).toBe(200);
+    expect(abs.json, 'absent 预览').toMatchObject({ ok: true, changed: false, requiresNewSession: false });
+    expect(abs.json.report, 'absent 的 report').toEqual({ op: 'trim', anchor: { kind: 'uuid', uuid: ghost }, mode: 'native', target: 'absent', absent: true, targetUuid: ghost, forkAtUuid: null, dropsTurnUuid: null, validated: false, droppedEntries: 0, probed: false });
+    expect(launchLog(ctx.workspaceName).length, 'first 与 absent 带 probe 也不应起校验进程').toBe(n2);
     writeScenario({ ...FAST, unknownOptionExit: true });
     const old = await trim(ctx, { uuid: us[1], dryRun: true, probe: true, seenUuids: [us[1]] });
     expect(old.status, `旧版本的状态(${old.text.slice(0, 300)})`).toBe(409);
@@ -300,9 +313,10 @@ test('A10 有有效回退点:去思考块 / 分段压缩 / 修复 / 分叉都 40
     const { sub } = await previewAndCommit(ctx, { uuid: us[1] }, { seenUuids: [us[1]] });
     expect(sub && sub.status, `先建一个回退点(${sub && sub.text.slice(0, 300)})`).toBe(200);
     expect(readRewindPoint(ctx.sid), '夹具自检:回退点应已写').not.toBeNull();
-    const body = (c) => ({ projectHash: c.hash, dryRun: true, uuid: us[0], startUuid: us[0], endUuid: us[1], fromUuid: us[0], toUuid: us[1] });
-    const ops = [['strip-thinking', (c) => api('POST', `/api/sessions/${c.sid}/strip-thinking`, body(c))], ['compact-segment', (c) => api('POST', `/api/sessions/${c.sid}/compact-segment`, body(c))],
-      ['repair-official-compat', (c) => api('POST', `/api/sessions/${c.sid}/repair-official-compat`, body(c))], ['fork', (c) => api('POST', '/api/fork', { sessionId: c.sid, projectHash: c.hash })]];
+    // 请求参数按接口 3.6:公共 { projectHash, dryRun };compact-segment 另需 uuid 与 direction;POST /api/fork 的请求体为 { sessionId, projectHash, upToUuid }
+    const common = (c) => ({ projectHash: c.hash, dryRun: true });
+    const ops = [['strip-thinking', (c) => api('POST', `/api/sessions/${c.sid}/strip-thinking`, common(c))], ['compact-segment', (c) => api('POST', `/api/sessions/${c.sid}/compact-segment`, { ...common(c), uuid: us[0], direction: 'before' })],
+      ['repair-official-compat', (c) => api('POST', `/api/sessions/${c.sid}/repair-official-compat`, common(c))], ['fork', (c) => api('POST', '/api/fork', { sessionId: c.sid, projectHash: c.hash, upToUuid: us[1] })]];
     const bad = [];
     const before = readFile(ctx);
     for (const [name, call] of ops) {
@@ -310,8 +324,12 @@ test('A10 有有效回退点:去思考块 / 分段压缩 / 修复 / 分叉都 40
       if (r.status !== 409 || JSON.stringify(r.json) !== JSON.stringify({ ok: false, code: 'SESSION_REWIND_PENDING', error: E.PENDING })) bad.push(`${name}:应 409 SESSION_REWIND_PENDING「${E.PENDING}」,实际 ${r.status} ${r.text.slice(0, 200)}`);
     }
     if (readFile(ctx) !== before) bad.push('被拒的历史操作不应改会话文件');
-    const free = await ops[0][1](plainCtx);
-    if (free.json && free.json.code === 'SESSION_REWIND_PENDING') bad.push('没有回退点的会话做去思考块不应被拦');
+    for (const [name, call] of ops.filter(([n]) => n === 'strip-thinking' || n === 'repair-official-compat')) {
+      const free = await call(plainCtx);
+      if (free.json && free.json.code === 'SESSION_REWIND_PENDING') bad.push(`没有回退点的会话做 ${name} 不应被拦`);
+    }
+    const badDir = await api('POST', `/api/sessions/${ctx.sid}/compact-segment`, { ...common(ctx), uuid: us[0], direction: 'sideways' });
+    if (badDir.status !== 400) bad.push(`参数不合格照旧先回 400(有回退点也一样),compact-segment 的 direction 不合格应 400,实际 ${badDir.status} ${badDir.text.slice(0, 160)}`);
     const del = await api('DELETE', `/api/sessions/${ctx.sid}?projectHash=${encodeURIComponent(ctx.hash)}`);
     if (del.status !== 200) bad.push(`删会话应 200,实际 ${del.status} ${del.text.slice(0, 200)}`);
     if (fs.existsSync(rewindFile(ctx.sid))) bad.push('删会话成功后回退点文件应一并删除');

@@ -12,7 +12,7 @@ const build = (fn) => buildSession(seedSession, uniqueTag, fn);
 const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // ───────────────────────── A2 branchFilter ─────────────────────────
-test('A2 branchFilter:无分支原样输出;终端回退过的废弃分支(含其后代)被去掉且无编号记录全保留;压缩之前不去;有效回退点去掉后代;读开发包失败一条不去', async () => {
+test('A2 branchFilter:无分支原样输出;终端回退过的废弃分支(含其后代)被去掉且无编号记录全保留;压缩之前不去;有效回退点去掉后代;链断开(parentUuid 为空 / 悬空)的记录不去;读开发包失败(null 或两次都 0 条)一条不去', async () => {
   const mod = await loadServer('server/utils/session-branch.js');
   const bad = [];
   const run = async (name, s, extra, check) => {
@@ -59,6 +59,19 @@ test('A2 branchFilter:无分支原样输出;终端回退过的废弃分支(含�
   const r5 = mod.branchFilter(recs, { sdkMessages: null, rewindPoint: point(plain) });
   if (!sameJson(r5.records, recs)) bad.push('sdkMessages 为 null:一条都不应去掉(回退点也按无效忽略)');
   if (r5.hiddenUuids.size) bad.push('sdkMessages 为 null:hiddenUuids 应为空');
+  // 6. 链断开(接口 3.0.3 第 3 步):parentUuid 为空、或指向文件里没有的编号、往上走到头也碰不到当前分支的记录不算旁支,不去掉;同一份文件里真正挂在当前分支上的旧分支照常去掉
+  const orph = build((mk) => { const [o1, o1a, d1, d1a, u1, a1, ou2, oa2, u2, a2] = Array.from({ length: 10 }, rid);
+    return { o1, o1a, d1, d1a, ou2, oa2, recs: [mk.user(o1, null, '断链问', T(1)), mk.asst(o1a, o1, '断链答', T(2)), mk.user(d1, rid(), '悬空问', T(3)), mk.asst(d1a, d1, '悬空答', T(4)),
+      mk.user(u1, null, '问1', T(5)), mk.asst(a1, u1, '答1', T(6)), mk.user(ou2, a1, '旧分支问', T(7)), mk.asst(oa2, ou2, '旧分支答', T(8)), mk.user(u2, a1, '新分支问', T(9)), mk.asst(a2, u2, '新分支答', T(10))] }; });
+  await run('链断开的记录', orph, {}, (r, recs, sdk, fail) => {
+    const gone = new Set([orph.ou2, orph.oa2]);
+    if (!sameJson(r.records, recs.filter((x) => !gone.has(x.uuid)))) fail(`parentUuid 为空 / 指向不存在编号的 4 条记录必须保留,只去掉挂在当前分支上的旧分支 2 条;实际剩 ${r.records.length}/${recs.length} 条,被去掉的是 ${JSON.stringify(recs.filter((x) => x.uuid && !r.records.some((y) => y && y.uuid === x.uuid)).map((x) => x.uuid))}`);
+    if (!sameJson([...r.hiddenUuids].sort(), [...gone].sort())) fail(`hiddenUuids 应只有旧分支 2 条,实际 ${JSON.stringify([...r.hiddenUuids])}`);
+  });
+  // 7. 开发包两次都读到 0 条而有对话(以空数组表示读不到):一条都不去掉,看起来有效的回退点也按无效忽略
+  const r7 = mod.branchFilter(recs, { sdkMessages: [], rewindPoint: point(plain) });
+  if (!sameJson(r7.records, recs)) bad.push('sdkMessages 为空数组(两次都读到 0 条):一条都不应去掉');
+  if (r7.hiddenUuids.size) bad.push('sdkMessages 为空数组:hiddenUuids 应为空');
   expect(bad, `A2 不符之处:\n${bad.join('\n')}`).toEqual([]);
 });
 
@@ -88,7 +101,7 @@ test('A3 planNativeRewind:单轮 / 跨多轮 / 含并入 / fold / before-tool / 
   want('跨多轮', p.r, { ok: true, kind: 'turn', targetUuid: three.u2, forkAtUuid: three.a1, dropsTurnUuid: null, validated: false, droppedEntries: 4 });
   // first:第一条提问
   p = await plan(three, { uuid: three.u1 }, [three.u1, three.u2, three.u3]);
-  want('first', p.r, { ok: true, kind: 'first', forkAtUuid: null, validated: false, droppedEntries: 6 });
+  want('first', p.r, { ok: true, kind: 'first', forkAtUuid: null, dropsTurnUuid: null, validated: false, droppedEntries: 6 });
   // absent:编号哪里都没有
   const ghost = rid();
   p = await plan(three, { uuid: ghost }, undefined);
@@ -106,7 +119,7 @@ test('A3 planNativeRewind:单轮 / 跨多轮 / 含并入 / fold / before-tool / 
   const fold = build((mk) => { const [u1, a1, u2, tu, tr, att, a2] = Array.from({ length: 7 }, rid);
     return { u1, a1, u2, tr, att, a2, recs: [mk.user(u1, null, '问1', T(1)), mk.asst(a1, u1, '答1', T(2)), mk.user(u2, a1, '问2', T(3)), mk.toolUse(tu, u2, 'toolu_fold1', T(4)), mk.toolResult(tr, tu, 'toolu_fold1', T(5)), mk.queued(att, tr, q, '回合中并入的话', T(6)), mk.asst(a2, att, '答2', T(7))] }; });
   p = await plan(fold, { uuid: q }, undefined);
-  want('fold', p.r, { ok: true, kind: 'fold', forkAtUuid: fold.tr, dropsTurnUuid: null, validated: false });
+  want('fold', p.r, { ok: true, kind: 'fold', targetUuid: q, forkAtUuid: fold.tr, dropsTurnUuid: null, validated: false }); // 接口 3.1.2:fold 的 targetUuid = 请求的 uuid 原样
   p = await plan(fold, { uuid: fold.u2 }, undefined);
   want('含并入的整轮', p.r, { ok: true, kind: 'turn', forkAtUuid: fold.a1, dropsTurnUuid: null, validated: false });
   // before-tool:并行工具调用,同一 message.id 的三条回复记录;回退点 = 这条回复最早那条记录的 parentUuid

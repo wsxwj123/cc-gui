@@ -1,5 +1,6 @@
 // r195-trim-keep-titles · 接口用例(行为清单 1–13 + E1;另加 11b 补「回退并压缩时排在摘要之后」)。
 // 只依据 .devflow/r195-trim-keep-titles-接口.md:只通过 HTTP 接口 + 会话记录文件观察,没看实现代码。
+// r217 起回退改走命令行原生的截断式续接(不改写会话记录):9 / 10 / 11 / 12 / 13 / E1 的期望改成「会话记录原样、标题记录留在原处、只多命令行追加的无编号行」;假命令行(helpers/fake-claude.mjs)跟上续接参数与撤回控制请求。
 import fs from 'node:fs';
 import { test, expect } from '@playwright/test';
 import {
@@ -92,13 +93,18 @@ test('8 【复现】截断点之前有 tag「旧标签」、之后有「新标�
 
 // ============================ 回归 / 守卫 ============================
 
-test('9 【回归】截断点之后没有任何标题类记录:回退后的会话记录与原文里截断点之前的部分逐字节相同', async ({ request }) => {
+// r217 起回退改走命令行原生的截断式续接:提交不再改写会话记录(接口 3.1.3 第 7 步),只会被命令行追加无编号的行。
+const appendedNumbered = (file, original) => fs.readFileSync(file, 'utf8').slice(original.length).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => typeof r.uuid === 'string' && r.uuid);
+
+test('9 【回归】截断点之后没有任何标题类记录:回退后会话记录不被改写,原有字节原样留在文件开头,之后只多出无编号的行', async ({ request }) => {
   const c = newSession();
+  const original = fs.readFileSync(c.file, 'utf8');
   await rollback(request, c, 'trim', U2_PARAMS(c));
-  expect(fs.readFileSync(c.file, 'utf8')).toBe(`${c.beforeRaw.join('\n')}\n`);
+  expect(fs.readFileSync(c.file, 'utf8').startsWith(original), '原有字节原样留在文件开头').toBe(true);
+  expect(appendedNumbered(c.file, original), '之后新增的行只允许是无编号记录').toEqual([]);
 });
 
-test('10 【守卫】被删的内容不混进回退结果:含 "custom-title" 字样的用户消息、last-prompt 记录都不出现', async ({ request }) => {
+test('10 【守卫】回退不删记录:含 "custom-title" 字样的用户消息、last-prompt 记录、被回退消息的 uuid 都仍在文件里', async ({ request }) => {
   const u3 = uuid();
   const c = newSession({
     tail: (cc) => [
@@ -108,13 +114,15 @@ test('10 【守卫】被删的内容不混进回退结果:含 "custom-title" 字
     ],
   });
   await rename(request, c.sid, '新名');
+  const original = fs.readFileSync(c.file, 'utf8');
   await rollback(request, c, 'trim', U2_PARAMS(c));
   const text = fs.readFileSync(c.file, 'utf8');
   const recs = records(c.file);
-  expect(text.includes('MARK-U3'), '含 custom-title 字样的用户消息不应留下').toBe(false);
-  expect(recs.filter((r) => r.type === 'last-prompt').length, 'last-prompt 记录不应留下').toBe(0);
-  expect(recs.some((r) => r.uuid === u3 || r.uuid === c.u2 || r.uuid === c.a2), '被删消息的 uuid 不应留下').toBe(false);
-  expect(recs.some((r) => r.uuid === c.u1) && recs.some((r) => r.uuid === c.a1), '截断点之前的对话应保留').toBe(true);
+  expect(text.startsWith(original), '原有字节原样留在文件开头').toBe(true);
+  expect(text.includes('MARK-U3'), '含 custom-title 字样的用户消息仍在文件里(回退只记回退点,不删记录)').toBe(true);
+  expect(recs.filter((r) => r.type === 'last-prompt').length, 'last-prompt 记录仍在').toBe(1);
+  expect(recs.some((r) => r.uuid === u3) && recs.some((r) => r.uuid === c.u2) && recs.some((r) => r.uuid === c.a2), '被回退消息的 uuid 仍在文件里').toBe(true);
+  expect(recs.some((r) => r.uuid === c.u1) && recs.some((r) => r.uuid === c.a1), '截断点之前的对话仍在').toBe(true);
 });
 
 const TAG_RAW = (sid) => `{"type": "tag", "tag":"\\u65b0\\u6807\\u7b7e", "sessionId":"${sid}", "x":1}`;
@@ -132,10 +140,14 @@ async function prepareTitledTail(request) {
   return { c, titlesRaw };
 }
 
-test('11 【守卫】回退(trim)后留下的标题类记录与原行逐字节相同,排在保留的原有行之后,先后顺序不变', async ({ request }) => {
+test('11 【守卫】回退(trim)后标题类记录与原行逐字节相同、原样留在文件原处(不再接回末尾),先后顺序不变,文件只多出命令行追加的无编号行', async ({ request }) => {
   const { c, titlesRaw } = await prepareTitledTail(request);
+  const originalLines = rawLines(c.file);
   await rollback(request, c, 'trim', U2_PARAMS(c));
-  expect(rawLines(c.file)).toEqual([...c.beforeRaw, ...titlesRaw]);
+  const after = rawLines(c.file);
+  expect(after.slice(0, originalLines.length), '原有各行(含截断点之后的三条标题类行)逐字节原样、原位置').toEqual(originalLines);
+  expect(after.slice(c.before.length + 2, c.before.length + 5), '三条标题类行仍在原处').toEqual(titlesRaw);
+  expect(after.slice(originalLines.length).map((l) => JSON.parse(l)).filter((r) => typeof r.uuid === 'string' && r.uuid), '多出的行只允许是无编号记录').toEqual([]);
 });
 
 test('11b 【守卫】回退并压缩(compact-segment)后,留下的标题类记录逐字节相同、顺序不变,排在摘要记录之后', async ({ request }) => {
@@ -147,15 +159,19 @@ test('11b 【守卫】回退并压缩(compact-segment)后,留下的标题类记�
   expect(summary.isCompactSummary, '标题类记录之前一行应是摘要记录').toBe(true);
 });
 
-test('12 【回归】回退到第一条用户消息(对话全删):resultSessionId 为 null,且列表不列这份只剩元数据的会话记录', async ({ request }) => {
+test('12 【回归】回退到第一条用户消息:resultSessionId 为 null(页面转新草稿),原会话记录一字不变、仍在列表里(接口 3.2)', async ({ request }) => {
   const c = newSession({ tail: (cc) => [aiTitle(cc.sid, '新AI名'), tagRec(cc.sid, '新标签')] });
   await rename(request, c.sid, '新名');
+  const original = fs.readFileSync(c.file);
   const out = await rollback(request, c, 'trim', { uuid: c.u1 });
   expect(out.resultSessionId).toBeNull();
-  expect(await listItem(request, c.hash, c.sid), '只剩元数据的会话不应出现在列表里').toBeNull();
+  expect(fs.readFileSync(c.file).equals(original), '回退第一条不起校验进程、不写回退点,会话记录一字不变').toBe(true);
+  const item = await listItem(request, c.hash, c.sid);
+  expect(item, '原会话仍在会话列表里').not.toBeNull();
+  expect(item.customTitle, '列表 customTitle').toBe('新名');
 });
 
-test('13 【守卫】记录里有两个会话编号:回退后末尾依次是「源名2」(G)、「源名分支1」(本会话),与原行逐字节相同,列表 customTitle 是「源名分支1」', async ({ request }) => {
+test('13 【守卫】记录里有两个会话编号:回退后原有各行(含末尾依次是「源名2」(G)、「源名分支1」(本会话)两条改名记录)逐字节原样、原位置,列表 customTitle 是「源名分支1」', async ({ request }) => {
   const g = uuid();
   const rawG2 = `{"type":"custom-title","customTitle":"源名2","sessionId":"${g}"}`;
   let rawS1 = '';
@@ -163,18 +179,24 @@ test('13 【守卫】记录里有两个会话编号:回退后末尾依次是「�
     leading: () => [customTitle(g, '源名')],
     tail: (cc) => { rawS1 = `{"type":"custom-title","customTitle":"源名分支1","sessionId":"${cc.sid}"}`; return [rawG2, rawS1]; },
   });
+  const originalLines = rawLines(c.file);
   await rollback(request, c, 'trim', U2_PARAMS(c));
-  expect(rawLines(c.file)).toEqual([...c.beforeRaw, rawG2, rawS1]);
+  expect(originalLines.slice(-2), '夹具自检:末尾是两条改名记录').toEqual([rawG2, rawS1]);
+  expect(rawLines(c.file).slice(0, originalLines.length), '原有各行逐字节原样、原位置').toEqual(originalLines);
   expect((await listItem(request, c.hash, c.sid))?.customTitle, '列表 customTitle').toBe('源名分支1');
 });
 
 // ============================ 错误契约 ============================
 
-test('E1 回退(trim)的 uuid 在会话记录里不存在:预览 404、code 为 SESSION_NOT_FOUND,会话记录一字不变', async ({ request }) => {
+test('E1 回退(trim)的锚点在会话记录里不存在:uuid 按「本来就不在」预览 200、report.absent 为 true;fromTimestamp 比所有记录都晚预览 404、code 为 SESSION_NOT_FOUND;会话记录都一字不变', async ({ request }) => {
   const c = newSession();
   const before = fs.readFileSync(c.file);
   const r = await call(request, 'POST', `/api/sessions/${c.sid}/trim`, { projectHash: c.hash, dryRun: true, uuid: uuid() });
-  expect(r.status, r.text).toBe(404);
-  expect(r.json?.code).toBe('SESSION_NOT_FOUND');
+  expect(r.status, r.text).toBe(200);
+  expect(r.json?.changed, 'changed').toBe(false);
+  expect(r.json?.report?.absent, 'report.absent').toBe(true);
+  const t = await call(request, 'POST', `/api/sessions/${c.sid}/trim`, { projectHash: c.hash, dryRun: true, fromTimestamp: '2099-01-01T00:00:00Z' });
+  expect(t.status, t.text).toBe(404);
+  expect(t.json?.code).toBe('SESSION_NOT_FOUND');
   expect(fs.readFileSync(c.file).equals(before), '会话记录应一字不变').toBe(true);
 });
