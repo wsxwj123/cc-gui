@@ -43,6 +43,8 @@ export function gateThirdPartyAuto(permissionMode, autoAuditStatus, providerHint
  *  - 思考强度:effort(按会话取的原值)、modelEffortMeta(模型能力门控)。
  *  - 全局设置:addDirs、globalRead、keepAlive(= persistentChat)、maxBudgetUsd、promptSuggestions、genui(= genuiRender)。
  *    这几项的归一化(`!== false`、`|| undefined`)是幂等的:传状态库原值或传已归一化的值,结果相同。
+ *  - r216 消息编号:messageUuid(utils/messageAnchor.js 的 newMessageUuid;服务端交给命令行的消息带它,命令行写成提问行的
+ *    uuid)。有值时请求体带同名字段;没有时请求体与改动前逐字相同。
  * @returns {{ body: object, autoDowngraded: boolean, model: (string|null) }}
  *   model = 本次实际发送用的模型(已补 [1m]、未按 /compact 剥 [1m]),窗格记作 sentModel;
  *   autoDowngraded = 这里把「自动」降成了逐步确认(调用方据此写回档位、给提示)。
@@ -55,6 +57,7 @@ export function buildChatRequestBody(input = {}) {
     modelPin, histModel, globalModel, availableModels, customModels, officialAnthropic, context1m,
     effort: requestedEffort, modelEffortMeta,
     addDirs, globalRead, keepAlive, maxBudgetUsd, promptSuggestions, genui,
+    messageUuid,
   } = input || {};
   const gate = gateThirdPartyAuto(requestedMode, autoAuditStatus, providerHint);
   // 模型:pin → 历史模型 → 全局默认,过当前 provider 白名单(routing.resolveSendModel);1M 标记兜底与徽章同一规则。
@@ -73,6 +76,8 @@ export function buildChatRequestBody(input = {}) {
   const body = {
     prompt,
     clientTurnId,
+    // r216:不给时为 undefined、不进 JSON,请求体与改动前逐字相同
+    messageUuid: messageUuid || undefined,
     serverEpoch: serverEpoch || undefined,
     // 新会话(没有 sessionId)不带,命令行另起一个新会话
     sessionId: sessionId || undefined,

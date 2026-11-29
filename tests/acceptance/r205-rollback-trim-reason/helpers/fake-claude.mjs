@@ -53,10 +53,11 @@ const logLine = (o) => { if (TITLE_GEN) return; try { fs.appendFileSync(MSG_LOG,
 const baseFields = () => ({ isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: sid, version: VERSION, gitBranch: '' });
 
 let lastUuid = null;
-function transcriptUser(text) {
+function transcriptUser(text, userUuid) {
   append({ type: 'queue-operation', operation: 'enqueue', timestamp: stamp(), sessionId: sid, content: String(text || '') });
   append({ type: 'queue-operation', operation: 'dequeue', timestamp: stamp(), sessionId: sid });
-  const uuid = crypto.randomUUID();
+  // r216:标准输入消息带非空字符串 uuid 时,提问行沿用它(照真实命令行 2.1.331);没有时随机
+  const uuid = (typeof userUuid === 'string' && userUuid) ? userUuid : crypto.randomUUID();
   append({
     parentUuid: lastUuid, promptId: 'r205-fake', type: 'user', isMeta: false,
     message: { role: 'user', content: text }, uuid, timestamp: stamp(), permissionMode: 'default', promptSource: 'sdk', ...baseFields(),
@@ -82,12 +83,12 @@ function runTitleRound() {
   emitSuccessResult('短标题');
 }
 
-function onUserMessage(userText) {
+function onUserMessage(userText, userUuid) {
   if (TITLE_GEN) { runTitleRound(); return; }
   const modelAtArrival = curModel;
   logLine({ kind: 'msg', text: userText, model: modelAtArrival, effort: launchEffort, cwd, t: Date.now() });
   emitInit();
-  transcriptUser(userText);
+  transcriptUser(userText, userUuid);
   setTimeout(() => {
     const text = 'R205OK 这是第一段回复。';
     const id = newMsgId();
@@ -120,6 +121,6 @@ rl.on('line', (line) => {
   }
   if (msg.type !== 'user') return;
   const c = msg.message && msg.message.content;
-  onUserMessage(typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => b.text || '').join('') : ''));
+  onUserMessage(typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => b.text || '').join('') : ''), msg.uuid);
 });
 rl.on('close', () => process.exit(0));

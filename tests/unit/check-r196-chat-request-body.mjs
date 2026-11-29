@@ -121,6 +121,7 @@ function newPaneBody(w) {
     maxBudgetUsd: w.store.maxBudgetUsd || undefined,
     promptSuggestions: _suggestPref,
     genui: w.store.genuiRender !== false,
+    messageUuid: w.userMessageUuid, // r216:本测试的输入组都不给(= 隐藏发送 / 改动前),请求体逐字不变
   });
   return { json: JSON.stringify({ ..._chatReq.body, ...(xsFields || {}) }), sentModel: _chatReq.model, autoDowngraded: _chatReq.autoDowngraded };
 }
@@ -277,6 +278,7 @@ for (const c of CASES) {
     'modelEffortMeta: _effortMeta,', 'addDirs,', 'globalRead,',
     'keepAlive: useStore.getState().persistentChat !== false,', 'maxBudgetUsd: useStore.getState().maxBudgetUsd || undefined,',
     'promptSuggestions: _suggestPref,', 'genui: useStore.getState().genuiRender !== false,',
+    'messageUuid: userMessageUuid,', // r216:消息编号(与气泡、发送前快照同一个)
   ], 'B4:输入映射逐行与本测试誊写的窗格写法一致');
   for (const line of [
     'let permissionMode = useStore.getState().getPermissionModeFor(sessionQueueKey);',

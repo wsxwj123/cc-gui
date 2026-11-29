@@ -149,7 +149,7 @@ try {
   const reuseStart = src.indexOf('const reuseKey = chatCompatKey');
   const reuseBlock = src.slice(reuseStart, src.indexOf('一会话一进程', reuseStart));
   const setModelAt = reuseBlock.indexOf('s.query.setModel(model)');
-  const pushAt = reuseBlock.indexOf("s.input.push({ type: 'user'");
+  const pushAt = reuseBlock.indexOf('s.input.push(userTurnMessage('); // r216:推入改调 userTurnMessage(消息对象带页面给的编号)
   assert.ok(setModelAt > -1, '复用块必须有 setModel 对账(变异哨兵:删掉这一行必红)');
   assert.ok(pushAt > setModelAt, 'setModel 必须在推消息之前(带错模型的消息一条都不能发)');
   assert.ok(/epochAtSwitch/.test(reuseBlock), 'setModel 必须带 epoch 前移守卫(照抄 setPermissionMode 模式)');

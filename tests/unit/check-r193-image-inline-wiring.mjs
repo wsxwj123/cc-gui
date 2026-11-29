@@ -18,6 +18,7 @@ process.env.HOME = HOME; process.env.USERPROFILE = HOME; process.env.CGUI_DISABL
 const prefsMod = await import('../../server/routes/prefs.js');
 const { imageInlineAllowed } = await import('../../server/utils/image-attach-inline.js');
 const { acceptSteer, planTurnContent, handleSteerPost } = await import('../../server/routes/chat.js');
+const { userTurnMessage } = await import('../../server/utils/message-anchor.js');
 
 let passed = 0;
 const failures = [];
@@ -130,7 +131,11 @@ await check('并入:推给命令行的是改写后的内容,回执按原字符�
 await check('接入点(源码):两处写入标准输入用改写后的内容,成功应答展开 imageAttachFields,并入先组装后判忙', () => {
   const src = readFileSync(new URL('../../server/routes/chat.js', import.meta.url), 'utf8');
   assert.equal((src.match(/content: String\(turnPrompt\)/g) || []).length, 0);
-  assert.equal((src.match(/role: 'user', content: turnContent \}/g) || []).length, 2);
+  // r216:两处推入改调同一个构造函数 userTurnMessage(turnContent, messageUuid);它产出的消息内容就是传进去的改写后内容
+  assert.equal((src.match(/\.push\(userTurnMessage\(turnContent, messageUuid\)\)/g) || []).length, 2, '两处推入都用改写后的内容');
+  const rewritten = [{ type: 'text', text: '改写后' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }];
+  assert.deepEqual(userTurnMessage(rewritten), { type: 'user', message: { role: 'user', content: rewritten } }, '不给编号时消息形态与改动前相同');
+  assert.equal(userTurnMessage(rewritten).message.content, rewritten, '内容原样交出(同一个数组)');
   assert.equal((src.match(/\.\.\.imageAttachFields \}\);/g) || []).length, 2);
   // 两条路径都是「同步判断 → 只有要读图才 await」,不读图时没有让出点
   assert.equal((src.match(/\.read \? await readTurnImages\(/g) || []).length, 2, '两处都是条件等待');

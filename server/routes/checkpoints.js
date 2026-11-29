@@ -10,6 +10,10 @@ import { findSessionFile, readSessionTitles } from '../services/session-reader.j
 import { isLocalReq } from '../services/auth.js';
 import { readJsonlEdges } from '../utils/jsonl-parser.js';
 import { broadcastSessionFileChange } from './sessions.js';
+import {
+  isGiven, isMessageUuid, isRefId,
+  MESSAGE_UUID_FORMAT_ERROR, PREV_PROMPT_UUID_FORMAT_ERROR, PREV_PROMPT_UUID_WITHOUT_MESSAGE_ERROR, RESOLVE_UUID_FORMAT_ERROR,
+} from '../utils/message-anchor.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
@@ -773,9 +777,14 @@ async function fileExists(file) {
 router.post('/checkpoints', async (req, res) => {
   let locked = null;
   try {
-    const { sessionId, cwd, label, clientMessageId, messageTimestamp, promptPreview, allowOversize } = req.body || {};
+    const { sessionId, cwd, label, clientMessageId, messageTimestamp, promptPreview, allowOversize, messageUuid, prevPromptUuid } = req.body || {};
     assertSession(sessionId);
     const workTree = safe(cwd);
+    // r216:这条消息的编号与发送前最近一条提问的编号(回到检查点时按编号裁剪、挑快照时精确命中用)。
+    // 在估算体积与拍快照之前校验:不合法就不拍、meta.json 不动(此时还没拿会话锁)。
+    if (isGiven(messageUuid) && !isMessageUuid(messageUuid)) return res.status(400).json({ error: MESSAGE_UUID_FORMAT_ERROR });
+    if (isGiven(prevPromptUuid) && !isRefId(prevPromptUuid)) return res.status(400).json({ error: PREV_PROMPT_UUID_FORMAT_ERROR });
+    if (isGiven(prevPromptUuid) && !isGiven(messageUuid)) return res.status(400).json({ error: PREV_PROMPT_UUID_WITHOUT_MESSAGE_ERROR });
     // r128 N2:从估算 / add -A 起到便宜回收结束全程持会话锁 —— 启动清扫、后台重打包、单条删除、删会话
     // 都与之互斥(以前只有最后的回收占锁,清扫恰好扫到正在拍的会话会把刚 add 的对象当垃圾删掉)。
     // 拿不到就等,不超时、不失败:拍快照失败等于这条消息没有回滚点。
@@ -831,6 +840,9 @@ router.post('/checkpoints', async (req, res) => {
         clientMessageId: String(clientMessageId || ''),
         messageTimestamp: parseMs(messageTimestamp),
         promptPreview: textPrefix(promptPreview || label || ''),
+        // r216:带 messageUuid 的是「新条目」(回到检查点按编号裁剪);不带的是旧条目与手动快照,照旧按时间。
+        ...(isGiven(messageUuid) ? { messageUuid } : {}),
+        ...(isGiven(prevPromptUuid) ? { prevPromptUuid } : {}),
       });
       await saveMeta(sessionId, entries);
       // R2 自动清理:只在拍成功后跑一次(不在每个请求上跑全量扫描)。r128 起这里只剩毫秒级的
@@ -851,14 +863,21 @@ router.post('/checkpoints', async (req, res) => {
 router.get('/checkpoints/:sessionId', async (req, res) => {
   try {
     assertSession(req.params.sessionId);
-    // meta.json 优先:messageTimestamp 是消息落盘口径,与会话裁剪(trim fromTimestamp)
-    // 同源;git commit ct 是"add -A 完成后"的秒级时间,大仓下晚数秒 → 面板 restore 按
-    // ct 裁剪会少裁一段(或竞态反向把触发消息裁掉)。meta 为空才回落 git log。
+    // meta.json 优先。条目的 ts = messageTimestamp || meta.ts:messageTimestamp 是发送设备(浏览器所在设备)记下的
+    // 发送时间,meta.ts 是服务端拍完快照的时刻;发送设备的时钟可能与这台电脑不一致。所以带 messageUuid 的新条目,
+    // 回到检查点按编号裁剪,这里的 ts 只用于显示与页面内留存副本的清理;旧条目与手动快照(手动快照没有
+    // messageTimestamp,ts 就是 meta.ts)照旧按它裁剪。git commit ct 是"add -A 完成后"的秒级时间,meta 为空才回落 git log。
     const meta = await loadMeta(req.params.sessionId);
     if (meta.length) {
       const entries = meta
         .filter((e) => e.sha)
-        .map((e) => ({ sha: e.sha, ts: e.messageTimestamp || e.ts, label: e.label || e.promptPreview || '' }))
+        .map((e) => ({
+          sha: e.sha,
+          ts: e.messageTimestamp || e.ts,
+          label: e.label || e.promptPreview || '',
+          ...(e.messageUuid ? { messageUuid: e.messageUuid } : {}),
+          ...(e.prevPromptUuid ? { prevPromptUuid: e.prevPromptUuid } : {}),
+        }))
         .reverse();
       return res.json({ entries });
     }
@@ -879,19 +898,33 @@ router.get('/checkpoints/:sessionId', async (req, res) => {
   }
 });
 
-/** GET /api/checkpoints/:sessionId/resolve?timestamp=&text= */
+/**
+ * GET /api/checkpoints/:sessionId/resolve?uuid=&timestamp=&text=&before=
+ * r216 判定顺序:① 给了 uuid 且 meta 里有 messageUuid 相同的条目 → 取最后存入的那条(source:'uuid');
+ * ② 给了 uuid 没命中、又没有可解析的 timestamp → 404(不退化成只按文字挑);③ 按原打分规则从 meta 挑;④ git 提交记录回落。
+ * ③ 里新条目(带 messageUuid)用 meta.ts(服务端拍完快照的时刻,与会话记录同一时钟)比较,旧条目照旧用 messageTimestamp||ts。
+ */
 router.get('/checkpoints/:sessionId/resolve', async (req, res) => {
   try {
     assertSession(req.params.sessionId);
+    const uuid = req.query.uuid;
+    if (isGiven(uuid) && !isRefId(uuid)) return res.status(400).json({ error: RESOLVE_UUID_FORMAT_ERROR });
     const targetTs = parseMs(req.query.timestamp);
     const prefix = textPrefix(req.query.text);
     const before = req.query.before === 'true';
+    const validSha = (e) => e.sha && /^[a-f0-9]{7,40}$/.test(e.sha);
     const meta = await loadMeta(req.params.sessionId);
+    if (isGiven(uuid)) {
+      for (let i = meta.length - 1; i >= 0; i -= 1) {
+        if (meta[i]?.messageUuid === uuid && validSha(meta[i])) return res.json({ sha: meta[i].sha, source: 'uuid' });
+      }
+      if (targetTs === null) return res.status(404).json({ error: 'checkpoint not found' });
+    }
     const scored = meta
-      .filter((e) => e.sha && /^[a-f0-9]{7,40}$/.test(e.sha))
+      .filter(validSha)
       .map((e) => {
         const sameText = !prefix || !e.promptPreview || prefix.startsWith(e.promptPreview) || e.promptPreview.startsWith(prefix);
-        const baseTs = e.messageTimestamp || e.ts || 0;
+        const baseTs = (e.messageUuid ? e.ts : e.messageTimestamp || e.ts) || 0;
         if (before && targetTs && baseTs > targetTs) return null;
         const delta = targetTs ? (before ? targetTs - baseTs : Math.abs(baseTs - targetTs)) : 0;
         return { entry: e, score: (sameText ? 0 : 1000000000) + delta };

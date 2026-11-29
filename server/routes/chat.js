@@ -32,6 +32,7 @@ import {
 import { readKeepAliveIdleSync, readStallTimeoutSync, readThirdPartyAutoSync, readImageInlineSync } from './prefs.js';
 import { inlineImageAttachments, imageInlineAllowed, promptHasImageCandidates, IMAGE_INLINE_ERROR } from '../utils/image-attach-inline.js';
 import { upstreamNoVision } from '../services/openai-proxy.js';
+import { isGiven, isMessageUuid, isMessageWithdrawn, messageWithdrawnBody, userTurnMessage, MESSAGE_UUID_FORMAT_ERROR } from '../utils/message-anchor.js';
 
 // T2: 回合完成 WS 通知。前端切走会话时 SSE fetch 已被 abort(I4 渲染隔离的
 // 切会话 effect),完成信号唯一可靠的来源是服务端。每次收尾(给流发 done、会话转空闲)
@@ -1988,6 +1989,10 @@ export function validateChatTurnInput(body) {
   if (b.clientTurnId !== undefined && b.clientTurnId !== null && !CLIENT_TURN_RE.test(String(b.clientTurnId))) {
     return { ok: false, status: 400, code: 'CHAT_INVALID_INPUT', error: 'clientTurnId 必须是 1–64 位字母/数字/_/-' };
   }
+  // r216:页面给这条消息起的编号(命令行用它作提问行编号,回滚按它定位)。给了(含空字符串、非字符串)就必须是小写第 4 版 UUID。
+  if (isGiven(b.messageUuid) && !isMessageUuid(b.messageUuid)) {
+    return { ok: false, status: 400, code: 'CHAT_INVALID_INPUT', error: MESSAGE_UUID_FORMAT_ERROR };
+  }
   if (typeof b.cwd !== 'string' || !b.cwd) {
     return { ok: false, status: 400, code: 'CHAT_INVALID_CWD', error: 'cwd 缺失或不是字符串' };
   }
@@ -2431,6 +2436,8 @@ async function handleChatPost(req, res) {
     maxBudgetUsd,
     genui,
   } = req.body;
+  // r216:上面的闸门已保证「给了就是合法编号」;不给为 null,交给命令行的消息对象与改动前相同。
+  const messageUuid = isMessageUuid(req.body.messageUuid) ? req.body.messageUuid : null;
   // r151g 项2:记下这条请求进入时的"切档代数"(拿到 sessionId 之后、任何 await 之前)。入口钩子 / 换默认模型
   // 都要 await,这期间同一会话的切档可能完成 —— 之后的复用 / 冷启两处拿它比对,决定要不要改用那次切档
   // 之后界面所示的档位(见 applyModeGeneration)。
@@ -2522,7 +2529,18 @@ async function handleChatPost(req, res) {
   // r199:turnRunning 只由建进程前的硬闸传({ reason, pid }:同会话能接消息的进程这一轮还在运行)→ 应答多带 reason 与
   // 字符串 pid,页面据 reason 选提示;不传 = 原来的应答体逐字不变。发完应答返回 'handled'(复用 / 等待两个闭包据此判
   // "已回过应答";handleChatPost 自己的返回值没人用)。
+  // r216:这条消息的编号已被一次回退判定为「本来就不在会话记录里」并登记撤回 → 409 CHAT_MESSAGE_WITHDRAWN:不起进程、不推入、
+  // 撤掉回合记录(内部回合的冷启占位若已登记也撤掉)。不记「用户在等」:被撤回的消息没人在等它的回复。
+  const rejectWithdrawn = () => {
+    releaseInternalColdStart(req);
+    dropTurnRecord(turnRecord);
+    res.status(409).json(messageWithdrawnBody());
+    return 'handled';
+  };
   const rejectSessionBusy = (turnRunning = null) => {
+    // r216:用已撤回的编号发来的消息,任何一处判成会话正忙时都改回撤回:页面收到忙碌 409 会把这条退回重排再发,
+    // 等于把用户回退掉的消息又发出去。入口处已先查过一次,这里兜住之后各段等待期间才登记的撤回。
+    if (messageUuid && isMessageWithdrawn(messageUuid)) return rejectWithdrawn();
     releaseInternalColdStart(req);
     if (!internal && sessionId) noteUserWaiting(sessionId);
     dropTurnRecord(turnRecord);
@@ -2531,6 +2549,9 @@ async function handleChatPost(req, res) {
       : { ok: false, code: 'CHAT_SESSION_BUSY', error: '会话正在运行' });
     return 'handled';
   };
+  // r216:判断会话是否正忙之前先查撤回登记(会话正忙时用撤回的编号发送,同样回撤回);也免得入口钩子为一条不会发出的消息
+  // 认领一次性凭据。之后复用与冷启两处推入前还各查一次(与推入在同一段同步代码里)。
+  if (messageUuid && isMessageWithdrawn(messageUuid)) return rejectWithdrawn();
   if (sessionId && sessionSlotReserved(sessionId)) {
     return rejectSessionBusy();
   }
@@ -2784,6 +2805,14 @@ async function handleChatPost(req, res) {
             res.status(reuseRecheck.reject.status).json(reuseRecheck.reject.body);
             return 'handled';
           }
+          // r216:推入前最后查一次撤回登记(从这里到推入没有 await,与回退判定在同一个事件循环里互斥)。命中 → 不复用、不推入;
+          // 这个常驻进程的空闲回收定时器在选中时已清掉,照入口复核的做法关掉它(下一条冷启),免得它没人回收一直留着。
+          // 实际能走到这里的,只有回退判定发生在本请求上面那几次等待期间 —— 判定提交时已关过本会话的常驻进程,这里通常已在关闭中。
+          if (messageUuid && isMessageWithdrawn(messageUuid)) {
+            s.closing = true;
+            try { s.input.close(); } catch {}
+            return rejectWithdrawn();
+          }
           // 重置回合级状态(新回合从干净缓冲开始;上一回合内容客户端已消费或以 jsonl 为准)
           s.idle = false;
           s.earlyLines = [];
@@ -2829,7 +2858,7 @@ async function handleChatPost(req, res) {
           s.userWaitedDuringTurn = !!internal && userWaitingOnSession(sessionId);
           if (!internal) clearUserWaiting(sessionId);
           notifyTurnStart(s, alivePid, true, turnTag, undefined, turnParams); // r151b:回合开始(没挂接 = 跳过)
-          s.input.push({ type: 'user', message: { role: 'user', content: turnContent } });
+          s.input.push(userTurnMessage(turnContent, messageUuid));
           // R13:复用同一进程开新回合 —— 记录绑到本回合的 turnEpoch 上(旧回合的记录早已
           // 在它自己的收尾点结算,pid→record 的映射换成这一回合,停止才不会停错回合)。
           if (turnRecord) bindTurnRecord(turnRecord, alivePid, s);
@@ -2968,6 +2997,9 @@ async function handleChatPost(req, res) {
     dropTurnRecord(turnRecord);
     return res.status(recheckOut.reject.status).json(recheckOut.reject.body);
   }
+  // r216:起进程之前最后查一次撤回登记,放在下面几道「会话正忙」判断之前(撤回优先于忙碌)。从这里到推入没有 await,
+  // 与回退判定在同一个事件循环里互斥:判定在先 → 这里拒;推入在先 → 判定时看到回合在跑。
+  if (messageUuid && isMessageWithdrawn(messageUuid)) return rejectWithdrawn();
   // r151g 项3:等旧进程退出的这几秒里,同一会话可能有别的请求选中了槽(占位)→ 同样 409,不另起进程。
   // r151q 第 9 项:强制中止之后那 1 秒里对方才占住会话的,同样让出(用户请求让内部回合,内部回合让用户回合)。
   if (sessionId && (sessionSlotReserved(sessionId)
@@ -3101,7 +3133,7 @@ async function handleChatPost(req, res) {
   notifyTurnStart(slot, procId, false, turnTag, req, turnParams); // r151b:回合开始(没挂接 = 跳过)
 
   // 首条用户消息(streaming-input);保持 input 打开作 control 通道。
-  input.push({ type: 'user', message: { role: 'user', content: turnContent } });
+  input.push(userTurnMessage(turnContent, messageUuid));
 
   const appendText = composeAppendSystemPrompt(appendSystemPrompt);
   const fullAppend = composeGenuiAppend(appendText, genui);

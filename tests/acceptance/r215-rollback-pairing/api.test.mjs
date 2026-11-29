@@ -45,7 +45,11 @@ test('trim_这次回滚拆开调用与结果且调用在末尾_放行并只接�
   const u2 = s.user('API3B 工具运行时插进来的消息', a1); // 锚点:结果在它之后
   const r = s.result('toolu_a3', 'API3OUT', a1); s.assistant(text('API3AR 回答'), { parent: r });
   s.title('custom-title', 'API3 自定义名'); s.title('ai-title', 'API3 AI 名'); put(s);
-  await run(ctx, bad, '拆开-末尾', s, 'trim', u2, trimPrefix(s, u2));
+  // r216:锚点正前面紧挨着入队记录,按编号截断时连这条入队记录一起截(接口 3.0 附带前缀:S = 入队记录所在行);之前的各行逐字保留。
+  const cut = s.entries.findIndex((e) => e.type === 'queue-operation');
+  assert.ok(cut > 0 && cut === s.indexOf(u2) - 1, '夹具自检:入队记录应紧挨在锚点之前');
+  const expected = s.entries.slice(0, cut).map((e) => `${e.text}\n`).join('') + s.titlesFrom(u2);
+  await run(ctx, bad, '拆开-末尾', s, 'trim', u2, expected);
   done(ctx, bad);
 });
 
