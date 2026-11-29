@@ -13719,6 +13719,12 @@ export default function App() {
       onTurnStarted: bgTurnStarted,
       onTurnAccepted: bgTurnAccepted,
       promoteDraftArtifacts,
+      // r217(接口 3.2、3.3):后台发出时带回退点启动即退出(500 带 rewindCleared),条目已转复核、不重发;会话历史已回到回退前的
+      // 内容 —— 正显示这个会话的窗格走与 WS 文件变更同一条刷新 + 去重链(SessionDetail 的 cgui:sessions-changed 监听)重新拉取。
+      // 没有窗格显示它时什么都不用做:下次打开这个会话时照常拉取历史,排队栏显示复核原因。
+      onRewindCleared: (key, { sessionId } = {}) => {
+        try { window.dispatchEvent(new CustomEvent('cgui:sessions-changed', { detail: { path: `/${sessionId || key}.jsonl` } })); } catch { /* 没有 window */ }
+      },
     });
     return () => drainer.stop();
   }, []);

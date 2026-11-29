@@ -7,6 +7,7 @@ import { createQueueId, firstDrainableIndex, isDraftQueueKey, withoutBgSendField
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody } from './chatRequest.js';
 import { gateHistModel } from './routing.js';
 import { newMessageUuid } from './messageAnchor.js';
+import { REWIND_CLEARED_NOTICE } from './historyOps.js';
 
 // ── 共享登记:窗格 / 流收尾 / 回退写,BD 读。登记一律返回幂等的注销函数(放 finally / 副作用清理)。─────────────
 const paneDrains = new Map();  // 会话键 → 挂载着的窗格排空者个数
@@ -136,7 +137,8 @@ export function pickBgDrainTargets(input = {}) {
 /**
  * 应答分类(方案 2.5)。phase:'first' 首发 / 'resend' 结果不明后同号重发(含 504 后的查询)。返回:
  * accepted / start-timeout / busy / gone / failed / retryable / server-changed / ambiguous(结果不明)/ unknown(重发阶段的
- * TURN_*:可能说明首个请求已被收下,直接复核)。
+ * TURN_*:可能说明首个请求已被收下,直接复核)/ rewind-cleared(r217 接口 3.3:500 CHAT_START_FAILED 且带 rewindCleared ——
+ * 带回退点启动即退出,服务端已删掉回退点;再发就接在回退前的对话后面,不重发、转复核)。
  */
 export function classifyBgSendResponse(phase, status, body, networkError = false) {
   const resend = phase === 'resend';
@@ -149,6 +151,7 @@ export function classifyBgSendResponse(phase, status, body, networkError = false
   if (status === 404 && code === 'CHAT_SESSION_GONE') return 'gone';
   if (status === 409 && code === 'TURN_SERVER_CHANGED') return resend ? 'unknown' : 'server-changed';
   if (status === 409 && (code === 'TURN_CONFLICT' || code === 'TURN_EXPIRED')) return resend ? 'unknown' : 'failed';
+  if (status === 500 && code === 'CHAT_START_FAILED' && body.rewindCleared) return 'rewind-cleared';
   if ((status === 500 && code === 'CHAT_START_FAILED') || (status === 503 && code === 'TURN_CAPACITY')) return 'retryable';
   if (status >= 400 && status < 500) return 'failed';
   return 'ambiguous'; // 5xx 没有 code、认不出的状态
@@ -173,6 +176,7 @@ export function holdReasonText(code, detail) {
     case 'retries-exhausted': return `自动发送没有成功（已重试 3 次）：${d}`;
     case 'turn-incomplete': return '自动发出的这一轮没有完成；请先查看会话记录，再决定重发或删除。';
     case 'session-mismatch': return '自动发出后会话编号对不上；请先查看会话记录。';
+    case 'rewind-cleared': return REWIND_CLEARED_NOTICE; // r217:与窗格发送遇到同一情形时的黄字同一句(接口 3.2)
     default: return BG_INTERRUPTED_TEXT;
   }
 }
@@ -239,7 +243,7 @@ export function createBackgroundDrainer(deps = {}) {
     now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t),
     newTurnId = () => `bg-${createQueueId('t')}`,
     preflightSnapshot = null, persistAttachmentSidecar = null,
-    leaveNotice = () => {}, onTurnStarted = null, onTurnAccepted = null, promoteDraftArtifacts = null,
+    leaveNotice = () => {}, onTurnStarted = null, onTurnAccepted = null, promoteDraftArtifacts = null, onRewindCleared = null,
     requestTimeoutMs = 45_000, fallbackTimeoutMs = 120_000, queryGapMs = 5_000,
   } = deps;
   const st = () => store.getState();
@@ -301,6 +305,13 @@ export function createBackgroundDrainer(deps = {}) {
   function review(key, queueId, code, detail) {
     st().settleBgSend(key, queueId, { kind: 'review', code, detail });
     forget(key, queueId);
+  }
+  // r217(接口 3.2、3.3):带回退点启动即退出(500 带 rewindCleared),服务端已删掉回退点 —— 这条没有发出:留在排队栏转复核
+  // (原因文字即窗格发送时的那句黄字),不重发;这个会话的历史已回到回退前的内容,交给 onRewindCleared 让正显示它的窗格重新拉取。
+  function reviewRewindCleared(key, queueId, res) {
+    review(key, queueId, 'rewind-cleared');
+    const sid = res?.body?.rewindCleared?.sessionId;
+    try { onRewindCleared?.(key, { sessionId: typeof sid === 'string' && sid ? sid : key }); } catch {}
   }
   function release(key, queueId, cat) {
     st().settleBgSend(key, queueId, { kind: 'release' });
@@ -376,6 +387,7 @@ export function createBackgroundDrainer(deps = {}) {
       case 'busy': release(key, queueId, 'busy'); return;
       case 'gone': if (!moveQueueToOrphans(key)) review(key, queueId, 'failed', reasonOf(res)); return;
       case 'failed': review(key, queueId, 'failed', reasonOf(res)); return;
+      case 'rewind-cleared': reviewRewindCleared(key, queueId, res); return;
       case 'retryable':
         if (peek(key, queueId, 'retryable') + 1 > BG_RETRYABLE_MAX) review(key, queueId, 'retries-exhausted', reasonOf(res));
         else release(key, queueId, 'retryable');
@@ -481,6 +493,7 @@ export function createBackgroundDrainer(deps = {}) {
     if (kind === 'accepted') return accept(key, queueId, res.body, g); // 服务端已无记录、当新请求收下:上次没送达,只这一次
     if (kind === 'start-timeout') { st().settleBgSend(key, queueId, { kind: 'accepted', pid: res.body.pid, startTimedOut: true }); return; }
     if (kind === 'ambiguous' && bump(key, queueId, 'query') <= BG_AMBIGUOUS_RESENDS) return; // 查询没回音:隔一会儿再查
+    if (kind === 'rewind-cleared') { reviewRewindCleared(key, queueId, res); return; } // 服务端已无记录、按新请求带回退点启动即退出
     review(key, queueId, 'interrupted');
   }
 
