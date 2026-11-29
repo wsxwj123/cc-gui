@@ -43,7 +43,10 @@ const WITHDRAWN = J({ ok: false, code: 'CHAT_MESSAGE_WITHDRAWN', error: '这条�
 
 await check('validateChatTurnInput:messageUuid 格式错 → 400 CHAT_INVALID_INPUT;合法或不给不拦;格式检查先于服务实例标识', () => {
   const base = { prompt: '你好', cwd: work, clientTurnId: 'ct-r216' };
-  const v1 = crypto.randomUUID().replace(/-4([0-9a-f]{3})-/, '-1$1-');
+  // 版本位固定是下标 14 的那个字符,直接改它。按「第一个以 4 开头的分段」替换的写法,
+  // 第二段恰好以 4 开头时(约 1/16)会改错位置,造出来的仍是合法的第 4 版编号。
+  const v4 = crypto.randomUUID();
+  const v1 = `${v4.slice(0, 14)}1${v4.slice(15)}`;
   for (const bad of [crypto.randomUUID().toUpperCase(), v1, '', 123, {}, 'abc']) {
     assert.deepEqual(chat.validateChatTurnInput({ ...base, messageUuid: bad }), { ok: false, status: 400, code: 'CHAT_INVALID_INPUT', error: FMT }, J(bad));
   }
