@@ -107,5 +107,39 @@ await t('5c 记下失败结果:接口回的失败与请求抛的异常两条路�
   assert.ok(RB.includes('} catch { trimFailed = true; if (!trimFailure) trimFailure = { thrown: true }; }'));
 });
 
+// ── 6. r217:原生回退的六个新原因句(接口 3.2 逐字)与回到检查点的失败文案 ──────────────────
+const R217_REASONS = {
+  SESSION_REWIND_REJECTED: '原因：命令行拒绝了这次回退（要丢弃的部分含有这一轮之外的内容，例如回合中途并入的消息）。',
+  SESSION_REWIND_BEFORE_COMPACT: '原因：这条消息在最近一次压缩之前，命令行只能从压缩之后续接。',
+  SESSION_REWIND_UNSUPPORTED: '原因：当前命令行版本不支持原生回退，请升级到 2.1.318 或更新的版本。',
+  SESSION_REWIND_UNCONFIRMED: '原因：命令行没有确认这次回退，请稍后再试。',
+  SESSION_REWIND_MISMATCH: '原因：命令行与 CC-GUI 对当前对话的判断不一致，请重新打开这个会话后再试。',
+  SESSION_VIEW_STALE: '原因：会话里有页面还没显示的新内容，请重新打开这个会话后再回退。',
+};
+await t('6a 六个新代码各有专门原因句,不夹后端原文与 detail', () => {
+  for (const [code, want] of Object.entries(R217_REASONS)) {
+    const out = trimFailureReason(failed(code, '后端原文', { stage: 'preview', detail: 'Resume rejected by --resume-drops-turn: x' }));
+    assert.equal(out, want, code);
+  }
+});
+await t('6b 其余代码(如 SESSION_ANCHOR_AMBIGUOUS)仍按「原文 + 代码括注」写', () => {
+  assert.equal(trimFailureReason(failed('SESSION_ANCHOR_AMBIGUOUS', '会话里有多条记录用了这个编号,为免截错没有裁剪')),
+    '原因：会话里有多条记录用了这个编号,为免截错没有裁剪（代码 SESSION_ANCHOR_AMBIGUOUS）。');
+});
+await t('6c 回到检查点:预览与提交失败都弹「没有回到 checkpoint…」接原因句;压缩之前改为确认「只还原文件」;只还原文件的结果文案', async () => {
+  const { CHECKPOINT_BEFORE_COMPACT_CONFIRM } = await import('../../client/src/utils/historyOps.js');
+  assert.equal(CHECKPOINT_BEFORE_COMPACT_CONFIRM, '这条检查点在最近一次压缩之前，对话不能回退。只还原文件吗？');
+  const A2 = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
+  const CP = A2.slice(A2.indexOf('const restoreCheckpoint = useCallback'), A2.indexOf('// r211:手机抽屉里的时间线'));
+  const FAIL = 'confirmDialog(`没有回到 checkpoint ${sha.slice(0, 7)}：会话回退没有完成，文件与对话都保持原样。${trimFailureReason(';
+  assert.equal(CP.split(FAIL).length - 1, 2, '预览失败、提交失败两处');
+  assert.ok(CP.includes("if (pv.code === 'SESSION_REWIND_BEFORE_COMPACT') {") && CP.includes("confirmDialog(CHECKPOINT_BEFORE_COMPACT_CONFIRM, { confirmText: '只还原文件', cancelText: '取消' })"));
+  assert.ok(CP.includes('confirmDialog(`已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，对话保持原样（这条检查点在最近一次压缩之前）`);'));
+});
+await t('6d 回退菜单:预览失败与提交失败同一句黄字(前缀不变,接原因句)', () => {
+  assert.ok(RB.includes("const pv = await previewHistoryOp(sel.sessionId, 'trim', body);\n          if (pv.ok) rbPreview = pv.preview;\n          else { trimFailed = true; trimFailure = pv; }"));
+  assert.ok(RB.includes("setProviderSwitchNotice({ text: ['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, fileNote].filter(Boolean).join('') });"));
+});
+
 console.log(`\n[check-r205-trim-failure-reason] ${passed} passed, ${fails.length} failed`);
 if (fails.length) { for (const f of fails) console.error('  ✗ ' + f); process.exit(1); }

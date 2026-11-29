@@ -476,8 +476,9 @@ check('R6 errorAction 动作取值:打标 3 + 渲染 3 恰 6 处,App.jsx 接线�
   assert.strictEqual(count(AC, /action === '(?:content-risk|provider|repair-official)'/g), 3, '渲染总数应恰 3');
   assert.strictEqual(countF(A, 'errorAction'), 4, 'App.jsx 的 errorAction 应只剩 4 处接线');
 });
-check('M12 App.jsx trim-before-tool 恰 1 次(复用既有唯一调用点,不新写 fetch)', () => {
-  assert.strictEqual(countF(A, 'trim-before-tool'), 1);
+// r217:1 → 2(handleRetryTool 先预览、再提交,两处都经 utils/historyOps.js,不新写 fetch)。
+check('M12 App.jsx trim-before-tool 恰 2 次(既有调用点的预览 + 提交,不新写 fetch)', () => {
+  assert.strictEqual(countF(A, 'trim-before-tool'), 2);
 });
 check('M11 App.jsx compact-segment 恰 2 次(本轮一次都不调用压缩端点)', () => {
   assert.strictEqual(countF(A, 'compact-segment'), 2);
@@ -490,14 +491,17 @@ check('M11 App.jsx compact-segment 恰 2 次(本轮一次都不调用压缩端�
 // 改了,后端拒绝(400 STORED_KEY_URL_MISMATCH)时原样显示后端那句固定文案;不是破坏性操作的确认 → 66→67。
 // 2026-11-25 r211:requestCheckpointRestoreInPane 新增 1 个只带「确定」的说明提示 —— 手机抽屉里的时间线把「回到该
 // checkpoint」交给窗格,没有窗格显示该会话、无人接手时如实说明这次没有执行;不是破坏性操作的确认 → 67→68。
-check('§4.3 App.jsx confirmDialog 计数锁定为 68(r120 对齐真实值 65;2026-09-21 r126 +1;2026-11-13 r179 +1;2026-11-25 r211 +1;新增弹窗须复核并同步)', () => {
+// 2026-11-29 r217:restoreCheckpoint 改为预览 → 停回合 → 提交 → 还原文件,+5(压缩之前的检查点问「只还原文件吗」、只还原文件的结果、
+// 预览失败与提交失败各一处「没有回到 checkpoint」、没有回退锚点时照旧只还原文件的说明;原来的一处结果弹窗拆成成功一处)→ 68→73。
+check('§4.3 App.jsx confirmDialog 计数锁定为 73(r120 对齐真实值 65;2026-09-21 r126 +1;2026-11-13 r179 +1;2026-11-25 r211 +1;2026-11-29 r217 +5;新增弹窗须复核并同步)', () => {
   const n = countF(A, 'confirmDialog');
-  assert.equal(n, 68, `实得 ${n} 次,应恰为 68`);
+  assert.equal(n, 73, `实得 ${n} 次,应恰为 73`);
 });
 // r146b:5 → 6(+1:回退中途切走,把本来要重发的内容留回原会话输入框,原会话正显示在别的窗格时立刻填入)。
 // r203:+2 首页接收 composer-fill(注册 + 注销)
-check('§4.3 App.jsx cgui:composer-fill 恰 8 次(改前 4:新开会话预填 +1;r146b 回退切走留回输入框 +1;r203 首页接收 +2)', () => {
-  assert.strictEqual(countF(A, 'cgui:composer-fill'), 8);
+// r217:+1 带回退点发送时命令行没按回退点续接(cgui_rewind_cleared),把这条消息的文字放回输入框。
+check('§4.3 App.jsx cgui:composer-fill 恰 9 次(改前 4:新开会话预填 +1;r146b 回退切走留回输入框 +1;r203 首页接收 +2;r217 回退没生效放回输入框 +1)', () => {
+  assert.strictEqual(countF(A, 'cgui:composer-fill'), 9);
 });
 // r146b:9 → 10(+1:回退中途切走且会话被裁空,按它转成的 draft 身份记一条孤儿消息)。
 check('§4.3 App.jsx newDraftId() 恰 10 次(改前 8:新开会话转 draft +1;r146b 裁空会话记孤儿 +1)', () => {
@@ -572,7 +576,7 @@ check('M18 handleRetryTool 乐观截断仍在(_retryTrimToolId ≥2 次 + setRet
 check('M18 handleRetryTool 停流三件套逐字仍在', () => {
   assert.match(A, /stoppedPidsRef\.current\.add\(String\(_rtPid\)\)/);
   // r188:hard 停止的请求体挪进 utils/historyOps.js 的 stopTurnAndWait;App 里钉按 _rtPid 调它。
-  assert.match(A, /await stopTurnAndWait\(\{ pid: _rtPid, owner: _rtOwner, fetchImpl: fetch \}\)/);
+  assert.match(A, /await stopTurnAndWait\(\{ pid: _rtPid, owner: _rtOwner, fetchImpl: fetch(?:, withdrawUuids: rtWithdrawUuids, cancelQueued: cancelQueuedFor\(pv\.preview\))? \}\)/);
   assert.match(readFileSync(new URL('../../client/src/utils/historyOps.js', import.meta.url), 'utf8'), /owner \? \{ hard: true, owner \} : \{ hard: true \}/);
   assert.match(A, /backgroundPidRef\.current = null/);
 });

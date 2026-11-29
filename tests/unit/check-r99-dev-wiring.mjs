@@ -139,7 +139,10 @@ t('③ 停止在飞回合早于截断会话文件,且停止有超时兜底', () 
   // r188:停止请求与等待挪进 utils/historyOps.js 的 stopTurnAndWait(带身份、等回话、Promise.race 超时兜底);
   // 这里钉 App 里 await 它早于裁剪,超时兜底钉在 historyOps 里。
   const stopIdx = body.indexOf('await stopTurnAndWait(');
-  const trimIdx = body.indexOf("'trim-before-tool'");
+  // r217:先预览(不改文件)再停、再提交 —— 这里钉的是提交早于停止之后;预览在停止之前。
+  const trimIdx = body.indexOf("await runHistoryOpSettled(sel.sessionId, 'trim-before-tool'");
+  const previewIdx = body.indexOf("await previewHistoryOp(sel.sessionId, 'trim-before-tool'");
+  assert.ok(previewIdx > 0 && previewIdx < stopIdx, `preview@${previewIdx} 应早于 stop@${stopIdx}`);
   assert.ok(stopIdx > 0 && trimIdx > 0, '两处调用都要在');
   assert.ok(stopIdx < trimIdx, `stop@${stopIdx} 必须早于 trim@${trimIdx}`);
   const HO2 = readFileSync(new URL('../../client/src/utils/historyOps.js', import.meta.url), 'utf8');
@@ -183,10 +186,11 @@ t('4.3 计数锁 errorAction:打标 3 + 渲染 3 恰 6 处,App.jsx 接线恰 4 �
   assert.equal(A.split('errorAction').length - 1, 4, 'App.jsx 的 errorAction 应只剩 4 处接线');
 });
 const COUNTS = [
-  ['trim-before-tool', 1], ['compact-segment', 2],
+  // r217:trim-before-tool 1→2(预览 + 提交,都经 utils/historyOps.js);composer-fill 8→9(回退没生效时文字放回输入框)。
+  ['trim-before-tool', 2], ['compact-segment', 2],
   // r146b:composer-fill 5→6、newDraftId() 9→10(回退中途切走:留回原会话输入框 / 裁空会话记孤儿),其余不变。
   // r203:+2 首页接收 composer-fill(注册 + 注销)
-  ['cgui:composer-fill', 8], ['newDraftId()', 10], ['handleRetryTool', 8],
+  ['cgui:composer-fill', 9], ['newDraftId()', 10], ['handleRetryTool', 8],
 ];
 for (const [tok, want] of COUNTS) {
   t(`4.3 计数锁 ${tok} === ${want}`, () => {
@@ -204,9 +208,10 @@ for (const [tok, want] of COUNTS) {
 // 2026-11-25 r211 新增 1 处(requestCheckpointRestoreInPane:手机抽屉里的时间线把「回到该 checkpoint」交给窗格,
 // 没有窗格显示该会话、无人接手时如实说明这次没有执行,不静默无反应;只带「确定」的说明提示,不是破坏性确认)= 68。
 // 以后再加弹窗会红,是设计意图——请复核该弹窗确有必要后同步本数字。
-t('4.3 confirmDialog 68(新增弹窗须复核并同步此数)', () => {
+// r217:68 → 73(restoreCheckpoint 预览 → 停回合 → 提交 → 还原文件,明细见 check-r99-content-risk 同名锁的注释)。
+t('4.3 confirmDialog 73(新增弹窗须复核并同步此数)', () => {
   const n = A.split('confirmDialog').length - 1;
-  assert.equal(n, 68, `实际 ${n}`);
+  assert.equal(n, 73, `实际 ${n}`);
 });
 // 注:INTERFACE §4.2 写「window.confirm 0 次」,但改前基线就有 1 次(2973 行的注释
 // "不用 window.confirm")。这里锁「调用点 0 次 + 注释仍在」,口径比字面锁更准。
@@ -232,7 +237,7 @@ t('4.4 乐观截断仍在', () => {
 t('4.4 停流三件套逐字仍在', () => {
   assert.match(A, /stoppedPidsRef\.current\.add\(String\(_rtPid\)\)/);
   // r188:hard 停止的请求体挪进 utils/historyOps.js 的 stopTurnAndWait;App 里钉按 _rtPid 调它。
-  assert.match(A, /await stopTurnAndWait\(\{ pid: _rtPid, owner: _rtOwner, fetchImpl: fetch \}\)/);
+  assert.match(A, /await stopTurnAndWait\(\{ pid: _rtPid, owner: _rtOwner, fetchImpl: fetch(?:, withdrawUuids: rtWithdrawUuids, cancelQueued: cancelQueuedFor\(pv\.preview\))? \}\)/);
   assert.match(readFileSync(new URL('../../client/src/utils/historyOps.js', import.meta.url), 'utf8'), /owner \? \{ hard: true, owner \} : \{ hard: true \}/);
   assert.match(A, /backgroundPidRef\.current = null/);
 });

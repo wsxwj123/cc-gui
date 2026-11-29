@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // 单测 r216 T4:页面侧消息编号工具(client/src/utils/messageAnchor.js)与 buildChatRequestBody 的 messageUuid(接口 3.6、3.7)。
 //   newMessageUuid:去掉 crypto.randomUUID(局域网 http 访问的情形)后 1 万次都符合小写第 4 版 UUID 且不重复;连 crypto 都没有也能用。
-//   recordUuidOf / prevPromptUuidOf / trimAnchorForMessage / trimAnchorForCheckpoint / checkpointResolveParams:接口每条分支各一例。
+//   recordUuidOf / trimAnchorForMessage / trimAnchorForCheckpoint / checkpointResolveParams:接口每条分支各一例。
 //   交付登记:未登记直接放行、撤回待定时门等待、settle(true) 拦下、settle(false) 放行、只认第一次 settle、几次撤回同时在等。
 //   buildChatRequestBody:有 messageUuid 时请求体带同名字段;没有时与改动前逐字相同。
 // 跑法:node tests/unit/check-r216-message-anchor.mjs
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import {
-  newMessageUuid, recordUuidOf, prevPromptUuidOf, trimAnchorForMessage, trimAnchorForCheckpoint, checkpointResolveParams,
+  newMessageUuid, recordUuidOf, trimAnchorForMessage, trimAnchorForCheckpoint, checkpointResolveParams,
+  seenUuidsFrom, withdrawUuidsFrom, SEEN_UUIDS_MAX, WITHDRAW_UUIDS_MAX,
   trackDelivery, waitDeliveryGate, withdrawDelivery, untrackDelivery,
 } from '../../client/src/utils/messageAnchor.js';
 import { buildChatRequestBody } from '../../client/src/utils/chatRequest.js';
@@ -59,24 +60,10 @@ const REC = '3e1f0c55-7b2a-4d19-a0e3-5c6d7e8f9a01'; // 命令行自己起的记�
   eq(recordUuidOf(null), null, '空消息 → null');
 }
 
-// ── prevPromptUuidOf(接口 3.6.2)──────────────────────────────────────────────────
-{
-  const turn = { type: 'turn', uuid: 'chat-turn-1' };
-  const histUser = { type: 'user', uuid: REC };
-  const liveUser = { type: 'user', uuid: 'chat-user-2', messageUuid: M1 };
-  eq(prevPromptUuidOf([liveUser, turn], [histUser, { type: 'turn', uuid: 'a1' }]), M1, '本地消息优先:最后一条用户消息是在途气泡 → 它的 messageUuid');
-  eq(prevPromptUuidOf([turn, { type: 'btw', uuid: 'btw-1' }], [histUser, { type: 'turn', uuid: 'a1' }]), REC, '本地没有用户消息 → 在历史里从后往前找');
-  eq(prevPromptUuidOf([], [{ type: 'user', uuid: 'u-old' }, { type: 'user', uuid: REC }]), REC, '历史里取最后一条用户消息');
-  eq(prevPromptUuidOf([{ type: 'user', uuid: 'chat-user-3' }], [histUser]), null, '找到的第一条取不到记录编号 → null(不再往前找)');
-  eq(prevPromptUuidOf([turn], [turn]), null, '一条用户消息都没有 → null');
-  eq(prevPromptUuidOf(undefined, null), null, '两份都不是数组 → null');
-  eq(prevPromptUuidOf([], [{ type: 'user', uuid: 'has space' }]), null, '编号不符合 1–128 位字母数字 _ - → null(服务端会拒收)');
-}
-
 // ── trimAnchorForMessage(接口 3.6.4)──────────────────────────────────────────────
 {
   eq(trimAnchorForMessage({ uuid: REC, messageUuid: M1, prevPromptUuid: 'p1', timestamp: '2026-01-01T00:00:00Z' }), { uuid: REC }, '已写进记录 → { uuid }');
-  eq(trimAnchorForMessage({ uuid: 'chat-user-9', messageUuid: M1, prevPromptUuid: REC, timestamp: '2026-01-01T00:00:00Z' }), { uuid: M1, prevPromptUuid: REC }, '在途气泡 → 编号 + 证明');
+  eq(trimAnchorForMessage({ uuid: 'chat-user-9', messageUuid: M1, prevPromptUuid: REC, timestamp: '2026-01-01T00:00:00Z' }), { uuid: M1 }, 'r217:在途气泡 → 只带编号(不再带 prevPromptUuid)');
   eq(trimAnchorForMessage({ uuid: 'chat-user-9', messageUuid: M1, timestamp: '2026-01-01T00:00:00Z' }), { uuid: M1 }, '在途气泡没有证明 → 只带编号');
   eq(trimAnchorForMessage({ uuid: 'chat-user-9', timestamp: '2026-01-01T00:00:00Z' }), null, '旧页面 chat- 气泡 → null(不再发 fromTimestamp)');
   eq(trimAnchorForMessage(null), null, '空消息 → null');
@@ -88,12 +75,44 @@ const REC = '3e1f0c55-7b2a-4d19-a0e3-5c6d7e8f9a01'; // 命令行自己起的记�
 // ── trimAnchorForCheckpoint(接口 3.6.5)───────────────────────────────────────────
 {
   const ts = Date.parse('2026-11-20T08:00:00.000Z');
-  eq(trimAnchorForCheckpoint({ sha: 'abc1234', ts, messageUuid: M1, prevPromptUuid: REC }), { uuid: M1, prevPromptUuid: REC }, '新条目 → 编号 + 证明(不看 ts)');
+  eq(trimAnchorForCheckpoint({ sha: 'abc1234', ts, messageUuid: M1, prevPromptUuid: REC }), { uuid: M1 }, 'r217:新条目 → 只带编号(不看 ts,不再带 prevPromptUuid)');
   eq(trimAnchorForCheckpoint({ sha: 'abc1234', ts, messageUuid: M1 }), { uuid: M1 }, '新条目没有证明 → 只带编号');
   eq(trimAnchorForCheckpoint({ sha: 'abc1234', ts }), { fromTimestamp: '2026-11-20T08:00:00.000Z' }, '旧条目 → fromTimestamp(与修复前同一写法)');
   eq(trimAnchorForCheckpoint({ sha: 'abc1234', ts: 'not-a-time' }), null, '时间不合法 → 不裁剪');
   eq(trimAnchorForCheckpoint({ sha: 'abc1234' }), null, '都没有 → 不裁剪');
   eq(trimAnchorForCheckpoint('abc1234'), null, '只给 sha 字符串 → 不裁剪');
+}
+
+// ── r217 seenUuidsFrom / withdrawUuidsFrom(接口 3.2、3.7)────────────────────────
+{
+  const M2 = '22222222-2222-4222-8222-222222222222'; const M3 = '33333333-3333-4333-9333-333333333333';
+  const h1 = { type: 'user', uuid: 'rec-1' }; const a1 = { type: 'turn', uuid: 'a-1' };
+  const h2 = { type: 'user', uuid: 'rec-2' }; const a2 = { type: 'turn', uuid: 'a-2' };
+  const l1 = { type: 'user', uuid: 'chat-user-1', messageUuid: M2 }; const lt = { type: 'turn', uuid: 'chat-assistant-1' };
+  const l2 = { type: 'user', uuid: 'chat-user-2', messageUuid: M3 }; const btw = { type: 'btw', uuid: 'btw-1' };
+  const persisted = [h1, a1, h2, a2]; const local = [l1, lt, btw, l2];
+  eq(seenUuidsFrom(h2, local, persisted), ['rec-2', M2, M3], '目标在历史里:从它起的历史用户消息 + 全部本地气泡,按显示顺序');
+  eq(seenUuidsFrom({ uuid: 'rec-1' }, [], persisted), ['rec-1', 'rec-2'], '按 uuid 认目标');
+  eq(seenUuidsFrom(l2, local, persisted), [M3], '目标是本地气泡:只从它起的本地消息');
+  eq(seenUuidsFrom({ messageUuid: M2 }, local, persisted), [M2, M3], '按消息编号认目标(回到检查点的新条目)');
+  eq(seenUuidsFrom({ uuid: 'chat-user-9', messageUuid: 'rec-2' }, local, persisted), ['rec-2', M2, M3], '在途气泡已写进记录:按 messageUuid 认出历史里的孪生');
+  eq(seenUuidsFrom({ uuid: 'nope' }, local, persisted), null, '两处都找不到 → null');
+  eq(seenUuidsFrom(h1, [{ ...l1 }, { type: 'user', uuid: 'rec-1' }], [h1]), ['rec-1', M2], '去重');
+  eq(seenUuidsFrom(h1, [{ type: 'user', uuid: 'bad id' }, { type: 'user', uuid: 'chat-user-x' }], [h1]), ['rec-1'], '不合格的编号与没有编号的在途气泡不带');
+  eq(seenUuidsFrom(a1, [], [h1, a1]), null, '一个用户消息都没有 → null');
+  ok(SEEN_UUIDS_MAX === 500, '上限 500');
+  const many = Array.from({ length: 501 }, (_, i) => ({ type: 'user', uuid: `r-${i}` }));
+  eq(seenUuidsFrom(many[0], [], many), null, '超过 500 个 → null(不给)');
+  eq(seenUuidsFrom(many[1], [], many).length, 500, '恰 500 个照给');
+  eq(withdrawUuidsFrom(h2, local), [M2, M3], '目标已写进记录:全部本地在途气泡的 messageUuid');
+  eq(withdrawUuidsFrom(l2, local), [M3], '目标是本地气泡:从它起');
+  eq(withdrawUuidsFrom({ type: 'user', uuid: 'chat-user-gone', messageUuid: M1 }, local), [M1], '目标是在途气泡但本地列表里已找不到:只看它自己');
+  eq(withdrawUuidsFrom(h2, [lt, btw, { type: 'user', uuid: 'rec-3', messageUuid: M2 }]), null, '没有 chat- 开头的气泡 → null');
+  eq(withdrawUuidsFrom(h2, [{ type: 'user', uuid: 'chat-user-3', messageUuid: 'not-a-uuid' }, { type: 'user', uuid: 'chat-user-4', messageUuid: M1.toUpperCase() }]), null, '不是小写第 4 版编号的不带');
+  ok(WITHDRAW_UUIDS_MAX === 64, '上限 64');
+  const bubbles = Array.from({ length: 70 }, () => ({ type: 'user', uuid: 'chat-user-n', messageUuid: newMessageUuid() }));
+  eq(withdrawUuidsFrom(h2, bubbles), bubbles.slice(0, 64).map((b) => b.messageUuid), '超过 64 个只带前 64 个');
+  eq(withdrawUuidsFrom(null, local), null, '没有目标 → null');
 }
 
 // ── checkpointResolveParams(接口 3.6.4)──────────────────────────────────────────

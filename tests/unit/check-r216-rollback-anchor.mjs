@@ -44,7 +44,9 @@ for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheck
   // 裁剪锚点
   ok(!code(RB).includes('fromTimestamp'), '回滚不再发 fromTimestamp');
   const iAnchor = at('const trimAnchor = trimAnchorForMessage(msg);');
-  ok(iAnchor > 0 && at('const body = trimAnchor ? { projectHash, ...trimAnchor } : null;') > iAnchor, '裁剪请求体 = projectHash + 锚点');
+  ok(iAnchor > 0 && at('const body = trimAnchor ? { projectHash, ...trimAnchor, ...(rbSeenUuids ? { seenUuids: rbSeenUuids } : {}) } : null;') > iAnchor, 'r217:请求体 = projectHash + 锚点 + seenUuids(有才带)');
+  ok(at('const rbSeenUuids = seenUuidsFrom(msg, chatMessages, messages);') > 0 && at('const rbWithdrawUuids = withdrawUuidsFrom(msg, chatMessages);') > 0, 'r217:seenUuids / withdrawUuids 由 messageAnchor 的两个函数给');
+  ok(at("await previewHistoryOp(sel.sessionId, 'trim', body)") > at('} else {', at('if (!body) {')), 'r217:有锚点才预览');
   const nullBranch = RB.slice(at('if (!body) {'), at('} else {', at('if (!body) {')));
   ok(nullBranch.includes('trimFailed = true;') && nullBranch.includes("trimFailure = { code: 'SESSION_NOT_FOUND' };") && !nullBranch.includes('runHistoryOpSettled'),
     '锚点为 null:不发裁剪请求,按 SESSION_NOT_FOUND 失败');
@@ -57,7 +59,8 @@ for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheck
   for (const before of ["if (mode === 'edit' && (composerText || hasAttach)) {", 'if (idxInChat === -1 && idxInStore === -1) {', 'let rbHandedOff = false;\n    try {']) {
     ok(at(before) > 0 && at(before) < iWd, `撤回在「${before.split('\n')[0]}」之后(只回填输入框 / 找不到消息的出口不撤回)`);
   }
-  ok(iWd < at('await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId });'), '撤回在停回合之前');
+  ok(iWd < at('await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });'), '撤回在停回合之前');
+  ok(iWd < at("await previewHistoryOp(sel.sessionId, 'trim', body)"), 'r217:撤回交付在预览之前(预览失败时 settle(false) 放行)');
   eq(RB.split('withdrawDelivery(').length - 1, 1, '回滚里只撤回一处');
   // settle:裁剪一结束;finally 兜底
   const SETTLE = 'deliveryWithdrawal?.settle(!trimFailed);';
@@ -85,28 +88,30 @@ for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheck
   const CP_AT = A.indexOf('const restoreCheckpoint = useCallback');
   const CP = A.slice(CP_AT, A.indexOf('// r211:手机抽屉里的时间线', CP_AT));
   ok(CP.length > 1000, '取到 restoreCheckpoint');
+  ok(CP.includes('const cpSeenUuids = cpTarget ? seenUuidsFrom(cpTarget, chatMessagesRef.current, getLocalMessages()) : null;') && CP.includes('const cpTarget = trimByUuid && paneStillOn(rbKey) ? { messageUuid: trimAnchor.uuid } : null;'), 'r217:seenUuids 从条目对应的消息起算,旧条目不给');
   const at = (s, from = 0) => CP.indexOf(s, from);
   ok(CP.includes("const trimAnchor = typeof entry === 'string' ? null : trimAnchorForCheckpoint(entry);") && CP.includes('const trimByUuid = !!trimAnchor?.uuid;'), '锚点由 trimAnchorForCheckpoint 给');
   ok(!code(CP).includes('fromTimestamp'), '时间锚点只在 trimAnchorForCheckpoint 里(旧条目)');
   const WD = 'const deliveryWithdrawal = trimByUuid ? withdrawDelivery(trimAnchor.uuid) : null;';
   ok(at(WD) > at('rollbackBusyRef.current = rbBusy;') && at(WD) < at('if (paneStillOn(rbKey)) await stopTurnForRollback('), '新条目在挂标记之后、停回合之前撤回');
-  ok(at('if (projectHash && trimAnchor) {') > 0 && at("await runHistoryOpSettled(sessionId, 'trim', { projectHash, ...trimAnchor });") > at('if (projectHash && trimAnchor) {'), '有锚点才裁剪(带重试)');
+  ok(CP.includes('const trimParams = projectHash && trimAnchor ? { projectHash, ...trimAnchor, ...(cpSeenUuids ? { seenUuids: cpSeenUuids } : {}) } : null;') && at("await runHistoryOpSettled(sessionId, 'trim', trimParams);") > at('if (!trimParams) {'), '有锚点才回退(预览、带重试提交)');
   ok(CP.includes('trimAbsent = tr.ok && tr.data?.report?.absent === true;'), '认出「本来就不在」');
   ok(CP.includes('if (tr.ok) dropRetainedSince(sessionId, cutTsOf(new Date(ts).getTime()));'), '留存副本照旧按 entry.ts 清理');
   const iSettle = at('deliveryWithdrawal?.settle(trimOk);');
-  ok(iSettle > at("await runHistoryOpSettled(sessionId, 'trim'") && iSettle < at('confirmDialog(!trimOk'), '裁剪结束后、弹窗之前 settle');
+  ok(iSettle > at("await runHistoryOpSettled(sessionId, 'trim'") && iSettle < at('if (!trimOk) {', iSettle + 1) && iSettle < at('const filesOk = await restoreFiles();'), '提交结束后、弹窗与还原文件之前 settle');
   const fin = CP.slice(CP.lastIndexOf('} finally {'));
   ok(fin.includes('deliveryWithdrawal?.settle(false);') && fin.includes('if (rollbackBusyRef.current === rbBusy) rollbackBusyRef.current = null;'), 'finally 兜底 settle(false)');
   // 去掉本地气泡(只按编号裁剪成功时)
-  const rm = CP.slice(at('if (trimOk && trimByUuid) {'), at('const s = getLocalSession();'));
+  const rm = CP.slice(at('      if (trimByUuid) {'), at('const s = getLocalSession();'));
   ok(rm.length > 0 && rm.includes('dropUserStash(rbKey);'), '按编号裁剪成功 → 清该会话键的暂存气泡');
   ok(rm.includes('prev.findIndex((m) => m.messageUuid === trimAnchor.uuid)') && rm.includes("prev.filter((m, i) => i < at || m.type === 'btw')") && rm.includes('at === -1 ? prev'),
     '只按 messageUuid 相等定位;它及之后的本地内容去掉、旁问保留;没有相等的不动');
-  ok(at('if (trimOk && trimByUuid) {') > iSettle, '去掉本地气泡在 settle 之后');
+  ok(at('      if (trimByUuid) {') > at('const filesOk = await restoreFiles();') && at('const filesOk = await restoreFiles();') > at('if (!trimOk) {', iSettle + 1), '提交失败先返回;成功后还原文件,再去掉本地气泡');
   // 三种结果弹窗(接口 3.6.5 逐字)
-  const dlg = CP.slice(at('confirmDialog(!trimOk'), at('return true;', at('confirmDialog(!trimOk')));
-  ok(dlg.includes('? `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，但会话消息未能裁剪（记录保持原样）。${trimFailureReason(trimFailure)}`'), '失败:接原因句');
-  ok(dlg.includes(': trimAbsent\n') && dlg.includes('? `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原；会话记录里没有这条消息，记录保持原样`'), '本来就不在');
+  // r217(接口 3.2):三种结果弹窗 —— 失败(预览或提交)接原因句、文件与对话都不动;本来就不在;其余成功。
+  const dlg = CP.slice(at('confirmDialog(trimAbsent'), at('return true;', at('confirmDialog(trimAbsent')));
+  eq(CP.split('confirmDialog(`没有回到 checkpoint ${sha.slice(0, 7)}：会话回退没有完成，文件与对话都保持原样。${trimFailureReason(').length - 1, 2, '失败:预览与提交两处,接原因句');
+  ok(dlg.includes('? `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原；会话记录里没有这条消息，记录保持原样`'), '本来就不在');
   ok(dlg.includes(': `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，会话已裁剪到该时刻`'), '其余成功(不变)');
   ok(CP.includes('} catch { if (!trimOk && !trimFailure) trimFailure = { thrown: true }; }'), '请求抛错 → 原因写「请求没有发出去」');
   eq(trimFailureReason({ thrown: true }), '原因：请求没有发出去。', '请求没发出去的原因句');

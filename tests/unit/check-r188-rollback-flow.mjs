@@ -143,11 +143,15 @@ const RB = A.slice(A.indexOf('const handleRollback = useCallback'), A.indexOf('u
 // stopTurnForRollback(回退菜单与「Checkpoint 时间线」回到快照共用),回退里按开始那一刻的 startPid 调它。
 const STOP_FN_AT = A.indexOf('const stopTurnForRollback = useCallback');
 const STOP_FN = A.slice(STOP_FN_AT, A.indexOf('const handleRollback = useCallback'));
-await t('3 回滚:先停(等回话)→ 还原文件 → 裁剪(带重试)', async () => {
-  const iStop = RB.indexOf('await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId });');
-  const iRestore = RB.indexOf('// 1) git restore only for modes that explicitly include files.');
+// r217(接口 3.2):顺序改为 预览 → 停回合 → 提交(带重试)→ 还原文件;预览失败不停回合;停回合请求可多带 withdrawUuids、cancelQueued。
+await t('3 回滚:预览 → 先停(等回话)→ 提交(带重试)→ 还原文件', async () => {
+  const iPreview = RB.indexOf("await previewHistoryOp(sel.sessionId, 'trim', body)");
+  const iStop = RB.indexOf('await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });');
+  const iRestore = RB.indexOf("const shouldRestoreFiles = !trimFailed && (mode === 'both' || mode === 'edit');");
   const iTrim = RB.indexOf("await runHistoryOpSettled(sel.sessionId, 'trim', body)");
-  assert.ok(iStop > 0 && iStop < iRestore && iRestore < iTrim, `${iStop} / ${iRestore} / ${iTrim}`);
+  assert.ok(iPreview > 0 && iPreview < iStop && iStop < iTrim && iTrim < iRestore, `${iPreview} / ${iStop} / ${iTrim} / ${iRestore}`);
+  assert.ok(RB.includes('if (!trimFailed && stillHere()) {\n      await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });'), '预览失败(或窗格已切走)不停回合');
+  assert.ok(/if \(!trimFailed && sel\?\.sessionId && projectHash\) \{\n\s*let tr = null;/.test(RB), '预览失败不提交');
   assert.ok(!/runHistoryOp\(sel\.sessionId, 'trim'/.test(RB), '回滚裁剪不许再走不重试的单次调用');
   // 共用段本身:身份取自 resolveStopOwner;中止本地流、记已停进程、同步清后台标记都在发停止之前;带身份硬停并等回话。
   assert.ok(STOP_FN_AT > 0 && STOP_FN_AT < A.indexOf('const handleRollback = useCallback'), '共用的停回合段要定义在 handleRollback 之前');
@@ -157,7 +161,7 @@ await t('3 回滚:先停(等回话)→ 还原文件 → 裁剪(带重试)', asyn
     'if (abortRef.current) { try { abortRef.current.abort(); } catch {} }',
     'if (pid) stoppedPidsRef.current.add(String(pid));',
     'backgroundPidRef.current = null;',
-    'await stopTurnAndWait({ pid, owner });',
+    'await stopTurnAndWait({ pid, owner, withdrawUuids, cancelQueued });',
   ].map((s) => STOP_FN.indexOf(s));
   assert.ok(seq.every((i, k) => i > 0 && (k === 0 || i > seq[k - 1])), `共用段顺序 ${seq.join(' / ')}`);
   assert.ok(!RB.includes('await stopTurnAndWait('), '回退里不再另写一份停回合');
@@ -221,16 +225,17 @@ await t('3 「正在停止」提示:两处显示都用常量 + 时长,回滚成�
 // 页面用例在 tests/acceptance/r211-checkpoint-restore-stop/;这里钉顺序与出口。
 const CP_AT = A.indexOf('const restoreCheckpoint = useCallback');
 const CP = A.slice(CP_AT, A.indexOf('// r211:手机抽屉里的时间线', CP_AT));
-await t('3 时间线回到快照:确认 → 互斥 → 挂标记 → 先停(共用段)→ 还原文件 → 带重试裁剪;finally 撤提示、清标记', async () => {
+await t('3 时间线回到快照:确认 → 互斥 → 挂标记 → 预览 → 先停(共用段)→ 带重试提交 → 还原文件;finally 撤提示、清标记', async () => {
   assert.ok(CP_AT > A.indexOf('useEffect(() => { handleRollbackRef.current = handleRollback; }') && CP.length > 0, '取不到 restoreCheckpoint');
   const seq = [
     'if (!(await confirmDialog(askText, { danger: true }))) return false;',
     'if (rollbackBusyFor(rollbackBusyRef.current, rbKey)) {',
     'rollbackBusyRef.current = rbBusy;',
-    'if (paneStillOn(rbKey)) await stopTurnForRollback({ pid: runningPidHere(), ownerKey: rbKey, sessionId });',
-    'await fetch(`/api/checkpoints/${sessionId}/restore`',
+    "await previewHistoryOp(sessionId, 'trim', trimParams)",
+    'if (paneStillOn(rbKey)) await stopTurnForRollback({ pid: runningPidHere(), ownerKey: rbKey, sessionId, withdrawUuids: cpWithdrawUuids, cancelQueued: cancelQueuedFor(pv.preview) });',
     // r216:锚点由 trimAnchorForCheckpoint(entry) 给:新条目按消息编号,旧条目照旧 fromTimestamp(见 check-r216-rollback-anchor)
-    "await runHistoryOpSettled(sessionId, 'trim', { projectHash, ...trimAnchor });",
+    "await runHistoryOpSettled(sessionId, 'trim', trimParams);",
+    'const filesOk = await restoreFiles();',
     '} finally {',
   ].map((s) => CP.indexOf(s));
   assert.ok(seq.every((i, k) => i > 0 && (k === 0 || i > seq[k - 1])), `顺序 ${seq.join(' / ')}`);

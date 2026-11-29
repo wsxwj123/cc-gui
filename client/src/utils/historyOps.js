@@ -60,6 +60,32 @@ export async function runHistoryOp(sessionId, op, params = {}) {
   return { ok: true, status: submit.status, data, preview: preview.body, sessionReset: data.resultSessionId === null };
 }
 
+/**
+ * r217:回退类操作的第一步「预览」(接口 3.1.2、3.2 ①):dryRun:true、probe:true —— 服务端在预览里起一次命令行校验,
+ * 确定性的拒绝(命令行不接受、压缩之前、页面没见过的新内容等)在停回合、撤回、还原文件之前就返回。预览本身不改任何东西。
+ * 返回 {ok:true, status, preview(预览应答)} 或 {ok:false, stage:'preview', status, code, error, detail?}(与 runHistoryOp
+ * 的预览失败同形,trimFailureReason 认得)。提交仍走 runHistoryOp / runHistoryOpSettled(它们的预览不带 probe,提交总会校验)。
+ */
+export async function previewHistoryOp(sessionId, op, params = {}) {
+  const url = `/api/sessions/${encodeURIComponent(sessionId)}/${encodeURIComponent(op)}`;
+  const preview = await postJson(url, { ...params, dryRun: true, probe: true });
+  if (preview.status !== 200 || !preview.body?.previewToken) {
+    return {
+      ok: false, stage: 'preview', status: preview.status,
+      code: preview.body?.code || null,
+      error: preview.body?.error || `预览失败（HTTP ${preview.status}）`,
+      ...(typeof preview.body?.detail === 'string' ? { detail: preview.body.detail } : {}),
+    };
+  }
+  return { ok: true, status: preview.status, preview: preview.body };
+}
+
+// r217(接口 3.2):停回合要不要带 cancelQueued —— 预览的 report.target 是 turn、fold 或 before-tool(目标已写进记录)时带。
+const CANCEL_QUEUED_TARGETS = Object.freeze(['turn', 'fold', 'before-tool']);
+export function cancelQueuedFor(preview) {
+  return CANCEL_QUEUED_TARGETS.includes(preview?.report?.target);
+}
+
 // ── r188:回滚类操作「先停、等它停稳、再动磁盘」的两个小步骤(不依赖组件状态,便于单测)──────────
 // 后端在回合进行中一律拒绝裁剪(409 SESSION_RUNNING);回合停下后进程退出时可能再追加一笔收尾记录,
 // 预览与提交之间文件变了会回 409 SESSION_CHANGED。这两种重新预览再提交即可,其它失败不重试。
@@ -89,17 +115,23 @@ export function rollbackBusyFor(busy, key) {
  * 发停止请求并等它回话,最多等 maxWaitMs(绝不无限等控制类调用;回话更晚也不要紧,裁剪重试会接着等)。
  * 带 owner 时后端走「停下后等回合记录结算再回话」那条路;owner 只传能证明属于这个 pid 的身份
  * (resolveStopOwner 给出的),给不出就不带。身份不符后端回 409 且不停,此时补发一次不带身份的。
+ * r217(接口 3.4):回退类操作另带 withdrawUuids(非空数组才带)与 cancelQueued(为 true 才带);都不带时请求体与改动前相同。
+ * 身份不符的 409 服务端什么都没做(也没撤回),补发的那次照样带上这两项。
  * 返回 { sent, replied }。pid 为空时什么都不发、不等。
  */
-export async function stopTurnAndWait({ pid, owner = null, fetchImpl, maxWaitMs = STOP_WAIT_MAX_MS } = {}) {
+export async function stopTurnAndWait({ pid, owner = null, fetchImpl, maxWaitMs = STOP_WAIT_MAX_MS, withdrawUuids = null, cancelQueued = false } = {}) {
   if (!pid) return { sent: false, replied: false };
   const doFetch = fetchImpl || ((...a) => fetch(...a));
   const url = `/api/chat/${pid}/stop`;
   const init = (body) => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const extra = {
+    ...(Array.isArray(withdrawUuids) && withdrawUuids.length ? { withdrawUuids } : {}),
+    ...(cancelQueued === true ? { cancelQueued: true } : {}),
+  };
   let replied = false;
   const req = Promise.resolve()
-    .then(() => doFetch(url, init(owner ? { hard: true, owner } : { hard: true })))
-    .then((r) => (owner && r && r.status === 409 ? doFetch(url, init({ hard: true })) : r))
+    .then(() => doFetch(url, init({ ...(owner ? { hard: true, owner } : { hard: true }), ...extra })))
+    .then((r) => (owner && r && r.status === 409 ? doFetch(url, init({ hard: true, ...extra })) : r))
     .then(() => { replied = true; }, () => { replied = true; });
   let timer = null;
   await Promise.race([req, new Promise((r) => { timer = setTimeout(r, maxWaitMs); })]);
@@ -128,6 +160,13 @@ const TRIM_FAILURE_REASONS = Object.freeze({
   SESSION_RUNNING: '原因：这一轮还没停下来（会话里可能有后台任务在跑）。稍等几秒再点一次回滚。',
   SESSION_NOT_FOUND: '原因：会话记录里找不到这条消息。',
   SESSION_CHANGED: '原因：裁剪时会话记录还在写入新内容。稍等几秒再点一次回滚。',
+  // r217(接口 3.2):原生回退的几种失败
+  SESSION_REWIND_REJECTED: '原因：命令行拒绝了这次回退（要丢弃的部分含有这一轮之外的内容，例如回合中途并入的消息）。',
+  SESSION_REWIND_BEFORE_COMPACT: '原因：这条消息在最近一次压缩之前，命令行只能从压缩之后续接。',
+  SESSION_REWIND_UNSUPPORTED: '原因：当前命令行版本不支持原生回退，请升级到 2.1.318 或更新的版本。',
+  SESSION_REWIND_UNCONFIRMED: '原因：命令行没有确认这次回退，请稍后再试。',
+  SESSION_REWIND_MISMATCH: '原因：命令行与 CC-GUI 对当前对话的判断不一致，请重新打开这个会话后再试。',
+  SESSION_VIEW_STALE: '原因：会话里有页面还没显示的新内容，请重新打开这个会话后再回退。',
 });
 
 /**
@@ -145,6 +184,11 @@ export function trimFailureReason(failure) {
   if (code) return `原因：${error}（代码 ${code}）。`;
   return `原因：${error}${/[。？！.?!]$/.test(error) ? '' : '。'}`;
 }
+
+// r217(接口 3.2):带回退点发送时命令行没有按回退点续接(服务端已删回退点,发送流里先来一行 cgui_rewind_cleared)。
+export const REWIND_CLEARED_NOTICE = '回退没有生效：命令行没有按回退点续接，对话已恢复为回退前的内容，这条消息没有发出。';
+// r217(接口 3.2):回到压缩之前的检查点时的确认(按钮「只还原文件」「取消」)。
+export const CHECKPOINT_BEFORE_COMPACT_CONFIRM = '这条检查点在最近一次压缩之前，对话不能回退。只还原文件吗？';
 
 // r206:回滚时裁剪请求已成功(会话记录已经裁好),是请求回来之后页面接着处理(会话被裁空 → 转成新草稿)时出错。
 // 这不是裁剪失败,黄字不说「裁剪失败」「会话记录没有改动」;原定的重发不发,并提示刷新(页面可能和磁盘对不上)。

@@ -22,7 +22,8 @@ const dropComments = (s) => s.split('\n').filter((l) => !/^\s*\/\//.test(l)).joi
   const imp = /import \{([^}]*)\} from '\.\/utils\/messageAnchor\.js';/.exec(A);
   ok(imp, 'App.jsx 导入 messageAnchor.js');
   const names = new Set(imp[1].split(',').map((s) => s.trim()).filter(Boolean));
-  for (const n of ['newMessageUuid', 'prevPromptUuidOf', 'trackDelivery', 'waitDeliveryGate', 'untrackDelivery']) ok(names.has(n), `导入了 ${n}`);
+  for (const n of ['newMessageUuid', 'trackDelivery', 'waitDeliveryGate', 'untrackDelivery']) ok(names.has(n), `导入了 ${n}`);
+  ok(!names.has('prevPromptUuidOf') && !A.includes('prevPromptUuidOf') && !A.includes('userPrevPromptUuid'), 'r217:页面不再取、不再发 prevPromptUuid');
 
   const head = 'const handleSend = useCallback(async (prompt, opts = {}) => {';
   const hs = A.indexOf(head);
@@ -33,9 +34,8 @@ const dropComments = (s) => s.split('\n').filter((l) => !/^\s*\/\//.test(l)).joi
 
   // 生成:只在带气泡的那一段里、只一次;顺序 = chat-user 临时编号 → 新编号 → 前一条编号 → 登记 → 定义并推入气泡
   const GEN = 'userMessageUuid = newMessageUuid();';
-  const PREV = 'userPrevPromptUuid = selectedSession?.sessionId ? prevPromptUuidOf(chatMessagesRef.current, originMessagesAtStart) : null;';
   const TRACK = 'trackDelivery(userMessageUuid);';
-  const seq = ["userMsgUuid = 'chat-user-' + Date.now();", GEN, PREV, TRACK, 'const pushBubble = () => {', 'if (!deferBubbleForAsk) pushBubble();'].map((s) => at(s));
+  const seq = ["userMsgUuid = 'chat-user-' + Date.now();", GEN, TRACK, 'const pushBubble = () => {', 'if (!deferBubbleForAsk) pushBubble();'].map((s) => at(s));
   ok(seq.every((i, k) => i > 0 && (k === 0 || i > seq[k - 1])), `生成顺序 ${seq.join(' / ')}`);
   eq(H.split(GEN).length - 1, 1, '编号只生成一次');
   eq((H.match(/(?<!let )\buserMessageUuid = /g) || []).length, 1, 'userMessageUuid 只赋值一次(除声明外)');
@@ -47,10 +47,10 @@ const dropComments = (s) => s.split('\n').filter((l) => !/^\s*\/\//.test(l)).joi
   const bubble = H.slice(at('const pushBubble = () => {'), at('if (!paneStillOn(bubbleOwnerKey))'));
   ok(bubble.includes("uuid: userMsgUuid, type: 'user'") && bubble.includes('timestamp: userMsgTimestamp'), '气泡原有 uuid / timestamp 不变');
   ok(bubble.includes('messageUuid: userMessageUuid,'), '气泡带 messageUuid');
-  ok(bubble.includes('...(userPrevPromptUuid ? { prevPromptUuid: userPrevPromptUuid } : {}),'), '取得到时气泡带 prevPromptUuid');
+  ok(!bubble.includes('prevPromptUuid'), 'r217:气泡不带 prevPromptUuid');
   const snap = H.slice(at('const sha = await preflightLargeSnapshot({'), at('}, snapshotDeps);'));
   ok(snap.includes('clientMessageId: userMsgUuid,') && snap.includes('messageTimestamp: userMsgTimestamp,'), '发送前快照原有字段不变');
-  ok(snap.includes('messageUuid: userMessageUuid,') && snap.includes('prevPromptUuid: userPrevPromptUuid || undefined,'), '发送前快照带同一个编号与前一条编号');
+  ok(snap.includes('messageUuid: userMessageUuid,') && !snap.includes('prevPromptUuid'), 'r217:发送前快照带同一个编号,不带前一条编号');
   const late = H.slice(at('// 首条消息补拍 checkpoint'), at("fetch('/api/checkpoints', {", at('// 首条消息补拍 checkpoint')));
   ok(late.length > 0 && late.includes('messageUuid: userMessageUuid || undefined,'), '草稿首发补拍快照带同一个编号');
   const call = H.slice(at('const _chatReq = buildChatRequestBody({'), at('});', at('const _chatReq = buildChatRequestBody({')));
