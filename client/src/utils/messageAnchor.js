@@ -85,25 +85,27 @@ function liveSteerIndex(targetMsg, steers) {
  * 只在本地消息里 → 从它起的本地消息;两处都找不到 → null。不符合 1–128 位字母、数字、_、- 的编号不带(服务端对它整个回 400);
  * 一个都没有、或超过 500 个 → null(不给)。
  * r217(接口 3.2):liveSteers(可省略)与 withdrawUuidsFrom 的第三个参数是同一份(已被并入接口接受、读历史里还没有的并入条目
- * { steerId },按显示顺序)。只在两处列表都找不到目标时才看它:目标是其中一条并入气泡(steered)→ 它及其后的并入编号(这类气泡
- * 画在正在跑的那一轮里,排在全部本地消息之后,其后只有别的并入);否则仍为 null。目标在两处列表里找得到时结果与改动前相同。
+ * { steerId },按显示顺序)。这类气泡画在正在跑的那一轮里,排在全部本地消息之后:目标在历史或本地列表里 → 上面的结果之后接上
+ * 全部并入编号;两处都找不到、而目标是其中一条并入气泡(steered)→ 它及其后的并入编号;否则仍为 null。合计照样按显示顺序去重、
+ * 超过 500 个不给。不传 liveSteers 时结果与改动前相同。
  */
 export function seenUuidsFrom(targetMsg, localMessages, persistedMessages, liveSteers) {
   const local = Array.isArray(localMessages) ? localMessages : [];
   const persisted = Array.isArray(persistedMessages) ? persistedMessages : [];
   if (!targetMsg) return null;
+  const steers = Array.isArray(liveSteers) ? liveSteers : [];
+  // 并入气泡的 uuid 就是并入编号(交给命令行时的编号),与 App.jsx renderSteerBubble 画气泡时同一个取法。
+  const steerBubblesFrom = (from) => steers.slice(from).map((s) => ({ type: 'user', uuid: s?.steerId }));
   let shown;
   const pi = persisted.findIndex((m) => isSameMessage(m, targetMsg));
-  if (pi !== -1) shown = [...persisted.slice(pi), ...local];
+  if (pi !== -1) shown = [...persisted.slice(pi), ...local, ...steerBubblesFrom(0)];
   else {
     const li = local.findIndex((m) => isSameMessage(m, targetMsg));
-    if (li !== -1) shown = local.slice(li);
+    if (li !== -1) shown = [...local.slice(li), ...steerBubblesFrom(0)];
     else {
-      const steers = Array.isArray(liveSteers) ? liveSteers : [];
       const si = liveSteerIndex(targetMsg, steers);
       if (si === -1) return null;
-      // 并入气泡的 uuid 就是并入编号(交给命令行时的编号),与 App.jsx renderSteerBubble 画气泡时同一个取法。
-      shown = steers.slice(si).map((s) => ({ type: 'user', uuid: s?.steerId }));
+      shown = steerBubblesFrom(si);
     }
   }
   const ids = [];

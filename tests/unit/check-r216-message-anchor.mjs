@@ -134,8 +134,21 @@ const REC = '3e1f0c55-7b2a-4d19-a0e3-5c6d7e8f9a01'; // 命令行自己起的记�
   eq(seenUuidsFrom({ type: 'user', uuid: S1 }, local, persisted, steers), null, 'seen:不是 steered 的目标不按并入认,仍为 null');
   eq(seenUuidsFrom({ type: 'user', uuid: newMessageUuid(), steered: true }, local, persisted, steers), null, 'seen:队列里也没有这条并入 → null');
   eq(seenUuidsFrom({ type: 'user', uuid: S1, steered: true }, local, persisted), null, 'seen:省略第四个参数:与改动前相同(null)');
-  eq(seenUuidsFrom(h2, local, persisted, steers), ['rec-2', M2, M3], 'seen:目标在历史里:结果与改动前相同,不加并入');
-  eq(seenUuidsFrom(l2, local, persisted, steers), [M3], 'seen:目标是本地气泡:结果与改动前相同,不加并入');
+  // 目标在历史或本地列表里:现有结果之后接上全部并入编号(并入气泡显示在本地消息之后)
+  eq(seenUuidsFrom(h2, local, persisted, steers), ['rec-2', M2, M3, S1, S2], 'seen:目标在历史里、其后有已并入未刷新的并入气泡 → 结果带上它们');
+  eq(seenUuidsFrom(l2, local, persisted, steers), [M3, S1, S2], 'seen:目标是本地气泡 → 从它起的本地消息之后接上并入编号');
+  eq(seenUuidsFrom({ messageUuid: M2 }, local, persisted, steers), [M2, M3, S1, S2], 'seen:按消息编号认出的目标同样接上');
+  eq(seenUuidsFrom(h2, [...local, { type: 'user', uuid: S1 }], persisted, steers), ['rec-2', M2, M3, S1, S2], 'seen:已在结果里的并入编号不重复');
+  eq(seenUuidsFrom(h2, local, persisted, [{ steerId: 'bad id' }, null, { steerId: S2 }]), ['rec-2', M2, M3, S2], 'seen:不合格的并入编号不带');
+  const before = [[h2, ['rec-2', M2, M3]], [l2, [M3]], [{ messageUuid: M2 }, [M2, M3]], [{ uuid: 'chat-user-9', messageUuid: 'rec-2' }, ['rec-2', M2, M3]],
+    [{ uuid: 'nope' }, null], [{ type: 'user', uuid: S1, steered: true }, null]];
+  for (const [t, want] of before) {
+    eq([seenUuidsFrom(t, local, persisted), seenUuidsFrom(t, local, persisted, undefined), seenUuidsFrom(t, local, persisted, [])], [want, want, want],
+      `seen:不传(或传空)第四个参数:与改动前逐项相同 ${JSON.stringify(t)}`);
+  }
+  eq(seenUuidsFrom(a1, [], [h1, a1], steers), [S1, S2], 'seen:目标之后只有并入气泡时只带并入编号');
+  eq(seenUuidsFrom(many[1], [], many, [{ steerId: S1 }]), null, 'seen:历史 500 个 + 1 个并入,合计超过 500 → null');
+  eq(seenUuidsFrom(many[2], [], many, [{ steerId: S1 }]).length, 500, 'seen:历史 499 个 + 1 个并入,合计恰 500 照给');
   eq(seenUuidsFrom({ type: 'user', uuid: S1, steered: true }, [], [], [{ steerId: S1 }, { steerId: 'bad id' }, null, { steerId: S1 }, { steerId: S2 }]), [S1, S2], 'seen:不合格的编号不带,去重');
   const manySeen = [{ steerId: S1 }, ...Array.from({ length: 500 }, () => ({ steerId: newMessageUuid() }))];
   eq(seenUuidsFrom({ type: 'user', uuid: S1, steered: true }, [], [], manySeen), null, 'seen:并入编号超过 500 个 → null(不给)');
