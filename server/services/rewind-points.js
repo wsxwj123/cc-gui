@@ -17,17 +17,20 @@ export const REWIND_PENDING_ERROR = '这个会话有一次回退要等下一条�
 // 每次调用时取家目录(不在模块加载时定死),与 os.homedir() 的当前值一致。
 const pointsDir = () => join(homedir(), '.claude-gui', 'rewind-points');
 const isSessionId = (v) => typeof v === 'string' && isSessionIdShape(v);
+// 会话编号的格式接受大写,而 macOS 与 Windows 的文件名不分大小写:大写编号写出的回退点与小写读取落在同一个文件,
+// 记下的 sessionId 却对不上,回退点被判无效、在下一轮复查时被删,回退悄悄不生效。路径、记录与比较一律按小写编号。
+const lowerId = (v) => v.toLowerCase();
 
 /** 回退点文件路径;会话编号不合格(含路径分隔符、点、非字符串等)返回 null,不拼路径。 */
 export function rewindPointPath(sessionId) {
-  return isSessionId(sessionId) ? join(pointsDir(), `${sessionId}.json`) : null;
+  return isSessionId(sessionId) ? join(pointsDir(), `${lowerId(sessionId)}.json`) : null;
 }
 
-/** 文件级有效性:v === 1、sessionId 与文件名(参数)一致、各编号字段符合 REF_ID(dropsTurnUuid 可为 null)。 */
+/** 文件级有效性:v === 1、sessionId 与文件名(参数)一致(不分大小写)、各编号字段符合 REF_ID(dropsTurnUuid 可为 null)。 */
 export function isRewindPointWellFormed(point, sessionId) {
   if (!point || typeof point !== 'object' || Array.isArray(point)) return false;
   if (point.v !== 1) return false;
-  if (!isSessionId(sessionId) || point.sessionId !== sessionId) return false;
+  if (!isSessionId(sessionId) || !isSessionId(point.sessionId) || lowerId(point.sessionId) !== lowerId(sessionId)) return false;
   if (!isRefId(point.targetUuid) || !isRefId(point.forkAtUuid) || !isRefId(point.leafUuid)) return false;
   return point.dropsTurnUuid === null || isRefId(point.dropsTurnUuid);
 }
@@ -46,11 +49,11 @@ export function readRewindPoint(sessionId) {
   }
 }
 
-/** 写回退点(覆盖本会话原有的)。格式不合格直接拒绝;任何一步失败都删掉临时文件并抛出,原有文件不受影响。 */
+/** 写回退点(覆盖本会话原有的)。格式不合格直接拒绝;记下的 sessionId 换成小写;任何一步失败都删掉临时文件并抛出,原有文件不受影响。 */
 export async function writeRewindPoint(point) {
-  const sessionId = point?.sessionId;
-  const file = rewindPointPath(sessionId);
-  if (!file || !isRewindPointWellFormed(point, sessionId)) throw new Error('回退点格式不合格,没有写入');
+  const file = rewindPointPath(point?.sessionId);
+  if (!file || !isRewindPointWellFormed(point, point.sessionId)) throw new Error('回退点格式不合格,没有写入');
+  const sessionId = lowerId(point.sessionId);
   const dir = pointsDir();
   await mkdir(dir, { recursive: true, mode: 0o700 });
   await chmod(dir, 0o700); // 目录早已存在时 mkdir 不改权限
@@ -59,7 +62,7 @@ export async function writeRewindPoint(point) {
   let handle = null;
   try {
     handle = await open(tmp, 'wx', 0o600);
-    await handle.writeFile(JSON.stringify(point), 'utf8');
+    await handle.writeFile(JSON.stringify({ ...point, sessionId }), 'utf8');
     await handle.sync();
     await handle.close();
     handle = null;

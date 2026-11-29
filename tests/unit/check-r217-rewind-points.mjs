@@ -93,6 +93,28 @@ await check('isRewindPointWellFormed 逐条:v、sessionId 与文件名、四个�
   assert.equal(rp.isRewindPointWellFormed(p, undefined), false); assert.equal(rp.isRewindPointWellFormed({ ...p, sessionId: 'abc' }, 'abc'), false);
 });
 
+await check('会话号大小写:大写编号写入 → 落在小写文件名、记下小写编号,用小写读出判有效;小写写入用大写读出也判有效;大写删除删掉同一个文件', async () => {
+  const lower = rid(); const upper = lower.toUpperCase();
+  await rp.writeRewindPoint(pointFor(upper));
+  assert.equal(rp.rewindPointPath(upper), path.join(DIR, `${lower}.json`));
+  assert.ok(fs.readdirSync(DIR).includes(`${lower}.json`), '文件名应为小写编号');
+  const got = rp.readRewindPoint(lower);
+  assert.equal(got?.sessionId, lower, '记下的 sessionId 应为小写');
+  assert.equal(rp.isRewindPointWellFormed(got, lower), true); assert.equal(rp.isRewindPointWellFormed(got, upper), true);
+  assert.deepEqual(rp.readRewindPoint(upper), got);
+  await rp.deleteRewindPoint(upper);
+  assert.equal(fs.existsSync(path.join(DIR, `${lower}.json`)), false, '大写编号删除应删掉小写文件');
+  const sid2 = rid(); const p2 = pointFor(sid2);
+  await rp.writeRewindPoint(p2);
+  const back = rp.readRewindPoint(sid2.toUpperCase());
+  assert.deepEqual(back, p2); assert.equal(rp.isRewindPointWellFormed(back, sid2.toUpperCase()), true);
+  // 记录里是大写编号(旧写法写出的)也按同一会话认
+  assert.equal(rp.isRewindPointWellFormed({ ...p2, sessionId: sid2.toUpperCase() }, sid2), true);
+  assert.equal(rp.isRewindPointWellFormed({ ...p2, sessionId: rid() }, sid2), false, '别的会话号仍判无效');
+  await rp.deleteRewindPoint(sid2);
+  assert.deepEqual(leftovers(lower), []);
+});
+
 fs.rmSync(home, { recursive: true, force: true }); // 只删本次 mkdtemp 建的临时目录
 const failed = results.filter((ok) => !ok).length;
 console.log(`\ncheck-r217-rewind-points: ${results.length - failed} passed, ${failed} failed`);
