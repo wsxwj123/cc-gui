@@ -141,6 +141,7 @@ for (const f of spikeFiles) {
     writeSession(sid, rewritten);
     const sdkMessages = await reader.readCurrentBranch(sid, rewritten);
     assert.ok(Array.isArray(sdkMessages) && sdkMessages.length, '开发包应读得到');
+    assert.equal(br.sdkBranchForeignTo(rewritten, sdkMessages), false, '真实命令行写的会话,读到它自己的当前分支不应判成不属于');
     const { hiddenUuids } = br.branchFilter(rewritten, { sdkMessages });
     if (mustHide) assert.ok(hiddenUuids.size > 0, '回退后又发过消息的会话应有被去掉的记录');
     const out = await read(sid);
@@ -254,6 +255,67 @@ await check('工作目录已删除、另一个项目目录里还有旧份:同开
   assert.equal(await reader.sdkReadDirFor(newRecs, newFile), newCwd, '原路径换算对得上,应给 dir');
   assert.deepEqual((await reader.readCurrentBranch(sid, newRecs, newFile)).map((m) => m.uuid), all, '应读到这份的当前分支');
   assert.deepEqual(shownUuids(await reader.getSessionMessages(sid, path.basename(path.dirname(newFile)))), all, '读历史应显示这份的全部消息');
+  const own = await sdkModule.getSessionMessages(sid, { dir: newCwd, includeSystemMessages: true });
+  assert.equal(br.sdkBranchForeignTo(newRecs, own), false, '这份自己的当前分支不判成不属于');
+  assert.equal(br.sdkBranchForeignTo(newRecs, await sdkReadNoDir(sid)), true, '旧份只到这份的前一段:判成不属于');
+  assert.equal(br.sdkBranchForeignTo(newRecs.slice(0, 2), own), true, '反过来:结果里有这份没有的编号,判成不属于');
+});
+await check('不给 dir 读到别的项目目录里的另一份:readCurrentBranch 返回 null(与读取失败同一口径),读历史一条不藏', async () => {
+  const tag = rid().slice(0, 8);
+  const oldCwd = path.join(home, `dup-${tag}`, 'a-old'); const target = path.join(home, `dup-${tag}`, 'm-target');
+  const link = path.join(home, `dup-${tag}`, 'z-link');
+  fs.mkdirSync(oldCwd, { recursive: true }); fs.mkdirSync(target, { recursive: true }); fs.symlinkSync(target, link);
+  const { sid, newRecs, newFile, ids } = twoCopies(oldCwd, link);
+  assert.equal(await reader.sdkReadDirFor(newRecs, newFile), undefined, '前提:cwd 是符号链接、真实路径对不上,不给 dir');
+  assert.deepEqual((await sdkReadNoDir(sid)).map((m) => m.uuid), [ids.u1, ids.a1], '前提:不给 dir 时开发包读到的是旧份');
+  assert.equal(await reader.readCurrentBranch(sid, newRecs, newFile), null, '读到的不属于这份,应返回 null');
+  assert.deepEqual(shownUuids(await reader.getSessionMessages(sid, path.basename(path.dirname(newFile)))), [ids.u1, ids.a1, ids.u2, ids.a2], '读历史一条不藏');
+  const [x1, x2] = [rid(), rid()];
+  const forked = [{ uuid: ids.u1, type: 'user' }, { uuid: ids.a1, type: 'assistant' }, { uuid: x1, type: 'user' }, { uuid: x2, type: 'assistant' }];
+  assert.equal(br.sdkBranchForeignTo(newRecs, forked), true, '那一份与这份分了叉:判成不属于');
+  assert.equal(br.sdkBranchForeignTo(newRecs, []), false, '空结果不判(交给 sdk-empty)');
+  assert.equal(br.sdkBranchForeignTo(newRecs, null), false);
+});
+
+// A1 那六种没有分支的会话形态(普通多轮 / 并行工具 / 并入 / 压缩 / 被中断 / 接口报错重试),记录构造同 helpers/fixtures.mjs
+function formRecords(sid) {
+  const b = builders(sid);
+  const base = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd: WS, sessionId: sid, version: '2.1.331', gitBranch: '' };
+  const usage = { input_tokens: 10, output_tokens: 1 };
+  const asstAs = (uuid, parent, text, msgId) => { const r = b.asst(uuid, parent, text); r.message.id = msgId; return r; };
+  const toolUse = (uuid, parent, toolId, msgId) => ({ ...base, parentUuid: parent, type: 'assistant', uuid, timestamp: ts(), message: { id: msgId || `msg_${uuid}`, type: 'message', role: 'assistant', model: 'claude-sonnet-4-6', content: [{ type: 'tool_use', id: toolId, name: 'Bash', input: { command: 'echo hi' } }], stop_reason: 'tool_use', usage } });
+  const toolResult = (uuid, parent, toolId) => ({ ...base, parentUuid: parent, type: 'user', uuid, timestamp: ts(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: 'hi', is_error: false }] }, toolUseResult: { stdout: 'hi' } });
+  const d = () => rid();
+  const [u1, a1, u2, a2, u3, a3, x, e1] = Array.from({ length: 8 }, d);
+  const [r1, r2, r3, t1, t2, tu, tr, att, q, bd, sm] = Array.from({ length: 11 }, d);
+  return {
+    plain: [b.user(u1, null, '问1'), b.asst(a1, u1, '答1'), b.user(u2, a1, '问2'), b.asst(a2, u2, '答2'), b.user(u3, a2, '问3'), b.asst(a3, u3, '答3')],
+    parallel: [b.user(u1, null, '并行工具问'), asstAs(r1, u1, '先说一句', 'msg_par'), toolUse(r2, r1, 'toolu_pa', 'msg_par'), toolUse(r3, r2, 'toolu_pb', 'msg_par'),
+      toolResult(t1, r3, 'toolu_pa'), toolResult(t2, t1, 'toolu_pb'), b.asst(a2, t2, '并行完成')],
+    fold: [b.user(u1, null, '带并入的问'), toolUse(tu, u1, 'toolu_f'), toolResult(tr, tu, 'toolu_f'),
+      { ...base, parentUuid: tr, type: 'attachment', uuid: att, timestamp: ts(), attachment: { type: 'queued_command', prompt: '回合中并入的话', source_uuid: q } }, b.asst(a2, att, '并入后的回答')],
+    compact: [b.user(u1, null, '问1'), b.asst(a1, u1, '答1'),
+      { ...base, parentUuid: null, type: 'system', subtype: 'compact_boundary', uuid: bd, timestamp: ts(), content: 'Conversation compacted', isMeta: false, compactMetadata: { trigger: 'manual', preTokens: 1000 } },
+      { ...base, parentUuid: bd, type: 'user', uuid: sm, timestamp: ts(), isCompactSummary: true, message: { role: 'user', content: '摘要:之前的对话已压缩。' } }, b.user(u2, sm, '压缩后的问'), b.asst(a2, u2, '压缩后的答')],
+    interrupted: [b.user(u1, null, '被中断的问'), b.asst(a1, u1, '说到一半'), b.user(x, a1, [{ type: 'text', text: '[Request interrupted by user]' }]), b.user(u2, x, '中断之后的问'), b.asst(a2, u2, '中断之后的答')],
+    apierror: [b.user(u1, null, '会遇到接口报错的问'), { ...b.asst(e1, u1, 'API Error: 529 overloaded_error'), isApiErrorMessage: true, error: 'unknown' }, b.user(u2, e1, '会遇到接口报错的问'), b.asst(a2, u2, '重试成功')],
+  };
+}
+await check('只有一份记录时故意不给 dir:A1 六种形态都读出与给 dir 时相同的当前分支,不判成不属于', async () => {
+  for (const name of ['plain', 'parallel', 'fold', 'compact', 'interrupted', 'apierror']) {
+    const sid = rid();
+    const recs = formRecords(sid)[name];
+    writeSession(sid, recs);
+    const file = path.join(PROJ, `${sid}.jsonl`);
+    const withDir = await reader.readCurrentBranch(sid, recs, file);
+    assert.ok(Array.isArray(withDir) && withDir.length > 0, `${name}:给 dir 应读得到`);
+    assert.equal(br.sdkBranchForeignTo(recs, withDir), false, `${name}:自己的当前分支不判成不属于`);
+    const moved = recs.map((r) => (typeof r.cwd === 'string' ? { ...r, cwd: path.join(home, `not-here-${name}`) } : r));
+    assert.equal(await reader.sdkReadDirFor(moved, file), undefined, `${name}:前提:不给 dir`);
+    const noDir = await reader.readCurrentBranch(sid, moved, file);
+    assert.ok(Array.isArray(noDir), `${name}:不给 dir 读到的正确结果不应判成不属于`);
+    assert.deepEqual(noDir.map((m) => m.uuid), withDir.map((m) => m.uuid), `${name}:与给 dir 时相同`);
+  }
 });
 
 fs.rmSync(home, { recursive: true, force: true });

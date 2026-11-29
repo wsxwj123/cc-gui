@@ -21,7 +21,7 @@ import { buildHistoryStats } from '../utils/history-stats.js';
 import { parseWorkflowLaunchText, parseWorkflowTranscriptDir } from '../utils/workflow-progress.js';
 import { scanProfile, PROFILE_VERSION } from './session-profile.js';
 import { getEntry, getRawEntry, putEntry, ensureProjectLoaded, noteScan } from './session-index.js';
-import { branchFilter, sdkDirOf, isRewindPointLive, sdkReadFailureOf } from '../utils/session-branch.js';
+import { branchFilter, sdkDirOf, isRewindPointLive, sdkReadFailureOf, sdkBranchForeignTo } from '../utils/session-branch.js';
 // rewind-points.js 也从本文件取 isSessionIdShape(循环引用);双方都只在调用时用对方的函数声明,模块加载时不调用。
 import { readRewindPoint, isRewindPointWellFormed, rewindPointPath } from './rewind-points.js';
 import { cwdToProjectHash } from '../utils/safe-path.js';
@@ -1623,15 +1623,22 @@ export async function sdkReadDirFor(records, filePath, platform = process.platfo
 /**
  * 开发包 getSessionMessages 读出的当前分支(接口 3.0.3 第 1 步)。dir 按 sdkReadDirFor 取(filePath = 会话文件路径,可省;
  * 省略时同改动前);给了 dir 而读到 0 条时不给 dir 再读一次(开发包按 dir 换算的目录名与会话文件所在目录不一致时返回 0 条、不报错)。
+ * 不给 dir 的读取(第一次就不给,或上面的重读)按会话编号在全部项目目录里找,可能读到别的项目目录里同一编号的另一份:
+ * 判出不属于这份记录(sdkBranchForeignTo)时返回 null,与读取失败同一口径(一条不藏、回退点按无效)。给了 dir 的读取不查。
  * 读取抛错返回 null;日志由用到结果的地方记(branchFilter 自己记一行 [session-branch]),这里不记。
  */
 export async function readCurrentBranch(sessionId, records, filePath) {
   try {
     const { getSessionMessages: sdkRead } = await loadSdk();
     const dir = await sdkReadDirFor(records, filePath);
-    let msgs = await sdkRead(sessionId, { ...(dir ? { dir } : {}), includeSystemMessages: true });
-    if (Array.isArray(msgs) && !msgs.length && dir) msgs = await sdkRead(sessionId, { includeSystemMessages: true });
-    return Array.isArray(msgs) ? msgs : null;
+    if (dir) {
+      const withDir = await sdkRead(sessionId, { dir, includeSystemMessages: true });
+      if (!Array.isArray(withDir)) return null;
+      if (withDir.length) return withDir;
+    }
+    const msgs = await sdkRead(sessionId, { includeSystemMessages: true });
+    if (!Array.isArray(msgs)) return null;
+    return sdkBranchForeignTo(records, msgs) ? null : msgs;
   } catch {
     return null;
   }

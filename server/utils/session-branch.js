@@ -119,6 +119,23 @@ export function sdkReadFailureOf(records, sdkMessages) {
   return sdkFailure(indexRecords(records), sdkMessages);
 }
 
+/**
+ * 不给 dir 读到的开发包结果是否不属于这份记录。开发包不给 dir 时按会话编号在全部项目目录里找,同一编号在别的项目目录里
+ * 还有一份(会话被复制进工作树的项目目录接着写)时可能读到那一份。满足其一即判为不属于:
+ * ① 结果里有这份记录没有的编号(带编号记录的 uuid、并入附件的 uuid 与并入编号都算有):那一份有这份没有的记录;
+ * ② 这份记录里位置最后的一条普通对话记录不在结果里:那一份只到这份的前一段,或与这份分了叉。开发包取当前分支时从位置最
+ *    靠后的末端往上走,读的若是这份记录,这条记录总在分支上。
+ * 结果不是数组或为空时不判(交给 sdkReadFailureOf)。
+ */
+export function sdkBranchForeignTo(records, sdkMessages) {
+  if (!Array.isArray(sdkMessages) || !sdkMessages.length) return false;
+  const idx = indexRecords(records);
+  const got = sdkUuidSet(sdkMessages);
+  for (const uuid of got) if (!idx.posOf.has(uuid) && !idx.queuedPosOf.has(uuid)) return true;
+  for (let i = idx.list.length - 1; i >= 0; i--) if (isConversation(idx.list[i])) return !got.has(idx.list[i].uuid);
+  return false;
+}
+
 /** 当前分支 L 里有没有提问行(L 中 type 为 user、对应文件记录是提问行);开发包结果不是数组时看文件里有没有提问行。 */
 export function branchHasPrompt(records, sdkMessages) {
   const idx = indexRecords(records);
