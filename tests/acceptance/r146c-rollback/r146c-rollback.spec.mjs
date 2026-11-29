@@ -91,6 +91,34 @@ async function holdHistoryAfterTrim(page, sid) {
   });
   return { held: () => held, release: () => open() };
 }
+/**
+ * 把假时钟停在"此刻稍后一点":此后页面里的定时器都不再自己走,直到 page.clock.resume()。
+ * 原写法(先取 Date.now() 再 pauseAt(now + 1))对往返时延敏感:两次往返之间假时钟已走过 1 毫秒以上时,
+ * 停的时刻成了过去,Playwright 抛 "Cannot fast-forward to the past"。
+ * 新写法:余量 50 / 100 / 200 / 400 毫秒依次试,只在收到这条"停在过去"的错误时才加大余量重试;
+ * 其他错误原样抛出;最后用两次读 Date.now()(间隔 100 毫秒真实时间)确认时钟确实停住了。
+ * 余量只让"此刻已经挂着的定时器"最多提前跑一次(Playwright 对到期定时器只触发一次)。
+ * 要冻住的那一跳("等停止落地再重发")在拉历史放行之后才排上,此刻还不存在,所以不会被提前触发。
+ */
+async function freezeClock(page) {
+  const margins = [50, 100, 200, 400];
+  let lastErr = null;
+  for (const m of margins) {
+    try {
+      await page.clock.pauseAt((await page.evaluate(() => Date.now())) + m);
+      lastErr = null;
+      break;
+    } catch (e) {
+      if (!/Cannot fast-forward to the past/.test(String(e && e.message))) throw e;
+      lastErr = e;
+    }
+  }
+  if (lastErr) throw lastErr;
+  const t1 = await page.evaluate(() => Date.now());
+  await page.waitForTimeout(100);
+  const t2 = await page.evaluate(() => Date.now());
+  if (t1 !== t2) throw new Error(`假时钟没有停住:间隔 100 毫秒真实时间,Date.now() 从 ${t1} 变成 ${t2}`);
+}
 /** 回到 A:输入框里应是 expected,并能看到"重发没有发出"的提示。 */
 async function expectLeftInA(page, A, expected) {
   await switchTo(page, A.mark);
@@ -179,7 +207,7 @@ test.describe('冻住定时器', () => {
     await box.press('Enter');
     await expect.poll(() => h.held(), { message: '裁剪已提交、拉历史应被拦住', timeout: 20_000 }).toBeGreaterThan(0);
     // 冻住定时器(网络与点击照常):拉历史放行后回退走到"等停止落地再重发",它的第一跳定时器被冻住
-    await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1);
+    await freezeClock(page);
     h.release();
     await page.waitForTimeout(1_500);
     await sessionRow(page, Bx.mark).click({ force: true });
