@@ -72,13 +72,23 @@ function isSameMessage(m, target) {
   return typeof mu === 'string' && !!mu && (m.messageUuid === mu || m.uuid === mu);
 }
 
+/** 目标(steered 的并入气泡)在 steers 里的下标:按它的 uuid 或 steerUuid 与条目的 steerId 比(不分大小写);不是并入气泡或找不到 → -1。 */
+function liveSteerIndex(targetMsg, steers) {
+  if (targetMsg?.steered !== true) return -1;
+  const targetIds = [targetMsg.uuid, targetMsg.steerUuid].filter((v) => typeof v === 'string' && v).map((v) => v.toLowerCase());
+  return steers.findIndex((s) => typeof s?.steerId === 'string' && targetIds.includes(s.steerId.toLowerCase()));
+}
+
 /**
  * seenUuids:目标及其后、本窗格显示的每条用户消息的编号(读历史得到的用 uuid;在途气泡用 messageUuid;并入气泡的 uuid 就是交给
  * 命令行时的编号 —— 都是 recordUuidOf),按显示顺序(先已载入的历史、再本地消息)去重。目标在历史里 → 从它起的历史加全部本地消息;
  * 只在本地消息里 → 从它起的本地消息;两处都找不到 → null。不符合 1–128 位字母、数字、_、- 的编号不带(服务端对它整个回 400);
  * 一个都没有、或超过 500 个 → null(不给)。
+ * r217(接口 3.2):liveSteers(可省略)与 withdrawUuidsFrom 的第三个参数是同一份(已被并入接口接受、读历史里还没有的并入条目
+ * { steerId },按显示顺序)。只在两处列表都找不到目标时才看它:目标是其中一条并入气泡(steered)→ 它及其后的并入编号(这类气泡
+ * 画在正在跑的那一轮里,排在全部本地消息之后,其后只有别的并入);否则仍为 null。目标在两处列表里找得到时结果与改动前相同。
  */
-export function seenUuidsFrom(targetMsg, localMessages, persistedMessages) {
+export function seenUuidsFrom(targetMsg, localMessages, persistedMessages, liveSteers) {
   const local = Array.isArray(localMessages) ? localMessages : [];
   const persisted = Array.isArray(persistedMessages) ? persistedMessages : [];
   if (!targetMsg) return null;
@@ -87,8 +97,14 @@ export function seenUuidsFrom(targetMsg, localMessages, persistedMessages) {
   if (pi !== -1) shown = [...persisted.slice(pi), ...local];
   else {
     const li = local.findIndex((m) => isSameMessage(m, targetMsg));
-    if (li === -1) return null;
-    shown = local.slice(li);
+    if (li !== -1) shown = local.slice(li);
+    else {
+      const steers = Array.isArray(liveSteers) ? liveSteers : [];
+      const si = liveSteerIndex(targetMsg, steers);
+      if (si === -1) return null;
+      // 并入气泡的 uuid 就是并入编号(交给命令行时的编号),与 App.jsx renderSteerBubble 画气泡时同一个取法。
+      shown = steers.slice(si).map((s) => ({ type: 'user', uuid: s?.steerId }));
+    }
   }
   const ids = [];
   for (const m of shown) {
@@ -111,10 +127,7 @@ export function withdrawUuidsFrom(targetMsg, localMessages, liveSteers) {
   const local = Array.isArray(localMessages) ? localMessages : [];
   const steers = Array.isArray(liveSteers) ? liveSteers : [];
   if (!targetMsg) return null;
-  const targetIds = [targetMsg.uuid, targetMsg.steerUuid].filter((v) => typeof v === 'string' && v).map((v) => v.toLowerCase());
-  const si = targetMsg.steered === true
-    ? steers.findIndex((s) => typeof s?.steerId === 'string' && targetIds.includes(s.steerId.toLowerCase()))
-    : -1;
+  const si = liveSteerIndex(targetMsg, steers);
   let candidates = [];
   if (si === -1) {
     const li = local.findIndex((m) => isSameMessage(m, targetMsg));

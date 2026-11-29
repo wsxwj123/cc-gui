@@ -9465,7 +9465,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 出口都在下面的 finally 里清掉。(为了局部改动,try 块内的原有代码沿用原缩进。)
     // r216:撤回在途气泡的交付(见 try 开头);提交结束时按结果 settle,没走到那一步的出口在 finally 里按「没有裁剪成功」收尾。
     // r217:页面显示过的、目标及其后的用户消息编号(预览与提交带同一份)与要撤回的在途气泡编号,在第一个等待点之前取。
-    const rbSeenUuids = seenUuidsFrom(msg, chatMessages, messages);
+    // 目标是还在命令行队列里的并入气泡(两处列表都没有它)时,seenUuids 取它及其后的并入编号(第四个参数,见 seenUuidsFrom)。
+    const rbSeenUuids = seenUuidsFrom(msg, chatMessages, messages, liveSteerItemsRef.current);
     const rbWithdrawUuids = withdrawUuidsFrom(msg, chatMessages, liveSteerItemsRef.current);
     let deliveryWithdrawal = null;
     const rbBusy = { key: rbKey }; // 只对发起回退的会话生效(会话被裁空转草稿时下面同步换键)

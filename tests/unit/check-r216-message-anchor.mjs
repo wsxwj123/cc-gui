@@ -127,6 +127,19 @@ const REC = '3e1f0c55-7b2a-4d19-a0e3-5c6d7e8f9a01'; // 命令行自己起的记�
   const manySteers = Array.from({ length: 70 }, () => ({ steerId: newMessageUuid() }));
   const mixed = withdrawUuidsFrom(h2, bubbles.slice(0, 60), manySteers);
   eq(mixed, [...bubbles.slice(0, 60).map((b) => b.messageUuid), ...manySteers.slice(0, 4).map((s) => s.steerId)], '两部分合计最多 64 个');
+  // r217(接口 3.2):回退还在命令行队列里的并入气泡(两处列表都没有它)时,seenUuids = 它及其后的并入编号(第四个参数,可省略)
+  eq(seenUuidsFrom({ type: 'user', uuid: S1, steered: true }, local, persisted, steers), [S1, S2], 'seen:目标是队列里的并入气泡 → 它及其后的并入编号,按显示顺序');
+  eq(seenUuidsFrom({ type: 'user', uuid: S2.toUpperCase(), steered: true }, local, persisted, steers), [S2], 'seen:并入编号不分大小写认目标,带条目上的编号');
+  eq(seenUuidsFrom({ type: 'user', uuid: 'att-9', steerUuid: S1, steered: true }, local, persisted, steers), [S1, S2], 'seen:按 steerUuid 也认得出');
+  eq(seenUuidsFrom({ type: 'user', uuid: S1 }, local, persisted, steers), null, 'seen:不是 steered 的目标不按并入认,仍为 null');
+  eq(seenUuidsFrom({ type: 'user', uuid: newMessageUuid(), steered: true }, local, persisted, steers), null, 'seen:队列里也没有这条并入 → null');
+  eq(seenUuidsFrom({ type: 'user', uuid: S1, steered: true }, local, persisted), null, 'seen:省略第四个参数:与改动前相同(null)');
+  eq(seenUuidsFrom(h2, local, persisted, steers), ['rec-2', M2, M3], 'seen:目标在历史里:结果与改动前相同,不加并入');
+  eq(seenUuidsFrom(l2, local, persisted, steers), [M3], 'seen:目标是本地气泡:结果与改动前相同,不加并入');
+  eq(seenUuidsFrom({ type: 'user', uuid: S1, steered: true }, [], [], [{ steerId: S1 }, { steerId: 'bad id' }, null, { steerId: S1 }, { steerId: S2 }]), [S1, S2], 'seen:不合格的编号不带,去重');
+  const manySeen = [{ steerId: S1 }, ...Array.from({ length: 500 }, () => ({ steerId: newMessageUuid() }))];
+  eq(seenUuidsFrom({ type: 'user', uuid: S1, steered: true }, [], [], manySeen), null, 'seen:并入编号超过 500 个 → null(不给)');
+  eq(seenUuidsFrom({ type: 'user', uuid: S1, steered: true }, [], [], manySeen.slice(0, 500)).length, 500, 'seen:恰 500 个照给');
 }
 
 // ── checkpointResolveParams(接口 3.6.4)──────────────────────────────────────────

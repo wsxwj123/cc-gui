@@ -45,7 +45,7 @@ for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheck
   ok(!code(RB).includes('fromTimestamp'), '回滚不再发 fromTimestamp');
   const iAnchor = at('const trimAnchor = trimAnchorForMessage(msg);');
   ok(iAnchor > 0 && at('const body = trimAnchor ? { projectHash, ...trimAnchor, ...(rbSeenUuids ? { seenUuids: rbSeenUuids } : {}) } : null;') > iAnchor, 'r217:请求体 = projectHash + 锚点 + seenUuids(有才带)');
-  ok(at('const rbSeenUuids = seenUuidsFrom(msg, chatMessages, messages);') > 0 && at('const rbWithdrawUuids = withdrawUuidsFrom(msg, chatMessages, liveSteerItemsRef.current);') > 0, 'r217:seenUuids / withdrawUuids 由 messageAnchor 的两个函数给');
+  ok(at('const rbSeenUuids = seenUuidsFrom(msg, chatMessages, messages, liveSteerItemsRef.current);') > 0 && at('const rbWithdrawUuids = withdrawUuidsFrom(msg, chatMessages, liveSteerItemsRef.current);') > 0, 'r217:seenUuids / withdrawUuids 由 messageAnchor 的两个函数给');
   ok(at("await previewHistoryOp(sel.sessionId, 'trim', body)") > at('} else {', at('if (!body) {')), 'r217:有锚点才预览');
   const nullBranch = RB.slice(at('if (!body) {'), at('} else {', at('if (!body) {')));
   ok(nullBranch.includes('trimFailed = true;') && nullBranch.includes("trimFailure = { code: 'SESSION_NOT_FOUND' };") && !nullBranch.includes('runHistoryOpSettled'),
