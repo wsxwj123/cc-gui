@@ -21,9 +21,9 @@ import { buildHistoryStats } from '../utils/history-stats.js';
 import { parseWorkflowLaunchText, parseWorkflowTranscriptDir } from '../utils/workflow-progress.js';
 import { scanProfile, PROFILE_VERSION } from './session-profile.js';
 import { getEntry, getRawEntry, putEntry, ensureProjectLoaded, noteScan } from './session-index.js';
-import { branchFilter, sdkDirOf, isRewindPointLive } from '../utils/session-branch.js';
+import { branchFilter, sdkDirOf, isRewindPointLive, sdkReadFailureOf } from '../utils/session-branch.js';
 // rewind-points.js 也从本文件取 isSessionIdShape(循环引用);双方都只在调用时用对方的函数声明,模块加载时不调用。
-import { readRewindPoint, isRewindPointWellFormed } from './rewind-points.js';
+import { readRewindPoint, isRewindPointWellFormed, rewindPointPath } from './rewind-points.js';
 
 // r114:Workflow 工具的 tool_result 上附一份 workflowRun —— 前端拉磁盘快照(重建历史
 // 工作流视图)的唯一依据。两个来源:
@@ -1598,6 +1598,23 @@ export async function liveRewindPointOf(sessionId, filePath) {
   let records;
   try { records = await parseJsonl(filePath); } catch { return null; }
   return isRewindPointLive(point, records, await readCurrentBranch(sessionId, records)) ? point : null;
+}
+
+/**
+ * 发送这一轮收到 result 后的复查(接口 3.3 / 3.0.6):回退点此刻该不该删。没有回退点文件 → false;文件级无效(含解析不了)→ true;
+ * 记录级无效 → true;没有会话文件、读不了会话记录、开发包读不到 → false:判不出记录级,不删(同提交时的复查)。
+ */
+export async function rewindPointIsStale(sessionId, filePath) {
+  const file = rewindPointPath(sessionId);
+  if (!file || !existsSync(file)) return false;
+  const point = readRewindPoint(sessionId);
+  if (!point || !isRewindPointWellFormed(point, sessionId)) return true;
+  if (!filePath) return false;
+  let records;
+  try { records = await parseJsonl(filePath); } catch { return false; }
+  const sdkMessages = await readCurrentBranch(sessionId, records);
+  if (!sdkMessages || sdkReadFailureOf(records, sdkMessages)) return false;
+  return !isRewindPointLive(point, records, sdkMessages);
 }
 
 export async function getSessionMessages(sessionId, projectHash, paging = {}) {

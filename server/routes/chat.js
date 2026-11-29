@@ -9,7 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { query, AbortError } from '@anthropic-ai/claude-agent-sdk';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
-import { findSessionFile, readSessionTitles, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult } from '../services/session-reader.js';
+import { findSessionFile, readSessionTitles, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale } from '../services/session-reader.js';
 import { dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
 import { buildAlwaysAllowUpdates, buildDirAuthUpdates } from '../utils/permission-rules.js';
 import { stripInheritedProviderEnv } from '../utils/provider-env.js';
@@ -37,6 +37,7 @@ import { isGiven, isMessageUuid, isMessageWithdrawn, markMessageWithdrawn, messa
 import { cleanChildEnv, stripHostClaudeEnv } from '../utils/child-env.js';
 export { cleanChildEnv, stripHostClaudeEnv };
 import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, registerSlot, unregisterSlot, withdrawUuidsOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf } from '../services/handoff-ledger.js';
+import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 
 // T2: 回合完成 WS 通知。前端切走会话时 SSE fetch 已被 abort(I4 渲染隔离的
 // 切会话 effect),完成信号唯一可靠的来源是服务端。每次收尾(给流发 done、会话转空闲)
@@ -3013,7 +3014,20 @@ async function handleChatPost(req, res) {
       }
     }
   };
-  if (sessionId) {
+  // r217(接口 3.3):会话有有效回退点(3.0.6)→ 这次冷启动从回退点续接、不复用常驻进程。没有回退点文件(或格式不合格)时
+  // 不读会话记录、不多 await,执行顺序与改动前相同。
+  const rewindPoint = sessionId && wellFormedRewindPoint(sessionId) ? await liveRewindPointForSend(sessionId) : null;
+  if (sessionId && rewindPoint) {
+    // 先关掉本会话的常驻空闲进程(做法同复用块里的 'close'),由等待段等它退出;等待期间在忙的进程转成空闲的,同样关掉再等一遍
+    // (两遍的结构同下面 r199 的主流程,只是把复用换成关闭)。之后照常过建进程前的硬闸、冷启动。
+    closeIdleSessionSlots(sessionId);
+    if (await settleSessionSlots(true) === 'handled') return;
+    const idleKeeper = findUsableSessionSlot(sessionId);
+    if (idleKeeper && idleKeeper.slot.idle && !idleKeeper.slot.reservedBy) {
+      closeIdleSessionSlots(sessionId);
+      if (await settleSessionSlots(false) === 'handled') return;
+    }
+  } else if (sessionId) {
     // r199:先试复用空闲进程;不成就等同会话的旧进程收尾(在忙的最多 4 秒)。等到它空闲、还能接消息(没被别的请求选中)
     // → 再走一遍复用,把这条交给它(不另起进程);第二遍只等这一遍里被关掉的进程退出,在忙的不再等,交给下面的硬闸。
     if (await tryReuseIdleSlot() === 'handled') return;
@@ -3278,6 +3292,11 @@ async function handleChatPost(req, res) {
   // --agent 仅新会话首轮(会话级设定,resume 时传会被拒)。
   if (typeof agent === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(agent) && !sessionId) options.agent = agent;
   if (sessionId) options.resume = sessionId;
+  // r217(接口 3.3):冷启动且会话有有效回退点 → 从回退点续接;dropsTurnUuid 不为空(单轮回退)时另带它,由命令行核对丢弃的只有这一轮。
+  if (sessionId && rewindPoint) {
+    options.resumeSessionAt = rewindPoint.forkAtUuid;
+    if (rewindPoint.dropsTurnUuid) options.resumeDropsTurn = rewindPoint.dropsTurnUuid;
+  }
   const claudePath = resolveUserClaude();
   if (claudePath) options.pathToClaudeCodeExecutable = claudePath;
   // r106:一行日志钉死"这次到底由哪个 claude 在跑"(空 = SDK 自带的旧 CLI)。缓存命中率
@@ -3512,6 +3531,20 @@ async function handleChatPost(req, res) {
       }
     }, stallMs);
   };
+  // r217(接口 3.3):这个进程带回退点冷启动时,吐出 system/init 之前出现错误结果或报错退出(不看文字)→ 删回退点,发送流里先发一行
+  // cgui_rewind_cleared,再照现有方式发错误结果与结束(只做一次;删不掉时不发这一行,记一行日志)。
+  let rewindStartPending = !!rewindPoint;
+  const clearRewindOnStartFailure = async (detail) => {
+    if (!rewindStartPending) return;
+    rewindStartPending = false;
+    try {
+      await deleteRewindPoint(sessionId);
+    } catch (e) {
+      console.warn(`[chat] rewind-point delete failed sid=${String(sessionId).slice(0, 8)}: ${e?.code || e?.message || e}`);
+      return;
+    }
+    deliverLine(slot, JSON.stringify({ type: 'cgui_rewind_cleared', sessionId, detail: String(detail ?? '').slice(0, 300) }));
+  };
   (async () => {
     try {
       armStall();
@@ -3521,6 +3554,9 @@ async function handleChatPost(req, res) {
         const line = JSON.stringify(m);
         if (m.type === 'command_lifecycle') noteLifecycle(m); // r217:生命周期状态记进交付账本(接口 3.0.2)
         if (m.type === 'system' && m.subtype === 'init' && Array.isArray(m.capabilities)) slot.cliCapabilities = m.capabilities; // r217:停回合据此判能不能发 cancel_queued(接口 3.4)
+        if (m.type === 'system' && m.subtype === 'init') rewindStartPending = false; // r217(接口 3.3):吐出 init 即过了启动阶段
+        // r217(接口 3.3):这一轮收到 result 后复查回退点,无效即删(没有回退点文件时只做一次存在检查;启动阶段的错误结果由下面删回退点)
+        if (m.type === 'result' && !rewindStartPending && slot.sessionId) void recheckRewindPointAfterResult(slot.sessionId);
         if (!slot.sessionId && m.type === 'system' && m.subtype === 'init' && m.session_id) {
           slot.sessionId = m.session_id;
           registerLedgerSlot(procId, slot); // r217:新会话拿到编号,账本里本进程的记录据此归到这个会话
@@ -3637,6 +3673,8 @@ async function handleChatPost(req, res) {
         // r198:转到后台的簿记(前台标记、本回合未出结果的调用、待移、被转走命令的输出路径)。放在上面的任务簿记之后:
         // task_started 的条目已由上面建好,这里只往条目上补字段。只写簿记 + 不等待的转后台请求;异常吞掉只记日志,不打断消息泵。
         try { applyBackgroundSignals(slot, m); } catch (e) { console.warn('[bg] 转到后台簿记异常:', e?.message || e); }
+        // r217(接口 3.3):带回退点启动的进程在 system/init 之前给出错误结果 → 删回退点,先发 cgui_rewind_cleared,再照常发这条结果。
+        if (rewindStartPending && m.type === 'result' && m.is_error) await clearRewindOnStartFailure(m.errors?.[0] ?? m.result);
         deliverLine(slot, line);
         // r214:后台任务簿记消息(task_* / background_tasks_changed)之后查一次:常驻关、只为后台任务留着的空闲进程,手上不再有
         // 新鲜活后台任务就挂上关输入前的收尾宽限(见 armBgTaskCloseGrace;常驻开、不空闲、已在关闭中的一律不碰)。
@@ -3779,6 +3817,7 @@ async function handleChatPost(req, res) {
       }
     } catch (e) {
       if (!isSelfAbortError(e, abort.signal)) {
+        await clearRewindOnStartFailure(e?.message || String(e)); // r217(接口 3.3):启动阶段报错退出 → 删回退点、先发 cgui_rewind_cleared
         deliverLine(slot, JSON.stringify({ type: 'error', error: e?.message || String(e) }));
       }
     } finally {
@@ -3983,6 +4022,42 @@ function findUsableSessionSlot(sessionId) {
     if (s && s.sessionId === sessionId && slotUsable(s)) return { pid, slot: s };
   }
   return null;
+}
+
+// r217(接口 3.3):会话有有效回退点时发送不复用常驻进程 —— 关掉本会话的常驻空闲进程。挑法同复用块(没被别的请求选中、空闲、
+// 没在关闭、泵没结束、没退出),关法同复用块的 'close'(置 closing、关输入);随后由冷启前的等待段等它退出。
+function closeIdleSessionSlots(sessionId) {
+  for (const s of activeProcesses.values()) {
+    if (s.reservedBy) continue;
+    if (!s.idle || s.closing || s.pumpEnded || s.exitCode !== null || s.sessionId !== sessionId) continue;
+    s.closing = true;
+    try { s.input.close(); } catch {}
+  }
+}
+
+// r217(接口 3.3 / 3.0.6):发送前判这个会话的回退点是否有效(文件级 + 记录级);找不到会话文件或判定出错按无效。
+async function liveRewindPointForSend(sessionId) {
+  try {
+    const file = await findSessionFile(sessionId);
+    return file ? await liveRewindPointOf(sessionId, file) : null;
+  } catch {
+    return null;
+  }
+}
+
+// r217(接口 3.3):发送这一轮收到 result 后复查回退点,无效即删(判不出记录级时不删,同提交时的复查)。没有回退点文件时只做一次
+// 存在检查。判定要读整份记录、让出事件循环,期间一次回退提交可能已写入新的回退点:删之前核对文件内容与判定前相同,变了就不删。
+// 不挡消息泵;出错只记一行。
+async function recheckRewindPointAfterResult(sessionId) {
+  const file = rewindPointPath(sessionId);
+  if (!file || !existsSync(file)) return;
+  try {
+    const before = readFileSync(file, 'utf8');
+    if (!(await rewindPointIsStale(sessionId, await findSessionFile(sessionId)))) return;
+    if (readFileSync(file, 'utf8') === before) await deleteRewindPoint(sessionId);
+  } catch (e) {
+    if (e?.code !== 'ENOENT') console.warn(`[chat] rewind-point recheck failed sid=${String(sessionId).slice(0, 8)}: ${e?.code || e?.message || e}`);
+  }
 }
 
 // ── r151q 第 9 项:跨会话内部回合占住会话 / "用户在等" ─────────────────────────────────────────
