@@ -1586,10 +1586,12 @@ function sharedRealpath(realpathOf, p) {
   return pending;
 }
 
-// p 的真实路径;出错、不是非空字符串、SDK_DIR_REALPATH_TIMEOUT_MS 内没返回都给 null。
+const REALPATH_TIMED_OUT = Symbol('realpath-timed-out');
+
+// p 的真实路径;解析出错(被拒绝)或给的不是非空字符串时 null,SDK_DIR_REALPATH_TIMEOUT_MS 内没返回时 REALPATH_TIMED_OUT。
 async function realpathWithinLimit(realpathOf, p) {
   let timer;
-  const timedOut = new Promise((done) => { timer = setTimeout(done, SDK_DIR_REALPATH_TIMEOUT_MS, null); });
+  const timedOut = new Promise((done) => { timer = setTimeout(done, SDK_DIR_REALPATH_TIMEOUT_MS, REALPATH_TIMED_OUT); });
   try {
     const resolved = sharedRealpath(realpathOf, p).then((real) => (typeof real === 'string' && real ? real : null), () => null);
     return await Promise.race([resolved, timedOut]);
@@ -1601,17 +1603,19 @@ async function realpathWithinLimit(realpathOf, p) {
 /**
  * 读当前分支时给开发包的 dir(接口 3.0.3 第 1 步):会话记录里最后一条带 cwd 的记录的 cwd,没有时 undefined。
  * 给了会话文件路径时,按开发包的规则换算 —— dir 的真实路径(macOS 上再做 NFC 归一)换算出的目录名 —— 就是会话文件所在
- * 目录名才给(macOS 与 Windows 不分大小写);对不上、真实路径取不到或超时都返回 undefined。原始路径换算对得上而真实路径对不上
- * (cwd 是符号链接)也不给:开发包只按真实路径找,找不到会话文件时会在该 cwd 下执行 git worktree list(最多 5 秒);不给 dir 时
- * 它按会话编号在全部项目里找,结果与「按 dir 读到 0 条、再不给 dir 读一次」相同。
+ * 目录名才给(macOS 与 Windows 不分大小写),对不上返回 undefined。真实路径取不到(解析出错,例如工作目录已删除)时同开发包
+ * (No() 的 catch 分支)改用原路径换算;解析超时返回 undefined。原始路径换算对得上而真实路径对不上(cwd 是符号链接)也不给:
+ * 开发包只按真实路径找,找不到会话文件时会在该 cwd 下执行 git worktree list(最多 5 秒);不给 dir 时它按会话编号在全部项目
+ * 目录里找,同一编号在别的项目目录里还有一份时可能读到那一份。
  * 不给文件路径时同改动前:有 dir 就给,不取真实路径。platform、realpathOf 只供单测模拟其他系统与卡住或出错的解析。
  */
 export async function sdkReadDirFor(records, filePath, platform = process.platform, realpathOf = realpath) {
   const dir = sdkDirOf(records);
   if (!dir || typeof filePath !== 'string' || !filePath) return dir;
   const real = await realpathWithinLimit(realpathOf, dir);
-  if (!real) return undefined;
-  const name = cwdToProjectHash(platform === 'darwin' ? real.normalize('NFC') : real);
+  if (real === REALPATH_TIMED_OUT) return undefined;
+  const resolved = real ?? dir;
+  const name = cwdToProjectHash(platform === 'darwin' ? resolved.normalize('NFC') : resolved);
   const fold = platform === 'darwin' || platform === 'win32' ? (s) => s.toLowerCase() : (s) => s;
   return name && name.length <= SDK_PROJECT_DIR_NAME_MAX && fold(name) === fold(basename(dirname(filePath))) ? dir : undefined;
 }

@@ -150,7 +150,7 @@ for (const f of spikeFiles) {
 
 console.log('[读当前分支给不给 dir:按开发包的规则(真实路径,macOS 上再 NFC 归一)换算,对不上会话文件所在目录就不给,不触发开发包的 git 查询]');
 const projectFileFor = (cwd, sid) => path.join(home, '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'), `${sid}.jsonl`);
-await check('sdkReadDirFor:真实路径换算的目录名对得上才给(macOS / Windows 不分大小写);原始路径对得上而真实路径对不上(符号链接)、真实路径取不到、换算超过 200 字符都不给', async () => {
+await check('sdkReadDirFor:真实路径换算的目录名对得上才给(macOS / Windows 不分大小写;真实路径取不到时用原路径);原始路径对得上而真实路径对不上(符号链接)、换算超过 200 字符都不给', async () => {
   const sid = rid(); const b = builders(sid);
   const recs = [b.user(rid(), null, '问')];
   const file = path.join(PROJ, `${sid}.jsonl`);
@@ -163,11 +163,12 @@ await check('sdkReadDirFor:真实路径换算的目录名对得上才给(macOS /
   assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: link }], file), link, '软链接的真实路径对得上应给,给的仍是记录里的原始 cwd');
   assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: link }], projectFileFor(link, sid)), undefined, '原始路径对得上、真实路径对不上(符号链接)不给:开发包只按真实路径找');
   const gone = path.join(home, 'gone');
-  assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: gone }], projectFileFor(gone, sid)), undefined, '真实路径取不到(目录不在)按对不上');
+  assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: gone }], projectFileFor(gone, sid)), gone, '工作目录已删除(真实路径取不到):同开发包改用原路径换算,对得上应给');
+  assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: gone }], file), undefined, '工作目录已删除、原路径换算也对不上:不给');
   const longCwd = path.join(home, 'L'.repeat(240));
   assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: longCwd }], projectFileFor(longCwd, sid), process.platform, async (p) => p), undefined, '换算超过 200 字符按对不上');
 });
-await check('sdkReadDirFor:真实路径异步取并限时 —— 一直不返回、出错都不给;同一路径上一次没返回时复用、不另起;不给文件路径或没有 cwd 时不解析,同改动前', async () => {
+await check('sdkReadDirFor:真实路径异步取并限时 —— 一直不返回不给、出错改用原路径;同一路径上一次没返回时复用、不另起;不给文件路径或没有 cwd 时不解析,同改动前', async () => {
   const sid = rid(); const b = builders(sid);
   const recs = [b.user(rid(), null, '问')];
   const file = path.join(PROJ, `${sid}.jsonl`);
@@ -181,9 +182,11 @@ await check('sdkReadDirFor:真实路径异步取并限时 —— 一直不返回
   assert.equal(stuckCalls, 1, '同一路径上一次没返回时复用,不另起解析');
   await reader.sdkReadDirFor([{ ...recs[0], cwd: path.join(home, 'stuck-other') }], file, process.platform, stuck);
   assert.equal(stuckCalls, 2, '别的路径另起');
-  assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, async () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); }), undefined, '解析出错按对不上');
-  assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, () => { throw new Error('sync'); }), undefined, '解析同步抛错按对不上');
-  assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, async () => ''), undefined, '解析出空串按对不上');
+  const eio = async () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); };
+  assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, eio), WS, '解析出错:同开发包改用原路径换算,对得上应给');
+  assert.equal(await reader.sdkReadDirFor(recs, path.join(home, '.claude', 'projects', '-other-dir', `${sid}.jsonl`), process.platform, eio), undefined, '解析出错、原路径换算也对不上:不给');
+  assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, () => { throw new Error('sync'); }), WS, '解析同步抛错同解析出错');
+  assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, async () => ''), WS, '解析出空串同解析出错');
   let settledCalls = 0;
   const counted = async (p) => { settledCalls += 1; return p; };
   assert.equal(await reader.sdkReadDirFor(recs, file, process.platform, counted), WS);
@@ -219,6 +222,38 @@ await check('readCurrentBranch 带会话文件路径:对得上按 dir 读、对�
   const moved = recs.map((r) => ({ ...r, cwd: path.join(home, 'elsewhere') }));
   assert.equal(await reader.sdkReadDirFor(moved, file), undefined);
   assert.deepEqual(uuids(await reader.readCurrentBranch(sid, moved, file)), uuids(base), '不给 dir 时按会话编号找到同一份');
+});
+
+// 同一会话编号在两个项目目录里各有一份(会话切进工作树后被复制进工作树的项目目录接着写):旧份只有第一轮、目录名靠前,
+// 新份是旧份接着写了第二轮。会话文件放在各自记录里工作目录换算出的目录。
+function twoCopies(oldCwd, newCwd) {
+  const sid = rid(); const b = builders(sid); const [u1, a1, u2, a2] = Array.from({ length: 4 }, rid);
+  const first = [{ ...b.user(u1, null, '第一问'), cwd: oldCwd }, { ...b.asst(a1, u1, '第一答'), cwd: oldCwd }];
+  const newRecs = [...first, { ...b.user(u2, a1, '第二问'), cwd: newCwd }, { ...b.asst(a2, u2, '第二答'), cwd: newCwd }];
+  const put = (cwd, recs) => {
+    const f = projectFileFor(cwd, sid);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, `${recs.map((r) => JSON.stringify(r)).join('\n')}\n`);
+    return f;
+  };
+  put(oldCwd, first);
+  return { sid, newRecs, newFile: put(newCwd, newRecs), ids: { u1, a1, u2, a2 } };
+}
+const sdkModule = await import('@anthropic-ai/claude-agent-sdk');
+const sdkReadNoDir = (sid) => sdkModule.getSessionMessages(sid, { includeSystemMessages: true });
+
+console.log('[同一会话编号在两个项目目录里各有一份]');
+await check('工作目录已删除、另一个项目目录里还有旧份:同开发包按原路径换算给 dir,读到这份的当前分支,读历史显示这份的全部消息', async () => {
+  const tag = rid().slice(0, 8);
+  const oldCwd = path.join(home, `dup-${tag}`, 'a-old'); const newCwd = path.join(home, `dup-${tag}`, 'z-new');
+  fs.mkdirSync(oldCwd, { recursive: true }); fs.mkdirSync(newCwd, { recursive: true });
+  const { sid, newRecs, newFile, ids } = twoCopies(oldCwd, newCwd);
+  fs.rmSync(newCwd, { recursive: true });
+  const all = [ids.u1, ids.a1, ids.u2, ids.a2];
+  assert.deepEqual((await sdkReadNoDir(sid)).map((m) => m.uuid), [ids.u1, ids.a1], '前提:不给 dir 时开发包读到的是旧份');
+  assert.equal(await reader.sdkReadDirFor(newRecs, newFile), newCwd, '原路径换算对得上,应给 dir');
+  assert.deepEqual((await reader.readCurrentBranch(sid, newRecs, newFile)).map((m) => m.uuid), all, '应读到这份的当前分支');
+  assert.deepEqual(shownUuids(await reader.getSessionMessages(sid, path.basename(path.dirname(newFile)))), all, '读历史应显示这份的全部消息');
 });
 
 fs.rmSync(home, { recursive: true, force: true });
