@@ -726,6 +726,9 @@ async function runRewindSubmitLocked(entry) {
   // 6b:命令行校验(权威结论);拒绝时什么都还没动。没有名额时排队等,到点仍没有回 503(同样什么都没动)
   const rejected = await probeRewind(sid, state, plan, { version: versionOf(state.raw), waitMs: PROBE_SLOT_WAIT_MS });
   if (rejected) return rejected;
+  // 6a 复查:校验期间(含排队等名额,最多 30 秒)回合可能已经开始。关进程之前按 6a 同一判据再查一次,在跑就回同样的 409
+  // (页面重试器会重试),此时还什么都没动、不写回退点
+  if (isSessionRunning(sid)) return runningFailure();
   // 6c:先撤回本会话剩余的排队消息(关输入会把排队消息执行掉,RESEARCH 9.3),不论结果都继续
   const queued = pendingHandoffs({ sessionId: sid });
   if (queued.length) await withdrawUuids(sid, queued);
