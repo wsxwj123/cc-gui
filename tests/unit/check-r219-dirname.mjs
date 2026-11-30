@@ -49,11 +49,11 @@ await check('示例:/r219-example/caf + e + 组合重音符 → macOS 先合成�
   assert.equal(projectDirNameOf(p, 'linux'), '-r219-example-cafe-');
   assert.equal((await resolveProjectDirName(p, opts({ platform: 'darwin' }))).name, '-r219-example-caf-');
 });
-await check('(c) 超长:实验里命令行实际写的目录名(前 200 字符 + -b3d93p)', async () => {
-  const p = '/private/var/folders/zx/7q01m54d2cj8qdv6kpd698080000gn/T/cgui-repro-ws/r219-native-20261130-151345/ws/long/'
-    + Array.from({ length: 10 }, (_, i) => `segment-${String(i + 1).padStart(2, '0')}-abcdefghij`).join('/');
-  assert.equal(p.length, 326);
-  assert.equal(projectDirNameOf(p, 'darwin'), legacy(p).slice(0, PROJECT_DIR_NAME_MAX) + '-b3d93p');
+// 命令行 2.1.331 实测与同一算法一致(实测记录在本地,不进仓库)。这里钉接口文件的示例,不放实测时的本机路径。
+await check('(c) 超长:/r219-example/ + abcdefghij×20 + /tail → 前 200 字符 + -jh5hog(与命令行同一算法)', async () => {
+  const p = '/r219-example/' + 'abcdefghij'.repeat(20) + '/tail';
+  assert.equal(p.length, 219);
+  assert.equal(projectDirNameOf(p, 'darwin'), legacy(p).slice(0, PROJECT_DIR_NAME_MAX) + '-jh5hog');
   // 真实存在的超长目录:按真实路径换算,截断名不超过 207 字符。
   const deep = mk(path.join(WS, ...Array.from({ length: 12 }, (_, i) => `seg-${i}-abcdefghijklmnop`)));
   const r = await resolveProjectDirName(deep, opts());
