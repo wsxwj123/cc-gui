@@ -7,6 +7,7 @@ import { randomUUID } from 'crypto';
 import readline from 'readline';
 import { liveRewindPointOf } from '../services/session-reader.js';
 import { REWIND_PENDING_CODE, REWIND_PENDING_ERROR } from '../services/rewind-points.js';
+import { SESSION_UUID_RE } from '../utils/safe-path.js';
 
 const router = Router();
 
@@ -14,7 +15,6 @@ const router = Router();
 // 不归一会让 startsWith 恒假 → fork 恒 400。目录不存在则保持原值(后续 realpath(dir) 同样失败,行为不变)。
 let PROJECTS_DIR = join(homedir(), '.claude', 'projects');
 try { PROJECTS_DIR = realpathSync(PROJECTS_DIR); } catch {}
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // projectHash 是 Claude Code 把路径里的 '/' 换成 '-' 形成的目录名，只允许这些字符。
 const PROJECT_HASH_RE = /^-?[A-Za-z0-9._-]{1,300}$/;
 
@@ -35,10 +35,10 @@ router.post('/fork', async (req, res) => {
   if (!sessionId || !projectHash) {
     return res.status(400).json({ error: 'sessionId and projectHash required' });
   }
-  if (!UUID_RE.test(String(sessionId))) {
+  if (!SESSION_UUID_RE.test(String(sessionId))) {
     return res.status(400).json({ error: 'invalid sessionId' });
   }
-  if (upToUuid != null && !UUID_RE.test(String(upToUuid))) {
+  if (upToUuid != null && !SESSION_UUID_RE.test(String(upToUuid))) {
     return res.status(400).json({ error: 'invalid upToUuid' });
   }
   if (!PROJECT_HASH_RE.test(String(projectHash))) {
