@@ -39,11 +39,13 @@ async function readLayout(page, sendText, prevMark) {
   return { cards, ...order };
 }
 
-function assertLayout(stage, lay) {
+// checkPrev=false 用于重新打开会话:最新一轮回复约 9MB 时第一页只有这一轮的提问与回复(行为清单 1),
+// 上一轮回复在左边更早的一页里、页面不会自动加载,所以重新打开时不查「上一轮回复在它之前」。
+function assertLayout(stage, lay, { checkPrev = true } = {}) {
   expect(lay.hasReply, `${stage}:页面上应显示这一轮的新回复(${REPLY_MARK})`).toBe(true);
   expect(lay.cards, `${stage}:页面上含这条消息文字的用户消息应恰好 1 条`).toBe(1);
   expect(lay.cardBeforeReply, `${stage}:这条消息应显示在它自己那轮回复之上(用户消息卡在新回复之前)`).toBe(true);
-  expect(lay.prevBeforeCard, `${stage}:这条消息应紧接在上一轮历史回复之后(上一轮回复在它之前)`).toBe(true);
+  if (checkPrev) expect(lay.prevBeforeCard, `${stage}:这条消息应紧接在上一轮历史回复之后(上一轮回复在它之前)`).toBe(true);
 }
 
 test('P2 最新一轮回复约9MB:刚发出的消息在这一轮结束后显示在它自己那轮回复上面且只显示一次,重新打开会话后不变', async ({ page }) => {
@@ -78,10 +80,10 @@ test('P2 最新一轮回复约9MB:刚发出的消息在这一轮结束后显示�
 
     // 重新打开会话(整页重新加载 → 再点开同一会话)。
     await openApp(page);
-    await openSession(page, ctx, prevMark);
+    await openSession(page, ctx, sendText); // 第一页里确实有的内容:刚发的那句话(上一轮回复在更早的一页,不在页面上)
     await expect(page.getByText(REPLY_MARK).first(), '重新打开后新回复应显示').toBeVisible({ timeout: 60_000 });
     await page.waitForTimeout(2_000);
-    assertLayout('重新打开后', await readLayout(page, sendText, prevMark));
+    assertLayout('重新打开后', await readLayout(page, sendText, prevMark), { checkPrev: false });
   } finally {
     requestAbort(ctx.workspaceName);
     writeScenario({});
