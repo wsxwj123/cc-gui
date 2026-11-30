@@ -288,6 +288,83 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.470">v0.2.470</a></b>(2026-11-30)· 修复 8 条 · 优化 2 条 · 提示 3 条</summary>
+
+**修复**
+
+<details><summary>回复进行中从检查点时间线「回到该 checkpoint」，回合还没停就开始还原</summary>
+
+现在先停下这一轮、等停稳再还原文件；回合在跑时，确认框会多一行提示。
+
+</details>
+
+<details><summary>新会话的第一条消息刚发出、命令行还在初始化时点停止没有作用</summary>
+
+现在拿到进程后立即停下这一轮。
+
+</details>
+
+<details><summary>关闭会话的常驻进程后，回复已经结束、只剩后台命令在跑，停止键一直亮着、点了没用</summary>
+
+现在这种情况下会话转为空闲。
+
+</details>
+
+<details><summary>回滚被拒，提示会话里有「没有结果的工具调用」</summary>
+
+现在一律放行，续接时由命令行自行处理。
+
+</details>
+
+<details><summary>刚发出的消息「回退到这条消息」「编辑后重发」「回到检查点」按发送设备的时钟定位，设备时间不准时会截错位置</summary>
+
+现在按消息编号定位。
+
+</details>
+
+<details><summary>最新一轮回复特别大（超过 8MB，常见于带很多图片）时，刚发出的消息在回合结束后消失</summary>
+
+现在读历史时不会把一轮从中间切开。
+
+</details>
+
+<details><summary>通过符号链接、超长路径、含带声调字母或日文韩文字符的路径、或大小写与磁盘写法不一致的路径添加的工作区，看不到命令行存下的会话</summary>
+
+现在工作目录到会话目录名的换算与命令行一致。
+
+</details>
+
+<details><summary>删除会话后，它的子代理对话记录和另存的工具输出还留在磁盘上</summary>
+
+现在一并删除，确认框里写明了这一点。
+
+</details>
+
+**优化**
+
+<details><summary>回退改用命令行原生的续接方式</summary>
+
+回退不再改写会话记录，也不再为此写备份；撤回还在排队的消息改用命令行原生的撤回。
+
+</details>
+
+<details><summary>设置 →「高级」→「存储清理」删除前写明其中有几份 `.jsonl.bak`</summary>
+
+。
+
+</details>
+
+**提示**
+
+- 以前通过符号链接路径添加的工作区，登记还在旧位置，那一栏仍看不到会话；重新添加一次即可，侧栏会显示真实路径。
+
+- 删除会话是永久删除。由被删会话分叉或复制出来的会话里，另存的超长工具输出只剩预览。
+
+- Windows 上工作目录到会话目录名的换算与这一版之前相同，待实测后再改。
+
+</details>
+
+<details>
 <summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.469">v0.2.469</a></b>(2026-11-23)· 修复 2 条 · 优化 2 条 · 提示 1 条</summary>
 
 **修复**
