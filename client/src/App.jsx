@@ -14679,10 +14679,9 @@ export default function App() {
     let { selectedProject: p, selectedSession: s } = useStore.getState();
     const { fetchProjects, fetchSessions, fetchMessages, setSelectedProject, setSelectedSession } = useStore.getState();
 
-    // Self-heal: if a previous bug stored the project with a wrong hash
-    // (missing the leading "-"), or if the hash doesn't match what the CLI
-    // actually uses for this path, regenerate it. Otherwise fetchSessions
-    // 404s and the session list stays empty forever.
+    // r219:选中工作区的目录名(hash)不再按路径自算 —— 页面取不到真实路径,经符号链接、超长、含分解字符、大小写与磁盘不同的
+    // 路径上自算的名字不是命令行存会话的目录,刷新后会把选中的工作区改成别的。一律用服务端给的:工作区列表拉回来后,hash 不在
+    // 列表里(例如以前的 bug 存了缺前导 - 的名字)而 path 能对上某一条时,换成那一条的 hash 并重拉它的会话;对不上不改。
     if (p?.path) {
       // Normalize the SELECTED PROJECT's path for nice display + clean git
       // operations. But DO NOT touch selectedSession.projectHash — that hash
@@ -14690,16 +14689,28 @@ export default function App() {
       // it has trailing dashes, because the CLI uses it to locate the session
       // for --resume. Sanitizing it here would orphan the session pointer.
       const cleanPath = p.path.replace(/\/{2,}/g, '/').replace(/(.)\/$/, '$1');
-      const expectedHash = cleanPath.replace(/[^A-Za-z0-9]/g, '-');
-      if (p.path !== cleanPath || p.hash !== expectedHash) {
-        const corrected = { ...p, path: cleanPath, hash: expectedHash };
+      if (p.path !== cleanPath) {
+        const corrected = { ...p, path: cleanPath };
         setSelectedProject(corrected);
         p = corrected;
         // selectedSession kept as-is on purpose.
       }
     }
 
-    fetchProjects();
+    const restoredProject = p;
+    Promise.resolve(fetchProjects()).then(() => {
+      if (!restoredProject?.path) return;
+      const st = useStore.getState();
+      const list = Array.isArray(st.projects) ? st.projects : [];
+      if (restoredProject.hash && list.some((x) => x?.hash === restoredProject.hash)) return;
+      const match = list.find((x) => x?.path === restoredProject.path);
+      if (!match?.hash) return;
+      // 拉列表期间用户换了选中的工作区就不动。
+      const cur = st.selectedProject;
+      if (!cur || cur.hash !== restoredProject.hash || cur.path !== restoredProject.path) return;
+      setSelectedProject({ ...cur, hash: match.hash });
+      fetchSessions(match.hash, { silent: true });
+    }).catch(() => {});
     if (p?.hash) fetchSessions(p.hash, { silent: true });
     if (s?.sessionId && s?.projectHash) fetchMessages(s.sessionId, s.projectHash, { silent: true });
     // Detect the active upstream provider (anthropic / deepseek / mimo / ...)
