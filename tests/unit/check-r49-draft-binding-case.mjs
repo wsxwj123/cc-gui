@@ -7,6 +7,8 @@
 // 顺带:outbox 补 64 条上限(绑定真失效时不至于把 localStorage 撑爆)。
 // 修前红:t1(大小写不同不命中)、t2(源码哨兵)、t3(第 65 条不淘汰)。
 // 变异:读侧去掉任一侧 toLowerCase → t1 红;stage 去掉 slice → t3 红。
+// r219:写侧改用 chat.js 的 slotProjectDirName(命令行的换算,与回合结束广播、trustedContextMeta 同一套),取不到(null)
+// 不记;t2 随之改钉新写法。变异:写入处换回 slot.cwd 直接替换、不用 slotProjectDirName 的结果、去掉 null 判断 → t2 红。
 // Run: node tests/unit/check-r49-draft-binding-case.mjs
 import assert from 'node:assert/strict';
 import { mkdtemp } from 'node:fs/promises';
@@ -49,14 +51,28 @@ import { canonicalCwd } from '../../server/utils/safe-path.js';
   assert.equal(other[0].draftId, undefined, 't1: 归一不放宽,别的项目仍不命中');
 }
 
-// ── t2 写侧哨兵:chat.js 记录绑定时必须先 canonicalCwd(与 trustedContextMeta 同口径)──
+// ── t2 写侧哨兵:chat.js 记录绑定时目录名取自共用换算 slotProjectDirName(与回合结束广播、trustedContextMeta
+// 同一套,先取真实路径再换算),不能拿 slot.cwd 直接做替换;取不到(取真实路径超时,null)就不调用写入。
+// 写入前把路径规整好这件事,r49a-③ 时由写入处自己 canonicalCwd,r219 起由 slotProjectDirName 负责;它本身的行为
+// (取真实路径、超时返回 null、win32 与改前逐字相同)由 check-r219-chat-slot.mjs 钉住,这里钉写入处确实用它并守住 null。──
 {
   const src = readFileSync(new URL('../../server/routes/chat.js', import.meta.url), 'utf8');
   const start = src.indexOf('await recordDraftSessionBinding({');
   assert.notEqual(start, -1, 't2 夹具:找到写入调用点');
+  assert.equal(src.split('recordDraftSessionBinding(').length - 1, 1, 't2: 写入调用点只有一处(另起一处不受本条约束)');
   const call = src.slice(start, src.indexOf('});', start));
-  assert.match(call, /projectHash: canonicalCwd\(slot\.cwd \|\| ''\)\.replace\(\/\[\^A-Za-z0-9\]\/g, '-'\)/,
-    't2: 写侧 projectHash 由 canonicalCwd 派生(修前是 slot.cwd 原串)');
+  // 包住写入的 if (slot.draftId) 块:从块头到调用结束,去掉行注释再查(注释里可以提 slot.cwd)
+  const blockStart = src.lastIndexOf('if (slot.draftId)', start);
+  assert.ok(blockStart !== -1 && start - blockStart < 2000, 't2 夹具:找到包住写入调用的 if (slot.draftId) 块');
+  const code = src.slice(blockStart, start + call.length).replace(/\/\/.*$/gm, '');
+  const assigned = code.match(/const (\w+) = await slotProjectDirName\(slot\);/);
+  assert.ok(assigned, 't2: 写入前先 await slotProjectDirName(slot) 取目录名(共用换算;修前是 canonicalCwd(slot.cwd) 再替换)');
+  const name = assigned[1];
+  assert.match(code, new RegExp(`if \\((?:${name} !==? null|${name})\\) \\{\\s*await recordDraftSessionBinding\\(\\{`),
+    't2: 取到 null(取真实路径超时)时不调用 recordDraftSessionBinding');
+  assert.match(call, new RegExp(`projectHash: ${name},`), 't2: projectHash 用的正是 slotProjectDirName 的结果');
+  assert.doesNotMatch(code, /slot\.cwd|canonicalCwd\(|\.replace\(/,
+    't2: 写入处不拿 slot.cwd 直接换算(r49a-③ 修前是 slot.cwd 原串,r219 修前是 canonicalCwd(slot.cwd) 再替换)');
 }
 
 // ── t3 outbox 条数上限:绑定失效时只进不出会把 localStorage 撑爆 ──

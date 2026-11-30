@@ -3620,14 +3620,19 @@ async function handleChatPost(req, res) {
           // 列表仍能把本地未绑定附件 outbox 迁到真实会话，不依赖 server slot 内存寿命。
           if (slot.draftId) {
             try {
-              await recordDraftSessionBinding({
-                draftId: slot.draftId,
-                sessionId: slot.sessionId,
-                // r49a-③:与 trustedContextMeta(:2686)同口径先归一再编码 —— slot.cwd 可能是
-                // symlink 别名/大小写漂移的形态,直接编码得到的 hash 与读侧(磁盘真实目录名)
-                // 恒不等,恢复索引永远命中不了。读侧另有 toLowerCase 兜住 win32 小写化。
-                projectHash: canonicalCwd(slot.cwd || '').replace(/[^A-Za-z0-9]/g, '-'),
-              });
+              // r219:目录名与回合结束广播、trustedContextMeta 同一套共用换算(slotProjectDirName:命令行的算法,先取
+              // 真实路径;用建 slot 时存下的那份,那时超时则在这里重算)。不能拿 slot.cwd 直接替换(r49a-③):符号链接、
+              // 大小写不同、超长、分解字符四类路径上那样算出的名字不是命令行存会话的目录,读侧(磁盘上的目录名,按
+              // sameProjectDirName 比较)对不上,恢复索引命中不了。取真实路径仍超时(null)就不记,这个索引本来就是
+              // 尽力而为。win32 上与改前逐字相同(canonicalCwd 后只做替换)。
+              const draftProjectHash = await slotProjectDirName(slot);
+              if (draftProjectHash !== null) {
+                await recordDraftSessionBinding({
+                  draftId: slot.draftId,
+                  sessionId: slot.sessionId,
+                  projectHash: draftProjectHash,
+                });
+              }
             } catch (error) {
               // 不因旁路恢复索引写失败中断真实模型回合；当前 SSE 客户端仍可直接绑定。
               // 明确记录失败而非静默吞掉，重启恢复缺失时可从日志定位根因。
