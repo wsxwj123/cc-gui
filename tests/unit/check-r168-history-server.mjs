@@ -111,4 +111,108 @@ assert.equal(fullPage.beforeCursor, 0);
 assert.deepEqual(sliceMessagesForPage(big, { limit: 120, before: 0 }), { messages: [], hasMore: false, beforeCursor: null, total: 30 });
 assert.deepEqual(sliceMessagesForPage([], { limit: 120 }), { messages: [], hasMore: false, beforeCursor: null, total: 0 });
 
+// ── r218:按大小截断落在一轮中间时,往前补到这一轮的提问(整页不超过 50MB)────────────────
+// 上面的夹具不带消息类型 → 找不到提问 → 行为与 r168 相同(那几条断言照旧成立就是证明)。
+const { HISTORY_PAGE_ROUND_MAX_BYTES } = await import('../../server/utils/history-pagination.js');
+assert.equal(HISTORY_PAGE_ROUND_MAX_BYTES, 50 * 1024 * 1024, '补提问时整页上限 50MB');
+const MB = 1024 * 1024;
+const ask = (id, extra = {}) => ({ type: 'user', uuid: `q${id}`, text: `问${id}`, timestamp: '2026-11-30T00:00:00.000Z', ...extra });
+const reply = (id, bytes = 0) => ({ type: 'turn', uuid: `a${id}`, text: ['答'], out: 'y'.repeat(bytes) });
+const notice = (id) => ({ type: 'task-notice', uuid: `n${id}`, text: '后台任务结束' });
+const uuidsOf = (page) => page.messages.map((m) => m.uuid);
+
+// 行为 1:最新一轮回复约 9MB → 第一页是 [这一轮的提问, 回复],游标 / hasMore / total 照实给
+const lastBig = [ask(0), reply(0), ask(1), reply(1, 9 * MB)];
+const lb = sliceMessagesForPage(lastBig, { limit: 120 });
+assert.deepEqual(uuidsOf(lb), ['q1', 'a1'], '截断落在一轮中间:补到这一轮的提问');
+assert.equal(lb.beforeCursor, 2);
+assert.equal(lb.hasMore, true);
+assert.equal(lb.total, 4);
+assert.ok(pageBytes(lb.messages) > HISTORY_PAGE_MAX_BYTES, '为补提问,这一页可以超过 8MB');
+
+// 行为 4:补成的页恰好 50MB 照补;多 1 字节就照旧只给最新一条
+{
+  const fill = HISTORY_PAGE_ROUND_MAX_BYTES - bytesOf(ask(1)) - bytesOf(reply(1, 0));
+  const exact = [ask(0), reply(0), ask(1), reply(1, fill)];
+  assert.equal(pageBytes(exact.slice(2)), HISTORY_PAGE_ROUND_MAX_BYTES, '夹具自检:后两条恰好 50MB');
+  assert.deepEqual(uuidsOf(sliceMessagesForPage(exact, { limit: 120 })), ['q1', 'a1'], '恰好 50MB:补');
+}
+{
+  const fill = HISTORY_PAGE_ROUND_MAX_BYTES - bytesOf(ask(1)) - bytesOf(reply(1, 0)) + 1;
+  const over = sliceMessagesForPage([ask(0), reply(0), ask(1), reply(1, fill)], { limit: 120 });
+  assert.deepEqual(uuidsOf(over), ['a1'], '补到提问会超过 50MB:照旧只给最新一条');
+  assert.equal(over.beforeCursor, 3);
+  assert.equal(over.hasMore, true);
+}
+
+// 行为 5:条数上限仍然作数;条数上限之内找不到提问 → 照旧
+const lim1 = sliceMessagesForPage(lastBig, { limit: 1 });
+assert.deepEqual(uuidsOf(lim1), ['a1'], 'limit=1:只给最新一条');
+assert.equal(lim1.beforeCursor, 3);
+assert.equal(lim1.hasMore, true);
+const noted = [ask(0), reply(0), ask(1), notice(1), reply(1, 9 * MB)];
+assert.deepEqual(uuidsOf(sliceMessagesForPage(noted, { limit: 2 })), ['a1'], '条数上限之内只有不是提问的条目:照旧');
+assert.deepEqual(uuidsOf(sliceMessagesForPage(noted, { limit: 3 })), ['q1', 'n1', 'a1'], '提问刚好在条数上限之内:补到提问');
+
+// 「提问」的口径:并入消息(steered)与打断标记都不算,补到这一轮开头的那条提问
+const steeredRound = [ask(0), reply(0), ask(1), reply('1a', 1000), ask('s', { steered: true }), reply('1b', 9 * MB)];
+assert.deepEqual(uuidsOf(sliceMessagesForPage(steeredRound, { limit: 120 })), ['q1', 'a1a', 'qs', 'a1b'], '并入消息不是一轮的提问');
+const stoppedRound = [ask(0), reply(0), ask(1), reply(1, 9 * MB), { type: 'user', uuid: 'i1', text: '[Request interrupted by user]' }];
+assert.deepEqual(uuidsOf(sliceMessagesForPage(stoppedRound, { limit: 120 })), ['q1', 'a1', 'i1'], '打断标记不是提问');
+
+// 行为 7:截断处正好在提问前(最后几轮都小、更早一轮约 9MB)→ 与改动前相同,不为更早那一轮多补
+const earlierBig = [ask(0), reply(0), ask(1), reply(1, 9 * MB), ask(2), reply(2), ask(3), reply(3)];
+const eb = sliceMessagesForPage(earlierBig, { limit: 120 });
+assert.deepEqual(uuidsOf(eb), ['q2', 'a2', 'q3', 'a3']);
+assert.equal(eb.beforeCursor, 4);
+assert.equal(eb.hasMore, true);
+
+// 行为 6:带类型的普通会话(300 条都小)→ 没按大小截断,逐条与改动前相同
+const typedSmall = Array.from({ length: 150 }, (_, i) => [ask(i), reply(i, 100)]).flat();
+const ts1 = sliceMessagesForPage(typedSmall, { limit: 120 });
+assert.equal(ts1.messages.length, 120);
+assert.equal(ts1.messages[0], typedSmall[180]);
+assert.equal(ts1.beforeCursor, 180);
+const ts2 = sliceMessagesForPage(typedSmall, { limit: 120, before: 180 });
+assert.equal(ts2.messages[0], typedSmall[60]);
+assert.equal(ts2.messages.length, 120);
+assert.equal(ts2.beforeCursor, 60);
+assert.equal(ts2.hasMore, true);
+
+// 行为 3:混合大小的会话逐页往前翻 —— 拼起来与全量逐条相同、不重不漏;每页不超过条数上限;
+// 超过 8MB 的页要么只有一条,要么从提问开始且不超过 50MB。第 2 轮约 9MB;第 4 轮被通知切成两段共约 12MB;
+// 第 6 轮超过 50MB;第 8–10 轮各 3MB。
+const mixed = [];
+[0, 0, 9 * MB, 0, 'split', 0, 55 * MB, 0, 3 * MB, 3 * MB, 3 * MB, 0].forEach((size, i) => {
+  mixed.push(ask(i));
+  if (size === 'split') mixed.push(reply(`${i}x`, 6 * MB), notice(i), reply(i, 6 * MB));
+  else mixed.push(reply(i, size));
+});
+for (const limit of [120, 5]) {
+  const pages = [];
+  let page = sliceMessagesForPage(mixed, { limit });
+  pages.push(page);
+  while (page.hasMore) {
+    const prevCursor = page.beforeCursor;
+    page = sliceMessagesForPage(mixed, { limit, before: prevCursor });
+    assert.ok(page.beforeCursor < prevCursor, `limit=${limit}:游标逐页往前`);
+    assert.equal(page.total, mixed.length);
+    pages.push(page);
+  }
+  assert.equal(page.beforeCursor, 0, `limit=${limit}:翻到头游标为 0`);
+  const joined = pages.slice().reverse().flatMap((p) => p.messages);
+  assert.equal(joined.length, mixed.length, `limit=${limit}:拼起来条数与全量相同`);
+  joined.forEach((m, i) => assert.equal(m, mixed[i], `limit=${limit}:第 ${i} 条与全量相同`));
+  for (const p of pages) {
+    const b = pageBytes(p.messages);
+    assert.ok(p.messages.length <= limit, `limit=${limit}:条数上限作数`);
+    assert.ok(b <= HISTORY_PAGE_MAX_BYTES || p.messages.length === 1
+      || (p.messages[0].type === 'user' && b <= HISTORY_PAGE_ROUND_MAX_BYTES), `limit=${limit}:页大小 ${b} 越界`);
+  }
+  const pageWith = (uuid) => pages.find((p) => p.messages.some((m) => m.uuid === uuid));
+  assert.equal(pageWith('a2').messages[0].uuid, 'q2', `limit=${limit}:约 9MB 那一轮所在页从这一轮的提问开始`);
+  assert.deepEqual(uuidsOf(pageWith('a6')), ['a6'], `limit=${limit}:超过 50MB 的一轮照旧只给那一条`);
+  if (limit === 120) assert.equal(pageWith('a4x').messages[0].uuid, 'q4', '被通知切成两段的一轮,所在页从这一轮的提问开始');
+}
+
 console.log('check-r168-history-server: OK');
