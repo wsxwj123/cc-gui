@@ -165,18 +165,20 @@ export function buildK(sid, cwd) {
   for (let q = 1; q <= 3; q += 1) { U(`K-问${q} 普通问题`); A([{ type: 'text', text: `K-答${q} 普通回答` }]); }
   U('K-问4 要用工具');
   A([{ type: 'thinking', thinking: 'K-思考 先看一下' }, { type: 'tool_use', id: 'toolu_K1', name: 'Bash', input: { command: 'echo K1' } }, { type: 'tool_use', id: 'toolu_K2', name: 'Bash', input: { command: 'echo K2' } }], 'tool_use');
-  push(toolResultLine({ sid, cwd, n: n++, parent: prev, toolId: 'toolu_K1', body: 'K1-结果', uid: nid() }), '\r\n');
-  push(toolResultLine({ sid, cwd, n: n++, parent: prev, toolId: 'toolu_K2', body: 'K2-结果', uid: nid() }), '\r\n');
+  // 每条带编号的记录的 parentUuid 都是上一条带编号记录的 uuid(真实命令行写的是一条接一条的链;互为兄弟会被按接口 3.0.3 当旁支去掉)。
+  const L = (build, eol = '\n') => { const uid = nid(); push(build(uid, prev), eol); prev = uid; return uid; };
+  L((uid, par) => toolResultLine({ sid, cwd, n: n++, parent: par, toolId: 'toolu_K1', body: 'K1-结果', uid }), '\r\n');
+  L((uid, par) => toolResultLine({ sid, cwd, n: n++, parent: par, toolId: 'toolu_K2', body: 'K2-结果', uid }), '\r\n');
   A([{ type: 'text', text: 'K-答4 工具跑完了' }]);
-  push(JSON.stringify({ parentUuid: prev, isSidechain: false, type: 'user', isCompactSummary: true, message: { role: 'user', content: 'K-压缩摘要 之前聊了几个问题' }, uuid: nid(), timestamp: iso(n++), sessionId: sid, cwd }), '\r\n');
-  push(JSON.stringify({ parentUuid: prev, isSidechain: false, type: 'user', message: { role: 'user', content: '<task-notification><task-id>t1</task-id><status>completed</status><summary>完成</summary></task-notification>' }, uuid: nid(), timestamp: iso(n++), sessionId: sid, cwd }));
-  push(JSON.stringify({ parentUuid: prev, isSidechain: false, attachment: { type: 'goal_status', met: false, sentinel: true, condition: '测试目标' }, type: 'attachment', uuid: nid(), timestamp: iso(n++) }));
-  push(JSON.stringify({ parentUuid: prev, isSidechain: false, attachment: { type: 'queued_command', prompt: '并入的消息', commandMode: 'prompt', source_uuid: `${sid}-k${n}-src` }, type: 'attachment', uuid: nid(), timestamp: iso(n++) }));
-  push(JSON.stringify({ parentUuid: prev, isSidechain: false, type: 'system', subtype: 'model_refusal_fallback', originalModel: 'a', fallbackModel: 'b', uuid: nid(), timestamp: iso(n++) }));
-  push(JSON.stringify({ type: 'user', parentUuid: prev, isSidechain: false, message: { role: 'user', content: 'K-问5 type 打头的提问' }, uuid: nid(), timestamp: iso(n++), sessionId: sid, cwd }));
+  L((uid, par) => JSON.stringify({ parentUuid: par, isSidechain: false, type: 'user', isCompactSummary: true, message: { role: 'user', content: 'K-压缩摘要 之前聊了几个问题' }, uuid: uid, timestamp: iso(n++), sessionId: sid, cwd }), '\r\n');
+  L((uid, par) => JSON.stringify({ parentUuid: par, isSidechain: false, type: 'user', message: { role: 'user', content: '<task-notification><task-id>t1</task-id><status>completed</status><summary>完成</summary></task-notification>' }, uuid: uid, timestamp: iso(n++), sessionId: sid, cwd }));
+  L((uid, par) => JSON.stringify({ parentUuid: par, isSidechain: false, attachment: { type: 'goal_status', met: false, sentinel: true, condition: '测试目标' }, type: 'attachment', uuid: uid, timestamp: iso(n++) }));
+  L((uid, par) => JSON.stringify({ parentUuid: par, isSidechain: false, attachment: { type: 'queued_command', prompt: '并入的消息', commandMode: 'prompt', source_uuid: `${sid}-k${n}-src` }, type: 'attachment', uuid: uid, timestamp: iso(n++) }));
+  L((uid, par) => JSON.stringify({ parentUuid: par, isSidechain: false, type: 'system', subtype: 'model_refusal_fallback', originalModel: 'a', fallbackModel: 'b', uuid: uid, timestamp: iso(n++) }));
+  L((uid, par) => JSON.stringify({ type: 'user', parentUuid: par, isSidechain: false, message: { role: 'user', content: 'K-问5 type 打头的提问' }, uuid: uid, timestamp: iso(n++), sessionId: sid, cwd }));
   push('{"parentUuid":"broken","isSidechain":false,"type":"user","message":{"role":"user","content":"坏 JSON 半截', '\r\n');
   push('     ');
-  push(JSON.stringify({ type: 'assistant', parentUuid: prev, isSidechain: false, message: { id: 'msg_K_typefirst', type: 'message', role: 'assistant', model: 'r207-model', content: [{ type: 'text', text: 'K-答5 type 打头的回答' }], stop_reason: 'end_turn', usage: USAGE() }, uuid: nid(), timestamp: iso(n++), sessionId: sid }), '');
+  L((uid, par) => JSON.stringify({ type: 'assistant', parentUuid: par, isSidechain: false, message: { id: 'msg_K_typefirst', type: 'message', role: 'assistant', model: 'r207-model', content: [{ type: 'text', text: 'K-答5 type 打头的回答' }], stop_reason: 'end_turn', usage: USAGE() }, uuid: uid, timestamp: iso(n++), sessionId: sid }), '');
   return e;
 }
 export const joinLines = (entries) => entries.map((x) => x.text + x.eol).join('');

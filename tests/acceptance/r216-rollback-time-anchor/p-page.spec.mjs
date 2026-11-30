@@ -199,7 +199,8 @@ for (const sk of SKEWS) {
     expect(got.startsWith(original), 'P4:会话记录原有字节原样保留').toBe(true);
     const rows = userRowsOf(got, dup);
     expect(rows.length, 'P4:文字相同的提问行:第二条原样 + 被回退的第三条(废弃分支)+ 重发的一条').toBe(3);
-    expect(rows[1].uuid, 'P4:第二条原样还在').toBe(userRowsOf(original, dup)[0].uuid);
+    expect(rows[0].uuid, 'P4:第二条原样还在(会话记录里原有字节在开头,按文件顺序它是第一条文字相同的提问行)').toBe(userRowsOf(original, dup)[0].uuid);
+    expect(rows[1].uuid, 'P4:被回退的第三条仍留在文件里(废弃分支),紧跟在原有字节之后的是它').toBe(oldRow.uuid);
     expect(rows[2].uuid, 'P4:最后一条应是重发的新一条').not.toBe(oldRow.uuid);
     expect(rows[2].parentUuid, 'P4:重发的提问行挂在被回退那一条原来的回退点之下').toBe(oldRow.parentUuid);
     expect(restartedWith(ctx, oldRow.parentUuid, oldRow.uuid), 'P4:重发以回退点续接').toBe(true);
@@ -275,8 +276,10 @@ caseTest('P6 发送请求已发出后端还没收到时回退:放行后被拦的
   expect(userRowsOf(readFile(ctx), p).length, 'P6:会话记录里这条的提问行应只有一条').toBe(1);
 });
 
-// P7:假命令行不认编号 → 命令行始终没给这条消息结论,回退得不到确认,不回退、写原因(接口 3.1.4 / 3.2:SESSION_REWIND_UNCONFIRMED)。
-caseTest('P7 命令行不认编号时回合进行中回退第二条:提示「会话记录裁剪失败…」与「原因：命令行没有确认这次回退，请稍后再试。」,会话记录原有字节不变、没有回退点、没有备份、不重发', async (page, ctx) => {
+// P7:假命令行不认编号 → 它写下的提问行编号不是页面给的那个,预览为「本来就不在」(absent)。页面按 3.2 先停回合,假命令行被中断后正常退出(消息泵结束、没经过中止),
+// 命令行始终没给这条消息结论;接口 3.1.3 第 4 步 e:无终态、所在进程的消息泵已结束、没经过中止 → 登记撤回 → 200,仅回退消息照常自动重发。
+// (原意「命令行没给结论时不回退」的另一半 —— 进程还活着、撤回返回 false、1500ms 没有终态 → 409 SESSION_REWIND_UNCONFIRMED —— 页面入口到不了,改由 a-api.spec.mjs 的 A9 覆盖。)
+caseTest('P7 命令行不认编号时回合进行中回退第二条:停回合后按「本来就不在」回退成功(无失败提示),会话记录原有字节不变、不写回退点、没有备份,第二条自动重发(换了新编号)', async (page, ctx) => {
   const p1 = `${ctx.marker} 第一轮`;
   const p2 = `${ctx.marker} 第二轮`;
   await ui.openCtxSession(page, ctx);
@@ -286,15 +289,20 @@ caseTest('P7 命令行不认编号时回合进行中回退第二条:提示「会
   await ui.sendMessage(page, p2);
   await expect.poll(() => hasUserRow(ctx, p2), { message: '第二条应已被假命令行写进会话记录', timeout: 20_000 }).toBe(true);
   const original = readFile(ctx); // 停止回合时命令行还会往后追加收尾记录,所以只断言原文仍是开头
+  const firstUuid = stdinLog(ctx.workspaceName).find((e) => e.text === p2).uuid;
+  writeScenario({ ...FAST, ignoreUuid: true }); // 重发的那一轮不必再慢
   await ui.pickRollbackItem(page, p2, ui.ROLLBACK_MESSAGE, { what: 'P7' });
-  await expect(page.locator('body'), `P7:应出现「${ui.TRIM_FAILED_FULL}」`).toContainText(ui.TRIM_FAILED_FULL, { timeout: 40_000 });
-  await expect(page.locator('body'), `P7:应出现「${ui.REASON_NOT_FOUND}」`).toContainText(ui.REASON_NOT_FOUND, { timeout: 5_000 });
+  await expect.poll(() => stdinLog(ctx.workspaceName).filter((e) => e.text === p2).length, { message: 'P7:回退成功后第二条应被自动重发,命令行共收到两次', timeout: 40_000 }).toBe(2);
+  await page.waitForTimeout(1_500);
+  expect(await ui.bodyText(page), 'P7:页面不应出现「会话记录裁剪失败」').not.toContain(ui.TRIM_FAILED);
+  expect(await ui.bodyText(page), 'P7:页面不应出现「命令行没有确认这次回退」').not.toContain(ui.REASON_NOT_FOUND);
+  const sent = stdinLog(ctx.workspaceName).filter((e) => e.text === p2);
+  expect(sent[1].uuid, 'P7:重发用的是新编号').not.toBe(firstUuid);
   const got = readFile(ctx);
   expect(got.startsWith(original), 'P7:点回退之前的会话记录(含第二条的入队记录与提问行)应逐字还在').toBe(true);
   expect(enqueueIdx(got, p2), 'P7:第二条的入队记录应仍在').toBeGreaterThan(0);
   expect(backupsOf(ctx).length, 'P7:不再有备份').toBe(0);
-  expect(readRewindPoint(ctx.sid), 'P7:没有确认就不写回退点').toBeNull();
-  expect(stdinLog(ctx.workspaceName).filter((e) => e.text === p2).length, 'P7:失败时不重发,命令行只收到原来那一次').toBe(1);
+  expect(readRewindPoint(ctx.sid), 'P7:「本来就不在」不写回退点').toBeNull();
 }, { scenario: { ...FAST, ignoreUuid: true } });
 
 // P8:回到检查点,命令行不认编号 → 不回退,文件也不还原,弹接口 3.2 的失败句与原因句。

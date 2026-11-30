@@ -39,3 +39,18 @@ export async function nativeRollback(ctx, sess, anchorUuid) {
   else if (point.targetUuid !== anchorUuid || point.sessionId !== sess.sid || point.v !== 1) problems.push(`回退点文件字段不对:${JSON.stringify(point).slice(0, 200)}`);
   return { problems, preview: pv, submit: sub, point };
 }
+
+/** 目标提问不在当前分支上(接口 3.0.3、3.0.4):预览 404 SESSION_NOT_FOUND「会话里找不到该锚点」,会话文件不变、没有回退点、没有备份。返回问题清单。 */
+export async function expectAnchorNotFound(ctx, sess, anchorUuid) {
+  const problems = [];
+  const hash = sess.hash;
+  const original = readSession(hash, sess.sid);
+  const pv = await ctx.post(sess.sid, 'trim', { projectHash: hash, dryRun: true, uuid: anchorUuid });
+  if (pv.status !== 404 || !pv.json || pv.json.ok !== false || pv.json.code !== 'SESSION_NOT_FOUND' || pv.json.error !== '会话里找不到该锚点') {
+    problems.push(`预览应为 404 SESSION_NOT_FOUND「会话里找不到该锚点」,实际 ${pv.status} ${pv.text.slice(0, 200)}`);
+  }
+  if (readSession(hash, sess.sid) !== original) problems.push('会话文件应逐字不变,但变了');
+  if (readRewindPoint(sess.sid)) problems.push('不应写回退点,但出现了回退点文件');
+  if (backupsOf(hash, sess.sid).length !== 0) problems.push('不应写备份文件');
+  return problems;
+}

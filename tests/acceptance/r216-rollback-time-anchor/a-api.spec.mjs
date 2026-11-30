@@ -59,7 +59,7 @@ const withApiCtx = (fn, opts) => async () => {
 };
 
 /** 「本来就不在」(没有这条消息的记录)的预览 + 提交:预览 / 提交都 200,会话记录不动、不写备份、不写回退点(接口 3.1.2、3.1.3 第 4 步)。 */
-async function absentPreviewAndCommit(ctx, msg) {
+async function absentPreviewAndCommit(ctx, msg, { cliLive = false } = {}) {
   const before = readFile(ctx);
   const pv = await trim(ctx, { uuid: msg, dryRun: true });
   expect(pv.status, `预览状态(${pv.text.slice(0, 200)})`).toBe(200);
@@ -69,7 +69,10 @@ async function absentPreviewAndCommit(ctx, msg) {
   expect(sub.status, `提交状态(${sub.text.slice(0, 200)})`).toBe(200);
   expect(sub.json, '提交应答').toMatchObject({ ok: true, changed: false, backupRef: null, resultSessionId: ctx.sid, compatibility: 'compatible' });
   expect(sub.json.report, '提交 report').toMatchObject({ op: 'trim', target: 'absent', absent: true, targetUuid: msg });
-  expect(sha256(readFile(ctx)), '提交后会话文件哈希应不变').toBe(sha256(before));
+  // 没有在跑的命令行时,会话文件逐字不变;命令行进程还活着时(cliLive),它自己会往记录里追加(原生撤回写无编号的出队记录、在跑那一轮收尾),
+  // CC-GUI 不写会话记录(接口 3.1.3 第 7 步),所以只断言原有字节仍在开头。
+  if (cliLive) expect(readFile(ctx).startsWith(before), '提交后会话文件原有字节应仍在开头(只允许命令行追加)').toBe(true);
+  else expect(sha256(readFile(ctx)), '提交后会话文件哈希应不变').toBe(sha256(before));
   expect(backupsOf(ctx), '「本来就不在」不应写备份').toEqual([]);
   expect(readRewindPoint(ctx.sid), '「本来就不在」不写回退点').toBeNull();
   return sub;
@@ -88,24 +91,53 @@ test('A3a 没交给命令行的消息:提交 200、absent:true,会话文件与�
   expect(stdinLog(ctx.workspaceName), '假命令行不应收到任何消息').toEqual([]);
 }));
 
-test('A3b 还在命令行队列里的消息:原生撤回后提交 200、absent:true;它始终没写进会话记录(命令行不会再处理它),再用这个编号发送 409', withApiCtx(async (ctx) => {
+test('A3b 还在命令行队列里的消息(经回合中并入入口交给命令行):原生撤回后提交 200、absent:true;它始终没写进会话记录(命令行不会再处理它),再用这个编号发送 409', withApiCtx(async (ctx) => {
   const ws = ctx.workspaceName;
   const t1 = 'A3b 慢的第一条'; const t2 = 'A3b 排队的第二条'; const q = newMsgUuid();
   writeScenario({ chunkCount: 16, chunkIntervalMs: 500 }); // 第一条的回合约 8 秒,第二条在命令行队列里等
   const r1 = await chat(ctx, t1, { messageUuid: newMsgUuid() });
   expect(r1.status, `首发状态(${r1.text.slice(0, 200)})`).toBe(200);
   await expect.poll(() => stdinLog(ws).length, { message: '命令行应收到第一条', timeout: 20_000 }).toBe(1);
-  const r2 = await chat(ctx, t2, { messageUuid: q });
-  expect(r2.status, `第二条状态(${r2.text.slice(0, 200)})`).toBe(200);
+  // 第二条走回合中并入入口 POST /api/chat/steer(接口 3.8):它把消息推进在跑那一轮的命令行队列;
+  // POST /api/chat 在会话有回合在跑时会先等那一轮结束,这条消息不进那一轮的队列。
+  const r2 = await api('POST', '/api/chat/steer', { sessionId: ctx.sid, content: t2, uuid: q });
+  expect(r2.status, `并入状态(${r2.text.slice(0, 200)})`).toBe(200);
+  expect(r2.json, '并入应答').toMatchObject({ ok: true, accepted: true, duplicate: false });
   await expect.poll(() => stdinLog(ws).some((e) => e.uuid === q), { message: '命令行应收到排队的第二条', timeout: 20_000 }).toBe(true);
   await new Promise((res) => setTimeout(res, 600));
-  await absentPreviewAndCommit(ctx, q);
+  await absentPreviewAndCommit(ctx, q, { cliLive: true });
   await waitRoundOver(ctx, t1);
   await new Promise((res) => setTimeout(res, 3_000)); // 第一条跑完之后,没被撤回的话第二条会接着跑、写下提问行
   expect(userRow(ctx, t2), '被撤回的第二条从没写进会话记录').toBeUndefined();
   const r = await chat(ctx, 'A3b 再发被撤回的编号', { messageUuid: q });
   expect(r.status, `撤回编号的发送状态(${r.text.slice(0, 200)})`).toBe(409);
   expect(r.json, '发送应答').toEqual(WITHDRAWN);
+}));
+
+// A9:接口 3.1.3 第 4 步 d —— 无终态、所在进程还活着、原生撤回返回 false、1500ms 内没有终态 → 409 SESSION_REWIND_UNCONFIRMED(页面入口到不了:页面总是先停回合)。
+// 构造:假命令行不认编号(提问行用随机编号,预览为 absent)、不发 command_lifecycle(账本里没有终态);这条消息已出队在跑,撤回问不到队列里的它 → cancelled:false。
+test('A9 命令行没给结论且进程还活着:本来就不在的消息提交 409 SESSION_REWIND_UNCONFIRMED,会话文件不变、不写回退点;没登记撤回,之后用同一编号发送不回 409 CHAT_MESSAGE_WITHDRAWN', withApiCtx(async (ctx) => {
+  const ws = ctx.workspaceName;
+  const t = 'A9 在跑的一条'; const m = newMsgUuid();
+  writeScenario({ chunkCount: 24, chunkIntervalMs: 500, ignoreUuid: true }); // 回合约 12 秒,提交时进程必然还活着
+  const r1 = await chat(ctx, t, { messageUuid: m });
+  expect(r1.status, `发送状态(${r1.text.slice(0, 200)})`).toBe(200);
+  await expect.poll(() => stdinLog(ws).some((e) => e.uuid === m), { message: '命令行应收到这条', timeout: 20_000 }).toBe(true);
+  await expect.poll(() => userRow(ctx, t) !== undefined, { message: '命令行应已写下提问行(出队、在跑)', timeout: 20_000 }).toBe(true);
+  expect(userRow(ctx, t).uuid, '前提:提问行编号不是页面给的那个(命令行不认编号)').not.toBe(m);
+  const before = readFile(ctx);
+  const pv = await trim(ctx, { uuid: m, dryRun: true });
+  expect(pv.status, `预览状态(${pv.text.slice(0, 200)})`).toBe(200);
+  expect(pv.json.report, '预览 report').toMatchObject({ target: 'absent', absent: true, targetUuid: m });
+  const sub = await trim(ctx, { uuid: m, dryRun: false, baseVersion: pv.json.baseVersion, previewToken: pv.json.previewToken });
+  expect(sub.status, `提交状态(${sub.text.slice(0, 200)})`).toBe(409);
+  expect(sub.json, '提交应答').toMatchObject({ ok: false, code: 'SESSION_REWIND_UNCONFIRMED' });
+  expect(sub.json.error, '提交应答文案').toBe('命令行没有确认这次回退,对话保持原样,请稍后再试');
+  expect(readFile(ctx).startsWith(before), '会话记录原有字节不变').toBe(true);
+  expect(readRewindPoint(ctx.sid), '没有确认就不写回退点').toBeNull();
+  await waitRoundOver(ctx, t);
+  const again = await chat(ctx, 'A9 再用同一编号', { messageUuid: m });
+  expect(again.json && again.json.code, `没登记撤回:同一编号发送不应被拒为已撤回(${again.text.slice(0, 200)})`).not.toBe('CHAT_MESSAGE_WITHDRAWN');
 }));
 
 // A5a:发送与裁剪的 400。
