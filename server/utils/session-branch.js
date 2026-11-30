@@ -224,6 +224,37 @@ export function branchFilter(records, { sdkMessages = null, rewindPoint = null }
   return { records: kept, hiddenUuids: hidden, leafUuid };
 }
 
+// 「同一条回复」(接口 3.0.1)里 r 及其往上的部分:沿 parentUuid 往上、message.id 相同的连续 assistant 记录。
+// 返回 { first:最早那条, uuids:从 r 往上的编号 }。遇到环即停。
+function replyOf(idx, r) {
+  const uuids = [r.uuid];
+  let first = r;
+  const msgId = r.message?.id;
+  while (msgId) {
+    const up = parentOf(idx, first);
+    if (!up || up.type !== 'assistant' || up.message?.id !== msgId || uuids.includes(up.uuid)) break;
+    first = up;
+    uuids.push(up.uuid);
+  }
+  return { first, uuids };
+}
+
+// 这些 assistant 记录里有没有 tool_use 在 before(开发包列表的一段)里找不到对应的 tool_result;内容取对应的文件记录。
+function hasUnansweredToolUse(idx, replyUuids, before) {
+  const toolIds = [];
+  for (const u of replyUuids) {
+    const content = recordOf(idx, u)?.message?.content;
+    if (Array.isArray(content)) for (const b of content) if (isObj(b) && b.type === 'tool_use' && typeof b.id === 'string') toolIds.push(b.id);
+  }
+  if (!toolIds.length) return false;
+  const answered = new Set();
+  for (const m of before) {
+    const content = m.type === 'user' ? recordOf(idx, m.uuid)?.message?.content : null;
+    if (Array.isArray(content)) for (const b of content) if (isObj(b) && b.type === 'tool_result') answered.add(b.tool_use_id);
+  }
+  return toolIds.some((id) => !answered.has(id));
+}
+
 /**
  * 原生回退计划(接口 3.0.4,判定按顺序、先命中先返回)。params 为 { uuid }、{ fromTimestamp }、{ toolUseId } 之一;
  * displayed 为读历史返回的消息数组(页面可见性检查用);seenUuids 为数组或 undefined(undefined 时不查可见性)。
@@ -312,19 +343,22 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
     if (!stop) { kind = 'first'; dStart = 0; }
     else if (isCompactBoundary(stop)) return fail(ERR_BEFORE_COMPACT);
     else forkAtUuid = stop.uuid;
+    // 停下处是一条回复里的记录、回复里有工具调用在 R 之前的当前分支上没有结果:命令行续接时不认这种没完成的回复
+    // (按它找不到记录,校验进程回 SESSION_REWIND_MISMATCH)。按 before-tool 的取法退到这条回复之前,整条回复连同
+    // 没完成的调用一起丢(用户 2026-11-30 定的「往前多退一步」);只退这一步。
+    const reply = forkAtUuid && stop.type === 'assistant' ? replyOf(idx, stop) : null;
+    if (reply && hasUnansweredToolUse(idx, reply.uuids, L.slice(0, dStart))) {
+      const starts = reply.uuids.map((u) => L.findIndex((m) => m.uuid === u)).filter((i) => i >= 0);
+      dStart = Math.min(dStart, ...starts);
+      if (!(typeof reply.first.parentUuid === 'string' && reply.first.parentUuid)) { kind = 'first'; dStart = 0; forkAtUuid = null; }
+      else if (isCompactBoundary(parentOf(idx, reply.first))) return fail(ERR_BEFORE_COMPACT);
+      else forkAtUuid = reply.first.parentUuid;
+    }
   } else if (kind === 'fold') {
     forkAtUuid = fold.parentUuid ?? null;
   } else if (kind === 'before-tool') {
     // 整条回复(同一 message.id、沿 parentUuid 相连的 assistant 记录)一起丢:只丢一部分时命令行续接会按 message.id / tool_use_id 接回
-    const replyUuids = [target.uuid];
-    let first = target;
-    const msgId = target.message?.id;
-    while (msgId) {
-      const up = parentOf(idx, first);
-      if (!up || up.type !== 'assistant' || up.message?.id !== msgId || replyUuids.includes(up.uuid)) break;
-      first = up;
-      replyUuids.push(up.uuid);
-    }
+    const { first, uuids: replyUuids } = replyOf(idx, target);
     const starts = replyUuids.map((u) => L.findIndex((m) => m.uuid === u)).filter((i) => i >= 0);
     dStart = starts.length ? Math.min(...starts) : L.findIndex((m) => m.uuid === target.uuid);
     if (!(typeof first.parentUuid === 'string' && first.parentUuid)) { kind = 'first'; dStart = 0; }

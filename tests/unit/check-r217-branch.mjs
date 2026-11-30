@@ -275,6 +275,47 @@ await check('toolUseId:回退点 = 整条回复第一条的父记录;工具在�
   const lone = [c.tool(w1, null, 'toolu_first')];
   assert.deepEqual(pick(br.planNativeRewind({ records: lone, sdkMessages: crafted([['assistant', w1]]), params: { toolUseId: 'toolu_first' } }), ['kind', 'targetUuid', 'forkAtUuid', 'droppedEntries']), { kind: 'first', targetUuid: w1, forkAtUuid: null, droppedEntries: 1 });
 });
+await check('turn 回退点落在没完成工具调用的回复上:退到这条回复之前(末尾 / 末尾后接标题类 / 末尾一组并行都没结果 / 末尾后只有排队记录),仍交给命令行校验', async () => {
+  const title = (sid) => [{ type: 'custom-title', customTitle: '名字', sessionId: sid }, { type: 'ai-title', aiTitle: 'AI名', sessionId: sid }];
+  const queue = (sid) => [{ type: 'queue-operation', operation: 'enqueue', timestamp: ts(), sessionId: sid, content: '排队的消息' }, { type: 'queue-operation', operation: 'dequeue', timestamp: ts(), sessionId: sid }];
+  const forms = {
+    末尾: (b, sid, [u1, a1, u2, a2]) => [b.user(u1, null, '1'), b.tool(a1, u1, 'toolu_e1'), b.user(u2, a1, '2'), b.asst(a2, u2, '2')],
+    末尾后接标题类: (b, sid, [u1, a1, u2, a2]) => [b.user(u1, null, '1'), b.tool(a1, u1, 'toolu_e2'), b.user(u2, a1, '2'), b.asst(a2, u2, '2'), ...title(sid)],
+    末尾一组并行都没结果: (b, sid, [u1, a1, u2, a2, p2]) => [b.user(u1, null, '1'), b.tool(a1, u1, 'toolu_e3a', 'msg_par3'), b.tool(p2, a1, 'toolu_e3b', 'msg_par3'), b.user(u2, p2, '2'), b.asst(a2, u2, '2')],
+    末尾后只有排队记录: (b, sid, [u1, a1, u2, a2]) => [b.user(u1, null, '1'), b.tool(a1, u1, 'toolu_e5'), ...queue(sid), b.user(u2, a1, '2'), b.asst(a2, u2, '2')],
+  };
+  for (const [name, build] of Object.entries(forms)) {
+    const sid = rid(); const ids = Array.from({ length: 5 }, rid); const [u1, a1, u2, , p2] = ids;
+    const recs = build(builders(sid), sid, ids);
+    const msgs = await sdkRead(sid, recs);
+    const ll = L(msgs);
+    const replyAt = [a1, p2].map((u) => ll.findIndex((m) => m.uuid === u)).filter((i) => i >= 0);
+    const dFrom = Math.min(ll.findIndex((m) => m.uuid === u2), ...replyAt);
+    const r = await planOn(sid, recs, { uuid: u2 }, undefined, msgs);
+    assert.deepEqual(pick(r, ['ok', 'kind', 'targetUuid', 'forkAtUuid', 'validated', 'dropsTurnUuid', 'droppedEntries']),
+      { ok: true, kind: 'turn', targetUuid: u2, forkAtUuid: u1, validated: true, dropsTurnUuid: u2, droppedEntries: ll.length - dFrom }, name);
+    const byTs = await planOn(sid, recs, { fromTimestamp: recs.find((x) => x.uuid === u2).timestamp }, undefined, msgs);
+    assert.equal(byTs.forkAtUuid, u1, `${name}:按时刻定位同样退一步`);
+  }
+});
+await check('turn 回退点所在回复的工具调用在 R 之前都有结果 → 规则不变;没完成的回复没有父记录 → first;父记录是压缩边界 → 409', async () => {
+  const sid = rid(); const b = builders(sid); const [u1, a1, tr, u2, a2] = Array.from({ length: 5 }, rid);
+  const recs = [b.user(u1, null, '1'), b.tool(a1, u1, 'toolu_done'), b.result(tr, a1, 'toolu_done'), b.user(u2, a1, '2'), b.asst(a2, u2, '2')];
+  const done = crafted([['user', u1], ['assistant', a1], ['user', tr], ['user', u2], ['assistant', a2]]);
+  assert.deepEqual(pick(br.planNativeRewind({ records: recs, sdkMessages: done, params: { uuid: u2 } }), ['kind', 'forkAtUuid', 'validated', 'dropsTurnUuid', 'droppedEntries']),
+    { kind: 'turn', forkAtUuid: a1, validated: true, dropsTurnUuid: u2, droppedEntries: 2 });
+  const noResult = crafted([['user', u1], ['assistant', a1], ['user', u2], ['assistant', a2]]);
+  assert.deepEqual(pick(br.planNativeRewind({ records: recs, sdkMessages: noResult, params: { uuid: u2 } }), ['kind', 'forkAtUuid', 'droppedEntries']),
+    { kind: 'turn', forkAtUuid: u1, droppedEntries: 3 }, '结果不在 R 之前的当前分支上就按没完成');
+  const sid2 = rid(); const c = builders(sid2); const [w1, v2, w2] = Array.from({ length: 3 }, rid);
+  const lone = [c.tool(w1, null, 'toolu_lone'), c.user(v2, w1, '2'), c.asst(w2, v2, '2')];
+  const msgs2 = await sdkRead(sid2, lone);
+  assert.deepEqual(pick(await planOn(sid2, lone, { uuid: v2 }, undefined, msgs2), ['kind', 'targetUuid', 'forkAtUuid', 'validated', 'dropsTurnUuid', 'droppedEntries']),
+    { kind: 'first', targetUuid: v2, forkAtUuid: null, validated: false, dropsTurnUuid: null, droppedEntries: L(msgs2).length });
+  const sid3 = rid(); const d = builders(sid3); const [x0, y0, bd, x1, x2, y2] = Array.from({ length: 6 }, rid);
+  const cut = [d.user(x0, null, '0'), d.asst(y0, x0, '0'), d.boundary(bd), d.tool(x1, bd, 'toolu_after_compact'), d.user(x2, x1, '2'), d.asst(y2, x2, '2')];
+  isErr(br.planNativeRewind({ records: cut, sdkMessages: crafted([['system', bd], ['assistant', x1], ['user', x2], ['assistant', y2]]), params: { uuid: x2 } }), E.compact);
+});
 await check('页面可见性:丢弃段里显示为用户消息的都要在 seenUuids 里;不给 seenUuids、absent 不查;提问行判定(工具结果、本地命令输出、空白、只有图片)', async () => {
   const sid = rid(); const b = builders(sid); const [u1, a1, u2, a2, u3, a3, lo, ws, im] = Array.from({ length: 9 }, rid);
   const recs = [b.user(u1, null, '1'), b.asst(a1, u1, '1'), b.user(u2, a1, '2'), b.asst(a2, u2, '2'), b.user(u3, a2, '3'), b.asst(a3, u3, '3'),
