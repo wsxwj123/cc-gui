@@ -28,6 +28,7 @@ const app = express();
 app.use(express.json());
 app.use('/api', (await import('../../server/routes/prefs.js')).default);
 app.use('/api', (await import('../../server/routes/settings.js')).default);
+app.use('/api', (await import('../../server/routes/memory.js')).default);
 const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
 const api = async (method, p, body) => {
   const r = await fetch(`http://127.0.0.1:${server.address().port}/api${p}`, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -79,6 +80,50 @@ await check('⑤ 添加工作区:取真实路径一直不返回 → 约 5 秒 50
   const again = await api('PUT', '/settings', { _addProject: target });
   assert.equal(again.status, 200, '放行之后再加一次正常登记(超时结果不缓存)');
   assert.equal(again.body.addedHash, legacy(target));
+});
+
+console.log('[记忆面板 server/routes/memory.js:memoryDirFor 改异步]');
+const oldMemoryDir = (cwd) => path.join(PROJECTS, String(cwd).replace(/[^A-Za-z0-9]/g, '-'), 'memory');
+await check('记忆接口:空 cwd、cwd=.、相对路径、重复参数、请求体里的非字符串按旧规则,返回(含 dir)与改前相同', async () => {
+  assert.deepEqual(await api('GET', '/memory/entries'), { status: 400, body: { error: 'cwd 必填' } });
+  assert.deepEqual(await api('GET', '/memory/entries?cwd='), { status: 400, body: { error: 'cwd 必填' } });
+  for (const [qs, old] of [['cwd=.', '.'], ['cwd=rel%2Fdir', 'rel/dir'], ['cwd=a&cwd=b', 'a,b'], ['cwd=%2Fx&cwd=%2Fy', '/x,/y']]) {
+    assert.deepEqual(await api('GET', `/memory/entries?${qs}`), { status: 200, body: { dir: oldMemoryDir(old), index: '', entries: [] } }, qs);
+  }
+  for (const cwd of ['', 'rel/dir', 123, null]) {
+    const r = await api('PUT', '/memory/entries/x.md', { cwd, content: 'c' });
+    assert.equal(r.status, 200, JSON.stringify(cwd));
+    assert.equal(fs.readFileSync(path.join(oldMemoryDir(cwd), 'x.md'), 'utf8'), 'c', JSON.stringify(cwd));
+  }
+  assert.equal((await api('GET', '/memory/entries/x.md?cwd=rel%2Fdir')).body.content, 'c');
+  assert.deepEqual(await api('DELETE', '/memory/entries/x.md?cwd=rel%2Fdir'), { status: 200, body: { ok: true } });
+  assert.deepEqual(await api('GET', '/memory/entries/MEMORY.md?cwd=rel%2Fdir'), { status: 400, body: { error: 'invalid file' } });
+});
+await check('记忆接口:绝对路径按命令行的目录名 —— 符号链接与真实路径读写同一个目录;普通路径与改前相同', async () => {
+  const real = mk(path.join(WS, 'real-m')); const link = path.join(WS, 'link-m'); fs.symlinkSync(real, link);
+  const want = path.join(PROJECTS, legacy(real), 'memory');
+  const put = await api('PUT', '/memory/entries/x.md', { cwd: link, content: '---\nname: n\ndescription: d\n---\n正文' });
+  assert.equal(put.status, 200);
+  for (const cwd of [link, real]) {
+    const r = await api('GET', `/memory/entries?cwd=${encodeURIComponent(cwd)}`);
+    assert.equal(r.body.dir, want, cwd); assert.deepEqual(r.body.entries.map((e) => [e.file, e.name]), [['x.md', 'n']], cwd);
+  }
+  assert.equal(fs.existsSync(path.join(PROJECTS, legacy(link))), false, '不建按符号链接算的目录');
+  const plain = mk(path.join(WS, 'plain m 中文'));
+  assert.equal((await api('GET', `/memory/entries?cwd=${encodeURIComponent(plain)}`)).body.dir, oldMemoryDir(plain));
+});
+await check('⑤ 写记忆:取真实路径一直不返回 → 约 5 秒 504「读取工作区路径超时,请稍后重试」,不建记忆目录、不写文件', async () => {
+  const target = mk(path.join(WS, 'stuck-m'));
+  const before = fs.readdirSync(PROJECTS).sort();
+  const release = blockThreadPool();
+  const t0 = Date.now();
+  let r;
+  try { r = await api('PUT', '/memory/entries/x.md', { cwd: target, content: 'c' }); } finally { await release(); }
+  const took = Date.now() - t0;
+  assert.deepEqual(r, { status: 504, body: { error: '读取工作区路径超时,请稍后重试' } });
+  assert.ok(took >= 4900 && took < 9000, `用时 ${took} ms`);
+  assert.deepEqual(fs.readdirSync(PROJECTS).sort(), before, 'projects 下不新建目录');
+  assert.equal(fs.existsSync(path.join(PROJECTS, legacy(target))), false);
 });
 
 await new Promise((r) => server.close(r));
