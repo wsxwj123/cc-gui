@@ -24,7 +24,7 @@ import { getEntry, getRawEntry, putEntry, ensureProjectLoaded, noteScan } from '
 import { branchFilter, sdkDirOf, isRewindPointLive, sdkReadFailureOf, sdkBranchForeignTo } from '../utils/session-branch.js';
 // rewind-points.js 也从本文件取 isSessionIdShape(循环引用);双方都只在调用时用对方的函数声明,模块加载时不调用。
 import { readRewindPoint, isRewindPointWellFormed, rewindPointPath } from './rewind-points.js';
-import { cwdToProjectHash } from '../utils/safe-path.js';
+import { cwdToProjectHash, realpathWithinLimit, REALPATH_TIMED_OUT } from '../utils/safe-path.js';
 
 // r114:Workflow 工具的 tool_result 上附一份 workflowRun —— 前端拉磁盘快照(重建历史
 // 工作流视图)的唯一依据。两个来源:
@@ -1575,37 +1575,8 @@ const loadSdk = () => (sdkModulePromise ??= import('@anthropic-ai/claude-agent-s
 
 // 开发包按 dir 换算项目目录名:非字母数字逐个换成 -,结果超过 200 字符时截断再加哈希(这种按对不上处理)。
 const SDK_PROJECT_DIR_NAME_MAX = 200;
-// 开发包换算前先取 dir 的真实路径(sdk.mjs 的 No():fs/promises 的 realpath,macOS 上再做 NFC 归一)。这里同样异步取并限时:
-// cwd 在卡住的网络盘上(断开但没卸载的 SMB / NFS、Windows 离线共享)时 realpath 可能一直不返回,到点按对不上处理。
-const SDK_DIR_REALPATH_TIMEOUT_MS = 500;
-// 同一路径上一次 realpath 还没返回时复用它,不另起:卡住的 realpath 一直占着 libuv 线程池的一个线程(默认共 4 个,占满后
-// 整个后端的异步文件操作都要排队),每次读历史都新起一个的话,几次就占满。按解析函数分开存,单测注入的桩互不影响。
-const pendingRealpaths = new WeakMap();
-
-function sharedRealpath(realpathOf, p) {
-  let byPath = pendingRealpaths.get(realpathOf);
-  if (!byPath) pendingRealpaths.set(realpathOf, (byPath = new Map()));
-  let pending = byPath.get(p);
-  if (!pending) {
-    pending = (async () => realpathOf(p))().finally(() => byPath.delete(p));
-    byPath.set(p, pending);
-  }
-  return pending;
-}
-
-const REALPATH_TIMED_OUT = Symbol('realpath-timed-out');
-
-// p 的真实路径;解析出错(被拒绝)或给的不是非空字符串时 null,SDK_DIR_REALPATH_TIMEOUT_MS 内没返回时 REALPATH_TIMED_OUT。
-async function realpathWithinLimit(realpathOf, p) {
-  let timer;
-  const timedOut = new Promise((done) => { timer = setTimeout(done, SDK_DIR_REALPATH_TIMEOUT_MS, REALPATH_TIMED_OUT); });
-  try {
-    const resolved = sharedRealpath(realpathOf, p).then((real) => (typeof real === 'string' && real ? real : null), () => null);
-    return await Promise.race([resolved, timedOut]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
+// 开发包换算前先取 dir 的真实路径(sdk.mjs 的 No():fs/promises 的 realpath,macOS 上再做 NFC 归一)。这里同样异步取并限时
+// (utils/safe-path.js 的 realpathWithinLimit,默认 500 ms,同一路径在途复用):到点按对不上处理。
 
 /**
  * 读当前分支时给开发包的 dir(接口 3.0.3 第 1 步):会话记录里最后一条带 cwd 的记录的 cwd,没有时 undefined。
