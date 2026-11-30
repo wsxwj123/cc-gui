@@ -11,7 +11,7 @@ import { mkdtempSync, writeFileSync, unlinkSync, rmdirSync, realpathSync } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applyHistoryOp, HISTORY_OP_NAMES } from '../../server/routes/session-history.js';
-import { trimJsonlBeforeTool, compactSegmentJsonl } from '../../server/routes/sessions.js';
+import { compactSegmentJsonl } from '../../server/routes/sessions.js';
 import { readSessionTitles } from '../../server/services/session-reader.js';
 
 const S = '5e5e5e5e-0000-4000-8000-000000000001'; // 本会话
