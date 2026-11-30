@@ -813,14 +813,22 @@ export function UnifiedSidebar() {
           return next;
         });
       }
-      const proj = (data.addedHash && fresh.find((p) => p.hash === data.addedHash))
+      // r219:目录名只用服务端给的(addedHash 或列表里的条目),页面取不到真实路径、不再按路径自算。都没有(只在开发环境
+      // 前后端版本不一致时出现)就重拉一次列表按 path 找,仍没有就不构造条目、不选中。
+      let proj = (data.addedHash && fresh.find((p) => p.hash === data.addedHash))
         || fresh.find((p) => p.path === clean)
-        || { path: clean, hash: data.addedHash || clean.replace(/[^A-Za-z0-9]/g, '-'), sessionCount: 0, lastActivity: null };
+        || (data.addedHash ? { path: clean, hash: data.addedHash, sessionCount: 0, lastActivity: null } : null);
+      if (!proj) {
+        await fetchProjects();
+        proj = useStore.getState().projects.find((p) => p.path === clean) || null;
+      }
       // 单面板语义:添加成功 = 选中 + 展开该项目(旧版是切进其会话列表)。
-      useStore.getState().setSelectedProject(proj);
-      useStore.getState().fetchSessions(proj.hash, { silent: true });
-      useStore.getState().ensureProjectExpanded(proj.hash);
-      useStore.getState().fetchSessionsForPanel(proj.hash);
+      if (proj) {
+        useStore.getState().setSelectedProject(proj);
+        useStore.getState().fetchSessions(proj.hash, { silent: true });
+        useStore.getState().ensureProjectExpanded(proj.hash);
+        useStore.getState().fetchSessionsForPanel(proj.hash);
+      }
       try {
         const parent = clean.replace(/\/[^/]+\/?$/, '') || '/';
         localStorage.setItem('cgui-picker-last-start', parent);
@@ -1022,10 +1030,21 @@ export function UnifiedSidebar() {
       setWorktreeList({ error: e.message });
     }
   };
-  const enterWorktree = (tree) => {
+  const enterWorktree = async (tree) => {
     if (!tree?.path || !wtProject) return;
-    // projectHash 必须按 worktree 自己的 cwd 编码(CLI 同款 dash 规则)——红线迁移项。
-    const wtHash = tree.path.replace(/[^A-Za-z0-9]/g, '-');
+    // projectHash 必须是 worktree 自己的 cwd 对应的会话目录名 —— 红线迁移项。r219:用服务端给的 tree.projectHash(命令行的
+    // 换算;页面取不到真实路径,不再按路径自算)。缺字段(只在开发环境前后端版本不一致时出现)就重拉一次工作树列表再取,
+    // 仍没有就不进入。
+    let wtHash = typeof tree.projectHash === 'string' && tree.projectHash ? tree.projectHash : null;
+    if (!wtHash) {
+      try {
+        const r = await fetch(`/api/worktree?cwd=${encodeURIComponent(wtProject.path)}`);
+        const d = await r.json();
+        const again = r.ok && Array.isArray(d?.trees) ? d.trees.find((t) => t?.path === tree.path) : null;
+        if (typeof again?.projectHash === 'string' && again.projectHash) wtHash = again.projectHash;
+      } catch {}
+      if (!wtHash) return;
+    }
     seedNewSessionDefaults(wtHash);
     const st = useStore.getState();
     const wtProj = st.projects.find((p) => p.hash === wtHash) || { hash: wtHash, path: tree.path, isWorktree: true, sessionCount: 0, lastActivity: null };
@@ -1037,7 +1056,7 @@ export function UnifiedSidebar() {
       draft: true,
       draftId: newDraftId(),
       sessionId: null,
-      projectHash: tree.path.replace(/[^A-Za-z0-9]/g, '-'),
+      projectHash: wtHash,
       projectPath: tree.path,
       firstPrompt: `新会话 · ${tree.branch || formatPathShort(tree.path)}`,
     };
@@ -1064,7 +1083,7 @@ export function UnifiedSidebar() {
       if (d.reusedBranch) {
         confirmDialog(`已复用同名的已有分支 ${d.branch}(可能不是最新代码——是之前删 worktree 时保留下来的)。如需从最新开始,请换一个分支名。`, { confirmText: '知道了' });
       }
-      enterWorktree({ path: d.path, branch: d.branch });
+      enterWorktree({ path: d.path, branch: d.branch, projectHash: d.projectHash });
       setNewWorktreeName('');
       setNewWorktreeBase('');
     } catch (err) {

@@ -8,7 +8,7 @@ import { readFile, writeFile, mkdir, stat, readdir, unlink } from 'fs/promises';
 import { existsSync } from 'fs';
 import { homedir, platform } from 'os';
 import { join, dirname, resolve } from 'path';
-import { isPathInside, isKnownClaudeWorkspace } from '../utils/safe-path.js';
+import { isPathInside, isKnownClaudeWorkspace, resolveProjectDirName } from '../utils/safe-path.js';
 
 const router = Router();
 const HOME = homedir();
@@ -79,11 +79,21 @@ router.put('/memory', async (req, res) => {
 // CLI 把跨会话记忆写在 ~/.claude/projects/<hash>/memory/:MEMORY.md 是索引
 // (每条一行 `- [标题](file.md) — 描述`),每条记忆一个 kebab-case .md(frontmatter
 // name/description)。GUI 提供 查/改/删;MEMORY.md 本身只读展示,删除条目时联动
-// 删掉它的索引行。hash 编码与 CLI 一致:非字母数字全部 → '-'。
+// 删掉它的索引行。目录名与命令行一致(r219:safe-path.js 的 resolveProjectDirName)。
+// 局限:命令行在 git 仓库子目录、工作树里把记忆放在(主)仓库根目录的名字下,这里按工作目录换算,两种工作区里对不上。
 
-function memoryDirFor(cwd) {
-  const hash = String(cwd).replace(/[^A-Za-z0-9]/g, '-');
-  return join(HOME, '.claude', 'projects', hash, 'memory');
+const MEMORY_PROJECTS_DIR = join(HOME, '.claude', 'projects');
+const CWD_TIMEOUT_ERROR = '读取工作区路径超时,请稍后重试';
+
+// cwd → { dir, timedOut }。绝对路径字符串按命令行的规则换算(真实路径、macOS 上 NFC、超长截断加校验码、projects 下已有
+// 只差大小写的目录时用它的拼写),取真实路径限时 5 秒,超时 timedOut = true(路由返回 504,不建目录、不写文件)。
+// 空串、相对路径、非字符串(重复参数 ?cwd=a&cwd=b 解析成数组、请求体里的数字等)按改前的规则只做替换,与改前逐字相同。
+async function memoryDirFor(cwd) {
+  if (typeof cwd !== 'string') {
+    return { dir: join(MEMORY_PROJECTS_DIR, String(cwd).replace(/[^A-Za-z0-9]/g, '-'), 'memory'), timedOut: false };
+  }
+  const { name, timedOut } = await resolveProjectDirName(cwd, { timeoutMs: 5000, projectsDir: MEMORY_PROJECTS_DIR });
+  return { dir: join(MEMORY_PROJECTS_DIR, name, 'memory'), timedOut };
 }
 
 // 文件名白名单 + isPathInside 双保险(safe-path)。MEMORY.md 索引不许直接写/删。
@@ -109,7 +119,8 @@ function parseEntryMeta(content) {
 router.get('/memory/entries', async (req, res) => {
   const cwd = String(req.query.cwd || '');
   if (!cwd) return res.status(400).json({ error: 'cwd 必填' });
-  const dir = memoryDirFor(cwd);
+  const { dir, timedOut } = await memoryDirFor(req.query.cwd);
+  if (timedOut) return res.status(504).json({ error: CWD_TIMEOUT_ERROR });
   const entries = [];
   let index = '';
   try {
@@ -134,7 +145,8 @@ router.get('/memory/entries', async (req, res) => {
 
 // GET /api/memory/entries/:file?cwd=
 router.get('/memory/entries/:file', async (req, res) => {
-  const dir = memoryDirFor(String(req.query.cwd || ''));
+  const { dir, timedOut } = await memoryDirFor(req.query.cwd || '');
+  if (timedOut) return res.status(504).json({ error: CWD_TIMEOUT_ERROR });
   const p = safeEntryPath(dir, req.params.file);
   if (!p) return res.status(400).json({ error: 'invalid file' });
   try {
@@ -148,7 +160,8 @@ router.get('/memory/entries/:file', async (req, res) => {
 // baseMtime 乐观检查:CLI 可能在会话运行中并发重写记忆,磁盘比编辑基线新则拒绝,防静默覆盖。
 router.put('/memory/entries/:file', async (req, res) => {
   const { cwd = '', content = '', baseMtime = null } = req.body || {};
-  const dir = memoryDirFor(String(cwd));
+  const { dir, timedOut } = await memoryDirFor(cwd);
+  if (timedOut) return res.status(504).json({ error: CWD_TIMEOUT_ERROR });
   const p = safeEntryPath(dir, req.params.file);
   if (!p) return res.status(400).json({ error: 'invalid file' });
   try {
@@ -169,7 +182,8 @@ router.put('/memory/entries/:file', async (req, res) => {
 
 // DELETE /api/memory/entries/:file?cwd= — 删条目 + 联动删 MEMORY.md 里它的索引行
 router.delete('/memory/entries/:file', async (req, res) => {
-  const dir = memoryDirFor(String(req.query.cwd || ''));
+  const { dir, timedOut } = await memoryDirFor(req.query.cwd || '');
+  if (timedOut) return res.status(504).json({ error: CWD_TIMEOUT_ERROR });
   const p = safeEntryPath(dir, req.params.file);
   if (!p) return res.status(400).json({ error: 'invalid file' });
   try {

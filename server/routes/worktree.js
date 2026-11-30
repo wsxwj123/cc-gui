@@ -5,7 +5,7 @@ import { join, dirname, basename, resolve as pathResolve } from 'path';
 import { mkdir } from 'fs/promises';
 import { homedir } from 'os';
 import { stat } from 'fs/promises';
-import { isPathInside, resolveWorkspacePath } from '../utils/safe-path.js';
+import { isPathInside, resolveWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
@@ -146,7 +146,10 @@ router.post('/worktree', async (req, res) => {
       ? ['-C', root, 'worktree', 'add', target, branch]
       : ['-C', root, 'worktree', 'add', '-b', branch, target, ...(base ? [base] : [])];
     await execFileP('git', addArgs, { timeout: 30000 });
-    res.json({ ok: true, path: target, branch, root, reusedBranch: branchExists, base });
+    // r219:新工作树的会话目录名(命令行的换算),页面进入工作树时直接用,不再自己按路径算。取真实路径超时也给按原路径
+    // 算的名字(只用于页面定位,不写盘)。
+    const projectHash = (await resolveProjectDirName(target)).name;
+    res.json({ ok: true, path: target, branch, root, reusedBranch: branchExists, base, projectHash });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -183,6 +186,9 @@ router.get('/worktree', async (req, res) => {
 
     // Enrich each worktree with last-commit subject + timestamp + uncommitted change count.
     for (const t of trees) {
+      // r219:每个工作树的会话目录名(命令行的换算),页面进入工作树时直接用,不再自己按路径算。取真实路径超时也给按原路径
+      // 算的名字(只用于页面定位,不写盘)。
+      t.projectHash = (await resolveProjectDirName(t.path)).name;
       try {
         const log = await execFileP('git', ['-C', t.path, 'log', '-1', '--format=%H%x09%ct%x09%s'], { timeout: 4000 });
         const [sha, ts, ...rest] = log.stdout.trim().split('\t');

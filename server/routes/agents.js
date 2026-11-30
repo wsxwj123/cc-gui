@@ -6,7 +6,7 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { getActiveChatProcesses, claudeSpawn, cleanChildEnv, safeModelArg } from './chat.js';
-import { resolveWorkspacePath, cwdToProjectHash } from '../utils/safe-path.js';
+import { resolveWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
 import { claudeCommand, resolveClaude } from '../utils/claude-resolver.js';
 import { winCmdLineBudget } from '../utils/win-cmd.js';
 import {
@@ -498,7 +498,7 @@ router.get('/agents/background', async (req, res) => {
         elapsedMs: a.startedAt ? Date.now() - a.startedAt : null,
         id: a.id || null,
         state: a.state || null,
-        projectHash: a.cwd ? cwdToProjectHash(a.cwd) : null,
+        projectHash: a.cwd ? (await resolveProjectDirName(a.cwd))?.name ?? null : null,
         endedAt: null, detail: '', resultPreview: '',
         // 等待态四件套(与 /agents/active 的 cli-session 条目同构)
         status: null, waitingFor: null, needs: '', tempo: null,

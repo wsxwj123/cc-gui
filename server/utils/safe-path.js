@@ -1,6 +1,7 @@
 import { homedir, tmpdir } from 'os';
 import nodePath, { isAbsolute, relative, resolve, join, dirname, basename } from 'path';
 import { readdirSync, realpathSync, realpath as fsRealpath } from 'fs';
+import { realpath as realpathPromise } from 'fs/promises';
 
 /**
  * r26-B4:cwd 归一化比对(/context 409 归属判定用)。收敛不放宽:
@@ -24,10 +25,154 @@ export function canonicalCwd(p, platform = process.platform) {
   return s;
 }
 
-// cwd → ~/.claude/projects 目录名(与 CLI 同算法:非字母数字逐个替换为 -,
-// 同 settings.js 的 pathToHash)。前端拿它 + sessionId 即可打开该会话的转写。
-export function cwdToProjectHash(p) {
-  return String(p || '').replace(/[^A-Za-z0-9]/g, '-');
+// ── r219:工作目录 → ~/.claude/projects 下的会话目录名,与命令行一致 ──────────────────────────────
+// 命令行 2.1.331 在 macOS 上实测 7 种情形,与开发包 sdk.mjs 的 No / Ye / nl / ju / aRe / yb 逐字相同:
+//   1. 取真实路径(fs/promises 的 realpath:解开符号链接,大小写换成磁盘写法);取不到(不存在、无权限)用原路径;
+//   2. macOS 上 normalize('NFC')(realpath 对合成形式的输入返回磁盘上的分解形式,所以取完真实路径还要做);
+//   3. 非字母数字逐个换成 -;
+//   4. 第 3 步的结果超过 200 个字符时取前 200 个,接 - 与第 2 步结果的 32 位字符串哈希(36 进制)。
+// Windows 本轮整体保持现状(不取真实路径、只做第 3 步、不截断):Windows 上没实测过,实测对上命令行之前不改。
+export const PROJECT_DIR_NAME_MAX = 200;
+
+// 改前的规则(只做第 3 步)。Windows、非字符串、相对路径沿用它,与改前逐字相同。
+const legacyProjectDirName = (s) => s.replace(/[^A-Za-z0-9]/g, '-');
+
+// 开发包 yb:h = (h << 5) - h + charCode | 0,按 UTF-16 码元逐个算(命令行实测同此;Bun.hash 对不上)。
+function projectDirNameChecksum(s) {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h << 5) - h + s.charCodeAt(i) | 0;
+  return Math.abs(h).toString(36);
+}
+
+/**
+ * 已取过真实路径的工作目录 → 会话目录名(上面第 2–4 步)。同步、纯字符串,不碰磁盘。
+ * win32 只做替换、不截断(同改前);其余系统都截断,只有 darwin 做 NFC(同开发包 Ye)。platform 仅供单测注入。
+ */
+export function projectDirNameOf(canonicalPath, platform = process.platform) {
+  const s = String(canonicalPath ?? '');
+  if (platform === 'win32') return legacyProjectDirName(s);
+  const normalized = platform === 'darwin' ? s.normalize('NFC') : s;
+  const name = legacyProjectDirName(normalized);
+  if (name.length <= PROJECT_DIR_NAME_MAX) return name;
+  return `${name.slice(0, PROJECT_DIR_NAME_MAX)}-${projectDirNameChecksum(normalized)}`;
+}
+
+// 目录名比较的口径:macOS、Windows 的盘默认不分大小写,其余(Linux)区分。
+function projectDirNameKey(name, platform) {
+  return platform === 'darwin' || platform === 'win32' ? name.toLowerCase() : name;
+}
+
+/** 两个会话目录名指不指同一个目录(目录名比较的唯一入口)。不是非空字符串时 false。 */
+export function sameProjectDirName(a, b, platform = process.platform) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  return projectDirNameKey(a, platform) === projectDirNameKey(b, platform);
+}
+
+// 限时取真实路径(r217 写在 session-reader.js,r219 搬来共用)。cwd 在卡住的网络盘上(断开但没卸载的 SMB / NFS、
+// Windows 离线共享)时 realpath 可能一直不返回,到点按超时处理。只用异步版:不冻住事件循环。
+export const REALPATH_TIMEOUT_MS = 500;
+// 同一路径上一次 realpath 还没返回时复用它,不另起:卡住的 realpath 一直占着 libuv 线程池的一个线程(默认共 4 个,占满后
+// 整个后端的异步文件操作都要排队),每次都新起一个的话,几次就占满。按解析函数分开存,单测注入的桩互不影响。
+const pendingRealpaths = new WeakMap();
+
+function sharedRealpath(realpathOf, p) {
+  let byPath = pendingRealpaths.get(realpathOf);
+  if (!byPath) pendingRealpaths.set(realpathOf, (byPath = new Map()));
+  let pending = byPath.get(p);
+  if (!pending) {
+    pending = (async () => realpathOf(p))().finally(() => byPath.delete(p));
+    byPath.set(p, pending);
+  }
+  return pending;
+}
+
+export const REALPATH_TIMED_OUT = Symbol('realpath-timed-out');
+
+// p 的真实路径;解析出错(被拒绝)或解析出的不是非空字符串时 null,timeoutMs 内没返回时 REALPATH_TIMED_OUT。
+export async function realpathWithinLimit(realpathOf, p, timeoutMs = REALPATH_TIMEOUT_MS) {
+  let timer;
+  const timedOut = new Promise((done) => { timer = setTimeout(done, timeoutMs, REALPATH_TIMED_OUT); });
+  try {
+    const resolved = sharedRealpath(realpathOf, p).then((real) => (typeof real === 'string' && real ? real : null), () => null);
+    return await Promise.race([resolved, timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 工作目录 → 会话目录名:按命令行的规则(上面 1–4 步)换算,再换成 projects 下已有目录在磁盘上的拼写。
+ * 返回 { name, canonical, timedOut };canonical 是换算用的路径(取到真实路径时就是真实路径,macOS 上为 NFC 形式)。
+ *   - 不是字符串、不是绝对路径、win32:不取真实路径,name 只做替换、canonical 为原串,与改前逐字相同
+ *     (相对路径若去取真实路径,会按后端进程的当前目录解析)。
+ *   - 取真实路径出错(不存在、无权限)时用原路径(去掉末尾的 /)。
+ *   - timeoutMs 内没取完:timedOut = true,name 按原路径换算。这个结果调用方不得缓存;写盘的入口返回 504。
+ *   - 磁盘拼写:projects/<name> 的真实路径就在 projects 目录下、且与 name 只差大小写时,用磁盘上的拼写(不分大小写的盘上,
+ *     旧版按输入写法建过的目录);projects/<name> 是指向别处的符号链接等其余情形,一律用算出的 name。
+ * platform、realpathOf、projectsDir 仅供单测注入。
+ */
+export async function resolveProjectDirName(cwd, {
+  platform = process.platform,
+  realpathOf = realpathPromise,
+  timeoutMs = REALPATH_TIMEOUT_MS,
+  projectsDir = join(homedir(), '.claude', 'projects'),
+} = {}) {
+  if (typeof cwd !== 'string' || platform === 'win32' || !nodePath.posix.isAbsolute(cwd)) {
+    const s = String(cwd ?? '');
+    return { name: legacyProjectDirName(s), canonical: s, timedOut: false };
+  }
+  // 三次取真实路径(工作目录、projects 目录、projects/<name>)共用一个期限。
+  const deadline = Date.now() + timeoutMs;
+  const realpathBeforeDeadline = (p) => {
+    const left = deadline - Date.now();
+    return left > 0 ? realpathWithinLimit(realpathOf, p, left) : Promise.resolve(REALPATH_TIMED_OUT);
+  };
+  const trimmed = cwd.replace(/\/+$/, '') || '/';
+  const real = await realpathBeforeDeadline(trimmed);
+  if (real === REALPATH_TIMED_OUT) return { name: projectDirNameOf(trimmed, platform), canonical: trimmed, timedOut: true };
+  const resolved = real ?? trimmed;
+  const canonical = platform === 'darwin' ? resolved.normalize('NFC') : resolved;
+  const name = projectDirNameOf(canonical, platform);
+  const projectsReal = await realpathBeforeDeadline(projectsDir);
+  if (projectsReal === REALPATH_TIMED_OUT) return { name, canonical, timedOut: true };
+  if (!projectsReal) return { name, canonical, timedOut: false };
+  const existing = await realpathBeforeDeadline(join(projectsReal, name));
+  if (existing === REALPATH_TIMED_OUT) return { name, canonical, timedOut: true };
+  const onDisk = existing ? basename(existing) : '';
+  const caseOnly = !!existing && dirname(existing) === projectsReal && onDisk !== name && onDisk.toLowerCase() === name.toLowerCase();
+  return { name: caseOnly ? onDisk : name, canonical, timedOut: false };
+}
+
+/**
+ * 两个路径是不是同一个目录(会话列表、工作区计数按 .cgui-meta.json 的登记 cwd 过滤时用)。
+ * 字符串相同直接算同一个(快路径,不取真实路径);win32 只按字符串比(同改前);其余两边各取真实路径(限时,出错或超时用
+ * 原串)、macOS 上再做 NFC,结果相同才算。不转小写:区分大小写的卷上 /V/Proj 与 /V/proj 是两个目录,realpath 各回各的;
+ * 不分大小写的盘上同一个目录的两种写法 realpath 都回磁盘写法。撞名的另一个目录已删除时 realpath 出错、用原串,仍不相同。
+ * cache:本次调用内按路径字符串存的 Promise(同一个登记 cwd 只取一次),调用方每次列表 / 计数新建一个。
+ * 不是非空字符串时 false(记录里没有 cwd 的会话留不留由调用方定)。platform、realpathOf 仅供单测注入。
+ */
+export async function sameDirectoryPath(a, b, {
+  platform = process.platform,
+  cache = new Map(),
+  realpathOf = realpathPromise,
+  timeoutMs = REALPATH_TIMEOUT_MS,
+} = {}) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  if (a === b) return true;
+  if (platform === 'win32') return false;
+  const canonicalOf = (p) => {
+    let pending = cache.get(p);
+    if (!pending) {
+      pending = realpathWithinLimit(realpathOf, p, timeoutMs).then((real) => {
+        const s = typeof real === 'string' ? real : p;
+        return platform === 'darwin' ? s.normalize('NFC') : s;
+      });
+      cache.set(p, pending);
+    }
+    return pending;
+  };
+  const [ca, cb] = await Promise.all([canonicalOf(a), canonicalOf(b)]);
+  return ca === cb;
 }
 
 export function isPathInside(child, parent) {
@@ -74,27 +219,36 @@ export async function isInsideUploadDir(realTarget, {
   return !!uploadReal && isPathInsideWith(pathModule, realTarget, uploadReal);
 }
 
-// "已知 claude 工作区"判定:给定路径(或其任一祖先)按 CLI 同款 dash 编码
-// (replace(/[^A-Za-z0-9]/g,'-'))能在 ~/.claude/projects/ 下找到目录 = 用户显式在
-// 该目录用过 claude 的工作区。用途:Windows 项目常在 $HOME 之外(D:\ 等其他盘、
-// C:\projects),纯 $HOME 门禁会把合法项目整片 403(用户实报文件浏览器 outside $HOME);
-// 工作区是用户自选的项目目录,放行它们不等于放开整盘。hash 比较大小写不敏感 ——
-// CLI 按"当时的原始 cwd 字符串"编码,Windows 盘符/路径大小写随来源漂移。
-// 可传多个候选(realpath 前后的形态都试,防 OneDrive/junction 解析改写路径致 hash 对不上)。
+// "已知 claude 工作区"判定:给定路径(或其任一祖先)按命令行的规则换算出的会话目录名(projectDirNameOf),
+// 在 ~/.claude/projects/ 下有完整同名的目录 = 用户显式在该目录用过 claude 的工作区(projects 下的目录由命令行、
+// 添加工作区、写记忆接口建)。用途:Windows 项目常在 $HOME 之外(D:\ 等其他盘、C:\projects),纯 $HOME 门禁会把
+// 合法项目整片 403(用户实报文件浏览器 outside $HOME);工作区是用户自选的项目目录,放行它们不等于放开整盘。
+// 权限代码(r219):只认完整同名,绝不按前缀匹配(超长名的前 200 字符相同不算);同步、纯字符串,不对上级逐级取
+// 真实路径(调用方自己把 realpath 前后的形态都传进来,files.js 另要求真实路径本身命中)。名字比较走
+// sameProjectDirName 的口径:macOS / Windows 不分大小写(Windows 盘符 / 路径大小写随来源漂移),Linux 区分。
+// 已知局限:换算是多对一的(/a/b-c 与 /a/b/c 同名),超长名的校验码只有 32 位、第 200 个字符之后可人为构造同名。
+// 可传多个候选(realpath 前后的形态都试,防 OneDrive/junction 解析改写路径致目录名对不上)。
 export function isKnownClaudeWorkspace(...paths) {
-  let hashesLower;
+  return isKnownClaudeWorkspaceWith({}, ...paths);
+}
+
+// 同 isKnownClaudeWorkspace,平台与 projects 目录可注入(单测在 macOS 上模拟 Linux / Windows);
+// 路径模块按平台取(win32 用 path.win32),默认与本机 path 模块相同。
+export function isKnownClaudeWorkspaceWith({ platform = process.platform, projectsDir = join(homedir(), '.claude', 'projects') } = {}, ...paths) {
+  const pathModule = platform === 'win32' ? nodePath.win32 : nodePath.posix;
+  let knownNames;
   try {
-    hashesLower = new Set(readdirSync(join(homedir(), '.claude', 'projects')).map((n) => n.toLowerCase()));
+    knownNames = new Set(readdirSync(projectsDir).map((n) => projectDirNameKey(n, platform)));
   } catch { return false; }
   for (const p of paths) {
     if (typeof p !== 'string' || !p) continue;
-    let cur = resolve(p);
+    let cur = pathModule.resolve(p);
     for (;;) {
-      const parent = dirname(cur);
+      const parent = pathModule.dirname(cur);
       // 文件系统根(/ 或盘符根)不作为工作区匹配:历史上以 `/` 为 cwd 跑过一次 claude
       // 就会留下 hash 条目 `-`,若认它等于放行整盘(实测抓到:/etc 都过) —— 门禁失效。
       if (parent === cur) break;
-      if (hashesLower.has(cur.replace(/[^A-Za-z0-9]/g, '-').toLowerCase())) return true;
+      if (knownNames.has(projectDirNameKey(projectDirNameOf(cur, platform), platform))) return true;
       cur = parent;
     }
   }

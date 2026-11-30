@@ -151,7 +151,7 @@ for (const f of spikeFiles) {
 
 console.log('[读当前分支给不给 dir:按开发包的规则(真实路径,macOS 上再 NFC 归一)换算,对不上会话文件所在目录就不给,不触发开发包的 git 查询]');
 const projectFileFor = (cwd, sid) => path.join(home, '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'), `${sid}.jsonl`);
-await check('sdkReadDirFor:真实路径换算的目录名对得上才给(macOS / Windows 不分大小写;真实路径取不到时用原路径);原始路径对得上而真实路径对不上(符号链接)、换算超过 200 字符都不给', async () => {
+await check('sdkReadDirFor:真实路径换算的目录名对得上才给(macOS / Windows 不分大小写;真实路径取不到时用原路径);原始路径对得上而真实路径对不上(符号链接)不给;换算超过 200 字符按截断名对(r219)', async () => {
   const sid = rid(); const b = builders(sid);
   const recs = [b.user(rid(), null, '问')];
   const file = path.join(PROJ, `${sid}.jsonl`);
@@ -166,8 +166,14 @@ await check('sdkReadDirFor:真实路径换算的目录名对得上才给(macOS /
   const gone = path.join(home, 'gone');
   assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: gone }], projectFileFor(gone, sid)), gone, '工作目录已删除(真实路径取不到):同开发包改用原路径换算,对得上应给');
   assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: gone }], file), undefined, '工作目录已删除、原路径换算也对不上:不给');
+  // r219:换算超过 200 字符时同开发包截断加校验码(前 200 字符 + - + 36 进制的 32 位字符串哈希),会话文件在截断名目录下就给。
   const longCwd = path.join(home, 'L'.repeat(240));
-  assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: longCwd }], projectFileFor(longCwd, sid), process.platform, async (p) => p), undefined, '换算超过 200 字符按对不上');
+  let h = 0; for (let i = 0; i < longCwd.length; i++) h = (h << 5) - h + longCwd.charCodeAt(i) | 0;
+  const truncatedFile = path.join(home, '.claude', 'projects', `${longCwd.replace(/[^A-Za-z0-9]/g, '-').slice(0, 200)}-${Math.abs(h).toString(36)}`, `${sid}.jsonl`);
+  const asIsPath = async (p) => p;
+  assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: longCwd }], truncatedFile, process.platform, asIsPath), longCwd, '换算超过 200 字符、会话文件在截断名目录下:应给');
+  assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: longCwd }], projectFileFor(longCwd, sid), process.platform, asIsPath), undefined, '换算超过 200 字符、会话文件在不截断的长名目录下:不给');
+  for (const f of [truncatedFile, projectFileFor(longCwd, sid)]) assert.equal(await reader.sdkReadDirFor([{ ...recs[0], cwd: longCwd }], f, 'win32', asIsPath), undefined, 'Windows 保持现状:超过 200 字符不给');
 });
 await check('sdkReadDirFor:真实路径异步取并限时 —— 一直不返回不给、出错改用原路径;同一路径上一次没返回时复用、不另起;不给文件路径或没有 cwd 时不解析,同改动前', async () => {
   const sid = rid(); const b = builders(sid);
