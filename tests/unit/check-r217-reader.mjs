@@ -318,6 +318,81 @@ await check('只有一份记录时故意不给 dir:A1 六种形态都读出与�
   }
 });
 
+console.log('[读当前分支的缓存:文件没变不重读,只存调用方用到的字段]');
+// 精简形态下各调用方的结果(与开发包原样结果对照用):session-branch.js 里吃开发包结果的全部导出函数
+function consumersOf(recs, msgs) {
+  const shape = (f) => ({ uuids: f.records.map((r) => r?.uuid ?? null), hidden: [...f.hiddenUuids].sort(), leaf: f.leafUuid });
+  const out = { failure: br.sdkReadFailureOf(recs, msgs), leaf: br.leafUuidOf(msgs), foreign: br.sdkBranchForeignTo(recs, msgs), hasPrompt: br.branchHasPrompt(recs, msgs), filter: shape(br.branchFilter(recs, { sdkMessages: msgs })), plans: [] };
+  const leaf = br.leafUuidOf(msgs);
+  for (const r of recs) {
+    if (!r || typeof r.uuid !== 'string') continue;
+    const point = { v: 1, forkAtUuid: r.uuid, leafUuid: leaf };
+    out.plans.push(br.isRewindPointLive(point, recs, msgs), shape(br.branchFilter(recs, { sdkMessages: msgs, rewindPoint: point })));
+    out.plans.push(br.planNativeRewind({ records: recs, sdkMessages: msgs, params: { uuid: r.uuid } }));
+    if (typeof r.timestamp === 'string') out.plans.push(br.planNativeRewind({ records: recs, sdkMessages: msgs, params: { fromTimestamp: r.timestamp } }));
+    for (const blk of Array.isArray(r.message?.content) ? r.message.content : []) if (blk?.type === 'tool_use') out.plans.push(br.planNativeRewind({ records: recs, sdkMessages: msgs, params: { toolUseId: blk.id } }));
+  }
+  return out;
+}
+const fakeRead = (msgs) => { const f = async (sid, opts) => { f.calls.push(opts); await new Promise((r) => setTimeout(r, 20)); return typeof msgs === 'function' ? msgs() : msgs; }; f.calls = []; return f; };
+const sessionFile = (sid) => path.join(PROJ, `${sid}.jsonl`);
+const asSdk = (recs) => recs.filter((r) => r.type === 'user' || r.type === 'assistant').map((r) => ({ type: r.type, uuid: r.uuid, session_id: r.sessionId, message: r.message, parent_tool_use_id: null, timestamp: r.timestamp }));
+
+await check('精简形态:readCurrentBranch 的结果只含 type / uuid / timestamp / isQueuedCommand、数组与元素冻结;各调用方结果与开发包原样结果逐字段相同(A1 六种形态 + 带废弃分支)', async () => {
+  const cases = Object.entries(formRecords(rid())).map(([name]) => { const sid = rid(); return [name, sid, formRecords(sid)[name]]; });
+  const br1 = branched(); cases.push(['branched', br1.sid, br1.recs]);
+  for (const [name, sid, recs] of cases) {
+    writeSession(sid, recs);
+    const raw = await sdkModule.getSessionMessages(sid, { dir: WS, includeSystemMessages: true });
+    const slim = await reader.readCurrentBranch(sid, recs, sessionFile(sid));
+    assert.ok(Object.isFrozen(slim) && slim.every((m) => Object.isFrozen(m)), `${name}:应冻结`);
+    for (const m of slim) for (const k of Object.keys(m)) assert.ok(['type', 'uuid', 'timestamp', 'isQueuedCommand'].includes(k), `${name}:多了字段 ${k}`);
+    assert.deepEqual(consumersOf(recs, slim), consumersOf(recs, raw), `${name}:精简前后结果应相同`);
+    assert.deepEqual(await reader.readCurrentBranch(sid, recs, sessionFile(sid)), slim, `${name}:命中缓存的结果与第一次相同`);
+  }
+});
+await check('没变时第二次不再读;追加一行后重读;改不动返回值、缓存不受影响;读取失败与不给 dir 的读取不缓存', async () => {
+  const { sid, recs } = branched();
+  const read = fakeRead(asSdk(recs));
+  const first = await reader.readCurrentBranch(sid, recs, sessionFile(sid), { sdkRead: read });
+  const second = await reader.readCurrentBranch(sid, recs, sessionFile(sid), { sdkRead: read });
+  assert.equal(read.calls.length, 1, '文件没变,第二次不应再调读取函数');
+  assert.equal(read.calls[0].dir, WS, '前提:给了 dir');
+  assert.throws(() => { second.push({ type: 'user', uuid: 'x' }); }, TypeError);
+  assert.throws(() => { second[0].uuid = 'x'; }, TypeError);
+  assert.deepEqual((await reader.readCurrentBranch(sid, recs, sessionFile(sid), { sdkRead: read })).map((m) => m.uuid), first.map((m) => m.uuid));
+  fs.appendFileSync(sessionFile(sid), `${JSON.stringify({ type: 'custom-title', customTitle: '新名', sessionId: sid })}\n`);
+  await reader.readCurrentBranch(sid, recs, sessionFile(sid), { sdkRead: read });
+  assert.equal(read.calls.length, 2, '追加一行后应重读');
+  const bad = fakeRead(null);
+  const sid2 = rid(); const recs2 = formRecords(sid2).plain; writeSession(sid2, recs2);
+  assert.equal(await reader.readCurrentBranch(sid2, recs2, sessionFile(sid2), { sdkRead: bad }), null);
+  assert.equal(await reader.readCurrentBranch(sid2, recs2, sessionFile(sid2), { sdkRead: bad }), null);
+  assert.equal(bad.calls.length, 2, '读取失败不缓存');
+  const sid3 = rid(); const recs3 = formRecords(sid3).plain; writeSession(sid3, recs3);
+  assert.equal(await reader.readCurrentBranch(sid3, recs3, sessionFile(sid3), { sdkRead: fakeRead(() => { throw new Error('读坏了'); }) }), null, '读取抛错返回 null');
+  const moved = recs2.map((r) => ({ ...r, cwd: path.join(home, 'not-here-cache') }));
+  const noDir = fakeRead(asSdk(recs2));
+  for (let i = 0; i < 2; i++) assert.deepEqual((await reader.readCurrentBranch(sid2, moved, sessionFile(sid2), { sdkRead: noDir })).map((m) => m.uuid), recs2.map((r) => r.uuid));
+  assert.deepEqual(noDir.calls.map((o) => o.dir), [undefined, undefined], '不给 dir 的读取每次都读');
+});
+await check('同时来的两次读取只读一次;超过 8 份按最近使用淘汰', async () => {
+  const { sid, recs } = branched();
+  const read = fakeRead(asSdk(recs));
+  const [a, b] = await Promise.all([1, 2].map(() => reader.readCurrentBranch(sid, recs, sessionFile(sid), { sdkRead: read })));
+  assert.equal(read.calls.length, 1, '并发两次应只读一次');
+  assert.deepEqual(a, b);
+  const files = Array.from({ length: 9 }, () => { const s = rid(); const r = formRecords(s).plain; writeSession(s, r); return [s, r, fakeRead(asSdk(r))]; });
+  const open = ([s, r, f]) => reader.readCurrentBranch(s, r, sessionFile(s), { sdkRead: f });
+  for (const x of files.slice(0, 8)) await open(x);
+  await open(files[0]);
+  assert.equal(files[0][2].calls.length, 1, '8 份以内命中');
+  await open(files[8]);
+  await open(files[0]);
+  await open(files[1]);
+  assert.deepEqual(files.map((x) => x[2].calls.length), [1, 2, 1, 1, 1, 1, 1, 1, 1], '第 9 份进来时淘汰最久没用的第 2 份,刚用过的第 1 份留下');
+});
+
 fs.rmSync(home, { recursive: true, force: true });
 const failed = results.filter((x) => !x).length;
 console.log(`\n${results.length - failed}/${results.length} passed`);

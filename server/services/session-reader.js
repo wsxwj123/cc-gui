@@ -1633,22 +1633,89 @@ export async function sdkReadDirFor(records, filePath, platform = process.platfo
  * 不给 dir 的读取(第一次就不给,或上面的重读)按会话编号在全部项目目录里找,可能读到别的项目目录里同一编号的另一份:
  * 判出不属于这份记录(sdkBranchForeignTo)时返回 null,与读取失败同一口径(一条不藏、回退点按无效)。给了 dir 的读取不查。
  * 读取抛错返回 null;日志由用到结果的地方记(branchFilter 自己记一行 [session-branch]),这里不记。
+ * 返回的是精简后冻结的副本(slimSdkMessages),命中缓存与否形态相同。给了 dir 的读取按 readWithDirCached 缓存。
+ * sdkRead 只供单测注入假的读取函数,省略时用开发包的 getSessionMessages。
  */
-export async function readCurrentBranch(sessionId, records, filePath) {
+export async function readCurrentBranch(sessionId, records, filePath, { sdkRead } = {}) {
   try {
-    const { getSessionMessages: sdkRead } = await loadSdk();
+    const read = sdkRead ?? (await loadSdk()).getSessionMessages;
     const dir = await sdkReadDirFor(records, filePath);
     if (dir) {
-      const withDir = await sdkRead(sessionId, { dir, includeSystemMessages: true });
-      if (!Array.isArray(withDir)) return null;
+      const withDir = await readWithDirCached(read, sessionId, dir, filePath);
+      if (!withDir) return null;
       if (withDir.length) return withDir;
     }
-    const msgs = await sdkRead(sessionId, { includeSystemMessages: true });
+    const msgs = await read(sessionId, { includeSystemMessages: true });
     if (!Array.isArray(msgs)) return null;
-    return sdkBranchForeignTo(records, msgs) ? null : msgs;
+    return sdkBranchForeignTo(records, msgs) ? null : slimSdkMessages(msgs);
   } catch {
     return null;
   }
+}
+
+// 读当前分支的结果缓存(方案风险 R1-2):开发包每次都把整份会话记录重读一遍,几百 MB 的会话在读历史、预览、提交、发送前
+// 判回退点各读一遍就各慢近 1 秒。按会话文件路径存一份,最多 BRANCH_CACHE_MAX 份,按最近使用淘汰。
+// 不给 dir 的读取不存:开发包按会话编号在全部项目目录里找,读到的未必是这个文件,这个文件没变不能说明结果没变;
+// 这种读取只在工作目录对不上(已删除、符号链接、记录里没有 cwd)时才走,不存的代价小。读取失败与空结果也不存。
+const BRANCH_CACHE_MAX = 8;
+const branchCache = new Map();     // 会话文件路径 → { sig, value }
+const branchInflight = new Map();  // 会话文件路径 + 签名 → 读取中的 Promise(同时来的同一份读取只读一次)
+
+// 调用方(session-branch.js 的各函数)只用到 type、uuid,planNativeRewind 另用 timestamp 与 isQueuedCommand:只留这几项,
+// 不存消息正文。数组与元素都冻结:同一份结果会交给多个调用方,谁改都会抛错,污染不了缓存。不是对象的元素换成 null
+// (调用方本来就跳过),条数不变。
+function slimSdkMessages(msgs) {
+  return Object.freeze(msgs.map((m) => {
+    if (!m || typeof m !== 'object') return null;
+    const slim = { type: m.type, uuid: m.uuid };
+    if (m.timestamp !== undefined) slim.timestamp = m.timestamp;
+    if (m.isQueuedCommand === true) slim.isQueuedCommand = true;
+    return Object.freeze(slim);
+  }));
+}
+
+// 文件没变的判据:大小、修改时刻、改动时刻、inode 都相同(整份重写后改名的 inode 会变)。取不到时 null(不缓存)。
+async function fileSignatureOf(filePath) {
+  try {
+    const st = await stat(filePath);
+    return `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+// 给了 dir 的读取:sdkReadDirFor 只在 dir 换算出的目录就是会话文件所在目录时才给,读的就是 filePath 这个文件。
+// 会话编号、dir 与文件签名都相同就复用;读之前与读之后各取一次签名,不同(读的时候文件在变)就不存。返回精简副本或 null。
+async function readWithDirCached(read, sessionId, dir, filePath) {
+  const readNow = async () => {
+    const got = await read(sessionId, { dir, includeSystemMessages: true });
+    return Array.isArray(got) ? slimSdkMessages(got) : null;
+  };
+  if (typeof filePath !== 'string' || !filePath) return readNow();
+  const before = await fileSignatureOf(filePath);
+  if (!before) return readNow();
+  const sig = JSON.stringify([sessionId, dir, before]);
+  const hit = branchCache.get(filePath);
+  if (hit && hit.sig === sig) {
+    branchCache.delete(filePath);
+    branchCache.set(filePath, hit);
+    return hit.value;
+  }
+  const key = JSON.stringify([filePath, sig]);
+  let pending = branchInflight.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const value = await readNow();
+      if (value && value.length && (await fileSignatureOf(filePath)) === before) {
+        branchCache.delete(filePath);
+        branchCache.set(filePath, { sig, value });
+        while (branchCache.size > BRANCH_CACHE_MAX) branchCache.delete(branchCache.keys().next().value);
+      }
+      return value;
+    })().finally(() => branchInflight.delete(key));
+    branchInflight.set(key, pending);
+  }
+  return pending;
 }
 
 /** 回退点文件里文件级有效的那份;没有文件、读不了、格式不合格都返回 null(读取方只忽略、不删,接口 3.0.6)。 */

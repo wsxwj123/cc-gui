@@ -19,6 +19,8 @@ process.env.HOME = home; process.env.USERPROFILE = home; process.env.CLAUDE_CONF
 for (const k of Object.keys(process.env)) if (k.startsWith('ANTHROPIC_')) delete process.env[k];
 const sdk = await import('@anthropic-ai/claude-agent-sdk');
 const br = await import('../../server/utils/session-branch.js');
+const reader = await import('../../server/services/session-reader.js');
+const seenReads = []; // sdkRead 读到的每份开发包结果(末尾拿来对照精简形态)
 
 const results = [];
 async function check(name, fn) {
@@ -60,6 +62,7 @@ async function sdkRead(sid, recs, text) {
   try {
     let msgs = await sdk.getSessionMessages(sid, { ...(want ? { dir: want } : {}), includeSystemMessages: true });
     if (!msgs.length && want) msgs = await sdk.getSessionMessages(sid, { includeSystemMessages: true });
+    if (Array.isArray(msgs) && recs.length <= 300) seenReads.push({ recs, msgs });
     return msgs;
   } catch { return null; }
 }
@@ -414,6 +417,30 @@ if (!SPIKE) {
     assert.equal(r.hiddenUuids.size, 0); assert.equal(r.leafUuid, last); assert.equal(r.records, recs);
   });
 }
+
+console.log('[读当前分支的精简形态(session-reader.js 的缓存只存用到的字段)]');
+function consumersOf(recs, msgs) {
+  const shape = (f) => ({ uuids: f.records.map((r) => r?.uuid ?? null), hidden: sorted(f.hiddenUuids), leaf: f.leafUuid });
+  const out = { failure: br.sdkReadFailureOf(recs, msgs), leaf: br.leafUuidOf(msgs), foreign: br.sdkBranchForeignTo(recs, msgs), hasPrompt: br.branchHasPrompt(recs, msgs), filter: shape(br.branchFilter(recs, { sdkMessages: msgs })), plans: [] };
+  const leaf = br.leafUuidOf(msgs);
+  for (const r of recs) {
+    if (!r || typeof r.uuid !== 'string') continue;
+    const point = { v: 1, forkAtUuid: r.uuid, leafUuid: leaf };
+    out.plans.push(br.isRewindPointLive(point, recs, msgs), shape(br.branchFilter(recs, { sdkMessages: msgs, rewindPoint: point })));
+    out.plans.push(br.planNativeRewind({ records: recs, sdkMessages: msgs, params: { uuid: r.uuid } }));
+    if (typeof r.timestamp === 'string') out.plans.push(br.planNativeRewind({ records: recs, sdkMessages: msgs, params: { fromTimestamp: r.timestamp } }));
+    for (const blk of Array.isArray(r.message?.content) ? r.message.content : []) if (blk?.type === 'tool_use') out.plans.push(br.planNativeRewind({ records: recs, sdkMessages: msgs, params: { toolUseId: blk.id } }));
+  }
+  return out;
+}
+await check('本文件各夹具经 readCurrentBranch 得到的精简结果:各调用方(筛选、末端、读取失败、不属于、有无提问、回退点有效性、三种锚点的回退计划)与开发包原样结果逐字段相同', async () => {
+  assert.ok(seenReads.length >= 10, `前提:应收集到本文件的夹具,实际 ${seenReads.length} 份`);
+  for (const { recs, msgs } of seenReads) {
+    const slim = await reader.readCurrentBranch(rid(), recs, undefined, { sdkRead: async () => msgs });
+    if (slim === null) { assert.equal(br.sdkBranchForeignTo(recs, msgs), true, '只有判成不属于时才是 null'); continue; }
+    assert.deepEqual(consumersOf(recs, slim), consumersOf(recs, msgs));
+  }
+});
 
 fs.rmSync(home, { recursive: true, force: true }); // 只删本次 mkdtemp 建的临时目录
 const failed = results.filter((ok) => !ok).length;
