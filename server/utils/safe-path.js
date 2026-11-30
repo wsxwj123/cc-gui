@@ -320,3 +320,13 @@ export function resolveWorkspacePath(input, opts = {}) {
     throw e;
   }
 }
+
+// ── r220:会话编号的 UUID 形态(8-4-4-4-12 位十六进制,不分大小写)─────────────────────────────────
+// 原是 routes/fork.js 的本地常量,r220 挪来共用(删除会话时的附属目录也按它判定),正则逐字不变;
+// 与开发包 @anthropic-ai/claude-agent-sdk 0.3.318 的 deleteSession 校验编号用的正则相同。
+export const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 是否 UUID 形态的会话编号;非字符串一律不是(不做类型转换,拼路径前用它判定)。 */
+export function isSessionUuid(s) {
+  return typeof s === 'string' && SESSION_UUID_RE.test(s);
+}

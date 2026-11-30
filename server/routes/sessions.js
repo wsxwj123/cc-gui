@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { readdir, stat, readFile, writeFile, rename, mkdir, unlink } from 'fs/promises';
+import { readdir, stat, readFile, writeFile, rename, mkdir, unlink, rm } from 'fs/promises';
 import { join, dirname, isAbsolute, resolve } from 'path';
 import { isLocalReq } from '../services/auth.js';
 import { homedir } from 'os';
@@ -35,7 +35,7 @@ import { repairOfficialCompat } from '../utils/session-repair.js';
 import { sessionTitleLinesAfter } from '../utils/session-title-carry.js';
 import { parseHistoryPaging } from '../utils/history-pagination.js';
 import { startHistoryReadDeadline } from '../utils/history-read-deadline.js';
-import { resolveUnderHome, resolveWorkspacePath } from '../utils/safe-path.js';
+import { resolveUnderHome, resolveWorkspacePath, isSessionUuid } from '../utils/safe-path.js';
 import { broadcastSessionFileChange } from '../broadcast.js';
 import { mergeDraftBindingsBestEffort } from '../services/draft-session-bindings.js';
 import { createAttachmentSidecarStore } from '../services/attachment-sidecar-store.js';
@@ -613,9 +613,32 @@ export async function repairSessionFileGuarded(file, checkRunning, base = null) 
   return { status: 'ok', report, changed: true };
 }
 
+// r220:删除会话时一并删除同名附属目录 <projects>/<目录名>/<编号>/(subagents/、tool-results/、custom-title.json 等,
+// 都是命令行写的,CC-GUI 自己不往里写)。删除对象与先后顺序对照开发包 @anthropic-ai/claude-agent-sdk 0.3.318 的
+// deleteSession:先删记录文件,再 rm(recursive、force)删 <编号>/,符号链接只删链接本身。
+// 不直接调用 deleteSession:给了工作目录时,它把同一 git 仓库各工作树对应的目录也列为候选,当前目录那份不在或为 0 字节
+// 就去删别的工作区目录里的同编号会话(Claude 桌面版切工作树会复制会话,这种布局真实存在);不给工作目录则在全部目录里
+// 删找到的第一份。这里只按已校验的目录名定位,只删当前工作区目录这一份。开发包升级后,
+// tests/unit/check-r220-session-delete.mjs 的版本号断言会变红,提示人工复核删法。
+// 两条前提不满足就不动(记录文件照删,同改前):
+//   1. 编号是 UUID 形态:safeId 放行任意名字,而同级还有命令行的自动记忆目录 memory/ 等别的数据;
+//   2. 目录名不是 '.':join 会把 projects/. 归一成 projects 根,附属目录就落到 projects/<编号>/。
+// 删不掉(Windows 上文件被占用、权限不足)只记一行日志(只记错误代码,不记路径),不改变删除会话的结果。
+async function removeSessionSidecarDir(projectsDir, projectHash, sessionId) {
+  if (!isSessionUuid(sessionId)) return;
+  const projectDir = join(projectsDir, projectHash);
+  if (dirname(projectDir) !== projectsDir) return;
+  try {
+    // maxRetries 是 Node 对 EBUSY / EPERM / ENOTEMPTY 等错误的内置重试,只在出错时生效;force:不存在不报错。
+    await rm(join(projectDir, sessionId), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  } catch (e) {
+    console.warn(`[session-delete] 删除会话时未能删附属目录:${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
+  }
+}
+
 /**
  * DELETE /api/sessions/:sessionId?projectHash=...
- * Permanently removes the session jsonl + sidecar metadata.
+ * Permanently removes the session jsonl, its <sessionId>/ directory (r220) + sidecar metadata.
  */
 router.delete('/sessions/:sessionId', async (req, res) => {
   try {
@@ -640,6 +663,9 @@ router.delete('/sessions/:sessionId', async (req, res) => {
       }
       return res.status(500).json({ error: e.message });
     }
+    // r220:记录文件删掉之后、其余附带清理之前删同名附属目录(同开发包 deleteSession 先记录后目录);
+    // 记录文件不在时上面已回 404,只剩 <编号>/ 的残留不动。内部吞错只记日志,不改变响应。
+    await removeSessionSidecarDir(projectsRoot(), projectHash, req.params.sessionId);
     // r217(接口 3.6、3.0.6):会话删了,它的待生效回退点一并删(回退点只在提交、发送、删会话三处删)。
     // 删不掉只记日志(只记错误代码,不记路径),不改变删除会话的结果;留下的回退点对不上任何会话记录,读取时按无效忽略。
     try { await deleteRewindPoint(req.params.sessionId); } catch (e) {
