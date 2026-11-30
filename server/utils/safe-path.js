@@ -25,12 +25,6 @@ export function canonicalCwd(p, platform = process.platform) {
   return s;
 }
 
-// cwd → ~/.claude/projects 目录名(与 CLI 同算法:非字母数字逐个替换为 -,
-// 同 settings.js 的 pathToHash)。前端拿它 + sessionId 即可打开该会话的转写。
-export function cwdToProjectHash(p) {
-  return String(p || '').replace(/[^A-Za-z0-9]/g, '-');
-}
-
 // ── r219:工作目录 → ~/.claude/projects 下的会话目录名,与命令行一致 ──────────────────────────────
 // 命令行 2.1.331 在 macOS 上实测 7 种情形,与开发包 sdk.mjs 的 No / Ye / nl / ju / aRe / yb 逐字相同:
 //   1. 取真实路径(fs/promises 的 realpath:解开符号链接,大小写换成磁盘写法);取不到(不存在、无权限)用原路径;
