@@ -249,8 +249,11 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
     targetUuid = anchor;
     const hits = [];
     L.forEach((m, i) => { if (m.uuid === anchor && isPromptMsg(m)) hits.push(i); });
-    if (hits.length > 1) return fail(ERR_AMBIGUOUS);
-    if (hits.length === 1) {
+    if (hits.length) {
+      // 开发包读取时同一编号只留一条,L 里数不出重复:另数会话记录文件里这个编号的提问行(接口 3.0.4 补充约定)
+      let promptLines = 0;
+      for (const r of idx.list) if (isObj(r) && r.uuid === anchor && isPromptLine(r)) promptLines++;
+      if (hits.length > 1 || promptLines > 1) return fail(ERR_AMBIGUOUS);
       kind = 'turn'; target = recordOf(idx, anchor); dStart = hits[0];
     } else {
       const att = idx.queuedPosOf.has(anchor) ? idx.list[idx.queuedPosOf.get(anchor)] : null;

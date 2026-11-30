@@ -230,6 +230,20 @@ await check('uuid 锚点其余分支:重复 → 409;最后一段里但不在当�
   assert.deepEqual(await planOn(sid, recs, { uuid: ghost }, [], msgs), { ok: true, kind: 'absent', targetUuid: ghost, forkAtUuid: null, dropsTurnUuid: null, validated: false, droppedEntries: 0, leafUuid: a4 });
   assert.deepEqual(br.planNativeRewind({ records: [], sdkMessages: [], displayed: [], params: { uuid: ghost } }), { ok: true, kind: 'absent', targetUuid: ghost, forkAtUuid: null, dropsTurnUuid: null, validated: false, droppedEntries: 0, leafUuid: null });
 });
+await check('uuid 锚点按会话记录里的条数判歧义:两条同编号提问行(开发包只留一条)→ 409;同编号的另一条不是提问行 → 不判歧义;只有一条 → turn 不变', async () => {
+  const sid = rid(); const b = builders(sid); const [dup, a1, a2] = Array.from({ length: 3 }, rid);
+  const recs = [b.user(dup, null, '第一次'), b.asst(a1, dup, '回复一'), b.user(dup, a1, '第二次'), b.asst(a2, dup, '回复二')];
+  const msgs = await sdkRead(sid, recs);
+  assert.equal(L(msgs).filter((m) => m.uuid === dup).length, 1, '前提:开发包读取时同编号只留一条');
+  isErr(await planOn(sid, recs, { uuid: dup }, undefined, msgs), E.ambig);
+  const sid2 = rid(); const c = builders(sid2); const [u1, x1, u2, x2] = Array.from({ length: 4 }, rid);
+  const mixed = [c.user(u1, null, '1'), c.asst(x1, u1, '1'), c.user(u2, x1, '2'), c.asst(x2, u2, '2'), c.result(u2, x1, 'toolu_same_id')];
+  const msgs2 = await sdkRead(sid2, mixed);
+  assert.deepEqual(pick(await planOn(sid2, mixed, { uuid: u2 }, undefined, msgs2), ['ok', 'kind', 'targetUuid', 'forkAtUuid']), { ok: true, kind: 'turn', targetUuid: u2, forkAtUuid: x1 });
+  const single = mixed.slice(0, 4);
+  const msgs3 = await sdkRead(sid2, single);
+  assert.deepEqual(pick(await planOn(sid2, single, { uuid: u2 }, undefined, msgs3), ['ok', 'kind', 'targetUuid', 'forkAtUuid', 'validated', 'dropsTurnUuid']), { ok: true, kind: 'turn', targetUuid: u2, forkAtUuid: x1, validated: true, dropsTurnUuid: u2 });
+});
 await check('fromTimestamp:当前分支里第一条不早于它的提问行(相等也算);只有压缩之前有 → 409;都没有 → 404', async () => {
   const sid = rid(); const b = builders(sid); const [u1, a1, bd, sm, u3, a3, u4, a4] = Array.from({ length: 8 }, rid);
   const recs = [b.user(u1, null, '1'), b.asst(a1, u1, '1'), b.boundary(bd), b.summary(sm, bd, rid()), b.user(u3, sm, '3'), b.asst(a3, u3, '3'), b.user(u4, a3, '4'), b.asst(a4, u4, '4')];
