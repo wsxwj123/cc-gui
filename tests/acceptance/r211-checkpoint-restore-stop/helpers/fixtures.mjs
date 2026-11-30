@@ -35,6 +35,13 @@ export function requestAbort(workspaceName) {
   try { fs.writeFileSync(path.join(fakeCtlDir(), `abort-${workspaceName}`), `${Date.now()}\n`); } catch { /* 忽略 */ }
 }
 
+// r217:回退不再改写会话记录,只在 ~/.claude-gui/rewind-points/<会话号>.json 留一个回退点(接口 3.0.6)。
+export function rewindPointPath(sid) { return path.join(guiConfigDir(), 'rewind-points', `${sid}.json`); }
+/** 回退点文件的内容;没有或解析不了 = null。 */
+export function readRewindPoint(sid) {
+  try { return JSON.parse(fs.readFileSync(rewindPointPath(sid), 'utf8')); } catch { return null; }
+}
+
 /** 现建一个全新工作区 + 一条带一轮完整历史的会话。tag 每个用例每次运行都不同。 */
 export function seedSession(tag) {
   // 会话编号尾段取整段标记的摘要(2026-11-25):原来只取前 6 个字节,标记开头是 36 进制时间戳,

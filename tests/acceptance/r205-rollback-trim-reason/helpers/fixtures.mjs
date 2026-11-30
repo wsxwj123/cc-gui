@@ -118,6 +118,18 @@ export function deleteUserLineContaining(c, text) {
   return removed;
 }
 
+/** r217:会话文件的链末尾再接一条用户提问(模拟「页面加载之后命令行 / 别处又写进了页面还没显示的新内容」),返回新提问的编号。 */
+export function appendUserLine(c, text) {
+  let last = null;
+  for (const line of readTranscript(c).split('\n')) {
+    try { const o = JSON.parse(line); if (o && typeof o.uuid === 'string' && ['user', 'assistant'].includes(o.type)) last = o.uuid; } catch { /* 跳过 */ }
+  }
+  const uuid = `u-${c.tag}-appended`;
+  const rec = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd: c.workspace, sessionId: c.sid, version: '2.1.322', gitBranch: '', parentUuid: last, promptId: `r205-${c.tag}-x`, type: 'user', isMeta: false, message: { role: 'user', content: text }, uuid, timestamp: ISO(2, 1), permissionMode: 'default', promptSource: 'sdk' };
+  fs.appendFileSync(c.file, `${JSON.stringify(rec)}\n`);
+  return uuid;
+}
+
 /** 首启浮层的「已看过」(与被测行为无关)。 */
 function writeOverlayState() {
   const version = JSON.parse(fs.readFileSync(suitePath('..', '..', '..', 'package.json'), 'utf8')).version;

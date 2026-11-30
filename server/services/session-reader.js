@@ -1,8 +1,8 @@
-import { readdir, stat, readFile } from 'fs/promises';
+import { readdir, stat, readFile, realpath } from 'fs/promises';
 import { accumulateUsage } from '../utils/usage-normalize.js';
 import { attachUsageIssues } from './usage-issue-log.js';
 import { existsSync } from 'fs';
-import { join } from 'path';
+import { join, basename, dirname } from 'path';
 import { homedir } from 'os';
 import { createHash } from 'crypto';
 import {
@@ -21,6 +21,10 @@ import { buildHistoryStats } from '../utils/history-stats.js';
 import { parseWorkflowLaunchText, parseWorkflowTranscriptDir } from '../utils/workflow-progress.js';
 import { scanProfile, PROFILE_VERSION } from './session-profile.js';
 import { getEntry, getRawEntry, putEntry, ensureProjectLoaded, noteScan } from './session-index.js';
+import { branchFilter, sdkDirOf, isRewindPointLive, sdkReadFailureOf, sdkBranchForeignTo } from '../utils/session-branch.js';
+// rewind-points.js 也从本文件取 isSessionIdShape(循环引用);双方都只在调用时用对方的函数声明,模块加载时不调用。
+import { readRewindPoint, isRewindPointWellFormed, rewindPointPath } from './rewind-points.js';
+import { cwdToProjectHash } from '../utils/safe-path.js';
 
 // r114:Workflow 工具的 tool_result 上附一份 workflowRun —— 前端拉磁盘快照(重建历史
 // 工作流视图)的唯一依据。两个来源:
@@ -348,20 +352,27 @@ export function isSessionIdShape(value) {
 }
 
 /**
- * sessionId → 会话 jsonl 绝对路径。与 SDK 省略 dir 时的行为同款:逐个项目目录探
- * `<sid>.jsonl`(sessionId 是 uuid,不可能跨项目撞名,首个命中即正解)。找不到返回 null
+ * sessionId → 会话 jsonl 绝对路径。给了 projectHash(格式合格)且该项目目录里有 `<sid>.jsonl` 时返回它;否则逐个项目目录
+ * (readdir 顺序)探 `<sid>.jsonl`,返回第一份命中的。同一编号可能在多个项目目录各有一份(例如 Claude 桌面版切进工作树时
+ * 会把会话复制进工作树的项目目录接着写),此时返回的是 readdir 顺序的第一份,不一定是正在用的那份。找不到返回 null
  * (未落盘的 draft 会话就是这种情况)。这里是唯一的路径拼接闸门,校验不过连 fs 都不碰。
  */
-export async function findSessionFile(sessionId) {
+export async function findSessionFile(sessionId, { projectHash } = {}) {
   if (!isSessionIdShape(sessionId)) return null;
+  const inProject = (dirName) => join(PROJECTS_DIR, dirName, `${sessionId}.jsonl`);
+  if (typeof projectHash === 'string' && PROJECT_DIR_NAME_RE.test(projectHash) && existsSync(inProject(projectHash))) return inProject(projectHash);
   let dirs;
   try { dirs = await readdir(PROJECTS_DIR); } catch { return null; }
   for (const d of dirs) {
-    const p = join(PROJECTS_DIR, d, `${sessionId}.jsonl`);
+    const p = inProject(d);
     if (existsSync(p)) return p;
   }
   return null;
 }
+
+// 项目目录名(projectHash)的格式:命令行按工作目录换算,只含字母、数字与 -(utils/safe-path.js 的 cwdToProjectHash;超长时
+// 截断后接 - 与 36 进制哈希,仍在这个字符集里)。不含路径分隔符、点与空字符,拼进路径不会离开 projects 目录。
+const PROJECT_DIR_NAME_RE = /^[A-Za-z0-9-]+$/;
 
 /**
  * Decode project hash back to a readable path.
@@ -1557,6 +1568,200 @@ function modelFallbackNotice(record) {
   };
 }
 
+// ── r217:当前分支(接口 3.0.3)与待生效回退点(接口 3.0.6)────────────────────────────
+// 开发包按需加载(只有读历史、回退、分叉的检查用得到),不拖慢只用本文件其他函数的地方。
+let sdkModulePromise = null;
+const loadSdk = () => (sdkModulePromise ??= import('@anthropic-ai/claude-agent-sdk'));
+
+// 开发包按 dir 换算项目目录名:非字母数字逐个换成 -,结果超过 200 字符时截断再加哈希(这种按对不上处理)。
+const SDK_PROJECT_DIR_NAME_MAX = 200;
+// 开发包换算前先取 dir 的真实路径(sdk.mjs 的 No():fs/promises 的 realpath,macOS 上再做 NFC 归一)。这里同样异步取并限时:
+// cwd 在卡住的网络盘上(断开但没卸载的 SMB / NFS、Windows 离线共享)时 realpath 可能一直不返回,到点按对不上处理。
+const SDK_DIR_REALPATH_TIMEOUT_MS = 500;
+// 同一路径上一次 realpath 还没返回时复用它,不另起:卡住的 realpath 一直占着 libuv 线程池的一个线程(默认共 4 个,占满后
+// 整个后端的异步文件操作都要排队),每次读历史都新起一个的话,几次就占满。按解析函数分开存,单测注入的桩互不影响。
+const pendingRealpaths = new WeakMap();
+
+function sharedRealpath(realpathOf, p) {
+  let byPath = pendingRealpaths.get(realpathOf);
+  if (!byPath) pendingRealpaths.set(realpathOf, (byPath = new Map()));
+  let pending = byPath.get(p);
+  if (!pending) {
+    pending = (async () => realpathOf(p))().finally(() => byPath.delete(p));
+    byPath.set(p, pending);
+  }
+  return pending;
+}
+
+const REALPATH_TIMED_OUT = Symbol('realpath-timed-out');
+
+// p 的真实路径;解析出错(被拒绝)或给的不是非空字符串时 null,SDK_DIR_REALPATH_TIMEOUT_MS 内没返回时 REALPATH_TIMED_OUT。
+async function realpathWithinLimit(realpathOf, p) {
+  let timer;
+  const timedOut = new Promise((done) => { timer = setTimeout(done, SDK_DIR_REALPATH_TIMEOUT_MS, REALPATH_TIMED_OUT); });
+  try {
+    const resolved = sharedRealpath(realpathOf, p).then((real) => (typeof real === 'string' && real ? real : null), () => null);
+    return await Promise.race([resolved, timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 读当前分支时给开发包的 dir(接口 3.0.3 第 1 步):会话记录里最后一条带 cwd 的记录的 cwd,没有时 undefined。
+ * 给了会话文件路径时,按开发包的规则换算 —— dir 的真实路径(macOS 上再做 NFC 归一)换算出的目录名 —— 就是会话文件所在
+ * 目录名才给(macOS 与 Windows 不分大小写),对不上返回 undefined。真实路径取不到(解析出错,例如工作目录已删除)时同开发包
+ * (No() 的 catch 分支)改用原路径换算;解析超时返回 undefined。原始路径换算对得上而真实路径对不上(cwd 是符号链接)也不给:
+ * 开发包只按真实路径找,找不到会话文件时会在该 cwd 下执行 git worktree list(最多 5 秒);不给 dir 时它按会话编号在全部项目
+ * 目录里找,同一编号在别的项目目录里还有一份时可能读到那一份。
+ * 不给文件路径时同改动前:有 dir 就给,不取真实路径。platform、realpathOf 只供单测模拟其他系统与卡住或出错的解析。
+ */
+export async function sdkReadDirFor(records, filePath, platform = process.platform, realpathOf = realpath) {
+  const dir = sdkDirOf(records);
+  if (!dir || typeof filePath !== 'string' || !filePath) return dir;
+  const real = await realpathWithinLimit(realpathOf, dir);
+  if (real === REALPATH_TIMED_OUT) return undefined;
+  const resolved = real ?? dir;
+  const name = cwdToProjectHash(platform === 'darwin' ? resolved.normalize('NFC') : resolved);
+  const fold = platform === 'darwin' || platform === 'win32' ? (s) => s.toLowerCase() : (s) => s;
+  return name && name.length <= SDK_PROJECT_DIR_NAME_MAX && fold(name) === fold(basename(dirname(filePath))) ? dir : undefined;
+}
+
+/**
+ * 开发包 getSessionMessages 读出的当前分支(接口 3.0.3 第 1 步)。dir 按 sdkReadDirFor 取(filePath = 会话文件路径,可省;
+ * 省略时同改动前);给了 dir 而读到 0 条时不给 dir 再读一次(开发包按 dir 换算的目录名与会话文件所在目录不一致时返回 0 条、不报错)。
+ * 不给 dir 的读取(第一次就不给,或上面的重读)按会话编号在全部项目目录里找,可能读到别的项目目录里同一编号的另一份:
+ * 判出不属于这份记录(sdkBranchForeignTo)时返回 null,与读取失败同一口径(一条不藏、回退点按无效)。给了 dir 的读取不查。
+ * 读取抛错返回 null;日志由用到结果的地方记(branchFilter 自己记一行 [session-branch]),这里不记。
+ * 返回的是精简后冻结的副本(slimSdkMessages),命中缓存与否形态相同。给了 dir 的读取按 readWithDirCached 缓存。
+ * sdkRead 只供单测注入假的读取函数,省略时用开发包的 getSessionMessages。
+ */
+export async function readCurrentBranch(sessionId, records, filePath, { sdkRead } = {}) {
+  try {
+    const read = sdkRead ?? (await loadSdk()).getSessionMessages;
+    const dir = await sdkReadDirFor(records, filePath);
+    if (dir) {
+      const withDir = await readWithDirCached(read, sessionId, dir, filePath);
+      if (!withDir) return null;
+      if (withDir.length) return withDir;
+    }
+    const msgs = await read(sessionId, { includeSystemMessages: true });
+    if (!Array.isArray(msgs)) return null;
+    return sdkBranchForeignTo(records, msgs) ? null : slimSdkMessages(msgs);
+  } catch {
+    return null;
+  }
+}
+
+// 读当前分支的结果缓存(方案风险 R1-2):开发包每次都把整份会话记录重读一遍,几百 MB 的会话在读历史、预览、提交、发送前
+// 判回退点各读一遍就各慢近 1 秒。按会话文件路径存一份,最多 BRANCH_CACHE_MAX 份,按最近使用淘汰。
+// 不给 dir 的读取不存:开发包按会话编号在全部项目目录里找,读到的未必是这个文件,这个文件没变不能说明结果没变;
+// 这种读取只在工作目录对不上(已删除、符号链接、记录里没有 cwd)时才走,不存的代价小。读取失败与空结果也不存。
+const BRANCH_CACHE_MAX = 8;
+const branchCache = new Map();     // 会话文件路径 → { sig, value }
+const branchInflight = new Map();  // 会话文件路径 + 签名 → 读取中的 Promise(同时来的同一份读取只读一次)
+
+// 调用方(session-branch.js 的各函数)只用到 type、uuid,planNativeRewind 另用 timestamp 与 isQueuedCommand:只留这几项,
+// 不存消息正文。数组与元素都冻结:同一份结果会交给多个调用方,谁改都会抛错,污染不了缓存。不是对象的元素换成 null
+// (调用方本来就跳过),条数不变。
+function slimSdkMessages(msgs) {
+  return Object.freeze(msgs.map((m) => {
+    if (!m || typeof m !== 'object') return null;
+    const slim = { type: m.type, uuid: m.uuid };
+    if (m.timestamp !== undefined) slim.timestamp = m.timestamp;
+    if (m.isQueuedCommand === true) slim.isQueuedCommand = true;
+    return Object.freeze(slim);
+  }));
+}
+
+// 文件没变的判据:大小、修改时刻、改动时刻、inode 都相同(整份重写后改名的 inode 会变)。取不到时 null(不缓存)。
+async function fileSignatureOf(filePath) {
+  try {
+    const st = await stat(filePath);
+    return `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+// 给了 dir 的读取:sdkReadDirFor 只在 dir 换算出的目录就是会话文件所在目录时才给,读的就是 filePath 这个文件。
+// 会话编号、dir 与文件签名都相同就复用;读之前与读之后各取一次签名,不同(读的时候文件在变)就不存。返回精简副本或 null。
+async function readWithDirCached(read, sessionId, dir, filePath) {
+  const readNow = async () => {
+    const got = await read(sessionId, { dir, includeSystemMessages: true });
+    return Array.isArray(got) ? slimSdkMessages(got) : null;
+  };
+  if (typeof filePath !== 'string' || !filePath) return readNow();
+  const before = await fileSignatureOf(filePath);
+  if (!before) return readNow();
+  const sig = JSON.stringify([sessionId, dir, before]);
+  const hit = branchCache.get(filePath);
+  if (hit && hit.sig === sig) {
+    branchCache.delete(filePath);
+    branchCache.set(filePath, hit);
+    return hit.value;
+  }
+  const key = JSON.stringify([filePath, sig]);
+  let pending = branchInflight.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const value = await readNow();
+      if (value && value.length && (await fileSignatureOf(filePath)) === before) {
+        branchCache.delete(filePath);
+        branchCache.set(filePath, { sig, value });
+        while (branchCache.size > BRANCH_CACHE_MAX) branchCache.delete(branchCache.keys().next().value);
+      }
+      return value;
+    })().finally(() => branchInflight.delete(key));
+    branchInflight.set(key, pending);
+  }
+  return pending;
+}
+
+/** 回退点文件里文件级有效的那份;没有文件、读不了、格式不合格都返回 null(读取方只忽略、不删,接口 3.0.6)。 */
+export function wellFormedRewindPoint(sessionId) {
+  const point = readRewindPoint(sessionId);
+  return point && isRewindPointWellFormed(point, sessionId) ? point : null;
+}
+
+/**
+ * 回退点对应的会话记录(接口 3.3:发送前判回退点、收到 result 后复查):回退点文件里记的 projectHash 那一份,即回退提交时
+ * 用的那份(文件级校验不查 projectHash,格式由 findSessionFile 查)。回退点文件级无效、projectHash 缺失或格式不合格、
+ * 那份文件不存在时同 findSessionFile 不带 projectHash(readdir 顺序的第一份)。
+ */
+export async function rewindPointSessionFile(sessionId) {
+  return findSessionFile(sessionId, { projectHash: wellFormedRewindPoint(sessionId)?.projectHash });
+}
+
+/**
+ * 这个会话此刻的有效回退点(文件级 + 记录级都有效,接口 3.0.6),没有时 null。供改写或复制整份记录的操作拦截(接口 3.6)。
+ * 没有回退点文件时不读会话记录、不调开发包;开发包读不到时按无效(与读历史同一口径)。
+ */
+export async function liveRewindPointOf(sessionId, filePath) {
+  const point = wellFormedRewindPoint(sessionId);
+  if (!point) return null;
+  let records;
+  try { records = await parseJsonl(filePath); } catch { return null; }
+  return isRewindPointLive(point, records, await readCurrentBranch(sessionId, records, filePath)) ? point : null;
+}
+
+/**
+ * 发送这一轮收到 result 后的复查(接口 3.3 / 3.0.6):回退点此刻该不该删。没有回退点文件 → false;文件级无效(含解析不了)→ true;
+ * 记录级无效 → true;没有会话文件、读不了会话记录、开发包读不到 → false:判不出记录级,不删(同提交时的复查)。
+ */
+export async function rewindPointIsStale(sessionId, filePath) {
+  const file = rewindPointPath(sessionId);
+  if (!file || !existsSync(file)) return false;
+  const point = readRewindPoint(sessionId);
+  if (!point || !isRewindPointWellFormed(point, sessionId)) return true;
+  if (!filePath) return false;
+  let records;
+  try { records = await parseJsonl(filePath); } catch { return false; }
+  const sdkMessages = await readCurrentBranch(sessionId, records, filePath);
+  if (!sdkMessages || sdkReadFailureOf(records, sdkMessages)) return false;
+  return !isRewindPointLive(point, records, sdkMessages);
+}
+
 export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   const loc = await locateSessionFile(sessionId, projectHash);
   if (!loc) return { notFound: true };
@@ -1589,8 +1794,18 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
     rawRecords = await parseJsonl(filePath, { signal });
   }
   signal?.throwIfAborted();
+  // r217(接口 3.0.3、3.5):最后一段里不在当前分支上的对话记录、有效回退点之后的记录不显示;筛选在去重放记录之前
+  // (主干外的原记录先去掉,重放记录才不会被当成重复误删)。没有废弃分支也没有有效回退点时 branchFilter 原样返回同一数组。
+  // 子代理转写不是会话记录(开发包按会话编号读不到它),不筛。
+  let shownRawRecords = rawRecords;
+  if (!loc.parentSessionId) {
+    const sdkMessages = await readCurrentBranch(sessionId, rawRecords, filePath);
+    shownRawRecords = branchFilter(rawRecords, { sdkMessages, rewindPoint: wellFormedRewindPoint(sessionId) }).records;
+    signal?.throwIfAborted();
+  }
   onProgress?.({ step: 'sidecar', bytes: bytesRead });
   const records = dedupReplayedRecords(rawRecords);
+  const shownRecords = shownRawRecords === rawRecords ? records : dedupReplayedRecords(shownRawRecords);
   // L4/R07: 加载附件 sidecar,在 user 消息 push 时注入 attachments/displayText
   // (身份索引 messageId 优先,旧 textHash 兜底)。
   const attachmentsSidecar = await readAttachmentsSidecar(sessionId);
@@ -1598,6 +1813,10 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   signal?.throwIfAborted();
   onProgress?.({ step: 'assemble', bytes: bytesRead });
 
+  // r217:下面到 finalMessages 为止是按一组记录组装消息的原有逻辑,包成 assembleView 是为了对显示的记录(筛选后)与
+  // 整份文件各组装一次(usageTotals、historyStats 按整份文件,接口 3.5);没有记录被去掉时只组装一次。
+  // 函数体原样保留、不改缩进(只多了开头这一行与末尾的 return),参数名 records 遮住外层同名变量。
+  const assembleView = (records) => {
   // Collect all tool results first, keyed by tool_use_id
   const toolResultMap = new Map();
   // A 项:runId → 承载它的那次 tool_use 调用(按记录顺序 = 时间顺序)。同一 runId 可有多条
@@ -1956,6 +2175,11 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   // r32-plan-flood:goal 未达成提示折叠(见 foldRepeatedGoalNotices 注释)—— 在计划卡折叠
   // 之后串接,两者只影响 messages 的呈现,不影响按 record 汇总的真实用量。
   const finalMessages = foldRepeatedGoalNotices(foldedMessages);
+  return { finalMessages, workflowCalls, sessionUsageById };
+  };
+  const whole = assembleView(records);
+  const shown = shownRecords === records ? whole : assembleView(shownRecords);
+  const finalMessages = shown.finalMessages;
   // A 项:子代理用量按归属挂到各自回合(契约 §10.1)。只读、失败静默 —— 读不到就不挂,
   // 绝不影响既有字段与错误契约(轮末 usage/costUsd/命中率口径一个字不动)。
   onProgress?.({ step: 'subagents', bytes: bytesRead });
@@ -1963,7 +2187,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
     const agents = await readSessionSubagentUsage(projectHash, sessionId, {
       onProgress: onProgress && ((bytes) => onProgress({ step: 'subagents', bytes: bytesRead + bytes })),
     });
-    attachSubagentUsage(finalMessages, agents, workflowCalls);
+    attachSubagentUsage(finalMessages, agents, shown.workflowCalls);
+    if (whole !== shown) attachSubagentUsage(whole.finalMessages, agents, whole.workflowCalls);
   } catch { /* 子代理用量读不出来 = 这条会话没有金额可显示,历史照常返回 */ }
   // r171:必须在上面吞异常的 try/catch 之外检查,否则中止会被吞掉;读子代理用量让出过执行权,
   // 期间断开或超时的,不再做后面的切页(逐条算字节)与全量统计。
@@ -1972,8 +2197,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   // 聚合用量(R22/R23):五类量 + 缓存写 TTL 分项 + 无效/冲突 code,归一规则只在
   // utils/usage-normalize.js 一处(顶层 creation 与 5m/1h 分项不重复相加)。
   // apiCalls = 去重后的底层 API 调用次数,供前端明细展示/排查。
-  const usageTotals = accumulateUsage([...sessionUsageById.values()]);
-  usageTotals.apiCalls = sessionUsageById.size;
+  const usageTotals = accumulateUsage([...whole.sessionUsageById.values()]);
+  usageTotals.apiCalls = whole.sessionUsageById.size;
   // R12:owner 明确母归属(子代理带真实 parentSessionId+toolUseId,普通会话两者为 null);
   // view 区分本次读的是会话还是子代理视图,子代理的有序展示块在 view.blocks。
   // 既有字段 messages/usageTotals 一字不改(GUI 与两个卡片组件都在读)。
@@ -1993,7 +2218,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   // r151l 判官修正:会话徽章/弹层/手机条的费用、工具数、曾用模型必须按**全量**统计,
   // 不能只算已加载窗口(否则同一张弹层里 token 是全量、费用是窗口,数字互相矛盾)。
   // 与 usageTotals 一样在切窗前算,不受是否分页影响;不传 paging 的旧调用也随时带。
-  const historyStats = buildHistoryStats(finalMessages);
+  // r217:按整份文件(含不在当前分支上的记录;费用与 usageTotals 同口径,接口 3.5)。
+  const historyStats = buildHistoryStats(whole.finalMessages);
   return {
     messages: page.messages,
     usageTotals,

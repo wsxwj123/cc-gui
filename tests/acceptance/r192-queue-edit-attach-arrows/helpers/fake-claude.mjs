@@ -79,8 +79,22 @@ function writeStatus() {
   } catch { /* 忽略 */ }
 }
 
-// 本进程里上一条【落盘】行的 uuid:下一行的 parentUuid 接着它(真实转写是一条链;没写盘的记录不进链)。
+// 链上上一条【落盘】行的 uuid:下一行的 parentUuid 接着它(真实转写是一条链;没写盘的记录不进链)。
+// r217 起(改法甲,跟上真实命令行 2.1.331 的原生回退与撤回):
+//   · 链跨进程接上:启动时取会话文件里最后一条带编号记录(user / assistant / system / attachment / progress);
+//     带 --resume-session-at=<编号> 启动(回退点冷启动)时取该编号,续接后写的第一条记录 parentUuid 就是它。
+//   · 带续接参数启动(校验进程)照常应答 initialize;一条消息都没收到就关输入时正常退出。本假命令行不做续接参数的校验(其余行为不改)。
+//   · control_request:cancel_async_message → 还在排队(queue 里、尚未开始)时 {cancelled:true} 且不写提问行,否则 {cancelled:false};
+//     带 cancel_queued 的 interrupt → 取消全部排队消息并照常打断,应答 {still_queued:[],cancelled:[…]};init 声明 interrupt_cancel_queued_v1。
+//   · 不输出 command_lifecycle 事件(本假命令行原本就没有)。
+//   · message.id 全局唯一(UUID)。
 let lastUuid = null;
+try {
+  for (const l of fs.readFileSync(TRANSCRIPT, 'utf8').split('\n')) {
+    try { const o = JSON.parse(l); if (o && typeof o.uuid === 'string' && o.uuid && ['user', 'assistant', 'system', 'attachment', 'progress'].includes(o.type)) lastUuid = o.uuid; } catch { /* 跳过坏行 */ }
+  }
+} catch { /* 新会话 */ }
+if (argOf('--resume-session-at') !== undefined) lastUuid = argOf('--resume-session-at');
 let interruptRequested = false;
 
 function transcriptUser(text, userUuid) {
@@ -141,9 +155,9 @@ async function runRound(userText, userUuid) {
   const interruptedEarly = await sleepInterruptible(sc.startDelayMs);
   status.openedAt = Date.now();
   writeStatus();
-  out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', uuid: crypto.randomUUID() });
+  out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', capabilities: ['interrupt_cancel_queued_v1'], uuid: crypto.randomUUID() });
 
-  const id = `r192_fake_${crypto.randomBytes(3).toString('hex')}`;
+  const id = `r192_fake_${crypto.randomUUID()}`;
   const thinkUuid = crypto.randomUUID();
   const textUuid = crypto.randomUUID();
   const finishInterrupted = (partialText) => {
@@ -227,8 +241,20 @@ rl.on('line', (line) => {
   let msg; try { msg = JSON.parse(line); } catch { return; }
   if (msg.type === 'control_response') return;
   if (msg.type === 'control_request') {
-    if (msg.request && msg.request.subtype === 'interrupt') interruptRequested = true;
-    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
+    const req = msg.request || {};
+    let response = {};
+    if (req.subtype === 'cancel_async_message') {
+      const i = queue.findIndex((q) => q.uuid && q.uuid === req.message_uuid);
+      if (i >= 0) { queue.splice(i, 1); response = { cancelled: true }; } else response = { cancelled: false };
+    } else if (req.subtype === 'interrupt') {
+      if (req.cancel_queued === true) {
+        const cancelled = queue.map((q) => q.uuid).filter(Boolean);
+        queue.length = 0;
+        response = { still_queued: [], cancelled };
+      }
+      interruptRequested = true;
+    }
+    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
     return;
   }
   if (msg.type !== 'user') return;

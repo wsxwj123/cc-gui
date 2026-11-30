@@ -133,7 +133,15 @@ const T = (kind, epoch) => ({ kind, epoch, createdAt: Date.now() });
   assert.ok(/shouldSuppressAbort\(\{ liveShell, liveCrossEpoch, allTasks \}\)/.test(stopRoute),
     '选择性路径的 abort 抑制必须走 shouldSuppressAbort(带 liveCrossEpoch)');
   // 停止链路核心时序不得被动:interrupt 不 await、优雅窗 3000/2000、abort+input.close 兜底
-  assert.ok(/slot\.query\?\.interrupt\?\.\(\)\?\.catch\?\.\(\(\) => \{\}\)/.test(stopRoute), 'interrupt 必须 fire-and-forget');
+  // r217(接口 3.4):applyStop 的中断经 sendInterrupt 发出 —— 停回合带 cancelQueued 且命令行支持时换成带 cancel_queued 的那一种,
+  // 不传 flags.interrupt 时就是原来的 slot.query?.interrupt?.()。按语义锁四件事:默认就是原来那一句;硬停 / 选择性两处都发出即走
+  // (.catch 吞掉拒绝);区间里没有 await 中断的写法;applyStop 仍是同步函数(无从 await,abort 兜底计时器照旧紧跟中断同步挂上)。
+  assert.ok(stopRoute.includes("const sendInterrupt = typeof flags.interrupt === 'function' ? flags.interrupt : () => slot.query?.interrupt?.();"),
+    'sendInterrupt 不传 flags.interrupt 时必须就是原来的 slot.query?.interrupt?.()');
+  assert.equal((stopRoute.match(/try \{ sendInterrupt\(\)\?\.catch\?\.\(\(\) => \{\}\); \} catch \{\}/g) || []).length, 2,
+    'interrupt 必须 fire-and-forget(硬停 / 选择性两处都经 sendInterrupt 发出、不 await)');
+  assert.equal(/\bawait\b[^;\n]*\b(?:sendInterrupt|interrupt)\s*(?:\?\.)?\s*\(/.test(stopRoute), false, '停止区间里不得 await 中断');
+  assert.ok(/\nexport function applyStop\(slot, pid, flags\)/.test(src), 'applyStop 必须保持同步函数(改成 async 就能 await 中断)');
   assert.ok((stopRoute.match(/hadTasks \? 3000 : 2000/g) || []).length === 2, 'hard/选择性两条优雅窗时长不得改');
   // 保留项必须回给客户端:选择性路径带 kept 的四处响应都要带 keptToolUseIds,否则前端停止
   // 收尾会把服务端刚保留的跨回合后台子代理也乐观标 stopped(进程活着却显示已停止)。

@@ -34,6 +34,21 @@ const sid = argOf('--session-id') || argOf('--resume') || crypto.randomUUID();
 const cwd = process.cwd();
 const PROJ = path.join(process.env.HOME || '.', '.claude', 'projects', encodeProjectDir(cwd));
 const TRANSCRIPT = path.join(PROJ, `${sid}.jsonl`);
+// r217 起(改法甲,跟上真实命令行 2.1.331 的原生回退与撤回;本文件在 r146 / r146b / r146c 三套里各有一份,内容相同):
+//   · 每条记录都带 parentUuid、串成一条链,跨进程也接得上:lastUuid 启动时取会话文件里最后一条带编号记录(user / assistant / system / attachment / progress);
+//     带 --resume-session-at=<编号> 启动(回退点冷启动)时取该编号。续接后写的第一条记录 parentUuid 就是它。
+//   · 带续接参数启动(校验进程)照常应答 initialize;一条消息都没收到就关输入时正常退出(下面 rl.on('close') 本来就是)。本假命令行不做续接参数的校验(其余行为不改)。
+//   · control_request:cancel_async_message → 还在排队(队列里、尚未开始)时 {cancelled:true} 且不写提问行,否则 {cancelled:false};
+//     带 cancel_queued 的 interrupt → 取消全部排队消息,应答 {still_queued:[],cancelled:[…]};其余请求照旧回成功(应答体改为 {})。
+//   · 不输出 command_lifecycle 事件(本假命令行原本就没有),所以服务端账本里这里发出的消息没有终态:回退提交时对它们逐条撤回会各等最多 1.5 秒(并行)。
+//   · message.id 全局唯一(UUID)。
+let lastUuid = null;
+try {
+  for (const l of fs.readFileSync(TRANSCRIPT, 'utf8').split('\n')) {
+    try { const o = JSON.parse(l); if (o && typeof o.uuid === 'string' && o.uuid && ['user', 'assistant', 'system', 'attachment', 'progress'].includes(o.type)) lastUuid = o.uuid; } catch { /* 跳过坏行 */ }
+  }
+} catch { /* 新会话 */ }
+if (argOf('--resume-session-at') !== undefined) lastUuid = argOf('--resume-session-at');
 const MODEL = 'claude-sonnet-4-6';
 const USAGE = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
 const out = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
@@ -71,15 +86,23 @@ try {
   fs.writeFileSync(path.join(CTL, `${sid}.started`), `${stamp()} pid=${process.pid}`);
 } catch { /* 忽略 */ }
 
-const assistantMsg = (text) => ({ id: `msg_r118_${crypto.randomBytes(4).toString('hex')}`, type: 'message', role: 'assistant', model: MODEL,
+const assistantMsg = (text) => ({ id: `msg_r118_${crypto.randomUUID()}`, type: 'message', role: 'assistant', model: MODEL,
   content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: usageNow() });
-const say = (text) => { const msg = assistantMsg(text); out({ type: 'assistant', session_id: sid, uuid: crypto.randomUUID(), parent_tool_use_id: null, message: msg }); append({ ...base(), type: 'assistant', uuid: crypto.randomUUID(), parentUuid: null, message: msg }); };
+const say = (text) => {
+  const msg = assistantMsg(text);
+  out({ type: 'assistant', session_id: sid, uuid: crypto.randomUUID(), parent_tool_use_id: null, message: msg });
+  const u = crypto.randomUUID();
+  append({ ...base(), type: 'assistant', uuid: u, parentUuid: lastUuid, message: msg });
+  lastUuid = u;
+};
 
 async function round(userText, userUuid) {
   append({ type: 'summary', summary: String(userText || '').slice(0, 40) || '新会话', leafUuid: crypto.randomUUID() });
   // r216:标准输入消息带非空字符串 uuid 时,提问行沿用它(照真实命令行 2.1.331);没有时随机
-  append({ ...base(), type: 'user', uuid: (typeof userUuid === 'string' && userUuid) ? userUuid : crypto.randomUUID(), parentUuid: null, message: { role: 'user', content: userText } });
-  out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', uuid: crypto.randomUUID() });
+  const userRowUuid = (typeof userUuid === 'string' && userUuid) ? userUuid : crypto.randomUUID();
+  append({ ...base(), type: 'user', uuid: userRowUuid, parentUuid: lastUuid, message: { role: 'user', content: userText } });
+  lastUuid = userRowUuid;
+  out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', capabilities: ['interrupt_cancel_queued_v1'], uuid: crypto.randomUUID() });
 
   try { fs.unlinkSync(phaseFile('chunk')); fs.unlinkSync(phaseFile('done')); fs.unlinkSync(phaseFile('go')); } catch { /* 本来就没有 */ }
   say(live.chunk1(sid, userText));
@@ -112,11 +135,25 @@ if (printArg && !argv.includes('--input-format')) { await round(printArg); proce
 // stdin 不能挡在回合里(控制请求要随时能答),用"回调 + 队列"
 const queue = [];
 let running = false;
-const pump = async () => { if (running) return; running = true; while (queue.length) { await waitGate(sid); const it = queue.shift(); await round(it.text, it.uuid); } running = false; };
+const pump = async () => { if (running) return; running = true; while (queue.length) { await waitGate(sid); const it = queue.shift(); if (it) await round(it.text, it.uuid); } running = false; };
+// r217:控制请求。排队 = 还在 queue 里的消息(含慢启动闸门前憋着的那条),已开始处理的不算。
+function onControl(msg) {
+  const req = msg.request || {};
+  let response = {};
+  if (req.subtype === 'cancel_async_message') {
+    const i = queue.findIndex((q) => q.uuid && q.uuid === req.message_uuid);
+    if (i >= 0) { queue.splice(i, 1); response = { cancelled: true }; } else response = { cancelled: false };
+  } else if (req.subtype === 'interrupt' && req.cancel_queued === true) {
+    const cancelled = queue.map((q) => q.uuid).filter(Boolean);
+    queue.length = 0;
+    response = { still_queued: [], cancelled };
+  }
+  out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+}
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   let msg; try { msg = JSON.parse(line); } catch { return; }
-  if (msg.type === 'control_request') { out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } }); return; }
+  if (msg.type === 'control_request') { onControl(msg); return; }
   if (msg.type !== 'user') return;
   const c = msg.message && msg.message.content;
   queue.push({ text: typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => b.text || '').join('') : ''), uuid: msg.uuid });

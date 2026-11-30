@@ -46,14 +46,17 @@ const PARAMS = [
   'rollbackBusyRef', 'setProviderSwitchNotice',
   // r188b:「正在停止」提示的文本与显示时长常量(注入真实值),成功后按文本比较撤掉。
   'ROLLBACK_STOPPING_NOTICE', 'ROLLBACK_STOPPING_NOTICE_MS',
+  // r217(接口 3.2):先预览(probe:true)再停回合、再提交;停回合带 withdrawUuids / cancelQueued。预览替身记 'preview'
+  // (不含 op 名,下面按 'trim-before-tool' 找的仍是提交);cancelQueuedFor 注入真实实现;两份编号在函数开头的同步段里取好。
+  'previewHistoryOp', 'cancelQueuedFor', 'rtSeenUuids', 'rtWithdrawUuids',
 ];
-const { stopTurnAndWait, runHistoryOpSettled, ROLLBACK_STOPPING_NOTICE, ROLLBACK_STOPPING_NOTICE_MS } = await import('../../client/src/utils/historyOps.js');
+const { stopTurnAndWait, runHistoryOpSettled, ROLLBACK_STOPPING_NOTICE, ROLLBACK_STOPPING_NOTICE_MS, cancelQueuedFor } = await import('../../client/src/utils/historyOps.js');
 const { resolveStopOwner } = await import('../../client/src/utils/sessionFlowIdentity.js');
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const run = new AsyncFunction(...PARAMS, BODY);
 
 // 桩:只记录调用,不做任何真实 IO。
-function harness({ activePid = 'pid-1', bgPid = null, stopHangs = false, opts = {}, trimFails = false, trimRunningTimes = 0, owner = null, paneStays = true } = {}) {
+function harness({ activePid = 'pid-1', bgPid = null, stopHangs = false, opts = {}, trimFails = false, trimRunningTimes = 0, owner = null, paneStays = true, previewFails = false } = {}) {
   const calls = [];
   const sent = [];
   const stopBodies = [];
@@ -110,6 +113,12 @@ function harness({ activePid = 'pid-1', bgPid = null, stopHangs = false, opts = 
     // 替身模拟单槽提示:传对象直接设,传函数按当前值求新值。
     setProviderSwitchNotice: (v) => { notice.cur = typeof v === 'function' ? v(notice.cur) : v; notice.log.push(notice.cur); },
     ROLLBACK_STOPPING_NOTICE, ROLLBACK_STOPPING_NOTICE_MS,
+    previewHistoryOp: async (sessionId, op, params = {}) => {
+      calls.push(`preview:${params.probe === undefined ? 'probe-by-helper' : 'x'}`);
+      return previewFails ? { ok: false, stage: 'preview', status: 409, code: 'SESSION_REWIND_REJECTED', error: '命令行拒绝了这次回退' }
+        : { ok: true, status: 200, preview: { report: { target: 'before-tool' } } };
+    },
+    cancelQueuedFor, rtSeenUuids: null, rtWithdrawUuids: null,
   };
   return { calls, sent, ctx, notice, stopBodies, busySeen, rollbackBusyRef, trimTries: () => trimTries, go: () => run(...PARAMS.map((p) => ctx[p])) };
 }
@@ -150,10 +159,19 @@ await t('③ 无在飞进程时不空等,直接 trim', async () => {
   assert.ok(Date.now() - t0 < 500, '没有 stop 就不该等超时');
 });
 
-await t('③ 顺序全景:stop → trim → refetch → resend', async () => {
+await t('r217 预览失败:不停回合、不提交、不重发,提示失败', async () => {
+  const h = harness({ previewFails: true });
+  await h.go();
+  assert.equal(idx(h.calls, '/stop'), -1, h.calls.join(' → '));
+  assert.equal(idx(h.calls, 'trim-before-tool'), -1, h.calls.join(' → '));
+  assert.equal(h.sent.length, 0);
+  assert.ok(h.calls.some((c) => c.startsWith('confirmDialog:') && c.includes('命令行拒绝了这次回退')), h.calls.join(' → '));
+  assert.equal(h.rollbackBusyRef.current, null, '出口清标记');
+});
+await t('③ 顺序全景:preview → stop → trim → refetch → resend', async () => {
   const h = harness();
   await h.go();
-  const seq = ['/stop', 'trim-before-tool', 'refetch', 'resend'].map((n) => idx(h.calls, n));
+  const seq = ['preview:', '/stop', 'trim-before-tool', 'refetch', 'resend'].map((n) => idx(h.calls, n));
   assert.ok(seq.every((v) => v >= 0), `有环节缺失:${h.calls.join(' → ')}`);
   for (let i = 1; i < seq.length; i++) {
     assert.ok(seq[i - 1] < seq[i], `顺序错:${h.calls.join(' → ')}`);
@@ -180,7 +198,7 @@ await t('r188 裁剪失败时不清表、不重发', async () => {
 await t('r188 回合进行中重做:停止带能证明的身份与 hard,裁剪被 SESSION_RUNNING 拒绝两次后重试成功并重发', async () => {
   const h = harness({ owner: 'sess-1', trimRunningTimes: 2 });
   await h.go();
-  assert.deepEqual(h.stopBodies, [{ hard: true, owner: 'sess-1' }], '停止请求体');
+  assert.deepEqual(h.stopBodies, [{ hard: true, owner: 'sess-1', cancelQueued: true }], '停止请求体(r217:目标是 before-tool → 带 cancelQueued)');
   assert.equal(h.trimTries(), 3, '裁剪应重试到成功');
   assert.equal(h.sent.length, 1, '重试成功后重发');
   assert.ok(idx(h.calls, 'dropRetainedSince:') > 0, '重试成功后清表');
@@ -188,7 +206,7 @@ await t('r188 回合进行中重做:停止带能证明的身份与 hard,裁剪�
 await t('r188 给不出身份时停止不带 owner', async () => {
   const h = harness();
   await h.go();
-  assert.deepEqual(h.stopBodies, [{ hard: true }]);
+  assert.deepEqual(h.stopBodies, [{ hard: true, cancelQueued: true }]);
 });
 await t('r188 裁剪一直被 SESSION_RUNNING 拒绝:约 6 秒后放弃,不清表、不重发', async () => {
   const h = harness({ trimRunningTimes: 1000 });

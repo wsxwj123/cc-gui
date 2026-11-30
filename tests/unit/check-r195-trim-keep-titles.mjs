@@ -11,7 +11,7 @@ import { mkdtempSync, writeFileSync, unlinkSync, rmdirSync, realpathSync } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applyHistoryOp, HISTORY_OP_NAMES } from '../../server/routes/session-history.js';
-import { trimJsonlBeforeTool, compactSegmentJsonl } from '../../server/routes/sessions.js';
+import { compactSegmentJsonl } from '../../server/routes/sessions.js';
 import { readSessionTitles } from '../../server/services/session-reader.js';
 
 const S = '5e5e5e5e-0000-4000-8000-000000000001'; // 本会话
@@ -126,37 +126,6 @@ try {
     assert.deepEqual(before, { customTitle: '新名', aiTitle: '新AI名' });
   });
 
-  for (const [label, params] of [['trim(uuid)', { uuid: 'u2' }], ['trim(fromTimestamp)', { fromTimestamp: at(3) }]]) {
-    await check(`a1 ${label}:截掉段里的新名 / 新AI名 / 新标签原样补回末尾,标题前后一致`, async () => {
-      const r = applyHistoryOp('trim', A_RAW, params);
-      assert.equal(r.ok, true);
-      assertHeadTail(r.newContent, A.slice(0, A_CUT), A_NEW, label);
-      assert.deepEqual(await titlesOf(r.newContent), before, `${label}: readSessionTitles 前后相同`);
-      assert.equal(lastOf(r.newContent, 'tag', 'tag'), '新标签');
-    });
-  }
-
-  await check('a2 trim-before-tool:补回行在救回的 tool_result 之后,标题前后一致', async () => {
-    const pure = trimJsonlBeforeTool(T_RAW, 'T1');
-    assert.equal(pure.found, true);
-    assert.equal(pure.removedFromLine, 7);
-    assert.deepEqual(pure.keptLines.slice(-T_NEW.length), T_NEW, '纯函数 keptLines 末尾是补回的标题行');
-    const r = applyHistoryOp('trim-before-tool', T_RAW, { toolUseId: 'T1' });
-    assert.equal(r.ok, true);
-    const body = bodyOf(r.newContent);
-    assert.deepEqual(body.slice(-T_NEW.length), T_NEW, '末尾是补回的标题行(逐字节、原顺序)');
-    assert.deepEqual(body.slice(0, 7), T.slice(0, 7), '锚点之前原样保留');
-    const anchor = JSON.parse(body[7]);
-    assert.equal(anchor.uuid, 'a2b');
-    assert.deepEqual(anchor.message.content, [{ type: 'text', text: '再看看' }], '锚点那条只留工具之前的块');
-    const rescued = JSON.parse(body[8]);
-    assert.equal(rescued.message.content[0].tool_use_id, 'T0', '紧跟锚点的是救回的 T0 结果');
-    assert.equal(body.length, 9 + T_NEW.length, '没有多出别的行');
-    assert.equal(r.compatibility, 'compatible');
-    assert.deepEqual(await titlesOf(r.newContent), await titlesOf(T_RAW));
-    assert.equal(lastOf(r.newContent, 'tag', 'tag'), '新标签');
-  });
-
   await check('a3 compact-segment after:摘要之后是补回的标题行,标题前后一致', async () => {
     const r = applyHistoryOp('compact-segment', A_RAW, { uuid: 'u2', direction: 'after', model: '' }, { summary: SUMMARY });
     assert.equal(r.ok, true);
@@ -190,38 +159,6 @@ try {
     assert.equal(chain[2].parentUuid, 'a1', '摘要挂在保留段最后一条消息下');
   });
 
-  await check('c 两个会话编号:G 的「源名2」、本会话的「源名分支1」各取本组最后一条,按原顺序接回', async () => {
-    const C = [
-      ct('源名', G), // 0
-      user('u1', null, '第一条', 1, G), // 1
-      asst('a1', 'u1', 2, undefined, G), // 2
-      user('u2', 'a1', '第二条', 3, G), // 3 ← 锚点
-      asst('a2', 'u2', 4, undefined, G), // 4
-      ct('中间名', S), // 5 同组(本会话)更早的一条,应被「源名分支1」取代
-      ct('源名2', G), // 6
-      ct('源名分支1', S), // 7
-    ];
-    const raw = toRaw(C);
-    const r = applyHistoryOp('trim', raw, { uuid: 'u2' });
-    assert.equal(r.ok, true);
-    assertHeadTail(r.newContent, C.slice(0, 3), [C[6], C[7]], 'c');
-    const t = await titlesOf(r.newContent);
-    assert.equal(t.customTitle, '源名分支1');
-    assert.deepEqual(t, await titlesOf(raw));
-  });
-
-  await check('d 清空:截掉段最后一条 custom-title 是空串 → 补回的是空串那条,读出为空', async () => {
-    const D = [ct('旧名'), user('u1', null, '第一条', 1), asst('a1', 'u1', 2), user('u2', 'a1', '第二条', 3),
-      asst('a2', 'u2', 4), ct('新名'), ct('')];
-    const raw = toRaw(D);
-    const r = applyHistoryOp('trim', raw, { uuid: 'u2' });
-    assert.equal(r.ok, true);
-    assertHeadTail(r.newContent, D.slice(0, 3), [D[6]], 'd');
-    const t = await titlesOf(r.newContent);
-    assert.equal(t.customTitle, '', '名字被清空,不是旧名');
-    assert.deepEqual(t, await titlesOf(raw));
-  });
-
   // ── 守卫(行为 10):这些行都不许被搬到末尾 ──
   const E_HEAD = [ct('旧名'), user('u1', null, '第一条', 1), asst('a1', 'u1', 2), user('u2', 'a1', '第二条', 3),
     asst('a2', 'u2', 4, toolUse('T1', '看一下')), toolResult('r1', 'a2', 'T1', 5)];
@@ -244,8 +181,6 @@ try {
   ];
   const E_RAW = toRaw([...E_HEAD, ct('新名'), ...E_GUARDS]);
   for (const [label, op, params] of [
-    ['trim(uuid)', 'trim', { uuid: 'u2' }],
-    ['trim-before-tool', 'trim-before-tool', { toolUseId: 'T1' }],
     ['compact-segment after', 'compact-segment', { uuid: 'u2', direction: 'after', model: '' }],
   ]) {
     await check(`e ${label}:正文含字样的消息、last-prompt、带锚点字段 / 非字符串值 / 结构化 tag 的行都不搬`, async () => {
@@ -255,60 +190,6 @@ try {
       E_GUARDS.forEach((g, i) => assert.ok(!body.includes(g), `守卫行 #${i} 出现在结果里`));
     });
   }
-
-  await check('f 回归:截掉段没有标题行 → trim 结果与原文截断点之前的部分逐字节相同(之前的标题不重复)', async () => {
-    const F = [ct('旧名'), ai('旧AI名'), tg('旧标签'), user('u1', null, '第一条', 1), asst('a1', 'u1', 2),
-      user('u2', 'a1', '第二条', 3), asst('a2', 'u2', 4),
-      J({ type: 'last-prompt', lastPrompt: '第二条', leafUuid: 'a2', sessionId: S }),
-      user('u3', 'a2', '第三条', 5), asst('a3', 'u3', 6)];
-    const r = applyHistoryOp('trim', toRaw(F), { uuid: 'u2' });
-    assert.equal(r.ok, true);
-    assert.equal(r.newContent, `${F.slice(0, 5).join('\n')}\n`);
-  });
-
-  await check('g 重复补写:截掉段 50 条相同 custom-title → 只多 1 条;再往前回退一次仍只 1 条', async () => {
-    const N = ct('新名');
-    const Gx = [ct('旧名'), user('u1', null, '第一条', 1), asst('a1', 'u1', 2), user('u2', 'a1', '第二条', 3),
-      asst('a2', 'u2', 4), user('u3', 'a2', '第三条', 5), ...Array(50).fill(N), asst('a3', 'u3', 6)];
-    const r1 = applyHistoryOp('trim', toRaw(Gx), { uuid: 'u3' });
-    assert.equal(r1.ok, true);
-    assertHeadTail(r1.newContent, Gx.slice(0, 5), [N], 'g 第一次');
-    const r2 = applyHistoryOp('trim', r1.newContent, { uuid: 'u2' });
-    assert.equal(r2.ok, true);
-    assertHeadTail(r2.newContent, Gx.slice(0, 3), [N], 'g 第二次');
-    assert.equal((await titlesOf(r2.newContent)).customTitle, '新名');
-  });
-
-  await check('h 吸收收尾补写:补回的是追加段里那条 custom-title;last-prompt、mode 不在结果里', async () => {
-    const base = [ct('旧名'), user('u1', null, '第一条', 1), asst('a1', 'u1', 2), user('u2', 'a1', '第二条', 3),
-      asst('a2', 'u2', 4), ct('新名')];
-    // 模拟命令行收尾补写:同值 custom-title(键顺序不同,逐字节可区分)、last-prompt、mode
-    const tail = [J({ type: 'last-prompt', lastPrompt: '第二条', leafUuid: 'a2', sessionId: S }),
-      J({ type: 'custom-title', sessionId: S, customTitle: '新名' }), MODE];
-    const r = applyHistoryOp('trim', toRaw([...base, ...tail]), { uuid: 'u2' });
-    assert.equal(r.ok, true);
-    assertHeadTail(r.newContent, base.slice(0, 3), [tail[1]], 'h');
-    const body = bodyOf(r.newContent);
-    assert.ok(!body.includes(tail[0]), 'last-prompt 不搬');
-    assert.ok(!body.includes(MODE), 'mode 不搬');
-  });
-
-  await check('i 行为 12:回退到第一条用户消息、截掉段有标题行 → requiresNewSession 为 true', async () => {
-    const I = [ct('旧名'), user('u1', null, '第一条', 1), asst('a1', 'u1', 2), ct('新名'), tg('新标签')];
-    const r = applyHistoryOp('trim', toRaw(I), { uuid: 'u1' });
-    assert.equal(r.ok, true);
-    assert.equal(r.requiresNewSession, true);
-  });
-
-  await check('j 行尾带 \\r 的标题行连 \\r 一起原样搬', async () => {
-    const CR = [ct('旧名'), user('u1', null, '第一条', 1), asst('a1', 'u1', 2), user('u2', 'a1', '第二条', 3),
-      asst('a2', 'u2', 4), ct('新名'), ai('新AI名')].map((l) => `${l}\r`);
-    const raw = toRaw(CR);
-    const r = applyHistoryOp('trim', raw, { uuid: 'u2' });
-    assert.equal(r.ok, true);
-    assertHeadTail(r.newContent, CR.slice(0, 3), [CR[5], CR[6]], 'j');
-    assert.deepEqual(await titlesOf(r.newContent), await titlesOf(raw));
-  });
 
   // ── k:全部历史操作逐个跑。以后新增历史操作,要加进 K_OPS(下面的覆盖检查会提醒)──
   const K = [
@@ -324,9 +205,6 @@ try {
   ];
   const K_RAW = toRaw(K);
   const K_OPS = [
-    ['trim(uuid)', 'trim', { uuid: 'u2' }],
-    ['trim(fromTimestamp)', 'trim', { fromTimestamp: at(3) }],
-    ['trim-before-tool', 'trim-before-tool', { toolUseId: 'T1' }],
     ['compact-segment before', 'compact-segment', { uuid: 'u2', direction: 'before', model: '' }],
     ['compact-segment after', 'compact-segment', { uuid: 'u2', direction: 'after', model: '' }],
     ['strip-thinking', 'strip-thinking', {}],
@@ -334,7 +212,8 @@ try {
   ];
   const kBefore = await titlesOf(K_RAW);
   await check('k0 K_OPS 覆盖了全部历史操作', async () => {
-    for (const name of HISTORY_OP_NAMES) assert.ok(K_OPS.some(([, op]) => op === name), `K_OPS 缺 ${name}`);
+    // r217:trim、trim-before-tool 改走命令行原生回退,不改写记录,没有标题接回可验(提交后记录只由命令行追加,见验收 r217 A5)
+    for (const name of HISTORY_OP_NAMES.filter((n) => n !== 'trim' && n !== 'trim-before-tool')) assert.ok(K_OPS.some(([, op]) => op === name), `K_OPS 缺 ${name}`);
   });
   for (const [label, op, params] of K_OPS) {
     await check(`k ${label}:前后标题与最后一条 tag 相同`, async () => {
@@ -345,58 +224,11 @@ try {
     });
   }
 
-  await check('l report 按截断下标:trim 的 removedFromLine / keptRecords / removedRecords 与同形夹具一致', async () => {
-    const r = applyHistoryOp('trim', A_RAW, { uuid: 'u2' });
-    const total = A_RAW.split('\n').length;
-    assert.equal(r.report.removedFromLine, A_CUT);
-    assert.equal(r.report.keptRecords, A_CUT);
-    assert.equal(r.report.removedRecords, total - A_CUT);
-    assert.deepEqual(r.affectedRange, { kind: 'lines', fromLine: A_CUT, toLine: total });
-    const plain = A.map((l, i) => (A_NEW.includes(l) && i >= A_CUT ? MODE : l));
-    const p = applyHistoryOp('trim', toRaw(plain), { uuid: 'u2' });
-    assert.deepEqual(r.report, p.report, '与没有标题行的同形夹具相同');
-    assert.deepEqual(r.affectedRange, p.affectedRange);
-  });
-
-  await check('l report 按截断下标:trim-before-tool 的 removedFromLine / totalLines / keptAssistantBlocks 与同形夹具一致', async () => {
-    const r = applyHistoryOp('trim-before-tool', T_RAW, { toolUseId: 'T1' });
-    const plain = T.map((l) => (T_NEW.includes(l) ? MODE : l));
-    const p = applyHistoryOp('trim-before-tool', toRaw(plain), { toolUseId: 'T1' });
-    assert.equal(r.report.removedFromLine, 7);
-    assert.equal(r.report.totalLines, T_RAW.split('\n').length);
-    assert.equal(r.report.keptAssistantBlocks, 1);
-    assert.deepEqual(r.report, p.report, '与没有标题行的同形夹具相同');
-    assert.deepEqual(r.affectedRange, p.affectedRange);
-  });
-
   // ── m / n:超过上限的行在任何查找、解析之前跳过。上限与 server/utils/session-title-carry.js
   //    的 MAX_TITLE_LINE_CHARS 同值(按字符串 length 计);这里不 import 新模块,照抄数值 ──
   const MAX_TITLE_LINE_CHARS = 64 * 1024;
   const ctOfLength = (len) => ct('x'.repeat(len - ct('').length)); // 名字用 ASCII,长度一字符一单位
 
-  await check('m 普通改名在前、刚超上限的改名在后 → 只补回普通那条', async () => {
-    const long = ctOfLength(MAX_TITLE_LINE_CHARS + 1);
-    assert.equal(long.length, MAX_TITLE_LINE_CHARS + 1, '夹具:超长行比上限多 1 个字符');
-    // 超长那条排在普通那条之后:不限长时同组取最后一条会选中它,这组才有鉴别力
-    const M = [ct('旧名'), user('u1', null, '第一条', 1), asst('a1', 'u1', 2), user('u2', 'a1', '第二条', 3),
-      asst('a2', 'u2', 4), ct('新名'), long];
-    const r = applyHistoryOp('trim', toRaw(M), { uuid: 'u2' });
-    assert.equal(r.ok, true);
-    assertHeadTail(r.newContent, M.slice(0, 3), [M[5]], 'm');
-    assert.ok(!bodyOf(r.newContent).includes(long), '超长行不补回');
-  });
-
-  await check('n 长度刚好等于上限的改名照常补回', async () => {
-    const edge = ctOfLength(MAX_TITLE_LINE_CHARS);
-    assert.equal(edge.length, MAX_TITLE_LINE_CHARS, '夹具:行长刚好等于上限');
-    const Nn = [ct('旧名'), user('u1', null, '第一条', 1), asst('a1', 'u1', 2), user('u2', 'a1', '第二条', 3),
-      asst('a2', 'u2', 4), edge];
-    const raw = toRaw(Nn);
-    const r = applyHistoryOp('trim', raw, { uuid: 'u2' });
-    assert.equal(r.ok, true);
-    assertHeadTail(r.newContent, Nn.slice(0, 3), [edge], 'n');
-    assert.deepEqual(await titlesOf(r.newContent), await titlesOf(raw));
-  });
 } finally {
   rmdirSync(tmpRoot);
 }

@@ -362,14 +362,18 @@ export function expectPreviewEnvelope(body) {
   expect(typeof body.requiresNewSession, 'requiresNewSession 必须是布尔').toBe('boolean');
 }
 
-/** 提交成功信封。 */
-export function expectSubmitEnvelope(body) {
+/** 提交成功信封。r217 起:回退(trim)不再改写会话记录、不写备份,调用时传 { noBackup: true },此时 backupRef 必须恰为 null(接口 3.1.3);其余历史操作照旧要求非空字符串。 */
+export function expectSubmitEnvelope(body, { noBackup = false } = {}) {
   expect(body, '提交必须返回 JSON 信封').toBeTruthy();
   expect(typeof body.changed, 'changed 必须是布尔').toBe('boolean');
   expect(['string', 'number'].includes(typeof body.baseVersion), 'baseVersion 必须存在').toBe(true);
   expect(['string', 'number'].includes(typeof body.resultVersion), 'resultVersion 必须存在').toBe(true);
-  expect(typeof body.backupRef, 'backupRef 必须是不透明引用字符串').toBe('string');
-  expect(body.backupRef.length, 'backupRef 不能为空').toBeGreaterThan(0);
+  if (noBackup) {
+    expect(body.backupRef, '回退提交不写备份:backupRef 必须是 null').toBeNull();
+  } else {
+    expect(typeof body.backupRef, 'backupRef 必须是不透明引用字符串').toBe('string');
+    expect(body.backupRef.length, 'backupRef 不能为空').toBeGreaterThan(0);
+  }
   expect(typeof body.compatibility, 'compatibility 必须存在').toBe('string');
   expect(body.report !== undefined && body.report !== null, 'report 必须存在').toBe(true);
   expect(body.resultSessionId === null || typeof body.resultSessionId === 'string',

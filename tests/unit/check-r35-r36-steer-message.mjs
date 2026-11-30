@@ -25,7 +25,7 @@ mkdirSync(join(home, '.claude', 'projects', HASH), { recursive: true });
 mkdirSync(join(home, '.claude-gui', 'attachments'), { recursive: true });
 
 const { getSessionMessages, attachmentTextHash } = await import('../../server/services/session-reader.js');
-const { applyHistoryOp } = await import('../../server/routes/session-history.js');
+const { planNativeRewind } = await import('../../server/utils/session-branch.js');
 
 const write = (sid, lines) =>
   writeFileSync(join(home, '.claude', 'projects', HASH, `${sid}.jsonl`), lines.join('\n') + '\n');
@@ -89,32 +89,24 @@ const renderedText = (m) => ((m.attachments?.length && m.displayText !== undefin
       || String(m.steerUuid || '').toLowerCase() === String(id).toLowerCase())) || null;
   assert.equal(findAnchor(STEER_ID)?.uuid, REC_UUID, 'A1: 按 steerId 能找回落盘锚点(steerUuid 命中臂)');
 
-  // A2:R36 —— 回退判据 = trim(uuid=并入消息的 uuid) 从它自己那一行截起,保留段逐字未改
-  const trim = applyHistoryOp('trim', raw, { uuid: msg.uuid });
-  assert.equal(trim.ok, true, 'A2: 并入消息可以裁剪(回退入口不是假按钮)');
-  assert.equal(trim.compatibility, 'compatible', 'A2: 保留段工具配对完整 → 可继续发送');
-  assert.equal(trim.requiresNewSession, false, 'A2: 前面还有真实对话,不需要新建会话');
-  assert.equal(trim.report.anchor.kind, 'uuid', 'A2: 锚点形态 = 记录 uuid');
-  // r216 附带前缀(接口 3.0):锚点 attachment 在第 5 行;往前第 4 行是 remove(除入队以外的 queue-operation)→ 记 D=4、
-  // 转第 2 步;第 3 行是入队记录 → 记 E=3 并停。截断起点取 E,入队与 remove 两行随这条并入消息一起截掉。
-  assert.equal(trim.affectedRange.fromLine, 3, 'A2: 从这条并入消息的入队记录那一行截起(0–2 行=回合前段保留)');
-  assert.match(trim.newContent, /sleep 20/, 'A2: 并入之前的对话原样保留');
-  assert.doesNotMatch(trim.newContent, new RegExp(REC_UUID), 'A2: 并入消息那条记录本身被裁掉');
-  assert.doesNotMatch(trim.newContent, /"type":"attachment"/, 'A2: attachment 记录整条不留在保留段');
-  assert.doesNotMatch(trim.newContent, /收到，两图一文件/, 'A2: 并入之后的回复也一并回退(只回到这条消息之前)');
-  // 落盘裁剪后的重读:并入气泡从历史里消失(回退对会话/历史的真实效果,不是只裁了内存)。
-  // 这条并入消息的 queue-operation 记账行(入队、remove)是它的附带前缀,已随它一起截掉,保留段里
-  // 不再有带同一段文本的记账行;reader 本来也只认 queued_command,不会拿记账行合成并入消息。
-  write(SID, trim.newContent.split('\n').filter((l) => l.trim()));
-  const after = await getSessionMessages(SID, HASH);
-  assert.equal(after.messages.filter((m) => m.steered).length, 0, 'A2: 回退后历史里没有并入消息');
-  assert.equal(after.messages.filter((m) => m.type === 'turn').length, 1, 'A2: 只剩并入之前的那一个回合');
+  // A2:R36 —— r217 起回退走命令行原生功能、不按行截断改写:并入消息作锚点 → 回退计划种类 fold,回退点 = 并入附件的
+  // parentUuid(命令行从那一点另起分支,附件与之后的回复都不在新分支上)。当前分支按开发包把附件转成并入消息
+  // (编号 = source_uuid、isQueuedCommand)的形态给出。
+  const records = raw.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+  const sdkMessages = [
+    { type: 'user', uuid: 'u1' }, { type: 'assistant', uuid: 'as1' }, { type: 'user', uuid: 'u2' },
+    { type: 'user', uuid: STEER_ID, isQueuedCommand: true }, { type: 'assistant', uuid: 'as2' },
+  ];
+  const plan = planNativeRewind({ records, sdkMessages, params: { uuid: msg.uuid } });
+  assert.equal(plan.ok, true, 'A2: 并入消息可以回退(回退入口不是假按钮)');
+  assert.equal(plan.kind, 'fold', 'A2: 种类 = 并入消息');
+  assert.equal(plan.forkAtUuid, 'u2', 'A2: 回退点 = 并入附件的 parentUuid(并入之前的工具结果)');
+  assert.equal(plan.validated, false, 'A2: 并入消息不交给命令行按单轮校验');
+  assert.equal(plan.droppedEntries, 2, 'A2: 丢弃段 = 并入消息与之后的回复');
 
-  // A5 反例:把 steerId 直接当 trim 锚点在折叠形态上必然 404 —— 实时气泡必须先解析落盘锚点,
-  // 不能把 steerId 原样交给回退链路(否则用户点了只会看到"裁剪失败")。
-  const wrongAnchor = applyHistoryOp('trim', raw, { uuid: STEER_ID });
-  assert.equal(wrongAnchor.ok, false, 'A5: steerId 不是磁盘记录 uuid,不能当锚点');
-  assert.equal(wrongAnchor.status, 404, 'A5: 找不到锚点 → 404');
+  // A5:r217 起提交时的 steerId(= 附件的 source_uuid,即并入编号)同样定位到这条并入消息(接口 3.0.4),结论与记录 uuid 相同。
+  const bySteerId = planNativeRewind({ records, sdkMessages, params: { uuid: STEER_ID } });
+  assert.deepEqual({ kind: bySteerId.kind, forkAtUuid: bySteerId.forkAtUuid }, { kind: 'fold', forkAtUuid: 'u2' }, 'A5: 并入编号也能当锚点');
 }
 
 // ── A3/A4 形态 B:回合末另起新回合的真 user 行,它的 uuid 就是 steerId ─────────────
@@ -139,12 +131,15 @@ const renderedText = (m) => ((m.attachments?.length && m.displayText !== undefin
   const findAnchor = (id) => messages.find((m) => m.type === 'user' && String(m.uuid || '').toLowerCase() === String(id).toLowerCase()) || null;
   assert.equal(findAnchor(STEER_ID)?.uuid, STEER_ID, 'A4: 形态 B 按 uuid 命中锚点(实时气泡的第二条匹配臂)');
 
-  const trim = applyHistoryOp('trim', raw, { uuid: STEER_ID });
-  assert.equal(trim.ok, true, 'A3: 形态 B 的并入消息同样可裁剪');
-  assert.equal(trim.compatibility, 'compatible', 'A3: 保留段可继续发送');
-  assert.equal(trim.report.anchor.uuid, STEER_ID, 'A3: 锚点 = steerId(它在这形态下就是记录 uuid)');
-  assert.doesNotMatch(trim.newContent, /cgui-attachments/, 'A3: 并入消息被裁掉');
-  assert.match(trim.newContent, /数到3/, 'A3: 之前的对话保留');
+  // r217:形态 B 的并入消息是一条普通提问行 → 原生回退种类 turn,回退点 = 它的 parentUuid(夹具原本没写 parentUuid,
+  // 这里按真实命令行的写法补上 → 上一轮的回复);当前分支按开发包的形态给出。
+  const records = raw.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+  const linked = records.map((r) => (r.uuid === STEER_ID ? { ...r, parentUuid: 'as1' } : r));
+  const sdkMessages = [{ type: 'user', uuid: 'u1' }, { type: 'assistant', uuid: 'as1' }, { type: 'user', uuid: STEER_ID }, { type: 'assistant', uuid: 'as2' }];
+  const plan = planNativeRewind({ records: linked, sdkMessages, params: { uuid: STEER_ID } });
+  assert.equal(plan.ok, true, 'A3: 形态 B 的并入消息同样可回退');
+  assert.deepEqual({ kind: plan.kind, targetUuid: plan.targetUuid, forkAtUuid: plan.forkAtUuid, dropsTurnUuid: plan.dropsTurnUuid },
+    { kind: 'turn', targetUuid: STEER_ID, forkAtUuid: 'as1', dropsTurnUuid: STEER_ID }, 'A3: 锚点 = steerId(它在这形态下就是记录 uuid),回退到上一轮回复之后');
 }
 
 // ── A6 普通附件消息与并入消息拿到【同一字段形态】(同一个渲染点、同一套判据)──────────
@@ -189,11 +184,17 @@ const renderedText = (m) => ((m.attachments?.length && m.displayText !== undefin
   assert.ok(app.includes('displayText: item.opts?.meta?.displayText'), 'A7: 实时并入气泡透传 displayText');
   assert.ok(app.includes('}} onRollback={handleSteerRollback} />'), 'A7: 实时并入气泡带回退入口');
 
-  // 实时气泡的回退必须先解析落盘锚点,找不到就如实提示 —— 不许静默 return(点了没反应)
+  // 实时气泡的回退先解析落盘锚点:解析到 → 按落盘记录回退;r217(接口 3.2、3.8)解析不到(还在命令行队列里)→ 同样走统一回退
+  // 链路(锚点为并入编号),不再提示「暂时无法回退」—— 两条臂都不许静默 return(点了没反应)
   assert.ok(app.includes("String(m.steerUuid || '').toLowerCase() === want"), 'A7: 锚点解析认 steerUuid(折叠形态)');
   assert.ok(app.includes("String(m.uuid || '').toLowerCase() === want"), 'A7: 锚点解析认记录 uuid(形态 B)');
-  assert.ok(app.includes('handleRollbackRef.current?.(anchor, opts)'), 'A7: 解析到锚点才走统一回退链路');
-  assert.ok(app.includes('暂时无法回退'), 'A7: 解析不到锚点时给出明确提示,不静默失败');
+  assert.ok(app.includes('handleRollbackRef.current?.(anchor, opts)'), 'A7: 解析到锚点按落盘记录回退');
+  const steerRb = app.slice(app.indexOf('const handleSteerRollback = useCallback('), app.indexOf('const renderSteerBubble = '));
+  assert.ok(/if \(!anchor\) \{\s*handleRollbackRef\.current\?\.\(msg, opts\);\s*return;\s*\}/.test(steerRb), 'A7 / r217: 解析不到锚点时回退气泡本身(走 ①–⑤)');
+  assert.ok(!app.includes('暂时无法回退'), 'r217: 「还没有写入会话记录，暂时无法回退」那句提示已删');
+  // 统一回退链路里:并入气泡不走「找不到目标消息」的出口;成功后按并入编号去掉排队里的这条并入条目
+  assert.ok(app.includes('if (idxInChat === -1 && idxInStore === -1 && !steerTarget) {'), 'r217: 并入气泡不走找不到消息的出口');
+  assert.ok(app.includes('if (!trimFailed && steerTarget) useStore.getState().dropRolledBackSteer(queueKeyFor(sel), msg.steerUuid || msg.uuid);'), 'r217: 回退成功后去掉这条并入条目');
 }
 
 // ── A8 提交闸:关闭常驻空闲进程的那笔写入不许被误判成"会话有新活动" ──────────────

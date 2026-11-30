@@ -47,7 +47,8 @@ mkdirSync(subDir, { recursive: true });
 writeFileSync(join(subDir, 'agent-r171.jsonl'), `${JSON.stringify({ type: 'assistant', uuid: 'x1', timestamp: ts(5), mark: AGENT_MARK,
   message: { id: 'msg_sub', model: 'r171-sub', content: [], usage: { input_tokens: 3, output_tokens: 4 } } })}\n`);
 
-// 包一层 JSON.parse:数会话行解析数,遇到标记文本就 abort(只观察,不改解析结果)。
+// 包一层 JSON.parse:数解析过的会话行(按行文本去重),遇到标记文本就 abort(只观察,不改解析结果)。
+// r217:读历史另经开发包 getSessionMessages 读一遍同一份会话文件(当前分支筛选),同一行会被解析两次,所以按不同的行计数。
 const realParse = JSON.parse;
 let hook = null;
 JSON.parse = function patchedParse(text, ...rest) {
@@ -63,12 +64,12 @@ try {
   // ① 读侧车时中止:会话文件已读完(10 行都解析过)才触发,结果以 AbortError 结束
   {
     const ctrl = new AbortController();
-    let sessionParsed = 0;
+    const sessionParsed = new Set();
     let firedAfterRead = null;
     hook = (text) => {
-      if (text.includes(`"sessionId":"${SID_SIDECAR}"`)) sessionParsed += 1;
+      if (text.includes(`"sessionId":"${SID_SIDECAR}"`)) sessionParsed.add(text);
       if (text.includes(SIDECAR_MARK) && !ctrl.signal.aborted) {
-        firedAfterRead = sessionParsed;
+        firedAfterRead = sessionParsed.size;
         ctrl.abort();
       }
     };
@@ -85,12 +86,12 @@ try {
   // ② 读子代理用量时中止(该步骤在吞异常的 try/catch 里):中止不被吞,以 AbortError 结束
   {
     const ctrl = new AbortController();
-    let sessionParsed = 0;
+    const sessionParsed = new Set();
     let firedAfterRead = null;
     hook = (text) => {
-      if (text.includes(`"sessionId":"${SID_AGENT}"`)) sessionParsed += 1;
+      if (text.includes(`"sessionId":"${SID_AGENT}"`)) sessionParsed.add(text);
       if (text.includes(AGENT_MARK) && !ctrl.signal.aborted) {
-        firedAfterRead = sessionParsed;
+        firedAfterRead = sessionParsed.size;
         ctrl.abort();
       }
     };

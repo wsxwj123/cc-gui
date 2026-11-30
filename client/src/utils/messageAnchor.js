@@ -31,51 +31,122 @@ export function recordUuidOf(msg) {
 }
 
 /**
- * 发送这条消息之前离它最近的一条用户消息的记录编号(回滚时证明「这条本来就不在会话记录里」用)。在推入本条气泡之前调用:
- * 先在本窗格本地消息里从后往前、再在已载入的历史消息里从后往前,找第一条 type === 'user' 的消息,取 recordUuidOf。
- * 草稿(还没有 sessionId)由调用方直接记 null,不调这里。
- * 取到的编号不符合 1–128 位字母、数字、_、- 时也为 null:服务端对这种值一律回 400(快照请求会因此拍不成),不如不带。
- */
-export function prevPromptUuidOf(localMessages, persistedMessages) {
-  for (const list of [localMessages, persistedMessages]) {
-    if (!Array.isArray(list)) continue;
-    for (let i = list.length - 1; i >= 0; i -= 1) {
-      const m = list[i];
-      if (m && m.type === 'user') {
-        const id = recordUuidOf(m);
-        return isRefId(id) ? id : null;
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * 回滚的裁剪锚点:uuid 不以 chat- 开头 → { uuid };否则有 messageUuid → { uuid: messageUuid }(有 prevPromptUuid 时一并带);
- * 都没有 → null(调用方不发裁剪请求,按「找不到这条消息」失败处理)。任何情形都不发 fromTimestamp。
+ * 回滚的裁剪锚点:uuid 不以 chat- 开头 → { uuid };否则有 messageUuid → { uuid: messageUuid };都没有 → null(调用方不发裁剪
+ * 请求,按「找不到这条消息」失败处理)。任何情形都不发 fromTimestamp。r217:不再带 prevPromptUuid(「本来就不在」改由服务端的
+ * 交付账本判定)。
  */
 export function trimAnchorForMessage(msg) {
   const uuid = msg?.uuid;
   if (typeof uuid === 'string' && uuid && !isLocalUuid(uuid)) return { uuid };
   const messageUuid = msg?.messageUuid;
   if (typeof messageUuid !== 'string' || !messageUuid) return null;
-  return msg.prevPromptUuid ? { uuid: messageUuid, prevPromptUuid: msg.prevPromptUuid } : { uuid: messageUuid };
+  return { uuid: messageUuid };
 }
 
 /**
- * 回到检查点的裁剪锚点:条目有 messageUuid(修复后新存的)→ { uuid }(有 prevPromptUuid 时一并带);否则有 entry.ts
- * (旧条目、手动快照)→ { fromTimestamp },与修复前相同;都没有(或时间不合法)→ null,不裁剪。
+ * 回到检查点的裁剪锚点:条目有 messageUuid(r216 起新存的)→ { uuid };否则有 entry.ts(旧条目、手动快照)→ { fromTimestamp };
+ * 都没有(或时间不合法)→ null,不裁剪。r217:不再带 prevPromptUuid。
  */
 export function trimAnchorForCheckpoint(entry) {
   if (!entry || typeof entry !== 'object') return null;
-  if (typeof entry.messageUuid === 'string' && entry.messageUuid) {
-    return entry.prevPromptUuid ? { uuid: entry.messageUuid, prevPromptUuid: entry.prevPromptUuid } : { uuid: entry.messageUuid };
-  }
+  if (typeof entry.messageUuid === 'string' && entry.messageUuid) return { uuid: entry.messageUuid };
   if (entry.ts) {
     const t = new Date(entry.ts);
     if (Number.isFinite(t.getTime())) return { fromTimestamp: t.toISOString() };
   }
   return null;
+}
+
+// r217:回退时页面告诉服务端两件事(接口 3.2):seenUuids = 页面显示过的、目标及其后的用户消息编号(服务端据此拒绝回退
+// 页面还没显示的新内容);withdrawUuids = 目标及其后、本页面发出还没写进记录的气泡编号(停回合时先撤回)。
+export const SEEN_UUIDS_MAX = 500;
+export const WITHDRAW_UUIDS_MAX = 64;
+const MSG_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** m 是不是 target 这条消息:同一个对象、uuid 相同,或按消息编号相同(在途气泡的 messageUuid / 写进记录后 uuid 就是它)。 */
+function isSameMessage(m, target) {
+  if (!m || !target) return false;
+  if (m === target) return true;
+  if (typeof target.uuid === 'string' && target.uuid && m.uuid === target.uuid) return true;
+  const mu = target.messageUuid;
+  return typeof mu === 'string' && !!mu && (m.messageUuid === mu || m.uuid === mu);
+}
+
+/** 目标(steered 的并入气泡)在 steers 里的下标:按它的 uuid 或 steerUuid 与条目的 steerId 比(不分大小写);不是并入气泡或找不到 → -1。 */
+function liveSteerIndex(targetMsg, steers) {
+  if (targetMsg?.steered !== true) return -1;
+  const targetIds = [targetMsg.uuid, targetMsg.steerUuid].filter((v) => typeof v === 'string' && v).map((v) => v.toLowerCase());
+  return steers.findIndex((s) => typeof s?.steerId === 'string' && targetIds.includes(s.steerId.toLowerCase()));
+}
+
+/**
+ * seenUuids:目标及其后、本窗格显示的每条用户消息的编号(读历史得到的用 uuid;在途气泡用 messageUuid;并入气泡的 uuid 就是交给
+ * 命令行时的编号 —— 都是 recordUuidOf),按显示顺序(先已载入的历史、再本地消息)去重。目标在历史里 → 从它起的历史加全部本地消息;
+ * 只在本地消息里 → 从它起的本地消息;两处都找不到 → null。不符合 1–128 位字母、数字、_、- 的编号不带(服务端对它整个回 400);
+ * 一个都没有、或超过 500 个 → null(不给)。
+ * r217(接口 3.2):liveSteers(可省略)与 withdrawUuidsFrom 的第三个参数是同一份(已被并入接口接受、读历史里还没有的并入条目
+ * { steerId },按显示顺序)。这类气泡画在正在跑的那一轮里,排在全部本地消息之后:目标在历史或本地列表里 → 上面的结果之后接上
+ * 全部并入编号;两处都找不到、而目标是其中一条并入气泡(steered)→ 它及其后的并入编号;否则仍为 null。合计照样按显示顺序去重、
+ * 超过 500 个不给。不传 liveSteers 时结果与改动前相同。
+ */
+export function seenUuidsFrom(targetMsg, localMessages, persistedMessages, liveSteers) {
+  const local = Array.isArray(localMessages) ? localMessages : [];
+  const persisted = Array.isArray(persistedMessages) ? persistedMessages : [];
+  if (!targetMsg) return null;
+  const steers = Array.isArray(liveSteers) ? liveSteers : [];
+  // 并入气泡的 uuid 就是并入编号(交给命令行时的编号),与 App.jsx renderSteerBubble 画气泡时同一个取法。
+  const steerBubblesFrom = (from) => steers.slice(from).map((s) => ({ type: 'user', uuid: s?.steerId }));
+  let shown;
+  const pi = persisted.findIndex((m) => isSameMessage(m, targetMsg));
+  if (pi !== -1) shown = [...persisted.slice(pi), ...local, ...steerBubblesFrom(0)];
+  else {
+    const li = local.findIndex((m) => isSameMessage(m, targetMsg));
+    if (li !== -1) shown = [...local.slice(li), ...steerBubblesFrom(0)];
+    else {
+      const si = liveSteerIndex(targetMsg, steers);
+      if (si === -1) return null;
+      shown = steerBubblesFrom(si);
+    }
+  }
+  const ids = [];
+  for (const m of shown) {
+    if (m?.type !== 'user') continue;
+    const id = recordUuidOf(m);
+    if (isRefId(id) && !ids.includes(id)) ids.push(id);
+  }
+  return ids.length === 0 || ids.length > SEEN_UUIDS_MAX ? null : ids;
+}
+
+/**
+ * withdrawUuids:目标及其后、本页面发出、uuid 仍以 chat- 开头且有 messageUuid 的用户气泡的 messageUuid(服务端只收小写第 4 版
+ * 编号,别的不带),按顺序去重,最多 64 个;一个都没有 → null。目标在本地消息里 → 从它起;不在本地消息里:目标是已写进记录的消息
+ * (本地消息都排在它之后)→ 全部本地消息;目标本身是在途气泡(本地列表里已找不到它)→ 只看它自己。
+ * r217(接口 3.2):另加目标及其后、已被并入接口接受而读历史里还没有的并入气泡的并入编号。liveSteers 为这类并入条目
+ * ({ steerId },按显示顺序;可省略)—— 它们画在正在跑的那一轮里,排在全部本地消息之后:目标就是其中一条 → 只取它及其后的
+ * 并入(本地消息都在它之前,不带);否则全部带上。两部分合计最多 64 个。
+ */
+export function withdrawUuidsFrom(targetMsg, localMessages, liveSteers) {
+  const local = Array.isArray(localMessages) ? localMessages : [];
+  const steers = Array.isArray(liveSteers) ? liveSteers : [];
+  if (!targetMsg) return null;
+  const si = liveSteerIndex(targetMsg, steers);
+  let candidates = [];
+  if (si === -1) {
+    const li = local.findIndex((m) => isSameMessage(m, targetMsg));
+    candidates = li !== -1 ? local.slice(li) : (isLocalUuid(targetMsg.uuid) ? [targetMsg] : local);
+  }
+  const ids = [];
+  for (const m of candidates) {
+    if (m?.type !== 'user' || !isLocalUuid(m.uuid) || !MSG_UUID_RE.test(m.messageUuid || '')) continue;
+    if (!ids.includes(m.messageUuid)) ids.push(m.messageUuid);
+    if (ids.length >= WITHDRAW_UUIDS_MAX) break;
+  }
+  for (const s of steers.slice(Math.max(si, 0))) {
+    if (ids.length >= WITHDRAW_UUIDS_MAX) break;
+    const id = s?.steerId;
+    if (MSG_UUID_RE.test(id || '') && !ids.includes(id)) ids.push(id);
+  }
+  return ids.length ? ids : null;
 }
 
 /**

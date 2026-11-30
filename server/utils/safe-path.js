@@ -24,6 +24,12 @@ export function canonicalCwd(p, platform = process.platform) {
   return s;
 }
 
+// cwd → ~/.claude/projects 目录名(与 CLI 同算法:非字母数字逐个替换为 -,
+// 同 settings.js 的 pathToHash)。前端拿它 + sessionId 即可打开该会话的转写。
+export function cwdToProjectHash(p) {
+  return String(p || '').replace(/[^A-Za-z0-9]/g, '-');
+}
+
 export function isPathInside(child, parent) {
   return isPathInsideWith(nodePath, child, parent);
 }

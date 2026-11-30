@@ -3,7 +3,7 @@
 // 假命令行:r182 套件的 fake-claude(stallAfterChunks 让一轮回复停住、一直在进行,直到被打断)。
 import fs from 'node:fs';
 import { test, expect } from '@playwright/test';
-import { seedSession, writeScenario, requestAbort } from './helpers/fixtures.mjs';
+import { seedSession, writeScenario, requestAbort, readRewindPoint } from './helpers/fixtures.mjs';
 import * as ui from './helpers/ui.mjs';
 
 const QUICK = { chunkCount: 2, chunkIntervalMs: 100 };
@@ -14,20 +14,47 @@ const L_RUNNING = '· 当前回合还在进行，确认后会先停止它';
 const L_BASE = ['回到该 checkpoint？', '· 工作目录文件还原到此快照(覆盖未提交修改)', '· 会话消息回退到该时刻之后的内容会被裁掉'];
 const NOTICE_STOPPING = '正在停止当前回合，停止后执行回退。';
 const NOTICE_BUSY = '回退正在进行，这次操作没有执行。';
-const NOTICE_TRIM_FAILED = '文件已还原，但会话消息未能裁剪';
+// r217(改法乙):旧失败句「文件已还原，但会话消息未能裁剪」随旧顺序(先还原文件、后裁剪)一起作废;新失败句见接口 3.2。
+const NOTICE_TRIM_FAILED = '没有回到 checkpoint';
+const TRIM_URL = /\/api\/sessions\/[^/]+\/trim$/;
 
 const uniqueTag = () => `${Date.now().toString(36).slice(-5)}${Math.random().toString(36).slice(2, 4)}`;
 
-/** 页面发出的 POST 请求记录(停止 / 还原)。 */
+/**
+ * 页面发出的 POST 请求记录(停止 / 还原),另按发生先后记一条 seq:
+ * 'preview'(回退预览请求发出)、'stop'(停止请求发出)、'commit-ok'(回退提交应答 200)、'restore'(还原文件请求发出)。
+ */
 function trackRequests(page) {
-  const rec = { stops: [], restores: [] };
+  const rec = { stops: [], restores: [], seq: [] };
+  const dryOf = (r) => { try { return JSON.parse(r.postData() || '{}').dryRun !== false; } catch { return true; } };
   page.on('request', (r) => {
     if (r.method() !== 'POST') return;
     const p = new URL(r.url()).pathname;
-    if (STOP_URL.test(p)) rec.stops.push(p);
-    if (RESTORE_URL.test(p)) rec.restores.push(p);
+    if (STOP_URL.test(p)) { rec.stops.push(p); rec.seq.push('stop'); }
+    if (RESTORE_URL.test(p)) { rec.restores.push(p); rec.seq.push('restore'); }
+    if (TRIM_URL.test(p) && dryOf(r)) rec.seq.push('preview');
+  });
+  page.on('response', (resp) => {
+    const r = resp.request();
+    if (r.method() === 'POST' && TRIM_URL.test(new URL(r.url()).pathname) && !dryOf(r) && resp.status() === 200) rec.seq.push('commit-ok');
   });
   return rec;
+}
+
+/** r217(改法乙):顺序按接口 3.2——先预览、回合在跑时再停回合、提交成功后才还原文件(旧顺序是先停、先还原文件、最后才裁剪)。比的是各请求第一次出现的位置。 */
+function expectOrder(rec, expected, what) {
+  const idx = expected.map((k) => rec.seq.indexOf(k));
+  const missing = expected.filter((k, i) => idx[i] < 0);
+  expect(missing, `${what}:这些请求没有发出;实际顺序 ${JSON.stringify(rec.seq)}`).toEqual([]);
+  expect(idx, `${what}:顺序应为 ${expected.join(' → ')};实际顺序 ${JSON.stringify(rec.seq)}`).toEqual([...idx].sort((a, b) => a - b));
+}
+
+/** 回退点文件(接口 3.0.6):回到第一条消息之前的快照 = 回退到夹具历史的最后一条回复(a-<会话号>),种类 turn。 */
+function expectRewindPointAtHistory(ctx) {
+  const p = readRewindPoint(ctx.sid);
+  expect(p, '回退点文件应已写下').not.toBeNull();
+  expect(p.kind, '回退点种类').toBe('turn');
+  expect(p.forkAtUuid, '回退点应是快照之前的最后一条记录(夹具历史的回复)').toBe(`a-${ctx.sid}`);
 }
 
 /** 等一轮正常结束:消息区出现第 2 个片段、停止键消失。 */
@@ -122,6 +149,8 @@ async function expectStopThenRestoreDone(page, ctx, rec, { p1, p2, sha }) {
   await expect(page.getByText(NOTICE_TRIM_FAILED), `不应出现「${NOTICE_TRIM_FAILED}」`).toHaveCount(0);
   await expect.poll(() => readNote(ctx), { timeout: 10_000, message: '工作区 note.txt 应还原成快照里的 v0' }).toBe('v0\n');
   expect(rec.restores.length, '只应发出一次还原请求').toBe(1);
+  expectOrder(rec, ['preview', 'stop', 'commit-ok', 'restore'], '回合在跑时回到 checkpoint');
+  expectRewindPointAtHistory(ctx);
   const text = await reloadAndRead(page, ctx);
   expect(text, '刷新后会话里应已没有第一条消息').not.toContain(p1);
   expect(text, '刷新后会话里应已没有第二条消息').not.toContain(p2);
@@ -137,7 +166,7 @@ test.describe('r211 回复进行中回到 checkpoint', () => {
     await cancelBtn(dlg).click();
   });
 
-  caseTest('B2 回合在跑时点确认:先停止、再还原文件并裁剪会话,刷新后仍在裁剪后的状态,之后可照常发消息', async (page, ctx) => {
+  caseTest('B2 回合在跑时点确认:先预览、再停止、提交成功后才还原文件,刷新后仍在回退后的状态,之后可照常发消息', async (page, ctx) => {
     await ui.openCtxSession(page, ctx);
     const rec = trackRequests(page);
     const { p1, p2 } = await buildTwoTurns(page, ctx, { secondStalls: true });
@@ -171,13 +200,15 @@ test.describe('r211 回复进行中回到 checkpoint', () => {
     await page.waitForTimeout(2_000);
     expect(rec.restores.length, '整个过程只应发出一次还原请求').toBe(1);
     expect(rec.stops.length, '停止请求只应发出一次').toBe(1);
+    expectOrder(rec, ['preview', 'stop', 'commit-ok', 'restore'], 'B3');
+    expectRewindPointAtHistory(ctx);
     await expect.poll(() => readNote(ctx), { timeout: 10_000, message: 'note.txt 应还原成 S1 里的 v0(不是 S2 里的 v1)' }).toBe('v0\n');
     const text = await reloadAndRead(page, ctx);
     expect(text, '会话应裁剪到 S1:第一条消息已不在').not.toContain(p1);
     expect(text, '会话应裁剪到 S1:第二条消息已不在').not.toContain(p2);
   });
 
-  caseTest('B4 手机布局:回合在跑时从右上角菜单打开时间线回到更早的快照,先停再还原与裁剪', async (page, ctx) => {
+  caseTest('B4 手机布局:回合在跑时从右上角菜单打开时间线回到更早的快照,先预览、再停、提交成功后才还原文件', async (page, ctx) => {
     await openAppMobile(page, ctx);
     const rec = trackRequests(page);
     const { p1, p2 } = await buildTwoTurns(page, ctx, { secondStalls: true });
@@ -200,6 +231,8 @@ test.describe('r211 回复进行中回到 checkpoint', () => {
     await expect.poll(() => readNote(ctx), { timeout: 10_000, message: 'note.txt 应还原成 v0' }).toBe('v0\n');
     expect(rec.stops, '没有回合在跑时不应发停止请求').toEqual([]);
     expect(rec.restores.length, '应发出一次还原请求').toBe(1);
+    expectOrder(rec, ['preview', 'commit-ok', 'restore'], 'B5 没有回合在跑');
+    expectRewindPointAtHistory(ctx);
     await expect(page.getByText(NOTICE_STOPPING), '不应出现「正在停止当前回合」').toHaveCount(0);
     const text = await reloadAndRead(page, ctx);
     expect(text, '刷新后第一条消息已不在').not.toContain(p1);

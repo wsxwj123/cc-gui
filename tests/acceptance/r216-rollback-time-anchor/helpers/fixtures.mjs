@@ -22,6 +22,9 @@ export function workspaceDir(tag) { return path.join(fs.realpathSync(os.tmpdir()
 export const encodeProjectDir = (cwd) => cwd.replace(/[/\\]/g, '-');
 export function projectDir(tag) { return path.join(homeDir(), '.claude', 'projects', encodeProjectDir(workspaceDir(tag))); }
 export const checkpointsDir = (sid) => path.join(homeDir(), '.claude', 'gui', 'checkpoints', sid);
+// r217:回退不再改写会话记录,而是在 CC-GUI 自己的数据目录里记一个「待生效回退点」(接口 3.0.6)。
+export const rewindFile = (sid) => path.join(guiConfigDir(), 'rewind-points', `${sid}.json`);
+export function readRewindPoint(sid) { try { return JSON.parse(fs.readFileSync(rewindFile(sid), 'utf8')); } catch { return null; } }
 const USAGE = { input_tokens: 120, output_tokens: 34, cache_read_input_tokens: 5120, cache_creation_input_tokens: 340 };
 
 export const uniqueTag = () => `${Date.now().toString(36).slice(-5)}${crypto.randomBytes(3).toString('hex')}`;

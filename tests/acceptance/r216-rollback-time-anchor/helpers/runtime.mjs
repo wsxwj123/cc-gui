@@ -120,7 +120,8 @@ export async function waitRoundDone(page, n) {
 // ───────────────────────── 回退菜单 ─────────────────────────
 export const TRIM_FAILED = '会话记录裁剪失败';
 export const TRIM_FAILED_FULL = '会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。';
-export const REASON_NOT_FOUND = '原因：会话记录里找不到这条消息。';
+// r217:命令行没有给出这条消息的任何结论(不认编号)时,回退按接口 3.2 回 SESSION_REWIND_UNCONFIRMED,页面显示这句原因。
+export const REASON_NOT_FOUND = '原因：命令行没有确认这次回退，请稍后再试。';
 /** 对第 nth 条(默认最后一条)含 prompt 的用户消息卡:悬停 →「回滚 / 重新编辑」→ 点菜单项(itemName 为正则)。整组重试,点到为止。 */
 export async function pickRollbackItem(page, prompt, itemName, { nth = -1, what = '回退' } = {}) {
   const cards = userCards(page).filter({ hasText: prompt });
@@ -201,4 +202,4 @@ export async function restoreCheckpoint(page, prompt, nth = -1) {
 }
 export const successNotice = (sha) => `已回到 checkpoint ${sha}：文件已还原，会话已裁剪到该时刻`;
 export const absentNotice = (sha) => `已回到 checkpoint ${sha}：文件已还原；会话记录里没有这条消息，记录保持原样`;
-export const failNotice = (sha) => `已回到 checkpoint ${sha}：文件已还原，但会话消息未能裁剪（记录保持原样）。`;
+export const failNotice = (sha) => `没有回到 checkpoint ${sha}：会话回退没有完成，文件与对话都保持原样。`;

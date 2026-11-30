@@ -32,29 +32,14 @@ const RAW = [user(U1, '第一条', 1), asst('a1', U1, 2), user(U2, '第二条', 
   assert.deepEqual(a, b, 't1: 同一时刻不同写法 → 同一规范参数');
 }
 
-// ── t2 trim:按 uuid / 按时间戳截断,锚点找不到是 404 ─────────────────────
+// ── t2 trim:r217 起走命令行原生回退,不再改写会话记录(截断计算已删;原生回退的预览与提交见 check-r217-history、
+// 验收 r217-native-rollback),applyHistoryOp 对它不产出新内容 ─────────────────────
 {
-  const byUuid = applyHistoryOp('trim', RAW, { uuid: U2 });
-  assert.equal(byUuid.ok, true, 't2: uuid 锚点可截');
-  assert.equal(byUuid.affectedRange.fromLine, 2, 't2: 从锚点所在行截起');
-  assert.match(byUuid.newContent, /第一条/, 't2: 锚点之前原样保留');
-  assert.doesNotMatch(byUuid.newContent, /第二条/, 't2: 锚点及之后全部截去');
-  assert.equal(byUuid.requiresNewSession, false, 't2: 还留着一条真实对话 → 不需要新建会话');
-  assert.equal(byUuid.compatibility, 'compatible', 't2: 保留段逐字未改 → compatible');
-
-  // 时间锚点:取第一条 timestamp >= 该时刻的记录(与旧实现同判据)
-  const byTime = applyHistoryOp('trim', RAW, { fromTimestamp: '2026-09-11T00:00:03Z' });
-  assert.equal(byTime.ok, true, 't2: 时间锚点可截');
-  assert.equal(byTime.affectedRange.fromLine, 2, 't2: 命中第三条记录(第二条用户消息)');
-  assert.doesNotMatch(byTime.newContent, /第二条/, 't2: 该时刻起的后文被截去');
-  assert.match(byTime.newContent, /第一条/, 't2: 之前的对话保留');
-  const allCut = applyHistoryOp('trim', RAW, { fromTimestamp: '2026-01-01T00:00:00Z' });
-  assert.equal(allCut.requiresNewSession, true, 't2: 截到一条不剩 → 需要新建会话');
-
-  const missing = applyHistoryOp('trim', RAW, { uuid: 'nope' });
-  assert.equal(missing.ok, false, 't2: 未知锚点 → 失败');
-  assert.equal(missing.status, 404, 't2: 未知锚点 → 404');
-  assert.equal(missing.code, 'SESSION_NOT_FOUND', 't2: 未知锚点 code');
+  for (const params of [{ uuid: U2 }, { fromTimestamp: '2026-09-11T00:00:03Z' }, { uuid: 'nope' }]) {
+    const r = applyHistoryOp('trim', RAW, params);
+    assert.equal(r.ok, false, 't2: trim 没有改写计算');
+    assert.equal(r.newContent, undefined, 't2: 不产出新内容');
+  }
 }
 
 // ── t3 strip-thinking:只删思考块,正文一字不动;保留段里没有结果的 tool_use 不再拦回滚(r215) ──
@@ -79,15 +64,7 @@ const RAW = [user(U1, '第一条', 1), asst('a1', U1, 2), user(U2, '第二条', 
   assert.equal(r2.changed, false, 't3: 纯 thinking 行不剥离(保留原样)');
   assert.equal(r2.report.skippedThinkingOnly, 1, 't3: 报告跳过的纯思考行');
 
-  // 保留段里有一条没有 tool_result 的 tool_use:r215 起放行,保留段原样不动(含那条 tool_use 行),不再标 unverified
-  const orphan = [
-    line({ type: 'assistant', uuid: 'a1', timestamp: at(1), message: { content: [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }] } }),
-    user(U2, '后续', 2),
-  ].join('\n') + '\n';
-  const r3 = applyHistoryOp('trim', orphan + user(U1, '尾', 3) + '\n', { uuid: U1 });
-  assert.equal(r3.ok, true, 't3: 可在尾消息处截断');
-  assert.equal(r3.compatibility, 'compatible', 't3: 留下没有结果的 tool_use → r215 起判为 compatible(不再拦回滚)');
-  assert.equal(r3.newContent, orphan, 't3: 新内容应等于原文锚点行之前的字节(含那条没有结果的 tool_use 行,逐字节原样)');
+  // (r215 的「保留段里有没有结果的 tool_use 也放行截断」随 r217 的截断计算一起删:回退不再改写记录。)
 }
 
 // ── t4 trim-before-tool / repair:锚点与报告 ────────────────────────────
@@ -97,10 +74,10 @@ const RAW = [user(U1, '第一条', 1), asst('a1', U1, 2), user(U2, '第二条', 
     line({ type: 'user', uuid: 'u1', timestamp: at(2), message: { content: [{ type: 'tool_result', tool_use_id: 'tool-1', content: 'ok' }] } }),
     asst('a2', 'u1', 3),
   ].join('\n') + '\n';
+  // r217:trim-before-tool 同样走原生回退(回退到这条回复之前),没有截断计算
   const r = applyHistoryOp('trim-before-tool', raw, { toolUseId: 'tool-1' });
-  assert.equal(r.ok, true, 't4: 工具锚点可截');
-  assert.equal(r.requiresNewSession, true, 't4: 截完全空 → 需要新建会话');
-  assert.equal(applyHistoryOp('trim-before-tool', raw, { toolUseId: 'nope' }).status, 404, 't4: 未知工具锚点 404');
+  assert.equal(r.ok, false, 't4: trim-before-tool 没有改写计算');
+  assert.equal(r.newContent, undefined, 't4: 不产出新内容');
 
   const dirty = line({ type: 'assistant', uuid: 'a1', timestamp: at(1), message: { content: [{ type: 'text', text: '' }] } }) + '\n' + user(U1, 'hi', 2);
   const rep = applyHistoryOp('repair-official-compat', dirty, {});

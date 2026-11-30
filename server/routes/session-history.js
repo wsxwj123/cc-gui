@@ -17,20 +17,27 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { homedir, tmpdir } from 'os';
 import { isLocalReq, requestHostname } from '../services/auth.js';
-import { findSessionFile } from '../services/session-reader.js';
+import { findSessionFile, getSessionMessages as readHistoryView, readCurrentBranch, liveRewindPointOf } from '../services/session-reader.js';
 import { repairOfficialCompat } from '../utils/session-repair.js';
-import { sessionTitleLinesAfter } from '../utils/session-title-carry.js';
 import { markSessionBusy, cleanupAfterHistoryOp, discardPartialBackup } from '../services/history-backup-retention.js';
 import {
-  isGiven, isRefId, markMessageWithdrawn,
-  ANCHOR_AMBIGUOUS_CODE, ANCHOR_AMBIGUOUS_ERROR, PREV_PROMPT_UUID_FORMAT_ERROR, PREV_PROMPT_UUID_WITH_TIMESTAMP_ERROR,
+  isGiven, isRefId, isMessageWithdrawn, markMessageWithdrawn,
+  PREV_PROMPT_UUID_FORMAT_ERROR, PREV_PROMPT_UUID_WITH_TIMESTAMP_ERROR,
 } from '../utils/message-anchor.js';
 import {
-  claudeSpawn, cleanChildEnv, safeModelArg, closePersistentForSession, getActiveChatProcesses,
+  planNativeRewind, classifyRewindFailure, sdkDirOf, isBeforeLastSegment, leafUuidOf, sdkReadFailureOf, branchHasPrompt, isRewindPointLive,
+} from '../utils/session-branch.js';
+import {
+  rewindPointPath, readRewindPoint, isRewindPointWellFormed, writeRewindPoint, deleteRewindPoint, REWIND_PENDING_CODE, REWIND_PENDING_ERROR,
+} from '../services/rewind-points.js';
+import { createProbeGate, PROBE_RUNNING_MAX } from '../services/rewind-probe.js';
+import { handoffStateOf, handoffVerdictOf, withdrawUuids, pendingHandoffs } from '../services/handoff-ledger.js';
+import {
+  claudeSpawn, cleanChildEnv, safeModelArg, closePersistentForSession, getActiveChatProcesses, rewindProbeLaunch,
 } from './chat.js';
 import {
-  safeId, sessionFile, projectsRoot, hasRealConversationLine, writeJsonlAtomic,
-  broadcastSessionFileChange, trimJsonlBeforeTool, compactSegmentJsonl,
+  safeId, sessionFile, projectsRoot, writeJsonlAtomic,
+  broadcastSessionFileChange, compactSegmentJsonl,
   renderSegmentTranscript, repairSessionFileGuarded,
 } from './sessions.js';
 
@@ -40,8 +47,8 @@ const execFileP = promisify(execFile);
 // ── 错误信封与身份 ─────────────────────────────────────────────────────────
 // 合同「公共规则、身份与错误」:本节新增/修改的 JSON 失败一律 {ok:false,code,error}。
 // 兼容保留旧字段时也必须在同一 body 里带这三个(旧前端读 error,新前端读 code)。
-function fail(res, status, code, error) {
-  return res.status(status).json({ ok: false, code, error });
+function fail(res, status, code, error, detail) {
+  return res.status(status).json({ ok: false, code, error, ...(detail !== undefined ? { detail } : {}) });
 }
 
 const SESSION_INVALID_INPUT = 'SESSION_INVALID_INPUT';
@@ -96,6 +103,7 @@ export function isSessionRunning(sessionId) {
 // 各自独立计额,互不挤占 —— 容量是内存保护,不是"用户只能攒 64 条预览"的产品限制。
 const PREVIEW_TTL_MS = 5 * 60 * 1000;
 const PREVIEW_CAP = 64;
+const previewQuotaFailure = () => ({ ok: false, status: 503, code: SESSION_PREVIEW_BUSY, error: `待提交预览已达上限(${PREVIEW_CAP}),请先提交或等待预览过期` });
 const previews = new Map(); // token -> entry
 
 function bucketOf(entry) {
@@ -143,131 +151,178 @@ export function closeWriteAbsorbable({ prevRaw, freshRaw, idleSlotsClosed } = {}
   return freshRaw.length >= prevRaw.length && freshRaw.startsWith(prevRaw);
 }
 
-// ── trim 的定位规则(r216,接口 3.0 / 3.5)──────────────────────────────────────
-// 一行 → 记录对象。空行、解析不了、解析出来不是对象(如一行 `null`)都返回 null。
-function recordOfLine(line) {
-  if (!line.trim()) return null;
-  try {
-    const obj = JSON.parse(line);
-    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : null;
-  } catch { return null; }
+// ── trim、trim-before-tool:命令行原生回退(r217,接口 3.0.3–3.0.6、3.1)──────────────────────────
+// 回退不再改写会话记录:按当前分支(开发包 getSessionMessages)求回退点,交给命令行校验(校验进程),通过后记一个
+// 「待生效回退点」;下一次发送带 resumeSessionAt 续接,新分支由命令行写下。这两个操作的预览与提交走
+// createRewindPreview / runRewindSubmitLocked,不经 applyHistoryOp、不写备份、不写会话文件(源码守卫见 check-r217-history)。
+const SEEN_UUIDS_MAX = 500;
+const SEEN_UUIDS_FORMAT_ERROR = 'seenUuids 必须是 1 到 500 个编号的数组,每个是 1 到 128 位字母、数字、_ 或 -';
+const PROBE_FORMAT_ERROR = 'probe 必须是布尔值';
+// 中止后命令行约 0.2 秒内还可能追加无编号记录(RESEARCH 9.3);经过中止的进程,收尾满 10 秒才认「这条没写下」。
+const ABORTED_SLOT_SETTLE_MS = 10_000;
+const NUMBERED_TYPES = new Set(['user', 'assistant', 'system', 'attachment', 'progress']);
+const runningFailure = () => ({ ok: false, status: 409, code: SESSION_RUNNING, error: '该会话有回合正在运行,请先停止再做历史操作' });
+const changedLiveFailure = () => ({ ok: false, status: 409, code: SESSION_CHANGED, error: '会话刚有新活动,请重新预览再提交' });
+// 接口 3.1.4 末行(没有可分类的拒绝信息);classifyRewindFailure 对空输入给的就是这一条。
+const unconfirmedFailure = () => ({ ok: false, ...classifyRewindFailure({}) });
+
+// 接口 3.1.1 新增的两项(排在 prevPromptUuid 两项之后)。seenUuids 进 params(提交按 JSON 文本与预览逐项比对);
+// probe 不进 params(只管预览起不起校验进程,提交里忽略)。
+function parseRewindExtras(body, params) {
+  const { seenUuids, probe } = body;
+  if (isGiven(seenUuids) && !(Array.isArray(seenUuids) && seenUuids.length >= 1 && seenUuids.length <= SEEN_UUIDS_MAX && seenUuids.every(isRefId))) {
+    return { ok: false, error: SEEN_UUIDS_FORMAT_ERROR };
+  }
+  if (isGiven(probe) && typeof probe !== 'boolean') return { ok: false, error: PROBE_FORMAT_ERROR };
+  return { ok: true, params: isGiven(seenUuids) ? { ...params, seenUuids: [...seenUuids] } : params, probe: probe === true };
 }
 
-// 无编号记录 = 根本没有 uuid 字段(排队记录、last-prompt、cost-state、标题类等)。uuid 字段在、却不是非空字符串的
-// 记录不算无编号:附带前缀遇到它就停(宁可少截)。
-function lacksRecordUuid(obj) {
-  return !Object.prototype.hasOwnProperty.call(obj, 'uuid');
-}
+const anchorOf = (params) => (params.uuid ? { uuid: params.uuid }
+  : params.toolUseId ? { toolUseId: params.toolUseId } : { fromTimestamp: params.fromTimestamp });
 
-// 消息自带记录:命令行处理一条消息、写它的提问行之前可能先写的带编号记录,只限这四类(实验 E5、E6)。
-function isMessageOwnRecord(obj) {
-  if (obj.type === 'user') return obj.isMeta === true || obj.isCompactSummary === true;
-  if (obj.type === 'attachment') return true;
-  return obj.type === 'system' && obj.subtype === 'compact_boundary';
-}
-
-// 提问行:非 isMeta 的 user 记录,内容是非空白字符串,或至少含一个不是 tool_result 的块。
-function isPromptRecord(obj) {
-  if (!obj || obj.type !== 'user' || obj.isMeta === true) return false;
-  const content = obj.message?.content;
-  if (typeof content === 'string') return content.trim() !== '';
-  return Array.isArray(content) && content.some((block) => block?.type !== 'tool_result');
-}
-
-function isEnqueueRecord(obj) {
-  return !!obj && obj.type === 'queue-operation' && obj.operation === 'enqueue';
+// 开发包读不到当前分支时用:锚点是否出现在会话记录里(在 → 不猜、回未确认;不在 → 照旧「本来就不在」或找不到)。
+function anchorInRecords(records, anchor) {
+  if (anchor.uuid) {
+    return records.some((r) => r && (r.uuid === anchor.uuid
+      || (r.type === 'attachment' && r.attachment?.type === 'queued_command' && r.attachment.source_uuid === anchor.uuid)));
+  }
+  if (anchor.toolUseId) {
+    return records.some((r) => r?.type === 'assistant' && Array.isArray(r.message?.content)
+      && r.message.content.some((b) => b?.type === 'tool_use' && b.id === anchor.toolUseId));
+  }
+  const from = Date.parse(anchor.fromTimestamp);
+  return records.some((r) => r?.type === 'user' && Date.parse(r.timestamp) >= from);
 }
 
 /**
- * 附带前缀:锚点在第 anchorIdx 行,返回截断起点 S(命令行为这条消息写在提问行前面的排队记录等一并截掉)。
- * 从锚点上一行往前看,空行跳过、解析不了的行即停:
- *   ① 还没遇到出队记录:无编号记录、消息自带记录都越过;遇到入队记录 → 从它截;遇到出队记录(或入队以外的其他
- *      queue-operation)→ 记下,转 ②;遇到其他带编号记录即停。
- *   ② 出队记录之后只越过无编号记录;遇到入队记录 → 从它截;遇到任何带编号记录即停。
- * 有入队取入队,否则有出队取出队,都没有取锚点本身(途中越过的记录一条也不截)。
- * 出队记录是命令行开始处理这条消息时才写的,它与提问行之间不会有上一轮的记录;所以消息自带记录只在 ① 里越过,
- * 回合进行中送达的消息(入队记录写在上一轮中间)只截到出队记录,上一轮的内容不会被带走。
+ * 读会话文件并按接口 3.0.3、3.0.4 求回退计划(预览与提交第 2、3 步共用)。
+ * → { ok:false, status, code, error } 或 { ok:true, plan, buf(原字节,文件不存在时 null), raw, records, sdkMessages, requiresNewSession }。
  */
-function trimPrefixStart(lines, anchorIdx) {
-  let dequeueIdx = -1;
-  for (let i = anchorIdx - 1; i >= 0; i -= 1) {
-    if (!lines[i].trim()) continue;
-    const obj = recordOfLine(lines[i]);
-    if (!obj) break;
-    if (obj.type === 'queue-operation') {
-      if (obj.operation === 'enqueue') return i;
-      if (dequeueIdx === -1) { dequeueIdx = i; continue; }
+async function planRewind({ sid, projectHash, params }) {
+  const anchor = anchorOf(params);
+  let buf = null;
+  try { buf = await readFile(sessionFile(projectHash, sid)); } catch { buf = null; }
+  if (!buf) {
+    // 会话文件读不到:请求编号在交付账本里属于本会话、或已登记撤回 → 按「本来就不在」继续(接口 3.1.2)
+    const st = anchor.uuid ? handoffStateOf(anchor.uuid) : null;
+    if (!st || !((st.known && st.sessionId === sid) || isMessageWithdrawn(anchor.uuid))) {
+      return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话不存在' };
     }
-    if (lacksRecordUuid(obj)) continue;
-    if (dequeueIdx === -1 && isMessageOwnRecord(obj)) continue;
-    break;
   }
-  return dequeueIdx !== -1 ? dequeueIdx : anchorIdx;
+  const raw = buf ? buf.toString('utf-8') : '';
+  const records = buf ? parseJsonl(raw) : [];
+  let sdkMessages = buf ? await readCurrentBranch(sid, records, sessionFile(projectHash, sid)) : null;
+  if (sdkMessages && sdkReadFailureOf(records, sdkMessages)) sdkMessages = null;
+  if (!sdkMessages && buf && anchorInRecords(records, anchor)) return unconfirmedFailure();
+  let plan = planNativeRewind({ records, sdkMessages, params: anchor });
+  // 页面可见性(接口 3.0.4 末条):M 取与读历史同一读取(含当前分支筛选、不分页);只在给了 seenUuids、且不是 absent 时读
+  if (plan.ok && params.seenUuids && plan.kind !== 'absent') {
+    const view = await readHistoryView(sid, projectHash);
+    const displayed = Array.isArray(view?.messages) ? view.messages : [];
+    plan = planNativeRewind({ records, sdkMessages, params: anchor, displayed, seenUuids: params.seenUuids });
+  }
+  if (!plan.ok) return { ok: false, status: plan.status, code: plan.code, error: plan.error };
+  const requiresNewSession = plan.kind === 'first' || (plan.kind === 'absent' && !branchHasPrompt(records, sdkMessages));
+  return { ok: true, plan, buf, raw, records, sdkMessages, requiresNewSession };
 }
 
-// 从第 cutIdx 行(含)截到末尾。截掉段里的标题类记录按组取最新一条原样接回末尾(理由见 session-title-carry.js);
-// 没有时补回空数组,结果与只截断逐字节相同。
-function trimCutResult(raw, lines, cutIdx, anchor) {
-  const kept = lines.slice(0, cutIdx).concat(sessionTitleLinesAfter(lines, cutIdx));
-  const newContent = normalized(kept.join('\n'));
-  const requiresNewSession = !hasRealConversationLine(kept);
+// 校验进程限流(r217 安全审计;规则见 rewind-probe.js 的 createProbeGate):预览与提交共用一个闸门,全局同时在跑的校验进程
+// 最多 PROBE_RUNNING_MAX 个(只在 rewind-probe.js 定义);合并键 = 会话、回退点、要丢弃的提问、会话文件内容的版本。没有名额时预览立即回 503;提交排队等名额,最多等
+// PROBE_SLOT_WAIT_MS(单次校验最长约 26 秒),到点仍没有同样回 503。
+const PROBE_SLOT_WAIT_MS = 30_000;
+const probeGate = createProbeGate({ max: PROBE_RUNNING_MAX });
+const probeBusyFailure = () => ({ ok: false, status: 503, code: SESSION_PREVIEW_BUSY, error: '同时在核对的回退太多,请稍后再试' });
+
+// 起校验进程(接口 3.0.5),经上面的闸门:接受返回 null;拒绝返回按 3.1.4 分类的失败(命令行拒绝那一类带 detail);没有名额回 503。
+// version = 会话文件内容的版本(合并键的一部分);signal = 预览请求的连接断开(合并后还有别的请求在等时不中止进程);
+// waitMs = 没有名额时排队等多久(提交用,预览不等)。
+async function probeRewind(sid, state, plan, { version, signal = null, waitMs = 0 } = {}) {
+  const { records } = state;
+  const { env, claudePath } = rewindProbeLaunch();
+  const key = JSON.stringify([sid, plan.forkAtUuid, plan.dropsTurnUuid ?? null, version]);
+  let out;
+  try {
+    out = await probeGate.probe(key, {
+      sessionId: sid, cwd: sdkDirOf(records), env, claudePath, forkAtUuid: plan.forkAtUuid, dropsTurnUuid: plan.dropsTurnUuid,
+    }, { signal, waitMs });
+  } catch {
+    return unconfirmedFailure();
+  }
+  if (out.busy) return probeBusyFailure();
+  if (out.detached) return unconfirmedFailure(); // 预览请求已断开,这个结论没人看得到
+  if (out.accepted) return null;
+  const verdict = classifyRewindFailure({
+    resultErrors: out.resultErrors, errorText: out.errorText, stderrTail: out.stderrTail,
+    forkAtBeforeLastSegment: isBeforeLastSegment(records, plan.forkAtUuid),
+  });
+  if (verdict.code === 'SESSION_REWIND_MISMATCH') {
+    console.warn(`[history-op] rewind-mismatch sid=${String(sid).slice(0, 8).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+  }
+  return { ok: false, ...verdict };
+}
+
+function rewindReport(op, params, plan, probed) {
+  const anchor = op === 'trim-before-tool' ? { kind: 'toolUse', toolUseId: params.toolUseId }
+    : params.uuid ? { kind: 'uuid', uuid: params.uuid } : { kind: 'timestamp', fromTimestamp: params.fromTimestamp };
   return {
-    ok: true,
-    changed: newContent !== normalized(raw),
-    newContent,
-    requiresNewSession,
-    compatibility: 'compatible',
-    affectedRange: { kind: 'lines', fromLine: cutIdx, toLine: lines.length },
-    // 这几项描述截断位置(按 cutIdx 与原文行数推算);截掉段里的标题类记录会被原样补回末尾,
-    // 不从这里扣,也不按补回后的 kept 长度算。
-    report: {
-      op: 'trim',
-      anchor,
-      removedFromLine: cutIdx,
-      removedRecords: lines.length - cutIdx,
-      keptRecords: cutIdx,
-    },
+    op, anchor, mode: 'native', target: plan.kind, ...(plan.kind === 'absent' ? { absent: true } : {}),
+    targetUuid: plan.targetUuid, forkAtUuid: plan.forkAtUuid, dropsTurnUuid: plan.dropsTurnUuid,
+    validated: plan.validated, droppedEntries: plan.droppedEntries, probed,
   };
 }
 
-// uuid 锚点:编号重复 → 409 不截;恰好一条 → 按附带前缀截;找不到 → 有证明时判「本来就不在」(不改内容),否则 404。
-function trimByUuid(raw, params) {
-  const lines = String(raw).split('\n');
-  const records = lines.map(recordOfLine);
-  const anchor = { kind: 'uuid', uuid: params.uuid };
-  let anchorIdx = -1;
-  for (let i = 0; i < records.length; i += 1) {
-    if (records[i]?.uuid !== params.uuid) continue;
-    if (anchorIdx !== -1) return { ok: false, status: 409, code: ANCHOR_AMBIGUOUS_CODE, error: ANCHOR_AMBIGUOUS_ERROR };
-    anchorIdx = i;
+// 「本来就不在」的提交(接口 3.1.3 第 4 步):按交付账本判,不查回合在跑、不关进程、不起校验进程。
+// 账本没有这条(a)→ withdrawUuids 在它的同步段里登记撤回;撤回成功(b)→ 登记;已开始(c)→ 409;
+// 无终态且进程还活着(d)→ 原生撤回并等终态;无终态且进程已收尾(e)→ 没经过中止、或中止已满 10 秒才登记。
+// 从读账本到登记之间没有 await:发送接口的推入点也在同步段里先查登记,两边在同一个事件循环里互斥。
+async function settleAbsent(sid, uuid) {
+  const st = handoffStateOf(uuid);
+  if (st.known && st.sessionId === sid && !handoffVerdictOf(uuid) && !st.slotAlive) {
+    const quiet = st.endedAt !== null && (!st.endedByAbort || Date.now() - st.endedAt >= ABORTED_SLOT_SETTLE_MS);
+    if (!quiet) return unconfirmedFailure();
+    markMessageWithdrawn(uuid);
+    return { ok: true };
   }
-  if (anchorIdx !== -1) return trimCutResult(raw, lines, trimPrefixStart(lines, anchorIdx), anchor);
-  // 「本来就不在」的证明:发送前最近一条提问(prevPromptUuid)在记录里,且它之后既没有提问行、也没有入队记录 ——
-  // 命令行对读到的每条输入都先写入队记录,所以这条消息确实没被写下。取错「前一条」只会让它之后多出别的记录 → 判不出 → 404。
-  const prevIdx = params.prevPromptUuid ? records.findIndex((obj) => obj?.uuid === params.prevPromptUuid) : -1;
-  if (prevIdx !== -1) {
-    let laterMessage = false;
-    for (let i = prevIdx + 1; i < records.length && !laterMessage; i += 1) {
-      laterMessage = isPromptRecord(records[i]) || isEnqueueRecord(records[i]);
-    }
-    if (!laterMessage) {
-      return {
-        ok: true,
-        changed: false,
-        newContent: normalized(raw),
-        requiresNewSession: !hasRealConversationLine(lines),
-        compatibility: 'compatible',
-        affectedRange: { kind: 'lines', fromLine: lines.length, toLine: lines.length },
-        report: {
-          op: 'trim', anchor, absent: true, removedFromLine: null, removedRecords: 0, keptRecords: lines.length,
-        },
-      };
-    }
-  }
-  return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话里找不到该锚点' };
+  const out = await withdrawUuids(sid, [uuid]);
+  if (out.beforeHandoff.length || out.cancelled.length) return { ok: true };
+  if (out.started.length) return { ok: false, status: 409, code: SESSION_CHANGED, error: '这条消息命令行已经开始处理,请重新预览再提交' };
+  return unconfirmedFailure();
+}
+
+// 提交时发现本会话已有的回退点无效 → 删(接口 3.0.6:删除只在串行的提交、发送、删会话三处)。开发包读不到时判不出记录级,不删。
+async function dropStaleRewindPoint(sid, state) {
+  const file = rewindPointPath(sid);
+  if (!file || !existsSync(file)) return;
+  const stored = readRewindPoint(sid);
+  const stale = !stored || !isRewindPointWellFormed(stored, sid)
+    || (state.sdkMessages && !isRewindPointLive(stored, state.records, state.sdkMessages));
+  if (stale) await deleteRewindPoint(sid).catch(() => {});
+}
+
+// 新增的一行可能是带编号记录吗:解析不了的也算(宁可不回退)。
+function lineMayBeNumbered(line) {
+  if (!line.trim()) return false;
+  let obj;
+  try { obj = JSON.parse(line); } catch { return true; }
+  return !!obj && typeof obj === 'object' && typeof obj.uuid === 'string' && obj.uuid !== '' && NUMBERED_TYPES.has(obj.type);
+}
+
+// 第 6e 步复核:第 3 步之后文件没变短、原有字节不变、新增的行全是无编号记录,且当前分支的末端没变 → 返回此刻的内容;否则 null。
+async function recheckAfterClose(sid, projectHash, state) {
+  let fresh;
+  try { fresh = await readFile(sessionFile(projectHash, sid)); } catch { return null; }
+  const before = state.buf;
+  if (fresh.length < before.length || !fresh.subarray(0, before.length).equals(before)) return null;
+  if (fresh.subarray(before.length).toString('utf-8').split('\n').some(lineMayBeNumbered)) return null;
+  const raw = fresh.toString('utf-8');
+  const records = parseJsonl(raw);
+  const sdkMessages = await readCurrentBranch(sid, records, sessionFile(projectHash, sid));
+  if (!sdkMessages || sdkReadFailureOf(records, sdkMessages) || leafUuidOf(sdkMessages) !== state.plan.leafUuid) return null;
+  return raw;
 }
 
 const OPS = {  trim: {
+    native: true, // r217:走命令行原生回退(createRewindPreview / runRewindSubmitLocked),没有改写计算
     anchorKind: (p) => (p.uuid ? 'uuid' : 'fromTimestamp'),
     parse(body) {
       const { uuid, fromTimestamp, prevPromptUuid } = body;
@@ -279,37 +334,17 @@ const OPS = {  trim: {
       if (hasTs && Number.isNaN(Date.parse(fromTimestamp))) {
         return { ok: false, error: 'fromTimestamp 必须是合法 ISO 时间' };
       }
-      // r216:prevPromptUuid 只为证明「本来就不在」,只能配 uuid 锚点;给了(含空字符串)就校验格式。键序固定,
-      // 提交时按 JSON 文本与预览比对参数。
+      // prevPromptUuid:格式照旧校验(只能配 uuid 锚点),值不使用、不进 params —— 缓存着旧页面的客户端仍会发它(接口 3.1.1)。
       const hasPrev = isGiven(prevPromptUuid);
       if (hasPrev && !isRefId(prevPromptUuid)) return { ok: false, error: PREV_PROMPT_UUID_FORMAT_ERROR };
       if (hasPrev && !hasUuid) return { ok: false, error: PREV_PROMPT_UUID_WITH_TIMESTAMP_ERROR };
-      if (!hasUuid) return { ok: true, params: { fromTimestamp: new Date(fromTimestamp).toISOString() } };
-      return { ok: true, params: hasPrev ? { uuid: uuid.trim(), prevPromptUuid } : { uuid: uuid.trim() } };
-    },
-    apply(raw, params) {
-      if (params.uuid) return trimByUuid(raw, params);
-      // fromTimestamp 锚点(旧检查点与手动检查点):第一条带 timestamp 且不早于锚点时间的记录(任何类型)起截,与 r216 之前相同。
-      const lines = String(raw).split('\n');
-      const cutoffMs = Date.parse(params.fromTimestamp);
-      let cutIdx = -1;
-      for (let i = 0; i < lines.length; i += 1) {
-        if (!lines[i].trim()) continue;
-        let obj;
-        try { obj = JSON.parse(lines[i]); } catch { continue; }
-        if (obj.timestamp) {
-          const t = Date.parse(obj.timestamp);
-          if (!Number.isNaN(t) && t >= cutoffMs) { cutIdx = i; break; }
-        }
-      }
-      if (cutIdx === -1) {
-        return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话里找不到该锚点' };
-      }
-      return trimCutResult(raw, lines, cutIdx, { kind: 'fromTimestamp', fromTimestamp: params.fromTimestamp });
+      // 键序固定(锚点在前、seenUuids 在后),提交时按 JSON 文本与预览比对参数。
+      return parseRewindExtras(body, hasUuid ? { uuid: uuid.trim() } : { fromTimestamp: new Date(fromTimestamp).toISOString() });
     },
   },
 
   'strip-thinking': {
+    rewritesWholeRecord: true, // r217 接口 3.6:有待生效回退点时 409 SESSION_REWIND_PENDING
     anchorKind: () => 'none',
     parse() { return { ok: true, params: {} }; },
     apply(raw) {
@@ -354,38 +389,17 @@ const OPS = {  trim: {
   },
 
   'trim-before-tool': {
+    native: true,
     anchorKind: () => 'toolUseId',
     parse(body) {
       const toolUseId = typeof body.toolUseId === 'string' ? body.toolUseId.trim() : '';
       if (!toolUseId) return { ok: false, error: 'toolUseId 必填' };
-      return { ok: true, params: { toolUseId } };
-    },
-    apply(raw, params) {
-      const r = trimJsonlBeforeTool(raw, params.toolUseId);
-      if (!r.found) {
-        return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话里找不到该 tool_use 锚点' };
-      }
-      const newContent = normalized(r.keptLines.join('\n'));
-      const requiresNewSession = !hasRealConversationLine(r.keptLines);
-      return {
-        ok: true,
-        changed: newContent !== normalized(raw),
-        newContent,
-        requiresNewSession,
-        compatibility: 'compatible',
-        affectedRange: { kind: 'lines', fromLine: r.removedFromLine, toLine: r.totalLines },
-        report: {
-          op: 'trim-before-tool',
-          toolUseId: params.toolUseId,
-          removedFromLine: r.removedFromLine,
-          keptAssistantBlocks: r.keptAssistantBlocks,
-          totalLines: r.totalLines,
-        },
-      };
+      return parseRewindExtras(body, { toolUseId });
     },
   },
 
   'compact-segment': {
+    rewritesWholeRecord: true, // r217 接口 3.6:有待生效回退点时 409 SESSION_REWIND_PENDING
     anchorKind: () => 'compact',
     parse(body) {
       const uuid = typeof body.uuid === 'string' ? body.uuid.trim() : '';
@@ -432,6 +446,7 @@ const OPS = {  trim: {
   },
 
   'repair-official-compat': {
+    rewritesWholeRecord: true, // r217 接口 3.6:有待生效回退点时 409 SESSION_REWIND_PENDING
     anchorKind: () => 'none',
     parse() { return { ok: true, params: {} }; },
     apply(raw) {
@@ -464,6 +479,7 @@ export function parseHistoryParams(op, body = {}) {
 export function applyHistoryOp(op, raw, params, extra = {}) {
   const def = OPS[op];
   if (!def) return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', error: '未知的历史操作' };
+  if (def.native) return { ok: false, status: 400, code: SESSION_INVALID_INPUT, error: '这个操作走命令行原生回退,不改写会话记录' };
   return def.apply(raw, params, extra);
 }
 
@@ -614,8 +630,128 @@ function generateSegmentSummary(segment, model) {
 }
 
 // ── 预览 ───────────────────────────────────────────────────────────────────
-async function createPreview({ op, sid, projectHash, principal, params }) {
+// r217 接口 3.1.2:trim、trim-before-tool 的预览。顺序:读会话文件 → 求计划(其错误先返回)→ 待提交预览配额 → probe:true 且种类为
+// turn / fold / before-tool 时起校验进程。配额在起校验之前查(安全审计:原来校验之后才查,配额满了照样起进程);校验期间同一桶里
+// 可能又进了别的预览,写入前再查一次,保住每桶上限。不查回合在跑、不撤回、不关进程(应答带 sessionRunning)。
+// signal = 预览请求的连接断开(由路由给),只传给校验。
+async function createRewindPreview({ op, sid, projectHash, principal, params, probe, signal = null }) {
+  const state = await planRewind({ sid, projectHash, params });
+  if (!state.ok) return state;
+  const { plan } = state;
+  gcPreviews(Date.now());
+  if (previewBucketCount(bucketOf({ principal, projectHash, sid, op, anchorKind: anchorKindOf(op, params) })) >= PREVIEW_CAP) {
+    return previewQuotaFailure();
+  }
+  const baseVersion = versionOf(state.raw);
+  let probed = false;
+  if (probe && (plan.kind === 'turn' || plan.kind === 'fold' || plan.kind === 'before-tool')) {
+    const rejected = await probeRewind(sid, state, plan, { version: baseVersion, signal });
+    if (rejected) return rejected;
+    probed = true;
+  }
+  gcPreviews(Date.now());
+  const now = Date.now();
+  const token = `pv-${randomUUID().replace(/-/g, '')}`;
+  const report = rewindReport(op, params, plan, probed);
+  const entry = {
+    token,
+    principal,
+    sid,
+    projectHash,
+    op,
+    anchorKind: anchorKindOf(op, params),
+    params,
+    extra: {},
+    baseVersion,
+    changed: plan.kind !== 'absent',
+    report,
+    compatibility: 'compatible',
+    affectedRange: { kind: 'branch', forkAtUuid: plan.forkAtUuid, droppedEntries: plan.droppedEntries },
+    requiresNewSession: state.requiresNewSession,
+    // 提交第 3 步按当前内容重算后与这四项比对
+    plan: { kind: plan.kind, targetUuid: plan.targetUuid, forkAtUuid: plan.forkAtUuid, dropsTurnUuid: plan.dropsTurnUuid },
+    createdAt: now,
+    expiresAt: now + PREVIEW_TTL_MS,
+    result: null,
+    inFlight: null,
+  };
+  if (previewBucketCount(bucketOf(entry), now) >= PREVIEW_CAP) return previewQuotaFailure();
+  previews.set(token, entry);
+  return {
+    ok: true,
+    preview: entry,
+    payload: {
+      ok: true,
+      baseVersion: entry.baseVersion,
+      previewToken: token,
+      expiresAt: entry.expiresAt,
+      changed: entry.changed,
+      report,
+      compatibility: 'compatible',
+      affectedRange: entry.affectedRange,
+      requiresNewSession: entry.requiresNewSession,
+      sessionRunning: isSessionRunning(sid),
+    },
+  };
+}
+
+// r217 接口 3.1.3:trim、trim-before-tool 的提交(在本会话的提交队列里串行)。任何一步失败都不回退、不写回退点;
+// 整个过程不写会话记录(记录只会被命令行追加),也不写备份。第 1 步(令牌、参数一致性)在 submitPreview 里。
+async function runRewindSubmitLocked(entry) {
+  const { sid, projectHash, params } = entry;
+  // 第 2、3 步:按当前内容重算计划,与预览的种类与三个编号比对
+  const state = await planRewind({ sid, projectHash, params });
+  if (!state.ok) return state;
+  const { plan } = state;
+  const prev = entry.plan;
+  if (plan.kind !== prev.kind || plan.targetUuid !== prev.targetUuid || plan.forkAtUuid !== prev.forkAtUuid || plan.dropsTurnUuid !== prev.dropsTurnUuid) {
+    return { ok: false, status: 409, code: SESSION_CHANGED, error: '会话在预览后发生了变化,请重新预览再提交' };
+  }
+  await dropStaleRewindPoint(sid, state);
+  const done = (changed, resultVersion, resultSessionId) => ({
+    ok: true,
+    result: { ok: true, changed, baseVersion: entry.baseVersion, resultVersion, backupRef: null, resultSessionId, report: entry.report, compatibility: 'compatible' },
+  });
+  // 第 4 步:本来就不在
+  if (plan.kind === 'absent') {
+    const settled = await settleAbsent(sid, params.uuid);
+    if (!settled.ok) return settled;
+    return done(false, state.buf ? versionOf(state.raw) : null, state.requiresNewSession ? null : sid);
+  }
+  // 第 5 步 / 6a:回合在跑一律先拒
+  if (isSessionRunning(sid)) return runningFailure();
+  // 第 5 步:回退到第一条之前 → 转成新草稿,会话记录原样保留,不起进程、不写回退点
+  if (plan.kind === 'first') return done(true, versionOf(state.raw), null);
+  // 6b:命令行校验(权威结论);拒绝时什么都还没动。没有名额时排队等,到点仍没有回 503(同样什么都没动)
+  const rejected = await probeRewind(sid, state, plan, { version: versionOf(state.raw), waitMs: PROBE_SLOT_WAIT_MS });
+  if (rejected) return rejected;
+  // 6a 复查:校验期间(含排队等名额,最多 30 秒)回合可能已经开始。关进程之前按 6a 同一判据再查一次,在跑就回同样的 409
+  // (页面重试器会重试),此时还什么都没动、不写回退点
+  if (isSessionRunning(sid)) return runningFailure();
+  // 6c:先撤回本会话剩余的排队消息(关输入会把排队消息执行掉,RESEARCH 9.3),不论结果都继续
+  const queued = pendingHandoffs({ sessionId: sid });
+  if (queued.length) await withdrawUuids(sid, queued);
+  // 6d:关闭本会话的全部命令行进程(5 秒没退出则补中止并强制收尾,继续往下,由 6e 复核兜底)
+  await closePersistentForSession(sid);
+  // 6e:复核后写回退点(覆盖本会话原有的)
+  const freshRaw = await recheckAfterClose(sid, projectHash, state);
+  if (freshRaw === null) return changedLiveFailure();
+  try {
+    await writeRewindPoint({
+      v: 1, sessionId: sid, projectHash, targetUuid: plan.targetUuid, kind: plan.kind,
+      forkAtUuid: plan.forkAtUuid, dropsTurnUuid: plan.dropsTurnUuid, leafUuid: plan.leafUuid, createdAt: Date.now(),
+    });
+  } catch {
+    return { ok: false, status: 500, code: 'SESSION_REWIND_SAVE_FAILED', error: '回退点没能保存,对话保持原样' };
+  }
+  // 记录没变、显示变了:照改写记录时的做法通知各窗口重拉这个会话的历史
+  broadcastSessionFileChange(sessionFile(projectHash, sid));
+  return done(true, versionOf(freshRaw), sid); // 6f
+}
+
+async function createPreview({ op, sid, projectHash, principal, params, probe, signal = null }) {
   const def = OPS[op];
+  if (def.native) return createRewindPreview({ op, sid, projectHash, principal, params, probe, signal });
   const file = sessionFile(projectHash, sid);
   let raw;
   try { raw = await readFile(file, 'utf-8'); }
@@ -703,6 +839,7 @@ async function runSubmit(entry) {
 async function runSubmitLocked(entry) {
   const { op, sid, projectHash, params } = entry;
   const def = OPS[op];
+  if (def.native) return runRewindSubmitLocked(entry);
   const file = sessionFile(projectHash, sid);
   // 双闸之一:先拍 stat 基准再读文件(读期间有写入 → 后面的复查会发现,原文件不动)。
   let before;
@@ -744,36 +881,6 @@ async function runSubmitLocked(entry) {
 
   const applied = applyHistoryOp(op, raw, params, entry.extra);
   if (!applied.ok) return applied;
-
-  // r216 接口 3.5.2:按当前内容重算后仍判「本来就不在」(只有 trim 的 uuid 锚点会给 absent:true)→ 不写备份、不改写
-  // 会话记录(空操作不占该会话的备份名额)。落定前再取一次文件状态,与重算所用内容的状态 before 比:变了 → 409。
-  // 从比完到登记撤回之间没有 await:「回合在跑」复查与登记在同一段同步代码里,发送接口的推入点也在同步段里查登记,
-  // 两边在同一个事件循环里互斥 —— 推入在先,这里看到回合在跑;登记在先,之后的推入被拒(409 CHAT_MESSAGE_WITHDRAWN)。
-  if (applied.report?.absent === true) {
-    let settled;
-    try { settled = await stat(file); }
-    catch { return { ok: false, status: 404, code: SESSION_NOT_FOUND, error: '会话不存在' }; }
-    if (settled.mtimeMs !== before.mtimeMs || settled.size !== before.size) {
-      return { ok: false, status: 409, code: SESSION_CHANGED, error: '会话刚有新活动,请重新预览再提交' };
-    }
-    if (isSessionRunning(sid)) {
-      return { ok: false, status: 409, code: SESSION_RUNNING, error: '该会话有回合正在运行,请先停止再做历史操作' };
-    }
-    markMessageWithdrawn(params.uuid);
-    return {
-      ok: true,
-      result: {
-        ok: true,
-        changed: false,
-        baseVersion: entry.baseVersion,
-        resultVersion: versionOf(raw),
-        backupRef: null,
-        resultSessionId: applied.requiresNewSession ? null : sid,
-        report: applied.report,
-        compatibility: entry.compatibility,
-      },
-    };
-  }
 
   // r209:写备份 → 改写 → 收尾 → 解除会话忙,全部经 runWithHistoryBackup(五个操作与两条自动去思考块路径都走这里)。
   // 改写前就拦下的失败必须显式标 sessionUntouched:true,收尾才会删掉本次那份;rewrite 里抛出的一律算
@@ -889,9 +996,9 @@ function logHistoryOpAfterResponse(req, opName, err) {
 }
 
 async function handleHistoryOp(req, res, opName, dryRunFlag) {
-  const failOp = (status, code, error) => {
+  const failOp = (status, code, error, detail) => {
     logHistoryOpFailure(req, opName, status, code);
-    return fail(res, status, code, error);
+    return fail(res, status, code, error, detail);
   };
   const def = resolveOp(opName);
   if (!def) return failOp(404, SESSION_NOT_FOUND, '未知的历史操作');
@@ -908,12 +1015,25 @@ async function handleHistoryOp(req, res, opName, dryRunFlag) {
   }
   const parsed = parseHistoryParams(opName, body);
   if (!parsed.ok) return failOp(400, SESSION_INVALID_INPUT, parsed.error);
+  // r217 接口 3.6:改写或复制整份记录的操作,在参数校验之后、读计划之前查待生效回退点(预览与提交都查)
+  if (def.rewritesWholeRecord && await liveRewindPointOf(sid, sessionFile(projectHash, sid))) {
+    return failOp(409, REWIND_PENDING_CODE, REWIND_PENDING_ERROR);
+  }
   const principal = principalOf(req);
 
   if (dryRun) {
     if (dryRunFlag === 'get') return failOp(400, SESSION_INVALID_INPUT, 'dryRun 预览必须用 POST 提交参数');
-    const out = await createPreview({ op: opName, sid, projectHash, principal, params: parsed.params });
-    if (!out.ok) return failOp(out.status, out.code, out.error);
+    // 预览请求的连接断开(应答还没写完就关了)时中止它起的校验;合并后还有别的请求在等同一个结果时由闸门保留进程
+    const disconnected = new AbortController();
+    const onClose = () => { if (!res.writableEnded) disconnected.abort(); };
+    res.once('close', onClose);
+    let out;
+    try {
+      out = await createPreview({ op: opName, sid, projectHash, principal, params: parsed.params, probe: parsed.probe === true, signal: disconnected.signal });
+    } finally {
+      res.off('close', onClose);
+    }
+    if (!out.ok) return failOp(out.status, out.code, out.error, out.detail);
     return res.json(out.payload);
   }
   if (typeof body.previewToken !== 'string' || !body.previewToken) {
@@ -926,7 +1046,7 @@ async function handleHistoryOp(req, res, opName, dryRunFlag) {
     op: opName, sid, projectHash, principal, params: parsed.params,
     previewToken: body.previewToken, baseVersion: body.baseVersion,
   });
-  if (!out.ok) return failOp(out.status, out.code, out.error);
+  if (!out.ok) return failOp(out.status, out.code, out.error, out.detail);
   return res.json(out.result);
 }
 

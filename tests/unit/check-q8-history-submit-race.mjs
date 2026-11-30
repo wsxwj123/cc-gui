@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Q8 审查项 11(历史变换提交无会话级互斥):
-//   同一会话上两个不同的预览(trim + strip-thinking)并发提交,双闸都放行,后写覆盖前写,且【双方都报成功】。
+//   同一会话上两个不同的预览并发提交,双闸都放行,后写覆盖前写,且【双方都报成功】(r217 起两个都是 strip-thinking:trim 不再改写记录)。
 //   a. 两次提交不得都 ok:true(修前应红)
 //   b. 落败的那次必须是 409 SESSION_CHANGED(修前应红)
 //   c. 每个报 ok 的提交,其 resultVersion 必须等于最终落盘内容的版本(报了成功就必须真落盘)(修前应红)
@@ -75,17 +75,20 @@ const post = async (op, body) => {
 };
 
 try {
-  const pa = await post('trim', { dryRun: true, uuid: U2 });
+  // r217:trim 改走命令行原生回退、不再改写会话文件,与改写类操作之间不存在「后写覆盖前写」;这里改用两个各自预览的
+  // strip-thinking(同一份内容、两个不同令牌)并发提交,验的仍是「同一会话的改写提交串行、落败方 409」。
+  const pa = await post('strip-thinking', { dryRun: true });
   const pb = await post('strip-thinking', { dryRun: true });
-  assert.equal(pa.status, 200, `trim 预览失败: ${JSON.stringify(pa.body)}`);
+  assert.equal(pa.status, 200, `第一个预览失败: ${JSON.stringify(pa.body)}`);
   assert.equal(pb.status, 200, `strip-thinking 预览失败: ${JSON.stringify(pb.body)}`);
   assert.equal(pa.body.baseVersion, pb.body.baseVersion, '两个预览基于同一份内容');
+  assert.notEqual(pa.body.previewToken, pb.body.previewToken, '两个不同的预览');
 
   const [ra, rb] = await Promise.all([
-    post('trim', { dryRun: false, uuid: U2, previewToken: pa.body.previewToken, baseVersion: pa.body.baseVersion }),
+    post('strip-thinking', { dryRun: false, previewToken: pa.body.previewToken, baseVersion: pa.body.baseVersion }),
     post('strip-thinking', { dryRun: false, previewToken: pb.body.previewToken, baseVersion: pb.body.baseVersion }),
   ]);
-  const results = [{ name: 'trim', ...ra }, { name: 'strip-thinking', ...rb }];
+  const results = [{ name: 'strip-thinking#1', ...ra }, { name: 'strip-thinking#2', ...rb }];
   const oks = results.filter((r) => r.status === 200 && r.body.ok === true);
   const finalVersion = history.versionOf(fs.readFileSync(file, 'utf8'));
   const brief = results.map((r) => `${r.name}:${r.status}/${r.body.code || 'ok'}${r.body.resultVersion ? `/${r.body.resultVersion}` : ''}`).join(' ; ');

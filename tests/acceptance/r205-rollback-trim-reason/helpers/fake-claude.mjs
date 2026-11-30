@@ -52,7 +52,17 @@ const append = (line) => {
 const logLine = (o) => { if (TITLE_GEN) return; try { fs.appendFileSync(MSG_LOG, `${JSON.stringify(o)}\n`); } catch { /* 忽略 */ } };
 const baseFields = () => ({ isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: sid, version: VERSION, gitBranch: '' });
 
+// r217 起(改法甲,跟上真实命令行 2.1.331 的原生回退与撤回):
+//   · 带 --resume-session-at=<编号> 启动(校验进程 / 回退点冷启动)时照常应答 initialize,一条消息都没收到就关输入时正常退出;
+//   · 续接后写的第一条记录 parentUuid = --resume-session-at 的值,没有这个参数时 = 文件里当前链的最后一条(启动时读一次);回复的 message.id 全局唯一;
+//   · control_request cancel_async_message → {cancelled:false}(本假命令行没有排队,每条消息立刻开始处理);带 cancel_queued 的 interrupt → {still_queued:[],cancelled:[]}。
 let lastUuid = null;
+try {
+  for (const l of fs.readFileSync(TRANSCRIPT, 'utf8').split('\n')) {
+    try { const o = JSON.parse(l); if (o && typeof o.uuid === 'string' && o.uuid && ['user', 'assistant', 'system', 'attachment', 'progress'].includes(o.type)) lastUuid = o.uuid; } catch { /* 跳过坏行 */ }
+  }
+} catch { /* 新会话 */ }
+if (argOf('--resume-session-at') !== undefined) lastUuid = argOf('--resume-session-at');
 function transcriptUser(text, userUuid) {
   append({ type: 'queue-operation', operation: 'enqueue', timestamp: stamp(), sessionId: sid, content: String(text || '') });
   append({ type: 'queue-operation', operation: 'dequeue', timestamp: stamp(), sessionId: sid });
@@ -75,7 +85,7 @@ function transcriptAssistant(id, content, model) {
 }
 const emitInit = () => out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: curModel, tools: [], mcp_servers: [], permissionMode: 'default', uuid: crypto.randomUUID() });
 const emitSuccessResult = (text) => out({ type: 'result', subtype: 'success', is_error: false, session_id: sid, uuid: crypto.randomUUID(), result: text, duration_ms: 100, num_turns: 1, total_cost_usd: 0, usage: USAGE });
-const newMsgId = () => `r205_ok_${crypto.randomBytes(3).toString('hex')}`;
+const newMsgId = () => `r205_ok_${crypto.randomUUID()}`;
 
 function runTitleRound() {
   emitInit();
@@ -116,7 +126,10 @@ rl.on('line', (line) => {
   if (msg.type === 'control_request') {
     const req = msg.request || {};
     if (req.subtype === 'set_model') curModel = req.model || settingsModel() || curModel;
-    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
+    let response = {};
+    if (req.subtype === 'cancel_async_message') response = { cancelled: false };
+    else if (req.subtype === 'interrupt' && req.cancel_queued === true) response = { still_queued: [], cancelled: [] };
+    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
     return;
   }
   if (msg.type !== 'user') return;

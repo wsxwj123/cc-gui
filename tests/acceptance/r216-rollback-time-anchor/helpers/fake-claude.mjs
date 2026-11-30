@@ -19,6 +19,12 @@
 //   $CTL/stdin-<目录名>.jsonl   每读到一条标准输入用户消息一行 { t, uuid, text, ignored }
 // 收到 control_request/interrupt:结束当前一轮(写半截回复与 [Request interrupted by user] 用户行),回成功应答。
 // 页面给新会话起标题时另起的一次命令行(工作目录含 cgui-title):立刻回短标题,不写会话记录,不碰场景与日志。
+// r217 起(改法甲,跟上真实命令行 2.1.331 的原生回退与撤回,取样来源同 r217-native-rollback 假命令行):
+//   · 带 --resume=<sid> --resume-session-at=<编号> [--resume-drops-turn=<编号>] 启动(校验进程 / 回退点冷启动)时照常应答 initialize;一条消息都没收到就关输入时正常退出(退出码 0);
+//   · 续接后写的第一条记录 parentUuid = --resume-session-at 的值,没有这个参数时 = 文件里当前链的最后一条;每条带编号的记录都带 parentUuid 串成链(跨进程接上);回复的 message.id 全局唯一;
+//   · control_request cancel_async_message:消息还在排队 → 应答 {cancelled:true}、从队列取出、不写提问行(写一条无编号的 dequeue);否则 {cancelled:false};
+//   · control_request interrupt 带 cancel_queued:true:取消全部排队消息,应答 {still_queued:[],cancelled:[…]};不带时照旧应答 {};
+//   · system/init 的 capabilities 声明 interrupt_cancel_queued_v1。其余行为不变(仍不发 command_lifecycle)。
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -35,6 +41,7 @@ const argOf = (n) => {
 if (argv.includes('--version') || argv.includes('-v')) { console.log('99.0.0 (Claude Code)'); process.exit(0); }
 if (argv.includes('--help') || argv.includes('-h')) { console.log('Usage: claude [options]'); process.exit(0); }
 
+const AT = argOf('--resume-session-at');
 const sid = argOf('--session-id') || argOf('--resume') || crypto.randomUUID();
 const cwd = process.cwd();
 const TITLE_GEN = /cgui-title/.test(cwd);
@@ -72,6 +79,7 @@ try {
     try { const o = JSON.parse(l); if (o && typeof o.uuid === 'string' && o.uuid) { seen.add(o.uuid); lastUuid = o.uuid; } } catch { /* 跳过坏行 */ }
   }
 } catch { /* 新会话 */ }
+if (AT !== undefined) lastUuid = AT; // 带回退点续接:新写的第一条记录接在回退点之后
 
 let interruptRequested = false;
 let firstInProcess = true;
@@ -133,8 +141,8 @@ async function runRound(item) {
   transcriptUser(item.text, sc.ignoreUuid ? null : item.uuid);
   if (sc.appendFile) { try { fs.appendFileSync(path.join(cwd, sc.appendFile), `R:${item.text}\n`); } catch { /* 忽略 */ } }
 
-  out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', uuid: crypto.randomUUID() });
-  const id = `r216_fake_${crypto.randomBytes(3).toString('hex')}`;
+  out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', capabilities: ['interrupt_cancel_queued_v1'], uuid: crypto.randomUUID() });
+  const id = `r216_fake_${crypto.randomUUID()}`;
   const textUuid = crypto.randomUUID();
   evt({ type: 'message_start', message: { id, type: 'message', role: 'assistant', model: MODEL, content: [], stop_reason: null, stop_sequence: null, usage: USAGE } });
   evt({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
@@ -184,8 +192,16 @@ rl.on('line', (line) => {
   let msg; try { msg = JSON.parse(line); } catch { return; }
   if (msg.type === 'control_response') return;
   if (msg.type === 'control_request') {
-    if (msg.request && msg.request.subtype === 'interrupt') interruptRequested = true;
-    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
+    const req = msg.request || {};
+    const reply = (response) => out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+    const dropQueued = (q, op) => { const i = queue.indexOf(q); if (i < 0) return false; queue.splice(i, 1); append({ type: 'queue-operation', operation: op, timestamp: stamp(), sessionId: sid }); return true; };
+    if (req.subtype === 'cancel_async_message') { const q = queue.find((x) => x.uuid && x.uuid === req.message_uuid); reply({ cancelled: Boolean(q && dropQueued(q, 'dequeue')) }); return; }
+    if (req.subtype === 'interrupt') {
+      if (req.cancel_queued === true) { const cancelled = []; for (const q of queue.slice()) { if (dropQueued(q, 'remove')) cancelled.push(q.uuid); } reply({ still_queued: [], cancelled }); } else reply({});
+      interruptRequested = true;
+      return;
+    }
+    reply({});
     return;
   }
   if (msg.type !== 'user') return;

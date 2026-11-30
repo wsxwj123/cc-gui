@@ -10,7 +10,9 @@ import { openApp, openSession, openWorkspaceGroup, rollbackOnly, sessionRows, co
 const H = 3_600_000;
 const mk = (dir, name, mtimeMs) => putFile(dir, name, { size: 200, mtimeMs });
 
-test('H1 回退成功(200)后:同会话三种形态合计只剩3份、刚写的那份在且能按引用取到、邻居不受影响', async ({ page }) => {
+test('H1 回退成功(200)后:不写新备份(backupRef 为 null)、不清理任何旧备份、邻居不受影响,会话记录没被截短', async ({ page }) => {
+  // r217 改法乙:回退改走命令行原生续接,不再改写会话记录,也不再写备份(接口 3.1.3 的 backupRef:null);
+  //   旧期望「写了 1 份 .histbak、同会话合计只剩 3 份、能按 backupRef 取到、右下角有「在访达中显示」」不再成立。
   wipeMainBackups();
   const c = STATIC.h1; const now = Date.now();
   const old = { b1: hb(c.sid, now - H, tok('a')), b2: hbOld(c.sid, now - 2 * H), b3: bakTs(c.sid, now - 3 * H), b4: hb(c.sid, now - 4 * H, tok('b')), b5: hb(c.sid, now - 20 * DAY, tok('c')) };
@@ -22,39 +24,52 @@ test('H1 回退成功(200)后:同会话三种形态合计只剩3份、刚写的�
   for (const n of elseNames) mk(elseDir, n, now);
 
   await openSession(page, c);
+  const before = names(c.dir);
   const respP = page.waitForResponse((r) => new RegExp(`/api/sessions/${c.sid}/trim(\\?|$)`).test(r.url()) && r.request().method() === 'POST' && !/"dryRun"\s*:\s*true/.test(r.request().postData() || ''), { timeout: 30_000 });
   await rollbackOnly(page, c.targetText);
   const resp = await respP;
   expect(resp.status(), '回退应成功(200)').toBe(200);
   const body = await resp.json();
-  expect(typeof body.backupRef, '响应里应有字符串 backupRef').toBe('string');
+  expect(body.backupRef, '回退不写备份:响应里的 backupRef 应恰为 null').toBeNull();
 
   const group = backupNamesOf(c.dir, c.sid).filter((n) => n !== bakPlain(c.sid));
-  const fresh = group.filter((n) => new RegExp(`^${c.sid}\\.jsonl\\.histbak-\\d{13}-[0-9a-f]{24}$`).test(n) && !Object.values(old).includes(n));
-  expect(fresh.length, `应新写了 1 份 .histbak-<时刻>-<24位令牌>;目录里该会话的备份:${JSON.stringify(group)}`).toBe(1);
-  expect(group.length, `三种形态合计应恰好 3 份;实际:${JSON.stringify(group)}`).toBe(3);
-  expect([...group].sort(), '留下的应是:本次那份 + 最新的两份旧备份').toEqual([fresh[0], old.b1, old.b2].sort());
+  expect([...group].sort(), `该会话的备份一份不多一份不少(没有新写的 .histbak、旧的也不清理,含已满 14 天的那份);实际:${JSON.stringify(group)}`).toEqual(Object.values(old).sort());
+  expect(names(c.dir).sort(), '同目录的文件名列表(含别的会话的备份)与点回退之前完全相同').toEqual([...before].sort());
   expect(exists(path.join(c.dir, bakPlain(c.sid))), '古早 .jsonl.bak 不动').toBe(true);
   expect(names(c.dir).filter((n) => n.startsWith(other)).sort(), '同目录别的会话的备份一份不少').toEqual([...otherNames].sort());
   expect(names(elseDir).sort(), '别的目录里同编号的备份一份不少').toEqual([...elseNames].sort());
   expect(exists(c.file), '会话记录本身还在').toBe(true);
-
-  const got = await api('GET', `/api/sessions/${c.sid}/backups/${encodeURIComponent(body.backupRef)}`);
-  expect(got.status, `按 backupRef 应能取到刚写的备份(${got.text.slice(0, 200)})`).toBe(200);
-  await expect(page.getByText(/在访达中显示/).first(), '右下角提示「在访达中显示」应出现').toBeVisible({ timeout: 10_000 });
+  expect(fs.readFileSync(c.file, 'utf8'), '会话记录没有被截短:被回退的那一轮的回复原文还在文件里').toContain('R209 回复二。');
+  await expect(page.getByText(/在访达中显示/), '没有备份,右下角不应出现「在访达中显示」').toHaveCount(0);
 });
 
-test('H2 回退失败(消息已不在会话记录里):磁盘上该会话的备份一份不多一份不少', async ({ page }) => {
+test('H2 回退失败(页面没显示过的新提问):409 SESSION_VIEW_STALE,黄字带原因,磁盘上该会话的备份一份不多一份不少、会话记录不被改写', async ({ page }) => {
+  // r217 改:旧触发方式(把目标消息从会话文件里删掉)在新接口下是「本来就不在」(3.0.4 absent),回退会成功,不再失败;
+  //   换成「页面打开会话之后,记录末尾多了一条页面没显示过的提问」,预览应得 409 SESSION_VIEW_STALE(3.0.4 页面可见性)。
+  //   守的东西不变:失败的回退不写备份、不清理旧备份。
   wipeMainBackups();
   const c = STATIC.h2; const now = Date.now();
   for (let i = 1; i <= 5; i += 1) mk(c.dir, hb(c.sid, now - i * H, tok('a')), now);
   await openSession(page, c);
-  const kept = fs.readFileSync(c.file, 'utf8').split('\n').filter((l) => l.trim() && !l.includes(c.targetText));
-  fs.writeFileSync(c.file, `${kept.join('\n')}\n`);
+  // 页面已显示完整链(最后一条是 a-h2-4);此后往记录末尾追加一条页面没显示过的提问,接在当前链末端
+  const strangerText = 'R209H2 页面没显示过的新提问';
+  const stranger = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd: c.workspace, sessionId: c.sid, version: '2.1.322', gitBranch: '', parentUuid: 'a-h2-4', type: 'user', isMeta: false, message: { role: 'user', content: strangerText }, uuid: 'u-h2-stale-5', timestamp: '2026-11-19T09:05:00.000Z', permissionMode: 'default', promptSource: 'sdk' };
+  const base = fs.readFileSync(c.file, 'utf8');
+  const withStranger = `${base.endsWith('\n') ? base : `${base}\n`}${JSON.stringify(stranger)}\n`;
+  fs.writeFileSync(c.file, withStranger);
   const before = names(c.dir);
+  const previewP = page.waitForResponse((r) => new RegExp(`/api/sessions/${c.sid}/trim(\\?|$)`).test(r.url()) && r.request().method() === 'POST' && /"dryRun"\s*:\s*true/.test(r.request().postData() || ''), { timeout: 30_000 });
   await rollbackOnly(page, c.targetText);
+  const preview = await previewP;
+  expect(preview.status(), `预览应 409(页面没显示过的新提问在被丢弃的范围内);实际 ${preview.status()}`).toBe(409);
+  const pb = await preview.json();
+  expect(pb.code, '预览的错误码').toBe('SESSION_VIEW_STALE');
+  expect(pb.error, '预览的错误文案').toBe('会话里有页面还没显示的新内容,请重新打开这个会话后再回退');
   await expect(page.locator('body'), `点回退后应出现黄字「${TRIM_FAILED}」`).toContainText(TRIM_FAILED, { timeout: 30_000 });
+  await expect(page.locator('body'), '黄字完整前缀').toContainText('会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', { timeout: 5_000 });
+  await expect(page.locator('body'), '黄字后接 SESSION_VIEW_STALE 的原因句').toContainText('原因：会话里有页面还没显示的新内容，请重新打开这个会话后再回退。', { timeout: 5_000 });
   expect(names(c.dir), '失败的回退不写新备份、也不清理旧备份:目录列表应与点之前完全相同').toEqual(before);
+  expect(fs.readFileSync(c.file, 'utf8').startsWith(withStranger), '会话记录除命令行追加的行外不变:追加之后的原文逐字保留(只允许其后多出行)').toBe(true);
 });
 
 test('D1 删除会话(200 {deleted:true}):该会话三种形态备份全删,古早.bak、别的会话、别的目录的备份不受影响', async () => {

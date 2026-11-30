@@ -168,6 +168,15 @@ export const countTranscriptLines = (sid, role, text) =>
 export const transcriptMentions = (sid, text) =>
   readTranscript(sid).filter((l) => JSON.stringify(l).includes(text)).length;
 
+// ---- r217:回退不再改写会话记录,只在 ~/.claude-gui/rewind-points/<会话号>.json 留一个回退点(接口 3.0.6)----
+export const rewindPointPath = (sid) => path.join(homeDir(), '.claude-gui', 'rewind-points', `${sid}.json`);
+/** 回退点文件的内容;没有或解析不了 = null。 */
+export function readRewindPoint(sid) {
+  try { return JSON.parse(fs.readFileSync(rewindPointPath(sid), 'utf8')); } catch { return null; }
+}
+/** 会话文件里第一条正文含 text 的提问行(user)的整行;没有 = null。 */
+export const userRowOf = (sid, text) => readTranscript(sid).find((l) => l.type === 'user' && flatText(l).includes(text)) || null;
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const r = buildFixtures();
   console.log(`[r146b] 夹具就绪:HOME=${r.home} 项目=${r.cwd}`);
