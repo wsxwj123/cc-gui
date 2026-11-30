@@ -4,7 +4,7 @@ import { promisify } from 'util';
 import { join, resolve as resolvePath, sep, basename, dirname } from 'path';
 import { stat, mkdir, readFile, writeFile, rm, access, readdir } from 'fs/promises';
 import { homedir } from 'os';
-import { resolveWorkspacePath } from '../utils/safe-path.js';
+import { resolveWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
 import { CHECKPOINTS_ROOT } from '../utils/checkpoint-paths.js';
 import { findSessionFile, readSessionTitles } from '../services/session-reader.js';
 import { isLocalReq } from '../services/auth.js';
@@ -996,10 +996,10 @@ router.post('/checkpoints/:sessionId/restore', async (req, res) => {
     // 清掉会丢用户数据。已跟踪文件的删除由上面的 removeWorktreePath 循环处理。
     // 通知他端会话可能已变(打包版无 watcher)。回滚 UI 是 restore+trim 连发,trim 的
     // 广播已覆盖 jsonl;这里给单独 restore 的路径兜底,他端 refetch 幂等无害。
-    // projectHash 推导与 chat.js:33 同式(cwd 非字母数字全换 '-');即便 resolveWorkspacePath
-    // 规范化让 hash 与真实目录名有出入也无碍——客户端判据只看 `/projects/` 与 `/<sid>.jsonl` 后缀。
+    // r219:projectHash 按命令行的会话目录名换算(safe-path.js resolveProjectDirName,与回合结束广播同一份规则);取真实路径
+    // 超时时按原路径换算。即便与真实目录名有出入也无碍——客户端判据只看 `/projects/` 与 `/<sid>.jsonl` 后缀。失败照旧吞掉。
     try {
-      const projectHash = String(workTree).replace(/[^A-Za-z0-9]/g, '-');
+      const projectHash = (await resolveProjectDirName(workTree))?.name;
       broadcastSessionFileChange(join(homedir(), '.claude', 'projects', projectHash, `${req.params.sessionId}.jsonl`));
     } catch {}
     res.json({ ok: true, removedSinceCheckpoint: headFiles.filter((rel) => !targetSet.has(rel)).length });

@@ -17,7 +17,7 @@ import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce } from '../utils/clau
 import { winCmdSpawnSpec, spawnViaCmdExe } from '../utils/win-cmd.js';
 import { repairOfficialCompat } from '../utils/session-repair.js';
 import { contextTimeoutBudget, latestCountTokensOutcome } from '../utils/context-tokens.js';
-import { canonicalCwd } from '../utils/safe-path.js';
+import { canonicalCwd, resolveProjectDirName, sameProjectDirName } from '../utils/safe-path.js';
 import { GENUI_SECTION_TEXT } from '../utils/genui-section.js';
 import { projectWorkflowProgress } from '../utils/workflow-progress.js';
 import { broadcast, clients, broadcastSessionFileChange } from '../broadcast.js';
@@ -44,7 +44,8 @@ import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js
 // 只广播一次:completeNotified 在复用常驻进程开新回合、已收尾的槽被续跑复活(r151t)时清零;
 // 三条 stdout 路径(spawn 早期缓冲 / attached 实时 / detached 缓冲)都喂到这里。
 // 客户端(useWebSocket)收到后:非当前聚焦会话 → 顶部悬浮提醒。
-function maybeBroadcastTurnComplete(slot, line) {
+// (export 仅为可单测。)
+export function maybeBroadcastTurnComplete(slot, line) {
   if (slot.completeNotified) return;
   let obj;
   try { obj = JSON.parse(line); } catch { return; }
@@ -53,17 +54,46 @@ function maybeBroadcastTurnComplete(slot, line) {
   // SDK 引擎自管子进程,slot.proc 恒为 null —— 真正关 stdin 由消息泵的 input.close() 完成。
   // (旧裸 spawn 模型遗留的 slot.proc.stdin.end() 已删,它在 SDK 路径恒为 no-op。)
   const text = typeof obj.result === 'string' ? obj.result : '';
-  const cwd = String(slot.cwd || '');
   try {
     broadcast({
       type: 'turn-complete',
       sessionId: obj.session_id || slot.sessionId || null,
-      // cc 的 projectHash 编码:路径中所有非字母数字字符(/ . 空格等)→ '-'
-      projectHash: cwd ? cwd.replace(/[^A-Za-z0-9]/g, '-') : null,
+      // r219:命令行的会话目录名,只读建 slot 时存下的那份(见 turnCompleteProjectHash)
+      projectHash: turnCompleteProjectHash(slot),
       isError: !!obj.is_error,
       summary: text.replace(/[#*`>\s]+/g, ' ').trim().slice(0, 160),
     });
   } catch {}
+}
+
+// r219:slot 工作目录对应的会话目录名,按命令行的换算(safe-path.js 的 resolveProjectDirName:真实路径、macOS 上 NFC、超长截断、
+// projects 下已有只差大小写的目录时用磁盘拼写)。建 slot 时(登记之后、启动命令行之前)取一次,存在 slot.projectDirName 上,
+// slot.projectDirNameFor 记它对应的 cwd;取真实路径超时不缓存(slot 上保持 null),之后用到时(子代理用量、/context 归属)重算。
+// win32 照改前:按 canonicalCwd(cwd) 只做替换(Windows 上没实测过命令行的换算,本轮不改),不读也不写 slot 上的这份。
+// 不抛错:取值出错按超时处理、返回 null(建 slot 后这一步若抛错,槽已登记却起不了命令行)。
+// opts:platform 与透传给 resolveProjectDirName 的 realpathOf / timeoutMs / projectsDir,仅供单测注入。(export 仅为可单测。)
+export async function slotProjectDirName(slot, { platform = process.platform, ...resolveOpts } = {}) {
+  const cwd = slot.cwd;
+  if (platform === 'win32') return canonicalCwd(cwd || '', platform).replace(/[^A-Za-z0-9]/g, '-');
+  if (typeof slot.projectDirName === 'string' && slot.projectDirNameFor === cwd) return slot.projectDirName;
+  let resolved = null;
+  try { resolved = await resolveProjectDirName(cwd, { platform, ...resolveOpts }); } catch { resolved = null; }
+  // 超时(或出错)不动 slot 上已有的值:与另一次成功的取值交错时,不把它冲掉。
+  if (!resolved || resolved.timedOut) return null;
+  slot.projectDirName = resolved.name;
+  slot.projectDirNameFor = cwd;
+  return resolved.name;
+}
+
+// r219:回合结束广播(同步)的 projectHash:只读 slot 上存的目录名,没有(建 slot 时取真实路径超时、cwd 为空)就是 null,页面按
+// 「不知道是哪一栏」处理(同 cwd 为空时)。不退回只做替换:四类路径(符号链接、超长、分解字符、大小写不同)上那样算出的名字
+// 不是命令行存会话的目录,会刷新错一栏。win32 照改前按原 cwd 只做替换。platform 仅供单测注入。(export 仅为可单测。)
+export function turnCompleteProjectHash(slot, platform = process.platform) {
+  const cwd = String(slot.cwd || '');
+  if (!cwd) return null;
+  if (platform === 'win32') return cwd.replace(/[^A-Za-z0-9]/g, '-');
+  const name = slot.projectDirName;
+  return typeof name === 'string' && name && slot.projectDirNameFor === slot.cwd ? name : null;
 }
 
 // r151t:这条消息是否说明"主 agent 正在跑回合"(白名单)。消息泵三处共用:已收尾的槽复活、跨会话回合收尾后的标记写回、
@@ -1022,8 +1052,10 @@ async function liveSubagentUsage(slot, m) {
   try {
     if (!slot.sessionId || !slot.cwd) return null;
     if (!m.tool_use_id && !m.task_id) return null;
-    // projectHash 口径与 getSessionMessages 的入参一致(canonicalCwd 编码,r26-B4)。
-    const projectHash = canonicalCwd(slot.cwd).replace(/[^A-Za-z0-9]/g, '-');
+    // r219:目录名按命令行的换算(slot 上存的那份,建 slot 时超时则在这里重算);取不到(取真实路径超时)就不发这条伴随事件。
+    // win32 照改前(canonicalCwd 编码,r26-B4)。
+    const projectHash = await slotProjectDirName(slot);
+    if (!projectHash) return null;
     return await readSubagentUsageForToolUse(projectHash, slot.sessionId, {
       toolUseId: m.tool_use_id || null,
       taskId: m.task_id || null,
@@ -3093,6 +3125,10 @@ async function handleChatPost(req, res) {
     // reattach(僵尸 draft 修复,fable 审计第5项)。init 后 sessionId 就位,它只是冗余。
     draftId: (!sessionId && typeof req.body?.draftId === 'string' && req.body.draftId) ? req.body.draftId : null,
     cwd: workingDir,
+    // r219:cwd 对应的会话目录名(命令行的换算)与它对应的 cwd,由下面推入首条消息之后、启动命令行之前取一次;超时保持 null,
+    // 之后用到时重算(见 slotProjectDirName)。
+    projectDirName: null,
+    projectDirNameFor: null,
     model,
     // R13:运行身份与事件序号。runId 恒等于 pid(本服务的"运行实例"就是它);seq 在该 pid
     // 的整个生命期内单调递增(跨回合不重置,客户端游标因此不会倒退);eventLog 是最近
@@ -3191,6 +3227,11 @@ async function handleChatPost(req, res) {
     if (messageUuid) abortHandoff(messageUuid);
     throw err;
   }
+  // r219:会话目录名在这里取一次存到 slot 上(回合结束的广播是同步的,读不到异步结果)。放在槽登记(activeProcesses.set)与首条
+  // 消息推入之后、启动命令行之前:同一会话的并发请求在这期间已经看得到这个槽(在忙),不会另起进程(R3);查撤回登记到推入之间
+  // 仍没有 await(r217)。平时是一次微秒级的 realpath,盘卡住时最多等 500 ms;超时 slot 上保持 null、之后用到时重算。
+  // win32 不取(照改前:广播按原 cwd、其余按 canonicalCwd 只做替换),这里不让出事件循环。
+  if (process.platform !== 'win32') await slotProjectDirName(slot);
 
   const appendText = composeAppendSystemPrompt(appendSystemPrompt);
   const fullAppend = composeGenuiAppend(appendText, genui);
@@ -6044,7 +6085,8 @@ async function trustedContextMeta(sessionId) {
     const canonical = cwd ? canonicalCwd(cwd) : '';
     return {
       sessionId,
-      projectHash: canonical ? canonical.replace(/[^A-Za-z0-9]/g, '-') : '',
+      // r219:目录名按命令行的换算(slot 上存的那份,超时时重算);仍超时为 '',按对不上处理。win32 照改前(canonicalCwd 编码)。
+      projectHash: canonical ? ((await slotProjectDirName(slot)) ?? '') : '',
       cwd,
       canonicalCwd: canonical,
       model: slot.currentModel || slot.model || null,
@@ -6067,9 +6109,8 @@ export function contextHintsMatch(request, meta) {
   // canonicalCwd(slot.cwd) 派生(win32 会小写化),而客户端 request.projectHash 来自磁盘
   // 真实目录名(Windows 大小写保留)—— 不归一在 Windows 上必不等 → /context 恒 409。
   // 目录名本就是路径编码,大小写不敏感比较是安全的;cwd 那条已是双侧 canonicalCwd,不重复归一。
-  const reqHash = typeof request.projectHash === 'string' ? request.projectHash.toLowerCase() : '';
-  const metaHash = typeof meta.projectHash === 'string' ? meta.projectHash.toLowerCase() : '';
-  return (!request.projectHash || reqHash === metaHash)
+  // r219:目录名比较走 safe-path 的 sameProjectDirName(唯一入口):macOS、Windows 同上不分大小写,Linux 区分大小写。
+  return (!request.projectHash || sameProjectDirName(request.projectHash, meta.projectHash))
     && (!reqCwd || reqCwd === metaCwd);
 }
 

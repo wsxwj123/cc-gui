@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { sameProjectDirName } from '../utils/safe-path.js';
 
 export const DRAFT_SESSION_BINDINGS_MAX = 256;
 export const DRAFT_SESSION_BINDINGS_FILE = join(homedir(), '.claude-gui', 'draft-session-bindings.json');
@@ -78,9 +79,11 @@ export function createDraftSessionBindingsStore({
     // canonicalCwd(win32 会小写化)派生,读侧来自磁盘真实目录名(Windows 保留大小写)——
     // 不归一在 Windows 上必不等 = 恢复索引永远命中不了。目录名本就是路径编码,
     // 大小写不敏感比较是安全的。
-    const wanted = String(projectHash || '').toLowerCase();
+    // r219:比较改走 safe-path 的 sameProjectDirName(目录名比较的唯一入口):macOS、Windows 同上不分大小写;Linux 区分
+    // 大小写(区分大小写的盘上只差大小写的是两个目录)。
+    const wanted = String(projectHash || '');
     for (const [draftId, binding] of Object.entries(bindings)) {
-      if (wanted && String(binding?.projectHash || '').toLowerCase() === wanted && binding?.sessionId) {
+      if (wanted && sameProjectDirName(String(binding?.projectHash || ''), wanted) && binding?.sessionId) {
         bySession.set(binding.sessionId, draftId);
       }
     }
