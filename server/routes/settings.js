@@ -6,7 +6,7 @@ import { promisify } from 'util';
 import { join, isAbsolute, dirname } from 'path';
 import { homedir } from 'os';
 import { randomUUID } from 'crypto';
-import { resolveWorkspacePath, isPathInside } from '../utils/safe-path.js';
+import { resolveWorkspacePath, isPathInside, resolveProjectDirName } from '../utils/safe-path.js';
 import { parseAvatar, sanitizeAvatar, AVATAR_FILE_RE } from '../utils/avatar.js';
 import { createConnection } from 'node:net';
 import { startOpenAIProxy, setOpenAIUpstream, getProxyPort } from '../services/openai-proxy.js';
@@ -678,19 +678,6 @@ async function resolveOpenAIUpstreamById(id) {
   return null;
 }
 
-// CLI hash convention: the Claude CLI replaces EVERY character that is not
-// [A-Za-z0-9] with a single `-` (one-to-one, not collapsed). So `/`, space,
-// `.`, and any Unicode char (中文 etc.) each become one dash. Verified against
-// real ~/.claude/projects dir names, e.g. `/Users/alice/.claude/x` →
-// `-Users-alice--claude-x` and a path with 4 CJK chars → `...----`.
-//
-// The previous version only replaced `/` and whitespace, leaving CJK intact —
-// so a Chinese-named project got a dir like `-…-测试` while the CLI actually
-// wrote its session jsonl to `-…---`. The GUI then watched an empty dir and
-// showed "no reply". Matching the CLI exactly fixes that.
-function pathToHash(p) {
-  return p.replace(/[^A-Za-z0-9]/g, '-');
-}
 
 // GET /api/settings — read current settings
 // ── 项目级 hooks(<项目>/.claude/settings.json 的 hooks 字段)──────────────
@@ -930,8 +917,15 @@ router.put('/settings', async (req, res) => {
           return res.status(500).json({ error: '新建文件夹失败: ' + err.message });
         }
       }
-      addedPath = clean;
-      addedHash = pathToHash(clean);
+      // r219:会话目录名按命令行的规则(真实路径、macOS 上 NFC、超长截断加校验码,projects 下已有只差大小写的目录时用它的
+      // 拼写),登记 cwd 与 addedPath 存真实路径 —— 与命令行写进会话记录的 cwd 逐字相同。Windows 上照旧按输入只做替换。
+      // 取真实路径 5 秒还没返回(卡住的网络盘、外接硬盘唤醒)就 504,不建目录、不写文件。
+      const resolvedDir = await resolveProjectDirName(clean, { timeoutMs: 5000, projectsDir: PROJECTS_DIR });
+      if (resolvedDir.timedOut) {
+        return res.status(504).json({ error: '读取工作区路径超时,请稍后重试' });
+      }
+      addedPath = resolvedDir.canonical;
+      addedHash = resolvedDir.name;
       // A6:导入时探测 git 状态(三态见 classifyGitProbe),只作标记随响应返回,不阻断
       // 导入(链路里既有的 rev-parse 检测都在使用时:worktree/git/checkpoints)。
       gitProbe = await probeGitState(clean);
@@ -953,7 +947,7 @@ router.put('/settings', async (req, res) => {
       try {
         await writeFile(
           join(projectDir, '.cgui-meta.json'),
-          JSON.stringify({ cwd: clean, addedAt: Date.now() }, null, 2) + '\n',
+          JSON.stringify({ cwd: addedPath, addedAt: Date.now() }, null, 2) + '\n',
         );
       } catch { /* best-effort — sidecar is an optimization, not required */ }
       // Un-hide server-side: an explicitly added folder MUST be visible, even if
