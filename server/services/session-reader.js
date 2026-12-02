@@ -26,6 +26,7 @@ import { branchFilter, sdkDirOf, isRewindPointLive, sdkReadFailureOf, sdkBranchF
 import { readRewindPoint, isRewindPointWellFormed, rewindPointPath } from './rewind-points.js';
 import {
   projectDirNameOf, sameProjectDirName, sameDirectoryPath, realpathWithinLimit, REALPATH_TIMED_OUT, PROJECT_DIR_NAME_MAX,
+  REALPATH_TIMEOUT_MS,
 } from '../utils/safe-path.js';
 
 // r114:Workflow 工具的 tool_result 上附一份 workflowRun —— 前端拉磁盘快照(重建历史
@@ -1581,27 +1582,64 @@ let sdkModulePromise = null;
 const loadSdk = () => (sdkModulePromise ??= import('@anthropic-ai/claude-agent-sdk'));
 
 // 开发包按 dir 换算项目目录名(sdk.mjs 的 No() 与 ju():真实路径,macOS 上 NFC,非字母数字换成 -,超过 200 字符截断加校验码),
-// 与命令行相同,换算用 utils/safe-path.js 的 projectDirNameOf。真实路径异步取并限时(realpathWithinLimit,默认 500 ms,
-// 同一路径在途复用):到点按对不上处理。
+// 与命令行相同,换算用 utils/safe-path.js 的 projectDirNameOf。真实路径异步取并限时(realpathWithinLimit,同一路径在途复用),
+// 一次调用里的所有候选共用一个期限(REALPATH_TIMEOUT_MS,500 ms):到点就不给 dir,也不再往前找。
+
+// 最后一条 cwd 对不上时往前找,去重后最多看这么多个不同的 cwd(含最后那条):每看一个都要取一次真实路径。
+const SDK_DIR_CANDIDATES_MAX = 16;
 
 /**
- * 读当前分支时给开发包的 dir(接口 3.0.3 第 1 步):会话记录里最后一条带 cwd 的记录的 cwd,没有时 undefined。
- * 给了会话文件路径时,按开发包的规则换算 —— dir 的真实路径(macOS 上再做 NFC 归一)换算出的目录名 —— 就是会话文件所在
- * 目录名才给(macOS 与 Windows 不分大小写),对不上返回 undefined。真实路径取不到(解析出错,例如工作目录已删除)时同开发包
- * (No() 的 catch 分支)改用原路径换算;解析超时返回 undefined。原始路径换算对得上而真实路径对不上(cwd 是符号链接)也不给:
- * 开发包只按真实路径找,找不到会话文件时会在该 cwd 下执行 git worktree list(最多 5 秒);不给 dir 时它按会话编号在全部项目
- * 目录里找,同一编号在别的项目目录里还有一份时可能读到那一份。
- * 不给文件路径时同改动前:有 dir 就给,不取真实路径。platform、realpathOf 只供单测模拟其他系统与卡住或出错的解析。
+ * 读当前分支时给开发包的 dir(接口 3.0.3 第 1 步)。不给会话文件路径时同改动前:会话记录里最后一条带 cwd 的记录的 cwd
+ * (sdkDirOf),没有时 undefined,不取真实路径。
+ * 给了会话文件路径时,按开发包的规则换算 —— cwd 的真实路径(macOS 上再做 NFC 归一)换算出的目录名 —— 就是会话文件所在
+ * 目录名才给(macOS 与 Windows 不分大小写),给的是记录里的原始 cwd。先看最后一条 cwd,对得上就给它(只解析这一个,同改前);
+ * 对不上时(r221:会话里在终端换过目录,最后一条 cwd 不是会话所在目录)从新到旧往前看记录里其他不同的 cwd,逐个换算,
+ * 第一个对得上的就给;去重后最多看 SDK_DIR_CANDIDATES_MAX 个,都对不上返回 undefined。
+ * 真实路径取不到(解析出错,例如工作目录已删除)时同开发包(No() 的 catch 分支)改用原路径换算。原始路径换算对得上而真实
+ * 路径对不上(cwd 是符号链接)按对不上:开发包只按真实路径找,找不到会话文件时会在该 cwd 下执行 git worktree list(最多
+ * 5 秒);不给 dir 时它按会话编号在全部项目目录里找,同一编号在别的项目目录里还有一份时可能读到那一份。
+ * 限时:整次调用共用一个期限,从第一次取真实路径之前算起 REALPATH_TIMEOUT_MS,每个候选只给剩下的时间;剩下的不大于 0 或
+ * 解析超时,都立即返回 undefined、不再往前找。所以一次调用等真实路径合计不超过一次超时,与只解析最后一条时的上限相同:
+ * 返回 undefined 时读取不给 dir、不缓存,每次读历史都要再等一遍,不能让每个候选各等一次(卡住的网络盘,或每个都慢而不超时)。
+ * win32:往前找的候选(最后一条之外)以两个路径分隔符开头的(反斜杠、正斜杠任意组合:网络共享路径,以及长路径前缀、设备路径
+ * 前缀开头的)跳过,不取真实路径、不计入 SDK_DIR_CANDIDATES_MAX。Windows 对网络共享路径取真实路径会连到路径里的主机并带上
+ * 当前用户的登录凭据,而会话文件可能是从别处拷来的。最后一条 cwd 不论什么形态都同改前照常解析。macOS / Linux 不按路径形态
+ * 跳过(网络盘从路径上看不出),耗时由共用期限兜住。platform、realpathOf 只供单测模拟其他系统与慢的、卡住或出错的解析。
  */
 export async function sdkReadDirFor(records, filePath, platform = process.platform, realpathOf = realpath) {
   const dir = sdkDirOf(records);
   if (!dir || typeof filePath !== 'string' || !filePath) return dir;
-  const real = await realpathWithinLimit(realpathOf, dir);
-  if (real === REALPATH_TIMED_OUT) return undefined;
-  const name = projectDirNameOf(real ?? dir, platform);
-  // win32 上 projectDirNameOf 照旧不截断(Windows 本轮保持现状),开发包却截断:超过 200 字符时两边的名字不同,同改前按对不上。
-  if (platform === 'win32' && name.length > PROJECT_DIR_NAME_MAX) return undefined;
-  return sameProjectDirName(name, basename(dirname(filePath)), platform) ? dir : undefined;
+  const fileDirName = basename(dirname(filePath));
+  // 整次调用共用一个期限(写法同 utils/safe-path.js 的 resolveProjectDirName):每个候选取真实路径只给剩下的时间,剩下的
+  // 不大于 0 时不再解析、按超时处理。每个候选单独限时的话,每个都慢而不超时(例如各 450 ms)会累积到 16 × 0.5 ≈ 8 秒。
+  const deadline = Date.now() + REALPATH_TIMEOUT_MS;
+  const realpathBeforeDeadline = (p) => {
+    const left = deadline - Date.now();
+    return left > 0 ? realpathWithinLimit(realpathOf, p, left) : Promise.resolve(REALPATH_TIMED_OUT);
+  };
+  // sdkDirOf 给出了 dir,records 必是数组,从新到旧第一个带 cwd 的就是 dir。边往前扫边判,对得上立即返回,不先扫完整份记录。
+  const looked = new Set(); // 见过的不同 cwd,去重用(含 win32 上跳过的)
+  let resolvedCount = 0;    // 取过真实路径的不同 cwd 个数(含最后那条),到 SDK_DIR_CANDIDATES_MAX 就停
+  for (let i = records.length - 1; i >= 0; i--) {
+    const r = records[i];
+    // 带 cwd 的记录:与 sdkDirOf 同一判据
+    if (!r || typeof r !== 'object' || typeof r.cwd !== 'string' || !r.cwd || looked.has(r.cwd)) continue;
+    const cwd = r.cwd;
+    const isLastCwd = looked.size === 0;
+    looked.add(cwd);
+    // win32 上往前找的候选以两个路径分隔符开头(网络共享路径、长路径前缀、设备路径前缀,斜杠方向任意组合)就跳过、不计数:
+    // 取它的真实路径会连到路径里的主机并带上登录凭据。最后一条 cwd 不论什么形态都同改前照常解析。
+    if (platform === 'win32' && !isLastCwd && /^[\\/]{2}/.test(cwd)) continue;
+    resolvedCount++;
+    const real = await realpathBeforeDeadline(cwd);
+    if (real === REALPATH_TIMED_OUT) return undefined;
+    const name = projectDirNameOf(real ?? cwd, platform);
+    // win32 上 projectDirNameOf 照旧不截断(Windows 本轮保持现状),开发包却截断:超过 200 字符时两边的名字不同,同改前按对不上。
+    const tooLongOnWin32 = platform === 'win32' && name.length > PROJECT_DIR_NAME_MAX;
+    if (!tooLongOnWin32 && sameProjectDirName(name, fileDirName, platform)) return cwd;
+    if (resolvedCount >= SDK_DIR_CANDIDATES_MAX) break;
+  }
+  return undefined;
 }
 
 /**
