@@ -69,7 +69,7 @@ describe('r221 分支读取:工作目录换过的会话', () => {
     assert.deepEqual(all, s.expected);
   });
 
-  it('B3 大会话读第 2 次起的耗时:工作目录换过的 B 不超过没换过的 A 的 1.35 倍 + 100ms', async () => {
+  it('B3 大会话读第 2 次起的耗时:工作目录换过的 B 不超过没换过的 A 的 1.25 倍 + 30ms', async () => {
     const wa = newWorkspace('b3a'); const wb = newWorkspace('b3b');
     const sidA = randomUUID(); const sidB = randomUUID();
     const a = await writeBigSession({ home: ctx.home, dirName: wa.hash, sessionId: sidA, mb: B3_MB, cwdMain: wa.W, cwdSub: wa.W });
@@ -89,7 +89,7 @@ describe('r221 分支读取:工作目录换过的会话', () => {
     for (let i = 0; i < 3; i++) { ta.push(await timed(sidA, wa.hash, a.lastLabel)); tb.push(await timed(sidB, wb.hash, b.lastLabel)); }
     const ma = median(ta); const mb = median(tb);
     console.log(`B3 文件 A=${(a.bytes / 1e6).toFixed(1)}MB B=${(b.bytes / 1e6).toFixed(1)}MB; A=[${ta.map((x) => x.toFixed(0))}]ms 中位 ${ma.toFixed(0)}ms; B=[${tb.map((x) => x.toFixed(0))}]ms 中位 ${mb.toFixed(0)}ms; B/A=${(mb / ma).toFixed(2)}`);
-    assert.ok(mb <= ma * 1.35 + 100, `B 中位 ${mb.toFixed(0)}ms 超过 A 中位 ${ma.toFixed(0)}ms × 1.35 + 100ms`);
+    assert.ok(mb <= ma * 1.25 + 30, `B 中位 ${mb.toFixed(0)}ms 超过 A 中位 ${ma.toFixed(0)}ms × 1.25 + 30ms`);
   });
 
   it('B4 全程没换过工作目录且有分叉副本:仍恰好 6 条,与 B1 相同', async () => {
