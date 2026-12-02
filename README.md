@@ -288,7 +288,30 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.470">v0.2.470</a></b>(2026-11-30)· 修复 8 条 · 优化 2 条 · 提示 3 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.471">v0.2.471</a></b>(2026-12-02)· 修复 2 条 · 提示 1 条</summary>
+
+**修复**
+
+<details><summary>会话里在终端换过工作目录后，每次打开会话、往前翻页都要把整份会话记录重读一遍，比 0.2.469 慢（0.2.470 带来的；329MB 的会话打开约慢 1 秒）</summary>
+
+现在第二次起的打开与翻页用上缓存，不再重读。
+
+</details>
+
+<details><summary>会话在终端换过工作目录、别的工作区里又有同一会话编号的副本时（Claude 桌面版切进工作树会复制会话），读历史会把已经回退掉的对话也显示出来（0.2.470 带来的）</summary>
+
+现在以本会话的记录为准。
+
+</details>
+
+**提示**
+
+- 第一次打开很大的会话仍比 0.2.469 慢一些（会多读一遍会话记录），之后的打开与翻页不受影响。
+
+</details>
+
+<details>
+<summary><b>v0.2.470</b>(2026-11-30)· 修复 8 条 · 优化 2 条 · 提示 3 条</summary>
 
 **修复**
 
