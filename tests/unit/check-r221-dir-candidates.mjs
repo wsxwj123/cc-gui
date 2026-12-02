@@ -115,6 +115,40 @@ await check('最后一条对得上时只解析这一个,同改前(macOS 上只�
   assert.deepEqual(r4.calls, []);
 });
 
+console.log('[整次调用共用一个期限:每个候选取真实路径只给剩下的时间]');
+// 慢的解析:ms 毫秒后才返回路径本身(同 resolver 缺省,路径本身就是真实路径)
+const slowly = (ms) => (p) => new Promise((done) => setTimeout(done, ms, p));
+await check('16 个不同候选取真实路径各 400 ms 才返回、都对不上:整次调用 1 秒内返回 undefined(各自限时的话要 6 秒多)', async () => {
+  const cands = Array.from({ length: 16 }, (_, i) => `/slow/c${String(i).padStart(2, '0')}`);
+  const r = resolver(slowly(400));
+  const t0 = Date.now();
+  assert.equal(await sdkReadDirFor(recsOf(cands), fileIn(nameOf(W)), P, r.fn), undefined);
+  const waited = Date.now() - t0;
+  assert.ok(waited < 1000, `整次调用应在 1 秒内返回,实际 ${waited}ms`);
+  assert.ok(r.calls.length >= 1 && r.calls.length <= 2, `期限内最多解析到第二个候选,实际解析了 ${r.calls.length} 个`);
+  assert.equal(r.calls[0], cands[15], '先解析最后一条');
+});
+await check('期限用完之前已经对上的照常返回:最后一条 100 ms 对不上、更早一条 100 ms 对得上 → 给更早那条', async () => {
+  const r = resolver(slowly(100));
+  assert.equal(await sdkReadDirFor(recsOf([W, SUB]), fileIn(nameOf(W)), P, r.fn), W);
+  assert.deepEqual(r.calls, [SUB, W]);
+});
+await check('期限在对上之前用完:返回 undefined,对得上的那条不再解析(解析超时、剩余时间不大于 0 两种情形)', async () => {
+  const [A, B] = ['/work/a', '/work/b'];
+  // 较新的两条各 300 ms 对不上,最旧的 W 立即对得上:第二条只剩约 200 ms,到点按超时处理
+  const r1 = resolver((p) => (p === W ? p : slowly(300)(p)));
+  assert.equal(await sdkReadDirFor(recsOf([W, B, A]), fileIn(nameOf(W)), P, r1.fn), undefined);
+  assert.equal(r1.calls[0], A);
+  assert.ok(!r1.calls.includes(W), 'W 不解析');
+  // 最后一条的解析同步占住 520 ms 才返回(返回时期限已过,超时计时器还没来得及触发):更早的 W 不再交给 realpathOf
+  const r2 = resolver((p) => {
+    if (p === SUB) { const end = Date.now() + 520; while (Date.now() < end); }
+    return p;
+  });
+  assert.equal(await sdkReadDirFor(recsOf([W, SUB]), fileIn(nameOf(W)), P, r2.fn), undefined);
+  assert.deepEqual(r2.calls, [SUB]);
+});
+
 console.log('[Windows:换算规则同改前,只多了往前找]');
 await check('win32:换算超过 200 字符仍按对不上(会话文件在截断名或全名目录都一样);更早一条对得上就给它;不分大小写', async () => {
   const WW = 'C:\\work\\proj';
@@ -136,6 +170,33 @@ await check('win32:换算超过 200 字符仍按对不上(会话文件在截断�
   const r4 = resolver();
   assert.equal(await sdkReadDirFor(recsOf([LONG, WW]), fileIn(nameOf(WW).toLowerCase()), 'win32', r4.fn), WW, '最后一条对得上:只解析这一个');
   assert.deepEqual(r4.calls, [WW]);
+});
+
+await check('win32:往前找时跳过以两个路径分隔符开头的 cwd(网络共享路径、长路径与设备路径前缀,斜杠任意组合),不交给 realpathOf、不计入 16 个;最后一条不论什么形态照常解析一次;macOS / Linux 不按形态跳过', async () => {
+  const WW = 'C:\\work\\proj';
+  const LOCAL = 'C:\\work\\proj\\sub';
+  const SHARES = ['\\\\server\\share\\proj', '//server/share/proj', '\\\\?\\C:\\work\\proj', '\\\\.\\pipe\\x', '\\/server\\share', '/\\server/share'];
+  const r1 = resolver();
+  assert.equal(await sdkReadDirFor(recsOf([WW, ...SHARES, LOCAL]), fileIn(nameOf(WW)), 'win32', r1.fn), WW, '其后更早的本地候选照常解析、对得上就给');
+  assert.deepEqual(r1.calls, [LOCAL, WW], '网络共享路径等候选不交给 realpathOf');
+  // 较新的 15 个本地候选都对不上、更早夹着 6 个跳过的:WW 是第 16 个取真实路径的,照样给
+  const locals = Array.from({ length: 15 }, (_, i) => `C:\\work\\c${String(i).padStart(2, '0')}`);
+  const r2 = resolver();
+  assert.equal(await sdkReadDirFor(recsOf([WW, ...SHARES, ...locals]), fileIn(nameOf(WW)), 'win32', r2.fn), WW, '跳过的不计入 16 个');
+  assert.deepEqual(r2.calls, [...locals].reverse().concat(WW));
+  // 最后一条是网络共享路径:同改前照常交给 realpathOf 解析一次
+  const UNC = SHARES[0];
+  const r3 = resolver();
+  assert.equal(await sdkReadDirFor(recsOf([WW, UNC]), fileIn(nameOf(WW)), 'win32', r3.fn), WW);
+  assert.deepEqual(r3.calls, [UNC, WW]);
+  const r4 = resolver();
+  assert.equal(await sdkReadDirFor(recsOf([WW, UNC]), fileIn(nameOf(UNC)), 'win32', r4.fn), UNC, '最后一条对得上:给它');
+  assert.deepEqual(r4.calls, [UNC]);
+  for (const platform of ['darwin', 'linux']) {
+    const r5 = resolver();
+    assert.equal(await sdkReadDirFor(recsOf([W, '//server/share', SUB]), fileIn(nameOf(W)), platform, r5.fn), W);
+    assert.deepEqual(r5.calls, [SUB, '//server/share', W], `${platform} 不按路径形态跳过`);
+  }
 });
 
 fs.rmSync(home, { recursive: true, force: true });
