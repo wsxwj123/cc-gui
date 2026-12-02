@@ -520,9 +520,9 @@ export function UnifiedSidebar() {
     }
     // r222:同一源会话已有分叉在进行时忽略重复点击(与消息级分叉共用登记);标题在请求前算好随请求发出。
     if (!beginFork(session.sessionId)) return;
-    const title = forkTitleFor(useStore.getState(), session);
     setForking(session.sessionId);
     try {
+      const title = forkTitleFor(useStore.getState(), session);
       const res = await fetch('/api/fork', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: session.sessionId, projectHash: session.projectHash, title }),

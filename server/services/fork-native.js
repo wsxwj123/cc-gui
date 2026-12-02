@@ -261,7 +261,17 @@ export async function forkSentinelDir() {
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const gitFile = join(dir, '.git');
   const content = `gitdir: ${join(dir, 'no-such-gitdir')}\n`;
-  if ((await readFile(gitFile, 'utf8').catch(() => null)) !== content) await writeFile(gitFile, content, { mode: 0o600 });
+  if ((await readFile(gitFile, 'utf8').catch(() => null)) !== content) {
+    // 写临时文件再改名(项目落盘约定,见 check-q8-atomic-write):中途崩溃不留半截 .git
+    const tmp = join(dir, `.git.${randomUUID()}.tmp`);
+    await writeFile(tmp, content, { mode: 0o600 });
+    try {
+      await rename(tmp, gitFile);
+    } catch (e) {
+      await unlink(tmp).catch(() => {});
+      throw e;
+    }
+  }
   return dir;
 }
 

@@ -10190,8 +10190,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const anchor = (typeof upToUuid === 'string' && !upToUuid.startsWith('chat-') && upToUuid !== 'streaming') ? upToUuid : null;
     // r222:同一源会话已有分叉在进行时忽略重复点击;标题在请求前算好随请求发出(服务端写进新会话记录)。
     if (!beginFork(sess.sessionId)) return;
-    const title = forkTitleFor(useStore.getState(), sess);
     try {
+      const title = forkTitleFor(useStore.getState(), sess);
       const res = await fetch('/api/fork', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: sess.sessionId, projectHash: sess.projectHash, ...(anchor ? { upToUuid: anchor } : {}), title }),
