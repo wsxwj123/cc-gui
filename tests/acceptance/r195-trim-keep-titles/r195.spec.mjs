@@ -53,7 +53,10 @@ test('4 【复现】回退并压缩(compact-segment,after,锚到第 2 条用户�
   expect((await listItem(request, c.hash, c.sid))?.customTitle, '列表 customTitle').toBe('新名');
 });
 
-test('5 【复现】分叉出的会话 F 改名「旧名分支1」后回退到复制来的第 2 条用户消息,F 的名字仍是「旧名分支1」,源会话 S 不受影响', async ({ request }) => {
+/** 在分叉会话 F 的会话文件里找 forkedFrom.messageUuid 等于源会话某条消息编号的那条记录(r222 起分叉换新编号)。 */
+const forkCopyOf = (c, fid, srcUuid) => records(`${c.dir}/${fid}.jsonl`).find((r) => r.forkedFrom?.messageUuid === srcUuid);
+
+test('5 【复现】分叉出的会话 F 改名「旧名分支1」后,按 forkedFrom 找到复制来的第 2 条用户消息(新编号)回退,F 的名字仍是「旧名分支1」,源会话 S 不受影响', async ({ request }) => {
   const c = newSession();
   await rename(request, c.sid, '新名');
   const sBefore = fs.readFileSync(c.file, 'utf8');
@@ -62,7 +65,10 @@ test('5 【复现】分叉出的会话 F 改名「旧名分支1」后回退到�
   const fid = fk.json?.newSessionId;
   expect(typeof fid, '分叉应返回 newSessionId').toBe('string');
   await rename(request, fid, '旧名分支1');
-  await rollback(request, c, 'trim', U2_PARAMS(c), fid);
+  const copied = forkCopyOf(c, fid, c.u2);
+  expect(copied, 'F 里应有 forkedFrom.messageUuid 等于 S 第 2 条用户消息编号的记录').toBeTruthy();
+  expect(copied.uuid, 'F 里这条记录的 uuid 应是新编号,不等于 S 里的编号').not.toBe(c.u2);
+  await rollback(request, c, 'trim', { uuid: copied.uuid }, fid);
   expect((await listItem(request, c.hash, fid))?.customTitle, 'F 的 customTitle').toBe('旧名分支1');
   expect(fs.readFileSync(c.file, 'utf8'), 'S 的会话记录应一字不变').toBe(sBefore);
   expect((await listItem(request, c.hash, c.sid))?.customTitle, 'S 的 customTitle').toBe('新名');
