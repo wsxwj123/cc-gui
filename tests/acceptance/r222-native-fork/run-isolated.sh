@@ -2,7 +2,7 @@
 # 一条命令跑整套 r222 用例:自己起隔离后端(不起 Vite、不开页面),跑完只杀自己记录的 pid。
 #
 #   bash tests/acceptance/r222-native-fork/run-isolated.sh                          # 全量
-#   bash .../run-isolated.sh -g '^R1 '                                              # 额外参数原样转给 playwright
+#   bash .../run-isolated.sh -g 'R1 '                                               # 额外参数原样转给 playwright(-g 对整条标题路径匹配,不要加 ^)
 #   PLAYWRIGHT_JSON_OUTPUT_NAME=/x/y.json bash .../run-isolated.sh --reporter=line,json  # 调用方自己指定 json 结果文件
 #
 # 端口:后端 6825(写死);启动前用 lsof 确认空闲,被占就退出。硬拒 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799。
