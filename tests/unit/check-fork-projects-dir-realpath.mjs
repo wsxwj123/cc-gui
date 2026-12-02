@@ -27,10 +27,15 @@ const projDir = join(realHome, '.claude', 'projects', hash);
 mkdirSync(projDir, { recursive: true });
 symlinkSync(realHome, linkHome);
 
+// r222:分叉改由开发包 forkSession 完成,夹具用合法的消息编号、带父子链与 cwd(开发包按这些字段改写记录)。
 const SID = '11111111-2222-3333-4444-555555555555';
+const U1 = '11111111-2222-4333-8444-000000000001';
+const A1 = '11111111-2222-4333-8444-000000000002';
+const CWD = join(base, 'ws');
+const common = { sessionId: SID, cwd: CWD, isSidechain: false, userType: 'external', version: '2.1.334' };
 writeFileSync(join(projDir, `${SID}.jsonl`), [
-  JSON.stringify({ type: 'user', uuid: 'u1', sessionId: SID, message: { content: [{ type: 'text', text: 'Q' }] } }),
-  JSON.stringify({ type: 'assistant', uuid: 'a1', sessionId: SID, message: { content: [{ type: 'text', text: 'A' }] } }),
+  JSON.stringify({ ...common, type: 'user', uuid: U1, parentUuid: null, timestamp: '2026-12-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: 'Q' }] } }),
+  JSON.stringify({ ...common, type: 'assistant', uuid: A1, parentUuid: U1, timestamp: '2026-12-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: 'A' }] } }),
 ].join('\n') + '\n');
 
 // 逃逸负向用例:projects 下的软链 hash 指向 projects 外。

@@ -13,6 +13,7 @@ import {
 import { useStore } from '../stores/sessionStore.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { resolveSessionTitle } from '../utils/sessionTitle.js';
+import { forkTitleFor, beginFork, endFork } from '../utils/forkTitle.js';
 import { queueKeyFor } from '../utils/steerQueue.js';
 import { composePanelProjects, composePanelSessions, sessionQueryMatchHashes, sortProjectRows, flattenSessionRows, singleModeVisibleProjects, sessionEmptyHint, showAccessSettingsButton, reorderManual, watcherRefreshTargets, clampPaneIndex, ACCESS_DENIED_HINT, setSidebarShownProjects } from '../utils/projectPanel.js';
 import { pickDirectory, isTauri } from '../utils/pickDirectory.js';
@@ -517,11 +518,14 @@ export function UnifiedSidebar() {
     if (useStore.getState().runningSessionIds.has(session.sessionId)) {
       if (!(await confirmDialog(FORK_RUNNING_CONFIRM, { confirmText: '继续分支' }))) return;
     }
+    // r222:同一源会话已有分叉在进行时忽略重复点击(与消息级分叉共用登记);标题在请求前算好随请求发出。
+    if (!beginFork(session.sessionId)) return;
     setForking(session.sessionId);
     try {
+      const title = forkTitleFor(useStore.getState(), session);
       const res = await fetch('/api/fork', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: session.sessionId, projectHash: session.projectHash }),
+        body: JSON.stringify({ sessionId: session.sessionId, projectHash: session.projectHash, title }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.newSessionId) {
@@ -534,7 +538,7 @@ export function UnifiedSidebar() {
         model: session.model, messageCount: session.messageCount,
       };
       const st = useStore.getState();
-      adoptFork(st, session, data.newSessionId);
+      adoptFork(st, session, data.newSessionId, title);
       selectProjectIfNeeded(project);
       refreshProjectSessions(session.projectHash);
       if (st.splitMode) {
@@ -550,6 +554,7 @@ export function UnifiedSidebar() {
     } catch (err) {
       confirmDialog('分支失败：' + err.message);
     } finally {
+      endFork(session.sessionId);
       setForking(null);
     }
   };

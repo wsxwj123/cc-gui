@@ -1,13 +1,12 @@
 import { Router } from 'express';
 import { homedir } from 'os';
 import { join, sep } from 'path';
-import { createReadStream, createWriteStream, existsSync, realpathSync } from 'fs';
-import { realpath } from 'fs/promises';
-import { randomUUID } from 'crypto';
-import readline from 'readline';
+import { realpathSync } from 'fs';
+import { realpath, stat } from 'fs/promises';
 import { liveRewindPointOf } from '../services/session-reader.js';
 import { REWIND_PENDING_CODE, REWIND_PENDING_ERROR } from '../services/rewind-points.js';
 import { SESSION_UUID_RE } from '../utils/safe-path.js';
+import { isRealUserQuestion, runFork } from '../services/fork-native.js';
 
 const router = Router();
 
@@ -18,20 +17,36 @@ try { PROJECTS_DIR = realpathSync(PROJECTS_DIR); } catch {}
 // projectHash 是 Claude Code 把路径里的 '/' 换成 '-' 形成的目录名，只允许这些字符。
 const PROJECT_HASH_RE = /^-?[A-Za-z0-9._-]{1,300}$/;
 
+// r222:分叉失败的回复形状 { ok:false, code, error },error 按 code 固定;开发包原文与路径只写 server.log。
+const FORK_FAILURES = {
+  SESSION_EMPTY: [409, '会话里还没有可分叉的消息'],
+  FORK_ANCHOR_OFF_BRANCH: [409, '这条消息已被回退或改写，请刷新会话后重试'],
+  FORK_READ_FAILED: [500, '读取会话记录时出错'],
+  FORK_SDK_ERROR: [500, '生成分叉记录时出错，详情见服务端日志'],
+  FORK_SDK_CONTRACT: [500, '分叉接口与预期不符，未写入任何文件'],
+  FORK_WRITE_FAILED: [500, '写入分叉记录时出错'],
+  FORK_CHILD_EXIT: [500, '分叉进程意外退出，会话过大时可能是内存不足'],
+  FORK_TIMEOUT: [500, '分叉超过 120 秒未完成，已中止'],
+};
+
+function sendForkFailure(res, sessionId, failure) {
+  const code = Object.hasOwn(FORK_FAILURES, failure?.code) ? failure.code : 'FORK_SDK_ERROR';
+  const [status, error] = FORK_FAILURES[code];
+  const detail = String(failure?.detail || '').replace(/\s+/g, ' ').slice(0, 800);
+  console.warn(`[fork] failed sid=${sessionId} code=${failure?.code}${failure?.oom ? ' oom' : ''} detail=${detail}`);
+  const body = { ok: false, code, error };
+  if (code === 'FORK_CHILD_EXIT' && failure?.oom) body.oom = true;
+  return res.status(status).json(body);
+}
+
 /**
- * Fork a session by COPYING its jsonl file under a fresh session id, rewriting
- * only the top-level `sessionId` field on each line. The Claude CLI stores a
- * session as a single <sessionId>.jsonl; `--resume <newId>` reads that file
- * directly, so a faithful copy = a true fork that keeps the ENTIRE context with
- * no model turn and no token cost.
- *
- * We deliberately do NOT use `claude --fork-session` headless: stream-json
- * output requires --print, and an empty-stdin print run never materializes the
- * forked file (the fork is only written on a real turn). The filesystem copy is
- * deterministic and instant.
+ * Fork a session(r222 起由开发包 forkSession 完成):新会话每条记录换新编号、按原链路重连 parentUuid、
+ * 带 forkedFrom,末尾一行 custom-title(请求里的 title;没给时开发包写「<源标题> (fork)」)。
+ * 有 upToUuid 时只保留到锚点所在那一轮结束。新文件写在源会话所在的同一个项目目录。
+ * 读源文件、调开发包、写临时文件都在子进程里做(见 services/fork-native.js);这里只做校验、定位与状态码映射。
  */
 router.post('/fork', async (req, res) => {
-  const { sessionId, projectHash, upToUuid } = req.body;
+  const { sessionId, projectHash, upToUuid, title } = req.body || {};
   if (!sessionId || !projectHash) {
     return res.status(400).json({ error: 'sessionId and projectHash required' });
   }
@@ -51,82 +66,47 @@ router.post('/fork', async (req, res) => {
   if (!realDir || !(realDir === PROJECTS_DIR || realDir.startsWith(PROJECTS_DIR + sep))) {
     return res.status(400).json({ error: 'invalid projectHash' });
   }
-
-  const src = join(realDir, `${sessionId}.jsonl`);
-  if (!existsSync(src)) {
-    return res.status(404).json({ error: 'session file not found' });
+  // 标题同改名接口:字符串或 null;只去首尾空白,不设长度上限,中间换行原样。
+  if (title != null && typeof title !== 'string') {
+    return res.status(400).json({ error: 'invalid title' });
   }
-  // r217(接口 3.6):会话有有效的待生效回退点时不分叉 —— 分叉复制整份记录,复制出的会话不带回退点,会把已回退的内容带过去。
-  // 在参数校验之后、复制之前查;没有回退点文件时不读记录、不调开发包,行为与改动前相同。
-  if (await liveRewindPointOf(String(sessionId), src)) {
+
+  const sid = String(sessionId);
+  const src = join(realDir, `${sid}.jsonl`);
+  let srcStat;
+  try {
+    srcStat = await stat(src);
+  } catch (e) {
+    if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') return res.status(404).json({ error: 'session file not found' });
+    return sendForkFailure(res, sid, { code: 'FORK_READ_FAILED', detail: e?.message });
+  }
+  if (!srcStat.isFile()) return sendForkFailure(res, sid, { code: 'FORK_READ_FAILED', detail: 'source is not a regular file' });
+  // 0 字节不起子进程:没有可分叉的消息(同一编号在别处另有一份时也绝不去分叉那一份)。
+  if (srcStat.size === 0) return sendForkFailure(res, sid, { code: 'SESSION_EMPTY', detail: 'source file is empty' });
+
+  // r217(接口 3.6):会话有有效的待生效回退点时不分叉 —— 分叉出的会话不带回退点,会把已回退的内容带过去。
+  // 在参数校验之后、写文件之前查;没有回退点文件时不读记录、不调开发包。
+  let rewindPending;
+  try {
+    rewindPending = await liveRewindPointOf(sid, src);
+  } catch (e) {
+    return sendForkFailure(res, sid, { code: 'FORK_READ_FAILED', detail: e?.message });
+  }
+  if (rewindPending) {
     return res.status(409).json({ ok: false, code: REWIND_PENDING_CODE, error: REWIND_PENDING_ERROR });
   }
 
-  const newId = randomUUID();
-  const dest = join(realDir, `${newId}.jsonl`);
-
+  const forkTitle = typeof title === 'string' && title.trim() ? title.trim() : undefined;
+  let result;
   try {
-    const kept = await forkJsonl(src, dest, String(sessionId), newId, upToUuid ? String(upToUuid) : null);
-    if (upToUuid && kept === 0) {
-      // Anchor not found → the .jsonl copy we started is meaningless. Best-effort remove.
-      try { const { unlink } = await import('fs/promises'); await unlink(dest); } catch {}
-      return res.status(404).json({ error: 'upToUuid not found in session' });
-    }
-    res.json({ newSessionId: newId });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+    result = await runFork({ projectDir: realDir, srcFile: src, sessionId: sid, upToUuid: upToUuid ? String(upToUuid) : null, title: forkTitle });
+  } catch (e) {
+    result = { ok: false, code: 'FORK_SDK_ERROR', detail: e?.stack || e?.message || String(e) };
   }
+  if (result?.ok) return res.json({ newSessionId: result.newSessionId });
+  if (result?.code === 'ANCHOR_NOT_FOUND') return res.status(404).json({ error: 'upToUuid not found in session' });
+  return sendForkFailure(res, sid, result);
 });
 
-// 是否"真·用户提问"(=回合边界)。tool_result 载体也是 type:'user',但内容是 tool_result
-// 块;isMeta/isCompactSummary 是 CLI 记账。只有带文本、非纯 tool_result 的 user 记录才是
-// 新提问 → 分叉截断点应停在【锚点之后的下一个真·提问】之前,以纳入锚点回合的全部
-// tool_result + 末条 assistant,避免留悬空 tool_use 让 --resume 报错。
-function isRealUserQuestion(obj) {
-  if (!obj || obj.type !== 'user' || obj.isMeta || obj.isCompactSummary) return false;
-  const content = obj.message?.content;
-  if (typeof content === 'string') return content.trim().length > 0;
-  if (Array.isArray(content)) {
-    const hasToolResult = content.some((c) => c && c.type === 'tool_result');
-    const hasText = content.some((c) => c && (c.type === 'text' || typeof c === 'string'));
-    return hasText && !hasToolResult;
-  }
-  return false;
-}
-
-// Stream src → dest line by line, rewriting only the top-level sessionId so we
-// never touch ids embedded inside message content. When upToUuid is given, copy
-// only up to (and including) the anchor's whole turn — stop before the next real
-// user question. Returns the number of lines written (0 = anchor never matched).
-function forkJsonl(src, dest, oldId, newId, upToUuid) {
-  return new Promise((resolve, reject) => {
-    const out = createWriteStream(dest, { encoding: 'utf8' });
-    const rl = readline.createInterface({
-      input: createReadStream(src, { encoding: 'utf8' }),
-      crlfDelay: Infinity,
-    });
-    let matched = !upToUuid;   // no anchor → copy everything (matched from the start)
-    let stopped = false;
-    let written = 0;
-    const emit = (s) => { out.write(s); };
-    rl.on('line', (line) => {
-      if (stopped) return;
-      if (!line.trim()) { emit('\n'); return; }
-      let obj;
-      try { obj = JSON.parse(line); }
-      catch { emit(line + '\n'); written++; return; } // pass through unparseable lines verbatim
-      // Anchor mode: once matched, keep copying until the NEXT real user question.
-      if (upToUuid && matched && isRealUserQuestion(obj)) { stopped = true; rl.close(); return; }
-      if (obj.sessionId === oldId) obj.sessionId = newId;
-      emit(JSON.stringify(obj) + '\n');
-      written++;
-      if (upToUuid && !matched && obj.uuid === upToUuid) matched = true;
-    });
-    rl.on('error', reject);
-    out.on('error', reject);
-    rl.on('close', () => out.end(() => resolve(matched ? written : 0)));
-  });
-}
-
 export default router;
-export { forkJsonl, isRealUserQuestion }; // for tests
+export { isRealUserQuestion }; // sessions.js 的回滚锚点校验在用

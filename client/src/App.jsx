@@ -242,6 +242,7 @@ import { rebuildWorkflowEntry } from './utils/workflowEntry.js';
 import { classifyStopTargets } from './utils/stopTargets.js';
 import { SCROLL_SAVED_AT_BOTTOM, advanceScrollTransaction, beginScrollTransaction, clampScrollTop, keyRequestsReading, parseSavedScroll, resizeScrollTop, scrollPersistAllowed, scrollValueToWrite, setIfChanged, shouldPauseAutoScroll, shouldShowReturnToBottom } from './utils/scroll.js';
 import { resolveSessionTitle, resolveLatestSessionTitle, findLoadedSession, sessionRowTooltip } from './utils/sessionTitle.js';
+import { forkTitleFor, beginFork, endFork } from './utils/forkTitle.js';
 import { listboxKeyAction, listboxOpenIndex } from './utils/listboxKeyboard.js';
 import { createStreamCommit } from './utils/streamCommit.js';
 import { subscribeAgentsActive, fetchAgentsActiveFresh } from './utils/agentsActivePoller.js';
@@ -2039,22 +2040,12 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
 export const FORK_RUNNING_CONFIRM =
   '该会话正在运行。分支只复制当前已落盘的内容,正在进行的回合与子代理不会带入分支,也不会因分支而停止。确定分支?';
 
-// fork 命名+配置继承(侧栏分支按钮与消息级分叉共用)。标题「<源标题>分支N」:
-// 洗掉已有分支后缀使分支的分支同族;N=现有自定义标题中同族最大+1。配置继承(AZ7):
-// 源会话显式 pin > 侧栏元数据 model > 全局兜底;effort/权限模式照搬。
-export function adoptFork(st, srcSession, newSessionId) {
+// fork 命名+配置继承(侧栏分支按钮与消息级分叉共用)。标题「<源标题>分支N」由调用方在请求前用
+// forkTitleFor(utils/forkTitle.js)算好:服务端已让开发包把它写进新会话记录,这里写偏好用同一个值(r222)。
+// 配置继承(AZ7):源会话显式 pin > 侧栏元数据 model > 全局兜底;effort/权限模式照搬。
+export function adoptFork(st, srcSession, newSessionId, title) {
   const srcId = srcSession.sessionId;
-  // r194:源会话对象可能只有编号(从会话面板的消息上分叉,面板手里是从浮条打开的对象),
-  // 按编号取已加载列表里最新的那一项解析,与侧栏显示的名字一致。
-  const baseTitle = (resolveLatestSessionTitle(st, srcSession) || '会话')
-    .slice(0, 60).trim().replace(/分支\d+$/, '').trim();
-  const reBranch = new RegExp('^' + baseTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '分支(\\d+)$');
-  let maxN = 0;
-  for (const t of Object.values(st.customTitles)) {
-    const m = reBranch.exec(t);
-    if (m) maxN = Math.max(maxN, parseInt(m[1], 10));
-  }
-  st.setCustomTitle(newSessionId, `${baseTitle}分支${maxN + 1}`);
+  st.setCustomTitle(newSessionId, title);
   st.setModelFor(newSessionId, st.modelBySession[srcId] || srcSession.model || st.getModelFor(srcId));
   st.setEffortFor(newSessionId, st.getEffortFor(srcId));
   st.setPermissionMode(st.getPermissionModeFor(srcId), newSessionId);
@@ -10197,17 +10188,20 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       if (!(await confirmDialog(FORK_RUNNING_CONFIRM, { confirmText: '继续分叉' }))) return;
     }
     const anchor = (typeof upToUuid === 'string' && !upToUuid.startsWith('chat-') && upToUuid !== 'streaming') ? upToUuid : null;
+    // r222:同一源会话已有分叉在进行时忽略重复点击;标题在请求前算好随请求发出(服务端写进新会话记录)。
+    if (!beginFork(sess.sessionId)) return;
     try {
+      const title = forkTitleFor(useStore.getState(), sess);
       const res = await fetch('/api/fork', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: sess.sessionId, projectHash: sess.projectHash, ...(anchor ? { upToUuid: anchor } : {}) }),
+        body: JSON.stringify({ sessionId: sess.sessionId, projectHash: sess.projectHash, ...(anchor ? { upToUuid: anchor } : {}), title }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.newSessionId) { await confirmDialog('分叉失败：' + (data.error || res.status)); return; }
       const fork = { sessionId: data.newSessionId, projectHash: sess.projectHash, projectPath: sess.projectPath, firstPrompt: sess.firstPrompt, model: sess.model };
       // 与侧栏分支按钮同待遇:标题「分支N」标识 + 继承 model/effort/权限。之前这里
       // 三样全缺 → 用户分不清窗口里是不是 fork(标题一模一样),列表也迟迟不出现。
-      adoptFork(st, sess, data.newSessionId);
+      adoptFork(st, sess, data.newSessionId, title);
       // r146 R5:await 之后按窗格当前位置写(确认弹窗 / 请求期间关掉左边窗格,位置号会左移)。
       const _pi = paneIndexNow();
       if (_pi < 0) return;
@@ -10219,6 +10213,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 列表立刻可见:打包版禁用了文件 watcher,新 jsonl 不会自动触发侧栏刷新
       if (st.selectedProject?.hash === sess.projectHash) st.fetchSessions(sess.projectHash, { silent: true });
     } catch (e) { await confirmDialog('分叉失败：' + String(e.message || e)); }
+    finally { endFork(sess.sessionId); }
   }, [tabIndex, paneIndexNow]);
   const stableRetryTool = useCallback((turn, toolCall) => handleRetryToolRef.current?.(turn, toolCall), []);
   const stableRollback = useCallback((msg, opts) => handleRollbackRef.current?.(msg, opts), []);
