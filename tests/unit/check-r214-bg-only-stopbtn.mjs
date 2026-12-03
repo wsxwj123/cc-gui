@@ -166,7 +166,9 @@ const countIn = (s, sub) => s.split(sub).length - 1;
 check('finalize:常驻开,或常驻关但手上有新鲜活后台任务 → 转空闲;其余条件不变', () => {
   const fin = between('const finalize = (opts) => {', 'slot.finalizeSuggestionWait = () => {');
   assert.ok(fin.includes('const holdForBgTasks = !slot.keepAlive && hasFreshLiveTask(slot.liveTasks, Date.now());'));
-  assert.ok(fin.includes('if ((slot.keepAlive || holdForBgTasks) && slot.sessionId && !slot.closing && !slot.pumpEnded) {'));
+  // r223(接口 3.7 ③):常驻关、本进程账本里还有没有终态的排队消息时同样转空闲(holdForQueued),其余条件不变。
+  assert.ok(fin.includes('const holdForQueued = !slot.keepAlive && pendingHandoffs({ procId }).length > 0;'));
+  assert.ok(fin.includes('if ((slot.keepAlive || holdForBgTasks || holdForQueued) && slot.sessionId && !slot.closing && !slot.pumpEnded) {'));
   assert.ok(!fin.includes('if (slot.keepAlive && slot.sessionId && !slot.closing && !slot.pumpEnded) {'), '旧判据不应残留');
   assert.ok(/\} else \{\s*\n\s*try \{ input\.close\(\); \} catch \{\}\s*\n\s*\}/.test(fin), '其余情形照旧关输入');
 });

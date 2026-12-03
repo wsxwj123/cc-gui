@@ -1,0 +1,315 @@
+// check-r223-stop-queued:停回合与关进程遇到「交给命令行、还没有终态的排队消息」时的四处改动(r223 T5;接口 3.7)。
+// node tests/unit/check-r223-stop-queued.mjs
+// 前半段直接调真 applyStop(假槽 + 真交付账本):选择性停止有排队消息时不置关闭、空闲时不关流;兜底到点时活动段号已变 → 不中止、
+// 对停止时发过 stopTask 还没停下的任务再发一次、记日志;hard 停止先撤回再中断(逐条 / 带 cancel_queued 的中断两种),请求自带
+// cancel_queued 中断时不重复,没有排队消息时与改动前一样同步。后半段用 r151b 的 SDK 桩驱动真实 chatRoute 与消息泵:常驻关的
+// finalize 有排队消息时转空闲不关输入,编号都有终态后照常关;POST /api/chat 等待段强制中止旧进程之前先撤回它的无终态编号。
+// 不起命令行、不连网;HOME 指向 realpath(tmpdir) 下自建的临时目录,结束时只删它。
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { registerR151bSdkStub } from './helpers/r151b-sdk-stub.mjs';
+
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'r223-stop-queued-')));
+const HOME = join(TMP, 'home'); const BIN = join(TMP, 'bin'); const WORK = join(TMP, 'work');
+for (const d of [join(HOME, '.claude', 'sessions'), join(HOME, '.claude-gui'), BIN, WORK]) mkdirSync(d, { recursive: true });
+process.env.HOME = HOME; process.env.USERPROFILE = HOME; process.env.CGUI_DISABLE_FILE_WATCHER = '1';
+for (const k of Object.keys(process.env)) if (/^ANTHROPIC_/.test(k)) delete process.env[k];
+writeFileSync(join(BIN, 'claude'), '#!/bin/sh\ncase "$1" in\n  --version) echo "2.1.334 (Claude Code)";;\n  --help) echo "Usage: claude [options]";;\nesac\nexit 0\n');
+chmodSync(join(BIN, 'claude'), 0o755);
+process.env.PATH = `${BIN}:/usr/bin:/bin`;
+
+registerR151bSdkStub();
+const ctl = (globalThis.__r151bSdkControl = {});
+const sdkCalls = globalThis.__r151bSdkCalls;
+const { default: express } = await import('express');
+const chat = await import('../../server/routes/chat.js');
+const lg = await import('../../server/services/handoff-ledger.js');
+const anchor = await import('../../server/utils/message-anchor.js');
+const { applyStop, getActiveChatProcesses, closeAllPersistentProcesses } = chat;
+
+const results = [];
+async function check(name, fn) {
+  try { await fn(); results.push(true); console.log(`  ok  ${name}`); }
+  catch (e) { results.push(false); console.log(`  FAIL ${name}\n       ${String(e?.stack || e).split('\n').slice(0, 5).join('\n       ')}`); }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(pred, what, ms = 8000) {
+  for (const t = Date.now(); Date.now() - t < ms;) { const v = pred(); if (v) return v; await sleep(10); }
+  throw new Error(`等不到:${what}`);
+}
+
+// ── 前半段:真 applyStop + 假槽 ─────────────────────────────────────────────
+// 假槽只给 applyStop 用到的字段;不给 sessionId(不碰挂起卡片)。calls 记下对命令行的每个动作的先后。
+function fakeSlot(calls, extra = {}) {
+  return {
+    liveTasks: new Map(), turnEpoch: 1, reviveSeq: 0, idle: false,
+    query: {
+      interrupt: () => { calls.push('interrupt'); return Promise.resolve(); },
+      stopTask: (tid) => { calls.push(`stopTask ${tid}`); return Promise.resolve(); },
+    },
+    input: { close: () => calls.push('close') },
+    abort: { abort: () => calls.push('abort') },
+    ...extra,
+  };
+}
+const task = (kind, epoch, createdAt = Date.now()) => ({ kind, epoch, createdAt, toolUseId: null });
+// 本进程在账本里登记撤回函数,并交一条 later 编号(还没有终态)
+function queueOn(pid, calls, { cancel, interruptCancelQueued } = {}) {
+  const sid = randomUUID(); const uuid = randomUUID();
+  lg.registerSlot(pid, {
+    sessionId: sid,
+    cancel: cancel || ((u) => { calls.push(`cancel ${u === uuid ? 'U' : u}`); return Promise.resolve(true); }),
+    ...(interruptCancelQueued ? { interruptCancelQueued } : {}),
+  });
+  lg.beginHandoff(uuid, { sessionId: sid, procId: pid, priority: 'later' });
+  return uuid;
+}
+// 只截下 applyStop 挂的那一个兜底计时器(不让它真到点),由用例手动执行
+function captureStopTimer(run) {
+  const realSetTimeout = globalThis.setTimeout;
+  let captured = null;
+  globalThis.setTimeout = (fn, ms) => { captured = { fn, ms }; return { fake: true }; };
+  try { return { out: run(), timer: () => captured }; } finally { globalThis.setTimeout = realSetTimeout; }
+}
+function captureWarn(run) {
+  const realWarn = console.warn; const lines = [];
+  console.warn = (...args) => { lines.push(args.join(' ')); };
+  try { run(); } finally { console.warn = realWarn; }
+  return lines;
+}
+const clearStopTimer = (slot) => { if (slot.stopTimer && !slot.stopTimer.fake) clearTimeout(slot.stopTimer); slot.stopTimer = null; };
+
+console.log('[①选择性停止:有排队消息时不置关闭]');
+await check('在跑的回合 + 排队消息 → 照常发普通中断(声明了 cancel_queued 也不用)、挂兜底,但不置关闭;没有排队消息时照旧置关闭', () => {
+  lg.__resetHandoffLedger();
+  const calls = [];
+  const slot = fakeSlot(calls, { cliCapabilities: ['interrupt_cancel_queued_v1'] });
+  slot.query.request = () => { calls.push('request'); return Promise.resolve({}); };
+  queueOn('a1', calls);
+  const { out, timer } = captureStopTimer(() => applyStop(slot, 'a1', { hard: false, allTasks: false }));
+  assert.deepEqual(out, { ok: true });
+  assert.equal(slot.closing, undefined, '有排队消息:不置关闭');
+  assert.deepEqual(calls, ['interrupt'], '普通中断,不撤回、不发 cancel_queued');
+  assert.equal(timer()?.ms, 2000, '兜底照挂(无任务 2000ms)');
+  const calls2 = [];
+  const slot2 = fakeSlot(calls2);
+  captureStopTimer(() => applyStop(slot2, 'a1-none', { hard: false, allTasks: false }));
+  assert.equal(slot2.closing, true, '对照:账本里没有这个进程的排队消息 → 照旧置关闭');
+  const calls3 = [];
+  const slot3 = fakeSlot(calls3);
+  queueOn('a1-cq', calls3);
+  captureStopTimer(() => applyStop(slot3, 'a1-cq', { hard: false, allTasks: false, interrupt: () => { calls3.push('flags.interrupt'); return Promise.resolve(); } }));
+  assert.deepEqual([calls3, slot3.closing], [['flags.interrupt'], true], '停回合自带 cancel_queued 中断(r217 cancelQueued):那一下就取消了排队消息,照旧置关闭');
+});
+await check('空闲、无任务 + 排队消息 → 不关流、不中断;没有排队消息时照旧直接关流', () => {
+  lg.__resetHandoffLedger();
+  const calls = [];
+  const slot = fakeSlot(calls, { idle: true });
+  queueOn('a2', calls);
+  const { out, timer } = captureStopTimer(() => applyStop(slot, 'a2', { hard: false, allTasks: false }));
+  assert.deepEqual(out, { ok: true });
+  assert.deepEqual(calls, [], '什么都不做');
+  assert.equal(slot.closing, undefined);
+  assert.equal(timer(), null, '不挂兜底');
+  const calls2 = [];
+  const slot2 = fakeSlot(calls2, { idle: true });
+  applyStop(slot2, 'a2-none', { hard: false, allTasks: false });
+  assert.deepEqual([calls2, slot2.closing], [['close'], true], '对照:照旧关流');
+});
+
+console.log('[②选择性停止的兜底:活动段号变了不中止]');
+// 被停那一轮有一个子代理 T1(停止前创建,不听停止);停止后约 5 毫秒命令行开始排队那一轮(复活:复活次数加一),那一轮又起了子代理 T2
+function stoppedThenQueuedTurn({ revive }) {
+  lg.__resetHandoffLedger();
+  const calls = [];
+  const slot = fakeSlot(calls);
+  slot.liveTasks.set('T1', task('subagent', 1, Date.now() - 1000));
+  slot.liveTasks.set('T0', task('subagent', 1, Date.now() - 1000));
+  const L1 = queueOn('b1', calls);
+  const { timer } = captureStopTimer(() => applyStop(slot, 'b1', { hard: false, allTasks: false }));
+  assert.equal(timer()?.ms, 3000, '有任务 3000ms');
+  slot.lastResultAt = Date.now() + 1; // 被停那一轮的中断结果
+  slot.liveTasks.delete('T0'); // T0 听了停止
+  if (revive) {
+    lg.noteLifecycle({ type: 'command_lifecycle', command_uuid: L1, state: 'started' });
+    slot.reviveSeq += 1; // 消息泵的复活守卫:命令行自己开始的排队那一轮 = 新的一段
+    slot.liveTasks.set('T2', task('subagent', 1, Date.now() + 5)); // 排队那一轮起的子代理,回合代数相同
+  }
+  calls.length = 0;
+  const lines = captureWarn(() => timer().fn());
+  return { calls, lines, slot };
+}
+await check('段号已变 → 不中止、不关输入;只对停止时发过 stopTask、还没停下的 T1 再发一次(不碰排队那一轮的 T2);记一行日志', () => {
+  const { calls, lines, slot } = stoppedThenQueuedTurn({ revive: true });
+  assert.deepEqual(calls, ['stopTask T1']);
+  assert.deepEqual(lines, ['[chat] stop(b1): queued turn started, abort skipped']);
+  assert.equal(slot.stopTimer, null);
+});
+await check('对照:段号没变(排队那一轮没开始)、被停那一轮的子代理没停净 → 照旧中止并关输入、不记那行日志', () => {
+  const { calls, lines } = stoppedThenQueuedTurn({ revive: false });
+  assert.deepEqual(calls, ['abort', 'close']);
+  assert.equal(lines.some((l) => l.includes('queued turn started')), false);
+});
+await check('段号已变但被停那一轮已停净、也没有别的活任务 → 与改动前一样静默结束(不再发 stopTask、不记日志)', () => {
+  lg.__resetHandoffLedger();
+  const calls = [];
+  const slot = fakeSlot(calls);
+  queueOn('b2', calls);
+  const { timer } = captureStopTimer(() => applyStop(slot, 'b2', { hard: false, allTasks: false }));
+  slot.lastResultAt = Date.now() + 1;
+  slot.reviveSeq += 1;
+  calls.length = 0;
+  const lines = captureWarn(() => timer().fn());
+  assert.deepEqual([calls, lines], [[], []]);
+});
+
+console.log('[hard 停止:中断之前先撤回]');
+await check('不支持 cancel_queued → 先 stopTask、再逐条撤回,撤回有结论之后才中断、挂兜底;撤回成功的登记撤回', async () => {
+  lg.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
+  const calls = [];
+  const slot = fakeSlot(calls);
+  slot.liveTasks.set('T1', task('subagent', 1));
+  const U = queueOn('h1', calls);
+  const out = applyStop(slot, 'h1', { hard: true, allTasks: false });
+  assert.deepEqual(out, { ok: true });
+  assert.equal(slot.closing, true);
+  assert.deepEqual(calls, ['stopTask T1', 'cancel U'], '同步段:stopTask 在前,撤回已发出,中断还没发');
+  assert.equal(slot.stopTimer, undefined, '兜底还没挂');
+  await waitFor(() => slot.stopTimer, '撤回之后挂上兜底', 3000);
+  clearStopTimer(slot);
+  assert.deepEqual(calls, ['stopTask T1', 'cancel U', 'interrupt']);
+  assert.equal(lg.handoffVerdictOf(U), 'cancelled');
+  assert.equal(anchor.isMessageWithdrawn(U), true);
+});
+await check('声明了 interrupt_cancel_queued_v1 且有 request → 撤回用带 cancel_queued 的中断(回执列出的算撤回成功,不再逐条),之后照常发自己的中断', async () => {
+  lg.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
+  const calls = [];
+  const slot = fakeSlot(calls, { cliCapabilities: ['interrupt_cancel_queued_v1'] });
+  let U = null;
+  slot.query.request = (r) => { calls.push(`request ${r.subtype} cancel_queued=${r.cancel_queued}`); return Promise.resolve({ still_queued: [], cancelled: [U] }); };
+  U = queueOn('h2', calls, { interruptCancelQueued: () => slot.query.request({ subtype: 'interrupt', cancel_queued: true }) });
+  applyStop(slot, 'h2', { hard: true, allTasks: false });
+  assert.deepEqual(calls, ['request interrupt cancel_queued=true']);
+  await waitFor(() => slot.stopTimer, '撤回之后挂上兜底', 3000);
+  clearStopTimer(slot);
+  assert.deepEqual(calls, ['request interrupt cancel_queued=true', 'interrupt']);
+  assert.equal(anchor.isMessageWithdrawn(U), true);
+});
+await check('撤回到点没结论(1.5 秒)→ 照样中断、挂兜底,不会因为撤回卡住而不停', async () => {
+  lg.__resetHandoffLedger();
+  const calls = [];
+  const slot = fakeSlot(calls);
+  queueOn('h3', calls, { cancel: () => { calls.push('cancel'); return new Promise(() => {}); } });
+  const t0 = Date.now();
+  applyStop(slot, 'h3', { hard: true, allTasks: false });
+  await waitFor(() => slot.stopTimer, '到点后挂上兜底', 4000);
+  clearStopTimer(slot);
+  const ms = Date.now() - t0;
+  assert.ok(ms >= 1400 && ms < 2500, `撤回最多等约 1.5 秒(${ms}ms)`);
+  assert.deepEqual(calls, ['cancel', 'interrupt']);
+});
+await check('停回合请求自带 cancel_queued 中断(r217 cancelQueued)→ 不另撤回,同步发它、挂兜底(与改动前相同);没有排队消息时同步中断', () => {
+  lg.__resetHandoffLedger();
+  const calls = [];
+  const slot = fakeSlot(calls);
+  queueOn('h4', calls);
+  applyStop(slot, 'h4', { hard: true, allTasks: false, interrupt: () => { calls.push('flags.interrupt'); return Promise.resolve(); } });
+  assert.deepEqual(calls, ['flags.interrupt']);
+  assert.ok(slot.stopTimer, '兜底同步挂上');
+  clearStopTimer(slot);
+  const calls2 = [];
+  const slot2 = fakeSlot(calls2);
+  applyStop(slot2, 'h4-none', { hard: true, allTasks: false });
+  assert.deepEqual(calls2, ['interrupt']);
+  assert.ok(slot2.stopTimer, '兜底同步挂上');
+  clearStopTimer(slot2);
+  const calls3 = [];
+  const slot3 = fakeSlot(calls3, { idle: true });
+  queueOn('h5', calls3);
+  applyStop(slot3, 'h5', { hard: true, allTasks: false });
+  assert.deepEqual(calls3, ['cancel U'], '空闲、无任务:先撤回,还没关流');
+  return waitFor(() => calls3.includes('close'), '撤回之后关流', 3000).then(() => assert.deepEqual(calls3, ['cancel U', 'close']));
+});
+
+console.log('[真实 chatRoute + 消息泵(SDK 桩)]');
+const gates = new Map();
+const gate = (name) => {
+  if (!gates.has(name)) { let open; const p = new Promise((r) => { open = r; }); gates.set(name, { p, open }); }
+  return gates.get(name);
+};
+const textOf = (input) => JSON.stringify(input?.message?.content ?? '');
+ctl.reply = (input) => { const m = /\[W:([a-z0-9]+)\]/.exec(textOf(input)); return m ? gate(m[1]).p.then(() => 'ok') : 'ok'; };
+let afterResultPlan = null; // 结果之后由桩吐的事件(模拟命令行自己开始排着的消息),用一次即清
+ctl.afterResult = () => { const plan = afterResultPlan; afterResultPlan = null; return plan; };
+const app = express(); app.use(express.json()); app.use('/api', chat.default);
+const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+const api = async (path, body) => {
+  const r = await fetch(`http://127.0.0.1:${server.address().port}/api${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  return { status: r.status, body: await r.json() };
+};
+const BODY = (extra) => ({ prompt: 'x', cwd: WORK, model: 'r223-model', permissionMode: 'default', keepAlive: true, promptSuggestions: false, ...extra });
+const snap = (pid) => getActiveChatProcesses().find((p) => p.pid === pid);
+async function startTurn(gateName, extra) {
+  const first = await api('/chat', BODY({ prompt: `首条 [W:${gateName}]`, ...extra }));
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const pid = first.body.pid;
+  const sid = await waitFor(() => snap(pid)?.sessionId, '拿到会话编号');
+  return { pid, sid, record: sdkCalls.at(-1) };
+}
+
+await check('常驻关:收尾时还有排队消息 → 转空闲、不关输入;排队那一轮开始(复活)跑完、编号都有终态后照常关', async () => {
+  lg.__resetHandoffLedger();
+  const { pid, sid } = await startTurn('a1', { keepAlive: false });
+  const L1 = randomUUID();
+  const q = await api('/chat/queue', { sessionId: sid, uuid: L1, content: '排队的 [W:q1]' });
+  assert.equal(q.status, 200, JSON.stringify(q.body));
+  afterResultPlan = (async function* () { await gate('s1').p; yield { type: 'command_lifecycle', command_uuid: L1, state: 'started' }; })();
+  gate('a1').open();
+  await waitFor(() => snap(pid)?.idle, '首轮收尾后转空闲(改动前常驻关会直接关输入、不转空闲)');
+  await sleep(1300); // 跨过一次收尾后挂的检查(1 秒):还有排队消息,不关
+  assert.deepEqual([snap(pid).idle, snap(pid).usable], [true, true], '空闲、输入没关');
+  gate('s1').open();
+  await waitFor(() => snap(pid)?.busy, '排队那一轮开始:复活转忙');
+  gate('q1').open();
+  await waitFor(() => !snap(pid) || !snap(pid).usable, '排队那一轮收尾:编号都有终态,照常关输入');
+});
+await check('常驻关:空闲等着的排队消息被撤回(编号有了终态)→ 之后的检查照常关输入', async () => {
+  lg.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
+  const { pid, sid } = await startTurn('a2', { keepAlive: false });
+  const L2 = randomUUID();
+  const q = await api('/chat/queue', { sessionId: sid, uuid: L2, content: '排队的 [W:never2]' });
+  assert.equal(q.status, 200, JSON.stringify(q.body));
+  gate('a2').open();
+  await waitFor(() => snap(pid)?.idle, '首轮收尾后转空闲');
+  await sleep(1300);
+  assert.equal(snap(pid).usable, true, '排队消息还在:不关');
+  lg.registerSlot(pid, { cancel: () => true }); // 桩没有 cancelAsyncMessage:换成命令行收下撤回的样子
+  const w = await api('/chat/queue/withdraw', { sessionId: sid, uuids: [L2] });
+  assert.deepEqual(w.body.cancelled, [L2], JSON.stringify(w.body));
+  await waitFor(() => !snap(pid) || !snap(pid).usable, '撤回之后的检查关输入', 4000);
+});
+await check('等待段:同会话旧进程到点仍在忙、要强制中止 → 先撤回它无终态的编号(这里是 /api/chat/steer 交的),再中止', async () => {
+  lg.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
+  const { pid, sid, record } = await startTurn('w1');
+  const N1 = randomUUID();
+  const s = await api('/chat/steer', { sessionId: sid, uuid: N1, content: '并入的一条' });
+  assert.equal(s.status, 200, JSON.stringify(s.body));
+  const order = [];
+  lg.registerSlot(pid, { cancel: (u) => { order.push(u === N1 ? 'cancel N1' : `cancel ${u}`); return true; } });
+  record.options.abortController.signal.addEventListener('abort', () => order.push('abort'), { once: true });
+  const r = await api('/chat', BODY({ sessionId: sid, prompt: '又发一条' }));
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.notEqual(r.body.pid, pid, '旧进程被中止,另起了新进程');
+  assert.deepEqual(order, ['cancel N1', 'abort']);
+  assert.equal(lg.handoffVerdictOf(N1), 'cancelled');
+});
+
+closeAllPersistentProcesses();
+await new Promise((resolve) => server.close(resolve));
+rmSync(TMP, { recursive: true, force: true }); // 只删本次 mkdtemp 建的临时目录
+const failed = results.filter((ok) => !ok).length;
+console.log(`\ncheck-r223-stop-queued: ${results.length - failed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

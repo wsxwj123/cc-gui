@@ -203,6 +203,11 @@ green('E1-8 chat.js 停止链路两段计时器逐字未改(按 /stop、/stop-ta
     'if (t && (t.epoch | 0) === selEpoch) liveStoppable++;',
     "else if (t && typeof t.epoch === 'number' && Date.now() - (t.createdAt || 0) < LIVE_TASK_FRESH_MS) liveCrossEpoch++;",
     '}', 'if (settled && liveStoppable === 0) return;',
+    // r223(接口 3.7 ②):活动段号已不是停止时那一段(命令行在被停那一轮之后自己开始了排着的消息)→ 不中止,只对停止时发过
+    // stopTask、还没停下的任务再发一次并记日志。这个早退是方案要求加的,条件、动作与日志同样逐字锁。
+    'if (activitySegment(slot) !== stopSegment) {', 'for (const tid of stoppableTasks) {',
+    'if (slot.liveTasks?.has(tid)) { try { slot.query?.stopTask?.(tid)?.catch?.(() => {}); } catch {} }', '}',
+    'console.warn(`[chat] stop(${pid}): queued turn started, abort skipped`);', 'return;', '}',
     'if (shouldSuppressAbort({ liveShell, liveCrossEpoch, allTasks })) {', LOG, 'return;', '}',
     ...ABORT, WINDOW,
   ]);
@@ -213,6 +218,7 @@ green('E1-8 chat.js 停止链路两段计时器逐字未改(按 /stop、/stop-ta
       : `${path}计时器段被改了:interrupt → 2s/3s 计时器 → settled 判据 → abort 兜底,段内一个字都不许动`);
   }
   assert.equal(count(seg, 'const stopAt = Date.now();'), 1, 'settled 判据比的 stopAt 必须仍在停止时刻取');
+  assert.equal(count(seg, 'const stopSegment = slot.stoppedSegment;'), 1, 'r223:兜底比对的活动段号必须在停止时刻取');
   assert.equal(count(seg, 'const { shellTasks, stoppableTasks, keptTasks } = partitionStopTasks(slot.liveTasks, slot.turnEpoch, allTasks);'), 1,
     '任务分组是 hadTasks 与待停清单的来源,入参不许改');
   assert.equal(count(seg, 'const hadTasks = shellTasks.length + stoppableTasks.length + keptTasks.length > 0;'), 1,
