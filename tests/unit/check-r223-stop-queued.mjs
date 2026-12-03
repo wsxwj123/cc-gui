@@ -440,6 +440,27 @@ await check('等待段:同会话旧进程到点仍在忙、要强制中止 → �
   assert.deepEqual(order, ['cancel N1', 'abort']);
   assert.equal(lg.handoffVerdictOf(N1), 'cancelled');
 });
+// r223 小修(主会话裁定):等待段只逐条撤回。带 cancel_queued 的中断会在得知排队那一轮有没有开始之前就把它打断,命令行声明了
+// interrupt_cancel_queued_v1、查询对象也有 request 方法时同样不用(改动前这种情形先发那一下中断)。
+await check('等待段:命令行声明了 interrupt_cancel_queued_v1 且有 request 方法 → 仍逐条撤回、不发带 cancel_queued 的中断,再中止', async () => {
+  lg.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
+  const order = [];
+  ctl.initCapabilities = ['interrupt_cancel_queued_v1'];
+  ctl.request = (_record, req) => { order.push(`request ${req.subtype} cancel_queued=${req.cancel_queued === true}`); return Promise.resolve({ cancelled: [], still_queued: [] }); };
+  try {
+    const { pid, sid, record } = await startTurn('w4');
+    const N4 = randomUUID();
+    const s = await api('/chat/steer', { sessionId: sid, uuid: N4, content: '并入的一条' });
+    assert.equal(s.status, 200, JSON.stringify(s.body));
+    lg.registerSlot(pid, { cancel: (u) => { order.push(u === N4 ? 'cancel N4' : `cancel ${u}`); return true; } });
+    record.options.abortController.signal.addEventListener('abort', () => order.push('abort'), { once: true });
+    const r = await api('/chat', BODY({ sessionId: sid, prompt: '又发一条' }));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.notEqual(r.body.pid, pid, '旧进程被中止,另起了新进程');
+    assert.deepEqual(order, ['cancel N4', 'abort']);
+    assert.equal(lg.handoffVerdictOf(N4), 'cancelled');
+  } finally { delete ctl.initCapabilities; delete ctl.request; }
+});
 // r223 修(审查建议 1):撤回结果里有 started,或撤回之后会话有了无终态 later 编号 → 不中止旧进程,用户请求回 409 queued-turn-running
 async function waitSectionRace(gateName, onCancel) {
   lg.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();

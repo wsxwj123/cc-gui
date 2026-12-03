@@ -3092,12 +3092,13 @@ async function handleChatPost(req, res) {
     // 内部回合不中止用户回合)。要中止的正是内部回合自己的槽、又还没进入关闭 → 让出(409),不中止。
     const abortForbiddenNow = () => heldByOther() || (!internal && !!lingering?.internalTurn && !lingering.closing);
     let abortForbidden = abortForbiddenNow();
-    // r223(接口 3.7):强制中止之前先撤回它交给命令行、还没有终态的编号,做法同 hard 停回合(声明了 interrupt_cancel_queued_v1 且有
-    // request 方法 → 带 cancel_queued 的中断,否则逐条 cancelAsyncMessage;整体最多 1.5 秒)。中止只留 enqueue、命令行不再处理它们
-    // (调研 R5);先撤回,它们有 cancelled 终态,页面转回本地待发(调研 R19)。撤回让出过事件循环,回来按同一条件再核对一次。
-    if (lingering && !abortForbidden && pendingHandoffs({ procId: lingering.runId }).length) {
-      const useInterrupt = !!lingering.cliCapabilities?.includes('interrupt_cancel_queued_v1') && typeof lingering.query?.request === 'function';
-      const withdrawn = await withdrawPendingOfSlot(lingering.runId, { useInterrupt });
+    // r223(接口 3.7):强制中止之前先撤回它交给命令行、还没有终态的编号:逐条 cancelAsyncMessage(并行,整体最多 1.5 秒),不发带
+    // cancel_queued 的中断 —— 这里要先知道排队那一轮有没有开始(见 started 就不中止、回 409),带 cancel_queued 的中断在得知之前就会
+    // 把命令行刚开始的那一轮打断(hard 停回合照旧用它)。中止只留 enqueue、命令行不再处理它们(调研 R5);先撤回,它们有 cancelled
+    // 终态,页面转回本地待发(调研 R19)。撤回让出过事件循环,回来按同一条件再核对一次。
+    const lingeringQueued = lingering && !abortForbidden ? pendingHandoffs({ procId: lingering.runId }) : [];
+    if (lingeringQueued.length) {
+      const withdrawn = await withdrawUuidsOfSlot(lingering.runId, lingeringQueued);
       // r223 修:撤回期间命令行已开始其中的消息(started),或撤回后会话又有排队回合在跑 / 无终态 later 编号(撤回让出过事件循环)
       // → 不中止旧进程:那一轮已经开始,中止了不能重发。用户请求回 409 queued-turn-running(记「用户在等」),内部回合回 CHAT_SESSION_BUSY。
       if (withdrawn.started.length || sessionHasQueuedWork(activeProcesses, sessionId)) return rejectQueuedWork();
