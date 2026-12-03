@@ -676,10 +676,12 @@ persistQueueSnapshot(recoveredQueueMap);
 // ── r223:命令行自带消息队列的状态机(接口 3.9;请求与纯决策在 utils/nativeQueue.js)─────────────────────────────
 // 「本页面撤回在途」的交付编号:这些编号的 cancelled 推送由撤回接口的应答处理,推送忽略(接口 3.9.5)。
 const pageWithdrawing = new Set();
-// 被动取消转回本地待发的条目记下的旧交付编号上限(formerDeliveryUuids,只给回退并入气泡时认条目用;保留最近的几个)。
+// 已交付条目去掉 delivery、仍留在队列里时记下的旧交付编号上限(formerDeliveryUuids,只给回退并入气泡时认条目用;保留最近的几个)。
 const FORMER_DELIVERY_MAX = 8;
-// 已交付条目被动转回本地待发(cancelled 推送,或核对结论为全部已取消)时要记下的编号:已记的加这次的当前编号与 prev,
-// 去重后保留最近 FORMER_DELIVERY_MAX 个。回退并入气泡时 dropRolledBackSteer 靠它按并入编号认出这条,免得它被再发一遍。
+// 已交付条目去掉 delivery、仍留在队列里(转本地待发或人工复核)时要记下的编号:已记的加这次的当前编号与 prev,去重后保留最近
+// FORMER_DELIVERY_MAX 个。回退并入气泡时 dropRolledBackSteer 靠它按并入编号认出这条,免得它被再发一遍。只有两处调用:
+// setQueueDelivery 的 delivery:null(应答、核对、撤回、⚡、切设置、转人工复核都经它改写)与 cancelled 推送(applyQueueLifecycle
+// 在同一次写入里按当前编号或 prev 找条目,不经 setQueueDelivery)。
 const formerUuidsOnLocal = (item) => {
   const former = Array.isArray(item?.formerDeliveryUuids) ? item.formerDeliveryUuids : [];
   return [...new Set([...former, ...deliveryUuids(item)])].slice(-FORMER_DELIVERY_MAX);
@@ -2822,7 +2824,7 @@ export const useStore = create((set, get) => ({
   }),
   isPageWithdrawing: (uuid) => pageWithdrawing.has(uuid),
   // 比对并改写(接口 3.9.10):只在条目仍在、delivery.uuid === expect.uuid、state === expect.state 时改写。change:{ remove:true } 移除;
-  // 否则 delivery(null = 去掉,转本地待发;对象 = 合并进当前 delivery)与 fields(并进条目,值为 undefined 的删掉)。推送已先改了
+  // 否则 delivery(null = 去掉,转本地待发或人工复核,并记下交过的编号;对象 = 合并进当前 delivery)与 fields(并进条目,值为 undefined 的删掉)。推送已先改了
   // 状态(编号相同、状态不同)时只在给了 change.pid 时补记 pid。改写后按 orderQueue 排序、先落盘核验。返回 'applied' | 'pid-only' | 'stale'。
   setQueueDelivery: (sessionKey, queueId, expect, change = {}) => {
     let result = 'stale';
@@ -2836,8 +2838,11 @@ export const useStore = create((set, get) => ({
       result = 'applied';
       if (change.remove) return null;
       const next = withFields(item, change.fields);
-      if (change.delivery === null) delete next.delivery;
-      else if (change.delivery) next.delivery = { ...item.delivery, ...change.delivery };
+      if (change.delivery === null) {
+        // 去掉 delivery、条目仍留在队列里的转移都经过这里,一律记下交过的编号(回退并入气泡时 dropRolledBackSteer 认条目用)。
+        delete next.delivery;
+        next.formerDeliveryUuids = formerUuidsOnLocal(item);
+      } else if (change.delivery) next.delivery = { ...item.delivery, ...change.delivery };
       return next;
     });
     return ok ? result : 'stale';
@@ -3073,8 +3078,9 @@ export const useStore = create((set, get) => ({
       reconcileHolds.delete(it.queueId);
       const change = decision.action === 'remove' ? { remove: true }
         : decision.action === 'queued' ? { delivery: { uuid: decision.uuid, prev: mine.filter((id) => id !== decision.uuid), state: it.delivery.mode === 'now' ? 'steering' : 'queued' } }
-          // 全部已取消 → 本地待发:与 cancelled 推送一样记下交过的编号(推送没收到、靠核对得出取消时,回退照样认得出这条)。
-          : decision.action === 'local' ? { delivery: null, fields: { formerDeliveryUuids: formerUuidsOnLocal(it) } }
+          // 全部已取消 → 本地待发;只有已取消与 absent、会话安静 → 本地待发并记 fromReconcile。两种都由 setQueueDelivery 记下交过的编号
+          // (推送没收到、靠核对得出时,回退照样认得出这条)。
+          : decision.action === 'local' ? { delivery: null }
             : { delivery: null, fields: { fromReconcile: { uuids: decision.recheckUuids, since } } };
       get().setQueueDelivery(sessionKey, it.queueId, expect, change);
     }

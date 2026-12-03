@@ -4,6 +4,7 @@
 //   F 推送 queue-lifecycle 四种状态(含 prev 里的编号、closing:true、本页面撤回在途时 cancelled 被忽略)。
 //   G 比对并改写:推送先到、应答后到(只补记 pid;已移除的不复活)。
 //   H 已交付条目拒删;两个会话标记的设置与清除;切设置撤回;⚡ / Cmd+Enter / 删除 / 核对 / 再核。
+//   各处去掉 delivery、条目仍留在队列里(本地待发或人工复核)时都记下交过的编号(formerDeliveryUuids,回退并入气泡时认条目用)。
 // node tests/unit/check-r223-store-delivery.mjs
 import assert from 'node:assert/strict';
 
@@ -86,13 +87,15 @@ const urls = () => calls.map((c) => c.url);
   reset({ '/api/chat/queue': () => reply(409, { ok: false, code: 'no-active-turn' }) });
   seed('s-e4', [{ queueId: 'a', text: 'a' }]);
   eq(await st().deliverQueued('s-e4', { turnActive: true }), { delivered: 0, stop: 'local', code: 'no-active-turn' }, 'E4:409 no-active-turn → 本地待发,告诉调用方查排空');
-  eq(q('s-e4')[0], { queueId: 'a', text: 'a' }, 'E4:delivery 去掉');
+  const e4FirstUuid = calls[0].body.uuid;
+  eq(q('s-e4')[0], { queueId: 'a', text: 'a', formerDeliveryUuids: [e4FirstUuid] }, 'E4:delivery 去掉,记下交过的编号');
   reset({ '/api/chat/queue': () => reply(400, { ok: false, code: 'invalid-queue-request', error: '排队请求参数无效' }) });
   await st().deliverQueued('s-e4', { turnActive: true });
-  eq(q('s-e4')[0], { queueId: 'a', text: 'a', steerState: 'needs-review', holdReason: { code: 'delivery-rejected', detail: '排队请求参数无效' } }, 'E4:400 → 人工复核 delivery-rejected');
+  eq(q('s-e4')[0], { queueId: 'a', text: 'a', formerDeliveryUuids: [e4FirstUuid, calls[0].body.uuid], steerState: 'needs-review', holdReason: { code: 'delivery-rejected', detail: '排队请求参数无效' } },
+    'E4:400 → 人工复核 delivery-rejected,前后两次交过的编号都记下');
 
   for (const [withdrawBody, expectQueue, label] of [
-    [{ ok: true, beforeHandoff: [], cancelled: ['X'], started: [], unknown: [] }, (u) => [{ queueId: 'a', text: 'a' }], '撤回成功 → 本地待发'],
+    [{ ok: true, beforeHandoff: [], cancelled: ['X'], started: [], unknown: [] }, (u) => [{ queueId: 'a', text: 'a', formerDeliveryUuids: [u] }], '撤回成功 → 本地待发(记下交过的编号)'],
     [{ ok: true, beforeHandoff: [], cancelled: [], started: ['X'], unknown: [] }, () => [], '已开始 → 移除'],
     [{ ok: true, beforeHandoff: [], cancelled: [], started: [], unknown: ['X'] }, (u) => [{ queueId: 'a', text: 'a', delivery: { uuid: u, prev: [], mode: 'later', pid: null, at: 0, state: 'reconcile' } }], '没确认 → reconcile'],
   ]) {
@@ -142,6 +145,7 @@ const urls = () => calls.map((c) => c.url);
   eq(st().applyQueueLifecycle({ sessionId: sid, uuid: U(24), state: 'cancelled' }).action, 'local', 'F cancelled(被动)→ 本地待发');
   eq(q(sid).map((it) => it.queueId), ['p', 'c', 'z'], 'F:转回本地待发的排在已交付之后');
   ok(!q(sid)[2].delivery, 'F:被动取消的去掉 delivery');
+  eq(q(sid)[2].formerDeliveryUuids, [U(24)], 'F:被动取消转本地待发时记下交过的编号');
   st().applyQueueLifecycle({ sessionId: sid, uuid: U(22), state: 'started', kind: 'turn' });
   ok(!q(sid).some((it) => it.queueId === 'p'), 'F started:prev 里的编号开始处理也移除条目');
 
@@ -185,7 +189,7 @@ const urls = () => calls.map((c) => c.url);
   eq(st().setQueueDelivery('s-g3', 'a', { uuid: U(41), state: 'queued' }, { remove: true }), 'stale', 'G:编号不同 → 不改');
   eq(st().setQueueDelivery('s-g3', 'a', { uuid: U(40), state: 'sending' }, { delivery: { state: 'queued' } }), 'stale', 'G:状态已变且没给 pid → 不改');
   eq(st().setQueueDelivery('s-g3', 'a', { uuid: U(40), state: 'queued' }, { delivery: null, fields: { fromReconcile: { uuids: [U(40)], since: 1 } } }), 'applied', 'G:比对相符 → 改写');
-  eq(q('s-g3')[0], { queueId: 'a', text: 'a', fromReconcile: { uuids: [U(40)], since: 1 } }, 'G:去掉 delivery、并入字段');
+  eq(q('s-g3')[0], { queueId: 'a', text: 'a', fromReconcile: { uuids: [U(40)], since: 1 }, formerDeliveryUuids: [U(40)] }, 'G:去掉 delivery、并入字段,并记下交过的编号');
 }
 
 // ── H 拒删、标记、切设置、⚡、Cmd+Enter、删除、核对、再核 ──────────────────────────
@@ -203,6 +207,7 @@ const urls = () => calls.map((c) => c.url);
   const res = await st().markSettingsChangedMidTurn('s-set');
   eq(res.map((r) => r.outcome), ['withdrawn', 'withdrawn'], 'H 切设置:两条 queued 都撤回');
   eq(q('s-set').map((it) => [it.queueId, it.delivery?.state || 'local']), [['n', 'steering'], ['a', 'local'], ['b', 'local']], 'H 切设置:queued → 本地待发,steering 不动');
+  eq(q('s-set').filter((it) => !it.delivery).map((it) => it.formerDeliveryUuids), [[U(61)], [U(62)]], 'H 切设置:撤回成功转本地待发时记下交过的编号');
   ok(st().settingsChangedMidTurn['s-set'] === true, 'H 标记:回合中切过设置已记');
   reset({ '/api/chat/queue': () => reply(200, { ok: true, accepted: true, pid: '1' }) });
   eq((await st().deliverQueued('s-set', { turnActive: true })).stop, 'settings', 'H 切设置:标记在时交付器不交');
@@ -215,7 +220,7 @@ const urls = () => calls.map((c) => c.url);
   });
   seed('s-set2', [{ queueId: 'a', text: 'a' }]);
   eq((await st().deliverQueued('s-set2', { turnActive: true })).stop, 'settings', 'H 切设置:应答 200 时标记在 → 立即撤回');
-  eq([urls(), q('s-set2')], [['/api/chat/queue', '/api/chat/queue/withdraw'], [{ queueId: 'a', text: 'a' }]], 'H 切设置:撤回后回到本地待发');
+  eq([urls(), q('s-set2')], [['/api/chat/queue', '/api/chat/queue/withdraw'], [{ queueId: 'a', text: 'a', formerDeliveryUuids: [calls[0].body.uuid] }]], 'H 切设置:撤回后回到本地待发,记下交过的编号');
   st().clearTurnFlags('s-set2');
 
   // ⚡ 已交付队首
@@ -223,6 +228,7 @@ const urls = () => calls.map((c) => c.url);
     [200, { ok: true, promoted: true, pid: '9' }, (it, u2) => it.delivery.uuid === u2 && it.delivery.state === 'steering' && it.delivery.mode === 'now' && it.delivery.prev.length === 0 && it.queueId === 'b', '200 → { uuid:U2, prev:[], mode:now, steering }'],
     [409, { ok: false, code: 'queue-id-conflict' }, (it) => it.delivery.uuid === U(71) && it.delivery.state === 'queued' && it.delivery.prev.length === 0, '409 编号冲突 → 恢复 queued(旧编号)'],
     [409, { ok: false, code: 'queue-item-unknown' }, (it) => it.delivery.uuid === U(71) && it.delivery.state === 'reconcile', '409 服务端没有记录 → reconcile(只留 U 与原 prev)'],
+    [409, { ok: false, code: 'no-active-turn' }, (it, u2) => !it.delivery && JSON.stringify(it.formerDeliveryUuids) === JSON.stringify([u2, U(71)]), '409 没有在跑的回合 → 本地待发,记下 U2 与 U'],
   ]) {
     let mid = null;
     reset({ '/api/chat/queue/promote': (b) => { mid = { ...q('s-p').find((x) => x.queueId === 'b').delivery }; return reply(status, body); } });
@@ -243,7 +249,7 @@ const urls = () => calls.map((c) => c.url);
   ok(isMsgUuid(calls[0].body.uuid) && calls[0].url === '/api/chat/steer', 'H Cmd+Enter:以新编号调 /api/chat/steer');
   reset({ '/api/chat/steer': () => reply(409, { ok: false, code: 'no-active-turn' }) });
   seed('s-n2', [{ queueId: 'c', text: 'c' }]);
-  eq([(await st().steerNowQueued('s-n2', 'c')).outcome, q('s-n2')], ['local', [{ queueId: 'c', text: 'c' }]], 'H Cmd+Enter:409 → 本地待发');
+  eq([(await st().steerNowQueued('s-n2', 'c')).outcome, q('s-n2')], ['local', [{ queueId: 'c', text: 'c', formerDeliveryUuids: [calls[0].body.uuid] }]], 'H Cmd+Enter:409 → 本地待发,记下交过的编号');
 
   // 删除已交付条目;删除 reconcile 条目
   for (const [arr, expectLen, outcome] of [['cancelled', 0, 'withdrawn'], ['started', 0, 'started'], ['unknown', 1, 'unknown']]) {
@@ -278,6 +284,10 @@ const urls = () => calls.map((c) => c.url);
     [['q', [U(102), [U(101)], 'queued']], ['can', 'local'], ['abs', { uuids: [U(104)], since: 1000 }]], 'H 核对:已处理移除、queued 恢复(其余编号进 prev)、全部取消转本地、absent 记 fromReconcile');
   eq(q('s-r').find((it) => it.queueId === 'can'), { queueId: 'can', text: 'can', formerDeliveryUuids: [U(103)] },
     'H 核对:全部取消转本地待发时与 cancelled 推送一样记下交过的编号(回退并入气泡时靠它认出这条)');
+  eq(q('s-r').find((it) => it.queueId === 'abs'), { queueId: 'abs', text: 'abs', fromReconcile: { uuids: [U(104)], since: 1000 }, formerDeliveryUuids: [U(104), U(105)] },
+    'H 核对:只有已取消与 absent、会话安静转本地待发(带 fromReconcile)时也记下交过的编号');
+  ok(st().dropRolledBackSteer('s-r', U(104)) && !q('s-r').some((it) => it.queueId === 'abs'),
+    'H 核对:回退并入气泡时按交过的编号认出这条(带 fromReconcile 的本地待发)并丢掉,不会再核后重发');
 
   seed('s-r2', [D('a', U(110), 'reconcile')]);
   statusBody = { ok: true, sessionQuiet: false, busyBy: 'cli', items: [{ uuid: U(110), verdict: 'absent' }] };
@@ -292,7 +302,7 @@ const urls = () => calls.map((c) => c.url);
   ok(calls.length === n, 'H 核对:5000 毫秒内不重复查');
   now += 5001;
   await st().reconcileQueue('s-r2', { cwd: '/w' });
-  eq(q('s-r2')[0], { queueId: 'a', text: 'a', steerState: 'needs-review', holdReason: { code: 'delivery-unconfirmed' } }, 'H 核对:第 12 次 → 人工复核');
+  eq(q('s-r2')[0], { queueId: 'a', text: 'a', formerDeliveryUuids: [U(110)], steerState: 'needs-review', holdReason: { code: 'delivery-unconfirmed' } }, 'H 核对:第 12 次 → 人工复核,记下交过的编号');
 
   // 再核(主会话裁定②):回合进行中交付器遇 fromReconcile 先停下 —— 不查核对接口、不交付,也不越过它交后面的本地待发条目;
   // 会话空闲后由排空在发出前再核(recheckFromReconcile):不安静 → 暂不发;安静且 absent → 可发。
