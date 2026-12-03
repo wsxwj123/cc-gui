@@ -22,7 +22,7 @@ globalThis.localStorage = {
 };
 
 const {
-  isSteerBarrier, firstDrainableIndex, firstSteerableIndex, steerBlockReason, reconcileSteered, stripSteerState,
+  isSteerBarrier, firstDrainableIndex, firstSteerableIndex, steerBlockReason, stripSteerState,
 } = await import('../../client/src/utils/steerQueue.js');
 const { useStore, RUN_ID } = await import('../../client/src/stores/sessionStore.js');
 
@@ -41,14 +41,7 @@ const ok = (c, m) => { assert.ok(c, m); checks++; };
   eq(steerBlockReason([plain]), null, 'S1:普通队首照旧可并入');
   const kept = { queueId: 'q-kept', text: 'k', steerState: 'kept' };
   eq(steerBlockReason([kept, bg]), 'bg-sending', 'S1:跳过「保留不发」后看到的队首是在途条目');
-  for (const turnActive of [true, false, undefined]) {
-    const list = [bg, plain];
-    eq(reconcileSteered(list, null, new Set(), { turnActive }), list, `S1:对账原样保留在途条目(turnActive=${turnActive})`);
-  }
-  const mixed = [{ queueId: 'q-u', text: 'u', steerState: 'unknown', steerId: 's-u' }, bg];
-  const rec = reconcileSteered(mixed, null, new Set(), { turnActive: false });
-  eq(rec[1], bg, 'S1:同一次对账里 ⚡ 条目照旧翻复核,在途条目不动');
-  eq(rec[0].steerState, 'needs-review', 'S1:⚡ 未定条目照旧翻 needs-review');
+  // r223:回合收尾对账 reconcileSteered 已删(PLAN 1.4 第 2 条),在途条目只由后台排空自己收尾。
 
   const NOW = 1700000000000;
   const accepted = { queueId: 'a', text: 'a', steerState: 'bg-sending', bgTurnId: 't', bgStartedAt: 1, bgAcceptedPid: '42' };
@@ -88,7 +81,8 @@ ok(typeof RUN_ID === 'string' && RUN_ID.length > 0, 'S2:RUN_ID 是非空字符�
   st().removeFromQueue(K, 0);
   eq(q(K).length, 2, 'S2:按下标删拒删在途条目');
   eq(st().removeFromQueueById(K, b.queueId), false, 'S2:按 queueId 删(用户动作)拒删在途条目');
-  eq(st().prepareSteer(K, b.queueId), null, 'S2:⚡ 不取在途条目');
+  // r223:旧 ⚡ 入口 prepareSteer 已删;⚡ 取哪一条由 firstSteerableIndex 决定,在途条目是挡板。
+  eq(firstSteerableIndex([q(K).find((x) => x.queueId === b.queueId)]), -1, 'S2:⚡ 不取在途条目');
   // settleBgSend 各分支
   eq(st().settleBgSend(K, 'no-such', { kind: 'release' }), false, 'S2:找不到条目 → 什么也不做');
   eq(st().settleBgSend(K, a.queueId, { kind: 'release' }), false, 'S2:不是在途条目 → 什么也不做');

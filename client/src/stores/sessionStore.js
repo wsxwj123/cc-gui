@@ -3,7 +3,7 @@ import { nextDockCode } from '../utils/artifactDock.js';
 import { mergeSyncedMap, syncableKey, pushLocalOnlyKeys, createInFlightCounter, shouldMarkMigrated } from '../utils/sessionSync.js';
 import { FONT_OPTIONS, readingFontCss } from '../utils/systemFonts.js';
 import { resolveLoadingStyle, readLoadingSpeed, normalizeLoadingSpeed } from '../utils/loadingPrefs.js';
-import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, reconcileSteered, stripSteerState, queueKeyFor, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields, isDelivered, firstDeliverableIndex, firstSteerableIndex, orderQueue, placeLocal, DELIVERY_UNCONFIRMED } from '../utils/steerQueue.js';
+import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, stripSteerState, queueKeyFor, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields, isDelivered, firstDeliverableIndex, firstSteerableIndex, orderQueue, placeLocal, DELIVERY_UNCONFIRMED } from '../utils/steerQueue.js';
 import { newDeliveryUuid, deliveryUuids, requestDeliver, requestSteer, requestWithdraw, requestPromote, requestStatus, withdrawResultOf, decideAfterDeliver, decideAfterSteer, decideAfterPromote, decideAfterWithdraw, decideAfterStatus, decideRecheck, RECONCILE_RETRY_MS, RECONCILE_HOLD_LIMIT, QUEUE_UUIDS_MAX } from '../utils/nativeQueue.js';
 import { isValidContextResponse, shouldReplaceContextCache } from '../utils/contextCache.js';
 import { reducePinned, initialExpandedProjects, toggleExpanded, mergeSessionList, mergeHiddenOrder } from '../utils/projectPanel.js';
@@ -2467,54 +2467,16 @@ export const useStore = create((set, get) => ({
     });
     return persisted ? queued : null;
   },
-  prepareSteer: (sessionKey, queueId) => {
-    let prepared = null;
-    set((s) => {
-      const list = s.messageQueue[sessionKey] || [];
-      const index = list.findIndex((item) => item?.queueId === queueId);
-      // r223:已交付条目(归命令行)不走旧并入路径,⚡ 改走 promoteDelivered。
-      if (index < 0 || isSteerBarrier(list[index]) || isDelivered(list[index])) return s;
-      const stableQueueId = list[index].queueId || createQueueId('queue');
-      const steerId = list[index].steerId || createQueueId('steer');
-      prepared = { ...list[index], queueId: stableQueueId, steerId, steerState: 'unknown', attemptWasAmbiguous: false };
-      const nextList = list.map((item, i) => (i === index ? prepared : item));
-      const nextQueue = { ...s.messageQueue, [sessionKey]: nextList };
-      if (!persistQueueSnapshot(nextQueue, true)) { prepared = null; return s; }
-      return { messageQueue: nextQueue };
-    });
-    return prepared;
-  },
+  // r223:旧 ⚡ 的未定态(prepareSteer → settleSteer accepted / ambiguous / explicit-reject)与回合收尾对账
+  // (reconcileSteerQueue)已删(PLAN 1.4 第 2 条),只剩「保留不发」:resolved 终态,必须清 attemptWasAmbiguous
+  // (isSteerBarrier 也认它)。
   settleSteer: (sessionKey, queueId, outcome) => set((s) => {
+    if (outcome !== 'kept') return s;
     const list = s.messageQueue[sessionKey] || [];
     const index = list.findIndex((item) => item?.queueId === queueId);
     if (index < 0) return s;
-    const current = list[index];
-    let nextItem = current;
-    // r26-B3:accepted 记落盘宽限锚点 —— reattach 中途的历史刷新对账未命中时,
-    // 宽限期(RECONCILE_GRACE_MS)内不翻 needs-review(CLI 落盘有秒级延迟)。
-    if (outcome === 'accepted') nextItem = { ...current, steerState: 'accepted', acceptedAt: Date.now() };
-    // ①"保留不发"：resolved 终态。必须清 attemptWasAmbiguous（isSteerBarrier 也认它），
-    // 且分支要在 ambiguous 兜底之前——needs-review 条目 attemptWasAmbiguous 恒真，
-    // 放后面 'kept' 会被兜底分支吞掉。
-    else if (outcome === 'kept') nextItem = { ...current, steerState: 'kept', attemptWasAmbiguous: false };
-    else if (outcome === 'ambiguous' || current.attemptWasAmbiguous) {
-      nextItem = { ...current, steerState: 'needs-review', attemptWasAmbiguous: true };
-    } else if (outcome === 'explicit-reject') {
-      const { steerId, steerState, steeredAt, attemptWasAmbiguous, ...queued } = current;
-      void steerId; void steerState; void steeredAt; void attemptWasAmbiguous;
-      nextItem = queued;
-    }
-    if (nextItem === current) return s;
+    const nextItem = { ...list[index], steerState: 'kept', attemptWasAmbiguous: false };
     const nextQueue = { ...s.messageQueue, [sessionKey]: list.map((item, i) => (i === index ? nextItem : item)) };
-    if (!persistQueueSnapshot(nextQueue, true)) return s;
-    return { messageQueue: nextQueue };
-  }),
-  // R46:opts.turnActive 透传给对账(回合还活着就一直等;回合结束了才允许判失败)。
-  reconcileSteerQueue: (sessionKey, steerKeys, opts) => set((s) => {
-    const list = s.messageQueue[sessionKey] || [];
-    const nextList = reconcileSteered(list, null, steerKeys, opts);
-    if (nextList === list) return s;
-    const nextQueue = { ...s.messageQueue, [sessionKey]: nextList };
     if (!persistQueueSnapshot(nextQueue, true)) return s;
     return { messageQueue: nextQueue };
   }),
@@ -2696,8 +2658,7 @@ export const useStore = create((set, get) => ({
     });
     return head;
   },
-  // 队列整体替换。用于两处:① steer 200 后把该条目原地标成"已并入";② 回合收尾的
-  // 落地判定(reconcileSteered)。调用方负责用纯函数算好新数组。
+  // 队列整体替换。调用方负责用纯函数算好新数组。
   replaceQueue: (sessionKey, list) => set((s) => (
     { messageQueue: { ...s.messageQueue, [sessionKey]: Array.isArray(list) ? list : [] } }
   )),

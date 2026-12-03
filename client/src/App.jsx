@@ -180,7 +180,7 @@ import { quotaValueText } from './utils/quotaFormat.js';
 import { aggregateHistoryCost, computeCostForMessage, displayUsd, formatCost, setUserPrices, observeOfficialBilling } from './utils/pricing.js';
 import { extractToolResultText, extractToolResultImages, finalizePendingToolCalls, applyFinalizedToBlocks } from './utils/toolResult.js';
 import { rebuildTodosFromTaskCalls } from './utils/todos.js';
-import { isSteered, firstSteerableIndex, isSteerBarrier, persistedSteerKeys, steerStillInFlight, steerWindowJudge, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, createQueueId, isDelivered, firstDrainableIndex, isDraftQueueKey } from './utils/steerQueue.js';
+import { firstSteerableIndex, persistedSteerKeys, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, createQueueId, isDelivered, firstDrainableIndex, isDraftQueueKey } from './utils/steerQueue.js';
 import { QUEUE_NOTICE } from './utils/nativeQueue.js';
 import { leaveSessionNotice, mergeDraftText, takeSessionNotice, migrateNoticeOwner } from './utils/sessionNotice.js';
 import { imageAttachNoticeText } from './utils/imageAttachNotice.js';
@@ -8371,37 +8371,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // 同会话 stop→resend 守卫:本 finally 属于 turn-1,轮询期间(~2.4s)用户可能已对
         // 同一会话发出 turn-2。只认 handleSend 入口同步抢占的 generation；不能再看 pid，
         // 因为 turn-2 会先起流、写用户消息，再等 checkpoint/provider 和 /api/chat 返回 pid。
-        // 并入收尾只接受两种 JSONL UUID 正向证明；未命中不能证明未消费，转 needs-review
-        // 队首 barrier，绝不自动回 queued 或向新的当前 slot 重试。
-        const reconcileSteeredQueue = (persisted) => {
-          const st = useStore.getState();
-          const list = st.messageQueue[finalizeSid];
-          if (!list?.length || !list.some((item) => isSteerBarrier(item) || item?.steerId)) return;
-          const keys = persistedSteerKeys(persisted);
-          // r207:窗口证据 —— persisted 只是最后一页(peek 带 limit,或 store 里已加载的那段)。覆盖不到某条入队时刻的,
-          // 没命中不等于没落盘,这次不判失败、留到下次刷新(steerWindowJudge)。lastPeeked 那页用 peek 应答的 hasMore,
-          // store 那段用本窗格分页账。
-          const windowHasMore = persisted === lastPeeked ? lastPeekedHasMore
-            : pagingHasOlder(useStore.getState().historyPagingByTab?.[paneIndexNow()], finalizeSid);
-          const canJudge = steerWindowJudge(persisted, windowHasMore);
-          // R46:只统计【确实超宽限仍未落盘】的条目。原来不看状态、不看宽限 —— 在途的
-          // 并入(accepted、UUID 还没进 jsonl)也被算进去,于是成功的并入照样弹失败横幅。
-          // 判据与对账翻案共用 steerStillInFlight,口径不允许再裂。
-          const reviewCount = list.filter((item) => item?.steerId
-            && !keys.has(String(item.steerId).toLowerCase())
-            && canJudge(item)
-            && !steerStillInFlight(item)).length;
-          // R46:这里是【终局对账】—— 本流的 finally,回合确实结束了(updateStreaming(false)
-          // 在上面已执行)。回合已结束还缺席就是真失败,缺席即翻,不再等 20s 宽限。
-          // r207:有覆盖不到的并入条目时带上 canJudge,把它们留到下次刷新;都覆盖得到(常见情况)时就是原来的终局对账。
-          const someOutsideWindow = list.some((item) => item?.steerId
-            && !keys.has(String(item.steerId).toLowerCase()) && !canJudge(item));
-          if (someOutsideWindow) st.reconcileSteerQueue(finalizeSid, keys, { turnActive: false, canJudge });
-          else st.reconcileSteerQueue(finalizeSid, keys, { turnActive: false });
-          if (reviewCount > 0) {
-            setProviderSwitchNotice({ text: '并入结果无法确认，已暂停后续队列。' });
-          }
-        };
         // 一轮回复可能跨多条 assistant 消息(text → 工具 → text):jsonl 先写
         // assistant[text+tool],turn COUNT 此刻就 +1,但工具之后的尾部文本是更晚的
         // 另一条 assistant 消息。只按 count 判定会在尾部文本落盘前就判"已落盘"→ 清掉
@@ -8427,9 +8396,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             : '';
           return ptext.includes(tail);
         };
-        let lastPeeked = null; // 最后一次 peek 到的持久化(循环耗尽时的兜底判定用它,比 store 副本新)
         let peekedHasMore = false;     // r207:这一次 peek 的页左边还有没有更早的(roundLanded 换算回合数用)
-        let lastPeekedHasMore = false; // r207:lastPeeked 那一页的同一标记(reconcileSteeredQueue 的窗口证据用)
         for (let i = 0; i < 12; i++) {
           // Bail if the user navigated THIS pane to another session mid-finalize:
           // otherwise we'd fetch the old session into the now-current tab and clear
@@ -8454,8 +8421,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               const d = await r.json();
               peeked = Array.isArray(d) ? d : (d?.messages || []);
               peekedHasMore = !Array.isArray(d) && d?.hasMore === true;
-              lastPeeked = peeked;
-              lastPeekedHasMore = peekedHasMore;
             }
           } catch {}
           if (getLocalSession()?.sessionId !== finalizeSid || !isCurrentTurn()) break;
@@ -8475,7 +8440,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               continue;
             }
             const known = makePersistedIndex(getLocalMessages());
-            if (isCurrentTurn()) reconcileSteeredQueue(getLocalMessages()); // 已注入条目的落地判定
             localCopiesCleared = true; // r119:见声明处 —— 之后不许再补本地副本
             setChatMessages((prev) => {
               if (!isCurrentTurn()) return prev; // await 期间开了新回合 → 不清在途消息
@@ -8492,7 +8456,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             // 孪生 —— CLI 不把 permission_denied 写进转写),整清会让它们在回合结束时
             // 凭空消失(拒绝原因只闪现几秒);保留,切会话/刷新时自然清掉。
             try { await fetchMessagesForTab(finalizeSid, finalizePh, { silent: true }); } catch {}
-            if (isCurrentTurn()) reconcileSteeredQueue(getLocalMessages()); // 已注入条目的落地判定
             localCopiesCleared = true; // r119:见声明处 —— 之后不许再补本地副本
             setChatMessages((prev) => {
               if (!isCurrentTurn()) return prev; // await 期间开了新回合 → 不清在途消息
@@ -8504,15 +8467,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             break;
           }
           if (i < 11) await new Promise((r) => setTimeout(r, 200));
-        }
-        // 判官必修-1:12 轮轮询耗尽会从循环【底部掉出】——producedReply 为真但 turn 没落盘
-        // (手动停止、进程被杀、interrupt 早期)就是这条路径,而它恰恰是需求⑤点名的场景。
-        // 两个 UUID 对账点都写在 break 之前，轮询耗尽时也必须执行一次，令未命中项进入复核。
-        // 守卫 = 循环内那两处的 isCurrentTurn 再加一条会话判等(循环里那两处本就跑在会话
-        // 判等之后):切走/开新回合的 break 路径不该由这里善后,此刻 store 副本已是别的会话
-        // 的历史会串会话。数据优先用最后一次 peek 到的持久化；未命中只会保守暂停。
-        if (isCurrentTurn() && getLocalSession()?.sessionId === finalizeSid) {
-          reconcileSteeredQueue(lastPeeked || getLocalMessages());
         }
       }
       // r191:用户停止、读满了也没读回打断提示(命令行没把半截写盘,多半被强行结束):尾巴此刻还该显示的块
@@ -9074,7 +9028,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 注入成功后消息【留在队列区】换成"已并入"状态,不出队、不画气泡:
   //   · 它已送达 CLI,drain 再发就是双发(shiftMessage 跳过已注入条目,那条是红线);
   //   · 对话流里它由回合结束后的 jsonl 重排给出真实位置(用户实测确认终态正确);
-  //   · 回合收尾的 reconcileSteeredQueue 负责"UUID 命中出队 / 未命中暂停复核"。
+  //   · r223:命令行开始处理后由 queue-lifecycle 推送移出,不再在回合收尾按会话记录对账。
   const handleAccelerate = useCallback(async () => {
     // queueKey 与流收尾 drain 同口径(F1):入队侧(enqueueMessage)用的也是这个 pane key。
     const sel = getLocalSession();
@@ -9090,15 +9044,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 防同帧双气泡:jsonl 一旦把它写成历史(reader 合成的消息带 uuid/steerUuid),本地就不画。
   // 出队与历史刷新是同一次回合收尾,以 persisted 为准才能无缝交接、不闪双。
   const persistedSteerIds = useMemo(() => persistedSteerKeys(finalizedMessages), [finalizedMessages]);
-  useEffect(() => {
-    // R46:这条是被动对账(reattach 期间每 1.5s 拉一次历史就会触发一次),不是终局对账 ——
-    // 它没有"回合刚结束"这个正向信号,所以只在**确实没有在跑的回合**时才判定失败:
-    //   · 本地在流 / 有后台进程 → 回合活着,一直在途,一律不翻;
-    //   · 历史还没拉回来(证据集为空)→ 空证据不等于"没落盘",这一刻下结论正是 R46 的
-    //     误判本身(页面重载后首个 effect 就在这个窗口里)→ 也按在途处理。
-    const turnActive = streamingRef.current || !!backgroundPidRef.current || !finalizedMessages.length;
-    useStore.getState().reconcileSteerQueue(sessionQueueKey, persistedSteerIds, { turnActive });
-  }, [sessionQueueKey, persistedSteerIds, finalizedMessages.length]);
   const refreshQueueEvidence = useCallback(async (queueId) => {
     const before = getLocalSession();
     if (!before?.sessionId || !before?.projectHash) return { matched: false, current: false, refreshed: false };
@@ -9109,7 +9054,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const keys = persistedSteerKeys(persisted);
     const item = (useStore.getState().messageQueue[sessionQueueKey] || []).find((entry) => entry?.queueId === queueId);
     const matched = !!(item?.steerId && keys.has(String(item.steerId).toLowerCase()));
-    useStore.getState().reconcileSteerQueue(sessionQueueKey, keys);
+    // r223:对账函数已删(PLAN 1.4 第 2 条):命中 = 这条复核条目其实已经送达,直接移出;没命中原样留着,由用户决定。
+    if (matched) useStore.getState().removeFromQueueById(sessionQueueKey, queueId);
     return { matched, current, refreshed };
   }, [fetchMessagesForTab, getLocalSession, getLocalMessages, sessionQueueKey, tabIndex]);
   // r223:并入气泡改由已交给命令行、正等模型读到的 steering 条目画(Cmd/Ctrl+Enter、⚡ 被命令行收下后);并入编号即交付编号,

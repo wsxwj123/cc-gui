@@ -20,6 +20,8 @@ globalThis.localStorage = {
 
 const { firstDrainableIndex, reclaimClaimItem } = await import('../../client/src/utils/steerQueue.js');
 const { useStore } = await import('../../client/src/stores/sessionStore.js');
+// r223:旧 ⚡ 未定态(prepareSteer → settleSteer('ambiguous'))已删(PLAN 1.4 第 2 条),夹具直接写出同一形态的复核条目。
+const markReview = (key, queueId) => useStore.setState((s) => ({ messageQueue: { ...s.messageQueue, [key]: (s.messageQueue[key] || []).map((it) => (it.queueId === queueId ? { ...it, steerId: `steer-${queueId}`, steerState: 'needs-review', attemptWasAmbiguous: true } : it)) } }));
 const st = () => useStore.getState();
 
 // ── ③ reclaimClaimItem 编辑保留哨兵(无附件):draft.text(用户改过的)优先 ──
@@ -55,8 +57,7 @@ const st = () => useStore.getState();
 {
   useStore.setState({ messageQueue: {}, paneCount: 2, paneIds: ['p0', 'p1', 'p2', 'p3', 'p4', 'p5'] });
   const item = st().enqueueMessage('sess-rel', { text: '排队原文', queuedAt: 1 });
-  st().prepareSteer('sess-rel', item.queueId);
-  st().settleSteer('sess-rel', item.queueId, 'ambiguous');
+  markReview('sess-rel', item.queueId);
   // 后面再压一条,验证「卡死 → 有逃生口」
   st().enqueueMessage('sess-rel', { text: 'B', queuedAt: 2 });
   const claimId = st().beginQueueClaim('sess-rel', item.queueId, 'p1');
@@ -83,8 +84,7 @@ const st = () => useStore.getState();
 {
   useStore.setState({ messageQueue: {}, paneIds: ['p0', 'p1', 'p2', 'p3', 'p4', 'p5'] });
   const item = st().enqueueMessage('sess-keep', { text: '原文文本', queuedAt: 1 });
-  st().prepareSteer('sess-keep', item.queueId);
-  st().settleSteer('sess-keep', item.queueId, 'ambiguous');
+  markReview('sess-keep', item.queueId);
   const claimId = st().beginQueueClaim('sess-keep', item.queueId, 'p1');
   st().writePendingClaimDraft('sess-keep', item.queueId, claimId, 'p1');
   st().finalizeQueueClaim('sess-keep', item.queueId, claimId, 'p1');
@@ -99,8 +99,7 @@ const st = () => useStore.getState();
 {
   useStore.setState({ messageQueue: {}, paneIds: ['p0', 'p1', 'p2', 'p3', 'p4', 'p5'] });
   const item = st().enqueueMessage('sess-x', { text: 'X', queuedAt: 1 });
-  st().prepareSteer('sess-x', item.queueId);
-  st().settleSteer('sess-x', item.queueId, 'ambiguous');
+  markReview('sess-x', item.queueId);
   const claimId = st().beginQueueClaim('sess-x', item.queueId, 'p1');
   st().writePendingClaimDraft('sess-x', item.queueId, claimId, 'p1');
   st().finalizeQueueClaim('sess-x', item.queueId, claimId, 'p1');
@@ -115,8 +114,7 @@ const st = () => useStore.getState();
   useStore.setState({ messageQueue: {}, paneIds: ['p0', 'p1', 'p2', 'p3', 'p4', 'p5'] });
   const draftKey = 'draft-h9-d1-1';
   const item = st().enqueueMessage(draftKey, { text: 'M', queuedAt: 1 });
-  st().prepareSteer(draftKey, item.queueId);
-  st().settleSteer(draftKey, item.queueId, 'ambiguous');
+  markReview(draftKey, item.queueId);
   const claimId = st().beginQueueClaim(draftKey, item.queueId, 'p1');
   st().writePendingClaimDraft(draftKey, item.queueId, claimId, 'p1');
   st().finalizeQueueClaim(draftKey, item.queueId, claimId, 'p1');

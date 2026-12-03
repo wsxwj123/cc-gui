@@ -22,6 +22,8 @@ globalThis.localStorage = {
 
 const { firstDrainableIndex, reclaimClaimItem, stripSteerState } = await import('../../client/src/utils/steerQueue.js');
 const { useStore } = await import('../../client/src/stores/sessionStore.js');
+// r223:旧 ⚡ 未定态(prepareSteer → settleSteer('ambiguous'))已删(PLAN 1.4 第 2 条),夹具直接写出同一形态的复核条目。
+const markReview = (key, queueId) => useStore.setState((s) => ({ messageQueue: { ...s.messageQueue, [key]: (s.messageQueue[key] || []).map((it) => (it.queueId === queueId ? { ...it, steerId: `steer-${queueId}`, steerState: 'needs-review', attemptWasAmbiguous: true } : it)) } }));
 
 // ── 纯函数:hidden sendable 槽 → 可见 needs-review 原条目(文本/附件/steerId 还原)──
 const slot = {
@@ -60,8 +62,7 @@ assert.equal('claimDraft' in restoredMap.s[0], false, '跨重启不得保留 hid
 useStore.setState({ messageQueue: {}, paneCount: 2, paneIds: ['p0', 'p1', 'p2', 'p3', 'p4', 'p5'] });
 const st = useStore.getState();
 const item = st.enqueueMessage('sess-a', { text: '取回我', queuedAt: 1 });
-st.prepareSteer('sess-a', item.queueId);
-useStore.getState().settleSteer('sess-a', item.queueId, 'ambiguous');
+markReview('sess-a', item.queueId);
 const claimId = useStore.getState().beginQueueClaim('sess-a', item.queueId, 'p1');
 assert.ok(claimId);
 assert.ok(useStore.getState().writePendingClaimDraft('sess-a', item.queueId, claimId, 'p1'));
@@ -83,8 +84,7 @@ assert.equal((useStore.getState().messageQueue['sess-a'] || []).length, 0, '复�
 useStore.setState({ messageQueue: {}, paneCount: 3, paneIds: ['p0', 'p1', 'p2', 'p3', 'p4', 'p5'] });
 const st2 = useStore.getState();
 const item2 = st2.enqueueMessage('sess-b', { text: '别动我', queuedAt: 2 });
-st2.prepareSteer('sess-b', item2.queueId);
-useStore.getState().settleSteer('sess-b', item2.queueId, 'ambiguous');
+markReview('sess-b', item2.queueId);
 const claim2 = useStore.getState().beginQueueClaim('sess-b', item2.queueId, 'p2');
 assert.ok(useStore.getState().writePendingClaimDraft('sess-b', item2.queueId, claim2, 'p2'));
 assert.ok(useStore.getState().finalizeQueueClaim('sess-b', item2.queueId, claim2, 'p2'));

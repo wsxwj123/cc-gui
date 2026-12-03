@@ -143,14 +143,6 @@ export function placeLocal(list, index, next) {
   return at < 0 ? [...rest, next] : [...rest.slice(0, at), next, ...rest.slice(at)];
 }
 
-// r223:accepted 在加载时已迁移(stripSteerState,接口 3.10),新代码不再产生它。本函数与下面的 reconcileSteered、
-// steerStillInFlight、steerWindowJudge、RECONCILE_GRACE_MS 只为 App.jsx / ChatInput.jsx 现有调用保留,页面接线那一批一起删
-// (PLAN 1.4 第 2 条)。
-// 只有已被 server 明确接纳、仍等待 JSONL UUID 对账的条目才画实时并入气泡。
-export function isSteered(item) {
-  return !!(item?.steerId && item.steerState === 'accepted');
-}
-
 // ①'kept' = 用户显式决定"保留不发"：已 resolved，非 barrier；drain/steer 都跳过它
 // （不自动发送），也不拦它后面的条目（不拦队列）。
 const firstNonKeptIndex = (list) => {
@@ -222,77 +214,6 @@ export function persistedSteerKeys(persisted) {
 export function steerLanded(item, _unusedSigs, steerKeys) {
   if (!item?.steerId || !steerKeys?.has) return false;
   return steerKeys.has(String(item.steerId).toLowerCase());
-}
-
-// 收尾只接受 UUID 正向证明。未命中不等于“未消费”，因此转 needs-review 而非 queued。
-// r26-B3 落盘宽限:reattach/转后台中途的历史刷新会触发对账,而 CLI 落盘有 1-3s+
-// 延迟(实测 p90=17.4s)—— accepted 条目的 uuid 还没来得及进 jsonl 就被翻
-// needs-review(误报,且 needs-review 是 barrier 会卡死后续队列)。宽限期内保留
-// accepted 原样(记 missCount 供观测),超出宽限仍缺席才翻。锚点取
-// acceptedAt ?? queuedAt:旧数据无 acceptedAt,而其 queuedAt 必然老旧 → 立即翻,
-// 向后兼容;reattach 期间被 stripSteerState 之外路径重建的条目也有新鲜 queuedAt 兜底。
-export const RECONCILE_GRACE_MS = 20000;
-
-// R46:「还在途」的唯一判据 —— 已被 server 接纳、UUID 还没进 jsonl、且没超出兜底宽限。
-// 横幅(App.jsx finalize)与对账翻案共用它:横幅原来只看「有没有 steerId、UUID 在不在」,
-// 于是 accepted(还在等落盘)的条目也被算成"无法确认"→ 成功的并入照样弹失败横幅。
-export function steerStillInFlight(item, now = Date.now()) {
-  if (item?.steerState !== 'accepted') return false;
-  const anchor = item.acceptedAt ?? item.queuedAt;
-  return Number.isFinite(anchor) && now - anchor < RECONCILE_GRACE_MS;
-}
-
-// R46 治本:turnActive = 「这个回合还活着吗」。
-//   落盘的时点由 CLI 的下一个 tool_result 边界决定,不是"我点了多久"—— 隔离实例实测
-//   3.3 / 6.0 / 9.6 / 11.5 / **148** 秒。所以回合没结束就没有"终局缺席"这回事:
-//     true  → 一律先保留 accepted(不管多久,记 missCount 供观测);
-//     false → 这是一次终局对账(回合已结束),缺席即翻 → 真失败不漏判;
-//     未传  → 客户端状态不明,吃 RECONCILE_GRACE_MS 兜底宽限(旧调用点口径不变)。
-export function reconcileSteered(list, _unusedSigs, steerKeys, { turnActive, canJudge } = {}) {
-  if (!Array.isArray(list) || !list.length) return list;
-  if (!list.some((item) => isSteerBarrier(item) || item?.steerId)) return list;
-  let changed = false;
-  const out = [];
-  for (const item of list) {
-    if (!isSteerBarrier(item) && !item?.steerId) { out.push(item); continue; }
-    if (steerLanded(item, null, steerKeys)) { changed = true; continue; }
-    // r207:证据窗口覆盖不到这条入队的时刻(canJudge 见 steerWindowJudge)→ 没命中不等于没落盘,这次不下结论,原样留到下次刷新。
-    if (item.steerId && typeof canJudge === 'function' && !canJudge(item)) { out.push(item); continue; }
-    // ①用户已决定"保留不发"：除 UUID 正向命中（上一行，说明其实已送达，条目清掉）外，
-    // 对账不得把它翻回 needs-review barrier——那会复活刚被用户解开的死锁。
-    if (item.steerState === 'kept') { out.push(item); continue; }
-    if (item.steerState === 'needs-review') { out.push(item); continue; }
-    // r196:后台排空在途的条目不归 ⚡ 对账管(它不是并入),原样保留 —— 否则切走时被断开那条流收尾的对账会把在途条目翻成复核。
-    if (item.steerState === 'bg-sending') { out.push(item); continue; }
-    // r26-B3:accepted 且仍在落盘宽限期内 → 本轮未命中不翻(下一次刷新仍缺席才翻)。
-    // R46:回合还活着(turnActive === true)→ 一直等,与宽限无关;回合已结束
-    // (=== false)→ 终局对账,连宽限也不等(再挂 20s 只会让它卡在不可见的 accepted 态,
-    // isSteered 的条目在队列栏里是不显示的,用户既看不到也拿不回)。
-    if (item.steerState === 'accepted') {
-      if (turnActive === true || (turnActive !== false && steerStillInFlight(item))) {
-        changed = true;
-        out.push({ ...item, missCount: (item.missCount || 0) + 1 });
-        continue;
-      }
-    }
-    changed = true;
-    const { claimId, targetPaneId, claimDraft, ...rest } = item;
-    void claimId; void targetPaneId; void claimDraft;
-    out.push({ ...rest, steerState: 'needs-review', attemptWasAmbiguous: true });
-  }
-  return changed ? out : list;
-}
-
-// r207:证据窗口能不能判某条并入「没落盘」。回合结束核对拿到的历史只是最后一页(peek 带 limit,或 store 里已加载的那段):
-// 这一页从头开始(hasMore 为假),或这一页第一条早于这条入队的时刻,才覆盖得到它;否则(例如最后一个回合超过 8MB、
-// 一页只有它)没命中不等于没落盘,留到下次刷新(r189 同思路)。入队时刻取 queuedAt,没有则 acceptedAt;都取不到时只有整份才判。
-export function steerWindowJudge(persisted, hasMore) {
-  if (!hasMore) return () => true;
-  const first = Array.isArray(persisted) && persisted.length ? Date.parse(persisted[0]?.timestamp) : NaN;
-  return (item) => {
-    const at = Number.isFinite(item?.queuedAt) ? item.queuedAt : item?.acceptedAt;
-    return Number.isFinite(first) && Number.isFinite(at) && first < at;
-  };
 }
 
 // ②claim 残留（claiming 中间态 / hidden sendable 槽）复位为可见 needs-review 原条目。

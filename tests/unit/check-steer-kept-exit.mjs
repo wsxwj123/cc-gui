@@ -23,10 +23,11 @@ const {
   firstDrainableIndex,
   firstSteerableIndex,
   isSteerBarrier,
-  reconcileSteered,
   stripSteerState,
 } = await import('../../client/src/utils/steerQueue.js');
 const { useStore } = await import('../../client/src/stores/sessionStore.js');
+// r223:旧 ⚡ 未定态(prepareSteer → settleSteer('ambiguous'))已删(PLAN 1.4 第 2 条),夹具直接写出同一形态的复核条目。
+const markReview = (key, queueId) => useStore.setState((s) => ({ messageQueue: { ...s.messageQueue, [key]: (s.messageQueue[key] || []).map((it) => (it.queueId === queueId ? { ...it, steerId: `steer-${queueId}`, steerState: 'needs-review', attemptWasAmbiguous: true } : it)) } }));
 
 // ── barrier 判定矩阵:kept 是 resolved,不是 barrier ──
 assert.equal(isSteerBarrier({ steerState: 'kept' }), false, 'kept 不是 barrier');
@@ -49,11 +50,7 @@ assert.equal(firstSteerableIndex([kept, queued]), 1, 'kept 队首不拦 ⚡ 并�
 assert.equal(firstSteerableIndex([kept, { ...queued, hidden: true }]), -1, 'hidden 头仍不可 steer');
 assert.equal(firstSteerableIndex([kept]), -1, 'kept 自身不可 ⚡ 并入');
 
-// ── 对账/恢复:kept 是用户决定,不得翻回 needs-review;UUID 正向命中则清掉 ──
-const reconciled = reconcileSteered([kept, queued], null, new Set());
-assert.equal(reconciled[0].steerState, 'kept', '未命中时 kept 保持 kept(不复活 barrier)');
-assert.deepEqual(reconcileSteered([kept, queued], null, new Set(['steer-k'])), [queued],
-  'kept 的 UUID 落盘命中 = 其实已送达,条目清掉');
+// ── 恢复:kept 是用户决定,不得翻回 needs-review(r223:对账函数 reconcileSteered 已删,PLAN 1.4 第 2 条)──
 const restored = stripSteerState({ a: [kept, review] });
 assert.equal(restored.a[0].steerState, 'kept', '跨重启 kept 保持 kept');
 assert.equal(restored.a[1].steerState, 'needs-review', '其余 unresolved 仍转 needs-review');
@@ -62,8 +59,7 @@ assert.equal(restored.a[1].steerState, 'needs-review', '其余 unresolved 仍转
 useStore.setState({ messageQueue: {} });
 const st = useStore.getState();
 const item = st.enqueueMessage('session-kept', { text: '原文', queuedAt: 10 });
-st.prepareSteer('session-kept', item.queueId);
-useStore.getState().settleSteer('session-kept', item.queueId, 'ambiguous');
+markReview('session-kept', item.queueId);
 let cur = useStore.getState().messageQueue['session-kept'][0];
 assert.equal(cur.steerState, 'needs-review');
 assert.equal(cur.attemptWasAmbiguous, true);
