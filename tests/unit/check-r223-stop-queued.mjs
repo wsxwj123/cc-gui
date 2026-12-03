@@ -306,6 +306,40 @@ await check('等待段:同会话旧进程到点仍在忙、要强制中止 → �
   assert.deepEqual(order, ['cancel N1', 'abort']);
   assert.equal(lg.handoffVerdictOf(N1), 'cancelled');
 });
+// r223 修(审查建议 1):撤回结果里有 started,或撤回之后会话有了无终态 later 编号 → 不中止旧进程,用户请求回 409 queued-turn-running
+async function waitSectionRace(gateName, onCancel) {
+  lg.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
+  const { pid, sid, record } = await startTurn(gateName);
+  const N = randomUUID();
+  const s = await api('/chat/steer', { sessionId: sid, uuid: N, content: '并入的一条' });
+  assert.equal(s.status, 200, JSON.stringify(s.body));
+  let aborted = false;
+  record.options.abortController.signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+  lg.registerSlot(pid, { cancel: (u) => onCancel(u, { pid, sid }) });
+  const r = await api('/chat', BODY({ sessionId: sid, prompt: '又发一条' }));
+  const alive = snap(pid)?.usable;
+  gate(gateName).open();
+  return { r, aborted, alive, N };
+}
+await check('等待段:撤回请求到达时命令行已开始那条消息(started)→ 不中止旧进程,回 409 queued-turn-running', async () => {
+  const { r, aborted, alive, N } = await waitSectionRace('w2', (u) => {
+    lg.noteLifecycle({ type: 'command_lifecycle', command_uuid: u, state: 'started' });
+    return false;
+  });
+  assert.deepEqual([r.status, r.body.code], [409, 'queued-turn-running'], JSON.stringify(r.body));
+  assert.deepEqual([aborted, alive], [false, true], '旧进程没被中止、输入没关');
+  assert.equal(lg.handoffVerdictOf(N), 'started');
+});
+await check('等待段:撤回成功,但撤回期间会话又交了一条 later 编号(无终态)→ 同样不中止,回 409 queued-turn-running', async () => {
+  const L = randomUUID();
+  const { r, aborted, alive, N } = await waitSectionRace('w3', (u, { pid, sid }) => {
+    lg.beginHandoff(L, { sessionId: sid, procId: pid, priority: 'later' });
+    return true;
+  });
+  assert.deepEqual([r.status, r.body.code], [409, 'queued-turn-running'], JSON.stringify(r.body));
+  assert.deepEqual([aborted, alive], [false, true]);
+  assert.deepEqual([lg.handoffVerdictOf(N), lg.handoffVerdictOf(L)], ['cancelled', null]);
+});
 
 closeAllPersistentProcesses();
 await new Promise((resolve) => server.close(resolve));

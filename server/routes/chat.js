@@ -3083,7 +3083,10 @@ async function handleChatPost(req, res) {
     // (调研 R5);先撤回,它们有 cancelled 终态,页面转回本地待发(调研 R19)。撤回让出过事件循环,回来按同一条件再核对一次。
     if (lingering && !abortForbidden && pendingHandoffs({ procId: lingering.runId }).length) {
       const useInterrupt = !!lingering.cliCapabilities?.includes('interrupt_cancel_queued_v1') && typeof lingering.query?.request === 'function';
-      await withdrawPendingOfSlot(lingering.runId, { useInterrupt });
+      const withdrawn = await withdrawPendingOfSlot(lingering.runId, { useInterrupt });
+      // r223 修:撤回期间命令行已开始其中的消息(started),或撤回后会话又有排队回合在跑 / 无终态 later 编号(撤回让出过事件循环)
+      // → 不中止旧进程:那一轮已经开始,中止了不能重发。用户请求回 409 queued-turn-running(记「用户在等」),内部回合回 CHAT_SESSION_BUSY。
+      if (withdrawn.started.length || sessionHasQueuedWork(activeProcesses, sessionId)) return rejectQueuedWork();
       abortForbidden = abortForbiddenNow();
     }
     if (lingering && abortForbidden) return rejectSessionBusy();
