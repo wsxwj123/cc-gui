@@ -308,7 +308,17 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
       if (iFold >= 0) {
         kind = 'fold'; fold = att; dStart = iFold;
       } else {
-        const pos = idx.posOf.get(anchor) ?? idx.queuedPosOf.get(anchor);
+        let pos = idx.posOf.get(anchor) ?? idx.queuedPosOf.get(anchor);
+        if (pos === undefined) {
+          // r223:锚点只在不在 L 中的提问行的 mergedSendUuids 里(那条提问行在已回退掉的分支上,或在最近一次压缩之前)
+          // → 结果与直接用那条提问行自己的编号作锚点相同;这样的提问行多于一条(按记录行数,与上面同一口径)→ 歧义。
+          const carriers = idx.list.filter((r) => isNumbered(r) && isPromptLine(r) && Array.isArray(r.mergedSendUuids) && r.mergedSendUuids.includes(anchor));
+          if (carriers.length > 1) return fail(ERR_AMBIGUOUS);
+          if (carriers.length === 1) {
+            targetUuid = carriers[0].uuid;
+            pos = idx.posOf.get(targetUuid) ?? idx.queuedPosOf.get(targetUuid);
+          }
+        }
         if (pos === undefined) kind = 'absent';
         else if (pos >= idx.segStart) return fail(ERR_NOT_FOUND);
         else if (pos === idx.firstPromptPos) { kind = 'first'; dStart = 0; }

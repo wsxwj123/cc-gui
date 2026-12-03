@@ -31,6 +31,8 @@ function builders(sid) {
     user: (uuid, parent, content, extra = {}) => ({ ...base, parentUuid: parent, promptId: rid(), type: 'user', message: { role: 'user', content }, uuid, timestamp: ts(), ...extra }),
     asst: (uuid, parent, text) => ({ ...base, parentUuid: parent, type: 'assistant', uuid, timestamp: ts(), message: { id: `msg_${uuid}`, type: 'message', role: 'assistant', content: [{ type: 'text', text }] } }),
     queued: (uuid, parent, source, text) => ({ ...base, parentUuid: parent, type: 'attachment', uuid, timestamp: ts(), attachment: { type: 'queued_command', prompt: text, source_uuid: source } }),
+    boundary: (uuid) => ({ ...base, parentUuid: null, type: 'system', subtype: 'compact_boundary', uuid, timestamp: ts(), content: 'Conversation compacted', isMeta: false, compactMetadata: { trigger: 'manual', preTokens: 1 } }),
+    summary: (uuid, parent) => ({ ...base, parentUuid: parent, type: 'user', uuid, timestamp: ts(), isCompactSummary: true, promptId: rid(), message: { role: 'user', content: '摘要' } }),
   };
 }
 // 写进临时家目录,按 r217 的读法读开发包(给 dir;0 条时不给 dir 再读)。
@@ -119,6 +121,56 @@ await check('不是提问行的记录(中断标记、元记录、助手回复)�
   const msgs = await sdkRead(sid, recs);
   assert.equal(plan(recs, msgs, { uuid: A }).kind, 'absent', '这些行都不算合批行,锚点在文件里没有 → absent(原规则)');
   assert.deepEqual(pick(plan(recs, msgs, { uuid: Q }), ['ok', 'kind', 'targetUuid', 'forkAtUuid']), { ok: true, kind: 'fold', targetUuid: Q, forkAtUuid: u3 });
+});
+
+console.log('[含锚点的提问行不在 L 中 → 与直接用那条提问行的编号作锚点相同]');
+const NOT_FOUND = { ok: false, status: 404, code: 'SESSION_NOT_FOUND', error: '会话里找不到该锚点' };
+const BEFORE_COMPACT = { ok: false, status: 409, code: 'SESSION_REWIND_BEFORE_COMPACT', error: '这条消息在最近一次压缩之前,命令行只能从压缩之后续接,对话保持原样' };
+await check('合批行在已回退掉的分支上(最后一段里)→ 404 SESSION_NOT_FOUND,不再是 absent', async () => {
+  const sid = rid(); const b = builders(sid); const [u1, a1, A, Mold, aOld, u2, a2] = Array.from({ length: 7 }, rid);
+  const recs = [b.user(u1, null, '1'), b.asst(a1, u1, '1'), b.user(Mold, a1, '旧合批', { mergedSendUuids: [A] }), b.asst(aOld, Mold, '旧'), b.user(u2, a1, '回退后的新问'), b.asst(a2, u2, '新')];
+  const msgs = await sdkRead(sid, recs);
+  assert.ok(!L(msgs).some((m) => m.uuid === Mold), '合批行不在当前分支上');
+  assert.deepEqual(plan(recs, msgs, { uuid: A }), NOT_FOUND);
+  assert.deepEqual(plan(recs, msgs, { uuid: A }), plan(recs, msgs, { uuid: Mold }), '与直接用合批行编号相同');
+  assert.deepEqual(plan(recs, msgs, { uuid: A }, [u1, u2]), NOT_FOUND, '给了 seenUuids 也一样');
+});
+await check('合批行在最近一次压缩之前、不是第一条提问 → 409 SESSION_REWIND_BEFORE_COMPACT', async () => {
+  const sid = rid(); const b = builders(sid); const [u1, a1, A, M, aM, bd, sm, u3, a3] = Array.from({ length: 9 }, rid);
+  const recs = [b.user(u1, null, '1'), b.asst(a1, u1, '1'), b.user(M, a1, '甲\n乙', { mergedSendUuids: [A] }), b.asst(aM, M, '合'), b.boundary(bd), b.summary(sm, bd), b.user(u3, sm, '3'), b.asst(a3, u3, '3')];
+  const msgs = await sdkRead(sid, recs);
+  assert.ok(!L(msgs).some((m) => m.uuid === M), '压缩之前的合批行不在当前分支上');
+  assert.deepEqual(plan(recs, msgs, { uuid: A }), BEFORE_COMPACT);
+  assert.deepEqual(plan(recs, msgs, { uuid: A }), plan(recs, msgs, { uuid: M }));
+});
+await check('合批行是文件里第一条提问、在压缩之前 → kind first,targetUuid 为合批行,与直接用它的编号相同', async () => {
+  const sid = rid(); const b = builders(sid); const [A, B, M, aM, bd, sm, u3, a3] = Array.from({ length: 8 }, rid);
+  const recs = [b.user(M, null, '甲\n乙\n丙', { mergedSendUuids: [A, B] }), b.asst(aM, M, '合'), b.boundary(bd), b.summary(sm, bd), b.user(u3, sm, '3'), b.asst(a3, u3, '3')];
+  const msgs = await sdkRead(sid, recs);
+  assert.ok(!L(msgs).some((m) => m.uuid === M));
+  const want = { ok: true, kind: 'first', targetUuid: M, forkAtUuid: null, dropsTurnUuid: null, validated: false, droppedEntries: L(msgs).length };
+  for (const anchor of [A, B, M]) assert.deepEqual(pick(plan(recs, msgs, { uuid: anchor }), KEYS), want, `锚点 ${anchor === M ? '合批行编号' : '合并前编号'}`);
+  assert.deepEqual(plan(recs, msgs, { uuid: A }), plan(recs, msgs, { uuid: M }));
+  assert.equal(plan(recs, msgs, { uuid: A }, L(msgs).map((m) => m.uuid)).ok, true, '页面见过当前分支全部消息 → 通过可见性检查');
+});
+await check('两条不在 L 中的提问行同含锚点,或同一条在文件里出现两次 → 409 SESSION_ANCHOR_AMBIGUOUS', async () => {
+  const sid = rid(); const b = builders(sid); const [u1, a1, A, M1, aM1, M2, aM2, u3, a3] = Array.from({ length: 9 }, rid);
+  const recs = [b.user(u1, null, '1'), b.asst(a1, u1, '1'), b.user(M1, a1, '合一', { mergedSendUuids: [A] }), b.asst(aM1, M1, '一'), b.user(M2, a1, '合二', { mergedSendUuids: [rid(), A] }), b.asst(aM2, M2, '二'), b.user(u3, a1, '3'), b.asst(a3, u3, '3')];
+  const msgs = await sdkRead(sid, recs);
+  assert.ok(!L(msgs).some((m) => m.uuid === M1 || m.uuid === M2), '两条合批行都不在当前分支上');
+  assert.deepEqual(plan(recs, msgs, { uuid: A }), AMBIG);
+  const sid2 = rid(); const c = builders(sid2); const [v1, b1, X, N, aN, v3, b3] = Array.from({ length: 7 }, rid);
+  const row = c.user(N, b1, '合', { mergedSendUuids: [X] });
+  const recs2 = [c.user(v1, null, '1'), c.asst(b1, v1, '1'), row, c.asst(aN, N, '合答'), { ...row }, c.user(v3, b1, '3'), c.asst(b3, v3, '3')];
+  const msgs2 = await sdkRead(sid2, recs2);
+  assert.ok(!L(msgs2).some((m) => m.uuid === N));
+  assert.deepEqual(plan(recs2, msgs2, { uuid: X }), AMBIG);
+});
+await check('锚点不在任何提问行的 mergedSendUuids 里 → 照旧 absent', async () => {
+  const sid = rid(); const b = builders(sid); const [u1, a1, M, aM] = Array.from({ length: 4 }, rid);
+  const recs = [b.user(u1, null, '1'), b.asst(a1, u1, '1'), b.user(M, a1, '合', { mergedSendUuids: [rid()] }), b.asst(aM, M, '答')];
+  const msgs = await sdkRead(sid, recs);
+  assert.deepEqual(pick(plan(recs, msgs, { uuid: rid() }), ['ok', 'kind', 'droppedEntries']), { ok: true, kind: 'absent', droppedEntries: 0 });
 });
 
 fs.rmSync(home, { recursive: true, force: true }); // 只删本次 mkdtemp 建的临时目录
