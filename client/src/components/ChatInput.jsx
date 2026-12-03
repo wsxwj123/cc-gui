@@ -334,10 +334,10 @@ export function EffortSelector({ permKey = null, hideLabel = false, tourAnchor =
 const TODO_AGENT_TERMINAL = ['done', 'error', 'stopped'];
 const TODO_BG_TERMINAL = ['done', 'failed', 'killed', 'stopped', 'error'];
 
-// r116:accepted(已送进当前回合、等 CLI 写进会话记录)条目的统一说法 —— 队列条上的状态行
-// 与「⚡ 并入」的 hover 共用。落盘时点由模型的下一个工具调用决定,不是"点了多久"(实测
-// 3.3~148 秒),所以只能如实说"等它读到",不能承诺秒数。
-const STEER_WAIT_NOTE = '已送进当前回合，模型在下一个工具调用处读到它（通常几秒，也可能几分钟）。回合结束仍没读到时会转为待处理，可以取回或删除。';
+// 并入条目(⚡、Cmd/Ctrl+Enter 交给命令行后的 steering)的统一说法 —— 队列条上的状态行与「⚡ 并入」的 hover 共用(r116 起)。
+// 读到的时点由模型的下一个工具调用决定,不是"点了多久"(实测 3.3~148 秒),所以只能如实说"等它读到",不能承诺秒数。
+// r223:这条消息已归命令行;这一轮结束前没读到的,命令行在这一轮结束后接着单独处理(排在普通排队消息之前),页面不再改动它。
+const STEER_WAIT_NOTE = '已送进当前回合，模型在下一个工具调用处读到它（通常几秒，也可能几分钟）。这一轮结束前没读到的，命令行会在这一轮结束后接着单独处理它，排在普通排队消息之前。';
 
 // r116:「⚡ 并入」为灰时 hover 必须说清是【哪一条】把它挡住了。原来只按 canSteer 分句:
 // 队首被 accepted/needs-review 条目挡住时按钮是灰的,文案却写着"把队列里的下一条消息
