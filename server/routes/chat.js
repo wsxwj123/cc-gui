@@ -4462,6 +4462,11 @@ export function acceptSteer(procs, request) {
   // queue-id-conflict。不改 pushToBusySlot:它被排队交付与 ⚡ 并入共用,那两处的重号判定不变。
   const prior = handoffStateOf(request.uuid);
   if (prior.known && !prior.slotAlive && handoffVerdictOf(request.uuid) === null && !isMessageWithdrawn(request.uuid)) {
+    // r223 修:先确认有可推入的在跑回合,再撤旧记录重推(到 pushToBusySlot 之间没有让出点,它找到的是同一个进程)。没有在跑的回合
+    // → 照改动前回 no-active-turn,旧记录不动:页面转本地待发,核对接口仍能按它判这条消息的去向。
+    if (!findBusySlot(procs, request.sessionId)) {
+      return { status: 409, body: { ok: false, code: 'no-active-turn', error: '当前没有可并入的回合' } };
+    }
     abortHandoff(request.uuid);
   }
   // r217(接口 3.0.2,回合中并入这一处推入点):①查撤回登记 → ②记交付账本 → ③推入,整段同步。r223 起由 pushToBusySlot 做

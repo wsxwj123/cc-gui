@@ -49,13 +49,20 @@ check('旧记录没开始也没撤回、收下它的进程已结束 → 撤掉�
   assert.deepEqual(again.body, { ok: true, accepted: true, duplicate: true, pid: 'p-new' }, '同一编号再重试:回执去重,不再推');
   assert.equal(pushed.length, 1);
 });
-check('同样的旧记录、但没有在跑的回合 → 与改动前一样 409 no-active-turn(并入文案,不是排队编号冲突);旧记录已撤掉', () => {
+check('同样的旧记录、但没有在跑的回合 → 与改动前一样 409 no-active-turn(并入文案,不是排队编号冲突);r223 修:旧记录保留不动', () => {
   reset();
   const sid = randomUUID(); const uuid = randomUUID();
-  priorHandoff(sid, uuid);
-  const out = acceptSteer(new Map(), { sessionId: sid, uuid, content: 'x' });
-  assert.deepEqual(out, { status: 409, body: NO_TURN });
-  assert.equal(lg.handoffStateOf(uuid).known, false);
+  priorHandoff(sid, uuid, { states: ['queued'] });
+  const before = lg.handoffStateOf(uuid);
+  // 同会话只有空闲进程(不算在跑的回合)时同样如此
+  const idle = { ...busySlot(sid, []), idle: true };
+  for (const procs of [new Map(), new Map([['p-idle', idle]])]) {
+    const out = acceptSteer(procs, { sessionId: sid, uuid, content: 'x' });
+    assert.deepEqual(out, { status: 409, body: NO_TURN });
+    const st = lg.handoffStateOf(uuid);
+    assert.deepEqual([st.known, st.slotAlive, st.states], [true, false, before.states], '旧记录还在、状态没变');
+  }
+  assert.equal(lg.handoffVerdictOf(uuid), null);
 });
 check('同样的旧记录、但编号已登记撤回 → 409 CHAT_MESSAGE_WITHDRAWN,不推、旧记录不动', () => {
   reset();
