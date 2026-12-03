@@ -292,16 +292,21 @@ const urls = () => calls.map((c) => c.url);
   await st().reconcileQueue('s-r2', { cwd: '/w' });
   eq(q('s-r2')[0], { queueId: 'a', text: 'a', steerState: 'needs-review', holdReason: { code: 'delivery-unconfirmed' } }, 'H 核对:第 12 次 → 人工复核');
 
-  // 再核:交付器遇 fromReconcile → 会话不安静时暂不交;安静且 absent → 交付并去掉标记
-  seed('s-rc', [{ queueId: 'a', text: 'a', fromReconcile: { uuids: [U(120)], since: 7 } }]);
-  reset({ '/api/chat/queue/status': () => reply(200, { ok: true, sessionQuiet: false, busyBy: 'backend', items: [{ uuid: U(120), verdict: 'absent' }] }),
+  // 再核(主会话裁定②):回合进行中交付器遇 fromReconcile 先停下 —— 不查核对接口、不交付,也不越过它交后面的本地待发条目;
+  // 会话空闲后由排空在发出前再核(recheckFromReconcile):不安静 → 暂不发;安静且 absent → 可发。
+  seed('s-rc', [{ queueId: 'a', text: 'a', fromReconcile: { uuids: [U(120)], since: 7 } }, { queueId: 'b', text: 'b' }]);
+  reset({ '/api/chat/queue/status': () => reply(200, { ok: true, sessionQuiet: true, busyBy: null, items: [{ uuid: U(120), verdict: 'absent' }] }),
     '/api/chat/queue': () => reply(200, { ok: true, accepted: true, pid: '2' }) });
-  eq((await st().deliverQueued('s-rc', { turnActive: true, cwd: '/w' })).stop, 'recheck-wait', 'H 再核:不安静 → 暂不交');
-  eq(urls(), ['/api/chat/queue/status'], 'H 再核:只查了核对接口');
+  eq(await st().deliverQueued('s-rc', { turnActive: true, cwd: '/w' }), { delivered: 0, stop: 'recheck-wait' }, 'H 再核:回合中遇 fromReconcile → 停下');
+  eq(urls(), [], 'H 再核:回合中不查核对接口、不交付');
+  ok(q('s-rc')[0].fromReconcile && !q('s-rc')[0].delivery && !q('s-rc')[1].delivery, 'H 再核:两条都原样留在本地待发');
+  routes['/api/chat/queue/status'] = () => reply(200, { ok: true, sessionQuiet: false, busyBy: 'backend', items: [{ uuid: U(120), verdict: 'absent' }] });
   now += 5001;
+  eq(await st().recheckFromReconcile('s-rc', 'a', { cwd: '/w' }), 'wait', 'H 再核(排空):不安静 → 暂不发');
   routes['/api/chat/queue/status'] = () => reply(200, { ok: true, sessionQuiet: true, busyBy: null, items: [{ uuid: U(120), verdict: 'absent' }] });
-  eq((await st().deliverQueued('s-rc', { turnActive: true, cwd: '/w' })).delivered, 1, 'H 再核:安静且 absent → 交付');
-  ok(!q('s-rc')[0].fromReconcile && q('s-rc')[0].delivery.state === 'queued', 'H 再核:交付时去掉 fromReconcile');
+  now += 5001;
+  eq(await st().recheckFromReconcile('s-rc', 'a', { cwd: '/w' }), 'go', 'H 再核(排空):安静且 absent → 可发');
+  eq(urls(), ['/api/chat/queue/status', '/api/chat/queue/status'], 'H 再核(排空):只查了核对接口,没有交付');
   seed('s-rc2', [{ queueId: 'a', text: 'a', fromReconcile: { uuids: [U(121)], since: 7 } }]);
   reset({ '/api/chat/queue/status': () => reply(200, { ok: true, sessionQuiet: true, busyBy: null, items: [{ uuid: U(121), verdict: 'processed' }] }) });
   eq([await st().recheckFromReconcile('s-rc2', 'a', { cwd: '/w' }), q('s-rc2')], ['removed', []], 'H 再核:已处理 → 移除');

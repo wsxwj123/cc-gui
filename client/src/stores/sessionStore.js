@@ -2883,7 +2883,7 @@ export const useStore = create((set, get) => ({
   },
   // 交付器(接口 3.9.2;窗格与后台排空共用):有真会话编号;页面认为有在跑的回合(ctx.turnActive,可为函数,或本会话「排队回合
   // 在跑」);不是回退进行中(ctx.rollbackBusy);没有「回合中切过设置」;按 firstDeliverableIndex 一次交一条(3.1),应答之后再看
-  // 下一条。带 fromReconcile 的先再核(要 ctx.cwd)。ctx.onDelivered(item, { uuid, body }) 在 200 后调(窗格补附件旁存、图片提示)。
+  // 下一条。遇带 fromReconcile 的本地待发条目先停下(回合中不再核;会话空闲后由排空在发出前按 3.9.7 再核,主会话裁定②)。ctx.onDelivered(item, { uuid, body }) 在 200 后调(窗格补附件旁存、图片提示)。
   // 返回 { delivered, stop, code? }:stop 'local' 且 code 'no-active-turn' 时会话已空闲,调用方按现有排空检查一次。
   deliverQueued: async (sessionId, ctx = {}) => {
     const live = (v) => (typeof v === 'function' ? !!v() : v === true);
@@ -2897,11 +2897,7 @@ export const useStore = create((set, get) => ({
       const list = s.messageQueue[sessionId] || [];
       const index = firstDeliverableIndex(list);
       if (index < 0) return { delivered, stop: 'none' };
-      if (list[index].fromReconcile) {
-        const verdict = await get().recheckFromReconcile(sessionId, list[index].queueId, { cwd: ctx.cwd });
-        if (verdict === 'removed') continue;
-        if (verdict !== 'go') return { delivered, stop: 'recheck-wait' };
-      }
+      if (list[index].fromReconcile) return { delivered, stop: 'recheck-wait' };
       const claimed = claimDelivery(sessionId, list[index].queueId, 'later', (l, i) => firstDeliverableIndex(l) === i);
       if (!claimed) return { delivered, stop: 'busy' };
       const uuid = claimed.delivery.uuid;
