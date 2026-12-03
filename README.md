@@ -288,7 +288,40 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.471">v0.2.471</a></b>(2026-12-02)· 修复 2 条 · 提示 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.472">v0.2.472</a></b>(2026-12-03)· 优化 1 条 · 修复 2 条 · 提示 2 条</summary>
+
+**优化**
+
+<details><summary>会话分叉改用命令行原生的分叉方式</summary>
+
+分叉出的会话里每条消息换上新的编号，不再和原会话共用。
+
+</details>
+
+**修复**
+
+<details><summary>对还没有消息的会话分叉，会生成一份空会话</summary>
+
+现在提示「会话里还没有可分叉的消息」，不再生成。
+
+</details>
+
+<details><summary>页面没有刷新时，从已被回退或改写的旧消息处分叉，会按会话记录的先后顺序截取，带上不该带的内容</summary>
+
+现在提示刷新会话后重试。
+
+</details>
+
+**提示**
+
+- 分叉出的会话，最后一条消息的时间记为分叉的那一刻。
+
+- 会话记录大于约 1.5GB 时分叉会失败并给出提示（分叉要把整份记录读进内存；以前没有这个上限）。
+
+</details>
+
+<details>
+<summary><b>v0.2.471</b>(2026-12-02)· 修复 2 条 · 提示 1 条</summary>
 
 **修复**
 
