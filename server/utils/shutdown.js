@@ -60,12 +60,45 @@ export function runShutdown({ deadlineMs = RELEASE_DEADLINE_MS } = {}) {
   return running;
 }
 
+// 开发包 @anthropic-ai/claude-agent-sdk(0.3.318 核对过)第一次起命令行进程时给 process 挂一个 exit 监听,源码为
+// `()=>this.killAll()`(所在类另有 reset(){process.off("exit",…)}):进程退出时向它起的、还没结束的每个命令行进程发 SIGTERM
+// (Windows 上改为关 stdin),在跑的那一轮随之中断。接口 3.5 ① 要求结束信号退出时不中断在跑的回合、不关输入、不结束命令行进程,
+// 所以信号触发的退出在 process.exit 之前只摘掉这一个监听:命令行成为孤儿,把手上这一轮跑完(与改动前后端被强制结束时一样);
+// 终端、远程控制等别的 exit 监听照常执行。开发包不导出这个追踪器,只能按函数源码认;开发包升级后由单测 check-r223-sdk-exit-hook 提醒复核。
+const SDK_EXIT_KILL_ALL_SOURCE = '()=>this.killAll()';
+
+/** 是不是开发包结束命令行进程的那个 exit 监听:函数源码去掉空白后恰为 `()=>this.killAll()`。 */
+export function isSdkExitKillAllListener(fn) {
+  if (typeof fn !== 'function') return false;
+  try {
+    return Function.prototype.toString.call(fn).replace(/\s+/g, '') === SDK_EXIT_KILL_ALL_SOURCE;
+  } catch {
+    return false;
+  }
+}
+
+/** 从 proc 的 exit 监听里摘掉开发包结束命令行进程的那一个(多份模块实例各一个时都摘),返回摘掉的个数。没找到记一行日志;不抛错。 */
+export function detachSdkExitKillAll(proc = process) {
+  try {
+    const hits = proc.listeners('exit').filter(isSdkExitKillAllListener);
+    for (const fn of hits) proc.off('exit', fn);
+    if (!hits.length) console.warn('[shutdown] sdk exit hook not found (no CLI process started, or the SDK changed); exiting without detaching');
+    return hits.length;
+  } catch (e) {
+    console.error(`[shutdown] detach sdk exit hook failed: ${errText(e)}`);
+    return 0;
+  }
+}
+
 let installed = false;
-/** 装 SIGTERM / SIGINT 处理:跑 runShutdown 后以退出码 0 退出。用 process.on(不是 once),释放进行中的第二个信号也由这里接住。 */
+/**
+ * 装 SIGTERM / SIGINT 处理:跑 runShutdown 后以退出码 0 退出;退出前摘掉开发包结束命令行进程的 exit 监听(接口 3.5 ①,见上)。
+ * 只有这条信号触发的退出路径摘;别处调用 process.exit 不受影响。用 process.on(不是 once),释放进行中的第二个信号也由这里接住。
+ */
 export function installShutdownSignals() {
   if (installed) return;
   installed = true;
-  const exitClean = () => process.exit(0);
+  const exitClean = () => { detachSdkExitKillAll(); process.exit(0); };
   for (const sig of ['SIGTERM', 'SIGINT']) {
     process.on(sig, () => { runShutdown().then(exitClean, exitClean); });
   }
