@@ -2650,6 +2650,9 @@ async function handleChatPost(req, res) {
   const rejectQueuedWork = () => {
     if (internal) return rejectSessionBusy();
     if (messageUuid && isMessageWithdrawn(messageUuid)) return rejectWithdrawn();
+    // r223 小修:与 rejectSessionBusy 一样给该会话记「用户在等」—— 这条消息排进页面队列、等这一轮结束后发出;这期间跨会话调度
+    // 不在这个会话上起新的自动回合,免得排队那一轮一结束就被自动处理抢在用户的消息前面。
+    if (sessionId) noteUserWaiting(sessionId);
     dropTurnRecord(turnRecord);
     res.status(409).json(queueErrorBody('queued-turn-running'));
     return 'handled';
