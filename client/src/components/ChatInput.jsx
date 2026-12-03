@@ -929,8 +929,9 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         return;
       }
       // r196:队列里有正在自动发出的条目时,↑ 也不翻输入历史 —— 历史里多半就是那一条的原文,取回来再发就是两次。
-      // r223(接口 3.9.4):撤回在途时同样不翻。
-      if (queueItems.some((q) => q?.steerState === 'bg-sending' || (isDelivered(q) && q.delivery.state === 'withdrawing'))) { e.preventDefault(); return; }
+      // r223(接口 3.9.4):有条目正交给命令行(sending)或撤回在途(withdrawing)时同样什么都不做:撤回确认后要把原文填回
+      // 输入框,先翻出的历史会被覆盖或与它混在一起;交付在途的那条原文多半也正是历史里最近的一条。
+      if (queueItems.some((q) => q?.steerState === 'bg-sending' || (isDelivered(q) && (q.delivery.state === 'sending' || q.delivery.state === 'withdrawing')))) { e.preventDefault(); return; }
     }
 
     if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
