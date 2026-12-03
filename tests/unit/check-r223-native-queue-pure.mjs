@@ -176,6 +176,10 @@ const NET = { status: 0, body: null, networkError: true };
   ok(SQ.orderQueue(ordered) === ordered, 'D orderQueue:已有序时原样返回同一个数组');
   eq(SQ.orderQueue([q1, D('n3', 'steering', 'now')]).map((it) => it.queueId), ['n3', 'q1'], 'D orderQueue:改成 now 的条目移到 now 组末尾');
 
+  const T = (id, at, state) => ({ ...(state ? D(id, state) : L(id)), queuedAt: at });
+  const back = T('a', 1);
+  eq(SQ.placeLocal([T('a', 1, 'queued'), T('b', 2, 'queued'), T('c', 3)], 0, back).map((it) => it.queueId), ['b', 'a', 'c'], 'D placeLocal:转回本地的插到第一个比它晚入队的本地条目之前');
+  eq(SQ.placeLocal([T('b', 2, 'queued'), T('a', 1, 'queued')], 1, back).map((it) => it.queueId), ['b', 'a'], 'D placeLocal:没有更晚的本地条目 → 放最后');
   eq(SQ.firstDrainableIndex([k1, q1, l1]), -1, 'D 排空:跳过 kept 后队首已交付 → 不发,也不越过它');
   eq(SQ.firstDrainableIndex([D('r', 'reconcile'), l1]), -1, 'D 排空:队首待核对 → 不发');
   eq(SQ.firstDrainableIndex([n1, l1]), -1, 'D 排空:队首 steering → 不发');

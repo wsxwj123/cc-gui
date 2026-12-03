@@ -133,6 +133,16 @@ export function orderQueue(list) {
   return out.every((it, i) => it === list[i]) ? list : out;
 }
 
+// 已交付条目转回本地待发(next 不带 delivery)时放在哪:从原位置取出,插到第一个入队时刻(queuedAt)比它晚的本地待发条目之前
+// (没有就放最后),再交给 orderQueue。只按 orderQueue 的稳定分组,几条先后被取消(回退清排队、切设置并行撤回)时会被依次挪到
+// 本地组末尾、先后颠倒;按入队时刻插回才保持用户发出的先后。
+export function placeLocal(list, index, next) {
+  const rest = [...list.slice(0, index), ...list.slice(index + 1)];
+  const key = Number(next?.queuedAt) || 0;
+  const at = rest.findIndex((it) => !isDelivered(it) && (Number(it?.queuedAt) || 0) > key);
+  return at < 0 ? [...rest, next] : [...rest.slice(0, at), next, ...rest.slice(at)];
+}
+
 // r223:accepted 在加载时已迁移(stripSteerState,接口 3.10),新代码不再产生它。本函数与下面的 reconcileSteered、
 // steerStillInFlight、steerWindowJudge、RECONCILE_GRACE_MS 只为 App.jsx / ChatInput.jsx 现有调用保留,页面接线那一批一起删
 // (PLAN 1.4 第 2 条)。
