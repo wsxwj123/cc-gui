@@ -185,7 +185,8 @@ green('E1-8 chat.js 停止链路两段计时器逐字未改(按 /stop、/stop-ta
   const ABORT = ['try { slot.abort?.abort(); } catch {}', 'try { slot.input?.close(); } catch {}']; // ③ 到点没 settled 就强停
   const WINDOW = '}, hadTasks ? 3000 : 2000);'; // ② 窗长 2s,有在飞任务 3s
   const HARD = timer([
-    INTERRUPT, 'const hardEpoch = slot.turnEpoch | 0;', 'slot.stopTimer = setTimeout(() => {',
+    // r223 修:撤回时已发出带 cancel_queued 的中断(没被拒)就不再发第二次普通中断(接口 3.7);回合代数改在停止请求到达时取(下面另锁)
+    'if (!cancelQueuedSent || cancelQueuedSent.failed) {', INTERRUPT, '}', 'slot.stopTimer = setTimeout(() => {',
     'if ((slot.turnEpoch | 0) !== hardEpoch) return;', 'slot.stopTimer = null;',
     SETTLED, 'const noLiveTasks = !slot.liveTasks || slot.liveTasks.size === 0;', 'if (settled && noLiveTasks) return;',
     ...ABORT, WINDOW,
@@ -220,6 +221,9 @@ green('E1-8 chat.js 停止链路两段计时器逐字未改(按 /stop、/stop-ta
   }
   assert.equal(count(seg, 'const stopAt = Date.now();'), 1, 'settled 判据比的 stopAt 必须仍在停止时刻取');
   assert.equal(count(seg, 'const stopSegment = slot.stoppedSegment;'), 1, 'r223:兜底比对的活动段号必须在停止时刻取');
+  assert.equal(count(seg, 'const hardEpoch = slot.turnEpoch | 0;'), 1, 'r223:hard 兜底比对的回合代数只取一次');
+  assert.ok(seg.indexOf('const hardEpoch = slot.turnEpoch | 0;') < seg.indexOf('const finishHardStop = ('),
+    'r223:hard 兜底的回合代数必须在停止请求到达时取(finishHardStop 之外、撤回之前)');
   assert.equal(count(seg, 'const { shellTasks, stoppableTasks, keptTasks } = partitionStopTasks(slot.liveTasks, slot.turnEpoch, allTasks);'), 1,
     '任务分组是 hadTasks 与待停清单的来源,入参不许改');
   assert.equal(count(seg, 'const hadTasks = shellTasks.length + stoppableTasks.length + keptTasks.length > 0;'), 1,

@@ -1263,7 +1263,8 @@ function broadcastLiveTasks(slot, liveIds, settled, added) {
 // r217(接口 3.0.2):向交付账本登记这个进程的原生撤回。冷启时查询对象还没建(首条消息先进输入队列),
 // 所以调用时才取 slot.query;cancelAsyncMessage 与 request 只在运行时存在、类型声明里没有,缺了就抛错(账本按「未确认」处理)。
 // 新会话在 system/init 拿到会话编号后再登记一次(合并),账本据此认「属于本会话」。
-function registerLedgerSlot(procId, slot) {
+// export 仅为可单测(check-r223-stop-queued.mjs)。
+export function registerLedgerSlot(procId, slot) {
   registerSlot(procId, {
     sessionId: slot.sessionId || null,
     cancel: (uuid) => {
@@ -1274,7 +1275,12 @@ function registerLedgerSlot(procId, slot) {
     interruptCancelQueued: () => {
       const q = slot.query;
       if (!q || typeof q.request !== 'function') throw new Error('查询对象没有 request 方法');
-      return Promise.resolve(q.request({ subtype: 'interrupt', cancel_queued: true })).then((r) => r?.response ?? r);
+      const receipt = Promise.resolve(q.request({ subtype: 'interrupt', cancel_queued: true })).then((r) => r?.response ?? r);
+      // r223 修:请求发出后在槽上换一份记号(被拒时标 failed);hard 停回合撤回时据此判那一下中断发没发出,发出了就不再补发普通中断。
+      const sent = { failed: false };
+      slot.cancelQueuedInterrupt = sent;
+      receipt.catch(() => { sent.failed = true; });
+      return receipt;
     },
   });
 }
@@ -3263,6 +3269,7 @@ async function handleChatPost(req, res) {
     // r223(接口 3.6、3.7):判 started 是新一轮还是并入的标记(见 queueStartKind);排队回合在跑(later 编号开的这一轮,到它的 result 为止)。
     queueMark: 'idle',
     queuedTurn: false,
+    cancelQueuedInterrupt: null, // r223 修:最近一次带 cancel_queued 的中断的记号(registerLedgerSlot 发出时置,hard 停回合读)
     // r151q 第 9 项 (a):本回合是不是内部回合(跨会话自动处理)且还在跑。复用开新回合时重写,回合收尾时清掉。
     internalTurn: !!internal,
     // 本回合来源('internal' = 跨会话自动处理 / 'user'),只在开回合时写:回合收尾后主 agent 复活续跑,据此把 internalTurn 写回。
@@ -5368,15 +5375,21 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
     // 撤回方式:命令行声明了 interrupt_cancel_queued_v1 且有 request 方法 → 带 cancel_queued 的中断(同时停下这一轮),否则逐条
     // cancelAsyncMessage;整体最多 1.5 秒。撤回的返回值不说明中断发没发,所以之后照常发自己的中断、挂兜底。停回合请求自带
     // 带 cancel_queued 的中断时那一下中断就是撤回,不重复(queuedAtStop 为假)。没有排队消息时同步走完,与改动前相同。
-    const finishHardStop = () => {
+    // r223 修:兜底比对的回合代数在停止请求到达时取下(改动前它与中断同在这段同步代码里;有排队消息时 finishHardStop 等撤回之后才跑)。
+    const hardEpoch = slot.turnEpoch | 0;
+    // cancelQueuedSent:撤回时经账本发出的带 cancel_queued 的中断留在槽上的记号(见 registerLedgerSlot),没发出为 null。
+    const finishHardStop = (cancelQueuedSent = null) => {
       // 空闲 slot 且无在飞任务:直接关流即退(原逻辑)。带活后台任务的 idle slot 不走此快路——
       // CLI 为在飞任务保活不退(Stop hook background_tasks 证据),须走下方 stopTask+窗口+abort。
       if (slot.idle && !hadTasks) {
         try { slot.input?.close(); } catch {}
         return;
       }
-      try { sendInterrupt()?.catch?.(() => {}); } catch {}
-      const hardEpoch = slot.turnEpoch | 0;
+      // r223 修(接口 3.7「中断改发 cancel_queued 版本」):那一下中断已发出、没被拒 → 它就是这次停止的中断(同时停下这一轮),
+      // 不再发第二次普通中断;走逐条撤回、它没发出或已被拒 → 照旧发自己的中断。之后才被拒的不补发,下面的兜底到点没停稳照样中止。
+      if (!cancelQueuedSent || cancelQueuedSent.failed) {
+        try { sendInterrupt()?.catch?.(() => {}); } catch {}
+      }
       slot.stopTimer = setTimeout(() => {
         // H2:回合已被复用推进(turnEpoch 变了)→ 这个兜底属于上一回合,no-op,绝不 abort 新回合。
         if ((slot.turnEpoch | 0) !== hardEpoch) return;
@@ -5399,7 +5412,10 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
     };
     if (queuedAtStop) {
       const useInterrupt = !!slot.cliCapabilities?.includes('interrupt_cancel_queued_v1') && typeof slot.query?.request === 'function';
-      withdrawPendingOfSlot(pid, { useInterrupt }).then(finishHardStop, finishHardStop)
+      const markBefore = slot.cancelQueuedInterrupt;
+      // 撤回结束后看槽上的记号换没换:换了 = 这次撤回发出了带 cancel_queued 的中断(撤回期间别的请求发的同样停下了这一轮)
+      const sentMark = () => (useInterrupt && slot.cancelQueuedInterrupt && slot.cancelQueuedInterrupt !== markBefore ? slot.cancelQueuedInterrupt : null);
+      withdrawPendingOfSlot(pid, { useInterrupt }).then(() => finishHardStop(sentMark()), () => finishHardStop(sentMark()))
         .catch((e) => console.warn(`[chat] stop(${pid}): hard stop after withdrawing queued messages failed: ${e?.message || e}`));
       return { ok: true };
     }

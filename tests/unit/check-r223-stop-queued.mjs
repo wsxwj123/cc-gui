@@ -198,19 +198,41 @@ await check('不支持 cancel_queued → 先 stopTask、再逐条撤回,撤回�
   assert.equal(lg.handoffVerdictOf(U), 'cancelled');
   assert.equal(anchor.isMessageWithdrawn(U), true);
 });
-await check('声明了 interrupt_cancel_queued_v1 且有 request → 撤回用带 cancel_queued 的中断(回执列出的算撤回成功,不再逐条),之后照常发自己的中断', async () => {
+// r223 修(审查建议 3b):带 cancel_queued 的中断经产品代码 registerLedgerSlot 登记的那一份发出(它在槽上留记号)
+function cancelQueuedSlot(calls, reply) {
+  const slot = fakeSlot(calls, { cliCapabilities: ['interrupt_cancel_queued_v1'] });
+  slot.query.request = (r) => { calls.push(`request ${r.subtype} cancel_queued=${r.cancel_queued}`); return reply(); };
+  return slot;
+}
+function queueViaLedgerSlot(pid, slot) {
+  const uuid = randomUUID();
+  chat.registerLedgerSlot(pid, slot);
+  lg.beginHandoff(uuid, { sessionId: randomUUID(), procId: pid, priority: 'later' });
+  return uuid;
+}
+await check('声明了 interrupt_cancel_queued_v1 且有 request → 撤回用带 cancel_queued 的中断(回执列出的算撤回成功,不再逐条);它就是这次的中断,不再发第二次普通中断,兜底照挂', async () => {
   lg.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
   const calls = [];
-  const slot = fakeSlot(calls, { cliCapabilities: ['interrupt_cancel_queued_v1'] });
   let U = null;
-  slot.query.request = (r) => { calls.push(`request ${r.subtype} cancel_queued=${r.cancel_queued}`); return Promise.resolve({ still_queued: [], cancelled: [U] }); };
-  U = queueOn('h2', calls, { interruptCancelQueued: () => slot.query.request({ subtype: 'interrupt', cancel_queued: true }) });
+  const slot = cancelQueuedSlot(calls, () => Promise.resolve({ still_queued: [], cancelled: [U] }));
+  U = queueViaLedgerSlot('h2', slot);
   applyStop(slot, 'h2', { hard: true, allTasks: false });
   assert.deepEqual(calls, ['request interrupt cancel_queued=true']);
   await waitFor(() => slot.stopTimer, '撤回之后挂上兜底', 3000);
   clearStopTimer(slot);
-  assert.deepEqual(calls, ['request interrupt cancel_queued=true', 'interrupt']);
+  assert.deepEqual(calls, ['request interrupt cancel_queued=true'], '只有那一下带 cancel_queued 的中断');
   assert.equal(anchor.isMessageWithdrawn(U), true);
+});
+await check('带 cancel_queued 的中断请求被拒 → 逐条撤回之后照旧发自己的普通中断、挂兜底', async () => {
+  lg.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
+  const calls = [];
+  const slot = cancelQueuedSlot(calls, () => Promise.reject(new Error('rejected')));
+  slot.query.cancelAsyncMessage = () => { calls.push('cancel'); return Promise.resolve(true); };
+  queueViaLedgerSlot('h2b', slot);
+  applyStop(slot, 'h2b', { hard: true, allTasks: false });
+  await waitFor(() => slot.stopTimer, '撤回之后挂上兜底', 3000);
+  clearStopTimer(slot);
+  assert.deepEqual(calls, ['request interrupt cancel_queued=true', 'cancel', 'interrupt']);
 });
 await check('撤回到点没结论(1.5 秒)→ 照样中断、挂兜底,不会因为撤回卡住而不停', async () => {
   lg.__resetHandoffLedger();
@@ -246,6 +268,35 @@ await check('停回合请求自带 cancel_queued 中断(r217 cancelQueued)→ �
   applyStop(slot3, 'h5', { hard: true, allTasks: false });
   assert.deepEqual(calls3, ['cancel U'], '空闲、无任务:先撤回,还没关流');
   return waitFor(() => calls3.includes('close'), '撤回之后关流', 3000).then(() => assert.deepEqual(calls3, ['cancel U', 'close']));
+});
+
+// r223 修(审查建议 3a):hard 兜底比对的回合代数在停止请求到达时取。只截下 2000/3000ms 的那个兜底计时器,其余照常
+async function hardStopTimer(slot, pid) {
+  const realSetTimeout = globalThis.setTimeout;
+  let captured = null;
+  globalThis.setTimeout = (fn, ms, ...rest) => ((ms === 2000 || ms === 3000) && !captured ? (captured = { fn, ms }, { fake: true }) : realSetTimeout(fn, ms, ...rest));
+  try {
+    applyStop(slot, pid, { hard: true, allTasks: false });
+    await waitFor(() => captured, '撤回之后挂上兜底', 3000);
+  } finally { globalThis.setTimeout = realSetTimeout; }
+  return captured;
+}
+await check('hard 停止:撤回期间回合代数变了 → 兜底按停止时的代数认它属于上一回合,不中止;对照:代数没变、没停稳 → 中止', async () => {
+  lg.__resetHandoffLedger();
+  const calls = [];
+  const slot = fakeSlot(calls);
+  queueOn('h6', calls, { cancel: () => { slot.turnEpoch += 1; return Promise.resolve(true); } });
+  const t = await hardStopTimer(slot, 'h6');
+  calls.length = 0;
+  t.fn();
+  assert.deepEqual(calls, [], '不中止、不关输入');
+  const calls2 = [];
+  const slot2 = fakeSlot(calls2);
+  queueOn('h6b', calls2);
+  const t2 = await hardStopTimer(slot2, 'h6b');
+  calls2.length = 0;
+  t2.fn();
+  assert.deepEqual(calls2, ['abort', 'close']);
 });
 
 console.log('[真实 chatRoute + 消息泵(SDK 桩)]');
