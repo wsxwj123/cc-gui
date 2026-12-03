@@ -180,7 +180,8 @@ import { quotaValueText } from './utils/quotaFormat.js';
 import { aggregateHistoryCost, computeCostForMessage, displayUsd, formatCost, setUserPrices, observeOfficialBilling } from './utils/pricing.js';
 import { extractToolResultText, extractToolResultImages, finalizePendingToolCalls, applyFinalizedToBlocks } from './utils/toolResult.js';
 import { rebuildTodosFromTaskCalls } from './utils/todos.js';
-import { isSteered, firstSteerableIndex, isSteerBarrier, persistedSteerKeys, steerStillInFlight, steerWindowJudge, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, createQueueId } from './utils/steerQueue.js';
+import { isSteered, firstSteerableIndex, isSteerBarrier, persistedSteerKeys, steerStillInFlight, steerWindowJudge, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, createQueueId, isDelivered, firstDrainableIndex, isDraftQueueKey } from './utils/steerQueue.js';
+import { QUEUE_NOTICE } from './utils/nativeQueue.js';
 import { leaveSessionNotice, mergeDraftText, takeSessionNotice, migrateNoticeOwner } from './utils/sessionNotice.js';
 import { imageAttachNoticeText } from './utils/imageAttachNotice.js';
 import { localEntryVisible, makeClientTurnId, resolveStopOwner } from './utils/sessionFlowIdentity.js';
@@ -246,7 +247,7 @@ import { forkTitleFor, beginFork, endFork } from './utils/forkTitle.js';
 import { listboxKeyAction, listboxOpenIndex } from './utils/listboxKeyboard.js';
 import { createStreamCommit } from './utils/streamCommit.js';
 import { subscribeAgentsActive, fetchAgentsActiveFresh } from './utils/agentsActivePoller.js';
-import { startBackgroundDrainer, registerPaneDrain, beginFinalizing, setRollbackBusy, clearRollbackBusy, bgAcceptedPids } from './utils/backgroundDrain.js';
+import { startBackgroundDrainer, registerPaneDrain, beginFinalizing, setRollbackBusy, clearRollbackBusy, isRollbackBusy, bgAcceptedPids } from './utils/backgroundDrain.js';
 import { askSaveLargeSnapshot, bgPreflightLargeSnapshot, oversizeAllowedFor, preflightLargeSnapshot, willAskLargeSnapshot } from './utils/largeSnapshot.js';
 import { createLatestGate } from './utils/latestRequest.js';
 
@@ -3806,6 +3807,10 @@ function sumMessagesCostUsd(list, provider) {
   return total;
 }
 
+// r223(接口 3.9.7):正在核对待核对排队条目的会话(全应用一份:分屏两格显示同一会话时只有一格发核对请求,另一格隔这么久再看)。
+const reconcileLoops = new Set();
+const RECONCILE_LOOP_GAP_MS = 5000;
+
 const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileChrome = false }) {
   // Split-mode tab routing: when tabIndex===1 we render the SECOND pane and
   // read from secondary{Session,Messages} + write back via setSecondarySession
@@ -3988,6 +3993,23 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!s || !ownerKey) return false;   // 窗格已空 / 已不在:一律当"已换走"
     const k = queueKeyFor(s);
     return k === ownerKey || (!!altKey && k === altKey);
+  }, [getLocalSession]);
+  // r223:窗格排空(流收尾、共用轮询、交付器回 no-active-turn 后的立即检查)弹队首之前的两道检查(已交付条目归命令行,
+  // shiftMessage 经 firstDrainableIndex 本就不发):①这个会话「排队回合在跑」(命令行自己开始的那一轮还没结束)→ 不发,等轮询看到
+  // 进程空闲时清掉标记再排空;②队首是核对后放回的本地待发条目(带 fromReconcile)→ 先按接口 3.9.7 再核一次,核出可发才弹出。
+  // stillOk 在等待之后复查发起时的条件。返回弹出的条目,没有可发的返回 null。
+  const shiftForDrain = useCallback(async (drainKey, stillOk = () => true) => {
+    const st = useStore.getState();
+    if (st.queuedTurnRunning[drainKey]) return null;
+    const list = st.messageQueue[drainKey] || [];
+    const head = list[firstDrainableIndex(list)];
+    if (head?.fromReconcile) {
+      const verdict = await st.recheckFromReconcile(drainKey, head.queueId, { cwd: chatCwdFor(getLocalSession(), useStore.getState().selectedProject) });
+      if (verdict !== 'go' || !stillOk()) return null;
+      const again = useStore.getState().messageQueue[drainKey] || [];
+      if (again[firstDrainableIndex(again)]?.queueId !== head.queueId) return null;
+    }
+    return useStore.getState().shiftMessage(drainKey);
   }, [getLocalSession]);
   // Subscribe to these EARLY (before any conditional return) so React's hook
   // order stays stable. After a session-load transition we'd otherwise add a
@@ -4778,6 +4800,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // Only show "background working" if we're NOT actively streaming
         // locally — otherwise the local stream UI is already showing it.
         const next = hit && !streamingRef.current ? String(hit.pid) : null;
+        // r223(接口 3.9.5、3.9.7、3.9.9):这个会话已没有在跑的进程、本窗格也没在流、没在收尾 → 这一轮已结束:清「排队回合在跑」
+        // 「回合中切过设置」;队列里还有 queued / steering 条目(推送可能丢了)→ 改为待核对,由核对接手。
+        if (pollSid && !hit && !streamingRef.current && finalizeInFlightRef.current === 0) {
+          const _qst = useStore.getState();
+          _qst.clearTurnFlags(pollSid);
+          _qst.markQueuedForReconcile(pollSid);
+        }
         // H 转后台:后台回合跑完(pid 消失)且本 pane 没在流(auto-reattach 被主动转后台
         // 抑制,没有 reattach 流的 finally 替我们收尾)→ 静默拉一次历史,最终回复即刻上屏。
         // 打包版没有文件 watcher,缺这步要等用户切走切回才看得到结果。
@@ -4830,8 +4859,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               // r188:回退进行中(被停下的进程已从列表消失,但裁剪与重发还没完成)→ 不弹不发;
               // 标记清掉后的下一轮轮询(或重发那一轮的收尾)再排空。
               if (rollbackBusyFor(rollbackBusyRef.current, drainKey)) return;
-              const q = useStore.getState().shiftMessage(drainKey);
-              if (q?.text) handleSendRef.current?.(q.text, q.opts || (q.hidden ? { hiddenUserMessage: true } : {}));
+              // r223:弹队首改经 shiftForDrain —— 排队回合在跑时不发;带 fromReconcile 的队首先再核
+              void shiftForDrain(drainKey, () => !cancelled && !streamingRef.current && !backgroundPidRef.current && queueKeyFor(getLocalSession()) === drainKey).then((q) => {
+                if (q?.text) handleSendRef.current?.(q.text, q.opts || (q.hidden ? { hiddenUserMessage: true } : {}));
+              });
             }, 50);
           }
         }
@@ -5474,47 +5505,75 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // r198 回车(用户选定的方案甲):handleSend 忙碌分支把消息照旧放进排队栏(能改能撤,条数 / 顺序 / 状态都不因此改变)
   // 之后调这里,同时请求把这个会话里正在前台跑的任务「全部」转到后台 —— 转走后这一轮不再被命令挡住,结束后排队消息
   // 照现有规则发出。只在会话真在跑(本地流或后台进程)时请求:只是回退进行中、隐藏消息、还没有会话编号的草稿都不请求。
-  // Cmd/Ctrl+Enter 由并入被接受后的 steerCurrentTurn 请求,这里不重复发。单独成函数:忙碌分支的长度被
+  // Cmd/Ctrl+Enter 由并入被接受后的 steerQueueItem 请求(r223),这里不重复发。单独成函数:忙碌分支的长度被
   // tests/unit/check-scroll-clamp.mjs 的顺序守卫按字数卡着。streamingRef / backgroundPidRef 在调用时才读。
   const autoMoveOnBusyEnter = useCallback((sendOpts, hidden) => {
     if (sendOpts?.steer || hidden || !(streamingRef.current || backgroundPidRef.current)) return;
     void autoMoveToBackground(getLocalSession()?.sessionId);
   }, [autoMoveToBackground, getLocalSession]);
-  const steerCurrentTurn = useCallback(async (text, { meta = null, steerId, sessionId } = {}) => {
-    const body = String(text || '');
-    if (!body.trim() || !sessionId || !steerId) return { outcome: 'explicit-reject' };
-    try {
-      const r = await fetch('/api/chat/steer', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId, content: body, uuid: steerId }),
-        signal: AbortSignal.timeout(4000),
+  // r223(接口 3.9.1 / 3.9.4 / 3.9.10):把排队栏的一条消息并入当前回合(Cmd/Ctrl+Enter、⚡)。条目是本地待发 → 状态库 steerNowQueued
+  // (写 mode:'now'、新编号,调 /api/chat/steer);是已交给命令行的 queued 队首 → promoteDelivered(接口 3.3,撤回旧编号后以新编号
+  // 不带优先级推入)。被命令行收下(steering)后:按交付编号写附件旁存、图片提示、记并入气泡在流里的切口、请求把前台任务转到后台
+  // (r198);其余结局按 3.9.10 给提示。全程只用传入的会话键,不读当前选中会话。
+  const showQueueNotice = useCallback((ownerKey, text) => {
+    if (!text || !ownerKey) return;
+    if (paneStillOn(ownerKey)) setProviderSwitchNotice({ text, ownerKey });
+    else leaveSessionNotice(ownerKey, text);
+  }, [paneStillOn]);
+  const onQueueDelivered = useCallback((sessionId, item, { uuid, body } = {}) => {
+    const response = body || {};
+    const meta = item?.opts?.meta;
+    if (uuid && meta?.attachments?.length > 0) {
+      // R07:旁存按消息编号索引 —— 交付编号就是命令行写进记录的编号(合批行的 mergedSendUuids / 并入附件的 source_uuid)。
+      void persistAttachmentSidecar({
+        sessionId,
+        payload: { messageId: uuid, text: item.text, attachments: meta.attachments, displayText: meta.displayText || '' },
+      }).then(reportAttachmentSidecarResult);
+    }
+    showImageAttachNotice(sessionId, response.imageAttach); // r193
+  }, [reportAttachmentSidecarResult, showImageAttachNotice]);
+  const steerQueueItem = useCallback(async (queueKey, queueId) => {
+    const st = useStore.getState();
+    const item = (st.messageQueue[queueKey] || []).find((q) => q?.queueId === queueId);
+    if (!item) return;
+    const promote = isDelivered(item);
+    const r = promote ? await st.promoteDelivered(queueKey, queueId) : await st.steerNowQueued(queueKey, queueId);
+    if (r.outcome === 'steering') {
+      const uuid = promote ? r.body?.uuid : r.item?.delivery?.uuid;
+      onQueueDelivered(queueKey, item, { uuid, body: r.body });
+      if (uuid && paneStillOn(queueKey)) steerAnchorRef.current[uuid] = streamingBlocksRef.current.length;
+      void autoMoveToBackground(queueKey);
+      return;
+    }
+    if (r.outcome === 'local' && !promote) showQueueNotice(queueKey, QUEUE_NOTICE.steerNoTurn);
+    else if (r.outcome === 'started') showQueueNotice(queueKey, QUEUE_NOTICE.started);
+    else if (r.outcome === 'restore') showQueueNotice(queueKey, QUEUE_NOTICE.promoteRejected);
+  }, [paneStillOn, onQueueDelivered, showQueueNotice, autoMoveToBackground]);
+  // r223(接口 3.9.2):交付器的窗格侧上下文。页面认为有在跑的回合 = 本窗格还在这个会话上,且流已拿到进程号(连接中的窗口服务端
+  // 还没有在跑的回合)或后台进程在跑;状态库另认「排队回合在跑」。交付被回 no-active-turn / internal-turn → 条目已转回本地待发,
+  // 这一轮(同一条流、同一个后台进程)里不再交付,免得反复请求;no-active-turn 另清掉回合标记并立即按现有排空检查一次。
+  const deliverPauseRef = useRef('');
+  const runDeliverer = useCallback(async (sid) => {
+    if (!sid || isDraftQueueKey(sid)) return;
+    const turnId = () => `${sid}|${streamTurnTokenRef.current}|${activeProcRef.current || ''}|${backgroundPidRef.current || ''}`;
+    const r = await useStore.getState().deliverQueued(sid, {
+      turnActive: () => getLocalSession()?.sessionId === sid && deliverPauseRef.current !== turnId()
+        && ((streamingRef.current && !!activeProcRef.current) || !!backgroundPidRef.current),
+      rollbackBusy: () => rollbackBusyFor(rollbackBusyRef.current, sid),
+      onDelivered: (item, info) => onQueueDelivered(sid, item, info),
+    });
+    if (r?.stop !== 'local') return;
+    deliverPauseRef.current = turnId();
+    if (r.code !== 'no-active-turn') return;
+    useStore.getState().clearTurnFlags(sid);
+    setTimeout(() => {
+      if (getLocalSession()?.sessionId !== sid || streamingRef.current || backgroundPidRef.current || finalizeInFlightRef.current > 0) return;
+      if (rollbackBusyFor(rollbackBusyRef.current, sid)) return;
+      void shiftForDrain(sid, () => getLocalSession()?.sessionId === sid && !streamingRef.current && !backgroundPidRef.current).then((q) => {
+        if (q?.text) handleSendRef.current?.(q.text, q.opts || (q.hidden ? { hiddenUserMessage: true } : {}));
       });
-      const response = await r.json().catch(() => null);
-      if (r.ok && response?.ok === true && response?.accepted === true) {
-        if (meta?.attachments?.length > 0) {
-          // R07:sidecar 按 messageId 索引 —— 并入提交的 uuid 就是 steerId(落盘后成为
-          // queued_command.source_uuid),历史回读按它精确对账。
-          void persistAttachmentSidecar({
-            sessionId,
-            payload: { messageId: steerId, text: body, attachments: meta.attachments, displayText: meta.displayText || '' },
-          }).then(reportAttachmentSidecarResult);
-        }
-        // r193:并入的这条有没能带上的图 → 提示给这条并入所在的会话(真会话的键就是 sessionId)。
-        showImageAttachNotice(sessionId, response.imageAttach);
-        // r198:并入被接受(Cmd/Ctrl+Enter、排队栏「⚡ 并入」都走这里)→ 请求把前台任务转到后台,模型在同一轮里就能看到
-        // 这条消息。顺序由流程保证:并入的应答回来时消息已交给命令行,之后才发转后台。被拒 / 结果不明不走到这里。
-        void autoMoveToBackground(sessionId);
-        return { outcome: 'accepted', pid: response.pid, duplicate: response.duplicate === true };
-      }
-      const explicit = (r.status === 400 && ['invalid-steer-request', 'malformed-json'].includes(response?.code))
-        || (r.status === 409 && ['no-active-turn', 'steer-id-conflict'].includes(response?.code))
-        || (r.status === 413 && response?.code === 'request-too-large');
-      return { outcome: explicit ? 'explicit-reject' : 'ambiguous', code: response?.code };
-    } catch { return { outcome: 'ambiguous' }; }
-  }, [reportAttachmentSidecarResult, showImageAttachNotice, autoMoveToBackground]);
-  const steerCurrentTurnRef = useRef(null);
-  useEffect(() => { steerCurrentTurnRef.current = steerCurrentTurn; }, [steerCurrentTurn]);
+    }, 50);
+  }, [getLocalSession, onQueueDelivered, shiftForDrain]);
 
   const handleSend = useCallback(async (prompt, opts = {}) => {
     // onQueued 是 onEnqueueFailure 的对称件(PLAN §1.2.4):发送方回报三态,调用方不用
@@ -5543,6 +5602,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r216:本条消息的编号(交给命令行写成提问行的 uuid)与发送前最近一条用户消息的记录编号(回滚时证明「本来就不在」)。
     // 同上提升到顶层:草稿首发补拍快照(流式循环内)与收尾注销交付(finally)都要用。只有带气泡的发送才有,隐藏发送与重接为 null。
     let userMessageUuid = null;
+    // r223(接口 3.9.1):这次发送被服务端回 409 queued-turn-running 退回队列(命令行正在处理排队的消息)—— 收尾时不算这一轮结束。
+    let queuedTurnBounced = false;
     if (!reattachPid && !hiddenUserMessage) {
       const cmd = (prompt || '').trim().toLowerCase();
       if (cmd === '/remote-control' || cmd === '/rc' || cmd === 'remote-control') {
@@ -5620,12 +5681,19 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 写法有源码守卫锁着,另写一次;同一个同步段里,后台排空插不进来;写不进就没有快照,后台不发它,等用户回来由窗格发)。
     const bgSendAhead = (useStore.getState().messageQueue[sessionQueueKey] || []).some((q) => q?.steerState === 'bg-sending');
     const stampQueueOwner = (q) => useStore.getState().setQueueItemOwner(sessionQueueKey, q.queueId, queueOwnerSnapshot(chatCwdFor(selectedSession, selectedProject), selectedSession?.projectHash, getLocalMessages()));
-    if (!reattachPid && !opts.forceSend && (streamingRef.current || backgroundPidRef.current || rollbackBusyFor(rollbackBusyRef.current, sessionQueueKey) || bgSendAhead)) {
-      const queuedAt = Date.now();
+    // r223(接口 3.9.1):会话有「排队回合在跑」标记(命令行自己开始了排队那一轮)同样进排队。
+    // 进队列的那份 opts:浅拷贝,去掉只属于这一次调用的回调;只剥进队列这份克隆的整图预览(内存预览不动),否则超 localStorage
+    // 配额被硬拒。忙碌入队与 r223 的 409「排队回合在跑」放回队列两处共用。
+    const persistableQueueOpts = () => {
       const queueOpts = { ...opts };
       delete queueOpts.onEnqueueFailure; delete queueOpts.onQueued; delete queueOpts.fromComposer;
-      // 只剥进队列这份克隆的整图预览(内存预览不动),否则超 localStorage 配额被硬拒。
       if (queueOpts.meta) queueOpts.meta = attachmentMetaForPersistence(queueOpts.meta);
+      return queueOpts;
+    };
+    const queuedTurnAhead = !!(selectedSession?.sessionId && useStore.getState().queuedTurnRunning[selectedSession.sessionId]);
+    if (!reattachPid && !opts.forceSend && (streamingRef.current || backgroundPidRef.current || rollbackBusyFor(rollbackBusyRef.current, sessionQueueKey) || bgSendAhead || queuedTurnAhead)) {
+      const queuedAt = Date.now();
+      const queueOpts = persistableQueueOpts();
       const queued = useStore.getState().enqueueMessage(sessionQueueKey, { text: prompt, queuedAt, hidden: !!hiddenUserMessage, opts: queueOpts });
       if (!queued) {
         // r149 S6:同首页那处 —— 自动腾空间重试后仍失败才会到这里;没带附件时不提附件。
@@ -5637,30 +5705,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       stampQueueOwner(queued); // r196
       onQueued?.(queued);
       autoMoveOnBusyEnter(opts, hiddenUserMessage); // r198
-      // Cmd/Ctrl+Enter:先入队保底，再调用 CLI/SDK 的实时输入队列。连接中、回合刚收尾或
-      // provider 不支持时，明确拒绝才回 queued；任何模糊结果都成为持久 barrier。
-      if (opts.steer && !hiddenUserMessage) {
-        const st = useStore.getState();
-        const prepared = st.prepareSteer(sessionQueueKey, queued.queueId);
-        if (!prepared) {
-          setProviderSwitchNotice({ text: '无法持久化并入状态，消息仍保留在队列中。' });
-          return;
-        }
-        const sid = getLocalSession()?.sessionId;
-        const result = await steerCurrentTurnRef.current?.(prepared.text, {
-          meta: prepared.opts?.meta,
-          steerId: prepared.steerId,
-          sessionId: sid,
-        }) || { outcome: 'ambiguous' };
-        useStore.getState().settleSteer(sessionQueueKey, prepared.queueId, result.outcome);
-        if (result.outcome === 'accepted') {
-          steerAnchorRef.current[prepared.steerId] = streamingBlocksRef.current.length;
-        } else if (result.outcome === 'ambiguous') {
-          setProviderSwitchNotice({ text: '并入结果无法确认，已暂停后续队列。' });
-        } else {
-          setProviderSwitchNotice({ text: '当前没有可并入的回合，消息仍在队列中。' });
-        }
-      }
+      // r223:先入队保底(上面),再交给命令行。Cmd/Ctrl+Enter → 并入当前轮(mode:'now',写在已有 now 条目之后,调 /api/chat/steer);
+      // Enter → 交付器按条件与先进先出以 later 交给命令行(接口 3.1),不满足条件的留本地待发,行为与改动前相同。
+      if (opts.steer && !hiddenUserMessage && !rollbackBusyFor(rollbackBusyRef.current, sessionQueueKey)) void steerQueueItem(sessionQueueKey, queued.queueId);
+      else void runDeliverer(sessionQueueKey);
       return;
     }
 
@@ -6258,6 +6306,25 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 不画错误气泡、撤掉乐观气泡;原文、附件、选项放回【发送时那个会话】(闭包里的 sessionQueueKey,不是此刻选中的会话)
       // 队列的最前面,与其它排队消息一样落盘;BUSY_RETRY_GAP_MS 之内不再试(firstDrainableIndex 把关)。之后由既有排空再发:
       // 服务端报该会话没有在跑的回合时轮询排空,或本窗格接回的那条流收尾时排空;再 409 就照此继续排队。点卡片发出的那条上面已返回。
+      // r223(接口 3.7、3.9.1):命令行正在处理排队的消息(那一轮由它自己开始,服务端不等待、不中止)= 这条没发出去。按回合进行中的
+      // 规则排进队列(写本地副本,放回【发送时那个会话】队列里本地待发的最前面:排空弹出的队首回到原位),同一次给会话记「排队回合
+      // 在跑」;交付器随后把可交付的交给命令行,其余等这一轮结束后由排空发出。撤掉乐观气泡;存不进队列时明说没发出。
+      if (res.status === 409 && respJson.code === 'queued-turn-running') {
+        queuedTurnBounced = true;
+        const requeued = useStore.getState().requeueMessageFront(sessionQueueKey, {
+          text: prompt, queuedAt: Date.now(), hidden: !!hiddenUserMessage, opts: persistableQueueOpts(), owner: _queueOwner,
+        }, { afterBusy: true });
+        if (!requeued) throw new Error('命令行正在处理排队的消息，这条消息没能放回待发队列（本地存储已满），没有发出；请稍后手动重发。');
+        if (userMsgUuid) {
+          setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
+          dropStashedUserBubble(sessionQueueKey, userMsgUuid);
+        }
+        if (sid) {
+          useStore.getState().markQueuedTurnRunning(sid);
+          void runDeliverer(sid);
+        }
+        return;
+      }
       if (res.status === 409 && respJson.code === 'CHAT_SESSION_BUSY') {
         const retryOpts = { ...opts, busyRequeued: true }; // 标记:这条已被 409 退回过(之后出队重试再被退回,回到最前)
         delete retryOpts.onEnqueueFailure; delete retryOpts.onQueued; delete retryOpts.fromComposer;
@@ -8604,6 +8671,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // r177:让位的发送整段不排空(不弹队首、不调发送、不改队列):回合还在服务端跑、由重接的流
       // 消费,它的收尾才是本回合真正的收尾,排空归它。这里弹出来再发,要么被重新入队排到队尾
       // (顺序变),要么在轮询还没发现进程时被当成新回合发给还在忙的会话。
+      // r223(接口 3.9.5、3.9.9):这一轮的流结束 → 清这个会话的「排队回合在跑」「回合中切过设置」(被 409 queued-turn-running
+      // 退回的发送、转后台、让位的不算这一轮结束)。
+      if (streamSid && !backgroundedRef.current && !yieldedToReattach && !queuedTurnBounced) useStore.getState().clearTurnFlags(streamSid);
       if (!backgroundedRef.current && !yieldedToReattach) {
         const _ls = getLocalSession();
         const curKey = queueKeyFor(_ls);
@@ -8619,10 +8689,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             if (queueKeyFor(getLocalSession()) !== drainKey) return;
             // r188:回退进行中(这条流正是被回退中止的那条)→ 不弹不发,留给重发那一轮的收尾排空。
             if (rollbackBusyFor(rollbackBusyRef.current, drainKey)) return;
-            const next = useStore.getState().shiftMessage(drainKey);
-            // 透传入队时的 opts(尤其 hiddenUserMessage)——否则计划执行这种隐藏续跑消息
-            // 出队重发时会变成可见的用户气泡(#5)。
-            if (next?.text) handleSendRef.current?.(next.text, next.opts || (next.hidden ? { hiddenUserMessage: true } : {}));
+            // r223:弹队首改经 shiftForDrain —— 排队回合在跑时不发;带 fromReconcile 的队首先再核。
+            void shiftForDrain(drainKey, () => queueKeyFor(getLocalSession()) === drainKey && !streamingRef.current).then((next) => {
+              // 透传入队时的 opts(尤其 hiddenUserMessage)——否则计划执行这种隐藏续跑消息
+              // 出队重发时会变成可见的用户气泡(#5)。
+              if (next?.text) handleSendRef.current?.(next.text, next.opts || (next.hidden ? { hiddenUserMessage: true } : {}));
+            });
           }, 50);
         }
       }
@@ -8649,11 +8721,60 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         if (isCurrentTurn()) setStreamRunId(null);
       }
     }
-  }, [selectedSession, selectedProject, streamingModel, isStreaming, sessionQueueKey, sendBtw, reportAttachmentSidecarResult, showImageAttachNotice]);
+  }, [selectedSession, selectedProject, streamingModel, isStreaming, sessionQueueKey, sendBtw, reportAttachmentSidecarResult, showImageAttachNotice, steerQueueItem, runDeliverer, shiftForDrain]);
 
   // Ref to handleSend so the finally-block drain doesn't form a circular closure dep.
   const handleSendRef = useRef(null);
   useEffect(() => { handleSendRef.current = handleSend; }, [handleSend]);
+
+  // r223(接口 3.9.2 触发):本会话队列变化(含推送改写)、回合开始(流拿到进程号或后台进程出现)、「排队回合在跑」变化、草稿迁移到
+  // 真会话编号后 → 交付器看一次(交付器在状态库只有一份,先把条目写成 sending 的一方才发请求,多个窗格同时调也不会重复交付)。
+  const queuedTurnFlag = useStore((s) => !!(selectedSession?.sessionId && s.queuedTurnRunning[selectedSession.sessionId]));
+  useEffect(() => {
+    if (selectedSession?.sessionId) void runDeliverer(selectedSession.sessionId);
+  }, [selectedSession?.sessionId, messageQueue, liveChatPid, backgroundPid, isStreaming, queuedTurnFlag, runDeliverer]);
+
+  // r223(接口 3.9.7):窗格显示的会话队列里有待核对条目(重开应用、推送通道重连、轮询发现已空闲)→ 核对(接口 3.4),还有保持的按
+  // 应答给的间隔再查;切走会话即停。同一会话同时只跑一份(分屏两格显示同一会话时不重复请求、不重复计次数)。
+  const hasReconcileItems = useStore((s) => !!(selectedSession?.sessionId
+    && (s.messageQueue[selectedSession.sessionId] || []).some((q) => isDelivered(q) && q.delivery.state === 'reconcile')));
+  useEffect(() => {
+    const sid = selectedSession?.sessionId;
+    if (!sid || !hasReconcileItems) return undefined;
+    let stopped = false;
+    let timer = null;
+    const run = async () => {
+      if (stopped) return;
+      const sel = getLocalSession();
+      if (sel?.sessionId !== sid) return;
+      let retryInMs = RECONCILE_LOOP_GAP_MS;
+      if (!reconcileLoops.has(sid)) {
+        reconcileLoops.add(sid);
+        try {
+          retryInMs = (await useStore.getState().reconcileQueue(sid, { cwd: chatCwdFor(sel, useStore.getState().selectedProject) }))?.retryInMs ?? null;
+        } catch { retryInMs = RECONCILE_LOOP_GAP_MS; } finally { reconcileLoops.delete(sid); }
+      }
+      if (!stopped && retryInMs) timer = setTimeout(run, retryInMs);
+    };
+    void run();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [selectedSession?.sessionId, hasReconcileItems, getLocalSession]);
+
+  // r223(接口 3.9.9):页面认为会话有在跑的回合时在顶栏切模型或思考强度 → 记「回合中切过设置」,撤回这个会话排着的 later 消息转回
+  // 本地待发(steering 属于当前这一轮,不动)。只认同一会话键上的值变化(切会话、草稿迁移不算)。
+  const settingsModelPin = useStore((s) => (sessionQueueKey ? s.modelBySession[sessionQueueKey] : undefined));
+  const settingsEffortPin = useStore((s) => (sessionQueueKey ? s.effortBySession?.[sessionQueueKey] : undefined));
+  const settingsSeenRef = useRef(null);
+  useEffect(() => {
+    const seen = settingsSeenRef.current;
+    settingsSeenRef.current = { key: sessionQueueKey, model: settingsModelPin, effort: settingsEffortPin };
+    const sid = selectedSession?.sessionId;
+    if (!sid || !seen || seen.key !== sessionQueueKey) return;
+    if (seen.model === settingsModelPin && seen.effort === settingsEffortPin) return;
+    const st = useStore.getState();
+    if (!(streamingRef.current || backgroundPidRef.current || st.queuedTurnRunning[sid])) return;
+    void st.markSettingsChangedMidTurn(sid);
+  }, [sessionQueueKey, settingsModelPin, settingsEffortPin, selectedSession?.sessionId]);
 
   // genui action 回路(PLAN §1.3.2):本窗格的发送能力,挂在下面的窗格根上。
   // 必须声明在 handleSendRef **之后** —— 它是 const,提前引用就是 TDZ 白屏
@@ -8962,28 +9083,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 第一条【用户可见且没注入过】的消息(隐藏项=计划续跑等系统消息,不给引导入口)。
     const idx = firstSteerableIndex(q);
     if (idx < 0) return;
-    const head = q[idx];
-    const st = useStore.getState();
-    const prepared = st.prepareSteer(queueKey, head.queueId);
-    if (!prepared) {
-      setProviderSwitchNotice({ text: '无法持久化并入状态，消息仍保留在队列中。' });
-      return;
-    }
-    const sid = sel?.sessionId;
-    const result = await steerCurrentTurnRef.current?.(prepared.text, {
-      meta: prepared.opts?.meta,
-      steerId: prepared.steerId,
-      sessionId: sid,
-    }) || { outcome: 'ambiguous' };
-    useStore.getState().settleSteer(queueKey, prepared.queueId, result.outcome);
-    if (result.outcome === 'accepted') {
-      steerAnchorRef.current[prepared.steerId] = streamingBlocksRef.current.length;
-    } else if (result.outcome === 'ambiguous') {
-      setProviderSwitchNotice({ text: '并入结果无法确认，已暂停后续队列。' });
-    } else {
-      setProviderSwitchNotice({ text: '当前没有可并入的回合，消息仍在队列中。' });
-    }
-  }, [getLocalSession]);
+    // r223(接口 3.9.4):队首已交给命令行(queued)→ 接口 3.3 改为并入;本地待发 → 走 Cmd/Ctrl+Enter 同一条路径(/api/chat/steer)。
+    await steerQueueItem(queueKey, q[idx].queueId);
+  }, [getLocalSession, steerQueueItem]);
 
   // 防同帧双气泡:jsonl 一旦把它写成历史(reader 合成的消息带 uuid/steerUuid),本地就不画。
   // 出队与历史刷新是同一次回合收尾,以 persisted 为准才能无缝交接、不闪双。
@@ -9010,8 +9112,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     useStore.getState().reconcileSteerQueue(sessionQueueKey, keys);
     return { matched, current, refreshed };
   }, [fetchMessagesForTab, getLocalSession, getLocalMessages, sessionQueueKey, tabIndex]);
+  // r223:并入气泡改由已交给命令行、正等模型读到的 steering 条目画(Cmd/Ctrl+Enter、⚡ 被命令行收下后);并入编号即交付编号,
+  // 映射成气泡与回退共用的 { steerId, steeredAt } 形态(renderSteerBubble、seenUuidsFrom、withdrawUuidsFrom 照旧读这两项)。
   const liveSteerItems = useMemo(
-    () => messageQueue.filter((m) => isSteered(m) && !persistedSteerIds.has(m.steerId)),
+    () => messageQueue
+      .filter((m) => isDelivered(m) && m.delivery.state === 'steering' && !persistedSteerIds.has(m.delivery.uuid))
+      .map((m) => ({ ...m, steerId: m.delivery.uuid, steeredAt: m.delivery.at })),
     [messageQueue, persistedSteerIds]);
   // r217(接口 3.2):停回合的 withdrawUuids 要带上这类并入气泡的并入编号;回退各入口在调用时读最新的一份。
   const liveSteerItemsRef = useRef([]);
@@ -10397,23 +10503,47 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     [sessionQueueKey, selectedSession?.sessionId],
   );
   // r196(F2):编辑 / 删除按条目自身的 queueId 操作 —— 渲染时的下标在排空弹走队首、后台排空标记 / 移除之后会指错条目。
+  // r223(接口 3.9.4、3.9.10):已交给命令行的条目先撤回 —— queued 删除 / 取出编辑 / ↑ 召回:撤回确认才移出(编辑、召回再回填),
+  // 已开始 → 移出并提示,没能确认 → 转待核对并提示;reconcile 删除(确认框在输入框里)→ 撤回结果只用于提示,条目一律移出。
+  // 应答回来时只按发起时的会话键改写与提示(不读当前选中会话)。
   const removeFromQueueAt = useCallback((queueId) => {
-    useStore.getState().removeFromQueueById(sessionQueueKey, queueId);
-  }, [sessionQueueKey]);
+    const key = sessionQueueKey;
+    const item = (useStore.getState().messageQueue[key] || []).find((q) => q?.queueId === queueId);
+    if (!isDelivered(item)) { useStore.getState().removeFromQueueById(key, queueId); return; }
+    const purpose = item.delivery.state === 'reconcile' ? 'discard' : 'delete';
+    void useStore.getState().withdrawDelivered(key, queueId, { purpose }).then((r) => {
+      if (purpose === 'discard') { if (r.outcome === 'started') showQueueNotice(key, QUEUE_NOTICE.reconcileDeleteStarted); return; }
+      if (r.outcome === 'started') showQueueNotice(key, QUEUE_NOTICE.started);
+      else if (r.outcome === 'unknown') showQueueNotice(key, QUEUE_NOTICE.withdrawUnconfirmed);
+    });
+  }, [sessionQueueKey, showQueueNotice]);
   const editFromQueueAt = useCallback((queueId) => {
     const item = (useStore.getState().messageQueue[sessionQueueKey] || []).find((q) => q?.queueId === queueId);
     if (!item) return;
+    const key = sessionQueueKey;
+    // r223:已交给命令行的条目先撤回,撤回确认后用撤回回来的那份回填;已开始 / 没能确认只给提示,不回填。
+    if (isDelivered(item)) {
+      void useStore.getState().withdrawDelivered(key, queueId, { purpose: 'edit' }).then((r) => {
+        if (r.outcome === 'withdrawn' && r.item) fillComposer(r.item);
+        else if (r.outcome === 'started') showQueueNotice(key, QUEUE_NOTICE.started);
+        else if (r.outcome === 'unknown') showQueueNotice(key, QUEUE_NOTICE.withdrawUnconfirmed);
+      });
+      return;
+    }
     // 先删,删成了才往输入框里填:删不掉(那一条正在自动发出 / 已是未定态 / 落盘失败)就不填,免得同一条发两次。
     if (!useStore.getState().removeFromQueueById(sessionQueueKey, queueId)) return;
-    // r192:附件还原成卡片(不再是文字里的「@路径」),追加在输入框已挂的附件后面。
-    const restored = homeDraftFromOrphan(item);
-    const detail = { text: restored.text, targetKey: sessionQueueKey };
-    if (restored.attachments.length) {
-      detail.attachments = restored.attachments;
-      detail.appendAttachments = true;
+    fillComposer(item);
+    // r192:附件还原成卡片(不再是文字里的「@路径」),追加在输入框已挂的附件后面。函数声明会提升,上面撤回的回调也用它。
+    function fillComposer(item) {
+      const restored = homeDraftFromOrphan(item);
+      const detail = { text: restored.text, targetKey: key };
+      if (restored.attachments.length) {
+        detail.attachments = restored.attachments;
+        detail.appendAttachments = true;
+      }
+      window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail }));
     }
-    window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail }));
-  }, [messageQueue, sessionQueueKey]);
+  }, [messageQueue, sessionQueueKey, showQueueNotice]);
   const openBtw = useCallback(() => setBtwToggleSignal((n) => n + 1), []);
 
   // In split mode, tab 0's `loading` would otherwise blank out tab 1 too.
@@ -14418,6 +14548,52 @@ export default function App() {
       window.removeEventListener('cgui:background-tasks', onBackgroundTasks);
       window.removeEventListener('cgui:session-procs-killed', onSessionProcsKilled);
       window.removeEventListener('cgui:workflow-progress-bg', onWorkflowProgressBg);
+    };
+  }, []);
+
+  // r223(接口 3.9.5):交给命令行排队的消息状态推送,全应用只在这里处理一次(全部会话,不论是否显示在窗格):按事件里的 sessionId 与
+  // 编号改状态库,随后交付器看一次这个会话(只认「排队回合在跑」;显示它的窗格另按自己的流与后台进程判断)。排队消息新开了一轮
+  // (started、kind:'turn')且这个会话正显示在某个窗格 → 经会话文件变更同一条刷新与去重链重新拉历史;拉到的历史里还没有这个编号的
+  // 提问(uuid 或 mergedUuids)→ 300 毫秒后再拉,最多 3 次。
+  // 推送通道重连成功(断线期间的推送可能丢了)→ 全部会话里 queued / steering 条目改为待核对,与重载时一致;窗格显示的会话由窗格
+  // 核对,其余等显示时再核(接口 3.9.7)。
+  useEffect(() => {
+    const timers = new Set();
+    const panesOf = (sid) => {
+      const st = useStore.getState();
+      return (st.paneSessions || []).map((s, i) => (s?.sessionId === sid ? i : -1)).filter((i) => i >= 0);
+    };
+    const promptShown = (sid, uuid) => {
+      const st = useStore.getState();
+      return panesOf(sid).every((i) => (st.paneMessages[i] || []).some((m) => m?.type === 'user'
+        && (m.uuid === uuid || (Array.isArray(m.mergedUuids) && m.mergedUuids.includes(uuid)))));
+    };
+    const refetch = (sid, uuid, tries) => {
+      if (!panesOf(sid).length) return;
+      window.dispatchEvent(new CustomEvent('cgui:sessions-changed', { detail: { path: `/${sid}.jsonl` } }));
+      if (tries >= 3) return;
+      const t = setTimeout(() => { timers.delete(t); if (!promptShown(sid, uuid)) refetch(sid, uuid, tries + 1); }, 300);
+      timers.add(t);
+    };
+    const onQueueLifecycle = (e) => {
+      const ev = e?.detail || {};
+      const st = useStore.getState();
+      const out = st.applyQueueLifecycle(ev);
+      if (!out.matched) return;
+      if (out.refetch) refetch(ev.sessionId, ev.uuid, 0);
+      void st.deliverQueued(ev.sessionId, { turnActive: false, rollbackBusy: () => isRollbackBusy(ev.sessionId) }).catch(() => {});
+    };
+    const onReconnect = () => {
+      const st = useStore.getState();
+      for (const sid of new Set((st.paneSessions || []).map((s) => s?.sessionId).filter(Boolean))) st.markQueuedForReconcile(sid);
+    };
+    window.addEventListener('cgui:queue-lifecycle', onQueueLifecycle);
+    window.addEventListener('cgui:ws-reconnected', onReconnect);
+    return () => {
+      window.removeEventListener('cgui:queue-lifecycle', onQueueLifecycle);
+      window.removeEventListener('cgui:ws-reconnected', onReconnect);
+      for (const t of timers) clearTimeout(t);
+      timers.clear();
     };
   }, []);
 

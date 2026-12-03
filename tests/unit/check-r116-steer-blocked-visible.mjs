@@ -91,12 +91,14 @@ const input = readFileSync(new URL('../../client/src/components/ChatInput.jsx', 
 check('[修前应红] 队列条不得再用 isSteered 把在途条目整个藏掉', () => {
   assert.doesNotMatch(input, /q\.hidden \|\| isSteered\(q\) \? null :/,
     'R7-3 的过滤是这一格的病根:藏掉它 = 用户看不到按钮为什么灰');
-  assert.match(input, /\{isSteered\(q\) && \(/, '在途条目必须有它自己的行内状态');
+  // r223:isSteered 已删(PLAN 1.4),并入中的条目 = 交付状态 steering(isSteeringItem)。
+  assert.match(input, /\{isSteeringItem\(q\) && \(/, '在途条目必须有它自己的行内状态');
   assert.match(input, /已并入当前回合，等待模型读到它/);
 });
 
 check('[修前应红] 状态行必须带秒表(看得出是在等,不是卡住)', () => {
-  assert.match(input, /<ElapsedTime startedAt=\{q\.acceptedAt \?\? q\.queuedAt\} \/>/,
+  // r223:acceptedAt 已不再写,并入时刻记在 delivery.at(PLAN 3.9.1)。
+  assert.match(input, /<ElapsedTime startedAt=\{q\.delivery\.at \?\? q\.queuedAt\} \/>/,
     '等了多久是用户判断"要不要等下去"的唯一依据');
 });
 

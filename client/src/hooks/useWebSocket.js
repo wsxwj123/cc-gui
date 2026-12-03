@@ -383,6 +383,11 @@ export function useWebSocket() {
               // 终态守卫防重;SSE 在线时通知走原 SSE 路径,server 不广播此类型)。
               window.dispatchEvent(new CustomEvent('cgui:task-notification-bg', { detail: data }));
               break;
+            case 'queue-lifecycle':
+              // r223(接口 3.6、3.9.5):交给命令行排队的消息状态变了(queued / started / completed / cancelled)。App.jsx 顶层一处
+              // 监听:按事件里的 sessionId 与编号改状态库里的排队条目(全部会话,不读当前选中会话),再通知显示该会话的窗格。
+              window.dispatchEvent(new CustomEvent('cgui:queue-lifecycle', { detail: data }));
+              break;
             case 'subagent-usage-bg':
               // 直播补齐(2026-09-13):子代理完成时服务端定向读来的金额条目,在【无活跃
               // SSE】时经此类型兜底(跨回合跑完的后台子代理正走这条)。与同批的终态通知

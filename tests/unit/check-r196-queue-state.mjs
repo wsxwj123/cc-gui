@@ -182,7 +182,9 @@ ok(typeof RUN_ID === 'string' && RUN_ID.length > 0, 'S2:RUN_ID 是非空字符�
   const start = app.indexOf('const removeFromQueueAt = useCallback(');
   ok(start > 0, 'S3:找到 removeFromQueueAt');
   const seg = app.slice(start, app.indexOf("window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail }));", start));
-  ok(/useStore\.getState\(\)\.removeFromQueueById\(sessionQueueKey, queueId\);\s*\}, \[sessionQueueKey\]\);/.test(seg), 'S3:删除按 queueId');
+  // r223:已交给命令行的条目删除改为先撤回(PLAN 3.9.4),本地待发的仍按 queueId 直接删。
+  ok(/if \(!isDelivered\(item\)\) \{ useStore\.getState\(\)\.removeFromQueueById\(key, queueId\); return; \}/.test(seg), 'S3:删除按 queueId');
+  ok(/withdrawDelivered\(key, queueId, \{ purpose \}\)/.test(seg), 'S3:已交付的条目按 queueId 撤回');
   ok(seg.includes("const item = (useStore.getState().messageQueue[sessionQueueKey] || []).find((q) => q?.queueId === queueId);"), 'S3:编辑按 queueId 找条目');
   const removeAt = seg.indexOf('if (!useStore.getState().removeFromQueueById(sessionQueueKey, queueId)) return;');
   ok(removeAt > 0 && removeAt < seg.indexOf('homeDraftFromOrphan(item)'), 'S3:先删、删不掉就返回,之后才还原并回填输入框');

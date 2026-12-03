@@ -67,7 +67,7 @@ assert.match(app, /enqueueHomeDraft\(homeDraftArgs\)/,
 // r196:门里又多了「本会话队首正在自动发出」(bgSendAhead);forceSend 豁免仍包住整个判断(含 bgSendAhead):强制重发绝不入队。
 assert.match(app, /const bgSendAhead = \(useStore\.getState\(\)\.messageQueue\[sessionQueueKey\] \|\| \[\]\)\.some\(\(q\) => q\?\.steerState === 'bg-sending'\);/,
   'bgSendAhead 只看【本会话】队列里有没有正在自动发出的条目');
-assert.match(app, /if \(!reattachPid && !opts\.forceSend && \(streamingRef\.current \|\| backgroundPidRef\.current \|\| rollbackBusyFor\(rollbackBusyRef\.current, sessionQueueKey\) \|\| bgSendAhead\)\) \{/,
+assert.match(app, /if \(!reattachPid && !opts\.forceSend && \(streamingRef\.current \|\| backgroundPidRef\.current \|\| rollbackBusyFor\(rollbackBusyRef\.current, sessionQueueKey\) \|\| bgSendAhead \|\| queuedTurnAhead\)\) \{/,
   '入队门必须豁免 forceSend(回滚/重做重发绝不入队),并在【本会话】回退进行中让普通发送进排队');
 // 守卫2:重发通道恒 forceSend
 const resendBlock = app.slice(app.indexOf('const resendReplacing = useCallback'), app.indexOf('// Auto-reattach:'));

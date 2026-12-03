@@ -20,7 +20,8 @@ assert.match(input, /mergeIntoCurrentTurn = isStreaming && \(e\.metaKey \|\| e\.
   '流式时 Cmd/Ctrl+Enter 必须显式路由到并入语义');
 assert.match(input, /handleSend\(\{ steer: mergeIntoCurrentTurn \}\)/,
   '输入框必须把并入意图传给会话发送态机');
-assert.match(app, /opts\.steer[\s\S]{0,1600}steerCurrentTurnRef\.current/,
+// r223:Cmd/Ctrl+Enter 先入队再由 steerQueueItem 并入(PLAN 3.9.1)。
+assert.match(app, /opts\.steer[\s\S]{0,1600}steerQueueItem\(/,
   '发送态机必须调用 CLI/SDK 输入队列的无打断并入路径');
 
 const contextButton = app.slice(app.indexOf('function ContextBreakdownButton'), app.indexOf('function LoginScreen'));

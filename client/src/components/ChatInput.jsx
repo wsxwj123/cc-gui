@@ -9,8 +9,9 @@ import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { GoalBar } from './GoalBar.jsx';
 import { ImageLightbox } from './ImageLightbox.jsx';
 import { AnchoredPopover } from './SessionSelectors.jsx';
-import { isSteered, firstSteerableIndex, isSteerBarrier, steerBlockReason } from '../utils/steerQueue.js';
+import { isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason } from '../utils/steerQueue.js';
 import { holdReasonText } from '../utils/backgroundDrain.js';
+import { QUEUE_NOTICE } from '../utils/nativeQueue.js';
 import { ElapsedTime } from './LoadingBits.jsx';
 import { resolveSelectorModel } from '../utils/routing.js';
 import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback } from '../utils/effortCaps.js';
@@ -347,6 +348,11 @@ function steerBlockTitle(canSteer, queueItems) {
   // 能点:原来说明照旧(只是"下一个工具结果处"改口径为"下一个工具调用处",与队列条状态行同词)。
   if (!reason) return '把队列里的下一条消息并入当前回合：不打断生成，模型在下一个工具调用处读到它并调整后续动作。并入后不可撤回。';
   switch (reason) {
+    // r223(接口 3.9.3):已交给命令行的队首。steering 沿用改动前「已并入、等待模型读到」那一句。
+    case 'steering': return `队列最前面的消息${STEER_WAIT_NOTE}`;
+    case 'sending': return '队列最前面的消息正在交给命令行，完成后才能并入。';
+    case 'withdrawing': return '队列最前面的消息正在取回，完成后才能并入。';
+    case 'reconcile': return '队列最前面的消息正在核对是否已经发出，核对完成后才能并入。';
     case 'accepted': return `队列最前面的消息${STEER_WAIT_NOTE}`;
     case 'review': return '队列最前面有一条并入结果无法确认的消息：先「取回为新消息」「保留不发」或删除它，后面的消息才能并入。';
     case 'claiming': return '队列最前面有一条消息正在安全取回，完成后才能并入下一条。';
@@ -354,6 +360,20 @@ function steerBlockTitle(canSteer, queueItems) {
     case 'bg-sending': return '队列最前面的消息正在自动发出，发出之前不能并入下一条。'; // r196
     case 'hidden': return '队列最前面还有一条系统消息（如计划续跑）尚未处理，处理完成后才能并入。';
     default: return '队列最前面没有可并入的消息。消息留在队列中，回合结束后自动发出。';
+  }
+}
+
+// r223(接口 3.9.3):已交给命令行、正等模型读到的并入条目(mode:'now' 已被收下)。与改动前的「已并入」一样不计入条数。
+const isSteeringItem = (q) => isDelivered(q) && q.delivery.state === 'steering';
+// 排队栏栏头的悬停说明(接口 3.9.3)。
+const QUEUE_BAR_NOTE = '排着的消息在当前回复结束后合成一条发给模型，模型回复一次（与终端里的 Claude Code 相同）；斜杠命令单独发出。';
+// 已交付条目的状态行(接口 3.9.3);queued 与 steering 不在这里(queued 没有状态行,steering 带秒表单独画)。
+function deliveryStatusText(q, busyBy) {
+  switch (q.delivery.state) {
+    case 'sending': return '正在交给命令行…';
+    case 'withdrawing': return '正在取回…';
+    case 'reconcile': return busyBy === 'cli' ? '命令行仍在处理这个会话，处理完后再核对这条消息。' : '正在核对是否已经发出…';
+    default: return null;
   }
 }
 
@@ -450,6 +470,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   // 而非切换时刻的 provider.model)查视觉能力表 —— 判据本体在 attachmentNoVision
   // (纯函数,check-r63 单测 t10 四方向钉死 + 本文件接线源级断言,revert 即红)。
   const noVision = useStore((s) => attachmentNoVision((s.currentProvider || {}).protocol, resolveSelectorModel(s, permKey)));
+  // r223(接口 3.9.3):这个会话最近一次核对排队消息时的 busyBy('cli' 时待核对条目的状态行说命令行仍在处理)。
+  const reconcileBusyBy = useStore((s) => (permKey ? s.reconcileBusyBy[permKey] ?? null : null));
   // While the session is handed off to phone remote control, lock the composer:
   // the hidden `--remote-control` pty owns the session file, so spawning a `-p`
   // turn here would double-write the same jsonl. Reclaim to unlock.
@@ -893,10 +915,13 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       // ③判官必修-3:barrier(unknown/needs-review/claiming/accepted)同样跳过——否则 ↑ 会把
       // "可能已送达"的条目无确认回填重发(且 removeFromQueue 拒删使队列还残留第三份);
       // needs-review 的编辑必须走"取回"确认流程。'kept' 是用户决定不发,也不参与召回。
+      // r223(接口 3.9.3):已交给命令行的条目只有 queued 可召回(先撤回,确认后回填);sending / steering / withdrawing /
+      // reconcile 跳过。
       let lastIdx = -1;
       for (let i = queueItems.length - 1; i >= 0; i--) {
         const q = queueItems[i];
-        if (!q?.hidden && !isSteered(q) && !isSteerBarrier(q) && q?.steerState !== 'kept') { lastIdx = i; break; }
+        if (isDelivered(q) && q.delivery.state !== 'queued') continue;
+        if (!q?.hidden && !isSteerBarrier(q) && q?.steerState !== 'kept') { lastIdx = i; break; }
       }
       if (lastIdx >= 0 && onEditFromQueue) {
         e.preventDefault();
@@ -904,7 +929,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         return;
       }
       // r196:队列里有正在自动发出的条目时,↑ 也不翻输入历史 —— 历史里多半就是那一条的原文,取回来再发就是两次。
-      if (queueItems.some((q) => q?.steerState === 'bg-sending')) { e.preventDefault(); return; }
+      // r223(接口 3.9.4):撤回在途时同样不翻。
+      if (queueItems.some((q) => q?.steerState === 'bg-sending' || (isDelivered(q) && q.delivery.state === 'withdrawing'))) { e.preventDefault(); return; }
     }
 
     if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -1252,17 +1278,17 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             改由对话流里的用户气泡呈现(Desktop 形态)。
             r116: 但"已送进回合、还没被模型读到(accepted)"的条目必须显示 —— 它是队首时
             「⚡ 并入」恒为灰,原来它在这里零痕迹,用户只看到按钮点不动(详见行内状态行)。 */}
-        {queueItems.filter((q) => !q.hidden && !isSteered(q)).length > 0 && (
+        {queueItems.filter((q) => !q.hidden && !isSteeringItem(q)).length > 0 && (
           <div data-testid="queue-bar" className="mt-2 rounded-lg bg-accent/8 border border-accent/20 text-[11px] font-body overflow-hidden">
             <div className="px-3 py-1.5 flex items-center gap-2 border-b border-accent/15">
               <Send size={11} className="text-accent shrink-0" />
-              <span className="text-ink-soft flex-1">
+              <span className="text-ink-soft flex-1" title={QUEUE_BAR_NOTE}>
                 {/* r196:后台自动发送没有完成(复核条目带 holdReason)与 ⚡ 并入结果无法确认分开说 */}
                 {queueItems.some((q) => q.steerState === 'needs-review' && q.holdReason)
                   ? '自动发送没有完成，已暂停后续队列'
                   : queueItems.some((q) => q.steerState === 'needs-review' || q.steerState === 'claiming')
                   ? '并入结果无法确认，已暂停后续队列'
-                  : <><b data-testid="queue-count">{queueItems.filter((q) => !q.hidden && !isSteered(q)).length}</b> 条消息已排队 · 当前回复完成后自动发出</>}
+                  : <><b data-testid="queue-count">{queueItems.filter((q) => !q.hidden && !isSteeringItem(q)).length}</b> 条消息已排队 · 当前回复完成后自动发出</>}
               </span>
               {onAccelerate && (
                 <button
@@ -1290,15 +1316,20 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                         display,产物 CSS 里 .block 在后、同权重把它覆盖掉,line-clamp 完全
                         空转 —— 60 行的消息会把排队条撑到 650px。truncate = nowrap + 省略号,
                         一行高度与消息长短无关;全文仍走 title 悬停。 */}
-                    <span className={`block truncate leading-snug ${isSteered(q) ? 'text-ink-faint' : 'text-ink-soft'}`} title={q.text}>{q.text}</span>
+                    <span className={`block truncate leading-snug ${isSteeringItem(q) ? 'text-ink-faint' : 'text-ink-soft'}`} title={q.text}>{q.text}</span>
                     {/* r116:在途并入的可见形态 —— 它在等模型读到它(落盘要等下一个工具调用),
                         秒表如实告诉用户"等了多久"(没有秒表就看不出是卡住还是在等)。
-                        它没有按钮:结果未定,不给撤回/删除(那会与对账竞态)。 */}
-                    {isSteered(q) && (
+                        它没有按钮:结果未定,不给撤回/删除(那会与对账竞态)。
+                        r223:改由已交付的 steering 条目呈现(Cmd/Ctrl+Enter、⚡ 被命令行收下后),秒表从交付时刻起算。 */}
+                    {isSteeringItem(q) && (
                       <span className="text-[10px] text-ink-faint inline-flex items-baseline gap-1" title={STEER_WAIT_NOTE}>
                         已并入当前回合，等待模型读到它
-                        <ElapsedTime startedAt={q.acceptedAt ?? q.queuedAt} />
+                        <ElapsedTime startedAt={q.delivery.at ?? q.queuedAt} />
                       </span>
+                    )}
+                    {/* r223(接口 3.9.3):已交给命令行的条目在途 / 待核对时的状态行 */}
+                    {isDelivered(q) && deliveryStatusText(q, reconcileBusyBy) && (
+                      <span className="block text-[10px] text-amber-700 whitespace-normal">{deliveryStatusText(q, reconcileBusyBy)}</span>
                     )}
                     {q.steerState === 'unknown' && <span className="text-[10px] text-amber-700">正在确认并入结果…</span>}
                     {q.steerState === 'claiming' && <span className="text-[10px] text-amber-700">正在安全取回…</span>}
@@ -1331,7 +1362,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                         </button>
                       </>
                     )}
-                    {onEditFromQueue && !isSteerBarrier(q) && (
+                    {/* r223:已交给命令行的条目只有 queued 可取出(先撤回,确认后回填) */}
+                    {onEditFromQueue && !isSteerBarrier(q) && (!isDelivered(q) || q.delivery.state === 'queued') && (
                       <button
                         onClick={() => onEditFromQueue(q.queueId)}
                         className="p-1 hover:bg-accent/15 rounded"
@@ -1343,11 +1375,16 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                     {/* ①删除出口:needs-review 也可删(取回失败/附件丢失时唯一出路),带确认;
                         kept 非 barrier 本就放行,同样确认(消息可能其实已送达)。unknown/accepted/
                         claiming 仍不可删(结果在途,删了与对账竞态)。 */}
-                    {onRemoveFromQueue && (!isSteerBarrier(q) || q.steerState === 'needs-review') && (
+                    {/* r223(接口 3.9.3 / 3.9.4):已交给命令行的条目 queued 可删(先撤回,不弹确认框);reconcile 可删,先弹确认框 */}
+                    {onRemoveFromQueue && (!isSteerBarrier(q) || q.steerState === 'needs-review')
+                      && (!isDelivered(q) || q.delivery.state === 'queued' || q.delivery.state === 'reconcile') && (
                       <button
                         data-testid="queue-item-delete"
                         onClick={async () => {
-                          if (q.steerState === 'needs-review' || q.steerState === 'kept') {
+                          if (isDelivered(q) && q.delivery.state === 'reconcile') {
+                            const ok = await confirmDialog(QUEUE_NOTICE.reconcileDeleteConfirm, { danger: true, confirmText: '删除', cancelText: '取消' });
+                            if (!ok) return;
+                          } else if (q.steerState === 'needs-review' || q.steerState === 'kept') {
                             const ok = await confirmDialog(
                               '删除后不可恢复。若这条消息其实已被模型接收，删除不影响已进行的回合。确认删除？',
                               { danger: true },

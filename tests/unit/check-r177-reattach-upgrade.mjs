@@ -55,10 +55,11 @@ import { shouldYieldOrphanSend, shouldUpgradeReattachOnReplayComplete } from '..
     assert.equal(fin.split(w).length - 1, 1, `收尾里 ${w} 只有守卫内这一处`);
   }
   const iDrain = fin.indexOf('if (!backgroundedRef.current && !yieldedToReattach) {');
-  const iShift = fin.indexOf('useStore.getState().shiftMessage(drainKey)');
+  // r223:弹队首改经 shiftForDrain(排队回合在跑不发;带 fromReconcile 的队首先再核,PLAN 3.9.7)。
+  const iShift = fin.indexOf('shiftForDrain(drainKey');
   const iResend = fin.indexOf('handleSendRef.current?.(next.text');
   assert.ok(iDrain > 0 && iShift > iDrain && iResend > iShift, '队列排空(弹队首与再发送)整段在让位守卫之内');
-  assert.equal(fin.split('shiftMessage(').length - 1, 1, '收尾里没有守卫外的弹队首');
+  assert.equal(fin.split('shiftForDrain(').length - 1, 1, '收尾里没有守卫外的弹队首');
   // 让位的发送不做回合收尾:等落盘循环(含 reconcileSteeredQueue)、起标题、复位转后台标记
   const iLoopGuard = fin.indexOf('if (!yieldedToReattach && finalizeSid && finalizePh) {');
   assert.ok(iLoopGuard > 0, '等落盘 / 空回合循环整段在让位守卫之内');

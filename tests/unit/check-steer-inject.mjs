@@ -14,11 +14,12 @@ const {
   firstSteerableIndex,
   isSteerBarrier,
   persistedSteerKeys,
-  reconcileSteered,
   stripSteerState,
 } = await import('../../client/src/utils/steerQueue.js');
 const { acceptSteer, findBusySlot, validateSteerRequest } = await import('../../server/routes/chat.js');
 const { useStore } = await import('../../client/src/stores/sessionStore.js');
+// r223:旧 ⚡ 未定态(prepareSteer → settleSteer('ambiguous'))已删(PLAN 1.4 第 2 条),夹具直接写出同一形态的复核条目。
+const markReview = (key, queueId) => useStore.setState((s) => ({ messageQueue: { ...s.messageQueue, [key]: (s.messageQueue[key] || []).map((it) => (it.queueId === queueId ? { ...it, steerId: `steer-${queueId}`, steerState: 'needs-review', attemptWasAmbiguous: true } : it)) } }));
 
 const makeSlot = (overrides = {}) => ({
   sessionId: 'session-a', idle: false, closing: false, pumpEnded: false, exitCode: null,
@@ -96,11 +97,8 @@ const keys = persistedSteerKeys([
   { type: 'user', steerUuid: 'STEER-B', text: 'y' },
 ]);
 assert.deepEqual([...keys].sort(), ['steer-a', 'steer-b']);
-assert.deepEqual(reconcileSteered([unknown, queued], null, new Set(['steer-u'])), [queued],
-  '只有 UUID 正向命中才能删除');
-const review = reconcileSteered([unknown, queued], new Map([['未决', Date.now()]]), new Set());
-assert.equal(review[0].steerState, 'needs-review', '签名命中也不能自动删除');
-assert.equal(firstDrainableIndex(review), -1, 'needs-review 必须继续作为队首 barrier');
+// r223:对账函数 reconcileSteered 已删(PLAN 1.4 第 2 条);needs-review 仍是队首 barrier。
+assert.equal(firstDrainableIndex([{ ...unknown, steerState: 'needs-review', attemptWasAmbiguous: true }, queued]), -1, 'needs-review 必须继续作为队首 barrier');
 
 const restored = stripSteerState({
   a: [{ ...unknown, steerState: 'claiming', claimId: 'claim-a', targetPaneId: 'p0', claimDraft: { sendable: false } }],
@@ -119,8 +117,7 @@ assert.equal(restored.b[0].text, 'draft', 'r26-B2 起:无附件时 draft.text(�
 useStore.setState({ messageQueue: {} });
 const store = useStore.getState();
 const item = store.enqueueMessage('session-a', { text: '合成消息', queuedAt: 10, opts: { meta: { attachments: [] } } });
-store.prepareSteer('session-a', item.queueId);
-useStore.getState().settleSteer('session-a', item.queueId, 'ambiguous');
+markReview('session-a', item.queueId);
 assert.equal(useStore.getState().messageQueue['session-a'][0].steerState, 'needs-review');
 const claimId = useStore.getState().beginQueueClaim('session-a', item.queueId, 'p0');
 assert.ok(claimId);
@@ -150,8 +147,9 @@ const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), '
 const input = readFileSync(new URL('../../client/src/components/ChatInput.jsx', import.meta.url), 'utf8');
 const server = readFileSync(new URL('../../server/routes/chat.js', import.meta.url), 'utf8');
 const index = readFileSync(new URL('../../server/index.js', import.meta.url), 'utf8');
-assert.match(app, /prepareSteer\(sessionQueueKey, queued\.queueId\)[\s\S]{0,700}steerId: prepared\.steerId/,
-  'Cmd/Ctrl+Enter 必须在 HTTP 前持久化稳定 queueId/steerId');
+// r223:Cmd/Ctrl+Enter 改为入队后由状态库 steerNowQueued 写 delivery(新编号、sending)再调 /api/chat/steer(PLAN 3.9.1)。
+assert.match(app, /if \(opts\.steer && !hiddenUserMessage[^\n]*\) void steerQueueItem\(sessionQueueKey, queued\.queueId\);/,
+  'Cmd/Ctrl+Enter 必须先入队再并入');
 assert.doesNotMatch(app, /acceleratingRef/, '不能再用全局布尔协调多个 steer');
 assert.match(input, /并入结果无法确认，已暂停后续队列/);
 assert.match(input, /原消息可能已被模型接收，再次发送可能重复。是否取回为新消息？/);

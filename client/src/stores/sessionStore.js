@@ -2747,7 +2747,9 @@ export const useStore = create((set, get) => ({
     let removed = false;
     set((s) => {
       const list = s.messageQueue[sessionKey] || [];
-      const index = list.findIndex((item) => typeof item?.steerId === 'string' && item.steerId.toLowerCase() === want);
+      // r223:并入气泡改由已交付的 steering 条目画,并入编号是它的交付编号(当前编号或还没确认撤回的旧编号)。
+      const index = list.findIndex((item) => (typeof item?.steerId === 'string' && item.steerId.toLowerCase() === want)
+        || (isDelivered(item) && (item.delivery.uuid === want || (Array.isArray(item.delivery.prev) && item.delivery.prev.includes(want)))));
       if (index < 0 || list[index].claimDraft || list[index].steerState === 'bg-sending') return s;
       const nextQueue = { ...s.messageQueue, [sessionKey]: [...list.slice(0, index), ...list.slice(index + 1)] };
       if (!persistQueueSnapshot(nextQueue, true)) return s;
