@@ -678,6 +678,12 @@ persistQueueSnapshot(recoveredQueueMap);
 const pageWithdrawing = new Set();
 // 被动取消转回本地待发的条目记下的旧交付编号上限(formerDeliveryUuids,只给回退并入气泡时认条目用;保留最近的几个)。
 const FORMER_DELIVERY_MAX = 8;
+// 已交付条目被动转回本地待发(cancelled 推送,或核对结论为全部已取消)时要记下的编号:已记的加这次的当前编号与 prev,
+// 去重后保留最近 FORMER_DELIVERY_MAX 个。回退并入气泡时 dropRolledBackSteer 靠它按并入编号认出这条,免得它被再发一遍。
+const formerUuidsOnLocal = (item) => {
+  const former = Array.isArray(item?.formerDeliveryUuids) ? item.formerDeliveryUuids : [];
+  return [...new Set([...former, ...deliveryUuids(item)])].slice(-FORMER_DELIVERY_MAX);
+};
 // 待核对 / 再核的连续保持次数与下次可查时刻(接口 3.9.7;按 queueId,只在本次页面运行内计)。
 const reconcileHolds = new Map();
 
@@ -2874,8 +2880,7 @@ export const useStore = create((set, get) => ({
         } else {
           // 被动取消(如回退清掉排队)→ 本地待发,交付器换新编号再交。记下交过的编号(最多 FORMER_DELIVERY_MAX 个):回退并入气泡时
           // 这条推送可能先于回退收尾到达,dropRolledBackSteer 靠它按并入编号认出这条。
-          const former = Array.isArray(item.formerDeliveryUuids) ? item.formerDeliveryUuids : [];
-          next = { ...item, formerDeliveryUuids: [...new Set([...former, ...deliveryUuids(item)])].slice(-FORMER_DELIVERY_MAX) };
+          next = { ...item, formerDeliveryUuids: formerUuidsOnLocal(item) };
           delete next.delivery;
           out.action = 'local';
         }
@@ -3068,7 +3073,8 @@ export const useStore = create((set, get) => ({
       reconcileHolds.delete(it.queueId);
       const change = decision.action === 'remove' ? { remove: true }
         : decision.action === 'queued' ? { delivery: { uuid: decision.uuid, prev: mine.filter((id) => id !== decision.uuid), state: it.delivery.mode === 'now' ? 'steering' : 'queued' } }
-          : decision.action === 'local' ? { delivery: null }
+          // 全部已取消 → 本地待发:与 cancelled 推送一样记下交过的编号(推送没收到、靠核对得出取消时,回退照样认得出这条)。
+          : decision.action === 'local' ? { delivery: null, fields: { formerDeliveryUuids: formerUuidsOnLocal(it) } }
             : { delivery: null, fields: { fromReconcile: { uuids: decision.recheckUuids, since } } };
       get().setQueueDelivery(sessionKey, it.queueId, expect, change);
     }

@@ -276,6 +276,8 @@ const urls = () => calls.map((c) => c.url);
   eq(calls[0].body, { sessionId: 's-r', cwd: '/w', since: 1000, uuids: [U(100), U(101), U(102), U(103), U(104), U(105)] }, 'H 核对:全部编号、since 取最早交付时刻');
   eq(q('s-r').map((it) => [it.queueId, it.delivery ? [it.delivery.uuid, it.delivery.prev, it.delivery.state] : it.fromReconcile || 'local']),
     [['q', [U(102), [U(101)], 'queued']], ['can', 'local'], ['abs', { uuids: [U(104)], since: 1000 }]], 'H 核对:已处理移除、queued 恢复(其余编号进 prev)、全部取消转本地、absent 记 fromReconcile');
+  eq(q('s-r').find((it) => it.queueId === 'can'), { queueId: 'can', text: 'can', formerDeliveryUuids: [U(103)] },
+    'H 核对:全部取消转本地待发时与 cancelled 推送一样记下交过的编号(回退并入气泡时靠它认出这条)');
 
   seed('s-r2', [D('a', U(110), 'reconcile')]);
   statusBody = { ok: true, sessionQuiet: false, busyBy: 'cli', items: [{ uuid: U(110), verdict: 'absent' }] };
