@@ -121,7 +121,9 @@ const verdictsOf = (items) => (Array.isArray(items) ? items.filter((x) => x && t
 //   3. 任一 unknown(或认不出的结论),或有 absent 且会话不安静 → wait;
 //   4. 全部 cancelled → local;
 //   5. 其余(只有 cancelled 与 absent,会话安静)→ local-recheck,recheckUuids = 结论为 absent 的编号(记进 fromReconcile)。
-// countsTowardLimit:只有 wait 计次数,且最近一次 busyBy:'cli'(有命令行进程在为这个会话干活)时不计;请求失败计。
+// countsTowardLimit:只有 wait 计次数;最近一次 busyBy 为 'cli'(有命令行进程在为这个会话干活)或 'backend'(后端自己的回合
+// 在跑)时不计 —— 否则后端的回合跑超过 60 秒,待核对条目就会仅因此转人工复核(主会话裁定①);请求失败计。
+const holdCounts = (busyBy) => busyBy !== 'cli' && busyBy !== 'backend';
 export function decideAfterStatus(items, { sessionQuiet, busyBy } = {}) {
   const list = verdictsOf(items);
   if (!list.length) return { action: 'wait', countsTowardLimit: true };
@@ -130,7 +132,7 @@ export function decideAfterStatus(items, { sessionQuiet, busyBy } = {}) {
   if (queued) return { action: 'queued', uuid: queued.uuid, countsTowardLimit: false };
   const settled = list.every((x) => x.verdict === 'cancelled' || x.verdict === 'absent');
   if (!settled || (list.some((x) => x.verdict === 'absent') && sessionQuiet !== true)) {
-    return { action: 'wait', countsTowardLimit: busyBy !== 'cli' };
+    return { action: 'wait', countsTowardLimit: holdCounts(busyBy) };
   }
   if (list.every((x) => x.verdict === 'cancelled')) return { action: 'local', countsTowardLimit: false };
   return { action: 'local-recheck', recheckUuids: list.filter((x) => x.verdict === 'absent').map((x) => x.uuid), countsTowardLimit: false };
@@ -145,5 +147,5 @@ export function decideRecheck(items, { sessionQuiet, busyBy } = {}) {
   if (sessionQuiet === true && list.every((x) => x.verdict === 'absent' || x.verdict === 'cancelled')) {
     return { action: 'go', countsTowardLimit: false };
   }
-  return { action: 'wait', countsTowardLimit: busyBy !== 'cli' };
+  return { action: 'wait', countsTowardLimit: holdCounts(busyBy) };
 }

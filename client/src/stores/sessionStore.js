@@ -759,7 +759,7 @@ const verdictItemsOf = (body, uuids) => {
   const map = new Map(body.items.filter((x) => x && typeof x.uuid === 'string').map((x) => [x.uuid, x.verdict]));
   return uuids.map((uuid) => ({ uuid, verdict: map.has(uuid) ? map.get(uuid) : 'unknown' }));
 };
-// 保持一次(接口 3.9.7):计次数(busyBy:'cli' 不计),连续 12 次 → 去掉 delivery / fromReconcile,转人工复核(delivery-unconfirmed)。
+// 保持一次(接口 3.9.7):计次数(busyBy 为 'cli' 或 'backend' 不计),连续 12 次 → 去掉 delivery / fromReconcile,转人工复核(delivery-unconfirmed)。
 // expect 给出时按已交付条目比对并改写,否则改本地待发条目。返回 true = 仍在等(5000 毫秒后再查),false = 已转人工复核。
 function noteHold(sessionKey, item, decision, expect) {
   const count = (reconcileHolds.get(item.queueId)?.count || 0) + (decision.countsTowardLimit ? 1 : 0);

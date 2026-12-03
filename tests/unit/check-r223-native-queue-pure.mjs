@@ -114,7 +114,9 @@ const NET = { status: 0, body: null, networkError: true };
     { action: 'queued', uuid: U2, countsTowardLimit: false }, 'B2:任一 queued → 恢复,uuid 取该编号');
   eq(ds([v(U1, 'unknown')], { sessionQuiet: true, busyBy: null }), { action: 'wait', countsTowardLimit: true }, 'B3:任一 unknown → 保持并计次数');
   eq(ds([v(U1, 'absent')], { sessionQuiet: false, busyBy: 'cli' }), { action: 'wait', countsTowardLimit: false }, 'B3:absent 且不安静、busyBy cli → 保持、不计次数');
-  for (const busyBy of ['backend', 'cli-unverified', 'recent-write']) {
+  // 主会话裁定①:busyBy backend(后端自己的回合在跑)与 cli 一样不计次数。
+  eq(ds([v(U1, 'absent'), v(U2, 'cancelled')], { sessionQuiet: false, busyBy: 'backend' }), { action: 'wait', countsTowardLimit: false }, 'B3:absent 且不安静、busyBy backend → 保持、不计次数');
+  for (const busyBy of ['cli-unverified', 'recent-write']) {
     eq(ds([v(U1, 'absent'), v(U2, 'cancelled')], { sessionQuiet: false, busyBy }), { action: 'wait', countsTowardLimit: true }, `B3:absent 且不安静、busyBy ${busyBy} → 保持并计次数`);
   }
   eq(ds([v(U1, 'bogus')], { sessionQuiet: true, busyBy: null }), { action: 'wait', countsTowardLimit: true }, 'B3:认不出的结论按 unknown');
@@ -126,7 +128,8 @@ const NET = { status: 0, body: null, networkError: true };
 
   const dr = NQ.decideRecheck;
   eq(dr([v(U1, 'absent'), v(U2, 'cancelled')], { sessionQuiet: true, busyBy: null }), { action: 'go', countsTowardLimit: false }, 'B 再核:全部 absent / cancelled 且安静 → 发出');
-  eq(dr([v(U1, 'cancelled')], { sessionQuiet: false, busyBy: 'backend' }), { action: 'wait', countsTowardLimit: true }, 'B 再核:不安静 → 暂不发、计次数');
+  eq(dr([v(U1, 'cancelled')], { sessionQuiet: false, busyBy: 'recent-write' }), { action: 'wait', countsTowardLimit: true }, 'B 再核:不安静 → 暂不发、计次数');
+  eq(dr([v(U1, 'cancelled')], { sessionQuiet: false, busyBy: 'backend' }), { action: 'wait', countsTowardLimit: false }, 'B 再核:busyBy backend → 暂不发、不计次数(主会话裁定①)');
   eq(dr([v(U1, 'absent')], { sessionQuiet: false, busyBy: 'cli' }), { action: 'wait', countsTowardLimit: false }, 'B 再核:busyBy cli → 暂不发、不计次数');
   eq(dr([v(U1, 'absent'), v(U2, 'processed')], { sessionQuiet: true, busyBy: null }), { action: 'remove', countsTowardLimit: false }, 'B 再核:已处理 → 移除');
   eq(dr([v(U1, 'queued')], { sessionQuiet: true, busyBy: null }), { action: 'wait', countsTowardLimit: true }, 'B 再核:其余结论 → 暂不发');
