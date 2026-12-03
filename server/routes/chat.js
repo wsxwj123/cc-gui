@@ -121,6 +121,38 @@ export function isMainAgentTurnActivity(m) {
   }
 }
 
+// r223(接口 3.6):每个进程一个标记 mark,判命令行开始处理一条排队消息(command_lifecycle started)时是另起了新一轮('turn')
+// 还是并入当前这一轮('absorbed')。进程启动时与每次 result 后为 'idle';主 agent 顶层的 assistant / user / stream_event /
+// tool_progress 置 'activity';其余消息不改。started:idle → turn 且置 'turnStarted'(同时出队合成一轮的几条都是 turn);
+// turnStarted → turn;activity → absorbed(工具边界并入)、mark 不变。纯函数,返回 { mark, kind },不是 started 时 kind 为 null。
+export function queueStartKind(mark, event) {
+  const current = mark === 'turnStarted' || mark === 'activity' ? mark : 'idle';
+  if (!event || typeof event !== 'object') return { mark: current, kind: null };
+  if (event.type === 'result') return { mark: 'idle', kind: null };
+  if (event.type === 'command_lifecycle') {
+    if (event.state !== 'started') return { mark: current, kind: null };
+    return current === 'activity' ? { mark: current, kind: 'absorbed' } : { mark: 'turnStarted', kind: 'turn' };
+  }
+  if (!event.parent_tool_use_id && ['assistant', 'user', 'stream_event', 'tool_progress'].includes(event.type)) return { mark: 'activity', kind: null };
+  return { mark: current, kind: null };
+}
+
+// r223(接口 3.6、3.7):消息泵每条消息调一次。按 queueStartKind 更新 slot.queueMark;later 编号开了新一轮 → slot.queuedTurn
+// (「排队回合在跑」,POST /api/chat 据此回 409),这一轮的 result 到了清掉。lifecycle = 这条生命周期在账本里的记录
+// (noteLifecycle 的返回,没登记过为 null):有记录且知道会话时返回要经全局推送通道发的 queue-lifecycle,否则 null。
+export function trackQueueLifecycle(slot, procId, m, lifecycle) {
+  const { mark, kind } = queueStartKind(slot.queueMark, m);
+  slot.queueMark = mark;
+  if (m?.type === 'result') slot.queuedTurn = false;
+  if (!lifecycle) return null;
+  if (m.state === 'started' && kind === 'turn' && lifecycle.priority === 'later') slot.queuedTurn = true;
+  if (!lifecycle.sessionId) return null;
+  return {
+    type: 'queue-lifecycle', sessionId: lifecycle.sessionId, pid: String(procId), uuid: lifecycle.uuid, state: m.state,
+    ...(m.state === 'started' ? { kind } : {}),
+  };
+}
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const router = Router();
@@ -2612,6 +2644,16 @@ async function handleChatPost(req, res) {
       : { ok: false, code: 'CHAT_SESSION_BUSY', error: '会话正在运行' });
     return 'handled';
   };
+  // r223(接口 3.7):同会话有进程「排队回合在跑」或持有无终态 later 编号 → 409 queued-turn-running,不等待、不中止(那一轮是
+  // 命令行自己开始的,中止了不能重发;页面把这条消息排进队列)。内部回合(跨会话自动处理)照它的约定回 409 CHAT_SESSION_BUSY,
+  // 由调度退回排队、之后重判(别的 409 代码会被结算成没开始、不再自动重试)。
+  const rejectQueuedWork = () => {
+    if (internal) return rejectSessionBusy();
+    if (messageUuid && isMessageWithdrawn(messageUuid)) return rejectWithdrawn();
+    dropTurnRecord(turnRecord);
+    res.status(409).json(queueErrorBody('queued-turn-running'));
+    return 'handled';
+  };
   // r216:判断会话是否正忙之前先查撤回登记(会话正忙时用撤回的编号发送,同样回撤回);也免得入口钩子为一条不会发出的消息
   // 认领一次性凭据。之后复用与冷启两处推入前还各查一次(与推入在同一段同步代码里)。
   if (messageUuid && isMessageWithdrawn(messageUuid)) return rejectWithdrawn();
@@ -2623,6 +2665,8 @@ async function handleChatPost(req, res) {
   if (sessionId && !internal && sessionHeldByInternalTurn(sessionId)) return rejectSessionBusy();
   // r151q 第 9 项 (c):用户在等的这段时间,内部回合退回排队(跨会话调度本身已按"目标忙"不投,这里兜住竞态)。
   if (sessionId && internal && userWaitingOnSession(sessionId)) return rejectSessionBusy();
+  // r223(接口 3.7):排队回合在跑或持有无终态 later 编号 → 409,放在入口钩子之前(不为一条不发出的消息认领跨会话凭据)。
+  if (sessionId && sessionHasQueuedWork(activeProcesses, sessionId)) return rejectQueuedWork();
 
   // r151b X.1.9:/chat 路由入口改写位(没挂接 = 跳过,不多 await)。拒绝 → 撤掉本回合记录、回它给的应答、不起进程;
   // 改写 → 本回合推给模型的内容换成它给的(R13 指纹仍按请求原文算,同 clientTurnId 重发照旧命中上面的记录)。
@@ -3051,6 +3095,8 @@ async function handleChatPost(req, res) {
   // r217(接口 3.3):会话有有效回退点(3.0.6)→ 这次冷启动从回退点续接、不复用常驻进程。没有回退点文件(或格式不合格)时
   // 不读会话记录、不多 await,执行顺序与改动前相同。
   const rewindPoint = sessionId && wellFormedRewindPoint(sessionId) ? await liveRewindPointForSend(sessionId) : null;
+  // r223(接口 3.7):入口钩子、读图、读回退点这几处让出过事件循环,进复用与等待段之前再判一次(从这里到复用块选中进程没有 await)。
+  if (sessionId && sessionHasQueuedWork(activeProcesses, sessionId)) return rejectQueuedWork();
   if (sessionId && rewindPoint) {
     // 先关掉本会话的常驻空闲进程(做法同复用块里的 'close'),由等待段等它退出;等待期间在忙的进程转成空闲的,同样关掉再等一遍
     // (两遍的结构同下面 r199 的主流程,只是把复用换成关闭)。之后照常过建进程前的硬闸、冷启动。
@@ -3199,6 +3245,9 @@ async function handleChatPost(req, res) {
     cronPendingDelete: false,
     // 同一 slot 内的 steer 本地接纳回执。随 slot 完整 dispose 释放；不做 TTL/跨进程复用。
     steerReceipts: new Map(),
+    // r223(接口 3.6、3.7):判 started 是新一轮还是并入的标记(见 queueStartKind);排队回合在跑(later 编号开的这一轮,到它的 result 为止)。
+    queueMark: 'idle',
+    queuedTurn: false,
     // r151q 第 9 项 (a):本回合是不是内部回合(跨会话自动处理)且还在跑。复用开新回合时重写,回合收尾时清掉。
     internalTurn: !!internal,
     // 本回合来源('internal' = 跨会话自动处理 / 'user'),只在开回合时写:回合收尾后主 agent 复活续跑,据此把 internalTurn 写回。
@@ -3598,7 +3647,11 @@ async function handleChatPost(req, res) {
         armStall(); // 任何入站消息=上游还活着,重置静默计时
         noteTurnFirstLine(slot); // R13:进程开口了 = 初始化完成,撤掉 15s 超时表(每回合只认第一条)
         const line = JSON.stringify(m);
-        if (m.type === 'command_lifecycle') noteLifecycle(m); // r217:生命周期状态记进交付账本(接口 3.0.2)
+        // r217:生命周期状态记进交付账本(接口 3.0.2)。r223(接口 3.6、3.7):登记过的编号推 queue-lifecycle;later 编号开了新一轮
+        // 记「排队回合在跑」。进程空闲时 started 照下面的复活守卫立即转忙(isMainAgentTurnActivity 认 started),不等模型输出。
+        const lifecycle = m.type === 'command_lifecycle' ? noteLifecycle(m) : null;
+        const queuePush = trackQueueLifecycle(slot, procId, m, lifecycle);
+        if (queuePush) broadcast(queuePush);
         if (m.type === 'system' && m.subtype === 'init' && Array.isArray(m.capabilities)) slot.cliCapabilities = m.capabilities; // r217:停回合据此判能不能发 cancel_queued(接口 3.4)
         if (m.type === 'system' && m.subtype === 'init') rewindStartPending = false; // r217(接口 3.3):吐出 init 即过了启动阶段
         // r217(接口 3.3):这一轮收到 result 后复查回退点,无效即删(没有回退点文件时只做一次存在检查;启动阶段的错误结果由下面删回退点)
@@ -4342,6 +4395,14 @@ export function findBusySlot(procs, sessionId) {
     return { pid, slot: s };
   }
   return null;
+}
+
+// r223(接口 3.7):同会话有进程「排队回合在跑」(slot.queuedTurn,泵没结束),或交付账本里有属于这个会话、无终态、所在进程泵没结束的
+// later 编号(这一轮之后命令行会自己开始它们)→ true。POST /api/chat 据此回 409 queued-turn-running,不进等待段。
+export function sessionHasQueuedWork(procs, sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return false;
+  for (const s of procs.values()) if (s && s.sessionId === sessionId && s.queuedTurn && !s.pumpEnded) return true;
+  return pendingHandoffs({ sessionId, priority: 'later' }).length > 0;
 }
 
 const STEER_SESSION_RE = /^[A-Za-z0-9._-]{1,128}$/;
