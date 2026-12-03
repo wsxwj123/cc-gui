@@ -1114,8 +1114,9 @@ process.on('unhandledRejection', (reason) => {
 });
 
 // r223(接口 3.5):结束信号统一处理(utils/shutdown.js)。收到 SIGTERM / SIGINT 先撤回各命令行进程排着、还没开始的 later 消息
-// (外壳退出应用时只结束后端,命令行会把手上这一轮和排着的消息跑完;撤回后由页面核对放回再发),再结束终端与远程控制的子进程
-// (各自模块登记),然后以退出码 0 退出。撤回的等待比总时限少 100 毫秒,到点没有结论的也能在总时限内写出计数日志。
+// (后端被强制结束时命令行成为孤儿,会把手上这一轮和排着的消息跑完;撤回后由页面核对放回再发),再结束终端与远程控制的子进程
+// (各自模块登记),然后以退出码 0 退出。注意:process.exit 时 Agent SDK 自己的 exit 钩子会向它起的命令行子进程发 SIGTERM
+// (非 Windows)。撤回的等待比总时限少 100 毫秒,到点没有结论的也能在总时限内写出计数日志。
 registerShutdownTask('queued-release', () => releaseQueuedForShutdown(queueShutdownDeps, { deadlineMs: RELEASE_DEADLINE_MS - 100 }), { phase: 'release' });
 installShutdownSignals();
 
