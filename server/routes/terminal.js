@@ -5,6 +5,7 @@ import { join, resolve } from 'path';
 import { homedir } from 'os';
 import { isPathInside, isKnownClaudeWorkspace } from '../utils/safe-path.js';
 import { loadPty } from './remote-control.js';
+import { registerShutdownTask } from '../utils/shutdown.js';
 
 // 内置终端:node-pty ↔ 浏览器 xterm.js 的 WS 桥。
 // 复用现有 /ws 连接(WebSocketServer 带 path 过滤,同 server 再挂第二个 wss 抢不到
@@ -71,9 +72,9 @@ function killAll() {
   terminals.clear();
 }
 process.once('exit', killAll);
-for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.once(sig, () => { killAll(); process.exit(0); });
-}
+// r223(接口 3.5):SIGINT / SIGTERM 由 utils/shutdown.js 统一处理(先撤回各命令行进程排着的消息,再跑这里登记的任务,
+// 然后以退出码 0 退出)。原来在这里同步 process.exit(0),别的异步处理来不及跑。
+registerShutdownTask('terminal-ptys', killAll, { phase: 'kill' });
 
 function send(ws, obj) {
   try { if (ws.readyState === 1) ws.send(JSON.stringify(obj)); } catch {}

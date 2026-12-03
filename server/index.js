@@ -9,7 +9,9 @@ import { existsSync, readFileSync, mkdirSync, watch as fsWatch } from 'fs';
 import { createHash } from 'crypto';
 import sessionRoutes, { projectsRoot } from './routes/sessions.js';
 import sessionHistoryRoutes from './routes/session-history.js';
-import chatRoutes, { getInitCommands, mergeInitCommands } from './routes/chat.js';
+import chatRoutes, { getInitCommands, mergeInitCommands, queueShutdownDeps } from './routes/chat.js';
+import { releaseQueuedForShutdown } from './routes/chat-queue.js';
+import { installShutdownSignals, registerShutdownTask, RELEASE_DEADLINE_MS } from './utils/shutdown.js';
 import processRoutes from './routes/processes.js';
 import settingsRoutes, { restoreOpenAIProvider, restoreAnthropicProvider, activeProviderModelMeta, ensureCustomProvidersMode, reapplyPromptCacheForActiveProvider, applyProviderModelSelection } from './routes/settings.js';
 import usageRoutes from './routes/usage.js';
@@ -1110,6 +1112,12 @@ process.on('unhandledRejection', (reason) => {
   writeCrashLog('unhandledRejection', reason);
   console.error('[unhandledRejection]', reason);
 });
+
+// r223(接口 3.5):结束信号统一处理(utils/shutdown.js)。收到 SIGTERM / SIGINT 先撤回各命令行进程排着、还没开始的 later 消息
+// (外壳退出应用时只结束后端,命令行会把手上这一轮和排着的消息跑完;撤回后由页面核对放回再发),再结束终端与远程控制的子进程
+// (各自模块登记),然后以退出码 0 退出。撤回的等待比总时限少 100 毫秒,到点没有结论的也能在总时限内写出计数日志。
+registerShutdownTask('queued-release', () => releaseQueuedForShutdown(queueShutdownDeps, { deadlineMs: RELEASE_DEADLINE_MS - 100 }), { phase: 'release' });
+installShutdownSignals();
 
 // 运行时切换监听地址(局域网开关),不重启进程。Tauri 双击启动没有 watchdog,靠它
 // 让"重启 server"按钮也能生效。WS 长连接会卡住 server.close 的回调,必须先 terminate;

@@ -225,3 +225,44 @@ export function createQueueHandlers(deps) {
 
   return { queue, withdraw, promote, status };
 }
+
+/**
+ * 接口 3.5 第 ① 步:后端收到结束信号时,对本后端每个持有无终态 later 编号的进程逐条原生撤回(cancelAsyncMessage),
+ * 全部并行、整体最多 deadlineMs。只撤 later 编号(默认优先级的并入不撤);不中断在跑的回合、不关输入、不结束命令行进程
+ * (撤回之后命令行把手上这一轮跑完,排着的不再处理,页面按核对放回再发)。没有这样的编号时立即完成。
+ * deps:
+ *   procs        进程表(Map:进程号 → 进程状态对象;键与交付账本的进程号相同)
+ *   ledger       { pendingHandoffs, withdrawUuidsOfSlot }(交付账本同名导出)
+ *   markClosing  可选,(uuids) → void:撤回之前登记这批编号,消息泵据此给它们的 cancelled 推送带 closing:true(接口 3.6)
+ * 返回 Promise { cancelled, started, unknown }(编号个数),不会拒绝;写一行日志 [shutdown] queued released: …(不含消息内容)。
+ */
+export async function releaseQueuedForShutdown(deps, { deadlineMs = 1500 } = {}) {
+  const counts = { cancelled: 0, started: 0, unknown: 0 };
+  const waitMs = Number.isFinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : 0;
+  const jobs = [];
+  try {
+    for (const procId of deps.procs.keys()) {
+      const uuids = deps.ledger.pendingHandoffs({ procId, priority: 'later' });
+      if (!uuids.length) continue;
+      const fallback = { unknown: uuids };
+      try { if (typeof deps.markClosing === 'function') deps.markClosing(uuids); } catch { /* 只影响推送带不带 closing */ }
+      let job;
+      try {
+        job = Promise.resolve(deps.ledger.withdrawUuidsOfSlot(procId, uuids, { waitMs }));
+      } catch {
+        job = Promise.resolve(fallback);
+      }
+      jobs.push(job.catch(() => fallback));
+    }
+  } catch {
+    console.warn('[shutdown] 列出排队编号失败,其余照常退出');
+  }
+  for (const out of await Promise.all(jobs)) {
+    const n = (k) => (Array.isArray(out?.[k]) ? out[k].length : 0);
+    counts.cancelled += n('cancelled');
+    counts.started += n('started');
+    counts.unknown += n('unknown') + n('beforeHandoff'); // beforeHandoff 不会出现(编号都取自账本),出现就按没确认算
+  }
+  console.warn(`[shutdown] queued released: cancelled=${counts.cancelled} started=${counts.started} unknown=${counts.unknown}`);
+  return counts;
+}

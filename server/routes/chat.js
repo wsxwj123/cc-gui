@@ -137,6 +137,10 @@ export function queueStartKind(mark, event) {
   return { mark: current, kind: null };
 }
 
+// r223(接口 3.5、3.6):退出流程第 ① 步(chat-queue.js 的 releaseQueuedForShutdown)正在撤回的编号。消息泵给它们的 cancelled 推送带
+// closing:true,页面据此把条目转核对、不直接重发(后端正在退出,孤儿命令行可能还在跑)。只在退出时写入,进程随即结束,不用回收。
+const releasingForShutdown = new Set();
+
 // r223(接口 3.6、3.7):消息泵每条消息调一次。按 queueStartKind 更新 slot.queueMark;later 编号开了新一轮 → slot.queuedTurn
 // (「排队回合在跑」,POST /api/chat 据此回 409),这一轮的 result 到了清掉。lifecycle = 这条生命周期在账本里的记录
 // (noteLifecycle 的返回,没登记过为 null):有记录且知道会话时返回要经全局推送通道发的 queue-lifecycle,否则 null。
@@ -3690,7 +3694,7 @@ async function handleChatPost(req, res) {
         // 记「排队回合在跑」。进程空闲时 started 照下面的复活守卫立即转忙(isMainAgentTurnActivity 认 started),不等模型输出。
         const lifecycle = m.type === 'command_lifecycle' ? noteLifecycle(m) : null;
         const queuePush = trackQueueLifecycle(slot, procId, m, lifecycle);
-        if (queuePush) broadcast(queuePush);
+        if (queuePush) broadcast(queuePush.state === 'cancelled' && releasingForShutdown.has(queuePush.uuid) ? { ...queuePush, closing: true } : queuePush);
         if (m.type === 'system' && m.subtype === 'init' && Array.isArray(m.capabilities)) slot.cliCapabilities = m.capabilities; // r217:停回合据此判能不能发 cancel_queued(接口 3.4)
         if (m.type === 'system' && m.subtype === 'init') rewindStartPending = false; // r217(接口 3.3):吐出 init 即过了启动阶段
         // r217(接口 3.3):这一轮收到 result 后复查回退点,无效即删(没有回退点文件时只做一次存在检查;启动阶段的错误结果由下面删回退点)
@@ -4591,6 +4595,14 @@ router.post('/chat/queue', (req, res) => queueHandlers.queue(req, res));
 router.post('/chat/queue/withdraw', (req, res) => queueHandlers.withdraw(req, res));
 router.post('/chat/queue/promote', (req, res) => queueHandlers.promote(req, res));
 router.post('/chat/queue/status', (req, res) => queueHandlers.status(req, res));
+
+// r223(接口 3.5):退出流程第 ① 步的依赖,server/index.js 登记 releaseQueuedForShutdown(chat-queue.js)时传入。
+// 进程表的键就是交付账本里的进程号(runId 恒等于 pid)。
+export const queueShutdownDeps = {
+  procs: activeProcesses,
+  ledger: { pendingHandoffs, withdrawUuidsOfSlot },
+  markClosing: (uuids) => { for (const uuid of uuids) releasingForShutdown.add(uuid); },
+};
 
 // ── r198 转到后台(回合进行中把前台命令转到后台,等同终端里的 Ctrl+B)───────────────────────
 // 用的是 SDK 的 Query.backgroundTasks(toolUseId):被挡住的工具调用马上拿到「在后台运行」的结果,这一轮接着走,
