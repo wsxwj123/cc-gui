@@ -205,7 +205,8 @@ green('E1-8 chat.js 停止链路两段计时器逐字未改(按 /stop、/stop-ta
     '}', 'if (settled && liveStoppable === 0) return;',
     // r223(接口 3.7 ②):活动段号已不是停止时那一段(命令行在被停那一轮之后自己开始了排着的消息)→ 不中止,只对停止时发过
     // stopTask、还没停下的任务再发一次并记日志。这个早退是方案要求加的,条件、动作与日志同样逐字锁。
-    'if (activitySegment(slot) !== stopSegment) {', 'for (const tid of stoppableTasks) {',
+    // r223 修:这个早退只在停止时本进程有无终态排队编号(queuedAtStop)时生效,没有排队消息时兜底与改动前相同。
+    'if (queuedAtStop && activitySegment(slot) !== stopSegment) {', 'for (const tid of stoppableTasks) {',
     'if (slot.liveTasks?.has(tid)) { try { slot.query?.stopTask?.(tid)?.catch?.(() => {}); } catch {} }', '}',
     'console.warn(`[chat] stop(${pid}): queued turn started, abort skipped`);', 'return;', '}',
     'if (shouldSuppressAbort({ liveShell, liveCrossEpoch, allTasks })) {', LOG, 'return;', '}',

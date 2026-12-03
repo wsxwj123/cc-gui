@@ -5479,7 +5479,8 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
     // r223(接口 3.7 ②):停止之后进程已开始新的一段活动(活动段号变了:命令行在被停那一轮之后自己开始了排着的消息,调研 R4;
     // 或别的续跑)→ 不中止:那一轮已经开始,中止了不能重发。它起的任务与被停那一轮同一回合代数,会被上面计进 liveStoppable。
     // 改为对停止时已在跑、当时发过 stopTask、到现在还没停下的任务再发一次 stopTask,记一行日志;用户可用「停止后台 N」全停。
-    if (activitySegment(slot) !== stopSegment) {
+    // r223 修:只在停止时本进程有无终态排队编号(queuedAtStop)时这样做;没有排队消息时兜底与改动前完全相同(风险 5.1 的取舍只针对排队那一轮)。
+    if (queuedAtStop && activitySegment(slot) !== stopSegment) {
       for (const tid of stoppableTasks) {
         if (slot.liveTasks?.has(tid)) { try { slot.query?.stopTask?.(tid)?.catch?.(() => {}); } catch {} }
       }

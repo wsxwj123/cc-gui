@@ -165,6 +165,20 @@ await check('段号已变但被停那一轮已停净、也没有别的活任务 
   const lines = captureWarn(() => timer().fn());
   assert.deepEqual([calls, lines], [[], []]);
 });
+await check('r223 修:停止时没有排队编号 → 段号变了也与改动前相同(被停那一轮的子代理没停净 → 中止并关输入,不记那行日志)', () => {
+  lg.__resetHandoffLedger();
+  const calls = [];
+  const slot = fakeSlot(calls);
+  slot.liveTasks.set('T1', task('subagent', 1, Date.now() - 1000));
+  const { timer } = captureStopTimer(() => applyStop(slot, 'b3', { hard: false, allTasks: false }));
+  assert.equal(slot.closing, true, '没有排队消息:照旧置关闭');
+  slot.lastResultAt = Date.now() + 1;
+  slot.reviveSeq += 1; // 别的续跑让段号变了(不是排队那一轮)
+  calls.length = 0;
+  const lines = captureWarn(() => timer().fn());
+  assert.deepEqual(calls, ['abort', 'close']);
+  assert.equal(lines.some((l) => l.includes('queued turn started')), false);
+});
 
 console.log('[hard 停止:中断之前先撤回]');
 await check('不支持 cancel_queued → 先 stopTask、再逐条撤回,撤回有结论之后才中断、挂兜底;撤回成功的登记撤回', async () => {
