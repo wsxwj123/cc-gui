@@ -58,6 +58,84 @@ export function isSteerBarrier(item) {
   return !!(item && (BARRIER_STATES.has(item.steerState) || item.attemptWasAmbiguous));
 }
 
+// ── r223:命令行自带消息队列(接口 3.9 / 3.10)──────────────────────────────────────────
+// 交付编号格式(接口 3.0 MSG_UUID)。一个编号只交付一次,条目转回本地待发后再交付必须换新编号。
+export const MSG_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export const isMsgUuid = (v) => typeof v === 'string' && MSG_UUID_RE.test(v);
+
+// 已交付 = 带 delivery(命令行一侧排着或在途);没有 delivery 的是本地待发。
+export function isDelivered(item) {
+  return !!(item && item.delivery && typeof item.delivery === 'object' && typeof item.delivery.uuid === 'string');
+}
+
+// 已交付且结果未定(交付 / 撤回请求在途,或待核对):排队栏操作与 ⚡ 都挡住,交付器不越过它。
+const DELIVERY_BARRIER_STATES = new Set(['sending', 'withdrawing', 'reconcile']);
+export function isDeliveryBarrier(item) {
+  return isDelivered(item) && DELIVERY_BARRIER_STATES.has(item.delivery.state);
+}
+
+// r223 T0:留在本地排队(由窗格 / 后台排空经 POST /api/chat 发出)、不交给命令行的命令。出处(client/src/App.jsx handleSend):
+//   ① 发送路径依赖:`const isCompact = /^\/compact\b/.test(String(prompt || '').trim());`、
+//      `const isClear = /^\/clear\b/.test(String(prompt || '').trim());`(约 5708–5709 行)——/compact 的请求体去掉模型的 [1m]
+//      (utils/chatRequest.js `isCompact ? String(model || '').replace(/\[1m\]/i, '') : model`)、显示「正在压缩上下文…」、
+//      不计用量与花费;/clear 把命令行的 "(no content)" 当空串;两者空结果时补「✅ 上下文已压缩 / 会话已清空」提示。交给命令行
+//      合批时这些都不会发生。写法与 handleSend 一致(区分大小写、先去首尾空白)。
+//   ② 入队前已拦截(约 5547–5583 行 `cmd === '/remote-control' || cmd === '/rc' || cmd === 'remote-control'`、
+//      `cmd === '/btw' || cmd.startsWith('/btw ')`,cmd 为去空白后转小写):正常不会进队列;万一在队列里(旧条目),
+//      留本地由窗格经 handleSend 处理,交给命令行只会得到「isn't available in this environment」。
+// /goal 只在发出时多画一条乐观目标条(parseGoalCommand),命令行照常处理,记录到达后目标条照旧从历史显示,所以交给命令行。
+const SEND_PATH_SLASH_RE = /^\/(?:compact|clear)\b/;
+export function isLocalOnlyCommand(text) {
+  const t = String(text || '').trim();
+  if (SEND_PATH_SLASH_RE.test(t)) return true;
+  const cmd = t.toLowerCase();
+  return cmd === '/remote-control' || cmd === '/rc' || cmd === 'remote-control' || cmd === '/btw' || cmd.startsWith('/btw ');
+}
+
+// 可交给命令行的条目种类:排除隐藏续跑(hidden / hiddenUserMessage,含取回占位槽)、跨会话「处理」(opts.xsProcess)、
+// 上面的留本地命令,以及空文字(交付接口对空内容回 400)。
+export function isDeliverableKind(item) {
+  if (!item || typeof item.text !== 'string' || !item.text.trim()) return false;
+  if (item.hidden || item.claimDraft || item.opts?.hiddenUserMessage || item.opts?.xsProcess) return false;
+  return !isLocalOnlyCommand(item.text);
+}
+
+// 交付器下一条要交的条目(接口 3.9.2):队列里有 sending / withdrawing 时不交;从队首起跳过 kept 与 queued、steering;
+// 遇到的第一条是本地待发、可交付类、不是复核态 → 它;遇到不可交付类、复核态或 reconcile 即停,不越过(严格先进先出)。
+export function firstDeliverableIndex(list) {
+  if (!Array.isArray(list)) return -1;
+  if (list.some((it) => isDelivered(it) && (it.delivery.state === 'sending' || it.delivery.state === 'withdrawing'))) return -1;
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    if (it?.steerState === 'kept') continue;
+    if (isDelivered(it)) {
+      if (it.delivery.state === 'queued' || it.delivery.state === 'steering') continue;
+      return -1;
+    }
+    return isDeliverableKind(it) && !isSteerBarrier(it) ? i : -1;
+  }
+  return -1;
+}
+
+// 存储顺序即显示顺序(接口 3.9.3):mode:'now' 的已交付条目在最前,其后其余已交付条目,再后本地待发;各组内保持原相对顺序
+// (所以改成 now 的条目落在 now 组末尾,转回本地待发的落在本地组里原来的相对位置)。没变化时原样返回同一个数组。
+export function orderQueue(list) {
+  if (!Array.isArray(list)) return [];
+  const now = [];
+  const later = [];
+  const local = [];
+  for (const it of list) {
+    if (!isDelivered(it)) local.push(it);
+    else if (it.delivery.mode === 'now') now.push(it);
+    else later.push(it);
+  }
+  const out = [...now, ...later, ...local];
+  return out.every((it, i) => it === list[i]) ? list : out;
+}
+
+// r223:accepted 在加载时已迁移(stripSteerState,接口 3.10),新代码不再产生它。本函数与下面的 reconcileSteered、
+// steerStillInFlight、steerWindowJudge、RECONCILE_GRACE_MS 只为 App.jsx / ChatInput.jsx 现有调用保留,页面接线那一批一起删
+// (PLAN 1.4 第 2 条)。
 // 只有已被 server 明确接纳、仍等待 JSONL UUID 对账的条目才画实时并入气泡。
 export function isSteered(item) {
   return !!(item?.steerId && item.steerState === 'accepted');
@@ -76,18 +154,22 @@ const firstNonKeptIndex = (list) => {
 // FIFO 只看（跳过 kept 后的）队首。任何 unresolved 条目都是 barrier，绝不能越过它发送后项。
 // r151q 第 9 项:被 409 CHAT_SESSION_BUSY 退回队首的条目带 busyRetryAt(下次最早可发的时刻),没到点前队首不可排空
 // (两次尝试至少隔 2 秒;也不越过它先发后项)。所有排空(流收尾 / 轮询)都经 shiftMessage → 这里,一处生效。
+// r223:队首(跳过 kept)已交付 → -1:已交付条目归命令行处理,窗格与后台排空永远不发它,也不越过它发后面的本地待发条目。
 export function firstDrainableIndex(list, now = Date.now()) {
   const i = firstNonKeptIndex(list);
   if (i < 0) return -1;
   const head = list[i];
+  if (isDelivered(head)) return -1;
   if (Number(head?.busyRetryAt) > now) return -1;
   return head?.text && !isSteerBarrier(head) ? i : -1;
 }
 
+// r223:已交付的队首只有 queued 可并入(走接口 3.3);sending / withdrawing / reconcile / steering 挡住。
 export function firstSteerableIndex(list) {
   const i = firstNonKeptIndex(list);
   if (i < 0) return -1;
   const head = list[i];
+  if (isDelivered(head)) return head.delivery.state === 'queued' && head.text && !head.hidden ? i : -1;
   return head?.text && !head.hidden && !isSteerBarrier(head) ? i : -1;
 }
 
@@ -100,6 +182,9 @@ export function steerBlockReason(list) {
   if (firstSteerableIndex(list) >= 0) return null;
   const i = firstNonKeptIndex(list);
   const head = i >= 0 ? list[i] : null;
+  // r223:已交付队首的原因码就是它的交付状态(sending / withdrawing / reconcile / steering;steering 的说明沿用改动前
+  // 「已并入、等待模型读到」那一句)。
+  if (isDelivered(head)) return DELIVERY_BARRIER_STATES.has(head.delivery.state) || head.delivery.state === 'steering' ? head.delivery.state : 'none';
   if (head?.steerState === 'accepted') return 'accepted';
   if (head?.steerState === 'claiming') return 'claiming';
   if (head?.steerState === 'unknown') return 'unknown';
@@ -109,13 +194,17 @@ export function steerBlockReason(list) {
   return 'none';
 }
 
-// 两种已验证落盘形态：真 user.uuid，或 reader 合成 queued_command.source_uuid 后的 steerUuid。
+// 三种已验证落盘形态：真 user.uuid，reader 合成 queued_command.source_uuid 后的 steerUuid，以及 r223 合批提问行的
+// mergedUuids(命令行把同时排着的几条合成一行,行 uuid 只是最后一条,其余编号在这里)。
 export function persistedSteerKeys(persisted) {
   const out = new Set();
   for (const message of (Array.isArray(persisted) ? persisted : [])) {
     if (message?.type !== 'user') continue;
     if (typeof message.uuid === 'string' && message.uuid) out.add(message.uuid.toLowerCase());
     if (typeof message.steerUuid === 'string' && message.steerUuid) out.add(message.steerUuid.toLowerCase());
+    if (Array.isArray(message.mergedUuids)) {
+      for (const id of message.mergedUuids) if (typeof id === 'string' && id) out.add(id.toLowerCase());
+    }
   }
   return out;
 }
@@ -255,6 +344,11 @@ export function stripSteerState(queueMap, now = Date.now()) {
   for (const [sessionKey, list] of Object.entries(queueMap)) {
     if (!Array.isArray(list)) continue;
     out[sessionKey] = list.flatMap((item) => {
+      // r223(接口 3.10 ①、3.9.7):已交付条目一律转待核对(服务端账本可能已随重启清空),pid 清空,其余字段不动。
+      if (item?.delivery) return [reloadDelivered(item)];
+      // r223(接口 3.10 ②):旧 accepted(已并入当前轮、等落盘)→ 编号合格的转已交付待核对,不合格的转人工复核
+      // (一个不合格编号会让整批核对返回 400)。任何条目都不删。
+      if (item?.steerState === 'accepted' && typeof item.steerId === 'string' && item.steerId) return [migrateAccepted(item)];
       if (item?.steerState === 'bg-sending') {
         if (item.bgAcceptedPid && !item.bgStartTimedOut) return [];
         return [{ ...withoutBgSendFields(item), steerState: 'needs-review', attemptWasAmbiguous: true, holdReason: { code: 'interrupted', at: now } }];
@@ -263,6 +357,27 @@ export function stripSteerState(queueMap, now = Date.now()) {
     });
   }
   return out;
+}
+
+// r223:接口 3.9.7 第 12 次仍待核对、3.10 编号不合格时的复核原因;排队栏文字见 backgroundDrain.holdReasonText。
+export const DELIVERY_UNCONFIRMED = 'delivery-unconfirmed';
+const toReview = (rest) => ({ ...rest, steerState: 'needs-review', holdReason: { code: DELIVERY_UNCONFIRMED } });
+
+function reloadDelivered(item) {
+  const { delivery, ...rest } = item;
+  // 编号不合格(存储被改坏)不能拿去核对(整批 400),按 3.10 对不合格旧编号的处理转人工复核。
+  if (!isMsgUuid(delivery?.uuid)) return toReview(rest);
+  const prev = Array.isArray(delivery.prev) ? delivery.prev.filter(isMsgUuid) : [];
+  return { ...rest, delivery: { ...delivery, prev, pid: null, state: 'reconcile' } };
+}
+
+function migrateAccepted(item) {
+  const { steerState, steerId, acceptedAt, missCount, ...rest } = item;
+  void steerState; void missCount;
+  const uuid = String(steerId).toLowerCase();
+  if (!isMsgUuid(uuid)) return toReview(rest);
+  const at = Number.isFinite(acceptedAt) ? acceptedAt : (Number.isFinite(item.queuedAt) ? item.queuedAt : 0);
+  return { ...rest, delivery: { uuid, prev: [], mode: 'now', pid: null, at, state: 'reconcile' } };
 }
 
 // stripSteerState 对单个条目的原处理(r196 之前的 map 回调原样搬出)。

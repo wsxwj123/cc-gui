@@ -56,12 +56,21 @@ const inflight = (over = {}) => ({
 
 console.log('— A 路径:页面重载后的状态复位(stripSteerState 是重载唯一复位入口) —');
 
-check('[修前应红] A 重载:accepted(在途)不得被翻成 needs-review', () => {
-  const out = stripSteerState({ 'sess-a': [inflight({ queueId: 'a1', steerId: 'steer-a1', acceptedAt: NOW - 2000, queuedAt: NOW - 2000 })] });
-  assert.equal(out['sess-a'][0].steerState, 'accepted',
-    '重载把在途并入判死 = 用户命中的入口 1(落盘在工具边界,重载几乎必然落在窗口内)');
-  assert.equal(out['sess-a'][0].steerId, 'steer-a1', 'steerId 必须保留,否则后续 UUID 对账再也认不出它');
-  assert.ok(Number.isFinite(out['sess-a'][0].acceptedAt), 'acceptedAt 必须保留(宽限锚点)');
+// r223(接口 3.10 ②)改写本条:重载时 accepted 不再原样保留,编号合格的转为已交付待核对(按命令行记录核对后才定,
+// 仍不判死),编号不合格的转人工复核(一个不合格编号会让整批核对返回 400)。
+check('[r223 3.10] A 重载:accepted(在途)不判死 —— 合格编号转已交付待核对,不合格转人工复核', () => {
+  const steerId = 'ABCDEF01-2345-4678-9ABC-DEF012345678';
+  const out = stripSteerState({ 'sess-a': [
+    inflight({ queueId: 'a1', steerId, acceptedAt: NOW - 2000, queuedAt: NOW - 2000 }),
+    inflight({ queueId: 'a1b', steerId: 'steer-a1b', acceptedAt: NOW - 2000, queuedAt: NOW - 2000 }),
+  ] });
+  const [good, bad] = out['sess-a'];
+  assert.notEqual(good.steerState, 'needs-review', '重载把在途并入判死 = 用户命中的入口 1(落盘在工具边界,重载几乎必然落在窗口内)');
+  assert.deepEqual(good.delivery, { uuid: steerId.toLowerCase(), prev: [], mode: 'now', pid: null, at: NOW - 2000, state: 'reconcile' },
+    '编号转小写记进 delivery,按命令行记录核对');
+  assert.equal(good.steerId, undefined, '旧字段去掉');
+  assert.equal(bad.steerState, 'needs-review');
+  assert.deepEqual(bad.holdReason, { code: 'delivery-unconfirmed' });
 });
 
 check('[修前应绿] A 重载:unknown 残留照旧复位(不因放宽而漏)', () => {
