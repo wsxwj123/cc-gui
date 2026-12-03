@@ -189,7 +189,7 @@ await check('只读:扫完会话目录里文件的名字、大小、修改时刻
 });
 
 console.log('[接口 3.8:读历史]');
-await check('合批提问行多给 mergedUuids(原样、顺序不变);附件按 uuid、mergedSendUuids 依次合并,不注入单条的 displayText', async () => {
+await check('合批提问行多给 mergedUuids(原样、顺序不变);附件按推入顺序(mergedSendUuids 依次在前、提问行的 uuid 最后)合并,不注入单条的 displayText', async () => {
   const sid = rid(); const b = rows(sid); const [u1, a1, L1, L2, L3, aM] = Array.from({ length: 6 }, rid);
   writeSession(sid, [b.user(u1, null, '第一问'), b.asst(a1, u1, '答'), b.enqueue('SPKL1'), b.enqueue('SPKL2'), b.enqueue('SPKL3'),
     b.dequeue(), b.dequeue(), b.dequeue(), b.user(L3, a1, 'SPKL1\nSPKL2\nSPKL3', { mergedSendUuids: [L1, L2] }), b.asst(aM, L3, '合批的答')]);
@@ -207,7 +207,7 @@ await check('合批提问行多给 mergedUuids(原样、顺序不变);附件按 
   assert.equal(us[1].uuid, L3);
   assert.equal(us[1].text, 'SPKL1\nSPKL2\nSPKL3');
   assert.deepEqual(us[1].mergedUuids, [L1, L2]);
-  assert.deepEqual(us[1].attachments, [att('l3'), att('l1a'), att('l1b')]);
+  assert.deepEqual(us[1].attachments, [att('l1a'), att('l1b'), att('l3')], '与气泡文字同序:L1 的在前、L3(提问行自己)的最后');
   assert.equal('displayText' in us[1], false);
 });
 await check('合批行的附件一个编号都没找到 → 与改动前相同(正文哈希兜底,带 displayText),另带 mergedUuids', async () => {

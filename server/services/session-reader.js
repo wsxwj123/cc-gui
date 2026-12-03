@@ -245,8 +245,8 @@ export function mergedSendUuidsOf(record) {
   return ids.slice();
 }
 
-// r223(接口 3.8):合批提问行的附件。按 identities(uuid 在前、mergedSendUuids 依次在后)逐个查身份索引,找到的附件按这个
-// 顺序接成一个列表。一个都没找到 → 与 attachmentMessageFields 相同(退回正文哈希)。找到时不注入 displayText:每份
+// r223(接口 3.8):合批提问行的附件。按 identities 逐个查身份索引,找到的附件按这个顺序接成一个列表;调用处按推入顺序给
+// (mergedSendUuids 依次在前、提问行自己的 uuid 最后,与气泡里各段文字的先后一致)。一个都没找到 → 与 attachmentMessageFields 相同(退回正文哈希)。找到时不注入 displayText:每份
 // displayText 只对应合批里的一条,气泡要显示记录里的全文(接口 3.9.8)。
 export function mergedAttachmentFields(sidecar, identities, text) {
   const byId = sidecar?.byMessageId;
@@ -1995,7 +1995,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
           // This is a real user prompt — flush previous turn and start new user message
           flushTurn();
           sawRealUser = true;
-          // r223(接口 3.8):合批提问行多给 mergedUuids,附件按 uuid 与合并前各编号合并;其余提问行与改动前逐字节相同。
+          // r223(接口 3.8):合批提问行多给 mergedUuids,附件按推入顺序合并(合并前各编号在前、提问行自己的 uuid 最后,
+          // 与命令行拼接文字的先后一致);其余提问行与改动前逐字节相同。
           const mergedUuids = mergedSendUuidsOf(record);
           messages.push({
             type: 'user',
@@ -2006,7 +2007,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
             permissionMode: record.permissionMode,
             ...(isGenuiAction(shownText) ? { genuiAction: true } : {}),
             ...(mergedUuids
-              ? { ...mergedAttachmentFields(attachmentsSidecar, [record.uuid, ...mergedUuids], text), mergedUuids }
+              ? { ...mergedAttachmentFields(attachmentsSidecar, [...mergedUuids, record.uuid], text), mergedUuids }
               : attachmentMessageFields(attachmentsSidecar, [record.uuid], text)),
           });
         }
