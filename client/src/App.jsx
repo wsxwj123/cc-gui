@@ -14529,10 +14529,7 @@ export default function App() {
       if (out.refetch) refetch(ev.sessionId, ev.uuid, 0);
       void st.deliverQueued(ev.sessionId, { turnActive: false, rollbackBusy: () => isRollbackBusy(ev.sessionId) }).catch(() => {});
     };
-    const onReconnect = () => {
-      const st = useStore.getState();
-      for (const sid of new Set((st.paneSessions || []).map((s) => s?.sessionId).filter(Boolean))) st.markQueuedForReconcile(sid);
-    };
+    const onReconnect = () => { useStore.getState().markAllQueuedForReconcile(); };
     window.addEventListener('cgui:queue-lifecycle', onQueueLifecycle);
     window.addEventListener('cgui:ws-reconnected', onReconnect);
     return () => {

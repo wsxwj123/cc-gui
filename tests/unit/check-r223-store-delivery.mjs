@@ -314,6 +314,20 @@ const urls = () => calls.map((c) => c.url);
   seed('s-m', [D('a', U(130), 'queued'), D('b', U(131), 'steering', { mode: 'now' }), D('c', U(132), 'sending')]);
   eq(st().markQueuedForReconcile('s-m'), 2, 'H 重连 / 空闲:queued、steering 改为 reconcile');
   eq(q('s-m').map((it) => it.delivery.state), ['reconcile', 'reconcile', 'sending'], 'H 重连 / 空闲:在途的不动');
+
+  // 主会话裁定③:推送通道重连成功后,全部会话(不只窗格显示的)的 queued / steering 一次改为 reconcile;在途、本地待发不动。
+  useStore.setState({ messageQueue: {} });
+  seed('s-all1', [D('a', U(140), 'queued'), D('b', U(141), 'sending')]);
+  seed('s-all2', [D('c', U(142), 'steering', { mode: 'now' }), { queueId: 'd', text: 'd' }]);
+  seed('s-all3', [D('e', U(143), 'withdrawing')]);
+  const beforeAll = useStore.getState().messageQueue;
+  eq(st().markAllQueuedForReconcile(), 2, 'H 重连(全部会话):queued、steering 改为 reconcile');
+  eq(q('s-all1').map((it) => it.delivery.state), ['reconcile', 'sending'], 'H 重连(全部会话):在途的不动');
+  eq(q('s-all2').map((it) => (it.delivery ? it.delivery.state : 'local')), ['reconcile', 'local'], 'H 重连(全部会话):另一个会话也改,本地待发不动');
+  ok(useStore.getState().messageQueue['s-all3'] === beforeAll['s-all3'], 'H 重连(全部会话):没有要改的会话保持原引用');
+  const snapAll = localStorage.getItem('cgui-message-queue') || '';
+  ok(snapAll.includes(U(142)) && snapAll.includes('"reconcile"'), 'H 重连(全部会话):已落盘');
+  eq(st().markAllQueuedForReconcile(), 0, 'H 重连(全部会话):再调一次没有可改的');
   Date.now = realNow;
 }
 

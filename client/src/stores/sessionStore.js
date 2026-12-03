@@ -3017,6 +3017,28 @@ export const useStore = create((set, get) => ({
     });
     return changed;
   },
+  // 推送通道重连成功后(主会话裁定③):全部会话(不只窗格显示的)里 queued / steering 条目改为 reconcile,与重载时的做法一致;
+  // 一次写入、一次落盘。窗格没显示的会话照 3.9.7 不核对、不发出,等显示时再核。草稿队列不会有已交付条目,跳过。返回改了几条。
+  markAllQueuedForReconcile: () => {
+    let changed = 0;
+    set((s) => {
+      const nextQueue = { ...s.messageQueue };
+      for (const [key, list] of Object.entries(s.messageQueue || {})) {
+        if (isDraftQueueKey(key) || !Array.isArray(list)) continue;
+        let n = 0;
+        const next = list.map((it) => {
+          if (!isDelivered(it) || (it.delivery.state !== 'queued' && it.delivery.state !== 'steering')) return it;
+          n += 1;
+          return { ...it, delivery: { ...it.delivery, state: 'reconcile' } };
+        });
+        if (n) { nextQueue[key] = orderQueue(next); changed += n; }
+      }
+      if (!changed) return s;
+      if (!persistQueueSnapshot(nextQueue, true)) { changed = 0; return s; }
+      return { messageQueue: nextQueue };
+    });
+    return changed;
+  },
   // 核对这个会话的 reconcile 条目(接口 3.9.7;窗格显示的会话,进入会话、重连、轮询时调用,cwd = 会话的工作区路径)。
   // 返回 { retryInMs }:还有保持的条目时 5000,否则 null。
   reconcileQueue: async (sessionKey, { cwd } = {}) => {
