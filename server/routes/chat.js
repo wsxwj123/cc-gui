@@ -9,7 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { query, AbortError } from '@anthropic-ai/claude-agent-sdk';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
-import { findSessionFile, readSessionTitles, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile } from '../services/session-reader.js';
+import { findSessionFile, readSessionTitles, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence } from '../services/session-reader.js';
 import { dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
 import { buildAlwaysAllowUpdates, buildDirAuthUpdates } from '../utils/permission-rules.js';
 import { stripInheritedProviderEnv } from '../utils/provider-env.js';
@@ -36,7 +36,9 @@ import { isGiven, isMessageUuid, isMessageWithdrawn, markMessageWithdrawn, messa
 // r217 S0:cleanChildEnv / stripHostClaudeEnv 搬到 utils/child-env.js;这里照旧导出,原有的导入方不用改。
 import { cleanChildEnv, stripHostClaudeEnv } from '../utils/child-env.js';
 export { cleanChildEnv, stripHostClaudeEnv };
-import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, registerSlot, unregisterSlot, withdrawUuidsOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf } from '../services/handoff-ledger.js';
+import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, registerSlot, unregisterSlot, withdrawUuidsOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf, handoffStateOf, sessionHandoffs, withdrawUuids as withdrawSessionUuids } from '../services/handoff-ledger.js';
+import { liveRegistration } from '../services/cli-session-registry.js';
+import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 
 // T2: 回合完成 WS 通知。前端切走会话时 SSE fetch 已被 abort(I4 渲染隔离的
@@ -4364,33 +4366,61 @@ export function acceptSteer(procs, request) {
     }
     return { status: 200, body: { ok: true, accepted: true, duplicate: true, pid: String(pid) } };
   }
-  // r217(接口 3.0.2,回合中并入这一处推入点):①查撤回登记 → ②记交付账本 → ③推入,整个函数是同步的。
-  if (isMessageWithdrawn(request.uuid)) return { status: 409, body: messageWithdrawnBody() };
-  const hit = findBusySlot(procs, request.sessionId);
-  if (!hit) {
+  // r217(接口 3.0.2,回合中并入这一处推入点):①查撤回登记 → ②记交付账本 → ③推入,整段同步。r223 起由 pushToBusySlot 做
+  // (不带 priority:默认档即"同回合工具边界折叠",见 findBusySlot 上方注释),这里只把它的应答换回并入接口自己的文案。
+  const result = pushToBusySlot(procs, request);
+  if (result.status === 200) {
+    // 推入成功后同步再找一次就是刚推入的那个进程(中间没有让出点,进程状态没变)。
+    const hit = findBusySlot(procs, request.sessionId);
+    if (hit) {
+      if (!(hit.slot.steerReceipts instanceof Map)) hit.slot.steerReceipts = new Map();
+      hit.slot.steerReceipts.set(request.uuid, request.content);
+    }
+    return { status: 200, body: { ok: true, accepted: true, duplicate: false, pid: result.body.pid } };
+  }
+  if (result.body?.code === 'no-active-turn') {
     return { status: 409, body: { ok: false, code: 'no-active-turn', error: '当前没有可并入的回合' } };
   }
+  if (result.status === 500) {
+    return { status: 500, body: { ok: false, code: 'steer-acceptance-unknown', error: '并入结果无法确认' } };
+  }
+  // 409 CHAT_MESSAGE_WITHDRAWN 与改动前相同;账本里已有这个编号(交给过命令行,收下它的进程已不在、回执随之没了)→
+  // 409 queue-id-conflict:一个编号只交给命令行一次(r223),改动前这种重试会再推一次。
+  return result;
+}
+
+/**
+ * r223(接口 3.1 第 1–5 步、3.11):把一条消息推给这个会话在跑的回合,返回 { status, body }(文案按接口 3.1)。
+ * /api/chat/queue 带 priority:'later';/api/chat/steer(经 acceptSteer)与 ⚡ 并入(/api/chat/queue/promote 第 ② 步)不带。
+ * 依次:查撤回登记 → 查交付账本重号(不论哪个会话)→ findBusySlot → 带 later 时在跑的是跨会话自动回合则拒 → 记账本 → 推入。
+ * 整个函数没有 await:查撤回登记与推入在同一段同步代码里,与回退判定互斥(同 r217 的推入点)。
+ */
+export function pushToBusySlot(procs, request, { priority = null } = {}) {
+  if (isMessageWithdrawn(request.uuid)) return { status: 409, body: messageWithdrawnBody() };
+  if (handoffStateOf(request.uuid).known) return { status: 409, body: queueErrorBody('queue-id-conflict') };
+  const hit = findBusySlot(procs, request.sessionId);
+  if (!hit) return { status: 409, body: queueErrorBody('no-active-turn') };
+  if (priority === 'later' && hit.slot.internalTurn) return { status: 409, body: queueErrorBody('internal-turn') };
   const msg = {
     type: 'user',
     // r193:pushContent 是改写后的内容(带图片块的数组);回执仍按原字符串 request.content 记与比对。
     message: { role: 'user', content: request.pushContent ?? request.content },
     parent_tool_use_id: null,
-    // ⑤不传 priority(见 findBusySlot 上方注释):实测默认档即"同回合工具边界折叠"。
     uuid: request.uuid,
   };
-  beginHandoff(request.uuid, { sessionId: request.sessionId, procId: hit.pid });
+  // 不带优先级时消息里没有这个字段(并入实测靠"不传");'later' = 这一轮之后另起一轮,同时排着的合成一轮(调研 R1)。
+  if (priority) msg.priority = priority;
+  beginHandoff(request.uuid, { sessionId: request.sessionId, procId: hit.pid, priority });
   try {
     if (!hit.slot.input.push(msg)) {
       abortHandoff(request.uuid); // 输入队列已关:消息没交给命令行
-      return { status: 409, body: { ok: false, code: 'no-active-turn', error: '当前没有可并入的回合' } };
+      return { status: 409, body: queueErrorBody('no-active-turn') };
     }
   } catch {
     abortHandoff(request.uuid);
-    return { status: 500, body: { ok: false, code: 'steer-acceptance-unknown', error: '并入结果无法确认' } };
+    return { status: 500, body: queueErrorBody('queue-acceptance-unknown') };
   }
-  if (!(hit.slot.steerReceipts instanceof Map)) hit.slot.steerReceipts = new Map();
-  hit.slot.steerReceipts.set(request.uuid, request.content);
-  return { status: 200, body: { ok: true, accepted: true, duplicate: false, pid: String(hit.pid) } };
+  return { status: 200, body: { ok: true, accepted: true, pid: String(hit.pid) } };
 }
 
 // 独立路由(照 /chat/permission-mode 形态:按 sessionId 找 slot → 直接对 slot 动作),
@@ -4421,6 +4451,33 @@ export async function handleSteerPost(req, res, procs = activeProcesses) {
   }
 }
 router.post('/chat/steer', (req, res) => handleSteerPost(req, res));
+
+// ── r223:回合进行中的排队消息交给命令行自带的队列(接口 3.1–3.4)────────────────────────────
+// 处理函数在 chat-queue.js(依赖全部注入,单测用假对象);挂在本路由器上,与其他 /api 路由同一套来源校验与鉴权。
+// 命令行配置目录与读历史同一个根目录(~/.claude);会话文件按请求给的工作区路径、用读历史共用的目录名规则得出。
+const cliConfigDir = () => pathJoin(homedir(), '.claude');
+const queueHandlers = createQueueHandlers({
+  procs: activeProcesses,
+  pushToBusySlot,
+  ledger: { withdrawUuids: withdrawSessionUuids, sessionHandoffs, handoffStateOf, handoffVerdictOf, isMessageWithdrawn },
+  liveRegistration: (sessionId) => liveRegistration(sessionId, { configDir: cliConfigDir() }),
+  sessionFileOf: async (sessionId, cwd) => {
+    const projectsDir = pathJoin(cliConfigDir(), 'projects');
+    const { name } = await resolveProjectDirName(cwd, { projectsDir });
+    return pathJoin(projectsDir, name, `${sessionId}.jsonl`);
+  },
+  scanQueueEvidence,
+  now: () => Date.now(),
+  // 读图组装照 /api/chat/steer(handleSteerPost):同步判断要不要读图,只有要读时才返回 Promise。
+  prepareContent: (content, { body, sessionId }) => {
+    const plan = planTurnContent(content, () => steerModelFor(body, sessionId, activeProcesses));
+    return plan.read ? readTurnImages(plan.text) : plan;
+  },
+});
+router.post('/chat/queue', (req, res) => queueHandlers.queue(req, res));
+router.post('/chat/queue/withdraw', (req, res) => queueHandlers.withdraw(req, res));
+router.post('/chat/queue/promote', (req, res) => queueHandlers.promote(req, res));
+router.post('/chat/queue/status', (req, res) => queueHandlers.status(req, res));
 
 // ── r198 转到后台(回合进行中把前台命令转到后台,等同终端里的 Ctrl+B)───────────────────────
 // 用的是 SDK 的 Query.backgroundTasks(toolUseId):被挡住的工具调用马上拿到「在后台运行」的结果,这一轮接着走,

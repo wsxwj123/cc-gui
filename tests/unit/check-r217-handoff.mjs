@@ -159,7 +159,8 @@ await check('源码守卫:三处推入点「查撤回登记 → beginHandoff →
   const pushPoints = [
     ['const reuseRecheck = runEntryRecheck(entry);', [CHECK, 'beginHandoff(messageUuid, { sessionId, procId: alivePid });', 's.input.push(userTurnMessage(turnContent, messageUuid));', 'abortHandoff(messageUuid);']],
     ['const recheckOut = runEntryRecheck(entry);', [`${CHECK} return rejectWithdrawn();`, 'beginHandoff(messageUuid, { sessionId: sessionId || null, procId });', '  input.push(userTurnMessage(turnContent, messageUuid));', 'abortHandoff(messageUuid);']],
-    ['export function acceptSteer(', ['if (isMessageWithdrawn(request.uuid)) return { status: 409, body: messageWithdrawnBody() };', 'beginHandoff(request.uuid, { sessionId: request.sessionId, procId: hit.pid });', 'hit.slot.input.push(msg)', 'abortHandoff(request.uuid);']],
+    // r223:并入(acceptSteer)的推入抽成 pushToBusySlot(排队交付、⚡ 并入共用),账本记录多带 priority(方案 2.1、接口 3.11)。
+    ['export function pushToBusySlot(', ['if (isMessageWithdrawn(request.uuid)) return { status: 409, body: messageWithdrawnBody() };', 'beginHandoff(request.uuid, { sessionId: request.sessionId, procId: hit.pid, priority });', 'hit.slot.input.push(msg)', 'abortHandoff(request.uuid);']],
   ];
   for (const [from, marks] of pushPoints) {
     const [iCheck, iBegin, iPush, iAbort] = seq(from, marks);
