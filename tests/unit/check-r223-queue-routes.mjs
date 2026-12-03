@@ -120,7 +120,7 @@ await check('读图:prepareContent 的结果推给命令行、成功应答带 im
 });
 
 console.log('[/api/chat/steer 经 pushToBusySlot]');
-await check('acceptSteer:应答文案与改动前相同(没有回合 / 推入抛错 / 成功),推入的消息不带 priority;账本里已有的编号不再推第二次', () => {
+await check('acceptSteer:应答文案与改动前相同(没有回合 / 推入抛错 / 成功),推入的消息不带 priority;收下它的进程已不在、没开始没撤回的编号照改动前再推一次', () => {
   const slot = makeSlot('s1'); const procs = new Map([['p1', slot]]);
   assert.deepEqual(chat.acceptSteer(new Map(), { sessionId: 's1', uuid: 'steer-a', content: 'x' }), { status: 409, body: { ok: false, code: 'no-active-turn', error: '当前没有可并入的回合' } });
   const ok = chat.acceptSteer(procs, { sessionId: 's1', uuid: 'steer-b', content: 'x' });
@@ -129,8 +129,9 @@ await check('acceptSteer:应答文案与改动前相同(没有回合 / 推入抛
   assert.equal(slot.steerReceipts.get('steer-b'), 'x');
   assert.equal(lg.handoffStateOf('steer-b').known, true);
   const other = makeSlot('s1'); const later = new Map([['p2', other]]); // 收下它的进程已不在(回执随之没了)
-  assert.deepEqual(chat.acceptSteer(later, { sessionId: 's1', uuid: 'steer-b', content: 'x' }), { status: 409, body: E.CONFLICT });
-  assert.equal(other.pushed.length, 0);
+  // r223 小修(主会话裁定):这种重试与改动前相同,撤掉旧记录再推一次;其余重号仍回 queue-id-conflict(见 check-r223-steer-stale)
+  assert.equal(JSON.stringify(chat.acceptSteer(later, { sessionId: 's1', uuid: 'steer-b', content: 'x' })), JSON.stringify({ status: 200, body: { ok: true, accepted: true, duplicate: false, pid: 'p2' } }));
+  assert.equal(other.pushed.length, 1);
   slot.input.push = () => { throw new Error('private'); };
   assert.deepEqual(chat.acceptSteer(procs, { sessionId: 's1', uuid: 'steer-c', content: 'x' }), { status: 500, body: { ok: false, code: 'steer-acceptance-unknown', error: '并入结果无法确认' } });
   const src = fs.readFileSync(path.join(HERE, '..', '..', 'server', 'routes', 'chat.js'), 'utf8');

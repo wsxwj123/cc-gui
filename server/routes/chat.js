@@ -4443,6 +4443,14 @@ export function acceptSteer(procs, request) {
     }
     return { status: 200, body: { ok: true, accepted: true, duplicate: true, pid: String(pid) } };
   }
+  // r223 小修:账本里已有这个编号、但它没有开始也没被撤回,收下它的进程又已结束(消息随进程丢了,回执也随进程没了)→ 恢复改动前
+  // 的做法:撤掉旧记录、按原流程再推一次(接口 3.12:/api/chat/steer 的应答与改动前相同;没有在跑的回合时照改动前回 no-active-turn)。
+  // 已登记撤回的不动账本(应答照旧是撤回;核对接口仍按账本记录判)。其余重号(进程还活着、或已开始 / 已撤回)仍由 pushToBusySlot 回
+  // queue-id-conflict。不改 pushToBusySlot:它被排队交付与 ⚡ 并入共用,那两处的重号判定不变。
+  const prior = handoffStateOf(request.uuid);
+  if (prior.known && !prior.slotAlive && handoffVerdictOf(request.uuid) === null && !isMessageWithdrawn(request.uuid)) {
+    abortHandoff(request.uuid);
+  }
   // r217(接口 3.0.2,回合中并入这一处推入点):①查撤回登记 → ②记交付账本 → ③推入,整段同步。r223 起由 pushToBusySlot 做
   // (不带 priority:默认档即"同回合工具边界折叠",见 findBusySlot 上方注释),这里只把它的应答换回并入接口自己的文案。
   const result = pushToBusySlot(procs, request);
@@ -4461,8 +4469,8 @@ export function acceptSteer(procs, request) {
   if (result.status === 500) {
     return { status: 500, body: { ok: false, code: 'steer-acceptance-unknown', error: '并入结果无法确认' } };
   }
-  // 409 CHAT_MESSAGE_WITHDRAWN 与改动前相同;账本里已有这个编号(交给过命令行,收下它的进程已不在、回执随之没了)→
-  // 409 queue-id-conflict:一个编号只交给命令行一次(r223),改动前这种重试会再推一次。
+  // 409 CHAT_MESSAGE_WITHDRAWN 与改动前相同;账本里已有这个编号、收下它的进程还活着,或它已开始 / 已撤回 → 409 queue-id-conflict
+  // (r223:这样的编号不再交给命令行第二次;进程已结束、没开始也没撤回的见上面,照改动前再推)。
   return result;
 }
 
