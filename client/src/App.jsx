@@ -223,7 +223,7 @@ import { UnifiedSidebar } from './components/UnifiedSidebar.jsx';
 import { escRoute, idleEscAction, escYieldCardId, isEditableTarget } from './utils/escAction.js';
 import { isImeKeydown, isImeReactKeydown } from './utils/imeGuard.js';
 import { waitingSessionKeys, countAttention, applyAttentionBadge } from './utils/attention.js';
-import { startXsession, claimXsForSend, xsAutoTitlePrompt, xsClaimNotSent, xsAutoRetrySkipped, keepLivePeer, anchorLivePeers, placeAnchoredPeers, mergeLivePeersIntoHistory, peerFromXsEvent, peerFromResultEvent, useXsSessionPending, xsSendToolIds, xsSendNotices, rememberXsSendReceipts } from './utils/xsession.js';
+import { startXsession, claimXsForSend, xsHoldClaimForRetry, xsAutoTitlePrompt, xsClaimNotSent, xsAutoRetrySkipped, keepLivePeer, anchorLivePeers, placeAnchoredPeers, mergeLivePeersIntoHistory, peerFromXsEvent, peerFromResultEvent, useXsSessionPending, xsSendToolIds, xsSendNotices, rememberXsSendReceipts } from './utils/xsession.js';
 import { PeerMessageBubble } from './components/PeerMessageBubble.jsx';
 import { XsInboundSelect, XsInboundNotice, XsPausedBanner } from './components/XsSessionControls.jsx';
 import ApiErrorActions from './components/ApiErrorActions.jsx';
@@ -6296,25 +6296,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 不当发送失败(点卡片那条与普通发送一样):不抛错、不画 ❌ 回合,往下照常认领 pid、接这一轮的流,提示在认领处画;
       // 排队的消息由这条流收尾时的既有排空发出(这一轮真正结束:结果到达 / 进程退出 / 静默超时被结束 / 用户点停止)。
       const startTimedOut = isChatStartTimeoutResponse(res.status, respJson);
-      // r151b:点卡片发出的这条被拒(400 / 409 凭据无效、409 开关已关、500 入口出错、回合身份冲突)= 没发出:
-      // 按最新状态刷新卡片(可撤回或已退回),给一行提示,不画错误回合;走既有 finally 收尾。
-      if (opts.xsProcess && !startTimedOut && (!res.ok || !respJson.pid)) {
-        setProviderSwitchNotice({ text: xsClaimNotSent(opts.xsProcess, respJson) });
-        return;
-      }
-      // r151q 第 9 项:会话正被跨会话回合占着(服务端立即回 409 CHAT_SESSION_BUSY,不中止那个回合)= 这条没发出去。
-      // 不画错误气泡、撤掉乐观气泡;原文、附件、选项放回【发送时那个会话】(闭包里的 sessionQueueKey,不是此刻选中的会话)
-      // 队列的最前面,与其它排队消息一样落盘;BUSY_RETRY_GAP_MS 之内不再试(firstDrainableIndex 把关)。之后由既有排空再发:
-      // 服务端报该会话没有在跑的回合时轮询排空,或本窗格接回的那条流收尾时排空;再 409 就照此继续排队。点卡片发出的那条上面已返回。
       // r223(接口 3.7、3.9.1):命令行正在处理排队的消息(那一轮由它自己开始,服务端不等待、不中止)= 这条没发出去。按回合进行中的
       // 规则排进队列(写本地副本,放回【发送时那个会话】队列里本地待发的最前面:排空弹出的队首回到原位),同一次给会话记「排队回合
       // 在跑」;交付器随后把可交付的交给命令行,其余等这一轮结束后由排空发出。撤掉乐观气泡;存不进队列时明说没发出。
+      // 点卡片【处理】的这条(opts.xsProcess)也走这里,放在下面「点卡片的被拒」之前:它不是被拒,照样放回队列(隐藏、带 xsProcess,
+      // 仍是本地待发、不交给命令行),不弹提示;服务端在入口钩子之前回这个 409,凭据没兑换,放回内存给这一轮结束后的那次发送用。
       if (res.status === 409 && respJson.code === 'queued-turn-running') {
         queuedTurnBounced = true;
         const requeued = useStore.getState().requeueMessageFront(sessionQueueKey, {
           text: prompt, queuedAt: Date.now(), hidden: !!hiddenUserMessage, opts: persistableQueueOpts(), owner: _queueOwner,
         }, { afterBusy: true });
         if (!requeued) throw new Error('命令行正在处理排队的消息，这条消息没能放回待发队列（本地存储已满），没有发出；请稍后手动重发。');
+        if (opts.xsProcess && xsFields) xsHoldClaimForRetry(opts.xsProcess, xsFields);
         if (userMsgUuid) {
           setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
           dropStashedUserBubble(sessionQueueKey, userMsgUuid);
@@ -6325,6 +6318,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         }
         return;
       }
+      // r151b:点卡片发出的这条被拒(400 / 409 凭据无效、409 开关已关、500 入口出错、回合身份冲突)= 没发出:
+      // 按最新状态刷新卡片(可撤回或已退回),给一行提示,不画错误回合;走既有 finally 收尾。
+      if (opts.xsProcess && !startTimedOut && (!res.ok || !respJson.pid)) {
+        setProviderSwitchNotice({ text: xsClaimNotSent(opts.xsProcess, respJson) });
+        return;
+      }
+      // r151q 第 9 项:会话正被跨会话回合占着(服务端立即回 409 CHAT_SESSION_BUSY,不中止那个回合)= 这条没发出去。
+      // 不画错误气泡、撤掉乐观气泡;原文、附件、选项放回【发送时那个会话】(闭包里的 sessionQueueKey,不是此刻选中的会话)
+      // 队列的最前面,与其它排队消息一样落盘;BUSY_RETRY_GAP_MS 之内不再试(firstDrainableIndex 把关)。之后由既有排空再发:
+      // 服务端报该会话没有在跑的回合时轮询排空,或本窗格接回的那条流收尾时排空;再 409 就照此继续排队。点卡片发出的那条上面已返回。
       if (res.status === 409 && respJson.code === 'CHAT_SESSION_BUSY') {
         const retryOpts = { ...opts, busyRequeued: true }; // 标记:这条已被 409 退回过(之后出队重试再被退回,回到最前)
         delete retryOpts.onEnqueueFailure; delete retryOpts.onQueued; delete retryOpts.fromComposer;

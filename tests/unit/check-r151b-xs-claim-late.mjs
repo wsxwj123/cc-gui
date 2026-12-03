@@ -165,7 +165,12 @@ unwatch();
   assert.ok(enq > 0 && enqCall > enq, '会话正忙时入队的是 opts 的浅拷贝(与第 1 节 busySend 同一写法)');
   assert.ok(claim > enqCall && post > claim, '认领在入队之后(只在真正发出的路径上)、POST /api/chat 之前');
   assert.ok(body.includes('if (!xsClaimed.ok || !xsClaimed.fields) {'), '认领不成或凭据字段不全都不发送(S4)');
-  const code = body.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n'); // 去掉整行注释
+  const code0 = body.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n'); // 去掉整行注释
+  // r223:POST /api/chat 回 409 queued-turn-running(入口钩子之前回,凭据没兑换)、条目已放回队列时,凭据放回 xsession 模块的
+  // 内存(heldClaims,审计 F1 允许的唯一存放处)给这一轮结束后的那次发送用;只许这一行,去掉它后仍是原来的三处。
+  const holdLine = 'if (opts.xsProcess && xsFields) xsHoldClaimForRetry(opts.xsProcess, xsFields);';
+  assert.equal(code0.split(holdLine).length - 1, 1, '凭据放回内存只有 409 queued-turn-running 分支这一处');
+  const code = code0.replace(holdLine, '');
   const uses = code.match(/\bxsFields\b/g) || [];
   assert.equal(uses.length, 3, `xsFields 只在声明、赋值、请求体里出现(实际 ${uses.length} 处)`);
   assert.ok(body.includes('...(xsFields || {}),'), '请求体从局部变量取两个新字段');

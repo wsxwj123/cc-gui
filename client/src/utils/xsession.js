@@ -594,6 +594,19 @@ export async function claimXsForSend(xsProcess, sendSessionId) {
   }
 }
 
+/**
+ * r223(接口 3.7、3.9.1):点卡片发出的这条被 POST /api/chat 回 409 queued-turn-running(命令行正在跑排队那一轮)、已放回本地队列时调用。
+ * 服务端在入口钩子之前就回这个 409,凭据没被兑换,消息仍是 claimed(再认领会被拒 XS_NOT_PENDING);把这次认领到的凭据放回内存,
+ * 这一轮结束后排空再发这条时由 claimXsForSend 取用。凭据照旧只在内存里(审计 F1),撤回、忽略、状态不再是 claimed 时照旧作废。
+ * fields = claimXsForSend 给的 { xsMessageId, xsToken };与 xsProcess 对不上或字段不全时不放,返回 false。
+ */
+export function xsHoldClaimForRetry(xsProcess, fields) {
+  const p = xsProcess && typeof xsProcess === 'object' ? xsProcess : {};
+  if (!isXsId(p.sessionId) || !isXsId(p.messageId) || !fields || fields.xsMessageId !== p.messageId || !isXsId(fields.xsToken)) return false;
+  heldClaims.set(p.messageId, { sessionId: p.sessionId, token: fields.xsToken });
+  return true;
+}
+
 /** 【撤回】:claimed → pending,旧凭据作废。 */
 export async function releaseXsMessage({ sessionId, messageId }) {
   if (!isXsId(sessionId) || !isXsId(messageId) || !markBusy(messageId)) return { ok: false, error: '' };
