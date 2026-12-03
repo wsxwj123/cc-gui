@@ -59,7 +59,6 @@ check('[修前应红] 队首 accepted + 后面有可见条目 → 原因码 acce
 check('[修前应红] 其余在途/未决态各自有原因码,不能被笼统吞掉', () => {
   assert.equal(steerBlockReason([inflight({ steerState: 'needs-review', attemptWasAmbiguous: true })]), 'review');
   assert.equal(steerBlockReason([inflight({ steerState: 'claiming' })]), 'claiming');
-  assert.equal(steerBlockReason([inflight({ steerState: 'unknown' })]), 'unknown');
   assert.equal(steerBlockReason([{ queueId: 'h', text: '计划续跑', hidden: true }]), 'hidden');
   assert.equal(steerBlockReason([]), 'none');
 });

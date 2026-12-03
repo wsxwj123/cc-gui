@@ -356,7 +356,6 @@ function steerBlockTitle(canSteer, queueItems) {
     case 'accepted': return `队列最前面的消息${STEER_WAIT_NOTE}`;
     case 'review': return '队列最前面有一条并入结果无法确认的消息：先「取回为新消息」「保留不发」或删除它，后面的消息才能并入。';
     case 'claiming': return '队列最前面有一条消息正在安全取回，完成后才能并入下一条。';
-    case 'unknown': return '队列最前面有一条消息的并入结果正在确认中，确认完成后才能并入下一条。';
     case 'bg-sending': return '队列最前面的消息正在自动发出，发出之前不能并入下一条。'; // r196
     case 'hidden': return '队列最前面还有一条系统消息（如计划续跑）尚未处理，处理完成后才能并入。';
     default: return '队列最前面没有可并入的消息。消息留在队列中，回合结束后自动发出。';
@@ -1306,9 +1305,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               {queueItems.map((q, i) => (
                 // 隐藏续跑消息(如计划执行)不在队列里显示(#5)。返回 null 而不是过滤数组 ——
                 // 编辑/删除回调按下标操作 store,索引必须与 store 对齐。
-                // R7-3 起已并入(isSteered)的条目也不显示,但 R46 之后 accepted 要等模型读到
-                // 才落盘(实测几秒~几分钟),队首卡在它身上时「⚡ 并入」一直是灰的 ——
-                // r116 起如实画出来(状态行写清它在等什么),不再让按钮灰得没头没脑。
+                // 已并入、等模型读到的条目(r223 起是已交给命令行的 steering 条目;读到要等下一个工具调用,实测几秒~几分钟)
+                // 照常画出,状态行写清它在等什么:队首卡在它身上时「⚡ 并入」是灰的,r116 起如实画出来,不让按钮灰得没头没脑。
                 q.hidden ? null :
                 <li key={q.queueId || `${q.queuedAt}-${i}`} data-testid="queue-item" className="px-3 py-1.5 flex items-start gap-2 group hover:bg-accent/5">
                   <span className="text-[10px] text-ink-faint font-mono shrink-0 mt-0.5">#{i + 1}</span>

@@ -189,7 +189,6 @@ export function steerBlockReason(list) {
   if (isDelivered(head)) return DELIVERY_BARRIER_STATES.has(head.delivery.state) || head.delivery.state === 'steering' ? head.delivery.state : 'none';
   if (head?.steerState === 'accepted') return 'accepted';
   if (head?.steerState === 'claiming') return 'claiming';
-  if (head?.steerState === 'unknown') return 'unknown';
   if (head?.steerState === 'bg-sending') return 'bg-sending'; // r196:正在自动发出
   if (head?.steerState === 'needs-review' || head?.attemptWasAmbiguous) return 'review';
   if (head?.hidden) return 'hidden';
@@ -209,11 +208,6 @@ export function persistedSteerKeys(persisted) {
     }
   }
   return out;
-}
-
-export function steerLanded(item, _unusedSigs, steerKeys) {
-  if (!item?.steerId || !steerKeys?.has) return false;
-  return steerKeys.has(String(item.steerId).toLowerCase());
 }
 
 // ②claim 残留（claiming 中间态 / hidden sendable 槽）复位为可见 needs-review 原条目。

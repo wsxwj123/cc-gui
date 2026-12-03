@@ -297,7 +297,7 @@ const urls = () => calls.map((c) => c.url);
   seed('s-rc', [{ queueId: 'a', text: 'a', fromReconcile: { uuids: [U(120)], since: 7 } }, { queueId: 'b', text: 'b' }]);
   reset({ '/api/chat/queue/status': () => reply(200, { ok: true, sessionQuiet: true, busyBy: null, items: [{ uuid: U(120), verdict: 'absent' }] }),
     '/api/chat/queue': () => reply(200, { ok: true, accepted: true, pid: '2' }) });
-  eq(await st().deliverQueued('s-rc', { turnActive: true, cwd: '/w' }), { delivered: 0, stop: 'recheck-wait' }, 'H 再核:回合中遇 fromReconcile → 停下');
+  eq(await st().deliverQueued('s-rc', { turnActive: true }), { delivered: 0, stop: 'recheck-wait' }, 'H 再核:回合中遇 fromReconcile → 停下');
   eq(urls(), [], 'H 再核:回合中不查核对接口、不交付');
   ok(q('s-rc')[0].fromReconcile && !q('s-rc')[0].delivery && !q('s-rc')[1].delivery, 'H 再核:两条都原样留在本地待发');
   routes['/api/chat/queue/status'] = () => reply(200, { ok: true, sessionQuiet: false, busyBy: 'backend', items: [{ uuid: U(120), verdict: 'absent' }] });
