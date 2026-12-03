@@ -353,7 +353,6 @@ function steerBlockTitle(canSteer, queueItems) {
     case 'sending': return '队列最前面的消息正在交给命令行，完成后才能并入。';
     case 'withdrawing': return '队列最前面的消息正在取回，完成后才能并入。';
     case 'reconcile': return '队列最前面的消息正在核对是否已经发出，核对完成后才能并入。';
-    case 'accepted': return `队列最前面的消息${STEER_WAIT_NOTE}`;
     case 'review': return '队列最前面有一条并入结果无法确认的消息：先「取回为新消息」「保留不发」或删除它，后面的消息才能并入。';
     case 'claiming': return '队列最前面有一条消息正在安全取回，完成后才能并入下一条。';
     case 'bg-sending': return '队列最前面的消息正在自动发出，发出之前不能并入下一条。'; // r196
@@ -1330,7 +1329,6 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                     {isDelivered(q) && deliveryStatusText(q, reconcileBusyBy) && (
                       <span className="block text-[10px] text-amber-700 whitespace-normal">{deliveryStatusText(q, reconcileBusyBy)}</span>
                     )}
-                    {q.steerState === 'unknown' && <span className="text-[10px] text-amber-700">正在确认并入结果…</span>}
                     {q.steerState === 'claiming' && <span className="text-[10px] text-amber-700">正在安全取回…</span>}
                     {q.steerState === 'kept' && <span className="text-[10px] text-ink-faint">已保留，不会自动发送</span>}
                     {/* r196:后台排空正在发这一条(没有编辑 / 删除按钮、不参与 ⚡ 与 ↑ 召回,由 barrier 判据挡住);复核条目写明原因 */}

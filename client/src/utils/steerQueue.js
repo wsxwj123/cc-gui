@@ -187,7 +187,6 @@ export function steerBlockReason(list) {
   // r223:已交付队首的原因码就是它的交付状态(sending / withdrawing / reconcile / steering;steering 的说明沿用改动前
   // 「已并入、等待模型读到」那一句)。
   if (isDelivered(head)) return DELIVERY_BARRIER_STATES.has(head.delivery.state) || head.delivery.state === 'steering' ? head.delivery.state : 'none';
-  if (head?.steerState === 'accepted') return 'accepted';
   if (head?.steerState === 'claiming') return 'claiming';
   if (head?.steerState === 'bg-sending') return 'bg-sending'; // r196:正在自动发出
   if (head?.steerState === 'needs-review' || head?.attemptWasAmbiguous) return 'review';
@@ -271,9 +270,9 @@ export function stripSteerState(queueMap, now = Date.now()) {
     out[sessionKey] = list.flatMap((item) => {
       // r223(接口 3.10 ①、3.9.7):已交付条目一律转待核对(服务端账本可能已随重启清空),pid 清空,其余字段不动。
       if (item?.delivery) return [reloadDelivered(item)];
-      // r223(接口 3.10 ②):旧 accepted(已并入当前轮、等落盘)→ 编号合格的转已交付待核对,不合格的转人工复核
-      // (一个不合格编号会让整批核对返回 400)。任何条目都不删。
-      if (item?.steerState === 'accepted' && typeof item.steerId === 'string' && item.steerId) return [migrateAccepted(item)];
+      // r223(接口 3.10 ②):旧 accepted(已并入当前轮、等落盘)一律在这里转换:编号合格的转已交付待核对,缺失或不合格的转人工复核
+      // (一个不合格编号会让整批核对返回 400)。旧的对账已删,留成 accepted 会永远挡在队首、后面的消息都发不出去。任何条目都不删。
+      if (item?.steerState === 'accepted') return [migrateAccepted(item)];
       if (item?.steerState === 'bg-sending') {
         if (item.bgAcceptedPid && !item.bgStartTimedOut) return [];
         return [{ ...withoutBgSendFields(item), steerState: 'needs-review', attemptWasAmbiguous: true, holdReason: { code: 'interrupted', at: now } }];
@@ -299,7 +298,7 @@ function reloadDelivered(item) {
 function migrateAccepted(item) {
   const { steerState, steerId, acceptedAt, missCount, ...rest } = item;
   void steerState; void missCount;
-  const uuid = String(steerId).toLowerCase();
+  const uuid = typeof steerId === 'string' ? steerId.toLowerCase() : '';
   if (!isMsgUuid(uuid)) return toReview(rest);
   const at = Number.isFinite(acceptedAt) ? acceptedAt : (Number.isFinite(item.queuedAt) ? item.queuedAt : 0);
   return { ...rest, delivery: { uuid, prev: [], mode: 'now', pid: null, at, state: 'reconcile' } };
@@ -311,11 +310,7 @@ function stripOne(item) {
   if (!isSteerBarrier(item) && !item?.steerId) return item;
   // ①"保留不发"是用户决定，跨重启保持，不翻回 needs-review。
   if (item?.steerState === 'kept') return item;
-  // R46 ③:accepted 是「已送达、只等 UUID 落盘」的在途态，不是未决残留 —— 页面重载
-  // 不改变它。原来无条件翻 needs-review 等于每次重载都把在途并入判死（落盘要等下一个
-  // tool_result 边界，重载几乎必然落在窗口内 = 用户命中的入口 1）。原样保留
-  // steerId/acceptedAt，交给宽限/回合存活判据；真失败仍会被终局对账翻掉。
-  if (item?.steerState === 'accepted') return item;
+  // 旧 accepted 不会到这里:stripSteerState 先交给 migrateAccepted(接口 3.10 ②)。
   const { claimId, targetPaneId, claimDraft, ...rest } = item;
   void claimId; void targetPaneId; void claimDraft;
   return { ...rest, steerState: 'needs-review', attemptWasAmbiguous: true };
