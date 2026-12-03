@@ -194,6 +194,15 @@ export function steerBlockReason(list) {
   return 'none';
 }
 
+// r196 / r223(接口 3.9.4):空输入框按 ↑、队列里又没有可召回的条目时,↑ 是否什么都不做(不翻输入历史)。有条目正交给
+// 命令行(delivery.state 'sending')、撤回在途('withdrawing')或后台排空在途(steerState 'bg-sending')时为真:
+// 撤回确认后要把原文填回输入框,先翻出的历史会被覆盖或与它混在一起;正在发出 / 交付的那条原文多半也正是历史里最近的一条。
+export function blocksHistoryOnArrowUp(list) {
+  if (!Array.isArray(list)) return false;
+  return list.some((q) => q?.steerState === 'bg-sending'
+    || (isDelivered(q) && (q.delivery.state === 'sending' || q.delivery.state === 'withdrawing')));
+}
+
 // 三种已验证落盘形态：真 user.uuid，reader 合成 queued_command.source_uuid 后的 steerUuid，以及 r223 合批提问行的
 // mergedUuids(命令行把同时排着的几条合成一行,行 uuid 只是最后一条,其余编号在这里)。
 export function persistedSteerKeys(persisted) {
