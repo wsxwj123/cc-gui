@@ -120,6 +120,23 @@ await check('空闲、无任务 + 排队消息 → 不关流、不中断;没有�
   assert.deepEqual([calls2, slot2.closing], [['close'], true], '对照:照旧关流');
 });
 
+await check('r223 修:空闲、无任务 + 排队消息 → 什么都不做时停止标记还原成请求前的值(不带进排队那一轮),stoppedSegment 留着给页面解闩锁', () => {
+  lg.__resetHandoffLedger();
+  for (const before of [false, true]) {
+    const calls = [];
+    const slot = fakeSlot(calls, { idle: true, turnStopRequested: before, runtimeTurn: { stopRequested: before } });
+    queueOn(`a3-${before}`, calls);
+    assert.deepEqual(applyStop(slot, `a3-${before}`, { hard: false, allTasks: false }), { ok: true });
+    assert.deepEqual([slot.turnStopRequested, slot.runtimeTurn.stopRequested], [before, before], `请求前为 ${before}`);
+    assert.equal(slot.stoppedSegment, '1.0', '被停的是哪一段照记');
+    assert.deepEqual(calls, []);
+  }
+  const calls2 = [];
+  const slot2 = fakeSlot(calls2, { idle: true, turnStopRequested: false, runtimeTurn: { stopRequested: false } });
+  applyStop(slot2, 'a3-none', { hard: false, allTasks: false });
+  assert.deepEqual([slot2.turnStopRequested, slot2.runtimeTurn.stopRequested, calls2], [true, true, ['close']], '对照:没有排队消息照旧置标记、关流');
+});
+
 console.log('[②选择性停止的兜底:活动段号变了不中止]');
 // 被停那一轮有一个子代理 T1(停止前创建,不听停止);停止后约 5 毫秒命令行开始排队那一轮(复活:复活次数加一),那一轮又起了子代理 T2
 function stoppedThenQueuedTurn({ revive }) {

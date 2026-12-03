@@ -5342,6 +5342,7 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
   // 进程(子代理是 CLI 进程内循环,进程死即全停)。input.close 同步延后——它与 interrupt
   // 共用 stdin 通道,立即关会把刚发的 interrupt 请求截断。
   // express.json 全局挂载:无 body → {} → hard=false,老调用方向后兼容(选择性)。
+  const stopMarksBefore = { turn: slot.turnStopRequested, runtime: slot.runtimeTurn?.stopRequested }; // r223 修:空闲分支什么都不做时还原用
   if (slot.runtimeTurn) slot.runtimeTurn.stopRequested = true; // r151b:回合结束通知报 stopped 用(没挂接时没有 runtimeTurn)
   slot.turnStopRequested = true; // r151q:同一件事记在槽上(没挂接也有),续跑时据此不再按跨会话回合挡用户
   slot.stoppedSegment = activitySegment(slot); // r198:被停的是哪一段活动(/agents/active 下发,页面的停止闩锁据此解除)
@@ -5454,7 +5455,14 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
   if (slot.idle) {
     if (!hadTasks) {
       // r223:空闲、有排队消息(命令行马上就开始它们)→ 不关流、什么都不做;关了输入它会先跑完再退,同样没有空闲段可接。
-      if (queuedAtStop) return { ok: true };
+      if (queuedAtStop) {
+        // r223 修:这次停止什么都没停,上面置的两个停止标记还原成请求到达前的值,免得带进命令行随后开始的排队那一轮(续跑时据
+        // turnStopRequested 不写回跨会话标记、被停那一段的结果判据也看它;回合结束通知据 runtimeTurn.stopRequested 报 stopped)。
+        // stoppedSegment 不还原:排队那一轮开始后段号变了,页面据它解除这个进程号的停止闩锁、照常接流;还原成没有,页面会一直跳过它。
+        slot.turnStopRequested = stopMarksBefore.turn;
+        if (slot.runtimeTurn) slot.runtimeTurn.stopRequested = stopMarksBefore.runtime;
+        return { ok: true };
+      }
       // idle 无任务:直接关流即退(closing 已置,=hard 同分支=改动前行为)。
       try { slot.input?.close(); } catch {}
       return { ok: true };
