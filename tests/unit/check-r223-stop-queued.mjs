@@ -373,6 +373,36 @@ await check('常驻关:空闲等着的排队消息被撤回(编号有了终态)�
   assert.deepEqual(w.body.cancelled, [L2], JSON.stringify(w.body));
   await waitFor(() => !snap(pid) || !snap(pid).usable, '撤回之后的检查关输入', 4000);
 });
+// r223 修(审查建议 7):整链。按调研 R4 的事件顺序:选择性停止 → 被停那一轮的结果到达 → 进程转空闲、给流发 done →
+// 命令行开始排着的那条(command_lifecycle started)→ 复活转忙、记新的一段 → 停止兜底到点不中止 → 排队那一轮跑完照常收尾。
+await check('整链:选择性停止 → 被停那一轮结果到达转空闲 → 排队消息 started 后复活成新的一段;兜底到点不中止,排队那一轮跑完照常关', async () => {
+  lg.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
+  const { pid, sid, record } = await startTurn('c7', { keepAlive: false });
+  let aborted = false;
+  record.options.abortController.signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+  const L7 = randomUUID();
+  const q = await api('/chat/queue', { sessionId: sid, uuid: L7, content: '排队的 [W:q7]' });
+  assert.equal(q.status, 200, JSON.stringify(q.body));
+  afterResultPlan = (async function* () { await gate('s7').p; yield { type: 'command_lifecycle', command_uuid: L7, state: 'started' }; })();
+  const stopAt = Date.now();
+  const st = await api(`/chat/${pid}/stop`, {});
+  assert.equal(st.status, 200, JSON.stringify(st.body));
+  const stopped = snap(pid);
+  assert.equal(stopped.stoppedSegment, stopped.segment, '停的是当前这一段');
+  gate('c7').open(); // 被停那一轮的(中断)结果到达
+  await waitFor(() => snap(pid)?.idle, '被停那一轮收尾:转空闲(给流发 done)');
+  assert.equal(snap(pid).usable, true, '有排队消息:没置关闭、输入没关');
+  gate('s7').open(); // 约 5 毫秒后命令行开始排着的那条
+  await waitFor(() => snap(pid)?.busy, '排队那一轮开始:复活转忙');
+  const revived = snap(pid);
+  assert.notEqual(revived.segment, revived.stoppedSegment, '新的一段:页面据此解除停止闩锁、接流');
+  await waitFor(() => Date.now() - stopAt > 2300, '跨过 2 秒的停止兜底', 4000);
+  assert.deepEqual([aborted, snap(pid)?.busy], [false, true], '兜底到点没中止排队那一轮');
+  assert.equal(lg.handoffVerdictOf(L7), 'started');
+  gate('q7').open();
+  await waitFor(() => !snap(pid) || !snap(pid).usable, '排队那一轮收尾:编号都有终态,照常关输入');
+  assert.equal(aborted, false);
+});
 await check('r223 修:常驻关、因排队消息保持空闲超过 60 秒仍没有终态 → 照改动前关输入,记一行日志(进程号与编号个数)', async () => {
   lg.__resetHandoffLedger();
   assert.equal(chat.QUEUED_IDLE_HOLD_MAX_MS, 60000);
