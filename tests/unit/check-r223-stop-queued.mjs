@@ -356,6 +356,28 @@ await check('常驻关:空闲等着的排队消息被撤回(编号有了终态)�
   assert.deepEqual(w.body.cancelled, [L2], JSON.stringify(w.body));
   await waitFor(() => !snap(pid) || !snap(pid).usable, '撤回之后的检查关输入', 4000);
 });
+await check('r223 修:常驻关、因排队消息保持空闲超过 60 秒仍没有终态 → 照改动前关输入,记一行日志(进程号与编号个数)', async () => {
+  lg.__resetHandoffLedger();
+  assert.equal(chat.QUEUED_IDLE_HOLD_MAX_MS, 60000);
+  const { pid, sid } = await startTurn('a5', { keepAlive: false });
+  const L5 = randomUUID();
+  const q = await api('/chat/queue', { sessionId: sid, uuid: L5, content: '排队的 [W:q5]' });
+  assert.equal(q.status, 200, JSON.stringify(q.body));
+  gate('a5').open();
+  await waitFor(() => snap(pid)?.idle, '首轮收尾后转空闲');
+  await sleep(1200);
+  assert.equal(snap(pid).usable, true, '不到 60 秒:不关');
+  const realNow = Date.now; const realWarn = console.warn; const lines = [];
+  Date.now = () => realNow() + 61000; // 时钟往后拨 61 秒(账本记录 24 小时才过期,不受影响)
+  console.warn = (...args) => { lines.push(args.join(' ')); };
+  try {
+    await waitFor(() => !snap(pid) || !snap(pid).usable, '超过上限后的检查关输入', 4000);
+  } finally { Date.now = realNow; console.warn = realWarn; }
+  const hit = lines.filter((l) => l.includes('queued message(s) still pending'));
+  assert.deepEqual(hit, [`[chat] proc ${pid}: 1 queued message(s) still pending after 60s idle, closing input`]);
+  assert.equal(hit[0].includes('排队的'), false, '日志不含消息内容');
+  gate('q5').open(); // 关了输入,桩先把排着的那条跑完再结束(不等它,收尾由文件末尾 closeAllPersistentProcesses 兜)
+});
 await check('等待段:同会话旧进程到点仍在忙、要强制中止 → 先撤回它无终态的编号(这里是 /api/chat/steer 交的),再中止', async () => {
   lg.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
   const { pid, sid, record } = await startTurn('w1');

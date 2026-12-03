@@ -666,6 +666,10 @@ export function reuseModeWithoutDeferral(reuseMode, { slotCompatKey, reuseKey, s
 // 命令行通常紧接着自己起一轮通知回合,宽限覆盖"任务结束 → 通知回合第一条内容到达"这一段。
 export const BG_TASK_CLOSE_GRACE_MS = 30 * 1000;
 
+// r223 修:会话常驻关的进程因交付账本里还有无终态的排队编号而保持空闲(finalize 的 holdForQueued)的上限。正常时命令行在上一轮
+// 之后约 5 毫秒就开始它们(调研 R4),等这么久还没有生命周期事件 → 照改动前关输入(命令行先跑完排着的再退出),见 closeIdleWithoutBgTasks。
+export const QUEUED_IDLE_HOLD_MAX_MS = 60 * 1000;
+
 // r214:槽是否在上面那段收尾宽限里。宽限定时器挂在 idleTimer 上,同一个句柄另记进 bgGraceTimer;复用、复活、收尾转空闲、进程结束
 // 都会清掉或换掉 idleTimer,宽限随之结束,不会残留。export 仅为可单测。
 export function inBgTaskCloseGrace(slot) {
@@ -3489,7 +3493,13 @@ async function handleChatPost(req, res) {
     if (hasFreshLiveTask(slot.liveTasks, Date.now())) return false;
     // r223(接口 3.7 ③):还有交给命令行、没有终态的排队消息(finalize 的 holdForQueued)→ 不关:关了输入命令行会先把它们跑完再退,
     // 那一轮的输出没有接流的空闲段可接。调用方照旧再挂一次检查,编号都有终态(开始了 / 撤回了)后照常关。
-    if (pendingHandoffs({ procId }).length) return false;
+    // r223 修:为它们保持空闲(从 finalize 转空闲时记的 finishedAt 算)超过 QUEUED_IDLE_HOLD_MAX_MS 仍没有终态 → 照改动前关输入,
+    // 记一行日志(进程号与编号个数,不含消息内容)。
+    const queuedCount = pendingHandoffs({ procId }).length;
+    if (queuedCount) {
+      if (Date.now() - (slot.finishedAt || 0) < QUEUED_IDLE_HOLD_MAX_MS) return false;
+      console.warn(`[chat] proc ${procId}: ${queuedCount} queued message(s) still pending after ${QUEUED_IDLE_HOLD_MAX_MS / 1000}s idle, closing input`);
+    }
     if (slot.idleTimer) { clearTimeout(slot.idleTimer); slot.idleTimer = null; }
     slot.closing = true;
     try { input.close(); } catch {}
