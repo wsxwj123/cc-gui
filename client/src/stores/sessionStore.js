@@ -676,6 +676,8 @@ persistQueueSnapshot(recoveredQueueMap);
 // ── r223:命令行自带消息队列的状态机(接口 3.9;请求与纯决策在 utils/nativeQueue.js)─────────────────────────────
 // 「本页面撤回在途」的交付编号:这些编号的 cancelled 推送由撤回接口的应答处理,推送忽略(接口 3.9.5)。
 const pageWithdrawing = new Set();
+// 被动取消转回本地待发的条目记下的旧交付编号上限(formerDeliveryUuids,只给回退并入气泡时认条目用;保留最近的几个)。
+const FORMER_DELIVERY_MAX = 8;
 // 待核对 / 再核的连续保持次数与下次可查时刻(接口 3.9.7;按 queueId,只在本次页面运行内计)。
 const reconcileHolds = new Map();
 
@@ -2709,8 +2711,11 @@ export const useStore = create((set, get) => ({
     set((s) => {
       const list = s.messageQueue[sessionKey] || [];
       // r223:并入气泡改由已交付的 steering 条目画,并入编号是它的交付编号(当前编号或还没确认撤回的旧编号)。
+      // 停回合撤回排队(回退带 cancelQueued)发出的 cancelled 推送可能先到、已把这条转回本地待发:按它交过的编号(formerDeliveryUuids)
+      // 同样认出、同样丢掉,免得回退重发或回填之后它又被排空 / 交付器发一遍。只认本地待发的(再次交付过的不在这里移除)。
       const index = list.findIndex((item) => (typeof item?.steerId === 'string' && item.steerId.toLowerCase() === want)
-        || (isDelivered(item) && (item.delivery.uuid === want || (Array.isArray(item.delivery.prev) && item.delivery.prev.includes(want)))));
+        || (isDelivered(item) && (item.delivery.uuid === want || (Array.isArray(item.delivery.prev) && item.delivery.prev.includes(want))))
+        || (!isDelivered(item) && Array.isArray(item?.formerDeliveryUuids) && item.formerDeliveryUuids.includes(want)));
       if (index < 0 || list[index].claimDraft || list[index].steerState === 'bg-sending') return s;
       const nextQueue = { ...s.messageQueue, [sessionKey]: [...list.slice(0, index), ...list.slice(index + 1)] };
       if (!persistQueueSnapshot(nextQueue, true)) return s;
@@ -2867,8 +2872,11 @@ export const useStore = create((set, get) => ({
           next = { ...item, delivery: { ...item.delivery, state: 'reconcile' } }; // 后端正在退出,孤儿命令行可能还在跑
           out.action = 'reconcile';
         } else {
-          next = { ...item };
-          delete next.delivery; // 被动取消(如回退清掉排队)→ 本地待发,交付器换新编号再交
+          // 被动取消(如回退清掉排队)→ 本地待发,交付器换新编号再交。记下交过的编号(最多 FORMER_DELIVERY_MAX 个):回退并入气泡时
+          // 这条推送可能先于回退收尾到达,dropRolledBackSteer 靠它按并入编号认出这条。
+          const former = Array.isArray(item.formerDeliveryUuids) ? item.formerDeliveryUuids : [];
+          next = { ...item, formerDeliveryUuids: [...new Set([...former, ...deliveryUuids(item)])].slice(-FORMER_DELIVERY_MAX) };
+          delete next.delivery;
           out.action = 'local';
         }
       } else {
