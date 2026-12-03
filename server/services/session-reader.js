@@ -1,4 +1,4 @@
-import { readdir, stat, readFile, realpath } from 'fs/promises';
+import { readdir, stat, readFile, realpath, open as openFile } from 'fs/promises';
 import { accumulateUsage } from '../utils/usage-normalize.js';
 import { attachUsageIssues } from './usage-issue-log.js';
 import { existsSync } from 'fs';
@@ -12,7 +12,7 @@ import {
 } from '../utils/plan.js';
 
 export { isApprovedPlanToolCall };
-import { parseJsonl, readJsonlEdges, scanJsonlRange } from '../utils/jsonl-parser.js';
+import { parseJsonl, readJsonlEdges, scanJsonlRange, leadingRecordType } from '../utils/jsonl-parser.js';
 // r207:子代理用量搬到 subagent-usage.js(逐转写缓存);readSubagentUsageForToolUse 原名从这里转出,已有调用方不改 import。
 import { readSessionSubagentUsage, attachSubagentUsage, readAgentToolUseId, realModelName } from './subagent-usage.js';
 export { readSubagentUsageForToolUse } from './subagent-usage.js';
@@ -21,7 +21,8 @@ import { buildHistoryStats } from '../utils/history-stats.js';
 import { parseWorkflowLaunchText, parseWorkflowTranscriptDir } from '../utils/workflow-progress.js';
 import { scanProfile, PROFILE_VERSION } from './session-profile.js';
 import { getEntry, getRawEntry, putEntry, ensureProjectLoaded, noteScan } from './session-index.js';
-import { branchFilter, sdkDirOf, isRewindPointLive, sdkReadFailureOf, sdkBranchForeignTo } from '../utils/session-branch.js';
+import { branchFilter, sdkDirOf, isRewindPointLive, sdkReadFailureOf, sdkBranchForeignTo, isPromptLine } from '../utils/session-branch.js';
+import { isRefId } from '../utils/message-anchor.js';
 // rewind-points.js 也从本文件取 isSessionIdShape(循环引用);双方都只在调用时用对方的函数声明,模块加载时不调用。
 import { readRewindPoint, isRewindPointWellFormed, rewindPointPath } from './rewind-points.js';
 import {
@@ -234,6 +235,32 @@ export function attachmentMessageFields(sidecar, identities, text) {
     attachments,
     ...(typeof meta.displayText === 'string' ? { displayText: meta.displayText } : {}),
   };
+}
+
+// r223(接口 3.8):命令行把排着的几条合成一个提问时,提问行的 uuid 是最后一条的交付编号,其余几条的编号按顺序记在
+// mergedSendUuids。提问行的这个字段是非空数组、每个元素合 REF_ID 时返回它的副本(顺序不变),否则 null(按普通提问行处理)。
+export function mergedSendUuidsOf(record) {
+  const ids = record?.mergedSendUuids;
+  if (!Array.isArray(ids) || !ids.length || !ids.every(isRefId) || !isPromptLine(record)) return null;
+  return ids.slice();
+}
+
+// r223(接口 3.8):合批提问行的附件。按 identities(uuid 在前、mergedSendUuids 依次在后)逐个查身份索引,找到的附件按这个
+// 顺序接成一个列表。一个都没找到 → 与 attachmentMessageFields 相同(退回正文哈希)。找到时不注入 displayText:每份
+// displayText 只对应合批里的一条,气泡要显示记录里的全文(接口 3.9.8)。
+export function mergedAttachmentFields(sidecar, identities, text) {
+  const byId = sidecar?.byMessageId;
+  const attachments = [];
+  let matched = false;
+  for (const identity of new Set(Array.isArray(identities) ? identities : [])) {
+    if (typeof identity !== 'string' || !identity || !byId || !Object.hasOwn(byId, identity)) continue;
+    const meta = byId[identity];
+    if (!meta || typeof meta !== 'object') continue;
+    matched = true;
+    if (Array.isArray(meta.attachments)) attachments.push(...meta.attachments);
+  }
+  if (!matched) return attachmentMessageFields(sidecar, identities, text);
+  return attachments.length ? { attachments } : {};
 }
 
 const HOME = homedir();
@@ -1968,6 +1995,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
           // This is a real user prompt — flush previous turn and start new user message
           flushTurn();
           sawRealUser = true;
+          // r223(接口 3.8):合批提问行多给 mergedUuids,附件按 uuid 与合并前各编号合并;其余提问行与改动前逐字节相同。
+          const mergedUuids = mergedSendUuidsOf(record);
           messages.push({
             type: 'user',
             uuid: record.uuid,
@@ -1976,7 +2005,9 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
             sessionId: record.sessionId,
             permissionMode: record.permissionMode,
             ...(isGenuiAction(shownText) ? { genuiAction: true } : {}),
-            ...attachmentMessageFields(attachmentsSidecar, [record.uuid], text),
+            ...(mergedUuids
+              ? { ...mergedAttachmentFields(attachmentsSidecar, [record.uuid, ...mergedUuids], text), mergedUuids }
+              : attachmentMessageFields(attachmentsSidecar, [record.uuid], text)),
           });
         }
         // tool_result-only messages are silently merged via toolResultMap
@@ -2384,5 +2415,188 @@ export async function getActiveSessions() {
     return sessions;
   } catch {
     return [];
+  }
+}
+
+// ── r223:排队消息的核对证据(接口 3.0「已处理证据」与取消证据、3.4 的读法)────────────────────────────────────
+// 已处理:提问行的 uuid、提问行 mergedSendUuids 里的编号、并入附件(queued_command)的 source_uuid、reason 为
+// absorbed_mid_turn 的 queue-operation remove 的 commandUuid。取消:reason 为 cleared_on_cancel 的 remove 的 commandUuid。
+// enqueue、dequeue、其他 reason 的 remove 都不算。读法:从文件末尾倒读,只解析行首 type 为 user、attachment、
+// queue-operation 的行(行首看不出 type 时照常解析),遇到第一条 timestamp 早于 since − 5000 毫秒的行即停(它本身不算;
+// 没有 timestamp 的行照读)。只读,不写任何文件。
+// 同一文件在一次后端运行内记住扫过的一段 [startPos, end):每条有证据的行留一项,项里的 m = 从 end 往前到这一行(含)
+// 读到的最早 timestamp。再查时只读 end 之后新写的部分;cutoff 变早、记住的一段里没有停止行时再往前接着读。所以结果与每次
+// 从末尾重新倒读相同。文件换了(dev / ino)、变小、end 之前的字节变了、新写入太多 → 丢掉记住的,重读。
+const EVIDENCE_TYPES = new Set(['user', 'attachment', 'queue-operation']);
+const EVIDENCE_TYPE_HINTS = ['"user"', '"attachment"', '"queue-operation"'].map((s) => Buffer.from(s));
+const EVIDENCE_SLACK_MS = 5000;
+const EVIDENCE_BLOCK_BYTES = 256 * 1024;
+const EVIDENCE_MAX_BLOCK_BYTES = 16 * 1024 * 1024;
+const EVIDENCE_SIG_BYTES = 64;
+const EVIDENCE_MAX_TAIL_BYTES = 16 * 1024 * 1024;
+const EVIDENCE_MAX_ENTRIES = 50000;
+const EVIDENCE_CACHE_FILES = 16;
+const evidenceCache = new Map();   // filePath → { dev, ino, end, startPos, sig, entries, regionMin }
+
+// 一行 → { ts, processed, cancelled }(ts 取不到时为 NaN);不是这三类或解析不了 → null。
+function evidenceOfLine(buf) {
+  const type = leadingRecordType(buf);
+  if (type !== null && !EVIDENCE_TYPES.has(type)) return null;
+  // 行首看不出 type 的(助手回复、附件:type 写在对象值之后),行里连这三个词都没有就不解析
+  if (type === null && !EVIDENCE_TYPE_HINTS.some((h) => buf.indexOf(h) !== -1)) return null;
+  let r;
+  try { r = JSON.parse(buf.toString('utf-8')); } catch { return null; }
+  if (!r || typeof r !== 'object' || !EVIDENCE_TYPES.has(r.type)) return null;
+  const processed = [];
+  const cancelled = [];
+  if (r.type === 'user') {
+    if (isPromptLine(r)) {
+      if (typeof r.uuid === 'string' && r.uuid) processed.push(r.uuid);
+      if (Array.isArray(r.mergedSendUuids)) for (const id of r.mergedSendUuids) if (typeof id === 'string' && id) processed.push(id);
+    }
+  } else if (r.type === 'attachment') {
+    const source = r.attachment?.type === 'queued_command' ? r.attachment.source_uuid : null;
+    if (typeof source === 'string' && source) processed.push(source);
+  } else if (r.operation === 'remove' && typeof r.commandUuid === 'string' && r.commandUuid) {
+    if (r.reason === 'absorbed_mid_turn') processed.push(r.commandUuid);
+    else if (r.reason === 'cleared_on_cancel') cancelled.push(r.commandUuid);
+  }
+  return { ts: typeof r.timestamp === 'string' ? Date.parse(r.timestamp) : NaN, processed, cancelled };
+}
+
+// 把 [from, to) 从后往前逐行交给 onLine(line, lineStart, terminated)(line 不含换行符);from 须在行首。to 之前没有换行的
+// 末段(写到一半的行)也交出,terminated 为 false。onLine 返回 true 即停,返回停下那一行的行首;读完返回 from。
+async function eachLineBackward(fh, from, to, onLine) {
+  let rest = Buffer.alloc(0);   // [pos, pos + rest.length):还没交出的字节,右端是 to 或某一行的行首
+  let pos = to;
+  let block = EVIDENCE_BLOCK_BYTES;
+  for (;;) {
+    if (pos > from) {
+      const start = Math.max(from, pos - block);
+      const chunk = Buffer.allocUnsafe(pos - start);
+      const { bytesRead } = await fh.read(chunk, 0, chunk.length, start);
+      if (bytesRead !== chunk.length) throw new Error('scanQueueEvidence: session file shrank while reading');
+      rest = rest.length ? Buffer.concat([chunk, rest]) : chunk;
+      pos = start;
+    }
+    let end = rest.length;
+    while (end > 0) {
+      const terminated = rest[end - 1] === 0x0A;
+      const nl = terminated ? (end >= 2 ? rest.lastIndexOf(0x0A, end - 2) : -1) : rest.lastIndexOf(0x0A, end - 1);
+      if (nl < 0 && pos > from) break;   // 这一行的行首还在更前面:再读一块
+      const lineStart = nl + 1;
+      if (onLine(rest.subarray(lineStart, terminated ? end - 1 : end), pos + lineStart, terminated)) return pos + lineStart;
+      end = lineStart;
+    }
+    if (end === 0 && pos <= from) return from;
+    // 这一块里一行都没交出 = 行很长:下一块读大一些,免得长行反复拼接
+    if (end === rest.length) block = Math.min(block * 2, EVIDENCE_MAX_BLOCK_BYTES);
+    rest = rest.subarray(0, end);
+  }
+}
+
+async function evidenceStateFits(fh, state, fst) {
+  if (state.dev !== fst.dev || state.ino !== fst.ino || fst.size < state.end || fst.size - state.end > EVIDENCE_MAX_TAIL_BYTES) return false;
+  if (!state.sig.length) return true;
+  const buf = Buffer.allocUnsafe(state.sig.length);
+  const { bytesRead } = await fh.read(buf, 0, buf.length, state.end - state.sig.length);
+  return bytesRead === buf.length && buf.equals(state.sig);
+}
+
+/**
+ * r223(接口 3.4、3.11):在会话文件里找这组交付编号的已处理证据与取消证据。since 为毫秒(不是有限数时不截止)。
+ * 返回 Promise<{ exists, processed:Set, cancelled:Set }>,两个集合只含 uuids 里的编号;一个编号可能两边都有,先后由调用方定。
+ * 文件不存在 → exists:false;不是普通文件、读的时候出错 → 抛错(路由回 500)。
+ */
+export async function scanQueueEvidence(filePath, uuids, { since } = {}) {
+  const want = new Set((Array.isArray(uuids) ? uuids : []).filter((u) => typeof u === 'string' && u));
+  const cutoff = Number.isFinite(since) ? since - EVIDENCE_SLACK_MS : -Infinity;
+  const result = { exists: false, processed: new Set(), cancelled: new Set() };
+  const missing = (e) => e?.code === 'ENOENT' || e?.code === 'ENOTDIR';
+  let st;
+  try { st = await stat(filePath); } catch (e) { if (missing(e)) return result; throw e; }
+  // 先按路径看类型再打开:命名管道之类打开就会卡住
+  if (!st.isFile()) throw new Error('scanQueueEvidence: session file is not a regular file');
+  let fh;
+  try { fh = await openFile(filePath, 'r'); } catch (e) { if (missing(e)) return result; throw e; }
+  try {
+    const fst = await fh.stat();
+    if (!fst.isFile()) throw new Error('scanQueueEvidence: session file is not a regular file');
+    result.exists = true;
+    let state = evidenceCache.get(filePath);
+    if (state && !(await evidenceStateFits(fh, state, fst))) state = null;
+    if (!state) state = { end: 0, startPos: 0, sig: Buffer.alloc(0), entries: [], regionMin: Infinity };
+    const take = (ev) => {
+      for (const id of ev.processed) if (want.has(id)) result.processed.add(id);
+      for (const id of ev.cancelled) if (want.has(id)) result.cancelled.add(id);
+    };
+
+    // ① end 之后新写的部分,从后往前读。写到一半的末行只用这一次、不记住;碰到停止行就只用新读的这一段
+    const tail = [];          // 有证据的行,新的在前:{ m, processed, cancelled }
+    let tailMin = Infinity;
+    let newEnd = state.end;
+    let frag = null;
+    let stopAt = -1;
+    let fragStops = false;
+    await eachLineBackward(fh, state.end, fst.size, (line, lineStart, terminated) => {
+      if (!terminated) {
+        frag = evidenceOfLine(line);
+        fragStops = !!frag && frag.ts < cutoff;
+        return fragStops;
+      }
+      if (newEnd === state.end) newEnd = lineStart + line.length + 1;
+      const ev = evidenceOfLine(line);
+      if (!ev) return false;
+      if (ev.ts < tailMin) tailMin = ev.ts;
+      if (ev.processed.length || ev.cancelled.length) tail.push({ m: tailMin, processed: ev.processed, cancelled: ev.cancelled });
+      if (ev.ts < cutoff) { stopAt = lineStart; return true; }
+      return false;
+    });
+    if (fragStops) return result;   // 最后一行就早于截止时刻:一条都不算
+
+    let entries;
+    let regionMin;
+    let startPos;
+    if (stopAt >= 0) {
+      // 停在新读的这一段里:它与记住的一段之间有没读的空档,只记新的一段
+      entries = tail; regionMin = tailMin; startPos = stopAt;
+    } else {
+      entries = tail.concat(state.entries.map((e) => (e.m > tailMin ? { ...e, m: tailMin } : e)));
+      regionMin = Math.min(tailMin, state.regionMin);
+      startPos = state.startPos;
+    }
+    // ② 记住的一段里没碰到停止行、前面还有没读的 → 接着往前读
+    if (stopAt < 0 && !(regionMin < cutoff) && startPos > 0) {
+      let runMin = regionMin;
+      const older = [];
+      startPos = await eachLineBackward(fh, 0, startPos, (line) => {
+        const ev = evidenceOfLine(line);
+        if (!ev) return false;
+        if (ev.ts < runMin) runMin = ev.ts;
+        if (ev.processed.length || ev.cancelled.length) older.push({ m: runMin, processed: ev.processed, cancelled: ev.cancelled });
+        return ev.ts < cutoff;
+      });
+      entries = entries.concat(older);
+      regionMin = runMin;
+    }
+
+    // ③ 计数:m 从新到旧不增,第一项早于截止时刻之后的都不算
+    if (frag) take(frag);
+    for (const e of entries) {
+      if (e.m < cutoff) break;
+      take(e);
+    }
+
+    evidenceCache.delete(filePath);
+    if (entries.length <= EVIDENCE_MAX_ENTRIES) {
+      const sigLen = Math.min(EVIDENCE_SIG_BYTES, newEnd);
+      const sig = Buffer.alloc(sigLen);
+      if (sigLen) await fh.read(sig, 0, sigLen, newEnd - sigLen);
+      evidenceCache.set(filePath, { dev: fst.dev, ino: fst.ino, end: newEnd, startPos, sig, entries, regionMin });
+      if (evidenceCache.size > EVIDENCE_CACHE_FILES) evidenceCache.delete(evidenceCache.keys().next().value);
+    }
+    return result;
+  } finally {
+    await fh.close();
   }
 }

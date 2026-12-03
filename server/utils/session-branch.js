@@ -24,7 +24,8 @@ const isQueuedAttachment = (r) => isNumbered(r) && r.type === 'attachment' && r.
 // 并入编号:attachment.source_uuid,没有(或为空)时取附件自己的 uuid(与开发包把它转成消息时取的编号一致)。
 const foldIdOf = (r) => (typeof r.attachment?.source_uuid === 'string' && r.attachment.source_uuid) ? r.attachment.source_uuid : r.uuid;
 
-function isPromptLine(r) {
+/** 提问行(r217 接口 3.0.1)。r223 起读历史的 mergedUuids 与核对证据(session-reader.js)也用这一份。 */
+export function isPromptLine(r) {
   if (!isObj(r) || r.type !== 'user' || r.isMeta === true || r.isCompactSummary === true) return false;
   const content = r.message?.content;
   let text;
