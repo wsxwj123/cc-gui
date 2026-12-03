@@ -287,6 +287,21 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
       if (hits.length > 1 || promptLines > 1) return fail(ERR_AMBIGUOUS);
       kind = 'turn'; target = recordOf(idx, anchor); dStart = hits[0];
     } else {
+      // r223(接口 3.8):命令行把排着的几条合成一个提问时,提问行只用最后一条的编号,其余几条的交付编号记在它的
+      // mergedSendUuids。锚点是这样的编号、且那条提问行在 L 中 → 按那条提问行 turn 定位(回退以合批行为单位);
+      // 这样的提问行多于一条(按记录行数,与上面数提问行同一口径)→ 歧义。
+      const merged = [];
+      for (const r of idx.list) {
+        if (!isNumbered(r) || !isPromptLine(r) || !Array.isArray(r.mergedSendUuids) || !r.mergedSendUuids.includes(anchor)) continue;
+        const i = L.findIndex((m) => m.uuid === r.uuid);
+        if (i >= 0) merged.push(i);
+      }
+      if (merged.length > 1) return fail(ERR_AMBIGUOUS);
+      if (merged.length === 1) {
+        kind = 'turn'; dStart = merged[0]; target = recordOf(idx, L[dStart].uuid); targetUuid = target.uuid;
+      }
+    }
+    if (!kind) {
       const att = idx.queuedPosOf.has(anchor) ? idx.list[idx.queuedPosOf.get(anchor)] : null;
       const iFold = att ? L.findIndex((m) => m.isQueuedCommand === true && (m.uuid === att.uuid || m.uuid === foldIdOf(att))) : -1;
       if (iFold >= 0) {
