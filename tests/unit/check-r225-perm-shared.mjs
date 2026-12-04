@@ -206,5 +206,22 @@ check(`第 20b 条 PowerShell 认不准:${psUnclearYes.length} 条询问(强制�
   assert.ok(!/\(\?<[=!]/.test(m.PS_UNCLEAR.source), '不用后行断言(前端老 WebKit 解析不了)');
 });
 
+// r225 9.10 第 20d 条:同一条命令里有 $( 命令替换又有 heredoc → 认不准(heredoc 正文里的 ) 会让命令替换的切分提前收尾)。
+const hdYes = ['echo "$(cat <<\'EOF\'\na ) b\nEOF\n)" && ls', "git commit -m \"$(cat <<'EOF'\nfix: x\nEOF\n)\"", "x=$(date); cat <<'EOF' > f\nbody\nEOF",
+  'cat <<EOF $(echo x)\nbody\nEOF', "cat <(cat <<'EOF'\n)\nEOF\n)", 'echo $(cat <<-EOF\n\tx\n\tEOF\n)', "cat <<'EOF' > f\nbody\nEOF\necho \"n=$(wc -l < f)\"",
+  'echo $((1 << 2))'];
+const hdNo = ["cat > a.sh <<'EOF'\necho $(date)\nEOF", "cat > README.md <<'EOF'\n```js\nx()\n```\nEOF", 'echo $(date) > f', 'cat <<< "$(date)"', 'echo \'$(\' && cat <<\'EOF\'\nx\nEOF',
+  "cat > a.sh <<'EOF'\nx=$(pwd)\nEOF\nchmod +x a.sh"];
+check(`第 20d 条 $( 与 heredoc:${hdYes.length} 条认不准、${hdNo.length} 条不受影响`, () => {
+  for (const c of hdYes) {
+    assert.equal(m.bashCommandUnclear(c), true, `应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('Bash', B(c)), true, `执行前检查应拦:${JSON.stringify(c)}`);
+  }
+  for (const c of hdNo) {
+    assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('Bash', B(c)), false, `执行前检查不应拦:${JSON.stringify(c)}`);
+  }
+});
+
 if (failed) { console.log(`check-r225-perm-shared: ${failed} 项失败`); process.exit(1); }
 console.log('check-r225-perm-shared: 全部通过');

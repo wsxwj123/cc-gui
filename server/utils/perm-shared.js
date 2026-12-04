@@ -180,11 +180,13 @@ function readHeredocDelimiter(cmd, i) {
   return { delim: word.replace(/\\/g, ''), quoted: word.includes('\\'), dash, next: j };
 }
 // 从 start 起找与已打开的 ( 配对的 ),跳过引号、转义与反引号;找不到返回 -1。只数括号,不递归。
+// 区间里出现 heredoc(<<,不含 <<< here-string)返回 -1:正文里的 ) 会让这里提前收尾、与 bash 的解析错位(9.10 第 20d 条)。
 function closeParen(cmd, start) {
   let depth = 1;
   for (let i = start; i < cmd.length; i += 1) {
     const c = cmd[i];
     if (c === '\\') { i += 1; continue; }
+    if (c === '<' && cmd[i + 1] === '<') { if (cmd[i + 2] !== '<') return -1; i += 2; continue; }
     if (c === "'") { const j = cmd.indexOf("'", i + 1); if (j < 0) return -1; i = j; continue; }
     if (c === '"' || c === '`') {
       let j = i + 1;
@@ -300,9 +302,12 @@ function simpleCommandUnclear(words, depth) {
   return hasC ? (j >= rest.length || inlineUnclear([rest[j]], depth)) : j >= rest.length;
 }
 // 整条命令:按分隔符切成简单命令逐段查;引号、转义、替换并进当前词,heredoc 正文跳过。返回 true = 认不准(要确认)。
+// 同一条命令里既有 $( 命令替换(含双引号里的)又有 heredoc → 认不准(9.10 第 20d 条:两者交错时这里的切分可能与 bash 不一致);
+// 单引号串与带引号结束词的 heredoc 正文里的 $( 不执行,不算。
 function commandUnclear(cmd, depth) {
   const n = cmd.length;
   let words = []; let cur = ''; let inWord = false; let target = false; let pending = [];
+  let sawSubst = false; let sawHeredoc = false;
   const endWord = () => {
     if (!inWord) return false;
     const w = cur; cur = ''; inWord = false;
@@ -320,13 +325,17 @@ function commandUnclear(cmd, depth) {
     const c = cmd[i];
     let end = null; // 引号、转义、替换:整段并进当前词
     if (c === "'") end = cmd.indexOf("'", i + 1);
-    else if (c === '"') end = scanDouble(cmd, i + 1, depth);
+    else if (c === '"') { end = scanDouble(cmd, i + 1, depth); if (end > i && cmd.slice(i, end).includes('$(')) sawSubst = true; }
     else if (c === '$' && cmd[i + 1] === "'") end = closeQuoted(cmd, i + 2, "'");
     else if (c === '\\') { if (cmd[i + 1] === '\n') { i += 2; continue; } end = Math.min(i + 1, n - 1); }
     else if ((c === '<' || c === '>') && cmd[i + 1] === '(') {
       end = closeParen(cmd, i + 2);
       if (end >= 0 && (depth >= MAX_INLINE_DEPTH || commandUnclear(cmd.slice(i + 2, end), depth + 1))) return true;
-    } else end = substitutionEnd(cmd, i, depth);
+    } else {
+      if (c === '$' && cmd[i + 1] === '(') sawSubst = true;
+      end = substitutionEnd(cmd, i, depth);
+    }
+    if (sawSubst && sawHeredoc) return true;
     if (end !== null) {
       if (end < 0) return true;
       cur += cmd.slice(i, end + 1); inWord = true; i = end + 1; continue;
@@ -344,7 +353,11 @@ function commandUnclear(cmd, depth) {
       // 重定向:紧挨在前面的纯数字是文件描述符,不算词;目标词不算命令词
       if (inWord && /^\d+$/.test(cur)) { cur = ''; inWord = false; } else if (endWord()) return true;
       if (cmd.startsWith('<<<', i)) { i += 3; target = true; continue; }
-      if (cmd.startsWith('<<', i)) { const hd = readHeredocDelimiter(cmd, i + 2); if (!hd) return true; pending.push(hd); i = hd.next; continue; }
+      if (cmd.startsWith('<<', i)) {
+        sawHeredoc = true;
+        if (sawSubst) return true;
+        const hd = readHeredocDelimiter(cmd, i + 2); if (!hd) return true; pending.push(hd); i = hd.next; continue;
+      }
       let k = i + 1;
       while (k < n && k < i + 3 && '<>&|'.includes(cmd[k])) k += 1;
       if (cmd[k - 1] === '&' && /[\d-]/.test(cmd[k] || '')) { while (k < n && /[\d-]/.test(cmd[k])) k += 1; i = k; continue; }
