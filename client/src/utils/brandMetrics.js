@@ -1,6 +1,7 @@
 // r13-p2-15:字标光学对齐 —— 按【实际渲染字体】度量算图标补偿量。
-// 背景:字标字体(Newsreader)走 Google Fonts 网络加载;加载成功与回落 Georgia 的
-// 上/下伸部度量不同,任何固定 px 补偿都会在另一种情况下偏(且顶栏底缘裁切会把
+// 背景:字标字体(Newsreader)是异步加载的网页字体(font-display: swap;r224 起由本机
+// client/public/fonts/ 提供,规则在 index.css 开头,原先从谷歌字体加载)。加载完成前或加载失败时
+// 显示 Georgia,与 Newsreader 的上/下伸部度量不同,任何固定 px 补偿都会在另一种情况下偏(且顶栏底缘裁切会把
 // 向下位移的字底切掉)。所以:文字零位移(靠 line-height 留足余量),补偿全落在图标上,
 // 数值由本模块在字体就绪后实测写入 CSS 变量 --brand-optical-dy。
 
