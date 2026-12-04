@@ -20,6 +20,8 @@ process.env.PATH = `${BIN}:/usr/bin:/bin`;
 
 registerR151bSdkStub();
 const ctl = (globalThis.__r151bSdkControl = {});
+// 第二批第 17 条:只有能力表含 msg_lifecycle_v1 的命令行才接受排队交付;本文件的桩模拟会发生命周期事件的命令行。
+ctl.initCapabilities = ['msg_lifecycle_v1'];
 const { default: express } = await import('express');
 const chat = await import('../../server/routes/chat.js');
 const { getActiveChatProcesses, closeAllPersistentProcesses, startInternalTurn, userWaitingOnSession } = chat;

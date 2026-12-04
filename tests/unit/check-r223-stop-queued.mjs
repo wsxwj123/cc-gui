@@ -23,6 +23,9 @@ process.env.PATH = `${BIN}:/usr/bin:/bin`;
 
 registerR151bSdkStub();
 const ctl = (globalThis.__r151bSdkControl = {});
+// 第二批第 17 条:只有能力表含 msg_lifecycle_v1 的命令行才接受排队交付;本文件的桩模拟会发生命周期事件的命令行。
+const LIFECYCLE_CAPS = ['msg_lifecycle_v1'];
+ctl.initCapabilities = LIFECYCLE_CAPS;
 const sdkCalls = globalThis.__r151bSdkCalls;
 const { default: express } = await import('express');
 const chat = await import('../../server/routes/chat.js');
@@ -445,7 +448,7 @@ await check('等待段:同会话旧进程到点仍在忙、要强制中止 → �
 await check('等待段:命令行声明了 interrupt_cancel_queued_v1 且有 request 方法 → 仍逐条撤回、不发带 cancel_queued 的中断,再中止', async () => {
   lg.__resetHandoffLedger(); anchor.__resetMessageWithdrawals();
   const order = [];
-  ctl.initCapabilities = ['interrupt_cancel_queued_v1'];
+  ctl.initCapabilities = [...LIFECYCLE_CAPS, 'interrupt_cancel_queued_v1'];
   ctl.request = (_record, req) => { order.push(`request ${req.subtype} cancel_queued=${req.cancel_queued === true}`); return Promise.resolve({ cancelled: [], still_queued: [] }); };
   try {
     const { pid, sid, record } = await startTurn('w4');
@@ -459,7 +462,7 @@ await check('等待段:命令行声明了 interrupt_cancel_queued_v1 且有 requ
     assert.notEqual(r.body.pid, pid, '旧进程被中止,另起了新进程');
     assert.deepEqual(order, ['cancel N4', 'abort']);
     assert.equal(lg.handoffVerdictOf(N4), 'cancelled');
-  } finally { delete ctl.initCapabilities; delete ctl.request; }
+  } finally { ctl.initCapabilities = LIFECYCLE_CAPS; delete ctl.request; }
 });
 // r223 修(审查建议 1):撤回结果里有 started,或撤回之后会话有了无终态 later 编号 → 不中止旧进程,用户请求回 409 queued-turn-running
 async function waitSectionRace(gateName, onCancel) {

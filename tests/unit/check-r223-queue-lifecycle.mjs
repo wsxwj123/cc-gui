@@ -150,6 +150,8 @@ const gate = (name) => {
   return gates.get(name);
 };
 const textOf = (input) => JSON.stringify(input?.message?.content ?? '');
+// 第二批第 17 条:只有能力表含 msg_lifecycle_v1 的命令行才接受排队交付;本文件的桩模拟会发生命周期事件的命令行。
+ctl.initCapabilities = ['msg_lifecycle_v1'];
 ctl.reply = (input) => { const m = /\[W:([a-z0-9]+)\]/.exec(textOf(input)); return m ? gate(m[1]).p.then(() => 'ok') : 'ok'; };
 const afterStarted = [];
 ctl.afterResult = () => {
