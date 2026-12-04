@@ -429,6 +429,20 @@ const urls = () => calls.map((c) => c.url);
   failWrites = false;
   eq([pq.outcome, pq.verify, q('s-i3q')[0].delivery.state, urls()], ['ambiguous', 'stale', 'reconcile', ['/api/chat/queue/promote']],
     'I3:⚡ 结果不明、核对撤回那一步就写不进 → 不发撤回请求,转待核对(不停在 ⚡ 写下的 withdrawing)');
+  // 第三批第 28 条:交付或并入结果不明后的核对撤回,第一次写入(sending 改 withdrawing)就写不进 → 转待核对、编号全部保留,
+  // 不停在 sending(否则挡住交付、排空与 ⚡),也不发撤回请求。
+  reset({ '/api/chat/queue': () => { failWrites = true; return reply(500, { ok: false, code: 'queue-acceptance-unknown' }); } });
+  seed('s-i3s', [{ queueId: 's', text: 's', queuedAt: 1 }]);
+  eq((await st().deliverQueued('s-i3s', { turnActive: true, pid: '1' })).stop, 'ambiguous', 'I3 前提:交付结果不明 → 核对撤回');
+  failWrites = false;
+  eq([q('s-i3s')[0].delivery.state, q('s-i3s')[0].delivery.uuid, urls()], ['reconcile', calls[0].body.uuid, ['/api/chat/queue']],
+    'I3:交付结果不明、核对撤回第一步就写不进 → 转待核对,编号保留,不发撤回请求');
+  reset({ '/api/chat/steer': () => { failWrites = true; return reply(500, { ok: false, code: 'steer-acceptance-unknown' }); } });
+  seed('s-i3t', [{ queueId: 't', text: 't', queuedAt: 1 }]);
+  const sv = await st().steerNowQueued('s-i3t', 't', { cwd: '/w' });
+  failWrites = false;
+  eq([sv.outcome, sv.verify, q('s-i3t')[0].delivery.state, q('s-i3t')[0].delivery.uuid, urls()], ['ambiguous', 'stale', 'reconcile', calls[0].body.uuid, ['/api/chat/steer']],
+    'I3:并入结果不明、核对撤回第一步就写不进 → 转待核对,编号保留,不发撤回请求');
 }
 
 // I5 代码质量审查第 7 条:条目被任何路径移出队列时,一并清掉它在核对计次里的记录(按 queueId)。探针:保持一次(记下 5000 毫秒

@@ -740,16 +740,17 @@ function claimDelivery(sessionKey, queueId, mode, canClaim) {
 // 3.9.10「核对撤回」的去向:任一 started → 移除;全部 beforeHandoff / cancelled → 本地待发;其余 → reconcile(全部编号保留)。
 const verifyChange = (outcome) => (outcome === 'started' ? { remove: true }
   : outcome === 'withdrawn' ? { delivery: null } : { delivery: { state: 'reconcile' } });
-// 第二批第 26 条:撤回(或 ⚡)的应答改写没写进本地存储时,条目仍是这次写下的 withdrawing —— 没有按钮、没有定时器,还挡住交付、
-// 排空与 ⚡。这时只在内存里按 restore(delivery) 改回去(编号全部保留,推送与核对仍认得出它;本地存储里那份仍是 withdrawing,
-// 重载时按 3.9.7 转待核对)。条目已被推送改走或移除时不动。返回改回了没有。
-function restoreStuckWithdrawing(sessionKey, queueId, uuid, restore) {
+// 第二批第 26 条、第三批第 28 条:撤回(或 ⚡)过程中的改写没写进本地存储时,条目停在在途状态 stuckState(默认 withdrawing;
+// 交付 / 并入结果不明后的核对撤回第一步就没写进时是 sending)—— 没有按钮、没有定时器,还挡住交付、排空与 ⚡。这时只在内存里按
+// restore(delivery) 改回去(编号全部保留,推送与核对仍认得出它;本地存储里那份仍是在途状态,重载时按 3.9.7 转待核对)。
+// 条目已被推送改走或移除时不动。返回改回了没有。
+function restoreStuckInFlight(sessionKey, queueId, uuid, restore, stuckState = 'withdrawing') {
   let restored = false;
   useStore.setState((s) => {
     const list = s.messageQueue[sessionKey] || [];
     const index = list.findIndex((it) => it?.queueId === queueId);
     const item = index >= 0 ? list[index] : null;
-    if (!isDelivered(item) || item.delivery.uuid !== uuid || item.delivery.state !== 'withdrawing') return s;
+    if (!isDelivered(item) || item.delivery.uuid !== uuid || item.delivery.state !== stuckState) return s;
     restored = true;
     const nextList = orderQueue(list.map((it, i) => (i === index ? { ...it, delivery: restore(it.delivery) } : it)));
     return { messageQueue: { ...s.messageQueue, [sessionKey]: nextList } };
@@ -769,8 +770,10 @@ async function withdrawAndApply(sessionKey, queueId, expect, changeFor, restore 
     return { ...item, delivery: { ...item.delivery, state: 'withdrawing' } };
   });
   if (!ok || !before) {
-    // 第二批第 26 条:⚡ 结果不明后的核对撤回,写入前已是 ⚡ 写下的 withdrawing;这一步也写不进时同样不能停在那里。
-    if (!ok && expect.state === 'withdrawing') restoreStuckWithdrawing(sessionKey, queueId, expect.uuid, restore);
+    // 第二批第 26 条、第三批第 28 条:写入前是在途状态 —— ⚡ 结果不明后的核对撤回(⚡ 写下的 withdrawing),或交付 / 并入结果不明后
+    // 的核对撤回(sending)—— 这一步就写不进时同样不能停在那里,按 restore 转待核对。用户主动撤回写入前是 queued / reconcile,
+    // 没写进就还是撤回前的状态,不用改。
+    if (!ok && (expect.state === 'withdrawing' || expect.state === 'sending')) restoreStuckInFlight(sessionKey, queueId, expect.uuid, restore, expect.state);
     return { outcome: 'stale', item: null };
   }
   const uuids = deliveryUuids(before);
@@ -782,7 +785,7 @@ async function withdrawAndApply(sessionKey, queueId, expect, changeFor, restore 
     if (outcome === 'withdrawn' && uuids.length > QUEUE_UUIDS_MAX) outcome = 'unknown'; // 超出一次上限的编号没核到
     const applied = useStore.getState().setQueueDelivery(sessionKey, queueId, { uuid: before.delivery.uuid, state: 'withdrawing' }, changeFor(outcome, before));
     // 第二批第 26 条:改写没写进本地存储 → 按 restore 改回去,按没确认处理(返回 stale:编辑、召回不回填输入框)。
-    if (applied === 'stale' && restoreStuckWithdrawing(sessionKey, queueId, before.delivery.uuid, restore)) outcome = 'stale';
+    if (applied === 'stale' && restoreStuckInFlight(sessionKey, queueId, before.delivery.uuid, restore)) outcome = 'stale';
   } finally {
     for (const id of uuids) pageWithdrawing.delete(id);
   }
@@ -3053,7 +3056,7 @@ export const useStore = create((set, get) => ({
         restore: { delivery: { uuid: oldUuid, prev: oldPrev, mode: 'later', state: 'queued' } },
       }[outcome];
       // 第二批第 26 条:改写没写进本地存储 → 不停在 withdrawing,转待核对(新旧编号都留着)。
-      if (get().setQueueDelivery(sessionKey, queueId, expect, change) === 'stale' && restoreStuckWithdrawing(sessionKey, queueId, newUuid, toReconcile)) {
+      if (get().setQueueDelivery(sessionKey, queueId, expect, change) === 'stale' && restoreStuckInFlight(sessionKey, queueId, newUuid, toReconcile)) {
         return { outcome: 'stale', item: null, body: res.body };
       }
       return { outcome, item: before, body: res.body };
