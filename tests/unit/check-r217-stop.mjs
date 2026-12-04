@@ -101,7 +101,7 @@ await check('先校验(不合格 400、不停回合),再撤回,再停;cancel_que
   assert.ok(!stop.includes('slot.query?.interrupt?.()?.catch'), '不再直接调 interrupt');
   assert.ok(SRC.includes("cliCapabilities?.includes('interrupt_cancel_queued_v1')"), '按 system/init 的能力表判');
   assert.ok(SRC.includes("subtype: 'interrupt', cancel_queued: true"), '带 cancel_queued 的中断');
-  assert.ok(/slot\.cliCapabilities = m\.capabilities/.test(SRC), '消息泵记下 system/init 的能力表');
+  assert.ok(/slot\.cliCapabilities = Array\.isArray\(m\.capabilities\) \? m\.capabilities : \[\]/.test(SRC), '消息泵记下 system/init 的能力表(init 里没有能力表记为空表,r223 第三批第 27 条)');
 });
 
 console.log('[④带 cancel_queued 的中断:回执、失败补发普通中断、没发中断时退回逐条撤回(applyStop 真函数)]');
