@@ -3693,6 +3693,17 @@ useStore.subscribe((s, prev) => {
   if (s.messageQueue !== prev.messageQueue) persistQueueSnapshot(s.messageQueue);
 });
 
+// r223 代码质量审查第 7 条:条目被任何路径移出队列(推送、核对、删除、排空弹出、清空、迁移……)时,一并清掉它在核对计次里的
+// 记录(reconcileHolds 按 queueId,只在本次页面运行内计),免得只增不减。
+useStore.subscribe((s, prev) => {
+  if (!prev || s.messageQueue === prev.messageQueue || !reconcileHolds.size) return;
+  const alive = new Set();
+  for (const list of Object.values(s.messageQueue || {})) {
+    if (Array.isArray(list)) for (const it of list) if (it?.queueId) alive.add(it.queueId);
+  }
+  for (const queueId of [...reconcileHolds.keys()]) if (!alive.has(queueId)) reconcileHolds.delete(queueId);
+});
+
 // When following the system, a preset family's fixed palette must flip with the
 // OS — re-resolve the variant id on every prefers-color-scheme change so React
 // state, localStorage and the DOM stay consistent. (data-theme-system mirroring

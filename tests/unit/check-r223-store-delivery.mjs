@@ -425,4 +425,25 @@ const urls = () => calls.map((c) => c.url);
   ok(!st().isPageWithdrawing(U(180)), 'I3:⚡ 放开旧编号');
 }
 
+// I5 代码质量审查第 7 条:条目被任何路径移出队列时,一并清掉它在核对计次里的记录(按 queueId)。探针:保持一次(记下 5000 毫秒
+//   后再核)→ 移出队列 → 同一 queueId 再入队,再核应立即查询,而不是沿用旧记录直接 wait。
+{
+  reset({ '/api/chat/queue/status': () => reply(200, { ok: true, sessionQuiet: false, busyBy: null, items: [{ uuid: U(190), verdict: 'absent' }] }) });
+  const item = (id) => ({ queueId: id, text: id, fromReconcile: { uuids: [U(190)], since: 7 } });
+  for (const [id, label, remove] of [
+    ['h1', '用户删除', () => ok(st().removeFromQueueById('s-i5', 'h1'), 'I5:用户删除本地待发条目')],
+    ['h2', '直接改写队列', () => seed('s-i5', [])],
+  ]) {
+    seed('s-i5', [item(id)]);
+    eq(await st().recheckFromReconcile('s-i5', id, { cwd: '/w' }), 'wait', `I5 前提(${label}):保持一次`);
+    const n = calls.length;
+    eq(await st().recheckFromReconcile('s-i5', id, { cwd: '/w' }), 'wait', `I5 前提(${label}):5000 毫秒内不重查`);
+    eq(calls.length, n, `I5 前提(${label}):没有再查`);
+    remove();
+    seed('s-i5', [item(id)]);
+    await st().recheckFromReconcile('s-i5', id, { cwd: '/w' });
+    eq(calls.length, n + 1, `I5(${label}):移出队列时已清掉计次记录,再入队后立即查询`);
+  }
+}
+
 console.log(`check-r223-store-delivery: ${checks} checks passed`);
