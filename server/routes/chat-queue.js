@@ -173,15 +173,17 @@ export function createQueueHandlers(deps) {
     }
   }
 
-  // 接口 3.4 账本这一层的结论;返回 null = 要按会话文件判。
-  function ledgerVerdict(uuid, mine) {
+  // 接口 3.4 账本这一层的结论;返回 null = 要按会话文件判。waiting = 这个会话还在等终态的编号(无终态、所在进程泵没结束)。
+  function ledgerVerdict(uuid, mine, waiting) {
     const rec = mine.get(uuid);
     if (rec) {
       if (rec.states.includes('completed')) return 'completed';
       if (rec.states.includes('started')) return 'started';
       // 生命周期 cancelled 还没到、cancelAsyncMessage 已返回 true 的那一小段,states 看不出,另看账本的结论。
       if (rec.states.includes('cancelled') || ledger.handoffVerdictOf(uuid) === 'cancelled') return 'cancelled';
-      return rec.slotAlive ? 'queued' : null;
+      // 第三批第 27 条:init 之前交给旧版命令行的 later 编号不会有终态,waiting 里没有它们(excludeNoLifecycle),进程活着也不判
+      // queued,按会话文件判(否则常驻进程活多久,页面就在「排队中」与「待核对」之间来回多久)。
+      return rec.slotAlive && waiting.has(uuid) ? 'queued' : null;
     }
     if (ledger.handoffStateOf(uuid).known) return 'absent'; // 账本记录属于别的会话:不查会话文件
     if (ledger.isMessageWithdrawn(uuid)) return 'cancelled';
@@ -192,11 +194,12 @@ export function createQueueHandlers(deps) {
   // 第二批第 18 条:本后端的进程只在跑回合(非空闲;结果之后等输入预测 / 子代理收尾的那段 idle 仍为 false,也算)或持有无终态
   // 交付编号(不论优先级)时算 'backend'。只剩空闲的常驻进程时不算 —— 否则会话有常驻进程就永远不安静,核对放回的条目卡在队列里;
   // 它在命令行登记里的那一份按进程号(起进程时开发包报的 cliPid)认出是自己起的,也不当作 'cli'。没记下进程号的照常算登记。
+  // 第三批第 27 条:init 之前交给旧版命令行的 later 编号不会有终态,不算「持有无终态交付编号」(excludeNoLifecycle)。
   async function busyByOf(sessionId, file) {
     const ownPids = [];
     for (const [procId, s] of procs) {
       if (!s || s.sessionId !== sessionId || s.pumpEnded) continue;
-      if (!s.idle || ledger.pendingHandoffs({ procId }).length > 0) return 'backend';
+      if (!s.idle || ledger.pendingHandoffs({ procId, excludeNoLifecycle: true }).length > 0) return 'backend';
       if (Number.isSafeInteger(s.cliPid) && s.cliPid > 0) ownPids.push(s.cliPid);
     }
     const reg = await liveRegistration(sessionId, { ownPids });
@@ -219,10 +222,11 @@ export function createQueueHandlers(deps) {
       if (!request) return res.status(400).json(invalidBody('核对请求参数无效'));
       const { sessionId, cwd, since, uuids } = request;
       const mine = new Map(ledger.sessionHandoffs(sessionId).map((r) => [r.uuid, r]));
+      const waiting = new Set(ledger.pendingHandoffs({ sessionId, excludeNoLifecycle: true }));
       const verdicts = new Map();
       const byFile = [];
       for (const uuid of uuids) {
-        const v = ledgerVerdict(uuid, mine);
+        const v = ledgerVerdict(uuid, mine, waiting);
         if (v) verdicts.set(uuid, v);
         else byFile.push(uuid);
       }

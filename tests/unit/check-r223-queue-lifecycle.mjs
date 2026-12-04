@@ -238,6 +238,40 @@ await check('结果之后命令行开始 later 编号:空闲进程立即转忙(�
   assert.equal(sdkCalls.length, calls, '复用,不另起进程');
 });
 
+console.log('[第三批第 27 条:冷启动 init 之前的交付]');
+await check('命令行先吐钩子事件、迟迟才到 init:这期间交付照常推入(200)并记账本;init 不带能力表 → 之后的交付 409 native-queue-unsupported;先收下的那条不挡这一轮之后的 POST /api/chat', async () => {
+  const initGate = gate('init27');
+  const prevCaps = ctl.initCapabilities;
+  ctl.initCapabilities = undefined; // init 里没有能力表(旧版命令行)
+  ctl.beforeInit = () => (async function* () { yield { type: 'system', subtype: 'hook_started', hook_name: 'SessionStart:startup' }; await initGate.p; })();
+  try {
+    const sid27 = randomUUID();
+    const first = await api('/chat', BODY({ sessionId: sid27, prompt: '冷启动首条 [W:c27]' }));
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const pid27 = first.body.pid;
+    const rec = sdkCalls.at(-1);
+    const L = randomUUID();
+    const q = await api('/chat/queue', { sessionId: sid27, uuid: L, content: '启动期间排队' });
+    assert.deepEqual([q.status, q.body], [200, { ok: true, accepted: true, pid: pid27 }], 'init 之前照常交付');
+    assert.equal(lg.handoffStateOf(L).known, true, '记了账本');
+    initGate.open();
+    await waitFor(() => lg.pendingHandoffs({ sessionId: sid27, priority: 'later', excludeNoLifecycle: true }).length === 0, 'init 到达、这条被认作不会有终态');
+    const q2 = await api('/chat/queue', { sessionId: sid27, uuid: randomUUID(), content: 'init 之后再排' });
+    assert.deepEqual([q2.status, q2.body], [409, { ok: false, code: 'native-queue-unsupported', error: '当前命令行版本不支持排队交付，消息留在本地排队', pid: pid27 }], 'init 里没有能力表 → 按旧版');
+    gate('c27').open();
+    await waitFor(() => rec.inputs.length >= 2, '命令行在这一轮之后自己处理先收下的那条');
+    await sleep(300);
+    await waitFor(() => snap(pid27)?.idle, '两轮都结束、进程转空闲');
+    const again = await api('/chat', BODY({ sessionId: sid27, prompt: '之后再发' }));
+    assert.deepEqual([again.status, again.body.pid], [200, pid27], '不因那条无终态的 later 编号回 409 queued-turn-running,照常复用');
+  } finally {
+    ctl.beforeInit = undefined;
+    ctl.initCapabilities = prevCaps;
+    initGate.open();
+    gate('c27').open();
+  }
+});
+
 closeAllPersistentProcesses();
 await new Promise((resolve) => server.close(resolve));
 rmSync(TMP, { recursive: true, force: true }); // 只删本次 mkdtemp 建的临时目录

@@ -40,9 +40,9 @@ const E = {
 };
 
 // 假进程:pushed 记推入的消息;push 可换成返回 false / 抛错。cancel 登记进账本(behavior:true / false / 'throw')。
-// 默认按支持消息生命周期的命令行(启动时能力表含 msg_lifecycle_v1;第二批第 17 条)。
+// 默认按已输出过 system/init、能力表含 msg_lifecycle_v1 的命令行(第二批第 17 条、第三批第 27 条)。
 function makeSlot(sessionId, over = {}) {
-  const slot = { sessionId, idle: false, closing: false, pumpEnded: false, exitCode: null, internalTurn: false, cliCapabilities: ['msg_lifecycle_v1'], pushed: [], ...over };
+  const slot = { sessionId, idle: false, closing: false, pumpEnded: false, exitCode: null, internalTurn: false, cliInitSeen: true, cliCapabilities: ['msg_lifecycle_v1'], pushed: [], ...over };
   slot.input = { push: (m) => { slot.pushed.push(m); return true; } };
   return slot;
 }
@@ -332,6 +332,43 @@ await check('能力表不含 msg_lifecycle_v1(含没收到能力表)→ 交付 4
   assert.equal(old.pushed.length, 2);
   const ok = makeSlot('s1');
   assert.equal((await call(handlers(new Map([['p5', ok]])).queue, { sessionId: 's1', uuid: rid(), content: '己' })).status, 200, '能力表含 msg_lifecycle_v1 照常交付');
+});
+
+console.log('[第三批第 27 条:init 还没到时不判旧版]');
+const UNSUPPORTED27 = (pid) => ({ ok: false, code: 'native-queue-unsupported', error: '当前命令行版本不支持排队交付，消息留在本地排队', pid });
+await check('进程还没输出 system/init → 交付照常推入(带 later)并记账本、回 200;init 已到且能力表不含 msg_lifecycle_v1 → 409 native-queue-unsupported', async () => {
+  const slot = makeSlot('s1', { cliInitSeen: false, cliCapabilities: undefined });
+  const u = rid();
+  same(await call(handlers(new Map([['p27', slot]])).queue, { sessionId: 's1', uuid: u, content: '甲' }), 200, { ok: true, accepted: true, pid: 'p27' }, 'init 之前照常交付');
+  assert.deepEqual([slot.pushed.length, slot.pushed[0]?.uuid, slot.pushed[0]?.priority], [1, u, 'later'], '以 later 推入');
+  assert.equal(lg.handoffStateOf(u).known, true, '记了账本');
+  for (const caps of [[], ['interrupt_cancel_queued_v1']]) {
+    const old = makeSlot('s1', { cliInitSeen: true, cliCapabilities: caps });
+    const v = rid();
+    same(await call(handlers(new Map([['p28', old]])).queue, { sessionId: 's1', uuid: v, content: '乙' }), 409, UNSUPPORTED27('p28'), `init 已到 caps=${JSON.stringify(caps)}`);
+    assert.deepEqual([old.pushed.length, lg.handoffStateOf(v).known], [0, false], '不推入、不记账本');
+  }
+});
+await check('init 之前收下的 later 编号在 init 表明不含 msg_lifecycle_v1 之后:不算 busyBy backend、不挡新回合(sessionHasQueuedWork)、核对按会话文件判;撤回类读取照旧看得到;默认优先级的编号照旧算', async () => {
+  const pre = rid();
+  const file = sessionFile('pre27', [promptRow(pre, '甲')], 60_000);
+  lg.registerSlot('p1', { sessionId: 's1' });
+  lg.beginHandoff(pre, { sessionId: 's1', procId: 'p1', priority: 'later' });
+  const procs = new Map([['p1', makeSlot('s1', { idle: true, cliPid: 4242, cliCapabilities: [] })]]);
+  const q = async () => (await call(handlers(procs, { sessionFileOf: async () => file }).status, { sessionId: 's1', cwd: '/w', since: 0, uuids: [pre] })).body;
+  let b = await q();
+  assert.deepEqual([b.busyBy, b.items[0].verdict, chat.sessionHasQueuedWork(procs, 's1')], ['backend', 'queued', true], 'init 表明之前:照常算无终态编号');
+  assert.equal(lg.markLaterWithoutLifecycle('p1'), 1, '标记这个进程已有的 later 编号');
+  b = await q();
+  assert.deepEqual([b.sessionQuiet, b.busyBy, b.items[0].verdict], [true, null, 'processed'], '不算 backend;核对按会话文件判');
+  assert.equal(chat.sessionHasQueuedWork(procs, 's1'), false, 'POST /api/chat 不因它回 409 queued-turn-running');
+  assert.deepEqual(lg.pendingHandoffs({ procId: 'p1' }), [pre], '不加排除选项的读取方(撤回、收尾保持)照旧看得到');
+  const late = rid();
+  lg.beginHandoff(late, { sessionId: 's1', procId: 'p1', priority: 'later' });
+  assert.equal(chat.sessionHasQueuedWork(procs, 's1'), true, '标记之后才登记的 later 编号不受影响');
+  lg.abortHandoff(late);
+  lg.beginHandoff(rid(), { sessionId: 's1', procId: 'p1' });
+  assert.equal((await q()).busyBy, 'backend', '同一进程默认优先级的无终态编号照旧算');
 });
 
 console.log('[第二批第 19 条:请求体上限]');

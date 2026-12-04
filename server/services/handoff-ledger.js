@@ -9,8 +9,10 @@ const LEDGER_MAX = 2000;
 const LEDGER_TTL_MS = 24 * 60 * 60 * 1000;
 const WAIT_MS = 1500;
 
-// 编号 → { uuid, sessionId, procId, priority, states:[], at, cancelConfirmed, endedAt, endedByAbort, waiters:Set }
+// 编号 → { uuid, sessionId, procId, priority, states:[], at, cancelConfirmed, endedAt, endedByAbort, noLifecycle, waiters:Set }
 // priority:推入时带的优先级('later' 等),不带时为 null(r223)。
+// noLifecycle:这条 later 编号是进程输出 system/init 之前收下的,init 随后表明命令行不发消息生命周期事件(r223 第三批第 27 条,
+//   见 markLaterWithoutLifecycle):它不会有终态。
 // Map 按登记顺序排列,重新登记先删后插,所以最早过期的总在最前面(与撤回登记同一做法)。
 const records = new Map();
 // 进程 → { sessionId, cancel, interruptCancelQueued, endedAt, endedByAbort }
@@ -58,10 +60,26 @@ export function beginHandoff(uuid, { sessionId = null, procId, priority = null }
   records.delete(uuid);
   records.set(uuid, {
     uuid, sessionId: sessionId || null, procId: key(procId), priority: typeof priority === 'string' && priority ? priority : null, states: [], at: now,
-    cancelConfirmed: false, endedAt: null, endedByAbort: false, waiters: new Set(),
+    cancelConfirmed: false, endedAt: null, endedByAbort: false, noLifecycle: false, waiters: new Set(),
   });
   prune(now);
   return true;
+}
+
+/**
+ * r223 第三批第 27 条:进程的 system/init 表明命令行不发消息生命周期事件(能力表不含 msg_lifecycle_v1)时调用。这个进程此前收下的
+ * later 编号(init 之前交付的;init 之后的交付已被拒)不会有终态:记下 noLifecycle。判「会话忙」、挡新回合与核对判 queued 的
+ * 读取方经 pendingHandoffs 的 excludeNoLifecycle 排除它们(核对接口因此按会话文件判)。返回标记的条数。
+ */
+export function markLaterWithoutLifecycle(procId) {
+  const k = key(procId);
+  let n = 0;
+  for (const rec of records.values()) {
+    if (rec.procId !== k || rec.priority !== 'later' || rec.noLifecycle) continue;
+    rec.noLifecycle = true;
+    n += 1;
+  }
+  return n;
 }
 
 /** 推入抛错(消息没交给命令行):删掉这条账本记录。 */
@@ -153,12 +171,15 @@ export function handoffVerdictOf(uuid) {
 /**
  * 无终态、所在进程还活着的编号(按登记先后),可按会话、进程、优先级筛(不传 = 不筛;priority 传 null 只要不带优先级的):
  * 回退提交撤回本会话剩余的排队消息(接口 3.1.3 第 6c 步)、r223 找持有无终态 later 编号的进程。
+ * excludeNoLifecycle:true → 不含标了 noLifecycle 的(不会有终态,第三批第 27 条):核对接口判 queued 与「本后端在忙」、POST /api/chat 判
+ * 「有排队的消息等着」时传;撤回、关进程前撤回、收尾为排队消息保持空闲等读取方不传,照旧看得到它们。
  */
-export function pendingHandoffs({ sessionId = undefined, procId = undefined, priority = undefined } = {}) {
+export function pendingHandoffs({ sessionId = undefined, procId = undefined, priority = undefined, excludeNoLifecycle = false } = {}) {
   const out = [];
   const now = Date.now();
   for (const rec of [...records.values()]) {
     if (!liveRecord(rec.uuid, now) || verdictOf(rec) || !slotAlive(rec)) continue;
+    if (excludeNoLifecycle && rec.noLifecycle) continue;
     if (sessionId !== undefined && sessionOf(rec) !== (sessionId || null)) continue;
     if (procId !== undefined && rec.procId !== key(procId)) continue;
     if (priority !== undefined && rec.priority !== (priority || null)) continue;

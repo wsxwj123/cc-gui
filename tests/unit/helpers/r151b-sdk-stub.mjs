@@ -26,6 +26,8 @@ const calls = (globalThis.__r151bSdkCalls ||= []);
 // 可选控制 globalThis.__r151bSdkControl(只有 check-r151b-runtime-hooks 设它;没设 = 下面的原行为,基线照旧):
 //   throwOnQuery: true → 下一次 query() 直接抛错(进程起不来),用一次即复位;
 //   initCapabilities: 数组 → 之后起的进程在 system/init 里带 capabilities(r223:模拟命令行声明 interrupt_cancel_queued_v1);
+//   beforeInit(record) → 可选,返回异步可迭代对象(或 null):收到第一条输入后、吐 system/init 之前先吐的事件(各自补上 session_id/uuid),
+//   可在其中等待以推迟 init(r223 第三批第 27 条:模拟真命令行冷启动先输出钩子事件、数秒后才到 init);被 abort 时立即结束;
 //   request(record, req) → 可选,设了之后起的进程的查询对象才有 request 方法(r223:控制请求,如带 cancel_queued 的中断);
 //   reply(input) → 'ok'(默认)| 'error'(结果为错误)| 'exit'(不给结果就结束)| 'hold'(不回应,直到被 abort),
 //   或一个之后兑现为上述之一的 Promise(r151c:兑现前算回合在跑);
@@ -59,6 +61,16 @@ export function query({ prompt, options = {} } = {}) {
       record.inputs.push(next.value);
       if (!initSent) {
         initSent = true;
+        const pre = typeof ctl?.beforeInit === 'function' ? ctl.beforeInit(record) : null;
+        if (pre) {
+          const it = pre[Symbol.asyncIterator]();
+          for (;;) {
+            const step = await Promise.race([it.next(), aborted]);
+            if (signal?.aborted || record.closed) return;
+            if (step.done) break;
+            yield { ...base(), ...step.value };
+          }
+        }
         yield {
           type: 'system', subtype: 'init', ...base(), cwd: options.cwd, model: options.model,
           permissionMode: options.permissionMode, tools: [], mcp_servers: [], slash_commands: [],

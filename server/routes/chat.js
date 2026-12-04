@@ -36,7 +36,7 @@ import { isGiven, isMessageUuid, isMessageWithdrawn, markMessageWithdrawn, messa
 // r217 S0:cleanChildEnv / stripHostClaudeEnv 搬到 utils/child-env.js;这里照旧导出,原有的导入方不用改。
 import { cleanChildEnv, stripHostClaudeEnv } from '../utils/child-env.js';
 export { cleanChildEnv, stripHostClaudeEnv };
-import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, registerSlot, unregisterSlot, withdrawUuidsOfSlot, withdrawPendingOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf, handoffStateOf, sessionHandoffs, withdrawUuids as withdrawSessionUuids } from '../services/handoff-ledger.js';
+import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWithoutLifecycle, registerSlot, unregisterSlot, withdrawUuidsOfSlot, withdrawPendingOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf, handoffStateOf, sessionHandoffs, withdrawUuids as withdrawSessionUuids } from '../services/handoff-ledger.js';
 import { liveRegistration } from '../services/cli-session-registry.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
@@ -3284,6 +3284,7 @@ async function handleChatPost(req, res) {
     queueMark: 'idle',
     queuedTurn: false,
     cliPid: null,            // r223 第二批第 18 条:开发包起的命令行进程号(onProcessSpawned),核对接口排除自己的登记用
+    cliInitSeen: false,      // r223 第三批第 27 条:进程是否已输出过 system/init(之前不按能力表判旧版,见 pushToBusySlot)
     cancelQueuedInterrupt: null, // r223 修:最近一次带 cancel_queued 的中断的记号(registerLedgerSlot 发出时置,hard 停回合读)
     // r151q 第 9 项 (a):本回合是不是内部回合(跨会话自动处理)且还在跑。复用开新回合时重写,回合收尾时清掉。
     internalTurn: !!internal,
@@ -3706,7 +3707,14 @@ async function handleChatPost(req, res) {
         const lifecycle = m.type === 'command_lifecycle' ? noteLifecycle(m) : null;
         const queuePush = trackQueueLifecycle(slot, procId, m, lifecycle);
         if (queuePush) broadcast(queuePush.state === 'cancelled' && releasingForShutdown.has(queuePush.uuid) ? { ...queuePush, closing: true } : queuePush);
-        if (m.type === 'system' && m.subtype === 'init' && Array.isArray(m.capabilities)) slot.cliCapabilities = m.capabilities; // r217:停回合据此判能不能发 cancel_queued(接口 3.4)
+        // r217:停回合据此判能不能发 cancel_queued(接口 3.4)。r223 第三批第 27 条:init 到了就记下、并记能力表(init 里没有能力表记为
+        // 空表);能力表不含 msg_lifecycle_v1(旧版命令行)→ 这个进程在 init 之前收下的 later 编号不会有终态,账本里标出来
+        // (判「会话忙」与挡新回合时不算,核对按会话文件判)。冷启动时命令行先输出钩子事件、这条消息的生命周期,init 要晚几秒。
+        if (m.type === 'system' && m.subtype === 'init') {
+          slot.cliInitSeen = true;
+          slot.cliCapabilities = Array.isArray(m.capabilities) ? m.capabilities : [];
+          if (!slot.cliCapabilities.includes('msg_lifecycle_v1')) markLaterWithoutLifecycle(procId);
+        }
         if (m.type === 'system' && m.subtype === 'init') rewindStartPending = false; // r217(接口 3.3):吐出 init 即过了启动阶段
         // r217(接口 3.3):这一轮收到 result 后复查回退点,无效即删(没有回退点文件时只做一次存在检查;启动阶段的错误结果由下面删回退点)
         if (m.type === 'result' && !rewindStartPending && slot.sessionId) void recheckRewindPointAfterResult(slot.sessionId);
@@ -4454,10 +4462,11 @@ export function findBusySlot(procs, sessionId) {
 // r223(接口 3.7):同会话有进程「排队回合在跑」(slot.queuedTurn,泵没结束;含第二批第 22 条默认优先级单独成轮的那一轮),
 // 或交付账本里有属于这个会话、无终态、所在进程泵没结束的
 // later 编号(这一轮之后命令行会自己开始它们)→ true。POST /api/chat 据此回 409 queued-turn-running,不进等待段。
+// 第三批第 27 条:init 之前交给旧版命令行(init 表明不发消息生命周期事件)的 later 编号不会有终态,不算(excludeNoLifecycle)。
 export function sessionHasQueuedWork(procs, sessionId) {
   if (typeof sessionId !== 'string' || !sessionId) return false;
   for (const s of procs.values()) if (s && s.sessionId === sessionId && s.queuedTurn && !s.pumpEnded) return true;
-  return pendingHandoffs({ sessionId, priority: 'later' }).length > 0;
+  return pendingHandoffs({ sessionId, priority: 'later', excludeNoLifecycle: true }).length > 0;
 }
 
 const STEER_SESSION_RE = /^[A-Za-z0-9._-]{1,128}$/;
@@ -4534,9 +4543,12 @@ export function pushToBusySlot(procs, request, { priority = null } = {}) {
   const hit = findBusySlot(procs, request.sessionId);
   if (!hit) return { status: 409, body: queueErrorBody('no-active-turn') };
   // r223 第二批第 17 条:排队交付靠命令行的消息生命周期事件认出这条消息的去向(核对、收尾、拦 POST /api/chat 都按它)。收这条的
-  // 进程启动时 system/init 的能力表不含 msg_lifecycle_v1(旧版命令行;没收到能力表同样按不含)→ 不记账本、不推入,应答带进程号,
+  // 进程启动时 system/init 的能力表不含 msg_lifecycle_v1(旧版命令行;init 里没有能力表同样按不含)→ 不记账本、不推入,应答带进程号,
   // 页面把条目留在本地排队、这一轮结束后由排空发出,对这个进程不再交付。不带 priority 的推入(⚡ 并入、steer)不看能力表。
-  if (priority === 'later' && !(Array.isArray(hit.slot.cliCapabilities) && hit.slot.cliCapabilities.includes('msg_lifecycle_v1'))) {
+  // 第三批第 27 条:只在进程已输出过 init 时这样判。还没输出 init(冷启动,命令行已在从标准输入收消息并排队)→ 照常推入、记账本;
+  // init 随后表明是旧版时,消息泵把这类编号标成不会有终态(markLaterWithoutLifecycle)。
+  if (priority === 'later' && hit.slot.cliInitSeen === true
+    && !(Array.isArray(hit.slot.cliCapabilities) && hit.slot.cliCapabilities.includes('msg_lifecycle_v1'))) {
     return { status: 409, body: { ...queueErrorBody('native-queue-unsupported'), pid: String(hit.pid) } };
   }
   if (priority === 'later' && hit.slot.internalTurn) return { status: 409, body: queueErrorBody('internal-turn') };
