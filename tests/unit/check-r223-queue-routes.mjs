@@ -334,6 +334,30 @@ await check('能力表不含 msg_lifecycle_v1(含没收到能力表)→ 交付 4
   assert.equal((await call(handlers(new Map([['p5', ok]])).queue, { sessionId: 's1', uuid: rid(), content: '己' })).status, 200, '能力表含 msg_lifecycle_v1 照常交付');
 });
 
+console.log('[第二批第 19 条:请求体上限]');
+await check('交付、⚡ 并入与 steer 走聊天正文的 8MiB 解析器(路径不分大小写、末尾斜杠可有可无、不看查询串),超限回 413 request-too-large;撤回与核对不在内', async () => {
+  const cq = await import('../../server/routes/chat-queue.js');
+  for (const p of ['/api/chat/queue', '/api/chat/queue/promote', '/api/chat/steer', '/API/Chat/Queue', '/api/chat/queue/', '/api/chat/steer?x=1']) assert.equal(cq.isQueueBodyPath(p), true, p);
+  for (const p of ['/api/chat', '/api/chat/queue/withdraw', '/api/chat/queue/status', '/api/chat/queues', '/api/chat/steer/x', '', undefined]) assert.equal(cq.isQueueBodyPath(p), false, String(p));
+  const idx = fs.readFileSync(path.join(HERE, '..', '..', 'server', 'index.js'), 'utf8');
+  assert.match(idx, /req\.method === 'POST' && \(req\.path === '\/api\/chat' \|\| isQueueBodyPath\(req\.path\)\)\) return chatJsonParser\(req, res, next\)/, '解析器按路径选 8MiB');
+  assert.match(idx, /if \(isQueueBodyPath\(req\.originalUrl\) && \(err\?\.type === 'entity\.too\.large' \|\| err\?\.status === 413\)\) \{\s*return res\.status\(413\)\.json\(\{ ok: false, code: 'request-too-large', error: '消息内容过大' \}\);/, '超限应答');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use((req, res, next) => (req.method === 'POST' && cq.isQueueBodyPath(req.path) ? express.json({ limit: '8mb' })(req, res, next) : express.json({ limit: '25mb' })(req, res, next)));
+  app.post('/api/chat/queue', (req, res) => res.json({ n: req.body.content.length }));
+  app.use((err, req, res, next) => (cq.isQueueBodyPath(req.originalUrl) && err?.type === 'entity.too.large' ? res.status(413).json({ code: 'request-too-large' }) : next(err)));
+  const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const post = (p, n) => fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: 'x'.repeat(n) }) }).then(async (r) => [r.status, await r.json()]);
+    assert.deepEqual(await post('/api/chat/queue/', 9 * 1024 * 1024), [413, { code: 'request-too-large' }], '9MiB(末尾斜杠的写法)');
+    assert.deepEqual(await post('/api/chat/queue', 7 * 1024 * 1024), [200, { n: 7 * 1024 * 1024 }], '7MiB 照常解析');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 console.log('[鉴权:与其他 /api 路由同一套]');
 await check('四个新路由挂在 chat.js 的路由器上(index.js 里它在 authMiddleware 之后挂载);设了密码时外部请求 401,与 /api/chat/steer 相同', async () => {
   const paths = chat.default.stack.filter((l) => l.route?.methods?.post).map((l) => l.route.path);

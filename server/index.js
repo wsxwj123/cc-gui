@@ -10,7 +10,7 @@ import { createHash } from 'crypto';
 import sessionRoutes, { projectsRoot } from './routes/sessions.js';
 import sessionHistoryRoutes from './routes/session-history.js';
 import chatRoutes, { getInitCommands, mergeInitCommands, queueShutdownDeps } from './routes/chat.js';
-import { releaseQueuedForShutdown } from './routes/chat-queue.js';
+import { releaseQueuedForShutdown, isQueueBodyPath } from './routes/chat-queue.js';
 import { installShutdownSignals, registerShutdownTask, RELEASE_DEADLINE_MS } from './utils/shutdown.js';
 import processRoutes from './routes/processes.js';
 import settingsRoutes, { restoreOpenAIProvider, restoreAnthropicProvider, activeProviderModelMeta, ensureCustomProvidersMode, reapplyPromptCacheForActiveProvider, applyProviderModelSelection } from './routes/settings.js';
@@ -340,8 +340,9 @@ const chatJsonParser = express.json({
   limit: CHAT_BODY_LIMIT,
   verify: (req, _res, buf) => { req.jsonBodyBytes = buf.length; },
 });
+// r223 第二批第 19 条:排队交付、⚡ 并入与 /api/chat/steer 的正文最终同样整段交给命令行,与 POST /api/chat 共用这个上限(见 isQueueBodyPath)。
 app.use((req, res, next) => {
-  if (req.method === 'POST' && req.path === '/api/chat') return chatJsonParser(req, res, next);
+  if (req.method === 'POST' && (req.path === '/api/chat' || isQueueBodyPath(req.path))) return chatJsonParser(req, res, next);
   return req.path === '/api/skins/import-dir' ? next() : jsonParser(req, res, next);
 });
 
@@ -885,6 +886,10 @@ app.get('/api/slash-commands', async (req, res) => {
 // fall through to Express's default 500 HTML page.
 app.use('/api', (err, req, res, next) => {
   if (res.headersSent) return next(err);
+  // r223 第二批第 19 条:排队交付、⚡ 并入与 steer 超过聊天正文上限 → 413 request-too-large(steer 改动前的超限应答)。
+  if (isQueueBodyPath(req.originalUrl) && (err?.type === 'entity.too.large' || err?.status === 413)) {
+    return res.status(413).json({ ok: false, code: 'request-too-large', error: '消息内容过大' });
+  }
   if (req.originalUrl?.startsWith('/api/chat/steer')) {
     if (err?.type === 'entity.too.large' || err?.status === 413) {
       return res.status(413).json({ ok: false, code: 'request-too-large', error: '消息内容过大' });

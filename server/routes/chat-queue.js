@@ -33,6 +33,15 @@ export function queueErrorBody(code) {
 }
 const invalidBody = (error) => ({ ok: false, code: 'invalid-queue-request', error });
 
+// 第二批第 19 条:回合进行中交给命令行的正文(3.1 排队交付、3.3 ⚡ 并入、/api/chat/steer)与 POST /api/chat 同一个请求体上限(8MiB),
+// server/index.js 据此选解析器、超限回 413 request-too-large。按 Express 路由的匹配口径认路径(不分大小写、末尾斜杠可有可无、
+// 不看查询串),换个写法也落不到 25mb 的全局解析器上。撤回与核对的请求体只有编号,不在此列。
+const CHAT_BODY_LIMITED_PATHS = new Set(['/api/chat/queue', '/api/chat/queue/promote', '/api/chat/steer']);
+export function isQueueBodyPath(urlPath) {
+  if (typeof urlPath !== 'string') return false;
+  return CHAT_BODY_LIMITED_PATHS.has(urlPath.split('?')[0].toLowerCase().replace(/\/+$/, ''));
+}
+
 const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const isSessionId = (v) => typeof v === 'string' && SESSION_ID_RE.test(v);
 const isMsgUuid = (v) => typeof v === 'string' && MESSAGE_UUID_RE.test(v);
