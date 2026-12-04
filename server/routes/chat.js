@@ -40,6 +40,7 @@ import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWith
 import { liveRegistration } from '../services/cli-session-registry.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
 import { DANGEROUS_BASH, NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, nativeModeHookDecision } from '../utils/perm-shared.js';
+import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 
 // T2: 回合完成 WS 通知。前端切走会话时 SSE fetch 已被 abort(I4 渲染隔离的
@@ -1354,7 +1355,7 @@ function mcpAutoApproved(toolName) {
 // 返回:{ decision:'allow', authorizeDir? } 自动放行 / { decision:'deny', reason } 自动拒绝 /
 // null = 需要用户决定(弹卡/留卡)。
 // 「不打扰」档拒绝的中文原因:canUseTool 时代的自动拒绝、切档重裁、界面拒绝行(App.jsx 对命令行原生拒绝显示同一句)共用。
-export const DONT_ASK_DENY_REASON = '当前为「不打扰」档:未预授权的操作一律拒绝。切换权限档位后重试。';
+export const DONT_ASK_DENY_REASON = DONT_ASK_DENY_TEXT; // 文案与界面拒绝行共用 server/utils/cli-strings.js
 const EXIT_PLAN_DENY_REASON = '用户已切出规划模式。请勿继续规划或再次调用 ExitPlanMode，直接简要总结并结束本回合；用户将以新模式重新发起请求。';
 export function autoDecide(mode, toolName, input, boundary, { thirdParty = false } = {}) {
   // 提问卡永远等人;计划确认卡只在 plan 档等人 —— 已切出 plan 直接 deny(U5 上收服务端)。

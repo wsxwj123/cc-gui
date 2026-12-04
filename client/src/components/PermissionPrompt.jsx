@@ -829,7 +829,8 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
   // 会被静默丢弃(写规则是 SDK canUseTool 的 updatedPermissions 专属),可点却不生效 = 骗人。
   // 并进 noAlways 而不是只藏 option:doAllow 也读这个值,判据分开写迟早漂移。
   // "本会话内允许"是前端白名单 + WS 自动放行,对后台代理照常有效,保留。
-  const noAlways = dangerous || planNoAlways || !!req.bgAgent;
+  // r225:服务端标 noAlways(执行前检查询问且没有建议)或 forcedConfirm(「接受编辑」档的删除确认)的卡同样不给「始终允许」。
+  const noAlways = dangerous || planNoAlways || !!req.bgAgent || req.noAlways === true || req.forcedConfirm === true;
   const doAllow = () => {
     if (remember === 'session') onWhitelistAndAllow(req);
     else if (remember === 'always' && !noAlways) onAlwaysAllow(req);
@@ -1100,6 +1101,8 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
       decision,
       reason,
       nonce: req.nonce,
+      // r225:界面上点卡片的应答一律带 userConfirmed;强制确认卡只认带它的应答(白名单 / 自动代答不经这里,也代答不了强制确认卡)。
+      userConfirmed: true,
       ...(updatedInput !== undefined ? { updatedInput } : {}),
       ...(extra || {}),
     });
@@ -1181,6 +1184,8 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
       && p.sessionId !== req.sessionId
       && paneSidSet.has(p.sessionId)
       && sameInputKey(p) === sameInputKey(req)
+      // r225:强制确认卡逐张由用户自己点,不随别的窗格一并裁决
+      && p.forcedConfirm !== true && req.forcedConfirm !== true
   );
   const resolveSame = async (req, decision) => {
     const others = matchesAcrossPanes(req);
@@ -1241,7 +1246,7 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
           hydrate={hydrate}
           tabIndex={tabIndex}
         />
-      ) : mine[0].blockedPath ? (
+      ) : mine[0].blockedPath && mine[0].forcedConfirm !== true ? ( /* r225 方案 9.10-11:强制确认卡一律按普通确认卡显示 */
         <BoundaryCard
           key={mine[0].id}
           req={mine[0]}

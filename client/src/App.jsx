@@ -134,7 +134,7 @@ import { runHistoryOp, runHistoryOpSettled, trimFailureReason, rollbackFollowupF
 import { ChatInput, EffortSelector, EFFORT_LEVELS, markAutoUnavailable, MODE_META, PermissionModeSelector } from './components/ChatInput.jsx';
 import { isThirdPartyProvider } from './utils/autoAudit.js';
 import { saveOutcome } from './utils/saveOutcome.js';
-import { matchesAutoUnavailable, denialKind } from '../../server/utils/cli-strings.js';
+import { matchesAutoUnavailable, denialKind, isDontAskDenial, DONT_ASK_DENY_TEXT } from '../../server/utils/cli-strings.js';
 import { filterSlashCommands, slashBlocked, fetchSlashCommands } from './utils/slashCommands.js';
 import { SlashCommandMenu } from './components/SlashCommandMenu.jsx';
 import { useAtRef } from './hooks/useAtRef.js';
@@ -3233,6 +3233,7 @@ const DENIAL_SOURCE = {
   mode: '当前权限档',
   rule: '权限规则',
   subcommandResults: '权限规则',
+  hook: '执行前检查', // r225:原生三档的执行前检查(PreToolUse 进程内回调)拒绝,原因是中文
 };
 
 // 被自动拒绝的工具调用(auto 档分类器 / deny 规则 / dontAsk 档 / 后台代理自动判定)不弹
@@ -3261,12 +3262,15 @@ function DenialNotice({ denial }) {
     );
   }
   const src = DENIAL_SOURCE[denial.reasonType] || '';
+  // r225:原生「不打扰」档的拒绝原文是英文,换成中文原因,原文放悬停提示(模型收到的仍是原文)。
+  const dontAsk = isDontAskDenial(denial.reasonType, denial.message);
+  const shown = dontAsk ? DONT_ASK_DENY_TEXT : denial.message;
   return (
     <div data-testid="denial-notice" data-denial-kind="other" className="max-w-[var(--content-max)] mx-auto px-4 py-1.5 flex items-start gap-2">
       <Shield size={11} className="shrink-0 mt-0.5 text-ink-faint" />
       <div className="min-w-0 text-[11px] font-body leading-snug">
         <span className="text-ink-muted">已拒绝 {tool}{src ? `（${src}）` : ''}</span>
-        {denial.message && <span className="text-ink-faint">：{denial.message}</span>}
+        {shown && <span className="text-ink-faint" title={dontAsk ? denial.message : undefined}>：{shown}</span>}
       </div>
     </div>
   );

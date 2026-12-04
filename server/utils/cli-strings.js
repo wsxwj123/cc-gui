@@ -38,3 +38,12 @@ export const AUDIT_STREAK_PHRASE = 'consecutive actions were blocked';
 export function isAuditStreakReason(text) {
   return String(text || '').includes(AUDIT_STREAK_PHRASE);
 }
+
+// r225:原生「不打扰」档(dontAsk)拒绝时,permission_denied 的 decision_reason_type 为 'mode',说明文字是命令行的英文原文
+// (2.1.334 实测:"Permission to use <工具> has been denied because Claude Code is running in don't ask mode. IMPORTANT: …")。
+// 界面拒绝行据此换成中文原因(原文放悬停提示);服务端 canUseTool 在「不打扰」档自己拒绝时也用同一句中文。
+export const DONT_ASK_DENY_TEXT = '当前为「不打扰」档:未预授权的操作一律拒绝。切换权限档位后重试。';
+export const DONT_ASK_DENIAL_PHRASE = "running in don't ask mode";
+export function isDontAskDenial(reasonType, message) {
+  return reasonType === 'mode' && String(message || '').includes(DONT_ASK_DENIAL_PHRASE);
+}
