@@ -86,6 +86,25 @@ check('其余重号维持上一批:已开始、已撤回(cancelled)、收下它�
     assert.equal(lg.handoffStateOf(uuid).known, true, what);
   }
 });
+check('第二批第 20 条:旧记录属于别的会话(进程已结束、没开始没撤回)→ 不撤旧记录,409 queue-id-conflict,不推;旧记录没记会话时照常撤旧重推', () => {
+  reset();
+  const sidB = randomUUID(); const sidA = randomUUID(); const uuid = randomUUID(); const pushed = [];
+  priorHandoff(sidB, uuid, { states: ['queued'] });
+  const before = lg.handoffStateOf(uuid);
+  const r = acceptSteer(new Map([['p-a', busySlot(sidA, pushed)]]), { sessionId: sidA, uuid, content: '甲' });
+  assert.deepEqual([r.status, r.body], [409, CONFLICT]);
+  assert.equal(pushed.length, 0, 'A 的命令行没收到');
+  assert.deepEqual(lg.handoffStateOf(uuid), before, 'B 的旧记录原样保留(B 的核对仍按它判)');
+  reset();
+  const uuid2 = randomUUID(); const pushed2 = [];
+  priorHandoff(null, uuid2, { states: ['queued'] });
+  assert.equal(lg.handoffStateOf(uuid2).sessionId, null, '前提:旧记录没记会话');
+  const r2 = acceptSteer(new Map([['p-a', busySlot(sidA, pushed2)]]), { sessionId: sidA, uuid: uuid2, content: '乙' });
+  assert.equal(r2.status, 200);
+  assert.equal(pushed2.length, 1);
+  assert.equal(lg.handoffStateOf(uuid2).sessionId, sidA, '账本改记到 A');
+});
+
 check('pushToBusySlot 本身不变:同样的旧记录(进程已结束、没开始没撤回)→ 排队交付与 ⚡ 并入仍回 409 queue-id-conflict', () => {
   for (const priority of ['later', null]) {
     reset();

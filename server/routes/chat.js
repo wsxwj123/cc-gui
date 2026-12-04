@@ -4480,8 +4480,11 @@ export function acceptSteer(procs, request) {
   // 的做法:撤掉旧记录、按原流程再推一次(接口 3.12:/api/chat/steer 的应答与改动前相同;没有在跑的回合时照改动前回 no-active-turn)。
   // 已登记撤回的不动账本(应答照旧是撤回;核对接口仍按账本记录判)。其余重号(进程还活着、或已开始 / 已撤回)仍由 pushToBusySlot 回
   // queue-id-conflict。不改 pushToBusySlot:它被排队交付与 ⚡ 并入共用,那两处的重号判定不变。
+  // 第二批第 20 条:只在旧记录的会话与这次请求的相同(或旧记录没记会话)时撤旧重推。属于别的会话 → 不动它,由 pushToBusySlot 回
+  // queue-id-conflict:撤掉了,那个会话核对这条时就从「按账本判」变成「按会话文件判」,可能判成没发出去而重发。
   const prior = handoffStateOf(request.uuid);
-  if (prior.known && !prior.slotAlive && handoffVerdictOf(request.uuid) === null && !isMessageWithdrawn(request.uuid)) {
+  if (prior.known && !prior.slotAlive && handoffVerdictOf(request.uuid) === null && !isMessageWithdrawn(request.uuid)
+    && (!prior.sessionId || prior.sessionId === request.sessionId)) {
     // r223 修:先确认有可推入的在跑回合,再撤旧记录重推(到 pushToBusySlot 之间没有让出点,它找到的是同一个进程)。没有在跑的回合
     // → 照改动前回 no-active-turn,旧记录不动:页面转本地待发,核对接口仍能按它判这条消息的去向。
     if (!findBusySlot(procs, request.sessionId)) {
