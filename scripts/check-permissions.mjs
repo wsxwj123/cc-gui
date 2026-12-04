@@ -7,8 +7,9 @@ import { buildAlwaysAllowUpdates, buildDirAuthUpdates } from '../server/utils/pe
 // SDK 给了 suggestions → 整组采用(规则粒度由 CLI 决定),但 addRules 的 destination
 // 统一改写 userSettings(实测 CLI 默认给 localSettings 落项目 settings.local.json,
 // 与 GUI"写入 ~/.claude/settings.json"承诺不符,设置→权限页读全局也看不到);
-// addDirectories/setMode 保持原样(实测建议附带 addDirectories(cwd, session)=
+// addDirectories 固定 session(实测建议附带 addDirectories(cwd, session)=
 // 会话级目录授权,改成 userSettings 会把项目目录永久写进全局=越权)。
+// r225 T6 改白名单:setMode 等其余类型丢弃(setMode 会顺带切换档位,方案 D1)。
 // 用例即 2026-07-12 真 CLI E2E 抓到的原始 suggestions 形态。
 {
   const sug = [
@@ -21,11 +22,35 @@ import { buildAlwaysAllowUpdates, buildDirAuthUpdates } from '../server/utils/pe
     [
       { type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'touch a.txt' }], behavior: 'allow', destination: 'userSettings' },
       { type: 'addDirectories', directories: ['/tmp/scratch'], destination: 'session' },
-      { type: 'setMode', mode: 'acceptEdits', destination: 'session' },
     ],
-    'addRules rewritten to userSettings; addDirectories/setMode untouched',
+    'addRules rewritten to userSettings; addDirectories kept (session); setMode dropped',
   );
 }
+// r225 T6:建议只有 setMode(逐步确认档写文件卡的实测形态)→ 丢掉 setMode、回落构造规则;addDirectories 一律 session,
+// 根目录与家目录本身不授权;behavior 不是 allow 的 addRules、replaceRules 等丢弃。
+assert.deepEqual(
+  buildAlwaysAllowUpdates('Write', { file_path: '/w/a.txt' }, [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }]),
+  [{ type: 'addRules', rules: [{ toolName: 'Write' }], behavior: 'allow', destination: 'userSettings' }],
+  'setMode-only suggestion falls back to a constructed rule',
+);
+assert.deepEqual(
+  buildAlwaysAllowUpdates('Write', { file_path: '/out/a.txt' }, [
+    { type: 'setMode', mode: 'acceptEdits', destination: 'session' },
+    { type: 'addDirectories', directories: ['/out', '/', '/home/u'], destination: 'userSettings' },
+    { type: 'addRules', rules: [{ toolName: 'Write' }], behavior: 'deny', destination: 'localSettings' },
+    { type: 'replaceRules', rules: [{ toolName: 'Bash' }], behavior: 'allow', destination: 'userSettings' },
+  ], { home: '/home/u' }),
+  [
+    { type: 'addRules', rules: [{ toolName: 'Write' }], behavior: 'allow', destination: 'userSettings' },
+    { type: 'addDirectories', directories: ['/out'], destination: 'session' },
+  ],
+  'whitelist: only allow-addRules and addDirectories(session, no root/home)',
+);
+assert.deepEqual(
+  buildAlwaysAllowUpdates('Bash', { command: 'ls' }, [{ type: 'addDirectories', directories: ['/'], destination: 'session' }], { home: '/home/u' }),
+  [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'ls' }], behavior: 'allow', destination: 'userSettings' }],
+  'root-only addDirectories dropped entirely',
+);
 // 无建议 + Bash → 精确命令规则,写 userSettings
 assert.deepEqual(
   buildAlwaysAllowUpdates('Bash', { command: '  git log --oneline  ' }, undefined),

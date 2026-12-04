@@ -3,28 +3,32 @@
 // permissions.allow —— GUI 不直接改文件,与终端 CLI 天然互通(同一存储、同一写入方)。
 import path, { dirname, extname } from 'node:path';
 import { realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 
 /**
- * "始终允许" → 权限规则更新。
- * 优先采用 SDK 的 suggestions(sdk.d.ts:面向"always allow"场景应整组返回,
- * 是 CLI 官方生成的细粒度规则,如 Bash 前缀规则),但 destination 统一改写为
- * userSettings:CLI 建议默认带 localSettings(项目 .claude/settings.local.json),
- * 与 GUI 卡片"写入 ~/.claude/settings.json"的承诺不符,且设置→权限页只读全局,
- * 落项目级用户就看不到自己批过的规则。只改写 addRules;addDirectories/setMode
- * 等保持原 destination(实测 CLI 建议里附带 addDirectories(cwd, session)——
- * 会话级目录授权,若也改成 userSettings 会把项目目录永久写进全局=越权)。
- * 无建议时按工具回落构造:
+ * "始终允许" → 权限规则更新(r225 T6 改白名单)。命令行建议里只采用两类:
+ *   addRules(behavior=allow):destination 统一改写 userSettings —— CLI 建议默认带 localSettings(项目 .claude/settings.local.json),
+ *     与卡片"写入 ~/.claude/settings.json"的承诺不符,且设置→权限页只读全局,落项目级用户就看不到自己批过的规则;
+ *   addDirectories:destination 固定 session(会话级目录授权;改成 userSettings 会把目录永久写进全局=越权),
+ *     根目录、家目录本身不授权(同「授权此目录」,见 resolveDirAuthTarget)。
+ * 其余类型一律丢弃:setMode 会顺带切换档位(方案 D1),replaceRules / removeRules 等不该由「始终允许」触发。
+ * 采用后没有 addRules(没给建议,或建议只有 setMode / 目录)时按工具回落构造规则,保证「写入权限规则」名实相符:
  *   Bash     → 精确命令规则 Bash(<command>)(不自行做前缀泛化,泛化交给 SDK 建议)
  *   WebFetch → 域名规则 WebFetch(domain:<host>)
  *   其余     → 裸工具名(与旧"永远允许 <tool>"白名单语义一致)
  * destination=userSettings:写 ~/.claude/settings.json,跨会话、跨 GUI/终端生效。
  */
-export function buildAlwaysAllowUpdates(toolName, input, suggestions) {
-  if (Array.isArray(suggestions) && suggestions.length) {
-    return suggestions.map((s) => (
-      (s && s.type === 'addRules') ? { ...s, destination: 'userSettings' } : s
-    ));
+export function buildAlwaysAllowUpdates(toolName, input, suggestions, { home = homedir() } = {}) {
+  const out = [];
+  for (const s of Array.isArray(suggestions) ? suggestions : []) {
+    if (s?.type === 'addRules' && s.behavior === 'allow' && Array.isArray(s.rules) && s.rules.length) {
+      out.push({ ...s, destination: 'userSettings' });
+    } else if (s?.type === 'addDirectories' && Array.isArray(s.directories)) {
+      const dirs = s.directories.filter((d) => typeof d === 'string' && path.isAbsolute(d) && !dirAuthRefused(d, home));
+      if (dirs.length) out.push({ ...s, directories: dirs, destination: 'session' });
+    }
   }
+  if (out.some((u) => u.type === 'addRules')) return out;
   const rule = { toolName };
   if (toolName === 'Bash') {
     const cmd = String(input?.command || '').trim();
@@ -32,7 +36,7 @@ export function buildAlwaysAllowUpdates(toolName, input, suggestions) {
   } else if (toolName === 'WebFetch') {
     try { rule.ruleContent = 'domain:' + new URL(String(input?.url)).hostname; } catch {}
   }
-  return [{ type: 'addRules', rules: [rule], behavior: 'allow', destination: 'userSettings' }];
+  return [{ type: 'addRules', rules: [rule], behavior: 'allow', destination: 'userSettings' }, ...out];
 }
 
 /**
@@ -96,7 +100,12 @@ export function resolveDirAuthTarget({ blockedPath, toolName, cwd, suggestions, 
     if (!WRITE_FILE_TOOLS.has(toolName)) { try { isDir = fsApi.statSync(abs).isDirectory(); } catch {} }
     dirs = [real(isDir ? abs : pathApi.dirname(abs))];
   }
+  return { dirs, refused: dirs.some((d) => dirAuthRefused(d, home, pathApi, fsApi)) };
+}
+
+// 目录(原样或解开软链接后)是文件系统根目录或家目录本身 → 不允许整体授权。
+function dirAuthRefused(d, home, pathApi = path, fsApi = { realpathSync, statSync }) {
+  const real = (p) => realpathNearest(pathApi.resolve(p), pathApi, fsApi.realpathSync);
   const homes = typeof home === 'string' && home ? [home, real(home)] : [null];
-  const refused = dirs.some((d) => [d, real(d)].some((x) => homes.some((h) => isRootOrHomeDir(x, h, pathApi))));
-  return { dirs, refused };
+  return [d, real(d)].some((x) => homes.some((h) => isRootOrHomeDir(x, h, pathApi)));
 }
