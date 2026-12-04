@@ -3278,6 +3278,7 @@ async function handleChatPost(req, res) {
     // r223(接口 3.6、3.7):判 started 是新一轮还是并入的标记(见 queueStartKind);排队回合在跑(later 编号开的这一轮,到它的 result 为止)。
     queueMark: 'idle',
     queuedTurn: false,
+    cliPid: null,            // r223 第二批第 18 条:开发包起的命令行进程号(onProcessSpawned),核对接口排除自己的登记用
     cancelQueuedInterrupt: null, // r223 修:最近一次带 cancel_queued 的中断的记号(registerLedgerSlot 发出时置,hard 停回合读)
     // r151q 第 9 项 (a):本回合是不是内部回合(跨会话自动处理)且还在跑。复用开新回合时重写,回合收尾时清掉。
     internalTurn: !!internal,
@@ -3386,6 +3387,10 @@ async function handleChatPost(req, res) {
     additionalDirectories: [...dirSet].sort(),
     abortController: abort,
     stderr: (d) => { const t = String(d).trim(); if (t) deliverLine(slot, JSON.stringify({ type: 'stderr', text: t })); },
+    // r223 第二批第 18 条:记下这个进程起的命令行的进程号。核对接口据此认出命令行登记(<配置目录>/sessions/<pid>.json)里哪一份
+    // 是本后端自己起的空闲常驻进程,不当作别处在跑的命令行。开发包 0.3.318 在起进程后同步调用这个选项(类型声明里没有它,
+    // 由单测 check-r223-sdk-exit-hook 钉住);开发包不再调用时 cliPid 留空,登记照常算(核对偏保守,不会误放行)。
+    onProcessSpawned: (pid) => { if (Number.isSafeInteger(pid) && pid > 0) slot.cliPid = pid; },
   };
   if (effort && VALID_EFFORTS.has(effort)) options.effort = effort;
   if (budget) options.maxBudgetUsd = budget;
@@ -4584,8 +4589,8 @@ const cliConfigDir = () => pathJoin(homedir(), '.claude');
 const queueHandlers = createQueueHandlers({
   procs: activeProcesses,
   pushToBusySlot,
-  ledger: { withdrawUuids: withdrawSessionUuids, sessionHandoffs, handoffStateOf, handoffVerdictOf, isMessageWithdrawn },
-  liveRegistration: (sessionId) => liveRegistration(sessionId, { configDir: cliConfigDir() }),
+  ledger: { withdrawUuids: withdrawSessionUuids, sessionHandoffs, handoffStateOf, handoffVerdictOf, isMessageWithdrawn, pendingHandoffs },
+  liveRegistration: (sessionId, { ownPids } = {}) => liveRegistration(sessionId, { configDir: cliConfigDir(), ownPids }),
   sessionFileOf: async (sessionId, cwd) => {
     const projectsDir = pathJoin(cliConfigDir(), 'projects');
     const { name } = await resolveProjectDirName(cwd, { projectsDir });

@@ -51,7 +51,7 @@ function registerCancel(pid, sessionId, behavior = true) {
   lg.registerSlot(pid, { sessionId, cancel: (uuid) => { calls.push(uuid); if (behavior === 'throw') throw new Error('no cancel'); return behavior; } });
   return calls;
 }
-const ledgerDeps = { withdrawUuids: lg.withdrawUuids, sessionHandoffs: lg.sessionHandoffs, handoffStateOf: lg.handoffStateOf, handoffVerdictOf: lg.handoffVerdictOf, isMessageWithdrawn: anchor.isMessageWithdrawn };
+const ledgerDeps = { withdrawUuids: lg.withdrawUuids, sessionHandoffs: lg.sessionHandoffs, handoffStateOf: lg.handoffStateOf, handoffVerdictOf: lg.handoffVerdictOf, isMessageWithdrawn: anchor.isMessageWithdrawn, pendingHandoffs: lg.pendingHandoffs };
 function handlers(procs, over = {}) {
   return createQueueHandlers({
     procs, pushToBusySlot: chat.pushToBusySlot, ledger: ledgerDeps,
@@ -261,8 +261,7 @@ await check('busyBy 四种取值按顺序取第一个不满足的:backend → cl
   const file = sessionFile('busy', [promptRow(rid(), 'x')], 60_000);
   const base = { sessionFileOf: async () => file };
   const q = async (procs, over) => (await call(handlers(procs, { ...base, ...over }).status, { sessionId: 's1', cwd: '/w', since: 0, uuids: [rid()] })).body;
-  const alive = new Map([['p1', makeSlot('s1', { idle: true })]]);
-  assert.equal((await q(alive, { liveRegistration: async () => 'live' })).busyBy, 'backend', '本后端有泵没结束的进程(空闲也算)最先');
+  assert.equal((await q(new Map([['p1', makeSlot('s1')]]), { liveRegistration: async () => 'live' })).busyBy, 'backend', '本后端有在跑回合的进程(非空闲)最先');
   assert.equal((await q(new Map([['p1', makeSlot('s1', { pumpEnded: true })]]), {})).busyBy, null, '泵已结束的不算');
   assert.equal((await q(new Map(), { liveRegistration: async () => 'live' })).busyBy, 'cli');
   assert.equal((await q(new Map(), { liveRegistration: async () => 'unverified' })).busyBy, 'cli-unverified');
@@ -273,6 +272,24 @@ await check('busyBy 四种取值按顺序取第一个不满足的:backend → cl
   assert.deepEqual([quiet.sessionQuiet, quiet.busyBy], [true, null], '满 10 秒即安静');
   same(await call(handlers(new Map(), { ...base, liveRegistration: async () => { throw new Error('EACCES'); } }).status, { sessionId: 's1', cwd: '/w', since: 0, uuids: [rid()] }), 500, E.SFAIL);
   same(await call(handlers(new Map(), { sessionFileOf: async () => SESSIONS }).status, { sessionId: 's1', cwd: '/w', since: 0, uuids: [rid()] }), 500, E.SFAIL, '会话文件不是普通文件');
+});
+await check('第二批第 18 条:只剩空闲常驻进程不算 backend,它的命令行进程号交给登记读取排除;空闲但持有无终态交付编号、或非空闲(含结果后等待期)仍算 backend', async () => {
+  const file = sessionFile('busy18', [promptRow(rid(), 'x')], 60_000);
+  const seen = [];
+  const reg = async (sid, opts) => { const own = [...(opts?.ownPids || [])]; seen.push([sid, own]); return own.includes(4242) ? 'none' : 'live'; };
+  const q = async (procs) => (await call(handlers(procs, { sessionFileOf: async () => file, liveRegistration: reg }).status, { sessionId: 's1', cwd: '/w', since: 0, uuids: [rid()] })).body;
+  const idle = makeSlot('s1', { idle: true, cliPid: 4242 });
+  let b = await q(new Map([['p1', idle], ['p2', makeSlot('s2', { idle: true, cliPid: 777 })]]));
+  assert.deepEqual([b.sessionQuiet, b.busyBy], [true, null], '只剩空闲常驻进程:安静');
+  assert.deepEqual(seen.at(-1), ['s1', [4242]], '只传本会话空闲进程的命令行进程号');
+  lg.registerSlot('p1', { sessionId: 's1' });
+  const u = rid(); lg.beginHandoff(u, { sessionId: 's1', procId: 'p1' });
+  b = await q(new Map([['p1', idle]]));
+  assert.deepEqual([b.sessionQuiet, b.busyBy], [false, 'backend'], '空闲但还有交给命令行、没有终态的编号(不论优先级)');
+  lg.noteLifecycle(life(u, 'started')); lg.noteLifecycle(life(u, 'completed'));
+  assert.equal((await q(new Map([['p1', idle]]))).busyBy, null, '编号有终态后不再算');
+  assert.equal((await q(new Map([['p1', makeSlot('s1', { idle: false, cliPid: 4242 })]]))).busyBy, 'backend', '非空闲(结果后等输入预测 / 子代理收尾时 idle 仍为 false)');
+  assert.equal((await q(new Map([['p1', makeSlot('s1', { idle: true })]]))).busyBy, 'cli', '没记下命令行进程号时不排除,登记照常算');
 });
 await check('核对只读:不登记撤回、不改会话文件与目录;路由按 cwd 定位(真 sessionFileOf)', async () => {
   const [x, y] = [rid(), rid()];

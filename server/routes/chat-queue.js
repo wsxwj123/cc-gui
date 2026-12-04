@@ -86,10 +86,11 @@ function sendFailure(res, code) {
 /**
  * 四个处理函数 { queue, withdraw, promote, status },各为 (req, res) => Promise。
  * deps:
- *   procs              进程表(Map:进程号 → 进程状态对象,读 sessionId、pumpEnded)
+ *   procs              进程表(Map:进程号 → 进程状态对象,读 sessionId、pumpEnded、idle、cliPid)
  *   pushToBusySlot     (procs, request, { priority }) → { status, body }(同步;接口 3.1 第 1–5 步)
- *   ledger             { withdrawUuids, sessionHandoffs, handoffStateOf, handoffVerdictOf, isMessageWithdrawn }
- *   liveRegistration   (sessionId) → Promise<'live'|'unverified'|'none'>(命令行配置目录由调用方绑好)
+ *   ledger             { withdrawUuids, sessionHandoffs, handoffStateOf, handoffVerdictOf, isMessageWithdrawn, pendingHandoffs }
+ *   liveRegistration   (sessionId, { ownPids }) → Promise<'live'|'unverified'|'none'>(命令行配置目录由调用方绑好;
+ *                      ownPids = 本后端为这个会话起的、空闲的命令行进程号,它们的登记不算)
  *   sessionFileOf      (sessionId, cwd) → Promise<会话文件路径>(按命令行的目录名规则,与读历史同一个根目录)
  *   scanQueueEvidence  (filePath, uuids, { since }) → Promise<{ exists, processed:Set, cancelled:Set }>
  *   now                () → 毫秒
@@ -179,9 +180,17 @@ export function createQueueHandlers(deps) {
   }
 
   // 接口 3.0「会话安静」:返回第一个不满足的条件,都满足时 null。
+  // 第二批第 18 条:本后端的进程只在跑回合(非空闲;结果之后等输入预测 / 子代理收尾的那段 idle 仍为 false,也算)或持有无终态
+  // 交付编号(不论优先级)时算 'backend'。只剩空闲的常驻进程时不算 —— 否则会话有常驻进程就永远不安静,核对放回的条目卡在队列里;
+  // 它在命令行登记里的那一份按进程号(起进程时开发包报的 cliPid)认出是自己起的,也不当作 'cli'。没记下进程号的照常算登记。
   async function busyByOf(sessionId, file) {
-    for (const s of procs.values()) if (s && s.sessionId === sessionId && !s.pumpEnded) return 'backend';
-    const reg = await liveRegistration(sessionId);
+    const ownPids = [];
+    for (const [procId, s] of procs) {
+      if (!s || s.sessionId !== sessionId || s.pumpEnded) continue;
+      if (!s.idle || ledger.pendingHandoffs({ procId }).length > 0) return 'backend';
+      if (Number.isSafeInteger(s.cliPid) && s.cliPid > 0) ownPids.push(s.cliPid);
+    }
+    const reg = await liveRegistration(sessionId, { ownPids });
     if (reg === 'live') return 'cli';
     if (reg === 'unverified') return 'cli-unverified';
     let mtimeMs = null;

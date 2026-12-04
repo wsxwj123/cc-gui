@@ -102,6 +102,17 @@ await check('会话不符 → none,不查那份登记的进程', async (cfg) => 
   assert.deepEqual(f.calls, { isAlive: [], startTimeOf: [] });
 });
 
+await check('第二批第 18 条:ownPids 里的进程号(本后端自己起的命令行)不算:文件名是它的不打开,内容里的 pid 是它的也忽略', async (cfg) => {
+  const S = rid();
+  writeReg(cfg, '901.json', { pid: 901, sessionId: S, startedAt: T });
+  const f = fakeDeps(cfg, { alive: [901], starts: { 901: T } });
+  assert.equal(await reg.liveRegistration(S, { ...f.deps, ownPids: [901] }), 'none');
+  assert.deepEqual(f.calls, { isAlive: [], startTimeOf: [] });
+  writeReg(cfg, '902.json', { pid: 901, sessionId: S, startedAt: T });
+  assert.equal(await reg.liveRegistration(S, { ...fakeDeps(cfg, { alive: [901, 902], starts: { 901: T } }).deps, ownPids: new Set([901]) }), 'none');
+  assert.equal(await reg.liveRegistration(S, fakeDeps(cfg, { alive: [901, 902], starts: { 901: T } }).deps), 'live', '不给 ownPids 时照常');
+});
+
 console.log('[合并与边界]');
 await check('多份登记:有一份有效 → live;没有有效、有未验证 → unverified;其余忽略', async (cfg) => {
   const S = rid();

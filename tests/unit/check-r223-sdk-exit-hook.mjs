@@ -206,6 +206,17 @@ await check('服务端导入的开发包里仍是 `#x=()=>this.killAll()` 在 tr
   assert.equal(sigHooks.length, 0, `${why}:0.3.318 不自己处理 SIGTERM / SIGINT`);
 });
 
+await check('第二批第 18 条:开发包仍把选项 onProcessSpawned 交给起命令行的那一层、起进程后以进程号调用;chat.js 起命令行时传了它', async () => {
+  const req = createRequire(new URL('../../server/index.js', import.meta.url));
+  const entry = req.resolve('@anthropic-ai/claude-agent-sdk');
+  const src = fs.readFileSync(entry, 'utf8');
+  const why = '开发包升级后这条红了:核对接口的 busyBy 靠 onProcessSpawned 记下本后端起的命令行进程号(routes/chat.js;0.3.318 核对过,类型声明里没有这个选项)';
+  assert.match(src, /onProcessSpawned:[\w$]+\?\.onProcessSpawned/, why);
+  assert.match(src, /this\.options\.onProcessSpawned\([\w$]+\.pid,/, why);
+  const chatSrc = fs.readFileSync(new URL('../../server/routes/chat.js', import.meta.url), 'utf8');
+  assert.match(chatSrc, /onProcessSpawned: \(pid\) => \{/, 'chat.js 起命令行的选项里有 onProcessSpawned');
+});
+
 const failed = results.filter((ok) => !ok).length;
 console.log(`\ncheck-r223-sdk-exit-hook: ${results.length - failed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

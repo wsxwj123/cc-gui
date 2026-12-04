@@ -107,9 +107,10 @@ async function judgeRegistration(reg, isAlive, startTimeOf) {
  * 有没有命令行进程在为 sessionId 干活(接口 3.0、3.11)→ Promise 'live' | 'unverified' | 'none'。
  * 有一份有效登记 → 'live';没有有效的、有未验证的 → 'unverified';否则 'none'(登记目录不存在也是 'none')。
  * deps.configDir:命令行配置目录(与读历史同一个根,必填);isAlive(pid)、startTimeOf(pid) 可注入,默认按本机平台取。
+ * deps.ownPids:本后端自己起的命令行进程号(数组或 Set,可省);文件名或内容里的 pid 是其中之一的登记不算(第二批第 18 条)。
  * 列目录或读某份登记出错(不存在除外)→ 拒绝,调用方按「读取登记出错」处理。只读,不改、不删任何登记。
  */
-export async function liveRegistration(sessionId, { configDir, isAlive = processAlive, startTimeOf = processStartTime } = {}) {
+export async function liveRegistration(sessionId, { configDir, isAlive = processAlive, startTimeOf = processStartTime, ownPids = [] } = {}) {
   if (typeof configDir !== 'string' || !configDir) throw new TypeError('liveRegistration 需要 configDir');
   if (typeof sessionId !== 'string' || !sessionId) return 'none';
   const dir = path.join(configDir, 'sessions');
@@ -120,11 +121,14 @@ export async function liveRegistration(sessionId, { configDir, isAlive = process
     if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') return 'none';
     throw e;
   }
-  const files = entries.filter((d) => d.isFile() && REGISTRATION_NAME.test(d.name)).map((d) => path.join(dir, d.name));
+  const own = new Set([...(ownPids || [])].filter(isPid));
+  const files = entries
+    .filter((d) => d.isFile() && REGISTRATION_NAME.test(d.name) && !own.has(Number(d.name.slice(0, -'.json'.length))))
+    .map((d) => path.join(dir, d.name));
   const regs = await Promise.all(files.map(readRegistration));
   let unverified = false;
   for (const reg of regs) {
-    if (!reg || reg.sessionId !== sessionId) continue;
+    if (!reg || reg.sessionId !== sessionId || own.has(reg.pid)) continue;
     const verdict = await judgeRegistration(reg, isAlive, startTimeOf);
     if (verdict === 'live') return 'live';
     if (verdict === 'unverified') unverified = true;
