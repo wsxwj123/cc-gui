@@ -30,6 +30,11 @@ export const NATIVE_AUTO_DELETE = new RegExp(
 );
 // PowerShell 工具(仅 Windows;输入字段没取到样本):命令里出现删除类 cmdlet 或别名即算。
 export const PS_DELETE = /(?:^|[^\w-])(?:remove-item|ri|rm|rmdir|del|erase|rd)(?![\w-])/i;
+// PowerShell 认不准(9.10 第 20b 条,仅 Windows;Windows 上未实测,发版前兼容审查实测):命令行在「接受编辑」档按语法树取规范化后的命令名
+// 判放行,反引号转义(r`m、Re`move-Item)、& 调用运算符(& 'rm' a、& $cmd)、. 点调用(. rm a、.("rm") a)都能让命令名与原文不同,
+// 上面按原文认删除动词的正则认不出 → 含这些写法一律询问。& 不算调用运算符的写法:&&(连写)与 >&(2>&1 这类重定向);. 只认语句开头、
+// 后面跟空白、引号、$、括号、花括号、& 或 @ 的(.\x.ps1、./x、..\x 是路径,不算)。不用后行断言:前端也解析这个模块,老 WebKit 不支持。
+export const PS_UNCLEAR = /`|(?:^|[^&>])&(?!&)|(?:^|[;|\n{(]|&&)\s*\.(?=[\s'"$({&@])/;
 
 // 命令超过 64 KB 不做正则判断,一律按需要确认处理(正则代价有界,也防超长命令把要害藏在后面)。
 export const CONFIRM_COMMAND_MAX_BYTES = 64 * 1024;
@@ -49,11 +54,12 @@ export function isConfirmCommand(toolName, input) {
   const cmd = input?.command;
   if (typeof cmd !== 'string' || overLimit(cmd)) return true;
   if (DANGEROUS_BASH.test(cmd)) return true;
-  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : PS_DELETE.test(cmd);
+  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : (PS_DELETE.test(cmd) || PS_UNCLEAR.test(cmd));
 }
 
 /**
- * 「接受编辑」档执行前检查要拦下来问人的命令(钩子返回 ask):删除闭集与文件破坏项、PowerShell 删除动词、超长或形态未知的命令。
+ * 「接受编辑」档执行前检查要拦下来问人的命令(钩子返回 ask):删除闭集与文件破坏项、PowerShell 删除动词与认不准的写法(PS_UNCLEAR)、
+ * 超长或形态未知的命令。
  * 危险命令清单的其余项不在这里(原生会询问,见上面 OTHER_DANGEROUS_BASH 的注释)。
  */
 export function isHookConfirmCommand(toolName, input) {
@@ -61,7 +67,7 @@ export function isHookConfirmCommand(toolName, input) {
   const cmd = input?.command;
   if (typeof cmd !== 'string' || overLimit(cmd)) return true;
   if (FILE_DESTROY_BASH.test(cmd)) return true;
-  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : PS_DELETE.test(cmd);
+  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : (PS_DELETE.test(cmd) || PS_UNCLEAR.test(cmd));
 }
 
 // 档位宽窄(方案 9.1):规划 = 逐步确认 = 不打扰 < 接受编辑 < 自动 < 放任。认不出的档位返回 null。

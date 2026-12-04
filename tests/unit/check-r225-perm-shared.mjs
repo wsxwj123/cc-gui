@@ -184,5 +184,27 @@ check('第 20a 条前缀:长串前缀与选项仍是线性时间(删除闭集正
   }
 });
 
+// r225 9.10 第 20b 条:PowerShell 命令含反引号、& 调用运算符或语句以 . 点调用开头 → 「接受编辑」档一律询问(Windows 未实测,单测覆盖)。
+const psUnclearYes = ['r`m a.txt', 'Re`move-Item a.txt', "& 'rm' a.txt", '& ("Re"+"move-Item") a', '& $cmd a', '$x = & Get-Item a', 'Get-Date & Remove-Item a',
+  '. rm a.txt', '.("rm") a', ". 'Remove-Item' a", '.$cmd a', 'Get-Date; . Remove-Item a', '{ . rm a }', 'Write-Output "a`nb"', '&{ rm a }'];
+const psUnclearNo = ['Get-ChildItem', 'npm test 2>&1', 'npm test *>&1', 'cd x && npm test', '.\\build.ps1', './build.ps1', '..\\tools\\x.ps1', 'Write-Output .5',
+  'New-Item x -ItemType File', 'git status || echo fail', 'Get-Content a.txt | Select-String "x"'];
+check(`第 20b 条 PowerShell 认不准:${psUnclearYes.length} 条询问(强制确认)、${psUnclearNo.length} 条不受影响`, () => {
+  for (const c of psUnclearYes) {
+    assert.equal(m.PS_UNCLEAR.test(c), true, `应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), true, `执行前检查应拦:${JSON.stringify(c)}`);
+    assert.equal(m.isConfirmCommand('PowerShell', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
+    assert.deepEqual(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'PowerShell', toolInput: B(c) }),
+      { decision: 'ask', forcedConfirm: true, reason: m.HOOK_REASON_CONFIRM_DELETE }, `接受编辑档应 ask:${JSON.stringify(c)}`);
+  }
+  for (const c of psUnclearNo) {
+    assert.equal(m.PS_UNCLEAR.test(c), false, `不应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), false, `执行前检查不应拦:${JSON.stringify(c)}`);
+  }
+  for (const mode of ['dontAsk', 'bypassPermissions', 'default']) assert.equal(m.nativeModeHookDecision({ mode, toolName: 'PowerShell', toolInput: B('r`m a') }), null, `${mode} 不表态`);
+  assert.equal(m.isHookConfirmCommand('Bash', B('echo `pwd`')), false, '只管 PowerShell 工具;Bash 的反引号按命令替换另查');
+  assert.ok(!/\(\?<[=!]/.test(m.PS_UNCLEAR.source), '不用后行断言(前端老 WebKit 解析不了)');
+});
+
 if (failed) { console.log(`check-r225-perm-shared: ${failed} 项失败`); process.exit(1); }
 console.log('check-r225-perm-shared: 全部通过');
