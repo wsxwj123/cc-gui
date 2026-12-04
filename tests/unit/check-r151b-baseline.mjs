@@ -259,6 +259,7 @@ try {
         const hook = makePreToolUseHook(slot);
         for (const [i, input] of INPUTS.entries()) {
           if (thirdPartyProvider && mode === 'auto' && input?.tool_name === 'Bash') continue; // r151a 的规则域
+          if (mode === 'acceptEdits' && input?.tool_name === 'Bash' && /\brm\b/.test(input?.tool_input?.command || '')) continue; // r225 的规则域(接受编辑档删除命令询问,见 check-r225-native-hook)
           const out = await hook(input, 'toolu_r151b', { signal: new AbortController().signal });
           assert.deepEqual(out, CONTINUE, `${label} · makePreToolUseHook(${mode}, 第三方=${thirdPartyProvider}) · 输入 #${i}:放行`);
         }
