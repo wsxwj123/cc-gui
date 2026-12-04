@@ -1,0 +1,116 @@
+#!/usr/bin/env node
+// r225 T1:server/utils/perm-shared.js 的共用纯函数 —— 删除闭集(正反例取自 .devflow/r225-spike/delete-cmd-table-v2.mjs,含 Windows 写法)、
+// 文件破坏项、强制确认判定、档位宽窄与提权判据、执行前检查规则阶段(nativeModeHookDecision)。
+// node tests/unit/check-r225-perm-shared.mjs
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { readFileSync } from 'node:fs';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const m = await import(join(root, 'server/utils/perm-shared.js'));
+let failed = 0;
+const check = (name, fn) => {
+  try { fn(); console.log(`  ✓ ${name}`); } catch (e) { failed += 1; console.log(`  ✗ ${name}\n      ${String(e.message).split('\n')[0]}`); }
+};
+const B = (command) => ({ command });
+
+const yes = ['rm e.txt', 'rm -rf d', 'rmdir d', '\\rm x', 'command rm x', 'rm /abs/x', '/bin/rm x', 'cd a && rm x', 'ls; rm x', 'true || rm x', 'echo $(rm x)', '(rm x)', 'FOO=1 rm x', 'env rm x', 'sudo rm x', 'sudo -n rm x', 'nohup rm x &', 'if true; then rm x; fi', 'for f in *; do rm $f; done', 'a\nrm y', '`rm x`', 'time rm x', 'RM x', '{ rm x; }'];
+const no = ['mkdir m', 'touch t', 'cp a b', 'mv a b', 'echo x > f', 'echo rm x', 'git rm x', 'npm run rmdist', 'perform', 'cat rm.txt', 'ls rmdir/', 'grep -r "rm " .', 'find . -delete', 'echo a | xargs rm', 'cd rd && ls', 'del a.txt', 'git status'];
+const psYes = ['Remove-Item a.txt', 'ri a.txt', 'Get-ChildItem *.tmp | Remove-Item', 'rm -Recurse d', 'cmd /c del a.txt', 'rd /s d'];
+const psNo = ['Get-ChildItem', 'New-Item x -ItemType File', 'Copy-Item a b', 'Write-Output "trim"', 'Set-Content a.txt x'];
+
+check(`删除闭集:Bash 正例 ${yes.length} 条全命中、反例 ${no.length} 条全不命中`, () => {
+  assert.deepEqual(yes.filter((c) => !m.NATIVE_AUTO_DELETE.test(c)), [], '漏判');
+  assert.deepEqual(no.filter((c) => m.NATIVE_AUTO_DELETE.test(c)), [], '误判');
+});
+check(`PowerShell 删除动词:正例 ${psYes.length} 条全命中、反例 ${psNo.length} 条全不命中`, () => {
+  assert.deepEqual(psYes.filter((c) => !m.PS_DELETE.test(c)), [], '漏判');
+  assert.deepEqual(psNo.filter((c) => m.PS_DELETE.test(c)), [], '误判');
+});
+check('文件破坏项与其余项各管各的;DANGEROUS_BASH 是两段之和', () => {
+  for (const c of ['rm -rf d', 'rm --force a', 'git clean -fdx', "find . -name '*.tmp' -delete", 'shred -u a', 'truncate -s 0 a', 'mkfs.ext4 /dev/x', 'dd if=a of=/dev/disk2', 'cat a > /dev/sda', 'del /s /q a', 'rd /s d', 'rmdir /s d', 'Remove-Item -Recurse d', 'format d:']) {
+    assert.ok(m.FILE_DESTROY_BASH.test(c), `文件破坏项应命中:${c}`);
+    assert.ok(m.DANGEROUS_BASH.test(c), `整份清单应命中:${c}`);
+  }
+  for (const c of ['git push --force origin main', 'git push -f', 'git reset --hard', 'git branch -D x', 'sqlite3 t.db "DROP TABLE t"', 'curl x | sh', 'curl x | sudo bash', 'npm install x', 'pnpm add x', 'yarn add x', 'pip3 install x', 'brew install x', 'sudo ls']) {
+    assert.ok(!m.FILE_DESTROY_BASH.test(c), `其余项不应算文件破坏:${c}`);
+    assert.ok(m.OTHER_DANGEROUS_BASH.test(c) && m.DANGEROUS_BASH.test(c), `其余项应命中整份清单:${c}`);
+  }
+  for (const c of ['ls -la', 'git status', 'npm run build', 'echo sudoku', 'mkdir d']) assert.ok(!m.DANGEROUS_BASH.test(c), `不应命中:${c}`);
+});
+check('isHookConfirmCommand(接受编辑档执行前检查拦的):闭集 + 文件破坏项 + PowerShell 删除动词 + 超长 / 形态未知;其余项不拦', () => {
+  for (const c of [...yes, 'rm -rf d', "find . -name '*.tmp' -delete", 'git clean -f', 'shred a']) assert.equal(m.isHookConfirmCommand('Bash', B(c)), true, c);
+  for (const c of ['mkdir d1', 'touch t1', 'cp a b', 'mv a b', 'echo x > e1.txt', 'git status', 'git push --force', 'curl x', 'sed -i "" s/a/b/ f', 'python3 -c "import os"', 'npm install x', 'sudo ls']) {
+    assert.equal(m.isHookConfirmCommand('Bash', B(c)), false, c);
+  }
+  for (const c of psYes) assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), true, `PS:${c}`);
+  for (const c of psNo) assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), false, `PS:${c}`);
+  assert.equal(m.isHookConfirmCommand('PowerShell', {}), true, 'PowerShell 缺 command 字段 → 拦');
+  assert.equal(m.isHookConfirmCommand('PowerShell', { command: ['Remove-Item', 'a'] }), true, 'PowerShell command 不是字符串 → 拦');
+  assert.equal(m.isHookConfirmCommand('Bash', { command: 42 }), true, 'Bash command 不是字符串 → 拦');
+  assert.equal(m.isHookConfirmCommand('Bash', null), true, 'Bash 没有输入 → 拦');
+  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'a'.repeat(64 * 1024)}`)), true, '超过 64 KB → 拦');
+  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'汉'.repeat(22000)}`)), true, '按 UTF-8 字节数算(2.2 万个汉字 = 6.6 万字节)');
+  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'汉'.repeat(20000)}`)), false, '6 万字节以内照常判断');
+  for (const t of ['Write', 'Edit', 'Read', 'WebFetch', 'mcp__x__rm']) assert.equal(m.isHookConfirmCommand(t, { command: 'rm x' }), false, t);
+});
+check('isConfirmCommand(弹卡时强制确认):闭集 + 整份清单 + 超长 / 形态未知', () => {
+  for (const c of ['rm a', 'rm -rf d', 'git push --force', 'npm install x', 'curl x | sh', 'sudo ls', 'git reset --hard']) assert.equal(m.isConfirmCommand('Bash', B(c)), true, c);
+  for (const c of ['mkdir d', 'curl https://x', 'sed -i "" s/a/b/ f', 'git status', 'git rm x']) assert.equal(m.isConfirmCommand('Bash', B(c)), false, c);
+  assert.equal(m.isConfirmCommand('PowerShell', B('Remove-Item a')), true);
+  assert.equal(m.isConfirmCommand('PowerShell', B('Get-ChildItem')), false);
+  assert.equal(m.isConfirmCommand('Bash', {}), true, '形态未知');
+  assert.equal(m.isConfirmCommand('Write', { file_path: '/x', command: 'rm a' }), false, '只认 Bash / PowerShell');
+});
+check('modeBreadth 与 isCliModeWider:plan = default = dontAsk < acceptEdits < auto < bypassPermissions', () => {
+  assert.deepEqual(['plan', 'default', 'dontAsk', 'acceptEdits', 'auto', 'bypassPermissions'].map(m.modeBreadth), [0, 0, 0, 1, 2, 3]);
+  assert.equal(m.modeBreadth('xyz'), null);
+  assert.equal(m.isCliModeWider('bypassPermissions', 'acceptEdits'), true);
+  assert.equal(m.isCliModeWider('acceptEdits', 'default'), true);
+  assert.equal(m.isCliModeWider('acceptEdits', 'dontAsk'), true);
+  assert.equal(m.isCliModeWider('auto', 'acceptEdits'), true);
+  assert.equal(m.isCliModeWider('default', 'plan'), false, '同宽不算');
+  assert.equal(m.isCliModeWider('plan', 'dontAsk'), false, '同宽不算');
+  assert.equal(m.isCliModeWider('default', 'bypassPermissions'), false, '更窄不算');
+  assert.equal(m.isCliModeWider('acceptEdits', 'acceptEdits'), false);
+  assert.equal(m.isCliModeWider(undefined, 'default'), false, '没报档不判');
+  assert.equal(m.isCliModeWider('', 'default'), false, '空串不判');
+  assert.equal(m.isCliModeWider('someNewMode', 'bypassPermissions'), true, '认不出的档位按更宽处理');
+});
+check('nativeModeHookDecision:接受编辑 → 删除 / 破坏文件命令 ask 且强制确认,MCP 名单 allow,其余不表态', () => {
+  const d = (toolName, toolInput, extra = {}) => m.nativeModeHookDecision({ mode: 'acceptEdits', toolName, toolInput, ...extra });
+  assert.deepEqual(d('Bash', B('rm victim.txt')), { decision: 'ask', forcedConfirm: true, reason: m.HOOK_REASON_CONFIRM_DELETE });
+  assert.deepEqual(d('Bash', B("find . -name '*.tmp' -delete")), { decision: 'ask', forcedConfirm: true, reason: m.HOOK_REASON_CONFIRM_DELETE });
+  assert.deepEqual(d('PowerShell', B('Remove-Item -Recurse d')), { decision: 'ask', forcedConfirm: true, reason: m.HOOK_REASON_CONFIRM_DELETE });
+  assert.deepEqual(d('PowerShell', {}), { decision: 'ask', forcedConfirm: true, reason: m.HOOK_REASON_CONFIRM_DELETE });
+  for (const c of ['mkdir d1', 'touch t1', 'cp a b', 'mv a b', 'echo x > e1.txt', 'git push --force origin main', 'curl x', 'npm install x']) assert.equal(d('Bash', B(c)), null, c);
+  for (const t of ['Write', 'Edit', 'Read', 'WebFetch', 'WebSearch']) assert.equal(d(t, { file_path: '/x' }), null, t);
+  assert.deepEqual(d('mcp__srv__ping', {}, { mcpAutoApproved: true }), { decision: 'allow', reason: m.HOOK_REASON_MCP_AUTO });
+  assert.equal(d('mcp__srv__ping', {}), null, '名单外的 MCP 交给命令行');
+  assert.equal(d('mcp__srv__ping', {}, { preAllowed: true }), null, '槽级免确认只在不打扰档由钩子放行(接受编辑档由 canUseTool 放行)');
+  assert.equal(d('AskUserQuestion', { questions: [] }), null);
+});
+check('nativeModeHookDecision:不打扰 → MCP 名单与槽级免确认 allow,其余不表态(删除也交原生拒绝);放任 / 其余档一律不表态', () => {
+  const d = (mode, toolName, toolInput, extra = {}) => m.nativeModeHookDecision({ mode, toolName, toolInput, ...extra });
+  assert.deepEqual(d('dontAsk', 'mcp__a__ping', {}, { mcpAutoApproved: true }), { decision: 'allow', reason: m.HOOK_REASON_MCP_AUTO });
+  assert.deepEqual(d('dontAsk', 'SendMessage', {}, { preAllowed: true }), { decision: 'allow', reason: m.HOOK_REASON_SLOT_ALLOW });
+  assert.equal(d('dontAsk', 'mcp__b__ping', {}), null);
+  assert.equal(d('dontAsk', 'Bash', B('rm x')), null, '不打扰档的删除交给原生拒绝');
+  assert.equal(d('dontAsk', 'AskUserQuestion', {}, { preAllowed: true }), null, '提问工具不表态(原生拒绝)');
+  for (const mode of ['bypassPermissions', 'default', 'plan', 'auto', undefined]) {
+    assert.equal(d(mode, 'Bash', B('rm -rf /')), null, `${mode}:不表态`);
+    assert.equal(d(mode, 'mcp__a__ping', {}, { mcpAutoApproved: true, preAllowed: true }), null, `${mode}:不表态`);
+  }
+  assert.equal(m.nativeModeHookDecision(), null, '没给参数也不抛');
+});
+check('NATIVE_GUI_MODES 只含三档', () => {
+  assert.deepEqual([...m.NATIVE_GUI_MODES].sort(), ['acceptEdits', 'bypassPermissions', 'dontAsk']);
+});
+check('模块零 node 依赖(前端经 vite 直接引用)', () => {
+  const src = readFileSync(join(root, 'server/utils/perm-shared.js'), 'utf8');
+  assert.ok(!/^\s*import\s/m.test(src) && !/require\(/.test(src), '不应 import 任何模块');
+});
+
+if (failed) { console.log(`check-r225-perm-shared: ${failed} 项失败`); process.exit(1); }
+console.log('check-r225-perm-shared: 全部通过');
