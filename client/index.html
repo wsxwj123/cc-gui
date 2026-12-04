@@ -14,9 +14,8 @@
     <link rel="apple-touch-icon" href="/icons/icon-512.png" />
     <title>CC-GUI</title>
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>✦</text></svg>" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,300;0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=DM+Sans:ital,wght@0,300;0,400;0,500;0,600;1,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+    <!-- 字体(Newsreader、DM Sans、JetBrains Mono)由 src/index.css 开头的 @font-face 从本机 /fonts/ 加载(r224)。
+         这里不要再加外链字体样式表:它会挡住页面脚本,外网不回应时首页一直不显示。 -->
     <!-- Aggressive cache buster: kills any stale ServiceWorker or CacheStorage
          entry the moment the user opens the page. This is here because users
          repeatedly reported "I refreshed but nothing changed" — browser kept
