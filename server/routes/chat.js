@@ -9,7 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { query, AbortError } from '@anthropic-ai/claude-agent-sdk';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
-import { findSessionFile, readSessionTitles, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile } from '../services/session-reader.js';
+import { findSessionFile, readSessionTitles, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence } from '../services/session-reader.js';
 import { dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
 import { buildAlwaysAllowUpdates, buildDirAuthUpdates } from '../utils/permission-rules.js';
 import { stripInheritedProviderEnv } from '../utils/provider-env.js';
@@ -36,7 +36,9 @@ import { isGiven, isMessageUuid, isMessageWithdrawn, markMessageWithdrawn, messa
 // r217 S0:cleanChildEnv / stripHostClaudeEnv 搬到 utils/child-env.js;这里照旧导出,原有的导入方不用改。
 import { cleanChildEnv, stripHostClaudeEnv } from '../utils/child-env.js';
 export { cleanChildEnv, stripHostClaudeEnv };
-import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, registerSlot, unregisterSlot, withdrawUuidsOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf } from '../services/handoff-ledger.js';
+import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWithoutLifecycle, registerSlot, unregisterSlot, withdrawUuidsOfSlot, withdrawPendingOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf, handoffStateOf, sessionHandoffs, withdrawUuids as withdrawSessionUuids } from '../services/handoff-ledger.js';
+import { liveRegistration } from '../services/cli-session-registry.js';
+import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 
 // T2: 回合完成 WS 通知。前端切走会话时 SSE fetch 已被 abort(I4 渲染隔离的
@@ -117,6 +119,47 @@ export function isMainAgentTurnActivity(m) {
     default:
       return false;
   }
+}
+
+// r223(接口 3.6):每个进程一个标记 mark,判命令行开始处理一条排队消息(command_lifecycle started)时是另起了新一轮('turn')
+// 还是并入当前这一轮('absorbed')。进程启动时与每次 result 后为 'idle';主 agent 顶层的 assistant / user / stream_event /
+// tool_progress 置 'activity';其余消息不改。started:idle → turn 且置 'turnStarted'(同时出队合成一轮的几条都是 turn);
+// turnStarted → turn;activity → absorbed(工具边界并入)、mark 不变。纯函数,返回 { mark, kind },不是 started 时 kind 为 null。
+export function queueStartKind(mark, event) {
+  const current = mark === 'turnStarted' || mark === 'activity' ? mark : 'idle';
+  if (!event || typeof event !== 'object') return { mark: current, kind: null };
+  if (event.type === 'result') return { mark: 'idle', kind: null };
+  if (event.type === 'command_lifecycle') {
+    if (event.state !== 'started') return { mark: current, kind: null };
+    return current === 'activity' ? { mark: current, kind: 'absorbed' } : { mark: 'turnStarted', kind: 'turn' };
+  }
+  if (!event.parent_tool_use_id && ['assistant', 'user', 'stream_event', 'tool_progress'].includes(event.type)) return { mark: 'activity', kind: null };
+  return { mark: current, kind: null };
+}
+
+// r223(接口 3.5、3.6):退出流程第 ① 步(chat-queue.js 的 releaseQueuedForShutdown)正在撤回的编号。消息泵给它们的 cancelled 推送带
+// closing:true,页面据此把条目转核对、不直接重发(后端正在退出,孤儿命令行可能还在跑)。只在退出时写入,进程随即结束,不用回收。
+const releasingForShutdown = new Set();
+
+// r223(接口 3.6、3.7):消息泵每条消息调一次。按 queueStartKind 更新 slot.queueMark;later 编号开了新一轮 → slot.queuedTurn
+// (「排队回合在跑」,POST /api/chat 据此回 409),这一轮的 result 到了清掉。lifecycle = 这条生命周期在账本里的记录
+// (noteLifecycle 的返回,没登记过为 null):有记录且知道会话时返回要经全局推送通道发的 queue-lifecycle,否则 null。
+export function trackQueueLifecycle(slot, procId, m, lifecycle) {
+  const { mark, kind } = queueStartKind(slot.queueMark, m);
+  slot.queueMark = mark;
+  if (m?.type === 'result') slot.queuedTurn = false;
+  if (!lifecycle) return null;
+  // 第二批第 22 条:回合中途不带优先级推入(⚡ 并入、steer)、没赶上工具边界而在这一轮之后单独成轮的(pushToBusySlot 记在
+  // slot.midTurnPushes),开始后同样算「排队回合在跑」。不按优先级一律记:POST /api/chat 自己的提问同样登记在账本里、同样有
+  // started(判为 turn),一律记会把用户自己的回合也当成排队回合,同会话新消息就不能再按改动前的规则接管卡住的回合。
+  const midTurn = slot.midTurnPushes instanceof Set && slot.midTurnPushes.has(lifecycle.uuid);
+  if (m.state === 'started' && kind === 'turn' && (lifecycle.priority === 'later' || midTurn)) slot.queuedTurn = true;
+  if (midTurn && m.state !== 'queued') slot.midTurnPushes.delete(lifecycle.uuid); // 已开始(并入或成轮)或有终态:不再需要
+  if (!lifecycle.sessionId) return null;
+  return {
+    type: 'queue-lifecycle', sessionId: lifecycle.sessionId, pid: String(procId), uuid: lifecycle.uuid, state: m.state,
+    ...(m.state === 'started' ? { kind } : {}),
+  };
 }
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -631,6 +674,10 @@ export function reuseModeWithoutDeferral(reuseMode, { slotCompatKey, reuseKey, s
 // r214:会话常驻关、只为后台任务留着的空闲进程,手上的后台任务都结束以后先留这么久再关输入(见 handleChatPost 里的 armBgTaskCloseGrace):
 // 命令行通常紧接着自己起一轮通知回合,宽限覆盖"任务结束 → 通知回合第一条内容到达"这一段。
 export const BG_TASK_CLOSE_GRACE_MS = 30 * 1000;
+
+// r223 修:会话常驻关的进程因交付账本里还有无终态的排队编号而保持空闲(finalize 的 holdForQueued)的上限。正常时命令行在上一轮
+// 之后约 5 毫秒就开始它们(调研 R4),等这么久还没有生命周期事件 → 照改动前关输入(命令行先跑完排着的再退出),见 closeIdleWithoutBgTasks。
+export const QUEUED_IDLE_HOLD_MAX_MS = 60 * 1000;
 
 // r214:槽是否在上面那段收尾宽限里。宽限定时器挂在 idleTimer 上,同一个句柄另记进 bgGraceTimer;复用、复活、收尾转空闲、进程结束
 // 都会清掉或换掉 idleTimer,宽限随之结束,不会残留。export 仅为可单测。
@@ -1229,7 +1276,8 @@ function broadcastLiveTasks(slot, liveIds, settled, added) {
 // r217(接口 3.0.2):向交付账本登记这个进程的原生撤回。冷启时查询对象还没建(首条消息先进输入队列),
 // 所以调用时才取 slot.query;cancelAsyncMessage 与 request 只在运行时存在、类型声明里没有,缺了就抛错(账本按「未确认」处理)。
 // 新会话在 system/init 拿到会话编号后再登记一次(合并),账本据此认「属于本会话」。
-function registerLedgerSlot(procId, slot) {
+// export 仅为可单测(check-r223-stop-queued.mjs)。
+export function registerLedgerSlot(procId, slot) {
   registerSlot(procId, {
     sessionId: slot.sessionId || null,
     cancel: (uuid) => {
@@ -1240,7 +1288,12 @@ function registerLedgerSlot(procId, slot) {
     interruptCancelQueued: () => {
       const q = slot.query;
       if (!q || typeof q.request !== 'function') throw new Error('查询对象没有 request 方法');
-      return Promise.resolve(q.request({ subtype: 'interrupt', cancel_queued: true })).then((r) => r?.response ?? r);
+      const receipt = Promise.resolve(q.request({ subtype: 'interrupt', cancel_queued: true })).then((r) => r?.response ?? r);
+      // r223 修:请求发出后在槽上换一份记号(被拒时标 failed);hard 停回合撤回时据此判那一下中断发没发出,发出了就不再补发普通中断。
+      const sent = { failed: false };
+      slot.cancelQueuedInterrupt = sent;
+      receipt.catch(() => { sent.failed = true; });
+      return receipt;
     },
   });
 }
@@ -2610,6 +2663,19 @@ async function handleChatPost(req, res) {
       : { ok: false, code: 'CHAT_SESSION_BUSY', error: '会话正在运行' });
     return 'handled';
   };
+  // r223(接口 3.7):同会话有进程「排队回合在跑」或持有无终态 later 编号 → 409 queued-turn-running,不等待、不中止(那一轮是
+  // 命令行自己开始的,中止了不能重发;页面把这条消息排进队列)。内部回合(跨会话自动处理)照它的约定回 409 CHAT_SESSION_BUSY,
+  // 由调度退回排队、之后重判(别的 409 代码会被结算成没开始、不再自动重试)。
+  const rejectQueuedWork = () => {
+    if (internal) return rejectSessionBusy();
+    if (messageUuid && isMessageWithdrawn(messageUuid)) return rejectWithdrawn();
+    // r223 小修:与 rejectSessionBusy 一样给该会话记「用户在等」—— 这条消息排进页面队列、等这一轮结束后发出;这期间跨会话调度
+    // 不在这个会话上起新的自动回合,免得排队那一轮一结束就被自动处理抢在用户的消息前面。
+    if (sessionId) noteUserWaiting(sessionId);
+    dropTurnRecord(turnRecord);
+    res.status(409).json(queueErrorBody('queued-turn-running'));
+    return 'handled';
+  };
   // r216:判断会话是否正忙之前先查撤回登记(会话正忙时用撤回的编号发送,同样回撤回);也免得入口钩子为一条不会发出的消息
   // 认领一次性凭据。之后复用与冷启两处推入前还各查一次(与推入在同一段同步代码里)。
   if (messageUuid && isMessageWithdrawn(messageUuid)) return rejectWithdrawn();
@@ -2621,6 +2687,8 @@ async function handleChatPost(req, res) {
   if (sessionId && !internal && sessionHeldByInternalTurn(sessionId)) return rejectSessionBusy();
   // r151q 第 9 项 (c):用户在等的这段时间,内部回合退回排队(跨会话调度本身已按"目标忙"不投,这里兜住竞态)。
   if (sessionId && internal && userWaitingOnSession(sessionId)) return rejectSessionBusy();
+  // r223(接口 3.7):排队回合在跑或持有无终态 later 编号 → 409,放在入口钩子之前(不为一条不发出的消息认领跨会话凭据)。
+  if (sessionId && sessionHasQueuedWork(activeProcesses, sessionId)) return rejectQueuedWork();
 
   // r151b X.1.9:/chat 路由入口改写位(没挂接 = 跳过,不多 await)。拒绝 → 撤掉本回合记录、回它给的应答、不起进程;
   // 改写 → 本回合推给模型的内容换成它给的(R13 指纹仍按请求原文算,同 clientTurnId 重发照旧命中上面的记录)。
@@ -3027,7 +3095,20 @@ async function handleChatPost(req, res) {
     if (lingering && queuedDrain && slotUsable(lingering)) lingering = null;
     // r151q 第 9 项:强制中止之前最后核对一次 —— 绝不中止对方(用户请求不中止内部回合,含它只差输入预测的收尾窗;
     // 内部回合不中止用户回合)。要中止的正是内部回合自己的槽、又还没进入关闭 → 让出(409),不中止。
-    const abortForbidden = heldByOther() || (!internal && !!lingering?.internalTurn && !lingering.closing);
+    const abortForbiddenNow = () => heldByOther() || (!internal && !!lingering?.internalTurn && !lingering.closing);
+    let abortForbidden = abortForbiddenNow();
+    // r223(接口 3.7):强制中止之前先撤回它交给命令行、还没有终态的编号:逐条 cancelAsyncMessage(并行,整体最多 1.5 秒),不发带
+    // cancel_queued 的中断 —— 这里要先知道排队那一轮有没有开始(见 started 就不中止、回 409),带 cancel_queued 的中断在得知之前就会
+    // 把命令行刚开始的那一轮打断(hard 停回合照旧用它)。中止只留 enqueue、命令行不再处理它们(调研 R5);先撤回,它们有 cancelled
+    // 终态,页面转回本地待发(调研 R19)。撤回让出过事件循环,回来按同一条件再核对一次。
+    const lingeringQueued = lingering && !abortForbidden ? pendingHandoffs({ procId: lingering.runId }) : [];
+    if (lingeringQueued.length) {
+      const withdrawn = await withdrawUuidsOfSlot(lingering.runId, lingeringQueued);
+      // r223 修:撤回期间命令行已开始其中的消息(started),或撤回后会话又有排队回合在跑 / 无终态 later 编号(撤回让出过事件循环)
+      // → 不中止旧进程:那一轮已经开始,中止了不能重发。用户请求回 409 queued-turn-running(记「用户在等」),内部回合回 CHAT_SESSION_BUSY。
+      if (withdrawn.started.length || sessionHasQueuedWork(activeProcesses, sessionId)) return rejectQueuedWork();
+      abortForbidden = abortForbiddenNow();
+    }
     if (lingering && abortForbidden) return rejectSessionBusy();
     if (lingering) {
       // 走到这里 lingering 已经过活 shell 保护:要么没有活 shell,要么活 shell 但已发起中止、等满 4 秒
@@ -3049,6 +3130,8 @@ async function handleChatPost(req, res) {
   // r217(接口 3.3):会话有有效回退点(3.0.6)→ 这次冷启动从回退点续接、不复用常驻进程。没有回退点文件(或格式不合格)时
   // 不读会话记录、不多 await,执行顺序与改动前相同。
   const rewindPoint = sessionId && wellFormedRewindPoint(sessionId) ? await liveRewindPointForSend(sessionId) : null;
+  // r223(接口 3.7):入口钩子、读图、读回退点这几处让出过事件循环,进复用与等待段之前再判一次(从这里到复用块选中进程没有 await)。
+  if (sessionId && sessionHasQueuedWork(activeProcesses, sessionId)) return rejectQueuedWork();
   if (sessionId && rewindPoint) {
     // 先关掉本会话的常驻空闲进程(做法同复用块里的 'close'),由等待段等它退出;等待期间在忙的进程转成空闲的,同样关掉再等一遍
     // (两遍的结构同下面 r199 的主流程,只是把复用换成关闭)。之后照常过建进程前的硬闸、冷启动。
@@ -3197,6 +3280,12 @@ async function handleChatPost(req, res) {
     cronPendingDelete: false,
     // 同一 slot 内的 steer 本地接纳回执。随 slot 完整 dispose 释放；不做 TTL/跨进程复用。
     steerReceipts: new Map(),
+    // r223(接口 3.6、3.7):判 started 是新一轮还是并入的标记(见 queueStartKind);排队回合在跑(later 编号开的这一轮,到它的 result 为止)。
+    queueMark: 'idle',
+    queuedTurn: false,
+    cliPid: null,            // r223 第二批第 18 条:开发包起的命令行进程号(onProcessSpawned),核对接口排除自己的登记用
+    cliInitSeen: false,      // r223 第三批第 27 条:进程是否已输出过 system/init(之前不按能力表判旧版,见 pushToBusySlot)
+    cancelQueuedInterrupt: null, // r223 修:最近一次带 cancel_queued 的中断的记号(registerLedgerSlot 发出时置,hard 停回合读)
     // r151q 第 9 项 (a):本回合是不是内部回合(跨会话自动处理)且还在跑。复用开新回合时重写,回合收尾时清掉。
     internalTurn: !!internal,
     // 本回合来源('internal' = 跨会话自动处理 / 'user'),只在开回合时写:回合收尾后主 agent 复活续跑,据此把 internalTurn 写回。
@@ -3304,6 +3393,10 @@ async function handleChatPost(req, res) {
     additionalDirectories: [...dirSet].sort(),
     abortController: abort,
     stderr: (d) => { const t = String(d).trim(); if (t) deliverLine(slot, JSON.stringify({ type: 'stderr', text: t })); },
+    // r223 第二批第 18 条:记下这个进程起的命令行的进程号。核对接口据此认出命令行登记(<配置目录>/sessions/<pid>.json)里哪一份
+    // 是本后端自己起的空闲常驻进程,不当作别处在跑的命令行。开发包 0.3.318 在起进程后同步调用这个选项(类型声明里没有它,
+    // 由单测 check-r223-sdk-exit-hook 钉住);开发包不再调用时 cliPid 留空,登记照常算(核对偏保守,不会误放行)。
+    onProcessSpawned: (pid) => { if (Number.isSafeInteger(pid) && pid > 0) slot.cliPid = pid; },
   };
   if (effort && VALID_EFFORTS.has(effort)) options.effort = effort;
   if (budget) options.maxBudgetUsd = budget;
@@ -3414,6 +3507,15 @@ async function handleChatPost(req, res) {
   const closeIdleWithoutBgTasks = () => {
     if (!slot.idle || slot.keepAlive || slot.closing || slot.pumpEnded) return false;
     if (hasFreshLiveTask(slot.liveTasks, Date.now())) return false;
+    // r223(接口 3.7 ③):还有交给命令行、没有终态的排队消息(finalize 的 holdForQueued)→ 不关:关了输入命令行会先把它们跑完再退,
+    // 那一轮的输出没有接流的空闲段可接。调用方照旧再挂一次检查,编号都有终态(开始了 / 撤回了)后照常关。
+    // r223 修:为它们保持空闲(从 finalize 转空闲时记的 finishedAt 算)超过 QUEUED_IDLE_HOLD_MAX_MS 仍没有终态 → 照改动前关输入,
+    // 记一行日志(进程号与编号个数,不含消息内容)。
+    const queuedCount = pendingHandoffs({ procId }).length;
+    if (queuedCount) {
+      if (Date.now() - (slot.finishedAt || 0) < QUEUED_IDLE_HOLD_MAX_MS) return false;
+      console.warn(`[chat] proc ${procId}: ${queuedCount} queued message(s) still pending after ${QUEUED_IDLE_HOLD_MAX_MS / 1000}s idle, closing input`);
+    }
     if (slot.idleTimer) { clearTimeout(slot.idleTimer); slot.idleTimer = null; }
     slot.closing = true;
     try { input.close(); } catch {}
@@ -3469,7 +3571,11 @@ async function handleChatPost(req, res) {
     // 新消息进排队)。转空闲后新消息经复用块沿用这个进程(键与常驻开关都没变时按照常复用,见 reuseModeWithoutDeferral);后台任务
     // 都结束、收尾宽限过后关(armBgTaskCloseGrace)。
     const holdForBgTasks = !slot.keepAlive && hasFreshLiveTask(slot.liveTasks, Date.now());
-    if ((slot.keepAlive || holdForBgTasks) && slot.sessionId && !slot.closing && !slot.pumpEnded) {
+    // r223(接口 3.7 ③):常驻关、但交付账本里还有交给这个进程、没有终态的排队消息时同样转空闲、不关输入:命令行在这一轮之后
+    // 会自己开始它们(经复活守卫记新的一段、另起接流);关了输入它会先跑完再退,那一轮的输出接不上流。编号都有终态后,
+    // 那一轮自己的收尾(或下面挂上的检查,见 closeIdleWithoutBgTasks)照常关。
+    const holdForQueued = !slot.keepAlive && pendingHandoffs({ procId }).length > 0;
+    if ((slot.keepAlive || holdForBgTasks || holdForQueued) && slot.sessionId && !slot.closing && !slot.pumpEnded) {
       slot.idle = true;
       slot.finishedAt = Date.now();
       deliverLine(slot, JSON.stringify({ type: 'done', exitCode: 0 }));
@@ -3596,8 +3702,19 @@ async function handleChatPost(req, res) {
         armStall(); // 任何入站消息=上游还活着,重置静默计时
         noteTurnFirstLine(slot); // R13:进程开口了 = 初始化完成,撤掉 15s 超时表(每回合只认第一条)
         const line = JSON.stringify(m);
-        if (m.type === 'command_lifecycle') noteLifecycle(m); // r217:生命周期状态记进交付账本(接口 3.0.2)
-        if (m.type === 'system' && m.subtype === 'init' && Array.isArray(m.capabilities)) slot.cliCapabilities = m.capabilities; // r217:停回合据此判能不能发 cancel_queued(接口 3.4)
+        // r217:生命周期状态记进交付账本(接口 3.0.2)。r223(接口 3.6、3.7):登记过的编号推 queue-lifecycle;later 编号开了新一轮
+        // 记「排队回合在跑」。进程空闲时 started 照下面的复活守卫立即转忙(isMainAgentTurnActivity 认 started),不等模型输出。
+        const lifecycle = m.type === 'command_lifecycle' ? noteLifecycle(m) : null;
+        const queuePush = trackQueueLifecycle(slot, procId, m, lifecycle);
+        if (queuePush) broadcast(queuePush.state === 'cancelled' && releasingForShutdown.has(queuePush.uuid) ? { ...queuePush, closing: true } : queuePush);
+        // r217:停回合据此判能不能发 cancel_queued(接口 3.4)。r223 第三批第 27 条:init 到了就记下、并记能力表(init 里没有能力表记为
+        // 空表);能力表不含 msg_lifecycle_v1(旧版命令行)→ 这个进程在 init 之前收下的 later 编号不会有终态,账本里标出来
+        // (判「会话忙」与挡新回合时不算,核对按会话文件判)。冷启动时命令行先输出钩子事件、这条消息的生命周期,init 要晚几秒。
+        if (m.type === 'system' && m.subtype === 'init') {
+          slot.cliInitSeen = true;
+          slot.cliCapabilities = Array.isArray(m.capabilities) ? m.capabilities : [];
+          if (!slot.cliCapabilities.includes('msg_lifecycle_v1')) markLaterWithoutLifecycle(procId);
+        }
         if (m.type === 'system' && m.subtype === 'init') rewindStartPending = false; // r217(接口 3.3):吐出 init 即过了启动阶段
         // r217(接口 3.3):这一轮收到 result 后复查回退点,无效即删(没有回退点文件时只做一次存在检查;启动阶段的错误结果由下面删回退点)
         if (m.type === 'result' && !rewindStartPending && slot.sessionId) void recheckRewindPointAfterResult(slot.sessionId);
@@ -4342,6 +4459,16 @@ export function findBusySlot(procs, sessionId) {
   return null;
 }
 
+// r223(接口 3.7):同会话有进程「排队回合在跑」(slot.queuedTurn,泵没结束;含第二批第 22 条默认优先级单独成轮的那一轮),
+// 或交付账本里有属于这个会话、无终态、所在进程泵没结束的
+// later 编号(这一轮之后命令行会自己开始它们)→ true。POST /api/chat 据此回 409 queued-turn-running,不进等待段。
+// 第三批第 27 条:init 之前交给旧版命令行(init 表明不发消息生命周期事件)的 later 编号不会有终态,不算(excludeNoLifecycle)。
+export function sessionHasQueuedWork(procs, sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return false;
+  for (const s of procs.values()) if (s && s.sessionId === sessionId && s.queuedTurn && !s.pumpEnded) return true;
+  return pendingHandoffs({ sessionId, priority: 'later', excludeNoLifecycle: true }).length > 0;
+}
+
 const STEER_SESSION_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const STEER_UUID_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|steer-[a-z0-9-]+)$/;
 
@@ -4364,33 +4491,93 @@ export function acceptSteer(procs, request) {
     }
     return { status: 200, body: { ok: true, accepted: true, duplicate: true, pid: String(pid) } };
   }
-  // r217(接口 3.0.2,回合中并入这一处推入点):①查撤回登记 → ②记交付账本 → ③推入,整个函数是同步的。
-  if (isMessageWithdrawn(request.uuid)) return { status: 409, body: messageWithdrawnBody() };
-  const hit = findBusySlot(procs, request.sessionId);
-  if (!hit) {
+  // r223 小修:账本里已有这个编号、但它没有开始也没被撤回,收下它的进程又已结束(消息随进程丢了,回执也随进程没了)→ 恢复改动前
+  // 的做法:撤掉旧记录、按原流程再推一次(接口 3.12:/api/chat/steer 的应答与改动前相同;没有在跑的回合时照改动前回 no-active-turn)。
+  // 已登记撤回的不动账本(应答照旧是撤回;核对接口仍按账本记录判)。其余重号(进程还活着、或已开始 / 已撤回)仍由 pushToBusySlot 回
+  // queue-id-conflict。不改 pushToBusySlot:它被排队交付与 ⚡ 并入共用,那两处的重号判定不变。
+  // 第二批第 20 条:只在旧记录的会话与这次请求的相同(或旧记录没记会话)时撤旧重推。属于别的会话 → 不动它,由 pushToBusySlot 回
+  // queue-id-conflict:撤掉了,那个会话核对这条时就从「按账本判」变成「按会话文件判」,可能判成没发出去而重发。
+  const prior = handoffStateOf(request.uuid);
+  if (prior.known && !prior.slotAlive && handoffVerdictOf(request.uuid) === null && !isMessageWithdrawn(request.uuid)
+    && (!prior.sessionId || prior.sessionId === request.sessionId)) {
+    // r223 修:先确认有可推入的在跑回合,再撤旧记录重推(到 pushToBusySlot 之间没有让出点,它找到的是同一个进程)。没有在跑的回合
+    // → 照改动前回 no-active-turn,旧记录不动:页面转本地待发,核对接口仍能按它判这条消息的去向。
+    if (!findBusySlot(procs, request.sessionId)) {
+      return { status: 409, body: { ok: false, code: 'no-active-turn', error: '当前没有可并入的回合' } };
+    }
+    abortHandoff(request.uuid);
+  }
+  // r217(接口 3.0.2,回合中并入这一处推入点):①查撤回登记 → ②记交付账本 → ③推入,整段同步。r223 起由 pushToBusySlot 做
+  // (不带 priority:默认档即"同回合工具边界折叠",见 findBusySlot 上方注释),这里只把它的应答换回并入接口自己的文案。
+  const result = pushToBusySlot(procs, request);
+  if (result.status === 200) {
+    // 推入成功后同步再找一次就是刚推入的那个进程(中间没有让出点,进程状态没变)。
+    const hit = findBusySlot(procs, request.sessionId);
+    if (hit) {
+      if (!(hit.slot.steerReceipts instanceof Map)) hit.slot.steerReceipts = new Map();
+      hit.slot.steerReceipts.set(request.uuid, request.content);
+    }
+    return { status: 200, body: { ok: true, accepted: true, duplicate: false, pid: result.body.pid } };
+  }
+  if (result.body?.code === 'no-active-turn') {
     return { status: 409, body: { ok: false, code: 'no-active-turn', error: '当前没有可并入的回合' } };
   }
+  if (result.status === 500) {
+    return { status: 500, body: { ok: false, code: 'steer-acceptance-unknown', error: '并入结果无法确认' } };
+  }
+  // 409 CHAT_MESSAGE_WITHDRAWN 与改动前相同;账本里已有这个编号、收下它的进程还活着,或它已开始 / 已撤回 → 409 queue-id-conflict
+  // (r223:这样的编号不再交给命令行第二次;进程已结束、没开始也没撤回的见上面,照改动前再推)。
+  return result;
+}
+
+/**
+ * r223(接口 3.1 第 1–5 步、3.11):把一条消息推给这个会话在跑的回合,返回 { status, body }(文案按接口 3.1)。
+ * /api/chat/queue 带 priority:'later';/api/chat/steer(经 acceptSteer)与 ⚡ 并入(/api/chat/queue/promote 第 ② 步)不带。
+ * 依次:查撤回登记 → 查交付账本重号(不论哪个会话)→ findBusySlot → 带 later 时命令行不发消息生命周期事件则拒(第二批第 17 条)
+ * → 带 later 时在跑的是跨会话自动回合则拒 → 记账本 → 推入。
+ * 整个函数没有 await:查撤回登记与推入在同一段同步代码里,与回退判定互斥(同 r217 的推入点)。
+ */
+export function pushToBusySlot(procs, request, { priority = null } = {}) {
+  if (isMessageWithdrawn(request.uuid)) return { status: 409, body: messageWithdrawnBody() };
+  if (handoffStateOf(request.uuid).known) return { status: 409, body: queueErrorBody('queue-id-conflict') };
+  const hit = findBusySlot(procs, request.sessionId);
+  if (!hit) return { status: 409, body: queueErrorBody('no-active-turn') };
+  // r223 第二批第 17 条:排队交付靠命令行的消息生命周期事件认出这条消息的去向(核对、收尾、拦 POST /api/chat 都按它)。收这条的
+  // 进程启动时 system/init 的能力表不含 msg_lifecycle_v1(旧版命令行;init 里没有能力表同样按不含)→ 不记账本、不推入,应答带进程号,
+  // 页面把条目留在本地排队、这一轮结束后由排空发出,对这个进程不再交付。不带 priority 的推入(⚡ 并入、steer)不看能力表。
+  // 第三批第 27 条:只在进程已输出过 init 时这样判。还没输出 init(冷启动,命令行已在从标准输入收消息并排队)→ 照常推入、记账本;
+  // init 随后表明是旧版时,消息泵把这类编号标成不会有终态(markLaterWithoutLifecycle)。
+  if (priority === 'later' && hit.slot.cliInitSeen === true
+    && !(Array.isArray(hit.slot.cliCapabilities) && hit.slot.cliCapabilities.includes('msg_lifecycle_v1'))) {
+    return { status: 409, body: { ...queueErrorBody('native-queue-unsupported'), pid: String(hit.pid) } };
+  }
+  if (priority === 'later' && hit.slot.internalTurn) return { status: 409, body: queueErrorBody('internal-turn') };
   const msg = {
     type: 'user',
     // r193:pushContent 是改写后的内容(带图片块的数组);回执仍按原字符串 request.content 记与比对。
     message: { role: 'user', content: request.pushContent ?? request.content },
     parent_tool_use_id: null,
-    // ⑤不传 priority(见 findBusySlot 上方注释):实测默认档即"同回合工具边界折叠"。
     uuid: request.uuid,
   };
-  beginHandoff(request.uuid, { sessionId: request.sessionId, procId: hit.pid });
+  // 不带优先级时消息里没有这个字段(并入实测靠"不传");'later' = 这一轮之后另起一轮,同时排着的合成一轮(调研 R1)。
+  if (priority) msg.priority = priority;
+  beginHandoff(request.uuid, { sessionId: request.sessionId, procId: hit.pid, priority });
   try {
     if (!hit.slot.input.push(msg)) {
       abortHandoff(request.uuid); // 输入队列已关:消息没交给命令行
-      return { status: 409, body: { ok: false, code: 'no-active-turn', error: '当前没有可并入的回合' } };
+      return { status: 409, body: queueErrorBody('no-active-turn') };
     }
   } catch {
     abortHandoff(request.uuid);
-    return { status: 500, body: { ok: false, code: 'steer-acceptance-unknown', error: '并入结果无法确认' } };
+    return { status: 500, body: queueErrorBody('queue-acceptance-unknown') };
   }
-  if (!(hit.slot.steerReceipts instanceof Map)) hit.slot.steerReceipts = new Map();
-  hit.slot.steerReceipts.set(request.uuid, request.content);
-  return { status: 200, body: { ok: true, accepted: true, duplicate: false, pid: String(hit.pid) } };
+  // 第二批第 22 条:不带优先级的这条若没赶上工具边界,命令行会在这一轮之后让它单独成轮;记下编号,那一轮开始时
+  // trackQueueLifecycle 据此记「排队回合在跑」(开始或有终态后删掉)。
+  if (!priority) {
+    if (!(hit.slot.midTurnPushes instanceof Set)) hit.slot.midTurnPushes = new Set();
+    hit.slot.midTurnPushes.add(request.uuid);
+  }
+  return { status: 200, body: { ok: true, accepted: true, pid: String(hit.pid) } };
 }
 
 // 独立路由(照 /chat/permission-mode 形态:按 sessionId 找 slot → 直接对 slot 动作),
@@ -4421,6 +4608,41 @@ export async function handleSteerPost(req, res, procs = activeProcesses) {
   }
 }
 router.post('/chat/steer', (req, res) => handleSteerPost(req, res));
+
+// ── r223:回合进行中的排队消息交给命令行自带的队列(接口 3.1–3.4)────────────────────────────
+// 处理函数在 chat-queue.js(依赖全部注入,单测用假对象);挂在本路由器上,与其他 /api 路由同一套来源校验与鉴权。
+// 命令行配置目录与读历史同一个根目录(~/.claude);会话文件按请求给的工作区路径、用读历史共用的目录名规则得出。
+const cliConfigDir = () => pathJoin(homedir(), '.claude');
+const queueHandlers = createQueueHandlers({
+  procs: activeProcesses,
+  pushToBusySlot,
+  ledger: { withdrawUuids: withdrawSessionUuids, sessionHandoffs, handoffStateOf, handoffVerdictOf, isMessageWithdrawn, pendingHandoffs },
+  liveRegistration: (sessionId, { ownPids } = {}) => liveRegistration(sessionId, { configDir: cliConfigDir(), ownPids }),
+  sessionFileOf: async (sessionId, cwd) => {
+    const projectsDir = pathJoin(cliConfigDir(), 'projects');
+    const { name } = await resolveProjectDirName(cwd, { projectsDir });
+    return pathJoin(projectsDir, name, `${sessionId}.jsonl`);
+  },
+  scanQueueEvidence,
+  now: () => Date.now(),
+  // 读图组装照 /api/chat/steer(handleSteerPost):同步判断要不要读图,只有要读时才返回 Promise。
+  prepareContent: (content, { body, sessionId }) => {
+    const plan = planTurnContent(content, () => steerModelFor(body, sessionId, activeProcesses));
+    return plan.read ? readTurnImages(plan.text) : plan;
+  },
+});
+router.post('/chat/queue', (req, res) => queueHandlers.queue(req, res));
+router.post('/chat/queue/withdraw', (req, res) => queueHandlers.withdraw(req, res));
+router.post('/chat/queue/promote', (req, res) => queueHandlers.promote(req, res));
+router.post('/chat/queue/status', (req, res) => queueHandlers.status(req, res));
+
+// r223(接口 3.5):退出流程第 ① 步的依赖,server/index.js 登记 releaseQueuedForShutdown(chat-queue.js)时传入。
+// 进程表的键就是交付账本里的进程号(runId 恒等于 pid)。
+export const queueShutdownDeps = {
+  procs: activeProcesses,
+  ledger: { pendingHandoffs, withdrawUuidsOfSlot },
+  markClosing: (uuids) => { for (const uuid of uuids) releasingForShutdown.add(uuid); },
+};
 
 // ── r198 转到后台(回合进行中把前台命令转到后台,等同终端里的 Ctrl+B)───────────────────────
 // 用的是 SDK 的 Query.backgroundTasks(toolUseId):被挡住的工具调用马上拿到「在后台运行」的结果,这一轮接着走,
@@ -5172,9 +5394,11 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
   // 进程(子代理是 CLI 进程内循环,进程死即全停)。input.close 同步延后——它与 interrupt
   // 共用 stdin 通道,立即关会把刚发的 interrupt 请求截断。
   // express.json 全局挂载:无 body → {} → hard=false,老调用方向后兼容(选择性)。
+  const stopMarksBefore = { turn: slot.turnStopRequested, runtime: slot.runtimeTurn?.stopRequested }; // r223 修:空闲分支什么都不做时还原用
   if (slot.runtimeTurn) slot.runtimeTurn.stopRequested = true; // r151b:回合结束通知报 stopped 用(没挂接时没有 runtimeTurn)
   slot.turnStopRequested = true; // r151q:同一件事记在槽上(没挂接也有),续跑时据此不再按跨会话回合挡用户
   slot.stoppedSegment = activitySegment(slot); // r198:被停的是哪一段活动(/agents/active 下发,页面的停止闩锁据此解除)
+  const stopSegment = slot.stoppedSegment; // r223:选择性路径的兜底到点时与它比对(下一次停止会改写槽上那个字段,这里留一份)
   const hard = flags.hard === true;
   // r217(接口 3.4):停回合带 cancelQueued 且命令行支持时,中断换成带 cancel_queued 的那一种(由路由传入);不传时与改动前相同。
   const sendInterrupt = typeof flags.interrupt === 'function' ? flags.interrupt : () => slot.query?.interrupt?.();
@@ -5189,6 +5413,10 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
   // hadTasks 口径不变(= liveTasks 非空):它决定 idle 快路径与 2s/3s 窗长,keptTasks 必须计入,
   // 否则"只剩跨回合后台任务"会被当成无任务而直接 input.close() 关掉进程(连坐)。
   const hadTasks = shellTasks.length + stoppableTasks.length + keptTasks.length > 0;
+  // r223(接口 3.7):交付账本里交给这个进程、还没有终态(既没开始也没撤回)的编号 —— 回合中排着的消息。普通中断不取消它们,
+  // 命令行停下这一轮后约 5 毫秒就自己开始(调研 R4)。停回合请求自带 cancel_queued 中断(r217 cancelQueued,flags.interrupt)
+  // 时那一下中断就把它们取消了,不算(接口 3.7 末条:r217 的 cancelQueued 不变)。没有这类编号时下面两条路径与改动前相同。
+  const queuedAtStop = typeof flags.interrupt !== 'function' && pendingHandoffs({ procId: pid }).length > 0;
 
   // 停止时清掉本会话挂起的交互卡片(Ask/计划/授权):它们等在后端的裸 Promise 上,停止链路原来
   // 完全不碰 → 会话停了卡片却残留在最前方(用户实报)。dropPendingForSession 会 settle 那些
@@ -5210,33 +5438,56 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
         try { slot.query?.stopTask?.(tid)?.catch?.(() => {}); } catch {}
       }
     }
-    // 空闲 slot 且无在飞任务:直接关流即退(原逻辑)。带活后台任务的 idle slot 不走此快路——
-    // CLI 为在飞任务保活不退(Stop hook background_tasks 证据),须走下方 stopTask+窗口+abort。
-    if (slot.idle && !hadTasks) {
-      try { slot.input?.close(); } catch {}
+    // r223(接口 3.7):下面这段(关流 / 中断 + 兜底,原样未改)包成 finishHardStop。有排队消息时先撤回再调它:关了输入命令行会先把
+    // 排着的消息跑完再退、中止则让它们只留 enqueue(调研 R5);先撤回,它们就有 cancelled 终态,页面转回本地待发(调研 R19)。
+    // 撤回方式:命令行声明了 interrupt_cancel_queued_v1 且有 request 方法 → 带 cancel_queued 的中断(同时停下这一轮),否则逐条
+    // cancelAsyncMessage;整体最多 1.5 秒。撤回的返回值不说明中断发没发,所以之后照常发自己的中断、挂兜底。停回合请求自带
+    // 带 cancel_queued 的中断时那一下中断就是撤回,不重复(queuedAtStop 为假)。没有排队消息时同步走完,与改动前相同。
+    // r223 修:兜底比对的回合代数在停止请求到达时取下(改动前它与中断同在这段同步代码里;有排队消息时 finishHardStop 等撤回之后才跑)。
+    const hardEpoch = slot.turnEpoch | 0;
+    // cancelQueuedSent:撤回时经账本发出的带 cancel_queued 的中断留在槽上的记号(见 registerLedgerSlot),没发出为 null。
+    const finishHardStop = (cancelQueuedSent = null) => {
+      // 空闲 slot 且无在飞任务:直接关流即退(原逻辑)。带活后台任务的 idle slot 不走此快路——
+      // CLI 为在飞任务保活不退(Stop hook background_tasks 证据),须走下方 stopTask+窗口+abort。
+      if (slot.idle && !hadTasks) {
+        try { slot.input?.close(); } catch {}
+        return;
+      }
+      // r223 修(接口 3.7「中断改发 cancel_queued 版本」):那一下中断已发出、没被拒 → 它就是这次停止的中断(同时停下这一轮),
+      // 不再发第二次普通中断;走逐条撤回、它没发出或已被拒 → 照旧发自己的中断。之后才被拒的不补发,下面的兜底到点没停稳照样中止。
+      if (!cancelQueuedSent || cancelQueuedSent.failed) {
+        try { sendInterrupt()?.catch?.(() => {}); } catch {}
+      }
+      slot.stopTimer = setTimeout(() => {
+        // H2:回合已被复用推进(turnEpoch 变了)→ 这个兜底属于上一回合,no-op,绝不 abort 新回合。
+        if ((slot.turnEpoch | 0) !== hardEpoch) return;
+        slot.stopTimer = null;
+        // 优雅收尾判据:pumpEnded(泵已收尾)或【stop 之后】到达过 result(interrupt 生效,
+        // 回合已以 interrupted result 停住)。两个坑都躲开(fable 审计):① 不能只看
+        // pumpEnded——子代理回合 / 开了输入预测的回合 result 后有 4s 关流去抖,窗内恒 false,
+        // interrupt 成功也被硬杀;② 不能看"到过任何 result"——子代理回合的中间 result 在
+        // stop 前早已出现,会误判已停而放跑还在继续的回合。
+        // 第三个坑:后台化子代理时 interrupt 秒回的 result 会满足前半判据,但后台任务活在
+        // CLI 进程内不经父流、进程没死。加 liveTasks.size===0 门控:仅当 stopTask 触发的
+        // stopped notification 已泵到、薄记清空,才认优雅退出;仍有活任务=没停净→abort 杀整个
+        // CLI 进程。无后台任务时 size===0 恒真=原判据,逐字节一致。
+        const settled = slot.pumpEnded || (slot.lastResultAt && slot.lastResultAt >= stopAt);
+        const noLiveTasks = !slot.liveTasks || slot.liveTasks.size === 0;
+        if (settled && noLiveTasks) return;
+        try { slot.abort?.abort(); } catch {}
+        try { slot.input?.close(); } catch {}
+      }, hadTasks ? 3000 : 2000);
+    };
+    if (queuedAtStop) {
+      const useInterrupt = !!slot.cliCapabilities?.includes('interrupt_cancel_queued_v1') && typeof slot.query?.request === 'function';
+      const markBefore = slot.cancelQueuedInterrupt;
+      // 撤回结束后看槽上的记号换没换:换了 = 这次撤回发出了带 cancel_queued 的中断(撤回期间别的请求发的同样停下了这一轮)
+      const sentMark = () => (useInterrupt && slot.cancelQueuedInterrupt && slot.cancelQueuedInterrupt !== markBefore ? slot.cancelQueuedInterrupt : null);
+      withdrawPendingOfSlot(pid, { useInterrupt }).then(() => finishHardStop(sentMark()), () => finishHardStop(sentMark()))
+        .catch((e) => console.warn(`[chat] stop(${pid}): hard stop after withdrawing queued messages failed: ${e?.message || e}`));
       return { ok: true };
     }
-    try { sendInterrupt()?.catch?.(() => {}); } catch {}
-    const hardEpoch = slot.turnEpoch | 0;
-    slot.stopTimer = setTimeout(() => {
-      // H2:回合已被复用推进(turnEpoch 变了)→ 这个兜底属于上一回合,no-op,绝不 abort 新回合。
-      if ((slot.turnEpoch | 0) !== hardEpoch) return;
-      slot.stopTimer = null;
-      // 优雅收尾判据:pumpEnded(泵已收尾)或【stop 之后】到达过 result(interrupt 生效,
-      // 回合已以 interrupted result 停住)。两个坑都躲开(fable 审计):① 不能只看
-      // pumpEnded——子代理回合 / 开了输入预测的回合 result 后有 4s 关流去抖,窗内恒 false,
-      // interrupt 成功也被硬杀;② 不能看"到过任何 result"——子代理回合的中间 result 在
-      // stop 前早已出现,会误判已停而放跑还在继续的回合。
-      // 第三个坑:后台化子代理时 interrupt 秒回的 result 会满足前半判据,但后台任务活在
-      // CLI 进程内不经父流、进程没死。加 liveTasks.size===0 门控:仅当 stopTask 触发的
-      // stopped notification 已泵到、薄记清空,才认优雅退出;仍有活任务=没停净→abort 杀整个
-      // CLI 进程。无后台任务时 size===0 恒真=原判据,逐字节一致。
-      const settled = slot.pumpEnded || (slot.lastResultAt && slot.lastResultAt >= stopAt);
-      const noLiveTasks = !slot.liveTasks || slot.liveTasks.size === 0;
-      if (settled && noLiveTasks) return;
-      try { slot.abort?.abort(); } catch {}
-      try { slot.input?.close(); } catch {}
-    }, hadTasks ? 3000 : 2000);
+    finishHardStop();
     return { ok: true };
   }
 
@@ -5249,9 +5500,21 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
   // 置了会毒化 slot(回合收尾即关进程,shell 任务被连坐)。无 shell 时照旧彻底关闭。
   // A1:跨回合后台子代理(keptTasks)与 shell 同处理 —— 保留它却让进程关掉等于白留。
   const keptCount = shellTasks.length + keptTasks.length;
-  if (!keptCount) slot.closing = true;
+  // r223(接口 3.7 ①):有排队消息(queuedAtStop)时同样不置关闭:被停那一轮的结果到了照常转空闲、给流发 done(常驻关时见 finalize
+  // 的 holdForQueued),命令行随后开始的排队那一轮经复活守卫记新的一段、另起接流。置了关闭,被停那一段收尾就关输入,排队那一轮
+  // 的输出接在被停那一段后面,页面卡在「正在停止」。
+  if (!keptCount && !queuedAtStop) slot.closing = true;
   if (slot.idle) {
     if (!hadTasks) {
+      // r223:空闲、有排队消息(命令行马上就开始它们)→ 不关流、什么都不做;关了输入它会先跑完再退,同样没有空闲段可接。
+      if (queuedAtStop) {
+        // r223 修:这次停止什么都没停,上面置的两个停止标记还原成请求到达前的值,免得带进命令行随后开始的排队那一轮(续跑时据
+        // turnStopRequested 不写回跨会话标记、被停那一段的结果判据也看它;回合结束通知据 runtimeTurn.stopRequested 报 stopped)。
+        // stoppedSegment 不还原:排队那一轮开始后段号变了,页面据它解除这个进程号的停止闩锁、照常接流;还原成没有,页面会一直跳过它。
+        slot.turnStopRequested = stopMarksBefore.turn;
+        if (slot.runtimeTurn) slot.runtimeTurn.stopRequested = stopMarksBefore.runtime;
+        return { ok: true };
+      }
       // idle 无任务:直接关流即退(closing 已置,=hard 同分支=改动前行为)。
       try { slot.input?.close(); } catch {}
       return { ok: true };
@@ -5304,6 +5567,17 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
         && Date.now() - (t.createdAt || 0) < LIVE_TASK_FRESH_MS) liveCrossEpoch++;
     }
     if (settled && liveStoppable === 0) return;
+    // r223(接口 3.7 ②):停止之后进程已开始新的一段活动(活动段号变了:命令行在被停那一轮之后自己开始了排着的消息,调研 R4;
+    // 或别的续跑)→ 不中止:那一轮已经开始,中止了不能重发。它起的任务与被停那一轮同一回合代数,会被上面计进 liveStoppable。
+    // 改为对停止时已在跑、当时发过 stopTask、到现在还没停下的任务再发一次 stopTask,记一行日志;用户可用「停止后台 N」全停。
+    // r223 修:只在停止时本进程有无终态排队编号(queuedAtStop)时这样做;没有排队消息时兜底与改动前完全相同(风险 5.1 的取舍只针对排队那一轮)。
+    if (queuedAtStop && activitySegment(slot) !== stopSegment) {
+      for (const tid of stoppableTasks) {
+        if (slot.liveTasks?.has(tid)) { try { slot.query?.stopTask?.(tid)?.catch?.(() => {}); } catch {} }
+      }
+      console.warn(`[chat] stop(${pid}): queued turn started, abort skipped`);
+      return;
+    }
     if (shouldSuppressAbort({ liveShell, liveCrossEpoch, allTasks })) {
       // 存在活 shell / 跨回合后台子代理 → 永不 abort(abort 杀整个 CLI 进程,它们连坐、
       // 不可恢复)。本回合子代理若没停净,接受"不优雅"代价;要全杀走 hard(进程管理区)。

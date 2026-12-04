@@ -402,11 +402,53 @@ fn parse_json_string_field(json: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-// P1: 退出时杀整棵后端进程树。child.kill() 只杀 node 本身,node 再 spawn 的
-// claude / 终端(Windows cmd)会变孤儿 —— 用户报告"退出 GUI 后 cmd 还开着"。
-// Windows 用 taskkill /T 杀树;unix 上 node 死后 claude 子进程会因管道断开退出,
-// 再补杀监听端口的残留进程兜底。
+// r223(接口 3.5):先发 SIGTERM 后等多久再强制结束后端。后端收到 SIGTERM 先撤回各命令行进程排着的消息
+// (最多 1500 毫秒),再结束终端子进程并退出。
+#[cfg(not(target_os = "windows"))]
+const BACKEND_TERM_GRACE: Duration = Duration::from_millis(2000);
+
+// 非 Windows:向本实例起的后端发 SIGTERM,轮询 try_wait 最多 grace;在时限内退出返回 true。
+// 已退出(被回收过)的不再按进程号发信号 —— 进程号可能已被别的进程复用。发信号用系统 kill 命令,不引新依赖。
+#[cfg(not(target_os = "windows"))]
+fn terminate_and_wait(child: &mut Child, grace: Duration) -> bool {
+    match child.try_wait() {
+        Ok(Some(_)) => return true,
+        Ok(None) => {}
+        Err(_) => return false,
+    }
+    let sent = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !sent {
+        return false;
+    }
+    let start = Instant::now();
+    while start.elapsed() < grace {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+// P1: 退出时结束后端。child.kill() 只杀 node 本身,node 再 spawn 的 claude / 终端(Windows cmd)
+// 会变孤儿 —— 用户报告"退出 GUI 后 cmd 还开着"。
+// Windows 用 taskkill /F /T 结束整棵进程树(命令行一侧排着的消息随之丢失,页面的本地副本按核对放回),不变。
+// 非 Windows:node 被强制结束时,它起的 claude 子进程不会因管道断开退出,而是成为孤儿,把手上这一轮
+// 和排着的消息跑完才退出(r223 调研 R17、R20)。所以先发 SIGTERM,让后端撤回排着的消息再自行退出
+// (r223 接口 3.5),最多等 2000 毫秒,仍未退出再 child.kill() 强制结束。
 fn kill_backend_tree(child: &mut Child) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        if terminate_and_wait(child, BACKEND_TERM_GRACE) {
+            return;
+        }
+        log_startup("[tauri] backend still running 2000ms after SIGTERM — force killing");
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -1023,13 +1065,16 @@ fn stale_backend_owned_by_us(_app: &tauri::AppHandle, _port: u16) -> bool {
 // 杀掉占用指定端口的进程(尽力而为)。只在已确认该端口是 claude-gui server(backend_healthy)
 // 但版本不符时调用,所以杀的就是那个 stale server,不会误伤别的程序。失败则降级:下面的
 // spawn 循环会跳过仍被占的 6677,改用 6678…(功能正常,只是端口变)。
+// r223 第二批第 23 条:非 Windows 发 SIGINT(不是 SIGTERM)。后端收到 SIGINT 先撤回各命令行进程排着的消息,再结束终端等子进程并
+// 退出,不摘开发包结束命令行进程的 exit 监听 —— 旧后端起的命令行随它一起结束,不会成为新后端进程表里没有、界面上停不掉的孤儿
+// (与改动前相同)。SIGTERM 只留给退出应用(kill_backend_tree / terminate_port_backend)。等待与强制结束的规则不变。
 fn kill_stale_backend(port: u16) {
     // C6:加 -sTCP:LISTEN —— 不加会列出所有「连着」该端口的进程(含浏览器/curl 等客户端),
     // stale kill 时可能误杀正连着调试的客户端进程。只杀真正 LISTEN 在该端口的 server。
     #[cfg(not(target_os = "windows"))]
     let result = Command::new("sh")
         .arg("-c")
-        .arg(format!("lsof -ti tcp:{port} -sTCP:LISTEN | xargs kill -TERM"))
+        .arg(format!("lsof -ti tcp:{port} -sTCP:LISTEN | xargs kill -INT"))
         .status();
     #[cfg(target_os = "windows")]
     let result = {
@@ -1070,6 +1115,27 @@ fn kill_port_tree(port: u16) {
     if let Err(e) = result {
         log_startup(&format!("[tauri] kill_port_tree({port}) failed: {e}"));
     }
+}
+
+// r223(接口 3.5):退出时按端口结束复用的后端(S1:不是本实例起的,拿不到 Child)。非 Windows 先向 LISTEN 在该端口的
+// 进程发 SIGTERM,等端口释放最多 2000 毫秒,仍占用再走 kill_port_tree(SIGKILL);端口已空闲时什么都不做。
+// Windows 不变,直接 kill_port_tree。
+fn terminate_port_backend(port: u16) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let result = Command::new("sh")
+            .arg("-c")
+            .arg(format!("lsof -ti tcp:{port} -sTCP:LISTEN | xargs kill -TERM"))
+            .status();
+        if let Err(e) = result {
+            log_startup(&format!("[tauri] terminate_port_backend({port}) failed: {e}"));
+        }
+        if wait_until_free(port, BACKEND_TERM_GRACE) {
+            return;
+        }
+        log_startup(&format!("[tauri] port {port} still occupied 2000ms after SIGTERM — force killing"));
+    }
+    kill_port_tree(port);
 }
 
 // 等端口释放(kill 后 TCP socket 不会立刻关闭)。释放成功返回 true。
@@ -1425,7 +1491,7 @@ pub fn run() {
                     // 6677 当孤儿(BackendPort 记新端口,退出只杀新端口 → 6677 永久残留)。
                     // 没释放就升级到 kill_port_tree(SIGKILL + LISTEN 过滤)再等一次。
                     if !wait_until_free(DEFAULT_BACKEND_PORT, Duration::from_secs(5)) {
-                        log_startup("[tauri] 6677 still occupied after TERM — escalating to force kill");
+                        log_startup("[tauri] 6677 still occupied after SIGINT — escalating to force kill");
                         kill_port_tree(DEFAULT_BACKEND_PORT);
                         wait_until_free(DEFAULT_BACKEND_PORT, Duration::from_secs(3));
                     }
@@ -1608,9 +1674,9 @@ pub fn run() {
                         kill_backend_tree(&mut child);
                     }
                     // S1: 复用的 server(本实例没 spawn,上面 take 不到)按端口补杀,
-                    // 否则 Windows 选"完全退出"后旧 server 的 cmd 仍留着。
+                    // 否则 Windows 选"完全退出"后旧 server 的 cmd 仍留着。r223:非 Windows 先发 SIGTERM。
                     if let Some(port) = *window.app_handle().state::<BackendPort>().0.lock().unwrap() {
-                        kill_port_tree(port);
+                        terminate_port_backend(port);
                     }
                 }
                 // W: 移动 / 缩放时低频自动落盘,覆盖不经过 Exit 的退出路径(见 autosave 注释)。
@@ -1635,7 +1701,7 @@ pub fn run() {
                         kill_backend_tree(&mut child);
                     }
                     if let Some(port) = *app_handle.state::<BackendPort>().0.lock().unwrap() {
-                        kill_port_tree(port);
+                        terminate_port_backend(port);
                     }
                 }
                 // 层级修复②(macOS):点 Dock 图标重开 —— 原来完全没处理,窗口被别的窗口

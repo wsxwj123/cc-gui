@@ -24,7 +24,8 @@ const isQueuedAttachment = (r) => isNumbered(r) && r.type === 'attachment' && r.
 // 并入编号:attachment.source_uuid,没有(或为空)时取附件自己的 uuid(与开发包把它转成消息时取的编号一致)。
 const foldIdOf = (r) => (typeof r.attachment?.source_uuid === 'string' && r.attachment.source_uuid) ? r.attachment.source_uuid : r.uuid;
 
-function isPromptLine(r) {
+/** 提问行(r217 接口 3.0.1)。r223 起读历史的 mergedUuids 与核对证据(session-reader.js)也用这一份。 */
+export function isPromptLine(r) {
   if (!isObj(r) || r.type !== 'user' || r.isMeta === true || r.isCompactSummary === true) return false;
   const content = r.message?.content;
   let text;
@@ -287,12 +288,37 @@ export function planNativeRewind({ records, sdkMessages, displayed, params, seen
       if (hits.length > 1 || promptLines > 1) return fail(ERR_AMBIGUOUS);
       kind = 'turn'; target = recordOf(idx, anchor); dStart = hits[0];
     } else {
+      // r223(接口 3.8):命令行把排着的几条合成一个提问时,提问行只用最后一条的编号,其余几条的交付编号记在它的
+      // mergedSendUuids。锚点是这样的编号、且那条提问行在 L 中 → 按那条提问行 turn 定位(回退以合批行为单位);
+      // 这样的提问行多于一条(按记录行数,与上面数提问行同一口径)→ 歧义。
+      const merged = [];
+      for (const r of idx.list) {
+        if (!isNumbered(r) || !isPromptLine(r) || !Array.isArray(r.mergedSendUuids) || !r.mergedSendUuids.includes(anchor)) continue;
+        const i = L.findIndex((m) => m.uuid === r.uuid);
+        if (i >= 0) merged.push(i);
+      }
+      if (merged.length > 1) return fail(ERR_AMBIGUOUS);
+      if (merged.length === 1) {
+        kind = 'turn'; dStart = merged[0]; target = recordOf(idx, L[dStart].uuid); targetUuid = target.uuid;
+      }
+    }
+    if (!kind) {
       const att = idx.queuedPosOf.has(anchor) ? idx.list[idx.queuedPosOf.get(anchor)] : null;
       const iFold = att ? L.findIndex((m) => m.isQueuedCommand === true && (m.uuid === att.uuid || m.uuid === foldIdOf(att))) : -1;
       if (iFold >= 0) {
         kind = 'fold'; fold = att; dStart = iFold;
       } else {
-        const pos = idx.posOf.get(anchor) ?? idx.queuedPosOf.get(anchor);
+        let pos = idx.posOf.get(anchor) ?? idx.queuedPosOf.get(anchor);
+        if (pos === undefined) {
+          // r223:锚点只在不在 L 中的提问行的 mergedSendUuids 里(那条提问行在已回退掉的分支上,或在最近一次压缩之前)
+          // → 结果与直接用那条提问行自己的编号作锚点相同;这样的提问行多于一条(按记录行数,与上面同一口径)→ 歧义。
+          const carriers = idx.list.filter((r) => isNumbered(r) && isPromptLine(r) && Array.isArray(r.mergedSendUuids) && r.mergedSendUuids.includes(anchor));
+          if (carriers.length > 1) return fail(ERR_AMBIGUOUS);
+          if (carriers.length === 1) {
+            targetUuid = carriers[0].uuid;
+            pos = idx.posOf.get(targetUuid) ?? idx.queuedPosOf.get(targetUuid);
+          }
+        }
         if (pos === undefined) kind = 'absent';
         else if (pos >= idx.segStart) return fail(ERR_NOT_FOUND);
         else if (pos === idx.firstPromptPos) { kind = 'first'; dStart = 0; }

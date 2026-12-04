@@ -49,17 +49,20 @@ const queued = (over = {}) => ({ queueId: 'q-2', text: '后面排队的', queued
 
 console.log('— A 队首为什么不能并入(steerBlockReason 真值表) —');
 
-check('[修前应红] 队首 accepted + 后面有可见条目 → 原因码 accepted(不是笼统的"不能并入")', () => {
-  const list = [inflight(), queued()];
+// r223 改写本条:旧 accepted 只在加载时出现、当场转为已交付待核对或人工复核(接口 3.10 ②),原因码 accepted 已删;
+// 「已送进当前回合、等模型读到」现在是已交付的 steering 条目(接口 3.9.3)。
+check('[r223 3.9.3] 队首已并入、等模型读到(已交付 steering)+ 后面有可见条目 → 原因码 steering(不是笼统的"不能并入")', () => {
+  const steering = { queueId: 'q-inflight', text: '已送进回合的', queuedAt: NOW - 3000,
+    delivery: { uuid: '11111111-1111-4111-8111-111111111111', prev: [], mode: 'now', pid: '1', at: NOW - 2000, state: 'steering' } };
+  const list = [steering, queued()];
   assert.equal(firstSteerableIndex(list), -1, '前提:闸门确实拦着(这是设计,不许放松)');
-  assert.equal(steerBlockReason(list), 'accepted',
+  assert.equal(steerBlockReason(list), 'steering',
     '用户看到的灰按钮必须能归因到"队首那条在等模型读到",否则又是"按钮灰得没头没脑"');
 });
 
 check('[修前应红] 其余在途/未决态各自有原因码,不能被笼统吞掉', () => {
   assert.equal(steerBlockReason([inflight({ steerState: 'needs-review', attemptWasAmbiguous: true })]), 'review');
   assert.equal(steerBlockReason([inflight({ steerState: 'claiming' })]), 'claiming');
-  assert.equal(steerBlockReason([inflight({ steerState: 'unknown' })]), 'unknown');
   assert.equal(steerBlockReason([{ queueId: 'h', text: '计划续跑', hidden: true }]), 'hidden');
   assert.equal(steerBlockReason([]), 'none');
 });
@@ -91,19 +94,22 @@ const input = readFileSync(new URL('../../client/src/components/ChatInput.jsx', 
 check('[修前应红] 队列条不得再用 isSteered 把在途条目整个藏掉', () => {
   assert.doesNotMatch(input, /q\.hidden \|\| isSteered\(q\) \? null :/,
     'R7-3 的过滤是这一格的病根:藏掉它 = 用户看不到按钮为什么灰');
-  assert.match(input, /\{isSteered\(q\) && \(/, '在途条目必须有它自己的行内状态');
+  // r223:isSteered 已删(PLAN 1.4),并入中的条目 = 交付状态 steering(isSteeringItem)。
+  assert.match(input, /\{isSteeringItem\(q\) && \(/, '在途条目必须有它自己的行内状态');
   assert.match(input, /已并入当前回合，等待模型读到它/);
 });
 
 check('[修前应红] 状态行必须带秒表(看得出是在等,不是卡住)', () => {
-  assert.match(input, /<ElapsedTime startedAt=\{q\.acceptedAt \?\? q\.queuedAt\} \/>/,
+  // r223:acceptedAt 已不再写,并入时刻记在 delivery.at(PLAN 3.9.1)。
+  assert.match(input, /<ElapsedTime startedAt=\{q\.delivery\.at \?\? q\.queuedAt\} \/>/,
     '等了多久是用户判断"要不要等下去"的唯一依据');
 });
 
 check('[修前应红] 并入按钮的 hover 必须按真实原因分句(不许再说"把队列里的下一条并入")', () => {
   assert.match(input, /title=\{steerBlockTitle\(canSteer, queueItems\)\}/,
     '文案若仍只按 canSteer 分句:按钮灰着、文字说能点(用户实报的体验)');
-  assert.match(input, /case 'accepted': return `队列最前面的消息\$\{STEER_WAIT_NOTE\}`/);
+  // r223:原因码 accepted 已删,「已并入、等待模型读到」那一句改由 steering 说出。
+  assert.match(input, /case 'steering': return `队列最前面的消息\$\{STEER_WAIT_NOTE\}`/);
   assert.match(input, /if \(!reason\) return '把队列里的下一条消息并入当前回合/,
     '能点时的说明照旧保留(别把正常态也改成"原因"文案)');
 });

@@ -4,6 +4,9 @@
 //   在下一个工具结果之后折叠进同一轮(照真实命令行 2.1.327 的写盘顺序:tool_result → queue-operation{remove, absorbed_mid_turn}
 //   → attachment{queued_command, prompt, source_uuid, commandMode:'prompt'}),流里不回显这条用户消息。
 //   回合已经过了最后一个工具边界才收到的并入:回合结束后另起一轮(dequeue + 真 user 行,uuid = 并入的 uuid,第 2 个 init)。
+// r223 起(按真命令行 2.1.334 的排队规则,参照 r223-native-queue/helpers/fake-claude.mjs):
+//   system/init 的能力表含 msg_lifecycle_v1 与 interrupt_cancel_queued_v1;带编号的每条用户消息都发 command_lifecycle(queued → started → completed,撤回/中断清掉的为 cancelled);
+//   priority:'later' 的消息不并入当前轮,排在本轮 result 之后另起一轮;默认优先级的(并入)照旧在工具边界折进本轮;cancel_async_message 对还排着的撤回(回 cancelled:true),对已开始的回 cancelled:false。
 // 剧本(每个工作区 script-<工作区名>.json,可缺省):
 //   tool1Hold:'steer'(默认:工具 1 一直挂着,收到并入后再过 afterSteerMs 返回;最长 holdMaxMs)| 'gate'(等 gate-tool1-<工作区名>)| 数字(毫秒)
 //   afterSteerMs(默认 1500)、holdMaxMs(默认 90000)
@@ -92,7 +95,8 @@ function transcriptToolResult(toolUseId, content) {
 }
 const emitAssistant = (id, blocks, stopReason, uuid) => out({ type: 'assistant', session_id: sid, uuid, parent_tool_use_id: null, message: { id, role: 'assistant', model: MODEL, type: 'message', content: blocks, stop_reason: stopReason, usage: USAGE } });
 const emitToolResult = (toolUseId, content) => out({ type: 'user', session_id: sid, uuid: crypto.randomUUID(), parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content }] } });
-const emitInit = () => out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', uuid: crypto.randomUUID() });
+const emitInit = () => out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'], uuid: crypto.randomUUID() });
+const lifecycle = (uuid, state) => { if (uuid) out({ type: 'command_lifecycle', command_uuid: uuid, state, uuid: crypto.randomUUID(), session_id: sid }); };
 
 let interrupted = false;
 class Cut extends Error { constructor(kind) { super(kind); this.kind = kind; } }
@@ -112,6 +116,8 @@ let roundActive = false;      // 本轮在跑
 let foldOpen = false;         // 本轮后面还有工具边界(收到的消息可以折进同一轮)
 const pendingSteers = [];     // 等着折进本轮的并入 { uuid, content, ts }
 const lateSteers = [];        // 过了最后一个工具边界才收到的:回合结束后另起一轮
+const laterQueue = [];        // priority:'later' 的消息:本轮 result 之后另起一轮(排在 lateSteers 之后)
+let foldedThisRound = [];     // 本轮已并入的编号:本轮 result 之前发 completed
 let steerSeen = null;         // 第一次收到并入的时刻(工具 1 的 'steer' 挂法用)
 function foldPending() {
   for (const s of pendingSteers.splice(0)) {
@@ -124,6 +130,8 @@ function foldPending() {
       type: 'attachment', uuid, timestamp: s.ts, userType: 'external', entrypoint: 'sdk-ts', cwd, sessionId: sid, version: VERSION, gitBranch: '',
     });
     lastUuid = uuid;
+    lifecycle(s.uuid, 'started');
+    foldedThisRound.push(s.uuid);
     clog({ ev: 'folded', steerUuid: s.uuid, content: s.content });
   }
   setWrittenFlag('FOLD');
@@ -191,7 +199,8 @@ const messageStart = (msgId) => evt({ type: 'message_start', message: { id: msgI
 const resultOk = () => out({ type: 'result', subtype: 'success', is_error: false, session_id: sid, uuid: crypto.randomUUID(), result: '', duration_ms: 100, num_turns: 1, total_cost_usd: 0, usage: USAGE });
 
 async function steerTurn(s) {
-  // 过了最后一个工具边界才收到的并入:回合结束后另起一轮(dequeue + 真 user 行,uuid = 并入的 uuid)
+  // 过了最后一个工具边界才收到的并入(或 later 消息):回合结束后另起一轮(dequeue + 真 user 行,uuid = 并入的 uuid)
+  lifecycle(s.uuid, 'started');
   append({ type: 'queue-operation', operation: 'dequeue', timestamp: stamp(), sessionId: sid });
   transcriptUser(s.content, s.uuid);
   emitInit();
@@ -202,9 +211,10 @@ async function steerTurn(s) {
   evt({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: USAGE });
   evt({ type: 'message_stop' });
   resultOk();
+  lifecycle(s.uuid, 'completed');
 }
 
-async function runRound(userText) {
+async function runRound(userText, userUuid) {
   if (TITLE_GEN) {
     emitInit();
     emitAssistant('r201l_title', [{ type: 'text', text: '短标题' }], 'end_turn', crypto.randomUUID());
@@ -217,9 +227,11 @@ async function runRound(userText) {
   steerSeen = null;
   loadLastUuid();
   append({ type: 'queue-operation', operation: 'enqueue', timestamp: stamp(), sessionId: sid, content: userText });
+  lifecycle(userUuid, 'started');
   append({ type: 'queue-operation', operation: 'dequeue', timestamp: stamp(), sessionId: sid });
-  transcriptUser(userText);
+  transcriptUser(userText, userUuid || undefined);
   emitInit();
+  foldedThisRound = [];
   roundActive = true;
   foldOpen = true;
   clog({ ev: 'round-start', text: userText });
@@ -238,15 +250,19 @@ async function runRound(userText) {
     await streamBlock(`r201l_m3_${tag}`, 0, 'text', 'P2', sc.p2Count ?? 20, sc.p2Ms ?? 250);
     evt({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: USAGE });
     evt({ type: 'message_stop' });
+    foldedThisRound.splice(0).forEach((u) => lifecycle(u, 'completed'));
     resultOk();
+    lifecycle(userUuid, 'completed');
     setStage('done');
     clog({ ev: 'round-end' });
     roundActive = false;
     for (const s of lateSteers.splice(0)) await steerTurn(s);
+    for (const s of laterQueue.splice(0)) await steerTurn(s);
   } catch (e) {
     roundActive = false;
     foldOpen = false;
     if (!(e instanceof Cut)) throw e;
+    const cancelAll = () => { lifecycle(userUuid, 'cancelled'); foldedThisRound.splice(0).forEach((u) => lifecycle(u, 'cancelled')); };
     if (e.kind === 'stop') {
       if (live && live.text) {
         const blocks = live.kind === 'thinking' ? [{ type: 'thinking', thinking: live.text, signature: 'r201lsig' }] : [{ type: 'text', text: live.text }];
@@ -256,10 +272,12 @@ async function runRound(userText) {
       out({ type: 'user', session_id: sid, uuid: crypto.randomUUID(), parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] } });
       transcriptUser('[Request interrupted by user]');
       out({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: sid, uuid: crypto.randomUUID(), duration_ms: 100, num_turns: 1, total_cost_usd: 0, usage: USAGE, errors: [] });
+      cancelAll();
       setStage('stopped');
     } else {
       live = null;
       resultOk();
+      cancelAll();
       setStage('aborted');
     }
   }
@@ -275,8 +293,20 @@ let running = false;
 async function pump() {
   if (running) return;
   running = true;
-  while (queue.length) await runRound(queue.shift());
+  while (queue.length) { const q = queue.shift(); await runRound(q.text, q.uuid); }
   running = false;
+}
+/** 撤回一条还排着的消息(并入待折入的、过了边界的、later 的);找到返回 true。 */
+function cancelQueuedByUuid(uuid) {
+  for (const list of [pendingSteers, lateSteers, laterQueue]) {
+    const i = list.findIndex((x) => x.uuid === uuid);
+    if (i < 0) continue;
+    list.splice(i, 1);
+    append({ type: 'queue-operation', operation: 'dequeue', timestamp: stamp(), sessionId: sid });
+    lifecycle(uuid, 'cancelled');
+    return true;
+  }
+  return false;
 }
 
 const rl = readline.createInterface({ input: process.stdin });
@@ -286,7 +316,22 @@ rl.on('line', (line) => {
   if (msg.type === 'control_response') return;
   if (msg.type === 'control_request') {
     const sub = msg.request && msg.request.subtype;
-    if (sub === 'interrupt') interrupted = true;
+    if (sub === 'cancel_async_message') {
+      const ok = cancelQueuedByUuid(msg.request.message_uuid);
+      clog({ ev: 'cancel-async', uuid: msg.request.message_uuid, cancelled: ok });
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { cancelled: ok } } });
+      return;
+    }
+    if (sub === 'interrupt') {
+      if (msg.request.cancel_queued === true) {
+        const cancelled = [];
+        for (const list of [pendingSteers, lateSteers, laterQueue]) for (const s of list.splice(0)) { append({ type: 'queue-operation', operation: 'remove', timestamp: stamp(), sessionId: sid, content: s.content, reason: 'cleared_on_cancel', commandUuid: s.uuid }); lifecycle(s.uuid, 'cancelled'); cancelled.push(s.uuid); }
+        out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { still_queued: [], cancelled } } });
+        interrupted = true;
+        return;
+      }
+      interrupted = true;
+    }
     if (sub === 'background_tasks') {
       // 本夹具没有可转到后台的命令:如实回错误(不让页面以为命令被转走)
       out({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id, error: 'r201l 夹具:没有可转到后台的命令' } });
@@ -299,16 +344,19 @@ rl.on('line', (line) => {
   if (msg.type !== 'user') return;
   const c = msg.message && msg.message.content;
   const text = typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => b.text || '').join('') : '');
+  const msgUuid = typeof msg.uuid === 'string' && msg.uuid ? msg.uuid : null;
+  if (!TITLE_GEN) lifecycle(msgUuid, 'queued');
   if (roundActive && !TITLE_GEN) {
-    const s = { uuid: msg.uuid || crypto.randomUUID(), content: text, ts: stamp() };
+    const s = { uuid: msgUuid || crypto.randomUUID(), content: text, ts: stamp() };
     append({ type: 'queue-operation', operation: 'enqueue', timestamp: s.ts, sessionId: sid, content: text });
-    if (foldOpen) pendingSteers.push(s); else lateSteers.push(s);
-    if (steerSeen === null) steerSeen = Date.now();
+    if (msg.priority === 'later') laterQueue.push(s);
+    else if (foldOpen) pendingSteers.push(s); else lateSteers.push(s);
+    if (steerSeen === null && msg.priority !== 'later') steerSeen = Date.now();
     clog({ ev: 'steer-received', steerUuid: s.uuid, content: text, foldOpen });
     setWrittenFlag('STEER');
     return;
   }
-  queue.push(text);
+  queue.push({ text, uuid: msgUuid });
   void pump();
 });
 await new Promise((resolve) => rl.on('close', resolve));

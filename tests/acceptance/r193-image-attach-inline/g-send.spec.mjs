@@ -227,23 +227,28 @@ test('G10 【复现】回合进行中发「T + 大图」进入待发列表,等�
   expect(imageBlocks(e)[0].sha256, 'G10:图片块应是那张大图').toBe(big.sha);
 });
 
-test('G11 【复现】回合进行中「T + 大图」进待发列表后点「并入」:命令行收到的并入消息是数组带 1 个图片块,steer 应答 inlined=1;回合结束刷新后对话里有文字为 T 的用户消息和它的图片卡片', async ({ page }) => {
+test('G11 【复现】回合进行中「T + 大图」进待发列表后点「并入」:命令行收到的并入消息是数组带 1 个图片块,并入(promote)应答 inlined=1;回合结束刷新后对话里有文字为 T 的用户消息和它的图片卡片', async ({ page }) => {
   const T = `G11-${uniqueTag()}`;
   const big = bigImage('r193-g11.png');
   const ctx = await startRunningTurn(page);
   await queueTextWithImage(page, T, big);
-  const steerResp = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/chat/steer', { timeout: 30_000 });
+  // r223:回合进行中回车发出的这条已交给命令行排队(POST /api/chat/queue,priority:'later'),「并入」改走 POST /api/chat/queue/promote
+  // (先撤回排着的旧编号、再以新编号按并入推入同一回合),应答里的 imageAttach 与原来 /api/chat/steer 的同形。
+  const steerResp = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/chat/queue/promote', { timeout: 30_000 });
   // 页面上「并入」是待发列表顶部那一行的按钮(「1 条消息已排队 · 当前回复完成后自动发出」旁边),不在每条右侧;列表里只有这一条。
   await page.getByRole('button', { name: /并入/ }).click();
   const resp = await steerResp;
   const raw = await resp.text();
   let json = null; try { json = JSON.parse(raw); } catch { /* 留 null */ }
-  expect(resp.status(), `G11:/api/chat/steer 应答状态(原文 ${raw.slice(0, 200)})`).toBe(200);
-  const [e] = await waitReceived(page, ctx, T);
+  expect(resp.status(), `G11:/api/chat/queue/promote 应答状态(原文 ${raw.slice(0, 200)})`).toBe(200);
+  // 命令行先后收到两条含 T 的消息:排队时交给它的 later 消息(随后被撤回)、并入时的新编号消息;并入的是最后一条。
+  const hits = await waitReceived(page, ctx, T, { atLeast: 2 });
+  const e = hits[hits.length - 1];
+  expect(hits.slice(0, -1).every((h) => h.steer === false), 'G11:之前交给命令行的排队消息是 later(不是并入)').toBe(true);
   expect(e.steer, 'G11:命令行是在回合进行中读到的并入消息').toBe(true);
   expectArrayShape(e, 1, 'G11');
   expect(imageBlocks(e)[0].sha256, 'G11:并入消息里的图片块应是那张大图').toBe(big.sha);
-  expect(json && json.imageAttach, 'G11:steer 应答里的 imageAttach').toEqual({ inlined: 1, skipped: [] });
+  expect(json && json.imageAttach, 'G11:promote 应答里的 imageAttach').toEqual({ inlined: 1, skipped: [] });
   // 让开场回合收尾,再刷新页面、重新打开会话:并入消息仍显示原文字和图片卡片。
   requestAbort(ctx.workspaceName);
   await expect.poll(() => { const st = readStatus(ctx.workspaceName); return Boolean(st && st.ended); }, { message: 'G11:开场回合应在 40 秒内收尾', timeout: 40_000 }).toBe(true);

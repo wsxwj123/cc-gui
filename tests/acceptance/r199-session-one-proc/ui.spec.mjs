@@ -1,10 +1,14 @@
 // r199 一个会话同一时刻只有一个命令行进程 —— 页面层验收。依据 .devflow/r199-session-one-proc-接口.md 的行为清单。
 // 用例标题里的 [第N条] 是覆盖的行为号。"页面还没认出这一轮在跑" 用拦截 /api/agents/active(拿掉该会话的进程条目)制造。
+// r223 改(排队改用命令行自带队列):页面被 409 退回、这一轮结束后,这条不再由页面用 POST /api/chat 再发一次;页面接回这一轮后把它交给命令行排队(priority:'later'),
+// 由命令行在这一轮之后处理。U1、U2、U3、U21、U22、U23 里「第二次 POST 得 200、samePid 取自 200 应答」的断言,
+// 换成「POST /api/chat 只有那一次 409(U21 为一次也没有)、命令行从标准输入恰好收到这条一次(带 later)、收它的进程就是第一回合的那个进程、
+// 命令行处理它的时刻在那一轮结束之后」。U3 两条手打的消息按终端规则合成一轮、一次回复(接口约定 3.9.3),原「两条各一次回复」改为「合成的一轮里 first 在前 second 在后、回复一次」。
 // 没覆盖:点输入框上方输入预测发送(第6条的另一半)、输入预测开着时点停止约 4 秒停稳(第8条的另一半):假命令行不产生输入预测建议条。
 import { test, expect } from '@playwright/test';
 import {
   sleep, uniq, newSession, http, openStream, isDone, waitFor, osProcs, turnStarts, turnEnds, autoRecs, writeScript, cleanupSession,
-  primeProcess, startAutoTurn, waitAutoEnd, touchFile, rec,
+  primeProcess, startAutoTurn, waitAutoEnd, touchFile, rec, inputsOf,
 } from './helpers/lib.mjs';
 import {
   HINT_NEW, HINT_CARD, boot, openSessionBySearch, sendPrompt, stopButton, queueItems, bodyText, waitPhrase, probe, trackChat, hideActive, replyOf,
@@ -49,7 +53,17 @@ async function setupTailByPage(page, name, autoMs) {
   return { T, prime: { pid1: primeResp.body.pid, taskIds }, hide, tr, primeMark };
 }
 
-test('U1 [第6、7条] 页面没认出这一轮在跑时在输入框发消息:不出错误块,这条进待发队列并给提示;那一轮结束后自动发出、回复正常显示,交给同一个进程,进程数 1', async ({ page }) => {
+/** 命令行从标准输入收到含 marker 的用户消息的记录。 */
+const receivedBy = (sid, marker) => inputsOf(sid).filter((x) => String(x.content).includes(marker));
+/** 命令行对这条消息的处理:收到次数、优先级、收它的进程是否就是第一回合(含 primeMark)的那个进程、开始处理的时刻。 */
+function handling(sid, marker, primeMark) {
+  const got = receivedBy(sid, marker);
+  const prime = turnStarts(sid, primeMark)[0];
+  const started = turnStarts(sid, marker)[0];
+  return { receivedCount: got.length, priority: got[0] ? got[0].priority : null, samePid: Boolean(prime) && got.length === 1 && got[0].pid === prime.pid, startedAt: started ? started.t : null };
+}
+
+test('U1 [第6、7条] 页面没认出这一轮在跑时在输入框发消息:不出错误块,这条进待发队列并给提示;那一轮结束后由命令行处理(交给同一个进程、只处理一次)、回复正常显示,进程数 1', async ({ page }) => {
   let T = null;
   try {
     const ctx = await setupTailByPage(page, 'u1', 16_000);
@@ -66,13 +80,14 @@ test('U1 [第6、7条] 页面没认出这一轮在跑时在输入框发消息:�
     expect(await waitAutoEnd(T, 1, 40_000), '前置:命令行自己接着回复的那一段结束').toBeTruthy();
     await expect(replyOf(page, msg), '排队的这条自动发出后,回复正常显示').toBeVisible({ timeout: 40_000 });
     const after = await probe(page, msg);
-    const okResp = ctx.tr.respWith(msg).filter((r) => r.status === 200);
-    expect({ statuses: ctx.tr.statusesOf(msg), samePid: okResp.length === 1 && okResp[0].body.pid === ctx.prime.pid1, queuedCount: after.queued, processCount: osProcs(T.sid).length })
-      .toEqual({ statuses: [409, 200], samePid: true, queuedCount: 0, processCount: 1 });
+    const h = handling(T.sid, msg, ctx.primeMark);
+    const autoEnd = autoRecs(T.sid, 'end')[0];
+    expect({ statuses: ctx.tr.statusesOf(msg), receivedCount: h.receivedCount, priority: h.priority, samePid: h.samePid, startedAfterTurnEnd: h.startedAt !== null && h.startedAt >= autoEnd.t - 300, queuedCount: after.queued, processCount: osProcs(T.sid).length })
+      .toEqual({ statuses: [409], receivedCount: 1, priority: 'later', samePid: true, startedAfterTurnEnd: true, queuedCount: 0, processCount: 1 });
   } finally { if (T) await cleanupSession(T); }
 });
 
-test('U2 [第8条] 页面没认出这一轮在跑、消息已排队后点停止:那一轮停下后排队的这条自动发出、回复正常显示,进程数 1,这条在那一轮停稳之后才发出', async ({ page }) => {
+test('U2 [第8条] 页面没认出这一轮在跑、消息已排队后点停止:那一轮停下后排队的这条由命令行接着处理(恰好一次)、回复正常显示,进程数 1,这条在那一轮停稳之后才开始处理', async ({ page }) => {
   let T = null;
   try {
     const ctx = await setupTail(page, 'u2', 30_000);
@@ -90,13 +105,13 @@ test('U2 [第8条] 页面没认出这一轮在跑、消息已排队后点停止:
     await stopButton(page).first().click();
     const ended = await waitFor(() => autoRecs(T.sid, 'end')[0] || null, 45_000, 100);
     await expect(replyOf(page, msg), '那一轮停下后排队的这条自动发出、回复正常显示').toBeVisible({ timeout: 40_000 });
-    const posts = ctx.tr.postsWith(msg);
-    expect({ turnStopped: Boolean(ended) && ended.interrupted === true, statuses: ctx.tr.statusesOf(msg), lastPostAfterTurnEnded: Boolean(ended) && posts.length >= 2 && posts[posts.length - 1].t >= ended.t - 300, processCount: osProcs(T.sid).length })
-      .toEqual({ turnStopped: true, statuses: [409, 200], lastPostAfterTurnEnded: true, processCount: 1 });
+    const h = handling(T.sid, msg, ctx.T.tag);
+    expect({ turnStopped: Boolean(ended) && ended.interrupted === true, statuses: ctx.tr.statusesOf(msg), receivedCount: h.receivedCount, samePid: h.samePid, handledAfterTurnStopped: Boolean(ended) && h.startedAt !== null && h.startedAt >= ended.t - 300, processCount: osProcs(T.sid).length })
+      .toEqual({ turnStopped: true, statuses: [409], receivedCount: 1, samePid: true, handledAfterTurnStopped: true, processCount: 1 });
   } finally { if (T) await cleanupSession(T); }
 });
 
-test('U3 [第18条] 第一条发出后、应答回来之前再手打一条;第一条被 409 退回:待发队列里第一条在前第二条在后,那一轮结束后按这个顺序发出,两条回复都正常显示', async ({ page }) => {
+test('U3 [第18条] 第一条发出后、应答回来之前再手打一条;第一条被 409 退回:待发队列里第一条在前第二条在后,那一轮结束后命令行按这个顺序处理(合成一轮、回复一次,回复里 first 在前 second 在后)', async ({ page }) => {
   let T = null;
   try {
     const ctx = await setupTailByPage(page, 'u3', 22_000);
@@ -118,12 +133,18 @@ test('U3 [第18条] 第一条发出后、应答回来之前再手打一条;第�
     // 用例修订(2026-11-19,test-r199-fix):replyOf 用 getByText 正则,Playwright 会把整块文字折成一行,「第一条回复 + 排队栏里还没发的第二条」同在一个容器里也能匹配(假通过:第二条还在排队就判成回复已显示)。
     // 本条改成只认回复段落(p)里的文字,第二条没真发出去就等不到。
     const replyPara = (marker) => page.locator('p').filter({ hasText: `R199-REPLY ${marker}` }).first();
-    await expect(replyPara(first), '第一条回复显示').toBeVisible({ timeout: 40_000 });
-    await expect(replyPara(second), '第二条回复显示').toBeVisible({ timeout: 40_000 });
-    // 用例修订(2026-11-19,test-r199-fix):页面自己发的第一回合(预先起进程那条)也在录制里,顺序只看 first / second 两条。
-    const okOrder = ctx.tr.resps.filter((r) => r.status === 200 && !r.prompt.includes(ctx.primeMark)).map((r) => (r.prompt.includes(first) ? 'first' : r.prompt.includes(second) ? 'second' : 'other'));
-    const startOrder = turnStarts(T.sid).map((t) => (String(t.text).includes(first) ? 'first' : String(t.text).includes(second) ? 'second' : null)).filter(Boolean);
-    expect({ okOrder, startOrder, processCount: osProcs(T.sid).length }).toEqual({ okOrder: ['first', 'second'], startOrder: ['first', 'second'], processCount: 1 });
+    await expect(replyPara(first), '合成的这一轮的回复显示').toBeVisible({ timeout: 40_000 });
+    // r223 改:两条都在这一轮结束前交给了命令行,命令行把它们合成一轮、回复一次(终端同样做法);回复文字按推入顺序先 first 后 second。
+    const replyText = await replyPara(first).innerText();
+    const got = [first, second].map((m) => receivedBy(T.sid, m));
+    const turnsWith = turnStarts(T.sid, first);
+    const okForTwo = ctx.tr.resps.filter((r) => r.status === 200 && !r.prompt.includes(ctx.primeMark)).length;
+    expect({
+      receivedOnce: got.map((g) => g.length), receivedOrder: inputsOf(T.sid).map((x) => (String(x.content).includes(first) ? 'first' : String(x.content).includes(second) ? 'second' : null)).filter(Boolean),
+      samePid: got.every((g) => g.length === 1 && g[0].pid === turnStarts(T.sid, ctx.primeMark)[0].pid),
+      mergedTurnCount: turnsWith.length, firstBeforeSecondInTurn: turnsWith.length === 1 && String(turnsWith[0].text).indexOf(first) < String(turnsWith[0].text).indexOf(second) && String(turnsWith[0].text).includes(second),
+      replyHasBothInOrder: replyText.indexOf(first) >= 0 && replyText.indexOf(first) < replyText.indexOf(second), pageSent200: okForTwo, processCount: osProcs(T.sid).length,
+    }).toEqual({ receivedOnce: [1, 1], receivedOrder: ['first', 'second'], samePid: true, mergedTurnCount: 1, firstBeforeSecondInTurn: true, replyHasBothInOrder: true, pageSent200: 0, processCount: 1 });
   } finally { if (T) await cleanupSession(T); }
 });
 
@@ -207,7 +228,7 @@ async function stoppedProcess(page, name, { afterStopMs = 5_500 } = {}) {
   return { T, tr, hide, goFile, taskIds, firstPid: firstResp && firstResp.body && firstResp.body.pid };
 }
 
-test('U21 [第21条] 对某进程点过停止;之后后台命令结束、命令行续跑:约 2 秒内页面接回这一轮、出现停止键;这期间在输入框发的消息进待发队列、不发请求;这一轮结束后自动发出,进程号不变', async ({ page }) => {
+test('U21 [第21条] 对某进程点过停止;之后后台命令结束、命令行续跑:约 2 秒内页面接回这一轮、出现停止键;这期间在输入框发的消息进排队栏、不用 POST /api/chat 发;这一轮结束后由命令行处理(恰好一次),进程号不变', async ({ page }) => {
   let T = null; let goFile = null;
   try {
     const ctx = await stoppedProcess(page, 'u21');
@@ -224,8 +245,10 @@ test('U21 [第21条] 对某进程点过停止;之后后台命令结束、命令�
       .toEqual({ reattachedWithin3500ms: true, queuedCount: 1, postsWhileRunning: 0 });
     expect(await waitAutoEnd(T, 1, 40_000), '前置:这一轮结束').toBeTruthy();
     await expect(replyOf(page, msg), '这一轮结束后排队的这条自动发出、回复显示').toBeVisible({ timeout: 40_000 });
-    const okResp = ctx.tr.respWith(msg).filter((r) => r.status === 200);
-    expect({ statuses: ctx.tr.statusesOf(msg), samePid: okResp.length === 1 && okResp[0].body.pid === ctx.firstPid, processCount: osProcs(T.sid).length }).toEqual({ statuses: [200], samePid: true, processCount: 1 });
+    const h = handling(T.sid, msg, 'U21PRIME');
+    const autoEnd = autoRecs(T.sid, 'end')[0];
+    expect({ statuses: ctx.tr.statusesOf(msg), receivedCount: h.receivedCount, priority: h.priority, samePid: h.samePid, startedAfterTurnEnd: h.startedAt !== null && h.startedAt >= autoEnd.t - 300, processCount: osProcs(T.sid).length })
+      .toEqual({ statuses: [], receivedCount: 1, priority: 'later', samePid: true, startedAfterTurnEnd: true, processCount: 1 });
   } finally { if (T) await cleanupSession(T, goFile ? [goFile] : []); }
 });
 
@@ -257,7 +280,8 @@ test('U22 [第22条] 同第 21 条,但页面没来得及认出续跑就发了一
     expect({ queuedSeen: seenQueued, disappearedCount: flicker, postsBeforeTurnEnd: postsBeforeEnd, statusesBeforeEnd: ctx.tr.statusesOf(msg) }).toEqual({ queuedSeen: true, disappearedCount: 0, postsBeforeTurnEnd: 1, statusesBeforeEnd: [409] });
     expect(await waitAutoEnd(T, 1, 40_000), '前置:这一轮结束').toBeTruthy();
     await expect(replyOf(page, msg), '这一轮结束后排队的这条自动发出、回复显示').toBeVisible({ timeout: 40_000 });
-    expect({ statuses: ctx.tr.statusesOf(msg), processCount: osProcs(T.sid).length }).toEqual({ statuses: [409, 200], processCount: 1 });
+    const h22 = handling(T.sid, msg, 'U22PRIME');
+    expect({ statuses: ctx.tr.statusesOf(msg), receivedCount: h22.receivedCount, samePid: h22.samePid, processCount: osProcs(T.sid).length }).toEqual({ statuses: [409], receivedCount: 1, samePid: true, processCount: 1 });
   } finally { if (T) await cleanupSession(T, goFile ? [goFile] : []); }
 });
 
@@ -293,7 +317,8 @@ test('U23 [r199-1 第1条] 点停止后不到 4 秒命令行就续跑(先出一�
     const endRec = autoRecs(T.sid, 'end')[0];
     await expect(replyOf(page, msg), '这一轮结束后排队的这条自动发出、回复显示').toBeVisible({ timeout: 40_000 });
     const postsBeforeEnd = ctx.tr.postsWith(msg).filter((p) => p.t < endRec.t).length;
-    expect({ postsBeforeTurnEnd: postsBeforeEnd, statuses: ctx.tr.statusesOf(msg), processCount: osProcs(T.sid).length })
-      .toEqual({ postsBeforeTurnEnd: 1, statuses: [409, 200], processCount: 1 });
+    const h23 = handling(T.sid, msg, 'U23PRIME');
+    expect({ postsBeforeTurnEnd: postsBeforeEnd, statuses: ctx.tr.statusesOf(msg), receivedCount: h23.receivedCount, samePid: h23.samePid, processCount: osProcs(T.sid).length })
+      .toEqual({ postsBeforeTurnEnd: 1, statuses: [409], receivedCount: 1, samePid: true, processCount: 1 });
   } finally { if (T) await cleanupSession(T, goFile ? [goFile] : []); }
 });

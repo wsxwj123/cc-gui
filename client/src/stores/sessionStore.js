@@ -3,7 +3,8 @@ import { nextDockCode } from '../utils/artifactDock.js';
 import { mergeSyncedMap, syncableKey, pushLocalOnlyKeys, createInFlightCounter, shouldMarkMigrated } from '../utils/sessionSync.js';
 import { FONT_OPTIONS, readingFontCss } from '../utils/systemFonts.js';
 import { resolveLoadingStyle, readLoadingSpeed, normalizeLoadingSpeed } from '../utils/loadingPrefs.js';
-import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, reconcileSteered, stripSteerState, queueKeyFor, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields } from '../utils/steerQueue.js';
+import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, stripSteerState, queueKeyFor, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields, isDelivered, firstDeliverableIndex, firstSteerableIndex, orderQueue, placeLocal, DELIVERY_UNCONFIRMED } from '../utils/steerQueue.js';
+import { newDeliveryUuid, deliveryUuids, requestDeliver, requestSteer, requestWithdraw, requestPromote, requestStatus, withdrawResultOf, decideAfterDeliver, decideAfterSteer, decideAfterPromote, decideAfterWithdraw, decideAfterStatus, decideRecheck, RECONCILE_RETRY_MS, RECONCILE_HOLD_LIMIT, QUEUE_UUIDS_MAX } from '../utils/nativeQueue.js';
 import { isValidContextResponse, shouldReplaceContextCache } from '../utils/contextCache.js';
 import { reducePinned, initialExpandedProjects, toggleExpanded, mergeSessionList, mergeHiddenOrder } from '../utils/projectPanel.js';
 import { mergeProviderLists } from '../utils/providerList.js';
@@ -672,6 +673,145 @@ const persistQueueSnapshot = (messageQueue, verify = false) => {
 };
 persistQueueSnapshot(recoveredQueueMap);
 
+// ── r223:命令行自带消息队列的状态机(接口 3.9;请求与纯决策在 utils/nativeQueue.js)─────────────────────────────
+// 「本页面撤回在途」的交付编号:这些编号的 cancelled 推送由撤回接口的应答处理,推送忽略(接口 3.9.5)。
+const pageWithdrawing = new Set();
+// 已交付条目去掉 delivery、仍留在队列里时记下的旧交付编号上限(formerDeliveryUuids,只给回退并入气泡时认条目用;保留最近的几个)。
+const FORMER_DELIVERY_MAX = 8;
+// 已交付条目去掉 delivery、仍留在队列里(转本地待发或人工复核)时要记下的编号:已记的加这次的当前编号与 prev,去重后保留最近
+// FORMER_DELIVERY_MAX 个。回退并入气泡时 dropRolledBackSteer 靠它按并入编号认出这条,免得它被再发一遍。只有两处调用:
+// setQueueDelivery 的 delivery:null(应答、核对、撤回、⚡、切设置、转人工复核都经它改写)与 cancelled 推送(applyQueueLifecycle
+// 在同一次写入里按当前编号或 prev 找条目,不经 setQueueDelivery)。
+const formerUuidsOnLocal = (item) => {
+  const former = Array.isArray(item?.formerDeliveryUuids) ? item.formerDeliveryUuids : [];
+  return [...new Set([...former, ...deliveryUuids(item)])].slice(-FORMER_DELIVERY_MAX);
+};
+// 待核对 / 再核的连续保持次数与下次可查时刻(接口 3.9.7;按 queueId,只在本次页面运行内计)。
+const reconcileHolds = new Map();
+
+// 排序(orderQueue)后先落盘核验;返回要并入状态的片段,写不成返回 null。
+const commitQueueList = (s, sessionKey, nextList) => {
+  const nextQueue = { ...s.messageQueue, [sessionKey]: orderQueue(nextList) };
+  return persistQueueSnapshot(nextQueue, true) ? { messageQueue: nextQueue } : null;
+};
+const findQueueItem = (sessionKey, queueId) => (useStore.getState().messageQueue[sessionKey] || []).find((it) => it?.queueId === queueId) || null;
+const pidOf = (res) => (res?.body?.pid != null && res.body.pid !== '' ? String(res.body.pid) : null);
+const withFields = (item, fields) => {
+  const next = { ...item };
+  for (const [k, v] of Object.entries(fields || {})) { if (v === undefined) delete next[k]; else next[k] = v; }
+  return next;
+};
+// 换掉第 index 条:null = 移除;已交付转回本地待发的按入队时刻插回本地组(placeLocal),其余原位替换。
+const replaceQueueItem = (list, index, next) => {
+  if (next === null) return [...list.slice(0, index), ...list.slice(index + 1)];
+  if (isDelivered(list[index]) && !isDelivered(next)) return placeLocal(list, index, next);
+  return list.map((it, i) => (i === index ? next : it));
+};
+// 按 queueId 改写一个条目,判断与改写在同一次写入里:mutate(item, list, index) 返回新条目、null(移除)或 undefined(不改)。
+// 返回改没改成(落盘失败也算没改成)。
+function patchQueueItem(sessionKey, queueId, mutate) {
+  let done = false;
+  useStore.setState((s) => {
+    const list = s.messageQueue[sessionKey] || [];
+    const index = queueId ? list.findIndex((it) => it?.queueId === queueId) : -1;
+    if (index < 0) return s;
+    const next = mutate(list[index], list, index);
+    if (next === undefined) return s;
+    const patch = commitQueueList(s, sessionKey, replaceQueueItem(list, index, next));
+    if (!patch) return s;
+    done = true;
+    return patch;
+  });
+  return done;
+}
+// 把一条本地待发条目写成在途交付(state:'sending',新编号);canClaim 为假或写不成返回 null,调用方不发请求(接口 3.9.1「写不成 →
+// 不交付」、5.2「写成的一方才发请求」)。fromReconcile 随之去掉(3.9.7「随后去掉该标记」)。
+function claimDelivery(sessionKey, queueId, mode, canClaim) {
+  let claimed = null;
+  const ok = patchQueueItem(sessionKey, queueId, (item, list, index) => {
+    if (isDelivered(item) || !canClaim(list, index)) return undefined;
+    const { fromReconcile, ...rest } = item;
+    void fromReconcile;
+    claimed = { ...rest, delivery: { uuid: newDeliveryUuid(), prev: [], mode, pid: null, at: Date.now(), state: 'sending' } };
+    return claimed;
+  });
+  return ok ? claimed : null;
+}
+// 3.9.10「核对撤回」的去向:任一 started → 移除;全部 beforeHandoff / cancelled → 本地待发;其余 → reconcile(全部编号保留)。
+const verifyChange = (outcome) => (outcome === 'started' ? { remove: true }
+  : outcome === 'withdrawn' ? { delivery: null } : { delivery: { state: 'reconcile' } });
+// 第二批第 26 条、第三批第 28 条:撤回(或 ⚡)过程中的改写没写进本地存储时,条目停在在途状态 stuckState(默认 withdrawing;
+// 交付 / 并入结果不明后的核对撤回第一步就没写进时是 sending)—— 没有按钮、没有定时器,还挡住交付、排空与 ⚡。这时只在内存里按
+// restore(delivery) 改回去(编号全部保留,推送与核对仍认得出它;本地存储里那份仍是在途状态,重载时按 3.9.7 转待核对)。
+// 条目已被推送改走或移除时不动。返回改回了没有。
+function restoreStuckInFlight(sessionKey, queueId, uuid, restore, stuckState = 'withdrawing') {
+  let restored = false;
+  useStore.setState((s) => {
+    const list = s.messageQueue[sessionKey] || [];
+    const index = list.findIndex((it) => it?.queueId === queueId);
+    const item = index >= 0 ? list[index] : null;
+    if (!isDelivered(item) || item.delivery.uuid !== uuid || item.delivery.state !== stuckState) return s;
+    restored = true;
+    const nextList = orderQueue(list.map((it, i) => (i === index ? { ...it, delivery: restore(it.delivery) } : it)));
+    return { messageQueue: { ...s.messageQueue, [sessionKey]: nextList } };
+  });
+  return restored;
+}
+// 写入前是在途状态(交付 / 并入结果不明后的核对撤回,写入前是 sending)或是 ⚡(改回 queued 会放开 ⚡,命令行可能已收下新编号,
+// 再并入一次就是两份)时,改回去的状态取待核对:3.9.10 没能确认结果时的去向,由 3.9.7 核出结论。
+const toReconcile = (delivery) => ({ ...delivery, state: 'reconcile' });
+// 撤回一个已交付条目的全部编号(接口 3.2):条目先写 withdrawing、编号记进「本页面撤回在途」,应答按 changeFor(outcome, before)
+// 比对并改写(期望 { 当前编号, 'withdrawing' }),最后放开编号。返回 { outcome:'withdrawn'|'started'|'unknown'|'stale', item }。
+async function withdrawAndApply(sessionKey, queueId, expect, changeFor, restore = toReconcile) {
+  let before = null;
+  const ok = patchQueueItem(sessionKey, queueId, (item) => {
+    if (!isDelivered(item) || item.delivery.uuid !== expect.uuid || item.delivery.state !== expect.state) return undefined;
+    before = item;
+    return { ...item, delivery: { ...item.delivery, state: 'withdrawing' } };
+  });
+  if (!ok || !before) {
+    // 第二批第 26 条、第三批第 28 条:写入前是在途状态 —— ⚡ 结果不明后的核对撤回(⚡ 写下的 withdrawing),或交付 / 并入结果不明后
+    // 的核对撤回(sending)—— 这一步就写不进时同样不能停在那里,按 restore 转待核对。用户主动撤回写入前是 queued / reconcile,
+    // 没写进就还是撤回前的状态,不用改。
+    if (!ok && (expect.state === 'withdrawing' || expect.state === 'sending')) restoreStuckInFlight(sessionKey, queueId, expect.uuid, restore, expect.state);
+    return { outcome: 'stale', item: null };
+  }
+  const uuids = deliveryUuids(before);
+  for (const id of uuids) pageWithdrawing.add(id);
+  let outcome = 'unknown';
+  try {
+    const res = await requestWithdraw({ sessionId: sessionKey, uuids: uuids.slice(0, QUEUE_UUIDS_MAX) });
+    outcome = decideAfterWithdraw(withdrawResultOf(res));
+    if (outcome === 'withdrawn' && uuids.length > QUEUE_UUIDS_MAX) outcome = 'unknown'; // 超出一次上限的编号没核到
+    const applied = useStore.getState().setQueueDelivery(sessionKey, queueId, { uuid: before.delivery.uuid, state: 'withdrawing' }, changeFor(outcome, before));
+    // 第二批第 26 条:改写没写进本地存储 → 按 restore 改回去,按没确认处理(返回 stale:编辑、召回不回填输入框)。
+    if (applied === 'stale' && restoreStuckInFlight(sessionKey, queueId, before.delivery.uuid, restore)) outcome = 'stale';
+  } finally {
+    for (const id of uuids) pageWithdrawing.delete(id);
+  }
+  return outcome === 'stale' ? { outcome, item: null } : { outcome, item: before };
+}
+// 3.4 应答:只认 200、ok 且带 items 的;verdictItemsOf 按请求的编号取结论,应答里缺的按 unknown。
+const statusBodyOf = (res) => (res && !res.networkError && res.status === 200 && res.body?.ok === true && Array.isArray(res.body.items) ? res.body : null);
+const verdictItemsOf = (body, uuids) => {
+  const map = new Map(body.items.filter((x) => x && typeof x.uuid === 'string').map((x) => [x.uuid, x.verdict]));
+  return uuids.map((uuid) => ({ uuid, verdict: map.has(uuid) ? map.get(uuid) : 'unknown' }));
+};
+// 保持一次(接口 3.9.7):计次数(busyBy 为 'cli' 或 'backend' 不计),连续 12 次 → 去掉 delivery / fromReconcile,转人工复核(delivery-unconfirmed)。
+// expect 给出时按已交付条目比对并改写,否则改本地待发条目。返回 true = 仍在等(5000 毫秒后再查),false = 已转人工复核。
+function noteHold(sessionKey, item, decision, expect) {
+  const count = (reconcileHolds.get(item.queueId)?.count || 0) + (decision.countsTowardLimit ? 1 : 0);
+  if (count < RECONCILE_HOLD_LIMIT) {
+    reconcileHolds.set(item.queueId, { count, nextAt: Date.now() + RECONCILE_RETRY_MS });
+    return true;
+  }
+  reconcileHolds.delete(item.queueId);
+  const fields = { steerState: 'needs-review', holdReason: { code: DELIVERY_UNCONFIRMED }, fromReconcile: undefined };
+  if (expect) useStore.getState().setQueueDelivery(sessionKey, item.queueId, expect, { delivery: null, fields });
+  else patchQueueItem(sessionKey, item.queueId, (it) => (isDelivered(it) || !it.fromReconcile ? undefined : withFields(it, fields)));
+  return false;
+}
+
 // 条带折叠 · 异常轮判据(纯函数,零 React/零 DOM,单测 check-strip-abnormal)。
 // 入参 rec 是**已经按 turn.sessionId 取出来的那一条**(查表在调用处:选择器只订阅本会话的
 // 记录,别的会话写入不会打穿这一行的重渲染)。判据落在 turn 自己的现成字段上:
@@ -945,6 +1085,14 @@ export const useStore = create((set, get) => ({
   // 读回,每次变更由文件尾 subscribe 镜像写入。崩溃后恢复 = 消息留在队列里等重发,
   // 不自动发送(自动发可能撞正在进行的回合)。
   messageQueue: recoveredQueueMap,
+  // r223(接口 3.9.5 / 3.9.9):会话级标记,只在内存。queuedTurnRunning = 命令行正在跑由排队消息开始的一轮(收到 started 且
+  // kind:'turn' 时记);settingsChangedMidTurn = 回合中切过模型 / 思考强度(在时交付器不交付)。窗格看到这一轮的流结束、或后台
+  // 进程消失时用 clearTurnFlags 一起清。reconcileBusyBy = 各会话最近一次核对(接口 3.4)的 busyBy,排队栏状态行据此选文字。
+  queuedTurnRunning: {},
+  settingsChangedMidTurn: {},
+  reconcileBusyBy: {},
+  // r223 第二批第 24 条:各会话回过 409 native-queue-unsupported(旧版命令行)的进程号。交付器对同一个进程不再交付,进程换了再试;只在内存。
+  nativeQueueUnsupportedPid: {},
   // r196:正在删除(含撤销窗口)的会话键。后台排空不发这些会话的排队;不落盘(刷新后遗留排队本来就不在后台发)。
   pendingDeleteSessions: new Set(),
   markSessionDeleting: (keys) => set((s) => {
@@ -1462,7 +1610,8 @@ export const useStore = create((set, get) => ({
       // r26-B2③:claim 槽随队列迁移时同步 claimDraft.sessionKey —— 否则 ChatInput 的
       // 「切会话释放 claim」判据(sessionKey !== 新 permKey)会把刚随 draft→真 sid 升级
       // 搬过来的 claim 误判成"别人的"而释放,用户正在编辑的取回草稿被抽走。
-      next[toKey] = merged.map((it) => (it?.claimDraft ? { ...it, claimDraft: { ...it.claimDraft, sessionKey: toKey } } : it));
+      // r223:合并后仍保持「已交付在前、本地待发在后」(orderQueue;只有本地待发时顺序不变)。
+      next[toKey] = orderQueue(merged.map((it) => (it?.claimDraft ? { ...it, claimDraft: { ...it.claimDraft, sessionKey: toKey } } : it)));
       delete next[fromKey];
       patch.messageQueue = next;
     }
@@ -2358,53 +2507,16 @@ export const useStore = create((set, get) => ({
     });
     return persisted ? queued : null;
   },
-  prepareSteer: (sessionKey, queueId) => {
-    let prepared = null;
-    set((s) => {
-      const list = s.messageQueue[sessionKey] || [];
-      const index = list.findIndex((item) => item?.queueId === queueId);
-      if (index < 0 || isSteerBarrier(list[index])) return s;
-      const stableQueueId = list[index].queueId || createQueueId('queue');
-      const steerId = list[index].steerId || createQueueId('steer');
-      prepared = { ...list[index], queueId: stableQueueId, steerId, steerState: 'unknown', attemptWasAmbiguous: false };
-      const nextList = list.map((item, i) => (i === index ? prepared : item));
-      const nextQueue = { ...s.messageQueue, [sessionKey]: nextList };
-      if (!persistQueueSnapshot(nextQueue, true)) { prepared = null; return s; }
-      return { messageQueue: nextQueue };
-    });
-    return prepared;
-  },
+  // r223:旧 ⚡ 的未定态(prepareSteer → settleSteer accepted / ambiguous / explicit-reject)与回合收尾对账
+  // (reconcileSteerQueue)已删(PLAN 1.4 第 2 条),只剩「保留不发」:resolved 终态,必须清 attemptWasAmbiguous
+  // (isSteerBarrier 也认它)。
   settleSteer: (sessionKey, queueId, outcome) => set((s) => {
+    if (outcome !== 'kept') return s;
     const list = s.messageQueue[sessionKey] || [];
     const index = list.findIndex((item) => item?.queueId === queueId);
     if (index < 0) return s;
-    const current = list[index];
-    let nextItem = current;
-    // r26-B3:accepted 记落盘宽限锚点 —— reattach 中途的历史刷新对账未命中时,
-    // 宽限期(RECONCILE_GRACE_MS)内不翻 needs-review(CLI 落盘有秒级延迟)。
-    if (outcome === 'accepted') nextItem = { ...current, steerState: 'accepted', acceptedAt: Date.now() };
-    // ①"保留不发"：resolved 终态。必须清 attemptWasAmbiguous（isSteerBarrier 也认它），
-    // 且分支要在 ambiguous 兜底之前——needs-review 条目 attemptWasAmbiguous 恒真，
-    // 放后面 'kept' 会被兜底分支吞掉。
-    else if (outcome === 'kept') nextItem = { ...current, steerState: 'kept', attemptWasAmbiguous: false };
-    else if (outcome === 'ambiguous' || current.attemptWasAmbiguous) {
-      nextItem = { ...current, steerState: 'needs-review', attemptWasAmbiguous: true };
-    } else if (outcome === 'explicit-reject') {
-      const { steerId, steerState, steeredAt, attemptWasAmbiguous, ...queued } = current;
-      void steerId; void steerState; void steeredAt; void attemptWasAmbiguous;
-      nextItem = queued;
-    }
-    if (nextItem === current) return s;
+    const nextItem = { ...list[index], steerState: 'kept', attemptWasAmbiguous: false };
     const nextQueue = { ...s.messageQueue, [sessionKey]: list.map((item, i) => (i === index ? nextItem : item)) };
-    if (!persistQueueSnapshot(nextQueue, true)) return s;
-    return { messageQueue: nextQueue };
-  }),
-  // R46:opts.turnActive 透传给对账(回合还活着就一直等;回合结束了才允许判失败)。
-  reconcileSteerQueue: (sessionKey, steerKeys, opts) => set((s) => {
-    const list = s.messageQueue[sessionKey] || [];
-    const nextList = reconcileSteered(list, null, steerKeys, opts);
-    if (nextList === list) return s;
-    const nextQueue = { ...s.messageQueue, [sessionKey]: nextList };
     if (!persistQueueSnapshot(nextQueue, true)) return s;
     return { messageQueue: nextQueue };
   }),
@@ -2561,7 +2673,8 @@ export const useStore = create((set, get) => ({
       const list = s.messageQueue[sessionKey] || [];
       let at = 0;
       if (afterBusy) while (at < list.length && list[at]?.busyRetryAt) at += 1;
-      const nextQueue = { ...s.messageQueue, [sessionKey]: [...list.slice(0, at), queued, ...list.slice(at)] };
+      // r223:放回的是本地待发条目,排在已交付条目之后(命令行先处理它手上的,orderQueue)。
+      const nextQueue = { ...s.messageQueue, [sessionKey]: orderQueue([...list.slice(0, at), queued, ...list.slice(at)]) };
       if (!persistQueueSnapshot(nextQueue, true)) return s;
       persisted = true;
       return { messageQueue: nextQueue };
@@ -2585,8 +2698,7 @@ export const useStore = create((set, get) => ({
     });
     return head;
   },
-  // 队列整体替换。用于两处:① steer 200 后把该条目原地标成"已并入";② 回合收尾的
-  // 落地判定(reconcileSteered)。调用方负责用纯函数算好新数组。
+  // 队列整体替换。调用方负责用纯函数算好新数组。
   replaceQueue: (sessionKey, list) => set((s) => (
     { messageQueue: { ...s.messageQueue, [sessionKey]: Array.isArray(list) ? list : [] } }
   )),
@@ -2598,6 +2710,7 @@ export const useStore = create((set, get) => ({
   removeFromQueue: (sessionKey, index) => set((s) => {
     const list = s.messageQueue[sessionKey] || [];
     if (index < 0 || index >= list.length || list[index]?.claimDraft) return s;
+    if (isDelivered(list[index])) return s; // r223:已交付条目只在撤回确认后由 removeFromQueueById(…, { withdrawn:true }) 删
     // ①needs-review 必须有删除逃生口（取回失败/附件丢失时这是唯一出路）；'kept' 本就非
     // barrier。仍拒删在途确认态（unknown/accepted/claiming）——那些是"结果未定"，删了会
     // 与对账竞态。确认弹窗在 ChatInput（store 不能 import confirmDialog，JSX 模块）。
@@ -2608,13 +2721,16 @@ export const useStore = create((set, get) => ({
   // r196(F2):按条目自身的 queueId 删除,返回删没删(先落盘核验再提交)。渲染时的下标在排空弹走队首、后台排空标记 / 移除
   // 之后会指错条目,编辑 / 删除一律改走这里。拒删规则与 removeFromQueue 相同(取回中的、在途未定的不删;needs-review 可删)。
   // expectBgSending:后台排空移除自己在途的那条 —— 只删 'bg-sending' 的条目,别的状态一律不删。
-  removeFromQueueById: (sessionKey, queueId, { expectBgSending = false } = {}) => {
+  // r223:已交付条目(带 delivery)一律拒删,只在撤回确认后带 { withdrawn:true } 删(接口 3.9.4;本地副本只在 started、completed、
+  // processed、撤回确认四种结论下删)。
+  removeFromQueueById: (sessionKey, queueId, { expectBgSending = false, withdrawn = false } = {}) => {
     let removed = false;
     set((s) => {
       const list = s.messageQueue[sessionKey] || [];
       const index = queueId ? list.findIndex((item) => item?.queueId === queueId) : -1;
       if (index < 0 || list[index]?.claimDraft) return s;
       const item = list[index];
+      if (isDelivered(item) && !withdrawn) return s;
       if (expectBgSending ? item.steerState !== 'bg-sending'
         : (isSteerBarrier(item) && item.steerState !== 'needs-review')) return s;
       const nextQueue = { ...s.messageQueue, [sessionKey]: [...list.slice(0, index), ...list.slice(index + 1)] };
@@ -2632,7 +2748,12 @@ export const useStore = create((set, get) => ({
     let removed = false;
     set((s) => {
       const list = s.messageQueue[sessionKey] || [];
-      const index = list.findIndex((item) => typeof item?.steerId === 'string' && item.steerId.toLowerCase() === want);
+      // r223:并入气泡改由已交付的 steering 条目画,并入编号是它的交付编号(当前编号或还没确认撤回的旧编号)。
+      // 停回合撤回排队(回退带 cancelQueued)发出的 cancelled 推送可能先到、已把这条转回本地待发:按它交过的编号(formerDeliveryUuids)
+      // 同样认出、同样丢掉,免得回退重发或回填之后它又被排空 / 交付器发一遍。只认本地待发的(再次交付过的不在这里移除)。
+      const index = list.findIndex((item) => (typeof item?.steerId === 'string' && item.steerId.toLowerCase() === want)
+        || (isDelivered(item) && (item.delivery.uuid === want || (Array.isArray(item.delivery.prev) && item.delivery.prev.includes(want))))
+        || (!isDelivered(item) && Array.isArray(item?.formerDeliveryUuids) && item.formerDeliveryUuids.includes(want)));
       if (index < 0 || list[index].claimDraft || list[index].steerState === 'bg-sending') return s;
       const nextQueue = { ...s.messageQueue, [sessionKey]: [...list.slice(0, index), ...list.slice(index + 1)] };
       if (!persistQueueSnapshot(nextQueue, true)) return s;
@@ -2709,6 +2830,340 @@ export const useStore = create((set, get) => ({
       return { messageQueue: nextQueue };
     });
     return settled;
+  },
+  // ── r223:命令行自带消息队列(接口 3.9)。请求与纯决策在 utils/nativeQueue.js,状态改写都在这里 ─────────────────────
+  // 会话标记:排队回合在跑(收到 started 且 kind:'turn',或 POST /api/chat 回 409 queued-turn-running);回合中切过设置。
+  markQueuedTurnRunning: (sessionId) => set((s) => (sessionId && !s.queuedTurnRunning[sessionId]
+    ? { queuedTurnRunning: { ...s.queuedTurnRunning, [sessionId]: true } } : s)),
+  // 回合中在顶栏切模型 / 思考强度(接口 3.9.9):记标记,并撤回这个会话全部 queued 条目(steering 属于当前这一轮,不动);
+  // 撤回结果按「切设置撤回」:撤回成功 → 本地待发,已开始 → 移除,其余 → reconcile。返回各条的撤回结果。
+  markSettingsChangedMidTurn: (sessionId) => {
+    if (!sessionId) return Promise.resolve([]);
+    set((s) => (s.settingsChangedMidTurn[sessionId] ? s : { settingsChangedMidTurn: { ...s.settingsChangedMidTurn, [sessionId]: true } }));
+    const ids = (get().messageQueue[sessionId] || []).filter((it) => isDelivered(it) && it.delivery.state === 'queued').map((it) => it.queueId);
+    return Promise.all(ids.map((queueId) => get().withdrawDelivered(sessionId, queueId, { purpose: 'settings' })));
+  },
+  // 这一轮结束(窗格看到流结束、或后台进程消失)时一起清两个标记。
+  clearTurnFlags: (sessionId) => set((s) => {
+    if (!sessionId || (!s.queuedTurnRunning[sessionId] && !s.settingsChangedMidTurn[sessionId])) return s;
+    const queuedTurnRunning = { ...s.queuedTurnRunning };
+    const settingsChangedMidTurn = { ...s.settingsChangedMidTurn };
+    delete queuedTurnRunning[sessionId];
+    delete settingsChangedMidTurn[sessionId];
+    return { queuedTurnRunning, settingsChangedMidTurn };
+  }),
+  isPageWithdrawing: (uuid) => pageWithdrawing.has(uuid),
+  // 比对并改写(接口 3.9.10):只在条目仍在、delivery.uuid === expect.uuid、state === expect.state 时改写。change:{ remove:true } 移除;
+  // 否则 delivery(null = 去掉,转本地待发或人工复核,并记下交过的编号;对象 = 合并进当前 delivery)与 fields(并进条目,值为 undefined 的删掉)。推送已先改了
+  // 状态(编号相同、状态不同)时只在给了 change.pid 时补记 pid。改写后按 orderQueue 排序、先落盘核验。返回 'applied' | 'pid-only' | 'stale'。
+  setQueueDelivery: (sessionKey, queueId, expect, change = {}) => {
+    let result = 'stale';
+    const ok = patchQueueItem(sessionKey, queueId, (item) => {
+      if (!isDelivered(item) || item.delivery.uuid !== expect?.uuid) return undefined;
+      if (item.delivery.state !== expect.state) {
+        if (change.pid == null || change.pid === '' || item.delivery.pid === String(change.pid)) return undefined;
+        result = 'pid-only';
+        return { ...item, delivery: { ...item.delivery, pid: String(change.pid) } };
+      }
+      result = 'applied';
+      if (change.remove) return null;
+      const next = withFields(item, change.fields);
+      if (change.delivery === null) {
+        // 去掉 delivery、条目仍留在队列里的转移都经过这里,一律记下交过的编号(回退并入气泡时 dropRolledBackSteer 认条目用)。
+        delete next.delivery;
+        next.formerDeliveryUuids = formerUuidsOnLocal(item);
+      } else if (change.delivery) next.delivery = { ...item.delivery, ...change.delivery };
+      return next;
+    });
+    return ok ? result : 'stale';
+  },
+  // 推送 queue-lifecycle(接口 3.9.5,全部会话):按 sessionId 与编号(当前编号或 prev 里)找条目,一次写入改完;找不到忽略。
+  // 返回 { matched, action, refetch }:refetch = 排队消息新开了一轮(started 且 kind:'turn'),窗格据此重拉历史。
+  applyQueueLifecycle: (event) => {
+    const out = { matched: false, action: 'ignored', refetch: false };
+    const { sessionId, uuid, state } = event || {};
+    if (!sessionId || typeof uuid !== 'string' || !uuid) return out;
+    set((s) => {
+      const list = s.messageQueue[sessionId] || [];
+      const index = list.findIndex((it) => isDelivered(it)
+        && (it.delivery.uuid === uuid || (Array.isArray(it.delivery.prev) && it.delivery.prev.includes(uuid))));
+      if (index < 0) return s;
+      out.matched = true;
+      const item = list[index];
+      const isCurrent = item.delivery.uuid === uuid;
+      let next;
+      let flags = null;
+      if (state === 'queued') {
+        if (!isCurrent || item.delivery.state !== 'sending') return s;
+        next = { ...item, delivery: { ...item.delivery, state: item.delivery.mode === 'now' ? 'steering' : 'queued' } };
+        out.action = 'queued';
+      } else if (state === 'started' || state === 'completed') {
+        next = null;
+        out.action = 'removed';
+        if (state === 'started' && event.kind === 'turn') {
+          flags = { queuedTurnRunning: { ...s.queuedTurnRunning, [sessionId]: true } };
+          out.refetch = true;
+        }
+      } else if (state === 'cancelled') {
+        if (pageWithdrawing.has(uuid)) return s; // 本页面发起的撤回:由撤回接口的应答处理
+        if (!isCurrent) {
+          next = { ...item, delivery: { ...item.delivery, prev: item.delivery.prev.filter((id) => id !== uuid) } };
+          out.action = 'prev-dropped';
+        } else if (event.closing === true) {
+          next = { ...item, delivery: { ...item.delivery, state: 'reconcile' } }; // 后端正在退出,孤儿命令行可能还在跑
+          out.action = 'reconcile';
+        } else {
+          // 被动取消(如回退清掉排队)→ 本地待发,交付器换新编号再交。记下交过的编号(最多 FORMER_DELIVERY_MAX 个):回退并入气泡时
+          // 这条推送可能先于回退收尾到达,dropRolledBackSteer 靠它按并入编号认出这条。
+          next = { ...item, formerDeliveryUuids: formerUuidsOnLocal(item) };
+          delete next.delivery;
+          out.action = 'local';
+        }
+      } else {
+        return s;
+      }
+      const patch = commitQueueList(s, sessionId, replaceQueueItem(list, index, next));
+      if (!patch) out.action = 'write-failed';
+      if (!patch && !flags) return s;
+      return { ...(patch || {}), ...(flags || {}) };
+    });
+    return out;
+  },
+  // 交付器(接口 3.9.2;窗格与后台排空共用):有真会话编号;页面认为有在跑的回合(ctx.turnActive,可为函数,或本会话「排队回合
+  // 在跑」);不是回退进行中(ctx.rollbackBusy);没有「回合中切过设置」;按 firstDeliverableIndex 一次交一条(3.1),应答之后再看
+  // 下一条。遇带 fromReconcile 的本地待发条目先停下(回合中不再核;会话空闲后由排空在发出前按 3.9.7 再核,主会话裁定②)。ctx.onDelivered(item, { uuid, body }) 在 200 后调(窗格补附件旁存、图片提示)。
+  // 返回 { delivered, stop, code? }:stop 'local' 且 code 'no-active-turn' 时会话已空闲,调用方按现有排空检查一次;stop 'unsupported'
+  // = 这个会话的进程回过 native-queue-unsupported、进程没换(ctx.pid),条目留本地待发。
+  deliverQueued: async (sessionId, ctx = {}) => {
+    const live = (v) => (typeof v === 'function' ? !!v() : v === true);
+    // ctx.pid(可为函数):调用方眼中这个会话此刻在跑的进程号(窗格:流或后台进程;后台排空:刚受理队首的进程);不知道时不给。
+    const pidNow = () => { const v = typeof ctx.pid === 'function' ? ctx.pid() : ctx.pid; return v != null && v !== '' ? String(v) : null; };
+    let delivered = 0;
+    if (!sessionId || isDraftQueueKey(sessionId)) return { delivered, stop: 'no-session' };
+    for (let round = 0; round < 256; round += 1) {
+      const s = get();
+      if (!(live(ctx.turnActive) || s.queuedTurnRunning[sessionId])) return { delivered, stop: 'no-turn' };
+      if (live(ctx.rollbackBusy)) return { delivered, stop: 'rollback' };
+      if (s.settingsChangedMidTurn[sessionId]) return { delivered, stop: 'settings' };
+      const list = s.messageQueue[sessionId] || [];
+      const index = firstDeliverableIndex(list);
+      if (index < 0) return { delivered, stop: 'none' };
+      if (list[index].fromReconcile) return { delivered, stop: 'recheck-wait' };
+      // 第二批第 24 条:这个会话的进程回过 native-queue-unsupported → 对同一个进程不再交付(条目留本地待发,这一轮结束后由排空各发
+      // 一轮);调用方给出的进程号换了才忘掉记录再试。不知道当前进程号时按没换处理,不在同一回合里对旧版命令行反复重投。
+      const unsupportedPid = s.nativeQueueUnsupportedPid[sessionId];
+      if (unsupportedPid) {
+        const current = pidNow();
+        if (!current || current === unsupportedPid) return { delivered, stop: 'unsupported' };
+        set((state) => {
+          const nativeQueueUnsupportedPid = { ...state.nativeQueueUnsupportedPid };
+          delete nativeQueueUnsupportedPid[sessionId];
+          return { nativeQueueUnsupportedPid };
+        });
+      }
+      const claimed = claimDelivery(sessionId, list[index].queueId, 'later', (l, i) => firstDeliverableIndex(l) === i);
+      if (!claimed) return { delivered, stop: 'busy' };
+      const uuid = claimed.delivery.uuid;
+      const res = await requestDeliver({ sessionId, uuid, content: claimed.text });
+      const decision = decideAfterDeliver(res);
+      const expect = { uuid, state: 'sending' };
+      if (decision === 'queued') {
+        get().setQueueDelivery(sessionId, claimed.queueId, expect, { delivery: { state: 'queued', pid: pidOf(res) }, pid: pidOf(res) });
+        delivered += 1;
+        try { ctx.onDelivered?.(claimed, { uuid, body: res.body }); } catch {}
+        // 3.9.9:应答回来时已切过设置 → 立即按「切设置撤回」撤回它。
+        if (get().settingsChangedMidTurn[sessionId]) {
+          await get().withdrawDelivered(sessionId, claimed.queueId, { purpose: 'settings' });
+          return { delivered, stop: 'settings' };
+        }
+        continue;
+      }
+      if (decision === 'local') {
+        get().setQueueDelivery(sessionId, claimed.queueId, expect, { delivery: null });
+        const code = res.body?.code;
+        const refusedPid = code === 'native-queue-unsupported' ? (pidOf(res) || pidNow()) : null;
+        if (refusedPid) set((state) => ({ nativeQueueUnsupportedPid: { ...state.nativeQueueUnsupportedPid, [sessionId]: refusedPid } }));
+        return { delivered, stop: 'local', code };
+      }
+      if (decision === 'review') {
+        const detail = String(res.body?.error || res.body?.code || `HTTP ${res.status}`);
+        get().setQueueDelivery(sessionId, claimed.queueId, expect, { delivery: null, fields: { steerState: 'needs-review', holdReason: { code: 'delivery-rejected', detail } } });
+        return { delivered, stop: 'review' };
+      }
+      await withdrawAndApply(sessionId, claimed.queueId, expect, verifyChange);
+      return { delivered, stop: 'ambiguous' };
+    }
+    return { delivered, stop: 'limit' };
+  },
+  // Cmd/Ctrl+Enter 与本地待发队首的 ⚡(接口 3.9.1 / 3.9.4):写 delivery(mode:'now'、sending,移到已有 now 条目之后),以新编号调
+  // /api/chat/steer;200 → steering;明确拒绝 → 本地待发(提示 QUEUE_NOTICE.steerNoTurn);结果不明 → 核对撤回。
+  // 带 fromReconcile 的本地待发条目并入前先按 3.9.7 再核一次(第二批第 25 条;与排空、交付器共用 recheckFromReconcile,cwd = 会话的
+  // 工作区路径):可发 → 照常并入(claimDelivery 去掉标记);已处理 → 移除条目;其余 → 不并入、条目留在原位(调用方提示)。
+  // 返回 { outcome:'steering'|'local'|'ambiguous'|'stale'|'removed'|'recheck-wait', verify?, item, body }。
+  steerNowQueued: async (sessionKey, queueId, { cwd } = {}) => {
+    if (!sessionKey || isDraftQueueKey(sessionKey)) return { outcome: 'stale', item: null };
+    const pending = findQueueItem(sessionKey, queueId);
+    if (pending?.fromReconcile && !isDelivered(pending)) {
+      const verdict = await get().recheckFromReconcile(sessionKey, queueId, { cwd });
+      if (verdict === 'removed') return { outcome: 'removed', item: pending };
+      if (verdict !== 'go') return { outcome: 'recheck-wait', item: pending };
+    }
+    const claimed = claimDelivery(sessionKey, queueId, 'now', (list, index) => {
+      const it = list[index];
+      return !!it.text && !it.hidden && !isSteerBarrier(it);
+    });
+    if (!claimed) return { outcome: 'stale', item: null };
+    const uuid = claimed.delivery.uuid;
+    const res = await requestSteer({ sessionId: sessionKey, uuid, content: claimed.text });
+    const outcome = decideAfterSteer(res);
+    const expect = { uuid, state: 'sending' };
+    if (outcome === 'ambiguous') {
+      const verify = await withdrawAndApply(sessionKey, queueId, expect, verifyChange);
+      return { outcome, verify: verify.outcome, item: claimed, body: res.body };
+    }
+    get().setQueueDelivery(sessionKey, queueId, expect, outcome === 'steering'
+      ? { delivery: { state: 'steering', pid: pidOf(res) }, pid: pidOf(res) } : { delivery: null });
+    return { outcome, item: claimed, body: res.body };
+  },
+  // 已交付队首(queued)的 ⚡(接口 3.9.4 / 3.3):先写 { uuid:U2, prev:[U, …原 prev], state:'withdrawing' }、U 记进「本页面撤回在途」,
+  // 再调 3.3;应答按 3.9.10 的 ⚡ 一行改写。返回 { outcome:'steering'|'started'|'reconcile'|'local'|'restore'|'ambiguous'|'stale', verify?, item, body }。
+  promoteDelivered: async (sessionKey, queueId) => {
+    let before = null;
+    let newUuid = null;
+    const ok = patchQueueItem(sessionKey, queueId, (item, list, index) => {
+      if (!isDelivered(item) || item.delivery.state !== 'queued' || firstSteerableIndex(list) !== index) return undefined;
+      before = item;
+      newUuid = newDeliveryUuid();
+      return { ...item, delivery: { ...item.delivery, uuid: newUuid, prev: [item.delivery.uuid, ...(item.delivery.prev || [])], mode: 'later', state: 'withdrawing' } };
+    });
+    if (!ok || !before) return { outcome: 'stale', item: null };
+    const oldUuid = before.delivery.uuid;
+    const oldPrev = Array.isArray(before.delivery.prev) ? before.delivery.prev : [];
+    const expect = { uuid: newUuid, state: 'withdrawing' };
+    pageWithdrawing.add(oldUuid);
+    try {
+      const res = await requestPromote({ sessionId: sessionKey, uuid: oldUuid, newUuid, content: before.text });
+      const outcome = decideAfterPromote(res);
+      if (outcome === 'ambiguous') {
+        const verify = await withdrawAndApply(sessionKey, queueId, expect, verifyChange); // 核对撤回 U2、U 与原 prev
+        return { outcome, verify: verify.outcome, item: before, body: res.body };
+      }
+      const change = {
+        steering: { delivery: { uuid: newUuid, prev: [], mode: 'now', state: 'steering', pid: pidOf(res) }, pid: pidOf(res) },
+        started: { remove: true },
+        reconcile: { delivery: { uuid: oldUuid, prev: oldPrev, state: 'reconcile' } },
+        local: { delivery: null },
+        restore: { delivery: { uuid: oldUuid, prev: oldPrev, mode: 'later', state: 'queued' } },
+      }[outcome];
+      // 第二批第 26 条:改写没写进本地存储 → 不停在 withdrawing,转待核对(新旧编号都留着)。
+      if (get().setQueueDelivery(sessionKey, queueId, expect, change) === 'stale' && restoreStuckInFlight(sessionKey, queueId, newUuid, toReconcile)) {
+        return { outcome: 'stale', item: null, body: res.body };
+      }
+      return { outcome, item: before, body: res.body };
+    } finally {
+      pageWithdrawing.delete(oldUuid);
+    }
+  },
+  // 已交付条目的撤回(接口 3.9.4 / 3.9.9):purpose 'delete' | 'edit' | 'recall'(queued;撤回成功或已开始 → 移除,其余 → reconcile,
+  // 编辑 / 召回由调用方按返回的 item 填回输入框)、'settings'(queued;撤回成功 → 本地待发)、'discard'(删除 reconcile 条目,
+  // 调用方已弹确认框;结果只用于提示,条目一律移除)。返回 { outcome:'withdrawn'|'started'|'unknown'|'stale', item }。
+  withdrawDelivered: (sessionKey, queueId, { purpose = 'delete' } = {}) => {
+    const item = findQueueItem(sessionKey, queueId);
+    const state = isDelivered(item) ? item.delivery.state : null;
+    if (!state || (purpose === 'discard' ? state !== 'reconcile' : state !== 'queued')) return Promise.resolve({ outcome: 'stale', item: null });
+    return withdrawAndApply(sessionKey, queueId, { uuid: item.delivery.uuid, state }, (outcome) => {
+      if (purpose === 'discard' || outcome === 'started') return { remove: true };
+      if (outcome === 'withdrawn') return purpose === 'settings' ? { delivery: null } : { remove: true };
+      return { delivery: { state: 'reconcile' } };
+    }, (delivery) => ({ ...delivery, state })); // 应答写不进本地存储 → 回到撤回前的 queued / reconcile(第二批第 26 条)
+  },
+  // 推送通道重连后、或轮询发现会话已空闲而还有 queued / steering 条目时(接口 3.9.7 末段):这些条目改为 reconcile。返回改了几条。
+  markQueuedForReconcile: (sessionKey) => {
+    let changed = 0;
+    set((s) => {
+      const list = s.messageQueue[sessionKey] || [];
+      const next = list.map((it) => {
+        if (!isDelivered(it) || (it.delivery.state !== 'queued' && it.delivery.state !== 'steering')) return it;
+        changed += 1;
+        return { ...it, delivery: { ...it.delivery, state: 'reconcile' } };
+      });
+      if (!changed) return s;
+      const patch = commitQueueList(s, sessionKey, next);
+      if (!patch) changed = 0;
+      return patch || s;
+    });
+    return changed;
+  },
+  // 推送通道重连成功后(主会话裁定③):全部会话(不只窗格显示的)里 queued / steering 条目改为 reconcile,与重载时的做法一致;
+  // 一次写入、一次落盘。窗格没显示的会话照 3.9.7 不核对、不发出,等显示时再核。草稿队列不会有已交付条目,跳过。返回改了几条。
+  markAllQueuedForReconcile: () => {
+    let changed = 0;
+    set((s) => {
+      const nextQueue = { ...s.messageQueue };
+      for (const [key, list] of Object.entries(s.messageQueue || {})) {
+        if (isDraftQueueKey(key) || !Array.isArray(list)) continue;
+        let n = 0;
+        const next = list.map((it) => {
+          if (!isDelivered(it) || (it.delivery.state !== 'queued' && it.delivery.state !== 'steering')) return it;
+          n += 1;
+          return { ...it, delivery: { ...it.delivery, state: 'reconcile' } };
+        });
+        if (n) { nextQueue[key] = orderQueue(next); changed += n; }
+      }
+      if (!changed) return s;
+      if (!persistQueueSnapshot(nextQueue, true)) { changed = 0; return s; }
+      return { messageQueue: nextQueue };
+    });
+    return changed;
+  },
+  // 核对这个会话的 reconcile 条目(接口 3.9.7;窗格显示的会话,进入会话、重连、轮询时调用,cwd = 会话的工作区路径)。
+  // 返回 { retryInMs }:还有保持的条目时 5000,否则 null。
+  reconcileQueue: async (sessionKey, { cwd } = {}) => {
+    const targets = (get().messageQueue[sessionKey] || []).filter((it) => isDelivered(it) && it.delivery.state === 'reconcile');
+    if (!targets.length) return { retryInMs: null };
+    const now = Date.now();
+    const due = targets.filter((it) => !(reconcileHolds.get(it.queueId)?.nextAt > now));
+    if (!due.length) return { retryInMs: RECONCILE_RETRY_MS };
+    const uuids = [...new Set(due.flatMap((it) => deliveryUuids(it)))].slice(0, QUEUE_UUIDS_MAX);
+    const since = Math.max(0, Math.floor(Math.min(...due.map((it) => Number(it.delivery.at) || 0))));
+    const body = cwd ? statusBodyOf(await requestStatus({ sessionId: sessionKey, cwd, since, uuids })) : null;
+    if (body) set((s) => ({ reconcileBusyBy: { ...s.reconcileBusyBy, [sessionKey]: body.busyBy ?? null } }));
+    let waiting = due.length < targets.length;
+    for (const it of due) {
+      const mine = deliveryUuids(it);
+      const decision = decideAfterStatus(body ? verdictItemsOf(body, mine) : null, body || {});
+      const expect = { uuid: it.delivery.uuid, state: 'reconcile' };
+      if (decision.action === 'wait') { if (noteHold(sessionKey, it, decision, expect)) waiting = true; continue; }
+      reconcileHolds.delete(it.queueId);
+      const change = decision.action === 'remove' ? { remove: true }
+        : decision.action === 'queued' ? { delivery: { uuid: decision.uuid, prev: mine.filter((id) => id !== decision.uuid), state: it.delivery.mode === 'now' ? 'steering' : 'queued' } }
+          // 全部已取消 → 本地待发;只有已取消与 absent、会话安静 → 本地待发并记 fromReconcile。两种都由 setQueueDelivery 记下交过的编号
+          // (推送没收到、靠核对得出时,回退照样认得出这条)。
+          : decision.action === 'local' ? { delivery: null }
+            : { delivery: null, fields: { fromReconcile: { uuids: decision.recheckUuids, since } } };
+      get().setQueueDelivery(sessionKey, it.queueId, expect, change);
+    }
+    return { retryInMs: waiting ? RECONCILE_RETRY_MS : null };
+  },
+  // 带 fromReconcile 的本地待发条目发出或交付之前再核一次(接口 3.9.7 末段;交付器与窗格排空共用)。返回 'go'(可发)、'removed'
+  // (已处理,条目已移除)、'wait'(暂不发,5000 毫秒后再核)、'review'(连续 12 次,已转人工复核)。
+  recheckFromReconcile: async (sessionKey, queueId, { cwd } = {}) => {
+    const item = findQueueItem(sessionKey, queueId);
+    if (!item) return 'removed';
+    const fr = item.fromReconcile;
+    if (!fr || isDelivered(item)) return 'go';
+    if (reconcileHolds.get(queueId)?.nextAt > Date.now()) return 'wait';
+    const uuids = (Array.isArray(fr.uuids) ? fr.uuids : []).slice(0, QUEUE_UUIDS_MAX);
+    const since = Math.max(0, Math.floor(Number(fr.since) || 0));
+    const body = cwd && uuids.length ? statusBodyOf(await requestStatus({ sessionId: sessionKey, cwd, since, uuids })) : null;
+    if (body) set((s) => ({ reconcileBusyBy: { ...s.reconcileBusyBy, [sessionKey]: body.busyBy ?? null } }));
+    const decision = decideRecheck(body ? verdictItemsOf(body, uuids) : null, body || {});
+    if (decision.action === 'go') { reconcileHolds.delete(queueId); return 'go'; }
+    if (decision.action === 'remove') {
+      reconcileHolds.delete(queueId);
+      return patchQueueItem(sessionKey, queueId, (it) => (isDelivered(it) || !it.fromReconcile ? undefined : null)) ? 'removed' : 'wait';
+    }
+    return noteHold(sessionKey, item, decision, null) ? 'wait' : 'review';
   },
   setLoading: (loading) => set({ loading }),
   setError: (error) => set({ error }),
@@ -3243,6 +3698,17 @@ export const useStore = create((set, get) => ({
 useStore.subscribe((s, prev) => {
   if (!prev) return; // 首次触发无 prev,无意义回写
   if (s.messageQueue !== prev.messageQueue) persistQueueSnapshot(s.messageQueue);
+});
+
+// r223 代码质量审查第 7 条:条目被任何路径移出队列(推送、核对、删除、排空弹出、清空、迁移……)时,一并清掉它在核对计次里的
+// 记录(reconcileHolds 按 queueId,只在本次页面运行内计),免得只增不减。
+useStore.subscribe((s, prev) => {
+  if (!prev || s.messageQueue === prev.messageQueue || !reconcileHolds.size) return;
+  const alive = new Set();
+  for (const list of Object.values(s.messageQueue || {})) {
+    if (Array.isArray(list)) for (const it of list) if (it?.queueId) alive.add(it.queueId);
+  }
+  for (const queueId of [...reconcileHolds.keys()]) if (!alive.has(queueId)) reconcileHolds.delete(queueId);
 });
 
 // When following the system, a preset family's fixed palette must flip with the

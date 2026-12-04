@@ -383,7 +383,8 @@ t('6 全文件只有 retainKindOf 判断留存:写表只经 retainStreamCopy,它
   assert.equal(count('const retainStreamCopy = '), 1);
 });
 t('6 r191 第三处:收尾轮询之后、给尾巴标 settled 之前,读不回且 retainKindOf 判为留存才写', () => {
-  const pLoopEnd = app.indexOf('reconcileSteeredQueue(lastPeeked || getLocalMessages());');
+  // r223:原锚点(轮询耗尽后的并入对账调用)已删,改用紧随轮询守卫块之后的 r191 注释。
+  const pLoopEnd = app.indexOf('// r191:用户停止、读满了也没读回打断提示');
   const pThird = app.indexOf("retainStreamCopy('stop', {\n            uuid: 'chat-stopped-' + Date.now()", pLoopEnd);
   const pSettled = app.indexOf('tailMarkSettled', pLoopEnd);
   assert.ok(pLoopEnd > 0 && pThird > pLoopEnd && pSettled > pThird, '轮询之后、标 settled 之前');

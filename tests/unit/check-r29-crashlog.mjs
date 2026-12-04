@@ -115,7 +115,10 @@ const tmp = mkdtempSync(join(tmpdir(), 'cgui-r29-'));
   assert.match(src, /try_wait/, 't5: 监护必须 try_wait(非阻塞探活)');
   assert.match(src, /Duration::from_secs\(5\)/, 't5: 5s 间隔');
   // 监护块:try_wait 命中退出后必须 log_startup(写 tauri-startup.log)+ eprintln
-  const wi = src.indexOf('try_wait');
+  // r223 起退出流程的 terminate_and_wait 也用 try_wait(在监护块之前),所以按监护块自己的日志字样定位。
+  const wi = src.indexOf('backend watchdog:');
+  assert.ok(wi >= 0, 't5: 监护块的退出日志字样在');
+  assert.match(src.slice(Math.max(0, wi - 800), wi), /try_wait/, 't5: 监护块用 try_wait 探活');
   const around = src.slice(Math.max(0, wi - 800), wi + 1200);
   assert.match(around, /log_startup/, 't5: 退出写入 tauri-startup.log');
   assert.match(around, /eprintln!/, 't5: 退出同时 eprintln');

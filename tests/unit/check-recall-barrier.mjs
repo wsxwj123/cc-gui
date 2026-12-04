@@ -8,13 +8,15 @@
 // Run: node tests/unit/check-recall-barrier.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { isSteerBarrier, isSteered } from '../../client/src/utils/steerQueue.js';
+import { isSteerBarrier, isDelivered } from '../../client/src/utils/steerQueue.js';
 
 // 与 ChatInput ↑ 召回相同的扫描判据(从队尾向前找第一条可召回项)。
 const recallIndex = (queueItems) => {
   for (let i = queueItems.length - 1; i >= 0; i--) {
     const q = queueItems[i];
-    if (!q?.hidden && !isSteered(q) && !isSteerBarrier(q) && q?.steerState !== 'kept') return i;
+    // r223:isSteered 已删;已交给命令行的条目只有 queued 可召回(先撤回再回填),其余交付状态跳过。
+    if (isDelivered(q) && q.delivery.state !== 'queued') continue;
+    if (!q?.hidden && !isSteerBarrier(q) && q?.steerState !== 'kept') return i;
   }
   return -1;
 };
@@ -36,6 +38,10 @@ for (const [name, item] of [['needs-review', review], ['unknown', unknown], ['cl
 }
 // 全是 barrier/kept 时召回落空(不许退回旧行为召回 barrier)
 assert.equal(recallIndex([review, unknown, kept]), -1, '无普通条目时 ↑ 不召回任何 barrier');
+// r223:交付中 / 撤回中 / 待核对 / 已并入的条目不可召回;已交付、排着的(queued)可以
+const dv = (state) => ({ queueId: `d-${state}`, text: state, delivery: { uuid: '11111111-1111-4111-8111-111111111111', prev: [], mode: 'later', pid: '1', at: 1, state } });
+for (const state of ['sending', 'withdrawing', 'reconcile', 'steering']) assert.equal(recallIndex([plainA, dv(state)]), 0, `${state} 不可被 ↑ 召回`);
+assert.equal(recallIndex([plainA, dv('queued')]), 1, 'queued 可被 ↑ 召回');
 // 普通条目照常从队尾召回
 assert.equal(recallIndex([plainA, plainB]), 1, '普通条目仍按最近入队优先召回');
 

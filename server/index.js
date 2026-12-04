@@ -9,7 +9,9 @@ import { existsSync, readFileSync, mkdirSync, watch as fsWatch } from 'fs';
 import { createHash } from 'crypto';
 import sessionRoutes, { projectsRoot } from './routes/sessions.js';
 import sessionHistoryRoutes from './routes/session-history.js';
-import chatRoutes, { getInitCommands, mergeInitCommands } from './routes/chat.js';
+import chatRoutes, { getInitCommands, mergeInitCommands, queueShutdownDeps } from './routes/chat.js';
+import { releaseQueuedForShutdown, isQueueBodyPath, isChatBodyPath } from './routes/chat-queue.js';
+import { installShutdownSignals, registerShutdownTask, RELEASE_DEADLINE_MS } from './utils/shutdown.js';
 import processRoutes from './routes/processes.js';
 import settingsRoutes, { restoreOpenAIProvider, restoreAnthropicProvider, activeProviderModelMeta, ensureCustomProvidersMode, reapplyPromptCacheForActiveProvider, applyProviderModelSelection } from './routes/settings.js';
 import usageRoutes from './routes/usage.js';
@@ -338,8 +340,10 @@ const chatJsonParser = express.json({
   limit: CHAT_BODY_LIMIT,
   verify: (req, _res, buf) => { req.jsonBodyBytes = buf.length; },
 });
+// r223 第二批第 19 条:排队交付、⚡ 并入与 /api/chat/steer 的正文最终同样整段交给命令行,与 POST /api/chat 共用这个上限(见 isQueueBodyPath)。
+// 第三批第 29 条:POST /api/chat 同样按归一后的路径认(/API/chat、/api/chat/ 也进它的处理函数,原先的精确比较让它们走了 25MB 解析器)。
 app.use((req, res, next) => {
-  if (req.method === 'POST' && req.path === '/api/chat') return chatJsonParser(req, res, next);
+  if (req.method === 'POST' && (isChatBodyPath(req.path) || isQueueBodyPath(req.path))) return chatJsonParser(req, res, next);
   return req.path === '/api/skins/import-dir' ? next() : jsonParser(req, res, next);
 });
 
@@ -883,6 +887,10 @@ app.get('/api/slash-commands', async (req, res) => {
 // fall through to Express's default 500 HTML page.
 app.use('/api', (err, req, res, next) => {
   if (res.headersSent) return next(err);
+  // r223 第二批第 19 条:排队交付、⚡ 并入与 steer 超过聊天正文上限 → 413 request-too-large(steer 改动前的超限应答)。
+  if (isQueueBodyPath(req.originalUrl) && (err?.type === 'entity.too.large' || err?.status === 413)) {
+    return res.status(413).json({ ok: false, code: 'request-too-large', error: '消息内容过大' });
+  }
   if (req.originalUrl?.startsWith('/api/chat/steer')) {
     if (err?.type === 'entity.too.large' || err?.status === 413) {
       return res.status(413).json({ ok: false, code: 'request-too-large', error: '消息内容过大' });
@@ -892,8 +900,8 @@ app.use('/api', (err, req, res, next) => {
     }
   }
   // R13:POST /api/chat 的正文超限/畸形 JSON 也必须回同一套 {ok:false,code,error} 信封
-  // (不能落到下面通用的 {error} 兜底)。超限即拒,不启动 CLI。
-  if (/^\/api\/chat(\?|$)/.test(req.originalUrl || '')) {
+  // (不能落到下面通用的 {error} 兜底)。超限即拒,不启动 CLI。r223 第三批第 29 条:路径判断同选解析器那一处(isChatBodyPath)。
+  if (isChatBodyPath(req.originalUrl)) {
     if (err?.type === 'entity.too.large' || err?.status === 413) {
       return res.status(413).json({ ok: false, code: 'CHAT_TOO_LARGE', error: `消息内容过大（上限 ${CHAT_BODY_LIMIT}）` });
     }
@@ -1110,6 +1118,14 @@ process.on('unhandledRejection', (reason) => {
   writeCrashLog('unhandledRejection', reason);
   console.error('[unhandledRejection]', reason);
 });
+
+// r223(接口 3.5):结束信号统一处理(utils/shutdown.js)。收到 SIGTERM / SIGINT 先撤回各命令行进程排着、还没开始的 later 消息
+// (后端被强制结束时命令行成为孤儿,会把手上这一轮和排着的消息跑完;撤回后由页面核对放回再发),再结束终端与远程控制的子进程
+// (各自模块登记),然后以退出码 0 退出。只有 SIGTERM(退出应用、自动更新后重启)在退出前由 utils/shutdown.js(detachSdkExitKillAll)
+// 摘掉开发包结束命令行子进程的那个 exit 监听,命令行成为孤儿、把手上这一轮跑完;SIGINT(开发时 Ctrl+C、外壳替换旧版后端)不摘,
+// 命令行随后端一起结束(第二批第 23 条)。撤回的等待比总时限少 100 毫秒,到点没有结论的也能在总时限内写出计数日志。
+registerShutdownTask('queued-release', () => releaseQueuedForShutdown(queueShutdownDeps, { deadlineMs: RELEASE_DEADLINE_MS - 100 }), { phase: 'release' });
+installShutdownSignals();
 
 // 运行时切换监听地址(局域网开关),不重启进程。Tauri 双击启动没有 watchdog,靠它
 // 让"重启 server"按钮也能生效。WS 长连接会卡住 server.close 的回调,必须先 terminate;

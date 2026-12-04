@@ -3,7 +3,12 @@
 // 现有的接流 / 读历史接上。窗格显示着的会话仍由窗格现有三处排空负责。方案见 .devflow 任务文件「方案 v2」第 1、2 节。
 // 依赖全部经 createBackgroundDrainer(deps) 注入(写法照 agentsActivePoller.js),不读任何窗格状态:会话编号恒为队列键,
 // 工作区路径取入队快照 owner.cwd,模型 / 权限 / 强度按会话从状态库取(见 buildBgChatRequest)。
+// r223:回合进行中排的消息多数已交给命令行(带 delivery,由命令行在这一轮之后处理),firstDrainableIndex 遇已交付队首返回 -1,
+// 所以这里只会发本地待发条目(跨会话「处理」、跨会话自动回合期间发的、隐藏续跑等);发出队首并被受理后调状态库的交付器,把其余
+// 可交付条目交给命令行(与窗格一样合批)。POST /api/chat 回 409 queued-turn-running(命令行正在跑排队那一轮)时条目不动,
+// 按「会话忙」退避,等这一轮结束。
 import { createQueueId, firstDrainableIndex, isDraftQueueKey, withoutBgSendFields } from './steerQueue.js';
+import { QUEUE_NOTICE } from './nativeQueue.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody } from './chatRequest.js';
 import { gateHistModel } from './routing.js';
 import { newMessageUuid } from './messageAnchor.js';
@@ -147,7 +152,8 @@ export function classifyBgSendResponse(phase, status, body, networkError = false
   const hasPid = body.pid != null && body.pid !== '';
   if (status === 200) return hasPid ? 'accepted' : 'ambiguous';
   if (status === 504 && code === 'CHAT_START_TIMEOUT') return hasPid ? 'start-timeout' : 'ambiguous';
-  if (status === 409 && code === 'CHAT_SESSION_BUSY') return 'busy';
+  // r223(接口 3.7):queued-turn-running = 命令行正在处理排队的消息,这一轮跑完前不收新回合;与会话忙同样退避重试。
+  if (status === 409 && (code === 'CHAT_SESSION_BUSY' || code === 'queued-turn-running')) return 'busy';
   if (status === 404 && code === 'CHAT_SESSION_GONE') return 'gone';
   if (status === 409 && code === 'TURN_SERVER_CHANGED') return resend ? 'unknown' : 'server-changed';
   if (status === 409 && (code === 'TURN_CONFLICT' || code === 'TURN_EXPIRED')) return resend ? 'unknown' : 'failed';
@@ -177,6 +183,9 @@ export function holdReasonText(code, detail) {
     case 'turn-incomplete': return '自动发出的这一轮没有完成；请先查看会话记录，再决定重发或删除。';
     case 'session-mismatch': return '自动发出后会话编号对不上；请先查看会话记录。';
     case 'rewind-cleared': return REWIND_CLEARED_NOTICE; // r217:与窗格发送遇到同一情形时的黄字同一句(接口 3.2)
+    // r223(接口 3.9.7、3.9.10):交给命令行后连续核对不出结果;交付请求被拒(400 / 413,detail 为服务端的 error)。
+    case 'delivery-unconfirmed': return QUEUE_NOTICE.reviewUnconfirmed;
+    case 'delivery-rejected': return d ? `交给命令行排队的请求被拒绝：${d}` : '交给命令行排队的请求被拒绝；请先查看会话记录，再决定重发或删除。';
     default: return BG_INTERRUPTED_TEXT;
   }
 }
@@ -376,6 +385,13 @@ export function createBackgroundDrainer(deps = {}) {
     const proc = agentsOf(fresh).find((p) => isChatProc(p) && String(p.pid) === pid);
     if (proc?.sessionId && proc.sessionId !== key) { review(key, queueId, 'session-mismatch'); return; }
     removeAccepted(key, queueId, pid);
+    // r223(接口 3.9.2):队首已被受理并移出(在途条目是交付器的挡板,移出之后才交得动)→ 其余可交付条目交给命令行。交付器自己
+    // 按条件与先进先出判断;这一轮已结束时服务端回 no-active-turn,条目留本地待发,由下一次排空照常发出。pid 让交付器认出
+    // 「这个进程是旧版命令行、不再交付」(第二批第 24 条)。
+    try {
+      const deliver = st().deliverQueued;
+      if (typeof deliver === 'function') void Promise.resolve(deliver(key, { turnActive: true, pid, rollbackBusy: () => isRollbackBusy(key) })).catch(() => {});
+    } catch {}
   }
 
   async function deliver(key, queueId, body, phase, resends, g) {

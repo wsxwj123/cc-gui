@@ -177,12 +177,13 @@ await t('3 回滚裁剪最终失败:不重发、不截界面,内容放回输入�
 });
 await t('3 「回退进行中」标记:入队门、流收尾排空、后台轮询排空三处都看它;回滚各出口清', async () => {
   // r196:门里多了 bgSendAhead(本会话队首正在自动发出),仍在 !opts.forceSend && ( … ) 这一个括号里 —— 回退重发照旧豁免。
-  assert.match(A, /!opts\.forceSend && \(streamingRef\.current \|\| backgroundPidRef\.current \|\| rollbackBusyFor\(rollbackBusyRef\.current, sessionQueueKey\) \|\| bgSendAhead\)\)/);
+  assert.match(A, /!opts\.forceSend && \(streamingRef\.current \|\| backgroundPidRef\.current \|\| rollbackBusyFor\(rollbackBusyRef\.current, sessionQueueKey\) \|\| bgSendAhead \|\| queuedTurnAhead\)\)/);
   assert.ok(!/if \(rollbackBusyRef\.current\) return;/.test(A), '排空不许只看标记在不在(要按会话键)');
   assert.match(RB, /const rbBusy = \{ key: rbKey \};/);
   assert.match(RB, /rbKey = draftKey;[^\n]*\n\s*rbBusy\.key = draftKey;/, '会话被裁空转草稿时标记跟着换键');
   assert.match(A, /const rtBusy = \{ key: rtKey \};/);
-  const drains = [...A.matchAll(/if \(rollbackBusyFor\(rollbackBusyRef\.current, drainKey\)\) return;\n\s*const (?:next|q) = useStore\.getState\(\)\.shiftMessage\(drainKey\);/g)];
+  // r223:弹队首改经 shiftForDrain(排队回合在跑不发;带 fromReconcile 的队首先再核,PLAN 3.9.7);标记仍须在它之前看。
+  const drains = [...A.matchAll(/if \(rollbackBusyFor\(rollbackBusyRef\.current, drainKey\)\) return;\n(?:\s*\/\/[^\n]*\n)?\s*void shiftForDrain\(drainKey, /g)];
   assert.equal(drains.length, 2, '两处排空都要在弹队之前看标记');
   assert.match(RB, /rollbackBusyRef\.current = rbBusy;\n\s*let rbHandedOff = false;\n\s*try \{/);
   assert.match(RB, /\} finally \{\n[^\n]*\n\s*if \(!rbHandedOff && rollbackBusyRef\.current === rbBusy\) rollbackBusyRef\.current = null;/);

@@ -36,8 +36,10 @@ const { useStore } = await import('../../../client/src/stores/sessionStore.js');
   useStore.setState({ messageQueue: {}, paneCount: 2, paneIds: ['p0', 'p1', 'p2', 'p3', 'p4', 'p5'] });
   const st = useStore.getState();
   const item = st.enqueueMessage('sess-b2', { text: '排队原文', queuedAt: 1 });
-  st.prepareSteer('sess-b2', item.queueId);
-  useStore.getState().settleSteer('sess-b2', item.queueId, 'ambiguous');
+  // 造一条待人工复核条目:按 INTERFACE 3.10 的条目形态直接写成 needs-review + delivery-unconfirmed
+  // (旧的 prepareSteer + settleSteer(..., 'ambiguous') 已随并入对账改造删除)
+  useStore.setState((s) => ({ messageQueue: { ...s.messageQueue, 'sess-b2': s.messageQueue['sess-b2'].map((it) => (it.queueId === item.queueId ? { ...it, steerState: 'needs-review', holdReason: { code: 'delivery-unconfirmed' } } : it)) } }));
+  assert.equal(useStore.getState().messageQueue['sess-b2'][0].steerState, 'needs-review', 'B2 夹具:条目已是待人工复核');
   const claimId = useStore.getState().beginQueueClaim('sess-b2', item.queueId, 'p1');
   assert.ok(claimId);
   assert.ok(useStore.getState().writePendingClaimDraft('sess-b2', item.queueId, claimId, 'p1'));

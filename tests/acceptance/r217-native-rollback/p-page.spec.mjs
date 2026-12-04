@@ -211,6 +211,9 @@ caseTest('P7 回退一条还在命令行队列里的第二条(慢回合、无工
   await expect.poll(() => !!userRowOf(ctx, m2), { message: '重发的第二条应写进会话记录', timeout: 40_000 }).toBe(true);
   expect(userRowOf(ctx, m2).uuid, '写进记录的是重发的新编号,不是被撤回的旧编号').toBe(resentUuid);
   const m4 = `${ctx.marker} 之后的新消息`;
+  // r223:回合进行中发的消息按新规则交给命令行排队(POST /api/chat/queue),不再走 POST /api/chat;
+  // 这里要验的是「会话空闲时发新消息」,所以先等重发的第二条这一轮跑完(停止键消失),再发,仍走 POST /api/chat。
+  await expect(ui.stopBtn(page), '重发的第二条这一轮应跑完(停止键消失)后再发新消息').toHaveCount(0, { timeout: 60_000 });
   await ui.sendMessage(page, m4);
   await expect.poll(() => !!userRowOf(ctx, m4), { message: '新消息应写进会话记录', timeout: 40_000 }).toBe(true);
   expect(chainOf(ctx, userRowOf(ctx, m4).uuid), '新消息所在链(模型看到的对话)里不应有被撤回的第二条').not.toContain(q);

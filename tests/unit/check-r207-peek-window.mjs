@@ -2,9 +2,8 @@
 // r207 自检(前端):回合结束核对带 limit 只取最后一页之后,判定与原来拉整份时相同。
 //   ① persistedTurnCount:各种「发送开头那份 / 这一页」组合下,「整份回合数 > 发送前回合数」的结论与拿整份算的逐一相同
 //      (短会话、发送前已加载到头、发送前只加载了最后一页、这一轮新增超过一页、回合还没落盘);
-//   ② 窗口证据:最后一个回合超过 8MB、一页只有它时,本回合较早入队的并入条目不被误判失败(留到下次);
-//      这一页覆盖到入队时刻 / 页左边没有更早的 → 照原来判;已落盘的照旧出队;
-//   ③ 接线哨兵:peek 请求带 limit;reconcileSteerQueue 收到 canJudge;roundLanded 用 persistedTurnCount。
+//   ② (r223 删)窗口证据:回合收尾的并入对账(reconcileSteered / steerWindowJudge)已删,PLAN 1.4 第 2 条;
+//   ③ 接线哨兵:peek 请求带 limit;roundLanded 用 persistedTurnCount。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -12,7 +11,6 @@ import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const { persistedTurnCount, pagingHasOlder, HISTORY_PAGE_SIZE } = await import('../../client/src/utils/historyPaging.js');
-const { steerWindowJudge, reconcileSteered } = await import('../../client/src/utils/steerQueue.js');
 
 let passed = 0;
 const eq = (a, b, msg) => { assert.deepEqual(a, b, msg); passed += 1; };
@@ -50,37 +48,11 @@ eq(pagingHasOlder({ sessionId: 's', hasMore: true }, 's'), true, '分页账属�
 eq(pagingHasOlder({ sessionId: 'x', hasMore: true }, 's'), false, '分页账不属于本会话:按没有更早的算');
 eq(pagingHasOlder(null, 's'), false, '没有分页账');
 
-// ── ② 窗口证据 ────────────────────────────────────────────────────────
-{
-  const enqueuedAt = T0 + 500_000;
-  const steer = (id) => ({ queueId: `q-${id}`, steerId: id, steerState: 'accepted', queuedAt: enqueuedAt, acceptedAt: enqueuedAt + 50, text: '并入' });
-  const hugeLastTurn = [{ type: 'turn', uuid: 'big', timestamp: new Date(enqueuedAt + 60_000).toISOString(), text: ['超过 8MB 的最后一个回合'] }];
-  const keys = new Set();
-  // 原来(不看窗口)会翻成复核
-  eq(reconcileSteered([steer('s1')], null, keys, { turnActive: false })[0].steerState, 'needs-review', '前提:不看窗口时,没命中的终局对账会翻成复核');
-  // 一页只有超大的最后一个回合,且它晚于入队 → 不判,原样留着
-  const judge = steerWindowJudge(hugeLastTurn, true);
-  const kept = reconcileSteered([steer('s1')], null, keys, { turnActive: false, canJudge: judge });
-  eq(kept[0].steerState, 'accepted', '这一页覆盖不到入队时刻 → 不判失败,留到下次刷新');
-  // 这一页第一条早于入队 → 照原来判
-  const covering = [{ type: 'user', uuid: 'u-early', timestamp: new Date(enqueuedAt - 1000).toISOString() }, ...hugeLastTurn];
-  eq(reconcileSteered([steer('s1')], null, keys, { turnActive: false, canJudge: steerWindowJudge(covering, true) })[0].steerState, 'needs-review', '覆盖到入队时刻 → 照原来翻');
-  // 页左边没有更早的(整份)→ 照原来判
-  eq(reconcileSteered([steer('s1')], null, keys, { turnActive: false, canJudge: steerWindowJudge(hugeLastTurn, false) })[0].steerState, 'needs-review', '整份 → 照原来翻');
-  // 已落盘的照旧出队(不受窗口影响)
-  eq(reconcileSteered([steer('s2')], null, new Set(['s2']), { turnActive: false, canJudge: judge }), [], '已落盘 → 出队');
-  // 取不到入队时刻:只有整份才判
-  const noTime = { queueId: 'q3', steerId: 's3', steerState: 'accepted', text: 'x' };
-  eq(steerWindowJudge(covering, true)(noTime), false, '没有入队时刻且不是整份 → 不判');
-  eq(steerWindowJudge(covering, false)(noTime), true, '整份 → 判');
-}
-
 // ── ③ 接线哨兵 ────────────────────────────────────────────────────────
 {
   const app = readFileSync(join(root, 'client/src/App.jsx'), 'utf8');
   eq(app.includes('/messages?projectHash=${encodeURIComponent(finalizePh)}&limit=${HISTORY_PAGE_SIZE}`'), true, '回合结束 peek 带 limit');
   eq(/\/messages\?projectHash=\$\{encodeURIComponent\(finalizePh\)\}`/.test(app), false, '没有不带 limit 的 peek');
-  eq(app.includes('st.reconcileSteerQueue(finalizeSid, keys, { turnActive: false, canJudge });'), true, '终局对账带窗口证据');
   eq(app.includes('if (!reattachPid && persistedTurnCount({'), true, 'roundLanded 按换算后的回合数比');
 }
 

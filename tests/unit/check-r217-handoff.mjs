@@ -159,7 +159,8 @@ await check('源码守卫:三处推入点「查撤回登记 → beginHandoff →
   const pushPoints = [
     ['const reuseRecheck = runEntryRecheck(entry);', [CHECK, 'beginHandoff(messageUuid, { sessionId, procId: alivePid });', 's.input.push(userTurnMessage(turnContent, messageUuid));', 'abortHandoff(messageUuid);']],
     ['const recheckOut = runEntryRecheck(entry);', [`${CHECK} return rejectWithdrawn();`, 'beginHandoff(messageUuid, { sessionId: sessionId || null, procId });', '  input.push(userTurnMessage(turnContent, messageUuid));', 'abortHandoff(messageUuid);']],
-    ['export function acceptSteer(', ['if (isMessageWithdrawn(request.uuid)) return { status: 409, body: messageWithdrawnBody() };', 'beginHandoff(request.uuid, { sessionId: request.sessionId, procId: hit.pid });', 'hit.slot.input.push(msg)', 'abortHandoff(request.uuid);']],
+    // r223:并入(acceptSteer)的推入抽成 pushToBusySlot(排队交付、⚡ 并入共用),账本记录多带 priority(方案 2.1、接口 3.11)。
+    ['export function pushToBusySlot(', ['if (isMessageWithdrawn(request.uuid)) return { status: 409, body: messageWithdrawnBody() };', 'beginHandoff(request.uuid, { sessionId: request.sessionId, procId: hit.pid, priority });', 'hit.slot.input.push(msg)', 'abortHandoff(request.uuid);']],
   ];
   for (const [from, marks] of pushPoints) {
     const [iCheck, iBegin, iPush, iAbort] = seq(from, marks);
@@ -170,7 +171,8 @@ await check('源码守卫:三处推入点「查撤回登记 → beginHandoff →
   const [iSet, iReg] = seq('activeProcesses.set(procId, slot);', ['activeProcesses.set(procId, slot);', 'registerLedgerSlot(procId, slot);']);
   assert.ok(iReg - iSet < 80, '槽登记后紧接着登记撤回函数');
   seq('q = query({ prompt: input.iterable, options });', ['} catch (err) {', 'abortHandoff(messageUuid);', 'unregisterSlot(procId);', 'return res.status(500)']);
-  seq('for await (const m of q) {', ["if (m.type === 'command_lifecycle') noteLifecycle(m);", 'slot.sessionId = m.session_id;', 'registerLedgerSlot(procId, slot);']);
+  // r223:泵要用 noteLifecycle 的返回推 queue-lifecycle(接口 3.6),写法改成取返回值。
+  seq('for await (const m of q) {', ["const lifecycle = m.type === 'command_lifecycle' ? noteLifecycle(m) : null;", 'slot.sessionId = m.session_id;', 'registerLedgerSlot(procId, slot);']);
   seq('if (lastResultLine) maybeBroadcastTurnComplete(slot, lastResultLine);', ['noteSlotEnded(procId, { aborted: abort.signal.aborted, at: Date.now() });', 'unregisterSlot(procId);', 'finishSlot(slot, procId);']);
 });
 

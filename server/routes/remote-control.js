@@ -5,6 +5,7 @@ import { homedir } from 'os';
 import { isPathInside, isKnownClaudeWorkspace } from '../utils/safe-path.js';
 import { claudeCommand } from '../utils/claude-resolver.js';
 import { getAvailableModels } from '../services/model-resolver.js';
+import { registerShutdownTask } from '../utils/shutdown.js';
 
 // node-pty 是本 server 唯一的原生模块,其 .node 二进制按「构建时的 Node ABI」编译。
 // 打包发布时(CI Node 20)编译进 bundle,但 app 运行时 spawn 的是用户机器上「任意版本」
@@ -56,9 +57,9 @@ function killAll() {
   active.clear();
 }
 process.once('exit', killAll);
-for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.once(sig, () => { killAll(); process.exit(0); });
-}
+// r223(接口 3.5):SIGINT / SIGTERM 由 utils/shutdown.js 统一处理(先撤回各命令行进程排着的消息,再跑这里登记的任务,
+// 然后以退出码 0 退出)。原来在这里同步 process.exit(0),别的异步处理来不及跑。
+registerShutdownTask('remote-control-ptys', killAll, { phase: 'kill' });
 
 // 自检发现「CLI 拒绝激活」时记下原话,供状态端点回话一次。读一次即清:客户端拿去提示
 // 过就不再需要,也免得这张表随失败过的 sessionId 无限长。

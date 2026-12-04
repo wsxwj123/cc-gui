@@ -8,6 +8,10 @@
 //   sleep / waitFile 收到 interrupt 控制请求就提前结束,回合以 "[Request interrupted by user]" 收尾。
 // 续跑:<CTL>/r199/auto/<会话id> = {pid?, taskId, say?, sleepMs?, toolUseId?}:本进程(pid 不给 = 谁先遇到谁发)吐一条后台任务终态通知
 //   (system/task_notification),随后像"命令行自己接着回复"那样吐一条助手正文、停 sleepMs、吐 result;不需要用户消息。一次性。
+// r223 起(仿命令行 2.1.334 的自带队列):init 带能力表(msg_lifecycle_v1、interrupt_cancel_queued_v1);带编号的用户消息依次发 command_lifecycle
+//   (queued 收到即发、started 回合开始、completed 在 result 之后;撤回 / 被带 cancel_queued 的中断清掉的、被打断的回合为 cancelled);
+//   回合 / 续跑进行中收到的消息排队:默认优先级的先、priority:'later' 的后,同级连续的合成一轮(文字换行拼接,会话记录提问行 uuid 取最后一条、其余放 mergedSendUuids);
+//   /compact 开头的单独成轮;响应 cancel_async_message。inputs.jsonl 另记 uuid、priority。
 // 挂着:<CTL>/r199/hold/<pid> = {signals?:true}:stdin 关闭后不退出,直到 <CTL>/r199/release/<pid> 出现(最多 90 秒);signals:true 时无视终止信号。
 //   不管有没有 hold,stdin 关闭时手上还有回合 / 续跑,先等它结束再退(真命令行就是这样)。
 import fs from 'node:fs';
@@ -51,7 +55,9 @@ const say = (text) => {
   transcript({ ...tbase(), type: 'assistant', uuid, parentUuid: null, message });
 };
 const resultEv = (text = 'R199-FINAL') => out({ type: 'result', subtype: 'success', is_error: false, session_id: sid, uuid: newId(), result: text, duration_ms: 10, num_turns: 1, total_cost_usd: 0, usage });
-const initEv = () => out({ type: 'system', subtype: 'init', session_id: sid, cwd: process.cwd(), model: MODEL, tools: ['Bash', 'Read', 'Edit'], mcp_servers: [], permissionMode: mode, uuid: newId() });
+const CAPS = ['interrupt_receipt_v1', 'interrupt_cancel_queued_v1', 'msg_lifecycle_v1', 'lifecycle_idle_v1'];
+const initEv = () => out({ type: 'system', subtype: 'init', session_id: sid, cwd: process.cwd(), model: MODEL, tools: ['Bash', 'Read', 'Edit'], mcp_servers: [], permissionMode: mode, claude_code_version: '2.1.334', capabilities: CAPS, uuid: newId() });
+const lifecycle = (uuid, state) => { if (uuid) out({ type: 'command_lifecycle', command_uuid: uuid, state, uuid: newId(), session_id: sid }); };
 const ctlJson = (kind, key) => { try { return JSON.parse(fs.readFileSync(path.join(R, kind, String(key)), 'utf8')); } catch { return null; } };
 
 const printArg = argv.includes('-p') ? argv[argv.indexOf('-p') + 1] : undefined;
@@ -88,15 +94,30 @@ async function play(steps) {
   }
 }
 
-const queue = [];
+const queue = [];   // { text, uuid, priority }
 let running = false;
 let autoRunning = false;
+const isSlash = (q) => /^\s*\/[A-Za-z]/.test(q.text);
+const rank = (q) => (q.priority === 'later' ? 1 : 0);   // 默认优先级排在全部 later 之前
+/** 取下一批:先按优先级(默认在前、later 在后,同级按推入顺序);斜杠命令单独成轮;其余同级连续的合成一轮。 */
+function nextBatch() {
+  if (!queue.length) return null;
+  const ordered = queue.map((q, i) => ({ q, i })).sort((a, b) => rank(a.q) - rank(b.q) || a.i - b.i).map((x) => x.q);
+  const batch = [ordered[0]];
+  if (!isSlash(ordered[0])) for (const q of ordered.slice(1)) { if (rank(q) !== rank(ordered[0]) || isSlash(q)) break; batch.push(q); }
+  batch.forEach((q) => queue.splice(queue.indexOf(q), 1));
+  return batch;
+}
 
-async function runTurn(text) {
+async function runTurn(batch) {
   running = true; interrupted = false;
+  const text = batch.map((q) => q.text).join('\n');
+  const last = batch[batch.length - 1];
+  batch.forEach((q) => lifecycle(q.uuid, 'started'));
   const isCompact = /^\s*\/compact\b/.test(text);
   transcript({ type: 'summary', summary: String(text).slice(0, 40) || '新会话', leafUuid: newId() });
-  transcript({ ...tbase(), type: 'user', uuid: newId(), parentUuid: null, message: { role: 'user', content: text } });
+  const merged = batch.slice(0, -1).map((q) => q.uuid).filter(Boolean);
+  transcript({ ...tbase(), type: 'user', uuid: last.uuid || newId(), parentUuid: null, message: { role: 'user', content: text }, ...(batch.length > 1 ? { mergedSendUuids: merged } : {}) });
   initEv();
   logTo('turns.jsonl', { mode, text: String(text).slice(0, 300) });
   let steps = null;
@@ -107,13 +128,14 @@ async function runTurn(text) {
   await play(steps);
   if (interrupted) say('[Request interrupted by user]');
   resultEv();
+  batch.forEach((q) => lifecycle(q.uuid, interrupted ? 'cancelled' : 'completed'));
   logTo('turn-ends.jsonl', { text: String(text).slice(0, 300), interrupted });
   interrupted = false; running = false;
 }
 
 async function pump() {
   if (running || autoRunning) return;
-  while (queue.length && !autoRunning) await runTurn(queue.shift());
+  for (let batch = nextBatch(); batch && !autoRunning; batch = nextBatch()) await runTurn(batch);
 }
 
 async function runAuto(c) {
@@ -146,15 +168,33 @@ rl.on('line', (line) => {
     const req = msg.request || {};
     logTo('control.jsonl', { subtype: req.subtype });
     if (req.subtype === 'set_permission_mode' && typeof req.mode === 'string') mode = req.mode;
-    if (req.subtype === 'interrupt') interrupted = true;
+    if (req.subtype === 'cancel_async_message') {
+      const q = queue.find((x) => x.uuid && x.uuid === req.message_uuid);
+      if (q) { queue.splice(queue.indexOf(q), 1); lifecycle(q.uuid, 'cancelled'); }
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { cancelled: Boolean(q) } } });
+      return;
+    }
+    if (req.subtype === 'interrupt') {
+      let resp = {};
+      if (req.cancel_queued === true) {
+        const cancelled = queue.splice(0).map((q) => { lifecycle(q.uuid, 'cancelled'); return q.uuid; }).filter(Boolean);
+        resp = { still_queued: [], cancelled };
+      } else resp = { still_queued: queue.map((q) => q.uuid).filter(Boolean) };
+      interrupted = true;
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: resp } });
+      return;
+    }
     out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
     return;
   }
   if (msg.type !== 'user') return;
   const c = msg.message && msg.message.content;
   const text = typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => (b && b.text) || '').join('') : '');
-  logTo('inputs.jsonl', { content: text.slice(0, 400) });
-  queue.push(text);
+  const uuid = typeof msg.uuid === 'string' && msg.uuid ? msg.uuid : null;
+  const priority = typeof msg.priority === 'string' ? msg.priority : null;
+  logTo('inputs.jsonl', { content: text.slice(0, 400), uuid, priority });
+  lifecycle(uuid, 'queued');
+  queue.push({ text, uuid, priority });
   void pump();
 });
 

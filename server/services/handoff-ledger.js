@@ -9,7 +9,10 @@ const LEDGER_MAX = 2000;
 const LEDGER_TTL_MS = 24 * 60 * 60 * 1000;
 const WAIT_MS = 1500;
 
-// 编号 → { uuid, sessionId, procId, states:[], at, cancelConfirmed, endedAt, endedByAbort, waiters:Set }
+// 编号 → { uuid, sessionId, procId, priority, states:[], at, cancelConfirmed, endedAt, endedByAbort, noLifecycle, waiters:Set }
+// priority:推入时带的优先级('later' 等),不带时为 null(r223)。
+// noLifecycle:这条 later 编号是进程输出 system/init 之前收下的,init 随后表明命令行不发消息生命周期事件(r223 第三批第 27 条,
+//   见 markLaterWithoutLifecycle):它不会有终态。
 // Map 按登记顺序排列,重新登记先删后插,所以最早过期的总在最前面(与撤回登记同一做法)。
 const records = new Map();
 // 进程 → { sessionId, cancel, interruptCancelQueued, endedAt, endedByAbort }
@@ -49,18 +52,34 @@ function wake(rec) {
   for (const w of [...rec.waiters]) { try { w(); } catch {} }
 }
 
-/** 推入之前登记。这个编号已登记撤回 → 返回 false、不记(调用方回 409 CHAT_MESSAGE_WITHDRAWN、不推入)。 */
-export function beginHandoff(uuid, { sessionId = null, procId } = {}) {
+/** 推入之前登记。这个编号已登记撤回 → 返回 false、不记(调用方回 409 CHAT_MESSAGE_WITHDRAWN、不推入)。priority 为推入消息带的优先级,不带传 null。 */
+export function beginHandoff(uuid, { sessionId = null, procId, priority = null } = {}) {
   if (isMessageWithdrawn(uuid)) return false;
   if (!isRefId(uuid)) return true; // 记不了的编号(命令行也认不出)不进账本,推入照常
   const now = Date.now();
   records.delete(uuid);
   records.set(uuid, {
-    uuid, sessionId: sessionId || null, procId: key(procId), states: [], at: now,
-    cancelConfirmed: false, endedAt: null, endedByAbort: false, waiters: new Set(),
+    uuid, sessionId: sessionId || null, procId: key(procId), priority: typeof priority === 'string' && priority ? priority : null, states: [], at: now,
+    cancelConfirmed: false, endedAt: null, endedByAbort: false, noLifecycle: false, waiters: new Set(),
   });
   prune(now);
   return true;
+}
+
+/**
+ * r223 第三批第 27 条:进程的 system/init 表明命令行不发消息生命周期事件(能力表不含 msg_lifecycle_v1)时调用。这个进程此前收下的
+ * later 编号(init 之前交付的;init 之后的交付已被拒)不会有终态:记下 noLifecycle。判「会话忙」、挡新回合与核对判 queued 的
+ * 读取方经 pendingHandoffs 的 excludeNoLifecycle 排除它们(核对接口因此按会话文件判)。返回标记的条数。
+ */
+export function markLaterWithoutLifecycle(procId) {
+  const k = key(procId);
+  let n = 0;
+  for (const rec of records.values()) {
+    if (rec.procId !== k || rec.priority !== 'later' || rec.noLifecycle) continue;
+    rec.noLifecycle = true;
+    n += 1;
+  }
+  return n;
 }
 
 /** 推入抛错(消息没交给命令行):删掉这条账本记录。 */
@@ -68,14 +87,19 @@ export function abortHandoff(uuid) {
   if (typeof uuid === 'string') records.delete(uuid);
 }
 
-/** 命令行的 { type:'command_lifecycle', command_uuid, state } → 追加到这条编号的状态序列;不认识的编号忽略。 */
+/**
+ * 命令行的 { type:'command_lifecycle', command_uuid, state } → 追加到这条编号的状态序列,返回更新后的记录(副本:
+ * { uuid, sessionId, procId, priority, states },改它不影响账本;消息泵据此推 queue-lifecycle,r223 接口 3.6)。
+ * 不认识的编号(没登记、已过期、已撤销)与不是生命周期的消息 → 返回 null、不记。
+ */
 export function noteLifecycle(message) {
-  if (!message || message.type !== 'command_lifecycle' || typeof message.state !== 'string') return;
+  if (!message || message.type !== 'command_lifecycle' || typeof message.state !== 'string') return null;
   const rec = liveRecord(message.command_uuid);
-  if (!rec) return;
+  if (!rec) return null;
   rec.states.push(message.state);
   if (!rec.sessionId && typeof message.session_id === 'string' && message.session_id) rec.sessionId = message.session_id;
   wake(rec);
+  return { uuid: rec.uuid, sessionId: sessionOf(rec), procId: rec.procId, priority: rec.priority, states: [...rec.states] };
 }
 
 /** 进程的消息泵结束:记 endedAt(服务端时钟)与是否经过中止;属于它的记录一并记下,正在等终态的立刻收尾。 */
@@ -144,14 +168,21 @@ export function handoffVerdictOf(uuid) {
   return rec ? verdictOf(rec) : null;
 }
 
-/** 无终态、所在进程还活着的编号(按登记先后),可按会话与进程筛:回退提交撤回本会话剩余的排队消息(接口 3.1.3 第 6c 步)。 */
-export function pendingHandoffs({ sessionId = undefined, procId = undefined } = {}) {
+/**
+ * 无终态、所在进程还活着的编号(按登记先后),可按会话、进程、优先级筛(不传 = 不筛;priority 传 null 只要不带优先级的):
+ * 回退提交撤回本会话剩余的排队消息(接口 3.1.3 第 6c 步)、r223 找持有无终态 later 编号的进程。
+ * excludeNoLifecycle:true → 不含标了 noLifecycle 的(不会有终态,第三批第 27 条):核对接口判 queued 与「本后端在忙」、POST /api/chat 判
+ * 「有排队的消息等着」时传;撤回、关进程前撤回、收尾为排队消息保持空闲等读取方不传,照旧看得到它们。
+ */
+export function pendingHandoffs({ sessionId = undefined, procId = undefined, priority = undefined, excludeNoLifecycle = false } = {}) {
   const out = [];
   const now = Date.now();
   for (const rec of [...records.values()]) {
     if (!liveRecord(rec.uuid, now) || verdictOf(rec) || !slotAlive(rec)) continue;
+    if (excludeNoLifecycle && rec.noLifecycle) continue;
     if (sessionId !== undefined && sessionOf(rec) !== (sessionId || null)) continue;
     if (procId !== undefined && rec.procId !== key(procId)) continue;
+    if (priority !== undefined && rec.priority !== (priority || null)) continue;
     out.push(rec.uuid);
   }
   return out;
@@ -230,6 +261,70 @@ async function withdrawOwned(uuids, belongs, waitMs) {
     if (verdict === 'cancelled') { markMessageWithdrawn(uuid); out.cancelled.push(uuid); }
     else if (verdict === 'started') out.started.push(uuid);
     else out.unknown.push(uuid);
+  }
+  return out;
+}
+
+// 等一个 Promise 最多 ms 毫秒:兑现 → { ok:true, value };被拒或到点 → { ok:false }。
+function settleWithin(promise, ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ ok: false }), ms);
+    promise.then((value) => { clearTimeout(timer); resolve({ ok: true, value }); }, () => { clearTimeout(timer); resolve({ ok: false }); });
+  });
+}
+
+/**
+ * r223(接口 3.7):关进程之前撤回这个进程全部无终态的编号(hard 停回合、POST /api/chat 等待段中止旧进程之前)。
+ * 返回 Promise { cancelled, started, unknown }(按登记先后),不会拒绝;没有无终态编号时立即返回三个空数组、什么都不调。
+ * useInterrupt:true → 经本进程登记的 interruptCancelQueued 发一次带 cancel_queued 的中断。它同时停下在跑的回合,所以只在
+ *   关进程前用,调用方只在能力表含 interrupt_cancel_queued_v1 时传 true。回执 cancelled 列出的编号算撤回成功;其余还没有
+ *   终态的(回执的 still_queued、回执没列的)再逐条撤回。中断函数没登记、同步抛错、被拒或到点没回执 → 同样逐条撤回。
+ * useInterrupt:false → 逐条 cancelAsyncMessage(并行)。
+ * 整体最多 waitMs(默认 1500 毫秒),到点还没有终态的归 unknown。撤回成功的同时登记撤回(之后用这些编号发送一律 409)。
+ */
+export async function withdrawPendingOfSlot(procId, { useInterrupt = false, waitMs = WAIT_MS } = {}) {
+  const k = key(procId);
+  const pending = pendingHandoffs({ procId: k });
+  const out = { cancelled: [], started: [], unknown: [] };
+  if (!pending.length) return out;
+  const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+  const left = () => Math.max(0, deadline - Date.now());
+  const slot = slots.get(k);
+  if (useInterrupt === true && typeof slot?.interruptCancelQueued === 'function') {
+    let sent = null;
+    try { sent = Promise.resolve(slot.interruptCancelQueued()); } catch { sent = null; }
+    const got = sent ? await settleWithin(sent, left()) : { ok: false };
+    const listed = got.ok && Array.isArray(got.value?.cancelled) ? new Set(got.value.cancelled) : new Set();
+    for (const uuid of pending) {
+      const rec = liveRecord(uuid);
+      if (rec && listed.has(uuid)) { rec.cancelConfirmed = true; wake(rec); }
+    }
+  }
+  // 还没有终态的逐条撤回(用剩下的时间;到点时 waitMs 为 0,撤回请求照发,结论按当时的状态)。
+  const rest = pending.filter((uuid) => { const rec = liveRecord(uuid); return rec && !verdictOf(rec); });
+  if (rest.length) await withdrawUuidsOfSlot(k, rest, { waitMs: left() });
+  for (const uuid of pending) {
+    const rec = liveRecord(uuid);
+    const verdict = rec ? verdictOf(rec) : null;
+    if (verdict === 'cancelled') { markMessageWithdrawn(uuid); out.cancelled.push(uuid); }
+    else if (verdict === 'started') out.started.push(uuid);
+    else out.unknown.push(uuid);
+  }
+  return out;
+}
+
+/**
+ * r223(接口 3.4 核对用):一个会话在账本里的全部编号(按登记先后,含已有终态的),[{ uuid, states, slotAlive, priority }]。
+ * slotAlive = 所在进程的消息泵还没结束。cancelAsyncMessage 返回 true 而生命周期 cancelled 还没到的,states 里看不出来,
+ * 要结论时另用 handoffVerdictOf。sessionId 不是非空字符串 → 空数组。
+ */
+export function sessionHandoffs(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return [];
+  const out = [];
+  const now = Date.now();
+  for (const rec of [...records.values()]) {
+    if (!liveRecord(rec.uuid, now) || sessionOf(rec) !== sessionId) continue;
+    out.push({ uuid: rec.uuid, states: [...rec.states], slotAlive: slotAlive(rec), priority: rec.priority });
   }
   return out;
 }

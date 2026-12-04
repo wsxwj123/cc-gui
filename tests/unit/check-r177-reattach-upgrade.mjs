@@ -55,20 +55,18 @@ import { shouldYieldOrphanSend, shouldUpgradeReattachOnReplayComplete } from '..
     assert.equal(fin.split(w).length - 1, 1, `收尾里 ${w} 只有守卫内这一处`);
   }
   const iDrain = fin.indexOf('if (!backgroundedRef.current && !yieldedToReattach) {');
-  const iShift = fin.indexOf('useStore.getState().shiftMessage(drainKey)');
+  // r223:弹队首改经 shiftForDrain(排队回合在跑不发;带 fromReconcile 的队首先再核,PLAN 3.9.7)。
+  const iShift = fin.indexOf('shiftForDrain(drainKey');
   const iResend = fin.indexOf('handleSendRef.current?.(next.text');
   assert.ok(iDrain > 0 && iShift > iDrain && iResend > iShift, '队列排空(弹队首与再发送)整段在让位守卫之内');
-  assert.equal(fin.split('shiftMessage(').length - 1, 1, '收尾里没有守卫外的弹队首');
-  // 让位的发送不做回合收尾:等落盘循环(含 reconcileSteeredQueue)、起标题、复位转后台标记
+  assert.equal(fin.split('shiftForDrain(').length - 1, 1, '收尾里没有守卫外的弹队首');
+  // 让位的发送不做回合收尾:等落盘循环、起标题、复位转后台标记(r223:回合收尾的并入对账 reconcileSteeredQueue 已删,PLAN 1.4)
   const iLoopGuard = fin.indexOf('if (!yieldedToReattach && finalizeSid && finalizePh) {');
   assert.ok(iLoopGuard > 0, '等落盘 / 空回合循环整段在让位守卫之内');
-  const iReconcileDef = fin.indexOf('const reconcileSteeredQueue = ');
   const iLoopFor = fin.indexOf('for (let i = 0; i < 12; i++) {');
-  assert.ok(iReconcileDef > iLoopGuard && iLoopFor > iLoopGuard, '对账函数与轮询循环都在守卫块里');
+  assert.ok(iLoopFor > iLoopGuard, '轮询循环在守卫块里');
   assert.equal(fin.split('if (finalizeSid && finalizePh) {').length - 1, 0, '不再有无让位守卫的循环入口');
-  const reconcileCalls = [...fin.matchAll(/reconcileSteeredQueue\(/g)].map((m) => m.index);
-  assert.ok(reconcileCalls.length >= 3 && reconcileCalls.every((i) => i > iLoopGuard && i < fin.indexOf('// BF-1:回合收尾清历史截断', iLoopGuard)),
-    '收尾里每一处 reconcileSteeredQueue 调用都在守卫块里');
+  assert.ok(!/reconcileSteeredQueue\(/.test(fin), '收尾里不再有并入对账');
   assert.ok(/if \(!yieldedToReattach && titleSid && !titleAttempted\.has\(titleSid\)/.test(fin), '起标题在让位守卫之内');
   assert.equal(fin.split("fetch('/api/chat/title'").length - 1, 1, '收尾里只有一处起标题请求');
   assert.ok(/if \(!yieldedToReattach\) backgroundedRef\.current = false;/.test(fin), '复位转后台标记在让位守卫之内');

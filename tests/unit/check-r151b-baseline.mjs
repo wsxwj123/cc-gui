@@ -44,7 +44,7 @@ const { chatCompatKey, cleanChildEnv, makePreToolUseHook, getActiveChatProcesses
 const sha = (s) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 const norm = (v) => JSON.parse(JSON.stringify(v, (_k, x) => (typeof x === 'string' ? x.split(TMP).join('<TMP>') : x)));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const FN_KEYS = new Set(['canUseTool', 'onElicitation', 'onUserDialog', 'stderr']);
+const FN_KEYS = new Set(['canUseTool', 'onElicitation', 'onProcessSpawned', 'onUserDialog', 'stderr']);
 const OPAQUE_KEYS = new Set(['env', 'abortController', 'hooks']);
 
 /** options 的可比快照:键集合、函数键的类型、其余键的取值(systemPrompt.append 只记长度与摘要)。 */
@@ -109,20 +109,20 @@ const setPrefs = (v) => { if (v === null) rmSync(PREFS, { force: true }); else w
 
 // ── 改动前录下的基线 ──────────────────────────────────────────────────────────────
 const BASE_KEYS = ['abortController', 'additionalDirectories', 'agentProgressSummaries', 'canUseTool', 'cwd', 'env', 'forwardSubagentText', 'hooks',
-  'includePartialMessages', 'model', 'onElicitation', 'onUserDialog', 'pathToClaudeCodeExecutable', 'perTaskStopAffordance', 'permissionMode',
+  'includePartialMessages', 'model', 'onElicitation', 'onProcessSpawned', 'onUserDialog', 'pathToClaudeCodeExecutable', 'perTaskStopAffordance', 'permissionMode',
   'settingSources', 'stderr', 'supportedDialogKinds', 'systemPrompt', 'thinking'];
 const EXPECTED = {
   S1: {
     keys: [...BASE_KEYS, 'effort', 'maxBudgetUsd'].sort(),
-    data: {"additionalDirectories":["/","<TMP>/home"],"agentProgressSummaries":true,"canUseTool":"function","cwd":"<TMP>/work","effort":"high","forwardSubagentText":true,"includePartialMessages":true,"maxBudgetUsd":3,"model":"r151b-model","onElicitation":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"default","settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=4127 sha=2bd7bc4a45b1975e"},"thinking":{"type":"adaptive","display":"summarized"}},
+    data: {"additionalDirectories":["/","<TMP>/home"],"agentProgressSummaries":true,"canUseTool":"function","cwd":"<TMP>/work","effort":"high","forwardSubagentText":true,"includePartialMessages":true,"maxBudgetUsd":3,"model":"r151b-model","onElicitation":"function","onProcessSpawned":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"default","settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=4127 sha=2bd7bc4a45b1975e"},"thinking":{"type":"adaptive","display":"summarized"}},
   },
   S2: {
     keys: [...BASE_KEYS, 'promptSuggestions', 'resume'].sort(), // promptSuggestions 没传 = 'auto',官方端点下为开
-    data: {"additionalDirectories":["<TMP>/work"],"agentProgressSummaries":true,"canUseTool":"function","cwd":"<TMP>/work2","forwardSubagentText":true,"includePartialMessages":true,"model":"r151b-model-2","onElicitation":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"default","promptSuggestions":true,"resume":"b0b0b0b0-0000-4000-8000-0000000000b2","settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=238 sha=cf6343ca0109ef5c"},"thinking":{"type":"adaptive","display":"summarized"}},
+    data: {"additionalDirectories":["<TMP>/work"],"agentProgressSummaries":true,"canUseTool":"function","cwd":"<TMP>/work2","forwardSubagentText":true,"includePartialMessages":true,"model":"r151b-model-2","onElicitation":"function","onProcessSpawned":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"default","promptSuggestions":true,"resume":"b0b0b0b0-0000-4000-8000-0000000000b2","settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=238 sha=cf6343ca0109ef5c"},"thinking":{"type":"adaptive","display":"summarized"}},
   },
   S3: {
     keys: [...BASE_KEYS, 'agent', 'promptSuggestions'].sort(),
-    data: {"additionalDirectories":[],"agent":"r151b-agent","agentProgressSummaries":true,"canUseTool":"function","cwd":"<TMP>/work","forwardSubagentText":true,"includePartialMessages":true,"model":"r151b-model","onElicitation":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"plan","promptSuggestions":true,"settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=4139 sha=92fd3cfbf9ba3f9e"},"thinking":{"type":"adaptive","display":"summarized"}},
+    data: {"additionalDirectories":[],"agent":"r151b-agent","agentProgressSummaries":true,"canUseTool":"function","cwd":"<TMP>/work","forwardSubagentText":true,"includePartialMessages":true,"model":"r151b-model","onElicitation":"function","onProcessSpawned":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"plan","promptSuggestions":true,"settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=4139 sha=92fd3cfbf9ba3f9e"},"thinking":{"type":"adaptive","display":"summarized"}},
   },
 };
 const HOOK_SHAPE = { events: ['PreToolUse'], preToolUse: [{ keys: ['hooks'], n: 1, types: ['function'] }] };

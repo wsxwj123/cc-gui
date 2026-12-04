@@ -39,7 +39,7 @@ const read = (p) => readFileSync(join(root, p), 'utf8');
   const app = read('client/src/App.jsx');
   const start = app.indexOf('const editFromQueueAt = useCallback(');
   assert.ok(start > 0, '找到 editFromQueueAt');
-  const seg = app.slice(start, app.indexOf('}, [messageQueue, sessionQueueKey]);', start));
+  const seg = app.slice(start, app.indexOf('}, [messageQueue, sessionQueueKey, showQueueNotice]);', start));
   assert.match(seg, /homeDraftFromOrphan\(item\)/, '取出时经 homeDraftFromOrphan 还原文字与附件');
   assert.match(seg, /detail\.attachments = restored\.attachments/, '回填事件带上附件');
   assert.match(seg, /detail\.appendAttachments = true/, '附件追加在已挂附件之后,不替换');
