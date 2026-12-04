@@ -83,6 +83,19 @@ check('家目录经软链接给出:按真实路径比,家目录本身与其上�
   assert.equal(viaLink(join(T, 'a.txt')).refused, true, 'T 是真实家目录的上级');
   assert.equal(viaLink(join(HOME, 'proj', 'a.txt')).refused, false);
 });
+check('大小写:macOS 下 /users、/USERS/、家目录换大小写都拒绝,家目录下级换大小写仍允许;linux 按原样比', () => {
+  const noFs = { realpathSync() { throw new Error('no fs'); }, statSync() { throw new Error('no fs'); } };
+  const M = (d, platform = 'darwin') => R({ suggestions: [{ type: 'addDirectories', directories: [d], destination: 'session' }], home: '/Users/me', fsApi: noFs, platform });
+  for (const d of ['/users', '/USERS/', '/users/ME', '/USERS/Me/']) assert.equal(M(d).refused, true, d);
+  for (const d of ['/USERS/me/Proj', '/users/ME/proj/sub']) assert.equal(M(d).refused, false, d);
+  assert.equal(M('/users', 'linux').refused, false, 'linux 区分大小写:/users 不是 /Users 的上级');
+  assert.equal(M('/Users', 'linux').refused, true);
+  assert.equal(isRootHomeOrAncestor('/users', '/Users/me', path.posix, 'darwin'), true);
+  if (process.platform === 'darwin') {
+    assert.equal(W(join(T, 'HOME', 'a.txt')).refused, true, '真实文件系统:家目录换大小写的写法拒绝');
+    assert.equal(W(join(T, 'HOME', 'Proj', 'a.txt')).refused, false, '真实文件系统:家目录下级换大小写允许');
+  }
+});
 rmSync(T, { recursive: true, force: true });
 if (failed) { console.log(`check-r225-dir-auth: ${failed} 项失败`); process.exit(1); }
 console.log('check-r225-dir-auth: 全部通过');

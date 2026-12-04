@@ -56,6 +56,8 @@ export function buildDirAuthUpdates(blockedPath, { permanent = false, isDir = nu
 
 // ── r225 安全修复三:「授权此目录」授权的目录要规范、看得见,不能是根目录或家目录 ────────────────────────
 const WRITE_FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+// realpathSync.native:macOS 上返回磁盘上的真实大小写(/users → /Users),规范化后的目录与家目录才比得准。
+const DEFAULT_FS = { realpathSync: realpathSync.native, statSync };
 
 // 存在的最近一级取真实路径(解开软链接),再接上不存在的那几级;整条都取不到真实路径时原样返回。
 function realpathNearest(p, pathApi, realpath) {
@@ -74,9 +76,12 @@ function realpathNearest(p, pathApi, realpath) {
  * (/Users、/home、Windows 的 Users 目录等)。「d 是家目录或其上级」按 relative(d, home) 不是 .. 起头、也不是绝对路径来判。
  * 先 resolve 再比;Windows 不分大小写。其他顶层目录(/etc、/tmp、/opt 等)不另拦。服务端拒绝与卡片按钮不可点都以它为准。
  */
-export function isRootHomeOrAncestor(dir, home, pathApi = path) {
+export function isRootHomeOrAncestor(dir, home, pathApi = path, platform = process.platform) {
   if (typeof dir !== 'string' || !dir) return true;
-  const fold = (p) => (pathApi.sep === '\\' ? p.toLowerCase() : p);
+  // Windows 与 macOS 的默认文件系统不分大小写(/users 就是 /Users):这两个平台比较时忽略大小写;遇到区分大小写的卷只会多拒绝、
+  // 退回「仅本次允许」,方向偏严。其余平台按原样比。
+  const ci = pathApi.sep === '\\' || platform === 'win32' || platform === 'darwin';
+  const fold = (p) => (ci ? p.toLowerCase() : p);
   const d = fold(pathApi.resolve(dir));
   if (fold(pathApi.parse(d).root) === d) return true;
   if (typeof home !== 'string' || !home) return false;
@@ -88,9 +93,9 @@ export function isRootHomeOrAncestor(dir, home, pathApi = path) {
  * 「授权此目录」要授权的目录。优先用命令行建议里 addDirectories 的目录;没有时按越界路径推:相对路径按会话工作目录解析,
  * 写文件类工具一律取所在目录(不按扩展名猜),其余工具是已存在的目录取它本身、否则取所在目录,再取存在的最近一级的真实路径。
  * 任一目录(原样或解开软链接后)是根目录、家目录或家目录的上级 → refused(不允许整体授权);推不出目录同样 refused。
- * fsApi / pathApi 可注入(单测用 path.win32 测盘根)。返回 { dirs, refused }。
+ * fsApi / pathApi / platform 可注入(单测用 path.win32 测盘根、用 platform 测大小写)。返回 { dirs, refused }。
  */
-export function resolveDirAuthTarget({ blockedPath, toolName, cwd, suggestions, home, pathApi = path, fsApi = { realpathSync, statSync } } = {}) {
+export function resolveDirAuthTarget({ blockedPath, toolName, cwd, suggestions, home, pathApi = path, fsApi = DEFAULT_FS, platform = process.platform } = {}) {
   const real = (p) => realpathNearest(pathApi.resolve(p), pathApi, fsApi.realpathSync);
   let dirs = [];
   for (const s of Array.isArray(suggestions) ? suggestions : []) {
@@ -106,12 +111,12 @@ export function resolveDirAuthTarget({ blockedPath, toolName, cwd, suggestions, 
     if (!WRITE_FILE_TOOLS.has(toolName)) { try { isDir = fsApi.statSync(abs).isDirectory(); } catch {} }
     dirs = [real(isDir ? abs : pathApi.dirname(abs))];
   }
-  return { dirs, refused: dirs.some((d) => dirAuthRefused(d, home, pathApi, fsApi)) };
+  return { dirs, refused: dirs.some((d) => dirAuthRefused(d, home, pathApi, fsApi, platform)) };
 }
 
 // 目录(原样或解开软链接后)是根目录、家目录或家目录的上级 → 不允许整体授权。家目录同样比原样与真实路径(取不到真实路径时用 resolve)两种写法。
-function dirAuthRefused(d, home, pathApi = path, fsApi = { realpathSync, statSync }) {
+function dirAuthRefused(d, home, pathApi = path, fsApi = DEFAULT_FS, platform = process.platform) {
   const real = (p) => realpathNearest(pathApi.resolve(p), pathApi, fsApi.realpathSync);
   const homes = typeof home === 'string' && home ? [home, real(home)] : [null];
-  return [d, real(d)].some((x) => homes.some((h) => isRootHomeOrAncestor(x, h, pathApi)));
+  return [d, real(d)].some((x) => homes.some((h) => isRootHomeOrAncestor(x, h, pathApi, platform)));
 }
