@@ -343,4 +343,31 @@ const urls = () => calls.map((c) => c.url);
   Date.now = realNow;
 }
 
+// ── I 第二批(INTERFACE 3.13 第 24–26 条;代码质量审查第 7 条)──────────────────────────
+// I1 第 24 条:3.1 回 409 native-queue-unsupported → 去掉 delivery、留本地待发,不核对撤回;按应答里的 pid 记在状态库,
+//   同一个进程(或调用方不知道当前进程)不再交付;进程换了再试。
+{
+  const unsupported = { ok: false, code: 'native-queue-unsupported', error: '当前命令行版本不支持排队交付，消息留在本地排队', pid: '55' };
+  reset({ '/api/chat/queue': () => reply(409, unsupported) });
+  seed('s-i1', [{ queueId: 'a', text: 'a', queuedAt: 1 }, { queueId: 'b', text: 'b', queuedAt: 2 }]);
+  eq(await st().deliverQueued('s-i1', { turnActive: true, pid: '55' }), { delivered: 0, stop: 'local', code: 'native-queue-unsupported' }, 'I1:409 native-queue-unsupported → 停下');
+  eq(q('s-i1').map((it) => [it.queueId, 'delivery' in it]), [['a', false], ['b', false]], 'I1:两条都留在本地待发');
+  eq(urls(), ['/api/chat/queue'], 'I1:只发了一次交付请求,不核对撤回');
+  eq(st().nativeQueueUnsupportedPid['s-i1'], '55', 'I1:按应答里的 pid 记在状态库');
+  for (const ctx of [{ turnActive: true, pid: '55' }, { turnActive: true, pid: () => '55' }, { turnActive: true }]) {
+    eq((await st().deliverQueued('s-i1', ctx)).stop, 'unsupported', 'I1:同一个进程(或不知道当前进程)不再交付');
+  }
+  st().markQueuedTurnRunning('s-i1');
+  eq((await st().deliverQueued('s-i1', { turnActive: false })).stop, 'unsupported', 'I1:推送触发的交付(不带进程号)同样不交付');
+  st().clearTurnFlags('s-i1');
+  eq(urls(), ['/api/chat/queue'], 'I1:同一回合里没有重投');
+  routes['/api/chat/queue'] = () => reply(200, { ok: true, accepted: true, pid: '56' });
+  eq(await st().deliverQueued('s-i1', { turnActive: true, pid: () => '56' }), { delivered: 2, stop: 'none' }, 'I1:进程换了 → 再试,两条依次交付');
+  ok(!st().nativeQueueUnsupportedPid['s-i1'], 'I1:进程换了即忘掉旧记录');
+  reset({ '/api/chat/queue': () => reply(409, { ok: false, code: 'no-active-turn' }) });
+  seed('s-i1b', [{ queueId: 'c', text: 'c' }]);
+  eq((await st().deliverQueued('s-i1b', { turnActive: true, pid: '57' })).code, 'no-active-turn', 'I1 对照:no-active-turn 照旧回本地待发');
+  ok(!st().nativeQueueUnsupportedPid['s-i1b'], 'I1 对照:别的拒绝不记进程');
+}
+
 console.log(`check-r223-store-delivery: ${checks} checks passed`);

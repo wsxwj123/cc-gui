@@ -5560,6 +5560,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       turnActive: () => getLocalSession()?.sessionId === sid && deliverPauseRef.current !== turnId()
         && ((streamingRef.current && !!activeProcRef.current) || !!backgroundPidRef.current),
       rollbackBusy: () => rollbackBusyFor(rollbackBusyRef.current, sid),
+      // 第二批第 24 条:交付器按进程记「旧版命令行不交付」,进程号与上面判在跑回合的同源。
+      pid: () => (streamingRef.current && activeProcRef.current) || backgroundPidRef.current || null,
       onDelivered: (item, info) => onQueueDelivered(sid, item, info),
     });
     if (r?.stop !== 'local') return;

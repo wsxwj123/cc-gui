@@ -1063,6 +1063,8 @@ export const useStore = create((set, get) => ({
   queuedTurnRunning: {},
   settingsChangedMidTurn: {},
   reconcileBusyBy: {},
+  // r223 第二批第 24 条:各会话回过 409 native-queue-unsupported(旧版命令行)的进程号。交付器对同一个进程不再交付,进程换了再试;只在内存。
+  nativeQueueUnsupportedPid: {},
   // r196:正在删除(含撤销窗口)的会话键。后台排空不发这些会话的排队;不落盘(刷新后遗留排队本来就不在后台发)。
   pendingDeleteSessions: new Set(),
   markSessionDeleting: (keys) => set((s) => {
@@ -2902,9 +2904,12 @@ export const useStore = create((set, get) => ({
   // 交付器(接口 3.9.2;窗格与后台排空共用):有真会话编号;页面认为有在跑的回合(ctx.turnActive,可为函数,或本会话「排队回合
   // 在跑」);不是回退进行中(ctx.rollbackBusy);没有「回合中切过设置」;按 firstDeliverableIndex 一次交一条(3.1),应答之后再看
   // 下一条。遇带 fromReconcile 的本地待发条目先停下(回合中不再核;会话空闲后由排空在发出前按 3.9.7 再核,主会话裁定②)。ctx.onDelivered(item, { uuid, body }) 在 200 后调(窗格补附件旁存、图片提示)。
-  // 返回 { delivered, stop, code? }:stop 'local' 且 code 'no-active-turn' 时会话已空闲,调用方按现有排空检查一次。
+  // 返回 { delivered, stop, code? }:stop 'local' 且 code 'no-active-turn' 时会话已空闲,调用方按现有排空检查一次;stop 'unsupported'
+  // = 这个会话的进程回过 native-queue-unsupported、进程没换(ctx.pid),条目留本地待发。
   deliverQueued: async (sessionId, ctx = {}) => {
     const live = (v) => (typeof v === 'function' ? !!v() : v === true);
+    // ctx.pid(可为函数):调用方眼中这个会话此刻在跑的进程号(窗格:流或后台进程;后台排空:刚受理队首的进程);不知道时不给。
+    const pidNow = () => { const v = typeof ctx.pid === 'function' ? ctx.pid() : ctx.pid; return v != null && v !== '' ? String(v) : null; };
     let delivered = 0;
     if (!sessionId || isDraftQueueKey(sessionId)) return { delivered, stop: 'no-session' };
     for (let round = 0; round < 256; round += 1) {
@@ -2916,6 +2921,18 @@ export const useStore = create((set, get) => ({
       const index = firstDeliverableIndex(list);
       if (index < 0) return { delivered, stop: 'none' };
       if (list[index].fromReconcile) return { delivered, stop: 'recheck-wait' };
+      // 第二批第 24 条:这个会话的进程回过 native-queue-unsupported → 对同一个进程不再交付(条目留本地待发,这一轮结束后由排空各发
+      // 一轮);调用方给出的进程号换了才忘掉记录再试。不知道当前进程号时按没换处理,不在同一回合里对旧版命令行反复重投。
+      const unsupportedPid = s.nativeQueueUnsupportedPid[sessionId];
+      if (unsupportedPid) {
+        const current = pidNow();
+        if (!current || current === unsupportedPid) return { delivered, stop: 'unsupported' };
+        set((state) => {
+          const nativeQueueUnsupportedPid = { ...state.nativeQueueUnsupportedPid };
+          delete nativeQueueUnsupportedPid[sessionId];
+          return { nativeQueueUnsupportedPid };
+        });
+      }
       const claimed = claimDelivery(sessionId, list[index].queueId, 'later', (l, i) => firstDeliverableIndex(l) === i);
       if (!claimed) return { delivered, stop: 'busy' };
       const uuid = claimed.delivery.uuid;
@@ -2935,7 +2952,10 @@ export const useStore = create((set, get) => ({
       }
       if (decision === 'local') {
         get().setQueueDelivery(sessionId, claimed.queueId, expect, { delivery: null });
-        return { delivered, stop: 'local', code: res.body?.code };
+        const code = res.body?.code;
+        const refusedPid = code === 'native-queue-unsupported' ? (pidOf(res) || pidNow()) : null;
+        if (refusedPid) set((state) => ({ nativeQueueUnsupportedPid: { ...state.nativeQueueUnsupportedPid, [sessionId]: refusedPid } }));
+        return { delivered, stop: 'local', code };
       }
       if (decision === 'review') {
         const detail = String(res.body?.error || res.body?.code || `HTTP ${res.status}`);

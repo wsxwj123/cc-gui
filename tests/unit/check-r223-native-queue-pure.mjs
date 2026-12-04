@@ -26,6 +26,7 @@ const NET = { status: 0, body: null, networkError: true };
   eq(d(r(200, { ok: false })), 'ambiguous', 'A 3.1:200 但应答体不对 → 结果不明');
   eq(d(r(409, { code: 'no-active-turn' })), 'local', 'A 3.1:409 no-active-turn → 本地待发');
   eq(d(r(409, { code: 'internal-turn' })), 'local', 'A 3.1:409 internal-turn → 本地待发');
+  eq(d(r(409, { code: 'native-queue-unsupported', pid: '7' })), 'local', 'A 3.1:409 native-queue-unsupported(旧版命令行)→ 本地待发(第二批第 24 条)');
   eq(d(r(409, { code: 'CHAT_MESSAGE_WITHDRAWN' })), 'ambiguous', 'A 3.1:409 已撤回 → 结果不明');
   eq(d(r(409, { code: 'queue-id-conflict' })), 'ambiguous', 'A 3.1:409 编号冲突 → 结果不明');
   eq(d(r(400, { code: 'invalid-queue-request' })), 'review', 'A 3.1:400 → 人工复核');

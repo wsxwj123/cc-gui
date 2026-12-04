@@ -62,14 +62,15 @@ export const withdrawResultOf = (res) => (res && !res.networkError && res.status
 
 const codeOf = (body) => (body && typeof body.code === 'string' ? body.code : '');
 
-// 3.1(sending,mode:'later')的应答:200 → queued;409 no-active-turn / internal-turn → local(本地待发);400 / 413 → review
+// 3.1(sending,mode:'later')的应答:200 → queued;409 no-active-turn / internal-turn / native-queue-unsupported(旧版命令行,
+// 第二批第 24 条;按进程不再交付由状态库的交付器按应答里的 pid 记)→ local(本地待发);400 / 413 → review
 // (转人工复核,delivery-rejected);其余(含 409 CHAT_MESSAGE_WITHDRAWN / queue-id-conflict、500、网络错误、超时,以及表里没写的
 // 状态码)→ ambiguous(结果不明,核对撤回)。没有证据证明命令行没收到时一律按结果不明处理。
 export function decideAfterDeliver({ status, body, networkError } = {}) {
   if (networkError) return 'ambiguous';
   if (status === 200) return body?.ok === true && body.accepted === true ? 'queued' : 'ambiguous';
   const code = codeOf(body);
-  if (status === 409 && (code === 'no-active-turn' || code === 'internal-turn')) return 'local';
+  if (status === 409 && (code === 'no-active-turn' || code === 'internal-turn' || code === 'native-queue-unsupported')) return 'local';
   if (status === 400 || status === 413) return 'review';
   return 'ambiguous';
 }
