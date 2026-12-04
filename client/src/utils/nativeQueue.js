@@ -36,6 +36,15 @@ export function deliveryUuids(item) {
   return [...new Set([item.delivery.uuid, ...prev])];
 }
 
+// 人工复核条目「刷新核对」拿去比对会话记录的编号(第二批第 26 条):旧版并入编号(steerId)、当前交付编号与 prev、去掉 delivery 时
+// 记下的旧编号(formerDeliveryUuids,第 15 条),转小写去重(会话记录一侧 persistedSteerKeys 也是小写)。
+export function reviewEvidenceUuids(item) {
+  if (!item || typeof item !== 'object') return [];
+  const former = Array.isArray(item.formerDeliveryUuids) ? item.formerDeliveryUuids : [];
+  const ids = [item.steerId ? String(item.steerId) : null, ...deliveryUuids(item), ...former];
+  return [...new Set(ids.filter((id) => typeof id === 'string' && id).map((id) => id.toLowerCase()))];
+}
+
 // 统一的请求形态:{ status, body, networkError }。网络错误与超时(AbortSignal.timeout 覆盖到读完应答体)都是 networkError。
 async function postJson(url, payload, timeoutMs) {
   try {

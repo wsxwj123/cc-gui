@@ -246,4 +246,13 @@ const NET = { status: 0, body: null, networkError: true };
 // ── 第二批第 25 条:带 fromReconcile 的条目并入前再核没有结论时的提示(逐字)──
 eq(NQ.QUEUE_NOTICE.reconcilePending, '这条消息正在核对是否已经发出，核对完成前不能并入', '第 25 条:提示文字逐字');
 
+// ── 第二批第 26 条:人工复核条目「刷新核对」比对它交付过的全部编号 ──
+{
+  const f = NQ.reviewEvidenceUuids;
+  eq(f(null), [], '第 26 条:空条目没有编号');
+  eq(f({ queueId: 'r', text: 'r', steerState: 'needs-review', formerDeliveryUuids: [U1, U2.toUpperCase()] }), [U1, U2], '第 26 条:人工复核条目用记下的旧交付编号(转小写)');
+  eq(f({ steerId: 'ABC', delivery: { uuid: U3, prev: [U1], mode: 'later', pid: null, at: 1, state: 'reconcile' }, formerDeliveryUuids: [U1, U2] }), ['abc', U3, U1, U2],
+    '第 26 条:旧版并入编号、当前交付编号与 prev、旧编号,去重');
+}
+
 console.log(`check-r223-native-queue-pure: ${checks} checks passed`);

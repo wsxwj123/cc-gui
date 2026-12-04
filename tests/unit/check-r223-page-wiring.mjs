@@ -30,4 +30,7 @@ ok(drain.includes('deliver(key, { turnActive: true, pid, rollbackBusy: () => isR
   ok(body.includes("r.outcome === 'recheck-wait') showQueueNotice(queueKey, QUEUE_NOTICE.reconcilePending)"), '第 25 条:再核没有结论 → 提示');
 }
 
+// 第 26 条:人工复核条目的「刷新核对」比对它交付过的全部编号。
+ok(callbackBody('refreshQueueEvidence').includes('reviewEvidenceUuids(item).some((id) => keys.has(id))'), '第 26 条:刷新核对用交付过的全部编号');
+
 console.log(`check-r223-page-wiring: ${checks} checks passed`);

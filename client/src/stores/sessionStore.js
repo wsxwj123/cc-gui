@@ -740,9 +740,28 @@ function claimDelivery(sessionKey, queueId, mode, canClaim) {
 // 3.9.10「核对撤回」的去向:任一 started → 移除;全部 beforeHandoff / cancelled → 本地待发;其余 → reconcile(全部编号保留)。
 const verifyChange = (outcome) => (outcome === 'started' ? { remove: true }
   : outcome === 'withdrawn' ? { delivery: null } : { delivery: { state: 'reconcile' } });
+// 第二批第 26 条:撤回(或 ⚡)的应答改写没写进本地存储时,条目仍是这次写下的 withdrawing —— 没有按钮、没有定时器,还挡住交付、
+// 排空与 ⚡。这时只在内存里按 restore(delivery) 改回去(编号全部保留,推送与核对仍认得出它;本地存储里那份仍是 withdrawing,
+// 重载时按 3.9.7 转待核对)。条目已被推送改走或移除时不动。返回改回了没有。
+function restoreStuckWithdrawing(sessionKey, queueId, uuid, restore) {
+  let restored = false;
+  useStore.setState((s) => {
+    const list = s.messageQueue[sessionKey] || [];
+    const index = list.findIndex((it) => it?.queueId === queueId);
+    const item = index >= 0 ? list[index] : null;
+    if (!isDelivered(item) || item.delivery.uuid !== uuid || item.delivery.state !== 'withdrawing') return s;
+    restored = true;
+    const nextList = orderQueue(list.map((it, i) => (i === index ? { ...it, delivery: restore(it.delivery) } : it)));
+    return { messageQueue: { ...s.messageQueue, [sessionKey]: nextList } };
+  });
+  return restored;
+}
+// 写入前是在途状态(交付 / 并入结果不明后的核对撤回,写入前是 sending)或是 ⚡(改回 queued 会放开 ⚡,命令行可能已收下新编号,
+// 再并入一次就是两份)时,改回去的状态取待核对:3.9.10 没能确认结果时的去向,由 3.9.7 核出结论。
+const toReconcile = (delivery) => ({ ...delivery, state: 'reconcile' });
 // 撤回一个已交付条目的全部编号(接口 3.2):条目先写 withdrawing、编号记进「本页面撤回在途」,应答按 changeFor(outcome, before)
 // 比对并改写(期望 { 当前编号, 'withdrawing' }),最后放开编号。返回 { outcome:'withdrawn'|'started'|'unknown'|'stale', item }。
-async function withdrawAndApply(sessionKey, queueId, expect, changeFor) {
+async function withdrawAndApply(sessionKey, queueId, expect, changeFor, restore = toReconcile) {
   let before = null;
   const ok = patchQueueItem(sessionKey, queueId, (item) => {
     if (!isDelivered(item) || item.delivery.uuid !== expect.uuid || item.delivery.state !== expect.state) return undefined;
@@ -757,11 +776,13 @@ async function withdrawAndApply(sessionKey, queueId, expect, changeFor) {
     const res = await requestWithdraw({ sessionId: sessionKey, uuids: uuids.slice(0, QUEUE_UUIDS_MAX) });
     outcome = decideAfterWithdraw(withdrawResultOf(res));
     if (outcome === 'withdrawn' && uuids.length > QUEUE_UUIDS_MAX) outcome = 'unknown'; // 超出一次上限的编号没核到
-    useStore.getState().setQueueDelivery(sessionKey, queueId, { uuid: before.delivery.uuid, state: 'withdrawing' }, changeFor(outcome, before));
+    const applied = useStore.getState().setQueueDelivery(sessionKey, queueId, { uuid: before.delivery.uuid, state: 'withdrawing' }, changeFor(outcome, before));
+    // 第二批第 26 条:改写没写进本地存储 → 按 restore 改回去,按没确认处理(返回 stale:编辑、召回不回填输入框)。
+    if (applied === 'stale' && restoreStuckWithdrawing(sessionKey, queueId, before.delivery.uuid, restore)) outcome = 'stale';
   } finally {
     for (const id of uuids) pageWithdrawing.delete(id);
   }
-  return { outcome, item: before };
+  return outcome === 'stale' ? { outcome, item: null } : { outcome, item: before };
 }
 // 3.4 应答:只认 200、ok 且带 items 的;verdictItemsOf 按请求的编号取结论,应答里缺的按 unknown。
 const statusBodyOf = (res) => (res && !res.networkError && res.status === 200 && res.body?.ok === true && Array.isArray(res.body.items) ? res.body : null);
@@ -3027,7 +3048,10 @@ export const useStore = create((set, get) => ({
         local: { delivery: null },
         restore: { delivery: { uuid: oldUuid, prev: oldPrev, mode: 'later', state: 'queued' } },
       }[outcome];
-      get().setQueueDelivery(sessionKey, queueId, expect, change);
+      // 第二批第 26 条:改写没写进本地存储 → 不停在 withdrawing,转待核对(新旧编号都留着)。
+      if (get().setQueueDelivery(sessionKey, queueId, expect, change) === 'stale' && restoreStuckWithdrawing(sessionKey, queueId, newUuid, toReconcile)) {
+        return { outcome: 'stale', item: null, body: res.body };
+      }
       return { outcome, item: before, body: res.body };
     } finally {
       pageWithdrawing.delete(oldUuid);
@@ -3044,7 +3068,7 @@ export const useStore = create((set, get) => ({
       if (purpose === 'discard' || outcome === 'started') return { remove: true };
       if (outcome === 'withdrawn') return purpose === 'settings' ? { delivery: null } : { remove: true };
       return { delivery: { state: 'reconcile' } };
-    });
+    }, (delivery) => ({ ...delivery, state })); // 应答写不进本地存储 → 回到撤回前的 queued / reconcile(第二批第 26 条)
   },
   // 推送通道重连后、或轮询发现会话已空闲而还有 queued / steering 条目时(接口 3.9.7 末段):这些条目改为 reconcile。返回改了几条。
   markQueuedForReconcile: (sessionKey) => {

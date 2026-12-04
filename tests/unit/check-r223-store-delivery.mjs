@@ -9,9 +9,10 @@
 import assert from 'node:assert/strict';
 
 const storage = new Map();
+let failWrites = false; // I3:模拟本地存储写不进(存储已满)
 globalThis.localStorage = {
   getItem: (k) => storage.get(k) ?? null,
-  setItem: (k, v) => { storage.set(k, String(v)); },
+  setItem: (k, v) => { if (failWrites) throw new Error('QuotaExceededError'); storage.set(k, String(v)); },
   removeItem: (k) => { storage.delete(k); },
   key: (i) => [...storage.keys()][i] ?? null,
   get length() { return storage.size; },
@@ -391,6 +392,37 @@ const urls = () => calls.map((c) => c.url);
   const rc = await st().steerNowQueued('s-i2c', 'd', { cwd: '/w' });
   eq([rc.outcome, urls()], ['steering', ['/api/chat/queue/status', '/api/chat/steer']], 'I2:结论可发 → 照常并入');
   ok(q('s-i2c')[0].delivery?.state === 'steering' && !('fromReconcile' in q('s-i2c')[0]), 'I2:并入后去掉 fromReconcile');
+}
+
+// I3 第 26 条:撤回(或 ⚡)的应答改写写不进本地存储 → 条目不停在 withdrawing:用户撤回回到撤回前的状态并返回 stale(编辑、召回
+//   不回填输入框);交付结果不明后的核对撤回与 ⚡ 转待核对,编号全部保留。
+{
+  const withdrawThenFail = (key) => (b) => { failWrites = true; return reply(200, { ok: true, beforeHandoff: [], cancelled: [], started: [], unknown: [], [key]: b.uuids }); };
+  reset({ '/api/chat/queue/withdraw': withdrawThenFail('cancelled') });
+  seed('s-i3', [D('a', U(170), 'queued', { prev: [U(171)] })]);
+  const edit = await st().withdrawDelivered('s-i3', 'a', { purpose: 'edit' });
+  failWrites = false;
+  eq([edit.outcome, edit.item, q('s-i3')[0].delivery], ['stale', null, { uuid: U(170), prev: [U(171)], mode: 'later', pid: null, at: 1000, state: 'queued' }],
+    'I3:编辑撤回的应答写不进 → 回到 queued,返回 stale(不回填)');
+  ok(!st().isPageWithdrawing(U(170)) && !st().isPageWithdrawing(U(171)), 'I3:放开撤回在途编号');
+  reset({ '/api/chat/queue/withdraw': withdrawThenFail('started') });
+  seed('s-i3', [D('d', U(172), 'reconcile')]);
+  const discard = await st().withdrawDelivered('s-i3', 'd', { purpose: 'discard' });
+  failWrites = false;
+  eq([discard.outcome, q('s-i3').map((it) => it.delivery.state)], ['stale', ['reconcile']], 'I3:删除待核对条目写不进 → 回到 reconcile');
+  reset({ '/api/chat/queue': () => reply(500, { ok: false, code: 'queue-acceptance-unknown' }), '/api/chat/queue/withdraw': withdrawThenFail('cancelled') });
+  seed('s-i3v', [{ queueId: 'v', text: 'v', queuedAt: 1 }]);
+  eq((await st().deliverQueued('s-i3v', { turnActive: true, pid: '1' })).stop, 'ambiguous', 'I3 前提:交付结果不明 → 核对撤回');
+  failWrites = false;
+  eq([q('s-i3v')[0].delivery.state, q('s-i3v')[0].delivery.uuid], ['reconcile', calls[0].body.uuid], 'I3:核对撤回写不进 → 转待核对,不停在 withdrawing');
+  reset({ '/api/chat/queue/promote': (b) => { failWrites = true; return reply(200, { ok: true, promoted: true, uuid: b.newUuid, pid: '4' }); } });
+  seed('s-i3p', [D('p', U(180), 'queued')]);
+  const promote = await st().promoteDelivered('s-i3p', 'p');
+  failWrites = false;
+  const newUuid = calls[0].body.newUuid;
+  eq([promote.outcome, q('s-i3p')[0].delivery.state, q('s-i3p')[0].delivery.uuid, q('s-i3p')[0].delivery.prev], ['stale', 'reconcile', newUuid, [U(180)]],
+    'I3:⚡ 应答写不进 → 转待核对,新旧编号都留着');
+  ok(!st().isPageWithdrawing(U(180)), 'I3:⚡ 放开旧编号');
 }
 
 console.log(`check-r223-store-delivery: ${checks} checks passed`);

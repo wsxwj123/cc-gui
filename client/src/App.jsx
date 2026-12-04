@@ -181,7 +181,7 @@ import { aggregateHistoryCost, computeCostForMessage, displayUsd, formatCost, se
 import { extractToolResultText, extractToolResultImages, finalizePendingToolCalls, applyFinalizedToBlocks } from './utils/toolResult.js';
 import { rebuildTodosFromTaskCalls } from './utils/todos.js';
 import { firstSteerableIndex, persistedSteerKeys, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, createQueueId, isDelivered, firstDrainableIndex, isDraftQueueKey } from './utils/steerQueue.js';
-import { QUEUE_NOTICE } from './utils/nativeQueue.js';
+import { QUEUE_NOTICE, reviewEvidenceUuids } from './utils/nativeQueue.js';
 import { leaveSessionNotice, mergeDraftText, takeSessionNotice, migrateNoticeOwner } from './utils/sessionNotice.js';
 import { imageAttachNoticeText } from './utils/imageAttachNotice.js';
 import { localEntryVisible, makeClientTurnId, resolveStopOwner } from './utils/sessionFlowIdentity.js';
@@ -9061,7 +9061,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const persisted = current ? getLocalMessages() : []; // r146 R5:await 之后按窗格当前位置读
     const keys = persistedSteerKeys(persisted);
     const item = (useStore.getState().messageQueue[sessionQueueKey] || []).find((entry) => entry?.queueId === queueId);
-    const matched = !!(item?.steerId && keys.has(String(item.steerId).toLowerCase()));
+    // 第二批第 26 条:比对它交付过的全部编号(旧版并入编号、当前交付编号与 prev、去掉 delivery 时记下的旧编号)。
+    const matched = reviewEvidenceUuids(item).some((id) => keys.has(id));
     // r223:对账函数已删(PLAN 1.4 第 2 条):命中 = 这条复核条目其实已经送达,直接移出;没命中原样留着,由用户决定。
     if (matched) useStore.getState().removeFromQueueById(sessionQueueKey, queueId);
     return { matched, current, refreshed };
