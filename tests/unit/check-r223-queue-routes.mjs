@@ -40,8 +40,9 @@ const E = {
 };
 
 // 假进程:pushed 记推入的消息;push 可换成返回 false / 抛错。cancel 登记进账本(behavior:true / false / 'throw')。
+// 默认按支持消息生命周期的命令行(启动时能力表含 msg_lifecycle_v1;第二批第 17 条)。
 function makeSlot(sessionId, over = {}) {
-  const slot = { sessionId, idle: false, closing: false, pumpEnded: false, exitCode: null, internalTurn: false, pushed: [], ...over };
+  const slot = { sessionId, idle: false, closing: false, pumpEnded: false, exitCode: null, internalTurn: false, cliCapabilities: ['msg_lifecycle_v1'], pushed: [], ...over };
   slot.input = { push: (m) => { slot.pushed.push(m); return true; } };
   return slot;
 }
@@ -292,6 +293,28 @@ await check('核对只读:不登记撤回、不改会话文件与目录;路由�
   const res = { statusCode: 200, headersSent: false, status(c) { this.statusCode = c; return this; }, json(p) { this.payload = p; this.headersSent = true; return this; } };
   await layer.route.stack[0].handle({ body: { sessionId: sid, cwd: ws, since: 0, uuids: [z] } }, res, () => {});
   assert.deepEqual(res.payload.items, [{ uuid: z, verdict: 'processed' }]);
+});
+
+console.log('[第二批第 17 条:旧版命令行不交付]');
+await check('能力表不含 msg_lifecycle_v1(含没收到能力表)→ 交付 409 native-queue-unsupported 带 pid,不记账本、不推入;排在「没有在跑的回合」之后;⚡ 与 steer 不看能力表', async () => {
+  const unsupported = (pid) => ({ ok: false, code: 'native-queue-unsupported', error: '当前命令行版本不支持排队交付，消息留在本地排队', pid });
+  for (const caps of [undefined, null, [], ['interrupt_cancel_queued_v1'], 'msg_lifecycle_v1']) {
+    const slot = makeSlot('s1', { cliCapabilities: caps });
+    const u = rid();
+    same(await call(handlers(new Map([['p7', slot]])).queue, { sessionId: 's1', uuid: u, content: '甲' }), 409, unsupported('p7'), `caps=${JSON.stringify(caps)}`);
+    assert.equal(slot.pushed.length, 0, '命令行没收到');
+    assert.equal(lg.handoffStateOf(u).known, false, '没记账本');
+  }
+  same(await call(handlers(new Map([['p8', makeSlot('s1', { cliCapabilities: [], idle: true })]])).queue, { sessionId: 's1', uuid: rid(), content: '乙' }), 409, E.NOACTIVE, '没有在跑的回合时仍是 no-active-turn');
+  const internalOld = makeSlot('s1', { cliCapabilities: [], internalTurn: true });
+  same(await call(handlers(new Map([['p6', internalOld]])).queue, { sessionId: 's1', uuid: rid(), content: '戊' }), 409, unsupported('p6'), '排在跨会话自动回合那一步之前');
+  const old = makeSlot('s1', { cliCapabilities: [] });
+  const procs = new Map([['p9', old]]);
+  assert.equal(chat.pushToBusySlot(procs, { sessionId: 's1', uuid: rid(), content: '丙' }).status, 200, '不带 priority 的推入不看能力表');
+  assert.equal(chat.acceptSteer(procs, { sessionId: 's1', uuid: rid(), content: '丁' }).status, 200, 'steer 不看能力表');
+  assert.equal(old.pushed.length, 2);
+  const ok = makeSlot('s1');
+  assert.equal((await call(handlers(new Map([['p5', ok]])).queue, { sessionId: 's1', uuid: rid(), content: '己' })).status, 200, '能力表含 msg_lifecycle_v1 照常交付');
 });
 
 console.log('[鉴权:与其他 /api 路由同一套]');

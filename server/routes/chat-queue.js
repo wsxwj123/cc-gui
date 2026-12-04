@@ -17,6 +17,7 @@ const ERROR_TEXT = {
   'queue-id-conflict': '排队编号冲突',
   'no-active-turn': '当前没有在运行的回合',
   'internal-turn': '当前回合是跨会话自动处理，消息留在本地排队',
+  'native-queue-unsupported': '当前命令行版本不支持排队交付，消息留在本地排队',
   'queue-acceptance-unknown': '排队结果无法确认',
   'queue-withdraw-failed': '撤回结果无法确认',
   'queue-item-started': '这条消息命令行已经开始处理',

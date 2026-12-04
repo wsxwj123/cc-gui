@@ -4510,7 +4510,8 @@ export function acceptSteer(procs, request) {
 /**
  * r223(接口 3.1 第 1–5 步、3.11):把一条消息推给这个会话在跑的回合,返回 { status, body }(文案按接口 3.1)。
  * /api/chat/queue 带 priority:'later';/api/chat/steer(经 acceptSteer)与 ⚡ 并入(/api/chat/queue/promote 第 ② 步)不带。
- * 依次:查撤回登记 → 查交付账本重号(不论哪个会话)→ findBusySlot → 带 later 时在跑的是跨会话自动回合则拒 → 记账本 → 推入。
+ * 依次:查撤回登记 → 查交付账本重号(不论哪个会话)→ findBusySlot → 带 later 时命令行不发消息生命周期事件则拒(第二批第 17 条)
+ * → 带 later 时在跑的是跨会话自动回合则拒 → 记账本 → 推入。
  * 整个函数没有 await:查撤回登记与推入在同一段同步代码里,与回退判定互斥(同 r217 的推入点)。
  */
 export function pushToBusySlot(procs, request, { priority = null } = {}) {
@@ -4518,6 +4519,12 @@ export function pushToBusySlot(procs, request, { priority = null } = {}) {
   if (handoffStateOf(request.uuid).known) return { status: 409, body: queueErrorBody('queue-id-conflict') };
   const hit = findBusySlot(procs, request.sessionId);
   if (!hit) return { status: 409, body: queueErrorBody('no-active-turn') };
+  // r223 第二批第 17 条:排队交付靠命令行的消息生命周期事件认出这条消息的去向(核对、收尾、拦 POST /api/chat 都按它)。收这条的
+  // 进程启动时 system/init 的能力表不含 msg_lifecycle_v1(旧版命令行;没收到能力表同样按不含)→ 不记账本、不推入,应答带进程号,
+  // 页面把条目留在本地排队、这一轮结束后由排空发出,对这个进程不再交付。不带 priority 的推入(⚡ 并入、steer)不看能力表。
+  if (priority === 'later' && !(Array.isArray(hit.slot.cliCapabilities) && hit.slot.cliCapabilities.includes('msg_lifecycle_v1'))) {
+    return { status: 409, body: { ...queueErrorBody('native-queue-unsupported'), pid: String(hit.pid) } };
+  }
   if (priority === 'later' && hit.slot.internalTurn) return { status: 409, body: queueErrorBody('internal-turn') };
   const msg = {
     type: 'user',
