@@ -1850,7 +1850,7 @@ export function makeCanUseTool(slot) {
     // 「接受编辑」档据此取调用里的绝对文件路径当越界路径,弹工作区外路径卡;「授权此目录」回 addDirectories@session。其余档位不变。
     const boundary = (typeof opts.blockedPath === 'string' && opts.blockedPath ? opts.blockedPath : null)
       || (decisionReasonType === 'workingDir' && readGuiMode(slot).mode === 'acceptEdits' ? inputFilePath(input) : null);
-    // r225 安全修复三:「授权此目录」实际授权的目录(命令行建议优先,否则规范化推出);根目录或家目录不允许整体授权。放进挂起记录给卡片显示。
+    // r225 安全修复三:「授权此目录」实际授权的目录(命令行建议优先,否则规范化推出);根目录、家目录及其上级不允许整体授权。放进挂起记录给卡片显示。
     const dirAuth = boundary ? resolveDirAuthTarget({ blockedPath: boundary, toolName, cwd: slot.cwd, suggestions: opts.suggestions, home: homedir() }) : null;
     const ask = (extra = {}) => requestPermission({
       toolName, toolInput: input, sessionId: slot.sessionId, cwd: slot.cwd,
@@ -1873,7 +1873,7 @@ export function makeCanUseTool(slot) {
       }
       if (boundary && r.authorizeDir) {
         if (!dirAuth || dirAuth.refused) {
-          console.warn(`[r225] 「授权此目录」的目录是根目录或家目录(或推不出),不回传目录授权,按仅本次允许处理:${toolName} ${(dirAuth?.dirs || []).join(', ') || boundary}`);
+          console.warn(`[r225] 「授权此目录」的目录是根目录、家目录或其上级(或推不出),不回传目录授权,按仅本次允许处理:${toolName} ${(dirAuth?.dirs || []).join(', ') || boundary}`);
         } else {
           updates.push({ type: 'addDirectories', directories: [...dirAuth.dirs], destination: r.authorizeDir === 'permanent' ? 'userSettings' : 'session' });
         }

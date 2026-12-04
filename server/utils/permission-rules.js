@@ -10,7 +10,7 @@ import { homedir } from 'node:os';
  *   addRules(behavior=allow):destination 统一改写 userSettings —— CLI 建议默认带 localSettings(项目 .claude/settings.local.json),
  *     与卡片"写入 ~/.claude/settings.json"的承诺不符,且设置→权限页只读全局,落项目级用户就看不到自己批过的规则;
  *   addDirectories:destination 固定 session(会话级目录授权;改成 userSettings 会把目录永久写进全局=越权),
- *     根目录、家目录本身不授权(同「授权此目录」,见 resolveDirAuthTarget)。
+ *     根目录、家目录及其上级不授权(同「授权此目录」,见 resolveDirAuthTarget)。
  * 其余类型一律丢弃:setMode 会顺带切换档位(方案 D1),replaceRules / removeRules 等不该由「始终允许」触发。
  * 采用后没有 addRules(没给建议,或建议只有 setMode / 目录)时按工具回落构造规则,保证「写入权限规则」名实相符:
  *   Bash     → 精确命令规则 Bash(<command>)(不自行做前缀泛化,泛化交给 SDK 建议)
@@ -69,19 +69,25 @@ function realpathNearest(p, pathApi, realpath) {
   }
 }
 
-/** 是否文件系统根目录(含 Windows 盘根、UNC 共享根),或(给了 home 时)家目录本身。先 resolve 再比;Windows 不分大小写。 */
-export function isRootOrHomeDir(dir, home, pathApi = path) {
+/**
+ * 不允许整体授权的目录:文件系统根目录(含 Windows 盘根、UNC 共享根);给了 home 时再加家目录本身与家目录的任何上级
+ * (/Users、/home、Windows 的 Users 目录等)。「d 是家目录或其上级」按 relative(d, home) 不是 .. 起头、也不是绝对路径来判。
+ * 先 resolve 再比;Windows 不分大小写。其他顶层目录(/etc、/tmp、/opt 等)不另拦。服务端拒绝与卡片按钮不可点都以它为准。
+ */
+export function isRootHomeOrAncestor(dir, home, pathApi = path) {
   if (typeof dir !== 'string' || !dir) return true;
   const fold = (p) => (pathApi.sep === '\\' ? p.toLowerCase() : p);
-  const d = pathApi.resolve(dir);
-  if (fold(pathApi.parse(d).root) === fold(d)) return true;
-  return typeof home === 'string' && !!home && fold(d) === fold(pathApi.resolve(home));
+  const d = fold(pathApi.resolve(dir));
+  if (fold(pathApi.parse(d).root) === d) return true;
+  if (typeof home !== 'string' || !home) return false;
+  const rel = pathApi.relative(d, fold(pathApi.resolve(home)));
+  return rel !== '..' && !rel.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(rel);
 }
 
 /**
  * 「授权此目录」要授权的目录。优先用命令行建议里 addDirectories 的目录;没有时按越界路径推:相对路径按会话工作目录解析,
  * 写文件类工具一律取所在目录(不按扩展名猜),其余工具是已存在的目录取它本身、否则取所在目录,再取存在的最近一级的真实路径。
- * 任一目录(原样或解开软链接后)是文件系统根目录或家目录本身 → refused(不允许整体授权);推不出目录同样 refused。
+ * 任一目录(原样或解开软链接后)是根目录、家目录或家目录的上级 → refused(不允许整体授权);推不出目录同样 refused。
  * fsApi / pathApi 可注入(单测用 path.win32 测盘根)。返回 { dirs, refused }。
  */
 export function resolveDirAuthTarget({ blockedPath, toolName, cwd, suggestions, home, pathApi = path, fsApi = { realpathSync, statSync } } = {}) {
@@ -103,9 +109,9 @@ export function resolveDirAuthTarget({ blockedPath, toolName, cwd, suggestions, 
   return { dirs, refused: dirs.some((d) => dirAuthRefused(d, home, pathApi, fsApi)) };
 }
 
-// 目录(原样或解开软链接后)是文件系统根目录或家目录本身 → 不允许整体授权。
+// 目录(原样或解开软链接后)是根目录、家目录或家目录的上级 → 不允许整体授权。家目录同样比原样与真实路径(取不到真实路径时用 resolve)两种写法。
 function dirAuthRefused(d, home, pathApi = path, fsApi = { realpathSync, statSync }) {
   const real = (p) => realpathNearest(pathApi.resolve(p), pathApi, fsApi.realpathSync);
   const homes = typeof home === 'string' && home ? [home, real(home)] : [null];
-  return [d, real(d)].some((x) => homes.some((h) => isRootOrHomeDir(x, h, pathApi)));
+  return [d, real(d)].some((x) => homes.some((h) => isRootHomeOrAncestor(x, h, pathApi)));
 }

@@ -9,7 +9,7 @@ import path, { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const { resolveDirAuthTarget: R, isRootOrHomeDir } = await import(join(root, 'server/utils/permission-rules.js'));
+const { resolveDirAuthTarget: R, isRootHomeOrAncestor } = await import(join(root, 'server/utils/permission-rules.js'));
 const T = realpathSync(mkdtempSync(join(tmpdir(), 'cgui-r225-da-')));
 const WORK = join(T, 'work'); const HOME = join(T, 'home'); const REAL = join(T, 'real');
 for (const d of [WORK, HOME, REAL, join(WORK, 'exist')]) mkdirSync(d, { recursive: true });
@@ -24,7 +24,7 @@ check('相对路径按会话工作目录解析;写文件类工具取所在目录
 });
 check('带 .. 的路径先规范化', () => {
   assert.deepEqual(W(join(WORK, '..', 'out', 'a.txt')), { dirs: [join(T, 'out')], refused: false });
-  assert.deepEqual(W('../../a.txt'), { dirs: [T.replace(/\/[^/]+$/, '') || '/'], refused: dirname(T) === '/' });
+  assert.deepEqual(W('../../a.txt'), { dirs: [dirname(T)], refused: true }, '临时目录的上一级是家目录(T/home)的上级,拒绝');
 });
 check('软链接解开成真实路径;指向根目录或家目录的软链接同样拒绝', () => {
   assert.deepEqual(W(join(T, 'link', 'a.txt')), { dirs: [REAL], refused: false });
@@ -59,8 +59,29 @@ check('Windows(path.win32):盘根、UNC 共享根、家目录(不分大小写)�
   assert.deepEqual(Win('D:\\work\\x\\a.txt'), { dirs: ['D:\\work\\x'], refused: false });
   assert.deepEqual(Win('sub\\a.txt'), { dirs: ['D:\\work\\sub'], refused: false });
   assert.equal(Win('D:\\w\\a.txt', { suggestions: [{ type: 'addDirectories', directories: ['C:\\'], destination: 'session' }] }).refused, true);
-  assert.equal(isRootOrHomeDir('C:\\', null, path.win32), true);
-  assert.equal(isRootOrHomeDir('C:\\Users', 'C:\\Users\\Me', path.win32), false);
+  assert.equal(isRootHomeOrAncestor('C:\\', null, path.win32), true);
+  assert.equal(isRootHomeOrAncestor('D:\\Users', 'C:\\Users\\Me', path.win32), false, '别的盘上的同名目录不是上级');
+});
+check('家目录的上级(/Users、/home、C:\\Users)拒绝;家目录的下级与其他顶层目录(/tmp、/etc、/opt/x)允许', () => {
+  const noFs = { realpathSync() { throw new Error('no fs'); }, statSync() { throw new Error('no fs'); } };
+  const P = (d, home) => R({ suggestions: [{ type: 'addDirectories', directories: [d], destination: 'session' }], home, fsApi: noFs });
+  assert.equal(P('/Users', '/Users/me').refused, true);
+  assert.equal(P('/Users/', '/Users/me').refused, true);
+  assert.equal(P('/home', '/home/u').refused, true);
+  assert.equal(P('/Users/me', '/Users/me').refused, true);
+  for (const d of ['/Users/me/proj', '/Users/mex', '/tmp', '/tmp/x', '/etc', '/opt/x', '/home/u2']) assert.equal(P(d, d.startsWith('/home') ? '/home/u' : '/Users/me').refused, false, d);
+  const Win = (d) => R({ suggestions: [{ type: 'addDirectories', directories: [d], destination: 'session' }], home: 'C:\\Users\\Me', pathApi: path.win32, fsApi: noFs });
+  assert.equal(Win('C:\\Users').refused, true);
+  assert.equal(Win('c:\\users').refused, true, 'Windows 不分大小写');
+  assert.equal(Win('C:\\Users\\Me\\proj').refused, false);
+  assert.equal(Win('C:\\Users\\Other').refused, false);
+  assert.equal(isRootHomeOrAncestor('/Users', '/Users/me'), true);
+});
+check('家目录经软链接给出:按真实路径比,家目录本身与其上级都拒绝,下级允许', () => {
+  const viaLink = (blockedPath) => R({ blockedPath, toolName: 'Write', cwd: WORK, home: join(T, 'homelink') });
+  assert.equal(viaLink(join(HOME, 'a.txt')).refused, true);
+  assert.equal(viaLink(join(T, 'a.txt')).refused, true, 'T 是真实家目录的上级');
+  assert.equal(viaLink(join(HOME, 'proj', 'a.txt')).refused, false);
 });
 rmSync(T, { recursive: true, force: true });
 if (failed) { console.log(`check-r225-dir-auth: ${failed} 项失败`); process.exit(1); }
