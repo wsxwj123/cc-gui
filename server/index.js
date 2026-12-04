@@ -10,7 +10,7 @@ import { createHash } from 'crypto';
 import sessionRoutes, { projectsRoot } from './routes/sessions.js';
 import sessionHistoryRoutes from './routes/session-history.js';
 import chatRoutes, { getInitCommands, mergeInitCommands, queueShutdownDeps } from './routes/chat.js';
-import { releaseQueuedForShutdown, isQueueBodyPath } from './routes/chat-queue.js';
+import { releaseQueuedForShutdown, isQueueBodyPath, isChatBodyPath } from './routes/chat-queue.js';
 import { installShutdownSignals, registerShutdownTask, RELEASE_DEADLINE_MS } from './utils/shutdown.js';
 import processRoutes from './routes/processes.js';
 import settingsRoutes, { restoreOpenAIProvider, restoreAnthropicProvider, activeProviderModelMeta, ensureCustomProvidersMode, reapplyPromptCacheForActiveProvider, applyProviderModelSelection } from './routes/settings.js';
@@ -341,8 +341,9 @@ const chatJsonParser = express.json({
   verify: (req, _res, buf) => { req.jsonBodyBytes = buf.length; },
 });
 // r223 第二批第 19 条:排队交付、⚡ 并入与 /api/chat/steer 的正文最终同样整段交给命令行,与 POST /api/chat 共用这个上限(见 isQueueBodyPath)。
+// 第三批第 29 条:POST /api/chat 同样按归一后的路径认(/API/chat、/api/chat/ 也进它的处理函数,原先的精确比较让它们走了 25MB 解析器)。
 app.use((req, res, next) => {
-  if (req.method === 'POST' && (req.path === '/api/chat' || isQueueBodyPath(req.path))) return chatJsonParser(req, res, next);
+  if (req.method === 'POST' && (isChatBodyPath(req.path) || isQueueBodyPath(req.path))) return chatJsonParser(req, res, next);
   return req.path === '/api/skins/import-dir' ? next() : jsonParser(req, res, next);
 });
 
@@ -899,8 +900,8 @@ app.use('/api', (err, req, res, next) => {
     }
   }
   // R13:POST /api/chat 的正文超限/畸形 JSON 也必须回同一套 {ok:false,code,error} 信封
-  // (不能落到下面通用的 {error} 兜底)。超限即拒,不启动 CLI。
-  if (/^\/api\/chat(\?|$)/.test(req.originalUrl || '')) {
+  // (不能落到下面通用的 {error} 兜底)。超限即拒,不启动 CLI。r223 第三批第 29 条:路径判断同选解析器那一处(isChatBodyPath)。
+  if (isChatBodyPath(req.originalUrl)) {
     if (err?.type === 'entity.too.large' || err?.status === 413) {
       return res.status(413).json({ ok: false, code: 'CHAT_TOO_LARGE', error: `消息内容过大（上限 ${CHAT_BODY_LIMIT}）` });
     }

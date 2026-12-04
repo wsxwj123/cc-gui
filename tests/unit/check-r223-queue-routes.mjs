@@ -377,7 +377,7 @@ await check('交付、⚡ 并入与 steer 走聊天正文的 8MiB 解析器(路�
   for (const p of ['/api/chat/queue', '/api/chat/queue/promote', '/api/chat/steer', '/API/Chat/Queue', '/api/chat/queue/', '/api/chat/steer?x=1']) assert.equal(cq.isQueueBodyPath(p), true, p);
   for (const p of ['/api/chat', '/api/chat/queue/withdraw', '/api/chat/queue/status', '/api/chat/queues', '/api/chat/steer/x', '', undefined]) assert.equal(cq.isQueueBodyPath(p), false, String(p));
   const idx = fs.readFileSync(path.join(HERE, '..', '..', 'server', 'index.js'), 'utf8');
-  assert.match(idx, /req\.method === 'POST' && \(req\.path === '\/api\/chat' \|\| isQueueBodyPath\(req\.path\)\)\) return chatJsonParser\(req, res, next\)/, '解析器按路径选 8MiB');
+  assert.match(idx, /req\.method === 'POST' && \(isChatBodyPath\(req\.path\) \|\| isQueueBodyPath\(req\.path\)\)\) return chatJsonParser\(req, res, next\)/, '解析器按路径选 8MiB');
   assert.match(idx, /if \(isQueueBodyPath\(req\.originalUrl\) && \(err\?\.type === 'entity\.too\.large' \|\| err\?\.status === 413\)\) \{\s*return res\.status\(413\)\.json\(\{ ok: false, code: 'request-too-large', error: '消息内容过大' \}\);/, '超限应答');
   const express = (await import('express')).default;
   const app = express();
@@ -390,6 +390,29 @@ await check('交付、⚡ 并入与 steer 走聊天正文的 8MiB 解析器(路�
     const post = (p, n) => fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: 'x'.repeat(n) }) }).then(async (r) => [r.status, await r.json()]);
     assert.deepEqual(await post('/api/chat/queue/', 9 * 1024 * 1024), [413, { code: 'request-too-large' }], '9MiB(末尾斜杠的写法)');
     assert.deepEqual(await post('/api/chat/queue', 7 * 1024 * 1024), [200, { n: 7 * 1024 * 1024 }], '7MiB 照常解析');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+await check('第三批第 29 条:POST /api/chat 的 8MiB 上限与超限应答对大小写不同、末尾带斜杠、带查询串的写法同样生效(与排队交付同一套路径判断)', async () => {
+  const cq = await import('../../server/routes/chat-queue.js');
+  for (const p of ['/api/chat', '/API/Chat', '/api/chat/', '/Api/CHAT//', '/api/chat?x=1']) assert.equal(cq.isChatBodyPath(p), true, p);
+  for (const p of ['/api/chat/queue', '/api/chat/steer', '/api/chats', '/api/chat/x', '/api', '', undefined, null]) assert.equal(cq.isChatBodyPath(p), false, String(p));
+  const idx = fs.readFileSync(path.join(HERE, '..', '..', 'server', 'index.js'), 'utf8');
+  assert.doesNotMatch(idx, /req\.path === '\/api\/chat'/, '解析器不再用精确比较');
+  assert.match(idx, /if \(isChatBodyPath\(req\.originalUrl\)\) \{\s*if \(err\?\.type === 'entity\.too\.large' \|\| err\?\.status === 413\) \{\s*return res\.status\(413\)\.json\(\{ ok: false, code: 'CHAT_TOO_LARGE'/, '超限应答按同一套路径判断');
+  const express = (await import('express')).default;
+  const app = express();
+  app.use((req, res, next) => (req.method === 'POST' && (cq.isChatBodyPath(req.path) || cq.isQueueBodyPath(req.path)) ? express.json({ limit: '8mb' })(req, res, next) : express.json({ limit: '25mb' })(req, res, next)));
+  app.post('/api/chat', (req, res) => res.json({ n: req.body.prompt.length }));
+  app.use((err, req, res, next) => (cq.isChatBodyPath(req.originalUrl) && err?.type === 'entity.too.large' ? res.status(413).json({ code: 'CHAT_TOO_LARGE' }) : next(err)));
+  const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const post = (p, n) => fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: 'x'.repeat(n) }) }).then(async (r) => [r.status, await r.json()]);
+    assert.deepEqual(await post('/API/chat/', 7 * 1024 * 1024), [200, { n: 7 * 1024 * 1024 }], '这种写法进的是 POST /api/chat 的处理函数');
+    assert.deepEqual(await post('/API/chat/', 9 * 1024 * 1024), [413, { code: 'CHAT_TOO_LARGE' }], '9MiB(大写加末尾斜杠)同样超限');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

@@ -37,9 +37,16 @@ const invalidBody = (error) => ({ ok: false, code: 'invalid-queue-request', erro
 // server/index.js 据此选解析器、超限回 413 request-too-large。按 Express 路由的匹配口径认路径(不分大小写、末尾斜杠可有可无、
 // 不看查询串),换个写法也落不到 25mb 的全局解析器上。撤回与核对的请求体只有编号,不在此列。
 const CHAT_BODY_LIMITED_PATHS = new Set(['/api/chat/queue', '/api/chat/queue/promote', '/api/chat/steer']);
+// 路径按 Express 的默认匹配归一(不分大小写、末尾斜杠可有可无),并去掉查询串;不是字符串 → null。
+const normalizedApiPath = (urlPath) => (typeof urlPath === 'string' ? urlPath.split('?')[0].toLowerCase().replace(/\/+$/, '') : null);
 export function isQueueBodyPath(urlPath) {
-  if (typeof urlPath !== 'string') return false;
-  return CHAT_BODY_LIMITED_PATHS.has(urlPath.split('?')[0].toLowerCase().replace(/\/+$/, ''));
+  const p = normalizedApiPath(urlPath);
+  return p !== null && CHAT_BODY_LIMITED_PATHS.has(p);
+}
+// r223 第三批第 29 条:同样进 POST /api/chat 处理函数的写法(大小写不同、末尾带斜杠、带查询串)都按 /api/chat 认 ——
+// index.js 选 8MiB 解析器与回超限应答时用,路径判断与上面排队交付的相同。
+export function isChatBodyPath(urlPath) {
+  return normalizedApiPath(urlPath) === '/api/chat';
 }
 
 const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
