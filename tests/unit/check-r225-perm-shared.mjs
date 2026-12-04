@@ -112,5 +112,35 @@ check('模块零 node 依赖(前端经 vite 直接引用)', () => {
   assert.ok(!/^\s*import\s/m.test(src) && !/require\(/.test(src), '不应 import 任何模块');
 });
 
+// r225 安全修复二:命令位置上的词认不准就问(主会话指定的 11 条 + 4 条不受影响,另加分段、替换、heredoc、前缀选项)。
+const unclearYes = ['"rm" f', "r''m f", '\\rm f', "$'rm' f", 'command rm f', 'env rm f', 'sudo rm f', 'X=1 rm f', "bash -c 'rm f'", 'eval rm f', '$CMD f',
+  'ls && "rm" f', 'ls | r""m f', 'ls; \\rm f', 'false || $X f', 'if true; then "rm" f; fi', 'echo $("rm" f)', 'echo `\\rm f`', "cat <(r''m f)",
+  'bash -lc "rm -r d"', 'sh -c "$X"', "eval 'r''m' f", 'cat x | bash', "bash <<'EOF'\nls\nEOF", '{rm,f}', '/bin/r? f', 'cat <<EOF\n$(rm f)\nEOF',
+  'cat <<E"O"F\nx\nEOF\n"rm" f', 'echo "abc', 'echo $(ls', 'sudo -u root ls', "env -S 'rm f'", 'nohup "rm" f &', 'time -p \\rm f', 'r\\\nm f', 'exec rm f',
+  'command -p rm f', 'env -i FOO=1 rm f', 'echo "$(eval \\"rm\\" f)"', 'f() { "rm" x; }', 'echo ok\n"rm" f'];
+const unclearNo = ['ls -la', 'git status', 'mkdir d', 'echo x > f', 'git commit -m "fix: \\"x\\""', "cat > f <<'EOF'\n\"rm\" x\nEOF", 'echo $((i * 2))',
+  '[ -f x ] && echo y', '[[ -d d ]] || mkdir d', 'for f in *.md; do wc -l "$f"; done', 'command -v git', 'FOO=$(pwd) make', "find . -name '*.js' -exec grep -l foo {} \;",
+  'bash scripts/build.sh', 'ls 2>&1 | head', 'echo a &> log', 'echo "$HOME" >> "out file"', "awk '{print $1}' f", 'cd "/a b" && ls # 注释 "rm"', 'X="a b" node app.js',
+  "printf '%s\\n' a | sort", 'echo $(date) > t', 'cat <<-EOF\n\tbody\n\tEOF\nls', 'while read -r l; do echo "$l"; done < in', "sh -c 'ls -la'", 'echo `pwd`'];
+check(`命令词认不准就问:${unclearYes.length} 条要确认、${unclearNo.length} 条不受影响`, () => {
+  for (const c of unclearYes) {
+    assert.equal(m.bashCommandUnclear(c), true, `应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('Bash', { command: c }), true, `执行前检查应拦:${JSON.stringify(c)}`);
+    assert.equal(m.isConfirmCommand('Bash', { command: c }), true, `弹卡应强制确认:${JSON.stringify(c)}`);
+  }
+  for (const c of unclearNo) {
+    assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('Bash', { command: c }), false, `执行前检查不应拦:${JSON.stringify(c)}`);
+  }
+  assert.equal(m.bashCommandUnclear(undefined), true);
+  const d = m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: { command: '"rm" f' } });
+  assert.equal(d?.decision, 'ask'); assert.equal(d?.forcedConfirm, true);
+  assert.equal(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: { command: 'ls -la' } }), null);
+  const deep = 'echo ' + '$('.repeat(5) + 'ls' + ')'.repeat(5);
+  assert.equal(m.bashCommandUnclear(deep), true, '命令替换套超过 3 层按认不准');
+  const big = 'echo "' + 'x'.repeat(60000) + '"';
+  const t0 = Date.now(); assert.equal(m.bashCommandUnclear(big), false); assert.ok(Date.now() - t0 < 500, '长命令应线性时间');
+});
+
 if (failed) { console.log(`check-r225-perm-shared: ${failed} 项失败`); process.exit(1); }
 console.log('check-r225-perm-shared: 全部通过');

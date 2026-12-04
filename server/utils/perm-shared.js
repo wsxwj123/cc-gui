@@ -35,7 +35,7 @@ export function isConfirmCommand(toolName, input) {
   const cmd = input?.command;
   if (typeof cmd !== 'string' || overLimit(cmd)) return true;
   if (DANGEROUS_BASH.test(cmd)) return true;
-  return toolName === 'Bash' ? NATIVE_AUTO_DELETE.test(cmd) : PS_DELETE.test(cmd);
+  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : PS_DELETE.test(cmd);
 }
 
 /**
@@ -47,7 +47,7 @@ export function isHookConfirmCommand(toolName, input) {
   const cmd = input?.command;
   if (typeof cmd !== 'string' || overLimit(cmd)) return true;
   if (FILE_DESTROY_BASH.test(cmd)) return true;
-  return toolName === 'Bash' ? NATIVE_AUTO_DELETE.test(cmd) : PS_DELETE.test(cmd);
+  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : PS_DELETE.test(cmd);
 }
 
 // 档位宽窄(方案 9.1):规划 = 逐步确认 = 不打扰 < 接受编辑 < 自动 < 放任。认不出的档位返回 null。
@@ -90,4 +90,236 @@ export function nativeModeHookDecision({ mode, toolName, toolInput, mcpAutoAppro
     return null;
   }
   return null;
+}
+
+
+// ── r225 安全修复:命令位置上的词「认不准就问」 ─────────────────────────────────────────────
+// 删除闭集按字面认 rm / rmdir;命令行自己会把 "rm"、r''m、\rm、$'rm' 这类写法还原成 rm,在「接受编辑」档直接执行。所以每一段简单命令
+// (管道、&&、||、;、&、换行、子 shell、命令替换、进程替换分开)剥掉变量赋值、then / do / if 等关键字与 env / command / sudo / exec /
+// nohup / time 前缀之后的命令词,只要含引号、反斜杠、$、反引号、通配符或花括号,一律按需要确认处理。bash -c / sh -c / eval 的参数能
+// 去引号还原就按同样规则查,还原不了就询问;从标准输入读脚本的 shell(heredoc、管道、here-string)询问。整条命令认不出(引号或括号
+// 不配对、不加引号的 heredoc 正文里有命令替换、heredoc 结束词写法认不出)同样询问。
+const UNSAFE_WORD_CHARS = /["'\\$`*?[{]/;
+const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
+const KEYWORD_PREFIXES = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{']);
+// 前缀命令的选项:flags 不带参数,withArg 跳过下一个词,describe 只查不执行;其余选项认不出。sudo 带任何选项都认不出。
+const RUNNER_OPTS = {
+  env: { flags: new Set(['-i', '-0', '-v', '-', '--ignore-environment', '--null', '--debug']), withArg: new Set(['-u', '-C', '-P', '--unset', '--chdir']) },
+  command: { flags: new Set(['-p']), withArg: new Set(), describe: new Set(['-v', '-V']) },
+  exec: { flags: new Set(['-c', '-l', '-cl', '-lc']), withArg: new Set(['-a']) },
+  time: { flags: new Set(['-p']), withArg: new Set() },
+  nohup: { flags: new Set(), withArg: new Set() },
+  sudo: { flags: new Set(), withArg: new Set() },
+};
+const INLINE_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+const SHELL_OPTS_WITH_ARG = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file']);
+const MAX_INLINE_DEPTH = 3;
+
+// heredoc 正文:从 i(<< 所在行的下一行行首)跳到结束行之后。不加引号的结束词,正文里的 $( 与反引号会执行 → 认不出(返回 -1)。
+function skipHeredoc(cmd, i, { delim, quoted, dash }) {
+  while (i < cmd.length) {
+    let j = cmd.indexOf('\n', i);
+    if (j < 0) j = cmd.length;
+    const line = cmd.slice(i, j);
+    if ((dash ? line.replace(/^\t+/, '') : line) === delim) return j + 1;
+    if (!quoted && (line.includes('$(') || line.includes('`'))) return -1;
+    i = j + 1;
+  }
+  return cmd.length;
+}
+// 读 heredoc 的结束词(i 指向 << 之后)。返回 { delim, quoted, dash, next };写法认不出(半引半不引、带 $ 或反引号)返回 null。
+function readHeredocDelimiter(cmd, i) {
+  let dash = false;
+  if (cmd[i] === '-') { dash = true; i += 1; }
+  while (cmd[i] === ' ' || cmd[i] === '\t') i += 1;
+  const q = cmd[i];
+  if (q === "'" || q === '"') {
+    const j = cmd.indexOf(q, i + 1);
+    if (j < 0) return null;
+    const delim = cmd.slice(i + 1, j);
+    if (!delim || /["'$`\\]/.test(delim) || (j + 1 < cmd.length && !/[\s;&|()<>]/.test(cmd[j + 1]))) return null;
+    return { delim, quoted: true, dash, next: j + 1 };
+  }
+  let j = i;
+  while (j < cmd.length && !/[\s;&|()<>]/.test(cmd[j])) j += 1;
+  const word = cmd.slice(i, j);
+  if (!word || /["'$`]/.test(word)) return null;
+  return { delim: word.replace(/\\/g, ''), quoted: word.includes('\\'), dash, next: j };
+}
+// 从 start 起找与已打开的 ( 配对的 ),跳过引号、转义与反引号;找不到返回 -1。只数括号,不递归。
+function closeParen(cmd, start) {
+  let depth = 1;
+  for (let i = start; i < cmd.length; i += 1) {
+    const c = cmd[i];
+    if (c === '\\') { i += 1; continue; }
+    if (c === "'") { const j = cmd.indexOf("'", i + 1); if (j < 0) return -1; i = j; continue; }
+    if (c === '"' || c === '`') {
+      let j = i + 1;
+      while (j < cmd.length && cmd[j] !== c) j += cmd[j] === '\\' ? 2 : 1;
+      if (j >= cmd.length) return -1;
+      i = j; continue;
+    }
+    if (c === '(') depth += 1;
+    else if (c === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+// 从 start 起找结束符 end(反引号或 $'…' 的单引号),跳过转义;找不到返回 -1。
+function closeQuoted(cmd, start, end) {
+  for (let i = start; i < cmd.length; i += 1) {
+    if (cmd[i] === '\\') { i += 1; continue; }
+    if (cmd[i] === end) return i;
+  }
+  return -1;
+}
+// i 处若开始命令替换($(…)、$((…))、反引号),里面的命令按同样规则查。返回替换结束位置;要确认或不配对返回 -1;不是替换返回 null。
+function substitutionEnd(cmd, i, depth) {
+  if (cmd[i] === '$' && cmd[i + 1] === '(') {
+    const j = closeParen(cmd, i + 2);
+    if (j < 0) return -1;
+    const inner = cmd.slice(i + 2, j);
+    if (cmd[i + 2] === '(') return /\$\(|`/.test(inner) ? -1 : j; // 算术展开:里面没有命令替换就放过
+    return depth >= MAX_INLINE_DEPTH || commandUnclear(inner, depth + 1) ? -1 : j;
+  }
+  if (cmd[i] === '`') {
+    const j = closeQuoted(cmd, i + 1, '`');
+    if (j < 0) return -1;
+    return depth >= MAX_INLINE_DEPTH || commandUnclear(cmd.slice(i + 1, j).replace(/\\([`\\$])/g, '$1'), depth + 1) ? -1 : j;
+  }
+  return null;
+}
+// 双引号串(start 在开引号之后):返回闭引号位置;不配对或里面的命令替换要确认返回 -1。
+function scanDouble(cmd, start, depth) {
+  for (let i = start; i < cmd.length; i += 1) {
+    if (cmd[i] === '\\') { i += 1; continue; }
+    if (cmd[i] === '"') return i;
+    const j = substitutionEnd(cmd, i, depth);
+    if (j === -1) return -1;
+    if (j !== null) i = j;
+  }
+  return -1;
+}
+// 去引号还原一个词(给 eval、bash -c 的参数用);含展开($、反引号)或引号不配对返回 null。
+function unquoteWord(raw) {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw[i];
+    if (c === '$' || c === '`') return null;
+    if (c === '\\') { out += raw[i + 1] ?? ''; i += 1; continue; }
+    if (c === "'") { const j = raw.indexOf("'", i + 1); if (j < 0) return null; out += raw.slice(i + 1, j); i = j; continue; }
+    if (c !== '"') { out += c; continue; }
+    let j = i + 1;
+    for (; j < raw.length && raw[j] !== '"'; j += 1) {
+      if (raw[j] === '$' || raw[j] === '`') return null;
+      if (raw[j] === '\\' && '"\\$`'.includes(raw[j + 1] ?? '')) j += 1;
+      out += raw[j];
+    }
+    if (j >= raw.length) return null;
+    i = j;
+  }
+  return out;
+}
+function inlineUnclear(rawWords, depth) {
+  if (depth >= MAX_INLINE_DEPTH) return true;
+  const parts = [];
+  for (const raw of rawWords) { const u = unquoteWord(raw); if (u === null) return true; parts.push(u); }
+  return commandUnclear(parts.join(' '), depth + 1);
+}
+// 一段简单命令的词(重定向目标已去掉):剥前缀后看命令词。
+function simpleCommandUnclear(words, depth) {
+  const n = words.length;
+  let i = 0;
+  for (;;) {
+    while (i < n && (ASSIGNMENT_WORD.test(words[i]) || KEYWORD_PREFIXES.has(words[i]))) i += 1;
+    if (i >= n) return false;
+    const runner = Object.hasOwn(RUNNER_OPTS, words[i]) ? RUNNER_OPTS[words[i]] : null;
+    if (!runner) break;
+    for (i += 1; i < n && words[i].startsWith('-');) {
+      const o = words[i];
+      if (o === '--') { i += 1; break; }
+      if (runner.describe?.has(o)) return false;
+      if (runner.withArg.has(o)) { i += 2; continue; }
+      if (!runner.flags.has(o)) return true;
+      i += 1;
+    }
+  }
+  const w = words[i];
+  if (w !== '[' && w !== '[[' && UNSAFE_WORD_CHARS.test(w)) return true;
+  const name = w.slice(w.lastIndexOf('/') + 1).toLowerCase();
+  if (name === 'rm' || name === 'rmdir') return true;
+  const rest = words.slice(i + 1);
+  if (name === 'eval') return inlineUnclear(rest, depth);
+  if (!INLINE_SHELLS.has(name)) return false;
+  // shell:只认 -c '命令串';从标准输入读脚本(没有脚本文件参数)认不出;跑脚本文件由命令行自己判断要不要问。
+  let hasC = false; let j = 0;
+  while (j < rest.length && /^[-+]/.test(rest[j])) {
+    const o = rest[j];
+    if (o === '--' || o === '-') { j += 1; break; }
+    if (SHELL_OPTS_WITH_ARG.has(o)) { j += 2; continue; }
+    if (/^-[A-Za-z]+$/.test(o) && o.includes('c')) hasC = true;
+    j += 1;
+  }
+  return hasC ? (j >= rest.length || inlineUnclear([rest[j]], depth)) : j >= rest.length;
+}
+// 整条命令:按分隔符切成简单命令逐段查;引号、转义、替换并进当前词,heredoc 正文跳过。返回 true = 认不准(要确认)。
+function commandUnclear(cmd, depth) {
+  const n = cmd.length;
+  let words = []; let cur = ''; let inWord = false; let target = false; let pending = [];
+  const endWord = () => {
+    if (!inWord) return false;
+    const w = cur; cur = ''; inWord = false;
+    if (target) { target = false; return false; }
+    if (w === '{' && words.length) { const bad = simpleCommandUnclear(words, depth); words = []; return bad; }
+    words.push(w);
+    return false;
+  };
+  const endCommand = () => {
+    const bad = endWord() || (words.length > 0 && simpleCommandUnclear(words, depth));
+    words = []; target = false;
+    return bad;
+  };
+  for (let i = 0; i < n;) {
+    const c = cmd[i];
+    let end = null; // 引号、转义、替换:整段并进当前词
+    if (c === "'") end = cmd.indexOf("'", i + 1);
+    else if (c === '"') end = scanDouble(cmd, i + 1, depth);
+    else if (c === '$' && cmd[i + 1] === "'") end = closeQuoted(cmd, i + 2, "'");
+    else if (c === '\\') { if (cmd[i + 1] === '\n') { i += 2; continue; } end = Math.min(i + 1, n - 1); }
+    else if ((c === '<' || c === '>') && cmd[i + 1] === '(') {
+      end = closeParen(cmd, i + 2);
+      if (end >= 0 && (depth >= MAX_INLINE_DEPTH || commandUnclear(cmd.slice(i + 2, end), depth + 1))) return true;
+    } else end = substitutionEnd(cmd, i, depth);
+    if (end !== null) {
+      if (end < 0) return true;
+      cur += cmd.slice(i, end + 1); inWord = true; i = end + 1; continue;
+    }
+    if (c === '#' && !inWord) { const k = cmd.indexOf('\n', i); i = k < 0 ? n : k; continue; } // 注释只在词首
+    if (c === ' ' || c === '\t') { if (endWord()) return true; i += 1; continue; }
+    if (c === '\n') {
+      if (endCommand()) return true;
+      i += 1;
+      for (const hd of pending) { i = skipHeredoc(cmd, i, hd); if (i < 0) return true; }
+      pending = [];
+      continue;
+    }
+    if (c === '<' || c === '>' || (c === '&' && cmd[i + 1] === '>')) {
+      // 重定向:紧挨在前面的纯数字是文件描述符,不算词;目标词不算命令词
+      if (inWord && /^\d+$/.test(cur)) { cur = ''; inWord = false; } else if (endWord()) return true;
+      if (cmd.startsWith('<<<', i)) { i += 3; target = true; continue; }
+      if (cmd.startsWith('<<', i)) { const hd = readHeredocDelimiter(cmd, i + 2); if (!hd) return true; pending.push(hd); i = hd.next; continue; }
+      let k = i + 1;
+      while (k < n && k < i + 3 && '<>&|'.includes(cmd[k])) k += 1;
+      if (cmd[k - 1] === '&' && /[\d-]/.test(cmd[k] || '')) { while (k < n && /[\d-]/.test(cmd[k])) k += 1; i = k; continue; }
+      i = k; target = true; continue;
+    }
+    if (c === ';' || c === '&' || c === '|' || c === '(' || c === ')') { if (endCommand()) return true; i += 1; continue; }
+    cur += c; inWord = true; i += 1;
+  }
+  return endCommand();
+}
+
+/** Bash 命令里有没有认不准的命令词(规则见本节开头);解析出错按认不准。 */
+export function bashCommandUnclear(cmd) {
+  if (typeof cmd !== 'string') return true;
+  try { return commandUnclear(cmd, 0); } catch { return true; }
 }
