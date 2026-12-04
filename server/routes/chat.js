@@ -39,6 +39,7 @@ export { cleanChildEnv, stripHostClaudeEnv };
 import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWithoutLifecycle, registerSlot, unregisterSlot, withdrawUuidsOfSlot, withdrawPendingOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf, handoffStateOf, sessionHandoffs, withdrawUuids as withdrawSessionUuids } from '../services/handoff-ledger.js';
 import { liveRegistration } from '../services/cli-session-registry.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
+import { DANGEROUS_BASH, NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, nativeModeHookDecision } from '../utils/perm-shared.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 
 // T2: 回合完成 WS 通知。前端切走会话时 SSE fetch 已被 abort(I4 渲染隔离的
@@ -835,7 +836,7 @@ const WRITE_CLASS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
 // 危险 Bash 命令服务端权威判定(原只在 client/useWebSocket.js 一份,注释指向的
 // server/hooks/permission-bridge.js 早已删除 → G3 完全单端化:客户端离线/多设备
 // 状态异常时危险命令无人拦。挪到服务端 canUseTool = 权威兜底,客户端那份只做红卡渲染)。
-const DANGEROUS_BASH = /\brm\s+-[a-z]*[rf]|\brm\s+--(recursive|force)|\bgit\s+clean\s+-[a-z]*f|\bgit\s+push\b[^\n]*(--force|\s-f\b)|\bgit\s+reset\s+--hard\b|\bgit\s+branch\s+-D\b|\bfind\b[^\n]*-delete\b|\bshred\b|\bdrop\s+(table|database)\b|\btruncate\b|\bmkfs\b|\bdd\s+if=[^\n]*of=\/dev|>\s*\/dev\/sd|[|]\s*(sudo\s+)?(ba)?sh\b|\bnpm\s+(i|install|add)\b|\bpnpm\s+(i|install|add)\b|\byarn\s+(add|install)\b|\bpip[23]?\s+install\b|\bbrew\s+install\b|\bsudo\b|\b(del|erase)\b[^\n]*\/[sq]|\brd\b[^\n]*\/s|\brmdir\b[^\n]*\/s|\bremove-item\b[^\n]*-(recurse|force)|\bformat\s+[a-z]:/i;
+// r225:正则挪进 server/utils/perm-shared.js(前后端共用一份,拆成文件破坏项与其余项,合起来与原正则逐项相同)。
 function isDangerousBash(toolName, input) {
   return toolName === 'Bash' && DANGEROUS_BASH.test(String(input?.command || ''));
 }
@@ -1661,6 +1662,8 @@ function runEntryRecheck(entry) {
 // PreToolUse 守卫(审计 S1):只能拒绝,不能借返回值跳过下面第三方 auto 的审核;卡住也不能拖住工具调用。
 const PRE_TOOL_USE_GUARD_TIMEOUT_MS = 2000;
 const GUARD_TIMED_OUT = Symbol('guard-timed-out');
+// r225:守卫抛错或 2 秒没结果。原生三档下按拒绝处理(命令行不再调 canUseTool),其余档沿用「按没挂接」。
+const GUARD_FAILED = Symbol('guard-failed');
 let preToolUseGuardLastTimeoutAt = null;
 /** 最近一次 PreToolUse 守卫超时(2 秒没给结果)的时刻,ISO 字符串或 null(跨会话模块并入 nativeGuard.lastFailureAt)。 */
 export const preToolUseGuardTimeoutAt = () => preToolUseGuardLastTimeoutAt;
@@ -1685,38 +1688,139 @@ async function runPreToolUseGuard(slot, input, toolUseID) {
     if (out === GUARD_TIMED_OUT) {
       preToolUseGuardLastTimeoutAt = new Date().toISOString();
       console.warn(`[r151b] PreToolUse 守卫 ${PRE_TOOL_USE_GUARD_TIMEOUT_MS}ms 没给结果,按检查失效处理(既有判定照常)`);
-      return null;
+      return GUARD_FAILED;
     }
     return guardDenyOutput(out);
   } catch (e) {
-    console.warn(`[r151b] PreToolUse 守卫出错,按没挂接处理:${e?.message || e}`);
-    return null;
+    console.warn(`[r151b] PreToolUse 守卫出错:${e?.message || e}`);
+    return GUARD_FAILED;
   } finally {
     clearTimeout(timer);
   }
 }
 
-// r151a T-Y10 ②:PreToolUse 回调。判定规则在 services/auto-audit.js(thirdPartyAutoPreToolUse);档位读 slot.guiMode
-// (可被中途切档改)。整体 try/catch:判定出错时第三方按询问处理(不放行),官方照旧 continue,并记一行日志(R-Y13)。
-// r151b:最前面是守卫挂接位(没挂接 = 跳过)。
-export function makePreToolUseHook(slot) {
-  return async (input, toolUseID) => {
-    if (runtimeHooks.preToolUse) {
-      const guarded = await runPreToolUseGuard(slot, input, toolUseID);
-      if (guarded) return guarded;
+// r225:执行前检查(PreToolUse 进程内回调,方案 9.1)。原生三档(接受编辑 / 不打扰 / 放任)下命令行在自己的规则里放行时不再调 canUseTool,
+// CC-GUI 要保住的都在这里:依次 ①跨会话守卫(挂接位,没挂接 = 跳过)②提权守卫 ③第三方自动档规则(services/auto-audit.js)
+// ④原生三档规则(utils/perm-shared.js 的 nativeModeHookDecision)。档位读 slot.guiMode(可被中途切档改)。
+// ②–④ 抛错:接受编辑档转询问,第三方照旧按询问,其余交给命令行(与所选档一致)。每个返回形态由 check-r225-native-hook 逐字钉住:
+// 形态写错会被命令行当成空答复而放行。
+export const PRE_TOOL_USE_MATCHER_TIMEOUT_S = 30;
+export const HOOK_REASON_XS_GUARD_FAILED = '跨会话检查没有完成,本次调用未执行';
+export const HOOK_REASON_RULES_ERROR = '执行前检查出错,需要确认';
+export const HOOK_REASON_ELEVATION = '命令行报告的权限档位比界面宽';
+export const HOOK_REASON_TIMEOUT = '执行前检查超时,本次调用未执行';
+const hookOutput = (decision, reason) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reason } });
+
+// 执行前检查拒绝时命令行不发 permission_denied(实测),工具结果只有英文前缀加原因。合成一条拒绝事件,对话里才有中文拒绝行;
+// 形状与 canUseTool 自动拒绝那条相同,客户端按 tool_use_id 去重。拒绝行不落盘:重开会话后消失,工具结果里的原因仍在。
+// 合成失败绝不能让回调抛错:回调抛错在没开 onFailure 的命令行上等于放行。
+function deliverHookDenial(slot, toolName, toolUseID, reason) {
+  try {
+    deliverLine(slot, JSON.stringify({
+      type: 'system', subtype: 'permission_denied', tool_name: toolName || '', tool_use_id: toolUseID || '',
+      decision_reason_type: 'hook', message: reason, session_id: slot.sessionId || '', uuid: randomUUID(),
+    }));
+  } catch (e) {
+    console.warn(`[r225] 合成拒绝行失败:${e?.message || e}`);
+  }
+}
+function hookDeny(slot, mode, toolName, toolUseID, reason) {
+  console.warn(`[r225] 执行前检查拒绝 ${toolName || '?'}(档位 ${mode}):${reason}`);
+  deliverHookDenial(slot, toolName, toolUseID, reason);
+  return hookOutput('deny', reason);
+}
+// 回调的 signal 中止有两种来源:超过 matcher 时限(命令行不执行这次调用),或停止 / 打断 / 进程退出。只有前者补拒绝行。
+function slotStopping(slot) {
+  return !!(slot.runtimeTurn?.stopRequested || slot.turnRecord?.stopRequested || slot.abort?.signal?.aborted || slot.closing || slot.exitCode != null);
+}
+function watchHookTimeout(slot, signal, toolName, toolUseID) {
+  if (!signal || typeof signal.addEventListener !== 'function') return () => {};
+  const onAbort = () => {
+    if (slotStopping(slot)) return;
+    console.warn(`[r225] 执行前检查超过 ${PRE_TOOL_USE_MATCHER_TIMEOUT_S} 秒,本次调用未执行(${toolName || '?'})`);
+    deliverHookDenial(slot, toolName, toolUseID, HOOK_REASON_TIMEOUT);
+  };
+  if (signal.aborted) { onAbort(); return () => {}; }
+  signal.addEventListener('abort', onAbort, { once: true });
+  return () => { try { signal.removeEventListener('abort', onAbort); } catch {} };
+}
+
+// 档位读出错(取值器抛错)按「认不出档位」处理:不算原生档,规则阶段走出错分支。
+function readGuiMode(slot) {
+  try { return { mode: slot.guiMode, error: null }; } catch (e) { return { mode: null, error: e }; }
+}
+
+async function preToolUseDecision(slot, input, toolUseID) {
+  const toolName = input?.tool_name;
+  if (runtimeHooks.preToolUse) {
+    const guarded = await runPreToolUseGuard(slot, input, toolUseID);
+    const { mode } = readGuiMode(slot); // 守卫等过 2 秒,档位读等它之后的
+    if (guarded === GUARD_FAILED) {
+      if (NATIVE_GUI_MODES.has(mode)) return hookDeny(slot, mode, toolName, toolUseID, HOOK_REASON_XS_GUARD_FAILED);
+    } else if (guarded) {
+      deliverHookDenial(slot, toolName, toolUseID, guarded.hookSpecificOutput.permissionDecisionReason);
+      return guarded;
     }
+  }
+  const { mode, error: modeError } = readGuiMode(slot);
+  try {
+    if (modeError) throw modeError;
+    // 提权守卫:命令行报告的档位比界面宽(子代理调用时报父档)。界面为不打扰档拒绝,其余询问。
+    if (isCliModeWider(input?.permission_mode, mode)) {
+      console.warn(`[r225] 提权守卫:命令行报告档位 ${input.permission_mode},界面 ${mode}(${toolName || '?'})`);
+      if (mode === 'dontAsk') return hookDeny(slot, mode, toolName, toolUseID, HOOK_REASON_ELEVATION);
+      return hookOutput('ask', HOOK_REASON_ELEVATION);
+    }
+    const thirdParty = thirdPartyAutoPreToolUse({
+      thirdParty: slot.thirdPartyProvider === true,
+      mode,
+      dangerous: isDangerousBash(toolName, input?.tool_input),
+    });
+    if (thirdParty) return thirdParty;
+    if (!NATIVE_GUI_MODES.has(mode)) return { continue: true };
+    const pa = slot.sessionAutoAllow;
+    const rule = nativeModeHookDecision({
+      mode, toolName, toolInput: input?.tool_input,
+      mcpAutoApproved: mcpAutoApproved(String(toolName || '')),
+      preAllowed: !!(pa && pa.hook === runtimeHooks.sessionOptions && pa.names?.has(toolName)),
+    });
+    return rule ? hookOutput(rule.decision, rule.reason) : { continue: true };
+  } catch (e) {
+    console.warn(`[r225] 执行前检查规则阶段出错(档位 ${mode}):${e?.message || e}`);
+    if (mode === 'acceptEdits') return hookOutput('ask', HOOK_REASON_RULES_ERROR);
+    return slot.thirdPartyProvider === true ? thirdPartyAutoAskOutput() : { continue: true };
+  }
+}
+
+export function makePreToolUseHook(slot) {
+  return async (input, toolUseID, hookOpts) => {
+    // 提问工具一律不表态(9.10 第 2 条):不打扰档由原生拒绝,另两档原生照常调 canUseTool 弹提问卡。
+    if (input?.tool_name === 'AskUserQuestion') return { continue: true };
+    const unwatch = watchHookTimeout(slot, hookOpts?.signal, input?.tool_name, toolUseID);
     try {
-      const out = thirdPartyAutoPreToolUse({
-        thirdParty: slot.thirdPartyProvider === true,
-        mode: slot.guiMode,
-        dangerous: isDangerousBash(input?.tool_name, input?.tool_input),
-      });
-      return out || { continue: true };
-    } catch (e) {
-      console.warn(`[r151a] PreToolUse 判定出错,按询问处理:${e?.message || e}`);
-      return slot.thirdPartyProvider === true ? thirdPartyAutoAskOutput() : { continue: true };
+      return await preToolUseDecision(slot, input, toolUseID);
+    } finally {
+      unwatch();
     }
   };
+}
+
+// r225:onFailure:'block' 按能力开(方案 9.1「兜底与能力探测」)。命令行不支持时开发包拒绝起会话,所以不能先开后探:
+// 起进程后读 initializationResult().hook_on_failure_supported,按命令行身份记下(路径 + 文件大小与修改时间,换版本即变),
+// 之后用同一个命令行新起的进程才加。
+const hookOnFailureSupport = new Map();
+function cliIdentityKey(claudePath) {
+  if (!claudePath) return '(bundled)';
+  try { const st = statSync(claudePath); return `${claudePath}|${st.size}|${st.mtimeMs}`; } catch { return null; }
+}
+export function hookOnFailureKnownSupported(claudePath) {
+  const key = cliIdentityKey(claudePath);
+  return key != null && hookOnFailureSupport.get(key) === true;
+}
+export function noteHookOnFailureSupport(claudePath, initResult) {
+  const key = cliIdentityKey(claudePath);
+  if (key == null) return;
+  hookOnFailureSupport.set(key, initResult?.hook_on_failure_supported === true);
 }
 
 // 导出仅为可单测(r151a 审查 M1:第三方 auto 上交的请求带 mustPrompt)。
@@ -2490,9 +2594,10 @@ export function isSelfAbortError(err, signal) {
   return err?.name === 'AbortError';
 }
 
-// GUI 六档 → SDK 三值:plan / auto 有专属值,其余(含 dontAsk)落 default,放行与弹窗由 canUseTool 按 guiMode 裁决。
+// r225:GUI 六档原样传给命令行(接受编辑 / 不打扰 / 放任改用原生档位,放行、询问、拒绝由命令行按自己的规则判;CC-GUI 要保住的
+// 删除确认、MCP 自动执行名单、提权守卫放进执行前检查 makePreToolUseHook)。认不出的值落 default(VALID_PERMISSION_MODES 之外的不会到这里)。
 // 单一定义:spawn、切档热切、r151g 消息档位覆盖三处共用,别各写一套。
-const sdkModeForGuiMode = (guiMode) => (guiMode === 'plan' ? 'plan' : guiMode === 'auto' ? 'auto' : 'default');
+const sdkModeForGuiMode = (guiMode) => (VALID_PERMISSION_MODES.has(guiMode) ? guiMode : 'default');
 
 // r193:交给命令行之前,把附件段里上传目录内的图片读成图片块(server/utils/image-attach-inline.js)。
 // 分两步,让不读图的消息不多出任何等待(调用处只在 plan.read 为真时才 await 读图,否则直接用 plan):
@@ -3357,6 +3462,9 @@ async function handleChatPost(req, res) {
     // 老 CLI(2.1.191)收到这个未知键实测不报错,故不设版本门。
     perTaskStopAffordance: true,
     permissionMode: sdkPermMode,
+    // r225:每个会话起进程都带全部放行能力,回合中切到「放任」立即生效(不带时命令行拒绝切档)。工作区设置与子代理设置抬不高档位
+    // (方案 9.6 G1–G3 实测);剩下的途径「始终允许」回传切档建议已由 buildAlwaysAllowUpdates 白名单关掉,另有执行前检查的提权守卫。
+    allowDangerouslySkipPermissions: true,
     canUseTool: makeCanUseTool(slot),
     // MCP 服务器要用户填表(elicitation)。走与授权卡同一张挂起表 → 停止/进程退出的清卡
     // 对它天然生效。不自设超时:撤单权在 MCP 服务器(默认 60s),到点经 opts.signal 撤卡。
@@ -3379,7 +3487,8 @@ async function handleChatPost(req, res) {
     // TS 无实质作用(官方那条"需 dummy hook"只针对 Python)。保留作无害保险(保持流活性)。
     hooks: {
       // r151a T-Y10 ②:第三方 auto 档下命中危险命令规则的 Bash → ask(交给 canUseTool 弹卡);其余照旧 continue。
-      PreToolUse: [{ hooks: [makePreToolUseHook(slot)] }],
+      // r225:原生三档的执行前检查也在这个回调里(见 makePreToolUseHook);时限 30 秒,超时命令行不执行这次调用。
+      PreToolUse: [{ hooks: [makePreToolUseHook(slot)], timeout: PRE_TOOL_USE_MATCHER_TIMEOUT_S }],
       // 曾在此注册 TeammateIdle hook 广播「待命」态。实测(SDK 0.3.191 / claude 2.1.220,
       // 含命名 agent + SendMessage 排队 + 长任务三组 probe)全程零触发:二进制里该 hook 被
       // in-process teammate 的 AsyncLocalStorage 上下文门控,SDK 起的 local_agent 走的是
@@ -3433,6 +3542,8 @@ async function handleChatPost(req, res) {
   }
   const claudePath = resolveUserClaude();
   if (claudePath) options.pathToClaudeCodeExecutable = claudePath;
+  // r225:同一个命令行此前报过支持 onFailure 才加(见 hookOnFailureKnownSupported);回调出错或返回形态不合规时拦下这次调用。
+  if (hookOnFailureKnownSupported(claudePath)) options.hooks.PreToolUse[0].onFailure = 'block';
   // r106:一行日志钉死"这次到底由哪个 claude 在跑"(空 = SDK 自带的旧 CLI)。缓存命中率
   // 忽高忽低、快照 flag 加不加,全取决于它。每个路径只打一次,--version 异步探测。
   logSdkClaudeOnce(claudePath);
@@ -3466,6 +3577,8 @@ async function handleChatPost(req, res) {
   try {
     q = query({ prompt: input.iterable, options });
     slot.query = q;
+    // r225:能力探测(不 await,不挡发送);探到的结果只影响之后新起的进程。
+    try { q.initializationResult?.().then((r) => noteHookOnFailureSupport(claudePath, r), () => {}); } catch {}
   } catch (err) {
     activeProcesses.delete(procId);
     // r217:进程没起来 = 首条消息没交给命令行,撤销账本记录、注销撤回函数
@@ -3984,6 +4097,8 @@ async function handleChatPost(req, res) {
     } catch (e) {
       if (!isSelfAbortError(e, abort.signal)) {
         await clearRewindOnStartFailure(e?.message || String(e)); // r217(接口 3.3):启动阶段报错退出 → 删回退点、先发 cgui_rewind_cleared
+        // r225:命令行拒收执行前检查的设置时会话起不来,日志带上这份配置便于对照
+        console.warn(`[r225] 会话进程出错,执行前检查配置 ${JSON.stringify({ timeout: options.hooks?.PreToolUse?.[0]?.timeout ?? null, onFailure: options.hooks?.PreToolUse?.[0]?.onFailure ?? null })}:${String(e?.message || e).slice(0, 200)}`);
         deliverLine(slot, JSON.stringify({ type: 'error', error: e?.message || String(e) }));
       }
     } finally {

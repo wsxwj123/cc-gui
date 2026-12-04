@@ -195,12 +195,12 @@ async function idleResident(sid, mode) {
     await Promise.race([firstAsked.p, sleep(5_000).then(() => { throw new Error('等不到:第一次切档的控制请求'); })]);
     const b = api('POST', '/chat/permission-mode', { sessionId: T, mode: 'plan' }).then((r) => { done.push('b'); return r; });
     await sleep(400);
-    eq(asked, ['default'], '2b 第一次切档没完成时,第二次排队:它的控制请求还没发');
+    eq(asked, ['bypassPermissions'], '2b 第一次切档没完成时,第二次排队:它的控制请求还没发');
     eq(chat.permissionModeSwitchPending(T), true, '2b 排队期间"切档进行中"为真');
     gate.open();
     const [ra, rb] = await Promise.all([a, b]);
     eq([ra.status, rb.status, done], [200, 200, ['a', 'b']], '2b 两次都回 200,先发起的先应答');
-    eq(asked, ['default', 'plan'], '2b 控制请求按发起顺序逐个发');
+    eq(asked, ['bypassPermissions', 'plan'], '2b 控制请求按发起顺序逐个发'); // r225 起六档原样传给命令行
     eq([slotOf(T).guiMode, chat.permissionModeSwitchPending(T)], ['plan', false], '2b 最后发起的那次说了算;都完成后"切档进行中"清掉');
   } finally { ctl.setPermissionMode = null; gate.open(); }
 }
@@ -224,13 +224,13 @@ async function idleResident(sid, mode) {
     await Promise.race([firstAsked.p, sleep(5_000).then(() => { throw new Error('等不到:切档请求的控制请求'); })]);
     const turn = chatTurn(T, 'plan');
     await sleep(400);
-    eq(asked, ['default'], '2c 切档请求没完成时,复用派发排队:它自己的热切控制请求还没发');
+    eq(asked, ['acceptEdits'], '2c 切档请求没完成时,复用派发排队:它自己的热切控制请求还没发');
     gate.open();
     eq((await sw).status, 200, '2c 切档请求照常 200');
     const r = await turn;
     eq(r.status, 200, `2c 这条消息照常 200(${JSON.stringify(r.body).slice(0, 120)})`);
     eq(r.body.pid, oldPid, '2c 切档完成后复用原进程(按那次切档的确认档位,不再用消息里的档位热切)');
-    eq([slotOf(T).guiMode, asked], ['acceptEdits', ['default']], '2c 两层档位是切档的确认档位,没有额外的热切控制请求');
+    eq([slotOf(T).guiMode, asked], ['acceptEdits', ['acceptEdits']], '2c 两层档位是切档的确认档位,没有额外的热切控制请求');
     eq(oldRec.options.abortController.signal.aborted, false, '2c 旧进程没有被中止');
   } finally { ctl.setPermissionMode = null; gate.open(); }
 }
