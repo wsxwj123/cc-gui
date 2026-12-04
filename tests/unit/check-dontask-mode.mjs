@@ -80,8 +80,9 @@ try {
     'dontAsk 分支排在 bypassPermissions 之后');
   assert.ok(auto.indexOf("mode === 'dontAsk'") < auto.indexOf('isDangerousBash(toolName, input)'),
     'dontAsk 分支必须排在危险 Bash 弹卡之前,否则该档会弹窗');
-  assert.ok(/resolvePendingForSession\(sessionId, \(r\) => autoDecide\(mode,/.test(chat),
-    '切档重裁必须继续共用 autoDecide:切到不打扰档时在飞卡片才会被自动判掉');
+  // r225:切档重裁改走 rejudgePendingForMode(切到不打扰档时在飞卡片按执行前检查规则放行或拒绝,见 check-r225-forced-confirm)。
+  assert.ok(/resolvePendingForSession\(sessionId, \(r\) => rejudgePendingForMode\(mode, r,/.test(chat),
+    '切档重裁走 rejudgePendingForMode:切到不打扰档时在飞卡片才会被自动判掉');
 
   const store = readFileSync(join(root, 'client/src/stores/sessionStore.js'), 'utf8');
   assert.ok(/PERMISSION_MODES = \[[^\]]*'dontAsk'/.test(store), '前端档位清单必须收 dontAsk');

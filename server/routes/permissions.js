@@ -148,7 +148,7 @@ export function requestUserDialog({ dialogKind, payload, toolUseID, sessionId, c
  * resolve 值: { decision:'allow'|'deny', reason?, updatedInput?, always?, authorizeDir? }
  * blockedPath:SDK canUseTool 第三参透传的沙箱越界路径 → 前端渲染"越界访问"卡。
  */
-export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, decisionReason, toolUseID, mustPrompt }) {
+export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, decisionReason, toolUseID, mustPrompt, forcedConfirm, noAlways, decisionReasonType }) {
   return new Promise((resolve) => {
     const id = randomUUID();
     const request = {
@@ -165,6 +165,11 @@ export function requestPermission({ toolName, toolInput, sessionId, cwd, blocked
       // r151a 审查 M1:第三方「自动」档上交的调用必须弹卡 —— 前端"本会话永远允许"白名单遇到它不代为放行。
       // 只在为真时出现这个键(其余请求的形状与改动前相同);实时广播与 /permissions/pending 用的是同一个对象。
       ...(mustPrompt === true ? { mustPrompt: true } : {}),
+      // r225:强制确认(「接受编辑」档的删除 / 危险命令):卡上没有「始终允许」,会话白名单不代答,应答接口只认带 userConfirmed 的应答。
+      // noAlways:卡上不给「始终允许」(服务端同样忽略 always)。decisionReasonType:命令行为什么问(切档重裁用)。同样只在有值时出现。
+      ...(forcedConfirm === true ? { forcedConfirm: true } : {}),
+      ...(noAlways === true ? { noAlways: true } : {}),
+      ...(typeof decisionReasonType === 'string' && decisionReasonType ? { decisionReasonType } : {}),
     };
     const nonce = mintNonce();
     pending.set(id, { request, nonce, resolve });
@@ -293,10 +298,16 @@ router.post('/permissions/respond/:id', (req, res) => {
   if (typeof presented !== 'string' || presented !== slot.nonce) {
     return res.status(403).json({ error: 'nonce 无效或请求已过期' });
   }
+  // r225:强制确认卡只认用户在界面上点的应答(请求体带 userConfirmed: true)。会话白名单代答、脚本代答一律 409,卡保留、继续等。
+  if (slot.request?.forcedConfirm === true && req.body?.userConfirmed !== true) {
+    console.warn(`[r225] 强制确认卡收到不带 userConfirmed 的应答,已拒收(${slot.request.toolName})`);
+    return res.status(409).json({ ok: false, code: 'USER_CONFIRM_REQUIRED', error: '这条请求需要在界面上点卡片确认' });
+  }
   const decision = req.body?.decision === 'allow' ? 'allow' : 'deny';
   const reason = req.body?.reason || null;
   const updatedInput = req.body?.updatedInput;
-  const always = req.body?.always === true;
+  // 强制确认与 noAlways 的卡忽略「始终允许」(canUseTool 侧同样不写规则,这里再挡一层)
+  const always = req.body?.always === true && slot.request?.forcedConfirm !== true && slot.request?.noAlways !== true;
   const authorizeDir = ['session', 'permanent'].includes(req.body?.authorizeDir) ? req.body.authorizeDir : undefined;
   // content:kind 卡的结构化作答 —— elicitation 的表单值 / dialog 的 {result}。
   // byUser:标记这个终态来自用户界面(而非停止清卡/上游撤单)。kind 卡的翻译函数据此

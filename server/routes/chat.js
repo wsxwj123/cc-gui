@@ -1353,6 +1353,8 @@ function mcpAutoApproved(toolName) {
 // 杜绝两份判定漂移。客户端不再按本地 mode 抢答(多端 localStorage 缓存过期互抢的根因)。
 // 返回:{ decision:'allow', authorizeDir? } 自动放行 / { decision:'deny', reason } 自动拒绝 /
 // null = 需要用户决定(弹卡/留卡)。
+// 「不打扰」档拒绝的中文原因:canUseTool 时代的自动拒绝、切档重裁、界面拒绝行(App.jsx 对命令行原生拒绝显示同一句)共用。
+export const DONT_ASK_DENY_REASON = '当前为「不打扰」档:未预授权的操作一律拒绝。切换权限档位后重试。';
 const EXIT_PLAN_DENY_REASON = '用户已切出规划模式。请勿继续规划或再次调用 ExitPlanMode，直接简要总结并结束本回合；用户将以新模式重新发起请求。';
 export function autoDecide(mode, toolName, input, boundary, { thirdParty = false } = {}) {
   // 提问卡永远等人;计划确认卡只在 plan 档等人 —— 已切出 plan 直接 deny(U5 上收服务端)。
@@ -1392,7 +1394,7 @@ export function autoDecide(mode, toolName, input, boundary, { thirdParty = false
   // 读同样要人点头,不打扰不等于自动扩权。
   if (mode === 'dontAsk') {
     if ((READ_CLASS.has(toolName) || mcpAutoApproved(toolName)) && !boundary) return { decision: 'allow' };
-    return { decision: 'deny', reason: '当前为「不打扰」档:未预授权的操作一律拒绝。切换权限档位后重试。' };
+    return { decision: 'deny', reason: DONT_ASK_DENY_REASON };
   }
   // 危险 Bash 强制弹卡,放在 acceptEdits 自动放行【之前】(bypass 除外,上面已放行)。
   if (isDangerousBash(toolName, input)) return null;
@@ -1836,9 +1838,12 @@ export function makeCanUseTool(slot) {
       return { behavior: 'allow', updatedInput: input };
     }
     const boundary = typeof opts.blockedPath === 'string' && opts.blockedPath ? opts.blockedPath : null;
-    const ask = () => requestPermission({
+    // r225:decisionReasonType(命令行为什么问,开发包类型声明里没有、运行时有)记进挂起记录,切档重裁据此认「原因不明」的请求。
+    const decisionReasonType = typeof opts.decisionReasonType === 'string' && opts.decisionReasonType ? opts.decisionReasonType : null;
+    const ask = (extra = {}) => requestPermission({
       toolName, toolInput: input, sessionId: slot.sessionId, cwd: slot.cwd,
       blockedPath: boundary, decisionReason: opts.decisionReason || null, toolUseID: opts.toolUseID || null,
+      decisionReasonType, ...extra,
       // r151a 审查 M1:第三方 auto 档上交的调用(含审核连拦后上交)必须弹卡,前端白名单不得代为放行。按发请求时的档位判。
       mustPrompt: thirdPartyAutoMustPrompt({ thirdParty: slot.thirdPartyProvider === true, mode: slot.guiMode }),
     });
@@ -1895,8 +1900,20 @@ export function makeCanUseTool(slot) {
       const refineReason = r.reason || '用户要求修改计划';
       return { behavior: 'deny', message: `${refineReason}\n\n请根据以上反馈修订计划,然后再次调用 ExitPlanMode 重新提交修订后的计划等待用户确认。在计划获批前不要开始执行实际改动。` };
     }
-    // mode 相关自动裁决统一走 autoDecide(与切档重裁共用一份判定,详见其注释)。
     const mode = slot.guiMode;
+    // r225:原生三档(接受编辑 / 不打扰 / 放任)的放行与拒绝由命令行和执行前检查裁决;能走到这里的都要问人(命令行询问,
+    // 或执行前检查返回 ask),不经 autoDecide。「接受编辑」档的删除 / 危险命令强制确认:卡上没有「始终允许」,会话白名单不能代答
+    // (应答接口只认带用户点击标记的应答)。执行前检查的卡没有命令行建议时也不给「始终允许」。
+    if (NATIVE_GUI_MODES.has(mode)) {
+      const dangerous = isDangerousBash(toolName, input);
+      const forcedConfirm = mode === 'acceptEdits' && isConfirmCommand(toolName, input);
+      const hasSuggestions = Array.isArray(opts.suggestions) && opts.suggestions.length > 0;
+      const nativeNoAlways = forcedConfirm || dangerous || (decisionReasonType === 'hook' && !hasSuggestions);
+      const r = await ask({ forcedConfirm, noAlways: nativeNoAlways });
+      if (r.decision === 'allow') return allowResult(r, { allowAlways: !nativeNoAlways });
+      return { behavior: 'deny', message: r.reason || (forcedConfirm || dangerous ? '用户拒绝执行该命令' : '用户拒绝执行该工具') };
+    }
+    // 其余档位(逐步确认 / 规划 / 自动)的自动裁决统一走 autoDecide(与切档重裁共用一份判定,详见其注释)。
     const verdict = autoDecide(mode, toolName, input, boundary, { thirdParty: slot.thirdPartyProvider === true });
     if (verdict) {
       if (verdict.decision === 'allow') {
@@ -1923,7 +1940,7 @@ export function makeCanUseTool(slot) {
     // 规划期不留跨会话授权;危险命令写下 allow 规则会让 CLI 规则层直接放行绕过 G3 强拦)。
     const noAlways = isDangerousBash(toolName, input)
       || (mode === 'plan' && (WRITE_CLASS.has(toolName) || toolName === 'Bash'));
-    const r = await ask();
+    const r = await ask({ noAlways });
     if (r.decision === 'allow') return allowResult(r, { allowAlways: !noAlways });
     const fallbackReason = (mode === 'plan' && WRITE_CLASS.has(toolName)) ? '规划模式下该写入被拒绝'
       : (mode === 'plan' && toolName === 'Bash') ? '规划模式下该命令被拒绝'
@@ -4475,6 +4492,25 @@ function deliverModeMismatch(slot, payload) {
   deliverLine(slot, JSON.stringify({ type: 'system', subtype: 'mode_mismatch', ...payload }));
 }
 
+// r225:切档重裁(方案 9.3)。提问卡一律留着等人;计划确认卡照旧(切出规划即拒)。目标为放任:其余挂起全部放行
+// (不带目录授权:放任档越界目录不再记入本会话授权);不打扰:执行前检查规则判 allow 的放行,其余按不打扰档拒绝(这一档不该有等人的卡,
+// 原生对同类调用也是拒绝);接受编辑:全部留着(原生会怎么判由命令行定,强制确认卡更不能代答)。逐步确认、规划、自动照旧用 autoDecide;
+// 挂起记录缺 decisionReasonType 的(不知道命令行为什么问)按越界处理,不会被自动放行。返回值同 autoDecide。导出仅为可单测。
+const UNKNOWN_ASK_BOUNDARY = '(命令行询问原因未知,按越界处理)';
+export function rejudgePendingForMode(mode, r, { thirdParty = false } = {}) {
+  const toolName = r?.toolName;
+  if (toolName === 'AskUserQuestion') return null;
+  if (toolName === 'ExitPlanMode') return autoDecide(mode, toolName, r.toolInput, null);
+  if (mode === 'bypassPermissions') return { decision: 'allow' };
+  if (mode === 'dontAsk') {
+    const v = nativeModeHookDecision({ mode, toolName, toolInput: r.toolInput, mcpAutoApproved: mcpAutoApproved(String(toolName || '')) });
+    return v?.decision === 'allow' ? { decision: 'allow' } : { decision: 'deny', reason: DONT_ASK_DENY_REASON };
+  }
+  if (mode === 'acceptEdits') return null;
+  const boundary = r.blockedPath || (r.decisionReasonType ? null : UNKNOWN_ASK_BOUNDARY);
+  return autoDecide(mode, toolName, r.toolInput, boundary, { thirdParty });
+}
+
 export function permissionModeMismatch(guiMode, effective) {
   if (typeof effective !== 'string' || !effective) return null; // 旧版 CLI 不带该字段:不凭空判定
   if (guiMode !== 'auto' && guiMode !== 'plan') return null;
@@ -4520,7 +4556,7 @@ async function respondPermissionModeSwitch(res, sessionId, mode, switchKey) {
   const tpForRejudge = mode === 'auto' && !settingsProviderIsOfficial();
   if (delivered > 0 || attempted === 0) {
     try {
-      resolvePendingForSession(sessionId, (r) => autoDecide(mode, r.toolName, r.toolInput, r.blockedPath || null, { thirdParty: tpForRejudge }));
+      resolvePendingForSession(sessionId, (r) => rejudgePendingForMode(mode, r, { thirdParty: tpForRejudge }));
     } catch {}
   }
   // 有进程却一个都没收下 = 切档失败,如实回 409 带 CLI 原文(前端据此回滚档位并显示原因);

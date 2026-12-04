@@ -1,0 +1,126 @@
+#!/usr/bin/env node
+// r225 T5:canUseTool 原生三档分支(强制确认 forcedConfirm、noAlways、decisionReasonType 进挂起记录)、应答接口对强制确认卡要求
+// userConfirmed(否则 409、卡保留)、切档重裁 rejudgePendingForMode(方案 9.3)。按对外可观察的结果断言:交给命令行的决定、接口应答、挂起列表、日志。
+// node tests/unit/check-r225-forced-confirm.mjs
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const fakeHome = mkdtempSync(join(tmpdir(), 'cgui-r225-fc-home-'));
+const realHome = process.env.HOME;
+mkdirSync(join(fakeHome, '.claude', 'gui'), { recursive: true });
+writeFileSync(join(fakeHome, '.claude', 'gui', 'mcp-autoapprove.json'), JSON.stringify(['r225a']));
+process.env.HOME = fakeHome;
+
+const chat = await import(join(root, 'server/routes/chat.js'));
+const permMod = await import(join(root, 'server/routes/permissions.js'));
+const { default: express } = await import('express');
+const app = express();
+app.use(express.json());
+app.use('/api', permMod.default);
+const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+const API = `http://127.0.0.1:${server.address().port}/api`;
+const pendingList = async () => (await (await fetch(`${API}/permissions/pending`)).json()).items;
+const respond = async (item, body) => {
+  const r = await fetch(`${API}/permissions/respond/${item.id}`, { method: 'POST', headers: { 'content-type': 'application/json', 'X-CGUI-Nonce': item.nonce }, body: JSON.stringify(body) });
+  return { status: r.status, body: await r.json().catch(() => null) };
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const waitItem = async (pred) => { for (let i = 0; i < 100; i += 1) { const it = (await pendingList()).find(pred); if (it) return it; await sleep(20); } return null; };
+let failed = 0;
+const check = async (name, fn) => {
+  try { await fn(); console.log(`  ✓ ${name}`); } catch (e) { failed += 1; console.log(`  ✗ ${name}\n      ${String(e.message).split('\n')[0]}`); }
+};
+const warns = [];
+const realWarn = console.warn;
+console.warn = (...a) => { warns.push(a.join(' ')); };
+let seq = 0;
+const mkSlot = (guiMode) => ({ guiMode, sessionId: `sid-fc-${++seq}`, cwd: '/w', listeners: new Set(), earlyLines: [], exitCode: null });
+
+await check('接受编辑 + rm:强制确认卡(forcedConfirm / noAlways / decisionReasonType 进挂起记录);不带 userConfirmed 的应答 409、卡保留、有日志;界面点允许后放行且不写规则', async () => {
+  const slot = mkSlot('acceptEdits');
+  const p = chat.makeCanUseTool(slot)('Bash', { command: 'rm victim.txt' }, { toolUseID: 'tu1', decisionReasonType: 'hook', decisionReason: '「接受编辑」档:删除或破坏文件的命令需要确认' });
+  const item = await waitItem((i) => i.sessionId === slot.sessionId);
+  assert.ok(item, '应有挂起项');
+  assert.equal(item.forcedConfirm, true);
+  assert.equal(item.noAlways, true);
+  assert.equal(item.decisionReasonType, 'hook');
+  warns.length = 0;
+  const r1 = await respond(item, { decision: 'allow' });
+  assert.equal(r1.status, 409, '不带 userConfirmed 的 allow → 409');
+  assert.equal(r1.body?.code, 'USER_CONFIRM_REQUIRED');
+  assert.ok(warns.some((w) => w.includes('[r225]') && w.includes('userConfirmed')), '应有日志');
+  assert.equal((await respond(item, { decision: 'deny' })).status, 409, '不带 userConfirmed 的 deny 同样 409');
+  assert.equal((await respond(item, { decision: 'allow', userConfirmed: 'yes' })).status, 409, 'userConfirmed 必须是 true');
+  assert.ok((await pendingList()).some((i) => i.id === item.id), '409 之后卡保留');
+  const r2 = await respond(item, { decision: 'allow', userConfirmed: true, always: true });
+  assert.equal(r2.status, 200);
+  const out = await p;
+  assert.equal(out.behavior, 'allow');
+  assert.equal(out.updatedPermissions, undefined, '强制确认卡忽略「始终允许」,不回传任何规则');
+});
+await check('强制确认卡:用户点拒绝(带 userConfirmed)→ 交给命令行 deny', async () => {
+  const slot = mkSlot('acceptEdits');
+  const p = chat.makeCanUseTool(slot)('Bash', { command: 'rm -rf dd' }, { toolUseID: 'tu2' });
+  const item = await waitItem((i) => i.sessionId === slot.sessionId);
+  assert.equal((await respond(item, { decision: 'deny', userConfirmed: true })).status, 200);
+  const out = await p;
+  assert.equal(out.behavior, 'deny');
+  assert.equal(out.message, '用户拒绝执行该命令');
+});
+await check('接受编辑:危险命令清单其余项(命令行询问时)同样强制确认;非删除命令(curl、sed -i)与写文件不强制,不经 autoDecide 自动放行', async () => {
+  for (const [tool, input, forced] of [['Bash', { command: 'git push --force origin main' }, true], ['Bash', { command: 'npm install x' }, true], ['Bash', { command: 'curl https://x' }, false], ['Bash', { command: "sed -i '' s/a/b/ s.txt" }, false], ['Write', { file_path: '/out/a.txt', content: 'A' }, false], ['WebFetch', { url: 'https://x.example/p' }, false]]) {
+    const slot = mkSlot('acceptEdits');
+    const p = chat.makeCanUseTool(slot)(tool, input, { toolUseID: 'tu3', decisionReasonType: 'other', ...(tool === 'Write' ? { blockedPath: '/out/a.txt' } : {}) });
+    const item = await waitItem((i) => i.sessionId === slot.sessionId);
+    assert.ok(item, `${tool} ${JSON.stringify(input)}:应弹卡(原生档不再自动放行)`);
+    assert.equal(item.forcedConfirm === true, forced, `${tool} ${input.command || ''}:forcedConfirm`);
+    assert.equal((await respond(item, { decision: 'deny', userConfirmed: true })).status, 200);
+    assert.equal((await p).behavior, 'deny');
+  }
+});
+await check('普通卡不受影响:不带 userConfirmed 的应答照常生效(白名单代答)', async () => {
+  const slot = mkSlot('default');
+  const p = chat.makeCanUseTool(slot)('Write', { file_path: '/w/a.txt', content: 'x' }, { toolUseID: 'tu4', decisionReasonType: 'other' });
+  const item = await waitItem((i) => i.sessionId === slot.sessionId);
+  assert.equal(item.forcedConfirm, undefined);
+  assert.equal((await respond(item, { decision: 'allow' })).status, 200);
+  assert.equal((await p).behavior, 'allow');
+});
+await check('rejudgePendingForMode:提问卡留着;放任全放行(不带目录授权);不打扰按执行前检查规则放行、其余拒绝;接受编辑全留着', async () => {
+  const j = chat.rejudgePendingForMode;
+  const R = (toolName, toolInput = {}, extra = {}) => ({ toolName, toolInput, decisionReasonType: 'other', ...extra });
+  for (const mode of ['acceptEdits', 'dontAsk', 'bypassPermissions', 'default', 'plan', 'auto']) assert.equal(j(mode, R('AskUserQuestion')), null, `${mode}:提问卡留着`);
+  assert.deepEqual(j('bypassPermissions', R('Bash', { command: 'rm x' }, { forcedConfirm: true })), { decision: 'allow' });
+  assert.deepEqual(j('bypassPermissions', R('Write', {}, { blockedPath: '/out/a' })), { decision: 'allow' }, '越界不再记入本会话授权');
+  assert.deepEqual(j('dontAsk', R('mcp__r225a__ping')), { decision: 'allow' }, 'MCP 名单放行');
+  assert.deepEqual(j('dontAsk', R('Read', { file_path: '/a' })), { decision: 'deny', reason: chat.DONT_ASK_DENY_REASON });
+  assert.deepEqual(j('dontAsk', R('Bash', { command: 'rm x' })), { decision: 'deny', reason: '当前为「不打扰」档:未预授权的操作一律拒绝。切换权限档位后重试。' });
+  for (const t of ['Bash', 'Write', 'Read', 'WebFetch', 'mcp__r225a__ping']) assert.equal(j('acceptEdits', R(t, { command: 'rm x' })), null, `接受编辑:${t} 留着`);
+  assert.deepEqual(j('acceptEdits', R('ExitPlanMode', { plan: 'x' })).decision, 'deny', '计划确认卡切出规划照旧拒绝');
+  assert.equal(j('plan', R('ExitPlanMode', { plan: 'x' })), null, '规划档计划确认卡留着');
+});
+await check('rejudgePendingForMode:逐步确认 / 规划 / 自动照旧用 autoDecide;缺 decisionReasonType 的按越界处理,不自动放行', async () => {
+  const j = chat.rejudgePendingForMode;
+  assert.deepEqual(j('plan', { toolName: 'Read', toolInput: { file_path: '/a' }, decisionReasonType: 'other' }), { decision: 'allow' }, '原因已知:规划档读类照旧放行');
+  assert.equal(j('plan', { toolName: 'Read', toolInput: { file_path: '/a' } }), null, '原因未知:按越界,留着');
+  assert.equal(j('default', { toolName: 'mcp__r225a__ping', toolInput: {} }), null, '原因未知的 MCP 名单工具也不自动放行');
+  assert.deepEqual(j('default', { toolName: 'mcp__r225a__ping', toolInput: {}, decisionReasonType: 'other' }), { decision: 'allow' }, '原因已知:照旧按名单放行');
+  assert.equal(j('plan', { toolName: 'Write', toolInput: { file_path: '/a/x.js' } }).decision, 'deny', '规划档写源文件照旧拒绝');
+});
+await check('切档接口改走 rejudgePendingForMode(源码锚,恰好一处)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(join(root, 'server/routes/chat.js'), 'utf8');
+  assert.equal((src.match(/resolvePendingForSession\(sessionId, \(r\) => rejudgePendingForMode\(mode, r, \{ thirdParty: tpForRejudge \}\)\);/g) || []).length, 1);
+});
+
+console.warn = realWarn;
+server.close();
+process.env.HOME = realHome;
+rmSync(fakeHome, { recursive: true, force: true });
+if (failed) { console.log(`check-r225-forced-confirm: ${failed} 项失败`); process.exit(1); }
+console.log('check-r225-forced-confirm: 全部通过');
+process.exit(0);
