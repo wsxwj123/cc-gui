@@ -116,6 +116,25 @@ await check('切档接口改走 rejudgePendingForMode(源码锚,恰好一处)', 
   const src = readFileSync(join(root, 'server/routes/chat.js'), 'utf8');
   assert.equal((src.match(/resolvePendingForSession\(sessionId, \(r\) => rejudgePendingForMode\(mode, r, \{ thirdParty: tpForRejudge \}\)\);/g) || []).length, 1);
 });
+await check('接受编辑:工作区外写文件(命令行只给 decisionReasonType=workingDir、不给 blockedPath)按文件路径弹工作区外卡;授权此目录 → addDirectories@session;其余档位与相对路径不派生', async () => {
+  const slot = mkSlot('acceptEdits');
+  const p = chat.makeCanUseTool(slot)('Write', { file_path: '/out/r225/a.txt', content: 'A' }, { toolUseID: 'tu-wd1', decisionReasonType: 'workingDir', decisionReason: 'Path is outside allowed working directories', suggestions: [{ type: 'addDirectories', directories: ['/out/r225'], destination: 'session' }] });
+  const item = await waitItem((i) => i.sessionId === slot.sessionId);
+  assert.equal(item?.blockedPath, '/out/r225/a.txt', '挂起记录应带派生的越界路径');
+  assert.equal((await respond(item, { decision: 'allow', authorizeDir: 'session', userConfirmed: true })).status, 200);
+  const res = await p;
+  assert.equal(res.behavior, 'allow');
+  assert.deepEqual(res.updatedPermissions, [{ type: 'addDirectories', directories: ['/out/r225'], destination: 'session' }]);
+  for (const [mode, input, why] of [['default', { file_path: '/out/r225/b.txt', content: 'B' }, '逐步确认档不派生'], ['acceptEdits', { file_path: 'rel/b.txt', content: 'B' }, '相对路径不派生']]) {
+    const s2 = mkSlot(mode);
+    const p2 = chat.makeCanUseTool(s2)('Write', input, { toolUseID: 'tu-wd2', decisionReasonType: 'workingDir' });
+    const it2 = await waitItem((i) => i.sessionId === s2.sessionId);
+    assert.ok(it2, `${why}:仍应弹卡`);
+    assert.equal(it2.blockedPath ?? null, null, why);
+    assert.equal((await respond(it2, { decision: 'deny', userConfirmed: true })).status, 200);
+    assert.equal((await p2).behavior, 'deny');
+  }
+});
 
 console.warn = realWarn;
 server.close();

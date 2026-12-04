@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { spawn, execFileSync } from 'child_process';
-import { dirname, join as pathJoin, isAbsolute, parse as pathParse } from 'node:path';
+import { dirname, join as pathJoin, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, statSync, writeFileSync, unlinkSync, readdirSync, watch, existsSync, mkdirSync, rmSync, createReadStream } from 'node:fs';
 import { readFile, readdir, access } from 'node:fs/promises';
@@ -1707,6 +1707,8 @@ async function runPreToolUseGuard(slot, input, toolUseID) {
 // ②–④ 抛错:接受编辑档转询问,第三方照旧按询问,其余交给命令行(与所选档一致)。每个返回形态由 check-r225-native-hook 逐字钉住:
 // 形态写错会被命令行当成空答复而放行。
 export const PRE_TOOL_USE_MATCHER_TIMEOUT_S = 30;
+// r225 安全:全局可读的只读允许规则。「//」开头是绝对路径写法,「//**」= 本机任意绝对路径;只放行读取工具,写入照常按工作区边界询问。
+export const GLOBAL_READ_ALLOW_RULE = 'Read(//**)';
 export const HOOK_REASON_XS_GUARD_FAILED = '跨会话检查没有完成,本次调用未执行';
 export const HOOK_REASON_RULES_ERROR = '执行前检查出错,需要确认';
 export const HOOK_REASON_ELEVATION = '命令行报告的权限档位比界面宽';
@@ -1747,6 +1749,11 @@ function watchHookTimeout(slot, signal, toolName, toolUseID) {
   return () => { try { signal.removeEventListener('abort', onAbort); } catch {} };
 }
 
+// 调用里的绝对文件路径(Write / Edit / MultiEdit / Read 用 file_path,NotebookEdit 用 notebook_path);认不出返回 null。
+function inputFilePath(input) {
+  const p = input && typeof input === 'object' ? (input.file_path ?? input.notebook_path) : null;
+  return typeof p === 'string' && p && isAbsolute(p) ? p : null;
+}
 // 档位读出错(取值器抛错)按「认不出档位」处理:不算原生档,规则阶段走出错分支。
 function readGuiMode(slot) {
   try { return { mode: slot.guiMode, error: null }; } catch (e) { return { mode: null, error: e }; }
@@ -1837,9 +1844,12 @@ export function makeCanUseTool(slot) {
     if (preAllowed && preAllowed.hook === runtimeHooks.sessionOptions && preAllowed.names.has(toolName)) {
       return { behavior: 'allow', updatedInput: input };
     }
-    const boundary = typeof opts.blockedPath === 'string' && opts.blockedPath ? opts.blockedPath : null;
     // r225:decisionReasonType(命令行为什么问,开发包类型声明里没有、运行时有)记进挂起记录,切档重裁据此认「原因不明」的请求。
     const decisionReasonType = typeof opts.decisionReasonType === 'string' && opts.decisionReasonType ? opts.decisionReasonType : null;
+    // r225:命令行对工作区外的写文件(Write / Edit 等)不给 blockedPath,只给 decisionReasonType='workingDir'(2.1.334 实测)。
+    // 「接受编辑」档据此取调用里的绝对文件路径当越界路径,弹工作区外路径卡;「授权此目录」回 addDirectories@session。其余档位不变。
+    const boundary = (typeof opts.blockedPath === 'string' && opts.blockedPath ? opts.blockedPath : null)
+      || (decisionReasonType === 'workingDir' && readGuiMode(slot).mode === 'acceptEdits' ? inputFilePath(input) : null);
     const ask = (extra = {}) => requestPermission({
       toolName, toolInput: input, sessionId: slot.sessionId, cwd: slot.cwd,
       blockedPath: boundary, decisionReason: opts.decisionReason || null, toolUseID: opts.toolUseID || null,
@@ -2884,18 +2894,11 @@ async function handleChatPost(req, res) {
   // (addDirectories 经 updatedPermissions 回传,session 级或永久写 settings.json)。
   // CO-1:① 用 homedir() 而非 process.env.HOME——Windows 上 HOME 为空(它用 USERPROFILE),
   //   原写法导致 Windows 家目录都没加进可读范围,读任何本地文件都被挡。
-  //   ② globalRead 时直接放开整盘"读"(posix 加 '/';win 加 cwd/home 所在盘根)——这是本地单用户
-  //   工具,用户明确要读本机文件;写入仍走 canUseTool(默认模式弹卡),故只放宽读、不放宽写,安全。
+  //   ② r225 安全:全局可读不再把盘根、家目录放进 additionalDirectories。原生「接受编辑」档对可访问目录里的编辑
+  //   (写文件、重定向、cp、mv、mkdir)一律直接放行,放进根目录等于整盘可写;进程又跨回合切档复用,任何档位起进程都不能放。
+  //   改用只读允许规则 GLOBAL_READ_ALLOW_RULE(见下方 options.allowedTools),写入照常按工作区边界询问。
+  //   用户自己加的目录(addDirs)、本会话「授权此目录」照旧按目录传。
   const dirSet = new Set();
-  if (globalRead) {
-    dirSet.add(homedir());
-    if (process.platform === 'win32') {
-      try { const r = pathParse(workingDir).root; if (r) dirSet.add(r); } catch {}
-      try { const r = pathParse(homedir()).root; if (r) dirSet.add(r); } catch {}
-    } else {
-      dirSet.add('/');
-    }
-  }
   if (Array.isArray(addDirs)) {
     for (const d of addDirs) if (typeof d === 'string' && isAbsolute(d)) dirSet.add(d);
   }
@@ -3544,6 +3547,8 @@ async function handleChatPost(req, res) {
   // 手动禁用的 MCP 工具:模型这一回合看不到它们(解决 paper-search crossref 噪音等)。
   const disallowedMcpTools = buildDisallowedMcpTools();
   if (disallowedMcpTools.length) options.disallowedTools = disallowedMcpTools;
+  // r225 安全:全局可读 = 只读允许规则(会话级,命令行参数来源),不放宽写。复用键里的 gr 照旧区分开关两种进程。
+  if (globalRead) options.allowedTools = [GLOBAL_READ_ALLOW_RULE];
   // 输入预测:每回合末 SDK 发一条 prompt_suggestion(在 result 之后,蹭父回合缓存;
   // 首轮/plan 模式/API 错误后 SDK 自己不发)。开启时消息泵的关流时序对应放宽。
   // 三态:用户显式 true/false 直接用,'auto' 按 provider 类别(第三方关、官方开)。

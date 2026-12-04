@@ -157,17 +157,21 @@ await check('C2', async () => {
   const dirs = readDirsOf(newest);
   assert.equal(dirs.includes(DISK_ROOT), false, `不带 globalRead 新起的进程不得放开整盘 ${DISK_ROOT},实际读取目录 ${JSON.stringify(dirs)}`);
   assert.equal(dirs.includes(HOME), false, `不带 globalRead 新起的进程不得放开 HOME,实际读取目录 ${JSON.stringify(dirs)}`);
+  assert.equal(newest?.options?.allowedTools, undefined, `不带 globalRead 新起的进程不得带只读允许规则,实际 ${JSON.stringify(newest?.options?.allowedTools)}`);
 });
 await settle('C2-收尾');
 
-// C3:首条不带、第二条 globalRead: true → 第二条不复用;新进程读取目录里有 "/"(posix;win32 为盘根)和 HOME
+// C3:首条不带、第二条 globalRead: true → 第二条不复用。
+// r225 安全修复改了这一条的后半:全局可读不再把 "/"(win32 为盘根)和 HOME 放进可访问目录(原生「接受编辑」档会把那里的写入一律放行),
+// 改为只读允许规则 options.allowedTools = ['Read(//**)'](方案 9.10-14)。
 await check('C3', async () => {
   const { r2, newProcs, newest } = await sendPair({}, { globalRead: true });
   assert.notEqual(r2.body.reused, true, `首条不带、第二条 true:第二条不得复用,应答 ${JSON.stringify(r2.body)}`);
   assert.equal(newProcs, 1, '首条不带、第二条 true:第二条应新起恰好一个进程');
   const dirs = readDirsOf(newest);
-  assert.equal(dirs.includes(DISK_ROOT), true, `globalRead: true 新起的进程应放开整盘 ${DISK_ROOT},实际读取目录 ${JSON.stringify(dirs)}`);
-  assert.equal(dirs.includes(HOME), true, `globalRead: true 新起的进程应放开 HOME,实际读取目录 ${JSON.stringify(dirs)}`);
+  assert.equal(dirs.includes(DISK_ROOT), false, `globalRead: true 不得把整盘 ${DISK_ROOT} 放进可访问目录,实际 ${JSON.stringify(dirs)}`);
+  assert.equal(dirs.includes(HOME), false, `globalRead: true 不得把 HOME 放进可访问目录,实际 ${JSON.stringify(dirs)}`);
+  assert.deepEqual(newest?.options?.allowedTools, ['Read(//**)'], `globalRead: true 应带只读允许规则,实际 ${JSON.stringify(newest?.options?.allowedTools)}`);
 });
 await settle('C3-收尾');
 

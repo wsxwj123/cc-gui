@@ -114,8 +114,9 @@ const BASE_KEYS = ['abortController', 'additionalDirectories', 'allowDangerously
   'settingSources', 'stderr', 'supportedDialogKinds', 'systemPrompt', 'thinking'];
 const EXPECTED = {
   S1: {
-    keys: [...BASE_KEYS, 'effort', 'maxBudgetUsd'].sort(),
-    data: {"additionalDirectories":["/","<TMP>/home"],"agentProgressSummaries":true,"allowDangerouslySkipPermissions":true,"canUseTool":"function","cwd":"<TMP>/work","effort":"high","forwardSubagentText":true,"includePartialMessages":true,"maxBudgetUsd":3,"model":"r151b-model","onElicitation":"function","onProcessSpawned":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"default","settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=4127 sha=2bd7bc4a45b1975e"},"thinking":{"type":"adaptive","display":"summarized"}},
+    // r225 安全修复:全局可读不再把 "/"、家目录放进可访问目录,改为只读允许规则 allowedTools: ['Read(//**)']。
+    keys: [...BASE_KEYS, 'allowedTools', 'effort', 'maxBudgetUsd'].sort(),
+    data: {"additionalDirectories":[],"agentProgressSummaries":true,"allowDangerouslySkipPermissions":true,"allowedTools":["Read(//**)"],"canUseTool":"function","cwd":"<TMP>/work","effort":"high","forwardSubagentText":true,"includePartialMessages":true,"maxBudgetUsd":3,"model":"r151b-model","onElicitation":"function","onProcessSpawned":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"default","settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=4127 sha=2bd7bc4a45b1975e"},"thinking":{"type":"adaptive","display":"summarized"}},
   },
   S2: {
     keys: [...BASE_KEYS, 'promptSuggestions', 'resume'].sort(), // promptSuggestions 没传 = 'auto',官方端点下为开

@@ -187,19 +187,21 @@ try {
   const EXTRA = join(TMP, 'extra');
   mkdirSync(EXTRA, { recursive: true });
   const dirsOf = (c) => c?.options?.additionalDirectories || [];
+  // r225 安全修复:全局可读不再把 HOME、盘根放进可访问目录,改由只读允许规则 Read(//**) 表达;「开着全盘读取」按这条规则认。
+  const readsAll = (c) => (c?.options?.allowedTools || []).includes('Read(//**)');
   const wide = { globalRead: true, addDirs: [EXTRA], maxBudgetUsd: 5 };
   // 3a) 服务端还没收到界面的设置:全盘读取按关、附加目录按空,其余全局项退回档案里上次发送的值
   const TD = mk('目标 TD 没同步');
   const n0 = calls.length;
   await offTurn(TD, 'bypassPermissions', wide);
   const userD = coldCallsFor(TD, n0)[0];
-  ok(dirsOf(userD).includes(HOME) && dirsOf(userD).includes(EXTRA), `前置:上次发送开着全盘读取、带附加目录(${JSON.stringify(dirsOf(userD))})`);
+  ok(readsAll(userD) && dirsOf(userD).includes(EXTRA), `前置:上次发送开着全盘读取、带附加目录(${JSON.stringify(dirsOf(userD))})`);
   await setInbound([TD]);
   const n1 = calls.length;
   eq((await send(sBy, [TD], 'R151C 没同步')).results.map((x) => x.delivery), ['auto'], '没同步:照常 auto');
   await waitStatus((await lastTo(TD)).id, 'done', 15_000);
   const [autoD] = coldCallsFor(TD, n1);
-  ok(!!autoD && ![HOME, EXTRA, '/'].some((d) => dirsOf(autoD).includes(d)), `没同步到:全盘读取按关、附加目录按空(${JSON.stringify(dirsOf(autoD))})`);
+  ok(!!autoD && !readsAll(autoD) && ![HOME, EXTRA, '/'].some((d) => dirsOf(autoD).includes(d)), `没同步到:全盘读取按关、附加目录按空(${JSON.stringify(dirsOf(autoD))})`);
   eq(autoD.options.maxBudgetUsd, 5, '没同步到:花费上限退回档案里上次发送的值');
   // 3b) 同步接口:界面实例标识 uiId 加六个键都要给、类型对、不能有别的键
   const SEND_SETTINGS_ERR = '请求体须为 { uiId, globalRead, addDirs, maxBudgetUsd, keepAlive, promptSuggestions, genui }，七个键都要给，不能带其它键（uiId 为 8–64 个字母、数字、- 或 _）';
@@ -225,7 +227,7 @@ try {
   eq((await send(sBy, [TE], 'R151C 同步后')).results.map((x) => x.delivery), ['auto'], '同步后:照常 auto');
   await waitStatus((await lastTo(TE)).id, 'done', 15_000);
   const [autoE] = coldCallsFor(TE, n2);
-  ok(!!autoE && ![HOME, EXTRA, '/'].some((d) => dirsOf(autoE).includes(d)), `关掉全盘读取、去掉附加目录后:冷启的内部回合不带它们(${JSON.stringify(dirsOf(autoE))})`);
+  ok(!!autoE && !readsAll(autoE) && ![HOME, EXTRA, '/'].some((d) => dirsOf(autoE).includes(d)), `关掉全盘读取、去掉附加目录后:冷启的内部回合不带它们(${JSON.stringify(dirsOf(autoE))})`);
   ok(!autoE.options.maxBudgetUsd, '花费上限取界面当前值(已清空)');
   // 3d) 有存活进程、设置与它起进程时相同:照常在现有进程里处理
   const live = { globalRead: true, addDirs: [], maxBudgetUsd: null, keepAlive: true, promptSuggestions: false, genui: true };
@@ -292,7 +294,7 @@ try {
     ok(!!c, `${text}:冷启了内部回合`);
     return c;
   };
-  const seen = (c) => [HOME, EXTRA, EXTRA2, EXTRA3].map((d) => dirsOf(c).includes(d));
+  const seen = (c) => [readsAll(c), ...[EXTRA, EXTRA2, EXTRA3].map((d) => dirsOf(c).includes(d))];
   const putAgo = async (ms, body, what) => { // 把这次同步记在 ms 毫秒之前(只在这一次请求期间平移 Date.now)
     const realNow = Date.now;
     Date.now = () => realNow() - ms;
@@ -348,13 +350,13 @@ try {
   await profiled(TJ, 'bypassPermissions', { globalRead: true, keepAlive: true, promptSuggestions: false, genui: true });
   await setInbound([TJ]);
   const pidJ = slotOf(TJ).pid;
-  ok(dirsOf(coldCallsFor(TJ, nJ0)[0]).includes(HOME), '前置:存活进程起的时候开着全盘读取');
+  ok(readsAll(coldCallsFor(TJ, nJ0)[0]), '前置:存活进程起的时候开着全盘读取');
   eq((await put({ uiId: U0, ...liveWide, globalRead: false })).status, 200, '前置:界面关掉全盘读取');
   const nJ = calls.length;
   eq((await send(sBy2, [TJ], 'R151C 设置变窄之后')).results.map((x) => x.delivery), ['auto'], '设置变窄之后照常 auto');
   await waitStatus((await lastTo(TJ)).id, 'done', 20_000);
   const coldJ = coldCallsFor(TJ, nJ);
-  ok(coldJ.length === 1 && !dirsOf(coldJ[0]).includes(HOME), `不复用按更宽设置起的存活进程:按此刻的设置新起、不带全盘读取(冷启 ${coldJ.length} 次)`);
+  ok(coldJ.length === 1 && !readsAll(coldJ[0]), `不复用按更宽设置起的存活进程:按此刻的设置新起、不带全盘读取(冷启 ${coldJ.length} 次)`);
   ok(slotOf(TJ)?.pid !== pidJ, '换了新进程');
   // 7b) 总开关关着:PUT /api/xsession/send-settings → 409 XS_DISABLED
   const prefsOn = readFileSync(PREFS, 'utf8');
