@@ -288,7 +288,24 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.473">v0.2.473</a></b>(2026-12-04)· 优化 1 条 · 修复 1 条 · 提示 4 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.474">v0.2.474</a></b>(2026-12-04)· 修复 1 条 · 提示 1 条</summary>
+
+**修复**
+
+<details><summary>连不上谷歌字体服务、请求又迟迟没有回应时，打开应用后首页一直空白</summary>
+
+界面用到的三种字体（Newsreader、DM Sans、JetBrains Mono）改为随应用自带，打开首页不再向任何外部地址发请求；字体外观不变。
+
+</details>
+
+**提示**
+
+- 安装包约增大 500KB（字体文件与字体的开源许可证）。
+
+</details>
+
+<details>
+<summary><b>v0.2.473</b>(2026-12-04)· 优化 1 条 · 修复 1 条 · 提示 4 条</summary>
 
 **优化**
 
