@@ -121,6 +121,8 @@ await check('接受编辑:工作区外写文件(命令行只给 decisionReasonTy
   const p = chat.makeCanUseTool(slot)('Write', { file_path: '/out/r225/a.txt', content: 'A' }, { toolUseID: 'tu-wd1', decisionReasonType: 'workingDir', decisionReason: 'Path is outside allowed working directories', suggestions: [{ type: 'addDirectories', directories: ['/out/r225'], destination: 'session' }] });
   const item = await waitItem((i) => i.sessionId === slot.sessionId);
   assert.equal(item?.blockedPath, '/out/r225/a.txt', '挂起记录应带派生的越界路径');
+  assert.deepEqual(item?.authDirs, ['/out/r225'], '挂起记录应带要授权的目录(命令行建议优先)');
+  assert.equal(item?.authDirRefused, undefined);
   assert.equal((await respond(item, { decision: 'allow', authorizeDir: 'session', userConfirmed: true })).status, 200);
   const res = await p;
   assert.equal(res.behavior, 'allow');
@@ -134,6 +136,24 @@ await check('接受编辑:工作区外写文件(命令行只给 decisionReasonTy
     assert.equal((await respond(it2, { decision: 'deny', userConfirmed: true })).status, 200);
     assert.equal((await p2).behavior, 'deny');
   }
+});
+await check('安全修复三:要授权的目录是根目录(或家目录)→ 挂起记录标拒绝;仍带 authorizeDir 应答也不回传目录授权,按仅本次允许并记日志', async () => {
+  const slot = mkSlot('acceptEdits');
+  const before = warns.length;
+  const p = chat.makeCanUseTool(slot)('Write', { file_path: '/r225-root-file.txt', content: 'x' }, { toolUseID: 'tu-root', decisionReasonType: 'workingDir' });
+  const item = await waitItem((i) => i.sessionId === slot.sessionId);
+  assert.deepEqual([item?.authDirs, item?.authDirRefused], [['/'], true]);
+  assert.equal((await respond(item, { decision: 'allow', authorizeDir: 'permanent', userConfirmed: true })).status, 200);
+  const res = await p;
+  assert.equal(res.behavior, 'allow');
+  assert.equal(res.updatedPermissions, undefined, '不得回传目录授权');
+  assert.ok(warns.slice(before).some((w) => w.includes('[r225]') && w.includes('仅本次允许')), '应记日志');
+  const s2 = mkSlot('acceptEdits');
+  const p2 = chat.makeCanUseTool(s2)('Write', { file_path: join(fakeHome, 'a.txt'), content: 'x' }, { toolUseID: 'tu-home', decisionReasonType: 'workingDir' });
+  const it2 = await waitItem((i) => i.sessionId === s2.sessionId);
+  assert.equal(it2?.authDirRefused, true, '家目录同样拒绝');
+  assert.equal((await respond(it2, { decision: 'deny', userConfirmed: true })).status, 200);
+  assert.equal((await p2).behavior, 'deny');
 });
 
 console.warn = realWarn;

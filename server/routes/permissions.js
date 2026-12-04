@@ -148,7 +148,7 @@ export function requestUserDialog({ dialogKind, payload, toolUseID, sessionId, c
  * resolve 值: { decision:'allow'|'deny', reason?, updatedInput?, always?, authorizeDir? }
  * blockedPath:SDK canUseTool 第三参透传的沙箱越界路径 → 前端渲染"越界访问"卡。
  */
-export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, decisionReason, toolUseID, mustPrompt, forcedConfirm, noAlways, decisionReasonType }) {
+export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, decisionReason, toolUseID, mustPrompt, forcedConfirm, noAlways, decisionReasonType, authDirs, authDirRefused }) {
   return new Promise((resolve) => {
     const id = randomUUID();
     const request = {
@@ -170,6 +170,9 @@ export function requestPermission({ toolName, toolInput, sessionId, cwd, blocked
       ...(forcedConfirm === true ? { forcedConfirm: true } : {}),
       ...(noAlways === true ? { noAlways: true } : {}),
       ...(typeof decisionReasonType === 'string' && decisionReasonType ? { decisionReasonType } : {}),
+      // r225 安全修复三:工作区外路径卡上「授权此目录」实际要授权的目录(服务端算好,前端只显示);authDirRefused=根目录或家目录,不允许整体授权。
+      ...(Array.isArray(authDirs) && authDirs.length ? { authDirs: [...authDirs] } : {}),
+      ...(authDirRefused === true ? { authDirRefused: true } : {}),
     };
     const nonce = mintNonce();
     pending.set(id, { request, nonce, resolve });

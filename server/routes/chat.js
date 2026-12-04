@@ -11,7 +11,7 @@ import { query, AbortError } from '@anthropic-ai/claude-agent-sdk';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence } from '../services/session-reader.js';
 import { dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
-import { buildAlwaysAllowUpdates, buildDirAuthUpdates } from '../utils/permission-rules.js';
+import { buildAlwaysAllowUpdates, resolveDirAuthTarget } from '../utils/permission-rules.js';
 import { stripInheritedProviderEnv } from '../utils/provider-env.js';
 import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce } from '../utils/claude-resolver.js';
 import { winCmdSpawnSpec, spawnViaCmdExe } from '../utils/win-cmd.js';
@@ -1850,10 +1850,12 @@ export function makeCanUseTool(slot) {
     // 「接受编辑」档据此取调用里的绝对文件路径当越界路径,弹工作区外路径卡;「授权此目录」回 addDirectories@session。其余档位不变。
     const boundary = (typeof opts.blockedPath === 'string' && opts.blockedPath ? opts.blockedPath : null)
       || (decisionReasonType === 'workingDir' && readGuiMode(slot).mode === 'acceptEdits' ? inputFilePath(input) : null);
+    // r225 安全修复三:「授权此目录」实际授权的目录(命令行建议优先,否则规范化推出);根目录或家目录不允许整体授权。放进挂起记录给卡片显示。
+    const dirAuth = boundary ? resolveDirAuthTarget({ blockedPath: boundary, toolName, cwd: slot.cwd, suggestions: opts.suggestions, home: homedir() }) : null;
     const ask = (extra = {}) => requestPermission({
       toolName, toolInput: input, sessionId: slot.sessionId, cwd: slot.cwd,
       blockedPath: boundary, decisionReason: opts.decisionReason || null, toolUseID: opts.toolUseID || null,
-      decisionReasonType, ...extra,
+      decisionReasonType, ...(dirAuth ? { authDirs: dirAuth.dirs, authDirRefused: dirAuth.refused } : {}), ...extra,
       // r151a 审查 M1:第三方 auto 档上交的调用(含审核连拦后上交)必须弹卡,前端白名单不得代为放行。按发请求时的档位判。
       mustPrompt: thirdPartyAutoMustPrompt({ thirdParty: slot.thirdPartyProvider === true, mode: slot.guiMode }),
     });
@@ -1870,9 +1872,11 @@ export function makeCanUseTool(slot) {
         out.decisionClassification = 'user_permanent';
       }
       if (boundary && r.authorizeDir) {
-        let isDir = null;
-        try { isDir = statSync(boundary).isDirectory(); } catch {}
-        updates.push(...buildDirAuthUpdates(boundary, { permanent: r.authorizeDir === 'permanent', isDir }));
+        if (!dirAuth || dirAuth.refused) {
+          console.warn(`[r225] 「授权此目录」的目录是根目录或家目录(或推不出),不回传目录授权,按仅本次允许处理:${toolName} ${(dirAuth?.dirs || []).join(', ') || boundary}`);
+        } else {
+          updates.push({ type: 'addDirectories', directories: [...dirAuth.dirs], destination: r.authorizeDir === 'permanent' ? 'userSettings' : 'session' });
+        }
       }
       if (updates.length) {
         out.updatedPermissions = updates;

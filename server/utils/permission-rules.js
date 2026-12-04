@@ -1,7 +1,8 @@
 // canUseTool 的 PermissionResult.updatedPermissions 构造(纯函数,单测覆盖:
 // npm run test:permissions)。规则最终由 CLI 自己写入 ~/.claude/settings.json 的
 // permissions.allow —— GUI 不直接改文件,与终端 CLI 天然互通(同一存储、同一写入方)。
-import { dirname, extname } from 'node:path';
+import path, { dirname, extname } from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
 
 /**
  * "始终允许" → 权限规则更新。
@@ -47,4 +48,55 @@ export function buildDirAuthUpdates(blockedPath, { permanent = false, isDir = nu
   const asDir = isDir === null ? extname(p) === '' : !!isDir;
   const dir = asDir ? p : dirname(p);
   return [{ type: 'addDirectories', directories: [dir], destination: permanent ? 'userSettings' : 'session' }];
+}
+
+// ── r225 安全修复三:「授权此目录」授权的目录要规范、看得见,不能是根目录或家目录 ────────────────────────
+const WRITE_FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+
+// 存在的最近一级取真实路径(解开软链接),再接上不存在的那几级;整条都取不到真实路径时原样返回。
+function realpathNearest(p, pathApi, realpath) {
+  const tail = [];
+  for (let cur = p; ;) {
+    try { const r = realpath(cur); return tail.length ? pathApi.join(r, ...tail.reverse()) : r; } catch {}
+    const parent = pathApi.dirname(cur);
+    if (parent === cur) return p;
+    tail.push(pathApi.basename(cur));
+    cur = parent;
+  }
+}
+
+/** 是否文件系统根目录(含 Windows 盘根、UNC 共享根),或(给了 home 时)家目录本身。先 resolve 再比;Windows 不分大小写。 */
+export function isRootOrHomeDir(dir, home, pathApi = path) {
+  if (typeof dir !== 'string' || !dir) return true;
+  const fold = (p) => (pathApi.sep === '\\' ? p.toLowerCase() : p);
+  const d = pathApi.resolve(dir);
+  if (fold(pathApi.parse(d).root) === fold(d)) return true;
+  return typeof home === 'string' && !!home && fold(d) === fold(pathApi.resolve(home));
+}
+
+/**
+ * 「授权此目录」要授权的目录。优先用命令行建议里 addDirectories 的目录;没有时按越界路径推:相对路径按会话工作目录解析,
+ * 写文件类工具一律取所在目录(不按扩展名猜),其余工具是已存在的目录取它本身、否则取所在目录,再取存在的最近一级的真实路径。
+ * 任一目录(原样或解开软链接后)是文件系统根目录或家目录本身 → refused(不允许整体授权);推不出目录同样 refused。
+ * fsApi / pathApi 可注入(单测用 path.win32 测盘根)。返回 { dirs, refused }。
+ */
+export function resolveDirAuthTarget({ blockedPath, toolName, cwd, suggestions, home, pathApi = path, fsApi = { realpathSync, statSync } } = {}) {
+  const real = (p) => realpathNearest(pathApi.resolve(p), pathApi, fsApi.realpathSync);
+  let dirs = [];
+  for (const s of Array.isArray(suggestions) ? suggestions : []) {
+    if (s?.type !== 'addDirectories' || !Array.isArray(s.directories)) continue;
+    for (const d of s.directories) if (typeof d === 'string' && pathApi.isAbsolute(d) && !dirs.includes(d)) dirs.push(d);
+  }
+  if (!dirs.length) {
+    const raw = typeof blockedPath === 'string' ? blockedPath : '';
+    const base = typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : null;
+    if (!raw || (!pathApi.isAbsolute(raw) && !base)) return { dirs: [], refused: true };
+    const abs = base ? pathApi.resolve(base, raw) : pathApi.resolve(raw);
+    let isDir = false;
+    if (!WRITE_FILE_TOOLS.has(toolName)) { try { isDir = fsApi.statSync(abs).isDirectory(); } catch {} }
+    dirs = [real(isDir ? abs : pathApi.dirname(abs))];
+  }
+  const homes = typeof home === 'string' && home ? [home, real(home)] : [null];
+  const refused = dirs.some((d) => [d, real(d)].some((x) => homes.some((h) => isRootOrHomeDir(x, h, pathApi))));
+  return { dirs, refused };
 }
