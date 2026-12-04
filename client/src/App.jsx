@@ -4843,9 +4843,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           const _sel = getLocalSession();
           const drainKey = queueKeyFor(_sel);
           const sameSession = pollSid ? drainKey === pollSid : _sel?.draftId === pollDraftId;
-          const head = (useStore.getState().messageQueue[drainKey] || [])[0];
+          // r223 质量审查第 5 条:队首按 firstDrainableIndex 取(跳过保留条目;已交付、在途、稍后重试的队首不算可排空),队首是已交付
+          // 条目时不再每 1.5 秒空起一次排空。
+          const drainList = useStore.getState().messageQueue[drainKey] || [];
+          const head = drainList[firstDrainableIndex(drainList)];
           const sawPidFinish = !!lastSeenPidRef.current; // 本 pane 看着这个回合跑完的
-          if (sameSession && head?.text && (!head.hidden || sawPidFinish) && !drainScheduled) {
+          if (sameSession && head && (!head.hidden || sawPidFinish) && !drainScheduled) {
             backgroundPidRef.current = null;
             drainScheduled = true; // 1.5s 的下一轮 poll 不许在这 50ms 里重复弹队(会打乱顺序)
             setTimeout(() => {

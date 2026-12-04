@@ -33,4 +33,14 @@ ok(drain.includes('deliver(key, { turnActive: true, pid, rollbackBusy: () => isR
 // 第 26 条:人工复核条目的「刷新核对」比对它交付过的全部编号。
 ok(callbackBody('refreshQueueEvidence').includes('reviewEvidenceUuids(item).some((id) => keys.has(id))'), '第 26 条:刷新核对用交付过的全部编号');
 
+// 代码质量审查第 5 条:轮询排空按 firstDrainableIndex 取队首,队首是已交付条目(或别的不可排空条目)时不空起排空。
+{
+  const at = app.indexOf('const sawPidFinish = !!lastSeenPidRef.current;');
+  ok(at > 0, '轮询排空块还在');
+  const around = app.slice(Math.max(0, at - 600), at + 400);
+  ok(!around.includes('messageQueue[drainKey] || [])[0]'), '质量审查第 5 条:不再取 list[0] 当队首');
+  ok(around.includes('const head = drainList[firstDrainableIndex(drainList)];')
+    && around.includes('if (sameSession && head && (!head.hidden || sawPidFinish) && !drainScheduled)'), '质量审查第 5 条:有可排空条目才起排空');
+}
+
 console.log(`check-r223-page-wiring: ${checks} checks passed`);
