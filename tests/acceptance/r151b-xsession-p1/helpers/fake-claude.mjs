@@ -22,6 +22,9 @@
 //                                不给 transcript 时只吐 result、会话记录里没有这条报错(与加这个选项之前完全相同)。
 //    {result:{…}}                以给定字段的 result 收场
 // 没写 result 的脚本,演完自动补一条成功的 result。
+// r223 起(按真命令行 2.1.334 的排队规则,参照 r223-native-queue/helpers/fake-claude.mjs 的一小部分):
+//   system/init 的能力表含 msg_lifecycle_v1 与 interrupt_cancel_queued_v1;带 uuid 的每条用户消息依次吐 command_lifecycle:收到即 queued,轮到它(上一回合 result 之后)started,这一回合 result 之后 completed;
+//   cancel_async_message 对还排在队里的回 cancelled:true 并吐 cancelled,否则 cancelled:false。回合进行中收到的消息(页面把排队消息交给命令行的 POST /api/chat/queue)排在队里,上一回合之后才处理。
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -129,7 +132,7 @@ async function runTurn(text) {
   if (m) { try { steps = JSON.parse(fs.readFileSync(path.join(CTL, 'scripts', `${m[1]}.json`), 'utf8')); } catch { steps = null; } }
   // 消息里带 "R151INIT:<档位>" 时,init 里报这个档位(造"请求的档位与 CLI 实际档位不一致")
   const im = /R151INIT:([A-Za-z]+)/.exec(text);
-  out({ type: 'system', subtype: 'init', session_id: sid, cwd: process.cwd(), model: MODEL, tools: ['Bash', 'Read', 'Edit'], mcp_servers: [], permissionMode: im ? im[1] : mode, uuid: crypto.randomUUID() });
+  out({ type: 'system', subtype: 'init', session_id: sid, cwd: process.cwd(), model: MODEL, tools: ['Bash', 'Read', 'Edit'], mcp_servers: [], permissionMode: im ? im[1] : mode, capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'], uuid: crypto.randomUUID() });
   appendJson('turns.jsonl', { at: stamp(), pid: process.pid, sid, mode, text: String(text).slice(0, 300) });
   if (/R151BERR/.test(text)) {
     out({ type: 'result', subtype: 'success', is_error: true, api_error_status: 400, session_id: sid, uuid: crypto.randomUUID(), result: 'R151B 回合出错', duration_ms: 10, num_turns: 1, total_cost_usd: 0, usage });
@@ -174,9 +177,16 @@ if (!interactive) {
 const queue = [];
 let running = false;
 // 消息里带 "R151EXIT" 时,这一回合结束后进程自己退出(只看启动环境的用例用它,免得常驻进程越积越多)
+const lifecycle = (uuid, state) => { if (uuid) out({ type: 'command_lifecycle', command_uuid: uuid, state, uuid: crypto.randomUUID(), session_id: sid }); };
 const pump = async () => {
   if (running) return; running = true;
-  while (queue.length) { const t = queue.shift(); await runTurn(t); if (/R151EXIT/.test(t)) { await sleep(400); process.exit(0); } }
+  while (queue.length) {
+    const { text: t, uuid } = queue.shift();
+    lifecycle(uuid, 'started');
+    await runTurn(t);
+    lifecycle(uuid, 'completed');
+    if (/R151EXIT/.test(t)) { await sleep(400); process.exit(0); }
+  }
   running = false;
 };
 const rl = readline.createInterface({ input: process.stdin });
@@ -192,13 +202,20 @@ rl.on('line', (line) => {
     const req = msg.request || {};
     appendJson('control.jsonl', { at: stamp(), pid: process.pid, sid, request: req });
     if (req.subtype === 'set_permission_mode' && typeof req.mode === 'string') mode = req.mode;
-    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
+    let response = {};
+    if (req.subtype === 'cancel_async_message') {
+      const i = queue.findIndex((q) => q.uuid && q.uuid === req.message_uuid);
+      if (i >= 0) { queue.splice(i, 1); lifecycle(req.message_uuid, 'cancelled'); response = { cancelled: true }; } else response = { cancelled: false };
+    }
+    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
     return;
   }
   if (msg.type !== 'user') return;
   const c = msg.message && msg.message.content;
   appendJson('inputs.jsonl', { at: stamp(), pid: process.pid, sid, cwd: process.cwd(), content: c === undefined ? null : c });
-  queue.push(typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => (b && b.text) || '').join('') : ''));
+  const uuid = typeof msg.uuid === 'string' && msg.uuid ? msg.uuid : null;
+  lifecycle(uuid, 'queued');
+  queue.push({ text: typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => (b && b.text) || '').join('') : ''), uuid });
   void pump();
 });
 rl.on('close', () => process.exit(0));

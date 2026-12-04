@@ -3,6 +3,14 @@
 // 只通过页面(输入框 / 排队栏 / 窗格 / 顶栏 / 停止键)、页面发出的 POST /api/chat(Playwright 记录请求体与发出时刻;拦截 / 回 409 / 断开用 page.route)、
 // GET /api/agents/active、会话文件、假命令行控制与观察文件做判断。
 // 约定:A = 排队消息所属会话;Q / Q1 / Q2 = 用户后来在看的别的会话;p1 = A 里发的第一条(占住回复);p2 / p3 = 回复进行中排进排队栏的消息。
+// r223 改:回合进行中排的消息改为交给命令行自带的队列(priority:'later'),由命令行在这一轮之后处理;页面不再在这一轮结束后用 POST /api/chat(queuedDrain)发出已交付的条目。
+//   V1–V5、V4a、V4b 原来断言「后台发出了 queuedDrain 请求」,现改为:命令行从标准输入恰好收到这条一次(带 later)、页面没有用 POST /api/chat 发过它、
+//   会话文件里恰好一条(进 A 不进 Q)、命令行开始处理它的时刻晚于上一轮结束(顺序不乱)、没有另起命令行进程(模型、权限用的是 A 原来那个进程的)。
+//   V2 里连排的两条由命令行合成一轮、一次回复(接口约定 3.9.3 栏头说明),同一条提问行里 p2 在前 p3 在后。
+// r223 改写:V6–V9 改为先造本地待发条目,再测后台排空
+//   造法同 W2:A 空闲时发 p2,请求先被快照拖住、窗格切到 Q,再把第一次 POST /api/chat 回 409(会话正忙)→ 消息退回排队栏成为本地待发(页面不认为 A 有在跑的回合,不会交给命令行队列),
+//   之后由后台排空带 queuedDrain 发出(接口约定 3.12:本地待发条目照改动前由后台排空发出)。各条原来的断言(后台请求个数、同一回合编号重发、切回按在场规则发出、「正在自动发出…」、刷新后不重发)照旧。
+// 仍然存在的后台发出路径(本次运行入队的本地待发条目,接口约定 3.12)由 V6–V10 与 W2 覆盖。
 //       会话池每条只用一次(回合跑完应用会改标题)。fixtures 里会话编号 → 用例的分配见各用例开头。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -36,7 +44,7 @@ const msg = (tag, what, mark) => `R196 ${tag} ${what} ${mark} 这条消息只属
 const waitDrains = async (rec, n, timeout = 15_000) => { await waitUntil(() => rec.drains().length >= n, { timeout }); return rec.drains(); };
 
 // ============================================================ V1 ============================================================
-test('V1 A 回复中排一条(带一张图)→ 结果出来后立刻切到 Q 不切回:10 秒内这条后台发进 A;Q 没有;切回 A 恰好 1 条用户消息 + 附件卡片 + 回复,排队栏已空', async ({ page }) => {
+test('V1 A 回复中排一条(带一张图)→ 结果出来后立刻切到 Q 不切回:这条由命令行在这一轮之后处理(恰好 1 次、页面没用 POST /api/chat 发);Q 没有;切回 A 恰好 1 条用户消息 + 附件卡片 + 回复,排队栏已空', async ({ page }) => {
   const A = POOL[0]; const Q = POOL[1];
   const p1 = msg('V1', '第一条(占住 A 的回复)', A.mark);
   const p2 = msg('V1', '排队消息(带图)', A.mark);
@@ -46,16 +54,19 @@ test('V1 A 回复中排一条(带一张图)→ 结果出来后立刻切到 Q 不
   const stored = await addImage(page, 'r196-v1.png');
   await queueMessage(page, p2);
   await finishTurn(A.sid);
-  setAuto(A.sid, 800);                       // 后台发出的那一轮让它自己走完
+  setAuto(A.sid, 800);                       // 命令行接着处理的那一轮让它自己走完
   await switchTo(page, Q.mark);              // 结果刚出来就切走,不再切回
-  const landed = await waitUntil(() => userLineCount(A.sid, p2) === 1, { timeout: 10_000, every: 250 });
-  expect(landed, `V1:A 的回合结束、用户已在 Q 之后 10 秒内,这条排队消息应已落进 A 的会话文件(现在 A 里 ${userLineCount(A.sid, p2)} 次;后台请求 ${rec.drains().length} 个)`).toBeTruthy();
-  const drains = rec.drains();
-  expect(drains.length, 'V1:带 queuedDrain 的后台请求应恰好 1 个').toBe(1);
-  expect(drains[0].body.sessionId, 'V1:后台请求的 sessionId 应是 A').toBe(A.sid);
-  expect(drains[0].body.queuedDrain, 'V1:后台请求体 queuedDrain 应为 true').toBe(true);
-  expect(String(drains[0].body.prompt), 'V1:后台请求的提示里应有附件引用(上传后的文件名)').toContain(stored);
-  expect(drains[0].panes, 'V1:发出时窗格应显示 Q 而不是 A').toEqual([Q.sid]);
+  const landed = await waitUntil(() => userLineCount(A.sid, p2) === 1, { timeout: 15_000, every: 250 });
+  const got = receivedOf(A.sid).filter((r) => r.text.includes(p2) || r.text.includes(stored));
+  expect(landed, `V1:A 的回合结束、用户已在 Q 之后 15 秒内,这条排队消息应已落进 A 的会话文件(现在 A 里 ${userLineCount(A.sid, p2)} 次;命令行收到 ${got.length} 次)`).toBeTruthy();
+  expect(got.length, 'V1:A 的命令行应恰好收到这条一次').toBe(1);
+  expect(got[0].priority, 'V1:这条应以 later 优先级交给命令行排队').toBe('later');
+  expect(got[0].text.includes(stored) || got[0].images >= 1, `V1:交给命令行的内容里应带这张图(文字里有上传后的文件名 ${stored},或带图片块;现在文字=${got[0].text.slice(0, 80)} 图片块=${got[0].images})`).toBe(true);
+  expect(rec.withText(p2).length, 'V1:页面不该用 POST /api/chat 发这条(已交给命令行排队)').toBe(0);
+  expect(rec.drains().length, 'V1:不该有带 queuedDrain 的后台请求').toBe(0);
+  const end1 = endOfRound(A.sid, p1); const start2 = roundsOf(A.sid).find((r) => r.ev === 'start' && String(r.text).includes(p2));
+  expect(end1 && start2 && start2.t >= end1.t, 'V1:命令行应在上一轮结束之后才开始处理这条').toBeTruthy();
+  expect(await paneKeys(page), 'V1:处理这条时窗格应显示 Q 而不是 A').toEqual([Q.sid]);
   expect(userLineCount(Q.sid, p2) + transcriptMentions(Q.sid, p2), 'V1:Q 的会话文件里不应有这条').toBe(0);
   expect(((await paneText(page, Q.sid)) || '').includes(p2), 'V1:Q 的窗格里不应出现这条').toBe(false);
 
@@ -68,7 +79,7 @@ test('V1 A 回复中排一条(带一张图)→ 结果出来后立刻切到 Q 不
 });
 
 // ============================================================ V2 ============================================================
-test('V2 两个窗格分别显示 Q1、Q2,A 不在任何窗格,A 排了两条 → 按顺序各发一次、都进 A;第二次发出时第一轮已结束', async ({ page }) => {
+test('V2 两个窗格分别显示 Q1、Q2,A 不在任何窗格,A 排了两条 → 命令行在这一轮之后把两条按顺序合成一轮处理(各收到一次、先 p2 后 p3、都进 A);页面没有用 POST /api/chat 发它们', async ({ page }) => {
   const A = POOL[2]; const Q1 = POOL[3]; const Q2 = POOL[4];
   const p1 = msg('V2', '第一条(占住 A 的回复)', A.mark);
   const p2 = msg('V2', '排队第一条', A.mark);
@@ -86,15 +97,19 @@ test('V2 两个窗格分别显示 Q1、Q2,A 不在任何窗格,A 排了两条 �
   await finishTurn(A.sid);
   setAuto(A.sid, 1200);
   const both = await waitUntil(() => userLineCount(A.sid, p2) === 1 && userLineCount(A.sid, p3) === 1, { timeout: 30_000, every: 300 });
-  expect(both, `V2:A 的会话文件里两条排队消息应各 1 次(p2=${userLineCount(A.sid, p2)} p3=${userLineCount(A.sid, p3)};后台请求 ${rec.drains().length} 个)`).toBeTruthy();
-  const drains = rec.drains();
-  expect(drains.map((d) => d.body.sessionId), 'V2:两次后台请求都应发给 A').toEqual([A.sid, A.sid]);
-  expect(drains.map((d) => (String(d.body.prompt).includes(p2) ? 'p2' : (String(d.body.prompt).includes(p3) ? 'p3' : '?'))), 'V2:两次后台请求应一前一后:先 p2 后 p3').toEqual(['p2', 'p3']);
-  const end2 = endOfRound(A.sid, p2);
-  expect(end2, 'V2:第一条后台消息那一轮应已结束').not.toBeNull();
-  expect(drains[1].t, 'V2:第二次发出时,第一条后台消息那一轮应已结束').toBeGreaterThanOrEqual(end2.t);
-  const order = readTranscript(A.sid).map((l) => JSON.stringify(l)).filter((s) => s.includes(p2) || s.includes(p3));
-  expect(order.findIndex((s) => s.includes(p2)) < order.findIndex((s) => s.includes(p3)), 'V2:会话文件里 p2 应在 p3 之前').toBe(true);
+  expect(both, `V2:A 的会话文件里两条排队消息应各 1 次(p2=${userLineCount(A.sid, p2)} p3=${userLineCount(A.sid, p3)};命令行收到 ${receivedOf(A.sid).length} 条)`).toBeTruthy();
+  const got = receivedOf(A.sid).filter((r) => r.text.includes(p2) || r.text.includes(p3));
+  expect(got.map((r) => (r.text.includes(p2) ? 'p2' : 'p3')), 'V2:命令行应各收到一次,先 p2 后 p3').toEqual(['p2', 'p3']);
+  expect(got.map((r) => r.priority), 'V2:两条都应以 later 优先级交给命令行').toEqual(['later', 'later']);
+  expect(rec.withText(p2).length + rec.withText(p3).length, 'V2:页面不该用 POST /api/chat 发这两条(已交给命令行排队)').toBe(0);
+  expect(rec.drains().length, 'V2:不该有带 queuedDrain 的后台请求').toBe(0);
+  const end1 = endOfRound(A.sid, p1); const start2 = roundsOf(A.sid).find((r) => r.ev === 'start' && String(r.text).includes(p2));
+  expect(end1 && start2 && start2.t >= end1.t, 'V2:命令行应在上一轮结束之后才开始处理这两条').toBeTruthy();
+  const userRows = readTranscript(A.sid).filter((l) => l.type === 'user').map((l) => JSON.stringify(l));
+  const mergedRows = userRows.filter((x) => x.includes(p2) && x.includes(p3));
+  expect(userRows.filter((x) => x.includes(p2) || x.includes(p3)).length, 'V2:p2、p3 只出现在这一条用户消息里(没有各自单独成条)').toBe(1);
+  expect(mergedRows.length, 'V2:两条应合成一个提问(会话文件里同一条用户消息里既有 p2 又有 p3)').toBe(1);
+  expect(mergedRows[0].indexOf(p2) < mergedRows[0].indexOf(p3), 'V2:合成的提问里 p2 应在 p3 之前').toBe(true);
   for (const Q of [Q1, Q2]) {
     expect(transcriptMentions(Q.sid, p2) + transcriptMentions(Q.sid, p3), `V2:${Q.mark} 的会话文件里不应有这两条`).toBe(0);
     const t = (await paneText(page, Q.sid)) || '';
@@ -103,7 +118,7 @@ test('V2 两个窗格分别显示 Q1、Q2,A 不在任何窗格,A 排了两条 �
 });
 
 // ============================================================ V3 ============================================================
-test('V3 A 有命令在前台跑时回车发第二条(命令转后台、消息进排队)→ 切到 Q → 这一轮结束后第二条后台发进 A;命令跑完后通知那一轮照常出现、没另起进程、进程号不变', async ({ page }) => {
+test('V3 A 有命令在前台跑时回车发第二条(命令转后台、消息进排队)→ 切到 Q → 这一轮结束后第二条由命令行处理并进 A;命令跑完后通知那一轮照常出现、没另起进程、进程号不变', async ({ page }) => {
   const A = POOL[5]; const Q = POOL[6];
   const p1 = msg('V3', '第一条(带一条前台命令)', A.mark);
   const p2 = msg('V3', '命令在跑时回车发的第二条', A.mark);
@@ -120,8 +135,10 @@ test('V3 A 有命令在前台跑时回车发第二条(命令转后台、消息�
   await finishTurn(A.sid);
   setAuto(A.sid, 800);
   const landed = await waitUntil(() => userLineCount(A.sid, p2) === 1, { timeout: 15_000, every: 250 });
-  expect(landed, `V3:这一轮结束、用户在 Q 之后,第二条应后台发进 A(现在 A 里 ${userLineCount(A.sid, p2)} 次;后台请求 ${rec.drains().length} 个)`).toBeTruthy();
-  expect(rec.drains()[0].body.sessionId, 'V3:后台请求的 sessionId 应是 A').toBe(A.sid);
+  expect(landed, `V3:这一轮结束、用户在 Q 之后,第二条应由命令行处理并进 A(现在 A 里 ${userLineCount(A.sid, p2)} 次;命令行收到 ${receivedOf(A.sid).filter((r) => r.text.includes(p2)).length} 次)`).toBeTruthy();
+  const got3 = receivedOf(A.sid).filter((r) => r.text.includes(p2));
+  expect(got3.length, 'V3:A 的命令行应恰好收到第二条一次').toBe(1);
+  expect(rec.withText(p2).length + rec.drains().length, 'V3:页面不该用 POST /api/chat(含后台请求)发第二条').toBe(0);
   expect(await waitUntil(() => endOfRound(A.sid, p2), { timeout: 15_000 }), 'V3:后台发出的那一轮应跑完').toBeTruthy();
 
   finishBgTasks(A.sid);                             // 被转走的命令跑完 → 命令行自己起通知那一轮
@@ -135,10 +152,11 @@ test('V3 A 有命令在前台跑时回车发第二条(命令转后台、消息�
   expect(pidAfter, 'V3:/api/agents/active 里 A 的进程号应不变').toBe(pidBefore);
   expect(userLineCount(A.sid, p2), 'V3:A 的会话文件里第二条恰好 1 次').toBe(1);
   expect(userLineCount(Q.sid, p2), 'V3:Q 里不应有这条').toBe(0);
+  expect(got3[0].pid, 'V3:第二条应由 A 原来的那个命令行进程收到').toBe(spawnsOf(A.sid)[0].pid);
 });
 
 // ============================================================ V4a / V4b ============================================================
-test('V4a A 设「逐步确认」+ 模型甲,Q 设「全部放行」+ 模型乙 → 在 Q 期间后台发出 A 的那条:请求体是甲 + 逐步确认,没有「A + 乙」的命令行启动', async ({ page }) => {
+test('V4a A 设「逐步确认」+ 模型甲,Q 设「全部放行」+ 模型乙 → 在 Q 期间由命令行处理 A 的那条:用的是 A 自己原来的命令行进程(模型甲 + 逐步确认),没有「A + 乙」的命令行启动', async ({ page }) => {
   const A = POOL[7]; const Q = POOL[8];
   const p1 = msg('V4a', '第一条', A.mark);
   const p2 = msg('V4a', '排队消息', A.mark);
@@ -149,6 +167,7 @@ test('V4a A 设「逐步确认」+ 模型甲,Q 设「全部放行」+ 模型乙 
   const modelA = await topModel(page);
   await startRunning(page, A, p1);
   const bodyModelA = rec.posts[0].body.model;          // A 在场发出第一条时请求体里的模型(甲,界面别名对应的真实模型名)
+  const spawnModeA = spawnsOf(A.sid)[0].permissionMode;   // A 的命令行进程启动时的权限档
   await queueMessage(page, p2);
   await switchTo(page, Q.mark);
   await selectModel(page, 'haiku'); await chooseMode(page, 'bypassPermissions');
@@ -156,16 +175,19 @@ test('V4a A 设「逐步确认」+ 模型甲,Q 设「全部放行」+ 模型乙 
   expect(modelQ, 'V4a:前置:Q 的模型应与 A 不同').not.toBe(modelA);
   await finishTurn(A.sid);
   setAuto(A.sid, 800);
-  const drains = await waitDrains(rec, 1, 15_000);
-  expect(drains.length, `V4a:Q 期间应发出后台请求(现在 ${drains.length} 个)`).toBe(1);
-  expect(drains[0].body.sessionId, 'V4a:后台请求的 sessionId 应是 A').toBe(A.sid);
-  expect(drains[0].body.model, `V4a:后台请求体的模型应是 A 自己的(甲=${modelA}),不是 Q 的(乙=${modelQ})`).toBe(bodyModelA);
-  expect(drains[0].body.permissionMode, 'V4a:后台请求体的权限模式应是 A 自己的「逐步确认」(default)').toBe('default');
-  await waitUntil(() => userLineCount(A.sid, p2) === 1, { timeout: 15_000 });
-  expect([...new Set(spawnsOf(A.sid).map((s) => s.model))], 'V4a:A 的会话的命令行启动只应用甲模型,不应有「A + 乙模型」的启动').toEqual([bodyModelA]);
+  await waitUntil(() => userLineCount(A.sid, p2) === 1, { timeout: 20_000 });
+  expect(userLineCount(A.sid, p2), 'V4a:A 的会话文件里这条恰好 1 次').toBe(1);
+  const got = receivedOf(A.sid).filter((r) => r.text.includes(p2));
+  expect(got.length, 'V4a:A 的命令行应恰好收到这条一次').toBe(1);
+  expect(rec.withText(p2).length + rec.drains().length, 'V4a:页面不该用 POST /api/chat(含后台请求)发这条').toBe(0);
+  const spawns = spawnsOf(A.sid);
+  expect(spawns.length, 'V4a:A 只应有一个命令行进程(没有为这条另起进程)').toBe(1);
+  expect(got[0].pid, 'V4a:这条应由 A 原来的命令行进程收到').toBe(spawns[0].pid);
+  expect([...new Set(spawns.map((s) => s.model))], 'V4a:A 的命令行启动只应用甲模型,不应有「A + 乙模型」的启动').toEqual([bodyModelA]);
+  expect(spawns[0].permissionMode, 'V4a:A 的命令行进程的权限档应仍是启动时的那一档,没被 Q 的「全部放行」改动').toBe(spawnModeA);
 });
 
-test('V4b A 从没设过权限档、全局默认「全部放行」,Q 也是「全部放行」→ 后台发出 A 的那条:权限模式是「逐步确认」', async ({ page }) => {
+test('V4b A 从没设过权限档、全局默认「全部放行」,Q 也是「全部放行」→ A 排的那条由 A 原来的命令行进程处理一次:没有另起进程,进程的权限档与启动时相同', async ({ page }) => {
   const A = POOL[9]; const Q = POOL[10];
   const p1 = msg('V4b', '第一条', A.mark);
   const p2 = msg('V4b', '排队消息', A.mark);
@@ -177,19 +199,25 @@ test('V4b A 从没设过权限档、全局默认「全部放行」,Q 也是「�
   await openSessionBySearch(page, A.mark);          // 从首页回到侧栏会话列表要走搜索
   await startRunning(page, A, p1);
   expect(rec.posts[0] && rec.posts[0].body.permissionMode, 'V4b:前置:A 没单独设过档位,第一条在场发出时应按全局默认「全部放行」(bypassPermissions)').toBe('bypassPermissions');
+  const spawnModeA = spawnsOf(A.sid)[0].permissionMode;
   await queueMessage(page, p2);
   await switchTo(page, Q.mark);
   await chooseMode(page, 'bypassPermissions');
   await finishTurn(A.sid);
   setAuto(A.sid, 800);
-  const drains = await waitDrains(rec, 1, 15_000);
-  expect(drains.length, `V4b:Q 期间应发出后台请求(现在 ${drains.length} 个)`).toBe(1);
-  expect(drains[0].body.sessionId, 'V4b:后台请求的 sessionId 应是 A').toBe(A.sid);
-  expect(drains[0].body.permissionMode, 'V4b:A 没单独设过档位,后台发出的那一轮应按「逐步确认」(default)').toBe('default');
+  await waitUntil(() => userLineCount(A.sid, p2) === 1, { timeout: 20_000 });
+  expect(userLineCount(A.sid, p2), 'V4b:A 的会话文件里这条恰好 1 次').toBe(1);
+  const got = receivedOf(A.sid).filter((r) => r.text.includes(p2));
+  expect(got.length, 'V4b:A 的命令行应恰好收到这条一次').toBe(1);
+  expect(rec.withText(p2).length + rec.drains().length, 'V4b:页面不该用 POST /api/chat(含后台请求)发这条').toBe(0);
+  const spawns = spawnsOf(A.sid);
+  expect(spawns.length, 'V4b:A 只应有一个命令行进程').toBe(1);
+  expect(got[0].pid, 'V4b:这条应由 A 原来的命令行进程收到').toBe(spawns[0].pid);
+  expect(spawns[0].permissionMode, 'V4b:A 的命令行进程的权限档应与启动时相同').toBe(spawnModeA);
 });
 
 // ============================================================ V5 ============================================================
-test('V5 在 A 上点停止后立刻切到 Q → 停稳后这条后台发进 A 一次;发出时刻晚于 A 在 /api/agents/active 里转为空闲', async ({ page }) => {
+test('V5 在 A 上点停止后立刻切到 Q → 被停的这一轮停稳后,排着的这条由命令行接着处理一次;处理它的时刻晚于被停那一轮结束', async ({ page }) => {
   const A = POOL[11]; const Q = POOL[12];
   const p1 = msg('V5', '第一条(随后被停止)', A.mark);
   const p2 = msg('V5', '排队消息', A.mark);
@@ -198,34 +226,51 @@ test('V5 在 A 上点停止后立刻切到 Q → 停稳后这条后台发进 A �
   await startRunning(page, A, p1);
   await queueMessage(page, p2);
   setAuto(A.sid, 800);
-  const samples = [];
-  let polling = true;
-  const poller = (async () => { while (polling) { const e = await activeEntry(A.sid); samples.push({ t: Date.now(), busy: isBusyStatus(e), status: e ? e.status : null }); await sleep(100); } })();
-  const stopAt = Date.now();
   await stopBtn(page).first().click();
   await switchTo(page, Q.mark);
   const landed = await waitUntil(() => userLineCount(A.sid, p2) === 1, { timeout: 25_000, every: 250 });
-  polling = false; await poller;
-  expect(landed, `V5:停止后停稳、用户在 Q 时,这条应后台发进 A(现在 A 里 ${userLineCount(A.sid, p2)} 次;后台请求 ${rec.drains().length} 个)`).toBeTruthy();
-  const drains = rec.drains();
-  expect(drains.length, 'V5:后台请求应恰好 1 个').toBe(1);
-  expect(drains[0].body.sessionId, 'V5:后台请求的 sessionId 应是 A').toBe(A.sid);
-  const idle = samples.find((s) => s.t >= stopAt && !s.busy);
-  expect(idle, `V5:点停止之后应观察到 A 转为空闲(采样 ${JSON.stringify(samples.slice(0, 6).map((s) => s.status))}…)`).toBeTruthy();
-  expect(drains[0].t + 250, `V5:后台请求发出时刻(${drains[0].t - stopAt}ms)应晚于 A 转为空闲(${idle.t - stopAt}ms)`).toBeGreaterThanOrEqual(idle.t);
+  expect(landed, `V5:停止后停稳、用户在 Q 时,这条应由命令行接着处理并进 A(现在 A 里 ${userLineCount(A.sid, p2)} 次;命令行收到 ${receivedOf(A.sid).filter((r) => r.text.includes(p2)).length} 次)`).toBeTruthy();
+  const got = receivedOf(A.sid).filter((r) => r.text.includes(p2));
+  expect(got.length, 'V5:A 的命令行应恰好收到这条一次').toBe(1);
+  expect(rec.withText(p2).length + rec.drains().length, 'V5:页面不该用 POST /api/chat(含后台请求)发这条').toBe(0);
+  const end1 = endOfRound(A.sid, p1); const start2 = roundsOf(A.sid).find((r) => r.ev === 'start' && String(r.text).includes(p2));
+  expect(end1 && end1.why, 'V5:被停的那一轮应以打断收尾').toBe('interrupted');
+  expect(start2 && start2.t >= end1.t, 'V5:命令行处理这条的时刻应晚于被停那一轮结束').toBeTruthy();
+  expect(spawnsOf(A.sid).length, 'V5:A 只应有一个命令行进程').toBe(1);
   expect(userLineCount(Q.sid, p2), 'V5:Q 里不应有这条').toBe(0);
 });
 
+// ============================================================ V6–V9:先造本地待发条目,再测后台排空 ============================================================
+/** 造「本地待发」(同 W2):A 空闲时发 p,发出前快照被拖住、窗格切到 Q;这条的第一次非后台 POST /api/chat 被回 409 会话正忙 → 退回排队栏成为本地待发。
+ *  其余 POST /api/chat(含随后的后台排空请求)交给 onOther(route, body)处理。返回前已确认第一次请求拿到了 409。 */
+async function makeLocalPending(page, A, Q, p, rec, tag, onOther) {
+  let answered = 0;
+  await routeChat(page, async (route) => {
+    const b = route.request().postDataJSON();
+    if (b && !b.queuedDrain && String(b.prompt || '').includes(p) && answered === 0) {
+      answered += 1;
+      await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ ok: false, code: 'CHAT_SESSION_BUSY', error: '会话忙', reason: 'session-turn-running', pid: process.pid }) });
+      return;
+    }
+    await onOther(route, b);
+  });
+  const st = await holdFirstCheckpoint(page);
+  await sendThenSwitchAway(page, A, Q, p, st);
+  expect(await waitUntil(() => rec.withText(p).some((x) => x.status === 409), { timeout: 20_000 }), `${tag}:前置:这条的第一次请求应被回 409,退回排队栏成为本地待发`).toBeTruthy();
+  expect(await paneKeys(page), `${tag}:前置:窗格应停在 Q`).toEqual([Q.sid]);
+}
+
 // ============================================================ V6 ============================================================
-test('V6 第一次后台请求发出后、服务端还没答完时页面这边断开 → 用同一个回合编号重发 → A 只开一轮、这条在会话文件里 1 次', async ({ page }) => {
+test('V6 本地待发的那条:第一次后台请求发出后、服务端还没答完时页面这边断开 → 用同一个回合编号重发 → A 只开一轮、这条在会话文件里 1 次', async ({ page }) => {
   const A = POOL[13]; const Q = POOL[14];
-  const p1 = msg('V6', '第一条', A.mark);
-  const p2 = msg('V6', '排队消息', A.mark);
+  const p2 = msg('V6', '本地待发消息', A.mark);
   await open(page);
   const rec = recordChat(page);
   let firstBody = null;
-  await routeChat(page, async (route) => {
-    const b = route.request().postDataJSON();
+  holdStart(A.sid);                                // 后台发出的这一轮慢启动:服务端答不完
+  setAuto(A.sid, 800);
+  const spawnsBefore = spawnsOf(A.sid).length;
+  await makeLocalPending(page, A, Q, p2, rec, 'V6', async (route, b) => {
     if (b && b.queuedDrain === true && firstBody === null) {
       firstBody = b;
       route.fetch().catch(() => {});               // 请求照常送到服务端
@@ -235,13 +280,6 @@ test('V6 第一次后台请求发出后、服务端还没答完时页面这边�
     }
     await route.continue();
   });
-  await startRunning(page, A, p1);
-  await queueMessage(page, p2);
-  await finishTurn(A.sid);
-  const spawnsBefore = spawnsOf(A.sid).length;
-  holdStart(A.sid);                                // 后台发出的这一轮慢启动:服务端答不完
-  setAuto(A.sid, 800);
-  await switchTo(page, Q.mark);
   const reached = await waitUntil(() => receivedOf(A.sid).some((r) => r.text.includes(p2)), { timeout: 15_000 });
   expect(reached, `V6:第一次后台请求应已送到服务端、A 的命令行收到这条(后台请求 ${rec.drains().length} 个)`).toBeTruthy();
   // 主会话修订(锁定前):重发必须是页面自己发的(结果不明后同号再发),测试不代发。
@@ -260,15 +298,14 @@ test('V6 第一次后台请求发出后、服务端还没答完时页面这边�
 });
 
 // ============================================================ V7 ============================================================
-test('V7 第一次后台请求被拦下回 409 → 等待期间切回 A → 按在场时的规则发出(2 秒加一拍轮询内),只成功发一次', async ({ page }) => {
+test('V7 本地待发的那条:第一次后台请求被拦下回 409 → 等待期间切回 A → 按在场时的规则发出(2 秒加一拍轮询内),只成功发一次', async ({ page }) => {
   const A = POOL[15]; const Q = POOL[16];
-  const p1 = msg('V7', '第一条', A.mark);
-  const p2 = msg('V7', '排队消息', A.mark);
+  const p2 = msg('V7', '本地待发消息', A.mark);
   await open(page);
   const rec = recordChat(page);
   let intercepted = 0;
-  await routeChat(page, async (route) => {
-    const b = route.request().postDataJSON();
+  setAuto(A.sid, 800);
+  await makeLocalPending(page, A, Q, p2, rec, 'V7', async (route, b) => {
     if (b && b.queuedDrain === true && intercepted === 0) {
       intercepted += 1;
       await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ ok: false, code: 'CHAT_SESSION_BUSY', error: '会话忙', reason: 'session-turn-running', pid: runPid(A.sid) }) });
@@ -276,11 +313,6 @@ test('V7 第一次后台请求被拦下回 409 → 等待期间切回 A → 按�
     }
     await route.continue();
   });
-  await startRunning(page, A, p1);
-  await queueMessage(page, p2);
-  await finishTurn(A.sid);
-  setAuto(A.sid, 800);
-  await switchTo(page, Q.mark);
   const got409 = await waitUntil(() => rec.drains().some((d) => d.status === 409), { timeout: 15_000 });
   expect(got409, `V7:Q 期间应发出后台请求并被回 409(后台请求 ${rec.drains().length} 个)`).toBeTruthy();
   const switchedAt = Date.now();
@@ -297,25 +329,19 @@ test('V7 第一次后台请求被拦下回 409 → 等待期间切回 A → 按�
 });
 
 // ============================================================ V8 ============================================================
-test('V8 后台请求被拦住期间切回 A:那条显示「正在自动发出…」无编辑 / 删除按钮、「⚡ 并入」为灰、↑ 召回不取它;手打一条进排队栏不直发;放开后后台那条在前、手打那条在后各 1 次', async ({ page }) => {
+test('V8 本地待发的那条:后台请求被拦住期间切回 A:那条显示「正在自动发出…」无编辑 / 删除按钮、「⚡ 并入」为灰、↑ 召回不取它;手打一条进排队栏不直发;放开后后台那条在前、手打那条在后各 1 次', async ({ page }) => {
   const A = POOL[17]; const Q = POOL[18];
-  const p1 = msg('V8', '第一条', A.mark);
-  const p2 = msg('V8', '排队消息(后台发出)', A.mark);
+  const p2 = msg('V8', '本地待发消息(后台发出)', A.mark);
   const p3 = msg('V8', '手打的新消息', A.mark);
   await open(page);
   const rec = recordChat(page);
   let release; const gate = new Promise((r) => { release = r; });
   let held = 0;
-  await routeChat(page, async (route) => {
-    const b = route.request().postDataJSON();
+  setAuto(A.sid, 800);
+  await makeLocalPending(page, A, Q, p2, rec, 'V8', async (route, b) => {
     if (b && b.queuedDrain === true && held === 0) { held += 1; await gate; }
     await route.continue();
   });
-  await startRunning(page, A, p1);
-  await queueMessage(page, p2);
-  await finishTurn(A.sid);
-  setAuto(A.sid, 800);
-  await switchTo(page, Q.mark);
   const sent = await waitDrains(rec, 1, 15_000);
   expect(sent.length, `V8:Q 期间应发出后台请求(现在 ${sent.length} 个)`).toBe(1);
   await switchTo(page, A.mark);
@@ -346,22 +372,16 @@ test('V8 后台请求被拦住期间切回 A:那条显示「正在自动发出�
 });
 
 // ============================================================ V9 ============================================================
-test('V9 后台请求一直被拦住时刷新页面 → 进入 A:排队栏那条显示「不能确定是否已经发出」那句,20 秒内没有任何一方再发它', async ({ page }) => {
+test('V9 本地待发的那条:后台请求一直被拦住时刷新页面 → 进入 A:排队栏那条显示「不能确定是否已经发出」那句,20 秒内没有任何一方再发它', async ({ page }) => {
   const A = POOL[19]; const Q = POOL[20];
-  const p1 = msg('V9', '第一条', A.mark);
-  const p2 = msg('V9', '排队消息', A.mark);
+  const p2 = msg('V9', '本地待发消息', A.mark);
   await open(page);
   const rec = recordChat(page);
-  await routeChat(page, async (route) => {
-    const b = route.request().postDataJSON();
+  setAuto(A.sid, 800);
+  await makeLocalPending(page, A, Q, p2, rec, 'V9', async (route, b) => {
     if (b && b.queuedDrain === true) return;     // 一直拦住:既不放行也不回应
     await route.continue();
   });
-  await startRunning(page, A, p1);
-  await queueMessage(page, p2);
-  await finishTurn(A.sid);
-  setAuto(A.sid, 800);
-  await switchTo(page, Q.mark);
   const sent = await waitDrains(rec, 1, 15_000);
   expect(sent.length, `V9:Q 期间应发出后台请求(现在 ${sent.length} 个)`).toBe(1);
   const before = rec.posts.length;

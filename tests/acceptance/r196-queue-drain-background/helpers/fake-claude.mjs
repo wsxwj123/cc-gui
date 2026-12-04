@@ -12,6 +12,12 @@
 //   <CTL>/spawns.jsonl    每个交互式进程一行 {t,pid,sid,resume,model,permissionMode}
 //   <CTL>/received.jsonl  每收到一条用户消息一行 {t,pid,sid,text,images}
 //   <sid>.rounds.jsonl    {ev:'start'|'end',n,text,t,why?}   <sid>.phase:init|chunk1|chunk2|final   <sid>.started:pid
+// r223 起(仿命令行 2.1.334 的自带队列):init 带能力表(msg_lifecycle_v1、interrupt_cancel_queued_v1);带编号的用户消息依次发 command_lifecycle
+//   (queued、started、completed;被停止打断的回合为 cancelled);回合进行中收到的消息排队,这一轮结束(result 或被打断)后隔 1 秒处理:
+//   默认优先级的先、priority:'later' 的后,同级连续的合成一轮(文字换行拼接;会话记录提问行 uuid 取最后一条、其余放 mergedSendUuids)。
+//   (隔 1 秒是为了让 <sid>.phase = final 来得及被观察到;没有做工具边界处并入。)响应 cancel_async_message,以及带 cancel_queued 的 interrupt。
+//   空闲时收到的第一条,queued 事件推迟到「开始前的按住」结束之后再发(被按住期间进程一条事件都不吐)。
+//   received.jsonl 每行另带 uuid、priority。
 // 后台起标题的调用(参数带 -p 与 --no-session-persistence,或提示里有 cgui-title):回一句标题就退出,不读放行文件、不写会话文件。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -77,7 +83,7 @@ try {
 } catch { /* 忽略 */ }
 
 // ---------------- 状态与事件
-const tasks = new Map(); const fgs = new Map(); const injected = [];
+const tasks = new Map(); const fgs = new Map(); const queued = [];   // queued:回合进行中收到的消息 { content, uuid, priority, announced }
 let busy = false; let turnNo = 0; let intr = null; let stdinClosed = false; let tail = Promise.resolve();
 const chain = (fn) => { tail = tail.then(fn).catch((e) => { process.stderr.write(`${String((e && e.stack) || e)}\n`); }); return tail; };
 const assistantBlocks = (blocks, stop) => {
@@ -93,6 +99,20 @@ const toolResult = (toolId, content, isError, toolUseResult) => {
   append({ ...base(), type: 'user', uuid: crypto.randomUUID(), parentUuid: null, isMeta: false, message, ...(toolUseResult ? { toolUseResult } : {}) });
 };
 const sysEvent = (subtype, extra) => out({ type: 'system', subtype, ...extra });
+const CAPS = ['interrupt_receipt_v1', 'interrupt_cancel_queued_v1', 'msg_lifecycle_v1', 'lifecycle_idle_v1'];
+const lifecycle = (uuid, state) => { if (uuid) out({ type: 'command_lifecycle', command_uuid: uuid, state }); };
+const initEvent = (mode) => sysEvent('init', { cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: mode, claude_code_version: '2.1.327', capabilities: CAPS });
+const rank = (q) => (q.priority === 'later' ? 1 : 0);
+/** 取下一批:默认优先级的先、later 的后;同级的合成一轮。 */
+function nextBatch() {
+  if (!queued.length) return null;
+  const r = Math.min(...queued.map(rank));
+  const batch = queued.filter((q) => rank(q) === r);
+  batch.forEach((q) => queued.splice(queued.indexOf(q), 1));
+  return batch;
+}
+const mergeContent = (batch) => (batch.every((q) => typeof q.content === 'string') ? batch.map((q) => q.content).join('\n')
+  : batch.flatMap((q) => (Array.isArray(q.content) ? q.content : [{ type: 'text', text: String(q.content) }])));
 const runningBgList = () => [...tasks.values()].filter((t) => t.status === 'running').map((t) => ({ task_id: t.taskId, task_type: 'local_bash', description: t.description }));
 const respond = (requestId, response) => out({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
 const phase = (v) => { try { fs.writeFileSync(f('phase'), v); } catch { /* 忽略 */ } };
@@ -139,7 +159,11 @@ async function runStep(st) {
 
 // ---------------- 停止
 function handleInterrupt(msg) {
-  respond(msg.request_id, {});
+  const cq = msg.request && msg.request.cancel_queued === true;
+  if (cq) {
+    const cancelled = queued.splice(0).map((q) => { lifecycle(q.uuid, 'cancelled'); return q.uuid; }).filter(Boolean);
+    respond(msg.request_id, { still_queued: [], cancelled });
+  } else respond(msg.request_id, { still_queued: queued.map((q) => q.uuid).filter(Boolean) });
   if (!busy || !intr) return;
   intr.requested = true;
   setTimeout(() => { intr.flag = true; intr.resolve(); }, Number((readRaw(f('interrupt-delay-ms')) || '0').trim()) || 0);
@@ -160,9 +184,10 @@ const waitFile = async (suffix) => {
   while (!intr.flag && !fs.existsSync(f(suffix))) await race(sleep(60));
   rmQuiet(f(suffix));
 };
-async function userTurn(content) {
-  busy = true; turnNo += 1;
-  const n = turnNo; const text = textOf(content);
+async function oneTurn(batch) {
+  turnNo += 1;
+  const n = turnNo; const content = mergeContent(batch); const text = textOf(content);
+  const last = batch[batch.length - 1];
   intr = { flag: false, requested: false, resolve: null, p: null };
   intr.p = new Promise((r) => { intr.resolve = r; });
   jl(f('rounds.jsonl'), { ev: 'start', n, text });
@@ -170,21 +195,32 @@ async function userTurn(content) {
   // 开始前的按住:每 60ms 重读一次(写 0 或删文件即放行)
   const t0 = Date.now();
   while (Date.now() - t0 < startHoldMs() && !intr.flag) await sleep(60);
+  batch.forEach((q) => { if (!q.announced) lifecycle(q.uuid, 'queued'); lifecycle(q.uuid, 'started'); });
   if (!fs.existsSync(TRANSCRIPT)) append({ type: 'summary', summary: text.slice(0, 40) || '新会话', leafUuid: crypto.randomUUID() });
-  append({ ...base(), type: 'user', uuid: crypto.randomUUID(), parentUuid: null, message: { role: 'user', content } });
-  sysEvent('init', { cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: argOf('--permission-mode') || 'default' });
+  const merged = batch.slice(0, -1).map((q) => q.uuid).filter(Boolean);
+  append({ ...base(), type: 'user', uuid: last.uuid || crypto.randomUUID(), parentUuid: null, message: { role: 'user', content }, ...(batch.length > 1 ? { mergedSendUuids: merged } : {}) });
+  initEvent(argOf('--permission-mode') || 'default');
   const raw = readRaw(f('scenario.json'));
   if (raw !== null) { rmQuiet(f('scenario.json')); let sc = { steps: [] }; try { sc = JSON.parse(raw); } catch { /* 用空的 */ } for (const st of (sc.steps || [])) { if (!intr.flag) await runStep(st); } }
   if (!intr.flag) { say(`R196-CHUNK1 ${sid.slice(0, 8)} 收到:${text}`); phase('chunk1'); await waitFile('chunk'); }
   if (!intr.flag) { say(`R196-CHUNK2 ${sid.slice(0, 8)} 第二块。`); phase('chunk2'); await waitFile('done'); }
   if (intr.flag) {
-    finishInterrupted(); busy = false; phase('final'); jl(f('rounds.jsonl'), { ev: 'end', n, text, why: 'interrupted' });
-    for (const m of injected.splice(0)) chain(() => userTurn(m));
+    finishInterrupted(); phase('final'); jl(f('rounds.jsonl'), { ev: 'end', n, text, why: 'interrupted' });
+    batch.forEach((q) => lifecycle(q.uuid, 'cancelled'));
     return;
   }
   say(`R196-FINAL ${sid.slice(0, 8)} 这一轮结束了。`);
   out({ type: 'result', subtype: 'success', is_error: false, result: 'R196-FINAL', duration_ms: 100, num_turns: 1, total_cost_usd: 0, usage: USAGE });
   phase('final'); jl(f('rounds.jsonl'), { ev: 'end', n, text, why: 'result' });
+  batch.forEach((q) => lifecycle(q.uuid, 'completed'));
+}
+/** 一轮跑完后,排着的消息隔 1 秒接着处理(默认优先级的先、later 的后),直到队列空。 */
+async function userTurn(first) {
+  busy = true;
+  for (let batch = first; batch; batch = nextBatch()) {
+    await oneTurn(batch);
+    if (queued.length) await sleep(1000);
+  }
   busy = false;
 }
 async function notifyTurn(t) {
@@ -194,11 +230,11 @@ async function notifyTurn(t) {
   const body = `<task-notification>\n<task-id>${t.taskId}</task-id>\n<status>completed</status>\n<summary>Background command "${t.description}" completed (exit code 0)</summary>\n</task-notification>`;
   jl(f('rounds.jsonl'), { ev: 'start', n: turnNo, text: body, notify: true });
   append({ ...base(), type: 'user', uuid: crypto.randomUUID(), parentUuid: null, message: { role: 'user', content: body } });
-  sysEvent('init', { cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default' });
+  initEvent('default');
   say(`R196-NOTIFY-REPLY ${t.taskId}`);
   out({ type: 'result', subtype: 'success', is_error: false, result: 'R196-NOTIFY', duration_ms: 100, num_turns: 1, total_cost_usd: 0, usage: USAGE });
   jl(f('rounds.jsonl'), { ev: 'end', n: turnNo, text: body, notify: true, why: 'result' });
-  busy = false;
+  if (queued.length) { await sleep(1000); await userTurn(nextBatch()); } else busy = false;   // 通知那一轮期间收到的消息,接着处理
 }
 function doCompact() {
   sysEvent('compact_boundary', {});
@@ -230,13 +266,22 @@ rl.on('line', (line) => {
     const sub = msg.request && msg.request.subtype;
     if (sub === 'background_tasks') { handleBackground(msg); return; }
     if (sub === 'interrupt') { handleInterrupt(msg); return; }
+    if (sub === 'cancel_async_message') {
+      const q = queued.find((x) => x.uuid && x.uuid === (msg.request && msg.request.message_uuid));
+      if (q) { queued.splice(queued.indexOf(q), 1); lifecycle(q.uuid, 'cancelled'); }
+      respond(msg.request_id, { cancelled: Boolean(q) });
+      return;
+    }
     out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
     return;
   }
   if (msg.type !== 'user') return;
   const c = msg.message && msg.message.content;
-  jl(path.join(CTL, 'received.jsonl'), { pid: process.pid, sid, text: textOf(c), images: Array.isArray(c) ? c.filter((b) => b && b.type === 'image').length : 0 });
-  if (busy) { injected.push(c); return; }
-  chain(() => userTurn(c));
+  const uuid = typeof msg.uuid === 'string' && msg.uuid ? msg.uuid : null;
+  const priority = typeof msg.priority === 'string' ? msg.priority : null;
+  jl(path.join(CTL, 'received.jsonl'), { pid: process.pid, sid, text: textOf(c), images: Array.isArray(c) ? c.filter((b) => b && b.type === 'image').length : 0, uuid, priority });
+  if (busy) { lifecycle(uuid, 'queued'); queued.push({ content: c, uuid, priority, announced: true }); return; }
+  busy = true;   // 空闲时收到:马上占住,后面再来的都排队
+  chain(() => userTurn([{ content: c, uuid, priority, announced: false }]));
 });
 rl.on('close', () => { stdinClosed = true; });

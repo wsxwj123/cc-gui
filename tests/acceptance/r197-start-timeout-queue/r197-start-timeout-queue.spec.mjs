@@ -2,14 +2,18 @@
 // 只由 run.sh 调起:tests/acceptance/r197-start-timeout-queue/run.sh [-g 'G1']
 // 只通过页面(输入框/排队栏/停止键/可见文字)、页面发出的 POST /api/chat 及其应答、会话文件、假命令行控制文件观察。
 //
+// r223 改:回复进行中排队的 T2 不再由页面在这一轮结束后用 POST /api/chat 发出,而是回合进行中就交给命令行(priority:'later'),
+// 由命令行在这一轮结束后自己处理。G2 / G3 / G5 原来断言「这一轮结束后页面发出含 T2 的 POST」,现改为:T2 恰好交给命令行一次(优先级 later)、
+// 页面从未用 POST /api/chat 发过 T2、T2 在会话文件里恰好 1 条且排在 T1 这一轮收尾之后、排队栏里消失。其余用例(G1、G4、G6、G7、G8)未改。
+//
 // 约定:T1 = 会话里发的第一条;T2 = 回复进行中再发、进排队栏的那一条;"超时那句话" = PHRASE。
 // 每个用例用一条独立的夹具会话(回合跑完后应用会给会话改标题,不能复用)。
 import { test, expect } from '@playwright/test';
-import { POOL, live, countTranscriptLines } from './helpers/fixtures.mjs';
+import { POOL, live, countTranscriptLines, readTranscript } from './helpers/fixtures.mjs';
 import {
   PHRASE, START_FAILED, autoRun, boot, clearHold, dieOnStart, holdOnce, installPhraseRecorder, openSessionBySearch, phraseCount,
   pidAlive, probe, queueItem, readPhraseRecorder, releaseAllRuns, releaseChunk2, releaseSession, releaseTurnEnd, resetTurnFiles,
-  runPid, sendPrompt, stopButton, trackChat, until, waitBodyText, waitForPhase, waitStopGone,
+  runPid, sendPrompt, stdinLog, stopButton, trackChat, until, waitBodyText, waitForPhase, waitStopGone,
 } from './helpers/ui.mjs';
 
 const CTL = process.env.R197_CTL;
@@ -74,31 +78,52 @@ async function assertG1Window(page, chat, t2, label, want = 1) {
   expect(chat.postsWith(t2).map((p) => p.prompt.slice(0, 30)), `${label}超时后 8 秒内页面不该发出含 T2 的 POST /api/chat`).toEqual([]);
 }
 
-/** 放开被按住的命令行,让这一轮跑完,并核对:这一轮结束前不发 T2、结束后才发出 T2、回复显示在会话里、超时那句话不重复。 */
+/** T2 的用户消息行在会话文件里的位置,以及 T1 这一轮收尾那条助手消息(R197-FINAL)的位置;找不到为 -1。 */
+function transcriptOrder(sid, t2) {
+  const rows = readTranscript(sid);
+  const text = (m) => { const c = m && m.message && m.message.content; return typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => (b && b.text) || '').join('') : ''); };
+  return {
+    t2At: rows.findIndex((l) => l.type === 'user' && text(l).includes(t2)),
+    finalAt: rows.findIndex((l) => l.type === 'assistant' && text(l).includes(live.final(sid))),
+  };
+}
+
+/** T2 的交付核对:命令行从标准输入恰好收到 T2 一次、带 later 优先级;页面从没用 POST /api/chat 发过 T2。 */
+function expectT2HandedToCliOnce(chat, sid, t2, label) {
+  const got = stdinLog(CTL, sid).filter((e) => e.text.includes(t2));
+  expect(got.length, `${label}命令行应恰好收到 T2 一次(收到 ${got.length} 次)`).toBe(1);
+  expect(got[0].priority, `${label}T2 应以 later 优先级交给命令行排队`).toBe('later');
+  expect(chat.postsWith(t2).length, `${label}页面不该用 POST /api/chat 发 T2(已交给命令行排队)`).toBe(0);
+}
+
+/** 放开被按住的命令行,让这一轮跑完,并核对:这一轮结束前命令行不处理 T2、结束后才处理 T2(恰好一次)、回复显示在会话里、超时那句话不重复。 */
 async function releaseAndExpectDrain(page, chat, S1, t1, t2, label, want = 1) {
   const { sid } = S1;
   releaseSession(CTL, sid);
   await waitForPhase(CTL, sid, 'chunk1');
-  await page.waitForTimeout(2_000);   // 给"这一轮没结束就提前发出 T2"留出发生的时间
+  await page.waitForTimeout(2_000);   // 给"这一轮没结束就提前处理 T2"留出发生的时间
   const mid = await probe(page, t2);
   expect(mid.phrase, `${label}这一轮进行中超时那句话应恰好 ${want} 次`).toBe(want);
   expect(mid.stops, `${label}这一轮还没结束,停止键应在`).toBeGreaterThanOrEqual(1);
   expect(mid.queue, `${label}这一轮还没结束,T2 应仍在排队栏`).toBe(1);
+  expect(countTranscriptLines(sid, 'user', t2), `${label}这一轮还没结束,命令行不该已处理 T2(会话文件里不该有 T2)`).toBe(0);
   expect(chat.postsWith(t2).length, `${label}这一轮还没结束,不该已发出含 T2 的 POST`).toBe(0);
 
   releaseChunk2(CTL, sid);
   await waitForPhase(CTL, sid, 'chunk2');
-  const tEnd = Date.now();
+  expect(countTranscriptLines(sid, 'user', t2), `${label}放行收尾之前,会话文件里不该有 T2`).toBe(0);
   releaseTurnEnd(CTL, sid);
   await waitForPhase(CTL, sid, 'final');
   await waitBodyText(page, live.chunk1(sid, t1), 20_000).toBe(true);   // R1 回复正文显示在这个会话里
   await waitBodyText(page, live.final(sid), 20_000).toBe(true);
 
-  const p2 = await until(() => chat.postsWith(t2)[0], { timeout: 30_000, message: `${label}这一轮结束后页面应发出含 T2 的 POST /api/chat` });
-  expect(p2.t, `${label}含 T2 的 POST 应发生在这一轮结束(放行收尾)之后`).toBeGreaterThanOrEqual(tEnd);
-  await expect(queueItem(page, t2), `${label}T2 发出后应从排队栏消失`).toHaveCount(0, { timeout: 15_000 });
-  await until(() => countTranscriptLines(sid, 'user', t2) >= 1, { timeout: 20_000, message: `${label}T2 原文应出现在会话文件里` });
+  await until(() => countTranscriptLines(sid, 'user', t2) >= 1, { timeout: 30_000, message: `${label}这一轮结束后命令行应处理 T2,T2 原文应出现在会话文件里` });
   expect(countTranscriptLines(sid, 'user', t2), `${label}T2 在会话文件里应恰好 1 条用户消息`).toBe(1);
+  const ord = transcriptOrder(sid, t2);
+  expect(ord.finalAt, `${label}T1 这一轮的收尾回复应已在会话文件里`).toBeGreaterThanOrEqual(0);
+  expect(ord.t2At, `${label}T2 应排在 T1 这一轮收尾回复之后(顺序不乱)`).toBeGreaterThan(ord.finalAt);
+  await expect(queueItem(page, t2), `${label}T2 开始处理后应从排队栏消失`).toHaveCount(0, { timeout: 15_000 });
+  expectT2HandedToCliOnce(chat, sid, t2, label);
 }
 
 /** T2 那一轮也放行跑完(多轮用例要接着发下一轮)。 */
@@ -123,7 +148,7 @@ test('G1 [复现] 初始化超时后:超时那句话恰好 1 次、T2 仍在排�
   await assertG1Window(page, chat, t2, 'G1:');
 });
 
-test('G2 [复现] 放开命令行后:回复显示在会话里、这一轮结束后才发出 T2、T2 进会话文件、超时那句话没有重复', async ({ page }) => {
+test('G2 [复现] 放开命令行后:回复显示在会话里、这一轮结束后命令行才处理 T2(恰好一次)、T2 进会话文件、超时那句话没有重复', async ({ page }) => {
   const A = S(1);
   const t1 = msg('G2', 'T1'); const t2 = msg('G2', 'T2');
   await openSessionBySearch(page, A.mark);
@@ -155,9 +180,11 @@ test('G3 [复现] 同一会话连做 3 轮(G1+G2):每一轮重新拉起命令行
       await until(() => !(prev && pidAlive(prev)), { timeout: 10_000, message: `${label}上一轮留下的命令行进程应已结束` });
       await page.waitForTimeout(2_000);
     }
-    // 主会话修订(2026-11-18):超时提示和其它报错一样留在对话里,同一会话前几轮的会留着;按「这一轮开始前的条数 + 1」核对。
-    const want = (await phraseCount(page)) + 1;
+    // 主会话修订(2026-11-18):超时提示和其它报错一样留在对话里,同一会话前几轮的会留着;按「这一轮发出 T1 之后、超时到来之前的条数 + 1」核对。
+    // r223 改:取数时刻从「这一轮开始前」挪到「T1 发出之后」。原来上一轮的 T2 由页面用 POST /api/chat 发出,发送时页面会撤掉上一轮的提示;
+    // 现在 T2 交给命令行排队、页面不再发送,上一轮的提示要到这一轮发出 T1 时才被撤掉,所以在 T1 发出之后取数才是稳定口径。断言本身(不重复、恰好多 1 条)不变。
     await sendHeldTurn(page, chat, t1, t2);
+    const want = (await phraseCount(page)) + 1;
     await awaitStartTimeout(page, chat, t1, label, want);
     await assertG1Window(page, chat, t2, label, want);
     await releaseAndExpectDrain(page, chat, A, t1, t2, label, want);
@@ -193,7 +220,7 @@ test('G4 [复现] 超时后用户点停止:点之前 T2 没发、停止键在;�
 
 // ============================================================ G5–G8 相邻回归 ============================================================
 
-test('G5 [相邻回归] 命令行正常初始化:回复进行中排队的 T2 在这一轮结束后自动发出,进会话文件,页面没有超时那句话', async ({ page }) => {
+test('G5 [相邻回归] 命令行正常初始化:回复进行中排队的 T2 交给命令行、这一轮结束后由它处理,进会话文件,页面没有超时那句话', async ({ page }) => {
   const A = S(4);
   const t1 = msg('G5', 'T1'); const t2 = msg('G5', 'T2');
   await openSessionBySearch(page, A.mark);
@@ -207,16 +234,19 @@ test('G5 [相邻回归] 命令行正常初始化:回复进行中排队的 T2 在
   await page.waitForTimeout(1_500);
   expect(chat.postsWith(t2).length, 'G5:这一轮没结束前不该发出含 T2 的 POST').toBe(0);
 
+  expect(countTranscriptLines(A.sid, 'user', t2), 'G5:这一轮没结束前命令行不该已处理 T2').toBe(0);
+
   releaseChunk2(CTL, A.sid);
   await waitForPhase(CTL, A.sid, 'chunk2');
-  const tEnd = Date.now();
   releaseTurnEnd(CTL, A.sid);
   await waitForPhase(CTL, A.sid, 'final');
-  const p2 = await until(() => chat.postsWith(t2)[0], { timeout: 30_000, message: 'G5:这一轮结束后页面应发出含 T2 的 POST /api/chat' });
-  expect(p2.t, 'G5:含 T2 的 POST 应发生在这一轮结束之后').toBeGreaterThanOrEqual(tEnd);
-  await expect(queueItem(page, t2), 'G5:T2 发出后应从排队栏消失').toHaveCount(0, { timeout: 15_000 });
-  await until(() => countTranscriptLines(A.sid, 'user', t2) >= 1, { timeout: 20_000, message: 'G5:T2 原文应出现在会话文件里' });
+  await until(() => countTranscriptLines(A.sid, 'user', t2) >= 1, { timeout: 30_000, message: 'G5:这一轮结束后命令行应处理 T2,T2 原文应出现在会话文件里' });
   expect(countTranscriptLines(A.sid, 'user', t2), 'G5:T2 在会话文件里应恰好 1 条用户消息').toBe(1);
+  const ord = transcriptOrder(A.sid, t2);
+  expect(ord.t2At, 'G5:T2 应排在 T1 这一轮收尾回复之后').toBeGreaterThan(ord.finalAt);
+  expect(ord.finalAt, 'G5:T1 这一轮的收尾回复应已在会话文件里').toBeGreaterThanOrEqual(0);
+  await expect(queueItem(page, t2), 'G5:T2 开始处理后应从排队栏消失').toHaveCount(0, { timeout: 15_000 });
+  expectT2HandedToCliOnce(chat, A.sid, t2, 'G5:');
   const rec = await readPhraseRecorder(page);
   expect(rec.seen, 'G5:全程页面上不该出现超时那句话').toBe(false);
   expect(rec.max, 'G5:全程超时那句话出现次数').toBe(0);

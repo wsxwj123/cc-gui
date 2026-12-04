@@ -66,7 +66,7 @@ try {
 // ---------------------------------------------------------------- 状态
 const tasks = new Map();   // taskId → { taskId, toolId, description, command, status, outFile, bgLimit }
 const fgs = new Map();     // toolId → fg 条目(本回合里的前台命令)
-const injected = [];       // 回合进行中经标准输入收到的用户消息(并入)
+const injected = [];       // 回合进行中经标准输入收到的用户消息 { text, uuid, priority }:默认优先级的在本轮工具边界并入;priority:'later' 的在本轮 result 之后合成一轮
 let busy = false;
 let turnNo = 0;
 let intr = null;           // { flag, p, resolve }:当前回合的"被停止"信号
@@ -92,6 +92,10 @@ const toolResult = (toolId, content, isError, toolUseResult) => {
     ...(toolUseResult ? { toolUseResult } : {}) });
 };
 const sysEvent = (subtype, extra) => out({ type: 'system', subtype, ...extra });
+// r223 起:仿当前命令行 2.1.334,init 带能力表,每条带编号的用户消息依次发 command_lifecycle(queued、started、completed;被停止清掉的 cancelled)
+const CAPS = ['interrupt_receipt_v1', 'interrupt_cancel_queued_v1', 'msg_lifecycle_v1', 'lifecycle_idle_v1'];
+const lifecycle = (uuid, state) => { if (uuid) out({ type: 'command_lifecycle', command_uuid: uuid, state }); };
+const initEvent = () => sysEvent('init', { cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', claude_code_version: '2.1.327', capabilities: CAPS });
 const runningBgList = () => [...tasks.values()].filter((t) => t.status === 'running')
   .map((t) => ({ task_id: t.taskId, task_type: 'local_bash', description: t.description }));
 const respond = (requestId, response) => out({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
@@ -233,7 +237,9 @@ function finishInterrupted() {
   out({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use'], result: '', duration_ms: 100, num_turns: 1, total_cost_usd: 0, usage: USAGE });
 }
 
-async function userTurn(userText) {
+/** uuids:这一轮由哪些带编号的用户消息开始(合批时多条);hadTool:本轮是否出现过工具调用(默认优先级的消息只在有工具边界时并入)。 */
+async function userTurn(userText, uuids = []) {
+  uuids.forEach((u) => lifecycle(u, 'started'));
   busy = true; turnNo += 1;
   const myTurn = turnNo;
   fgs.clear();
@@ -242,7 +248,7 @@ async function userTurn(userText) {
   clog({ ev: 'turn-start', turn: myTurn, text: userText });
   append({ type: 'summary', summary: String(userText || '').slice(0, 40) || '新会话', leafUuid: crypto.randomUUID() });
   append({ ...base(), type: 'user', uuid: crypto.randomUUID(), parentUuid: null, message: { role: 'user', content: userText } });
-  sysEvent('init', { cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default' });
+  initEvent();
   const scen = readScenario();
   for (const st of (scen.steps || [])) {
     if (intr.flag) break;
@@ -250,20 +256,38 @@ async function userTurn(userText) {
   }
   if (intr.flag) {
     finishInterrupted(); busy = false;
-    // 真实命令行:停止之后,停止期间收到的消息按普通消息各起一轮
-    for (const m of injected.splice(0)) chain(() => userTurn(m));
+    uuids.forEach((u) => lifecycle(u, 'cancelled'));
+    // 真实命令行:普通停止之后,排着的消息自动接着处理:默认优先级的在前,later 的在后,同级合成一轮
+    startQueuedTurns();
     return;
   }
-  // 模型"下一次请求":把回合中途并入的消息一并交给模型,同一轮回复
-  while (injected.length) {
-    const m = injected.shift();
-    clog({ ev: 'steer-reply', turn: myTurn, text: m });
-    say(`R214-STEER-REPLY ${m}`);
+  // 模型"下一次请求":有工具边界时,把排着的默认优先级消息并入这一轮、同一轮回复
+  const absorbed = [];
+  if (fgs.size || tasks.size || (scen.steps || []).some((st) => /^bash-/.test(st.t))) {
+    for (const m of injected.filter((x) => x.priority !== 'later')) { injected.splice(injected.indexOf(m), 1); absorbed.push(m); }
+  }
+  for (const m of absorbed) {
+    lifecycle(m.uuid, 'started');
+    clog({ ev: 'steer-reply', turn: myTurn, text: m.text });
+    say(`R214-STEER-REPLY ${m.text}`);
   }
   say(`R214-REPLY ${userText}`);
+  absorbed.forEach((m) => lifecycle(m.uuid, 'completed'));
   out({ type: 'result', subtype: 'success', is_error: false, result: 'R214-FINAL', duration_ms: 100, num_turns: 1, total_cost_usd: 0, usage: USAGE });
+  uuids.forEach((u) => lifecycle(u, 'completed'));
   clog({ ev: 'turn-end', turn: myTurn });
   busy = false;
+  startQueuedTurns();
+}
+
+/** 这一轮之后处理排着的消息:默认优先级的先、later 的后;同级的合成一轮(文字按推入顺序换行拼接)。 */
+function startQueuedTurns() {
+  for (const lvl of [(x) => x.priority !== 'later', (x) => x.priority === 'later']) {
+    const batch = injected.filter(lvl);
+    if (!batch.length) continue;
+    batch.forEach((m) => injected.splice(injected.indexOf(m), 1));
+    chain(() => userTurn(batch.map((m) => m.text).join('\n'), batch.map((m) => m.uuid).filter(Boolean)));
+  }
 }
 
 async function notifyTurn(t) {
@@ -273,7 +297,7 @@ async function notifyTurn(t) {
   clog({ ev: 'notify-turn', turn: turnNo, taskId: t.taskId });
   const body = `<task-notification>\n<task-id>${t.taskId}</task-id>\n<status>completed</status>\n<summary>Background command "${t.description}" completed (exit code 0)</summary>\n</task-notification>`;
   append({ ...base(), type: 'user', uuid: crypto.randomUUID(), parentUuid: null, message: { role: 'user', content: body } });
-  sysEvent('init', { cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default' });
+  initEvent();
   say(`R214-NOTIFY-REPLY ${t.taskId}`);
   out({ type: 'result', subtype: 'success', is_error: false, result: 'R214-NOTIFY', duration_ms: 100, num_turns: 1, total_cost_usd: 0, usage: USAGE });
   busy = false;
@@ -319,7 +343,10 @@ rl.on('line', (line) => {
   if (msg.type !== 'user') return;
   const c = msg.message && msg.message.content;
   const text = typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => b.text || '').join('') : '');
-  if (busy) { clog({ ev: 'user-while-busy', text }); injected.push(text); return; }
-  chain(() => userTurn(text));
+  const uuid = typeof msg.uuid === 'string' && msg.uuid ? msg.uuid : null;
+  const priority = typeof msg.priority === 'string' ? msg.priority : null;
+  lifecycle(uuid, 'queued');
+  if (busy) { clog({ ev: 'user-while-busy', text, priority }); injected.push({ text, uuid, priority }); return; }
+  chain(() => userTurn(text, uuid ? [uuid] : []));
 });
 rl.on('close', () => { stdinClosed = true; });

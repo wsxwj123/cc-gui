@@ -59,7 +59,8 @@ caseTest('G1 回合进行中连发三条:排队栏依次显示三条;这一轮�
   const bar = await items(page).allInnerTexts();
   q.forEach((t, i) => expect(bar[i], `排队栏第 ${i + 1} 行应是「${t}」`).toContain(t));
   await settle(page, ctx);
-  expect(texts(ctx), '会话记录:首条 + 一条合并的提问').toEqual(['G1 首条 SLOW5', q.join('\n')]);
+  const ownRows = texts(ctx).filter((t) => t !== `${ctx.marker} 历史第 1 条`); // 排除夹具预置的历史提问,只比本用例自己产生的提问行
+  expect(ownRows, '会话记录(本用例产生的提问行):首条 + 一条合并的提问').toEqual(['G1 首条 SLOW5', q.join('\n')]);
   await expect.poll(() => ui.userCards(page).filter({ hasText: q[0] }).count(), { message: '界面上含「甲」的用户气泡只有一个', timeout: 20_000 }).toBe(1);
   const card = await ui.userCards(page).filter({ hasText: q[0] }).first().innerText();
   expect(q.every((t) => card.includes(t)), `这一个气泡里应含三段(实际:${card})`).toBe(true);

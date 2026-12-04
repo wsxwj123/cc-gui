@@ -172,6 +172,13 @@ export async function waitForPhase(ctl, sid, want, timeoutMs = 40_000) {
     await new Promise((r) => setTimeout(r, 100));
   }
 }
+/** 假命令行从标准输入收到的用户消息(r223 起新增的观察文件):[{ t, uuid, priority, text }]。 */
+export function stdinLog(ctl, sid) {
+  try {
+    return fs.readFileSync(rel(ctl, sid, '.stdin.jsonl'), 'utf8').split('\n').filter(Boolean)
+      .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  } catch { return []; }
+}
 export function runPid(ctl, sid) {
   try {
     const m = /pid=(\d+)/.exec(fs.readFileSync(rel(ctl, sid, '.started'), 'utf8'));

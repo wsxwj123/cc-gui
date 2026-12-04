@@ -9,6 +9,11 @@
 //                  只生效一次(读到就删),重新拉起的进程不受影响
 // 回合分三段:init → assistant(第 1 块)【等 chunk】→ assistant(第 2 块)【等 done】→ 收尾 + result。
 // 回合结束后进程不退出(与真实命令行常驻模式一致)。
+// r223 起(仿命令行 2.1.334 的自带队列):init 带能力表(msg_lifecycle_v1);带编号的用户消息依次发 command_lifecycle
+// (queued 收到即发、started 回合开始、completed 在 result 之后);回合进行中收到的消息排队:默认优先级的先、priority:'later' 的后,
+// 同级合成一轮(文字换行拼接);两轮之间留 1 秒空档(让 <sid>.phase = final 来得及被观察到);
+// 回合被按住(<sid>.slow-ms / .hold-once)期间进程一条事件都不吐,收到的 queued 事件攒着,放行后再依次补发。
+// 新增观察文件 <sid>.stdin.jsonl:命令行从标准输入收到的每条用户消息 { t, uuid, priority, text }。
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -82,12 +87,18 @@ if (!oneShot) {
 
 const assistantMsg = (text) => ({ id: `msg_r197_${crypto.randomBytes(4).toString('hex')}`, type: 'message', role: 'assistant', model: MODEL,
   content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: USAGE });
+const CAPS = ['interrupt_receipt_v1', 'interrupt_cancel_queued_v1', 'msg_lifecycle_v1', 'lifecycle_idle_v1'];
+let holding = false;            // 回合被按住(命令行"没初始化完")期间为 true:不吐任何事件
+const heldEvents = [];
+const emit = (o) => { if (holding) heldEvents.push(o); else out(o); };
+const lifecycle = (uuid, state) => { if (uuid) emit({ type: 'command_lifecycle', command_uuid: uuid, state, uuid: crypto.randomUUID(), session_id: sid }); };
 const say = (text) => { const msg = assistantMsg(text); out({ type: 'assistant', session_id: sid, uuid: crypto.randomUUID(), parent_tool_use_id: null, message: msg }); append({ ...base(), type: 'assistant', uuid: crypto.randomUUID(), parentUuid: null, message: msg }); };
 
-async function round(userText) {
+async function round(userText, uuids = []) {
+  uuids.forEach((u) => lifecycle(u, 'started'));
   append({ type: 'summary', summary: String(userText || '').slice(0, 40) || '新会话', leafUuid: crypto.randomUUID() });
   append({ ...base(), type: 'user', uuid: crypto.randomUUID(), parentUuid: null, message: { role: 'user', content: userText } });
-  out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', uuid: crypto.randomUUID() });
+  out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', claude_code_version: '2.1.267', capabilities: CAPS, uuid: crypto.randomUUID() });
   for (const s of ['chunk', 'done', 'go']) rmQuiet(phaseFile(s));
   say(live.chunk1(sid, userText));
   writePhase('phase', 'chunk1');
@@ -101,20 +112,47 @@ async function round(userText) {
   out({ type: 'result', subtype: 'success', is_error: false, session_id: sid, uuid: crypto.randomUUID(),
     result: 'R197-FINAL', duration_ms: 100, num_turns: 1, total_cost_usd: 0, usage: USAGE });
   writePhase('phase', 'final');
+  uuids.forEach((u) => lifecycle(u, 'completed'));
 }
 
 if (oneShot) { await round(printArg); process.exit(0); }
 
-const queue = [];
+const queue = [];   // { text, uuid, priority }
 let running = false;
-const pump = async () => { if (running) return; running = true; while (queue.length) { await waitGate(sid); await round(queue.shift()); } running = false; };
+/** 取下一批:默认优先级的先、later 的后;同级的合成一轮(文字按推入顺序换行拼接)。 */
+const nextBatch = () => {
+  if (!queue.length) return null;
+  const lvl = queue.some((q) => q.priority !== 'later') ? (q) => q.priority !== 'later' : (q) => q.priority === 'later';
+  const batch = queue.filter(lvl);
+  batch.forEach((q) => queue.splice(queue.indexOf(q), 1));
+  return batch;
+};
+const pump = async () => {
+  if (running) return; running = true;
+  let first = true;
+  for (let batch = nextBatch(); batch; batch = nextBatch()) {
+    if (!first) await sleep(1000);   // 两轮之间的空档
+    first = false;
+    holding = true;
+    await waitGate(sid);
+    holding = false;
+    heldEvents.splice(0).forEach((o) => out(o));
+    await round(batch.map((q) => q.text).join('\n'), batch.map((q) => q.uuid).filter(Boolean));
+  }
+  running = false;
+};
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   let msg; try { msg = JSON.parse(line); } catch { return; }
   if (msg.type === 'control_request') { out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } }); return; }
   if (msg.type !== 'user') return;
   const c = msg.message && msg.message.content;
-  queue.push(typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => b.text || '').join('') : ''));
-  void pump();
+  const text = typeof c === 'string' ? c : (Array.isArray(c) ? c.map((b) => b.text || '').join('') : '');
+  const uuid = typeof msg.uuid === 'string' && msg.uuid ? msg.uuid : null;
+  const priority = typeof msg.priority === 'string' ? msg.priority : null;
+  try { fs.appendFileSync(phaseFile('stdin.jsonl'), `${JSON.stringify({ t: Date.now(), uuid, priority, text })}\n`); } catch { /* 忽略 */ }
+  queue.push({ text, uuid, priority });
+  void pump();               // 先让 pump 进入"按住"状态(同步),再发 queued:被按住期间 queued 攒在 heldEvents 里
+  lifecycle(uuid, 'queued');
 });
 rl.on('close', () => process.exit(0));

@@ -40,7 +40,8 @@ test('D4 判断顺序:已登记撤回的编号先回 CHAT_MESSAGE_WITHDRAWN(哪�
   expectBody(await queue(ctx, uw, 'D4 将被撤回'), 409, WITHDRAWN, '回合进行中再交付已撤回编号(账本里有它,但撤回登记优先)');
   expect((await queue(ctx, ud, 'D4 会处理完')).status).toBe(200);
   await waitRounds(ctx, 2);
-  await sleepMs(500);
+  // 本套件起回合的请求带 promptSuggestions:'auto',假命令行不发输入预测:每轮 result 到达后后端要等满 4 秒才转空闲(INTERFACE 3.13 第 1 条),这里等 6 秒(4 秒 + 2 秒余量)
+  await sleepMs(6000);
   expectBody(await queue(ctx, uw, 'D4 将被撤回'), 409, WITHDRAWN, '空闲时交付已撤回编号');
   expectBody(await queue(ctx, ud, 'D4 会处理完'), 409, err('queue-id-conflict', E.CONFLICT), '空闲时交付账本里已有的编号');
   expectBody(await queue(ctx, rid(), 'D4 全新'), 409, err('no-active-turn', E.NOACTIVE), '空闲时交付全新编号');

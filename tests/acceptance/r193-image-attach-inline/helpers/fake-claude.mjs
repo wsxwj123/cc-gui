@@ -8,8 +8,11 @@
 //        紧跟每张图一条 isMeta:true 的用户行,内容是字符串 `[Image: source: <路径>/images/<编号>.png]`;内容为字符串时一切照旧。
 //        回合进行中的并入(真机取样):不写用户行,连写两行 —— { type:'queue-operation', operation:'remove', content:<并入的内容> },
 //        再 { type:'attachment', attachment:{ type:'queued_command', prompt:<收到的内容(字符串或数组)>, source_uuid:<标准输入那条消息的 uuid>, commandMode:'prompt' } }。
-//   (三) 并入:带 uuid 的用户消息在回合进行中到达 → 立刻吐 command_lifecycle queued、写 queued_command 行、吐 started(并入本回合),本回合 result 之后吐 completed。
+//   (三) 并入:带 uuid 的【默认优先级】用户消息在回合进行中到达 → 立刻吐 command_lifecycle queued、写 queued_command 行、吐 started(并入本回合),本回合 result 之后吐 completed。
 //        没有回合在进行时到达的消息,按普通新回合处理(带 uuid 时同样吐 queued / started / completed)。
+//        r223 起(按真命令行 2.1.334,参照 r223-native-queue 的假命令行):回合进行中到达的 priority:'later' 消息(页面把排队消息交给命令行的 POST /api/chat/queue)
+//        不并入:只吐 queued,留在队列里,本回合 result 之后另起一轮(started / completed);cancel_async_message 对它回 cancelled:true(⚡并入先撤回再以新编号并入)。
+//        system/init 的能力表含 msg_lifecycle_v1 与 interrupt_cancel_queued_v1。收信日志的 steer 字段只对真正并入的消息为 true(later 消息为 false)。
 //   (四) 场景 apiError:{ status, error, text } —— 本回合对上游报错(形态取自 r176 假命令行:助手消息先落盘,再吐 assistant(synthetic) + result(is_error:true))。
 //   (五) 新会话第一次落盘时,回合开头写够 3 行(summary + 两行 queue-operation + 用户行),侧栏才会列出它(取自 r190)。
 // 行为由场景文件 $CGUI_FAKE_CLAUDE_DIR/scenario.json 控制(每开一回合读一次;没写的字段取默认值):
@@ -233,7 +236,7 @@ async function runRoundInner({ content, uuid }) {
   const interruptedEarly = await sleepInterruptible(sc.startDelayMs);
   status.openedAt = Date.now();
   writeStatus();
-  out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', capabilities: ['interrupt_cancel_queued_v1'], uuid: crypto.randomUUID() });
+  out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'], uuid: crypto.randomUUID() });
 
   const id = `r193_fake_${crypto.randomUUID()}`;
 
@@ -346,8 +349,9 @@ rl.on('line', (line) => {
   const c = msg.message && msg.message.content;
   const uuid = typeof msg.uuid === 'string' && msg.uuid ? msg.uuid : null;
   if (TITLE_GEN) { queue.push({ content: c, uuid: null }); void pump(); return; }
-  // 回合进行中读到的带 uuid 的消息 = 并入。
-  const steer = Boolean(uuid) && roundActive;
+  // 回合进行中读到的带 uuid 的默认优先级消息 = 并入;priority:'later' 的留在队列里,本回合之后另起一轮。
+  const priority = typeof msg.priority === 'string' ? msg.priority : null;
+  const steer = Boolean(uuid) && roundActive && priority !== 'later';
   logReceived(c, uuid, steer);
   if (uuid) lifecycle('queued', uuid);
   if (steer) {
@@ -356,7 +360,7 @@ rl.on('line', (line) => {
     mergedSteers.push(uuid);
     return;
   }
-  queue.push({ content: c, uuid });
+  queue.push({ content: c, uuid, priority });
   void pump();
 });
 await new Promise((resolve) => rl.on('close', resolve));
