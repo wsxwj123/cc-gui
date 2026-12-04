@@ -91,6 +91,34 @@ await check('取样序列逐条:E10a(L1、/context、L3 各自一轮)、E1(三�
     [['A1', 'turn'], ['L1', 'turn'], ['L2', 'turn']], 'E4');
 });
 
+console.log('[第二批第 22 条:默认优先级的消息在本轮之后单独成轮]');
+await check('回合中途经 pushToBusySlot 不带优先级推入、本轮之后单独成轮(started 判为 turn)→ 排队回合在跑,到这一轮 result 为止;工具边界并入的不算;POST /api/chat 自己的提问(不经推入函数)不算', () => {
+  lg.__resetHandoffLedger();
+  const sid = randomUUID(); const pushed = [];
+  const slot = { sessionId: sid, idle: false, closing: false, pumpEnded: false, exitCode: null, queueMark: 'idle', queuedTurn: false, input: { push: (m) => { pushed.push(m); return true; } } };
+  const procs = new Map([['p22', slot]]);
+  lg.registerSlot('p22', { sessionId: sid });
+  const feed = (m) => trackQueueLifecycle(slot, 'p22', m, m.type === 'command_lifecycle' ? lg.noteLifecycle(m) : null);
+  const lc = (u, state) => ({ type: 'command_lifecycle', command_uuid: u, state, uuid: randomUUID() });
+  const own = randomUUID(); lg.beginHandoff(own, { sessionId: sid, procId: 'p22' }); // POST /api/chat 的提问:直接记账本
+  feed(lc(own, 'queued')); feed(lc(own, 'started'));
+  assert.equal(slot.queuedTurn, false, '用户自己发的这一轮不算排队回合');
+  feed({ type: 'assistant', parent_tool_use_id: null });
+  const [A, B] = [randomUUID(), randomUUID()];
+  assert.equal(chat.pushToBusySlot(procs, { sessionId: sid, uuid: A, content: '甲' }).status, 200);
+  assert.equal(chat.pushToBusySlot(procs, { sessionId: sid, uuid: B, content: '乙' }).status, 200);
+  feed(lc(A, 'queued')); feed(lc(B, 'queued')); feed(lc(A, 'started'));
+  assert.equal(slot.queuedTurn, false, '工具边界并入不算');
+  feed(lc(A, 'completed')); feed({ type: 'result' }); feed(lc(own, 'completed'));
+  assert.equal(sessionHasQueuedWork(procs, sid), false, '本轮结束、B 还没开始:不算');
+  feed(lc(B, 'started'));
+  assert.equal(slot.queuedTurn, true, 'B 单独成轮开始:排队回合在跑');
+  assert.equal(sessionHasQueuedWork(procs, sid), true, 'POST /api/chat 据此回 409');
+  feed({ type: 'assistant', parent_tool_use_id: null }); feed({ type: 'result' }); feed(lc(B, 'completed'));
+  assert.equal(slot.queuedTurn, false, '这一轮 result 到了清掉');
+  assert.equal(slot.midTurnPushes?.size ?? 0, 0, '记下的编号开始后即清掉,不累积');
+});
+
 console.log('[接口 3.6、3.7:trackQueueLifecycle 与 sessionHasQueuedWork]');
 await check('只对账本登记过的编号返回推送;later 编号开新一轮记排队回合在跑、result 清掉;并入的与不带优先级的不记;只有 started 带 kind', () => {
   lg.__resetHandoffLedger();

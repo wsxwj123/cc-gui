@@ -149,7 +149,12 @@ export function trackQueueLifecycle(slot, procId, m, lifecycle) {
   slot.queueMark = mark;
   if (m?.type === 'result') slot.queuedTurn = false;
   if (!lifecycle) return null;
-  if (m.state === 'started' && kind === 'turn' && lifecycle.priority === 'later') slot.queuedTurn = true;
+  // 第二批第 22 条:回合中途不带优先级推入(⚡ 并入、steer)、没赶上工具边界而在这一轮之后单独成轮的(pushToBusySlot 记在
+  // slot.midTurnPushes),开始后同样算「排队回合在跑」。不按优先级一律记:POST /api/chat 自己的提问同样登记在账本里、同样有
+  // started(判为 turn),一律记会把用户自己的回合也当成排队回合,同会话新消息就不能再按改动前的规则接管卡住的回合。
+  const midTurn = slot.midTurnPushes instanceof Set && slot.midTurnPushes.has(lifecycle.uuid);
+  if (m.state === 'started' && kind === 'turn' && (lifecycle.priority === 'later' || midTurn)) slot.queuedTurn = true;
+  if (midTurn && m.state !== 'queued') slot.midTurnPushes.delete(lifecycle.uuid); // 已开始(并入或成轮)或有终态:不再需要
   if (!lifecycle.sessionId) return null;
   return {
     type: 'queue-lifecycle', sessionId: lifecycle.sessionId, pid: String(procId), uuid: lifecycle.uuid, state: m.state,
@@ -4446,7 +4451,8 @@ export function findBusySlot(procs, sessionId) {
   return null;
 }
 
-// r223(接口 3.7):同会话有进程「排队回合在跑」(slot.queuedTurn,泵没结束),或交付账本里有属于这个会话、无终态、所在进程泵没结束的
+// r223(接口 3.7):同会话有进程「排队回合在跑」(slot.queuedTurn,泵没结束;含第二批第 22 条默认优先级单独成轮的那一轮),
+// 或交付账本里有属于这个会话、无终态、所在进程泵没结束的
 // later 编号(这一轮之后命令行会自己开始它们)→ true。POST /api/chat 据此回 409 queued-turn-running,不进等待段。
 export function sessionHasQueuedWork(procs, sessionId) {
   if (typeof sessionId !== 'string' || !sessionId) return false;
@@ -4552,6 +4558,12 @@ export function pushToBusySlot(procs, request, { priority = null } = {}) {
   } catch {
     abortHandoff(request.uuid);
     return { status: 500, body: queueErrorBody('queue-acceptance-unknown') };
+  }
+  // 第二批第 22 条:不带优先级的这条若没赶上工具边界,命令行会在这一轮之后让它单独成轮;记下编号,那一轮开始时
+  // trackQueueLifecycle 据此记「排队回合在跑」(开始或有终态后删掉)。
+  if (!priority) {
+    if (!(hit.slot.midTurnPushes instanceof Set)) hit.slot.midTurnPushes = new Set();
+    hit.slot.midTurnPushes.add(request.uuid);
   }
   return { status: 200, body: { ok: true, accepted: true, pid: String(hit.pid) } };
 }
