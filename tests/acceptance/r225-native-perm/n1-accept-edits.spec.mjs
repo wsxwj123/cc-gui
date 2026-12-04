@@ -4,7 +4,7 @@ import { test, expect } from '@playwright/test';
 import path from 'node:path';
 import fs from 'node:fs';
 import { scene, startTurn, awaitResults, expectNormalCard, expectAnyCard, rememberOptions, clickAllow, allowCurrent, denyCurrent, waitCard, waitCardWith, waitCardWithout,
-  outsideCard, withHomeFiles, homeSettings, useCleanup } from './helpers/kit.mjs';
+  outsideCard, cardKind, withHomeFiles, homeSettings, useCleanup } from './helpers/kit.mjs';
 import { uniq } from './helpers/fixtures.mjs';
 
 useCleanup();
@@ -125,6 +125,10 @@ test('N06 接受编辑_写工作区外文件_弹工作区外路径卡_授权此�
     await expect(outsideCard(page)).toContainText('Claude 想访问工作目录之外的路径');
     expect(fs.existsSync(fa), '卡弹出期间文件不应已被写入').toBe(false);
     await outsideCard(page).getByRole('button', { name: /^授权此目录/ }).click();
+    // 先等 a.txt 那张卡消失(第一个文件写入后卡还会显示片刻),再记第二次写入期间出现的卡;
+    // 若 b.txt 真的弹了卡,界面上一直有卡,这里等满 15 秒后照常进入下面的记录与断言,用例仍然失败
+    await expect.poll(() => fs.existsSync(fa), { timeout: 30_000, message: '授权后 a.txt 应被写入' }).toBe(true);
+    for (const t = Date.now(); Date.now() - t < 15_000 && (await cardKind(page)); ) await new Promise((r) => setTimeout(r, 300));
     const { results, cards } = await awaitResults(page, w.t0, 2);
     expect(results.length, '两次写入都应拿到结果').toBe(2);
     expect(fs.readFileSync(fa, 'utf8'), '授权后第一个文件应写入').toBe('A');

@@ -3,7 +3,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { scene, startTurn, awaitResults, expectAnyCard, expectNormalCard, denyCurrent, clickAllow, waitCard, cardKind, normalCard, askCard, setMode, modeButton, MODE,
+import { scene, startTurn, awaitResults, expectAnyCard, expectNormalCard, denyCurrent, clickAllow, waitCard, cardKind, currentCard, normalCard, askCard, setMode, modeButton, MODE,
   DENY_REASON_DONTASK, withHomeFiles, homeSettings, homeDir, useCleanup, API } from './helpers/kit.mjs';
 import { dataRoot } from './helpers/fixtures.mjs';
 
@@ -109,7 +109,9 @@ test('N12 回合进行中把档位从接受编辑切到放任_之后的rm不再�
   await expectAnyCard(page, '切档前的第一次 rm');
   await setMode(page, 'bypassPermissions');
   // 第一张卡切档后是否还在不作要求;还在就拒绝掉,让回合继续走到第二条命令
-  if (await cardKind(page)) await denyCurrent(page);
+  // 取到卡之后卡才消失时,点击会落空,按「卡已消失」处理,不报错
+  const { loc: firstCard } = await currentCard(page);
+  if (firstCard) await firstCard.getByRole('button', { name: '拒绝', exact: true }).click({ timeout: 3_000 }).catch(() => {});
   await expect.poll(() => cardKind(page), { timeout: 15_000, message: '第一张卡处理后界面上不应再有卡' }).toBeNull();
   const { results, cards } = await awaitResults(page, w.t0, 2, { stopOnCard: true });
   expect(cards, `切到放任后第二次 rm 不应再弹卡,实际出现过:${JSON.stringify(cards)}`).toEqual([]);
