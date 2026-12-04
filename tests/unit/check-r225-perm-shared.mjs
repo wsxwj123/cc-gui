@@ -142,5 +142,47 @@ check(`命令词认不准就问:${unclearYes.length} 条要确认、${unclearNo.
   const t0 = Date.now(); assert.equal(m.bashCommandUnclear(big), false); assert.ok(Date.now() - t0 < 500, '长命令应线性时间');
 });
 
+// r225 9.10 第 20a 条:命令行 2.1.334「接受编辑」档放行判定(SA())先剥 timeout <时长>、time、nice、stdbuf、nohup、command、builtin、noglob
+// 再看首词;执行前检查照剥(另有 env、sudo、exec),剥完再判删除闭集、文件破坏项与「认不准」。
+const prefixPlain = ['timeout 5 rm a.txt', 'timeout 5s rm a', 'timeout 1.5m rm a', 'timeout -s KILL 5 rm a', 'timeout -sKILL 5 rm a', 'timeout -k 2 5 rm a',
+  'timeout -k2 5 rm a', 'timeout --signal=TERM 5 rm a', 'timeout --signal TERM 5 rm a', 'timeout --kill-after=1 5 rm a', 'timeout --preserve-status --foreground -v 5 rm a',
+  'timeout -- 5 rm a', 'nice rm a.txt', 'nice -n 5 rm a', 'nice -n -5 rm a', 'nice -n5 rm a', 'nice -5 rm a', 'nice --adjustment=5 rm a', 'nice --adjustment 5 rm a',
+  'nice -- rm a', 'stdbuf -oL rm a', 'stdbuf -o L rm a', 'stdbuf -i0 -e0 rm a', 'stdbuf --output=L rm a', 'stdbuf --error 0 rm a', 'noglob rm a', 'builtin command rm a',
+  'builtin -- command rm a', 'sudo timeout 5 rm a', 'timeout 5 sudo rm a', 'env FOO=1 nice -n 5 rm a', 'nohup timeout -s KILL 5 command rm a &', 'time nice stdbuf -oL rm a',
+  'exec timeout 5 rm a', 'X=1 noglob nice rm a', 'ls && timeout 5 rm a', 'if true; then nice rm a; fi', 'echo $(timeout 5 rm a)', 'timeout 5 rm -rf d', 'nice rmdir d', 'timeout 5 /bin/rm a'];
+const prefixTricky = ['timeout 5 "rm" a', "nice 'rm' a", 'stdbuf -oL \\rm a', 'noglob r""m a', '"timeout" 5 rm a', "'nice' rm a", '\\timeout 5 rm a', "builtin 'command' rm a",
+  'timeout --frobnicate 5 rm a', 'timeout "5" rm a', 'timeout $T rm a', 'timeout .5 rm a', 'nice --adj=5 rm a', 'stdbuf --weird rm a', 'nice -n 5 -x ls', 'timeout --foo 5 ls',
+  'nice --bogus ls', 'timeout -vk5 5 ls', 'timeout 5 find . -delete', 'nice git clean -fd', 'stdbuf -oL shred a'];
+const prefixNo = ['timeout 5 ls', 'timeout -s KILL 5 make', 'nice -n 5 make', 'nice ls', 'stdbuf -oL tail -f log', 'noglob ls *.md', 'builtin echo rm', 'timeout 5 echo rm a',
+  'nice git rm x', 'command -v rm', 'timeout 5 mkdir d', 'nice touch t', 'timeout 5 cp a b', 'nohup nice mv a b', "timeout 5 sed -i '' s/a/b/ f", 'nice -n 10 npm run build', 'timeout 5'];
+check(`第 20a 条前缀:${prefixPlain.length} 条常规写法删除闭集命中、${prefixTricky.length} 条引号 / 认不出的选项 / 文件破坏项照样拦、${prefixNo.length} 条不受影响`, () => {
+  assert.deepEqual(prefixPlain.filter((c) => !m.NATIVE_AUTO_DELETE.test(c)), [], '删除闭集漏判');
+  for (const c of [...prefixPlain, ...prefixTricky]) {
+    assert.equal(m.isHookConfirmCommand('Bash', B(c)), true, `执行前检查应拦:${JSON.stringify(c)}`);
+    assert.equal(m.isConfirmCommand('Bash', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
+    assert.deepEqual(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: B(c) }),
+      { decision: 'ask', forcedConfirm: true, reason: m.HOOK_REASON_CONFIRM_DELETE }, `接受编辑档应 ask:${JSON.stringify(c)}`);
+  }
+  for (const c of prefixNo) {
+    assert.equal(m.NATIVE_AUTO_DELETE.test(c), false, `删除闭集不应命中:${JSON.stringify(c)}`);
+    assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('Bash', B(c)), false, `执行前检查不应拦:${JSON.stringify(c)}`);
+  }
+  // sed -i 由命令行自己判断:它的 sed 检查同样先经 SA() 剥前缀(2.1.334 Kmo),执行前检查不表态,前缀前后一致
+  for (const c of ["sed -i '' s/a/b/ f", "timeout 5 sed -i '' s/a/b/ f", "nice -n 5 sed -i '' s/a/b/ f"]) {
+    assert.equal(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: B(c) }), null, c);
+    assert.equal(m.isConfirmCommand('Bash', B(c)), false, c);
+  }
+});
+check('第 20a 条前缀:长串前缀与选项仍是线性时间(删除闭集正则与命令词检查)', () => {
+  const inputs = ['timeout ' + '-k1 '.repeat(15000) + 'x', 'stdbuf ' + '-oL '.repeat(15000) + 'x', ';timeout -v'.repeat(5000), 'nice -n 1 '.repeat(6000) + 'ls',
+    'timeout -k '.repeat(6000) + '5 ls', 'X=1 '.repeat(15000) + 'ls'];
+  for (const s of inputs) {
+    const t0 = Date.now();
+    m.NATIVE_AUTO_DELETE.test(s); m.bashCommandUnclear(s);
+    assert.ok(Date.now() - t0 < 500, `用时过长:${s.slice(0, 24)}…(${s.length} 字符)`);
+  }
+});
+
 if (failed) { console.log(`check-r225-perm-shared: ${failed} 项失败`); process.exit(1); }
 console.log('check-r225-perm-shared: 全部通过');

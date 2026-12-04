@@ -11,9 +11,23 @@ export const OTHER_DANGEROUS_BASH = /\bgit\s+push\b[^\n]*(--force|\s-f\b)|\bgit\
 export const DANGEROUS_BASH = new RegExp(`${FILE_DESTROY_BASH.source}|${OTHER_DANGEROUS_BASH.source}`, 'i');
 
 // 删除闭集(方案 9.1,正则以 .devflow/r225-spike/delete-cmd-table-v2.mjs 为准):原生 acceptEdits 直接执行的删除写法只有 rm、rmdir 一族,
-// 其余删除写法原生都询问(N1 实测)。只认命令位置:行首与 ; & | ( { $( 反引号 换行,以及 then / do / else / ! 之后,可带 sudo、env、
-// command 等前缀与路径前缀;空白之后不算命令位置(echo rm、git rm 不命中)。
-export const NATIVE_AUTO_DELETE = /(?:^|[;&|({`\n]|\$\(|\b(?:then|do|else)\s|!\s)\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|env|sudo(?:\s+-\S+)*|command|exec|nohup|time)\s+)*\\?(?:\/\S*\/)?(?:rm|rmdir)(?=\s|$|[;&|)`])/i;
+// 其余删除写法原生都询问(N1 实测)。只认命令位置:行首与 ; & | ( { $( 反引号 换行,以及 then / do / else / ! 之后,可带前缀与路径前缀;
+// 空白之后不算命令位置(echo rm、git rm 不命中)。
+// 前缀(9.10 第 20a 条):命令行 2.1.334「接受编辑」档放行判定(SA())先剥掉 timeout <时长>、time、nice、stdbuf、nohup、command、builtin、
+// noglob 与变量赋值,再看首词是不是 rm / rmdir;这里全部照剥,另加命令行不剥的 env、sudo、exec 与 --(并进闭集偏严)。前缀的选项写法
+// 认不全的(合并短选项、缩写长选项等)这条正则不命中,由下面的命令词检查(RUNNER_OPTS)按「认不准」询问。
+const DELETE_PREFIX_WORDS = [
+  '[A-Za-z_][A-Za-z0-9_]*=\\S*', 'env', 'sudo(?:\\s+-\\S+)*', 'exec', 'nohup', 'noglob', 'builtin', '--',
+  'command(?:\\s+-p+)*',
+  'time(?:\\s+-p)?',
+  'timeout(?:\\s+(?:--(?:foreground|preserve-status|verbose)|--(?:kill-after|signal)(?:=|\\s+)\\S+|-v|-[ks]\\s*\\S+))*(?:\\s+--)?\\s+\\d+(?:\\.\\d+)?[smhd]?',
+  'nice(?:\\s+(?:-n\\s*-?\\d+|-[-+]?\\d+|--adjustment(?:=|\\s+)-?\\d+))?',
+  'stdbuf(?:\\s+(?:-[ioe]\\s*\\S+|--(?:input|output|error)(?:=|\\s+)\\S+))*',
+];
+export const NATIVE_AUTO_DELETE = new RegExp(
+  `(?:^|[;&|({\`\\n]|\\$\\(|\\b(?:then|do|else)\\s|!\\s)\\s*(?:(?:${DELETE_PREFIX_WORDS.join('|')})\\s+)*\\\\?(?:\\/\\S*\\/)?(?:rm|rmdir)(?=\\s|$|[;&|)\`])`,
+  'i',
+);
 // PowerShell 工具(仅 Windows;输入字段没取到样本):命令里出现删除类 cmdlet 或别名即算。
 export const PS_DELETE = /(?:^|[^\w-])(?:remove-item|ri|rm|rmdir|del|erase|rd)(?![\w-])/i;
 
@@ -96,13 +110,16 @@ export function nativeModeHookDecision({ mode, toolName, toolInput, mcpAutoAppro
 // ── r225 安全修复:命令位置上的词「认不准就问」 ─────────────────────────────────────────────
 // 删除闭集按字面认 rm / rmdir;命令行自己会把 "rm"、r''m、\rm、$'rm' 这类写法还原成 rm,在「接受编辑」档直接执行。所以每一段简单命令
 // (管道、&&、||、;、&、换行、子 shell、命令替换、进程替换分开)剥掉变量赋值、then / do / if 等关键字与 env / command / sudo / exec /
-// nohup / time 前缀之后的命令词,只要含引号、反斜杠、$、反引号、通配符或花括号,一律按需要确认处理。bash -c / sh -c / eval 的参数能
+// nohup / time / timeout / nice / stdbuf / noglob / builtin 前缀之后的命令词,只要含引号、反斜杠、$、反引号、通配符或花括号,一律按需要确认处理。bash -c / sh -c / eval 的参数能
 // 去引号还原就按同样规则查,还原不了就询问;从标准输入读脚本的 shell(heredoc、管道、here-string)询问。整条命令认不出(引号或括号
 // 不配对、不加引号的 heredoc 正文里有命令替换、heredoc 结束词写法认不出)同样询问。
 const UNSAFE_WORD_CHARS = /["'\\$`*?[{]/;
 const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 const KEYWORD_PREFIXES = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{']);
-// 前缀命令的选项:flags 不带参数,withArg 跳过下一个词,describe 只查不执行;其余选项认不出。sudo 带任何选项都认不出。
+// 前缀命令的选项:flags 不带参数,withArg 跳过下一个词,attached 是参数连写的选项(-k5、--signal=TERM),describe 只查不执行;
+// operand 是选项之后必有的一个参数(timeout 的时长);其余选项、写法认不出的时长都按认不准。sudo 带任何选项都认不出。
+// 覆盖命令行「接受编辑」档放行判定剥的全部前缀(9.10 第 20a 条:timeout、nice、stdbuf、noglob、builtin、command、nohup、time),
+// 另加 env、sudo、exec。
 const RUNNER_OPTS = {
   env: { flags: new Set(['-i', '-0', '-v', '-', '--ignore-environment', '--null', '--debug']), withArg: new Set(['-u', '-C', '-P', '--unset', '--chdir']) },
   command: { flags: new Set(['-p']), withArg: new Set(), describe: new Set(['-v', '-V']) },
@@ -110,6 +127,16 @@ const RUNNER_OPTS = {
   time: { flags: new Set(['-p']), withArg: new Set() },
   nohup: { flags: new Set(), withArg: new Set() },
   sudo: { flags: new Set(), withArg: new Set() },
+  noglob: { flags: new Set(), withArg: new Set() },
+  builtin: { flags: new Set(), withArg: new Set() },
+  timeout: {
+    flags: new Set(['-v', '--verbose', '--foreground', '--preserve-status']),
+    withArg: new Set(['-k', '-s', '--kill-after', '--signal']),
+    attached: /^(?:-[ks].|--(?:kill-after|signal)=)/,
+    operand: /^\d+(?:\.\d+)?[smhd]?$/,
+  },
+  nice: { flags: new Set(), withArg: new Set(['-n', '--adjustment']), attached: /^(?:-[-+]?\d+$|-n.|--adjustment=)/ },
+  stdbuf: { flags: new Set(), withArg: new Set(['-i', '-o', '-e', '--input', '--output', '--error']), attached: /^(?:-[ioe].|--(?:input|output|error)=)/ },
 };
 const INLINE_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 const SHELL_OPTS_WITH_ARG = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file']);
@@ -239,7 +266,12 @@ function simpleCommandUnclear(words, depth) {
       if (o === '--') { i += 1; break; }
       if (runner.describe?.has(o)) return false;
       if (runner.withArg.has(o)) { i += 2; continue; }
-      if (!runner.flags.has(o)) return true;
+      if (!runner.flags.has(o) && !runner.attached?.test(o)) return true;
+      i += 1;
+    }
+    if (runner.operand) {
+      if (i >= n) return false;
+      if (!runner.operand.test(words[i])) return true;
       i += 1;
     }
   }
