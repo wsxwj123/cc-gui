@@ -235,7 +235,8 @@ const decisionOf = (out) => {
   // P2:hook 只读 decision/updatedInput,always 会被静默丢弃 → 后台代理的卡不得给
   // "始终允许"。并进 noAlways 而不是只藏 option:doAllow 也读它,分开写会漂移
   // (卡片实例被 React 复用,remember='always' 能从上一张普通卡带过来)。
-  assert.ok(/const noAlways = dangerous \|\| planNoAlways \|\| !!req\.bgAgent;/.test(prompt),
+  // r225:末尾另并入服务端标的 noAlways / forcedConfirm(强制确认卡),bgAgent 仍在同一个 noAlways 里。
+  assert.ok(/const noAlways = dangerous \|\| planNoAlways \|\| !!req\.bgAgent\b[^\n]*;/.test(prompt),
     'bgAgent 必须并进 noAlways(同时挡住 option 渲染与 doAllow 分支)');
   assert.ok(/\{!noAlways && <option value="always">/.test(prompt), '"始终允许" option 受 noAlways 门控');
   assert.ok(/remember === 'always' && !noAlways\) onAlwaysAllow\(req\)/.test(prompt),
