@@ -768,7 +768,11 @@ async function withdrawAndApply(sessionKey, queueId, expect, changeFor, restore 
     before = item;
     return { ...item, delivery: { ...item.delivery, state: 'withdrawing' } };
   });
-  if (!ok || !before) return { outcome: 'stale', item: null };
+  if (!ok || !before) {
+    // 第二批第 26 条:⚡ 结果不明后的核对撤回,写入前已是 ⚡ 写下的 withdrawing;这一步也写不进时同样不能停在那里。
+    if (!ok && expect.state === 'withdrawing') restoreStuckWithdrawing(sessionKey, queueId, expect.uuid, restore);
+    return { outcome: 'stale', item: null };
+  }
   const uuids = deliveryUuids(before);
   for (const id of uuids) pageWithdrawing.add(id);
   let outcome = 'unknown';

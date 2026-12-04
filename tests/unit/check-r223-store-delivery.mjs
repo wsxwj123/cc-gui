@@ -423,6 +423,12 @@ const urls = () => calls.map((c) => c.url);
   eq([promote.outcome, q('s-i3p')[0].delivery.state, q('s-i3p')[0].delivery.uuid, q('s-i3p')[0].delivery.prev], ['stale', 'reconcile', newUuid, [U(180)]],
     'I3:⚡ 应答写不进 → 转待核对,新旧编号都留着');
   ok(!st().isPageWithdrawing(U(180)), 'I3:⚡ 放开旧编号');
+  reset({ '/api/chat/queue/promote': () => { failWrites = true; return reply(500, { ok: false, code: 'queue-acceptance-unknown' }); } });
+  seed('s-i3q', [D('q', U(185), 'queued')]);
+  const pq = await st().promoteDelivered('s-i3q', 'q');
+  failWrites = false;
+  eq([pq.outcome, pq.verify, q('s-i3q')[0].delivery.state, urls()], ['ambiguous', 'stale', 'reconcile', ['/api/chat/queue/promote']],
+    'I3:⚡ 结果不明、核对撤回那一步就写不进 → 不发撤回请求,转待核对(不停在 ⚡ 写下的 withdrawing)');
 }
 
 // I5 代码质量审查第 7 条:条目被任何路径移出队列时,一并清掉它在核对计次里的记录(按 queueId)。探针:保持一次(记下 5000 毫秒
