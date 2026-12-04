@@ -158,11 +158,11 @@ function startBackend(mode, marker) {
   return { child, ready, exited, stdout: () => out, stderr: () => err };
 }
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-async function runCase(mode) {
-  const marker = path.join(tmpRoot, `${mode}.txt`);
+async function runCase(mode, sig = 'SIGTERM') {
+  const marker = path.join(tmpRoot, `${mode}-${sig}.txt`);
   const b = startBackend(mode, marker);
   const cliPid = await b.ready;
-  b.child.kill('SIGTERM');
+  b.child.kill(sig);
   const ex = await b.exited;
   let result = null;
   for (let i = 0; i < 60 && result === null; i += 1) {
@@ -174,12 +174,18 @@ async function runCase(mode) {
   return { ex, result, stdout: b.stdout(), stderr: b.stderr() };
 }
 try {
-  await check('installShutdownSignals 退出:孙进程收不到 SIGTERM、把活干完(done);终端那种 exit 监听照跑一次;退出码 0;不记没找到的日志', async () => {
+  await check('installShutdownSignals 收到 SIGTERM 退出:孙进程收不到 SIGTERM、把活干完(done);终端那种 exit 监听照跑一次;退出码 0;不记没找到的日志', async () => {
     const r = await runCase('signal');
     assert.deepEqual([r.ex.code, r.ex.signal], [0, null], `stderr: ${r.stderr}`);
     assert.equal(r.result, 'done', '「命令行」孙进程应把手上的活干完,不被结束');
     assert.equal(r.stdout.split('\n').filter((l) => l === 'terminal-exit').length, 1);
     assert.doesNotMatch(r.stderr, /sdk exit hook not found/);
+  });
+  await check('第二批第 23 条:installShutdownSignals 收到 SIGINT 不摘 → 仿开发包的 exit 监听向孙进程发 SIGTERM(term,命令行随后端结束);终端那种 exit 监听照跑一次;退出码 0', async () => {
+    const r = await runCase('signal', 'SIGINT');
+    assert.deepEqual([r.ex.code, r.ex.signal], [0, null], `stderr: ${r.stderr}`);
+    assert.equal(r.result, 'term');
+    assert.equal(r.stdout.split('\n').filter((l) => l === 'terminal-exit').length, 1);
   });
   await check('对照:别的退出路径(直接 process.exit(0))不摘 → 仿开发包的 exit 监听向孙进程发 SIGTERM(term)', async () => {
     const r = await runCase('direct-exit');
@@ -206,6 +212,14 @@ await check('服务端导入的开发包里仍是 `#x=()=>this.killAll()` 在 tr
   assert.equal(sigHooks.length, 0, `${why}:0.3.318 不自己处理 SIGTERM / SIGINT`);
 });
 
+await check('第二批第 23 条:外壳替换版本不符的旧后端(kill_stale_backend)非 Windows 发 SIGINT、Windows 分支不变;退出应用按端口结束复用的后端仍发 SIGTERM', async () => {
+  const rs = fs.readFileSync(new URL('../../src-tauri/src/lib.rs', import.meta.url), 'utf8');
+  const fnBody = (name) => { const at = rs.indexOf(`fn ${name}(`); assert.ok(at > 0, name); return rs.slice(at, rs.indexOf('\n}\n', at)); };
+  assert.match(fnBody('kill_stale_backend'), /lsof -ti tcp:\{port\} -sTCP:LISTEN \| xargs kill -INT/);
+  assert.doesNotMatch(fnBody('kill_stale_backend'), /kill -TERM/);
+  assert.match(fnBody('kill_stale_backend'), /do taskkill \/F \/PID %a/, 'Windows 分支不变');
+  assert.match(fnBody('terminate_port_backend'), /xargs kill -TERM/);
+});
 await check('第二批第 18 条:开发包仍把选项 onProcessSpawned 交给起命令行的那一层、起进程后以进程号调用;chat.js 起命令行时传了它', async () => {
   const req = createRequire(new URL('../../server/index.js', import.meta.url));
   const entry = req.resolve('@anthropic-ai/claude-agent-sdk');

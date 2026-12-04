@@ -1065,13 +1065,16 @@ fn stale_backend_owned_by_us(_app: &tauri::AppHandle, _port: u16) -> bool {
 // 杀掉占用指定端口的进程(尽力而为)。只在已确认该端口是 claude-gui server(backend_healthy)
 // 但版本不符时调用,所以杀的就是那个 stale server,不会误伤别的程序。失败则降级:下面的
 // spawn 循环会跳过仍被占的 6677,改用 6678…(功能正常,只是端口变)。
+// r223 第二批第 23 条:非 Windows 发 SIGINT(不是 SIGTERM)。后端收到 SIGINT 先撤回各命令行进程排着的消息,再结束终端等子进程并
+// 退出,不摘开发包结束命令行进程的 exit 监听 —— 旧后端起的命令行随它一起结束,不会成为新后端进程表里没有、界面上停不掉的孤儿
+// (与改动前相同)。SIGTERM 只留给退出应用(kill_backend_tree / terminate_port_backend)。等待与强制结束的规则不变。
 fn kill_stale_backend(port: u16) {
     // C6:加 -sTCP:LISTEN —— 不加会列出所有「连着」该端口的进程(含浏览器/curl 等客户端),
     // stale kill 时可能误杀正连着调试的客户端进程。只杀真正 LISTEN 在该端口的 server。
     #[cfg(not(target_os = "windows"))]
     let result = Command::new("sh")
         .arg("-c")
-        .arg(format!("lsof -ti tcp:{port} -sTCP:LISTEN | xargs kill -TERM"))
+        .arg(format!("lsof -ti tcp:{port} -sTCP:LISTEN | xargs kill -INT"))
         .status();
     #[cfg(target_os = "windows")]
     let result = {
@@ -1488,7 +1491,7 @@ pub fn run() {
                     // 6677 当孤儿(BackendPort 记新端口,退出只杀新端口 → 6677 永久残留)。
                     // 没释放就升级到 kill_port_tree(SIGKILL + LISTEN 过滤)再等一次。
                     if !wait_until_free(DEFAULT_BACKEND_PORT, Duration::from_secs(5)) {
-                        log_startup("[tauri] 6677 still occupied after TERM — escalating to force kill");
+                        log_startup("[tauri] 6677 still occupied after SIGINT — escalating to force kill");
                         kill_port_tree(DEFAULT_BACKEND_PORT);
                         wait_until_free(DEFAULT_BACKEND_PORT, Duration::from_secs(3));
                     }

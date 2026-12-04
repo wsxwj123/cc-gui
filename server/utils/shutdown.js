@@ -63,8 +63,10 @@ export function runShutdown({ deadlineMs = RELEASE_DEADLINE_MS } = {}) {
 // 开发包 @anthropic-ai/claude-agent-sdk(0.3.318 核对过)第一次起命令行进程时给 process 挂一个 exit 监听,源码为
 // `()=>this.killAll()`(所在类另有 reset(){process.off("exit",…)}):进程退出时向它起的、还没结束的每个命令行进程发 SIGTERM
 // (Windows 上改为关 stdin),在跑的那一轮随之中断。接口 3.5 ① 要求结束信号退出时不中断在跑的回合、不关输入、不结束命令行进程,
-// 所以信号触发的退出在 process.exit 之前只摘掉这一个监听:命令行成为孤儿,把手上这一轮跑完(与改动前后端被强制结束时一样);
-// 终端、远程控制等别的 exit 监听照常执行。开发包不导出这个追踪器,只能按函数源码认;开发包升级后由单测 check-r223-sdk-exit-hook 提醒复核。
+// 第二批第 23 条收窄为只有 SIGTERM(外壳退出应用、自动更新后重启)在 process.exit 之前摘掉这一个监听:命令行成为孤儿,把手上这一轮
+// 跑完(与改动前外壳强制结束后端时一样);SIGINT(开发时 Ctrl+C、外壳替换版本不符的旧后端)不摘,命令行随后端一起结束(与改动前
+// 相同,新后端的进程表里没有它们,留着就成了界面上停不掉的孤儿)。终端、远程控制等别的 exit 监听照常执行。开发包不导出这个追踪器,
+// 只能按函数源码认;开发包升级后由单测 check-r223-sdk-exit-hook 提醒复核。
 const SDK_EXIT_KILL_ALL_SOURCE = '()=>this.killAll()';
 
 /** 是不是开发包结束命令行进程的那个 exit 监听:函数源码去掉空白后恰为 `()=>this.killAll()`。 */
@@ -92,14 +94,17 @@ export function detachSdkExitKillAll(proc = process) {
 
 let installed = false;
 /**
- * 装 SIGTERM / SIGINT 处理:跑 runShutdown 后以退出码 0 退出;退出前摘掉开发包结束命令行进程的 exit 监听(接口 3.5 ①,见上)。
- * 只有这条信号触发的退出路径摘;别处调用 process.exit 不受影响。用 process.on(不是 once),释放进行中的第二个信号也由这里接住。
+ * 装 SIGTERM / SIGINT 处理:两种信号都先跑 runShutdown(撤回排着的 later 消息,再结束终端等子进程),然后以退出码 0 退出。
+ * 只有 SIGTERM 在退出前摘掉开发包结束命令行进程的 exit 监听(第二批第 23 条,见上);SIGINT 不摘。别处调用 process.exit 不受影响。
+ * 用 process.on(不是 once),释放进行中的第二个信号也由这里接住;两种信号先后都到时,先到的那个决定摘不摘(它的退出先排上)。
  */
 export function installShutdownSignals() {
   if (installed) return;
   installed = true;
-  const exitClean = () => { detachSdkExitKillAll(); process.exit(0); };
+  const exitAfterDetach = () => { detachSdkExitKillAll(); process.exit(0); };
+  const exitPlain = () => { process.exit(0); };
   for (const sig of ['SIGTERM', 'SIGINT']) {
+    const exitClean = sig === 'SIGTERM' ? exitAfterDetach : exitPlain;
     process.on(sig, () => { runShutdown().then(exitClean, exitClean); });
   }
 }
