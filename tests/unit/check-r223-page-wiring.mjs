@@ -23,4 +23,11 @@ ok(/deliverQueued\(sid, \{[\s\S]*\n\s+pid: \(\) => \(streamingRef\.current && ac
   '第 24 条:窗格交付器传当前进程号(与判在跑回合同源)');
 ok(drain.includes('deliver(key, { turnActive: true, pid, rollbackBusy: () => isRollbackBusy(key) })'), '第 24 条:后台排空受理后交付时传刚受理的进程号');
 
+// 第 25 条:⚡ / Cmd+Enter 并入本地待发条目时带上会话的工作区路径(再核要用);再核没有结论时给逐字提示。
+{
+  const body = callbackBody('steerQueueItem');
+  ok(body.includes('st.steerNowQueued(queueKey, queueId, { cwd })'), '第 25 条:并入本地待发条目时传 cwd');
+  ok(body.includes("r.outcome === 'recheck-wait') showQueueNotice(queueKey, QUEUE_NOTICE.reconcilePending)"), '第 25 条:再核没有结论 → 提示');
+}
+
 console.log(`check-r223-page-wiring: ${checks} checks passed`);

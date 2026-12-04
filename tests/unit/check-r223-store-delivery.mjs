@@ -370,4 +370,27 @@ const urls = () => calls.map((c) => c.url);
   ok(!st().nativeQueueUnsupportedPid['s-i1b'], 'I1 对照:别的拒绝不记进程');
 }
 
+// I2 第 25 条:⚡ / Cmd+Enter 遇带 fromReconcile 的本地待发条目,先按 3.9.7 再核一次(与排空共用 recheckFromReconcile):
+//   已处理 → 移除、不并入;其余 → 不并入、条目原样留在原位;可发 → 照常并入并去掉标记。
+{
+  const fr = (n) => ({ uuids: [U(n)], since: 7 });
+  const statusOf = (n, verdict, extra = {}) => () => reply(200, { ok: true, sessionQuiet: true, busyBy: null, items: [{ uuid: U(n), verdict }], ...extra });
+  const steerOk = () => reply(200, { ok: true, accepted: true, pid: '9' });
+  reset({ '/api/chat/queue/status': statusOf(160, 'processed'), '/api/chat/steer': steerOk });
+  seed('s-i2a', [{ queueId: 'a', text: 'a', fromReconcile: fr(160) }]);
+  const ra = await st().steerNowQueued('s-i2a', 'a', { cwd: '/w' });
+  eq([ra.outcome, q('s-i2a'), urls()], ['removed', [], ['/api/chat/queue/status']], 'I2:再核结论已处理 → 移除条目,不调 steer');
+  eq(calls[0].body, { sessionId: 's-i2a', cwd: '/w', since: 7, uuids: [U(160)] }, 'I2:再核用 fromReconcile 的编号与 since');
+  reset({ '/api/chat/queue/status': statusOf(161, 'absent', { sessionQuiet: false, busyBy: 'backend' }), '/api/chat/steer': steerOk });
+  seed('s-i2b', [{ queueId: 'b', text: 'b', fromReconcile: fr(161) }, { queueId: 'c', text: 'c' }]);
+  const rb = await st().steerNowQueued('s-i2b', 'b', { cwd: '/w' });
+  eq([rb.outcome, q('s-i2b'), urls()], ['recheck-wait', [{ queueId: 'b', text: 'b', fromReconcile: fr(161) }, { queueId: 'c', text: 'c' }], ['/api/chat/queue/status']],
+    'I2:其余 → 不并入,条目原样留在原位');
+  reset({ '/api/chat/queue/status': statusOf(162, 'absent'), '/api/chat/steer': steerOk });
+  seed('s-i2c', [{ queueId: 'd', text: 'd', fromReconcile: fr(162) }]);
+  const rc = await st().steerNowQueued('s-i2c', 'd', { cwd: '/w' });
+  eq([rc.outcome, urls()], ['steering', ['/api/chat/queue/status', '/api/chat/steer']], 'I2:结论可发 → 照常并入');
+  ok(q('s-i2c')[0].delivery?.state === 'steering' && !('fromReconcile' in q('s-i2c')[0]), 'I2:并入后去掉 fromReconcile');
+}
+
 console.log(`check-r223-store-delivery: ${checks} checks passed`);

@@ -14,6 +14,8 @@ export const QUEUE_UUIDS_MAX = 64;
 
 // 页面写出的提示文字(接口 3.9.4、3.9.7、3.9.10,逐字)。
 export const QUEUE_NOTICE = Object.freeze({
+  // 第二批第 25 条:带 fromReconcile 的本地待发条目点 ⚡ / Cmd+Enter,再核结论既不是可发也不是已处理时(逐字,没有句号)。
+  reconcilePending: '这条消息正在核对是否已经发出，核对完成前不能并入',
   steerNoTurn: '当前没有可并入的回合，消息仍在队列中。',
   started: '这条消息命令行已经开始处理，不能再取回。',
   withdrawUnconfirmed: '没能确认取回结果，正在核对。',

@@ -5537,7 +5537,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const item = (st.messageQueue[queueKey] || []).find((q) => q?.queueId === queueId);
     if (!item) return;
     const promote = isDelivered(item);
-    const r = promote ? await st.promoteDelivered(queueKey, queueId) : await st.steerNowQueued(queueKey, queueId);
+    // 第二批第 25 条:带 fromReconcile 的本地待发条目并入前要再核,核对接口要会话的工作区路径(窗格还在这个会话上时才取得到)。
+    const cwd = paneStillOn(queueKey) ? chatCwdFor(getLocalSession(), st.selectedProject) : null;
+    const r = promote ? await st.promoteDelivered(queueKey, queueId) : await st.steerNowQueued(queueKey, queueId, { cwd });
     if (r.outcome === 'steering') {
       const uuid = promote ? r.body?.uuid : r.item?.delivery?.uuid;
       onQueueDelivered(queueKey, item, { uuid, body: r.body });
@@ -5545,10 +5547,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       void autoMoveToBackground(queueKey);
       return;
     }
-    if (r.outcome === 'local' && !promote) showQueueNotice(queueKey, QUEUE_NOTICE.steerNoTurn);
+    if (r.outcome === 'recheck-wait') showQueueNotice(queueKey, QUEUE_NOTICE.reconcilePending);
+    else if (r.outcome === 'local' && !promote) showQueueNotice(queueKey, QUEUE_NOTICE.steerNoTurn);
     else if (r.outcome === 'started') showQueueNotice(queueKey, QUEUE_NOTICE.started);
     else if (r.outcome === 'restore') showQueueNotice(queueKey, QUEUE_NOTICE.promoteRejected);
-  }, [paneStillOn, onQueueDelivered, showQueueNotice, autoMoveToBackground]);
+  }, [paneStillOn, getLocalSession, onQueueDelivered, showQueueNotice, autoMoveToBackground]);
   // r223(接口 3.9.2):交付器的窗格侧上下文。页面认为有在跑的回合 = 本窗格还在这个会话上,且流已拿到进程号(连接中的窗口服务端
   // 还没有在跑的回合)或后台进程在跑;状态库另认「排队回合在跑」。交付被回 no-active-turn / internal-turn → 条目已转回本地待发,
   // 这一轮(同一条流、同一个后台进程)里不再交付,免得反复请求;no-active-turn 另清掉回合标记并立即按现有排空检查一次。

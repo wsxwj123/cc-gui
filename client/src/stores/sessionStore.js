@@ -2969,9 +2969,17 @@ export const useStore = create((set, get) => ({
   },
   // Cmd/Ctrl+Enter 与本地待发队首的 ⚡(接口 3.9.1 / 3.9.4):写 delivery(mode:'now'、sending,移到已有 now 条目之后),以新编号调
   // /api/chat/steer;200 → steering;明确拒绝 → 本地待发(提示 QUEUE_NOTICE.steerNoTurn);结果不明 → 核对撤回。
-  // 返回 { outcome:'steering'|'local'|'ambiguous'|'stale', verify?, item, body }。
-  steerNowQueued: async (sessionKey, queueId) => {
+  // 带 fromReconcile 的本地待发条目并入前先按 3.9.7 再核一次(第二批第 25 条;与排空、交付器共用 recheckFromReconcile,cwd = 会话的
+  // 工作区路径):可发 → 照常并入(claimDelivery 去掉标记);已处理 → 移除条目;其余 → 不并入、条目留在原位(调用方提示)。
+  // 返回 { outcome:'steering'|'local'|'ambiguous'|'stale'|'removed'|'recheck-wait', verify?, item, body }。
+  steerNowQueued: async (sessionKey, queueId, { cwd } = {}) => {
     if (!sessionKey || isDraftQueueKey(sessionKey)) return { outcome: 'stale', item: null };
+    const pending = findQueueItem(sessionKey, queueId);
+    if (pending?.fromReconcile && !isDelivered(pending)) {
+      const verdict = await get().recheckFromReconcile(sessionKey, queueId, { cwd });
+      if (verdict === 'removed') return { outcome: 'removed', item: pending };
+      if (verdict !== 'go') return { outcome: 'recheck-wait', item: pending };
+    }
     const claimed = claimDelivery(sessionKey, queueId, 'now', (list, index) => {
       const it = list[index];
       return !!it.text && !it.hidden && !isSteerBarrier(it);

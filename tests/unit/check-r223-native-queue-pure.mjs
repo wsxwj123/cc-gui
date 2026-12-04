@@ -243,4 +243,7 @@ const NET = { status: 0, body: null, networkError: true };
   Object.defineProperty(globalThis, 'crypto', origCrypto);
 }
 
+// ── 第二批第 25 条:带 fromReconcile 的条目并入前再核没有结论时的提示(逐字)──
+eq(NQ.QUEUE_NOTICE.reconcilePending, '这条消息正在核对是否已经发出，核对完成前不能并入', '第 25 条:提示文字逐字');
+
 console.log(`check-r223-native-queue-pure: ${checks} checks passed`);
