@@ -47,7 +47,7 @@ if (!fs.existsSync(CTL)) { try { fs.mkdirSync(CTL, { recursive: true }); } catch
 clog('launch', { pid: process.pid, argv, sid });
 
 function readScenario() {
-  const d = { chunkCount: 3, chunkIntervalMs: 100, textPrefix: '', appendFile: null, tool: false, cancelPendingMs: 0, rejectWith: null, unknownOptionExit: false, hangInit: false, writeUuidLineOnExit: false, leaveRegistration: false, rowDelayMs: 0 };
+  const d = { chunkCount: 3, chunkIntervalMs: 100, textPrefix: '', appendFile: null, tool: false, cancelPendingMs: 0, rejectWith: null, unknownOptionExit: false, hangInit: false, writeUuidLineOnExit: false, leaveRegistration: false, rowDelayMs: 0, noLifecycleCap: false };
   try { return { ...d, ...JSON.parse(fs.readFileSync(path.join(CTL, 'scenario.json'), 'utf8')) }; } catch { return d; }
 }
 
@@ -132,7 +132,9 @@ const localRows = []; // setModel 等本地命令的会话记录行,回合结束
 const CAPS = ['interrupt_receipt_v1', 'interrupt_cancel_queued_v1', 'interrupt_send_now_v1', 'interrupt_requeue_taken_v1', 'msg_lifecycle_v1', 'request_marker_lists_v1', 'ask_user_question_unanswered_v1', 'lifecycle_wakeup_source_v1', 'sdk_mcp_tools_list_changed', 'sdk_mcp_manifests', 'mcp_read_resource_v1', 'mcp_tool_ui_meta_v1', 'ui_surface_v1', 'mcp_call_result_not_for_model_v1', 'mcp_call_soft_error_result_v1', 'mcp_call_check_permissions_v1', 'voice_call_talk_line_v1', 'withdrawn_files_note_v2', 'withdrawn_tools_v1', 'ui_pane_widget_v1', 'reload_plugins_refuse_if_busy_v1', 'get_usage_detached_v1', 'silent_resend_files_v1', 'lifecycle_idle_v1'];
 
 const lifecycle = (uuid, state) => { if (uuid) out({ type: 'command_lifecycle', command_uuid: uuid, state, uuid: uid(), session_id: sid }); };
-const INIT = () => out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: curModel, tools: [], mcp_servers: [], permissionMode: curPerm, claude_code_version: VERSION, capabilities: CAPS, uuid: uid() });
+// 场景开关 noLifecycleCap:true → 能力表里去掉 msg_lifecycle_v1,模拟不声明消息生命周期能力的旧版命令行(只改能力表,其余行为不变)。
+const capsNow = () => (readScenario().noLifecycleCap ? CAPS.filter((c) => c !== 'msg_lifecycle_v1') : CAPS);
+const INIT = () => out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: curModel, tools: [], mcp_servers: [], permissionMode: curPerm, claude_code_version: VERSION, capabilities: capsNow(), uuid: uid() });
 const STATUS_REQ = (uuids) => out({ type: 'system', subtype: 'status', status: 'requesting', session_id: sid, uuid: uid(), user_message_uuids: uuids, written_at: stamp() });
 
 function transcriptUser(content, uuid, extra = {}) {

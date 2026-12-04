@@ -1,9 +1,10 @@
 // r223 页面验收:回合进行中排队 → 排队栏 → 合成一轮 / 撤回 / 并入 / 停止 / 切会话 / 切模型 / 重开应用 / 迁移 / 命令行仍在干活。只依据 BRIEF 与 INTERFACE 3.7–3.10。
 // 观测:页面(data-testid / data-cgui / title / 文案)、假命令行日志、会话记录文件。每个用例全新工作区与会话。
+import fs from 'node:fs';
 import { test, expect } from '@playwright/test';
 import { seedSession, uniqueTag, writeScenario, recordsOf, stdinLog, launchLog, turnLog, controlLog, sleepMs, rid, ageFile, plantRegistration, stopAllHolders, restartBackend } from './helpers/fixtures.mjs';
 import * as ui from './helpers/runtime.mjs';
-import { promptRows, rowText, lastPrompts, cancelsOf } from './helpers/common.mjs';
+import { promptRows, rowText, lastPrompts, cancelsOf, startTurn } from './helpers/common.mjs';
 
 const FAST = { chunkCount: 3, chunkIntervalMs: 100 };
 const items = (page) => page.locator('[data-testid="queue-item"]');
@@ -240,4 +241,43 @@ caseTest('G16 命令行还在为会话干活(有进程登记、会话文件久�
   await expect.poll(() => texts(ctx).filter((t) => t === 'G16 已交付的').length, { message: '命令行退出后应发出', timeout: 60_000 }).toBe(1);
   await sleepMs(3000);
   expect(stdinTexts(ctx, 'G16 已交付的').length, '只发一次').toBe(1);
+});
+
+// ───────────────────────── 第二批(INTERFACE 3.13 第 17–26 条)新增 ─────────────────────────
+caseTest('N2 旧版命令行(能力表不含 msg_lifecycle_v1):回复进行中回车两条 → 排队栏两条;这一轮结束后两条各发一轮(两个提问气泡、模型回复两次),排队栏清空;之后再发一条能正常发出', async (page, ctx) => {
+  writeScenario({ ...FAST, noLifecycleCap: true });
+  const q = ['N2 甲', 'N2 乙'];
+  await ui.openCtxSession(page, ctx);
+  await startFirst(page, 'N2 首条 SLOW4');
+  await sleepMs(600); // 让后端读到这个进程的 system/init
+  await enqueueAll(page, q);
+  const bar = await items(page).allInnerTexts();
+  q.forEach((t, i) => expect(bar[i], `排队栏第 ${i + 1} 行应是「${t}」`).toContain(t));
+  await settle(page, ctx);
+  const ownRows = texts(ctx).filter((t) => t !== `${ctx.marker} 历史第 1 条`);
+  expect(ownRows, '会话记录(本用例产生的提问行):首条 + 甲 + 乙各一轮,不合并').toEqual(['N2 首条 SLOW4', 'N2 甲', 'N2 乙']);
+  await expect.poll(() => ui.userCards(page).filter({ hasText: 'N2 甲' }).count(), { message: '含「甲」的用户气泡一个', timeout: 20_000 }).toBe(1);
+  expect(await ui.userCards(page).filter({ hasText: 'N2 乙' }).count(), '含「乙」的用户气泡一个').toBe(1);
+  expect(await ui.userCards(page).filter({ hasText: 'N2 甲' }).first().innerText(), '甲的气泡里没有乙').not.toContain('N2 乙');
+  expect(await ui.roundsDone(page), '模型一共回复三次(首条、甲、乙各一次)').toBe(3);
+  expect(await items(page).count(), '排队栏清空').toBe(0);
+  expect(stdinTexts(ctx, 'N2 甲').map((e) => e.priority), '旧版命令行从没收到过 later 消息').not.toContain('later');
+  await ui.sendMessage(page, 'N2 之后再发一条');
+  await expect.poll(() => texts(ctx).filter((t) => t === 'N2 之后再发一条').length, { message: '之后再发一条应正常发出并处理', timeout: 40_000 }).toBe(1);
+  await settle(page, ctx);
+  expect(await ui.roundsDone(page), '再多一次回复').toBe(4);
+});
+
+caseTest('N9 队首是带 fromReconcile 的本地待发条目(它的编号在会话记录里已处理),回合进行中点 ⚡:先再核一次,条目被移除,命令行没有收到它', async (page, ctx) => {
+  const u = rid(); const t = 'N9 已处理的';
+  await startTurn(ctx, 'N9 首条 SLOW20'); // 先让命令行在跑,页面一打开就是回合进行中
+  await seedQueue(page, ctx.sid, [{ text: t, queuedAt: Date.now() - 60_000, queueId: 'n9', fromReconcile: { uuids: [u], since: Date.now() - 120_000 } }]);
+  await ui.openCtxSession(page, ctx);
+  await expect(itemOf(page, t), '排队栏里应有这条').toHaveCount(1, { timeout: 20_000 });
+  await expect(ui.stopBtn(page), '前提:页面认为回合在进行').toBeVisible({ timeout: 15_000 });
+  fs.appendFileSync(ctx.file, `${JSON.stringify(ctx.mk.user(u, ctx.a0, t, new Date().toISOString()))}\n`); // 此时会话记录里才出现这个编号:它已被处理
+  await page.getByRole('button', { name: /并入/ }).first().click();
+  await expect(itemOf(page, t), '再核后条目应被移除(而不是并入)').toHaveCount(0, { timeout: 15_000 });
+  await sleepMs(3000);
+  expect(stdinTexts(ctx, t).length, '命令行不能收到它').toBe(0);
 });

@@ -79,7 +79,7 @@ node fake-claude.mjs --input-format stream-json --output-format stream-json --ve
 | `CGUI_FAKE_MODEL` | 初始模型 |
 | `CGUI_FAKE_KEEP_SESSION_REG=1` | 退出时不删登记,模拟「被强杀后登记残留」(推断,未取样) |
 
-场景文件 `$CGUI_FAKE_CLAUDE_DIR/scenario.json`(每轮读一次,没写的取默认):`chunkCount`(3)、`chunkIntervalMs`(100)、`textPrefix`、`appendFile`(每轮往工作区该文件追加 `R:<文字>`)、`tool:true`(每轮都带工具边界)、`cancelPendingMs`(撤回应答 false,过这么久再 `cancelled`)、`rowDelayMs`(`started` 之后过这么久才写出队与提问行)、`rejectWith`、`unknownOptionExit`、`hangInit`、`writeUuidLineOnExit`、`leaveRegistration`(同 `CGUI_FAKE_KEEP_SESSION_REG`)。
+场景文件 `$CGUI_FAKE_CLAUDE_DIR/scenario.json`(每轮读一次,没写的取默认):`chunkCount`(3)、`chunkIntervalMs`(100)、`textPrefix`、`appendFile`(每轮往工作区该文件追加 `R:<文字>`)、`tool:true`(每轮都带工具边界)、`cancelPendingMs`(撤回应答 false,过这么久再 `cancelled`)、`rowDelayMs`(`started` 之后过这么久才写出队与提问行)、`noLifecycleCap`(`true` 时每次 `system/init` 的能力表里去掉 `msg_lifecycle_v1`,模拟不声明消息生命周期能力的旧版命令行;只改能力表,其余行为与生命周期事件照旧;第二批第 17、24 条的用例用)、`rejectWith`、`unknownOptionExit`、`hangInit`、`writeUuidLineOnExit`、`leaveRegistration`(同 `CGUI_FAKE_KEEP_SESSION_REG`)。
 
 日志(控制目录下,按工作目录名分开):`launch-<目录>.jsonl`(每次启动一行,含 pid)、`stdin-<目录>.jsonl`(每条用户消息,含 priority)、`control-<目录>.jsonl`(每个控制请求)、`turn-<目录>.jsonl`(每轮的批次编号、模型、思考强度、是否有工具)。
 

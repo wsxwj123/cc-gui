@@ -2,8 +2,8 @@
 import fs from 'node:fs';
 import { test, expect } from '@playwright/test';
 import { api } from './helpers/runtime.mjs';
-import { seedSession, uniqueTag, recordsOf, writeScenario, sleepMs, rid, ageFile, plantRegistration, plantDeadRegistration, stopAllHolders, treeDigest, restartBackend, serverLogs } from './helpers/fixtures.mjs';
-import { E, err, queue, withdraw, status, messagesOf, promptRows, rowText, lastPrompts, waitRounds, cancelsOf, interrupts, withCtx, startTurn, expectBody, waitTurnStarted } from './helpers/common.mjs';
+import { seedSession, uniqueTag, recordsOf, writeScenario, sleepMs, rid, ageFile, plantRegistration, plantDeadRegistration, plantStaleRegistrations, stopAllHolders, treeDigest, restartBackend, serverLogs, launchLog, alive } from './helpers/fixtures.mjs';
+import { E, err, chat, queue, withdraw, status, messagesOf, promptRows, rowText, lastPrompts, waitRounds, cancelsOf, interrupts, withCtx, startTurn, expectBody, waitTurnStarted } from './helpers/common.mjs';
 
 test.beforeEach(() => { writeScenario({ chunkCount: 3, chunkIntervalMs: 100 }); });
 test.afterEach(() => { stopAllHolders(); });
@@ -138,4 +138,44 @@ test('X1 后端收到 SIGTERM:日志有 [shutdown] queued released: cancelled=2 
   const texts = promptRows(ctx).map(rowText);
   expect(texts.filter((t) => t.startsWith('X1 排队')), '被放回的两条不能被命令行处理').toEqual([]);
   expect(recordsOf(ctx).some((r) => r.type === 'user' && JSON.stringify(r.message).includes('[Request interrupted')), '首轮没有被中断').toBe(false);
+});
+
+// ───────────────────────── 第二批(INTERFACE 3.13 第 17–26 条)新增 ─────────────────────────
+test('N3 会话只剩空闲的常驻进程(一轮结束后超过 4 秒,请求没开输入预测):核对回 sessionQuiet:true、busyBy:null;它在命令行登记里的那一份也不算 cli', withCtx(async (ctx) => {
+  const r = await chat(ctx, 'N3 一轮', { promptSuggestions: undefined });
+  expect(r.status, `首发(${r.text.slice(0, 200)})`).toBe(200);
+  await waitRounds(ctx, 1);
+  await sleepMs(5000); // 超过 4 秒
+  const pid = launchLog(ctx.workspaceName).at(-1).pid;
+  expect(alive(pid), '前提:常驻的命令行进程还活着(空闲)').toBe(true);
+  ageFile(ctx); // 会话文件已 10 秒以上没写
+  const s = await status(ctx, [rid()]);
+  expect(s.status, `核对状态(${s.text.slice(0, 200)})`).toBe(200);
+  expect({ sessionQuiet: s.json.sessionQuiet, busyBy: s.json.busyBy }, '只剩空闲进程不算「会话不安静」').toEqual({ sessionQuiet: true, busyBy: null });
+}));
+
+test('N6 命令行登记读取有上限:单个登记文件超过 64KB(进程活着、会话编号相符)→ cli-unverified;登记目录里有几千个陈旧登记时核对仍回 200 且按安静处理', withCtx(async (ctx) => {
+  ageFile(ctx);
+  const big = plantRegistration(ctx.sid, { padBytes: 70 * 1024 });
+  const r = await status(ctx, [rid()]);
+  expect(r.status, `核对状态(${r.text.slice(0, 200)})`).toBe(200);
+  expect({ sessionQuiet: r.json.sessionQuiet, busyBy: r.json.busyBy }, '超过 64KB 的登记不解析,按「未验证」处理').toEqual({ sessionQuiet: false, busyBy: 'cli-unverified' });
+  big.stop();
+  const stale = plantStaleRegistrations(ctx.sid, 4000);
+  try {
+    const r2 = await status(ctx, [rid()]);
+    expect({ status: r2.status, sessionQuiet: r2.json && r2.json.sessionQuiet, busyBy: r2.json && r2.json.busyBy }, `登记目录里 4000 个陈旧文件(${r2.text.slice(0, 160)})`).toEqual({ status: 200, sessionQuiet: true, busyBy: null });
+  } finally { stale.stop(); }
+}));
+
+test('N8 后端收到 SIGINT:它起的命令行进程随后端一起结束(正在跑的那一轮没跑完),后端以退出码 0 退出;SIGTERM 的对照(命令行把这一轮跑完)由 X1 覆盖', async () => {
+  await restartBackend('SIGTERM'); // 先换成本用例自己起的后端(这样才能读到退出码)
+  const ctx = seedSession(uniqueTag());
+  await startTurn(ctx, 'N8 首条 SLOW14');
+  const cliPid = launchLog(ctx.workspaceName).at(-1).pid;
+  expect(alive(cliPid), '前提:命令行进程在跑').toBe(true);
+  const res = await restartBackend('SIGINT');
+  expect.soft({ owned: res.owned, exitCode: res.exitCode, signal: res.signal }, '后端以退出码 0 退出').toEqual({ owned: true, exitCode: 0, signal: null });
+  await expect.poll(() => alive(cliPid), { message: `SIGINT 时命令行进程(${cliPid})应随后端一起结束,而不是留着把这一轮跑完`, timeout: 4000, intervals: [200] }).toBe(false);
+  expect(lastPrompts(ctx), '那一轮没有跑完(没有 last-prompt)').toBe(0);
 });

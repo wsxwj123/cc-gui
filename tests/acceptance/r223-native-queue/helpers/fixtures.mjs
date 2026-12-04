@@ -77,7 +77,7 @@ export function ageFile(ctx, ageMs = 60_000) { const t = new Date(Date.now() - a
 // ───────────────────────── 命令行登记(夹具留下「命令行还在干活」) ─────────────────────────
 const holders = [];
 /** 起一个只睡觉的进程当「活着的命令行」,在登记目录写 <pid>.json。startedAt 可覆盖;extra 覆盖字段。返回 { pid, stop }。 */
-export function plantRegistration(sessionId, { startedAt, omitStartedAt, stringStartedAt } = {}) {
+export function plantRegistration(sessionId, { startedAt, omitStartedAt, stringStartedAt, padBytes } = {}) {
   const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},300000)'], { stdio: 'ignore' });
   holders.push(child);
   fs.mkdirSync(regDir(), { recursive: true });
@@ -85,8 +85,21 @@ export function plantRegistration(sessionId, { startedAt, omitStartedAt, stringS
   const rec = { pid: child.pid, sessionId, startedAt: startedAt ?? Date.now() };
   if (omitStartedAt) delete rec.startedAt;
   if (stringStartedAt) rec.startedAt = 'yesterday';
+  if (padBytes) rec.pad = 'x'.repeat(padBytes); // 把单个登记文件撑大(超过 64KB 的用例)
   fs.writeFileSync(file, JSON.stringify(rec));
   return { pid: child.pid, file, stop() { try { child.kill('SIGKILL'); } catch { /* 已退出 */ } try { fs.unlinkSync(file); } catch { /* 已删 */ } } };
+}
+/** 在登记目录里放 n 个陈旧登记:文件名是不可能存活的进程号(超过系统进程号上限),会话编号都指向 sessionId。stop() 只删自己建的文件。 */
+export function plantStaleRegistrations(sessionId, n) {
+  fs.mkdirSync(regDir(), { recursive: true });
+  const files = [];
+  for (let i = 0; i < n; i += 1) {
+    const pid = 3_000_000 + i;
+    const file = path.join(regDir(), `${pid}.json`);
+    fs.writeFileSync(file, JSON.stringify({ pid, sessionId, startedAt: Date.now() }));
+    files.push(file);
+  }
+  return { files, stop() { for (const f of files) { try { fs.unlinkSync(f); } catch { /* 已删 */ } } } };
 }
 /** 登记指向一个已经退出的进程号(模拟登记残留)。 */
 export async function plantDeadRegistration(sessionId) {
@@ -110,7 +123,7 @@ export function treeDigest(dir) {
 // ───────────────────────── 后端启停(只结束自己记录的 pid) ─────────────────────────
 export const backendPidFile = () => suitePath('.artifacts', 'backend.pid');
 export const serverLogs = () => ['server.stdout.log', 'server.stderr.log'].map((n) => { try { return fs.readFileSync(path.join(dataRoot(), n), 'utf8'); } catch { return ''; } }).join('\n');
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+export const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 let ownedChild = null;
 /** 给当前后端发信号并等它退出,再用 start-backend.sh 起一个新的(本用例自己的子进程,记进 pids)。返回 { exitCode, signal, owned, logBefore }。 */
 export async function restartBackend(signal = 'SIGTERM') {

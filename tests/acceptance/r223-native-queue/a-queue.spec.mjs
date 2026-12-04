@@ -3,7 +3,7 @@
 import { test, expect } from '@playwright/test';
 import { api } from './helpers/runtime.mjs';
 import { recordsOf, stdinLog, launchLog, writeScenario, sleepMs, rid, seedSession } from './helpers/fixtures.mjs';
-import { E, err, chat, queue, withdraw, promote, promptRows, rowText, waitRounds, stdinOf, waitTurnStarted, cancelsOf, interrupts, withCtx, startTurn, expectBody } from './helpers/common.mjs';
+import { E, err, chat, queue, withdraw, promote, status, promptRows, rowText, waitRounds, stdinOf, waitTurnStarted, cancelsOf, interrupts, withCtx, startTurn, expectBody } from './helpers/common.mjs';
 
 test.beforeEach(() => { writeScenario({ chunkCount: 3, chunkIntervalMs: 100 }); });
 const WITHDRAWN = err('CHAT_MESSAGE_WITHDRAWN', E.WITHDRAWN);
@@ -215,5 +215,71 @@ test('T2 持有还没开始的排队消息(无终态编号)时再发一条:POST 
   expectBody(await chat(ctx, 'T2 又发一条'), 409, err('queued-turn-running', E.QTR), '持有无终态排队编号时发送');
   expect(interrupts(ctx).length, '没有任何中断').toBe(0);
   expect(stdinLog(ctx.workspaceName).some((e) => e.text === 'T2 又发一条'), '被拒绝的文字不能交给命令行').toBe(false);
+  await waitRounds(ctx, 2);
+}));
+
+// ───────────────────────── 第二批(INTERFACE 3.13 第 17–26 条)新增 ─────────────────────────
+const LEGACY = { chunkCount: 3, chunkIntervalMs: 100, noLifecycleCap: true }; // 旧版命令行:system/init 能力表不含 msg_lifecycle_v1
+
+test('N1 旧版命令行(能力表不含 msg_lifecycle_v1)回合进行中交付:409 native-queue-unsupported 且带 pid;命令行没有收到这条、不记账本、不处理它;这一轮结束后 POST /api/chat 能正常开始新一轮', withCtx(async (ctx) => {
+  const r1 = await startTurn(ctx, 'N1 首条 SLOW3');
+  await sleepMs(600); // 让后端读到这个进程启动时的 system/init
+  const u = rid();
+  const r = await queue(ctx, u, 'N1 排队消息');
+  expectBody(r, 409, { ok: false, code: 'native-queue-unsupported', error: '当前命令行版本不支持排队交付，消息留在本地排队', pid: r1.json.pid }, '旧版命令行上交付');
+  expect.soft(stdinOf(ctx, u).length, '命令行不应收到这条消息').toBe(0);
+  expect.soft((await status(ctx, [u])).json.items, '没记账本:核对这个编号只能是 absent').toEqual([{ uuid: u, verdict: 'absent' }]);
+  await waitRounds(ctx, 1);
+  // 本套件的 chat 请求带输入预测:result 之后后端要等满 4 秒才转空闲,再留 2 秒余量
+  await sleepMs(6000);
+  expect.soft(promptRows(ctx).map(rowText).includes('N1 排队消息'), '被拒绝的消息不能被命令行处理').toBe(false);
+  const next = await chat(ctx, 'N1 之后再发一条');
+  expect({ status: next.status, code: next.json && next.json.code }, `这一轮结束后发新一轮(${next.text.slice(0, 160)})`).toEqual({ status: 200, code: undefined });
+  await waitRounds(ctx, 2);
+  expect(promptRows(ctx).map(rowText).filter((t) => t === 'N1 之后再发一条').length, '新一轮被处理一次').toBe(1);
+}, LEGACY));
+
+test('N4 交付 / 并入 / steer 的请求体上限与 POST /api/chat 相同(8MiB):9MiB 的正文三条路由都回 413 request-too-large;7.5MiB 的正文不被拒(走到 no-active-turn / 业务应答)', withCtx(async (ctx) => {
+  const big = 'x'.repeat(9 * 1024 * 1024);
+  const under = 'x'.repeat(Math.floor(7.5 * 1024 * 1024));
+  const bads = [];
+  const code413 = (name, r) => { if (r.status !== 413 || !r.json || r.json.code !== 'request-too-large') bads.push(`${name}:应 413 request-too-large,实际 ${r.status} ${r.text.slice(0, 120)}`); };
+  code413('交付 9MiB', await api('POST', '/api/chat/queue', { sessionId: ctx.sid, uuid: rid(), content: big }));
+  code413('并入 9MiB', await api('POST', '/api/chat/queue/promote', { sessionId: ctx.sid, uuid: rid(), newUuid: rid(), content: big }));
+  code413('steer 9MiB', await api('POST', '/api/chat/steer', { sessionId: ctx.sid, uuid: rid(), content: big }));
+  const ok = await api('POST', '/api/chat/queue', { sessionId: ctx.sid, uuid: rid(), content: under });
+  if (ok.status !== 409 || !ok.json || ok.json.code !== 'no-active-turn') bads.push(`交付 7.5MiB:没有在跑的回合,应 409 no-active-turn,实际 ${ok.status} ${ok.text.slice(0, 120)}`);
+  expect(bads, `N4 不符之处:\n${bads.join('\n')}`).toEqual([]);
+  expect(stdinLog(ctx.workspaceName).length, '超限与被拒的请求一条都没有交给命令行').toBe(0);
+}));
+
+test('N5 编号被别的会话占着(旧记录属于会话 B,B 的进程已结束、这条没开始也没撤回):会话 A 用同一编号走 /api/chat/steer → 409 queue-id-conflict,A 的命令行没收到;B 的核对结论与之前相同', async () => {
+  const B = seedSession(`n5b${rid().slice(0, 5)}`); const A = seedSession(`n5a${rid().slice(0, 5)}`);
+  writeScenario({ chunkCount: 3, chunkIntervalMs: 100 });
+  await startTurn(B, 'N5 B 首条 SLOW8');
+  const u = rid();
+  expect((await queue(B, u, 'N5 B 排队')).status, 'B 会话交付').toBe(200);
+  const bPid = launchLog(B.workspaceName).at(-1).pid;
+  process.kill(bPid, 'SIGKILL'); // 只结束自己启动记录里的那个命令行进程;排着的这条没开始也没撤回
+  await expect.poll(async () => ((await status(B, [u])).json.items || [])[0]?.verdict, { message: 'B 的进程结束后,核对结论应落到 absent(记录里没有它)', timeout: 20_000, intervals: [300] }).toBe('absent');
+  const before = (await status(B, [u])).json;
+  await startTurn(A, 'N5 A 首条 SLOW6');
+  const r = await api('POST', '/api/chat/steer', { sessionId: A.sid, content: 'N5 A 并入', uuid: u });
+  expect({ status: r.status, ok: r.json && r.json.ok, code: r.json && r.json.code }, `A 用别的会话占着的编号并入(${r.text.slice(0, 160)})`).toEqual({ status: 409, ok: false, code: 'queue-id-conflict' });
+  expect.soft(stdinOf(A, u).length, 'A 的命令行不应收到这个编号').toBe(0);
+  expect.soft((await status(B, [u])).json, 'B 的核对结论与之前相同').toEqual(before);
+});
+
+test('N7 默认优先级的消息在本轮之后单独成轮(并入时没有工具边界)、这一轮在跑时:POST /api/chat 回 409 queued-turn-running,不打断、不新起进程、文字没交给命令行', withCtx(async (ctx) => {
+  await startTurn(ctx, 'N7 首条 SLOW3');
+  const u = rid(); const n = rid();
+  expect((await queue(ctx, u, 'N7 并入的 SLOW5')).status).toBe(200);
+  expect((await promote(ctx, u, n, 'N7 并入的 SLOW5')).status, '并入(没有工具边界,会在首轮之后单独成轮)').toBe(200);
+  await waitTurnStarted(ctx, n); // 首轮结束后,这条默认优先级消息单独成轮开始
+  const launches = launchLog(ctx.workspaceName).length;
+  expectBody(await chat(ctx, 'N7 又发一条'), 409, err('queued-turn-running', E.QTR), '默认优先级单独成轮的这一轮在跑时发送');
+  expect.soft(interrupts(ctx).length, '没有任何中断').toBe(0);
+  expect.soft(launchLog(ctx.workspaceName).length, '没有新起进程').toBe(launches);
+  expect.soft(stdinLog(ctx.workspaceName).some((e) => e.text === 'N7 又发一条'), '被拒绝的文字不能交给命令行').toBe(false);
   await waitRounds(ctx, 2);
 }));
