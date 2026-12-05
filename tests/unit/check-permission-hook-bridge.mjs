@@ -236,8 +236,10 @@ const decisionOf = (out) => {
   // "始终允许"。并进 noAlways 而不是只藏 option:doAllow 也读它,分开写会漂移
   // (卡片实例被 React 复用,remember='always' 能从上一张普通卡带过来)。
   // r225:末尾另并入服务端标的 noAlways / forcedConfirm(强制确认卡),bgAgent 仍在同一个 noAlways 里。
-  assert.ok(/const noAlways = dangerous \|\| planNoAlways \|\| !!req\.bgAgent\b[^\n]*;/.test(prompt),
-    'bgAgent 必须并进 noAlways(同时挡住 option 渲染与 doAllow 分支)');
+  // r227:先截取 `const noAlways =` 那一句,只断言其中含 !!req.bgAgent:与 bgAgent 无关的条件增删不让这条失败,
+  // 别的语句里出现 bgAgent 也不会冒充。noAlways 改写成多句或换变量名时截取不到,这条会失败,需同步改。
+  const noAlwaysStmt = (prompt.match(/const noAlways = [^;]*;/) || [''])[0];
+  assert.ok(noAlwaysStmt.includes('!!req.bgAgent'), 'bgAgent 必须并进 noAlways(同时挡住 option 渲染与 doAllow 分支)');
   assert.ok(/\{!noAlways && <option value="always">/.test(prompt), '"始终允许" option 受 noAlways 门控');
   assert.ok(/remember === 'always' && !noAlways\) onAlwaysAllow\(req\)/.test(prompt),
     'doAllow 的 always 分支同样受 noAlways 门控');

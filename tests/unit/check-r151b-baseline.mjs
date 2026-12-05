@@ -40,6 +40,7 @@ const calls = (globalThis.__r151bSdkCalls ||= []);
 const { default: express } = await import('express');
 const chat = await import('../../server/routes/chat.js');
 const { chatCompatKey, cleanChildEnv, makePreToolUseHook, getActiveChatProcesses, closeAllPersistentProcesses } = chat;
+const { HOOK_REASON_CONFIRM_DELETE } = await import('../../server/utils/perm-shared.js');
 
 const sha = (s) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 const norm = (v) => JSON.parse(JSON.stringify(v, (_k, x) => (typeof x === 'string' ? x.split(TMP).join('<TMP>') : x)));
@@ -252,7 +253,7 @@ try {
         assert.deepEqual(out, CONTINUE, `${label} · ${where} · 输入 #${i}:总开关关时 PreToolUse 一律放行`);
       }
     }
-    // makePreToolUseHook 直调:官方会话六档全放行;第三方会话五个非 auto 档全放行;第三方 auto 档非 Bash 放行
+    // makePreToolUseHook 直调:官方会话六档全放行;第三方会话五个非 auto 档全放行;第三方 auto 档非 Bash 放行;接受编辑档的删除命令询问
     const MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'];
     for (const mode of MODES) {
       for (const thirdPartyProvider of [false, true]) {
@@ -260,7 +261,12 @@ try {
         const hook = makePreToolUseHook(slot);
         for (const [i, input] of INPUTS.entries()) {
           if (thirdPartyProvider && mode === 'auto' && input?.tool_name === 'Bash') continue; // r151a 的规则域
-          if (mode === 'acceptEdits' && input?.tool_name === 'Bash' && /\brm\b/.test(input?.tool_input?.command || '')) continue; // r225 的规则域(接受编辑档删除命令询问,见 check-r225-native-hook)
+          if (mode === 'acceptEdits' && input?.tool_name === 'Bash' && /\brm\b/.test(input?.tool_input?.command || '')) { // r225 的规则域(接受编辑档删除命令询问,见 check-r225-native-hook)
+            const out = await hook(input, 'toolu_r151b', { signal: new AbortController().signal });
+            assert.deepEqual(out, { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: HOOK_REASON_CONFIRM_DELETE } },
+              `${label} · makePreToolUseHook(acceptEdits, 第三方=${thirdPartyProvider}) · 输入 #${i}:接受编辑档删除命令询问`);
+            continue;
+          }
           const out = await hook(input, 'toolu_r151b', { signal: new AbortController().signal });
           assert.deepEqual(out, CONTINUE, `${label} · makePreToolUseHook(${mode}, 第三方=${thirdPartyProvider}) · 输入 #${i}:放行`);
         }

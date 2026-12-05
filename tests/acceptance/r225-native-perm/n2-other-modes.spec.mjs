@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scene, startTurn, awaitResults, expectAnyCard, expectNormalCard, denyCurrent, clickAllow, waitCard, cardKind, currentCard, normalCard, askCard, setMode, modeButton, MODE,
-  DENY_REASON_DONTASK, withHomeFiles, homeSettings, homeDir, useCleanup, API } from './helpers/kit.mjs';
+  DENY_REASON_DONTASK, rememberOptions, withHomeFiles, homeSettings, homeDir, useCleanup, API } from './helpers/kit.mjs';
 import { dataRoot } from './helpers/fixtures.mjs';
 
 useCleanup();
@@ -131,4 +131,73 @@ test('N13 逐步确认_选始终允许并点允许_档位不变_之后mkdir仍�
   await expect(modeButton(page), '档位应仍显示「逐步确认」').toContainText(MODE.default);
   expect(w.exists('d1'), '卡弹出期间 mkdir 不应已执行').toBe(false);
   expect(w.exists('.claude/settings.local.json'), '工作区里不应出现 .claude/settings.local.json').toBe(false);
+});
+
+// ---------- r227:写文件确认卡的「始终允许」与路径首尾空白 ----------
+const NBSP = String.fromCharCode(0xA0);
+const BOM = String.fromCharCode(0xFEFF);
+/** 工作区真实路径;先确认不含空白字符。 */
+function realCwd(w) {
+  const real = fs.realpathSync(w.cwd);
+  expect(/\s/.test(real), `前置:工作区真实路径不应含空白字符,实际:${JSON.stringify(real)}`).toBe(false);
+  return real;
+}
+/** 写文件卡上的预览规则文字(「将写入权限规则:」之后的部分,只去掉分隔用的半角空格与末尾换行)。 */
+async function previewRule(card) {
+  const preview = card.locator('[data-testid="always-rule-preview"]');
+  await expect(preview, '选中「始终允许」后应出现规则预览').toBeVisible({ timeout: 10_000 });
+  const text = await preview.innerText();
+  expect(text, '预览应以「将写入权限规则」开头').toContain('将写入权限规则');
+  return text.replace(/^[\s\S]*?将写入权限规则[:：]/, '').replace(/^ +/, '').replace(/[\r\n]+$/, '');
+}
+/** 路径带首尾空白的写文件卡:要么没有「始终允许」,要么选中后规则文字里没有任何空白字符。 */
+async function expectNoWhitespaceRule(page, what) {
+  const { kind, loc } = await expectAnyCard(page, what);
+  const opts = kind === 'normal' ? await rememberOptions(loc) : [];
+  const always = opts.find((o) => o.includes('始终允许'));
+  if (!always) {
+    expect((await loc.innerText()).includes('始终允许'), `${what}:没有「始终允许」选项时整张卡也不应出现「始终允许」,选项:${JSON.stringify(opts)}`).toBe(false);
+    return;
+  }
+  await loc.locator('select').selectOption({ label: always });
+  const rule = await previewRule(loc);
+  expect(rule.length > 0 && !/\s/.test(rule), `${what}:规则文字里不应含任何空白字符,实际:${JSON.stringify(rule)}`).toBe(true);
+}
+
+test('W1 逐步确认_Write路径开头一个空格_卡上无始终允许或规则不含空白_拒绝后没有note.txt', async ({ page }) => {
+  const w = await scene(page, 'w1', { mode: 'default' });
+  const real = realCwd(w);
+  await startTurn(page, [{ name: 'Write', input: { file_path: ' ' + real + '/note.txt', content: 'w1' } }]);
+  await expectNoWhitespaceRule(page, '路径开头为半角空格的 Write');
+  await denyCurrent(page);
+  await awaitResults(page, w.t0, 1);
+  expect(w.exists('note.txt'), '点「拒绝」后工作区里不应有 note.txt').toBe(false);
+});
+
+test('W2 逐步确认_Write路径开头为不换行空格与BOM_卡上无始终允许或规则不含空白_拒绝后没有note.txt', async ({ page }) => {
+  const w = await scene(page, 'w2', { mode: 'default' });
+  const real = realCwd(w);
+  for (const [name, lead] of [['不换行空格', NBSP], ['BOM', BOM]]) {
+    const t0 = Date.now();
+    await startTurn(page, [{ name: 'Write', input: { file_path: lead + real + '/note.txt', content: 'w2' } }]);
+    await expectNoWhitespaceRule(page, `路径开头为${name}的 Write`);
+    await denyCurrent(page);
+    await awaitResults(page, t0, 1);
+    await expect.poll(() => cardKind(page), { timeout: 15_000, message: `${name}那张卡处理后界面上不应再有卡` }).toBeNull();
+    expect(w.exists('note.txt'), `${name}:点「拒绝」后工作区里不应有 note.txt`).toBe(false);
+  }
+});
+
+test('W3 逐步确认_Write正常路径_提供始终允许_规则正好是Edit(/真实路径/note.txt)_拒绝后没有note.txt', async ({ page }) => {
+  const w = await scene(page, 'w3', { mode: 'default' });
+  const real = realCwd(w);
+  await startTurn(page, [{ name: 'Write', input: { file_path: real + '/note.txt', content: 'w3' } }]);
+  const card = await expectNormalCard(page, '路径正常的 Write');
+  const opts = await rememberOptions(card);
+  expect(opts, '「记住」下拉里应有「始终允许（写入权限规则）」').toContain('始终允许（写入权限规则）');
+  await card.locator('select').selectOption({ label: '始终允许（写入权限规则）' });
+  expect(await previewRule(card), '规则文字应正好是 Edit(/ + 工作区真实路径 + /note.txt)').toBe('Edit(/' + real + '/note.txt)');
+  await denyCurrent(page);
+  await awaitResults(page, w.t0, 1);
+  expect(w.exists('note.txt'), '点「拒绝」后工作区里不应有 note.txt').toBe(false);
 });

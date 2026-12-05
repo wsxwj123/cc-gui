@@ -133,12 +133,12 @@ await check('提权守卫:命令行报告档位更宽 → 询问;不打扰档拒
   const { slot: s5 } = mkSlot('acceptEdits');
   assert.deepEqual(await makePreToolUseHook(s5)(hookIn('Bash', { command: 'ls' }), 'e5'), CONT, '没报档不判');
 });
-await check('规则阶段抛错:接受编辑档询问(原因「执行前检查出错,需要确认」+ 日志),不打扰 / 放任交给原生', async () => {
+await check('规则阶段抛错:接受编辑档询问(原因「执行前检查出错,需要确认」+ 日志),不打扰档拒绝(r227 Q2),放任交给原生', async () => {
   const bad = () => { const o = hookIn('Bash', null, undefined); Object.defineProperty(o, 'tool_input', { get() { throw new Error('boom'); } }); return o; };
   warns.length = 0;
   assert.deepEqual(await makePreToolUseHook(mkSlot('acceptEdits').slot)(bad(), 'r1'), out('ask', '执行前检查出错,需要确认'));
-  assert.ok(warns.some((w) => w.includes('[r225]') && w.includes('出错')), '应有日志');
-  assert.deepEqual(await makePreToolUseHook(mkSlot('dontAsk').slot)(bad(), 'r2'), CONT);
+  assert.ok(warns.some((w) => w.includes('出错')), '应有日志');
+  assert.deepEqual(await makePreToolUseHook(mkSlot('dontAsk').slot)(bad(), 'r2'), out('deny', chat.HOOK_REASON_CHECK_FAILED));
   assert.deepEqual(await makePreToolUseHook(mkSlot('bypassPermissions').slot)(bad(), 'r3'), CONT);
 });
 await check('执行前检查超时(回调 signal 中止,不是停止引起):合成拒绝行「执行前检查超时,本次调用未执行」+ 日志;停止引起的不补', async () => {
@@ -197,6 +197,98 @@ await check('onFailure 能力缓存:同一个命令行文件探到支持才算;�
     chat.noteHookOnFailureSupport('', { hook_on_failure_supported: true });
     assert.equal(chat.hookOnFailureKnownSupported(''), true, '开发包自带的命令行按一份记');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// r227 D:执行前检查回调整体兜底(方案 8.5.3 答复表、8.5.4 已判定拒绝不改判)。回调在任何情况下都不 reject。
+const { thirdPartyAutoAskOutput } = await import(join(root, 'server/services/auto-audit.js'));
+const ASK_CHECK_ERROR = out('ask', '执行前检查出错,需要确认');
+await check('r227 U1 外层兜底·入口取值出错:六档 × 官方 / 第三方按答复表答复,不打扰档拒绝并补拒绝行,读不出档位询问;有 [r227] 日志', async () => {
+  warns.length = 0;
+  assert.equal(chat.HOOK_REASON_CHECK_FAILED, '执行前检查出错,本次调用未执行');
+  const badIn = () => { const o = hookIn('Bash', { command: 'ls' }); Object.defineProperty(o, 'tool_name', { get() { throw new Error('boom'); } }); return o; };
+  const expected = (mode, thirdParty) => {
+    if (mode === 'acceptEdits') return ASK_CHECK_ERROR;
+    if (mode === 'dontAsk') return out('deny', chat.HOOK_REASON_CHECK_FAILED);
+    return thirdParty ? thirdPartyAutoAskOutput() : CONT;
+  };
+  for (const thirdParty of [false, true]) {
+    for (const mode of ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']) {
+      const label = `${mode} · 第三方=${thirdParty}`;
+      const { slot, lines } = mkSlot(mode, { thirdPartyProvider: thirdParty });
+      assert.deepEqual(await makePreToolUseHook(slot)(badIn(), 'u1'), expected(mode, thirdParty), label);
+      const d = denials(lines);
+      if (mode === 'dontAsk') {
+        assert.equal(d.length, 1, `${label}:应合成一条拒绝事件`);
+        assert.equal(d[0].message, chat.HOOK_REASON_CHECK_FAILED);
+      } else assert.equal(d.length, 0, `${label}:不合成拒绝行`);
+    }
+    const { slot: throwing } = mkSlot('acceptEdits', { thirdPartyProvider: thirdParty });
+    Object.defineProperty(throwing, 'guiMode', { get() { throw new Error('m'); } });
+    assert.deepEqual(await makePreToolUseHook(throwing)(badIn(), 'u1m'), ASK_CHECK_ERROR, `档位取值器抛错 · 第三方=${thirdParty}`);
+    assert.deepEqual(await makePreToolUseHook(mkSlot('weird', { thirdPartyProvider: thirdParty }).slot)(badIn(), 'u1w'), ASK_CHECK_ERROR, `档位不是六档之一 · 第三方=${thirdParty}`);
+  }
+  assert.ok(warns.some((w) => w.includes('[r227]') && w.includes('出错')), '应有 [r227] 日志');
+});
+await check('r227 U2 超时监听挂不上:照常判定(接受编辑 rm 询问、ls 不表态;第三方自动档危险命令询问),有挂接失败日志', async () => {
+  warns.length = 0;
+  const brokenSignal = () => ({ signal: { aborted: false, addEventListener() { throw new Error('boom'); } } });
+  const { slot } = mkSlot('acceptEdits');
+  assert.deepEqual(await makePreToolUseHook(slot)(hookIn('Bash', { command: 'rm victim.txt' }, 'acceptEdits'), 'u2a', brokenSignal()), out('ask', shared.HOOK_REASON_CONFIRM_DELETE));
+  assert.deepEqual(await makePreToolUseHook(slot)(hookIn('Bash', { command: 'ls' }, 'acceptEdits'), 'u2b', brokenSignal()), CONT);
+  const { slot: tp } = mkSlot('auto', { thirdPartyProvider: true });
+  assert.deepEqual(await makePreToolUseHook(tp)(hookIn('Bash', { command: 'rm -rf x' }, 'auto'), 'u2c', brokenSignal()), thirdPartyAutoAskOutput());
+  assert.ok(warns.some((w) => w.includes('[r227]') && w.includes('超时监听')), '应有挂接失败的日志');
+});
+await check('r227 U3 写日志或补拒绝行出错不改判:提权守卫、守卫抛错、守卫明确拒绝、规则判定出错、拒绝行合成出错都照原结果', async () => {
+  warns.length = 0;
+  const collect = console.warn;
+  console.warn = () => { throw new Error('warn broke'); };
+  try {
+    const { slot: sa, lines: la } = mkSlot('dontAsk');
+    assert.deepEqual(await makePreToolUseHook(sa)(hookIn('Read', { file_path: '/a' }, 'acceptEdits'), 'u3a'), out('deny', '命令行报告的权限档位比界面宽'), 'a 提权守卫');
+    assert.equal(denials(la).length, 1, 'a 应合成一条拒绝事件');
+    let unhook = registerSessionRuntimeHooks({ preToolUse: () => { throw new Error('x'); } });
+    try {
+      for (const mode of ['acceptEdits', 'dontAsk', 'bypassPermissions']) {
+        assert.deepEqual(await makePreToolUseHook(mkSlot(mode).slot)(hookIn('Bash', { command: 'ls' }, mode), 'u3b'), out('deny', chat.HOOK_REASON_XS_GUARD_FAILED), `b 守卫抛错 · ${mode}`);
+      }
+    } finally { unhook(); }
+    unhook = registerSessionRuntimeHooks({ preToolUse: () => out('deny', '不能发给另一个 GUI 会话') });
+    try {
+      assert.deepEqual(await makePreToolUseHook(mkSlot('dontAsk').slot)(hookIn('SendMessage', { to: 'x' }, 'dontAsk'), 'u3c'), out('deny', '不能发给另一个 GUI 会话'), 'c 守卫明确拒绝');
+      // BigInt 会话号让合成拒绝行的 JSON.stringify 抛错,进 deliverHookDenial 的 catch,那里写日志也抛
+      assert.deepEqual(await makePreToolUseHook(mkSlot('dontAsk', { sessionId: 1n }).slot)(hookIn('SendMessage', { to: 'x' }, 'dontAsk'), 'u3f'), out('deny', '不能发给另一个 GUI 会话'), 'f 守卫明确拒绝 + 拒绝行合成出错');
+    } finally { unhook(); }
+    const bad = () => { const o = hookIn('Bash', null, undefined); Object.defineProperty(o, 'tool_input', { get() { throw new Error('boom'); } }); return o; };
+    assert.deepEqual(await makePreToolUseHook(mkSlot('acceptEdits').slot)(bad(), 'u3d1'), ASK_CHECK_ERROR, 'd 规则判定出错 · 接受编辑');
+    assert.deepEqual(await makePreToolUseHook(mkSlot('dontAsk').slot)(bad(), 'u3d2'), out('deny', chat.HOOK_REASON_CHECK_FAILED), 'd 规则判定出错 · 不打扰');
+    assert.deepEqual(await makePreToolUseHook(mkSlot('dontAsk', { sessionId: 1n }).slot)(hookIn('Read', { file_path: '/a' }, 'acceptEdits'), 'u3e'), out('deny', '命令行报告的权限档位比界面宽'), 'e 提权守卫 + 拒绝行合成出错');
+  } finally { console.warn = collect; }
+});
+await check('r227 U4 已中止的 signal + 写日志出错:回调不 reject,照样补一条「执行前检查超时」拒绝行', async () => {
+  warns.length = 0;
+  const collect = console.warn;
+  console.warn = () => { throw new Error('warn broke'); };
+  try {
+    const { slot, lines } = mkSlot('acceptEdits');
+    const ac = new AbortController();
+    ac.abort();
+    await makePreToolUseHook(slot)(hookIn('Bash', { command: 'ls' }, 'acceptEdits'), 'u4', { signal: ac.signal });
+    const d = denials(lines);
+    assert.equal(d.length, 1, '应合成一条拒绝事件');
+    assert.equal(d[0].message, '执行前检查超时,本次调用未执行');
+  } finally { console.warn = collect; }
+});
+await check('r227 U6 守卫内部出错(构造检查参数出错)按守卫失效处理:原生三档拒绝,逐步确认档按没挂接继续判定', async () => {
+  warns.length = 0;
+  const unhook = registerSessionRuntimeHooks({ preToolUse: () => null });
+  try {
+    const ctxBroken = (mode) => { const { slot } = mkSlot(mode); Object.defineProperty(slot, 'runId', { get() { throw new Error('ctx'); } }); return slot; };
+    for (const mode of ['acceptEdits', 'dontAsk', 'bypassPermissions']) {
+      assert.deepEqual(await makePreToolUseHook(ctxBroken(mode))(hookIn('Bash', { command: 'ls' }, mode), 'u6'), out('deny', chat.HOOK_REASON_XS_GUARD_FAILED), mode);
+    }
+    assert.deepEqual(await makePreToolUseHook(ctxBroken('default'))(hookIn('Bash', { command: 'ls' }, 'default'), 'u6d'), CONT, '逐步确认档按没挂接继续判定');
+  } finally { unhook(); }
 });
 
 console.warn = realWarn;

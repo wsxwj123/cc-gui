@@ -246,6 +246,33 @@ await check('第 30 条 d 项:写文件类路径以 ~ 开头 → 不写规则、
   assert.equal(out.behavior, 'allow');
   assert.equal(out.updatedPermissions, undefined);
 });
+// r227 A:写文件类给出的路径首尾带空白(JS trim 会去掉的字符)时不写规则(命令行展开路径时先 trim,按原样解析得出的规则可能与实际写入位置不符),
+// 卡上不给「始终允许」;空串、全空白串不写;路径中间的空白照常写。非 ASCII 空白一律用字符码构造,源码里不放这些字符。
+await check('r227 A:写文件类路径首尾带空白 → 不写规则、逐步确认档的卡不给「始终允许」;空串与全空白串不写;中间空格照常写', async () => {
+  const { buildAlwaysAllowUpdates } = await import(join(root, 'server/utils/permission-rules.js'));
+  const opts = { cwd: wsReal, home: fakeHome };
+  const ch = (code) => String.fromCharCode(code);
+  for (const code of [0x20, 0xa0, 0xfeff, 0x3000, 0x2028]) {
+    const p = ch(code) + 'note.txt';
+    const label = `开头 U+${code.toString(16).toUpperCase().padStart(4, '0')}`;
+    for (const tool of ['Write', 'Edit', 'MultiEdit']) assert.deepEqual(buildAlwaysAllowUpdates(tool, { file_path: p, content: 'x' }, [], opts), [], `${tool} 不应写规则:${label}`);
+    assert.deepEqual(buildAlwaysAllowUpdates('NotebookEdit', { notebook_path: p }, [], opts), [], `NotebookEdit 不应写规则:${label}`);
+  }
+  for (const [p, label] of [['note.txt ', '结尾 U+0020'], [' note.txt ', '首尾都有'], [' ~/x.txt', '开头空白 + ~/x.txt']]) {
+    for (const tool of ['Write', 'Edit', 'MultiEdit']) assert.deepEqual(buildAlwaysAllowUpdates(tool, { file_path: p, content: 'x' }, [], opts), [], `${tool} 不应写规则:${label}`);
+  }
+  for (const [p, label] of [['', '空串'], ['   ', '全空白串(半角空格)'], [ch(0xa0) + ch(0x3000) + ch(0xa0), '全空白串(U+00A0 与 U+3000)']]) {
+    assert.deepEqual(buildAlwaysAllowUpdates('Write', { file_path: p, content: 'x' }, [], opts), [], `Write 不应写规则:${label}`);
+    assert.deepEqual(buildAlwaysAllowUpdates('NotebookEdit', { notebook_path: p }, [], opts), [], `NotebookEdit 不应写规则:${label}`);
+  }
+  assert.deepEqual(buildAlwaysAllowUpdates('Write', { file_path: 'my note.txt', content: 'x' }, [], opts)[0].rules, [{ toolName: 'Edit', ruleContent: `/${wsReal}/my note.txt` }], '路径中间的空格照常写');
+  const slot = mkSlot('default');
+  slot.cwd = wsReal;
+  const { item, out } = await allowAlways(slot, 'Write', { file_path: ' note.txt', content: 'A' }, { toolUseID: 'tu-ar-ws', suggestions: [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }] });
+  assert.deepEqual([item.noAlways, item.alwaysRules], [true, undefined]);
+  assert.equal(out.behavior, 'allow');
+  assert.equal(out.updatedPermissions, undefined);
+});
 rmSync(wsDir, { recursive: true, force: true });
 
 console.warn = realWarn;
