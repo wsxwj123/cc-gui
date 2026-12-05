@@ -197,10 +197,8 @@ check(`第 20b 条 PowerShell 认不准:${psUnclearYes.length} 条询问(强制�
     assert.deepEqual(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'PowerShell', toolInput: B(c) }),
       { decision: 'ask', forcedConfirm: true, reason: m.HOOK_REASON_CONFIRM_DELETE }, `接受编辑档应 ask:${JSON.stringify(c)}`);
   }
-  for (const c of psUnclearNo) {
-    assert.equal(m.PS_UNCLEAR.test(c), false, `不应认不准:${JSON.stringify(c)}`);
-    assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), false, `执行前检查不应拦:${JSON.stringify(c)}`);
-  }
+  // 第 20b 条再追加改白名单后,这里只核 PS_UNCLEAR 本身;执行前检查是否拦由下面的白名单用例核(其中管道、&&、2>&1 改为询问)
+  for (const c of psUnclearNo) assert.equal(m.PS_UNCLEAR.test(c), false, `PS_UNCLEAR 不应命中:${JSON.stringify(c)}`);
   for (const mode of ['dontAsk', 'bypassPermissions', 'default']) assert.equal(m.nativeModeHookDecision({ mode, toolName: 'PowerShell', toolInput: B('r`m a') }), null, `${mode} 不表态`);
   assert.equal(m.isHookConfirmCommand('Bash', B('echo `pwd`')), false, '只管 PowerShell 工具;Bash 的反引号按命令替换另查');
   assert.ok(!/\(\?<[=!]/.test(m.PS_UNCLEAR.source), '不用后行断言(前端老 WebKit 解析不了)');
@@ -211,20 +209,40 @@ const [LSQ, RSQ, LDQ, RDQ, LOWDQ] = [0x2018, 0x2019, 0x201c, 0x201d, 0x201e].map
 const ps2Yes = ["Re'move-Item' a.txt", 'R"emove-Item" a.txt', `Re${LSQ}move-Item${RSQ} a.txt`, "return R'emove-Item' a.txt", "$c='x'; $null = . R'i' a.txt",
   `R${LDQ}emove-Item${RDQ} a`, 'Remove$x a', 'Get-Item a$b', '$x = . rm a', '$x = .$c a', 'a, . rm b', "Get-Date\r. rm a", 'if ($y) { 1 } . rm a', '(1) . rm a',
   'x || . rm a', 'return . rm a', 'Throw . rm a', `$x = .${LSQ}rm${RSQ} a`, `. ${LOWDQ}rm${RDQ} a`, 'Write-Output "$(Remove-Item a)"', "@'\nx\n'@ | Set-Content f", "Get-Item 'a"];
-const ps2No = ['Get-ChildItem . -Recurse', "New-Item -Path 'a b.txt'", 'Copy-Item "x y.txt" z.txt', `Write-Output ${LDQ}hello${RDQ}`, "Write-Output 'it''s'", '$x = 1; Get-Item $x',
-  '$env:PATH', 'Get-Item -Path:$p', "@('a', 'b') | ForEach-Object { $_ }", 'Write-Output "v=$x"'];
+// 第 20b 条再追加改白名单后,原反例里的 Unicode 引号、单引号转义、变量、管道写法改为询问(移到下面白名单用例的「多问」一组)
+const ps2No = ['Get-ChildItem . -Recurse', "New-Item -Path 'a b.txt'", 'Copy-Item "x y.txt" z.txt'];
 check(`第 20b 条追加:PowerShell 命令名夹引号 / 词中 $ / 更多点调用:${ps2Yes.length} 条询问、${ps2No.length} 条不受影响`, () => {
   for (const c of ps2Yes) {
     assert.equal(m.psCommandUnclear(c), true, `应认不准:${JSON.stringify(c)}`);
     assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), true, `执行前检查应拦:${JSON.stringify(c)}`);
     assert.equal(m.isConfirmCommand('PowerShell', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
   }
-  for (const c of [...ps2No, ...psUnclearNo, ...psNo]) {
+  for (const c of [...ps2No, ...psNo]) {
     assert.equal(m.psCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
     assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), false, `执行前检查不应拦:${JSON.stringify(c)}`);
   }
   assert.equal(m.psCommandUnclear(42), true, 'command 不是字符串 → 认不准');
   assert.ok(!/\(\?<[=!]/.test(m.PS_UNCLEAR.source), '不用后行断言');
+});
+
+// r225 第 20b 条再追加:PowerShell 白名单 —— 本轮报过的绕过写法全部询问;普通写法不拦;比原生多问的常见写法单列(已知局限)。
+const psWlYes = ['Microsoft.PowerShell.Management\\"Re"\'move-Item\' a.txt', "$x=1; exit . 'Remove-Item' a", 'Microsoft.PowerShell.Management\\Remove-Item a.txt',
+  "'Remove-Item' a", 'Get-Item a; Remove-Item b', `Remove${String.fromCharCode(0x2013)}Item a`, 'exit . rm a', '. x.ps1', ". 'x.ps1'", 'Get-Item a' + String.fromCharCode(0xa0) + 'b',
+  ...ps2Yes, ...psUnclearYes, ...psYes];
+const psWlNo = ["New-Item -ItemType File 'a b.txt'", 'Copy-Item "x y.txt" z.txt', 'Get-ChildItem . -Recurse', 'Move-Item a.txt 子目录\\b.txt', '.\\build.ps1',
+  'Write-Output .5', 'New-Item x -ItemType File', 'Get-ChildItem', 'Copy-Item a b', 'Set-Content a.txt x', "Write-Output 'a b'", 'Get-Content -Path C:\\x\\a.txt'];
+const psWlMore = ['npm test 2>&1', 'cd x && npm test', 'git status || echo fail', 'Get-Content a.txt | Select-String "x"', 'Get-Process | Sort-Object CPU', '$x = 1; Get-Item $x',
+  '$env:PATH', 'Get-Item -Path:$p', "Get-Item -Path:'x'", "@('a', 'b') | ForEach-Object { $_ }", 'Write-Output "v=$x"', `Write-Output ${LDQ}hello${RDQ}`, "Write-Output 'it''s'", 'Get-Item' + String.fromCharCode(9) + 'a.txt'];
+check(`第 20b 条再追加 PowerShell 白名单:${psWlYes.length} 条绕过写法询问、${psWlNo.length} 条普通写法不拦、${psWlMore.length} 条常见写法比原生多问(已知局限)`, () => {
+  for (const c of [...psWlYes, ...psWlMore]) {
+    assert.equal(m.psCommandUnclear(c), true, `应询问:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), true, `执行前检查应拦:${JSON.stringify(c)}`);
+    assert.equal(m.isConfirmCommand('PowerShell', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
+  }
+  for (const c of psWlNo) {
+    assert.equal(m.psCommandUnclear(c), false, `不应拦:${JSON.stringify(c)}`);
+    assert.equal(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'PowerShell', toolInput: B(c) }), null, `接受编辑档不表态:${JSON.stringify(c)}`);
+  }
 });
 
 // r225 9.10 第 20d 条:同一条命令里有 $( 命令替换又有 heredoc → 认不准(heredoc 正文里的 ) 会让命令替换的切分提前收尾)。

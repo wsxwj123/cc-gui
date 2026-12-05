@@ -43,14 +43,46 @@ export const PS_UNCLEAR = new RegExp(
   'i',
 );
 const PS_WORD_CHAR = /[A-Za-z0-9_-]/;
+// 第 20b 条再追加:PowerShell 改白名单(按位置列举的写法总会漏)。「接受编辑」档只有同时满足四条才不表态,否则按认不准询问
+// (Windows 上未实测,发版前兼容审查实测):① 整条命令不含控制字符、; | & ( ) { } [ ] < > @ $ # % 反引号、Unicode 引号与
+// Unicode 破折号(制表符属控制字符,也询问);② 按空格切词(引号整词不切开),每个词要么全是普通字符(任何文字的字母和数字,及 _ - . : \ / , = * ? ~ +),
+// 要么首尾是同一种 ASCII 引号、中间只有普通字符和空格(收尾引号后面只能是空白或结尾);③ 第一个词不是 .;
+// ④ 去掉引号后的文本不命中删除动词(PS_DELETE,带模块名也算)。代价:管道、重定向、变量、多条语句、-Path:'x' 这类写法比原生多问。
+const PS_FORBIDDEN = new RegExp(`[\\p{Cc};|&(){}\\[\\]<>@$#%\`${PS_SINGLE_QUOTES.slice(1)}${PS_DOUBLE_QUOTES.slice(1)}]|(?!-)\\p{Pd}`, 'u');
+const PS_PLAIN_WORD = /^[\p{L}\p{N}_\-.:\\\/,=*?~+]+$/u;
+const PS_QUOTED_BODY = /^[\p{L}\p{N}_\-.:\\\/,=*?~+ ]*$/u;
+function psCommandWhitelisted(cmd) {
+  if (PS_FORBIDDEN.test(cmd)) return false;
+  const words = [];
+  for (let i = 0; i < cmd.length;) {
+    const c = cmd[i];
+    if (c === ' ') { i += 1; continue; }
+    if (c === "'" || c === '"') {
+      const j = cmd.indexOf(c, i + 1);
+      if (j < 0 || (j + 1 < cmd.length && cmd[j + 1] !== ' ')) return false;
+      const body = cmd.slice(i + 1, j);
+      if (!PS_QUOTED_BODY.test(body)) return false;
+      words.push(body); i = j + 1; continue;
+    }
+    let j = i;
+    while (j < cmd.length && cmd[j] !== ' ') j += 1;
+    const w = cmd.slice(i, j);
+    if (!PS_PLAIN_WORD.test(w)) return false;
+    words.push(w); i = j;
+  }
+  if (words[0] === '.') return false;
+  return !PS_DELETE.test(words.join(' '));
+}
 /**
- * PowerShell 命令认不准(「接受编辑」档询问):PS_UNCLEAR 之外,逐字扫一遍(第 20b 条追加,Windows 上未实测):
+ * PowerShell 命令认不准(「接受编辑」档询问):PS_UNCLEAR 与白名单(psCommandWhitelisted,第 20b 条再追加)之外,
+ * 逐字扫描保留作第二道(第 20b 条追加,Windows 上未实测):
  * 引号(含 Unicode 引号)紧跟在字母、数字、连字符或下划线后面(Re'move-Item'、R"emove-Item" 会被解析成 Remove-Item);
  * 引号外的 $ 紧跟在这些字符后面;双引号串里的 $( 子表达式(会执行命令);@' @" here-string;引号不配对。
  * 以引号开头的参数('a b.txt'、"x y.txt")不因引号本身被拦。
  */
 export function psCommandUnclear(cmd) {
   if (typeof cmd !== 'string' || PS_UNCLEAR.test(cmd)) return true;
+  if (!psCommandWhitelisted(cmd)) return true;
   let quote = null;
   for (let i = 0; i < cmd.length; i += 1) {
     const c = cmd[i];
