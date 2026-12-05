@@ -288,7 +288,40 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.474">v0.2.474</a></b>(2026-12-04)· 修复 1 条 · 提示 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.475">v0.2.475</a></b>(2026-12-05)· 优化 2 条 · 修复 1 条 · 提示 2 条</summary>
+
+**优化**
+
+<details><summary>「接受编辑」「不打扰」「放任」三个权限档位改用命令行自带的权限模式</summary>
+
+哪些操作直接执行由命令行判断，与在终端里使用 Claude Code 一致。
+
+</details>
+
+<details><summary>「始终允许」只写入允许规则</summary>
+
+不再顺带把档位切成「接受编辑」，也不再在工作区写出 `.claude/settings.local.json`；写文件的确认卡只放行这一个文件。根目录、家目录及其上级不能整体授权。
+
+</details>
+
+**修复**
+
+<details><summary>子代理视图里，工具结果中的图片只显示文件路径</summary>
+
+现在与主对话一样显示图片预览。
+
+</details>
+
+**提示**
+
+- 「全局可读」改为只读规则：「接受编辑」档下写工作区以外的文件会先弹卡，可点「授权此目录」放行本会话。
+
+- Windows 上「接受编辑」档的 PowerShell 命令比原来多询问：带管道、变量等写法的命令会弹卡。
+
+</details>
+
+<details>
+<summary><b>v0.2.474</b>(2026-12-04)· 修复 1 条 · 提示 1 条</summary>
 
 **修复**
 
