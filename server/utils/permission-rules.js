@@ -65,7 +65,7 @@ function fallbackAlwaysRule(toolName, input, { cwd, home, pathApi, fsApi, platfo
     // 第 30 条 d 项:~ 开头的路径命令行按家目录展开,这里按工作目录解析会得出与实际写入位置不符的规则(如 Edit(//<工作区>/~/x.txt)),
     // 不写规则(卡片不给「始终允许」)。
     if (raw.startsWith('~')) return null;
-    const base =typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : null;
+    const base = typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : null;
     if (!pathApi.isAbsolute(raw) && !base) return null;
     const given = base ? pathApi.resolve(base, raw) : pathApi.resolve(raw);
     const abs = realpathNearest(given, pathApi, fsApi.realpathSync);
