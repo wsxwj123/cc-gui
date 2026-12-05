@@ -1827,6 +1827,27 @@ export function hookOnFailureKnownSupported(claudePath) {
   const key = cliIdentityKey(claudePath);
   return key != null && hookOnFailureSupport.get(key) === true;
 }
+// r225 第 21 条:开发包在命令行的启动握手没确认支持 onFailure 时拒绝起会话的报错(开发包 0.3.318 原文)。
+export const HOOK_ON_FAILURE_REJECTED_RE = /does not honor onFailure on hook matchers/;
+// 带 onFailure 起进程时,第一条消息等启动握手成功之后才交给命令行:握手失败(开发包拒绝起会话)时消息还留在输入队列里,
+// 去掉 onFailure 重起时原样交给新进程,不会丢、也不会被旧进程先读走。setInit 收握手结果(没有这个接口时直接放行)。
+// 作废的视图不再取消息,它收尾时也不关输入队列。
+export function makeInitGatedInput(source) {
+  let resolveReady;
+  const ready = new Promise((r) => { resolveReady = r; });
+  let dead = false;
+  return {
+    setInit(p) { Promise.resolve(p).then(() => resolveReady(true), () => { dead = true; resolveReady(false); }); },
+    iterable: {
+      [Symbol.asyncIterator]() { return this; },
+      async next() {
+        if (!(await ready) || dead) return { value: undefined, done: true };
+        return source.next();
+      },
+      return() { return dead ? Promise.resolve({ value: undefined, done: true }) : source.return(); },
+    },
+  };
+}
 export function noteHookOnFailureSupport(claudePath, initResult) {
   const key = cliIdentityKey(claudePath);
   if (key == null) return;
@@ -3606,11 +3627,21 @@ async function handleChatPost(req, res) {
   applySessionOptions(slot, options); // r151c:按会话挂工具(没挂接 = 跳过)
 
   let q;
-  try {
-    q = query({ prompt: input.iterable, options });
-    slot.query = q;
+  // r225 第 21 条:带了 onFailure 时第一条消息等握手成功再交(见 makeInitGatedInput),握手被拒时可去掉它重起一次。
+  const hookBlockOn = () => (options.hooks?.PreToolUse || []).some((mm) => mm?.onFailure === 'block');
+  const startQuery = () => {
+    const gate = hookBlockOn() ? makeInitGatedInput(input.iterable) : null;
+    const qq = query({ prompt: gate ? gate.iterable : input.iterable, options });
+    let init = null;
+    try { init = qq.initializationResult?.() ?? null; } catch {}
+    if (gate) gate.setInit(init);
     // r225:能力探测(不 await,不挡发送);探到的结果只影响之后新起的进程。
-    try { q.initializationResult?.().then((r) => noteHookOnFailureSupport(claudePath, r), () => {}); } catch {}
+    if (init) init.then((r) => noteHookOnFailureSupport(claudePath, r), () => {});
+    return qq;
+  };
+  try {
+    q = startQuery();
+    slot.query = q;
   } catch (err) {
     activeProcesses.delete(procId);
     // r217:进程没起来 = 首条消息没交给命令行,撤销账本记录、注销撤回函数
@@ -3845,7 +3876,22 @@ async function handleChatPost(req, res) {
   (async () => {
     try {
       armStall();
-      for await (const m of q) {
+      // r225 第 21 条:开发包因 onFailure 拒绝起会话(这次的命令行没确认支持)→ 记下不支持、去掉 onFailure,用同一个输入队列重起一次。
+      // 只认起进程阶段的这一种报错;重起后的其余报错照旧走下面的 catch。
+      const queryWithOnFailureRetry = async function* () {
+        try {
+          yield* q;
+        } catch (e) {
+          if (!cliStartPhase || !hookBlockOn() || !HOOK_ON_FAILURE_REJECTED_RE.test(String(e?.message || ''))) throw e;
+          noteHookOnFailureSupport(claudePath, { hook_on_failure_supported: false });
+          for (const mm of options.hooks.PreToolUse) delete mm.onFailure;
+          console.warn(`[r225] 命令行没有确认支持执行前检查的 onFailure,已去掉后重起一次:${claudePath || '(bundled)'}`);
+          q = startQuery();
+          slot.query = q;
+          yield* q;
+        }
+      };
+      for await (const m of queryWithOnFailureRetry()) {
         armStall(); // 任何入站消息=上游还活着,重置静默计时
         noteTurnFirstLine(slot); // R13:进程开口了 = 初始化完成,撤掉 15s 超时表(每回合只认第一条)
         const line = JSON.stringify(m);

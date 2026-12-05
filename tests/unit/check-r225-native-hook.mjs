@@ -172,7 +172,7 @@ await check('起进程参数:全部放行能力、matcher 时限 30 秒、onFail
   assert.ok(/allowDangerouslySkipPermissions: true,\n\s+canUseTool: makeCanUseTool\(slot\),/.test(src), '起进程参数带 allowDangerouslySkipPermissions');
   assert.ok(/PreToolUse: \[\{ hooks: \[makePreToolUseHook\(slot\)\], timeout: PRE_TOOL_USE_MATCHER_TIMEOUT_S \}\]/.test(src), '通用 matcher 带时限,不限工具');
   assert.ok(/if \(hookOnFailureKnownSupported\(claudePath\)\) options\.hooks\.PreToolUse\[0\]\.onFailure = 'block';/.test(src), 'onFailure 按能力加');
-  assert.ok(/initializationResult\?\.\(\)\.then\(\(r\) => noteHookOnFailureSupport\(claudePath, r\)/.test(src), '起进程后探测能力');
+  assert.ok(/init = qq\.initializationResult\?\.\(\) \?\? null;[\s\S]{0,200}?if \(init\) init\.then\(\(r\) => noteHookOnFailureSupport\(claudePath, r\)/.test(src), '起进程后探测能力(第 21 条改为在 startQuery 里取握手结果)');
   const seen = [];
   const slot = { sessionId: 'sid-m', exitCode: null, guiMode: 'default', permissionMode: 'default', sdkMode: 'default', query: { setPermissionMode: async (v) => { seen.push(v); } } };
   for (const m of ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']) await applyPermissionModeToSlots(new Map([[1, slot]]), 'sid-m', m);
@@ -206,6 +206,39 @@ await check('第 20e 条:会话进程出错的日志只在起进程阶段写', a
   const lines = chatSrc.split('\n').filter((l) => l.includes('[r225] 会话进程出错'));
   assert.equal(lines.length, 1);
   assert.match(lines[0], /^\s*if \(cliStartPhase\) console\.warn\(/);
+});
+// r225 9.10 第 21 条:带 onFailure 时第一条消息等握手成功才交;握手被拒时消息留在队列里、作废的视图收尾不关队列;开发包这种报错去掉 onFailure 重起一次。
+await check('第 21 条:握手成功前不交消息;握手被拒 → 视图作废、消息留在队列、收尾不关队列;没有握手接口时直接放行', async () => {
+  const chatMod = await import(join(root, 'server/routes/chat.js'));
+  const mkSource = () => { const items = ['m1']; let closed = false; return { items, isClosed: () => closed,
+    next: async () => (items.length ? { value: items.shift(), done: false } : { value: undefined, done: true }), return: async () => { closed = true; return { done: true, value: undefined }; } }; };
+  // 握手成功:先挂着,握手结果到了才交出 m1
+  const s1 = mkSource(); const g1 = chatMod.makeInitGatedInput(s1);
+  let resolveInit; g1.setInit(new Promise((r) => { resolveInit = r; }));
+  let got = null; const pending = g1.iterable.next().then((r) => { got = r; });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(got, null, '握手结果到之前不应交消息');
+  resolveInit({ hook_on_failure_supported: true }); await pending;
+  assert.deepEqual(got, { value: 'm1', done: false });
+  await g1.iterable.return(); assert.equal(s1.isClosed(), true, '正常视图收尾照旧关队列');
+  // 握手被拒:视图作废,m1 留在队列,收尾不关队列;新视图(重起)能拿到 m1
+  const s2 = mkSource(); const g2 = chatMod.makeInitGatedInput(s2);
+  const rej = Promise.reject(new Error('The process answering initialize does not honor onFailure on hook matchers, so ...')); rej.catch(() => {});
+  g2.setInit(rej);
+  assert.deepEqual(await g2.iterable.next(), { value: undefined, done: true });
+  await g2.iterable.return();
+  assert.deepEqual([s2.items, s2.isClosed()], [['m1'], false]);
+  const g3 = chatMod.makeInitGatedInput(s2); g3.setInit(null);
+  assert.deepEqual(await g3.iterable.next(), { value: 'm1', done: false }, '没有握手接口(null)直接放行');
+  assert.ok(chatMod.HOOK_ON_FAILURE_REJECTED_RE.test('The process answering initialize does not honor onFailure on hook matchers, so a hook that fails would not block.'));
+});
+await check('第 21 条(源码锚):只在带了 onFailure 时走握手门;开发包拒绝起会话时记下不支持、去掉 onFailure、用同一输入队列重起一次', async () => {
+  const c = readFileSync(join(root, 'server/routes/chat.js'), 'utf8');
+  assert.match(c, /const gate = hookBlockOn\(\) \? makeInitGatedInput\(input\.iterable\) : null;/);
+  assert.match(c, /if \(!cliStartPhase \|\| !hookBlockOn\(\) \|\| !HOOK_ON_FAILURE_REJECTED_RE\.test\(String\(e\?\.message \|\| ''\)\)\) throw e;\n\s*noteHookOnFailureSupport\(claudePath, \{ hook_on_failure_supported: false \}\);\n\s*for \(const mm of options\.hooks\.PreToolUse\) delete mm\.onFailure;/);
+  assert.match(c, /q = startQuery\(\);\n\s*slot\.query = q;\n\s*yield\* q;/);
+  assert.match(c, /for await \(const m of queryWithOnFailureRetry\(\)\) \{/);
+  assert.ok(!/for await \(const m of q\) \{/.test(c), '主循环不再直接迭代 q');
 });
 process.env.HOME = realHome;
 rmSync(fakeHome, { recursive: true, force: true });
