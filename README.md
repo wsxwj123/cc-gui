@@ -288,7 +288,26 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.475">v0.2.475</a></b>(2026-12-05)· 优化 2 条 · 修复 1 条 · 提示 2 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.476">v0.2.476</a></b>(2026-12-05)· 修复 2 条</summary>
+
+**修复**
+
+<details><summary>权限检查过程本身出错时，「接受编辑」档的删除类命令可能不经确认就执行</summary>
+
+现在检查出错时，「接受编辑」档弹确认卡；「不打扰」档拒绝这次调用，并在对话里显示「执行前检查出错,本次调用未执行」；使用第三方服务商时其余档位先询问。已经判定拒绝的调用不受影响。
+
+</details>
+
+<details><summary>「始终允许」没有排除首尾带空白的文件路径</summary>
+
+这类路径不再写成权限规则，避免规则与实际写入的文件不一致。当前版本的命令行在弹确认卡之前已经整理好路径，平时不会遇到。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.475</b>(2026-12-05)· 优化 2 条 · 修复 1 条 · 提示 2 条</summary>
 
 **优化**
 
