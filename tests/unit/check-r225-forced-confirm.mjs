@@ -203,6 +203,32 @@ await check('第 20c 条:强制确认卡不带 alwaysRules', async () => {
   assert.equal((await respond(item, { decision: 'deny', userConfirmed: true })).status, 200);
   assert.equal((await p).behavior, 'deny');
 });
+// r225 第 20c 条追加:回落的单文件规则目标是目录、根目录、家目录或家目录的上级时不写规则(目录规则放行整棵子树),卡上不给「始终允许」;
+// 命令行建议里自带的规则照写。
+await check('第 20c 条追加:写的路径是工作区目录、家目录、家目录的上级、指向家目录的软链接 → 不写规则;普通文件、新文件照常写单文件规则', async () => {
+  const { buildAlwaysAllowUpdates } = await import(join(root, 'server/utils/permission-rules.js'));
+  const { symlinkSync, realpathSync: rp } = await import('node:fs');
+  const { homedir } = await import('node:os');
+  const base = mkdtempSync(join(tmpdir(), 'cgui-r225-fc-tree-'));
+  const home = join(base, 'Home'); const ws = join(home, 'ws');
+  mkdirSync(ws, { recursive: true }); writeFileSync(join(ws, 'f.txt'), 'x'); symlinkSync(home, join(base, 'link-home'));
+  const rule = (file_path, extra = {}) => buildAlwaysAllowUpdates('Write', { file_path, content: 'x' }, [], { cwd: ws, home, ...extra });
+  for (const p of [ws, home, base, join(base, 'link-home'), join(ws, '..'), join(base, 'home')]) assert.deepEqual(rule(p), [], `不应写规则:${p}`);
+  assert.deepEqual(buildAlwaysAllowUpdates('Write', { file_path: '/Users' }, [], { home: homedir() }), [], '/Users(家目录的上级)不应写规则');
+  assert.deepEqual(buildAlwaysAllowUpdates('Edit', { file_path: '/' }, [], {}), [], '根目录不应写规则');
+  const realWs = rp.native(ws);
+  assert.deepEqual(rule(join(ws, 'f.txt'))[0].rules, [{ toolName: 'Edit', ruleContent: `/${realWs}/f.txt` }], '普通文件照常写');
+  assert.deepEqual(rule('new.txt')[0].rules, [{ toolName: 'Edit', ruleContent: `/${realWs}/new.txt` }], '尚不存在的新文件照常写');
+  const sug = [{ type: 'addRules', rules: [{ toolName: 'Edit', ruleContent: '//x/**' }], behavior: 'allow', destination: 'localSettings' }];
+  assert.deepEqual(buildAlwaysAllowUpdates('Write', { file_path: ws }, sug, { cwd: ws, home }), [{ ...sug[0], destination: 'userSettings' }], '命令行建议的规则照写');
+  rmSync(base, { recursive: true, force: true });
+});
+await check('第 20c 条追加:逐步确认档写文件卡的路径是目录 → 卡上不给「始终允许」(noAlways、没有 alwaysRules),带 always 的应答也不写规则', async () => {
+  const { item, out } = await allowAlways(mkSlot('default'), 'Write', { file_path: wsDir, content: 'A' }, { toolUseID: 'tu-ar-dir', suggestions: [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }] });
+  assert.deepEqual([item.noAlways, item.alwaysRules], [true, undefined]);
+  assert.equal(out.behavior, 'allow');
+  assert.equal(out.updatedPermissions, undefined);
+});
 rmSync(wsDir, { recursive: true, force: true });
 
 console.warn = realWarn;

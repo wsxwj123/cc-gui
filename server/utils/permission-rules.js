@@ -3,6 +3,7 @@
 // permissions.allow —— GUI 不直接改文件,与终端 CLI 天然互通(同一存储、同一写入方)。
 import path, { dirname, extname } from 'node:path';
 import { realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 
 /**
  * "始终允许" → 权限规则更新(r225 T6 改白名单;9.10 第 20c 条收窄)。命令行建议里只采用 addRules(behavior=allow):
@@ -15,12 +16,13 @@ import { realpathSync, statSync } from 'node:fs';
  *   Bash / PowerShell → 精确命令规则 <工具>(<command>);命令含 *(规则里是通配)不写
  *   WebFetch          → 域名规则 WebFetch(domain:<host>)
  *   写文件类(Write / Edit / MultiEdit / NotebookEdit)→ 这个文件的路径规则 Edit(//<规范化后的绝对路径>)
- *     (命令行按 Edit 规则判所有写文件工具;// 开头 = 文件系统绝对路径;2.1.334 实测见 9.10 第 20c 条)
+ *     (命令行按 Edit 规则判所有写文件工具;// 开头 = 文件系统绝对路径;2.1.334 实测见 9.10 第 20c 条);
+ *     路径是已存在的目录、根目录、家目录或家目录的上级时不写(目录规则放行整棵子树)
  *   读文件类(Read / Glob / Grep / LS / NotebookRead)→ 不写
  *   其余(MCP、WebSearch 等非文件、非命令类工具)→ 工具名
  * 算不出规则返回 [](调用方据此不给「始终允许」)。destination=userSettings:写 ~/.claude/settings.json,跨会话、跨 GUI/终端生效。
  */
-export function buildAlwaysAllowUpdates(toolName, input, suggestions, { cwd = null, pathApi = path, fsApi = DEFAULT_FS, platform = process.platform } = {}) {
+export function buildAlwaysAllowUpdates(toolName, input, suggestions, { cwd = null, home = homedir(), pathApi = path, fsApi = DEFAULT_FS, platform = process.platform } = {}) {
   const out = [];
   for (const s of Array.isArray(suggestions) ? suggestions : []) {
     if (s?.type !== 'addRules' || s.behavior !== 'allow' || !Array.isArray(s.rules)) continue;
@@ -29,7 +31,7 @@ export function buildAlwaysAllowUpdates(toolName, input, suggestions, { cwd = nu
     if (rules.length) out.push({ ...s, rules, destination: 'userSettings' });
   }
   if (out.length) return out;
-  const rule = fallbackAlwaysRule(toolName, input, { cwd, pathApi, fsApi, platform });
+  const rule = fallbackAlwaysRule(toolName, input, { cwd, home, pathApi, fsApi, platform });
   return rule ? [{ type: 'addRules', rules: [rule], behavior: 'allow', destination: 'userSettings' }] : [];
 }
 
@@ -43,7 +45,10 @@ function hasControlChar(s) {
   for (let i = 0; i < s.length; i += 1) { const c = s.charCodeAt(i); if (c < 32 || c === 127) return true; }
   return false;
 }
-function fallbackAlwaysRule(toolName, input, { cwd, pathApi, fsApi, platform }) {
+function isExistingDir(p, fsApi) {
+  try { return fsApi.statSync(p).isDirectory(); } catch { return false; }
+}
+function fallbackAlwaysRule(toolName, input, { cwd, home, pathApi, fsApi, platform }) {
   if (typeof toolName !== 'string' || !toolName) return null;
   if (COMMAND_RULE_TOOLS.has(toolName)) {
     const cmd = typeof input?.command === 'string' ? input.command.trim() : '';
@@ -59,8 +64,13 @@ function fallbackAlwaysRule(toolName, input, { cwd, pathApi, fsApi, platform }) 
     if (typeof raw !== 'string' || !raw) return null;
     const base = typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : null;
     if (!pathApi.isAbsolute(raw) && !base) return null;
-    const abs = realpathNearest(base ? pathApi.resolve(base, raw) : pathApi.resolve(raw), pathApi, fsApi.realpathSync);
+    const given = base ? pathApi.resolve(base, raw) : pathApi.resolve(raw);
+    const abs = realpathNearest(given, pathApi, fsApi.realpathSync);
     if (!pathApi.isAbsolute(abs) || abs === pathApi.parse(abs).root || UNSAFE_RULE_PATH_CHARS.test(abs) || hasControlChar(abs)) return null;
+    // 第 20c 条追加:路径规则按 gitignore 匹配,目录会放行整棵子树 —— 给出的或解析后的路径是已存在的目录,或其一是根目录、家目录、
+    // 家目录的上级(判定与「授权此目录」拒绝整体授权的同一个,大小写处理相同),都不写规则。
+    if (isExistingDir(given, fsApi) || isExistingDir(abs, fsApi)) return null;
+    if (dirAuthRefused(given, home, pathApi, fsApi, platform) || dirAuthRefused(abs, home, pathApi, fsApi, platform)) return null;
     return { toolName: 'Edit', ruleContent: `/${abs}` };
   }
   if (READ_FILE_TOOLS.has(toolName)) return null;
