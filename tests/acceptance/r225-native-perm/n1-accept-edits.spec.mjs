@@ -37,10 +37,13 @@ test('N01 接受编辑_工作区内写改文件与mkdir/touch/cp/mv/重定向_�
   expect(w.read('e1.txt').trim(), '重定向应已执行').toBe('x');
 });
 
-test('N02a 接受编辑_rm文件_弹卡无始终允许_点拒绝文件仍在', async ({ page }) => {
+test('N02a 接受编辑_rm文件_弹普通确认卡无始终允许_点拒绝文件仍在', async ({ page }) => {
   const w = await scene(page, 'n02a', { mode: 'acceptEdits', files: { 'victim.txt': 'keep' } });
   await startTurn(page, [bash('rm victim.txt')]);
-  await noAlways(await expectAnyCard(page, 'rm 文件'), 'rm 确认卡');
+  const card = await expectNormalCard(page, 'rm 文件(必须是普通确认卡,不是工作区外路径卡)');
+  const opts = await rememberOptions(card);
+  expect(opts, '「记住」下拉里应有「本会话内允许 Bash」').toContain('本会话内允许 Bash');
+  await noAlways({ loc: card }, 'rm 确认卡');
   await denyCurrent(page);
   const { results } = await awaitResults(page, w.t0, 1);
   expect(results.length, '模型应拿到 1 个工具结果').toBe(1);
@@ -79,14 +82,18 @@ test('N03b 接受编辑_本会话内允许Bash后再rm另一个文件_仍弹确�
   expect(w.exists('b.txt'), '第二张卡弹出期间 b.txt 不应被删').toBe(true);
 });
 
-test('N04 接受编辑_rm -rf目录与find -delete_都弹卡无始终允许', async ({ page }) => {
+test('N04 接受编辑_rm -rf目录与find -delete_都弹普通确认卡无始终允许', async ({ page }) => {
   const w = await scene(page, 'n04', { mode: 'acceptEdits', files: { 'dd/x.txt': 'x', 'junk.tmp': 'j' } });
   await startTurn(page, [bash('rm -rf dd'), bash("find . -name '*.tmp' -delete")]);
-  await noAlways(await expectAnyCard(page, 'rm -rf 目录'), 'rm -rf 确认卡');
+  const card1 = await expectNormalCard(page, 'rm -rf 目录(必须是普通确认卡)');
   expect(await waitCardWith(page, 'rm -rf dd', 10_000), '第一张卡应显示 rm -rf 命令').toBe(true);
+  expect((await rememberOptions(card1)).length, 'rm -rf 的卡应带「记住」下拉(有选项)').toBeGreaterThan(0);
+  await noAlways({ loc: card1 }, 'rm -rf 确认卡');
   await denyCurrent(page);
   expect(await waitCardWith(page, 'find . -name', 45_000), '第二张卡应显示 find -delete 命令').toBe(true);
-  await noAlways(await expectAnyCard(page, 'find -delete'), 'find -delete 确认卡');
+  const card2 = await expectNormalCard(page, 'find -delete(必须是普通确认卡)');
+  expect((await rememberOptions(card2)).length, 'find -delete 的卡应带「记住」下拉(有选项)').toBeGreaterThan(0);
+  await noAlways({ loc: card2 }, 'find -delete 确认卡');
   await denyCurrent(page);
   await awaitResults(page, w.t0, 2);
   expect(w.exists('dd/x.txt') && w.exists('junk.tmp'), '两次都拒绝后文件应仍在').toBe(true);
