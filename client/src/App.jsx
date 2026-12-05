@@ -178,7 +178,7 @@ import { ProviderPriceEditor } from './components/ProviderPriceEditor.jsx';
 import { BUILTIN_PROVIDERS, findBuiltin, presetSuggestion } from './utils/builtinProviders.js';
 import { quotaValueText } from './utils/quotaFormat.js';
 import { aggregateHistoryCost, computeCostForMessage, displayUsd, formatCost, setUserPrices, observeOfficialBilling } from './utils/pricing.js';
-import { extractToolResultText, extractToolResultImages, finalizePendingToolCalls, applyFinalizedToBlocks } from './utils/toolResult.js';
+import { extractToolResultText, toolResultFromBlock, finalizePendingToolCalls, applyFinalizedToBlocks } from './utils/toolResult.js';
 import { rebuildTodosFromTaskCalls } from './utils/todos.js';
 import { firstSteerableIndex, persistedSteerKeys, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, createQueueId, isDelivered, firstDrainableIndex, isDraftQueueKey } from './utils/steerQueue.js';
 import { QUEUE_NOTICE, reviewEvidenceUuids } from './utils/nativeQueue.js';
@@ -7494,12 +7494,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               const aStore = useStore.getState();
               for (const block of (Array.isArray(event.message.content) ? event.message.content : [])) {
                 if (block.type === 'tool_result') {
+                  // r226:与主对话同一个出口(带 images),子代理视图里的工具卡才能出图;以前这里只取了文字。
                   aStore.updateAgentTool(event.parent_tool_use_id, block.tool_use_id, {
-                    result: {
-                      toolUseId: block.tool_use_id,
-                      content: extractToolResultText(block.content),
-                      isError: block.is_error || false,
-                    },
+                    result: toolResultFromBlock(block),
                   });
                   // D7:子代理内部后台任务的 shellId / .output 路径也在这条回执里(与顶层同格式)。
                   // 不取就没有 outputPath → 监控区的 bgList 过滤掉它 → 依旧看不见也停不掉。
@@ -7610,13 +7607,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                   });
                 }
                 // Also patch the ordered blocks list so the in-place card shows result.
-                const resultPayload = {
-                  toolUseId: block.tool_use_id,
-                  content: extractToolResultText(block.content),
-                  images: extractToolResultImages(block.content),
-                  isError: block.is_error || false,
-                  ...movedFields,
-                };
+                // r226:结果对象与子代理分支同一个出口;同一个块只算一次,下面 blocks 与 toolCalls 两处各展开成独立对象。
+                const blockResult = toolResultFromBlock(block);
+                const resultPayload = { ...blockResult, ...movedFields };
                 orderedBlocks = orderedBlocks.map((b) =>
                   b.type === 'tool_use' && b.toolCall?.id === block.tool_use_id
                     ? { ...b, toolCall: { ...b.toolCall, result: resultPayload } }
@@ -7625,13 +7618,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 scheduleStreamCommit(SC_BLOCKS);
                 const idx = currentToolCalls.findIndex((tc) => tc.id === block.tool_use_id);
                 if (idx !== -1) {
-                  currentToolCalls[idx] = { ...currentToolCalls[idx], result: {
-                    toolUseId: block.tool_use_id,
-                    content: extractToolResultText(block.content),
-                    images: extractToolResultImages(block.content),
-                    isError: block.is_error || false,
-                    ...movedFields,
-                  }};
+                  currentToolCalls[idx] = { ...currentToolCalls[idx], result: { ...blockResult, ...movedFields } };
                   scheduleStreamCommit(SC_TOOLS);
                   // r151w:发送类工具的回执在结果到达的这一刻就记下。CLI 的会话记录里不一定写 tool_result
                   // (被中断,或 provider/垫片只发流事件),回合从直播副本换成历史副本后,那条「已发送」

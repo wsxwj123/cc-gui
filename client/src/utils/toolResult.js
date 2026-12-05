@@ -146,6 +146,16 @@ export function extractToolResultImages(content) {
   return [];
 }
 
+// r226:命令行的一个 tool_result 块 → 界面用的结果对象;App.jsx 里主对话两处与子代理一处共用这一个出口(images 总是带,没图为 [])。
+export function toolResultFromBlock(block) {
+  return {
+    toolUseId: block.tool_use_id,
+    content: extractToolResultText(block.content),
+    images: extractToolResultImages(block.content),
+    isError: block.is_error || false,
+  };
+}
+
 // 停止(真杀进程,turnAborted=killedRef)时给未回执的普通工具补一个合成终态,
 // 否则 tool_result 永不到达 → 卡片(SkillCard/ToolCallRow 只看 result)永久转圈。
 // gate 必须是 turnAborted:detach/后台化(killedRef=false)进程还在跑、tool_result 会迟到,
