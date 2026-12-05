@@ -206,6 +206,27 @@ check(`第 20b 条 PowerShell 认不准:${psUnclearYes.length} 条询问(强制�
   assert.ok(!/\(\?<[=!]/.test(m.PS_UNCLEAR.source), '不用后行断言(前端老 WebKit 解析不了)');
 });
 
+// r225 第 20b 条追加:命令名中间夹引号(含 Unicode 引号)、词中间的 $、更多点调用位置 → 认不准(Windows 未实测,单测覆盖)。
+const [LSQ, RSQ, LDQ, RDQ, LOWDQ] = [0x2018, 0x2019, 0x201c, 0x201d, 0x201e].map((c) => String.fromCharCode(c));
+const ps2Yes = ["Re'move-Item' a.txt", 'R"emove-Item" a.txt', `Re${LSQ}move-Item${RSQ} a.txt`, "return R'emove-Item' a.txt", "$c='x'; $null = . R'i' a.txt",
+  `R${LDQ}emove-Item${RDQ} a`, 'Remove$x a', 'Get-Item a$b', '$x = . rm a', '$x = .$c a', 'a, . rm b', "Get-Date\r. rm a", 'if ($y) { 1 } . rm a', '(1) . rm a',
+  'x || . rm a', 'return . rm a', 'Throw . rm a', `$x = .${LSQ}rm${RSQ} a`, `. ${LOWDQ}rm${RDQ} a`, 'Write-Output "$(Remove-Item a)"', "@'\nx\n'@ | Set-Content f", "Get-Item 'a"];
+const ps2No = ['Get-ChildItem . -Recurse', "New-Item -Path 'a b.txt'", 'Copy-Item "x y.txt" z.txt', `Write-Output ${LDQ}hello${RDQ}`, "Write-Output 'it''s'", '$x = 1; Get-Item $x',
+  '$env:PATH', 'Get-Item -Path:$p', "@('a', 'b') | ForEach-Object { $_ }", 'Write-Output "v=$x"'];
+check(`第 20b 条追加:PowerShell 命令名夹引号 / 词中 $ / 更多点调用:${ps2Yes.length} 条询问、${ps2No.length} 条不受影响`, () => {
+  for (const c of ps2Yes) {
+    assert.equal(m.psCommandUnclear(c), true, `应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), true, `执行前检查应拦:${JSON.stringify(c)}`);
+    assert.equal(m.isConfirmCommand('PowerShell', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
+  }
+  for (const c of [...ps2No, ...psUnclearNo, ...psNo]) {
+    assert.equal(m.psCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), false, `执行前检查不应拦:${JSON.stringify(c)}`);
+  }
+  assert.equal(m.psCommandUnclear(42), true, 'command 不是字符串 → 认不准');
+  assert.ok(!/\(\?<[=!]/.test(m.PS_UNCLEAR.source), '不用后行断言');
+});
+
 // r225 9.10 第 20d 条:同一条命令里有 $( 命令替换又有 heredoc → 认不准(heredoc 正文里的 ) 会让命令替换的切分提前收尾)。
 const hdYes = ['echo "$(cat <<\'EOF\'\na ) b\nEOF\n)" && ls', "git commit -m \"$(cat <<'EOF'\nfix: x\nEOF\n)\"", "x=$(date); cat <<'EOF' > f\nbody\nEOF",
   'cat <<EOF $(echo x)\nbody\nEOF', "cat <(cat <<'EOF'\n)\nEOF\n)", 'echo $(cat <<-EOF\n\tx\n\tEOF\n)', "cat <<'EOF' > f\nbody\nEOF\necho \"n=$(wc -l < f)\"",

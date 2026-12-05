@@ -34,7 +34,44 @@ export const PS_DELETE = /(?:^|[^\w-])(?:remove-item|ri|rm|rmdir|del|erase|rd)(?
 // 判放行,反引号转义(r`m、Re`move-Item)、& 调用运算符(& 'rm' a、& $cmd)、. 点调用(. rm a、.("rm") a)都能让命令名与原文不同,
 // 上面按原文认删除动词的正则认不出 → 含这些写法一律询问。& 不算调用运算符的写法:&&(连写)与 >&(2>&1 这类重定向);. 只认语句开头、
 // 后面跟空白、引号、$、括号、花括号、& 或 @ 的(.\x.ps1、./x、..\x 是路径,不算)。不用后行断言:前端也解析这个模块,老 WebKit 不支持。
-export const PS_UNCLEAR = /`|(?:^|[^&>])&(?!&)|(?:^|[;|\n{(]|&&)\s*\.(?=[\s'"$({&@])/;
+// 第 20b 条追加:点调用前面认的位置补上 = , \r } ) || 与 return / throw(大小写不限),. 后面跟的字符一并认 Unicode 引号。
+// PowerShell 把 ‘ ’ ‚ ‛ 当单引号、“ ” „ 当双引号(用字符码写,不在源码里放这几个字符)。
+const PS_SINGLE_QUOTES = "'" + String.fromCharCode(0x2018, 0x2019, 0x201a, 0x201b);
+const PS_DOUBLE_QUOTES = '"' + String.fromCharCode(0x201c, 0x201d, 0x201e);
+export const PS_UNCLEAR = new RegExp(
+  `\`|(?:^|[^&>])&(?!&)|(?:^|[;|\\n\\r{}()=,]|&&|\\breturn\\s|\\bthrow\\s)\\s*\\.(?=[\\s$({&@${PS_SINGLE_QUOTES}${PS_DOUBLE_QUOTES}])`,
+  'i',
+);
+const PS_WORD_CHAR = /[A-Za-z0-9_-]/;
+/**
+ * PowerShell 命令认不准(「接受编辑」档询问):PS_UNCLEAR 之外,逐字扫一遍(第 20b 条追加,Windows 上未实测):
+ * 引号(含 Unicode 引号)紧跟在字母、数字、连字符或下划线后面(Re'move-Item'、R"emove-Item" 会被解析成 Remove-Item);
+ * 引号外的 $ 紧跟在这些字符后面;双引号串里的 $( 子表达式(会执行命令);@' @" here-string;引号不配对。
+ * 以引号开头的参数('a b.txt'、"x y.txt")不因引号本身被拦。
+ */
+export function psCommandUnclear(cmd) {
+  if (typeof cmd !== 'string' || PS_UNCLEAR.test(cmd)) return true;
+  let quote = null;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const c = cmd[i];
+    const next = cmd[i + 1];
+    if (quote) {
+      const closers = quote === 's' ? PS_SINGLE_QUOTES : PS_DOUBLE_QUOTES;
+      if (quote === 'd' && c === '$' && next === '(') return true;
+      if (closers.includes(c)) { if (next !== undefined && closers.includes(next)) i += 1; else quote = null; }
+      continue;
+    }
+    const prevWord = i > 0 && PS_WORD_CHAR.test(cmd[i - 1]);
+    const single = PS_SINGLE_QUOTES.includes(c);
+    if (single || PS_DOUBLE_QUOTES.includes(c)) {
+      if (prevWord || (i > 0 && cmd[i - 1] === '@')) return true;
+      quote = single ? 's' : 'd';
+      continue;
+    }
+    if (c === '$' && prevWord) return true;
+  }
+  return quote !== null;
+}
 
 // 命令超过 64 KB 不做正则判断,一律按需要确认处理(正则代价有界,也防超长命令把要害藏在后面)。
 export const CONFIRM_COMMAND_MAX_BYTES = 64 * 1024;
@@ -54,7 +91,7 @@ export function isConfirmCommand(toolName, input) {
   const cmd = input?.command;
   if (typeof cmd !== 'string' || overLimit(cmd)) return true;
   if (DANGEROUS_BASH.test(cmd)) return true;
-  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : (PS_DELETE.test(cmd) || PS_UNCLEAR.test(cmd));
+  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : (PS_DELETE.test(cmd) || psCommandUnclear(cmd));
 }
 
 /**
@@ -67,7 +104,7 @@ export function isHookConfirmCommand(toolName, input) {
   const cmd = input?.command;
   if (typeof cmd !== 'string' || overLimit(cmd)) return true;
   if (FILE_DESTROY_BASH.test(cmd)) return true;
-  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : (PS_DELETE.test(cmd) || PS_UNCLEAR.test(cmd));
+  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : (PS_DELETE.test(cmd) || psCommandUnclear(cmd));
 }
 
 // 档位宽窄(方案 9.1):规划 = 逐步确认 = 不打扰 < 接受编辑 < 自动 < 放任。认不出的档位返回 null。
