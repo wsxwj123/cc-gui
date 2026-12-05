@@ -30,6 +30,15 @@ export const NATIVE_AUTO_DELETE = new RegExp(
 );
 // PowerShell 工具(仅 Windows;输入字段没取到样本):命令里出现删除类 cmdlet 或别名即算。
 export const PS_DELETE = /(?:^|[^\w-])(?:remove-item|ri|rm|rmdir|del|erase|rd)(?![\w-])/i;
+// 9.10 第 31 条 b 项:PowerShell 按不分大小写的序数比较认命令名时,无点 i(U+0131)、长 s(U+017F)分别等同于 I、S
+// (Unicode 里大写落到 ASCII 字母的非 ASCII 字符只有这两个;Windows 上未实测,发版前兼容审查实测),Remove-Item 的 I 写成无点 i、erase 的 s 写成长 s 时按原文认不出。
+// 判定删除动词前先把这两个字母折成 i、s,只用于判定,交给命令行的命令不变。所有用 PS_DELETE 判定的地方都经这里
+// (白名单第④条、isConfirmCommand、isHookConfirmCommand)。字符用字符码写,不在源码里放。
+const PS_DOTLESS_I = String.fromCharCode(0x131);
+const PS_LONG_S = String.fromCharCode(0x17f);
+function psDeleteVerb(text) {
+  return PS_DELETE.test(text.split(PS_DOTLESS_I).join('i').split(PS_LONG_S).join('s'));
+}
 // PowerShell 认不准(9.10 第 20b 条,仅 Windows;Windows 上未实测,发版前兼容审查实测):命令行在「接受编辑」档按语法树取规范化后的命令名
 // 判放行,反引号转义(r`m、Re`move-Item)、& 调用运算符(& 'rm' a、& $cmd)、. 点调用(. rm a、.("rm") a)都能让命令名与原文不同,
 // 上面按原文认删除动词的正则认不出 → 含这些写法一律询问。& 不算调用运算符的写法:&&(连写)与 >&(2>&1 这类重定向);. 只认语句开头、
@@ -48,7 +57,7 @@ const PS_WORD_CHAR = /[A-Za-z0-9_-]/;
 // Unicode 破折号(制表符属控制字符,也询问);② 按空格切词(引号整词不切开),每个词要么全是普通字符(任何文字的字母和数字,及 _ - . : \ / , = * ? ~ +),
 // 要么首尾是同一种 ASCII 引号、中间只有普通字符和空格(收尾引号后面只能是空白或结尾);③ 第一个词不是 .,且只由 ASCII 字母、数字与
 // _ - . : \ / 组成(第 30 条 c 项,引号整词看去掉引号后的文本:防 U+0131 无点 i 这类非 ASCII 字母被大小写折叠成 ASCII,删除动词又认不出);
-// ④ 去掉引号后的文本不命中删除动词(PS_DELETE,带模块名也算)。代价:管道、重定向、变量、多条语句、-Path:'x' 这类写法比原生多问。
+// ④ 去掉引号后的文本不命中删除动词(PS_DELETE,带模块名也算;先折无点 i、长 s,见 psDeleteVerb)。代价:管道、重定向、变量、多条语句、-Path:'x' 这类写法比原生多问。
 const PS_FORBIDDEN = new RegExp(`[\\p{Cc};|&(){}\\[\\]<>@$#%\`${PS_SINGLE_QUOTES.slice(1)}${PS_DOUBLE_QUOTES.slice(1)}]|(?!-)\\p{Pd}`, 'u');
 const PS_PLAIN_WORD = /^[\p{L}\p{N}_\-.:\\\/,=*?~+]+$/u;
 const PS_QUOTED_BODY = /^[\p{L}\p{N}_\-.:\\\/,=*?~+ ]*$/u;
@@ -74,7 +83,7 @@ function psCommandWhitelisted(cmd) {
   }
   if (words[0] === '.') return false;
   if (words.length && !PS_FIRST_WORD.test(words[0])) return false;
-  return !PS_DELETE.test(words.join(' '));
+  return !psDeleteVerb(words.join(' '));
 }
 /**
  * PowerShell 命令认不准(「接受编辑」档询问):PS_UNCLEAR 与白名单(psCommandWhitelisted,第 20b 条再追加)之外,
@@ -126,7 +135,7 @@ export function isConfirmCommand(toolName, input) {
   const cmd = input?.command;
   if (typeof cmd !== 'string' || overLimit(cmd)) return true;
   if (DANGEROUS_BASH.test(cmd)) return true;
-  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : (PS_DELETE.test(cmd) || psCommandUnclear(cmd));
+  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : (psDeleteVerb(cmd) || psCommandUnclear(cmd));
 }
 
 /**
@@ -141,7 +150,7 @@ export function isHookConfirmCommand(toolName, input) {
   if (!COMMAND_TOOLS.has(toolName)) return false;
   const cmd = input?.command;
   if (typeof cmd !== 'string' || overLimit(cmd)) return true;
-  if (toolName !== 'Bash') return FILE_DESTROY_BASH.test(cmd) || PS_DELETE.test(cmd) || psCommandUnclear(cmd);
+  if (toolName !== 'Bash') return FILE_DESTROY_BASH.test(cmd) || psDeleteVerb(cmd) || psCommandUnclear(cmd);
   const canonical = canonicalHeredocText(cmd);
   if (canonical === null && HEREDOC_OPERATOR.test(cmd)) return true;
   const text = canonical ?? cmd;
@@ -305,13 +314,23 @@ function closeQuoted(cmd, start, end) {
 //   a 正文里任何以 D 开头但不等于 D 的行(如 EOF)"; rm -rf build; : "、EOFX; rm build.log ))都判为非标准写法 —— bash 4.x–5.x 在命令替换里
 //     遇到 D) 这类行会同时结束 heredoc 与命令替换,其后的命令在顶层执行(Windows 上命令行用的 Git Bash 即这类版本,发版前兼容审查实跑);
 //   b 前缀的第一个词只能是 git 或 gh(前面可有空格,后面必须是空格),其余命令即使形状相同也不算标准写法 —— bash -c、eval、sed 这类
-//     命令会把正文当代码执行,换成占位串后判定就看不见正文了。
+//     命令会把正文当代码执行,换成占位串后判定就看不见正文了。(b 由下面第 31 条 a 项收紧取代)
+// 第 31 条 a 项(提交 c61676cd3 后插件的自动安全检查报出,主会话用探针核实):前缀只认两种,其余一律不算标准写法 ——
+//   git 后面紧跟 commit 或 tag(中间不许有 -c、-C、--config-env 这类全局选项);gh 后面紧跟 pr 或 issue,再紧跟 create、comment、edit 之一。
+//   子命令之后任意个词,每个词由普通字符与简单引号串组成(规则同上);最后一个词是消息选项(git:-m、--message;gh:-b、--body、-t、
+//   --title),其后恰好一个空格、紧接 "$(cat <<'D'。开头可有空格,词之间可有多个空格。理由:git -c alias.x=<正文> x、
+//   git bisect run bash -lc -m <正文>、git submodule foreach sh -c -m <正文> 都把正文当命令执行,只看首词挡不住;
+//   正文只作提交说明、标签说明、PR / issue 的正文与标题时才是数据。
 // 是标准写法时返回把 "$(cat <<'D' 起到 )" 止这一段换成占位双引号串之后的文本,不是返回 null。
 // 已知局限(第 29 条 d 项):/bin/bash 3.2 解析 $(…) 时不认 heredoc,正文里落单的 ) 会提前结束命令替换(实测),命令行原生与主分支本来就有。
 const CANON_HEREDOC_FIRST_LINE = /^(.*)"\$\(cat[ \t]*<<[ \t]*'([A-Za-z_][A-Za-z0-9_]*)'[ \t]*$/;
-const CANON_HEREDOC_PLAIN = /^(?: |[A-Za-z0-9_\-.\/:=@+,]|'[^'\p{Cc}]*'|"[^"$`\\!\p{Cc}]*")*$/u;
+// 普通字符、单引号串(不含 '、控制字符)、双引号串(不含 " $ 反引号 反斜杠 ! 与控制字符):后缀与前缀的词共用这一份
+const CANON_HEREDOC_ATOM = "[A-Za-z0-9_\\-.\\/:=@+,]|'[^'\\p{Cc}]*'|\"[^\"$`\\\\!\\p{Cc}]*\"";
+const CANON_HEREDOC_PLAIN = new RegExp(`^(?: |${CANON_HEREDOC_ATOM})*$`, 'u');
+const CANON_HEREDOC_WORDS = `(?: +(?:${CANON_HEREDOC_ATOM})+)*`; // 空格隔开的任意个词;词里引号外没有空格,切法唯一,匹配是线性时间
+const CANON_HEREDOC_PREFIX = new RegExp(`^ *(?:git +(?:commit|tag)${CANON_HEREDOC_WORDS} +(?:-m|--message)`
+  + `|gh +(?:pr|issue) +(?:create|comment|edit)${CANON_HEREDOC_WORDS} +(?:-b|--body|-t|--title)) $`, 'u'); // 第 31 条 a 项
 const CANON_HEREDOC_PLACEHOLDER = '"HEREDOC_BODY"';
-const CANON_HEREDOC_FIRST_WORD = /^ *(?:git|gh) /; // 第 30 条 b 项
 export function canonicalHeredocText(cmd) {
   if (cmd.includes('\r')) return null;
   const firstEnd = cmd.indexOf('\n');
@@ -331,8 +350,8 @@ export function canonicalHeredocText(cmd) {
   const closing = cmd.slice(i);
   if (!closing.startsWith(')"')) return null;
   const suffix = closing.slice(2);
-  // 前缀不能为空且第一个词是 git 或 gh(第 30 条 b 项;空前缀过不了这条)
-  if (!CANON_HEREDOC_FIRST_WORD.test(prefix) || !CANON_HEREDOC_PLAIN.test(prefix) || !CANON_HEREDOC_PLAIN.test(suffix)) return null;
+  // 前缀只认 git commit / git tag、gh pr|issue create|comment|edit,最后一个词是消息选项(第 31 条 a 项;空前缀过不了这条)
+  if (!CANON_HEREDOC_PREFIX.test(prefix) || !CANON_HEREDOC_PLAIN.test(suffix)) return null;
   return prefix + CANON_HEREDOC_PLACEHOLDER + suffix;
 }
 // heredoc 运算符:连续的 < 恰好两个(<<、<<-),或四个及以上(写法认不出,一并询问);恰好三个是 here-string,不算。

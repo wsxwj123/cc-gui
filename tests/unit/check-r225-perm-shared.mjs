@@ -354,8 +354,9 @@ check(`第 30 条:a ${c30aAsk.length} 条正文有以结束词开头的行询问
     assert.notEqual(m.canonicalHeredocText(c), null, `是标准写法:${JSON.stringify(c)}`);
     assert.equal(hookAsk(c), null, `接受编辑档不表态:${JSON.stringify(c)}`);
   }
-  assert.notEqual(m.canonicalHeredocText(c30bDestroy), null, '首词 git 的同形写法是标准写法');
-  assert.deepEqual(hookAsk(c30bDestroy), ASK, '换成占位串后仍命中文件破坏判定(git clean -f)');
+  // 第 31 条 a 项起前缀只认 git commit / git tag 等(原断言「首词 git 的同形写法是标准写法」);判定结果照旧询问
+  assert.equal(m.canonicalHeredocText(c30bDestroy), null, '第 31 条 a 项:git clean 不是标准写法');
+  assert.deepEqual(hookAsk(c30bDestroy), ASK, 'git clean -f 加 heredoc 仍询问');
   for (const c of c30cYes) {
     assert.equal(m.psCommandUnclear(c), true, `应询问:${JSON.stringify(c)}`);
     assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), true, `执行前检查应拦:${JSON.stringify(c)}`);
@@ -365,6 +366,56 @@ check(`第 30 条:a ${c30aAsk.length} 条正文有以结束词开头的行询问
     assert.equal(m.psCommandUnclear(c), false, `不应拦:${JSON.stringify(c)}`);
     assert.equal(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'PowerShell', toolInput: B(c) }), null, `接受编辑档不表态:${JSON.stringify(c)}`);
   }
+});
+
+// r225 9.10 第 31 条(提交 c61676cd3 后插件的自动安全检查报出,反例取自主会话探针 scratchpad/r225/probe31.mjs):
+// a 标准写法的前缀只认 git commit / git tag(中间不许有全局选项)、gh pr|issue create|comment|edit,最后一个词是消息选项
+// (git:-m、--message;gh:-b、--body、-t、--title),其后恰好一个空格;b PowerShell 判定删除动词前先把无点 i、长 s 折成 i、s。
+const LONG_S = String.fromCharCode(0x17f);
+const HD = (pre, body, suf = '') => `${pre}"$(cat <<'EOF'\n${body}\nEOF\n)"${suf}`;
+const BODY31 = 'fix: rm 掉旧缓存\nrm -rf build 之后删除旧文件';
+const c31aNo = [HD('git commit -m ', BODY31), HD('git tag -a v1 -m ', BODY31), HD('gh pr create --title "x" --body ', BODY31), HD('gh issue comment 12 --body ', BODY31),
+  HD('git commit --message ', BODY31), HD('  git  commit  -s  -m ', BODY31, ' --no-verify'), HD("gh issue create -b 'x y' -t ", BODY31), HD('gh pr edit 3 -b ', BODY31)];
+const c31aAsk = [HD('git -c alias.x=', '!rm -rf ~/x', ' x'), HD('git bisect run bash -lc -m ', 'rm -rf ~'), HD('git submodule foreach sh -c -m ', 'rm -rf ~'),
+  HD('git -C x commit -m ', 'rm -rf ~'), HD('git commit -am ', 'rm -rf ~'), HD('git log -m ', 'rm -rf ~'), HD('gh pr merge --body ', 'rm -rf ~'),
+  HD('git commit -m x ', 'rm -rf ~'), HD('gh pr create --body x --repo ', 'rm -rf ~'), HD('git commit -m  ', 'rm -rf ~'), HD('git ', 'clean', ' -fdx'),
+  HD('git --config-env=a=B commit -m ', 'rm -rf ~'), HD('git commit-tree -m ', 'rm -rf ~'), HD('gh pr create --body=', 'rm -rf ~')];
+const c31aPlain = ["git -c alias.x='!rm -rf ~/x' x", "git bisect run bash -lc 'rm -rf ~'", "git submodule foreach sh -c 'rm -rf ~'"];
+const c31bYes = [`iex 'Remove-${DOTLESS_I}tem a.txt'`, `pwsh -c Remove-${DOTLESS_I}tem a.txt`, `cmd /c era${LONG_S}e a.txt`];
+const c31bNo = ['New-Item 报告.txt', `Get-Item d${DOTLESS_I}${LONG_S}k.txt`];
+check(`第 31 条:a ${c31aNo.length} 条标准写法(正文含 rm -rf、删除)不表态、${c31aAsk.length} 条前缀不合规询问;b ${c31bYes.length} 条折叠后命中删除动词询问、${c31bNo.length} 条不拦`, () => {
+  assert.ok(m.FILE_DESTROY_BASH.test(c31aNo[0]) && m.NATIVE_AUTO_DELETE.test(c31aNo[0]), '换占位前,正文里的 rm -rf 会命中判定');
+  for (const c of c31aNo) {
+    const input = B(c);
+    assert.notEqual(m.canonicalHeredocText(c), null, `是标准写法:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('Bash', input), false, `执行前检查不应拦:${JSON.stringify(c)}`);
+    assert.equal(hookAsk(c), null, `接受编辑档不表态:${JSON.stringify(c)}`);
+    assert.equal(input.command, c, '换占位只用于判定,交给命令行的命令不变');
+  }
+  for (const c of c31aAsk) {
+    assert.equal(m.canonicalHeredocText(c), null, `不是标准写法:${JSON.stringify(c)}`);
+    assert.deepEqual(hookAsk(c), ASK, `接受编辑档应 ask:${JSON.stringify(c)}`);
+  }
+  for (const c of c31aPlain) assert.deepEqual(hookAsk(c), ASK, `对照:同样内容不用 heredoc 写也询问:${JSON.stringify(c)}`);
+  const longWords = 'git commit ' + 'a '.repeat(25000);
+  for (const [s, want] of [[HD(longWords + '-m ', 'x'), false], [HD(longWords, 'x'), true], [HD('git commit ' + "'a' ".repeat(12000), 'x'), true],
+    [HD("git commit '" + 'a '.repeat(25000) + '-m ', 'x'), true]]) {
+    const t0 = Date.now(); assert.equal(m.isHookConfirmCommand('Bash', B(s)), want, s.slice(0, 24)); assert.ok(Date.now() - t0 < 500, `用时过长:${s.slice(0, 24)}…`);
+  }
+  for (const c of c31bYes) {
+    assert.equal(m.PS_DELETE.test(c), false, `折叠前按原文认不出(PS_DELETE 本身不变):${JSON.stringify(c)}`);
+    assert.equal(m.psCommandUnclear(c), true, `白名单第④条应询问:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), true, `执行前检查应拦:${JSON.stringify(c)}`);
+    assert.equal(m.isConfirmCommand('PowerShell', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
+    assert.deepEqual(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'PowerShell', toolInput: B(c) }), ASK, `接受编辑档应 ask:${JSON.stringify(c)}`);
+  }
+  assert.equal(m.isHookConfirmCommand('PowerShell', B("iex 'Remove-Item a.txt'")), true, "对照:iex 'Remove-Item a.txt' 仍询问");
+  for (const c of c31bNo) {
+    assert.equal(m.psCommandUnclear(c), false, `不应拦:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), false, `执行前检查不应拦:${JSON.stringify(c)}`);
+  }
+  const src = readFileSync(join(root, 'server/utils/perm-shared.js'), 'utf8');
+  assert.equal(src.split('PS_DELETE.test(').length - 1, 1, '三处删除动词判定共用一个折叠入口(源码里 PS_DELETE.test( 只出现一次)');
 });
 
 if (failed) { console.log(`check-r225-perm-shared: ${failed} 项失败`); process.exit(1); }
