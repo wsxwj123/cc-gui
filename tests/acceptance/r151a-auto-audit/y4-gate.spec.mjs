@@ -83,10 +83,11 @@ test.describe('D POST /api/chat 的 auto 门控', () => {
     expect((await waitSpawn(cwd)).mode).toBe('auto');
   });
 
-  // 改动前(2026-10-14 在未改动的工作树上实测)GUI 起进程时用的 --permission-mode:接受编辑由 GUI 自己实现,进程按 default 起。
-  const SPAWN_MODE_BEFORE = { default: 'default', acceptEdits: 'default', plan: 'plan' };
+  // 起进程时用的 --permission-mode。default / plan 与改动前(2026-10-14 实测)相同;
+  // acceptEdits:r225 起「接受编辑」档传命令行原生档位,进程按 acceptEdits 起(此前由 GUI 自己实现,进程按 default 起)。
+  const SPAWN_MODE_BEFORE = { default: 'default', acceptEdits: 'acceptEdits', plan: 'plan' };
   for (const mode of Object.keys(SPAWN_MODE_BEFORE)) {
-    test(`D4 第三方 + 开关关 + permissionMode:"${mode}" → 不受门控:没有 permissionModeDowngraded 键,进程启动档位与改动前相同`, async () => {
+    test(`D4 第三方 + 开关关 + permissionMode:"${mode}" → 不受门控:没有 permissionModeDowngraded 键,进程启动档位:default / plan 与改动前相同,acceptEdits 为原生 acceptEdits`, async () => {
       await thirdParty();
       const { res, cwd } = await startTurn(ws(`d4-${mode}`), { permissionMode: mode });
       expect(res.status, res.text).toBe(200);

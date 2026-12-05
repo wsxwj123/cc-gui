@@ -22,6 +22,8 @@
 //     模拟"自动档下,审核判为可以执行的命令由命令行直接执行(不再问宿主)"。进程认为的档位以启动参数 --permission-mode 为起点,
 //     每交给假 claude 一条切档请求就更新(被吞 / 被拒的不算)。
 //  6) 宿主答复 can_use_tool 为 allow 时,被问的工具若是 Write,这里把文件真的写出来(模拟命令行拿到许可后动手);假 claude 自己不写文件。
+//     (r225)进程当前档位(curMode)是 bypassPermissions 时,内层发出的 can_use_tool 不转给界面:真命令行在「放任」档对普通工具调用
+//     不请求确认、直接执行。这里由外壳自己回内层 allow;工具是 Write 时照上面的做法把文件写出来、照常记进 r151f-tools.jsonl。
 //  7) set_model 控制请求(r151g 新增):
 //     modelmute/<会话id> = {pid}  这个进程收到的换模型请求(control_request.subtype = set_model)被吞掉,不交给假 claude;
 //     modeldelay/<会话id> = {pid, ms}  这个进程收到的第一条换模型请求压住 ms 毫秒再交给假 claude,之后的照常。
@@ -94,14 +96,38 @@ if (interactive && sid) {
         if (!line.trim()) continue;
         let o = null;
         try { o = JSON.parse(line); } catch { o = null; }
-        if (o && o.type === 'control_request' && o.request && o.request.subtype === 'can_use_tool') asked.set(o.request_id, o.request);
+        if (o && o.type === 'control_request' && o.request && o.request.subtype === 'can_use_tool') {
+          if (curMode === 'bypassPermissions') { selfAllow(o.request_id, o.request); swallowed.add(line); continue; }
+          asked.set(o.request_id, o.request);
+        }
         if (o && o.type === 'result') { inflight = Math.max(0, inflight - 1); emitBgTask(); }
       }
     } catch { /* 忽略 */ }
+    if (swallowed.size) {
+      const kept = String(chunk).split('\n').filter((l) => !swallowed.has(l));
+      swallowed.clear();
+      const text = kept.join('\n');
+      return text.trim() ? toHost(text.endsWith('\n') ? text : `${text}\n`, ...rest) : true;
+    }
     return toHost(chunk, ...rest);
   };
 
   const passDown = (line) => { if (!filtered.writableEnded) filtered.write(`${line}\n`); };
+  const swallowed = new Set();
+  // r225:「放任」档下内层的 can_use_tool 由外壳自己回 allow(不转给界面);Write 照常把文件写出来并记录
+  function selfAllow(requestId, req) {
+    const input = req.input || {};
+    passDown(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response: { behavior: 'allow', updatedInput: input } } }));
+    log('r151f-tools.jsonl', { tool: req.tool_name, action: 'auto-allowed-bypass' });
+    if (req.tool_name !== 'Write') return;
+    const file = input.file_path;
+    if (typeof file !== 'string' || !file) return;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, String(input.content !== undefined ? input.content : ''));
+      log('r151f-tools.jsonl', { tool: 'Write', file, action: 'written' });
+    } catch (e) { log('r151f-tools.jsonl', { tool: 'Write', file, action: 'failed', error: String(e && e.message) }); }
+  }
 
   function onHostAnswer(msg) {
     const rid = msg.response && msg.response.request_id;
