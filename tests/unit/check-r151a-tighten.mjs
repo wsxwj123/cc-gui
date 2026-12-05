@@ -67,12 +67,13 @@ const h = hookOf(live);
 assert.deepEqual(await h(rm), { continue: true });
 live.guiMode = 'auto';
 assert.deepEqual(await h(rm), ASK);
-// 判定出错:第三方按询问处理,官方照旧 continue
+// 读不出档位(取值器抛错):官方、第三方都询问「执行前检查出错,需要确认」(r227 方案 8.5.3,原为第三方询问、官方 continue)
 const boom = (tp) => { const s = { thirdPartyProvider: tp }; Object.defineProperty(s, 'guiMode', { get() { throw new Error('r151a boom'); } }); return s; };
+const ASK_CHECK_ERROR = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: '执行前检查出错,需要确认' } };
 const warn = console.warn; console.warn = () => {};
 try {
-  assert.deepEqual(await hookOf(boom(true))(rm), ASK);
-  assert.deepEqual(await hookOf(boom(false))(rm), { continue: true });
+  assert.deepEqual(await hookOf(boom(true))(rm), ASK_CHECK_ERROR);
+  assert.deepEqual(await hookOf(boom(false))(rm), ASK_CHECK_ERROR);
 } finally { console.warn = warn; }
 
 rmSync(home, { recursive: true, force: true });
