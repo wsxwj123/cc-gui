@@ -229,6 +229,21 @@ await check('第 20c 条追加:逐步确认档写文件卡的路径是目录 →
   assert.equal(out.behavior, 'allow');
   assert.equal(out.updatedPermissions, undefined);
 });
+// r225 第 30 条 d 项:写文件类路径以 ~ 开头时不生成「始终允许」规则(命令行按家目录展开,按工作目录解析出的规则与实际写入位置不符),
+// 卡上不给「始终允许」;~ 不在开头的照常写。
+await check('第 30 条 d 项:写文件类路径以 ~ 开头 → 不写规则、逐步确认档的卡不给「始终允许」;~ 不在开头照常写', async () => {
+  const { buildAlwaysAllowUpdates } = await import(join(root, 'server/utils/permission-rules.js'));
+  const opts = { cwd: wsReal, home: fakeHome };
+  for (const p of ['~/x.txt', '~', '~/', '~root/x.txt', '~/.bashrc']) {
+    for (const tool of ['Write', 'Edit', 'MultiEdit']) assert.deepEqual(buildAlwaysAllowUpdates(tool, { file_path: p, content: 'x' }, [], opts), [], `${tool} 不应写规则:${p}`);
+  }
+  assert.deepEqual(buildAlwaysAllowUpdates('NotebookEdit', { notebook_path: '~/n.ipynb' }, [], opts), [], 'NotebookEdit 不应写规则');
+  assert.deepEqual(buildAlwaysAllowUpdates('Write', { file_path: 'a~b.txt' }, [], opts)[0].rules, [{ toolName: 'Edit', ruleContent: `/${wsReal}/a~b.txt` }], '~ 不在开头照常写');
+  const { item, out } = await allowAlways(mkSlot('default'), 'Write', { file_path: '~/x.txt', content: 'A' }, { toolUseID: 'tu-ar-tilde', suggestions: [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }] });
+  assert.deepEqual([item.noAlways, item.alwaysRules], [true, undefined]);
+  assert.equal(out.behavior, 'allow');
+  assert.equal(out.updatedPermissions, undefined);
+});
 rmSync(wsDir, { recursive: true, force: true });
 
 console.warn = realWarn;

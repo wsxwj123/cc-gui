@@ -311,9 +311,9 @@ check(`第 29 条 heredoc 只认标准写法:${canonNo.length} 条标准写法�
     assert.equal(m.isConfirmCommand('Bash', B(c)), true, `弹卡时的强制确认相对 8c4aa3b7d 不放宽:${JSON.stringify(c)}`);
   }
   assert.equal(m.NATIVE_AUTO_DELETE.test(canonNo[0]), true, '换占位前,正文行首的 rm stale 会命中删除闭集');
-  for (const c of canonDelete) {
-    assert.notEqual(m.canonicalHeredocText(c), null, `是标准写法:${JSON.stringify(c)}`);
-    assert.deepEqual(hookAsk(c), ASK, `换成占位串后仍命中删除判定:${JSON.stringify(c)}`);
+  for (const c of canonDelete) { // 第 30 条 b 项起首词不是 git、gh 的不再算标准写法(原断言「是标准写法」);首词为 git 的同类用例见第 30 条一节
+    assert.equal(m.canonicalHeredocText(c), null, `首词不是 git、gh,不是标准写法:${JSON.stringify(c)}`);
+    assert.deepEqual(hookAsk(c), ASK, `仍命中删除判定:${JSON.stringify(c)}`);
   }
   for (const c of [...canonAsk, ...hd26Ask, ...strictKept]) {
     assert.equal(m.canonicalHeredocText(c), null, `不是标准写法:${JSON.stringify(c)}`);
@@ -330,6 +330,40 @@ check(`第 29 条 heredoc 只认标准写法:${canonNo.length} 条标准写法�
   const longTabs = 'git commit -m "$(cat' + '\t'.repeat(60000) + "x<<'EOF'\nEOF\n)\"";
   for (const [s, want] of [[big, false], [bigOther, true], [longHead, true], [longTabs, true]]) {
     const t0 = Date.now(); assert.equal(m.isHookConfirmCommand('Bash', B(s)), want); assert.ok(Date.now() - t0 < 500, `用时过长:${s.slice(0, 24)}…`);
+  }
+});
+
+// r225 9.10 第 30 条(第二次安全复审,反例取自复审报告):a 正文里以结束词开头但不等于结束词的行 → 非标准写法,询问;
+// b 标准写法只认首词 git、gh,bash -c、eval、sed 这类形状相同的写法询问;c PowerShell 白名单的第一个词只认 ASCII 字母、数字与 _ - . : \ /。
+const DOTLESS_I = String.fromCharCode(0x131);
+const c30aAsk = ["git commit -m \"$(cat <<'EOF'\nfix\nEOF)\"; rm -rf build; : \"\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nfix\nEOFX; rm build.log )\nEOF\n)\"",
+  "gh pr create --body \"$(cat <<'MSG_1'\nMSG_1)\"\nMSG_1\n)\"", "git commit -m \"$(cat <<'EOF'\nEOF \nEOF\n)\""];
+const c30bAsk = ["bash -c \"$(cat <<'EOF'\nrm -rf x\nEOF\n)\"", "eval \"$(cat <<'EOF'\nrm -rf x\nEOF\n)\"", "sed \"$(cat <<'EOF'\n1e rm -rf x\nEOF\n)\" f",
+  "sed -i \"$(cat <<'EOF'\n1e rm -rf x\nEOF\n)\" f", "echo \"$(cat <<'EOF'\nfix\nEOF\n)\"", "gitk \"$(cat <<'EOF'\nfix\nEOF\n)\"", "git\"$(cat <<'EOF'\nfix\nEOF\n)\""];
+const c30bNo = ["git commit -m \"$(cat <<'EOF'\nfix: x\n\nnot EOF here\nEOF\n)\"", "gh pr create --title \"t\" --body \"$(cat <<'EOF'\n## Summary\n- a\nEOF\n)\"",
+  "  git tag -a v1 -m \"$(cat <<'EOF'\nnotes\nEOF\n)\""];
+const c30bDestroy = "git clean -fdx \"$(cat <<'EOF'\nx\nEOF\n)\"";
+const c30cYes = [`Remove-${DOTLESS_I}tem a.txt`, `r${DOTLESS_I} a.txt`, `'Remove-${DOTLESS_I}tem' a.txt`, `Microsoft.PowerShell.Management\\Remove-${DOTLESS_I}tem a.txt`, '子命令 a.txt', 'Get-Item~ a'];
+const c30cNo = ['Get-ChildItem C:\\x\\子目录', './build.ps1 -Verbose', 'C:\\tools\\x.exe /q', 'Move-Item a.txt 子目录\\b.txt'];
+check(`第 30 条:a ${c30aAsk.length} 条正文有以结束词开头的行询问;b ${c30bAsk.length} 条首词不是 git、gh 询问、${c30bNo.length} 条标准写法不表态;c ${c30cYes.length} 条第一个词不是 ASCII 询问、${c30cNo.length} 条不拦`, () => {
+  for (const c of [...c30aAsk, ...c30bAsk]) {
+    assert.equal(m.canonicalHeredocText(c), null, `不是标准写法:${JSON.stringify(c)}`);
+    assert.deepEqual(hookAsk(c), ASK, `接受编辑档应 ask:${JSON.stringify(c)}`);
+  }
+  for (const c of c30bNo) {
+    assert.notEqual(m.canonicalHeredocText(c), null, `是标准写法:${JSON.stringify(c)}`);
+    assert.equal(hookAsk(c), null, `接受编辑档不表态:${JSON.stringify(c)}`);
+  }
+  assert.notEqual(m.canonicalHeredocText(c30bDestroy), null, '首词 git 的同形写法是标准写法');
+  assert.deepEqual(hookAsk(c30bDestroy), ASK, '换成占位串后仍命中文件破坏判定(git clean -f)');
+  for (const c of c30cYes) {
+    assert.equal(m.psCommandUnclear(c), true, `应询问:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('PowerShell', B(c)), true, `执行前检查应拦:${JSON.stringify(c)}`);
+    assert.equal(m.isConfirmCommand('PowerShell', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
+  }
+  for (const c of c30cNo) {
+    assert.equal(m.psCommandUnclear(c), false, `不应拦:${JSON.stringify(c)}`);
+    assert.equal(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'PowerShell', toolInput: B(c) }), null, `接受编辑档不表态:${JSON.stringify(c)}`);
   }
 });
 

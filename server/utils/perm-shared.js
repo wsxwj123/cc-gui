@@ -46,11 +46,13 @@ const PS_WORD_CHAR = /[A-Za-z0-9_-]/;
 // 第 20b 条再追加:PowerShell 改白名单(按位置列举的写法总会漏)。「接受编辑」档只有同时满足四条才不表态,否则按认不准询问
 // (Windows 上未实测,发版前兼容审查实测):① 整条命令不含控制字符、; | & ( ) { } [ ] < > @ $ # % 反引号、Unicode 引号与
 // Unicode 破折号(制表符属控制字符,也询问);② 按空格切词(引号整词不切开),每个词要么全是普通字符(任何文字的字母和数字,及 _ - . : \ / , = * ? ~ +),
-// 要么首尾是同一种 ASCII 引号、中间只有普通字符和空格(收尾引号后面只能是空白或结尾);③ 第一个词不是 .;
+// 要么首尾是同一种 ASCII 引号、中间只有普通字符和空格(收尾引号后面只能是空白或结尾);③ 第一个词不是 .,且只由 ASCII 字母、数字与
+// _ - . : \ / 组成(第 30 条 c 项,引号整词看去掉引号后的文本:防 U+0131 无点 i 这类非 ASCII 字母被大小写折叠成 ASCII,删除动词又认不出);
 // ④ 去掉引号后的文本不命中删除动词(PS_DELETE,带模块名也算)。代价:管道、重定向、变量、多条语句、-Path:'x' 这类写法比原生多问。
 const PS_FORBIDDEN = new RegExp(`[\\p{Cc};|&(){}\\[\\]<>@$#%\`${PS_SINGLE_QUOTES.slice(1)}${PS_DOUBLE_QUOTES.slice(1)}]|(?!-)\\p{Pd}`, 'u');
 const PS_PLAIN_WORD = /^[\p{L}\p{N}_\-.:\\\/,=*?~+]+$/u;
 const PS_QUOTED_BODY = /^[\p{L}\p{N}_\-.:\\\/,=*?~+ ]*$/u;
+const PS_FIRST_WORD = /^[A-Za-z0-9_.:\\\/-]+$/; // 第 30 条 c 项:第一个词只认 ASCII 字母、数字与 _ - . : \ /
 function psCommandWhitelisted(cmd) {
   if (PS_FORBIDDEN.test(cmd)) return false;
   const words = [];
@@ -71,6 +73,7 @@ function psCommandWhitelisted(cmd) {
     words.push(w); i = j;
   }
   if (words[0] === '.') return false;
+  if (words.length && !PS_FIRST_WORD.test(words[0])) return false;
   return !PS_DELETE.test(words.join(' '));
 }
 /**
@@ -298,11 +301,17 @@ function closeQuoted(cmd, start, end) {
 //   收尾是 D 那一行之后紧接的 )"<后缀>,而且是最后一行。
 // 前缀不能为空;前缀与后缀只能由空格、普通字符(字母、数字、_ - . / : = @ + ,)和简单引号串组成:单引号串里不含 ',双引号串里不含
 // " $ 反引号 反斜杠 !;前缀与后缀不含控制字符(制表符、换行同样不行),整条命令不含回车。
+// 第 30 条(第二次安全复审)再收紧两处:
+//   a 正文里任何以 D 开头但不等于 D 的行(如 EOF)"; rm -rf build; : "、EOFX; rm build.log ))都判为非标准写法 —— bash 4.x–5.x 在命令替换里
+//     遇到 D) 这类行会同时结束 heredoc 与命令替换,其后的命令在顶层执行(Windows 上命令行用的 Git Bash 即这类版本,发版前兼容审查实跑);
+//   b 前缀的第一个词只能是 git 或 gh(前面可有空格,后面必须是空格),其余命令即使形状相同也不算标准写法 —— bash -c、eval、sed 这类
+//     命令会把正文当代码执行,换成占位串后判定就看不见正文了。
 // 是标准写法时返回把 "$(cat <<'D' 起到 )" 止这一段换成占位双引号串之后的文本,不是返回 null。
 // 已知局限(第 29 条 d 项):/bin/bash 3.2 解析 $(…) 时不认 heredoc,正文里落单的 ) 会提前结束命令替换(实测),命令行原生与主分支本来就有。
 const CANON_HEREDOC_FIRST_LINE = /^(.*)"\$\(cat[ \t]*<<[ \t]*'([A-Za-z_][A-Za-z0-9_]*)'[ \t]*$/;
 const CANON_HEREDOC_PLAIN = /^(?: |[A-Za-z0-9_\-.\/:=@+,]|'[^'\p{Cc}]*'|"[^"$`\\!\p{Cc}]*")*$/u;
 const CANON_HEREDOC_PLACEHOLDER = '"HEREDOC_BODY"';
+const CANON_HEREDOC_FIRST_WORD = /^ *(?:git|gh) /; // 第 30 条 b 项
 export function canonicalHeredocText(cmd) {
   if (cmd.includes('\r')) return null;
   const firstEnd = cmd.indexOf('\n');
@@ -317,11 +326,13 @@ export function canonicalHeredocText(cmd) {
     const line = cmd.slice(i, j);
     i = j + 1;
     if (line === delim) break;
+    if (line.startsWith(delim)) return null; // 第 30 条 a 项:以 D 开头但不等于 D 的行
   }
   const closing = cmd.slice(i);
   if (!closing.startsWith(')"')) return null;
   const suffix = closing.slice(2);
-  if (!prefix || !CANON_HEREDOC_PLAIN.test(prefix) || !CANON_HEREDOC_PLAIN.test(suffix)) return null;
+  // 前缀不能为空且第一个词是 git 或 gh(第 30 条 b 项;空前缀过不了这条)
+  if (!CANON_HEREDOC_FIRST_WORD.test(prefix) || !CANON_HEREDOC_PLAIN.test(prefix) || !CANON_HEREDOC_PLAIN.test(suffix)) return null;
   return prefix + CANON_HEREDOC_PLACEHOLDER + suffix;
 }
 // heredoc 运算符:连续的 < 恰好两个(<<、<<-),或四个及以上(写法认不出,一并询问);恰好三个是 here-string,不算。

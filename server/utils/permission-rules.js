@@ -17,7 +17,7 @@ import { homedir } from 'node:os';
  *   WebFetch          → 域名规则 WebFetch(domain:<host>)
  *   写文件类(Write / Edit / MultiEdit / NotebookEdit)→ 这个文件的路径规则 Edit(//<规范化后的绝对路径>)
  *     (命令行按 Edit 规则判所有写文件工具;// 开头 = 文件系统绝对路径;2.1.334 实测见 9.10 第 20c 条);
- *     路径是已存在的目录、根目录、家目录或家目录的上级时不写(目录规则放行整棵子树)
+ *     路径是已存在的目录、根目录、家目录或家目录的上级时不写(目录规则放行整棵子树);给出的路径以 ~ 开头时不写(第 30 条 d 项)
  *   读文件类(Read / Glob / Grep / LS / NotebookRead)→ 不写
  *   其余(MCP、WebSearch 等非文件、非命令类工具)→ 工具名
  * 算不出规则返回 [](调用方据此不给「始终允许」)。destination=userSettings:写 ~/.claude/settings.json,跨会话、跨 GUI/终端生效。
@@ -62,7 +62,10 @@ function fallbackAlwaysRule(toolName, input, { cwd, home, pathApi, fsApi, platfo
     if (platform === 'win32' || pathApi.sep === '\\') return null;
     const raw = input && typeof input === 'object' ? (input.file_path ?? input.notebook_path) : null;
     if (typeof raw !== 'string' || !raw) return null;
-    const base = typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : null;
+    // 第 30 条 d 项:~ 开头的路径命令行按家目录展开,这里按工作目录解析会得出与实际写入位置不符的规则(如 Edit(//<工作区>/~/x.txt)),
+    // 不写规则(卡片不给「始终允许」)。
+    if (raw.startsWith('~')) return null;
+    const base =typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : null;
     if (!pathApi.isAbsolute(raw) && !base) return null;
     const given = base ? pathApi.resolve(base, raw) : pathApi.resolve(raw);
     const abs = realpathNearest(given, pathApi, fsApi.realpathSync);
