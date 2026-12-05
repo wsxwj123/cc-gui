@@ -21,17 +21,16 @@ import { buildAlwaysAllowUpdates, buildDirAuthUpdates } from '../server/utils/pe
     buildAlwaysAllowUpdates('Bash', { command: 'touch a.txt' }, sug),
     [
       { type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'touch a.txt' }], behavior: 'allow', destination: 'userSettings' },
-      { type: 'addDirectories', directories: ['/tmp/scratch'], destination: 'session' },
     ],
-    'addRules rewritten to userSettings; addDirectories kept (session); setMode dropped',
+    'addRules rewritten to userSettings; addDirectories dropped (r225 20c: 目录只走「授权此目录」); setMode dropped',
   );
 }
-// r225 T6:建议只有 setMode(逐步确认档写文件卡的实测形态)→ 丢掉 setMode、回落构造规则;addDirectories 一律 session,
-// 根目录与家目录本身不授权;behavior 不是 allow 的 addRules、replaceRules 等丢弃。
+// r225 T6:建议只有 setMode(逐步确认档写文件卡的实测形态)→ 丢掉 setMode、回落构造规则;behavior 不是 allow 的 addRules、replaceRules 等丢弃。
+// r225 9.10 第 20c 条:写文件类回落为这个文件的路径规则 Edit(//<规范化后的绝对路径>);addDirectories 不再回传。
 assert.deepEqual(
   buildAlwaysAllowUpdates('Write', { file_path: '/w/a.txt' }, [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }]),
-  [{ type: 'addRules', rules: [{ toolName: 'Write' }], behavior: 'allow', destination: 'userSettings' }],
-  'setMode-only suggestion falls back to a constructed rule',
+  [{ type: 'addRules', rules: [{ toolName: 'Edit', ruleContent: '//w/a.txt' }], behavior: 'allow', destination: 'userSettings' }],
+  'setMode-only suggestion falls back to a per-file path rule',
 );
 assert.deepEqual(
   buildAlwaysAllowUpdates('Write', { file_path: '/out/a.txt' }, [
@@ -39,15 +38,14 @@ assert.deepEqual(
     { type: 'addDirectories', directories: ['/out', '/', '/home/u'], destination: 'userSettings' },
     { type: 'addRules', rules: [{ toolName: 'Write' }], behavior: 'deny', destination: 'localSettings' },
     { type: 'replaceRules', rules: [{ toolName: 'Bash' }], behavior: 'allow', destination: 'userSettings' },
-  ], { home: '/home/u' }),
+  ]),
   [
-    { type: 'addRules', rules: [{ toolName: 'Write' }], behavior: 'allow', destination: 'userSettings' },
-    { type: 'addDirectories', directories: ['/out'], destination: 'session' },
+    { type: 'addRules', rules: [{ toolName: 'Edit', ruleContent: '//out/a.txt' }], behavior: 'allow', destination: 'userSettings' },
   ],
-  'whitelist: only allow-addRules and addDirectories(session, no root/home)',
+  'whitelist: only allow-addRules; directories / deny / replaceRules dropped',
 );
 assert.deepEqual(
-  buildAlwaysAllowUpdates('Bash', { command: 'ls' }, [{ type: 'addDirectories', directories: ['/'], destination: 'session' }], { home: '/home/u' }),
+  buildAlwaysAllowUpdates('Bash', { command: 'ls' }, [{ type: 'addDirectories', directories: ['/'], destination: 'session' }]),
   [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'ls' }], behavior: 'allow', destination: 'userSettings' }],
   'root-only addDirectories dropped entirely',
 );
@@ -57,29 +55,28 @@ assert.deepEqual(
   [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'git log --oneline' }], behavior: 'allow', destination: 'userSettings' }],
   'bash fallback = exact trimmed command rule',
 );
-// 无建议 + Bash 空命令 → 裸工具名(不生成空 specifier)
-assert.deepEqual(
-  buildAlwaysAllowUpdates('Bash', {}, [])[0].rules,
-  [{ toolName: 'Bash' }],
-  'empty command falls back to bare tool rule',
-);
+// 无建议 + Bash 空命令 → 不写规则(r225 20c:不再写不带内容的命令类工具规则);PowerShell 同样精确命令;命令含 * 不写
+assert.deepEqual(buildAlwaysAllowUpdates('Bash', {}, []), [], 'empty command → no rule');
+assert.deepEqual(buildAlwaysAllowUpdates('PowerShell', { command: ' Get-Date ' }, [])[0].rules, [{ toolName: 'PowerShell', ruleContent: 'Get-Date' }], 'powershell exact');
+assert.deepEqual(buildAlwaysAllowUpdates('Bash', { command: 'rm x:*' }, []), [], 'command with * → no rule (would be a wildcard)');
 // 无建议 + WebFetch → domain 规则
 assert.deepEqual(
   buildAlwaysAllowUpdates('WebFetch', { url: 'https://api.example.com/v1/x?y=1' }, null)[0].rules,
   [{ toolName: 'WebFetch', ruleContent: 'domain:api.example.com' }],
   'webfetch fallback = domain rule',
 );
-// WebFetch 坏 URL → 裸工具名,不抛
-assert.deepEqual(
-  buildAlwaysAllowUpdates('WebFetch', { url: 'not a url' }, null)[0].rules,
-  [{ toolName: 'WebFetch' }],
-  'bad url degrades to bare tool rule',
-);
-// 其余工具 → 裸工具名(与旧"永远允许 <tool>"白名单语义一致)
-{
-  const u = buildAlwaysAllowUpdates('Edit', { file_path: '/x/y.js' }, undefined);
-  assert.deepEqual(u, [{ type: 'addRules', rules: [{ toolName: 'Edit' }], behavior: 'allow', destination: 'userSettings' }], 'generic tool = bare rule');
-}
+// WebFetch 坏 URL → 不写规则,不抛
+assert.deepEqual(buildAlwaysAllowUpdates('WebFetch', { url: 'not a url' }, null), [], 'bad url → no rule');
+// 写文件类 → 路径规则;读文件类不写;路径里有通配字符不写;MCP 等其余工具 → 工具名
+assert.deepEqual(buildAlwaysAllowUpdates('Edit', { file_path: '/x/y.js' }, undefined)[0].rules, [{ toolName: 'Edit', ruleContent: '//x/y.js' }], 'edit = path rule');
+assert.deepEqual(buildAlwaysAllowUpdates('NotebookEdit', { notebook_path: 'nb/a.ipynb' }, [], { cwd: '/p' })[0].rules, [{ toolName: 'Edit', ruleContent: '//p/nb/a.ipynb' }], 'relative path resolved against cwd');
+assert.deepEqual(buildAlwaysAllowUpdates('Write', { file_path: 'a.txt' }, []), [], 'relative path without cwd → no rule');
+for (const p of ['/x/a*.txt', '/x/a[1].txt', '/x/a?.txt', '/x/{a}.txt', '/x/a.txt ']) assert.deepEqual(buildAlwaysAllowUpdates('Write', { file_path: p }, []), [], 'unsafe path → no rule: ' + p);
+assert.deepEqual(buildAlwaysAllowUpdates('Write', { file_path: 'C:\\x\\a.txt' }, [], { platform: 'win32' }), [], 'windows → no path rule (untested syntax)');
+for (const t of ['Read', 'Glob', 'Grep', 'LS']) assert.deepEqual(buildAlwaysAllowUpdates(t, { file_path: '/x/y' }, []), [], 'read tool → no rule: ' + t);
+assert.deepEqual(buildAlwaysAllowUpdates('mcp__s__t', {}, [])[0].rules, [{ toolName: 'mcp__s__t' }], 'mcp = tool name');
+assert.deepEqual(buildAlwaysAllowUpdates('Write', { file_path: '/x/a.txt' }, [{ type: 'addRules', rules: [{ toolName: 'Write' }], behavior: 'allow' }])[0].rules,
+  [{ toolName: 'Edit', ruleContent: '//x/a.txt' }], 'suggested bare file-tool rule dropped → path fallback');
 
 // ── buildDirAuthUpdates ──────────────────────────────────────────
 // 文件路径(isDir=false)→ 取父目录;默认 session 级

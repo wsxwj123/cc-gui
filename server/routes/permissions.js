@@ -148,7 +148,7 @@ export function requestUserDialog({ dialogKind, payload, toolUseID, sessionId, c
  * resolve 值: { decision:'allow'|'deny', reason?, updatedInput?, always?, authorizeDir? }
  * blockedPath:SDK canUseTool 第三参透传的沙箱越界路径 → 前端渲染"越界访问"卡。
  */
-export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, decisionReason, toolUseID, mustPrompt, forcedConfirm, noAlways, decisionReasonType, authDirs, authDirRefused }) {
+export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, decisionReason, toolUseID, mustPrompt, forcedConfirm, noAlways, decisionReasonType, authDirs, authDirRefused, alwaysRules }) {
   return new Promise((resolve) => {
     const id = randomUUID();
     const request = {
@@ -173,6 +173,8 @@ export function requestPermission({ toolName, toolInput, sessionId, cwd, blocked
       // r225 安全修复三:工作区外路径卡上「授权此目录」实际要授权的目录(服务端算好,前端只显示);authDirRefused=根目录或家目录,不允许整体授权。
       ...(Array.isArray(authDirs) && authDirs.length ? { authDirs: [...authDirs] } : {}),
       ...(authDirRefused === true ? { authDirRefused: true } : {}),
+      // r225 第 20c 条:「始终允许」将写入的规则(服务端算好的显示写法;「记住」下拉选中「始终允许」时卡片显示)。
+      ...(Array.isArray(alwaysRules) && alwaysRules.length && noAlways !== true && forcedConfirm !== true ? { alwaysRules: alwaysRules.filter((r) => typeof r === 'string' && r) } : {}),
     };
     const nonce = mintNonce();
     pending.set(id, { request, nonce, resolve });

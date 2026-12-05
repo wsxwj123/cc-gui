@@ -156,6 +156,55 @@ await check('安全修复三:要授权的目录是根目录(或家目录)→ 挂
   assert.equal((await p2).behavior, 'deny');
 });
 
+// r225 9.10 第 20c 条:「始终允许」写的规则弹卡前算好放进挂起记录(alwaysRules),允许时原样回传;不再顺带回传目录授权与切档;
+// 写文件类回落为这个文件的路径规则 Edit(//<真实路径>);算不出规则的卡不给「始终允许」。
+const { realpathSync } = await import('node:fs');
+const wsDir = mkdtempSync(join(tmpdir(), 'cgui-r225-fc-ws-'));
+const wsReal = realpathSync.native(wsDir);
+const allowAlways = async (slot, toolName, input, opts) => {
+  const p = chat.makeCanUseTool(slot)(toolName, input, opts);
+  const item = await waitItem((i) => i.sessionId === slot.sessionId);
+  assert.ok(item, '应有挂起项');
+  assert.equal((await respond(item, { decision: 'allow', always: true, userConfirmed: true })).status, 200);
+  return { item, out: await p };
+};
+await check('第 20c 条:逐步确认档写文件卡(建议只有 setMode 与目录)→ 卡上显示并回传这个文件的路径规则 Edit(//真实路径),不带目录授权与切档', async () => {
+  const sug = [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }, { type: 'addDirectories', directories: [wsDir], destination: 'session' }];
+  const { item, out } = await allowAlways(mkSlot('default'), 'Write', { file_path: join(wsDir, 'a.txt'), content: 'A' }, { toolUseID: 'tu-ar1', suggestions: sug });
+  const rule = { toolName: 'Edit', ruleContent: `/${wsReal}/a.txt` };
+  assert.deepEqual(item.alwaysRules, [`Edit(/${wsReal}/a.txt)`]);
+  assert.equal(item.noAlways, undefined);
+  assert.equal(out.behavior, 'allow');
+  assert.deepEqual(out.updatedPermissions, [{ type: 'addRules', rules: [rule], behavior: 'allow', destination: 'userSettings' }]);
+});
+await check('第 20c 条:命令行建议了 addRules → 卡上显示建议的规则,回传时改写 userSettings、丢掉目录与切档', async () => {
+  const sug = [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'npm run test:*' }], behavior: 'allow', destination: 'localSettings' },
+    { type: 'addDirectories', directories: [wsDir], destination: 'session' }, { type: 'setMode', mode: 'acceptEdits', destination: 'session' }];
+  const { item, out } = await allowAlways(mkSlot('acceptEdits'), 'Bash', { command: 'npm run test:unit' }, { toolUseID: 'tu-ar2', suggestions: sug });
+  assert.deepEqual(item.alwaysRules, ['Bash(npm run test:*)']);
+  assert.deepEqual(out.updatedPermissions, [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'npm run test:*' }], behavior: 'allow', destination: 'userSettings' }]);
+});
+await check('第 20c 条:算不出规则(读文件类、命令含 *)→ 卡上不给「始终允许」(noAlways),带 always 的应答也不写规则;MCP 工具仍按工具名', async () => {
+  for (const [tool, input] of [['Read', { file_path: join(wsDir, 'r.txt') }], ['Grep', { pattern: 'x' }], ['Bash', { command: 'ls *.md' }]]) {
+    const { item, out } = await allowAlways(mkSlot('acceptEdits'), tool, input, { toolUseID: `tu-ar-${tool}` });
+    assert.equal(item.noAlways, true, `${tool} 应 noAlways`);
+    assert.equal(item.alwaysRules, undefined, `${tool} 不应有 alwaysRules`);
+    assert.equal(out.updatedPermissions, undefined, `${tool} 不应写规则`);
+  }
+  const { item, out } = await allowAlways(mkSlot('acceptEdits'), 'mcp__srv__ping', {}, { toolUseID: 'tu-ar-mcp' });
+  assert.deepEqual(item.alwaysRules, ['mcp__srv__ping']);
+  assert.deepEqual(out.updatedPermissions, [{ type: 'addRules', rules: [{ toolName: 'mcp__srv__ping' }], behavior: 'allow', destination: 'userSettings' }]);
+});
+await check('第 20c 条:强制确认卡不带 alwaysRules', async () => {
+  const slot = mkSlot('acceptEdits');
+  const p = chat.makeCanUseTool(slot)('Bash', { command: 'timeout 5 rm a.txt' }, { toolUseID: 'tu-ar-forced' });
+  const item = await waitItem((i) => i.sessionId === slot.sessionId);
+  assert.deepEqual([item?.forcedConfirm, item?.noAlways, item?.alwaysRules], [true, true, undefined]);
+  assert.equal((await respond(item, { decision: 'deny', userConfirmed: true })).status, 200);
+  assert.equal((await p).behavior, 'deny');
+});
+rmSync(wsDir, { recursive: true, force: true });
+
 console.warn = realWarn;
 server.close();
 process.env.HOME = realHome;

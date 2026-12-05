@@ -831,6 +831,8 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
   // "本会话内允许"是前端白名单 + WS 自动放行,对后台代理照常有效,保留。
   // r225:服务端标 noAlways(执行前检查询问且没有建议)或 forcedConfirm(「接受编辑」档的删除确认)的卡同样不给「始终允许」。
   const noAlways = dangerous || planNoAlways || !!req.bgAgent || req.noAlways === true || req.forcedConfirm === true;
+  // r225 第 20c 条:「始终允许」将写入的规则(服务端算好放进挂起记录),「记住」选中「始终允许」时显示在按钮上方。
+  const alwaysRules = Array.isArray(req.alwaysRules) ? req.alwaysRules.filter((r) => typeof r === 'string' && r) : [];
   const doAllow = () => {
     if (remember === 'session') onWhitelistAndAllow(req);
     else if (remember === 'always' && !noAlways) onAlwaysAllow(req);
@@ -905,6 +907,13 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
           >
             同时允许其他 {sameCount} 个会话的相同请求（{req.toolName}）
           </button>
+        </div>
+      )}
+      {remember === 'always' && !noAlways && alwaysRules.length > 0 && (
+        <div data-testid="always-rule-preview" className="px-4 py-1.5 text-[11px] text-ink-muted border-t border-canvas-deep break-all">
+          将写入权限规则:{alwaysRules.map((rule, i) => (
+            <span key={i}>{i > 0 && '、'}<span className="font-mono text-ink">{rule}</span></span>
+          ))}
         </div>
       )}
       <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">

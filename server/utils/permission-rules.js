@@ -3,40 +3,74 @@
 // permissions.allow —— GUI 不直接改文件,与终端 CLI 天然互通(同一存储、同一写入方)。
 import path, { dirname, extname } from 'node:path';
 import { realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
 
 /**
- * "始终允许" → 权限规则更新(r225 T6 改白名单)。命令行建议里只采用两类:
- *   addRules(behavior=allow):destination 统一改写 userSettings —— CLI 建议默认带 localSettings(项目 .claude/settings.local.json),
- *     与卡片"写入 ~/.claude/settings.json"的承诺不符,且设置→权限页只读全局,落项目级用户就看不到自己批过的规则;
- *   addDirectories:destination 固定 session(会话级目录授权;改成 userSettings 会把目录永久写进全局=越权),
- *     根目录、家目录及其上级不授权(同「授权此目录」,见 resolveDirAuthTarget)。
- * 其余类型一律丢弃:setMode 会顺带切换档位(方案 D1),replaceRules / removeRules 等不该由「始终允许」触发。
- * 采用后没有 addRules(没给建议,或建议只有 setMode / 目录)时按工具回落构造规则,保证「写入权限规则」名实相符:
- *   Bash     → 精确命令规则 Bash(<command>)(不自行做前缀泛化,泛化交给 SDK 建议)
- *   WebFetch → 域名规则 WebFetch(domain:<host>)
- *   其余     → 裸工具名(与旧"永远允许 <tool>"白名单语义一致)
- * destination=userSettings:写 ~/.claude/settings.json,跨会话、跨 GUI/终端生效。
+ * "始终允许" → 权限规则更新(r225 T6 改白名单;9.10 第 20c 条收窄)。命令行建议里只采用 addRules(behavior=allow):
+ *   destination 统一改写 userSettings —— CLI 建议默认带 localSettings(项目 .claude/settings.local.json),
+ *   与卡片"写入 ~/.claude/settings.json"的承诺不符,且设置→权限页只读全局,落项目级用户就看不到自己批过的规则。
+ *   其中文件类、命令类工具不带内容的规则(整个工具放行)丢掉。
+ * 其余类型一律丢弃:setMode 会顺带切换档位(方案 D1);addDirectories 不再顺带回传(目录授权只走「授权此目录」,卡上看得见);
+ * replaceRules / removeRules 等不该由「始终允许」触发。
+ * 采用后没有 addRules 时按工具回落构造规则,只针对这一次调用的内容:
+ *   Bash / PowerShell → 精确命令规则 <工具>(<command>);命令含 *(规则里是通配)不写
+ *   WebFetch          → 域名规则 WebFetch(domain:<host>)
+ *   写文件类(Write / Edit / MultiEdit / NotebookEdit)→ 这个文件的路径规则 Edit(//<规范化后的绝对路径>)
+ *     (命令行按 Edit 规则判所有写文件工具;// 开头 = 文件系统绝对路径;2.1.334 实测见 9.10 第 20c 条)
+ *   读文件类(Read / Glob / Grep / LS / NotebookRead)→ 不写
+ *   其余(MCP、WebSearch 等非文件、非命令类工具)→ 工具名
+ * 算不出规则返回 [](调用方据此不给「始终允许」)。destination=userSettings:写 ~/.claude/settings.json,跨会话、跨 GUI/终端生效。
  */
-export function buildAlwaysAllowUpdates(toolName, input, suggestions, { home = homedir() } = {}) {
+export function buildAlwaysAllowUpdates(toolName, input, suggestions, { cwd = null, pathApi = path, fsApi = DEFAULT_FS, platform = process.platform } = {}) {
   const out = [];
   for (const s of Array.isArray(suggestions) ? suggestions : []) {
-    if (s?.type === 'addRules' && s.behavior === 'allow' && Array.isArray(s.rules) && s.rules.length) {
-      out.push({ ...s, destination: 'userSettings' });
-    } else if (s?.type === 'addDirectories' && Array.isArray(s.directories)) {
-      const dirs = s.directories.filter((d) => typeof d === 'string' && path.isAbsolute(d) && !dirAuthRefused(d, home));
-      if (dirs.length) out.push({ ...s, directories: dirs, destination: 'session' });
-    }
+    if (s?.type !== 'addRules' || s.behavior !== 'allow' || !Array.isArray(s.rules)) continue;
+    const rules = s.rules.filter((r) => r && typeof r.toolName === 'string' && r.toolName
+      && ((typeof r.ruleContent === 'string' && r.ruleContent) || !CONTENT_REQUIRED_TOOLS.has(r.toolName)));
+    if (rules.length) out.push({ ...s, rules, destination: 'userSettings' });
   }
-  if (out.some((u) => u.type === 'addRules')) return out;
-  const rule = { toolName };
-  if (toolName === 'Bash') {
-    const cmd = String(input?.command || '').trim();
-    if (cmd) rule.ruleContent = cmd;
-  } else if (toolName === 'WebFetch') {
-    try { rule.ruleContent = 'domain:' + new URL(String(input?.url)).hostname; } catch {}
+  if (out.length) return out;
+  const rule = fallbackAlwaysRule(toolName, input, { cwd, pathApi, fsApi, platform });
+  return rule ? [{ type: 'addRules', rules: [rule], behavior: 'allow', destination: 'userSettings' }] : [];
+}
+
+const WRITE_RULE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const READ_FILE_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'NotebookRead']);
+const COMMAND_RULE_TOOLS = new Set(['Bash', 'PowerShell']);
+const CONTENT_REQUIRED_TOOLS = new Set([...WRITE_RULE_TOOLS, ...READ_FILE_TOOLS, ...COMMAND_RULE_TOOLS]);
+// 路径规则按 gitignore 写法匹配:* ? [ ] \ { } 会被当通配或转义,结尾空白会被去掉 —— 含这些的路径不写规则(不给「始终允许」)。
+const UNSAFE_RULE_PATH_CHARS = /[*?[\]\\{}]|\s$/;
+function hasControlChar(s) {
+  for (let i = 0; i < s.length; i += 1) { const c = s.charCodeAt(i); if (c < 32 || c === 127) return true; }
+  return false;
+}
+function fallbackAlwaysRule(toolName, input, { cwd, pathApi, fsApi, platform }) {
+  if (typeof toolName !== 'string' || !toolName) return null;
+  if (COMMAND_RULE_TOOLS.has(toolName)) {
+    const cmd = typeof input?.command === 'string' ? input.command.trim() : '';
+    return cmd && !cmd.includes('*') ? { toolName, ruleContent: cmd } : null;
   }
-  return [{ type: 'addRules', rules: [rule], behavior: 'allow', destination: 'userSettings' }, ...out];
+  if (toolName === 'WebFetch') {
+    try { const host = new URL(String(input?.url)).hostname; return host ? { toolName, ruleContent: 'domain:' + host } : null; } catch { return null; }
+  }
+  if (WRITE_RULE_TOOLS.has(toolName)) {
+    // Windows 上路径规则的写法没有实测过:不写(发版前 Windows 兼容审查实测后再开)。
+    if (platform === 'win32' || pathApi.sep === '\\') return null;
+    const raw = input && typeof input === 'object' ? (input.file_path ?? input.notebook_path) : null;
+    if (typeof raw !== 'string' || !raw) return null;
+    const base = typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : null;
+    if (!pathApi.isAbsolute(raw) && !base) return null;
+    const abs = realpathNearest(base ? pathApi.resolve(base, raw) : pathApi.resolve(raw), pathApi, fsApi.realpathSync);
+    if (!pathApi.isAbsolute(abs) || abs === pathApi.parse(abs).root || UNSAFE_RULE_PATH_CHARS.test(abs) || hasControlChar(abs)) return null;
+    return { toolName: 'Edit', ruleContent: `/${abs}` };
+  }
+  if (READ_FILE_TOOLS.has(toolName)) return null;
+  return { toolName };
+}
+
+/** 规则的显示写法(卡片「将写入权限规则」用):<工具>(<内容>),没有内容时只有工具名。 */
+export function formatPermissionRule(rule) {
+  if (!rule || typeof rule.toolName !== 'string') return '';
+  return typeof rule.ruleContent === 'string' && rule.ruleContent ? `${rule.toolName}(${rule.ruleContent})` : rule.toolName;
 }
 
 /**

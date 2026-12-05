@@ -11,7 +11,7 @@ import { query, AbortError } from '@anthropic-ai/claude-agent-sdk';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence } from '../services/session-reader.js';
 import { dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
-import { buildAlwaysAllowUpdates, resolveDirAuthTarget } from '../utils/permission-rules.js';
+import { buildAlwaysAllowUpdates, formatPermissionRule, resolveDirAuthTarget } from '../utils/permission-rules.js';
 import { stripInheritedProviderEnv } from '../utils/provider-env.js';
 import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce } from '../utils/claude-resolver.js';
 import { winCmdSpawnSpec, spawnViaCmdExe } from '../utils/win-cmd.js';
@@ -1853,6 +1853,11 @@ export function makeCanUseTool(slot) {
       || (decisionReasonType === 'workingDir' && readGuiMode(slot).mode === 'acceptEdits' ? inputFilePath(input) : null);
     // r225 安全修复三:「授权此目录」实际授权的目录(命令行建议优先,否则规范化推出);根目录、家目录及其上级不允许整体授权。放进挂起记录给卡片显示。
     const dirAuth = boundary ? resolveDirAuthTarget({ blockedPath: boundary, toolName, cwd: slot.cwd, suggestions: opts.suggestions, home: homedir() }) : null;
+    // r225 第 20c 条:「始终允许」要写的规则弹卡前算好(命令行建议优先,否则按工具回落;写文件类为这个文件的路径规则),
+    // 放进挂起记录给卡片显示,允许时原样回传;算不出规则的卡不给「始终允许」。
+    const alwaysUpdates = buildAlwaysAllowUpdates(toolName, input, opts.suggestions, { cwd: slot.cwd });
+    const alwaysRules = alwaysUpdates.flatMap((u) => u.rules.map(formatPermissionRule)).filter(Boolean);
+    const withAlways = (noAlways) => (noAlways || !alwaysRules.length ? { noAlways: true } : { alwaysRules });
     const ask = (extra = {}) => requestPermission({
       toolName, toolInput: input, sessionId: slot.sessionId, cwd: slot.cwd,
       blockedPath: boundary, decisionReason: opts.decisionReason || null, toolUseID: opts.toolUseID || null,
@@ -1868,8 +1873,8 @@ export function makeCanUseTool(slot) {
     const allowResult = (r, { allowAlways = true } = {}) => {
       const out = { behavior: 'allow', updatedInput: (r.updatedInput && typeof r.updatedInput === 'object') ? r.updatedInput : input };
       const updates = [];
-      if (allowAlways && r.always) {
-        updates.push(...buildAlwaysAllowUpdates(toolName, input, opts.suggestions));
+      if (allowAlways && r.always && alwaysUpdates.length) {
+        updates.push(...alwaysUpdates);
         out.decisionClassification = 'user_permanent';
       }
       if (boundary && r.authorizeDir) {
@@ -1924,7 +1929,7 @@ export function makeCanUseTool(slot) {
       const forcedConfirm = mode === 'acceptEdits' && isConfirmCommand(toolName, input);
       const hasSuggestions = Array.isArray(opts.suggestions) && opts.suggestions.length > 0;
       const nativeNoAlways = forcedConfirm || dangerous || (decisionReasonType === 'hook' && !hasSuggestions);
-      const r = await ask({ forcedConfirm, noAlways: nativeNoAlways });
+      const r = await ask({ forcedConfirm, ...withAlways(nativeNoAlways) });
       if (r.decision === 'allow') return allowResult(r, { allowAlways: !nativeNoAlways });
       return { behavior: 'deny', message: r.reason || (forcedConfirm || dangerous ? '用户拒绝执行该命令' : '用户拒绝执行该工具') };
     }
@@ -1955,7 +1960,7 @@ export function makeCanUseTool(slot) {
     // 规划期不留跨会话授权;危险命令写下 allow 规则会让 CLI 规则层直接放行绕过 G3 强拦)。
     const noAlways = isDangerousBash(toolName, input)
       || (mode === 'plan' && (WRITE_CLASS.has(toolName) || toolName === 'Bash'));
-    const r = await ask({ noAlways });
+    const r = await ask(withAlways(noAlways));
     if (r.decision === 'allow') return allowResult(r, { allowAlways: !noAlways });
     const fallbackReason = (mode === 'plan' && WRITE_CLASS.has(toolName)) ? '规划模式下该写入被拒绝'
       : (mode === 'plan' && toolName === 'Bash') ? '规划模式下该命令被拒绝'
