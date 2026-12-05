@@ -198,6 +198,15 @@ await check('onFailure 能力缓存:同一个命令行文件探到支持才算;�
 });
 
 console.warn = realWarn;
+// r225 9.10 第 20e 条:「会话进程出错」日志只在起进程阶段(吐出 system/init 之前)写;会话中途出错不写(源码锚)。
+await check('第 20e 条:会话进程出错的日志只在起进程阶段写', async () => {
+  const chatSrc = readFileSync(join(root, 'server/routes/chat.js'), 'utf8');
+  assert.match(chatSrc, /let cliStartPhase = true;/);
+  assert.match(chatSrc, /if \(m\.type === 'system' && m\.subtype === 'init'\) cliStartPhase = false;/);
+  const lines = chatSrc.split('\n').filter((l) => l.includes('[r225] 会话进程出错'));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^\s*if \(cliStartPhase\) console\.warn\(/);
+});
 process.env.HOME = realHome;
 rmSync(fakeHome, { recursive: true, force: true });
 if (failed) { console.log(`check-r225-native-hook: ${failed} 项失败`); process.exit(1); }

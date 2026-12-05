@@ -45,5 +45,18 @@ check('源码锚:界面应答带 userConfirmed;强制确认卡按普通卡显示
   assert.match(app, /const shown = dontAsk \? DONT_ASK_DENY_TEXT : denial\.message;/);
   assert.match(app, /title=\{dontAsk \? denial\.message : undefined\}/);
 });
+// r225 9.10 第 20c、20f 条:「始终允许」选中时显示将写入的规则(等宽);不允许整体授权的说明含家目录的上级目录。
+check('第 20c 条:卡片「记住」选中「始终允许」时显示「将写入权限规则:<规则原文>」(规则用等宽字体,只认服务端给的 alwaysRules)', () => {
+  const pp = src('client/src/components/PermissionPrompt.jsx');
+  assert.match(pp, /const alwaysRules = Array\.isArray\(req\.alwaysRules\)/);
+  assert.match(pp, /\{remember === 'always' && !noAlways && alwaysRules\.length > 0 && \(/);
+  assert.match(pp, /data-testid="always-rule-preview"[^\n]*\n\s*将写入权限规则:\{alwaysRules\.map/);
+  assert.match(pp, /<span className="font-mono text-ink">\{rule\}<\/span>/);
+});
+check('第 20f 条:不允许整体授权时的说明', () => {
+  const pp = src('client/src/components/PermissionPrompt.jsx');
+  assert.ok(pp.includes('不能整体授权根目录、家目录或家目录的上级目录,可仅本次允许'));
+  assert.ok(!pp.includes('不能整体授权根目录或家目录,可仅本次允许'), '旧说明应已替换');
+});
 if (failed) { console.log(`check-r225-frontend: ${failed} 项失败`); process.exit(1); }
 console.log('check-r225-frontend: 全部通过');

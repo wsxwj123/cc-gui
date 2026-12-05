@@ -585,7 +585,7 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
           title="仅放行本次调用，不扩大可访问范围"
         >仅本次允许</button>
         {dirRefused && (
-          <span data-testid="boundary-auth-dir-refused" className="text-[11px] text-rose-600">不能整体授权根目录或家目录,可仅本次允许</span>
+          <span data-testid="boundary-auth-dir-refused" className="text-[11px] text-rose-600">不能整体授权根目录、家目录或家目录的上级目录,可仅本次允许</span>
         )}
         <button
           disabled={processing || dirRefused}

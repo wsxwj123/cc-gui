@@ -3828,6 +3828,8 @@ async function handleChatPost(req, res) {
   // 删成功后记下 { sessionId, detail }:进程在吐出任何事件之前就退出、POST 直接回 500 时,应答体带上它(页面接不上发送流)。
   let rewindStartPending = !!rewindPoint;
   let rewindClearedInfo = null;
+  // r225 第 20e 条:吐出 system/init 之前算起进程阶段(命令行拒收执行前检查设置、开发包拒绝起会话都在这一段)。
+  let cliStartPhase = true;
   const clearRewindOnStartFailure = async (detail, { deliver = true } = {}) => {
     if (!rewindStartPending) return;
     rewindStartPending = false;
@@ -3861,6 +3863,7 @@ async function handleChatPost(req, res) {
           if (!slot.cliCapabilities.includes('msg_lifecycle_v1')) markLaterWithoutLifecycle(procId);
         }
         if (m.type === 'system' && m.subtype === 'init') rewindStartPending = false; // r217(接口 3.3):吐出 init 即过了启动阶段
+        if (m.type === 'system' && m.subtype === 'init') cliStartPhase = false; // r225 第 20e 条
         // r217(接口 3.3):这一轮收到 result 后复查回退点,无效即删(没有回退点文件时只做一次存在检查;启动阶段的错误结果由下面删回退点)
         if (m.type === 'result' && !rewindStartPending && slot.sessionId) void recheckRewindPointAfterResult(slot.sessionId);
         if (!slot.sessionId && m.type === 'system' && m.subtype === 'init' && m.session_id) {
@@ -4129,8 +4132,9 @@ async function handleChatPost(req, res) {
     } catch (e) {
       if (!isSelfAbortError(e, abort.signal)) {
         await clearRewindOnStartFailure(e?.message || String(e)); // r217(接口 3.3):启动阶段报错退出 → 删回退点、先发 cgui_rewind_cleared
-        // r225:命令行拒收执行前检查的设置时会话起不来,日志带上这份配置便于对照
-        console.warn(`[r225] 会话进程出错,执行前检查配置 ${JSON.stringify({ timeout: options.hooks?.PreToolUse?.[0]?.timeout ?? null, onFailure: options.hooks?.PreToolUse?.[0]?.onFailure ?? null })}:${String(e?.message || e).slice(0, 200)}`);
+        // r225:命令行拒收执行前检查的设置时会话起不来,日志带上这份配置便于对照。第 20e 条:只在起进程阶段(吐出 init 之前)写;
+        // 会话中途出错不写这一行(报错正文可能是服务商返回的内容,不进 server.log)。
+        if (cliStartPhase) console.warn(`[r225] 会话进程出错,执行前检查配置 ${JSON.stringify({ timeout: options.hooks?.PreToolUse?.[0]?.timeout ?? null, onFailure: options.hooks?.PreToolUse?.[0]?.onFailure ?? null })}:${String(e?.message || e).slice(0, 200)}`);
         deliverLine(slot, JSON.stringify({ type: 'error', error: e?.message || String(e) }));
       }
     } finally {
