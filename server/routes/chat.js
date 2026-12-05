@@ -838,6 +838,7 @@ const WRITE_CLASS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
 // server/hooks/permission-bridge.js 早已删除 → G3 完全单端化:客户端离线/多设备
 // 状态异常时危险命令无人拦。挪到服务端 canUseTool = 权威兜底,客户端那份只做红卡渲染)。
 // r225:正则挪进 server/utils/perm-shared.js(前后端共用一份,拆成文件破坏项与其余项,合起来与原正则逐项相同)。
+// 只认 Bash 工具:PowerShell 工具的删除命令不在这里判(第三方服务商「自动」档的执行前检查与 canUseTool 的危险命令标记都用这一份)。
 function isDangerousBash(toolName, input) {
   return toolName === 'Bash' && DANGEROUS_BASH.test(String(input?.command || ''));
 }

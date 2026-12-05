@@ -32,8 +32,8 @@ export const NATIVE_AUTO_DELETE = new RegExp(
 export const PS_DELETE = /(?:^|[^\w-])(?:remove-item|ri|rm|rmdir|del|erase|rd)(?![\w-])/i;
 // 9.10 第 31 条 b 项:PowerShell 按不分大小写的序数比较认命令名时,无点 i(U+0131)、长 s(U+017F)分别等同于 I、S
 // (Unicode 里大写落到 ASCII 字母的非 ASCII 字符只有这两个;Windows 上未实测,发版前兼容审查实测),Remove-Item 的 I 写成无点 i、erase 的 s 写成长 s 时按原文认不出。
-// 判定删除动词前先把这两个字母折成 i、s,只用于判定,交给命令行的命令不变。所有用 PS_DELETE 判定的地方都经这里
-// (白名单第④条、isConfirmCommand、isHookConfirmCommand)。字符用字符码写,不在源码里放。
+// 判定删除动词前先把这两个字母折成 i、s,只用于判定,交给命令行的命令不变。本文件里用 PS_DELETE 判定的三处都经这里:
+// 白名单第④条(psCommandWhitelisted)、isConfirmCommand、isHookConfirmCommand。字符用字符码写,不在源码里放。
 const PS_DOTLESS_I = String.fromCharCode(0x131);
 const PS_LONG_S = String.fromCharCode(0x17f);
 function psDeleteVerb(text) {
