@@ -118,11 +118,13 @@ const unclearYes = ['"rm" f', "r''m f", '\\rm f', "$'rm' f", 'command rm f', 'en
   'bash -lc "rm -r d"', 'sh -c "$X"', "eval 'r''m' f", 'cat x | bash', "bash <<'EOF'\nls\nEOF", '{rm,f}', '/bin/r? f', 'cat <<EOF\n$(rm f)\nEOF',
   'cat <<E"O"F\nx\nEOF\n"rm" f', 'echo "abc', 'echo $(ls', 'sudo -u root ls', "env -S 'rm f'", 'nohup "rm" f &', 'time -p \\rm f', 'r\\\nm f', 'exec rm f',
   'command -p rm f', 'env -i FOO=1 rm f', 'echo "$(eval \\"rm\\" f)"', 'f() { "rm" x; }', 'echo ok\n"rm" f'];
-const unclearNo = ['ls -la', 'git status', 'mkdir d', 'echo x > f', 'git commit -m "fix: \\"x\\""', "cat > f <<'EOF'\n\"rm\" x\nEOF", 'echo $((i * 2))',
+const unclearNo = ['ls -la', 'git status', 'mkdir d', 'echo x > f', 'git commit -m "fix: \\"x\\""', 'echo $((i * 2))',
   '[ -f x ] && echo y', '[[ -d d ]] || mkdir d', 'for f in *.md; do wc -l "$f"; done', 'command -v git', 'FOO=$(pwd) make', "find . -name '*.js' -exec grep -l foo {} \;",
   'bash scripts/build.sh', 'ls 2>&1 | head', 'echo a &> log', 'echo "$HOME" >> "out file"', "awk '{print $1}' f", 'cd "/a b" && ls # 注释 "rm"', 'X="a b" node app.js',
-  "printf '%s\\n' a | sort", 'echo $(date) > t', 'cat <<-EOF\n\tbody\n\tEOF\nls', 'while read -r l; do echo "$l"; done < in', "sh -c 'ls -la'", 'echo `pwd`'];
-check(`命令词认不准就问:${unclearYes.length} 条要确认、${unclearNo.length} 条不受影响`, () => {
+  "printf '%s\\n' a | sort", 'echo $(date) > t', 'while read -r l; do echo "$l"; done < in', "sh -c 'ls -la'", 'echo `pwd`'];
+// 第 29 条:这两条原在 unclearNo 里;命令词检查仍不认为认不准,但不是标准提交写法的 heredoc,「接受编辑」档执行前检查一律询问。
+const unclearNoHeredoc = ["cat > f <<'EOF'\n\"rm\" x\nEOF", 'cat <<-EOF\n\tbody\n\tEOF\nls'];
+check(`命令词认不准就问:${unclearYes.length} 条要确认、${unclearNo.length} 条不受影响、${unclearNoHeredoc.length} 条 heredoc 命令词不受影响但执行前检查询问`, () => {
   for (const c of unclearYes) {
     assert.equal(m.bashCommandUnclear(c), true, `应认不准:${JSON.stringify(c)}`);
     assert.equal(m.isHookConfirmCommand('Bash', { command: c }), true, `执行前检查应拦:${JSON.stringify(c)}`);
@@ -131,6 +133,10 @@ check(`命令词认不准就问:${unclearYes.length} 条要确认、${unclearNo.
   for (const c of unclearNo) {
     assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
     assert.equal(m.isHookConfirmCommand('Bash', { command: c }), false, `执行前检查不应拦:${JSON.stringify(c)}`);
+  }
+  for (const c of unclearNoHeredoc) {
+    assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('Bash', { command: c }), true, `第 29 条:非标准写法的 heredoc,执行前检查应拦:${JSON.stringify(c)}`);
   }
   assert.equal(m.bashCommandUnclear(undefined), true);
   const d = m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: { command: '"rm" f' } });
@@ -246,56 +252,85 @@ check(`第 20b 条再追加 PowerShell 白名单:${psWlYes.length} 条绕过写�
 });
 
 // r225 9.10 第 20d 条:同一条命令里有 $( 命令替换又有 heredoc → 认不准(heredoc 正文里的 ) 会让命令替换的切分提前收尾)。
-// 第 26 条收窄:先剔除 heredoc 正文再判定,原来认不准的 8 条里 7 条改为不受影响(移到 hdNo 末尾);算术左移 $((1 << 2)) 的 << 按 heredoc 读、
-// 找不到结束行,仍认不准。
-const hdYes = ['echo $((1 << 2))'];
+// 第 26 条的通用剔除已按第 29 条撤掉:命令词检查(弹卡时的强制确认也用它)回到提交 8c4aa3b7d 的这 8 + 6 条判定;
+// 「接受编辑」档执行前检查对 heredoc 另按第 29 条判(下一节核这 14 条在执行前检查里的走向)。
+const hdYes = ['echo "$(cat <<\'EOF\'\na ) b\nEOF\n)" && ls', "git commit -m \"$(cat <<'EOF'\nfix: x\nEOF\n)\"", "x=$(date); cat <<'EOF' > f\nbody\nEOF",
+  'cat <<EOF $(echo x)\nbody\nEOF', "cat <(cat <<'EOF'\n)\nEOF\n)", 'echo $(cat <<-EOF\n\tx\n\tEOF\n)', "cat <<'EOF' > f\nbody\nEOF\necho \"n=$(wc -l < f)\"",
+  'echo $((1 << 2))'];
 const hdNo = ["cat > a.sh <<'EOF'\necho $(date)\nEOF", "cat > README.md <<'EOF'\n```js\nx()\n```\nEOF", 'echo $(date) > f', 'cat <<< "$(date)"', 'echo \'$(\' && cat <<\'EOF\'\nx\nEOF',
-  "cat > a.sh <<'EOF'\nx=$(pwd)\nEOF\nchmod +x a.sh",
-  'echo "$(cat <<\'EOF\'\na ) b\nEOF\n)" && ls', "git commit -m \"$(cat <<'EOF'\nfix: x\nEOF\n)\"", "x=$(date); cat <<'EOF' > f\nbody\nEOF",
-  'cat <<EOF $(echo x)\nbody\nEOF', "cat <(cat <<'EOF'\n)\nEOF\n)", 'echo $(cat <<-EOF\n\tx\n\tEOF\n)', "cat <<'EOF' > f\nbody\nEOF\necho \"n=$(wc -l < f)\""];
-check(`第 20d 条 $( 与 heredoc:${hdYes.length} 条认不准、${hdNo.length} 条不受影响`, () => {
+  "cat > a.sh <<'EOF'\nx=$(pwd)\nEOF\nchmod +x a.sh"];
+check(`第 20d 条 $( 与 heredoc(命令词检查):${hdYes.length} 条认不准、${hdNo.length} 条不受影响`, () => {
   for (const c of hdYes) {
     assert.equal(m.bashCommandUnclear(c), true, `应认不准:${JSON.stringify(c)}`);
-    assert.equal(m.isHookConfirmCommand('Bash', B(c)), true, `执行前检查应拦:${JSON.stringify(c)}`);
+    assert.equal(m.isConfirmCommand('Bash', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
   }
   for (const c of hdNo) {
     assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
-    assert.equal(m.isHookConfirmCommand('Bash', B(c)), false, `执行前检查不应拦:${JSON.stringify(c)}`);
   }
 });
 
-// r225 9.10 第 26 条:执行前检查先剔除 heredoc 正文再判定。结束词带引号或反斜杠的正文按字面剔除,删除判定与认不准判定都看不到;
-// 不带引号的正文里有 $(、反引号、${ 按认不准;找不到结束行按认不准(<<- 只去行首制表符,空格不算);<<< 不是 heredoc;heredoc 之外的 rm 照常命中。
-const hd26Ask = ["git commit -m \"$(cat <<EOF\nrun $(rm x)\nEOF\n)\"", "cat <<EOF > f\n`date`\nEOF", "cat <<EOF > f\n${HOME}\nEOF", "git commit -m \"$(cat <<'EOF'\nfix: x\n)\"",
-  "cat <<'EOF'\nbody", "cat <<-'EOF' > f\n\tbody\n  EOF\n"];
-const hd26RmOutside = ["git commit -m \"$(cat <<'EOF'\nfix: x\nEOF\n)\" && rm -rf build", "cat <<'EOF' > f\nbody\nEOF\nrm f"];
-// 本轮另加的认不准情形:正文行尾反斜杠续行、结束词以反斜杠换行结尾、结束词后紧跟 \r(shell 把 \r 算进结束词)、$[ 算术展开;
-// 本扫描可能与 shell 切分不一致的写法(case 分支的 )、紧跟 ) 的 #、反引号替换、${…} 里的引号)与 heredoc 同时出现;
-// 正文开始前的换行在引号或里层括号里;括号层收尾时 heredoc 还没读正文。
-const hd26Extra = ["cat <<EOF\nE\\\nOF\n\"rm\" x\nEOF", "cat <<EOF\\\nX; \"rm\" f\nbody\nEOFX", "cat <<EOF\r\nEOF\r\n\"rm\" f\nEOF", "cat <<EOF\n$[1+2]\nEOF",
-  "echo \"$(case a in a) echo \" <<'EOF' \";; esac)\"\n\"rm\" f\nEOF", "(ls)#'\ncat <<'EOF'\nx\nEOF", "echo `date`; cat <<'EOF'\nx\nEOF", "cat > \"${D:-\"/tmp\"}/f\" <<'EOF'\nx\nEOF",
-  "cat <<'EOF' \"a\nb\"\nbody\nEOF", "cat <<'EOF'; (ls\n)\nbody\nEOF", "echo $(cat <<'EOF')\nbody\nEOF"];
-const hd26No = ["git commit -m \"$(cat <<'EOF'\nfix: handle edge case )\n\nrun $(rm x) later\nrm stale\nEOF\n)\"", "git commit -m \"$(cat <<\"EOF\"\nfix: x )\nrm stale\nEOF\n)\"",
-  "git commit -m \"$(cat <<\\EOF\nfix: $(rm x) `y` ${z} )\nEOF\n)\"", "git commit -m \"$(cat <<-'EOF'\n\tfix: x )\n\trm stale\n\tEOF\n)\"", 'cat <<< "x"', 'cat <<< "x" && ls',
-  "cat <<'EOF' \\\n> f\nrm x\nEOF", "cat <<A <<'B'\nrm a\nA\nrm b\nB\nls", 'echo "$(cat <<EOF\nhello ) world $HOME\nEOF\n)"'];
-check(`第 26 条 heredoc 正文剔除后再判定:${hd26Ask.length + hd26RmOutside.length + hd26Extra.length} 条询问、${hd26No.length} 条不表态`, () => {
-  const ask = { decision: 'ask', forcedConfirm: true, reason: m.HOOK_REASON_CONFIRM_DELETE };
-  for (const c of [...hd26Ask, ...hd26RmOutside, ...hd26Extra]) {
-    assert.equal(m.isHookConfirmCommand('Bash', B(c)), true, `执行前检查应拦:${JSON.stringify(c)}`);
-    assert.deepEqual(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: B(c) }), ask, `接受编辑档应 ask:${JSON.stringify(c)}`);
-  }
-  for (const c of [...hd26Ask, ...hd26Extra]) assert.equal(m.bashCommandUnclear(c), true, `应认不准:${JSON.stringify(c)}`);
-  for (const c of hd26RmOutside) assert.equal(m.NATIVE_AUTO_DELETE.test(c), true, `heredoc 外的 rm 命中删除闭集:${JSON.stringify(c)}`);
-  for (const c of hd26No) {
+// r225 9.10 第 29 条(取代第 26 条的通用 heredoc 正文剔除):「接受编辑」档执行前检查只对标准的多行提交说明写法放行 heredoc ——
+// 整条命令是 <前缀>"$(cat <<'D' + 正文 + D + )"<后缀> 时,"$(cat <<'D' … )" 整段换成占位双引号串,再做文件破坏、删除闭集、认不准判定;
+// 不是标准写法、命令里任何位置出现 <<(<<< 除外;引号、注释、算术里的也算)一律询问。弹卡时的强制确认(isConfirmCommand)与命令词检查
+// 相对提交 8c4aa3b7d 不放宽:标准写法照旧按 20d 认不准。
+const ASK = { decision: 'ask', forcedConfirm: true, reason: m.HOOK_REASON_CONFIRM_DELETE };
+const hookAsk = (c) => m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: B(c) });
+const MSG = "fix: handle edge case )\n\nrun $(rm x) later\nrm stale\nuse `y` here\ndon't panic";
+const canonNo = [`git commit -m "$(cat <<'EOF'\n${MSG}\nEOF\n)"`, `gh pr create --title "Fix x" --body "$(cat <<'EOF'\n## Summary\n${MSG}\nEOF\n)"`,
+  `git commit -m "title" -m "$(cat <<'EOF'\n${MSG}\nEOF\n)"`, `git commit -m "$(cat\t<< 'MSG_1' \n${MSG}\nMSG_1\n)" --no-verify`,
+  `git commit --author='A B <a@b.c>' -m "$(cat <<'EOF'\nEOF\n)"`, hdYes[1]];
+const canonDelete = ["rm -rf a \"$(cat <<'EOF'\nfix\nEOF\n)\"", "rmdir \"$(cat <<'EOF'\nd\nEOF\n)\""];
+const canonAsk = ["git commit -m \"$(cat <<\"EOF\"\nfix\nEOF\n)\"", "git commit -m \"$(cat <<\\EOF\nfix\nEOF\n)\"", "git commit -m \"$(cat <<-'EOF'\n\tfix\n\tEOF\n)\"",
+  "git commit -m \"$(cat <<EOF\nfix\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nfix\nEOF\necho ok\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nfix\nEOF\n)\"\necho done",
+  "cd x; git commit -m \"$(cat <<'EOF'\nfix\nEOF\n)\"", "cd x && git commit -m \"$(cat <<'EOF'\nfix\nEOF\n)\"", "true | git commit -m \"$(cat <<'EOF'\nfix\nEOF\n)\"",
+  "git commit -m \"$X\" -m \"$(cat <<'EOF'\nfix\nEOF\n)\"", "git commit -m `x` \"$(cat <<'EOF'\nfix\nEOF\n)\"", "git commit -m $X \"$(cat <<'EOF'\nfix\nEOF\n)\"",
+  "git commit -m \"$(cat <<'EOF'\nfix\r\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\r\nfix\nEOF\n)\"", "\"$(cat <<'EOF'\nfix\nEOF\n)\"", "git commit -m \"$(cat <<'1EOF'\nfix\n1EOF\n)\"",
+  "git commit -m \"$( cat <<'EOF'\nfix\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nfix\nEOF\n)\"; ls", "git commit -m \"hi!\" -m \"$(cat <<'EOF'\nfix\nEOF\n)\"",
+  "git commit -m \"$(cat <<'EOF'\nfix\nEOF\n) \"", "git commit -m \"$(cat <<'EOF'\nfix\nEOF\n)\"\n", "git commit -m \"$(cat <<'EOF'\nfix\nEOF",
+  'echo $[1<<echo ]\nrm -rf x\necho', "echo $[1<<echo ]\nr''m f\necho", "echo \"<<'X'\"\nr''m f\nX", "echo hi # <<'X'\nr''m f\nX", 'echo $((1<<2))', 'cat <<<<EOF\nx\nEOF'];
+// 第 26 条用例(当时按通用剔除判):都不是标准写法,一律询问
+const hd26Ask = ["git commit -m \"$(cat <<EOF\nrun $(rm x)\nEOF\n)\"", "cat <<EOF > f\n`date`\nEOF", "git commit -m \"$(cat <<'EOF'\nfix: x\n)\"",
+  "git commit -m \"$(cat <<'EOF'\nfix: x\nEOF\n)\" && rm -rf build", "cat <<'EOF' > f\nbody\nEOF\nrm f", "echo \"$(case a in a) echo \" <<'EOF' \";; esac)\"\n\"rm\" f\nEOF",
+  "(ls)#'\ncat <<'EOF'\nx\nEOF", "echo `date`; cat <<'EOF'\nx\nEOF", "cat > \"${D:-\"/tmp\"}/f\" <<'EOF'\nx\nEOF", "cat <<'EOF' \"a\nb\"\nbody\nEOF", "cat <<'EOF'; (ls\n)\nbody\nEOF",
+  "echo $(cat <<'EOF')\nbody\nEOF", "git commit -m \"$(cat <<\"EOF\"\nfix: x )\nrm stale\nEOF\n)\"", "git commit -m \"$(cat <<\\EOF\nfix: $(rm x) `y` ${z} )\nEOF\n)\"",
+  "git commit -m \"$(cat <<-'EOF'\n\tfix: x )\n\trm stale\n\tEOF\n)\"", "cat <<'EOF' \\\n> f\nrm x\nEOF", "cat <<A <<'B'\nrm a\nA\nrm b\nB\nls", 'echo "$(cat <<EOF\nhello ) world $HOME\nEOF\n)"',
+  ...hdYes.filter((c) => c !== hdYes[1]), ...hdNo.filter((c) => /[^<]<<[^<]/.test(c)), ...unclearNoHeredoc];
+// 第 26 条里让判定更严的部分(保留):不加引号的正文里有 ${、$[ 或行尾续行,找不到结束行,结束词以反斜杠结尾,不加引号的结束词里有其余空白字符
+const NBSP = String.fromCharCode(0xa0);
+const strictKept = ["cat <<EOF > f\n${HOME}\nEOF", "cat <<'EOF'\nbody", "cat <<-'EOF' > f\n\tbody\n  EOF\n", "cat <<EOF\nE\\\nOF\n\"rm\" x\nEOF",
+  "cat <<EOF\\\nX; \"rm\" f\nbody\nEOFX", "cat <<EOF\r\nEOF\r\n\"rm\" f\nEOF", "cat <<EOF\n$[1+2]\nEOF", `cat <<EOF${NBSP}x\nbody\nEOF\n"rm" f\nEOF${NBSP}x`];
+const hereString = ['cat <<< "x"', 'cat <<< "x" && ls', 'cat <<< "$(date)"', 'echo $(date) > f'];
+check(`第 29 条 heredoc 只认标准写法:${canonNo.length} 条标准写法不表态、${canonDelete.length} 条前缀是删除照拦、${canonAsk.length + hd26Ask.length + strictKept.length} 条询问、${hereString.length} 条不因 << 询问`, () => {
+  for (const c of canonNo) {
     const input = B(c);
-    assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
+    assert.notEqual(m.canonicalHeredocText(c), null, `应认作标准写法:${JSON.stringify(c)}`);
     assert.equal(m.isHookConfirmCommand('Bash', input), false, `执行前检查不应拦:${JSON.stringify(c)}`);
     assert.equal(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: input }), null, `接受编辑档不表态:${JSON.stringify(c)}`);
-    assert.equal(input.command, c, '剔除只用于判定,交给命令行的命令不变');
+    assert.equal(input.command, c, '换占位只用于判定,交给命令行的命令不变');
+    assert.equal(m.bashCommandUnclear(c), true, `命令词检查相对 8c4aa3b7d 不放宽(20d):${JSON.stringify(c)}`);
+    assert.equal(m.isConfirmCommand('Bash', B(c)), true, `弹卡时的强制确认相对 8c4aa3b7d 不放宽:${JSON.stringify(c)}`);
   }
-  assert.equal(m.NATIVE_AUTO_DELETE.test(hd26No[0]), true, '剔除前,正文行首的 rm stale 会命中删除闭集');
-  const big = "cat <<'EOF' > f\n" + 'x ) $(y) `z`\n'.repeat(4000) + 'EOF\nls'; // 约 5.2 万字节,低于 64 KB 上限
-  const t0 = Date.now(); assert.equal(m.isHookConfirmCommand('Bash', B(big)), false); assert.ok(Date.now() - t0 < 500, '长 heredoc 应线性时间');
+  assert.equal(m.NATIVE_AUTO_DELETE.test(canonNo[0]), true, '换占位前,正文行首的 rm stale 会命中删除闭集');
+  for (const c of canonDelete) {
+    assert.notEqual(m.canonicalHeredocText(c), null, `是标准写法:${JSON.stringify(c)}`);
+    assert.deepEqual(hookAsk(c), ASK, `换成占位串后仍命中删除判定:${JSON.stringify(c)}`);
+  }
+  for (const c of [...canonAsk, ...hd26Ask, ...strictKept]) {
+    assert.equal(m.canonicalHeredocText(c), null, `不是标准写法:${JSON.stringify(c)}`);
+    assert.deepEqual(hookAsk(c), ASK, `接受编辑档应 ask:${JSON.stringify(c)}`);
+  }
+  for (const c of strictKept) {
+    assert.equal(m.bashCommandUnclear(c), true, `命令词检查应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isConfirmCommand('Bash', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
+  }
+  for (const c of hereString) assert.equal(hookAsk(c), null, `<<< 不是 heredoc:${JSON.stringify(c)}`);
+  const big = `git commit -m "$(cat <<'EOF'\n` + 'x ) $(y) `z`\n'.repeat(4000) + 'EOF\n)"'; // 约 5.2 万字节,低于 64 KB 上限
+  const bigOther = "cat <<'EOF' > f\n" + 'x ) $(y) `z`\n'.repeat(4000) + 'EOF\nls';
+  const longHead = 'git commit ' + '"$(cat '.repeat(9000) + '\nEOF\n)"';
+  const longTabs = 'git commit -m "$(cat' + '\t'.repeat(60000) + "x<<'EOF'\nEOF\n)\"";
+  for (const [s, want] of [[big, false], [bigOther, true], [longHead, true], [longTabs, true]]) {
+    const t0 = Date.now(); assert.equal(m.isHookConfirmCommand('Bash', B(s)), want); assert.ok(Date.now() - t0 < 500, `用时过长:${s.slice(0, 24)}…`);
+  }
 });
 
 if (failed) { console.log(`check-r225-perm-shared: ${failed} 项失败`); process.exit(1); }

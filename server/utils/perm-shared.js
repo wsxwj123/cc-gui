@@ -130,17 +130,19 @@ export function isConfirmCommand(toolName, input) {
  * 「接受编辑」档执行前检查要拦下来问人的命令(钩子返回 ask):删除闭集与文件破坏项、PowerShell 删除动词与认不准的写法(PS_UNCLEAR)、
  * 超长或形态未知的命令。
  * 危险命令清单的其余项不在这里(原生会询问,见上面 OTHER_DANGEROUS_BASH 的注释)。
- * Bash(9.10 第 26 条):先剔除 heredoc 正文(stripHeredocBodies,只用于判定,交给命令行的命令不变),删除判定与认不准判定都看剔除后的文本;
- * 剔除不了(认不准)直接询问。
+ * Bash 的 heredoc(9.10 第 29 条,取代第 26 条的通用剔除):整条命令是标准的多行提交说明写法(canonicalHeredocText)时,
+ * "$(cat <<'D' … )" 整段换成占位双引号串,文件破坏、删除闭集、认不准三项判定都看换后的文本(只用于判定,交给命令行的命令不变);
+ * 不是标准写法、且命令里任何位置出现 <<(<<< 除外,引号、注释、算术里的也算)时按认不准询问;其余照旧。
  */
 export function isHookConfirmCommand(toolName, input) {
   if (!COMMAND_TOOLS.has(toolName)) return false;
   const cmd = input?.command;
   if (typeof cmd !== 'string' || overLimit(cmd)) return true;
   if (toolName !== 'Bash') return FILE_DESTROY_BASH.test(cmd) || PS_DELETE.test(cmd) || psCommandUnclear(cmd);
-  let text;
-  try { text = stripHeredocBodies(cmd); } catch { return true; }
-  return text === null || FILE_DESTROY_BASH.test(text) || NATIVE_AUTO_DELETE.test(text) || bashCommandUnclear(text);
+  const canonical = canonicalHeredocText(cmd);
+  if (canonical === null && HEREDOC_OPERATOR.test(cmd)) return true;
+  const text = canonical ?? cmd;
+  return FILE_DESTROY_BASH.test(text) || NATIVE_AUTO_DELETE.test(text) || bashCommandUnclear(text);
 }
 
 // 档位宽窄(方案 9.1):规划 = 逐步确认 = 不打扰 < 接受编辑 < 自动 < 放任。认不出的档位返回 null。
@@ -191,8 +193,8 @@ export function nativeModeHookDecision({ mode, toolName, toolInput, mcpAutoAppro
 // (管道、&&、||、;、&、换行、子 shell、命令替换、进程替换分开)剥掉变量赋值、then / do / if 等关键字与 env / command / sudo / exec /
 // nohup / time / timeout / nice / stdbuf / noglob / builtin 前缀之后的命令词,只要含引号、反斜杠、$、反引号、通配符或花括号,一律按需要确认处理。bash -c / sh -c / eval 的参数能
 // 去引号还原就按同样规则查,还原不了就询问;从标准输入读脚本的 shell(heredoc、管道、here-string)询问。整条命令认不出(引号或括号
-// 不配对、不加引号的 heredoc 正文里有命令替换、heredoc 结束词写法认不出、找不到结束行)同样询问。heredoc 正文先剔除再查(第 26 条,
-// 见 stripHeredocBodies)。
+// 不配对、不加引号的 heredoc 正文里有命令替换、heredoc 结束词写法认不出、找不到结束行)同样询问。
+// 「接受编辑」档执行前检查对 heredoc 另有更严的规则(第 29 条,见 isHookConfirmCommand 与 canonicalHeredocText)。
 const UNSAFE_WORD_CHARS = /["'\\$`*?[{]/;
 const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 const KEYWORD_PREFIXES = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{']);
@@ -239,7 +241,8 @@ function skipHeredoc(cmd, i, { delim, quoted, dash }) {
 }
 // 读 heredoc 的结束词(i 指向 << 之后)。返回 { delim, quoted, dash, next };写法认不出(半引半不引、带 $ 或反引号)返回 null。
 // 词只在空格、制表符、换行与 ; & | ( ) < > 处断开(\r 等其余字符 shell 算在词里);以反斜杠结尾的词(续行或转义空白,结束词会接上
-// 后面的字符)认不出。
+// 后面的字符)认不出;不加引号的词里有其余空白字符(\r、换页、不换行空格等)也认不出(第 29 条:只保留第 26 条里让判定更严的部分,
+// 结束词的切分与提交 8c4aa3b7d 不同的写法一律询问)。
 const HEREDOC_WORD_END = /[ \t\n;&|()<>]/;
 function readHeredocDelimiter(cmd, i) {
   let dash = false;
@@ -256,7 +259,7 @@ function readHeredocDelimiter(cmd, i) {
   let j = i;
   while (j < cmd.length && !HEREDOC_WORD_END.test(cmd[j])) j += 1;
   const word = cmd.slice(i, j);
-  if (!word || /["'$`]/.test(word) || word.endsWith('\\')) return null;
+  if (!word || /["'$`]/.test(word) || word.endsWith('\\') || /\s/.test(word)) return null;
   return { delim: word.replace(/\\/g, ''), quoted: word.includes('\\'), dash, next: j };
 }
 // 从 start 起找与已打开的 ( 配对的 ),跳过引号、转义与反引号;找不到返回 -1。只数括号,不递归。
@@ -287,82 +290,43 @@ function closeQuoted(cmd, start, end) {
   }
   return -1;
 }
-// 9.10 第 26 条:判定前先剔除 heredoc 正文(只用于判定,交给命令行的命令不变)。正文从 << 所在命令行之后的下一行起,到结束行为止
-// (见 skipHeredoc),连同结束行一起去掉;<< 与结束词换成 here-string 占位 <<<_,后面的检查按普通重定向处理。结束词带引号或反斜杠的
-// 正文按字面去掉;不带的,正文能展开执行时认不准,否则同样去掉(正文里只剩变量展开,不会执行命令)。
-// 返回剔除后的文本;没有 heredoc 时原样返回;认不准返回 null:结束词写法认不出、找不到结束行、正文开始前的换行落在引号或里层括号里、
-// 括号层收尾时还有没读正文的 heredoc,以及本扫描可能与 shell 切分不一致的写法(case 分支的 )、紧跟 ) 的 #、反引号替换、${…} 里的
-// 引号、多出来的 ))与 heredoc 同时出现。
-// 已知局限:/bin/bash 3.2 解析 $(…) 时不认 heredoc,正文里不配对的 ) 会提前结束命令替换(实测),这里按 bash 5 / zsh 的解析剔除。
-const HEREDOC_PLACEHOLDER = '<<<_';
-const CASE_WORD = /^case(?:[ \t\n;&|()<>]|$)/;
-function stripHeredocBodies(cmd) {
-  if (!cmd.includes('<<')) return cmd;
-  const n = cmd.length;
-  const stack = [{ kind: 'cmd', pending: [] }]; // cmd:顶层与括号层(换行是命令分隔);dq:双引号串;brace:${…}
-  let out = ''; let from = 0; let pendingTotal = 0; let heredocs = 0; let odd = false; let wordStart = true;
-  const unterminated = () => (heredocs ? null : cmd);
-  for (let i = 0; i < n;) {
-    const ctx = stack[stack.length - 1];
-    const c = cmd[i];
-    if (c === '\\') { if (cmd[i + 1] !== '\n') wordStart = false; i += 2; continue; } // 反斜杠换行是续行,词首状态不变
-    if (ctx.kind !== 'cmd') {
-      if (c === '\n' && pendingTotal) return null;
-      if (c === (ctx.kind === 'dq' ? '"' : '}')) { stack.pop(); i += 1; continue; }
-      if (c === '$' && cmd[i + 1] === '(') { stack.push({ kind: 'cmd', pending: [] }); wordStart = true; i += 2; continue; }
-      if (c === '$' && cmd[i + 1] === '{') { stack.push({ kind: 'brace' }); i += 2; continue; }
-      if (c === '`') { odd = true; const j = closeQuoted(cmd, i + 1, '`'); if (j < 0) return unterminated(); i = j + 1; continue; }
-      if (ctx.kind === 'brace' && (c === '"' || c === "'")) odd = true;
-      i += 1; continue;
-    }
-    if (c === "'" || (c === '$' && cmd[i + 1] === "'")) {
-      const j = c === "'" ? cmd.indexOf("'", i + 1) : closeQuoted(cmd, i + 2, "'");
-      if (j < 0) return unterminated();
-      if (pendingTotal && cmd.slice(i, j).includes('\n')) return null;
-      wordStart = false; i = j + 1; continue;
-    }
-    if (c === '"') { stack.push({ kind: 'dq' }); wordStart = false; i += 1; continue; }
-    if (c === '`') { odd = true; const j = closeQuoted(cmd, i + 1, '`'); if (j < 0) return unterminated(); wordStart = false; i = j + 1; continue; }
-    if (c === '$' && cmd[i + 1] === '{') { stack.push({ kind: 'brace' }); wordStart = false; i += 2; continue; }
-    if (c === '(' || ((c === '$' || c === '<' || c === '>') && cmd[i + 1] === '(')) {
-      stack.push({ kind: 'cmd', pending: [] }); wordStart = true; i += c === '(' ? 1 : 2; continue;
-    }
-    if (c === ')') {
-      if (stack.length === 1) odd = true;
-      else if (ctx.pending.length) return null;
-      else stack.pop();
-      wordStart = true; i += 1; continue;
-    }
-    if (c === '\n') {
-      if (pendingTotal > ctx.pending.length) return null;
-      i += 1;
-      if (ctx.pending.length) {
-        out += cmd.slice(from, i);
-        for (const hd of ctx.pending) { i = skipHeredoc(cmd, i, hd); if (i < 0) return null; }
-        from = i; pendingTotal -= ctx.pending.length; ctx.pending = [];
-      }
-      wordStart = true; continue;
-    }
-    if (c === '<' && cmd[i + 1] === '<') {
-      if (cmd[i + 2] === '<') { wordStart = true; i += 3; continue; } // here-string,不是 heredoc
-      const hd = readHeredocDelimiter(cmd, i + 2);
-      if (!hd) return null;
-      out += cmd.slice(from, i) + HEREDOC_PLACEHOLDER; from = hd.next;
-      ctx.pending.push(hd); pendingTotal += 1; heredocs += 1;
-      wordStart = false; i = hd.next; continue;
-    }
-    if (wordStart && c === '#') { // 注释到行尾(换行留给下一轮当命令分隔)
-      if (cmd[i - 1] === ')') odd = true;
-      const k = cmd.indexOf('\n', i); i = k < 0 ? n : k; continue;
-    }
-    if (wordStart && CASE_WORD.test(cmd.slice(i, i + 5))) odd = true;
-    wordStart = c === ' ' || c === '\t' || c === ';' || c === '&' || c === '|' || c === '<' || c === '>';
-    i += 1;
+// 9.10 第 29 条(用户 2026-12-05 选「只认标准写法」,取代第 26 条的通用 heredoc 正文剔除:通用剔除要与 shell 的真实解析逐处对齐、
+// 难以穷尽,曾把 $[1<<X] 这类算术里的 << 当成 heredoc、剔掉其后真正会执行的命令)。「接受编辑」档执行前检查里,heredoc 只认一种
+// 标准的多行提交说明写法。整条命令恰好三部分:
+//   第一行 <前缀>"$(cat <<'D',随后换行;cat 与 <<、<< 与 ' 之间以及 'D' 之后只许空格或制表符;D 由字母、数字、下划线组成,不以数字开头;
+//   正文是第一行之后、第一处恰好等于 D 的行之前的所有行,按字面,不检查内容;
+//   收尾是 D 那一行之后紧接的 )"<后缀>,而且是最后一行。
+// 前缀不能为空;前缀与后缀只能由空格、普通字符(字母、数字、_ - . / : = @ + ,)和简单引号串组成:单引号串里不含 ',双引号串里不含
+// " $ 反引号 反斜杠 !;前缀与后缀不含控制字符(制表符、换行同样不行),整条命令不含回车。
+// 是标准写法时返回把 "$(cat <<'D' 起到 )" 止这一段换成占位双引号串之后的文本,不是返回 null。
+// 已知局限(第 29 条 d 项):/bin/bash 3.2 解析 $(…) 时不认 heredoc,正文里落单的 ) 会提前结束命令替换(实测),命令行原生与主分支本来就有。
+const CANON_HEREDOC_FIRST_LINE = /^(.*)"\$\(cat[ \t]*<<[ \t]*'([A-Za-z_][A-Za-z0-9_]*)'[ \t]*$/;
+const CANON_HEREDOC_PLAIN = /^(?: |[A-Za-z0-9_\-.\/:=@+,]|'[^'\p{Cc}]*'|"[^"$`\\!\p{Cc}]*")*$/u;
+const CANON_HEREDOC_PLACEHOLDER = '"HEREDOC_BODY"';
+export function canonicalHeredocText(cmd) {
+  if (cmd.includes('\r')) return null;
+  const firstEnd = cmd.indexOf('\n');
+  if (firstEnd < 0) return null;
+  const head = CANON_HEREDOC_FIRST_LINE.exec(cmd.slice(0, firstEnd));
+  if (!head) return null;
+  const [, prefix, delim] = head;
+  let i = firstEnd + 1;
+  for (;;) { // 正文到第一处恰好等于 D 的行为止;找不到 D 行,或 D 行之后没有换行(没有收尾行),都不是标准写法
+    const j = cmd.indexOf('\n', i);
+    if (j < 0) return null;
+    const line = cmd.slice(i, j);
+    i = j + 1;
+    if (line === delim) break;
   }
-  if (!heredocs) return cmd;
-  if (odd || pendingTotal || stack.length > 1) return null;
-  return out + cmd.slice(from);
+  const closing = cmd.slice(i);
+  if (!closing.startsWith(')"')) return null;
+  const suffix = closing.slice(2);
+  if (!prefix || !CANON_HEREDOC_PLAIN.test(prefix) || !CANON_HEREDOC_PLAIN.test(suffix)) return null;
+  return prefix + CANON_HEREDOC_PLACEHOLDER + suffix;
 }
+// heredoc 运算符:连续的 < 恰好两个(<<、<<-),或四个及以上(写法认不出,一并询问);恰好三个是 here-string,不算。
+// 不区分出现在引号、注释还是算术里(第 29 条 a 项)。
+const HEREDOC_OPERATOR = /(?:^|[^<])<<(?!<)|<{4,}/;
 // i 处若开始命令替换($(…)、$((…))、反引号),里面的命令按同样规则查。返回替换结束位置;要确认或不配对返回 -1;不是替换返回 null。
 function substitutionEnd(cmd, i, depth) {
   if (cmd[i] === '$' && cmd[i + 1] === '(') {
@@ -414,8 +378,7 @@ function inlineUnclear(rawWords, depth) {
   if (depth >= MAX_INLINE_DEPTH) return true;
   const parts = [];
   for (const raw of rawWords) { const u = unquoteWord(raw); if (u === null) return true; parts.push(u); }
-  const inner = stripHeredocBodies(parts.join(' '));
-  return inner === null || commandUnclear(inner, depth + 1);
+  return commandUnclear(parts.join(' '), depth + 1);
 }
 // 一段简单命令的词(重定向目标已去掉):剥前缀后看命令词。
 function simpleCommandUnclear(words, depth) {
@@ -460,8 +423,8 @@ function simpleCommandUnclear(words, depth) {
 }
 // 整条命令:按分隔符切成简单命令逐段查;引号、转义、替换并进当前词,heredoc 正文跳过。返回 true = 认不准(要确认)。
 // 同一条命令里既有 $( 命令替换(含双引号里的)又有 heredoc → 认不准(9.10 第 20d 条:两者交错时这里的切分可能与 bash 不一致);
-// 单引号串与带引号结束词的 heredoc 正文里的 $( 不执行,不算。第 26 条起调用方先经 stripHeredocBodies 剔除正文,能剔除的 heredoc
-// 已换成 <<<_ 占位,这条规则与 closeParen 里的同类规则只兜底剔除扫描没认出的 <<。
+// 单引号串与带引号结束词的 heredoc 正文里的 $( 不执行,不算。(第 26 条的通用剔除已按第 29 条撤掉,这里回到 20d 的判定;
+// 「接受编辑」档执行前检查只对标准写法换占位后再查,见 canonicalHeredocText。)
 function commandUnclear(cmd, depth) {
   const n = cmd.length;
   let words = []; let cur = ''; let inWord = false; let target = false; let pending = [];
@@ -527,8 +490,8 @@ function commandUnclear(cmd, depth) {
   return endCommand();
 }
 
-/** Bash 命令里有没有认不准的命令词(规则见本节开头);先剔除 heredoc 正文(第 26 条),剔除不了或解析出错按认不准。 */
+/** Bash 命令里有没有认不准的命令词(规则见本节开头);解析出错按认不准。 */
 export function bashCommandUnclear(cmd) {
   if (typeof cmd !== 'string') return true;
-  try { const text = stripHeredocBodies(cmd); return text === null || commandUnclear(text, 0); } catch { return true; }
+  try { return commandUnclear(cmd, 0); } catch { return true; }
 }
