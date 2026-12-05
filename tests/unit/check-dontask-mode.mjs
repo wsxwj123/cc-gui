@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 // 批O-2 守卫:「不打扰」档(dontAsk)。
 //
-// 这一档【必须由 GUI 自己模拟,绝不能透传给 SDK】:透传原生 dontAsk 后 CLI 直接按
-// settings.json 的 permissions.allow 预授权判定,canUseTool 一次都不调 —— 危险 Bash
-// 强拦、MCP 自动执行名单、越界卡、AskUserQuestion 特判全部失效,而用户的 allow 名单
-// 通常是空的,结果是"全拒且没有任何防线"。所以本文件锁两头:
+// r225 起这一档改传命令行原生 dontAsk(用户 2026-12-04 决定):命令行不再调 canUseTool,MCP 自动执行名单与槽级免确认
+// 改由执行前检查(PreToolUse,makePreToolUseHook)放行,透传与钩子规则由 check-r225-native-hook / check-r225-perm-shared 钉住。
+// 本文件仍锁 autoDecide 的 dontAsk 分支(切档重裁之外已不在 canUseTool 里用到)与前后端档位清单:
 //   ① autoDecide 的 dontAsk 分支四路裁决(提问放行给用户 / 只读放行 / 勾了自动执行的
 //      MCP 放行 / 其余带理由拒绝),越界与危险命令都不得被放宽;
-//   ② sdkMode 映射仍落 'default'(即 canUseTool 照常被调),前后端档位清单都认这一档。
+//   ② sdkMode 映射只有一处定义,前后端档位清单都认这一档。
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -71,23 +70,19 @@ try {
   // ── 源码锁 ────────────────────────────────────────────────────────────
   const chat = readFileSync(join(root, 'server/routes/chat.js'), 'utf8');
   assert.ok(/VALID_PERMISSION_MODES = new Set\(\[[^\]]*'dontAsk'/.test(chat), '服务端档位白名单必须收 dontAsk');
-  // 透传红线:sdkMode 映射只认 plan/auto,dontAsk 必须落 'default'(canUseTool 照常被调)。
-  // 收紧重复定义风险:映射只许定义一处,spawn / 切档热切 / 消息档位覆盖三个调用点都必须走它。
-  const maps = chat.match(/=== 'plan' \? 'plan' : \w+ === 'auto' \? 'auto' : 'default'/g) || [];
+  // 收紧重复定义风险:映射只许定义一处,spawn / 切档热切 / 消息档位覆盖三个调用点都必须走它(r225 起原样透传)。
+  const maps = chat.match(/const sdkModeForGuiMode = \(guiMode\) => \(VALID_PERMISSION_MODES\.has\(guiMode\) \? guiMode : 'default'\);/g) || [];
   assert.equal(maps.length, 1, 'sdkMode 映射只许有一处定义(spawn / 热切 / r151g 消息档位覆盖三处共用)');
   const uses = chat.match(/sdkModeForGuiMode\(/g) || [];
   assert.equal(uses.length, 3, 'spawn / 切档热切 / 消息档位覆盖三处都必须走同一个映射');
-  // 代码里出现 'dontAsk' 的地方只许是:档位白名单、autoDecide 的分支判断、注释。
-  // 任何"把它塞进 SDK 选项"的写法(permissionMode: … dontAsk / sdkPermMode = 'dontAsk')都不行。
-  assert.ok(!/permissionMode:[^\n]*dontAsk|sdk\w*Mode\s*=\s*[^\n]*'dontAsk'/.test(chat),
-    'dontAsk 绝不能作为 SDK permissionMode 透传(会让 canUseTool 完全不被调用)');
   const auto = chat.slice(chat.indexOf('export function autoDecide'), chat.indexOf('function makeCanUseTool'));
   assert.ok(auto.indexOf("mode === 'dontAsk'") > auto.indexOf("mode === 'bypassPermissions'"),
     'dontAsk 分支排在 bypassPermissions 之后');
   assert.ok(auto.indexOf("mode === 'dontAsk'") < auto.indexOf('isDangerousBash(toolName, input)'),
     'dontAsk 分支必须排在危险 Bash 弹卡之前,否则该档会弹窗');
-  assert.ok(/resolvePendingForSession\(sessionId, \(r\) => autoDecide\(mode,/.test(chat),
-    '切档重裁必须继续共用 autoDecide:切到不打扰档时在飞卡片才会被自动判掉');
+  // r225:切档重裁改走 rejudgePendingForMode(切到不打扰档时在飞卡片按执行前检查规则放行或拒绝,见 check-r225-forced-confirm)。
+  assert.ok(/resolvePendingForSession\(sessionId, \(r\) => rejudgePendingForMode\(mode, r,/.test(chat),
+    '切档重裁走 rejudgePendingForMode:切到不打扰档时在飞卡片才会被自动判掉');
 
   const store = readFileSync(join(root, 'client/src/stores/sessionStore.js'), 'utf8');
   assert.ok(/PERMISSION_MODES = \[[^\]]*'dontAsk'/.test(store), '前端档位清单必须收 dontAsk');

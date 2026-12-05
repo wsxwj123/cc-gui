@@ -108,24 +108,26 @@ const PREFS = join(HOME, '.claude-gui', 'prefs.json');
 const setPrefs = (v) => { if (v === null) rmSync(PREFS, { force: true }); else writeFileSync(PREFS, typeof v === 'string' ? v : JSON.stringify(v)); };
 
 // ── 改动前录下的基线 ──────────────────────────────────────────────────────────────
-const BASE_KEYS = ['abortController', 'additionalDirectories', 'agentProgressSummaries', 'canUseTool', 'cwd', 'env', 'forwardSubagentText', 'hooks',
+// r225:起进程一律带 allowDangerouslySkipPermissions(回合中切到「放任」立即生效),matcher 带 30 秒时限。
+const BASE_KEYS = ['abortController', 'additionalDirectories', 'allowDangerouslySkipPermissions', 'agentProgressSummaries', 'canUseTool', 'cwd', 'env', 'forwardSubagentText', 'hooks',
   'includePartialMessages', 'model', 'onElicitation', 'onProcessSpawned', 'onUserDialog', 'pathToClaudeCodeExecutable', 'perTaskStopAffordance', 'permissionMode',
   'settingSources', 'stderr', 'supportedDialogKinds', 'systemPrompt', 'thinking'];
 const EXPECTED = {
   S1: {
-    keys: [...BASE_KEYS, 'effort', 'maxBudgetUsd'].sort(),
-    data: {"additionalDirectories":["/","<TMP>/home"],"agentProgressSummaries":true,"canUseTool":"function","cwd":"<TMP>/work","effort":"high","forwardSubagentText":true,"includePartialMessages":true,"maxBudgetUsd":3,"model":"r151b-model","onElicitation":"function","onProcessSpawned":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"default","settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=4127 sha=2bd7bc4a45b1975e"},"thinking":{"type":"adaptive","display":"summarized"}},
+    // r225 安全修复:全局可读不再把 "/"、家目录放进可访问目录,改为只读允许规则 allowedTools: ['Read(//**)']。
+    keys: [...BASE_KEYS, 'allowedTools', 'effort', 'maxBudgetUsd'].sort(),
+    data: {"additionalDirectories":[],"agentProgressSummaries":true,"allowDangerouslySkipPermissions":true,"allowedTools":["Read(//**)"],"canUseTool":"function","cwd":"<TMP>/work","effort":"high","forwardSubagentText":true,"includePartialMessages":true,"maxBudgetUsd":3,"model":"r151b-model","onElicitation":"function","onProcessSpawned":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"default","settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=4127 sha=2bd7bc4a45b1975e"},"thinking":{"type":"adaptive","display":"summarized"}},
   },
   S2: {
     keys: [...BASE_KEYS, 'promptSuggestions', 'resume'].sort(), // promptSuggestions 没传 = 'auto',官方端点下为开
-    data: {"additionalDirectories":["<TMP>/work"],"agentProgressSummaries":true,"canUseTool":"function","cwd":"<TMP>/work2","forwardSubagentText":true,"includePartialMessages":true,"model":"r151b-model-2","onElicitation":"function","onProcessSpawned":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"default","promptSuggestions":true,"resume":"b0b0b0b0-0000-4000-8000-0000000000b2","settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=238 sha=cf6343ca0109ef5c"},"thinking":{"type":"adaptive","display":"summarized"}},
+    data: {"additionalDirectories":["<TMP>/work"],"agentProgressSummaries":true,"allowDangerouslySkipPermissions":true,"canUseTool":"function","cwd":"<TMP>/work2","forwardSubagentText":true,"includePartialMessages":true,"model":"r151b-model-2","onElicitation":"function","onProcessSpawned":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"bypassPermissions","promptSuggestions":true,"resume":"b0b0b0b0-0000-4000-8000-0000000000b2","settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=238 sha=cf6343ca0109ef5c"},"thinking":{"type":"adaptive","display":"summarized"}},
   },
   S3: {
     keys: [...BASE_KEYS, 'agent', 'promptSuggestions'].sort(),
-    data: {"additionalDirectories":[],"agent":"r151b-agent","agentProgressSummaries":true,"canUseTool":"function","cwd":"<TMP>/work","forwardSubagentText":true,"includePartialMessages":true,"model":"r151b-model","onElicitation":"function","onProcessSpawned":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"plan","promptSuggestions":true,"settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=4139 sha=92fd3cfbf9ba3f9e"},"thinking":{"type":"adaptive","display":"summarized"}},
+    data: {"additionalDirectories":[],"agent":"r151b-agent","agentProgressSummaries":true,"allowDangerouslySkipPermissions":true,"canUseTool":"function","cwd":"<TMP>/work","forwardSubagentText":true,"includePartialMessages":true,"model":"r151b-model","onElicitation":"function","onProcessSpawned":"function","onUserDialog":"function","pathToClaudeCodeExecutable":"<TMP>/bin/claude","perTaskStopAffordance":true,"permissionMode":"plan","promptSuggestions":true,"settingSources":["user","project","local"],"stderr":"function","supportedDialogKinds":["refusal_fallback_prompt"],"systemPrompt":{"type":"preset","preset":"claude_code","append":"len=4139 sha=92fd3cfbf9ba3f9e"},"thinking":{"type":"adaptive","display":"summarized"}},
   },
 };
-const HOOK_SHAPE = { events: ['PreToolUse'], preToolUse: [{ keys: ['hooks'], n: 1, types: ['function'] }] };
+const HOOK_SHAPE = { events: ['PreToolUse'], preToolUse: [{ keys: ['hooks', 'timeout'], n: 1, types: ['function'] }] };
 const REUSE_PUSH_KEYS = {"keys":["message","type"],"messageKeys":["content","role"],"type":"user","role":"user","contentType":"string"};
 const COMPAT = {
   a: "{\"cwd\":\"/r151b/proj\",\"effort\":\"high\",\"append\":\"\",\"suggest\":false,\"gr\":true,\"dirs\":[\"/\",\"/r151b/home\"],\"settingsFp\":\"unreadable:0\",\"permEpoch\":0,\"disToolsMtime\":0,\"projSettingsMtime\":0,\"mcpStampMtime\":0,\"budget\":3,\"acw\":null,\"genui\":true}",
@@ -258,6 +260,7 @@ try {
         const hook = makePreToolUseHook(slot);
         for (const [i, input] of INPUTS.entries()) {
           if (thirdPartyProvider && mode === 'auto' && input?.tool_name === 'Bash') continue; // r151a 的规则域
+          if (mode === 'acceptEdits' && input?.tool_name === 'Bash' && /\brm\b/.test(input?.tool_input?.command || '')) continue; // r225 的规则域(接受编辑档删除命令询问,见 check-r225-native-hook)
           const out = await hook(input, 'toolu_r151b', { signal: new AbortController().signal });
           assert.deepEqual(out, CONTINUE, `${label} · makePreToolUseHook(${mode}, 第三方=${thirdPartyProvider}) · 输入 #${i}:放行`);
         }

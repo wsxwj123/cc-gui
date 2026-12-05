@@ -33,11 +33,11 @@ import { measureCaretLines, caretLineAllowsHistory } from '../utils/caretLines.j
 // P2.1:文案对齐官方六档语义(RESEARCH-mode-semantics §④b);bypass 中文名保持「放任」。
 export const MODE_META = {
   default:           { label: '逐步确认', desc: '每次编辑 / 命令 / 网络请求前都询问；只读操作直接执行', icon: Shield,        tone: 'text-ink-muted' },
-  acceptEdits:       { label: '接受编辑', desc: '文件编辑（Edit / MultiEdit / Write / NotebookEdit）、读取与网络请求直接执行；Bash 命令、越界路径、未勾选自动执行的 MCP 仍逐次询问', icon: Check,         tone: 'text-amber-600' },
+  acceptEdits:       { label: '接受编辑', desc: '文件编辑、读取，以及工作区内的 mkdir / touch / cp / mv / 写入重定向直接执行；删除与其他命令、网络请求、工作区外路径、未勾选自动执行的 MCP 逐次询问', icon: Check,         tone: 'text-amber-600' },
   plan:              { label: '规划', desc: '只读研究并给出方案，批准前不改任何文件；批准计划后自动切到执行档', icon: ClipboardList, tone: 'text-blue-600' },
   auto:              { label: '自动', desc: '由后台安全分类器逐动作审查，通过即执行、有风险才询问；少弹窗但非零风险', icon: Zap,           tone: 'text-emerald-600' },
-  dontAsk:           { label: '不打扰', desc: '只读操作与已勾选自动执行的 MCP 直接执行；其余操作一律拒绝且不弹窗。适合让它自己跑完不被打断', icon: BellOff,       tone: 'text-violet-600' },
-  bypassPermissions: { label: '放任', desc: '跳过全部权限确认卡，工具直接执行；AI 的提问卡（AskUserQuestion）仍会弹出（危险，仅建议在隔离环境使用）', icon: ShieldOff,     tone: 'text-red-500' },
+  dontAsk:           { label: '不打扰', desc: '只读操作与已勾选自动执行的 MCP 直接执行；其余操作（含 AI 的提问）一律拒绝且不弹窗。适合让它自己跑完不被打断', icon: BellOff,       tone: 'text-violet-600' },
+  bypassPermissions: { label: '放任', desc: '跳过权限确认卡，工具直接执行；设置里写了询问规则的仍会询问，AI 的提问卡（AskUserQuestion）仍会弹出（危险，仅建议在隔离环境使用）', icon: ShieldOff,     tone: 'text-red-500' },
 };
 
 // ── auto 档可用性(T3 两层门控) ──────────────────────────────────

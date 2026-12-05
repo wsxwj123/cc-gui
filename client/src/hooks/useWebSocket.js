@@ -4,6 +4,7 @@ import { resolveSessionTitle, findLoadedSession } from '../utils/sessionTitle.js
 import { maybeNotify, permissionNotice } from '../utils/desktopNotify.js';
 import { dropStreamSnapshot } from '../utils/reattach.js';
 import { sessionWhitelistAllows } from '../utils/sessionAllow.js';
+import { DANGEROUS_BASH } from '../../../server/utils/perm-shared.js';
 import { getSkinState, deactivateSkin } from '../utils/skins.js';
 import { handleXsWsEvent } from '../utils/xsession.js';
 import { setCuGrantToken } from '../utils/cuGrantToken.js';
@@ -49,7 +50,7 @@ async function pushTurnCompleteToast(sid, data) {
 // 【权威判定在服务端 server/routes/chat.js 的 DANGEROUS_BASH】(canUseTool 内强拦,
 // 客户端离线/多设备状态异常也兜得住);这里保留一份仅用于把这类请求渲染成红色警示卡+
 // 越过客户端自身的白名单/auto-allow。两处正则应保持同步。
-const DANGEROUS_BASH = /\brm\s+-[a-z]*[rf]|\brm\s+--(recursive|force)|\bgit\s+clean\s+-[a-z]*f|\bgit\s+push\b[^\n]*(--force|\s-f\b)|\bgit\s+reset\s+--hard\b|\bgit\s+branch\s+-D\b|\bfind\b[^\n]*-delete\b|\bshred\b|\bdrop\s+(table|database)\b|\btruncate\b|\bmkfs\b|\bdd\s+if=[^\n]*of=\/dev|>\s*\/dev\/sd|[|]\s*(sudo\s+)?(ba)?sh\b|\bnpm\s+(i|install|add)\b|\bpnpm\s+(i|install|add)\b|\byarn\s+(add|install)\b|\bpip[23]?\s+install\b|\bbrew\s+install\b|\bsudo\b|\b(del|erase)\b[^\n]*\/[sq]|\brd\b[^\n]*\/s|\brmdir\b[^\n]*\/s|\bremove-item\b[^\n]*-(recurse|force)|\bformat\s+[a-z]:/i;
+// r225:与服务端共用 server/utils/perm-shared.js 的同一份(删除闭集之外的危险项与文件破坏项之和),不再各写一份。
 // 导出供 PermissionPrompt 复用(危险命令卡隐藏"始终允许"选项,与服务端 allowAlways:false 对齐)。
 export function isDangerousCommand(req) {
   if (req?.toolName !== 'Bash') return false;
@@ -108,6 +109,12 @@ export async function respondPermission(id, body) {
         if (r.status === 403) {
           try { console.warn('[cgui-perm] respond 403(nonce 无效,终态不再重试):', id); } catch {}
           if (hadCard) useStore.getState().removePendingPermission(id);
+          return false;
+        }
+        // r225:409 = 强制确认卡(「接受编辑」档的删除确认)收到不带 userConfirmed 的应答,服务端拒收、卡保留 → 终态不重试,
+        // 也不撤卡(卡仍在等用户在界面上点)。界面点卡片的应答都带 userConfirmed,只有白名单 / 批量代答这类路径会走到这里。
+        if (r.status === 409) {
+          try { console.warn('[cgui-perm] respond 409(需在界面上点卡片确认,终态不再重试,卡保留):', id); } catch {}
           return false;
         }
       } catch { /* 半死连接/超时,落到重试 */ }

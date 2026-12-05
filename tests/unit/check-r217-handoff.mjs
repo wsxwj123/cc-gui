@@ -170,9 +170,10 @@ await check('源码守卫:三处推入点「查撤回登记 → beginHandoff →
   assert.equal((src.match(/beginHandoff\(/g) || []).length, 3, '只有三处推入点登记账本');
   const [iSet, iReg] = seq('activeProcesses.set(procId, slot);', ['activeProcesses.set(procId, slot);', 'registerLedgerSlot(procId, slot);']);
   assert.ok(iReg - iSet < 80, '槽登记后紧接着登记撤回函数');
-  seq('q = query({ prompt: input.iterable, options });', ['} catch (err) {', 'abortHandoff(messageUuid);', 'unregisterSlot(procId);', 'return res.status(500)']);
+  // r225 第 21 条:启动命令行收进 startQuery()(带 onFailure 时首条消息等握手再交、被拒可重起一次),锚点跟着改;守的接线不变。
+  seq('q = startQuery();', ['} catch (err) {', 'abortHandoff(messageUuid);', 'unregisterSlot(procId);', 'return res.status(500)']);
   // r223:泵要用 noteLifecycle 的返回推 queue-lifecycle(接口 3.6),写法改成取返回值。
-  seq('for await (const m of q) {', ["const lifecycle = m.type === 'command_lifecycle' ? noteLifecycle(m) : null;", 'slot.sessionId = m.session_id;', 'registerLedgerSlot(procId, slot);']);
+  seq('for await (const m of queryWithOnFailureRetry()) {', ["const lifecycle = m.type === 'command_lifecycle' ? noteLifecycle(m) : null;", 'slot.sessionId = m.session_id;', 'registerLedgerSlot(procId, slot);']);
   seq('if (lastResultLine) maybeBroadcastTurnComplete(slot, lastResultLine);', ['noteSlotEnded(procId, { aborted: abort.signal.aborted, at: Date.now() });', 'unregisterSlot(procId);', 'finishSlot(slot, procId);']);
 });
 

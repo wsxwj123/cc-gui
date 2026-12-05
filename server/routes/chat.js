@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { spawn, execFileSync } from 'child_process';
-import { dirname, join as pathJoin, isAbsolute, parse as pathParse } from 'node:path';
+import { dirname, join as pathJoin, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, statSync, writeFileSync, unlinkSync, readdirSync, watch, existsSync, mkdirSync, rmSync, createReadStream } from 'node:fs';
 import { readFile, readdir, access } from 'node:fs/promises';
@@ -11,7 +11,7 @@ import { query, AbortError } from '@anthropic-ai/claude-agent-sdk';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence } from '../services/session-reader.js';
 import { dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
-import { buildAlwaysAllowUpdates, buildDirAuthUpdates } from '../utils/permission-rules.js';
+import { buildAlwaysAllowUpdates, formatPermissionRule, resolveDirAuthTarget } from '../utils/permission-rules.js';
 import { stripInheritedProviderEnv } from '../utils/provider-env.js';
 import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce } from '../utils/claude-resolver.js';
 import { winCmdSpawnSpec, spawnViaCmdExe } from '../utils/win-cmd.js';
@@ -39,6 +39,8 @@ export { cleanChildEnv, stripHostClaudeEnv };
 import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWithoutLifecycle, registerSlot, unregisterSlot, withdrawUuidsOfSlot, withdrawPendingOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf, handoffStateOf, sessionHandoffs, withdrawUuids as withdrawSessionUuids } from '../services/handoff-ledger.js';
 import { liveRegistration } from '../services/cli-session-registry.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
+import { DANGEROUS_BASH, NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, nativeModeHookDecision } from '../utils/perm-shared.js';
+import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 
 // T2: 回合完成 WS 通知。前端切走会话时 SSE fetch 已被 abort(I4 渲染隔离的
@@ -835,7 +837,7 @@ const WRITE_CLASS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
 // 危险 Bash 命令服务端权威判定(原只在 client/useWebSocket.js 一份,注释指向的
 // server/hooks/permission-bridge.js 早已删除 → G3 完全单端化:客户端离线/多设备
 // 状态异常时危险命令无人拦。挪到服务端 canUseTool = 权威兜底,客户端那份只做红卡渲染)。
-const DANGEROUS_BASH = /\brm\s+-[a-z]*[rf]|\brm\s+--(recursive|force)|\bgit\s+clean\s+-[a-z]*f|\bgit\s+push\b[^\n]*(--force|\s-f\b)|\bgit\s+reset\s+--hard\b|\bgit\s+branch\s+-D\b|\bfind\b[^\n]*-delete\b|\bshred\b|\bdrop\s+(table|database)\b|\btruncate\b|\bmkfs\b|\bdd\s+if=[^\n]*of=\/dev|>\s*\/dev\/sd|[|]\s*(sudo\s+)?(ba)?sh\b|\bnpm\s+(i|install|add)\b|\bpnpm\s+(i|install|add)\b|\byarn\s+(add|install)\b|\bpip[23]?\s+install\b|\bbrew\s+install\b|\bsudo\b|\b(del|erase)\b[^\n]*\/[sq]|\brd\b[^\n]*\/s|\brmdir\b[^\n]*\/s|\bremove-item\b[^\n]*-(recurse|force)|\bformat\s+[a-z]:/i;
+// r225:正则挪进 server/utils/perm-shared.js(前后端共用一份,拆成文件破坏项与其余项,合起来与原正则逐项相同)。
 function isDangerousBash(toolName, input) {
   return toolName === 'Bash' && DANGEROUS_BASH.test(String(input?.command || ''));
 }
@@ -1352,6 +1354,8 @@ function mcpAutoApproved(toolName) {
 // 杜绝两份判定漂移。客户端不再按本地 mode 抢答(多端 localStorage 缓存过期互抢的根因)。
 // 返回:{ decision:'allow', authorizeDir? } 自动放行 / { decision:'deny', reason } 自动拒绝 /
 // null = 需要用户决定(弹卡/留卡)。
+// 「不打扰」档拒绝的中文原因:canUseTool 时代的自动拒绝、切档重裁、界面拒绝行(App.jsx 对命令行原生拒绝显示同一句)共用。
+export const DONT_ASK_DENY_REASON = DONT_ASK_DENY_TEXT; // 文案与界面拒绝行共用 server/utils/cli-strings.js
 const EXIT_PLAN_DENY_REASON = '用户已切出规划模式。请勿继续规划或再次调用 ExitPlanMode，直接简要总结并结束本回合；用户将以新模式重新发起请求。';
 export function autoDecide(mode, toolName, input, boundary, { thirdParty = false } = {}) {
   // 提问卡永远等人;计划确认卡只在 plan 档等人 —— 已切出 plan 直接 deny(U5 上收服务端)。
@@ -1391,7 +1395,7 @@ export function autoDecide(mode, toolName, input, boundary, { thirdParty = false
   // 读同样要人点头,不打扰不等于自动扩权。
   if (mode === 'dontAsk') {
     if ((READ_CLASS.has(toolName) || mcpAutoApproved(toolName)) && !boundary) return { decision: 'allow' };
-    return { decision: 'deny', reason: '当前为「不打扰」档:未预授权的操作一律拒绝。切换权限档位后重试。' };
+    return { decision: 'deny', reason: DONT_ASK_DENY_REASON };
   }
   // 危险 Bash 强制弹卡,放在 acceptEdits 自动放行【之前】(bypass 除外,上面已放行)。
   if (isDangerousBash(toolName, input)) return null;
@@ -1661,6 +1665,8 @@ function runEntryRecheck(entry) {
 // PreToolUse 守卫(审计 S1):只能拒绝,不能借返回值跳过下面第三方 auto 的审核;卡住也不能拖住工具调用。
 const PRE_TOOL_USE_GUARD_TIMEOUT_MS = 2000;
 const GUARD_TIMED_OUT = Symbol('guard-timed-out');
+// r225:守卫抛错或 2 秒没结果。原生三档下按拒绝处理(命令行不再调 canUseTool),其余档沿用「按没挂接」。
+const GUARD_FAILED = Symbol('guard-failed');
 let preToolUseGuardLastTimeoutAt = null;
 /** 最近一次 PreToolUse 守卫超时(2 秒没给结果)的时刻,ISO 字符串或 null(跨会话模块并入 nativeGuard.lastFailureAt)。 */
 export const preToolUseGuardTimeoutAt = () => preToolUseGuardLastTimeoutAt;
@@ -1685,38 +1691,167 @@ async function runPreToolUseGuard(slot, input, toolUseID) {
     if (out === GUARD_TIMED_OUT) {
       preToolUseGuardLastTimeoutAt = new Date().toISOString();
       console.warn(`[r151b] PreToolUse 守卫 ${PRE_TOOL_USE_GUARD_TIMEOUT_MS}ms 没给结果,按检查失效处理(既有判定照常)`);
-      return null;
+      return GUARD_FAILED;
     }
     return guardDenyOutput(out);
   } catch (e) {
-    console.warn(`[r151b] PreToolUse 守卫出错,按没挂接处理:${e?.message || e}`);
-    return null;
+    console.warn(`[r151b] PreToolUse 守卫出错:${e?.message || e}`);
+    return GUARD_FAILED;
   } finally {
     clearTimeout(timer);
   }
 }
 
-// r151a T-Y10 ②:PreToolUse 回调。判定规则在 services/auto-audit.js(thirdPartyAutoPreToolUse);档位读 slot.guiMode
-// (可被中途切档改)。整体 try/catch:判定出错时第三方按询问处理(不放行),官方照旧 continue,并记一行日志(R-Y13)。
-// r151b:最前面是守卫挂接位(没挂接 = 跳过)。
-export function makePreToolUseHook(slot) {
-  return async (input, toolUseID) => {
-    if (runtimeHooks.preToolUse) {
-      const guarded = await runPreToolUseGuard(slot, input, toolUseID);
-      if (guarded) return guarded;
+// r225:执行前检查(PreToolUse 进程内回调,方案 9.1)。原生三档(接受编辑 / 不打扰 / 放任)下命令行在自己的规则里放行时不再调 canUseTool,
+// CC-GUI 要保住的都在这里:依次 ①跨会话守卫(挂接位,没挂接 = 跳过)②提权守卫 ③第三方自动档规则(services/auto-audit.js)
+// ④原生三档规则(utils/perm-shared.js 的 nativeModeHookDecision)。档位读 slot.guiMode(可被中途切档改)。
+// ②–④ 抛错:接受编辑档转询问,第三方照旧按询问,其余交给命令行(与所选档一致)。每个返回形态由 check-r225-native-hook 逐字钉住:
+// 形态写错会被命令行当成空答复而放行。
+export const PRE_TOOL_USE_MATCHER_TIMEOUT_S = 30;
+// r225 安全:全局可读的只读允许规则。「//」开头是绝对路径写法,「//**」= 本机任意绝对路径;只放行读取工具,写入照常按工作区边界询问。
+export const GLOBAL_READ_ALLOW_RULE = 'Read(//**)';
+export const HOOK_REASON_XS_GUARD_FAILED = '跨会话检查没有完成,本次调用未执行';
+export const HOOK_REASON_RULES_ERROR = '执行前检查出错,需要确认';
+export const HOOK_REASON_ELEVATION = '命令行报告的权限档位比界面宽';
+export const HOOK_REASON_TIMEOUT = '执行前检查超时,本次调用未执行';
+const hookOutput = (decision, reason) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reason } });
+
+// 执行前检查拒绝时命令行不发 permission_denied(实测),工具结果只有英文前缀加原因。合成一条拒绝事件,对话里才有中文拒绝行;
+// 形状与 canUseTool 自动拒绝那条相同,客户端按 tool_use_id 去重。拒绝行不落盘:重开会话后消失,工具结果里的原因仍在。
+// 合成失败绝不能让回调抛错:回调抛错在没开 onFailure 的命令行上等于放行。
+function deliverHookDenial(slot, toolName, toolUseID, reason) {
+  try {
+    deliverLine(slot, JSON.stringify({
+      type: 'system', subtype: 'permission_denied', tool_name: toolName || '', tool_use_id: toolUseID || '',
+      decision_reason_type: 'hook', message: reason, session_id: slot.sessionId || '', uuid: randomUUID(),
+    }));
+  } catch (e) {
+    console.warn(`[r225] 合成拒绝行失败:${e?.message || e}`);
+  }
+}
+function hookDeny(slot, mode, toolName, toolUseID, reason) {
+  console.warn(`[r225] 执行前检查拒绝 ${toolName || '?'}(档位 ${mode}):${reason}`);
+  deliverHookDenial(slot, toolName, toolUseID, reason);
+  return hookOutput('deny', reason);
+}
+// 回调的 signal 中止有两种来源:超过 matcher 时限(命令行不执行这次调用),或停止 / 打断 / 进程退出。只有前者补拒绝行。
+function slotStopping(slot) {
+  return !!(slot.runtimeTurn?.stopRequested || slot.turnRecord?.stopRequested || slot.abort?.signal?.aborted || slot.closing || slot.exitCode != null);
+}
+function watchHookTimeout(slot, signal, toolName, toolUseID) {
+  if (!signal || typeof signal.addEventListener !== 'function') return () => {};
+  const onAbort = () => {
+    if (slotStopping(slot)) return;
+    console.warn(`[r225] 执行前检查超过 ${PRE_TOOL_USE_MATCHER_TIMEOUT_S} 秒,本次调用未执行(${toolName || '?'})`);
+    deliverHookDenial(slot, toolName, toolUseID, HOOK_REASON_TIMEOUT);
+  };
+  if (signal.aborted) { onAbort(); return () => {}; }
+  signal.addEventListener('abort', onAbort, { once: true });
+  return () => { try { signal.removeEventListener('abort', onAbort); } catch {} };
+}
+
+// 调用里的绝对文件路径(Write / Edit / MultiEdit / Read 用 file_path,NotebookEdit 用 notebook_path);认不出返回 null。
+function inputFilePath(input) {
+  const p = input && typeof input === 'object' ? (input.file_path ?? input.notebook_path) : null;
+  return typeof p === 'string' && p && isAbsolute(p) ? p : null;
+}
+// 档位读出错(取值器抛错)按「认不出档位」处理:不算原生档,规则阶段走出错分支。
+function readGuiMode(slot) {
+  try { return { mode: slot.guiMode, error: null }; } catch (e) { return { mode: null, error: e }; }
+}
+
+async function preToolUseDecision(slot, input, toolUseID) {
+  const toolName = input?.tool_name;
+  if (runtimeHooks.preToolUse) {
+    const guarded = await runPreToolUseGuard(slot, input, toolUseID);
+    const { mode } = readGuiMode(slot); // 守卫等过 2 秒,档位读等它之后的
+    if (guarded === GUARD_FAILED) {
+      if (NATIVE_GUI_MODES.has(mode)) return hookDeny(slot, mode, toolName, toolUseID, HOOK_REASON_XS_GUARD_FAILED);
+    } else if (guarded) {
+      deliverHookDenial(slot, toolName, toolUseID, guarded.hookSpecificOutput.permissionDecisionReason);
+      return guarded;
     }
+  }
+  const { mode, error: modeError } = readGuiMode(slot);
+  try {
+    if (modeError) throw modeError;
+    // 提权守卫:命令行报告的档位比界面宽(子代理调用时报父档)。界面为不打扰档拒绝,其余询问。
+    if (isCliModeWider(input?.permission_mode, mode)) {
+      console.warn(`[r225] 提权守卫:命令行报告档位 ${input.permission_mode},界面 ${mode}(${toolName || '?'})`);
+      if (mode === 'dontAsk') return hookDeny(slot, mode, toolName, toolUseID, HOOK_REASON_ELEVATION);
+      return hookOutput('ask', HOOK_REASON_ELEVATION);
+    }
+    const thirdParty = thirdPartyAutoPreToolUse({
+      thirdParty: slot.thirdPartyProvider === true,
+      mode,
+      dangerous: isDangerousBash(toolName, input?.tool_input),
+    });
+    if (thirdParty) return thirdParty;
+    if (!NATIVE_GUI_MODES.has(mode)) return { continue: true };
+    const pa = slot.sessionAutoAllow;
+    const rule = nativeModeHookDecision({
+      mode, toolName, toolInput: input?.tool_input,
+      mcpAutoApproved: mcpAutoApproved(String(toolName || '')),
+      preAllowed: !!(pa && pa.hook === runtimeHooks.sessionOptions && pa.names?.has(toolName)),
+    });
+    return rule ? hookOutput(rule.decision, rule.reason) : { continue: true };
+  } catch (e) {
+    console.warn(`[r225] 执行前检查规则阶段出错(档位 ${mode}):${e?.message || e}`);
+    if (mode === 'acceptEdits') return hookOutput('ask', HOOK_REASON_RULES_ERROR);
+    return slot.thirdPartyProvider === true ? thirdPartyAutoAskOutput() : { continue: true };
+  }
+}
+
+export function makePreToolUseHook(slot) {
+  return async (input, toolUseID, hookOpts) => {
+    // 提问工具一律不表态(9.10 第 2 条):不打扰档由原生拒绝,另两档原生照常调 canUseTool 弹提问卡。
+    if (input?.tool_name === 'AskUserQuestion') return { continue: true };
+    const unwatch = watchHookTimeout(slot, hookOpts?.signal, input?.tool_name, toolUseID);
     try {
-      const out = thirdPartyAutoPreToolUse({
-        thirdParty: slot.thirdPartyProvider === true,
-        mode: slot.guiMode,
-        dangerous: isDangerousBash(input?.tool_name, input?.tool_input),
-      });
-      return out || { continue: true };
-    } catch (e) {
-      console.warn(`[r151a] PreToolUse 判定出错,按询问处理:${e?.message || e}`);
-      return slot.thirdPartyProvider === true ? thirdPartyAutoAskOutput() : { continue: true };
+      return await preToolUseDecision(slot, input, toolUseID);
+    } finally {
+      unwatch();
     }
   };
+}
+
+// r225:onFailure:'block' 按能力开(方案 9.1「兜底与能力探测」)。命令行不支持时开发包拒绝起会话,所以不能先开后探:
+// 起进程后读 initializationResult().hook_on_failure_supported,按命令行身份记下(路径 + 文件大小与修改时间,换版本即变),
+// 之后用同一个命令行新起的进程才加。
+const hookOnFailureSupport = new Map();
+function cliIdentityKey(claudePath) {
+  if (!claudePath) return '(bundled)';
+  try { const st = statSync(claudePath); return `${claudePath}|${st.size}|${st.mtimeMs}`; } catch { return null; }
+}
+export function hookOnFailureKnownSupported(claudePath) {
+  const key = cliIdentityKey(claudePath);
+  return key != null && hookOnFailureSupport.get(key) === true;
+}
+// r225 第 21 条:开发包在命令行的启动握手没确认支持 onFailure 时拒绝起会话的报错(开发包 0.3.318 原文)。
+export const HOOK_ON_FAILURE_REJECTED_RE = /does not honor onFailure on hook matchers/;
+// 带 onFailure 起进程时,第一条消息等启动握手成功之后才交给命令行:握手失败(开发包拒绝起会话)时消息还留在输入队列里,
+// 去掉 onFailure 重起时原样交给新进程,不会丢、也不会被旧进程先读走。setInit 收握手结果(没有这个接口时直接放行)。
+// 作废的视图不再取消息,它收尾时也不关输入队列。
+export function makeInitGatedInput(source) {
+  let resolveReady;
+  const ready = new Promise((r) => { resolveReady = r; });
+  let dead = false;
+  return {
+    setInit(p) { Promise.resolve(p).then(() => resolveReady(true), () => { dead = true; resolveReady(false); }); },
+    iterable: {
+      [Symbol.asyncIterator]() { return this; },
+      async next() {
+        if (!(await ready) || dead) return { value: undefined, done: true };
+        return source.next();
+      },
+      return() { return dead ? Promise.resolve({ value: undefined, done: true }) : source.return(); },
+    },
+  };
+}
+export function noteHookOnFailureSupport(claudePath, initResult) {
+  const key = cliIdentityKey(claudePath);
+  if (key == null) return;
+  hookOnFailureSupport.set(key, initResult?.hook_on_failure_supported === true);
 }
 
 // 导出仅为可单测(r151a 审查 M1:第三方 auto 上交的请求带 mustPrompt)。
@@ -1731,10 +1866,23 @@ export function makeCanUseTool(slot) {
     if (preAllowed && preAllowed.hook === runtimeHooks.sessionOptions && preAllowed.names.has(toolName)) {
       return { behavior: 'allow', updatedInput: input };
     }
-    const boundary = typeof opts.blockedPath === 'string' && opts.blockedPath ? opts.blockedPath : null;
-    const ask = () => requestPermission({
+    // r225:decisionReasonType(命令行为什么问,开发包类型声明里没有、运行时有)记进挂起记录,切档重裁据此认「原因不明」的请求。
+    const decisionReasonType = typeof opts.decisionReasonType === 'string' && opts.decisionReasonType ? opts.decisionReasonType : null;
+    // r225:命令行对工作区外的写文件(Write / Edit 等)不给 blockedPath,只给 decisionReasonType='workingDir'(2.1.334 实测)。
+    // 「接受编辑」档据此取调用里的绝对文件路径当越界路径,弹工作区外路径卡;「授权此目录」回 addDirectories@session。其余档位不变。
+    const boundary = (typeof opts.blockedPath === 'string' && opts.blockedPath ? opts.blockedPath : null)
+      || (decisionReasonType === 'workingDir' && readGuiMode(slot).mode === 'acceptEdits' ? inputFilePath(input) : null);
+    // r225 安全修复三:「授权此目录」实际授权的目录(命令行建议优先,否则规范化推出);根目录、家目录及其上级不允许整体授权。放进挂起记录给卡片显示。
+    const dirAuth = boundary ? resolveDirAuthTarget({ blockedPath: boundary, toolName, cwd: slot.cwd, suggestions: opts.suggestions, home: homedir() }) : null;
+    // r225 第 20c 条:「始终允许」要写的规则弹卡前算好(命令行建议优先,否则按工具回落;写文件类为这个文件的路径规则),
+    // 放进挂起记录给卡片显示,允许时原样回传;算不出规则的卡不给「始终允许」。
+    const alwaysUpdates = buildAlwaysAllowUpdates(toolName, input, opts.suggestions, { cwd: slot.cwd });
+    const alwaysRules = alwaysUpdates.flatMap((u) => u.rules.map(formatPermissionRule)).filter(Boolean);
+    const withAlways = (noAlways) => (noAlways || !alwaysRules.length ? { noAlways: true } : { alwaysRules });
+    const ask = (extra = {}) => requestPermission({
       toolName, toolInput: input, sessionId: slot.sessionId, cwd: slot.cwd,
       blockedPath: boundary, decisionReason: opts.decisionReason || null, toolUseID: opts.toolUseID || null,
+      decisionReasonType, ...(dirAuth ? { authDirs: dirAuth.dirs, authDirRefused: dirAuth.refused } : {}), ...extra,
       // r151a 审查 M1:第三方 auto 档上交的调用(含审核连拦后上交)必须弹卡,前端白名单不得代为放行。按发请求时的档位判。
       mustPrompt: thirdPartyAutoMustPrompt({ thirdParty: slot.thirdPartyProvider === true, mode: slot.guiMode }),
     });
@@ -1746,14 +1894,16 @@ export function makeCanUseTool(slot) {
     const allowResult = (r, { allowAlways = true } = {}) => {
       const out = { behavior: 'allow', updatedInput: (r.updatedInput && typeof r.updatedInput === 'object') ? r.updatedInput : input };
       const updates = [];
-      if (allowAlways && r.always) {
-        updates.push(...buildAlwaysAllowUpdates(toolName, input, opts.suggestions));
+      if (allowAlways && r.always && alwaysUpdates.length) {
+        updates.push(...alwaysUpdates);
         out.decisionClassification = 'user_permanent';
       }
       if (boundary && r.authorizeDir) {
-        let isDir = null;
-        try { isDir = statSync(boundary).isDirectory(); } catch {}
-        updates.push(...buildDirAuthUpdates(boundary, { permanent: r.authorizeDir === 'permanent', isDir }));
+        if (!dirAuth || dirAuth.refused) {
+          console.warn(`[r225] 「授权此目录」的目录是根目录、家目录或其上级(或推不出),不回传目录授权,按仅本次允许处理:${toolName} ${(dirAuth?.dirs || []).join(', ') || boundary}`);
+        } else {
+          updates.push({ type: 'addDirectories', directories: [...dirAuth.dirs], destination: r.authorizeDir === 'permanent' ? 'userSettings' : 'session' });
+        }
       }
       if (updates.length) {
         out.updatedPermissions = updates;
@@ -1791,8 +1941,20 @@ export function makeCanUseTool(slot) {
       const refineReason = r.reason || '用户要求修改计划';
       return { behavior: 'deny', message: `${refineReason}\n\n请根据以上反馈修订计划,然后再次调用 ExitPlanMode 重新提交修订后的计划等待用户确认。在计划获批前不要开始执行实际改动。` };
     }
-    // mode 相关自动裁决统一走 autoDecide(与切档重裁共用一份判定,详见其注释)。
     const mode = slot.guiMode;
+    // r225:原生三档(接受编辑 / 不打扰 / 放任)的放行与拒绝由命令行和执行前检查裁决;能走到这里的都要问人(命令行询问,
+    // 或执行前检查返回 ask),不经 autoDecide。「接受编辑」档的删除 / 危险命令强制确认:卡上没有「始终允许」,会话白名单不能代答
+    // (应答接口只认带用户点击标记的应答)。执行前检查的卡没有命令行建议时也不给「始终允许」。
+    if (NATIVE_GUI_MODES.has(mode)) {
+      const dangerous = isDangerousBash(toolName, input);
+      const forcedConfirm = mode === 'acceptEdits' && isConfirmCommand(toolName, input);
+      const hasSuggestions = Array.isArray(opts.suggestions) && opts.suggestions.length > 0;
+      const nativeNoAlways = forcedConfirm || dangerous || (decisionReasonType === 'hook' && !hasSuggestions);
+      const r = await ask({ forcedConfirm, ...withAlways(nativeNoAlways) });
+      if (r.decision === 'allow') return allowResult(r, { allowAlways: !nativeNoAlways });
+      return { behavior: 'deny', message: r.reason || (forcedConfirm || dangerous ? '用户拒绝执行该命令' : '用户拒绝执行该工具') };
+    }
+    // 其余档位(逐步确认 / 规划 / 自动)的自动裁决统一走 autoDecide(与切档重裁共用一份判定,详见其注释)。
     const verdict = autoDecide(mode, toolName, input, boundary, { thirdParty: slot.thirdPartyProvider === true });
     if (verdict) {
       if (verdict.decision === 'allow') {
@@ -1819,7 +1981,7 @@ export function makeCanUseTool(slot) {
     // 规划期不留跨会话授权;危险命令写下 allow 规则会让 CLI 规则层直接放行绕过 G3 强拦)。
     const noAlways = isDangerousBash(toolName, input)
       || (mode === 'plan' && (WRITE_CLASS.has(toolName) || toolName === 'Bash'));
-    const r = await ask();
+    const r = await ask(withAlways(noAlways));
     if (r.decision === 'allow') return allowResult(r, { allowAlways: !noAlways });
     const fallbackReason = (mode === 'plan' && WRITE_CLASS.has(toolName)) ? '规划模式下该写入被拒绝'
       : (mode === 'plan' && toolName === 'Bash') ? '规划模式下该命令被拒绝'
@@ -2490,9 +2652,10 @@ export function isSelfAbortError(err, signal) {
   return err?.name === 'AbortError';
 }
 
-// GUI 六档 → SDK 三值:plan / auto 有专属值,其余(含 dontAsk)落 default,放行与弹窗由 canUseTool 按 guiMode 裁决。
+// r225:GUI 六档原样传给命令行(接受编辑 / 不打扰 / 放任改用原生档位,放行、询问、拒绝由命令行按自己的规则判;CC-GUI 要保住的
+// 删除确认、MCP 自动执行名单、提权守卫放进执行前检查 makePreToolUseHook)。认不出的值落 default(VALID_PERMISSION_MODES 之外的不会到这里)。
 // 单一定义:spawn、切档热切、r151g 消息档位覆盖三处共用,别各写一套。
-const sdkModeForGuiMode = (guiMode) => (guiMode === 'plan' ? 'plan' : guiMode === 'auto' ? 'auto' : 'default');
+const sdkModeForGuiMode = (guiMode) => (VALID_PERMISSION_MODES.has(guiMode) ? guiMode : 'default');
 
 // r193:交给命令行之前,把附件段里上传目录内的图片读成图片块(server/utils/image-attach-inline.js)。
 // 分两步,让不读图的消息不多出任何等待(调用处只在 plan.read 为真时才 await 读图,否则直接用 plan):
@@ -2762,18 +2925,11 @@ async function handleChatPost(req, res) {
   // (addDirectories 经 updatedPermissions 回传,session 级或永久写 settings.json)。
   // CO-1:① 用 homedir() 而非 process.env.HOME——Windows 上 HOME 为空(它用 USERPROFILE),
   //   原写法导致 Windows 家目录都没加进可读范围,读任何本地文件都被挡。
-  //   ② globalRead 时直接放开整盘"读"(posix 加 '/';win 加 cwd/home 所在盘根)——这是本地单用户
-  //   工具,用户明确要读本机文件;写入仍走 canUseTool(默认模式弹卡),故只放宽读、不放宽写,安全。
+  //   ② r225 安全:全局可读不再把盘根、家目录放进 additionalDirectories。原生「接受编辑」档对可访问目录里的编辑
+  //   (写文件、重定向、cp、mv、mkdir)一律直接放行,放进根目录等于整盘可写;进程又跨回合切档复用,任何档位起进程都不能放。
+  //   改用只读允许规则 GLOBAL_READ_ALLOW_RULE(见下方 options.allowedTools),写入照常按工作区边界询问。
+  //   用户自己加的目录(addDirs)、本会话「授权此目录」照旧按目录传。
   const dirSet = new Set();
-  if (globalRead) {
-    dirSet.add(homedir());
-    if (process.platform === 'win32') {
-      try { const r = pathParse(workingDir).root; if (r) dirSet.add(r); } catch {}
-      try { const r = pathParse(homedir()).root; if (r) dirSet.add(r); } catch {}
-    } else {
-      dirSet.add('/');
-    }
-  }
   if (Array.isArray(addDirs)) {
     for (const d of addDirs) if (typeof d === 'string' && isAbsolute(d)) dirSet.add(d);
   }
@@ -3357,6 +3513,9 @@ async function handleChatPost(req, res) {
     // 老 CLI(2.1.191)收到这个未知键实测不报错,故不设版本门。
     perTaskStopAffordance: true,
     permissionMode: sdkPermMode,
+    // r225:每个会话起进程都带全部放行能力,回合中切到「放任」立即生效(不带时命令行拒绝切档)。工作区设置与子代理设置抬不高档位
+    // (方案 9.6 G1–G3 实测);剩下的途径「始终允许」回传切档建议已由 buildAlwaysAllowUpdates 白名单关掉,另有执行前检查的提权守卫。
+    allowDangerouslySkipPermissions: true,
     canUseTool: makeCanUseTool(slot),
     // MCP 服务器要用户填表(elicitation)。走与授权卡同一张挂起表 → 停止/进程退出的清卡
     // 对它天然生效。不自设超时:撤单权在 MCP 服务器(默认 60s),到点经 opts.signal 撤卡。
@@ -3379,7 +3538,8 @@ async function handleChatPost(req, res) {
     // TS 无实质作用(官方那条"需 dummy hook"只针对 Python)。保留作无害保险(保持流活性)。
     hooks: {
       // r151a T-Y10 ②:第三方 auto 档下命中危险命令规则的 Bash → ask(交给 canUseTool 弹卡);其余照旧 continue。
-      PreToolUse: [{ hooks: [makePreToolUseHook(slot)] }],
+      // r225:原生三档的执行前检查也在这个回调里(见 makePreToolUseHook);时限 30 秒,超时命令行不执行这次调用。
+      PreToolUse: [{ hooks: [makePreToolUseHook(slot)], timeout: PRE_TOOL_USE_MATCHER_TIMEOUT_S }],
       // 曾在此注册 TeammateIdle hook 广播「待命」态。实测(SDK 0.3.191 / claude 2.1.220,
       // 含命名 agent + SendMessage 排队 + 长任务三组 probe)全程零触发:二进制里该 hook 被
       // in-process teammate 的 AsyncLocalStorage 上下文门控,SDK 起的 local_agent 走的是
@@ -3418,6 +3578,8 @@ async function handleChatPost(req, res) {
   // 手动禁用的 MCP 工具:模型这一回合看不到它们(解决 paper-search crossref 噪音等)。
   const disallowedMcpTools = buildDisallowedMcpTools();
   if (disallowedMcpTools.length) options.disallowedTools = disallowedMcpTools;
+  // r225 安全:全局可读 = 只读允许规则(会话级,命令行参数来源),不放宽写。复用键里的 gr 照旧区分开关两种进程。
+  if (globalRead) options.allowedTools = [GLOBAL_READ_ALLOW_RULE];
   // 输入预测:每回合末 SDK 发一条 prompt_suggestion(在 result 之后,蹭父回合缓存;
   // 首轮/plan 模式/API 错误后 SDK 自己不发)。开启时消息泵的关流时序对应放宽。
   // 三态:用户显式 true/false 直接用,'auto' 按 provider 类别(第三方关、官方开)。
@@ -3433,6 +3595,8 @@ async function handleChatPost(req, res) {
   }
   const claudePath = resolveUserClaude();
   if (claudePath) options.pathToClaudeCodeExecutable = claudePath;
+  // r225:同一个命令行此前报过支持 onFailure 才加(见 hookOnFailureKnownSupported);回调出错或返回形态不合规时拦下这次调用。
+  if (hookOnFailureKnownSupported(claudePath)) options.hooks.PreToolUse[0].onFailure = 'block';
   // r106:一行日志钉死"这次到底由哪个 claude 在跑"(空 = SDK 自带的旧 CLI)。缓存命中率
   // 忽高忽低、快照 flag 加不加,全取决于它。每个路径只打一次,--version 异步探测。
   logSdkClaudeOnce(claudePath);
@@ -3463,8 +3627,20 @@ async function handleChatPost(req, res) {
   applySessionOptions(slot, options); // r151c:按会话挂工具(没挂接 = 跳过)
 
   let q;
+  // r225 第 21 条:带了 onFailure 时第一条消息等握手成功再交(见 makeInitGatedInput),握手被拒时可去掉它重起一次。
+  const hookBlockOn = () => (options.hooks?.PreToolUse || []).some((mm) => mm?.onFailure === 'block');
+  const startQuery = () => {
+    const gate = hookBlockOn() ? makeInitGatedInput(input.iterable) : null;
+    const qq = query({ prompt: gate ? gate.iterable : input.iterable, options });
+    let init = null;
+    try { init = qq.initializationResult?.() ?? null; } catch {}
+    if (gate) gate.setInit(init);
+    // r225:能力探测(不 await,不挡发送);探到的结果只影响之后新起的进程。
+    if (init) init.then((r) => noteHookOnFailureSupport(claudePath, r), () => {});
+    return qq;
+  };
   try {
-    q = query({ prompt: input.iterable, options });
+    q = startQuery();
     slot.query = q;
   } catch (err) {
     activeProcesses.delete(procId);
@@ -3683,6 +3859,8 @@ async function handleChatPost(req, res) {
   // 删成功后记下 { sessionId, detail }:进程在吐出任何事件之前就退出、POST 直接回 500 时,应答体带上它(页面接不上发送流)。
   let rewindStartPending = !!rewindPoint;
   let rewindClearedInfo = null;
+  // r225 第 20e 条:吐出 system/init 之前算起进程阶段(命令行拒收执行前检查设置、开发包拒绝起会话都在这一段)。
+  let cliStartPhase = true;
   const clearRewindOnStartFailure = async (detail, { deliver = true } = {}) => {
     if (!rewindStartPending) return;
     rewindStartPending = false;
@@ -3698,7 +3876,22 @@ async function handleChatPost(req, res) {
   (async () => {
     try {
       armStall();
-      for await (const m of q) {
+      // r225 第 21 条:开发包因 onFailure 拒绝起会话(这次的命令行没确认支持)→ 记下不支持、去掉 onFailure,用同一个输入队列重起一次。
+      // 只认起进程阶段的这一种报错;重起后的其余报错照旧走下面的 catch。
+      const queryWithOnFailureRetry = async function* () {
+        try {
+          yield* q;
+        } catch (e) {
+          if (!cliStartPhase || !hookBlockOn() || !HOOK_ON_FAILURE_REJECTED_RE.test(String(e?.message || ''))) throw e;
+          noteHookOnFailureSupport(claudePath, { hook_on_failure_supported: false });
+          for (const mm of options.hooks.PreToolUse) delete mm.onFailure;
+          console.warn(`[r225] 命令行没有确认支持执行前检查的 onFailure,已去掉后重起一次:${claudePath || '(bundled)'}`);
+          q = startQuery();
+          slot.query = q;
+          yield* q;
+        }
+      };
+      for await (const m of queryWithOnFailureRetry()) {
         armStall(); // 任何入站消息=上游还活着,重置静默计时
         noteTurnFirstLine(slot); // R13:进程开口了 = 初始化完成,撤掉 15s 超时表(每回合只认第一条)
         const line = JSON.stringify(m);
@@ -3716,6 +3909,7 @@ async function handleChatPost(req, res) {
           if (!slot.cliCapabilities.includes('msg_lifecycle_v1')) markLaterWithoutLifecycle(procId);
         }
         if (m.type === 'system' && m.subtype === 'init') rewindStartPending = false; // r217(接口 3.3):吐出 init 即过了启动阶段
+        if (m.type === 'system' && m.subtype === 'init') cliStartPhase = false; // r225 第 20e 条
         // r217(接口 3.3):这一轮收到 result 后复查回退点,无效即删(没有回退点文件时只做一次存在检查;启动阶段的错误结果由下面删回退点)
         if (m.type === 'result' && !rewindStartPending && slot.sessionId) void recheckRewindPointAfterResult(slot.sessionId);
         if (!slot.sessionId && m.type === 'system' && m.subtype === 'init' && m.session_id) {
@@ -3984,6 +4178,9 @@ async function handleChatPost(req, res) {
     } catch (e) {
       if (!isSelfAbortError(e, abort.signal)) {
         await clearRewindOnStartFailure(e?.message || String(e)); // r217(接口 3.3):启动阶段报错退出 → 删回退点、先发 cgui_rewind_cleared
+        // r225:命令行拒收执行前检查的设置时会话起不来,日志带上这份配置便于对照。第 20e 条:只在起进程阶段(吐出 init 之前)写;
+        // 会话中途出错不写这一行(报错正文可能是服务商返回的内容,不进 server.log)。
+        if (cliStartPhase) console.warn(`[r225] 会话进程出错,执行前检查配置 ${JSON.stringify({ timeout: options.hooks?.PreToolUse?.[0]?.timeout ?? null, onFailure: options.hooks?.PreToolUse?.[0]?.onFailure ?? null })}:${String(e?.message || e).slice(0, 200)}`);
         deliverLine(slot, JSON.stringify({ type: 'error', error: e?.message || String(e) }));
       }
     } finally {
@@ -4360,6 +4557,25 @@ function deliverModeMismatch(slot, payload) {
   deliverLine(slot, JSON.stringify({ type: 'system', subtype: 'mode_mismatch', ...payload }));
 }
 
+// r225:切档重裁(方案 9.3)。提问卡一律留着等人;计划确认卡照旧(切出规划即拒)。目标为放任:其余挂起全部放行
+// (不带目录授权:放任档越界目录不再记入本会话授权);不打扰:执行前检查规则判 allow 的放行,其余按不打扰档拒绝(这一档不该有等人的卡,
+// 原生对同类调用也是拒绝);接受编辑:全部留着(原生会怎么判由命令行定,强制确认卡更不能代答)。逐步确认、规划、自动照旧用 autoDecide;
+// 挂起记录缺 decisionReasonType 的(不知道命令行为什么问)按越界处理,不会被自动放行。返回值同 autoDecide。导出仅为可单测。
+const UNKNOWN_ASK_BOUNDARY = '(命令行询问原因未知,按越界处理)';
+export function rejudgePendingForMode(mode, r, { thirdParty = false } = {}) {
+  const toolName = r?.toolName;
+  if (toolName === 'AskUserQuestion') return null;
+  if (toolName === 'ExitPlanMode') return autoDecide(mode, toolName, r.toolInput, null);
+  if (mode === 'bypassPermissions') return { decision: 'allow' };
+  if (mode === 'dontAsk') {
+    const v = nativeModeHookDecision({ mode, toolName, toolInput: r.toolInput, mcpAutoApproved: mcpAutoApproved(String(toolName || '')) });
+    return v?.decision === 'allow' ? { decision: 'allow' } : { decision: 'deny', reason: DONT_ASK_DENY_REASON };
+  }
+  if (mode === 'acceptEdits') return null;
+  const boundary = r.blockedPath || (r.decisionReasonType ? null : UNKNOWN_ASK_BOUNDARY);
+  return autoDecide(mode, toolName, r.toolInput, boundary, { thirdParty });
+}
+
 export function permissionModeMismatch(guiMode, effective) {
   if (typeof effective !== 'string' || !effective) return null; // 旧版 CLI 不带该字段:不凭空判定
   if (guiMode !== 'auto' && guiMode !== 'plan') return null;
@@ -4405,7 +4621,7 @@ async function respondPermissionModeSwitch(res, sessionId, mode, switchKey) {
   const tpForRejudge = mode === 'auto' && !settingsProviderIsOfficial();
   if (delivered > 0 || attempted === 0) {
     try {
-      resolvePendingForSession(sessionId, (r) => autoDecide(mode, r.toolName, r.toolInput, r.blockedPath || null, { thirdParty: tpForRejudge }));
+      resolvePendingForSession(sessionId, (r) => rejudgePendingForMode(mode, r, { thirdParty: tpForRejudge }));
     } catch {}
   }
   // 有进程却一个都没收下 = 切档失败,如实回 409 带 CLI 原文(前端据此回滚档位并显示原因);

@@ -1,8 +1,9 @@
 // "本会话永远允许"白名单能否代为放行一条权限请求。三处共用:实时广播(useWebSocket)、挂载补拉(PermissionPrompt)、
 // 勾选白名单时对同会话同工具挂起请求的批量补扫(PermissionPrompt.whitelistAndAllow,经 batchWhitelistTargets)。
-// 不吃白名单:越界访问(blockedPath,沙箱边界不静默扩权);第三方「自动」档上交的调用(服务端标 mustPrompt,r151a 审查 M1)。
+// 不吃白名单:越界访问(blockedPath,沙箱边界不静默扩权);第三方「自动」档上交的调用(服务端标 mustPrompt,r151a 审查 M1);
+// r225 强制确认卡(服务端标 forcedConfirm:「接受编辑」档的删除确认,应答接口只认界面上点的)。
 export function sessionWhitelistAllows(req, whitelist) {
-  return Array.isArray(whitelist) && !!req && whitelist.includes(req.toolName) && !req.blockedPath && req.mustPrompt !== true;
+  return Array.isArray(whitelist) && !!req && whitelist.includes(req.toolName) && !req.blockedPath && req.mustPrompt !== true && req.forcedConfirm !== true;
 }
 
 // 勾选"本会话永远允许 X"时,哪些挂起请求可以随当前这条一并放行:同会话(draft 即 sessionId=null 不补扫,免串放行)、

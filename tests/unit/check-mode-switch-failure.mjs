@@ -12,7 +12,7 @@
 //   ② 部分成功 → 成功的 slot 字段落位、失败的进 failed;r151f:回 200 时被拒的可用进程被中止(failed 那一项带 aborted:true),档位字段仍不改;
 //   ③ 无匹配 slot(会话闲置)→ attempted 0(与"被拒"区分:它不是失败);
 //   ④ 已退出 / 无 query 的 slot 跳过;
-//   ⑤ sdkMode 映射仍只特判 plan/auto(dontAsk/bypass 不透传,批O 红线)。
+//   ⑤ sdkMode 映射:r225 起六档原样透传(接受编辑 / 不打扰 / 放任改用命令行原生档位,用户 2026-12-04 决定;批O 红线撤销)。
 // 外加路由层源码锚:全拒必须回 409 + CLI 原文,且失败时不得按新档重裁 pending。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -82,15 +82,15 @@ const rejecting = (over = {}) => slot({
   assert.equal(r.attempted, 0, '④已退出与无 query 的 slot 一律跳过');
 }
 
-// ⑤ sdkMode 映射:六档→三值,只特判 plan/auto(dontAsk/bypass 绝不透传给 SDK)
+// ⑤ sdkMode 映射:r225 起六档原样透传
 {
   const seen = [];
   const procs = new Map([[1, slot({ query: { setPermissionMode: async (v) => { seen.push(v); } } })]]);
   for (const m of ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']) {
     await applyPermissionModeToSlots(procs, 'sid-a', m);
   }
-  assert.deepEqual(seen, ['default', 'default', 'plan', 'auto', 'default', 'default'],
-    '⑤只有 plan/auto 原样透传,其余一律 default');
+  assert.deepEqual(seen, ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'],
+    '⑤六档原样透传');
 }
 
 // ── 路由层源码锚(恰好一处,防重复分支与被悄悄删掉)────────────────────────────

@@ -505,6 +505,9 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
 // 勾选后永久写入 settings.json,与 CLI /add-dir 及 permissions.additionalDirectories 同源)。
 function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hydrate, tabIndex }) {
   const [permanent, setPermanent] = useState(false);
+  // r225 安全修复三:服务端算好的「授权此目录」实际授权目录;根目录或家目录不允许整体授权(按钮不可点,只能仅本次允许)。
+  const authDirs = Array.isArray(req.authDirs) ? req.authDirs.filter((d) => typeof d === 'string' && d) : [];
+  const dirRefused = req.authDirRefused === true;
   const [collapsed, setCollapsed] = useState(false);   // r92 折叠态:只属于这张卡,见 CardBody
   const summary = String(req.blockedPath || ''); // 折叠态摘要:越界路径就是这张卡要裁决的对象
   useEffect(() => {
@@ -516,13 +519,14 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
       if (isEditableTarget(t)) return; // 口径统一在 utils/escAction.js
       if (e.key === 'Enter') {
         if (isActivatableTarget(t)) return; // 焦点在按钮 / 链接上:Enter 归控件自己(如「拒绝」的原生激活),不抢成肯定动作(r147 K3)
-        e.preventDefault(); onAuthorizeDir(req, permanent);
+        e.preventDefault();
+        if (!dirRefused) onAuthorizeDir(req, permanent); // r225:根目录 / 家目录不允许整体授权,Enter 不代点
       }
       else if (e.key === 'Escape') { e.preventDefault(); onResolve(req, 'deny'); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [hydrate, position, tabIndex, req, permanent, onResolve, onAuthorizeDir]);
+  }, [hydrate, position, tabIndex, req, permanent, onResolve, onAuthorizeDir, dirRefused]);
 
   return (
     <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
@@ -550,6 +554,12 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
           <div className="text-[11px] text-ink-faint">越界路径</div>
           <pre className="font-mono text-[12px] bg-rose-500/10 border border-rose-400/40 rounded px-2.5 py-2 whitespace-pre-wrap break-all text-ink mt-1">{String(req.blockedPath)}</pre>
         </div>
+        {authDirs.length > 0 && (
+          <div data-testid="boundary-auth-dir">
+            <div className="text-[11px] text-ink-faint">「授权此目录」将授权</div>
+            <pre className="font-mono text-[12px] bg-canvas-warm border border-canvas-deep rounded px-2.5 py-2 whitespace-pre-wrap break-all text-ink mt-1">{authDirs.join('\n')}</pre>
+          </div>
+        )}
         {renderInput(req.toolName, req.toolInput)}
       </CardBody>
       <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
@@ -574,9 +584,12 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
           className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
           title="仅放行本次调用，不扩大可访问范围"
         >仅本次允许</button>
+        {dirRefused && (
+          <span data-testid="boundary-auth-dir-refused" className="text-[11px] text-rose-600">不能整体授权根目录、家目录或家目录的上级目录,可仅本次允许</span>
+        )}
         <button
-          disabled={processing}
-          onClick={() => onAuthorizeDir(req, permanent)}
+          disabled={processing || dirRefused}
+          onClick={() => { if (!dirRefused) onAuthorizeDir(req, permanent); }}
           className="px-3 py-1.5 rounded-md text-[12px] font-medium text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 inline-flex items-center gap-1.5"
           title="Enter。未勾选永久时授权仅在本会话进程内有效"
         >
@@ -816,7 +829,10 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
   // 会被静默丢弃(写规则是 SDK canUseTool 的 updatedPermissions 专属),可点却不生效 = 骗人。
   // 并进 noAlways 而不是只藏 option:doAllow 也读这个值,判据分开写迟早漂移。
   // "本会话内允许"是前端白名单 + WS 自动放行,对后台代理照常有效,保留。
-  const noAlways = dangerous || planNoAlways || !!req.bgAgent;
+  // r225:服务端标 noAlways(执行前检查询问且没有建议)或 forcedConfirm(「接受编辑」档的删除确认)的卡同样不给「始终允许」。
+  const noAlways = dangerous || planNoAlways || !!req.bgAgent || req.noAlways === true || req.forcedConfirm === true;
+  // r225 第 20c 条:「始终允许」将写入的规则(服务端算好放进挂起记录),「记住」选中「始终允许」时显示在按钮上方。
+  const alwaysRules = Array.isArray(req.alwaysRules) ? req.alwaysRules.filter((r) => typeof r === 'string' && r) : [];
   const doAllow = () => {
     if (remember === 'session') onWhitelistAndAllow(req);
     else if (remember === 'always' && !noAlways) onAlwaysAllow(req);
@@ -891,6 +907,13 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
           >
             同时允许其他 {sameCount} 个会话的相同请求（{req.toolName}）
           </button>
+        </div>
+      )}
+      {remember === 'always' && !noAlways && alwaysRules.length > 0 && (
+        <div data-testid="always-rule-preview" className="px-4 py-1.5 text-[11px] text-ink-muted border-t border-canvas-deep break-all">
+          将写入权限规则:{alwaysRules.map((rule, i) => (
+            <span key={i}>{i > 0 && '、'}<span className="font-mono text-ink">{rule}</span></span>
+          ))}
         </div>
       )}
       <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
@@ -1087,6 +1110,8 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
       decision,
       reason,
       nonce: req.nonce,
+      // r225:界面上点卡片的应答一律带 userConfirmed;强制确认卡只认带它的应答(白名单 / 自动代答不经这里,也代答不了强制确认卡)。
+      userConfirmed: true,
       ...(updatedInput !== undefined ? { updatedInput } : {}),
       ...(extra || {}),
     });
@@ -1168,6 +1193,8 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
       && p.sessionId !== req.sessionId
       && paneSidSet.has(p.sessionId)
       && sameInputKey(p) === sameInputKey(req)
+      // r225:强制确认卡逐张由用户自己点,不随别的窗格一并裁决
+      && p.forcedConfirm !== true && req.forcedConfirm !== true
   );
   const resolveSame = async (req, decision) => {
     const others = matchesAcrossPanes(req);
@@ -1228,7 +1255,7 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
           hydrate={hydrate}
           tabIndex={tabIndex}
         />
-      ) : mine[0].blockedPath ? (
+      ) : mine[0].blockedPath && mine[0].forcedConfirm !== true ? ( /* r225 方案 9.10-11:强制确认卡一律按普通确认卡显示 */
         <BoundaryCard
           key={mine[0].id}
           req={mine[0]}

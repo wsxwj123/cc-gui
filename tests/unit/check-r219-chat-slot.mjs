@@ -117,7 +117,8 @@ await check('建 slot 只有一处;最后一次查现成 slot 到登记之间没
   const iSet = src.indexOf('activeProcesses.set(procId, slot);');
   const iPush = src.indexOf('input.push(userTurnMessage(turnContent, messageUuid));', iSet);
   const iAwait = src.indexOf('await slotProjectDirName(slot);', iSet);
-  const iQuery = src.indexOf('q = query({ prompt: input.iterable, options });', iSet);
+  // r225 第 21 条:启动命令行收进 startQuery()(定义里没有 await,在下面「只有一个 await」的范围内一并核),锚点跟着改。
+  const iQuery = src.indexOf('q = startQuery();', iSet);
   assert.ok(iGate > 0 && iGate < iSet && iSet < iPush && iPush < iAwait && iAwait < iQuery, JSON.stringify({ iGate, iSet, iPush, iAwait, iQuery }));
   assert.equal(code(src.slice(iGate, iSet)).indexOf('await'), -1, '查现成 slot 到登记之间不能有 await');
   assert.equal(code(src.slice(iSet, iQuery)).split('await').length - 1, 1, '登记到启动命令行之间只有取目录名这一个 await');
