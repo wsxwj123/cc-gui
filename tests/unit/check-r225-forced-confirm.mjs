@@ -11,9 +11,11 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const fakeHome = mkdtempSync(join(tmpdir(), 'cgui-r225-fc-home-'));
 const realHome = process.env.HOME;
+const realProfile = process.env.USERPROFILE;
 mkdirSync(join(fakeHome, '.claude', 'gui'), { recursive: true });
 writeFileSync(join(fakeHome, '.claude', 'gui', 'mcp-autoapprove.json'), JSON.stringify(['r225a']));
 process.env.HOME = fakeHome;
+process.env.USERPROFILE = fakeHome;
 
 const chat = await import(join(root, 'server/routes/chat.js'));
 const permMod = await import(join(root, 'server/routes/permissions.js'));
@@ -249,6 +251,7 @@ rmSync(wsDir, { recursive: true, force: true });
 console.warn = realWarn;
 server.close();
 process.env.HOME = realHome;
+if (realProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = realProfile;
 rmSync(fakeHome, { recursive: true, force: true });
 if (failed) { console.log(`check-r225-forced-confirm: ${failed} 项失败`); process.exit(1); }
 console.log('check-r225-forced-confirm: 全部通过');

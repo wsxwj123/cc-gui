@@ -13,9 +13,11 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 // mcpAutoApproved 读 <家目录>/.claude/gui/mcp-autoapprove.json:家目录指到临时目录(import chat.js 之前设好)。
 const fakeHome = mkdtempSync(join(tmpdir(), 'cgui-r225-hook-home-'));
 const realHome = process.env.HOME;
+const realProfile = process.env.USERPROFILE;
 mkdirSync(join(fakeHome, '.claude', 'gui'), { recursive: true });
 writeFileSync(join(fakeHome, '.claude', 'gui', 'mcp-autoapprove.json'), JSON.stringify(['r225a']));
 process.env.HOME = fakeHome;
+process.env.USERPROFILE = fakeHome;
 
 const chat = await import(join(root, 'server/routes/chat.js'));
 const shared = await import(join(root, 'server/utils/perm-shared.js'));
@@ -241,6 +243,7 @@ await check('第 21 条(源码锚):只在带了 onFailure 时走握手门;开发
   assert.ok(!/for await \(const m of q\) \{/.test(c), '主循环不再直接迭代 q');
 });
 process.env.HOME = realHome;
+if (realProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = realProfile;
 rmSync(fakeHome, { recursive: true, force: true });
 if (failed) { console.log(`check-r225-native-hook: ${failed} 项失败`); process.exit(1); }
 console.log('check-r225-native-hook: 全部通过');
