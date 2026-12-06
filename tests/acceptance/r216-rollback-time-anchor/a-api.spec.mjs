@@ -166,70 +166,43 @@ test('A5a 新增 400:裁剪的 prevPromptUuid 格式错 / 与 fromTimestamp 同�
   expect(bad, `A5a 不符之处:\n${bad.join('\n')}`).toEqual([]);
 }));
 
-// A5b:建检查点与挑快照的 400。
-test('A5b 新增 400:建检查点的三种错误(不拍快照、meta.json 不变)与挑快照的 uuid 格式错', withApiCtx(async (ctx) => {
-  const bad = [];
-  const metaFile = path.join(checkpointsDir(ctx.sid), 'meta.json');
-  const metaNow = () => { try { return fs.readFileSync(metaFile, 'utf8'); } catch { return null; } };
-  const dirNow = () => { try { return fs.readdirSync(checkpointsDir(ctx.sid)).sort().join(','); } catch { return null; } };
-  const metaBefore = metaNow(); const dirBefore = dirNow();
-  const base = { sessionId: ctx.sid, cwd: ctx.workspace, promptPreview: 'A5b', messageTimestamp: Date.now(), clientMessageId: 'a5b' };
-  const cases = [
-    ['messageUuid 大写', { messageUuid: newMsgUuid().toUpperCase() }, E_MSG_FMT],
-    ['prevPromptUuid 格式错', { messageUuid: newMsgUuid(), prevPromptUuid: 'bad id!' }, E_PREV_FMT],
-    ['只给 prevPromptUuid', { prevPromptUuid: 'ok-id' }, 'prevPromptUuid 只能与 messageUuid 一起给'],
+// A6:检查点(r228:条目改由接口 3.2.2 提供,旧的建 / 列 / 按时间挑快照的接口已按 3.2.6 停用)。
+test('A6a 「检查点」条目(接口 3.2.2):只列会话记录里有 file-history-snapshot 行的用户提问,最新在前,label 压掉连续空白后取前 80 字,ts 是提问行的时间(毫秒);没有备份的提问不列', async () => {
+  const mk = (sec) => new Date(Date.UTC(2026, 11, 6, 10, 0, sec)).toISOString();
+  const [u1, a1, u2, a2, u3, a3] = [rid(), rid(), rid(), rid(), rid(), rid()];
+  const longText = `A6a  很长\n的   提问 ${'字'.repeat(100)}`;
+  const snap = (id, sec) => ({ type: 'file-history-snapshot', messageId: id, snapshot: { messageId: id, trackedFileBackups: {}, timestamp: mk(sec) }, isSnapshotUpdate: false });
+  const ctx = seedSession(uniqueTag(), (c) => [
+    { type: 'summary', summary: 'A6a', leafUuid: a3 },
+    c.mk.user(c.u0, null, 'A6a 历史第一问(没有快照行)', mk(0)), c.mk.asst(c.a0, c.u0, 'R216 历史回复。', mk(1)),
+    snap(u1, 9), c.mk.user(u1, c.a0, 'A6a 第二问', mk(10)), c.mk.asst(a1, u1, '回复一', mk(11)),
+    c.mk.user(u2, a1, 'A6a 第三问(没有备份)', mk(30)), c.mk.asst(a2, u2, '回复二', mk(31)),
+    snap(u3, 59), c.mk.user(u3, a2, longText, mk(60)), c.mk.asst(a3, u3, '回复三', mk(61)),
+  ]);
+  try {
+    const r = await api('GET', `/api/sessions/${ctx.sid}/file-checkpoints?projectHash=${encodeURIComponent(ctx.hash)}`);
+    expect(r.status, `列条目状态(${r.text.slice(0, 200)})`).toBe(200);
+    expect(r.json, '条目:只有带快照行的两条,最新在前').toEqual({ ok: true, entries: [
+      { messageUuid: u3, ts: Date.parse(mk(60)), label: longText.replace(/\s+/g, ' ').trim().slice(0, 80) },
+      { messageUuid: u1, ts: Date.parse(mk(10)), label: 'A6a 第二问' },
+    ] });
+  } finally { requestAbort(ctx.workspaceName); }
+});
+
+test('A6b 旧检查点接口已停用(接口 3.2.6):建检查点、列检查点、按发送设备时间挑快照一律 410 CHECKPOINT_RETIRED,也不再建出检查点目录', withApiCtx(async (ctx) => {
+  const want = { ok: false, code: 'CHECKPOINT_RETIRED', error: '文件快照已改用命令行自己的备份，这个接口已停用' };
+  const calls = [
+    ['建检查点(带 2 分钟后的发送设备时间)', 'POST', '/api/checkpoints', { sessionId: ctx.sid, cwd: ctx.workspace, promptPreview: 'A6b', messageUuid: newMsgUuid(), messageTimestamp: Date.now() + 120_000, clientMessageId: 'a6b' }],
+    ['列检查点', 'GET', `/api/checkpoints/${ctx.sid}`],
+    ['按时间挑快照', 'GET', `/api/checkpoints/${ctx.sid}/resolve?${new URLSearchParams({ timestamp: new Date().toISOString(), text: 'A6b', before: 'true' })}`],
   ];
-  for (const [name, extra, msg] of cases) {
-    const r = await api('POST', '/api/checkpoints', { ...base, ...extra });
-    if (r.status !== 400 || JSON.stringify(r.json) !== JSON.stringify({ error: msg })) bad.push(`建检查点 ${name}:应 400 {error:'${msg}'},实际 ${r.status} ${r.text.slice(0, 160)}`);
-  }
-  if (metaNow() !== metaBefore) bad.push('被拒的建检查点请求之后 meta.json 应不变');
-  if (dirNow() !== dirBefore) bad.push(`被拒的建检查点请求之后检查点目录应不变(之前 ${dirBefore} 之后 ${dirNow()})`);
-  const rs = await api('GET', `/api/checkpoints/${ctx.sid}/resolve?uuid=${encodeURIComponent('bad id!')}`);
-  if (rs.status !== 400 || JSON.stringify(rs.json) !== JSON.stringify({ error: 'uuid 必须是 1 到 128 位字母、数字、_ 或 -' })) bad.push(`挑快照 uuid 格式错:应 400,实际 ${rs.status} ${rs.text.slice(0, 160)}`);
-  expect(bad, `A5b 不符之处:\n${bad.join('\n')}`).toEqual([]);
-}));
-
-// A6:检查点接口。
-const mkCp = async (ctx, extra, noteText) => {
-  fs.writeFileSync(ctx.note, noteText);
-  const r = await api('POST', '/api/checkpoints', { sessionId: ctx.sid, cwd: ctx.workspace, clientMessageId: `cm-${crypto.randomBytes(3).toString('hex')}`, messageTimestamp: Date.now(), ...extra });
-  expect(r.status, `建检查点应成功(${r.text.slice(0, 200)})`).toBe(200);
-  expect(r.json && r.json.ok, `建检查点应答 ok(${r.text.slice(0, 200)})`).toBe(true);
-  return r.json.sha;
-};
-const resolveCp = (ctx, q) => api('GET', `/api/checkpoints/${ctx.sid}/resolve?${new URLSearchParams(q)}`);
-
-test('A6a 带 messageUuid 建的检查点:列表带同名字段,按编号挑中 source:uuid,同编号多条取最后存的,编号没命中又不给时间 → 404', withApiCtx(async (ctx) => {
-  const [M1, M2] = [newMsgUuid(), newMsgUuid()];
-  const s1 = await mkCp(ctx, { promptPreview: 'A6a 一', messageUuid: M1, prevPromptUuid: 'prev-1' }, 'v1\n');
-  const s2 = await mkCp(ctx, { promptPreview: 'A6a 二', messageUuid: M2 }, 'v2\n');
-  const s3 = await mkCp(ctx, { promptPreview: 'A6a 三', messageUuid: M1 }, 'v3\n');
   const bad = [];
-  const list = await api('GET', `/api/checkpoints/${ctx.sid}`);
-  const arr = Array.isArray(list.json) ? list.json : (list.json && (list.json.entries || list.json.checkpoints)) || [];
-  const e1 = arr.find((e) => e.sha === s1); const e2 = arr.find((e) => e.sha === s2);
-  if (!e1) bad.push(`列表里应有第一条检查点 ${s1.slice(0, 7)};实际 ${list.text.slice(0, 200)}`);
-  else {
-    if (e1.messageUuid !== M1) bad.push(`列表条目 messageUuid 应为 ${M1},实际 ${e1.messageUuid}`);
-    if (e1.prevPromptUuid !== 'prev-1') bad.push(`列表条目 prevPromptUuid 应为 prev-1,实际 ${e1.prevPromptUuid}`);
+  for (const [name, method, url, body] of calls) {
+    const r = await api(method, url, body);
+    if (r.status !== 410 || JSON.stringify(r.json) !== JSON.stringify(want)) bad.push(`${name}:应 410 ${JSON.stringify(want)},实际 ${r.status} ${r.text.slice(0, 160)}`);
   }
-  if (e2 && 'prevPromptUuid' in e2) bad.push('没给 prevPromptUuid 的条目,列表里不应加这个字段');
-  const q2 = await resolveCp(ctx, { uuid: M2 });
-  if (q2.status !== 200 || JSON.stringify(q2.json) !== JSON.stringify({ sha: s2, source: 'uuid' })) bad.push(`按 M2 挑:应 200 {sha:${s2.slice(0, 7)},source:'uuid'},实际 ${q2.status} ${q2.text.slice(0, 160)}`);
-  const q1 = await resolveCp(ctx, { uuid: M1 });
-  if (q1.status !== 200 || JSON.stringify(q1.json) !== JSON.stringify({ sha: s3, source: 'uuid' })) bad.push(`同编号两条:应取最后存的 ${s3.slice(0, 7)},实际 ${q1.status} ${q1.text.slice(0, 160)}`);
-  const q0 = await resolveCp(ctx, { uuid: newMsgUuid() });
-  if (q0.status !== 404 || JSON.stringify(q0.json) !== JSON.stringify({ error: 'checkpoint not found' })) bad.push(`编号没命中又不给时间:应 404 {error:'checkpoint not found'},实际 ${q0.status} ${q0.text.slice(0, 160)}`);
-  expect(bad, `A6a 不符之处:\n${bad.join('\n')}`).toEqual([]);
-}));
-
-test('A6b 新条目的发送设备时间比服务端快 2 分钟:不带 uuid、只用 timestamp(电脑当时时间)+text+before=true 仍挑中它,source:meta', withApiCtx(async (ctx) => {
-  const text = 'A6b 设备时钟快两分钟';
-  const sha = await mkCp(ctx, { promptPreview: text, messageUuid: newMsgUuid(), messageTimestamp: Date.now() + 120_000 }, 'v1\n');
-  const q = await resolveCp(ctx, { timestamp: new Date().toISOString(), text, before: 'true' });
-  expect(q.status, `挑快照状态(${q.text.slice(0, 200)})`).toBe(200);
-  expect(q.json, '应挑中这条新条目').toEqual({ sha, source: 'meta' });
+  if (fs.existsSync(checkpointsDir(ctx.sid))) bad.push('被停用的建检查点请求之后不应出现检查点目录');
+  expect(bad, `A6b 不符之处:\n${bad.join('\n')}`).toEqual([]);
 }));
 
 // A7:fromTimestamp 锚点(接口 3.0.4:L 中第一条时间不早于它的提问行)。
