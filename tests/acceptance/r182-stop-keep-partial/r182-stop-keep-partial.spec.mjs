@@ -46,6 +46,30 @@ test.afterEach(async () => {
   currentCtx = null;
 });
 
+// r228(锁定后修用例):接口 3.1.3 规定,「编辑后重发」改完再发送时,若这一轮没有命令行原生的文件备份(本套件的假命令行不写备份),
+// 页面先弹确认框「<原因句>，只能回退对话，工作区文件不会改动。」(回合在跑时再加一行「当前回合还在进行，确认后会先停止它。」),
+// 按钮「只回退对话」「取消」;点「只回退对话」后才回退对话并发出新一轮。本函数:填新内容、回车、核对这个框、点「只回退对话」,返回点下按钮的时刻。
+// 只有 K6 / B4 / B5 用它,其余用例仍走原来的 sendMessage,行为不变。
+const NO_BACKUP_REASON = '这一轮没有文件备份（开启原生快照之前的回合、超出命令行保留的最近 100 轮、备份已被清理，或设置里关闭了文件备份）';
+const NO_BACKUP_TAIL = '只能回退对话，工作区文件不会改动。';
+const RUNNING_LINE = '当前回合还在进行，确认后会先停止它。';
+async function sendEditedAndConfirmChatOnly(page, text, what, { running }) {
+  const box = composerBox(page).last();
+  await expect(box, `${what}:输入框应可见`).toBeVisible({ timeout: 15_000 });
+  await box.fill(text);
+  await box.press('Enter');
+  const dlg = page.locator('[role="dialog"], [role="alertdialog"], dialog[open]').filter({ hasText: NO_BACKUP_TAIL }).last();
+  await expect(dlg, `${what}:发送改后的内容时应弹出「没有文件备份、只能回退对话」确认框`).toBeVisible({ timeout: 15_000 });
+  const body = await dlg.innerText();
+  expect(body, `${what}:确认框应含原因句 + 「只能回退对话，工作区文件不会改动。」`).toContain(`${NO_BACKUP_REASON}，${NO_BACKUP_TAIL}`);
+  if (running) expect(body, `${what}:回合在跑时确认框应有「${RUNNING_LINE}」`).toContain(RUNNING_LINE);
+  else expect(body, `${what}:回合没在跑时确认框不应有「${RUNNING_LINE}」`).not.toContain(RUNNING_LINE);
+  await expect(dlg.getByRole('button', { name: '只回退对话', exact: true }), `${what}:确认框应有按钮「只回退对话」`).toBeVisible();
+  await expect(dlg.getByRole('button', { name: '取消', exact: true }), `${what}:确认框应有按钮「取消」`).toBeVisible();
+  await dlg.getByRole('button', { name: '只回退对话', exact: true }).click({ timeout: 8_000 });
+  return Date.now();
+}
+
 const promptOf = (k, round) => `R182-${k}-${round}-${uniqueTag()}`;
 /** 写场景再发一轮。 */
 async function turn(page, scenario, prompt) {
@@ -150,11 +174,11 @@ test('K6 【复现】强杀形回合进行中「编辑后重发」并发出新�
   await expect(composerBox(page).last(), 'K6:「编辑后重发」应把这一轮提示词原文放回输入框').toHaveValue(oldPrompt, { timeout: 20_000 });
   // 换成新提示词发送(页面此时才回滚并发出新一轮);新一轮:打断形、5 个片段、间隔 1.5 秒、前缀「重发轮。」。
   writeScenario({ chunkCount: 5, chunkIntervalMs: 1500, textPrefix: '重发轮。' });
-  const t0 = Date.now();
-  await sendMessage(page, newPrompt);
+  // r228:发送后先弹「没有文件备份」确认框,点「只回退对话」才真正回退并重发;「点发送起 20 秒内出现」的计时起点因此改为点下「只回退对话」的时刻(确认框等待不算在内)。
+  const t0 = await sendEditedAndConfirmChatOnly(page, newPrompt, 'K6', { running: true });
   // 观察窗口:从消息区第一次出现「重发轮。」起,每 250 毫秒读一次,直到新一轮结束(见过停止键之后停止键消失)后 6 秒。
   const { appearMs, samples, doneAt } = await observeRelaunch(page, prompts, t0);
-  expect(appearMs, `K6:「重发轮。」应在发送后 40 秒内出现;最后一次读到整个消息区片段数 ${samples[samples.length - 1].total}`).not.toBeNull();
+  expect(appearMs, `K6:「重发轮。」应在点「只回退对话」后 40 秒内出现;最后一次读到整个消息区片段数 ${samples[samples.length - 1].total}`).not.toBeNull();
   expect(doneAt, `K6:新一轮应在 60 秒内结束(停止键出现后又消失);各次读数(整个消息区片段数) = ${series(samples, 0, (s) => s.total)}`).not.toBeNull();
   const totalSeries = series(samples, 0, (s) => s.total);
   expect(Math.max(...samples.map((s) => s.total)), `K6:观察窗口内每次读数整个消息区的片段数都不应超过 5;各次读数 = ${totalSeries}`).toBeLessThanOrEqual(5);
@@ -163,7 +187,7 @@ test('K6 【复现】强杀形回合进行中「编辑后重发」并发出新�
   expectFiveFragments(end, 'K6 期末');
   expect(countOf(end.text, oldPrompt), 'K6:期末第 1 条提示词在消息区出现的次数').toBe(0);
   expect(countOf(end.text, newPrompt), 'K6:期末第 2 条提示词在消息区出现的次数').toBe(1);
-  expect(appearMs, 'K6:从点发送到「重发轮。」出现的毫秒数应不超过 20000').toBeLessThanOrEqual(20_000);
+  expect(appearMs, 'K6:从点「只回退对话」到「重发轮。」出现的毫秒数应不超过 20000').toBeLessThanOrEqual(20_000);
   // 切走再切回。
   const back = await switchAwayAndBack(page, ctx, prompts);
   expect(countOf(back.text, oldPrompt), 'K6:切走再切回后第 1 条提示词出现的次数').toBe(0);
@@ -369,9 +393,10 @@ test('B4 【复现】第 1 轮强杀形被停止、后面第 2 轮自然结束,�
     expect(done2.ok, `B4:第 2 轮应自然结束(片段数 5、停止键消失);最后一次读到 ${done2.v.turns[1].n} 个(停止键${done2.v.stop ? '在' : '不在'})`).toBe(true);
     writeScenario({ ...RELAUNCH_SCENARIO });
     await editAndResendFill(page, prompts[1], 'B4');
-    await sendMessage(page, prompts[2]);
+    // r228:发送后先弹「没有文件备份」确认框,点「只回退对话」才真正回退并重发;下面 100 秒的期限改为从点下「只回退对话」起算(此时第 2 轮已自然结束,回合没在跑)。
+    const tConfirm = await sendEditedAndConfirmChatOnly(page, prompts[2], 'B4', { running: false });
     // 观察窗口(同口径):从「重发轮。」第一次出现,到新一轮结束后 6 秒;采样器一直在读。
-    const deadline = Date.now() + 100_000;
+    const deadline = tConfirm + 100_000;
     let doneAt = null;
     for (;;) {
       const all = sampler.samples;
@@ -415,11 +440,11 @@ test('B5 【守卫】回合已自然结束后「编辑后重发」并发出新�
   expect(done.ok, `B5:第 1 轮应自然结束(片段数 5、停止键消失);最后一次读到 ${done.v.turns[0].n} 个(停止键${done.v.stop ? '在' : '不在'})`).toBe(true);
   await editAndResendFill(page, prompts[0], 'B5');
   writeScenario({ ...RELAUNCH_SCENARIO });
-  const t0 = Date.now();
-  await sendMessage(page, prompts[1]);
+  // r228:发送后先弹「没有文件备份」确认框,点「只回退对话」才真正回退并重发;「8 秒内出现」的计时起点因此改为点下「只回退对话」的时刻(确认框等待不算在内)。
+  const t0 = await sendEditedAndConfirmChatOnly(page, prompts[1], 'B5', { running: false });
   const { appearMs, samples, doneAt } = await observeRelaunch(page, prompts, t0);
-  expect(appearMs, `B5:「重发轮。」应在发送后 40 秒内出现;最后一次读到整个消息区片段数 ${samples[samples.length - 1].total}`).not.toBeNull();
-  expect(appearMs, 'B5:从点发送到「重发轮。」出现的毫秒数应不超过 8000').toBeLessThanOrEqual(8000);
+  expect(appearMs, `B5:「重发轮。」应在点「只回退对话」后 40 秒内出现;最后一次读到整个消息区片段数 ${samples[samples.length - 1].total}`).not.toBeNull();
+  expect(appearMs, 'B5:从点「只回退对话」到「重发轮。」出现的毫秒数应不超过 8000').toBeLessThanOrEqual(8000);
   expect(doneAt, `B5:新一轮应在 60 秒内结束;各次读数(整个消息区片段数) = ${series(samples, 0, (s) => s.total)}`).not.toBeNull();
   const end = samples[samples.length - 1];
   expect(countOf(end.text, prompts[0]), 'B5:期末第 1 条提示词在消息区出现的次数').toBe(0);
