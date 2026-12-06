@@ -333,6 +333,42 @@ export function fileRewindConfirmText({ kind = 'both', files = [], cwd = '', run
   };
 }
 
+// ── r228:文件改动面板每条改动的「恢复」(接口 3.1.6)───────────────────────────────────────────────────
+// 子代理或 Bash 改的文件不发请求,直接提示;其余先确认,确认后先走 git(POST /api/file/revert),不成再按这一轮的
+// 原生备份单独恢复(POST /api/sessions/:sessionId/restore-file,接口 3.2.3)。文字照接口文件原文(全角标点)。
+export const FILE_RESTORE_BLOCKED = '无法单独恢复：这个文件是命令行（Bash）或子代理改的，命令行没有为它保存备份。';
+export const FILE_RESTORE_NO_BACKUP = '恢复失败：这一轮没有这个文件的备份（开启原生快照之前的回合，或备份已被清理），无法单独恢复';
+export const FILE_RESTORE_GIT_HEAD = '已恢复到 git HEAD';
+export const FILE_RESTORE_ACTION_TEXTS = Object.freeze({
+  restored: '已恢复到这一轮之前',
+  deleted: '已删除（这一轮新建的文件）',
+  'already-absent': '已恢复到这一轮之前（文件本来就不存在）',
+  unchanged: '已是这一轮之前的内容，没有改动',
+});
+export const fileRestoreFailedText = (error) => `恢复失败：${error}`;
+/** 这条改动能否单独恢复:来自子代理(带 subagent)或是 Bash 条目 → 返回提示句(不发请求);其余返回 null。 */
+export function fileRestoreBlockedText(change) {
+  return change && (change.subagent || change.type === 'bash') ? FILE_RESTORE_BLOCKED : null;
+}
+/** 恢复前的确认框文字(按行用 \n 连接;危险样式,按钮用 confirmDialog 默认的「确定」「取消」)。 */
+export function fileRestoreConfirmText(file) {
+  return ['恢复这个文件？', String(file ?? ''), '· 归 git 管：恢复到最近一次提交，丢失全部未提交修改', '· 不归 git 管：恢复到这一轮之前，这一轮新建的文件会被删除'].join('\n');
+}
+/**
+ * 单文件恢复(3.2.3)的应答 → 显示哪一句。res = { status, body };请求没发出去时传 { status: 0, body: {} }。
+ * 200 且 ok:true、action 是约定的四种之一 → { flash: 闪字 };其余 → { alert: 「恢复失败：<error>」 }(error 用应答原文,
+ * 没有时写 HTTP 状态,状态也没有时写「请求没有发出去」)。
+ */
+export function fileRestoreResult(res) {
+  const status = Number(res?.status) || 0;
+  const body = res?.body && typeof res.body === 'object' ? res.body : {};
+  if (status === 200 && body.ok === true && Object.prototype.hasOwnProperty.call(FILE_RESTORE_ACTION_TEXTS, body.action)) {
+    return { flash: FILE_RESTORE_ACTION_TEXTS[body.action] };
+  }
+  const e = typeof body.error === 'string' ? body.error.trim() : '';
+  return { alert: fileRestoreFailedText(e || (status ? `请求失败（HTTP ${status}）` : '请求没有发出去')) };
+}
+
 /**
  * 在系统文件管理器中定位备份副本(只读,无副作用)。
  * 路径由服务端按 backupRef 取,客户端不传路径;失败返回 {status, body},由调用点显示。
