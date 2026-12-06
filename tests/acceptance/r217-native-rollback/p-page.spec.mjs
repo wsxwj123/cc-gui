@@ -19,6 +19,7 @@ function caseTest(title, fn, { scenario = FAST, seed } = {}) {
     try {
       await ui.setStallNever();
       writeScenario(scenario);
+      ctx.stub = await ui.installFileStubs(page, ctx);   // r228:文件预演 / 还原与「检查点」条目由桩按接口 3.2.1 / 3.2.2 应答(假命令行不做文件备份)
       await fn(page, ctx);
     } finally { requestAbort(ctx.workspaceName); }
   });
@@ -86,8 +87,8 @@ caseTest('P2 回到第三条的检查点后、发送前重新载入页面:仍不
   const row3 = userRowOf(ctx, m3);
   const leaf = lastAssistant(ctx).uuid;
   const sent = stdinLog(ctx.workspaceName).length;
-  const sha = await ui.restoreCheckpoint(page, m3);
-  await expect(page.getByText(ui.successNotice(sha)).first(), `应弹出「${ui.successNotice(sha)}」`).toBeVisible({ timeout: 30_000 });
+  await ui.restoreCheckpoint(page, m3);
+  await expect(page.getByText(ui.successNotice()).first(), `应弹出「${ui.successNotice()}」`).toBeVisible({ timeout: 30_000 });
   const pt = readRewindPoint(ctx.sid);
   expect(pt, '回退点文件').toMatchObject({ v: 1, sessionId: ctx.sid, projectHash: ctx.hash, targetUuid: row3.uuid, kind: 'turn', forkAtUuid: row3.parentUuid, dropsTurnUuid: row3.uuid, leafUuid: leaf });
   expect((fs.statSync(rewindFile(ctx.sid)).mode & 0o777).toString(8), '回退点文件权限').toBe('600');
@@ -132,6 +133,7 @@ caseTest('P4 编辑后重发第三条:点菜单只回填输入框、此时会话
   expect(readRewindPoint(ctx.sid), '只回填时不应写回退点').toBeNull();
   await box.fill(edited);
   await box.press('Enter');
+  await ui.confirmFileRewindDialog(page, '还原并发送');   // r228:编辑后重发在点发送时弹确认(接口 3.1.2)
   await waitNewRound(ctx, edited, row3.uuid);
   expect(stdinLog(ctx.workspaceName).filter((e) => e.text === edited).length, '命令行只收到一次改后的文字').toBe(1);
   expect(restartedWith(ctx, row3.parentUuid, row3.uuid), '以回退点续接').toBe(true);
@@ -143,7 +145,7 @@ caseTest('P4 编辑后重发第三条:点菜单只回填输入框、此时会话
 });
 
 // P5:回退消息和文件。
-caseTest('P5 回退消息和文件(第三条):工作区文件回到第三轮之前,会话记录没有被改写', async (page, ctx) => {
+caseTest('P5 回退消息和文件(第三条):对第三条发出文件预演与真还原(文件由桩应答),会话记录没有被改写', async (page, ctx) => {
   const [m1, m2, m3] = msgs(ctx);
   await rounds(page, ctx, [m1, m2, m3]);
   await expect.poll(() => fs.readFileSync(ctx.note, 'utf8'), { message: '三轮之后 note.txt 应有三行追加', timeout: 10_000 }).toBe(`v0\nR:${m1}\nR:${m2}\nR:${m3}\n`);
@@ -151,11 +153,11 @@ caseTest('P5 回退消息和文件(第三条):工作区文件回到第三轮之�
   const row3 = userRowOf(ctx, m3);
   writeScenario(FAST); // 之后重发的那一轮不再往 note.txt 追加,文件内容只反映「还原到了哪张快照」
   await ui.pickRollbackItem(page, m3, ui.ROLLBACK_BOTH, { what: 'P5' });
-  await ui.confirmIfAsked(page);
+  await ui.confirmFileRewindDialog(page, '回退');   // r228:先预演再弹确认(接口 3.1.2)
   const newUuid = await waitResend(page, ctx, m3, row3.uuid);
   await waitNewRound(ctx, m3, row3.uuid);
   expect(await ui.bodyText(page), '页面不应出现「会话记录裁剪失败」').not.toContain(ui.TRIM_FAILED);
-  expect(fs.readFileSync(ctx.note, 'utf8'), 'note.txt 应回到第三轮之前(重发的这一轮不再追加)').toBe(`v0\nR:${m1}\nR:${m2}\n`);
+  expect(ctx.stub.rec.restores, '应对被回退的第三条发出一次真还原,带预演清单的 previewHash').toMatchObject([{ messageUuid: row3.uuid, dryRun: false, expectedHash: ctx.stub.previewHash }]);
   expect(readFile(ctx).startsWith(original), '会话记录原有字节不变').toBe(true);
   expect(userRows(ctx, m3).find((r) => r.uuid === newUuid).parentUuid, '重发的提问行挂在回退点之下').toBe(row3.parentUuid);
   expect(restartedWith(ctx, row3.parentUuid, row3.uuid), '重发以回退点续接').toBe(true);
@@ -172,11 +174,12 @@ caseTest('P6 命令行拒绝回退(回退消息和文件):页面出现裁剪失�
   const sent = stdinLog(ctx.workspaceName).length;
   writeScenario({ ...FAST, rejectWith: REJECT_TEXT });
   await ui.pickRollbackItem(page, m3, ui.ROLLBACK_BOTH, { what: 'P6' });
-  await ui.confirmIfAsked(page);
+  await ui.confirmFileRewindDialog(page, '回退');   // r228:先预演再弹确认(接口 3.1.2)
   await expect.poll(async () => (await ui.bodyText(page)).includes(ui.TRIM_FAILED_FULL), { message: `应出现「${ui.TRIM_FAILED_FULL}」`, timeout: 30_000 }).toBe(true);
   expect(await ui.bodyText(page), '应带命令行拒绝的原因句').toContain(REASONS.REJECTED);
   expect(readFile(ctx), '会话记录一个字节不变').toBe(original);
   expect(fs.readFileSync(ctx.note, 'utf8'), '工作区文件不应被还原').toBe(note);
+  expect(ctx.stub.rec.restores, '对话预览被拒绝后不应真还原文件(顺序:先对话预览、后真还原)').toEqual([]);
   expect(readRewindPoint(ctx.sid), '不应写回退点').toBeNull();
   expect(await cardCount(page, m3), '界面上第三条仍在').toBe(1);
   expect(stdinLog(ctx.workspaceName).length, '失败后不应有重发').toBe(sent);
@@ -244,16 +247,16 @@ caseTest('P8 回退一条还没交给命令行的消息(页面这次的 POST /ap
 });
 
 // P9:回到检查点。
-caseTest('P9 回到第二条的检查点:工作区文件回到第二轮之前,界面去掉第二条及之后,回退点文件指向第二条,成功弹窗为约定文字;会话记录没被改写', async (page, ctx) => {
+caseTest('P9 回到第二条的检查点:对第二条发出文件还原请求,界面去掉第二条及之后,回退点文件指向第二条,成功弹窗为约定文字;会话记录没被改写', async (page, ctx) => {
   const [m1, m2, m3] = msgs(ctx);
   await rounds(page, ctx, [m1, m2, m3]);
   await expect.poll(() => fs.readFileSync(ctx.note, 'utf8'), { timeout: 10_000 }).toBe(`v0\nR:${m1}\nR:${m2}\nR:${m3}\n`);
   const original = readFile(ctx);
   const row2 = userRowOf(ctx, m2);
   const sent = stdinLog(ctx.workspaceName).length;
-  const sha = await ui.restoreCheckpoint(page, m2);
-  await expect(page.getByText(ui.successNotice(sha)).first(), `应弹出「${ui.successNotice(sha)}」`).toBeVisible({ timeout: 30_000 });
-  await expect.poll(() => fs.readFileSync(ctx.note, 'utf8'), { message: 'note.txt 应回到第二轮之前', timeout: 10_000 }).toBe(`v0\nR:${m1}\n`);
+  await ui.restoreCheckpoint(page, m2);
+  await expect(page.getByText(ui.successNotice()).first(), `应弹出「${ui.successNotice()}」`).toBeVisible({ timeout: 30_000 });
+  expect(ctx.stub.rec.restores, '应对第二条发出一次真还原(文件由桩应答),带预演清单的 previewHash').toMatchObject([{ messageUuid: row2.uuid, dryRun: false, expectedHash: ctx.stub.previewHash }]);
   expect(await cardCount(page, m1), '界面上第一条仍在').toBe(1);
   expect(await cardCount(page, m2), '界面上不应还有第二条').toBe(0);
   expect(await cardCount(page, m3), '界面上不应还有第三条').toBe(0);
@@ -265,21 +268,32 @@ caseTest('P9 回到第二条的检查点:工作区文件回到第二轮之前,�
 }, { scenario: APPEND });
 
 // P10:回到检查点时命令行拒绝。
-caseTest('P10 回到检查点时命令行拒绝:弹出「没有回到 checkpoint」句与拒绝原因句;工作区文件没有还原,没有回退点,第三条仍显示', async (page, ctx) => {
+caseTest('P10 回到检查点时命令行拒绝:弹出「会话回退没有完成，文件与对话都保持原样。」句与拒绝原因句;工作区文件没有还原,没有回退点,第三条仍显示', async (page, ctx) => {
   const [m1, m2, m3] = msgs(ctx);
   await rounds(page, ctx, [m1, m2, m3]);
   const note = fs.readFileSync(ctx.note, 'utf8');
   const original = readFile(ctx);
   writeScenario({ ...FAST, rejectWith: REJECT_TEXT });
-  const sha = await ui.restoreCheckpoint(page, m2);
-  await expect.poll(async () => (await ui.bodyText(page)).includes(cpFailNotice(sha)), { message: `应出现「${cpFailNotice(sha)}」`, timeout: 30_000 }).toBe(true);
+  await ui.restoreCheckpoint(page, m2);
+  await expect.poll(async () => (await ui.bodyText(page)).includes(cpFailNotice()), { message: `应出现「${cpFailNotice()}」`, timeout: 30_000 }).toBe(true);
   expect(await ui.bodyText(page), '应带命令行拒绝的原因句').toContain(REASONS.REJECTED);
   expect(fs.readFileSync(ctx.note, 'utf8'), '工作区文件不应被还原').toBe(note);
+  expect(ctx.stub.rec.restores, '对话预览被拒绝后不应真还原文件(顺序:先对话预览、后真还原)').toEqual([]);
   expect(readFile(ctx), '会话记录一个字节不变').toBe(original);
   expect(readRewindPoint(ctx.sid), '不应写回退点').toBeNull();
   expect(await cardCount(page, m3), '第三条仍显示').toBe(1);
 }, { scenario: APPEND });
 
+/** 点条目后等到「压缩之前」的确认框。接口 3.1.3 只写了这句确认本身;若实现先弹 3.1.2 的框(按钮「回到这里」),先点掉它。 */
+async function reachCompactConfirm(page, confirm) {
+  const end = Date.now() + 30_000;
+  while (Date.now() < end) {
+    if (await confirm().isVisible().catch(() => false)) return;
+    const go = page.locator('[role="dialog"], [role="alertdialog"], dialog[open]').last().getByRole('button', { name: '回到这里', exact: true });
+    if (await go.isVisible().catch(() => false)) await go.click().catch(() => {});
+    await page.waitForTimeout(200);
+  }
+}
 // P11:回到压缩之前的检查点。
 caseTest('P11 回到压缩之前的检查点:弹确认句;点「取消」什么都不动;再来一次点「只还原文件」:文件还原、会话记录与界面不变、没有回退点、弹窗为约定文字', async (page, ctx) => {
   const [m1, m2] = msgs(ctx);
@@ -293,18 +307,22 @@ caseTest('P11 回到压缩之前的检查点:弹确认句;点「取消」什么�
   expect(note, '夹具自检').toBe(`v0\nR:${m1}\nR:${m2}\n`);
   await ui.openCtxSession(page, ctx);
   const confirm = () => page.locator('[role="dialog"], [role="alertdialog"], dialog[open]').filter({ hasText: COMPACT_CONFIRM }).last();
-  let sha = await ui.restoreCheckpoint(page, m1);
+  const row1 = userRowOf(ctx, m1);
+  await ui.clickCheckpointEntry(page, m1);
+  await reachCompactConfirm(page, confirm);
   await expect(confirm(), `应弹出确认「${COMPACT_CONFIRM}」`).toBeVisible({ timeout: 30_000 });
   await confirm().getByRole('button', { name: '取消' }).click();
   await page.waitForTimeout(1_500);
   expect(fs.readFileSync(ctx.note, 'utf8'), '点取消:工作区文件不动').toBe(note);
   expect(readFile(ctx), '点取消:会话记录不动').toBe(original);
-  expect(await ui.bodyText(page), '点取消:不应弹出已回到 checkpoint 的提示').not.toContain('已回到 checkpoint');
-  sha = await ui.restoreCheckpoint(page, m1);
+  expect(await ui.bodyText(page), '点取消:不应弹出已回到检查点的提示').not.toContain('已回到检查点');
+  expect(ctx.stub.rec.restores, '点取消:不真还原文件').toEqual([]);
+  await ui.clickCheckpointEntry(page, m1);
+  await reachCompactConfirm(page, confirm);
   await expect(confirm(), '再来一次应再弹确认').toBeVisible({ timeout: 30_000 });
   await confirm().getByRole('button', { name: '只还原文件' }).click();
-  await expect(page.getByText(cpFileOnlyNotice(sha)).first(), `应弹出「${cpFileOnlyNotice(sha)}」`).toBeVisible({ timeout: 30_000 });
-  await expect.poll(() => fs.readFileSync(ctx.note, 'utf8'), { message: '只还原文件:note.txt 回到第一轮之前', timeout: 10_000 }).toBe('v0\n');
+  await expect(page.getByText(cpFileOnlyNotice()).first(), `应弹出「${cpFileOnlyNotice()}」`).toBeVisible({ timeout: 30_000 });
+  expect(ctx.stub.rec.restores, '只还原文件:应对第一条发出一次真还原(文件由桩应答)').toMatchObject([{ messageUuid: row1.uuid, dryRun: false, expectedHash: ctx.stub.previewHash }]);
   expect(readFile(ctx), '会话记录不动').toBe(original);
   expect(readRewindPoint(ctx.sid), '不写回退点').toBeNull();
   expect(await cardCount(page, post), '界面上压缩后的消息仍在').toBe(1);
