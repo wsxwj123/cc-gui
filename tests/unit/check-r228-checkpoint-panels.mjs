@@ -6,8 +6,9 @@
 //   流程本身见 check-r228-file-rewind-flow;回到检查点的顺序、出口与结果句见 check-r188-rollback-flow 第 3 项、check-r216-rollback-anchor C 段、
 //   check-r205-trim-failure-reason 6c。
 //   T9 文件改动面板的「恢复」(FileChangesPanel ChangeItem,接口 3.1.6):按条目与接口结果得出显示哪一句的纯函数
-//      (historyOps.js 的 fileRestore*),加上恢复链路的源码守卫(先挡子代理与 Bash → 确认 → git → 没有 messageUuid 直接提示 →
-//      单文件恢复 3.2.3;不再调影子快照接口)。
+//      (historyOps.js 的 fileRestore*),加上恢复链路的源码守卫(先挡 Bash → 确认 → git → 子代理改的文件 git 不成直接提示 →
+//      没有 messageUuid 直接提示 → 单文件恢复 3.2.3;不再调影子快照接口)。测试锁定后补定(D7):子代理改的文件不再一律只提示,
+//      照样确认、走 git,git 不成才提示无法单独恢复(确认框第四行换成子代理的说明)。
 //   T11 设置「回滚点占用」(SettingsPanel CheckpointsTab,接口 3.1.7)源码守卫:说明文字照接口原文;按钮与确认文字不变;
 //      快照条数(count)读不到为 null 时不显示条数(确认框只写大小、行副标题不渲染、右侧不写「N 条 · 」)。
 // 跑法:node tests/unit/check-r228-checkpoint-panels.mjs
@@ -15,7 +16,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   FILE_RESTORE_BLOCKED, FILE_RESTORE_NO_BACKUP, FILE_RESTORE_GIT_HEAD, FILE_RESTORE_ACTION_TEXTS,
-  fileRestoreBlockedText, fileRestoreConfirmText, fileRestoreResult, fileRestoreFailedText,
+  fileRestoreBlockedText, fileRestoreConfirmText, fileRestoreAfterGit, fileRestoreResult, fileRestoreFailedText,
 } from '../../client/src/utils/historyOps.js';
 
 let checks = 0;
@@ -63,9 +64,11 @@ const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8')
   }, '四种 action 的闪字');
   eq(fileRestoreFailedText('x 出错'), '恢复失败：x 出错', '失败句');
 
-  // 哪些条目不发请求
-  eq(fileRestoreBlockedText({ type: 'edit', file: '/w/a.txt', subagent: 'abc' }), FILE_RESTORE_BLOCKED, '子代理条目(带 subagent)');
-  eq(fileRestoreBlockedText({ type: 'write', file: '/w/a.txt', subagent: 'abc' }), FILE_RESTORE_BLOCKED, '子代理 Write 条目');
+  // 哪些条目不发请求。测试锁定后补定(D7):子代理改的文件(Edit / Write)原来在这里就挡下(期望 FILE_RESTORE_BLOCKED),
+  // 改为照样确认、走 git,这两条的期望改成 null;子代理的 Bash 条目仍挡下(新增一条)。
+  eq(fileRestoreBlockedText({ type: 'edit', file: '/w/a.txt', subagent: 'abc' }), null, '子代理条目(带 subagent):不挡,先确认再走 git');
+  eq(fileRestoreBlockedText({ type: 'write', file: '/w/a.txt', subagent: 'abc' }), null, '子代理 Write 条目:不挡');
+  eq(fileRestoreBlockedText({ type: 'bash', command: 'rm a.txt', subagent: 'abc' }), FILE_RESTORE_BLOCKED, '子代理的 Bash 条目仍不发请求');
   eq(fileRestoreBlockedText({ type: 'bash', command: 'rm a.txt' }), FILE_RESTORE_BLOCKED, 'Bash 条目');
   eq(fileRestoreBlockedText({ type: 'edit', file: '/w/a.txt', messageUuid: 'u1' }), null, '主会话 Edit 条目照常恢复');
   eq(fileRestoreBlockedText({ type: 'write', file: '/w/a.txt', messageUuid: null }), null, '没有 messageUuid 的主会话条目也先确认(之后 git 不成才提示)');
@@ -75,6 +78,22 @@ const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8')
   eq(fileRestoreConfirmText('/w/sub/a.txt').split('\n'), [
     '恢复这个文件？', '/w/sub/a.txt', '· 归 git 管：恢复到最近一次提交，丢失全部未提交修改', '· 不归 git 管：恢复到这一轮之前，这一轮新建的文件会被删除',
   ], '确认框:标题 / 路径 / 两行说明');
+  eq(fileRestoreConfirmText('/w/sub/a.txt', { type: 'edit', file: '/w/sub/a.txt', messageUuid: 'u1' }), fileRestoreConfirmText('/w/sub/a.txt'), '主对话条目传进来与不传相同');
+  // D7:子代理改的文件,第四行说明它没有备份、无法单独恢复(照接口 3.1.6 原文)
+  eq(fileRestoreConfirmText('/w/sub/a.txt', { type: 'edit', file: '/w/sub/a.txt', subagent: 'abc' }).split('\n'), [
+    '恢复这个文件？', '/w/sub/a.txt', '· 归 git 管：恢复到最近一次提交，丢失全部未提交修改', '· 不归 git 管：这个文件是子代理改的，命令行没有为它保存备份，无法单独恢复',
+  ], '子代理条目的确认框');
+
+  // D7:git 那一步之后的三条路径
+  const SUB = { type: 'write', file: '/w/a.txt', subagent: 'abc', messageUuid: null };
+  const MAIN = { type: 'edit', file: '/w/a.txt', messageUuid: 'u1' };
+  eq(fileRestoreAfterGit(SUB, true), { flash: '已恢复到 git HEAD' }, '子代理改的文件归 git 管:git 成功 → 已恢复到 git HEAD');
+  eq(fileRestoreAfterGit(SUB, false), { alert: FILE_RESTORE_BLOCKED }, '子代理改的文件不归 git 管(git 不成):提示无法单独恢复,不走单文件恢复');
+  eq(fileRestoreAfterGit({ ...SUB, messageUuid: 'u9' }, false), { alert: FILE_RESTORE_BLOCKED }, '子代理条目即使带了编号也不走单文件恢复');
+  eq(fileRestoreAfterGit(MAIN, true), { flash: '已恢复到 git HEAD' }, '主对话条目:git 成功 → 已恢复到 git HEAD');
+  eq(fileRestoreAfterGit(MAIN, false), { native: true }, '主对话条目:git 不成 → 按这一轮的备份单独恢复');
+  eq(fileRestoreAfterGit({ type: 'edit', file: '/w/a.txt', messageUuid: null }, false), { native: true }, '主对话条目没有编号:同样交给调用处(由它提示没有备份)');
+  eq(fileRestoreAfterGit(null, false), { native: true }, '空条目不抛错');
 
   // 3.2.3 应答 → 闪字或提示
   for (const [action, text] of Object.entries(FILE_RESTORE_ACTION_TEXTS)) {
@@ -100,20 +119,25 @@ const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8')
   const RV = F.slice(F.indexOf('const revert = async (e) =>'), F.indexOf('const open = async (e) =>'));
   ok(RV.length > 300, '取到 ChangeItem 的 revert');
   const at = (s) => { const i = RV.indexOf(s); ok(i >= 0, `revert 里应有:${s}`); return i; };
+  // D7(测试锁定后补定)改了三处锚点:确认框文字按条目出(传 change);git 成功的闪字与子代理 git 不成的提示改由 fileRestoreAfterGit
+  // 给出(原锚点「if (res.ok) { markReverted(FILE_RESTORE_GIT_HEAD); return; }」换成下面三行);请求抛错时子代理条目按 git 没恢复提示。
   const iBlocked = at('const blocked = fileRestoreBlockedText(change);');
   const iBlockedAlert = at('if (blocked) { confirmDialog(blocked); return; }');
-  const iConfirm = at('if (!(await confirmDialog(fileRestoreConfirmText(file), { danger: true }))) return;');
+  const iConfirm = at('if (!(await confirmDialog(fileRestoreConfirmText(file, change), { danger: true }))) return;');
   const iGit = at("fetch('/api/file/revert', {");
-  const iGitOk = at('if (res.ok) { markReverted(FILE_RESTORE_GIT_HEAD); return; }');
+  const iAfterGit = at('const afterGit = fileRestoreAfterGit(change, res.ok);');
+  const iGitOk = at('if (afterGit.flash) { markReverted(afterGit.flash); return; }');
+  const iGitOnly = at('if (afterGit.alert) { confirmDialog(afterGit.alert); return; }');
   const iNoUuid = at('if (!messageUuid) { confirmDialog(FILE_RESTORE_NO_BACKUP); return; }');
   const iRestore = at('fetch(`/api/sessions/${encodeURIComponent(sessionId)}/restore-file`, {');
-  ok(iBlocked < iBlockedAlert && iBlockedAlert < iConfirm && iConfirm < iGit && iGit < iGitOk && iGitOk < iNoUuid && iNoUuid < iRestore,
-    '顺序:挡子代理与 Bash(不确认、不发请求)→ 确认 → git → 没有 messageUuid 直接提示 → 单文件恢复');
+  ok(iBlocked < iBlockedAlert && iBlockedAlert < iConfirm && iConfirm < iGit && iGit < iAfterGit && iAfterGit < iGitOk && iGitOk < iGitOnly
+    && iGitOnly < iNoUuid && iNoUuid < iRestore,
+    '顺序:挡 Bash(不确认、不发请求)→ 确认 → git → git 成功闪字 / 子代理改的文件 git 不成直接提示 → 没有 messageUuid 直接提示 → 单文件恢复');
   at('body: JSON.stringify({ projectHash, messageUuid, file }),');
   at('const out = fileRestoreResult({ status: r.status, body: await r.json().catch(() => ({})) });');
   at('if (out.flash) markReverted(out.flash);');
   at('else confirmDialog(out.alert);');
-  at('catch (err) { confirmDialog(fileRestoreFailedText(err.message)); }');
+  at('catch (err) { confirmDialog(fileRestoreAfterGit(change, false).alert || fileRestoreFailedText(err.message)); }');
   ok(!RV.includes('allowDeleteUntracked: true'), 'git 链路不授权删除未跟踪文件');
   ok(!F.includes('/api/checkpoints') && !F.includes('/resolve?') && !F.includes('allowDelete:'), '不再调影子快照的 resolve / restore-file');
   ok(!/(^|[^.\w])alert\(/.test(F) && !/window\.confirm\(|(^|[^.\w])confirm\(/.test(F), '不用原生 alert / confirm');

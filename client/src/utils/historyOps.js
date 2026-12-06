@@ -339,8 +339,9 @@ export function fileRewindConfirmText({ kind = 'both', files = [], cwd = '', run
 }
 
 // ── r228:文件改动面板每条改动的「恢复」(接口 3.1.6)───────────────────────────────────────────────────
-// 子代理或 Bash 改的文件不发请求,直接提示;其余先确认,确认后先走 git(POST /api/file/revert),不成再按这一轮的
-// 原生备份单独恢复(POST /api/sessions/:sessionId/restore-file,接口 3.2.3)。文字照接口文件原文(全角标点)。
+// Bash 改的文件不发请求,直接提示;其余先确认,确认后先走 git(POST /api/file/revert)。git 不成时:主对话的改动按这一轮的
+// 原生备份单独恢复(POST /api/sessions/:sessionId/restore-file,接口 3.2.3);子代理改的文件命令行没有为它保存备份,只提示、
+// 不调单文件恢复(测试锁定后补定:子代理改的文件保留 git 这条路)。文字照接口文件原文(全角标点)。
 export const FILE_RESTORE_BLOCKED = '无法单独恢复：这个文件是命令行（Bash）或子代理改的，命令行没有为它保存备份。';
 export const FILE_RESTORE_NO_BACKUP = '恢复失败：这一轮没有这个文件的备份（开启原生快照之前的回合，或备份已被清理），无法单独恢复';
 export const FILE_RESTORE_GIT_HEAD = '已恢复到 git HEAD';
@@ -351,13 +352,30 @@ export const FILE_RESTORE_ACTION_TEXTS = Object.freeze({
   unchanged: '已是这一轮之前的内容，没有改动',
 });
 export const fileRestoreFailedText = (error) => `恢复失败：${error}`;
-/** 这条改动能否单独恢复:来自子代理(带 subagent)或是 Bash 条目 → 返回提示句(不发请求);其余返回 null。 */
+/** 这条改动能否点恢复:Bash 条目(含子代理的 Bash)→ 返回提示句(不确认、不发请求);其余(含子代理改的文件)返回 null。 */
 export function fileRestoreBlockedText(change) {
-  return change && (change.subagent || change.type === 'bash') ? FILE_RESTORE_BLOCKED : null;
+  return change && change.type === 'bash' ? FILE_RESTORE_BLOCKED : null;
 }
-/** 恢复前的确认框文字(按行用 \n 连接;危险样式,按钮用 confirmDialog 默认的「确定」「取消」)。 */
-export function fileRestoreConfirmText(file) {
-  return ['恢复这个文件？', String(file ?? ''), '· 归 git 管：恢复到最近一次提交，丢失全部未提交修改', '· 不归 git 管：恢复到这一轮之前，这一轮新建的文件会被删除'].join('\n');
+/**
+ * 恢复前的确认框文字(按行用 \n 连接;危险样式,按钮用 confirmDialog 默认的「确定」「取消」)。change 是这条改动:带 subagent
+ * (子代理改的)时第四行写它没有备份、无法单独恢复;其余(不传也一样)写恢复到这一轮之前。
+ */
+export function fileRestoreConfirmText(file, change = null) {
+  const notInGit = change && change.subagent
+    ? '· 不归 git 管：这个文件是子代理改的，命令行没有为它保存备份，无法单独恢复'
+    : '· 不归 git 管：恢复到这一轮之前，这一轮新建的文件会被删除';
+  return ['恢复这个文件？', String(file ?? ''), '· 归 git 管：恢复到最近一次提交，丢失全部未提交修改', notInGit].join('\n');
+}
+/**
+ * git 那一步(POST /api/file/revert)之后怎么走。gitOk:git 应答成功。返回
+ *   { flash: '已恢复到 git HEAD' } —— git 已恢复;
+ *   { alert: FILE_RESTORE_BLOCKED } —— 子代理改的文件 git 没有恢复(其余结果,含请求没发出去):命令行没有为它保存备份,不调单文件恢复;
+ *   { native: true } —— 主对话的改动接着按这一轮的原生备份单独恢复(3.2.3;条目没有 messageUuid 时由调用处直接提示)。
+ */
+export function fileRestoreAfterGit(change, gitOk) {
+  if (gitOk) return { flash: FILE_RESTORE_GIT_HEAD };
+  if (change && change.subagent) return { alert: FILE_RESTORE_BLOCKED };
+  return { native: true };
 }
 /**
  * 单文件恢复(3.2.3)的应答 → 显示哪一句。res = { status, body };请求没发出去时传 { status: 0, body: {} }。

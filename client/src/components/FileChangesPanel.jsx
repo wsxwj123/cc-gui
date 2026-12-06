@@ -5,7 +5,7 @@ import { DiffViewer } from './DiffViewer.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { createLatestGate } from '../utils/latestRequest.js';
 import {
-  FILE_RESTORE_GIT_HEAD, FILE_RESTORE_NO_BACKUP, fileRestoreBlockedText, fileRestoreConfirmText, fileRestoreResult, fileRestoreFailedText,
+  FILE_RESTORE_NO_BACKUP, fileRestoreBlockedText, fileRestoreConfirmText, fileRestoreAfterGit, fileRestoreResult, fileRestoreFailedText,
 } from '../utils/historyOps.js';
 
 function formatTime(ts) {
@@ -58,22 +58,25 @@ function ChangeItem({ change, sessionId, projectHash, reviewed, onToggleReviewed
   // 之后的请求不读当前选中的会话。
   const revert = async (e) => {
     e.stopPropagation();
-    // 子代理或 Bash 改的文件命令行没有为它保存备份:不发请求,直接提示。
+    // Bash 改的文件命令行没有为它保存备份:不发请求,直接提示。子代理改的文件照样确认、走 git(测试锁定后补定)。
     const blocked = fileRestoreBlockedText(change);
     if (blocked) { confirmDialog(blocked); return; }
     if (!change.file) return;
     const file = change.file;
     const messageUuid = typeof change.messageUuid === 'string' && change.messageUuid ? change.messageUuid : null;
-    if (!(await confirmDialog(fileRestoreConfirmText(file), { danger: true }))) return;
+    if (!(await confirmDialog(fileRestoreConfirmText(file, change), { danger: true }))) return;
     setBusy('revert');
     try {
       // 链路1:git checkout HEAD。不传 allowDeleteUntracked:不归 git 管的文件(不在仓库里回 400、未跟踪回 409)
-      // 与其余非 200 结果一律落到链路2,由这一轮的备份决定「恢复原内容」还是「这一轮新建才删」。
+      // 与其余非 200 结果:主对话的改动落到链路2,由这一轮的备份决定「恢复原内容」还是「这一轮新建才删」;
+      // 子代理改的文件命令行没有为它保存备份,只提示、不走链路2(fileRestoreAfterGit)。
       const res = await fetch('/api/file/revert', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ file }),
       });
-      if (res.ok) { markReverted(FILE_RESTORE_GIT_HEAD); return; }
+      const afterGit = fileRestoreAfterGit(change, res.ok);
+      if (afterGit.flash) { markReverted(afterGit.flash); return; }
+      if (afterGit.alert) { confirmDialog(afterGit.alert); return; }
       // 链路2:这一轮的原生备份(3.2.3)。条目没有 messageUuid(开启原生快照之前的回合等)不发请求。
       if (!messageUuid) { confirmDialog(FILE_RESTORE_NO_BACKUP); return; }
       const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/restore-file`, {
@@ -84,7 +87,8 @@ function ChangeItem({ change, sessionId, projectHash, reviewed, onToggleReviewed
       const out = fileRestoreResult({ status: r.status, body: await r.json().catch(() => ({})) });
       if (out.flash) markReverted(out.flash);
       else confirmDialog(out.alert);
-    } catch (err) { confirmDialog(fileRestoreFailedText(err.message)); }
+      // 请求抛错:子代理改的文件按 git 没恢复处理(只发了 git 这一个请求),其余写「恢复失败：<原因>」。
+    } catch (err) { confirmDialog(fileRestoreAfterGit(change, false).alert || fileRestoreFailedText(err.message)); }
     finally { setBusy(null); }
   };
 
