@@ -2196,6 +2196,16 @@ export function closePersistentForSession(sessionId) {
   return Promise.all(waits);
 }
 
+// r228(方案 1.7、接口 3.2.5):本会话各进程起的命令行进程号。删会话时在关进程之前记下:closePersistentForSession 只等到消息泵收尾,
+// 命令行进程随后还会再活一会儿、进程登记也还在,删原生备份之前要等它们真正退出。
+export function sessionCliPids(sessionId) {
+  const pids = [];
+  for (const s of activeProcesses.values()) {
+    if (s?.sessionId === sessionId && Number.isSafeInteger(s.cliPid) && s.cliPid > 0) pids.push(s.cliPid);
+  }
+  return pids;
+}
+
 // r228(方案 1.2):经本会话常驻进程的控制通道调用开发包 rewindFiles(整轮文件还原)。结果形态见 services/native-file-rewind.js。
 // - 本会话没有存活、可用(输入没关、不在关闭)且带 rewindFiles 的进程 → null:调用方改起续接进程。
 // - 预演只读,回合在跑也可以经控制通道做。真还原:本会话有任何存活进程不空闲 → { ok:false, kind:'running' },不发请求(命令行不拦
