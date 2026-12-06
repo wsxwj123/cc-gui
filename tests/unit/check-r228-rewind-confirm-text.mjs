@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // 单测 r228 T7:文件还原确认框的拼装(client/src/utils/historyOps.js 的 fileRewindConfirmText,接口 3.1.2–3.1.4)。
 //   四个入口(回退消息和文件 / 编辑后重发 / 只还原文件 / 回到检查点)的标题行与按钮;空清单;工作区外的文件单列一段、
-//   计入 N;每段最多 20 行加「· 另有 M 个」;回合在跑那一行;没有备份(3.1.3)两种写法;409 之后按新清单再确认。
+//   计入 N;每段最多 20 行加「· 另有 M 个」;回合在跑那一行;没有备份(3.1.3)两种写法;测试锁定后补定的「没有单独的文件备份」
+//   (预演回 404 MESSAGE_NOT_FOUND,6b 段);409 之后按新清单再确认。
 //   期望的文字一律照接口文件原文逐字写在这里,不从被测模块取 —— 改了文案这里会红。
 // 跑法:node tests/unit/check-r228-rewind-confirm-text.mjs
 import assert from 'node:assert/strict';
@@ -100,6 +101,22 @@ for (const kind of ['both', 'edit', 'files']) {
   }
   const f = fileRewindConfirmText({ kind: 'files', missing: true, running: true });
   eq([f.message, f.alert], [`${REASON}，无法还原文件。`, true], '只还原文件没有备份:只是提示');
+  eq(fileRewindConfirmText({ kind: 'both', missing: true, code: 'FILE_CHECKPOINT_MISSING' }).message, `${REASON}，只能回退对话，工作区文件不会改动。`, '显式传 FILE_CHECKPOINT_MISSING 同不传');
+}
+
+// ── 6b 测试锁定后补定(3.1.3):预演回 404 MESSAGE_NOT_FOUND —— 原因句换成「这条消息没有单独的文件备份…」────────────
+{
+  const NO_OWN = '这条消息没有单独的文件备份（回合进行中并入，或还没写进会话记录）';
+  for (const kind of ['both', 'edit']) {
+    const r = fileRewindConfirmText({ kind, missing: true, code: 'MESSAGE_NOT_FOUND' });
+    eq(r.message, `${NO_OWN}，只能回退对话，工作区文件不会改动。`, `${kind}:没有单独的文件备份,只能回退对话`);
+    eq([r.confirmText, r.cancelText, r.alert], ['只回退对话', '取消', false], `${kind}:按钮`);
+    eq(lines(fileRewindConfirmText({ kind, missing: true, code: 'MESSAGE_NOT_FOUND', running: true })), [`${NO_OWN}，只能回退对话，工作区文件不会改动。`, RUNNING], `${kind}:回合在跑时加那一行`);
+  }
+  const f = fileRewindConfirmText({ kind: 'files', missing: true, code: 'MESSAGE_NOT_FOUND', running: true });
+  eq([f.message, f.alert], [`${NO_OWN}，无法还原文件。`, true], '只还原文件:提示无法还原文件(不加回合在跑那一行)');
+  ok(!fileRewindConfirmText({ kind: 'both', missing: true, code: 'MESSAGE_NOT_FOUND' }).message.includes(REASON), '不混入「这一轮没有文件备份」那一句');
+  eq(lines(fileRewindConfirmText({ kind: 'both', files: [`${CWD}/a.js`], cwd: CWD, code: 'MESSAGE_NOT_FOUND' })), ['回退消息和文件？', '会被还原的文件（1 个）：', '· a.js', NOTE], '没有 missing 时 code 不起作用');
 }
 
 // ── 7 409 FILE_REWIND_CHANGED 之后按新清单再确认 ─────────────────────────────────────────

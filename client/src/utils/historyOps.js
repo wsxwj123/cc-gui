@@ -224,6 +224,8 @@ export const FILE_REWIND_CHECKPOINT_LINE = '会话消息回退到这条消息之
 export const FILE_REWIND_NOTE_BASH = '命令行（Bash）和子代理改动的文件不会还原。';
 export const FILE_REWIND_RUNNING_LINE = '当前回合还在进行，确认后会先停止它。';
 export const FILE_CHECKPOINT_MISSING_REASON = '这一轮没有文件备份（开启原生快照之前的回合、超出命令行保留的最近 100 轮、备份已被清理，或设置里关闭了文件备份）';
+// 3.1.3(测试锁定后补定):预演回 404 MESSAGE_NOT_FOUND —— 这条消息在会话记录里没有自己的提问行(回合进行中并入,或还没写进会话记录)。
+export const FILE_MESSAGE_NOT_FOUND_REASON = '这条消息没有单独的文件备份（回合进行中并入，或还没写进会话记录）';
 export const FILE_REWIND_CONVERSATION_ONLY_TEXT = '只回退对话';
 export const FILE_REWIND_CHANGED_ASK = '要还原的文件在确认之后有变化，按新的清单还原吗？';
 export const FILE_REWIND_CHANGED_CONFIRM_TEXT = '还原';
@@ -288,14 +290,17 @@ const listSection = (items) => {
  *   kind:'both' | 'edit' | 'files' | 'checkpoint';files:预演给的绝对路径清单;cwd:会话工作目录(工作区内写相对路径,
  *   工作区外的单列一段写绝对路径;cwd 为空时一律写绝对路径、不单列);running:本窗格这个会话有回合在跑;
  *   label:回到检查点时这条提问的文字(压掉连续空白后取前 60 字,放在标题下一行);
- *   missing:预演 canRewind:false;changed:409 FILE_REWIND_CHANGED 之后按新清单再确认(只用清单与恒有的提示行)。
+ *   missing:预演 canRewind:false,或预演回 404 MESSAGE_NOT_FOUND;code:missing 时的原因 —— 'MESSAGE_NOT_FOUND' 用「这条消息没有
+ *   单独的文件备份…」那一句(3.1.3 测试锁定后补定的一条),其余用「这一轮没有文件备份…」;changed:409 FILE_REWIND_CHANGED 之后按新清单
+ *   再确认(只用清单与恒有的提示行)。
  * 返回 { message(按行用 \n 连接), confirmText, cancelText, alert }。alert 为 true 时只是提示(只还原文件没有备份),不需要确认。
  */
-export function fileRewindConfirmText({ kind = 'both', files = [], cwd = '', running = false, label = '', missing = false, changed = false } = {}) {
+export function fileRewindConfirmText({ kind = 'both', files = [], cwd = '', running = false, label = '', missing = false, code = null, changed = false } = {}) {
   const k = Object.prototype.hasOwnProperty.call(FILE_REWIND_TITLES, kind) ? kind : 'both';
   if (missing && !changed) {
-    if (k === 'files') return { message: `${FILE_CHECKPOINT_MISSING_REASON}，无法还原文件。`, confirmText: '确定', cancelText: FILE_REWIND_CANCEL_TEXT, alert: true };
-    const lines = [`${FILE_CHECKPOINT_MISSING_REASON}，只能回退对话，工作区文件不会改动。`];
+    const reason = code === 'MESSAGE_NOT_FOUND' ? FILE_MESSAGE_NOT_FOUND_REASON : FILE_CHECKPOINT_MISSING_REASON;
+    if (k === 'files') return { message: `${reason}，无法还原文件。`, confirmText: '确定', cancelText: FILE_REWIND_CANCEL_TEXT, alert: true };
+    const lines = [`${reason}，只能回退对话，工作区文件不会改动。`];
     if (running) lines.push(FILE_REWIND_RUNNING_LINE);
     return { message: lines.join('\n'), confirmText: FILE_REWIND_CONVERSATION_ONLY_TEXT, cancelText: FILE_REWIND_CANCEL_TEXT, alert: false };
   }

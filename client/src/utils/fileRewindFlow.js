@@ -43,6 +43,7 @@ const pathList = (v) => (Array.isArray(v) ? v.filter((f) => typeof f === 'string
  *   silent:true 时不弹确认框(都按「确认」处理),提示照常 —— 只给「重做整轮」用(它原来就不为文件弹框)。
  * 返回 { outcome, proceed, fileNote, files, skippedLinks, error, code }:
  *   outcome:'restored' 文件已还原 | 'empty' 清单为空(没调真还原,或真还原回 restored:false)| 'missing' 没有备份
+ *     (code 为 FILE_CHECKPOINT_MISSING;或这条消息没有单独的文件备份,code 为 MESSAGE_NOT_FOUND —— 预演回 404 MESSAGE_NOT_FOUND)
  *     | 'conversation-only' 文件这一步没成(失败、或清单仍在变),对话回退类接着只回退对话
  *     | 'cancelled' 用户在某个确认框点了取消(文件与对话都没动)| 'failed' 只还原文件没有成功(已提示)
  *     | 'partial' 真还原出错、工作区可能已部分还原(已提示,对话不回退)| 'preview-failed' 预演请求本身失败(已提示,什么都没动)
@@ -69,23 +70,30 @@ export async function runFileRewindFlow({
     }
   };
 
+  // 没有可用的文件备份(3.1.3):只还原文件只是提示;对话回退类说明后可选「只回退对话」(文件结果句为未改动)。
+  // code 决定原因句(MESSAGE_NOT_FOUND 与 FILE_CHECKPOINT_MISSING 各一句,见 fileRewindConfirmText)。
+  const noBackup = async (code) => {
+    if (!conv) {
+      await ui.alert(fileRewindConfirmText({ kind, missing: true, code }).message);
+      return result('missing', { code });
+    }
+    if (!(await ask(fileRewindConfirmText({ kind, missing: true, code, running: isRunning() })))) return result('cancelled', { code });
+    return result('missing', { proceed: true, fileNote: FILE_NOTE_UNTOUCHED, code });
+  };
+
   // ① 预演(回合在跑也可以;不改任何东西)
   const pv = await call(true);
+  // 3.1.3(测试锁定后补定):404 MESSAGE_NOT_FOUND = 这条消息在会话记录里没有自己的提问行(回合进行中并入,或刚发出、还没写进会话记录),
+  // 命令行没有为它单独备份文件。不算预演请求本身失败,按没有备份处理(原因句换成没有单独的文件备份)。只管回退消息和文件、编辑后重发、
+  // 只还原文件三个入口:回到检查点的条目都来自有备份的提问,重做整轮(silent)照它原来的「预演失败只回退对话」,两者都落到下面的预演失败。
+  if (pv.status === 404 && pv.body.code === 'MESSAGE_NOT_FOUND' && kind !== 'checkpoint' && !silent) return noBackup('MESSAGE_NOT_FOUND');
   if (pv.status !== 200 || pv.body.ok !== true) {
     const error = errorOf(pv);
     await ui.alert(fileRewindPreviewFailedText(error));
     return result('preview-failed', { error, code: pv.body.code || null });
   }
-  if (pv.body.canRewind !== true) {
-    // 3.1.3:没有备份(code 只有 FILE_CHECKPOINT_MISSING 一种)
-    const code = pv.body.code || 'FILE_CHECKPOINT_MISSING';
-    if (!conv) {
-      await ui.alert(fileRewindConfirmText({ kind, missing: true }).message);
-      return result('missing', { code });
-    }
-    if (!(await ask(fileRewindConfirmText({ kind, missing: true, running: isRunning() })))) return result('cancelled', { code });
-    return result('missing', { proceed: true, fileNote: FILE_NOTE_UNTOUCHED, code });
-  }
+  // 3.1.3:没有备份(canRewind:false 的 code 只有 FILE_CHECKPOINT_MISSING 一种)
+  if (pv.body.canRewind !== true) return noBackup(pv.body.code || 'FILE_CHECKPOINT_MISSING');
   let files = pathList(pv.body.files);
   let previewHash = pv.body.previewHash;
 

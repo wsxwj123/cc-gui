@@ -2,7 +2,8 @@
 // 单测 r228 T7:文件还原的公共流程(client/src/utils/fileRewindFlow.js 的 runFileRewindFlow,接口 3.1.2–3.1.4)。
 //   请求与弹框都用替身注入,不连任何服务。覆盖:正常还原;清单为空不调真还原;409 FILE_REWIND_CHANGED 按新清单再确认一次后成功;
 //   再次 409;部分还原;用户取消;没有备份;对话回退类文件失败后选「只回退对话」或取消;只还原文件的几种失败句;预演失败;
-//   beforeRestore 的时机与中止;重做整轮不弹框(silent);r228 T8:beforeRestore 返回 'files' 后按只还原文件处理(回到检查点在压缩之前)。
+//   beforeRestore 的时机与中止;重做整轮不弹框(silent);r228 T8:beforeRestore 返回 'files' 后按只还原文件处理(回到检查点在压缩之前);
+//   测试锁定后补定(3.1.3):预演回 404 MESSAGE_NOT_FOUND 按「没有单独的文件备份」处理(第 12 段)。
 // 跑法:node tests/unit/check-r228-file-rewind-flow.mjs
 import assert from 'node:assert/strict';
 import { runFileRewindFlow } from '../../client/src/utils/fileRewindFlow.js';
@@ -194,9 +195,14 @@ for (const kind of ['both', 'edit', 'files', 'checkpoint']) {
 
 // ── 8 预演失败:提示「没有还原：<error>」,什么都不做 ──────────────────────────────────────────
 {
+  // 测试锁定后补定(3.1.3):404 MESSAGE_NOT_FOUND 在回退消息和文件、编辑后重发、只还原文件三个入口改按「没有单独的文件备份」处理
+  // (见第 12 段);回到检查点不在其中,仍按预演失败 —— 这一条原来用 kind 'both',改为 'checkpoint',断言内容不变。
   const p1 = harness({ responses: [{ status: 404, body: { ok: false, code: 'MESSAGE_NOT_FOUND', error: '这条消息不在当前对话里，或不是用户提问' } }] });
-  const r1 = await runFileRewindFlow({ ...p1.args, kind: 'both' });
+  const r1 = await runFileRewindFlow({ ...p1.args, kind: 'checkpoint' });
   eq([r1.outcome, r1.proceed, r1.code, p1.log.alerts, p1.log.confirms.length, p1.log.before], ['preview-failed', false, 'MESSAGE_NOT_FOUND', ['没有还原：这条消息不在当前对话里，或不是用户提问'], 0, 0], '非 200');
+  const p0 = harness({ responses: [{ status: 404, body: { ok: false, code: 'SESSION_NOT_FOUND', error: '会话不存在' } }] });
+  const r0 = await runFileRewindFlow({ ...p0.args, kind: 'both' });
+  eq([r0.outcome, r0.proceed, r0.code, p0.log.alerts, p0.log.confirms.length], ['preview-failed', false, 'SESSION_NOT_FOUND', ['没有还原：会话不存在'], 0], '回退消息和文件:其余 404(会话不存在)仍是预演失败');
   const p2 = harness({ responses: ['throw'] });
   eq((await runFileRewindFlow({ ...p2.args, kind: 'files' })).outcome, 'preview-failed', '请求抛错');
   eq(p2.log.alerts, ['没有还原：请求没有发出去'], '请求抛错的提示');
@@ -258,6 +264,35 @@ for (const kind of ['both', 'edit', 'files', 'checkpoint']) {
   const { log, args } = harness({ responses: [preview([A]), restored([A])], before: true });
   const r = await runFileRewindFlow({ ...args, kind: 'checkpoint' });
   eq([r.outcome, r.proceed, r.fileNote, log.notices.length], ['restored', true, RESTORED_NOTE, 0], 'true:照常往下回退对话,文件结果句给调用方');
+}
+
+// ── 12 测试锁定后补定(3.1.3):预演回 404 MESSAGE_NOT_FOUND —— 这条消息没有单独的文件备份(回合进行中并入,或还没写进会话记录)──
+{
+  const NO_OWN = '这条消息没有单独的文件备份（回合进行中并入，或还没写进会话记录）';
+  const notFound = { status: 404, body: { ok: false, code: 'MESSAGE_NOT_FOUND', error: '这条消息不在当前对话里，或不是用户提问' } };
+  // 回退消息和文件(回合在跑):弹确认框,选「只回退对话」→ 照常回退对话,文件结果句为未改动;不调真还原、不调 beforeRestore
+  const both = harness({ responses: [notFound], running: () => true });
+  const r1 = await runFileRewindFlow({ ...both.args, kind: 'both' });
+  eq([r1.outcome, r1.proceed, r1.fileNote, r1.code], ['missing', true, UNTOUCHED, 'MESSAGE_NOT_FOUND'], '回退消息和文件:只回退对话,文件未改动');
+  eq([both.log.calls.length, both.log.before, both.log.alerts.length, both.log.notices.length], [1, 0, 0, 0], '只预演一次,不真还原,不提示「没有还原」');
+  eq(both.log.confirms[0].message.split('\n'), [`${NO_OWN}，只能回退对话，工作区文件不会改动。`, RUNNING], '确认框:原因句 + 只能回退对话,回合在跑时加那一行');
+  eq([both.log.confirms[0].danger, both.log.confirms[0].confirmText, both.log.confirms[0].cancelText], [true, '只回退对话', '取消'], '危险样式与按钮');
+  // 编辑后重发(不在跑):只有原因句一行;取消 → 什么都不做
+  const edit = harness({ responses: [notFound], answers: [false] });
+  const r2 = await runFileRewindFlow({ ...edit.args, kind: 'edit' });
+  eq([r2.outcome, r2.proceed, r2.fileNote, edit.log.calls.length, edit.log.before], ['cancelled', false, '', 1, 0], '编辑后重发:取消 → 不回退、不还原');
+  eq(edit.log.confirms[0].message, `${NO_OWN}，只能回退对话，工作区文件不会改动。`, '不在跑时只有原因句一行');
+  // 只还原文件:提示框,不做任何改动
+  const files = harness({ responses: [notFound] });
+  const r3 = await runFileRewindFlow({ ...files.args, kind: 'files' });
+  eq([r3.outcome, r3.proceed, r3.code, files.log.alerts, files.log.confirms.length, files.log.calls.length, files.log.before], ['missing', false, 'MESSAGE_NOT_FOUND', [`${NO_OWN}，无法还原文件。`], 0, 1, 0], '只还原文件:提示无法还原文件');
+  // 重做整轮(silent):照它原来的「预演失败只回退对话」处理,不弹确认框
+  const soft = harness({ responses: [notFound] });
+  const r4 = await runFileRewindFlow({ ...soft.args, kind: 'both', silent: true });
+  eq([r4.outcome, r4.proceed, soft.log.confirms.length, soft.log.calls.length], ['preview-failed', false, 0, 1], 'silent:仍按预演失败,不弹确认框');
+  // 只认 404 + MESSAGE_NOT_FOUND:别的状态码带同一个代码仍是预演失败
+  const odd = harness({ responses: [{ status: 500, body: { ok: false, code: 'MESSAGE_NOT_FOUND', error: '出错了' } }] });
+  eq((await runFileRewindFlow({ ...odd.args, kind: 'both' })).outcome, 'preview-failed', '500 + MESSAGE_NOT_FOUND 不算这一条');
 }
 
 console.log(`✓ check-r228-file-rewind-flow:${checks} 项断言全部通过`);
