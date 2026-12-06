@@ -76,7 +76,10 @@ ok(!names.has('checkpointResolveParams') && !A.includes('checkpointResolveParams
   const fin = RB.slice(RB.lastIndexOf('} finally {'));
   ok(fin.includes('if (!rbHandedOff && rollbackBusyRef.current === rbBusy) rollbackBusyRef.current = null;') && fin.includes('deliveryWithdrawal?.settle(false);'), 'finally 兜底 settle(false)');
   // 「本来就不在」按普通成功处理
-  ok(!code(RB).includes('absent'), '回滚不为「本来就不在」另加分支或提示');
+  // r228(r216 P8 的修复):预览为「本来就不在」时只影响文件这一步 —— 这条消息没有单独的文件备份,prepareConversation 告诉文件流程
+  // 不真还原(返回 'absent',该行由 check-r228-file-rewind-flow 第 13 段钉住);对话的结果照旧按普通成功处理、不另加提示。
+  // 去掉这一行再查,其余代码仍不许出现 absent。
+  ok(!code(RB).replace("if (!trimFailed && previewTargetAbsent(rbPreview)) return 'absent';", '').includes('absent'), '回滚不为「本来就不在」另加分支或提示(文件这一步那一行除外)');
   // 失败提示的原因句(沿用现有形式)
   eq(trimFailureReason({ code: 'SESSION_NOT_FOUND' }), '原因：会话记录里找不到这条消息。', 'SESSION_NOT_FOUND 的原因句');
   eq(trimFailureReason({ ok: false, code: 'SESSION_ANCHOR_AMBIGUOUS', error: '会话里有多条记录用了这个编号,为免截错没有裁剪' }),

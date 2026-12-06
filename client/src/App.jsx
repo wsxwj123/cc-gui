@@ -130,7 +130,7 @@ import ChatSearch from './components/ChatSearch.jsx';
 import { confirmDialog } from './utils/confirmDialog.jsx';
 import { isMovedToBackground, parseOutputPath, parseBackgroundDeadline, autoMoveNoticeText } from './utils/movedToBackground.js';
 import { HistoryBackupNotice } from './components/HistoryBackupNotice.jsx';
-import { runHistoryOp, runHistoryOpSettled, trimFailureReason, rollbackFollowupFailedText, ROLLBACK_REFRESH_HINT, stopTurnAndWait, rollbackBusyFor, ROLLBACK_STOPPING_NOTICE, ROLLBACK_STOPPING_NOTICE_MS, ROLLBACK_BUSY_NOTICE, previewHistoryOp, cancelQueuedFor, REWIND_CLEARED_NOTICE, CHECKPOINT_BEFORE_COMPACT_CONFIRM, FILE_NOTE_RESTORED, FILE_NOTE_UNTOUCHED, fileRestoredConversationFailedText, fileRewindPreviewFailedText, trimFailureCause, CHECKPOINT_RESTORED_PREFIX, CHECKPOINT_PREVIEW_FAILED, CHECKPOINT_BEFORE_COMPACT_RESTORED, CHECKPOINT_BEFORE_COMPACT_MISSING, FILE_REWIND_EMPTY_RESULT, fileRewindSkippedText } from './utils/historyOps.js';
+import { runHistoryOp, runHistoryOpSettled, trimFailureReason, rollbackFollowupFailedText, ROLLBACK_REFRESH_HINT, stopTurnAndWait, rollbackBusyFor, ROLLBACK_STOPPING_NOTICE, ROLLBACK_STOPPING_NOTICE_MS, ROLLBACK_BUSY_NOTICE, previewHistoryOp, cancelQueuedFor, previewTargetAbsent, REWIND_CLEARED_NOTICE, CHECKPOINT_BEFORE_COMPACT_CONFIRM, FILE_NOTE_RESTORED, FILE_NOTE_UNTOUCHED, fileRestoredConversationFailedText, fileRewindPreviewFailedText, trimFailureCause, CHECKPOINT_RESTORED_PREFIX, CHECKPOINT_PREVIEW_FAILED, CHECKPOINT_BEFORE_COMPACT_RESTORED, CHECKPOINT_BEFORE_COMPACT_MISSING, FILE_REWIND_EMPTY_RESULT, fileRewindSkippedText } from './utils/historyOps.js';
 import { runFileRewindFlow } from './utils/fileRewindFlow.js';
 import { ChatInput, EffortSelector, EFFORT_LEVELS, markAutoUnavailable, MODE_META, PermissionModeSelector } from './components/ChatInput.jsx';
 import { isThirdPartyProvider } from './utils/autoAudit.js';
@@ -9434,6 +9434,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!trimFailed && stillHere()) {
       await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });
     }
+    // r228:预览说这条消息本来就不在会话记录里 → 文件流程不真还原(它没有单独的文件备份),提交失败时文件不会已被还原。
+    if (!trimFailed && previewTargetAbsent(rbPreview)) return 'absent';
     return !trimFailed;
     };
     // r228(方案 1.4、接口 3.1.2–3.1.4):回退消息和文件(both)、编辑后重发(带着改后的内容进来,edit)先走文件流程:预演 → 确认框
@@ -9648,6 +9650,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     let rbBusy = null;
     let deliveryWithdrawal = null;
     let trimParams = null;
+    let cpPreview = null; // 对话预览的应答(previewTargetAbsent 据此判断这条消息是不是本来就不在会话记录里)
     let convPrepared = false;
     let beforeCompact = false; // 检查点在最近一次压缩之前,用户选了只还原文件
     const cpNotes = []; // 文件流程的结果句(部分还原、只还原文件的结果),流程结束后一并弹出
@@ -9677,6 +9680,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         confirmDialog(`${CHECKPOINT_PREVIEW_FAILED}${trimFailureReason(pv)}`);
         return 'failed';
       }
+      cpPreview = pv.preview;
       // ② 停回合(本窗格显示的正是该会话时;是否在跑以此刻为准),带 withdrawUuids、cancelQueued。
       if (paneStillOn(rbKey)) await stopTurnForRollback({ pid: runningPidHere(), ownerKey: rbKey, sessionId, withdrawUuids: cpWithdrawUuids, cancelQueued: cancelQueuedFor(pv.preview) });
       return 'ok';
@@ -9692,9 +9696,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         },
         // 清单非空:确认之后、真还原之前准备对话。压缩之前 → 问要不要只还原文件;确认后回合在跑先停(同回退菜单的只还原文件),
         // 从这里起按只还原文件处理。
+        // 预览说这条消息本来就不在会话记录里 → 不真还原(没有单独的文件备份),提交失败时文件与对话都保持原样。
         beforeRestore: async () => {
           const st = await prepareConversation();
-          if (st === 'ok') return true;
+          if (st === 'ok') return previewTargetAbsent(cpPreview) ? 'absent' : true;
           if (st !== 'before-compact' || !(await askFilesOnly())) return false;
           beforeCompact = true;
           const pid = runningPidHere();

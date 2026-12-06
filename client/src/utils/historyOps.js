@@ -85,6 +85,12 @@ const CANCEL_QUEUED_TARGETS = Object.freeze(['turn', 'fold', 'before-tool']);
 export function cancelQueuedFor(preview) {
   return CANCEL_QUEUED_TARGETS.includes(preview?.report?.target);
 }
+// r228:预览的 report.target 是 absent(这条消息不在会话记录里,「本来就不在」)。它没有自己的提问行,命令行也就没有它单独的文件
+// 备份(与文件预演回 404 MESSAGE_NOT_FOUND 同一情形);而「本来就不在」能不能回退要到提交时按交付账本才定,预览不校验。
+// 回退类在真还原之前据此不还原文件(fileRewindFlow.js 的 beforeRestore 返回 'absent'),提交失败时文件与对话都保持原样。
+export function previewTargetAbsent(preview) {
+  return preview?.report?.target === 'absent';
+}
 
 // ── r188:回滚类操作「先停、等它停稳、再动磁盘」的两个小步骤(不依赖组件状态,便于单测)──────────
 // 后端在回合进行中一律拒绝裁剪(409 SESSION_RUNNING);回合停下后进程退出时可能再追加一笔收尾记录,

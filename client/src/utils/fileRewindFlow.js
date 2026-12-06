@@ -40,6 +40,8 @@ const pathList = (v) => (Array.isArray(v) ? v.filter((f) => typeof f === 'string
  *     只还原文件在这里停回合)。返回 false = 中止,文件不动。只在真要还原(清单非空)时调用。
  *     返回 'files' = 照常真还原,但从这里起按「只还原文件」处理(对话不回退、结果与失败按只还原文件提示、不问「仍要只回退对话吗」)——
  *     回到检查点时检查点在最近一次压缩之前、用户在调用方的确认里选了只还原文件(接口 3.1.3 第 4 条)。
+ *     返回 'absent' = 对话预览说这条消息不在会话记录里(historyOps.js 的 previewTargetAbsent):不调真还原,按这条消息没有单独的
+ *     文件备份处理(outcome 'missing',code MESSAGE_NOT_FOUND),对话回退类接着只回退对话。只对对话回退类有意义。
  *   silent:true 时不弹确认框(都按「确认」处理),提示照常 —— 只给「重做整轮」用(它原来就不为文件弹框)。
  * 返回 { outcome, proceed, fileNote, files, skippedLinks, error, code }:
  *   outcome:'restored' 文件已还原 | 'empty' 清单为空(没调真还原,或真还原回 restored:false)| 'missing' 没有备份
@@ -110,6 +112,9 @@ export async function runFileRewindFlow({
     const prepared = await beforeRestore();
     if (!prepared) return result('aborted', { files });
     if (prepared === 'files') conv = false;
+    // 对话预览说这条消息本来就不在会话记录里:它没有自己的提问行,命令行没有它单独的文件备份(与上面预演回 404 MESSAGE_NOT_FOUND
+    // 同一情形),不调真还原、文件记为未改动。「本来就不在」能否回退要到提交对话时才定,文件不先动,提交失败时两样都保持原样。
+    else if (prepared === 'absent' && conv) return result('missing', { proceed: true, fileNote: FILE_NOTE_UNTOUCHED, code: 'MESSAGE_NOT_FOUND', files });
   }
 
   // ④ 真还原,expectedHash = 确认时清单的 previewHash;409 FILE_REWIND_CHANGED 按新清单再确认一次

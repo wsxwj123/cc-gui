@@ -3,7 +3,8 @@
 //   请求与弹框都用替身注入,不连任何服务。覆盖:正常还原;清单为空不调真还原;409 FILE_REWIND_CHANGED 按新清单再确认一次后成功;
 //   再次 409;部分还原;用户取消;没有备份;对话回退类文件失败后选「只回退对话」或取消;只还原文件的几种失败句;预演失败;
 //   beforeRestore 的时机与中止;重做整轮不弹框(silent);r228 T8:beforeRestore 返回 'files' 后按只还原文件处理(回到检查点在压缩之前);
-//   测试锁定后补定(3.1.3):预演回 404 MESSAGE_NOT_FOUND 按「没有单独的文件备份」处理(第 12 段)。
+//   测试锁定后补定(3.1.3):预演回 404 MESSAGE_NOT_FOUND 按「没有单独的文件备份」处理(第 12 段);对话预览说这条消息本来就
+//   不在会话记录里时 beforeRestore 返回 'absent',不调真还原(r216 P8 的修复,第 13 段,含两个调用处的源码守卫)。
 // 跑法:node tests/unit/check-r228-file-rewind-flow.mjs
 import assert from 'node:assert/strict';
 import { runFileRewindFlow } from '../../client/src/utils/fileRewindFlow.js';
@@ -293,6 +294,37 @@ for (const kind of ['both', 'edit', 'files', 'checkpoint']) {
   // 只认 404 + MESSAGE_NOT_FOUND:别的状态码带同一个代码仍是预演失败
   const odd = harness({ responses: [{ status: 500, body: { ok: false, code: 'MESSAGE_NOT_FOUND', error: '出错了' } }] });
   eq((await runFileRewindFlow({ ...odd.args, kind: 'both' })).outcome, 'preview-failed', '500 + MESSAGE_NOT_FOUND 不算这一条');
+}
+
+// ── 13 beforeRestore 返回 'absent'(对话预览说这条消息本来就不在会话记录里)→ 不调真还原,按没有单独的文件备份只回退对话 ──
+// r216 P8 的根因:「本来就不在」的预览不校验、提交时才按交付账本定能否回退;先还原文件再提交时,提交失败会留下「文件已还原、对话没回退」。
+for (const kind of ['both', 'edit', 'checkpoint']) {
+  const { log, args } = harness({ responses: [preview([A, B])], before: 'absent' });
+  const r = await runFileRewindFlow({ ...args, kind, label: '提问' });
+  eq([r.outcome, r.proceed, r.fileNote, r.code], ['missing', true, UNTOUCHED, 'MESSAGE_NOT_FOUND'], `${kind}:'absent' → 只回退对话,文件结果句为未改动`);
+  eq([log.calls.length, log.before, log.confirms.length, log.notices.length, log.alerts.length], [1, 1, 1, 0, 0], `${kind}:只预演一次,不真还原,不另外提示`);
+}
+{
+  const { previewTargetAbsent } = await import('../../client/src/utils/historyOps.js');
+  eq([
+    previewTargetAbsent({ report: { target: 'absent', absent: true } }), previewTargetAbsent({ report: { target: 'turn' } }),
+    previewTargetAbsent({ report: { target: 'first' } }), previewTargetAbsent(null), previewTargetAbsent({}),
+  ], [true, false, false, false, false], 'previewTargetAbsent 只认 report.target 为 absent');
+  // 两个调用处(回退菜单 handleRollback、回到检查点 restoreCheckpoint)把预览的「本来就不在」交给流程
+  const { readFileSync } = await import('node:fs');
+  const APP = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
+  const RB = APP.slice(APP.indexOf('const handleRollback = useCallback'), APP.indexOf('const restoreCheckpoint = useCallback'));
+  const iStop = RB.indexOf('await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });');
+  const iAbsent = RB.indexOf("if (!trimFailed && previewTargetAbsent(rbPreview)) return 'absent';");
+  const iEnd = RB.indexOf('return !trimFailed;\n    };');
+  ok(iStop > 0 && iStop < iAbsent && iAbsent < iEnd, `handleRollback:预览通过、停回合之后,本来就不在 → 'absent'(${iStop} / ${iAbsent} / ${iEnd})`);
+  ok(RB.includes('beforeRestore: prepareConversation, silent: softFiles,'), 'handleRollback:prepareConversation 仍是文件流程的 beforeRestore');
+  const CP = APP.slice(APP.indexOf('const restoreCheckpoint = useCallback'), APP.indexOf('// r211:手机抽屉里的时间线'));
+  const iFail = CP.indexOf("return 'failed';");
+  const iKeep = CP.indexOf('cpPreview = pv.preview;');
+  const iStop2 = CP.indexOf('if (paneStillOn(rbKey)) await stopTurnForRollback({ pid: runningPidHere(),');
+  ok(iFail > 0 && iFail < iKeep && iKeep < iStop2, `restoreCheckpoint:预览通过后记下应答(${iFail} / ${iKeep} / ${iStop2})`);
+  ok(CP.includes("if (st === 'ok') return previewTargetAbsent(cpPreview) ? 'absent' : true;"), "restoreCheckpoint:准备好且本来就不在 → 'absent'");
 }
 
 console.log(`✓ check-r228-file-rewind-flow:${checks} 项断言全部通过`);
