@@ -3,9 +3,10 @@
 // 已有草稿、会话被裁空)、回到原会话要能看到发生了什么、磁盘侧(还原文件 + 裁剪)不能停在半截。
 // 基建照抄 r146-crosstalk(helpers 是那边的副本)。拦请求只拖延、不改响应。
 import { test, expect } from '@playwright/test';
-import { NAV, R146, countTranscriptLines, live, readRewindPoint, transcriptMentions, userRowOf } from './helpers/fixtures.mjs';
+import path from 'node:path';
+import { NAV, R146, countTranscriptLines, fixtureCwd, live, readRewindPoint, transcriptMentions, userRowOf } from './helpers/fixtures.mjs';
 import {
-  boot, clearSlowStart, clearSlowStartFor, composer, holdRequests, openSessionBySearch, releaseAllRuns,
+  boot, clearSlowStart, clearSlowStartFor, composer, confirmFileRewindDialog, fileRewindStub, holdRequests, openSessionBySearch, releaseAllRuns,
   sendPrompt, sessionRow, switchTo, waitTurnRunning, releaseChunk2, releaseTurnEnd,
 } from './helpers/ui.mjs';
 
@@ -20,7 +21,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 test.afterEach(async ({ page }) => {
-  for (const glob of ['**/api/sessions/*/trim', '**/api/checkpoints/*/restore']) {
+  for (const glob of ['**/api/sessions/*/trim', '**/api/sessions/*/rewind-files']) {
     try { await page.unroute(glob); } catch { /* 页面可能已关 */ }
   }
   clearSlowStart(CTL);
@@ -91,9 +92,11 @@ test('T1 编辑后重发、裁剪期间切走:回到 A 时输入框里是【改�
   const box = composer(page);
   await expect(box, '「编辑后重发」应把原文放进输入框').toHaveValue(pa1, { timeout: 10_000 });
 
+  await fileRewindStub(page);   // r228:编辑后重发在点发送时先预演文件(接口 3.1.2);假命令行没有备份,桩按约定应答「没有需要还原的文件」
   const trim = await holdRequests(page, '**/api/sessions/*/trim', (u, m) => m === 'POST');
   await box.fill(edited);
   await box.press('Enter');
+  await confirmFileRewindDialog(page, '还原并发送');
   await expect.poll(() => trim.held(), { message: '裁剪请求应已发出并被拦住', timeout: 20_000 }).toBeGreaterThan(0);
   await switchTo(page, Bx.mark);
   trim.release();
@@ -115,11 +118,12 @@ test('T2 「回退消息和文件」在还原文件期间切走:还原与裁剪�
 
   await switchTo(page, Bx.mark);
   await runOneTurn(page, A, pa1);
-  const restore = await holdRequests(page, '**/api/checkpoints/*/restore', (u, m) => m === 'POST');
+  // r228:文件还原改走命令行原生(接口 3.2.1);桩应答预演并挂住真还原。顺序按接口 3.1.2「确认后」:先预览、停回合、真还原,文件这一步成功后才提交对话回退。
+  const restore = await fileRewindStub(page, { files: [path.join(fixtureCwd(), 'r146b-t2-file.txt')], holdRestore: true });
   await rollbackMenu(page, pa1, /回退消息和文件/);
-  await expect.poll(() => restore.held(), { message: '还原文件的请求应已发出并被拦住(前置:这条消息有快照)', timeout: 20_000 }).toBeGreaterThan(0);
-  // r217(改法乙):顺序按接口 3.2——先预览、提交成功后才还原文件。还原请求被拦住的此刻,回退点必须已经写下。
-  expect(readRewindPoint(A.sid), '还原文件的请求发出时,回退提交应已成功(提交先于还原)').not.toBeNull();
+  await confirmFileRewindDialog(page, '回退');
+  await expect.poll(() => restore.rec.restores.length, { message: '真还原文件的请求应已发出并被拦住(前置:预演有可还原的文件)', timeout: 20_000 }).toBeGreaterThan(0);
+  expect(readRewindPoint(A.sid), '真还原请求被挂住时,对话回退不应已提交(先还原文件,成功后才提交对话回退)').toBeNull();
   await switchTo(page, Bx.mark);
   restore.release();
   await expectRewound(A.sid, pa1);   // 还原与回退都做完(不留半截)
