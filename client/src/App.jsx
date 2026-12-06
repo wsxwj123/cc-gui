@@ -8655,10 +8655,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // r146c:调用方登记的"放弃重发时的善后"(回退把本来要重发的内容留回原会话)。resendReplacing 一被调用
   // 就取走并清空,一次一对,不跨调用残留;工具重做不登记(它的续跑是隐藏消息,没有可留回的文字)。
   const resendAbandonRef = useRef(null);
+  // r228:调用方登记的"重发真正发出那一刻要做的事"(回退把文件这一步的结果句放到这一刻显示,与重发的气泡同时出现)。
+  // 与 resendAbandonRef 同样一被调用就取走并清空。
+  const resendSentRef = useRef(null);
   const resendReplacing = useCallback((text, opts = {}, busy = null) => {
     const ownerKey = queueKeyFor(getLocalSession());
     const onAbandon = resendAbandonRef.current;
     resendAbandonRef.current = null;
+    const onSent = resendSentRef.current;
+    resendSentRef.current = null;
     // r188:调用方交过来的「回退进行中」标记 —— 重发真正发出或放弃时清掉(只清自己接手的那一个)。
     // r188b:标记由调用方作为第三个参数传入(不再在被调用时读窗格上的槽:槽可能已被同会话的另一次回退覆盖)。
     const releaseBusy = () => { if (busy && rollbackBusyRef.current === busy) rollbackBusyRef.current = null; };
@@ -8672,6 +8677,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       try {
         handleSendRef.current?.(text, { ...opts, forceSend: true });
       } finally { releaseBusy(); }
+      onSent?.(); // 与上面推入的气泡同一时刻(同一次渲染)
     };
     setTimeout(tick, 50);
   }, [getLocalSession, paneStillOn]);
@@ -9555,8 +9561,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 重发或回填,不留一个已撤回却仍显示「已并入」(或被对账翻成待复核)的条目。失败时不动,按排队栏现有规则对账。
     if (!trimFailed && steerTarget) useStore.getState().dropRolledBackSteer(queueKeyFor(sel), msg.steerUuid || msg.uuid);
 
-    // r228(接口 3.1.4):对话提交成功 → 提示里接上文件这一步的结果句(重做整轮照原来不提示)。
-    if (!trimFailed && rbFileNote && !softFiles) noteHere(rbFileNote);
+    // r228(接口 3.1.4):对话提交成功 → 结束提示接上文件这一步的结果句(重做整轮照原来不提示)。仍在本会话时等重发真正发出(重发的
+    // 气泡出现)那一刻再显示(见下方 resendSentRef),没有可重发的内容时在最后显示;切走、放弃重发时随留给本会话的提示一起给出。
+    const rbEndNote = !trimFailed && !softFiles ? rbFileNote : '';
+    if (rbEndNote && !stillHere()) diskNotes.push(rbEndNote);
 
     // r146 R3:裁剪期间切走 —— 磁盘已裁,窗格动作与重发全部放弃,本来要重发的内容留给本会话。
     if (!stillHere()) {
@@ -9621,6 +9629,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
     }
     // r146c:拉历史期间切走 —— 不重发,本来要重发的内容同样留给本会话(原来直接 return,改后的文字就丢了)。
+    if (rbEndNote && !stillHere()) diskNotes.push(rbEndNote);
     if (!stillHere()) { leaveForOwner({ notes: diskNotes, trimOk: !trimFailed, wiped: sessionWasReset }); return; }
 
     // 6) act per mode
@@ -9632,6 +9641,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const { prompt: resendPrompt, meta: resendMeta } = resendPayloadForMessage(msg);
     if (resendPrompt && handleSendRef.current) {
       // r146c:等停止落地(≤4s)期间切走 → resendReplacing 放弃重发时调这个善后(一次性登记、一次性取走)。
+      // r228:放弃重发时文件结果句随留言给出;发出时在发出那一刻显示。
+      if (rbEndNote) diskNotes.push(rbEndNote);
+      resendSentRef.current = rbEndNote ? () => noteHere(rbEndNote) : null;
       resendAbandonRef.current = () => leaveForOwner({ notes: diskNotes, trimOk: !trimFailed, wiped: sessionWasReset });
       // r188:「回退进行中」标记交给 resendReplacing,由它在重发真正发出或放弃时清。
       rbHandedOff = true;
@@ -9654,7 +9666,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         }
         resendReplacing(resendText || resendPrompt, resendMeta ? { meta: resendMeta } : {}, rbBusy);
       }
-    }
+    } else if (rbEndNote) noteHere(rbEndNote);
     } finally {
       // r188:没交给 resendReplacing 的所有出口(切走放弃、裁剪失败、edit 模式、没有可重发的内容、抛错)清标记。
       if (!rbHandedOff && rollbackBusyRef.current === rbBusy) rollbackBusyRef.current = null;
