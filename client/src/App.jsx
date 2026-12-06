@@ -9729,8 +9729,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       try {
         const tr = await runHistoryOpSettled(sessionId, 'trim', trimParams);
         trimOk = tr.ok;
-        // r182 / r188:会话回到这条提问之前 → 只删停止时刻不早于提问时间的留存副本并记墓碑(同 truncateUi;取不到时间整表删)。
-        if (tr.ok) dropRetainedSince(sessionId, cutTsOf(ts));
+        // r182 / r188:会话回到这条提问之前 → 只删停止时刻不早于提问时间(ts,毫秒;为 null 时截断点为 0,等于整表删)的留存副本并记墓碑(同 truncateUi)。
+        if (tr.ok) dropRetainedSince(sessionId, cutTsOf(new Date(ts).getTime()));
         if (!tr.ok) trimFailure = tr;
           if (tr.sessionReset) {
             // 扫全部 pane(不只 selectedSession=pane0 镜像):检查点按钮可能开在 1-5 号

@@ -106,7 +106,7 @@ ok(!names.has('checkpointResolveParams') && !A.includes('checkpointResolveParams
   const WD = 'deliveryWithdrawal = withdrawDelivery(messageUuid);';
   ok(at(WD) > at('rollbackBusyRef.current = rbBusy;') && at(WD) < at('if (paneStillOn(rbKey)) await stopTurnForRollback('), '在挂标记之后、停回合之前撤回');
   ok(CP.includes('trimParams = { projectHash, ...trimAnchor, ...(cpSeenUuids ? { seenUuids: cpSeenUuids } : {}) };') && at("await runHistoryOpSettled(sessionId, 'trim', trimParams);") > at('trimParams = { projectHash'), '预览与带重试提交用同一份参数');
-  ok(CP.includes('if (tr.ok) dropRetainedSince(sessionId, cutTsOf(ts));'), '留存副本按条目的 ts 清理');
+  ok(CP.includes('if (tr.ok) dropRetainedSince(sessionId, cutTsOf(new Date(ts).getTime()));'), '留存副本照旧按 entry.ts 清理');
   const iSettle = at('deliveryWithdrawal?.settle(trimOk);');
   ok(iSettle > at("await runHistoryOpSettled(sessionId, 'trim'") && iSettle < at('if (!trimOk) {', iSettle + 1), '提交结束后、弹窗之前 settle');
   const fin = CP.slice(CP.lastIndexOf('} finally {'));
