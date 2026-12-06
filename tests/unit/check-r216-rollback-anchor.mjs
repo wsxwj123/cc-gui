@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // 单测 r216 T6:回滚与回到检查点按消息编号定位(接口 3.6.4、3.6.5)。
 //   R 源码守卫(handleRollback 无法在 node 里真跑,钉关键写法;改回旧写法会红):
-//     · 定位不再按时间相等,两处都找不到时按 messageUuid;挑快照用 checkpointResolveParams;裁剪锚点用 trimAnchorForMessage,
+//     · 定位不再按时间相等,两处都找不到时按 messageUuid;裁剪锚点用 trimAnchorForMessage(r228:不再挑影子快照,
+//       checkpointResolveParams 与 resolve / restore 调用都已删除,文件还原见 check-r228-file-rewind-flow),
 //       为 null 时不发请求、按 SESSION_NOT_FOUND 失败;不再出现 fromTimestamp;
 //     · 在途气泡在停回合之前撤回交付,裁剪一结束就 settle(成功含「本来就不在」),finally 兜底 settle(false);
 //     · 「本来就不在」按普通成功处理,不另加提示。
@@ -23,7 +24,8 @@ const A = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'ut
 const imp = /import \{([^}]*)\} from '\.\/utils\/messageAnchor\.js';/.exec(A);
 ok(imp, 'App.jsx 导入 messageAnchor.js');
 const names = new Set(imp[1].split(',').map((s) => s.trim()).filter(Boolean));
-for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheckpoint', 'checkpointResolveParams']) ok(names.has(n), `导入了 ${n}`);
+for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheckpoint']) ok(names.has(n), `导入了 ${n}`);
+ok(!names.has('checkpointResolveParams') && !A.includes('checkpointResolveParams'), 'r228:不再导入、调用 checkpointResolveParams');
 
 // ── R handleRollback ──────────────────────────────────────────────────────────────
 {
@@ -37,10 +39,9 @@ for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheck
   const fb = RB.slice(at(FB), at('}', at(FB)) + 1);
   ok(fb.includes('idxInStore = messages.findIndex((m) => m.uuid === msg.messageUuid);'), '历史里找 uuid === messageUuid');
   ok(fb.includes('idxInChat = chatMessages.findIndex((m) => m.messageUuid === msg.messageUuid);'), '本地里找 messageUuid 相同的');
-  // 挑快照
-  const rc = RB.slice(at('const resolveCheckpointSha = async () => {'), at('const truncateUi = () => {'));
-  ok(rc.includes('if (msg.checkpointSha) return msg.checkpointSha;'), '气泡上有快照编号时仍直接用');
-  ok(rc.includes('const params = checkpointResolveParams(msg);') && !rc.includes("params.set('timestamp'"), '挑快照参数由 checkpointResolveParams 给,不再自己带时间');
+  // r228:影子快照停用 —— 回退里不再挑快照、不再调旧的 resolve / restore 接口,文件还原改走 runFileRewindFlow
+  ok(!RB.includes('resolveCheckpointSha') && !RB.includes('/api/checkpoints') && !RB.includes('checkpointSha'), 'r228:回退里没有影子快照的调用');
+  ok(RB.includes('const fr = await runFileRewindFlow({') && RB.includes("kind: 'files'"), 'r228:回退消息和文件、编辑后重发、只还原文件都走 runFileRewindFlow');
   // 裁剪锚点
   ok(!code(RB).includes('fromTimestamp'), '回滚不再发 fromTimestamp');
   const iAnchor = at('const trimAnchor = trimAnchorForMessage(msg);');
@@ -80,7 +81,7 @@ for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheck
   eq(trimFailureReason({ code: 'SESSION_NOT_FOUND' }), '原因：会话记录里找不到这条消息。', 'SESSION_NOT_FOUND 的原因句');
   eq(trimFailureReason({ ok: false, code: 'SESSION_ANCHOR_AMBIGUOUS', error: '会话里有多条记录用了这个编号,为免截错没有裁剪' }),
     '原因：会话里有多条记录用了这个编号,为免截错没有裁剪（代码 SESSION_ANCHOR_AMBIGUOUS）。', '重复编号走兜底写法');
-  ok(RB.includes("setProviderSwitchNotice({ text: ['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, fileNote].filter(Boolean).join('') });"), '失败黄字形式不变');
+  ok(RB.includes(": ['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, rbFileNote].filter(Boolean).join('') });"), '失败黄字形式不变');
 }
 
 // ── C restoreCheckpoint ───────────────────────────────────────────────────────────
@@ -188,8 +189,8 @@ for (const n of ['withdrawDelivery', 'trimAnchorForMessage', 'trimAnchorForCheck
   // 回退菜单与编辑后重发(同一个 handleRollback):提交失败 → 黄字前缀 + 原因句
   const RB2 = seg('const handleRollback = useCallback', 'useEffect(() => { handleRollbackRef.current = handleRollback; }');
   ok(RB2.includes("tr = await runHistoryOpSettled(sel.sessionId, 'trim', body);\n        if (!tr.ok) { trimFailed = true; trimFailure = tr; }"), '回退菜单:提交失败记下结果');
-  ok(RB2.includes("setProviderSwitchNotice({ text: ['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, fileNote].filter(Boolean).join('') });"), '回退菜单:黄字前缀 + 原因句');
-  ok(RB2.includes("leaveForOwner({ notes: diskNotes, trimOk: !trimFailed, trimReason: trimFailed ? trimFailureReason(trimFailure) : '', wiped: wipedAway });"), '回退菜单:切走时原因留给本会话');
+  ok(RB2.includes(": ['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, rbFileNote].filter(Boolean).join('') });"), '回退菜单:黄字前缀 + 原因句');
+  ok(RB2.includes("trimOk: !trimFailed, trimReason: trimFailed ? trimFailureReason(trimFailure) : '', wiped: wipedAway });"), '回退菜单:切走时原因留给本会话');
   // 回到检查点:提交失败 → 「没有回到 checkpoint」+ 原因句
   ok(A.includes("if (!tr.ok) trimFailure = tr;") && A.includes('confirmDialog(`没有回到 checkpoint ${sha.slice(0, 7)}：会话回退没有完成，文件与对话都保持原样。${trimFailureReason(trimFailure)}`);'), '回到检查点:提交失败的弹窗带原因句');
   // 报错下方的按钮(内容审核回退走 handleRetryTool):提交失败 → 「回退失败：」+ 服务端原因

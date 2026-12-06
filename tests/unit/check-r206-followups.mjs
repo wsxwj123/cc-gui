@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   trimFailureReason, rollbackFollowupFailedText, ROLLBACK_FOLLOWUP_FAILED_NOTICE, ROLLBACK_REFRESH_HINT,
-  ROLLBACK_STOPPING_NOTICE,
+  ROLLBACK_STOPPING_NOTICE, trimFailureCause, fileRestoredConversationFailedText, FILE_NOTE_RESTORED,
 } from '../../client/src/utils/historyOps.js';
 
 let passed = 0;
@@ -113,7 +113,9 @@ await t('1b 回归:会话被裁空时窗格已切走 → 只记 wipedAway,不做
 const POST = cut('// r146 R3:裁剪期间切走', '// 3) 在跑的回合已在破坏性阶段开头停下(r188)');
 const POST_NAMES = ['stillHere', 'trimFailed', 'queueKeyFor', 'sel', 'dropRetainedSince', 'rbCutTs', 'setProviderSwitchNotice',
   'ROLLBACK_STOPPING_NOTICE', 'trimFollowupFailed', 'leaveForOwner', 'diskNotes', 'ROLLBACK_REFRESH_HINT', 'trimFailureReason',
-  'trimFailure', 'wipedAway', 'rbFileOutcome', 'placeBackForOwner', 'rollbackFollowupFailedText', 'fetchMessagesForTab', 'projectHash'];
+  'trimFailure', 'wipedAway', 'rbFileNote', 'rbFileRestored', 'placeBackForOwner', 'rollbackFollowupFailedText', 'fetchMessagesForTab', 'projectHash',
+  // r228:文件结果改由文件流程给出(rbFileNote 句子本身、rbFileRestored 是否已还原);文件已还原而对话提交失败另有一句
+  'trimFailureCause', 'fileRestoredConversationFailedText', 'FILE_NOTE_RESTORED'];
 const runPost = new AsyncFunction('ctx', `let { ${POST_NAMES.join(', ')} } = ctx;\n${POST}\nreturn 'continued';`);
 const postCtx = (over = {}) => {
   const log = { notices: [], leave: [], fetches: [], dropped: [] };
@@ -123,7 +125,8 @@ const postCtx = (over = {}) => {
     dropRetainedSince: (k, ts) => log.dropped.push([k, ts]),
     setProviderSwitchNotice: (v) => log.notices.push(v),
     ROLLBACK_STOPPING_NOTICE, ROLLBACK_REFRESH_HINT, trimFailureReason, rollbackFollowupFailedText,
-    leaveForOwner: (o) => log.leave.push(o), diskNotes: ['磁盘提示。'], rbFileOutcome: 'restored',
+    leaveForOwner: (o) => log.leave.push(o), diskNotes: ['磁盘提示。'], rbFileNote: RESTORED, rbFileRestored: true,
+    trimFailureCause, fileRestoredConversationFailedText, FILE_NOTE_RESTORED,
     placeBackForOwner: () => PLACED,
     fetchMessagesForTab: async (...a) => { log.fetches.push(a); },
     ...over,
@@ -141,9 +144,17 @@ await t('1c 留在本会话、页面处理出错:黄字照接口文件,静默重
   assert.equal(log.leave.length, 0);
 });
 await t('1c 回归:留在本会话、裁剪失败 → 仍说裁剪失败与原因,不重拉', async () => {
-  const { ctx, log } = postCtx({ trimFailed: true, trimFailure: { thrown: true } });
+  // r228:文件没有还原(清单为空 / 没有备份 / 只回退对话)时照旧,文件结果句接在最后
+  const { ctx, log } = postCtx({ trimFailed: true, trimFailure: { thrown: true }, rbFileNote: '工作区文件未改动。', rbFileRestored: false });
   assert.equal(await runPost(ctx), undefined);
-  assert.equal(log.notices[0].text, '会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。原因：请求没有发出去。' + PLACED + RESTORED);
+  assert.equal(log.notices[0].text, '会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。原因：请求没有发出去。' + PLACED + '工作区文件未改动。');
+  assert.equal(log.fetches.length, 0);
+  assert.equal(log.dropped.length, 0);
+});
+await t('1c r228:文件已还原而对话提交失败 → 「文件已还原，但对话没有回退：<原因>」(接口 3.1.4),不重拉', async () => {
+  const { ctx, log } = postCtx({ trimFailed: true, trimFailure: { ok: false, code: 'SESSION_NOT_FOUND' } });
+  assert.equal(await runPost(ctx), undefined);
+  assert.equal(log.notices[0].text, '文件已还原，但对话没有回退：会话记录里找不到这条消息。' + PLACED);
   assert.equal(log.fetches.length, 0);
   assert.equal(log.dropped.length, 0);
 });
@@ -159,9 +170,13 @@ await t('1d 回归:中途切走、裁剪成功 → trimOk 为真;裁剪失败 �
   const ok = postCtx({ stillHere: () => false });
   await runPost(ok.ctx);
   assert.deepEqual(ok.log.leave[0], { notes: ['磁盘提示。'], trimOk: true, trimReason: '', wiped: false });
-  const bad = postCtx({ stillHere: () => false, trimFailed: true, trimFailure: { thrown: true } });
+  const bad = postCtx({ stillHere: () => false, trimFailed: true, trimFailure: { thrown: true }, rbFileRestored: false });
   await runPost(bad.ctx);
   assert.deepEqual(bad.log.leave[0], { notes: ['磁盘提示。'], trimOk: false, trimReason: '原因：请求没有发出去。', wiped: false });
+  // r228:文件已还原而对话提交失败 → 留言里另写明文件已还原
+  const restored = postCtx({ stillHere: () => false, trimFailed: true, trimFailure: { thrown: true } });
+  await runPost(restored.ctx);
+  assert.deepEqual(restored.log.leave[0], { notes: ['磁盘提示。', RESTORED], trimOk: false, trimReason: '原因：请求没有发出去。', wiped: false });
 });
 await t('1d 已裁空的留言(leaveForOwner 的 wiped 分支)本身不说裁剪失败', () => {
   const i = RB.indexOf('const leaveForOwner = (');

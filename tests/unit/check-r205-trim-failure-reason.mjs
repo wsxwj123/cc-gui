@@ -96,11 +96,12 @@ await t('4b SESSION_RUNNING 重试到时限仍失败 → 对应原因', async ()
 const A = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
 const RB = A.slice(A.indexOf('const handleRollback = useCallback'), A.indexOf('useEffect(() => { handleRollbackRef.current = handleRollback; }'));
 await t('5a 留在本会话的黄字:第一句 → 原因 → 放回输入框 → 文件结果', () => {
-  assert.ok(RB.includes("['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, fileNote]"));
+  assert.ok(RB.includes("['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, rbFileNote]")); // r228:文件结果句改名 rbFileNote
 });
 await t('5b 中途切走留给原会话的提示:第一句之后接原因(只在裁剪失败时)', () => {
   assert.ok(RB.includes("'回退过程中切换了会话：会话记录裁剪失败（磁盘历史未改动），原定的重发没有发出。',\n        trimOk ? '' : trimReason,"));
-  assert.ok(RB.includes("leaveForOwner({ notes: diskNotes, trimOk: !trimFailed, trimReason: trimFailed ? trimFailureReason(trimFailure) : '', wiped: wipedAway });"));
+  // r228:notes 在文件已还原而对话提交失败时多一句「工作区文件已还原…」,trimOk / trimReason 的写法不变。
+  assert.ok(RB.includes("trimOk: !trimFailed, trimReason: trimFailed ? trimFailureReason(trimFailure) : '', wiped: wipedAway });"));
 });
 await t('5c 记下失败结果:接口回的失败与请求抛的异常两条路都记', () => {
   assert.ok(RB.includes('if (!tr.ok) { trimFailed = true; trimFailure = tr; }'));
@@ -138,7 +139,8 @@ await t('6c 回到检查点:预览与提交失败都弹「没有回到 checkpoin
 });
 await t('6d 回退菜单:预览失败与提交失败同一句黄字(前缀不变,接原因句)', () => {
   assert.ok(RB.includes("const pv = await previewHistoryOp(sel.sessionId, 'trim', body);\n          if (pv.ok) rbPreview = pv.preview;\n          else { trimFailed = true; trimFailure = pv; }"));
-  assert.ok(RB.includes("setProviderSwitchNotice({ text: ['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, fileNote].filter(Boolean).join('') });"));
+  // r228:文件结果句改由文件流程给出(rbFileNote);文件已还原而对话提交失败另有一句(接口 3.1.4),其余前缀与原因句不变。
+  assert.ok(RB.includes(": ['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, rbFileNote].filter(Boolean).join('') });"));
 });
 
 console.log(`\n[check-r205-trim-failure-reason] ${passed} passed, ${fails.length} failed`);

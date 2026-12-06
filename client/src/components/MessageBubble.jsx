@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { User, Brain, Copy, Check, RotateCcw, Pencil, GitBranch, Archive, Scissors, AlertTriangle } from './Icon.jsx';
+import { User, Brain, Copy, Check, RotateCcw, Pencil, GitBranch, Archive, Scissors, AlertTriangle, FileDiff } from './Icon.jsx';
 import {
   computeCostForMessage, costUnavailableReason, costSourceLabel, costUnknownNote, COST_REASON_TEXT,
   formatCost, displayUsd, costTitle,
@@ -147,11 +147,13 @@ import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { thinkingLabel } from '../utils/streamStatus.js';
 import { ImageLightbox } from './ImageLightbox.jsx';
 
-// Per-message rollback menu. Shows three choices on click:
+// Per-message rollback menu. Choices on click:
 //   - rollback message + later replies only (chat trim)
 //   - rollback message + files, then resend
 //   - rollback message + files, then put text back in composer
-// onAction is invoked with { mode: 'message'|'both'|'edit' }.
+//   - r228:restore files only (conversation untouched)
+//   - summarize before / summarize after
+// onAction is invoked with { mode: 'message'|'both'|'edit'|'files'|'summarize-before'|'summarize-after' }.
 function RollbackMenu({ message, onAction }) {
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState(null); // {top,right} viewport coords
@@ -265,7 +267,7 @@ function RollbackMenu({ message, onAction }) {
         <RotateCcw size={13} className="text-amber-600 mt-0.5 shrink-0" />
         <div>
           <div className="text-[13px] font-medium text-ink font-body">回退消息和文件</div>
-          <div className="text-[11px] text-ink-faint font-body">还原文件快照，裁剪会话，再次发送本条</div>
+          <div className="text-[11px] text-ink-faint font-body">还原写文件、改文件工具改过的文件，裁剪会话，再次发送本条</div>
         </div>
       </button>
       <button
@@ -276,6 +278,17 @@ function RollbackMenu({ message, onAction }) {
         <div>
           <div className="text-[13px] font-medium text-ink font-body">编辑后重发</div>
           <div className="text-[11px] text-ink-faint font-body">自动回退文件，文本回到输入框</div>
+        </div>
+      </button>
+      {/* r228(接口 3.1.1):只还原文件,对话不动(走命令行自己的文件备份) */}
+      <button
+        onClick={() => { onAction({ mode: 'files' }); setOpen(false); }}
+        className="w-full text-left px-3 py-2.5 hover:bg-canvas-warm flex items-start gap-2"
+      >
+        <FileDiff size={13} className="text-amber-600 mt-0.5 shrink-0" />
+        <div>
+          <div className="text-[13px] font-medium text-ink font-body">只还原文件</div>
+          <div className="text-[11px] text-ink-faint font-body">把写文件、改文件工具改过的文件还原到这条消息发送前，对话保持原样</div>
         </div>
       </button>
       <div className="border-t border-canvas-deep" />

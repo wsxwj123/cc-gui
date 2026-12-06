@@ -144,12 +144,19 @@ const RB = A.slice(A.indexOf('const handleRollback = useCallback'), A.indexOf('u
 const STOP_FN_AT = A.indexOf('const stopTurnForRollback = useCallback');
 const STOP_FN = A.slice(STOP_FN_AT, A.indexOf('const handleRollback = useCallback'));
 // r217(接口 3.2):顺序改为 预览 → 停回合 → 提交(带重试)→ 还原文件;预览失败不停回合;停回合请求可多带 withdrawUuids、cancelQueued。
-await t('3 回滚:预览 → 先停(等回话)→ 提交(带重试)→ 还原文件', async () => {
+// r228(方案 1.4):需要还原文件的模式改为先文件后对话 —— 预览、停回合合成 prepareConversation,作为文件流程的 beforeRestore
+// (确认之后、真还原之前调);没走到那一步的在文件流程之后补调一次;提交在这之后。旧的「提交成功后才还原文件」整段已删。
+await t('3 回滚:预览 → 先停(等回话)→ 还原文件 → 提交(带重试)', async () => {
   const iPreview = RB.indexOf("await previewHistoryOp(sel.sessionId, 'trim', body)");
   const iStop = RB.indexOf('await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });');
-  const iRestore = RB.indexOf("const shouldRestoreFiles = !trimFailed && (mode === 'both' || mode === 'edit');");
+  const iPrepare = RB.indexOf('const prepareConversation = async () => {');
+  const iPrepareEnd = RB.indexOf('return !trimFailed;\n    };', iPrepare);
+  const iFiles = RB.indexOf('beforeRestore: prepareConversation, silent: softFiles,');
+  const iLate = RB.indexOf('if (!convPrepared) await prepareConversation();');
   const iTrim = RB.indexOf("await runHistoryOpSettled(sel.sessionId, 'trim', body)");
-  assert.ok(iPreview > 0 && iPreview < iStop && iStop < iTrim && iTrim < iRestore, `${iPreview} / ${iStop} / ${iTrim} / ${iRestore}`);
+  assert.ok(iPrepare > 0 && iPrepare < iPreview && iPreview < iStop && iStop < iPrepareEnd && iPrepareEnd < iFiles && iFiles < iLate && iLate < iTrim,
+    `${iPrepare} / ${iPreview} / ${iStop} / ${iPrepareEnd} / ${iFiles} / ${iLate} / ${iTrim}`);
+  assert.ok(!RB.includes('shouldRestoreFiles') && !RB.includes('/api/checkpoints'), 'r228:提交之后不再还原文件(旧的影子快照还原整段已删)');
   assert.ok(RB.includes('if (!trimFailed && stillHere()) {\n      await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });'), '预览失败(或窗格已切走)不停回合');
   assert.ok(/if \(!trimFailed && sel\?\.sessionId && projectHash\) \{\n\s*let tr = null;/.test(RB), '预览失败不提交');
   assert.ok(!/runHistoryOp\(sel\.sessionId, 'trim'/.test(RB), '回滚裁剪不许再走不重试的单次调用');

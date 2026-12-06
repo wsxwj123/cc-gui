@@ -185,6 +185,9 @@ export function trimFailureReason(failure) {
   return `原因：${error}${/[。？！.?!]$/.test(error) ? '' : '。'}`;
 }
 
+/** 同上的原因去掉开头的「原因：」—— 接在「文件已还原，但对话没有回退：」「没有还原：」这类以冒号结尾的前缀之后用(r228)。 */
+export const trimFailureCause = (failure) => trimFailureReason(failure).replace(/^原因：/, '');
+
 // r217(接口 3.2):带回退点发送时命令行没有按回退点续接(服务端已删回退点,发送流里先来一行 cgui_rewind_cleared)。
 export const REWIND_CLEARED_NOTICE = '回退没有生效：命令行没有按回退点续接，对话已恢复为回退前的内容，这条消息没有发出。';
 // r217(接口 3.2):回到压缩之前的检查点时的确认(按钮「只还原文件」「取消」)。
@@ -201,6 +204,133 @@ export const ROLLBACK_REFRESH_HINT = '刷新后可看到最新的会话记录。
  */
 export function rollbackFollowupFailedText({ where = '', fileNote = '' } = {}) {
   return [ROLLBACK_FOLLOWUP_FAILED_NOTICE, where, fileNote, ROLLBACK_REFRESH_HINT].filter(Boolean).join('');
+}
+
+// ── r228:文件还原(命令行自己的备份)的文案与确认框拼装(接口 3.1.2–3.1.4)────────────────────────────────
+// 四个入口共用:回退消息和文件(both)、编辑后重发(edit,在点发送时弹)、只还原文件(files)、回到检查点(checkpoint)。
+// 文字照接口文件原文(全角标点),不要改写。流程见 utils/fileRewindFlow.js。
+export const FILE_REWIND_TITLES = Object.freeze({
+  both: '回退消息和文件？',
+  edit: '还原文件并回退到这条消息之前，再发送编辑后的内容？',
+  files: '只还原文件？对话保持原样。',
+  checkpoint: '回到这条消息发送前？',
+});
+export const FILE_REWIND_CONFIRM_TEXTS = Object.freeze({ both: '回退', edit: '还原并发送', files: '还原', checkpoint: '回到这里' });
+export const FILE_REWIND_CANCEL_TEXT = '取消';
+export const FILE_REWIND_LIST_MAX = 20;            // 清单与工作区外两段各自最多列 20 行
+export const FILE_REWIND_NO_FILES = '这条消息之后没有需要还原的文件。';
+export const FILE_REWIND_OUTSIDE_HEAD = '以下文件在工作区外：';
+export const FILE_REWIND_CHECKPOINT_LINE = '会话消息回退到这条消息之前。';
+export const FILE_REWIND_NOTE_BASH = '命令行（Bash）和子代理改动的文件不会还原。';
+export const FILE_REWIND_RUNNING_LINE = '当前回合还在进行，确认后会先停止它。';
+export const FILE_CHECKPOINT_MISSING_REASON = '这一轮没有文件备份（开启原生快照之前的回合、超出命令行保留的最近 100 轮、备份已被清理，或设置里关闭了文件备份）';
+export const FILE_REWIND_CONVERSATION_ONLY_TEXT = '只回退对话';
+export const FILE_REWIND_CHANGED_ASK = '要还原的文件在确认之后有变化，按新的清单还原吗？';
+export const FILE_REWIND_CHANGED_CONFIRM_TEXT = '还原';
+export const FILE_REWIND_CHANGED_CANCEL_TEXT = '不还原文件';
+// 结果句(3.1.3、3.1.4)
+export const FILE_REWIND_EMPTY_RESULT = '没有需要还原的文件，工作区未改动。';
+export const FILE_REWIND_PARTIAL = '文件还原过程出错，工作区可能已部分还原，请检查改动。';
+export const FILE_REWIND_PARTIAL_NO_ROLLBACK = '文件还原过程出错，工作区可能已部分还原，请检查改动。对话没有回退。';
+export const FILE_REWIND_SESSION_RUNNING = '会话正在回复，文件没有还原。';
+export const FILE_REWIND_STILL_CHANGING = '要还原的文件仍在变化，这次没有还原文件。';
+export const FILE_NOTE_RESTORED = '工作区文件已还原到这条消息发送前的状态。';
+export const FILE_NOTE_UNTOUCHED = '工作区文件未改动。';
+// 回到检查点专有的几句(3.1.3 第 4 条、3.1.4 第 3 条);确认框文字同样由 fileRewindConfirmText 产出(kind:'checkpoint')。
+export const CHECKPOINT_RESTORED_PREFIX = '已回到检查点：会话已回退到这条消息之前。';
+export const CHECKPOINT_PREVIEW_FAILED = '没有回到检查点：会话回退没有完成，文件与对话都保持原样。';
+export const CHECKPOINT_BEFORE_COMPACT_RESTORED = '已回到检查点：文件已还原，对话保持原样（这条检查点在最近一次压缩之前）。';
+export const CHECKPOINT_BEFORE_COMPACT_MISSING = '这条检查点在最近一次压缩之前，对话不能回退；这一轮也没有文件备份，无法还原文件。';
+
+export const fileRewindSkippedText = (k) => `另有 ${k} 个文件是链接或所在目录已变，没有还原。`;
+/** 只还原文件成功:n = 清单文件数减 skippedLinks;skipped > 0 时句末接上跳过的说明。 */
+export const fileRewindRestoredText = (n, skipped = 0) => `已把 ${n} 个文件还原到这条消息发送前的状态。${skipped > 0 ? fileRewindSkippedText(skipped) : ''}`;
+export const fileRewindPreviewFailedText = (error) => `没有还原：${error}`;
+export const fileRewindFailedText = (error) => `文件没有还原：${error}`;
+/** 对话回退类文件这一步失败时的确认(按钮「只回退对话」「取消」);error 末尾的句号去掉,免得接成两个句号。 */
+export const fileRewindFailedAskText = (error) => `文件没有还原：${String(error ?? '').replace(/[。.]+$/, '')}。仍要只回退对话吗？`;
+export const fileRestoredConversationFailedText = (error) => `文件已还原，但对话没有回退：${error}`;
+/** 对话回退类在对话提交成功后接在结束提示里的文件结果句:'restored' → 已还原(带跳过句);其余 → 未改动。 */
+export function fileRewindNote(outcome, skippedLinks = 0) {
+  if (outcome !== 'restored') return FILE_NOTE_UNTOUCHED;
+  return FILE_NOTE_RESTORED + (skippedLinks > 0 ? fileRewindSkippedText(skippedLinks) : '');
+}
+
+const toSlash = (s) => s.replace(/\\/g, '/');
+const isWinPath = (s) => /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\');
+/**
+ * file 在工作目录 cwd 之内时返回相对路径(保留 file 原来的分隔符),否则返回 null。/ 与 \ 都认作分隔符;
+ * Windows 形态的路径(盘符或 \\ 开头)比较时不分大小写,其余区分。cwd 为空返回 null。
+ */
+export function relativeInCwd(file, cwd) {
+  const f = typeof file === 'string' ? file : '';
+  let c = typeof cwd === 'string' ? cwd : '';
+  if (!f || !c) return null;
+  const trimmed = c.replace(/[\\/]+$/, '');
+  if (!trimmed) { const rest = f.replace(/^[\\/]+/, ''); return /^[\\/]/.test(f) && rest ? rest : null; } // cwd 是根目录
+  c = trimmed;
+  const win = isWinPath(c) || isWinPath(f);
+  const norm = (s) => (win ? toSlash(s).toLowerCase() : toSlash(s));
+  if (f.length <= c.length + 1 || norm(f.slice(0, c.length)) !== norm(c)) return null;
+  const sepCh = f.charAt(c.length);
+  if (sepCh !== '/' && sepCh !== '\\') return null;
+  return f.slice(c.length + 1) || null;
+}
+
+const listSection = (items) => {
+  const shown = items.slice(0, FILE_REWIND_LIST_MAX).map((p) => `· ${p}`);
+  if (items.length > FILE_REWIND_LIST_MAX) shown.push(`· 另有 ${items.length - FILE_REWIND_LIST_MAX} 个`);
+  return shown;
+};
+
+/**
+ * 文件还原确认框的文字与按钮(接口 3.1.2;3.1.3 的没有备份;3.1.4 的 409 FILE_REWIND_CHANGED 再确认)。
+ *   kind:'both' | 'edit' | 'files' | 'checkpoint';files:预演给的绝对路径清单;cwd:会话工作目录(工作区内写相对路径,
+ *   工作区外的单列一段写绝对路径;cwd 为空时一律写绝对路径、不单列);running:本窗格这个会话有回合在跑;
+ *   label:回到检查点时这条提问的文字(压掉连续空白后取前 60 字,放在标题下一行);
+ *   missing:预演 canRewind:false;changed:409 FILE_REWIND_CHANGED 之后按新清单再确认(只用清单与恒有的提示行)。
+ * 返回 { message(按行用 \n 连接), confirmText, cancelText, alert }。alert 为 true 时只是提示(只还原文件没有备份),不需要确认。
+ */
+export function fileRewindConfirmText({ kind = 'both', files = [], cwd = '', running = false, label = '', missing = false, changed = false } = {}) {
+  const k = Object.prototype.hasOwnProperty.call(FILE_REWIND_TITLES, kind) ? kind : 'both';
+  if (missing && !changed) {
+    if (k === 'files') return { message: `${FILE_CHECKPOINT_MISSING_REASON}，无法还原文件。`, confirmText: '确定', cancelText: FILE_REWIND_CANCEL_TEXT, alert: true };
+    const lines = [`${FILE_CHECKPOINT_MISSING_REASON}，只能回退对话，工作区文件不会改动。`];
+    if (running) lines.push(FILE_REWIND_RUNNING_LINE);
+    return { message: lines.join('\n'), confirmText: FILE_REWIND_CONVERSATION_ONLY_TEXT, cancelText: FILE_REWIND_CANCEL_TEXT, alert: false };
+  }
+  const list = Array.isArray(files) ? files.filter((f) => typeof f === 'string' && f) : [];
+  const lines = [];
+  if (changed) lines.push(FILE_REWIND_CHANGED_ASK);
+  else {
+    lines.push(FILE_REWIND_TITLES[k]);
+    if (k === 'checkpoint') {
+      const head = String(label ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+      if (head) lines.push(head);
+    }
+  }
+  if (list.length) {
+    const inside = [];
+    const outside = [];
+    for (const f of list) {
+      if (!cwd) { inside.push(f); continue; }
+      const rel = relativeInCwd(f, cwd);
+      if (rel !== null) inside.push(rel); else outside.push(f);
+    }
+    lines.push(`会被还原的文件（${list.length} 个）：`, ...listSection(inside));
+    if (outside.length) lines.push(FILE_REWIND_OUTSIDE_HEAD, ...listSection(outside));
+  } else {
+    lines.push(FILE_REWIND_NO_FILES);
+  }
+  if (k === 'checkpoint' && !changed) lines.push(FILE_REWIND_CHECKPOINT_LINE);
+  lines.push(FILE_REWIND_NOTE_BASH);
+  if (running && !changed) lines.push(FILE_REWIND_RUNNING_LINE);
+  return {
+    message: lines.join('\n'),
+    confirmText: changed ? FILE_REWIND_CHANGED_CONFIRM_TEXT : FILE_REWIND_CONFIRM_TEXTS[k],
+    cancelText: changed ? FILE_REWIND_CHANGED_CANCEL_TEXT : FILE_REWIND_CANCEL_TEXT,
+    alert: false,
+  };
 }
 
 /**

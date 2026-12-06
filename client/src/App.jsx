@@ -130,7 +130,8 @@ import ChatSearch from './components/ChatSearch.jsx';
 import { confirmDialog } from './utils/confirmDialog.jsx';
 import { isMovedToBackground, parseOutputPath, parseBackgroundDeadline, autoMoveNoticeText } from './utils/movedToBackground.js';
 import { HistoryBackupNotice } from './components/HistoryBackupNotice.jsx';
-import { runHistoryOp, runHistoryOpSettled, trimFailureReason, rollbackFollowupFailedText, ROLLBACK_REFRESH_HINT, stopTurnAndWait, rollbackBusyFor, ROLLBACK_STOPPING_NOTICE, ROLLBACK_STOPPING_NOTICE_MS, ROLLBACK_BUSY_NOTICE, previewHistoryOp, cancelQueuedFor, REWIND_CLEARED_NOTICE, CHECKPOINT_BEFORE_COMPACT_CONFIRM } from './utils/historyOps.js';
+import { runHistoryOp, runHistoryOpSettled, trimFailureReason, rollbackFollowupFailedText, ROLLBACK_REFRESH_HINT, stopTurnAndWait, rollbackBusyFor, ROLLBACK_STOPPING_NOTICE, ROLLBACK_STOPPING_NOTICE_MS, ROLLBACK_BUSY_NOTICE, previewHistoryOp, cancelQueuedFor, REWIND_CLEARED_NOTICE, CHECKPOINT_BEFORE_COMPACT_CONFIRM, FILE_NOTE_RESTORED, FILE_NOTE_UNTOUCHED, fileRestoredConversationFailedText, fileRewindPreviewFailedText, trimFailureCause } from './utils/historyOps.js';
+import { runFileRewindFlow } from './utils/fileRewindFlow.js';
 import { ChatInput, EffortSelector, EFFORT_LEVELS, markAutoUnavailable, MODE_META, PermissionModeSelector } from './components/ChatInput.jsx';
 import { isThirdPartyProvider } from './utils/autoAudit.js';
 import { saveOutcome } from './utils/saveOutcome.js';
@@ -188,7 +189,7 @@ import { localEntryVisible, makeClientTurnId, resolveStopOwner } from './utils/s
 import { localTurnTakenOver, makeTurnIdentityIndex } from './utils/turnIdentity.js';   // r141 渲染期身份闸门
 import { isInitBindingOrigin, isResetBindingOrigin, isCliNoContentPlaceholder, makeProviderModelGuard, paneMessagesOwned, lastRealModelMsg, resolveHistModel, resolveSelectorModel, resolveSendModel } from './utils/routing.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody, chatCwdFor, gateThirdPartyAuto } from './utils/chatRequest.js';
-import { checkpointResolveParams, newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
+import { newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
 import { promoteDraftArtifacts } from './utils/draftPromotion.js';
 import { migrateOptimisticGoalOwner, optimisticGoalForOwner, parseGoalCommand } from './utils/goal.js';
 import { approvedPlanItems, migrateSessionVisibilityOwner } from './utils/plan.js';
@@ -9173,9 +9174,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
   // Roll back a user message. Modes:
   //   'message' — trim on-disk jsonl + trim UI only. Files stay untouched.
-  //   'both'    — restore git checkpoint + trim jsonl + auto re-send original text.
-  //   'edit'    — restore git checkpoint + trim jsonl + put original text in composer.
-  //   'files'   — legacy compatibility: git restore only; conversation untouched.
+  //   'both'    — restore files (r228: the CLI's own file backups, files first) + trim jsonl + auto re-send original text.
+  //   'edit'    — fill the composer only; the destructive part runs at send time as 'both' with resendText (r228: confirm there).
+  //   'files'   — r228: restore files only (the CLI's own file backups); conversation untouched.
   //
   // We MUST trim the on-disk jsonl too. Claude CLI resumes a session by
   // reading the jsonl; without trimming it, the next prompt sees the rolled-
@@ -9186,7 +9187,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const handleRollback = useCallback(async (msg, { mode, resendText = null, softFiles = false } = {}) => {
     const sel = getLocalSession();
     const proj = useStore.getState().selectedProject;
-    // r146 R3:回退 / 重发链路里有好几个等待点(找快照、还原文件、裁剪会话、拉历史、等停止落地),
+    // r146 R3:回退 / 重发链路里有好几个等待点(文件预演与确认、还原文件、裁剪会话、拉历史、等停止落地),
     // 每个等待点之后先确认本窗格仍是发起回退的会话;中途切走 → 后续的窗格动作(停流、裁界面、
     // 写窗格历史、重发)一律放弃 —— 原来没有这道复查:A 裁剪后的历史以 B 的名义写进窗格,原文被
     // 重发进 B 的会话文件,B 在跑的回合还会被强停。磁盘已经裁剪了才发现切走的,把原文留回 A 的
@@ -9286,19 +9287,30 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       idxInStore = messages.findIndex((m) => m.uuid === msg.messageUuid);
       idxInChat = chatMessages.findIndex((m) => m.messageUuid === msg.messageUuid);
     }
-    const resolveCheckpointSha = async () => {
-      if (!sel?.sessionId) return null;
-      // r216:按记录编号精确挑这条消息自己的快照;在途气泡不带发送设备的时间(见 checkpointResolveParams)。
-      // before=true 仍在:回滚语义是"回到这条消息之前",不能选到之后的快照。
-      const params = checkpointResolveParams(msg);
-      try {
-        const r = await fetch(`/api/checkpoints/${sel.sessionId}/resolve?${params.toString()}`);
-        if (!r.ok) return null;
-        const d = await r.json().catch(() => ({}));
-        return d.sha || null;
-      } catch {
-        return null;
-      }
+    // r228(接口 3.1.2–3.1.4):文件还原走命令行自己的备份(utils/fileRewindFlow.js),这里只给它注入弹框与提示。
+    //   rbRunning:确认框弹出那一刻本窗格这个会话是否有回合在跑(取法同 startPid;切走了按不在跑算)。
+    //   fileNotice:文件这一步的结果句 —— 仍在本会话就显示在本窗格;已切走按会话键留言,回到本会话时显示(同 leaveForOwner)。
+    //   重做整轮(softFiles)原来就不为文件弹框:确认框按「确认」处理(silent),预演失败也不弹提示框(见下方文件流程)。
+    const rbRunning = () => !!(stillHere() && (activeProcRef.current || backgroundPidRef.current));
+    const fileNotice = (text) => {
+      if (stillHere()) { setProviderSwitchNotice({ text, ownerKey: rbKey }); return; }
+      leaveSessionNotice(rbKey, text);
+      window.dispatchEvent(new CustomEvent('cgui:session-notice', { detail: { key: rbKey } }));
+    };
+    const rbFileUi = {
+      confirm: (message, opts = {}) => confirmDialog(message, { danger: true, ...opts }),
+      alert: (message) => (softFiles ? Promise.resolve() : confirmDialog(message)),
+      notify: fileNotice,
+    };
+    // r228(接口 3.1.2):编辑后重发在点发送时才弹确认框;取消(或文件这一步没让对话回退)= 不回退、不发送,输入框恢复成
+    // 编辑后的内容(含附件),待回退目标照旧挂着,再点发送还走这里。窗格已切走时按「放回输入框草稿」留给本会话。
+    const restoreEditComposer = () => {
+      if (!stillHere()) { placeBackForOwner(); return; }
+      const meta = resendText?.options?.meta;
+      const atts = Array.isArray(meta?.attachments) && meta.attachments.length ? meta.attachments : null;
+      const text = atts ? (meta.displayText || '') : (resendText?.prompt || '');
+      window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail: { text, targetKey: rbKey, editMode: true, ...(atts ? { attachments: atts } : {}) } }));
+      setPendingEditRollback({ msg, targetKey: rbKey });
     };
 
     const truncateUi = () => {
@@ -9351,22 +9363,25 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     }
 
     // ── files only ────────────────────────────────────────────
+    // r228(接口 3.1.1–3.1.4):「只还原文件」走命令行自己的文件备份,对话不动:预演 → 确认 → 回合在跑时先停回合并等停稳
+    // (与回退共用 stopTurnForRollback,按开始那一刻记下的 startPid 停)→ 真还原 → 结果句。从预演起挂「回退进行中」标记
+    // (排空不发、普通发送进排队),停下的回合之后不会有排队的消息趁机发出、让还原撞上 SESSION_RUNNING。
     if (mode === 'files') {
-      if (!sel?.sessionId || !cwd) { confirmDialog('缺少 sessionId 或工作目录，无法还原文件。'); return; }
-      const checkpointSha = await resolveCheckpointSha();
-      if (!checkpointSha) { confirmDialog('找不到这条消息发送前的文件快照，无法还原文件。'); return; }
+      if (!sel?.sessionId || !projectHash) { confirmDialog('缺少 sessionId 或工作目录，无法还原文件。'); return; }
+      const fileUuid = trimAnchorForMessage(msg)?.uuid;
+      if (!fileUuid) { confirmDialog(fileRewindPreviewFailedText(trimFailureCause({ code: 'SESSION_NOT_FOUND' }))); return; }
+      const filesBusy = { key: rbKey };
+      rollbackBusyRef.current = filesBusy;
       try {
-        const r = await fetch(`/api/checkpoints/${sel.sessionId}/restore`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sha: checkpointSha, cwd }),
+        await runFileRewindFlow({
+          sessionId: sel.sessionId, projectHash, messageUuid: fileUuid, kind: 'files', cwd: cwd || '', running: rbRunning, ui: rbFileUi,
+          beforeRestore: async () => {
+            if (startPid && stillHere()) await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel.sessionId });
+            return true;
+          },
         });
-        if (!r.ok) {
-          const e = await r.json().catch(() => ({}));
-          confirmDialog('文件还原失败：' + (e.error || r.status));
-        }
-      } catch (err) {
-        confirmDialog('文件还原失败：' + err.message);
+      } finally {
+        if (rollbackBusyRef.current === filesBusy) rollbackBusyRef.current = null;
       }
       return;
     }
@@ -9413,7 +9428,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
     // r217(接口 3.2):顺序 = ①预览(probe:true,带 seenUuids;命令行在预览里先校验一次)→ 失败:显示原因,不停回合、不撤回、
     // 不还原文件,结束;②回合在跑时停回合(带 withdrawUuids、cancelQueued)并等停稳;③提交(遇 SESSION_RUNNING / SESSION_CHANGED
-    // 重新预览再提交);④提交成功后,需要还原文件的模式才还原文件;⑤按模式重发或回填输入框。提交失败时文件不动。
+    // 重新预览再提交);④按模式重发或回填输入框。r228(方案 1.4):需要还原文件的模式先还原文件、再提交对话 —— 文件预演与确认在
+    // ①之前,真还原在②之后、③之前(见下方 prepareConversation 与文件流程);提交失败时文件保持已还原,提示照接口 3.1.4。
     // 预览是第一个等待点,之后窗格可能已切走:停回合只在窗格仍是本会话时做(按开始那一刻记下的 startPid 停;切走了就不停,
     // 回合还在跑时提交按 SESSION_RUNNING 失败并如实留言)。磁盘侧(提交、还原文件)一旦开始就做完,与窗格无关。
     // 从这里起挂上窗格级「回退进行中」标记(排空不弹不发、普通发送进排队),交给 resendReplacing 之前的所有
@@ -9444,8 +9460,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     let trimFollowupFailed = false;
     const trimAnchor = trimAnchorForMessage(msg);
     const body = trimAnchor ? { projectHash, ...trimAnchor, ...(rbSeenUuids ? { seenUuids: rbSeenUuids } : {}) } : null;
-    // ① 预览:失败即结束(不停回合、不撤回、不还原文件),原因按失败结果写。
+    // r228(方案 1.4):①预览、②停回合合成 prepareConversation。需要还原文件的模式在文件确认之后、真还原之前调它(作为
+    // runFileRewindFlow 的 beforeRestore;预览失败 → 返回 false,文件不动);没走到那一步的(仅回退消息、清单为空、没有备份、
+    // 文件这一步没成后选了「只回退对话」)在文件流程之后调。只调一次。(局部改动,函数体沿用原缩进。)
     let rbPreview = null;
+    let convPrepared = false;
+    const prepareConversation = async () => {
+    convPrepared = true;
+    // ① 预览:失败即结束(不停回合、不撤回、不还原文件),原因按失败结果写。
     if (sel?.sessionId && projectHash) {
       if (!body) {
         // r216:定位不到这条消息在会话记录里的编号 → 不猜、不截,原因按「会话记录里找不到这条消息」写。
@@ -9464,6 +9486,28 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!trimFailed && stillHere()) {
       await stopTurnForRollback({ pid: startPid, ownerKey: rbKey, sessionId: sel?.sessionId, withdrawUuids: rbWithdrawUuids, cancelQueued: cancelQueuedFor(rbPreview) });
     }
+    return !trimFailed;
+    };
+    // r228(方案 1.4、接口 3.1.2–3.1.4):回退消息和文件(both)、编辑后重发(带着改后的内容进来,edit)先走文件流程:预演 → 确认框
+    //   → prepareConversation → 真还原。文件这一步成功、清单为空、没有备份或失败后选了「只回退对话」才往下提交对话(proceed);
+    //   取消、预演失败、部分还原 → 对话不回退,编辑后重发把改后的内容放回输入框。prepareConversation 里预览失败(aborted)照下面
+    //   原有的裁剪失败分支提示。重做整轮(softFiles)不弹框,预演失败时照原来「没有快照就只回退对话」处理。仅回退消息不走这一步。
+    const fileKind = mode === 'both' ? ((resendText && typeof resendText === 'object') ? 'edit' : 'both') : null;
+    let rbFileNote = ''; // 文件这一步的结果句(已还原 / 未改动),对话提交成功后接在提示里,两种「不重发」的黄字也带上
+    let rbFileRestored = false; // 文件已还原:对话提交若失败,提示改说「文件已还原，但对话没有回退」
+    if (fileKind && sel?.sessionId && projectHash && trimAnchor) {
+      const fr = await runFileRewindFlow({
+        sessionId: sel.sessionId, projectHash, messageUuid: trimAnchor.uuid, kind: fileKind, cwd: cwd || '',
+        running: rbRunning, ui: rbFileUi, beforeRestore: prepareConversation, silent: softFiles,
+      });
+      if (!fr.proceed && fr.outcome !== 'aborted' && !(softFiles && fr.outcome === 'preview-failed')) {
+        if (fileKind === 'edit') restoreEditComposer();
+        return;
+      }
+      rbFileNote = fr.fileNote;
+      rbFileRestored = fr.outcome === 'restored';
+    }
+    if (!convPrepared) await prepareConversation();
     // ③ 提交。r206:只有提交请求本身抛异常才算裁剪失败。请求回来之后的页面处理放在下面另一个 try 里 —— 转草稿那几步抛错
     //    不说成「裁剪失败、会话记录没有改动」。
     if (!trimFailed && sel?.sessionId && projectHash) {
@@ -9511,46 +9555,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 重发或回填,不留一个已撤回却仍显示「已并入」(或被对账翻成待复核)的条目。失败时不动,按排队栏现有规则对账。
     if (!trimFailed && steerTarget) useStore.getState().dropRolledBackSteer(queueKeyFor(sel), msg.steerUuid || msg.uuid);
 
-    // ④ 提交成功后才还原文件(需要还原文件的模式);提交失败时文件不动。
-    //    git restore only for modes that explicitly include files.
-    const shouldRestoreFiles = !trimFailed && (mode === 'both' || mode === 'edit');
-    const checkpointSha = shouldRestoreFiles && sel?.sessionId && cwd ? await resolveCheckpointSha() : null;
-    // r188:文件侧的实际结果(裁剪最终失败时据此措辞,不说「会话已回退」):null 没动文件这一步 /
-    // 'restored' 已还原 / 'partial' 可能部分还原 / 'untouched' 没有快照、工作区未改动。
-    let rbFileOutcome = null;
-    if (shouldRestoreFiles && !checkpointSha) rbFileOutcome = 'untouched';
-    if (shouldRestoreFiles && !checkpointSha && !softFiles) {
-      // 没有文件快照(非 git 项目 / 旧消息 / 快照丢失)不该让整个回退"没反应"——以前这里
-      // alert + return,既不裁剪也不重发,用户关掉弹窗后什么都没发生。降级处理:跳过文件
-      // 还原,继续裁剪会话并按 mode 重发 / 回填输入框,只用一条提示告知文件未动。
-      noteHere('未找到该消息的文件快照，已仅回退会话记录（工作区文件未改动）。');
-    }
-    if (shouldRestoreFiles && checkpointSha && sel?.sessionId && cwd) {
-      // 还原失败最常见的就是这条消息发送前后没有任何被跟踪文件改动:shadow 仓库里
-      // 那个 commit 是空树,`git checkout <sha> -- .` 报 pathspec 不匹配。这属于"本来
-      // 就没文件要还原"而非真错,不该 alert+return 中断整个回退。降级:跳过文件还原,
-      // 继续裁剪会话/重发,只用一条提示告知项目文件未动。
-      const softDegrade = () => { rbFileOutcome = 'untouched'; noteHere('未找到该消息的文件快照，已仅回退会话记录（工作区文件未改动）。'); };
-      try {
-        const r = await fetch(`/api/checkpoints/${sel.sessionId}/restore`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sha: checkpointSha, cwd }),
-        });
-        if (r.ok) rbFileOutcome = 'restored';
-        if (!r.ok) {
-          // empty_checkpoint(快照本来就没文件)才说"文件未改动";restore_failed
-          // (超时把 checkout 杀在半路等)可能已部分还原,如实提示别撒谎。
-          const d = await r.json().catch(() => ({}));
-          if (d.code === 'restore_failed') {
-            rbFileOutcome = 'partial';
-            noteHere('文件还原过程出错，工作区可能已部分还原，请检查改动（会话已回退）。');
-          } else softDegrade();
-        }
-      } catch {
-        softDegrade();
-      }
-    }
+    // r228(接口 3.1.4):对话提交成功 → 提示里接上文件这一步的结果句(重做整轮照原来不提示)。
+    if (!trimFailed && rbFileNote && !softFiles) noteHere(rbFileNote);
 
     // r146 R3:裁剪期间切走 —— 磁盘已裁,窗格动作与重发全部放弃,本来要重发的内容留给本会话。
     if (!stillHere()) {
@@ -9564,7 +9570,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 才走,侧栏不再列出它 → 按「已裁空」留(内容进首页「未发出的消息」),不说裁剪失败,并提示刷新;
       // 窗格已不在本会话,不替它拉历史(拉取写的是当前窗格,回到本会话时会重新读)。
       if (trimFollowupFailed) { leaveForOwner({ notes: [...diskNotes, ROLLBACK_REFRESH_HINT], wiped: true }); return; }
-      leaveForOwner({ notes: diskNotes, trimOk: !trimFailed, trimReason: trimFailed ? trimFailureReason(trimFailure) : '', wiped: wipedAway });
+      // r228:文件已还原而对话提交失败 → 留言里写明文件已还原(接口 3.1.4)。
+      leaveForOwner({ notes: trimFailed && rbFileRestored ? [...diskNotes, FILE_NOTE_RESTORED] : diskNotes, trimOk: !trimFailed, trimReason: trimFailed ? trimFailureReason(trimFailure) : '', wiped: wipedAway });
       return;
     }
     // trim 失败(磁盘 jsonl 没裁)但 UI 已裁+即将重发 → 重发会落在未裁历史上、且
@@ -9572,15 +9579,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r188:裁剪最终失败(仍在本会话)→ 不重发(重发会接在没裁掉的旧消息后面)、不截界面(被停下的那一轮
     // 留在屏幕上的内容不清);本来要发的内容放回本会话输入框,提示按文件侧与记录侧的实际结果措辞。
     // (原来是照样重发并提示「建议新建会话继续」;2026-11-15 用户确认改成这样。)
-    // 工作区文件那一步的实际结果(下面两种「不重发」的黄字共用)。
-    const fileNote = {
-      restored: '工作区文件已还原到这条消息发送前的状态。',
-      partial: '文件还原过程出错，工作区可能已部分还原，请检查改动。',
-      untouched: '工作区文件未改动。',
-    }[rbFileOutcome] || '';
+    // 工作区文件那一步的实际结果是 rbFileNote(下面两种「不重发」的黄字共用)。r228(接口 3.1.4):文件已还原而对话提交失败,
+    // 改说「文件已还原，但对话没有回退：<原因>」。
     if (trimFailed) {
       const where = placeBackForOwner();
-      setProviderSwitchNotice({ text: ['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, fileNote].filter(Boolean).join('') });
+      setProviderSwitchNotice({ text: rbFileRestored
+        ? [fileRestoredConversationFailedText(trimFailureCause(trimFailure)), where].filter(Boolean).join('')
+        : ['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, rbFileNote].filter(Boolean).join('') });
       return;
     }
     // r206:裁剪已成功、页面接着处理(转草稿)时出错 —— 磁盘已裁好,不说裁剪失败。不截界面、不重发,要发的内容
@@ -9589,7 +9594,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (trimFollowupFailed) {
       for (const k of new Set([queueKeyFor(sel), sel?.sessionId].filter(Boolean))) dropRetainedSince(k, rbCutTs);
       const where = placeBackForOwner();
-      setProviderSwitchNotice({ text: rollbackFollowupFailedText({ where, fileNote }) });
+      setProviderSwitchNotice({ text: rollbackFollowupFailedText({ where, fileNote: rbFileNote }) });
       try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
       return;
     }
@@ -9621,7 +9626,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 6) act per mode
     if (mode === 'edit') return; // composer was filled at the top of this branch
     // mode === 'message' | 'both': 直接重发原文,等价于"重做本轮"。只有"编辑后重发"(edit)
-    // 才回输入框等用户手改。两者区别仅在文件:'both' 已在上面还原快照,'message' 不动文件。
+    // 才回输入框等用户手改。两者区别仅在文件:'both' 已在上面还原文件(r228:命令行自己的备份),'message' 不动文件。
     // r63:重发用完整 outbound(msg.text,含 @path)+ 原 meta。守卫判 resendPrompt 而非剥附件
     // 后的 composerText —— 纯附件消息 displayText 为空,旧守卫会让整条消息裁掉后不重发。
     const { prompt: resendPrompt, meta: resendMeta } = resendPayloadForMessage(msg);
@@ -9656,7 +9661,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // r216:没走到裁剪(没有会话编号、停回合或还原文件时抛错)的出口按「没有裁剪成功」放行那次发送;已 settle 过的这里是空操作。
       deliveryWithdrawal?.settle(false);
     }
-  }, [chatMessages, messages, fetchMessagesForTab, setLocalMessages, setSelectedSession, getLocalSession, resendReplacing, paneStillOn, stopTurnForRollback]);
+  }, [chatMessages, messages, fetchMessagesForTab, setLocalMessages, setSelectedSession, getLocalSession, resendReplacing, paneStillOn, stopTurnForRollback, setPendingEditRollback]);
   useEffect(() => { handleRollbackRef.current = handleRollback; }, [handleRollback]);
 
   // r211:「Checkpoint 时间线」回到快照。桌面(会话头 ⋮)与手机抽屉(经 CHECKPOINT_RESTORE_EVENT 交给本窗格)两个入口

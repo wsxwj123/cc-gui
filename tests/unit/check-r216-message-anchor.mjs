@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // 单测 r216 T4:页面侧消息编号工具(client/src/utils/messageAnchor.js)与 buildChatRequestBody 的 messageUuid(接口 3.6、3.7)。
 //   newMessageUuid:去掉 crypto.randomUUID(局域网 http 访问的情形)后 1 万次都符合小写第 4 版 UUID 且不重复;连 crypto 都没有也能用。
-//   recordUuidOf / trimAnchorForMessage / trimAnchorForCheckpoint / checkpointResolveParams:接口每条分支各一例。
+//   recordUuidOf / trimAnchorForMessage / trimAnchorForCheckpoint:接口每条分支各一例。(r228:挑文件快照的 checkpointResolveParams
+//   随影子快照停用一起删了,它的用例也删。)
 //   交付登记:未登记直接放行、撤回待定时门等待、settle(true) 拦下、settle(false) 放行、只认第一次 settle、几次撤回同时在等。
 //   buildChatRequestBody:有 messageUuid 时请求体带同名字段;没有时与改动前逐字相同。
 // 跑法:node tests/unit/check-r216-message-anchor.mjs
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import {
-  newMessageUuid, recordUuidOf, trimAnchorForMessage, trimAnchorForCheckpoint, checkpointResolveParams,
+  newMessageUuid, recordUuidOf, trimAnchorForMessage, trimAnchorForCheckpoint,
   seenUuidsFrom, withdrawUuidsFrom, SEEN_UUIDS_MAX, WITHDRAW_UUIDS_MAX,
   trackDelivery, waitDeliveryGate, withdrawDelivery, untrackDelivery,
 } from '../../client/src/utils/messageAnchor.js';
@@ -153,18 +154,6 @@ const REC = '3e1f0c55-7b2a-4d19-a0e3-5c6d7e8f9a01'; // 命令行自己起的记�
   const manySeen = [{ steerId: S1 }, ...Array.from({ length: 500 }, () => ({ steerId: newMessageUuid() }))];
   eq(seenUuidsFrom({ type: 'user', uuid: S1, steered: true }, [], [], manySeen), null, 'seen:并入编号超过 500 个 → null(不给)');
   eq(seenUuidsFrom({ type: 'user', uuid: S1, steered: true }, [], [], manySeen.slice(0, 500)).length, 500, 'seen:恰 500 个照给');
-}
-
-// ── checkpointResolveParams(接口 3.6.4)──────────────────────────────────────────
-{
-  const asObj = (p) => Object.fromEntries(p.entries());
-  const persisted = checkpointResolveParams({ uuid: REC, messageUuid: M1, text: '你好', timestamp: '2026-11-20T08:00:01.000Z' });
-  ok(persisted instanceof URLSearchParams, '返回 URLSearchParams');
-  eq(asObj(persisted), { uuid: REC, timestamp: '2026-11-20T08:00:01.000Z', text: '你好', before: 'true' }, '已写进记录:记录编号 + 会话记录时间 + 文字 + before');
-  eq(asObj(checkpointResolveParams({ uuid: 'chat-user-5', messageUuid: M1, text: '你好', timestamp: '2026-11-20T08:00:01.000Z' })),
-    { uuid: M1, text: '你好', before: 'true' }, '在途气泡:只带编号,不带发送设备时间');
-  eq(asObj(checkpointResolveParams({ uuid: 'chat-user-5', text: 'x', timestamp: 't' })), { text: 'x', before: 'true' }, '旧页面 chat- 气泡:没有编号也不带时间');
-  eq(asObj(checkpointResolveParams({ uuid: REC })), { uuid: REC, before: 'true' }, '没有文字与时间时只带编号与 before');
 }
 
 // ── 交付登记(接口 3.6.1、3.6.4、3.7)──────────────────────────────────────────────
