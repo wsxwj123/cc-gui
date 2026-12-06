@@ -43,7 +43,7 @@ import { DANGEROUS_BASH, NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, mod
 import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 import { normalizeRewindResult, outcomeOfRejection, rewindFailure } from '../services/native-file-rewind.js';
-import { setSessionOpChecks } from '../services/session-op-lock.js';
+import { setSessionOpChecks, withSessionOp } from '../services/session-op-lock.js';
 
 // T2: 回合完成 WS 通知。前端切走会话时 SSE fetch 已被 abort(I4 渲染隔离的
 // 切会话 effect),完成信号唯一可靠的来源是服务端。每次收尾(给流发 done、会话转空闲)
@@ -2641,6 +2641,39 @@ export async function withTurnLock(key, fn) {
   }
 }
 
+// r228(方案 1.2a、R15):发送只锁「把消息交给命令行」这一步。持锁的放锁函数按请求对象记在这张表里:不往请求对象上加属性
+// (内部回合的请求是白名单 Proxy,名单外的属性一读写就抛错)。
+const sendOpReleases = new WeakMap();
+/**
+ * 按会话记录路径进会话锁(种类 send:只排队、不复查),拿到后一直持有,直到 releaseSendOpLock(req)。
+ * → null(拿到锁;算不出会话记录路径时不加锁、记一行)| 锁给的 { ok:false, status:503, code:'SESSION_OP_BUSY', error }(排队超时)。
+ */
+async function holdSendOpLock(req, sessionId, cwd) {
+  let file;
+  try {
+    file = await cliSessionFileOf(sessionId, cwd);
+  } catch (e) {
+    console.warn(`[session-op] 发送没有进会话锁:会话记录路径算不出 err=${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    return null;
+  }
+  let release;
+  const released = new Promise((resolve) => { release = resolve; });
+  return new Promise((resolve) => {
+    withSessionOp(file, 'send', () => { sendOpReleases.set(req, release); resolve(null); return released; })
+      .then((out) => { if (out && out.ok === false) resolve(out); }, (e) => {
+        console.warn(`[session-op] 发送没有进会话锁 err=${String(e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
+        resolve(null);
+      });
+  });
+}
+/** 放掉本请求持有的发送锁;没持有时什么都不做(可重复调用)。 */
+function releaseSendOpLock(req) {
+  const release = req ? sendOpReleases.get(req) : undefined;
+  if (!release) return;
+  sendOpReleases.delete(req);
+  release();
+}
+
 // POST /api/chat 的路由包装(r151c 起抽成命名函数:HTTP 与 startInternalTurn 共用同一个包装)。
 async function chatRoute(req, res) {
   // 带 clientTurnId 的请求先过锁再进主流程(见 withTurnLock);不带 clientTurnId 的老请求
@@ -2660,6 +2693,8 @@ async function chatRoute(req, res) {
     // r151q 第 9 项:内部回合的冷启占位正常在槽登记时 / 各个拒绝出口撤掉;主流程中途抛错时在这里兜底,
     // 不让一条泄漏的占位把该会话的用户消息一直挡在 409 上。
     releaseInternalColdStart(req);
+    // r228:发送锁在消息交出去时就放(冷启在起进程之后显式放);拒绝、复用成功、抛错等其余出口在这里放。
+    releaseSendOpLock(req);
   }
 }
 router.post('/chat', chatRoute);
@@ -3354,6 +3389,17 @@ async function handleChatPost(req, res) {
       }
     }
   };
+  // r228(方案 1.2a、R15):把消息交给命令行这一步(下面的读回退点 → 复用 / 等旧进程收尾 → 冷启起进程)进会话锁,与同一会话的
+  // 文件还原、对话回退排同一队;不锁整个回合:消息推进常驻进程、或冷启的命令行进程起来之后就放锁。新会话(还没有编号)没有记录可锁。
+  // 排队超过 30 秒:用户消息回锁给的 503;内部回合与已撤回的消息按会话正忙的既有出口处理(内部回合由调度退回排队)。
+  if (sessionId && isSessionIdShape(sessionId)) {
+    const lockBusy = await holdSendOpLock(req, sessionId, workingDir);
+    if (lockBusy) {
+      if (internal || (messageUuid && isMessageWithdrawn(messageUuid))) return rejectSessionBusy();
+      dropTurnRecord(turnRecord);
+      return res.status(lockBusy.status).json({ ok: false, code: lockBusy.code, error: lockBusy.error });
+    }
+  }
   // r217(接口 3.3):会话有有效回退点(3.0.6)→ 这次冷启动从回退点续接、不复用常驻进程。没有回退点文件(或格式不合格)时
   // 不读会话记录、不多 await,执行顺序与改动前相同。
   const rewindPoint = sessionId && wellFormedRewindPoint(sessionId) ? await liveRewindPointForSend(sessionId) : null;
@@ -3729,6 +3775,8 @@ async function handleChatPost(req, res) {
       error: `会话进程启动失败：${String(err?.message || '').slice(0, 200)}`,
     });
   }
+  // r228(方案 1.2a):首条消息已推进输入、命令行进程已起,槽在进程表里是在忙 —— 消息交出去了,放发送锁(不等初始化与整个回合)。
+  releaseSendOpLock(req);
 
   // 消息泵:迭代 SDK 生成器,逐条转 stream-json 行喂 SSE。
   //
@@ -4902,6 +4950,12 @@ router.post('/chat/steer', (req, res) => handleSteerPost(req, res));
 // 处理函数在 chat-queue.js(依赖全部注入,单测用假对象);挂在本路由器上,与其他 /api 路由同一套来源校验与鉴权。
 // 命令行配置目录与读历史同一个根目录(~/.claude);会话文件按请求给的工作区路径、用读历史共用的目录名规则得出。
 const cliConfigDir = () => pathJoin(homedir(), '.claude');
+// 会话记录文件:按请求给的工作区路径、用读历史共用的目录名规则得出(排队接口与 r228 的发送锁共用)。
+async function cliSessionFileOf(sessionId, cwd) {
+  const projectsDir = pathJoin(cliConfigDir(), 'projects');
+  const { name } = await resolveProjectDirName(cwd, { projectsDir });
+  return pathJoin(projectsDir, name, `${sessionId}.jsonl`);
+}
 // r228(方案 1.2a):会话锁(services/session-op-lock.js)出队后的复查用这里的进程表与命令行登记。回合在跑的判据与 session-history.js
 // 的 isSessionRunning 相同(本会话有存活、非空闲、canonical 回合没结算的进程);登记排除本后端起的命令行(本会话各进程的 cliPid,
 // 不论空闲与否:本后端自己的进程不算「别处在用」)。
@@ -4920,11 +4974,7 @@ const queueHandlers = createQueueHandlers({
   pushToBusySlot,
   ledger: { withdrawUuids: withdrawSessionUuids, sessionHandoffs, handoffStateOf, handoffVerdictOf, isMessageWithdrawn, pendingHandoffs },
   liveRegistration: (sessionId, { ownPids } = {}) => liveRegistration(sessionId, { configDir: cliConfigDir(), ownPids }),
-  sessionFileOf: async (sessionId, cwd) => {
-    const projectsDir = pathJoin(cliConfigDir(), 'projects');
-    const { name } = await resolveProjectDirName(cwd, { projectsDir });
-    return pathJoin(projectsDir, name, `${sessionId}.jsonl`);
-  },
+  sessionFileOf: cliSessionFileOf,
   scanQueueEvidence,
   now: () => Date.now(),
   // 读图组装照 /api/chat/steer(handleSteerPost):同步判断要不要读图,只有要读时才返回 Promise。
@@ -6400,6 +6450,13 @@ router.post('/chat/btw', async (req, res) => {
       `现在的追问:\n${question}`;
   }
 
+  // r228(方案 1.11):带会话编号的旁问以 --resume 续接这个会话起进程。起进程这一步进会话锁(种类 send:只排队),排在同一会话的
+  // 文件还原、对话回退之后;进程起来、问题写进标准输入就放锁(旁问另带 --fork-session --no-session-persistence,不写这个会话的记录)。
+  const btwLockReq = {};
+  if (sessionId && isSessionIdShape(sessionId)) {
+    const lockBusy = await holdSendOpLock(btwLockReq, sessionId, cwd);
+    if (lockBusy) return res.status(lockBusy.status).json({ code: lockBusy.code, error: lockBusy.error });
+  }
   let proc;
   try {
     proc = claudeSpawn(args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: cleanChildEnv() });
@@ -6408,6 +6465,7 @@ router.post('/chat/btw', async (req, res) => {
     proc.stdin?.on('error', () => {});
     proc.stdin.write(wrapBtwInline(composed)); proc.stdin.end();
   } catch (e) { return res.status(500).json({ error: 'spawn claude failed: ' + e.message }); }
+  finally { releaseSendOpLock(btwLockReq); }
   if (!proc.pid) { proc.on('error', () => {}); return res.status(500).json({ error: 'claude CLI not found' }); }
   // 同 /chat/title:stderr 是 pipe 但只读 stdout,必须排空,否则超 ~64KB 子进程挂死到超时。
   proc.stderr?.resume();

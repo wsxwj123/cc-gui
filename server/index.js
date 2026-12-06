@@ -9,6 +9,7 @@ import { existsSync, readFileSync, mkdirSync, watch as fsWatch } from 'fs';
 import { createHash } from 'crypto';
 import sessionRoutes, { projectsRoot } from './routes/sessions.js';
 import sessionHistoryRoutes from './routes/session-history.js';
+import fileRewindRoutes from './routes/file-rewind.js';
 import chatRoutes, { getInitCommands, mergeInitCommands, queueShutdownDeps } from './routes/chat.js';
 import { releaseQueuedForShutdown, isQueueBodyPath, isChatBodyPath } from './routes/chat-queue.js';
 import { installShutdownSignals, registerShutdownTask, RELEASE_DEADLINE_MS } from './utils/shutdown.js';
@@ -481,6 +482,8 @@ app.post('/api/restart', (req, res) => {
 // API routes
 // R25 历史变换(dry-run 预览 → 提交)必须先于 sessions 路由:同一批路径由它作答。
 app.use('/api', sessionHistoryRoutes);
+// r228:文件还原三接口(3.2.1–3.2.3),路径与 sessions 路由不重叠
+app.use('/api', fileRewindRoutes);
 app.use('/api', sessionRoutes);
 app.use('/api', chatRoutes);
 app.use('/api', processRoutes);
