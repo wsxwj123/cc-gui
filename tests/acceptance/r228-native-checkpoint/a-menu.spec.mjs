@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   mk, turn, twoTurns, pickMenu, MENU, waitDialog, clickBtn, linesOf, dialog, expectSeen, cardCount, trackRequests, hasChatPost, clearScript, composer,
-  disk, ALL, FOUR, AFTER_TWO, RESTORED, TXT, rEdit, write, bash, stopBtn, uniq, wsRoot, sleep,
+  disk, ALL, FOUR, AFTER_TWO, RESTORED, TXT, rEdit, write, bash, stopBtn, uniq, wsRoot, sleep, startTurn, records,
 } from './helpers/kit.mjs';
 
 const rewindReqs = (reqs, dry) => reqs.filter((r) => r.method === 'POST' && /\/rewind-files$/.test(r.path) && r.body.includes(`"dryRun":${dry}`));
@@ -142,7 +142,8 @@ test('R07 回到检查点_确认后文件还原且对话回到这条消息之前
   await expect(d.getByRole('button', { name: '回到这里', exact: true })).toBeVisible();
   await clickBtn(d, '回到这里');
   await expect.poll(() => disk(w, ALL), { message: '文件应还原到 T1 之前', timeout: 30_000 }).toEqual(RESTORED);
-  await expect.poll(() => cardCount(page, t2.mark) + cardCount(page, t1.mark), { message: 'T1、T2 都应不再显示(对话回到 T1 之前)', timeout: 30_000 }).toBe(0);
+  // cardCount 返回 Promise:两个结果必须各自 await 之后再相加(直接相加得到字符串,永远不等于 0)
+  await expect.poll(async () => { const c2 = await cardCount(page, t2.mark); const c1 = await cardCount(page, t1.mark); return c2 + c1; }, { message: 'T1、T2 都应不再显示(对话回到 T1 之前)', timeout: 30_000 }).toBe(0);
   expect(await cardCount(page, w.title), '更早的老回合还在').toBe(1);
 });
 
@@ -231,4 +232,52 @@ test('R12 清单里有工作区外的文件_确认框单独列出绝对路径_�
   await clickBtn(d, '还原');
   await expect.poll(() => fs.readFileSync(outFile, 'utf8'), { message: '工作区外的文件也照常还原', timeout: 30_000 }).toBe('orig-out\n');
   expect(fs.readFileSync(w.abs('a.txt'), 'utf8'), '工作区内的文件还原').toBe('orig-a\n');
+});
+
+// R30(测试锁定后补定,INTERFACE 3.1.3 预演回 404 MESSAGE_NOT_FOUND 一条):刚发出、还没写进会话记录的消息,在命令行的备份里没有单独的一份。
+// 造法:拦住这条消息的 POST /api/chat 不放行(消息气泡已画出,会话记录里还没有它),然后对它点「回退消息和文件」。
+const NO_OWN_BACKUP = '这条消息没有单独的文件备份（回合进行中并入，或还没写进会话记录）';
+test('R30 刚发出还没写进会话记录的消息_回退消息和文件_弹框说明没有单独备份只能回退对话_确认后不还原文件', async ({ page }) => {
+  const w = await mk(page, 'r30', { files: { 'a.txt': 'orig-a\n' } });
+  await turn(page, w, rEdit(w.abs('a.txt'), 'orig-a', 'new-a'));
+  expect(disk(w, ['a.txt']), '前置:上一轮已改 a.txt').toEqual({ 'a.txt': 'new-a\n' });
+  let release; const gate = new Promise((r) => { release = r; });
+  let held = 0;
+  let heldDone = false;
+  await page.route(/\/api\/chat$/, async (route) => {
+    if (route.request().method() === 'POST') {
+      held += 1;
+      if (held === 1) { await gate; try { await route.continue(); } catch { /* 页面已关 */ } heldDone = true; return; }
+    }
+    await route.continue();
+  });
+  const dryStatus = [];
+  page.on('response', (res) => {
+    try {
+      const u = new URL(res.url());
+      if (res.request().method() === 'POST' && /\/rewind-files$/.test(u.pathname) && (res.request().postData() || '').includes('"dryRun":true')) dryStatus.push(res.status());
+    } catch { /* */ }
+  });
+  try {
+    const mark = await startTurn(page, []); // 这条只回文字;被拦住时模型根本收不到
+    await expect.poll(() => held, { message: '前置:这条消息的 POST /api/chat 应被拦住(第一次)', timeout: 15_000 }).toBe(1);
+    expect(records(w).some((r) => r.type === 'user' && JSON.stringify(r.message && r.message.content).includes(mark)), '前置:这条消息还没写进会话记录').toBe(false);
+    const reqs = trackRequests(page);
+    await pickMenu(page, mark, MENU.both);
+    const d = await waitDialog(page, '刚发出还没写进记录的消息回退消息和文件');
+    const text = await d.innerText();
+    expect(text, '原因句 + 只能回退对话').toContain(`${NO_OWN_BACKUP}，只能回退对话，工作区文件不会改动。`);
+    expect(text, '不应出现文件清单').not.toContain('会被还原的文件');
+    await expect(d.getByRole('button', { name: '只回退对话', exact: true })).toBeVisible();
+    await expect(d.getByRole('button', { name: '取消', exact: true })).toBeVisible();
+    expect(dryStatus, '前置:这条消息的预演应回 404(会话记录里没有它的提问行)').toContain(404);
+    await clickBtn(d, '只回退对话');
+    await expectSeen(page, '工作区文件未改动。', '结束提示');
+    await page.waitForTimeout(1500);
+    expect(rewindReqs(reqs, false).length, '没有单独备份时不应发起真还原').toBe(0);
+    expect(disk(w, ['a.txt']), '工作区文件逐字不变').toEqual({ 'a.txt': 'new-a\n' });
+  } finally {
+    release(); // 放行被拦的请求,不留悬挂
+    if (held >= 1) await expect.poll(() => heldDone, { timeout: 20_000 }).toBe(true).catch(() => {});
+  }
 });

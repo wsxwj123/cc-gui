@@ -51,12 +51,16 @@ function caseTest(title, fn, { skew = 0, scenario = FAST, seed } = {}) {
     } finally { requestAbort(ctx.workspaceName); }
   });
 }
-/** 点回退后等页面自动重发这条(接口 3.2):会话记录里出现编号不同于 oldUuid 的这条提问行;等到页面出现裁剪失败提示或超时即用例失败;再等 1.5 秒。 */
-async function waitResent(page, ctx, text, oldUuid, ms = 40_000) {
+/** 点回退后等页面自动重发这条(接口 3.2):会话记录里出现编号不同于 oldUuid 的这条提问行;等到页面出现裁剪失败提示或超时即用例失败;再等 1.5 秒。
+ * minRows(可选,默认不启用):会话记录里文字相同的提问行已有多条时,「编号不同于 oldUuid」会被原来就有的另一条满足而提前放行(P4 的第二、三条文字相同),
+ * 传入后改为等文字相同的提问行达到 minRows 条(重发的那条出现)才算已经重发。 */
+async function waitResent(page, ctx, text, oldUuid, ms = 40_000, minRows = 0) {
   const end = Date.now() + ms;
   let resent = false;
   while (Date.now() < end) {
-    resent = recordsOf(readFile(ctx)).some((r) => r && r.type === 'user' && r.message && r.message.content === text && r.uuid !== oldUuid);
+    resent = minRows > 0
+      ? userRowsOf(readFile(ctx), text).length >= minRows
+      : recordsOf(readFile(ctx)).some((r) => r && r.type === 'user' && r.message && r.message.content === text && r.uuid !== oldUuid);
     if (resent || (await ui.bodyText(page)).includes(ui.TRIM_FAILED)) break;
     await page.waitForTimeout(250);
   }
@@ -194,7 +198,7 @@ for (const sk of SKEWS) {
     writeScenario(FAST); // 回退后重发的那一轮不再往 note.txt 追加,这样文件内容只反映「还原到了哪张快照」
     await ui.pickRollbackItem(page, dup, ui.ROLLBACK_BOTH, { what: 'P4' });
     await ui.confirmFileRewindDialog(page, '回退');   // r228:回退消息和文件先预演再弹确认(接口 3.1.2)
-    await waitResent(page, ctx, dup, oldRow.uuid);
+    await waitResent(page, ctx, dup, oldRow.uuid, 60_000, 3); // r228:回退消息和文件先还原文件、再回退对话、最后重发,重发更晚;等文字相同的提问行出现第三条(重发的那条),而不是被第二条提前满足
     expect(ctx.stub.rec.restores, 'P4:应对被回退的第三条(不是文字相同的第二条)发出一次真还原').toMatchObject([{ messageUuid: oldRow.uuid, dryRun: false, expectedHash: ctx.stub.previewHash }]);
     const got = readFile(ctx);
     expect(got.startsWith(original), 'P4:会话记录原有字节原样保留').toBe(true);

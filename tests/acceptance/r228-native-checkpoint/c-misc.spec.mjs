@@ -66,6 +66,9 @@ test('R24 设置回滚点占用_说明文字改为停用前的旧快照_不再�
   const w = await mk(page, 'r24', { files: { 'a.txt': 'orig-a\n' } });
   seedLegacy(w.sid);
   await openGeneral(page);
+  // 外层标题先出现,说明正文要等占用统计返回后才渲染(之前只有转圈):先轮询等到说明文字出现(新旧两种写法都算「出现」,内容对不对由下面的断言判),再取 body
+  const explained = async () => { const t = squash(await page.locator('body').innerText()); return t.includes(squash('删了有什么影响')) || t.includes(squash('系统会把当前工作目录快照一份存到本机的回滚点目录')); };
+  await expect.poll(explained, { message: '设置「回滚点占用」的说明文字应渲染出来', timeout: 25_000, intervals: [200, 300, 500] }).toBe(true);
   const body = squash(await page.locator('body').innerText());
   for (const frag of [
     '这是什么：停用前每次发消息前存下的整目录快照，存在 ~/.claude/gui/checkpoints',
