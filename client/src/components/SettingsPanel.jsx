@@ -727,8 +727,10 @@ function StorageTab() {
   );
 }
 
-// 回滚点(检查点)占用:影子 git 会把整个工作目录收一份,只增不减时能吃掉几十 G。
-// 这里给出总量 + 每会话明细 + 一键清理(危险确认);清理后空间立刻下降。
+// 回滚点(检查点)占用:停用前的影子快照(每次发消息前存下的整目录副本)留下的占用。r228 起文件还原改用命令行自己的备份,
+// 不再新建这类快照,旧快照也不会自动删除;这里给出总量 + 每会话明细 + 按会话删除 / 一键清理(危险确认),没有 git 的电脑上照样可用。
+// 每会话的快照条数(count)读不到时为 null:条数一律不显示(不写成「null 个」),只显示占用大小。
+const checkpointCountKnown = (s) => Number.isFinite(s?.count);
 function CheckpointsTab() {
   const [data, setData] = useState({ totalBytes: 0, sessions: [] });
   const [loading, setLoading] = useState(true);
@@ -756,7 +758,8 @@ function CheckpointsTab() {
   useEffect(() => { fetchStats(); }, []);
 
   const deleteOne = async (s) => {
-    if (!(await confirmDialog(`删除该会话的全部回滚点(${s.count} 个快照,${fmtBytes(s.bytes)})？\n删除后这些回滚点无法再用来还原文件,不影响当前对话。`, { danger: true }))) return;
+    const amount = checkpointCountKnown(s) ? `${s.count} 个快照,${fmtBytes(s.bytes)}` : fmtBytes(s.bytes);
+    if (!(await confirmDialog(`删除该会话的全部回滚点(${amount})？\n删除后这些回滚点无法再用来还原文件,不影响当前对话。`, { danger: true }))) return;
     setBusy(true);
     try { await fetch(`/api/checkpoints/${s.sessionId}`, { method: 'DELETE' }); await fetchStats(); } catch {}
     setBusy(false);
@@ -781,9 +784,8 @@ function CheckpointsTab() {
   return (
     <div className="space-y-3">
       <div className="text-[11px] text-ink-faint font-body leading-relaxed bg-canvas-warm border border-canvas-deep rounded-lg p-2.5">
-        <b>这是什么：</b>每次发消息前，系统会把当前工作目录快照一份存到本机的回滚点目录（macOS / Linux 在 <code className="font-mono">~/.claude/gui/checkpoints</code>，Windows 在 <code className="font-mono">%USERPROFILE%\.claude\gui\checkpoints</code>），用于「回到此处」回滚文件。
-        <br /><b>为什么要清理：</b>快照是整目录副本，工作目录很大时（比如几十 G 的数据目录且没有 <code className="font-mono">.gitignore</code>）会占掉大量磁盘。系统已自动保留每个会话最近 20 条 / 30 天，目录过大时不再创建新快照。
-        <br /><b>删了有什么影响：</b>只是没法再回到那些时刻，<b>不影响当前对话和已有文件</b>。
+        <b>这是什么：</b>停用前每次发消息前存下的整目录快照，存在 <code className="font-mono">~/.claude/gui/checkpoints</code>（Windows 在 <code className="font-mono">%USERPROFILE%\.claude\gui\checkpoints</code>）。现在文件还原改用命令行自己的备份，不再新建这类快照，旧快照也不会自动删除。
+        <br /><b>删了有什么影响：</b>只是没法再用它们恢复，<b>不影响当前对话、已有文件和命令行自己的备份</b>。
       </div>
 
       <div className="flex items-center justify-between">
@@ -810,12 +812,14 @@ function CheckpointsTab() {
             <div key={s.sessionId} className="flex items-center gap-3 px-3 py-2.5">
               <div className="flex-1 min-w-0">
                 <div className="text-[12px] text-ink font-body truncate">{s.title || s.sessionId}</div>
-                <div className="text-[10px] text-ink-faint font-mono mt-0.5 truncate">
-                  {s.title ? s.sessionId : `${s.count} 个快照`}
-                </div>
+                {(s.title || checkpointCountKnown(s)) && (
+                  <div className="text-[10px] text-ink-faint font-mono mt-0.5 truncate">
+                    {s.title ? s.sessionId : `${s.count} 个快照`}
+                  </div>
+                )}
               </div>
               <div className="text-[11px] text-ink-muted font-mono shrink-0">
-                {s.title ? `${s.count} 条 · ` : ''}{fmtBytes(s.bytes)}
+                {s.title && checkpointCountKnown(s) ? `${s.count} 条 · ` : ''}{fmtBytes(s.bytes)}
               </div>
               <button onClick={() => deleteOne(s)} disabled={busy}
                 className="p-1 rounded hover:bg-error/10 text-ink-faint hover:text-error shrink-0"

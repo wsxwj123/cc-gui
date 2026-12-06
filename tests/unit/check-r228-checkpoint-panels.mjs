@@ -8,6 +8,8 @@
 //   T9 文件改动面板的「恢复」(FileChangesPanel ChangeItem,接口 3.1.6):按条目与接口结果得出显示哪一句的纯函数
 //      (historyOps.js 的 fileRestore*),加上恢复链路的源码守卫(先挡子代理与 Bash → 确认 → git → 没有 messageUuid 直接提示 →
 //      单文件恢复 3.2.3;不再调影子快照接口)。
+//   T11 设置「回滚点占用」(SettingsPanel CheckpointsTab,接口 3.1.7)源码守卫:说明文字照接口原文;按钮与确认文字不变;
+//      快照条数(count)读不到为 null 时不显示条数(确认框只写大小、行副标题不渲染、右侧不写「N 条 · 」)。
 // 跑法:node tests/unit/check-r228-checkpoint-panels.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -118,6 +120,28 @@ const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8')
   ok(F.includes('<Check size={10} /> {flash}'), '闪字显示实际结果句');
   ok(F.includes("title={reverted ? '已恢复' : '恢复到 git HEAD'}"), '按钮 title 不变');
   ok(F.includes('projectHash={projectHash}') && !/\bcwd\b/.test(F), 'ChangeItem 改传工作区标识,不再用工作目录');
+}
+
+// ── T11 设置「回滚点占用」(SettingsPanel CheckpointsTab,接口 3.1.7)────────────────────────────────────
+{
+  const S = read('client/src/components/SettingsPanel.jsx');
+  const CT = S.slice(S.indexOf('function CheckpointsTab()'), S.indexOf('function pickAssetForPlatform('));
+  ok(CT.length > 1000, '取到 CheckpointsTab');
+  // 说明文字照接口原文;Windows 路径照原来的写法
+  ok(CT.includes('<b>这是什么：</b>停用前每次发消息前存下的整目录快照，存在 <code className="font-mono">~/.claude/gui/checkpoints</code>（Windows 在 <code className="font-mono">%USERPROFILE%\\.claude\\gui\\checkpoints</code>）。现在文件还原改用命令行自己的备份，不再新建这类快照，旧快照也不会自动删除。'),
+    '「这是什么」一段');
+  ok(CT.includes('<br /><b>删了有什么影响：</b>只是没法再用它们恢复，<b>不影响当前对话、已有文件和命令行自己的备份</b>。'), '「删了有什么影响」一段');
+  for (const gone of ['为什么要清理', '系统会把当前工作目录快照一份存到本机的回滚点目录', '最近 20 条 / 30 天', '只是没法再回到那些时刻']) ok(!CT.includes(gone), `旧说明已去掉:${gone}`);
+  // 按钮与确认文字不变
+  ok(CT.includes('<Trash2 size={11} /> 一键清理') && CT.includes('title="删除该会话的全部回滚点"'), '一键清理与按会话删除的按钮还在');
+  ok(CT.includes('`确定清理全部 ${data.sessions.length} 个会话的回滚点？将释放 ${fmtBytes(data.totalBytes)}。\\n删除后这些回滚点无法再用来还原文件,不影响当前对话。`'), '一键清理的确认文字不变');
+  ok(CT.includes('`删除该会话的全部回滚点(${amount})？\\n删除后这些回滚点无法再用来还原文件,不影响当前对话。`'), '按会话删除的确认文字(条数部分见下)');
+  // count 读不到(null)时不显示条数:确认框只写大小,行副标题(没有标题时)不渲染,右侧不写「N 条 · 」
+  ok(S.includes('const checkpointCountKnown = (s) => Number.isFinite(s?.count);'), '条数是否读得到的判断');
+  ok(CT.includes('const amount = checkpointCountKnown(s) ? `${s.count} 个快照,${fmtBytes(s.bytes)}` : fmtBytes(s.bytes);'), '确认框:条数读得到时与原来逐字相同,读不到时只写大小');
+  ok(CT.includes('{(s.title || checkpointCountKnown(s)) && (') && CT.includes('{s.title ? s.sessionId : `${s.count} 个快照`}'), '行副标题:没有标题且条数读不到时不渲染');
+  ok(CT.includes("{s.title && checkpointCountKnown(s) ? `${s.count} 条 · ` : ''}{fmtBytes(s.bytes)}"), '右侧:条数读不到时只显示大小');
+  eq(CT.split('${s.count}').length - 1, 3, '用到条数的只有上面三处');
 }
 
 console.log(`✓ check-r228-checkpoint-panels:${checks} 项断言全部通过`);
