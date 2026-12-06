@@ -8,7 +8,7 @@ import {
   NAV, R146, countTranscriptLines, encodeProjectDir, fixtureCwd, live, readRewindPoint, transcriptMentions, userRowOf,
 } from './helpers/fixtures.mjs';
 import {
-  boot, clearSlowStart, clearSlowStartFor, composer, holdRequests, openSessionBySearch, releaseAllRuns,
+  boot, clearSlowStart, clearSlowStartFor, composer, confirmFileRewindDialog, fileRewindStub, holdRequests, openSessionBySearch, releaseAllRuns,
   releaseChunk2, releaseTurnEnd, sendPrompt, sessionRow, switchTo, waitTurnRunning,
 } from './helpers/ui.mjs';
 
@@ -63,6 +63,7 @@ async function rollbackMenu(page, text, itemName) {
 }
 /** 编辑后重发的准备:回退菜单 →「编辑后重发」→ 输入框里改成 edited(还没按 Enter)。 */
 async function prepareEdit(page, pa1, edited) {
+  await fileRewindStub(page);   // r228:「编辑后重发」在点发送时先预演文件(接口 3.1.2),假命令行没有备份,由桩按约定应答「没有需要还原的文件」
   await rollbackMenu(page, pa1, /编辑后重发/);
   const box = composer(page);
   await expect(box, '「编辑后重发」应把原文放进输入框').toHaveValue(pa1, { timeout: 10_000 });
@@ -139,6 +140,7 @@ test.describe('常规', () => {
     const box = await prepareEdit(page, pa1, edited);
     const h = await holdHistoryAfterTrim(page, A.sid);
     await box.press('Enter');
+    await confirmFileRewindDialog(page, '还原并发送');   // r228:编辑后重发在点发送时弹确认(接口 3.1.2)
     await expect.poll(() => h.held(), { message: '裁剪已提交、拉历史应被拦住', timeout: 20_000 }).toBeGreaterThan(0);
     await switchTo(page, Bx.mark);
     h.release();
@@ -205,6 +207,7 @@ test.describe('冻住定时器', () => {
     const box = await prepareEdit(page, pa1, edited);
     const h = await holdHistoryAfterTrim(page, A.sid);
     await box.press('Enter');
+    await confirmFileRewindDialog(page, '还原并发送');   // r228:编辑后重发在点发送时弹确认(接口 3.1.2)
     await expect.poll(() => h.held(), { message: '裁剪已提交、拉历史应被拦住', timeout: 20_000 }).toBeGreaterThan(0);
     // 冻住定时器(网络与点击照常):拉历史放行后回退走到"等停止落地再重发",它的第一跳定时器被冻住
     await freezeClock(page);
