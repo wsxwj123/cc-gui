@@ -36,8 +36,10 @@ const pathList = (v) => (Array.isArray(v) ? v.filter((f) => typeof f === 'string
  *   api:{ rewindFiles(sessionId, body) → Promise<{ status, body }> },默认 fileRewindApi。
  *   ui:{ confirm(message, { danger, confirmText, cancelText }) → Promise<boolean>, alert(message) → Promise, notify(text) }。
  *     confirm 是确认框(危险样式);alert 是只有说明的提示框;notify 是结果句(调用方按现有回退结果提示的方式显示)。
- *   beforeRestore:可选,async () → boolean。确认之后、真还原之前调用(对话回退类在这里做 r217 对话预览与停回合并等停稳;
+ *   beforeRestore:可选,async () → boolean | 'files'。确认之后、真还原之前调用(对话回退类在这里做 r217 对话预览与停回合并等停稳;
  *     只还原文件在这里停回合)。返回 false = 中止,文件不动。只在真要还原(清单非空)时调用。
+ *     返回 'files' = 照常真还原,但从这里起按「只还原文件」处理(对话不回退、结果与失败按只还原文件提示、不问「仍要只回退对话吗」)——
+ *     回到检查点时检查点在最近一次压缩之前、用户在调用方的确认里选了只还原文件(接口 3.1.3 第 4 条)。
  *   silent:true 时不弹确认框(都按「确认」处理),提示照常 —— 只给「重做整轮」用(它原来就不为文件弹框)。
  * 返回 { outcome, proceed, fileNote, files, skippedLinks, error, code }:
  *   outcome:'restored' 文件已还原 | 'empty' 清单为空(没调真还原,或真还原回 restored:false)| 'missing' 没有备份
@@ -45,14 +47,15 @@ const pathList = (v) => (Array.isArray(v) ? v.filter((f) => typeof f === 'string
  *     | 'cancelled' 用户在某个确认框点了取消(文件与对话都没动)| 'failed' 只还原文件没有成功(已提示)
  *     | 'partial' 真还原出错、工作区可能已部分还原(已提示,对话不回退)| 'preview-failed' 预演请求本身失败(已提示,什么都没动)
  *     | 'aborted' beforeRestore 返回 false(文件没动,由调用方提示)。
- *   proceed:对话回退类接下来是否照常回退对话(restored / empty / missing / conversation-only 为 true;只还原文件恒为 false)。
+ *   proceed:对话回退类接下来是否照常回退对话(restored / empty / missing / conversation-only 为 true;只还原文件恒为 false,
+ *     beforeRestore 返回 'files' 之后同只还原文件)。
  *   fileNote:对话回退类在对话提交成功后显示的文件结果句(3.1.4);其余为 ''。
  */
 export async function runFileRewindFlow({
   sessionId, projectHash, messageUuid, kind = 'both', cwd = '', label = '', running = false,
   api = fileRewindApi, ui, beforeRestore = null, silent = false,
 } = {}) {
-  const conv = kind !== 'files';
+  let conv = kind !== 'files'; // beforeRestore 返回 'files' 时改成 false(见上)
   const isRunning = () => { try { return typeof running === 'function' ? !!running() : !!running; } catch { return false; } };
   const ask = async (t) => (silent ? true : !!(await ui.confirm(t.message, { danger: true, confirmText: t.confirmText, cancelText: t.cancelText })));
   const notify = (text) => { try { ui.notify?.(text); } catch { /* 提示失败不影响结果 */ } };
@@ -94,8 +97,12 @@ export async function runFileRewindFlow({
     return result('empty', { proceed: conv, fileNote: conv ? FILE_NOTE_UNTOUCHED : '' });
   }
 
-  // ③ 调用方的准备(对话预览、停回合并等停稳)
-  if (beforeRestore && !(await beforeRestore())) return result('aborted', { files });
+  // ③ 调用方的准备(对话预览、停回合并等停稳);返回 'files' 时从这里起按只还原文件处理
+  if (beforeRestore) {
+    const prepared = await beforeRestore();
+    if (!prepared) return result('aborted', { files });
+    if (prepared === 'files') conv = false;
+  }
 
   // ④ 真还原,expectedHash = 确认时清单的 previewHash;409 FILE_REWIND_CHANGED 按新清单再确认一次
   let reconfirmed = false;

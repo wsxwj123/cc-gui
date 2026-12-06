@@ -127,15 +127,23 @@ await t('6b 其余代码(如 SESSION_ANCHOR_AMBIGUOUS)仍按「原文 + 代码�
   assert.equal(trimFailureReason(failed('SESSION_ANCHOR_AMBIGUOUS', '会话里有多条记录用了这个编号,为免截错没有裁剪')),
     '原因：会话里有多条记录用了这个编号,为免截错没有裁剪（代码 SESSION_ANCHOR_AMBIGUOUS）。');
 });
-await t('6c 回到检查点:预览与提交失败都弹「没有回到 checkpoint…」接原因句;压缩之前改为确认「只还原文件」;只还原文件的结果文案', async () => {
-  const { CHECKPOINT_BEFORE_COMPACT_CONFIRM } = await import('../../client/src/utils/historyOps.js');
+// r228 T8:回到检查点的提示不再带快照编号(接口 3.1.4),文案常量在 historyOps.js。失败句前缀改为 CHECKPOINT_PREVIEW_FAILED 接原因句:
+// 「confirmDialog(`没有回到 checkpoint ${sha…}…」两处 → 「confirmDialog(`${CHECKPOINT_PREVIEW_FAILED}${trimFailureReason(」两处(定位不到消息编号、
+// 对话预览失败;原来没有锚点时走只还原文件的旧分支,现在直接提示);提交失败按文件是否已还原分两句(三元,另查)。压缩之前由准备对话
+// 返回 'before-compact',有备份时仍问「只还原文件」;只还原文件成功句改用 CHECKPOINT_BEFORE_COMPACT_RESTORED(接口原文,末尾带句号)。
+await t('6c 回到检查点:预览与提交失败都弹「没有回到检查点…」接原因句;压缩之前改为确认「只还原文件」;只还原文件的结果文案', async () => {
+  const { CHECKPOINT_BEFORE_COMPACT_CONFIRM, CHECKPOINT_PREVIEW_FAILED, CHECKPOINT_BEFORE_COMPACT_RESTORED } = await import('../../client/src/utils/historyOps.js');
   assert.equal(CHECKPOINT_BEFORE_COMPACT_CONFIRM, '这条检查点在最近一次压缩之前，对话不能回退。只还原文件吗？');
+  assert.equal(CHECKPOINT_PREVIEW_FAILED, '没有回到检查点：会话回退没有完成，文件与对话都保持原样。');
+  assert.equal(CHECKPOINT_BEFORE_COMPACT_RESTORED, '已回到检查点：文件已还原，对话保持原样（这条检查点在最近一次压缩之前）。');
   const A2 = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
   const CP = A2.slice(A2.indexOf('const restoreCheckpoint = useCallback'), A2.indexOf('// r211:手机抽屉里的时间线'));
-  const FAIL = 'confirmDialog(`没有回到 checkpoint ${sha.slice(0, 7)}：会话回退没有完成，文件与对话都保持原样。${trimFailureReason(';
-  assert.equal(CP.split(FAIL).length - 1, 2, '预览失败、提交失败两处');
-  assert.ok(CP.includes("if (pv.code === 'SESSION_REWIND_BEFORE_COMPACT') {") && CP.includes("confirmDialog(CHECKPOINT_BEFORE_COMPACT_CONFIRM, { confirmText: '只还原文件', cancelText: '取消' })"));
-  assert.ok(CP.includes('confirmDialog(`已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，对话保持原样（这条检查点在最近一次压缩之前）`);'));
+  const FAIL = 'confirmDialog(`${CHECKPOINT_PREVIEW_FAILED}${trimFailureReason(';
+  assert.equal(CP.split(FAIL).length - 1, 2, '定位不到消息编号、对话预览失败两处');
+  assert.ok(CP.includes(': `${CHECKPOINT_PREVIEW_FAILED}${trimFailureReason(trimFailure)}`);'), '文件没动时提交失败同一句接原因句');
+  assert.ok(CP.includes("if (pv.code === 'SESSION_REWIND_BEFORE_COMPACT') return 'before-compact';") && CP.includes("confirmDialog(CHECKPOINT_BEFORE_COMPACT_CONFIRM, { confirmText: '只还原文件', cancelText: '取消' })"));
+  assert.ok(CP.includes("CHECKPOINT_BEFORE_COMPACT_RESTORED + (fr.skippedLinks > 0 ? fileRewindSkippedText(fr.skippedLinks) : '')"));
+  assert.ok(!CP.includes('sha.slice('), '不再带快照编号');
 });
 await t('6d 回退菜单:预览失败与提交失败同一句黄字(前缀不变,接原因句)', () => {
   assert.ok(RB.includes("const pv = await previewHistoryOp(sel.sessionId, 'trim', body);\n          if (pv.ok) rbPreview = pv.preview;\n          else { trimFailed = true; trimFailure = pv; }"));

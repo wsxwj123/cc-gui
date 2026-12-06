@@ -130,7 +130,7 @@ import ChatSearch from './components/ChatSearch.jsx';
 import { confirmDialog } from './utils/confirmDialog.jsx';
 import { isMovedToBackground, parseOutputPath, parseBackgroundDeadline, autoMoveNoticeText } from './utils/movedToBackground.js';
 import { HistoryBackupNotice } from './components/HistoryBackupNotice.jsx';
-import { runHistoryOp, runHistoryOpSettled, trimFailureReason, rollbackFollowupFailedText, ROLLBACK_REFRESH_HINT, stopTurnAndWait, rollbackBusyFor, ROLLBACK_STOPPING_NOTICE, ROLLBACK_STOPPING_NOTICE_MS, ROLLBACK_BUSY_NOTICE, previewHistoryOp, cancelQueuedFor, REWIND_CLEARED_NOTICE, CHECKPOINT_BEFORE_COMPACT_CONFIRM, FILE_NOTE_RESTORED, FILE_NOTE_UNTOUCHED, fileRestoredConversationFailedText, fileRewindPreviewFailedText, trimFailureCause } from './utils/historyOps.js';
+import { runHistoryOp, runHistoryOpSettled, trimFailureReason, rollbackFollowupFailedText, ROLLBACK_REFRESH_HINT, stopTurnAndWait, rollbackBusyFor, ROLLBACK_STOPPING_NOTICE, ROLLBACK_STOPPING_NOTICE_MS, ROLLBACK_BUSY_NOTICE, previewHistoryOp, cancelQueuedFor, REWIND_CLEARED_NOTICE, CHECKPOINT_BEFORE_COMPACT_CONFIRM, FILE_NOTE_RESTORED, FILE_NOTE_UNTOUCHED, fileRestoredConversationFailedText, fileRewindPreviewFailedText, trimFailureCause, CHECKPOINT_RESTORED_PREFIX, CHECKPOINT_PREVIEW_FAILED, CHECKPOINT_BEFORE_COMPACT_RESTORED, CHECKPOINT_BEFORE_COMPACT_MISSING, FILE_REWIND_EMPTY_RESULT, fileRewindSkippedText } from './utils/historyOps.js';
 import { runFileRewindFlow } from './utils/fileRewindFlow.js';
 import { ChatInput, EffortSelector, EFFORT_LEVELS, markAutoUnavailable, MODE_META, PermissionModeSelector } from './components/ChatInput.jsx';
 import { isThirdPartyProvider } from './utils/autoAudit.js';
@@ -208,7 +208,7 @@ import {
   FolderOpen, MessageSquare, ChevronLeft, ChevronRight, ChevronDown,
   Search, Hash, Layers, BarChart3, ArrowLeft, Plus,
   RefreshCw, Activity, Settings, Server, GitBranch, GitMerge, FileDiff, Check, Wrench, X,
-  Sun, Moon, Monitor, Bot, Camera, History, Loader2, Shield, FolderTree, Terminal,
+  Sun, Moon, Monitor, Bot, History, Loader2, Shield, FolderTree, Terminal,
   Archive, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Gauge, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
   Download, ClipboardCopy, LayoutGrid, MoreHorizontal, Star, Puzzle,
@@ -325,12 +325,13 @@ function requestCheckpointRestoreInPane(req) {
   return false;
 }
 
+// r228(接口 3.1.5):条目来自命令行自己的文件备份 —— GET /api/sessions/:id/file-checkpoints(3.2.2,最新在前、最多 100 条,
+// 每条 { messageUuid, ts, label }),每条显示提问前 80 字与时间,不显示快照编号。影子快照停用后「新快照」、每条的删除与
+// 「删除本会话的全部回滚点」都已去掉(旧快照的占用与删除只在设置「回滚点占用」里)。列表下方恒有一行说明还原范围。
+const CHECKPOINT_TIMELINE_NOTE = '只还原写文件、改文件工具改过的文件；命令行和子代理改的文件不会还原。';
 function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal = 0 }) {
   const [open, setOpen] = useState(false);
   const [entries, setEntries] = useState([]);
-  const [busy, setBusy] = useState(false);
-  // R1:被体积安全阀跳过时如实告诉用户(否则"拍了个寂寞"看起来就是没反应)。
-  const [skipReason, setSkipReason] = useState('');
 
   // r146 R8:下拉开着时会话可能被换掉(回滚转 draft、/clear 轮换、会话失效转新会话),旧会话的
   // 慢响应后到会把别的会话的回滚点画上来 —— 只认最新一次请求。
@@ -338,56 +339,16 @@ function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal =
   if (!latestLoadRef.current) latestLoadRef.current = createLatestGate();
   const load = async () => {
     const isLatest = latestLoadRef.current.begin();
-    if (!sessionId) return;
+    if (!sessionId || !projectHash) { setEntries([]); return; }
     try {
-      const r = await fetch(`/api/checkpoints/${sessionId}`);
+      const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/file-checkpoints?projectHash=${encodeURIComponent(projectHash)}`);
       const d = await r.json();
       if (!isLatest()) return;
-      setEntries(d.entries || []);
+      // 读取失败(非 200,没有 entries)按空列表显示
+      setEntries(Array.isArray(d?.entries) ? d.entries : []);
     } catch {}
   };
-  useEffect(() => { if (open) load(); }, [open, sessionId]);
-
-  const snapshot = async () => {
-    if (!sessionId || !cwd) return;
-    setBusy(true);
-    setSkipReason('');
-    try {
-      const payload = {
-        sessionId, cwd, label: `checkpoint ${new Date().toLocaleTimeString()}`,
-      };
-      const r = await fetch('/api/checkpoints', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const d = await r.json().catch(() => ({}));
-      // r228:大目录询问(largeSnapshot.js)已删;这个按钮与整个下拉由下一批改接原生备份的检查点列表。
-      const sha = d?.sha;
-      if (!sha && d?.skipped) setSkipReason(d.reason || '工作目录过大,本次未创建回滚点');
-      await load();
-    } catch (err) { confirmDialog('快照失败：' + err.message); }
-    setBusy(false);
-  };
-
-  const deleteEntry = async (entry) => {
-    if (!(await confirmDialog(`删除这一条回滚点？\n${entry.sha.slice(0, 7)}\n· 该条无法再用来还原文件\n· 其余回滚点不受影响`, { danger: true }))) return;
-    setBusy(true);
-    try {
-      await fetch(`/api/checkpoints/${sessionId}/${entry.sha}`, { method: 'DELETE' });
-      await load();
-    } catch {}
-    setBusy(false);
-  };
-
-  const deleteSession = async () => {
-    if (!(await confirmDialog(`删除本会话的全部 ${entries.length} 条回滚点？\n· 全部无法再用来还原文件\n· 不影响当前对话和已有文件`, { danger: true }))) return;
-    setBusy(true);
-    try {
-      await fetch(`/api/checkpoints/${sessionId}`, { method: 'DELETE' });
-      await load();
-    } catch {}
-    setBusy(false);
-  };
+  useEffect(() => { if (open) load(); }, [open, sessionId, projectHash]);
 
   // r211:点快照 → 交给显示本会话的窗格执行(onRestore,见上面 CHECKPOINT_RESTORE_EVENT 的说明);确认框、先停回合、
   // 还原与裁剪、结果弹窗都在那里。已执行(返回 true)才收起下拉;取消、被回退互斥拦下、还原失败时下拉保持打开。
@@ -458,41 +419,22 @@ function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal =
             style={{ top: pos.top, left: pos.left }}>
             <div className="px-3 py-2 flex items-center justify-between border-b border-white/10">
               <span className="text-[10px] uppercase tracking-wider text-ink-muted font-body">Checkpoints</span>
-              <div className="flex items-center gap-1">
-                {entries.length > 0 && (
-                  <button onClick={deleteSession} disabled={busy} title="删除本会话的全部回滚点"
-                    className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded text-error hover:bg-error/10 font-body">
-                    <Trash2 size={10} />清理全部
-                  </button>
-                )}
-                <button onClick={snapshot} disabled={busy} className="btn-accent flex items-center gap-1 text-[10px] px-2 py-0.5">
-                  <Camera size={10} />{busy ? '快照中…' : '新快照'}
-                </button>
-              </div>
             </div>
-            {skipReason && (
-              <p className="px-3 py-2 text-[10.5px] text-warning bg-warning/10 border-b border-white/10 font-body leading-relaxed">
-                本次未创建回滚点：{skipReason}
-              </p>
-            )}
             <div className="max-h-72 overflow-y-auto">
               {entries.length === 0 ? (
                 <p className="px-3 py-4 text-[11px] text-ink-faint text-center font-body">还没有 checkpoint</p>
               ) : entries.map((e) => (
-                <div key={e.sha} className="group/cp flex items-center border-b border-white/5 hover:bg-black/5">
-                  <button onClick={() => restore(e)} className="flex-1 min-w-0 text-left px-3 py-2">
-                    <div className="text-[11px] font-mono text-ink-soft truncate">{e.label}</div>
-                    <div className="text-[9px] text-ink-faint font-mono mt-0.5">
-                      {e.sha.slice(0, 7)} · {new Date(e.ts).toLocaleString('zh-CN')}
-                    </div>
-                  </button>
-                  <button onClick={() => deleteEntry(e)} disabled={busy} title="删除这一条回滚点"
-                    className="shrink-0 mr-2 p-1 rounded text-ink-faint hover:text-error hover:bg-error/10 opacity-0 group-hover/cp:opacity-100 transition-opacity">
-                    <Trash2 size={11} />
-                  </button>
-                </div>
+                <button key={e.messageUuid} onClick={() => restore(e)}
+                  className="w-full text-left px-3 py-2 border-b border-white/5 hover:bg-black/5">
+                  {/* 提问前 80 字(服务端已压掉连续空白、截好),整段显示,不再单行截断 */}
+                  <div className="text-[11px] font-mono text-ink-soft break-words">{e.label}</div>
+                  {e.ts ? (
+                    <div className="text-[9px] text-ink-faint font-mono mt-0.5">{new Date(e.ts).toLocaleString('zh-CN')}</div>
+                  ) : null}
+                </button>
               ))}
             </div>
+            <p className="px-3 py-2 text-[10px] text-ink-faint font-body leading-relaxed border-t border-white/10">{CHECKPOINT_TIMELINE_NOTE}</p>
           </div>
         </>,
         document.body,
@@ -9676,94 +9618,120 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   }, [chatMessages, messages, fetchMessagesForTab, setLocalMessages, setSelectedSession, getLocalSession, resendReplacing, paneStillOn, stopTurnForRollback, setPendingEditRollback]);
   useEffect(() => { handleRollbackRef.current = handleRollback; }, [handleRollback]);
 
-  // r211:「Checkpoint 时间线」回到快照。桌面(会话头 ⋮)与手机抽屉(经 CHECKPOINT_RESTORE_EVENT 交给本窗格)两个入口
-  // 都走这里。原来时间线自己调还原与单次裁剪,绕开了回退菜单的保护:回合在跑时裁剪被拒(SESSION_RUNNING),
-  // 文件回到了快照、会话记录却没裁,回复还接着往下写。现在与 handleRollback 同一套:
-  //   · 确认框:本窗格显示的正是该会话且有回合在跑(取法同 handleRollback 的 startPid)时,原文字之后多一行提示;
-  //   · 确认那一刻:同一会话已有回退在进行 → 不执行,只给带会话键的 ROLLBACK_BUSY_NOTICE;否则挂「回退进行中」标记
-  //     (与回退菜单、重做此工具同一个互斥),所有出口在 finally 里清;
-  //   · r217:先预览(probe:true;失败即结束,不停回合、不还原文件;压缩之前的检查点问要不要只还原文件),再停回合、等停稳
-  //     (stopTurnForRollback),再带重试提交(runHistoryOpSettled),提交成功后才还原文件;
-  //   · 其余照旧:删留存副本、裁空转草稿、重载本窗格消息、结果弹窗。返回 true = 已执行(时间线据此收起)。
+  // r211 / r228:「检查点」下拉回到检查点。桌面(会话头 ⋮)与手机抽屉(经 CHECKPOINT_RESTORE_EVENT 交给本窗格)两个入口
+  // 都走这里,与回退菜单同一套保护。r228(方案 1.4、接口 3.1.2–3.1.4):条目来自命令行自己的文件备份(3.2.2),文件还原走公共流程
+  // runFileRewindFlow(kind 'checkpoint'),先还原文件、再回退对话:
+  //   · 文件预演 → 确认框(本窗格显示的正是该会话且有回合在跑时多一行提示,取法同 handleRollback 的 startPid)→ 准备对话
+  //     (prepareConversation)→ 真还原 → r217 带重试提交 → 结果弹窗(不再带快照编号)。会话编号、工作区标识、锚点在开始时记下,
+  //     之后的异步回调里不读当前选中的会话。
+  //   · 准备对话:同一会话已有回退在进行 → 不执行,只给带会话键的 ROLLBACK_BUSY_NOTICE;否则挂「回退进行中」标记(与回退菜单、
+  //     重做此工具同一个互斥,所有出口在 finally 里清)→ 撤回在途交付 → r217 ① 预览(probe:true;失败即结束,不停回合、不还原文件)
+  //     → ② 停回合并等停稳。清单非空时它作为 beforeRestore 在真还原之前调用;清单为空、没有备份时在文件流程之后调用。
+  //   · 检查点在最近一次压缩之前(预览回 SESSION_REWIND_BEFORE_COMPACT,现有判定):有备份时问要不要只还原文件,确认后先停回合、
+  //     只调用真还原(公共流程从这里起按只还原文件处理);没有备份时提示两样都做不了,不做改动。
+  //   · 其余照旧:删留存副本、裁空转草稿、去掉本地气泡、重载本窗格消息。返回 true = 已执行(时间线据此收起)。
   const restoreCheckpoint = useCallback(async ({ entry, sessionId, cwd, projectHash } = {}) => {
     if (!entry || !sessionId) return false;
-    const sha = typeof entry === 'string' ? entry : entry.sha;
-    const ts = typeof entry === 'string' ? null : entry.ts;
-    // r216 / r217:回退锚点 —— r216 起新存的条目(带 messageUuid)按消息编号 { uuid };旧条目与手动快照照旧按时间
-    // { fromTimestamp }(服务端映射到不早于该时刻的第一条提问)。按编号的才有「本来就不在」与「去掉界面上对应的本地气泡」。
-    const trimAnchor = typeof entry === 'string' ? null : trimAnchorForCheckpoint(entry);
+    const ts = entry.ts ?? null;
+    const label = typeof entry.label === 'string' ? entry.label : '';
+    // r216:回退锚点按消息编号(trimAnchorForCheckpoint;r228 起条目都带 messageUuid)。
+    const trimAnchor = trimAnchorForCheckpoint(entry);
     const trimByUuid = !!trimAnchor?.uuid;
     const rbKey = queueKeyFor({ sessionId, projectHash });
     // 本窗格此刻显示的不是该会话时,窗格 ref 里的回合属于别的会话:不提示、不停。
     const runningPidHere = () => (paneStillOn(rbKey) ? (activeProcRef.current || backgroundPidRef.current) : null);
-    const askText = `回到该 checkpoint？\n${sha.slice(0, 7)}\n· 工作目录文件还原到此快照(覆盖未提交修改)\n· 会话消息回退到该时刻之后的内容会被裁掉`
-      + (runningPidHere() ? '\n· 当前回合还在进行，确认后会先停止它' : '');
-    if (!(await confirmDialog(askText, { danger: true }))) return false;
-    if (rollbackBusyFor(rollbackBusyRef.current, rbKey)) {
-      setProviderSwitchNotice({ text: ROLLBACK_BUSY_NOTICE, ownerKey: rbKey });
+    if (!projectHash || !trimByUuid) {
+      confirmDialog(`${CHECKPOINT_PREVIEW_FAILED}${trimFailureReason({ code: 'SESSION_NOT_FOUND' })}`);
       return false;
     }
-    const rbBusy = { key: rbKey };
-    rollbackBusyRef.current = rbBusy;
-    // r216:这条消息的发送若还停在 POST 之前(本页面登记着它的交付),停回合之前先撤回;裁剪结束后 settle,其余出口在 finally
-    // 里按「没有裁剪成功」收尾。没登记过的编号(那次发送早已结束,或是别的页面发的)什么都不做。
-    const deliveryWithdrawal = trimByUuid ? withdrawDelivery(trimAnchor.uuid) : null;
-    // r217(接口 3.2):seenUuids 与 withdrawUuids 从该条目对应的消息起算 —— 新条目按消息编号找;旧条目只有时间,页面认不出对应
-    // 哪一条,不给。本窗格显示的不是该会话时两样都不给。
-    const cpTarget = trimByUuid && paneStillOn(rbKey) ? { messageUuid: trimAnchor.uuid } : null;
-    const cpSeenUuids = cpTarget ? seenUuidsFrom(cpTarget, chatMessagesRef.current, getLocalMessages(), liveSteerItemsRef.current) : null;
-    const cpWithdrawUuids = cpTarget ? withdrawUuidsFrom(cpTarget, chatMessagesRef.current, liveSteerItemsRef.current) : null;
-    const trimParams = projectHash && trimAnchor ? { projectHash, ...trimAnchor, ...(cpSeenUuids ? { seenUuids: cpSeenUuids } : {}) } : null;
-    // 还原工作区文件;失败时弹窗说明(措辞同改动前)并返回 false。
-    const restoreFiles = async () => {
-      const r = await fetch(`/api/checkpoints/${sessionId}/restore`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sha, cwd }),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (r.ok) return true;
-      confirmDialog(d.code === 'restore_failed'
-        ? `还原过程出错，工作区可能已部分还原，请检查改动：${d.error || r.status}`
-        : '恢复失败：' + (d.error || r.status));
-      return false;
-    };
-    try {
-      // 没有裁剪锚点(旧调用只给了快照编号 / 条目没有时间 / 缺 projectHash):照改动前,先停回合、只还原文件,并说明会话消息没有裁剪。
-      if (!trimParams) {
-        if (paneStillOn(rbKey)) await stopTurnForRollback({ pid: runningPidHere(), ownerKey: rbKey, sessionId });
-        if (!(await restoreFiles())) return false;
-        const s0 = getLocalSession();
-        if (s0?.sessionId && s0?.projectHash) fetchMessagesForTab(s0.sessionId, s0.projectHash, { silent: true });
-        confirmDialog(`已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，但会话消息未能裁剪（记录保持原样）。${trimFailureReason(null)}`);
-        return true;
+    const messageUuid = trimAnchor.uuid;
+    let rbBusy = null;
+    let deliveryWithdrawal = null;
+    let trimParams = null;
+    let convPrepared = false;
+    let beforeCompact = false; // 检查点在最近一次压缩之前,用户选了只还原文件
+    const cpNotes = []; // 文件流程的结果句(部分还原、只还原文件的结果),流程结束后一并弹出
+    const askFilesOnly = () => confirmDialog(CHECKPOINT_BEFORE_COMPACT_CONFIRM, { confirmText: '只还原文件', cancelText: '取消' });
+    // 准备对话,返回 'ok' | 'busy' | 'failed'(已提示)| 'before-compact'(由调用处问要不要只还原文件)。只调一次。
+    const prepareConversation = async () => {
+      convPrepared = true;
+      if (rollbackBusyFor(rollbackBusyRef.current, rbKey)) {
+        setProviderSwitchNotice({ text: ROLLBACK_BUSY_NOTICE, ownerKey: rbKey });
+        return 'busy';
       }
-      // r217 ① 预览(probe:true):失败即结束 —— 不停回合、不撤回、不还原文件。检查点在最近一次压缩之前时问要不要只还原文件。
+      rbBusy = { key: rbKey };
+      rollbackBusyRef.current = rbBusy;
+      // r216:这条消息的发送若还停在 POST 之前(本页面登记着它的交付),停回合之前先撤回;提交结束后 settle,其余出口在 finally
+      // 里按「没有裁剪成功」收尾。没登记过的编号(那次发送早已结束,或是别的页面发的)什么都不做。
+      deliveryWithdrawal = withdrawDelivery(messageUuid);
+      // r217(接口 3.2):seenUuids 与 withdrawUuids 从该条目对应的消息起算;本窗格显示的不是该会话时两样都不给。
+      const cpTarget = paneStillOn(rbKey) ? { messageUuid } : null;
+      const cpSeenUuids = cpTarget ? seenUuidsFrom(cpTarget, chatMessagesRef.current, getLocalMessages(), liveSteerItemsRef.current) : null;
+      const cpWithdrawUuids = cpTarget ? withdrawUuidsFrom(cpTarget, chatMessagesRef.current, liveSteerItemsRef.current) : null;
+      trimParams = { projectHash, ...trimAnchor, ...(cpSeenUuids ? { seenUuids: cpSeenUuids } : {}) };
+      // ① 预览(probe:true):失败即结束 —— 不停回合、不还原文件。
       let pv;
       try { pv = await previewHistoryOp(sessionId, 'trim', trimParams); } catch { pv = { ok: false, thrown: true }; }
       if (!pv.ok) {
-        if (pv.code === 'SESSION_REWIND_BEFORE_COMPACT') {
-          if (!(await confirmDialog(CHECKPOINT_BEFORE_COMPACT_CONFIRM, { confirmText: '只还原文件', cancelText: '取消' }))) return false;
-          if (!(await restoreFiles())) return false;
-          confirmDialog(`已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，对话保持原样（这条检查点在最近一次压缩之前）`);
-          return true;
-        }
-        confirmDialog(`没有回到 checkpoint ${sha.slice(0, 7)}：会话回退没有完成，文件与对话都保持原样。${trimFailureReason(pv)}`);
-        return false;
+        if (pv.code === 'SESSION_REWIND_BEFORE_COMPACT') return 'before-compact';
+        confirmDialog(`${CHECKPOINT_PREVIEW_FAILED}${trimFailureReason(pv)}`);
+        return 'failed';
       }
       // ② 停回合(本窗格显示的正是该会话时;是否在跑以此刻为准),带 withdrawUuids、cancelQueued。
       if (paneStillOn(rbKey)) await stopTurnForRollback({ pid: runningPidHere(), ownerKey: rbKey, sessionId, withdrawUuids: cpWithdrawUuids, cancelQueued: cancelQueuedFor(pv.preview) });
+      return 'ok';
+    };
+    try {
+      const fr = await runFileRewindFlow({
+        sessionId, projectHash, messageUuid, kind: 'checkpoint', cwd: cwd || '', label,
+        running: () => !!runningPidHere(),
+        ui: {
+          confirm: (message, opts = {}) => confirmDialog(message, { danger: true, ...opts }),
+          alert: (message) => confirmDialog(message),
+          notify: (text) => { cpNotes.push(text); },
+        },
+        // 清单非空:确认之后、真还原之前准备对话。压缩之前 → 问要不要只还原文件;确认后回合在跑先停(同回退菜单的只还原文件),
+        // 从这里起按只还原文件处理。
+        beforeRestore: async () => {
+          const st = await prepareConversation();
+          if (st === 'ok') return true;
+          if (st !== 'before-compact' || !(await askFilesOnly())) return false;
+          beforeCompact = true;
+          const pid = runningPidHere();
+          if (pid) await stopTurnForRollback({ pid, ownerKey: rbKey, sessionId });
+          return 'files';
+        },
+      });
+      if (!fr.proceed) {
+        // 没有走到提交:预演失败、取消、准备对话没过(这几种已提示);部分还原;压缩之前只还原了文件。结果句在 cpNotes 里,
+        // 压缩之前只还原文件成功时换成回到检查点的约定句(有跳过的文件时句末照样说明)。
+        const filesOnlyDone = beforeCompact && fr.outcome === 'restored';
+        const text = filesOnlyDone ? CHECKPOINT_BEFORE_COMPACT_RESTORED + (fr.skippedLinks > 0 ? fileRewindSkippedText(fr.skippedLinks) : '') : cpNotes.join('');
+        if (text) confirmDialog(text);
+        return beforeCompact && (fr.outcome === 'restored' || fr.outcome === 'empty');
+      }
+      if (!convPrepared) {
+        // 清单为空或没有备份:文件这一步之后再准备对话。
+        const st = await prepareConversation();
+        if (st === 'before-compact') {
+          if (fr.outcome === 'missing') { confirmDialog(CHECKPOINT_BEFORE_COMPACT_MISSING); return false; }
+          // 有备份、这条消息之后没有要还原的文件:沿用确认;确认后没有可调用的真还原(清单为空不调用),照只还原文件的结果说明。
+          if (!(await askFilesOnly())) return false;
+          confirmDialog(FILE_REWIND_EMPTY_RESULT);
+          return true;
+        }
+        if (st !== 'ok') return false;
+      }
       // ③ 提交。R25:两步流(预览 → 带令牌提交);r211:遇 SESSION_RUNNING / SESSION_CHANGED 重新预览再提交(最多约 6 秒)。
       // 结果会话要新建时 sessionReset=true(回到第一条之前:转成新草稿,原会话原样保留)。
       let trimOk = false;
-      let trimAbsent = false; // r216:按编号回退时这条消息本来就不在会话记录里(记录保持原样,照常算成功)
       let trimFailure = null; // r216:失败的结果({code, error};请求抛了异常是 {thrown:true}),弹窗据此写原因
       try {
         const tr = await runHistoryOpSettled(sessionId, 'trim', trimParams);
         trimOk = tr.ok;
-        // r182 / r188:会话回到快照时刻之前 → 只删停止时刻不早于快照时刻的留存副本并记墓碑(同 truncateUi)。
-        if (tr.ok) dropRetainedSince(sessionId, cutTsOf(new Date(ts).getTime()));
+        // r182 / r188:会话回到这条提问之前 → 只删停止时刻不早于提问时间的留存副本并记墓碑(同 truncateUi;取不到时间整表删)。
+        if (tr.ok) dropRetainedSince(sessionId, cutTsOf(ts));
         if (!tr.ok) trimFailure = tr;
-        trimAbsent = tr.ok && tr.data?.report?.absent === true;
           if (tr.sessionReset) {
             // 扫全部 pane(不只 selectedSession=pane0 镜像):检查点按钮可能开在 1-5 号
             // pane,或同会话开多 pane。漏扫 → 那些 pane 留僵尸 sessionId,下次发送 CLI
@@ -9781,37 +9749,33 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // r216:提交结束 → 撤回的那次发送据此拦下(成功,含「本来就不在」)或照常发出。
       deliveryWithdrawal?.settle(trimOk);
       if (!trimOk) {
-        confirmDialog(`没有回到 checkpoint ${sha.slice(0, 7)}：会话回退没有完成，文件与对话都保持原样。${trimFailureReason(trimFailure)}`);
+        // 接口 3.1.4:文件已还原而对话提交失败 →「文件已还原，但对话没有回退：<原因>」;文件没动 → 与预览失败同一句接原因句。
+        confirmDialog(fr.outcome === 'restored'
+          ? fileRestoredConversationFailedText(trimFailureCause(trimFailure))
+          : `${CHECKPOINT_PREVIEW_FAILED}${trimFailureReason(trimFailure)}`);
         return false;
       }
-      // ④ 提交成功之后才还原文件。还原失败时上面的弹窗已说明(对话已回退,下面照常更新界面)。
-      const filesOk = await restoreFiles();
       // r216:按编号裁剪成功(找到或本来就不在)→ 本地消息里这条的气泡及其后的本地内容去掉(旁问保留),并清掉该会话键的
-      // 本地暂存气泡,做法同回退菜单(truncateUi)。只按 messageUuid 相等定位,没有相等的就不动;按时间裁剪的旧条目不做这一步。
-      if (trimByUuid) {
-        dropUserStash(rbKey);
-        setChatMessages((prev) => {
-          const at = prev.findIndex((m) => m.messageUuid === trimAnchor.uuid);
-          return at === -1 ? prev : prev.filter((m, i) => i < at || m.type === 'btw');
-        });
-      }
+      // 本地暂存气泡,做法同回退菜单(truncateUi)。只按 messageUuid 相等定位,没有相等的就不动。
+      dropUserStash(rbKey);
+      setChatMessages((prev) => {
+        const at = prev.findIndex((m) => m.messageUuid === messageUuid);
+        return at === -1 ? prev : prev.filter((m, i) => i < at || m.type === 'btw');
+      });
       // 恢复后重载本窗格消息,让消息页跟着回到该时刻(会话被裁空转草稿时没有可拉的会话,不拉)。
       const s = getLocalSession();
       if (s?.sessionId && s?.projectHash) fetchMessagesForTab(s.sessionId, s.projectHash, { silent: true });
-      if (filesOk) {
-        confirmDialog(trimAbsent
-          ? `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原；会话记录里没有这条消息，记录保持原样`
-          : `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，会话已裁剪到该时刻`);
-      }
+      // 接口 3.1.4:成功句后接文件这一步的结果句(已还原 / 未改动;有跳过的文件时带跳过句)。
+      confirmDialog(CHECKPOINT_RESTORED_PREFIX + fr.fileNote);
       return true;
     } catch (err) {
       confirmDialog('恢复失败：' + err.message);
       return false;
     } finally {
-      // 撤掉本次挂的「正在停止」提示(只撤挂在本会话名下的那条),清「回退进行中」标记(仍是本次挂的才清)。
+      // 撤掉本次挂的「正在停止」提示(只撤挂在本会话名下的那条),清「回退进行中」标记(仍是本次挂的才清;被互斥拦下时没挂过)。
       setProviderSwitchNotice((cur) => (cur?.text === ROLLBACK_STOPPING_NOTICE && cur.ownerKey === rbKey ? null : cur));
       if (rollbackBusyRef.current === rbBusy) rollbackBusyRef.current = null;
-      // r216:没走到裁剪(停回合或还原文件出错、还原失败提前返回)的出口按「没有裁剪成功」放行那次发送;已 settle 过的是空操作。
+      // r216:没走到提交(预览失败、停回合或还原文件出错、压缩之前只还原文件)的出口按「没有裁剪成功」放行那次发送;已 settle 过的是空操作。
       deliveryWithdrawal?.settle(false);
     }
   }, [getLocalSession, getLocalMessages, paneStillOn, fetchMessagesForTab, stopTurnForRollback]);

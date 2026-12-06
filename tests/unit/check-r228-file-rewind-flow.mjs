@@ -2,7 +2,7 @@
 // 单测 r228 T7:文件还原的公共流程(client/src/utils/fileRewindFlow.js 的 runFileRewindFlow,接口 3.1.2–3.1.4)。
 //   请求与弹框都用替身注入,不连任何服务。覆盖:正常还原;清单为空不调真还原;409 FILE_REWIND_CHANGED 按新清单再确认一次后成功;
 //   再次 409;部分还原;用户取消;没有备份;对话回退类文件失败后选「只回退对话」或取消;只还原文件的几种失败句;预演失败;
-//   beforeRestore 的时机与中止;重做整轮不弹框(silent)。
+//   beforeRestore 的时机与中止;重做整轮不弹框(silent);r228 T8:beforeRestore 返回 'files' 后按只还原文件处理(回到检查点在压缩之前)。
 // 跑法:node tests/unit/check-r228-file-rewind-flow.mjs
 import assert from 'node:assert/strict';
 import { runFileRewindFlow } from '../../client/src/utils/fileRewindFlow.js';
@@ -220,6 +220,44 @@ for (const kind of ['both', 'edit', 'files', 'checkpoint']) {
   const m = harness({ responses: [{ status: 200, body: { ok: true, canRewind: false, code: 'FILE_CHECKPOINT_MISSING' } }] });
   const r2 = await runFileRewindFlow({ ...m.args, kind: 'both', silent: true });
   eq([r2.outcome, r2.proceed, m.log.confirms.length], ['missing', true, 0], 'silent:没有备份 → 直接只回退对话');
+}
+
+// ── 11 r228 T8:beforeRestore 返回 'files' → 照常真还原,从这里起按只还原文件处理(回到检查点在最近一次压缩之前、选了只还原文件)──
+{
+  // 成功:用确认时清单的 previewHash 真还原;不往下回退对话;结果句按只还原文件
+  const { log, args } = harness({ responses: [preview([A, B]), restored([A, B])], before: 'files' });
+  const r = await runFileRewindFlow({ ...args, kind: 'checkpoint', label: '提问' });
+  eq([r.outcome, r.proceed, r.fileNote, log.before], ['restored', false, '', 1], "'files':还原成功,不往下回退对话");
+  eq(log.calls.map((c) => c.body.dryRun === false && c.body.expectedHash), [false, 'h1'], '只预演一次,用确认时清单的 previewHash 真还原');
+  eq(log.confirms[0].message.split('\n')[0], '回到这条消息发送前？', '确认框仍是回到检查点的框(切换发生在确认之后)');
+  eq(log.notices, ['已把 2 个文件还原到这条消息发送前的状态。'], '结果句按只还原文件');
+}
+{
+  // 真还原的其余失败:不问「仍要只回退对话吗」,直接给只还原文件的失败句
+  const { log, args } = harness({ responses: [preview([A]), { status: 409, body: { ok: false, code: 'SESSION_IN_USE', error: '这个会话正被另一个命令行进程使用，请先结束它' } }], before: 'files' });
+  const r = await runFileRewindFlow({ ...args, kind: 'checkpoint' });
+  eq([r.outcome, r.proceed, log.confirms.length], ['failed', false, 1], "'files':失败不再问只回退对话");
+  eq(log.notices, ['文件没有还原：这个会话正被另一个命令行进程使用，请先结束它'], '失败句按只还原文件');
+}
+{
+  // 409 FILE_REWIND_CHANGED 照常按新清单再确认一次;选「不还原文件」→ 只还原文件的「仍在变化」句
+  const { log, args } = harness({ responses: [preview([A]), changed([A, B])], answers: [true, false], before: 'files' });
+  const r = await runFileRewindFlow({ ...args, kind: 'checkpoint' });
+  eq([r.outcome, r.proceed, log.confirms.length], ['failed', false, 2], "'files':409 照常再确认,选不还原 → failed");
+  eq(log.confirms[1].message.split('\n')[0], '要还原的文件在确认之后有变化，按新的清单还原吗？', '再确认的框');
+  eq(log.notices, ['要还原的文件仍在变化，这次没有还原文件。'], '只还原文件的仍在变化句');
+}
+{
+  // 部分还原:只还原文件的句子(不带「对话没有回退」)
+  const { log, args } = harness({ responses: [preview([A]), { status: 500, body: { ok: false, code: 'FILE_REWIND_FAILED', error: '文件还原没有完成：超时', partial: true } }], before: 'files' });
+  const r = await runFileRewindFlow({ ...args, kind: 'checkpoint' });
+  eq([r.outcome, log.notices], ['partial', ['文件还原过程出错，工作区可能已部分还原，请检查改动。']], "'files':部分还原的句子");
+}
+{
+  // 返回 true 时对话回退类照旧(不受这次扩展影响)
+  const { log, args } = harness({ responses: [preview([A]), restored([A])], before: true });
+  const r = await runFileRewindFlow({ ...args, kind: 'checkpoint' });
+  eq([r.outcome, r.proceed, r.fileNote, log.notices.length], ['restored', true, RESTORED_NOTE, 0], 'true:照常往下回退对话,文件结果句给调用方');
 }
 
 console.log(`✓ check-r228-file-rewind-flow:${checks} 项断言全部通过`);

@@ -233,25 +233,34 @@ await t('3 「正在停止」提示:两处显示都用常量 + 时长,回滚成�
 // 页面用例在 tests/acceptance/r211-checkpoint-restore-stop/;这里钉顺序与出口。
 const CP_AT = A.indexOf('const restoreCheckpoint = useCallback');
 const CP = A.slice(CP_AT, A.indexOf('// r211:手机抽屉里的时间线', CP_AT));
-await t('3 时间线回到快照:确认 → 互斥 → 挂标记 → 预览 → 先停(共用段)→ 带重试提交 → 还原文件;finally 撤提示、清标记', async () => {
+// r228 T8:回到检查点改走公共文件还原流程 runFileRewindFlow(kind 'checkpoint',接口 3.1.2–3.1.4、方案 1.4,先文件后对话):
+// 确认框在流程里(回合在跑那一行由 fileRewindConfirmText 按 running 产出,不再自拼 askText);「确认之后」的互斥 → 挂标记 → 预览 →
+// 先停收进 prepareConversation,由流程在确认之后、真还原之前调用(beforeRestore);提交在流程之后;旧的 restoreFiles(影子快照)整段删除。
+// 下面按源码先后钉这几段;执行先后(文件预演 → 确认 → 预览 → 停 → 真还原 → 提交)由 check-r228-file-rewind-flow 与 r211 验收的请求顺序钉。
+await t('3 时间线回到快照:准备对话(互斥 → 挂标记 → 预览 → 先停)由公共文件还原流程在确认之后、真还原之前调用 → 带重试提交;finally 撤提示、清标记', async () => {
   assert.ok(CP_AT > A.indexOf('useEffect(() => { handleRollbackRef.current = handleRollback; }') && CP.length > 0, '取不到 restoreCheckpoint');
   const seq = [
-    'if (!(await confirmDialog(askText, { danger: true }))) return false;',
+    'const prepareConversation = async () => {',
     'if (rollbackBusyFor(rollbackBusyRef.current, rbKey)) {',
     'rollbackBusyRef.current = rbBusy;',
     "await previewHistoryOp(sessionId, 'trim', trimParams)",
     'if (paneStillOn(rbKey)) await stopTurnForRollback({ pid: runningPidHere(), ownerKey: rbKey, sessionId, withdrawUuids: cpWithdrawUuids, cancelQueued: cancelQueuedFor(pv.preview) });',
-    // r216:锚点由 trimAnchorForCheckpoint(entry) 给:新条目按消息编号,旧条目照旧 fromTimestamp(见 check-r216-rollback-anchor)
+    'const fr = await runFileRewindFlow({',
+    "kind: 'checkpoint'",
+    'beforeRestore: async () => {',
+    'const st = await prepareConversation();',
+    // r216:锚点由 trimAnchorForCheckpoint(entry) 给(新条目按消息编号,见 check-r216-rollback-anchor)
     "await runHistoryOpSettled(sessionId, 'trim', trimParams);",
-    'const filesOk = await restoreFiles();',
     '} finally {',
   ].map((s) => CP.indexOf(s));
   assert.ok(seq.every((i, k) => i > 0 && (k === 0 || i > seq[k - 1])), `顺序 ${seq.join(' / ')}`);
-  assert.ok(CP.includes("+ (runningPidHere() ? '\\n· 当前回合还在进行，确认后会先停止它' : '')"), '回合在跑时确认框多一行');
+  assert.ok(CP.includes('running: () => !!runningPidHere(),'), '回合在跑时确认框多一行(公共流程按 running 产出)');
+  assert.ok(!CP.includes('restoreFiles') && !CP.includes('/api/checkpoints'), 'r228:不再调影子快照的还原');
   assert.match(CP, /const runningPidHere = \(\) => \(paneStillOn\(rbKey\) \? \(activeProcRef\.current \|\| backgroundPidRef\.current\) : null\);/, '取法同回退的 startPid');
   assert.ok(!/runHistoryOp\(sessionId, 'trim'/.test(A), '时间线裁剪不许再走不重试的单次调用');
-  const guard = CP.slice(CP.indexOf('if (rollbackBusyFor(rollbackBusyRef.current, rbKey)) {'), CP.indexOf('const rbBusy = { key: rbKey };'));
-  assert.ok(guard.includes('setProviderSwitchNotice({ text: ROLLBACK_BUSY_NOTICE, ownerKey: rbKey });') && guard.includes('return false;'));
+  // r228 T8:互斥在 prepareConversation 里,被拦下时返回 'busy'(流程据此中止,文件不动);rbBusy 改为外层 let,这里赋值。
+  const guard = CP.slice(CP.indexOf('if (rollbackBusyFor(rollbackBusyRef.current, rbKey)) {'), CP.indexOf('rbBusy = { key: rbKey };'));
+  assert.ok(guard.includes('setProviderSwitchNotice({ text: ROLLBACK_BUSY_NOTICE, ownerKey: rbKey });') && guard.includes("return 'busy';"));
   assert.ok(!/await|stopTurnForRollback|rollbackBusyRef\.current =/.test(guard), '被拦下的这一次不等待、不停、不碰标记');
   const fin = CP.slice(CP.indexOf('} finally {'));
   assert.ok(fin.includes('setProviderSwitchNotice((cur) => (cur?.text === ROLLBACK_STOPPING_NOTICE && cur.ownerKey === rbKey ? null : cur));'), '撤本会话名下的「正在停止」');

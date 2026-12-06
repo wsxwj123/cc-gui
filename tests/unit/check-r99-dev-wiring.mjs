@@ -211,9 +211,10 @@ for (const [tok, want] of COUNTS) {
 // 以后再加弹窗会红,是设计意图——请复核该弹窗确有必要后同步本数字。
 // r217:68 → 73(restoreCheckpoint 预览 → 停回合 → 提交 → 还原文件,明细见 check-r99-content-risk 同名锁的注释)。
 // r228:73 → 72(删大目录询问 -1;回退菜单的文件还原改走命令行自己的备份,旧弹窗 -3、新弹窗 +3,明细见 check-r99-content-risk)。
-t('4.3 confirmDialog 72(新增弹窗须复核并同步此数)', () => {
+// r228 T8:72 → 71(检查点下拉去掉新快照与两种删除 -3;回到检查点改走公共文件还原流程,旧 9 处、新 11 处,明细见 check-r99-content-risk)。
+t('4.3 confirmDialog 71(新增弹窗须复核并同步此数)', () => {
   const n = A.split('confirmDialog').length - 1;
-  assert.equal(n, 72, `实际 ${n}`);
+  assert.equal(n, 71, `实际 ${n}`);
 });
 // 注:INTERFACE §4.2 写「window.confirm 0 次」,但改前基线就有 1 次(2973 行的注释
 // "不用 window.confirm")。这里锁「调用点 0 次 + 注释仍在」,口径比字面锁更准。

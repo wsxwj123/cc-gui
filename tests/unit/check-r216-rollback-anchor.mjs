@@ -7,7 +7,7 @@
 //     · 在途气泡在停回合之前撤回交付,裁剪一结束就 settle(成功含「本来就不在」),finally 兜底 settle(false);
 //     · 「本来就不在」按普通成功处理,不另加提示。
 //   C 源码守卫(restoreCheckpoint,桌面与手机两个入口共用):锚点用 trimAnchorForCheckpoint;新条目先撤回、裁剪后 settle、finally 兜底;
-//     按编号裁剪成功后去掉对应本地气泡及其后的本地内容(旁问保留)并清暂存;三种结果弹窗文字;失败接原因句。
+//     按编号裁剪成功后去掉对应本地气泡及其后的本地内容(旁问保留)并清暂存;结果弹窗文字(r228 起不带快照编号,见 C 段注释);失败接原因句。
 //   T 时序:用真实的交付登记模拟「发送停在门前 / 快照比回退慢」两种情形,裁剪成功不发、失败照发、抛错兜底照发。
 // 跑法:node tests/unit/check-r216-rollback-anchor.mjs
 import assert from 'node:assert/strict';
@@ -85,35 +85,43 @@ ok(!names.has('checkpointResolveParams') && !A.includes('checkpointResolveParams
 }
 
 // ── C restoreCheckpoint ───────────────────────────────────────────────────────────
+// r228 T8:回到检查点改走公共文件还原流程(接口 3.1.2–3.1.4,先文件后对话),下面的锚点随之同步(逐条原因):
+//   · 锚点只认消息编号(条目都来自接口 3.2.2、都带 messageUuid):trimAnchor = trimAnchorForCheckpoint(entry);没有编号或缺工作区标识
+//     直接提示失败,不再有「先停回合、只还原文件、不裁剪」的旧条目分支(原 if (!trimParams) 随之删除);
+//   · 撤回交付、seenUuids / withdrawUuids、trimParams 都在 prepareConversation 里(确认之后)算,cpTarget 不再带 trimByUuid 条件;
+//   · 文件在提交之前由公共流程还原,提交之后不再还原文件:原「成功后还原文件,再去掉本地气泡」改为「提交失败先返回,成功后去掉本地气泡」;
+//   · 结果弹窗不再带快照编号(接口 3.1.4):失败 = CHECKPOINT_PREVIEW_FAILED 接原因句(定位不到编号、预览失败、文件没动时提交失败三处),
+//     文件已还原而提交失败 = fileRestoredConversationFailedText;成功 = CHECKPOINT_RESTORED_PREFIX 接文件结果句。「本来就不在」不再单列
+//     一句(接口只给一句成功句;本来就不在时「会话已回退到这条消息之前」同样成立),trimAbsent 随之删除;
+//   · 留存副本按条目的 ts(毫秒;取不到为 null → cutTsOf 给 NaN → 整表删)清理。
 {
   const CP_AT = A.indexOf('const restoreCheckpoint = useCallback');
   const CP = A.slice(CP_AT, A.indexOf('// r211:手机抽屉里的时间线', CP_AT));
   ok(CP.length > 1000, '取到 restoreCheckpoint');
-  ok(CP.includes('const cpSeenUuids = cpTarget ? seenUuidsFrom(cpTarget, chatMessagesRef.current, getLocalMessages(), liveSteerItemsRef.current) : null;') &&CP.includes('const cpTarget = trimByUuid && paneStillOn(rbKey) ? { messageUuid: trimAnchor.uuid } : null;'), 'r217:seenUuids 从条目对应的消息起算,旧条目不给');
+  ok(CP.includes('const cpSeenUuids = cpTarget ? seenUuidsFrom(cpTarget, chatMessagesRef.current, getLocalMessages(), liveSteerItemsRef.current) : null;') && CP.includes('const cpTarget = paneStillOn(rbKey) ? { messageUuid } : null;'), 'r217:seenUuids 从条目对应的消息起算');
   const at = (s, from = 0) => CP.indexOf(s, from);
-  ok(CP.includes("const trimAnchor = typeof entry === 'string' ? null : trimAnchorForCheckpoint(entry);") && CP.includes('const trimByUuid = !!trimAnchor?.uuid;'), '锚点由 trimAnchorForCheckpoint 给');
+  ok(CP.includes('const trimAnchor = trimAnchorForCheckpoint(entry);') && CP.includes('const trimByUuid = !!trimAnchor?.uuid;'), '锚点由 trimAnchorForCheckpoint 给');
   ok(!code(CP).includes('fromTimestamp'), '时间锚点只在 trimAnchorForCheckpoint 里(旧条目)');
-  const WD = 'const deliveryWithdrawal = trimByUuid ? withdrawDelivery(trimAnchor.uuid) : null;';
-  ok(at(WD) > at('rollbackBusyRef.current = rbBusy;') && at(WD) < at('if (paneStillOn(rbKey)) await stopTurnForRollback('), '新条目在挂标记之后、停回合之前撤回');
-  ok(CP.includes('const trimParams = projectHash && trimAnchor ? { projectHash, ...trimAnchor, ...(cpSeenUuids ? { seenUuids: cpSeenUuids } : {}) } : null;') && at("await runHistoryOpSettled(sessionId, 'trim', trimParams);") > at('if (!trimParams) {'), '有锚点才回退(预览、带重试提交)');
-  ok(CP.includes('trimAbsent = tr.ok && tr.data?.report?.absent === true;'), '认出「本来就不在」');
-  ok(CP.includes('if (tr.ok) dropRetainedSince(sessionId, cutTsOf(new Date(ts).getTime()));'), '留存副本照旧按 entry.ts 清理');
+  ok(at('if (!projectHash || !trimByUuid) {') > 0 && at('if (!projectHash || !trimByUuid) {') < at('const fr = await runFileRewindFlow({'), '没有消息编号或工作区标识:不发任何请求,直接提示');
+  const WD = 'deliveryWithdrawal = withdrawDelivery(messageUuid);';
+  ok(at(WD) > at('rollbackBusyRef.current = rbBusy;') && at(WD) < at('if (paneStillOn(rbKey)) await stopTurnForRollback('), '在挂标记之后、停回合之前撤回');
+  ok(CP.includes('trimParams = { projectHash, ...trimAnchor, ...(cpSeenUuids ? { seenUuids: cpSeenUuids } : {}) };') && at("await runHistoryOpSettled(sessionId, 'trim', trimParams);") > at('trimParams = { projectHash'), '预览与带重试提交用同一份参数');
+  ok(CP.includes('if (tr.ok) dropRetainedSince(sessionId, cutTsOf(ts));'), '留存副本按条目的 ts 清理');
   const iSettle = at('deliveryWithdrawal?.settle(trimOk);');
-  ok(iSettle > at("await runHistoryOpSettled(sessionId, 'trim'") && iSettle < at('if (!trimOk) {', iSettle + 1) && iSettle < at('const filesOk = await restoreFiles();'), '提交结束后、弹窗与还原文件之前 settle');
+  ok(iSettle > at("await runHistoryOpSettled(sessionId, 'trim'") && iSettle < at('if (!trimOk) {', iSettle + 1), '提交结束后、弹窗之前 settle');
   const fin = CP.slice(CP.lastIndexOf('} finally {'));
   ok(fin.includes('deliveryWithdrawal?.settle(false);') && fin.includes('if (rollbackBusyRef.current === rbBusy) rollbackBusyRef.current = null;'), 'finally 兜底 settle(false)');
-  // 去掉本地气泡(只按编号裁剪成功时)
-  const rm = CP.slice(at('      if (trimByUuid) {'), at('const s = getLocalSession();'));
-  ok(rm.length > 0 && rm.includes('dropUserStash(rbKey);'), '按编号裁剪成功 → 清该会话键的暂存气泡');
-  ok(rm.includes('prev.findIndex((m) => m.messageUuid === trimAnchor.uuid)') && rm.includes("prev.filter((m, i) => i < at || m.type === 'btw')") && rm.includes('at === -1 ? prev'),
+  // 去掉本地气泡(按编号裁剪成功之后)
+  const rm = CP.slice(at('      dropUserStash(rbKey);'), at('const s = getLocalSession();'));
+  ok(rm.length > 0, '按编号裁剪成功 → 清该会话键的暂存气泡');
+  ok(rm.includes('prev.findIndex((m) => m.messageUuid === messageUuid)') && rm.includes("prev.filter((m, i) => i < at || m.type === 'btw')") && rm.includes('at === -1 ? prev'),
     '只按 messageUuid 相等定位;它及之后的本地内容去掉、旁问保留;没有相等的不动');
-  ok(at('      if (trimByUuid) {') > at('const filesOk = await restoreFiles();') && at('const filesOk = await restoreFiles();') > at('if (!trimOk) {', iSettle + 1), '提交失败先返回;成功后还原文件,再去掉本地气泡');
-  // 三种结果弹窗(接口 3.6.5 逐字)
-  // r217(接口 3.2):三种结果弹窗 —— 失败(预览或提交)接原因句、文件与对话都不动;本来就不在;其余成功。
-  const dlg = CP.slice(at('confirmDialog(trimAbsent'), at('return true;', at('confirmDialog(trimAbsent')));
-  eq(CP.split('confirmDialog(`没有回到 checkpoint ${sha.slice(0, 7)}：会话回退没有完成，文件与对话都保持原样。${trimFailureReason(').length - 1, 2, '失败:预览与提交两处,接原因句');
-  ok(dlg.includes('? `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原；会话记录里没有这条消息，记录保持原样`'), '本来就不在');
-  ok(dlg.includes(': `已回到 checkpoint ${sha.slice(0, 7)}：文件已还原，会话已裁剪到该时刻`'), '其余成功(不变)');
+  ok(at('      dropUserStash(rbKey);') > at('if (!trimOk) {', iSettle + 1), '提交失败先返回;成功后去掉本地气泡');
+  // 结果弹窗(接口 3.1.4,不再带快照编号)
+  eq(CP.split('${CHECKPOINT_PREVIEW_FAILED}${trimFailureReason(').length - 1, 3, '失败:定位不到编号、预览失败、文件没动时提交失败三处,接原因句');
+  ok(CP.includes('? fileRestoredConversationFailedText(trimFailureCause(trimFailure))'), '文件已还原而对话提交失败');
+  ok(CP.includes('confirmDialog(CHECKPOINT_RESTORED_PREFIX + fr.fileNote);'), '成功句接文件结果句');
+  ok(!CP.includes('sha.slice('), '不再带快照编号');
   ok(CP.includes('} catch { if (!trimOk && !trimFailure) trimFailure = { thrown: true }; }'), '请求抛错 → 原因写「请求没有发出去」');
   eq(trimFailureReason({ thrown: true }), '原因：请求没有发出去。', '请求没发出去的原因句');
   eq(trimFailureReason(null), '原因：请求没有发出去。', '没有发裁剪请求(没有锚点)时同上');
@@ -191,8 +199,9 @@ ok(!names.has('checkpointResolveParams') && !A.includes('checkpointResolveParams
   ok(RB2.includes("tr = await runHistoryOpSettled(sel.sessionId, 'trim', body);\n        if (!tr.ok) { trimFailed = true; trimFailure = tr; }"), '回退菜单:提交失败记下结果');
   ok(RB2.includes(": ['会话记录裁剪失败，会话记录没有改动，原定的重发没有发出。', trimFailureReason(trimFailure), where, rbFileNote].filter(Boolean).join('') });"), '回退菜单:黄字前缀 + 原因句');
   ok(RB2.includes("trimOk: !trimFailed, trimReason: trimFailed ? trimFailureReason(trimFailure) : '', wiped: wipedAway });"), '回退菜单:切走时原因留给本会话');
-  // 回到检查点:提交失败 → 「没有回到 checkpoint」+ 原因句
-  ok(A.includes("if (!tr.ok) trimFailure = tr;") && A.includes('confirmDialog(`没有回到 checkpoint ${sha.slice(0, 7)}：会话回退没有完成，文件与对话都保持原样。${trimFailureReason(trimFailure)}`);'), '回到检查点:提交失败的弹窗带原因句');
+  // 回到检查点:提交失败 → 「没有回到检查点…」+ 原因句(r228 T8:不再带快照编号,前缀改为 CHECKPOINT_PREVIEW_FAILED;文件已还原时
+  // 改说「文件已还原，但对话没有回退：<原因>」,两句都带原因)
+  ok(A.includes("if (!tr.ok) trimFailure = tr;") && A.includes(': `${CHECKPOINT_PREVIEW_FAILED}${trimFailureReason(trimFailure)}`);') && A.includes('? fileRestoredConversationFailedText(trimFailureCause(trimFailure))'), '回到检查点:提交失败的弹窗带原因句');
   // 报错下方的按钮(内容审核回退走 handleRetryTool):提交失败 → 「回退失败：」+ 服务端原因
   ok(A.includes("if (!tr.ok) throw new Error(tr.error || tr.status);") && A.includes("confirmDialog(opts.contentRisk ? '回退失败：' + err.message : '工具局部重做失败：' + err.message);"), '报错下方按钮:提交失败弹窗带原因');
 }
