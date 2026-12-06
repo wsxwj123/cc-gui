@@ -1,5 +1,6 @@
 // r216:消息编号(messageUuid)的共用件 —— 格式、错误文案、交给命令行的用户消息对象、撤回登记。
-// 发送(routes/chat.js)、裁剪(routes/session-history.js)、检查点(routes/checkpoints.js)三处共用,正则与文案只此一份。
+// 发送(routes/chat.js)、对话回退与按分支读取(utils/session-branch.js、services/session-reader.js 等)、文件还原
+// (routes/file-rewind.js 等)共用,正则与文案只此一份。
 // 放在 utils 而不放进某个路由:session-history.js 已导入 chat.js,撤回登记若放进其中之一会形成循环导入。
 
 // 页面为每次带气泡的发送新生成的编号:小写第 4 版 UUID。命令行(2.1.331)把它原样写成这条消息提问行的 uuid。
@@ -10,8 +11,6 @@ export const REF_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 export const MESSAGE_UUID_FORMAT_ERROR = 'messageUuid 必须是小写的第 4 版标准 UUID';
 export const PREV_PROMPT_UUID_FORMAT_ERROR = 'prevPromptUuid 必须是 1 到 128 位字母、数字、_ 或 -';
 export const PREV_PROMPT_UUID_WITH_TIMESTAMP_ERROR = 'prevPromptUuid 只能与 uuid 一起给';
-export const PREV_PROMPT_UUID_WITHOUT_MESSAGE_ERROR = 'prevPromptUuid 只能与 messageUuid 一起给';
-export const RESOLVE_UUID_FORMAT_ERROR = 'uuid 必须是 1 到 128 位字母、数字、_ 或 -';
 export const ANCHOR_AMBIGUOUS_CODE = 'SESSION_ANCHOR_AMBIGUOUS';
 export const ANCHOR_AMBIGUOUS_ERROR = '会话里有多条记录用了这个编号,为免截错没有裁剪';
 export const MESSAGE_WITHDRAWN_CODE = 'CHAT_MESSAGE_WITHDRAWN';

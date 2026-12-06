@@ -248,25 +248,11 @@ import { listboxKeyAction, listboxOpenIndex } from './utils/listboxKeyboard.js';
 import { createStreamCommit } from './utils/streamCommit.js';
 import { subscribeAgentsActive, fetchAgentsActiveFresh } from './utils/agentsActivePoller.js';
 import { startBackgroundDrainer, registerPaneDrain, beginFinalizing, setRollbackBusy, clearRollbackBusy, isRollbackBusy, bgAcceptedPids } from './utils/backgroundDrain.js';
-import { askSaveLargeSnapshot, bgPreflightLargeSnapshot, oversizeAllowedFor, preflightLargeSnapshot, willAskLargeSnapshot } from './utils/largeSnapshot.js';
 import { createLatestGate } from './utils/latestRequest.js';
 
 // r146b/r146c:没有任何窗格承载、也回不去的内容,按"它转成的 draft 身份"记成孤儿 draft 排队消息
 // (首页「未发出的消息」按项目过滤展示)。回退裁空会话、会话失效两处共用这一个键形。
 const orphanKeyFor = (projectHash) => queueKeyFor({ projectHash, draftId: newDraftId() });
-
-// ── Per-session shadow-git checkpoints ──────────────────────────
-// R7 询问编排的纯逻辑 + 弹窗文案在 utils/largeSnapshot.js(白盒单测直接 import 断言
-// 顺序:未回答不发消息 / 保存先于消息);这里只注入真实的网络与弹窗。
-const snapshotDeps = {
-  request: async (url, body) => {
-    const r = await fetch(url, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    });
-    return { ok: r.ok, data: await r.json().catch(() => ({})) };
-  },
-  confirm: confirmDialog,
-};
 
 // Session title with inline rename (click pencil → edit → Enter/blur saves,
 // Esc cancels). Empty value reverts to the auto firstPrompt. Drafts (no stable
@@ -368,15 +354,14 @@ function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal =
     try {
       const payload = {
         sessionId, cwd, label: `checkpoint ${new Date().toLocaleTimeString()}`,
-        allowOversize: oversizeAllowedFor(sessionId) || undefined,   // 本会话已确认过"照存大目录"
       };
       const r = await fetch('/api/checkpoints', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       const d = await r.json().catch(() => ({}));
-      // R7:手动拍被安全阀挡住时也一样给一次询问(本会话问过就不再问,只留下面的原因提示)
-      const sha = d?.sha || (await askSaveLargeSnapshot(payload, d, snapshotDeps));
+      // r228:大目录询问(largeSnapshot.js)已删;这个按钮与整个下拉由下一批改接原生备份的检查点列表。
+      const sha = d?.sha;
       if (!sha && d?.skipped) setSkipReason(d.reason || '工作目录过大,本次未创建回滚点');
       await load();
     } catch (err) { confirmDialog('快照失败：' + err.message); }
@@ -5606,13 +5591,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // rejects them ("isn't available in this environment"). Instead we launch
     // `claude --remote-control --resume <id>` in a real terminal (TTY required)
     // so the Claude mobile app can take over; the GUI keeps syncing via jsonl.
-    let checkpointPromise = Promise.resolve(null);
-    // 提升到 handleSend 顶层:init 事件里的"首条消息补拍 checkpoint"(流式循环内、
-    // 本 if 块外)要引用它们,声明在块内会 ReferenceError 炸掉整轮流式(v0.2.175 回归)。
+    // 提升到 handleSend 顶层:流式循环内(本 if 块外)的留存副本、撤掉本地气泡等处要引用它们,
+    // 声明在块内会 ReferenceError 炸掉整轮流式(v0.2.175 回归)。
     let userMsgUuid = null;
     let userMsgTimestamp = null;
-    // r216:本条消息的编号(交给命令行写成提问行的 uuid)与发送前最近一条用户消息的记录编号(回滚时证明「本来就不在」)。
-    // 同上提升到顶层:草稿首发补拍快照(流式循环内)与收尾注销交付(finally)都要用。只有带气泡的发送才有,隐藏发送与重接为 null。
+    // r216:本条消息的编号(交给命令行写成提问行的 uuid)。
+    // 同上提升到顶层:交付门与收尾注销交付(finally)都要用。只有带气泡的发送才有,隐藏发送与重接为 null。
     let userMessageUuid = null;
     // r223(接口 3.9.1):这次发送被服务端回 409 queued-turn-running 退回队列(命令行正在处理排队的消息)—— 收尾时不算这一轮结束。
     let queuedTurnBounced = false;
@@ -5857,34 +5841,25 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
     if (!reattachPid && !hiddenUserMessage) {
     // Push the user bubble IMMEDIATELY so multi-turn sends don't appear to
-    // "swallow" the user's message while waiting on git checkpoint I/O. The
-    // checkpoint runs in parallel and back-fills `checkpointSha` on the same
-    // chatMessages entry when ready (rollback menu reads it from there).
-    // R7(D 修订:阻塞式)的**唯一例外**:本会话下次被体积安全阀挡住时还会弹窗等用户
-    // 回答 —— 那种情况下这条消息在回答之前【一个字都不许进正文】(BRIEF R7-6 改写 /
-    // INTERFACE §D5 改写),气泡推迟到回答之后(见下面 checkpointPromise 的 pushBubble)。
-    // 判据是纯查询(willAskLargeSnapshot,不认领):小目录/已问过的会话/无 sessionId 的
-    // draft 一律 false —— 那条路径逐字不变,仍立即画。
-    const deferBubbleForAsk = willAskLargeSnapshot(selectedSession?.sessionId);
+    // "swallow" the user's message. r228:发送前不再拍文件快照(文件还原改用命令行自己的备份),
+    // 气泡也不再为拍快照或大目录询问推迟。
     userMsgUuid = 'chat-user-' + Date.now();
     userMsgTimestamp = new Date().toISOString();
     // r216:每次调用新生成一个编号(自动重试、忙碌退回重排后再发都是新的调用 = 新编号;不从排队条目或 opts 继承:
-    // 命令行对出现过的编号整条忽略)。气泡、发送前快照、草稿补拍快照、请求体都用这一个。登记交付:POST 之前过交付门,
+    // 命令行对出现过的编号整条忽略)。气泡与请求体都用这一个。登记交付:POST 之前过交付门,
     // 回退能拦下还没发出的这次。r217:不再取前一条的编号(prevPromptUuid;「本来就不在」改由服务端的交付账本判定)。
     userMessageUuid = newMessageUuid();
     trackDelivery(userMessageUuid);
     // r146 R1:用户气泡一律带 ownerKey(发起时的会话键)。原来不带,可见性就退化成"本窗格当前
-    // 消费的流是谁"(localEntryVisible 无 ownerKey 分支)—— 而气泡在多数会话里是推迟画的(下面
-    // deferBubbleForAsk:要等发送前拍快照那一次往返回来),这段时间里切到一个有回合在跑的会话,
-    // 推迟的气泡就落进了那个会话的窗格、并且显示出来(用户实报:别的会话的消息出现在当前会话底部)。
-    // 落地前再复查一次:窗格已经不是发起会话 → 不写进窗格,改存进 r118 的按会话暂存,切回原会话时
+    // 消费的流是谁"(localEntryVisible 无 ownerKey 分支)—— 当时气泡多半要等发送前拍快照那一次往返才画,
+    // 这段时间里切到一个有回合在跑的会话,推迟的气泡就落进了那个会话的窗格(用户实报:别的会话的消息出现在当前会话底部)。
+    // 落地前仍复查一次:窗格已经不是发起会话 → 不写进窗格,改存进 r118 的按会话暂存,切回原会话时
     // 由既有对账补回 / 撤除(与切走时暂存在途气泡同一条路)。
     const bubbleOwnerKey = sessionQueueKey;
     const pushBubble = () => {
       const bubble = {
         uuid: userMsgUuid, type: 'user', ownerKey: bubbleOwnerKey,
         timestamp: userMsgTimestamp, text: prompt,
-        checkpointSha: null,
         // r216:回滚按它定位(uuid 仍是 chat-user-…:多处代码靠这个前缀判断「还没写进记录」)
         messageUuid: userMessageUuid,
         // L3: 附件卡片渲染数据。displayText 是去附件标签后的纯文本(气泡显示用),
@@ -5897,7 +5872,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 否则新回合存盘后旧提示排到新回合后面,连续报错时两块叠在一起。
       setChatMessages((prev) => [...dropLocalNoticesOf(prev, noticeOwnerKeys), bubble]);
     };
-    if (!deferBubbleForAsk) pushBubble();
+    pushBubble();
     // L4:所有附件 sidecar 先进入持久 outbox，再尝试 POST。draft 先以会话 ownerKey
     // 记账，init 拿到真实 sid 后统一绑定；真实 session 发送也走同一条可靠链。
     if (meta?.attachments?.length > 0) {
@@ -5911,49 +5886,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         payload,
       }).then(reportAttachmentSidecarResult);
     }
-
-    // Git checkpoint. Failures (not a git repo etc.) are silent — no
-    // checkpointSha just means the rollback menu's "files only" option will be
-    // disabled for this message. 本回合正文已上屏后才 await(下面 `await
-    // checkpointPromise`),所以拍快照这段 I/O 不会让用户的消息晚出现。
-    checkpointPromise = (async () => {
-      // 气泡推迟了的会话,本函数就是那条消息的"放行开关":正常一律从下面的 finally 放行,
-      // 只有"真弹了窗、用户还没回答就被打断"(异常/卸载)不回滚——那种情况宁可留着
-      // "没有气泡但有请求在飞"的旧语义,也不能把已经放出去的消息画两遍。
-      let pushBubbleIfDeferred = deferBubbleForAsk;
-      try {
-        const sel = selectedSession;
-        // 无 sessionId 的 draft 真去拍也拍不成(服务端 assertSession 会 400),此处与
-        // 原代码同样早退 —— 但要先把推迟的气泡放行,不能让 draft 首发的消息消失
-        // (draft 永不弹窗,defer 在这里恒为 false;这条是防误伤的兜底)。
-        if (!sel?.sessionId || !cwd) { pushBubbleIfDeferred = false; return; }
-        // R7(D 修订:阻塞式):大目录首次询问必须先于 POST /api/chat 问掉,否则拍到的
-        // 快照是 AI 已经动手改过文件之后的。等待只发生在"超阈值的首次"那一条分支里
-        // (见 preflightLargeSnapshot)—— 小目录、已问过的会话直接返回,不多等一毫秒。
-        const sha = await preflightLargeSnapshot({
-          sessionId: sel.sessionId,
-          cwd,
-          label: `before: ${prompt.slice(0, 60)}`,
-          clientMessageId: userMsgUuid,
-          messageTimestamp: userMsgTimestamp,
-          promptPreview: prompt,
-          // r216:新条目记下消息编号(回到检查点按它裁剪、挑快照按它精确命中)
-          messageUuid: userMessageUuid,
-          allowOversize: oversizeAllowedFor(sel.sessionId) || undefined,   // 本会话已确认过"照存大目录"
-        }, snapshotDeps);
-        // 用户答完了(或压根没被问):这条消息现在才可以进正文。没推迟过的会话气泡
-        // 早在上面就画过了,这里不许再画一遍(重复气泡)。
-        if (pushBubbleIfDeferred) { pushBubbleIfDeferred = false; pushBubble(); }
-        if (!sha) return;
-        setChatMessages((prev) =>
-          prev.map((m) => (m.uuid === userMsgUuid ? { ...m, checkpointSha: sha } : m))
-        );
-        return sha;
-      } catch {
-      } finally {
-        if (pushBubbleIfDeferred) pushBubble();
-      }
-    })();
 
     // Provider-switch guard: when cc switch routes the backend to a different
     // provider than what generated the last assistant turn's thinking block,
@@ -6172,9 +6104,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setLiveChatPid(String(pid)); // ⚡ 可用性:reattach 上的是既有活进程,可注入
 
       } else {
-      if (!reattachPid) {
-        try { await checkpointPromise; } catch {}
-      }
       const { addDirs, globalRead } = useStore.getState();
       // Permission mode / model / effort are all per-session: read THIS
       // session's stored value (keyed by sessionQueueKey) so each pane/session
@@ -6858,37 +6787,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                     useStore.getState().fetchSessions(hash, { silent: true });
                   }, ms)
                 );
-              }
-              // 首条消息补拍 checkpoint:handleSend 的 checkpointPromise 在 draft 态
-              // (无 sessionId)直接 return → 首轮 AI 改动无回滚锚点(resolve 还可能
-              // 错选之后的快照)。此处 sid 刚诞生,数据全取发起时闭包(cwd/prompt/
-              // userMsgUuid),归属安全。快照内容=AI 动手前的工作区(AI 还没开始改)。
-              if (cwd && userMsgUuid) {
-                const payload = {
-                  sessionId: event.session_id,
-                  cwd,
-                  label: `before: ${prompt.slice(0, 60)}`,
-                  clientMessageId: userMsgUuid,
-                  messageTimestamp: userMsgTimestamp,
-                  promptPreview: prompt,
-                  // r216:与气泡同一个编号
-                  messageUuid: userMessageUuid || undefined,
-                  allowOversize: oversizeAllowedFor(event.session_id) || undefined,  // 本会话已确认过"照存大目录"
-                };
-                const lateSha = (sha) => {
-                  if (!sha) return;
-                  setChatMessages((prev) =>
-                    prev.map((m) => (m.uuid === userMsgUuid ? { ...m, checkpointSha: sha } : m)));
-                };
-                fetch('/api/checkpoints', {
-                  method: 'POST', headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(payload),
-                }).then((r) => (r.ok ? r.json() : null)).then(async (d) => {
-                  // R7:大目录被安全阀挡住 → 问一次。这条只在【draft 首发】走到 —— 发送
-                  // 时还没有 sessionId,发之前无从探测(D 修订的阻塞式走 preflightLargeSnapshot)。
-                  if (d?.sha) lateSha(d.sha);
-                  else lateSha(await askSaveLargeSnapshot(payload, d, snapshotDeps));
-                }).catch(() => {});
               }
             }
           }
@@ -9389,7 +9287,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       idxInChat = chatMessages.findIndex((m) => m.messageUuid === msg.messageUuid);
     }
     const resolveCheckpointSha = async () => {
-      if (msg.checkpointSha) return msg.checkpointSha;
       if (!sel?.sessionId) return null;
       // r216:按记录编号精确挑这条消息自己的快照;在途气泡不带发送设备的时间(见 checkpointResolveParams)。
       // before=true 仍在:回滚语义是"回到这条消息之前",不能选到之后的快照。
@@ -13798,8 +13695,6 @@ export default function App() {
       },
       getServerEpoch: () => serverEpochCache || fetchServerEpoch(),
       clearServerEpoch: () => { serverEpochCache = null; },
-      // 文件快照:与窗格同一个模块、同一个请求函数,走不弹窗的分支(目录太大且这个会话没做过选择 → 先不在后台发)。
-      preflightSnapshot: (payload) => bgPreflightLargeSnapshot(payload, snapshotDeps),
       persistAttachmentSidecar,
       leaveNotice: leaveSessionNotice,
       onTurnStarted: bgTurnStarted,

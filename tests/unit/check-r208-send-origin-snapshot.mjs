@@ -46,9 +46,10 @@ ok(assignLines.every((l) => !l.includes('getLocalMessages(')), 'S2:三个名字�
 
 // S3
 const stripAwaitAt = code.indexOf("await runHistoryOp(sid0, 'strip-thinking'");
-const checkpointAwaitAt = code.indexOf('try { await checkpointPromise; } catch {}');
 ok(stripAwaitAt > snapAt && stripAwaitAt < turnsAt, 'S3:turnsBefore 在剥思考块的等待之后(所以要用开头的快照)');
-ok(checkpointAwaitAt > snapAt && checkpointAwaitAt < histAt, 'S3:_hist / _queueOwner 在拍文件快照的等待之后(所以要用开头的快照)');
+// r228:发送前不再拍文件快照(原来 _hist / _queueOwner 之前那段「等发送前快照」的等待已删);剥思考块的等待仍在它们之前。
+ok(!code.includes('await checkpointPromise'), 'S3:r228 起没有等发送前快照的那段等待');
+ok(stripAwaitAt > snapAt && stripAwaitAt < histAt, 'S3:_hist / _queueOwner 在剥思考块的等待之后(所以要用开头的快照)');
 const requeueAt = code.indexOf('useStore.getState().requeueMessageFront(sessionQueueKey, {');
 const requeueEnd = code.indexOf('}, { afterBusy: !opts.busyRequeued });', requeueAt);
 ok(requeueAt > ownerAt && requeueEnd > requeueAt && /\bowner: _queueOwner,/.test(code.slice(requeueAt, requeueEnd)), 'S3:409 退回排队放回的是 _queueOwner');

@@ -157,7 +157,6 @@ function RollbackMenu({ message, onAction }) {
   const [coords, setCoords] = useState(null); // {top,right} viewport coords
   const wrapRef = useRef(null);
   const menuRef = useRef(null);
-  const hasSha = !!message.checkpointSha;
 
   // Outside-click closes — but only if click hits OUTSIDE both the trigger
   // and the portal'd menu (menu is no longer a descendant of wrapRef).
@@ -247,7 +246,7 @@ function RollbackMenu({ message, onAction }) {
       className="max-w-[calc(var(--app-w,100vw)-16px)] max-h-[min(80vh,calc(var(--app-h,100dvh)-2rem))] overflow-y-auto py-1 rounded-lg shadow-popover bg-canvas border border-canvas-deep animate-glass-rise"
     >
       <div className="px-3 py-2 text-[10px] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep">
-        回滚此消息{hasSha ? '' : ' · 自动查找快照'}
+        回滚此消息
       </div>
       <button
         onClick={() => { onAction({ mode: 'message' }); setOpen(false); }}
@@ -262,7 +261,6 @@ function RollbackMenu({ message, onAction }) {
       <button
         onClick={() => { onAction({ mode: 'both' }); setOpen(false); }}
         className="w-full text-left px-3 py-2.5 hover:bg-canvas-warm flex items-start gap-2"
-        title={hasSha ? '' : '点击后会按消息时间和文本查找对应快照'}
       >
         <RotateCcw size={13} className="text-amber-600 mt-0.5 shrink-0" />
         <div>
@@ -273,7 +271,6 @@ function RollbackMenu({ message, onAction }) {
       <button
         onClick={() => { onAction({ mode: 'edit' }); setOpen(false); }}
         className="w-full text-left px-3 py-2.5 hover:bg-canvas-warm flex items-start gap-2"
-        title={hasSha ? '' : '点击后会按消息时间和文本查找对应快照'}
       >
         <Pencil size={13} className="text-accent mt-0.5 shrink-0" />
         <div>

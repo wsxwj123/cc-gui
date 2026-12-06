@@ -100,7 +100,7 @@ export function bgSessionBlockReason(key, input = {}) {
 /**
  * 会话 key 此刻能不能由 BD 发出队首;能 → null,不能 → 原因码。input:
  * { queues, items, runId, now, inFlight(Map), nextTryAt(Map key→{at,epoch}), pendingDelete(Set), remoteControlled,
- *   lastProviderBySession, currentProviderHint, largeAsk(Map key→{epoch}:拍快照时目录太大、要先问用户的会话) }
+ *   lastProviderBySession, currentProviderHint }
  */
 export function bgDrainBlockReason(key, input = {}) {
   if (isDraftQueueKey(key)) return 'draft';
@@ -119,8 +119,6 @@ export function bgDrainBlockReason(key, input = {}) {
   if (isRollbackBusy(key, input.now)) return 'rollback';
   const sessionBlock = bgSessionBlockReason(key, input);
   if (sessionBlock) return sessionBlock;
-  const la = input.largeAsk?.get?.(key);
-  if (la && la.epoch === paneEpochOf(key)) return 'large-snapshot'; // 目录太大、要先问用户:交给窗格(窗格接管时作废)
   if (input.inFlight?.has?.(key)) return 'in-flight';
   const nt = input.nextTryAt?.get?.(key);
   if (nt && nt.epoch === paneEpochOf(key) && nt.at > input.now) return 'backoff';
@@ -242,7 +240,7 @@ const DRAFT_ID_RE = /-(d\d+-\d+)$/;
  * deps:subscribe(cb)→退订函数(共用轮询)、fetchFresh()→Promise<data>、store(getState)、runId、
  * postChat(body, {signal})→Promise<{status, body}>(网络错误时 reject;body 不是 JSON 给 null)、
  * getServerEpoch()、clearServerEpoch()、now、setTimer / clearTimer、newTurnId、
- * preflightSnapshot(payload)→{send, sha}(largeSnapshot.bgPreflightLargeSnapshot)、persistAttachmentSidecar(args)、leaveNotice(key, text)、onTurnStarted(key, info)、
+ * persistAttachmentSidecar(args)、leaveNotice(key, text)、onTurnStarted(key, info)、
  * onTurnAccepted(key, 应答, notify)、promoteDraftArtifacts(草稿键, sid);requestTimeoutMs、fallbackTimeoutMs、queryGapMs。
  */
 export function createBackgroundDrainer(deps = {}) {
@@ -251,7 +249,7 @@ export function createBackgroundDrainer(deps = {}) {
     getServerEpoch = async () => null, clearServerEpoch = () => {},
     now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t),
     newTurnId = () => `bg-${createQueueId('t')}`,
-    preflightSnapshot = null, persistAttachmentSidecar = null,
+    persistAttachmentSidecar = null,
     leaveNotice = () => {}, onTurnStarted = null, onTurnAccepted = null, promoteDraftArtifacts = null, onRewindCleared = null,
     requestTimeoutMs = 45_000, fallbackTimeoutMs = 120_000, queryGapMs = 5_000,
   } = deps;
@@ -261,7 +259,6 @@ export function createBackgroundDrainer(deps = {}) {
   const attempts = new Map();    // `键\0queueId\0类别` → { n, epoch }
   const bodies = new Map();      // queueId → 请求体(同号同体重发、504 后的查询)
   const lastQueryAt = new Map(); // queueId → 上次 504 查询时刻
-  const largeAsk = new Map();    // 会话键 → { epoch }:拍快照时目录太大、这个会话还没就大目录做过选择(等窗格接管后弹窗)
   const timers = new Set();
   const sleepers = new Set();
   const pending = new Set();
@@ -307,7 +304,7 @@ export function createBackgroundDrainer(deps = {}) {
     return {
       queues: s.messageQueue || {}, items, runId, now: t, inFlight, nextTryAt,
       pendingDelete: s.pendingDeleteSessions, remoteControlled: s.remoteControlled,
-      lastProviderBySession: s.lastProviderBySession, currentProviderHint: s.currentProvider?.providerHint, largeAsk,
+      lastProviderBySession: s.lastProviderBySession, currentProviderHint: s.currentProvider?.providerHint,
     };
   };
 
@@ -439,29 +436,11 @@ export function createBackgroundDrainer(deps = {}) {
     const list = st().messageQueue?.[key] || [];
     if (list[firstDrainableIndex(list, t)]?.queueId !== queueId) return;
     const bgTurnId = newTurnId();
-    // r216:这次交付的消息编号:快照条目与请求体同一个(回滚已落盘的这条时按它精确挑中快照)。每次 sendOne 新生成,
-    // 不进队列条目;没有气泡,不带 prevPromptUuid、不登记交付。
+    // r216:这次交付的消息编号(请求体带它,命令行把它写成提问行的 uuid;回退已落盘的这条时按它定位)。每次 sendOne 新生成,
+    // 不进队列条目;没有气泡,不带 prevPromptUuid、不登记交付。r228:后台发出前不再拍文件快照。
     const messageUuid = newMessageUuid();
     const marked = st().markBgSending(key, queueId, { bgTurnId, bgStartedAt: t });
     if (!marked) return; // 写不进 / 已不是可发的队首:这一拍放弃
-    // 文件快照(与窗格同一个 POST /api/checkpoints,不弹窗):目录太大、这个会话还没做过选择 → 先不在后台发,条目退回原位
-    // (不记退避),记下原因;用户回到会话时由窗格按现有流程弹窗。拍到与否都不挡发送(请求失败静默)。
-    if (preflightSnapshot) {
-      let snap = null;
-      try {
-        snap = await preflightSnapshot({
-          sessionId: key, cwd: marked.owner?.cwd, label: `before: ${String(marked.text).slice(0, 60)}`,
-          clientMessageId: bgTurnId, messageTimestamp: new Date(t).toISOString(), promptPreview: marked.text,
-          messageUuid,
-        });
-      } catch { snap = null; }
-      if (!live(g)) return;
-      if (snap && snap.send === false) {
-        st().settleBgSend(key, queueId, { kind: 'release' });
-        largeAsk.set(key, { epoch: paneEpochOf(key) });
-        return;
-      }
-    }
     try { onTurnStarted?.(key, { sessionId: key }); } catch {}
     const meta = marked.opts?.meta;
     // 附件旁注:后台发出的这条没有本地气泡,卡片只能从旁注读回 —— 先写旁注(最多等 5 秒)再发,这条一出现在会话记录里
@@ -480,7 +459,7 @@ export function createBackgroundDrainer(deps = {}) {
     let serverEpoch = null;
     try { serverEpoch = await getServerEpoch(); } catch {}
     if (!live(g)) return;
-    // F2:拍快照、写附件旁注、取实例号这几段等待之后,POST 之前再判一次远程控制 / 正在删除 / Provider(同一判据);
+    // F2:写附件旁注、取实例号这几段等待之后,POST 之前再判一次远程控制 / 正在删除 / Provider(同一判据);
     // 不通过就退回普通排队(不算失败、不写原因),与发出前复核不通过时一样。
     if (bgSessionBlockReason(key, inputFor(items, now())) !== null) {
       st().settleBgSend(key, queueId, { kind: 'release' });

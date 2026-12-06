@@ -3,8 +3,8 @@ import { homedir } from 'os';
 import { rm } from 'fs/promises';
 
 // 影子快照库的根。注意是 `.claude/gui`(不是 `.claude-gui`)——排查时别找错路径。
-// 独立放这里是为了让 sessions.js 的"删会话连带清理"不用 import checkpoints 路由
-// (那会和 checkpoints.js → sessions.js 的 broadcastSessionFileChange 形成环)。
+// r228 起影子快照停用,这个模块只为清理旧数据保留:checkpoints.js 的占用统计与按会话删除、
+// sessions.js 的"删会话连带清理"都从这里取根目录与会话编号白名单。
 export const CHECKPOINTS_ROOT = join(homedir(), '.claude', 'gui', 'checkpoints');
 
 export const CHECKPOINT_SESSION_RE = /^[A-Za-z0-9_-]{1,80}$/;
