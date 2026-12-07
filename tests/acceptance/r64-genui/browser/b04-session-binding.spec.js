@@ -5,7 +5,9 @@
 // 界面只渲染**当前聚焦的那一个**窗格,此时 [data-testid="pane"] 只有 1 个 ——
 // 那种状态下测"A 窗格点按钮别发到 B"根本不是分屏场景。所以每条分屏用例在点击前都
 // 复核一次窗格数 ≥ 2;不满足就直接红,不允许悄悄过。
-import { test, expect, TID, ctl, bootUI, modelSays, fence, splitPanes, paneCount, clickSafe, sessionAction } from './harness.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test, expect, TID, COPY, ROOT, ctl, bootUI, modelSays, fence, waitTurnEnd, splitPanes, paneCount, clickSafe, sessionAction } from './harness.js';
 
 const marks = (scope) => scope.getByTestId(TID.actionMsg);
 const BTN = { items: [{ type: 'button', label: '触发', action: 'go.here' }] };
@@ -22,8 +24,9 @@ async function deleteCurrentSession(page) {
   const confirm = page.getByRole('button', { name: /^删除$|^确定$|^确认$/ });
   if (await confirm.count()) await confirm.last().click({ timeout: 4000 }).catch(() => {});
 }
-async function forkCurrentSession(page) {
-  await sessionAction(page, 'fork');
+/** 侧栏里标题含 text 的那条会话:会话行与它的操作按钮是兄弟元素,取二者共同的父元素。 */
+function sessionRow(page, text) {
+  return page.locator('[data-cgui="session-row"]').filter({ hasText: text }).first();
 }
 
 test('B44 分屏 A/B：在 A 窗格点按钮，消息进 A（与聚焦哪个窗格无关）', async ({ page, app }) => {
@@ -66,13 +69,19 @@ test('B46 点完立刻删掉该会话：静默丢弃，不进任何其它会话'
 test('B47 【最常见的串扰形态】同窗格点完立刻切到另一条会话：消息进点击时那条', async ({ page, app }) => {
   const box = await bootUI(page, app);
   await modelSays(page, app, fence(BTN), { box, prompt: 'SESSION-ONE' });
-  ctl.hold(app);                                          // 让第一条会话保持忙,消息会进它自己的队列
+  // 先让带按钮的这一回合写完再让会话忙。假 CLI 在回合收尾时才写 assistant 那一行,
+  // 回合挂着时会话记录不到 3 行,侧栏把它当空会话滤掉 —— 切走之后就再也切不回来。
+  await waitTurnEnd(page);
+  // 再发一条挂起的消息让这条会话保持忙,点按钮的消息就进它自己的队列。
+  // 这一回合的正文不带围栏,免得页面上出现第二个「触发」。
+  await modelSays(page, app, '处理中', { box, prompt: 'SESSION-ONE 忙', hold: true });
   await page.getByRole('button', { name: '触发' }).click();
+  await expect(page.getByTestId(TID.feedback).first(), '前提:点击时会话在忙,消息进队列').toContainText(COPY.queued);
   await newSession(page);                                 // 立刻切到另一条会话
   await page.waitForTimeout(1000);
   await expect(marks(page), '绝不能进新会话').toHaveCount(0);
   await expect(page.getByTestId(TID.queueCount), '新会话的队列也不该有东西').toHaveCount(0);
-  await page.getByText('SESSION-ONE').first().click();    // 切回点击时那条
+  await sessionRow(page, 'SESSION-ONE').click();          // 从侧栏切回点击时那条
   await expect(page.getByTestId(TID.queueItem), '应当在它自己的队列条里').toHaveCount(1, { timeout: 10_000 });
   ctl.release(app);
   await expect(marks(page)).toHaveCount(1, { timeout: 20_000 });
@@ -81,12 +90,24 @@ test('B47 【最常见的串扰形态】同窗格点完立刻切到另一条会�
 test('B48 在 fork 出来的会话里点历史消息上的按钮：进当前这个 fork 会话', async ({ page, app }) => {
   const box = await bootUI(page, app);
   await modelSays(page, app, fence(BTN), { box, prompt: 'SESSION-ORIGIN' });
-  await forkCurrentSession(page);
-  await expect(page.locator('textarea').first()).toBeVisible();
-  await page.getByRole('button', { name: '触发' }).click();
-  await expect(marks(page)).toHaveCount(1, { timeout: 10_000 });
-  await page.getByText('SESSION-ORIGIN').first().click();
-  await expect(marks(page), '原会话里不该多出这条').toHaveCount(0);
+  await waitTurnEnd(page);
+  const originKey = await page.getByTestId(TID.pane).first().getAttribute('data-owner-key');
+  expect(originKey, '窗格上应当带着它所显示会话的标识(data-owner-key)').toBeTruthy();
+  // 分叉正在跑的会话会先弹「继续分支」确认。侧栏的「运行中」来自后台状态轮询(1.5 秒一次),
+  // 回合结束、停止按钮消失之后还要再等一次轮询才撤下;等这一行不再标「运行中」再分叉。
+  const originRow = sessionRow(page, 'SESSION-ORIGIN');
+  await expect(originRow.getByText('运行中', { exact: true }), '侧栏这一行不再标运行中').toHaveCount(0, { timeout: 10_000 });
+  // 侧栏第一行是 bootUI 放的占位会话,不能取"第一个"操作按钮;在原会话那一行上开菜单。
+  await sessionAction(page, 'fork', originRow.locator('xpath=..'));
+  // 单屏时分叉出来的会话开在新的第二个窗格,原会话留在第一个窗格。
+  await expect.poll(() => paneCount(page), { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+  const origin = page.getByTestId(TID.pane).nth(0);
+  const forked = page.getByTestId(TID.pane).nth(1);
+  await expect(origin, '第一个窗格仍是原会话').toHaveAttribute('data-owner-key', originKey);
+  await expect(forked, '第二个窗格应当是分叉出来的另一条会话').not.toHaveAttribute('data-owner-key', originKey);
+  await forked.getByRole('button', { name: '触发' }).click({ timeout: 15_000 });
+  await expect(marks(forked)).toHaveCount(1, { timeout: 10_000 });
+  await expect(marks(origin), '原会话里不该多出这条').toHaveCount(0);
 });
 
 test('B49 点完 300ms 内删掉会话：静默丢弃', async ({ page, app }) => {
@@ -131,22 +152,43 @@ async function expectReadOnly(page, block) {
   expect(page.__logs.join('\n'), '点了也不该报错').not.toMatch(/pageerror/i);
 }
 
+// 每一处都要把围栏送进那处**按 Markdown 渲染**的字段(别的字段按纯文本显示,围栏根本成不了界面):
 const SURFACES = [
   ['B50 工具结果卡片', async (page, app, box) => {
-    ctl.tools(app, [{ name: 'Read', input: { file_path: '/tmp/x' }, result: READONLY_FENCE }]);
-    await modelSays(page, app, '看一下这个文件', { box, prompt: 'RO-TOOL' });
+    // 工具结果按 Markdown 渲染的是网页类工具(WebFetch / WebSearch)的卡片;Read、Bash 等的结果是纯文本。
+    ctl.tools(app, [{ name: 'WebFetch', input: { url: 'https://example.com/ro', prompt: '读' }, result: READONLY_FENCE }]);
+    await modelSays(page, app, '看一下这个网页', { box, prompt: 'RO-TOOL' });
+    await waitTurnEnd(page);
+    // 工具调用收在「… · N 次工具调用」分组里:先展开分组,再展开这张卡(卡片正文只在展开时挂载)。
+    await page.getByRole('button', { name: /example\.com\/ro · \d+ 次工具调用/ }).click();
+    await page.getByRole('button', { name: /WebFetch/ }).click();
   }],
   ['B51 子代理结果', async (page, app, box) => {
-    ctl.tools(app, [{ name: 'Task', input: { description: '子任务', prompt: 'x' }, result: READONLY_FENCE }]);
+    ctl.tools(app, [{ name: 'Task', input: { description: '子任务RO', prompt: 'x', subagent_type: 'general-purpose' }, result: READONLY_FENCE }]);
     await modelSays(page, app, '派个子代理', { box, prompt: 'RO-SUBAGENT' });
+    await waitTurnEnd(page);
+    await page.getByRole('button', { name: /子任务RO · \d+ 次工具调用/ }).click();
+    // 子代理没有流式的内部过程时,子代理会话窗口按 Markdown 显示它的最终结果。
+    // 打开窗口的按钮悬停才显现,所以用 force 点。
+    const open = page.getByTitle('在子代理会话窗口打开');
+    await open.first().waitFor({ state: 'attached', timeout: 8000 });
+    await open.first().click({ force: true });
   }],
   ['B52 权限确认弹层', async (page, app, box) => {
-    ctl.tools(app, [{ name: 'Bash', input: { command: 'echo hi', description: READONLY_FENCE }, result: 'ok' }]);
-    await modelSays(page, app, '跑个命令', { box, prompt: 'RO-PERM' });
+    // 弹层里按 Markdown 渲染的只有待批准的计划正文,也就是规划档下 ExitPlanMode 的权限请求。
+    const mode = page.getByTestId('permission-mode-selector');
+    await mode.click();
+    await page.locator('[role="option"][data-mode="plan"]').click();
+    await expect(mode).toContainText('规划');
+    ctl.tools(app, [{ name: 'ExitPlanMode', input: { plan: READONLY_FENCE }, ask: true, result: 'ok' }]);
+    await modelSays(page, app, '提交计划', { box, prompt: 'RO-PERM' });
   }],
   ['B53 任务清单面板', async (page, app, box) => {
-    ctl.tools(app, [{ name: 'TaskCreate', input: { todos: [{ content: READONLY_FENCE, status: 'pending' }] }, result: 'ok' }]);
+    // 清单条顶部常驻"已批准的计划"卡,默认折叠成一行,展开后按 Markdown 渲染计划全文。
+    ctl.tools(app, [{ name: 'ExitPlanMode', input: { plan: READONLY_FENCE }, result: 'ok' }]);
     await modelSays(page, app, '列个计划', { box, prompt: 'RO-TODO' });
+    await waitTurnEnd(page);
+    await page.getByTitle('展开查看计划全文').click();
   }],
   ['B54 旁问浮窗', async (page, app, box) => {
     await modelSays(page, app, '正文', { box, prompt: 'RO-BTW' });
@@ -171,22 +213,35 @@ const SURFACES = [
     await btwInput.press('Enter');
   }],
   ['B55 文件预览', async (page, app, box) => {
-    ctl.tools(app, [{ name: 'Read', input: { file_path: '/tmp/ui.md' }, result: READONLY_FENCE }]);
-    await modelSays(page, app, '预览文件', { box, prompt: 'RO-PREVIEW' });
-    const open = page.getByRole('button', { name: /预览|打开/ });
-    if (await open.count()) await open.first().click().catch(() => {});
+    // 文件浏览器里 .md 文件的预览按 Markdown 渲染。浏览器要有当前会话才列出工作区文件,先发一条消息。
+    fs.writeFileSync(path.join(app.cwd, 'ui.md'), `# 预览\n\n${READONLY_FENCE}\n`);
+    await modelSays(page, app, '好的', { box, prompt: 'RO-PREVIEW' });
+    await waitTurnEnd(page);
+    await page.keyboard.press('ControlOrMeta+1');         // Cmd/Ctrl+1 直达「文件浏览器」
+    await page.getByText('ui.md', { exact: true }).click();
   }],
-  // B56 是唯一一处**黑盒注入不进去**的:发行说明的内容是应用作者写的,不是模型输出的,
-  // 测试没有正当途径往里塞一个围栏。这里只能把面板打开;真要验它,需要实现方给一个
-  // 注入钩子,或者留给人工过一遍。够不到时下面的报错会照实说。
+  // 发行说明的正文由应用作者撰写、打包在前端构建产物里(每个版本一个分包,打开时按需加载),
+  // 不经模型。黑盒不改产物,在网络层把当前版本那一个分包换成带围栏的内容(与夹具替换版本检查
+  // 接口同一种做法),再从设置「通用」里的「更新说明」打开。
   ['B56 发行说明', async (page) => {
-    const entry = page.getByRole('button', { name: /本次更新|发行说明|更新说明/ });
-    if (!(await entry.count())) {
-      throw new Error('发行说明面板打不开:首启那次已被 dismissOverlays 关掉,之后也没找到重新打开的入口。\n'
-        + '另外即使打开了,发行说明的内容由应用作者撰写、不经模型,黑盒没法往里塞围栏 —— '
-        + '本条要么由实现方提供注入钩子,要么标为人工验收。');
+    const ver = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+    const chunk = fs.readdirSync(path.join(ROOT, 'client/dist/assets'))
+      .find((f) => f.startsWith(`${ver}-`) && f.endsWith('.js'));
+    if (!chunk) {
+      throw new Error(`client/dist/assets 里没有 ${ver} 版发行说明的分包(${ver}-*.js):`
+        + '先 npm run build:local;仍没有说明 CHANGELOG 里还没写这一版。');
     }
-    await clickSafe(page, entry.first());
+    // 每条说明按 "- 条目" 拼成 Markdown 列表;围栏要缩进两格才算在这一条里面。
+    const item = `本版新增一个界面:\n\n${READONLY_FENCE.split('\n').map((l) => `  ${l}`).join('\n')}`;
+    let served = 0;
+    await page.route(`**/assets/${chunk}`, (route) => {
+      served += 1;
+      return route.fulfill({ contentType: 'text/javascript',
+        body: `export default ${JSON.stringify({ version: ver, date: '2026-01-01', groups: [{ title: '测试', items: [item] }] })};` });
+    });
+    await page.keyboard.press('ControlOrMeta+0');         // Cmd/Ctrl+0 直达设置「通用」
+    await page.getByRole('button', { name: '更新说明', exact: true }).click();
+    await expect.poll(() => served, { message: '发行说明分包没有被请求:打开方式或分包命名变了' }).toBeGreaterThan(0);
   }],
 ];
 

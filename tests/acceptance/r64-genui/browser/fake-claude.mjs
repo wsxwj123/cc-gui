@@ -6,6 +6,9 @@
 //   script.txt  本回合模型要"写"出来的正文(可含 ```cgui-ui 围栏)
 //   hold        存在时:正文写完后**不结束回合**(会话保持忙),删掉才收尾
 //   started     本文件被调起过一次就会写(用来把"实现没接上"和"断言失败"分开)
+//   chunk       每次吐多少个字符(整数,默认 40)。几十 KB 的正文按默认值要吐几分钟
+//   tools.json  正文之后再发的工具调用 [{name,input,result,ask}];ask:true 时发出调用后
+//               先向宿主要一次权限(control_request can_use_tool),等到答复或超时再发结果
 //
 // 协议形态刻意"多发一点":partial 事件与整条 assistant 快照都发,
 // 免得因为 CC-GUI 只认其中一种就整批测试失败。
@@ -31,10 +34,25 @@ try { fs.mkdirSync(CTL, { recursive: true }); fs.writeFileSync(path.join(CTL, 's
 
 const projDir = path.join(process.env.HOME || '.', '.claude', 'projects', cwd.replace(/[/\\]/g, '-'));
 const transcript = path.join(projDir, `${sid}.jsonl`);
+// 带 --no-session-persistence 时真 CLI 不写会话记录。宿主给会话起标题就是这样调的,cwd 是用完即删的临时目录;
+// 照写的话侧栏会多出一个指向已删目录的工作区,后面的用例点「新建」可能点进它,发消息报「工作目录不存在」。
+const persist = !argv.includes('--no-session-persistence');
 function append(line) {
+  if (!persist) return;
   try { fs.mkdirSync(projDir, { recursive: true }); fs.appendFileSync(transcript, JSON.stringify(line) + '\n'); } catch { /* 忽略 */ }
 }
 const stamp = () => new Date().toISOString();
+
+// 向宿主要答复(权限请求)。答复由下方 stdin 的 'line' 监听按 request_id 送回;超时按没答复处理。
+const pending = new Map();
+function askHost(request, timeoutMs) {
+  const id = `r64req_${crypto.randomBytes(5).toString('hex')}`;
+  out({ type: 'control_request', request_id: id, request });
+  return new Promise((resolve) => {
+    const t = setTimeout(() => { pending.delete(id); resolve(null); }, timeoutMs);
+    pending.set(id, (resp) => { clearTimeout(t); resolve(resp); });
+  });
+}
 
 async function turn(userText) {
   const uUuid = crypto.randomUUID();
@@ -59,7 +77,8 @@ async function turn(userText) {
     event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
 
   // 逐块吐字:让"流式期"是真的流式(每块之间留出渲染时间)
-  const CH = 40;
+  let CH = 40;
+  try { const n = parseInt(fs.readFileSync(path.join(CTL, 'chunk'), 'utf8'), 10); if (n > 0) CH = n; } catch { /* 用默认 */ }
   let acc = '';
   for (let i = 0; i < text.length; i += CH) {
     const piece = text.slice(i, i + CH);
@@ -86,6 +105,10 @@ async function turn(userText) {
       message: { id: msgId, role: 'assistant', model: 'claude-sonnet-4-6',
         content: [{ type: 'tool_use', id: tuid, name: t.name || 'Task', input: t.input || {} }] } });
     await sleep(80);
+    if (t.ask) {
+      await askHost({ subtype: 'can_use_tool', tool_name: t.name || 'Task', input: t.input || {},
+        tool_use_id: tuid, permission_suggestions: [] }, 45_000);
+    }
     out({ type: 'user', session_id: sid, uuid: crypto.randomUUID(),
       message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: tuid, content: t.result || '' }] } });
     append({ ...{ isSidechain: false, userType: 'external', cwd, sessionId: sid, version: '2.1.227' },
@@ -111,6 +134,14 @@ const printArg = argv.includes('-p') ? argv[argv.indexOf('-p') + 1] : undefined;
 if (printArg && !argv.includes('--input-format')) { await turn(printArg); process.exit(0); }
 
 const rl = readline.createInterface({ input: process.stdin });
+// 回合进行中下面的 for await 停在 turn() 里,读不到宿主对权限请求的答复;另挂一个监听专收答复。
+rl.on('line', (line) => {
+  let msg; try { msg = JSON.parse(line); } catch { return; }
+  if (msg.type !== 'control_response') return;
+  const id = msg.response && msg.response.request_id;
+  const fn = id && pending.get(id);
+  if (fn) { pending.delete(id); fn(msg.response); }
+});
 for await (const line of rl) {
   if (!line.trim()) continue;
   let msg; try { msg = JSON.parse(line); } catch { continue; }

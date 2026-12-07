@@ -1,32 +1,26 @@
 // B10 主题与响应式(INTERFACE §6)。本文件在 playwright 的两个 project 下各跑一遍:
 //   desktop(1280x900) 跑主题相关;narrow(390x780) 跑窄屏相关。
-import { test, expect, TID, bootUI, modelSays, fence } from './harness.js';
+import { test, expect, TID, bootUI, modelSays, fence, waitTurnEnd } from './harness.js';
 
 const CHART = { items: [{ type: 'chart', kind: 'bars', data: [
   { label: 'a', value: 3 }, { label: 'b', value: 5 }, { label: 'c', value: 2 }, { label: 'd', value: 8 }] }] };
 
-/** 切主题:打开主题面板,按名字选。 */
+/**
+ * 切主题:打开主题浮层,按界面上的名字点。
+ * 深浅色是浮层顶部常驻的三个按钮,显示名「浅色」「深色」「跟随系统」(调用方传内部 id light / dark / auto);
+ * 主题家族(「默认」「Rosé Pine」…)在「配色」页签下。只在浮层里找:顶栏的权限档按钮也叫「默认」。
+ */
 async function useTheme(page, name) {
-  await page.getByRole('button', { name: '主题' }).click();
-  // 主题浮层分了几个 tab:深浅色在最外层,**主题家族(默认/Rosé Pine…)在「配色」tab 下**,
-  // 默认没展开。名字当场找不到就先点「配色」再找。
-  // 主题家族(默认/Rosé Pine…)在「配色」分区下,而且色板按钮可能只把名字放在
-  // title/aria-label 里、正文没有文字 —— 三种找法都试一遍。
-  const find = () => page.getByText(name, { exact: false })
-    .or(page.locator(`[title*=${JSON.stringify(name)}]`))
-    .or(page.locator(`[aria-label*=${JSON.stringify(name)}]`)).first();
-  if (!(await find().count())) {
-    for (const tab of ['配色', '主题']) {
-      const t = page.getByText(tab, { exact: true });
-      if (await t.count()) { await t.first().click({ timeout: 4000 }).catch(() => {}); await page.waitForTimeout(400); }
-      if (await find().count()) break;
-    }
+  const TONE = { light: '浅色', dark: '深色', auto: '跟随系统' };
+  const btn = page.locator('[data-cgui="theme-btn"]');
+  const pop = btn.locator('xpath=..');               // 浮层与主题按钮同在一个外层容器里
+  await btn.click();
+  if (TONE[name]) {
+    await pop.getByRole('button', { name: TONE[name], exact: true }).click();
+  } else {
+    await pop.getByRole('tab', { name: '配色', exact: true }).click();
+    await pop.getByRole('button', { name, exact: true }).click();
   }
-  const target = find();
-  await target.click({ timeout: 8000 }).catch(() => {
-    throw new Error(`主题浮层里找不到「${name}」(正文/title/aria-label 三种找法都试过)。\n`
-      + '契约 §9 没给主题行的锚,只能按显示名找;主题浮层的结构一变本条就够不到。');
-  });
   await page.keyboard.press('Escape');
   await page.waitForTimeout(500);
 }
@@ -59,13 +53,26 @@ test.describe('主题', () => {
     await modelSays(page, app, fence(CHART), { box });
     const chart = page.getByTestId(TID.node('chart'));
     await chart.waitFor({ timeout: 20_000 });
-    const axisColor = () => chart.evaluate((el) => {
-      const a = el.querySelector('[class*=axis],[data-axis],line,text');
-      return a ? getComputedStyle(a).color + '|' + getComputedStyle(a).stroke : 'none';
+    // 柱状图用普通页面元素画,没有 svg:轴线和网格线是按 bottom 百分比定位的细条(0% 那条是轴线),
+    // 轴下的类别名是文字。原写法找 [class*=axis] / line / text,一个也匹配不到,切换前后都读成 'none',比较落空。
+    const look = () => chart.evaluate((el) => {
+      const rules = [...el.querySelectorAll('span[style*="bottom"]')];
+      const axis = rules.find((s) => /bottom:\s*0%/.test(s.getAttribute('style') || ''));
+      const grid = rules.find((s) => s !== axis);
+      const label = [...el.querySelectorAll('span')].find((s) => s.textContent === 'a');
+      return {
+        axis: axis ? getComputedStyle(axis).backgroundColor : 'none',
+        grid: grid ? getComputedStyle(grid).backgroundColor : 'none',
+        text: label ? getComputedStyle(label).color : 'none',
+      };
     });
-    const before = await axisColor();
+    const before = await look();
+    for (const [part, v] of Object.entries(before)) expect(v, `切换前应当量得到 ${part}`).not.toBe('none');
     await useTheme(page, 'dark');
-    expect(await axisColor(), '图表外框(轴/文字/网格)必须逐主题跟着变').not.toBe(before);
+    const after = await look();
+    expect(after.axis, '坐标轴必须跟着主题变').not.toBe(before.axis);
+    expect(after.grid, '网格线必须跟着主题变').not.toBe(before.grid);
+    expect(after.text, '轴上的文字必须跟着主题变').not.toBe(before.text);
   });
 
   // 注:B119 / B120 都刻意用 type:"chart"。§9.4 写明 echart 是 canvas、不提供 genui-series,
@@ -102,6 +109,8 @@ test.describe('主题', () => {
     await modelSays(page, app, fence(CHART), { box });
     const series = page.getByTestId(TID.series);
     await series.first().waitFor({ timeout: 20_000 });
+    // 流式期间图表随围栏逐段画出,第一根柱子一出现就去读,可能只读到一条序列。等回合结束、图表定稿再量。
+    await waitTurnEnd(page);
     const colors = await series.evaluateAll((els) => els.map((e) => {
       const s = getComputedStyle(e);
       return s.backgroundColor !== 'rgba(0, 0, 0, 0)' ? s.backgroundColor : s.fill;
@@ -128,15 +137,28 @@ test.describe('主题', () => {
   test('B122 导入/切换皮肤后配色同样跟着变', async ({ page, app }) => {
     const box = await bootUI(page, app);
     await modelSays(page, app, fence({ items: [{ type: 'card', title: 'C', items: [{ type: 'text', content: 'T' }] }] }), { box });
-    const block = page.getByTestId(TID.block).first();
-    await block.waitFor({ timeout: 20_000 });
-    const before = await cssOf(block, 'backgroundColor');
-    await page.getByRole('button', { name: '主题' }).click();
-    const skins = page.getByRole('button', { name: /皮肤|导入/ });
-    await skins.first().click();
+    // 量卡片本身:块的外层容器背景恒为透明,量它看不出配色有没有变。
+    const card = page.getByTestId(TID.node('card')).first();
+    await card.waitFor({ timeout: 20_000 });
+    await waitTurnEnd(page);
+    const look = () => card.evaluate((el) => {
+      const st = getComputedStyle(el);
+      return [st.backgroundColor, st.color, st.borderTopColor];
+    });
+    const before = await look();
+    const btn = page.locator('[data-cgui="theme-btn"]');
+    const pop = btn.locator('xpath=..');
+    const skinTab = pop.getByRole('tab', { name: '皮肤', exact: true });
+    const openSkinTab = async () => { if (!(await skinTab.count())) await btn.click(); await skinTab.click(); };
+    // 皮肤在主题浮层的「皮肤」页签里。内置皮肤要先打开「开发者皮肤(本机)」开关才出现「试穿」;
+    // 开关会弹确认框,确认框在浮层之外,点确认会把浮层关掉,所以确认之后重新打开。
+    await openSkinTab();
+    await pop.getByRole('checkbox', { name: /开发者皮肤/ }).click();
+    await page.getByRole('button', { name: '我明白,启用' }).click();
+    await openSkinTab();
+    await pop.getByRole('button', { name: '试穿', exact: true }).first().click();
     await page.keyboard.press('Escape');
-    await page.waitForTimeout(600);
-    expect(await cssOf(block, 'backgroundColor')).not.toBe(before);
+    await expect.poll(look, { message: '换皮肤后组件配色必须跟着变', timeout: 5000 }).not.toEqual(before);
   });
 
   test('B123 浅色 accent 主题下，accent 底上的文字仍然可读（不得写死白字）', async ({ page, app }) => {
@@ -156,9 +178,20 @@ test.describe('主题', () => {
       { type: 'plot', series: [{ expr: 'a*sin(x)', params: [{ name: 'a', value: 1, min: 0, max: 2, animateTo: 2, durationMs: 3000, loop: true }] }] }] }), { box });
     const block = page.getByTestId(TID.block).first();
     await block.waitFor({ timeout: 20_000 });
-    const moving = await block.evaluate((el) => [...el.querySelectorAll('*')]
-      .some((n) => { const s = getComputedStyle(n); return (s.animationName !== 'none' && s.animationPlayState === 'running') || s.transitionDuration !== '0s'; }));
-    expect(moving, '开了减少动效之后不该还有正在跑的动画').toBe(false);
+    // 契约 §6 管的是"入场动画与自动播放动画"。块上的导出工具栏(后加的宿主控件)声明了
+    // 悬停才触发的颜色/透明度过渡,它不播放、也不属于入场或自动播放,动效时长又不在契约里(§8),
+    // 所以不再把"声明了过渡"算作在动。判据:没有元素挂着正在播放的动画样式(入场动画没关掉
+    // 就会命中),此刻也没有任何正在播放的动画或过渡。
+    const moving = await block.evaluate((el) => {
+      const styled = [...el.querySelectorAll('*')].filter((n) => {
+        const st = getComputedStyle(n);
+        return st.animationName !== 'none' && st.animationPlayState === 'running';
+      }).map((n) => `animation:${getComputedStyle(n).animationName}`);
+      const playing = el.getAnimations({ subtree: true }).filter((an) => an.playState === 'running')
+        .map((an) => `playing:${an.animationName || an.transitionProperty || 'animation'}`);
+      return [...styled, ...playing];
+    });
+    expect(moving, '开了减少动效之后不该还有正在跑的动画').toEqual([]);
   });
 });
 
