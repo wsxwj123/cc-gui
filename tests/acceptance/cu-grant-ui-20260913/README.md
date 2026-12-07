@@ -4,32 +4,6 @@
 (`GET /api/computer-use/apps`、`GET /api/computer-use/app-info`)、授权面板(CuGrants)、
 以及"授权/撤销对 MCP 同一个实例立即生效"。用例按合同的 ID 一条条对号,不另立判据。
 
-## 怎么跑
-
-```sh
-cd tests/acceptance/cu-grant-ui-20260913
-
-# 全量(HTTP + 面板 + MCP,约 1 分钟)
-CU_ALLOW_GRANT_WRITE=1 CU_ALLOW_FIXTURE=1 CU_ALLOW_INPUT=1 CU_SCREEN_SCOPE_OPTED_IN=1 ./run-isolated.sh
-
-./run-isolated.sh --no-ui -g 'CG-0[1-5]'   # 只跑 HTTP 面(不起 dev server)
-./run-isolated.sh --ui -g 'CG-1[0-5]'      # 只跑 UI/MCP 面
-```
-
-守卫(缺哪个就在对应用例上报 `ENVIRONMENT_BLOCKED`,不静默跳过):
-
-| flag | 门控什么 | 为什么要它 |
-| --- | --- | --- |
-| `CU_ALLOW_GRANT_WRITE=1` | 任何写授权的用例 | 授权真源是操作者的真实 `~/.claude-gui/cu-runtime/grants.json`,没有可隔离的环境变量(见下) |
-| `CU_SCREEN_SCOPE_OPTED_IN=1` | CG-14/CG-15(主屏范围开关) | 读屏是更高一档权限,必须操作者明确同意 |
-| `CU_ALLOW_FIXTURE=1` | CG-03(重复 bundleId)、CG-08/09/12/R07/R12/R13、CG-10/11 | 要在机器上开一个可丢弃的 TextEdit 窗口当靶子 |
-| `CU_ALLOW_INPUT=1` | CG-11(向夹具窗口发一次定向动作) | 真实输入;撤销生效时必须零投递,没生效也只落在夹具窗口里 |
-
-端口:6700 起用 **lsof** 挑空闲(不用"自己 bind 一下试试"—— node 的 net 默认带 SO_REUSEADDR,
-在 macOS 上对着别人的 `0.0.0.0:6700` 绑定还能成功,探出来是假的,本套件实测踩过一次:
-请求全打给了另一个并行套件留在 6700 上的实例),硬拒用户正在用的 6677 / 6689;
-起服务后再用 lsof 核一次"端口上的听众就是这个 pid"。杀进程只按记录下来的 pid,没有 `pkill -f`。
-
 ## 隔离与副作用(读之前先看这段)
 
 - **授权真源不可隔离**:`cu-common.js` 刻意用 `os.userInfo().homedir` 算运行时目录,好让 GUI 后端与

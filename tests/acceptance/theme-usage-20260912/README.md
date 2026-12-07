@@ -11,23 +11,6 @@
 
 R42 / R43 不在本套件范围内（后加，且与既有锁定套件有冲突待裁决）。
 
-## How to run
-
-```sh
-cd tests/acceptance/theme-usage-20260912
-./run-isolated.sh                       # 一条命令：自起隔离实例 + 跑全量
-./run-isolated.sh --grep 'TU-5'         # 只跑某一组
-TU_PORT=6712 ./run-isolated.sh          # 指定端口（默认 6700 起挑空闲，绝不碰 6677/6689）
-```
-
-- 隔离实例：`HOME` 与数据根都在本套件 `.artifacts/runtime-data` 下，跑完即杀。
-- 纯逻辑组（`tu-terminal-theme-pure.spec.mjs`）不需要实例，也可以单跑：
-  ```sh
-  cd <worktree> && npx playwright test -c tests/acceptance/theme-usage-20260912/playwright.config.mjs tu-terminal-theme-pure.spec.mjs
-  ```
-- 跑之前套件会做一次实例身份预检（`global-setup.mjs`）：搜不到本套件数据根里的夹具会话就一句话报错，
-  不把"实例指错了"报成一堆产品缺陷。
-
 ## Fixture preparation
 
 **不需要人工准备**。`helpers/tu-fixtures.mjs` 在本套件数据根里现造一份最小会话

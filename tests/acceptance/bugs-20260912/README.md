@@ -20,18 +20,6 @@
 | T-402 | 「在访达中显示」端点：请求成功、响应里没有全文、非法引用拿不到内容 |
 | T-403 | 用户实报的裁剪路径留下整份原文备份，但接口只回元数据（正文不再进 HTTP 响应） |
 
-## 怎么跑
-
-```sh
-cd tests/acceptance/bugs-20260912
-./run-isolated.sh                    # 全量（13 条，约 2~3 分钟；T-401 一条就要 1 分钟左右）
-./run-isolated.sh --grep 'T-2'       # 只跑某组
-BUGS_PORT=6750 ./run-isolated.sh     # 指定端口（默认自动挑 6700+ 的空闲端口）
-```
-
-脚本会自动：建夹具 → 起隔离实例（自有数据根 + 隔离 HOME）→ 跑用例 → 杀掉实例。
-**绝不碰 6677 / 6689**（用户正在用的实例）；连隔离实例的地址都要通过 `helpers/runtime.mjs` 的守卫。
-
 ## 夹具（`helpers/fixtures.mjs`，全部落在本套件 `.artifacts/runtime-data` 下）
 
 - `home/.claude/projects/-bugs20260912-fixture/` —— 两个会话：

@@ -8,30 +8,6 @@ Scope: **R25**（思考签名与历史处理兼容：历史变换 dry-run/提交
 黑盒：只走公开 UI（role/text）与公开 HTTP（`/api/*`）；不读 store、不读私有 JSONL、不注入。
 观测只使用合同公布的东西：响应字段、`data-*`、可见文案。
 
-## 跑法
-
-```bash
-# 只列用例（不连服务）
-npx playwright test -c tests/acceptance/r2528-batch6-20260911/playwright.config.mjs --list
-
-# 全量（隔离实例；BASE_URL 必填）
-BASE_URL=http://127.0.0.1:57280 WORKTREE="$PWD" R2528_ALLOW_LIVE_CLI=1 \
-  npx playwright test -c tests/acceptance/r2528-batch6-20260911/playwright.config.mjs
-
-# 单条
-BASE_URL=http://127.0.0.1:57280 WORKTREE="$PWD" \
-  npx playwright test -c tests/acceptance/r2528-batch6-20260911/playwright.config.mjs -g 'R28-15'
-```
-
-`R2528_ALLOW_LIVE_CLI=1` 只在需要"会话里有已存用户消息"的 R25 用例上必需：夹具会话由
-`POST /api/chat` 现建（会起一次本地 CLI 回合，隔离实例上 provider 是自建代理/桩，不产生模型输出）。
-不设它时这些用例报 `ENVIRONMENT_BLOCKED`，不算通过。
-
-**本套件没有一条命令的运行脚本**（需要人工备好夹具，没法全自动起）。启动前三件事：
-1. 把 `fixture-manifest.example.json` 复制成同目录的 `fixture-manifest.local.json`（被 `.gitignore` 忽略，新开的工作树里没有）并按「夹具」一节填值；
-2. 起一个隔离实例并记下端口（起法参照 `tests/acceptance/pricing-accuracy-20260911/run-isolated.sh` 的后端段：HOME / USERPROFILE / `CU_TEST_HOME` 指向临时目录，`--import tests/unit/q8-helpers/cu-preload.mjs`，`DISABLE_AUTOUPDATER=1`，端口避开 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799）；
-3. 用上面「全量」命令跑，`BASE_URL` 填第 2 步的端口。本套件未在新开的工作树里实跑过，上述步骤是按现有 helper 与配置整理的，首次使用以实际报错为准。
-
 ## 环境守卫
 
 | 变量 | 作用 | 不设时的行为 |
@@ -72,31 +48,6 @@ secret/password/cookie/authorization/api-key/resume-token/access-token 之类字
 | R28-18 stale | 需要先有一次成功 + 之后失败的同账户 | `staleAccount.mode` |
 | R28-19 切账户失效 | 两个官方账户 | `twoAccounts.switchPath/switchBody` |
 | R28-20 不自行读 token | 需要出站请求录制 | `outboundRecording.observedRequestsPath` |
-
-## 设计轮实测（2026-09-11，隔离实例 127.0.0.1:57280，worktree 构建 0.2.378）
-
-- 全量结果：**54 条，5 通过，49 失败**（14 条是 `ENVIRONMENT_BLOCKED`，35 条是断言失败＝合同未实现）。
-  原始日志：`.artifacts/design-run.log`。
-- 通过的 5 条：R25-23（正常发送原样追加）、R28-01（非官方 provider 不冒官方）、R28-07（查询不改
-  provider）、R28-08（查询不写会话）、R28-21（额度区仍存在）。
-- 该构建上的行为（设计期观测，非结论）：
-  - `GET /api/subscription-usage` 无 probe 返回 `{"official":false}`；`?probe=1` 返回
-    `{"official":true,"error":"未找到 Claude 登录凭证（请在 Claude Code 中登录）"}`——没有
-    status/source/fetchedAt/accountScope/三段额度字段，也没有稳定 `code`。
-  - `POST /api/provider/fetch-models` 省略 id 返回 `{"models":[],"note":"..."}`；`{id}` 已存在的
-    非官方 provider 会真的读上游 `/v1/models`；官方分支（`builtin-official`）返回
-    404 `{"error":"provider 不存在或非 OpenAI 格式"}`。
-  - 历史路由存在但是旧形态：`{error:"..."}`（无 `ok/code`），**没有 dry-run 概念**——给
-    `dryRun:true` 或缺 `dryRun` 都会真的执行截断（R25-01/02/09 因此红）；未知预览 token 也直接执行
-    （R25-09 收到 `{"trimmed":true,...}`）。
-  - 一次被执行的 trim 之后，该会话的本地 CLI 进程从 `/api/processes` 里消失（R25-22 观测到）——
-    与"预览/操作不停止任务"的合同相反。
-  - `POST /api/sessions/:sid/repair-official-compat` 对一个回合已结束的会话返回 409
-    `{"error":"会话正在运行,请先停止再清理"}`：该路径把常驻的本地 CLI 进程也算"运行中"（口径歧义，见下）。
-  - R28-15 观测到：读取非官方（OpenAI 形态）provider 的 `/v1/models` 时，请求带了
-    `anthropic-version` 头——与"非官方分支不注入 Claude 专用参数"相抵（待裁决的候选发现）。
-  - UI：用量面板里有「额度 · PR5 STUB」区（第三方 provider 额度，失败时显示"额度接口请求失败"）；
-    全页没有"额度暂不可用"、也没有 `/usage` 入口。
 
 ## 合同歧义（原样交回主裁决，未自行定夺）
 

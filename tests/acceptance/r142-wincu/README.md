@@ -12,44 +12,6 @@
 **产品代码一行都没改**(方案 §6.1 也把 `CCGUI_CU_PLATFORM` 这个产品钩子去掉了)。
 所以本套件的结论只对"分派逻辑"有效,不能读成"Windows 上验过了"。
 
-## 跑法
-
-```sh
-cd tests/acceptance/r142-wincu
-./run-isolated.sh --platform win32                 # HTTP:W-01..W-06(6 passed)
-./run-isolated.sh --platform win32 --no-venv -g W-06   # 单独验「准备环境」(W-06 自带清运行时前置,两种配置都能跑)
-./run-isolated.sh --platform win32 --no-venv --ui -g 'U-0[1-4]'   # UI:U-01..U-04
-./run-isolated.sh --platform darwin -g W-D         # macOS 反向守卫 W-D01..W-D03
-./run-isolated.sh --platform darwin --ui -g U-05   # mac UI 一字不改
-./run-isolated.sh --platform linux --ui -g U-06    # 不支持平台的占位卡
-```
-
-> UI 那几遍建议带 `--no-venv`:U-03 要的是"缓存说 UIA 不可用"的确定态,而**运行时已就绪 + 缓存缺失**
-> 时产品会发起异步补偿探测(§2.5②),会和 U-03 写的缓存抢;空运行时下没有这个竞争。
-
-**端口**:本套件用 **7200-7299**。6700-6999 归另一个代理的 r140 套件(2026-10-01 起在跑),
-不抢;用户实例 6677 / 6689 硬拒。杀进程只按记录下来的 pid。
-
-## 用例与"修前红不红"
-
-| ID | 测什么 | 修前 |
-|---|---|---|
-| W-01 | Windows 上 `supported=true`(卡片不再被 `MCPPanel.jsx:35` 隐藏) | 红 |
-| W-02 | 顶层 `appIdKind`/`inputMode`/`uiaReady` 齐备,且没塞进 `capabilities` | 红 |
-| W-03 | win32 能力表:foreground 三件套在、unsupported 带 reason、无 mac 借口 | 红 |
-| W-04 | win32 doctor:`accessibility=not-applicable`、有 dpi/integrity/uia、不误报 CU_PERMISSION_REQUIRED | 红 |
-| W-05 | `not-applicable` 只出现在 doctor,**不许进 capabilities** | 绿(边界守卫;现在两边都没有) |
-| W-06 | `POST /prepare` → runtimeReady/uiaReady/inputMode 三连 | 红 |
-| W-D01 | darwin 能力表逐字节不变 | 绿 |
-| W-D02 | darwin 的 `/status` 不带 win32 专属字段 | 绿 |
-| W-D03 | darwin 的 doctor 判据**不许**被放宽(仍 CU_PERMISSION_REQUIRED) | 绿 |
-| U-01 | 卡片必须存在(任何平台都不许整张消失) | 红 |
-| U-02 | win32 副标题按 inputMode 写实话 | 红 |
-| U-03 | win32 降级提示条:消息投递档说清"浏览器类大概率无效" | 红 |
-| U-04 | win32 且运行时未就绪 → 「准备环境」按钮 + 真打 POST /prepare | 红 |
-| U-05 | mac 副标题逐字不变、**没有**准备按钮、没有提示条 | 绿 |
-| U-06 | 不支持的平台显示"当前平台…不支持"占位(linux 那遍) | 红 |
-
 ## 需要的 DOM 锚点(目前产品里没有,属接口要求)
 
 - `data-testid="cu-card-subtitle"` —— 桌面操控卡的第二行副标题(§4.2 按 inputMode 改写的那句)。

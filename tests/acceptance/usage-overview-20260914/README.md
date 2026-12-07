@@ -4,28 +4,6 @@
 都要等 40 秒。根因是 `usage-stats.js` 的缓存只在内存 + 冷路径无合流 + 预热与首次打开互相踩。
 本套件只按 BRIEF 的判据写,**不看实现**(修法只动 `usage-stats.js` + 两处前端,黑盒口径)。
 
-## 怎么跑
-
-```sh
-cd tests/acceptance/usage-overview-20260914
-
-./run-isolated.sh          # U1~U7 + U10(合成夹具,整套约 70 秒)
-./run-isolated.sh --ui     # UI-1/UI-2(浏览器层,约 10 秒;前提见下)
-./run-isolated.sh --real   # U8(只读软链真实 ~/.claude/projects,约 1~2 分钟,会真读 6GB+)
-./run-isolated.sh --u9     # U9(回归既有三个套件;在 /tmp 复印件里跑,不动原目录)
-```
-
-`--ui` 跑的是**构建产物**(浏览器加载 `client/dist`,不是源码),所以改了前端之后要先:
-
-```sh
-cd client && npx vite build     # 只要 client/dist 比 client/src 旧,ui-runtime.mjs 会当场报环境错
-```
-
-端口:自动从 6700 起挑空闲,**硬拒用户正在用的 6677 / 6689**(`resolvePort` 里断言,
-脚本里再拒一次)。`HOME` 一律指到本套件 `.artifacts/runtime-data/home*`;
-除 U8 的只读软链外,不写用户的 `~/.claude`、`~/.claude-gui` 一个字节。
-杀进程只按记录下来的 pid(`process.kill(pid)`),没有 `pkill -f` 这类按名字杀的写法。
-
 ## 夹具
 
 - 合成夹具 1036 个 jsonl / 12.3MB(24 项目 × 43 会话 + 4 个子代理转写),生成 0.19 秒,

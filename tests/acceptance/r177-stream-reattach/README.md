@@ -2,18 +2,6 @@
 
 验什么:发出消息后,命令行要过几秒才开口。这期间切到别的会话再切回,回复正文应当和不切走时一样实时显示、逐片段增长;之后再切换不重复、不缺少;点停止后已显示的内容保留;启动失败后不残留「正在输出」。只通过页面观测(`[data-cgui="message-list"]` 里 `片段\d{4}` 的个数、`[data-cgui="stop-btn"]`、`[data-cgui="session-row"]`),不碰内部模块。
 
-## 怎么跑
-
-```sh
-bash tests/acceptance/r177-stream-reattach/run-isolated.sh                     # 全量:WebKit 全部 S1~S11 + Chromium 的 S1/S2/S3
-bash tests/acceptance/r177-stream-reattach/run-isolated.sh --project=webkit    # 只跑 WebKit
-bash tests/acceptance/r177-stream-reattach/run-isolated.sh --grep 'S6 '        # 额外参数原样转给 playwright
-R177_HOLD=1 bash tests/acceptance/r177-stream-reattach/run-isolated.sh         # 只起隔离实例不跑用例(调试用)
-```
-
-整套约 10 分钟,输出建议存文件:`... > tests/acceptance/r177-stream-reattach/.artifacts/full.log 2>&1`。
-不要同时跑两份,也不要和别的验收套件同时跑。
-
 ## 隔离
 
 - 端口:后端 6793、开发服务器 6794(写死,启动前 `lsof` 确认空闲,被占就退出;硬拒 6677 / 6689 / 6710 / 8798 / 8799)。
@@ -47,18 +35,10 @@ R177_HOLD=1 bash tests/acceptance/r177-stream-reattach/run-isolated.sh         #
 
 `openedAt`(开口时刻,即 T0)、`chunksEmitted`(已输出片段数)、`interruptedAtChunks`(被打断时已输出片段数,否则 null)、`ended`(回合已收尾)、`exitedAt`(启动失败模式下的退出时刻)。
 
-## 用例收场(abort 文件)
-
-每个用例结束后(`afterEach`)往 `.../fake-claude/abort-<工作区目录名>` 放一个文件,假命令行看到就把当前回合尽快正常收尾(不算打断)。原因:上一个用例遗留的长回合不结束时,后端起不来下一个用例的命令行(实测:紧接着的用例 20 秒内夹具不开口)。
-
 ## 假命令行的两个实测发现
 
 - 新会话(不是 `--resume` 起的)第一次落盘时,假命令行先写一行 `summary`。没有这一行时,一个正在跑第一回合、会话文件里只有用户消息和思考块的新会话,刷新后侧栏也不列出(实测到 T0+40 秒都不列;回合结束、有了完整助手消息后才列)。加了 summary 行后,T0+3 秒的刷新就能列出。
 - 发出消息后一直停在乙(S2 的做法),有时消息要等点回甲才真正送到命令行:S2 偶发「切走 16 秒夹具未开口,点回甲后约 8.2 秒才开口」。S2 把这种情况当作断言失败并打印 `[S2 诊断]`。
-
-## 用例
-
-S1~S11 与接口文件行为清单一一对应,用例名以编号开头。S11(只在 WebKit 跑)验排队中的消息不被打乱:会话甲发 A,发起请求发出 0.3 秒后依次点「入队」入 B、C(各带独有标记),开口前切到乙、2 秒后切回;从点回起到 T0+10 秒,每次读页面排队项都恰好两条且顺序 B、C,全程 `POST /api/chat` 只有 A 那一次,T0 后 6 秒内片段数 ≥ 20。另有只打印不断言的 `[S11 诊断]`:点回后每 2 秒的「排队项顺序/发起对话累计次数/页面片段数」。S5、S10 用 400 片段版(用例名里写明,期望值 400)。S1、S3 另有只打印不参与断言的诊断输出(`[S1 诊断]`、`[S3 诊断]`):S1 是 T0 起每 2 秒的「页面片段数/夹具已输出数」,读到 T0 后 24 秒;S3 是 N、切回后 2 秒时的页面片段数和夹具已输出数。
 
 ## 没覆盖
 
