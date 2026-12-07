@@ -2,15 +2,17 @@
 // 范围:Zustand 5 的 useStore / useXsStore 等(名字形如 use…Store)的选择器,useSyncExternalStore 的快照函数(第 2、3 个参数)。
 // 后果:选择器每次返回新数组 / 新对象 / 新函数,React 判定快照不稳定 → 无限重渲染(生产构建报 #185)→ 整页白屏,控制台没有别的线索。
 // 判断:找出选择器函数会返回的每个表达式(块体里的每个 return,嵌套函数里的不算),沿 || ?? &&、三元、可选链、逗号表达式、
-// 赋值、TypeScript 的类型断言、选择器内部的局部变量(声明时的初值和之后每一次直接赋值),以及同一文件里声明的辅助函数
-// 逐层往下看;任一分支是数组 / 对象 / 函数 / 类字面量、new、JSX,或已知返回新数组 / 新对象的调用,就报。
+// 赋值、TypeScript 的类型断言、选择器内部的局部变量与选择器自己的参数(声明时的初值、默认值含解构里的、之后每一次直接
+// 赋值),以及同一文件里声明的辅助函数逐层往下看;任一分支是数组 / 对象 / 函数 / 类字面量、new、JSX,或已知返回新数组 /
+// 新对象的调用,就报。
 // Object.freeze / seal / preventExtensions 原样返回参数,按包住的值判断。
 // 选择器可以是行内函数、useCallback 包的函数,或同一文件里声明的函数,外面包一层类型断言也照样查;钩子本身带断言
 // (如 (useStore as T)(..)、useStore!(..))同样查。useShallow(..) 包过的不查(它按浅比较判断变化)。
 // 查不到:从别的文件导入的函数(规则一次只看一个文件)、对象上的方法(如 s.getList())、TypeScript 里只有 declare 声明的函数、
-// useMemo 包的或从参数传入的选择器,以及局部变量经解构赋值或循环得到的值。
+// useMemo 包的或从参数传入的选择器,以及声明之后再用解构赋值写入局部变量的值(如 [a] = [..])。
 // 已知误报:字符串的 slice / concat 返回原始值,也会被报(没有类型信息分不出接收者是不是字符串);按输入缓存结果的选择器写成
-// return (cache = …) 也会被报(看不出前面有没有「输入没变就返回 cache」的判断)。确属这两种时就地注明:
+// return (cache = …) 也会被报(看不出前面有没有「输入没变就返回 cache」的判断);局部变量不看执行顺序,只要选择器里有一处
+// 把它赋成新值,返回它的每一处都报;全大写的常量调用 .from(..) / .of(..)(如 ITEMS.from(..))也按类判断。确属这几种时就地注明:
 //   // eslint-disable-next-line local/stable-store-selector -- 字符串的 slice 返回原始值
 
 const HOOK = /^use\w*Store$/;
@@ -33,7 +35,8 @@ const NEW_REF_STATIC = {
 };
 // Object 上原样返回第一个参数的静态方法:按包住的值判断,Object.freeze({..}) 每次是新对象,Object.freeze(s.cfg) 不是
 const OBJECT_PASS_THROUGH = new Set(['freeze', 'seal', 'preventExtensions']);
-// 类(首字母大写)上的这两个静态方法都构造新实例,如 Array.from(..)、Uint8Array.of(..);s.from(..) 这类小写接收者是普通对象的方法,不算
+// 类(首字母大写)上的这两个静态方法都构造新实例,如 Array.from(..)、Uint8Array.of(..);s.from(..) 这类小写接收者是普通对象的方法,不算。
+// 全大写的常量也会被当成类(见开头已知误报):宁可多报,漏报的后果是白屏
 const STATIC_FACTORIES = new Set(['from', 'of']);
 const CLASS_NAME = /^[A-Z]/;
 // 直接调用就返回新值的全局函数
@@ -147,16 +150,18 @@ export default {
       return NEW_REF_METHODS.has(name);
     };
 
-    // 选择器内部声明的局部变量:看声明时的初值,以及之后每一次直接赋值(=、||=、&&=、??=;+= 这类得到原始值,不算)。
-    // 解构赋值、循环变量的值是已有数据里的元素,不算。外层的变量(如模块级的 EMPTY)本身就是稳定引用
+    // 选择器内部的局部变量与选择器自己的参数:看声明时的初值、默认值(含解构里的,取不到值时每次新建),以及之后每一次
+    // 直接赋值(=、||=、&&=、??=;+= 这类得到原始值,不算)。解构出的值、循环变量是已有数据里的元素,不算。
+    // 外层的变量与参数(如模块级的 EMPTY、组件的 props)在一次渲染里是同一个引用,不算。不看执行顺序(见开头已知误报)
     const localMakesNewRef = (identifier, fn, depth) => {
       const variable = findVariable(identifier);
       const def = variable?.defs[0];
-      if (!def || def.type !== 'Variable' || def.node.id.type !== 'Identifier') return false;
+      if (!def || (def.type !== 'Variable' && def.type !== 'Parameter')) return false;
       if (def.node.range[0] < fn.range[0] || def.node.range[1] > fn.range[1]) return false;
       return variable.references.some((ref) => {
         const { parent } = ref.identifier;
         if (parent.type === 'VariableDeclarator' && parent.id === ref.identifier) return makesNewRef(parent.init, fn, depth + 1);
+        if (parent.type === 'AssignmentPattern' && parent.left === ref.identifier) return makesNewRef(parent.right, fn, depth + 1);
         if (parent.type === 'AssignmentExpression' && parent.left === ref.identifier) {
           return ASSIGN_OPERATORS.has(parent.operator) && makesNewRef(parent.right, fn, depth + 1);
         }

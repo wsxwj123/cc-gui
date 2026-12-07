@@ -120,6 +120,15 @@ const MUST = [
   { name: 'Map.groupBy', body: 'useStore((s) => Map.groupBy(s.items, (x) => x.kind));' },
   { name: '原地修改状态也报:fill', body: 'useStore((s) => s.list.fill(0));' },
   { name: '原地修改状态也报:copyWithin', body: 'useStore((s) => s.list.copyWithin(0, 1));' },
+  // 默认值:取不到值时每次新建
+  { name: '声明里解构的默认值是新数组', body: 'useStore((s) => { const { list = [] } = s; return list; });' },
+  { name: '数组解构的默认值是新对象', body: 'useStore((s) => { const [first = {}] = s.list; return first; });' },
+  { name: '参数解构的默认值是新数组', body: 'useStore(({ items = [] }) => items);' },
+  { name: '第二个参数的默认值是新数组', body: 'useStore((s, extra = []) => extra);' },
+  { name: 'tsx:参数解构带类型注解的默认值', body: 'useStore(({ items = [] }: { items?: string[] }) => items);', file: TSX },
+  // 已知误报(规则开头写明;确属误报时就地注明豁免)
+  { name: '已知误报:局部变量不看执行顺序', body: 'useStore((s) => { let x = s.a; if (s.c) { x = []; return x.length; } return x; });' },
+  { name: '已知误报:全大写常量的 from', body: 'useStore((s) => ITEMS.from(s.k));', top: 'const ITEMS = { from: (x) => x };' },
 ].map((c) => ({ rule: RULE, expect: 1, ...c }));
 
 const MUST_NOT = [
@@ -162,6 +171,9 @@ const MUST_NOT = [
   // 包装调用与静态工厂
   { name: 'Object.freeze 包状态里已有的对象', body: 'useStore((s) => Object.freeze(s.cfg));' },
   { name: '小写接收者的 from 是普通方法', body: 'useStore((s) => s.from(k));' },
+  // 默认值是原始值;外层函数参数的默认值在一次渲染里是同一个引用
+  { name: '解构的默认值是原始值', body: 'useStore((s) => { const { n = 0 } = s; return n; });' },
+  { name: '外层函数参数的默认值不算', body: 'useStore((s) => s.x);', top: 'function Outer({ useStore, fallback = [] }) { return useStore((s) => fallback); }' },
 ].map((c) => ({ rule: RULE, expect: 0, ...c }));
 
 const DIALOG = [];
@@ -178,7 +190,14 @@ DIALOG.push({ name: 'tsx:window.alert', body: "window.alert('x');", rule: 'no-re
 
 const failures = [];
 for (const c of [...MUST, ...MUST_NOT, ...DIALOG]) {
-  const messages = lint(c);
+  let messages;
+  try {
+    messages = lint(c);
+  } catch (error) {
+    // 规则在这条写法上抛错(如递归不收敛、碰到没有函数体的节点)也算这条失败,并指明是哪一条
+    failures.push(`✗ [${c.rule}] ${c.name}:规则抛错:${String(error?.message).split('\n')[0]}\n    ${c.body}`);
+    continue;
+  }
   // 解析失败、没有配置命中这个文件(ruleId 为空),或探针代码触发了别的规则,都说明探针本身不成立
   const broken = messages.filter((m) => m.fatal || !m.ruleId || m.ruleId !== c.rule);
   const hits = messages.filter((m) => m.ruleId === c.rule);
