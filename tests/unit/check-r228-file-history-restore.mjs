@@ -222,6 +222,8 @@ await check('会话工作目录 = 第一条带 cwd 的记录(cwdFromHead),中途
 // 第一条记录的 cwd 是启动目录,模型 `cd sub` 之后的记录 cwd 是子目录;登记以启动目录为基准(a.txt、sub/a.txt、new.txt),都带
 // realParentDir。启动目录与子目录里各有一个 a.txt;new.txt 是这一轮在启动目录里新建的,子目录里另有一个没登记的同名 new.txt。
 // 另有一条不带 realParentDir 的相对登记 b.txt(子目录里也有一个没登记的 b.txt)和一条绝对路径登记 abs.txt。
+// 最后一组(c.txt)验证「相对路径带 realParentDir 时按 realParentDir + 文件名定位」:这条登记的相对路径不以会话工作目录为基准
+// (例如那一轮的命令行是在子目录里续接的),只按会话工作目录展开会错配到启动目录里的同名文件。
 await check('会话中途换目录:启动目录与子目录里的同名文件各自恢复、新建的删除、互不影响;不带 realParentDir 的按启动目录展开', async () => {
   const ws = path.join(tmp, 'midcd', 'ws');
   const sub = path.join(ws, 'sub');
@@ -251,9 +253,9 @@ await check('会话中途换目录:启动目录与子目录里的同名文件各
     { type: 'file-history-snapshot', messageId: NEXT, snapshot: { messageId: NEXT, trackedFileBackups: {}, timestamp: T }, isSnapshotUpdate: false },
     msg('user', NEXT, A3, sub, '下一轮'),
   ];
-  // 前提:最后一条带 cwd 的是子目录,第一条是启动目录
+  // 前提:最后一条带 cwd 的是子目录,第一条是启动目录(这里不调 cwdFromHead,改动前的代码上本条也只因 planFileRestore 而红)
   assert.equal(br.sdkDirOf(records), sub);
-  assert.equal(rd.cwdFromHead(records), ws);
+  assert.equal(records.find((r) => typeof r?.cwd === 'string' && r.cwd).cwd, ws);
   const at = (f) => path.join(ws, f);
   const now = { 'a.txt': 'a1', 'sub/a.txt': 'sa1', 'new.txt': 'n1', 'sub/new.txt': 'keep', 'b.txt': 'b1', 'sub/b.txt': 'sb', 'abs.txt': 'abs1' };
   for (const [f, c] of Object.entries(now)) fs.writeFileSync(at(f), c);
@@ -280,6 +282,16 @@ await check('会话中途换目录:启动目录与子目录里的同名文件各
     assert.equal((await restore(s, TURN, at(f), { preview })).code, 'FILE_BACKUP_MISSING', f);
     assert.equal(read(at(f)), now[f], f);
   }
+  records.splice(records.length - 3, 0, delta('c.txt', bk('c.txt', 'sc0', sub)));
+  fs.writeFileSync(at('sub/c.txt'), 'sc1');
+  fs.writeFileSync(at('c.txt'), 'c-root');
+  const pc = await plan(s, TURN, at('sub/c.txt'));
+  assert.equal(pc.ok, true, JSON.stringify(pc));
+  assert.deepEqual([pc.plan.target, pc.plan.realParentDir], [at('sub/c.txt'), sub]);
+  assert.deepEqual(await restore(s, TURN, at('sub/c.txt'), { preview: [at('sub/c.txt')] }), { ok: true, action: 'restored' });
+  assert.equal(read(at('sub/c.txt')), 'sc0');
+  assert.equal((await restore(s, TURN, at('c.txt'), { preview: [at('c.txt')] })).code, 'FILE_BACKUP_MISSING');
+  assert.equal(read(at('c.txt')), 'c-root');
 });
 
 await check('备份名不合格、备份不在、备份是链接或目录、备份目录是链接 → 404,不读不写', async () => {
