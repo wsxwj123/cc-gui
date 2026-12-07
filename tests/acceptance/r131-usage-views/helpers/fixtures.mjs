@@ -11,7 +11,7 @@ export const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)
 export const WORKTREE = path.resolve(suiteDir, '..', '..', '..');
 export const suitePath = (...p) => path.join(suiteDir, ...p);
 export const dataRoot = () => process.env.R131_DATA_ROOT || suitePath('.artifacts', 'runtime-data');
-/** 断外网预载(复用 r128 的 helper,file:// URL 形式塞进 NODE_OPTIONS)。 */
+/** 断外网预载(tests/unit/q8-helpers/no-outbound.mjs,原是 r128 套件的辅助文件;file:// URL 形式塞进 NODE_OPTIONS)。 */
 export const noOutboundUrl = () => pathToFileURL(path.join(WORKTREE, 'tests', 'unit', 'q8-helpers', 'no-outbound.mjs')).href;
 export const TZ = 'Asia/Shanghai';
 

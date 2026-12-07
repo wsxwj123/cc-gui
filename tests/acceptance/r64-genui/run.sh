@@ -22,4 +22,8 @@ if [ "${1:-}" = browser ]; then
   exec npx playwright test -c "$SUITE_DIR/browser/playwright.config.js" "$@"
 fi
 
+if [ "$#" -gt 0 ]; then
+  echo "纯逻辑部分不收参数(收到:$*);浏览器部分的参数写在 browser 之后,例如 run.sh browser b04" >&2
+  exit 2
+fi
 exec "$NODE" "$SUITE_DIR/run-all.mjs"

@@ -7,6 +7,7 @@
 // 只算 git 跟踪的文件,与提交内容一致,不受本机运行留下的目录影响。tests/acceptance/ 根目录下的散文件不属于任何套件。
 // 几个套件共用的辅助文件不要单独占一个套件目录,放到 tests/unit/q8-helpers/ 这类共用位置。
 // 用法: node tests/unit/check-acceptance-suite-entry.mjs
+// 退出码:0 每个套件都有入口;1 有套件缺入口(逐个列出);2 自检失败或无法枚举套件(不在 git 仓库里等)。
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -45,8 +46,14 @@ for (const [files, readReadme, want] of SELF_CHECK) {
   if (got !== want) { console.error(`自检失败:${JSON.stringify(files)} 应判为 ${want},实际 ${got}`); process.exit(2); }
 }
 
-const tracked = execFileSync('git', ['ls-files', '-z', '--', PREFIX], { cwd: ROOT, encoding: 'utf8' })
-  .split('\0').filter(Boolean);
+let tracked;
+try {
+  tracked = execFileSync('git', ['ls-files', '-z', '--', PREFIX], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    .split('\0').filter(Boolean);
+} catch (e) {
+  console.error(`在 ${ROOT} 运行 git ls-files 失败,无法枚举套件:${String(e.stderr || e.message).trim().split('\n')[0]}`);
+  process.exit(2);
+}
 const suites = new Map(); // 套件名 → 根目录下的文件名
 for (const path of tracked) {
   const [suite, ...inner] = path.slice(PREFIX.length).split('/');
