@@ -41,11 +41,16 @@ test('B5 运行中切换监听地址且新地址被占:回退到原地址继续�
     const rs = await postJson(`http://127.0.0.1:${port}/api/restart`, {});
     assert.equal(rs.status, 200, 'POST /api/restart 应返回 200');
     assert.equal(rs.json?.relistening, true, `restart 响应的 relistening 应为 true,实际 ${JSON.stringify(rs.json)}`);
-    assert.equal(await pollHealth(port, 10000), 200, '切换失败后 10 秒内原地址 127.0.0.1 应恢复服务(health 200)');
+    // 先后顺序:restart 返回时切换尚未发生(原地址仍在服务),health 与进程状态必须在切换日志之后判
+    // ① restart 返回后 10 秒内,日志先后出现两行切换日志(两行都出现才进入后续判定)
+    await waitFor(() => b.all().includes('relisten to 0.0.0.0 failed') && b.all().includes('reverting to 127.0.0.1'), 10000);
+    assert.ok(b.all().includes('relisten to 0.0.0.0 failed'), `10 秒内日志应含 "relisten to 0.0.0.0 failed",实际:${b.all()}`);
+    assert.ok(b.all().includes('reverting to 127.0.0.1'), `10 秒内日志应含 "reverting to 127.0.0.1",实际:${b.all()}`);
+    // ② 两行都出现之后,5 秒内原地址 health 返回 200(连接被拒 / 被重置继续重试)
+    assert.equal(await pollHealth(port, 5000), 200, '切换失败日志出现后 5 秒内原地址 127.0.0.1 应恢复服务(health 200)');
+    // ③ 拿到 200 之后进程仍在运行
     assert.equal(alive(b), true, `进程应仍在运行,exit=${JSON.stringify(b.exit)}`);
-    await waitFor(() => b.all().includes('reverting to 127.0.0.1'), 3000);
-    assert.ok(b.all().includes('relisten to 0.0.0.0 failed'), `日志应含 "relisten to 0.0.0.0 failed",实际:${b.all()}`);
-    assert.ok(b.all().includes('reverting to 127.0.0.1'), '日志应含 "reverting to 127.0.0.1"');
+    // ④ 日志不含 [uncaughtException];crash.log 有 stack 含 EADDRINUSE 的行
     assert.ok(!b.all().includes('[uncaughtException]'), '日志不应出现 [uncaughtException]');
     await waitFor(() => crashHas(readCrashLines(b.home), 'EADDRINUSE'), 3000);
     const rows = readCrashLines(b.home);
