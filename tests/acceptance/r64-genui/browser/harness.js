@@ -112,16 +112,45 @@ async function waitPortFree(port, timeoutMs = 60_000) {
   throw new Error(`测试端口 ${TEST_PORTS.join('、')} 全被占着。若有残留的测试后端先清掉再跑;绝不要去动 6677(本机正式版)等受保护端口。`);
 }
 
+/** server/index.js 只在 listen 成功的回调里打印这一行:日志里有它,端口上那份后端才是自己起的。 */
+const READY_MARK = 'cc-gui server READY';
+/**
+ * 本端口被占时后端日志里的两种写法:server/index.js 自己的 EADDRINUSE 分支「Port N already in use」;
+ * 以及实际走到的那条——ws 库先把 http server 的 error 转发给没挂 error 监听的 WebSocketServer,
+ * 抛出后被全局 uncaughtException 接住,打印「listen EADDRINUSE: address already in use <地址>:N」,
+ * 进程不退出、也不监听。所以只能看日志认,不能等退出码。
+ */
+const portTakenRe = (port) => new RegExp(`Port ${port} already in use|EADDRINUSE[^\\n]*:${port}\\b`);
+
+/** 关掉自己起的后端:先 SIGTERM,3 秒没退再 SIGKILL。 */
+async function killProc(proc) {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  proc.kill('SIGTERM');
+  await new Promise((r) => { proc.once('exit', r); setTimeout(r, 3000); });
+  if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+}
+
 async function waitHealthy(port, proc, timeoutMs = 30_000) {
   const t0 = Date.now();
   let lastErr = '';
   while (Date.now() - t0 < timeoutMs) {
+    if (portTakenRe(port).test(proc.__log)) {
+      const err = new Error(`端口 ${port} 已被别的后端占用`);
+      err.portTaken = true;
+      throw err;
+    }
     if (proc.exitCode !== null) throw new Error(`后端进程提前退出(code=${proc.exitCode})，日志:\n${proc.__log.slice(-4000)}`);
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/api/health`);
-      if (r.ok) return await r.json().catch(() => ({}));
-      lastErr = 'HTTP ' + r.status;
-    } catch (e) { lastErr = String(e.message || e); }
+    // 先看自己这份进程有没有打印 READY,再查健康:同一个端口上若是别的 worker 先起的后端,
+    // 自己这份绑定失败、退出之前,健康检查照样能通,只看健康会把别人的后端当成自己的。
+    if (proc.__log.includes(READY_MARK)) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/api/health`);
+        if (r.ok) return await r.json().catch(() => ({}));
+        lastErr = 'HTTP ' + r.status;
+      } catch (e) { lastErr = String(e.message || e); }
+    } else {
+      lastErr = '自己起的这份后端还没打印 READY';
+    }
     await new Promise((r) => setTimeout(r, 250));
   }
   throw new Error(`后端 30 秒没起来(${lastErr})。日志:\n${proc.__log.slice(-4000)}`);
@@ -137,19 +166,26 @@ export const TEST_PORTS = [6703, 6704, 6705, 6706, 6707, 6708, 6709];
 
 export async function startApp(workerIndex) {
   // playwright 在用例失败后会换 worker,workerIndex 一路涨;所以不按序号取模死绑端口,
-  // 而是从 workerIndex 对应的位置开始,挑第一个当前空着的端口。端口比 worker 多,
-  // 正常不会撞;真撞上了 waitPortFree 会等,等不到就报一句人话。
+  // 而是从 workerIndex 对应的位置开始,挑第一个当前空着的端口。端口比 worker 多,正常不会撞;
+  // 全占满了 waitPortFree 会等,等不到就报一句人话。
+  // 几个新 worker 同时起来时(前一批 worker 同时收尾),可能都看见同一个端口空着、都在上面起后端:
+  // 后起的那份绑定失败退出,launchOn 认得出来(见 waitHealthy),这里换下一个空端口重来。
   const start = workerIndex % TEST_PORTS.length;
   const order = [...TEST_PORTS.slice(start), ...TEST_PORTS.slice(0, start)];
-  let port = null;
-  for (const p of order) {
-    const busy = await fetch(`http://127.0.0.1:${p}/api/health`).then(() => true).catch(() => false);
-    if (!busy) { port = p; break; }
+  for (let round = 0; round < 2; round++) {
+    for (const port of order) {
+      const busy = await fetch(`http://127.0.0.1:${port}/api/health`).then(() => true).catch(() => false);
+      if (busy) continue;
+      const app = await launchOn(port);
+      if (app) return app;   // null:这个端口刚被同时起来的另一份后端占走
+    }
+    if (round === 0) await waitPortFree(order[0]);   // 全占满了才等,正常跑不到这一步
   }
-  if (port === null) {
-    port = order[0];
-    await waitPortFree(port);   // 全占满了才等,正常跑不到这一步
-  }
+  throw new Error(`测试端口 ${TEST_PORTS.join('、')} 上起后端都没成功(空出来的端口又被别的后端占走)。若有残留的测试后端先清掉再跑;绝不要去动 6677(本机正式版)等受保护端口。`);
+}
+
+/** 在指定端口起一份隔离后端。端口被同时起来的另一份抢先占了:清掉临时目录、返回 null;其他失败照常抛出。 */
+async function launchOn(port) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), `cgui-r64-home-${port}-`));
   // realpath 是必须的:macOS 上 /var 是指向 /private/var 的软链,mkdtemp 返回 /var/... ,
   // 而子进程里的 process.cwd() 拿到的是解析后的 /private/var/... —— 两者编码出**不同**的
@@ -196,16 +232,22 @@ export async function startApp(workerIndex) {
   proc.stderr.on('data', (b) => { proc.__log += b; });
   fs.mkdirSync(path.join(home, 'fake-claude'), { recursive: true });
 
-  const health = await waitHealthy(port, proc);
+  let health;
+  try {
+    health = await waitHealthy(port, proc);
+  } catch (e) {
+    await killProc(proc);   // 没起来或端口被占的那份别留着(端口被占时它不会自己退出)
+    rmrf(home); rmrf(cwd);
+    if (e.portTaken) return null;
+    throw e;
+  }
   return {
     port, home, cwd, proc, health,
     baseURL: `http://127.0.0.1:${port}`,
     ctlDir: path.join(home, 'fake-claude'),
     projectDir: path.join(home, '.claude', 'projects', encodeProjectDir(cwd)),
     async stop() {
-      proc.kill('SIGTERM');
-      await new Promise((r) => { proc.once('exit', r); setTimeout(r, 3000); });
-      if (proc.exitCode === null) proc.kill('SIGKILL');
+      await killProc(proc);
       rmrf(home); rmrf(cwd);
     },
   };

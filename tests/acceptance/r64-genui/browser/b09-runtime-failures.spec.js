@@ -89,8 +89,15 @@ test('B106 mermaid 输出没通过安全校验：绝不渲染那段 SVG', async 
   await modelSays(page, app, fence({ items: [{ type: 'mermaid', code: evil }] }), { box });
   const block = page.getByTestId(TID.block).first();
   await block.waitFor({ timeout: 20_000 });
-  const html = await block.innerHTML();
-  expect(html, '注入片段绝不能进 DOM').not.toContain('onerror=');
+  // 引擎加载期间按约定显示 <pre> 源码 + 渲染中…,源码文字里本来就有 onerror= 字样(是文字,不是元素属性);
+  // 所以等渲染有了结果再查,查的是页面上有没有哪个元素真的带着 on* 事件属性。
+  const node = block.getByTestId(TID.node('mermaid'));
+  await node.waitFor({ timeout: 20_000 });
+  await expect(node, '引擎加载完、有了渲染结果').not.toContainText(COPY.mermaidLoading, { timeout: 20_000 });
+  const withHandlers = await block.evaluate((el) => [...el.querySelectorAll('*')]
+    .filter((n) => [...n.attributes].some((a) => /^on/i.test(a.name)))
+    .map((n) => n.outerHTML.slice(0, 120)));
+  expect(withHandlers, '注入的事件属性绝不能落到页面元素上').toEqual([]);
   expect(consoleText(page)).not.toMatch(/alert/i);
 });
 
