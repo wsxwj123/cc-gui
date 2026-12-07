@@ -3,8 +3,11 @@
 // 系统确认框 / 提示框 / 输入框(no-restricted-globals / no-restricted-properties)。
 // 原样加载 client/eslint.config.js,逐条检查「必须报」与「不许报」的写法:规则被改弱(漏报)或改宽(误报)都会失败。
 // file 指向 .ts / .tsx 的用例走 ts/tsx 规则块(TypeScript 解析器),证明那个块同样启用了这两类规则。
-// 无 client/node_modules(裸检出)时明确跳过并打印,不静默转绿。
+// 覆盖面:逐个检查 client/src 下被 git 跟踪的代码文件(.js / .jsx / .mjs / .ts / .tsx 等),每个都要被规则块覆盖,
+// 上面两类规则与 react-hooks/rules-of-hooks 都要生效(js 系另有 no-undef);规则块的匹配范围漏掉某类文件时失败。
+// 无 client/node_modules(裸检出)时明确跳过并打印,不静默转绿;枚举不到文件时退出码 2。
 // node tests/unit/check-eslint-store-selector.mjs
+import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -209,7 +212,55 @@ for (const c of [...MUST, ...MUST_NOT, ...DIALOG]) {
   if (problems.length) failures.push(`✗ [${c.rule}] ${c.name}:${problems.join(';')}\n    ${c.body}`);
 }
 
+// 覆盖面。ESLint 默认会检查 .js / .mjs / .cjs:规则块的 files 没列到的这类文件只套默认配置,零条规则生效
+// (src/genui/contract.mjs 曾经如此);.ts / .mts 这类默认不查的类型没列到时,Linter 报「没有匹配的配置」。两种都算失败。
+// 确实不该检查的文件写进 EXEMPT(相对 client 的路径)并注明原因。
+const EXEMPT = new Set([]);
+const CODE_FILE = /\.[cm]?[jt]sx?$/;
+const TS_FILE = /\.[cm]?tsx?$/;
+let tracked;
+try {
+  tracked = execFileSync('git', ['ls-files', '-z', '--', 'src'], { cwd: CLIENT, encoding: 'utf8' })
+    .split('\0').filter((f) => CODE_FILE.test(f) && !EXEMPT.has(f));
+} catch (e) {
+  console.log(`✗ 覆盖面:git ls-files 失败,无法枚举 client/src 下的文件(${String(e.message).split('\n')[0]})`);
+  process.exit(2);
+}
+if (!tracked.length) {
+  console.log('✗ 覆盖面:client/src 下没有枚举到被 git 跟踪的代码文件');
+  process.exit(2);
+}
+// 一处条件里调用的钩子、一个返回新数组的选择器、一次系统确认框;js 系文件再加一个未定义的名字
+const COVERAGE_BODY = [
+  "import { useEffect } from 'react';",
+  'export function Probe({ useStore, cond }) {',
+  '  if (cond) useEffect(() => {}, []);',
+  '  useStore((s) => s.list || []);',
+  "  confirm('x');",
+  '  return null;',
+  '}',
+  '',
+].join('\n');
+const coverageByExt = {};
+for (const file of tracked) {
+  const ts = TS_FILE.test(file);
+  const expected = ['react-hooks/rules-of-hooks', RULE, 'no-restricted-globals', ...(ts ? [] : ['no-undef'])];
+  const messages = linter.verify(COVERAGE_BODY + (ts ? '' : '__lint_probe_undefined__;\n'), config, { filename: join(CLIENT, file) });
+  const problems = [];
+  const broken = messages.filter((m) => m.fatal || !m.ruleId || !expected.includes(m.ruleId));
+  if (broken.length) problems.push(`探针触发了别的问题:${broken.map((m) => `${m.ruleId || '(无规则)'} ${m.message}`).join(' | ')}`);
+  for (const rule of expected) {
+    const hits = messages.filter((m) => m.ruleId === rule);
+    if (hits.length !== 1 || hits[0].severity !== 2) problems.push(`${rule} 应报 1 处 error,实际 ${hits.length} 处`);
+  }
+  if (problems.length) failures.push(`✗ [覆盖面] ${file}:${problems.join(';')}`);
+  const ext = file.slice(file.lastIndexOf('.'));
+  coverageByExt[ext] = (coverageByExt[ext] || 0) + 1;
+}
+
 const total = MUST.length + MUST_NOT.length + DIALOG.length;
-for (const f of failures) console.log(f);
-console.log(`check-eslint-store-selector:必须报 ${MUST.length} 条、不许报 ${MUST_NOT.length} 条、系统对话框 ${DIALOG.length} 条,共 ${total} 条;失败 ${failures.length} 条`);
+const coverage = Object.entries(coverageByExt).sort().map(([ext, n]) => `${ext} ${n}`).join(' / ');
+for (const f of failures.slice(0, 40)) console.log(f);
+if (failures.length > 40) console.log(`……另 ${failures.length - 40} 条失败未列出`);
+console.log(`check-eslint-store-selector:必须报 ${MUST.length} 条、不许报 ${MUST_NOT.length} 条、系统对话框 ${DIALOG.length} 条,共 ${total} 条;覆盖面 ${tracked.length} 个文件(${coverage});失败 ${failures.length} 条`);
 process.exit(failures.length ? 1 : 0);
