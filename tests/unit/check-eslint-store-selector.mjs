@@ -129,9 +129,25 @@ const MUST = [
   { name: '参数解构的默认值是新数组', body: 'useStore(({ items = [] }) => items);' },
   { name: '第二个参数的默认值是新数组', body: 'useStore((s, extra = []) => extra);' },
   { name: 'tsx:参数解构带类型注解的默认值', body: 'useStore(({ items = [] }: { items?: string[] }) => items);', file: TSX },
+  { name: '循环变量解构里的默认值是新数组', body: 'useStore((s) => { for (const [x = []] of s.pairs) return x; return null; });' },
+  // 参数:辅助函数的参数按这一处调用传入的值判断(在调用处那一层看);剩余参数每次调用都是新数组
+  { name: '辅助函数原样返回调用处传入的新数组', body: 'useStore((s) => pick(s, []));', top: 'function pick(s, d) { return s.x ?? d; }' },
+  { name: '实参在调用处那一层判断:选择器里的局部变量是新数组', body: 'useStore((s) => { const fresh = s.list.filter(Boolean); return pick(s, fresh); });', top: 'function pick(s, d) { return d; }' },
+  { name: '两层辅助函数把新数组传下去', body: 'useStore((s) => outer(s, []));', top: 'function inner(x) { return x; }\nfunction outer(s, d) { return inner(d); }' },
+  { name: '选择器里的局部函数原样返回新数组', body: 'useStore((s) => { const keep = (x) => x; return keep([s.a]); });' },
+  { name: '辅助函数参数没传,默认值是新数组', body: 'useStore((s) => pick(s));', top: 'function pick(s, d = []) { return s.x ?? d; }' },
+  { name: '辅助函数参数明写 undefined,默认值是新数组', body: 'useStore((s) => pick(s, undefined));', top: 'function pick(s, d = []) { return s.x ?? d; }' },
+  { name: '实参之前有展开,对不上位置时看默认值', body: 'useStore((s) => pick(...s.args, EMPTY));', top: 'function pick(a, d = []) { return d; }' },
+  { name: '选择器的剩余参数', body: 'useStore((...xs) => xs);' },
+  { name: '辅助函数的剩余参数', body: 'useStore((s) => all(s.a, s.b));', top: 'function all(...xs) { return xs; }' },
+  { name: 'tsx:带类型注解的辅助函数原样返回传入的新数组', body: 'useStore((s: any) => pick(s, []));', top: 'function pick(s: any, d: string[]) { return d; }', file: TSX },
   // 已知误报(规则开头写明;确属误报时就地注明豁免)
   { name: '已知误报:局部变量不看执行顺序', body: 'useStore((s) => { let x = s.a; if (s.c) { x = []; return x.length; } return x; });' },
   { name: '已知误报:全大写常量的 from', body: 'useStore((s) => ITEMS.from(s.k));', top: 'const ITEMS = { from: (x) => x };' },
+  { name: '已知误报:辅助函数参数传入组件参数,默认值照样算', body: 'useStore((s) => pick(s, k));', top: 'function pick(s, d = []) { return s.x ?? d; }' },
+  { name: '已知误报:辅助函数参数传入 let 变量,默认值照样算', body: 'useStore((s) => pick(s, LIST));', top: 'let LIST = [];\nfunction pick(s, d = []) { return s.x ?? d; }' },
+  { name: '已知误报:辅助函数参数传入解构出的常量,默认值照样算', body: 'useStore((s) => pick(s, LIST));', top: 'const { LIST } = {};\nfunction pick(s, d = []) { return s.x ?? d; }' },
+  { name: '已知误报:实参是互相引用的常量,不会卡住,默认值照样算', body: 'useStore((s) => pick(s, A));', top: 'const A = B;\nconst B = A;\nfunction pick(s, d = []) { return s.x ?? d; }' },
 ].map((c) => ({ rule: RULE, expect: 1, ...c }));
 
 const MUST_NOT = [
@@ -177,6 +193,14 @@ const MUST_NOT = [
   // 默认值是原始值;外层函数参数的默认值在一次渲染里是同一个引用
   { name: '解构的默认值是原始值', body: 'useStore((s) => { const { n = 0 } = s; return n; });' },
   { name: '外层函数参数的默认值不算', body: 'useStore((s) => s.x);', top: 'function Outer({ useStore, fallback = [] }) { return useStore((s) => fallback); }' },
+  // 参数:调用处传入的值一定有值时不看默认值;辅助函数原样返回传入的已有数据不算
+  { name: '辅助函数参数传入模块级常量,默认值不算', body: 'useStore((s) => pick(s, EMPTY));', top: 'function pick(s, d = []) { return s.x ?? d; }' },
+  { name: '辅助函数参数传入字面量,默认值不算', body: 'useStore((s) => pick(s, 0));', top: 'function pick(s, d = []) { return s.x ?? d; }' },
+  { name: '辅助函数参数传入模板字符串,默认值不算', body: 'useStore((s) => pick(s, `${k}`));', top: 'function pick(s, d = []) { return s.x ?? d; }' },
+  { name: '辅助函数原样返回传入的状态字段', body: 'useStore((s) => pick(s, s.list));', top: 'function pick(s, d) { return d; }' },
+  { name: '辅助函数原样返回传入的组件参数', body: 'useStore((s) => pick(s, k));', top: 'function pick(s, d) { return d; }' },
+  { name: 'tsx:this 参数不占实参的位置', body: 'useStore((s: any) => pick(EMPTY));', top: 'function pick(this: void, d: string[] = []) { return d; }', file: TSX },
+  { name: 'tsx:实参包类型断言的常量,默认值不算', body: 'useStore((s: any) => pick(s, EMPTY as string[]));', top: 'function pick(s: any, d: string[] = []) { return s.x ?? d; }', file: TSX },
 ].map((c) => ({ rule: RULE, expect: 0, ...c }));
 
 const DIALOG = [];

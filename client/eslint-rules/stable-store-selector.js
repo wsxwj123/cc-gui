@@ -2,17 +2,20 @@
 // 范围:Zustand 5 的 useStore / useXsStore 等(名字形如 use…Store)的选择器,useSyncExternalStore 的快照函数(第 2、3 个参数)。
 // 后果:选择器每次返回新数组 / 新对象 / 新函数,React 判定快照不稳定 → 无限重渲染(生产构建报 #185)→ 整页白屏,控制台没有别的线索。
 // 判断:找出选择器函数会返回的每个表达式(块体里的每个 return,嵌套函数里的不算),沿 || ?? &&、三元、可选链、逗号表达式、
-// 赋值、TypeScript 的类型断言、选择器内部的局部变量与选择器自己的参数(声明时的初值、默认值含解构里的、之后每一次直接
-// 赋值),以及同一文件里声明的辅助函数逐层往下看;任一分支是数组 / 对象 / 函数 / 类字面量、new、JSX,或已知返回新数组 /
-// 新对象的调用,就报。
-// Object.freeze / seal / preventExtensions 原样返回参数,按包住的值判断。
+// 赋值、TypeScript 的类型断言、函数内部的局部变量与参数(声明时的初值、默认值含解构里的、之后每一次直接赋值),以及同一
+// 文件里声明的辅助函数逐层往下看;任一分支是数组 / 对象 / 函数 / 类字面量、new、JSX,或已知返回新数组 / 新对象的调用,就报。
+// 辅助函数的参数按这一处调用传入的值判断(在调用处那一层看);没传,或传入的值可能是 undefined 时,默认值也看。
+// 剩余参数(...xs)每次调用都是新数组。Object.freeze / seal / preventExtensions 原样返回参数,按包住的值判断。
 // 选择器可以是行内函数、useCallback 包的函数,或同一文件里声明的函数,外面包一层类型断言也照样查;钩子本身带断言
 // (如 (useStore as T)(..)、useStore!(..))同样查。useShallow(..) 包过的不查(它按浅比较判断变化)。
 // 查不到:从别的文件导入的函数(规则一次只看一个文件)、对象上的方法(如 s.getList())、TypeScript 里只有 declare 声明的函数、
-// useMemo 包的或从参数传入的选择器,以及声明之后再用解构赋值写入局部变量的值(如 [a] = [..])。
+// useMemo 包的或从参数传入的选择器、声明之后再用解构赋值写入局部变量的值(如 [a] = [..]),以及辅助函数在参数表里解构
+// 实参得到的值(如 function f(s, { d }) 配 f(s, { d: [] }))、实参之前有展开时各参数实际收到的值(如 f(...xs, []))。
 // 已知误报:字符串的 slice / concat 返回原始值,也会被报(没有类型信息分不出接收者是不是字符串);按输入缓存结果的选择器写成
 // return (cache = …) 也会被报(看不出前面有没有「输入没变就返回 cache」的判断);局部变量不看执行顺序,只要选择器里有一处
-// 把它赋成新值,返回它的每一处都报;全大写的常量调用 .from(..) / .of(..)(如 ITEMS.from(..))也按类判断。确属这几种时就地注明:
+// 把它赋成新值,返回它的每一处都报;全大写的常量调用 .from(..) / .of(..)(如 ITEMS.from(..))也按类判断;辅助函数的参数带
+// 默认值、调用处传入的值其实总有值,但规则认不出时(只认字面量、模板字符串、新建的值,以及初值属于这几类的 const 常量),
+// 默认值照样算。确属这几种时就地注明:
 //   // eslint-disable-next-line local/stable-store-selector -- 字符串的 slice 返回原始值
 
 const HOOK = /^use\w*Store$/;
@@ -22,6 +25,8 @@ const NEW_VALUE_TYPES = new Set([
   'ArrayExpression', 'ObjectExpression', 'NewExpression', 'ArrowFunctionExpression', 'FunctionExpression',
   'ClassExpression', 'JSXElement', 'JSXFragment',
 ]);
+// 求值结果一定有值(不是 undefined)的表达式:字面量、模板字符串,以及每次新建的值
+const DEFINED_TYPES = new Set([...NEW_VALUE_TYPES, 'Literal', 'TemplateLiteral']);
 // 返回新数组 / 新对象 / 新迭代器的实例方法(不看接收者类型);sort / reverse / fill / copyWithin 原地修改,在选择器里改状态同样不行
 const NEW_REF_METHODS = new Set([
   'map', 'filter', 'slice', 'concat', 'flat', 'flatMap', 'toSorted', 'toReversed', 'toSpliced', 'with',
@@ -119,72 +124,111 @@ export default {
       return found;
     };
 
-    // 同一文件里声明的辅助函数:看它会返回什么(递归调用自己的不再展开)
-    const helperResult = new WeakMap();
-    const helperMakesNewRef = (helper, depth) => {
-      if (helperResult.has(helper)) return helperResult.get(helper);
-      helperResult.set(helper, false);
-      const result = returnedExpressions(helper).some((expression) => makesNewRef(expression, helper, depth + 1));
-      helperResult.set(helper, result);
-      return result;
+    // 下面的判断都在「一层」里进行:fn 是正在看的函数;call 是调用它的那个表达式(选择器由钩子调用,为 null);
+    // caller 是调用处所在的那一层,实参在那一层判断。
+
+    // 同一文件里声明的辅助函数:按这一处调用看它会返回什么,参数取这次调用的实参(见 paramMakesNewRef);递归靠深度上限停下
+    const helperMakesNewRef = (helper, call, caller, depth) => {
+      const frame = { fn: helper, call, caller };
+      return returnedExpressions(helper).some((expression) => makesNewRef(expression, frame, depth + 1));
     };
 
-    const callMakesNewRef = (call, fn, depth) => {
+    const callMakesNewRef = (call, frame, depth) => {
       const callee = unwrap(call.callee);
       if (callee.type === 'Identifier') {
         if (NEW_REF_CALLS.has(callee.name)) return true;
         const helper = resolveFunction(callee, depth);
-        return Boolean(helper) && helperMakesNewRef(helper, depth);
+        return Boolean(helper) && helperMakesNewRef(helper, call, frame, depth);
       }
       if (callee.type !== 'MemberExpression') return false;
       const name = propertyName(callee);
       if (!name) return false;
       if (callee.object.type === 'Identifier') {
         const receiver = callee.object.name;
-        if (receiver === 'Object' && OBJECT_PASS_THROUGH.has(name)) return makesNewRef(call.arguments[0], fn, depth + 1);
+        if (receiver === 'Object' && OBJECT_PASS_THROUGH.has(name)) return makesNewRef(call.arguments[0], frame, depth + 1);
         if (Object.hasOwn(NEW_REF_STATIC, receiver)) return NEW_REF_STATIC[receiver].has(name);
         if (STATIC_FACTORIES.has(name) && CLASS_NAME.test(receiver)) return true;
       }
       // reduce 返回累加器:初值是新数组 / 新对象时每次都是新引用;初值是数字、字符串时是原始值
-      if (name === 'reduce' || name === 'reduceRight') return makesNewRef(call.arguments[1], fn, depth + 1);
+      if (name === 'reduce' || name === 'reduceRight') return makesNewRef(call.arguments[1], frame, depth + 1);
       return NEW_REF_METHODS.has(name);
     };
 
-    // 选择器内部的局部变量与选择器自己的参数:看声明时的初值、默认值(含解构里的,取不到值时每次新建),以及之后每一次
-    // 直接赋值(=、||=、&&=、??=;+= 这类得到原始值,不算)。解构出的值、循环变量是已有数据里的元素,不算。
-    // 外层的变量与参数(如模块级的 EMPTY、组件的 props)在一次渲染里是同一个引用,不算。不看执行顺序(见开头已知误报)
-    const localMakesNewRef = (identifier, fn, depth) => {
+    // 实参一定有值(不是 undefined):见 DEFINED_TYPES,或 const 声明、初值属于那几类的名字。
+    // 其余(参数、状态字段、调用结果、导入的名字、let 变量、解构出的常量等)都算可能是 undefined
+    const alwaysDefined = (node, depth) => {
+      const inner = unwrap(node);
+      if (!inner || depth > MAX_DEPTH) return false;
+      if (DEFINED_TYPES.has(inner.type)) return true;
+      if (inner.type !== 'Identifier') return false;
+      const def = findVariable(inner)?.defs[0];
+      return def?.type === 'Variable' && def.parent?.kind === 'const' && def.node.id === def.name
+        && alwaysDefined(def.node.init, depth + 1);
+    };
+
+    // 参数表里直接声明 name 的那一项(x、x = 默认值、...x);解构里的名字返回 null,按普通局部变量看
+    const topLevelParam = (fn, name) => fn.params.find((p) => p === name
+      || (p.type === 'AssignmentPattern' && p.left === name) || (p.type === 'RestElement' && p.argument === name)) ?? null;
+
+    // 参数的值。剩余参数每次调用都是新数组。选择器由钩子调用,传入的状态是已有数据,只看默认值。辅助函数的参数取这次调用的
+    // 实参,在调用处那一层判断;没传实参、实参之前有展开(对不上位置),或实参可能是 undefined 时,默认值也看。
+    // TypeScript 的 this 参数不占实参的位置
+    const paramMakesNewRef = (param, frame, depth) => {
+      if (param.type === 'RestElement') return true;
+      const { fn, call, caller } = frame;
+      const usesDefault = () => param.type === 'AssignmentPattern' && makesNewRef(param.right, frame, depth + 1);
+      if (!call) return usesDefault();
+      const thisParam = fn.params[0]?.type === 'Identifier' && fn.params[0].name === 'this' ? 1 : 0;
+      const index = fn.params.indexOf(param) - thisParam;
+      const spread = call.arguments.findIndex((a) => a.type === 'SpreadElement');
+      if (spread !== -1 && spread <= index) return usesDefault();
+      const arg = call.arguments[index];
+      if (!arg) return usesDefault();
+      return makesNewRef(arg, caller, depth + 1) || (!alwaysDefined(arg, depth + 1) && usesDefault());
+    };
+
+    // 函数内部的局部变量与参数:看声明时的初值、默认值(含解构里的,取不到值时每次新建),以及之后每一次直接赋值
+    // (=、||=、&&=、??=;+= 这类得到原始值,不算)。解构出来的值与循环变量取的是已有数据,不算,但解构里写的默认值照样看。
+    // 直接写在参数表里的参数先按这次调用判断(paramMakesNewRef)。外层的变量与参数(如模块级的 EMPTY、组件的 props)
+    // 在一次渲染里是同一个引用,不算。不看执行顺序(见开头已知误报)
+    const localMakesNewRef = (identifier, frame, depth) => {
       const variable = findVariable(identifier);
       const def = variable?.defs[0];
       if (!def || (def.type !== 'Variable' && def.type !== 'Parameter')) return false;
+      const { fn } = frame;
       if (def.node.range[0] < fn.range[0] || def.node.range[1] > fn.range[1]) return false;
+      const param = topLevelParam(fn, def.name);
+      if (param && paramMakesNewRef(param, frame, depth)) return true;
       return variable.references.some((ref) => {
         const { parent } = ref.identifier;
-        if (parent.type === 'VariableDeclarator' && parent.id === ref.identifier) return makesNewRef(parent.init, fn, depth + 1);
-        if (parent.type === 'AssignmentPattern' && parent.left === ref.identifier) return makesNewRef(parent.right, fn, depth + 1);
+        if (parent.type === 'VariableDeclarator' && parent.id === ref.identifier) return makesNewRef(parent.init, frame, depth + 1);
+        // 参数表里直接写的默认值已由 paramMakesNewRef 按这次调用判断
+        if (parent.type === 'AssignmentPattern' && parent.left === ref.identifier && parent !== param) {
+          return makesNewRef(parent.right, frame, depth + 1);
+        }
         if (parent.type === 'AssignmentExpression' && parent.left === ref.identifier) {
-          return ASSIGN_OPERATORS.has(parent.operator) && makesNewRef(parent.right, fn, depth + 1);
+          return ASSIGN_OPERATORS.has(parent.operator) && makesNewRef(parent.right, frame, depth + 1);
         }
         return false;
       });
     };
 
-    const makesNewRef = (node, fn, depth) => {
+    const makesNewRef = (node, frame, depth) => {
       if (!node || depth > MAX_DEPTH) return false;
-      if (TRANSPARENT.has(node.type)) return makesNewRef(node.expression, fn, depth + 1);
+      if (TRANSPARENT.has(node.type)) return makesNewRef(node.expression, frame, depth + 1);
       switch (node.type) {
         case 'LogicalExpression':
-          return makesNewRef(node.left, fn, depth + 1) || makesNewRef(node.right, fn, depth + 1);
+          return makesNewRef(node.left, frame, depth + 1) || makesNewRef(node.right, frame, depth + 1);
         case 'ConditionalExpression':
-          return makesNewRef(node.consequent, fn, depth + 1) || makesNewRef(node.alternate, fn, depth + 1);
+          return makesNewRef(node.consequent, frame, depth + 1) || makesNewRef(node.alternate, frame, depth + 1);
         case 'SequenceExpression':
-          return makesNewRef(node.expressions[node.expressions.length - 1], fn, depth + 1);
+          return makesNewRef(node.expressions[node.expressions.length - 1], frame, depth + 1);
         case 'AssignmentExpression':
-          return ASSIGN_OPERATORS.has(node.operator) && makesNewRef(node.right, fn, depth + 1);
+          return ASSIGN_OPERATORS.has(node.operator) && makesNewRef(node.right, frame, depth + 1);
         case 'CallExpression':
-          return callMakesNewRef(node, fn, depth);
+          return callMakesNewRef(node, frame, depth);
         case 'Identifier':
-          return localMakesNewRef(node, fn, depth);
+          return localMakesNewRef(node, frame, depth);
         default:
           return NEW_VALUE_TYPES.has(node.type);
       }
@@ -201,8 +245,9 @@ export default {
           const fn = resolveFunction(arg);
           if (!fn || checked.has(fn)) continue;
           checked.add(fn);
+          const frame = { fn, call: null, caller: null };
           for (const expression of returnedExpressions(fn)) {
-            if (makesNewRef(expression, fn, 0)) context.report({ node: expression, messageId: 'newRef' });
+            if (makesNewRef(expression, frame, 0)) context.report({ node: expression, messageId: 'newRef' });
           }
         }
       },
