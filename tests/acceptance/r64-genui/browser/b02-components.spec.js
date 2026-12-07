@@ -1,5 +1,5 @@
 // B2 组件真的画出来 + 本地交互零往返(INTERFACE §2 / §3.3)。
-import { test, expect, TID, COPY, openFence, messageCount } from './harness.js';
+import { test, expect, TID, COPY, ctl, openFence, messageCount } from './harness.js';
 import { SAMPLES, ALL_TYPES } from './samples.js';
 
 // B08:44 种各一条独立用例,哪种画不出来一眼就看出来
@@ -70,6 +70,10 @@ test('B12+B20 手风琴展开收起，零往返', async ({ page, app }) => {
   const { block } = await openFence(page, app, {
     items: [{ type: 'accordion', items: [{ title: '折叠项', items: [{ type: 'text', content: 'ACC-BODY' }] }] }],
   });
+  // 手风琴默认展开第一项(上游组件的设计),所以先断言已展开,再验"点一下收起、再点一下展开"。
+  await expect(block.getByText('ACC-BODY')).toBeVisible();
+  await expectNoRoundTrip(page, async () => { await block.getByText('折叠项').click(); });
+  await expect(block.getByText('ACC-BODY')).toBeHidden();
   await expectNoRoundTrip(page, async () => { await block.getByText('折叠项').click(); });
   await expect(block.getByText('ACC-BODY')).toBeVisible();
 });
@@ -93,9 +97,14 @@ test('B14+B20 交卷判卷：得分、逐题对错、解析、锁定，全程零
   await block.getByText('2', { exact: true }).first().click();
   await block.getByText('5', { exact: true }).first().click();
   await expectNoRoundTrip(page, async () => { await block.getByRole('button', { name: '交卷' }).click(); });
-  await expect(block).toContainText('1');                 // 得分(1/2)
+  await expect(block).toContainText(/1\s*\/\s*2/);        // 得分(1/2)
   await expect(block).toContainText('显然');               // 解析
-  await expect(block.getByRole('button', { name: '交卷' })).toBeDisabled(); // 锁定
+  // 锁定:交卷后「交卷」按钮整个换成成绩面板(面板里给「重新作答」),各题的选项变为禁用。
+  await expect(block.getByRole('button', { name: '交卷' })).toHaveCount(0);
+  await expect(block.getByRole('button', { name: '重新作答' })).toBeVisible();
+  const radios = block.getByRole('radio');
+  await expect(radios).toHaveCount(4);
+  for (let i = 0; i < 4; i++) await expect(radios.nth(i), '交卷后选项必须锁定').toBeDisabled();
 });
 
 test('B15 重新作答重置；配了 resetAction 时另发一条 action', async ({ page, app }) => {
@@ -110,6 +119,12 @@ test('B15 重新作答重置；配了 resetAction 时另发一条 action', async
   const before = await page.getByTestId(TID.actionMsg).count();
   await page.getByRole('button', { name: '重新作答' }).click();
   await expect(page.getByTestId(TID.actionMsg)).toHaveCount(before + 1);
+  // 重置 = 清掉作答:「交卷」回来,但和刚出题时一样,要答完才可用;选项解锁且未选中。
+  const radio = block.getByRole('radio', { name: '对' });
+  await expect(radio).toBeEnabled();
+  await expect(radio).not.toBeChecked();
+  await expect(block.getByRole('button', { name: '交卷' })).toBeDisabled();
+  await block.getByText('对', { exact: true }).click();
   await expect(block.getByRole('button', { name: '交卷' })).toBeEnabled();
 });
 
@@ -120,7 +135,7 @@ test('B16+B20 判题组件点选即判、可重试，零往返', async ({ page, 
   });
   await expectNoRoundTrip(page, async () => { await block.getByText('绿', { exact: true }).click(); });
   await expect(block).toContainText('再想想');
-  await block.getByRole('button', { name: /重试|再来/ }).click();
+  await block.getByRole('button', { name: '重新作答' }).click();
   await expectNoRoundTrip(page, async () => { await block.getByText('蓝', { exact: true }).click(); });
   await expect(block).toContainText('对了');
 });
@@ -227,6 +242,8 @@ test('B27 解析失败：红条显示出来，原始代码块还在（不让用�
 
 test('B28 超大围栏：代码块 + 界面规格过大说明', async ({ page, app }) => {
   const big = '{"items":[{"type":"text","content":"' + 'x'.repeat(140 * 1024) + '"}]}';
+  // 假 CLI 默认每次只吐 40 个字,140 KB 要吐几分钟;本条只看写完之后的样子,一次多吐些。
+  ctl.chunk(app, 20_000);
   await openFence(page, app, big, { expectNoBlock: true });
   await expect(page.getByTestId(TID.notice)).toContainText(COPY.oversize);
   await expect(page.getByTestId(TID.notice)).toContainText(COPY.oversizeTail);

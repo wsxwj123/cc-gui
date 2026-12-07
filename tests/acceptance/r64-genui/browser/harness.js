@@ -483,12 +483,16 @@ export const ctl = {
   hold(app) { fs.writeFileSync(path.join(app.ctlDir, 'hold'), '1'); },
   /** 放行,让回合结束。 */
   release(app) { try { fs.unlinkSync(path.join(app.ctlDir, 'hold')); } catch { /* 已经放过了 */ } },
-  /** 让本回合额外发一次工具调用+结果(用来测工具结果卡片/子代理结果里的围栏)。 */
+  /** 让本回合额外发一次工具调用+结果(用来测工具结果卡片/子代理结果里的围栏)。
+   *  某项带 ask:true 时,发出工具调用后先向宿主要一次权限(can_use_tool),等答复再发结果。 */
   tools(app, list) { fs.writeFileSync(path.join(app.ctlDir, 'tools.json'), JSON.stringify(list)); },
+  /** 每次吐多少个字符(默认 40)。几十 KB 的正文按默认值要吐几分钟,超出用例时限;
+   *  只想测"写完之后"的用例把它调大。每块都重发累积全文,块越小总流量越大。 */
+  chunk(app, n) { fs.writeFileSync(path.join(app.ctlDir, 'chunk'), String(n)); },
   /** 假 CLI 是否真的被调起过(用来把"实现没接上"和"断言失败"分开)。 */
   started(app) { return fs.existsSync(path.join(app.ctlDir, 'started')); },
   reset(app) {
-    for (const f of ['hold', 'started', 'script.txt', 'tools.json']) { try { fs.unlinkSync(path.join(app.ctlDir, f)); } catch { /* 无所谓 */ } }
+    for (const f of ['hold', 'started', 'script.txt', 'tools.json', 'chunk']) { try { fs.unlinkSync(path.join(app.ctlDir, f)); } catch { /* 无所谓 */ } }
   },
 };
 

@@ -1,5 +1,5 @@
 // B3 action 触发与消息呈现(INTERFACE §3.1 / §3.2)。
-import { test, expect, TID, COPY, openFence, messageCount } from './harness.js';
+import { test, expect, TID, COPY, ctl, openFence, messageCount, waitTurnEnd } from './harness.js';
 
 const marks = (page) => page.getByTestId(TID.actionMsg);
 /** 展开那行"界面操作"标记，拿到完整消息文本。 */
@@ -125,8 +125,15 @@ test('B42 提交超 8 KB 的大表单：界面上标注“数据已截断”', a
   const fields = Array.from({ length: 40 }, (_, i) => ({
     type: 'input', label: `字段${i}`, id: `f${i}`, value: 'x'.repeat(300),
   }));
+  // 围栏约 14 KB:假 CLI 默认每次只吐 40 个字,要吐二十多秒,「提交」在围栏末尾、迟迟出不来。
+  ctl.chunk(app, 4000);
   const { block } = await openFence(page, app, { items: [...fields, { type: 'submit', label: '提交', action: 'form.submit' }] });
+  // 「数据已截断」挂在发送反馈徽章上。块一出现时回合往往还没结束,这时点击走「已排队」:
+  // 标注先随「已排队」出现,排队的消息发出后徽章按 §3.5 消失,标注跟着消失,等到下面的标记出现时已经看不到。
+  // 本条要看的是标注本身,所以等会话空闲再点,走「已发送」这一支。
+  await waitTurnEnd(page);
   await block.getByRole('button', { name: '提交' }).click();
+  await expect(block.getByTestId(TID.feedback), '点击后发送反馈里带截断标注').toContainText(COPY.truncated);
   await expect(marks(page)).toHaveCount(1, { timeout: 10_000 });
   await expect(page.getByText(COPY.truncated)).toBeVisible();
 });
