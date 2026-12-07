@@ -2,14 +2,19 @@
 // r63-npm【半自动:需要 CC-GUI 正在运行】§4 GET /api/version-check 的字段契约。
 // 场景:应用内"检查更新"。npm 装的用户看到的"最新版本",必须是他跑那条命令真能装到的版本;
 //      dmg/exe 装的用户则一切照旧,一个字段都不许变味。
-// 前提:本机跑着 CC-GUI(默认 http://127.0.0.1:6677,可用 CGUI_BASE 覆盖)。没跑就整体 skip。
+// 前提:用 CGUI_BASE 指向一个另起的 CC-GUI 实例,端口不要用 6677(本机正式版)等受保护端口。
+//      没设 CGUI_BASE 就整体 skip,一个请求都不发;设了但没响应也整体 skip。
 // 说明:viaNpm=true 那一半需要真的用 npm 装一遍(会写 ~/.claude-gui/npm-install.json),
 //      自动化跑会污染用户状态,已列进 TEST-PLAN 的人工项。
-// Run: node tests/acceptance/r63-npm/t14-version-check-api.mjs
+// Run: CGUI_BASE=http://127.0.0.1:<端口> node tests/acceptance/r63-npm/t14-version-check-api.mjs
 import assert from 'node:assert/strict';
 import { t, skip, done } from './lib.mjs';
 
-const BASE = process.env.CGUI_BASE || 'http://127.0.0.1:6677';
+const BASE = (process.env.CGUI_BASE || '').trim();
+if (!BASE) {
+  skip('t14 全部用例', '没设 CGUI_BASE,不发任何请求(不默认连本机正式版 6677);要测就另起一个实例,用 CGUI_BASE 指向它');
+  done('t14 应用内更新检查');
+}
 const NPM_ONLY = ['npmUpgradeCommand', 'githubLatestVersion', 'npmLagsBehind', 'npmChannelUnknown'];
 
 async function get(p) {

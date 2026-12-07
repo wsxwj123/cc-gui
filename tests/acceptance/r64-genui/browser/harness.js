@@ -109,7 +109,7 @@ async function waitPortFree(port, timeoutMs = 60_000) {
     if (!busy) return;
     await new Promise((r) => setTimeout(r, 400));
   }
-  throw new Error(`测试端口 6703-6710 全被占着。若有残留的测试后端先清掉再跑;绝不要去动 6677(生产实例,只许 GET)。`);
+  throw new Error(`测试端口 ${TEST_PORTS.join('、')} 全被占着。若有残留的测试后端先清掉再跑;绝不要去动 6677(本机正式版)等受保护端口。`);
 }
 
 async function waitHealthy(port, proc, timeoutMs = 30_000) {
@@ -131,7 +131,7 @@ async function waitHealthy(port, proc, timeoutMs = 30_000) {
  * 起一份完全隔离的 CC-GUI:临时 HOME、临时工作目录、PATH 上放假 claude。
  * 绝不碰 6677 生产实例,绝不写真实 ~/.claude。
  */
-/** 允许的测试端口。6677 是生产实例,只许 GET,永远不在这个范围里。 */
+/** 允许的测试端口。6677(本机正式版)等受保护端口永远不在这个范围里,也不许去连。 */
 // 6710 上有一个不属于本轮的常驻服务,排除掉。
 export const TEST_PORTS = [6703, 6704, 6705, 6706, 6707, 6708, 6709];
 
@@ -502,7 +502,7 @@ export async function sendMessage(page, text) {
 
 // ── fixtures ─────────────────────────────────────────────────────────────
 export const test = base.extend({
-  // 每个 worker 一份隔离实例(端口从 6703-6710 里挑空的),整个 worker 复用,收尾必关
+  // 每个 worker 一份隔离实例(端口从 TEST_PORTS 里挑空的),整个 worker 复用,收尾必关
   app: [async ({}, use, workerInfo) => {
     const app = await startApp(workerInfo.workerIndex);
     await use(app);

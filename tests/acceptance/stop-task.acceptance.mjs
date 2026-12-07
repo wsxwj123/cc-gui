@@ -2,11 +2,11 @@
 // 依据:.devflow/INTERFACE-teammate-stop.md 的 A 节。只通过 HTTP 打端点,不看实现。
 //
 // ── 怎么跑 ────────────────────────────────────────────────────────
-//   1. 先起后端:  npm run server        (监听 :6677)
-//   2. 另开终端跑:  node tests/acceptance/stop-task.acceptance.mjs
-//   可选:  BASE_URL=http://127.0.0.1:6677  覆盖默认地址。
+//   1. 另起一个后端,端口不要用 6677(本机正式版)等受保护端口:  PORT=<端口> npm run server
+//   2. 另开终端跑:  BASE_URL=http://127.0.0.1:<端口> node tests/acceptance/stop-task.acceptance.mjs
 //
 // ── 依赖什么前置(诚实分层)──────────────────────────────────────
+//   没设 BASE_URL  整个文件 SKIP(退出码 0),一个请求都不发 —— 不默认连本机正式版。
 //   Tier 0  服务器可达 —— 不可达则整体判失败并打印起服务命令(端点契约无法验证)。
 //   Tier 1  不需要活会话:非法 :pid → 404。任何机器都能跑。
 //   Tier 2  需要「至少一个活着的 chat-process slot」(GET /api/agents/active 里有
@@ -22,7 +22,12 @@
 
 import assert from 'node:assert/strict';
 
-const BASE = process.env.BASE_URL || 'http://127.0.0.1:6677';
+const BASE = (process.env.BASE_URL || '').trim();
+if (!BASE) {
+  console.log('\nSKIP  整个文件:没设 BASE_URL,不发任何请求(不默认连本机正式版 6677)。');
+  console.log('      要测就另起一个不在受保护端口上的后端,用 BASE_URL 指向它(见文件头「怎么跑」)。\n');
+  process.exit(0);
+}
 
 let failed = 0;
 let passed = 0;
@@ -64,7 +69,7 @@ try {
 }
 if (!health) {
   console.log(`\n服务器不可达:${BASE}`);
-  console.log('先起后端再跑本测试:  npm run server   (监听 :6677)');
+  console.log('先起后端再跑本测试(端口不要用 6677 等受保护端口):  PORT=<端口> npm run server');
   console.log('端点契约无法在无服务时验证 —— 判失败退出。\n');
   process.exit(1);
 }
@@ -116,7 +121,7 @@ await check('非数字_pid_不返回2xx成功', async () => {
 console.log('\nTier 2  合法 pid 上的入参校验与 no-op 分支(需活 slot)');
 if (!livePid) {
   const why = '未发现 kind:"chat-process" 的活动 slot。造法:打开 GUI,在任一会话发一条消息,'
-    + '让 :6677 起一个 CLI 进程,保持会话不关,再重跑本测试。';
+    + `让 ${BASE} 这个后端起一个 CLI 进程,保持会话不关,再重跑本测试。`;
   ['合法pid_缺toolUseId_返回400',
     '合法pid_toolUseId非字符串_返回400',
     '合法pid_查无toolUseId_返回stopped_false',
