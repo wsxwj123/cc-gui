@@ -134,6 +134,7 @@ const MUST = [
   { name: '辅助函数原样返回调用处传入的新数组', body: 'useStore((s) => pick(s, []));', top: 'function pick(s, d) { return s.x ?? d; }' },
   { name: '实参在调用处那一层判断:选择器里的局部变量是新数组', body: 'useStore((s) => { const fresh = s.list.filter(Boolean); return pick(s, fresh); });', top: 'function pick(s, d) { return d; }' },
   { name: '两层辅助函数把新数组传下去', body: 'useStore((s) => outer(s, []));', top: 'function inner(x) { return x; }\nfunction outer(s, d) { return inner(d); }' },
+  { name: '递归调用时实参在调用处那一层判断', body: 'useStore((s) => rec(s.list, [], true));', top: 'function rec(a, b, first) { return first ? rec(b, a, false) : a; }' },
   { name: '选择器里的局部函数原样返回新数组', body: 'useStore((s) => { const keep = (x) => x; return keep([s.a]); });' },
   { name: '辅助函数参数没传,默认值是新数组', body: 'useStore((s) => pick(s));', top: 'function pick(s, d = []) { return s.x ?? d; }' },
   { name: '辅助函数参数明写 undefined,默认值是新数组', body: 'useStore((s) => pick(s, undefined));', top: 'function pick(s, d = []) { return s.x ?? d; }' },
@@ -141,6 +142,11 @@ const MUST = [
   { name: '选择器的剩余参数', body: 'useStore((...xs) => xs);' },
   { name: '辅助函数的剩余参数', body: 'useStore((s) => all(s.a, s.b));', top: 'function all(...xs) { return xs; }' },
   { name: 'tsx:带类型注解的辅助函数原样返回传入的新数组', body: 'useStore((s: any) => pick(s, []));', top: 'function pick(s: any, d: string[]) { return d; }', file: TSX },
+  // 闭包:局部函数用到外层函数的局部变量,回到声明它的那一层看;useSyncExternalStore 调用快照函数时不带参数
+  { name: '选择器里的局部函数用闭包返回选择器的新数组', body: 'useStore((s) => { const fresh = [s.a]; const keep = () => fresh; return keep(); });' },
+  { name: '两层局部函数用闭包把新数组传出来', body: 'useStore((s) => { const fresh = s.list.filter(Boolean); const inner = () => fresh; const outer = () => inner(); return outer(); });' },
+  { name: 'useSyncExternalStore 快照函数参数的默认值是新数组', body: 'useSyncExternalStore(subscribe, (x = []) => x);' },
+  { name: 'Object.freeze 包住可能是 undefined 的值,默认值照样看', body: 'useStore((s) => pick(s, Object.freeze(s.list)));', top: 'function pick(s, d = []) { return s.x ?? d; }' },
   // 已知误报(规则开头写明;确属误报时就地注明豁免)
   { name: '已知误报:局部变量不看执行顺序', body: 'useStore((s) => { let x = s.a; if (s.c) { x = []; return x.length; } return x; });' },
   { name: '已知误报:全大写常量的 from', body: 'useStore((s) => ITEMS.from(s.k));', top: 'const ITEMS = { from: (x) => x };' },
@@ -201,6 +207,14 @@ const MUST_NOT = [
   { name: '辅助函数原样返回传入的组件参数', body: 'useStore((s) => pick(s, k));', top: 'function pick(s, d) { return d; }' },
   { name: 'tsx:this 参数不占实参的位置', body: 'useStore((s: any) => pick(EMPTY));', top: 'function pick(this: void, d: string[] = []) { return d; }', file: TSX },
   { name: 'tsx:实参包类型断言的常量,默认值不算', body: 'useStore((s: any) => pick(s, EMPTY as string[]));', top: 'function pick(s: any, d: string[] = []) { return s.x ?? d; }', file: TSX },
+  { name: '辅助函数参数传入 Object.freeze 定义的常量,默认值不算', body: 'useStore((s) => pick(s, FROZEN));', top: 'const FROZEN = Object.freeze([]);\nfunction pick(s, d = []) { return s.x ?? d; }' },
+  { name: 'tsx:Object.seal 包带断言的空数组定义的常量,默认值不算', body: 'useStore((s: any) => pick(s, SEALED));', top: 'const SEALED = Object.seal([] as string[]);\nfunction pick(s: any, d: string[] = []) { return s.x ?? d; }', file: TSX },
+  // 闭包与选择器自己的参数:钩子总会传入状态,第一个参数的默认值不会生效;外层哪一层都不包含的变量不算
+  { name: '选择器第一个参数的默认值不算', body: 'useStore((s = {}) => s);' },
+  { name: '局部函数用闭包返回选择器第一个参数,默认值不算', body: 'useStore((s = {}) => { const get = () => s; return get(); });' },
+  { name: '局部函数用闭包返回选择器里的已有数据', body: 'useStore((s) => { const list = s.list; const get = () => list; return get(); });' },
+  { name: '局部函数用到组件参数,不算', body: 'useStore((s) => { const get = () => k; return get(); });' },
+  { name: 'tsx:this 参数不占选择器参数的位置', body: 'useStore(sel);', top: 'function sel(this: void, s: any = {}) { return s; }', file: TSX },
 ].map((c) => ({ rule: RULE, expect: 0, ...c }));
 
 const DIALOG = [];
