@@ -260,7 +260,7 @@ router.get('/subscription-usage', async (req, res) => {
   res.json(data);
 });
 
-// 从 CLI stdout 里抓 file:///…​.html 换成候选本地路径(按顺序试读,先能读到的算数)。
+// 从 CLI stdout 里抓 file:///….html 换成候选本地路径(按顺序试读,先能读到的算数)。
 // 抓不到就只给稳定回落路径 —— 单个候选读不到时不再直接 500,继续试下一个。
 //
 // Windows 上 CLI 打印的是 file:///C:/Users/…/report.html:捕获组拿到的是 /C:/Users/…
@@ -304,7 +304,7 @@ router.post('/insights-report', async (_req, res) => {
   proc.stdout.on('data', (c) => { out += c.toString(); });
   proc.on('close', async () => {
     if (done) return;
-    // 从输出里抓 file:///…report…​.html。抓不到则回退到稳定路径 report.html。
+    // 从输出里抓 file:///…report….html。抓不到则回退到稳定路径 report.html。
     // 逐个候选试读:抓到的路径读不到时,继续回落稳定路径 report.html(命中正则就不再回落
     // 是 Windows 上 500 的成因之一);全读不到才报错,错误文案保持原样。
     let lastErr = null;

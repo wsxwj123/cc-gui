@@ -29,12 +29,6 @@ CASE=clean node mock-api.js   # 终端 A:假 Anthropic 端点,监听 127.0.0.1:8
 - `requests.log` — 请求流水
 - `err-<case>.log` — CLI stderr
 
-## 用例(主会话尾部的六种形态)
-
-`clean` / `dangling_user` / `dangling_tooluse` / `dangling_toolresult` /
-`dangling_toolresult_err` / `interrupted`,构造代码见 `mkcase.js` 顶部注释。
-主任务正文带 `MAINTASK` 标记,旁问正文带 `SIDEQUESTION_MARKER`,便于在截包里对号入座。
-
 ## 可断言的三件事
 
 1. **payload 的 `tools` 恒为 `[]`** —— `--tools ""` 只关内置工具集,MCP 要靠空

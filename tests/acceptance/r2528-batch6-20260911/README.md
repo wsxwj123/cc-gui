@@ -73,31 +73,6 @@ secret/password/cookie/authorization/api-key/resume-token/access-token 之类字
 | R28-19 切账户失效 | 两个官方账户 | `twoAccounts.switchPath/switchBody` |
 | R28-20 不自行读 token | 需要出站请求录制 | `outboundRecording.observedRequestsPath` |
 
-## 设计轮实测（2026-09-11，隔离实例 127.0.0.1:57280，worktree 构建 0.2.378）
-
-- 全量结果：**54 条，5 通过，49 失败**（14 条是 `ENVIRONMENT_BLOCKED`，35 条是断言失败＝合同未实现）。
-  原始日志：`.artifacts/design-run.log`。
-- 通过的 5 条：R25-23（正常发送原样追加）、R28-01（非官方 provider 不冒官方）、R28-07（查询不改
-  provider）、R28-08（查询不写会话）、R28-21（额度区仍存在）。
-- 该构建上的行为（设计期观测，非结论）：
-  - `GET /api/subscription-usage` 无 probe 返回 `{"official":false}`；`?probe=1` 返回
-    `{"official":true,"error":"未找到 Claude 登录凭证（请在 Claude Code 中登录）"}`——没有
-    status/source/fetchedAt/accountScope/三段额度字段，也没有稳定 `code`。
-  - `POST /api/provider/fetch-models` 省略 id 返回 `{"models":[],"note":"..."}`；`{id}` 已存在的
-    非官方 provider 会真的读上游 `/v1/models`；官方分支（`builtin-official`）返回
-    404 `{"error":"provider 不存在或非 OpenAI 格式"}`。
-  - 历史路由存在但是旧形态：`{error:"..."}`（无 `ok/code`），**没有 dry-run 概念**——给
-    `dryRun:true` 或缺 `dryRun` 都会真的执行截断（R25-01/02/09 因此红）；未知预览 token 也直接执行
-    （R25-09 收到 `{"trimmed":true,...}`）。
-  - 一次被执行的 trim 之后，该会话的本地 CLI 进程从 `/api/processes` 里消失（R25-22 观测到）——
-    与"预览/操作不停止任务"的合同相反。
-  - `POST /api/sessions/:sid/repair-official-compat` 对一个回合已结束的会话返回 409
-    `{"error":"会话正在运行,请先停止再清理"}`：该路径把常驻的本地 CLI 进程也算"运行中"（口径歧义，见下）。
-  - R28-15 观测到：读取非官方（OpenAI 形态）provider 的 `/v1/models` 时，请求带了
-    `anthropic-version` 头——与"非官方分支不注入 Claude 专用参数"相抵（待裁决的候选发现）。
-  - UI：用量面板里有「额度 · PR5 STUB」区（第三方 provider 额度，失败时显示"额度接口请求失败"）；
-    全页没有"额度暂不可用"、也没有 `/usage` 入口。
-
 ## 合同歧义（原样交回主裁决，未自行定夺）
 
 1. `GET /api/subscription-usage` 不带 probe、且当前是非官方 provider 时，`status/source/fetchedAt/

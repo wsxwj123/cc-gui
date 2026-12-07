@@ -8,10 +8,6 @@
 ( cd "<工作树根>" && /opt/homebrew/bin/node --test --test-force-exit tests/acceptance/r178b-proxy-unrecognized/r178b.acceptance.mjs )
 ```
 
-## 文件
-- `r178b.acceptance.mjs`：21 条用例（P1–P21，名字以清单编号开头；有 (a)(b)(c) 分点的在同一条里逐个断言，断言信息带分点）。
-- `fake-upstream.mjs`：假上游（本机 `listen(0)`）+ 向代理发请求的小客户端 + SSE 解析。
-
 ## 隔离
 - 导入代理模块前，`HOME` / `USERPROFILE` 指向临时目录，清掉 `ANTHROPIC_*` 与 http(s)/all_proxy 环境变量。
 - 代理用 `startOpenAIProxy(0)` 取空闲端口，只用 `startOpenAIProxy` 与 `setOpenAIUpstream` 两个导出。

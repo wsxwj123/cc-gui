@@ -2,26 +2,6 @@
 
 验证需求「回滚不再按发送设备(浏览器)的时钟定位会话记录截断点与文件快照」(依据 `.devflow/BRIEF-r216-rollback-time-anchor.md` 与 `.devflow/INTERFACE-r216-rollback-time-anchor.md`,黑盒)。
 
-## 怎么跑
-
-```sh
-bash tests/acceptance/r216-rollback-time-anchor/run.sh                                  # 全量(含页面用例,约 25–30 分钟)
-bash tests/acceptance/r216-rollback-time-anchor/run.sh --reporter=line,json              # 额外参数原样转给 npx playwright test
-PLAYWRIGHT_JSON_OUTPUT_NAME=/某路径/out.json bash .../run.sh --reporter=line,json        # JSON 结果落文件
-bash .../run.sh -g 'A3'                                                                  # 只跑某几条(按标题过滤)
-R216_HOLD=1 bash .../run.sh                                                              # 只起隔离实例,不跑用例(调试)
-```
-
-`run.sh` 自己起隔离后端(6923)与 Vite 源码直出的前端(6924),跑完只按 `.artifacts/pids` 里记录的进程号收尾。不要与别的验收套件同时跑,也不要同时跑两份。
-
-## 文件
-
-- `p-page.spec.mjs`:页面用例 P1–P9(WebKit;P10 旧检查点按时间回到,r228 起退役)。P1–P4 各按 5 种页面时钟偏差(无偏差 / 慢 5 秒 / 慢 2 分钟 / 快 1 秒 / 快 2 分钟)参数化。
-- `a-api.spec.mjs`:接口与纯函数用例 A1–A8(A5b 已退役)(不开页面)。
-- `helpers/fake-claude.mjs`:假命令行,照真实命令行 2.1.331 的会话记录形态(入队记录 → 出队记录 → 提问行,提问行编号取自标准输入消息的 uuid;已出现过的编号整条忽略)。
-- `helpers/fixtures.mjs`、`helpers/runtime.mjs`:夹具(随机 UUID 会话、系统临时目录下的工作区)、页面时钟偏差、回退菜单与检查点时间线的操作。
-- 页面时钟偏差:初始化脚本平移页面里的 `Date.now()` 与不带参数的 `new Date()`,时间照常流逝;后端与假命令行不受影响。
-
 ## 注意
 
 - 假命令行的日志在 `.artifacts/runtime-data/home/fake-claude/`:`launch-<工作区名>.jsonl`(每次启动一行)、`stdin-<工作区名>.jsonl`(每读到一条标准输入消息一行)。

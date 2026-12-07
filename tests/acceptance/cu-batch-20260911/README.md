@@ -46,36 +46,6 @@ reported as `ENVIRONMENT_BLOCKED`; a change that survives a second sample after 
 failure. Run the suite while you are not switching apps, and treat a front-app change during a
 dispatch call as an R14 failure.
 
-## Running
-
-```bash
-# discovery (no server, no side effects)
-npx playwright test -c tests/acceptance/cu-batch-20260911/playwright.config.mjs --list
-
-# the whole suite, no guards: every safe case runs, everything else reports ENVIRONMENT_BLOCKED
-BASE_URL=http://127.0.0.1:57280 \
-  npx playwright test -c tests/acceptance/cu-batch-20260911/playwright.config.mjs
-
-# one case
-BASE_URL=http://127.0.0.1:57280 \
-  npx playwright test -c tests/acceptance/cu-batch-20260911/playwright.config.mjs -g 'CU-R16-05'
-
-# full run with the disposable window and real input enabled (only after the targeted-tool contract lands)
-BASE_URL=http://127.0.0.1:57280 CU_ALLOW_FIXTURE=1 CU_ALLOW_INPUT=1 \
-  npx playwright test -c tests/acceptance/cu-batch-20260911/playwright.config.mjs
-
-# screenshot lifecycle cases additionally need the product's own screenshot directory
-BASE_URL=http://127.0.0.1:57280 CU_ALLOW_SCREEN_READ=1 CU_SHOTS_DIR="$HOME/.claude-gui/cu-runtime/shots" \
-  npx playwright test -c tests/acceptance/cu-batch-20260911/playwright.config.mjs -g 'CU-R18'
-```
-
-`BASE_URL` must be loopback and must not be 6677/6689 (reused guard from the first-batch layer).
-`globalTeardown` kills the disposable TextEdit pid and deletes its file even when cases fail.
-
-No browser is launched: the suite drives the `ccgui-computer-use` MCP server over stdio JSON-RPC
-(path taken from `GET /api/computer-use/status` → `mcpPath`/`nodePath`) and the
-`/api/computer-use/*` HTTP surface. Playwright is only the runner/discovery/exit-code layer.
-
 ## The R16/R17 effect oracle: the window's text, read through the Accessibility API
 
 The independent half of R16/R17 is `helpers/cu-ax-probe.swift` (compiled into `.artifacts/` on first

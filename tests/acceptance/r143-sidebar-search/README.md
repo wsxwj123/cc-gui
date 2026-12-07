@@ -64,26 +64,6 @@ S4 只判"界面不再认为这一轮在跑"(停止键消失):"停止是否真�
    `document.querySelector('[data-cgui-confirm]')`。没这道守卫,焦点在侧栏内时这一击会被侧栏吞掉
    ⇒ 卡片拒不掉 / 确认框关不掉,S7、S9 红。
 
-## 怎么跑
-
-```sh
-cd ~/Desktop/claude/claude\ gui
-tests/acceptance/r143-sidebar-search/run.sh                 # 全量(15 条)
-tests/acceptance/r143-sidebar-search/run.sh -g 'S3'         # 只跑 S3
-tests/acceptance/r143-sidebar-search/run.sh -g 'S5|S5b'     # 只跑 P3 的两个出口
-tests/acceptance/r143-sidebar-search/run.sh -g 'S5|S5b|S5c|S5d' # 只跑 P3 的四个出口/口径
-tests/acceptance/r143-sidebar-search/run.sh -g 'S6|S7|S9'   # 只跑三条浮层守卫(另加 S4b 的 IME 守卫)
-```
-
-`run.sh` 自己做:建夹具(隔离 `HOME` 在本套件 `.artifacts` 下)→ 起隔离实例(端口动态挑,见下)→
-起 vite dev server(**源码直出**,不是 `client/dist`)→ 跑用例 → 按记录的 pid 收掉进程。
-日志在 `.artifacts/runs/<时间戳>/logs/{server.log,vite.log}`;假 CLI 的控制目录在
-`<数据根>/home/fake-claude`(经 `R143_CTL` 注入用例)。
-
-**端口**:从 `6700–6999` 里挑**当前空闲**的(用 `lsof` 实测,不是静态分段),硬拒 `6677 / 6689 / 6710`。
-所以与别的套件(含并发跑的回归)不会撞端口;**但与别的写者同时跑会让 dev server 整页重载**
-(vite 监听 `client/`),那种情况下的结论一律不算数 —— 见 PLAN §4.2 / TEST-PLAN §6。
-
 ## 边界(本套件不考的)
 
 - 不覆盖接管提示 / 后台横幅(那是 r118 的考题);S3/S4/S7 只关心"这一击归谁"。

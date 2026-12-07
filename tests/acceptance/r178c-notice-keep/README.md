@@ -6,18 +6,6 @@
 只通过页面观测(`[data-cgui="message-list"]` 的可见文字、`[data-cgui="stop-btn"]`、输入框、「发送」按钮、侧栏 `project-row` / `session-row`),
 不碰内部模块,不断言内部状态。准备步骤里只调用应用的设置接口 `PUT /api/prefs/stall-timeout`(`{"value":"5m"}` / `{"value":"never"}`)。
 
-## 怎么跑
-
-```sh
-bash tests/acceptance/r178c-notice-keep/run-isolated.sh                     # 全量:WebKit 全部 T1~T4 + Chromium 的 T1/T3
-bash tests/acceptance/r178c-notice-keep/run-isolated.sh --project=webkit    # 只跑 WebKit
-bash tests/acceptance/r178c-notice-keep/run-isolated.sh --project=chromium  # 只跑 Chromium(T1/T3)
-bash tests/acceptance/r178c-notice-keep/run-isolated.sh --grep 'T2 '        # 额外参数原样转给 playwright
-R178C_HOLD=1 bash tests/acceptance/r178c-notice-keep/run-isolated.sh        # 只起隔离实例不跑用例(调试用)
-```
-
-输出建议存文件:`... > tests/acceptance/r178c-notice-keep/.artifacts/full.log 2>&1`(先 `mkdir -p` 该目录)。不要同时跑两份,也不要和别的验收套件同时跑。
-
 ## 隔离
 
 - 端口:后端 6797、Vite 开发服务器 6798(写死);启动前用 `lsof` 确认空闲,被占就退出;硬拒 6677 / 6689 / 6710 / 8798 / 8799。
@@ -51,20 +39,6 @@ R178C_HOLD=1 bash tests/acceptance/r178c-notice-keep/run-isolated.sh        # �
 
 状态文件 `status-<工作区目录名>.json`:`{ "received": 已收到的用户消息条数, "processed": 已处理完(回合结束事件已输出)的条数 }`;
 「第几条」的计数记在这里,应用在两条消息之间重启命令行(静默超时会终止进程)也接得上。
-
-## 用例(名字以清单编号开头)
-
-| 编号 | 设置 / 形态 | 验什么 |
-| --- | --- | --- |
-| T1 | `5m` / subagent-silent | 出现「无后续输出」且同时含「已结束本回合」;停止键消失;从停止键消失起连续 10 秒提示一直在;10 秒后 `R178CMAIN`、M1 标记各恰好 1 次(**修复前应失败**) |
-| T2 | `5m` / subagent-silent → normal | 提示出现、停止键消失、再等 2 秒后发 M2;M2 回复结束再等 3 秒:不含「无后续输出」;`R178OK`、M1、M2 各 1 次;顺序 M1 < `R178CMAIN` < M2 < `R178OK` |
-| T3 | `never` / subagent-silent | 出现「无后续输出」且含「不自动结束本回合」、不含「已结束本回合」;4 秒后停止键仍在;点停止后 15 秒内停止键消失;再过 5 秒不含「无后续输出」,`R178CMAIN` 恰好 1 次 |
-| T4 | `5m` / normal → compact | M1 正常回复结束再等 2 秒后发 `/compact`:出现「上下文已压缩，可继续对话」;停止键消失后连续 10 秒一直在 |
-
-浏览器:WebKit 跑 T1~T4,Chromium 另跑 T1、T3。
-
-「出现」靠页面内观察器(每 25 毫秒 + 每次 DOM 变动采样一次消息区文字):提示在修复前只存在一两秒,外部几百毫秒一次的轮询容易漏。
-「连续 N 秒一直在」= 这 N 秒里观察器每一次采样都有该子串,并且相邻采样间隔 ≤ 500 毫秒(否则不算数)。
 
 ## 没覆盖
 

@@ -6,6 +6,7 @@
 #   PLAYWRIGHT_JSON_OUTPUT_NAME=/path/out.json bash .../run.sh --reporter=line,json
 #   bash .../run.sh -g 'A5'                                                      # 只跑某几条
 #   R217_HOLD=1 bash .../run.sh                                                  # 只起实例不跑用例(调试用)
+#   R217_WRITE_BASELINE=1 bash .../run.sh -g 'A1 普通会话'                         # 重写 A1 基准 baseline/a1-messages.json:只在改动前的代码上做,与代码一起提交
 #
 # 端口:后端 6927、开发服务器 6928(写死);启动前用 lsof 确认空闲,被占就退出。硬拒 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799。
 # 隔离:HOME 与 USERPROFILE 指到本套件 .artifacts/runtime-data/home;后端带 tests/unit/q8-helpers/cu-preload.mjs 预加载;

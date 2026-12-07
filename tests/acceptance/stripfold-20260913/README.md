@@ -5,19 +5,6 @@
 
 只断言**用户看得见的行为**（公开文案 / role / `data-*` 锚点），不读产品源码，不碰内部变量名。
 
-## 怎么跑
-
-```sh
-cd tests/acceptance/stripfold-20260913
-./run-isolated.sh                 # 全量（约 8~12 分钟；含 120s 静置 + 60 格拖拽两条慢用例）
-./run-isolated.sh --grep 'SF-1'   # 只跑某一组
-SF_PORT=6781 ./run-isolated.sh    # 指定端口（默认 6700+ 里挑空闲）
-```
-
-脚本自己：建夹具 → 起隔离实例（自有数据根 `.artifacts/runtime-data` + 隔离 HOME
-+ PATH 上挂**假 claude**）→ 跑用例 → 杀掉自己起的那条进程（按 pid + 端口两道）。
-**绝不碰 6677 / 6689**（用户在用）；连隔离实例的地址都要过 `helpers/runtime.mjs` 的守卫。
-
 ## 四组用例
 
 | 组 | 文件 | 测什么 |

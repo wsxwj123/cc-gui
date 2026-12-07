@@ -3,19 +3,6 @@
 判据全部来自接口文件 `.devflow/r154-ui-live-line-接口.md` 的「行为清单」L1–L15（每条一个测试，标题以 `L1`…`L15` 开头）。
 只断言**用户看得见的行为**：接口文件列出的 `data-*` 锚点、公开文案、role、计算样式；不读产品源码、不读 React state。
 
-## 怎么跑（一条命令）
-
-```sh
-bash tests/acceptance/r154-ui-live-line/run-isolated.sh                 # 全量（约 6~10 分钟，其中 L2 要真等 60 多秒才能看到「1m 5s」）
-bash tests/acceptance/r154-ui-live-line/run-isolated.sh --grep 'L3 '   # 只跑某一条（额外参数原样转给 playwright）
-R154_BROWSERS=webkit,chromium bash .../run-isolated.sh                  # 默认只跑 webkit（与桌面应用同引擎）；加 chromium 对照
-R154_MODE=dist bash .../run-isolated.sh                                 # 默认是 Vite 源码直出（改完前端不用 build）；dist = 后端直接托管 client/dist
-R154_PORT=6781 bash .../run-isolated.sh                                 # 指定后端端口（只许 6700–6999）
-R154_HOLD=1 bash .../run-isolated.sh                                    # 只起实例不跑用例（调试用）；收尾：kill 本脚本进程（trap 会按记录的 pid 收子进程）
-```
-
-脚本自己做的事：建夹具 → 起隔离后端 → 起 Vite（源码直出；`/api`、`/ws` 只代理到本套件自己的后端端口）→ 预检 + 热身 → 跑用例 → **只按 `.artifacts/pids` 里记录的 pid** 收尾（不 pkill、不按端口或进程名杀）。
-
 ## 隔离
 
 - 端口只用 6700–6999 里 `lsof` 查过空闲的；硬拒 6677 / 6689 / 6710 / 8798 / 8799（脚本、Vite 配置、`helpers/runtime.mjs` 三处各拦一次）。

@@ -9,34 +9,6 @@ Contract source: `.devflow/INTERFACE-20260911-pricing.md`（本次接口约定�
 
 本套件**只依据接口约定写死预期**，不读实现代码；每个用例的期望值都能在契约里指出出处。
 
-## How to run（一条命令）
-
-```bash
-tests/acceptance/pricing-accuracy-20260911/run-isolated.sh
-```
-
-脚本自己起隔离实例（数据根 = 本套件 `.artifacts/runtime-data`，随机空闲回环端口）、跑完杀掉进程；
-额外参数原样转给 playwright，例如 `./run-isolated.sh --grep 'PA-3'`、`PA_PORT=57301 ./run-isolated.sh`。
-
-已经有实例在跑时也可以直接用 BASE_URL（脚本只是省事，不是唯一入口）：
-
-```bash
-BASE_URL=http://127.0.0.1:<隔离端口> PA_ALLOW_UI=1 \
-  npx playwright test -c tests/acceptance/pricing-accuracy-20260911/playwright.config.mjs
-```
-
-**开跑前有一次实例身份预检**（`global-setup.mjs`）：它拿本套件数据根里的派生夹具会话去问实例，
-读不到就一句话报错并停下 —— 指错实例（复用了别套件/别轮次留下的实例）时，宁可这样停，也不要跑出
-一堆像产品缺陷的红。预检不碰契约字段，所以不会把产品问题伪装成环境问题。
-
-列用例不连服务器：`npx playwright test -c tests/acceptance/pricing-accuracy-20260911/playwright.config.mjs --list`
-
-只跑某一组：加 `-g 'PA-(1|2)'`（时间/阈值/缓存写）`-g 'PA-4'`（HTTP）`-g 'PA-6'`（余量+预设）等。
-
-`usage-byperiod-e2e.spec.mjs`（PA-423…425）**不需要 `BASE_URL`**：它自己按契约 §10.11④ 造一个隔离 HOME
-并起一次性实例（随机空闲回环端口，跑完即杀），所以单独跑也可以：
-`npx playwright test -c tests/acceptance/pricing-accuracy-20260911/playwright.config.mjs usage-byperiod-e2e.spec.mjs`
-
 ## Safety and setup
 
 1. 隔离实例：未占用的回环端口（**不要**用 6677/6689 —— helper 会拒绝），数据根在
