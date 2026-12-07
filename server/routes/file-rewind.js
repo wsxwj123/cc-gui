@@ -15,8 +15,8 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { parseJsonl } from '../utils/jsonl-parser.js';
-import { isSessionIdShape, readCurrentBranch, wellFormedRewindPoint } from '../services/session-reader.js';
-import { branchFilter, isPromptLine, sdkDirOf } from '../utils/session-branch.js';
+import { isSessionIdShape, readCurrentBranch, wellFormedRewindPoint, cwdFromHead } from '../services/session-reader.js';
+import { branchFilter, isPromptLine } from '../utils/session-branch.js';
 import { isRefId } from '../utils/message-anchor.js';
 import { withSessionOp } from '../services/session-op-lock.js';
 import { withSideRewind, isCheckpointMissingText, SIDE_REWIND_TIMEOUT_MS } from '../services/native-file-rewind.js';
@@ -104,6 +104,9 @@ function isPromptInView(view, messageUuid) {
 // ── 执行者选择(方案 1.2)────────────────────────────────────────────────────────────────────────────
 // flow(exec):在一个执行者上做完预演(以及需要时的真还原);exec(dryRun) → 执行结果(native-file-rewind.js 的形态),常驻进程不可用时
 // 为 null,flow 随之返回 null。先在常驻进程上跑 flow;返回 null 再起续接进程,在它上面从头跑一遍。
+// cwd = 续接进程的工作目录,调用方给会话工作目录(cwdFromHead:第一条带 cwd 的记录,与常驻进程的启动目录一致)。命令行按进程的
+// 工作目录展开备份登记里的相对路径,登记又以启动目录为基准;给最后一条的 cwd(sdkDirOf)的话,模型中途 cd 进子目录之后预演
+// 清单会错成 sub/sub/… 、真还原一个文件也不动(.devflow/SECURITY-r228-native-checkpoint.md 末尾实测)。
 // → flow 的返回值 | { busy:true }(续接进程没有名额)| { failed }(会话记录里没有工作目录,起不了续接进程)
 async function withExecutor(d, { sessionId, messageUuid, cwd }, flow) {
   const live = await flow((dryRun) => d.liveRewind(sessionId, messageUuid, { dryRun, timeoutMs: d.liveTimeoutMs }));
@@ -164,7 +167,7 @@ async function rewindFilesLocked(d, { sessionId, file, messageUuid, dryRun, expe
     return rewindFailedHttp(READ_FAILED_REASON, false);
   }
   if (!isPromptInView(read.view, messageUuid)) return errorHttp(MESSAGE_NOT_FOUND);
-  const out = await withExecutor(d, { sessionId, messageUuid, cwd: sdkDirOf(read.records) },
+  const out = await withExecutor(d, { sessionId, messageUuid, cwd: cwdFromHead(read.records) },
     (exec) => rewindFilesFlow(exec, { dryRun, expectedHash, sessionId }));
   if (out.busy) {
     logOp('rewind-files', sessionId, REWIND_BUSY.code);
@@ -204,7 +207,7 @@ async function restoreFileLocked(d, { sessionId, file, messageUuid, target }) {
     logOp('restore-file', sessionId, planned.code, ` status=${planned.status}`);
     return errorHttp(planned);
   }
-  const pv = await withExecutor(d, { sessionId, messageUuid, cwd: sdkDirOf(read.records) }, restorePreviewFlow);
+  const pv = await withExecutor(d, { sessionId, messageUuid, cwd: cwdFromHead(read.records) }, restorePreviewFlow);
   if (pv.busy) {
     logOp('restore-file', sessionId, REWIND_BUSY.code);
     return errorHttp(REWIND_BUSY);

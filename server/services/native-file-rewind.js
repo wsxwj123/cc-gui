@@ -1,7 +1,7 @@
 // r228(方案 1.2、接口 3.2.1):整轮文件还原的续接进程执行者,以及两种执行者(常驻进程、续接进程)共用的结果形态。
 // 本会话没有可用的常驻进程时,起一个续接进程调用开发包 rewindFiles。形态照抄 r217 校验进程(rewind-probe.js):流式输入、
 // 一条消息都不推,resume + enableFileCheckpointing,不加载设置、不起 MCP(settingSources:[]、strictMcpConfig、mcpServers:{}),
-// 环境 = cleanChildEnv() + 四个静默变量(PROBE_QUIET_ENV),工作目录由调用方给(sdkDirOf(records))。
+// 环境 = cleanChildEnv() + 四个静默变量(PROBE_QUIET_ENV),工作目录由调用方给(会话工作目录:第一条带 cwd 的记录,cwdFromHead)。
 // 从起进程到拿到结果整体限时 10 秒;拿到结果后结束输入,3 秒不退出则中止。全局同时在跑的续接进程最多 2 个,从起进程到它退出都占
 // 名额;没有名额不排队、不起进程(调用方回 503)。执行者的选择、清单哈希比对与错误码由接口层定,这里只给执行结果。
 //

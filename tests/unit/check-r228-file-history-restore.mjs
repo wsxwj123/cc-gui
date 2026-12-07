@@ -2,7 +2,8 @@
 // node tests/unit/check-r228-file-history-restore.mjs
 // 合成会话记录与备份目录(形态照 .devflow/r228-spike/out/E9rule.transcript.jsonl):三轮,覆盖 E9 的六类文件(多轮改的 b、轮间手改的 c、
 // 第一轮新建第二轮又改的 n1、第二轮新建的 n2、第二轮才首次改的 k、NotebookEdit 的 nb.ipynb),另有旧写法 isSnapshotUpdate、符号链接、
-// 目录变化、工作区外、备份名不合格、备份目录是链接、权限位、写盘失败、检查点列表、删会话连带删备份目录。只用 mkdtemp 临时目录。
+// 目录变化、工作区外、会话中途换目录(会话工作目录取第一条 cwd)、备份名不合格、备份目录是链接、权限位、写盘失败、检查点列表、
+// 删会话连带删备份目录。只用 mkdtemp 临时目录。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,6 +13,8 @@ import crypto from 'node:crypto';
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r228-fh-')));
 process.env.HOME = tmp; process.env.USERPROFILE = tmp; process.env.CGUI_DISABLE_FILE_WATCHER = '1';
 const fh = await import('../../server/services/file-history-restore.js');
+const rd = await import('../../server/services/session-reader.js');
+const br = await import('../../server/utils/session-branch.js');
 
 const results = [];
 async function check(name, fn) {
@@ -205,6 +208,78 @@ await check('工作区外 → 403:工作区外的文件、.. 跳出、经链接�
   const noCwd = { ...s, records: s.records.map((r) => { const { cwd, ...rest } = r; return rest; }) };
   assert.deepEqual(await restore(noCwd, U2, s.at('b.txt')), OUT);
   assert.equal(read(s.at('b.txt')), 'b3');
+});
+
+// ── 会话中途换目录(接口 3 开头「会话工作目录」、3.2.3;安全审计「重要 1」)──
+await check('会话工作目录 = 第一条带 cwd 的记录(cwdFromHead),中途换目录不变;sdkDirOf 是最后一条', () => {
+  const recs = [{ type: 'summary' }, null, 'garbage', { cwd: '' }, { cwd: 5 }, { type: 'attachment', cwd: '/ws' }, { type: 'user', cwd: '/ws/sub' }, { type: 'x' }];
+  assert.equal(rd.cwdFromHead(recs), '/ws');
+  assert.equal(br.sdkDirOf(recs), '/ws/sub');
+  assert.equal(rd.cwdFromHead([{ type: 'summary' }, null]), null);
+  assert.equal(rd.cwdFromHead([]), null);
+});
+
+// 第一条记录的 cwd 是启动目录,模型 `cd sub` 之后的记录 cwd 是子目录;登记以启动目录为基准(a.txt、sub/a.txt、new.txt),都带
+// realParentDir。启动目录与子目录里各有一个 a.txt;new.txt 是这一轮在启动目录里新建的,子目录里另有一个没登记的同名 new.txt。
+// 另有一条不带 realParentDir 的相对登记 b.txt(子目录里也有一个没登记的 b.txt)和一条绝对路径登记 abs.txt。
+await check('会话中途换目录:启动目录与子目录里的同名文件各自恢复、新建的删除、互不影响;不带 realParentDir 的按启动目录展开', async () => {
+  const ws = path.join(tmp, 'midcd', 'ws');
+  const sub = path.join(ws, 'sub');
+  fs.mkdirSync(sub, { recursive: true });
+  const TURN = 'f2280000-0000-4000-8000-0000000000c1';
+  const NEXT = 'f2280000-0000-4000-8000-0000000000c2';
+  const T = '2026-12-07T02:00:00.000Z';
+  const bk = (tp, content, realParentDir) => {
+    const n = `${crypto.createHash('sha256').update(`midcd/${tp}`).digest('hex').slice(0, 16)}@v1`;
+    fs.writeFileSync(path.join(HIST, n), content);
+    return { backupFileName: n, version: 1, backupTime: T, ...(realParentDir ? { realParentDir } : {}) };
+  };
+  const delta = (tp, b) => ({ type: 'file-history-delta', messageId: crypto.randomUUID(), snapshotMessageId: TURN, trackingPath: tp, backup: b, timestamp: T });
+  const msg = (type, uuid, parentUuid, cwd, text) => ({ parentUuid, isSidechain: false, type, message: { role: type, content: type === 'user' ? text : [{ type: 'text', text }] }, uuid, timestamp: T, cwd, sessionId: SID });
+  const A1 = crypto.randomUUID(); const A2 = crypto.randomUUID(); const A3 = crypto.randomUUID();
+  const records = [
+    { type: 'file-history-snapshot', messageId: TURN, snapshot: { messageId: TURN, trackedFileBackups: {}, timestamp: T }, isSnapshotUpdate: false },
+    msg('user', TURN, null, ws, '改文件'),
+    delta('a.txt', bk('a.txt', 'a0', ws)),
+    msg('assistant', A1, TURN, ws, 'cd sub && pwd'),
+    msg('assistant', A2, A1, sub, sub), // 换目录之后,后面记录的 cwd 是子目录
+    delta('sub/a.txt', bk('sub/a.txt', 'sa0', sub)),
+    delta('new.txt', { backupFileName: null, version: 1, backupTime: T, realParentDir: ws }),
+    delta('b.txt', bk('b.txt', 'b0', null)),
+    delta(path.join(ws, 'abs.txt'), bk('abs.txt', 'abs0', ws)),
+    msg('assistant', A3, A2, sub, 'done'),
+    { type: 'file-history-snapshot', messageId: NEXT, snapshot: { messageId: NEXT, trackedFileBackups: {}, timestamp: T }, isSnapshotUpdate: false },
+    msg('user', NEXT, A3, sub, '下一轮'),
+  ];
+  // 前提:最后一条带 cwd 的是子目录,第一条是启动目录
+  assert.equal(br.sdkDirOf(records), sub);
+  assert.equal(rd.cwdFromHead(records), ws);
+  const at = (f) => path.join(ws, f);
+  const now = { 'a.txt': 'a1', 'sub/a.txt': 'sa1', 'new.txt': 'n1', 'sub/new.txt': 'keep', 'b.txt': 'b1', 'sub/b.txt': 'sb', 'abs.txt': 'abs1' };
+  for (const [f, c] of Object.entries(now)) fs.writeFileSync(at(f), c);
+  const s = { records };
+  const preview = ['a.txt', 'sub/a.txt', 'new.txt', 'b.txt', 'abs.txt'].map(at); // 命令行以启动目录展开登记得出的清单
+  const pa = await plan(s, TURN, at('a.txt'));
+  assert.equal(pa.ok, true, JSON.stringify(pa));
+  assert.deepEqual([pa.plan.target, pa.plan.realParentDir], [at('a.txt'), ws]);
+  const ps = await plan(s, TURN, at('sub/a.txt'));
+  assert.equal(ps.ok, true, JSON.stringify(ps));
+  assert.deepEqual([ps.plan.target, ps.plan.realParentDir], [at('sub/a.txt'), sub]);
+  assert.notEqual(ps.plan.backupPath, pa.plan.backupPath, '子目录的 a.txt 用它自己的备份');
+  // 逐个恢复,每次只动被点的那一个
+  const disk = { ...now };
+  for (const [f, action, content] of [['a.txt', 'restored', 'a0'], ['sub/a.txt', 'restored', 'sa0'], ['new.txt', 'deleted', null], ['b.txt', 'restored', 'b0'], ['abs.txt', 'restored', 'abs0']]) {
+    assert.deepEqual(await restore(s, TURN, at(f), { preview }), { ok: true, action }, f);
+    if (content === null) delete disk[f]; else disk[f] = content;
+    assert.equal(fs.existsSync(at(f)), content !== null, f);
+    for (const [g, c] of Object.entries(disk)) assert.equal(read(at(g)), c, `恢复 ${f} 之后的 ${g}`);
+  }
+  assert.equal(fs.existsSync(path.join(sub, 'sub')), false, '没有 sub/sub 之类的错路径');
+  // 子目录里没登记的同名文件:没有备份,不会被当成启动目录那一份
+  for (const f of ['sub/new.txt', 'sub/b.txt']) {
+    assert.equal((await restore(s, TURN, at(f), { preview })).code, 'FILE_BACKUP_MISSING', f);
+    assert.equal(read(at(f)), now[f], f);
+  }
 });
 
 await check('备份名不合格、备份不在、备份是链接或目录、备份目录是链接 → 404,不读不写', async () => {

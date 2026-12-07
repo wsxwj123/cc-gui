@@ -4,14 +4,16 @@
 //   同编号的多行(旧版命令行用 isSnapshotUpdate:true 记本轮新追踪的文件)合并进同一份登记。
 // - file-history-delta:按 snapshotMessageId 把 trackingPath → backup 并进那条提问的登记(本轮首次追踪的文件)。
 // 登记 = { backupFileName: string | null, version, realParentDir };backupFileName 为 null = 那一轮之前文件不存在(恢复 = 删除)。
-// 备份内容是 <配置目录>/file-history/<会话编号>/<backupFileName> 的整份字节;trackingPath 是相对会话工作目录(sdkDirOf)的路径。
+// 备份内容是 <配置目录>/file-history/<会话编号>/<backupFileName> 的整份字节;trackingPath 是相对会话工作目录的路径(工作目录外的
+// 文件为绝对路径)。会话工作目录 = 第一条带 cwd 的记录的 cwd(session-reader.js 的 cwdFromHead,即启动目录):模型中途 cd 之后
+// 记录里的 cwd 会变,登记的基准不变。每条登记还带 realParentDir(备份时所在目录的真实路径)。
 // 本模块不读会话记录文件(调用方传入按分支读取那一遍解析好的记录,方案 1.12),不写日志(新日志的约束见方案 R12,由接口层记)。
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { isSessionIdShape } from './session-reader.js';
+import { isSessionIdShape, cwdFromHead } from './session-reader.js';
 import { liveRegistration } from './cli-session-registry.js';
-import { isPromptLine, sdkDirOf } from '../utils/session-branch.js';
+import { isPromptLine } from '../utils/session-branch.js';
 import { isRefId } from '../utils/message-anchor.js';
 
 export const FILE_CHECKPOINTS_MAX = 100; // 命令行只保留最近 100 个快照(E14cap)
@@ -128,8 +130,10 @@ function restoreFailed(e) {
 
 /**
  * 预演之前的判定(接口 3.2.3 判定顺序里的「403 工作区外」与不依赖预演的 404)。
- * records:按分支读取那一遍解析好的会话记录(从中取工作目录 sdkDirOf 与那一轮的登记);configDir:命令行配置目录(~/.claude)。
- * → 403 工作区外(会话记录里没有工作目录也按工作区外)
+ * records:按分支读取那一遍解析好的会话记录(从中取会话工作目录 cwdFromHead 与那一轮的登记);configDir:命令行配置目录(~/.claude)。
+ * 登记项对应的文件(方案 1.5):trackingPath 是绝对路径时原样用;是相对路径时,登记带 realParentDir(绝对路径)就取
+ * 「realParentDir + trackingPath 的文件名」,不带时以会话工作目录为基准展开。
+ * → 403 工作区外(按会话工作目录判;会话记录里没有工作目录也按工作区外)
  *   | 404 FILE_BACKUP_MISSING:那一轮没有登记、登记里没有这个文件、备份名不合格、备份文件不在或不是普通文件、或它的真实路径不在
  *     <配置目录>/file-history/<会话编号>/ 内
  *   | { ok:true, plan:{ target, targetKey, backupPath | null, realParentDir | null } }
@@ -141,7 +145,9 @@ export async function planFileRestore({ records, sessionId, messageUuid, file, c
   if (!isRefId(messageUuid)) throw new TypeError('planFileRestore:messageUuid 不合格');
   if (typeof file !== 'string' || !path.isAbsolute(file)) throw new TypeError('planFileRestore:file 必须是绝对路径');
   if (typeof configDir !== 'string' || !path.isAbsolute(configDir)) throw new TypeError('planFileRestore:configDir 必须是绝对路径');
-  const cwd = sdkDirOf(records);
+  // 会话工作目录取第一条带 cwd 的记录,不取最后一条(sdkDirOf):模型中途 cd 进子目录之后最后一条是子目录,启动目录里的文件
+  // 会被判成工作区外,相对路径也会错拼成 子目录/子目录/…(.devflow/SECURITY-r228-native-checkpoint.md 末尾实测)
+  const cwd = cwdFromHead(Array.isArray(records) ? records : []);
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return { ...FILE_OUTSIDE_WORKSPACE };
   const wantReal = await realFileOf(file);
   const wantKey = fold(wantReal, platform);
@@ -150,7 +156,11 @@ export async function planFileRestore({ records, sessionId, messageUuid, file, c
   if (!registration) return { ...FILE_BACKUP_MISSING };
   let found = null;
   for (const [trackingPath, entry] of registration) {
-    const abs = path.isAbsolute(trackingPath) ? trackingPath : path.resolve(cwd, trackingPath);
+    // 这条登记对应的文件:相对路径优先按登记里的 realParentDir 定位,不依赖对基准目录的推断;realParentDir 不是绝对路径(不合格)
+    // 时按没带处理,改以会话工作目录展开 —— 写入前 applyFileRestore 仍拿它比对所在目录,不合格的必然判成目录已变
+    const abs = path.isAbsolute(trackingPath) ? trackingPath
+      : entry.realParentDir && path.isAbsolute(entry.realParentDir) ? path.join(entry.realParentDir, path.basename(trackingPath))
+        : path.resolve(cwd, trackingPath);
     if (fold(path.basename(abs), platform) !== fold(path.basename(wantReal), platform)) continue; // 先按文件名粗筛,少取真实路径
     const real = await realFileOf(abs);
     if (fold(real, platform) === wantKey) { found = { real, entry }; break; }
