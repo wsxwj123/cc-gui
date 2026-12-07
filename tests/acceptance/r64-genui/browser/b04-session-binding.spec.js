@@ -217,7 +217,7 @@ const SURFACES = [
     fs.writeFileSync(path.join(app.cwd, 'ui.md'), `# 预览\n\n${READONLY_FENCE}\n`);
     await modelSays(page, app, '好的', { box, prompt: 'RO-PREVIEW' });
     await waitTurnEnd(page);
-    await page.keyboard.press('Meta+1');                  // Cmd/Ctrl+1 直达「文件浏览器」
+    await page.keyboard.press('ControlOrMeta+1');         // Cmd/Ctrl+1 直达「文件浏览器」
     await page.getByText('ui.md', { exact: true }).click();
   }],
   // 发行说明的正文由应用作者撰写、打包在前端构建产物里(每个版本一个分包,打开时按需加载),
@@ -239,7 +239,7 @@ const SURFACES = [
       return route.fulfill({ contentType: 'text/javascript',
         body: `export default ${JSON.stringify({ version: ver, date: '2026-01-01', groups: [{ title: '测试', items: [item] }] })};` });
     });
-    await page.keyboard.press('Meta+0');                  // Cmd/Ctrl+0 直达设置「通用」
+    await page.keyboard.press('ControlOrMeta+0');         // Cmd/Ctrl+0 直达设置「通用」
     await page.getByRole('button', { name: '更新说明', exact: true }).click();
     await expect.poll(() => served, { message: '发行说明分包没有被请求:打开方式或分包命名变了' }).toBeGreaterThan(0);
   }],

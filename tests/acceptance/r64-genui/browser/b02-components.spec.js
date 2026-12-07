@@ -193,6 +193,9 @@ test('B22 下拉没写 selected：显示占位，不静默预选第一项', asyn
 });
 
 test('B23 音视频不自动播放', async ({ page, app }) => {
+  // 媒体地址在测试后端上不存在:加载失败时组件把播放器换成「无法播放」提示,下面读到的播放器个数就看谁先到。
+  // 让这两个请求一直挂着不回,播放器停在"加载中",既不报错也不会被替换。
+  for (const media of ['**/a.mp3', '**/a.mp4']) await page.route(media, () => {});
   const { block } = await openFence(page, app, {
     items: [{ type: 'audio', src: '/a.mp3' }, { type: 'video', src: '/a.mp4' }],
   });

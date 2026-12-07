@@ -34,7 +34,11 @@ try { fs.mkdirSync(CTL, { recursive: true }); fs.writeFileSync(path.join(CTL, 's
 
 const projDir = path.join(process.env.HOME || '.', '.claude', 'projects', cwd.replace(/[/\\]/g, '-'));
 const transcript = path.join(projDir, `${sid}.jsonl`);
+// 带 --no-session-persistence 时真 CLI 不写会话记录。宿主给会话起标题就是这样调的,cwd 是用完即删的临时目录;
+// 照写的话侧栏会多出一个指向已删目录的工作区,后面的用例点「新建」可能点进它,发消息报「工作目录不存在」。
+const persist = !argv.includes('--no-session-persistence');
 function append(line) {
+  if (!persist) return;
   try { fs.mkdirSync(projDir, { recursive: true }); fs.appendFileSync(transcript, JSON.stringify(line) + '\n'); } catch { /* 忽略 */ }
 }
 const stamp = () => new Date().toISOString();

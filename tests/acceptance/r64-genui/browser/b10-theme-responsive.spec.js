@@ -109,6 +109,8 @@ test.describe('主题', () => {
     await modelSays(page, app, fence(CHART), { box });
     const series = page.getByTestId(TID.series);
     await series.first().waitFor({ timeout: 20_000 });
+    // 流式期间图表随围栏逐段画出,第一根柱子一出现就去读,可能只读到一条序列。等回合结束、图表定稿再量。
+    await waitTurnEnd(page);
     const colors = await series.evaluateAll((els) => els.map((e) => {
       const s = getComputedStyle(e);
       return s.backgroundColor !== 'rgba(0, 0, 0, 0)' ? s.backgroundColor : s.fill;
