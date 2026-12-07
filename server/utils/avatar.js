@@ -51,7 +51,7 @@ export function parseAvatar(s) {
   if (!v) return null;
   if (AVATAR_FILE_RE.test(v)) return { kind: 'file', value: v };
   if (AVATAR_MARKS.includes(v)) return { kind: 'mark', value: v };
-  // 不截断:ZWJ 组合 emoji(🧑‍🔬)按码点切会切出半个字素,宁可整条拒绝也不存半截。
+  // 不截断:ZWJ 组合 emoji(🧑 + U+200D + 🔬)按码点切会切出半个字素,宁可整条拒绝也不存半截。
   if ([...v].length > AVATAR_TEXT_MAX) return null;
   return { kind: 'text', value: v };
 }
