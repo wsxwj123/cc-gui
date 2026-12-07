@@ -1,6 +1,8 @@
 // B9 运行时失败与日志隐私(INTERFACE §5.8 / §5.9)。
 // 总原则:坏一个不牵连别的、任何情况下不白屏、日志里不许出现用户输入。
-import { test, expect, TID, COPY, ctl, bootUI, modelSays, fence,
+import fs from 'node:fs';
+import path from 'node:path';
+import { test, expect, TID, COPY, ROOT, ctl, bootUI, modelSays, fence, waitTurnEnd,
   consoleText, storageDump, messageCount } from './harness.js';
 
 /** 拦掉某个引擎的资源,返回"到底拦住了几个"(拦不住时用例要能说清原因)。 */
@@ -14,15 +16,43 @@ async function blockEngine(page, re) {
   return blocked;
 }
 
+/**
+ * 图表引擎(echarts)所在分包的 URL 匹配式。构建产物按 index-<hash>.js 命名,文件名里认不出引擎,
+ * 按内容找:含 zrender(echarts 的绘图层)的分包。入口脚本(index.html 引用的那个)排除在外,
+ * 万一入口也带上这个字样,拦掉它整个应用就起不来,本条测的就不是"引擎加载失败"了。
+ */
+function engineChunkRe() {
+  const dir = path.join(ROOT, 'client/dist/assets');
+  const html = fs.readFileSync(path.join(ROOT, 'client/dist/index.html'), 'utf8');
+  const hits = fs.readdirSync(dir).filter((f) => f.endsWith('.js') && !html.includes(`/assets/${f}`)
+    && fs.readFileSync(path.join(dir, f), 'utf8').includes('zrender'));
+  if (!hits.length) {
+    throw new Error('client/dist/assets 里找不到含 zrender 的分包(图表引擎):先 npm run build:local;'
+      + '仍找不到说明引擎的打包方式变了。');
+  }
+  return new RegExp(`/assets/(${hits.map((f) => f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})$`);
+}
+
 test('B103 某个组件渲染抛异常：灰卡隔离 + 同消息其它内容照常 + 不白屏', async ({ page, app }) => {
-  // 从外部注入故障:让 canvas 取上下文直接抛,图表组件渲染必然炸
+  // 从外部注入故障:往页面里写入这一个特定文字时抛异常。chart 是 DOM 画的(不经 canvas),
+  // 把它的一个数据标签设成这个文字,渲染它时必然炸;其它任何文字都不受影响。
   await page.addInitScript(() => {
-    HTMLCanvasElement.prototype.getContext = function () { throw new Error('injected-canvas-failure'); };
+    const SENTINEL = 'BOOM-LABEL-103';
+    const desc = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+    Object.defineProperty(Node.prototype, 'textContent', {
+      ...desc,
+      set(v) { if (v === SENTINEL) throw new Error('injected-render-failure'); return desc.set.call(this, v); },
+    });
+    const createTextNode = Document.prototype.createTextNode;
+    Document.prototype.createTextNode = function (v) {
+      if (v === SENTINEL) throw new Error('injected-render-failure');
+      return createTextNode.call(this, v);
+    };
   });
   const box = await bootUI(page, app);
   await modelSays(page, app, fence({ items: [
     { type: 'text', content: 'SIBLING-OK' },
-    { type: 'chart', data: [{ label: 'a', value: 1 }] },
+    { type: 'chart', data: [{ label: 'BOOM-LABEL-103', value: 1 }] },
   ] }) + '\n\n消息里的其它正文', { box });
   await expect(page.getByTestId(TID.failCard)).toBeVisible({ timeout: 20_000 });
   await expect(page.getByTestId(TID.failCard)).toContainText(COPY.renderFailed);
@@ -59,8 +89,19 @@ test('B106 mermaid 输出没通过安全校验：绝不渲染那段 SVG', async 
   await modelSays(page, app, fence({ items: [{ type: 'mermaid', code: evil }] }), { box });
   const block = page.getByTestId(TID.block).first();
   await block.waitFor({ timeout: 20_000 });
-  const html = await block.innerHTML();
-  expect(html, '注入片段绝不能进 DOM').not.toContain('onerror=');
+  // 引擎加载期间按约定显示 <pre> 源码 + 渲染中…,源码文字里本来就有 onerror= 字样(是文字,不是元素属性);
+  // 所以等渲染有了结果再查。结果按 §5.8 只有两种:没通过校验 → <pre> 源码 + 降级提示(没有 SVG);
+  // mermaid 自己的净化已把事件属性去掉、通过校验 → 渲染净化后的 SVG(现状是这一种,标签里留下一个不带 onerror 的 <img>)。
+  // 两种都要满足:页面上没有哪个元素带着 on* 事件属性;渲染出来的 SVG 里没有 onerror= 字样。
+  const node = block.getByTestId(TID.node('mermaid'));
+  await node.waitFor({ timeout: 20_000 });
+  await expect(node, '引擎加载完、有了渲染结果').not.toContainText(COPY.mermaidLoading, { timeout: 20_000 });
+  const withHandlers = await block.evaluate((el) => [...el.querySelectorAll('*')]
+    .filter((n) => [...n.attributes].some((a) => /^on/i.test(a.name)))
+    .map((n) => n.outerHTML.slice(0, 120)));
+  expect(withHandlers, '注入的事件属性绝不能落到页面元素上').toEqual([]);
+  const svgHtml = await node.locator('svg').evaluateAll((els) => els.map((e) => e.outerHTML).join(''));
+  expect(svgHtml, '渲染出来的 SVG 里绝不能有注入片段').not.toContain('onerror=');
   expect(consoleText(page)).not.toMatch(/alert/i);
 });
 
@@ -79,7 +120,7 @@ test('B107 mermaid 引擎还没加载完：<pre> 源码 + 渲染中…', async (
 });
 
 test('B108 图表引擎加载失败：显示“图表加载失败”，其它组件不受影响', async ({ page, app }) => {
-  const blocked = await blockEngine(page, /echarts/i);
+  const blocked = await blockEngine(page, engineChunkRe());
   const box = await bootUI(page, app);
   await modelSays(page, app, fence({ items: [
     { type: 'echart', data: [{ label: 'a', value: 1 }] },
@@ -95,9 +136,10 @@ test('B108 图表引擎加载失败：显示“图表加载失败”，其它组
 });
 
 test('B109 图表引擎加载中：显示“加载图表…”占位', async ({ page, app }) => {
+  const engine = engineChunkRe();
   await page.route('**/*', async (route) => {
-    if (/echarts/i.test(route.request().url())) await new Promise((r) => setTimeout(r, 12_000));
-    return route.continue();
+    if (engine.test(route.request().url())) await new Promise((r) => setTimeout(r, 12_000));
+    return route.continue().catch(() => { /* 用例先结束、页面已关 */ });
   });
   const box = await bootUI(page, app);
   await modelSays(page, app, fence({ items: [{ type: 'echart', data: [{ label: 'a', value: 1 }] }] }), { box });
@@ -121,18 +163,20 @@ test('B110 three 加载失败：3D 位置显示失败提示，其它组件不受
 });
 
 test('B111 本地存储不可用（隐私模式/配额满）：静默，内存里照常工作，只是刷新后不恢复', async ({ page, app }) => {
-  // 只让"写"失败:读还得能用,否则应用自己都启动不起来(项目列表读不出来),
-  // 测的就不是"存储写失败时静默降级"了。
-  await page.addInitScript(() => {
+  const box = await bootUI(page, app);
+  await modelSays(page, app, fence({ items: [{ type: 'input', label: '格', id: 'k1' }] }), { box });
+  const block = page.getByTestId(TID.block).first();
+  await block.waitFor({ timeout: 20_000 });
+  await waitTurnEnd(page);
+  // 存储从这一刻起写不进去。不能从页面加载时就让它失败:宿主发消息前要先把待发消息存进本地,
+  // 存不进去就拒发(刻意的既有保护),那样模型根本收不到消息,围栏出不来,测不到 genui。
+  // 只让"写"失败,读照常(读也失败的话应用自己的列表都读不出来,测的就不是这件事了)。
+  await page.evaluate(() => {
     const boom = () => { throw new DOMException('QuotaExceededError', 'QuotaExceededError'); };
     const proto = Object.getPrototypeOf(window.localStorage);
     proto.setItem = boom;
     proto.removeItem = boom;
   });
-  const box = await bootUI(page, app);
-  await modelSays(page, app, fence({ items: [{ type: 'input', label: '格', id: 'k1' }] }), { box });
-  const block = page.getByTestId(TID.block).first();
-  await block.waitFor({ timeout: 20_000 });
   await block.getByRole('textbox').first().fill('IN-MEMORY');
   await expect(block.getByRole('textbox').first(), '内存里的交互态照常工作').toHaveValue('IN-MEMORY');
   expect(page.__logs.join('\n'), '存储不可用要静默处理,不许把异常甩到界面上').not.toMatch(/pageerror/i);
@@ -180,12 +224,13 @@ test('B115 本地存储只存该存的：带 id 的普通输入值在，别的�
   ] }), { box });
   const block = page.getByTestId(TID.block).first();
   await block.waitFor({ timeout: 20_000 });
+  // 交互状态在消息定稿(回合结束)之后才写进本地存储,流式期间只在内存里。先等回合结束再填。
+  await waitTurnEnd(page);
   await block.getByRole('textbox').first().fill('KEPT-VALUE');
   await block.locator('input[type=password]').first().fill('SECRET-VALUE-115');
-  await page.waitForTimeout(1200);
-  const dump = await storageDump(page);
-  expect(dump, '带 id 的普通输入值应当落盘').toContain('KEPT-VALUE');
-  expect(dump, '密码永不落盘').not.toContain('SECRET-VALUE-115');
+  await expect.poll(() => storageDump(page), { message: '带 id 的普通输入值应当落盘', timeout: 5000 })
+    .toContain('KEPT-VALUE');
+  expect(await storageDump(page), '密码永不落盘').not.toContain('SECRET-VALUE-115');
 });
 
 test('B116 【反向】把 44 种组件全渲染一遍：不向任何第三方域名发请求', async ({ page, app }) => {

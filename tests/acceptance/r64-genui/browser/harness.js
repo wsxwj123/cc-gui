@@ -112,16 +112,45 @@ async function waitPortFree(port, timeoutMs = 60_000) {
   throw new Error(`测试端口 ${TEST_PORTS.join('、')} 全被占着。若有残留的测试后端先清掉再跑;绝不要去动 6677(本机正式版)等受保护端口。`);
 }
 
+/** server/index.js 只在 listen 成功的回调里打印这一行:日志里有它,端口上那份后端才是自己起的。 */
+const READY_MARK = 'cc-gui server READY';
+/**
+ * 本端口被占时后端日志里的两种写法:server/index.js 自己的 EADDRINUSE 分支「Port N already in use」;
+ * 以及实际走到的那条——ws 库先把 http server 的 error 转发给没挂 error 监听的 WebSocketServer,
+ * 抛出后被全局 uncaughtException 接住,打印「listen EADDRINUSE: address already in use <地址>:N」,
+ * 进程不退出、也不监听。所以只能看日志认,不能等退出码。
+ */
+const portTakenRe = (port) => new RegExp(`Port ${port} already in use|EADDRINUSE[^\\n]*:${port}\\b`);
+
+/** 关掉自己起的后端:先 SIGTERM,3 秒没退再 SIGKILL。 */
+async function killProc(proc) {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  proc.kill('SIGTERM');
+  await new Promise((r) => { proc.once('exit', r); setTimeout(r, 3000); });
+  if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+}
+
 async function waitHealthy(port, proc, timeoutMs = 30_000) {
   const t0 = Date.now();
   let lastErr = '';
   while (Date.now() - t0 < timeoutMs) {
+    if (portTakenRe(port).test(proc.__log)) {
+      const err = new Error(`端口 ${port} 已被别的后端占用`);
+      err.portTaken = true;
+      throw err;
+    }
     if (proc.exitCode !== null) throw new Error(`后端进程提前退出(code=${proc.exitCode})，日志:\n${proc.__log.slice(-4000)}`);
-    try {
-      const r = await fetch(`http://127.0.0.1:${port}/api/health`);
-      if (r.ok) return await r.json().catch(() => ({}));
-      lastErr = 'HTTP ' + r.status;
-    } catch (e) { lastErr = String(e.message || e); }
+    // 先看自己这份进程有没有打印 READY,再查健康:同一个端口上若是别的 worker 先起的后端,
+    // 自己这份绑定失败、退出之前,健康检查照样能通,只看健康会把别人的后端当成自己的。
+    if (proc.__log.includes(READY_MARK)) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/api/health`);
+        if (r.ok) return await r.json().catch(() => ({}));
+        lastErr = 'HTTP ' + r.status;
+      } catch (e) { lastErr = String(e.message || e); }
+    } else {
+      lastErr = '自己起的这份后端还没打印 READY';
+    }
     await new Promise((r) => setTimeout(r, 250));
   }
   throw new Error(`后端 30 秒没起来(${lastErr})。日志:\n${proc.__log.slice(-4000)}`);
@@ -137,19 +166,26 @@ export const TEST_PORTS = [6703, 6704, 6705, 6706, 6707, 6708, 6709];
 
 export async function startApp(workerIndex) {
   // playwright 在用例失败后会换 worker,workerIndex 一路涨;所以不按序号取模死绑端口,
-  // 而是从 workerIndex 对应的位置开始,挑第一个当前空着的端口。端口比 worker 多,
-  // 正常不会撞;真撞上了 waitPortFree 会等,等不到就报一句人话。
+  // 而是从 workerIndex 对应的位置开始,挑第一个当前空着的端口。端口比 worker 多,正常不会撞;
+  // 全占满了 waitPortFree 会等,等不到就报一句人话。
+  // 几个新 worker 同时起来时(前一批 worker 同时收尾),可能都看见同一个端口空着、都在上面起后端:
+  // 后起的那份绑定失败退出,launchOn 认得出来(见 waitHealthy),这里换下一个空端口重来。
   const start = workerIndex % TEST_PORTS.length;
   const order = [...TEST_PORTS.slice(start), ...TEST_PORTS.slice(0, start)];
-  let port = null;
-  for (const p of order) {
-    const busy = await fetch(`http://127.0.0.1:${p}/api/health`).then(() => true).catch(() => false);
-    if (!busy) { port = p; break; }
+  for (let round = 0; round < 2; round++) {
+    for (const port of order) {
+      const busy = await fetch(`http://127.0.0.1:${port}/api/health`).then(() => true).catch(() => false);
+      if (busy) continue;
+      const app = await launchOn(port);
+      if (app) return app;   // null:这个端口刚被同时起来的另一份后端占走
+    }
+    if (round === 0) await waitPortFree(order[0]);   // 全占满了才等,正常跑不到这一步
   }
-  if (port === null) {
-    port = order[0];
-    await waitPortFree(port);   // 全占满了才等,正常跑不到这一步
-  }
+  throw new Error(`测试端口 ${TEST_PORTS.join('、')} 上起后端都没成功(空出来的端口又被别的后端占走)。若有残留的测试后端先清掉再跑;绝不要去动 6677(本机正式版)等受保护端口。`);
+}
+
+/** 在指定端口起一份隔离后端。端口被同时起来的另一份抢先占了:清掉临时目录、返回 null;其他失败照常抛出。 */
+async function launchOn(port) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), `cgui-r64-home-${port}-`));
   // realpath 是必须的:macOS 上 /var 是指向 /private/var 的软链,mkdtemp 返回 /var/... ,
   // 而子进程里的 process.cwd() 拿到的是解析后的 /private/var/... —— 两者编码出**不同**的
@@ -196,16 +232,22 @@ export async function startApp(workerIndex) {
   proc.stderr.on('data', (b) => { proc.__log += b; });
   fs.mkdirSync(path.join(home, 'fake-claude'), { recursive: true });
 
-  const health = await waitHealthy(port, proc);
+  let health;
+  try {
+    health = await waitHealthy(port, proc);
+  } catch (e) {
+    await killProc(proc);   // 没起来或端口被占的那份别留着(端口被占时它不会自己退出)
+    rmrf(home); rmrf(cwd);
+    if (e.portTaken) return null;
+    throw e;
+  }
   return {
     port, home, cwd, proc, health,
     baseURL: `http://127.0.0.1:${port}`,
     ctlDir: path.join(home, 'fake-claude'),
     projectDir: path.join(home, '.claude', 'projects', encodeProjectDir(cwd)),
     async stop() {
-      proc.kill('SIGTERM');
-      await new Promise((r) => { proc.once('exit', r); setTimeout(r, 3000); });
-      if (proc.exitCode === null) proc.kill('SIGKILL');
+      await killProc(proc);
       rmrf(home); rmrf(cwd);
     },
   };
@@ -364,6 +406,36 @@ export async function waitTurnEnd(page, timeout = 25_000) {
 }
 
 /**
+ * 等后端上没有在跑的回合。后端按进程复用,上一条用例结束时它的回合可能还没收尾;收尾广播若在
+ * 下一条用例打开页面之后才到,页面会弹「<会话名> · 回复完成」提示卡(停留 10 秒),挡住顶部的控件,
+ * 按名字找按钮时也会把它一并命中(它的摘要里带着那条回复的正文)。
+ * 先等它们自然收尾;停在权限确认之类、等不来的,按会话删除时的做法停掉。
+ */
+async function waitBackendIdle(app) {
+  const busy = async () => {
+    const r = await fetch(`${app.baseURL}/api/agents/active`);
+    if (!r.ok) throw new Error(`查后端在跑的回合失败(HTTP ${r.status})`);
+    const d = await r.json();
+    return (d.agents || []).filter((a) => a.kind === 'chat-process' && a.stoppable === true && a.status !== 'idle');
+  };
+  const settle = async (ms) => {
+    const t0 = Date.now();
+    let left = await busy();
+    while (left.length && Date.now() - t0 < ms) { await new Promise((r) => setTimeout(r, 200)); left = await busy(); }
+    return left;
+  };
+  let left = await settle(6000);
+  if (!left.length) return;
+  await Promise.all(left.map((a) => fetch(`${app.baseURL}/api/chat/${encodeURIComponent(a.pid)}/stop`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hard: true }),
+  }).catch(() => {})));
+  left = await settle(10_000);
+  if (left.length) {
+    throw new Error(`上一条用例留下的回合停不下来:${left.map((a) => `${a.sessionId || '?'}(${a.status})`).join('、')}`);
+  }
+}
+
+/**
  * 该窗格消息流里的条目数。契约没给"每条消息"的锚(§9.0 只复用既有的 message-list),
  * 所以这里数容器的直接子节点 —— 只用来做"有没有变多"的相对比较,不做绝对断言。
  */
@@ -483,12 +555,16 @@ export const ctl = {
   hold(app) { fs.writeFileSync(path.join(app.ctlDir, 'hold'), '1'); },
   /** 放行,让回合结束。 */
   release(app) { try { fs.unlinkSync(path.join(app.ctlDir, 'hold')); } catch { /* 已经放过了 */ } },
-  /** 让本回合额外发一次工具调用+结果(用来测工具结果卡片/子代理结果里的围栏)。 */
+  /** 让本回合额外发一次工具调用+结果(用来测工具结果卡片/子代理结果里的围栏)。
+   *  某项带 ask:true 时,发出工具调用后先向宿主要一次权限(can_use_tool),等答复再发结果。 */
   tools(app, list) { fs.writeFileSync(path.join(app.ctlDir, 'tools.json'), JSON.stringify(list)); },
+  /** 每次吐多少个字符(默认 40)。几十 KB 的正文按默认值要吐几分钟,超出用例时限;
+   *  只想测"写完之后"的用例把它调大。每块都重发累积全文,块越小总流量越大。 */
+  chunk(app, n) { fs.writeFileSync(path.join(app.ctlDir, 'chunk'), String(n)); },
   /** 假 CLI 是否真的被调起过(用来把"实现没接上"和"断言失败"分开)。 */
   started(app) { return fs.existsSync(path.join(app.ctlDir, 'started')); },
   reset(app) {
-    for (const f of ['hold', 'started', 'script.txt', 'tools.json']) { try { fs.unlinkSync(path.join(app.ctlDir, f)); } catch { /* 无所谓 */ } }
+    for (const f of ['hold', 'started', 'script.txt', 'tools.json', 'chunk']) { try { fs.unlinkSync(path.join(app.ctlDir, f)); } catch { /* 无所谓 */ } }
   },
 };
 
@@ -545,7 +621,8 @@ export const test = base.extend({
     });
     page.__logs = logs;
     page.__requests = requests;
-    ctl.reset(app);
+    ctl.reset(app);                       // 删掉 hold:上一条挂着的回合随之收尾
+    await waitBackendIdle(app);
     await use(page);
   },
 });

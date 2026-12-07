@@ -116,7 +116,14 @@ test('B66 从队列条里删掉：“已排队”反馈消失', async ({ page, a
   ctl.release(app);
 });
 
+// 已知限制(2026-08-31 验收时用户批准按超纲处理,见 .devflow/ACCEPT-REPORT-r64-genui.md 第六节第 1 条;
+// 批准记录在旧账本 .devflow/PROJECT-全文-至20261114.md 的「卡点③用户批准 @2026-08-31」):
+// 按钮在没写完的流式消息里时,刷新后宿主不重放未定稿的正文,这条消息连同按钮都不在页面上,「已排队」反馈没处可挂;
+// 要它通过只能在壳层另建消息持久化,与「GUI 是命令行的壳子」的定位冲突,故不做。
+// 用 test.fail 标成预期失败:哪天产品支持了,这条会以「预期失败却通过」报红,提醒去掉标记。
+// 刷新后队列保留、反馈重新出现,在按钮所在消息已写完的场景下由 B67b 照常看守。
 test('B67 排队期间刷新页面：队列还在，“已排队”反馈也重新出现', async ({ page, app }) => {
+  test.fail(true, '已知限制:按钮在未写完的流式消息里,刷新后宿主不重放这条消息,反馈无处可挂(2026-08-31 用户批准按超纲处理)');
   await busyTurnWithFence(page, app);
   await page.getByTestId(TID.block).first().getByRole('button', { name: '触发' }).click();
   await expect(feedback(page)).toContainText(COPY.queued);
@@ -124,6 +131,28 @@ test('B67 排队期间刷新页面：队列还在，“已排队”反馈也重�
   await expect(page.getByTestId(TID.queueItem)).toHaveCount(1, { timeout: 20_000 });
   await expect(feedback(page)).toContainText(COPY.queued);
   ctl.release(app);
+});
+
+// B67 在契约范围内的那一种:按钮所在的消息已经写完,会话因为下一回合在跑而忙,点击走排队。
+// 刷新后队列条与「已排队」反馈都要重新出现;放行后排队的那条照常发出、队列清空、反馈消失(同 B65)。
+test('B67b 排队期间刷新页面(按钮在已写完的消息里)：队列还在，“已排队”反馈也重新出现，放行后照常发出', async ({ page, app }) => {
+  const box = await bootUI(page, app);
+  await modelSays(page, app, BTN, { box });                 // 第一回合:带按钮的消息,正常写完
+  await page.getByTestId(TID.block).first().waitFor({ timeout: 20_000 });
+  await waitTurnEnd(page);
+  // 第二回合挂着不结束,会话保持忙;正文不带围栏,页面上只有一个「触发」
+  await modelSays(page, app, '第二回合正文', { box, prompt: '第二问', hold: true });
+  await expect(page.getByRole('button', { name: /停止|中断/ }).first(), '前提:第二回合在跑').toBeVisible({ timeout: 10_000 });
+  await page.getByTestId(TID.block).first().getByRole('button', { name: '触发' }).click();
+  await expect(feedback(page), '前提:点击时会话在忙,消息进队列').toContainText(COPY.queued, { timeout: 5000 });
+  await page.reload();
+  await expect(page.getByTestId(TID.queueItem), '刷新后队列还在').toHaveCount(1, { timeout: 20_000 });
+  await expect(feedback(page), '刷新后「已排队」反馈重新出现').toContainText(COPY.queued, { timeout: 10_000 });
+  await expect(marks(page), '放行之前还没发出').toHaveCount(0);
+  ctl.release(app);
+  await expect(marks(page), '放行后排队的那条照常发出').toHaveCount(1, { timeout: 20_000 });
+  await expect(page.getByTestId(TID.queueItem), '发出后队列清空').toHaveCount(0, { timeout: 10_000 });
+  await expect(page.getByTestId(TID.feedback), '真的发出去之后反馈消失').toHaveCount(0, { timeout: 10_000 });
 });
 
 test('B68 会话忙但这条围栏早已定稿：仍然显示“已排队”（判据是忙不忙）', async ({ page, app }) => {

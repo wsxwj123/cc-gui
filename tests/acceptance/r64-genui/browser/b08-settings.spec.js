@@ -148,7 +148,10 @@ test('B95 在既有技能管理面板里归档，设置里跟着变（同一个�
   await clickSafe(page, page.getByTestId(TID.panelDockToggle));
   const panel = page.getByRole('button', { name: /技能/ });
   await clickSafe(page, panel.first());
-  await page.getByRole('button', { name: '归档' }).first().click();
+  // 行内的归档按钮只有图标,可访问名取自它的 title「归档 —— …」;
+  // 按"含「归档」"去找会先命中面板顶部的「已归档」页签。
+  await page.getByRole('button', { name: /^归档 —— / }).first().click();
+  await expect(page.getByText(/已归档「/), '归档完成后面板给出提示').toBeVisible();
   await closeSettings(page);
   await openGenuiSettings(page);
   await expect(state(page), '两处必须是同一个真相来源').toHaveText('已归档');
