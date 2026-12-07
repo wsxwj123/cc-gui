@@ -94,6 +94,32 @@ const MUST = [
   { name: 'tsx:选择器带重载签名,按实现判断', body: 'useStore(pickIds);', top: 'function pickIds(s: { ids: string[] }): string[];\nfunction pickIds(s: any): string[] { return s.ids.filter(Boolean); }', file: TSX },
   { name: 'tsx:辅助函数带重载签名,按实现判断', body: 'useStore((s) => visible(s.items));', top: 'function visible(items: string[]): string[];\nfunction visible(items: any): string[] { return items.filter(Boolean); }', file: TSX },
   { name: '.ts 文件里同样查', body: 'useStore((s) => s.list || []);', file: 'src/genui/__lint_probe__.ts' },
+  // ts / tsx:断言包在选择器、钩子或辅助函数调用的外面
+  { name: 'tsx:选择器函数整体包断言', body: 'useStore(((s) => s.list || []) as any);', file: TSX },
+  { name: 'tsx:具名选择器包断言', body: 'useStore(pickList as any);', top: 'function pickList(s: any) { return s.list || []; }', file: TSX },
+  { name: 'tsx:钩子本身包断言', body: '(useStore as any)((s) => s.list || []);', file: TSX },
+  { name: 'tsx:钩子带非空断言', body: 'useStore!((s) => s.list || []);', file: TSX },
+  { name: 'tsx:辅助函数的调用包断言', body: 'useStore((s) => (visible as any)(s.items));', top: 'function visible(items: any[]) { return items.filter(Boolean); }', file: TSX },
+  // 局部变量:声明之后再赋值
+  { name: '局部变量后来赋成新数组', body: 'useStore((s) => { let x = s.v; x = []; return x; });' },
+  { name: '局部变量先声明、在分支里赋新对象', body: 'useStore((s) => { let x; if (s.a) x = { a: s.a }; else x = s.b; return x; });' },
+  { name: '局部变量用 ??= 兜底成新数组', body: 'useStore((s) => { let x = s.v; x ??= []; return x; });' },
+  // 赋值表达式的另外三种运算符
+  { name: '赋值表达式 ||=', body: 'useStore((s) => (cache ||= s.items.filter(Boolean)));', top: 'let cache;' },
+  { name: '赋值表达式 &&=', body: 'useStore((s) => (cache &&= s.items.filter(Boolean)));', top: 'let cache;' },
+  { name: '赋值表达式 ??=', body: 'useStore((s) => (cache ??= s.items.filter(Boolean)));', top: 'let cache;' },
+  // 原样返回参数的包装调用,按包住的值判断
+  { name: 'Object.freeze 包新对象', body: 'useStore((s) => Object.freeze({ a: s.a }));' },
+  { name: 'Object.seal 包新数组', body: 'useStore((s) => Object.seal([s.a]));' },
+  { name: 'Object.preventExtensions 包新对象', body: 'useStore((s) => Object.preventExtensions({ a: s.a }));' },
+  // 其余返回新值的写法
+  { name: '返回类表达式', body: 'useStore((s) => class {});' },
+  { name: 'reduceRight 初值是数组', body: 'useStore((s) => s.items.reduceRight((acc, x) => acc, []));' },
+  { name: 'with', body: 'useStore((s) => s.list.with(0, k));' },
+  { name: 'JSON.parse', body: 'useStore((s) => JSON.parse(s.raw));' },
+  { name: 'Map.groupBy', body: 'useStore((s) => Map.groupBy(s.items, (x) => x.kind));' },
+  { name: '原地修改状态也报:fill', body: 'useStore((s) => s.list.fill(0));' },
+  { name: '原地修改状态也报:copyWithin', body: 'useStore((s) => s.list.copyWithin(0, 1));' },
 ].map((c) => ({ rule: RULE, expect: 1, ...c }));
 
 const MUST_NOT = [
@@ -127,6 +153,15 @@ const MUST_NOT = [
   { name: 'tsx:非空断言后取原始值', body: 'useStore((s) => s.list!.length);', file: TSX },
   { name: 'tsx:类型断言后兜底写在选择器外', body: '(useStore((s) => s.map[k]) as string[] | undefined) || EMPTY;', file: TSX },
   { name: 'tsx:选择器只有 declare 声明(查不到,不出错)', body: 'useStore(pickDeclared);', top: 'declare function pickDeclared(s: unknown): string[];', file: TSX },
+  // 局部变量:再赋值、复合赋值、循环变量、解构赋值
+  { name: '局部变量再赋值仍是状态里的值', body: 'useStore((s) => { let x = s.a; if (!x) x = s.b; return x; });' },
+  { name: '复合赋值 += 的结果是原始值', body: "useStore((s) => { let text = s.title; text += s.tags.map((t) => '#' + t); return text; });" },
+  { name: 'for…of 的循环变量是已有元素', body: 'useStore((s) => { for (const it of Object.values(s.byId)) if (it.on) return it; return null; });' },
+  { name: '解构赋值不按右边整体算', body: 'useStore((s) => { let a; [a] = [s.x]; return a; });' },
+  { name: '局部变量互相赋值不会卡住', body: 'useStore((s) => { let a = s.x; let b = a; a = b; return a; });' },
+  // 包装调用与静态工厂
+  { name: 'Object.freeze 包状态里已有的对象', body: 'useStore((s) => Object.freeze(s.cfg));' },
+  { name: '小写接收者的 from 是普通方法', body: 'useStore((s) => s.from(k));' },
 ].map((c) => ({ rule: RULE, expect: 0, ...c }));
 
 const DIALOG = [];
