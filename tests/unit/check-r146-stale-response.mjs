@@ -59,14 +59,16 @@ await check('cancel() 之后在飞的请求一律作废(组件卸载 / 会话清
 const app = read('client/src/App.jsx');
 const fcp = read('client/src/components/FileChangesPanel.jsx');
 
+// r228 T8:「新快照」(snapshot)随影子快照停用删掉,load 段的终点锚改为其后的 restore;响应落地处改为
+// setEntries(Array.isArray(d?.entries) ? d.entries : [])(新接口 3.2.2,读取失败按空列表)。断言本身不变。
 await check('CheckpointButton:load 在 setEntries 之前判"我还是最新那次"', () => {
   const start = app.indexOf('function CheckpointButton(');
-  const end = app.indexOf('const snapshot = async', start);
+  const end = app.indexOf('const restore = async (entry) =>', start);
   assert.ok(start > 0 && end > start, '找不到 CheckpointButton 的 load 段');
   const seg = app.slice(start, end);
   assert.match(seg, /createLatestGate\(\)/, 'CheckpointButton 没接共用闸门');
   const guard = seg.search(/if\s*\(\s*!isLatest\(\)\s*\)\s*return/);
-  const set = seg.indexOf('setEntries(d.entries');
+  const set = seg.indexOf('setEntries(Array.isArray(d?.entries)');
   assert.ok(guard > 0 && set > guard, 'setEntries 之前没有过期判断');
 });
 

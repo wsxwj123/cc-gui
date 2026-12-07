@@ -2,10 +2,10 @@
 // 依据:.devflow/BRIEF-r146.md(R1–R8)。套件结构照抄 r140-crosstalk(假 claude + 隔离实例 + 会话切换助手),
 // helpers 是从 r140 复制来的副本(r140 原目录只读)。
 //
-// 为什么要拦 /api/checkpoints:普通发送里,用户气泡要等"发送前拍快照"那一次往返回来才画
-// (App.jsx 的 deferBubbleForAsk),POST /api/chat 也在它之后才发。真实用户机器上大项目的 git 快照
-// 要几百毫秒到几秒 —— 用户在这段时间里点侧栏切会话,就是 R1 / R2 的现场。夹具工作区是空目录,快照
-// 毫秒级就回来,窗口太窄点不进去,所以测试把这一次往返拦住、等切走之后再放行(只拖延,不改响应)。
+// 为什么要拦 POST /api/chat:r228 之前,普通发送要等"发送前拍快照"(POST /api/checkpoints)往返回来才画用户气泡、才发 POST /api/chat,
+// 用户在这段时间里点侧栏切会话就是 R1 / R2 的现场。接口 3.2.7 起页面发送前不再调用任何 /api/checkpoints 接口、气泡不再因拍快照推迟,
+// 这个窗口不存在了;剩下的窗口是「消息已发出(气泡已画)、POST /api/chat 还在途中」,测试把这一次请求拦住、等切走之后再放行(只拖延,不改响应),
+// 并断言整个过程没有任何 /api/checkpoints 请求。
 import { test, expect } from '@playwright/test';
 import { NAV, R146, live, transcriptMentions } from './helpers/fixtures.mjs';
 import {
@@ -24,24 +24,26 @@ test.beforeEach(async ({ page }) => {
 });
 
 test.afterEach(async ({ page }) => {
-  try { await page.unroute('**/api/checkpoints'); } catch { /* 页面可能已关 */ }
+  try { await page.unroute('**/api/chat'); } catch { /* 页面可能已关 */ }
   clearSlowStart(CTL);
   for (const { sid } of R146) { clearSlowStartFor(CTL, sid); clearError(CTL, sid); }
   releaseAllRuns(CTL);     // 别把任何一条会话的回合晾在停住状态
 });
 
-/** 拦住"发送前拍快照"的 POST(只拖延,放行后原样转发)。 */
-async function gateCheckpoints(page) {
+/** 拦住这一条消息的 POST /api/chat(只拖延,放行后原样转发);同时记下页面发出的所有 /api/checkpoints 请求(接口 3.2.7:应为 0)。 */
+async function gateChat(page) {
   let open;
   const gate = new Promise((r) => { open = r; });
   let held = 0;
-  await page.route('**/api/checkpoints', async (route) => {
+  const checkpointReqs = [];
+  page.on('request', (r) => { if (new URL(r.url()).pathname.startsWith('/api/checkpoints')) checkpointReqs.push(`${r.method()} ${new URL(r.url()).pathname}`); });
+  await page.route('**/api/chat', async (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     held += 1;
     await gate;
     return route.continue();
   });
-  return { release: () => open(), held: () => held };
+  return { release: () => open(), held: () => held, checkpointReqs: () => checkpointReqs };
 }
 
 /** 等下一次 POST /api/chat 的响应(= 这条消息真的发给了服务端)。 */
@@ -64,7 +66,7 @@ async function finishTurn(page, S) {
 }
 
 // ============================================================ R1 ============================================================
-test('R1 A 发出后、快照往返期间切到正在生成的 B:A 的用户气泡任何时刻都不得出现在 B;切回 A 仍在且只画一条', async ({ page }) => {
+test('R1 A 发出后、POST /api/chat 在途期间切到正在生成的 B:A 的用户气泡任何时刻都不得出现在 B;切回 A 仍在且只画一条', async ({ page }) => {
   const A = R146[0];
   const Bx = R146[1];
   const pb = 'R146 R1 这是 B 自己的长回合,让 B 窗格有一条正在跑的流(用户实报现场 d7020984 在 Mulling)。';
@@ -72,23 +74,24 @@ test('R1 A 发出后、快照往返期间切到正在生成的 B:A 的用户气�
 
   await startLongTurn(page, Bx, pb);
   await switchTo(page, A.mark);
-  const ck = await gateCheckpoints(page);
+  const ck = await gateChat(page);
   const posted = nextChatPost(page);
   await sendPrompt(page, pa);
-  await expect.poll(() => ck.held(), { message: '发送前的拍快照请求应已发出并被拦住', timeout: 10_000 }).toBeGreaterThan(0);
+  await expect.poll(() => ck.held(), { message: '这条消息的 POST /api/chat 应已发出并被拦住(页面不再先拍快照,直接发)', timeout: 10_000 }).toBeGreaterThan(0);
 
-  // 快照还没回来,就切回 B(B 有回合在跑 → 自动接回它的流)
+  // 请求还在途中,就切回 B(B 有回合在跑 → 自动接回它的流)
   await switchTo(page, Bx.mark);
   await expect(page.getByText(live.chunk1(Bx.sid, pb), { exact: false }).first(), '阳性对照:B 的流应已接回').toBeVisible({ timeout: 20_000 });
   await startRecorder(page, { name: 'r1', markers: [pa] });
 
   ck.release();
-  await posted;   // A 的消息此刻才真正发出
+  await posted;   // 放行后 A 的消息才送达服务端
   await expect.poll(() => transcriptMentions(A.sid, pa), { message: 'A 的会话文件应写入这条消息(证明发送路径走到了)', timeout: 30_000 }).toBeGreaterThan(0);
   await page.waitForTimeout(2_000);
   const rec = await stopRecorder(page, 'r1');
   expect(hitsFor(rec, pa), `A 的用户消息出现在了 B 的界面上(${hitsDump(rec, pa)})`).toBe(0);
   expect(transcriptMentions(Bx.sid, pa), 'B 的会话文件里不应有 A 的消息').toBe(0);
+  expect(ck.checkpointReqs(), '接口 3.2.7:页面发送前不再请求任何 /api/checkpoints').toEqual([]);
 
   // 切走再切回 B(r118 暂存的入口):残留的条目会被当成 B 的暂存洗白,这里再确认一次
   await switchTo(page, NAV.mark);
@@ -102,7 +105,7 @@ test('R1 A 发出后、快照往返期间切到正在生成的 B:A 的用户气�
 });
 
 // ============================================================ R2 ============================================================
-test('R2 A 的第二条在快照往返期间切走、B 有回合在跑:切回 A 时第一轮已落盘的回复必须完整显示,第二轮跑完不残留"连接中"', async ({ page }) => {
+test('R2 A 的第二条在 POST /api/chat 在途期间切走、B 有回合在跑:切回 A 时第一轮已落盘的回复必须完整显示,第二轮跑完不残留"连接中"', async ({ page }) => {
   const A = R146[3];
   const Bx = R146[4];
   const pb = 'R146 R2 这是 B 自己的长回合,让 B 有一条正在跑的流,并且它的起点早于 A 的第一轮。';
@@ -117,12 +120,12 @@ test('R2 A 的第二条在快照往返期间切走、B 有回合在跑:切回 A 
   await finishTurn(page, A);
   await expect(page.getByText(live.final(A.sid), { exact: false }).first()).toBeVisible();
 
-  // A 第二轮:憋住不产出;快照往返期间切到 B
+  // A 第二轮:憋住不产出;POST /api/chat 在途期间切到 B
   holdSession(CTL, A.sid);
-  const ck = await gateCheckpoints(page);
+  const ck = await gateChat(page);
   const posted = nextChatPost(page);
   await sendPrompt(page, pa2);
-  await expect.poll(() => ck.held(), { message: '发送前的拍快照请求应已发出并被拦住', timeout: 10_000 }).toBeGreaterThan(0);
+  await expect.poll(() => ck.held(), { message: '这条消息的 POST /api/chat 应已发出并被拦住(页面不再先拍快照,直接发)', timeout: 10_000 }).toBeGreaterThan(0);
   await switchTo(page, Bx.mark);
   await expect(page.getByText(live.chunk1(Bx.sid, pb), { exact: false }).first(), '阳性对照:B 的流应已接回').toBeVisible({ timeout: 20_000 });
   ck.release();
@@ -145,6 +148,7 @@ test('R2 A 的第二条在快照往返期间切走、B 有回合在跑:切回 A 
   const body = await page.locator('body').innerText();
   expect(body.includes('Connecting'), '回合已结束,界面仍挂着"Connecting"').toBe(false);
   await expect(page.getByText(live.final(A.sid), { exact: false }), '两轮的定稿都应可见').toHaveCount(2, { timeout: 15_000 });
+  expect(ck.checkpointReqs(), '接口 3.2.7:页面发送前不再请求任何 /api/checkpoints').toEqual([]);
 });
 
 // ============================================================ R3 ============================================================

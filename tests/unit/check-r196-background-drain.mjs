@@ -72,7 +72,6 @@ const proc = (sessionId, extra = {}) => ({ kind: 'chat-process', pid: 'p-' + ses
   eq(R({ remoteControlled: { [K]: true } }), 'remote', 'P 判据:远程控制中');
   eq(R({ lastProviderBySession: { [K]: 'deepseek' } }), 'provider-changed', 'P 判据:Provider 与上次不同');
   eq(R({ lastProviderBySession: { [K]: 'anthropic' } }), null, 'P 判据:Provider 相同照发');
-  eq(R({ largeAsk: new Map([[K, { epoch: 0 }]]) }), 'large-snapshot', 'P 判据:拍快照时目录太大、要先问用户');
   eq(R({ inFlight: new Map([[K, {}]]) }), 'in-flight', 'P 判据:本会话已有一条在途');
   eq(R({ items: [proc(K, { status: 'streaming' })] }), 'busy', 'P 判据:这一轮还在跑');
   eq(R({ queues: { 'draft-h-d1-1': [head()] } }) && bgDrainBlockReason('draft-h-d1-1', base({ queues: { 'draft-h-d1-1': [head()] } })), 'draft', 'P 判据:草稿键不直接发');
@@ -138,7 +137,8 @@ async function advance(ms) {
   clock = end;
   await flush();
 }
-function makeEnv({ responder, fresh, items, snapshot } = {}) {
+// beforeEpoch:取服务实例号(发出前复核之后的一段等待)时先调用它 —— C16 用它在复核之后、POST 之前改状态。
+function makeEnv({ responder, fresh, items, beforeEpoch } = {}) {
   const env = { posts: [], notices: [], promoted: [], epoch: 'ep-1', epochCleared: 0, fresh: fresh || { agents: [] } };
   env.drainer = createBackgroundDrainer({
     subscribe: (cb) => { env.cb = cb; return () => { env.cb = null; }; },
@@ -150,14 +150,13 @@ function makeEnv({ responder, fresh, items, snapshot } = {}) {
       if (r === 'network') throw new Error('network');
       return r;
     },
-    getServerEpoch: async () => env.epoch, clearServerEpoch: () => { env.epochCleared++; env.epoch = 'ep-2'; },
+    getServerEpoch: async () => { if (beforeEpoch) beforeEpoch(); return env.epoch; }, clearServerEpoch: () => { env.epochCleared++; env.epoch = 'ep-2'; },
     now: () => clock,
     setTimer: (fn, ms) => { const id = ++tid; timers.push({ at: clock + ms, fn, id }); return id; },
     clearTimer: (id) => { timers = timers.filter((t) => t.id !== id); },
     newTurnId: (() => { let n = 0; return () => `bg-t${++n}`; })(),
     leaveNotice: (k, text) => env.notices.push([k, text]),
     promoteDraftArtifacts: (d, s) => env.promoted.push([d, s]),
-    preflightSnapshot: snapshot || null,
   });
   env.drainer.start();
   env.poll = async (agents = items || []) => { env.cb({ agents }); await flush(); };
@@ -334,30 +333,16 @@ for (const [label, final, expect] of [['completed', { status: 200, body: { ok: t
   env.drainer.stop();
 }
 
-{ // C15 文件快照:目录太大、没做过选择 → 不发、条目原位、没人接管前不重试;窗格接管过 → 作废;拍到 → 照常发
-  seed({ C15: [item('a'), item('b')] });
-  const snaps = [];
-  let answer = { send: false, reason: 'large-snapshot-ask' };
-  const env = makeEnv({ responder: () => OK200('p15'), snapshot: async (p) => { snaps.push(p); return answer; } });
-  await env.poll();
-  eq([env.posts.length, snaps.length, q('C15').map((x) => [x.queueId, x.steerState])], [0, 1, [['a', undefined], ['b', undefined]]], 'C15:目录要询问 → 不发,条目退回原位');
-  eq([snaps[0].sessionId, snaps[0].cwd, snaps[0].clientMessageId, snaps[0].promptPreview], ['C15', '/w/a', 'bg-t1', 'msg a'], 'C15:快照请求带会话、入队快照的工作区、后台回合编号、提示');
-  await env.poll();
-  eq([snaps.length, env.posts.length], [1, 0], 'C15:没人接管之前不再试');
-  registerPaneDrain('C15')();
-  answer = { send: true, sha: 'sha-1' };
-  await env.poll();
-  eq([snaps.length, env.posts.length, q('C15').map((x) => x.queueId)], [2, 1, ['b']], 'C15:窗格接管过 → 作废;再试时拍到就照常发');
-  env.drainer.stop();
-}
+// (原 C15「后台发出前拍文件快照、大目录先不发」:r228 起后台不再拍快照,用例随功能删除。)
 
 for (const [label, flip] of [
   ['远程控制', () => useStore.setState((s) => ({ remoteControlled: { ...s.remoteControlled, C16: true } }))],
   ['正在删除', () => useStore.getState().markSessionDeleting('C16')],
   ['Provider 变了', () => useStore.setState((s) => ({ lastProviderBySession: { ...s.lastProviderBySession, C16: 'deepseek' } }))],
 ]) { // C16 发出前复核之后的等待里状态变了:POST 之前再判一次,不通过 → 不发、退回普通排队、不写原因
+  // (r228 起没有拍快照这段等待,状态改在取服务实例号的等待里变)
   seed({ C16: [item('a')] });
-  const env = makeEnv({ responder: () => OK200('p16'), snapshot: async () => { flip(); return { send: true, sha: null }; } });
+  const env = makeEnv({ responder: () => OK200('p16'), beforeEpoch: flip });
   await env.poll();
   const it = q('C16')[0];
   eq([env.posts.length, it?.queueId, it?.steerState, it?.holdReason], [0, 'a', undefined, undefined], `C16 ${label}:不发,条目退回普通排队、不写原因`);

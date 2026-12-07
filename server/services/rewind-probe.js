@@ -14,7 +14,8 @@ const ERROR_TEXT_MAX = 2000;
 const SDK_ERROR_RESULT_PREFIX = 'Claude Code returned an error result: ';
 // 校验进程不加载设置文件(见下面 settingSources 的说明),用户在设置里关掉的非必要联网对它不生效;cleanChildEnv 又剥掉了
 // 进程环境里的 CLAUDE_CODE_* 与 DISABLE_AUTOUPDATER。校验只需要读会话记录,这里另加这四项关掉遥测、错误上报、自动更新等联网。
-const PROBE_QUIET_ENV = Object.freeze({
+// r228:文件还原的续接进程(native-file-rewind.js)同样不加载设置,共用这四项。
+export const PROBE_QUIET_ENV = Object.freeze({
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   DISABLE_TELEMETRY: '1',
   DISABLE_ERROR_REPORTING: '1',

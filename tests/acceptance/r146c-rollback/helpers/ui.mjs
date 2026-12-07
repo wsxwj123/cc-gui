@@ -6,6 +6,7 @@
 //   ② 页内 MutationObserver 连续录制(泄漏帧只活几百毫秒,采样式"观察窗内没看到"不算数)
 //   ③ 会话文件读取、进程存活、桩件相位读取
 import { expect, test } from '@playwright/test';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { live, readTranscript } from './fixtures.mjs';
@@ -449,4 +450,38 @@ export function recordChatPosts(page) {
     } catch { /* 非 JSON 体 */ }
   });
   return list;
+}
+
+// ───────────────────────── r228:文件还原接口桩(接口 3.1.2 / 3.2.1) ─────────────────────────
+// 本套件用假命令行,不做文件备份;页面发出的 POST /api/sessions/:id/rewind-files 由 Playwright 按接口约定的形态应答
+// (预演 → 200 canRewind;还原 → 核对 expectedHash 后 200)。真实的文件预演与还原由 r228-native-checkpoint 套件用真命令行另测。
+// holdRestore:true 时,真还原(dryRun:false)的请求被挂住,release() 后才应答。files 为空时页面按约定不应调用真还原。
+const previewHashOf = (files) => crypto.createHash('sha256').update([...files].sort().join('\n')).digest('hex').slice(0, 16);
+export async function fileRewindStub(page, { files = [], holdRestore = false } = {}) {
+  const rec = { previews: [], restores: [], seq: [] };
+  let open;
+  const gate = new Promise((r) => { open = r; });
+  const reply = (route, status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  await page.route('**/api/sessions/*/rewind-files', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    const b = route.request().postDataJSON() || {};
+    if (b.dryRun === true) {
+      rec.previews.push(b); rec.seq.push('file-preview');
+      return reply(route, 200, { ok: true, canRewind: true, files, previewHash: previewHashOf(files), insertions: files.length, deletions: 0 });
+    }
+    rec.restores.push(b); rec.seq.push('file-restore');
+    if (holdRestore) await gate;
+    if (b.expectedHash !== previewHashOf(files)) return reply(route, 409, { ok: false, code: 'FILE_REWIND_CHANGED', error: '要还原的文件在确认之后有变化，请重新确认', files, previewHash: previewHashOf(files) });
+    if (!files.length) return reply(route, 200, { ok: true, restored: false, files: [] });
+    return reply(route, 200, { ok: true, restored: true, files, skippedLinks: 0 });
+  });
+  return { rec, release: () => open() };
+}
+/** 文件还原确认框(接口 3.1.2:恒有「命令行(Bash)和子代理改动的文件不会还原。」一行):等它出现,点名为 buttonName 的按钮。 */
+export const FILE_DIALOG_FIXED_LINE = '命令行（Bash）和子代理改动的文件不会还原。';
+export async function confirmFileRewindDialog(page, buttonName, timeout = 15_000) {
+  const dlg = page.locator('[role="dialog"], [role="alertdialog"], dialog[open]').filter({ hasText: FILE_DIALOG_FIXED_LINE }).last();
+  await expect(dlg, `应弹出文件还原确认框(含「${FILE_DIALOG_FIXED_LINE}」)`).toBeVisible({ timeout });
+  await dlg.getByRole('button', { name: buttonName, exact: true }).click({ timeout: 5_000 });
+  return dlg;
 }

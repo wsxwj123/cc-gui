@@ -8,7 +8,7 @@
 //   会话文件里恰好一条(进 A 不进 Q)、命令行开始处理它的时刻晚于上一轮结束(顺序不乱)、没有另起命令行进程(模型、权限用的是 A 原来那个进程的)。
 //   V2 里连排的两条由命令行合成一轮、一次回复(接口约定 3.9.3 栏头说明),同一条提问行里 p2 在前 p3 在后。
 // r223 改写:V6–V9 改为先造本地待发条目,再测后台排空
-//   造法同 W2:A 空闲时发 p2,请求先被快照拖住、窗格切到 Q,再把第一次 POST /api/chat 回 409(会话正忙)→ 消息退回排队栏成为本地待发(页面不认为 A 有在跑的回合,不会交给命令行队列),
+//   造法同 W2:A 空闲时发 p2,第一次 POST /api/chat 在途中被拖住(r228:接口 3.2.7 起页面发送前不再拍快照)、窗格切到 Q,再把这次请求回 409(会话正忙)→ 消息退回排队栏成为本地待发(页面不认为 A 有在跑的回合,不会交给命令行队列),
 //   之后由后台排空带 queuedDrain 发出(接口约定 3.12:本地待发条目照改动前由后台排空发出)。各条原来的断言(后台请求个数、同一回合编号重发、切回按在场规则发出、「正在自动发出…」、刷新后不重发)照旧。
 // 仍然存在的后台发出路径(本次运行入队的本地待发条目,接口约定 3.12)由 V6–V10 与 W2 覆盖。
 //       会话池每条只用一次(回合跑完应用会改标题)。fixtures 里会话编号 → 用例的分配见各用例开头。
@@ -241,7 +241,7 @@ test('V5 在 A 上点停止后立刻切到 Q → 被停的这一轮停稳后,排
 });
 
 // ============================================================ V6–V9:先造本地待发条目,再测后台排空 ============================================================
-/** 造「本地待发」(同 W2):A 空闲时发 p,发出前快照被拖住、窗格切到 Q;这条的第一次非后台 POST /api/chat 被回 409 会话正忙 → 退回排队栏成为本地待发。
+/** 造「本地待发」(同 W2):A 空闲时发 p,这条的 POST /api/chat 在途中被拖住、窗格切到 Q;这条的第一次非后台 POST /api/chat 被回 409 会话正忙 → 退回排队栏成为本地待发。
  *  其余 POST /api/chat(含随后的后台排空请求)交给 onOther(route, body)处理。返回前已确认第一次请求拿到了 409。 */
 async function makeLocalPending(page, A, Q, p, rec, tag, onOther) {
   let answered = 0;
@@ -254,7 +254,7 @@ async function makeLocalPending(page, A, Q, p, rec, tag, onOther) {
     }
     await onOther(route, b);
   });
-  const st = await holdFirstCheckpoint(page);
+  const st = await holdFirstChatPost(page);
   await sendThenSwitchAway(page, A, Q, p, st);
   expect(await waitUntil(() => rec.withText(p).some((x) => x.status === 409), { timeout: 20_000 }), `${tag}:前置:这条的第一次请求应被回 409,退回排队栏成为本地待发`).toBeTruthy();
   expect(await paneKeys(page), `${tag}:前置:窗格应停在 Q`).toEqual([Q.sid]);
@@ -447,36 +447,41 @@ async function proveBadges(page, A, Q, tag) {
   expect(yi, `${tag}:前提:A 的徽章(甲=${jia})与 Q 的徽章(乙=${yi})应不同,做不到请上报,不要改判据`).not.toBe(jia);
   return [jia, yi];
 }
-/** 把第一次 POST /api/checkpoints 拖住 ms 毫秒再放行;返回计数对象(hit = 已到达的快照请求数)。 */
-async function holdFirstCheckpoint(page, ms = 3_000) {
-  const st = { hit: 0 };
-  await page.route((url) => url.pathname === '/api/checkpoints', async (route) => {
-    if (route.request().method() !== 'POST') return route.continue();
+/** r228:接口 3.2.7 起页面发送前不再调用任何 /api/checkpoints,消息也不再因拍快照推迟,「发出前被拖住的窗口」改成「POST /api/chat 在途中」:
+ *  把这条消息的第一次非后台 POST /api/chat 拖住 ms 毫秒再交给先注册的处理器(route.fallback;没有就放行);hit = 已到达的这类请求数;
+ *  checkpointReqs = 页面发出的 /api/checkpoints 请求(应一直为空)。要和 routeChat 的 409 处理器配合时,须在 routeChat 之后注册本函数。 */
+async function holdFirstChatPost(page, ms = 3_000) {
+  const st = { hit: 0, checkpointReqs: [] };
+  page.on('request', (r) => { const u = new URL(r.url()); if (u.pathname.startsWith('/api/checkpoints')) st.checkpointReqs.push(`${r.method()} ${u.pathname}`); });
+  await page.route((url) => url.pathname === '/api/chat', async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    const b = route.request().postDataJSON();
+    if (b && b.queuedDrain) return route.fallback();
     st.hit += 1;
     if (st.hit === 1) await sleep(ms);
-    return route.continue();
+    return route.fallback();
   });
   return st;
 }
-/** 在 A 里发 text,等快照请求被拖住,然后立刻把窗格切到 Q。 */
+/** 在 A 里发 text,等这条的 POST /api/chat 被拖住,然后立刻把窗格切到 Q。 */
 async function sendThenSwitchAway(page, A, Q, text, st) {
   await switchTo(page, A.mark);
   await sendPrompt(page, text);
-  expect(await waitUntil(() => st.hit >= 1, { timeout: 10_000, every: 50 }), `${A.mark} 发出后页面应先发 POST /api/checkpoints(拍文件快照)`).toBeTruthy();
+  expect(await waitUntil(() => st.hit >= 1, { timeout: 10_000, every: 50 }), `${A.mark} 发出后页面应直接发出 POST /api/chat(接口 3.2.7:不再先拍文件快照)`).toBeTruthy();
   await switchTo(page, Q.mark);
 }
 const bodyOf = (rec, text) => (rec.withText(text)[0] || {}).body || null;
 
-test('W1 [复现] A 发出后快照被拖住 3 秒、期间切到 Q:A 这条的请求体 sessionId=A、model=甲;A 会话文件里 1 次,Q 里 0 次', async ({ page }) => {
+test('W1 [复现] A 发出后 POST /api/chat 被拖住 3 秒、期间切到 Q:A 这条的请求体 sessionId=A、model=甲;A 会话文件里 1 次,Q 里 0 次', async ({ page }) => {
   const A = POOL[22]; const Q = POOL[23];
   const p = msg('W1', 'A 发出后切走', A.mark);
   await open(page);
   const rec = recordChat(page);
   await proveBadges(page, A, Q, 'W1');
-  const st = await holdFirstCheckpoint(page);
+  const st = await holdFirstChatPost(page);
   setAuto(A.sid, 800);
   await sendThenSwitchAway(page, A, Q, p, st);
-  expect(await waitUntil(() => rec.withText(p).length >= 1, { timeout: 20_000 }), 'W1:快照放行后,这条应发出 POST /api/chat').toBeTruthy();
+  expect(await waitUntil(() => rec.withText(p).length >= 1, { timeout: 20_000 }), 'W1:这条应发出 POST /api/chat').toBeTruthy();
   const b = bodyOf(rec, p);
   expect(b.sessionId, 'W1:请求体 sessionId 应是 A').toBe(A.sid);
   expect(b.model, `W1:请求体 model 应是 A 历史回复里的模型(甲=${MODEL_JIA}),不是 Q 的(乙=${MODEL_YI})`).toBe(MODEL_JIA);
@@ -484,6 +489,7 @@ test('W1 [复现] A 发出后快照被拖住 3 秒、期间切到 Q:A 这条的�
   await sleep(2_000);
   expect(userLineCount(A.sid, p), 'W1:A 的会话文件里这条恰好 1 次').toBe(1);
   expect(userLineCount(Q.sid, p) + transcriptMentions(Q.sid, p), 'W1:Q 的会话文件里不应有这条').toBe(0);
+  expect(st.checkpointReqs, 'W1:接口 3.2.7:不应有任何 /api/checkpoints 请求').toEqual([]);
 });
 
 test('W2 [复现] 同 W1 但第一次请求被回 409(会话正忙)、窗格一直停在 Q:自动发出(queuedDrain)的请求体 sessionId=A、model=甲;A 会话文件里最终 1 次,Q 里 0 次', async ({ page }) => {
@@ -492,7 +498,6 @@ test('W2 [复现] 同 W1 但第一次请求被回 409(会话正忙)、窗格一�
   await open(page);
   const rec = recordChat(page);
   await proveBadges(page, A, Q, 'W2');
-  const st = await holdFirstCheckpoint(page);
   let busyAnswered = 0;
   await routeChat(page, async (route) => {
     const b = route.request().postDataJSON();
@@ -503,6 +508,7 @@ test('W2 [复现] 同 W1 但第一次请求被回 409(会话正忙)、窗格一�
     }
     await route.continue();
   });
+  const st = await holdFirstChatPost(page);   // 在 routeChat 之后注册,先于它运行:先拖住、再交给它回 409
   setAuto(A.sid, 800);
   await sendThenSwitchAway(page, A, Q, p, st);
   expect(await waitUntil(() => rec.withText(p).some((x) => x.status === 409), { timeout: 20_000 }), 'W2:第一次请求应被回 409').toBeTruthy();
@@ -517,7 +523,7 @@ test('W2 [复现] 同 W1 但第一次请求被回 409(会话正忙)、窗格一�
   expect(userLineCount(Q.sid, p) + transcriptMentions(Q.sid, p), 'W2:Q 的会话文件里不应有这条').toBe(0);
 });
 
-test('W3 [回归] A 钉了模型丙(haiku)、发出后快照被拖住期间切到 Q:请求体 model 是丙,不是甲也不是乙', async ({ page }) => {
+test('W3 [回归] A 钉了模型丙(haiku)、发出后 POST /api/chat 被拖住期间切到 Q:请求体 model 是丙,不是甲也不是乙', async ({ page }) => {
   const A = POOL[26]; const Q = POOL[27];
   const p = msg('W3', 'A 钉了模型', A.mark);
   await open(page);
@@ -528,10 +534,10 @@ test('W3 [回归] A 钉了模型丙(haiku)、发出后快照被拖住期间切�
   const bing = await topModel(page);
   expect(bing, `W3:前提:钉模型后 A 的徽章(丙=${bing})应与甲(${jia})、乙(${yi})都不同`).not.toBe(jia);
   expect(bing, 'W3:前提:丙应不同于乙').not.toBe(yi);
-  const st = await holdFirstCheckpoint(page);
+  const st = await holdFirstChatPost(page);
   setAuto(A.sid, 800);
   await sendThenSwitchAway(page, A, Q, p, st);
-  expect(await waitUntil(() => rec.withText(p).length >= 1, { timeout: 20_000 }), 'W3:快照放行后这条应发出').toBeTruthy();
+  expect(await waitUntil(() => rec.withText(p).length >= 1, { timeout: 20_000 }), 'W3:这条应发出').toBeTruthy();
   const b = bodyOf(rec, p);
   expect(b.sessionId, 'W3:请求体 sessionId 应是 A').toBe(A.sid);
   expect(b.model, 'W3:请求体 model 应是钉的模型丙(haiku)').toMatch(/haiku/i);
@@ -545,11 +551,11 @@ test('W4 [回归] A 没钉模型、不切走:请求体 model=甲;这一轮结束
   const p = msg('W4', '不切走', A.mark);
   await open(page);
   const rec = recordChat(page);
-  const st = await holdFirstCheckpoint(page, 500);
+  const st = await holdFirstChatPost(page, 500);
   setAuto(A.sid, 800);
   await switchTo(page, A.mark);
   await sendPrompt(page, p);
-  expect(await waitUntil(() => st.hit >= 1, { timeout: 10_000, every: 50 }), 'W4:发出后页面应先发 POST /api/checkpoints').toBeTruthy();
+  expect(await waitUntil(() => st.hit >= 1, { timeout: 10_000, every: 50 }), 'W4:发出后页面应直接发出 POST /api/chat').toBeTruthy();
   expect(await waitUntil(() => rec.withText(p).length >= 1, { timeout: 20_000 }), 'W4:这条应发出').toBeTruthy();
   const b = bodyOf(rec, p);
   expect(b.sessionId, 'W4:请求体 sessionId 应是 A').toBe(A.sid);
@@ -563,6 +569,7 @@ test('W4 [回归] A 没钉模型、不切走:请求体 model=甲;这一轮结束
   expect(await leafCount(page, reply), 'W4:隔 2 秒后回复仍恰好 1 个').toBe(1);
   expect(await queueItems(page).count(), 'W4:排队栏应为空').toBe(0);
   expect(userLineCount(A.sid, p), 'W4:A 的会话文件里这条恰好 1 次').toBe(1);
+  expect(st.checkpointReqs, 'W4:接口 3.2.7:页面发送前后都不应有任何 /api/checkpoints 请求').toEqual([]);
 });
 
 /** 消息区里「文字含 needle 且没有更内层的元素也含它」的元素个数(避免嵌套元素重复计数)。 */

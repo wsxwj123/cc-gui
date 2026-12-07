@@ -14,8 +14,9 @@ export const REASONS = {
   VIEW_STALE: '原因：会话里有页面还没显示的新内容，请重新打开这个会话后再回退。',
 };
 export const REJECT_TEXT = 'Resume rejected by --resume-drops-turn: r217 测试用拒绝文案';
-export const cpFailNotice = (sha) => `没有回到 checkpoint ${sha}：会话回退没有完成，文件与对话都保持原样。`;
-export const cpFileOnlyNotice = (sha) => `已回到 checkpoint ${sha}：文件已还原，对话保持原样（这条检查点在最近一次压缩之前）`;
+// r228:检查点条目不再有快照编号(接口 3.1.5)。失败句接口没有给出全文,按子句认;压缩之前只还原文件的成功句见接口 3.1.3(句末带句号)。
+export const cpFailNotice = () => '会话回退没有完成，文件与对话都保持原样。';
+export const cpFileOnlyNotice = () => '已回到检查点：文件已还原，对话保持原样（这条检查点在最近一次压缩之前）。';
 export const COMPACT_CONFIRM = '这条检查点在最近一次压缩之前，对话不能回退。只还原文件吗？';
 export const REWIND_CLEARED = '回退没有生效：命令行没有按回退点续接，对话已恢复为回退前的内容，这条消息没有发出。';
 export const cardCount = (page, text) => userCards(page).filter({ hasText: text }).count();

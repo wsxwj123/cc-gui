@@ -4,7 +4,9 @@ import { join, dirname, isAbsolute, resolve } from 'path';
 import { isLocalReq } from '../services/auth.js';
 import { homedir } from 'os';
 import { randomUUID } from 'crypto';
-import { closePersistentForSession } from './chat.js';
+import { closePersistentForSession, sessionCliPids } from './chat.js';
+import { processAlive } from '../services/cli-session-registry.js';
+import { removeNativeBackupDir } from '../services/file-history-restore.js';
 import { isRealUserQuestion } from './fork.js';
 import { accessDeniedHint, canOpenAccessSettings, isAccessDenied } from '../utils/access-hint.js';
 import { removeSessionFromPrefs } from './prefs.js';
@@ -636,6 +638,31 @@ async function removeSessionSidecarDir(projectsDir, projectHash, sessionId) {
   }
 }
 
+// r228(方案 1.7、接口 3.2.5):删会话之前等本后端为这个会话起的命令行进程真正退出。closePersistentForSession 只等到消息泵收尾,
+// 命令行进程与它的进程登记随后才消失;不等的话,下面判断原生备份目录有没有进程在用时会把自己的进程也算进去。最多等 3 秒,
+// 到点仍在就照常往下删会话记录(响应不变),原生备份随后按「登记里有存活进程」保留。
+const CLI_EXIT_WAIT_MS = 3000;
+async function waitCliExit(pids) {
+  const until = Date.now() + CLI_EXIT_WAIT_MS;
+  while (pids.some((pid) => processAlive(pid)) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+}
+
+// r228(方案 1.7、接口 3.2.5):会话记录删掉之后连带删命令行的原生备份目录 ~/.claude/file-history/<编号>/(开发包 deleteSession
+// 不删它)。同编号在 projects/ 下别处还有记录(多份记录共用一个备份目录)、命令行进程登记里有存活进程在用、或它不是真实目录 → 保留,
+// 这些判断在 removeNativeBackupDir 里。编号不是会话编号形态的不动(同 removeSessionSidecarDir)。
+// 失败与保留(已删、本来没有、别处还有记录三种除外)只记一行日志:编号前 8 位与原因,不记路径;不改变删除会话的结果。
+async function removeNativeBackupForDeletedSession(sessionId) {
+  if (!isSessionUuid(sessionId)) return;
+  try {
+    const { reason } = await removeNativeBackupDir(sessionId, { configDir: join(homedir(), '.claude') });
+    if (!['removed', 'absent', 'transcript-elsewhere'].includes(reason)) {
+      console.warn(`[file-history] 删除会话时保留了原生备份目录:sid=${sessionId.slice(0, 8)} reason=${reason}`);
+    }
+  } catch (e) {
+    console.warn(`[file-history] 删除会话时未能处理原生备份目录:${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
+  }
+}
+
 /**
  * DELETE /api/sessions/:sessionId?projectHash=...
  * Permanently removes the session jsonl, its <sessionId>/ directory (r220) + sidecar metadata.
@@ -651,7 +678,10 @@ router.delete('/sessions/:sessionId', async (req, res) => {
     // #26:删除前关掉该会话的常驻/在跑进程 —— 残余进程可能把刚删的 jsonl 写"复活"。
     // 客户端删除链路已先调 /stop,这里是服务端兜底(直连 API 删除也安全)。
     // await 等进程真退出再 unlink,彻底排除退出前旧写入复活文件。
+    // r228(方案 1.7):关之前记下本会话各进程起的命令行进程号,关掉之后等它们真正退出再删
+    const ownCliPids = sessionCliPids(req.params.sessionId);
     await closePersistentForSession(req.params.sessionId);
+    await waitCliExit(ownCliPids);
     const { unlink } = await import('fs/promises');
     let deletedJsonl = false;
     try {
@@ -666,6 +696,8 @@ router.delete('/sessions/:sessionId', async (req, res) => {
     // r220:记录文件删掉之后、其余附带清理之前删同名附属目录(同开发包 deleteSession 先记录后目录);
     // 记录文件不在时上面已回 404,只剩 <编号>/ 的残留不动。内部吞错只记日志,不改变响应。
     await removeSessionSidecarDir(projectsRoot(), projectHash, req.params.sessionId);
+    // r228(方案 1.7、接口 3.2.5):连带删命令行的原生备份目录;内部吞错只记日志,不改变响应
+    await removeNativeBackupForDeletedSession(req.params.sessionId);
     // r217(接口 3.6、3.0.6):会话删了,它的待生效回退点一并删(回退点只在提交、发送、删会话三处删)。
     // 删不掉只记日志(只记错误代码,不记路径),不改变删除会话的结果;留下的回退点对不上任何会话记录,读取时按无效忽略。
     try { await deleteRewindPoint(req.params.sessionId); } catch (e) {

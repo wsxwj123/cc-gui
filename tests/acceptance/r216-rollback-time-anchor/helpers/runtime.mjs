@@ -1,8 +1,9 @@
 // r216 验收套件的运行时守卫、页面时钟偏差、导航与页面操作。
 // 铁规:只连 127.0.0.1 上本套件自己的隔离实例;只通过页面(文案 / role / title / data-* 锚点)与公开 HTTP 接口观测,不读产品源码。
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { expect } from '@playwright/test';
-import { manifestPath } from './fixtures.mjs';
+import { manifestPath, stdinLog } from './fixtures.mjs';
 
 export class EnvironmentBlocked extends Error {
   constructor(message) { super(`ENVIRONMENT_BLOCKED: ${message}`); this.name = 'EnvironmentBlocked'; }
@@ -151,20 +152,13 @@ export async function confirmIfAsked(page, timeout = 2_500) {
   return true;
 }
 export const bodyText = (page) => page.locator('body').innerText();
-/** 超大目录的询问(首次遇到超阈值时「要不要保存快照」的那个弹窗;同 r120 的认法)。 */
-export const snapshotPrompt = (page) => page.locator('[role="dialog"],[role="alertdialog"]').filter({ hasText: /是否为这个会话保存快照|保存快照/ }).last();
-/** 等询问弹出并选「保存」(锚定开头,别点到「不保存」)。 */
-export async function answerSnapshotPromptSave(page, timeout = 20_000) {
-  const dlg = snapshotPrompt(page);
-  await expect(dlg, '大目录首次发送应弹出「要不要保存快照」的询问').toBeVisible({ timeout });
-  await dlg.getByRole('button', { name: /^保存/ }).first().click({ timeout: 5_000 });
-  await expect(dlg, '选「保存」后询问应关闭').toHaveCount(0, { timeout: 10_000 });
-}
-
 // ───────────────────────── Checkpoint 时间线 ─────────────────────────
-/** 桌面入口:会话头部「更多会话操作」→「检查点」。幂等。 */
+// r228:条目由 GET /api/sessions/:id/file-checkpoints 提供(接口 3.1.5 / 3.2.2),每条显示提问前 80 字与时间,不显示快照编号,没有「新快照」按钮。
+export const TIMELINE_NOTE = '只还原写文件、改文件工具改过的文件；命令行和子代理改的文件不会还原。';
+/** 桌面入口:会话头部「更多会话操作」→「检查点」。幂等;以列表下方那一行说明为「已打开」的标志。 */
 export async function openCheckpointTimeline(page) {
-  if (await page.getByRole('button', { name: /新快照|快照中/ }).first().isVisible().catch(() => false)) return true;
+  const opened = page.getByText(TIMELINE_NOTE).first();
+  if (await opened.isVisible().catch(() => false)) return true;
   const item = page.getByRole('button', { name: /^检查点$/ }).first();
   if (!(await item.isVisible().catch(() => false))) {
     const more = page.getByTitle(/更多会话操作/).first();
@@ -173,33 +167,85 @@ export async function openCheckpointTimeline(page) {
     await item.waitFor({ state: 'visible', timeout: 8_000 });
   }
   await item.click({ force: true });
-  await page.getByRole('button', { name: /新快照|快照中/ }).first().waitFor({ state: 'visible', timeout: 10_000 });
+  await opened.waitFor({ state: 'visible', timeout: 10_000 });
   return true;
 }
-/** 时间线里「before: <提示词>」那一行(同文字多条时取 nth,默认最后一条 = 最新)。返回 { row, sha }。 */
-export async function snapshotRow(page, prompt, nth = -1) {
-  const rows = page.locator('button').filter({ hasText: `before: ${prompt}` });
-  await expect(rows.first(), `时间线里应有快照「before: ${prompt}」`).toBeVisible({ timeout: 15_000 });
-  const row = nth < 0 ? rows.last() : rows.nth(nth);
-  const m = (await row.innerText()).match(/^([0-9a-f]{7}) ·/m);
-  expect(m, '快照行里应显示 7 位编号').not.toBeNull();
-  return { row, sha: m[1] };
+/** 时间线里这条提问的条目;最新在前,nth 默认 0 = 最新。 */
+export async function timelineEntry(page, prompt, nth = 0) {
+  const rows = page.locator('button').filter({ hasText: prompt });
+  await expect(rows.first(), `时间线里应有提问「${prompt}」的条目`).toBeVisible({ timeout: 15_000 });
+  return rows.nth(nth);
 }
 export async function waitConfirmDialog(page, timeout = 12_000) {
   const dialog = page.locator('[role="dialog"], [role="alertdialog"], dialog[open]').last();
   try { await dialog.waitFor({ state: 'visible', timeout }); } catch { return null; }
   return { locator: dialog, text: await dialog.innerText().catch(() => '') };
 }
-/** 打开时间线、点某条快照、确认框点「确定」。返回 sha。 */
-export async function restoreCheckpoint(page, prompt, nth = -1) {
+/** 打开时间线、只点某条提问的条目(不点确认框)。 */
+export async function clickCheckpointEntry(page, prompt, nth = 0) {
   await openCheckpointTimeline(page);
-  const { row, sha } = await snapshotRow(page, prompt, nth);
+  const row = await timelineEntry(page, prompt, nth);
   await row.click({ force: true });
-  const dlg = await waitConfirmDialog(page, 10_000);
-  expect(dlg, '点快照后应弹出确认框').not.toBeNull();
-  await dlg.locator.getByRole('button', { name: /^确定$/ }).click();
-  return sha;
 }
-export const successNotice = (sha) => `已回到 checkpoint ${sha}：文件已还原，会话已裁剪到该时刻`;
-export const absentNotice = (sha) => `已回到 checkpoint ${sha}：文件已还原；会话记录里没有这条消息，记录保持原样`;
-export const failNotice = (sha) => `没有回到 checkpoint ${sha}：会话回退没有完成，文件与对话都保持原样。`;
+/** 打开时间线、点某条提问的条目、确认框点 buttonName(默认「回到这里」,接口 3.1.2)。返回确认框文字。 */
+export async function restoreCheckpoint(page, prompt, nth = 0, buttonName = '回到这里') {
+  await clickCheckpointEntry(page, prompt, nth);
+  const dlg = await waitConfirmDialog(page, 10_000);
+  expect(dlg, '点条目后应弹出确认框').not.toBeNull();
+  await dlg.locator.getByRole('button', { name: buttonName, exact: true }).click();
+  return dlg.text;
+}
+// 接口 3.1.4:对话回退类提交成功后的结束提示沿用现有文件结果句(清单非空时);对话没有回退时的失败句沿用「会话回退没有完成，文件与对话都保持原样。」(接口未给出检查点失败句的全文,按此子句认)。
+export const successNotice = () => '工作区文件已还原到这条消息发送前的状态。';
+export const failNotice = () => '会话回退没有完成，文件与对话都保持原样。';
+
+// ───────────────────────── r228:文件还原接口桩(接口 3.1.2 / 3.2.1) ─────────────────────────
+// 本套件用假命令行,不做文件备份;页面发出的 POST /api/sessions/:id/rewind-files 由 Playwright 按接口约定的形态应答
+// (预演 → 200 canRewind;还原 → 核对 expectedHash 后 200)。真实的文件预演与还原由 r228-native-checkpoint 套件用真命令行另测。
+// holdRestore:true 时,真还原(dryRun:false)的请求被挂住,release() 后才应答。files 为空时页面按约定不应调用真还原。
+const previewHashOf = (files) => crypto.createHash('sha256').update([...files].sort().join('\n')).digest('hex').slice(0, 16);
+export async function fileRewindStub(page, { files = [], holdRestore = false } = {}) {
+  const rec = { previews: [], restores: [], seq: [] };
+  let open;
+  const gate = new Promise((r) => { open = r; });
+  const reply = (route, status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  await page.route('**/api/sessions/*/rewind-files', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    const b = route.request().postDataJSON() || {};
+    if (b.dryRun === true) {
+      rec.previews.push(b); rec.seq.push('file-preview');
+      return reply(route, 200, { ok: true, canRewind: true, files, previewHash: previewHashOf(files), insertions: files.length, deletions: 0 });
+    }
+    rec.restores.push(b); rec.seq.push('file-restore');
+    if (holdRestore) await gate;
+    if (b.expectedHash !== previewHashOf(files)) return reply(route, 409, { ok: false, code: 'FILE_REWIND_CHANGED', error: '要还原的文件在确认之后有变化，请重新确认', files, previewHash: previewHashOf(files) });
+    if (!files.length) return reply(route, 200, { ok: true, restored: false, files: [] });
+    return reply(route, 200, { ok: true, restored: true, files, skippedLinks: 0 });
+  });
+  return { rec, release: () => open(), previewHash: previewHashOf(files) };
+}
+/** 文件还原确认框(接口 3.1.2:恒有「命令行(Bash)和子代理改动的文件不会还原。」一行):等它出现,点名为 buttonName 的按钮。 */
+export const FILE_DIALOG_FIXED_LINE = '命令行（Bash）和子代理改动的文件不会还原。';
+export async function confirmFileRewindDialog(page, buttonName, timeout = 15_000) {
+  const dlg = page.locator('[role="dialog"], [role="alertdialog"], dialog[open]').filter({ hasText: FILE_DIALOG_FIXED_LINE }).last();
+  await expect(dlg, `应弹出文件还原确认框(含「${FILE_DIALOG_FIXED_LINE}」)`).toBeVisible({ timeout });
+  await dlg.getByRole('button', { name: buttonName, exact: true }).click({ timeout: 5_000 });
+  return dlg;
+}
+
+/** 本用例页面发给命令行的消息(标准输入日志里带 uuid 的那些),按「检查点」条目的形态(最新在前)。 */
+export async function fileCheckpointsStub(page, ctx) {
+  await page.route('**/api/sessions/*/file-checkpoints*', async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const seen = new Set();
+    const entries = stdinLog(ctx.workspaceName).filter((e) => e && typeof e.uuid === 'string' && typeof e.text === 'string' && (seen.has(e.uuid) ? false : seen.add(e.uuid)))
+      .map((e) => ({ messageUuid: e.uuid, ts: Date.now(), label: e.text.replace(/\s+/g, ' ').trim().slice(0, 80) })).reverse().slice(0, 100);
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, entries }) });
+  });
+}
+/** 一次装好两个桩:文件预演 / 还原(清单 = 工作区的 note.txt 一个文件)与「检查点」条目。返回文件还原桩({ rec, release, previewHash })。 */
+export async function installFileStubs(page, ctx, opts = {}) {
+  const stub = await fileRewindStub(page, { files: [ctx.note], ...opts });
+  await fileCheckpointsStub(page, ctx);
+  return stub;
+}

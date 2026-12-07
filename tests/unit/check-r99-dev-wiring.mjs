@@ -190,7 +190,8 @@ const COUNTS = [
   ['trim-before-tool', 2], ['compact-segment', 2],
   // r146b:composer-fill 5→6、newDraftId() 9→10(回退中途切走:留回原会话输入框 / 裁空会话记孤儿),其余不变。
   // r203:+2 首页接收 composer-fill(注册 + 注销)
-  ['cgui:composer-fill', 9], ['newDraftId()', 10], ['handleRetryTool', 8],
+  // r228:composer-fill 9→10(编辑后重发在点发送时弹的文件还原确认框里取消,编辑后的内容放回输入框)。
+  ['cgui:composer-fill', 10], ['newDraftId()', 10], ['handleRetryTool', 8],
 ];
 for (const [tok, want] of COUNTS) {
   t(`4.3 计数锁 ${tok} === ${want}`, () => {
@@ -209,9 +210,11 @@ for (const [tok, want] of COUNTS) {
 // 没有窗格显示该会话、无人接手时如实说明这次没有执行,不静默无反应;只带「确定」的说明提示,不是破坏性确认)= 68。
 // 以后再加弹窗会红,是设计意图——请复核该弹窗确有必要后同步本数字。
 // r217:68 → 73(restoreCheckpoint 预览 → 停回合 → 提交 → 还原文件,明细见 check-r99-content-risk 同名锁的注释)。
-t('4.3 confirmDialog 73(新增弹窗须复核并同步此数)', () => {
+// r228:73 → 72(删大目录询问 -1;回退菜单的文件还原改走命令行自己的备份,旧弹窗 -3、新弹窗 +3,明细见 check-r99-content-risk)。
+// r228 T8:72 → 71(检查点下拉去掉新快照与两种删除 -3;回到检查点改走公共文件还原流程,旧 9 处、新 11 处,明细见 check-r99-content-risk)。
+t('4.3 confirmDialog 71(新增弹窗须复核并同步此数)', () => {
   const n = A.split('confirmDialog').length - 1;
-  assert.equal(n, 73, `实际 ${n}`);
+  assert.equal(n, 71, `实际 ${n}`);
 });
 // 注:INTERFACE §4.2 写「window.confirm 0 次」,但改前基线就有 1 次(2973 行的注释
 // "不用 window.confirm")。这里锁「调用点 0 次 + 注释仍在」,口径比字面锁更准。

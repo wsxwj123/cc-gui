@@ -334,10 +334,16 @@ async function readSidecarCwd(projectDir) {
  * against live data: first cwd appears around line 3 on an `attachment`). The
  * old `type === 'system'` filter therefore returned null on essentially every
  * real session, which silently disabled both the de-collision filter and the
- * Unicode-cwd recovery. Match ANY record that carries a string cwd — all
- * records in one session share the same launch cwd, so the first hit is right.
+ * Unicode-cwd recovery. Match ANY record that carries a string cwd — the first
+ * hit is the launch cwd (records written after the model cds elsewhere carry
+ * the new cwd, so only the first one is the launch cwd).
+ *
+ * r228:也是「会话工作目录」(接口 3 开头)的取法,file-rewind.js 与 file-history-restore.js 传整份解析好的记录,找到第一条即停。
+ * 与 utils/session-branch.js 的 sdkDirOf 不同:sdkDirOf 取最后一条带 cwd 的记录(给开发包的 dir 用),模型中途 `cd 子目录`
+ * 之后它跟着变成子目录;这里取第一条,与 chat.js readHistoricalContextMeta 起进程用的启动目录同一规则,中途换目录不影响。
+ * 命令行备份登记里的相对路径以启动目录为基准。没有带 cwd 的记录时 null。
  */
-function cwdFromHead(head) {
+export function cwdFromHead(head) {
   return head.find((r) => typeof r?.cwd === 'string' && r.cwd)?.cwd || null;
 }
 

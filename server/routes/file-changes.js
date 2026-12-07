@@ -90,6 +90,13 @@ function userInputText(record) {
   return '';
 }
 
+// r228(接口 3.2.4):一行 file-history-snapshot 登记的提问编号。取法与 services/file-history-restore.js 的 readFileHistory
+// 一致(snapshot.messageId 优先,没有取行上的 messageId):单文件恢复拿这个编号去查那一轮的登记,两边取法不同就对不上。
+function snapshotMessageIdOf(record) {
+  const id = record.snapshot?.messageId || record.messageId;
+  return typeof id === 'string' && id ? id : null;
+}
+
 export function extractFileChanges(records) {
   const changes = [];
   const seen = new Set();
@@ -98,6 +105,10 @@ export function extractFileChanges(records) {
   let turnIndex = 0;
   let turnPrompt = '';
   let turnTs = null;
+  // r228(接口 3.2.4):改动所属那一轮 = 该助手记录之前最近一行 file-history-snapshot 的编号(命令行在提问交给模型前写这一行;
+  // 回合中途并入的消息不单独建行,改动归到之前最近那一行)。最近一行取不到编号就是 null,不退回更早的一行:
+  // 退回去会把改动算到更早一轮,单文件恢复就会写回错的版本。
+  let snapshotMessageId = null;
 
   // 预扫 Write 的执行结果:toolUseResult.type==='create'(真新建)/'update'(覆写已
   // 存在文件)。按 tool_use_id 索引,回填到 change.isNewFile,供前端决定回滚能否删除。
@@ -113,6 +124,10 @@ export function extractFileChanges(records) {
   }
 
   for (const record of records) {
+    if (record.type === 'file-history-snapshot') {
+      snapshotMessageId = snapshotMessageIdOf(record);
+      continue;
+    }
     if (record.type === 'user') {
       const text = userInputText(record);
       // CLI 元记录不是新回合:isMeta(caveat 等)、slash 回显(<command-name>)、
@@ -129,6 +144,8 @@ export function extractFileChanges(records) {
     if (!Array.isArray(content)) continue;
 
     const turnMeta = { turnIndex, turnPrompt, turnTs };
+    // 写文件、改文件工具的条目带所属那一轮的编号;Bash 条目恒为 null(命令行不为 Bash 改的文件存备份)
+    const fileMeta = { ...turnMeta, messageUuid: snapshotMessageId };
     for (const block of content) {
       if (block.type !== 'tool_use') continue;
       const { name, input, id: toolUseId } = block;
@@ -140,7 +157,7 @@ export function extractFileChanges(records) {
           const diff = unifiedDiff(input.file_path, input.old_string ?? '', input.new_string ?? '');
           changes.push({
             id: key,
-            ...turnMeta,
+            ...fileMeta,
             type: 'edit',
             toolUseId,
             file: input.file_path,
@@ -161,7 +178,7 @@ export function extractFileChanges(records) {
           const diff = unifiedDiff(input.file_path, edit.old_string ?? '', edit.new_string ?? '', `edit-${editIndex + 1}`);
           changes.push({
             id: key,
-            ...turnMeta,
+            ...fileMeta,
             type: 'edit',
             toolName: 'MultiEdit',
             toolUseId,
@@ -183,7 +200,7 @@ export function extractFileChanges(records) {
           const diff = unifiedDiff(input.file_path, null, input.content ?? '', 'new-file');
           changes.push({
             id: key,
-            ...turnMeta,
+            ...fileMeta,
             type: 'write',
             toolUseId,
             // isNewFile:仅当 Write 真的新建了文件(toolUseResult.type==='create')才为
@@ -210,7 +227,7 @@ export function extractFileChanges(records) {
           const diff = unifiedDiff(input.notebook_path, input.edit_mode === 'delete' ? '(已删除单元格)' : null, newSrc, 'notebook-cell');
           changes.push({
             id: key,
-            ...turnMeta,
+            ...fileMeta,
             type: 'edit',
             toolName: 'NotebookEdit',
             toolUseId,
@@ -233,6 +250,7 @@ export function extractFileChanges(records) {
             changes.push({
               id: key,
               ...turnMeta,
+              messageUuid: null,
               type: 'bash',
               toolUseId,
               command: cmd,
@@ -292,6 +310,8 @@ router.get('/sessions/:sessionId/file-changes', async (req, res) => {
               turnTs: owner ? owner.turnTs : c.turnTs,
               subagent: f.replace(/^agent-|\.jsonl$/g, ''),
               id: `${f}:${c.id}`,
+              // r228(接口 3.2.4):子代理改的文件命令行不存备份,恒为 null(子代理记录里即使有快照行也不认)
+              messageUuid: null,
             });
           }
         }

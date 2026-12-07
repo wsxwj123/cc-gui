@@ -17,7 +17,8 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { homedir, tmpdir } from 'os';
 import { isLocalReq, requestHostname } from '../services/auth.js';
-import { findSessionFile, getSessionMessages as readHistoryView, readCurrentBranch, liveRewindPointOf } from '../services/session-reader.js';
+import { findSessionFile, getSessionMessages as readHistoryView, readCurrentBranch, liveRewindPointOf, isSessionIdShape } from '../services/session-reader.js';
+import { withSessionOp } from '../services/session-op-lock.js';
 import { repairOfficialCompat } from '../utils/session-repair.js';
 import { markSessionBusy, cleanupAfterHistoryOp, discardPartialBackup } from '../services/history-backup-retention.js';
 import {
@@ -826,14 +827,22 @@ async function createPreview({ op, sid, projectHash, principal, params, probe, s
 // 各自的双闸都可能在对方 rename 前放行:后写用变换前的原文覆盖前写,且双方都报成功。串行后排在
 // 后面的那个在版本对比处自然拿到 409 SESSION_CHANGED。
 // 这是独立于 writeJsonlAtomic 每文件写队列的另一条队列:锁内要调用它,共用同一条会自己等自己。
-const submitQueues = new Map(); // 会话文件路径 → 队尾 Promise(永不 reject)
-async function runSubmit(entry) {
-  const file = sessionFile(entry.projectHash, entry.sid);
-  const run = (submitQueues.get(file) || Promise.resolve()).then(() => runSubmitLocked(entry));
+// r228(方案 1.2a):原来只排提交的 submitQueues 换成按会话互斥的会话锁(services/session-op-lock.js),与发送、文件还原、
+// 对话回退的预览排同一队;排队超过 30 秒回 503 SESSION_OP_BUSY(什么都没动)。会话锁只认 <会话编号>.jsonl:编号不是会话编号
+// 形态的记录(命令行不会建这样的会话,发送与文件还原也碰不到它们)只把提交按文件串行,照旧保住两次提交互斥。
+const looseSubmitTails = new Map(); // 会话文件路径 → 队尾 Promise(永不 reject);只给编号不是会话编号形态的记录用
+function withHistoryOpLock(sid, projectHash, kind, fn) {
+  const file = sessionFile(projectHash, sid);
+  if (isSessionIdShape(sid)) return withSessionOp(file, kind, fn);
+  if (kind !== 'history-submit') return fn();
+  const run = (looseSubmitTails.get(file) || Promise.resolve()).then(fn);
   const tail = run.catch(() => {}); // 前一个抛错不能把后面的永远卡住
-  submitQueues.set(file, tail);
-  tail.then(() => { if (submitQueues.get(file) === tail) submitQueues.delete(file); });
+  looseSubmitTails.set(file, tail);
+  tail.then(() => { if (looseSubmitTails.get(file) === tail) looseSubmitTails.delete(file); });
   return run;
+}
+function runSubmit(entry) {
+  return withHistoryOpLock(entry.sid, entry.projectHash, 'history-submit', () => runSubmitLocked(entry));
 }
 
 async function runSubmitLocked(entry) {
@@ -1029,7 +1038,10 @@ async function handleHistoryOp(req, res, opName, dryRunFlag) {
     res.once('close', onClose);
     let out;
     try {
-      out = await createPreview({ op: opName, sid, projectHash, principal, params: parsed.params, probe: parsed.probe === true, signal: disconnected.signal });
+      // r228(方案 1.2a):对话回退的预览会起校验进程续接这个会话(rewind-probe.js),进会话锁(排队超过 30 秒回 503 SESSION_OP_BUSY);
+      // 其余操作的预览只读记录,不进锁。
+      const preview = () => createPreview({ op: opName, sid, projectHash, principal, params: parsed.params, probe: parsed.probe === true, signal: disconnected.signal });
+      out = await (def.native ? withHistoryOpLock(sid, projectHash, 'history-preview', preview) : preview());
     } finally {
       res.off('close', onClose);
     }

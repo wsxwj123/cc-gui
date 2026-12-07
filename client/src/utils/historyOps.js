@@ -85,6 +85,12 @@ const CANCEL_QUEUED_TARGETS = Object.freeze(['turn', 'fold', 'before-tool']);
 export function cancelQueuedFor(preview) {
   return CANCEL_QUEUED_TARGETS.includes(preview?.report?.target);
 }
+// r228:预览的 report.target 是 absent(这条消息不在会话记录里,「本来就不在」)。它没有自己的提问行,命令行也就没有它单独的文件
+// 备份(与文件预演回 404 MESSAGE_NOT_FOUND 同一情形);而「本来就不在」能不能回退要到提交时按交付账本才定,预览不校验。
+// 回退类在真还原之前据此不还原文件(fileRewindFlow.js 的 beforeRestore 返回 'absent'),提交失败时文件与对话都保持原样。
+export function previewTargetAbsent(preview) {
+  return preview?.report?.target === 'absent';
+}
 
 // ── r188:回滚类操作「先停、等它停稳、再动磁盘」的两个小步骤(不依赖组件状态,便于单测)──────────
 // 后端在回合进行中一律拒绝裁剪(409 SESSION_RUNNING);回合停下后进程退出时可能再追加一笔收尾记录,
@@ -185,6 +191,9 @@ export function trimFailureReason(failure) {
   return `原因：${error}${/[。？！.?!]$/.test(error) ? '' : '。'}`;
 }
 
+/** 同上的原因去掉开头的「原因：」—— 接在「文件已还原，但对话没有回退：」「没有还原：」这类以冒号结尾的前缀之后用(r228)。 */
+export const trimFailureCause = (failure) => trimFailureReason(failure).replace(/^原因：/, '');
+
 // r217(接口 3.2):带回退点发送时命令行没有按回退点续接(服务端已删回退点,发送流里先来一行 cgui_rewind_cleared)。
 export const REWIND_CLEARED_NOTICE = '回退没有生效：命令行没有按回退点续接，对话已恢复为回退前的内容，这条消息没有发出。';
 // r217(接口 3.2):回到压缩之前的检查点时的确认(按钮「只还原文件」「取消」)。
@@ -201,6 +210,192 @@ export const ROLLBACK_REFRESH_HINT = '刷新后可看到最新的会话记录。
  */
 export function rollbackFollowupFailedText({ where = '', fileNote = '' } = {}) {
   return [ROLLBACK_FOLLOWUP_FAILED_NOTICE, where, fileNote, ROLLBACK_REFRESH_HINT].filter(Boolean).join('');
+}
+
+// ── r228:文件还原(命令行自己的备份)的文案与确认框拼装(接口 3.1.2–3.1.4)────────────────────────────────
+// 四个入口共用:回退消息和文件(both)、编辑后重发(edit,在点发送时弹)、只还原文件(files)、回到检查点(checkpoint)。
+// 文字照接口文件原文(全角标点),不要改写。流程见 utils/fileRewindFlow.js。
+export const FILE_REWIND_TITLES = Object.freeze({
+  both: '回退消息和文件？',
+  edit: '还原文件并回退到这条消息之前，再发送编辑后的内容？',
+  files: '只还原文件？对话保持原样。',
+  checkpoint: '回到这条消息发送前？',
+});
+export const FILE_REWIND_CONFIRM_TEXTS = Object.freeze({ both: '回退', edit: '还原并发送', files: '还原', checkpoint: '回到这里' });
+export const FILE_REWIND_CANCEL_TEXT = '取消';
+export const FILE_REWIND_LIST_MAX = 20;            // 清单与工作区外两段各自最多列 20 行
+export const FILE_REWIND_NO_FILES = '这条消息之后没有需要还原的文件。';
+export const FILE_REWIND_OUTSIDE_HEAD = '以下文件在工作区外：';
+export const FILE_REWIND_CHECKPOINT_LINE = '会话消息回退到这条消息之前。';
+export const FILE_REWIND_NOTE_BASH = '命令行（Bash）和子代理改动的文件不会还原。';
+export const FILE_REWIND_RUNNING_LINE = '当前回合还在进行，确认后会先停止它。';
+export const FILE_CHECKPOINT_MISSING_REASON = '这一轮没有文件备份（开启原生快照之前的回合、超出命令行保留的最近 100 轮、备份已被清理，或设置里关闭了文件备份）';
+// 3.1.3(测试锁定后补定):预演回 404 MESSAGE_NOT_FOUND —— 这条消息在会话记录里没有自己的提问行(回合进行中并入,或还没写进会话记录)。
+export const FILE_MESSAGE_NOT_FOUND_REASON = '这条消息没有单独的文件备份（回合进行中并入，或还没写进会话记录）';
+export const FILE_REWIND_CONVERSATION_ONLY_TEXT = '只回退对话';
+export const FILE_REWIND_CHANGED_ASK = '要还原的文件在确认之后有变化，按新的清单还原吗？';
+export const FILE_REWIND_CHANGED_CONFIRM_TEXT = '还原';
+export const FILE_REWIND_CHANGED_CANCEL_TEXT = '不还原文件';
+// 结果句(3.1.3、3.1.4)
+export const FILE_REWIND_EMPTY_RESULT = '没有需要还原的文件，工作区未改动。';
+export const FILE_REWIND_PARTIAL = '文件还原过程出错，工作区可能已部分还原，请检查改动。';
+export const FILE_REWIND_PARTIAL_NO_ROLLBACK = '文件还原过程出错，工作区可能已部分还原，请检查改动。对话没有回退。';
+export const FILE_REWIND_SESSION_RUNNING = '会话正在回复，文件没有还原。';
+export const FILE_REWIND_STILL_CHANGING = '要还原的文件仍在变化，这次没有还原文件。';
+export const FILE_NOTE_RESTORED = '工作区文件已还原到这条消息发送前的状态。';
+export const FILE_NOTE_UNTOUCHED = '工作区文件未改动。';
+// 回到检查点专有的几句(3.1.3 第 4 条、3.1.4 第 3 条);确认框文字同样由 fileRewindConfirmText 产出(kind:'checkpoint')。
+export const CHECKPOINT_RESTORED_PREFIX = '已回到检查点：会话已回退到这条消息之前。';
+export const CHECKPOINT_PREVIEW_FAILED = '没有回到检查点：会话回退没有完成，文件与对话都保持原样。';
+export const CHECKPOINT_BEFORE_COMPACT_RESTORED = '已回到检查点：文件已还原，对话保持原样（这条检查点在最近一次压缩之前）。';
+export const CHECKPOINT_BEFORE_COMPACT_MISSING = '这条检查点在最近一次压缩之前，对话不能回退；这一轮也没有文件备份，无法还原文件。';
+
+export const fileRewindSkippedText = (k) => `另有 ${k} 个文件是链接或所在目录已变，没有还原。`;
+/** 只还原文件成功:n = 清单文件数减 skippedLinks;skipped > 0 时句末接上跳过的说明。 */
+export const fileRewindRestoredText = (n, skipped = 0) => `已把 ${n} 个文件还原到这条消息发送前的状态。${skipped > 0 ? fileRewindSkippedText(skipped) : ''}`;
+export const fileRewindPreviewFailedText = (error) => `没有还原：${error}`;
+export const fileRewindFailedText = (error) => `文件没有还原：${error}`;
+/** 对话回退类文件这一步失败时的确认(按钮「只回退对话」「取消」);error 末尾的句号去掉,免得接成两个句号。 */
+export const fileRewindFailedAskText = (error) => `文件没有还原：${String(error ?? '').replace(/[。.]+$/, '')}。仍要只回退对话吗？`;
+export const fileRestoredConversationFailedText = (error) => `文件已还原，但对话没有回退：${error}`;
+/** 对话回退类在对话提交成功后接在结束提示里的文件结果句:'restored' → 已还原(带跳过句);其余 → 未改动。 */
+export function fileRewindNote(outcome, skippedLinks = 0) {
+  if (outcome !== 'restored') return FILE_NOTE_UNTOUCHED;
+  return FILE_NOTE_RESTORED + (skippedLinks > 0 ? fileRewindSkippedText(skippedLinks) : '');
+}
+
+const toSlash = (s) => s.replace(/\\/g, '/');
+const isWinPath = (s) => /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\');
+/**
+ * file 在工作目录 cwd 之内时返回相对路径(保留 file 原来的分隔符),否则返回 null。/ 与 \ 都认作分隔符;
+ * Windows 形态的路径(盘符或 \\ 开头)比较时不分大小写,其余区分。cwd 为空返回 null。
+ */
+export function relativeInCwd(file, cwd) {
+  const f = typeof file === 'string' ? file : '';
+  let c = typeof cwd === 'string' ? cwd : '';
+  if (!f || !c) return null;
+  const trimmed = c.replace(/[\\/]+$/, '');
+  if (!trimmed) { const rest = f.replace(/^[\\/]+/, ''); return /^[\\/]/.test(f) && rest ? rest : null; } // cwd 是根目录
+  c = trimmed;
+  const win = isWinPath(c) || isWinPath(f);
+  const norm = (s) => (win ? toSlash(s).toLowerCase() : toSlash(s));
+  if (f.length <= c.length + 1 || norm(f.slice(0, c.length)) !== norm(c)) return null;
+  const sepCh = f.charAt(c.length);
+  if (sepCh !== '/' && sepCh !== '\\') return null;
+  return f.slice(c.length + 1) || null;
+}
+
+const listSection = (items) => {
+  const shown = items.slice(0, FILE_REWIND_LIST_MAX).map((p) => `· ${p}`);
+  if (items.length > FILE_REWIND_LIST_MAX) shown.push(`· 另有 ${items.length - FILE_REWIND_LIST_MAX} 个`);
+  return shown;
+};
+
+/**
+ * 文件还原确认框的文字与按钮(接口 3.1.2;3.1.3 的没有备份;3.1.4 的 409 FILE_REWIND_CHANGED 再确认)。
+ *   kind:'both' | 'edit' | 'files' | 'checkpoint';files:预演给的绝对路径清单;cwd:会话工作目录(工作区内写相对路径,
+ *   工作区外的单列一段写绝对路径;cwd 为空时一律写绝对路径、不单列);running:本窗格这个会话有回合在跑;
+ *   label:回到检查点时这条提问的文字(压掉连续空白后取前 60 字,放在标题下一行);
+ *   missing:预演 canRewind:false,或预演回 404 MESSAGE_NOT_FOUND;code:missing 时的原因 —— 'MESSAGE_NOT_FOUND' 用「这条消息没有
+ *   单独的文件备份…」那一句(3.1.3 测试锁定后补定的一条),其余用「这一轮没有文件备份…」;changed:409 FILE_REWIND_CHANGED 之后按新清单
+ *   再确认(只用清单与恒有的提示行)。
+ * 返回 { message(按行用 \n 连接), confirmText, cancelText, alert }。alert 为 true 时只是提示(只还原文件没有备份),不需要确认。
+ */
+export function fileRewindConfirmText({ kind = 'both', files = [], cwd = '', running = false, label = '', missing = false, code = null, changed = false } = {}) {
+  const k = Object.prototype.hasOwnProperty.call(FILE_REWIND_TITLES, kind) ? kind : 'both';
+  if (missing && !changed) {
+    const reason = code === 'MESSAGE_NOT_FOUND' ? FILE_MESSAGE_NOT_FOUND_REASON : FILE_CHECKPOINT_MISSING_REASON;
+    if (k === 'files') return { message: `${reason}，无法还原文件。`, confirmText: '确定', cancelText: FILE_REWIND_CANCEL_TEXT, alert: true };
+    const lines = [`${reason}，只能回退对话，工作区文件不会改动。`];
+    if (running) lines.push(FILE_REWIND_RUNNING_LINE);
+    return { message: lines.join('\n'), confirmText: FILE_REWIND_CONVERSATION_ONLY_TEXT, cancelText: FILE_REWIND_CANCEL_TEXT, alert: false };
+  }
+  const list = Array.isArray(files) ? files.filter((f) => typeof f === 'string' && f) : [];
+  const lines = [];
+  if (changed) lines.push(FILE_REWIND_CHANGED_ASK);
+  else {
+    lines.push(FILE_REWIND_TITLES[k]);
+    if (k === 'checkpoint') {
+      const head = String(label ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+      if (head) lines.push(head);
+    }
+  }
+  if (list.length) {
+    const inside = [];
+    const outside = [];
+    for (const f of list) {
+      if (!cwd) { inside.push(f); continue; }
+      const rel = relativeInCwd(f, cwd);
+      if (rel !== null) inside.push(rel); else outside.push(f);
+    }
+    lines.push(`会被还原的文件（${list.length} 个）：`, ...listSection(inside));
+    if (outside.length) lines.push(FILE_REWIND_OUTSIDE_HEAD, ...listSection(outside));
+  } else {
+    lines.push(FILE_REWIND_NO_FILES);
+  }
+  if (k === 'checkpoint' && !changed) lines.push(FILE_REWIND_CHECKPOINT_LINE);
+  lines.push(FILE_REWIND_NOTE_BASH);
+  if (running && !changed) lines.push(FILE_REWIND_RUNNING_LINE);
+  return {
+    message: lines.join('\n'),
+    confirmText: changed ? FILE_REWIND_CHANGED_CONFIRM_TEXT : FILE_REWIND_CONFIRM_TEXTS[k],
+    cancelText: changed ? FILE_REWIND_CHANGED_CANCEL_TEXT : FILE_REWIND_CANCEL_TEXT,
+    alert: false,
+  };
+}
+
+// ── r228:文件改动面板每条改动的「恢复」(接口 3.1.6)───────────────────────────────────────────────────
+// Bash 改的文件不发请求,直接提示;其余先确认,确认后先走 git(POST /api/file/revert)。git 不成时:主对话的改动按这一轮的
+// 原生备份单独恢复(POST /api/sessions/:sessionId/restore-file,接口 3.2.3);子代理改的文件命令行没有为它保存备份,只提示、
+// 不调单文件恢复(测试锁定后补定:子代理改的文件保留 git 这条路)。文字照接口文件原文(全角标点)。
+export const FILE_RESTORE_BLOCKED = '无法单独恢复：这个文件是命令行（Bash）或子代理改的，命令行没有为它保存备份。';
+export const FILE_RESTORE_NO_BACKUP = '恢复失败：这一轮没有这个文件的备份（开启原生快照之前的回合，或备份已被清理），无法单独恢复';
+export const FILE_RESTORE_GIT_HEAD = '已恢复到 git HEAD';
+export const FILE_RESTORE_ACTION_TEXTS = Object.freeze({
+  restored: '已恢复到这一轮之前',
+  deleted: '已删除（这一轮新建的文件）',
+  'already-absent': '已恢复到这一轮之前（文件本来就不存在）',
+  unchanged: '已是这一轮之前的内容，没有改动',
+});
+export const fileRestoreFailedText = (error) => `恢复失败：${error}`;
+/** 这条改动能否点恢复:Bash 条目(含子代理的 Bash)→ 返回提示句(不确认、不发请求);其余(含子代理改的文件)返回 null。 */
+export function fileRestoreBlockedText(change) {
+  return change && change.type === 'bash' ? FILE_RESTORE_BLOCKED : null;
+}
+/**
+ * 恢复前的确认框文字(按行用 \n 连接;危险样式,按钮用 confirmDialog 默认的「确定」「取消」)。change 是这条改动:带 subagent
+ * (子代理改的)时第四行写它没有备份、无法单独恢复;其余(不传也一样)写恢复到这一轮之前。
+ */
+export function fileRestoreConfirmText(file, change = null) {
+  const notInGit = change && change.subagent
+    ? '· 不归 git 管：这个文件是子代理改的，命令行没有为它保存备份，无法单独恢复'
+    : '· 不归 git 管：恢复到这一轮之前，这一轮新建的文件会被删除';
+  return ['恢复这个文件？', String(file ?? ''), '· 归 git 管：恢复到最近一次提交，丢失全部未提交修改', notInGit].join('\n');
+}
+/**
+ * git 那一步(POST /api/file/revert)之后怎么走。gitOk:git 应答成功。返回
+ *   { flash: '已恢复到 git HEAD' } —— git 已恢复;
+ *   { alert: FILE_RESTORE_BLOCKED } —— 子代理改的文件 git 没有恢复(其余结果,含请求没发出去):命令行没有为它保存备份,不调单文件恢复;
+ *   { native: true } —— 主对话的改动接着按这一轮的原生备份单独恢复(3.2.3;条目没有 messageUuid 时由调用处直接提示)。
+ */
+export function fileRestoreAfterGit(change, gitOk) {
+  if (gitOk) return { flash: FILE_RESTORE_GIT_HEAD };
+  if (change && change.subagent) return { alert: FILE_RESTORE_BLOCKED };
+  return { native: true };
+}
+/**
+ * 单文件恢复(3.2.3)的应答 → 显示哪一句。res = { status, body };请求没发出去时传 { status: 0, body: {} }。
+ * 200 且 ok:true、action 是约定的四种之一 → { flash: 闪字 };其余 → { alert: 「恢复失败：<error>」 }(error 用应答原文,
+ * 没有时写 HTTP 状态,状态也没有时写「请求没有发出去」)。
+ */
+export function fileRestoreResult(res) {
+  const status = Number(res?.status) || 0;
+  const body = res?.body && typeof res.body === 'object' ? res.body : {};
+  if (status === 200 && body.ok === true && Object.prototype.hasOwnProperty.call(FILE_RESTORE_ACTION_TEXTS, body.action)) {
+    return { flash: FILE_RESTORE_ACTION_TEXTS[body.action] };
+  }
+  const e = typeof body.error === 'string' ? body.error.trim() : '';
+  return { alert: fileRestoreFailedText(e || (status ? `请求失败（HTTP ${status}）` : '请求没有发出去')) };
 }
 
 /**

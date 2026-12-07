@@ -149,23 +149,6 @@ export function withdrawUuidsFrom(targetMsg, localMessages, liveSteers) {
   return ids.length ? ids : null;
 }
 
-/**
- * 挑文件快照(GET /api/checkpoints/:sid/resolve)的查询参数:uuid = recordUuidOf(msg)、text、before=true;只有 uuid 不以
- * chat- 开头时才带 timestamp(此时它是会话记录里的时间;在途气泡的时间是发送设备的时钟,不带)。
- * 记录编号不符合 1–128 位字母、数字、_、- 时不带 uuid(服务端对这种值回 400,带上只会挑不到快照)。
- */
-export function checkpointResolveParams(msg) {
-  const params = new URLSearchParams();
-  const uuid = recordUuidOf(msg);
-  if (isRefId(uuid)) params.set('uuid', uuid);
-  const persisted = typeof msg?.uuid === 'string' && msg.uuid && !isLocalUuid(msg.uuid);
-  if (persisted && msg.timestamp) params.set('timestamp', msg.timestamp);
-  if (msg?.text) params.set('text', msg.text);
-  // before=true:回滚语义是「回到这条消息之前」,不能选到它之后的快照。
-  params.set('before', 'true');
-  return params;
-}
-
 // ── 交付登记 ──────────────────────────────────────────────────────────────────────
 // 每次带气泡的发送登记一条;回退在途气泡时先撤回(withdrawDelivery),还停在 POST /api/chat 之前的那次发送在交付门
 // (waitDeliveryGate)前等裁剪结果:裁剪成功 → 不发;裁剪失败 → 照常发出。已经发出 POST 的由服务端撤回登记兜住。

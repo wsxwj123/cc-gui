@@ -4,6 +4,9 @@ import { useStore } from '../stores/sessionStore.js';
 import { DiffViewer } from './DiffViewer.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { createLatestGate } from '../utils/latestRequest.js';
+import {
+  FILE_RESTORE_NO_BACKUP, fileRestoreBlockedText, fileRestoreConfirmText, fileRestoreAfterGit, fileRestoreResult, fileRestoreFailedText,
+} from '../utils/historyOps.js';
 
 function formatTime(ts) {
   if (!ts) return '';
@@ -33,68 +36,59 @@ function groupByTurn(changes) {
   return [...byIndex.values()].sort((a, b) => b.turnIndex - a.turnIndex);
 }
 
-function ChangeItem({ change, sessionId, cwd, reviewed, onToggleReviewed }) {
+function ChangeItem({ change, sessionId, projectHash, reviewed, onToggleReviewed }) {
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState(null);
   const [reverted, setReverted] = useState(false);
   // AZ13:回滚成功原本只把 hover-only 图标变勾,鼠标移开就看不见 → 用户感知不到成功。
   // 加一条短暂常显的成功文案。
-  const [flash, setFlash] = useState(false); // false | 'head' | 'checkpoint'
+  const [flash, setFlash] = useState(''); // '' | 闪字文字(恢复成功后显示 2.6s)
   const flashTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(flashTimerRef.current), []);
-  // 两条链路语义不同:HEAD=丢弃全部未提交修改;checkpoint=回到该轮对话前的快照
-  // (可能仍含更早回合的未提交改动)。文案如实区分,别都说"已恢复"。
-  const markReverted = (via = 'head') => {
+  // 两条链路语义不同:git = 恢复到最近一次提交(丢弃全部未提交修改);原生备份 = 恢复到这一轮之前。
+  // 闪字按实际走的链路与结果如实写(接口 3.1.6),别都说"已恢复"。
+  const markReverted = (text) => {
     setReverted(true);
-    setFlash(via);
+    setFlash(text);
     clearTimeout(flashTimerRef.current); // 连续恢复:清旧 timer,新提示拿满 2.6s
-    flashTimerRef.current = setTimeout(() => setFlash(false), 2600);
+    flashTimerRef.current = setTimeout(() => setFlash(''), 2600);
   };
 
+  // r228(接口 3.1.6、3.2.3):会话编号、工作区标识、这一轮的编号(messageUuid)都来自本条目与面板参数,点下时记下,
+  // 之后的请求不读当前选中的会话。
   const revert = async (e) => {
     e.stopPropagation();
+    // Bash 改的文件命令行没有为它保存备份:不发请求,直接提示。子代理改的文件照样确认、走 git(测试锁定后补定)。
+    const blocked = fileRestoreBlockedText(change);
+    if (blocked) { confirmDialog(blocked); return; }
     if (!change.file) return;
-    const msg = change.type === 'write'
-      ? `恢复到 HEAD：\n${change.file}\n\n仅当确认为本轮真实新建的文件时才会删除；若是覆写已存在文件则恢复其快照内容或丢失未提交修改。确定？`
-      : `恢复到 HEAD：\n${change.file}\n\n会丢失所有未提交修改，确定？`;
-    if (!(await confirmDialog(msg, { danger: true }))) return;
+    const file = change.file;
+    const messageUuid = typeof change.messageUuid === 'string' && change.messageUuid ? change.messageUuid : null;
+    if (!(await confirmDialog(fileRestoreConfirmText(file, change), { danger: true }))) return;
     setBusy('revert');
     try {
-      // 链路1:git checkout HEAD。不再传 allowDeleteUntracked——untracked 文件直接
-      // unlink 会绕过 checkpoint 里保存的"覆写前内容"(用户手工文件被 Write 覆盖的
-      // 场景),一律 409 落到链路2,由快照决定"恢复原内容"还是"确属本轮新建才删"。
+      // 链路1:git checkout HEAD。不传 allowDeleteUntracked:不归 git 管的文件(不在仓库里回 400、未跟踪回 409)
+      // 与其余非 200 结果:主对话的改动落到链路2,由这一轮的备份决定「恢复原内容」还是「这一轮新建才删」;
+      // 子代理改的文件命令行没有为它保存备份,只提示、不走链路2(fileRestoreAfterGit)。
       const res = await fetch('/api/file/revert', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ file: change.file }),
+        body: JSON.stringify({ file }),
       });
-      // 非 JSON 响应(网关 5xx HTML)不能让 .json() 抛进外层 catch → 会跳过链路2 的
-      // checkpoint 回退。容错为 {} 后按 !res.ok 正常落到 fallback。
-      const d = await res.json().catch(() => ({}));
-      if (res.ok) markReverted();
-      else if (sessionId && cwd) {
-        const params = new URLSearchParams();
-        if (change.timestamp) params.set('timestamp', change.timestamp);
-        params.set('before', 'true');
-        const rr = await fetch(`/api/checkpoints/${sessionId}/resolve?${params.toString()}`);
-        const rd = await rr.json().catch(() => ({}));
-        if (!rr.ok || !rd.sha) {
-          confirmDialog('恢复失败：' + (d.error || res.status));
-          return;
-        }
-        // allowDelete 只对【确认真新建】的文件授权(isNewFile===true,来自 jsonl 的
-        // toolUseResult.type==='create')。Write 覆写已存在文件(update)或结果缺失
-        // (null)一律不授权删除——否则覆写 gitignored 文件后回滚会把用户原文件销毁。
-        const cr = await fetch(`/api/checkpoints/${sessionId}/restore-file`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sha: rd.sha, cwd, file: change.file, allowDelete: change.isNewFile === true }),
-        });
-        const cd = await cr.json().catch(() => ({}));
-        if (cr.ok) markReverted('checkpoint');
-        else confirmDialog('恢复失败：' + (cd.error || cr.status));
-      } else {
-        confirmDialog('恢复失败：' + (d.error || res.status));
-      }
-    } catch (err) { confirmDialog('恢复失败：' + err.message); }
+      const afterGit = fileRestoreAfterGit(change, res.ok);
+      if (afterGit.flash) { markReverted(afterGit.flash); return; }
+      if (afterGit.alert) { confirmDialog(afterGit.alert); return; }
+      // 链路2:这一轮的原生备份(3.2.3)。条目没有 messageUuid(开启原生快照之前的回合等)不发请求。
+      if (!messageUuid) { confirmDialog(FILE_RESTORE_NO_BACKUP); return; }
+      const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/restore-file`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectHash, messageUuid, file }),
+      });
+      // 非 JSON 应答(网关 5xx HTML)容错为 {},按状态码给失败句。
+      const out = fileRestoreResult({ status: r.status, body: await r.json().catch(() => ({})) });
+      if (out.flash) markReverted(out.flash);
+      else confirmDialog(out.alert);
+      // 请求抛错:子代理改的文件按 git 没恢复处理(只发了 git 这一个请求),其余写「恢复失败：<原因>」。
+    } catch (err) { confirmDialog(fileRestoreAfterGit(change, false).alert || fileRestoreFailedText(err.message)); }
     finally { setBusy(null); }
   };
 
@@ -146,7 +140,7 @@ function ChangeItem({ change, sessionId, cwd, reviewed, onToggleReviewed }) {
         )}
         {flash && (
           <span className="flex items-center gap-0.5 text-[10px] text-success shrink-0 animate-fade-up">
-            <Check size={10} /> {flash === 'checkpoint' ? '已恢复到该轮对话前的快照' : '已恢复到 git HEAD'}
+            <Check size={10} /> {flash}
           </span>
         )}
         <span className="flex items-center gap-1 shrink-0">
@@ -218,7 +212,7 @@ function ChangeItem({ change, sessionId, cwd, reviewed, onToggleReviewed }) {
   );
 }
 
-export function FileChangesPanel({ sessionId, projectHash, cwd }) {
+export function FileChangesPanel({ sessionId, projectHash }) {
   const [changes, setChanges] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
@@ -351,7 +345,7 @@ export function FileChangesPanel({ sessionId, projectHash, cwd }) {
               key={reviewKey(change) || i}
               change={change}
               sessionId={sessionId}
-              cwd={cwd}
+              projectHash={projectHash}
               reviewed={!!reviewedMap[reviewKey(change)]}
               onToggleReviewed={toggleReviewed}
             />
@@ -366,7 +360,6 @@ export function FileReviewPanel() {
   const selectedSession = useStore((s) => s.selectedSession);
   const paneSessions = useStore((s) => s.paneSessions);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
-  const selectedProject = useStore((s) => s.selectedProject);
   const activeSession = paneSessions?.[activeTabIndex] || selectedSession;
 
   if (!activeSession?.sessionId || !activeSession?.projectHash) {
@@ -381,12 +374,10 @@ export function FileReviewPanel() {
 
   return (
     <div className="h-full overflow-y-auto px-3 py-3">
+      {/* r228:单文件恢复按会话编号 + 工作区标识 + 这一轮的编号找备份(接口 3.2.3),不再需要工作目录 */}
       <FileChangesPanel
         sessionId={activeSession.sessionId}
         projectHash={activeSession.projectHash}
-        // 活跃 pane 的项目路径优先:分屏打开另一项目的会话时,selectedProject 还停
-        // 在全局选中项目,优先它会把错误的 workTree 传给 checkpoint 恢复链路。
-        cwd={activeSession.projectPath || selectedProject?.path}
       />
     </div>
   );

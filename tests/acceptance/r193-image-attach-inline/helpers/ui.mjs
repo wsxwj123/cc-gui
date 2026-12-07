@@ -125,13 +125,14 @@ export async function addFile(page, file, expectCards, { expectKB = true } = {})
  * 在输入框填 text 按回车,等 POST /api/chat(或 /api/chat/steer)的应答。
  * 返回 { status, raw(应答原文), json, reqBody(页面发出的请求体) }。
  */
-export async function sendAndGetResponse(page, text, endpoint = '/api/chat') {
+export async function sendAndGetResponse(page, text, endpoint = '/api/chat', afterEnter = null) {
   const box = composerBox(page);
   await expect(box).toBeVisible({ timeout: 15_000 });
   await box.fill(text);
   await box.focus();
   const respP = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === endpoint, { timeout: 60_000 });
   await box.press('Enter');
+  if (afterEnter) await afterEnter(); // r228:可选回调,只有 G8 传入(回车后先处理「没有文件备份」确认框);不传则与原来逐字相同
   const resp = await respP;
   const raw = await resp.text();
   let json = null; try { json = JSON.parse(raw); } catch { /* 留 null */ }

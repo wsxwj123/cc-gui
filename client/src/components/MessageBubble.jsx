@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { User, Brain, Copy, Check, RotateCcw, Pencil, GitBranch, Archive, Scissors, AlertTriangle } from './Icon.jsx';
+import { User, Brain, Copy, Check, RotateCcw, Pencil, GitBranch, Archive, Scissors, AlertTriangle, FileDiff } from './Icon.jsx';
 import {
   computeCostForMessage, costUnavailableReason, costSourceLabel, costUnknownNote, COST_REASON_TEXT,
   formatCost, displayUsd, costTitle,
@@ -147,17 +147,18 @@ import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { thinkingLabel } from '../utils/streamStatus.js';
 import { ImageLightbox } from './ImageLightbox.jsx';
 
-// Per-message rollback menu. Shows three choices on click:
+// Per-message rollback menu. Choices on click:
 //   - rollback message + later replies only (chat trim)
 //   - rollback message + files, then resend
 //   - rollback message + files, then put text back in composer
-// onAction is invoked with { mode: 'message'|'both'|'edit' }.
+//   - r228:restore files only (conversation untouched)
+//   - summarize before / summarize after
+// onAction is invoked with { mode: 'message'|'both'|'edit'|'files'|'summarize-before'|'summarize-after' }.
 function RollbackMenu({ message, onAction }) {
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState(null); // {top,right} viewport coords
   const wrapRef = useRef(null);
   const menuRef = useRef(null);
-  const hasSha = !!message.checkpointSha;
 
   // Outside-click closes — but only if click hits OUTSIDE both the trigger
   // and the portal'd menu (menu is no longer a descendant of wrapRef).
@@ -247,7 +248,7 @@ function RollbackMenu({ message, onAction }) {
       className="max-w-[calc(var(--app-w,100vw)-16px)] max-h-[min(80vh,calc(var(--app-h,100dvh)-2rem))] overflow-y-auto py-1 rounded-lg shadow-popover bg-canvas border border-canvas-deep animate-glass-rise"
     >
       <div className="px-3 py-2 text-[10px] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep">
-        回滚此消息{hasSha ? '' : ' · 自动查找快照'}
+        回滚此消息
       </div>
       <button
         onClick={() => { onAction({ mode: 'message' }); setOpen(false); }}
@@ -262,23 +263,32 @@ function RollbackMenu({ message, onAction }) {
       <button
         onClick={() => { onAction({ mode: 'both' }); setOpen(false); }}
         className="w-full text-left px-3 py-2.5 hover:bg-canvas-warm flex items-start gap-2"
-        title={hasSha ? '' : '点击后会按消息时间和文本查找对应快照'}
       >
         <RotateCcw size={13} className="text-amber-600 mt-0.5 shrink-0" />
         <div>
           <div className="text-[13px] font-medium text-ink font-body">回退消息和文件</div>
-          <div className="text-[11px] text-ink-faint font-body">还原文件快照，裁剪会话，再次发送本条</div>
+          <div className="text-[11px] text-ink-faint font-body">还原写文件、改文件工具改过的文件，裁剪会话，再次发送本条</div>
         </div>
       </button>
       <button
         onClick={() => { onAction({ mode: 'edit' }); setOpen(false); }}
         className="w-full text-left px-3 py-2.5 hover:bg-canvas-warm flex items-start gap-2"
-        title={hasSha ? '' : '点击后会按消息时间和文本查找对应快照'}
       >
         <Pencil size={13} className="text-accent mt-0.5 shrink-0" />
         <div>
           <div className="text-[13px] font-medium text-ink font-body">编辑后重发</div>
           <div className="text-[11px] text-ink-faint font-body">自动回退文件，文本回到输入框</div>
+        </div>
+      </button>
+      {/* r228(接口 3.1.1):只还原文件,对话不动(走命令行自己的文件备份) */}
+      <button
+        onClick={() => { onAction({ mode: 'files' }); setOpen(false); }}
+        className="w-full text-left px-3 py-2.5 hover:bg-canvas-warm flex items-start gap-2"
+      >
+        <FileDiff size={13} className="text-amber-600 mt-0.5 shrink-0" />
+        <div>
+          <div className="text-[13px] font-medium text-ink font-body">只还原文件</div>
+          <div className="text-[11px] text-ink-faint font-body">把写文件、改文件工具改过的文件还原到这条消息发送前，对话保持原样</div>
         </div>
       </button>
       <div className="border-t border-canvas-deep" />

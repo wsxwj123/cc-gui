@@ -378,6 +378,24 @@ function lastUserContentWith(ctx, T2) {
   return found;
 }
 
+// r228(锁定后修用例):接口 3.1.3 规定,「编辑后重发」改完再发送时,若这一轮没有命令行原生的文件备份(本套件的假命令行不写备份),
+// 页面先弹确认框「<原因句>，只能回退对话，工作区文件不会改动。」,按钮「只回退对话」「取消」;点「只回退对话」后才回退对话并发出新消息。
+// 本函数:在已按下回车之后,等这个框、核对原因句与两个按钮(回合已结束,不应有「当前回合还在进行，确认后会先停止它。」一行)、点「只回退对话」。
+// 只有 Q12 用它。
+async function confirmNoBackupChatOnly(page, what) {
+  const reason = '这一轮没有文件备份（开启原生快照之前的回合、超出命令行保留的最近 100 轮、备份已被清理，或设置里关闭了文件备份）';
+  const tail = '只能回退对话，工作区文件不会改动。';
+  const runningLine = '当前回合还在进行，确认后会先停止它。';
+  const dlg = page.locator('[role="dialog"], [role="alertdialog"], dialog[open]').filter({ hasText: tail }).last();
+  await expect(dlg, `${what}:发送改后的内容时应弹出「没有文件备份、只能回退对话」确认框`).toBeVisible({ timeout: 15_000 });
+  const body = await dlg.innerText();
+  expect(body, `${what}:确认框应含原因句 + 「${tail}」`).toContain(`${reason}，${tail}`);
+  expect(body, `${what}:回合没在跑时确认框不应有「${runningLine}」`).not.toContain(runningLine);
+  await expect(dlg.getByRole('button', { name: '只回退对话', exact: true }), `${what}:确认框应有按钮「只回退对话」`).toBeVisible();
+  await expect(dlg.getByRole('button', { name: '取消', exact: true }), `${what}:确认框应有按钮「取消」`).toBeVisible();
+  await dlg.getByRole('button', { name: '只回退对话', exact: true }).click({ timeout: 8_000 });
+}
+
 test('Q12 【相邻回归】编辑后重发时再加一张小图并改文字发出:新消息里 2 张图都显示、原消息被裁掉、命令行收到的消息里两个图片路径各出现 1 次', async ({ page }) => {
   const ctx = prepare();
   const u = uniqueTag();
@@ -395,6 +413,7 @@ test('Q12 【相邻回归】编辑后重发时再加一张小图并改文字发�
   await box.fill(T2);
   await box.focus();
   await box.press('Enter');
+  await confirmNoBackupChatOnly(page, 'Q12'); // r228:先弹「没有文件备份」确认框,点「只回退对话」后才发出;其后各条等待(30 秒 / 30 秒 / 40 秒)原样不变,只是起点晚于确认
   await expect(page.locator('[data-cgui="message-list"] [data-cgui="message-user"]').filter({ hasText: T2 }).first(), 'Q12:发出后对话里应出现文字为 T2 的新消息卡').toBeVisible({ timeout: 30_000 });
   await expect(stopBtn(page), 'Q12:新一轮开始后停止键应出现').toBeVisible({ timeout: 30_000 });
   await expect(stopBtn(page), 'Q12:新一轮应在 40 秒内结束').toBeHidden({ timeout: 40_000 });

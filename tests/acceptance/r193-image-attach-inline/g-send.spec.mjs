@@ -185,6 +185,24 @@ async function editAndResend(page, T, what) {
   await expect(composerBox(page), `${what}:点「编辑后重发」后输入框应变成原来的文字`).toHaveValue(T, { timeout: 20_000 });
 }
 
+// r228(锁定后修用例):接口 3.1.3 规定,「编辑后重发」改完再发送时,若这一轮没有命令行原生的文件备份(本套件的假命令行不写备份),
+// 页面先弹确认框「<原因句>，只能回退对话，工作区文件不会改动。」,按钮「只回退对话」「取消」;点「只回退对话」后才回退对话并发出新消息。
+// 本函数:在已按下回车之后,等这个框、核对原因句与两个按钮(回合已结束,不应有「当前回合还在进行，确认后会先停止它。」一行)、点「只回退对话」。
+// 只有 G8 用它。
+async function confirmNoBackupChatOnly(page, what) {
+  const reason = '这一轮没有文件备份（开启原生快照之前的回合、超出命令行保留的最近 100 轮、备份已被清理，或设置里关闭了文件备份）';
+  const tail = '只能回退对话，工作区文件不会改动。';
+  const runningLine = '当前回合还在进行，确认后会先停止它。';
+  const dlg = page.locator('[role="dialog"], [role="alertdialog"], dialog[open]').filter({ hasText: tail }).last();
+  await expect(dlg, `${what}:发送改后的内容时应弹出「没有文件备份、只能回退对话」确认框`).toBeVisible({ timeout: 15_000 });
+  const body = await dlg.innerText();
+  expect(body, `${what}:确认框应含原因句 + 「${tail}」`).toContain(`${reason}，${tail}`);
+  expect(body, `${what}:回合没在跑时确认框不应有「${runningLine}」`).not.toContain(runningLine);
+  await expect(dlg.getByRole('button', { name: '只回退对话', exact: true }), `${what}:确认框应有按钮「只回退对话」`).toBeVisible();
+  await expect(dlg.getByRole('button', { name: '取消', exact: true }), `${what}:确认框应有按钮「取消」`).toBeVisible();
+  await dlg.getByRole('button', { name: '只回退对话', exact: true }).click({ timeout: 8_000 });
+}
+
 test('G8 【复现】对「T + 大图」点「编辑后重发」,再加一张小图、文字改成 T2 发出:命令行收到的这条消息有 2 个图片块', async ({ page }) => {
   const ctx = prepare();
   const T = `G8orig-${uniqueTag()}`;
@@ -195,7 +213,8 @@ test('G8 【复现】对「T + 大图」点「编辑后重发」,再加一张小
   await editAndResend(page, T, 'G8');
   await expect(cardsLoc(page), 'G8:取回后输入框上方应有 1 张卡片').toHaveCount(1, { timeout: 20_000 });
   await addImage(page, small, 2);
-  const r = await sendAndGetResponse(page, T2);
+  // r228:回车后先弹「没有文件备份」确认框,点「只回退对话」后 POST /api/chat 才发出;60 秒等应答的 waitForResponse 在回车前已登记,确认后才收到应答。
+  const r = await sendAndGetResponse(page, T2, '/api/chat', () => confirmNoBackupChatOnly(page, 'G8'));
   const [e] = await waitReceived(page, ctx, T2);
   expectArrayShape(e, 2, 'G8');
   expect(imageBlocks(e).map((b) => b.sha256).sort(), 'G8:两个图片块应分别是原来的大图与新加的小图').toEqual([big.sha, small.sha].sort());
