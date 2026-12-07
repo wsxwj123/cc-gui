@@ -39,6 +39,7 @@ test('B32 【反向】输入框失焦但值没变：不发消息', async ({ page
   const { block } = await openFence(page, app, {
     items: [{ type: 'input', label: '名字', value: '原值', action: 'save.name' }, { type: 'text', content: '别处' }],
   });
+  await waitTurnEnd(page);                         // 基准要在回合收尾之后取,收尾会多出一行
   const before = await messageCount(page);
   await block.getByRole('textbox').first().click();
   await block.getByText('别处').click();          // 失焦，但一个字都没改

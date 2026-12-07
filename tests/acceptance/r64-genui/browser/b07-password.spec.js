@@ -36,6 +36,7 @@ test('B80 输入后失焦：不发送任何消息（即使带 action）', async 
   await modelSays(page, app, fence(FORM), { box });
   const block = page.getByTestId(TID.block).first();
   await block.waitFor({ timeout: 20_000 });
+  await waitTurnEnd(page);                         // 基准要在回合收尾之后取,收尾会多出一行
   const before = await messageCount(page);
   await pwBox(block).fill(SECRET);
   await block.getByText('别处').click();                 // 失焦
@@ -50,6 +51,7 @@ test('B81 输入后按回车：不发送任何消息', async ({ page, app }) => 
   await modelSays(page, app, fence(FORM), { box });
   const block = page.getByTestId(TID.block).first();
   await block.waitFor({ timeout: 20_000 });
+  await waitTurnEnd(page);                         // 基准要在回合收尾之后取,收尾会多出一行
   const before = await messageCount(page);
   await pwBox(block).fill(SECRET);
   await pwBox(block).press('Enter');

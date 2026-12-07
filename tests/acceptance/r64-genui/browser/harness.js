@@ -364,6 +364,36 @@ export async function waitTurnEnd(page, timeout = 25_000) {
 }
 
 /**
+ * 等后端上没有在跑的回合。后端按进程复用,上一条用例结束时它的回合可能还没收尾;收尾广播若在
+ * 下一条用例打开页面之后才到,页面会弹「<会话名> · 回复完成」提示卡(停留 10 秒),挡住顶部的控件,
+ * 按名字找按钮时也会把它一并命中(它的摘要里带着那条回复的正文)。
+ * 先等它们自然收尾;停在权限确认之类、等不来的,按会话删除时的做法停掉。
+ */
+async function waitBackendIdle(app) {
+  const busy = async () => {
+    const r = await fetch(`${app.baseURL}/api/agents/active`);
+    if (!r.ok) throw new Error(`查后端在跑的回合失败(HTTP ${r.status})`);
+    const d = await r.json();
+    return (d.agents || []).filter((a) => a.kind === 'chat-process' && a.stoppable === true && a.status !== 'idle');
+  };
+  const settle = async (ms) => {
+    const t0 = Date.now();
+    let left = await busy();
+    while (left.length && Date.now() - t0 < ms) { await new Promise((r) => setTimeout(r, 200)); left = await busy(); }
+    return left;
+  };
+  let left = await settle(6000);
+  if (!left.length) return;
+  await Promise.all(left.map((a) => fetch(`${app.baseURL}/api/chat/${encodeURIComponent(a.pid)}/stop`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hard: true }),
+  }).catch(() => {})));
+  left = await settle(10_000);
+  if (left.length) {
+    throw new Error(`上一条用例留下的回合停不下来:${left.map((a) => `${a.sessionId || '?'}(${a.status})`).join('、')}`);
+  }
+}
+
+/**
  * 该窗格消息流里的条目数。契约没给"每条消息"的锚(§9.0 只复用既有的 message-list),
  * 所以这里数容器的直接子节点 —— 只用来做"有没有变多"的相对比较,不做绝对断言。
  */
@@ -549,7 +579,8 @@ export const test = base.extend({
     });
     page.__logs = logs;
     page.__requests = requests;
-    ctl.reset(app);
+    ctl.reset(app);                       // 删掉 hold:上一条挂着的回合随之收尾
+    await waitBackendIdle(app);
     await use(page);
   },
 });

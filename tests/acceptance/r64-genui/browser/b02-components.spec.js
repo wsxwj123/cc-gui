@@ -1,5 +1,5 @@
 // B2 组件真的画出来 + 本地交互零往返(INTERFACE §2 / §3.3)。
-import { test, expect, TID, COPY, ctl, openFence, messageCount } from './harness.js';
+import { test, expect, TID, COPY, ctl, openFence, messageCount, waitTurnEnd } from './harness.js';
 import { SAMPLES, ALL_TYPES } from './samples.js';
 
 // B08:44 种各一条独立用例,哪种画不出来一眼就看出来
@@ -19,6 +19,8 @@ for (const type of ALL_TYPES) {
 
 /** 本地交互的统一判据:操作前后消息数不变、队列不变、且没有发往后端的写请求。 */
 async function expectNoRoundTrip(page, action) {
+  // 回合收尾时消息区会多出一行收尾信息;流式途中取的基准会因此差 1。先等回合结束再取。
+  await waitTurnEnd(page);
   const before = await messageCount(page);
   const marks = page.__requests.length;
   await action();
