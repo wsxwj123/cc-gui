@@ -90,7 +90,9 @@ test('B106 mermaid 输出没通过安全校验：绝不渲染那段 SVG', async 
   const block = page.getByTestId(TID.block).first();
   await block.waitFor({ timeout: 20_000 });
   // 引擎加载期间按约定显示 <pre> 源码 + 渲染中…,源码文字里本来就有 onerror= 字样(是文字,不是元素属性);
-  // 所以等渲染有了结果再查,查的是页面上有没有哪个元素真的带着 on* 事件属性。
+  // 所以等渲染有了结果再查。结果按 §5.8 只有两种:没通过校验 → <pre> 源码 + 降级提示(没有 SVG);
+  // mermaid 自己的净化已把事件属性去掉、通过校验 → 渲染净化后的 SVG(现状是这一种,标签里留下一个不带 onerror 的 <img>)。
+  // 两种都要满足:页面上没有哪个元素带着 on* 事件属性;渲染出来的 SVG 里没有 onerror= 字样。
   const node = block.getByTestId(TID.node('mermaid'));
   await node.waitFor({ timeout: 20_000 });
   await expect(node, '引擎加载完、有了渲染结果').not.toContainText(COPY.mermaidLoading, { timeout: 20_000 });
@@ -98,6 +100,8 @@ test('B106 mermaid 输出没通过安全校验：绝不渲染那段 SVG', async 
     .filter((n) => [...n.attributes].some((a) => /^on/i.test(a.name)))
     .map((n) => n.outerHTML.slice(0, 120)));
   expect(withHandlers, '注入的事件属性绝不能落到页面元素上').toEqual([]);
+  const svgHtml = await node.locator('svg').evaluateAll((els) => els.map((e) => e.outerHTML).join(''));
+  expect(svgHtml, '渲染出来的 SVG 里绝不能有注入片段').not.toContain('onerror=');
   expect(consoleText(page)).not.toMatch(/alert/i);
 });
 
