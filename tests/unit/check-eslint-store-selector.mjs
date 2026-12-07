@@ -1,0 +1,144 @@
+#!/usr/bin/env node
+// 看守前端代码检查的两类规则:状态选择器返回新引用(local/stable-store-selector,规则在 client/eslint-rules/),
+// 系统确认框 / 提示框 / 输入框(no-restricted-globals / no-restricted-properties)。
+// 原样加载 client/eslint.config.js,逐条检查「必须报」与「不许报」的写法:规则被改弱(漏报)或改宽(误报)都会失败。
+// 无 client/node_modules(裸检出)时明确跳过并打印,不静默转绿。
+// node tests/unit/check-eslint-store-selector.mjs
+import { existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const CLIENT = join(root, 'client');
+const RULE = 'local/stable-store-selector';
+
+if (!existsSync(join(CLIENT, 'node_modules', 'eslint', 'package.json'))) {
+  console.log('! 跳过 check-eslint-store-selector:未找到 client/node_modules/eslint(裸检出环境)');
+  process.exit(0);
+}
+const { Linter } = createRequire(join(CLIENT, 'package.json'))('eslint');
+const config = (await import(pathToFileURL(join(CLIENT, 'eslint.config.js')).href)).default;
+const { STORE_MSG } = await import(pathToFileURL(join(CLIENT, 'eslint-rules', 'stable-store-selector.js')).href);
+const linter = new Linter({ configType: 'flat', cwd: CLIENT });
+
+const HEADER = [
+  "import { useCallback, useMemo, useState, useSyncExternalStore } from 'react';",
+  "import { useShallow } from 'zustand/react/shallow';",
+  'const EMPTY = [];',
+];
+const lint = ({ top = '', body, file = 'src/__lint_probe__.jsx' }) => linter.verify(
+  [...HEADER, top, 'export function Probe({ useStore, useXsStore, subscribe, myObj, k }) {', `  ${body}`, '  return null;', '}', ''].join('\n'),
+  config,
+  { filename: join(CLIENT, file) },
+);
+
+// 每条恰好报 expect 处(默认 1)
+const MUST = [
+  // 兜底写在选择器里面
+  { name: '|| []', body: 'useStore((s) => s.list || []);' },
+  { name: '?? {}', body: 'useStore((s) => s.x ?? {});' },
+  { name: '&& 后接 map', body: 'useStore((s) => s.x && s.x.map((y) => y));' },
+  { name: '&& 后接可选链 map', body: 'useStore((s) => s.x && s.x?.map((y) => y));' },
+  { name: '.js 文件里同样查', body: 'useStore((s) => s.list || []);', file: 'src/store/__lint_probe__.js' },
+  // 直接返回字面量、new、JSX、函数
+  { name: '对象字面量', body: 'useStore((s) => ({ x: s.x }));' },
+  { name: 'new Map', body: 'useStore((s) => new Map(s.entries));' },
+  { name: 'JSX', body: 'useStore((s) => <span>{s.x}</span>);' },
+  { name: '返回箭头函数', body: 'useStore((s) => () => s.x);' },
+  // 返回新数组 / 新对象的调用
+  { name: 'useXsStore 里 map', body: 'useXsStore((s) => s.items.map((x) => x));' },
+  { name: '可选链 filter', body: 'useStore((s) => s.list?.filter((x) => x));' },
+  { name: 'slice().sort()', body: 'useStore((s) => s.list.slice().sort());' },
+  { name: 'Object.keys().sort()', body: 'useStore((s) => Object.keys(s.m).sort());' },
+  { name: 'Object.keys', body: 'useStore((s) => Object.keys(s.m));' },
+  { name: 'Object.fromEntries', body: 'useStore((s) => Object.fromEntries(s.pairs));' },
+  { name: 'Array.from', body: 'useStore((s) => Array.from(s.set));' },
+  { name: 'Uint8Array.of', body: 'useStore((s) => Uint8Array.of(s.a, s.b));' },
+  { name: 'split', body: "useStore((s) => s.title.split('/'));" },
+  { name: 'toSorted', body: 'useStore((s) => s.ids.toSorted());' },
+  { name: 'structuredClone', body: 'useStore((s) => structuredClone(s.x));' },
+  { name: 'reduce 初值是对象', body: 'useStore((s) => s.items.reduce((acc, x) => acc, {}));' },
+  { name: '已知误报:字符串 slice(注明后可豁免,见下一组)', body: 'useStore((s) => s.title.slice(0, 20));' },
+  // 三元、逗号表达式、赋值
+  { name: '三元 else 分支字面量', body: 'useStore((s) => (s.ok ? s.v : {}));' },
+  { name: '三元 then 分支字面量', body: 'useStore((s) => (s.ok ? [] : s.v));' },
+  { name: '三元分支里调用 filter', body: 'useStore((s) => (s.ok ? s.items.filter((x) => x) : null));' },
+  { name: '逗号表达式', body: 'useStore((s) => (void s, []));' },
+  { name: '赋值表达式', body: 'useStore((s) => (cache = s.items.filter(Boolean)));', top: 'let cache;' },
+  // 块体
+  { name: '块体 return ||', body: 'useStore((s) => { return s.list || []; });' },
+  { name: '块体 return 对象', body: 'useStore((s) => { return { a: s.a }; });' },
+  { name: '局部常量经三元返回', body: 'useStore((s) => { const v = s.v; return v ? v : []; });' },
+  { name: '提前 return []', body: 'useStore((s) => { if (!s.x) return []; return s.x; });' },
+  { name: '两处 return 各报一次', body: 'useStore((s) => { if (s.a) return []; return {}; });', expect: 2 },
+  { name: '局部常量存 filter 结果', body: 'useStore((s) => { const out = s.items.filter((x) => x.on); return out; });' },
+  // 选择器的几种写法
+  { name: 'function 表达式', body: 'useStore(function (s) { return []; });' },
+  { name: 'useCallback 包的选择器', body: 'useStore(useCallback((s) => s.list || [], []));' },
+  { name: '同文件声明的函数', body: 'useStore(pickList);', top: 'function pickList(s) { return s.list || []; }' },
+  { name: '同文件的函数常量', body: 'useStore(selectIds);', top: 'const selectIds = (s) => s.items.map((x) => x.id);' },
+  { name: '同一个选择器用两次只报一次', body: 'useStore(pickList); useXsStore(pickList);', top: 'function pickList(s) { return s.list || []; }' },
+  { name: '同文件辅助函数返回新数组', body: 'useStore((s) => visible(s.items));', top: 'function visible(items) { return items.filter((x) => x.on); }' },
+  { name: '同文件辅助函数在分支里返回新数组', body: 'useStore((s) => toList(s.x));', top: 'const toList = (x) => (Array.isArray(x) ? x : [x]);' },
+  { name: 'useSyncExternalStore 快照', body: 'useSyncExternalStore(subscribe, () => ({ a: 1 }));' },
+  { name: 'useSyncExternalStore 服务端快照', body: 'useSyncExternalStore(subscribe, () => 1, () => []);' },
+].map((c) => ({ rule: RULE, expect: 1, ...c }));
+
+const MUST_NOT = [
+  { name: '兜底写在选择器外', body: 'useStore((s) => s.x[k]) || EMPTY;' },
+  { name: '原始值', body: 'useStore((s) => s.count);' },
+  { name: '状态里已有的数组', body: 'useStore((s) => s.list);' },
+  { name: '块体原始值', body: 'useStore((s) => { return s.count; });' },
+  { name: '可选链 length', body: 'useStore((s) => s.list?.length);' },
+  { name: '&& 两边都是状态', body: 'useStore((s) => s.ok && s.v);' },
+  { name: 'find 返回状态里已有的对象', body: 'useStore((s) => s.items.find((x) => x.id === k));' },
+  { name: '嵌套函数里的 return 不算', body: 'useStore((s) => { const f = (x) => { return { a: x }; }; void f; return s.byId[k]; });' },
+  { name: '模块级 EMPTY 兜底', body: 'useStore((s) => s.list || EMPTY);' },
+  { name: 'reduce 初值是数字', body: 'useStore((s) => s.items.reduce((n, x) => n + x.size, 0));' },
+  { name: 'join', body: "useStore((s) => s.tags.join(','));" },
+  { name: 'Object.keys().length', body: 'useStore((s) => Object.keys(s.m).length);' },
+  { name: 'Map.get', body: 'useStore((s) => s.map.get(k));' },
+  { name: 'JSON.stringify', body: 'useStore((s) => JSON.stringify(s.x));' },
+  { name: 'Math.max', body: 'useStore((s) => Math.max(s.a, s.b));' },
+  { name: 'Array.isArray', body: 'useStore((s) => Array.isArray(s.x));' },
+  { name: '模板字符串', body: 'useStore((s) => `${s.a}/${s.b}`);' },
+  { name: '局部常量是原始值', body: 'useStore((s) => { const n = s.items.length; return n; });' },
+  { name: '解构出的值', body: 'useStore((s) => { const { a } = s; return a; });' },
+  { name: 'useShallow 包过的', body: 'useStore(useShallow((s) => ({ a: s.a, b: s.b })));' },
+  { name: '同文件辅助函数返回原始值', body: 'useStore((s) => countOn(s.items));', top: 'function countOn(items) { return items.filter((x) => x.on).length; }' },
+  { name: '互相递归的辅助函数不会卡住', body: 'useStore((s) => even(s.n));', top: 'function even(n) { return n ? odd(n - 1) : true; }\nfunction odd(n) { return n ? even(n - 1) : false; }' },
+  { name: 'useSyncExternalStore 的订阅函数返回退订函数', body: 'useSyncExternalStore((cb) => { const off = subscribe(cb); return () => off(); }, () => 1);' },
+  { name: '别的钩子不查', body: 'useMemo(() => [k], [k]); useState(() => ({}));' },
+  { name: 'getState 不是选择器', body: 'useStore.getState().items.filter(Boolean);' },
+  { name: '注明后豁免已知误报', body: '// eslint-disable-next-line local/stable-store-selector -- 字符串的 slice 返回原始值\n  useStore((s) => s.title.slice(0, 20));' },
+].map((c) => ({ rule: RULE, expect: 0, ...c }));
+
+const DIALOG = [];
+for (const name of ['confirm', 'alert', 'prompt']) {
+  DIALOG.push({ name: `系统 ${name}`, body: `${name}('x');`, rule: 'no-restricted-globals', expect: 1 });
+  for (const object of ['window', 'globalThis', 'self']) {
+    DIALOG.push({ name: `${object}.${name}`, body: `${object}.${name}('x');`, rule: 'no-restricted-properties', expect: 1 });
+  }
+}
+DIALOG.push({ name: '别的对象的同名方法', body: "myObj.confirm('x');", rule: 'no-restricted-properties', expect: 0 });
+DIALOG.push({ name: '局部同名函数', body: "const confirm = (m) => m; confirm('x');", rule: 'no-restricted-globals', expect: 0 });
+
+const failures = [];
+for (const c of [...MUST, ...MUST_NOT, ...DIALOG]) {
+  const messages = lint(c);
+  // 解析失败、没有配置命中这个文件(ruleId 为空),或探针代码触发了别的规则,都说明探针本身不成立
+  const broken = messages.filter((m) => m.fatal || !m.ruleId || m.ruleId !== c.rule);
+  const hits = messages.filter((m) => m.ruleId === c.rule);
+  const problems = [];
+  if (broken.length) problems.push(`探针触发了别的问题:${broken.map((m) => `${m.ruleId || '(无规则)'} ${m.message}`).join(' | ')}`);
+  if (hits.length !== c.expect) problems.push(`应报 ${c.expect} 处,实际 ${hits.length} 处`);
+  if (hits.some((m) => m.severity !== 2)) problems.push('级别不是 error');
+  if (c.rule === RULE && hits.some((m) => m.message !== STORE_MSG)) problems.push('提示文字与规则文件导出的 STORE_MSG 不一致');
+  if (problems.length) failures.push(`✗ [${c.rule}] ${c.name}:${problems.join(';')}\n    ${c.body}`);
+}
+
+const total = MUST.length + MUST_NOT.length + DIALOG.length;
+for (const f of failures) console.log(f);
+console.log(`check-eslint-store-selector:必须报 ${MUST.length} 条、不许报 ${MUST_NOT.length} 条、系统对话框 ${DIALOG.length} 条,共 ${total} 条;失败 ${failures.length} 条`);
+process.exit(failures.length ? 1 : 0);
