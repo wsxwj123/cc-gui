@@ -288,7 +288,46 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.476">v0.2.476</a></b>(2026-12-05)· 修复 2 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.477">v0.2.477</a></b>(2026-12-07)· 优化 4 条 · 新增 1 条</summary>
+
+**优化**
+
+<details><summary>文件还原改用命令行自己的备份</summary>
+
+「回退消息和文件」「编辑后重发」「回到检查点」以及文件改动面板里单个文件的「恢复」，现在都按命令行在每次发消息前自动保存的备份还原，不再在每次发消息前给整个工作目录另存一份快照。能还原的是模型用写文件、改文件工具改过的文件，这一轮里模型新建的文件会被删除；命令行（Bash）和子代理改过的文件不会还原。命令行只保留最近 100 轮的备份；这一版之前的老回合没有这类备份，只能回退对话。使用第三方服务商时同样可用。
+
+</details>
+
+<details><summary>还原之前先列出会被还原的文件</summary>
+
+确认框逐个列出文件，工作区外的文件单独列一段，并说明命令行和子代理改的文件不会还原；确认之后文件又有变化时，按新的清单再确认一次。
+
+</details>
+
+<details><summary>「检查点」列表</summary>
+
+改为按提问列出（提问前 80 字与时间），去掉「新快照」和删除按钮。
+
+</details>
+
+<details><summary>设置里的「回滚点占用」</summary>
+
+旧的整目录快照不再新建，也不会自动删除，仍可在这里按会话删除或全部清理。
+
+</details>
+
+**新增**
+
+<details><summary>消息菜单新增「只还原文件」</summary>
+
+把文件还原到这条消息发送前的状态，对话保持原样。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.476</b>(2026-12-05)· 修复 2 条</summary>
 
 **修复**
 
