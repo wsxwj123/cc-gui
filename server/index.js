@@ -1003,6 +1003,19 @@ const wss = new WebSocketServer({
   },
 });
 
+// ws 8.x 构造时把 server 的 'error' 原样转发给 wss(emit('error')),wss 没有 'error' 监听时这次 emit 会抛出:
+// 它排在 server 'error' 监听链的第一位,一抛后面的监听全部轮不到,错误变成 uncaughtException,
+// 启动监听失败时进程挂着不退出、切换监听地址失败时不回退。这里只接住转发,不做任何决定;
+// 同一个错误由下面挂在 server 上的监听记录,退出 / 回退由启动处(文件末 server.listen)与 relisten 决定。
+wss.on('error', () => {});
+// server 的所有 'error'(启动监听失败、切换监听地址失败、运行期 accept 失败等)在这里取证一次:
+// crash.log 一行 JSON + stderr 一行(带错误码;`npm run smoke:http` 按输出里的 EADDRINUSE 决定换端口)。
+// 修复前这些错误靠 uncaughtException 处理记录,接住转发后不能变成静默。
+server.on('error', (err) => {
+  writeCrashLog('serverError', err);
+  console.error(`[server] error (${err?.code || 'unknown'}): ${err?.message || err}`);
+});
+
 // Track connected clients（clients/broadcast 抽到 ./broadcast.js,避免 route 反向 import 本文件成环）
 wss.on('connection', (ws) => {
   clients.add(ws);
@@ -1159,7 +1172,16 @@ async function relisten(newHost) {
     console.error(`[network] relisten to ${newHost} failed: ${e.message} — reverting to ${oldHost}`);
     HOST = oldHost;
     lanMode = (oldHost === '0.0.0.0');
-    await new Promise((resolve) => { server.listen(PORT, oldHost, resolve); });
+    // 回退也失败时两头都不监听、进程不能服务:与启动监听失败一致,打印提示后以退出码 1 退出,不残留。
+    // 错误本身已由 server 上的取证监听记进 crash.log。
+    await new Promise((resolve) => {
+      const onFallbackErr = (err) => {
+        console.error(`[network] relisten fallback to ${oldHost}:${PORT} failed (${err?.code || 'unknown'}): ${err?.message || err} — exiting`);
+        process.exit(1);
+      };
+      server.once('error', onFallbackErr);
+      server.listen(PORT, oldHost, () => { server.removeListener('error', onFallbackErr); resolve(); });
+    });
   }
 }
 
@@ -1191,7 +1213,21 @@ try {
   }
 } catch (e) { console.error('[cu-grants] 启动清理失败(已忽略):', e?.message || e); }
 
+// 启动监听失败的处理只在首次监听成功之前生效,成功回调里摘掉(同 relisten 的 once + removeListener),
+// 否则运行中切换监听地址失败时它会抢在 relisten 的回退之前让进程退出。失败一律打印提示并以退出码 1 退出:
+// 有全局 uncaughtException 处理时 throw 不会让进程退出,会挂在后台、不监听任何端口。
+// 错误本身已由 server 上的取证监听记进 crash.log 与 stderr。
+const onStartupListenError = (err) => {
+  if (err?.code === 'EADDRINUSE') {
+    console.error(`\n[!] Port ${PORT} already in use. Run: npm run stop (then npm start)\n`);
+  } else {
+    console.error(`[!] Failed to listen on ${HOST}:${PORT} (${err?.code || 'unknown'}): ${err?.message || err}`);
+  }
+  process.exit(1);
+};
+server.once('error', onStartupListenError);
 server.listen(PORT, HOST, () => {
+  server.removeListener('error', onStartupListenError);
   // R20:官方价目目录装载磁盘缓存并在过期/首次时后台预热一次(应用关闭时不承诺定时更新)。
   try { bootPricingCatalog(); } catch (e) { console.error('[pricing] boot warmup failed:', e?.message || e); }
   // r151b:跨会话收件箱启动恢复(遗留的 processing / claimed → pending + interrupted)。只在总开关开着时做;之后再打开,
@@ -1263,10 +1299,4 @@ server.listen(PORT, HOST, () => {
       : ['xdg-open', [url]];
     try { spawn(cmd, cmdArgs, { stdio: 'ignore', detached: true }).unref(); } catch {}
   }
-}).on('error', (err) => {
-  if (err.code === 'EADDRINUSE') {
-    console.error(`\n[!] Port ${PORT} already in use. Run: npm run stop (then npm start)\n`);
-    process.exit(1);
-  }
-  throw err;
 });

@@ -21,7 +21,9 @@ function waitForReady(child, timeoutMs) {
     };
     child.stdout.on('data', onData);
     child.stderr.on('data', onData);
-    child.on('exit', (code) => {
+    // 等 'close'(stdio 全部关闭)再判失败:端口被占时后端立即退出,'exit' 可能先于最后一段 stderr
+    // 到达,输出里看不到 EADDRINUSE 就不会换端口。
+    child.on('close', (code) => {
       clearTimeout(timer);
       reject(new Error(`server exited early with code ${code}\n${output}`));
     });
