@@ -15,7 +15,7 @@ export const suiteDir = path.resolve(here, '..');
 export const worktree = path.resolve(process.env.R156_WORKTREE || path.join(suiteDir, '..', '..', '..'));
 export const artifacts = path.join(suiteDir, '.artifacts');
 export const SERVER_ENTRY = path.join(worktree, 'server', 'index.js');
-const NO_OUTBOUND_URL = pathToFileURL(path.join(worktree, 'tests', 'acceptance', 'r128-checkpoint-perf', 'helpers', 'no-outbound.mjs')).href;
+const NO_OUTBOUND_URL = pathToFileURL(path.join(worktree, 'tests', 'unit', 'q8-helpers', 'no-outbound.mjs')).href;
 const CU_PRELOAD_URL = pathToFileURL(path.join(worktree, 'tests', 'unit', 'q8-helpers', 'cu-preload.mjs')).href;
 
 export const PASSWORD = 'pw-r156-123456';

@@ -6,7 +6,7 @@
 ## 守卫与隔离(套件自带,不靠调用者自觉)
 
 - 每个用例自己起一个后端 `node server/index.js`,假家目录在本目录 `.artifacts/<标签>-<随机>/home`;`HOME`、`USERPROFILE`、`CU_TEST_HOME` 都指向它。
-  `NODE_OPTIONS` 带两个预加载:`r128-checkpoint-perf/helpers/no-outbound.mjs`(禁外连)与 `tests/unit/q8-helpers/cu-preload.mjs`(把电脑操控的家目录指到假目录,
+  `NODE_OPTIONS` 带两个预加载:`tests/unit/q8-helpers/no-outbound.mjs`(禁外连)与 `tests/unit/q8-helpers/cu-preload.mjs`(把电脑操控的家目录指到假目录,
   否则后端启动清理授权文件会改到真实 `~/.claude-gui/cu-runtime/grants.json`)。子进程环境里删掉 `ANTHROPIC_*`、`CLAUDE_CODE_OAUTH_TOKEN`、所有 `*_proxy`、`CU_ALLOW_*`、`CGUI_TAURI`、`HOST`、`TUNNEL_HOSTNAME`、`PORT`(再按用例显式设置)。
 - 端口只用 6700-6999 里空闲的,硬拒 6677 / 6689 / 6710;起服务后用 `lsof` 核对监听者就是刚起的 pid;杀进程只按自己记录的 pid(先 SIGTERM 再 SIGKILL),杀完核对端口已释放。
   进程退出钩子与 `global-teardown`(按 pid+启动时间双重核对)兜底;收尾若发现本套件记录过的 pid 仍在监听,套件失败。
