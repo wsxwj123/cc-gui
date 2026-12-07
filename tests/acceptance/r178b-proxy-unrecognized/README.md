@@ -2,6 +2,12 @@
 
 验证本机转换代理(`/v1/messages`)遇到「上游回 200 但根本不是回复」时，报 502 带上游原话的错误，而不是回空消息；合法但为空的回复与正常回复不受影响。
 
+## 跑法
+
+```sh
+( cd "<工作树根>" && /opt/homebrew/bin/node --test --test-force-exit tests/acceptance/r178b-proxy-unrecognized/r178b.acceptance.mjs )
+```
+
 ## 隔离
 - 导入代理模块前，`HOME` / `USERPROFILE` 指向临时目录，清掉 `ANTHROPIC_*` 与 http(s)/all_proxy 环境变量。
 - 代理用 `startOpenAIProxy(0)` 取空闲端口，只用 `startOpenAIProxy` 与 `setOpenAIUpstream` 两个导出。

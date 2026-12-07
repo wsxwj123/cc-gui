@@ -5,6 +5,7 @@
 # 自己做:建夹具 → 起隔离实例(HOME=本套件 .artifacts,PATH 上挂假 claude)→ 起 dev server(源码直出)
 #        → 跑用例 → 按记录的 pid 收掉这两个进程。
 # 端口只在 6700–6999 里挑空闲的,硬拒 6677 / 6689 / 6710。
+# dev server 监听 client/:跑的同时有别的会话在改 client/,页面会整页重载,这种情况下的结论一律不算数。
 set -euo pipefail
 
 SUITE="$(cd "$(dirname "$0")" && pwd)"

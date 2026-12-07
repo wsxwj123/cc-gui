@@ -19,17 +19,23 @@ if (!files.includes(OWNER)) { console.error('找不到 ' + OWNER + ',仓库根�
 
 const problems = [];
 for (const f of files) {
-  const text = readFileSync(join(ROOT, f), 'utf8');
+  let text;
+  try { text = readFileSync(join(ROOT, f), 'utf8'); } catch {
+    // 已跟踪、但工作区里已删掉的文件:别的文件删了就不会再调用;自有文件读不到要报出来,不能静默放行。
+    if (f === OWNER) problems.push(OWNER + ' 读不到(工作区里被删了?)');
+    continue;
+  }
   const hits = [...text.matchAll(ENDPOINT)].map((m) => m.index);
   if (!hits.length) continue;
   if (f !== OWNER) {
     for (const i of hits) problems.push(f + ':' + (text.slice(0, i).split('\n').length) + ' 直接调用了权限应答接口');
     continue;
   }
-  // 自有文件:只许一处,且落在 respondPermission 的函数体里(从它的声明到下一个顶层 export 之间)。
+  // 自有文件:只许一处,且落在 respondPermission 的函数体里(从它的声明到下一个顶层 export 之间;它是最后一个 export 时到文件末尾)。
   const start = text.indexOf('export async function respondPermission(');
-  const end = start < 0 ? -1 : text.indexOf('\nexport ', start + 1);
-  if (start < 0 || end < 0) { problems.push(OWNER + ' 里找不到 respondPermission 的定义'); continue; }
+  if (start < 0) { problems.push(OWNER + ' 里找不到 respondPermission 的定义(声明须以「export async function respondPermission(」开头)'); continue; }
+  const next = text.indexOf('\nexport ', start + 1);
+  const end = next < 0 ? text.length : next;
   if (hits.length !== 1) problems.push(OWNER + ' 里出现 ' + hits.length + ' 处权限应答接口(应只有 respondPermission 里的 1 处)');
   for (const i of hits) {
     if (i < start || i > end) problems.push(OWNER + ':' + (text.slice(0, i).split('\n').length) + ' 在 respondPermission 之外调用了权限应答接口');

@@ -21,6 +21,21 @@ const STORE_HOOK = 'CallExpression[callee.name=/^use\\w*Store$/] > ArrowFunction
 const NEW_REF = '/^(ArrayExpression|ObjectExpression|NewExpression)$/';
 const NEW_REF_METHOD = '/^(map|filter|slice|concat|flatMap|toSorted|toReversed|toSpliced|keys|values|entries|from|assign)$/';
 const STORE_MSG = '选择器不能每次返回新数组 / 新对象(会无限重渲染、整页白屏):选原始值,兜底写在选择器外,组合多个字段用 useShallow';
+// 一个表达式每次求值都得到新引用的几种写法;p 是该表达式在节点上的属性名(表达式体是 body,块体里 return 的是 argument)
+const NEW_REF_SHAPES = (p) => [
+  `[${p}.type=${NEW_REF}]`, // [..] / {..} / new X()
+  `[${p}.type='LogicalExpression'][${p}.right.type=${NEW_REF}]`, // x || [] / x ?? {} / ok && []
+  `[${p}.type='LogicalExpression'][${p}.right.type='CallExpression'][${p}.right.callee.property.name=${NEW_REF_METHOD}]`, // x && x.map(..)
+  `[${p}.type='LogicalExpression'][${p}.right.type='ChainExpression'][${p}.right.expression.callee.property.name=${NEW_REF_METHOD}]`, // x && x?.map(..)
+  `[${p}.type='CallExpression'][${p}.callee.property.name=${NEW_REF_METHOD}]`, // x.map(..) / Object.keys(..)
+  `[${p}.type='ChainExpression'][${p}.expression.callee.property.name=${NEW_REF_METHOD}]`, // x?.filter(..)
+  `[${p}.type='ConditionalExpression'][${p}.consequent.type=${NEW_REF}]`, // c ? [] : x
+  `[${p}.type='ConditionalExpression'][${p}.alternate.type=${NEW_REF}]`, // c ? x : {}
+];
+const STORE_SELECTORS = [
+  ...NEW_REF_SHAPES('body').map((s) => STORE_HOOK + s), // (s) => 表达式
+  ...NEW_REF_SHAPES('argument').map((s) => `${STORE_HOOK} > BlockStatement > ReturnStatement${s}`), // (s) => { return 表达式; }
+];
 
 export default [
   {
@@ -52,14 +67,8 @@ export default [
       'no-restricted-globals': ['error', ...Object.entries(NATIVE_DIALOG_MSG).map(([name, message]) => ({ name, message }))],
       'no-restricted-properties': ['error', ...['window', 'globalThis', 'self'].flatMap((object) =>
         Object.entries(NATIVE_DIALOG_MSG).map(([property, message]) => ({ object, property, message })))],
-      // 状态选择器返回新引用(说明见文件开头):`|| []` / `?? {}` 兜底、直接返回字面量、map / filter 等生成新数组、三元里的字面量
-      'no-restricted-syntax': ['error',
-        { selector: `${STORE_HOOK}[body.type='LogicalExpression'][body.right.type=${NEW_REF}]`, message: STORE_MSG },
-        { selector: `${STORE_HOOK}[body.type=${NEW_REF}]`, message: STORE_MSG },
-        { selector: `${STORE_HOOK}[body.type='CallExpression'][body.callee.property.name=${NEW_REF_METHOD}]`, message: STORE_MSG },
-        { selector: `${STORE_HOOK}[body.type='ConditionalExpression'][body.consequent.type=${NEW_REF}]`, message: STORE_MSG },
-        { selector: `${STORE_HOOK}[body.type='ConditionalExpression'][body.alternate.type=${NEW_REF}]`, message: STORE_MSG },
-      ],
+      // 状态选择器返回新引用(说明见文件开头;写法清单见 STORE_SELECTORS)
+      'no-restricted-syntax': ['error', ...STORE_SELECTORS.map((selector) => ({ selector, message: STORE_MSG }))],
     },
   },
 ];
