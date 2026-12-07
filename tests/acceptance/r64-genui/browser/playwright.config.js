@@ -4,16 +4,16 @@
 //   npx playwright test -c tests/acceptance/r64-genui/browser/playwright.config.js b04
 //
 // 红线:
-//  - 测试端口只用 6703-6710(每个 worker 挑一个空的),**绝不碰 6677 生产实例(只许 GET)**。
+//  - 测试端口只用 harness.js 的 TEST_PORTS(6703-6709,每个 worker 挑一个空的),**绝不碰 6677(本机正式版)等受保护端口**。
 //  - 每个 worker 自己起后端、自己关干净,HOME 指向 /tmp 临时目录,不碰 ~/.claude 与 ~/.claude-gui。
-//  - 因此 workers 上限 8;默认 6,可用 R64_WORKERS=n 覆盖。
+//  - 因此 workers 上限 7(测试端口的个数);默认 6,可用 R64_WORKERS=n 覆盖。
 import { defineConfig, devices } from '@playwright/test';
 
 export default defineConfig({
   testDir: '.',
   outputDir: './.artifacts',   // 失败时的截图/trace 落在本目录下,不脏化仓库根目录
   testMatch: /b\d+-.*\.spec\.js$/,
-  // 6 个并发。可用测试端口放宽到 6703-6710 共 8 个,比 worker 多两个,
+  // 6 个并发。可用测试端口 6703-6709 共 7 个,比 worker 多一个,
   // 留给"用例失败后换 worker"的churn,不会再出现端口互相占满。
   // 每个 worker 各起一份后端 + 各用一个临时 HOME,互不干扰。
   workers: Number(process.env.R64_WORKERS || 6),
