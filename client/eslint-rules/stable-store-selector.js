@@ -5,7 +5,8 @@
 // 赋值、选择器内部的局部常量,以及同一文件里声明的辅助函数逐层往下看;任一分支是数组 / 对象 / 函数字面量、new、JSX,
 // 或已知返回新数组 / 新对象的调用,就报。
 // 选择器可以是行内函数、useCallback 包的函数,或同一文件里声明的函数;useShallow(..) 包过的不查(它按浅比较判断变化)。
-// 查不到:从别的文件导入的函数(规则一次只看一个文件)、对象上的方法(如 s.getList()),以及 useMemo 包的或从参数传入的选择器。
+// 查不到:从别的文件导入的函数(规则一次只看一个文件)、对象上的方法(如 s.getList())、TypeScript 里只有 declare 声明的函数,
+// 以及 useMemo 包的或从参数传入的选择器。
 // 已知误报:字符串的 slice / concat 返回原始值,也会被报(没有类型信息分不出接收者是不是字符串);按输入缓存结果的选择器写成
 // return (cache = …) 也会被报(看不出前面有没有「输入没变就返回 cache」的判断)。确属这两种时就地注明:
 //   // eslint-disable-next-line local/stable-store-selector -- 字符串的 slice 返回原始值
@@ -72,10 +73,12 @@ export default {
         return resolveFunction(node.arguments[0], depth + 1);
       }
       if (node.type !== 'Identifier') return null;
-      const def = findVariable(node)?.defs[0];
-      if (!def) return null;
-      if (def.type === 'FunctionName') return def.node;
-      if (def.type === 'Variable' && def.node.id.type === 'Identifier') return resolveFunction(def.node.init, depth + 1);
+      const defs = findVariable(node)?.defs ?? [];
+      // TypeScript 的重载签名与 declare function 也登记为 FunctionName,但没有函数体:取带函数体的那一个(实现);只有声明的查不到
+      const impl = defs.find((d) => d.type === 'FunctionName' && d.node.body);
+      if (impl) return impl.node;
+      const def = defs[0];
+      if (def?.type === 'Variable' && def.node.id.type === 'Identifier') return resolveFunction(def.node.init, depth + 1);
       return null;
     };
 

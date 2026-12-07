@@ -2,6 +2,7 @@
 // 看守前端代码检查的两类规则:状态选择器返回新引用(local/stable-store-selector,规则在 client/eslint-rules/),
 // 系统确认框 / 提示框 / 输入框(no-restricted-globals / no-restricted-properties)。
 // 原样加载 client/eslint.config.js,逐条检查「必须报」与「不许报」的写法:规则被改弱(漏报)或改宽(误报)都会失败。
+// file 指向 .ts / .tsx 的用例走 ts/tsx 规则块(TypeScript 解析器),证明那个块同样启用了这两类规则。
 // 无 client/node_modules(裸检出)时明确跳过并打印,不静默转绿。
 // node tests/unit/check-eslint-store-selector.mjs
 import { existsSync } from 'node:fs';
@@ -22,6 +23,7 @@ const config = (await import(pathToFileURL(join(CLIENT, 'eslint.config.js')).hre
 const { STORE_MSG } = await import(pathToFileURL(join(CLIENT, 'eslint-rules', 'stable-store-selector.js')).href);
 const linter = new Linter({ configType: 'flat', cwd: CLIENT });
 
+const TSX = 'src/genui/__lint_probe__.tsx';
 const HEADER = [
   "import { useCallback, useMemo, useState, useSyncExternalStore } from 'react';",
   "import { useShallow } from 'zustand/react/shallow';",
@@ -83,6 +85,15 @@ const MUST = [
   { name: '同文件辅助函数在分支里返回新数组', body: 'useStore((s) => toList(s.x));', top: 'const toList = (x) => (Array.isArray(x) ? x : [x]);' },
   { name: 'useSyncExternalStore 快照', body: 'useSyncExternalStore(subscribe, () => ({ a: 1 }));' },
   { name: 'useSyncExternalStore 服务端快照', body: 'useSyncExternalStore(subscribe, () => 1, () => []);' },
+  // ts / tsx:类型断言、类型实参、重载签名都不挡住判断
+  { name: 'tsx:as 包住新数组', body: 'useStore((s) => s.map[k] ?? ([] as string[]));', file: TSX },
+  { name: 'tsx:as 包住整个表达式', body: 'useStore((s) => (s.map[k] ?? []) as string[]);', file: TSX },
+  { name: 'tsx:satisfies 包住新对象', body: 'useStore((s) => ({ x: s.x }) satisfies object);', file: TSX },
+  { name: 'tsx:非空断言后接数组方法', body: 'useStore((s) => s.list!.map(String));', file: TSX },
+  { name: 'tsx:带类型实参与返回类型注解', body: 'useStore<string[]>((s): string[] => s.list || []);', file: TSX },
+  { name: 'tsx:选择器带重载签名,按实现判断', body: 'useStore(pickIds);', top: 'function pickIds(s: { ids: string[] }): string[];\nfunction pickIds(s: any): string[] { return s.ids.filter(Boolean); }', file: TSX },
+  { name: 'tsx:辅助函数带重载签名,按实现判断', body: 'useStore((s) => visible(s.items));', top: 'function visible(items: string[]): string[];\nfunction visible(items: any): string[] { return items.filter(Boolean); }', file: TSX },
+  { name: '.ts 文件里同样查', body: 'useStore((s) => s.list || []);', file: 'src/genui/__lint_probe__.ts' },
 ].map((c) => ({ rule: RULE, expect: 1, ...c }));
 
 const MUST_NOT = [
@@ -112,6 +123,10 @@ const MUST_NOT = [
   { name: '别的钩子不查', body: 'useMemo(() => [k], [k]); useState(() => ({}));' },
   { name: 'getState 不是选择器', body: 'useStore.getState().items.filter(Boolean);' },
   { name: '注明后豁免已知误报', body: '// eslint-disable-next-line local/stable-store-selector -- 字符串的 slice 返回原始值\n  useStore((s) => s.title.slice(0, 20));' },
+  { name: 'tsx:as 包住原始值', body: 'useStore((s) => s.count as number);', file: TSX },
+  { name: 'tsx:非空断言后取原始值', body: 'useStore((s) => s.list!.length);', file: TSX },
+  { name: 'tsx:类型断言后兜底写在选择器外', body: '(useStore((s) => s.map[k]) as string[] | undefined) || EMPTY;', file: TSX },
+  { name: 'tsx:选择器只有 declare 声明(查不到,不出错)', body: 'useStore(pickDeclared);', top: 'declare function pickDeclared(s: unknown): string[];', file: TSX },
 ].map((c) => ({ rule: RULE, expect: 0, ...c }));
 
 const DIALOG = [];
@@ -123,6 +138,8 @@ for (const name of ['confirm', 'alert', 'prompt']) {
 }
 DIALOG.push({ name: '别的对象的同名方法', body: "myObj.confirm('x');", rule: 'no-restricted-properties', expect: 0 });
 DIALOG.push({ name: '局部同名函数', body: "const confirm = (m) => m; confirm('x');", rule: 'no-restricted-globals', expect: 0 });
+DIALOG.push({ name: 'tsx:系统 confirm', body: "confirm('x');", rule: 'no-restricted-globals', expect: 1, file: TSX });
+DIALOG.push({ name: 'tsx:window.alert', body: "window.alert('x');", rule: 'no-restricted-properties', expect: 1, file: TSX });
 
 const failures = [];
 for (const c of [...MUST, ...MUST_NOT, ...DIALOG]) {

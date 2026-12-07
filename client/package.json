@@ -32,11 +32,13 @@
   "devDependencies": {
     "@eslint/js": "^9.39.5",
     "@tailwindcss/vite": "^4.1.7",
+    "@typescript-eslint/parser": "^8.74.0",
     "@vitejs/plugin-react": "^4.5.2",
     "eslint": "^9.39.5",
     "eslint-plugin-react-hooks": "^5.2.0",
     "globals": "^17.7.0",
     "tailwindcss": "^4.1.7",
+    "typescript": "~6.0.3",
     "vite": "^6.3.5"
   }
 }

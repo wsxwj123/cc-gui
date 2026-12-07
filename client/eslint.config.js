@@ -2,6 +2,7 @@
 // 起因:0.2.244 把 isStreaming 用进了没有该 prop 的 TodoChecklist 组件 → 引用未定义变量 →
 // 生产整页白屏,而 vite build 编译不报、dev 版 React 只 warn 不白屏,两层掩盖没提前抓到。
 // no-undef 正是静态揪出这类"引用不存在的标识符"的规则。用法:cd client && npx eslint src
+import tsParser from '@typescript-eslint/parser';
 import globals from 'globals';
 import reactHooks from 'eslint-plugin-react-hooks';
 import stableStoreSelector from './eslint-rules/stable-store-selector.js';
@@ -18,6 +19,26 @@ const NATIVE_DIALOG_MSG = {
 // 状态选择器每次返回新数组 / 新对象 → 无限重渲染、整页白屏。查法、范围与已知误报见 eslint-rules/stable-store-selector.js。
 const localRules = { rules: { 'stable-store-selector': stableStoreSelector } };
 
+// js / jsx 与 ts / tsx 两个规则块共用的语言选项与规则
+const LANGUAGE_OPTIONS = {
+  ecmaVersion: 2022,
+  sourceType: 'module',
+  parserOptions: { ecmaFeatures: { jsx: true } },
+  globals: {
+    ...globals.browser,
+    __BUILD_VERSION__: 'readonly', // vite 构建期烤入的全局
+    process: 'readonly',
+  },
+};
+const SHARED_RULES = {
+  // 系统确认框 / 提示框 / 输入框(说明见文件开头)
+  'no-restricted-globals': ['error', ...Object.entries(NATIVE_DIALOG_MSG).map(([name, message]) => ({ name, message }))],
+  'no-restricted-properties': ['error', ...['window', 'globalThis', 'self'].flatMap((object) =>
+    Object.entries(NATIVE_DIALOG_MSG).map(([property, message]) => ({ object, property, message })))],
+  // 状态选择器返回新引用(说明见 eslint-rules/stable-store-selector.js)
+  'local/stable-store-selector': 'error',
+};
+
 export default [
   {
     files: ['src/**/*.{js,jsx}'],
@@ -25,16 +46,7 @@ export default [
     // 注释变"未使用",不报 warning(它们是刻意保留的,将来若开该规则仍有效)。
     linterOptions: { reportUnusedDisableDirectives: 'off' },
     plugins: { 'react-hooks': reactHooks, local: localRules },
-    languageOptions: {
-      ecmaVersion: 2022,
-      sourceType: 'module',
-      parserOptions: { ecmaFeatures: { jsx: true } },
-      globals: {
-        ...globals.browser,
-        __BUILD_VERSION__: 'readonly', // vite 构建期烤入的全局
-        process: 'readonly',
-      },
-    },
+    languageOptions: LANGUAGE_OPTIONS,
     rules: {
       // ★ 揪未定义变量(白屏根因那类)——这次 TodoChecklist 就是它能抓的。
       'no-undef': 'error',
@@ -44,12 +56,17 @@ export default [
       // - exhaustive-deps:依赖数组建议,本项目大量刻意省略依赖(有 disable 注释),不报。
       // - no-use-before-define:React 里 ref/函数提升后用是常见且安全的写法,误报一堆。
       'react-hooks/exhaustive-deps': 'off',
-      // 系统确认框 / 提示框 / 输入框(说明见文件开头)
-      'no-restricted-globals': ['error', ...Object.entries(NATIVE_DIALOG_MSG).map(([name, message]) => ({ name, message }))],
-      'no-restricted-properties': ['error', ...['window', 'globalThis', 'self'].flatMap((object) =>
-        Object.entries(NATIVE_DIALOG_MSG).map(([property, message]) => ({ object, property, message })))],
-      // 状态选择器返回新引用(说明见 eslint-rules/stable-store-selector.js)
-      'local/stable-store-selector': 'error',
+      ...SHARED_RULES,
     },
+  },
+  {
+    // ts / tsx(目前都在 src/genui):换用 TypeScript 解析器,只开上面共用的两类规则。
+    // 加载 react-hooks 插件但不开它的规则:这些文件里有 `// eslint-disable-next-line react-hooks/exhaustive-deps`,
+    // 插件没加载时 ESLint 报「Definition for rule 'react-hooks/exhaustive-deps' was not found」。
+    files: ['src/**/*.{ts,tsx}'],
+    linterOptions: { reportUnusedDisableDirectives: 'off' },
+    plugins: { 'react-hooks': reactHooks, local: localRules },
+    languageOptions: { ...LANGUAGE_OPTIONS, parser: tsParser },
+    rules: SHARED_RULES,
   },
 ];
