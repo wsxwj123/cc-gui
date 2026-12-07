@@ -73,7 +73,7 @@ Everything the `claude` CLI can do, made visual — plus shell-only conveniences
 
 **Files & code**
 - File browser (browse / edit / delete-with-undo / open-with-default-app; **PDF & HTML preview**)
-- Rollback & review (checkpoint snapshots, per-file or whole-session restore), diff viewer, uploads, Git integration, worktrees
+- Rollback & review (return to a checkpoint per prompt; files are restored from the CLI's own backups, and you can restore files only or a single file), diff viewer, uploads, Git integration, worktrees
 
 **Sessions**
 - Pinned / titled / archived session list, auto titles, session fork, targeted compaction & trim, per-turn spend cap
