@@ -7,6 +7,7 @@ import path from 'node:path';
 import {
   mk, turn, twoTurns, pickMenu, MENU, waitDialog, clickBtn, linesOf, dialog, expectSeen, cardCount, trackRequests, hasChatPost, clearScript, composer,
   disk, ALL, FOUR, AFTER_TWO, RESTORED, TXT, rEdit, write, bash, stopBtn, uniq, wsRoot, sleep, startTurn, records,
+  SUB_FILES, SUB_NAMES, SUB_AFTER, SUB_ORIG, subSteps, cwdsOf, mkOffline, openOffline, runCliTurn,
 } from './helpers/kit.mjs';
 
 const rewindReqs = (reqs, dry) => reqs.filter((r) => r.method === 'POST' && /\/rewind-files$/.test(r.path) && r.body.includes(`"dryRun":${dry}`));
@@ -280,4 +281,31 @@ test('R30 刚发出还没写进会话记录的消息_回退消息和文件_弹�
     release(); // 放行被拦的请求,不留悬挂
     if (held >= 1) await expect.poll(() => heldDone, { timeout: 20_000 }).toBe(true).catch(() => {});
   }
+});
+
+// R33(会话中途换目录,INTERFACE 第 3 节开头与 3.1.2):会话是在终端里跑出来的(后端没有它的命令行进程),模型中途 `cd sub`;
+// 页面里打开后点「回退消息和文件」,清单里的路径以启动目录为基准:a.txt、sub/a.txt、new.txt,而不是 sub/sub/… 或绝对路径。
+test('R33 会话中途换目录_没有命令行进程的会话_回退消息和文件_清单是启动目录为基准的三个相对路径_确认后三个文件都回到这一轮之前', async ({ page }) => {
+  const w = mkOffline('r33', SUB_FILES);
+  const t1 = await runCliTurn(w, subSteps(w));
+  expect(disk(w, SUB_NAMES), '前置:这一轮改完之后的磁盘').toEqual(SUB_AFTER);
+  expect(cwdsOf(w), '前置:换目录之后记录里的 cwd 是子目录').toContain(path.join(w.cwd, 'sub'));
+  clearScript(t1.mark); // 回退后的自动重发,模型只回文字、不再动文件,磁盘状态才能说明"还原"
+  await openOffline(page, w);
+  const reqs = trackRequests(page);
+  await pickMenu(page, t1.mark, MENU.both);
+  const d = await waitDialog(page, '换过目录的会话回退消息和文件');
+  const lines = await linesOf(d);
+  expect(lines[0], '标题行').toBe('回退消息和文件？');
+  expect(lines, '清单标题:3 个').toContain('会被还原的文件（3 个）：');
+  expect(listed(lines).sort(), '清单 = 启动目录为基准的三个相对路径').toEqual(['a.txt', 'new.txt', 'sub/a.txt']);
+  expect(lines.some((l) => l.includes('sub/sub')), '不应出现 sub/sub 之类的错路径').toBe(false);
+  expect(lines.some((l) => l.includes('以下文件在工作区外')), '三个文件都在会话工作目录内,不应出现「工作区外」一段').toBe(false);
+  expect(lines, '恒有的提示行').toContain(TXT.noteBash);
+  expect(disk(w, SUB_NAMES), '确认框打开期间不得改动文件').toEqual(SUB_AFTER);
+  await clickBtn(d, '回退');
+  await expect.poll(() => disk(w, SUB_NAMES), { message: '三个文件回到这一轮之前(new.txt 被删)', timeout: 30_000 }).toEqual(SUB_ORIG);
+  await expectSeen(page, '工作区文件已还原到这条消息发送前的状态。', '结束提示');
+  await expect.poll(() => cardCount(page, t1.mark), { message: '这条提问被再次发送,界面上只有一条', timeout: 30_000 }).toBe(1);
+  expect(hasChatPost(reqs).length, '回退消息和文件会再次发送本条').toBeGreaterThanOrEqual(1);
 });

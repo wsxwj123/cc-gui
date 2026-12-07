@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import {
   mk, turn, turnWithText, twoTurns, api, rewind, restoreFile, previewHashOf, records, disk, ALL, FOUR, AFTER_TWO, RESTORED, rEdit, write, bash,
   stopBtn, uniq, wsRoot,
+  SUB_FILES, SUB_NAMES, SUB_AFTER, SUB_ORIG, subSteps, cwdsOf, mkOffline, runCliTurn,
 } from './helpers/kit.mjs';
 
 const abs = (w, names) => names.map((n) => w.abs(n)).sort();
@@ -177,4 +178,50 @@ test('R21 restore-file_拒绝场景_相对路径400_Bash动的文件404_工作�
   expect(fs.lstatSync(w.abs('a.txt')).isSymbolicLink(), 'a.txt 仍是链接,没被替换').toBe(true);
   expect(fs.readFileSync(w.abs('d.txt'), 'utf8'), '顺着链接不得写到链接指向的文件').toBe('orig-d\n');
   expect(disk(w, ['bashnew.txt', 'c.txt']), 'Bash 动过的文件没被动').toEqual({ 'bashnew.txt': 'bash-new\n', 'c.txt': 'orig-c\nbash-more\n' });
+});
+
+// R31–R33(会话中途换目录,INTERFACE 第 3 节开头「会话工作目录」):模型先 Bash `cd sub && pwd`,之后会话记录里的 cwd 变成子目录,
+// 但会话工作目录仍是启动目录;备份登记里的路径以启动目录为基准。三条都要证明:启动目录与子目录里的同名文件分得清、没有 sub/sub 之类的错路径。
+test('R31 会话中途换目录_单个文件恢复_启动目录与子目录里的同名文件各自恢复_新建的删除_互不影响', async ({ page }) => {
+  const w = await mk(page, 'r31', { files: SUB_FILES });
+  const t1 = await turn(page, w, subSteps(w));
+  // 前置:场景真的成立 —— 三个文件已改,会话记录里 cwd 先是启动目录、之后变成了子目录
+  expect(disk(w, SUB_NAMES), '前置:这一轮改完之后的磁盘').toEqual(SUB_AFTER);
+  const cwds = cwdsOf(w);
+  expect(cwds[0], '前置:第一条带 cwd 的记录是启动目录').toBe(w.cwd);
+  expect(cwds, '前置:换目录之后记录里的 cwd 是子目录').toContain(path.join(w.cwd, 'sub'));
+  const r1 = await restoreFile(w, t1.uuid, w.abs('a.txt'));
+  expect([r1.status, r1.json], `启动目录里的 a.txt:${r1.text}`).toEqual([200, { ok: true, action: 'restored' }]);
+  expect(disk(w, SUB_NAMES), '只有启动目录的 a.txt 回到这一轮之前,同名的 sub/a.txt 与 new.txt 不动').toEqual({ ...SUB_AFTER, 'a.txt': 'orig-root\n' });
+  const r2 = await restoreFile(w, t1.uuid, w.abs('sub/a.txt'));
+  expect([r2.status, r2.json], `子目录里的 sub/a.txt:${r2.text}`).toEqual([200, { ok: true, action: 'restored' }]);
+  expect(disk(w, SUB_NAMES), 'sub/a.txt 回到这一轮之前,new.txt 不动').toEqual({ 'a.txt': 'orig-root\n', 'sub/a.txt': 'orig-sub\n', 'new.txt': 'new-file\n' });
+  const r3 = await restoreFile(w, t1.uuid, w.abs('new.txt'));
+  expect([r3.status, r3.json], `启动目录里新建的 new.txt:${r3.text}`).toEqual([200, { ok: true, action: 'deleted' }]);
+  expect(disk(w, SUB_NAMES), '三个文件都回到这一轮之前').toEqual(SUB_ORIG);
+});
+
+test('R32 会话中途换目录_后端没有这个会话的命令行进程_整轮还原的预演清单与还原结果与没换过目录时相同', async () => {
+  const w = mkOffline('r32', SUB_FILES);
+  // 会话由直接起的真实命令行跑出来(相当于在终端里跑的);跑完进程已退出,后端从未收到过这个会话的聊天请求,所以没有它的常驻进程
+  const t1 = await runCliTurn(w, subSteps(w));
+  expect(disk(w, SUB_NAMES), '前置:这一轮改完之后的磁盘').toEqual(SUB_AFTER);
+  const cwds = cwdsOf(w);
+  expect(cwds[0], '前置:第一条带 cwd 的记录是启动目录').toBe(w.cwd);
+  expect(cwds, '前置:换目录之后记录里的 cwd 是子目录').toContain(path.join(w.cwd, 'sub'));
+  expect(records(w).some((r) => r.type === 'file-history-snapshot' && r.messageId === t1.uuid), '前置:命令行为这条提问记了备份(提问编号 = 我们填的 uuid)').toBe(true);
+  const expectFiles = abs(w, SUB_NAMES);
+  const pv = await rewind(w, t1.uuid, { dryRun: true });
+  expect(pv.status, pv.text).toBe(200);
+  expect(pv.json.canRewind, '有备份').toBe(true);
+  expect([...pv.json.files].sort(), '清单恰好是这一轮改过的三个文件的绝对路径(启动目录下的 a.txt、sub/a.txt、new.txt),没有 sub/sub 之类的错路径').toEqual(expectFiles);
+  expect(pv.json.previewHash).toBe(previewHashOf(pv.json.files));
+  expect(disk(w, SUB_NAMES), '预演不得动文件').toEqual(SUB_AFTER);
+  const ok = await rewind(w, t1.uuid, { dryRun: false, expectedHash: pv.json.previewHash });
+  expect(ok.status, ok.text).toBe(200);
+  expect(ok.json.ok).toBe(true);
+  expect(ok.json.restored).toBe(true);
+  expect(ok.json.skippedLinks, '没有链接被跳过').toBe(0);
+  expect([...ok.json.files].sort(), 'files = 执行前预演的清单').toEqual(expectFiles);
+  expect(disk(w, SUB_NAMES), '三个文件回到这一轮之前,新建的 new.txt 不存在').toEqual(SUB_ORIG);
 });

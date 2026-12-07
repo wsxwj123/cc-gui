@@ -4,6 +4,7 @@ import { expect } from '@playwright/test';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { scene, startTurn, resultsSince, sleep } from '../../r225-native-perm/helpers/kit.mjs';
 import { claudeDir, homeDir, seedSession, encodeProjectDir, uniq, makeWorkspace, wsRoot, dataRoot } from '../../r225-native-perm/helpers/fixtures.mjs';
 import { sendPrompt } from '../../r225-native-perm/helpers/ui.mjs';
@@ -176,3 +177,96 @@ export const RESTORED = { 'a.txt': 'orig-a\n', 'd.txt': 'orig-d\n', 'n1.txt': nu
 export const ALL = Object.keys(AFTER_TWO);
 /** 对话框每一行(去掉空行与首尾空白)。 */
 export const linesOf = async (d) => (await d.innerText()).split('\n').map((s) => s.trim()).filter(Boolean);
+
+// ---------- 会话中途换目录(R31–R33)与「后端没有这个会话的命令行进程」 ----------
+// 场景:模型先 Bash `cd sub && pwd`,再用绝对路径改启动目录里的 a.txt、子目录里的同名 sub/a.txt,再新建启动目录里的 new.txt。
+// 命令行此后记录里的 cwd 变成子目录(下一轮 Bash pwd 仍是子目录);命令行备份登记里的路径以启动目录为基准。
+import { fakebinDir } from '../../r225-native-perm/helpers/fixtures.mjs';
+import { boot, openSession } from '../../r225-native-perm/helpers/ui.mjs';
+export const SUB_FILES = { 'a.txt': 'orig-root\n', 'sub/a.txt': 'orig-sub\n' };
+export const SUB_NAMES = ['a.txt', 'sub/a.txt', 'new.txt'];
+export const SUB_AFTER = { 'a.txt': 'new-root\n', 'sub/a.txt': 'new-sub\n', 'new.txt': 'new-file\n' };
+export const SUB_ORIG = { 'a.txt': 'orig-root\n', 'sub/a.txt': 'orig-sub\n', 'new.txt': null };
+export const subSteps = (w) => [
+  bash('cd sub && pwd'),
+  ...rEdit(w.abs('a.txt'), 'orig-root', 'new-root'),
+  ...rEdit(w.abs('sub/a.txt'), 'orig-sub', 'new-sub'),
+  write(w.abs('new.txt'), 'new-file\n'),
+];
+/** 会话记录里的 cwd 序列(按先后,去掉没有 cwd 的行)。 */
+export const cwdsOf = (w) => records(w).map((r) => r.cwd).filter(Boolean);
+
+/** 只在磁盘上建工作区与会话(不开页面),并按 files 落文件。返回值与 mk 的字段一致(没有 t0、n)。 */
+export function mkOffline(name, files) {
+  const s = seedSession(`${name}-${uniq('')}`);
+  for (const [rel, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(s.cwd, rel)), { recursive: true });
+    fs.writeFileSync(path.join(s.cwd, rel), content);
+  }
+  const w = { ...s };
+  w.hash = encodeProjectDir(w.cwd);
+  w.abs = (rel) => path.join(w.cwd, rel);
+  w.jsonl = path.join(claudeDir(), 'projects', w.hash, `${w.sid}.jsonl`);
+  w.historyDir = path.join(claudeDir(), 'file-history', w.sid);
+  return w;
+}
+/** 把会话在页面里打开(会话已在磁盘上)。 */
+export async function openOffline(page, w) {
+  await installSeen(page);
+  await boot(page);
+  await openSession(page, w);
+}
+function registerScript(mark, steps) {
+  const ctl = readCtl();
+  ctl.scripts = { ...(ctl.scripts || {}), [mark]: steps };
+  fs.mkdirSync(mockDir(), { recursive: true });
+  fs.writeFileSync(ctlFile(), JSON.stringify(ctl));
+}
+/**
+ * 不经后端、直接用开发包 query() 起真实命令行,续接会话 w、开启原生快照,跑完一轮(steps 为假模型要发的工具调用)后结束输入、等进程退出。
+ * 这相当于会话是在终端里跑出来的:事后后端里没有这个会话的任何命令行进程。
+ * 隔离:HOME / CLAUDE_CONFIG_DIR 指向套件的临时家目录;命令行经套件的 claude 垫片(模型接口只指向假接口);
+ * 整个进程套在 run.sh 写好的 sandbox.sb 里(禁止出站、不许写真实的 ~/.claude 等)。缺任何一样就报错、不退而求其次。
+ * 返回 { mark, text, uuid }(uuid 是这条提问在会话记录里的编号,由本函数给流式输入填入、命令行沿用)。
+ */
+export async function runCliTurn(w, steps) {
+  const root = dataRoot();
+  const sb = path.join(root, 'sandbox.sb');
+  const shim = path.join(fakebinDir(), 'claude');
+  if (!fs.existsSync(sb)) throw new Error(`做不到隔离:找不到套件的沙箱配置 ${sb},不直接起命令行`);
+  if (!fs.existsSync(shim)) throw new Error(`做不到隔离:找不到套件的 claude 垫片 ${shim},不直接起命令行`);
+  if (!fs.realpathSync(root).startsWith(fs.realpathSync(os.tmpdir()))) throw new Error(`做不到隔离:数据根不在系统临时目录下:${root}`);
+  const wrapper = path.join(root, 'cli-sandboxed.sh');
+  fs.writeFileSync(wrapper, `#!/bin/sh\nexec sandbox-exec -f '${sb}' '${shim}' "$@"\n`);
+  fs.chmodSync(wrapper, 0o755);
+  const mark = uniq('R228M');
+  registerScript(mark, steps);
+  const text = `${mark} 请按约定调用工具`;
+  const uuid = crypto.randomUUID();
+  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  let finish; const finished = new Promise((r) => { finish = r; });
+  async function* input() {
+    yield { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: w.sid };
+    await finished; // 收到本轮 result 之前不结束输入;结束后命令行自己退出
+  }
+  const home = homeDir();
+  let errText = '';
+  const q = query({ prompt: input(), options: {
+    cwd: w.cwd, resume: w.sid, enableFileCheckpointing: true, permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true,
+    pathToClaudeCodeExecutable: wrapper,
+    env: {
+      PATH: `${fakebinDir()}:${path.dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`,
+      HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: claudeDir(),
+      USER: process.env.USER || 'tester', LOGNAME: process.env.USER || 'tester', SHELL: '/bin/sh', LANG: 'en_US.UTF-8', TMPDIR: path.join(root, 'tmp'),
+    },
+    stderr: (d) => { errText += d; },
+  } });
+  const killer = setTimeout(() => { try { q.close(); } catch { /* */ } }, 150_000);
+  let result = null;
+  try {
+    for await (const m of q) { if (m && m.type === 'result') { result = m; finish(); } }
+  } finally { clearTimeout(killer); finish(); try { q.close(); } catch { /* */ } }
+  expect(result, `直接起的命令行应跑完一轮并给出 result。stderr:${errText.slice(0, 500)}`).toBeTruthy();
+  expect(result.is_error, `这一轮不应报错:${JSON.stringify(result).slice(0, 500)}`).toBe(false);
+  return { mark, text, uuid };
+}
