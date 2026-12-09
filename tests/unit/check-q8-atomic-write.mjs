@@ -81,6 +81,27 @@ const ALLOWLIST = new Set([
 ]);
 const TEMP_HINT = /tmp|temp|staging|partial/i;
 const CALL_RE = /\bwriteFile(?:Sync)?\(\s*([^,]+?)\s*,/g;
+// 文件句柄:`h = await open(路径, …)` / `h = await fsp.open(路径, …)`。句柄的 writeFile 第一个参数是内容,
+// 写到哪由打开时的路径决定:开在临时路径上(之后再改名)不算裸写;开在别的路径上,按那个路径记成裸写。
+const HANDLE_RE = /\b([A-Za-z_$][\w$]*)\s*=\s*await\s+(?:[\w$]+\.)*open\(\s*([^,)]+?)\s*[,)]/g;
+
+// 扫一个文件的正文,返回裸写点;rel 是相对仓库根的路径。
+function scanText(rel, text) {
+  const handles = new Map();
+  for (const m of text.matchAll(HANDLE_RE)) handles.set(m[1], m[2].trim());
+  const hits = [];
+  text.split('\n').forEach((line, i) => {
+    const t = line.trim();
+    if (t.startsWith('//') || t.startsWith('*')) return;
+    for (const m of t.matchAll(CALL_RE)) {
+      const recv = /([A-Za-z_$][\w$]*)\.$/.exec(t.slice(0, m.index));
+      const arg = recv && handles.has(recv[1]) ? handles.get(recv[1]) : m[1].trim();
+      if (TEMP_HINT.test(arg)) continue;
+      hits.push({ file: rel, line: i + 1, arg, key: `${rel}::${arg}` });
+    }
+  });
+  return hits;
+}
 
 function bareWrites() {
   const hits = [];
@@ -88,16 +109,7 @@ function bareWrites() {
     for (const f of fs.readdirSync(join(ROOT, dir))) {
       if (!f.endsWith('.js')) continue;
       const file = join(ROOT, dir, f);
-      const lines = fs.readFileSync(file, 'utf8').split('\n');
-      lines.forEach((line, i) => {
-        const t = line.trim();
-        if (t.startsWith('//') || t.startsWith('*')) return;
-        for (const m of t.matchAll(CALL_RE)) {
-          const arg = m[1].trim();
-          if (TEMP_HINT.test(arg)) continue;
-          hits.push({ file: relative(ROOT, file), line: i + 1, arg, key: `${relative(ROOT, file)}::${arg}` });
-        }
-      });
+      hits.push(...scanText(relative(ROOT, file), fs.readFileSync(file, 'utf8')));
     }
   }
   return hits;
@@ -117,6 +129,10 @@ await report.check('Q8-09d', '守卫自检:扫描器确实能看见同目录已�
   const hits = bareWrites();
   assert.ok(!hits.some((h) => h.file === 'server/services/usage-stats.js'), 'usage-stats 不该被判成裸写');
   assert.ok(!hits.some((h) => h.file === 'server/computer-use/cu-common.js'), 'cu-common 不该被判成裸写');
+  assert.ok(!hits.some((h) => h.file === 'server/services/rewind-points.js'), 'rewind-points 用句柄写临时文件再改名,不该被判成裸写');
+  // 句柄写法的判断本身:开在临时路径上不算裸写,开在目标路径上要算(防止将来改坏判断后静默放行)。
+  assert.equal(scanText('x.js', "h = await open(tmp, 'wx');\nawait h.writeFile(data, 'utf8');").length, 0, '句柄开在临时路径上不该算裸写');
+  assert.equal(scanText('x.js', "h = await fsp.open(target, 'w');\nawait h.writeFile(data, 'utf8');").length, 1, '句柄开在目标路径上应算裸写');
 });
 
 process.exit(report.finish());
