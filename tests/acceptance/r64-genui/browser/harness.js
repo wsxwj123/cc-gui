@@ -115,10 +115,9 @@ async function waitPortFree(port, timeoutMs = 60_000) {
 /** server/index.js 只在 listen 成功的回调里打印这一行:日志里有它,端口上那份后端才是自己起的。 */
 const READY_MARK = 'cc-gui server READY';
 /**
- * 本端口被占时后端日志里的两种写法:server/index.js 自己的 EADDRINUSE 分支「Port N already in use」;
- * 以及实际走到的那条——ws 库先把 http server 的 error 转发给没挂 error 监听的 WebSocketServer,
- * 抛出后被全局 uncaughtException 接住,打印「listen EADDRINUSE: address already in use <地址>:N」,
- * 进程不退出、也不监听。所以只能看日志认,不能等退出码。
+ * 本端口被占时后端日志里的写法(2026-12-08 起):server/index.js 先打印「[server] error (EADDRINUSE): listen EADDRINUSE:
+ * address already in use <地址>:N」,再打印「Port N already in use」,随后以退出码 1 退出。在那之前进程不退出、也不监听,
+ * 日志里只有前一种写法。两种写法都认;退出码只说明起不来、不说明原因,所以 waitHealthy 先按日志认「端口被占」,再看退出码。
  */
 const portTakenRe = (port) => new RegExp(`Port ${port} already in use|EADDRINUSE[^\\n]*:${port}\\b`);
 
