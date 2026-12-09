@@ -3,20 +3,20 @@
 #
 #   ./run-isolated.sh                  # 全量
 #   ./run-isolated.sh --grep 'TU-5'    # 额外参数原样转给 playwright
-#   TU_PORT=6712 ./run-isolated.sh     # 指定端口（默认从 6700 起挑空闲，避开 6677/6689）
+#   TU_PORT=6712 ./run-isolated.sh     # 指定端口（默认从 6700 起挑空闲，避开受保护端口）
 #
 # 为什么必须用脚本起实例：手工起很容易复制到别套件的启动命令（HOME/数据根不一样），
 # 或图省事复用一个早就跑着的旧实例 —— 那样跑出来的红全是假的。套件开跑前还会预检一次
 # （global-setup.mjs）。
 #
-# 端口：绝不用 6677 / 6689（用户正在用的实例）。
+# 端口：绝不用受保护端口 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799。
 set -euo pipefail
 
 SUITE="$(cd "$(dirname "$0")" && pwd)"
 WORKTREE="$(cd "$SUITE/../../.." && pwd)"
 ROOT="$SUITE/.artifacts/runtime-data"
 
-# 端口从 6700 起挑一个空闲的（避开用户实例 6677 / 6689；6700-6799 里都被占才退回随机高位端口）。
+# 端口从 6700 起挑一个空闲的（避开受保护端口 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799；6700-6799 里都被占才退回随机高位端口）。
 pick_port() {
   python3 - <<'PY'
 import socket
@@ -30,7 +30,7 @@ def free(port):
     finally:
         s.close()
 for port in range(6700, 6800):
-    if port in (6677, 6689):
+    if port in (6677, 6689, 6710, 8788, 8789, 8798, 8799):
         continue
     if free(port):
         print(port)

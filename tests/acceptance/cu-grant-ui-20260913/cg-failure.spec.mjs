@@ -51,7 +51,7 @@ function sha256(file) {
 }
 
 /**
- * 6700-6799 里挑一个当前空闲的端口(硬拒用户实例端口)。
+ * 6700-6799 里挑一个当前空闲的端口(硬拒受保护端口)。
  * 用 lsof 看有没有听众,不用"自己 bind 一下试试" —— node 的 net 默认带 SO_REUSEADDR,
  * 在 macOS 上对着别人的 0.0.0.0 绑定还能成功,探出来是假的(实测踩过)。
  * 从随机起点往后扫,降低与并行跑着的其它套件撞同一个端口的概率。
@@ -59,7 +59,7 @@ function sha256(file) {
 function pickFreePort() {
   const start = 6700 + Math.floor(Math.random() * 50);
   for (let port = start; port <= 6799; port += 1) {
-    if (port === 6677 || port === 6689) continue;
+    if ([6677, 6689, 6710, 8788, 8789, 8798, 8799].includes(port)) continue;
     const out = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8' });
     if (!String(out.stdout || '').trim()) return port;
   }

@@ -32,8 +32,8 @@ export function getRuntime() {
     throw new EnvironmentBlocked('BASE_URL must be loopback; remote instances are refused');
   }
   const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
-  if ([6677, 6689].includes(port)) {
-    throw new EnvironmentBlocked('ports 6677 and 6689 are the user instances; use the suite runner (run-isolated.sh)');
+  if ([6677, 6689, 6710, 8788, 8789, 8798, 8799].includes(port)) {
+    throw new EnvironmentBlocked('ports 6677/6689/6710/8788/8789/8798/8799 are protected; use the suite runner (run-isolated.sh)');
   }
   if (port < 6700) {
     throw new EnvironmentBlocked(`port ${port} is outside the reserved test range (6700+)`);

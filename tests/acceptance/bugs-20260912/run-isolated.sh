@@ -5,7 +5,7 @@
 #   ./run-isolated.sh --grep 'T-1'     # 额外参数原样转给 playwright
 #   BUGS_PORT=6750 ./run-isolated.sh   # 指定端口
 #
-# 端口：默认在 6700+ 里挑一个**当前空闲**的（避开用户正在用的 6677 / 6689）。
+# 端口：默认在 6700+ 里挑一个**当前空闲**的（避开受保护端口 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799）。
 # 为什么必须脚本起实例：手工起很容易复制到别套件的启动命令（HOME/数据根不一样），
 # 或图省事复用一个早就跑着的旧实例 —— 那样跑出来的红全是假的。
 set -euo pipefail
@@ -18,7 +18,7 @@ pick_port() {
   python3 - <<'PY'
 import socket
 for port in range(6700, 6800):
-    if port in (6677, 6689):
+    if port in (6677, 6689, 6710, 8788, 8789, 8798, 8799):
         continue
     s = socket.socket()
     try:
@@ -35,7 +35,7 @@ PY
 }
 
 PORT="${BUGS_PORT:-$(pick_port)}"
-[ "$PORT" != "6677" ] && [ "$PORT" != "6689" ] || { echo "拒绝使用用户实例端口 $PORT" >&2; exit 1; }
+case "$PORT" in 6677|6689|6710|8788|8789|8798|8799) echo "拒绝使用受保护端口 $PORT" >&2; exit 1 ;; esac
 
 # 夹具（会话 / 生图历史 / 大文件）——幂等，已存在就跳过。
 node "$SUITE/helpers/fixtures.mjs" >/dev/null

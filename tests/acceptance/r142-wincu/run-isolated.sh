@@ -9,7 +9,7 @@
 #   ./run-isolated.sh --platform win32 -g W-01         # 单条
 #
 # 端口政策(与既有套件**故意不同**):7200-7299。6700-6999 归另一个代理的 r140 套件,不抢;
-# 用户实例 6677 / 6689 硬拒。杀进程一律按记录下来的 pid。
+# 受保护端口 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799 硬拒。杀进程一律按记录下来的 pid。
 #
 # ⚠️ 前置(没做会红,不会静默跳过):本套件的实例必须用 --import helpers/win-preload.mjs 起,
 # 否则 process.platform 还是 darwin,win32 用例会报 ENVIRONMENT_BLOCKED。
@@ -36,7 +36,7 @@ pick_port() {
   local exclude=" $* "
   local port
   for port in $(seq 7200 7299); do
-    case "$port" in 6677|6689) continue ;; esac
+    case "$port" in 6677|6689|6710|8788|8789|8798|8799) continue ;; esac
     case "$exclude" in *" $port "*) continue ;; esac
     if ! lsof -nP -iTCP:"$port" -sTCP:LISTEN -t >/dev/null 2>&1; then echo "$port"; return 0; fi
   done
@@ -45,7 +45,7 @@ pick_port() {
 }
 
 API_PORT="${CGUI_TEST_API_PORT:-$(pick_port)}"
-case "$API_PORT" in 6677|6689) echo "拒绝使用用户实例端口 $API_PORT" >&2; exit 1 ;; esac
+case "$API_PORT" in 6677|6689|6710|8788|8789|8798|8799) echo "拒绝使用受保护端口 $API_PORT" >&2; exit 1 ;; esac
 UI_PORT=""
 if [ "$UI_MODE" = "on" ]; then UI_PORT="${CGUI_TEST_UI_PORT:-$(pick_port "$API_PORT")}"; fi
 

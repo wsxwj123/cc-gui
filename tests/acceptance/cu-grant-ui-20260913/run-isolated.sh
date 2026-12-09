@@ -11,7 +11,7 @@
 #   CU_SCREEN_SCOPE_OPTED_IN=1     主屏范围开关的用例(读屏要操作者明确同意)
 #   CU_ALLOW_FIXTURE=1 CU_ALLOW_INPUT=1  开临时 TextEdit 窗口/MCP 定向动作(CG-03/10/11)
 #
-# 端口:6700 起挑空闲,硬拒用户正在用的 6677 / 6689。杀进程一律按记录下来的 pid。
+# 端口:6700 起挑空闲,硬拒受保护端口 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799。杀进程一律按记录下来的 pid。
 set -euo pipefail
 
 SUITE="$(cd "$(dirname "$0")" && pwd)"
@@ -35,7 +35,7 @@ pick_port() {
   local exclude=" $* "
   local port
   for port in $(seq 6700 6799); do
-    case "$port" in 6677|6689) continue ;; esac
+    case "$port" in 6677|6689|6710|8788|8789|8798|8799) continue ;; esac
     case "$exclude" in *" $port "*) continue ;; esac
     if ! lsof -nP -iTCP:"$port" -sTCP:LISTEN -t >/dev/null 2>&1; then
       echo "$port"
@@ -47,11 +47,11 @@ pick_port() {
 }
 
 API_PORT="${CGUI_TEST_API_PORT:-$(pick_port)}"
-case "$API_PORT" in 6677|6689) echo "拒绝使用用户实例端口 $API_PORT" >&2; exit 1 ;; esac
+case "$API_PORT" in 6677|6689|6710|8788|8789|8798|8799) echo "拒绝使用受保护端口 $API_PORT" >&2; exit 1 ;; esac
 UI_PORT=""
 if [ "$UI_MODE" != "http" ]; then
   UI_PORT="${CGUI_TEST_UI_PORT:-$(pick_port "$API_PORT")}"
-  case "$UI_PORT" in 6677|6689) echo "拒绝使用用户实例端口 $UI_PORT" >&2; exit 1 ;; esac
+  case "$UI_PORT" in 6677|6689|6710|8788|8789|8798|8799) echo "拒绝使用受保护端口 $UI_PORT" >&2; exit 1 ;; esac
 fi
 
 mkdir -p "$ROOT/home" "$SUITE/.artifacts/logs"

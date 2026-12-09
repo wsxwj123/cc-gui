@@ -15,14 +15,14 @@ const realProjects = path.join(os.homedir(), '.claude', 'projects');
 
 function pickPort() {
   for (let p = 6700; p < 6800; p++) {
-    if (p === 6677 || p === 6689) continue;
+    if ([6677, 6689, 6710, 8788, 8789, 8798, 8799].includes(p)) continue;
     try { const s = net.createServer().listen(p, '127.0.0.1'); s.close(); return p; } catch {}
   }
   throw new Error('no free port 6700-6799');
 }
 
 const port = Number(process.env.USAGE_PORT || 0) || pickPort();
-if ([6677, 6689].includes(port)) throw new Error(`拒绝用户端口 ${port}`);
+if ([6677, 6689, 6710, 8788, 8789, 8798, 8799].includes(port)) throw new Error(`拒绝受保护端口 ${port}`);
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-usage-'));
 fs.mkdirSync(path.join(home, '.claude'), { recursive: true });

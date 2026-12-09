@@ -9,8 +9,8 @@ import base from '../../../client/vite.config.js';
 const apiPort = Number(process.env.CGUI_TEST_API_PORT || 0);
 const uiPort = Number(process.env.CGUI_TEST_UI_PORT || 0);
 if (!apiPort || !uiPort) throw new Error('CGUI_TEST_API_PORT / CGUI_TEST_UI_PORT 必须先设置(run-isolated.sh 负责)');
-if (apiPort === 6677 || apiPort === 6689 || uiPort === 6677 || uiPort === 6689) {
-  throw new Error('拒绝使用用户实例端口 6677 / 6689');
+if ([apiPort, uiPort].some((p) => [6677, 6689, 6710, 8788, 8789, 8798, 8799].includes(p))) {
+  throw new Error('拒绝使用受保护端口 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799');
 }
 
 export default {
