@@ -10,7 +10,7 @@ const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 export const worktree = path.resolve(process.env.WORKTREE || path.join(suiteDir, '..', '..', '..'));
 export const artifacts = path.join(suiteDir, '.artifacts');
 export const PORT_RANGE = [7200, 7299];
-export const FORBIDDEN = [6677, 6689];
+export const FORBIDDEN = [6677, 6689, 6710, 8788, 8789, 8798, 8799];
 
 export class EnvironmentBlocked extends Error {
   constructor(msg) { super(`ENVIRONMENT_BLOCKED: ${msg}`); this.name = 'EnvironmentBlocked'; }
@@ -20,7 +20,7 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function requirePort(envName, label) {
   const port = Number(process.env[envName] || 0);
   if (!port) throw new EnvironmentBlocked(`${envName} 未设置(用本套件的 run-isolated.sh 跑,它负责挑空闲端口)`);
-  if (FORBIDDEN.includes(port)) throw new EnvironmentBlocked(`端口 ${port} 是用户正在用的实例,硬拒`);
+  if (FORBIDDEN.includes(port)) throw new EnvironmentBlocked(`端口 ${port} 是受保护端口,硬拒`);
   if (port < PORT_RANGE[0] || port > PORT_RANGE[1]) {
     throw new EnvironmentBlocked(`端口 ${port} 不在本套件保留段 ${PORT_RANGE[0]}-${PORT_RANGE[1]}(${label};6700-6999 归 r140 的套件)`);
   }

@@ -6,7 +6,7 @@
 #   ./run-isolated.sh --real          # 真实数据口径(只读 ~/.claude/projects,函数级)
 #   SLOWLOAD_PORT=6750 ./run-isolated.sh
 #
-# 端口:默认在 6700-6799 里挑一个当前空闲的,**硬拒用户的 6677 / 6689**。
+# 端口:默认在 6700-6799 里挑一个当前空闲的,**硬拒受保护端口 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799**。
 # 为什么必须脚本起:手工起很容易把夹具 HOME / 索引目录 / 端口配串,跑出来的红全是假的。
 set -euo pipefail
 
@@ -19,7 +19,7 @@ pick_port() {
   python3 - <<'PY'
 import socket
 for port in range(6700, 6800):
-    if port in (6677, 6689):
+    if port in (6677, 6689, 6710, 8788, 8789, 8798, 8799):
         continue
     s = socket.socket()
     try:
@@ -43,7 +43,7 @@ if [ "${1:-}" = "--real" ]; then
 fi
 
 PORT="${SLOWLOAD_PORT:-$(pick_port)}"
-[ "$PORT" != "6677" ] && [ "$PORT" != "6689" ] || { echo "拒绝使用用户实例端口 $PORT" >&2; exit 1; }
+case "$PORT" in 6677|6689|6710|8788|8789|8798|8799) echo "拒绝使用受保护端口 $PORT" >&2; exit 1 ;; esac
 
 node "$SUITE/helpers/fixtures.mjs" > /dev/null
 

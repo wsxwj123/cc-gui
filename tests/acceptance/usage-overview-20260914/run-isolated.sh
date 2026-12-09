@@ -6,7 +6,7 @@
 #   ./run-isolated.sh --u9     # U9(回归既有三个套件;在 /tmp 复印件里跑,不动原目录)
 #   USAGE_PORT=6750 ./run-isolated.sh
 #
-# 端口:默认从 6700 起挑空闲,**硬拒用户正在用的 6677 / 6689**。
+# 端口:默认从 6700 起挑空闲,**硬拒受保护端口 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799**。
 # --ui 需要 client/dist 是**当前源码构建出来的**(ui-runtime.mjs 会预检,旧了直接报环境错):
 #   cd client && npx vite build
 # HOME:一律指到本套件 .artifacts/runtime-data/home*,绝不碰用户的 ~/.claude、~/.claude-gui。
@@ -21,7 +21,7 @@ pick_port() {
   python3 - <<'PY'
 import socket
 for port in range(6700, 6800):
-    if port in (6677, 6689):
+    if port in (6677, 6689, 6710, 8788, 8789, 8798, 8799):
         continue
     s = socket.socket()
     try:
@@ -38,10 +38,7 @@ PY
 }
 
 PORT="${USAGE_PORT:-$(pick_port)}"
-if [ "$PORT" = "6677" ] || [ "$PORT" = "6689" ]; then
-  echo "拒绝使用用户实例端口 $PORT" >&2
-  exit 1
-fi
+case "$PORT" in 6677|6689|6710|8788|8789|8798|8799) echo "拒绝使用受保护端口 $PORT" >&2; exit 1 ;; esac
 
 cd "$WORKTREE"
 mkdir -p "$ROOT"

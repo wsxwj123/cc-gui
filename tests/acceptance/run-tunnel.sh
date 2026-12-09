@@ -84,7 +84,7 @@ if [ -z "$PORT" ]; then
   tail -30 "$SRV_LOG" >&2
   exit 1
 fi
-[ "$PORT" = "6677" ] && { echo "绝不许用 6677" >&2; exit 1; }
+case "$PORT" in 6677|6689|6710|8788|8789|8798|8799) echo "拒绝使用受保护端口 $PORT" >&2; exit 1 ;; esac
 export CGUI_TEST_PORT="$PORT" TUNNEL_HOSTNAME
 echo "测试 server:127.0.0.1:$PORT / LAN 也可达(PID $SRV_PID)。生产 6677 全程不触碰。"
 

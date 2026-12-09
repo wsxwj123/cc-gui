@@ -21,7 +21,7 @@ export class EnvironmentBlocked extends Error {
 export function resolvePort() {
   const port = Number(process.env.SLOWLOAD_PORT || 0);
   if (!port) throw new EnvironmentBlocked('SLOWLOAD_PORT 未设置(用 run-isolated.sh 跑,它负责挑空闲端口)');
-  if ([6677, 6689].includes(port)) throw new EnvironmentBlocked(`端口 ${port} 是用户实例,拒用`);
+  if ([6677, 6689, 6710, 8788, 8789, 8798, 8799].includes(port)) throw new EnvironmentBlocked(`端口 ${port} 是受保护端口,拒用`);
   if (port < 6700 || port > 6999) throw new EnvironmentBlocked(`端口 ${port} 不在保留测试段 6700-6999`);
   return port;
 }

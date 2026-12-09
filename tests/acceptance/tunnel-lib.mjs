@@ -15,8 +15,8 @@ export const TUNNEL = process.env.TUNNEL_HOSTNAME || 'tunnel.example.com';
 export const PORT = Number(process.env.CGUI_TEST_PORT || '');
 export const PASSWORD = process.env.CGUI_TEST_PASSWORD || null;
 
-if (!PORT || PORT === 6677) {
-  console.error('需要环境变量 CGUI_TEST_PORT,且绝不能是 6677(生产实例)。请用 run-tunnel.sh 入口。');
+if (!PORT || [6677, 6689, 6710, 8788, 8789, 8798, 8799].includes(PORT)) {
+  console.error('需要环境变量 CGUI_TEST_PORT,且不能是受保护端口(6677/6689/6710/8788/8789/8798/8799)。请用 run-tunnel.sh 入口。');
   process.exit(2);
 }
 
