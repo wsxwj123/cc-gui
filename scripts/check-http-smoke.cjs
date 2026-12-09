@@ -1,10 +1,18 @@
 #!/usr/bin/env node
 
 const { spawn } = require('node:child_process');
-const { existsSync } = require('node:fs');
+const { existsSync, mkdtempSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
 const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
 
 const root = process.cwd();
+// 被测后端放在临时家目录里跑,不碰真实的 ~/.claude、~/.claude-gui:后端启动时会清理电脑操控的授权文件,
+// 而授权文件按登录用户的家目录定位(os.userInfo().homedir,不看 HOME),只设 HOME 挡不住,
+// 要用预加载把取家目录的两个函数也指到临时目录。--import 传文件 URL,Windows 的盘符路径才认。
+const PRELOAD = pathToFileURL(join(root, 'tests', 'unit', 'q8-helpers', 'cu-preload.mjs')).href;
+// 不含受保护端口 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799。
+const PORTS = [6686, 6687, 6688, 6690, 6691];
 
 function waitForReady(child, timeoutMs) {
   return new Promise((resolve, reject) => {
@@ -30,13 +38,19 @@ function waitForReady(child, timeoutMs) {
   });
 }
 
-async function spawnServer() {
+async function spawnServer(home) {
   let lastError = null;
-  for (const port of [6686, 6687, 6688, 6689, 6690]) {
-    const child = spawn(process.execPath, ['server/index.js'], {
+  const inherited = { ...process.env };
+  for (const k of Object.keys(inherited)) if (k.startsWith('ANTHROPIC_')) delete inherited[k];
+  for (const k of ['CLAUDE_CONFIG_DIR', 'CGUI_WATCHDOG', 'CGUI_TAURI']) delete inherited[k];
+  for (const port of PORTS) {
+    const child = spawn(process.execPath, ['--import', PRELOAD, 'server/index.js'], {
       cwd: root,
       env: {
-        ...process.env,
+        ...inherited,
+        HOME: home,
+        USERPROFILE: home,
+        CU_TEST_HOME: home,
         PORT: String(port),
         HOST: '127.0.0.1',
         CGUI_DISABLE_FILE_WATCHER: '1',
@@ -70,7 +84,21 @@ async function fetchText(url, timeoutMs) {
 }
 
 async function main() {
-  const { child, port } = await spawnServer();
+  const home = mkdtempSync(join(tmpdir(), 'cgui-smoke-'));
+  try {
+    await smoke(home);
+  } finally {
+    // 后端刚被结束时可能还在往临时目录写,删除失败只提示、不改变冒烟结论。
+    try {
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (error) {
+      console.error(`[http-smoke] 临时家目录没删掉,可手动删除:${home}(${error.message})`);
+    }
+  }
+}
+
+async function smoke(home) {
+  const { child, port } = await spawnServer(home);
 
   try {
     const baseUrl = `http://127.0.0.1:${port}`;
