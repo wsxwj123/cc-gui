@@ -12,6 +12,10 @@ const fakeB = () => {
   return { bin: p, log };
 };
 const pidsOf = (log) => lines(log).map((l) => Number(l.split(' ')[0])).filter(Boolean);
+// 「由这次请求引起的」B 进程:命令列表与工具清单对应参数里带 --input-format 的,插件内容对应参数里带 plugin details 的;
+// 后端自己起的其他调用(参数为 mcp list、--version、--help 等)不算。日志行格式:「<进程号> <参数…>」。
+const CAUSED = { commands: /--input-format/, tools: /--input-format/, plugin: /plugin details/ };
+const entriesOf = (log) => lines(log).map((l) => ({ pid: Number(l.split(' ')[0]), args: l.slice(l.indexOf(' ') + 1) })).filter((e) => e.pid);
 
 test.describe('假命令行 A:一启动就以非零码退出', () => {
   let A; let ws;
@@ -75,10 +79,11 @@ for (const [name, ms, lo, hi] of [['commands', 8000, 7000, 12000], ['tools', 150
       expect.soft(got).toBe('CLI_TIMEOUT');
       if (name === 'commands') expect.soft([...new Set((r.body.commands || []).map((x) => x.source))], '兜底只有内置').toEqual(['builtin']);
       await sleep(6000);
-      const mine = pidsOf(log).filter((p) => !known.has(p));
-      expect.soft(mine.length > 0, '这次请求应拉起过 B(否则本条验证不成立)').toBe(true);
-      expect.soft(mine.filter(alive), `响应后 6 秒内 B 进程应都已退出`).toEqual([]);
-      for (const p of mine) if (alive(p)) { try { process.kill(p, 'SIGKILL'); } catch { /* 已退出 */ } }
+      const fresh = entriesOf(log).filter((e) => !known.has(e.pid));
+      const mine = fresh.filter((e) => CAUSED[name].test(e.args));
+      expect.soft(mine.length > 0, `这次请求应拉起过带 ${CAUSED[name]} 参数的 B(否则本条验证不成立);日志里新增的参数:${JSON.stringify(fresh.map((e) => e.args.slice(0, 120)))}`).toBe(true);
+      expect.soft(mine.filter((e) => alive(e.pid)).map((e) => `${e.pid} ${e.args.slice(0, 120)}`), `响应后 6 秒内由这次请求引起的 B 进程应都已退出`).toEqual([]);
+      for (const e of fresh) if (alive(e.pid)) { try { process.kill(e.pid, 'SIGKILL'); } catch { /* 已退出 */ } }
     } finally { stopBackend(b); }
   });
 }

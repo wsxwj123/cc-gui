@@ -2,7 +2,7 @@
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { HOME, MCP_LOG, HOOK_LOG, APIKEY_LOG, mkWorkspace, getCommands, getAgents, getTools, getPlugin, sha, lines, listTree, upstreamRequests, sleep, put, md, uniq } from './helpers/lib.mjs';
+import { HOME, UPSTREAM_LOG, MCP_LOG, HOOK_LOG, APIKEY_LOG, mkWorkspace, getCommands, getAgents, getTools, getPlugin, sha, lines, listTree, sleep, put, md, uniq } from './helpers/lib.mjs';
 
 const names = (b) => (b.commands || []).map((c) => c.name);
 const bySource = (b, s) => (b.commands || []).filter((c) => c.source === s);
@@ -35,11 +35,14 @@ test('T05 配置不变连续读两次命令列表:第二次 1 秒内返回、ori
   expect(r2.body.native && r2.body.native.origin).toBe('cache');
 });
 
+// 只数对话请求(POST /v1/messages,不含 /v1/messages/count_tokens):假上游日志行形如「requests POST /v1/messages stream=...」
+const chatRequests = () => lines(UPSTREAM_LOG).filter((l) => /requests POST \/v1\/messages(\s|$)/.test(l)).length;
+
 test('T06 读四个列表不发对话请求、不新增会话记录、不在工作区写文件', async () => {
   const ws = mkWorkspace('t06', { approveMcp: true });
   const projects = path.join(HOME, '.claude', 'projects');
   await sleep(1000);
-  const before = { up: upstreamRequests(), sessions: listTree(projects), wsFiles: listTree(ws) };
+  const before = { up: chatRequests(), sessions: listTree(projects), wsFiles: listTree(ws) };
   const rs = {
     commands: await getCommands({ cwd: ws }),
     agents: await getAgents({ cwd: ws }),
@@ -48,7 +51,7 @@ test('T06 读四个列表不发对话请求、不新增会话记录、不在工�
   };
   await sleep(2000);
   for (const [k, r] of Object.entries(rs)) expect.soft(r.status, `${k} 应返回 200(否则本条验证不成立)`).toBe(200);
-  expect.soft(upstreamRequests() - before.up, '假上游新收到的请求数').toBe(0);
+  expect.soft(chatRequests() - before.up, '假上游新收到的对话请求数(POST /v1/messages,不含 count_tokens)').toBe(0);
   expect.soft(listTree(projects), '会话记录目录不应新增文件').toEqual(before.sessions);
   expect.soft(listTree(ws), '工作区文件列表不应变').toEqual(before.wsFiles);
 });
