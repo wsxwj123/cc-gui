@@ -737,8 +737,8 @@ await check('§5.6 四条 import 逐字在场(两个新组件 + hook + 三个斜
 await check('§5.6 过滤改为调用共享函数:const filteredCommands = filterSlashCommands(commands, text, isAnthropic)', () => {
   assert.match(C, /const filteredCommands = filterSlashCommands\(commands, text, isAnthropic\)/);
 });
-await check('§5.6 拉取改为 fetchSlashCommands(cwd),effect 依赖仍是 }, [sessionId])', () => {
-  assert.match(C, /fetchSlashCommands\(cwd\)/);
+await check('§5.6 拉取改为共享的 fetchSlashCommands,首参是 cwd(r229 起后面可带选项参数),effect 依赖仍是 }, [sessionId])', () => {
+  assert.match(C, /fetchSlashCommands\(cwd[),]/, 'ChatInput 应调用共享的 fetchSlashCommands,首参是 cwd');
   assert.match(C, /\}, \[sessionId\]\)/, '拉取 effect 的依赖不许改');
 });
 await check('§5.6/M31 selectCommand 仍在,块内含 slashBlocked(cmd, isAnthropic) 与 setHistoryCursor(-1)', () => {
