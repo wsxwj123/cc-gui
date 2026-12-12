@@ -4,6 +4,30 @@ import { X, Plus, Trash2, RefreshCw, ExternalLink, ArrowLeft, Search, ChevronRig
 import { BUILTIN_MCP_SERVERS, findBuiltinMcp } from '../utils/builtinMcpServers.js';
 import { openExternalUrl } from '../utils/openExternal.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
+import { useStore } from '../stores/sessionStore.js';
+
+// r229:编辑现有服务器时的工具清单(GET /api/mcp/:name/tools,接口文件 2.3)。命令行按工作区读配置,
+// 所以必须带当前选中工作区的 cwd;当前会话属于这个工作区时再带 sessionId(后端优先借这个会话进程)。
+// 返回 { kind:'list'|'message'|'error', text, tools };文字照实显示,不把失败显示成空清单。
+const TOOL_STATUS_TEXT = {
+  'needs-session': '在这个工作区发一条消息后可查看',
+  'needs-auth': '这个服务器需要授权(needs-auth):在服务器卡片上点「登录」完成授权后再查看。',
+  disabled: '这个服务器已停用(disabled),命令行不会启动它;启用后再查看。',
+};
+function toolsViewOf(status, d) {
+  if (status !== 200) return { kind: 'error', text: (typeof d?.error === 'string' && d.error) || `读取失败(HTTP ${status})` };
+  if (d?.status === 'connected' && Array.isArray(d.tools)) return { kind: 'list', tools: d.tools };
+  if (d?.status === 'failed') return { kind: 'error', text: (typeof d.error === 'string' && d.error.trim()) || '连接失败,命令行没有给出原因' };
+  const base = TOOL_STATUS_TEXT[d?.status] || `状态:${String(d?.status || '未知')}`;
+  const extra = typeof d?.error === 'string' && d.error.trim() && d.status !== 'needs-session' ? `\n${d.error.trim()}` : '';
+  return { kind: 'message', text: base + extra };
+}
+// 工具注解 → 小标签(原生只给名字与注解,不给说明)
+const toolAnnotationTags = (t) => [
+  t.readOnly === true && '只读',
+  t.destructive === true && '破坏性',
+  t.openWorld === true && '访问外部',
+].filter(Boolean);
 
 // MCP 服务器 添加/编辑 表单(模态)。
 //  - editing=null → 新增;editing={name} → 编辑(挂载时拉 /config 回填)。
@@ -53,6 +77,14 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
   // 走 SDK disallowedTools)。解决 paper-search 这类一 server 十几工具、模型乱选 crossref 的噪音。
   const [toolsState, setToolsState] = useState({ open: false, loading: false, list: null, err: '', note: '' });
   const [toolsBusy, setToolsBusy] = useState(''); // 正在切换的工具名(防重复点)
+  const toolsCwd = useStore((s) => s.selectedProject?.path) || '';
+  const toolsSessionId = useStore((s) => {
+    const ss = s.selectedSession;
+    const sp = s.selectedProject;
+    if (!ss?.sessionId || !sp) return '';
+    const same = (ss.projectHash && sp.hash && ss.projectHash === sp.hash) || (ss.projectPath && sp.path && ss.projectPath === sp.path);
+    return same ? ss.sessionId : '';
+  });
   const [tplMeta, setTplMeta] = useState(null); // 选模板后的提示:{ note, needsArg, repo, docs }
   // uvx 型模板(Fetch / Paper Search)需要本机有 uv。选中时实时检测,缺失则内联引导安装。
   const [uvStatus, setUvStatus] = useState('idle'); // idle|checking|ok|missing|launched
@@ -194,16 +226,29 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
   const addHeader = () => setHeaderRows((rows) => [...rows, { k: '', v: '' }]);
   const delHeader = (i) => setHeaderRows((rows) => rows.filter((_, idx) => idx !== i));
 
-  const loadTools = async () => {
+  const loadTools = async (refresh = false) => {
+    // 编辑:按已配置的 server 名、当前选中工作区查;没有选中工作区不发请求。
+    if (isEdit && !toolsCwd) {
+      setToolsState({ open: true, loading: false, list: null, err: '', note: '选择一个工作区后可查看工具' });
+      return;
+    }
     setToolsState((s) => ({ ...s, open: true, loading: true, err: '', note: '' }));
     try {
-      // 编辑:按已配置的 server 名查;添加:按表单草稿配置直接握手预览(添加前就能看到工具清单)。
-      const r = isEdit
-        ? await fetch(`/api/mcp/${encodeURIComponent(editing.name)}/tools`)
-        : await fetch('/api/mcp/preview-tools', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ transport, commandLine, env: Object.fromEntries(envRows.filter((x) => x.k.trim()).map((x) => [x.k.trim(), x.v ?? ''])) }),
-          });
+      if (isEdit) {
+        const params = [`cwd=${encodeURIComponent(toolsCwd)}`];
+        if (toolsSessionId) params.push(`sessionId=${encodeURIComponent(toolsSessionId)}`);
+        if (refresh) params.push('refresh=1');
+        const r = await fetch(`/api/mcp/${encodeURIComponent(editing.name)}/tools?${params.join('&')}`);
+        const d = await r.json().catch(() => ({}));
+        const v = toolsViewOf(r.status, d);
+        setToolsState({ open: true, loading: false, list: v.kind === 'list' ? v.tools : null, err: v.kind === 'error' ? v.text : '', note: v.kind === 'message' ? v.text : '' });
+        return;
+      }
+      // 添加:按表单草稿配置直接握手预览(添加前就能看到工具清单)。
+      const r = await fetch('/api/mcp/preview-tools', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transport, commandLine, env: Object.fromEntries(envRows.filter((x) => x.k.trim()).map((x) => [x.k.trim(), x.v ?? ''])) }),
+      });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || `${r.status}`);
       setToolsState({ open: true, loading: false, list: d.tools, err: '', note: d.note || '' });
@@ -211,6 +256,11 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
       setToolsState({ open: true, loading: false, list: null, err: e.message, note: '' });
     }
   };
+  // 打开编辑表单即读工具清单;切换工作区或会话后重读。读取时命令行只启动这一个服务器(与在该工作区发第一条消息时相同)。
+  useEffect(() => {
+    if (isEdit) loadTools();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isEdit, editing?.name, toolsCwd, toolsSessionId]);
   // 切换单个工具启用态 → 即时 PUT 保存该 server 的禁用清单(独立于配置保存,下个回合生效)。
   const toggleTool = async (toolName, nextEnabled) => {
     if (toolsBusy) return;
@@ -515,27 +565,32 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                 <div className="flex items-center gap-2">
                   <span className={labelCls}>工具</span>
                   {!toolsState.open && (
-                    <button onClick={loadTools}
+                    <button onClick={() => loadTools()}
                       className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded text-accent hover:bg-accent/10">
                       <RefreshCw size={11} />{isEdit ? '查看工具（可单独启用/禁用）' : '查看工具（按当前配置连一次预览）'}
                     </button>
                   )}
                   {toolsState.open && !toolsState.loading && (
-                    <button onClick={loadTools} className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-accent" title="刷新">
+                    <button onClick={() => loadTools(true)} className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-accent" title="刷新(重新连接读取)">
                       <RefreshCw size={12} />
                     </button>
                   )}
                 </div>
                 {toolsState.loading && <div className={hintCls}>正在连接 server 拉取工具清单…（约几秒)</div>}
-                {toolsState.err && <div className="text-[11px] text-error">{toolsState.err}</div>}
-                {toolsState.note && <div className={hintCls}>{toolsState.note}</div>}
+                {toolsState.err && <div className="text-[11px] text-error whitespace-pre-wrap break-all">{toolsState.err}</div>}
+                {toolsState.note && <div className={`${hintCls} whitespace-pre-wrap break-all`}>{toolsState.note}</div>}
                 {toolsState.open && !toolsState.loading && Array.isArray(toolsState.list) && (
                   <div className="max-h-[220px] overflow-y-auto rounded-lg border border-canvas-deep divide-y divide-canvas-deep/60">
                     {toolsState.list.length === 0 && <div className="px-3 py-2 text-[11px] text-ink-faint">该 server 未暴露工具。</div>}
                     {toolsState.list.map((t) => (
                       <div key={t.name} className="flex items-start gap-2 px-3 py-1.5">
                         <div className="flex-1 min-w-0">
-                          <div className="text-[12px] font-mono text-ink truncate">{t.name}</div>
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span className={`text-[12px] font-mono truncate ${t.enabled === false ? 'text-ink-faint' : 'text-ink'}`}>{t.name}</span>
+                            {toolAnnotationTags(t).map((tag) => (
+                              <span key={tag} className="shrink-0 text-[9.5px] px-1 py-px rounded bg-canvas-deep text-ink-faint font-body">{tag}</span>
+                            ))}
+                          </div>
                           {t.description && <div className="text-[10px] text-ink-faint leading-snug line-clamp-2">{t.description}</div>}
                         </div>
                         {isEdit && (

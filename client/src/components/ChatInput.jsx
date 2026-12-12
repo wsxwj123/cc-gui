@@ -19,7 +19,7 @@ import { attachmentBlockReason, buildAttachmentMessage, pendingAttachment, uploa
 import { attachmentNoVision } from '../../../server/utils/vision-capability.js';
 import { PendingAttachmentList } from './PendingAttachmentList.jsx';
 import { listboxKeyAction, listboxOpenIndex } from '../utils/listboxKeyboard.js';
-import { filterSlashCommands, slashBlocked, fetchSlashCommands } from '../utils/slashCommands.js';
+import { filterSlashCommands, slashBlocked, fetchSlashCommands, retryIfStale } from '../utils/slashCommands.js';
 import { SlashCommandMenu } from './SlashCommandMenu.jsx';
 import { useAtRef } from '../hooks/useAtRef.js';
 import { AtRefPanel } from './AtRefPanel.jsx';
@@ -715,28 +715,46 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
 
   // Refresh slash commands whenever the model/provider may have changed
   // (re-fetch on focus so cc switch picks up without page reload).
+  // r229:带上本窗格的会话编号(后端据此列出这个会话进程里的 MCP 提示命令);输入框开头敲出「/」
+  // (打开菜单)时也重取一次,会话进程是发第一条消息后才起的,挂载时取的列表里还没有这些条目。
+  // 后端返回旧值(native.stale)时 3 秒后再取一次(retryIfStale),重取的那次不再接着重取。
+  const [slashNative, setSlashNative] = useState(null);
+  const loadCommandsRef = useRef(null);
   useEffect(() => {
     let cancelled = false;
-    const load = () => {
+    let seq = 0; // 只认最后一次发出的请求:先发的晚到时不覆盖后发的
+    let retryTimer = null;
+    const load = (allowRetry = true) => {
       // 项目级命令按当前窗格会话的项目 cwd 扫描(同 @ 引用面板的快照口径:
       // 优先本窗格会话,回落全局选中项目,per-pane 不串扰)
       const st = useStore.getState();
       const pane = (st.paneSessions || []).find((x) => x?.sessionId && x.sessionId === sessionId);
       const cwd = (pane || st.selectedSession)?.projectPath || st.selectedProject?.path || '';
-      fetchSlashCommands(cwd)
+      const mine = ++seq;
+      fetchSlashCommands(cwd, { sessionId: sessionId || undefined })
         .then((d) => {
-          if (cancelled) return;
+          if (cancelled || mine !== seq) return;
           setCommands(d.commands);
           setProvider(d.provider);
           setIsAnthropic(d.isAnthropic);
+          setSlashNative(d.native || null);
+          if (allowRetry) { clearTimeout(retryTimer); retryTimer = retryIfStale(d, () => load(false)); }
         })
         .catch(() => {});
     };
+    loadCommandsRef.current = load;
     load();
     const onFocus = () => load();
     window.addEventListener('focus', onFocus);
-    return () => { cancelled = true; window.removeEventListener('focus', onFocus); };
+    return () => {
+      cancelled = true;
+      clearTimeout(retryTimer);
+      loadCommandsRef.current = null;
+      window.removeEventListener('focus', onFocus);
+    };
   }, [sessionId]); // 会话切换 → cwd 可能变 → 重取项目级命令
+  const slashTyped = text.startsWith('/');
+  useEffect(() => { if (slashTyped) loadCommandsRef.current?.(); }, [slashTyped]);
 
   // Auto-resize textarea. When empty, pin to a single line: an empty textarea's
   // scrollHeight still counts the (long, wrappable) placeholder, so in a narrow
@@ -1048,6 +1066,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             selectedIndex={selectedIndex}
             provider={provider}
             isAnthropic={isAnthropic}
+            native={slashNative}
             onPick={selectCommand}
           />
         )}

@@ -1,19 +1,25 @@
 import React from 'react';
-import { Terminal, Wrench, Puzzle, Folder } from './Icon.jsx';
-import { slashBlocked } from '../utils/slashCommands.js';
+import { Terminal, Wrench, Puzzle, Folder, Plug } from './Icon.jsx';
+import { slashBlocked, slashNativeNotice } from '../utils/slashCommands.js';
 
+// 图标与来源标签都按每条命令的 source(后端命令列表接口给出,取值见接口文件 2.1);
+// 常量名沿用 TYPE_*(单测 check-r97-home-slash 按名字锁定)。未知来源按「其他」显示。
 const TYPE_ICONS = {
   builtin: Terminal,
-  skill: Wrench,
-  plugin: Puzzle,
+  user: Wrench,
   project: Folder,
+  plugin: Puzzle,
+  mcp: Plug,
+  other: Terminal,
 };
 
 const TYPE_LABELS = {
   builtin: '内置',
-  skill: '技能',
+  user: '个人',
+  project: '工作区',
   plugin: '插件',
-  project: '项目',
+  mcp: 'MCP',
+  other: '其他',
 };
 
 // className 默认值 = 会话内输入框的弹出方向(向上)。首页 composer 垂直居中,向上会被
@@ -23,9 +29,11 @@ export function SlashCommandMenu({
   selectedIndex = 0,
   provider = 'Anthropic',
   isAnthropic = true,
+  native = null,
   onPick,
   className = 'glass-popover absolute bottom-full left-0 right-0 mb-3 max-h-80 overflow-y-auto z-30 animate-glass-rise',
 }) {
+  const notice = slashNativeNotice(native);
   return (
     <div className={className}>
       <div className="px-3 py-2 text-[10px] text-ink-muted uppercase tracking-wider font-body border-b border-white/20 flex items-center justify-between">
@@ -34,8 +42,13 @@ export function SlashCommandMenu({
           {commands.length} 个 · {provider}{!isAnthropic && ' (cc switch)'}
         </span>
       </div>
+      {notice && (
+        <div role="status" className="px-3 py-1.5 text-[10.5px] leading-snug text-warning bg-warning/10 border-b border-white/20 font-body break-words">
+          {notice}
+        </div>
+      )}
       {commands.slice(0, 50).map((c, i) => {
-        const Icon = TYPE_ICONS[c.type] || Terminal;
+        const Icon = TYPE_ICONS[c.source] || Terminal;
         const blocked = slashBlocked(c, isAnthropic);
         const partial = c.requiresAnthropic === 'partial' && !isAnthropic;
         const interactiveOnly = !!c.interactiveOnly;
@@ -78,7 +91,7 @@ export function SlashCommandMenu({
               </span>
             )}
             <span className="text-[9px] px-1 py-0.5 bg-canvas-deep text-ink-ghost rounded font-mono shrink-0">
-              {TYPE_LABELS[c.type] || c.type}
+              {TYPE_LABELS[c.source] || TYPE_LABELS.other}
             </span>
           </button>
         );
