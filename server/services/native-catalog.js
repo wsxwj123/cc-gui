@@ -701,15 +701,19 @@ export function createNativeCatalog(overrides = {}) {
     try { return (await fsp.stat(path.join(d.home(), '.claude', 'plugins', 'installed_plugins.json'))).mtimeMs; } catch { return null; }
   }
 
-  /** execFile 直接起命令行(无 shell、Windows 不经 cmd.exe);到时限杀进程树。不拒绝,结果里带 error / timedOut。 */
-  function execDetails(cli, name, deadline) {
+  /**
+   * execFile 直接起命令行(无 shell、Windows 不经 cmd.exe);到时限杀进程树。不拒绝,结果里带 error / timedOut。
+   * cwd 固定为中立目录(安全审计修复二):不给就继承后端进程的当前目录,那里的 .claude/settings.json 会被读;
+   * 这个子命令还会带凭证发一次 count_tokens 请求(统计插件的常驻 token)。
+   */
+  function execDetails(cli, name, cwd, deadline) {
     return new Promise((resolve) => {
       let child = null;
       let timedOut = false;
       let timer = null;
       try {
         child = d.execFile(cli, pluginDetailsArgs(name), {
-          shell: false, windowsHide: true, env: d.env(), encoding: 'utf8', maxBuffer: 2 * 1024 * 1024,
+          cwd, shell: false, windowsHide: true, env: d.env(), encoding: 'utf8', maxBuffer: 2 * 1024 * 1024,
         }, (error, stdout, stderr) => {
           clearTimeout(timer);
           if (child?.pid) watchExit(child.pid, timedOut);
@@ -737,7 +741,9 @@ export function createNativeCatalog(overrides = {}) {
     try {
       const cli = safeResolveCli();
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
-      const r = await execDetails(cli, name, deadline);
+      // 中立目录不可用 → CLI_UNAVAILABLE(prepareNeutralDir 抛出),不起进程,也不退回继承后端的当前目录
+      const cwd = d.neutralDir();
+      const r = await execDetails(cli, name, cwd, deadline);
       if (r.timedOut) throw timeoutError(d.pluginTimeoutMs);
       const err = r.error;
       // 起不来:文件不存在、不能执行(Node 的起进程错误带 syscall 'spawn …')

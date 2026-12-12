@@ -521,6 +521,30 @@ await check('K1 插件名不合规 → 400 INVALID_INPUT,不起命令行;合规 
   assert.equal(r.raw.includes('Component inventory'), true);
   assert.equal(r.native.origin, 'probe');
 });
+await check('K1c 插件详情进程的 cwd 固定为中立目录;中立目录不可用 → CLI_UNAVAILABLE,不起进程', async () => {
+  const exec = makeExec(() => ({ stdout: E5 }));
+  const { cat } = mk({ exec });
+  await cat.readPluginDetails('r229plug');
+  assert.equal(exec.calls[0].opts.cwd, NEUTRAL);
+  // 不替换中立目录:用取数层自己的 <家目录>/.claude-gui/native-catalog
+  const home = path.join(ROOT, 'home-plugin-cwd');
+  fs.mkdirSync(home, { recursive: true });
+  const exec2 = makeExec(() => ({ stdout: E5 }));
+  await mk({ exec: exec2, home: () => home, defaultNeutral: true }).cat.readPluginDetails('r229plug');
+  assert.equal(exec2.calls[0].opts.cwd, path.join(home, '.claude-gui', 'native-catalog'));
+  // 中立目录是链接(不合格)
+  const homeBad = path.join(ROOT, 'home-plugin-cwd-bad');
+  fs.mkdirSync(path.join(homeBad, '.claude-gui'), { recursive: true });
+  fs.symlinkSync(NEUTRAL, path.join(homeBad, '.claude-gui', 'native-catalog'));
+  const exec3 = makeExec(() => ({ stdout: E5 }));
+  const e = await mk({ exec: exec3, home: () => homeBad, defaultNeutral: true }).cat.readPluginDetails('r229plug').catch((x) => x);
+  assert.deepEqual([e.code, e.status], ['CLI_UNAVAILABLE', 503]);
+  assert.equal(exec3.calls.length, 0);
+  // 注入的中立目录直接抛错
+  const exec4 = makeExec(() => ({ stdout: E5 }));
+  const e4 = await mk({ exec: exec4, neutralDir: () => { throw new CatalogError('CLI_UNAVAILABLE', '中立目录不可用'); } }).cat.readPluginDetails('r229plug').catch((x) => x);
+  assert.deepEqual([e4.code, e4.status, exec4.calls.length], ['CLI_UNAVAILABLE', 503, 0]);
+});
 await check('K2 缓存:再查 cache;installed_plugins.json 改动后重读', async () => {
   const exec = makeExec(() => ({ stdout: E5 }));
   const { cat } = mk({ exec });
