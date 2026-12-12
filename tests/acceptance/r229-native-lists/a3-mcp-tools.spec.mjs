@@ -67,13 +67,20 @@ for (const [server, kind] of [['r229-dead-stdio', 'stdio 命令不存在'], ['r2
     await boot(page);
     await openSessionBySearch(page, mark);
     await openToolsTab(page, 'MCP 服务器');
-    const resp = page.waitForResponse((x) => x.url().includes(`/api/mcp/${encodeURIComponent(server)}/tools`), { timeout: 30_000 }).catch(() => null);
+    const toolsReqs = [];   // 点「编辑」之前就开始记录页面发往这个服务器工具清单的请求
+    page.on('request', (q) => { if (q.url().includes(`/api/mcp/${encodeURIComponent(server)}/tools`)) toolsReqs.push(q.url()); });
     const info = await rowInfo(page, server);
     expect(info.found, `MCP 面板应列出 ${server}`).toBe(true);
     const edit = page.locator(`xpath=//*[normalize-space(text())="${server}"]/ancestor::*[.//button[@title="编辑" or contains(@aria-label,"编辑")]][1]//button[@title="编辑" or contains(@aria-label,"编辑")]`).first();
     if (await edit.count()) await edit.click(); else await page.getByText(server, { exact: true }).first().click();
+    const viewBtn = page.getByRole('button', { name: /查看工具/ }).first();
+    await expect(viewBtn, '编辑表单里应有含「查看工具」字样的按钮').toBeVisible({ timeout: 15_000 });
+    await sleep(2000);
+    expect(toolsReqs, '只打开编辑表单、没点「查看工具」时,页面不应请求 /api/mcp/:name/tools').toEqual([]);
+    const resp = page.waitForResponse((x) => x.url().includes(`/api/mcp/${encodeURIComponent(server)}/tools`), { timeout: 30_000 }).catch(() => null);
+    await viewBtn.click();
     const got = await resp;
-    expect(got, '打开编辑表单时页面应请求 /api/mcp/:name/tools').toBeTruthy();
+    expect(got, '点「查看工具」后页面应请求 /api/mcp/:name/tools').toBeTruthy();
     const body = await got.json();
     expect.soft(body.status).toBe('failed');
     const reason = String(body.error || '').trim();
@@ -94,9 +101,16 @@ test('T11a 无会话进程的工作区查插件带的 MCP 服务器:200、needs-
   await openToolsTab(page, 'MCP 服务器');
   const server = 'plugin:r229plug:plug-stdio';
   await expect(page.getByText(/plug-stdio/).first(), 'MCP 面板应列出插件带的服务器').toBeVisible({ timeout: 20_000 });
-  const resp = page.waitForResponse((x) => x.url().includes('/tools') && x.url().includes('plug-stdio'), { timeout: 30_000 }).catch(() => null);
+  const toolsReqs = [];   // 点「编辑」之前就开始记录页面发往这个服务器工具清单的请求
+  page.on('request', (q) => { if (q.url().includes('/tools') && q.url().includes('plug-stdio')) toolsReqs.push(q.url()); });
   const edit = page.locator(`xpath=//*[contains(normalize-space(text()),"plug-stdio")]/ancestor::*[.//button[@title="编辑" or contains(@aria-label,"编辑")]][1]//button[@title="编辑" or contains(@aria-label,"编辑")]`).first();
   if (await edit.count()) await edit.click(); else await page.getByText(/plug-stdio/).first().click();
+  const viewBtn = page.getByRole('button', { name: /查看工具/ }).first();
+  await expect(viewBtn, '编辑表单里应有含「查看工具」字样的按钮').toBeVisible({ timeout: 15_000 });
+  await sleep(2000);
+  expect.soft(toolsReqs, '只打开编辑表单、没点「查看工具」时,页面不应请求这个服务器的工具清单').toEqual([]);
+  const resp = page.waitForResponse((x) => x.url().includes('/tools') && x.url().includes('plug-stdio'), { timeout: 30_000 }).catch(() => null);
+  await viewBtn.click();
   const got = await resp;
   expect.soft(got && (await got.json()).status, `页面请求 ${server} 的返回状态`).toBe('needs-session');
   await expect.poll(async () => (await bodyText(page)).includes('在这个工作区发一条消息后可查看'), { message: '页面应显示「在这个工作区发一条消息后可查看」', timeout: 10_000 }).toBe(true);
