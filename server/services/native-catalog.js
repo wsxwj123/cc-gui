@@ -1,5 +1,5 @@
 // r229:扩展信息的四个列表改读命令行原生(方案 1.1–1.9、第 3 节错误契约;对外契约见 .devflow/r229-native-lists-接口.md)。
-//   readCommands  斜杠命令:清单进程的命令 + 活会话进程里的 MCP 提示命令(只在带 sessionId 且该会话进程在跑时)。
+//   readCommands  斜杠命令:清单进程的命令 + 活会话进程里的 MCP 提示命令(只在带 sessionId、该会话进程在跑且工作区相同时)。
 //   readAgents    子代理:清单进程的代理 + 个人目录文件(来源按 frontmatter 的 name 查表推导)。
 //   readMcpTools  一个 MCP 服务器的工具清单:先借活会话的 mcpServerStatus(),否则起工具清单进程、只放行这一个服务器。
 //   readPluginDetails  插件内容:`claude plugin details -- <名字>`,不经 shell、Windows 上也不经 cmd.exe。
@@ -151,6 +151,29 @@ function setBounded(map, key, value, max) {
 }
 
 const currentUid = () => (typeof process.getuid === 'function' ? process.getuid() : null);
+
+/**
+ * 借用会话进程的判断(安全审计修复四;chat.js 注册给 setLiveQueryLookup 的查找函数调用它,两条调用路径都经过这里)。
+ * slots:活会话进程表的条目 { sessionId, cwd, query }(可以是迭代器);usable(slot) 判能否借用;canonical(p) 规范化工作区路径。
+ * - 请求不带工作区 → 不借。
+ * - 按会话号找到的进程,只有工作区与请求的规范化后相同才借:前端可能传来别的工作区的会话号,借来的结果却按请求的工作区缓存。
+ * - workspaceFallback=true(读工具清单):会话号对不上时取工作区相同的任一活会话(同一工作区读同一组 MCP 配置);
+ *   读命令清单不传:MCP 提示命令只取这个会话自己的进程,不按工作区找别的会话。
+ */
+export function pickLiveQuery(slots, { sessionId, cwd, workspaceFallback = false } = {}, { usable, canonical }) {
+  if (typeof cwd !== 'string' || !cwd) return null;
+  const want = canonical(cwd);
+  if (!want) return null;
+  const sameWorkspace = (slot) => typeof slot?.cwd === 'string' && slot.cwd !== '' && canonical(slot.cwd) === want;
+  const list = [...slots];
+  if (sessionId) {
+    for (const slot of list) if (slot?.sessionId === sessionId && usable(slot) && sameWorkspace(slot)) return slot.query;
+  }
+  if (workspaceFallback) {
+    for (const slot of list) if (slot && usable(slot) && sameWorkspace(slot)) return slot.query;
+  }
+  return null;
+}
 
 /**
  * 中立目录(没有可用工作区时清单进程的 cwd):本应用自己的目录 ~/.claude-gui 下,只给本人用(0700)。
@@ -514,7 +537,7 @@ export function createNativeCatalog(overrides = {}) {
 
   /**
    * 斜杠命令。返回 { commands, native };commands 为 null 表示没读到(调用方用内置命令兜底)。永不抛错。
-   * cwd 不可用 → 按中立目录读,error=INVALID_INPUT;MCP 提示命令只取自 sessionId 对应的、正在运行的会话进程。
+   * cwd 不可用 → 按中立目录读,error=INVALID_INPUT;MCP 提示命令只取自 sessionId 对应的、正在运行的、工作区与请求相同的会话进程。
    */
   async function readCommands({ cwd, sessionId, refresh } = {}) {
     try {
@@ -526,8 +549,9 @@ export function createNativeCatalog(overrides = {}) {
         if (Array.isArray(cat.value.commands)) commands = buildCommandList(cat.value.commands, new Set(cat.value.pluginNames));
         else error = error || nativeError(new CatalogError('CLI_TOO_OLD'));
       }
-      if (commands && typeof sessionId === 'string' && sessionId) {
-        const q = findLive({ sessionId, cwd: null });
+      // MCP 提示命令只取这个会话号、且工作区与请求相同的进程;不按工作区找别的会话;没有可用工作区不借(安全审计修复四)
+      if (commands && c.cwd && typeof sessionId === 'string' && sessionId) {
+        const q = findLive({ sessionId, cwd: c.cwd, workspaceFallback: false });
         if (q) {
           const names = new Set(commands.map((x) => x.name));
           for (const m of await sessionMcpCommands(q)) if (!names.has(m.name)) { names.add(m.name); commands.push(m); }
@@ -647,7 +671,7 @@ export function createNativeCatalog(overrides = {}) {
     // 刷新 = 起新进程读当时磁盘上的配置(方案 1.5);插件带的服务器起不了进程(按名字放行无效,E11),只能借会话,刷新也借
     if (isPlugin || !refresh) {
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        const q = findLive({ sessionId, cwd: ws });
+        const q = findLive({ sessionId, cwd: ws, workspaceFallback: true });
         if (!q) break;
         try {
           const s = await pollServer(q, name, deadline, { borrowed: true });

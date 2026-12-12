@@ -38,7 +38,7 @@ import { cleanChildEnv, stripHostClaudeEnv } from '../utils/child-env.js';
 export { cleanChildEnv, stripHostClaudeEnv };
 import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWithoutLifecycle, registerSlot, unregisterSlot, withdrawUuidsOfSlot, withdrawPendingOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf, handoffStateOf, sessionHandoffs, withdrawUuids as withdrawSessionUuids } from '../services/handoff-ledger.js';
 import { liveRegistration } from '../services/cli-session-registry.js';
-import { setLiveQueryLookup } from '../services/native-catalog.js';
+import { setLiveQueryLookup, pickLiveQuery } from '../services/native-catalog.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
 import { DANGEROUS_BASH, NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, modeBreadth, nativeModeHookDecision } from '../utils/perm-shared.js';
 import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
@@ -481,16 +481,12 @@ const activeProcesses = new Map();
 
 // r229(方案 1.4 第 1 步、1.6):把「按会话号或工作区找活会话进程的查询对象」注入取数层(取数层不导入本文件,避免循环导入)。
 // 能用 = slotUsable(存活、不在关闭中、输入没关),空闲或回合中都行(实测回合中调只读控制请求毫秒返回、回合照常结束,E13)。
-// 先按会话号找;给了 cwd 且按会话号没找到时,再取工作区相同的任一个(同一工作区的会话读同一组 MCP 配置)。
-setLiveQueryLookup(({ sessionId, cwd } = {}) => {
-  const usable = (slot) => !!slot?.query && slotUsable(slot);
-  if (sessionId) for (const slot of activeProcesses.values()) if (slot.sessionId === sessionId && usable(slot)) return slot.query;
-  if (cwd) {
-    const want = canonicalCwd(cwd);
-    for (const slot of activeProcesses.values()) if (usable(slot) && slot.cwd && canonicalCwd(slot.cwd) === want) return slot.query;
-  }
-  return null;
-});
+// 判断在 pickLiveQuery(安全审计修复四):按会话号找到的进程只有工作区与请求的规范化后相同才借;请求不带工作区不借;
+// 读工具清单(workspaceFallback)在会话号对不上时取工作区相同的任一个(同一工作区的会话读同一组 MCP 配置);读命令清单不按工作区找别的会话。
+setLiveQueryLookup((args = {}) => pickLiveQuery(activeProcesses.values(), args, {
+  usable: (slot) => !!slot?.query && slotUsable(slot),
+  canonical: canonicalCwd,
+}));
 
 // A1(D1)/A2(D2) 停止范围判定 —— 抽成纯函数供 tests/unit/check-stop-epoch-scope.mjs 单测。
 // 背景:liveTasks 跨回合保留(条目带 epoch),但此前只用于优雅窗计数,没用来决定"给谁发
