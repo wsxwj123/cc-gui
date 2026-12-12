@@ -6,7 +6,7 @@ import {
   cleanText, cleanMultiline, isPluginNameOk, pluginDetailsArgs, isMcpPromptCommand, mcpPromptCommandName,
   commandSource, buildCommandList, buildMcpCommandList, parseFrontmatter, agentInfoFromFile, mergeAgentLists,
   parsePluginDetails, NO_DESC, TEXT_MAX,
-  stripTrailingNote, splitItems, matchField, matchInventory, matchAlwaysOn,
+  stripTrailingNote, splitItems, matchField, matchInventory, matchAlwaysOn, matchFrontmatterLine,
 } from '../../server/services/native-catalog-parse.js';
 
 let pass = 0;
@@ -356,6 +356,101 @@ check('P18 长行耗时:60KB 与 200KB 的单行(全是空白、"  (" 反复、�
     for (const t of [`Description:${sp}x${CR}y`, `Source:${sp}x${LS}y`, `Skills (2)${sp}x${CR}y`, `Always-on:${sp}x`, `Always-on: 1${sp}x`]) {
       const ms = time(() => parsePluginDetails(`p 1\n${t}\n`));
       assert.ok(ms < 50, `${t.slice(0, 12)} ${size}: ${ms.toFixed(1)}ms`);
+    }
+  }
+});
+
+// ── 子代理 frontmatter 逐行「键: 值」的线性实现:与旧正则差分对照 + 长行耗时(与修复三同类)──
+const OLD_FM_LINE_RE = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/;
+const oldFmLine = (s) => { const m = OLD_FM_LINE_RE.exec(s); return m ? { key: m[1], value: m[2] } : null; };
+// 改动前的 parseFrontmatter 原样(逐行匹配用旧正则),整段文本做差分
+function oldParseFrontmatter(text) {
+  let src = typeof text === 'string' ? text : '';
+  if (src.startsWith(ch(0xfeff))) src = src.slice(1);
+  const lines = src.split(/\r?\n/);
+  if (lines[0]?.trim() !== '---') return null;
+  const out = {};
+  for (let i = 1; i < lines.length; i += 1) {
+    if (lines[i].trim() === '---') return out;
+    const m = OLD_FM_LINE_RE.exec(lines[i]);
+    if (!m) continue;
+    let val = m[2].trim();
+    if (/^[|>][+-]?$/.test(val)) {
+      const parts = [];
+      while (i + 1 < lines.length && lines[i + 1].trim() !== '---' && (/^\s/.test(lines[i + 1]) || lines[i + 1].trim() === '')) {
+        i += 1;
+        parts.push(lines[i].trim());
+      }
+      val = parts.join(val[0] === '|' ? '\n' : ' ').trim();
+    } else if (val.length >= 2 && ((val[0] === '"' && val.endsWith('"')) || (val[0] === "'" && val.endsWith("'")))) {
+      val = val.slice(1, -1);
+    }
+    out[m[1]] = val;
+  }
+  return null;
+}
+check('P19 matchFrontmatterLine 与旧正则 /^([A-Za-z0-9_-]+)\\s*:\\s*(.*)$/ 逐字相同:手写边界串 + 固定种子随机短串 6000 条;整段 parseFrontmatter 与改动前差分 1000 段', () => {
+  const hand = [
+    '', ':', ' :', 'a', 'a:', 'a :', 'a: ', 'a:b', 'a: b', 'a :b', 'a  :  b  ', '-:x', '_:x', '9:x', 'a-b_c9: v', 'a b: v', ' a: v',
+    `${TAB}a: v`, `a${TAB}:${TAB}v`, 'a::b', 'a: :b', 'a:b:c', 'a.b: v', `a:${CR}`, `a: x${CR}`, `a: x${CR}y`, `a${CR}: x`, `a${LS}: x`,
+    `a:${LS}x`, `a: x${PS}`, `a:${PS}`, `a:${NBSP}x`, `a${NBSP}:x`, `a: ${NBSP}`, 'a: "q"', "a: 'q'", 'a: |', 'a: >-', `a:${' '.repeat(5)}x${CR}`,
+  ];
+  for (const s of hand) assert.deepEqual(matchFrontmatterLine(s), oldFmLine(s), JSON.stringify(s));
+  const rnd = mulberry32(22919);
+  const alphabet = ['a', 'Z', '0', '9', '_', '-', ' ', TAB, ':', 'x', '"', '|', CR, LS, PS, NBSP, '.'];
+  const chunks = ['name', 'description', 'a-b', ':', ' :', ': ', '  ', TAB, 'v', ' x', CR, LS, NBSP, '"q"', '|', '>'];
+  // 前 2000 条逐字符随机;中间 2000 条用片段拼;后 2000 条按「键 + 空白 + 冒号 + 空白 + 值」拼,让能匹配的串多一些
+  const keys = ['a', 'name', 'a-b_9', '-', 'Z0', 'a b', ''];
+  const wsPieces = ['', ' ', '  ', TAB, NBSP, CR, LS, ` ${TAB} `];
+  const valueChunks = ['v', ' x', 'a: b', '"q"', "'q'", '|', '>-', '  ', TAB, NBSP, CR, LS, PS, ':'];
+  let hits = 0;
+  for (let n = 0; n < 6000; n += 1) {
+    let s = '';
+    if (n < 2000) {
+      const len = Math.floor(rnd() * 25);
+      for (let k = 0; k < len; k += 1) s += pick(rnd, alphabet);
+    } else if (n < 4000) {
+      s = genFrom(rnd, ['', 'a', 'name', 'a b', ' '], chunks, 7);
+    } else {
+      s = pick(rnd, keys) + pick(rnd, wsPieces) + pick(rnd, [':', ':', '', ';']) + pick(rnd, wsPieces) + genFrom(rnd, [''], valueChunks, 4);
+    }
+    const want = oldFmLine(s);
+    if (want) hits += 1;
+    assert.deepEqual(matchFrontmatterLine(s), want, JSON.stringify(s));
+  }
+  assert.ok(hits >= 600, `随机串里旧正则命中的只有 ${hits} 条`);
+  const lineChunks = [...chunks, 'model: haiku', 'description: |', '  more', '', '---'];
+  let nonEmpty = 0;
+  for (let n = 0; n < 1000; n += 1) {
+    const body = [];
+    const count = 1 + Math.floor(rnd() * 6);
+    for (let k = 0; k < count; k += 1) body.push(genFrom(rnd, ['', 'a', 'name', ' ', 'k:'], lineChunks, 4));
+    const doc = `---${LF}${body.join(pick(rnd, [LF, `${CR}${LF}`]))}${LF}---${LF}body`;
+    const want = oldParseFrontmatter(doc);
+    if (want && Object.keys(want).length) nonEmpty += 1;
+    assert.deepEqual(parseFrontmatter(doc), want, JSON.stringify(doc));
+  }
+  assert.ok(nonEmpty >= 200, `整段差分里取到键的只有 ${nonEmpty} 段`);
+});
+check('P20 frontmatter 长行耗时:64KB 与 200KB 的单行(全是键名字符没有冒号、全是空白、冒号前后大段空白)parseFrontmatter 单次都在 50 毫秒内', () => {
+  const time = (fn) => { const t0 = performance.now(); fn(); return performance.now() - t0; };
+  parseFrontmatter(`---${LF}a: b${LF}---${LF}`);
+  for (const size of [64 * 1024, 200 * 1024]) {
+    const half = ' '.repeat(size / 2);
+    const lines = {
+      全是键名字符没有冒号: 'a'.repeat(size),
+      '全是键名字符没有冒号(混连字符、下划线、数字)': `${'a-_9'.repeat(size / 4)} x`,
+      全是空白: ' '.repeat(size),
+      '全是空白(混制表)': `${half}${TAB.repeat(size / 2)}`,
+      '冒号前后大段空白,值里有 CR': `a${half}:${half}x${CR}y`,
+      '冒号前后大段空白,值里有 U+2028': `a${half}:${half}x${LS}y`,
+      '冒号前后大段空白,正常值': `a${half}:${half}x`,
+      '冒号后大段空白再接长值,末尾 CR': `a:${half}${'x '.repeat(size / 4)}${CR}`,
+    };
+    for (const [label, line] of Object.entries(lines)) {
+      const doc = `---${LF}${line}${LF}---${LF}`;
+      const ms = time(() => parseFrontmatter(doc));
+      assert.ok(ms < 50, `parseFrontmatter ${label} ${size}: ${ms.toFixed(1)}ms`);
     }
   }
 });

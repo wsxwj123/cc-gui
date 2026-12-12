@@ -149,6 +149,25 @@ export function buildMcpCommandList(sessionCommands) {
 // ── 子代理(方案 1.7)────────────────────────────────────────────────────────────────────────────
 
 const BOM = String.fromCharCode(0xfeff);
+const isKeyChar = (ch) => ch === '-' || isWordChar(ch);
+
+/**
+ * frontmatter 的一行「键: 值」→ { key, value },等价于旧正则 /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/ 的第 1、2 组;不匹配 → null。
+ * 按字符线性扫描(isWordChar / skipWs / hasLineBreak 在下文插件详情一节):旧正则冒号后的 \s* 与 (.*)$ 重叠,值里带
+ * \r、U+2028、U+2029 时回溯是平方级(20KB 一行 134 毫秒;子代理文件最多读 64KB,内容来自插件作者)。
+ * 键取行首最长的一段键名字符,其后跳过空白须是冒号;值从冒号后跳过空白处取到行尾,值里有正则 . 不匹配的换行类字符则整行不算。
+ */
+export function matchFrontmatterLine(line) {
+  const s = String(line);
+  let end = 0;
+  while (end < s.length && isKeyChar(s[end])) end += 1;
+  if (end === 0) return null;
+  const colon = skipWs(s, end);
+  if (s[colon] !== ':') return null;
+  const value = s.slice(skipWs(s, colon + 1));
+  if (hasLineBreak(value)) return null;
+  return { key: s.slice(0, end), value };
+}
 
 /** 取 Markdown 开头 --- 之间的 frontmatter 顶层键值(支持引号与 | / > 块);没有或没闭合 → null。不是完整的 YAML 解析器。 */
 export function parseFrontmatter(text) {
@@ -159,9 +178,9 @@ export function parseFrontmatter(text) {
   const out = {};
   for (let i = 1; i < lines.length; i += 1) {
     if (lines[i].trim() === '---') return out;
-    const m = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(lines[i]);
-    if (!m) continue;
-    let val = m[2].trim();
+    const kv = matchFrontmatterLine(lines[i]);
+    if (!kv) continue;
+    let val = kv.value.trim();
     if (/^[|>][+-]?$/.test(val)) {
       const parts = [];
       while (i + 1 < lines.length && lines[i + 1].trim() !== '---' && (/^\s/.test(lines[i + 1]) || lines[i + 1].trim() === '')) {
@@ -172,7 +191,7 @@ export function parseFrontmatter(text) {
     } else if (val.length >= 2 && ((val[0] === '"' && val.endsWith('"')) || (val[0] === "'" && val.endsWith("'")))) {
       val = val.slice(1, -1);
     }
-    out[m[1]] = val;
+    out[kv.key] = val;
   }
   return null;
 }
