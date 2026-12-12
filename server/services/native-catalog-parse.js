@@ -261,9 +261,85 @@ function parseTokenCount(text) {
   return Math.round(n * mul);
 }
 
-function splitItems(rest) {
-  // 去掉行尾的说明括号(如 `(harness-only — no model context cost)`),再按逗号切
-  const body = String(rest || '').replace(/\s{2,}\([^)]*\)\s*$/, '').trim();
+// 下面几个函数按字符线性扫描,结果与注释里的旧正则逐字相同(单测做新旧差分对照)。旧正则里相邻的 \s* / \s+ 与 .* 重叠,
+// 匹配失败时回溯是平方级(安全审计建议第 4 条:单行 60KB 要 400 毫秒,插件详情输出上限 2MB),内容来自插件作者。
+const WS_RE = /\s/;
+const isWs = (ch) => ch !== undefined && WS_RE.test(ch);
+const isDigit = (ch) => ch !== undefined && ch >= '0' && ch <= '9';
+const isWordChar = (ch) => ch !== undefined && /[A-Za-z0-9_]/.test(ch);
+function skipWs(s, i) {
+  let k = i;
+  while (k < s.length && isWs(s[k])) k += 1;
+  return k;
+}
+/** 正则里 . 不匹配的字符:\n、\r、U+2028、U+2029。 */
+function hasLineBreak(s) {
+  for (let k = 0; k < s.length; k += 1) {
+    const c = s.charCodeAt(k);
+    if (c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029) return true;
+  }
+  return false;
+}
+
+/**
+ * 去掉行尾「两个以上空白 + 括号说明」,等价于 s.replace(/\s{2,}\([^)]*\)\s*$/, '')。
+ * 能匹配的后缀:末个非空白字符是 `)`,它与前一个 `)` 之间有一个前面紧挨至少两个空白的 `(`;取最靠左的这个 `(`,从它前面那段空白的起点截断。
+ */
+export function stripTrailingNote(text) {
+  const s = String(text);
+  let last = s.length - 1;
+  while (last >= 0 && isWs(s[last])) last -= 1;
+  if (last < 0 || s[last] !== ')') return s;
+  const prevClose = last > 0 ? s.lastIndexOf(')', last - 1) : -1;
+  for (let j = prevClose + 1; j < last; j += 1) {
+    if (s[j] !== '(' || j < 2 || !isWs(s[j - 1]) || !isWs(s[j - 2])) continue;
+    let i = j - 2;
+    while (i > 0 && isWs(s[i - 1])) i -= 1;
+    return s.slice(0, i);
+  }
+  return s;
+}
+
+/** 等价于 /^<label>\s*(.*)$/.exec(t)?.[1];不匹配 → null。 */
+export function matchField(t, label) {
+  if (!t.startsWith(label)) return null;
+  const v = t.slice(skipWs(t, label.length));
+  return hasLineBreak(v) ? null : v;
+}
+
+const INVENTORY_HEAD_RE = /^(Skills|Agents|Hooks|MCP servers|LSP servers)\s+\((\d+)\)/;
+/** 等价于 /^(Skills|Agents|Hooks|MCP servers|LSP servers)\s+\((\d+)\)(?:\s+(.*))?$/.exec(t) 的 { key: m[1], rest: m[3] };不匹配 → null。 */
+export function matchInventory(t) {
+  const m = INVENTORY_HEAD_RE.exec(t);
+  if (!m) return null;
+  const q = m[0].length;
+  if (q === t.length) return { key: m[1], rest: undefined };
+  if (!isWs(t[q])) return null;
+  const rest = t.slice(skipWs(t, q));
+  return hasLineBreak(rest) ? null : { key: m[1], rest };
+}
+
+/** 等价于 /^Always-on:\s*(~?\s*[\d][\d,.]*\s*[kKmM]?)\s*tok\b/.exec(t)?.[1];不匹配 → null。 */
+export function matchAlwaysOn(t) {
+  const label = 'Always-on:';
+  if (!t.startsWith(label)) return null;
+  let i = skipWs(t, label.length);
+  const start = i;
+  if (t[i] === '~') i = skipWs(t, i + 1);
+  if (!isDigit(t[i])) return null;
+  i += 1;
+  while (i < t.length && (isDigit(t[i]) || t[i] === ',' || t[i] === '.')) i += 1;
+  i = skipWs(t, i);
+  if (t[i] === 'k' || t[i] === 'K' || t[i] === 'm' || t[i] === 'M') i += 1;
+  const end = i;
+  i = skipWs(t, i);
+  if (t.slice(i, i + 3) !== 'tok' || isWordChar(t[i + 3])) return null;
+  return t.slice(start, end);
+}
+
+/** 清单段的列表部分:去掉行尾的说明括号(如 `(harness-only — no model context cost)`),再按逗号切。 */
+export function splitItems(rest) {
+  const body = stripTrailingNote(String(rest || '')).trim();
   if (!body) return [];
   return body.split(',').map((s) => cleanText(s)).filter(Boolean);
 }
@@ -293,15 +369,15 @@ export function parsePluginDetails(text) {
       }
       table = false;
     }
-    let m;
-    if ((m = /^Description:\s*(.*)$/.exec(t))) { res.description = cleanText(m[1]); continue; }
-    if ((m = /^Source:\s*(.*)$/.exec(t))) { res.source = cleanText(m[1]); continue; }
+    const desc = matchField(t, 'Description:');
+    if (desc !== null) { res.description = cleanText(desc); continue; }
+    const source = matchField(t, 'Source:');
+    if (source !== null) { res.source = cleanText(source); continue; }
     if (/^Component inventory\b/i.test(t)) { inventory = true; continue; }
-    if ((m = /^(Skills|Agents|Hooks|MCP servers|LSP servers)\s+\((\d+)\)(?:\s+(.*))?$/.exec(t))) {
-      res[INVENTORY.get(m[1])] = splitItems(m[3]);
-      continue;
-    }
-    if ((m = /^Always-on:\s*(~?\s*[\d][\d,.]*\s*[kKmM]?)\s*tok\b/.exec(t))) { res.tokens.alwaysOn = parseTokenCount(m[1]); continue; }
+    const inv = matchInventory(t);
+    if (inv) { res[INVENTORY.get(inv.key)] = splitItems(inv.rest); continue; }
+    const alwaysOn = matchAlwaysOn(t);
+    if (alwaysOn !== null) { res.tokens.alwaysOn = parseTokenCount(alwaysOn); continue; }
     if (/^Per-component\b/i.test(t)) { table = true; continue; }
   }
   res.parsed = !!head && inventory && Number.isFinite(res.tokens.alwaysOn);

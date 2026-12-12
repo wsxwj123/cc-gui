@@ -6,6 +6,7 @@ import {
   cleanText, cleanMultiline, isPluginNameOk, pluginDetailsArgs, isMcpPromptCommand, mcpPromptCommandName,
   commandSource, buildCommandList, buildMcpCommandList, parseFrontmatter, agentInfoFromFile, mergeAgentLists,
   parsePluginDetails, NO_DESC, TEXT_MAX,
+  stripTrailingNote, splitItems, matchField, matchInventory, matchAlwaysOn,
 } from '../../server/services/native-catalog-parse.js';
 
 let pass = 0;
@@ -242,6 +243,121 @@ check('P15 parsePluginDetails:内置插件没有版本与分项表;认不出的�
   assert.deepEqual([g.parsed, g.tokens.alwaysOn], [false, null]);
   assert.equal(parsePluginDetails(E5_R229.replace('~24 tok', '~1.2k tok')).tokens.alwaysOn, 1200);
   assert.equal(parsePluginDetails('').parsed, false);
+});
+
+// ── 插件详情逐行解析的线性实现:与旧正则差分对照 + 长行耗时(安全审计建议第 4 条)──
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const pick = (rnd, arr) => arr[Math.floor(rnd() * arr.length)];
+const genFrom = (rnd, prefixes, tokens, maxParts) => {
+  let s = pick(rnd, prefixes);
+  const parts = Math.floor(rnd() * (maxParts + 1));
+  for (let k = 0; k < parts; k += 1) s += pick(rnd, tokens);
+  return s;
+};
+const TAB = ch(9), LF = ch(10), CR = ch(13), NBSP = ch(0xa0), LS = ch(0x2028), PS = ch(0x2029);
+const OLD_NOTE_RE = /\s{2,}\([^)]*\)\s*$/;
+const oldSplitItems = (rest) => {
+  const body = String(rest || '').replace(OLD_NOTE_RE, '').trim();
+  if (!body) return [];
+  return body.split(',').map((s) => cleanText(s)).filter(Boolean);
+};
+check('P16 stripTrailingNote / splitItems 与旧正则 /\\s{2,}\\([^)]*\\)\\s*$/ 逐字相同:手写边界串 + 固定种子随机短串 5000 条', () => {
+  const hand = [
+    '', ' ', '  ', ')', '()', '  ()', '  ( )', ' ()', 'a  ()', 'a  (b)', 'a  (b) ', 'a  (b)  ', 'a  (b)x', 'a  (b) x', 'a  (b))',
+    'a  ((b)', 'a  (b)  (c)', 'a  (b  (c)', 'a (b)  (c)', '  (  (  (', '  (  (  ()', '   (a)', 'a   (a)   ', ')  (a)', 'a)  (b)',
+    '(  (b)', 'a,  (b)', ',  (,)', 'pl-cmd, pl-skill', 'SessionStart  (harness-only - no model context cost)',
+    'plug-stdio  (tool schemas resolved at runtime; not counted)', `x${TAB}${TAB}(y)`, `x${NBSP} (y)`, `x${LF}${CR}(y)${LF}`,
+    `x  (y${LS})${LS}`, `x ${PS}(y)`, `a${TAB} (b)${TAB}`,
+  ];
+  for (const s of hand) {
+    assert.equal(stripTrailingNote(s), s.replace(OLD_NOTE_RE, ''), JSON.stringify(s));
+    assert.deepEqual(splitItems(s), oldSplitItems(s), JSON.stringify(s));
+  }
+  const rnd = mulberry32(229);
+  const alphabet = [' ', TAB, '(', ')', ',', 'a', 'b'];
+  // 前一半逐字符随机;后一半用同一批字符拼成的片段,让能去掉说明括号的串多一些。长度都不超过 40
+  const chunks = [...alphabet, '  (', `${TAB} (`, '  ', ') ', 'a, b', '  ((', '))', '  (a)', `${TAB}${TAB}(b) `];
+  let stripped = 0;
+  for (let n = 0; n < 5000; n += 1) {
+    let s = '';
+    if (n < 2500) {
+      const len = Math.floor(rnd() * 41);
+      for (let k = 0; k < len; k += 1) s += pick(rnd, alphabet);
+    } else {
+      s = genFrom(rnd, [''], chunks, 14).slice(0, 40);
+    }
+    const want = s.replace(OLD_NOTE_RE, '');
+    if (want !== s) stripped += 1;
+    assert.equal(stripTrailingNote(s), want, JSON.stringify(s));
+    assert.deepEqual(splitItems(s), oldSplitItems(s), JSON.stringify(s));
+  }
+  assert.ok(stripped >= 200, `随机串里能去掉说明括号的只有 ${stripped} 条`);
+  assert.deepEqual([splitItems(undefined), splitItems(null), splitItems('')], [[], [], []]);
+});
+check('P17 Description / Source / 清单段 / Always-on 的线性实现与旧正则逐字相同:固定种子随机串各 3000 条', () => {
+  const rnd = mulberry32(2291);
+  const ws = [' ', '  ', TAB, NBSP, CR, LS, PS, LF];
+  const OLD_DESC = /^Description:\s*(.*)$/;
+  const OLD_SRC = /^Source:\s*(.*)$/;
+  const OLD_INV = /^(Skills|Agents|Hooks|MCP servers|LSP servers)\s+\((\d+)\)(?:\s+(.*))?$/;
+  const OLD_AO = /^Always-on:\s*(~?\s*[\d][\d,.]*\s*[kKmM]?)\s*tok\b/;
+  const hits = { desc: 0, src: 0, inv: 0, ao: 0 };
+  for (let n = 0; n < 3000; n += 1) {
+    const f = genFrom(rnd, ['Description:', 'Source:', 'Description', 'Source :', ''], [...ws, 'a', 'b c', ':', '(', ')'], 8);
+    const md = OLD_DESC.exec(f);
+    const ms = OLD_SRC.exec(f);
+    assert.equal(matchField(f, 'Description:'), md ? md[1] : null, JSON.stringify(f));
+    assert.equal(matchField(f, 'Source:'), ms ? ms[1] : null, JSON.stringify(f));
+    if (md) hits.desc += 1;
+    if (ms) hits.src += 1;
+    const v = pick(rnd, ['Skills', 'Agents', 'Hooks', 'MCP servers', 'LSP servers', 'Skill', 'MCP  servers', ''])
+      + pick(rnd, [' ', '  ', TAB, NBSP, '', CR]) + pick(rnd, ['(2)', '(12)', '(x)', '(2', '2)', '()'])
+      + genFrom(rnd, [''], [...ws, '(', ')', '(2)', '2', 'a', ',', ' (x)', 'b, c'], 6);
+    const mi = OLD_INV.exec(v);
+    assert.deepEqual(matchInventory(v), mi ? { key: mi[1], rest: mi[3] } : null, JSON.stringify(v));
+    if (mi) hits.inv += 1;
+    const aws = [' ', '  ', TAB, '', CR, NBSP];
+    const a = pick(rnd, ['Always-on:', 'Always-on:', 'Always-on', 'always-on:', ''])
+      + pick(rnd, aws) + pick(rnd, ['~', '', '~ ', 'x']) + pick(rnd, aws) + pick(rnd, ['1', '24', '1.2', '1,000', '', '.5', 'x'])
+      + pick(rnd, aws) + pick(rnd, ['k', 'M', '', 'q']) + pick(rnd, aws) + pick(rnd, ['tok', 'tok', 'tokx', 'to', 'tok_', 'tok-', 'tok ', ''])
+      + genFrom(rnd, [''], [' ', 'x', '1', 'tok', CR, '-'], 3);
+    const ma = OLD_AO.exec(a);
+    assert.equal(matchAlwaysOn(a), ma ? ma[1] : null, JSON.stringify(a));
+    if (ma) hits.ao += 1;
+  }
+  assert.ok(Object.values(hits).every((c) => c >= 100), `旧正则命中条数偏少:${JSON.stringify(hits)}`);
+});
+check('P18 长行耗时:60KB 与 200KB 的单行(全是空白、"  (" 反复、长括号没有右括号)splitItems 单次都在 50 毫秒内;其余逐行解析同样', () => {
+  const time = (fn) => { const t0 = performance.now(); fn(); return performance.now() - t0; };
+  splitItems('a  (b)');
+  parsePluginDetails('p 1\nDescription: x\n');
+  for (const size of [60 * 1024, 200 * 1024]) {
+    const lines = {
+      全是空白: ' '.repeat(size),
+      '全是空白(混制表)': `${' '.repeat(size / 2)}${TAB.repeat(size / 2)}x`,
+      '"  (" 反复': '  ('.repeat(Math.ceil(size / 3)),
+      '"  (" 反复 + 右括号': `${'  ('.repeat(Math.ceil(size / 3))})`,
+      长括号没有右括号: `a  (${'b'.repeat(size)}`,
+    };
+    for (const [label, s] of Object.entries(lines)) {
+      const ms = time(() => splitItems(s));
+      assert.ok(ms < 50, `splitItems ${label} ${size}: ${ms.toFixed(1)}ms`);
+    }
+    const sp = ' '.repeat(size);
+    for (const t of [`Description:${sp}x${CR}y`, `Source:${sp}x${LS}y`, `Skills (2)${sp}x${CR}y`, `Always-on:${sp}x`, `Always-on: 1${sp}x`]) {
+      const ms = time(() => parsePluginDetails(`p 1\n${t}\n`));
+      assert.ok(ms < 50, `${t.slice(0, 12)} ${size}: ${ms.toFixed(1)}ms`);
+    }
+  }
 });
 
 console.log(`check-r229-native-parse: ${pass} passed, ${fail} failed`);
