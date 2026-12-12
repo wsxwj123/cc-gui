@@ -8,8 +8,8 @@
 // 不导入 chat.js(避免循环导入):活会话的查找由 chat.js 经 setLiveQueryLookup 注入。
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
 import { execFile as nodeExecFile } from 'node:child_process';
-import { promises as fsp, statSync, mkdirSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { promises as fsp, statSync, mkdirSync, lstatSync, chmodSync } from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { cleanChildEnv } from '../utils/child-env.js';
@@ -130,9 +130,28 @@ function setBounded(map, key, value, max) {
   while (map.size > max) map.delete(map.keys().next().value);
 }
 
-function defaultNeutralDir() {
-  const dir = path.join(tmpdir(), 'cgui-native-catalog');
-  mkdirSync(dir, { recursive: true });
+const currentUid = () => (typeof process.getuid === 'function' ? process.getuid() : null);
+
+/**
+ * 中立目录(没有可用工作区时清单进程的 cwd):本应用自己的目录 ~/.claude-gui 下,只给本人用(0700)。
+ * 每次起进程前校验:是目录、不是链接、属主是当前用户(Windows 跳过属主与权限位);不合格报 CLI_UNAVAILABLE,不换别的目录。
+ * 以前放系统临时目录下的固定名字:Linux 上 /tmp 多人共用,别的本机用户可以预置 .claude/settings.json(AUTO-SECURITY-1 第 2 条)。
+ */
+export function prepareNeutralDir(home, { platform = process.platform, getuid = currentUid } = {}) {
+  const unavailable = () => new CatalogError('CLI_UNAVAILABLE', '中立目录不可用:它必须是当前用户自己的目录,不能是链接');
+  const dir = path.join(home, '.claude-gui', 'native-catalog');
+  try { mkdirSync(path.dirname(dir), { recursive: true }); } catch { /* 下面按 lstat 判 */ }
+  try { mkdirSync(dir, { mode: 0o700 }); } catch { /* 已存在或建不了:下面按 lstat 判 */ }
+  let st;
+  try { st = lstatSync(dir); } catch { throw unavailable(); }
+  if (st.isSymbolicLink() || !st.isDirectory()) throw unavailable();
+  if (platform !== 'win32') {
+    const uid = getuid();
+    if (!Number.isInteger(uid) || st.uid !== uid) throw unavailable();
+    if ((st.mode & 0o077) !== 0) {
+      try { chmodSync(dir, 0o700); } catch { throw unavailable(); }
+    }
+  }
   return dir;
 }
 
@@ -162,7 +181,7 @@ export function createNativeCatalog(overrides = {}) {
     resolveWorkspace: resolveWorkspacePath,
     env: cleanChildEnv,
     home: homedir,
-    neutralDir: defaultNeutralDir,
+    neutralDir: () => prepareNeutralDir(d.home(), { platform: d.platform }),
     now: Date.now,
     platform: process.platform,
     killTree: killTreeByPid,
@@ -238,7 +257,7 @@ export function createNativeCatalog(overrides = {}) {
     setTimeout(tick, 200).unref?.();
   }
 
-  function launch({ cli, cwd, settings, noMcp }) {
+  function launch({ cli, cwd, settingSources, settings, noMcp }) {
     const run = { q: null, pid: null, ended: false, closing: false, endInput: () => {}, exited: null };
     let markExited;
     run.exited = new Promise((resolve) => { markExited = resolve; });
@@ -247,8 +266,7 @@ export function createNativeCatalog(overrides = {}) {
     async function* noMessages() { await inputEnded; }
     const options = {
       cwd,
-      // 只给 ['user'] 时工作区的命令、技能、代理全部消失(E15),三层都要
-      settingSources: ['user', 'project', 'local'],
+      settingSources: [...settingSources],
       settings: { ...settings },
       persistSession: false,
       env: d.env(),
@@ -394,7 +412,11 @@ export function createNativeCatalog(overrides = {}) {
       const cli = safeResolveCli();
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
       const pluginNames = await readInstalledPluginNames();
-      const run = launch({ cli, cwd: cwd || d.neutralDir(), settings: PROBE_SETTINGS, noMcp: true });
+      // 有工作区:三层设置都读(只给 ['user'] 时工作区的命令、技能、代理全部消失,E15)。
+      // 没有工作区:中立目录只读个人这一层;中立目录自己的工作区、本地两层设置不属于任何工作区,不读(AUTO-SECURITY-1 第 2 条)。
+      const run = cwd
+        ? launch({ cli, cwd, settingSources: ['user', 'project', 'local'], settings: PROBE_SETTINGS, noMcp: true })
+        : launch({ cli, cwd: d.neutralDir(), settingSources: ['user'], settings: PROBE_SETTINGS, noMcp: true });
       try {
         const init = await awaitHandshake(run, deadline, d.catalogTimeoutMs);
         return {
@@ -576,7 +598,10 @@ export function createNativeCatalog(overrides = {}) {
     try {
       const cli = safeResolveCli();
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
-      const run = launch({ cli, cwd: ws, settings: { ...PROBE_SETTINGS, allowedMcpServers: [{ serverName: name }] }, noMcp: false });
+      const run = launch({
+        cli, cwd: ws, settingSources: ['user', 'project', 'local'],
+        settings: { ...PROBE_SETTINGS, allowedMcpServers: [{ serverName: name }] }, noMcp: false,
+      });
       try {
         await awaitHandshake(run, deadline, d.toolsTimeoutMs);
         return await pollServer(run.q, name, deadline, { exited: run.exited });

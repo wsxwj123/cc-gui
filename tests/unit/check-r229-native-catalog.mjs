@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createNativeCatalog, PROBE_SETTINGS, CatalogError } from '../../server/services/native-catalog.js';
+import { createNativeCatalog, PROBE_SETTINGS, CatalogError, prepareNeutralDir } from '../../server/services/native-catalog.js';
 import { killTreeByPid } from '../../server/utils/process-tree.js';
 import { resolveCatalogCliFrom } from '../../server/utils/claude-resolver.js';
 
@@ -74,7 +74,8 @@ function makeSdk(behavior = () => ({})) {
   return { query, calls, dead };
 }
 
-function mk({ sdk = makeSdk(), exec = null, ...over } = {}) {
+// defaultNeutral:不替换中立目录,用取数层自己的(<家目录>/.claude-gui/native-catalog)
+function mk({ sdk = makeSdk(), exec = null, defaultNeutral = false, ...over } = {}) {
   const killed = [];
   const cat = createNativeCatalog({
     query: sdk.query,
@@ -83,7 +84,7 @@ function mk({ sdk = makeSdk(), exec = null, ...over } = {}) {
     resolveWorkspace: (p) => path.resolve(p),
     env: () => ({ PATH: '/usr/bin', MARK: 'clean-env' }),
     home: () => HOME,
-    neutralDir: () => NEUTRAL,
+    ...(defaultNeutral ? {} : { neutralDir: () => NEUTRAL }),
     platform: 'darwin',
     killTree: (pid) => { killed.push(pid); sdk.dead.add(pid); exec?.onKill?.(pid); return true; },
     alive: (pid) => !sdk.dead.has(pid),
@@ -125,6 +126,65 @@ await check('C1b 输入流一条消息都不推(关闭前 next() 一直挂着,�
   await p;
   const after = await Promise.race([it.next(), sleep(80).then(() => 'pending')]);
   assert.deepEqual(after, { value: undefined, done: true });
+});
+await check('C1c 没有可用工作区:中立目录在 <家目录>/.claude-gui 下、权限 0700,清单进程只读个人这一层设置', async () => {
+  const home = path.join(ROOT, 'home-neutral-ok');
+  fs.mkdirSync(home, { recursive: true });
+  const want = path.join(home, '.claude-gui', 'native-catalog');
+  const { cat, sdk } = mk({ home: () => home, defaultNeutral: true });
+  const a = await cat.readCommands({});
+  assert.equal(sdk.calls.length, 1);
+  assert.equal(sdk.calls[0].options.cwd, want);
+  assert.deepEqual(sdk.calls[0].options.settingSources, ['user']);
+  assert.equal(a.native.error, null);
+  const st = fs.lstatSync(want);
+  assert.equal(st.isDirectory() && !st.isSymbolicLink(), true);
+  assert.equal(st.mode & 0o777, 0o700);
+  // cwd 不可用(相对路径)同样按中立目录、只读个人一层;子代理也一样
+  const b = await cat.readCommands({ cwd: 'rel/x', refresh: true });
+  assert.equal(sdk.calls[1].options.cwd, want);
+  assert.deepEqual(sdk.calls[1].options.settingSources, ['user']);
+  assert.equal(b.native.error.code, 'INVALID_INPUT');
+  await cat.readAgents({ refresh: true });
+  assert.deepEqual(sdk.calls[2].options.settingSources, ['user']);
+  // 有工作区时仍读三层
+  await cat.readCommands({ cwd: wsN('c1c') });
+  assert.deepEqual(sdk.calls[3].options.settingSources, ['user', 'project', 'local']);
+});
+await check('C1d 中立目录不合格(是链接、是文件、属主不是当前用户)→ CLI_UNAVAILABLE 兜底,不起进程、不换目录;已有目录权限过宽收回 0700', async () => {
+  const mkHome = (n) => { const h = path.join(ROOT, `home-neutral-${n}`); fs.mkdirSync(path.join(h, '.claude-gui'), { recursive: true }); return h; };
+  const leaf = (h) => path.join(h, '.claude-gui', 'native-catalog');
+  const codeOf = (fn) => { try { fn(); return 'ok'; } catch (e) { return e.code; } };
+  // 链接(指向一个真目录)
+  const hLink = mkHome('link');
+  const elsewhere = path.join(ROOT, 'elsewhere-dir');
+  fs.mkdirSync(elsewhere, { recursive: true });
+  fs.symlinkSync(elsewhere, leaf(hLink));
+  assert.equal(codeOf(() => prepareNeutralDir(hLink, { platform: 'darwin' })), 'CLI_UNAVAILABLE');
+  const { cat, sdk } = mk({ home: () => hLink, defaultNeutral: true });
+  const r = await cat.readCommands({});
+  assert.equal(sdk.calls.length, 0, '不起进程');
+  assert.equal(r.commands, null);
+  assert.equal(r.native.error.code, 'CLI_UNAVAILABLE');
+  const ag = await cat.readAgents({});
+  assert.equal(sdk.calls.length, 0);
+  assert.equal(ag.native.error.code, 'CLI_UNAVAILABLE');
+  // 普通文件
+  const hFile = mkHome('file');
+  fs.writeFileSync(leaf(hFile), 'x');
+  assert.equal(codeOf(() => prepareNeutralDir(hFile, { platform: 'darwin' })), 'CLI_UNAVAILABLE');
+  // 属主不是当前用户;Windows 跳过属主校验
+  const hOwner = mkHome('owner');
+  const uid = process.getuid();
+  assert.equal(codeOf(() => prepareNeutralDir(hOwner, { platform: 'darwin', getuid: () => uid + 1 })), 'CLI_UNAVAILABLE');
+  assert.equal(codeOf(() => prepareNeutralDir(hOwner, { platform: 'darwin', getuid: () => null })), 'CLI_UNAVAILABLE');
+  assert.equal(prepareNeutralDir(hOwner, { platform: 'win32', getuid: () => uid + 1 }), leaf(hOwner));
+  // 已存在、权限 0755 → 收回 0700
+  const hWide = mkHome('wide');
+  fs.mkdirSync(leaf(hWide), { mode: 0o755 });
+  fs.chmodSync(leaf(hWide), 0o755);
+  assert.equal(prepareNeutralDir(hWide, { platform: 'darwin' }), leaf(hWide));
+  assert.equal(fs.statSync(leaf(hWide)).mode & 0o777, 0o700);
 });
 await check('C2 命令列表:来源齐全;不带 sessionId 没有 MCP;带活会话的 sessionId 才有,查找只按会话号', async () => {
   const lookups = [];
