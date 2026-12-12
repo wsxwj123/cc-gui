@@ -528,8 +528,8 @@ export function MCPPanel() {
     setPluginActioning(null);
   };
 
-  // 插件带来物清单:展开查看某插件提供的 skills / 命令 / agents(GET /api/plugins/:name/contents,
-  // best-effort 读插件缓存目录)。首次展开才拉取,之后开合复用已拉数据。
+  // 插件带来物清单:展开查看某插件提供的技能与命令、子代理、钩子、MCP / LSP 服务器与常驻上下文
+  // (GET /api/plugins/:name/contents,r229 起读命令行 `claude plugin details`)。首次展开才拉取,之后开合复用已拉数据。
   const [pluginContents, setPluginContents] = useState({}); // name -> { open, loading?, data?, err? }
   const togglePluginContents = async (plugin) => {
     const cur = pluginContents[plugin.name];
@@ -538,8 +538,9 @@ export function MCPPanel() {
     setPluginContents((m) => ({ ...m, [plugin.name]: { open: true, loading: true } }));
     try {
       const r = await fetch(`/api/plugins/${encodeURIComponent(plugin.name)}/contents`);
-      const d = await r.json();
-      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      const d = await r.json().catch(() => ({}));
+      if (r.status === 404) throw new Error('插件未安装');
+      if (!r.ok) throw new Error((typeof d.error === 'string' && d.error) || `HTTP ${r.status}`);
       setPluginContents((m) => ({ ...m, [plugin.name]: { open: true, data: d } }));
     } catch (e) {
       setPluginContents((m) => ({ ...m, [plugin.name]: { open: true, err: e.message } }));
@@ -825,29 +826,37 @@ export function MCPPanel() {
                       {pluginContents[plugin.name]?.open ? '收起' : '查看内容'}
                     </button>
                   </div>
-                  {/* 带来物清单:该插件提供的 skills(前缀调用名)/ 命令 / agents */}
+                  {/* 带来物清单(命令行 plugin details):技能与命令合一栏(原生把命令归进技能)、子代理、钩子、
+                      MCP / LSP 服务器、常驻上下文估算;解析不出时显示命令行原文。名字一律按文本显示。 */}
                   {pluginContents[plugin.name]?.open && (() => {
                     const pc = pluginContents[plugin.name];
                     if (pc.loading) return <div className="mt-2 pt-2 border-t border-canvas-deep/60 text-[10px] text-ink-faint font-body">读取中…</div>;
-                    if (pc.err) return <div className="mt-2 pt-2 border-t border-canvas-deep/60 text-[10px] text-ink-faint font-body">无法解析插件目录({pc.err})</div>;
-                    const d = pc.data;
-                    const empty = !d.skills.length && !d.commands.length && !d.agents.length && !d.hasMcp;
+                    if (pc.err) return <div className="mt-2 pt-2 border-t border-canvas-deep/60 text-[10px] text-ink-faint font-body whitespace-pre-wrap break-all">{pc.err}</div>;
+                    const d = pc.data || {};
+                    if (d.parsed === false) {
+                      return (
+                        <div className="mt-2 pt-2 border-t border-canvas-deep/60 space-y-1 text-[10px] font-body">
+                          <div className="text-ink-faint">命令行输出的格式未能解析,以下为原文:</div>
+                          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-ink-muted bg-canvas rounded p-2">{typeof d.raw === 'string' ? d.raw : ''}</pre>
+                        </div>
+                      );
+                    }
+                    const items = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x) : []);
+                    const sections = [
+                      ['技能与命令', items(d.skills)], ['子代理', items(d.agents)], ['钩子', items(d.hooks)],
+                      ['MCP 服务器', items(d.mcpServers)], ['LSP 服务器', items(d.lspServers)],
+                    ];
+                    const alwaysOn = d.tokens?.alwaysOn;
                     return (
                       <div className="mt-2 pt-2 border-t border-canvas-deep/60 space-y-1 text-[10px] font-body">
-                        {empty && <div className="text-ink-faint">未在插件目录发现 skills / 命令 / agents。</div>}
-                        {d.skills.length > 0 && (
-                          <div className="text-ink-faint break-all">
-                            skill(以 <span className="font-mono">{d.bare}:</span> 前缀调用):
-                            <span className="font-mono text-ink-muted"> {d.skills.map((s) => `${d.bare}:${s}`).join('、')}</span>
+                        {sections.map(([label, list]) => (
+                          <div key={label} className="text-ink-faint break-all">
+                            <span>{label}</span>({list.length}):<span className="font-mono text-ink-muted">{list.length ? list.join('、') : '无'}</span>
                           </div>
-                        )}
-                        {d.commands.length > 0 && (
-                          <div className="text-ink-faint break-all">命令:<span className="font-mono text-ink-muted">{d.commands.join('、')}</span></div>
-                        )}
-                        {d.agents.length > 0 && (
-                          <div className="text-ink-faint break-all">agents:<span className="font-mono text-ink-muted">{d.agents.join('、')}</span></div>
-                        )}
-                        {d.hasMcp && <div className="text-ink-faint">内含 MCP server(随插件自动配置)。</div>}
+                        ))}
+                        <div className="text-ink-faint">
+                          <span>常驻上下文</span>:<span className="font-mono text-ink-muted">{Number.isFinite(alwaysOn) ? `约 ${alwaysOn.toLocaleString('en-US')} tokens` : '未知'}</span>
+                        </div>
                       </div>
                     );
                   })()}

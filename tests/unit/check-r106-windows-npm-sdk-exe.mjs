@@ -435,8 +435,9 @@ check('B24 错误文案人话:含"找不到命令"与"绝对路径",且在同一
   assert.match(MSRC, /找不到命令[\s\S]{0,400}绝对路径/,
     '两句要在同一条消息里,不能一个在错误里一个在别处的注释里');
 });
-check('B25 既有导出未被本轮挪走(buildAddArgs/parseHeadersFromDetails/HEADER_KEY_RE/listMcpTools)', () => {
-  for (const n of ['buildAddArgs', 'parseHeadersFromDetails', 'listMcpTools', 'listToolsFromCfg']) {
+// r229:listMcpTools 随工具清单改读命令行原生删除(services/native-catalog.js 的 readMcpTools),不再在名单里。
+check('B25 既有导出未被本轮挪走(buildAddArgs/parseHeadersFromDetails/HEADER_KEY_RE/listToolsFromCfg)', () => {
+  for (const n of ['buildAddArgs', 'parseHeadersFromDetails', 'listToolsFromCfg']) {
     assert.equal(typeof MCP?.[n], 'function', `既有导出 ${n} 必须还在(check-mcp-add-headers 依赖)`);
   }
   assert.ok(MCP?.HEADER_KEY_RE instanceof RegExp, 'HEADER_KEY_RE 必须还在');

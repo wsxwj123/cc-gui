@@ -136,7 +136,7 @@ import { ChatInput, EffortSelector, EFFORT_LEVELS, markAutoUnavailable, MODE_MET
 import { isThirdPartyProvider } from './utils/autoAudit.js';
 import { saveOutcome } from './utils/saveOutcome.js';
 import { matchesAutoUnavailable, denialKind, isDontAskDenial, DONT_ASK_DENY_TEXT } from '../../server/utils/cli-strings.js';
-import { filterSlashCommands, slashBlocked, fetchSlashCommands } from './utils/slashCommands.js';
+import { filterSlashCommands, slashBlocked, fetchSlashCommands, retryIfStale } from './utils/slashCommands.js';
 import { SlashCommandMenu } from './components/SlashCommandMenu.jsx';
 import { useAtRef } from './hooks/useAtRef.js';
 import { AtRefPanel } from './components/AtRefPanel.jsx';
@@ -2168,15 +2168,21 @@ function HomeState({ tabIndex = 0 }) {
   // focus 重取:切走再切回 / 终端 cc switch 换了 provider 后,列表与置灰状态跟着变。
   useEffect(() => {
     let cancelled = false;
-    const load = () => {
+    let retryTimer = null;
+    // 首页没有会话,不带会话编号;后端返回旧值(native.stale)时 3 秒后再取一次,重取的那次不再接着重取
+    const load = (allowRetry = true) => {
       fetchSlashCommands(project?.path || '')
-        .then((d) => { if (!cancelled) setSlash(d); })
+        .then((d) => {
+          if (cancelled) return;
+          setSlash(d);
+          if (allowRetry) { clearTimeout(retryTimer); retryTimer = retryIfStale(d, () => load(false)); }
+        })
         .catch(() => {});
     };
     load();
     const onFocus = () => load();
     window.addEventListener('focus', onFocus);
-    return () => { cancelled = true; window.removeEventListener('focus', onFocus); };
+    return () => { cancelled = true; clearTimeout(retryTimer); window.removeEventListener('focus', onFocus); };
   }, [project?.path]);
   const filteredCmds = filterSlashCommands(slash.commands, text, slash.isAnthropic);
   useEffect(() => {
@@ -2595,6 +2601,7 @@ function HomeState({ tabIndex = 0 }) {
               selectedIndex={cmdIndex}
               provider={slash.provider}
               isAnthropic={slash.isAnthropic}
+              native={slash.native}
               onPick={pickCommand}
               className={showUsage ? undefined : "glass-popover absolute top-full left-0 right-0 mt-2 max-h-80 overflow-y-auto z-30 animate-glass-rise"}
             />

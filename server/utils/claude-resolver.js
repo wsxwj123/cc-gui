@@ -26,6 +26,7 @@ async function safeExecAsync(file, args, timeout = 5000, extra = {}) {
 import { existsSync, statSync, readdirSync, readFileSync, writeFileSync, mkdirSync, realpathSync, openSync, readSync, closeSync } from 'fs';
 import { homedir } from 'os';
 import { join, dirname } from 'path';
+import { createRequire } from 'module';
 
 const isWin = process.platform === 'win32';
 
@@ -376,6 +377,43 @@ export function claudeCommand(args = []) {
 export function resolveSdkClaude() {
   const hit = resolveClaude();
   return hit ? resolveSdkClaudeFrom(hit.path) : null;
+}
+
+/**
+ * r229(方案 1.2):读原生列表(清单进程、工具清单进程、`plugin details`)用的命令行,四处统一。
+ * 先取 resolveSdkClaude()(主会话实际驱动的那一个;Windows 上只会是包内 claude.exe 或 null,不会是 .cmd);
+ * 为 null 时取开发包自带的平台二进制(@anthropic-ai/claude-agent-sdk-<平台>-<架构>/claude[.exe]);两处都没有 → null。
+ * 返回的路径都能不经 shell 直接起,Windows 上也不经 cmd.exe。
+ */
+export function resolveCatalogCli() {
+  return resolveCatalogCliFrom(resolveSdkClaude());
+}
+
+/** resolveCatalogCli 的纯函数内核(platform / arch / resolve / exists 可注入,单测用来模拟 Windows 布局)。 */
+export function resolveCatalogCliFrom(sdkPath, opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  // 防御:Windows 上只接受 .exe(resolveSdkClaudeFrom 已保证;这里不让 .cmd / 无扩展名的壳漏进来)
+  if (sdkPath && (platform !== 'win32' || /\.exe$/i.test(sdkPath))) return sdkPath;
+  return bundledSdkCliPath(opts);
+}
+
+const requireHere = createRequire(import.meta.url);
+/** 开发包自带的平台二进制路径;子包没装(不支持的平台、安装时跳过可选依赖)→ null。 */
+export function bundledSdkCliPath({
+  platform = process.platform,
+  arch = process.arch,
+  resolve = (id) => requireHere.resolve(id),
+  exists = existsSync,
+} = {}) {
+  const ext = platform === 'win32' ? '.exe' : '';
+  const variants = platform === 'linux' ? [`linux-${arch}`, `linux-${arch}-musl`] : [`${platform}-${arch}`];
+  for (const v of variants) {
+    try {
+      const file = resolve(`@anthropic-ai/claude-agent-sdk-${v}/claude${ext}`);
+      if (file && exists(file)) return file;
+    } catch { /* 子包没装 */ }
+  }
+  return null;
 }
 
 /**

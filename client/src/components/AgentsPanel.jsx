@@ -1,7 +1,31 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Bot, RefreshCw, Save, Check, Plus, FileText, Download, Package, Trash2 } from './Icon.jsx';
+import { Bot, RefreshCw, Save, Check, Plus, FileText, Download, Package, Trash2, Pencil } from './Icon.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { useMultiSelect, SelModeToggle, BatchBar, SelCheckbox } from './MultiSelect.jsx';
+import { useStore } from '../stores/sessionStore.js';
+
+// r229:列表以命令行实际加载的子代理为准(GET /api/agents,接口文件 2.2),每条带来源。标签文字见接口文件第四节。
+const AGENT_SOURCE_LABELS = { other: '内置或其他', user: '个人', project: '工作区', plugin: '插件' };
+const agentSourceLabel = (a) => AGENT_SOURCE_LABELS[a?.source] || AGENT_SOURCE_LABELS.other;
+// 个人子代理的读、写、删接口按 ~/.claude/agents 下的文件名定位。frontmatter 里的 name 可能与文件名不同,
+// 所以从返回的 file 取文件名(去扩展名;Windows 路径按 \ 也切);没有 file 时才退回 name。
+function agentFileKey(a) {
+  const base = String(a?.file || '').split(/[\\/]/).pop() || '';
+  return base.replace(/\.(md|json)$/i, '') || a?.name || '';
+}
+const agentRowId = (a) => `${a?.source || ''}:${a?.file || a?.name || ''}`;
+// 只能查看的条目在右侧显示的说明(条件 + 祈使,不出现编辑入口)
+function readOnlyHint(a) {
+  if (a?.source === 'project') return a.file ? `工作区的子代理在这里只能查看。要修改,编辑文件 ${a.file}。` : '工作区的子代理在这里只能查看。';
+  if (a?.source === 'plugin') return '插件带的子代理在这里只能查看,随插件安装与卸载。';
+  return '内置或其他来源的子代理在这里只能查看。';
+}
+function agentsNoticeOf(native) {
+  const e = native?.error;
+  if (!e) return '';
+  const reason = typeof e.message === 'string' && e.message.trim() ? e.message.trim() : String(e.code || '原因未知');
+  return `未能从命令行读取子代理列表:${reason}${native.stale ? '。下面是上次读到的列表' : ''}`;
+}
 
 // ── 维护型常量:CLI 内置工具真实注册表 ──────────────────────────────────
 // agent .md 的 tools 字段 = 声明 ∩ CLI 真实注册表,写错名不报错、被 CLI 静默丢弃
@@ -120,16 +144,26 @@ export function AgentsPanel() {
     setInstalling('');
   };
 
-  const fetchAgents = async () => {
+  // 按会话存储里当前选中的工作区读(工作区级子代理只在带 cwd 时出现);切换工作区重读。
+  const cwd = useStore((s) => s.selectedProject?.path) || '';
+  const [nativeInfo, setNativeInfo] = useState(null);
+  const [everLoaded, setEverLoaded] = useState(false); // 只有第一次读取用整块转圈,之后刷新保留列表
+  const [viewing, setViewing] = useState(null); // 只能查看的条目(非个人子代理)
+  const fetchAgents = async (refresh = false) => {
     setLoading(true);
     try {
-      const res = await fetch('/api/agents');
+      const params = [];
+      if (cwd) params.push(`cwd=${encodeURIComponent(cwd)}`);
+      if (refresh) params.push('refresh=1');
+      const res = await fetch(`/api/agents${params.length ? `?${params.join('&')}` : ''}`);
       const d = await res.json();
-      setAgents(d.agents || []);
+      setAgents(Array.isArray(d.agents) ? d.agents : []);
+      setNativeInfo(d.native || null);
     } catch {}
     setLoading(false);
+    setEverLoaded(true);
   };
-  useEffect(() => { fetchAgents(); }, []);
+  useEffect(() => { setViewing(null); fetchAgents(); }, [cwd]);
 
   // 取当前 provider 的默认模型与可用模型(同 /api/model,ModelSelector 用的同一源)。
   useEffect(() => {
@@ -150,7 +184,9 @@ export function AgentsPanel() {
     }).catch(() => {});
   }, []);
 
+  // name 是 ~/.claude/agents 下的文件名(去扩展名),见 agentFileKey
   const open = async (name) => {
+    setViewing(null);
     setSelected(name);
     setConflict(null);
     try {
@@ -185,10 +221,11 @@ export function AgentsPanel() {
     setSaving(false);
   };
 
-  const del = async (name) => {
+  const del = async (a) => {
+    const name = agentFileKey(a);
     // window.confirm 在 Tauri WKWebView 里被屏蔽(返回 falsy)→ 删除按钮"点了没反应"。
     // 用项目自带的 confirmDialog(应用内弹层,异步返回 boolean)。
-    if (!(await confirmDialog(`删除 agent「${name}」？\n将删除 ~/.claude/agents/${name}.md，不可恢复。`, { danger: true }))) return;
+    if (!(await confirmDialog(`删除 agent「${a.name}」？\n将删除 ${a.file || `~/.claude/agents/${name}.md`}，不可恢复。`, { danger: true }))) return;
     try {
       await fetch(`/api/agents/${encodeURIComponent(name)}`, { method: 'DELETE' });
       if (selected === name) { setSelected(null); setContent(''); setFileMtime(null); setConflict(null); }
@@ -197,7 +234,7 @@ export function AgentsPanel() {
     } catch {}
   };
 
-  // 批量删除:只作用于可删的自定义 agent(a.format !== 'cli' 才有删除按钮),并发调各自 DELETE 端点。
+  // 批量删除:只作用于个人子代理(a.editable 才有删除按钮),按文件名并发调各自 DELETE 端点。
   const delOne = (name) => fetch(`/api/agents/${encodeURIComponent(name)}`, { method: 'DELETE' })
     .then(async (r) => { if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || '删除失败'); } });
   const onBatchDelete = async () => {
@@ -213,6 +250,7 @@ export function AgentsPanel() {
 
   const createNew = async () => {
     if (!/^[a-z0-9-]{1,64}$/.test(newName)) return confirmDialog('名字只能小写字母、数字、-');
+    setViewing(null);
     setSelected(newName);
     setFileMtime(null); // 新文件,保存走无条件写入
     setConflict(null);
@@ -244,7 +282,8 @@ export function AgentsPanel() {
   const editModelOpts = editModel && editModel !== '' && !baseModelOpts.includes(editModel)
     ? [editModel, ...baseModelOpts] : baseModelOpts;
 
-  if (loading) return <div className="flex items-center justify-center py-12"><RefreshCw size={16} className="animate-spin text-ink-faint" /></div>;
+  if (!everLoaded) return <div className="flex items-center justify-center py-12"><RefreshCw size={16} className="animate-spin text-ink-faint" /></div>;
+  const agentsNotice = agentsNoticeOf(nativeInfo);
 
   return (
     <div className="h-full flex flex-col">
@@ -257,13 +296,20 @@ export function AgentsPanel() {
             <button onClick={() => { const n = !showBuiltin; setShowBuiltin(n); if (n) fetchBuiltin(); }}
               className={`p-1 hover:text-accent ${showBuiltin ? 'text-accent' : 'text-ink-faint'}`} title="安装内置 Agent 预设（explorer/oracle/orchestrator 等）"><Package size={12} /></button>
             <button onClick={() => setCreating(!creating)} className="p-1 text-ink-faint hover:text-accent" title="新建 agent"><Plus size={12} /></button>
-            {agents.some((a) => a.format !== 'cli') && <SelModeToggle selMode={ms.selMode} onToggle={() => (ms.selMode ? ms.exit() : ms.enter())} size={12} />}
-            <button onClick={fetchAgents} className="p-1 text-ink-faint hover:text-ink-muted" title="刷新列表"><RefreshCw size={11} /></button>
+            {agents.some((a) => a.editable) && <SelModeToggle selMode={ms.selMode} onToggle={() => (ms.selMode ? ms.exit() : ms.enter())} size={12} />}
+            <button onClick={() => fetchAgents(true)} disabled={loading} className="p-1 text-ink-faint hover:text-ink-muted" title="刷新列表(重新从命令行读取)">
+              <RefreshCw size={11} className={loading ? 'animate-spin' : ''} />
+            </button>
           </div>
         </div>
         <p className="text-[10px] text-ink-faint mt-1 font-body leading-snug">
-          此处为本机 <code className="text-ink-muted">~/.claude/agents</code> 中保存的 agent 定义。对话过程中 Claude 会按需调用这些 agent 执行子任务。
+          列出命令行在当前工作区加载的子代理及来源。个人子代理保存在 <code className="text-ink-muted">~/.claude/agents</code>,可在此编辑、删除;其他来源只能查看。对话过程中 Claude 会按需调用这些 agent 执行子任务。
         </p>
+        {agentsNotice && (
+          <div role="status" className="mt-1.5 px-2 py-1 rounded bg-amber-500/10 text-[10px] text-amber-700 font-body leading-snug break-words">
+            {agentsNotice}
+          </div>
+        )}
       </div>
 
       {creating && (
@@ -316,9 +362,9 @@ export function AgentsPanel() {
       )}
 
       {ms.selMode && <BatchBar count={ms.count} busy={ms.busy} onDelete={onBatchDelete} onExit={ms.exit} noun="个 agent"
-        allIds={agents.filter((a) => a.format !== 'cli').map((a) => a.name)} onSetAll={ms.setAll} selectedSet={ms.selected} />}
+        allIds={agents.filter((a) => a.editable).map(agentFileKey)} onSetAll={ms.setAll} selectedSet={ms.selected} />}
       <div className="flex-1 min-h-0 overflow-hidden flex">
-        <div className="w-[140px] border-r border-canvas-deep overflow-y-auto shrink-0">
+        <div className="w-[168px] border-r border-canvas-deep overflow-y-auto shrink-0">
           {agents.length === 0 && (
             <div className="p-3 text-center space-y-2">
               <p className="text-[11px] text-ink-faint font-body">无 agent</p>
@@ -327,20 +373,40 @@ export function AgentsPanel() {
             </div>
           )}
           {agents.map((a) => {
-            const canSel = ms.selMode && a.format !== 'cli';
+            // 只有个人子代理(editable)可编辑、可删、可多选;其余点开只能查看
+            const key = agentFileKey(a);
+            const canSel = ms.selMode && a.editable;
+            const active = a.editable ? selected === key : (viewing && agentRowId(viewing) === agentRowId(a));
+            const onRow = () => {
+              if (canSel) return ms.toggle(key);
+              if (ms.selMode) return;
+              if (a.editable) return open(key);
+              setSelected(null); setContent(''); setFileMtime(null); setConflict(null);
+              setViewing(a);
+            };
             return (
-            <div key={a.name} className="group relative flex items-center">
-              {canSel && <SelCheckbox checked={ms.selected.has(a.name)} onClick={() => ms.toggle(a.name)} size={12} className="ml-1.5" />}
-              <button onClick={() => (canSel ? ms.toggle(a.name) : open(a.name))}
-                className={`flex-1 min-w-0 sidebar-item text-left px-3 py-2 text-xs font-body truncate ${selected === a.name ? 'active text-accent' : 'text-ink-soft'} ${ms.selMode && a.format === 'cli' ? 'opacity-40' : ''}`}
-                title={ms.selMode && a.format === 'cli' ? '内置 CLI agent,不可删除' : a.description}>
-                <FileText size={10} className="inline mr-1 text-ink-faint" />{a.name}
+            <div key={agentRowId(a)} className="group relative flex items-start">
+              {canSel && <SelCheckbox checked={ms.selected.has(key)} onClick={() => ms.toggle(key)} size={12} className="ml-1.5 mt-2" />}
+              <button onClick={onRow}
+                className={`flex-1 min-w-0 sidebar-item text-left px-3 py-1.5 text-xs font-body ${active ? 'active text-accent' : 'text-ink-soft'} ${ms.selMode && !a.editable ? 'opacity-40' : ''} ${a.editable && !ms.selMode ? 'pr-11' : ''}`}
+                title={ms.selMode && !a.editable ? '只有个人子代理可以删除' : (a.description || a.name)}>
+                <div className="flex items-center min-w-0">
+                  <FileText size={10} className="shrink-0 mr-1 text-ink-faint" />
+                  <span className="truncate">{a.name}</span>
+                </div>
+                <div className="mt-0.5 flex flex-wrap gap-1 text-[9.5px] leading-tight">
+                  <span className="px-1 py-px rounded bg-canvas-deep text-ink-faint">{agentSourceLabel(a)}</span>
+                  {a.loaded === false && <span className="px-1 py-px rounded bg-amber-500/15 text-amber-700">命令行未加载</span>}
+                  {a.shadowedBy === 'project' && <span className="px-1 py-px rounded bg-amber-500/15 text-amber-700">已被工作区同名子代理覆盖</span>}
+                </div>
               </button>
-              {!ms.selMode && a.format !== 'cli' && (
-                <button onClick={() => del(a.name)} title="删除该 agent"
-                  className="absolute right-1 opacity-0 group-hover:opacity-100 p-1 rounded text-ink-faint hover:text-red-500 hover:bg-black/5 transition-opacity">
-                  <Trash2 size={11} />
-                </button>
+              {!ms.selMode && a.editable && (
+                <div className="absolute right-1 top-1 flex opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                  <button onClick={() => open(key)} title="编辑该子代理"
+                    className="p-1 rounded text-ink-faint hover:text-accent hover:bg-black/5"><Pencil size={11} /></button>
+                  <button onClick={() => del(a)} title="删除该子代理"
+                    className="p-1 rounded text-ink-faint hover:text-red-500 hover:bg-black/5"><Trash2 size={11} /></button>
+                </div>
               )}
             </div>
             );
@@ -406,6 +472,21 @@ export function AgentsPanel() {
 在 MCP 面板添加/删除 MCP 时,会自动把 <code className="text-ink-muted">mcp__服务器名__*</code> 同步进所有 agent 的 <code className="text-ink-muted">tools</code>,无需手动维护。如需精确控制(只放行单个工具或从某 agent 移除),可在上方手改:<code className="text-ink-muted">mcp__服务器名__*</code> 放行该服务器全部工具,<code className="text-ink-muted">mcp__服务器名__工具名</code> 仅放行单个;删掉对应条目即禁用。<code className="text-ink-muted">tools</code> 字段整行删除则继承全部工具(含所有 MCP)。
               </div>
             </>
+          ) : viewing ? (
+            <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2 font-body">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-xs font-mono text-ink-soft break-all">{viewing.name}</span>
+                <span className="text-[10px] px-1 py-px rounded bg-canvas-deep text-ink-faint">{agentSourceLabel(viewing)}</span>
+              </div>
+              {(viewing.model || viewing.plugin) && (
+                <div className="text-[10px] text-ink-faint space-x-3">
+                  {viewing.model && <span>模型 <code className="text-ink-muted">{viewing.model}</code></span>}
+                  {viewing.plugin && <span>插件 <code className="text-ink-muted">{viewing.plugin}</code></span>}
+                </div>
+              )}
+              <p className="text-[11px] text-ink-muted leading-relaxed whitespace-pre-wrap break-words">{viewing.description || '命令行没有给出说明。'}</p>
+              <p className="text-[10px] text-ink-faint leading-snug break-all">{readOnlyHint(viewing)}</p>
+            </div>
           ) : (
             <p className="text-[11px] text-ink-faint p-6 text-center font-body">选择左侧 agent 编辑</p>
           )}
