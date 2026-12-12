@@ -129,7 +129,9 @@ caseTest('G7 回复进行中点停止:当前这一轮停下(记录里有中断�
   await expect.poll(() => recordsOf(ctx).some((r) => r.type === 'user' && JSON.stringify(r.message).includes('[Request interrupted')), { message: '被停的那一轮应有中断标记', timeout: 20_000 }).toBe(true);
   await settle(page, ctx);
   expect(texts(ctx).filter((t) => t === q1).length, '排着的消息随后处理一次').toBe(1);
-  expect(launchLog(ctx.workspaceName).length, '命令行进程没有被中止重启').toBe(1);
+  // 读斜杠命令清单的短进程带 --no-session-persistence(不处理消息、不落盘),不是对话进程;对话进程不带它。按启动参数认,不按先后。
+  const convLaunches = launchLog(ctx.workspaceName).filter((l) => !(Array.isArray(l.argv) && l.argv.includes('--no-session-persistence')));
+  expect(convLaunches.length, `这个会话的对话进程没有被中止重启(启动记录 ${JSON.stringify(convLaunches.map((l) => ({ pid: l.pid, sid: l.sid })))})`).toBe(1);
   expect(controlLog(ctx.workspaceName).filter((c) => c.subtype === 'interrupt' && c.cancel_queued === true).length, '主停止键发普通中断').toBe(0);
   expect(await ui.roundsDone(page), '排队那一轮的回复显示在对话流里').toBeGreaterThanOrEqual(1);
 });
