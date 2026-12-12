@@ -4,7 +4,8 @@
 //   readMcpTools  一个 MCP 服务器的工具清单:先借活会话的 mcpServerStatus(),否则起工具清单进程、只放行这一个服务器。
 //   readPluginDetails  插件内容:`claude plugin details -- <名字>`,不经 shell、Windows 上也不经 cmd.exe。
 // 清单进程 / 工具清单进程:开发包 query(),输入流一条消息都不推(不发对话请求、不花钱),persistSession:false(不写会话记录),
-// 命令行层设置挡住钩子与「设置里写命令」的键(PROBE_SETTINGS);读完即关,超时或出错后进程连同子进程一并结束。
+// 命令行层设置挡住钩子与「设置里写命令」的键(PROBE_SETTINGS),并固定会话记录保留天数(probeSettings);
+// 读完即关,超时或出错后进程连同子进程一并结束。
 // 不导入 chat.js(避免循环导入):活会话的查找由 chat.js 经 setLiveQueryLookup 注入。
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
 import { execFile as nodeExecFile } from 'node:child_process';
@@ -29,6 +30,25 @@ import {
 export const PROBE_SETTINGS = Object.freeze({
   disableAllHooks: true, apiKeyHelper: '', awsAuthRefresh: '', awsCredentialExport: '', otelHeadersHelper: '',
 });
+
+// 会话记录保留天数(安全审计修复一)。命令行层的 cleanupPeriodDays 压得过工作区设置;不固定的话,工作区写 1 天、
+// 读清单的进程活过约 9 秒,命令行的后台清理就按 1 天删掉家目录下所有工作区的旧会话记录。
+export const CLEANUP_DAYS_DEFAULT = 30; // 命令行默认值
+export const CLEANUP_DAYS_MAX = 36500; // 实测:这个值下清理照跑,一份记录都不删
+/**
+ * 个人设置文件的文本 → 读清单的进程用的 cleanupPeriodDays。
+ * 是 ≥1 的整数 → 用它(大于 36500 按 36500);没写这个键 → 30;写了别的值、解析不了、顶层不是对象 → 36500(宁可不删)。
+ * 返回值永远是 1–36500 的整数:实测命令行层设置里这个键不合法(0、字符串)时,命令行丢掉整份命令行层设置,关钩子随之失效。
+ */
+export function cleanupDaysFromText(text) {
+  let j;
+  try { j = JSON.parse(text); } catch { return CLEANUP_DAYS_MAX; }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return CLEANUP_DAYS_MAX;
+  if (!Object.prototype.hasOwnProperty.call(j, 'cleanupPeriodDays')) return CLEANUP_DAYS_DEFAULT;
+  const v = j.cleanupPeriodDays;
+  if (!Number.isInteger(v) || v < 1) return CLEANUP_DAYS_MAX;
+  return Math.min(v, CLEANUP_DAYS_MAX);
+}
 
 const HTTP_STATUS = Object.freeze({
   INVALID_INPUT: 400, CLI_UNAVAILABLE: 503, CLI_TOO_OLD: 503, CLI_TIMEOUT: 504, PROBE_CLOSED: 503,
@@ -181,6 +201,7 @@ export function createNativeCatalog(overrides = {}) {
     resolveWorkspace: resolveWorkspacePath,
     env: cleanChildEnv,
     home: homedir,
+    readFile: (file) => fsp.readFile(file, 'utf-8'),
     neutralDir: () => prepareNeutralDir(d.home(), { platform: d.platform }),
     now: Date.now,
     platform: process.platform,
@@ -240,6 +261,17 @@ export function createNativeCatalog(overrides = {}) {
       cur = parent;
     }
     return out;
+  }
+
+  /**
+   * 读清单的进程(命令清单两种、工具清单)的命令行层设置:PROBE_SETTINGS + extra + cleanupPeriodDays。
+   * 每次起进程前现读个人设置文件(与指纹读的同一个);文件不存在 → 30,读不出 → 36500(见 cleanupDaysFromText)。
+   */
+  async function probeSettings(extra = {}) {
+    let days;
+    try { days = cleanupDaysFromText(await d.readFile(path.join(d.home(), '.claude', 'settings.json'))); }
+    catch (e) { days = e?.code === 'ENOENT' ? CLEANUP_DAYS_DEFAULT : CLEANUP_DAYS_MAX; }
+    return { ...PROBE_SETTINGS, ...extra, cleanupPeriodDays: days };
   }
 
   // ── 进程:起、等握手、关 ────────────────────────────────────────────────────────────────────────
@@ -412,11 +444,12 @@ export function createNativeCatalog(overrides = {}) {
       const cli = safeResolveCli();
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
       const pluginNames = await readInstalledPluginNames();
+      const settings = await probeSettings();
       // 有工作区:三层设置都读(只给 ['user'] 时工作区的命令、技能、代理全部消失,E15)。
       // 没有工作区:中立目录只读个人这一层;中立目录自己的工作区、本地两层设置不属于任何工作区,不读(AUTO-SECURITY-1 第 2 条)。
       const run = cwd
-        ? launch({ cli, cwd, settingSources: ['user', 'project', 'local'], settings: PROBE_SETTINGS, noMcp: true })
-        : launch({ cli, cwd: d.neutralDir(), settingSources: ['user'], settings: PROBE_SETTINGS, noMcp: true });
+        ? launch({ cli, cwd, settingSources: ['user', 'project', 'local'], settings, noMcp: true })
+        : launch({ cli, cwd: d.neutralDir(), settingSources: ['user'], settings, noMcp: true });
       try {
         const init = await awaitHandshake(run, deadline, d.catalogTimeoutMs);
         return {
@@ -600,7 +633,7 @@ export function createNativeCatalog(overrides = {}) {
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
       const run = launch({
         cli, cwd: ws, settingSources: ['user', 'project', 'local'],
-        settings: { ...PROBE_SETTINGS, allowedMcpServers: [{ serverName: name }] }, noMcp: false,
+        settings: await probeSettings({ allowedMcpServers: [{ serverName: name }] }), noMcp: false,
       });
       try {
         await awaitHandshake(run, deadline, d.toolsTimeoutMs);

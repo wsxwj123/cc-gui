@@ -105,8 +105,8 @@ await check('C1 清单进程选项:输入流不产出、不连 MCP、挡钩子�
   assert.equal(o.strictMcpConfig, true);
   assert.equal(o.persistSession, false);
   assert.deepEqual(o.settingSources, ['user', 'project', 'local']);
-  assert.deepEqual(o.settings, { disableAllHooks: true, apiKeyHelper: '', awsAuthRefresh: '', awsCredentialExport: '', otelHeadersHelper: '' });
-  assert.deepEqual({ ...PROBE_SETTINGS }, o.settings);
+  assert.deepEqual(o.settings, { disableAllHooks: true, apiKeyHelper: '', awsAuthRefresh: '', awsCredentialExport: '', otelHeadersHelper: '', cleanupPeriodDays: 30 });
+  assert.deepEqual({ ...PROBE_SETTINGS, cleanupPeriodDays: 30 }, o.settings);
   assert.equal(o.pathToClaudeCodeExecutable, '/fake/claude');
   assert.equal(o.cwd, ws);
   assert.equal(o.env.MARK, 'clean-env');
@@ -114,6 +114,58 @@ await check('C1 清单进程选项:输入流不产出、不连 MCP、挡钩子�
   assert.equal(sdk.calls[0].closed, true, '读完即关');
   assert.equal(r.native.origin, 'probe');
   assert.equal(r.native.error, null);
+});
+await check('C1s 会话记录保留天数:三类读清单的进程都在命令行层带 cleanupPeriodDays,按个人设置取值且永远是 1–36500 的整数;PROBE_SETTINGS 原有各键不变', async () => {
+  assert.deepEqual({ ...PROBE_SETTINGS }, { disableAllHooks: true, apiKeyHelper: '', awsAuthRefresh: '', awsCredentialExport: '', otelHeadersHelper: '' });
+  const denied = async () => { throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }); };
+  const cases = [
+    ['文件不存在', null, 30],
+    ['没写这个键', '{"env":{"A":"1"}}', 30],
+    ['合法整数', '{"cleanupPeriodDays":7}', 7],
+    ['下限 1', '{"cleanupPeriodDays":1}', 1],
+    ['上限 36500', '{"cleanupPeriodDays":36500}', 36500],
+    ['0', '{"cleanupPeriodDays":0}', 36500],
+    ['负数', '{"cleanupPeriodDays":-3}', 36500],
+    ['小数', '{"cleanupPeriodDays":1.5}', 36500],
+    ['字符串', '{"cleanupPeriodDays":"30"}', 36500],
+    ['null', '{"cleanupPeriodDays":null}', 36500],
+    ['大于 36500', '{"cleanupPeriodDays":99999}', 36500],
+    ['JSON 坏掉', '{"cleanupPeriodDays":7', 36500],
+    ['顶层是数组', '[{"cleanupPeriodDays":7}]', 36500],
+    ['读不出', '{"cleanupPeriodDays":7}', 36500, denied],
+  ];
+  for (const [i, [label, text, want, readFile]] of cases.entries()) {
+    const home = path.join(ROOT, `home-cleanup-${i}`);
+    const ws = path.join(home, 'work', 'w');
+    fs.mkdirSync(path.join(ws, '.claude'), { recursive: true });
+    put(path.join(ws, '.claude', 'settings.json'), '{"cleanupPeriodDays":1}');
+    if (text !== null) put(path.join(home, '.claude', 'settings.json'), text);
+    const sdk = makeSdk(() => ({ status: () => [{ name: 'srv', status: 'connected', tools: [] }] }));
+    const { cat } = mk({ sdk, home: () => home, ...(readFile ? { readFile } : {}) });
+    await cat.readCommands({ cwd: ws });
+    await cat.readCommands({});
+    await cat.readMcpTools({ cwd: ws, name: 'srv' });
+    assert.equal(sdk.calls.length, 3, label);
+    const [withWs, neutral, tools] = sdk.calls.map((c) => c.options);
+    assert.deepEqual([withWs.cwd, neutral.cwd, tools.cwd], [ws, NEUTRAL, ws], label);
+    assert.deepEqual(withWs.settings, { ...PROBE_SETTINGS, cleanupPeriodDays: want }, label);
+    assert.deepEqual(neutral.settings, { ...PROBE_SETTINGS, cleanupPeriodDays: want }, label);
+    assert.deepEqual(tools.settings, { ...PROBE_SETTINGS, allowedMcpServers: [{ serverName: 'srv' }], cleanupPeriodDays: want }, label);
+    for (const o of [withWs, neutral, tools]) {
+      const v = o.settings.cleanupPeriodDays;
+      assert.ok(Number.isInteger(v) && v >= 1 && v <= 36500, `${label}:${v}`);
+    }
+  }
+  // 每次起进程时现读:改个人设置后刷新,新进程带新值
+  const home = path.join(ROOT, 'home-cleanup-reread');
+  const ws = path.join(home, 'work', 'w');
+  fs.mkdirSync(ws, { recursive: true });
+  put(path.join(home, '.claude', 'settings.json'), '{"cleanupPeriodDays":7}');
+  const { cat, sdk } = mk({ home: () => home });
+  await cat.readCommands({ cwd: ws });
+  put(path.join(home, '.claude', 'settings.json'), '{"cleanupPeriodDays":9}');
+  await cat.readCommands({ cwd: ws, refresh: true });
+  assert.deepEqual(sdk.calls.map((c) => c.options.settings.cleanupPeriodDays), [7, 9]);
 });
 await check('C1b 输入流一条消息都不推(关闭前 next() 一直挂着,关闭后结束且不带值)', async () => {
   const sdk = makeSdk(() => ({ init: 'hang' }));
