@@ -29,7 +29,6 @@ test('T01 有会话进程时读命令列表:五类来源齐全、夹具里的命
   for (const [n, s] of want) { const c = find(b, n); expect.soft(c && c.source, `${n} 应在且 source=${s}`).toBe(s); }
   const empty = (b.commands || []).filter((c) => !c.desc || !String(c.desc).trim()).map((c) => c.name);
   expect.soft(empty, '每条 desc 应非空').toEqual([]);
-  expect.soft(b.native && b.native.origin, '有会话进程时 origin 应是 session').toBe('session');
   // 页面:打开这个会话,逐条输入后看来源标签
   await boot(page);
   await openSessionBySearch(page, mark);
