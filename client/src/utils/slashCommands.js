@@ -61,3 +61,17 @@ export function slashNativeNotice(native) {
   const reason = typeof e.message === 'string' && e.message.trim() ? e.message.trim() : String(e.code || '原因未知');
   return `未能从命令行读取命令列表:${reason}`;
 }
+
+/**
+ * 斜杠菜单的选中项变化后,菜单滚动容器应设的 scrollTop(只计算,不碰页面元素)。
+ * itemTop / itemHeight:选中项的 offsetTop / offsetHeight(相对菜单容器);scrollTop / clientHeight:容器当前值。
+ * 选中项在上方被遮住 → 顶端对齐;在下方被遮住 → 底端对齐;已完整可见 → 原值不变。
+ * isFirst:选中的是第一条、且滚回顶端时它仍完整可见 → 0,让第一条上方随列表滚动的标题行与读取失败说明一并露出。
+ */
+export function slashMenuScrollTop({ itemTop, itemHeight, scrollTop, clientHeight, isFirst = false }) {
+  const itemBottom = itemTop + itemHeight;
+  if (isFirst && itemBottom <= clientHeight) return 0;
+  if (itemTop < scrollTop) return itemTop;
+  if (itemBottom > scrollTop + clientHeight) return itemBottom - clientHeight;
+  return scrollTop;
+}

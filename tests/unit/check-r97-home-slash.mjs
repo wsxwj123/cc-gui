@@ -218,6 +218,30 @@ await check('§1.3 json() 抛错 → Promise reject', async () => {
   );
 });
 
+// r229:菜单渲染全部条目后,键盘上下选中项要滚进菜单可见区;滚动位置的计算是纯函数。
+const slashMenuScrollTop = SUM?.slashMenuScrollTop;
+await check('r229 slashMenuScrollTop 已导出', () => {
+  assert.strictEqual(typeof slashMenuScrollTop, 'function');
+});
+await check('r229 slashMenuScrollTop:选中项在上方被遮住 → 顶端对齐(= itemTop),上沿被遮住一截也算', () => {
+  assert.strictEqual(slashMenuScrollTop({ itemTop: 120, itemHeight: 36, scrollTop: 200, clientHeight: 320 }), 120);
+  assert.strictEqual(slashMenuScrollTop({ itemTop: 190, itemHeight: 36, scrollTop: 200, clientHeight: 320 }), 190);
+});
+await check('r229 slashMenuScrollTop:选中项在下方被遮住 → 底端对齐(= itemTop + itemHeight - clientHeight),下沿被遮住一截也算', () => {
+  assert.strictEqual(slashMenuScrollTop({ itemTop: 600, itemHeight: 36, scrollTop: 200, clientHeight: 320 }), 316);
+  assert.strictEqual(slashMenuScrollTop({ itemTop: 500, itemHeight: 36, scrollTop: 200, clientHeight: 320 }), 216);
+});
+await check('r229 slashMenuScrollTop:已完整可见 → 原值不变(含恰好贴顶、恰好贴底)', () => {
+  assert.strictEqual(slashMenuScrollTop({ itemTop: 300, itemHeight: 36, scrollTop: 200, clientHeight: 320 }), 200);
+  assert.strictEqual(slashMenuScrollTop({ itemTop: 200, itemHeight: 36, scrollTop: 200, clientHeight: 320 }), 200);
+  assert.strictEqual(slashMenuScrollTop({ itemTop: 484, itemHeight: 36, scrollTop: 200, clientHeight: 320 }), 200);
+});
+await check('r229 slashMenuScrollTop:第一条且滚回顶端放得下 → 0(标题行一并露出);放不下按上方被遮住处理', () => {
+  assert.strictEqual(slashMenuScrollTop({ itemTop: 60, itemHeight: 36, scrollTop: 300, clientHeight: 320, isFirst: true }), 0);
+  assert.strictEqual(slashMenuScrollTop({ itemTop: 60, itemHeight: 36, scrollTop: 0, clientHeight: 320, isFirst: true }), 0);
+  assert.strictEqual(slashMenuScrollTop({ itemTop: 300, itemHeight: 36, scrollTop: 500, clientHeight: 320, isFirst: true }), 300);
+});
+
 // ══════════════════════════════════════════════════════════════════════════
 // B. `@` 纯函数契约(INTERFACE §2)—— client/src/utils/atRef.js
 // ══════════════════════════════════════════════════════════════════════════
@@ -549,8 +573,8 @@ await check('§5.2/B15/B17 className 是带默认值的 prop,默认类名逐字�
 await check('§5.2/B3 第三方阻止判据走 slashBlocked(从 ../utils/slashCommands.js import)', () => {
   assert.match(SM, /import \{[^}]*slashBlocked[^}]*\} from '\.\.\/utils\/slashCommands\.js'/);
 });
-await check('§5.2/B1/B3/B18 文案逐字在场', () => {
-  for (const t of ['Slash 命令', '仅订阅', 'partial', 'TUI', '(cc switch)', '还有 ', '个命令...']) {
+await check('§5.2/B1/B3 文案逐字在场(r229 去掉了 B18 的「还有 N 个命令...」脚注)', () => {
+  for (const t of ['Slash 命令', '仅订阅', 'partial', 'TUI', '(cc switch)']) {
     assert.ok(SM.includes(t), `缺文案 ${t}`);
   }
 });
@@ -558,8 +582,15 @@ await check('§5.2 TYPE_ICONS 与 TYPE_LABELS 各定义 1 处', () => {
   assert.strictEqual(count(SM, /(?:const|let|var)\s+TYPE_ICONS\s*=/g), 1);
   assert.strictEqual(count(SM, /(?:const|let|var)\s+TYPE_LABELS\s*=/g), 1);
 });
-await check('§5.2/B18 渲染截断 .slice(0, 50) 逐字在场', () => {
-  assert.match(SM, /\.slice\(0, 50\)/);
+await check('§5.2/B18(r229 改动)不截断:commands 上没有 .slice( 截断,渲染遍历 commands.map( 全部条目,没有「还有 N 个命令...」脚注', () => {
+  assert.ok(!/commands\.slice\(/.test(SM), 'r229 起菜单渲染全部条目,不许对 commands 截断');
+  assert.match(SM, /\{commands\.map\(\(c, i\) =>/, '渲染必须遍历全部 commands');
+  assert.ok(!SM.includes('个命令...'), '「还有 N 个命令...」脚注已去掉');
+});
+await check('§5.2(r229)选中项滚动只改菜单自己的 scrollTop:计算走 slashMenuScrollTop,不用 scrollIntoView', () => {
+  assert.match(SM, /import \{[^}]*slashMenuScrollTop[^}]*\} from '\.\.\/utils\/slashCommands\.js'/);
+  assert.ok(!/\.scrollIntoView\s*(?:\?\.)?\(/.test(SM), 'scrollIntoView 会带着外层和页面一起滚');
+  for (const t of ['offsetTop', 'offsetHeight', 'scrollTop', 'clientHeight']) assert.ok(SM.includes(t), `缺 ${t}`);
 });
 await check('§5.2/B3/B34/M40 disabled 取值只由阻止判据决定:disabled={blocked}(partial / TUI 不得进 disabled)', () => {
   assert.ok(SM.includes('disabled='), '阻止项必须真的 disabled');
