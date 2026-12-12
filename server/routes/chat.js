@@ -38,6 +38,7 @@ import { cleanChildEnv, stripHostClaudeEnv } from '../utils/child-env.js';
 export { cleanChildEnv, stripHostClaudeEnv };
 import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWithoutLifecycle, registerSlot, unregisterSlot, withdrawUuidsOfSlot, withdrawPendingOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf, handoffStateOf, sessionHandoffs, withdrawUuids as withdrawSessionUuids } from '../services/handoff-ledger.js';
 import { liveRegistration } from '../services/cli-session-registry.js';
+import { setLiveQueryLookup } from '../services/native-catalog.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
 import { DANGEROUS_BASH, NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, modeBreadth, nativeModeHookDecision } from '../utils/perm-shared.js';
 import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
@@ -478,6 +479,19 @@ function killProcessTree(proc) {
 // surface the live list to the GUI's Subagent monitor panel.
 const activeProcesses = new Map();
 
+// r229(方案 1.4 第 1 步、1.6):把「按会话号或工作区找活会话进程的查询对象」注入取数层(取数层不导入本文件,避免循环导入)。
+// 能用 = slotUsable(存活、不在关闭中、输入没关),空闲或回合中都行(实测回合中调只读控制请求毫秒返回、回合照常结束,E13)。
+// 先按会话号找;给了 cwd 且按会话号没找到时,再取工作区相同的任一个(同一工作区的会话读同一组 MCP 配置)。
+setLiveQueryLookup(({ sessionId, cwd } = {}) => {
+  const usable = (slot) => !!slot?.query && slotUsable(slot);
+  if (sessionId) for (const slot of activeProcesses.values()) if (slot.sessionId === sessionId && usable(slot)) return slot.query;
+  if (cwd) {
+    const want = canonicalCwd(cwd);
+    for (const slot of activeProcesses.values()) if (usable(slot) && slot.cwd && canonicalCwd(slot.cwd) === want) return slot.query;
+  }
+  return null;
+});
+
 // A1(D1)/A2(D2) 停止范围判定 —— 抽成纯函数供 tests/unit/check-stop-epoch-scope.mjs 单测。
 // 背景:liveTasks 跨回合保留(条目带 epoch),但此前只用于优雅窗计数,没用来决定"给谁发
 // stopTask" → 打断当前回合会连带杀掉上一回合派出、仍在后台跑的子代理(原生 Esc 不杀,GUI
@@ -725,42 +739,6 @@ export function stallWatchdogBusy(slot, now = Date.now()) {
 // "还有卡在等用户回答""已在 4s 去抖收尾"两种让路情况依赖模块状态,由调用方另判。
 export function shouldStallWatchdogFire(slot, now = Date.now()) {
   return !slot.idle && !!(slot.turnSubagentSeen || slot.revived) && !stallWatchdogBusy(slot, now);
-}
-
-// ── F1:CLI init 事件上报的权威命令/技能表 ─────────────────────────────────────
-// /api/slash-commands 靠扫三处磁盘枚举,而 CLI 的内置 skill(/loop 等)打包在二进制里、
-// 磁盘上没有对应目录 → 用户敲 "/" 永远看不到它们(#11 的全部根因)。init 事件的
-// slash_commands + skills 是唯一权威来源(CLI 侧 = commands.filter(userInvocable !== false))。
-// 按 cwd 记(项目级命令因 cwd 而异),上限 20 条防无界增长(Map 迭代序=插入序,满了删最早的)。
-// 纯内存态:GUI server 重启后为空,合并逻辑必须容忍 null(回落纯磁盘扫描的现状)。
-const initCommandCache = new Map(); // cwd → { commands: string[], skills: string[], at: number }
-const INIT_CACHE_MAX = 20;
-
-// cwd 未命中就返回 null,【不回落】到"最近一次任意 cwd"的表。曾以为回落只会带进全局内置类
-// (项目级命令由磁盘扫描按 cwd 精确提供、先于合并插入),但真机抓 init 事件证伪:slash_commands
-// 里确实含项目级命令(某项目的 od-contribute 就在那 171 条里)→ 回落会把 A 项目的项目命令名
-// 追加进 B 项目的补全列表(幽灵命令),而新项目发首条消息前必然 miss,正是用户敲 "/" 的高频时点。
-// 回落的剩余收益(其他内置 skill 在首条消息前提前可见)远小于跨项目泄漏的困惑;/loop 另有
-// BUILTIN_COMMANDS 兜底,miss 时列表与改动前一致。
-export function getInitCommands(cwd) {
-  return initCommandCache.get(cwd) || null;
-}
-
-// 把 init 表并进磁盘扫描结果:只补缺失的名字,已有条目原样保留(BUILTIN_COMMANDS 由此
-// 退化成"描述元数据表",不再是可用性判据)。就地改 commands 并返回它。
-// 纯函数,tests/unit/check-slash-init-merge.mjs 真 import。
-export function mergeInitCommands(commands, init) {
-  if (!init) return commands;
-  const names = new Set(commands.map((c) => c.name));
-  for (const raw of [...(init.commands || []), ...(init.skills || [])]) {
-    if (typeof raw !== 'string' || !raw.trim()) continue;
-    const name = raw.startsWith('/') ? raw : `/${raw}`;
-    if (names.has(name)) continue;
-    names.add(name);
-    // init 出现 = CLI 真有这条命令,故一律不过 SUBSCRIPTION_ONLY_NAMES 门。
-    commands.push({ name, desc: 'CLI 上报的可用命令（无本地描述）', type: 'builtin', requiresAnthropic: false });
-  }
-  return commands;
 }
 
 export function getActiveChatProcesses() {
@@ -4081,16 +4059,6 @@ async function handleChatPost(req, res) {
               console.error('[chat] draft-session binding persist failed:', error?.message || error);
             }
           }
-        }
-        // F1:init 带的权威命令/技能表喂给 /api/slash-commands(含打包进二进制、磁盘扫不到的
-        // 内置 skill)。与上一个 if 分开写:那条有 !slot.sessionId 前置,复用回合(resume)时
-        // 恒 false,而命令表每回合都值得刷新。
-        if (m.type === 'system' && m.subtype === 'init'
-            && (Array.isArray(m.slash_commands) || Array.isArray(m.skills))) {
-          if (!initCommandCache.has(slot.cwd) && initCommandCache.size >= INIT_CACHE_MAX) {
-            initCommandCache.delete(initCommandCache.keys().next().value); // 满了删最早插入的
-          }
-          initCommandCache.set(slot.cwd, { commands: m.slash_commands || [], skills: m.skills || [], at: Date.now() });
         }
         if (m.type === 'assistant' && Array.isArray(m.message?.content)) {
           for (const b of m.message.content) {

@@ -10,7 +10,8 @@ import { createHash } from 'crypto';
 import sessionRoutes, { projectsRoot } from './routes/sessions.js';
 import sessionHistoryRoutes from './routes/session-history.js';
 import fileRewindRoutes from './routes/file-rewind.js';
-import chatRoutes, { getInitCommands, mergeInitCommands, queueShutdownDeps } from './routes/chat.js';
+import chatRoutes, { queueShutdownDeps } from './routes/chat.js';
+import { readCommands } from './services/native-catalog.js';
 import { releaseQueuedForShutdown, isQueueBodyPath, isChatBodyPath } from './routes/chat-queue.js';
 import { installShutdownSignals, registerShutdownTask, RELEASE_DEADLINE_MS } from './utils/shutdown.js';
 import processRoutes from './routes/processes.js';
@@ -66,7 +67,7 @@ import { resolveWorkspacePath } from './utils/safe-path.js';
 import { clients, broadcast } from './broadcast.js';
 import { getDefaultModel, getAvailableModels, setDefaultModel } from './services/model-resolver.js';
 import { isConfigGuardError, sendConfigGuardError } from './utils/guarded-json.js';
-import { readdir, readFile } from 'fs/promises';
+import { readdir } from 'fs/promises';
 import { homedir, networkInterfaces } from 'os';
 import { stripInheritedProviderEnv } from './utils/provider-env.js';
 import { SERVER_EPOCH } from './utils/server-epoch.js';
@@ -668,221 +669,107 @@ app.put('/api/model', async (req, res) => {
   }
 });
 
-// 仅作 UI 提示用，绝不在 server 端做命令路由。所有 slash 一律原样透传给 `claude -p`，
-// 由 CLI 自己决定如何处理（含 skill 加载、interactive-only 提示等）。
+// 仅作 UI 提示用，绝不在 server 端做命令路由。所有 slash 一律原样透传给 CLI，由 CLI 自己决定如何处理。
+// r229(方案 1.6):命令列表以命令行原生为准(services/native-catalog.js);这张表降为【备注表】——
+//   只给原生列表里同名的内置条目附中文说明、interactiveOnly、requiresAnthropic、note;
+//   命令行拿不到且没有旧值时(接口第三节第 2–6 行),表里的内置命令作为兜底条目返回(source:'builtin')。
 //   interactiveOnly: true   实测 `claude -p "/xxx"` 会返回 "isn't available in this environment"
 //   requiresAnthropic       cc switch 到第三方端点后的可用性，与 CLI 是否支持 -p 正交
 const BUILTIN_COMMANDS = [
   // -p 模式 CLI 会真正执行
-  { name: '/clear',           desc: '清除当前会话上下文',  type: 'builtin' },
-  { name: '/compact',         desc: '压缩会话历史',        type: 'builtin' },
-  { name: '/cost',            desc: '显示当前会话费用',    type: 'builtin', requiresAnthropic: 'partial', note: '第三方端点 token 计价不准' },
-  { name: '/init',            desc: '生成项目 CLAUDE.md',  type: 'builtin' },
-  { name: '/resume',          desc: '恢复会话',            type: 'builtin' },
-  { name: '/review',          desc: '代码审查(2.1.223 起为 /code-review 别名)', type: 'builtin' },
-  { name: '/goal',            desc: '设定目标，Claude 停止前会检查是否达成（参数：<condition> | clear）', type: 'builtin' },
-  { name: '/code-review',     desc: '评审当前分支或指定 PR 的代码改动（由 code-review 插件提供，未安装时不可用）', type: 'builtin' },
-  { name: '/pr-comments',     desc: '查看 PR 评论',        type: 'builtin' },
-  { name: '/security-review', desc: '安全审查',            type: 'builtin' },
-  { name: '/bug',             desc: '报告 Bug',            type: 'builtin', requiresAnthropic: 'partial', note: '上报到 Anthropic' },
-  { name: '/add-dir',         desc: '添加工作目录',        type: 'builtin' },
-  { name: '/export',          desc: '导出会话',            type: 'builtin' },
-  { name: '/todos',           desc: '查看任务列表',        type: 'builtin' },
-  { name: '/context',         desc: '上下文用量明细',      type: 'builtin', note: 'GUI 顶部徽章已原生展示，点击徽章看分类明细' },
-  { name: '/usage',           desc: '订阅用量',            type: 'builtin', requiresAnthropic: 'partial', note: 'GUI 用量面板已原生展示' },
+  { name: '/clear',           desc: '清除当前会话上下文' },
+  { name: '/compact',         desc: '压缩会话历史' },
+  { name: '/cost',            desc: '显示当前会话费用', requiresAnthropic: 'partial', note: '第三方端点 token 计价不准' },
+  { name: '/init',            desc: '生成项目 CLAUDE.md' },
+  { name: '/resume',          desc: '恢复会话' },
+  { name: '/review',          desc: '代码审查(2.1.223 起为 /code-review 别名)' },
+  { name: '/goal',            desc: '设定目标，Claude 停止前会检查是否达成（参数：<condition> | clear）' },
+  { name: '/code-review',     desc: '评审当前分支或指定 PR 的代码改动（由 code-review 插件提供，未安装时不可用）' },
+  { name: '/pr-comments',     desc: '查看 PR 评论' },
+  { name: '/security-review', desc: '安全审查' },
+  { name: '/bug',             desc: '报告 Bug', requiresAnthropic: 'partial', note: '上报到 Anthropic' },
+  { name: '/add-dir',         desc: '添加工作目录' },
+  { name: '/export',          desc: '导出会话' },
+  { name: '/todos',           desc: '查看任务列表' },
+  { name: '/context',         desc: '上下文用量明细', note: 'GUI 顶部徽章已原生展示，点击徽章看分类明细' },
+  { name: '/usage',           desc: '订阅用量', requiresAnthropic: 'partial', note: 'GUI 用量面板已原生展示' },
   // CLI 的 /btw 是交互式专属(stream-json 里发送被拒),GUI 前端拦截后走 /api/chat/btw
   // (headless fork,不污染主会话),故对用户可用,不标 interactiveOnly。
-  { name: '/btw',             desc: '旁问一个问题（参数：<question>），不打断当前工作、不写入会话历史', type: 'builtin' },
-  // CLI 内置 skill，打包在二进制里、磁盘扫描枚举不到（init 表也会补一条，此处是 server
-  // 重启后缓存为空时的兜底）。描述里必须写清存活边界：调度器跑在本回合的 CLI 子进程内，
+  { name: '/btw',             desc: '旁问一个问题（参数：<question>），不打断当前工作、不写入会话历史' },
+  // CLI 内置 skill。描述里必须写清存活边界：调度器跑在本回合的 CLI 子进程内，
   // 进程被回收或 GUI 关闭即停（server/routes/chat.js 的 cron 保活豁免只把回收推迟到 2 小时）。
-  { name: '/loop',            desc: '按间隔重复执行一个提示或斜杠命令（如 /loop 5m /foo）；省略间隔则由模型自行掌握节奏。循环由本地 CLI 进程驱动，关闭 GUI 或进程被回收后停止', type: 'builtin' },
+  { name: '/loop',            desc: '按间隔重复执行一个提示或斜杠命令（如 /loop 5m /foo）；省略间隔则由模型自行掌握节奏。循环由本地 CLI 进程驱动，关闭 GUI 或进程被回收后停止' },
 
   // -p 模式 CLI 拒绝（交互式专属）
-  { name: '/branch',         desc: '从当前对话分叉出一条新线，在不影响原会话的前提下试另一种方向（fork）', type: 'builtin', interactiveOnly: true, note: 'GUI 已原生实现：每条消息/回复的「分叉」按钮从该处精确分叉（只保留到此的上下文），在最后一条分叉等价于整会话' },
-  { name: '/rewind',         desc: '回退会话/代码',   type: 'builtin', interactiveOnly: true, note: 'GUI 用消息上的回滚/checkpoint 菜单实现' },
-  { name: '/rename',         desc: '重命名会话',     type: 'builtin', interactiveOnly: true, note: 'GUI 直接点会话标题即可编辑' },
-  { name: '/bashes',         desc: '后台 shell 列表', type: 'builtin', interactiveOnly: true, note: 'GUI 进程面板已原生展示' },
-  { name: '/help',           desc: '帮助',           type: 'builtin', interactiveOnly: true },
-  { name: '/status',         desc: '会话状态',       type: 'builtin', interactiveOnly: true },
-  { name: '/doctor',         desc: '健康检查',       type: 'builtin', interactiveOnly: true },
-  { name: '/mcp',            desc: 'MCP 管理',       type: 'builtin', interactiveOnly: true },
-  { name: '/config',         desc: '配置',           type: 'builtin', interactiveOnly: true },
-  { name: '/permissions',    desc: '权限设置',       type: 'builtin', interactiveOnly: true },
-  { name: '/model',          desc: '切换模型',       type: 'builtin', interactiveOnly: true, requiresAnthropic: 'partial' },
-  { name: '/memory',         desc: '编辑 CLAUDE.md', type: 'builtin', interactiveOnly: true },
-  { name: '/agents',         desc: '子代理管理(CLI 交互向导已于 2.1.198 移除;GUI 的 Agent 面板为原生实现)', type: 'builtin', interactiveOnly: true },
-  { name: '/vim',            desc: 'Vim 模式',       type: 'builtin', interactiveOnly: true },
-  { name: '/terminal-setup', desc: '终端集成',       type: 'builtin', interactiveOnly: true },
-  { name: '/login',          desc: 'Anthropic 登录', type: 'builtin', interactiveOnly: true, requiresAnthropic: 'full' },
-  { name: '/logout',         desc: '退出登录',       type: 'builtin', interactiveOnly: true, requiresAnthropic: 'full' },
-  { name: '/fast',           desc: 'Opus Fast',      type: 'builtin', interactiveOnly: true, requiresAnthropic: 'full' },
-  { name: '/remote-control', desc: '远程控制会话',   type: 'builtin', interactiveOnly: true, requiresAnthropic: 'full',
+  { name: '/branch',         desc: '从当前对话分叉出一条新线，在不影响原会话的前提下试另一种方向（fork）', interactiveOnly: true, note: 'GUI 已原生实现：每条消息/回复的「分叉」按钮从该处精确分叉（只保留到此的上下文），在最后一条分叉等价于整会话' },
+  { name: '/rewind',         desc: '回退会话/代码', interactiveOnly: true, note: 'GUI 用消息上的回滚/checkpoint 菜单实现' },
+  { name: '/rename',         desc: '重命名会话', interactiveOnly: true, note: 'GUI 直接点会话标题即可编辑' },
+  { name: '/bashes',         desc: '后台 shell 列表', interactiveOnly: true, note: 'GUI 进程面板已原生展示' },
+  { name: '/help',           desc: '帮助', interactiveOnly: true },
+  { name: '/status',         desc: '会话状态', interactiveOnly: true },
+  { name: '/doctor',         desc: '健康检查', interactiveOnly: true },
+  { name: '/mcp',            desc: 'MCP 管理', interactiveOnly: true },
+  { name: '/config',         desc: '配置', interactiveOnly: true },
+  { name: '/permissions',    desc: '权限设置', interactiveOnly: true },
+  { name: '/model',          desc: '切换模型', interactiveOnly: true, requiresAnthropic: 'partial' },
+  { name: '/memory',         desc: '编辑 CLAUDE.md', interactiveOnly: true },
+  { name: '/agents',         desc: '子代理管理(CLI 交互向导已于 2.1.198 移除;GUI 的 Agent 面板为原生实现)', interactiveOnly: true },
+  { name: '/vim',            desc: 'Vim 模式', interactiveOnly: true },
+  { name: '/terminal-setup', desc: '终端集成', interactiveOnly: true },
+  { name: '/login',          desc: 'Anthropic 登录', interactiveOnly: true, requiresAnthropic: 'full' },
+  { name: '/logout',         desc: '退出登录', interactiveOnly: true, requiresAnthropic: 'full' },
+  { name: '/fast',           desc: 'Opus Fast', interactiveOnly: true, requiresAnthropic: 'full' },
+  { name: '/remote-control', desc: '远程控制会话', interactiveOnly: true, requiresAnthropic: 'full',
     note: 'claude --remote-control 是 CLI flag，需在终端启动' },
 ];
 
-// 第三方端点不可用的 skill/plugin 名称（按 slash 名匹配）
-// 'loop' 已移除：/loop 靠 CronCreate（纯本地工具、调度器在 CLI 进程内），与订阅无关；
-// 它此前只是永远走不到的死代码（磁盘上没有同名 skill 目录），激活成真过滤反而会误挡。
-const SUBSCRIPTION_ONLY_NAMES = new Set([
-  'schedule', 'remote-trigger',
-]);
+// 备注表里的条目 → 接口条目(只带有值的元数据字段)
+function builtinNoteEntry(n) {
+  return {
+    name: n.name, desc: n.desc, source: 'builtin',
+    ...(n.interactiveOnly ? { interactiveOnly: true } : {}),
+    ...(n.requiresAnthropic ? { requiresAnthropic: n.requiresAnthropic } : {}),
+    ...(n.note ? { note: n.note } : {}),
+  };
+}
+const BUILTIN_NOTES = new Map(BUILTIN_COMMANDS.map((n) => [n.name, n]));
 
-// Extract description from SKILL.md frontmatter
-async function getSkillDescription(skillDir, skillName) {
-  try {
-    const content = await readFile(join(skillDir, skillName, 'SKILL.md'), 'utf-8');
-    const match = content.match(/^---[\s\S]*?description:\s*(.+?)[\n\r]/);
-    if (match) {
-      const desc = match[1].trim().replace(/^[>]+\s*/, '');
-      return desc.length > 100 ? desc.slice(0, 100) + '...' : desc;
-    }
-  } catch {}
-  return skillName.replace(/-/g, ' ');
+/** 原生命令列表 + 备注表 → 菜单条目;原生没读到(null)→ 备注表兜底。界面自己拦截的 /btw 始终在。 */
+function applyBuiltinNotes(nativeCommands) {
+  if (!Array.isArray(nativeCommands)) return BUILTIN_COMMANDS.map(builtinNoteEntry);
+  const out = nativeCommands.map((c) => {
+    const n = c.source === 'builtin' ? BUILTIN_NOTES.get(c.name) : null;
+    if (!n) return c;
+    return { ...c, ...builtinNoteEntry(n), ...(c.argumentHint ? { argumentHint: c.argumentHint } : {}), ...(c.aliases ? { aliases: c.aliases } : {}) };
+  });
+  if (!out.some((c) => c.name === '/btw')) out.push(builtinNoteEntry(BUILTIN_NOTES.get('/btw')));
+  return out;
 }
 
+const isRefreshParam = (v) => v === '1' || v === 'true';
+
+// GET /api/slash-commands?cwd=&sessionId=&refresh=1 —— 始终 200(前端不看状态码,非 200 会让菜单变空)。
 app.get('/api/slash-commands', async (req, res) => {
+  let commands = null;
+  let native = null;
   try {
-    const commands = [...BUILTIN_COMMANDS];
-
-    // 项目级命令/skill:CLI 会加载 <cwd>/.claude/commands/*.md 与
-    // <cwd>/.claude/skills/<dir>/SKILL.md(官方已把自定义命令并入 skills 体系),
-    // 团队共享命令在 CLI 里能跑但此前补全列表看不到(和插件命令是同一类盲区)。
-    // 先于全局 ~/.claude/skills 扫描插入 → 同名时项目级优先(下方全局扫描的
-    // commands.some 去重会跳过)。cwd 必须过 resolveWorkspacePath 门禁,拒任意路径。
-    if (typeof req.query.cwd === 'string' && req.query.cwd) {
-      let projRoot = null;
-      try { projRoot = resolveWorkspacePath(req.query.cwd); } catch {}
-      if (projRoot) {
-        // .claude/commands/*.md → 命令名 = 文件名(去扩展名)
-        try {
-          const files = await readdir(join(projRoot, '.claude', 'commands'), { withFileTypes: true });
-          for (const f of files) {
-            const m = f.isFile() && f.name.match(/^(.+)\.md$/);
-            if (!m || commands.some((c) => c.name === `/${m[1]}`)) continue;
-            let desc = '项目命令';
-            try {
-              const content = await readFile(join(projRoot, '.claude', 'commands', f.name), 'utf-8');
-              const dm = content.match(/^\s*description\s*:\s*(.+)$/m);
-              if (dm) {
-                desc = dm[1].trim().replace(/^["']|["',]+$/g, '');
-                if (desc.length > 100) desc = desc.slice(0, 100) + '...';
-              }
-            } catch {}
-            commands.push({ name: `/${m[1]}`, desc, type: 'project', requiresAnthropic: false });
-          }
-        } catch {}
-        // .claude/skills/<dir>/SKILL.md → 命令名 = 目录名
-        try {
-          const projSkillsDir = join(projRoot, '.claude', 'skills');
-          const dirs = await readdir(projSkillsDir, { withFileTypes: true });
-          for (const d of dirs) {
-            if (!d.isDirectory() || d.name.startsWith('.') || d.name.startsWith('_') || commands.some((c) => c.name === `/${d.name}`)) continue;
-            if (!existsSync(join(projSkillsDir, d.name, 'SKILL.md')) && !existsSync(join(projSkillsDir, d.name, 'skill.md'))) continue; // 无 SKILL.md 不是技能
-            commands.push({
-              name: `/${d.name}`,
-              desc: await getSkillDescription(projSkillsDir, d.name),
-              type: 'project',
-              requiresAnthropic: false,
-            });
-          }
-        } catch {}
-      }
-    }
-
-    const skillsDir = join(homedir(), '.claude', 'skills');
-    try {
-      const entries = await readdir(skillsDir, { withFileTypes: true });
-      // 官方约定:技能=目录含 SKILL.md;跳 _/. 开头(如 _shared 门禁基建目录),无 SKILL.md 的目录不是技能不列
-      const skillDirs = entries.filter(e => e.isDirectory() && !e.name.startsWith('.') && !e.name.startsWith('_') && (existsSync(join(skillsDir, e.name, 'SKILL.md')) || existsSync(join(skillsDir, e.name, 'skill.md'))));
-      const descriptions = await Promise.all(skillDirs.map(d => getSkillDescription(skillsDir, d.name)));
-      skillDirs.forEach((entry, i) => {
-        if (commands.some(c => c.name === `/${entry.name}`)) return;
-        commands.push({
-          name: `/${entry.name}`,
-          desc: descriptions[i],
-          type: 'skill',
-          requiresAnthropic: SUBSCRIPTION_ONLY_NAMES.has(entry.name) ? 'full' : false,
-        });
-      });
-    } catch {}
-
-    // 插件命令按 CLI 真实形态枚举成 /插件名:命令名(如 /superpowers:brainstorming)。
-    // 旧实现只塞一个凭空造的 /插件名 占位(CLI 里并不存在该命令)→ 用户装了
-    // superpowers 等插件后在 GUI 输入框敲 "/" 完全看不到插件提供的命令(实际
-    // 会话里 CLI 已加载,只是补全列表无感知)。枚举口径对照 CLI init 事件的
-    // slash_commands 实测对齐:
-    //   <installPath>/commands/*.md|*.toml  → 命令名 = 文件名(去扩展名)
-    //   <installPath>/skills/<dir>/SKILL.md → 命令名 = 目录名
-    // 仅列 settings.json enabledPlugins 显式为 true 的插件(CLI 同口径:装了但
-    // 停用的不加载);描述取 frontmatter/toml 的 description。
-    try {
-      const pluginsData = JSON.parse(
-        await readFile(join(homedir(), '.claude', 'plugins', 'installed_plugins.json'), 'utf-8')
-      );
-      let enabledPlugins = {};
-      try {
-        const settings = JSON.parse(await readFile(join(homedir(), '.claude', 'settings.json'), 'utf-8'));
-        enabledPlugins = settings.enabledPlugins || {};
-      } catch {}
-      const plugins = pluginsData.plugins || {};
-      for (const [fullName, installs] of Object.entries(plugins)) {
-        if (enabledPlugins[fullName] !== true) continue;
-        const pluginName = fullName.split('@')[0];
-        const installPath = Array.isArray(installs) ? installs[0]?.installPath : installs?.installPath;
-        if (!installPath) continue;
-        const requiresAnthropic = SUBSCRIPTION_ONLY_NAMES.has(pluginName) ? 'full' : false;
-        const seen = new Set(); // 同名 command 与 skill 只列一次
-        // commands/*.md|*.toml
-        try {
-          const files = await readdir(join(installPath, 'commands'), { withFileTypes: true });
-          for (const f of files) {
-            const m = f.isFile() && f.name.match(/^(.+)\.(md|toml)$/);
-            if (!m || seen.has(m[1])) continue;
-            seen.add(m[1]);
-            let desc = `Plugin: ${pluginName}`;
-            try {
-              const content = await readFile(join(installPath, 'commands', f.name), 'utf-8');
-              const dm = content.match(/^\s*description\s*[:=]\s*(.+)$/m);
-              if (dm) {
-                desc = dm[1].trim().replace(/^["']|["',]+$/g, '');
-                if (desc.length > 100) desc = desc.slice(0, 100) + '...';
-              }
-            } catch {}
-            commands.push({ name: `/${pluginName}:${m[1]}`, desc, type: 'plugin', requiresAnthropic });
-          }
-        } catch {}
-        // skills/<dir>/SKILL.md
-        try {
-          const dirs = await readdir(join(installPath, 'skills'), { withFileTypes: true });
-          for (const d of dirs) {
-            if (!d.isDirectory() || d.name.startsWith('.') || seen.has(d.name)) continue;
-            seen.add(d.name);
-            const desc = await getSkillDescription(join(installPath, 'skills'), d.name);
-            commands.push({ name: `/${pluginName}:${d.name}`, desc, type: 'plugin', requiresAnthropic });
-          }
-        } catch {}
-      }
-    } catch {}
-
-    // 最后并入 CLI init 事件上报的权威表（含打包进二进制、上面三处磁盘扫描都看不到的
-    // 内置 skill，如 /loop）。放在最后 = 磁盘/硬编码已有的条目保留其描述与元数据，
-    // init 只补缺失的名字。缓存为空（server 刚重启、本 cwd 还没起过会话）时原样返回。
-    mergeInitCommands(commands, getInitCommands(typeof req.query.cwd === 'string' ? req.query.cwd : ''));
-
-    // Tell the client which endpoint is currently active so it can gray out
-    // subscription-only commands when cc switch points to a third-party endpoint.
-    let provider = 'Anthropic';
-    try {
-      const data = await getAvailableModels();
-      provider = data.provider || 'Anthropic';
-    } catch {}
-    const isAnthropic = provider === 'Anthropic';
-
-    res.json({ commands, provider, isAnthropic });
+    ({ commands, native } = await readCommands({
+      cwd: req.query.cwd,
+      sessionId: typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined,
+      refresh: isRefreshParam(req.query.refresh),
+    }));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    native = { origin: 'probe', stale: false, error: { code: 'CLI_UNAVAILABLE', message: String(err?.message || err) }, at: Date.now() };
   }
+  // Tell the client which endpoint is currently active so it can gray out
+  // subscription-only commands when cc switch points to a third-party endpoint.
+  let provider = 'Anthropic';
+  try {
+    const data = await getAvailableModels();
+    provider = data.provider || 'Anthropic';
+  } catch {}
+  const isAnthropic = provider === 'Anthropic';
+  res.json({ commands: applyBuiltinNotes(commands), provider, isAnthropic, native });
 });
 
 // CORS / error handler: a blocked cross-origin request reaches here via the

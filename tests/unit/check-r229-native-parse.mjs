@@ -1,0 +1,236 @@
+// r229:原生列表纯函数(server/services/native-catalog-parse.js)。夹具取自方案 E2、E5、E14 的实测输出。
+// 看不见的字符一律用 String.fromCharCode 构造。
+// Run: node tests/unit/check-r229-native-parse.mjs
+import assert from 'node:assert/strict';
+import {
+  cleanText, cleanMultiline, isPluginNameOk, pluginDetailsArgs, isMcpPromptCommand, mcpPromptCommandName,
+  commandSource, buildCommandList, buildMcpCommandList, parseFrontmatter, agentInfoFromFile, mergeAgentLists,
+  parsePluginDetails, NO_DESC, TEXT_MAX,
+} from '../../server/services/native-catalog-parse.js';
+
+let pass = 0;
+let fail = 0;
+function check(name, fn) {
+  try { fn(); pass += 1; console.log(`  ok  ${name}`); }
+  catch (e) { fail += 1; console.log(`  FAIL ${name}\n       ${e.message}`); }
+}
+const ch = (...codes) => String.fromCharCode(...codes);
+
+// ── 清洗 ──
+check('P1 cleanText 去掉 C0 / C1、双向控制与零宽字符,换行制表变空格,首尾空白去掉', () => {
+  const dirty = `${ch(0x202e)}ab${ch(0x200b)}c${ch(0x0)}d${ch(0x1b)}e${ch(0x85)}f${ch(0x2066)}g${ch(0x2069)}h${ch(0x200e, 0x200f, 0x061c)}i${ch(0x2060)}j${ch(0xfeff)}k\nl\tm  `;
+  assert.equal(cleanText(dirty), 'abcdefghijk l m');
+  for (const c of [0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069, 0x200b, 0x200c, 0x200d, 0x7f, 0x9f]) {
+    assert.equal(cleanText(`x${ch(c)}y`), 'xy', `码点 ${c.toString(16)} 应被去掉`);
+  }
+  assert.equal(cleanText(123), '');
+  assert.equal(cleanText(null), '');
+});
+check('P2 cleanText 截到 300 字,不切开代理对;中文与表情原样保留', () => {
+  assert.equal(TEXT_MAX, 300);
+  assert.equal(Array.from(cleanText('字'.repeat(400))).length, 300);
+  const emoji = ch(0xd83d, 0xde00);
+  const s = cleanText(emoji.repeat(301));
+  assert.equal(Array.from(s).length, 300);
+  assert.ok(s.endsWith(emoji));
+  assert.equal(cleanText('中文 说明'), '中文 说明');
+});
+check('P3 cleanMultiline 保留换行,去掉双向控制字符', () => {
+  assert.equal(cleanMultiline(`a\n${ch(0x202e)}b\tc${ch(0x1b)}`), 'a\nb\tc');
+});
+
+// ── 插件名白名单与参数 ──
+check('P4 插件名白名单:选项形态、空名、特殊字符一律不合规', () => {
+  for (const bad of ['', '--help', '-x', '-', 'a"b', 'a&b', 'a|b', 'a%b', 'a^b', 'a b', `a${ch(10)}b`, '../x', 'a/b', '.hidden', '_x', 'a@', 'a@-m', 'a@b@c', `a${ch(0x202e)}b`, 'x'.repeat(101), null, undefined, 42]) {
+    assert.equal(isPluginNameOk(bad), false, `${JSON.stringify(bad)} 应不合规`);
+  }
+  for (const good of ['r229plug', 'r229plug@r229mkt', 'cc-plugin-agents-md@builtin', 'R229PLUG', 'a.b_c-d', 'x'.repeat(100), `${'x'.repeat(100)}@${'y'.repeat(100)}`]) {
+    assert.equal(isPluginNameOk(good), true, `${good} 应合规`);
+  }
+});
+check('P5 pluginDetailsArgs 带 -- 分隔,名字不合规直接抛错', () => {
+  assert.deepEqual(pluginDetailsArgs('r229plug@r229mkt'), ['plugin', 'details', '--', 'r229plug@r229mkt']);
+  assert.throws(() => pluginDetailsArgs('--help'));
+  assert.throws(() => pluginDetailsArgs('-x'));
+});
+
+// ── MCP 提示命令写法(E14)──
+check('P6 MCP 提示命令名转换:点与空格换成 _,插件服务器、已是 mcp__ 写法、带斜杠都对', () => {
+  assert.equal(mcpPromptCommandName('r229.dot:dot_prompt (MCP)'), 'mcp__r229_dot__dot_prompt');
+  assert.equal(mcpPromptCommandName('r229 space:space_prompt (MCP)'), 'mcp__r229_space__space_prompt');
+  assert.equal(mcpPromptCommandName('mcp__r229_space__space_prompt'), 'mcp__r229_space__space_prompt');
+  assert.equal(mcpPromptCommandName('r229-stdio:ustdio_prompt (MCP)'), 'mcp__r229-stdio__ustdio_prompt');
+  assert.equal(mcpPromptCommandName('plugin:r229plug:plug-stdio:plstdio_prompt (MCP)'), 'mcp__plugin_r229plug_plug-stdio__plstdio_prompt');
+  assert.equal(mcpPromptCommandName('/r229-http:http_prompt (MCP)'), 'mcp__r229-http__http_prompt');
+  assert.equal(mcpPromptCommandName('u-cmd'), null);
+  assert.equal(mcpPromptCommandName(':x (MCP)'), null);
+  assert.equal(isMcpPromptCommand('r229plug:pl-cmd'), false);
+});
+
+// ── 命令来源与列表(E2 实测条目)──
+const E2_COMMANDS = [
+  { name: 'u-skill', description: 'R229 user skill (user)', argumentHint: '' },
+  { name: 'p-skill', description: 'R229 project skill (project)', argumentHint: '' },
+  { name: 'p-cmd', description: 'R229 project command (project)', argumentHint: '' },
+  { name: 'u-cmd', description: 'R229 user command (user)', argumentHint: '' },
+  { name: 'r229plug:pl-cmd', description: '(r229plug) R229 plugin command', argumentHint: '' },
+  { name: 'r229plug:pl-skill', description: '(r229plug) R229 plugin skill', argumentHint: '', aliases: ['pl-skill'] },
+  { name: 'loop', description: 'Run a prompt or slash command on a recurring interval (e.g. ', argumentHint: '[interval] [prompt]', aliases: ['proactive'], builtin: true },
+  { name: 'compact', description: 'Free up context by summarizing the conversation so far', argumentHint: '<optional custom summarization instructions>', builtin: true },
+  { name: 'frontend:deploy', description: 'namespaced project command (project)', argumentHint: '' },
+  { name: 'mystery', description: '', argumentHint: '' },
+  { name: 'r229-http:http_prompt (MCP)', description: 'sample prompt (http)', argumentHint: '' },
+  { name: 'compact', description: 'dup', builtin: true },
+];
+const PLUGINS = new Set(['r229plug']);
+check('P7 commandSource:builtin / user / project / plugin(须已安装)/ mcp / other', () => {
+  const src = (c) => commandSource(c, PLUGINS);
+  assert.deepEqual(src(E2_COMMANDS[0]), { source: 'user' });
+  assert.deepEqual(src(E2_COMMANDS[2]), { source: 'project' });
+  assert.deepEqual(src(E2_COMMANDS[4]), { source: 'plugin', plugin: 'r229plug' });
+  assert.deepEqual(src(E2_COMMANDS[6]), { source: 'builtin' });
+  assert.deepEqual(src(E2_COMMANDS[8]), { source: 'project' }, '带冒号但前缀不是已安装插件 → 不算插件');
+  assert.deepEqual(src(E2_COMMANDS[9]), { source: 'other' });
+  assert.deepEqual(src(E2_COMMANDS[10]), { source: 'mcp' });
+  assert.deepEqual(commandSource(E2_COMMANDS[4], new Set()), { source: 'other' }, '插件未安装 → 推不出');
+});
+check('P8 buildCommandList:加斜杠、desc 非空、去重、丢掉 MCP 条目、保留参数提示与别名', () => {
+  const list = buildCommandList(E2_COMMANDS, PLUGINS);
+  const by = Object.fromEntries(list.map((c) => [c.name, c]));
+  assert.equal(list.filter((c) => c.name === '/compact').length, 1);
+  assert.equal(by['/r229-http:http_prompt (MCP)'], undefined);
+  assert.ok(list.every((c) => c.name.startsWith('/') && typeof c.desc === 'string' && c.desc.trim()));
+  assert.equal(by['/mystery'].desc, NO_DESC);
+  assert.equal(by['/r229plug:pl-skill'].plugin, 'r229plug');
+  assert.deepEqual(by['/r229plug:pl-skill'].aliases, ['pl-skill']);
+  assert.equal(by['/loop'].argumentHint, '[interval] [prompt]');
+  assert.equal('argumentHint' in by['/u-cmd'], false, '空参数提示不出字段');
+  assert.equal(list.some((c) => 'type' in c), false, '不再有 type 字段');
+});
+check('P9 buildMcpCommandList:只要 MCP 条目,名字为可执行写法、source=mcp', () => {
+  const list = buildMcpCommandList([
+    ...E2_COMMANDS,
+    { name: 'r229.dot:dot_prompt (MCP)', description: `sample${ch(0x202e)} prompt`, argumentHint: '' },
+    { name: 'mcp__r229_space__space_prompt', description: '', argumentHint: '' },
+  ]);
+  assert.deepEqual(list.map((c) => c.name), ['/mcp__r229-http__http_prompt', '/mcp__r229_dot__dot_prompt', '/mcp__r229_space__space_prompt']);
+  assert.ok(list.every((c) => c.source === 'mcp' && c.desc));
+  assert.equal(list[1].desc, 'sample prompt');
+});
+
+// ── 子代理 ──
+check('P10 parseFrontmatter:引号、块文本、未闭合与没有 frontmatter', () => {
+  assert.deepEqual(parseFrontmatter('---\nname: "fm-x"\ndescription: |\n  line one\n  line two\nmodel: haiku\n---\nbody'), { name: 'fm-x', description: 'line one\nline two', model: 'haiku' });
+  assert.equal(parseFrontmatter('---\nname: x\nbody without close'), null);
+  assert.equal(parseFrontmatter('no frontmatter'), null);
+  assert.deepEqual(parseFrontmatter(`${ch(0xfeff)}---\r\nname: bom\r\n---\r\n`), { name: 'bom' });
+});
+check('P11 agentInfoFromFile:名字取 frontmatter,没有 name 才用文件名;JSON 取 name 字段', () => {
+  assert.equal(agentInfoFromFile('file-1.md', '---\nname: fm-named-1\ndescription: d\n---\n').name, 'fm-named-1');
+  assert.equal(agentInfoFromFile('plain.md', '---\ndescription: d\n---\n').name, 'plain');
+  assert.equal(agentInfoFromFile('broken.md', '---\nname: broken\n').name, 'plain'.replace('plain', 'broken'));
+  assert.equal(agentInfoFromFile('j.json', '{"name":"json-agent","description":"jd"}').name, 'json-agent');
+  assert.equal(agentInfoFromFile('bad.json', '{oops').name, 'bad');
+  assert.equal(agentInfoFromFile(`e${ch(0x202e)}vil.md`, '---\ndescription: x\n---\n').name, 'evil');
+});
+const NATIVE_AGENTS = [
+  { name: 'claude', description: 'Catch-all' }, { name: 'Explore', description: 'Fast read-only search agent' },
+  { name: 'p-agent', description: 'R229 project agent' }, { name: 'r229plug:pl-agent', description: 'R229 plugin agent' },
+  { name: 'u-agent', description: 'R229 user agent', model: 'haiku' }, { name: 'fm-named', description: 'differs' },
+  { name: 'dup', description: 'project wins' },
+];
+const USER_FILES = [
+  { name: 'u-agent', description: 'R229 user agent', model: 'haiku', file: '/h/.claude/agents/u-agent.md', format: 'md', top: true },
+  { name: 'fm-named', description: 'differs', file: '/h/.claude/agents/file-x.md', format: 'md', top: true },
+  { name: 'broken', description: '', file: '/h/.claude/agents/broken.md', format: 'md', top: true },
+  { name: 'dup', description: 'user copy', file: '/h/.claude/agents/dup.md', format: 'md', top: true },
+  { name: 'nested', description: '', file: '/h/.claude/agents/sub/nested.md', format: 'md', top: false },
+];
+const PROJECT_INDEX = new Map([['p-agent', { file: '/w/.claude/agents/p-agent.md' }], ['dup', { file: '/w/.claude/agents/dup.md' }]]);
+check('P12 mergeAgentLists:四类来源、frontmatter 名字、只有个人可编辑、未加载与被覆盖的个人文件照样列出', () => {
+  const list = mergeAgentLists({ nativeAgents: NATIVE_AGENTS, userFiles: USER_FILES, projectIndex: PROJECT_INDEX, pluginNames: PLUGINS });
+  const find = (name, source) => list.find((a) => a.name === name && (!source || a.source === source));
+  assert.equal(find('claude').source, 'other');
+  assert.equal(find('Explore').source, 'other');
+  assert.equal(find('p-agent').source, 'project');
+  assert.deepEqual([find('r229plug:pl-agent').source, find('r229plug:pl-agent').plugin], ['plugin', 'r229plug']);
+  assert.deepEqual([find('u-agent').source, find('u-agent').loaded, find('u-agent').file, find('u-agent').model], ['user', true, '/h/.claude/agents/u-agent.md', 'haiku']);
+  assert.equal(find('fm-named').source, 'user');
+  assert.equal(list.some((a) => a.name === 'file-x'), false);
+  assert.deepEqual([find('broken').loaded, find('broken').source, find('broken').editable], [false, 'user', true]);
+  assert.equal(find('dup', 'project').loaded, true);
+  assert.deepEqual([find('dup', 'user').loaded, find('dup', 'user').shadowedBy], [false, 'project']);
+  assert.equal(list.some((a) => a.name === 'nested'), false, '没被加载的下层文件不列(界面只能编辑目录下直接的文件)');
+  for (const a of list) assert.equal(a.editable, a.source === 'user', `${a.name} editable`);
+  for (const a of list.filter((x) => x.source !== 'user')) assert.equal(a.format, 'native');
+});
+check('P13 mergeAgentLists:原生表没读到 → 只列个人目录文件,loaded:null', () => {
+  const list = mergeAgentLists({ nativeAgents: null, userFiles: USER_FILES, projectIndex: PROJECT_INDEX, pluginNames: PLUGINS });
+  assert.deepEqual(list.map((a) => `${a.source}:${a.name}:${a.loaded}`), ['user:u-agent:null', 'user:fm-named:null', 'user:broken:null', 'user:dup:null']);
+});
+
+// ── 插件详情(E5 实测输出)──
+const E5_R229 = `r229plug 0.0.1
+  Description: R229 fixture plugin
+  Source: r229plug@r229mkt
+
+Component inventory
+  Skills (2)  pl-cmd, pl-skill
+  Agents (1)  pl-agent
+  Hooks (1)  SessionStart  (harness-only — no model context cost)
+  MCP servers (1)  plug-stdio  (tool schemas resolved at runtime; not counted)
+  LSP servers (0)
+
+Projected token cost
+  Always-on:   ~24 tok   added to every session
+
+Per-component (rounded)
+  component  always-on  on-invoke
+  pl-skill        < 20       < 20
+  pl-agent        < 20       < 20
+  pl-cmd          < 20       < 20
+
+  On-invoke cost is paid each time a skill or agent fires.
+  Token counts are estimates and may differ from actual usage.
+`;
+const E5_BUILTIN = `cc-plugin-agents-md
+  Description: AGENTS.md as project instructions
+  Source: cc-plugin-agents-md@builtin
+
+Component inventory
+  Skills (0)
+  Agents (0)
+  Hooks (0)
+  MCP servers (0)
+  LSP servers (0)
+
+Projected token cost
+  Always-on:   ~0 tok   added to every session
+`;
+check('P14 parsePluginDetails:实测样本逐字段', () => {
+  const p = parsePluginDetails(E5_R229);
+  assert.deepEqual([p.name, p.version, p.description, p.source], ['r229plug', '0.0.1', 'R229 fixture plugin', 'r229plug@r229mkt']);
+  assert.deepEqual(p.skills, ['pl-cmd', 'pl-skill']);
+  assert.deepEqual(p.agents, ['pl-agent']);
+  assert.deepEqual(p.hooks, ['SessionStart']);
+  assert.deepEqual(p.mcpServers, ['plug-stdio']);
+  assert.deepEqual(p.lspServers, []);
+  assert.equal(p.tokens.alwaysOn, 24);
+  assert.deepEqual(p.tokens.perComponent, [
+    { name: 'pl-skill', alwaysOn: '< 20', onInvoke: '< 20' },
+    { name: 'pl-agent', alwaysOn: '< 20', onInvoke: '< 20' },
+    { name: 'pl-cmd', alwaysOn: '< 20', onInvoke: '< 20' },
+  ]);
+  assert.equal(p.parsed, true);
+});
+check('P15 parsePluginDetails:内置插件没有版本与分项表;认不出的版式 parsed=false;1.2k 这类数字', () => {
+  const b = parsePluginDetails(E5_BUILTIN);
+  assert.deepEqual([b.name, b.version, b.tokens.alwaysOn, b.tokens.perComponent.length, b.parsed], ['cc-plugin-agents-md', null, 0, 0, true]);
+  const g = parsePluginDetails('Usage: something else entirely\n');
+  assert.deepEqual([g.parsed, g.tokens.alwaysOn], [false, null]);
+  assert.equal(parsePluginDetails(E5_R229.replace('~24 tok', '~1.2k tok')).tokens.alwaysOn, 1200);
+  assert.equal(parsePluginDetails('').parsed, false);
+});
+
+console.log(`check-r229-native-parse: ${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { readFile, readdir, stat, writeFile, mkdir } from 'fs/promises';
-import { join, sep, dirname, win32 as winPath } from 'path';
+import { join, dirname, win32 as winPath } from 'path';
 import { existsSync, readdirSync } from 'fs';
 import { homedir } from 'os';
 import { execFile, spawn } from 'child_process';
@@ -14,6 +14,7 @@ import { searchRegistry, browseRegistry } from '../services/mcp-registry.js';
 import { assertWritable, isConfigGuardError, sendConfigGuardError } from '../utils/guarded-json.js';
 import { parsePluginList, isSafePluginName } from '../utils/plugin-list.js';
 import { makeListCache } from '../utils/list-cache.js';
+import { readMcpTools, readPluginDetails, invalidateCatalog, CatalogError } from '../services/native-catalog.js';
 
 const execFileP = promisify(execFile);
 
@@ -307,6 +308,12 @@ function assertSafeName(name) {
 }
 
 const router = Router();
+
+// r229:原生列表接口的错误出口 —— { error, code },状态码由错误码决定(接口第三节);非预期异常按 500。
+function sendCatalogError(res, err) {
+  if (err instanceof CatalogError) return res.status(err.status).json({ error: err.message, code: err.code });
+  return res.status(500).json({ error: String(err?.message || err), code: 'CLI_FAILED' });
+}
 const CLAUDE_DIR = join(homedir(), '.claude');
 const GUI_DIR = join(CLAUDE_DIR, 'gui');
 const DISABLED_FILE = join(GUI_DIR, 'disabled-mcp.json');
@@ -323,15 +330,9 @@ export async function readDisabledMcpTools() {
 }
 async function writeDisabledMcpTools(map) { await writeJsonFile(DISABLED_TOOLS_FILE, map); }
 
-// 连上某个已配置的 stdio MCP server 走 MCP 协议 tools/list 握手,返回其暴露的工具清单。
-// 没有 `claude mcp` 子命令能列工具(get 只给 config),故自己发 JSON-RPC(newline-delimited,
-// stdio 传输标准)。HTTP/SSE server 的握手不同(SSE 流),此函数只支持 stdio;HTTP 返回空+提示。
-export async function listMcpTools(name, timeoutMs = 15000) {
-  const cfg = await readRawMcpConfig(name);
-  if (!cfg) throw Object.assign(new Error('MCP server 未找到'), { status: 404 });
-  return listToolsFromCfg(cfg, timeoutMs);
-}
-// 握手核心与"已配置的 server"解耦:添加表单在**添加前**预览工具清单时,传入草稿 cfg 直接握手。
+// 按草稿配置连 stdio MCP server 走 MCP 协议 tools/list 握手,返回其暴露的工具清单(自己发 newline-delimited JSON-RPC)。
+// r229:已配置服务器的工具清单改读命令行原生(GET /mcp/:name/tools → services/native-catalog.js 的 readMcpTools),
+// 这里只剩添加表单在**添加前**预览草稿(POST /mcp/preview-tools):对象尚未写进配置,原生没有对应入口。
 export async function listToolsFromCfg(cfg, timeoutMs = 15000) {
   if (!cfg.command) return { transport: cfg.type || 'http', tools: null, note: '仅 stdio 类型支持查看工具清单;HTTP/SSE server 请在其平台侧管理。' };
   const isWin = process.platform === 'win32';
@@ -481,6 +482,8 @@ function invalidateMcpListCache() {
 // 会与旧兼容键撞车误复用)。
 function invalidateMcpCache() {
   invalidateMcpListCache();
+  // r229:MCP / 插件的写操作之后,原生列表(命令、子代理、工具清单、插件内容)的缓存一并作废(旧值留作 stale 兜底)
+  invalidateCatalog();
   mkdir(GUI_DIR, { recursive: true })
     .then(() => writeFile(MCP_STAMP_FILE, String(Date.now()) + '\n'))
     .catch(() => {}); // fire-and-forget:戳写失败只影响"下条消息自动生效",不阻塞主流程
@@ -1867,42 +1870,13 @@ router.post('/plugins/install', async (req, res) => {
   }
 });
 
-// GET /api/plugins/:name/contents — 列出某插件带来的 skills / 命令 / agents(读插件缓存目录)。
-// best-effort:目录结构由各插件自定,任何一段读不到就给空清单,不因结构不合预期而报错。
-// skill 调用名 = `<插件裸名>:<skill 目录名>`(插件 skill 装在 ~/.claude/plugins 缓存,
-// 不进 ~/.claude/skills,靠前缀命名调用)。
+// GET /api/plugins/:name/contents — r229(方案 1.9、接口 2.4):插件内容改读 `claude plugin details -- <名字>`
+// (不经 shell、Windows 上也不经 cmd.exe;名字白名单首字符必须是字母或数字)。技能与命令都在 skills 里,commands 恒为空数组。
+// 出错:{ error, code },400 名字不合规 / 404 插件未安装 / 429 / 502 / 503 / 504(接口第三节)。
 router.get('/plugins/:name/contents', async (req, res) => {
   try {
-    const { name } = req.params;
-    if (!/^[A-Za-z0-9._@\-/]{1,100}$/.test(name)) throw new Error('invalid plugin name');
-    let root = null;
-    try {
-      const reg = JSON.parse(await readFile(join(CLAUDE_DIR, 'plugins', 'installed_plugins.json'), 'utf-8'));
-      const inst = reg?.plugins?.[name];
-      root = (Array.isArray(inst) ? inst[0] : inst)?.installPath || null;
-    } catch {}
-    // installPath 来自 CLI 自己的注册表,但仍限定在插件缓存目录内(防注册表被改指向任意路径)。
-    const base = join(CLAUDE_DIR, 'plugins');
-    if (!root || !root.startsWith(base + sep)) {
-      return res.status(404).json({ error: '插件未安装或缓存目录未找到' });
-    }
-    const listDir = async (sub, { dirs = false } = {}) => {
-      try {
-        const entries = await readdir(join(root, sub), { withFileTypes: true });
-        return entries
-          .filter((e) => (dirs ? e.isDirectory() : e.isFile() && e.name.endsWith('.md')))
-          .map((e) => (dirs ? e.name : e.name.replace(/\.md$/, '')))
-          .filter((n) => !n.startsWith('.'));
-      } catch { return []; }
-    };
-    // skills 目录下常见两种布局:每个 skill 一个子目录(内含 SKILL.md),或直接平铺 <name>.md。
-    const skills = [...new Set([...(await listDir('skills', { dirs: true })), ...(await listDir('skills'))])];
-    const commands = await listDir('commands');
-    const agents = await listDir('agents');
-    let hasMcp = false;
-    try { await stat(join(root, '.mcp.json')); hasMcp = true; } catch {}
-    res.json({ name, bare: name.split('@')[0], skills, commands, agents, hasMcp });
-  } catch (err) { return sendPluginPublicError(res, err, { fallback: '读取插件内容失败' }); }
+    res.json(await readPluginDetails(req.params.name));
+  } catch (err) { sendCatalogError(res, err); }
 });
 
 // POST /api/mcp/preview-tools — **添加前**按表单草稿配置连 server 预览工具清单(不落任何配置)。
@@ -1938,19 +1912,25 @@ router.get('/mcp/registry-search', async (req, res) => {
   }
 });
 
-// GET /api/mcp/:name/tools — 连 server 走 tools/list 握手,返回工具清单 + 各自是否被手动禁用。
+// GET /api/mcp/:name/tools?cwd=&sessionId=&refresh=1 — r229(方案 1.4、1.8、接口 2.3):读命令行原生的工具清单
+// (先借这个工作区的活会话,否则起工具清单进程、只放行这一个服务器)。enabled 按【响应时】的停用表给出,走缓存也一样。
+// 连不上不是接口错误:200 + status:'failed' + 命令行给的原因原文。出错:{ error, code }(接口第三节)。
 router.get('/mcp/:name/tools', async (req, res) => {
   try {
     const { name } = req.params;
-    assertSafeName(name);
-    const { transport, tools, note } = await listMcpTools(name);
-    const disabled = new Set((await readDisabledMcpTools())[name] || []);
-    res.json({
-      transport,
-      note: note || null,
-      tools: tools ? tools.map((t) => ({ ...t, enabled: !disabled.has(t.name) })) : null,
+    if (typeof name !== 'string' || !NAME_RE.test(name)) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
+    const r = await readMcpTools({
+      cwd: req.query.cwd,
+      sessionId: typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined,
+      name,
+      refresh: req.query.refresh === '1' || req.query.refresh === 'true',
     });
-  } catch (err) { res.status(err.status || 500).json({ error: err.message }); }
+    if (Array.isArray(r.tools)) {
+      const disabled = new Set((await readDisabledMcpTools())[name] || []);
+      r.tools = r.tools.map((t) => ({ ...t, enabled: !disabled.has(t.name) }));
+    }
+    res.json(r);
+  } catch (err) { sendCatalogError(res, err); }
 });
 
 // PUT /api/mcp/:name/tools { disabled: ["toolName", ...] } — 保存该 server 手动禁用的工具清单。

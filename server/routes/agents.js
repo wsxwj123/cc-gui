@@ -7,13 +7,14 @@ import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { getActiveChatProcesses, claudeSpawn, cleanChildEnv, safeModelArg } from './chat.js';
 import { resolveWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
-import { claudeCommand, resolveClaude } from '../utils/claude-resolver.js';
+import { resolveClaude } from '../utils/claude-resolver.js';
 import { winCmdLineBudget } from '../utils/win-cmd.js';
 import {
   WF_RUN_ID, WF_SAFE_ID as WF_SAFE_ID_CANON, WF_MAX_SNAPSHOT_BYTES,
   workflowSnapshotPath, projectWorkflowSnapshot,
 } from '../utils/workflow-progress.js';
 import { dropPendingForSession } from './permissions.js';
+import { readAgents, ownProbePids, invalidateCatalog } from '../services/native-catalog.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
@@ -109,47 +110,15 @@ export async function currentUserMcpNames() {
 }
 
 /**
- * GET /api/agents
- * Lists agent presets from ~/.claude/agents/<name>.{md,json}. Falls back to
- * `claude agents` if the directory doesn't exist (some installs use a
- * different storage). We never invent agents — only echo what's on disk.
+ * GET /api/agents?cwd=&refresh=1 —— r229(方案 1.7、接口 2.2):以命令行原生的子代理表为准(内置、个人、工作区、插件),
+ * 个人目录(~/.claude/agents/)的文件始终列出;来源按 frontmatter 的 name 查表推导,只有个人的可编辑。始终 200。
+ * 原先的 `claude agents list` 已失效(2.1.341 / 2.1.318 都报 too many arguments,E6),删除。
  */
 router.get('/agents', async (req, res) => {
   try {
-    const agents = [];
-    try {
-      const files = await readdir(AGENTS_DIR);
-      for (const f of files) {
-        if (!/\.(md|json)$/.test(f)) continue;
-        const full = join(AGENTS_DIR, f);
-        const name = f.replace(/\.(md|json)$/, '');
-        let content;
-        try { content = await readFile(full, 'utf-8'); } catch { continue; }
-        let description = '';
-        const m = content.match(/^---[\s\S]*?description:\s*(.+?)[\n\r]/);
-        if (m) description = m[1].trim();
-        agents.push({ name, file: full, description, format: f.endsWith('.md') ? 'md' : 'json' });
-      }
-    } catch {}
-
-    // Always try the CLI as a secondary source — some installs register agents
-    // elsewhere. If both succeed we merge by name.
-    try {
-      // 路径解析统一走 claude-resolver(PATH 外安装位也可用;Win .cmd 经 cmd.exe)。
-      const { file, args: fullArgs, opts: execOpts } = claudeCommand(['agents', 'list']);
-      const out = await execFileP(file, fullArgs, { timeout: 6000, ...execOpts });
-      const lines = out.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
-      for (const line of lines) {
-        const m = line.match(/^([a-z0-9-]+)\b/);
-        if (m && !agents.some((a) => a.name === m[1])) {
-          agents.push({ name: m[1], file: null, description: '(via claude CLI)', format: 'cli' });
-        }
-      }
-    } catch {}
-
-    res.json({ agents });
+    res.json(await readAgents({ cwd: req.query.cwd, refresh: req.query.refresh === '1' || req.query.refresh === 'true' }));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.json({ agents: [], native: { origin: 'probe', stale: false, error: { code: 'CLI_UNAVAILABLE', message: String(err?.message || err) }, at: Date.now() } });
   }
 });
 
@@ -266,12 +235,15 @@ router.get('/agents/active', async (req, res) => {
   // 2. CLI's own active session registry
   let entries = [];
   try { entries = await readdir(SESSIONS_DIR); } catch {}
+  // r229(方案 F6):读原生列表时起的命令行也会写登记(运行约 0.1–0.6 秒),不算子代理,跳过
+  const probePids = ownProbePids();
   for (const f of entries) {
     if (!f.endsWith('.json')) continue;
     try {
       const raw = await readFile(`${SESSIONS_DIR}/${f}`, 'utf-8');
       const s = JSON.parse(raw);
       if (!s.pid) continue;
+      if (probePids.has(Number(s.pid))) continue;
       // `claude --bg` 后台代理(注册表 kind='bg';`claude agents --json` 里叫 'background')
       // 以【只读条目】列出(stoppable:false),不给 pid kill 按钮 —— 多个后台代理的 pid 都指向
       // 同一个 CLI supervisor,pid kill 会连坐全停(background/stop 注释警告的危险路径)。
@@ -762,6 +734,7 @@ router.post('/agents/builtin/install', async (req, res) => {
       await enqueueAgentFile(dest, async () => { await writeFile(dest, a.content, 'utf-8'); });
       installed.push(a.name);
     }
+    if (installed.length) invalidateCatalog();
     res.json({ ok: true, installed, skipped });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -817,6 +790,7 @@ router.put('/agents/:name', async (req, res) => {
       return { isNew };
     });
     if (conflict) return res.status(409).json({ error: 'conflict', mtimeMs: conflict.mtimeMs, content: conflict.content });
+    invalidateCatalog();
     let syncedContent = null;
     if (isNew) {
       try {
@@ -844,6 +818,7 @@ router.delete('/agents/:name', async (req, res) => {
       try { await unlink(join(AGENTS_DIR, req.params.name + ext)); removed = true; } catch {}
     }
     if (!removed) return res.status(404).json({ error: 'agent not found' });
+    invalidateCatalog();
     res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ error: err.message });

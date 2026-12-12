@@ -1,0 +1,775 @@
+// r229:扩展信息的四个列表改读命令行原生(方案 1.1–1.9、第 3 节错误契约;对外契约见 .devflow/r229-native-lists-接口.md)。
+//   readCommands  斜杠命令:清单进程的命令 + 活会话进程里的 MCP 提示命令(只在带 sessionId 且该会话进程在跑时)。
+//   readAgents    子代理:清单进程的代理 + 个人目录文件(来源按 frontmatter 的 name 查表推导)。
+//   readMcpTools  一个 MCP 服务器的工具清单:先借活会话的 mcpServerStatus(),否则起工具清单进程、只放行这一个服务器。
+//   readPluginDetails  插件内容:`claude plugin details -- <名字>`,不经 shell、Windows 上也不经 cmd.exe。
+// 清单进程 / 工具清单进程:开发包 query(),输入流一条消息都不推(不发对话请求、不花钱),persistSession:false(不写会话记录),
+// 命令行层设置挡住钩子与「设置里写命令」的键(PROBE_SETTINGS);读完即关,超时或出错后进程连同子进程一并结束。
+// 不导入 chat.js(避免循环导入):活会话的查找由 chat.js 经 setLiveQueryLookup 注入。
+import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
+import { execFile as nodeExecFile } from 'node:child_process';
+import { promises as fsp, statSync, mkdirSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { cleanChildEnv } from '../utils/child-env.js';
+import { resolveCatalogCli } from '../utils/claude-resolver.js';
+import { resolveWorkspacePath } from '../utils/safe-path.js';
+import { killTreeByPid } from '../utils/process-tree.js';
+import { registerShutdownTask } from '../utils/shutdown.js';
+import { processAlive } from './cli-session-registry.js';
+import {
+  buildCommandList, buildMcpCommandList, mergeAgentLists, agentInfoFromFile,
+  parsePluginDetails, pluginDetailsArgs, isPluginNameOk, cleanText, cleanMultiline,
+} from './native-catalog-parse.js';
+
+// 命令行层设置(优先级高于用户、工作区、本地三层)。disableAllHooks 挡住四层的会话开始 / 结束钩子(E10);
+// apiKeyHelper 置空挡住工作区设置里的取密钥命令(E15);另三项是同类「设置里写命令、启动时执行」的键,机制相同、未逐个实测。
+// 管理员级钩子 disableAllHooks 挡不住(开发包说明,方案 F7),接受。命令行今后新增的同类键不在名单里,升级时复核。
+export const PROBE_SETTINGS = Object.freeze({
+  disableAllHooks: true, apiKeyHelper: '', awsAuthRefresh: '', awsCredentialExport: '', otelHeadersHelper: '',
+});
+
+const HTTP_STATUS = Object.freeze({
+  INVALID_INPUT: 400, CLI_UNAVAILABLE: 503, CLI_TOO_OLD: 503, CLI_TIMEOUT: 504, PROBE_CLOSED: 503,
+  BUSY: 429, MCP_NOT_FOUND: 404, PLUGIN_NOT_FOUND: 404, CLI_FAILED: 502,
+});
+const MESSAGES = Object.freeze({
+  INVALID_INPUT: '输入不合规',
+  CLI_UNAVAILABLE: '找不到可用的 Claude Code 命令行,或命令行没有完成启动',
+  CLI_TOO_OLD: 'Claude Code 命令行版本过旧,不支持读取这项信息;升级命令行后重试',
+  CLI_TIMEOUT: '读取超时',
+  PROBE_CLOSED: '命令行进程在读取完成前退出',
+  BUSY: '同时进行的读取过多;稍后重试',
+  MCP_NOT_FOUND: '命令行的配置里没有这个 MCP 服务器',
+  PLUGIN_NOT_FOUND: '插件未安装',
+  CLI_FAILED: '命令行执行失败',
+});
+// 第 3 节表第 2–6 行:有旧值时改回旧值 + stale + error
+const STALE_OK = new Set(['CLI_UNAVAILABLE', 'CLI_TOO_OLD', 'CLI_TIMEOUT', 'PROBE_CLOSED', 'BUSY', 'CLI_FAILED']);
+const FAILED_NO_REASON = '连接失败,命令行没有给出原因';
+const TIMEOUT = Symbol('timeout');
+const NEVER = new Promise(() => {});
+const KEY_SEP = String.fromCharCode(0);
+const NEUTRAL_KEY = `${KEY_SEP}neutral`;
+const CATALOG_KEYS_MAX = 50;
+const TOOLS_KEYS_MAX = 200;
+const PLUGIN_KEYS_MAX = 100;
+const FP_FILES_MAX = 2000;
+const AGENT_FILES_MAX = 500;
+const AGENT_HEAD_BYTES = 64 * 1024;
+
+export class CatalogError extends Error {
+  constructor(code, message) {
+    super(message || MESSAGES[code] || String(code));
+    this.code = code;
+    this.status = HTTP_STATUS[code] || 500;
+  }
+}
+
+/** 非 CatalogError(本模块的缺陷或意外异常)记一行日志后按命令行不可用处理,不让接口 500。 */
+function asCatalogError(err) {
+  if (err instanceof CatalogError) return err;
+  console.error('[native-catalog] 意外错误:', err?.message || err);
+  return new CatalogError('CLI_UNAVAILABLE');
+}
+const nativeError = (err) => { const e = asCatalogError(err); return { code: e.code, message: e.message }; };
+const nativeOf = (origin, stale, error, at) => ({ origin, stale: !!stale, error: error || null, at });
+
+function raceTimeout(promise, ms) {
+  let timer;
+  const t = new Promise((resolve) => { timer = setTimeout(() => resolve(TIMEOUT), Math.max(0, ms)); });
+  return Promise.race([promise, t]).finally(() => clearTimeout(timer));
+}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+
+/** 并发上限 + 排队上限。排队计入调用方的总时限(到时 CLI_TIMEOUT);排队已满 → BUSY。release 幂等。 */
+function makeLimiter(max, queueMax, now) {
+  let running = 0;
+  const waiters = [];
+  const grant = () => {
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      running -= 1;
+      while (waiters.length) {
+        const w = waiters.shift();
+        if (w.settled) continue;
+        w.settled = true;
+        clearTimeout(w.timer);
+        running += 1;
+        w.resolve(grant());
+        return;
+      }
+    };
+  };
+  return {
+    acquire(deadline) {
+      if (running < max) { running += 1; return Promise.resolve(grant()); }
+      if (waiters.length >= queueMax) return Promise.reject(new CatalogError('BUSY'));
+      return new Promise((resolve, reject) => {
+        const w = { resolve, settled: false, timer: null };
+        w.timer = setTimeout(() => {
+          if (w.settled) return;
+          w.settled = true;
+          const i = waiters.indexOf(w);
+          if (i >= 0) waiters.splice(i, 1);
+          reject(new CatalogError('CLI_TIMEOUT'));
+        }, Math.max(0, deadline - now()));
+        waiters.push(w);
+      });
+    },
+    stats: () => ({ running, queued: waiters.length }),
+  };
+}
+
+function setBounded(map, key, value, max) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) map.delete(map.keys().next().value);
+}
+
+function defaultNeutralDir() {
+  const dir = path.join(tmpdir(), 'cgui-native-catalog');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+async function readHead(file, bytes) {
+  const fh = await fsp.open(file, 'r');
+  try {
+    const buf = Buffer.alloc(bytes);
+    const { bytesRead } = await fh.read(buf, 0, bytes, 0);
+    return buf.subarray(0, bytesRead).toString('utf-8');
+  } finally { await fh.close(); }
+}
+
+async function direntKind(dir, ent) {
+  if (!ent.isSymbolicLink()) return { isDir: ent.isDirectory(), isFile: ent.isFile() };
+  try { const s = await fsp.stat(path.join(dir, ent.name)); return { isDir: s.isDirectory(), isFile: s.isFile() }; }
+  catch { return { isDir: false, isFile: false }; }
+}
+
+/**
+ * 取数层实例。overrides 只为单测注入(开发包 query、execFile、命令行路径、家目录、时钟与各项时限);生产用下方的默认实例。
+ */
+export function createNativeCatalog(overrides = {}) {
+  const d = {
+    query: sdkQuery,
+    execFile: nodeExecFile,
+    resolveCli: resolveCatalogCli,
+    resolveWorkspace: resolveWorkspacePath,
+    env: cleanChildEnv,
+    home: homedir,
+    neutralDir: defaultNeutralDir,
+    now: Date.now,
+    platform: process.platform,
+    killTree: killTreeByPid,
+    alive: processAlive,
+    catalogTimeoutMs: 8000,
+    staleWaitMs: 3000,
+    catalogTtlMs: 10 * 60 * 1000,
+    toolsTimeoutMs: 15000,
+    toolsTtlMs: 30 * 1000,
+    pluginTimeoutMs: 10000,
+    pluginTtlMs: 10 * 60 * 1000,
+    pollMs: 300,
+    notFoundGraceMs: 1500,
+    closeGraceMs: 2000,
+    sessionCommandsTimeoutMs: 1500,
+    catalogMax: 3,
+    toolsMax: 2,
+    pluginMax: 2,
+    queueMax: 20,
+    ...overrides,
+  };
+  const catalogLimiter = makeLimiter(d.catalogMax, d.queueMax, d.now);
+  const toolsLimiter = makeLimiter(d.toolsMax, d.queueMax, d.now);
+  const pluginLimiter = makeLimiter(d.pluginMax, d.queueMax, d.now);
+  const ownPids = new Set();
+  const catalog = new Map(); // 工作区(或中立目录)→ { value, at, fp, inflight }
+  const toolsCache = new Map(); // `${工作区}\0${服务器}` → { value, at, expired }
+  const toolsInflight = new Map();
+  const pluginCache = new Map(); // 插件名 → { value, at, mtime, expired }
+  const pluginInflight = new Map();
+  let lookup = () => null;
+
+  const findLive = (args) => { try { return lookup(args) || null; } catch { return null; } };
+  const timeoutError = (ms) => new CatalogError('CLI_TIMEOUT', `读取超时(${Math.round(ms / 1000)} 秒)`);
+  const safeResolveCli = () => { try { return d.resolveCli() || null; } catch { return null; } };
+
+  // ── cwd 门禁(接口二:相对路径、不存在或不是目录、家目录外且没跑过会话 → 不可用)─────────────────────
+  function checkCwd(raw) {
+    if (raw === undefined || raw === null || raw === '') return { cwd: null, invalid: false };
+    if (typeof raw !== 'string' || !path.isAbsolute(raw)) return { cwd: null, invalid: true };
+    let p;
+    try { p = d.resolveWorkspace(raw); } catch { return { cwd: null, invalid: true }; }
+    try { if (!statSync(p).isDirectory()) return { cwd: null, invalid: true }; } catch { return { cwd: null, invalid: true }; }
+    return { cwd: p, invalid: false };
+  }
+
+  /** 工作区及其各级上级目录,到家目录(不含)或根目录为止;近的在前。 */
+  function workspaceChain(ws) {
+    const home = path.resolve(d.home());
+    const out = [];
+    let cur = path.resolve(ws);
+    for (let i = 0; i < 64 && cur !== home; i += 1) {
+      out.push(cur);
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return out;
+  }
+
+  // ── 进程:起、等握手、关 ────────────────────────────────────────────────────────────────────────
+  /** 进程号:确认退出后从 ownPids 移除;关闭 closeGraceMs 后仍在 → 杀进程树(已杀过的不再杀)。 */
+  function watchExit(pid, alreadyKilled = false) {
+    const t0 = d.now();
+    let killed = alreadyKilled;
+    const tick = () => {
+      if (!d.alive(pid)) { ownPids.delete(pid); return; }
+      const age = d.now() - t0;
+      if (!killed && age >= d.closeGraceMs) { killed = true; d.killTree(pid); }
+      if (age >= d.closeGraceMs + 10000) { ownPids.delete(pid); return; }
+      setTimeout(tick, 200).unref?.();
+    };
+    setTimeout(tick, 200).unref?.();
+  }
+
+  function launch({ cli, cwd, settings, noMcp }) {
+    const run = { q: null, pid: null, ended: false, closing: false, endInput: () => {}, exited: null };
+    let markExited;
+    run.exited = new Promise((resolve) => { markExited = resolve; });
+    const inputEnded = new Promise((resolve) => { run.endInput = resolve; });
+    // 流式输入、一条消息都不推:命令行只等控制请求;结束输入 = 生成器返回,开发包随之关闭命令行的标准输入
+    async function* noMessages() { await inputEnded; }
+    const options = {
+      cwd,
+      // 只给 ['user'] 时工作区的命令、技能、代理全部消失(E15),三层都要
+      settingSources: ['user', 'project', 'local'],
+      settings: { ...settings },
+      persistSession: false,
+      env: d.env(),
+      pathToClaudeCodeExecutable: cli,
+      stderr: () => {},
+      onProcessSpawned: (pid) => {
+        if (!Number.isSafeInteger(pid) || pid <= 0) return;
+        run.pid = pid;
+        ownPids.add(pid);
+        if (run.closing) { d.killTree(pid); watchExit(pid, true); } // 关闭之后才起来的(延迟起进程)直接结束
+      },
+      ...(noMcp ? { mcpServers: {}, strictMcpConfig: true } : {}),
+    };
+    try {
+      run.q = d.query({ prompt: noMessages(), options });
+    } catch {
+      run.ended = true;
+      markExited();
+      return run;
+    }
+    (async () => {
+      try { for await (const _m of run.q) { /* 消息一律丢弃:只用控制请求 */ } } catch { /* 进程退出或被关 */ }
+      finally { run.ended = true; markExited(); }
+    })();
+    return run;
+  }
+
+  /** Windows 上带 MCP 子进程的先杀整树再关(treeFirst);其余先关,closeGraceMs 后仍在再杀树。 */
+  function closeRun(run, { treeFirst = false } = {}) {
+    if (!run || run.closing) return;
+    run.closing = true;
+    if (treeFirst && run.pid) d.killTree(run.pid);
+    try { run.endInput(); } catch { /* 忽略 */ }
+    try { run.q?.close(); } catch { /* 已关 */ }
+    if (run.pid) watchExit(run.pid, treeFirst);
+  }
+
+  /** 等启动握手。握手前进程退出 / 起不来 → CLI_UNAVAILABLE(定稿补充 1);到总时限 → CLI_TIMEOUT。 */
+  async function awaitHandshake(run, deadline, timeoutMs) {
+    if (!run.q) throw new CatalogError('CLI_UNAVAILABLE');
+    let initP;
+    try { initP = Promise.resolve(run.q.initializationResult()); } catch (e) { initP = Promise.reject(e); }
+    const r = await raceTimeout(Promise.race([
+      initP.then((v) => ({ v }), (e) => ({ e })),
+      run.exited.then(() => ({ exited: true })),
+    ]), deadline - d.now());
+    if (r === TIMEOUT) throw timeoutError(timeoutMs);
+    if (r.exited || r.e) throw new CatalogError('CLI_UNAVAILABLE');
+    return r.v;
+  }
+
+  /**
+   * 反复调 mcpServerStatus(),直到目标服务器不是 pending。borrowed=true(借活会话):调用失败 → 内部码 SESSION_GONE(调用方改走自起进程)。
+   * 自起进程:握手后退出 → PROBE_CLOSED;不支持 mcp_status → CLI_TOO_OLD;一直不在结果里 → MCP_NOT_FOUND;到总时限 → CLI_TIMEOUT。
+   */
+  async function pollServer(q, name, deadline, { exited = NEVER, borrowed = false } = {}) {
+    const t0 = d.now();
+    for (;;) {
+      let req;
+      try { req = Promise.resolve(q.mcpServerStatus()); } catch (e) { req = Promise.reject(e); }
+      // 进程已退出排在前面:两边都已兑现时以退出为准(退出后的应答不可信)
+      const r = await raceTimeout(Promise.race([
+        exited.then(() => ({ exited: true })),
+        req.then((v) => ({ v }), (e) => ({ e })),
+      ]), deadline - d.now());
+      if (r === TIMEOUT) throw timeoutError(d.toolsTimeoutMs);
+      if (r.exited) throw new CatalogError(borrowed ? 'SESSION_GONE' : 'PROBE_CLOSED');
+      if (r.e) {
+        if (/unknown|unsupported|not supported/i.test(String(r.e?.message || r.e))) throw new CatalogError('CLI_TOO_OLD');
+        throw new CatalogError(borrowed ? 'SESSION_GONE' : 'PROBE_CLOSED');
+      }
+      const s = (Array.isArray(r.v) ? r.v : []).find((x) => x && x.name === name);
+      if (s && s.status !== 'pending') return s;
+      if (!s && d.now() - t0 >= d.notFoundGraceMs) throw new CatalogError('MCP_NOT_FOUND');
+      const wait = Math.min(d.pollMs, deadline - d.now());
+      if (wait <= 0) throw timeoutError(d.toolsTimeoutMs);
+      await sleep(wait);
+    }
+  }
+
+  // ── 清单(命令与代理共用):缓存、指纹、排队 ──────────────────────────────────────────────────────
+  async function walkMd(dir, depth, out, budget) {
+    if (budget.left < 0) return;
+    let entries;
+    try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+    try { const s = await fsp.stat(dir); out.push(`${dir}${path.sep}|${s.mtimeMs}`); } catch { /* 刚被删 */ }
+    for (const ent of entries) {
+      if (budget.left < 0) return;
+      const full = path.join(dir, ent.name);
+      const { isDir, isFile } = await direntKind(dir, ent);
+      if (isDir) { if (depth < 3) await walkMd(full, depth + 1, out, budget); continue; }
+      if (!isFile || !/\.md$/i.test(ent.name)) continue;
+      budget.left -= 1;
+      if (budget.left < 0) return;
+      try { const s = await fsp.stat(full); out.push(`${full}|${s.mtimeMs}|${s.size}`); } catch { /* 刚被删 */ }
+    }
+  }
+
+  /**
+   * 配置指纹(方案 1.5):三处设置、插件两份登记、个人与工作区(及上级目录)的 commands / skills / agents 下 3 层内的 .md、命令行路径与修改时间。
+   * 不含 ~/.claude.json(命令行每次启动都改写它)。.md 超过 2000 个时只记目录本身。
+   */
+  async function fingerprint(cwd) {
+    const h = d.home();
+    const statLine = async (p) => { try { const s = await fsp.stat(p); return `${p}|${s.mtimeMs}|${s.size}`; } catch { return `${p}|-`; } };
+    const files = [
+      path.join(h, '.claude', 'settings.json'),
+      path.join(h, '.claude', 'plugins', 'installed_plugins.json'),
+      path.join(h, '.claude', 'plugins', 'known_marketplaces.json'),
+    ];
+    if (cwd) files.push(path.join(cwd, '.claude', 'settings.json'), path.join(cwd, '.claude', 'settings.local.json'));
+    const parts = await Promise.all(files.map(statLine));
+    const subs = ['commands', 'skills', 'agents'];
+    const dirs = subs.map((s) => path.join(h, '.claude', s));
+    if (cwd) for (const base of workspaceChain(cwd)) for (const s of subs) dirs.push(path.join(base, '.claude', s));
+    const walked = [];
+    const budget = { left: FP_FILES_MAX };
+    for (const dir of dirs) await walkMd(dir, 1, walked, budget);
+    if (budget.left < 0) parts.push(...await Promise.all(dirs.map(statLine)));
+    else parts.push(...walked);
+    const cli = safeResolveCli();
+    parts.push(`cli|${cli ? await statLine(cli) : '-'}`);
+    parts.sort();
+    return createHash('sha1').update(parts.join('\n')).digest('hex');
+  }
+
+  async function readInstalledPluginNames() {
+    try {
+      const j = JSON.parse(await fsp.readFile(path.join(d.home(), '.claude', 'plugins', 'installed_plugins.json'), 'utf-8'));
+      const names = new Set();
+      for (const k of Object.keys(j?.plugins || {})) { const bare = k.split('@')[0]; if (bare) names.add(bare); }
+      return [...names];
+    } catch { return []; }
+  }
+
+  /** 起清单进程读一次启动握手(命令与代理),读完即关。总时限 catalogTimeoutMs,含排队。 */
+  async function probeCatalog(cwd) {
+    const deadline = d.now() + d.catalogTimeoutMs;
+    const release = await catalogLimiter.acquire(deadline).catch((e) => {
+      throw e.code === 'CLI_TIMEOUT' ? timeoutError(d.catalogTimeoutMs) : e;
+    });
+    try {
+      const cli = safeResolveCli();
+      if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
+      const pluginNames = await readInstalledPluginNames();
+      const run = launch({ cli, cwd: cwd || d.neutralDir(), settings: PROBE_SETTINGS, noMcp: true });
+      try {
+        const init = await awaitHandshake(run, deadline, d.catalogTimeoutMs);
+        return {
+          commands: Array.isArray(init?.commands) ? init.commands : null,
+          agents: Array.isArray(init?.agents) ? init.agents : null,
+          pluginNames,
+        };
+      } finally { closeRun(run); }
+    } finally { release(); }
+  }
+
+  function catalogEntry(key) {
+    let e = catalog.get(key);
+    if (!e) e = { value: null, at: 0, fp: null, inflight: null };
+    setBounded(catalog, key, e, CATALOG_KEYS_MAX);
+    return e;
+  }
+
+  /**
+   * 方案 1.5:指纹未变且不到 10 分钟 → 缓存;否则起(或加入同工作区正在跑的)清单进程。
+   * 有旧值时最多等 staleWaitMs:读到返回新值;没读完返回旧值 + stale(进程继续读完写缓存);读失败返回旧值 + stale + error。
+   * 没有旧值:等读完(总时限 8 秒),失败给 value:null + error。
+   */
+  async function getCatalog(cwd, refresh) {
+    const e = catalogEntry(cwd || NEUTRAL_KEY);
+    const fp = await fingerprint(cwd);
+    if (e.value && !refresh && e.fp === fp && d.now() - e.at < d.catalogTtlMs) {
+      return { value: e.value, origin: 'cache', stale: false, error: null, at: e.at };
+    }
+    if (!e.inflight) {
+      e.inflight = (async () => {
+        try {
+          const value = await probeCatalog(cwd);
+          e.value = value;
+          e.at = d.now();
+          e.fp = fp;
+          return { ok: true, value, at: e.at };
+        } catch (err) {
+          return { ok: false, error: nativeError(err) };
+        } finally { e.inflight = null; }
+      })();
+    }
+    const run = e.inflight;
+    if (e.value) {
+      const old = { value: e.value, at: e.at };
+      const r = await raceTimeout(run, d.staleWaitMs);
+      if (r === TIMEOUT) return { value: old.value, origin: 'cache', stale: true, error: null, at: old.at };
+      if (r.ok) return { value: r.value, origin: 'probe', stale: false, error: null, at: r.at };
+      return { value: old.value, origin: 'cache', stale: true, error: r.error, at: old.at };
+    }
+    const r = await run;
+    if (r.ok) return { value: r.value, origin: 'probe', stale: false, error: null, at: r.at };
+    return { value: null, origin: 'probe', stale: false, error: r.error, at: d.now() };
+  }
+
+  async function sessionMcpCommands(q) {
+    let p;
+    try { p = Promise.resolve(q.supportedCommands()); } catch { return []; }
+    const r = await raceTimeout(p.then((v) => v, () => []), d.sessionCommandsTimeoutMs);
+    return r === TIMEOUT ? [] : buildMcpCommandList(r);
+  }
+
+  /**
+   * 斜杠命令。返回 { commands, native };commands 为 null 表示没读到(调用方用内置命令兜底)。永不抛错。
+   * cwd 不可用 → 按中立目录读,error=INVALID_INPUT;MCP 提示命令只取自 sessionId 对应的、正在运行的会话进程。
+   */
+  async function readCommands({ cwd, sessionId, refresh } = {}) {
+    try {
+      const c = checkCwd(cwd);
+      const cat = await getCatalog(c.cwd, !!refresh);
+      let error = cat.error;
+      let commands = null;
+      if (cat.value) {
+        if (Array.isArray(cat.value.commands)) commands = buildCommandList(cat.value.commands, new Set(cat.value.pluginNames));
+        else error = error || nativeError(new CatalogError('CLI_TOO_OLD'));
+      }
+      if (commands && typeof sessionId === 'string' && sessionId) {
+        const q = findLive({ sessionId, cwd: null });
+        if (q) {
+          const names = new Set(commands.map((x) => x.name));
+          for (const m of await sessionMcpCommands(q)) if (!names.has(m.name)) { names.add(m.name); commands.push(m); }
+        }
+      }
+      if (!error && c.invalid) error = nativeError(new CatalogError('INVALID_INPUT', '工作区路径不可用,已按中立目录读取'));
+      return { commands, native: nativeOf(cat.origin, cat.stale, error, cat.at) };
+    } catch (err) {
+      return { commands: null, native: nativeOf('probe', false, nativeError(err), d.now()) };
+    }
+  }
+
+  // ── 子代理 ────────────────────────────────────────────────────────────────────────────────────
+  async function listAgentFiles(dir, { withJson = false } = {}) {
+    const out = [];
+    async function walk(cur, depth) {
+      let entries;
+      try { entries = await fsp.readdir(cur, { withFileTypes: true }); } catch { return; }
+      for (const ent of entries) {
+        if (out.length >= AGENT_FILES_MAX) return;
+        const { isDir, isFile } = await direntKind(cur, ent);
+        const full = path.join(cur, ent.name);
+        if (isDir) { if (depth < 3 && !ent.name.startsWith('.')) await walk(full, depth + 1); continue; }
+        const isJson = withJson && depth === 1 && /\.json$/i.test(ent.name);
+        if (!isFile || (!/\.md$/i.test(ent.name) && !isJson)) continue;
+        let content;
+        try { content = await readHead(full, AGENT_HEAD_BYTES); } catch { continue; }
+        const info = agentInfoFromFile(ent.name, content);
+        if (info.name) out.push({ ...info, file: full, format: isJson ? 'json' : 'md', top: depth === 1 });
+      }
+    }
+    await walk(dir, 1);
+    return out;
+  }
+
+  async function projectAgentIndex(ws) {
+    const index = new Map();
+    const userDir = path.resolve(d.home(), '.claude', 'agents');
+    for (const base of workspaceChain(ws)) {
+      const dir = path.join(base, '.claude', 'agents');
+      if (path.resolve(dir) === userDir) continue;
+      for (const f of await listAgentFiles(dir)) if (!index.has(f.name)) index.set(f.name, { file: f.file });
+    }
+    return index;
+  }
+
+  /** 子代理。返回 { agents, native };永不抛错。没读到原生代理表时只列个人目录文件(loaded:null)。 */
+  async function readAgents({ cwd, refresh } = {}) {
+    try {
+      const c = checkCwd(cwd);
+      const [cat, userFiles, projectIndex] = await Promise.all([
+        getCatalog(c.cwd, !!refresh),
+        listAgentFiles(path.join(d.home(), '.claude', 'agents'), { withJson: true }),
+        c.cwd ? projectAgentIndex(c.cwd) : Promise.resolve(new Map()),
+      ]);
+      let error = cat.error;
+      let nativeAgents = null;
+      if (cat.value) {
+        if (Array.isArray(cat.value.agents)) nativeAgents = cat.value.agents;
+        else error = error || nativeError(new CatalogError('CLI_TOO_OLD'));
+      }
+      const pluginNames = new Set(cat.value?.pluginNames || []);
+      const agents = mergeAgentLists({ nativeAgents, userFiles, projectIndex, pluginNames });
+      if (!error && c.invalid) error = nativeError(new CatalogError('INVALID_INPUT', '工作区路径不可用,已按中立目录读取'));
+      return { agents, native: nativeOf(cat.origin, cat.stale, error, cat.at) };
+    } catch (err) {
+      return { agents: [], native: nativeOf('probe', false, nativeError(err), d.now()) };
+    }
+  }
+
+  // ── MCP 工具清单 ──────────────────────────────────────────────────────────────────────────────
+  function shapeServerStatus(s) {
+    const status = ['connected', 'failed', 'needs-auth', 'disabled'].includes(s?.status) ? s.status : 'failed';
+    const out = { status };
+    const scope = cleanText(s?.scope);
+    if (scope) out.scope = scope;
+    if (status === 'connected') {
+      out.tools = (Array.isArray(s.tools) ? s.tools : []).map((t) => {
+        const a = t?.annotations || {};
+        return {
+          name: cleanText(t?.name),
+          ...(typeof a.readOnly === 'boolean' ? { readOnly: a.readOnly } : {}),
+          ...(typeof a.destructive === 'boolean' ? { destructive: a.destructive } : {}),
+          ...(typeof a.openWorld === 'boolean' ? { openWorld: a.openWorld } : {}),
+        };
+      }).filter((t) => t.name);
+    } else {
+      out.tools = null;
+      const reason = cleanText(s?.error);
+      if (reason) out.error = reason;
+      else if (status === 'failed') out.error = FAILED_NO_REASON;
+    }
+    return out;
+  }
+
+  /** 起工具清单进程:不连其余服务器,只放行被点开的那一个(allowedMcpServers,E11);取完即关。 */
+  async function probeTools(ws, name, deadline) {
+    const release = await toolsLimiter.acquire(deadline).catch((e) => {
+      throw e.code === 'CLI_TIMEOUT' ? timeoutError(d.toolsTimeoutMs) : e;
+    });
+    try {
+      const cli = safeResolveCli();
+      if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
+      const run = launch({ cli, cwd: ws, settings: { ...PROBE_SETTINGS, allowedMcpServers: [{ serverName: name }] }, noMcp: false });
+      try {
+        await awaitHandshake(run, deadline, d.toolsTimeoutMs);
+        return await pollServer(run.q, name, deadline, { exited: run.exited });
+      } finally { closeRun(run, { treeFirst: d.platform === 'win32' }); }
+    } finally { release(); }
+  }
+
+  async function runTools({ ws, name, sessionId, refresh, deadline }) {
+    const isPlugin = name.startsWith('plugin:');
+    // 刷新 = 起新进程读当时磁盘上的配置(方案 1.5);插件带的服务器起不了进程(按名字放行无效,E11),只能借会话,刷新也借
+    if (isPlugin || !refresh) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const q = findLive({ sessionId, cwd: ws });
+        if (!q) break;
+        try {
+          const s = await pollServer(q, name, deadline, { borrowed: true });
+          return { value: shapeServerStatus(s), origin: 'session', at: d.now(), cache: true };
+        } catch (err) {
+          if (err?.code === 'SESSION_GONE') { if (isPlugin) continue; break; } // 借用途中会话被关:改走自起进程一次
+          if (err?.code === 'MCP_NOT_FOUND' && !isPlugin) break; // 会话里没有(可能起得早于配置改动):起进程再看
+          throw err;
+        }
+      }
+      if (isPlugin) return { value: { status: 'needs-session', tools: null }, origin: 'probe', at: d.now(), cache: false };
+    }
+    const s = await probeTools(ws, name, deadline);
+    return { value: shapeServerStatus(s), origin: 'probe', at: d.now(), cache: true };
+  }
+
+  /**
+   * 一个 MCP 服务器的工具清单 → { status, error?, scope?, tools, native }(tools 里不含 enabled,由路由按响应时的停用表补)。
+   * 出错抛 CatalogError(status 为 HTTP 状态码);有旧值时第 2–6 行的错误改回旧值 + stale + error。
+   */
+  async function readMcpTools({ cwd, sessionId, name, refresh } = {}) {
+    const deadline = d.now() + d.toolsTimeoutMs;
+    if (typeof name !== 'string' || !name || name.length > 128) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
+    if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
+    const c = checkCwd(cwd);
+    if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
+    const key = `${c.cwd}${KEY_SEP}${name}`;
+    const cached = toolsCache.get(key);
+    if (cached && !refresh && !cached.expired && d.now() - cached.at < d.toolsTtlMs) {
+      return { ...cached.value, native: nativeOf('cache', false, null, cached.at) };
+    }
+    let run = toolsInflight.get(key);
+    if (!run) {
+      run = runTools({ ws: c.cwd, name, sessionId: typeof sessionId === 'string' && sessionId ? sessionId : null, refresh: !!refresh, deadline })
+        .then((r) => { if (r.cache) setBounded(toolsCache, key, { value: r.value, at: r.at, expired: false }, TOOLS_KEYS_MAX); return r; })
+        .finally(() => { toolsInflight.delete(key); });
+      toolsInflight.set(key, run);
+    }
+    try {
+      const r = await run;
+      return { ...r.value, native: nativeOf(r.origin, false, null, r.at) };
+    } catch (err) {
+      const e = asCatalogError(err);
+      if (STALE_OK.has(e.code) && cached) return { ...cached.value, native: nativeOf('cache', true, nativeError(e), cached.at) };
+      throw e;
+    }
+  }
+
+  // ── 插件内容 ──────────────────────────────────────────────────────────────────────────────────
+  async function installedMtime() {
+    try { return (await fsp.stat(path.join(d.home(), '.claude', 'plugins', 'installed_plugins.json'))).mtimeMs; } catch { return null; }
+  }
+
+  /** execFile 直接起命令行(无 shell、Windows 不经 cmd.exe);到时限杀进程树。不拒绝,结果里带 error / timedOut。 */
+  function execDetails(cli, name, deadline) {
+    return new Promise((resolve) => {
+      let child = null;
+      let timedOut = false;
+      let timer = null;
+      try {
+        child = d.execFile(cli, pluginDetailsArgs(name), {
+          shell: false, windowsHide: true, env: d.env(), encoding: 'utf8', maxBuffer: 2 * 1024 * 1024,
+        }, (error, stdout, stderr) => {
+          clearTimeout(timer);
+          if (child?.pid) watchExit(child.pid, timedOut);
+          resolve({ error, stdout: String(stdout || ''), stderr: String(stderr || ''), timedOut });
+        });
+      } catch (error) {
+        resolve({ error, stdout: '', stderr: '', timedOut: false, spawnThrew: true });
+        return;
+      }
+      if (child?.pid) ownPids.add(child.pid);
+      try { child?.stdin?.end(); } catch { /* 没有标准输入 */ }
+      timer = setTimeout(() => {
+        timedOut = true;
+        if (child?.pid) d.killTree(child.pid);
+        else { try { child?.kill('SIGKILL'); } catch { /* 已退出 */ } }
+      }, Math.max(0, deadline - d.now()));
+    });
+  }
+
+  async function runPlugin(name, mtime) {
+    const deadline = d.now() + d.pluginTimeoutMs;
+    const release = await pluginLimiter.acquire(deadline).catch((e) => {
+      throw e.code === 'CLI_TIMEOUT' ? timeoutError(d.pluginTimeoutMs) : e;
+    });
+    try {
+      const cli = safeResolveCli();
+      if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
+      const r = await execDetails(cli, name, deadline);
+      if (r.timedOut) throw timeoutError(d.pluginTimeoutMs);
+      const err = r.error;
+      // 起不来:文件不存在、不能执行(Node 的起进程错误带 syscall 'spawn …')
+      if (err && (r.spawnThrew || (typeof err.code === 'string' && /^spawn/.test(String(err.syscall || ''))))) {
+        throw new CatalogError('CLI_UNAVAILABLE');
+      }
+      const output = `${r.stdout}\n${r.stderr}`;
+      if (err) {
+        if (/not found/i.test(output)) throw new CatalogError('PLUGIN_NOT_FOUND');
+        if (/unknown command/i.test(output)) throw new CatalogError('CLI_TOO_OLD');
+        const firstLine = cleanText(output.split(/\r?\n/).find((l) => l.trim()) || '', 200);
+        throw new CatalogError('CLI_FAILED', firstLine ? `${MESSAGES.CLI_FAILED}:${firstLine}` : MESSAGES.CLI_FAILED);
+      }
+      const p = parsePluginDetails(r.stdout);
+      const value = {
+        name,
+        bare: name.split('@')[0],
+        version: p.version,
+        description: p.description,
+        source: p.source,
+        skills: p.skills,
+        commands: [],
+        agents: p.agents,
+        hooks: p.hooks,
+        mcpServers: p.mcpServers,
+        lspServers: p.lspServers,
+        hasMcp: p.mcpServers.length > 0,
+        tokens: p.tokens,
+        parsed: p.parsed,
+        raw: cleanMultiline(r.stdout),
+      };
+      const at = d.now();
+      setBounded(pluginCache, name, { value, at, mtime, expired: false }, PLUGIN_KEYS_MAX);
+      return { value, at };
+    } finally { release(); }
+  }
+
+  /** 插件内容 → 接口 2.4 的对象;出错抛 CatalogError。结果按名字缓存,installed_plugins.json 修改时间变化或满 10 分钟失效。 */
+  async function readPluginDetails(name) {
+    if (!isPluginNameOk(name)) throw new CatalogError('INVALID_INPUT', '插件名不合规');
+    const mtime = await installedMtime();
+    const cached = pluginCache.get(name);
+    if (cached && !cached.expired && cached.mtime === mtime && d.now() - cached.at < d.pluginTtlMs) {
+      return { ...cached.value, native: nativeOf('cache', false, null, cached.at) };
+    }
+    let run = pluginInflight.get(name);
+    if (!run) {
+      run = runPlugin(name, mtime).finally(() => { pluginInflight.delete(name); });
+      pluginInflight.set(name, run);
+    }
+    try {
+      const r = await run;
+      return { ...r.value, native: nativeOf('probe', false, null, r.at) };
+    } catch (err) {
+      const e = asCatalogError(err);
+      if (STALE_OK.has(e.code) && cached) return { ...cached.value, native: nativeOf('cache', true, nativeError(e), cached.at) };
+      throw e;
+    }
+  }
+
+  // ── 失效、登记、退出 ────────────────────────────────────────────────────────────────────────────
+  /** GUI 写操作之后调用:作废指纹与新鲜期(旧值保留,用作 stale 兜底);下一次请求按「有旧值」的流程重读。不传 cwd = 全部。 */
+  function invalidateCatalog(cwd) {
+    for (const [k, e] of catalog) if (!cwd || k === cwd) e.fp = null;
+    if (!cwd) {
+      for (const e of toolsCache.values()) e.expired = true;
+      for (const e of pluginCache.values()) e.expired = true;
+    }
+  }
+
+  function setLiveQueryLookup(fn) { lookup = typeof fn === 'function' ? fn : () => null; }
+  /** 本模块起的、还没确认退出的命令行进程号(子代理监控面板据此排除它们写的会话登记)。 */
+  function ownProbePids() { return new Set(ownPids); }
+  /** 后端退出时同步结束全部取数进程(退出任务的「结束子进程」阶段)。 */
+  function killAllProbes() { for (const pid of ownPids) { try { d.killTree(pid); } catch { /* 忽略 */ } } }
+
+  return {
+    readCommands, readAgents, readMcpTools, readPluginDetails,
+    invalidateCatalog, setLiveQueryLookup, ownProbePids, killAllProbes,
+    // 只读状态,供单测断言并发与排队
+    _stats: () => ({ catalog: catalogLimiter.stats(), tools: toolsLimiter.stats(), plugin: pluginLimiter.stats(), ownPids: ownPids.size }),
+  };
+}
+
+const defaultCatalog = createNativeCatalog();
+export const readCommands = (args) => defaultCatalog.readCommands(args);
+export const readAgents = (args) => defaultCatalog.readAgents(args);
+export const readMcpTools = (args) => defaultCatalog.readMcpTools(args);
+export const readPluginDetails = (name) => defaultCatalog.readPluginDetails(name);
+export const invalidateCatalog = (cwd) => defaultCatalog.invalidateCatalog(cwd);
+export const setLiveQueryLookup = (fn) => defaultCatalog.setLiveQueryLookup(fn);
+export const ownProbePids = () => defaultCatalog.ownProbePids();
+registerShutdownTask('native-catalog-probes', () => defaultCatalog.killAllProbes(), { phase: 'kill' });

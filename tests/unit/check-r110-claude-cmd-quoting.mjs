@@ -121,9 +121,11 @@ console.log('\n§6-5 反向:claude 执行链路上不再有旧拼法');
 // 与 `cmd /c start`(start 是 cmd 内建命令,加引号反而起不来)不在本轮范围,不做全目录清空。
 const CLAUDE_CHAIN = [
   'server/utils/claude-resolver.js', 'server/routes/chat.js', 'server/routes/mcp.js',
-  'server/utils/prompt-cache-env.js', 'server/routes/agents.js',
+  'server/utils/prompt-cache-env.js',
   'server/routes/cli-check.js', 'server/routes/version-check.js',
 ];
+// r229:agents.js 删掉了已失效的 `claude agents list`(子代理列表改读命令行原生,见 services/native-catalog.js),
+// 不再自己起 claude(后台派发经 chat.js 的 claudeSpawn),移出上面的清单;T11 里它的那一条同理删除。
 // subscription-usage.js 不再自己起 claude(R28 合同删掉了它自读订阅 token + curl 冒充 CLI
 // User-Agent 的那条路,额度/目录改走 SDK 控制通道),所以不在上面的"起 CLI 的文件"清单里;
 // 它的新形态由下面的 T10c 单独钉。
@@ -184,7 +186,6 @@ const read = (rel) => readFileSync(join(ROOT, rel), 'utf8');
 check('T11 claudeCommand 的 execFile 类消费者都把 opts 并进了选项', () => {
   for (const [rel, needle] of [
     ['server/routes/mcp.js', /const \{ file, args: fullArgs, opts: execOpts \} = claudeCommand\(args\);/],
-    ['server/routes/agents.js', /execFileP\(file, fullArgs, \{ timeout: 6000, \.\.\.execOpts \}\)/],
     // (subscription-usage.js 已不是 claudeCommand 消费者 —— 它自起 CLI 的旧路径被 R28 合同删除,
     //  新形态见 T10c。若将来它重新自起 CLI,须按本检查的现成形态把 opts 并进 execFile/spawn 选项,
     //  并在这里补回 needle。)
