@@ -168,6 +168,18 @@ check('P13 mergeAgentLists:原生表没读到 → 只列个人目录文件,loade
   const list = mergeAgentLists({ nativeAgents: null, userFiles: USER_FILES, projectIndex: PROJECT_INDEX, pluginNames: PLUGINS });
   assert.deepEqual(list.map((a) => `${a.source}:${a.name}:${a.loaded}`), ['user:u-agent:null', 'user:fm-named:null', 'user:broken:null', 'user:dup:null']);
 });
+check('P13b mergeAgentLists:个人目录子目录里的文件被命令行加载时列为 user、editable=false(只能查看);目录下直接的文件仍可编辑', () => {
+  const native = [...NATIVE_AGENTS, { name: 'nested', description: 'R229 nested agent' }];
+  const list = mergeAgentLists({ nativeAgents: native, userFiles: USER_FILES, projectIndex: PROJECT_INDEX, pluginNames: PLUGINS });
+  const nested = list.filter((a) => a.name === 'nested');
+  assert.equal(nested.length, 1, '子目录里的子代理只列一条');
+  assert.deepEqual([nested[0].source, nested[0].loaded, nested[0].editable, nested[0].file, nested[0].description],
+    ['user', true, false, '/h/.claude/agents/sub/nested.md', 'R229 nested agent']);
+  for (const a of list.filter((x) => x.source === 'user' && x.name !== 'nested')) assert.equal(a.editable, true, `${a.name} 直接在个人目录下,应可编辑`);
+  const asTop = USER_FILES.map((f) => (f.name === 'nested' ? { ...f, file: '/h/.claude/agents/nested.md', top: true } : f));
+  const listTop = mergeAgentLists({ nativeAgents: native, userFiles: asTop, projectIndex: PROJECT_INDEX, pluginNames: PLUGINS });
+  assert.equal(listTop.find((a) => a.name === 'nested').editable, true, '同名文件直接放在个人目录下 → 可编辑');
+});
 
 // ── 插件详情(E5 实测输出)──
 const E5_R229 = `r229plug 0.0.1

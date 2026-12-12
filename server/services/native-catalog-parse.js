@@ -200,14 +200,16 @@ export function agentInfoFromFile(fileName, content) {
  *   projectIndex:Map 名字 → { file },工作区及其上级目录 .claude/agents 下的文件。
  *   pluginNames:已安装插件的裸名集合。
  * 来源:<插件>: 前缀且插件已安装 → plugin;在工作区表 → project(同名工作区优先);在个人表 → user;其余 → other(内置或管理员下发)。
- * 只有 source=user 可编辑。个人文件没有被原生加载 → loaded:false;被工作区同名代理覆盖时另标 shadowedBy:'project'。
+ * 只有 source=user 且文件直接在个人目录下(top=true)的可编辑;子目录里的文件 editable:false,只能查看
+ * (个人子代理的读写删接口只认个人目录下直接的文件)。个人文件没有被原生加载 → loaded:false;
+ * 被工作区同名代理覆盖时另标 shadowedBy:'project'。
  */
 export function mergeAgentLists({ nativeAgents, userFiles = [], projectIndex = new Map(), pluginNames = new Set() }) {
   const userIndex = new Map();
   for (const f of userFiles) if (f?.name && !userIndex.has(f.name)) userIndex.set(f.name, f);
   const fileEntry = (f, loaded) => ({
     name: f.name, description: f.description || '', ...(f.model ? { model: f.model } : {}),
-    source: 'user', editable: true, loaded, file: f.file, format: f.format === 'json' ? 'json' : 'md',
+    source: 'user', editable: f.top === true, loaded, file: f.file, format: f.format === 'json' ? 'json' : 'md',
   });
   if (!Array.isArray(nativeAgents)) {
     return userFiles.filter((f) => f?.top && f.name).map((f) => fileEntry(f, null));
