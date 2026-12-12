@@ -256,9 +256,10 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
       setToolsState({ open: true, loading: false, list: null, err: e.message, note: '' });
     }
   };
-  // 打开编辑表单即读工具清单;切换工作区或会话后重读。读取时命令行只启动这一个服务器(与在该工作区发第一条消息时相同)。
+  // 工具清单只在用户点「查看工具」后读取(与改前相同):读取要运行一次这个服务器的启动命令,只打开表单改配置时不读。
+  // 已经点开过的(toolsState.open),切换工作区或会话后按新的工作区与会话重读;从没点开过的,切换时也不读。
   useEffect(() => {
-    if (isEdit) loadTools();
+    if (isEdit && toolsState.open) loadTools();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isEdit, editing?.name, toolsCwd, toolsSessionId]);
   // 切换单个工具启用态 → 即时 PUT 保存该 server 的禁用清单(独立于配置保存,下个回合生效)。
