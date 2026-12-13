@@ -292,6 +292,227 @@ await check('A10 默认环境(不注入 env,走 cleanChildEnv):后端带 CLAUDE_
   } finally { delete process.env.CLAUDE_CONFIG_DIR; }
 });
 
+// ── 第 2 项:readStoredMcpConfig + allowEntryFor(修复二 R229-11;接口 2.3)──
+const MSG = {
+  remote: '这个服务器的名字含命令行放行名单不接受的字符(只允许字母、数字、连字符、下划线),它是 http / sse 服务器,无法单独拉起;在这个工作区发一条消息后再查看',
+  noCommand: '这个服务器的名字含命令行放行名单不接受的字符,配置文件里也没有它的启动命令;在这个工作区发一条消息后再查看',
+  notListed: '按启动命令单独拉起这个服务器没有成功;在这个工作区发一条消息后再查看',
+  store: '读不出命令行配置,无法确认这个工作区的停用状态',
+};
+const SECRET = 'env-secret-r230';
+const stdioEntry = (command, ...args) => ({ type: 'stdio', command, args, env: { TOKEN: SECRET } });
+/** 一套隔离家目录 + 工作区;store / mcp 写 <家目录>/.claude.json 与 <工作区>/.mcp.json(对象或原文)。 */
+function storeFixture(n) {
+  const home = path.join(ROOT, `home-store-${n}`);
+  const ws = mkWs(home, 'w');
+  const write = (file, v) => put(file, typeof v === 'string' ? v : JSON.stringify(v));
+  return { home, ws, store: (v) => write(path.join(home, '.claude.json'), v), mcp: (v) => write(path.join(ws, '.mcp.json'), v) };
+}
+const errOf = (p) => p.then(() => null, (e) => e);
+const okStatus = (name, tools = ['t1']) => () => [{ name, status: 'connected', tools: tools.map((t) => ({ name: t })) }];
+
+await check('B1 名字合放行名单(字母、数字、-、_)→ { serverName },不读命令行配置(配置坏了也照旧);__proto__、constructor 也按名字放行', async () => {
+  const f = storeFixture('b1');
+  f.store('{broken');
+  const sdk = makeSdk(() => ({ status: okStatus('srv-ok_1') }));
+  const { cat, readPaths } = mk({ sdk, env: () => ({}), home: f.home });
+  for (const n of ['srv-ok_1', 'A9', '__proto__', 'constructor']) assert.deepEqual(await cat.allowEntryFor(f.ws, n), { serverName: n });
+  const r = await cat.readMcpTools({ cwd: f.ws, name: 'srv-ok_1' });
+  assert.equal(r.status, 'connected');
+  assert.deepEqual(sdk.calls[0].options.settings.allowedMcpServers, [{ serverName: 'srv-ok_1' }]);
+  assert.equal(readPaths.some((p) => p.endsWith('.claude.json') || p.endsWith('.mcp.json')), false, '不读配置');
+});
+
+await check('B2 名字含点 / 空格的 stdio:按 local → project → user 取第一处的 command + args 放行,不含 env,不用临时 MCP 配置;列出工具', async () => {
+  const f = storeFixture('b2');
+  const name = 's.dot';
+  const L = stdioEntry('/opt/local-cmd', '--l', 'x y');
+  const P = { command: '/opt/project-cmd', args: ['--p'] }; // .mcp.json 不写 type 也是 stdio
+  const U = stdioEntry('/opt/user-cmd');
+  const layout = ({ local, project, user }) => {
+    f.store({ mcpServers: user ? { [name]: user } : {}, projects: { [f.ws]: { mcpServers: local ? { [name]: local } : {} } } });
+    f.mcp({ mcpServers: project ? { [name]: project } : {} });
+  };
+  const sdk = makeSdk(() => ({ status: okStatus(name) }));
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+  layout({ local: L, project: P, user: U });
+  assert.deepEqual(await cat.allowEntryFor(f.ws, name), { serverCommand: ['/opt/local-cmd', '--l', 'x y'] });
+  layout({ project: P, user: U });
+  assert.deepEqual(await cat.allowEntryFor(f.ws, name), { serverCommand: ['/opt/project-cmd', '--p'] });
+  layout({ user: U });
+  assert.deepEqual(await cat.allowEntryFor(f.ws, name), { serverCommand: ['/opt/user-cmd'] });
+  const r = await cat.readMcpTools({ cwd: f.ws, name });
+  assert.deepEqual([r.status, r.tools.map((t) => t.name), r.native.origin], ['connected', ['t1'], 'probe']);
+  const o = sdk.calls[0].options;
+  assert.deepEqual(o.settings, { ...PROBE_SETTINGS, allowedMcpServers: [{ serverCommand: ['/opt/user-cmd'] }], cleanupPeriodDays: 30 });
+  assert.equal(JSON.stringify(o).includes(SECRET), false, '进程选项里没有 env');
+  assert.deepEqual([o.mcpServers, o.strictMcpConfig], [undefined, undefined], '不带临时 MCP 配置');
+  f.store({ mcpServers: { 'u space': stdioEntry('/opt/space-cmd', '-a') } });
+  assert.deepEqual(await cat.allowEntryFor(f.ws, 'u space'), { serverCommand: ['/opt/space-cmd', '-a'] });
+});
+
+await check('B3 名字含点的 http / sse → 409 MCP_NAME_UNSUPPORTED 文案甲,不起进程;local 的 http 压过 user 的 stdio', async () => {
+  const f = storeFixture('b3');
+  const sdk = makeSdk();
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+  for (const type of ['http', 'sse']) {
+    f.store({ mcpServers: { 'h.dot': { type, url: 'http://127.0.0.1:9/mcp', headers: { Authorization: `Bearer ${SECRET}` } } } });
+    const e = await errOf(cat.readMcpTools({ cwd: f.ws, name: 'h.dot' }));
+    assert.deepEqual([e?.status, e?.code, e?.message], [409, 'MCP_NAME_UNSUPPORTED', MSG.remote], type);
+  }
+  f.store({ mcpServers: { 'h.dot': stdioEntry('/opt/u') }, projects: { [f.ws]: { mcpServers: { 'h.dot': { type: 'http', url: 'http://127.0.0.1:9/mcp' } } } } });
+  const e2 = await errOf(cat.readMcpTools({ cwd: f.ws, name: 'h.dot' }));
+  assert.deepEqual([e2?.status, e2?.message], [409, MSG.remote]);
+  assert.equal(sdk.calls.length, 0);
+});
+
+await check('B4 三处配置都没有、或条目里没有可用的启动命令 → 409 文案乙,不起进程;配置文件不存在按空处理', async () => {
+  const f = storeFixture('b4');
+  const sdk = makeSdk();
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+  const expectNoCommand = async (label) => {
+    const e = await errOf(cat.readMcpTools({ cwd: f.ws, name: 'x.dot' }));
+    assert.deepEqual([e?.status, e?.code, e?.message], [409, 'MCP_NAME_UNSUPPORTED', MSG.noCommand], label);
+  };
+  await expectNoCommand('两个文件都不存在');
+  const s0 = await cat.readStoredMcpConfig(f.ws);
+  assert.deepEqual([s0.unreadable, s0.disabled, s0.localNames, s0.projectNames, s0.entry('x.dot')], [undefined, [], [], [], null]);
+  f.store({ mcpServers: { 'other.dot': stdioEntry('/opt/o') } });
+  await expectNoCommand('别的名字有、这个没有');
+  const bad = [['没有 command', { type: 'stdio', args: [] }], ['command 为空', { command: '' }], ['command 不是字符串', { command: ['/opt/a'] }],
+    ['args 含非字符串', { command: '/opt/a', args: ['-x', 1] }], ['args 不是数组', { command: '/opt/a', args: '-x' }],
+    ['其他类型', { type: 'ws', url: 'ws://127.0.0.1:9' }], ['条目不是对象', 'oops']];
+  for (const [label, entry] of bad) {
+    f.store({ mcpServers: { 'x.dot': entry } });
+    await expectNoCommand(label);
+  }
+  assert.equal(sdk.calls.length, 0);
+});
+
+await check('B5 按启动命令放行后结果里仍没有它 → 409 文案丙(进程起过、随后关闭);合规名字不在结果里仍是 404 MCP_NOT_FOUND', async () => {
+  const f = storeFixture('b5');
+  f.store({ mcpServers: { 's.dot': stdioEntry('/opt/s', '--x') } });
+  const sdk = makeSdk(() => ({ status: () => [{ name: 'other', status: 'connected', tools: [] }] }));
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home, notFoundGraceMs: 40, pollMs: 10 });
+  const e = await errOf(cat.readMcpTools({ cwd: f.ws, name: 's.dot' }));
+  assert.deepEqual([e?.status, e?.code, e?.message], [409, 'MCP_NAME_UNSUPPORTED', MSG.notListed]);
+  assert.equal(sdk.calls.length, 1);
+  assert.deepEqual(sdk.calls[0].options.settings.allowedMcpServers, [{ serverCommand: ['/opt/s', '--x'] }]);
+  await sleep(150);
+  assert.ok(sdk.dead.has(sdk.calls[0].pid), '进程已关');
+  const e2 = await errOf(cat.readMcpTools({ cwd: f.ws, name: 'plain' }));
+  assert.deepEqual([e2?.status, e2?.code], [404, 'MCP_NOT_FOUND']);
+});
+
+await check('B6 命令行配置读不出 → 503 STORE_UNREADABLE,不起进程;CLAUDE_CONFIG_DIR 为绝对路径时读该目录的 .claude.json', async () => {
+  const f = storeFixture('b6');
+  const denied = async (file) => {
+    if (file.endsWith('.claude.json')) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    return fs.promises.readFile(file, 'utf-8');
+  };
+  const withEntry = { mcpServers: { 's.dot': stdioEntry('/opt/s') } };
+  const cases = [
+    ['.claude.json 坏掉', () => { f.store('{"mcpServers":'); f.mcp({}); }, {}],
+    ['.mcp.json 坏掉', () => { f.store(withEntry); f.mcp('{oops'); }, {}],
+    ['.claude.json 顶层是数组', () => { f.store('[]'); f.mcp({}); }, {}],
+    ['.mcp.json 顶层是 null', () => { f.store(withEntry); f.mcp('null'); }, {}],
+    ['无权限', () => { f.store(withEntry); f.mcp({}); }, { readFile: denied }],
+    ['CLAUDE_CONFIG_DIR 是相对路径', () => { f.store(withEntry); f.mcp({}); }, { env: () => ({ CLAUDE_CONFIG_DIR: 'rel-cfg' }) }],
+  ];
+  for (const [label, arrange, over] of cases) {
+    arrange();
+    const sdk = makeSdk();
+    const { cat } = mk({ sdk, env: () => ({}), home: f.home, ...over });
+    assert.deepEqual(await cat.readStoredMcpConfig(f.ws), { unreadable: true }, label);
+    const e = await errOf(cat.readMcpTools({ cwd: f.ws, name: 's.dot' }));
+    assert.deepEqual([e?.status, e?.code, e?.message], [503, 'STORE_UNREADABLE', MSG.store], label);
+    assert.equal(sdk.calls.length, 0, label);
+  }
+  const cfg = path.join(ROOT, 'cfg-store-b6');
+  put(path.join(cfg, '.claude.json'), JSON.stringify({ mcpServers: { 's.dot': stdioEntry('/opt/from-cfg') } }));
+  f.store({ mcpServers: { 's.dot': stdioEntry('/opt/from-home') } });
+  f.mcp({});
+  const { cat } = mk({ env: () => ({ CLAUDE_CONFIG_DIR: cfg }), home: f.home });
+  assert.deepEqual(await cat.allowEntryFor(f.ws, 's.dot'), { serverCommand: ['/opt/from-cfg'] });
+});
+
+await check('B7 __proto__、constructor 当普通名字:查表只认自有属性,取不到原型上的东西', async () => {
+  const f = storeFixture('b7');
+  f.store(`{"mcpServers":{"__proto__":{"type":"stdio","command":"/opt/proto-cmd","args":["-p"]}},"projects":{${JSON.stringify(f.ws)}:`
+    + '{"disabledMcpServers":["__proto__","constructor",7,null],"mcpServers":{"constructor":{"type":"http","url":"http://127.0.0.1:9/mcp"}}}}}');
+  f.mcp('{"mcpServers":{"toString":{"command":"/opt/ts"}}}');
+  const s = await mk({ env: () => ({}), home: f.home }).cat.readStoredMcpConfig(f.ws);
+  assert.deepEqual(s.disabled, ['__proto__', 'constructor']);
+  assert.deepEqual([s.localNames, s.projectNames], [['constructor'], ['toString']]);
+  assert.deepEqual(s.entry('__proto__'), { scope: 'user', type: 'stdio', command: '/opt/proto-cmd', args: ['-p'] });
+  assert.deepEqual(s.entry('constructor'), { scope: 'local', type: 'http', command: null, args: [] });
+  assert.deepEqual(s.entry('toString'), { scope: 'project', type: 'stdio', command: '/opt/ts', args: [] });
+  for (const n of ['hasOwnProperty', 'valueOf', '__defineGetter__', 'isPrototypeOf']) assert.equal(s.entry(n), null, n);
+  const g = storeFixture('b7-empty');
+  g.store('{"projects":{}}');
+  const s2 = await mk({ env: () => ({}), home: g.home }).cat.readStoredMcpConfig(g.ws);
+  for (const n of ['__proto__', 'constructor', 'toString']) assert.equal(s2.entry(n), null, n);
+  assert.deepEqual([s2.disabled, s2.localNames, s2.projectNames], [[], [], []]);
+  const wsCtor = mkWs(g.home, 'constructor'); // 末段与原型属性同名的工作区
+  assert.deepEqual((await mk({ env: () => ({}), home: g.home }).cat.readStoredMcpConfig(wsCtor)).disabled, []);
+});
+
+await check('B8 工作区键:经符号链接、尾斜杠、给的路径、末段同名的别名、NFC / NFD 都能对上;末段同名但不是同一目录的不算', async () => {
+  const base = path.join(ROOT, 'home-keys');
+  const real = path.join(base, 'real', 'w');
+  fs.mkdirSync(real, { recursive: true });
+  fs.mkdirSync(path.join(base, 'other', 'w'), { recursive: true });
+  fs.symlinkSync(path.join(base, 'real'), path.join(base, 'link'), 'dir');
+  const viaLink = path.join(base, 'link', 'w');
+  const read = async (projects, ws) => {
+    put(path.join(base, '.claude.json'), JSON.stringify({ projects }));
+    return (await mk({ env: () => ({}), home: base }).cat.readStoredMcpConfig(ws)).disabled;
+  };
+  const p = (names) => ({ disabledMcpServers: names });
+  assert.deepEqual(await read({ [real]: p(['a']) }, viaLink), ['a'], '经符号链接打开,键是真实路径');
+  assert.deepEqual(await read({ [real]: p(['a']) }, `${real}${path.sep}`), ['a'], '尾斜杠');
+  assert.deepEqual(await read({ [viaLink]: p(['b']) }, viaLink), ['b'], '键是给的路径');
+  assert.deepEqual(await read({ [viaLink]: p(['c']) }, real), ['c'], '键是末段同名的别名');
+  assert.deepEqual(await read({ [path.join(base, 'other', 'w')]: p(['x']) }, real), [], '末段同名但不是同一目录');
+  // 磁盘上是分解形式(NFD);命令行写入的键是 realpath 后 NFC,旧键可能是 realpath 原样
+  const wsNfd = path.join(base, `cafe${String.fromCharCode(0x301)}`);
+  fs.mkdirSync(wsNfd, { recursive: true });
+  const onDisk = fs.realpathSync.native(wsNfd);
+  assert.equal(onDisk.normalize('NFC').endsWith(`caf${String.fromCharCode(0xe9)}`), true);
+  assert.deepEqual(await read({ [onDisk.normalize('NFC')]: p(['n1']) }, wsNfd), ['n1'], 'NFC 键');
+  assert.deepEqual(await read({ [onDisk]: p(['n2']) }, wsNfd), ['n2'], 'realpath 原样的键');
+});
+
+await check('B9 放行条目、启动命令与参数、命令行层设置不写日志', async () => {
+  const f = storeFixture('b9');
+  f.store({ mcpServers: { 'm.dot': stdioEntry('/opt/marker-cmd-r230', '--marker-arg-r230') } });
+  const logged = [];
+  const saved = {};
+  for (const k of ['log', 'info', 'warn', 'error', 'debug']) {
+    saved[k] = console[k];
+    console[k] = (...a) => { logged.push(a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')); };
+  }
+  try {
+    await mk({ sdk: makeSdk(() => ({ status: okStatus('m.dot') })), env: () => ({}), home: f.home }).cat.readMcpTools({ cwd: f.ws, name: 'm.dot' });
+    await errOf(mk({ sdk: makeSdk(() => ({ status: () => [] })), env: () => ({}), home: f.home, notFoundGraceMs: 30, pollMs: 10 })
+      .cat.readMcpTools({ cwd: f.ws, name: 'm.dot' }));
+    const boom = { query: () => { throw new Error('boom'); }, calls: [], dead: new Set() };
+    await errOf(mk({ sdk: boom, env: () => ({}), home: f.home }).cat.readMcpTools({ cwd: f.ws, name: 'm.dot' }));
+  } finally { Object.assign(console, saved); }
+  const text = logged.join('\n');
+  for (const s of ['marker-cmd-r230', 'marker-arg-r230', 'serverCommand', 'allowedMcpServers', 'cleanupPeriodDays', SECRET]) assert.equal(text.includes(s), false, s);
+});
+
+await check('B10 有可借用的运行中会话时照旧借会话:名字含点也不读配置、不起进程(配置坏了也不报 503)', async () => {
+  const f = storeFixture('b10');
+  f.store('{broken');
+  const sdk = makeSdk();
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+  cat.setLiveQueryLookup(() => ({ mcpServerStatus: async () => [{ name: 's.dot', status: 'connected', tools: [{ name: 'lt' }] }] }));
+  const r = await cat.readMcpTools({ cwd: f.ws, name: 's.dot' });
+  assert.deepEqual([r.status, r.tools.map((t) => t.name), r.native.origin, sdk.calls.length], ['connected', ['lt'], 'session', 0]);
+});
+
 for (const [k, v] of Object.entries(SAVED)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
 console.log(`check-r230-mcp-toggle: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

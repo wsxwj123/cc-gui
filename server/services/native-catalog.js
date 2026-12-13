@@ -15,7 +15,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { cleanChildEnv } from '../utils/child-env.js';
 import { resolveCatalogCli } from '../utils/claude-resolver.js';
-import { resolveWorkspacePath } from '../utils/safe-path.js';
+import { resolveWorkspacePath, canonicalCwd } from '../utils/safe-path.js';
 import { killTreeByPid } from '../utils/process-tree.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
 import { processAlive } from './cli-session-registry.js';
@@ -72,6 +72,7 @@ export function cliConfigDir(env, home) {
 const HTTP_STATUS = Object.freeze({
   INVALID_INPUT: 400, CLI_UNAVAILABLE: 503, CLI_TOO_OLD: 503, CLI_TIMEOUT: 504, PROBE_CLOSED: 503,
   BUSY: 429, MCP_NOT_FOUND: 404, PLUGIN_NOT_FOUND: 404, CLI_FAILED: 502,
+  MCP_NAME_UNSUPPORTED: 409, STORE_UNREADABLE: 503,
 });
 const MESSAGES = Object.freeze({
   INVALID_INPUT: '输入不合规',
@@ -83,7 +84,17 @@ const MESSAGES = Object.freeze({
   MCP_NOT_FOUND: '命令行的配置里没有这个 MCP 服务器',
   PLUGIN_NOT_FOUND: '插件未安装',
   CLI_FAILED: '命令行执行失败',
+  MCP_NAME_UNSUPPORTED: '这个服务器的名字含命令行放行名单不接受的字符,配置文件里也没有它的启动命令;在这个工作区发一条消息后再查看',
+  STORE_UNREADABLE: '读不出命令行配置,无法确认这个工作区的停用状态',
 });
+// r230 接口 2.3:名字不合命令行放行名单、又没有可借用的会话时,三种情形各一条文案(乙即 MESSAGES 里的默认文案)
+const NAME_UNSUPPORTED = Object.freeze({
+  remote: '这个服务器的名字含命令行放行名单不接受的字符(只允许字母、数字、连字符、下划线),它是 http / sse 服务器,无法单独拉起;在这个工作区发一条消息后再查看',
+  noCommand: MESSAGES.MCP_NAME_UNSUPPORTED,
+  notListed: '按启动命令单独拉起这个服务器没有成功;在这个工作区发一条消息后再查看',
+});
+// 命令行放行名单(allowedMcpServers 的 serverName)接受的名字;不合的按启动命令放行(E4)
+const ALLOW_NAME_RE = /^[A-Za-z0-9_-]+$/;
 // 第 3 节表第 2–6 行:有旧值时改回旧值 + stale + error
 const STALE_OK = new Set(['CLI_UNAVAILABLE', 'CLI_TOO_OLD', 'CLI_TIMEOUT', 'PROBE_CLOSED', 'BUSY', 'CLI_FAILED']);
 const FAILED_NO_REASON = '连接失败,命令行没有给出原因';
@@ -683,8 +694,115 @@ export function createNativeCatalog(overrides = {}) {
     return out;
   }
 
-  /** 起工具清单进程:不连其余服务器,只放行被点开的那一个(allowedMcpServers,E11);取完即关。 */
+  // ── 命令行配置(存档)只读:这个工作区的停用名单与服务器条目(r230 方案 1.6)────────────────────────────
+  // 按名字或路径查键只认对象自有属性:__proto__、constructor 这类名字取不到原型上的东西
+  const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+  const ownValue = (obj, key) => (isPlainObject(obj) && Object.hasOwn(obj, key) ? obj[key] : undefined);
+  const ownKeys = (obj) => (isPlainObject(obj) ? Object.keys(obj) : []);
+
+  /** 读一个 JSON 对象文件:不存在 → null;读不出、解析失败、顶层不是对象 → 抛 STORE_UNREADABLE。内容不写日志。 */
+  async function readJsonObject(file) {
+    let text;
+    try { text = await d.readFile(file); } catch (e) {
+      if (e?.code === 'ENOENT') return null;
+      throw new CatalogError('STORE_UNREADABLE');
+    }
+    let j;
+    try { j = JSON.parse(text); } catch { throw new CatalogError('STORE_UNREADABLE'); }
+    if (!isPlainObject(j)) throw new CatalogError('STORE_UNREADABLE');
+    return j;
+  }
+
+  /**
+   * 工作区在 projects 里的键:依次试 realpath 后 NFC(命令行写入时的形式)、realpath 原样、给的路径;
+   * 都没有时找末段同名的键,用 canonicalCwd 比对(符号链接别名、Windows 分隔符与大小写)。找不到 → null。
+   */
+  async function projectKeyOf(projects, ws) {
+    if (!isPlainObject(projects)) return null;
+    let real = null;
+    try { real = await fsp.realpath(ws); } catch { /* 不存在或无权限:只试给的路径 */ }
+    for (const k of real ? [real.normalize('NFC'), real, ws] : [ws]) if (Object.hasOwn(projects, k)) return k;
+    const lastSeg = (p) => {
+      const b = path.basename(String(p).replace(/[/\\]+$/, '')).normalize('NFC');
+      return d.platform === 'win32' ? b.toLowerCase() : b;
+    };
+    const seg = lastSeg(ws);
+    if (!seg) return null;
+    const canon = canonicalCwd(ws, d.platform);
+    for (const k of Object.keys(projects)) if (lastSeg(k) === seg && canonicalCwd(k, d.platform) === canon) return k;
+    return null;
+  }
+
+  /** 配置里的一个服务器条目 → { scope, type, command, args },不带 env、请求头、地址;type 缺省按 stdio(命令行同此)。 */
+  function storedEntry(scope, raw) {
+    if (!isPlainObject(raw)) return { scope, type: null, command: null, args: null };
+    const type = ownValue(raw, 'type');
+    const command = ownValue(raw, 'command');
+    const args = ownValue(raw, 'args');
+    return {
+      scope,
+      type: type === undefined ? 'stdio' : (typeof type === 'string' ? type : null),
+      command: typeof command === 'string' && command ? command : null,
+      args: args === undefined ? [] : (Array.isArray(args) && args.every((a) => typeof a === 'string') ? [...args] : null),
+    };
+  }
+
+  /**
+   * 命令行配置里这个工作区的 MCP 部分(只读,不起进程):<配置目录>/.claude.json(cliConfigDir)与 <工作区>/.mcp.json。
+   * 返回 { disabled, localNames, projectNames, entry(name) };配置目录不确定、读不出、解析失败、顶层不是对象 → { unreadable: true };
+   * 文件不存在按空处理。disabled = projects[<工作区键>].disabledMcpServers 里的字符串(原名);entry(name) 按 local → project → user
+   * 取第一处有这个名字的条目(storedEntry),都没有 → null。只取这几项,账号等其他字段不读出、不返回。
+   */
+  async function readStoredMcpConfig(ws) {
+    const cfg = configDir();
+    if (cfg.unsafe) return { unreadable: true };
+    let globalConfig;
+    let mcpJson;
+    try {
+      [globalConfig, mcpJson] = await Promise.all([readJsonObject(cfg.globalConfigFile), readJsonObject(path.join(ws, '.mcp.json'))]);
+    } catch (e) {
+      if (e?.code === 'STORE_UNREADABLE') return { unreadable: true };
+      throw e;
+    }
+    const projects = ownValue(globalConfig, 'projects');
+    const key = await projectKeyOf(projects, ws);
+    const proj = key === null ? undefined : ownValue(projects, key);
+    const disabled = ownValue(proj, 'disabledMcpServers');
+    const local = ownValue(proj, 'mcpServers');
+    const project = ownValue(mcpJson, 'mcpServers');
+    const scopes = [['local', local], ['project', project], ['user', ownValue(globalConfig, 'mcpServers')]];
+    return {
+      disabled: Array.isArray(disabled) ? disabled.filter((n) => typeof n === 'string') : [],
+      localNames: ownKeys(local),
+      projectNames: ownKeys(project),
+      entry(name) {
+        for (const [scope, servers] of scopes) if (isPlainObject(servers) && Object.hasOwn(servers, name)) return storedEntry(scope, servers[name]);
+        return null;
+      },
+    };
+  }
+
+  /**
+   * 工具清单进程的放行条目(方案 1.7,R229-11;只在没有可借用的会话、要起进程时用)。
+   * 名字合命令行放行名单 → { serverName }(不读配置);否则按 local → project → user 取配置里的条目:
+   * stdio 且有启动命令 → { serverCommand: [command, ...args] }(E4);http / sse → 409 甲;三处都没有、
+   * 或条目里没有可用的启动命令 → 409 乙;配置读不出 → 503。条目只含启动命令与参数(不含 env、请求头),不写日志。
+   */
+  async function allowEntryFor(ws, name) {
+    if (typeof name !== 'string' || !name) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
+    if (ALLOW_NAME_RE.test(name)) return { serverName: name };
+    const store = await readStoredMcpConfig(ws);
+    if (store.unreadable) throw new CatalogError('STORE_UNREADABLE');
+    const e = store.entry(name);
+    if (e && (e.type === 'http' || e.type === 'sse')) throw new CatalogError('MCP_NAME_UNSUPPORTED', NAME_UNSUPPORTED.remote);
+    if (!e || e.type !== 'stdio' || !e.command || !e.args) throw new CatalogError('MCP_NAME_UNSUPPORTED', NAME_UNSUPPORTED.noCommand);
+    return { serverCommand: [e.command, ...e.args] };
+  }
+
+  /** 起工具清单进程:不连其余服务器,只放行被点开的那一个(allowedMcpServers,E11;条目见 allowEntryFor);取完即关。 */
   async function probeTools(ws, name, deadline) {
+    // 先算放行条目:拉不起来(409)或配置读不出(503)时不占排队、不起进程
+    const allow = await allowEntryFor(ws, name);
     const release = await toolsLimiter.acquire(deadline).catch((e) => {
       throw e.code === 'CLI_TIMEOUT' ? timeoutError(d.toolsTimeoutMs) : e;
     });
@@ -693,11 +811,15 @@ export function createNativeCatalog(overrides = {}) {
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
       const run = launch({
         cli, cwd: ws, settingSources: ['user', 'project', 'local'],
-        settings: await probeSettings({ allowedMcpServers: [{ serverName: name }] }), noMcp: false,
+        settings: await probeSettings({ allowedMcpServers: [allow] }), noMcp: false,
       });
       try {
         await awaitHandshake(run, deadline, d.toolsTimeoutMs);
         return await pollServer(run.q, name, deadline, { exited: run.exited });
+      } catch (err) {
+        // 按启动命令放行后结果里仍没有它(命令写法与配置对不上,如 ${VAR})→ 409 丙,不报「没有这个服务器」
+        if (allow.serverCommand && err?.code === 'MCP_NOT_FOUND') throw new CatalogError('MCP_NAME_UNSUPPORTED', NAME_UNSUPPORTED.notListed);
+        throw err;
       } finally { closeRun(run, { treeFirst: d.platform === 'win32' }); }
     } finally { release(); }
   }
@@ -888,6 +1010,8 @@ export function createNativeCatalog(overrides = {}) {
   return {
     readCommands, readAgents, readMcpTools, readPluginDetails,
     invalidateCatalog, setLiveQueryLookup, ownProbePids, killAllProbes,
+    // 命令行配置只读与放行条目(r230;实例内供单测与之后的按工作区停用 / 启用复用,模块不另导出)
+    readStoredMcpConfig, allowEntryFor,
     // 只读状态,供单测断言并发与排队
     _stats: () => ({ catalog: catalogLimiter.stats(), tools: toolsLimiter.stats(), plugin: pluginLimiter.stats(), ownPids: ownPids.size }),
   };
