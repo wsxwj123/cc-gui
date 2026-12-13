@@ -50,6 +50,25 @@ export function cleanupDaysFromText(text) {
   return Math.min(v, CLEANUP_DAYS_MAX);
 }
 
+/**
+ * 命令行的配置目录(r230 方案 1.6)。E5 实测:带 CLAUDE_CONFIG_DIR 时,命令行的个人设置、插件登记、会话记录与
+ * .claude.json 都在该目录下,家目录的 ~/.claude 一概不碰;取数层算错目录,就会按另一份设置的保留天数清理记录(R229-10)。
+ * env 传子进程环境(取数层一律用 d.env(),与命令行进程拿到的是同一份)。
+ *   非空绝对路径 → { dir, settingsFile: <dir>/settings.json, globalConfigFile: <dir>/.claude.json };
+ *   非空相对路径 → { unsafe: true }:命令行按哪个目录解释未实测,调用方按读不出处理(清理天数 36500 等);
+ *   没有或为空   → { dir: <home>/.claude, settingsFile: <home>/.claude/settings.json, globalConfigFile: <home>/.claude.json }。
+ * 绝对路径按本平台判断(path.isAbsolute,Windows 上认盘符路径与 UNC 路径)。
+ */
+export function cliConfigDir(env, home) {
+  const raw = env && typeof env === 'object' ? env.CLAUDE_CONFIG_DIR : undefined;
+  if (typeof raw === 'string' && raw !== '') {
+    if (!path.isAbsolute(raw)) return { unsafe: true };
+    return { dir: raw, settingsFile: path.join(raw, 'settings.json'), globalConfigFile: path.join(raw, '.claude.json') };
+  }
+  const dir = path.join(home, '.claude');
+  return { dir, settingsFile: path.join(dir, 'settings.json'), globalConfigFile: path.join(home, '.claude.json') };
+}
+
 const HTTP_STATUS = Object.freeze({
   INVALID_INPUT: 400, CLI_UNAVAILABLE: 503, CLI_TOO_OLD: 503, CLI_TIMEOUT: 504, PROBE_CLOSED: 503,
   BUSY: 429, MCP_NOT_FOUND: 404, PLUGIN_NOT_FOUND: 404, CLI_FAILED: 502,
@@ -259,6 +278,8 @@ export function createNativeCatalog(overrides = {}) {
   let lookup = () => null;
 
   const findLive = (args) => { try { return lookup(args) || null; } catch { return null; } };
+  // 命令行配置目录:按子进程环境(d.env())算,与起命令行进程时传的环境是同一份
+  const configDir = () => cliConfigDir(d.env(), d.home());
   const timeoutError = (ms) => new CatalogError('CLI_TIMEOUT', `读取超时(${Math.round(ms / 1000)} 秒)`);
   const safeResolveCli = () => { try { return d.resolveCli() || null; } catch { return null; } };
 
@@ -288,12 +309,17 @@ export function createNativeCatalog(overrides = {}) {
 
   /**
    * 读清单的进程(命令清单两种、工具清单)的命令行层设置:PROBE_SETTINGS + extra + cleanupPeriodDays。
-   * 每次起进程前现读个人设置文件(与指纹读的同一个);文件不存在 → 30,读不出 → 36500(见 cleanupDaysFromText)。
+   * 每次起进程前现读命令行配置目录里的个人设置(cliConfigDir,与指纹读的同一个;带 CLAUDE_CONFIG_DIR 时是该目录下的,
+   * 命令行清理的也是该目录下的记录,R229-10);文件不存在 → 30,读不出 → 36500(见 cleanupDaysFromText);
+   * CLAUDE_CONFIG_DIR 是相对路径(配置目录不确定)→ 36500,一份记录都不删。
    */
   async function probeSettings(extra = {}) {
-    let days;
-    try { days = cleanupDaysFromText(await d.readFile(path.join(d.home(), '.claude', 'settings.json'))); }
-    catch (e) { days = e?.code === 'ENOENT' ? CLEANUP_DAYS_DEFAULT : CLEANUP_DAYS_MAX; }
+    const cfg = configDir();
+    let days = CLEANUP_DAYS_MAX;
+    if (!cfg.unsafe) {
+      try { days = cleanupDaysFromText(await d.readFile(cfg.settingsFile)); }
+      catch (e) { days = e?.code === 'ENOENT' ? CLEANUP_DAYS_DEFAULT : CLEANUP_DAYS_MAX; }
+    }
     return { ...PROBE_SETTINGS, ...extra, cleanupPeriodDays: days };
   }
 
@@ -423,19 +449,23 @@ export function createNativeCatalog(overrides = {}) {
   /**
    * 配置指纹(方案 1.5):三处设置、插件两份登记、个人与工作区(及上级目录)的 commands / skills / agents 下 3 层内的 .md、命令行路径与修改时间。
    * 不含 ~/.claude.json(命令行每次启动都改写它)。.md 超过 2000 个时只记目录本身。
+   * 个人部分(设置、插件两份登记、commands / skills / agents)在命令行配置目录下(cliConfigDir);该目录不确定
+   * (CLAUDE_CONFIG_DIR 是相对路径)时,个人部分换成一行固定标记加变量原值,变量改了指纹随之变。
    */
   async function fingerprint(cwd) {
-    const h = d.home();
+    const env = d.env();
+    const cfg = cliConfigDir(env, d.home());
     const statLine = async (p) => { try { const s = await fsp.stat(p); return `${p}|${s.mtimeMs}|${s.size}`; } catch { return `${p}|-`; } };
-    const files = [
-      path.join(h, '.claude', 'settings.json'),
-      path.join(h, '.claude', 'plugins', 'installed_plugins.json'),
-      path.join(h, '.claude', 'plugins', 'known_marketplaces.json'),
+    const files = cfg.unsafe ? [] : [
+      cfg.settingsFile,
+      path.join(cfg.dir, 'plugins', 'installed_plugins.json'),
+      path.join(cfg.dir, 'plugins', 'known_marketplaces.json'),
     ];
     if (cwd) files.push(path.join(cwd, '.claude', 'settings.json'), path.join(cwd, '.claude', 'settings.local.json'));
     const parts = await Promise.all(files.map(statLine));
+    if (cfg.unsafe) parts.push(`config-dir-unsafe|${env.CLAUDE_CONFIG_DIR}`);
     const subs = ['commands', 'skills', 'agents'];
-    const dirs = subs.map((s) => path.join(h, '.claude', s));
+    const dirs = cfg.unsafe ? [] : subs.map((s) => path.join(cfg.dir, s));
     if (cwd) for (const base of workspaceChain(cwd)) for (const s of subs) dirs.push(path.join(base, '.claude', s));
     const walked = [];
     const budget = { left: FP_FILES_MAX };
@@ -448,9 +478,12 @@ export function createNativeCatalog(overrides = {}) {
     return createHash('sha1').update(parts.join('\n')).digest('hex');
   }
 
+  /** 已装插件名(不带市场后缀);读不出、配置目录不确定 → 空表。 */
   async function readInstalledPluginNames() {
     try {
-      const j = JSON.parse(await fsp.readFile(path.join(d.home(), '.claude', 'plugins', 'installed_plugins.json'), 'utf-8'));
+      const cfg = configDir();
+      if (cfg.unsafe) return [];
+      const j = JSON.parse(await fsp.readFile(path.join(cfg.dir, 'plugins', 'installed_plugins.json'), 'utf-8'));
       const names = new Set();
       for (const k of Object.keys(j?.plugins || {})) { const bare = k.split('@')[0]; if (bare) names.add(bare); }
       return [...names];
@@ -589,10 +622,12 @@ export function createNativeCatalog(overrides = {}) {
 
   async function projectAgentIndex(ws) {
     const index = new Map();
-    const userDir = path.resolve(d.home(), '.claude', 'agents');
+    // 个人代理目录(配置目录在工作区链上时跳过它,免得个人代理被算成工作区的);配置目录不确定时无从跳过
+    const cfg = configDir();
+    const userDir = cfg.unsafe ? null : path.resolve(cfg.dir, 'agents');
     for (const base of workspaceChain(ws)) {
       const dir = path.join(base, '.claude', 'agents');
-      if (path.resolve(dir) === userDir) continue;
+      if (userDir && path.resolve(dir) === userDir) continue;
       for (const f of await listAgentFiles(dir)) if (!index.has(f.name)) index.set(f.name, { file: f.file });
     }
     return index;
@@ -602,9 +637,10 @@ export function createNativeCatalog(overrides = {}) {
   async function readAgents({ cwd, refresh } = {}) {
     try {
       const c = checkCwd(cwd);
+      const cfg = configDir(); // 个人代理目录在命令行配置目录下;不确定时不列个人目录文件
       const [cat, userFiles, projectIndex] = await Promise.all([
         getCatalog(c.cwd, !!refresh),
-        listAgentFiles(path.join(d.home(), '.claude', 'agents'), { withJson: true }),
+        cfg.unsafe ? Promise.resolve([]) : listAgentFiles(path.join(cfg.dir, 'agents'), { withJson: true }),
         c.cwd ? projectAgentIndex(c.cwd) : Promise.resolve(new Map()),
       ]);
       let error = cat.error;
@@ -721,8 +757,13 @@ export function createNativeCatalog(overrides = {}) {
   }
 
   // ── 插件内容 ──────────────────────────────────────────────────────────────────────────────────
+  /** 命令行配置目录里 installed_plugins.json 的修改时间;没有、读不出、配置目录不确定 → null(缓存只按时限失效)。 */
   async function installedMtime() {
-    try { return (await fsp.stat(path.join(d.home(), '.claude', 'plugins', 'installed_plugins.json'))).mtimeMs; } catch { return null; }
+    try {
+      const cfg = configDir();
+      if (cfg.unsafe) return null;
+      return (await fsp.stat(path.join(cfg.dir, 'plugins', 'installed_plugins.json'))).mtimeMs;
+    } catch { return null; }
   }
 
   /**
