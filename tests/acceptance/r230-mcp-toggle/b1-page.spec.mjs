@@ -210,15 +210,22 @@ test('行为12b 请求期间切换工作区:迟到的失败回应被丢弃,不�
   const wsC = mkWs(h, 'bing'), wsB = mkWs(h, 'yi');
   setDisabled(h.claudeJson, wsB, ['s12']);
   const mC = mark('H'), mB = mark('H'); fakeHistory(h, wsC, mC); fakeHistory(h, wsB, mB);
+  // 主会话修订(锁定前):把「推迟 4 秒」改成「切换完成后才放行」,避免切换慢于 4 秒时回应先到、用例侥幸通过。
+  let openGate; const gate = new Promise((r) => { openGate = r; });
+  let putSeen = false;
   await page.route('**/api/mcp-workspace**', async (route) => {
-    if (route.request().method() === 'PUT') await sleep(4000);
+    if (route.request().method() === 'PUT') { putSeen = true; await gate; }
     await route.continue();
   });
   await openPanel(page, mC);
   const card = await waitPluginCard(page);
+  const late = page.waitForResponse((r) => r.request().method() === 'PUT' && r.url().includes('/api/mcp-workspace'), { timeout: 60_000 });
   await card.getByTestId('mcp-ws-toggle').click();
+  await expect.poll(() => putSeen, { timeout: 10_000, message: '先决条件:停用请求应已发出' }).toBe(true);
   await openSessionBySearch(page, mB);
-  await sleep(6500);
+  openGate();
+  expect((await late).status(), '先决条件:被推迟的这次停用应失败(409)').toBe(409);
+  await sleep(2500);
   const body = await bodyText(page);
   expect(body, '页面上不应有「停用失败」').not.toContain('停用失败');
   expect(body, '页面上不应有「启用失败」').not.toContain('启用失败');
