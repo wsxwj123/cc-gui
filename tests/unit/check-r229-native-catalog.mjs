@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createNativeCatalog, PROBE_SETTINGS, CatalogError, prepareNeutralDir, pickLiveQuery } from '../../server/services/native-catalog.js';
+import { createNativeCatalog, PROBE_SETTINGS, CatalogError, prepareNeutralDir, pickLiveQueries } from '../../server/services/native-catalog.js';
 import { canonicalCwd } from '../../server/utils/safe-path.js';
 import { killTreeByPid } from '../../server/utils/process-tree.js';
 import { resolveCatalogCliFrom } from '../../server/utils/claude-resolver.js';
@@ -243,7 +243,9 @@ await check('C2 命令列表:来源齐全;不带 sessionId 没有 MCP;带活会�
   const lookups = [];
   const { cat } = mk();
   const session = { supportedCommands: async () => [{ name: 'r229.dot:dot_prompt (MCP)', description: 'p', argumentHint: '' }, { name: 'u-skill', description: 'x (user)' }] };
-  cat.setLiveQueryLookup((a) => { lookups.push(a); return a.sessionId === 'sid-live' ? session : null; });
+  // r230:查找改为 list(同工作区可借用的进程,会话号匹配的在前);每次都多给一个别的会话,验证读命令清单不借它
+  const other = { supportedCommands: async () => [{ name: 'other:o (MCP)', description: 'o', argumentHint: '' }] };
+  cat.setLiveQueryLookup({ list: (a) => { lookups.push(a); return [...(a.sessionId === 'sid-live' ? [{ sessionId: 'sid-live', query: session }] : []), { sessionId: 'sid-other', query: other }]; } });
   const ws = wsN('c2');
   const a = await cat.readCommands({ cwd: ws });
   const src = new Set(a.commands.map((c) => c.source));
@@ -254,9 +256,9 @@ await check('C2 命令列表:来源齐全;不带 sessionId 没有 MCP;带活会�
   assert.equal(b.commands.filter((c) => c.name === '/u-skill').length, 1);
   const c = await cat.readCommands({ cwd: ws, sessionId: 'sid-gone' });
   assert.equal(c.commands.some((x) => x.source === 'mcp'), false);
-  assert.ok(lookups.length === 2 && lookups.every((l) => l.cwd === ws && l.workspaceFallback === false), '命令列表按会话号 + 工作区找,不按工作区找别的会话');
+  assert.ok(lookups.length === 2 && lookups.every((l) => l.cwd === ws && typeof l.sessionId === 'string'), '命令列表按会话号 + 工作区找,不按工作区找别的会话');
 });
-await check('C2w 借用会话进程核对工作区(pickLiveQuery):同会话号同工作区借;不同工作区读命令清单不借、读工具清单落到同工作区的其他活会话或自起进程;没有工作区不借', async () => {
+await check('C2w 借用会话进程核对工作区(pickLiveQueries):同会话号同工作区借;不同工作区读命令清单不借、读工具清单落到同工作区的其他活会话或自起进程;没有工作区不借', async () => {
   const wsA = wsN('lk-a');
   const wsB = wsN('lk-b');
   const connected = (name, extra = {}) => ({ name, status: 'connected', tools: [{ name: 'ping', annotations: {} }], ...extra });
@@ -269,23 +271,23 @@ await check('C2w 借用会话进程核对工作区(pickLiveQuery):同会话号�
   const slotA = { sessionId: 'sid-a', cwd: wsA, query: qA };
   const slotB = { sessionId: 'sid-b', cwd: wsB, query: qB };
   const deps = { usable: (s) => !!s.query && s.dead !== true, canonical: canonicalCwd };
-  // 纯函数
-  assert.equal(pickLiveQuery([slotA, slotB], { sessionId: 'sid-a', cwd: wsA }, deps), qA);
-  assert.equal(pickLiveQuery([slotA, slotB], { sessionId: 'sid-b', cwd: wsA }, deps), null, '读命令清单:会话号属于别的工作区 → 不借');
-  assert.equal(pickLiveQuery([slotA, slotB], { sessionId: 'sid-b', cwd: wsA, workspaceFallback: true }, deps), qA, '读工具清单:落到同工作区的其他活会话');
-  assert.equal(pickLiveQuery([slotB], { sessionId: 'sid-b', cwd: wsA, workspaceFallback: true }, deps), null, '同工作区没有活会话 → 不借');
-  for (const cwd of [null, undefined, '']) assert.equal(pickLiveQuery([slotA], { sessionId: 'sid-a', cwd }, deps), null, `没有工作区:${cwd}`);
-  assert.equal(pickLiveQuery([{ ...slotA, dead: true }], { sessionId: 'sid-a', cwd: wsA }, deps), null, '不可用的进程不借');
-  assert.equal(pickLiveQuery([{ ...slotA, cwd: '' }], { sessionId: 'sid-a', cwd: wsA }, deps), null, '进程没有工作区 → 不借');
+  // 纯函数(r230 起 pickLiveQueries 返回同工作区可借用的进程,会话号匹配的在前;读命令清单不借别的会话由取数层判断,见下)
+  const ids = (arr) => arr.map((s) => s.sessionId);
+  assert.deepEqual(ids(pickLiveQueries([slotA, slotB], { sessionId: 'sid-a', cwd: wsA }, deps)), ['sid-a']);
+  assert.deepEqual(ids(pickLiveQueries([slotA, slotB], { sessionId: 'sid-b', cwd: wsA }, deps)), ['sid-a'], '会话号属于别的工作区 → 不取它,只有同工作区的');
+  assert.deepEqual(ids(pickLiveQueries([slotB], { sessionId: 'sid-b', cwd: wsA }, deps)), [], '同工作区没有活会话 → 不借');
+  for (const cwd of [null, undefined, '']) assert.deepEqual(pickLiveQueries([slotA], { sessionId: 'sid-a', cwd }, deps), [], `没有工作区:${cwd}`);
+  assert.deepEqual(pickLiveQueries([{ ...slotA, dead: true }], { sessionId: 'sid-a', cwd: wsA }, deps), [], '不可用的进程不借');
+  assert.deepEqual(pickLiveQueries([{ ...slotA, cwd: '' }], { sessionId: 'sid-a', cwd: wsA }, deps), [], '进程没有工作区 → 不借');
   const alias = path.join(ROOT, 'lk-alias');
   fs.symlinkSync(wsA, alias);
-  assert.equal(pickLiveQuery([slotA], { sessionId: 'sid-a', cwd: `${alias}/` }, deps), qA, '规范化后相同(链接别名、尾斜杠)');
-  assert.equal(pickLiveQuery(new Map([[1, slotB], [2, slotA]]).values(), { sessionId: 'sid-x', cwd: wsA, workspaceFallback: true }, deps), qA, '迭代器输入');
+  assert.deepEqual(ids(pickLiveQueries([slotA], { sessionId: 'sid-a', cwd: `${alias}/` }, deps)), ['sid-a'], '规范化后相同(链接别名、尾斜杠)');
+  assert.deepEqual(ids(pickLiveQueries(new Map([[1, slotB], [2, slotA]]).values(), { sessionId: 'sid-x', cwd: wsA }, deps)), ['sid-a'], '迭代器输入');
   // 经取数层:读命令清单
   const sdk = makeSdk(() => ({ status: () => [connected('srv', { scope: 'probe' })] }));
   const { cat } = mk({ sdk });
   let slots = [slotA, slotB];
-  cat.setLiveQueryLookup((args) => pickLiveQuery(slots, args, deps));
+  cat.setLiveQueryLookup({ list: (args) => pickLiveQueries(slots, args, deps) });
   const mcpOf = (r) => r.commands.filter((x) => x.source === 'mcp').map((x) => x.name);
   assert.deepEqual(mcpOf(await cat.readCommands({ cwd: wsA, sessionId: 'sid-a' })), ['/mcp__srvA__pa']);
   assert.deepEqual(mcpOf(await cat.readCommands({ cwd: wsA, sessionId: 'sid-b' })), [], '会话号属于别的工作区 → 不显示它的 MCP 提示命令');
@@ -449,14 +451,14 @@ await check('T3 借活会话:origin=session、不起进程;会话途中被关 �
   const { cat } = mk({ sdk });
   const ws = wsN('t3');
   const live = { mcpServerStatus: async () => [connected('srv', { scope: 'project' })] };
-  cat.setLiveQueryLookup(({ cwd }) => (cwd === ws ? live : null));
+  cat.setLiveQueryLookup({ list: ({ cwd }) => (cwd === ws ? [{ query: live }] : []) });
   const r = await cat.readMcpTools({ cwd: ws, name: 'srv' });
   assert.deepEqual([r.native.origin, r.scope, sdk.calls.length], ['session', 'project', 0]);
   const gone = { mcpServerStatus: async () => { throw new Error('Query closed before response received'); } };
-  cat.setLiveQueryLookup(() => gone);
+  cat.setLiveQueryLookup({ list: () => [{ query: gone }] });
   const r2 = await cat.readMcpTools({ cwd: wsN('t3b'), name: 'srv' });
   assert.deepEqual([r2.native.origin, r2.status, sdk.calls.length], ['probe', 'connected', 1]);
-  cat.setLiveQueryLookup(() => live);
+  cat.setLiveQueryLookup({ list: () => [{ query: live }] });
   const r3 = await cat.readMcpTools({ cwd: wsN('t3c'), name: 'srv', refresh: true });
   assert.deepEqual([r3.native.origin, sdk.calls.length], ['probe', 2], '非插件服务器 refresh 不借会话,起新进程读当时的配置');
 });
@@ -467,7 +469,7 @@ await check('T4 插件带的服务器:没有活会话 → needs-session 不起�
   const name = 'plugin:r229plug:plug-stdio';
   const r = await cat.readMcpTools({ cwd: ws, name });
   assert.deepEqual([r.status, r.tools, sdk.calls.length], ['needs-session', null, 0]);
-  cat.setLiveQueryLookup(() => ({ mcpServerStatus: async () => [connected(name, { scope: 'dynamic' })] }));
+  cat.setLiveQueryLookup({ list: () => [{ query: { mcpServerStatus: async () => [connected(name, { scope: 'dynamic' })] } }] });
   const r2 = await cat.readMcpTools({ cwd: ws, name, refresh: true });
   assert.deepEqual([r2.status, r2.native.origin, sdk.calls.length], ['connected', 'session', 0]);
 });
@@ -666,7 +668,8 @@ await check('X4 取数层不导入 chat.js(避免循环导入);chat.js 注入活
   assert.equal(/from ['"][^'"]*routes\/chat\.js['"]/.test(src), false);
   const chat = fs.readFileSync(path.join(root, 'server', 'routes', 'chat.js'), 'utf8');
   assert.ok(/setLiveQueryLookup\(/.test(chat));
-  assert.ok(/setLiveQueryLookup\(\(args = \{\}\) => pickLiveQuery\(activeProcesses\.values\(\), args,/.test(chat), '注册的查找函数经 pickLiveQuery 核对工作区');
+  assert.ok(/setLiveQueryLookup\(\{\s*list: \(args = \{\}\) => liveQueryEntries\(activeProcesses\.values\(\), args\)/.test(chat), '注册的查找函数取活会话进程表');
+  assert.ok(/export function liveQueryEntries\(slots, args = \{\}\) \{[^\n]*\n\s*return pickLiveQueries\(slots, args,/.test(chat), '经 pickLiveQueries 核对工作区');
   assert.equal(/initCommandCache|mergeInitCommands|getInitCommands/.test(chat), false);
 });
 

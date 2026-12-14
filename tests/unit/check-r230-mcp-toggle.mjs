@@ -17,7 +17,8 @@ fs.mkdirSync(PROC_HOME, { recursive: true });
 process.env.HOME = PROC_HOME;
 process.env.USERPROFILE = PROC_HOME;
 delete process.env.CLAUDE_CONFIG_DIR;
-const { createNativeCatalog, cliConfigDir, PROBE_SETTINGS } = await import('../../server/services/native-catalog.js');
+const { createNativeCatalog, cliConfigDir, PROBE_SETTINGS, pickLiveQueries } = await import('../../server/services/native-catalog.js');
+const { canonicalCwd } = await import('../../server/utils/safe-path.js');
 const { cleanChildEnv, stripHostClaudeEnv } = await import('../../server/utils/child-env.js');
 const { stripInheritedProviderEnv, PROVIDER_ROUTING_ENV_KEYS } = await import('../../server/utils/provider-env.js');
 
@@ -508,7 +509,7 @@ await check('B10 有可借用的运行中会话时照旧借会话:名字含点�
   f.store('{broken');
   const sdk = makeSdk();
   const { cat } = mk({ sdk, env: () => ({}), home: f.home });
-  cat.setLiveQueryLookup(() => ({ mcpServerStatus: async () => [{ name: 's.dot', status: 'connected', tools: [{ name: 'lt' }] }] }));
+  cat.setLiveQueryLookup({ list: () => [{ query: { mcpServerStatus: async () => [{ name: 's.dot', status: 'connected', tools: [{ name: 'lt' }] }] } }] });
   const r = await cat.readMcpTools({ cwd: f.ws, name: 's.dot' });
   assert.deepEqual([r.status, r.tools.map((t) => t.name), r.native.origin, sdk.calls.length], ['connected', ['lt'], 'session', 0]);
 });
@@ -525,7 +526,7 @@ await check('B11 带 refresh:合规或能按启动命令放行的照旧起进程
   const session = { mcpServerStatus: listed('s') };
   let queue = null; // null = 一直有这个会话;数组 = 每次查找依次取一个,取完为没有
   const setLive = (q) => { queue = q; };
-  cat.setLiveQueryLookup(() => (queue === null ? session : (queue.shift() ?? null)));
+  cat.setLiveQueryLookup({ list: () => { const q = queue === null ? session : queue.shift(); return q ? [{ query: q }] : []; } });
   const read = (name) => cat.readMcpTools({ cwd: f.ws, name, refresh: true });
   assert.equal((await read('srv')).native.origin, 'probe', '合规名字:起进程重读');
   assert.equal((await read('s.dot')).native.origin, 'probe', '能按启动命令放行:起进程重读');
@@ -556,6 +557,91 @@ await check('B11 带 refresh:合规或能按启动命令放行的照旧起进程
   const eStore = await errOf(read('s.dot'));
   assert.deepEqual([eStore?.status, eStore?.code], [503, 'STORE_UNREADABLE']);
   assert.equal(sdk.calls.length, 2);
+});
+
+// ── 第 3 项:pickLiveQueries、注入 { list, bumpMcpEpoch }、按工作区的 MCP 代数(方案 1.2、1.9)──
+// chat.js 在这里才导入(HOME 仍指临时目录;它导入时把查找注入默认实例,与这里自建的实例无关)
+const { chatCompatKey, withMcpWsEpoch, bumpMcpWorkspaceEpoch, decideIdleSlotReuse, liveQueryEntries } = await import('../../server/routes/chat.js');
+const idsOf = (arr) => arr.map((x) => x.sessionId);
+
+await check('C1 pickLiveQueries:会话号匹配的在前、其余按原顺序;工作区不同、不可借用、请求没有工作区的不取', () => {
+  const wsA = mkWs(HOME, 'pl-a');
+  const wsB = mkWs(HOME, 'pl-b');
+  const deps = { usable: (s) => !!s.query && s.dead !== true, canonical: canonicalCwd };
+  const slot = (id, cwd, extra = {}) => ({ sessionId: id, cwd, query: { id }, ...extra });
+  const all = [slot('a1', wsA), slot('b1', wsB), slot('a2', wsA), slot('a3', wsA, { dead: true }), { sessionId: 'a4', cwd: wsA }, slot('a5', '')];
+  assert.deepEqual(idsOf(pickLiveQueries(all, { sessionId: 'a2', cwd: wsA }, deps)), ['a2', 'a1']);
+  assert.deepEqual(idsOf(pickLiveQueries(all, { sessionId: 'b1', cwd: wsA }, deps)), ['a1', 'a2'], '会话号属于别的工作区 → 不取它');
+  assert.deepEqual(idsOf(pickLiveQueries(all, { sessionId: 'a3', cwd: wsA }, deps)), ['a1', 'a2'], '会话号对应的不可借用 → 不取');
+  assert.deepEqual(idsOf(pickLiveQueries(all, { cwd: wsA }, deps)), ['a1', 'a2'], '不带会话号');
+  assert.deepEqual(idsOf(pickLiveQueries(all, { sessionId: 'b1', cwd: `${wsB}${path.sep}` }, deps)), ['b1'], '规范化后相同');
+  for (const cwd of [undefined, null, '']) assert.deepEqual(pickLiveQueries(all, { sessionId: 'a1', cwd }, deps), [], String(cwd));
+  assert.deepEqual(idsOf(pickLiveQueries(new Set(all).values(), { sessionId: 'a2', cwd: wsA }, deps)), ['a2', 'a1'], '迭代器输入');
+});
+
+await check('C2 取数层借用与改动前一致:读命令清单只借会话号自己的进程(不带会话号、对不上都不借别的);读工具清单取第一个', async () => {
+  const ws = mkWs(HOME, 'pl-c2');
+  const live = (tag) => ({
+    supportedCommands: async () => [{ name: `${tag}:p (MCP)`, description: tag, argumentHint: '' }],
+    mcpServerStatus: async () => ['srv', 'srv2'].map((name) => ({ name, status: 'connected', scope: tag, tools: [] })),
+  });
+  const slots = [{ sessionId: 'sid-x', cwd: ws, query: live('sx') }, { sessionId: 'sid-y', cwd: ws, query: live('sy') }];
+  const sdk = makeSdk(() => ({ status: SRV_STATUS }));
+  const { cat } = mk({ sdk, env: () => ({}) });
+  cat.setLiveQueryLookup({ list: (args) => pickLiveQueries(slots, args, { usable: (s) => !!s.query, canonical: canonicalCwd }) });
+  const mcpOf = (r) => r.commands.filter((x) => x.source === 'mcp').map((x) => x.name);
+  assert.deepEqual(mcpOf(await cat.readCommands({ cwd: ws, sessionId: 'sid-y' })), ['/mcp__sy__p']);
+  assert.deepEqual(mcpOf(await cat.readCommands({ cwd: ws, sessionId: 'sid-z' })), [], '会话号对不上 → 不借同工作区的别的会话');
+  assert.deepEqual(mcpOf(await cat.readCommands({ cwd: ws })), [], '不带会话号 → 不借');
+  const t1 = await cat.readMcpTools({ cwd: ws, sessionId: 'sid-y', name: 'srv' });
+  assert.deepEqual([t1.native.origin, t1.scope], ['session', 'sy'], '会话号匹配的在前');
+  const t2 = await cat.readMcpTools({ cwd: ws, sessionId: 'sid-z', name: 'srv2' });
+  assert.deepEqual([t2.native.origin, t2.scope], ['session', 'sx'], '对不上 → 同工作区的第一个');
+  assert.equal(sdk.calls.filter((c) => c.options.settings.allowedMcpServers).length, 0, '没起工具清单进程');
+});
+
+await check('C3 MCP 代数:加一后旧键与新算的不同(有新鲜后台任务也判 close);withMcpWsEpoch 改写后与新算的键逐字相等;别的工作区的键不变', () => {
+  const wsA = mkWs(HOME, 'ep-a');
+  const wsB = mkWs(HOME, 'ep-b');
+  const keyOf = (ws, effort = 'high') => chatCompatKey({ workingDir: ws, effort, appendSystemPrompt: '', promptSuggestions: false, globalRead: false, dirs: [], maxBudgetUsd: null, acw: null, genui: true });
+  const now = Date.now();
+  const fresh = new Map([['t1', { kind: 'subagent', createdAt: now - 1000 }]]);
+  const decide = (slotCompatKey, reuseKey, liveTasks) => decideIdleSlotReuse({ slotCompatKey, reuseKey, wantKeepAlive: true, liveTasks, now });
+  const a0 = keyOf(wsA);
+  const b0 = keyOf(wsB);
+  assert.equal(Object.hasOwn(JSON.parse(a0), 'mcpWs'), false, '代数 0:键与改动前逐字相同');
+  assert.equal(decide(a0, keyOf(wsA, 'low'), fresh), 'defer', '对照:只差可延后字段时有新鲜后台任务会延后');
+  assert.equal(bumpMcpWorkspaceEpoch(wsA), 1);
+  const a1 = keyOf(wsA);
+  assert.notEqual(a1, a0);
+  assert.equal(JSON.parse(a1).mcpWs, 1);
+  assert.equal(decide(a0, a1, fresh), 'close', '代数不同:有新鲜后台任务也关旧开新');
+  assert.equal(keyOf(wsB), b0, '别的工作区的键不变');
+  assert.equal(withMcpWsEpoch(a0, 1), a1, '改写后与新算的键逐字相等');
+  assert.equal(decide(withMcpWsEpoch(a0, 1), a1, new Map()), 'reuse');
+  assert.equal(bumpMcpWorkspaceEpoch(`${wsA}${path.sep}`), 2, '同一工作区(尾斜杠)接着加');
+  const a2 = keyOf(wsA);
+  assert.deepEqual([withMcpWsEpoch(a1, 2), withMcpWsEpoch(a0, 2)], [a2, a2]);
+  assert.equal(withMcpWsEpoch(a2, 0), a0, '代数 0 → 不带 mcpWs');
+  assert.deepEqual(Object.keys(JSON.parse(withMcpWsEpoch(a0, 3))), [...Object.keys(JSON.parse(a0)), 'mcpWs'], '其余字段与顺序不变');
+  for (const bad of ['not json', '[1]', 'null', 7]) assert.equal(withMcpWsEpoch(bad, 1), bad);
+  for (const e of [-1, 1.5, '1', null]) assert.equal(withMcpWsEpoch(a0, e), a0);
+  assert.equal(bumpMcpWorkspaceEpoch(''), null);
+});
+
+await check('C4 注入的 list:idle = 空闲且没被预订且仍能接新回合;不能用的进程不列;markSynced 把该进程的兼容键改成新代数', () => {
+  const ws = mkWs(HOME, 'ep-list');
+  const keyOf = () => chatCompatKey({ workingDir: ws, effort: 'high', appendSystemPrompt: '', promptSuggestions: false, globalRead: false, dirs: [], maxBudgetUsd: null, acw: null, genui: true });
+  const slot = (id, extra = {}) => ({ sessionId: id, cwd: ws, query: { id }, exitCode: null, pumpEnded: false, closing: false, input: { isClosed: () => false }, idle: true, reservedBy: null, compatKey: keyOf(), ...extra });
+  const slots = [slot('s-busy', { idle: false }), slot('s-idle'), slot('s-reserved', { reservedBy: 'm1' }), slot('s-closing', { closing: true }), slot('s-exited', { exitCode: 0 })];
+  const entries = liveQueryEntries(slots, { sessionId: 's-idle', cwd: ws });
+  assert.deepEqual(entries.map((e) => [e.sessionId, e.idle]), [['s-idle', true], ['s-busy', false], ['s-reserved', false]]);
+  assert.equal(entries[0].query, slots[1].query);
+  const epoch = bumpMcpWorkspaceEpoch(ws);
+  assert.notEqual(slots[1].compatKey, keyOf());
+  entries[0].markSynced(epoch);
+  assert.equal(slots[1].compatKey, keyOf(), '改写后与新算的键逐字相等');
+  assert.notEqual(slots[0].compatKey, keyOf(), '其余进程保持过期');
 });
 
 for (const [k, v] of Object.entries(SAVED)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }

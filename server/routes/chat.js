@@ -38,7 +38,7 @@ import { cleanChildEnv, stripHostClaudeEnv } from '../utils/child-env.js';
 export { cleanChildEnv, stripHostClaudeEnv };
 import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWithoutLifecycle, registerSlot, unregisterSlot, withdrawUuidsOfSlot, withdrawPendingOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf, handoffStateOf, sessionHandoffs, withdrawUuids as withdrawSessionUuids } from '../services/handoff-ledger.js';
 import { liveRegistration } from '../services/cli-session-registry.js';
-import { setLiveQueryLookup, pickLiveQuery } from '../services/native-catalog.js';
+import { setLiveQueryLookup, pickLiveQueries } from '../services/native-catalog.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
 import { DANGEROUS_BASH, NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, modeBreadth, nativeModeHookDecision } from '../utils/perm-shared.js';
 import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
@@ -481,12 +481,26 @@ const activeProcesses = new Map();
 
 // r229(方案 1.4 第 1 步、1.6):把「按会话号或工作区找活会话进程的查询对象」注入取数层(取数层不导入本文件,避免循环导入)。
 // 能用 = slotUsable(存活、不在关闭中、输入没关),空闲或回合中都行(实测回合中调只读控制请求毫秒返回、回合照常结束,E13)。
-// 判断在 pickLiveQuery(安全审计修复四):按会话号找到的进程只有工作区与请求的规范化后相同才借;请求不带工作区不借;
-// 读工具清单(workspaceFallback)在会话号对不上时取工作区相同的任一个(同一工作区的会话读同一组 MCP 配置);读命令清单不按工作区找别的会话。
-setLiveQueryLookup((args = {}) => pickLiveQuery(activeProcesses.values(), args, {
-  usable: (slot) => !!slot?.query && slotUsable(slot),
-  canonical: canonicalCwd,
-}));
+// 判断在 pickLiveQueries(安全审计修复四):只取工作区与请求的规范化后相同、能用的进程,会话号匹配的排第一;请求不带工作区不取。
+// 读工具清单取第一个(同一工作区的会话读同一组 MCP 配置);读命令清单只借会话号自己的进程(取数层判断)。
+// r230(方案 1.2、1.9):list 的每一项另给 idle 与 markSynced。idle = 空闲、没被预订、仍能接新回合(回合间还有后台任务的也算空闲);
+// markSynced(epoch) 在这个进程里按工作区停用 / 启用成功后,把它的兼容键改成新的 MCP 代数,下一条消息照常复用。
+// bumpMcpEpoch(cwd) 把这个工作区的 MCP 代数加一并返回新值(见 bumpMcpWorkspaceEpoch)。
+export function liveQueryEntries(slots, args = {}) { // export 仅为可单测
+  return pickLiveQueries(slots, args, {
+    usable: (slot) => !!slot?.query && slotUsable(slot),
+    canonical: canonicalCwd,
+  }).map((slot) => ({
+    sessionId: slot.sessionId,
+    query: slot.query,
+    idle: !!slot.idle && !slot.reservedBy && slotUsable(slot),
+    markSynced: (epoch) => { slot.compatKey = withMcpWsEpoch(slot.compatKey, epoch); },
+  }));
+}
+setLiveQueryLookup({
+  list: (args = {}) => liveQueryEntries(activeProcesses.values(), args),
+  bumpMcpEpoch: (cwd) => bumpMcpWorkspaceEpoch(cwd),
+});
 
 // A1(D1)/A2(D2) 停止范围判定 —— 抽成纯函数供 tests/unit/check-stop-epoch-scope.mjs 单测。
 // 背景:liveTasks 跨回合保留(条目带 epoch),但此前只用于优雅窗计数,没用来决定"给谁发
@@ -2056,6 +2070,36 @@ let lastPermFp = null;      // 上次观测到的 permissions 指纹(null = 尚�
 let permEpoch = 0;          // 外部权限改动代数
 let pendingSelfPermWrite = false;
 
+// r230(方案 1.2):按工作区的 MCP 代数,键 canonicalCwd(工作区),只在内存里,起始 0。在某个工作区按工作区停用 / 启用
+// MCP 服务器(命令行原生,写进命令行配置)成功后加一:这个工作区所有现存进程的兼容键随即过期(mcpWs 不在
+// DEFERRABLE_KEY_FIELDS 里),下一条消息关旧开新、从配置读到新状态;已在进程里调用成功的由 withMcpWsEpoch 改成新代数。
+// 不 touch 全局换代戳,别的工作区的键不变。
+const mcpWorkspaceEpochs = new Map();
+function mcpWorkspaceEpoch(cwd) {
+  if (!mcpWorkspaceEpochs.size) return 0; // 从没停用 / 启用过:不取真实路径
+  const key = canonicalCwd(cwd || '');
+  return (key && mcpWorkspaceEpochs.get(key)) || 0;
+}
+export function bumpMcpWorkspaceEpoch(cwd) { // export 仅为可单测;运行时经注入给取数层的 bumpMcpEpoch 调用
+  const key = canonicalCwd(cwd || '');
+  if (!key) return null;
+  const next = (mcpWorkspaceEpochs.get(key) || 0) + 1;
+  mcpWorkspaceEpochs.set(key, next);
+  return next;
+}
+// 兼容键里的 mcpWs 改成 epoch,其余字段原样(纯函数,export 仅为可单测)。chatCompatKey 把 mcpWs 放在最后、代数为 0 时不出现
+// (同 ams / amm / xs:没停用 / 启用过时键与改动前逐字相同),这里先删再按同样规则补回,改写后与新算的键逐字相等。
+// 键解析不出、不是对象、epoch 不是非负整数 → 原样返回(进程保持过期,下一条消息关旧开新)。
+export function withMcpWsEpoch(compatKey, epoch) {
+  if (typeof compatKey !== 'string' || !Number.isSafeInteger(epoch) || epoch < 0) return compatKey;
+  let key;
+  try { key = JSON.parse(compatKey); } catch { return compatKey; }
+  if (!key || typeof key !== 'object' || Array.isArray(key)) return compatKey;
+  delete key.mcpWs;
+  if (epoch) key.mcpWs = epoch;
+  return JSON.stringify(key);
+}
+
 export function noteSelfPermissionWrite() { pendingSelfPermWrite = true; } // export 仅为可单测
 
 function readSettingsSplit() {
@@ -2111,6 +2155,7 @@ export function chatCompatKey({ workingDir, effort, appendSystemPrompt, promptSu
   let projSettingsMtime = 0;
   try { projSettingsMtime += statSync(pathJoin(workingDir, '.claude', 'settings.json')).mtimeMs; } catch {}
   try { projSettingsMtime += statSync(pathJoin(workingDir, '.claude', 'settings.local.json')).mtimeMs; } catch {}
+  const mcpWs = mcpWorkspaceEpoch(workingDir);
   return JSON.stringify({
     cwd: workingDir, effort: effort || null,
     append: (typeof appendSystemPrompt === 'string' ? appendSystemPrompt.trim() : ''),
@@ -2133,6 +2178,8 @@ export function chatCompatKey({ workingDir, effort, appendSystemPrompt, promptSu
     // r151c:挂着 sessionOptions(跨会话总开关开)时冷启的进程带会话工具 —— 只在挂着时出现,关时键与改动前逐字相同;
     // 开关翻转后该会话下一条消息换新进程(带不带工具在 spawn 时定死)。
     ...(runtimeHooks.sessionOptions ? { xs: 1 } : {}),
+    // r230:这个工作区的 MCP 代数(按工作区停用 / 启用 MCP 服务器后加一);必须排在最后,为 0 时不出现(见 withMcpWsEpoch)。
+    ...(mcpWs ? { mcpWs } : {}),
   });
 }
 

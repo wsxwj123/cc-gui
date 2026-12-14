@@ -183,26 +183,24 @@ function setBounded(map, key, value, max) {
 const currentUid = () => (typeof process.getuid === 'function' ? process.getuid() : null);
 
 /**
- * 借用会话进程的判断(安全审计修复四;chat.js 注册给 setLiveQueryLookup 的查找函数调用它,两条调用路径都经过这里)。
+ * 借用会话进程的判断(安全审计修复四;r230 方案 1.9 起返回数组。chat.js 注入的 list 调用它,所有借用都经过这里)。
  * slots:活会话进程表的条目 { sessionId, cwd, query }(可以是迭代器);usable(slot) 判能否借用;canonical(p) 规范化工作区路径。
- * - 请求不带工作区 → 不借。
- * - 按会话号找到的进程,只有工作区与请求的规范化后相同才借:前端可能传来别的工作区的会话号,借来的结果却按请求的工作区缓存。
- * - workspaceFallback=true(读工具清单):会话号对不上时取工作区相同的任一活会话(同一工作区读同一组 MCP 配置);
- *   读命令清单不传:MCP 提示命令只取这个会话自己的进程,不按工作区找别的会话。
+ * 返回这个工作区里可借用的进程(条目原样),会话号匹配的排在前面,其余按原顺序:
+ * - 请求不带工作区、进程没有工作区、工作区规范化后与请求不同、不可借用的,都不取:前端可能传来别的工作区的会话号,
+ *   借来的结果却按请求的工作区缓存。
+ * - 读命令清单只借会话号自己的进程(取数层看第一个的会话号,对不上就不借);读工具清单取第一个(同一工作区读同一组 MCP 配置)。
  */
-export function pickLiveQuery(slots, { sessionId, cwd, workspaceFallback = false } = {}, { usable, canonical }) {
-  if (typeof cwd !== 'string' || !cwd) return null;
+export function pickLiveQueries(slots, { sessionId, cwd } = {}, { usable, canonical }) {
+  if (typeof cwd !== 'string' || !cwd) return [];
   const want = canonical(cwd);
-  if (!want) return null;
-  const sameWorkspace = (slot) => typeof slot?.cwd === 'string' && slot.cwd !== '' && canonical(slot.cwd) === want;
-  const list = [...slots];
-  if (sessionId) {
-    for (const slot of list) if (slot?.sessionId === sessionId && usable(slot) && sameWorkspace(slot)) return slot.query;
+  if (!want) return [];
+  const matched = [];
+  const rest = [];
+  for (const slot of slots) {
+    if (!slot || !usable(slot) || typeof slot.cwd !== 'string' || slot.cwd === '' || canonical(slot.cwd) !== want) continue;
+    (sessionId && slot.sessionId === sessionId ? matched : rest).push(slot);
   }
-  if (workspaceFallback) {
-    for (const slot of list) if (slot && usable(slot) && sameWorkspace(slot)) return slot.query;
-  }
-  return null;
+  return [...matched, ...rest];
 }
 
 /**
@@ -286,9 +284,16 @@ export function createNativeCatalog(overrides = {}) {
   const toolsInflight = new Map();
   const pluginCache = new Map(); // 插件名 → { value, at, mtime, expired }
   const pluginInflight = new Map();
-  let lookup = () => null;
-
-  const findLive = (args) => { try { return lookup(args) || null; } catch { return null; } };
+  // chat.js 注入的活会话查找(setLiveQueryLookup):list 给这个工作区可借用的进程(会话号匹配的在前),出错当作没有
+  let lookup = { list: () => [], bumpMcpEpoch: () => null };
+  const liveEntries = (args) => { try { const r = lookup.list(args); return Array.isArray(r) ? r : []; } catch { return []; } };
+  /** 借一个活会话进程的查询对象:sessionOnly(读命令清单)只借这个会话号自己的进程;否则取第一个(读工具清单)。没有 → null。 */
+  const findLive = ({ sessionId, cwd, sessionOnly = false }) => {
+    const first = liveEntries({ sessionId, cwd })[0];
+    if (!first?.query) return null;
+    if (sessionOnly && !(typeof sessionId === 'string' && sessionId && first.sessionId === sessionId)) return null;
+    return first.query;
+  };
   // 命令行配置目录:按子进程环境(d.env())算,与起命令行进程时传的环境是同一份
   const configDir = () => cliConfigDir(d.env(), d.home());
   const timeoutError = (ms) => new CatalogError('CLI_TIMEOUT', `读取超时(${Math.round(ms / 1000)} 秒)`);
@@ -595,7 +600,7 @@ export function createNativeCatalog(overrides = {}) {
       }
       // MCP 提示命令只取这个会话号、且工作区与请求相同的进程;不按工作区找别的会话;没有可用工作区不借(安全审计修复四)
       if (commands && c.cwd && typeof sessionId === 'string' && sessionId) {
-        const q = findLive({ sessionId, cwd: c.cwd, workspaceFallback: false });
+        const q = findLive({ sessionId, cwd: c.cwd, sessionOnly: true });
         if (q) {
           const names = new Set(commands.map((x) => x.name));
           for (const m of await sessionMcpCommands(q)) if (!names.has(m.name)) { names.add(m.name); commands.push(m); }
@@ -841,7 +846,7 @@ export function createNativeCatalog(overrides = {}) {
     // 刷新 = 起新进程读当时磁盘上的配置(方案 1.5);起不了进程的刷新也借会话,没有可借的才报错
     if (!refresh || !(await launchable())) {
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        const q = findLive({ sessionId, cwd: ws, workspaceFallback: true });
+        const q = findLive({ sessionId, cwd: ws });
         if (!q) break;
         try {
           const s = await pollServer(q, name, deadline, { borrowed: true });
@@ -1016,7 +1021,17 @@ export function createNativeCatalog(overrides = {}) {
     }
   }
 
-  function setLiveQueryLookup(fn) { lookup = typeof fn === 'function' ? fn : () => null; }
+  /**
+   * chat.js 注入(r230 方案 1.9):{ list, bumpMcpEpoch }。list({ sessionId, cwd }) → [{ sessionId, query, idle, markSynced(epoch) }]
+   * (经 pickLiveQueries:会话号匹配的在前,只含同工作区且可借用的);bumpMcpEpoch(cwd) 把这个工作区的 MCP 代数加一并返回新值。
+   * 缺的一项按「没有活会话 / 不记代数」处理。
+   */
+  function setLiveQueryLookup(fns) {
+    lookup = {
+      list: typeof fns?.list === 'function' ? fns.list : () => [],
+      bumpMcpEpoch: typeof fns?.bumpMcpEpoch === 'function' ? fns.bumpMcpEpoch : () => null,
+    };
+  }
   /** 本模块起的、还没确认退出的命令行进程号(子代理监控面板据此排除它们写的会话登记)。 */
   function ownProbePids() { return new Set(ownPids); }
   /** 后端退出时同步结束全部取数进程(退出任务的「结束子进程」阶段)。 */
@@ -1038,6 +1053,6 @@ export const readAgents = (args) => defaultCatalog.readAgents(args);
 export const readMcpTools = (args) => defaultCatalog.readMcpTools(args);
 export const readPluginDetails = (name) => defaultCatalog.readPluginDetails(name);
 export const invalidateCatalog = (cwd) => defaultCatalog.invalidateCatalog(cwd);
-export const setLiveQueryLookup = (fn) => defaultCatalog.setLiveQueryLookup(fn);
+export const setLiveQueryLookup = (fns) => defaultCatalog.setLiveQueryLookup(fns);
 export const ownProbePids = () => defaultCatalog.ownProbePids();
 registerShutdownTask('native-catalog-probes', () => defaultCatalog.killAllProbes(), { phase: 'kill' });
