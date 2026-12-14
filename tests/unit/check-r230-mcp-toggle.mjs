@@ -1157,6 +1157,38 @@ process.exit(0);`;
   }
 });
 
+// ── 安全修复(审计「建议 3」):查看工具时界面停用表只认自有属性 ──
+await check('F1 GET /api/mcp/:name/tools:名字是 __proto__、constructor 且已连接时返回工具列表、enabled 全为 true,不报 500;普通名字照旧按界面停用表', async () => {
+  const { default: express } = await import('express');
+  const { default: mcpRouter } = await import('../../server/routes/mcp.js');
+  const { setLiveQueryLookup } = await import('../../server/services/native-catalog.js');
+  const ws = path.join(PROC_HOME, 'work', 'f1');
+  fs.mkdirSync(ws, { recursive: true });
+  put(path.join(PROC_HOME, '.claude', 'gui', 'disabled-mcp-tools.json'), JSON.stringify({ srv: ['t1'] }));
+  const names = ['__proto__', 'constructor', 'srv'];
+  const status = async () => names.map((name) => ({ name, status: 'connected', tools: [{ name: 't1' }, { name: 't2' }] }));
+  setLiveQueryLookup({ list: () => [{ sessionId: 'F1', idle: true, query: { mcpServerStatus: status } }], bumpMcpEpoch: () => null });
+  const app = express();
+  app.use('/api', mcpRouter);
+  const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  try {
+    const got = [];
+    for (const name of names) {
+      const r = await fetch(`http://127.0.0.1:${server.address().port}/api/mcp/${encodeURIComponent(name)}/tools?cwd=${encodeURIComponent(ws)}`);
+      const body = await r.json();
+      got.push([name, r.status, body.status, Array.isArray(body.tools) ? body.tools.map((t) => `${t.name}:${t.enabled}`) : body]);
+    }
+    assert.deepEqual(got, [
+      ['__proto__', 200, 'connected', ['t1:true', 't2:true']],
+      ['constructor', 200, 'connected', ['t1:true', 't2:true']],
+      ['srv', 200, 'connected', ['t1:false', 't2:true']],
+    ], JSON.stringify(got));
+  } finally {
+    server.close();
+    setLiveQueryLookup({ list: () => [], bumpMcpEpoch: () => null });
+  }
+});
+
 for (const [k, v] of Object.entries(SAVED)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
 console.log(`check-r230-mcp-toggle: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

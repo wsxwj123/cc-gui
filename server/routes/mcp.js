@@ -1928,7 +1928,10 @@ router.get('/mcp/:name/tools', async (req, res) => {
       refresh: req.query.refresh === '1' || req.query.refresh === 'true',
     });
     if (Array.isArray(r.tools)) {
-      const disabled = new Set((await readDisabledMcpTools())[name] || []);
+      // 停用表按服务器名查只认自有属性:名字是 __proto__、constructor 时取不到原型上的东西;值不是数组按空表
+      const map = await readDisabledMcpTools();
+      const list = Object.hasOwn(map, name) ? map[name] : null;
+      const disabled = new Set(Array.isArray(list) ? list : []);
       r.tools = r.tools.map((t) => ({ ...t, enabled: !disabled.has(t.name) }));
     }
     res.json(r);
