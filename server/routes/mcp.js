@@ -14,7 +14,9 @@ import { searchRegistry, browseRegistry } from '../services/mcp-registry.js';
 import { assertWritable, isConfigGuardError, sendConfigGuardError } from '../utils/guarded-json.js';
 import { parsePluginList, isSafePluginName } from '../utils/plugin-list.js';
 import { makeListCache } from '../utils/list-cache.js';
-import { readMcpTools, readPluginDetails, invalidateCatalog, CatalogError } from '../services/native-catalog.js';
+import {
+  readMcpTools, readPluginDetails, invalidateCatalog, CatalogError, toggleMcpInWorkspace, readWorkspaceMcpState,
+} from '../services/native-catalog.js';
 
 const execFileP = promisify(execFile);
 
@@ -1926,7 +1928,10 @@ router.get('/mcp/:name/tools', async (req, res) => {
       refresh: req.query.refresh === '1' || req.query.refresh === 'true',
     });
     if (Array.isArray(r.tools)) {
-      const disabled = new Set((await readDisabledMcpTools())[name] || []);
+      // 停用表按服务器名查只认自有属性:名字是 __proto__、constructor 时取不到原型上的东西;值不是数组按空表
+      const map = await readDisabledMcpTools();
+      const list = Object.hasOwn(map, name) ? map[name] : null;
+      const disabled = new Set(Array.isArray(list) ? list : []);
       r.tools = r.tools.map((t) => ({ ...t, enabled: !disabled.has(t.name) }));
     }
     res.json(r);
@@ -1947,6 +1952,34 @@ router.put('/mcp/:name/tools', async (req, res) => {
     await writeDisabledMcpTools(map);
     res.json({ ok: true, name, disabled: map[name] || [] });
   } catch (err) { res.status(err.status || 500).json({ error: err.message }); }
+});
+
+// GET /api/mcp-workspace?cwd=&sessionId= — r230(方案 1.4、接口 2.1):面板读这个工作区的 MCP 状态。停用名单一律读命令行配置,
+// 连接状态借这个工作区的运行中会话(1.5 秒上限,取不到 live:false);不起任何命令行进程。cwd 门禁同工具清单路由(在取数层)。
+router.get('/mcp-workspace', async (req, res) => {
+  try {
+    res.json(await readWorkspaceMcpState({
+      cwd: req.query.cwd,
+      sessionId: typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined,
+    }));
+  } catch (err) { sendCatalogError(res, err); }
+});
+
+// PUT /api/mcp-workspace { cwd, sessionId?, name, enabled } — r230(方案 1.1、接口 2.2):在这个工作区停用 / 启用一个 MCP 服务器,
+// 调命令行原生 toggleMcpServer,成败以回读命令行配置为准。名字放请求体(不经 URL 编码);入参校验与错误码在取数层。
+// 成功后不动界面停用表、不 touch 全局换代戳、不清全局列表缓存(只作废这个工作区的工具清单缓存,取数层做)。
+router.put('/mcp-workspace', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const field = (k) => (Object.hasOwn(body, k) ? body[k] : undefined);
+    const sessionId = field('sessionId');
+    res.json(await toggleMcpInWorkspace({
+      cwd: field('cwd'),
+      sessionId: typeof sessionId === 'string' ? sessionId : undefined,
+      name: field('name'),
+      enabled: field('enabled'),
+    }));
+  } catch (err) { sendCatalogError(res, err); }
 });
 
 export default router;

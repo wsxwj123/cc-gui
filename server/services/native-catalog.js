@@ -1,8 +1,12 @@
+// 四个列表的原生读取 + MCP 服务器按工作区停用 / 启用。
 // r229:扩展信息的四个列表改读命令行原生(方案 1.1–1.9、第 3 节错误契约;对外契约见 .devflow/r229-native-lists-接口.md)。
 //   readCommands  斜杠命令:清单进程的命令 + 活会话进程里的 MCP 提示命令(只在带 sessionId、该会话进程在跑且工作区相同时)。
 //   readAgents    子代理:清单进程的代理 + 个人目录文件(来源按 frontmatter 的 name 查表推导)。
 //   readMcpTools  一个 MCP 服务器的工具清单:先借活会话的 mcpServerStatus(),否则起工具清单进程、只放行这一个服务器。
 //   readPluginDetails  插件内容:`claude plugin details -- <名字>`,不经 shell、Windows 上也不经 cmd.exe。
+//   toggleMcpInWorkspace  r230:MCP 服务器按工作区停用 / 启用。调命令行原生 toggleMcpServer(空闲的运行中会话,没有就起
+//                         不加载任何 MCP 服务器的中和进程),成败以回读命令行配置为准;所有工作区共用一条写队列。
+//   readWorkspaceMcpState r230:面板读这个工作区的停用名单(命令行配置)与连接状态(借运行中会话),不起进程。
 // 清单进程 / 工具清单进程:开发包 query(),输入流一条消息都不推(不发对话请求、不花钱),persistSession:false(不写会话记录),
 // 命令行层设置挡住钩子与「设置里写命令」的键(PROBE_SETTINGS),并固定会话记录保留天数(probeSettings);
 // 读完即关,超时或出错后进程连同子进程一并结束。
@@ -15,9 +19,10 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { cleanChildEnv } from '../utils/child-env.js';
 import { resolveCatalogCli } from '../utils/claude-resolver.js';
-import { resolveWorkspacePath } from '../utils/safe-path.js';
+import { resolveWorkspacePath, canonicalCwd } from '../utils/safe-path.js';
 import { killTreeByPid } from '../utils/process-tree.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
+import { readRegularFileCapped, MCP_JSON_MAX_BYTES } from '../utils/read-capped.js';
 import { processAlive } from './cli-session-registry.js';
 import {
   buildCommandList, buildMcpCommandList, mergeAgentLists, agentInfoFromFile,
@@ -50,9 +55,29 @@ export function cleanupDaysFromText(text) {
   return Math.min(v, CLEANUP_DAYS_MAX);
 }
 
+/**
+ * 命令行的配置目录(r230 方案 1.6)。E5 实测:带 CLAUDE_CONFIG_DIR 时,命令行的个人设置、插件登记、会话记录与
+ * .claude.json 都在该目录下,家目录的 ~/.claude 一概不碰;取数层算错目录,就会按另一份设置的保留天数清理记录(R229-10)。
+ * env 传子进程环境(取数层一律用 d.env(),与命令行进程拿到的是同一份)。
+ *   非空绝对路径 → { dir, settingsFile: <dir>/settings.json, globalConfigFile: <dir>/.claude.json };
+ *   非空相对路径 → { unsafe: true }:命令行按哪个目录解释未实测,调用方按读不出处理(清理天数 36500 等);
+ *   没有或为空   → { dir: <home>/.claude, settingsFile: <home>/.claude/settings.json, globalConfigFile: <home>/.claude.json }。
+ * 绝对路径按本平台判断(path.isAbsolute,Windows 上认盘符路径与 UNC 路径)。
+ */
+export function cliConfigDir(env, home) {
+  const raw = env && typeof env === 'object' ? env.CLAUDE_CONFIG_DIR : undefined;
+  if (typeof raw === 'string' && raw !== '') {
+    if (!path.isAbsolute(raw)) return { unsafe: true };
+    return { dir: raw, settingsFile: path.join(raw, 'settings.json'), globalConfigFile: path.join(raw, '.claude.json') };
+  }
+  const dir = path.join(home, '.claude');
+  return { dir, settingsFile: path.join(dir, 'settings.json'), globalConfigFile: path.join(home, '.claude.json') };
+}
+
 const HTTP_STATUS = Object.freeze({
   INVALID_INPUT: 400, CLI_UNAVAILABLE: 503, CLI_TOO_OLD: 503, CLI_TIMEOUT: 504, PROBE_CLOSED: 503,
   BUSY: 429, MCP_NOT_FOUND: 404, PLUGIN_NOT_FOUND: 404, CLI_FAILED: 502,
+  MCP_NAME_UNSUPPORTED: 409, STORE_UNREADABLE: 503, NEEDS_SESSION: 409,
 });
 const MESSAGES = Object.freeze({
   INVALID_INPUT: '输入不合规',
@@ -64,11 +89,39 @@ const MESSAGES = Object.freeze({
   MCP_NOT_FOUND: '命令行的配置里没有这个 MCP 服务器',
   PLUGIN_NOT_FOUND: '插件未安装',
   CLI_FAILED: '命令行执行失败',
+  MCP_NAME_UNSUPPORTED: '这个服务器的名字含命令行放行名单不接受的字符,配置文件里也没有它的启动命令;在这个工作区发一条消息后再查看',
+  STORE_UNREADABLE: '读不出命令行配置,无法确认这个工作区的停用状态',
 });
+// r230 接口 2.3:名字不合命令行放行名单、又没有可借用的会话时,三种情形各一条文案(乙即 MESSAGES 里的默认文案)
+const NAME_UNSUPPORTED = Object.freeze({
+  remote: '这个服务器的名字含命令行放行名单不接受的字符(只允许字母、数字、连字符、下划线),它是 http / sse 服务器,无法单独拉起;在这个工作区发一条消息后再查看',
+  noCommand: MESSAGES.MCP_NAME_UNSUPPORTED,
+  notListed: '按启动命令单独拉起这个服务器没有成功;在这个工作区发一条消息后再查看',
+});
+// 命令行放行名单(allowedMcpServers 的 serverName)接受的名字;不合的按启动命令放行(E4)
+const ALLOW_NAME_RE = /^[A-Za-z0-9_-]+$/;
+// r230 接口 2.2:按工作区停用 / 启用的服务器名规则,与 routes/mcp.js 的 NAME_RE 相同(1–128 个字符;空格是账号连接器名字里有的)
+const TOGGLE_NAME_RE = /^[A-Za-z0-9_.:@/ -]{1,128}$/;
+// r230 接口 2.2 的错误文案(超时文案按时限算,见 toggleTimeoutError;找不到命令行等沿用 MESSAGES)
+const TOGGLE_MSG = Object.freeze({
+  notFound: '这个工作区的命令行配置里没有这个 MCP 服务器;账号连接器带的服务器要在这个工作区有空闲的运行中会话时才能停用或启用',
+  pluginNotFound: '这个工作区的运行中会话里没有这个插件服务器;插件可能已停用或卸载',
+  needsSession: '插件带的服务器要在这个工作区有运行中的会话时才能停用或启用;先在这个工作区发一条消息再试',
+  sessionsBusy: '这个工作区的会话正在回复;插件带的服务器要等回复结束后才能停用或启用',
+  busy: '同时进行的停用或启用过多;稍后重试',
+  exited: '命令行进程在操作完成前退出,这个工作区的设置没有改',
+  unchanged: '命令行报告已完成,但读到的命令行配置没有变化;状态以重新读取为准',
+});
+// 命令行对不认识的服务器名回的报错(E1:`Server not found: <名字>`)
+const SERVER_NOT_FOUND_RE = /server not found/i;
+// 面板读状态时取会话给的这几种连接状态,其余按 unknown
+const LIVE_STATUSES = new Set(['connected', 'failed', 'needs-auth', 'pending', 'disabled']);
 // 第 3 节表第 2–6 行:有旧值时改回旧值 + stale + error
 const STALE_OK = new Set(['CLI_UNAVAILABLE', 'CLI_TOO_OLD', 'CLI_TIMEOUT', 'PROBE_CLOSED', 'BUSY', 'CLI_FAILED']);
 const FAILED_NO_REASON = '连接失败,命令行没有给出原因';
 const TIMEOUT = Symbol('timeout');
+// 命令行配置 .claude.json 的读取上限(工作区 .mcp.json 的上限见 read-capped.js);超过按读不出
+const CLI_CONFIG_MAX_BYTES = 64 * 1024 * 1024;
 const NEVER = new Promise(() => {});
 const KEY_SEP = String.fromCharCode(0);
 const NEUTRAL_KEY = `${KEY_SEP}neutral`;
@@ -153,26 +206,24 @@ function setBounded(map, key, value, max) {
 const currentUid = () => (typeof process.getuid === 'function' ? process.getuid() : null);
 
 /**
- * 借用会话进程的判断(安全审计修复四;chat.js 注册给 setLiveQueryLookup 的查找函数调用它,两条调用路径都经过这里)。
+ * 借用会话进程的判断(安全审计修复四;r230 方案 1.9 起返回数组。chat.js 注入的 list 调用它,所有借用都经过这里)。
  * slots:活会话进程表的条目 { sessionId, cwd, query }(可以是迭代器);usable(slot) 判能否借用;canonical(p) 规范化工作区路径。
- * - 请求不带工作区 → 不借。
- * - 按会话号找到的进程,只有工作区与请求的规范化后相同才借:前端可能传来别的工作区的会话号,借来的结果却按请求的工作区缓存。
- * - workspaceFallback=true(读工具清单):会话号对不上时取工作区相同的任一活会话(同一工作区读同一组 MCP 配置);
- *   读命令清单不传:MCP 提示命令只取这个会话自己的进程,不按工作区找别的会话。
+ * 返回这个工作区里可借用的进程(条目原样),会话号匹配的排在前面,其余按原顺序:
+ * - 请求不带工作区、进程没有工作区、工作区规范化后与请求不同、不可借用的,都不取:前端可能传来别的工作区的会话号,
+ *   借来的结果却按请求的工作区缓存。
+ * - 读命令清单只借会话号自己的进程(取数层看第一个的会话号,对不上就不借);读工具清单取第一个(同一工作区读同一组 MCP 配置)。
  */
-export function pickLiveQuery(slots, { sessionId, cwd, workspaceFallback = false } = {}, { usable, canonical }) {
-  if (typeof cwd !== 'string' || !cwd) return null;
+export function pickLiveQueries(slots, { sessionId, cwd } = {}, { usable, canonical }) {
+  if (typeof cwd !== 'string' || !cwd) return [];
   const want = canonical(cwd);
-  if (!want) return null;
-  const sameWorkspace = (slot) => typeof slot?.cwd === 'string' && slot.cwd !== '' && canonical(slot.cwd) === want;
-  const list = [...slots];
-  if (sessionId) {
-    for (const slot of list) if (slot?.sessionId === sessionId && usable(slot) && sameWorkspace(slot)) return slot.query;
+  if (!want) return [];
+  const matched = [];
+  const rest = [];
+  for (const slot of slots) {
+    if (!slot || !usable(slot) || typeof slot.cwd !== 'string' || slot.cwd === '' || canonical(slot.cwd) !== want) continue;
+    (sessionId && slot.sessionId === sessionId ? matched : rest).push(slot);
   }
-  if (workspaceFallback) {
-    for (const slot of list) if (slot && usable(slot) && sameWorkspace(slot)) return slot.query;
-  }
-  return null;
+  return [...matched, ...rest];
 }
 
 /**
@@ -224,7 +275,8 @@ export function createNativeCatalog(overrides = {}) {
     resolveWorkspace: resolveWorkspacePath,
     env: cleanChildEnv,
     home: homedir,
-    readFile: (file) => fsp.readFile(file, 'utf-8'),
+    // 给了 maxBytes(工作区 .mcp.json、命令行配置)→ 非阻塞打开、只读普通文件、限量;没给(个人设置)照旧整份读
+    readFile: (file, maxBytes) => (maxBytes === undefined ? fsp.readFile(file, 'utf-8') : readRegularFileCapped(file, maxBytes)),
     neutralDir: () => prepareNeutralDir(d.home(), { platform: d.platform }),
     now: Date.now,
     platform: process.platform,
@@ -245,20 +297,40 @@ export function createNativeCatalog(overrides = {}) {
     toolsMax: 2,
     pluginMax: 2,
     queueMax: 20,
+    // r230 按工作区停用 / 启用(方案 1.1、1.3、1.4)
+    toggleTimeoutMs: 15000, // 总时限,含排队
+    toggleQueueMax: 5,
+    togglePollMs: 50, // 发出请求后回读命令行配置的间隔
+    toggleErrGraceMs: 300, // 回应报错后再等这么久,配置仍不是目标状态才算失败
+    toggleOkGraceMs: 1000, // 回应成功后再等这么久,配置仍不是目标状态才算失败
+    toggleSyncMs: 3000, // 回应之后同步其余空闲会话,每个的上限
+    toggleRecheckMs: 1000, // 决定成败的回读存档至少给这么久(见 readBudget);轮询中的回读只给剩余时限
+    stateTimeoutMs: 1500, // 面板读状态的上限:借会话读连接状态、读存档各不超过它
     ...overrides,
   };
   const catalogLimiter = makeLimiter(d.catalogMax, d.queueMax, d.now);
   const toolsLimiter = makeLimiter(d.toolsMax, d.queueMax, d.now);
   const pluginLimiter = makeLimiter(d.pluginMax, d.queueMax, d.now);
+  // 停用 / 启用共用一条写队列(并发 1):命令行配置 .claude.json 是所有工作区共用的一个文件(方案 1.3)
+  const writeLimiter = makeLimiter(1, d.toggleQueueMax, d.now);
   const ownPids = new Set();
   const catalog = new Map(); // 工作区(或中立目录)→ { value, at, fp, inflight }
   const toolsCache = new Map(); // `${工作区}\0${服务器}` → { value, at, expired }
   const toolsInflight = new Map();
   const pluginCache = new Map(); // 插件名 → { value, at, mtime, expired }
   const pluginInflight = new Map();
-  let lookup = () => null;
-
-  const findLive = (args) => { try { return lookup(args) || null; } catch { return null; } };
+  // chat.js 注入的活会话查找(setLiveQueryLookup):list 给这个工作区可借用的进程(会话号匹配的在前),出错当作没有
+  let lookup = { list: () => [], bumpMcpEpoch: () => null };
+  const liveEntries = (args) => { try { const r = lookup.list(args); return Array.isArray(r) ? r : []; } catch { return []; } };
+  /** 借一个活会话进程的查询对象:sessionOnly(读命令清单)只借这个会话号自己的进程;否则取第一个(读工具清单)。没有 → null。 */
+  const findLive = ({ sessionId, cwd, sessionOnly = false }) => {
+    const first = liveEntries({ sessionId, cwd })[0];
+    if (!first?.query) return null;
+    if (sessionOnly && !(typeof sessionId === 'string' && sessionId && first.sessionId === sessionId)) return null;
+    return first.query;
+  };
+  // 命令行配置目录:按子进程环境(d.env())算,与起命令行进程时传的环境是同一份
+  const configDir = () => cliConfigDir(d.env(), d.home());
   const timeoutError = (ms) => new CatalogError('CLI_TIMEOUT', `读取超时(${Math.round(ms / 1000)} 秒)`);
   const safeResolveCli = () => { try { return d.resolveCli() || null; } catch { return null; } };
 
@@ -288,12 +360,17 @@ export function createNativeCatalog(overrides = {}) {
 
   /**
    * 读清单的进程(命令清单两种、工具清单)的命令行层设置:PROBE_SETTINGS + extra + cleanupPeriodDays。
-   * 每次起进程前现读个人设置文件(与指纹读的同一个);文件不存在 → 30,读不出 → 36500(见 cleanupDaysFromText)。
+   * 每次起进程前现读命令行配置目录里的个人设置(cliConfigDir,与指纹读的同一个;带 CLAUDE_CONFIG_DIR 时是该目录下的,
+   * 命令行清理的也是该目录下的记录,R229-10);文件不存在 → 30,读不出 → 36500(见 cleanupDaysFromText);
+   * CLAUDE_CONFIG_DIR 是相对路径(配置目录不确定)→ 36500,一份记录都不删。
    */
   async function probeSettings(extra = {}) {
-    let days;
-    try { days = cleanupDaysFromText(await d.readFile(path.join(d.home(), '.claude', 'settings.json'))); }
-    catch (e) { days = e?.code === 'ENOENT' ? CLEANUP_DAYS_DEFAULT : CLEANUP_DAYS_MAX; }
+    const cfg = configDir();
+    let days = CLEANUP_DAYS_MAX;
+    if (!cfg.unsafe) {
+      try { days = cleanupDaysFromText(await d.readFile(cfg.settingsFile)); }
+      catch (e) { days = e?.code === 'ENOENT' ? CLEANUP_DAYS_DEFAULT : CLEANUP_DAYS_MAX; }
+    }
     return { ...PROBE_SETTINGS, ...extra, cleanupPeriodDays: days };
   }
 
@@ -423,19 +500,23 @@ export function createNativeCatalog(overrides = {}) {
   /**
    * 配置指纹(方案 1.5):三处设置、插件两份登记、个人与工作区(及上级目录)的 commands / skills / agents 下 3 层内的 .md、命令行路径与修改时间。
    * 不含 ~/.claude.json(命令行每次启动都改写它)。.md 超过 2000 个时只记目录本身。
+   * 个人部分(设置、插件两份登记、commands / skills / agents)在命令行配置目录下(cliConfigDir);该目录不确定
+   * (CLAUDE_CONFIG_DIR 是相对路径)时,个人部分换成一行固定标记加变量原值,变量改了指纹随之变。
    */
   async function fingerprint(cwd) {
-    const h = d.home();
+    const env = d.env();
+    const cfg = cliConfigDir(env, d.home());
     const statLine = async (p) => { try { const s = await fsp.stat(p); return `${p}|${s.mtimeMs}|${s.size}`; } catch { return `${p}|-`; } };
-    const files = [
-      path.join(h, '.claude', 'settings.json'),
-      path.join(h, '.claude', 'plugins', 'installed_plugins.json'),
-      path.join(h, '.claude', 'plugins', 'known_marketplaces.json'),
+    const files = cfg.unsafe ? [] : [
+      cfg.settingsFile,
+      path.join(cfg.dir, 'plugins', 'installed_plugins.json'),
+      path.join(cfg.dir, 'plugins', 'known_marketplaces.json'),
     ];
     if (cwd) files.push(path.join(cwd, '.claude', 'settings.json'), path.join(cwd, '.claude', 'settings.local.json'));
     const parts = await Promise.all(files.map(statLine));
+    if (cfg.unsafe) parts.push(`config-dir-unsafe|${env.CLAUDE_CONFIG_DIR}`);
     const subs = ['commands', 'skills', 'agents'];
-    const dirs = subs.map((s) => path.join(h, '.claude', s));
+    const dirs = cfg.unsafe ? [] : subs.map((s) => path.join(cfg.dir, s));
     if (cwd) for (const base of workspaceChain(cwd)) for (const s of subs) dirs.push(path.join(base, '.claude', s));
     const walked = [];
     const budget = { left: FP_FILES_MAX };
@@ -448,9 +529,12 @@ export function createNativeCatalog(overrides = {}) {
     return createHash('sha1').update(parts.join('\n')).digest('hex');
   }
 
+  /** 已装插件名(不带市场后缀);读不出、配置目录不确定 → 空表。 */
   async function readInstalledPluginNames() {
     try {
-      const j = JSON.parse(await fsp.readFile(path.join(d.home(), '.claude', 'plugins', 'installed_plugins.json'), 'utf-8'));
+      const cfg = configDir();
+      if (cfg.unsafe) return [];
+      const j = JSON.parse(await fsp.readFile(path.join(cfg.dir, 'plugins', 'installed_plugins.json'), 'utf-8'));
       const names = new Set();
       for (const k of Object.keys(j?.plugins || {})) { const bare = k.split('@')[0]; if (bare) names.add(bare); }
       return [...names];
@@ -551,7 +635,7 @@ export function createNativeCatalog(overrides = {}) {
       }
       // MCP 提示命令只取这个会话号、且工作区与请求相同的进程;不按工作区找别的会话;没有可用工作区不借(安全审计修复四)
       if (commands && c.cwd && typeof sessionId === 'string' && sessionId) {
-        const q = findLive({ sessionId, cwd: c.cwd, workspaceFallback: false });
+        const q = findLive({ sessionId, cwd: c.cwd, sessionOnly: true });
         if (q) {
           const names = new Set(commands.map((x) => x.name));
           for (const m of await sessionMcpCommands(q)) if (!names.has(m.name)) { names.add(m.name); commands.push(m); }
@@ -589,10 +673,12 @@ export function createNativeCatalog(overrides = {}) {
 
   async function projectAgentIndex(ws) {
     const index = new Map();
-    const userDir = path.resolve(d.home(), '.claude', 'agents');
+    // 个人代理目录(配置目录在工作区链上时跳过它,免得个人代理被算成工作区的);配置目录不确定时无从跳过
+    const cfg = configDir();
+    const userDir = cfg.unsafe ? null : path.resolve(cfg.dir, 'agents');
     for (const base of workspaceChain(ws)) {
       const dir = path.join(base, '.claude', 'agents');
-      if (path.resolve(dir) === userDir) continue;
+      if (userDir && path.resolve(dir) === userDir) continue;
       for (const f of await listAgentFiles(dir)) if (!index.has(f.name)) index.set(f.name, { file: f.file });
     }
     return index;
@@ -602,9 +688,10 @@ export function createNativeCatalog(overrides = {}) {
   async function readAgents({ cwd, refresh } = {}) {
     try {
       const c = checkCwd(cwd);
+      const cfg = configDir(); // 个人代理目录在命令行配置目录下;不确定时不列个人目录文件
       const [cat, userFiles, projectIndex] = await Promise.all([
         getCatalog(c.cwd, !!refresh),
-        listAgentFiles(path.join(d.home(), '.claude', 'agents'), { withJson: true }),
+        cfg.unsafe ? Promise.resolve([]) : listAgentFiles(path.join(cfg.dir, 'agents'), { withJson: true }),
         c.cwd ? projectAgentIndex(c.cwd) : Promise.resolve(new Map()),
       ]);
       let error = cat.error;
@@ -647,8 +734,119 @@ export function createNativeCatalog(overrides = {}) {
     return out;
   }
 
-  /** 起工具清单进程:不连其余服务器,只放行被点开的那一个(allowedMcpServers,E11);取完即关。 */
-  async function probeTools(ws, name, deadline) {
+  // ── 命令行配置(存档)只读:这个工作区的停用名单与服务器条目(r230 方案 1.6)────────────────────────────
+  // 按名字或路径查键只认对象自有属性:__proto__、constructor 这类名字取不到原型上的东西
+  const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+  const ownValue = (obj, key) => (isPlainObject(obj) && Object.hasOwn(obj, key) ? obj[key] : undefined);
+  const ownKeys = (obj) => (isPlainObject(obj) ? Object.keys(obj) : []);
+
+  /**
+   * 读一个 JSON 对象文件(只认普通文件,超过 maxBytes 字节按读不出):不存在 → null;读不出、解析失败、顶层不是对象
+   * → 抛 STORE_UNREADABLE。内容不写日志。
+   */
+  async function readJsonObject(file, maxBytes) {
+    let text;
+    try { text = await d.readFile(file, maxBytes); } catch (e) {
+      if (e?.code === 'ENOENT') return null;
+      throw new CatalogError('STORE_UNREADABLE');
+    }
+    let j;
+    try { j = JSON.parse(text); } catch { throw new CatalogError('STORE_UNREADABLE'); }
+    if (!isPlainObject(j)) throw new CatalogError('STORE_UNREADABLE');
+    return j;
+  }
+
+  /**
+   * 工作区在 projects 里的键:依次试 realpath 后 NFC(命令行写入时的形式)、realpath 原样、给的路径;
+   * 都没有时找末段同名的键,用 canonicalCwd 比对(符号链接别名、Windows 分隔符与大小写)。找不到 → null。
+   */
+  async function projectKeyOf(projects, ws) {
+    if (!isPlainObject(projects)) return null;
+    let real = null;
+    try { real = await fsp.realpath(ws); } catch { /* 不存在或无权限:只试给的路径 */ }
+    for (const k of real ? [real.normalize('NFC'), real, ws] : [ws]) if (Object.hasOwn(projects, k)) return k;
+    const lastSeg = (p) => {
+      const b = path.basename(String(p).replace(/[/\\]+$/, '')).normalize('NFC');
+      return d.platform === 'win32' ? b.toLowerCase() : b;
+    };
+    const seg = lastSeg(ws);
+    if (!seg) return null;
+    const canon = canonicalCwd(ws, d.platform);
+    for (const k of Object.keys(projects)) if (lastSeg(k) === seg && canonicalCwd(k, d.platform) === canon) return k;
+    return null;
+  }
+
+  /** 配置里的一个服务器条目 → { scope, type, command, args },不带 env、请求头、地址;type 缺省按 stdio(命令行同此)。 */
+  function storedEntry(scope, raw) {
+    if (!isPlainObject(raw)) return { scope, type: null, command: null, args: null };
+    const type = ownValue(raw, 'type');
+    const command = ownValue(raw, 'command');
+    const args = ownValue(raw, 'args');
+    return {
+      scope,
+      type: type === undefined ? 'stdio' : (typeof type === 'string' ? type : null),
+      command: typeof command === 'string' && command ? command : null,
+      args: args === undefined ? [] : (Array.isArray(args) && args.every((a) => typeof a === 'string') ? [...args] : null),
+    };
+  }
+
+  /**
+   * 命令行配置里这个工作区的 MCP 部分(只读,不起进程):<配置目录>/.claude.json(cliConfigDir)与 <工作区>/.mcp.json。
+   * 返回 { disabled, localNames, projectNames, entry(name) };配置目录不确定、读不出、解析失败、顶层不是对象 → { unreadable: true };
+   * 文件不存在按空处理。disabled = projects[<工作区键>].disabledMcpServers 里的字符串(原名);entry(name) 按 local → project → user
+   * 取第一处有这个名字的条目(storedEntry),都没有 → null。只取这几项,账号等其他字段不读出、不返回。
+   */
+  async function readStoredMcpConfig(ws) {
+    const cfg = configDir();
+    if (cfg.unsafe) return { unreadable: true };
+    let globalConfig;
+    let mcpJson;
+    try {
+      [globalConfig, mcpJson] = await Promise.all([
+        readJsonObject(cfg.globalConfigFile, CLI_CONFIG_MAX_BYTES),
+        readJsonObject(path.join(ws, '.mcp.json'), MCP_JSON_MAX_BYTES),
+      ]);
+    } catch (e) {
+      if (e?.code === 'STORE_UNREADABLE') return { unreadable: true };
+      throw e;
+    }
+    const projects = ownValue(globalConfig, 'projects');
+    const key = await projectKeyOf(projects, ws);
+    const proj = key === null ? undefined : ownValue(projects, key);
+    const disabled = ownValue(proj, 'disabledMcpServers');
+    const local = ownValue(proj, 'mcpServers');
+    const project = ownValue(mcpJson, 'mcpServers');
+    const scopes = [['local', local], ['project', project], ['user', ownValue(globalConfig, 'mcpServers')]];
+    return {
+      disabled: Array.isArray(disabled) ? disabled.filter((n) => typeof n === 'string') : [],
+      localNames: ownKeys(local),
+      projectNames: ownKeys(project),
+      entry(name) {
+        for (const [scope, servers] of scopes) if (isPlainObject(servers) && Object.hasOwn(servers, name)) return storedEntry(scope, servers[name]);
+        return null;
+      },
+    };
+  }
+
+  /**
+   * 工具清单进程的放行条目(方案 1.7,R229-11;要起进程时用,带 refresh 时先算它决定起进程还是借会话,见 runTools)。
+   * 名字合命令行放行名单 → { serverName }(不读配置);否则按 local → project → user 取配置里的条目:
+   * stdio 且有启动命令 → { serverCommand: [command, ...args] }(E4);http / sse → 409 甲;三处都没有、
+   * 或条目里没有可用的启动命令 → 409 乙;配置读不出 → 503。条目只含启动命令与参数(不含 env、请求头),不写日志。
+   */
+  async function allowEntryFor(ws, name) {
+    if (typeof name !== 'string' || !name) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
+    if (ALLOW_NAME_RE.test(name)) return { serverName: name };
+    const store = await readStoredMcpConfig(ws);
+    if (store.unreadable) throw new CatalogError('STORE_UNREADABLE');
+    const e = store.entry(name);
+    if (e && (e.type === 'http' || e.type === 'sse')) throw new CatalogError('MCP_NAME_UNSUPPORTED', NAME_UNSUPPORTED.remote);
+    if (!e || e.type !== 'stdio' || !e.command || !e.args) throw new CatalogError('MCP_NAME_UNSUPPORTED', NAME_UNSUPPORTED.noCommand);
+    return { serverCommand: [e.command, ...e.args] };
+  }
+
+  /** 起工具清单进程:不连其余服务器,只放行被点开的那一个(allowedMcpServers,E11;条目见 allowEntryFor);取完即关。 */
+  async function probeTools(ws, name, deadline, allow) {
     const release = await toolsLimiter.acquire(deadline).catch((e) => {
       throw e.code === 'CLI_TIMEOUT' ? timeoutError(d.toolsTimeoutMs) : e;
     });
@@ -657,34 +855,55 @@ export function createNativeCatalog(overrides = {}) {
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
       const run = launch({
         cli, cwd: ws, settingSources: ['user', 'project', 'local'],
-        settings: await probeSettings({ allowedMcpServers: [{ serverName: name }] }), noMcp: false,
+        settings: await probeSettings({ allowedMcpServers: [allow] }), noMcp: false,
       });
       try {
         await awaitHandshake(run, deadline, d.toolsTimeoutMs);
         return await pollServer(run.q, name, deadline, { exited: run.exited });
+      } catch (err) {
+        // 按启动命令放行后结果里仍没有它(命令写法与配置对不上,如 ${VAR})→ 409 丙,不报「没有这个服务器」
+        if (allow.serverCommand && err?.code === 'MCP_NOT_FOUND') throw new CatalogError('MCP_NAME_UNSUPPORTED', NAME_UNSUPPORTED.notListed);
+        throw err;
       } finally { closeRun(run, { treeFirst: d.platform === 'win32' }); }
     } finally { release(); }
   }
 
   async function runTools({ ws, name, sessionId, refresh, deadline }) {
     const isPlugin = name.startsWith('plugin:');
-    // 刷新 = 起新进程读当时磁盘上的配置(方案 1.5);插件带的服务器起不了进程(按名字放行无效,E11),只能借会话,刷新也借
-    if (isPlugin || !refresh) {
+    // 自起进程的放行条目(allowEntryFor),用到时才算、只算一次。插件带的服务器按名字放行无效(E11),起不了进程;
+    // 名字不合放行名单又拉不起来的(http / sse、三处都没有、配置读不出)把 409 / 503 记进 allowErr,只能借会话(接口 2.3)。
+    let allow = null;
+    let allowErr = null;
+    const launchable = async () => {
+      if (isPlugin) return false;
+      if (!allow && !allowErr) {
+        try { allow = await allowEntryFor(ws, name); } catch (e) {
+          if (e?.code !== 'MCP_NAME_UNSUPPORTED' && e?.code !== 'STORE_UNREADABLE') throw e;
+          allowErr = e;
+        }
+      }
+      return !!allow;
+    };
+    // 刷新 = 起新进程读当时磁盘上的配置(方案 1.5);起不了进程的刷新也借会话,没有可借的才报错
+    if (!refresh || !(await launchable())) {
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        const q = findLive({ sessionId, cwd: ws, workspaceFallback: true });
+        const q = findLive({ sessionId, cwd: ws });
         if (!q) break;
         try {
           const s = await pollServer(q, name, deadline, { borrowed: true });
           return { value: shapeServerStatus(s), origin: 'session', at: d.now(), cache: true };
         } catch (err) {
-          if (err?.code === 'SESSION_GONE') { if (isPlugin) continue; break; } // 借用途中会话被关:改走自起进程一次
-          if (err?.code === 'MCP_NOT_FOUND' && !isPlugin) break; // 会话里没有(可能起得早于配置改动):起进程再看
+          // 借用途中会话被关:能起进程的改走自起进程一次,起不了的再找一个会话
+          if (err?.code === 'SESSION_GONE') { if (await launchable()) break; continue; }
+          // 会话里没有(可能起得早于配置改动):能起进程的起进程再看;起不了的以会话的结果为准(404)
+          if (err?.code === 'MCP_NOT_FOUND' && await launchable()) break;
           throw err;
         }
       }
       if (isPlugin) return { value: { status: 'needs-session', tools: null }, origin: 'probe', at: d.now(), cache: false };
     }
-    const s = await probeTools(ws, name, deadline);
+    if (!(await launchable())) throw allowErr;
+    const s = await probeTools(ws, name, deadline, allow);
     return { value: shapeServerStatus(s), origin: 'probe', at: d.now(), cache: true };
   }
 
@@ -721,8 +940,13 @@ export function createNativeCatalog(overrides = {}) {
   }
 
   // ── 插件内容 ──────────────────────────────────────────────────────────────────────────────────
+  /** 命令行配置目录里 installed_plugins.json 的修改时间;没有、读不出、配置目录不确定 → null(缓存只按时限失效)。 */
   async function installedMtime() {
-    try { return (await fsp.stat(path.join(d.home(), '.claude', 'plugins', 'installed_plugins.json'))).mtimeMs; } catch { return null; }
+    try {
+      const cfg = configDir();
+      if (cfg.unsafe) return null;
+      return (await fsp.stat(path.join(cfg.dir, 'plugins', 'installed_plugins.json'))).mtimeMs;
+    } catch { return null; }
   }
 
   /**
@@ -828,7 +1052,245 @@ export function createNativeCatalog(overrides = {}) {
     }
   }
 
+  // ── MCP 服务器按工作区停用 / 启用(r230 方案 1.1–1.4;接口 2.1、2.2)──────────────────────────────────
+  // 写入一律调命令行原生 toggleMcpServer,成败以回读命令行配置(存档)为准:回应时刻与落盘时刻不一致(R1、R2b),
+  // 只看回应会把已写入的当成失败、把没写入的当成成功。命令行写存档时按磁盘当前内容合并(R3),任何进程都可以当执行者。
+  const toggleTimeoutError = () => new CatalogError('CLI_TIMEOUT', `操作超时(${Math.round(d.toggleTimeoutMs / 1000)} 秒);状态以重新读取为准`);
+  const errText = (err) => String(err?.message ?? err ?? '');
+  // 进程是否已退出:知道进程号时以进程是否还在为准(关闭后开发包的消息流先结束,命令行可能还在等 MCP 子进程);不知道时看消息流
+  const runExited = (run) => (run.pid ? !d.alive(run.pid) : run.ended);
+
+  /**
+   * 读存档,最多等 ms:到时返回 TIMEOUT,不再等卡住的文件调用(底层调用取消不了,结果丢弃);出错照常抛。
+   * 停用 / 启用持着写锁读存档,不设上限时一次卡住的读取会让写锁永不释放(安全审计「重要 1」)。
+   */
+  const storeWithin = (ws, ms) => raceTimeout(readStoredMcpConfig(ws), ms);
+  // 决定成败的那几次读存档(开始时、执行者退出后、到总时限后的最后一次)以剩余时限为上限,至少 toggleRecheckMs:
+  // 到时限前后才轮到的这几次不因只剩几毫秒就判失败;轮询中的回读只给剩余时限,读不完的由到时后的最后一次回读决定
+  const readBudget = (deadline) => Math.max(deadline - d.now(), d.toggleRecheckMs);
+
+  /**
+   * 存档里这个工作区的停用名单是否已是目标状态,读存档最多等 ms。读不出、到时按「不是」:命令行写到一半时可能读到半截文件,
+   * 下一次再读。
+   */
+  async function storeAtTarget(ws, name, enabled, ms) {
+    let store;
+    try { store = await storeWithin(ws, ms); } catch { return false; }
+    if (store === TIMEOUT || store.unreadable) return false;
+    return store.disabled.includes(name) !== enabled;
+  }
+
+  /**
+   * 在一个执行者上发 toggleMcpServer 并回读存档(方案 1.1 第 3 步):每 togglePollMs 回读一次,变成目标状态即成功,不等回应
+   * (启用慢服务器时回应要等连接结果)。回应报错后 toggleErrGraceMs、回应成功后 toggleOkGraceMs 仍不是目标状态 → 失败;
+   * 执行者途中退出(gone)→ 再回读一次;到总时限 → timeout。退出排在回应前面判断:退出后的回应不可信。
+   * 返回 { ok: true } 或 { ok: false, kind: 'error' | 'unchanged' | 'exited' | 'timeout', err }。
+   */
+  async function attemptToggle(q, { ws, name, enabled, deadline, gone }) {
+    const resp = { done: false, err: null, at: 0 };
+    let req;
+    try { req = Promise.resolve(q.toggleMcpServer(name, enabled)); } catch (e) { req = Promise.reject(e); }
+    req.then(() => { resp.done = true; resp.at = d.now(); }, (e) => { resp.done = true; resp.err = e ?? new Error(''); resp.at = d.now(); });
+    for (;;) {
+      if (await storeAtTarget(ws, name, enabled, deadline - d.now())) return { ok: true };
+      if (gone()) return (await storeAtTarget(ws, name, enabled, readBudget(deadline))) ? { ok: true } : { ok: false, kind: 'exited' };
+      if (resp.done && d.now() - resp.at >= (resp.err ? d.toggleErrGraceMs : d.toggleOkGraceMs)) {
+        return resp.err ? { ok: false, kind: 'error', err: resp.err } : { ok: false, kind: 'unchanged' };
+      }
+      const wait = Math.min(d.togglePollMs, deadline - d.now());
+      if (wait <= 0) return { ok: false, kind: 'timeout' };
+      await sleep(wait);
+    }
+  }
+
+  /** 失败结果 → 对外错误(接口 2.2)。插件服务器只走会话这条路;其余到这里时执行者是中和进程(会话失败已换过一次)。 */
+  function toggleError(r, isPlugin) {
+    if (r.kind === 'exited') {
+      return isPlugin ? new CatalogError('NEEDS_SESSION', TOGGLE_MSG.needsSession) : new CatalogError('PROBE_CLOSED', TOGGLE_MSG.exited);
+    }
+    if (r.kind === 'unchanged') return new CatalogError('PROBE_CLOSED', TOGGLE_MSG.unchanged);
+    const text = errText(r.err);
+    if (SERVER_NOT_FOUND_RE.test(text)) return new CatalogError('MCP_NOT_FOUND', isPlugin ? TOGGLE_MSG.pluginNotFound : TOGGLE_MSG.notFound);
+    // 认不出的报错一律 502 带原文第一行(不按子串判断版本过旧)
+    const first = text.split(/\r?\n/).find((line) => line.trim()) || '';
+    return new CatalogError('CLI_FAILED', `命令行执行失败:${cleanText(first, 200)}`);
+  }
+
+  /** 关中和进程并等它退出(Windows 先杀树;否则 closeGraceMs 后仍在由 watchExit 杀树),最长等 closeGraceMs + 10 秒。 */
+  async function closeAndWait(run) {
+    closeRun(run, { treeFirst: d.platform === 'win32' });
+    const until = d.now() + d.closeGraceMs + 10000;
+    while (!runExited(run) && d.now() < until) await sleep(50);
+  }
+
+  /**
+   * 中和进程执行(方案 1.1 第 2、5、6 步):不加载任何 MCP 服务器(strictMcpConfig + 空 mcpServers;停用时不执行任何服务器命令,
+   * 启用时命令行把目标启动一次、随进程结束)。进程登记进 after:成败定下、回应之后在队列内关闭并等它退出。
+   * 握手前退出 → CLI_UNAVAILABLE;握手后存档写好前退出 → PROBE_CLOSED 甲;到总时限 → 先关进程、等退出,最后回读决定成败。
+   */
+  async function toggleViaNeutral(job, after) {
+    const cli = safeResolveCli();
+    if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
+    const run = launch({ cli, cwd: job.ws, settingSources: ['user', 'project', 'local'], settings: await probeSettings(), noMcp: true });
+    after.push(() => closeAndWait(run));
+    let r;
+    try {
+      await awaitHandshake(run, job.deadline, d.toggleTimeoutMs);
+      r = await attemptToggle(run.q, { ...job, gone: () => run.ended || runExited(run) });
+    } catch (err) {
+      if (err?.code !== 'CLI_TIMEOUT') throw err;
+      r = { ok: false, kind: 'timeout' };
+    }
+    if (r.ok) return;
+    if (r.kind !== 'timeout') throw toggleError(r, false);
+    // 写存档发生在连接服务器之前,被关之前可能已写入(R1):关完再回读
+    await closeAndWait(run);
+    if (!(await storeAtTarget(job.ws, job.name, job.enabled, readBudget(job.deadline)))) throw toggleTimeoutError();
+  }
+
+  /** 回应之后、仍占着写队列:对这个工作区其余空闲会话并行发同一请求(各 toggleSyncMs 上限),回应成功的改成新代数,其余保持过期。 */
+  async function syncIdleSessions({ ws, sessionId, name, enabled }, epoch, skipQuery) {
+    const others = liveEntries({ sessionId, cwd: ws }).filter((e) => e?.idle && e.query && e.query !== skipQuery);
+    await Promise.all(others.map(async (e) => {
+      let req;
+      try { req = Promise.resolve(e.query.toggleMcpServer(name, enabled)); } catch (err) { req = Promise.reject(err); }
+      const ok = await raceTimeout(req.then(() => true, () => false), d.toggleSyncMs);
+      if (ok === true) {
+        if (epoch !== null) { try { e.markSynced?.(epoch); } catch { /* 改不了就保持过期 */ } }
+        return;
+      }
+      console.warn('[native-catalog] 按工作区停用 / 启用后同步一个空闲会话没有成功;它的下一条消息会重开进程');
+    }));
+  }
+
+  /** 写队列里执行一次停用 / 启用(方案 1.1 第 1–8 步)。成功返回接口 2.2 的 200 正文;回应之后要做的事放进 after。 */
+  async function runToggle(job, after) {
+    const { ws, sessionId, name, enabled } = job;
+    const isPlugin = name.startsWith('plugin:');
+    const store = await storeWithin(ws, readBudget(job.deadline));
+    if (store === TIMEOUT) throw toggleTimeoutError();
+    if (store.unreadable) throw new CatalogError('STORE_UNREADABLE');
+    let doneBy = null; // 执行成功的会话:收尾时改成新代数,不再重发
+    // 存档已是目标状态 → 不发请求,直接收尾(运行中会话可能与存档不一致,照样同步)
+    if (store.disabled.includes(name) === enabled) {
+      const entries = liveEntries({ sessionId, cwd: ws });
+      const session = entries.find((e) => e?.idle && e.query); // 会话号对应的排第一
+      let viaNeutral = !session;
+      if (session) {
+        const gone = () => !liveEntries({ sessionId, cwd: ws }).some((e) => e?.query === session.query);
+        const r = await attemptToggle(session.query, { ...job, gone });
+        if (r.ok) doneBy = session;
+        else if (r.kind === 'timeout') {
+          // 不关会话,最后回读一次。回应没到,不知道会话里的状态,不改它的代数(收尾时与其余空闲会话一起同步)
+          if (!(await storeAtTarget(ws, name, enabled, readBudget(job.deadline)))) throw toggleTimeoutError();
+        } else if (!isPlugin && (r.kind !== 'error' || SERVER_NOT_FOUND_RE.test(errText(r.err)))) {
+          // 会话不认识它(开启后才加的)、途中退出、回应成功而存档没变:改走中和进程,整个请求只换一次
+          viaNeutral = true;
+        } else throw toggleError(r, isPlugin);
+      } else if (isPlugin) {
+        // 插件服务器在中和进程里 Server not found(E1),只能在会话里执行,不起进程
+        throw new CatalogError('NEEDS_SESSION', entries.length ? TOGGLE_MSG.sessionsBusy : TOGGLE_MSG.needsSession);
+      }
+      if (viaNeutral) await toggleViaNeutral(job, after);
+    }
+    // 收尾(成功,第 7 步):这个工作区的 MCP 代数加一,所有现存进程的兼容键随即过期;执行者改成新代数;作废工具清单缓存
+    let epoch = null;
+    try { epoch = lookup.bumpMcpEpoch(ws); } catch { epoch = null; }
+    if (!Number.isSafeInteger(epoch)) epoch = null;
+    if (doneBy && epoch !== null) { try { doneBy.markSynced?.(epoch); } catch { /* 保持过期 */ } }
+    invalidateTools(ws);
+    after.push(() => syncIdleSessions(job, epoch, doneBy?.query));
+    return { ok: true, name, cwd: ws, enabled };
+  }
+
+  /**
+   * 在这个工作区停用(enabled:false)/ 启用(true)一个 MCP 服务器(接口 2.2)。成功 → { ok: true, name, cwd, enabled },
+   * 表示命令行配置里这个工作区的停用名单已是目标状态(启用不代表连上);出错抛 CatalogError。
+   * 总时限 toggleTimeoutMs(含排队);排队中到时的移出队列(504),队满 429。先回应,之后关中和进程、同步其余空闲会话,
+   * 都结束后才放开队列。不动界面停用表、不 touch 全局换代戳、不清全局列表缓存。
+   */
+  async function toggleMcpInWorkspace({ cwd, sessionId, name, enabled } = {}) {
+    const deadline = d.now() + d.toggleTimeoutMs;
+    if (typeof name !== 'string' || !TOGGLE_NAME_RE.test(name)) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
+    if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
+    const c = checkCwd(cwd);
+    if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
+    if (typeof enabled !== 'boolean') throw new CatalogError('INVALID_INPUT', 'enabled 必须是 true 或 false');
+    const release = await writeLimiter.acquire(deadline).catch((e) => {
+      if (e?.code === 'BUSY') throw new CatalogError('BUSY', TOGGLE_MSG.busy);
+      throw e?.code === 'CLI_TIMEOUT' ? toggleTimeoutError() : e;
+    });
+    const after = [];
+    let result = null;
+    let failure = null;
+    try {
+      result = await runToggle({ ws: c.cwd, sessionId: typeof sessionId === 'string' && sessionId ? sessionId : null, name, enabled, deadline }, after);
+    } catch (err) { failure = asCatalogError(err); }
+    // 先回应:调用方在微任务里拿到结果;下一个宏任务起才关中和进程、同步其余会话,都结束后放开队列
+    sleep(0).then(() => Promise.allSettled(after.map((fn) => Promise.resolve().then(fn)))).finally(release);
+    if (failure) throw failure;
+    return result;
+  }
+
+  /** 借这个工作区的运行中会话(不要求空闲,会话号对应的优先)读连接状态,上限 stateTimeoutMs;取不到(没有、超时、出错)→ null。 */
+  async function liveServerStatus(ws, sessionId) {
+    const q = findLive({ sessionId, cwd: ws });
+    if (!q) return null;
+    let req;
+    try { req = Promise.resolve(q.mcpServerStatus()); } catch { return null; }
+    const r = await raceTimeout(req.then((v) => v, () => null), d.stateTimeoutMs);
+    return Array.isArray(r) ? r : null;
+  }
+
+  /**
+   * 面板读这个工作区的 MCP 状态(接口 2.1)→ { cwd, live, disabled, servers, error }。不进写队列、不起任何命令行进程。
+   * 停用名单一律读存档;servers = 存档里这个工作区 local 的名字 + <工作区>/.mcp.json 的名字,借到会话时并入会话给出的
+   * (剔除 source 为 sdk 的),只取 scope 与连接状态。会话只提供连接状态,不决定开关的开合。存档读不出 → 200 带 error。
+   */
+  async function readWorkspaceMcpState({ cwd, sessionId } = {}) {
+    if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
+    const c = checkCwd(cwd);
+    if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
+    const ws = c.cwd;
+    const [store, live] = await Promise.all([
+      storeWithin(ws, d.stateTimeoutMs).then((s) => (s === TIMEOUT ? { unreadable: true } : s), () => ({ unreadable: true })),
+      liveServerStatus(ws, typeof sessionId === 'string' && sessionId ? sessionId : null),
+    ]);
+    const liveByName = new Map();
+    for (const s of live || []) {
+      if (!s || typeof s.name !== 'string' || !s.name || s.source === 'sdk' || liveByName.has(s.name)) continue;
+      liveByName.set(s.name, s);
+    }
+    const statusOf = (n) => (liveByName.has(n) && LIVE_STATUSES.has(liveByName.get(n).status) ? liveByName.get(n).status : 'unknown');
+    const servers = [];
+    const seen = new Set();
+    const add = (n, scope) => {
+      if (typeof n !== 'string' || !n || seen.has(n)) return;
+      seen.add(n);
+      servers.push({ name: n, scope, status: statusOf(n) });
+    };
+    if (!store.unreadable) {
+      for (const n of store.localNames) add(n, 'local');
+      for (const n of store.projectNames) add(n, 'project');
+    }
+    for (const [n, s] of liveByName) add(n, cleanText(s.scope) || null);
+    return {
+      cwd: ws,
+      live: !!live,
+      disabled: store.unreadable ? [] : [...new Set(store.disabled)],
+      servers,
+      error: store.unreadable ? { code: 'STORE_UNREADABLE', message: MESSAGES.STORE_UNREADABLE } : null,
+    };
+  }
+
   // ── 失效、登记、退出 ────────────────────────────────────────────────────────────────────────────
+  /** 按工作区停用 / 启用成功后调用:只作废工具清单缓存里这个工作区的条目(旧值保留,用作 stale 兜底),别的工作区不动。 */
+  function invalidateTools(cwd) {
+    if (typeof cwd !== 'string' || !cwd) return;
+    const prefix = `${cwd}${KEY_SEP}`;
+    for (const [k, e] of toolsCache) if (k.startsWith(prefix)) e.expired = true;
+  }
+
   /** GUI 写操作之后调用:作废指纹与新鲜期(旧值保留,用作 stale 兜底);下一次请求按「有旧值」的流程重读。不传 cwd = 全部。 */
   function invalidateCatalog(cwd) {
     for (const [k, e] of catalog) if (!cwd || k === cwd) e.fp = null;
@@ -838,7 +1300,17 @@ export function createNativeCatalog(overrides = {}) {
     }
   }
 
-  function setLiveQueryLookup(fn) { lookup = typeof fn === 'function' ? fn : () => null; }
+  /**
+   * chat.js 注入(r230 方案 1.9):{ list, bumpMcpEpoch }。list({ sessionId, cwd }) → [{ sessionId, query, idle, markSynced(epoch) }]
+   * (经 pickLiveQueries:会话号匹配的在前,只含同工作区且可借用的);bumpMcpEpoch(cwd) 把这个工作区的 MCP 代数加一并返回新值。
+   * 缺的一项按「没有活会话 / 不记代数」处理。
+   */
+  function setLiveQueryLookup(fns) {
+    lookup = {
+      list: typeof fns?.list === 'function' ? fns.list : () => [],
+      bumpMcpEpoch: typeof fns?.bumpMcpEpoch === 'function' ? fns.bumpMcpEpoch : () => null,
+    };
+  }
   /** 本模块起的、还没确认退出的命令行进程号(子代理监控面板据此排除它们写的会话登记)。 */
   function ownProbePids() { return new Set(ownPids); }
   /** 后端退出时同步结束全部取数进程(退出任务的「结束子进程」阶段)。 */
@@ -847,8 +1319,14 @@ export function createNativeCatalog(overrides = {}) {
   return {
     readCommands, readAgents, readMcpTools, readPluginDetails,
     invalidateCatalog, setLiveQueryLookup, ownProbePids, killAllProbes,
+    // 命令行配置只读与放行条目(r230;实例内供单测与之后的按工作区停用 / 启用复用,模块不另导出)
+    readStoredMcpConfig, allowEntryFor,
+    // MCP 服务器按工作区停用 / 启用与面板读状态(r230 接口 2.1、2.2);invalidateTools 只作废这个工作区的工具清单缓存
+    toggleMcpInWorkspace, readWorkspaceMcpState, invalidateTools,
     // 只读状态,供单测断言并发与排队
-    _stats: () => ({ catalog: catalogLimiter.stats(), tools: toolsLimiter.stats(), plugin: pluginLimiter.stats(), ownPids: ownPids.size }),
+    _stats: () => ({
+      catalog: catalogLimiter.stats(), tools: toolsLimiter.stats(), plugin: pluginLimiter.stats(), write: writeLimiter.stats(), ownPids: ownPids.size,
+    }),
   };
 }
 
@@ -857,7 +1335,9 @@ export const readCommands = (args) => defaultCatalog.readCommands(args);
 export const readAgents = (args) => defaultCatalog.readAgents(args);
 export const readMcpTools = (args) => defaultCatalog.readMcpTools(args);
 export const readPluginDetails = (name) => defaultCatalog.readPluginDetails(name);
+export const toggleMcpInWorkspace = (args) => defaultCatalog.toggleMcpInWorkspace(args);
+export const readWorkspaceMcpState = (args) => defaultCatalog.readWorkspaceMcpState(args);
 export const invalidateCatalog = (cwd) => defaultCatalog.invalidateCatalog(cwd);
-export const setLiveQueryLookup = (fn) => defaultCatalog.setLiveQueryLookup(fn);
+export const setLiveQueryLookup = (fns) => defaultCatalog.setLiveQueryLookup(fns);
 export const ownProbePids = () => defaultCatalog.ownProbePids();
 registerShutdownTask('native-catalog-probes', () => defaultCatalog.killAllProbes(), { phase: 'kill' });

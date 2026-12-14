@@ -12,9 +12,13 @@ import { useStore } from '../stores/sessionStore.js';
 const TOOL_STATUS_TEXT = {
   'needs-session': '在这个工作区发一条消息后可查看',
   'needs-auth': '这个服务器需要授权(needs-auth):在服务器卡片上点「登录」完成授权后再查看。',
-  disabled: '这个服务器已停用(disabled),命令行不会启动它;启用后再查看。',
+  // r230:停用改为按工作区(接口文件第三节原文)。
+  disabled: '这个服务器在这个工作区已停用,命令行不会启动它;在面板里启用后再查看。',
 };
 function toolsViewOf(status, d) {
+  // r230:名字含点或空格、又没有可借用的会话时拉不起来(409 MCP_NAME_UNSUPPORTED),接口给的是原因与下一步做法,
+  // 按提示样式照原文显示(同「在这个工作区发一条消息后可查看」)。
+  if (status === 409 && d?.code === 'MCP_NAME_UNSUPPORTED' && typeof d.error === 'string' && d.error) return { kind: 'message', text: d.error };
   if (status !== 200) return { kind: 'error', text: (typeof d?.error === 'string' && d.error) || `读取失败(HTTP ${status})` };
   if (d?.status === 'connected' && Array.isArray(d.tools)) return { kind: 'list', tools: d.tools };
   if (d?.status === 'failed') return { kind: 'error', text: (typeof d.error === 'string' && d.error.trim()) || '连接失败,命令行没有给出原因' };
@@ -78,6 +82,7 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
   const [toolsState, setToolsState] = useState({ open: false, loading: false, list: null, err: '', note: '' });
   const [toolsBusy, setToolsBusy] = useState(''); // 正在切换的工具名(防重复点)
   const toolsCwd = useStore((s) => s.selectedProject?.path) || '';
+  // MCPPanel.jsx 的 wsSessionId 用的是同一判断,改一处要同步另一处。
   const toolsSessionId = useStore((s) => {
     const ss = s.selectedSession;
     const sp = s.selectedProject;
