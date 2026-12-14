@@ -968,6 +968,195 @@ await check('D12 入参:名字不合规 / 缺 cwd / cwd 不可用 / enabled 不�
   assert.deepEqual([...triple(e), s.calls, sdk2.calls.length], [503, 'STORE_UNREADABLE', MSG.store, 0, 0]);
 });
 
+// ── 安全修复(审计「重要 1」):工作区 .mcp.json 与命令行配置 .claude.json 只读普通文件、限量;读存档以剩余时限为上限 ──
+// 特殊文件:指向 /dev/zero 的符号链接、命名管道(mkfifo,win32 跳过)、超过上限的普通文件。卡住的调用由外层时限判失败。
+const { execFileSync, spawnSync } = await import('node:child_process');
+const { XS_TOOLS_SERVER } = await import('../../server/services/xsession-tools.js');
+const POSIX = process.platform !== 'win32';
+const HUNG = Symbol('hung');
+const within = (p, ms) => { let t; return Promise.race([p, new Promise((r) => { t = setTimeout(() => r(HUNG), ms); })]).finally(() => clearTimeout(t)); };
+// 改动前打开命名管道的读端会一直等写端:用非阻塞方式开一次写端放它走(没有读端在等时打开失败,忽略)
+const releaseFifo = (p) => { try { fs.closeSync(fs.openSync(p, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK)); } catch { /* 没有在等的读端 */ } };
+// 合法 JSON 后面补空格到 size 字节:改动前能整份读出、解析成功
+const padJson = (file, obj, size) => { const head = Buffer.from(JSON.stringify(obj)); fs.writeFileSync(file, Buffer.concat([head, Buffer.alloc(size - head.length, 0x20)])); };
+const SPECIAL = [
+  ['指向 /dev/zero 的符号链接', 'zero', POSIX, (p) => fs.symlinkSync('/dev/zero', p)],
+  ['命名管道', 'fifo', POSIX, (p) => execFileSync('mkfifo', [p])],
+  ['2 MiB 的普通文件', 'big', true, (p) => padJson(p, { mcpServers: { P: stdioEntry('/opt/p') } }, 2 * 1024 * 1024)],
+];
+/** 不注入 readFile:用取数层默认的读法(与生产相同)。 */
+function mkReal({ sdk, home, ...over }) {
+  return createNativeCatalog({
+    query: sdk.query, resolveCli: () => '/fake/claude', resolveWorkspace: (p) => path.resolve(p), env: () => ({}),
+    home: () => home, neutralDir: () => NEUTRAL, platform: 'darwin',
+    killTree: (pid) => { sdk.dead.add(pid); return true; }, alive: (pid) => !sdk.dead.has(pid), closeGraceMs: 50, ...over,
+  });
+}
+
+await check('E0 readRegularFileCapped / readRegularFileCappedSync:普通文件与 readFile 结果相同、恰好等于上限可读;不存在原样抛 ENOENT;超过上限、目录、指向 /dev/zero 的符号链接、命名管道立即报错', async () => {
+  const rc = await import('../../server/utils/read-capped.js');
+  assert.deepEqual([typeof rc.readRegularFileCapped, typeof rc.readRegularFileCappedSync, rc.MCP_JSON_MAX_BYTES], ['function', 'function', 1024 * 1024]);
+  const dir = path.join(ROOT, 'e0');
+  fs.mkdirSync(dir, { recursive: true });
+  const txt = path.join(dir, 'a.json');
+  fs.writeFileSync(txt, `${String.fromCharCode(0xFEFF)}{"a":"中文 r230"}`);
+  const size = fs.statSync(txt).size;
+  const zero = path.join(dir, 'zero.json');
+  const fifo = path.join(dir, 'fifo.json');
+  if (POSIX) { fs.symlinkSync('/dev/zero', zero); execFileSync('mkfifo', [fifo]); }
+  for (const read of [rc.readRegularFileCapped, (f, m) => rc.readRegularFileCappedSync(f, m)]) {
+    assert.equal(await read(txt, 1024), fs.readFileSync(txt, 'utf-8'));
+    assert.equal(await read(txt, size), fs.readFileSync(txt, 'utf-8'), '恰好等于上限');
+    await assert.rejects(async () => read(txt, size - 1), { code: 'EFBIG' });
+    await assert.rejects(async () => read(path.join(dir, 'nope.json'), 10), { code: 'ENOENT' });
+    await assert.rejects(async () => read(dir, 10), (e) => e?.code && e.code !== 'ENOENT');
+    if (!POSIX) continue;
+    for (const p of [zero, fifo]) {
+      const t0 = Date.now();
+      await assert.rejects(async () => read(p, 1024 * 1024), { code: 'ENOTREG' });
+      assert.ok(Date.now() - t0 < 500, `${path.basename(p)} 立即报错`);
+    }
+  }
+});
+
+for (const [label, tag, runs, make] of SPECIAL) {
+  await check(`E1 工作区 .mcp.json 是${label}:读状态在时限内带 STORE_UNREADABLE,停用 503 STORE_UNREADABLE;写队列归零,换回普通文件后停用照常完成`, async () => {
+    if (!runs) return;
+    const f = toggleFixture(`e1-${tag}`);
+    const mcpFile = path.join(f.ws, '.mcp.json');
+    make(mcpFile);
+    const sdk = makeToggleSdk(() => ({ toggle: (n, en) => { f.cliWrite(n, en); return Promise.resolve(); } }));
+    const cat = mkReal({ sdk, home: f.home });
+    cat.setLiveQueryLookup({ list: () => [], bumpMcpEpoch: () => 1 });
+    // 改动前读 /dev/zero 要约 200 毫秒、多占约 650 MB 内存才报错:时长分不出来,另看内存增量
+    const rss0 = process.memoryUsage().rss;
+    try {
+      let t0 = Date.now();
+      const st = await within(cat.readWorkspaceMcpState({ cwd: f.ws }), 3000);
+      assert.notEqual(st, HUNG, '读状态卡住');
+      assert.ok(Date.now() - t0 < 1000, `读状态用了 ${Date.now() - t0} 毫秒`);
+      assert.deepEqual([st.error?.code, st.disabled], ['STORE_UNREADABLE', []]);
+      t0 = Date.now();
+      const e = await within(errOf(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false })), 3000);
+      assert.notEqual(e, HUNG, '停用卡住');
+      assert.ok(Date.now() - t0 < 1000, `停用用了 ${Date.now() - t0} 毫秒`);
+      assert.deepEqual([...triple(e), sdk.calls.length], [503, 'STORE_UNREADABLE', MSG.store, 0]);
+      assert.ok(process.memoryUsage().rss - rss0 < 200 * 1024 * 1024, `内存多占 ${Math.round((process.memoryUsage().rss - rss0) / 1048576)} MB`);
+      await sleep(20);
+      assert.deepEqual(cat._stats().write, { running: 0, queued: 0 });
+      fs.rmSync(mcpFile);
+      fs.writeFileSync(mcpFile, '{}');
+      const ok = await within(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false }), 3000);
+      assert.equal(ok?.ok, true);
+      assert.deepEqual(f.disabled(), ['S']);
+    } finally { if (tag === 'fifo') releaseFifo(mcpFile); }
+  });
+}
+
+await check('E2 命令行配置 .claude.json 超过 64 MiB:按读不出处理(读状态带 STORE_UNREADABLE,停用 503,不起进程)', async () => {
+  const f = toggleFixture('e2');
+  const file = path.join(f.home, '.claude.json');
+  padJson(file, { mcpServers: { S: stdioEntry('/opt/s') }, projects: { [f.ws]: { disabledMcpServers: [] } } }, 64 * 1024 * 1024 + 1);
+  const sdk = makeToggleSdk();
+  const cat = mkReal({ sdk, home: f.home });
+  cat.setLiveQueryLookup({ list: () => [], bumpMcpEpoch: () => 1 });
+  try {
+    const st = await cat.readWorkspaceMcpState({ cwd: f.ws });
+    assert.deepEqual([st.error?.code, st.disabled], ['STORE_UNREADABLE', []]);
+    const e = await errOf(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false }));
+    assert.deepEqual([...triple(e), sdk.calls.length], [503, 'STORE_UNREADABLE', MSG.store, 0]);
+  } finally { fs.rmSync(file, { force: true }); }
+});
+
+await check('E3 读存档卡住(注入的慢读取):停用到剩余时限回 504、读状态到时限带 STORE_UNREADABLE;写锁已释放,恢复后停用照常完成', async () => {
+  const f = toggleFixture('e3');
+  let hang = true;
+  const readFile = (file) => (hang && file.endsWith('.claude.json') ? new Promise(() => {}) : fs.promises.readFile(file, 'utf-8'));
+  const sdk = makeToggleSdk(() => ({ toggle: (n, en) => { f.cliWrite(n, en); return Promise.resolve(); } }));
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home, readFile, toggleTimeoutMs: 600, toggleRecheckMs: 100, stateTimeoutMs: 200 });
+  cat.setLiveQueryLookup({ list: () => [], bumpMcpEpoch: () => 1 });
+  let t0 = Date.now();
+  const e = await within(errOf(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false })), 3000);
+  assert.notEqual(e, HUNG, '停用卡住');
+  assert.deepEqual([...triple(e), sdk.calls.length], [504, 'CLI_TIMEOUT', TMSG.timeout(1), 0]);
+  assert.ok(Date.now() - t0 < 1500, `停用用了 ${Date.now() - t0} 毫秒`);
+  t0 = Date.now();
+  const st = await within(cat.readWorkspaceMcpState({ cwd: f.ws }), 3000);
+  assert.notEqual(st, HUNG, '读状态卡住');
+  assert.ok(Date.now() - t0 < 1000, `读状态用了 ${Date.now() - t0} 毫秒`);
+  assert.deepEqual([st.error?.code, st.disabled], ['STORE_UNREADABLE', []]);
+  await sleep(20);
+  assert.deepEqual(cat._stats().write, { running: 0, queued: 0 });
+  hang = false;
+  const ok = await within(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false }), 3000);
+  assert.equal(ok?.ok, true);
+  assert.deepEqual(f.disabled(), ['S']);
+});
+
+await check('E4 发出请求后回读存档卡住:每次回读以剩余时限为上限,到时 504;中和进程照常关闭,写锁释放', async () => {
+  const f = toggleFixture('e4');
+  let reads = 0;
+  const readFile = (file) => (file.endsWith('.claude.json') && (reads += 1) > 1 ? new Promise(() => {}) : fs.promises.readFile(file, 'utf-8'));
+  const sdk = makeToggleSdk(() => ({ toggle: () => new Promise(() => {}) }));
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home, readFile, toggleTimeoutMs: 600, toggleRecheckMs: 100 });
+  cat.setLiveQueryLookup({ list: () => [], bumpMcpEpoch: () => 1 });
+  const t0 = Date.now();
+  const e = await within(errOf(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false })), 3000);
+  assert.notEqual(e, HUNG, '停用卡住');
+  assert.deepEqual([...triple(e), sdk.calls.length], [504, 'CLI_TIMEOUT', TMSG.timeout(1), 1]);
+  assert.ok(Date.now() - t0 < 1500, `停用用了 ${Date.now() - t0} 毫秒`);
+  await sleep(50);
+  assert.deepEqual([sdk.dead.has(sdk.calls[0].pid), cat._stats().write], [true, { running: 0, queued: 0 }]);
+});
+
+await check('E5 shadowingXsServerScopes:工作区 .mcp.json 是命名管道或超过 1 MiB 时立即返回,结果与读不出相同;普通文件声明了同名服务仍报「项目」', async () => {
+  const X = path.join(PROC_HOME, 'xs');
+  const decl = JSON.stringify({ mcpServers: { [XS_TOOLS_SERVER]: { command: 'x' } } });
+  const cases = {};
+  const at = (k, inner, outer) => {
+    const d = path.join(X, k, 'a');
+    fs.mkdirSync(d, { recursive: true });
+    if (outer) fs.writeFileSync(path.join(X, k, '.mcp.json'), outer);
+    inner(path.join(d, '.mcp.json'));
+    cases[k] = d;
+  };
+  at('plain', (p) => fs.writeFileSync(p, decl));
+  at('broken', (p) => fs.writeFileSync(p, '{broken'), decl);
+  at('brokenAlone', (p) => fs.writeFileSync(p, '{broken'));
+  at('big', (p) => padJson(p, JSON.parse(decl), 2 * 1024 * 1024));
+  if (POSIX) {
+    at('fifo', (p) => execFileSync('mkfifo', [p]), decl);
+    at('fifoAlone', (p) => execFileSync('mkfifo', [p]));
+  }
+  // 同步读命名管道会卡死整个事件循环:放进子进程跑,外层 20 秒时限
+  const outFile = path.join(ROOT, 'e5-out.json');
+  const xsUrl = new URL('../../server/services/xsession.js', import.meta.url).href;
+  const script = `const { shadowingXsServerScopes } = await import(${JSON.stringify(xsUrl)});
+const fs = await import('node:fs');
+const out = {};
+for (const [k, d] of Object.entries(JSON.parse(process.env.R230_XS_CASES))) {
+  const t0 = Date.now();
+  out[k] = { scopes: shadowingXsServerScopes(d, { managedPath: process.env.R230_XS_MANAGED }), ms: Date.now() - t0 };
+}
+fs.writeFileSync(process.env.R230_XS_OUT, JSON.stringify(out));
+process.exit(0);`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, HOME: PROC_HOME, USERPROFILE: PROC_HOME, R230_XS_CASES: JSON.stringify(cases), R230_XS_MANAGED: path.join(ROOT, 'no-managed.json'), R230_XS_OUT: outFile },
+    encoding: 'utf8', timeout: 20000,
+  });
+  for (const k of ['fifo', 'fifoAlone']) if (cases[k]) releaseFifo(path.join(cases[k], '.mcp.json'));
+  assert.equal(r.status, 0, `子进程没有正常结束(信号 ${r.signal}):${String(r.stderr).slice(-300)}`);
+  const out = JSON.parse(fs.readFileSync(outFile, 'utf-8'));
+  for (const [k, v] of Object.entries(out)) assert.ok(v.ms < 500, `${k} 用了 ${v.ms} 毫秒`);
+  assert.ok(out.plain.scopes.includes('项目') && out.broken.scopes.includes('项目'), JSON.stringify(out));
+  assert.ok(!out.brokenAlone.scopes.includes('项目'), JSON.stringify(out));
+  assert.deepEqual(out.big.scopes, out.brokenAlone.scopes, '超过 1 MiB 与读不出相同');
+  if (POSIX) {
+    assert.deepEqual(out.fifo.scopes, out.broken.scopes, '命名管道与读不出相同(继续往上找到普通文件)');
+    assert.deepEqual(out.fifoAlone.scopes, out.brokenAlone.scopes, '命名管道与读不出相同');
+  }
+});
+
 for (const [k, v] of Object.entries(SAVED)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
 console.log(`check-r230-mcp-toggle: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

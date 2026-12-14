@@ -22,6 +22,7 @@ import { createAutoBudget, createXsScheduler } from './xsession-scheduler.js';
 import { assignShortIds, resolveTarget, selectXsSessions } from './xsession-resolve.js';
 import { buildXsEnvelope, neutralizeXsBody, normalizeXsSourceName } from './xsession-envelope.js';
 import { XS_LIST_SESSIONS_TOOL, XS_TOOLS_SERVER, createXsToolHandlers, createXsToolsServer } from './xsession-tools.js';
+import { MCP_JSON_MAX_BYTES, readRegularFileCappedSync } from '../utils/read-capped.js';
 
 export const XS_DISABLED_TEXT = '跨会话消息未开启';
 export const XS_CLAIM_INVALID_TEXT = '跨会话消息凭据无效';
@@ -1570,8 +1571,9 @@ export function shadowingXsServerScopes(cwd, { managedPath = XS_MANAGED_MCP_PATH
   if (typeof cwd !== 'string' || !cwd) return scopes;
   const here = normDir(realDirOf(cwd));
   if (cj.localXsDirs.some((k) => { const d = normDir(realDirOf(k)); return here === d || here.startsWith(`${d}/`); })) scopes.push('本地');
+  // 工作区可能是克隆来的仓库:.mcp.json 只读普通文件、限 1 MiB(命名管道同步读会卡死事件循环),不是普通文件或超限按读不出
   for (let dir = resolve(cwd), i = 0; i < 64; i += 1) {
-    try { if (JSON.parse(readFileSync(join(dir, '.mcp.json'), 'utf-8'))?.mcpServers?.[XS_TOOLS_SERVER]) { scopes.push('项目'); break; } } catch { /* 没有 / 读不出 */ }
+    try { if (JSON.parse(readRegularFileCappedSync(join(dir, '.mcp.json'), MCP_JSON_MAX_BYTES))?.mcpServers?.[XS_TOOLS_SERVER]) { scopes.push('项目'); break; } } catch { /* 没有 / 读不出 */ }
     const up = dirname(dir);
     if (up === dir) break;
     dir = up;

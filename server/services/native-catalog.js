@@ -22,6 +22,7 @@ import { resolveCatalogCli } from '../utils/claude-resolver.js';
 import { resolveWorkspacePath, canonicalCwd } from '../utils/safe-path.js';
 import { killTreeByPid } from '../utils/process-tree.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
+import { readRegularFileCapped, MCP_JSON_MAX_BYTES } from '../utils/read-capped.js';
 import { processAlive } from './cli-session-registry.js';
 import {
   buildCommandList, buildMcpCommandList, mergeAgentLists, agentInfoFromFile,
@@ -119,6 +120,8 @@ const LIVE_STATUSES = new Set(['connected', 'failed', 'needs-auth', 'pending', '
 const STALE_OK = new Set(['CLI_UNAVAILABLE', 'CLI_TOO_OLD', 'CLI_TIMEOUT', 'PROBE_CLOSED', 'BUSY', 'CLI_FAILED']);
 const FAILED_NO_REASON = '连接失败,命令行没有给出原因';
 const TIMEOUT = Symbol('timeout');
+// 命令行配置 .claude.json 的读取上限(工作区 .mcp.json 的上限见 read-capped.js);超过按读不出
+const CLI_CONFIG_MAX_BYTES = 64 * 1024 * 1024;
 const NEVER = new Promise(() => {});
 const KEY_SEP = String.fromCharCode(0);
 const NEUTRAL_KEY = `${KEY_SEP}neutral`;
@@ -272,7 +275,8 @@ export function createNativeCatalog(overrides = {}) {
     resolveWorkspace: resolveWorkspacePath,
     env: cleanChildEnv,
     home: homedir,
-    readFile: (file) => fsp.readFile(file, 'utf-8'),
+    // 给了 maxBytes(工作区 .mcp.json、命令行配置)→ 非阻塞打开、只读普通文件、限量;没给(个人设置)照旧整份读
+    readFile: (file, maxBytes) => (maxBytes === undefined ? fsp.readFile(file, 'utf-8') : readRegularFileCapped(file, maxBytes)),
     neutralDir: () => prepareNeutralDir(d.home(), { platform: d.platform }),
     now: Date.now,
     platform: process.platform,
@@ -300,7 +304,8 @@ export function createNativeCatalog(overrides = {}) {
     toggleErrGraceMs: 300, // 回应报错后再等这么久,配置仍不是目标状态才算失败
     toggleOkGraceMs: 1000, // 回应成功后再等这么久,配置仍不是目标状态才算失败
     toggleSyncMs: 3000, // 回应之后同步其余空闲会话,每个的上限
-    stateTimeoutMs: 1500, // 面板读状态时借会话读连接状态的上限
+    toggleRecheckMs: 1000, // 决定成败的回读存档至少给这么久(见 readBudget);轮询中的回读只给剩余时限
+    stateTimeoutMs: 1500, // 面板读状态的上限:借会话读连接状态、读存档各不超过它
     ...overrides,
   };
   const catalogLimiter = makeLimiter(d.catalogMax, d.queueMax, d.now);
@@ -735,10 +740,13 @@ export function createNativeCatalog(overrides = {}) {
   const ownValue = (obj, key) => (isPlainObject(obj) && Object.hasOwn(obj, key) ? obj[key] : undefined);
   const ownKeys = (obj) => (isPlainObject(obj) ? Object.keys(obj) : []);
 
-  /** 读一个 JSON 对象文件:不存在 → null;读不出、解析失败、顶层不是对象 → 抛 STORE_UNREADABLE。内容不写日志。 */
-  async function readJsonObject(file) {
+  /**
+   * 读一个 JSON 对象文件(只认普通文件,超过 maxBytes 字节按读不出):不存在 → null;读不出、解析失败、顶层不是对象
+   * → 抛 STORE_UNREADABLE。内容不写日志。
+   */
+  async function readJsonObject(file, maxBytes) {
     let text;
-    try { text = await d.readFile(file); } catch (e) {
+    try { text = await d.readFile(file, maxBytes); } catch (e) {
       if (e?.code === 'ENOENT') return null;
       throw new CatalogError('STORE_UNREADABLE');
     }
@@ -794,7 +802,10 @@ export function createNativeCatalog(overrides = {}) {
     let globalConfig;
     let mcpJson;
     try {
-      [globalConfig, mcpJson] = await Promise.all([readJsonObject(cfg.globalConfigFile), readJsonObject(path.join(ws, '.mcp.json'))]);
+      [globalConfig, mcpJson] = await Promise.all([
+        readJsonObject(cfg.globalConfigFile, CLI_CONFIG_MAX_BYTES),
+        readJsonObject(path.join(ws, '.mcp.json'), MCP_JSON_MAX_BYTES),
+      ]);
     } catch (e) {
       if (e?.code === 'STORE_UNREADABLE') return { unreadable: true };
       throw e;
@@ -1049,11 +1060,23 @@ export function createNativeCatalog(overrides = {}) {
   // 进程是否已退出:知道进程号时以进程是否还在为准(关闭后开发包的消息流先结束,命令行可能还在等 MCP 子进程);不知道时看消息流
   const runExited = (run) => (run.pid ? !d.alive(run.pid) : run.ended);
 
-  /** 存档里这个工作区的停用名单是否已是目标状态。读不出按「不是」:命令行写到一半时可能读到半截文件,下一次再读。 */
-  async function storeAtTarget(ws, name, enabled) {
+  /**
+   * 读存档,最多等 ms:到时返回 TIMEOUT,不再等卡住的文件调用(底层调用取消不了,结果丢弃);出错照常抛。
+   * 停用 / 启用持着写锁读存档,不设上限时一次卡住的读取会让写锁永不释放(安全审计「重要 1」)。
+   */
+  const storeWithin = (ws, ms) => raceTimeout(readStoredMcpConfig(ws), ms);
+  // 决定成败的那几次读存档(开始时、执行者退出后、到总时限后的最后一次)以剩余时限为上限,至少 toggleRecheckMs:
+  // 到时限前后才轮到的这几次不因只剩几毫秒就判失败;轮询中的回读只给剩余时限,读不完的由到时后的最后一次回读决定
+  const readBudget = (deadline) => Math.max(deadline - d.now(), d.toggleRecheckMs);
+
+  /**
+   * 存档里这个工作区的停用名单是否已是目标状态,读存档最多等 ms。读不出、到时按「不是」:命令行写到一半时可能读到半截文件,
+   * 下一次再读。
+   */
+  async function storeAtTarget(ws, name, enabled, ms) {
     let store;
-    try { store = await readStoredMcpConfig(ws); } catch { return false; }
-    if (store.unreadable) return false;
+    try { store = await storeWithin(ws, ms); } catch { return false; }
+    if (store === TIMEOUT || store.unreadable) return false;
     return store.disabled.includes(name) !== enabled;
   }
 
@@ -1069,8 +1092,8 @@ export function createNativeCatalog(overrides = {}) {
     try { req = Promise.resolve(q.toggleMcpServer(name, enabled)); } catch (e) { req = Promise.reject(e); }
     req.then(() => { resp.done = true; resp.at = d.now(); }, (e) => { resp.done = true; resp.err = e ?? new Error(''); resp.at = d.now(); });
     for (;;) {
-      if (await storeAtTarget(ws, name, enabled)) return { ok: true };
-      if (gone()) return (await storeAtTarget(ws, name, enabled)) ? { ok: true } : { ok: false, kind: 'exited' };
+      if (await storeAtTarget(ws, name, enabled, deadline - d.now())) return { ok: true };
+      if (gone()) return (await storeAtTarget(ws, name, enabled, readBudget(deadline))) ? { ok: true } : { ok: false, kind: 'exited' };
       if (resp.done && d.now() - resp.at >= (resp.err ? d.toggleErrGraceMs : d.toggleOkGraceMs)) {
         return resp.err ? { ok: false, kind: 'error', err: resp.err } : { ok: false, kind: 'unchanged' };
       }
@@ -1122,7 +1145,7 @@ export function createNativeCatalog(overrides = {}) {
     if (r.kind !== 'timeout') throw toggleError(r, false);
     // 写存档发生在连接服务器之前,被关之前可能已写入(R1):关完再回读
     await closeAndWait(run);
-    if (!(await storeAtTarget(job.ws, job.name, job.enabled))) throw toggleTimeoutError();
+    if (!(await storeAtTarget(job.ws, job.name, job.enabled, readBudget(job.deadline)))) throw toggleTimeoutError();
   }
 
   /** 回应之后、仍占着写队列:对这个工作区其余空闲会话并行发同一请求(各 toggleSyncMs 上限),回应成功的改成新代数,其余保持过期。 */
@@ -1144,7 +1167,8 @@ export function createNativeCatalog(overrides = {}) {
   async function runToggle(job, after) {
     const { ws, sessionId, name, enabled } = job;
     const isPlugin = name.startsWith('plugin:');
-    const store = await readStoredMcpConfig(ws);
+    const store = await storeWithin(ws, readBudget(job.deadline));
+    if (store === TIMEOUT) throw toggleTimeoutError();
     if (store.unreadable) throw new CatalogError('STORE_UNREADABLE');
     let doneBy = null; // 执行成功的会话:收尾时改成新代数,不再重发
     // 存档已是目标状态 → 不发请求,直接收尾(运行中会话可能与存档不一致,照样同步)
@@ -1158,7 +1182,7 @@ export function createNativeCatalog(overrides = {}) {
         if (r.ok) doneBy = session;
         else if (r.kind === 'timeout') {
           // 不关会话,最后回读一次。回应没到,不知道会话里的状态,不改它的代数(收尾时与其余空闲会话一起同步)
-          if (!(await storeAtTarget(ws, name, enabled))) throw toggleTimeoutError();
+          if (!(await storeAtTarget(ws, name, enabled, readBudget(job.deadline)))) throw toggleTimeoutError();
         } else if (!isPlugin && (r.kind !== 'error' || SERVER_NOT_FOUND_RE.test(errText(r.err)))) {
           // 会话不认识它(开启后才加的)、途中退出、回应成功而存档没变:改走中和进程,整个请求只换一次
           viaNeutral = true;
@@ -1229,7 +1253,7 @@ export function createNativeCatalog(overrides = {}) {
     if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
     const ws = c.cwd;
     const [store, live] = await Promise.all([
-      readStoredMcpConfig(ws).catch(() => ({ unreadable: true })),
+      storeWithin(ws, d.stateTimeoutMs).then((s) => (s === TIMEOUT ? { unreadable: true } : s), () => ({ unreadable: true })),
       liveServerStatus(ws, typeof sessionId === 'string' && sessionId ? sessionId : null),
     ]);
     const liveByName = new Map();
