@@ -513,6 +513,51 @@ await check('B10 有可借用的运行中会话时照旧借会话:名字含点�
   assert.deepEqual([r.status, r.tools.map((t) => t.name), r.native.origin, sdk.calls.length], ['connected', ['lt'], 'session', 0]);
 });
 
+await check('B11 带 refresh:合规或能按启动命令放行的照旧起进程重读;拉不起来的(http / sse、三处都没有、配置读不出)有可借用会话就借,没有才 409 / 503', async () => {
+  const f = storeFixture('b11');
+  const goodStore = { mcpServers: { 's.dot': stdioEntry('/opt/s'), 'h.dot': { type: 'http', url: 'http://127.0.0.1:9/mcp' } } };
+  f.store(goodStore);
+  f.mcp({});
+  const names = ['srv', 's.dot', 'h.dot', 'gone.dot'];
+  const listed = (tool) => async () => names.map((n) => ({ name: n, status: 'connected', tools: [{ name: tool }] }));
+  const sdk = makeSdk(() => ({ status: listed('p') }));
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home, notFoundGraceMs: 40, pollMs: 10 });
+  const session = { mcpServerStatus: listed('s') };
+  let queue = null; // null = 一直有这个会话;数组 = 每次查找依次取一个,取完为没有
+  const setLive = (q) => { queue = q; };
+  cat.setLiveQueryLookup(() => (queue === null ? session : (queue.shift() ?? null)));
+  const read = (name) => cat.readMcpTools({ cwd: f.ws, name, refresh: true });
+  assert.equal((await read('srv')).native.origin, 'probe', '合规名字:起进程重读');
+  assert.equal((await read('s.dot')).native.origin, 'probe', '能按启动命令放行:起进程重读');
+  assert.equal(sdk.calls.length, 2);
+  assert.deepEqual((await read('h.dot')).tools.map((t) => t.name), ['s'], 'http:借会话');
+  assert.equal((await read('gone.dot')).native.origin, 'session', '三处都没有:借会话');
+  f.store('{broken');
+  assert.equal((await read('s.dot')).native.origin, 'session', '配置读不出:借会话');
+  assert.equal(sdk.calls.length, 2, '借会话的三次都没起进程');
+  // 借用途中会话被关:起不了进程的再找一个会话
+  const gone = { mcpServerStatus: async () => { throw new Error('Query closed before response received'); } };
+  f.store(goodStore);
+  setLive([gone, session]);
+  assert.equal((await read('h.dot')).native.origin, 'session');
+  // 会话里没有它:起不了进程的以会话的结果为准(404),不报 409
+  setLive([{ mcpServerStatus: async () => [] }]);
+  const e404 = await errOf(read('h.dot'));
+  assert.deepEqual([e404?.status, e404?.code], [404, 'MCP_NOT_FOUND']);
+  // 没有可借用的会话 → 409 甲 / 乙、503
+  setLive([]);
+  const eRemote = await errOf(read('h.dot'));
+  assert.deepEqual([eRemote?.status, eRemote?.message], [409, MSG.remote]);
+  setLive([]);
+  const eMissing = await errOf(read('gone.dot'));
+  assert.deepEqual([eMissing?.status, eMissing?.message], [409, MSG.noCommand]);
+  f.store('{broken');
+  setLive([]);
+  const eStore = await errOf(read('s.dot'));
+  assert.deepEqual([eStore?.status, eStore?.code], [503, 'STORE_UNREADABLE']);
+  assert.equal(sdk.calls.length, 2);
+});
+
 for (const [k, v] of Object.entries(SAVED)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
 console.log(`check-r230-mcp-toggle: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

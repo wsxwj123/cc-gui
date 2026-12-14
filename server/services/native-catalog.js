@@ -783,7 +783,7 @@ export function createNativeCatalog(overrides = {}) {
   }
 
   /**
-   * 工具清单进程的放行条目(方案 1.7,R229-11;只在没有可借用的会话、要起进程时用)。
+   * 工具清单进程的放行条目(方案 1.7,R229-11;要起进程时用,带 refresh 时先算它决定起进程还是借会话,见 runTools)。
    * 名字合命令行放行名单 → { serverName }(不读配置);否则按 local → project → user 取配置里的条目:
    * stdio 且有启动命令 → { serverCommand: [command, ...args] }(E4);http / sse → 409 甲;三处都没有、
    * 或条目里没有可用的启动命令 → 409 乙;配置读不出 → 503。条目只含启动命令与参数(不含 env、请求头),不写日志。
@@ -800,9 +800,7 @@ export function createNativeCatalog(overrides = {}) {
   }
 
   /** 起工具清单进程:不连其余服务器,只放行被点开的那一个(allowedMcpServers,E11;条目见 allowEntryFor);取完即关。 */
-  async function probeTools(ws, name, deadline) {
-    // 先算放行条目:拉不起来(409)或配置读不出(503)时不占排队、不起进程
-    const allow = await allowEntryFor(ws, name);
+  async function probeTools(ws, name, deadline, allow) {
     const release = await toolsLimiter.acquire(deadline).catch((e) => {
       throw e.code === 'CLI_TIMEOUT' ? timeoutError(d.toolsTimeoutMs) : e;
     });
@@ -826,8 +824,22 @@ export function createNativeCatalog(overrides = {}) {
 
   async function runTools({ ws, name, sessionId, refresh, deadline }) {
     const isPlugin = name.startsWith('plugin:');
-    // 刷新 = 起新进程读当时磁盘上的配置(方案 1.5);插件带的服务器起不了进程(按名字放行无效,E11),只能借会话,刷新也借
-    if (isPlugin || !refresh) {
+    // 自起进程的放行条目(allowEntryFor),用到时才算、只算一次。插件带的服务器按名字放行无效(E11),起不了进程;
+    // 名字不合放行名单又拉不起来的(http / sse、三处都没有、配置读不出)把 409 / 503 记进 allowErr,只能借会话(接口 2.3)。
+    let allow = null;
+    let allowErr = null;
+    const launchable = async () => {
+      if (isPlugin) return false;
+      if (!allow && !allowErr) {
+        try { allow = await allowEntryFor(ws, name); } catch (e) {
+          if (e?.code !== 'MCP_NAME_UNSUPPORTED' && e?.code !== 'STORE_UNREADABLE') throw e;
+          allowErr = e;
+        }
+      }
+      return !!allow;
+    };
+    // 刷新 = 起新进程读当时磁盘上的配置(方案 1.5);起不了进程的刷新也借会话,没有可借的才报错
+    if (!refresh || !(await launchable())) {
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const q = findLive({ sessionId, cwd: ws, workspaceFallback: true });
         if (!q) break;
@@ -835,14 +847,17 @@ export function createNativeCatalog(overrides = {}) {
           const s = await pollServer(q, name, deadline, { borrowed: true });
           return { value: shapeServerStatus(s), origin: 'session', at: d.now(), cache: true };
         } catch (err) {
-          if (err?.code === 'SESSION_GONE') { if (isPlugin) continue; break; } // 借用途中会话被关:改走自起进程一次
-          if (err?.code === 'MCP_NOT_FOUND' && !isPlugin) break; // 会话里没有(可能起得早于配置改动):起进程再看
+          // 借用途中会话被关:能起进程的改走自起进程一次,起不了的再找一个会话
+          if (err?.code === 'SESSION_GONE') { if (await launchable()) break; continue; }
+          // 会话里没有(可能起得早于配置改动):能起进程的起进程再看;起不了的以会话的结果为准(404)
+          if (err?.code === 'MCP_NOT_FOUND' && await launchable()) break;
           throw err;
         }
       }
       if (isPlugin) return { value: { status: 'needs-session', tools: null }, origin: 'probe', at: d.now(), cache: false };
     }
-    const s = await probeTools(ws, name, deadline);
+    if (!(await launchable())) throw allowErr;
+    const s = await probeTools(ws, name, deadline, allow);
     return { value: shapeServerStatus(s), origin: 'probe', at: d.now(), cache: true };
   }
 
