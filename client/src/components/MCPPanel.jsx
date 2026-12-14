@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Server, Package, FolderOpen, RefreshCw, Plug, Activity, Check, X, Plus, Pencil, Trash2, Zap, Download, ArrowLeft, LogIn, LogOut, Search, ChevronRight } from './Icon.jsx';
+import { Server, Package, FolderOpen, RefreshCw, Plug, Activity, Check, X, Plus, Pencil, Trash2, Zap, Download, ArrowLeft, LogIn, LogOut, Search, ChevronRight, MoreHorizontal } from './Icon.jsx';
 import { BUILTIN_PLUGINS, pluginInstallErrorMessage } from '../utils/builtinPlugins.js';
 import { findBuiltinMcp } from '../utils/builtinMcpServers.js';
 import { McpForm } from './McpForm.jsx';
@@ -9,6 +9,7 @@ import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { TOOL_TABS, readToolTab, writeToolTab } from '../utils/toolTabs.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
 import { makeFetchGate } from '../utils/fetchGate.js';
+import { useStore } from '../stores/sessionStore.js';
 
 // /api/mcp/:name/ping 结果 → 展示文案(PingButton 与「添加后自动探测」共用)。
 // 失败时优先展示真实子进程 stderr(后端 spawn 抓的),这才是用户要看的"为什么连不上"。
@@ -235,12 +236,15 @@ function PingButton({ name }) {
   );
 }
 
-function Toggle({ enabled, onToggle, loading, testId }) {
+// ariaChecked:开合要让读屏与验收用例读得到时传 true(工作区开关),加 role="switch" 与 aria-checked;不传则 DOM 同改前。
+function Toggle({ enabled, onToggle, loading, testId, title, ariaChecked = false }) {
   return (
     <button
       onClick={onToggle}
       disabled={loading}
       data-testid={testId}
+      title={title}
+      {...(ariaChecked ? { role: 'switch', 'aria-checked': enabled ? 'true' : 'false' } : {})}
       className={`relative w-9 h-5 rounded-full transition-colors shrink-0 overflow-hidden ${
         enabled ? 'bg-success' : 'bg-canvas-sunken'
       } ${loading ? 'opacity-50' : ''}`}
@@ -253,6 +257,20 @@ function Toggle({ enabled, onToggle, loading, testId }) {
     </button>
   );
 }
+
+// r230:工作区开关与「在所有工作区停用」的文案(接口文件第三节原文)。
+const WS_TITLE_ON = '在这个工作区停用(配置保留;终端里在这个工作区看到的也是停用)';
+const WS_TITLE_OFF = '在这个工作区启用';
+const WS_NO_CWD_HINT = '选择一个工作区后可在该工作区停用或启用';
+const WS_SCOPE_TAG = { project: '项目', local: '本地' };
+// 按服务器名存取的小表只认自有属性:名字可以是 __proto__、constructor 这类(接口 2.2 按普通名字处理)。
+const ownGet = (obj, key) => (Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined);
+const omitKey = (obj, key) => {
+  if (!Object.prototype.hasOwnProperty.call(obj, key)) return obj;
+  const next = { ...obj };
+  delete next[key];
+  return next;
+};
 
 export function MCPPanel() {
   const [servers, setServers] = useState([]);
@@ -270,6 +288,64 @@ export function MCPPanel() {
   const [tab, setTabState] = useState(() => readToolTab());
   const setTab = (id) => { setTabState(id); writeToolTab(id); };
   const mounted = useRef(true);
+
+  // r230:工作区开关(接口文件第三节)。当前工作区 = 侧栏选中的工作区;当前会话属于它时带上会话编号
+  // (判断与 McpForm.jsx 的 toolsSessionId 相同,改一处要同步另一处)。
+  const wsCwd = useStore((s) => s.selectedProject?.path) || '';
+  const wsSessionId = useStore((s) => {
+    const ss = s.selectedSession;
+    const sp = s.selectedProject;
+    if (!ss?.sessionId || !sp) return '';
+    const same = (ss.projectHash && sp.hash && ss.projectHash === sp.hash) || (ss.projectPath && sp.path && ss.projectPath === sp.path);
+    return same ? ss.sessionId : '';
+  });
+  // 最近一次采纳的 GET /api/mcp-workspace:{ cwd(发请求时的当前工作区), disabled, servers, error(列表上方显示的原因) }。
+  const [wsState, setWsState] = useState(null);
+  const [wsBusy, setWsBusy] = useState({});       // 进行中的停用 / 启用:JSON [cwd, 名字] → 目标 enabled
+  const [wsErrors, setWsErrors] = useState({});   // 名字 → 「停用失败:…」/「启用失败:…」(卡片下方一行)
+  const [moreOpen, setMoreOpen] = useState(null); // 打开着「⋯」菜单的服务器名
+  const [allBusy, setAllBusy] = useState(null);   // 「在所有工作区停用」/「恢复」进行中的服务器名
+  // 回应到达时拿来比对当前工作区:请求绑定发起时的工作区,变了就丢弃。
+  const wsCwdRef = useRef(wsCwd);
+  wsCwdRef.current = wsCwd;
+  const wsSessionRef = useRef(wsSessionId);
+  wsSessionRef.current = wsSessionId;
+  // 只采纳最后发起的那次读取:先发的回来得晚,不能盖掉后发的(比如两张卡片先后停用,各自重读)。
+  const wsReadSeq = useRef(0);
+  const wsReady = !!wsCwd && wsState?.cwd === wsCwd;
+  const wsDisabledSet = new Set(wsReady ? wsState.disabled : []);
+  const wsPendingOf = (name) => ownGet(wsBusy, JSON.stringify([wsCwd, name]));
+  // 进行中显示目标状态;否则按 2.1 的 disabled。
+  const wsEnabledOf = (name) => {
+    const pending = wsPendingOf(name);
+    return typeof pending === 'boolean' ? pending : !wsDisabledSet.has(name);
+  };
+
+  // 读这个工作区的停用名单与连接状态(接口 2.1)。读失败:保留这个工作区上次读到的开合,列表上方显示原因。
+  const readWsState = (cwd) => {
+    const seq = ++wsReadSeq.current;
+    const sid = wsSessionRef.current;
+    const query = [`cwd=${encodeURIComponent(cwd)}`];
+    if (sid) query.push(`sessionId=${encodeURIComponent(sid)}`);
+    const stale = () => !mounted.current || seq !== wsReadSeq.current || wsCwdRef.current !== cwd;
+    fetch(`/api/mcp-workspace?${query.join('&')}`)
+      .then(async (r) => {
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error((typeof d.error === 'string' && d.error) || `HTTP ${r.status}`);
+        if (stale()) return;
+        setWsState({
+          cwd,
+          disabled: Array.isArray(d.disabled) ? d.disabled.filter((n) => typeof n === 'string') : [],
+          servers: Array.isArray(d.servers) ? d.servers.filter((x) => x && typeof x.name === 'string' && x.name) : [],
+          error: typeof d.error?.message === 'string' ? d.error.message : '',
+        });
+      })
+      .catch((err) => {
+        if (stale()) return;
+        const error = err?.message || String(err);
+        setWsState((prev) => (prev?.cwd === cwd ? { ...prev, error } : { cwd, disabled: [], servers: [], error }));
+      });
+  };
 
   // 新添加的 server 自动 ping 一次:失败立刻把真实原因(stderr)摆出来,不用等用户手动点测试。
   const autoProbe = async (name) => {
@@ -328,6 +404,33 @@ export function MCPPanel() {
     return () => { mounted.current = false; clearTimeout(t); };
   }, []);
 
+  // r230:打开面板、当前工作区变化时读一次工作区状态;切换工作区清掉卡片下方的失败提示。
+  useEffect(() => {
+    setWsErrors({});
+    if (wsCwd) readWsState(wsCwd);
+    else wsReadSeq.current += 1; // 没有当前工作区:还在路上的读取作废
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wsCwd]);
+
+  // 「⋯」菜单:点菜单以外的地方或按 Esc 收起。Esc 不再往外传,免得连面板一起关掉(同「添加插件」弹层)。
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDown = (e) => { if (!e.target?.closest?.('[data-mcp-more-menu]')) setMoreOpen(null); };
+    const onEsc = (e) => {
+      if (e.key !== 'Escape' || isImeKeydown(e)) return;
+      if (document.querySelector('[data-cgui-confirm]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setMoreOpen(null);
+    };
+    document.addEventListener('mousedown', onDown, true);
+    window.addEventListener('keydown', onEsc, true);
+    return () => {
+      document.removeEventListener('mousedown', onDown, true);
+      window.removeEventListener('keydown', onEsc, true);
+    };
+  }, [moreOpen]);
+
   // Toggle by name (not array index): the rendered list is sorted enabled-first,
   // so the map index no longer matches the state array index.
   const handleTogglePlugin = async (plugin) => {
@@ -356,30 +459,79 @@ export function MCPPanel() {
       .finally(() => setToggling(null));
   };
 
+  // r230:工作区开关 → PUT /api/mcp-workspace(接口 2.2)。开 = 在这个工作区启用,关 = 停用;请求绑定发起时的工作区。
+  // 进行中开关显示目标状态并带 disabled;失败回到原状态、卡片下方显示原因;成功与失败之后都重读一次 2.1。
+  // 回应到达时当前工作区已变:丢弃,不改开关、不显示错误、不重读(新工作区按它自己的读取显示)。
   const handleToggle = async (srv) => {
-    if (!srv) return;
+    const cwd = wsCwdRef.current;
+    if (!srv || !cwd) return;
     const { name } = srv;
+    const key = JSON.stringify([cwd, name]);
+    const enabled = wsDisabledSet.has(name); // 现在停着 → 这次是启用
+    setWsErrors((m) => omitKey(m, name));
+    setWsBusy((m) => ({ ...m, [key]: enabled }));
+    let failure = '';
+    try {
+      const sid = wsSessionRef.current;
+      const r = await fetch('/api/mcp-workspace', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cwd, ...(sid ? { sessionId: sid } : {}), name, enabled }),
+      });
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        failure = (typeof d.error === 'string' && d.error) || `HTTP ${r.status}`;
+      }
+    } catch (err) {
+      failure = err?.message || String(err);
+    }
+    if (!mounted.current) return;
+    setWsBusy((m) => omitKey(m, key));
+    if (wsCwdRef.current !== cwd) return;
+    if (failure) {
+      setWsErrors((m) => ({ ...m, [name]: `${enabled ? '启用失败' : '停用失败'}:${failure}` }));
+    } else {
+      setWsState((prev) => (prev?.cwd === cwd
+        ? { ...prev, disabled: enabled ? prev.disabled.filter((n) => n !== name) : [...prev.disabled.filter((n) => n !== name), name] }
+        : prev));
+    }
+    readWsState(cwd);
+  };
 
-    // Optimistic update — instant UI feedback
-    const newEnabled = srv.enabled === false;
-    setServers(prev => prev.map((s) => s.name === name ? { ...s, enabled: newEnabled } : s));
-    setToggling(name);
-
-    // Fire CLI in background — don't block UI
-    const endpoint = newEnabled
-      ? `/api/mcp/${encodeURIComponent(name)}/enable`
-      : `/api/mcp/${encodeURIComponent(name)}/disable`;
-
-    fetch(endpoint, { method: 'PUT' })
-      .then(res => {
-        if (!res.ok) return res.json().then(e => { throw new Error(e.error); });
-      })
-      .catch(err => {
-        // Revert on failure
-        console.error('Toggle failed:', err);
-        setServers(prev => prev.map((s) => s.name === name ? { ...s, enabled: !newEnabled } : s));
-      })
-      .finally(() => setToggling(null));
+  // r230:「⋯」→「在所有工作区停用」(enable=false,先确认)与卡片上的「恢复」(enable=true):现有 /disable、/enable
+  // (接口 2.4,行为不变),不需要当前工作区。成功后按结果改本地列表,先作废在路上的读取,免得旧结果盖回来;
+  // 不整表重读:缓存作废后的普通读取只有配置文件里的服务器,插件带的要等健康检查补,重读会让它们暂时消失。
+  // 失败:卡片下方显示原因,再重读一次列表。
+  const handleAllWorkspaces = async (srv, enable) => {
+    if (!srv || allBusy) return;
+    const { name } = srv;
+    setMoreOpen(null);
+    if (!enable) {
+      const ok = await confirmDialog(
+        `在所有工作区停用「${srv.label || name}」?\n\n会把它从命令行配置里移除(配置存进界面停用表),所有工作区与终端都不再加载;之后可在这里一键恢复。`,
+        { danger: true, confirmText: '停用' },
+      );
+      if (!ok || !mounted.current) return;
+    }
+    setWsErrors((m) => omitKey(m, name));
+    setAllBusy(name);
+    try {
+      const r = await fetch(`/api/mcp/${encodeURIComponent(name)}/${enable ? 'enable' : 'disable'}`, { method: 'PUT' });
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        throw new Error((typeof d.error === 'string' && d.error) || `HTTP ${r.status}`);
+      }
+      if (mounted.current) {
+        fetchGate.current.invalidate();
+        setServers((prev) => prev.map((s) => (s.name === name ? { ...s, enabled: enable } : s)));
+      }
+    } catch (err) {
+      if (mounted.current) {
+        setWsErrors((m) => ({ ...m, [name]: `${enable ? '启用失败' : '停用失败'}:${err?.message || String(err)}` }));
+        reloadAfterChange(true);
+      }
+    } finally {
+      if (mounted.current) setAllBusy(null);
+    }
   };
 
   // OAuth 登录:执行 claude mcp login,会打开系统浏览器完成授权;进行中按钮转 spinner,
@@ -431,6 +583,36 @@ export function MCPPanel() {
   // stable). Re-sorts automatically when a toggle flips `enabled` in state.
   const byEnabled = (a, b) => (a.enabled === false ? 1 : 0) - (b.enabled === false ? 1 : 0);
   const sortedServers = [...servers].sort(byEnabled);
+  // r230:这个工作区的 .mcp.json(「项目」)、local 范围(「本地」)服务器,以及运行中会话给出的插件服务器(「插件」),
+  // 全局列表里没有的单独成卡,只有工作区开关(接口文件第三节)。
+  const globalNames = new Set(servers.map((s) => s.name));
+  const wsExtras = wsReady
+    ? wsState.servers
+      .filter((x) => !globalNames.has(x.name))
+      .map((x) => ({ name: x.name, status: x.status, tag: x.name.startsWith('plugin:') ? '插件' : ownGet(WS_SCOPE_TAG, x.scope) }))
+      .filter((x) => x.tag)
+    : [];
+  // user 范围(有「⋯」菜单):全局列表里从命令行配置顶层读到的,或界面停用表里记着 user 范围、刚在这里恢复的。
+  const isUserScope = (srv) => srv.source === 'config'
+    || (!srv.source && !!srv.disabledConfig && (srv.disabledConfig.scope || 'user') === 'user');
+  // 工作区开关:没有当前工作区或这个工作区的状态还没读到时置灰不可点;进行中也带 disabled。
+  const wsToggleFor = (srv) => {
+    const on = wsEnabledOf(srv.name);
+    return (
+      <Toggle
+        enabled={on}
+        loading={!wsReady || wsPendingOf(srv.name) !== undefined}
+        onToggle={() => handleToggle(srv)}
+        testId="mcp-ws-toggle"
+        ariaChecked
+        title={!wsCwd ? WS_NO_CWD_HINT : on ? WS_TITLE_ON : WS_TITLE_OFF}
+      />
+    );
+  };
+  const wsErrorLine = (name) => {
+    const text = ownGet(wsErrors, name);
+    return text ? <div data-testid="mcp-toggle-error" className="mt-1 px-1 text-[10.5px] text-error font-body leading-snug break-all">{text}</div> : null;
+  };
   // r150 E2:账号同步的插件(Claude CLI 从 claude.ai 账号同步到本机的,后端标 source: 'synced')单独成组。
   // 它们不是在本机安装的:只给停用 / 启用,不给卸载、更新、查看内容(这三样都按 installed_plugins.json 工作)。
   const isSyncedPlugin = (p) => p?.source === 'synced';
@@ -592,7 +774,7 @@ export function MCPPanel() {
       {/* CQ批次4:刷新按钮移到顶部(原来在最底部要滚到底才点得到)。强制 ?fresh=1 重读 ~/.claude.json。 */}
       <div className="flex items-center justify-between -mb-1">
         <h2 className="text-[11px] font-medium uppercase tracking-widest text-ink-faint font-body">MCP / 插件</h2>
-        <button onClick={() => fetchData(false, true)} title="刷新(重读配置，看到刚用 claude mcp add / plugin install 添加的项)"
+        <button onClick={() => { fetchData(false, true); if (wsCwd) readWsState(wsCwd); }} title="刷新(重读配置，看到刚用 claude mcp add / plugin install 添加的项)"
           className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors">
           <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />刷新
         </button>
@@ -649,19 +831,32 @@ export function MCPPanel() {
             <Plus size={11} />添加
           </button>
         </h3>
+        {/* r230:没有当前工作区时开关置灰,列表上方同一句提示;读不出这个工作区的停用状态时显示原因 */}
+        {!wsCwd && (
+          <div className="text-[10.5px] text-ink-faint font-body leading-snug border border-canvas-deep bg-canvas rounded px-2 py-1.5 mb-2">{WS_NO_CWD_HINT}</div>
+        )}
+        {wsReady && wsState.error && (
+          <div className="text-[10.5px] font-body leading-snug border rounded px-2 py-1.5 mb-2 break-all text-amber-700 border-amber-500/30 bg-amber-500/10">{wsState.error}</div>
+        )}
         <ComputerUseCard onChanged={() => reloadAfterChange()} />
-        {servers.length > 0 ? (
+        {servers.length > 0 || wsExtras.length > 0 ? (
           <div className="space-y-2">
             {sortedServers.map((srv) => {
-              const disabled = srv.enabled === false;
+              // allOff:已在所有工作区停用(界面停用表里有),没有工作区开关、改给「恢复」;
+              // disabled:这个工作区不会加载它(两种停用之一),卡片半透明照旧。
+              const allOff = srv.enabled === false;
+              const wsOn = wsEnabledOf(srv.name);
+              const disabled = allOff || !wsOn;
+              const userScope = !allOff && isUserScope(srv);
               // 未连接且内置目录声明了该 server 需要的 env → 行内提示缺什么、去哪填。
               // 列表数据只有 env 键名没有值,故按目录声明提示"可能缺"而非断言。
               const tplEnvKeys = (!disabled && srv.status === 'disconnected')
                 ? (findBuiltinMcp(srv.name)?.env || []).map((e) => e.k)
                 : [];
               return (
+                // 外层不透明:「⋯」菜单与失败提示放在卡片外,不跟着停用卡片一起变淡。
+                <div key={srv.name} className="relative">
                 <div
-                  key={srv.name}
                   className={`relative bg-canvas-warm border rounded-lg p-3 transition-all duration-150 ${
                     disabled ? 'border-ink-ghost/30 opacity-50' : 'border-canvas-deep'
                   }`}
@@ -698,9 +893,8 @@ export function MCPPanel() {
                       {!disabled && srv.status === 'disconnected' && (
                         <span className="text-[10px] text-error" title="未连接">✗</span>
                       )}
-                      {disabled && (
-                        <span className="text-[10px] text-ink-ghost" title="已禁用（CLI 不会启动此 MCP）">已禁用</span>
-                      )}
+                      {allOff && <span className="text-[10px] text-ink-ghost">已在所有工作区停用</span>}
+                      {!allOff && !wsOn && <span className="text-[10px] text-ink-ghost">在这个工作区已停用</span>}
                       {/* 退出登录:仅 http/sse(OAuth 型)已连接的服务器。stdio 无登录态不显示。 */}
                       {!disabled && srv.status === 'connected' && srv.transport !== 'stdio' && (
                         <button onClick={() => handleLogout(srv)} disabled={loggingOut === srv.name}
@@ -723,11 +917,21 @@ export function MCPPanel() {
                         className="p-1 rounded text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"><Pencil size={11} /></button>
                       <button onClick={() => handleDelete(srv)} title="删除"
                         className="p-1 rounded text-ink-faint hover:text-error hover:bg-canvas-warm transition-colors"><Trash2 size={11} /></button>
-                      <Toggle
-                        enabled={!disabled}
-                        loading={toggling === srv.name}
-                        onToggle={() => handleToggle(srv)}
-                      />
+                      {userScope && (
+                        <button data-testid="mcp-more" data-mcp-more-menu title="更多操作"
+                          onClick={() => setMoreOpen((cur) => (cur === srv.name ? null : srv.name))}
+                          className={`p-1 rounded transition-colors hover:bg-canvas-warm ${moreOpen === srv.name ? 'text-ink' : 'text-ink-faint hover:text-ink-muted'}`}>
+                          <MoreHorizontal size={11} />
+                        </button>
+                      )}
+                      {allOff ? (
+                        <button data-testid="mcp-restore" title="在所有工作区恢复:写回命令行配置"
+                          onClick={() => handleAllWorkspaces(srv, true)} disabled={allBusy === srv.name}
+                          className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-body bg-accent/10 text-accent hover:bg-accent/20 transition-colors disabled:opacity-60">
+                          {allBusy === srv.name && <RefreshCw size={10} className="animate-spin" />}
+                          恢复
+                        </button>
+                      ) : wsToggleFor(srv)}
                     </div>
                   </div>
                   <div className="text-[11px] text-ink-muted font-mono truncate">
@@ -743,6 +947,46 @@ export function MCPPanel() {
                       可能缺 {tplEnvKeys.join(' / ')},点编辑填写。
                     </div>
                   )}
+                </div>
+                {moreOpen === srv.name && userScope && (
+                  <div data-mcp-more-menu
+                    className="absolute right-2 top-9 z-[60] min-w-[148px] rounded-lg border border-canvas-deep bg-canvas shadow-popover py-1">
+                    <button onClick={() => handleAllWorkspaces(srv, false)} disabled={!!allBusy}
+                      className="w-full text-left px-3 py-1.5 text-[11px] font-body text-error hover:bg-error/10 transition-colors disabled:opacity-50">
+                      在所有工作区停用
+                    </button>
+                  </div>
+                )}
+                {wsErrorLine(srv.name)}
+                </div>
+              );
+            })}
+            {wsExtras.map((x) => {
+              const wsOn = wsEnabledOf(x.name);
+              return (
+                <div key={`ws:${x.name}`}>
+                  <div className={`relative bg-canvas-warm border rounded-lg p-3 transition-all duration-150 ${
+                    wsOn ? 'border-canvas-deep' : 'border-ink-ghost/30 opacity-50'
+                  }`}>
+                    <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        <Plug
+                          size={12}
+                          className={`shrink-0 ${!wsOn ? 'text-ink-ghost' : x.status === 'connected' ? 'text-success' : 'text-ink-faint'}`}
+                          aria-label="服务器图标"
+                        />
+                        <span className={`text-xs font-medium font-body truncate ${wsOn ? 'text-ink' : 'text-ink-faint line-through'}`} title={x.name}>
+                          {x.name}
+                        </span>
+                        <span className="shrink-0 text-[10px] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-body">{x.tag}</span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {!wsOn && <span className="text-[10px] text-ink-ghost">在这个工作区已停用</span>}
+                        {wsToggleFor(x)}
+                      </div>
+                    </div>
+                  </div>
+                  {wsErrorLine(x.name)}
                 </div>
               );
             })}
