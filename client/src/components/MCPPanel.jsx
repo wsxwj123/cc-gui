@@ -893,8 +893,6 @@ export function MCPPanel() {
                       {!disabled && srv.status === 'disconnected' && (
                         <span className="text-[10px] text-error" title="未连接">✗</span>
                       )}
-                      {allOff && <span className="text-[10px] text-ink-ghost">已在所有工作区停用</span>}
-                      {!allOff && !wsOn && <span className="text-[10px] text-ink-ghost">在这个工作区已停用</span>}
                       {/* 退出登录:仅 http/sse(OAuth 型)已连接的服务器。stdio 无登录态不显示。 */}
                       {!disabled && srv.status === 'connected' && srv.transport !== 'stdio' && (
                         <button onClick={() => handleLogout(srv)} disabled={loggingOut === srv.name}
@@ -934,6 +932,13 @@ export function MCPPanel() {
                       ) : wsToggleFor(srv)}
                     </div>
                   </div>
+                  {/* r230:停用徽章单独占名字下方一行。放进上面不收缩的操作组时,
+                      八个字的徽章会把左侧名字挤到看不见(名字区承担全部挤压)。 */}
+                  {disabled && (
+                    <div className="text-[10px] text-ink-ghost mb-1">
+                      {allOff ? '已在所有工作区停用' : '在这个工作区已停用'}
+                    </div>
+                  )}
                   <div className="text-[11px] text-ink-muted font-mono truncate">
                     {srv.command}{srv.args?.length > 0 ? ' ' + srv.args.join(' ') : ''}
                   </div>
@@ -981,10 +986,11 @@ export function MCPPanel() {
                         <span className="shrink-0 text-[10px] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-body">{x.tag}</span>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
-                        {!wsOn && <span className="text-[10px] text-ink-ghost">在这个工作区已停用</span>}
                         {wsToggleFor(x)}
                       </div>
                     </div>
+                    {/* 同上:停用徽章放名字下方一行,不与开关挤在同一行。 */}
+                    {!wsOn && <div className="text-[10px] text-ink-ghost mt-1">在这个工作区已停用</div>}
                   </div>
                   {wsErrorLine(x.name)}
                 </div>
