@@ -644,6 +644,330 @@ await check('C4 注入的 list:idle = 空闲且没被预订且仍能接新回合
   assert.notEqual(slots[0].compatKey, keyOf(), '其余进程保持过期');
 });
 
+// ── 第 4 项:toggleMcpInWorkspace、readWorkspaceMcpState、invalidateTools(方案 1.1–1.4;接口 2.1、2.2)──
+// 命令行写存档由桩模拟(cliWrite:按磁盘当前内容合并,只改这个工作区的停用名单);存档都在临时家目录,env 注入为空(不带 CLAUDE_CONFIG_DIR)。
+const TMSG = {
+  notFound: '这个工作区的命令行配置里没有这个 MCP 服务器;账号连接器带的服务器要在这个工作区有空闲的运行中会话时才能停用或启用',
+  pluginNotFound: '这个工作区的运行中会话里没有这个插件服务器;插件可能已停用或卸载',
+  needsSession: '插件带的服务器要在这个工作区有运行中的会话时才能停用或启用;先在这个工作区发一条消息再试',
+  sessionsBusy: '这个工作区的会话正在回复;插件带的服务器要等回复结束后才能停用或启用',
+  busy: '同时进行的停用或启用过多;稍后重试',
+  exited: '命令行进程在操作完成前退出,这个工作区的设置没有改',
+  unchanged: '命令行报告已完成,但读到的命令行配置没有变化;状态以重新读取为准',
+  unavailable: '找不到可用的 Claude Code 命令行,或命令行没有完成启动',
+  timeout: (s) => `操作超时(${s} 秒);状态以重新读取为准`,
+};
+function toggleFixture(n, disabled = []) {
+  const f = storeFixture(`t-${n}`);
+  f.store({ mcpServers: { S: stdioEntry('/opt/s') }, projects: { [f.ws]: { disabledMcpServers: disabled } } });
+  const file = path.join(f.home, '.claude.json');
+  f.disabled = () => JSON.parse(fs.readFileSync(file, 'utf-8')).projects?.[f.ws]?.disabledMcpServers || [];
+  f.cliWrite = (name, enabled) => {
+    const j = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    const p = ((j.projects ||= {})[f.ws] ||= {});
+    const set = new Set(p.disabledMcpServers || []);
+    if (enabled) set.delete(name); else set.add(name);
+    p.disabledMcpServers = [...set];
+    fs.writeFileSync(file, JSON.stringify(j));
+  };
+  return f;
+}
+/** 开发包桩(中和进程):事件按先后记进 events;toggle 决定回应;close() 后 closeDelayMs 进程才退出;exitAfterMs 到时自行退出。 */
+function makeToggleSdk(behavior = () => ({})) {
+  const calls = [];
+  const dead = new Set();
+  const events = [];
+  let nextPid = 61000;
+  function query({ prompt, options }) {
+    const rec = { prompt, options, pid: nextPid += 1 };
+    calls.push(rec);
+    events.push(`spawn:${rec.pid}`);
+    const b = behavior(rec) || {};
+    let endIter;
+    const iterEnd = new Promise((r) => { endIter = r; });
+    const die = () => { if (!dead.has(rec.pid)) { dead.add(rec.pid); events.push(`dead:${rec.pid}`); } endIter(); };
+    setImmediate(() => options.onProcessSpawned?.(rec.pid));
+    if (b.exitAfterMs !== undefined) setTimeout(die, b.exitAfterMs);
+    return {
+      initializationResult: () => (b.init ? b.init() : Promise.resolve(INIT)),
+      mcpServerStatus: async () => [],
+      toggleMcpServer: (name, enabled) => { events.push(`toggle:${rec.pid}`); return b.toggle ? b.toggle(name, enabled) : Promise.resolve(); },
+      close: () => { events.push(`close:${rec.pid}`); b.onClose?.(); setTimeout(die, b.closeDelayMs || 0); },
+      async* [Symbol.asyncIterator]() { await iterEnd; },
+    };
+  }
+  return { query, calls, dead, events };
+}
+/** 注入的 list 返回的运行中会话条目:toggle / status 决定回应,markSynced 记进 synced。 */
+function fakeSession(id, { idle = true, toggle, status } = {}, events = []) {
+  const e = { sessionId: id, idle, synced: [], calls: 0 };
+  e.query = {
+    toggleMcpServer: (name, enabled) => { e.calls += 1; events.push(`toggle:${id}`); return toggle ? toggle(name, enabled) : Promise.resolve(); },
+    mcpServerStatus: () => (status ? status() : Promise.resolve([])),
+  };
+  e.markSynced = (epoch) => { e.synced.push(epoch); events.push(`synced:${id}:${epoch}`); };
+  return e;
+}
+const triple = (e) => [e?.status, e?.code, e?.message];
+const writes = (f, delay = 0) => (n, en) => { setTimeout(() => f.cliWrite(n, en), delay); return new Promise(() => {}); };
+
+await check('D1 会话执行:存档写好即成功,不等回应(回应 5 秒后才来);不起进程;执行者在回应前改成新代数', async () => {
+  const f = toggleFixture('d1');
+  const sdk = makeToggleSdk();
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+  const a = fakeSession('A', { toggle: (n, en) => { setTimeout(() => f.cliWrite(n, en), 30); return new Promise((r) => setTimeout(r, 5000).unref()); } });
+  cat.setLiveQueryLookup({ list: () => [a], bumpMcpEpoch: () => 3 });
+  const t0 = Date.now();
+  const r = await cat.toggleMcpInWorkspace({ cwd: f.ws, sessionId: 'A', name: 'S', enabled: false });
+  const ms = Date.now() - t0;
+  assert.deepEqual(r, { ok: true, name: 'S', cwd: f.ws, enabled: false });
+  assert.ok(ms < 1000, `存档写好后应立即返回,实际 ${ms} ms`);
+  assert.deepEqual([f.disabled(), a.calls, a.synced, sdk.calls.length], [['S'], 1, [3], 0]);
+});
+
+await check('D2 会话回应成功而存档没变 → 换中和进程一次;中和进程也回应成功而存档没变 → 503 PROBE_CLOSED 乙(两段各等 1 秒),不加代数', async () => {
+  const f = toggleFixture('d2');
+  const sdk = makeToggleSdk();
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+  const a = fakeSession('A');
+  let bumps = 0;
+  cat.setLiveQueryLookup({ list: () => [a], bumpMcpEpoch: () => { bumps += 1; return 1; } });
+  const t0 = Date.now();
+  const e = await errOf(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false }));
+  const ms = Date.now() - t0;
+  assert.deepEqual(triple(e), [503, 'PROBE_CLOSED', TMSG.unchanged]);
+  assert.deepEqual([a.calls, sdk.calls.length, bumps, f.disabled()], [1, 1, 0, []]);
+  assert.ok(ms >= 1900 && ms < 4000, `两段各等 1 秒,实际 ${ms} ms`);
+});
+
+await check('D3 没有空闲会话 → 中和进程:strictMcpConfig + 空 mcpServers + 三层设置 + 命令行层设置;先回应后关进程,进程退出后才放开队列', async () => {
+  const f = toggleFixture('d3');
+  const sdk = makeToggleSdk(() => ({ closeDelayMs: 120, toggle: writes(f, 20) }));
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+  const busy = fakeSession('B', { idle: false });
+  cat.setLiveQueryLookup({ list: () => [busy], bumpMcpEpoch: () => 1 });
+  const p1 = cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false }).then((r) => { sdk.events.push('resolved:1'); return r; });
+  const p2 = cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'T.dot', enabled: false }).then((r) => { sdk.events.push('resolved:2'); return r; });
+  assert.deepEqual([(await p1).ok, (await p2).ok], [true, true]);
+  await sleep(250);
+  const o = sdk.calls[0].options;
+  assert.deepEqual([o.cwd, o.settingSources, o.strictMcpConfig, o.mcpServers, o.persistSession], [f.ws, ['user', 'project', 'local'], true, {}, false]);
+  assert.deepEqual(o.settings, { ...PROBE_SETTINGS, cleanupPeriodDays: 30 });
+  const [p1id, p2id] = sdk.calls.map((c) => c.pid);
+  const at = (s) => sdk.events.indexOf(s);
+  assert.ok(at(`toggle:${p1id}`) < at('resolved:1') && at('resolved:1') < at(`close:${p1id}`), sdk.events.join(' '));
+  assert.ok(at(`close:${p1id}`) < at(`dead:${p1id}`) && at(`dead:${p1id}`) < at(`spawn:${p2id}`), `第一个进程退出后才放开队列:${sdk.events.join(' ')}`);
+  assert.deepEqual([f.disabled(), busy.calls, cat._stats().write], [['S', 'T.dot'], 0, { running: 0, queued: 0 }]);
+});
+
+await check('D4 中和进程握手后、存档写好前退出 → 503 PROBE_CLOSED 甲;握手前退出、找不到命令行 → 503 CLI_UNAVAILABLE', async () => {
+  const f = toggleFixture('d4');
+  const run = (sdk, over = {}) => errOf(mk({ sdk, env: () => ({}), home: f.home, ...over }).cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false }));
+  assert.deepEqual(triple(await run(makeToggleSdk(() => ({ exitAfterMs: 80, toggle: () => new Promise(() => {}) })))), [503, 'PROBE_CLOSED', TMSG.exited]);
+  assert.deepEqual(triple(await run(makeToggleSdk(() => ({ exitAfterMs: 10, init: () => new Promise(() => {}) })))), [503, 'CLI_UNAVAILABLE', TMSG.unavailable]);
+  const sdk3 = makeToggleSdk();
+  assert.deepEqual([...triple(await run(sdk3, { resolveCli: () => null })), sdk3.calls.length], [503, 'CLI_UNAVAILABLE', TMSG.unavailable, 0]);
+  assert.deepEqual(f.disabled(), []);
+});
+
+await check('D5 插件服务器:没有会话 → 409 甲、都在回复 → 409 乙,都不起进程;会话回 Server not found → 404 乙;执行的会话途中退出 → 409 甲', async () => {
+  const f = toggleFixture('d5');
+  const P = 'plugin:r230plug:plug-srv';
+  const sdk = makeToggleSdk();
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+  let sessions = [];
+  cat.setLiveQueryLookup({ list: () => sessions, bumpMcpEpoch: () => 1 });
+  const run = () => errOf(cat.toggleMcpInWorkspace({ cwd: f.ws, name: P, enabled: false }));
+  assert.deepEqual(triple(await run()), [409, 'NEEDS_SESSION', TMSG.needsSession]);
+  sessions = [fakeSession('B1', { idle: false }), fakeSession('B2', { idle: false })];
+  assert.deepEqual(triple(await run()), [409, 'NEEDS_SESSION', TMSG.sessionsBusy]);
+  sessions = [fakeSession('A', { toggle: () => Promise.reject(new Error(`Server not found: ${P}`)) })];
+  assert.deepEqual(triple(await run()), [404, 'MCP_NOT_FOUND', TMSG.pluginNotFound]);
+  sessions = [fakeSession('G', { toggle: () => { setTimeout(() => { sessions = []; }, 30); return new Promise(() => {}); } })];
+  assert.deepEqual(triple(await run()), [409, 'NEEDS_SESSION', TMSG.needsSession]);
+  assert.deepEqual([sdk.calls.length, f.disabled()], [0, []]);
+});
+
+await check('D6 会话回 Server not found / 途中退出 → 换中和进程;中和进程回 Server not found → 404 甲;认不出的报错 → 502 带原文第一行(会话报的不换进程)', async () => {
+  const f = toggleFixture('d6');
+  let reply = (n) => Promise.reject(new Error(`Server not found: ${n}`));
+  const sdk = makeToggleSdk(() => ({ toggle: (n, en) => reply(n, en) }));
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home, toggleErrGraceMs: 100 });
+  let sessions = [fakeSession('A', { toggle: (n) => Promise.reject(new Error(`Server not found: ${n}`)) })];
+  cat.setLiveQueryLookup({ list: () => sessions, bumpMcpEpoch: () => 1 });
+  const run = (name) => errOf(cat.toggleMcpInWorkspace({ cwd: f.ws, name, enabled: false }));
+  assert.deepEqual([...triple(await run('no-such')), sessions[0].calls, sdk.calls.length], [404, 'MCP_NOT_FOUND', TMSG.notFound, 1, 1]);
+  const BEL = String.fromCharCode(7);
+  reply = () => Promise.reject(new Error(`MCP server u3 is blocked by${BEL} enterprise managed policy\nsecond line`));
+  sessions = [];
+  assert.deepEqual(triple(await run('u3')), [502, 'CLI_FAILED', '命令行执行失败:MCP server u3 is blocked by enterprise managed policy']);
+  reply = () => Promise.reject(new Error(`\n${'x'.repeat(300)}`));
+  assert.deepEqual(triple(await run('u4')), [502, 'CLI_FAILED', `命令行执行失败:${'x'.repeat(200)}`]);
+  sessions = [fakeSession('E', { toggle: () => Promise.reject(new Error('boom')) })];
+  const before = sdk.calls.length;
+  assert.deepEqual([...triple(await run('S')), sdk.calls.length - before], [502, 'CLI_FAILED', '命令行执行失败:boom', 0]);
+  reply = (n, en) => { f.cliWrite(n, en); return Promise.resolve(); };
+  sessions = [fakeSession('G', { toggle: () => { setTimeout(() => { sessions = []; }, 30); return new Promise(() => {}); } })];
+  assert.equal(await run('S'), null, '会话途中退出 → 中和进程完成');
+  assert.deepEqual([f.disabled(), sdk.calls.length - before], [['S'], 1]);
+});
+
+await check('D7 到总时限:中和进程先关、等它退出,最后回读 —— 关闭时写好 → 200,没写 → 504;会话执行到时限不关会话、回读决定', async () => {
+  const f = toggleFixture('d7');
+  let onClose = () => {};
+  const sdk = makeToggleSdk(() => ({ closeDelayMs: 60, toggle: () => new Promise(() => {}), onClose: () => onClose() }));
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home, toggleTimeoutMs: 600 });
+  let sessions = [];
+  cat.setLiveQueryLookup({ list: () => sessions, bumpMcpEpoch: () => 1 });
+  onClose = () => f.cliWrite('S', false);
+  const r1 = await cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false });
+  sdk.events.push('resolved');
+  const pid = sdk.calls[0].pid;
+  const at = (s) => sdk.events.indexOf(s);
+  assert.equal(r1.ok, true);
+  assert.ok(at(`close:${pid}`) < at(`dead:${pid}`) && at(`dead:${pid}`) < at('resolved'), `关进程、进程退出之后才回应:${sdk.events.join(' ')}`);
+  onClose = () => {};
+  const e2 = await errOf(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'T', enabled: false }));
+  assert.deepEqual(triple(e2), [504, 'CLI_TIMEOUT', TMSG.timeout(1)]);
+  const s = fakeSession('A', { toggle: () => new Promise(() => {}) });
+  sessions = [s];
+  const n = sdk.calls.length;
+  const e3 = await errOf(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'U', enabled: false }));
+  assert.deepEqual([...triple(e3), s.calls, sdk.calls.length - n, f.disabled()], [504, 'CLI_TIMEOUT', TMSG.timeout(1), 1, 0, ['S']]);
+});
+
+await check('D8 写队列:并发 1;排队已有 5 个时第 6 个 → 429 BUSY;排队中到总时限的移出队列回 504、不执行', async () => {
+  const f = toggleFixture('d8');
+  const sdk = makeToggleSdk(() => ({ closeDelayMs: 150, toggle: () => new Promise(() => {}) }));
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home, toggleTimeoutMs: 600 });
+  cat.setLiveQueryLookup({ list: () => [], bumpMcpEpoch: () => 1 });
+  const req = (n) => errOf(cat.toggleMcpInWorkspace({ cwd: f.ws, name: n, enabled: false }));
+  const first = req('S');
+  await sleep(20);
+  const queued = ['q1', 'q2', 'q3', 'q4', 'q5'].map(req);
+  await sleep(10);
+  assert.deepEqual(cat._stats().write, { running: 1, queued: 5 });
+  assert.deepEqual(triple(await req('q6')), [429, 'BUSY', TMSG.busy]);
+  const errs = await Promise.all(queued);
+  assert.deepEqual(errs.map((e) => [e?.status, e?.code]), Array(5).fill([504, 'CLI_TIMEOUT']));
+  assert.equal(cat._stats().write.queued, 0, '到时的已移出队列');
+  assert.deepEqual(triple(await first), [504, 'CLI_TIMEOUT', TMSG.timeout(1)]);
+  await sleep(80);
+  assert.deepEqual([sdk.calls.length, cat._stats().write], [1, { running: 0, queued: 0 }], '排队到时的没有执行');
+});
+
+await check('D9 成功收尾:代数加一、执行者在回应前改新代数;其余空闲会话在回应之后才调用,成功的改新代数、失败的保持过期,回复中的不调用;只作废这个工作区的工具清单缓存', async () => {
+  const f = toggleFixture('d9');
+  const ws2 = mkWs(f.home, 'w2');
+  const sdk = makeToggleSdk();
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+  const events = [];
+  const tools = () => Promise.resolve([{ name: 'S', status: 'connected', tools: [{ name: 't1' }] }]);
+  const a = fakeSession('A', { toggle: (n, en) => { f.cliWrite(n, en); return Promise.resolve(); }, status: tools }, events);
+  const b = fakeSession('B', { status: tools }, events);
+  const c = fakeSession('C', { idle: false }, events);
+  const x = fakeSession('X', { toggle: () => Promise.reject(new Error('boom')) }, events);
+  const o = fakeSession('O', { status: tools }, events);
+  const bumps = [];
+  cat.setLiveQueryLookup({
+    list: ({ cwd }) => (cwd === ws2 ? [o] : [a, b, c, x]),
+    bumpMcpEpoch: (cwd) => { bumps.push(cwd); events.push('bump'); return 7; },
+  });
+  await cat.readMcpTools({ cwd: f.ws, name: 'S' });
+  await cat.readMcpTools({ cwd: ws2, name: 'S' });
+  assert.equal((await cat.readMcpTools({ cwd: f.ws, name: 'S' })).native.origin, 'cache');
+  const r = await cat.toggleMcpInWorkspace({ cwd: f.ws, sessionId: 'A', name: 'S', enabled: false });
+  events.push('resolved');
+  await sleep(60);
+  assert.equal(r.ok, true);
+  assert.deepEqual(bumps, [f.ws]);
+  const at = (s) => events.indexOf(s);
+  assert.ok(at('bump') < at('synced:A:7') && at('synced:A:7') < at('resolved'), events.join(' '));
+  assert.ok(at('resolved') < at('toggle:B') && at('resolved') < at('toggle:X'), `其余空闲会话在回应之后才调用:${events.join(' ')}`);
+  assert.deepEqual([a.calls, a.synced, b.calls, b.synced, c.calls, x.synced, o.calls], [1, [7], 1, [7], 0, [], 0]);
+  assert.equal((await cat.readMcpTools({ cwd: f.ws, name: 'S' })).native.origin, 'session', '这个工作区的工具清单缓存已作废');
+  assert.equal((await cat.readMcpTools({ cwd: ws2, name: 'S' })).native.origin, 'cache', '别的工作区不动');
+  assert.equal(sdk.calls.length, 0);
+});
+
+await check('D10 存档已是目标状态:不发请求、不起进程,直接收尾(代数加一,空闲会话在回应之后同步);插件服务器没有会话也 200', async () => {
+  const f = toggleFixture('d10', ['S', 'plugin:p:s']);
+  const sdk = makeToggleSdk();
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+  const events = [];
+  let sessions = [fakeSession('A', {}, events)];
+  cat.setLiveQueryLookup({ list: () => sessions, bumpMcpEpoch: () => 4 });
+  const r = await cat.toggleMcpInWorkspace({ cwd: f.ws, sessionId: 'A', name: 'S', enabled: false });
+  events.push('resolved');
+  await sleep(30);
+  assert.deepEqual([r.ok, events], [true, ['resolved', 'toggle:A', 'synced:A:4']]);
+  sessions = [];
+  assert.equal((await cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'plugin:p:s', enabled: false })).ok, true);
+  assert.deepEqual([sdk.calls.length, f.disabled()], [0, ['S', 'plugin:p:s']]);
+});
+
+await check('D11 读状态:不起进程;停用名单读存档;servers = 存档 local + .mcp.json + 会话给的(剔除 sdk),状态取会话的;会话 1.5 秒不回 → live:false;存档读不出 → 200 带 error', async () => {
+  const f = storeFixture('d11');
+  f.store(`{"mcpServers":{"U":{"command":"/u"}},"projects":{${JSON.stringify(f.ws)}:{"disabledMcpServers":["U","l.dot","plugin:p:s","U","__proto__"],"mcpServers":{"l.dot":{},"__proto__":{},"constructor":{}}}}}`);
+  f.mcp({ mcpServers: { Q: {}, 'l.dot': {} } });
+  const sdk = makeToggleSdk();
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+  const local = (st = 'unknown') => [{ name: 'l.dot', scope: 'local', status: st }, { name: '__proto__', scope: 'local', status: 'unknown' }, { name: 'constructor', scope: 'local', status: 'unknown' }, { name: 'Q', scope: 'project', status: 'unknown' }];
+  assert.deepEqual(await cat.readWorkspaceMcpState({ cwd: f.ws }), { cwd: f.ws, live: false, disabled: ['U', 'l.dot', 'plugin:p:s', '__proto__'], servers: local(), error: null });
+  const statuses = [
+    { name: 'U', status: 'disabled', scope: 'user', source: 'user' }, { name: 'l.dot', status: 'connected', scope: 'local' },
+    { name: 'plugin:p:s', status: 'disabled', scope: 'dynamic', source: 'plugin' }, { name: 'sdk-srv', status: 'connected', source: 'sdk' }, { name: 'w', status: 'weird' },
+  ];
+  const fromSession = [{ name: 'U', scope: 'user', status: 'disabled' }, { name: 'plugin:p:s', scope: 'dynamic', status: 'disabled' }, { name: 'w', scope: null, status: 'unknown' }];
+  cat.setLiveQueryLookup({ list: () => [fakeSession('B', { idle: false, status: () => Promise.resolve(statuses) })] });
+  const r1 = await cat.readWorkspaceMcpState({ cwd: f.ws, sessionId: 'B' });
+  assert.deepEqual([r1.live, r1.servers], [true, [...local('connected'), ...fromSession]]);
+  cat.setLiveQueryLookup({ list: () => [fakeSession('H', { status: () => new Promise(() => {}) })] });
+  const t0 = Date.now();
+  const r2 = await cat.readWorkspaceMcpState({ cwd: f.ws });
+  const ms = Date.now() - t0;
+  assert.deepEqual([r2.live, r2.servers], [false, local()]);
+  assert.ok(ms >= 1400 && ms < 2500, `会话不回时等 1.5 秒,实际 ${ms} ms`);
+  cat.setLiveQueryLookup({ list: () => [fakeSession('R', { status: () => Promise.reject(new Error('closed')) })] });
+  assert.equal((await cat.readWorkspaceMcpState({ cwd: f.ws })).live, false);
+  f.store('{broken');
+  cat.setLiveQueryLookup({ list: () => [fakeSession('B', { status: () => Promise.resolve(statuses) })] });
+  const r3 = await cat.readWorkspaceMcpState({ cwd: f.ws });
+  const onlySession = [fromSession[0], { name: 'l.dot', scope: 'local', status: 'connected' }, ...fromSession.slice(1)];
+  assert.deepEqual([r3.live, r3.disabled, r3.servers, r3.error], [true, [], onlySession, { code: 'STORE_UNREADABLE', message: MSG.store }]);
+  const bad = async (args) => triple(await errOf(cat.readWorkspaceMcpState(args)));
+  assert.deepEqual(await bad({}), [400, 'INVALID_INPUT', '缺少工作区路径(cwd)']);
+  assert.deepEqual(await bad({ cwd: 'rel/w' }), [400, 'INVALID_INPUT', '工作区路径不可用']);
+  assert.deepEqual(await bad({ cwd: path.join(f.ws, 'nope') }), [400, 'INVALID_INPUT', '工作区路径不可用']);
+  assert.equal(sdk.calls.length, 0, '读状态不起进程');
+});
+
+await check('D12 入参:名字不合规 / 缺 cwd / cwd 不可用 / enabled 不是布尔 → 400(先名字、再 cwd、后 enabled);存档读不出 → 503,不调会话、不起进程;__proto__、constructor 按普通名字停用 / 启用', async () => {
+  const f = toggleFixture('d12', ['constructor']);
+  const sdk = makeToggleSdk(() => ({ toggle: (n, en) => { f.cliWrite(n, en); return Promise.resolve(); } }));
+  const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+  const a = fakeSession('A', { idle: false });
+  cat.setLiveQueryLookup({ list: () => [a], bumpMcpEpoch: () => 1 });
+  const bad = async (args) => triple(await errOf(cat.toggleMcpInWorkspace(args)));
+  const NAME = [400, 'INVALID_INPUT', 'MCP 服务器名不合规'];
+  for (const name of ['a;b', 'x'.repeat(129), '', 42, undefined]) assert.deepEqual(await bad({ cwd: f.ws, name, enabled: false }), NAME);
+  assert.deepEqual(await bad({ cwd: 'rel', name: 'a;b', enabled: 1 }), NAME, '先查名字');
+  assert.deepEqual(await bad({ name: 'S', enabled: 1 }), [400, 'INVALID_INPUT', '缺少工作区路径(cwd)']);
+  for (const cwd of ['rel/w', path.join(f.ws, 'nope'), ['x']]) assert.deepEqual(await bad({ cwd, name: 'S', enabled: 1 }), [400, 'INVALID_INPUT', '工作区路径不可用']);
+  for (const enabled of ['false', 0, null, undefined]) assert.deepEqual(await bad({ cwd: f.ws, name: 'S', enabled }), [400, 'INVALID_INPUT', 'enabled 必须是 true 或 false']);
+  assert.deepEqual((await cat.toggleMcpInWorkspace({ cwd: f.ws, name: '__proto__', enabled: false })).ok, true);
+  assert.deepEqual((await cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'constructor', enabled: true })).ok, true);
+  assert.deepEqual(f.disabled(), ['__proto__']);
+  const g = toggleFixture('d12b');
+  g.store('{broken');
+  const sdk2 = makeToggleSdk();
+  const t = mk({ sdk: sdk2, env: () => ({}), home: g.home });
+  const s = fakeSession('S1');
+  t.cat.setLiveQueryLookup({ list: () => [s] });
+  const e = await errOf(t.cat.toggleMcpInWorkspace({ cwd: g.ws, name: 'S', enabled: false }));
+  assert.deepEqual([...triple(e), s.calls, sdk2.calls.length], [503, 'STORE_UNREADABLE', MSG.store, 0, 0]);
+});
+
 for (const [k, v] of Object.entries(SAVED)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
 console.log(`check-r230-mcp-toggle: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

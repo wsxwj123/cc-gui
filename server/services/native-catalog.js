@@ -1,8 +1,12 @@
+// 四个列表的原生读取 + MCP 服务器按工作区停用 / 启用。
 // r229:扩展信息的四个列表改读命令行原生(方案 1.1–1.9、第 3 节错误契约;对外契约见 .devflow/r229-native-lists-接口.md)。
 //   readCommands  斜杠命令:清单进程的命令 + 活会话进程里的 MCP 提示命令(只在带 sessionId、该会话进程在跑且工作区相同时)。
 //   readAgents    子代理:清单进程的代理 + 个人目录文件(来源按 frontmatter 的 name 查表推导)。
 //   readMcpTools  一个 MCP 服务器的工具清单:先借活会话的 mcpServerStatus(),否则起工具清单进程、只放行这一个服务器。
 //   readPluginDetails  插件内容:`claude plugin details -- <名字>`,不经 shell、Windows 上也不经 cmd.exe。
+//   toggleMcpInWorkspace  r230:MCP 服务器按工作区停用 / 启用。调命令行原生 toggleMcpServer(空闲的运行中会话,没有就起
+//                         不加载任何 MCP 服务器的中和进程),成败以回读命令行配置为准;所有工作区共用一条写队列。
+//   readWorkspaceMcpState r230:面板读这个工作区的停用名单(命令行配置)与连接状态(借运行中会话),不起进程。
 // 清单进程 / 工具清单进程:开发包 query(),输入流一条消息都不推(不发对话请求、不花钱),persistSession:false(不写会话记录),
 // 命令行层设置挡住钩子与「设置里写命令」的键(PROBE_SETTINGS),并固定会话记录保留天数(probeSettings);
 // 读完即关,超时或出错后进程连同子进程一并结束。
@@ -72,7 +76,7 @@ export function cliConfigDir(env, home) {
 const HTTP_STATUS = Object.freeze({
   INVALID_INPUT: 400, CLI_UNAVAILABLE: 503, CLI_TOO_OLD: 503, CLI_TIMEOUT: 504, PROBE_CLOSED: 503,
   BUSY: 429, MCP_NOT_FOUND: 404, PLUGIN_NOT_FOUND: 404, CLI_FAILED: 502,
-  MCP_NAME_UNSUPPORTED: 409, STORE_UNREADABLE: 503,
+  MCP_NAME_UNSUPPORTED: 409, STORE_UNREADABLE: 503, NEEDS_SESSION: 409,
 });
 const MESSAGES = Object.freeze({
   INVALID_INPUT: '输入不合规',
@@ -95,6 +99,22 @@ const NAME_UNSUPPORTED = Object.freeze({
 });
 // 命令行放行名单(allowedMcpServers 的 serverName)接受的名字;不合的按启动命令放行(E4)
 const ALLOW_NAME_RE = /^[A-Za-z0-9_-]+$/;
+// r230 接口 2.2:按工作区停用 / 启用的服务器名规则,与 routes/mcp.js 的 NAME_RE 相同(1–128 个字符;空格是账号连接器名字里有的)
+const TOGGLE_NAME_RE = /^[A-Za-z0-9_.:@/ -]{1,128}$/;
+// r230 接口 2.2 的错误文案(超时文案按时限算,见 toggleTimeoutError;找不到命令行等沿用 MESSAGES)
+const TOGGLE_MSG = Object.freeze({
+  notFound: '这个工作区的命令行配置里没有这个 MCP 服务器;账号连接器带的服务器要在这个工作区有空闲的运行中会话时才能停用或启用',
+  pluginNotFound: '这个工作区的运行中会话里没有这个插件服务器;插件可能已停用或卸载',
+  needsSession: '插件带的服务器要在这个工作区有运行中的会话时才能停用或启用;先在这个工作区发一条消息再试',
+  sessionsBusy: '这个工作区的会话正在回复;插件带的服务器要等回复结束后才能停用或启用',
+  busy: '同时进行的停用或启用过多;稍后重试',
+  exited: '命令行进程在操作完成前退出,这个工作区的设置没有改',
+  unchanged: '命令行报告已完成,但读到的命令行配置没有变化;状态以重新读取为准',
+});
+// 命令行对不认识的服务器名回的报错(E1:`Server not found: <名字>`)
+const SERVER_NOT_FOUND_RE = /server not found/i;
+// 面板读状态时取会话给的这几种连接状态,其余按 unknown
+const LIVE_STATUSES = new Set(['connected', 'failed', 'needs-auth', 'pending', 'disabled']);
 // 第 3 节表第 2–6 行:有旧值时改回旧值 + stale + error
 const STALE_OK = new Set(['CLI_UNAVAILABLE', 'CLI_TOO_OLD', 'CLI_TIMEOUT', 'PROBE_CLOSED', 'BUSY', 'CLI_FAILED']);
 const FAILED_NO_REASON = '连接失败,命令行没有给出原因';
@@ -273,11 +293,21 @@ export function createNativeCatalog(overrides = {}) {
     toolsMax: 2,
     pluginMax: 2,
     queueMax: 20,
+    // r230 按工作区停用 / 启用(方案 1.1、1.3、1.4)
+    toggleTimeoutMs: 15000, // 总时限,含排队
+    toggleQueueMax: 5,
+    togglePollMs: 50, // 发出请求后回读命令行配置的间隔
+    toggleErrGraceMs: 300, // 回应报错后再等这么久,配置仍不是目标状态才算失败
+    toggleOkGraceMs: 1000, // 回应成功后再等这么久,配置仍不是目标状态才算失败
+    toggleSyncMs: 3000, // 回应之后同步其余空闲会话,每个的上限
+    stateTimeoutMs: 1500, // 面板读状态时借会话读连接状态的上限
     ...overrides,
   };
   const catalogLimiter = makeLimiter(d.catalogMax, d.queueMax, d.now);
   const toolsLimiter = makeLimiter(d.toolsMax, d.queueMax, d.now);
   const pluginLimiter = makeLimiter(d.pluginMax, d.queueMax, d.now);
+  // 停用 / 启用共用一条写队列(并发 1):命令行配置 .claude.json 是所有工作区共用的一个文件(方案 1.3)
+  const writeLimiter = makeLimiter(1, d.toggleQueueMax, d.now);
   const ownPids = new Set();
   const catalog = new Map(); // 工作区(或中立目录)→ { value, at, fp, inflight }
   const toolsCache = new Map(); // `${工作区}\0${服务器}` → { value, at, expired }
@@ -1011,7 +1041,232 @@ export function createNativeCatalog(overrides = {}) {
     }
   }
 
+  // ── MCP 服务器按工作区停用 / 启用(r230 方案 1.1–1.4;接口 2.1、2.2)──────────────────────────────────
+  // 写入一律调命令行原生 toggleMcpServer,成败以回读命令行配置(存档)为准:回应时刻与落盘时刻不一致(R1、R2b),
+  // 只看回应会把已写入的当成失败、把没写入的当成成功。命令行写存档时按磁盘当前内容合并(R3),任何进程都可以当执行者。
+  const toggleTimeoutError = () => new CatalogError('CLI_TIMEOUT', `操作超时(${Math.round(d.toggleTimeoutMs / 1000)} 秒);状态以重新读取为准`);
+  const errText = (err) => String(err?.message ?? err ?? '');
+  // 进程是否已退出:知道进程号时以进程是否还在为准(关闭后开发包的消息流先结束,命令行可能还在等 MCP 子进程);不知道时看消息流
+  const runExited = (run) => (run.pid ? !d.alive(run.pid) : run.ended);
+
+  /** 存档里这个工作区的停用名单是否已是目标状态。读不出按「不是」:命令行写到一半时可能读到半截文件,下一次再读。 */
+  async function storeAtTarget(ws, name, enabled) {
+    let store;
+    try { store = await readStoredMcpConfig(ws); } catch { return false; }
+    if (store.unreadable) return false;
+    return store.disabled.includes(name) !== enabled;
+  }
+
+  /**
+   * 在一个执行者上发 toggleMcpServer 并回读存档(方案 1.1 第 3 步):每 togglePollMs 回读一次,变成目标状态即成功,不等回应
+   * (启用慢服务器时回应要等连接结果)。回应报错后 toggleErrGraceMs、回应成功后 toggleOkGraceMs 仍不是目标状态 → 失败;
+   * 执行者途中退出(gone)→ 再回读一次;到总时限 → timeout。退出排在回应前面判断:退出后的回应不可信。
+   * 返回 { ok: true } 或 { ok: false, kind: 'error' | 'unchanged' | 'exited' | 'timeout', err }。
+   */
+  async function attemptToggle(q, { ws, name, enabled, deadline, gone }) {
+    const resp = { done: false, err: null, at: 0 };
+    let req;
+    try { req = Promise.resolve(q.toggleMcpServer(name, enabled)); } catch (e) { req = Promise.reject(e); }
+    req.then(() => { resp.done = true; resp.at = d.now(); }, (e) => { resp.done = true; resp.err = e ?? new Error(''); resp.at = d.now(); });
+    for (;;) {
+      if (await storeAtTarget(ws, name, enabled)) return { ok: true };
+      if (gone()) return (await storeAtTarget(ws, name, enabled)) ? { ok: true } : { ok: false, kind: 'exited' };
+      if (resp.done && d.now() - resp.at >= (resp.err ? d.toggleErrGraceMs : d.toggleOkGraceMs)) {
+        return resp.err ? { ok: false, kind: 'error', err: resp.err } : { ok: false, kind: 'unchanged' };
+      }
+      const wait = Math.min(d.togglePollMs, deadline - d.now());
+      if (wait <= 0) return { ok: false, kind: 'timeout' };
+      await sleep(wait);
+    }
+  }
+
+  /** 失败结果 → 对外错误(接口 2.2)。插件服务器只走会话这条路;其余到这里时执行者是中和进程(会话失败已换过一次)。 */
+  function toggleError(r, isPlugin) {
+    if (r.kind === 'exited') {
+      return isPlugin ? new CatalogError('NEEDS_SESSION', TOGGLE_MSG.needsSession) : new CatalogError('PROBE_CLOSED', TOGGLE_MSG.exited);
+    }
+    if (r.kind === 'unchanged') return new CatalogError('PROBE_CLOSED', TOGGLE_MSG.unchanged);
+    const text = errText(r.err);
+    if (SERVER_NOT_FOUND_RE.test(text)) return new CatalogError('MCP_NOT_FOUND', isPlugin ? TOGGLE_MSG.pluginNotFound : TOGGLE_MSG.notFound);
+    // 认不出的报错一律 502 带原文第一行(不按子串判断版本过旧)
+    const first = text.split(/\r?\n/).find((line) => line.trim()) || '';
+    return new CatalogError('CLI_FAILED', `命令行执行失败:${cleanText(first, 200)}`);
+  }
+
+  /** 关中和进程并等它退出(Windows 先杀树;否则 closeGraceMs 后仍在由 watchExit 杀树),最长等 closeGraceMs + 10 秒。 */
+  async function closeAndWait(run) {
+    closeRun(run, { treeFirst: d.platform === 'win32' });
+    const until = d.now() + d.closeGraceMs + 10000;
+    while (!runExited(run) && d.now() < until) await sleep(50);
+  }
+
+  /**
+   * 中和进程执行(方案 1.1 第 2、5、6 步):不加载任何 MCP 服务器(strictMcpConfig + 空 mcpServers;停用时不执行任何服务器命令,
+   * 启用时命令行把目标启动一次、随进程结束)。进程登记进 after:成败定下、回应之后在队列内关闭并等它退出。
+   * 握手前退出 → CLI_UNAVAILABLE;握手后存档写好前退出 → PROBE_CLOSED 甲;到总时限 → 先关进程、等退出,最后回读决定成败。
+   */
+  async function toggleViaNeutral(job, after) {
+    const cli = safeResolveCli();
+    if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
+    const run = launch({ cli, cwd: job.ws, settingSources: ['user', 'project', 'local'], settings: await probeSettings(), noMcp: true });
+    after.push(() => closeAndWait(run));
+    let r;
+    try {
+      await awaitHandshake(run, job.deadline, d.toggleTimeoutMs);
+      r = await attemptToggle(run.q, { ...job, gone: () => run.ended || runExited(run) });
+    } catch (err) {
+      if (err?.code !== 'CLI_TIMEOUT') throw err;
+      r = { ok: false, kind: 'timeout' };
+    }
+    if (r.ok) return;
+    if (r.kind !== 'timeout') throw toggleError(r, false);
+    // 写存档发生在连接服务器之前,被关之前可能已写入(R1):关完再回读
+    await closeAndWait(run);
+    if (!(await storeAtTarget(job.ws, job.name, job.enabled))) throw toggleTimeoutError();
+  }
+
+  /** 回应之后、仍占着写队列:对这个工作区其余空闲会话并行发同一请求(各 toggleSyncMs 上限),回应成功的改成新代数,其余保持过期。 */
+  async function syncIdleSessions({ ws, sessionId, name, enabled }, epoch, skipQuery) {
+    const others = liveEntries({ sessionId, cwd: ws }).filter((e) => e?.idle && e.query && e.query !== skipQuery);
+    await Promise.all(others.map(async (e) => {
+      let req;
+      try { req = Promise.resolve(e.query.toggleMcpServer(name, enabled)); } catch (err) { req = Promise.reject(err); }
+      const ok = await raceTimeout(req.then(() => true, () => false), d.toggleSyncMs);
+      if (ok === true) {
+        if (epoch !== null) { try { e.markSynced?.(epoch); } catch { /* 改不了就保持过期 */ } }
+        return;
+      }
+      console.warn('[native-catalog] 按工作区停用 / 启用后同步一个空闲会话没有成功;它的下一条消息会重开进程');
+    }));
+  }
+
+  /** 写队列里执行一次停用 / 启用(方案 1.1 第 1–8 步)。成功返回接口 2.2 的 200 正文;回应之后要做的事放进 after。 */
+  async function runToggle(job, after) {
+    const { ws, sessionId, name, enabled } = job;
+    const isPlugin = name.startsWith('plugin:');
+    const store = await readStoredMcpConfig(ws);
+    if (store.unreadable) throw new CatalogError('STORE_UNREADABLE');
+    let doneBy = null; // 执行成功的会话:收尾时改成新代数,不再重发
+    // 存档已是目标状态 → 不发请求,直接收尾(运行中会话可能与存档不一致,照样同步)
+    if (store.disabled.includes(name) === enabled) {
+      const entries = liveEntries({ sessionId, cwd: ws });
+      const session = entries.find((e) => e?.idle && e.query); // 会话号对应的排第一
+      let viaNeutral = !session;
+      if (session) {
+        const gone = () => !liveEntries({ sessionId, cwd: ws }).some((e) => e?.query === session.query);
+        const r = await attemptToggle(session.query, { ...job, gone });
+        if (r.ok) doneBy = session;
+        else if (r.kind === 'timeout') {
+          // 不关会话,最后回读一次。回应没到,不知道会话里的状态,不改它的代数(收尾时与其余空闲会话一起同步)
+          if (!(await storeAtTarget(ws, name, enabled))) throw toggleTimeoutError();
+        } else if (!isPlugin && (r.kind !== 'error' || SERVER_NOT_FOUND_RE.test(errText(r.err)))) {
+          // 会话不认识它(开启后才加的)、途中退出、回应成功而存档没变:改走中和进程,整个请求只换一次
+          viaNeutral = true;
+        } else throw toggleError(r, isPlugin);
+      } else if (isPlugin) {
+        // 插件服务器在中和进程里 Server not found(E1),只能在会话里执行,不起进程
+        throw new CatalogError('NEEDS_SESSION', entries.length ? TOGGLE_MSG.sessionsBusy : TOGGLE_MSG.needsSession);
+      }
+      if (viaNeutral) await toggleViaNeutral(job, after);
+    }
+    // 收尾(成功,第 7 步):这个工作区的 MCP 代数加一,所有现存进程的兼容键随即过期;执行者改成新代数;作废工具清单缓存
+    let epoch = null;
+    try { epoch = lookup.bumpMcpEpoch(ws); } catch { epoch = null; }
+    if (!Number.isSafeInteger(epoch)) epoch = null;
+    if (doneBy && epoch !== null) { try { doneBy.markSynced?.(epoch); } catch { /* 保持过期 */ } }
+    invalidateTools(ws);
+    after.push(() => syncIdleSessions(job, epoch, doneBy?.query));
+    return { ok: true, name, cwd: ws, enabled };
+  }
+
+  /**
+   * 在这个工作区停用(enabled:false)/ 启用(true)一个 MCP 服务器(接口 2.2)。成功 → { ok: true, name, cwd, enabled },
+   * 表示命令行配置里这个工作区的停用名单已是目标状态(启用不代表连上);出错抛 CatalogError。
+   * 总时限 toggleTimeoutMs(含排队);排队中到时的移出队列(504),队满 429。先回应,之后关中和进程、同步其余空闲会话,
+   * 都结束后才放开队列。不动界面停用表、不 touch 全局换代戳、不清全局列表缓存。
+   */
+  async function toggleMcpInWorkspace({ cwd, sessionId, name, enabled } = {}) {
+    const deadline = d.now() + d.toggleTimeoutMs;
+    if (typeof name !== 'string' || !TOGGLE_NAME_RE.test(name)) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
+    if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
+    const c = checkCwd(cwd);
+    if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
+    if (typeof enabled !== 'boolean') throw new CatalogError('INVALID_INPUT', 'enabled 必须是 true 或 false');
+    const release = await writeLimiter.acquire(deadline).catch((e) => {
+      if (e?.code === 'BUSY') throw new CatalogError('BUSY', TOGGLE_MSG.busy);
+      throw e?.code === 'CLI_TIMEOUT' ? toggleTimeoutError() : e;
+    });
+    const after = [];
+    let result = null;
+    let failure = null;
+    try {
+      result = await runToggle({ ws: c.cwd, sessionId: typeof sessionId === 'string' && sessionId ? sessionId : null, name, enabled, deadline }, after);
+    } catch (err) { failure = asCatalogError(err); }
+    // 先回应:调用方在微任务里拿到结果;下一个宏任务起才关中和进程、同步其余会话,都结束后放开队列
+    sleep(0).then(() => Promise.allSettled(after.map((fn) => Promise.resolve().then(fn)))).finally(release);
+    if (failure) throw failure;
+    return result;
+  }
+
+  /** 借这个工作区的运行中会话(不要求空闲,会话号对应的优先)读连接状态,上限 stateTimeoutMs;取不到(没有、超时、出错)→ null。 */
+  async function liveServerStatus(ws, sessionId) {
+    const q = findLive({ sessionId, cwd: ws });
+    if (!q) return null;
+    let req;
+    try { req = Promise.resolve(q.mcpServerStatus()); } catch { return null; }
+    const r = await raceTimeout(req.then((v) => v, () => null), d.stateTimeoutMs);
+    return Array.isArray(r) ? r : null;
+  }
+
+  /**
+   * 面板读这个工作区的 MCP 状态(接口 2.1)→ { cwd, live, disabled, servers, error }。不进写队列、不起任何命令行进程。
+   * 停用名单一律读存档;servers = 存档里这个工作区 local 的名字 + <工作区>/.mcp.json 的名字,借到会话时并入会话给出的
+   * (剔除 source 为 sdk 的),只取 scope 与连接状态。会话只提供连接状态,不决定开关的开合。存档读不出 → 200 带 error。
+   */
+  async function readWorkspaceMcpState({ cwd, sessionId } = {}) {
+    if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
+    const c = checkCwd(cwd);
+    if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
+    const ws = c.cwd;
+    const [store, live] = await Promise.all([
+      readStoredMcpConfig(ws).catch(() => ({ unreadable: true })),
+      liveServerStatus(ws, typeof sessionId === 'string' && sessionId ? sessionId : null),
+    ]);
+    const liveByName = new Map();
+    for (const s of live || []) {
+      if (!s || typeof s.name !== 'string' || !s.name || s.source === 'sdk' || liveByName.has(s.name)) continue;
+      liveByName.set(s.name, s);
+    }
+    const statusOf = (n) => (liveByName.has(n) && LIVE_STATUSES.has(liveByName.get(n).status) ? liveByName.get(n).status : 'unknown');
+    const servers = [];
+    const seen = new Set();
+    const add = (n, scope) => {
+      if (typeof n !== 'string' || !n || seen.has(n)) return;
+      seen.add(n);
+      servers.push({ name: n, scope, status: statusOf(n) });
+    };
+    if (!store.unreadable) {
+      for (const n of store.localNames) add(n, 'local');
+      for (const n of store.projectNames) add(n, 'project');
+    }
+    for (const [n, s] of liveByName) add(n, cleanText(s.scope) || null);
+    return {
+      cwd: ws,
+      live: !!live,
+      disabled: store.unreadable ? [] : [...new Set(store.disabled)],
+      servers,
+      error: store.unreadable ? { code: 'STORE_UNREADABLE', message: MESSAGES.STORE_UNREADABLE } : null,
+    };
+  }
+
   // ── 失效、登记、退出 ────────────────────────────────────────────────────────────────────────────
+  /** 按工作区停用 / 启用成功后调用:只作废工具清单缓存里这个工作区的条目(旧值保留,用作 stale 兜底),别的工作区不动。 */
+  function invalidateTools(cwd) {
+    if (typeof cwd !== 'string' || !cwd) return;
+    const prefix = `${cwd}${KEY_SEP}`;
+    for (const [k, e] of toolsCache) if (k.startsWith(prefix)) e.expired = true;
+  }
+
   /** GUI 写操作之后调用:作废指纹与新鲜期(旧值保留,用作 stale 兜底);下一次请求按「有旧值」的流程重读。不传 cwd = 全部。 */
   function invalidateCatalog(cwd) {
     for (const [k, e] of catalog) if (!cwd || k === cwd) e.fp = null;
@@ -1042,8 +1297,12 @@ export function createNativeCatalog(overrides = {}) {
     invalidateCatalog, setLiveQueryLookup, ownProbePids, killAllProbes,
     // 命令行配置只读与放行条目(r230;实例内供单测与之后的按工作区停用 / 启用复用,模块不另导出)
     readStoredMcpConfig, allowEntryFor,
+    // MCP 服务器按工作区停用 / 启用与面板读状态(r230 接口 2.1、2.2);invalidateTools 只作废这个工作区的工具清单缓存
+    toggleMcpInWorkspace, readWorkspaceMcpState, invalidateTools,
     // 只读状态,供单测断言并发与排队
-    _stats: () => ({ catalog: catalogLimiter.stats(), tools: toolsLimiter.stats(), plugin: pluginLimiter.stats(), ownPids: ownPids.size }),
+    _stats: () => ({
+      catalog: catalogLimiter.stats(), tools: toolsLimiter.stats(), plugin: pluginLimiter.stats(), write: writeLimiter.stats(), ownPids: ownPids.size,
+    }),
   };
 }
 
@@ -1052,6 +1311,8 @@ export const readCommands = (args) => defaultCatalog.readCommands(args);
 export const readAgents = (args) => defaultCatalog.readAgents(args);
 export const readMcpTools = (args) => defaultCatalog.readMcpTools(args);
 export const readPluginDetails = (name) => defaultCatalog.readPluginDetails(name);
+export const toggleMcpInWorkspace = (args) => defaultCatalog.toggleMcpInWorkspace(args);
+export const readWorkspaceMcpState = (args) => defaultCatalog.readWorkspaceMcpState(args);
 export const invalidateCatalog = (cwd) => defaultCatalog.invalidateCatalog(cwd);
 export const setLiveQueryLookup = (fns) => defaultCatalog.setLiveQueryLookup(fns);
 export const ownProbePids = () => defaultCatalog.ownProbePids();
