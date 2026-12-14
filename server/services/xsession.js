@@ -1571,9 +1571,14 @@ export function shadowingXsServerScopes(cwd, { managedPath = XS_MANAGED_MCP_PATH
   if (typeof cwd !== 'string' || !cwd) return scopes;
   const here = normDir(realDirOf(cwd));
   if (cj.localXsDirs.some((k) => { const d = normDir(realDirOf(k)); return here === d || here.startsWith(`${d}/`); })) scopes.push('本地');
-  // 工作区可能是克隆来的仓库:.mcp.json 只读普通文件、限 1 MiB(命名管道同步读会卡死事件循环),不是普通文件或超限按读不出
+  // 工作区可能是克隆来的仓库:.mcp.json 只读普通文件、限 1 MiB(命名管道同步读会卡死事件循环)。不是普通文件或超过上限时
+  // 命令行可能照样读得出(超过上限的合法文件),按有算并停止往上找;不存在、路径中间不是目录、JSON 解析不了照旧往上找
   for (let dir = resolve(cwd), i = 0; i < 64; i += 1) {
-    try { if (JSON.parse(readRegularFileCappedSync(join(dir, '.mcp.json'), MCP_JSON_MAX_BYTES))?.mcpServers?.[XS_TOOLS_SERVER]) { scopes.push('项目'); break; } } catch { /* 没有 / 读不出 */ }
+    let raw = null;
+    try { raw = readRegularFileCappedSync(join(dir, '.mcp.json'), MCP_JSON_MAX_BYTES); } catch (e) {
+      if (e?.code === 'ENOTREG' || e?.code === 'EFBIG') { scopes.push('项目(.mcp.json 不是普通文件或超过上限,按有算)'); break; }
+    }
+    try { if (raw !== null && JSON.parse(raw)?.mcpServers?.[XS_TOOLS_SERVER]) { scopes.push('项目'); break; } } catch { /* 解析不了 */ }
     const up = dirname(dir);
     if (up === dir) break;
     dir = up;

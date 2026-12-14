@@ -24,10 +24,13 @@ const { stripInheritedProviderEnv, PROVIDER_ROUTING_ENV_KEYS } = await import('.
 
 let pass = 0;
 let fail = 0;
+let skip = 0;
 async function check(name, fn) {
   try { await fn(); pass += 1; console.log(`  ok  ${name}`); }
   catch (e) { fail += 1; console.log(`  FAIL ${name}\n       ${e?.stack?.split('\n').slice(0, 3).join('\n       ') || e}`); }
 }
+/** 本平台做不了的用例:计为跳过并注明原因,不计为通过。 */
+function skipCheck(name, why) { skip += 1; console.log(`  skip ${name}\n       ${why}`); }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const put = (f, s) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, s); };
 const agentMd = (name) => `---\nname: ${name}\ndescription: r230 ${name}\n---\n`;
@@ -1020,8 +1023,9 @@ await check('E0 readRegularFileCapped / readRegularFileCappedSync:普通文件�
 });
 
 for (const [label, tag, runs, make] of SPECIAL) {
-  await check(`E1 工作区 .mcp.json 是${label}:读状态在时限内带 STORE_UNREADABLE,停用 503 STORE_UNREADABLE;写队列归零,换回普通文件后停用照常完成`, async () => {
-    if (!runs) return;
+  const name = `E1 工作区 .mcp.json 是${label}:读状态在时限内带 STORE_UNREADABLE,停用 503 STORE_UNREADABLE;写队列归零,换回普通文件后停用照常完成`;
+  if (!runs) { skipCheck(name, `跳过(不计为通过):Windows 上建不了${label}`); continue; }
+  await check(name, async () => {
     const f = toggleFixture(`e1-${tag}`);
     const mcpFile = path.join(f.ws, '.mcp.json');
     make(mcpFile);
@@ -1109,7 +1113,7 @@ await check('E4 发出请求后回读存档卡住:每次回读以剩余时限为
   assert.deepEqual([sdk.dead.has(sdk.calls[0].pid), cat._stats().write], [true, { running: 0, queued: 0 }]);
 });
 
-await check('E5 shadowingXsServerScopes:工作区 .mcp.json 是命名管道或超过 1 MiB 时立即返回,结果与读不出相同;普通文件声明了同名服务仍报「项目」', async () => {
+await check('E5 shadowingXsServerScopes:工作区 .mcp.json 是命名管道或超过 1 MiB 时立即返回,按有算且不再往上找;JSON 写坏照旧往上找;普通文件声明了同名服务仍报「项目」', async () => {
   const X = path.join(PROC_HOME, 'xs');
   const decl = JSON.stringify({ mcpServers: { [XS_TOOLS_SERVER]: { command: 'x' } } });
   const cases = {};
@@ -1149,11 +1153,13 @@ process.exit(0);`;
   const out = JSON.parse(fs.readFileSync(outFile, 'utf-8'));
   for (const [k, v] of Object.entries(out)) assert.ok(v.ms < 500, `${k} 用了 ${v.ms} 毫秒`);
   assert.ok(out.plain.scopes.includes('项目') && out.broken.scopes.includes('项目'), JSON.stringify(out));
-  assert.ok(!out.brokenAlone.scopes.includes('项目'), JSON.stringify(out));
-  assert.deepEqual(out.big.scopes, out.brokenAlone.scopes, '超过 1 MiB 与读不出相同');
+  // 不是普通文件或超过上限:命令行可能照样读得出(超过上限的合法文件),按有算并停止往上找;JSON 写坏照旧往上找,单独在工作区时为「没有」
+  const SPECIAL_SCOPE = '项目(.mcp.json 不是普通文件或超过上限,按有算)';
+  assert.deepEqual(out.brokenAlone.scopes, [], `JSON 写坏且上级没有:没有 ${JSON.stringify(out)}`);
+  assert.deepEqual(out.big.scopes, [SPECIAL_SCOPE], '超过 1 MiB:按有算');
   if (POSIX) {
-    assert.deepEqual(out.fifo.scopes, out.broken.scopes, '命名管道与读不出相同(继续往上找到普通文件)');
-    assert.deepEqual(out.fifoAlone.scopes, out.brokenAlone.scopes, '命名管道与读不出相同');
+    assert.deepEqual(out.fifo.scopes, [SPECIAL_SCOPE], '命名管道:按有算,不再往上读外层的普通文件');
+    assert.deepEqual(out.fifoAlone.scopes, [SPECIAL_SCOPE], '命名管道单独在工作区:按有算');
   }
 });
 
@@ -1190,5 +1196,5 @@ await check('F1 GET /api/mcp/:name/tools:名字是 __proto__、constructor 且�
 });
 
 for (const [k, v] of Object.entries(SAVED)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
-console.log(`check-r230-mcp-toggle: ${pass} passed, ${fail} failed`);
+console.log(`check-r230-mcp-toggle: ${pass} passed, ${fail} failed${skip ? `, ${skip} skipped` : ''}`);
 process.exit(fail ? 1 : 0);
