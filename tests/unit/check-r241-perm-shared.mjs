@@ -125,7 +125,10 @@ check('PowerShell 删除动词补 .Delete( 与 ::Delete(:执行前检查判据�
 
 // 安全审计致命 1:删除闭集正则的前缀里 sudo 的选项曾也吃单独的 --,「sudo --」有两种切法,认不出时回溯随组数翻倍。
 const PREFIX_WORDS_FOR_PERF = ['X=1', 'env', 'sudo', 'sudo -n', 'sudo --preserve-env', 'exec', 'nohup', 'noglob', 'builtin', '--', 'command', 'command -p',
-  'time', 'time -p', 'timeout 5', 'timeout -k 1 5', 'timeout -- 5', 'timeout --signal=TERM 5', 'nice', 'nice -n 1', 'nice -5', 'stdbuf', 'stdbuf -oL', 'stdbuf -o L'];
+  'time', 'time -p', 'timeout 5', 'timeout -k 1 5', 'timeout -- 5', 'timeout --signal=TERM 5', 'nice', 'nice -n 1', 'nice -5', 'stdbuf', 'stdbuf -oL', 'stdbuf -o L',
+  // 安全复审重要 2 新增:带路径的前缀命令、env / exec 的选项、busybox、setsid、doas、caffeinate
+  '/usr/bin/env', './nohup', '~/bin/sudo', '../sudo -n', 'env -i', 'env -', 'env -u X', 'env --unset=X', 'exec -a x', 'exec -cl', 'busybox', 'setsid', 'setsid -f',
+  'setsid --wait', 'doas', 'doas -n', 'doas -u root', 'caffeinate', 'caffeinate -i', 'caffeinate -t 5'];
 const FOUR_JUDGES = ['isConfirmCommand', 'isHookConfirmCommand', 'isNarrowConfirmCommand', 'isDangerousCommand'];
 check('致命 1 性能:每个前缀词与 -- 组合重复 40 次(两种先后、两种包法),四个判定函数各 50 毫秒内返回', () => {
   const slow = [];
@@ -233,6 +236,46 @@ check('复审重要 1:命令名前的路径分段后照旧认得出(绝对、./�
   for (const c of ['/bin/rm e.txt', '/usr/local/bin/rm e.txt', './rm e.txt', '../bin/rm e.txt', '~/bin/rmdir d', '//bin//rm e.txt', `${BS}/bin/rm e.txt`, 'sudo /bin/rm e.txt'])
     assert.equal(m.NATIVE_AUTO_DELETE.test(c), true, c);
   for (const c of ['/bin/rmx e.txt', '/opt/rm-tool/run e.txt']) assert.equal(m.NATIVE_AUTO_DELETE.test(c), false, c);
+});
+
+// 安全复审重要 2 与建议 1:前缀命令按路径最后一段认;补 busybox、setsid、doas、caffeinate;find 的 -exec 系(可带引号、反斜杠)之后到 ; 或 + 为止
+// 当一段简单命令检查;-exec 系只在命令位置上的 find 之后才算,引号里写的 -exec rm 不再算。
+const SEMI = `${BS};`;
+const REVIEW2_ALL_FOUR = [
+  `find . -exec env -i rm {} ${SEMI}`, `find . -exec /usr/bin/env rm {} ${SEMI}`, `find . -exec sudo -u root rm {} ${SEMI}`, `find . '-exec' rm {} ${SEMI}`,
+  `find . ${BS}-exec rm {} ${SEMI}`, `find . -exec nice -n 5 rm {} ${SEMI}`, `find . -exec 'rm' {} +`, `find . -execdir /bin/rm {} +`, `find . -okdir rmdir {} ${SEMI}`,
+  `find . -name x ${BS}${NL}  -exec rm {} ${SEMI}`, `find . -exec echo {} ${SEMI} -exec rm {} ${SEMI}`, `find . -name 'a;b' -exec rm {} +`, `sudo /usr/bin/find . -exec rm {} +`,
+  `cd d && find . -type f -exec unlink {} +`, 'env -i rm e.txt', '/usr/bin/env rm e.txt', '/usr/bin/nohup rm e.txt', '/usr/bin/command rm e.txt', './env rm e.txt',
+  '~/bin/sudo rm e.txt', 'busybox rm e.txt', 'setsid rm e.txt', 'setsid -f rm e.txt', 'doas rm e.txt', 'doas -u root rm e.txt', 'caffeinate rm e.txt',
+  'caffeinate -i -t 5 rm e.txt', 'exec -a x rm e.txt', 'env -u X rm e.txt'];
+// 命令词认不清:弹卡、执行前检查、窄判据按认不清强制确认;危险判断只看正则,认不出(已知局限,与普通命令位置的 r''m 相同)
+const REVIEW2_UNCLEAR = [`find . -exec r${BS}m {} ${SEMI}`, `find . -exec r''m {} ${SEMI}`, `find . -exec "r"m {} ${SEMI}`, `find . -exec $'rm' {} ${SEMI}`,
+  `find . -exec "$X" {} ${SEMI}`, 'find . -exec `which rm` {} +', `find . -exec sudo -E rm {} ${SEMI}`, "r''m e.txt", "$'rm' e.txt"];
+const REVIEW2_NO = ['git commit -m "fix -ok rm issue"', 'echo "see -exec rm docs"', 'grep -e "-execdir unlink" notes.md', 'find . -name x -print',
+  `find . -exec ls {} ${SEMI}`, 'find . -exec grep -l rm {} +', `find . -exec env -i ls {} ${SEMI}`, 'find . -name "x -exec rm" -print', 'busybox ls',
+  'doas -u root ls', 'setsid -f ls', 'caffeinate -t 5 ls', '/usr/bin/env ls', 'env -u rm ls'];
+check('复审重要 2:复审列的绕过样例四个判定函数都命中', () => {
+  const miss = [];
+  for (const c of REVIEW2_ALL_FOUR) for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== true) miss.push(`${f}: ${c}`);
+  assert.deepEqual(miss, []);
+});
+check('复审重要 2:find -exec 系之后的命令词认不清时,弹卡、执行前检查、窄判据按认不清强制确认', () => {
+  const miss = [];
+  for (const c of REVIEW2_UNCLEAR) for (const f of FOUR_JUDGES.filter((x) => x !== 'isDangerousCommand')) if (m[f]('Bash', B(c)) !== true) miss.push(`${f}: ${c}`);
+  assert.deepEqual(miss, []);
+});
+check('复审建议 1:引号里写的 -exec rm、find 之外的 -exec、清楚的非删除命令,四个判定函数都不命中', () => {
+  const hit = [];
+  for (const c of REVIEW2_NO) for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== false) hit.push(`${f}: ${c}`);
+  assert.deepEqual(hit, []);
+});
+check('复审重要 2 性能:find 分支与新增前缀命令的构造取上限长度,四个判定函数各 300 毫秒内', () => {
+  const slow = [];
+  for (const unit of ['! find ', 'do find ', '{find ', '{find -x ', 'find . -exec ', "{find '", `{find "${BS}`, `{find ${BS}`, '{sudo find ', '{/x/find ', 'env -u( ', 'doas -u( ', 'caffeinate -t( ']) {
+    const s = atCap(unit);
+    for (const f of FOUR_JUDGES) { const t0 = performance.now(); m[f]('Bash', B(s)); const ms = performance.now() - t0; if (ms >= 300) slow.push(`${f} ${Math.round(ms)}ms ${unit}`); }
+  }
+  assert.deepEqual(slow, []);
 });
 
 if (failed) { console.log(`check-r241-perm-shared: ${failed} 项失败`); process.exit(1); }

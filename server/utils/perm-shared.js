@@ -21,25 +21,42 @@ export const DANGEROUS_BASH = new RegExp(`${FILE_DESTROY_BASH.source}|${OTHER_DA
 // 每段文字只许有一种切法(r241 安全审计致命 1):sudo 的选项若也吃单独的 --,「sudo --」就能按「sudo 带选项」与「sudo + 前缀 --」两种切法匹配,
 // 认不出时回溯随组数翻倍(约 290 字符卡十几分钟,同步判定卡死后端与钩子)。所以 sudo 的选项不吃单独的 --(它只作单独的前缀词);
 // 其余前缀词逐项核过没有重叠(单独的前缀词里只有 -- 以减号开头;stdbuf / timeout 的选项必带参数,不会与单独的前缀词互换)。
-const DELETE_PREFIX_WORDS = [
-  '[A-Za-z_][A-Za-z0-9_]*=\\S*', 'env', 'sudo(?:[ \\t]+-(?!-(?:\\s|$))\\S+)*', 'exec', 'nohup', 'noglob', 'builtin', 'coproc', '--',
+// r241 安全复审重要 2:前缀命令可带路径(/usr/bin/env 按 env 认,路径写法见 DELETE_PATH_PREFIX);补 busybox、setsid、doas、caffeinate,
+// env、exec 补上命令词检查(RUNNER_OPTS)认的选项。逐项核过没有重叠切法:各前缀命令的选项都以减号开头且不是单独的 --,带参数的选项
+// 必带参数;带路径的写法以 /、./、../、~/ 开头,赋值以字母或下划线开头,两者与选项互不相交。
+const DELETE_PREFIX_COMMANDS = [
+  'env(?:[ \\t]+(?:-[0iv]+|-|--(?:ignore-environment|null|debug)|-[uCP][ \\t]*\\S+|--(?:unset|chdir)(?:=|[ \\t]+)\\S+))*',
+  'sudo(?:[ \\t]+-(?!-(?:\\s|$))\\S+)*',
+  'exec(?:[ \\t]+(?:-[cl]+|-a[ \\t]*\\S+))*',
+  'nohup', 'noglob', 'builtin', 'coproc', 'busybox',
   'command(?:[ \\t]+-p+)*',
   'time(?:[ \\t]+-p)?',
   'timeout(?:[ \\t]+(?:--(?:foreground|preserve-status|verbose)|--(?:kill-after|signal)(?:=|[ \\t]+)\\S+|-v|-[ks][ \\t]*\\S+))*(?:[ \\t]+--)?[ \\t]+\\d+(?:\\.\\d+)?[smhd]?',
   'nice(?:[ \\t]+(?:-n[ \\t]*-?\\d+|-[-+]?\\d+|--adjustment(?:=|[ \\t]+)-?\\d+))?',
   'stdbuf(?:[ \\t]+(?:-[ioe][ \\t]*\\S+|--(?:input|output|error)(?:=|[ \\t]+)\\S+))*',
+  'setsid(?:[ \\t]+(?:-[cfw]+|--(?:ctty|fork|wait)))*',
+  'doas(?:[ \\t]+(?:-[nsL]+|-[uC][ \\t]*\\S+))*',
+  'caffeinate(?:[ \\t]+(?:-[dimsu]+|-[tw][ \\t]*\\S+))*',
 ];
 // r241 安全审计重要 1:unlink、find 的 -exec / -execdir / -ok / -okdir 跑 rm 一族、coproc rm 并进闭集(原生对它们询问,但不并进来时
-// 窄判据与危险判断都认不出,会被「本会话内允许 Bash」代答、第三方「自动」档交审核模型)。-exec 之后的命令名另认引号('rm'、"/bin/rm"):
-// 它是 find 的参数,命令词检查(bashCommandUnclear)看不到。find 调 sh -c '…' 再删的写法仍认不出(已知局限)。
-const DELETE_PREFIX_ALT = `(?:(?:${DELETE_PREFIX_WORDS.join('|')})[ \\t]+)*`;
+// 窄判据与危险判断都认不出,会被「本会话内允许 Bash」代答、第三方「自动」档交审核模型)。
+// 复审重要 2 与建议 1:-exec 系只在命令位置上的 find 之后才认(引号里写的 -exec rm 不再算;find 自己的参数里带引号的 -exec rm 仍会算,
+// 正则分不清引号内外);-exec 系本身可带引号或反斜杠,其后的命令名另认引号与路径。命令词认不清的写法(r\m、r''m、$'rm')由命令词检查
+// (bashCommandUnclear 的 find 分支)按认不清处理,危险判断认不出(已知局限,与普通命令位置相同)。
 // 命令名前的路径:以 /、./、../、~/ 开头,按 / 分段,段里不含空白与命令起点字符(; & | ( ) { } 反引号)。原先的 \/\S*\/ 会从每个起点
 // 一直扫到词尾再回退,「(/」重复时耗时随长度平方增长;分段后每个起点最多扫到下一个起点字符为止。
 const DELETE_PATH_PREFIX = '(?:(?:\\.{1,2}|~)?\\/(?:[^\\s\\/;&|(){}`]*\\/)*)?';
+// 前缀:变量赋值、单独的 --、可带路径的前缀命令。
+const DELETE_PREFIX_ALT = `(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S*|--|${DELETE_PATH_PREFIX}(?:${DELETE_PREFIX_COMMANDS.join('|')}))[ \\t]+)*`;
 const DELETE_WORD_END = '(?=\\s|$|[;&|)`])';
+// find 与 -exec 系之间的参数:逐个吃普通字符、反斜杠转义(含续行与 \;)、成对的单双引号串,遇到换行或命令起点字符(引号外)停。
+// 每个位置只有一种吃法(普通字符类不含反斜杠与引号),从一个起点出发最多扫到下一个起点字符为止。
+const FIND_ARGS = `(?:[^\\n;&|()\`\\\\'"]|\\\\[\\s\\S]|'[^']*'|"(?:[^"\\\\]|\\\\[\\s\\S])*")*?`;
+const FIND_EXEC_DELETE = `find(?=[ \\t])${FIND_ARGS}[ \\t]['"]?\\\\?-(?:exec|execdir|ok|okdir)['"]?[ \\t]+${DELETE_PREFIX_ALT}`
+  + `['"]?\\\\?${DELETE_PATH_PREFIX}(?:rm|rmdir|unlink)['"]?${DELETE_WORD_END}`;
 export const NATIVE_AUTO_DELETE = new RegExp(
-  `(?:^|[;&|({\`\\n]|\\$\\(|\\b(?:then|do|else)\\s|!\\s)[ \\t]*${DELETE_PREFIX_ALT}\\\\?${DELETE_PATH_PREFIX}(?:rm|rmdir|unlink)${DELETE_WORD_END}`
-  + `|[ \\t]-(?:exec|execdir|ok|okdir)[ \\t]+${DELETE_PREFIX_ALT}['"]?\\\\?${DELETE_PATH_PREFIX}(?:rm|rmdir|unlink)['"]?${DELETE_WORD_END}`,
+  `(?:^|[;&|({\`\\n]|\\$\\(|\\b(?:then|do|else)\\s|!\\s)[ \\t]*${DELETE_PREFIX_ALT}\\\\?${DELETE_PATH_PREFIX}`
+  + `(?:(?:rm|rmdir|unlink)${DELETE_WORD_END}|${FIND_EXEC_DELETE})`,
   'i',
 );
 // PowerShell 工具(仅 Windows;输入字段没取到样本):命令里出现删除类 cmdlet 或别名即算。
@@ -306,6 +323,11 @@ const RUNNER_OPTS = {
   noglob: { flags: new Set(), withArg: new Set() },
   builtin: { flags: new Set(), withArg: new Set() },
   coproc: { flags: new Set(), withArg: new Set() }, // r241 安全审计重要 1:coproc 'rm' 这类写法按命令词认
+  // r241 安全复审重要 2:busybox <命令>、setsid、doas(OpenBSD 的 sudo)、caffeinate(macOS)都把后面的词当命令执行
+  busybox: { flags: new Set(), withArg: new Set() },
+  setsid: { flags: new Set(['-c', '-f', '-w', '--ctty', '--fork', '--wait']), withArg: new Set() },
+  doas: { flags: new Set(['-n', '-s', '-L']), withArg: new Set(['-u', '-C']) },
+  caffeinate: { flags: new Set(['-d', '-i', '-m', '-s', '-u']), withArg: new Set(['-t', '-w']) },
   timeout: {
     flags: new Set(['-v', '--verbose', '--foreground', '--preserve-status']),
     withArg: new Set(['-k', '-s', '--kill-after', '--signal']),
@@ -493,6 +515,21 @@ function inlineUnclear(rawWords, depth) {
   for (const raw of rawWords) { const u = unquoteWord(raw); if (u === null) return true; parts.push(u); }
   return commandUnclear(parts.join(' '), depth + 1);
 }
+// r241 安全复审重要 2:find 的参数去掉引号与反斜杠后是 -exec / -execdir / -ok / -okdir 的,把其后到 ; 或 + 为止的词当一段简单命令,
+// 与普通命令位置同样检查(剥前缀,命令词认不清或是删除命令即按需要确认)。含 $、反引号而去不掉引号的参数不当 -exec 系认(已知局限)。
+const FIND_EXEC_WORDS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+const FIND_EXEC_ENDS = new Set([';', '+']);
+function findExecUnclear(args, depth) {
+  for (let k = 0; k < args.length; k += 1) {
+    const u = unquoteWord(args[k]);
+    if (u === null || !FIND_EXEC_WORDS.has(u.toLowerCase())) continue;
+    let e = k + 1;
+    while (e < args.length && !FIND_EXEC_ENDS.has(unquoteWord(args[e]))) e += 1;
+    if (e > k + 1 && simpleCommandUnclear(args.slice(k + 1, e), depth)) return true;
+    k = e;
+  }
+  return false;
+}
 // 一段简单命令的词(重定向目标已去掉):剥前缀后看命令词。
 function simpleCommandUnclear(words, depth) {
   const n = words.length;
@@ -500,7 +537,8 @@ function simpleCommandUnclear(words, depth) {
   for (;;) {
     while (i < n && (ASSIGNMENT_WORD.test(words[i]) || KEYWORD_PREFIXES.has(words[i]))) i += 1;
     if (i >= n) return false;
-    const runner = Object.hasOwn(RUNNER_OPTS, words[i]) ? RUNNER_OPTS[words[i]] : null;
+    const runnerName = words[i].slice(words[i].lastIndexOf('/') + 1); // 复审重要 2:/usr/bin/env 按 env 查
+    const runner = Object.hasOwn(RUNNER_OPTS, runnerName) ? RUNNER_OPTS[runnerName] : null;
     if (!runner) break;
     for (i += 1; i < n && words[i].startsWith('-');) {
       const o = words[i];
@@ -521,6 +559,7 @@ function simpleCommandUnclear(words, depth) {
   const name = w.slice(w.lastIndexOf('/') + 1).toLowerCase();
   if (name === 'rm' || name === 'rmdir' || name === 'unlink') return true;
   const rest = words.slice(i + 1);
+  if (name === 'find') return findExecUnclear(rest, depth);
   if (name === 'eval') return inlineUnclear(rest, depth);
   if (!INLINE_SHELLS.has(name)) return false;
   // shell:只认 -c '命令串';从标准输入读脚本(没有脚本文件参数)认不出;跑脚本文件由命令行自己判断要不要问。
