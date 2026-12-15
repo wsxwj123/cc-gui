@@ -108,7 +108,7 @@ suite.add('T3 探测请求的外部特征: POST /v1/messages(无查询串)、x-a
 });
 
 // ================= T4-T8:探测失败/其它状态/非 messages 请求 => 502 =================
-suite.add('T4 大请求被重置、探测也被重置: 回502、不带x-should-retry:false、message以upstream fetch failed开头', async () => {
+suite.add('T4 大请求被重置、探测也被重置: 回502、带x-should-retry:false、message以upstream fetch failed开头', async () => {
   arrange({ small: reset() });
   const res = await sendBig(true);
   await sleep(SETTLE_MS);
@@ -120,7 +120,7 @@ suite.add('T4 大请求被重置、探测也被重置: 回502、不带x-should-r
 const ANTHROPIC_OK_BODY =
   '{"id":"msg_probe_ok","type":"message","role":"assistant","model":"probe-model-1","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}';
 
-suite.add('T5 大请求被重置、探测回200/400/404/429/500: 每次都回502且不带x-should-retry:false', async () => {
+suite.add('T5 大请求被重置、探测回200/400/404/429/500: 每次都回502且带x-should-retry:false', async () => {
   arrange();
   const cases = [
     [200, ANTHROPIC_OK_BODY],
@@ -157,7 +157,7 @@ suite.add('T7 大请求被重置、探测回302指向另一个服务: 回502,另
   const res = await sendBig(true);
   await sleep(SETTLE_MS);
   assert.equal(res.status, 502, `T7: 探测回 302 属于"其它状态",应回 502,实际 ${res.status}`);
-  assertNoShouldRetryFalse(res, 'T7');
+  assertShouldRetryFalse(res, 'T7');
   assert.equal(redirectTarget.requests.length, 0, `T7: 不应跟随重定向,另一个假服务应收到 0 个请求,实际 ${redirectTarget.requests.length} 个`);
 });
 

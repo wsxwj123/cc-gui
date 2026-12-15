@@ -62,8 +62,9 @@ async function callProxy({ stream, status = 200, contentType, body }) {
 // ---- 断言辅助 ----
 
 // 「错误体」:502 + application/json + 标准错误体 + x-should-retry: false + message 以固定前缀开头
-function assertErrorBody(r, label) {
-  assert.equal(r.status, 502, `${label}:HTTP 状态应为 502,实际 ${r.status},响应体:${r.text.slice(0, 200)}`);
+// 第三个参数仅供额度类(接口文件第 2 节:429 + false + rate_limit_error)使用,默认仍是 502 / api_error
+function assertErrorBody(r, label, { status = 502, errorType = 'api_error' } = {}) {
+  assert.equal(r.status, status, `${label}:HTTP 状态应为 ${status},实际 ${r.status},响应体:${r.text.slice(0, 200)}`);
   assert.match(String(r.headers['content-type'] ?? ''), /^application\/json/, `${label}:Content-Type 应为 application/json`);
   assert.equal(r.headers['x-should-retry'], 'false', `${label}:响应头 x-should-retry 应为 false`);
   let body;
@@ -73,7 +74,7 @@ function assertErrorBody(r, label) {
     assert.fail(`${label}:响应体应是 JSON,实际:${r.text.slice(0, 200)}`);
   }
   assert.equal(body.type, 'error', `${label}:body.type 应为 error`);
-  assert.equal(body.error?.type, 'api_error', `${label}:error.type 应为 api_error`);
+  assert.equal(body.error?.type, errorType, `${label}:error.type 应为 ${errorType}`);
   assert.equal(typeof body.error?.message, 'string', `${label}:error.message 应是字符串`);
   assert.ok(body.error.message.startsWith(ERROR_PREFIX), `${label}:message 应以「${ERROR_PREFIX}」开头,实际:${body.error.message.slice(0, 80)}`);
   return body.error.message;
@@ -195,7 +196,8 @@ test('P3 纯文本 upstream busy:流式、非流式都是错误体且含原话',
 test('P4 JSON {code:429,msg}:流式、非流式都是错误体且含 msg 原话', async () => {
   const body = '{"code":429,"msg":"余额不足,请充值"}';
   for (const [label, stream] of [['P4 流式', true], ['P4 非流式', false]]) {
-    const message = assertErrorBody(await callProxy({ stream, contentType: 'application/json', body }), label);
+    // 接口文件第 2 节:200 非回复且原因含「余额不足」属额度类 → 429 + x-should-retry: false
+    const message = assertErrorBody(await callProxy({ stream, contentType: 'application/json', body }), label, { status: 429, errorType: 'rate_limit_error' });
     assert.ok(message.includes('余额不足,请充值'), `${label}:message 应含「余额不足,请充值」,实际:${message}`);
   }
 });
@@ -230,7 +232,8 @@ test('P7 流式:错误行出现在 [DONE] 之前,三种前后搭配都是错误�
     ['P7(c) 错误行 → 空 choices+usage → [DONE]', sse(errorLine429, usageChunk, '[DONE]')],
   ];
   for (const [label, body] of cases) {
-    const message = assertErrorBody(await callProxy({ stream: true, contentType: 'text/event-stream', body }), label);
+    // 接口文件第 2 节:额度类 → 429 + x-should-retry: false
+    const message = assertErrorBody(await callProxy({ stream: true, contentType: 'text/event-stream', body }), label, { status: 429, errorType: 'rate_limit_error' });
     assert.ok(message.includes('余额不足'), `${label}:message 应含「余额不足」,实际:${message}`);
   }
 });
@@ -275,7 +278,8 @@ test('P20 行首 data: 的判据:网页内的 data: 不算流;text/plain 里行�
   const page = '<html><body><img src="data:image/png;base64,AAAA"><p>网关错误</p></body></html>';
   const a = assertErrorBody(await callProxy({ stream: false, contentType: 'text/html', body: page }), 'P20(a)');
   assert.ok(a.includes('网关错误'), `P20(a):message 应含「网关错误」,实际:${a}`);
-  const b = assertErrorBody(await callProxy({ stream: true, contentType: 'text/plain', body: `data: ${errorLine429}` }), 'P20(b)');
+  // 接口文件第 2 节:额度类 → 429 + x-should-retry: false
+  const b = assertErrorBody(await callProxy({ stream: true, contentType: 'text/plain', body: `data: ${errorLine429}` }), 'P20(b)', { status: 429, errorType: 'rate_limit_error' });
   assert.ok(b.includes('余额不足'), `P20(b):message 应含「余额不足」,实际:${b}`);
 });
 
@@ -329,18 +333,25 @@ test('P15 正常 JSON(正文「你好」):流式、非流式请求各有一个�
   assertNormalTextResponse(await callProxy({ stream: false, contentType: 'application/json', body }), '你好', 'P15 非流式请求');
 });
 
-test('P16 带标准 error:整段 JSON 与流里数据行都是非 200 的标准错误体,且没有 x-should-retry', async () => {
+test('P16 带标准 error 的 200:整段 JSON 无数字码 → 502 + x-should-retry: false;流里数据行带数字码 429 → 状态 4xx/5xx 且没有 x-should-retry', async () => {
   const a = await callProxy({
     stream: false,
     contentType: 'application/json',
     body: JSON.stringify({ error: { message: '标准错误字段里的文字', type: 'invalid_request_error' } }),
   });
+  // 接口文件第 2 节「200 带 error、没有可用数字码」行 / B6:502 + x-should-retry: false,message 为服务商原因
+  assert.equal(a.status, 502, `P16(a) 整段 JSON:HTTP 状态应为 502,实际 ${a.status},响应体:${a.text.slice(0, 200)}`);
+  assert.equal(a.headers['x-should-retry'], 'false', `P16(a) 整段 JSON:响应头 x-should-retry 应为 false,实际 ${a.headers['x-should-retry']}`);
+  const parsedA = JSON.parse(a.text);
+  assert.equal(parsedA.type, 'error', 'P16(a) 整段 JSON:body.type 应为 error');
+  assert.ok(String(parsedA.error?.message).includes('标准错误字段里的文字'), `P16(a) 整段 JSON:message 应含「标准错误字段里的文字」,实际:${a.text.slice(0, 200)}`);
+
   const b = await callProxy({
     stream: true,
     contentType: 'text/event-stream',
     body: sse({ error: { message: '流里的标准错误', code: 429 } }),
   });
-  for (const [label, r, expected] of [['P16(a) 整段 JSON', a, '标准错误字段里的文字'], ['P16(b) 流里数据行', b, '流里的标准错误']]) {
+  for (const [label, r, expected] of [['P16(b) 流里数据行', b, '流里的标准错误']]) {
     assert.ok(r.status >= 400 && r.status <= 599, `${label}:HTTP 状态应为 4xx/5xx,实际 ${r.status}`);
     assertNoRetryHeader(r, label);
     const parsed = JSON.parse(r.text);
@@ -374,7 +385,19 @@ test('P18 上游 HTTP 500 的 JSON 错误体(流式请求):非 200 的标准错�
   assert.equal(typeof parsed.error?.message, 'string', 'P18:error.message 应是字符串');
 });
 
-test('P21(不做)非流式请求遇到上游正常流式正文:仍是 200 + 内容数组为空的消息', async () => {
+test('P21 非流式请求遇到上游正常流式正文:200 + 合成完整回复(一个文字块「你好」,stop_reason 为 end_turn)', async () => {
   const body = sse(roleChunk, textChunk('你好'), finishChunk('stop'), '[DONE]');
-  assertEmptyMessage(await callProxy({ stream: false, contentType: 'text/event-stream', body }), 'P21');
+  const r = await callProxy({ stream: false, contentType: 'text/event-stream', body });
+  assert.equal(r.status, 200, `P21:HTTP 状态应为 200,实际 ${r.status},响应体:${r.text.slice(0, 200)}`);
+  assert.match(String(r.headers['content-type'] ?? ''), /^application\/json/, `P21:Content-Type 应为 application/json,实际 ${r.headers['content-type']}`);
+  let msg;
+  try {
+    msg = JSON.parse(r.text);
+  } catch {
+    assert.fail(`P21:响应体应是 JSON,实际:${r.text.slice(0, 200)}`);
+  }
+  assert.equal(msg.type, 'message', 'P21:body.type 应为 message');
+  assert.equal(msg.role, 'assistant', 'P21:body.role 应为 assistant');
+  assert.deepEqual(msg.content, [{ type: 'text', text: '你好' }], 'P21:content 应恰好是一个文字块「你好」(接口文件 B1)');
+  assert.equal(msg.stop_reason, 'end_turn', 'P21:stop_reason 应为 end_turn');
 });

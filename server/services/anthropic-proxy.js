@@ -16,7 +16,12 @@
 // Bound to 127.0.0.1 only — no auth, never exposed.
 
 import http from 'node:http';
-import { normalizeContextOverflow, probeUpstreamAuth, noRetryHeadersFor, isConnectPhaseError } from './openai-proxy.js';
+import { normalizeContextOverflow, probeUpstreamAuth } from './openai-proxy.js';
+import {
+  SUMMARY_NO_DATA_LINES, isPlainObject, summarizeUpstreamBody, extractUpstreamError, reasonFromBodyText, classifyUpstreamError,
+  statusForErrorType, parseJsonRedacted, finalizeMessage, sendUpstreamError, sendNotReplyError, sendOkBodyError,
+  fetchFailureKind, fetchFailureNoRetry, readCapped, cleanMessageText, redactSecrets, UNREC_MAX_UNITS, PARSE_FAIL_MAX,
+} from '../utils/upstream-errors.js';
 import { isCountTokensRequest, estimateInputTokens, parseUpstreamCountTokens, COUNT_TOKENS_UPSTREAM_TIMEOUT_MS, recordCountTokensOutcome } from '../utils/context-tokens.js';
 import { collectRealToolResultIds } from '../utils/tool-result-reconcile.js';
 import { normalizeUserIdInBody } from '../utils/user-id-normalize.js';
@@ -289,6 +294,7 @@ function applyModelFallbackToBody(body, up) {
 }
 
 async function handle(req, clientRes) {
+  const startedAt = Date.now(); // r240:从代理收到请求起计时(超过 10 秒才决定回错误的,一律别重试)
   // 快照 upstream:整个请求生命周期只用这一份。否则回合在途(await fetch 前后)时
   // 用户切 provider 改了模块级 upstream → 同一请求可能被发到新 baseURL / 注入新 token。
   const up = upstream;
@@ -368,23 +374,34 @@ async function handle(req, clientRes) {
   if (req.headers['accept']) headers['accept'] = req.headers['accept'];
 
   const url = up.baseURL + req.url;
+  // r240:打码用的凭证 = 本次实际发出的 x-api-key 与 Authorization(去掉 Bearer)的值,再并入配置里的 Key;这里都是 authToken。
+  const ctx = { secrets: [up.authToken], startedAt };
+  const isMessagesPost = req.method === 'POST' && req.url.split('?')[0] === '/v1/messages';
+  let wantStream = false;
+  if (isMessagesPost) { try { wantStream = JSON.parse(String(body)).stream === true; } catch {} }
 
   let upstreamResp;
   // 连接超时:上游 TCP 连上却迟迟不吐响应头(错 baseURL/geo 卡/上游挂)时,无超时的 fetch
   // 会无限挂 → CLI 永久 "connecting" 无反馈(用户实报)。90s 到点 abort → 转 502。收到响应头
   // (fetch settle)即 clearTimeout,故正文流式不受影响(长回复不被切断)。
   const ac = new AbortController();
+  // r240:调用方断开(用户点停止、命令行退出)而响应还没结束时,中止对上游的请求与读取(含等首个事件、整体缓冲)。
+  let clientGone = false;
+  clientRes.on('close', () => {
+    if (clientRes.writableEnded) return;
+    clientGone = true;
+    ac.abort();
+  });
   const timer = setTimeout(() => ac.abort(), 90000);
   try {
     // 不跟随重定向:上游 3xx 会把带 authToken 的请求引到任意主机(密钥外泄/SSRF)。
-    // 3xx 状态按原逻辑透传回 CLI,由 CLI 报错。
     upstreamResp = await fetch(url, { method: req.method, headers, body, signal: ac.signal, redirect: 'manual' });
   } catch (err) {
-    // auth-probe:仅 POST /v1/messages,已连上上游后的网络错误(如 DeepSeek 对错 Key 大请求直接重置连接)
-    // 用同一把 Key 向固定路径发一次最小探测;自身 90s 超时(AbortError)与连接阶段错误不探测。
-    // finally 照旧清 90s 计时器:主 fetch 已结束,探测期间到点 abort 无副作用。
-    if (req.method === 'POST' && req.url.split('?')[0] === '/v1/messages'
-      && err?.name !== 'AbortError' && !isConnectPhaseError(err)) {
+    const kind = fetchFailureKind(err);
+    // auth-probe:仅 POST /v1/messages,收发途中连接被重置(如 DeepSeek 对错 Key 大请求直接重置连接)才用同一把 Key
+    // 向固定路径发一次最小探测;连接没建立(域名、证书、连接被拒或超时)、自身 90s 超时或调用方断开、
+    // 服务商读完请求后关连接(other side closed)都不探测。finally 照旧清 90s 计时器。
+    if (isMessagesPost && kind === 'reset' && !clientGone) {
       // model 取最终发给上游的 body(已过模型兜底映射与规范化)。
       let model;
       try { const m = JSON.parse(String(body)).model; if (typeof m === 'string') model = m; } catch {}
@@ -395,76 +412,30 @@ async function handle(req, clientRes) {
         'anthropic-version': req.headers['anthropic-version'] || '2023-06-01',
       };
       const probe = await probeUpstreamAuth(up.baseURL + '/v1/messages', probeHeaders, model);
-      if (probe) {
-        clientRes.writeHead(probe.status, { 'Content-Type': probe.contentType || 'application/json', 'Cache-Control': 'no-cache', ...noRetryHeadersFor(probe.status) });
-        clientRes.end(probe.body);
-        return;
-      }
+      if (probe) { respondErrorBody(clientRes, probe.status, probe.contentType || 'application/json', probe.body, false, ctx); return; }
     }
-    clientRes.writeHead(502, { 'Content-Type': 'application/json' });
-    clientRes.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'upstream fetch failed: ' + err.message } }));
+    // 域名解析失败、证书错误、请求发出后断开:重试无用 → 别重试;连接被拒、连接超时交给命令行重试(超过 10 秒的除外)。
+    const noRetry = fetchFailureNoRetry(kind) || classifyUpstreamError({ status: 502, startedAt }).noRetry;
+    sendUpstreamError(clientRes, { status: 502, message: 'upstream fetch failed: ' + (err?.message || ''), noRetry, secrets: ctx.secrets });
     return;
   } finally {
     clearTimeout(timer);
   }
 
-  // Mirror upstream status + content-type. Deliberately DON'T copy content-encoding:
+  // Mirror upstream content-type. Deliberately DON'T copy content-encoding:
   // fetch already decompressed the body, so re-advertising gzip would corrupt it.
   const ct = upstreamResp.headers.get('content-type') || 'application/json';
 
-  // 唯一的非透传例外(auto-compact 修复):上游 400/413 的 JSON 错误体,若 error.message
-  // 命中上下文超限特征,归一化为 CLI 可识别的 "prompt is too long: <原文>"(CLI 才会缩组
-  // 重试摘要请求,第三方 auto-compact 不再杀回合)。只收 400/413:某些中转 429 限流文案
-  // 含 "too many tokens",改写会让 CLI 误触发 compact 而非退避;其余状态码走下方流式透传,
-  // 字节不变。非 JSON / 非超限 / SSE 均不动。缓冲设 256KB 上限:坏网关可能回 MB 级 HTML
-  // 错误页,超限不解析,已缓冲部分+剩余流原样透传。
-  if ((upstreamResp.status === 400 || upstreamResp.status === 413) && !/event-stream/i.test(ct) && upstreamResp.body) {
-    const MAX_ERR_BODY = 256 * 1024;
-    const chunks = [];
-    let total = 0;
-    let overflow = false;
-    const reader = upstreamResp.body.getReader();
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(Buffer.from(value));
-        total += value.byteLength;
-        if (total > MAX_ERR_BODY) { overflow = true; break; }
-      }
-    } catch { /* 上游中断:把已收到的原样发回 */ }
-    clientRes.writeHead(upstreamResp.status, { 'Content-Type': ct, 'Cache-Control': 'no-cache' });
-    if (overflow) {
-      for (const c of chunks) clientRes.write(c);
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          clientRes.write(Buffer.from(value));
-        }
-      } catch { /* upstream aborted mid-stream */ }
-      clientRes.end();
-      return;
-    }
-    let out = Buffer.concat(chunks).toString('utf8');
-    try {
-      const j = JSON.parse(out);
-      const m = j?.error?.message;
-      if (typeof m === 'string') {
-        const norm = normalizeContextOverflow(m);
-        if (norm !== m) { j.error.message = norm; out = JSON.stringify(j); }
-      }
-    } catch { /* 非 JSON 错误体:原样透传 */ }
-    clientRes.end(out);
+  // r240:非 2xx 一律缓冲(最多 256KB,超出部分不读不转发)、打码,按归类表定状态与别重试(见 respondErrorBody)。
+  if (!upstreamResp.ok) {
+    const { buf, overflow } = await readCapped(upstreamResp.body);
+    respondErrorBody(clientRes, upstreamResp.status, ct, buf, overflow, ctx);
     return;
   }
-
-  // 上游 HTTP 401/403 带 x-should-retry:false,CLI 不再白等重试(不可能成功的鉴权错误)。
-  clientRes.writeHead(upstreamResp.status, { 'Content-Type': ct, 'Cache-Control': 'no-cache', ...noRetryHeadersFor(upstreamResp.status) });
-
+  // r240:POST /v1/messages 的 2xx 做内容检查(方案 2.5);其余端点(如 /v1/models)原样透传。
+  if (isMessagesPost) { await respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx); return; }
+  clientRes.writeHead(upstreamResp.status, { 'Content-Type': ct, 'Cache-Control': 'no-cache' });
   if (!upstreamResp.body) { clientRes.end(); return; }
-
-  // Stream the (already Anthropic-shaped) response straight through, SSE included.
   try {
     const reader = upstreamResp.body.getReader();
     for (;;) {
@@ -474,6 +445,338 @@ async function handle(req, clientRes) {
     }
   } catch { /* upstream aborted mid-stream */ }
   clientRes.end();
+}
+
+// r240:服务商的错误体(非 2xx,或鉴权探测得到的 401/403)。
+// 「error 是对象且带字符串 type」视为服务商的标准错误 JSON:逐值打码后原样转发(没有改动就发原字节,保留它自己的 type;
+// message 照样清理、截断,400/413 的上下文超限改写保留);其余(非 JSON、网页、没有 type 的 error)改写成标准错误体,
+// 原因按格式表取(网页与纯文本取摘要)。状态与别重试按归类表。overflow:读到 256KB 上限被截断,不按 JSON 解析。
+function respondErrorBody(clientRes, upstreamStatus, ct, buf, overflow, ctx) {
+  const text = buf.toString('utf8');
+  const parsed = overflow ? null : parseJsonRedacted(text, ctx.secrets);
+  const obj = parsed && isPlainObject(parsed.value) ? parsed.value : null;
+  const reason = (obj && extractUpstreamError(obj)) || reasonFromBodyText(text, ctx.secrets);
+  const cls = classifyUpstreamError({ status: upstreamStatus, message: reason.message, codes: reason.codes, startedAt: ctx.startedAt });
+  // 只收 400/413(真超限状态码):某些中转 429 限流文案含 "too many tokens",改写会让 CLI 误触发 compact 而非退避。
+  const rewrite = cls.status === 400 || cls.status === 413 ? normalizeContextOverflow : undefined;
+  if (obj && isPlainObject(obj.error) && typeof obj.error.type === 'string') {
+    let changed = parsed.changed;
+    if (typeof obj.error.message === 'string') {
+      const fin = finalizeMessage(obj.error.message, ctx.secrets, rewrite);
+      if (fin !== obj.error.message) { obj.error.message = fin; changed = true; }
+    }
+    // 安全复审 R240-6:要发出的文字(原字节或重新序列化的)再查一次凭证片段:凭证在键名里、同名键被覆盖时逐值打码看不到,
+    // 查到(或序列化失败)就改走统一出口,保留它自己的 type
+    let out = null;
+    try { out = changed ? JSON.stringify(obj) : text; } catch {}
+    if (out !== null && !textHasSecret(out, ctx.secrets)) {
+      try {
+        clientRes.writeHead(cls.status, { 'Content-Type': /json/i.test(ct) ? ct : 'application/json', 'Cache-Control': 'no-cache', ...(cls.noRetry ? { 'x-should-retry': 'false' } : {}) });
+        clientRes.end(changed ? out : buf);
+      } catch { /* 调用方已断开 */ }
+      return;
+    }
+    sendUpstreamError(clientRes, { status: cls.status, message: reason.message, type: obj.error.type, noRetry: cls.noRetry, secrets: ctx.secrets, rewrite, headers: { 'Cache-Control': 'no-cache' } });
+    return;
+  }
+  sendUpstreamError(clientRes, { status: cls.status, message: reason.message, noRetry: cls.noRetry, secrets: ctx.secrets, rewrite, headers: { 'Cache-Control': 'no-cache' } });
+}
+
+const parseOrUndefined = (s) => { try { return JSON.parse(s); } catch { return undefined; } };
+
+// SSE 的行尾(\r\n、\r、\n,命令行的解析器三种都认)与空行(两个行尾相连,分隔事件块)。只向前扫,不生成整段数组。
+// 单独的 \r 后面不能紧跟 \n:否则回溯时会把一个 \r\n 拆成两个行尾,当成空行。
+const SSE_BLOCK_END_RE = /(?:\r\n|\r(?!\n)|\n)(?:\r\n|\r(?!\n)|\n)/g;
+const SSE_LINE_END_RE = /\r\n|\r|\n/g;
+// s 里从 from 起的下一个事件块边界:{ end: 块结束位置, next: 分隔之后的位置 };没有返回 null。
+function nextBlockEnd(s, from) {
+  SSE_BLOCK_END_RE.lastIndex = from;
+  const m = SSE_BLOCK_END_RE.exec(s);
+  return m ? { end: m.index, next: m.index + m[0].length } : null;
+}
+// 一个事件块:event 名、data(多行按换行拼接,字段值去掉开头一个空格;没有 data 行为 null)、既不是字段行也不是注释的
+// 其它行的码元数 junk。junk 超过 junkLimit 就不再往下看(构造的超长块不逐行走完)。
+function readSseBlock(block, junkLimit = Infinity) {
+  let event = '';
+  const data = [];
+  let junk = 0;
+  for (let pos = 0; ;) {
+    SSE_LINE_END_RE.lastIndex = pos;
+    const m = SSE_LINE_END_RE.exec(block);
+    const line = block.slice(pos, m ? m.index : block.length);
+    if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+    else if (line.startsWith('event:')) event = line.slice(6).replace(/^ /, '');
+    else if (line !== '' && line[0] !== ':' && !/^(id|retry):/.test(line)) { junk += line.length; if (junk > junkLimit) break; }
+    if (!m) break;
+    pos = m.index + m[0].length;
+  }
+  return { event, data: data.length ? data.join('\n') : null, junk };
+}
+
+// 透传时的打码(r240 安全审计重要 1;安全复审 R240-8 推广到流里任何位置的块)。
+const NORMAL_EVENT_TYPES = new Set(['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop', 'ping']);
+// 查凭证前先还原 JSON 里的 \uXXXX 与 \/ 转义:命令行解析后显示的是还原后的字符(整段写成 \u0073k-… 的凭证、
+// 被 \u200b 这类不可见字符隔开的凭证,显示时都会连成一片);还原后再按出口的清理规则去掉不可见字符。
+const JSON_U_ESCAPE_RE = /\\u([0-9a-fA-F]{4})/g;
+function textHasSecret(text, secrets) {
+  const t = cleanMessageText(text.replace(JSON_U_ESCAPE_RE, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/\\\//g, '/'));
+  return redactSecrets(t, secrets) !== t;
+}
+// 透传时的一个事件块(latin1 字节串,不含分隔的空行)。返回 null 表示原样转发;{ block } 是打码后的整块(文字,按 UTF-8 写出);
+// { fatal } 表示改写后仍查得到凭证(在键名里、嵌套太深逐值打码失败等),由调用方走统一出口报错并结束。
+// 只在查到凭证片段时才看块的内容:正常块(已知的事件类型,不带 error)原样转发,模型输出里可能有用户自己贴的 Key;
+// 报错块(event: error、data 的 type 为 error 或带 error 对象)与认不出的块:data 逐值打码、error.message 按出口定稿、
+// 重新序列化,event 等其它行保留、type 不变。export 仅为可单测。
+export function redactSseBlock(blockBin, secrets) {
+  let text = Buffer.from(blockBin, 'latin1').toString('utf8');
+  const bom = text.charCodeAt(0) === 0xfeff; // 正文开头的 BOM:判断时去掉,改写时照样带上
+  if (bom) text = text.slice(1);
+  if (!textHasSecret(text, secrets)) return null;
+  const ev = readSseBlock(text);
+  if (ev.data === null) return null; // 没有 data 行:命令行不会派发这个事件
+  const j = parseOrUndefined(ev.data);
+  const isError = ev.event === 'error' || (isPlainObject(j) && (j.type === 'error' || !!j.error));
+  if (!isError && isPlainObject(j) && NORMAL_EVENT_TYPES.has(j.type)) return null;
+  const parsed = parseJsonRedacted(ev.data, secrets);
+  if (parsed && isPlainObject(parsed.value)) {
+    const obj = parsed.value;
+    if (isPlainObject(obj.error) && typeof obj.error.message === 'string') obj.error.message = finalizeMessage(obj.error.message, secrets);
+    let data = null;
+    try { data = JSON.stringify(obj); } catch {}
+    if (data !== null) {
+      const others = text.split(/\r\n|\r|\n/).filter((l) => !l.startsWith('data:')).map((l) => l + '\n').join('');
+      const block = (bom ? String.fromCharCode(0xfeff) : '') + others + 'data: ' + data;
+      if (!textHasSecret(block, secrets)) return { block };
+    }
+  }
+  return { fatal: { obj: isPlainObject(j) ? j : null, data: ev.data } };
+}
+
+const FIRST_EVENT_MAX_BYTES = 64 * 1024; // 流式请求等首个完整 data 事件:最多缓冲这么多
+const FIRST_EVENT_MAX_MS = 30000; // ……最多等这么久;超出就写头开始透传(退回改前的做法)
+const OK_BODY_MAX_BYTES = 16 * 1024 * 1024; // 整体缓冲上限:非流式回复正文通常在 1MB 以内,超出就把已缓冲部分与其余原样透传
+const PASS_BLOCK_MAX_BYTES = 1024 * 1024; // 透传时一个事件块最多先留这么多(正常的事件远小于它)
+// 安全复审 R240-6:原样转发原字节之前,对已缓冲文本的开头这么多码元清理后查一次凭证片段,查到就改走统一出口
+const RAW_CHECK_UNITS = 128 * 1024;
+// 行首(可带空白)的 data: 行、event: 行与注释行(: 开头)。与 /(^|\n)\s*data:/ 这类写法等价;\s* 会跨行回溯,
+// 在大正文上是平方级,这里只在一行内回溯。
+const SSE_DATA_LINE_RE = /(?:^|\n)[^\S\n]*data:/;
+const SSE_EVENT_LINE_RE = /(?:^|\n)[^\S\n]*event:/;
+const SSE_COMMENT_LINE_RE = /(?:^|\n)[^\S\n]*:/;
+
+// r240 方案 2.5:POST /v1/messages 的 2xx 内容检查。按请求的 stream 字段与正文首个非空白字符判断,不看 Content-Type
+// (命令行不看它,SSE 正文标成 JSON、纯文本或不标都能正常解析)。正常回复的字节原样发出。
+//   流式请求 + 正文像 SSE(首字符 e、d、:):等到首个完整 data 事件(64KB 内;从收到响应头起 30 秒内);是带字符串 type 的对象
+//     (含标准 error 事件,交给命令行按流内错误处理)→ 写头、写出缓冲、之后逐块透传;没有 type 但顶层有 error → 按归类表;
+//     其它对象、不能解析、首事件前流就结束 → 第 3 类。
+//   首字符 {(流式与非流式):整体缓冲;type 为 message → 原样发出;顶层有 error → 按归类表;其它 → 第 3 类。
+//   非流式请求 + SSE 正文:整体缓冲,任一 data 事件是错误(标准 type:error 按 error.type 定状态;顶层 error 按归类表)
+//     → 报错;没有错误事件 → 原样透传。
+//   空体(含 204)、<、其它 → 第 3 类。读正文中途失败 → 已收到的照旧发回(与改前一样)。
+async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
+  const status = upstreamResp.status;
+  const reader = upstreamResp.body ? upstreamResp.body.getReader() : null;
+  const decoder = new TextDecoder();
+  const chunks = [];
+  let total = 0;
+  let text = '';
+  let ended = !reader;
+  let failed = false;
+  let pending = null;
+  // 读下一块进缓冲。deadline(时间戳)先到时返回 'timeout',那一次读留在 pending 里,透传时接着用。
+  const readMore = async (deadline) => {
+    if (ended) return 'end';
+    pending ??= reader.read();
+    let timer;
+    try {
+      const res = await (deadline === undefined ? pending
+        : Promise.race([pending, new Promise((r) => { timer = setTimeout(() => r(null), Math.max(0, deadline - Date.now())); })]));
+      if (res === null) return 'timeout';
+      pending = null;
+      if (res.done) { ended = true; text += decoder.decode(); return 'end'; }
+      const b = Buffer.from(res.value);
+      chunks.push(b);
+      total += b.length;
+      text += decoder.decode(b, { stream: true });
+      return 'data';
+    } catch {
+      pending = null; ended = true; failed = true; return 'end';
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const stopReading = () => { if (!ended && reader) reader.cancel().catch(() => {}); ended = true; };
+  // 透传。sse 为 true 时按事件块转发(安全复审 R240-8):正常块原字节;报错块与认不出的块含凭证片段时改写打码,
+  // 改写不了就写一个打过码的 SSE error 事件后结束(统一出口)。块收到结尾的空行前先留着(命令行也要等到空行才处理
+  // 这个事件,不增加可见的延迟),所以跨读取拆开的块拼齐了再判;一块超过 PASS_BLOCK_MAX_BYTES 就原样转发这一块。
+  const passThrough = async (sse = true) => {
+    let pend = ''; // 还没转发的字节(latin1:一字节一字符,下标就是字节位置)
+    let searchFrom = 0;
+    let oversized = false; // 当前块超过上限、开头已原样转发:到下一个空行为止都原样转发
+    let fatal = null;
+    const writeBin = (s) => clientRes.write(Buffer.from(s, 'latin1'));
+    const emit = (blockBin, sepBin) => {
+      const r = oversized ? null : redactSseBlock(blockBin, ctx.secrets);
+      oversized = false;
+      if (r === null) writeBin(blockBin + sepBin);
+      else if (r.block !== undefined) { clientRes.write(Buffer.from(r.block, 'utf8')); writeBin(sepBin); }
+      else fatal = r.fatal;
+    };
+    const feed = (b) => {
+      if (!sse) { clientRes.write(b); return; }
+      pend += b.toString('latin1');
+      for (let e; !fatal && (e = nextBlockEnd(pend, Math.max(0, searchFrom - 3)));) {
+        const blockBin = pend.slice(0, e.end);
+        const sepBin = pend.slice(e.end, e.next);
+        pend = pend.slice(e.next);
+        searchFrom = 0;
+        emit(blockBin, sepBin);
+      }
+      searchFrom = pend.length;
+      if (!fatal && !oversized && pend.length > PASS_BLOCK_MAX_BYTES) {
+        // 超长块原样转发前(R240-6):开头 128K 查到凭证片段就改走统一出口
+        const head = Buffer.from(pend.slice(0, RAW_CHECK_UNITS), 'latin1').toString('utf8');
+        if (textHasSecret(head, ctx.secrets)) { fatal = { obj: null, data: head }; return; }
+      }
+      if (!fatal && pend.length > PASS_BLOCK_MAX_BYTES) { writeBin(pend); pend = ''; searchFrom = 0; oversized = true; }
+    };
+    try {
+      clientRes.writeHead(status, { 'Content-Type': ct, 'Cache-Control': 'no-cache' });
+      for (const c of chunks) {
+        feed(c);
+        if (fatal) break;
+        await new Promise((r) => setImmediate(r)); // 已缓冲的部分可能有 16MB:逐块让出事件循环
+      }
+      chunks.length = 0;
+      if (!ended && !fatal) {
+        for (;;) {
+          const res = await (pending ?? reader.read());
+          pending = null;
+          if (res.done) break;
+          feed(Buffer.from(res.value));
+          if (fatal) break;
+        }
+      }
+    } catch { /* 上游中途断开或调用方已断开 */ }
+    try { if (!fatal && pend) emit(pend, ''); } catch {}
+    if (fatal) {
+      stopReading();
+      const { obj, data } = fatal;
+      const hit = (obj && extractUpstreamError(obj)) || { message: summarizeUpstreamBody(obj ?? data, ctx.secrets) };
+      const type = isPlainObject(obj?.error) && typeof obj.error.type === 'string' ? obj.error.type : 'api_error';
+      sendUpstreamError(clientRes, { status: 502, message: hit.message, type, noRetry: true, secrets: ctx.secrets });
+      return;
+    }
+    try { clientRes.end(); } catch {}
+  };
+
+  // 流式请求从收到响应头起最多等 30 秒(含等首个非空白字符);超时就写头开始透传(退回改前的做法)。
+  const deadline = wantStream ? Date.now() + FIRST_EVENT_MAX_MS : undefined;
+  // 安全复审 R240-4:等首字符、首个事件时只扫新到的片段,不每收一块就重扫全文、重新切分。
+  let first = '';
+  const nonSpace = /\S/g;
+  for (;;) {
+    const m = nonSpace.exec(text);
+    if (m) { first = m[0]; break; }
+    nonSpace.lastIndex = text.length; // 没找到时 lastIndex 会归零:下次从已查过的末尾接着查
+    if (ended || total > OK_BODY_MAX_BYTES) break;
+    if (await readMore(deadline) === 'timeout') { await passThrough(); return; }
+  }
+  if (failed) { await passThrough(); return; }
+  const sseLike = first === 'e' || first === 'd' || first === ':';
+
+  if (wantStream && sseLike) {
+    let blockStart = 0; // text 里还没切出的那一块的开头
+    let searchFrom = 0; // 之前查到的位置:块边界最长 4 个字符,往回让 3 个,接上跨块的边界
+    for (;;) {
+      if (failed) { await passThrough(); return; }
+      let firstData = null;
+      for (let b; firstData === null && (b = nextBlockEnd(text, Math.max(blockStart, searchFrom - 3)));) {
+        firstData = readSseBlock(text.slice(blockStart, b.end)).data;
+        blockStart = b.next;
+      }
+      searchFrom = text.length;
+      if (firstData === null && ended && blockStart < text.length) firstData = readSseBlock(text.slice(blockStart)).data;
+      if (firstData !== null) {
+        const j = parseOrUndefined(firstData);
+        if (isPlainObject(j) && typeof j.type === 'string') {
+          await passThrough(); // 首个事件是标准 error 时由透传的逐块打码处理(只在查到凭证时改字节)
+          return;
+        }
+        stopReading();
+        if (isPlainObject(j) && j.error) sendOkBodyError(clientRes, j, ctx);
+        else sendNotReplyError(clientRes, text, ctx);
+        return;
+      }
+      if (ended) {
+        // 没有 data: 行、但有 event: 行或注释行时用固定文案(与 OpenAI 转换代理一致);连这些流格式行都没有的纯文本
+        // (首字符是 e、d,如 `error code: 1015`)不是流,按第 3 类用原文做摘要(裁判建议 1、任务文件安全审计修复第 6 条)
+        const noDataLines = !SSE_DATA_LINE_RE.test(text) && (SSE_EVENT_LINE_RE.test(text) || SSE_COMMENT_LINE_RE.test(text));
+        sendNotReplyError(clientRes, text, ctx, noDataLines ? SUMMARY_NO_DATA_LINES : undefined);
+        return;
+      }
+      if (total > FIRST_EVENT_MAX_BYTES || await readMore(deadline) === 'timeout') { await passThrough(); return; }
+    }
+  }
+
+  // 其余情形整体缓冲(最多 16MB)
+  while (!ended && total <= OK_BODY_MAX_BYTES) await readMore();
+  if (failed) { await passThrough(); return; }
+  if (total > OK_BODY_MAX_BYTES) {
+    if (sseLike) { await passThrough(true); return; }
+    // 超 16MB 的 JSON 原样转发前(R240-6):开头 128K 查到凭证片段就按第 3 类报错(统一出口打码)
+    if (first === '{' && !textHasSecret(text.slice(0, RAW_CHECK_UNITS), ctx.secrets)) { await passThrough(false); return; }
+    stopReading();
+    sendNotReplyError(clientRes, text, ctx);
+    return;
+  }
+  if (!first) { sendNotReplyError(clientRes, '', ctx); return; }
+  if (first === '{') {
+    const j = parseOrUndefined(text);
+    if (isPlainObject(j) && j.type === 'message') { await passThrough(false); return; }
+    if (isPlainObject(j) && j.error) { sendOkBodyError(clientRes, j, ctx); return; }
+    sendNotReplyError(clientRes, isPlainObject(j) ? j : text, ctx);
+    return;
+  }
+  if (sseLike) {
+    // 首字符像流、整段却没有 data: 或 event: 行:不按 200 原样透传,按第 3 类报错(裁判建议 1)。只有注释行时用固定文案
+    // (与 OpenAI 转换代理一致),连注释行也没有的纯文本用原文做摘要(任务文件安全审计修复第 6 条)
+    if (!SSE_DATA_LINE_RE.test(text) && !SSE_EVENT_LINE_RE.test(text)) {
+      sendNotReplyError(clientRes, text, ctx, SSE_COMMENT_LINE_RE.test(text) ? SUMMARY_NO_DATA_LINES : undefined);
+      return;
+    }
+    // 逐个事件块往后走(不生成整段数组),任一事件是错误就报错。安全复审重要 1:解析失败到 PARSE_FAIL_MAX 次、或不认识的
+    // 内容累计到 UNREC_MAX_UNITS 就停:还没见过认得的事件(带字符串 type 的对象)→ 第 3 类;见过 → 不再往下找,照旧透传。
+    let recognized = false;
+    let failures = 0;
+    let junk = 0;
+    for (let pos = 0; pos < text.length;) {
+      const b = nextBlockEnd(text, pos);
+      const ev = readSseBlock(text.slice(pos, b ? b.end : text.length), UNREC_MAX_UNITS - junk);
+      pos = b ? b.next : text.length;
+      junk += ev.junk;
+      const j = ev.data === null ? undefined : parseOrUndefined(ev.data);
+      if (ev.data !== null && j === undefined) { failures++; junk += ev.data.length; }
+      else if (ev.data !== null && !(isPlainObject(j) && (typeof j.type === 'string' || j.error))) junk += ev.data.length;
+      if (failures >= PARSE_FAIL_MAX || junk >= UNREC_MAX_UNITS) {
+        if (!recognized) { sendNotReplyError(clientRes, text, ctx); return; }
+        break;
+      }
+      if (!isPlainObject(j)) continue;
+      if (typeof j.type === 'string' && j.type !== 'error') recognized = true;
+      if (j.type === 'error') {
+        const hit = extractUpstreamError(j) || { message: summarizeUpstreamBody(j, ctx.secrets), codes: [] };
+        const cls = classifyUpstreamError({ status: statusForErrorType(isPlainObject(j.error) ? j.error.type : undefined), message: hit.message, codes: hit.codes, startedAt: ctx.startedAt });
+        sendUpstreamError(clientRes, { status: cls.status, message: hit.message, noRetry: cls.noRetry, secrets: ctx.secrets });
+        return;
+      }
+      if (typeof j.type !== 'string' && j.error) { sendOkBodyError(clientRes, j, ctx); return; }
+    }
+    // 没有错误事件:原样透传(中转对非流式请求强制回流式正文的情形,本轮不处理)
+    await passThrough();
+    return;
+  }
+  sendNotReplyError(clientRes, text, ctx);
 }
 
 export function startAnthropicProxy(port = ANTHROPIC_PROXY_PORT) {

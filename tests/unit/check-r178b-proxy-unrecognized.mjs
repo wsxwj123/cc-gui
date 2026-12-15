@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // r178b:openai 协议代理里「上游按 200 返回了根本不是回复的东西」时用到的三个纯函数(白盒)。
 //   · summarizeUpstreamBody:字段取值顺序、去网页标签、清理控制字符、截断、限时。
-//   · maskSecret:Key 打码(靠前、跨截断点、中间夹控制字符、不足 8 个字符、多处重叠)。
+//   · redactSecrets(r240 起由 maskSecret 改名):Key 打码(靠前、跨截断点、中间夹控制字符、4-7 字短 Key 整串遮、多处重叠)。
 //   · isStreamChunkShape:流里「认得的数据块」。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -19,8 +19,10 @@ process.env.NO_PROXY = '127.0.0.1,localhost';
 process.env.no_proxy = '127.0.0.1,localhost';
 
 const {
-  summarizeUpstreamBody, maskSecret, isStreamChunkShape, pickUnrecognizedSource, startOpenAIProxy, setOpenAIUpstream,
+  isStreamChunkShape, pickUnrecognizedSource, startOpenAIProxy, setOpenAIUpstream,
 } = await import('../../server/services/openai-proxy.js');
+// r240:摘要与打码迁到两个代理共用的 utils/upstream-errors.js;maskSecret 改名 redactSecrets(第二个参数可为单个凭证或凭证数组)
+const { summarizeUpstreamBody, redactSecrets } = await import('../../server/utils/upstream-errors.js');
 
 const KEY = 'sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ012'; // 32 个字符的假 Key
 assert.equal(KEY.length, 32);
@@ -92,14 +94,14 @@ assert.equal(summarizeUpstreamBody('  a \n\n\t b\r\n  c  '), 'a b c'); ok();
   const c = summarizeUpstreamBody('key=' + KEY.slice(0, 16) + '\u0001' + KEY.slice(16) + ' end', KEY); // 中间夹控制字符
   assert.ok(c.includes('***'), c); noKeyRun(c, '夹控制字符'); assert.equal(c, 'key=*** end'); ok();
 
-  assert.equal(maskSecret('abc1234 abc1234', 'abc1234'), 'abc1234 abc1234', 'Key 不足 8 个字符不打码'); ok();
-  assert.equal(maskSecret('abc', ''), 'abc'); ok();
-  assert.equal(maskSecret('abc', undefined), 'abc'); ok();
+  assert.equal(redactSecrets('abc1234 abc1234', 'abc1234'), '*** ***', 'r240:4-7 字的短 Key 整串遮'); ok();
+  assert.equal(redactSecrets('abc', ''), 'abc'); ok();
+  assert.equal(redactSecrets('abc', undefined), 'abc'); ok();
   // 多处重叠:Key 的两段重叠片段与多次出现
-  assert.equal(maskSecret('[' + KEY.slice(0, 12) + '][' + KEY.slice(5, 20) + ']' + KEY + KEY, KEY), '[***][***]***'); ok();
-  assert.equal(maskSecret('x' + KEY.slice(3, 10) + 'y', KEY), 'x' + KEY.slice(3, 10) + 'y', '7 个字符的片段不打码'); ok();
-  assert.equal(maskSecret('aaaaaaaaaaa', 'aaaaaaaa'), '***', '自重叠'); ok();
-  assert.equal(maskSecret(KEY.toLowerCase(), KEY), KEY.toLowerCase(), '区分大小写'); ok();
+  assert.equal(redactSecrets('[' + KEY.slice(0, 12) + '][' + KEY.slice(5, 20) + ']' + KEY + KEY, KEY), '[***][***]***'); ok();
+  assert.equal(redactSecrets('x' + KEY.slice(3, 10) + 'y', KEY), 'x' + KEY.slice(3, 10) + 'y', '7 个字符的片段不打码'); ok();
+  assert.equal(redactSecrets('aaaaaaaaaaa', 'aaaaaaaa'), '***', '自重叠'); ok();
+  assert.equal(redactSecrets(KEY.toLowerCase(), KEY), KEY.toLowerCase(), '区分大小写'); ok();
 }
 
 // ── isStreamChunkShape ────────────────────────────────────────────────────────
@@ -222,20 +224,21 @@ for (const [v, want] of [
     return { status: r.status, retry: r.headers.get('x-should-retry'), message: j?.error?.message ?? '', ms: performance.now() - t0 };
   };
   const ES = 'text/event-stream';
-  const is502 = (r, label) => {
-    assert.equal(r.status, 502, `${label}:状态码`);
+  // r240:原因含「余额不足」等额度字样的第 3 类回 429(接口文件第 2 节「200 但不是回复」行),其余仍为 502
+  const is502 = (r, label, status = 502) => {
+    assert.equal(r.status, status, `${label}:状态码`);
     assert.equal(r.retry, 'false', `${label}:x-should-retry`);
     assert.ok(r.message.startsWith(PREFIX), `${label}:前缀,实际 ${r.message}`);
   };
   let r = await call(ES, '{\n  "code": 429,\n  "msg": "余额不足,请充值"\n}\n');
-  is502(r, 'D1 多行 JSON'); assert.equal(r.message, PREFIX + '余额不足,请充值'); ok();
+  is502(r, 'D1 多行 JSON', 429); assert.equal(r.message, PREFIX + '余额不足,请充值'); ok();
   r = await call(ES, 'upstream busy\ntry again later\n');
   is502(r, 'D2 两行纯文本'); assert.ok(r.message.includes('upstream busy') && r.message.includes('try again later'), r.message); ok();
   r = await call(ES, '<!DOCTYPE html>\n<html><body>\n<h1>504 Gateway Time-out</h1>\n</body></html>\n');
   is502(r, 'D3 多行网页');
   assert.ok(r.message.includes('504 Gateway Time-out') && !r.message.includes('<') && !r.message.includes('>'), r.message); ok();
   r = await call(ES, 'data: {"code":429,"msg":"余额不足,请充值"}\n\n');
-  is502(r, 'D4a 单行数据'); assert.equal(r.message, PREFIX + '余额不足,请充值'); ok();
+  is502(r, 'D4a 单行数据', 429); assert.equal(r.message, PREFIX + '余额不足,请充值'); ok();
   r = await call('text/plain', 'Error: quota exceeded\ndata: see the billing page\n');
   is502(r, 'D4b 回放整段'); assert.ok(r.message.includes('Error: quota exceeded') && r.message.includes('data: see the billing page'), r.message); ok();
   r = await call(ES, 'x\n'.repeat(30000));

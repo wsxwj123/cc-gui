@@ -3,6 +3,8 @@
 // wording must surface as `prompt is too long: <original>` (the only wording the
 // CLI recognizes to shrink-and-retry the compact summarization request);
 // 401/429/balance errors must pass through UNCHANGED; normal streams untouched.
+// r240:余额类错误的状态码改为 429 并加 x-should-retry:false,正文仍原样;非 JSON 错误体(网页等)改写成标准错误体;
+// 错误体最多读 256KB,超出部分不读不转发(防止跨在 256KB 处的 Key 漏出)。
 // Run: `node scripts/check-compact-error-normalize.mjs`.
 import http from 'node:http';
 import { setOpenAIUpstream, startOpenAIProxy, getProxyPort, normalizeContextOverflow } from '../server/services/openai-proxy.js';
@@ -143,7 +145,7 @@ const antUpstream = http.createServer((req, res) => {
     res.writeHead(429, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Rate limited: too many tokens per minute' } }));
   } else if (antMode === 'huge400') {
-    // 坏网关 MB 级 HTML 错误页(含超限特征词)—— 超 256KB 缓冲上限,不解析原样透传
+    // 坏网关 MB 级 HTML 错误页(超限特征词在 256KB 之后)—— r240:只读前 256KB,改写成标准错误体,特征词读不到、不触发超限改写
     res.writeHead(400, { 'Content-Type': 'text/html' });
     res.end('<html>' + 'x'.repeat(300 * 1024) + ' too many tokens </html>');
   } else { // normal anthropic SSE
@@ -163,7 +165,7 @@ async function postAnt() {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: 'x', stream: true, max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] }),
   });
-  return { status: r2.status, text: await r2.text() };
+  return { status: r2.status, retry: r2.headers.get('x-should-retry'), text: await r2.text() };
 }
 
 antMode = 'ctx400_oai';
@@ -193,11 +195,12 @@ assert(r.status === 429 && /exceeded your rate limit/.test(r.text) && !/prompt i
 
 antMode = 'balance400';
 r = await postAnt();
-assert(r.status === 400 && r.text === JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Insufficient Balance' } }), 'ant balance 400 → byte-identical passthrough');
+assert(r.status === 429 && r.retry === 'false' && r.text === JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Insufficient Balance' } }), 'ant balance 400 → 429 + no-retry, body byte-identical passthrough');
 
 antMode = 'nonjson502';
 r = await postAnt();
-assert(r.status === 502 && r.text === '<html>Bad Gateway</html>', 'ant non-JSON error body → passthrough as-is');
+let ej = (() => { try { return JSON.parse(r.text); } catch { return null; } })();
+assert(r.status === 502 && ej?.type === 'error' && ej.error?.type === 'api_error' && ej.error.message === 'Bad Gateway', 'ant non-JSON error body → standard error body, tags stripped (r240)');
 
 antMode = 'rate429_tokens';
 r = await postAnt();
@@ -205,8 +208,8 @@ assert(r.status === 429 && /too many tokens/.test(r.text) && !/prompt is too lon
 
 antMode = 'huge400';
 r = await postAnt();
-const hugeExpected = '<html>' + 'x'.repeat(300 * 1024) + ' too many tokens </html>';
-assert(r.status === 400 && r.text === hugeExpected && !/prompt is too long/.test(r.text.slice(0, 100)), 'ant >256KB 400 body → passthrough byte-identical, not parsed/rewritten');
+ej = (() => { try { return JSON.parse(r.text); } catch { return null; } })();
+assert(r.status === 400 && ej?.error?.type === 'invalid_request_error' && r.text.length < 4096 && !/prompt is too long|too many tokens/.test(r.text), 'ant >256KB 400 body → only first 256KB read, standard error body, not rewritten (r240)');
 
 antMode = 'normal';
 r = await postAnt();
