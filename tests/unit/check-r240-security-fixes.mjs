@@ -2,7 +2,8 @@
 // r240 安全审计修复的白盒单测(.devflow/SECURITY-r240-upstream-errors.md 重要 1、2 与裁判建议 1)。
 //   · 重要 1:Anthropic 格式代理流式请求的首个事件是标准 error 时,data 打码、message 按出口定稿;没有凭证时字节不变。
 //   · 重要 2:定稿与摘要先截 64K 码元窗口;OpenAI 转换代理非流式 2xx 正文最多读 16MB;A16 聚合按剩余额度切片。
-//   · 裁判建议 1:Anthropic 格式代理按首字符当成流、正文却没有 data: 或 event: 行时,按第 3 类用原文做摘要。
+//   · 裁判建议 1 与第 6 条:Anthropic 格式代理按首字符当成流、正文却没有 data: 或 event: 行时按第 3 类报错;
+//     只有注释行用固定文案(与 OpenAI 转换代理一致),没有任何流格式行的纯文本用原文做摘要。
 //   · 任务文件安全审计修复第 5 条:OpenAI 转换代理判断「是不是流」的正则只在一行内回溯(大量换行时耗时线性)。
 // 只连本机回环上的假中转;看不见的字符一律用 String.fromCharCode 构造。
 import assert from 'node:assert/strict';
@@ -178,7 +179,9 @@ const firstData = (text) => JSON.parse(text.split(/\r?\n/).find((l) => l.startsW
     assert.equal(msgOf(r1), UNRECOGNIZED_PREFIX + 'error code: 1015', `${L} 原话`);
     assert.equal(msgOf(await post(stream, [`denied: key ${KEY}`], 'text/plain')), UNRECOGNIZED_PREFIX + 'denied: key ***', `${L} 原话打码`);
     const r3 = await post(stream, [': keepalive\n\n'], SSE);
-    assert.equal(r3.status, 502); assert.equal(msgOf(r3), UNRECOGNIZED_PREFIX + ': keepalive', `${L} 只有注释`);
+    assert.equal(r3.status, 502); assert.equal(r3.retry, 'false');
+    assert.equal(msgOf(r3), UNRECOGNIZED_PREFIX + SUMMARY_NO_DATA_LINES, `${L} 只有注释:固定文案`);
+    assert.equal(msgOf(await post(stream, ['  : ping\r\n\r\n: ping\r\n\r\n'], SSE)), UNRECOGNIZED_PREFIX + SUMMARY_NO_DATA_LINES, `${L} 行首带空白、CRLF 的注释`);
   }
   ok();
   // 只有 event: 行、没有 data: 行:流式请求仍用固定文案;非流式请求收到不带错误的流照旧原样透传
