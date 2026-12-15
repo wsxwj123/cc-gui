@@ -14,7 +14,7 @@ import {
   cleanMessageText, finalizeMessage, summarizeUpstreamBody, SUMMARY_NO_TEXT, SUMMARY_NO_DATA_LINES, UNRECOGNIZED_PREFIX,
 } from '../../server/utils/upstream-errors.js';
 import { startOpenAIProxy, setOpenAIUpstream } from '../../server/services/openai-proxy.js';
-import { redactFirstErrorEvent, startAnthropicProxy, setAnthropicUpstream } from '../../server/services/anthropic-proxy.js';
+import { redactSseBlock, startAnthropicProxy, setAnthropicUpstream } from '../../server/services/anthropic-proxy.js';
 
 let n = 0;
 const ok = () => { n++; };
@@ -111,14 +111,14 @@ const firstData = (text) => JSON.parse(text.split(/\r?\n/).find((l) => l.startsW
   assert.ok(r7.buf.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), '(g) BOM 保留');
   noWindows(r7.buf.toString('utf8'), KEY, '(g)'); ok();
 
-  // (h) 函数本身:没有 data 行、data 不是 JSON、首个事件没有凭证 → 原 Buffer;多行 data 合并后打码
-  for (const s of [': only comment\n\n', 'event: x\n\n', 'data: not json\n\n', errEv('fine') + errEv(KEY)]) {
-    const b = Buffer.from(s, 'utf8');
-    assert.equal(redactFirstErrorEvent(b, [KEY]), b, `(h) 原样返回:${JSON.stringify(s.slice(0, 30))}`);
+  // (h) 逐块函数本身:没有凭证、没有 data 行、正常块(模型输出里有凭证)→ null 原样;多行 data 合并后打码
+  const L1 = (x) => Buffer.from(x, 'utf8').toString('latin1');
+  const delta = (t) => ev('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: t } }).trim();
+  for (const x of [': only comment', 'event: x', 'data: not json', errEv('fine').trim(), `: key ${KEY}`, delta(KEY)]) {
+    assert.equal(redactSseBlock(L1(x), [KEY]), null, `(h) 原样:${JSON.stringify(x.slice(0, 30))}`);
   }
-  const multi = Buffer.from(`event: error\ndata: {"type":"error",\ndata: "error":{"type":"api_error","message":"${KEY}"}}\n\n`, 'utf8');
-  const out = redactFirstErrorEvent(multi, [KEY]).toString('utf8');
-  assert.equal(out, 'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"***"}}\n\n', '(h) 多行 data'); ok();
+  const multi = `event: error\ndata: {"type":"error",\ndata: "error":{"type":"api_error","message":"${KEY}"}}`;
+  assert.deepEqual(redactSseBlock(L1(multi), [KEY]), { block: 'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"***"}}' }, '(h) 多行 data'); ok();
 }
 
 // ── 重要 2:有界窗口、16MB 上限、A16 切片 ──────────────────────────────────────
@@ -293,6 +293,29 @@ const errMsg = (r) => JSON.parse(r.buf.toString('utf8')).error.message;
   assert.equal(r2.status, 200);
   const texts = t2.split('\n').filter((l) => l.startsWith('data:') && l.includes('text_delta')).map((l) => JSON.parse(l.slice(5)).delta.text);
   assert.deepEqual(texts, ['前', '后'], '超长行前后的内容'); assert.ok(t2.includes('message_stop')); ok();
+}
+
+// ── 复审第 4 条(R240-8):透传时流里任何位置的报错块都打码 ─────────────────────────────
+{
+  const START = ev('message_start', { type: 'message_start', message: { id: 'm2' } });
+  const delta = (t) => ev('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: t } }).trim();
+  // (a) 先 ping、再 error,分两次到达:前面的块原样,报错块打码、type 不变
+  const r1 = await post(true, [START + PING, errEv(`bad key ${KEY}`)]);
+  const t1 = r1.buf.toString('utf8');
+  assert.equal(r1.status, 200); assert.ok(t1.startsWith(START + PING), '(a) 前面的块原样');
+  const tail1 = t1.slice((START + PING).length);
+  assert.ok(tail1.startsWith('event: error\ndata: '), tail1.slice(0, 40));
+  assert.equal(firstData(tail1).error.message, 'bad key ***'); assert.equal(firstData(tail1).error.type, 'overloaded_error');
+  noWindows(t1, KEY, '(a)'); ok();
+  // (b) 报错块被拆在两次读取里:拼齐再判
+  const e2 = Buffer.from(START + errEv(KEY) + PING, 'utf8');
+  const r2 = await post(true, [e2.subarray(0, START.length + 30), e2.subarray(START.length + 30)]);
+  const t2 = r2.buf.toString('utf8');
+  noWindows(t2, KEY, '(b)'); assert.ok(t2.includes('"message":"***"') && t2.endsWith(PING), '(b) 拼齐后打码、之后的块原样'); ok();
+  // (c) 正常块里有凭证(模型输出里用户自己贴的 Key)、流中途的报错块不含凭证:字节都不变
+  const normal = START + delta(`你的 Key 是 ${KEY}`) + '\n\n' + errEv('忙') + PING;
+  const r3 = await post(true, [normal]);
+  assert.ok(r3.buf.equals(Buffer.from(normal, 'utf8')), '(c) 字节不变'); ok();
 }
 
 console.log(`check-r240-security-fixes: ${n} assertion groups passed`);

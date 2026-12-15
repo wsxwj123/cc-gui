@@ -477,7 +477,8 @@ function respondErrorBody(clientRes, upstreamStatus, ct, buf, overflow, ctx) {
 const parseOrUndefined = (s) => { try { return JSON.parse(s); } catch { return undefined; } };
 
 // SSE 的行尾(\r\n、\r、\n,命令行的解析器三种都认)与空行(两个行尾相连,分隔事件块)。只向前扫,不生成整段数组。
-const SSE_BLOCK_END_RE = /(?:\r\n|\r|\n)(?:\r\n|\r|\n)/g;
+// 单独的 \r 后面不能紧跟 \n:否则回溯时会把一个 \r\n 拆成两个行尾,当成空行。
+const SSE_BLOCK_END_RE = /(?:\r\n|\r(?!\n)|\n)(?:\r\n|\r(?!\n)|\n)/g;
 const SSE_LINE_END_RE = /\r\n|\r|\n/g;
 // s 里从 from 起的下一个事件块边界:{ end: 块结束位置, next: 分隔之后的位置 };没有返回 null。
 function nextBlockEnd(s, from) {
@@ -504,46 +505,49 @@ function readSseBlock(block, junkLimit = Infinity) {
   return { event, data: data.length ? data.join('\n') : null, junk };
 }
 
-// r240 安全审计重要 1:流式请求的首个事件是标准 error 时整块透传给命令行(由它按流内错误处理),服务商回显在报错里的
-// 凭证会跟着出去。buf 是缓冲的原字节:对首个带 data 行的事件,data 逐值打码,error.message 再按统一出口清理、打码、截断;
-// 只在打到码时把这一块换成「其它行原样 + 一行重新序列化的 data」(type 不变),其余字节不动;没有打到码返回原 buf,字节不变。
-// 分隔符与行尾都是 ASCII,UTF-8 多字节字符里不会出现 \r \n:按 latin1 解码后下标就是字节位置。流中途的 error 事件不处理。
-// export 仅为可单测。
-export function redactFirstErrorEvent(buf, secrets) {
-  const bin = buf.toString('latin1');
-  const sep = /\r?\n\r?\n/g;
-  let start = buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf ? 3 : 0; // 解码文字时 BOM 已被去掉,这里跳过它的三个字节
-  sep.lastIndex = start;
-  for (;;) {
-    const m = sep.exec(bin);
-    const end = m ? m.index : bin.length;
-    const lines = bin.slice(start, end).split(/\r?\n/);
-    const dataLines = lines.filter((l) => l.startsWith('data:'));
-    if (dataLines.length > 0) {
-      const data = Buffer.from(dataLines.map((l) => l.slice(5).replace(/^ /, '')).join('\n'), 'latin1').toString('utf8');
-      const parsed = parseJsonRedacted(data, secrets);
-      if (!parsed || !isPlainObject(parsed.value)) return buf;
-      const obj = parsed.value;
-      let masked = parsed.changed;
-      if (isPlainObject(obj.error) && typeof obj.error.message === 'string') {
-        // 出口顺序是先清理后打码:被控制字符隔开的凭证清理后才连成一片,按这个顺序再查一次
-        const cleaned = cleanMessageText(obj.error.message);
-        if (redactSecrets(cleaned, secrets) !== cleaned) masked = true;
-        if (masked) obj.error.message = finalizeMessage(obj.error.message, secrets);
-      }
-      if (!masked) return buf;
-      const others = lines.filter((l) => !l.startsWith('data:')).map((l) => l + '\n').join('');
-      const block = Buffer.concat([Buffer.from(others, 'latin1'), Buffer.from('data: ' + JSON.stringify(obj), 'utf8')]);
-      return Buffer.concat([buf.subarray(0, start), block, buf.subarray(end)]);
+// 透传时的打码(r240 安全审计重要 1;安全复审 R240-8 推广到流里任何位置的块)。
+const NORMAL_EVENT_TYPES = new Set(['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop', 'ping']);
+// JSON 里转义写法的不可见字符(\u0001、\u200b 等,与 cleanMessageText 删掉的是同一批):去掉后再查凭证,被它们隔开的
+// 凭证在命令行显示时会连成一片。
+const INVISIBLE_ESCAPE_RE = /\\u(?:000[0-8b-fB-F]|001[0-9a-fA-F]|007[fF]|00[89][0-9a-fA-F]|200[b-fB-F]|202[a-eA-E]|206[6-9]|[fF][eE][fF][fF])/g;
+function textHasSecret(text, secrets) {
+  const t = cleanMessageText(text.replace(INVISIBLE_ESCAPE_RE, '').replace(/\\\//g, '/'));
+  return redactSecrets(t, secrets) !== t;
+}
+// 透传时的一个事件块(latin1 字节串,不含分隔的空行)。返回 null 表示原样转发;{ block } 是打码后的整块(文字,按 UTF-8 写出);
+// { fatal } 表示改写后仍查得到凭证(在键名里、嵌套太深逐值打码失败等),由调用方走统一出口报错并结束。
+// 只在查到凭证片段时才看块的内容:正常块(已知的事件类型,不带 error)原样转发,模型输出里可能有用户自己贴的 Key;
+// 报错块(event: error、data 的 type 为 error 或带 error 对象)与认不出的块:data 逐值打码、error.message 按出口定稿、
+// 重新序列化,event 等其它行保留、type 不变。export 仅为可单测。
+export function redactSseBlock(blockBin, secrets) {
+  let text = Buffer.from(blockBin, 'latin1').toString('utf8');
+  const bom = text.charCodeAt(0) === 0xfeff; // 正文开头的 BOM:判断时去掉,改写时照样带上
+  if (bom) text = text.slice(1);
+  if (!textHasSecret(text, secrets)) return null;
+  const ev = readSseBlock(text);
+  if (ev.data === null) return null; // 没有 data 行:命令行不会派发这个事件
+  const j = parseOrUndefined(ev.data);
+  const isError = ev.event === 'error' || (isPlainObject(j) && (j.type === 'error' || !!j.error));
+  if (!isError && isPlainObject(j) && NORMAL_EVENT_TYPES.has(j.type)) return null;
+  const parsed = parseJsonRedacted(ev.data, secrets);
+  if (parsed && isPlainObject(parsed.value)) {
+    const obj = parsed.value;
+    if (isPlainObject(obj.error) && typeof obj.error.message === 'string') obj.error.message = finalizeMessage(obj.error.message, secrets);
+    let data = null;
+    try { data = JSON.stringify(obj); } catch {}
+    if (data !== null) {
+      const others = text.split(/\r\n|\r|\n/).filter((l) => !l.startsWith('data:')).map((l) => l + '\n').join('');
+      const block = (bom ? String.fromCharCode(0xfeff) : '') + others + 'data: ' + data;
+      if (!textHasSecret(block, secrets)) return { block };
     }
-    if (!m) return buf;
-    start = m.index + m[0].length;
   }
+  return { fatal: { obj: isPlainObject(j) ? j : null, data: ev.data } };
 }
 
 const FIRST_EVENT_MAX_BYTES = 64 * 1024; // 流式请求等首个完整 data 事件:最多缓冲这么多
 const FIRST_EVENT_MAX_MS = 30000; // ……最多等这么久;超出就写头开始透传(退回改前的做法)
 const OK_BODY_MAX_BYTES = 16 * 1024 * 1024; // 整体缓冲上限:非流式回复正文通常在 1MB 以内,超出就把已缓冲部分与其余原样透传
+const PASS_BLOCK_MAX_BYTES = 1024 * 1024; // 透传时一个事件块最多先留这么多(正常的事件远小于它)
 // 行首(可带空白)的 data: 行、event: 行与注释行(: 开头)。与 /(^|\n)\s*data:/ 这类写法等价;\s* 会跨行回溯,
 // 在大正文上是平方级,这里只在一行内回溯。
 const SSE_DATA_LINE_RE = /(?:^|\n)[^\S\n]*data:/;
@@ -591,23 +595,65 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       clearTimeout(timer);
     }
   };
-  const passThrough = async () => {
+  const stopReading = () => { if (!ended && reader) reader.cancel().catch(() => {}); ended = true; };
+  // 透传。sse 为 true 时按事件块转发(安全复审 R240-8):正常块原字节;报错块与认不出的块含凭证片段时改写打码,
+  // 改写不了就写一个打过码的 SSE error 事件后结束(统一出口)。块收到结尾的空行前先留着(命令行也要等到空行才处理
+  // 这个事件,不增加可见的延迟),所以跨读取拆开的块拼齐了再判;一块超过 PASS_BLOCK_MAX_BYTES 就原样转发这一块。
+  const passThrough = async (sse = true) => {
+    let pend = ''; // 还没转发的字节(latin1:一字节一字符,下标就是字节位置)
+    let searchFrom = 0;
+    let oversized = false; // 当前块超过上限、开头已原样转发:到下一个空行为止都原样转发
+    let fatal = null;
+    const writeBin = (s) => clientRes.write(Buffer.from(s, 'latin1'));
+    const emit = (blockBin, sepBin) => {
+      const r = oversized ? null : redactSseBlock(blockBin, ctx.secrets);
+      oversized = false;
+      if (r === null) writeBin(blockBin + sepBin);
+      else if (r.block !== undefined) { clientRes.write(Buffer.from(r.block, 'utf8')); writeBin(sepBin); }
+      else fatal = r.fatal;
+    };
+    const feed = (b) => {
+      if (!sse) { clientRes.write(b); return; }
+      pend += b.toString('latin1');
+      for (let e; !fatal && (e = nextBlockEnd(pend, Math.max(0, searchFrom - 3)));) {
+        const blockBin = pend.slice(0, e.end);
+        const sepBin = pend.slice(e.end, e.next);
+        pend = pend.slice(e.next);
+        searchFrom = 0;
+        emit(blockBin, sepBin);
+      }
+      searchFrom = pend.length;
+      if (!fatal && pend.length > PASS_BLOCK_MAX_BYTES) { writeBin(pend); pend = ''; searchFrom = 0; oversized = true; }
+    };
     try {
       clientRes.writeHead(status, { 'Content-Type': ct, 'Cache-Control': 'no-cache' });
-      for (const c of chunks) clientRes.write(c);
+      for (const c of chunks) {
+        feed(c);
+        if (fatal) break;
+        await new Promise((r) => setImmediate(r)); // 已缓冲的部分可能有 16MB:逐块让出事件循环
+      }
       chunks.length = 0;
-      if (!ended) {
+      if (!ended && !fatal) {
         for (;;) {
           const res = await (pending ?? reader.read());
           pending = null;
           if (res.done) break;
-          clientRes.write(Buffer.from(res.value));
+          feed(Buffer.from(res.value));
+          if (fatal) break;
         }
       }
     } catch { /* 上游中途断开或调用方已断开 */ }
+    try { if (!fatal && pend) emit(pend, ''); } catch {}
+    if (fatal) {
+      stopReading();
+      const { obj, data } = fatal;
+      const hit = (obj && extractUpstreamError(obj)) || { message: summarizeUpstreamBody(obj ?? data, ctx.secrets) };
+      const type = isPlainObject(obj?.error) && typeof obj.error.type === 'string' ? obj.error.type : 'api_error';
+      sendUpstreamError(clientRes, { status: 502, message: hit.message, type, noRetry: true, secrets: ctx.secrets });
+      return;
+    }
     try { clientRes.end(); } catch {}
   };
-  const stopReading = () => { if (!ended && reader) reader.cancel().catch(() => {}); ended = true; };
 
   // 流式请求从收到响应头起最多等 30 秒(含等首个非空白字符);超时就写头开始透传(退回改前的做法)。
   const deadline = wantStream ? Date.now() + FIRST_EVENT_MAX_MS : undefined;
@@ -639,9 +685,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       if (firstData !== null) {
         const j = parseOrUndefined(firstData);
         if (isPlainObject(j) && typeof j.type === 'string') {
-          // 首个事件是标准 error:先打码(只在打到码时改字节),再照旧透传
-          if (j.type === 'error') chunks.splice(0, chunks.length, redactFirstErrorEvent(Buffer.concat(chunks), ctx.secrets));
-          await passThrough();
+          await passThrough(); // 首个事件是标准 error 时由透传的逐块打码处理(只在查到凭证时改字节)
           return;
         }
         stopReading();
@@ -664,7 +708,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
   while (!ended && total <= OK_BODY_MAX_BYTES) await readMore();
   if (failed) { await passThrough(); return; }
   if (total > OK_BODY_MAX_BYTES) {
-    if (first === '{' || sseLike) { await passThrough(); return; }
+    if (first === '{' || sseLike) { await passThrough(sseLike); return; }
     stopReading();
     sendNotReplyError(clientRes, text, ctx);
     return;
@@ -672,7 +716,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
   if (!first) { sendNotReplyError(clientRes, '', ctx); return; }
   if (first === '{') {
     const j = parseOrUndefined(text);
-    if (isPlainObject(j) && j.type === 'message') { await passThrough(); return; }
+    if (isPlainObject(j) && j.type === 'message') { await passThrough(false); return; }
     if (isPlainObject(j) && j.error) { sendOkBodyError(clientRes, j, ctx); return; }
     sendNotReplyError(clientRes, isPlainObject(j) ? j : text, ctx);
     return;
