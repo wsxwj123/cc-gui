@@ -9,6 +9,8 @@ export const UNRECOGNIZED_PREFIX = '上游返回了无法识别的响应(HTTP 20
 export const SUMMARY_EMPTY = '响应体为空';
 export const SUMMARY_NO_TEXT = '响应体没有可读文字';
 export const SUMMARY_NO_DATA_LINES = '流里没有任何数据行';
+// 报错对象无法转成文字、或报错出口中途出错时的固定文案(安全复审 R240-5)
+export const MESSAGE_UNPROCESSABLE = '上游的报错内容无法处理';
 export const MESSAGE_MAX_CODEPOINTS = 500;
 export const SLOW_ERROR_MS = 10000; // 从代理收到请求到决定回错误超过这么久,一律加 x-should-retry:false
 export const ERROR_BODY_MAX_BYTES = 256 * 1024; // 读服务商非 2xx 响应体的上限
@@ -205,7 +207,11 @@ export function httpCodeOf(v) {
   else if (typeof v === 'string' && /^\s*\d+\s*$/.test(v)) n = Number(v);
   return n !== null && n >= 400 && n <= 599 ? n : null;
 }
-const errorObjectMessage = (e) => (nonEmptyString(e.message) ? e.message : JSON.stringify(e));
+const errorObjectMessage = (e) => {
+  if (nonEmptyString(e.message)) return e.message;
+  // 安全复审 R240-5:旧版 Node 序列化嵌套极深的对象可能抛 RangeError;失败给固定文案,不让异常打断报错出口
+  try { return JSON.stringify(e); } catch { return MESSAGE_UNPROCESSABLE; }
+};
 
 // 从已解析的 JSON 对象取 { format, codeStatus, message, codes };没有一行命中返回 null。
 // codeStatus 是体里带的 400-599 数字码(没有为 null),只在服务商回 200 时由调用方采用;

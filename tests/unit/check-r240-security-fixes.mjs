@@ -363,6 +363,37 @@ const errMsg = (r) => JSON.parse(r.buf.toString('utf8')).error.message;
   assert.equal(r3.status, 200); assert.ok(r3.buf.equals(Buffer.from(plain, 'utf8')), '超 16MB 无凭证原样'); ok();
 }
 
+// ── 复审第 6 条(R240-5):报错对象序列化失败给固定文案;出口出错也一定结束响应 ──────────────────────
+{
+  const { extractUpstreamError, sendOkBodyError, MESSAGE_UNPROCESSABLE } = await import('../../server/utils/upstream-errors.js');
+  const { streamOpenAIToAnthropic } = await import('../../server/services/openai-proxy.js');
+  const cyclic = { code: 'x' }; cyclic.self = cyclic;
+  for (const e of [{ code: 1n }, cyclic]) assert.equal(extractUpstreamError({ error: e }).message, MESSAGE_UNPROCESSABLE);
+  const fakeRes = () => ({
+    headersSent: false, writableEnded: false, status: 0, headers: {}, body: '',
+    writeHead(s, h) { this.status = s; this.headers = h; this.headersSent = true; },
+    write(c) { this.body += c; return true; },
+    end(c) { if (c) this.body += c; this.writableEnded = true; },
+  });
+  const r0 = fakeRes();
+  sendOkBodyError(r0, { error: { code: 1n } }, { secrets: [KEY], startedAt: Date.now() });
+  assert.ok(r0.writableEnded && r0.status >= 400 && JSON.parse(r0.body).error.message.includes(MESSAGE_UNPROCESSABLE), r0.body); ok();
+  // 出口中途抛异常(注入:读 ctx.secrets 时抛):data 行里的报错块(经 handleChunk)、裸行报错块(直接调用)都结束响应
+  for (const [label, line] of [['data 行', 'data: {"error":{"message":"x"}}\n'], ['裸行', '{"error":{"message":"x"}}\n']]) {
+    const listeners = {};
+    const fakeUp = { on(ev, cb) { listeners[ev] = cb; return fakeUp; } };
+    const res = fakeRes();
+    const ctx = { get secrets() { throw new Error('注入的异常'); }, startedAt: Date.now() };
+    streamOpenAIToAnthropic(fakeUp, res, 'test-model', ctx);
+    try { listeners.data(Buffer.from(line)); } catch (err) { assert.equal(err.message, '注入的异常'); }
+    assert.ok(res.writableEnded, `${label}:响应已结束`); assert.equal(res.status, 502, label);
+    assert.equal(res.headers['x-should-retry'], 'false'); assert.equal(JSON.parse(res.body).error.message, MESSAGE_UNPROCESSABLE);
+    listeners.end(); // 之后的结束事件不再写任何东西
+    assert.equal(JSON.parse(res.body).error.message, MESSAGE_UNPROCESSABLE);
+  }
+  ok();
+}
+
 console.log(`check-r240-security-fixes: ${n} assertion groups passed`);
 upstream.close();
 process.exit(0);

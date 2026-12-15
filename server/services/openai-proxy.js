@@ -20,7 +20,7 @@ import { normalizeOpenAIUsage } from '../utils/openai-usage.js';
 import { resolveUpstreamModel, noteModelFallback } from '../utils/model-fallback.js';
 import {
   SUMMARY_NO_DATA_LINES, isPlainObject, pickUpstreamMsg, reasonFromBodyText, classifyUpstreamError, sendUpstreamError,
-  sendNotReplyError, sendOkBodyError, fetchFailureKind, fetchFailureNoRetry, readCapped, UNREC_MAX_UNITS, PARSE_FAIL_MAX,
+  sendNotReplyError, sendOkBodyError, fetchFailureKind, fetchFailureNoRetry, readCapped, UNREC_MAX_UNITS, PARSE_FAIL_MAX, MESSAGE_UNPROCESSABLE,
 } from '../utils/upstream-errors.js';
 import { recordUsageIssue } from './usage-issue-log.js';
 
@@ -509,7 +509,7 @@ export function isStreamChunkShape(j) {
 
 // ctx:{ secrets(打码用的凭证), startedAt(代理收到请求的时刻) };replayRaw:只有「错标 CT 的流式文本回放」那一支传,
 // 判成第 3 类时用整段原文做摘要。
-function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, replayRaw) {
+export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, replayRaw) { // export 仅为可单测
   const msgId = 'msg_' + Math.random().toString(36).slice(2, 14);
   // r178b:还没往下发过任何东西时记三个标记,流结束时据此判断是不是「根本不是回复」。
   //   sawData:见过 [DONE] 或认得的数据块(带 data: 前缀的与裸 JSON 行都算);
@@ -569,7 +569,13 @@ function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, replayRaw) 
   // chunk:顶层带真值 error 的那一整块。还没发头 → 按归类表回非 200;已发 → 统一出口写 SSE error 事件后结束。
   const emitUpstreamError = (chunk) => {
     aborted = true;
-    sendOkBodyError(clientRes, chunk, ctx, normalizeContextOverflow);
+    try {
+      sendOkBodyError(clientRes, chunk, ctx, normalizeContextOverflow);
+    } finally {
+      // 安全复审 R240-5:出口里任何一步抛异常也要结束响应:aborted 已置,之后的事件都不再处理,不结束调用方会一直等。
+      // 异常照旧往外抛(由调用处处理);这里只补一个固定文案的报错(响应头未发回 502 + 别重试,已发写 SSE error 事件)。
+      if (!clientRes.writableEnded) sendUpstreamError(clientRes, { status: 502, message: MESSAGE_UNPROCESSABLE, noRetry: true, secrets: [] });
+    }
   };
 
   // Block bookkeeping. Index 0 reserved for text once it starts; tool calls get
