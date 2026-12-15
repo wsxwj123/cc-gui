@@ -31,7 +31,8 @@ check('原生「不打扰」档拒绝原文 → 中文;其他来源与其他原�
 check('源码锚:界面应答带 userConfirmed;强制确认卡按普通卡显示、无「始终允许」、不跨窗格裁决;409 不撤卡;拒绝行来源与中文替换', () => {
   const pp = src('client/src/components/PermissionPrompt.jsx');
   assert.match(pp, /nonce: req\.nonce,[\s\S]{0,200}userConfirmed: true,/);
-  assert.match(pp, /mine\[0\]\.blockedPath && mine\[0\]\.forcedConfirm !== true \?/);
+  // r241(R225-1):工作区外路径卡改按服务端的 insideWorkspace 标记区分,取代 9.10-11「强制确认卡一律按普通卡显示」
+  assert.match(pp, /mine\[0\]\.blockedPath && mine\[0\]\.insideWorkspace !== true \?/);
   assert.match(pp, /const noAlways = [^\n]*req\.noAlways === true \|\| req\.forcedConfirm === true;/);
   assert.match(pp, /&& p\.forcedConfirm !== true && req\.forcedConfirm !== true/);
   const ws = src('client/src/hooks/useWebSocket.js');
@@ -39,7 +40,8 @@ check('源码锚:界面应答带 userConfirmed;强制确认卡按普通卡显示
   assert.ok(i409 > 0, '应处理 409');
   const block = ws.slice(i409, ws.indexOf('}', ws.indexOf('return false;', i409)));
   assert.ok(!block.includes('removePendingPermission'), '409 不撤卡');
-  assert.match(ws, /import \{ DANGEROUS_BASH \} from '\.\.\/\.\.\/\.\.\/server\/utils\/perm-shared\.js';/);
+  // r241:前端危险判断改引共用的 isDangerousCommand(传工具名)
+  assert.match(ws, /import \{ isDangerousCommand as isDangerousToolCommand \} from '\.\.\/\.\.\/\.\.\/server\/utils\/perm-shared\.js';/);
   const app = src('client/src/App.jsx');
   assert.match(app, /hook: '执行前检查'/);
   assert.match(app, /const shown = dontAsk \? DONT_ASK_DENY_TEXT : denial\.message;/);

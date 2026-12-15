@@ -4,7 +4,7 @@ import { resolveSessionTitle, findLoadedSession } from '../utils/sessionTitle.js
 import { maybeNotify, permissionNotice } from '../utils/desktopNotify.js';
 import { dropStreamSnapshot } from '../utils/reattach.js';
 import { sessionWhitelistAllows } from '../utils/sessionAllow.js';
-import { DANGEROUS_BASH } from '../../../server/utils/perm-shared.js';
+import { isDangerousCommand as isDangerousToolCommand } from '../../../server/utils/perm-shared.js';
 import { getSkinState, deactivateSkin } from '../utils/skins.js';
 import { handleXsWsEvent } from '../utils/xsession.js';
 import { setCuGrantToken } from '../utils/cuGrantToken.js';
@@ -47,14 +47,14 @@ async function pushTurnCompleteToast(sid, data) {
 }
 
 // G3:危险命令启发式 —— 删除类 + 网络/装包 + sudo。命中即强制弹窗,不被任何自动放行豁免。
-// 【权威判定在服务端 server/routes/chat.js 的 DANGEROUS_BASH】(canUseTool 内强拦,
+// 【权威判定在服务端 server/routes/chat.js,经 server/utils/perm-shared.js 的 isDangerousCommand】(canUseTool 内强拦,
 // 客户端离线/多设备状态异常也兜得住);这里保留一份仅用于把这类请求渲染成红色警示卡+
 // 越过客户端自身的白名单/auto-allow。两处正则应保持同步。
 // r225:与服务端共用 server/utils/perm-shared.js 的同一份(删除闭集之外的危险项与文件破坏项之和),不再各写一份。
 // 导出供 PermissionPrompt 复用(危险命令卡隐藏"始终允许"选项,与服务端 allowAlways:false 对齐)。
+// r241:改引共用的 isDangerousCommand 并传工具名(Bash 与 PowerShell;删除命令都算,标准提交写法正文里的字样不算),与服务端卡片判断同一份。
 export function isDangerousCommand(req) {
-  if (req?.toolName !== 'Bash') return false;
-  return DANGEROUS_BASH.test(String(req?.toolInput?.command || ''));
+  return isDangerousToolCommand(req?.toolName, req?.toolInput);
 }
 
 // 正在提交/重试中的请求 id → { cancelled }。两个作用:
