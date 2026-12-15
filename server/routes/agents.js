@@ -596,7 +596,8 @@ router.post('/agents/background/dispatch', async (req, res) => {
   }
   // 「接受编辑」档的删除确认靠 PreToolUse 钩子;设置里关了钩子时钩子根本不运行,删除会直接执行 —— 不按这一档派发。
   if (mode === 'acceptEdits') {
-    const off = await hooksOffReason({ cwd: dir, home: homedir() });
+    // 检查本身出错同样不派发(偏严),也免得异常从 async 路由漏出去把请求挂住。
+    const off = await hooksOffReason({ cwd: dir, home: homedir() }).catch((e) => `设置检查出错:${e?.message || e}`);
     if (off) {
       return res.status(409).json({ error: `无法确认钩子会运行(${off}):「接受编辑」档的删除确认靠钩子,已取消派发;请改用「逐步确认」档,或在设置里打开钩子后重试` });
     }
