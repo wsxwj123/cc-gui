@@ -3,6 +3,7 @@
 //   · 重要 1:Anthropic 格式代理流式请求的首个事件是标准 error 时,data 打码、message 按出口定稿;没有凭证时字节不变。
 //   · 重要 2:定稿与摘要先截 64K 码元窗口;OpenAI 转换代理非流式 2xx 正文最多读 16MB;A16 聚合按剩余额度切片。
 //   · 裁判建议 1:Anthropic 格式代理按首字符当成流、正文却没有 data: 或 event: 行时,按第 3 类用原文做摘要。
+//   · 任务文件安全审计修复第 5 条:OpenAI 转换代理判断「是不是流」的正则只在一行内回溯(大量换行时耗时线性)。
 // 只连本机回环上的假中转;看不见的字符一律用 String.fromCharCode 构造。
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -191,6 +192,25 @@ const firstData = (text) => JSON.parse(text.split(/\r?\n/).find((l) => l.startsW
   t0 = Date.now();
   const r7 = await post(false, ['d' + '\n'.repeat(2 * 1024 * 1024)], 'text/plain');
   assert.equal(msgOf(r7), UNRECOGNIZED_PREFIX + 'd'); assert.ok(Date.now() - t0 < 1500, `非流式 2M 换行耗时 ${Date.now() - t0}ms`); ok();
+}
+
+// ── 第 5 条:OpenAI 转换代理判断行首 data: 的正则 ───────────────────────────────────
+{
+  const msgOf = (r) => JSON.parse(r.buf.toString('utf8')).error.message;
+  // 改前的写法 6 万个换行约 1.7 秒(随长度平方增长);400 万个换行应仍在 2 秒内
+  for (const [count, limit] of [[60000, 1000], [4 * 1024 * 1024, 2000]]) {
+    const t0 = Date.now();
+    const r = await post(false, ['x' + '\n'.repeat(count)], 'text/plain', openaiPort);
+    const ms = Date.now() - t0;
+    assert.equal(r.status, 502); assert.equal(r.retry, 'false'); assert.equal(msgOf(r), UNRECOGNIZED_PREFIX + 'x', `${count} 个换行`);
+    assert.ok(ms < limit, `${count} 个换行耗时 ${ms}ms,应在 ${limit}ms 内`);
+  }
+  ok();
+  // 等价性:行首带空格、制表符的 data: 行仍按流处理(非流式请求走 A16 合成回复)
+  const chunk = JSON.stringify({ id: 'c9', choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }] });
+  const r2 = await post(false, [`noise\r\n \t data: ${chunk}\n\ndata: [DONE]\n\n`], 'text/plain', openaiPort);
+  const b2 = JSON.parse(r2.buf.toString('utf8'));
+  assert.equal(r2.status, 200); assert.equal(b2.type, 'message'); assert.equal(b2.content[0].text, 'hi', '行首带空白的 data: 行'); ok();
 }
 
 console.log(`check-r240-security-fixes: ${n} assertion groups passed`);

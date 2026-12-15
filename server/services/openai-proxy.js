@@ -913,7 +913,8 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
     clientRes.end(JSON.stringify(openAIToAnthropicMessage(j, model)));
     return;
   }
-  if (!j && /(^|\n)\s*data:/.test(txt)) {
+  // 行首(可带空白)的 data: 行。与 /(^|\n)\s*data:/ 等价;\s* 会跨行回溯,正文是大量换行时耗时按平方增长,这里只在一行内回溯。
+  if (!j && /(?:^|\n)[^\S\n]*data:/.test(txt)) {
     // 规则 4:流式请求 → 回放给流转换,整段原文作摘要来源
     if (wantStream) {
       streamOpenAIToAnthropic(streamFromWeb(new Response(txt).body), clientRes, model, ctx, txt);
