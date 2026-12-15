@@ -162,5 +162,41 @@ check('致命 1 改写后 sudo 与 -- 的组合照旧命中删除闭集(-- 只�
     assert.equal(m.NATIVE_AUTO_DELETE.test(c), false, c);
 });
 
+// 安全审计重要 1:unlink、find … -exec rm(各种写法)、coproc rm 并进删除闭集,窄判据与危险判断都认(执行前检查判据、卡片强制确认随之也认)。
+const BS = String.fromCharCode(92);
+const important1Yes = ['unlink e.txt', 'cd sub && unlink e.txt', '/bin/unlink e.txt', `${BS}unlink e.txt`, 'sudo unlink e.txt', 'X=1 unlink e.txt',
+  `find . -name '*.tmp' -exec rm {} ${BS};`, 'find . -exec rm -- {} +', `find . -execdir rm {} ${BS};`, `find . -ok rm {} ${BS};`, `find d -okdir rmdir {} ${BS};`,
+  `find . -exec /bin/rm {} ${BS};`, `find . -exec ${BS}rm {} ${BS};`, `find . -exec 'rm' {} ${BS};`, 'find . -exec "/bin/rm" {} +', `find . -exec sudo rm {} ${BS};`,
+  `find . -exec unlink {} ${BS};`, `find . -EXEC RM {} ${BS};`, 'coproc rm e.txt', 'coproc unlink e.txt', 'coproc sudo rm e.txt', 'X=1 coproc rm e.txt',
+  'true && coproc rm e.txt'];
+const important1No = [`find . -name '*.js' -exec grep -l foo {} ${BS};`, `find . -exec echo rm {} ${BS};`, 'echo unlink e.txt', 'unlinked e.txt',
+  'npm run unlink-all', 'git rm --cached e.txt', 'coproc cat e.txt', 'ls -l -exec'];
+check('重要 1:unlink、find … -exec rm、coproc rm 四个判定函数都命中;相近的非删除写法不命中', () => {
+  for (const c of important1Yes) {
+    assert.equal(m.NATIVE_AUTO_DELETE.test(c), true, `删除闭集:${c}`);
+    for (const f of FOUR_JUDGES) assert.equal(m[f]('Bash', B(c)), true, `${f}:${c}`);
+  }
+  for (const c of important1No) {
+    assert.equal(m.NATIVE_AUTO_DELETE.test(c), false, `删除闭集不应命中:${c}`);
+    for (const f of ['isNarrowConfirmCommand', 'isDangerousCommand', 'isHookConfirmCommand']) assert.equal(m[f]('Bash', B(c)), false, `${f}:${c}`);
+  }
+});
+check("重要 1:coproc 之后的命令词照常按认不准查(coproc 'rm' e.txt 窄判据命中;危险判断只看闭集与清单,不命中)", () => {
+  assert.equal(m.isNarrowConfirmCommand('Bash', B("coproc 'rm' e.txt")), true);
+  assert.equal(m.isHookConfirmCommand('Bash', B("coproc 'rm' e.txt")), true);
+  assert.equal(m.isDangerousCommand('Bash', B("coproc 'rm' e.txt")), false);
+  assert.equal(m.bashCommandUnclear('A="x y" unlink e.txt'), true, '赋值带引号之后的 unlink 由命令词检查认出');
+});
+check('重要 1 性能:-exec 与 coproc 组合重复 40 次,四个判定函数各 50 毫秒内', () => {
+  for (const unit of ['-exec -- ', 'coproc -- ', ' -exec sudo -- ', '-ok coproc ']) {
+    for (const s of [`(${unit.repeat(40)}x)`, `find . ${unit.repeat(40)}x`]) {
+      for (const f of FOUR_JUDGES) {
+        const t0 = performance.now(); m[f]('Bash', B(s));
+        assert.ok(performance.now() - t0 < 50, `${f} ${JSON.stringify(s.slice(0, 30))}`);
+      }
+    }
+  }
+});
+
 if (failed) { console.log(`check-r241-perm-shared: ${failed} 项失败`); process.exit(1); }
 console.log('check-r241-perm-shared: 全部通过');

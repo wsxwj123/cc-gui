@@ -20,15 +20,21 @@ export const DANGEROUS_BASH = new RegExp(`${FILE_DESTROY_BASH.source}|${OTHER_DA
 // 认不出时回溯随组数翻倍(约 290 字符卡十几分钟,同步判定卡死后端与钩子)。所以 sudo 的选项不吃单独的 --(它只作单独的前缀词);
 // 其余前缀词逐项核过没有重叠(单独的前缀词里只有 -- 以减号开头;stdbuf / timeout 的选项必带参数,不会与单独的前缀词互换)。
 const DELETE_PREFIX_WORDS = [
-  '[A-Za-z_][A-Za-z0-9_]*=\\S*', 'env', 'sudo(?:\\s+-(?!-(?:\\s|$))\\S+)*', 'exec', 'nohup', 'noglob', 'builtin', '--',
+  '[A-Za-z_][A-Za-z0-9_]*=\\S*', 'env', 'sudo(?:\\s+-(?!-(?:\\s|$))\\S+)*', 'exec', 'nohup', 'noglob', 'builtin', 'coproc', '--',
   'command(?:\\s+-p+)*',
   'time(?:\\s+-p)?',
   'timeout(?:\\s+(?:--(?:foreground|preserve-status|verbose)|--(?:kill-after|signal)(?:=|\\s+)\\S+|-v|-[ks]\\s*\\S+))*(?:\\s+--)?\\s+\\d+(?:\\.\\d+)?[smhd]?',
   'nice(?:\\s+(?:-n\\s*-?\\d+|-[-+]?\\d+|--adjustment(?:=|\\s+)-?\\d+))?',
   'stdbuf(?:\\s+(?:-[ioe]\\s*\\S+|--(?:input|output|error)(?:=|\\s+)\\S+))*',
 ];
+// r241 安全审计重要 1:unlink、find 的 -exec / -execdir / -ok / -okdir 跑 rm 一族、coproc rm 并进闭集(原生对它们询问,但不并进来时
+// 窄判据与危险判断都认不出,会被「本会话内允许 Bash」代答、第三方「自动」档交审核模型)。-exec 之后的命令名另认引号('rm'、"/bin/rm"):
+// 它是 find 的参数,命令词检查(bashCommandUnclear)看不到。find 调 sh -c '…' 再删的写法仍认不出(已知局限)。
+const DELETE_PREFIX_ALT = `(?:(?:${DELETE_PREFIX_WORDS.join('|')})\\s+)*`;
+const DELETE_WORD_END = '(?=\\s|$|[;&|)`])';
 export const NATIVE_AUTO_DELETE = new RegExp(
-  `(?:^|[;&|({\`\\n]|\\$\\(|\\b(?:then|do|else)\\s|!\\s)\\s*(?:(?:${DELETE_PREFIX_WORDS.join('|')})\\s+)*\\\\?(?:\\/\\S*\\/)?(?:rm|rmdir)(?=\\s|$|[;&|)\`])`,
+  `(?:^|[;&|({\`\\n]|\\$\\(|\\b(?:then|do|else)\\s|!\\s)\\s*${DELETE_PREFIX_ALT}\\\\?(?:\\/\\S*\\/)?(?:rm|rmdir|unlink)${DELETE_WORD_END}`
+  + `|\\s-(?:exec|execdir|ok|okdir)\\s+${DELETE_PREFIX_ALT}['"]?\\\\?(?:\\/\\S*\\/)?(?:rm|rmdir|unlink)['"]?${DELETE_WORD_END}`,
   'i',
 );
 // PowerShell 工具(仅 Windows;输入字段没取到样本):命令里出现删除类 cmdlet 或别名即算。
@@ -293,6 +299,7 @@ const RUNNER_OPTS = {
   sudo: { flags: new Set(), withArg: new Set() },
   noglob: { flags: new Set(), withArg: new Set() },
   builtin: { flags: new Set(), withArg: new Set() },
+  coproc: { flags: new Set(), withArg: new Set() }, // r241 安全审计重要 1:coproc 'rm' 这类写法按命令词认
   timeout: {
     flags: new Set(['-v', '--verbose', '--foreground', '--preserve-status']),
     withArg: new Set(['-k', '-s', '--kill-after', '--signal']),
@@ -506,7 +513,7 @@ function simpleCommandUnclear(words, depth) {
   const w = words[i];
   if (w !== '[' && w !== '[[' && UNSAFE_WORD_CHARS.test(w)) return true;
   const name = w.slice(w.lastIndexOf('/') + 1).toLowerCase();
-  if (name === 'rm' || name === 'rmdir') return true;
+  if (name === 'rm' || name === 'rmdir' || name === 'unlink') return true;
   const rest = words.slice(i + 1);
   if (name === 'eval') return inlineUnclear(rest, depth);
   if (!INLINE_SHELLS.has(name)) return false;
