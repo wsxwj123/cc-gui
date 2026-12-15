@@ -120,12 +120,13 @@ test('B12 后台代理默认档_mkdir与写工作区内文件_不弹卡直接执
 test('B13 后台代理派发_档位不认识回400不派发_设置里关了钩子按默认档回409而逐步确认档可派发', async ({ page }) => {
   await withBgEnv(async () => {
     const w = await scene(page, 'b13', { files: { 'f.txt': 'keep' } });
+    const tCase = Date.now();
     for (const bad of ['bypassPermissions', 'auto']) {
       const run = await launch(w.cwd, [bash('rm f.txt')], { permissionMode: bad });
       expect(run.d.status, `permissionMode=${bad} 应回 400(原文:${run.d.text.slice(0, 200)})`).toBe(400);
     }
     await sleep(8000);
-    expect(resultsSince(0).length, '两次被拒绝的派发不应起任何后台代理(模型没有收到任何工具结果)').toBe(0);
+    expect(resultsSince(tCase).length, '两次被拒绝的派发不应起任何后台代理(模型没有收到任何工具结果)').toBe(0);
     expect(await bgCard(page).isVisible(), '不应弹后台代理卡').toBe(false);
     expect(w.exists('f.txt'), 'f.txt 应仍在').toBe(true);
     await withHomeFiles([envSettings({ disableAllHooks: true })], async () => {
