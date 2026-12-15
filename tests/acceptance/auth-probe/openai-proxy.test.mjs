@@ -111,7 +111,7 @@ suite.add('O3 探测请求的外部特征: POST /chat/completions、同一把Key
 });
 
 // ================= O4-O7:探测失败/其它状态 => 照旧 502 =================
-suite.add('O4 大请求被重置、探测也被重置: 回502、不带x-should-retry:false、message以upstream fetch failed开头', async () => {
+suite.add('O4 大请求被重置、探测也被重置: 回502、带x-should-retry:false、message以upstream fetch failed开头', async () => {
   arrange({ small: reset() });
   const res = await sendBig(false);
   await sleep(SETTLE_MS);
@@ -123,7 +123,7 @@ suite.add('O4 大请求被重置、探测也被重置: 回502、不带x-should-r
 const OPENAI_OK_BODY =
   '{"id":"chatcmpl-probe","object":"chat.completion","created":1,"model":"probe-model-1","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}';
 
-suite.add('O5 大请求被重置、探测回200/400/404/429/500: 每次都回502且不带x-should-retry:false', async () => {
+suite.add('O5 大请求被重置、探测回200/400/404/429/500: 每次都回502且带x-should-retry:false', async () => {
   arrange();
   const cases = [
     [200, OPENAI_OK_BODY],
@@ -160,7 +160,7 @@ suite.add('O7 大请求被重置、探测回302指向另一个服务: 回502,另
   const res = await sendBig(false);
   await sleep(SETTLE_MS);
   assert.equal(res.status, 502, `O7: 探测回 302 属于"其它状态",应回 502,实际 ${res.status}`);
-  assertNoShouldRetryFalse(res, 'O7');
+  assertShouldRetryFalse(res, 'O7');
   assert.equal(redirectTarget.requests.length, 0, `O7: 不应跟随重定向,另一个假服务应收到 0 个请求,实际 ${redirectTarget.requests.length} 个`);
 });
 
