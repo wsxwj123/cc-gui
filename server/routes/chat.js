@@ -6469,6 +6469,35 @@ export function wrapBtwInline(composed) {
   return `${BTW_INLINE_PREFIX}\n\n${composed}\n\n${BTW_INLINE_SUFFIX}`;
 }
 
+// r235(NAT-14 方案 A):会话有可用进程时,旁问交给该进程的命令行原生回答 —— 控制请求 side_question,开发包
+// Query.askSideQuestion(运行时有、类型声明里没有;调用方先确认方法存在)。实测见 .devflow/r235-btw-native.md 第 3 节:
+// 带进程内存里的整段对话(含进行中回合已发出的用户消息)、与主回合同模型同前缀、不写会话记录、不产生 result、
+// 主回合进行中可问且不打断;不流式,一次返回整段。返回值:
+//   null      → 命令行不认 side_question(老版命令行),调用方改走子进程做法;
+//   { answer } → 回答正文;
+//   { error }  → 失败文案。不回落:请求可能已到上游,回落等于再付一次费。
+// synthetic 为真是命令行把 API 错误写成的合成回答(例「(API error: 500 …)」),不抛异常,只能靠这个标记判失败。
+// history 元素形态 { question, response }(实测);截断沿用子进程做法:最近 20 轮、问 4k、答 8k。问或答为空的条目不传:
+// 没有可延续的内容,且会拼出空的用户 / 助手消息(上游是否拒收未实测)。
+export async function askSideQuestionNative(query, question, history, { signal, timedOut } = {}) {
+  const pairs = (Array.isArray(history) ? history.slice(-20) : [])
+    .map((h) => ({ question: String(h?.q || '').slice(0, 4000), response: String(h?.a || '').slice(0, 8000) }))
+    .filter((h) => h.question.trim() && h.response.trim());
+  let r;
+  try {
+    r = await query.askSideQuestion(question, { history: pairs, signal });
+  } catch (e) {
+    const msg = String(e?.message || e || '');
+    if (/Unsupported control request subtype/i.test(msg)) return null;
+    if (e?.name === 'AbortError' || signal?.aborted) return { error: timedOut?.() ? '旁问失败:超时' : '旁问失败:已取消' };
+    return { error: `旁问失败:${msg || '未知错误'}` };
+  }
+  const text = typeof r?.response === 'string' ? r.response : '';
+  if (r?.synthetic === true) return { error: text.trim() || '旁问失败:模型无回答' };
+  if (!text.trim()) return { error: '旁问失败:模型无回答' };
+  return { answer: text };
+}
+
 // POST /api/chat/btw  { question, sessionId?, cwd?, model? }
 // 旁问(对齐 CLI 交互式 /btw 的语义):不打断当前工作、不写入会话历史地问一个问题。
 // CLI 的 /btw 是 local-jsx 交互式专属命令 —— stream-json 通道里发送实测被回
@@ -6492,6 +6521,36 @@ router.post('/chat/btw', async (req, res) => {
   const cwd = (typeof req.body?.cwd === 'string' && req.body.cwd) ? req.body.cwd : homedir();
   try { if (!statSync(cwd).isDirectory()) throw new Error('nd'); }
   catch { return res.status(400).json({ error: '工作目录无效' }); }
+
+  // r235:会话有可用进程(空闲或回合进行中)→ 由它原生回答(askSideQuestionNative)。不起进程,所以不过会话锁;
+  // model 不用,命令行用该进程当前的模型。草稿(无 sessionId)、没有可用进程、命令行不认 side_question 时走下面的子进程做法。
+  // 原生不流式:成功时一次写出 {delta} 与 {done};失败时流式头还没写,一律回非 200 的 JSON {error},错误契约不变。
+  const live = findUsableSessionSlot(sessionId);
+  if (typeof live?.slot.query?.askSideQuestion === 'function') {
+    const ac = new AbortController();
+    let settled = false; let timedOut = false; let clientGone = false;
+    // 命令行侧没有短超时(实测上游挂 40 秒就等 40 秒),超时由这里定,与子进程做法同为 120 秒。abort 时开发包向命令行发
+    // control_cancel_request,命令行随即断开那次上游请求;客户端断开(关浮窗 / 刷新)同样取消。
+    const timer = setTimeout(() => { timedOut = true; ac.abort(); }, 120000);
+    res.on('close', () => { if (!settled) { clientGone = true; ac.abort(); } });
+    const out = await askSideQuestionNative(live.slot.query, question, req.body?.history,
+      { signal: ac.signal, timedOut: () => timedOut });
+    settled = true;
+    clearTimeout(timer);
+    if (clientGone || res.writableEnded || res.destroyed) return;
+    if (out?.error) return res.status(500).json({ error: out.error });
+    if (out) {
+      res.writeHead(200, {
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        'X-Accel-Buffering': 'no',
+      });
+      res.write(JSON.stringify({ delta: out.answer }) + '\n');
+      res.write(JSON.stringify({ done: true }) + '\n');
+      return res.end();
+    }
+    // out 为 null:命令行不认 side_question,落到下面的子进程做法。
+  }
 
   // question 走 stdin 不作 -p 参数:Windows 上 `cmd.exe /c claude.cmd -p "<question>"` 里无空格
   // 且含 cmd 元字符(&|<>)的 question 会被 cmd 重解析执行(注入);model 同理过白名单。同 title/compact。
