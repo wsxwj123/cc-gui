@@ -528,6 +528,9 @@ export function redactFirstErrorEvent(buf, secrets) {
 const FIRST_EVENT_MAX_BYTES = 64 * 1024; // 流式请求等首个完整 data 事件:最多缓冲这么多
 const FIRST_EVENT_MAX_MS = 30000; // ……最多等这么久;超出就写头开始透传(退回改前的做法)
 const OK_BODY_MAX_BYTES = 16 * 1024 * 1024; // 整体缓冲上限:非流式回复正文通常在 1MB 以内,超出就把已缓冲部分与其余原样透传
+// 行首(可带空白)的 data: 行与 event: 行。与 /(^|\n)\s*data:/ 等价;\s* 会跨行回溯,在大正文上是平方级,这里只在一行内回溯。
+const SSE_DATA_LINE_RE = /(?:^|\n)[^\S\n]*data:/;
+const SSE_EVENT_LINE_RE = /(?:^|\n)[^\S\n]*event:/;
 
 // r240 方案 2.5:POST /v1/messages 的 2xx 内容检查。按请求的 stream 字段与正文首个非空白字符判断,不看 Content-Type
 // (命令行不看它,SSE 正文标成 JSON、纯文本或不标都能正常解析)。正常回复的字节原样发出。
@@ -618,7 +621,10 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         return;
       }
       if (ended) {
-        sendNotReplyError(clientRes, text, ctx, /(^|\n)\s*data:/.test(text) ? undefined : SUMMARY_NO_DATA_LINES);
+        // 只有 event: 行、没有 data: 行时用固定文案;连 data:、event: 行都没有(首字符是 e、d、: 的纯文本,
+        // 如 `error code: 1015`)时不是流,按第 3 类用原文做摘要(裁判建议 1)
+        const onlyEventLines = !SSE_DATA_LINE_RE.test(text) && SSE_EVENT_LINE_RE.test(text);
+        sendNotReplyError(clientRes, text, ctx, onlyEventLines ? SUMMARY_NO_DATA_LINES : undefined);
         return;
       }
       if (total > FIRST_EVENT_MAX_BYTES || await readMore(deadline) === 'timeout') { await passThrough(); return; }
@@ -643,6 +649,8 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
     return;
   }
   if (sseLike) {
+    // 首字符像流、整段却没有 data: 或 event: 行:不是流,按第 3 类用原文做摘要,不再按 200 原样透传(裁判建议 1)
+    if (!SSE_DATA_LINE_RE.test(text) && !SSE_EVENT_LINE_RE.test(text)) { sendNotReplyError(clientRes, text, ctx); return; }
     for (const d of sseDataEvents(text, true)) {
       const j = parseOrUndefined(d);
       if (!isPlainObject(j)) continue;

@@ -2,11 +2,12 @@
 // r240 安全审计修复的白盒单测(.devflow/SECURITY-r240-upstream-errors.md 重要 1、2 与裁判建议 1)。
 //   · 重要 1:Anthropic 格式代理流式请求的首个事件是标准 error 时,data 打码、message 按出口定稿;没有凭证时字节不变。
 //   · 重要 2:定稿与摘要先截 64K 码元窗口;OpenAI 转换代理非流式 2xx 正文最多读 16MB;A16 聚合按剩余额度切片。
+//   · 裁判建议 1:Anthropic 格式代理按首字符当成流、正文却没有 data: 或 event: 行时,按第 3 类用原文做摘要。
 // 只连本机回环上的假中转;看不见的字符一律用 String.fromCharCode 构造。
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
-  cleanMessageText, finalizeMessage, summarizeUpstreamBody, SUMMARY_NO_TEXT, UNRECOGNIZED_PREFIX,
+  cleanMessageText, finalizeMessage, summarizeUpstreamBody, SUMMARY_NO_TEXT, SUMMARY_NO_DATA_LINES, UNRECOGNIZED_PREFIX,
 } from '../../server/utils/upstream-errors.js';
 import { startOpenAIProxy, setOpenAIUpstream } from '../../server/services/openai-proxy.js';
 import { redactFirstErrorEvent, startAnthropicProxy, setAnthropicUpstream } from '../../server/services/anthropic-proxy.js';
@@ -163,6 +164,33 @@ const firstData = (text) => JSON.parse(text.split(/\r?\n/).find((l) => l.startsW
   const m3 = JSON.parse(r3.buf.toString('utf8')).error.message;
   assert.equal(r3.status, 502); assert.equal(r3.retry, 'false');
   assert.ok(m3.startsWith(UNRECOGNIZED_PREFIX + 'data: {"msg":"M1"'), `(g) message:${m3.slice(0, 80)}`); ok();
+}
+
+// ── 裁判建议 1:首字符是 e、d、: 却没有 data: / event: 行 ─────────────────────────────
+{
+  const SSE = 'text/event-stream';
+  const msgOf = (r) => JSON.parse(r.buf.toString('utf8')).error.message;
+  for (const stream of [true, false]) {
+    const L = `(stream=${stream})`;
+    const r1 = await post(stream, ['error code: 1015'], 'text/plain');
+    assert.equal(r1.status, 502, `${L} 状态 ${r1.status}`); assert.equal(r1.retry, 'false', `${L} 别重试`);
+    assert.equal(msgOf(r1), UNRECOGNIZED_PREFIX + 'error code: 1015', `${L} 原话`);
+    assert.equal(msgOf(await post(stream, [`denied: key ${KEY}`], 'text/plain')), UNRECOGNIZED_PREFIX + 'denied: key ***', `${L} 原话打码`);
+    const r3 = await post(stream, [': keepalive\n\n'], SSE);
+    assert.equal(r3.status, 502); assert.equal(msgOf(r3), UNRECOGNIZED_PREFIX + ': keepalive', `${L} 只有注释`);
+  }
+  ok();
+  // 只有 event: 行、没有 data: 行:流式请求仍用固定文案;非流式请求收到不带错误的流照旧原样透传
+  assert.equal(msgOf(await post(true, ['event: ping\n\n'], SSE)), UNRECOGNIZED_PREFIX + SUMMARY_NO_DATA_LINES, '只有 event 行');
+  const r5 = await post(false, [PING], SSE);
+  assert.equal(r5.status, 200); assert.ok(r5.buf.equals(Buffer.from(PING)), '非流式正常流原样透传'); ok();
+  // 判断有没有 data: / event: 行只在一行内回溯(改前的写法 6 万个换行约 1.7 秒,且随长度平方增长)
+  let t0 = Date.now();
+  const r6 = await post(true, ['d' + '\n'.repeat(60000)], 'text/plain');
+  assert.equal(msgOf(r6), UNRECOGNIZED_PREFIX + 'd'); assert.ok(Date.now() - t0 < 1000, `流式 6 万换行耗时 ${Date.now() - t0}ms`);
+  t0 = Date.now();
+  const r7 = await post(false, ['d' + '\n'.repeat(2 * 1024 * 1024)], 'text/plain');
+  assert.equal(msgOf(r7), UNRECOGNIZED_PREFIX + 'd'); assert.ok(Date.now() - t0 < 1500, `非流式 2M 换行耗时 ${Date.now() - t0}ms`); ok();
 }
 
 console.log(`check-r240-security-fixes: ${n} assertion groups passed`);
