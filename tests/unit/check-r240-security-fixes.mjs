@@ -45,8 +45,8 @@ setAnthropicUpstream({ baseURL: `http://127.0.0.1:${upstream.address().port}`, a
 const proxyPort = await startAnthropicProxy(0);
 setOpenAIUpstream({ baseURL: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: KEY, model: 'test-model' });
 const openaiPort = await startOpenAIProxy(0);
-const post = async (stream, chunks, ct, port = proxyPort, gap) => {
-  reply = { chunks, ct, gap };
+const post = async (stream, chunks, ct, port = proxyPort, gap, status) => {
+  reply = { chunks, ct, gap, status };
   const r = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-api-key': 'k', 'anthropic-version': '2023-06-01' },
@@ -316,6 +316,51 @@ const errMsg = (r) => JSON.parse(r.buf.toString('utf8')).error.message;
   const normal = START + delta(`你的 Key 是 ${KEY}`) + '\n\n' + errEv('忙') + PING;
   const r3 = await post(true, [normal]);
   assert.ok(r3.buf.equals(Buffer.from(normal, 'utf8')), '(c) 字节不变'); ok();
+}
+
+// ── 复审第 5 条(R240-6):原样转发前的文本检查(逐值打码看不到的写法)──────────────────────────
+{
+  const deep = '['.repeat(5000) + ']'.repeat(5000);
+  const sseErr = (data, name = 'error') => `event: ${name}\ndata: ${data}\n\n`;
+  const streamCases = [
+    ['嵌套 5000 层', sseErr(`{"type":"error","error":{"type":"api_error","message":"${KEY}","deep":${deep}}}`)],
+    ['Key 在键名里', sseErr(`{"type":"error","error":{"type":"api_error","message":"m","${KEY}":1}}`)],
+    ['同名键覆盖', sseErr(`{"type":"error","error":{"type":"api_error","message":"${KEY}","message":"fine"}}`)],
+    ['event: error 配其它 type', sseErr(`{"type":"overloaded","message":"bad ${KEY}"}`)],
+    ['单独 \\r 断行', `event: error\rdata: {"type":"error","error":{"type":"api_error","message":"${KEY}"}}\r\r`],
+  ];
+  for (const [label, body] of streamCases) {
+    const r = await post(true, [body + PING]);
+    const t = r.buf.toString('utf8');
+    assert.equal(r.status, 200, `流式 ${label} 状态`); assert.ok(t.includes('event: error'), `流式 ${label}:仍是报错事件 ${t.slice(0, 80)}`);
+    noWindows(t, KEY, `流式 ${label}`);
+  }
+  ok();
+  // 非 2xx 标准错误 JSON:原字节转发前查到凭证就改走统一出口(保留它自己的 type)
+  const errCases = [
+    ['Key 在键名里', `{"type":"error","error":{"type":"invalid_request_error","message":"m","${KEY}":1}}`, 'm'],
+    ['同名键覆盖', `{"type":"error","error":{"type":"invalid_request_error","message":"${KEY}","message":"fine"}}`, 'fine'],
+    ['嵌套 5000 层', `{"type":"error","error":{"type":"invalid_request_error","message":"${KEY}","deep":${deep}}}`, '***'],
+  ];
+  for (const [label, body, msg] of errCases) {
+    const r = await post(false, [body], 'application/json', proxyPort, undefined, 400);
+    const b = JSON.parse(r.buf.toString('utf8'));
+    assert.equal(r.status, 400, `400 ${label}`); assert.equal(b.error.type, 'invalid_request_error'); assert.equal(b.error.message, msg, `400 ${label}`);
+    noWindows(r.buf.toString('utf8'), KEY, `400 ${label}`);
+  }
+  ok();
+  // 超长事件块(超过 1MB 原样转发):开头 128K 里有凭证就改走统一出口
+  const big = `event: error\ndata: {"type":"error","error":{"type":"api_error","message":"${KEY} ${'x'.repeat(1536 * 1024)}"}}\n\n`;
+  const r1 = await post(true, [ev('message_start', { type: 'message_start', message: { id: 'm3' } }), big]);
+  const t1 = r1.buf.toString('utf8');
+  assert.ok(t1.length < 64 * 1024 && t1.includes('event: error'), `超长块:${t1.length}`); noWindows(t1, KEY, '超长块'); ok();
+  // 超 16MB 的 JSON 原样透传前:开头有凭证 → 第 3 类;没有 → 原样
+  const pad = 'y'.repeat(16 * 1024 * 1024 + 10);
+  const r2 = await post(false, [`{"type":"message","note":"${KEY}","pad":"${pad}"}`], 'application/json');
+  assert.equal(r2.status, 502); noWindows(r2.buf.toString('utf8'), KEY, '超 16MB JSON');
+  const plain = `{"type":"message","pad":"${pad}"}`;
+  const r3 = await post(false, [plain], 'application/json');
+  assert.equal(r3.status, 200); assert.ok(r3.buf.equals(Buffer.from(plain, 'utf8')), '超 16MB 无凭证原样'); ok();
 }
 
 console.log(`check-r240-security-fixes: ${n} assertion groups passed`);

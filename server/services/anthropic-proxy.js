@@ -465,10 +465,18 @@ function respondErrorBody(clientRes, upstreamStatus, ct, buf, overflow, ctx) {
       const fin = finalizeMessage(obj.error.message, ctx.secrets, rewrite);
       if (fin !== obj.error.message) { obj.error.message = fin; changed = true; }
     }
-    try {
-      clientRes.writeHead(cls.status, { 'Content-Type': /json/i.test(ct) ? ct : 'application/json', 'Cache-Control': 'no-cache', ...(cls.noRetry ? { 'x-should-retry': 'false' } : {}) });
-      clientRes.end(changed ? JSON.stringify(obj) : buf);
-    } catch { /* 调用方已断开 */ }
+    // 安全复审 R240-6:要发出的文字(原字节或重新序列化的)再查一次凭证片段:凭证在键名里、同名键被覆盖时逐值打码看不到,
+    // 查到(或序列化失败)就改走统一出口,保留它自己的 type
+    let out = null;
+    try { out = changed ? JSON.stringify(obj) : text; } catch {}
+    if (out !== null && !textHasSecret(out, ctx.secrets)) {
+      try {
+        clientRes.writeHead(cls.status, { 'Content-Type': /json/i.test(ct) ? ct : 'application/json', 'Cache-Control': 'no-cache', ...(cls.noRetry ? { 'x-should-retry': 'false' } : {}) });
+        clientRes.end(changed ? out : buf);
+      } catch { /* 调用方已断开 */ }
+      return;
+    }
+    sendUpstreamError(clientRes, { status: cls.status, message: reason.message, type: obj.error.type, noRetry: cls.noRetry, secrets: ctx.secrets, rewrite, headers: { 'Cache-Control': 'no-cache' } });
     return;
   }
   sendUpstreamError(clientRes, { status: cls.status, message: reason.message, noRetry: cls.noRetry, secrets: ctx.secrets, rewrite, headers: { 'Cache-Control': 'no-cache' } });
@@ -548,6 +556,8 @@ const FIRST_EVENT_MAX_BYTES = 64 * 1024; // 流式请求等首个完整 data 事
 const FIRST_EVENT_MAX_MS = 30000; // ……最多等这么久;超出就写头开始透传(退回改前的做法)
 const OK_BODY_MAX_BYTES = 16 * 1024 * 1024; // 整体缓冲上限:非流式回复正文通常在 1MB 以内,超出就把已缓冲部分与其余原样透传
 const PASS_BLOCK_MAX_BYTES = 1024 * 1024; // 透传时一个事件块最多先留这么多(正常的事件远小于它)
+// 安全复审 R240-6:原样转发原字节之前,对已缓冲文本的开头这么多码元清理后查一次凭证片段,查到就改走统一出口
+const RAW_CHECK_UNITS = 128 * 1024;
 // 行首(可带空白)的 data: 行、event: 行与注释行(: 开头)。与 /(^|\n)\s*data:/ 这类写法等价;\s* 会跨行回溯,
 // 在大正文上是平方级,这里只在一行内回溯。
 const SSE_DATA_LINE_RE = /(?:^|\n)[^\S\n]*data:/;
@@ -623,6 +633,11 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         emit(blockBin, sepBin);
       }
       searchFrom = pend.length;
+      if (!fatal && !oversized && pend.length > PASS_BLOCK_MAX_BYTES) {
+        // 超长块原样转发前(R240-6):开头 128K 查到凭证片段就改走统一出口
+        const head = Buffer.from(pend.slice(0, RAW_CHECK_UNITS), 'latin1').toString('utf8');
+        if (textHasSecret(head, ctx.secrets)) { fatal = { obj: null, data: head }; return; }
+      }
       if (!fatal && pend.length > PASS_BLOCK_MAX_BYTES) { writeBin(pend); pend = ''; searchFrom = 0; oversized = true; }
     };
     try {
@@ -708,7 +723,9 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
   while (!ended && total <= OK_BODY_MAX_BYTES) await readMore();
   if (failed) { await passThrough(); return; }
   if (total > OK_BODY_MAX_BYTES) {
-    if (first === '{' || sseLike) { await passThrough(sseLike); return; }
+    if (sseLike) { await passThrough(true); return; }
+    // 超 16MB 的 JSON 原样转发前(R240-6):开头 128K 查到凭证片段就按第 3 类报错(统一出口打码)
+    if (first === '{' && !textHasSecret(text.slice(0, RAW_CHECK_UNITS), ctx.secrets)) { await passThrough(false); return; }
     stopReading();
     sendNotReplyError(clientRes, text, ctx);
     return;
