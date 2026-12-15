@@ -6064,6 +6064,49 @@ router.post('/chat/:pid/stop-task', async (req, res) => {
   return res.json({ ok: true, stopped: true, parentSessionId, toolUseId });
 });
 
+// ── r231:后台命令卡片的「停止」先交给命令行(stop_task 控制请求)────────────────────
+// 调用方只有 agents.js 的 POST /bgtask/kill:这里确认停止,它就不再按系统进程结束;没确认(找不到、找到多个、
+// 请求抛错或被拒、超时)一律返回 false,由它照旧按进程结束。放在上面 /stop 至 /stop-task 的锁定区之外。
+
+// 实测(命令行 2.1.341)收到 stop_task 后毫秒内发出结束通知并应答;超过这个窗口改走按进程结束。
+export const BG_TASK_NATIVE_STOP_TIMEOUT_MS = 5_000;
+
+// 挑会话进程(纯函数,单测 tests/unit/check-r231-bgtask-stop.mjs):在跑任务表里有这个任务编号、类型是后台命令
+// (task_started 判为 'shell' 的那类,子代理不算)、会话编号与输出文件路径里的一致。恰好一个、且它的 query 有
+// stopTask 才返回它;零个或多个(簿记有歧义,不猜)都返回 null。
+export function pickBgTaskStopSlot(slots, taskId, sessionId) {
+  if (!taskId || !sessionId) return null;
+  const hits = [];
+  for (const slot of (slots || [])) {
+    const t = slot?.liveTasks instanceof Map ? slot.liveTasks.get(taskId) : null;
+    if (t?.kind === 'shell' && slot.sessionId === sessionId) hits.push(slot);
+  }
+  return hits.length === 1 && typeof hits[0].query?.stopTask === 'function' ? hits[0] : null;
+}
+
+// 发一次 stopTask,以「这条任务离开在跑任务表」为确认(消息泵收到它的 task_notification 或 task_updated 终态时
+// 删条目)。确认不看应答:真实命令行先发结束通知、后回 success,这里不依赖两者先后。应答被拒(命令行回错误、
+// 进程退出)立即结束等待。命令行一直不回应时这个 promise 要到进程退出才被拒绝:拒绝处理在发出时就挂上,
+// 晚到的结果只改局部标记,改不了已经返回的结论。slots / timeoutMs 两个参数只为单测注入,调用方只传前两个。
+export async function stopBgTaskNative(taskId, sessionId, slots = activeProcesses.values(), timeoutMs = BG_TASK_NATIVE_STOP_TIMEOUT_MS) {
+  try {
+    const slot = pickBgTaskStopSlot(slots, taskId, sessionId);
+    if (!slot) return false;
+    let rejected = false;
+    const pending = slot.query.stopTask(taskId);
+    if (typeof pending?.then === 'function') pending.then(() => {}, () => { rejected = true; });
+    const deadline = Date.now() + timeoutMs;
+    while (!rejected && slot.liveTasks.has(taskId) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (!rejected && !slot.liveTasks.has(taskId)) return true;
+    console.warn(`[bgtask] stop_task ${rejected ? '被拒' : '超时未确认'}(${taskId}),改走按进程结束`);
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 // ── 会话标题:与 CLI 原生 generate_session_title 同形态的兜底调用 ──────────────
 // 原生形态(2.1.257 二进制 + 假上游抓包):3.1k 字符专用 system、**零工具**、user 消息
 // 只有 `<session>…</session>` 转写、小快档模型、靠 structured-outputs 要 {"title":…};

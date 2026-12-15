@@ -5,7 +5,7 @@ import { readFile, readdir, writeFile, mkdir, stat, lstat, open, unlink } from '
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { homedir } from 'os';
-import { getActiveChatProcesses, claudeSpawn, cleanChildEnv, safeModelArg } from './chat.js';
+import { getActiveChatProcesses, claudeSpawn, cleanChildEnv, safeModelArg, stopBgTaskNative } from './chat.js';
 import { resolveWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
 import { resolveClaude } from '../utils/claude-resolver.js';
 import { winCmdLineBudget } from '../utils/win-cmd.js';
@@ -870,12 +870,20 @@ router.get('/bgtask/output', async (req, res) => {
 // 手动中断仍在跑的后台任务(用户怕它损坏文件时随时停)。**安全第一**:只杀文件句柄/
 // 命令行精确引用「那个 .output 路径或其唯一 shellId」的进程,定位不到就如实返回
 // located:false(前端提示手动结束),绝不按命令名等宽匹配乱杀。
+// r231:先交给命令行停止(这条命令所属的会话进程还在、任务还在跑时,见 chat.js 的 stopBgTaskNative),
+// 命令行确认了就返回 via:'native';否则走下面原有的按进程结束,返回 via:'process'。
 router.post('/bgtask/kill', async (req, res) => {
   try {
     const p = String(req.body?.path || '');
     if (!isValidBgOutputPath(p)) return res.status(400).json({ error: 'invalid bgtask output path' });
     const norm = p.replace(/\\/g, '/');
     const shellId = norm.split('/').pop().replace(/\.output$/i, ''); // 受限字符集,可安全内插
+
+    // 会话编号 = tasks 的上一级目录名(取自规范化后的路径,Windows 反斜杠路径同样适用);只与会话进程的编号比对,不进路径与命令。
+    const sessionDir = norm.split('/').slice(-3, -2)[0] || '';
+    if (await stopBgTaskNative(shellId, sessionDir)) {
+      return res.json({ ok: true, located: true, killed: [], via: 'native' });
+    }
 
     let pids = [];
     if (process.platform === 'win32') {
@@ -903,7 +911,7 @@ router.post('/bgtask/kill', async (req, res) => {
       for (const pid of pids) { try { process.kill(pid, 'SIGTERM'); } catch {} }
       setTimeout(() => { for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch {} } }, 2000).unref();
     }
-    res.json({ ok: true, located: pids.length > 0, killed: pids });
+    res.json({ ok: true, located: pids.length > 0, killed: pids, via: 'process' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
