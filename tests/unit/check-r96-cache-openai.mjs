@@ -1002,10 +1002,10 @@ c8('K7 删掉 settings.json → 不抛错且换键', () => {
 });
 
 // ── C1–C4 补充契约 ────────────────────────────────────────────────────
-c8('C1 其余字段照旧进键:effort / workingDir / maxBudgetUsd / genui 各自换键', () => {
+c8('C1 其余字段照旧进键:workingDir / maxBudgetUsd / genui 各自换键(r237:effort 不进键)', () => {
   writeSettings({ env: { ANTHROPIC_BASE_URL: 'https://c/v1' }, permissions: { allow: ['Bash(ls)'] } });
   const k = K();
-  assert.notEqual(chatCompatKey({ ...base, effort: 'low' }), k, 'effort');
+  assert.equal(chatCompatKey({ ...base, effort: 'low' }), k, 'r237:effort 不进键');
   assert.notEqual(chatCompatKey({ ...base, workingDir: join(home, 'other') }), k, 'workingDir');
   assert.notEqual(chatCompatKey({ ...base, maxBudgetUsd: 5 }), k, 'maxBudgetUsd');
   assert.notEqual(chatCompatKey({ ...base, genui: false }), k, 'genui');

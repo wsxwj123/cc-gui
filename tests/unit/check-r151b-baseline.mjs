@@ -132,9 +132,9 @@ const EXPECTED = {
 const HOOK_SHAPE = { events: ['PreToolUse'], preToolUse: [{ keys: ['hooks', 'timeout'], n: 1, types: ['function'] }] };
 const REUSE_PUSH_KEYS = {"keys":["message","type"],"messageKeys":["content","role"],"type":"user","role":"user","contentType":"string"};
 const COMPAT = {
-  a: "{\"cwd\":\"/r151b/proj\",\"effort\":\"high\",\"append\":\"\",\"suggest\":false,\"gr\":true,\"dirs\":[\"/\",\"/r151b/home\"],\"settingsFp\":\"unreadable:0\",\"permEpoch\":0,\"disToolsMtime\":0,\"projSettingsMtime\":0,\"mcpStampMtime\":0,\"budget\":3,\"acw\":null,\"genui\":true}",
-  b: "{\"cwd\":\"/r151b/proj2\",\"effort\":null,\"append\":\"附加\",\"suggest\":true,\"gr\":false,\"dirs\":[],\"settingsFp\":\"unreadable:0\",\"permEpoch\":0,\"disToolsMtime\":0,\"projSettingsMtime\":0,\"mcpStampMtime\":0,\"budget\":null,\"acw\":null,\"genui\":false}",
-  c: "{\"cwd\":\"/r151b/proj\",\"effort\":\"low\",\"append\":\"\",\"suggest\":true,\"gr\":true,\"dirs\":[\"/\"],\"settingsFp\":\"unreadable:0\",\"permEpoch\":0,\"disToolsMtime\":0,\"projSettingsMtime\":0,\"mcpStampMtime\":0,\"budget\":null,\"acw\":\"200000\",\"genui\":true,\"ams\":\"1\"}",
+  a: "{\"cwd\":\"/r151b/proj\",\"append\":\"\",\"suggest\":false,\"gr\":true,\"dirs\":[\"/\",\"/r151b/home\"],\"settingsFp\":\"unreadable:0\",\"permEpoch\":0,\"disToolsMtime\":0,\"projSettingsMtime\":0,\"mcpStampMtime\":0,\"budget\":3,\"acw\":null,\"genui\":true}",
+  b: "{\"cwd\":\"/r151b/proj2\",\"append\":\"附加\",\"suggest\":true,\"gr\":false,\"dirs\":[],\"settingsFp\":\"unreadable:0\",\"permEpoch\":0,\"disToolsMtime\":0,\"projSettingsMtime\":0,\"mcpStampMtime\":0,\"budget\":null,\"acw\":null,\"genui\":false}",
+  c: "{\"cwd\":\"/r151b/proj\",\"append\":\"\",\"suggest\":true,\"gr\":true,\"dirs\":[\"/\"],\"settingsFp\":\"unreadable:0\",\"permEpoch\":0,\"disToolsMtime\":0,\"projSettingsMtime\":0,\"mcpStampMtime\":0,\"budget\":null,\"acw\":\"200000\",\"genui\":true,\"ams\":\"1\"}",
 };
 // 只在首次录制时用:R151B_PRINT_OBSERVED=1 打印观测值、跳过取值比较。基线录完已写死在上面,之后不要再用它重录。
 const RECORD = process.env.R151B_PRINT_OBSERVED === '1';

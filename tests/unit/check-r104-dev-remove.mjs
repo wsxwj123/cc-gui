@@ -56,7 +56,8 @@ try {
   // ── B compatKey:无 xdyn,其余键与顺序一字不变 ─────────────────────────
   const key = chatCompatKey(base);
   const keys = Object.keys(JSON.parse(key));
-  assert.deepEqual(keys, ['cwd', 'effort', 'append', 'suggest', 'gr', 'dirs', 'settingsFp',
+  // r237:effort 也摘出了键(复用时经原生 applyFlagSettings 热切),其余键与顺序仍不变
+  assert.deepEqual(keys, ['cwd', 'append', 'suggest', 'gr', 'dirs', 'settingsFp',
     'permEpoch', 'disToolsMtime', 'projSettingsMtime', 'mcpStampMtime', 'budget', 'acw', 'genui'],
     'B1 compatKey 只许摘掉 xdyn,其余键与顺序不得变');
   assert.ok(!key.includes('xdyn'), 'B2 compatKey 仍含 xdyn');

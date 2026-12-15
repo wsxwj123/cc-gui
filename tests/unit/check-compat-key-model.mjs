@@ -35,8 +35,9 @@ try {
   const kB = chatCompatKey({ ...base, model: 'claude-haiku-4-5-20251001' });
   assert.equal(kA, kB, '仅 model 不同必须生成同一 compatKey(否则退回整进程重建)');
   assert.ok(!kA.includes('sonnet') && !kA.includes('model'), 'key 里不残留 model 字段/值');
-  // 其余键仍触发重建:effort / cwd / budget 差异必须不同 key(行为回归)
-  assert.notEqual(kA, chatCompatKey({ ...base, effort: 'low' }), 'effort 变化仍换 key');
+  // r237:思考强度不进键(复用常驻进程时经原生 applyFlagSettings 热切),仅 effort 不同必须生成同一 key
+  assert.equal(kA, chatCompatKey({ ...base, effort: 'low' }), 'r237:仅 effort 不同必须生成同一 compatKey');
+  // 其余键仍触发重建:cwd / budget 差异必须不同 key(行为回归)
   assert.notEqual(kA, chatCompatKey({ ...base, workingDir: '/tmp/other' }), 'cwd 变化仍换 key');
   assert.notEqual(kA, chatCompatKey({ ...base, maxBudgetUsd: 5 }), 'budget 变化仍换 key');
 

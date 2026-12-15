@@ -668,12 +668,13 @@ export function msUntilNoFreshLiveTask(liveTasks, now = Date.now(), freshMsByKin
 //   'reuse' 兼容键一致且会话常驻开 → 照常复用;'close' → 关旧开新;
 //   'defer' 它手上还有新鲜的活后台任务(判据同 idleReclaim 的 hasFreshLiveTask),且两个兼容键不同的字段全在
 //   DEFERRABLE_KEY_FIELDS 里(或键相同、只是会话常驻关)→ 沿用它(模型、权限档照常热切),这些差异延后到它退出后生效。
+//   r237:思考强度不在兼容键里(复用时经原生 applyFlagSettings 热切,见 tryReuseIdleSlot),也就不在这份白名单里。
 // 为什么沿用:命令行有后台任务时输入关了也不退出,还会自己起回合;冷启前的等待又对带活后台命令的旧进程放行 →
 // 关旧开新 = 同一会话两个进程同时写同一份记录(r152b 实报)。
 // 白名单只放偏好类(滞后可以接受)。其余字段是护栏与正确性(cwd、acw、permEpoch、禁用工具 / 项目设置 / MCP 戳、
 // 读取范围、花费上限、审核模型、xs,以及将来新增的任何字段),一律关旧开新:外部权限改动在常驻进程里滞后且无
 // 上界(见 chatCompatKey 注释),压缩窗口不一致会让旧压缩线按错的模型窗口算。键解析不出 / 不是对象同样关旧开新。
-const DEFERRABLE_KEY_FIELDS = new Set(['effort', 'append', 'suggest', 'genui', 'settingsFp']);
+const DEFERRABLE_KEY_FIELDS = new Set(['append', 'suggest', 'genui', 'settingsFp']);
 export function decideIdleSlotReuse({ slotCompatKey, reuseKey, wantKeepAlive, liveTasks, now = Date.now() }) {
   if (wantKeepAlive && slotCompatKey === reuseKey) return 'reuse';
   if (!hasFreshLiveTask(liveTasks, now)) return 'close';
@@ -2120,7 +2121,7 @@ function readSettingsSplit() {
   return settingsSplitCache;
 }
 
-export function chatCompatKey({ workingDir, effort, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm }) { // export 仅为可单测
+export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm }) { // export 仅为可单测
   const { nonPerm, perm } = readSettingsSplit();
   if (lastPermFp === null) lastPermFp = perm;              // 首次调用建基线,不推进代数
   else if (perm !== lastPermFp) {
@@ -2157,7 +2158,8 @@ export function chatCompatKey({ workingDir, effort, appendSystemPrompt, promptSu
   try { projSettingsMtime += statSync(pathJoin(workingDir, '.claude', 'settings.local.json')).mtimeMs; } catch {}
   const mcpWs = mcpWorkspaceEpoch(workingDir);
   return JSON.stringify({
-    cwd: workingDir, effort: effort || null,
+    // r237:思考强度不进键 —— 复用常驻进程时与 slot.currentEffort 对账,不同就经原生 applyFlagSettings 热切(见 tryReuseIdleSlot)。
+    cwd: workingDir,
     append: (typeof appendSystemPrompt === 'string' ? appendSystemPrompt.trim() : ''),
     // 三态解析后的**实际值**进键:'auto' 在第三方/官方下结论不同,存原值会让切 provider
     // 后复用到一个 promptSuggestions 与本次不符的常驻进程(query 级选项,起时定死)。
@@ -3088,8 +3090,10 @@ async function handleChatPost(req, res) {
   // r103:与压缩联动同一次解析口径的"GUI 侧窗口",随 init 下发给前端当徽章分母
   // (CLI 自报对第三方恒 200K,会把手填/联动值顶掉)。只读,不参与任何时序。
   const linkedWin = resolveLinkedWindowInfo(model);
+  // r237:这条消息要的思考强度;null = 「默认」(不传强度,由命令行按设置文件定)。冷启传不传 options.effort、复用时热切对账都用它。
+  const wantEffort = (effort && VALID_EFFORTS.has(effort)) ? effort : null;
   const reuseKey = chatCompatKey({
-    workingDir, effort, appendSystemPrompt, promptSuggestions,
+    workingDir, appendSystemPrompt, promptSuggestions,
     globalRead, dirs: [...dirSet].sort(),
     maxBudgetUsd: budget,
     acw: acwSettings?.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS ?? null,
@@ -3113,7 +3117,7 @@ async function handleChatPost(req, res) {
         continue;
       }
       // r152b:'defer' = 配置不一致但沿用这个进程(兼容键不改写:后台任务结束后的下一条照旧关旧开新)。
-      const configDeferred = reuseMode === 'defer';
+      let configDeferred = reuseMode === 'defer'; // r237:思考强度热切不成、进程为后台任务留着时也置真(见下)
       if (s.idleTimer) { clearTimeout(s.idleTimer); s.idleTimer = null; }
       // epoch 门控前移到任何 await 之前:await setPermissionMode 让出事件循环期间,上一回合
       // 停止链路武装但没 clear 掉的旧 stopTimer 兜底回调可能溜进来,以旧 epoch 匹配成功 →
@@ -3171,6 +3175,35 @@ async function handleChatPost(req, res) {
             reuseGo = false;
           } finally {
             if (switchTimer) clearTimeout(switchTimer);
+          }
+        }
+        // r237:这条消息的思考强度与进程当前强度不同 → 原生 applyFlagSettings 热切(命令行 2.1.341 实测 1–3 毫秒回、进程号不变、
+        // 不写盘,下一次发给上游的请求就带新强度)。与上面换模型同在取锁之前、同一个 5 秒限时、同一个回合代数守卫。
+        // 目标是「默认」(wantEffort 为 null)不热切:原生传 null 回到的是模型默认档,不是设置文件里的 effortLevel,在应用里重做
+        // 命令行多层设置的合并容易错 → 按改动前的做法换进程,由新进程自己读设置文件。
+        // 热切不成(被拒、超时、等待期间回合被推进或进程被置关闭中)也按改动前的做法:手上有新鲜活后台任务 → 沿用这个进程,
+        // 新强度延后到它换掉(应答带 configDeferred,判据同 decideIdleSlotReuse 的 'defer');否则关旧开新(冷启时 options.effort 恒正确)。
+        if (reuseGo && wantEffort !== s.currentEffort) {
+          let stateChanged = false;
+          if (wantEffort !== null) {
+            const epochAtSwitch = s.turnEpoch | 0;
+            try {
+              await withControlTimeout(s.query.applyFlagSettings({ effortLevel: wantEffort }), REUSE_HOT_SWITCH_TIMEOUT_MS, '切换思考强度');
+              s.currentEffort = wantEffort; // 按时兑现 = 进程里已是新强度(下面即使判定期间状态变了,这一点也成立)
+            } catch (e) {
+              // 超时:晚到的结果仍可能在进程里生效 → 当前强度记成未知(与任何目标都不等),下一条消息重新对账
+              if (e?.controlTimeout) s.currentEffort = undefined;
+            }
+            stateChanged = (s.turnEpoch | 0) !== epochAtSwitch || s.closing;
+          }
+          if (s.currentEffort !== wantEffort || stateChanged) {
+            if (hasFreshLiveTask(s.liveTasks)) {
+              if (s.currentEffort !== wantEffort) configDeferred = true;
+            } else {
+              s.closing = true;
+              try { s.input.close(); } catch {}
+              reuseGo = false;
+            }
           }
         }
         // r151d 入口复核(锁外先行):换模型期间切档请求可能正在飞(它持着会话锁),排在锁后再核对会让
@@ -3534,6 +3567,9 @@ async function handleChatPost(req, res) {
     // R8-4:进程内当前生效模型(spawn 时=options.model 实际值;复用路径 setModel 成功后
     // 更新)。compatKey 已不含 model,复用对账全靠它。
     currentModel: model,
+    // r237:进程内当前思考强度(spawn 时 = options.effort,不传为 null 即「默认」;复用路径 applyFlagSettings 成功后更新,
+    // 超时记成 undefined = 未知)。兼容键不含强度,复用对账全靠它。
+    currentEffort: wantEffort,
     promptPreview: turnPreview,
     // r151g 项2:用生效后的界面档位(chosenMode 可能已被切档代数比对改过),与 guiMode 同一口径。
     permissionMode: chosenMode,
@@ -3708,7 +3744,7 @@ async function handleChatPost(req, res) {
     // 由单测 check-r223-sdk-exit-hook 钉住);开发包不再调用时 cliPid 留空,登记照常算(核对偏保守,不会误放行)。
     onProcessSpawned: (pid) => { if (Number.isSafeInteger(pid) && pid > 0) slot.cliPid = pid; },
   };
-  if (effort && VALID_EFFORTS.has(effort)) options.effort = effort;
+  if (wantEffort) options.effort = wantEffort;
   if (budget) options.maxBudgetUsd = budget;
   // 自动压缩窗口联动(1M 开关/provider contextWindow):per-spawn --settings 覆盖文件。
   // extraArgs 经 SDK 透传为 CLI --settings <path>;进程随流结束,文件在 finally 清理。

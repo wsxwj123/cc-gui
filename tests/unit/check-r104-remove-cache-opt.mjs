@@ -85,12 +85,12 @@ const zero = (files, re, why) => {
 // ══════════════════════════════════════════════════════════════════════════
 console.log('\n[A] chatCompatKey 契约 server/routes/chat.js');
 
-// 契约:xdyn 出局,其余键与顺序不变。这 14 个键名不是从本轮实现抄的 ——
+// 契约:xdyn 出局,其余键与顺序不变(r237 起 effort 也出局:复用时经原生 applyFlagSettings 热切,剩 13 个)。这些键名不是从本轮实现抄的 ——
 // 逐个都有 r104 之前的既有测试背书:
 //   settingsFp/permEpoch/disToolsMtime/projSettingsMtime/mcpStampMtime → check-r96-dev-compat-key
 //   acw/budget/effort/cwd → check-compat-key-model;genui → check-genui-section-text;
 //   suggest → check-r90-cache-followups;append/gr/dirs → 三处 base fixture 共用。
-const EXPECT_KEYS = ['cwd', 'effort', 'append', 'suggest', 'gr', 'dirs', 'settingsFp',
+const EXPECT_KEYS = ['cwd', 'append', 'suggest', 'gr', 'dirs', 'settingsFp',
   'permEpoch', 'disToolsMtime', 'projSettingsMtime', 'mcpStampMtime', 'budget', 'acw', 'genui'];
 
 // HOME 隔离:chatCompatKey 会 stat ~/.claude/settings.json(只读,不写)。
@@ -121,7 +121,7 @@ try {
     assert.equal(typeof chatCompatKey, 'function');
   });
 
-  check('A1 键集合恰为 14 个既有键,且 xdyn 不在其中', () => {
+  check('A1 键集合恰为 13 个既有键(r237 摘掉 effort),且 xdyn 不在其中', () => {
     const got = Object.keys(parse(base));
     assert.deepEqual([...got].sort(), [...EXPECT_KEYS].sort(),
       `键集合与契约不符(多/少字段都算违约);实得:${JSON.stringify(got)}`);
@@ -153,10 +153,10 @@ try {
     assert.ok(!/excludeDynamic/i.test(k), `key 仍含 excludeDynamic:${k}`);
   });
 
-  check('A6 反向用例:其余键照旧生效(effort/cwd/budget/genui/suggest 变化仍换 key)', () => {
+  check('A6 反向用例:其余键照旧生效(cwd/budget/genui/suggest 变化仍换 key;r237:effort 变化不换 key)', () => {
     const k = chatCompatKey(base);
+    assert.equal(chatCompatKey({ ...base, effort: 'low' }), k, 'r237:effort 不进键');
     for (const [name, over] of [
-      ['effort', { effort: 'low' }],
       ['cwd', { workingDir: '/tmp/other-r104' }],
       ['budget', { maxBudgetUsd: 5 }],
       ['genui', { genui: false }],

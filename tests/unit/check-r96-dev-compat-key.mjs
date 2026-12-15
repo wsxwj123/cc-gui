@@ -76,7 +76,9 @@ try {
   settings(['Bash(ls)']);
   chatCompatKey(base);                                  // 吸收这次外部改动,后面只比同一状态
   const K = chatCompatKey(base);
-  for (const [name, over] of [['effort', { effort: 'low' }], ['cwd', { workingDir: '/tmp/other-r96' }],
+  // r237:思考强度不进键(复用时经原生 applyFlagSettings 热切)
+  assert.equal(chatCompatKey({ ...base, effort: 'low' }), K, 'C1 r237 effort 变化不换键');
+  for (const [name, over] of [['cwd', { workingDir: '/tmp/other-r96' }],
     ['budget', { maxBudgetUsd: 5 }], ['genui', { genui: false }]]) {
     assert.notEqual(chatCompatKey({ ...base, ...over }), K, `C1 ${name} 变化仍须换键`);
   }
