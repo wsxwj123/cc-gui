@@ -374,7 +374,19 @@ test('P18 上游 HTTP 500 的 JSON 错误体(流式请求):非 200 的标准错�
   assert.equal(typeof parsed.error?.message, 'string', 'P18:error.message 应是字符串');
 });
 
-test('P21(不做)非流式请求遇到上游正常流式正文:仍是 200 + 内容数组为空的消息', async () => {
+test('P21 非流式请求遇到上游正常流式正文:200 + 合成完整回复(一个文字块「你好」,stop_reason 为 end_turn)', async () => {
   const body = sse(roleChunk, textChunk('你好'), finishChunk('stop'), '[DONE]');
-  assertEmptyMessage(await callProxy({ stream: false, contentType: 'text/event-stream', body }), 'P21');
+  const r = await callProxy({ stream: false, contentType: 'text/event-stream', body });
+  assert.equal(r.status, 200, `P21:HTTP 状态应为 200,实际 ${r.status},响应体:${r.text.slice(0, 200)}`);
+  assert.match(String(r.headers['content-type'] ?? ''), /^application\/json/, `P21:Content-Type 应为 application/json,实际 ${r.headers['content-type']}`);
+  let msg;
+  try {
+    msg = JSON.parse(r.text);
+  } catch {
+    assert.fail(`P21:响应体应是 JSON,实际:${r.text.slice(0, 200)}`);
+  }
+  assert.equal(msg.type, 'message', 'P21:body.type 应为 message');
+  assert.equal(msg.role, 'assistant', 'P21:body.role 应为 assistant');
+  assert.deepEqual(msg.content, [{ type: 'text', text: '你好' }], 'P21:content 应恰好是一个文字块「你好」(接口文件 B1)');
+  assert.equal(msg.stop_reason, 'end_turn', 'P21:stop_reason 应为 end_turn');
 });
