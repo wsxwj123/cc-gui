@@ -1,7 +1,8 @@
 // r152b 后台任务没结束时配置变化不另起新进程 —— 验收。依据 .devflow/r152b-dup-process-接口.md 的"行为清单"(12 条),
 // 用例 B1–B12 与行为号一一对应(行为 9 是界面用例,拆成 B9a "应答带 configDeferred:true → 出现提示行" 与 B9b "应答没有该字段 → 不出现" 两条)。
 //   修复前预期:B1 B2 B3 B7 B9a B12 红(沿用原进程 / configDeferred / 提示行没出现);B4 B5 B6 B8 B9b B10 B11 绿(回归守卫;B11 在含"只比工作目录"实现的版本上应红)。
-// 场景:T 的第一回合(effort low)里起一个后台命令 / 后台子代理且不报它结束 → 回合结束、空闲 8 秒 → 再发一条(换 effort 等)。
+// 场景:T 的第一回合(effort low、不带 appendSystemPrompt)里起一个后台命令 / 后台子代理且不报它结束 → 回合结束、空闲 8 秒 → 再发一条(换追加的系统提示 等)。
+// r237 起:思考强度不同不再算配置差异(空闲进程原地切强度,不延后、不换进程),所以制造「配置不一致」改用请求里的 appendSystemPrompt 与进程起来时不同;第二条的 effort 一律与第一条相同(low)。
 // B1/B2/B3/B7/B10 的旧进程用夹具 hold 造成"被后台任务吊着、关输入也不退"(真命令行手上有活的后台任务时就是这样),所以修复前会看到同一会话两个进程。
 // 每条后端用例一个一次性实例(临时 HOME、自挑端口、用例自己 stop);界面用例用 run.sh 起的共享实例 + dev server。
 // 断言一律把几个可观察事实收进一个对象一次比较(失败时对象 diff 直接看出哪一项不对)。
@@ -21,18 +22,20 @@ test.describe.configure({ timeout: 360_000 });
 
 /** 起一个一次性实例,并在 finally 里由用例自己停。 */
 const startInst = (tag) => startInstanceP2(`r152b-${tag}`);
+/** 第二条请求带的追加系统提示:第一条不带,所以与进程起来时的配置不同(r237 起用它代替换思考强度制造配置差异)。 */
+const ASP = { appendSystemPrompt: 'R152B 追加的系统提示:回答时保持简短。' };
 const raw = (r) => `第二条应答原文:${String(r && r.text).slice(0, 400)};进程条目(最近一次读取)${lastActiveJson()}`;
 
 // ============================ 延后:带着活的后台任务、配置不一致 → 沿用原进程 ============================
 
-test('B1 行为1 空闲进程带着没结束的后台命令、换思考强度再发一条:不另起新进程——应答 reused:true + configDeferred:true,进程号不变,进程数仍为 1,这条消息由原进程处理', async () => {
+test('B1 行为1 空闲进程带着没结束的后台命令、换追加的系统提示再发一条:不另起新进程——应答 reused:true + configDeferred:true,进程号不变,进程数仍为 1,这条消息由原进程处理', async () => {
   const inst = await startInst('b1');
   const run = uniq('');
   let T = null;
   try {
     T = newT(inst, 'b1');
     const { r1, p1 } = await idleProcess(inst, T, { tag: 'b1', run, bg: 'bash', effort: 'low', holdOld: true });
-    const { r2, marker } = await sendSecond(inst, T, { tag: 'b1', run, effort: 'high' });
+    const { r2, marker } = await sendSecond(inst, T, { tag: 'b1', run, effort: 'low', extra: ASP });
     const facts = await observeSameProcess(inst, T, { p1, r1, r2, marker });
     expect(facts, `原进程 ${p1};${raw(r2)}`).toEqual(sameProcessExpected(p1, true));
   } finally {
@@ -41,14 +44,14 @@ test('B1 行为1 空闲进程带着没结束的后台命令、换思考强度再
   }
 });
 
-test('B2 行为2 空闲进程带着没结束的后台子代理、换思考强度再发一条:同 B1——沿用原进程,应答 reused:true + configDeferred:true,进程数仍为 1', async () => {
+test('B2 行为2 空闲进程带着没结束的后台子代理、换追加的系统提示再发一条:同 B1——沿用原进程,应答 reused:true + configDeferred:true,进程数仍为 1', async () => {
   const inst = await startInst('b2');
   const run = uniq('');
   let T = null;
   try {
     T = newT(inst, 'b2');
     const { r1, p1 } = await idleProcess(inst, T, { tag: 'b2', run, bg: 'agent', effort: 'low', holdOld: true });
-    const { r2, marker } = await sendSecond(inst, T, { tag: 'b2', run, effort: 'high' });
+    const { r2, marker } = await sendSecond(inst, T, { tag: 'b2', run, effort: 'low', extra: ASP });
     const facts = await observeSameProcess(inst, T, { p1, r1, r2, marker });
     expect(facts, `原进程 ${p1};${raw(r2)}`).toEqual(sameProcessExpected(p1, true));
   } finally {
@@ -79,7 +82,7 @@ test('B3 行为3 同 B1 但请求里 keepAlive:false(界面「会话常驻」关
 
 // ============================ 回归:该关旧开新的照旧关旧开新 ============================
 
-test('B4 (回归)行为4 后台命令已结束(收到终态通知)后换思考强度再发一条:关旧开新——进程号变了,reused 不为 true,没有 configDeferred,旧进程退出,进程数为 1', async () => {
+test('B4 (回归)行为4 后台命令已结束(收到终态通知)后换追加的系统提示再发一条:关旧开新——进程号变了,reused 不为 true,没有 configDeferred,旧进程退出,进程数为 1', async () => {
   const inst = await startInst('b4');
   const run = uniq('');
   let T = null;
@@ -90,7 +93,7 @@ test('B4 (回归)行为4 后台命令已结束(收到终态通知)后换思考�
     const emitted = await waitFor(() => bgEndLog(inst.ctl, T.sid).find((x) => x.pid === p1) || null, 8_000, 100);
     expect(emitted, `夹具生效:旧进程吐出了后台命令的终态通知(记录:${JSON.stringify(bgEndLog(inst.ctl, T.sid))})`).toBeTruthy();
     await sleep(1_500);
-    const { r2, marker } = await sendSecond(inst, T, { tag: 'b4', run, effort: 'high' });
+    const { r2, marker } = await sendSecond(inst, T, { tag: 'b4', run, effort: 'low', extra: ASP });
     const facts = await observeReplaced(inst, T, { p1, r1, r2, marker });
     expect(facts, `旧进程 ${p1};${raw(r2)}`).toEqual(replacedExpected());
   } finally {
@@ -99,14 +102,14 @@ test('B4 (回归)行为4 后台命令已结束(收到终态通知)后换思考�
   }
 });
 
-test('B5 (回归)行为5 空闲进程手上没有后台任务、换思考强度再发一条:关旧开新——进程号变了,reused 不为 true,没有 configDeferred,旧进程退出,进程数为 1', async () => {
+test('B5 (回归)行为5 空闲进程手上没有后台任务、换追加的系统提示再发一条:关旧开新——进程号变了,reused 不为 true,没有 configDeferred,旧进程退出,进程数为 1', async () => {
   const inst = await startInst('b5');
   const run = uniq('');
   let T = null;
   try {
     T = newT(inst, 'b5');
     const { r1, p1 } = await idleProcess(inst, T, { tag: 'b5', run, bg: null, effort: 'low' });
-    const { r2, marker } = await sendSecond(inst, T, { tag: 'b5', run, effort: 'high' });
+    const { r2, marker } = await sendSecond(inst, T, { tag: 'b5', run, effort: 'low', extra: ASP });
     const facts = await observeReplaced(inst, T, { p1, r1, r2, marker });
     expect(facts, `旧进程 ${p1};${raw(r2)}`).toEqual(replacedExpected());
   } finally {
@@ -138,7 +141,7 @@ test('B7 行为7 延后配置的同时请求里模型不同、权限档不同:�
   try {
     T = newT(inst, 'b7');
     const { r1, p1 } = await idleProcess(inst, T, { tag: 'b7', run, bg: 'bash', effort: 'low', mode: 'default', model: 'r151-chat', holdOld: true });
-    const { r2, marker } = await sendSecond(inst, T, { tag: 'b7', run, effort: 'high', mode: 'plan', model: 'r151-reasoner' });
+    const { r2, marker } = await sendSecond(inst, T, { tag: 'b7', run, effort: 'low', extra: ASP, mode: 'plan', model: 'r151-reasoner' });
     const modelHot = () => modelLog(inst.ctl, T.sid).some((x) => x.pid === p1 && x.model === 'r151-reasoner' && x.action === 'passed');
     const modeHot = () => switchLog(inst.ctl, T.sid).some((x) => x.pid === p1 && x.mode === 'plan' && x.action === 'passed');
     await waitFor(() => modelHot() && modeHot(), 8_000, 100);
@@ -159,8 +162,8 @@ test('B8 (回归)行为8 延后之后后台任务全部结束、再发一条(配
   try {
     T = newT(inst, 'b8');
     const { r1, p1, bgIds } = await idleProcess(inst, T, { tag: 'b8', run, bg: 'bash', effort: 'low' });
-    // 第二条换思考强度(修复后 = 延后到原进程;修复前 = 另起新进程):这一步的结果是 B1 的事,本条只摆场景、不断言。
-    const m2 = await sendSecond(inst, T, { tag: 'b8', run, label: '第二条', effort: 'high' });
+    // 第二条换追加的系统提示(修复后 = 延后到原进程;修复前 = 另起新进程):这一步的结果是 B1 的事,本条只摆场景、不断言。
+    const m2 = await sendSecond(inst, T, { tag: 'b8', run, label: '第二条', effort: 'low', extra: ASP });
     expect(m2.r2.status, `前置:第二条发出(${raw(m2.r2)})`).toBe(200);
     if (m2.r2.body && m2.r2.body.pid) await readStream(m2.r2.body.pid, { timeoutMs: 25_000, base: inst.c.base });
     await settle(8_000);
@@ -170,7 +173,7 @@ test('B8 (回归)行为8 延后之后后台任务全部结束、再发一条(配
     const emitted = Boolean(await waitFor(() => bgEndLog(inst.ctl, T.sid).find((x) => x.pid === p1) || null, p1Alive ? 8_000 : 1_000, 100));
     expect({ p1Alive, emitted }, `夹具自检:旧进程 ${p1} 还活着时必须吐出终态通知(记录:${JSON.stringify(bgEndLog(inst.ctl, T.sid))})`).toEqual({ p1Alive, emitted: p1Alive });
     await sleep(1_500);
-    const m3 = await sendSecond(inst, T, { tag: 'b8', run, label: '第三条', effort: 'high' });
+    const m3 = await sendSecond(inst, T, { tag: 'b8', run, label: '第三条', effort: 'low', extra: ASP });
     const facts = await observeReplaced(inst, T, { p1, r1, r2: m3.r2, marker: m3.marker, checkReused: false });
     expect(facts, `旧进程 ${p1};第二条应答 ${JSON.stringify(m2.r2.body)};第三条:${raw(m3.r2)}`).toEqual(replacedExpected(false));
   } finally {
@@ -188,7 +191,7 @@ test('B10 (回归)行为10 延后的条件都满足(空闲进程带着活的后�
     const { r1, p1 } = await idleProcess(inst, T, { tag: 'b10', run, bg: 'bash', effort: 'low', holdOld: true });
     const cwd2 = makeWorkspace(`b10-other-${run}`);
     expect(cwd2, '前置:请求里的工作目录和会话原来的不同').not.toBe(T.cwd);
-    const { r2, marker } = await sendSecond(inst, T, { tag: 'b10', run, effort: 'high', extra: { cwd: cwd2 } });
+    const { r2, marker } = await sendSecond(inst, T, { tag: 'b10', run, effort: 'low', extra: { ...ASP, cwd: cwd2 } });
     const facts = await observeNotReused(inst, T, { p1, r1, r2, marker, cwd2 });
     // 旧进程因后台命令继续活着是已知现状(本轮不处理):这里不断言它退没退、进程数是几。
     expect(facts, `原进程 ${p1};原工作目录 ${T.cwd};新工作目录 ${cwd2};${raw(r2)}`).toEqual(notReusedExpected());
