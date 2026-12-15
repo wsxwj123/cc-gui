@@ -89,7 +89,7 @@ check('窄判据:标准提交写法(正文含 rm -rf)不命中;其余工具 fals
   assert.equal(m.isNarrowConfirmCommand('Write', { file_path: '/x', command: 'rm a' }), false);
   assert.equal(m.isNarrowConfirmCommand('Bash', {}), true);
   assert.equal(m.isNarrowConfirmCommand('PowerShell', { Command: 'Remove-Item a' }), true, '输入字段不是 command 按形态未知');
-  assert.equal(m.isNarrowConfirmCommand('Bash', B('ls '.repeat(30000))), true, '超过 64 KB');
+  assert.equal(m.isNarrowConfirmCommand('Bash', B('ls '.repeat(30000))), true, '超过 16 KB');
 });
 
 check('危险命令判断(选项 3):Bash 危险清单或删除闭集;PowerShell 危险清单(折叠后)或删除动词;其余工具 false', () => {
@@ -106,7 +106,7 @@ check('危险命令判断(选项 3):Bash 危险清单或删除闭集;PowerShell 
   for (const c of ['Get-ChildItem', 'git status', 'Clear-Content a.txt', 'Move-Item a b', 'New-Item d']) assert.equal(m.isDangerousCommand('PowerShell', B(c)), false, JSON.stringify(c));
   assert.equal(m.isDangerousCommand('Write', { file_path: '/x', command: 'rm -rf /' }), false);
   assert.equal(m.isDangerousCommand('Bash', {}), true, '形态未知按危险');
-  assert.equal(m.isDangerousCommand('Bash', B('ls '.repeat(30000))), true, '超过 64 KB 按危险');
+  assert.equal(m.isDangerousCommand('Bash', B('ls '.repeat(30000))), true, '超过 16 KB 按危险');
 });
 
 check('危险命令判断:默认对 confirmText 判(标准写法正文的 rm -rf 不算),original 对原文判(第三方「自动」档执行前检查)', () => {
@@ -196,6 +196,43 @@ check('重要 1 性能:-exec 与 coproc 组合重复 40 次,四个判定函数�
       }
     }
   }
+});
+
+// 安全复审重要 1:起点之后与前缀词之间只认空格与制表符;命令名前的路径分段;上限 16 KB。构造输入取上限长度(16384 字节,正好不超)。
+const CAP = 16 * 1024;
+const atCap = (unit, tail = 'x') => { const body = unit.repeat(Math.floor((CAP - tail.length) / unit.length)); return body + tail + ' '.repeat(CAP - body.length - tail.length); };
+check('复审重要 1 上限:16384 字节照常判断,多一个字节按需要确认', () => {
+  assert.equal(m.CONFIRM_COMMAND_MAX_BYTES, CAP);
+  const ok = `echo ${'a'.repeat(CAP - 5)}`; assert.equal(ok.length, CAP);
+  for (const f of FOUR_JUDGES) {
+    assert.equal(m[f]('Bash', B(ok)), false, `${f} 上限以内照常判断`);
+    assert.equal(m[f]('Bash', B(ok + 'a')), true, `${f} 超过上限`);
+  }
+});
+check('复审重要 1 性能:换行串、换行与空格交替四个函数各 50 毫秒内;「(/」「A=( 」「A=; 」「;/」重复各 300 毫秒内(都取上限长度)', () => {
+  const slow = [];
+  const cases = [[atCap(NL), 50], [atCap(`${NL} `), 50], [atCap(`${NL};`), 50], [atCap(`${NL}\t`), 50], [atCap('(/', ''), 300], [atCap('(/', `${NL}rm e.txt`), 300],
+    [atCap('A=( '), 300], [atCap('A=; '), 300], [atCap(';/'), 300]];
+  for (const [s, limit] of cases) {
+    assert.equal(new TextEncoder().encode(s).length, CAP, '构造长度应正好是上限');
+    for (const f of FOUR_JUDGES) {
+      const t0 = performance.now(); m[f]('Bash', B(s)); const ms = performance.now() - t0;
+      if (ms >= limit) slow.push(`${f} ${Math.round(ms)}ms ${JSON.stringify(s.slice(0, 6))}`);
+    }
+  }
+  assert.deepEqual(slow, []);
+});
+check('复审重要 1:反斜杠换行续行、换行之后的删除照旧认得出;换行不再把前缀词与下一行连成一条命令', () => {
+  for (const c of [`sudo ${BS}${NL}rm e.txt`, `env ${BS}${NL}  rm e.txt`, `cd d && ${BS}${NL}rm e.txt`, `nohup ${BS}${NL}/bin/rm e.txt`, `X=1 ${BS}${NL}rm e.txt`,
+    `ls${NL}rm e.txt`, `ls${NL}  ${NL}${NL}  rm e.txt`, `true &&${NL}  sudo rm e.txt`, `if true; then${NL}rm e.txt${NL}fi`, `(${NL}rm e.txt)`, `ls${NL}${BS}rm e.txt`])
+    assert.equal(m.NATIVE_AUTO_DELETE.test(c), true, JSON.stringify(c));
+  for (const c of [`sudo${NL}-n rm e.txt`, `echo x${NL}echo rm e.txt`]) assert.equal(m.NATIVE_AUTO_DELETE.test(c), false, JSON.stringify(c));
+  for (const c of [`r${BS}${NL}m e.txt`, `timeout ${BS}${NL}5 rm e.txt`]) assert.equal(m.isNarrowConfirmCommand('Bash', B(c)), true, `命令词检查认出:${JSON.stringify(c)}`);
+});
+check('复审重要 1:命令名前的路径分段后照旧认得出(绝对、./、../、~/、双斜杠、带空格的引号路径之外)', () => {
+  for (const c of ['/bin/rm e.txt', '/usr/local/bin/rm e.txt', './rm e.txt', '../bin/rm e.txt', '~/bin/rmdir d', '//bin//rm e.txt', `${BS}/bin/rm e.txt`, 'sudo /bin/rm e.txt'])
+    assert.equal(m.NATIVE_AUTO_DELETE.test(c), true, c);
+  for (const c of ['/bin/rmx e.txt', '/opt/rm-tool/run e.txt']) assert.equal(m.NATIVE_AUTO_DELETE.test(c), false, c);
 });
 
 if (failed) { console.log(`check-r241-perm-shared: ${failed} 项失败`); process.exit(1); }

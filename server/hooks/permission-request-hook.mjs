@@ -38,7 +38,7 @@ const WAIT_MAX_MS = 295_000;
 const rawWait = Math.floor(Number(process.argv[3]) || Number(process.env.CGUI_HOOK_TIMEOUT_MS));
 const TIMEOUT_MS = rawWait > 0 ? Math.min(rawWait, WAIT_MAX_MS) : WAIT_MAX_MS;
 const STARTED_AT = Date.now() - Math.round(process.uptime() * 1000);
-// 判定限时:正常判定在毫秒级(64 KB 以内的命令),Worker 起线程与加载判定模块也在百毫秒内;超过这个时限只会是被构造的输入拖慢。
+// 判定限时:正常判定在毫秒级(16 KB 以内的命令;更长的不跑正则,直接按需要确认),Worker 起线程与加载判定模块也在百毫秒内;超过这个时限只会是被构造的输入拖慢。
 const JUDGE_LIMIT_MS = 5_000;
 
 function emit(hookEventName, fields) {

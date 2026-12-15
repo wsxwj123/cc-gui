@@ -16,25 +16,30 @@ export const DANGEROUS_BASH = new RegExp(`${FILE_DESTROY_BASH.source}|${OTHER_DA
 // 前缀(9.10 第 20a 条):命令行 2.1.334「接受编辑」档放行判定(SA())先剥掉 timeout <时长>、time、nice、stdbuf、nohup、command、builtin、
 // noglob 与变量赋值,再看首词是不是 rm / rmdir;这里全部照剥,另加命令行不剥的 env、sudo、exec 与 --(并进闭集偏严)。前缀的选项写法
 // 认不全的(合并短选项、缩写长选项等)这条正则不命中,由下面的命令词检查(RUNNER_OPTS)按「认不准」询问。
+// 空白只认空格与制表符(r241 安全复审重要 1):换行本身是命令起点,起点之后与前缀词之间若也能吃换行,一串换行里每个起点都会把后面的换行
+// 整段吃一遍,耗时随长度平方增长(64KB 换行串单个函数 8 秒多)。反斜杠换行续行照旧认得出:续行里的换行同样是起点,rm 从那里起算。
 // 每段文字只许有一种切法(r241 安全审计致命 1):sudo 的选项若也吃单独的 --,「sudo --」就能按「sudo 带选项」与「sudo + 前缀 --」两种切法匹配,
 // 认不出时回溯随组数翻倍(约 290 字符卡十几分钟,同步判定卡死后端与钩子)。所以 sudo 的选项不吃单独的 --(它只作单独的前缀词);
 // 其余前缀词逐项核过没有重叠(单独的前缀词里只有 -- 以减号开头;stdbuf / timeout 的选项必带参数,不会与单独的前缀词互换)。
 const DELETE_PREFIX_WORDS = [
-  '[A-Za-z_][A-Za-z0-9_]*=\\S*', 'env', 'sudo(?:\\s+-(?!-(?:\\s|$))\\S+)*', 'exec', 'nohup', 'noglob', 'builtin', 'coproc', '--',
-  'command(?:\\s+-p+)*',
-  'time(?:\\s+-p)?',
-  'timeout(?:\\s+(?:--(?:foreground|preserve-status|verbose)|--(?:kill-after|signal)(?:=|\\s+)\\S+|-v|-[ks]\\s*\\S+))*(?:\\s+--)?\\s+\\d+(?:\\.\\d+)?[smhd]?',
-  'nice(?:\\s+(?:-n\\s*-?\\d+|-[-+]?\\d+|--adjustment(?:=|\\s+)-?\\d+))?',
-  'stdbuf(?:\\s+(?:-[ioe]\\s*\\S+|--(?:input|output|error)(?:=|\\s+)\\S+))*',
+  '[A-Za-z_][A-Za-z0-9_]*=\\S*', 'env', 'sudo(?:[ \\t]+-(?!-(?:\\s|$))\\S+)*', 'exec', 'nohup', 'noglob', 'builtin', 'coproc', '--',
+  'command(?:[ \\t]+-p+)*',
+  'time(?:[ \\t]+-p)?',
+  'timeout(?:[ \\t]+(?:--(?:foreground|preserve-status|verbose)|--(?:kill-after|signal)(?:=|[ \\t]+)\\S+|-v|-[ks][ \\t]*\\S+))*(?:[ \\t]+--)?[ \\t]+\\d+(?:\\.\\d+)?[smhd]?',
+  'nice(?:[ \\t]+(?:-n[ \\t]*-?\\d+|-[-+]?\\d+|--adjustment(?:=|[ \\t]+)-?\\d+))?',
+  'stdbuf(?:[ \\t]+(?:-[ioe][ \\t]*\\S+|--(?:input|output|error)(?:=|[ \\t]+)\\S+))*',
 ];
 // r241 安全审计重要 1:unlink、find 的 -exec / -execdir / -ok / -okdir 跑 rm 一族、coproc rm 并进闭集(原生对它们询问,但不并进来时
 // 窄判据与危险判断都认不出,会被「本会话内允许 Bash」代答、第三方「自动」档交审核模型)。-exec 之后的命令名另认引号('rm'、"/bin/rm"):
 // 它是 find 的参数,命令词检查(bashCommandUnclear)看不到。find 调 sh -c '…' 再删的写法仍认不出(已知局限)。
-const DELETE_PREFIX_ALT = `(?:(?:${DELETE_PREFIX_WORDS.join('|')})\\s+)*`;
+const DELETE_PREFIX_ALT = `(?:(?:${DELETE_PREFIX_WORDS.join('|')})[ \\t]+)*`;
+// 命令名前的路径:以 /、./、../、~/ 开头,按 / 分段,段里不含空白与命令起点字符(; & | ( ) { } 反引号)。原先的 \/\S*\/ 会从每个起点
+// 一直扫到词尾再回退,「(/」重复时耗时随长度平方增长;分段后每个起点最多扫到下一个起点字符为止。
+const DELETE_PATH_PREFIX = '(?:(?:\\.{1,2}|~)?\\/(?:[^\\s\\/;&|(){}`]*\\/)*)?';
 const DELETE_WORD_END = '(?=\\s|$|[;&|)`])';
 export const NATIVE_AUTO_DELETE = new RegExp(
-  `(?:^|[;&|({\`\\n]|\\$\\(|\\b(?:then|do|else)\\s|!\\s)\\s*${DELETE_PREFIX_ALT}\\\\?(?:\\/\\S*\\/)?(?:rm|rmdir|unlink)${DELETE_WORD_END}`
-  + `|\\s-(?:exec|execdir|ok|okdir)\\s+${DELETE_PREFIX_ALT}['"]?\\\\?(?:\\/\\S*\\/)?(?:rm|rmdir|unlink)['"]?${DELETE_WORD_END}`,
+  `(?:^|[;&|({\`\\n]|\\$\\(|\\b(?:then|do|else)\\s|!\\s)[ \\t]*${DELETE_PREFIX_ALT}\\\\?${DELETE_PATH_PREFIX}(?:rm|rmdir|unlink)${DELETE_WORD_END}`
+  + `|[ \\t]-(?:exec|execdir|ok|okdir)[ \\t]+${DELETE_PREFIX_ALT}['"]?\\\\?${DELETE_PATH_PREFIX}(?:rm|rmdir|unlink)['"]?${DELETE_WORD_END}`,
   'i',
 );
 // PowerShell 工具(仅 Windows;输入字段没取到样本):命令里出现删除类 cmdlet 或别名即算。
@@ -133,8 +138,9 @@ export function psCommandUnclear(cmd) {
   return quote !== null;
 }
 
-// 命令超过 64 KB 不做正则判断,一律按需要确认处理(正则代价有界,也防超长命令把要害藏在后面)。
-export const CONFIRM_COMMAND_MAX_BYTES = 64 * 1024;
+// 命令超过 16 KB 不做正则判断,一律按需要确认处理(正则代价有界,也防超长命令把要害藏在后面)。r241 安全复审重要 1 从 64 KB 降到 16 KB:
+// 构造输入里仍有随长度平方增长的写法(如「A=( 」重复,赋值的值里含命令起点字符),上限降到四分之一,最坏耗时降到约十六分之一。
+export const CONFIRM_COMMAND_MAX_BYTES = 16 * 1024;
 function overLimit(s) {
   if (s.length > CONFIRM_COMMAND_MAX_BYTES) return true;
   if (s.length * 3 <= CONFIRM_COMMAND_MAX_BYTES) return false; // UTF-8 每个 UTF-16 单元至多 3 字节

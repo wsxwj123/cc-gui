@@ -50,9 +50,9 @@ check('isHookConfirmCommand(接受编辑档执行前检查拦的):闭集 + 文�
   assert.equal(m.isHookConfirmCommand('PowerShell', { command: ['Remove-Item', 'a'] }), true, 'PowerShell command 不是字符串 → 拦');
   assert.equal(m.isHookConfirmCommand('Bash', { command: 42 }), true, 'Bash command 不是字符串 → 拦');
   assert.equal(m.isHookConfirmCommand('Bash', null), true, 'Bash 没有输入 → 拦');
-  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'a'.repeat(64 * 1024)}`)), true, '超过 64 KB → 拦');
-  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'汉'.repeat(22000)}`)), true, '按 UTF-8 字节数算(2.2 万个汉字 = 6.6 万字节)');
-  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'汉'.repeat(20000)}`)), false, '6 万字节以内照常判断');
+  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'a'.repeat(16 * 1024)}`)), true, '超过 16 KB → 拦(r241 安全复审从 64 KB 降到 16 KB)');
+  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'汉'.repeat(5500)}`)), true, '按 UTF-8 字节数算(5500 个汉字 = 16500 字节)');
+  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'汉'.repeat(5000)}`)), false, '1.5 万字节以内照常判断');
   for (const t of ['Write', 'Edit', 'Read', 'WebFetch', 'mcp__x__rm']) assert.equal(m.isHookConfirmCommand(t, { command: 'rm x' }), false, t);
 });
 check('isConfirmCommand(弹卡时强制确认):闭集 + 整份清单 + 超长 / 形态未知', () => {
@@ -326,10 +326,10 @@ check(`第 29 条 heredoc 只认标准写法:${canonNo.length} 条标准写法�
     assert.equal(m.isConfirmCommand('Bash', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
   }
   for (const c of hereString) assert.equal(hookAsk(c), null, `<<< 不是 heredoc:${JSON.stringify(c)}`);
-  const big = `git commit -m "$(cat <<'EOF'\n` + 'x ) $(y) `z`\n'.repeat(4000) + 'EOF\n)"'; // 约 5.2 万字节,低于 64 KB 上限
-  const bigOther = "cat <<'EOF' > f\n" + 'x ) $(y) `z`\n'.repeat(4000) + 'EOF\nls';
-  const longHead = 'git commit ' + '"$(cat '.repeat(9000) + '\nEOF\n)"';
-  const longTabs = 'git commit -m "$(cat' + '\t'.repeat(60000) + "x<<'EOF'\nEOF\n)\"";
+  const big = `git commit -m "$(cat <<'EOF'\n` + 'x ) $(y) `z`\n'.repeat(1200) + 'EOF\n)"'; // 约 1.56 万字节,低于 16 KB 上限(r241 安全复审从 64 KB 降到 16 KB)
+  const bigOther = "cat <<'EOF' > f\n" + 'x ) $(y) `z`\n'.repeat(1200) + 'EOF\nls';
+  const longHead = 'git commit ' + '"$(cat '.repeat(2300) + '\nEOF\n)"';
+  const longTabs = 'git commit -m "$(cat' + '\t'.repeat(16000) + "x<<'EOF'\nEOF\n)\"";
   for (const [s, want] of [[big, false], [bigOther, true], [longHead, true], [longTabs, true]]) {
     const t0 = Date.now(); assert.equal(m.isHookConfirmCommand('Bash', B(s)), want); assert.ok(Date.now() - t0 < 500, `用时过长:${s.slice(0, 24)}…`);
   }
@@ -403,9 +403,9 @@ check(`第 31 条:a ${c31aNo.length} 条标准写法(正文含 rm -rf、删除)�
   }
   for (const c of c31aNo) assert.equal(m.isConfirmCommand('Bash', B(c)), false, `r241:标准写法(正文含 rm -rf)卡片不强制确认:${JSON.stringify(c)}`);
   for (const c of c31aPlain) assert.deepEqual(hookAsk(c), ASK, `对照:同样内容不用 heredoc 写也询问:${JSON.stringify(c)}`);
-  const longWords = 'git commit ' + 'a '.repeat(25000);
-  for (const [s, want] of [[HD(longWords + '-m ', 'x'), false], [HD(longWords, 'x'), true], [HD('git commit ' + "'a' ".repeat(12000), 'x'), true],
-    [HD("git commit '" + 'a '.repeat(25000) + '-m ', 'x'), true]]) {
+  const longWords = 'git commit ' + 'a '.repeat(8000); // 16 KB 上限以内(r241 安全复审从 64 KB 降到 16 KB)
+  for (const [s, want] of [[HD(longWords + '-m ', 'x'), false], [HD(longWords, 'x'), true], [HD('git commit ' + "'a' ".repeat(4000), 'x'), true],
+    [HD("git commit '" + 'a '.repeat(8000) + '-m ', 'x'), true]]) {
     const t0 = Date.now(); assert.equal(m.isHookConfirmCommand('Bash', B(s)), want, s.slice(0, 24)); assert.ok(Date.now() - t0 < 500, `用时过长:${s.slice(0, 24)}…`);
   }
   for (const c of c31bYes) {
