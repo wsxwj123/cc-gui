@@ -262,7 +262,8 @@ const hdNo = ["cat > a.sh <<'EOF'\necho $(date)\nEOF", "cat > README.md <<'EOF'\
 check(`第 20d 条 $( 与 heredoc(命令词检查):${hdYes.length} 条认不准、${hdNo.length} 条不受影响`, () => {
   for (const c of hdYes) {
     assert.equal(m.bashCommandUnclear(c), true, `应认不准:${JSON.stringify(c)}`);
-    assert.equal(m.isConfirmCommand('Bash', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
+    // r241(R225-3):标准写法(canonicalHeredocText 不为 null)弹卡不再强制确认,其余照旧
+    assert.equal(m.isConfirmCommand('Bash', B(c)), m.canonicalHeredocText(c) === null, `弹卡强制确认与否:${JSON.stringify(c)}`);
   }
   for (const c of hdNo) {
     assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
@@ -272,7 +273,7 @@ check(`第 20d 条 $( 与 heredoc(命令词检查):${hdYes.length} 条认不准�
 // r225 9.10 第 29 条(取代第 26 条的通用 heredoc 正文剔除):「接受编辑」档执行前检查只对标准的多行提交说明写法放行 heredoc ——
 // 整条命令是 <前缀>"$(cat <<'D' + 正文 + D + )"<后缀> 时,"$(cat <<'D' … )" 整段换成占位双引号串,再做文件破坏、删除闭集、认不准判定;
 // 不是标准写法、命令里任何位置出现 <<(<<< 除外;引号、注释、算术里的也算)一律询问。弹卡时的强制确认(isConfirmCommand)与命令词检查
-// 相对提交 8c4aa3b7d 不放宽:标准写法照旧按 20d 认不准。
+// 相对提交 8c4aa3b7d 不放宽:标准写法照旧按 20d 认不准。r241(R225-3)起弹卡时的强制确认改对 confirmText 判,标准写法不再强制确认;命令词检查不变。
 const ASK = { decision: 'ask', forcedConfirm: true, reason: m.HOOK_REASON_CONFIRM_DELETE };
 const hookAsk = (c) => m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: B(c) });
 const MSG = "fix: handle edge case )\n\nrun $(rm x) later\nrm stale\nuse `y` here\ndon't panic";
@@ -308,7 +309,8 @@ check(`第 29 条 heredoc 只认标准写法:${canonNo.length} 条标准写法�
     assert.equal(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: input }), null, `接受编辑档不表态:${JSON.stringify(c)}`);
     assert.equal(input.command, c, '换占位只用于判定,交给命令行的命令不变');
     assert.equal(m.bashCommandUnclear(c), true, `命令词检查相对 8c4aa3b7d 不放宽(20d):${JSON.stringify(c)}`);
-    assert.equal(m.isConfirmCommand('Bash', B(c)), true, `弹卡时的强制确认相对 8c4aa3b7d 不放宽:${JSON.stringify(c)}`);
+    // r241(R225-3):卡片强制确认改对 confirmText 判,标准写法不再强制确认(卡上恢复「始终允许」,命令行仍询问)
+    assert.equal(m.isConfirmCommand('Bash', B(c)), false, `r241:标准写法弹卡不再强制确认:${JSON.stringify(c)}`);
   }
   assert.equal(m.NATIVE_AUTO_DELETE.test(canonNo[0]), true, '换占位前,正文行首的 rm stale 会命中删除闭集');
   for (const c of canonDelete) { // 第 30 条 b 项起首词不是 git、gh 的不再算标准写法(原断言「是标准写法」);首词为 git 的同类用例见第 30 条一节
@@ -395,7 +397,11 @@ check(`第 31 条:a ${c31aNo.length} 条标准写法(正文含 rm -rf、删除)�
   for (const c of c31aAsk) {
     assert.equal(m.canonicalHeredocText(c), null, `不是标准写法:${JSON.stringify(c)}`);
     assert.deepEqual(hookAsk(c), ASK, `接受编辑档应 ask:${JSON.stringify(c)}`);
+    // r241:第 31 条反例在卡片强制确认、窄判据上同样命中(标准写法的定义只此一份,日后放宽会同时影响两处)
+    assert.equal(m.isConfirmCommand('Bash', B(c)), true, `r241:卡片仍强制确认:${JSON.stringify(c)}`);
+    assert.equal(m.isNarrowConfirmCommand('Bash', B(c)), true, `r241:窄判据仍命中:${JSON.stringify(c)}`);
   }
+  for (const c of c31aNo) assert.equal(m.isConfirmCommand('Bash', B(c)), false, `r241:标准写法(正文含 rm -rf)卡片不强制确认:${JSON.stringify(c)}`);
   for (const c of c31aPlain) assert.deepEqual(hookAsk(c), ASK, `对照:同样内容不用 heredoc 写也询问:${JSON.stringify(c)}`);
   const longWords = 'git commit ' + 'a '.repeat(25000);
   for (const [s, want] of [[HD(longWords + '-m ', 'x'), false], [HD(longWords, 'x'), true], [HD('git commit ' + "'a' ".repeat(12000), 'x'), true],
