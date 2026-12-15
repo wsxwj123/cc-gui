@@ -327,5 +327,42 @@ check('第三次复审性能:审查的构造取上限长度(16384 字节),四个
   assert.deepEqual(slow, []); assert.deepEqual(wrong, []);
 });
 
+// 第四次安全复审(主会话定):不配对引号,删去所有引号与反斜杠后按空白与 ; | & ( ) < > 切词;find(去 .exe)之后有 -exec 系或 -delete 即算。
+// 裁判与审查列的回退样例(注释、heredoc 里落单的引号;bash -c、sh -c、eval、ssh、docker exec 引号里的命令串)四个判定函数都要命中。
+const REVIEW4_YES = [
+  `# it's${NL}find . -exec rm {} +`, `ls${NL}# don't forget${NL}find /tmp -name '*.o' -exec rm {} +`, `# "${NL}find . -exec rm {} +`, `echo hi # '${NL}find . -exec rm {} +`,
+  `# it's old${NL}find . -exec rm {} +${NL}# don't touch`, `# don't keep temp files${NL}find . -name '*.tmp' -exec rm {} +`,
+  `make clean  # don't ask${NL}find . -name '*.orig' -exec rm {} ${SEMI}`, `# 5" disks${NL}find . -exec rm {} +`, `cat <<EOF${NL}don't${NL}EOF${NL}find . -exec rm {} +`,
+  `cat > NOTES.md <<'EOF'${NL}Don't commit build output${NL}EOF${NL}find . -name '*.tmp' -exec rm {} +`, `bash -c 'find . -name "*.tmp" -exec rm {} +'`,
+  `sh -c "find . -name '*.tmp' -exec rm {} ${SEMI}"`, "eval 'find . -exec rm {} +'", "nohup sh -c 'find . -exec rm {} +' &",
+  `timeout 60 bash -c 'cd build && find . -name "*.o" -exec rm {} +'`, "docker exec web sh -c 'cd /tmp && find . -exec rm {} +'",
+  `ssh host 'cd /srv/app && find . -name "*.log" -exec rm {} +'`, "gfind . -name '*.o' -delete", `find . -name '*.o' ${BS}${NL}-delete`, '/usr/bin/find.exe . -exec rm {} +',
+  `# keep 'a' and 'b'${NL}find . -exec rm {} +`, // 对照:注释里撇号成对
+];
+check('第四次复审:注释与 heredoc 里落单的引号、bash -c / sh -c / eval / ssh / docker exec 引号里的 find -exec、-delete、find.exe,四个判定函数都命中', () => {
+  const miss = [];
+  for (const c of [...REVIEW4_YES, ...REVIEW3_YES]) for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== true) miss.push(`${f}: ${JSON.stringify(c)}`);
+  for (const c of ['git commit -m "fix -ok rm issue"', 'echo "see -exec rm docs"', 'grep -e "-execdir unlink" notes.md'])
+    for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== false) miss.push(`不应命中 ${f}: ${c}`);
+  assert.deepEqual(miss, []);
+});
+check('第四次复审性能:各构造取上限长度(16384 字节),四个判定函数各 300 毫秒内,且都按删除类命中', () => {
+  const fill = (head, unit, tail = '') => { const k = Math.floor((CAP - head.length - tail.length) / unit.length); const t = head + unit.repeat(k) + tail; return t + ' '.repeat(CAP - t.length); };
+  const tail = `${NL}find . -exec rm {} +`;
+  const cases = [fill('', `# it's${NL}`, tail), fill('', "'", tail), fill('', '"', tail), fill('', `# "${NL}`, tail), fill('', `cat <<EOF${NL}don't${NL}EOF${NL}`, tail),
+    fill('', "bash -c 'find -exec "), fill('', 'eval "find -ok '), fill('find', ' -delete'), fill('', '"$(find -exec '), fill('', '`find -exec '), fill('', `${BS}`, tail),
+    fill('find', ' -ok env -u{find -u'), fill('mkdir -p a{find', ' -exec sudo -u{find -u', "; r''m e.txt")];
+  const slow = []; const wrong = [];
+  for (const s of cases) {
+    assert.equal(new TextEncoder().encode(s).length, CAP, '构造长度应正好是上限');
+    for (const f of FOUR_JUDGES) {
+      const t0 = performance.now(); const r = m[f]('Bash', B(s)); const ms = performance.now() - t0;
+      if (ms >= 300) slow.push(`${f} ${Math.round(ms)}ms ${JSON.stringify(s.slice(0, 24))}`);
+      if (r !== true) wrong.push(`${f} ${JSON.stringify(s.slice(0, 24))}`);
+    }
+  }
+  assert.deepEqual(slow, []); assert.deepEqual(wrong, []);
+});
+
 if (failed) { console.log(`check-r241-perm-shared: ${failed} 项失败`); process.exit(1); }
 console.log('check-r241-perm-shared: 全部通过');
