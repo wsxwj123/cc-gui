@@ -11,7 +11,7 @@ import { query, AbortError } from '@anthropic-ai/claude-agent-sdk';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, readFirstRealUserText, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence } from '../services/session-reader.js';
 import { dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
-import { buildAlwaysAllowUpdates, formatPermissionRule, resolveDirAuthTarget } from '../utils/permission-rules.js';
+import { buildAlwaysAllowUpdates, formatPermissionRule, isPathInsideDirs, resolveDirAuthTarget } from '../utils/permission-rules.js';
 import { stripInheritedProviderEnv } from '../utils/provider-env.js';
 import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce } from '../utils/claude-resolver.js';
 import { winCmdSpawnSpec, spawnViaCmdExe } from '../utils/win-cmd.js';
@@ -40,7 +40,7 @@ import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWith
 import { liveRegistration } from '../services/cli-session-registry.js';
 import { setLiveQueryLookup, pickLiveQueries } from '../services/native-catalog.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
-import { DANGEROUS_BASH, NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, modeBreadth, nativeModeHookDecision } from '../utils/perm-shared.js';
+import { NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, isDangerousCommand, isNarrowConfirmCommand, modeBreadth, nativeModeHookDecision } from '../utils/perm-shared.js';
 import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 import { normalizeRewindResult, outcomeOfRejection, rewindFailure } from '../services/native-file-rewind.js';
@@ -829,10 +829,8 @@ const WRITE_CLASS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
 // server/hooks/permission-bridge.js 早已删除 → G3 完全单端化:客户端离线/多设备
 // 状态异常时危险命令无人拦。挪到服务端 canUseTool = 权威兜底,客户端那份只做红卡渲染)。
 // r225:正则挪进 server/utils/perm-shared.js(前后端共用一份,拆成文件破坏项与其余项,合起来与原正则逐项相同)。
-// 只认 Bash 工具:PowerShell 工具的删除命令不在这里判(第三方服务商「自动」档的执行前检查与 canUseTool 的危险命令标记都用这一份)。
-function isDangerousBash(toolName, input) {
-  return toolName === 'Bash' && DANGEROUS_BASH.test(String(input?.command || ''));
-}
+// r241:只认 Bash 的 isDangerousBash 换成 perm-shared.js 的 isDangerousCommand(Bash 与 PowerShell,按用户卡点 1 选项 3 删除命令都算;
+// 第三方服务商「自动」档的执行前检查对原文判,其余对 confirmText 判,见其注释)。
 
 let sdkCounter = 0;
 
@@ -1356,7 +1354,7 @@ export function autoDecide(mode, toolName, input, boundary, { thirdParty = false
     return mode === 'plan' ? null : { decision: 'deny', reason: EXIT_PLAN_DENY_REASON };
   }
   // plan = 只读规划:源文件写类直接拒绝;计划类文档(.md/.txt/plan/todo 等)弹卡由用户批准;
-  // Bash 一律弹卡(危险黑名单枚举不全);读类探索工具自动放行;MCP/越界落到下方处理。
+  // Bash 与 PowerShell 一律弹卡(危险黑名单枚举不全;r241 起 PowerShell 同 Bash,原来落到下面的放行);读类探索工具自动放行;MCP/越界落到下方处理。
   if (mode === 'plan') {
     if (WRITE_CLASS.has(toolName)) {
       const fp = String(input?.file_path || input?.path || input?.notebook_path || '').toLowerCase();
@@ -1367,7 +1365,7 @@ export function autoDecide(mode, toolName, input, boundary, { thirdParty = false
       }
       return null;
     }
-    if (toolName === 'Bash') return null;
+    if (toolName === 'Bash' || toolName === 'PowerShell') return null;
     if (!/^mcp__/.test(toolName) && !boundary) return { decision: 'allow' };
     // MCP 工具可能有写副作用 / 越界不静默扩权 → 落到下方按 autoapprove/弹卡处理。
   }
@@ -1390,7 +1388,7 @@ export function autoDecide(mode, toolName, input, boundary, { thirdParty = false
     return { decision: 'deny', reason: DONT_ASK_DENY_REASON };
   }
   // 危险 Bash 强制弹卡,放在 acceptEdits 自动放行【之前】(bypass 除外,上面已放行)。
-  if (isDangerousBash(toolName, input)) return null;
+  if (isDangerousCommand(toolName, input)) return null;
   // 接受编辑:读类 + 文件写入/编辑类自动放行;越界例外,一律弹越界卡。
   if (mode === 'acceptEdits' && (READ_CLASS.has(toolName) || WRITE_CLASS.has(toolName)) && !boundary) {
     return { decision: 'allow' };
@@ -1763,7 +1761,7 @@ function watchHookTimeout(slot, signal, toolName, toolUseID) {
 
 // 调用里的绝对文件路径(Write / Edit / MultiEdit / Read 用 file_path,NotebookEdit 用 notebook_path);认不出返回 null。
 function inputFilePath(input) {
-  const p = input && typeof input === 'object' ? (input.file_path ?? input.notebook_path) : null;
+  const p = input && typeof input === 'object' ? (input.file_path ?? input.notebook_path ?? input.path) : null;
   return typeof p === 'string' && p && isAbsolute(p) ? p : null;
 }
 // 档位读出错(取值器抛错)按「认不出档位」处理:不算原生档,由 makePreToolUseHook 外层兜底按读不出档位答复(r227)。
@@ -1795,7 +1793,7 @@ async function preToolUseDecision(slot, input, toolUseID) {
   const thirdParty = thirdPartyAutoPreToolUse({
     thirdParty: slot.thirdPartyProvider === true,
     mode,
-    dangerous: isDangerousBash(toolName, input?.tool_input),
+    dangerous: isDangerousCommand(toolName, input?.tool_input, { original: true }), // r241:对原文判(标准提交写法正文写了 rm -rf 仍弹卡)
   });
   if (thirdParty) return thirdParty;
   if (!NATIVE_GUI_MODES.has(mode)) return { continue: true };
@@ -1876,6 +1874,24 @@ export function noteHookOnFailureSupport(claudePath, initResult) {
   hookOnFailureSupport.set(key, initResult?.hook_on_failure_supported === true);
 }
 
+// r241(R225-1):命令行报的 blockedPath 是否落在命令行当前的工作目录集合内。集合在询问时经开发包 listPermissionRules() 现取
+// (originalCwd + workspaceDirectories:启动时的额外目录、各设置文件里的目录、本会话授权过的目录),不在本地另存一份。
+// 限时 2 秒;会话进程不支持这个控制请求、出错、超时一律返回 false(按越界处理,即改动前的工作区外路径卡)。
+const LIST_RULES_TIMEOUT_MS = 2000;
+async function blockedPathInsideWorkspace(slot, blockedPath) {
+  const q = slot?.query;
+  if (!q || typeof q.listPermissionRules !== 'function') return false;
+  try {
+    const res = await withControlTimeout(Promise.resolve().then(() => q.listPermissionRules()), LIST_RULES_TIMEOUT_MS, '读取工作目录集合');
+    const state = res?.state ?? res;
+    const dirs = [state?.originalCwd, ...(Array.isArray(state?.workspaceDirectories) ? state.workspaceDirectories.map((d) => d?.path) : [])];
+    return isPathInsideDirs(blockedPath, dirs, { cwd: slot.cwd });
+  } catch (e) {
+    safeWarn(() => `[r241] 读取工作目录集合失败,按工作区外路径处理:${e?.message || e}`);
+    return false;
+  }
+}
+
 // 导出仅为可单测(r151a 审查 M1:第三方 auto 上交的请求带 mustPrompt)。
 export function makeCanUseTool(slot) {
   // 第三参 opts(sdk.d.ts CanUseTool):blockedPath=触发本次请求的沙箱越界路径;
@@ -1890,12 +1906,17 @@ export function makeCanUseTool(slot) {
     }
     // r225:decisionReasonType(命令行为什么问,开发包类型声明里没有、运行时有)记进挂起记录,切档重裁据此认「原因不明」的请求。
     const decisionReasonType = typeof opts.decisionReasonType === 'string' && opts.decisionReasonType ? opts.decisionReasonType : null;
-    // r225:命令行对工作区外的写文件(Write / Edit 等)不给 blockedPath,只给 decisionReasonType='workingDir'(2.1.334 实测)。
-    // 「接受编辑」档据此取调用里的绝对文件路径当越界路径,弹工作区外路径卡;「授权此目录」回 addDirectories@session。其余档位不变。
-    const boundary = (typeof opts.blockedPath === 'string' && opts.blockedPath ? opts.blockedPath : null)
-      || (decisionReasonType === 'workingDir' && readGuiMode(slot).mode === 'acceptEdits' ? inputFilePath(input) : null);
+    // r225:命令行对工作区外的写文件、读文件不给 blockedPath,只给 decisionReasonType='workingDir'(2.1.334 / 2.1.341 实测),据此取调用里的
+    // 绝对路径(file_path / notebook_path / path)当越界路径,弹工作区外路径卡;「授权此目录」回 addDirectories@session。
+    // r241(R225-1):所有档位都这样认(原来只在「接受编辑」档:其余档位写文件越界弹普通卡,「规划」档读工作区外文件被当成不越界的读放行)。
+    const blockedPath = typeof opts.blockedPath === 'string' && opts.blockedPath ? opts.blockedPath : null;
+    const boundary = blockedPath || (decisionReasonType === 'workingDir' ? inputFilePath(input) : null);
+    // r241(R225-1):命令行对 Bash 带路径的询问一律带 blockedPath,工作区内也带。只有 blockedPath(不是 workingDir)时与命令行当前的工作目录集合比较,
+    // 落在集合内的打样式标记,前端画普通确认卡样式;仍带 blockedPath,照旧不吃会话白名单、没有「始终允许」(本轮只改样式,用户卡点 1 第 6 件)。
+    const insideWorkspace = !!blockedPath && decisionReasonType !== 'workingDir' && await blockedPathInsideWorkspace(slot, blockedPath);
     // r225 安全修复三:「授权此目录」实际授权的目录(命令行建议优先,否则规范化推出);根目录、家目录及其上级不允许整体授权。放进挂起记录给卡片显示。
-    const dirAuth = boundary ? resolveDirAuthTarget({ blockedPath: boundary, toolName, cwd: slot.cwd, suggestions: opts.suggestions, home: homedir() }) : null;
+    // r241:只有工作区外路径卡有「授权此目录」,工作区内的路径询问不算。
+    const dirAuth = boundary && !insideWorkspace ? resolveDirAuthTarget({ blockedPath: boundary, toolName, cwd: slot.cwd, suggestions: opts.suggestions, home: homedir() }) : null;
     // r225 第 20c 条:「始终允许」要写的规则弹卡前算好(命令行建议优先,否则按工具回落;写文件类为这个文件的路径规则),
     // 放进挂起记录给卡片显示,允许时原样回传;算不出规则的卡不给「始终允许」。
     const alwaysUpdates = buildAlwaysAllowUpdates(toolName, input, opts.suggestions, { cwd: slot.cwd });
@@ -1903,7 +1924,7 @@ export function makeCanUseTool(slot) {
     const withAlways = (noAlways) => (noAlways || !alwaysRules.length ? { noAlways: true } : { alwaysRules });
     const ask = (extra = {}) => requestPermission({
       toolName, toolInput: input, sessionId: slot.sessionId, cwd: slot.cwd,
-      blockedPath: boundary, decisionReason: opts.decisionReason || null, toolUseID: opts.toolUseID || null,
+      blockedPath: boundary, insideWorkspace, decisionReason: opts.decisionReason || null, toolUseID: opts.toolUseID || null,
       decisionReasonType, ...(dirAuth ? { authDirs: dirAuth.dirs, authDirRefused: dirAuth.refused } : {}), ...extra,
       // r151a 审查 M1:第三方 auto 档上交的调用(含审核连拦后上交)必须弹卡,前端白名单不得代为放行。按发请求时的档位判。
       mustPrompt: thirdPartyAutoMustPrompt({ thirdParty: slot.thirdPartyProvider === true, mode: slot.guiMode }),
@@ -1968,10 +1989,11 @@ export function makeCanUseTool(slot) {
     // 或执行前检查返回 ask),不经 autoDecide。「接受编辑」档的删除 / 危险命令强制确认:卡上没有「始终允许」,会话白名单不能代答
     // (应答接口只认带用户点击标记的应答)。执行前检查的卡没有命令行建议时也不给「始终允许」。
     if (NATIVE_GUI_MODES.has(mode)) {
-      const dangerous = isDangerousBash(toolName, input);
+      const dangerous = isDangerousCommand(toolName, input);
       const forcedConfirm = mode === 'acceptEdits' && isConfirmCommand(toolName, input);
       const hasSuggestions = Array.isArray(opts.suggestions) && opts.suggestions.length > 0;
-      const nativeNoAlways = forcedConfirm || dangerous || (decisionReasonType === 'hook' && !hasSuggestions);
+      // r241:带越界路径的询问(blockedPath,工作区内外都算)卡上没有「始终允许」,服务端同样忽略 always。
+      const nativeNoAlways = forcedConfirm || dangerous || !!boundary || (decisionReasonType === 'hook' && !hasSuggestions);
       const r = await ask({ forcedConfirm, ...withAlways(nativeNoAlways) });
       if (r.decision === 'allow') return allowResult(r, { allowAlways: !nativeNoAlways });
       return { behavior: 'deny', message: r.reason || (forcedConfirm || dangerous ? '用户拒绝执行该命令' : '用户拒绝执行该工具') };
@@ -2001,13 +2023,17 @@ export function makeCanUseTool(slot) {
     }
     // null = 弹卡等用户。plan 档的写类/Bash 与危险命令忽略 always(不写持久规则:
     // 规划期不留跨会话授权;危险命令写下 allow 规则会让 CLI 规则层直接放行绕过 G3 强拦)。
-    const noAlways = isDangerousBash(toolName, input)
-      || (mode === 'plan' && (WRITE_CLASS.has(toolName) || toolName === 'Bash'));
-    const r = await ask(withAlways(noAlways));
+    // r241:窄判据命中的 Bash / PowerShell(删除、文件破坏、命令名认不出)强制确认:卡上没有「始终允许」,会话白名单不代答,应答须界面点击
+    // (不报路径的删除如 cd sub && rm f 原来可被「本会话内允许 Bash」代答)。带越界路径的询问(工作区内外都算)同样没有「始终允许」。
+    const forcedConfirm = isNarrowConfirmCommand(toolName, input);
+    const dangerous = isDangerousCommand(toolName, input);
+    const planCommand = mode === 'plan' && (toolName === 'Bash' || toolName === 'PowerShell');
+    const noAlways = forcedConfirm || dangerous || !!boundary || planCommand || (mode === 'plan' && WRITE_CLASS.has(toolName));
+    const r = await ask({ ...(forcedConfirm ? { forcedConfirm: true } : {}), ...withAlways(noAlways) });
     if (r.decision === 'allow') return allowResult(r, { allowAlways: !noAlways });
     const fallbackReason = (mode === 'plan' && WRITE_CLASS.has(toolName)) ? '规划模式下该写入被拒绝'
-      : (mode === 'plan' && toolName === 'Bash') ? '规划模式下该命令被拒绝'
-        : isDangerousBash(toolName, input) ? '用户拒绝执行该命令'
+      : planCommand ? '规划模式下该命令被拒绝'
+        : (forcedConfirm || dangerous) ? '用户拒绝执行该命令'
           : '用户拒绝执行该工具';
     return { behavior: 'deny', message: r.reason || fallbackReason };
   };

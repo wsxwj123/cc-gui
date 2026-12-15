@@ -148,7 +148,7 @@ export function requestUserDialog({ dialogKind, payload, toolUseID, sessionId, c
  * resolve 值: { decision:'allow'|'deny', reason?, updatedInput?, always?, authorizeDir? }
  * blockedPath:SDK canUseTool 第三参透传的沙箱越界路径 → 前端渲染"越界访问"卡。
  */
-export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, decisionReason, toolUseID, mustPrompt, forcedConfirm, noAlways, decisionReasonType, authDirs, authDirRefused, alwaysRules }) {
+export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, insideWorkspace, decisionReason, toolUseID, mustPrompt, forcedConfirm, noAlways, decisionReasonType, authDirs, authDirRefused, alwaysRules }) {
   return new Promise((resolve) => {
     const id = randomUUID();
     const request = {
@@ -160,6 +160,9 @@ export function requestPermission({ toolName, toolInput, sessionId, cwd, blocked
       hookEvent: 'canUseTool',
       createdAt: Date.now(),
       ...(blockedPath ? { blockedPath } : {}),
+      // r241(R225-1):卡片样式标记 —— blockedPath 落在命令行当前的工作目录集合内(工作区、额外目录、本会话授权过的目录),
+      // 前端画普通确认卡样式(「记住」只有「仅此次」);仍带 blockedPath,照旧不吃会话白名单。只在为真且带 blockedPath 时出现。
+      ...(blockedPath && insideWorkspace === true ? { insideWorkspace: true } : {}),
       ...(decisionReason ? { decisionReason } : {}),
       ...(toolUseID ? { toolUseID } : {}),
       // r151a 审查 M1:第三方「自动」档上交的调用必须弹卡 —— 前端"本会话永远允许"白名单遇到它不代为放行。
