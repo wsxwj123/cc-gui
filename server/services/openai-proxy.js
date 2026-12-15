@@ -479,6 +479,9 @@ export async function probeUpstreamAuth(url, headers, model) {
 // 唯一错误出口,都在 utils/upstream-errors.js(两个代理共用)。
 // 流里不认识的内容最多累积 UNREC_MAX_UNITS 个 UTF-16 码元:只为限住内存,摘要本身不再预截断。
 const PARSE_FAILED = Symbol('parse-failed'); // 逐行解析失败的标记(JSON.parse 不会返回它)
+// 流式转换里一行最长这么多 UTF-16 码元(安全复审 R240-7):正常的数据行远小于它;超出就丢掉这一行、按解析失败计,
+// 行缓冲不再无限累积。
+const STREAM_LINE_MAX_UNITS = 4 * 1024 * 1024;
 // 非流式请求读服务商 2xx 正文的上限(与 anthropic-proxy.js 的整体缓冲上限相同):非流式回复正文通常在 1MB 以内,
 // 整段读入后要做多遍同步扫描,超大正文会卡住所有会话(安全审计重要 2)。
 const OK_BODY_MAX_BYTES = 16 * 1024 * 1024;
@@ -692,14 +695,19 @@ function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, replayRaw) 
   // 安全复审重要 1:解析失败到上限、或还没见过认得的数据块时不认识的内容到上限,就当流在这里结束,不再往下逐行解析
   const overParseBudget = () => parseFailures >= PARSE_FAIL_MAX || (!sawData && unrecUnits >= UNREC_MAX_UNITS);
 
+  let scanFrom = 0; // buf 里这个位置之前没有换行(上一块已查过),只从这里往后找(R240-7)
+  let skippingLine = false; // 正在丢弃超长的一行,直到下一个换行
   upstreamRes.on('data', (chunk) => {
     if (aborted) return;
     buf += chunk.toString('utf-8');
     let nl;
-    while ((nl = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, nl).trim();
+    while ((nl = buf.indexOf('\n', scanFrom)) !== -1) {
+      const raw = buf.slice(0, nl);
       buf = buf.slice(nl + 1);
+      scanFrom = 0;
       if (aborted) return;
+      if (skippingLine) { skippingLine = false; continue; } // 超长那一行的剩余部分
+      const line = raw.trim();
       if (!line) continue;
       const pre = started ? undefined : noteLineFlags(line); // 未发流前已解析过这一行,下面复用
       if (!line.startsWith('data:')) {
@@ -716,12 +724,24 @@ function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, replayRaw) 
       }
       if (overParseBudget()) { finish(); aborted = true; upstreamRes.stop?.(); return; }
     }
+    scanFrom = buf.length;
+    if (buf.length > STREAM_LINE_MAX_UNITS) {
+      // 超长的一行:每行只计一次解析失败;还没往下发过东西时记进不认识的内容(摘要用),之后丢弃到下一个换行
+      if (!skippingLine) {
+        parseFailures++;
+        if (!started) { sawNonBlank = true; noteUnrec(buf.slice(0, UNREC_MAX_UNITS)); }
+      }
+      skippingLine = true;
+      buf = '';
+      scanFrom = 0;
+      if (overParseBudget()) { finish(); aborted = true; upstreamRes.stop?.(); }
+    }
   });
 
   upstreamRes.on('end', () => {
     if (aborted) return;
     // r178b:缓冲区里剩下的半行只拿来更新标记,不送进 handleChunk(与改前一样不处理它)。
-    if (!started) noteLineFlags(buf.trim());
+    if (!started && !skippingLine) noteLineFlags(buf.trim());
     finish();
   });
 

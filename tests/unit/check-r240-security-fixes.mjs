@@ -271,6 +271,30 @@ const errMsg = (r) => JSON.parse(r.buf.toString('utf8')).error.message;
   assert.equal(r2.status, 200); assert.ok(r2.buf.equals(Buffer.from(crOnly, 'utf8')), '单独 \\r 断行原样透传'); ok();
 }
 
+// ── 复审第 3 条(R240-7):OpenAI 流式转换的行缓冲 ──────────────────────────────────────
+{
+  // (a) 600 万字的一行不带换行,分 4KB 小块到达:不从头反复查找换行,超过上限丢弃这一行;没见过数据块 → 第 3 类
+  const long = 'data: ' + 'x'.repeat(6 * 1024 * 1024);
+  const pieces = [];
+  for (let i = 0; i < long.length; i += 4096) pieces.push(long.slice(i, i + 4096));
+  const t0 = Date.now();
+  const r = await post(true, pieces, SSE_CT, openaiPort, 'tick');
+  const ms = Date.now() - t0;
+  assert.equal(r.status, 502); assert.equal(r.retry, 'false');
+  assert.ok(errMsg(r).startsWith(UNRECOGNIZED_PREFIX + 'data: xxx'), errMsg(r).slice(0, 60));
+  assert.ok(ms < 1000, `超长行耗时 ${ms}ms,应在 1 秒内`); ok();
+  // (b) 正常块之间夹一行超长内容:丢弃那一行,前后的内容照常转换;按 64KB 小块到达(行被拆开也能拼齐)
+  const line = (t) => 'data: ' + JSON.stringify({ id: 'c2', choices: [{ index: 0, delta: { content: t }, finish_reason: null }] }) + '\n\n';
+  const body = line('前') + 'data: ' + 'y'.repeat(5 * 1024 * 1024) + '\n\n' + line('后') + 'data: [DONE]\n\n';
+  const parts = [];
+  for (let i = 0; i < body.length; i += 65536) parts.push(body.slice(i, i + 65536));
+  const r2 = await post(true, parts, SSE_CT, openaiPort, 'tick');
+  const t2 = r2.buf.toString('utf8');
+  assert.equal(r2.status, 200);
+  const texts = t2.split('\n').filter((l) => l.startsWith('data:') && l.includes('text_delta')).map((l) => JSON.parse(l.slice(5)).delta.text);
+  assert.deepEqual(texts, ['前', '后'], '超长行前后的内容'); assert.ok(t2.includes('message_stop')); ok();
+}
+
 console.log(`check-r240-security-fixes: ${n} assertion groups passed`);
 upstream.close();
 process.exit(0);
