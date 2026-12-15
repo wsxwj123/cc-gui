@@ -479,6 +479,9 @@ export async function probeUpstreamAuth(url, headers, model) {
 // 唯一错误出口,都在 utils/upstream-errors.js(两个代理共用)。
 // 流里不认识的内容最多累积这么多 UTF-16 码元:只为限住内存,摘要本身不再预截断。
 const UNREC_MAX_UNITS = 65536;
+// 非流式请求读服务商 2xx 正文的上限(与 anthropic-proxy.js 的整体缓冲上限相同):非流式回复正文通常在 1MB 以内,
+// 整段读入后要做多遍同步扫描,超大正文会卡住所有会话(安全审计重要 2)。
+const OK_BODY_MAX_BYTES = 16 * 1024 * 1024;
 
 // 流判成第 3 类时摘要用哪一份原文:累积的不认识的内容(unrec)取得到字段就用它;
 // 取不到才用回放那一支的整段原文(replayRaw)。export 仅为可单测
@@ -819,7 +822,8 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
   const take = (j, raw) => {
     if (isPlainObject(j) && j.error) { if (!errorChunk) errorChunk = j; return; }
     if (!isStreamChunkShape(j)) {
-      if (unrecUnits < UNREC_MAX_UNITS) { unrec.push(raw); unrecUnits += raw.length + 1; }
+      const room = UNREC_MAX_UNITS - unrecUnits; // 按剩余额度切片:单行超长时也只留到上限
+      if (room > 0) { const piece = raw.length > room ? raw.slice(0, room) : raw; unrec.push(piece); unrecUnits += piece.length + 1; }
       return;
     }
     sawData = true;
@@ -885,8 +889,8 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
   // 200+error 归类,即使 error 文案里恰好含 "data:" 也不会误判),解析失败且 body 有行首 data: 时按流处理。
   // ponytail: 回放是整体缓冲,错标 CT 的上游丢增量流式;要保首字延迟再做首块嗅探。
   // r178b:非流式也先读成文本再解析(要拿得到原文做摘要);解析成功时结果与原来的 .json() 相同。
-  let readFailed = false;
-  const txt = await upstreamResp.text().catch(() => { readFailed = true; return ''; });
+  // 最多读 16MB;解码与 .text() 相同(UTF-8,去掉开头的 BOM)。
+  const { buf, overflow, failed: readFailed } = await readCapped(upstreamResp.body, OK_BODY_MAX_BYTES);
   // 读响应体中途失败(连接中途断开)不属于三类中的任何一类:保持改之前的行为,回 200 空消息,
   // 命令行会自动重试一次(中途断线是瞬时故障,也不能说成「响应体为空」)。
   if (readFailed) {
@@ -894,6 +898,9 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
     clientRes.end(JSON.stringify(openAIToAnthropicMessage({}, model)));
     return;
   }
+  // 超过 16MB:不是正常回复,已停读;按第 3 类回 502 + 别重试,摘要只取开头 64KB
+  if (overflow) { sendNotReplyError(clientRes, new TextDecoder().decode(buf.subarray(0, 64 * 1024)), ctx); return; }
+  const txt = new TextDecoder().decode(buf);
   // 规则 1:空响应体 → 第 3 类
   if (!txt.trim()) { sendNotReplyError(clientRes, '', ctx); return; }
   let j = null;

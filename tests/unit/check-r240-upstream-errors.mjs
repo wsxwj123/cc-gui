@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import {
   extractUpstreamError, reasonFromBodyText, classifyUpstreamError, errorTypeForStatus, statusForErrorType,
   redactSecrets, parseJsonRedacted, cleanMessageText, truncateCodePoints, finalizeMessage, summarizeUpstreamBody,
-  sendUpstreamError, fetchFailureKind, fetchFailureNoRetry, readCapped, httpCodeOf, SUMMARY_EMPTY, SLOW_ERROR_MS,
+  sendUpstreamError, fetchFailureKind, fetchFailureNoRetry, readCapped, httpCodeOf, SUMMARY_EMPTY, SUMMARY_NO_TEXT, SLOW_ERROR_MS,
 } from '../../server/utils/upstream-errors.js';
 
 let n = 0;
@@ -127,7 +127,9 @@ const noWindows = (text, secret, label) => {
   const s = summarizeUpstreamBody('a'.repeat(290) + KEY + 'b'.repeat(300), [KEY]);
   noWindows(s, KEY, '摘要跨截断点'); assert.ok(s.includes('***')); ok();
   const big = ' '.repeat(262124) + KEY + ' tail';
-  assert.equal(summarizeUpstreamBody(big, KEY), '*** tail', '取消 64K 预截断:大缓冲整体打码'); ok();
+  // 安全审计重要 2 起:清理、打码之前先截 64K 码元窗口(取代原来的「取消 64K 预截断、整体打码」),窗口外的内容不参与
+  const sb = summarizeUpstreamBody(big, KEY);
+  assert.equal(sb, SUMMARY_NO_TEXT, '64K 窗口:窗口外的内容不参与'); noWindows(sb, KEY, '64K 窗口'); ok();
 }
 
 // ── 唯一出口 ──────────────────────────────────────────────────────────────────

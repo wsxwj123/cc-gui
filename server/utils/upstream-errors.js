@@ -13,6 +13,14 @@ export const MESSAGE_MAX_CODEPOINTS = 500;
 export const SLOW_ERROR_MS = 10000; // 从代理收到请求到决定回错误超过这么久,一律加 x-should-retry:false
 export const ERROR_BODY_MAX_BYTES = 256 * 1024; // 读服务商非 2xx 响应体的上限
 const SUMMARY_MAX_CODEPOINTS = 300;
+// 安全审计重要 2:清理、打码之前先截的有界窗口(UTF-16 码元)。清理与打码对整段同步扫描,服务商回超大正文时会卡住
+// 事件循环;报错文字最终最多 500 码点,64K 码元足够。窗口切口处凭证的残段不少于 8 字时照样被遮,不足 8 字则不构成连续 8 字。
+const SCAN_WINDOW_UNITS = 65536;
+function scanWindow(s) {
+  if (s.length <= SCAN_WINDOW_UNITS) return s;
+  const last = s.charCodeAt(SCAN_WINDOW_UNITS - 1);
+  return s.slice(0, last >= 0xd800 && last <= 0xdbff ? SCAN_WINDOW_UNITS - 1 : SCAN_WINDOW_UNITS); // 不留半个代理对
+}
 const SUMMARY_MSG_FIELDS = ['error', 'msg', 'message', 'detail', 'error_msg']; // r178b 摘要的取值顺序,保持不变
 
 export function isPlainObject(v) {
@@ -104,7 +112,7 @@ export function parseJsonRedacted(text, secrets) {
   }
 }
 
-// ── 第 3 类摘要(r178b 迁来;顺序改为 清理 → 打码 → 截断,取消 64K 预截断)────────────────
+// ── 第 3 类摘要(r178b 迁来;顺序为 取原因 → 截 64K 窗口 → 清理 → 打码 → 截断)────────────────
 const HTML_TAG_RE = /<\/?[a-z!][^<>]*>/gi; // 排除 `<`:每次尝试最多扫到下一个 `<` 或 `>`,整体线性
 const HTML_TAG_TEST_RE = /<\/?[a-z!][^<>]*>/i;
 const HTML_BLOCKS = [['<script', '</script'], ['<style', '</style'], ['<!--', '-->']];
@@ -176,7 +184,7 @@ export function summarizeUpstreamBody(textOrParsed, secrets) {
       } catch {}
     }
   }
-  text = String(text ?? '');
+  text = scanWindow(String(text ?? ''));
   if (looksLikeHtml(text)) text = stripHtml(text);
   text = cleanSummaryText(text);
   if (!text) return SUMMARY_NO_TEXT;
@@ -314,9 +322,9 @@ export async function readCapped(body, maxBytes = ERROR_BODY_MAX_BYTES) {
 }
 
 // ── 唯一的错误写出口 ──────────────────────────────────────────────────────────
-// 报错文字定稿:清理 → 打码 → (可选)改写 → 按码点截到 500。rewrite 给 400/413 的上下文超限改写用。
+// 报错文字定稿:截 64K 窗口 → 清理 → 打码 → (可选)改写 → 按码点截到 500。rewrite 给 400/413 的上下文超限改写用。
 export function finalizeMessage(message, secrets, rewrite) {
-  let s = redactSecrets(cleanMessageText(message), secrets);
+  let s = redactSecrets(cleanMessageText(scanWindow(String(message ?? ''))), secrets);
   if (typeof rewrite === 'function') s = rewrite(s);
   return truncateCodePoints(s, MESSAGE_MAX_CODEPOINTS);
 }

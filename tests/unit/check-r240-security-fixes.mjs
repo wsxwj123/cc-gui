@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 // r240 安全审计修复的白盒单测(.devflow/SECURITY-r240-upstream-errors.md 重要 1、2 与裁判建议 1)。
 //   · 重要 1:Anthropic 格式代理流式请求的首个事件是标准 error 时,data 打码、message 按出口定稿;没有凭证时字节不变。
+//   · 重要 2:定稿与摘要先截 64K 码元窗口;OpenAI 转换代理非流式 2xx 正文最多读 16MB;A16 聚合按剩余额度切片。
 // 只连本机回环上的假中转;看不见的字符一律用 String.fromCharCode 构造。
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { cleanMessageText } from '../../server/utils/upstream-errors.js';
+import {
+  cleanMessageText, finalizeMessage, summarizeUpstreamBody, SUMMARY_NO_TEXT, UNRECOGNIZED_PREFIX,
+} from '../../server/utils/upstream-errors.js';
+import { startOpenAIProxy, setOpenAIUpstream } from '../../server/services/openai-proxy.js';
 import { redactFirstErrorEvent, startAnthropicProxy, setAnthropicUpstream } from '../../server/services/anthropic-proxy.js';
 
 let n = 0;
@@ -22,6 +26,7 @@ const PING = ev('ping', { type: 'ping' });
 let reply = null;
 const upstream = http.createServer((req, res) => {
   req.resume();
+  res.on('error', () => {}); // 代理超出上限后取消读取,之后的写入会失败
   req.on('end', async () => {
     res.writeHead(reply.status ?? 200, { 'content-type': reply.ct ?? 'text/event-stream' });
     for (const c of reply.chunks) { res.write(c); await new Promise((r) => setTimeout(r, 5)); }
@@ -31,9 +36,11 @@ const upstream = http.createServer((req, res) => {
 await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
 setAnthropicUpstream({ baseURL: `http://127.0.0.1:${upstream.address().port}`, authToken: KEY });
 const proxyPort = await startAnthropicProxy(0);
-const post = async (stream, chunks, ct) => {
+setOpenAIUpstream({ baseURL: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: KEY, model: 'test-model' });
+const openaiPort = await startOpenAIProxy(0);
+const post = async (stream, chunks, ct, port = proxyPort) => {
   reply = { chunks, ct };
-  const r = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+  const r = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-api-key': 'k', 'anthropic-version': '2023-06-01' },
     body: JSON.stringify({ model: 'claude-test', max_tokens: 16, stream, messages: [{ role: 'user', content: 'hi' }] }),
@@ -105,6 +112,57 @@ const firstData = (text) => JSON.parse(text.split(/\r?\n/).find((l) => l.startsW
   const multi = Buffer.from(`event: error\ndata: {"type":"error",\ndata: "error":{"type":"api_error","message":"${KEY}"}}\n\n`, 'utf8');
   const out = redactFirstErrorEvent(multi, [KEY]).toString('utf8');
   assert.equal(out, 'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"***"}}\n\n', '(h) 多行 data'); ok();
+}
+
+// ── 重要 2:有界窗口、16MB 上限、A16 切片 ──────────────────────────────────────
+{
+  // (a) 定稿与摘要先截 64K 码元窗口再清理、打码:窗口之后的文字不参与
+  const pad = ch(1).repeat(70000);
+  assert.equal(finalizeMessage(pad + 'visible', [KEY]), '', '(a) 定稿:窗口外不参与');
+  assert.equal(summarizeUpstreamBody(pad + 'visible', [KEY]), SUMMARY_NO_TEXT, '(a) 摘要:窗口外不参与'); ok();
+
+  // (b) 切口落在凭证里:残段不少于 8 字被遮,不足 8 字不构成连续 8 字
+  for (const keep of [5, 7, 8, 12, 30]) {
+    const msg = ch(1).repeat(65536 - keep) + KEY + ' tail';
+    const f = finalizeMessage(msg, [KEY]);
+    assert.equal(f, keep >= 8 ? '***' : KEY.slice(0, keep), `(b) 定稿 残段 ${keep}`);
+    noWindows(f, KEY, `(b) 定稿 残段 ${keep}`);
+    noWindows(summarizeUpstreamBody(msg, [KEY]), KEY, `(b) 摘要 残段 ${keep}`);
+  }
+  ok();
+
+  // (c) 窗口不留半个代理对
+  assert.equal(finalizeMessage(ch(1).repeat(65535) + String.fromCodePoint(0x1f600) + 'tail', []), '', '(c)'); ok();
+
+  // (d) 16MB 正文:结果与只看开头 64K 相同,且不做整段扫描(改前约 1.7 秒)
+  const big = 'a'.repeat(300) + KEY + ' ' + 'b c '.repeat(4 * 1024 * 1024);
+  const t0 = Date.now();
+  const f = finalizeMessage(big, [KEY]);
+  const sm = summarizeUpstreamBody(big, [KEY]);
+  const ms = Date.now() - t0;
+  assert.equal(f, finalizeMessage(big.slice(0, 65536), [KEY])); assert.equal(sm, summarizeUpstreamBody(big.slice(0, 65536), [KEY]));
+  noWindows(f + sm, KEY, '(d)');
+  assert.ok(ms < 500, `(d) 16MB 定稿 + 摘要应在 500ms 内,实际 ${ms}ms`); ok();
+
+  // (e) OpenAI 转换代理非流式 2xx 正文超过 16MB:第 3 类 502 + 别重试,摘要取开头
+  const mb = Buffer.alloc(1024 * 1024, 'a');
+  const r1 = await post(false, Array.from({ length: 17 }, () => mb), 'application/json', openaiPort);
+  const b1 = JSON.parse(r1.buf.toString('utf8'));
+  assert.equal(r1.status, 502, `(e) 状态 ${r1.status}`); assert.equal(r1.retry, 'false');
+  assert.ok(b1.error.message.startsWith(UNRECOGNIZED_PREFIX + 'aaa'), `(e) message:${b1.error.message.slice(0, 60)}`); ok();
+
+  // (f) 解码与 .text() 相同:带 BOM 的正常回复照常转换
+  const reply1 = JSON.stringify({ id: 'c1', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } });
+  const r2 = await post(false, [Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(reply1)])], 'application/json', openaiPort);
+  const b2 = JSON.parse(r2.buf.toString('utf8'));
+  assert.equal(r2.status, 200); assert.equal(b2.type, 'message'); assert.equal(b2.content[0].text, 'hi', '(f) BOM'); ok();
+
+  // (g) A16:单行不认识的内容超过 64K 码元时只留到额度(切片后不再是完整 JSON,摘要改取原文开头,与流式路径一致)
+  const line = `data: {"msg":"M1","pad":"${'x'.repeat(70000)}"}\n\n`;
+  const r3 = await post(false, [line], 'text/event-stream', openaiPort);
+  const m3 = JSON.parse(r3.buf.toString('utf8')).error.message;
+  assert.equal(r3.status, 502); assert.equal(r3.retry, 'false');
+  assert.ok(m3.startsWith(UNRECOGNIZED_PREFIX + 'data: {"msg":"M1"'), `(g) message:${m3.slice(0, 80)}`); ok();
 }
 
 console.log(`check-r240-security-fixes: ${n} assertion groups passed`);
