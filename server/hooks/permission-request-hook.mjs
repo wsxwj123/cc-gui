@@ -127,9 +127,14 @@ function judgeInWorker(toolName, toolInput) {
       settle(reject, new Error(`判定超过 ${JUDGE_LIMIT_MS / 1000} 秒`));
       setTimeout(() => process.exit(2), 2_000).unref();
     }, JUDGE_LIMIT_MS);
+    // 判定结果由线程原样回传,这里只认布尔值;其余(字符串、数字、undefined、对象等)按判定出错处理,交 fail 以退出码 2 拦下。
     worker.once('message', (m) => {
-      if (m && typeof m.needsConfirm === 'boolean') settle(resolve, m.needsConfirm);
-      else settle(reject, new Error(m && typeof m.error === 'string' ? m.error : '判定线程的回传读不懂'));
+      if (m && typeof m.error === 'string') settle(reject, new Error(m.error));
+      else if (m && typeof m.needsConfirm === 'boolean') settle(resolve, m.needsConfirm);
+      else {
+        const v = m && Object.hasOwn(m, 'needsConfirm') ? m.needsConfirm : undefined;
+        settle(reject, new Error(`判定结果不是布尔值(${v === null ? 'null' : typeof v})`));
+      }
     });
     worker.once('error', (e) => settle(reject, new Error(`判定出错:${e?.message || e}`)));
     worker.once('exit', (code) => settle(reject, new Error(`判定线程提前退出(${code})`)));
@@ -171,9 +176,10 @@ const main = async () => {
 if (isMainThread) {
   main().catch((e) => fail(`意外错误:${e?.message || e}`));
 } else {
-  // Worker 入口:只做判定,结果回传主线程;判定抛错经 error 事件回到主线程。
+  // Worker 入口:只做判定,结果原样回传主线程(不在这里转成布尔值,由主线程把非布尔值当出错);判定抛错、结果无法传回
+  // (如 Promise、函数)都经 error 事件回到主线程。
   let judge = null;
   try { ({ isHookConfirmCommand: judge } = await import('../utils/perm-shared.js')); }
   catch (e) { parentPort.postMessage({ error: `判定模块加载失败:${e?.message || e}` }); }
-  if (judge) parentPort.postMessage({ needsConfirm: judge(workerData.toolName, workerData.toolInput) === true });
+  if (judge) parentPort.postMessage({ needsConfirm: judge(workerData.toolName, workerData.toolInput) });
 }

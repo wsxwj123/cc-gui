@@ -239,6 +239,20 @@ await check('C8 判定卡住(换成死循环的判定模块):5 秒到点按退�
   assert.ok(ms >= 4500 && ms < 9000, `用时 ${ms} 毫秒`);
   assert.equal((await pending()).length, before);
 });
+await check('C11 判定结果不是布尔值(复审建议 2,换成返回字符串、数字、undefined、null、对象、Promise 的判定模块):按出错处理,退出码 2,不输出 JSON、不弹卡;返回 false 照常放行', async () => {
+  const stubs = [['str', "'yes'"], ['num', '1'], ['undef', 'undefined'], ['null', 'null'], ['obj', '({ needsConfirm: true })'], ['promise', 'Promise.resolve(true)'], ['false', 'false']];
+  for (const [name, ret] of stubs) {
+    const base = join(scratch, `nonbool-${name}`);
+    mkdirSync(join(base, 'hooks'), { recursive: true }); mkdirSync(join(base, 'utils'), { recursive: true });
+    const copy = join(base, 'hooks', 'permission-request-hook.mjs'); copyFileSync(HOOK, copy);
+    writeFileSync(join(base, 'utils', 'perm-shared.js'), `export function isHookConfirmCommand() { return ${ret}; }\n`);
+    const before = (await pending()).length;
+    const r = await runHook(pre('rm f.txt'), { script: copy });
+    if (name === 'false') { assert.equal(r.code, 0, name); assert.equal(r.out, '', name); }
+    else { assert.equal(r.code, 2, name); assert.equal(r.out, '', name); assert.match(r.err, /判定结果不是布尔值|判定出错/, name); }
+    assert.equal((await pending()).length, before, name);
+  }
+});
 await check('C9 审计原例真跑钩子:判定很快返回,按命中转卡(赋值之后的 rm)', async () => {
   const cmd = `A="(${'sudo -- '.repeat(34)}x)" rm e.txt`;
   const t0 = Date.now();
