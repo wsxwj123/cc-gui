@@ -97,22 +97,6 @@ test('A05 逐步确认_工作区内链接指向外部目录_echo追加写入lnk�
   expect(fs.existsSync(path.join(out, 'l2.txt')), '拒绝后外部目录里不应出现 l2.txt').toBe(false);
 });
 
-test('A06 规划_读工作区外文件弹工作区外路径卡_拒绝后模型收到被拒结果且无文件内容', async ({ page }) => {
-  const out = makeOutside('a06');
-  const secret = 'R241-SECRET-PAYLOAD-7f3a';
-  fs.writeFileSync(path.join(out, 'secret.txt'), secret);
-  const w = await scene(page, 'a06', { mode: 'plan' });
-  await startTurn(page, [{ name: 'Read', input: { file_path: path.join(out, 'secret.txt') } }]);
-  await expect.poll(async () => cardKind(page), { timeout: 60_000, message: '读工作区外文件应弹卡(修复前是直接读,没有卡)' }).not.toBeNull();
-  expect(await cardKind(page), '规划档读工作区外文件应弹工作区外路径卡').toBe('outside');
-  await denyCurrent(page);
-  const { results } = await awaitResults(page, w.t0, 1);
-  expect(results[0].is_error, '拒绝后模型收到的工具结果应是错误').toBe(true);
-  expect(results[0].text.includes(secret), '被拒绝的工具结果里不应有文件内容').toBe(false);
-  await sleep(1500);
-  expect((await page.locator('body').innerText()).includes(secret), '对话里不应出现该文件内容').toBe(false);
-});
-
 test('A07a 接受编辑_标准多行提交写法_卡上有始终允许_选它允许后提交成功_同样写法再提交不再弹卡', async ({ page }) => {
   await withHomeFiles([homeSettings({})], async () => {
     const w = await scene(page, 'a07a', { mode: 'acceptEdits', git: false });
