@@ -20,7 +20,7 @@ import { normalizeContextOverflow, probeUpstreamAuth } from './openai-proxy.js';
 import {
   SUMMARY_NO_DATA_LINES, isPlainObject, summarizeUpstreamBody, extractUpstreamError, reasonFromBodyText, classifyUpstreamError,
   statusForErrorType, parseJsonRedacted, finalizeMessage, sendUpstreamError, sendNotReplyError, sendOkBodyError,
-  fetchFailureKind, fetchFailureNoRetry, readCapped,
+  fetchFailureKind, fetchFailureNoRetry, readCapped, cleanMessageText, redactSecrets,
 } from '../utils/upstream-errors.js';
 import { isCountTokensRequest, estimateInputTokens, parseUpstreamCountTokens, COUNT_TOKENS_UPSTREAM_TIMEOUT_MS, recordCountTokensOutcome } from '../utils/context-tokens.js';
 import { collectRealToolResultIds } from '../utils/tool-result-reconcile.js';
@@ -488,6 +488,43 @@ function sseDataEvents(text, final) {
 }
 const parseOrUndefined = (s) => { try { return JSON.parse(s); } catch { return undefined; } };
 
+// r240 安全审计重要 1:流式请求的首个事件是标准 error 时整块透传给命令行(由它按流内错误处理),服务商回显在报错里的
+// 凭证会跟着出去。buf 是缓冲的原字节:对首个带 data 行的事件,data 逐值打码,error.message 再按统一出口清理、打码、截断;
+// 只在打到码时把这一块换成「其它行原样 + 一行重新序列化的 data」(type 不变),其余字节不动;没有打到码返回原 buf,字节不变。
+// 分隔符与行尾都是 ASCII,UTF-8 多字节字符里不会出现 \r \n:按 latin1 解码后下标就是字节位置。流中途的 error 事件不处理。
+// export 仅为可单测。
+export function redactFirstErrorEvent(buf, secrets) {
+  const bin = buf.toString('latin1');
+  const sep = /\r?\n\r?\n/g;
+  let start = buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf ? 3 : 0; // 解码文字时 BOM 已被去掉,这里跳过它的三个字节
+  sep.lastIndex = start;
+  for (;;) {
+    const m = sep.exec(bin);
+    const end = m ? m.index : bin.length;
+    const lines = bin.slice(start, end).split(/\r?\n/);
+    const dataLines = lines.filter((l) => l.startsWith('data:'));
+    if (dataLines.length > 0) {
+      const data = Buffer.from(dataLines.map((l) => l.slice(5).replace(/^ /, '')).join('\n'), 'latin1').toString('utf8');
+      const parsed = parseJsonRedacted(data, secrets);
+      if (!parsed || !isPlainObject(parsed.value)) return buf;
+      const obj = parsed.value;
+      let masked = parsed.changed;
+      if (isPlainObject(obj.error) && typeof obj.error.message === 'string') {
+        // 出口顺序是先清理后打码:被控制字符隔开的凭证清理后才连成一片,按这个顺序再查一次
+        const cleaned = cleanMessageText(obj.error.message);
+        if (redactSecrets(cleaned, secrets) !== cleaned) masked = true;
+        if (masked) obj.error.message = finalizeMessage(obj.error.message, secrets);
+      }
+      if (!masked) return buf;
+      const others = lines.filter((l) => !l.startsWith('data:')).map((l) => l + '\n').join('');
+      const block = Buffer.concat([Buffer.from(others, 'latin1'), Buffer.from('data: ' + JSON.stringify(obj), 'utf8')]);
+      return Buffer.concat([buf.subarray(0, start), block, buf.subarray(end)]);
+    }
+    if (!m) return buf;
+    start = m.index + m[0].length;
+  }
+}
+
 const FIRST_EVENT_MAX_BYTES = 64 * 1024; // 流式请求等首个完整 data 事件:最多缓冲这么多
 const FIRST_EVENT_MAX_MS = 30000; // ……最多等这么久;超出就写头开始透传(退回改前的做法)
 const OK_BODY_MAX_BYTES = 16 * 1024 * 1024; // 整体缓冲上限:非流式回复正文通常在 1MB 以内,超出就把已缓冲部分与其余原样透传
@@ -569,7 +606,12 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       const events = sseDataEvents(text, ended);
       if (events.length > 0) {
         const j = parseOrUndefined(events[0]);
-        if (isPlainObject(j) && typeof j.type === 'string') { await passThrough(); return; }
+        if (isPlainObject(j) && typeof j.type === 'string') {
+          // 首个事件是标准 error:先打码(只在打到码时改字节),再照旧透传
+          if (j.type === 'error') chunks.splice(0, chunks.length, redactFirstErrorEvent(Buffer.concat(chunks), ctx.secrets));
+          await passThrough();
+          return;
+        }
         stopReading();
         if (isPlainObject(j) && j.error) sendOkBodyError(clientRes, j, ctx);
         else sendNotReplyError(clientRes, text, ctx);
