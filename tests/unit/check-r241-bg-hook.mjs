@@ -29,14 +29,17 @@ const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'r241-bg-hook-')));
 const cfgOf = (o) => JSON.parse(bgHookSettings({ port: 6677, node: '/n', script: '/s', dir: scratch, ...o }).text);
 
 console.log('A. 钩子配置');
-await check('A1 acceptEdits 只挂 PreToolUse(matcher Bash|PowerShell),default / plan 只挂 PermissionRequest(matcher *)', () => {
+await check('A1 三档都挂 PreToolUse(matcher Bash|PowerShell);acceptEdits 只挂它,default / plan 另挂 PermissionRequest(matcher *),两个事件同一条命令', () => {
   const a = cfgOf({ mode: 'acceptEdits' });
   assert.deepEqual(Object.keys(a.hooks), ['PreToolUse']);
   assert.equal(a.hooks.PreToolUse[0].matcher, 'Bash|PowerShell');
   for (const mode of ['default', 'plan']) {
     const c = cfgOf({ mode });
-    assert.deepEqual(Object.keys(c.hooks), ['PermissionRequest']);
+    assert.deepEqual(Object.keys(c.hooks).sort(), ['PermissionRequest', 'PreToolUse']);
+    assert.equal(c.hooks.PreToolUse[0].matcher, 'Bash|PowerShell');
     assert.equal(c.hooks.PermissionRequest[0].matcher, '*');
+    assert.deepEqual(c.hooks.PreToolUse[0].hooks, c.hooks.PermissionRequest[0].hooks);
+    assert.deepEqual(c.hooks.PreToolUse[0].hooks, a.hooks.PreToolUse[0].hooks);
   }
 });
 await check('A2 命令时限 600 秒,脚本等卡上限 295 秒,余量不少于 300 秒;钩子脚本里的上限与配置模块一致', () => {
@@ -244,6 +247,23 @@ await check('C9 审计原例真跑钩子:判定很快返回,按命中转卡(赋�
   assert.ok(it, '没有挂起的卡'); assert.ok(Date.now() - t0 < 5000, '判定太慢');
   const d = decisionOf((await run).out);
   assert.equal(d.permissionDecision, 'deny');
+});
+
+await check('C10 按 permission_mode 分流:逐步确认、规划、不打扰档不判定(不输出、不弹卡);接受编辑、放任、自动、没报档、认不出的档位照常判定转卡', async () => {
+  const before = (await pending()).length;
+  for (const mode of ['default', 'plan', 'dontAsk']) {
+    const r = await runHook(pre('rm f.txt', { permission_mode: mode }));
+    assert.equal(r.code, 0, mode); assert.equal(r.out, '', mode);
+  }
+  assert.equal((await pending()).length, before, '不判定的档位不应弹卡');
+  for (const mode of ['acceptEdits', 'bypassPermissions', 'auto', undefined, 'weird', 42]) {
+    const cmd = `rm c10-${String(mode)}.txt`;
+    const run = runHook(pre(cmd, { permission_mode: mode }));
+    const it = await waitPending((i) => i.toolInput?.command === cmd);
+    assert.ok(it, `${String(mode)}:没有挂起的卡`); assert.equal(it.forcedConfirm, true);
+    await respond(it, { decision: 'deny', userConfirmed: true });
+    assert.equal(decisionOf((await run).out).permissionDecision, 'deny', String(mode));
+  }
 });
 
 console.log('D. 路由按 hookEvent 判强制确认');

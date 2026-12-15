@@ -23,8 +23,10 @@ function shellQuote(s, platform) {
 
 /**
  * 按档位生成钩子配置,返回 { file, text }(file 由内容算出,可以先计入命令行长度预算,检查都过了再由 writeBgHookSettings 落盘)。
- * - acceptEdits:挂 PreToolUse(matcher Bash|PowerShell)。原生对 rm 一族直接执行,钩子在执行前按执行前检查判据拦下问人。
- * - default / plan:挂 PermissionRequest(matcher *)。原生本来就询问,钩子把询问转成界面上的后台代理卡。两档不挂 PreToolUse,省得每次 Bash 多起一个进程。
+ * - 三档都挂 PreToolUse(matcher Bash|PowerShell,r241 安全审计重要 3):派发后档位会变(规划档批准计划之后、用户在终端接管后 Shift+Tab),
+ *   派发时不是「接受编辑」档的代理也可能进入这一档,原生对 rm 一族直接执行。钩子脚本按输入里的 permission_mode 决定是否判定:
+ *   只在「接受编辑」与认不出的档位按执行前检查判据拦下问人,逐步确认、规划、不打扰档放行给命令行自己询问(见钩子脚本)。
+ * - default / plan 另挂 PermissionRequest(matcher *)。原生本来就询问,钩子把询问转成界面上的后台代理卡。
  * 命令外包 `|| exit 2`:node 或脚本不存在时退出码为 127 / 1,不包装时命令行照常执行工具(1.4 实测);包装后一律转成 2,命令行按拦下处理。
  * Windows 上命令行用哪个 shell 跑钩子未实测,引号与包装写法列为发版前兼容审查阻断项。
  * 文件按内容取名:同名即同内容。不同档位、端口、node 与脚本路径各用各的文件,并发派发、多个 cc-gui 实例互不覆盖
@@ -33,13 +35,12 @@ function shellQuote(s, platform) {
 export function bgHookSettings({ mode, port, node, script, waitMs, dir, platform = process.platform }) {
   const command = `${shellQuote(node, platform)} ${shellQuote(script, platform)} ${Number(port) || 6677} ${bgHookWaitMs(waitMs)} || exit 2`;
   const entry = { type: 'command', command, timeout: BG_HOOK_TIMEOUT_S };
-  const preToolUse = mode === 'acceptEdits';
-  const hooks = preToolUse
-    ? { PreToolUse: [{ matcher: 'Bash|PowerShell', hooks: [entry] }] }
-    : { PermissionRequest: [{ matcher: '*', hooks: [entry] }] };
+  const withPermissionRequest = mode !== 'acceptEdits';
+  const hooks = { PreToolUse: [{ matcher: 'Bash|PowerShell', hooks: [entry] }] };
+  if (withPermissionRequest) hooks.PermissionRequest = [{ matcher: '*', hooks: [entry] }];
   const text = JSON.stringify({ hooks }, null, 2);
   const digest = createHash('sha256').update(text).digest('hex').slice(0, 16);
-  return { file: join(dir, `bg-hook-${preToolUse ? 'pretooluse' : 'permissionrequest'}-${digest}.settings.json`), text };
+  return { file: join(dir, `bg-hook-${withPermissionRequest ? 'permissionrequest' : 'pretooluse'}-${digest}.settings.json`), text };
 }
 
 /** 落盘 bgHookSettings 的结果。已有同名文件且内容相同就不重写(重写会先截断,正在启动的代理可能读到半截);否则写临时文件再改名。 */

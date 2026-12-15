@@ -497,7 +497,7 @@ router.get('/agents/background', async (req, res) => {
 
 // ── 后台代理的权限钩子(三档都挂,按档位不同)────────────────────────────────
 // GUI 自带的钩子脚本:「逐步确认」「规划」档挂 PermissionRequest,把授权请求转成界面上的权限卡;
-// 「接受编辑」档挂 PreToolUse,删除类命令执行前先弹卡(r241,删除仍先问)。配置内容见 utils/bg-hook-settings.js。
+// 三档都挂 PreToolUse,档位处在「接受编辑」时删除类命令执行前先弹卡(r241,删除仍先问;派发后档位会变,所以三档都挂)。配置内容见 utils/bg-hook-settings.js。
 // 经 `--settings <file>` 挂上,不动用户的 ~/.claude/settings.json(实测 CLI 对
 // --settings 是【追加合并】,用户原有配置照常生效;哨兵见 checkSettingsMergeSentinel)。
 // 写成【稳定文件】而不是内联 JSON:claudeSpawn 的 Windows 分支会把内联 JSON 落成临时
@@ -546,8 +546,8 @@ const BG_PERMISSION_MODES = new Set(['default', 'acceptEdits', 'plan']);
 
 // POST /api/agents/background/dispatch { cwd, prompt, model?, permissionMode? }
 // `claude --bg <prompt>`:派后台代理立即返回。permissionMode 不带时为 acceptEdits。三档都经 --settings 挂钩子:
-// default / plan 挂 PermissionRequest(否则代理会卡在授权等待永不返回);acceptEdits 挂 PreToolUse(删除先弹卡,
-// 没人点或界面没开按拒绝)。绝不静默 bypass。
+// 三档都挂 PreToolUse(档位处在「接受编辑」时删除先弹卡,没人点或界面没开按拒绝;派发后档位会变,所以三档都挂),
+// default / plan 另挂 PermissionRequest(否则代理会卡在授权等待永不返回)。绝不静默 bypass。
 router.post('/agents/background/dispatch', async (req, res) => {
   const { cwd, prompt, model, permissionMode } = req.body || {};
   if (typeof prompt !== 'string' || !prompt.trim()) return res.status(400).json({ error: 'prompt 必填' });

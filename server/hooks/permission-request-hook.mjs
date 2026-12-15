@@ -8,9 +8,10 @@
  * - PermissionRequest(「逐步确认」「规划」档):命令行原生询问时,把请求转给 GUI 的挂起式端点 /api/permissions/request,
  *   以「后台代理」权限卡出现在界面上;输出 { hookSpecificOutput: { hookEventName, decision } },
  *   decision = { behavior:'allow', updatedInput? } | { behavior:'deny', message }。没有这个钩子,代理会永久等待。
- * - PreToolUse(「接受编辑」档,r241):原生对 rm 一族直接执行。Bash / PowerShell 命令命中执行前检查判据
+ * - PreToolUse(三档都挂,r241):「接受编辑」档原生对 rm 一族直接执行。Bash / PowerShell 命令命中执行前检查判据
  *   (perm-shared.js 的 isHookConfirmCommand,与会话「接受编辑」档同一份)时转卡;允许 → permissionDecision:'allow',
- *   拒绝 → 'deny'(原因进工具结果);没命中不输出,交给命令行原生流程。
+ *   拒绝 → 'deny'(原因进工具结果);没命中不输出,交给命令行原生流程。只在输入里的 permission_mode 是「接受编辑」或认不出时判定
+ *   (派发后档位会变:规划档批准计划之后、终端接管后 Shift+Tab);逐步确认、规划、不打扰档不输出,命令行自己询问或拒绝。
  *
  * fail-safe,任何失败都拒绝,绝不放行。两种拒绝出口:
  *   ① 说得清原因的(用户拒绝、等卡超时、连不上 GUI、非 2xx、应答读不懂):退出码 0 + JSON;
@@ -135,11 +136,16 @@ function judgeInWorker(toolName, toolInput) {
   });
 }
 
+// 命令行对删除会自己询问(不打扰档是直接拒绝)的档位:PreToolUse 不判定,交给命令行;删除询问经 PermissionRequest 钩子转卡。
+// 不在这里的一律判定:acceptEdits(原生对 rm 一族直接执行)、bypassPermissions 与 auto(命令行不问或交分类器)、没报档或认不出的档位。
+const CLI_ASKS_MODES = new Set(['default', 'plan', 'dontAsk']);
+
 async function onPreToolUse(input) {
   const toolName = input.tool_name;
   if (typeof toolName !== 'string' || !toolName) return fail('输入里没有工具名');
   // 只管两种命令工具,按工具名精确判断,不依赖 matcher。
   if (toolName !== 'Bash' && toolName !== 'PowerShell') return;
+  if (typeof input.permission_mode === 'string' && CLI_ASKS_MODES.has(input.permission_mode)) return;
   let needsConfirm;
   try {
     needsConfirm = await judgeInWorker(toolName, input.tool_input);

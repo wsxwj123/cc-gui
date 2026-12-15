@@ -213,12 +213,12 @@ const decisionOf = (out) => {
     'hook 配置经 --settings 挂上');
   assert.ok(/return res\.status\(500\)\.json\(\{ error: `无法写入授权 hook 配置/.test(src),
     '挂不上 hook 必须拒绝派发,不能降级成"永久等待"');
-  // 配置形态用真实调用核对(源码锁换成行为断言):default / plan → PermissionRequest + matcher '*';
+  // 配置形态用真实调用核对(源码锁换成行为断言):default / plan → PermissionRequest + matcher '*'(r241 安全审计重要 3 起另挂 PreToolUse);
   // matcher '*' = 所有工具(CLI 的匹配函数 matcher 缺省或 '*' 直接 true)。时限显式设定。
   const { bgHookSettings, BG_HOOK_TIMEOUT_S } = await import('../../server/utils/bg-hook-settings.js');
   for (const mode of ['default', 'plan']) {
     const cfg = JSON.parse(bgHookSettings({ mode, port: 6677, node: '/n', script: '/s', dir: '/d' }).text);
-    assert.deepEqual(Object.keys(cfg.hooks), ['PermissionRequest'], `${mode}:只挂 PermissionRequest`);
+    assert.deepEqual(Object.keys(cfg.hooks).sort(), ['PermissionRequest', 'PreToolUse'], `${mode}:挂 PermissionRequest 与 PreToolUse`);
     assert.equal(cfg.hooks.PermissionRequest[0].matcher, '*', `${mode}:matcher '*'`);
     assert.equal(cfg.hooks.PermissionRequest[0].hooks[0].timeout, BG_HOOK_TIMEOUT_S, `${mode}:hook 阻塞窗口须显式设定`);
   }
