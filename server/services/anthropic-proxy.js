@@ -494,7 +494,7 @@ const OK_BODY_MAX_BYTES = 16 * 1024 * 1024; // 整体缓冲上限:非流式回�
 
 // r240 方案 2.5:POST /v1/messages 的 2xx 内容检查。按请求的 stream 字段与正文首个非空白字符判断,不看 Content-Type
 // (命令行不看它,SSE 正文标成 JSON、纯文本或不标都能正常解析)。正常回复的字节原样发出。
-//   流式请求 + 正文像 SSE(首字符 e、d、:):等到首个完整 data 事件(64KB、30 秒内);是带字符串 type 的对象
+//   流式请求 + 正文像 SSE(首字符 e、d、:):等到首个完整 data 事件(64KB 内;从收到响应头起 30 秒内);是带字符串 type 的对象
 //     (含标准 error 事件,交给命令行按流内错误处理)→ 写头、写出缓冲、之后逐块透传;没有 type 但顶层有 error → 按归类表;
 //     其它对象、不能解析、首事件前流就结束 → 第 3 类。
 //   首字符 {(流式与非流式):整体缓冲;type 为 message → 原样发出;顶层有 error → 按归类表;其它 → 第 3 类。
@@ -551,18 +551,19 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
   };
   const stopReading = () => { if (!ended && reader) reader.cancel().catch(() => {}); ended = true; };
 
+  // 流式请求从收到响应头起最多等 30 秒(含等首个非空白字符);超时就写头开始透传(退回改前的做法)。
+  const deadline = wantStream ? Date.now() + FIRST_EVENT_MAX_MS : undefined;
   let first = '';
   for (;;) {
     const m = /\S/.exec(text);
     if (m) { first = m[0]; break; }
-    if (ended || total > FIRST_EVENT_MAX_BYTES) break;
-    await readMore();
+    if (ended || total > OK_BODY_MAX_BYTES) break;
+    if (await readMore(deadline) === 'timeout') { await passThrough(); return; }
   }
   if (failed) { await passThrough(); return; }
   const sseLike = first === 'e' || first === 'd' || first === ':';
 
   if (wantStream && sseLike) {
-    const deadline = Date.now() + FIRST_EVENT_MAX_MS;
     for (;;) {
       if (failed) { await passThrough(); return; }
       const events = sseDataEvents(text, ended);
