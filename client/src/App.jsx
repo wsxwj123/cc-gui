@@ -8431,18 +8431,17 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // r177:让位的发送没有回复内容可用,这次不起标题;这个会话下一次正常发完一轮时会补
         // (重接的那次没有用户原文,不会起标题)。
         if (!yieldedToReattach && titleSid && !titleAttempted.has(titleSid) && !st.customTitles[titleSid] && !st.autoTitles[titleSid] && autoTitlePrompt) {
-          // 标记"已尝试"——无论成功失败都不再重试,避免 provider 失败时每轮 spawn。
+          // 标记"已尝试",同一会话不重复请求;空标题时下面删掉标记、下一轮再请求。服务端对失败过的会话有冷却,
+          // 失败过的会话进程上也不再起标题,所以再请求只是看一眼会话记录,不会每轮向上游发请求。
           titleAttempted.add(titleSid);
-          // 标题用【当前 provider 有效】的模型:本会话 pin 或当前选中模型,去掉 [1m]。
-          // 不要用 jsonl 历史模型回退 —— 老会话历史里可能是别的 provider 的模型(如官方
-          // provider 下读到旧 mimo-v2.5-pro),传给 --model 会"模型不存在"→标题永远生成不出来
-          // (用户报告 #2)。pin/currentModel 在切 provider 时会被清,始终对应当前 provider。
+          // model 字段留作兼容:r234 起服务端改在会话进程上调命令行原生的起标题,模型由命令行按小快档自选,
+          // 不再使用这个字段。
           const titleModel = String(st.modelBySession[titleSid] || st.currentModel || '').replace(/\[1m\]/i, '');
           fetch('/api/chat/title', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            // 带 sessionId:服务端先看该会话 jsonl 里 CLI 有没有写好 ai-title,有就直接用,
-            // 省掉一次 `claude -p` 冷启(回合已结束,这时它通常已经落盘)。
+            // 带 sessionId:服务端先看该会话 jsonl 里 CLI 写好的 ai-title,没有才在该会话进程上调原生起标题
+            // (写进会话记录,不起子进程);素材由服务端取首条真实消息。
             body: JSON.stringify({ firstUser: autoTitlePrompt, firstAssistant: accumulatedText || '', cwd, model: titleModel, sessionId: titleSid }),
           })
             .then((r) => r.json())

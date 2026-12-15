@@ -140,7 +140,8 @@ try {
     assert.ok(/async function waitForAiTitle\([\s\S]*?readSessionTitles\(f\)[\s\S]*?t\?\.aiTitle/.test(chat),
       'waitForAiTitle 必须读 jsonl 的 ai-title 行');
     // r234:自建 `claude -p` 兜底已删;没有 ai-title 时改调会话进程的原生起标题,由命令行写进会话记录。
-    assert.ok(/slot\.query\.generateSessionTitle\(material, \{ persist: true \}\)/.test(title) && !/claudeSpawn\(titleArgs/.test(chat),
+    assert.ok(/await nativeSessionTitle\(slot, jsonlSid, material\)/.test(title)
+      && /slot\.query\.generateSessionTitle\(material, \{ persist: true \}\)/.test(chat) && !/claudeSpawn\(titleArgs/.test(chat),
       '没有 ai-title 时改调会话进程的原生起标题(persist:true 写进会话记录),不再自起 -p 子进程');
   }
 

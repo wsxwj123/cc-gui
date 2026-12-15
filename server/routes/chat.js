@@ -6114,7 +6114,7 @@ export async function stopBgTaskNative(taskId, sessionId, slots = activeProcesse
 // generateSessionTitle(控制请求 generate_session_title,与命令行自己那次同一提示词、同一小快档模型):
 // persist:true 时由命令行把标题写进会话记录;已有标题时直接返回它、不再请求上游;素材不足约 10 字时
 // 返回 null、不发请求。上游失败时:空内容 / 非 JSON 约 0.1 秒回 null;HTTP 500 被底层按退避一直重试,
-// 调用既不返回也取消不了(进程关闭时才结束)—— 所以限时,并按会话记住失败、冷却期内不再调。
+// 调用既不返回也取消不了(进程关闭时才结束)—— 所以限时;失败过的进程不再在它上面调,同一会话冷却期内也不再调。
 // 没有正在运行的会话进程就不起标题(不另起子进程),下次在该会话发消息时前端会再来请求。
 
 // 先等原生:新会话的命令行在本轮**开头**就发起起标题请求,正常几秒内把 ai-title 落进会话记录;前端在
@@ -6132,20 +6132,30 @@ export async function waitForAiTitle(sid, budgetMs = TITLE_WAIT_NATIVE_MS, stepM
   }
 }
 
-// 标题端点的时间预算:接口约定最迟 15 秒内返回 = 等原生落盘 4 秒 + 原生起标题限时 10 秒,余 1 秒给读盘。
-// 限时到了只是不再等:persist:true 的调用仍在进程里跑,晚些成功时标题照样写进会话记录、侧栏照样显示。
+// 标题端点的时间预算:接口约定最迟 15 秒内返回 = 等原生落盘 4 秒 + 原生起标题限时 8 秒,余 3 秒给读盘
+// (慢盘、杀毒软件扫描时,整读一遍会话记录就可能要一两秒)。限时到了只是不再等:persist:true 的调用仍在
+// 进程里跑,晚些成功时标题照样写进会话记录、侧栏照样显示。
 export const TITLE_WAIT_NATIVE_MS = 4000;
-export const TITLE_NATIVE_TIMEOUT_MS = 10000;
-// 起标题失败(限时到、报错、返回空)后同一会话多久内不再调:500 时每次调用都在进程里留下一串取消不掉的
-// 退避重试,不能每轮再叠一串。
+export const TITLE_NATIVE_TIMEOUT_MS = 8000;
+// 起标题失败(限时到、报错、返回空)后同一会话多久内不再调。
 export const TITLE_FAIL_COOLDOWN_MS = 10 * 60 * 1000;
 const titleFailedAt = new Map(); // 会话编号(小写)→ 最近一次失败的时刻;写入时顺手清掉已过冷却期的
 const titleInflight = new Map(); // 会话编号(小写)→ 进行中的原生起标题(同一会话的并发请求共用这一次)
+// 起标题失败过的会话进程:以后不再在它上面调,换了新进程才再试(冷却照留)。上游 500 时那次调用取消不掉,
+// 会在该进程里一直退避重试,直到进程关闭才以 Query closed 结束;冷却一过若再在同一进程上调,就会再叠一串。
+// 用 WeakSet:进程收尾、slot 被丢弃后自动释放。
+const titleFailedSlots = new WeakSet();
 
 function noteTitleFailure(key) {
   const now = Date.now();
   for (const [k, at] of titleFailedAt) if (now - at >= TITLE_FAIL_COOLDOWN_MS) titleFailedAt.delete(k);
   titleFailedAt.set(key, now);
+}
+
+/** 该会话在起标题失败的冷却期内。now 只为单测注入。 */
+export function titleCoolingDown(sessionId, now = Date.now()) {
+  const at = titleFailedAt.get(String(sessionId).toLowerCase());
+  return at !== undefined && now - at < TITLE_FAIL_COOLDOWN_MS;
 }
 
 // 起标题的素材 = 会话首条真实用户消息。斜杠命令开场取命令参数:命令名本身不是诉求,原样喂给模型会得到
@@ -6161,12 +6171,43 @@ export function titleMaterialOf(text) {
   return slashM ? (slashM[1] || '').trim() : s;
 }
 
-// 该会话能接控制请求的进程(判据同 applyPermissionModeToSlots)。
-function titleSlotOf(sessionId) {
-  for (const slot of activeProcesses.values()) {
-    if (slot.sessionId === sessionId && slot.query && slotUsable(slot)) return slot;
+// 该会话还能调原生起标题的进程:能接控制请求(判据同 applyPermissionModeToSlots),且在它上面起标题没失败过。
+// slots 只为单测注入。
+export function titleSlotOf(sessionId, slots = activeProcesses.values()) {
+  for (const slot of slots) {
+    if (slot.sessionId === sessionId && slot.query && slotUsable(slot) && !titleFailedSlots.has(slot)) return slot;
   }
   return null;
+}
+
+// 在 slot 上调一次原生起标题(persist:true,由命令行写进会话记录),限时,返回标题。失败(限时到、报错、
+// 返回空)返回 '' 并记下:这个进程以后不再调,同一会话冷却期内不再调。同一会话的并发请求共用一次调用。
+// timeoutMs 只为单测注入。
+export function nativeSessionTitle(slot, sessionId, material, timeoutMs = TITLE_NATIVE_TIMEOUT_MS) {
+  const key = String(sessionId).toLowerCase();
+  const inflight = titleInflight.get(key);
+  if (inflight) return inflight;
+  const pending = (async () => {
+    let title = '';
+    try {
+      // 包一层 then:开发包没有这个方法(旧版)时的同步抛错也走下面的失败分支。
+      const got = await withControlTimeout(
+        Promise.resolve().then(() => slot.query.generateSessionTitle(material, { persist: true })),
+        timeoutMs, '起标题');
+      title = typeof got === 'string' ? got.trim() : '';
+    } catch (e) {
+      console.warn(`[title] 会话 ${sessionId} 原生起标题失败:${e?.message || e}`);
+    } finally {
+      titleInflight.delete(key);
+    }
+    if (!title) {
+      titleFailedSlots.add(slot);
+      noteTitleFailure(key);
+    }
+    return title;
+  })();
+  titleInflight.set(key, pending);
+  return pending;
 }
 
 // POST /api/chat/title  { firstUser, firstAssistant?, cwd?, model?, sessionId? } → { title, source? }
@@ -6178,43 +6219,25 @@ router.post('/chat/title', async (req, res) => {
   const firstUser = String(req.body?.firstUser || '').trim();
   const jsonlSid = String(req.body?.sessionId || '');
   if (!firstUser || !jsonlSid) return res.json({ title: '' });
-  const key = jsonlSid.toLowerCase();
-  const failedAt = titleFailedAt.get(key);
-  // 冷却期内、或该会话没有正在运行的进程:只看一眼会话记录(命令行自己后来写上的标题照样返回),不等、不调。
-  if ((failedAt !== undefined && Date.now() - failedAt < TITLE_FAIL_COOLDOWN_MS) || !titleSlotOf(jsonlSid)) {
-    const seen = await waitForAiTitle(jsonlSid, 0);
-    return res.json(seen ? { title: seen.slice(0, 60), source: 'jsonl' } : { title: '' });
-  }
-  // 60:命令行写的标题常是英文,按中文口径的 24 会在词中间硬切(实测 "Investigate large Word f");60 只当兜底防线。
+  // 先看一眼会话记录:用户手改过名(custom-title)时自动标题用不上(读侧手改优先),不等、不调、不请求上游;
+  // 已有命令行写的标题就直接用。60:命令行写的标题常是英文,按中文口径的 24 会在词中间硬切
+  // (实测 "Investigate large Word f");60 只当兜底防线。
+  const file = await findSessionFile(jsonlSid);
+  const seen = file ? await readSessionTitles(file) : null;
+  if (seen?.customTitle) return res.json({ title: '' });
+  if (seen?.aiTitle) return res.json({ title: seen.aiTitle.slice(0, 60), source: 'jsonl' });
+  // 冷却期内、或该会话没有还能调原生起标题的进程(没有在运行的,或在它上面失败过):不等、不调。
+  if (titleCoolingDown(jsonlSid) || !titleSlotOf(jsonlSid)) return res.json({ title: '' });
   const aiTitle = await waitForAiTitle(jsonlSid, TITLE_WAIT_NATIVE_MS);
   if (aiTitle) return res.json({ title: aiTitle.slice(0, 60), source: 'jsonl' });
   const slot = titleSlotOf(jsonlSid); // 等的这几秒里进程可能已经退出
   if (!slot) return res.json({ title: '' });
-  const file = await findSessionFile(jsonlSid);
+  // 新会话在拿到会话编号时就来请求,那时会话记录可能还没落盘,所以没找到的话等完再找一次。
+  const sessionFile = file || await findSessionFile(jsonlSid);
   // 1000 字符:与命令行自己那次的素材上限一致,再长对起标题没有增益。
-  const material = titleMaterialOf(file ? await readFirstRealUserText(file) : '').slice(0, 1000);
+  const material = titleMaterialOf(sessionFile ? await readFirstRealUserText(sessionFile) : '').slice(0, 1000);
   if (!material) return res.json({ title: '' });
-  let pending = titleInflight.get(key);
-  if (!pending) {
-    pending = (async () => {
-      let title = '';
-      try {
-        // 包一层 then:开发包没有这个方法(旧版)时的同步抛错也走下面的失败分支。
-        const got = await withControlTimeout(
-          Promise.resolve().then(() => slot.query.generateSessionTitle(material, { persist: true })),
-          TITLE_NATIVE_TIMEOUT_MS, '起标题');
-        title = typeof got === 'string' ? got.trim() : '';
-      } catch (e) {
-        console.warn(`[title] 会话 ${jsonlSid} 原生起标题失败:${e?.message || e}`);
-      } finally {
-        titleInflight.delete(key);
-      }
-      if (!title) noteTitleFailure(key);
-      return title;
-    })();
-    titleInflight.set(key, pending);
-  }
-  const title = await pending;
+  const title = await nativeSessionTitle(slot, jsonlSid, material);
   res.json(title ? { title: title.slice(0, 60), source: 'native' } : { title: '' });
 });
 

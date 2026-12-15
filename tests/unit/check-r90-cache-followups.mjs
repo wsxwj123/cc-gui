@@ -236,10 +236,11 @@ check('B8-3 面板显示口径 = 执行口径(同一个函数、同一个入参)
   assert.ok(/if \(snapshotFlagOn\(claudePath, resolveSnapshotOn\(\)\)\) \{/.test(chatSrc), 'spawn 处未走同一个门');
   assert.ok(/SDK 自带的 claude 运行/.test(panelSrc), '面板未说明「经 SDK 自带 CLI 运行」这一成因');
 });
-check('B8-4 标题端点总预算:接口约定最迟 15 秒内返回(等原生 + 原生起标题限时,留 1 秒读盘)', () => {
-  assert.ok(TITLE_WAIT_NATIVE_MS + TITLE_NATIVE_TIMEOUT_MS <= 14000,
-    `等原生 ${TITLE_WAIT_NATIVE_MS} + 原生起标题限时 ${TITLE_NATIVE_TIMEOUT_MS} > 14s`);
-  assert.ok(/withControlTimeout\(\s*Promise\.resolve\(\)\.then\(\(\) => slot\.query\.generateSessionTitle\(material, \{ persist: true \}\)\),\s*TITLE_NATIVE_TIMEOUT_MS,/.test(chatSrc),
+check('B8-4 标题端点总预算:接口约定最迟 15 秒内返回(等原生 + 原生起标题限时,留 3 秒读盘)', () => {
+  assert.ok(TITLE_WAIT_NATIVE_MS + TITLE_NATIVE_TIMEOUT_MS <= 12000,
+    `等原生 ${TITLE_WAIT_NATIVE_MS} + 原生起标题限时 ${TITLE_NATIVE_TIMEOUT_MS} > 12s`);
+  assert.ok(/export function nativeSessionTitle\(slot, sessionId, material, timeoutMs = TITLE_NATIVE_TIMEOUT_MS\)/.test(chatSrc)
+    && /withControlTimeout\(\s*Promise\.resolve\(\)\.then\(\(\) => slot\.query\.generateSessionTitle\(material, \{ persist: true \}\)\),\s*timeoutMs,/.test(chatSrc),
     '原生起标题必须限时:上游 500 时调用被底层退避重试、一直不返回');
 });
 check('B8-5 探测拿到的就是实际要执行的那个二进制(行为断言)', () => {
