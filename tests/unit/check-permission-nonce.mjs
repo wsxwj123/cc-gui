@@ -102,7 +102,9 @@ try {
   ok(!hookResult || hookResult.decision !== 'allow', '错 nonce 不得 settle 成 allow');
 
   // ③ 对 nonce(body)→ 200,挂起方收到 allow
-  const legit = await post(BASE, `/api/permissions/respond/${id}`, { decision: 'allow', nonce });
+  // r241:钩子来的请求由服务端判强制确认(没带 hookEvent 按 PreToolUse,一律强制确认),只认界面点击的应答;
+  // 界面点卡片一律带 userConfirmed,这里照界面的形态应答。nonce 闸在强制确认闸之前,①② 不受影响。
+  const legit = await post(BASE, `/api/permissions/respond/${id}`, { decision: 'allow', nonce, userConfirmed: true });
   ok(legit.status === 200, `对 nonce 必须通过(实际 ${legit.status})`);
   await held;
   ok(hookResult?.decision === 'allow', '合法 respond 后挂起方应收到 allow');

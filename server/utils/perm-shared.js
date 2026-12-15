@@ -16,28 +16,86 @@ export const DANGEROUS_BASH = new RegExp(`${FILE_DESTROY_BASH.source}|${OTHER_DA
 // 前缀(9.10 第 20a 条):命令行 2.1.334「接受编辑」档放行判定(SA())先剥掉 timeout <时长>、time、nice、stdbuf、nohup、command、builtin、
 // noglob 与变量赋值,再看首词是不是 rm / rmdir;这里全部照剥,另加命令行不剥的 env、sudo、exec 与 --(并进闭集偏严)。前缀的选项写法
 // 认不全的(合并短选项、缩写长选项等)这条正则不命中,由下面的命令词检查(RUNNER_OPTS)按「认不准」询问。
-const DELETE_PREFIX_WORDS = [
-  '[A-Za-z_][A-Za-z0-9_]*=\\S*', 'env', 'sudo(?:\\s+-\\S+)*', 'exec', 'nohup', 'noglob', 'builtin', '--',
-  'command(?:\\s+-p+)*',
-  'time(?:\\s+-p)?',
-  'timeout(?:\\s+(?:--(?:foreground|preserve-status|verbose)|--(?:kill-after|signal)(?:=|\\s+)\\S+|-v|-[ks]\\s*\\S+))*(?:\\s+--)?\\s+\\d+(?:\\.\\d+)?[smhd]?',
-  'nice(?:\\s+(?:-n\\s*-?\\d+|-[-+]?\\d+|--adjustment(?:=|\\s+)-?\\d+))?',
-  'stdbuf(?:\\s+(?:-[ioe]\\s*\\S+|--(?:input|output|error)(?:=|\\s+)\\S+))*',
+// 空白只认空格与制表符(r241 安全复审重要 1):换行本身是命令起点,起点之后与前缀词之间若也能吃换行,一串换行里每个起点都会把后面的换行
+// 整段吃一遍,耗时随长度平方增长(64KB 换行串单个函数 8 秒多)。反斜杠换行续行照旧认得出:续行里的换行同样是起点,rm 从那里起算。
+// 每段文字只许有一种切法(r241 安全审计致命 1):sudo 的选项若也吃单独的 --,「sudo --」就能按「sudo 带选项」与「sudo + 前缀 --」两种切法匹配,
+// 认不出时回溯随组数翻倍(约 290 字符卡十几分钟,同步判定卡死后端与钩子)。所以 sudo 的选项不吃单独的 --(它只作单独的前缀词);
+// 其余前缀词逐项核过没有重叠(单独的前缀词里只有 -- 以减号开头;stdbuf / timeout 的选项必带参数,不会与单独的前缀词互换)。
+// r241 安全复审重要 2:前缀命令可带路径(/usr/bin/env 按 env 认,路径写法见 DELETE_PATH_PREFIX);补 busybox、setsid、doas、caffeinate,
+// env、exec 补上命令词检查(RUNNER_OPTS)认的选项。逐项核过没有重叠切法:各前缀命令的选项都以减号开头且不是单独的 --,带参数的选项
+// 必带参数;带路径的写法以 /、./、../、~/ 开头,赋值以字母或下划线开头,两者与选项互不相交。
+const DELETE_PREFIX_COMMANDS = [
+  'env(?:[ \\t]+(?:-[0iv]+|-|--(?:ignore-environment|null|debug)|-[uCP][ \\t]*\\S+|--(?:unset|chdir)(?:=|[ \\t]+)\\S+))*',
+  'sudo(?:[ \\t]+-(?!-(?:\\s|$))\\S+)*',
+  'exec(?:[ \\t]+(?:-[cl]+|-a[ \\t]*\\S+))*',
+  'nohup', 'noglob', 'builtin', 'coproc', 'busybox',
+  'command(?:[ \\t]+-p+)*',
+  'time(?:[ \\t]+-p)?',
+  'timeout(?:[ \\t]+(?:--(?:foreground|preserve-status|verbose)|--(?:kill-after|signal)(?:=|[ \\t]+)\\S+|-v|-[ks][ \\t]*\\S+))*(?:[ \\t]+--)?[ \\t]+\\d+(?:\\.\\d+)?[smhd]?',
+  'nice(?:[ \\t]+(?:-n[ \\t]*-?\\d+|-[-+]?\\d+|--adjustment(?:=|[ \\t]+)-?\\d+))?',
+  'stdbuf(?:[ \\t]+(?:-[ioe][ \\t]*\\S+|--(?:input|output|error)(?:=|[ \\t]+)\\S+))*',
+  'setsid(?:[ \\t]+(?:-[cfw]+|--(?:ctty|fork|wait)))*',
+  'doas(?:[ \\t]+(?:-[nsL]+|-[uC][ \\t]*\\S+))*',
+  'caffeinate(?:[ \\t]+(?:-[dimsu]+|-[tw][ \\t]*\\S+))*',
 ];
+// r241 安全审计重要 1:unlink、coproc rm 并进闭集(原生对它们询问,但不并进来时窄判据与危险判断都认不出,会被「本会话内允许 Bash」
+// 代答、第三方「自动」档交审核模型)。find 的 -exec 系不在这条正则里,第三次安全复审起改由 bashFindExec 判(见下,不分辨引号与注释),四个判定函数都调。
+// 命令名前的路径:以 /、./、../、~/ 开头,按 / 分段,段里不含空白与命令起点字符(; & | ( ) { } 反引号)。原先的 \/\S*\/ 会从每个起点
+// 一直扫到词尾再回退,「(/」重复时耗时随长度平方增长;分段后每个起点最多扫到下一个起点字符为止。
+const DELETE_PATH_PREFIX = '(?:(?:\\.{1,2}|~)?\\/(?:[^\\s\\/;&|(){}`]*\\/)*)?';
+// 前缀:变量赋值、单独的 --、可带路径的前缀命令。
+const DELETE_PREFIX_ALT = `(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S*|--|${DELETE_PATH_PREFIX}(?:${DELETE_PREFIX_COMMANDS.join('|')}))[ \\t]+)*`;
+const DELETE_WORD_END = '(?=\\s|$|[;&|)`])';
 export const NATIVE_AUTO_DELETE = new RegExp(
-  `(?:^|[;&|({\`\\n]|\\$\\(|\\b(?:then|do|else)\\s|!\\s)\\s*(?:(?:${DELETE_PREFIX_WORDS.join('|')})\\s+)*\\\\?(?:\\/\\S*\\/)?(?:rm|rmdir)(?=\\s|$|[;&|)\`])`,
+  `(?:^|[;&|({\`\\n]|\\$\\(|\\b(?:then|do|else)\\s|!\\s)[ \\t]*${DELETE_PREFIX_ALT}\\\\?${DELETE_PATH_PREFIX}(?:rm|rmdir|unlink)${DELETE_WORD_END}`,
   'i',
 );
+// r241 第三、四次安全复审(用户定「改用简单做法」,主会话定第四次口径):find 的 -exec 系与 -delete 不逐段解析,也不分辨引号内外、
+// 注释、heredoc,按下面这条线性规则判,四个判定函数都调。先删去命令里所有引号字符(' " `)与反斜杠($' 与 $" 开头的 $ 一并删去),
+// 再按空白与 ; | & ( ) < > 切词,词转小写;有一个词的最后一段路径(去掉 .exe 后缀)以 find 结尾(find、gfind、/usr/bin/find、
+// find.exe),其后又有词是 -exec / -execdir / -ok / -okdir / -delete 之一,就算删除类(需要确认、危险判断为真)。不配对引号,所以
+// 注释或 heredoc 里落单的撇号不会吞掉后文;bash -c、sh -c、eval、ssh、docker exec 引号里的命令串同样认得。只扫一遍,耗时与长度成正比。
+// 只是提到 find … -exec 的文字(引号里、注释里、heredoc 正文)也会命中,只会多问一次;非删除的 find -exec 也要确认(用户接受的代价)。
+// 认不出:花括号拼出的 -exec({-exec,}、-exe{c..c})、变量展开代替 -exec、$'…' 里的编码(如 \x2d)。
+const FIND_DELETE_FLAGS = new Set(['-exec', '-execdir', '-ok', '-okdir', '-delete']);
+const FIND_DROP_CHARS = new Set(["'", '"', '`', '\\']);
+const FIND_WORD_BREAKS = new Set([' ', '\t', '\n', '\r', ';', '|', '&', '(', ')', '<', '>']);
+function bashFindExec(cmd) {
+  let word = ''; let sawFind = false;
+  const endWord = () => {
+    if (!word) return false;
+    const w = word.toLowerCase(); word = '';
+    if (sawFind && FIND_DELETE_FLAGS.has(w)) return true;
+    let name = w.slice(w.lastIndexOf('/') + 1);
+    if (name.endsWith('.exe')) name = name.slice(0, -4);
+    if (name.endsWith('find')) sawFind = true;
+    return false;
+  };
+  for (let i = 0; i < cmd.length; i += 1) {
+    const c = cmd[i];
+    if (FIND_DROP_CHARS.has(c) || (c === '$' && (cmd[i + 1] === "'" || cmd[i + 1] === '"'))) continue;
+    if (!FIND_WORD_BREAKS.has(c)) word += c;
+    else if (endWord()) return true;
+  }
+  return endWord();
+}
 // PowerShell 工具(仅 Windows;输入字段没取到样本):命令里出现删除类 cmdlet 或别名即算。
 export const PS_DELETE = /(?:^|[^\w-])(?:remove-item|ri|rm|rmdir|del|erase|rd)(?![\w-])/i;
 // 9.10 第 31 条 b 项:PowerShell 按不分大小写的序数比较认命令名时,无点 i(U+0131)、长 s(U+017F)分别等同于 I、S
 // (Unicode 里大写落到 ASCII 字母的非 ASCII 字符只有这两个;Windows 上未实测,发版前兼容审查实测),Remove-Item 的 I 写成无点 i、erase 的 s 写成长 s 时按原文认不出。
-// 判定删除动词前先把这两个字母折成 i、s,只用于判定,交给命令行的命令不变。本文件里用 PS_DELETE 判定的三处都经这里:
-// 白名单第④条(psCommandWhitelisted)、isConfirmCommand、isHookConfirmCommand。字符用字符码写,不在源码里放。
+// 判定删除动词前先把这两个字母折成 i、s,只用于判定,交给命令行的命令不变。本文件里判删除动词的地方都经这里:
+// 白名单第④条(psCommandWhitelisted)、isConfirmCommand、isHookConfirmCommand,r241 的 isNarrowConfirmCommand、isDangerousCommand。字符用字符码写,不在源码里放。
 const PS_DOTLESS_I = String.fromCharCode(0x131);
 const PS_LONG_S = String.fromCharCode(0x17f);
+function psFold(text) {
+  return text.split(PS_DOTLESS_I).join('i').split(PS_LONG_S).join('s');
+}
+// r241:PowerShell 删除动词只留这一份定义(方案 3.D):折叠之后认删除 cmdlet 与别名(PS_DELETE),另认 .NET 删除方法调用
+// .Delete( 与 ::Delete((如 $_.Delete()、[IO.File]::Delete('a.txt'));方法名不分大小写。
+const PS_DELETE_METHOD = /(?:\.|::)\s*delete\s*\(/i;
 function psDeleteVerb(text) {
-  return PS_DELETE.test(text.split(PS_DOTLESS_I).join('i').split(PS_LONG_S).join('s'));
+  const folded = psFold(text);
+  return PS_DELETE.test(folded) || PS_DELETE_METHOD.test(folded);
 }
 // PowerShell 认不准(9.10 第 20b 条,仅 Windows;Windows 上未实测,发版前兼容审查实测):命令行在「接受编辑」档按语法树取规范化后的命令名
 // 判放行,反引号转义(r`m、Re`move-Item)、& 调用运算符(& 'rm' a、& $cmd)、. 点调用(. rm a、.("rm") a)都能让命令名与原文不同,
@@ -117,8 +175,9 @@ export function psCommandUnclear(cmd) {
   return quote !== null;
 }
 
-// 命令超过 64 KB 不做正则判断,一律按需要确认处理(正则代价有界,也防超长命令把要害藏在后面)。
-export const CONFIRM_COMMAND_MAX_BYTES = 64 * 1024;
+// 命令超过 16 KB 不做正则判断,一律按需要确认处理(正则代价有界,也防超长命令把要害藏在后面)。r241 安全复审重要 1 从 64 KB 降到 16 KB:
+// 构造输入里仍有随长度平方增长的写法(如「A=( 」重复,赋值的值里含命令起点字符),上限降到四分之一,最坏耗时降到约十六分之一。
+export const CONFIRM_COMMAND_MAX_BYTES = 16 * 1024;
 function overLimit(s) {
   if (s.length > CONFIRM_COMMAND_MAX_BYTES) return true;
   if (s.length * 3 <= CONFIRM_COMMAND_MAX_BYTES) return false; // UTF-8 每个 UTF-16 单元至多 3 字节
@@ -127,15 +186,75 @@ function overLimit(s) {
 const COMMAND_TOOLS = new Set(['Bash', 'PowerShell']);
 
 /**
- * 弹卡时是否强制确认:删除闭集、整份危险命令清单、超长或形态未知(command 不是字符串)的命令。
- * 只认 Bash 与 PowerShell 两个工具,其余工具一律 false。
+ * r241:判定用的 Bash 命令文本。整条命令是标准的多行提交说明写法(canonicalHeredocText)时,把 "$(cat <<'D' … )" 整段换成占位双引号串,
+ * 否则原样返回。只用于判定,交给命令行的命令不变。标准写法的占位替换只在这一处:执行前检查判据、卡片强制确认、窄判据、
+ * 危险命令判断都经这里(第三方「自动」档执行前检查的危险判断对原文判,见 isDangerousCommand 的 original)。
+ * 签名:confirmText(cmd: string) => string。
+ */
+export function confirmText(cmd) {
+  return canonicalHeredocText(cmd) ?? cmd;
+}
+
+/**
+ * 「接受编辑」档弹卡时是否强制确认:删除闭集、整份危险命令清单、命令词认不准、超长或形态未知(command 不是字符串)的命令。
+ * r241:Bash 对 confirmText 判(标准提交写法不因正文与 heredoc 被判强制确认,卡上恢复「始终允许」);
+ * 第 31 条的反例不是标准写法,照旧按原文判。只认 Bash 与 PowerShell 两个工具,其余工具一律 false。
  */
 export function isConfirmCommand(toolName, input) {
   if (!COMMAND_TOOLS.has(toolName)) return false;
   const cmd = input?.command;
   if (typeof cmd !== 'string' || overLimit(cmd)) return true;
-  if (DANGEROUS_BASH.test(cmd)) return true;
-  return toolName === 'Bash' ? (NATIVE_AUTO_DELETE.test(cmd) || bashCommandUnclear(cmd)) : (psDeleteVerb(cmd) || psCommandUnclear(cmd));
+  if (toolName !== 'Bash') return DANGEROUS_BASH.test(cmd) || psDeleteVerb(cmd) || psCommandUnclear(cmd);
+  const text = confirmText(cmd);
+  return DANGEROUS_BASH.test(text) || NATIVE_AUTO_DELETE.test(text) || bashFindExec(text) || bashCommandUnclear(text);
+}
+
+// r241 窄判据里 PowerShell 的「命令名认不出」:首词不是普通命令名(ASCII 字母开头,只含字母、数字与 _ . -),
+// 或是会执行任意字符串、另起进程的命令(方案点名的六个,另加它们的内置别名 icm、saps、start 与 .exe 写法,偏严)。
+const PS_PLAIN_COMMAND_NAME = /^[A-Za-z][A-Za-z0-9_.-]*$/;
+const PS_RUNNER_COMMANDS = /^(?:iex|invoke-expression|icm|invoke-command|saps|start|start-process|(?:powershell|pwsh)(?:\.exe)?)$/i;
+
+/**
+ * r241 窄判据:逐步确认、规划、自动三档卡片的强制确认(卡上没有「始终允许」,会话白名单不代答,应答须界面点击);
+ * 后台代理 PermissionRequest 卡由服务端用它重判。这几处原生本来就询问,它只决定卡能否「始终允许」与被白名单代答,宁窄。
+ *   Bash:对 confirmText 判删除闭集(NATIVE_AUTO_DELETE)、文件破坏项(FILE_DESTROY_BASH)、命令词认不出(bashCommandUnclear:
+ *     命令词带引号、变量、通配符,bash -c / eval 的参数等);heredoc 本身不算(执行前检查判据才算)。
+ *   PowerShell:删除动词(psDeleteVerb,含 .Delete( 与 ::Delete()、文件破坏项(折叠后判)、首词不是普通命令名或是 iex、
+ *     Invoke-Expression、Invoke-Command、Start-Process、powershell、pwsh。
+ *   超长或形态未知(command 不是字符串)按命中处理;其余工具一律 false。
+ * 签名:isNarrowConfirmCommand(toolName: string, input: { command?: unknown } | undefined) => boolean。
+ */
+export function isNarrowConfirmCommand(toolName, input) {
+  if (!COMMAND_TOOLS.has(toolName)) return false;
+  const cmd = input?.command;
+  if (typeof cmd !== 'string' || overLimit(cmd)) return true;
+  if (toolName === 'Bash') {
+    const text = confirmText(cmd);
+    return NATIVE_AUTO_DELETE.test(text) || bashFindExec(text) || FILE_DESTROY_BASH.test(text) || bashCommandUnclear(text);
+  }
+  const first = cmd.trim().split(/\s+/)[0] || '';
+  return psDeleteVerb(cmd) || FILE_DESTROY_BASH.test(psFold(cmd)) || !PS_PLAIN_COMMAND_NAME.test(first) || PS_RUNNER_COMMANDS.test(first);
+}
+
+/**
+ * r241 危险命令判断(取代 chat.js 只认 Bash 的 isDangerousBash;前端红卡与白名单豁免用同一份):卡片去掉「始终允许」、
+ * autoDecide 危险命令弹卡、第三方「自动」档执行前检查。按用户卡点 1 的选择(选项 3:两种 Shell 都按删除命令先问):
+ *   Bash:危险清单(DANGEROUS_BASH)或删除闭集(NATIVE_AUTO_DELETE,rm、rmdir 一族)、带 -exec 系或 -delete 参数的 find(bashFindExec);
+ *   PowerShell:危险清单(折叠无点 i、长 s 之后判)或删除动词(psDeleteVerb,含 .Delete( 与 ::Delete();
+ *   超长或形态未知(command 不是字符串)按危险;其余工具一律 false。
+ * 默认 Bash 对 confirmText 判(标准提交写法正文里的 rm -rf 字样不算);opts.original === true 时对原文判(第三方「自动」档执行前检查用:
+ * 那里不弹卡就交审核模型,正文写了 rm -rf 仍要弹卡)。
+ * 签名:isDangerousCommand(toolName: string, input: { command?: unknown } | undefined, opts?: { original?: boolean }) => boolean。
+ */
+export function isDangerousCommand(toolName, input, { original = false } = {}) {
+  if (!COMMAND_TOOLS.has(toolName)) return false;
+  const cmd = input?.command;
+  if (typeof cmd !== 'string' || overLimit(cmd)) return true;
+  if (toolName === 'Bash') {
+    const text = original === true ? cmd : confirmText(cmd);
+    return DANGEROUS_BASH.test(text) || NATIVE_AUTO_DELETE.test(text) || bashFindExec(text);
+  }
+  return DANGEROUS_BASH.test(psFold(cmd)) || psDeleteVerb(cmd);
 }
 
 /**
@@ -151,10 +270,10 @@ export function isHookConfirmCommand(toolName, input) {
   const cmd = input?.command;
   if (typeof cmd !== 'string' || overLimit(cmd)) return true;
   if (toolName !== 'Bash') return FILE_DESTROY_BASH.test(cmd) || psDeleteVerb(cmd) || psCommandUnclear(cmd);
-  const canonical = canonicalHeredocText(cmd);
-  if (canonical === null && HEREDOC_OPERATOR.test(cmd)) return true;
-  const text = canonical ?? cmd;
-  return FILE_DESTROY_BASH.test(text) || NATIVE_AUTO_DELETE.test(text) || bashCommandUnclear(text);
+  const text = confirmText(cmd);
+  // 没换占位(text 与原文相同)= 不是标准写法;换了占位的文本必与原文不同(原文第一行含 $(cat <<'D',占位里没有)
+  if (text === cmd && HEREDOC_OPERATOR.test(cmd)) return true;
+  return FILE_DESTROY_BASH.test(text) || NATIVE_AUTO_DELETE.test(text) || bashFindExec(text) || bashCommandUnclear(text);
 }
 
 // 档位宽窄(方案 9.1):规划 = 逐步确认 = 不打扰 < 接受编辑 < 自动 < 放任。认不出的档位返回 null。
@@ -223,6 +342,12 @@ const RUNNER_OPTS = {
   sudo: { flags: new Set(), withArg: new Set() },
   noglob: { flags: new Set(), withArg: new Set() },
   builtin: { flags: new Set(), withArg: new Set() },
+  coproc: { flags: new Set(), withArg: new Set() }, // r241 安全审计重要 1:coproc 'rm' 这类写法按命令词认
+  // r241 安全复审重要 2:busybox <命令>、setsid、doas(OpenBSD 的 sudo)、caffeinate(macOS)都把后面的词当命令执行
+  busybox: { flags: new Set(), withArg: new Set() },
+  setsid: { flags: new Set(['-c', '-f', '-w', '--ctty', '--fork', '--wait']), withArg: new Set() },
+  doas: { flags: new Set(['-n', '-s', '-L']), withArg: new Set(['-u', '-C']) },
+  caffeinate: { flags: new Set(['-d', '-i', '-m', '-s', '-u']), withArg: new Set(['-t', '-w']) },
   timeout: {
     flags: new Set(['-v', '--verbose', '--foreground', '--preserve-status']),
     withArg: new Set(['-k', '-s', '--kill-after', '--signal']),
@@ -417,7 +542,8 @@ function simpleCommandUnclear(words, depth) {
   for (;;) {
     while (i < n && (ASSIGNMENT_WORD.test(words[i]) || KEYWORD_PREFIXES.has(words[i]))) i += 1;
     if (i >= n) return false;
-    const runner = Object.hasOwn(RUNNER_OPTS, words[i]) ? RUNNER_OPTS[words[i]] : null;
+    const runnerName = words[i].slice(words[i].lastIndexOf('/') + 1); // 复审重要 2:/usr/bin/env 按 env 查
+    const runner = Object.hasOwn(RUNNER_OPTS, runnerName) ? RUNNER_OPTS[runnerName] : null;
     if (!runner) break;
     for (i += 1; i < n && words[i].startsWith('-');) {
       const o = words[i];
@@ -436,7 +562,7 @@ function simpleCommandUnclear(words, depth) {
   const w = words[i];
   if (w !== '[' && w !== '[[' && UNSAFE_WORD_CHARS.test(w)) return true;
   const name = w.slice(w.lastIndexOf('/') + 1).toLowerCase();
-  if (name === 'rm' || name === 'rmdir') return true;
+  if (name === 'rm' || name === 'rmdir' || name === 'unlink') return true;
   const rest = words.slice(i + 1);
   if (name === 'eval') return inlineUnclear(rest, depth);
   if (!INLINE_SHELLS.has(name)) return false;

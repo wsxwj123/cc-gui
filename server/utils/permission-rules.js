@@ -169,3 +169,27 @@ function dirAuthRefused(d, home, pathApi = path, fsApi = DEFAULT_FS, platform = 
   const homes = typeof home === 'string' && home ? [home, real(home)] : [null];
   return [d, real(d)].some((x) => homes.some((h) => isRootHomeOrAncestor(x, h, pathApi, platform)));
 }
+
+// ── r241(R225-1):命令行报的 blockedPath 是否落在命令行当前的工作目录集合内 ────────────────────────────────
+/**
+ * 路径 p 是否落在目录集合 dirs 里的某一个之内(含目录本身)。规范化与「授权此目录」(resolveDirAuthTarget)同一套:相对路径按 cwd 解析,
+ * resolve 去掉 . 与 ..,存在的最近一级取真实路径(解开软链接,不存在的几级原样接上);目录比原样与真实路径两种写法(目录本身可能是软链接)。
+ * 按路径分隔符边界比较(/ws 不含 /ws2);macOS 与 Windows 忽略大小写(同 isRootHomeOrAncestor),其余平台按原样比。
+ * 推不出(p 不是非空字符串、相对路径又没有绝对的 cwd、dirs 不是数组)返回 false,调用方按越界处理;dirs 里不是绝对路径的项跳过。
+ * fsApi / pathApi / platform 可注入(单测用 path.win32 测盘符与 UNC)。
+ * 签名:isPathInsideDirs(p: string, dirs: string[], opts?: { cwd?, pathApi?, fsApi?, platform? }) => boolean。
+ */
+export function isPathInsideDirs(p, dirs, { cwd = null, pathApi = path, fsApi = DEFAULT_FS, platform = process.platform } = {}) {
+  if (typeof p !== 'string' || !p || !Array.isArray(dirs)) return false;
+  const base = typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : null;
+  if (!pathApi.isAbsolute(p) && !base) return false;
+  const ci = pathApi.sep === '\\' || platform === 'win32' || platform === 'darwin';
+  const fold = (s) => (ci ? s.toLowerCase() : s);
+  const real = (x) => realpathNearest(pathApi.resolve(x), pathApi, fsApi.realpathSync);
+  const target = fold(real(base ? pathApi.resolve(base, p) : p));
+  const contains = (dir) => {
+    const rel = pathApi.relative(fold(dir), target);
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(rel));
+  };
+  return dirs.some((d) => typeof d === 'string' && d && pathApi.isAbsolute(d) && [pathApi.resolve(d), real(d)].some(contains));
+}

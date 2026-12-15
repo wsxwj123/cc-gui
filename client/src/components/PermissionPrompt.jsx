@@ -824,13 +824,17 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
   // 与服务端 noAlways 对齐(chat.js:510):plan 档的写类/Bash 同样不写持久规则——
   // 客户端若不藏,用户选了「始终允许」会被服务端静默丢弃(调研附带发现)。
   const guiMode = useStore((s) => s.getPermissionModeFor(req.sessionId));
-  const planNoAlways = guiMode === 'plan' && (PLAN_WRITE_CLASS.has(req.toolName) || req.toolName === 'Bash');
+  const planNoAlways = guiMode === 'plan' && (PLAN_WRITE_CLASS.has(req.toolName) || req.toolName === 'Bash' || req.toolName === 'PowerShell');
   // 后台代理的卡片走 PermissionRequest hook,裁决只回 decision/updatedInput —— always
   // 会被静默丢弃(写规则是 SDK canUseTool 的 updatedPermissions 专属),可点却不生效 = 骗人。
   // 并进 noAlways 而不是只藏 option:doAllow 也读这个值,判据分开写迟早漂移。
   // "本会话内允许"是前端白名单 + WS 自动放行,对后台代理照常有效,保留。
   // r225:服务端标 noAlways(执行前检查询问且没有建议)或 forcedConfirm(「接受编辑」档的删除确认)的卡同样不给「始终允许」。
-  const noAlways = dangerous || planNoAlways || !!req.bgAgent || req.noAlways === true || req.forcedConfirm === true;
+  // r241(R225-1):带越界路径的请求(blockedPath)画成普通卡时(工作区内的路径询问),「记住」只有「仅此次」:没有「始终允许」,
+  // 也没有「本会话内允许」(这类请求本来就不吃会话白名单,选了只会把工具名加进白名单、放行之后别的请求)。选项不出现,remember 就到不了
+  // 'session'(卡片按请求 id 重建,本地状态不跨卡),doAllow 的分发判据不动(r55 红线)。
+  const noSession = !!req.blockedPath;
+  const noAlways = dangerous || planNoAlways || !!req.bgAgent || noSession || req.noAlways === true || req.forcedConfirm === true;
   // r225 第 20c 条:「始终允许」将写入的规则(服务端算好放进挂起记录),「记住」选中「始终允许」时显示在按钮上方。
   const alwaysRules = Array.isArray(req.alwaysRules) ? req.alwaysRules.filter((r) => typeof r === 'string' && r) : [];
   const doAllow = () => {
@@ -929,7 +933,7 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
             {/* draft(sessionId=null)不写白名单、不补扫(见 whitelistAndAllow)—— 该选项实际
                 只放行当前一条,与"仅此次"无异,照常显示会误导 → 隐藏;会话建立后恢复显示。
                 改文案成"仅本次允许"会与上面"仅此次"重复,故选隐藏。 */}
-            {req.sessionId != null && <option value="session">本会话内允许 {req.toolName}</option>}
+            {req.sessionId != null && !noSession && <option value="session">本会话内允许 {req.toolName}</option>}
             {!noAlways && <option value="always">始终允许（写入权限规则）</option>}
           </select>
         </label>
@@ -1255,7 +1259,7 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
           hydrate={hydrate}
           tabIndex={tabIndex}
         />
-      ) : mine[0].blockedPath && mine[0].forcedConfirm !== true ? ( /* r225 方案 9.10-11:强制确认卡一律按普通确认卡显示 */
+      ) : mine[0].blockedPath && mine[0].insideWorkspace !== true ? ( /* r241(R225-1):只有真越界的请求画工作区外路径卡;工作区内的路径询问(服务端标 insideWorkspace)画普通确认卡。取代 r225 9.10-11「强制确认卡一律按普通卡显示」 */
         <BoundaryCard
           key={mine[0].id}
           req={mine[0]}

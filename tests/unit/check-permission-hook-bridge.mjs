@@ -176,14 +176,24 @@ const decisionOf = (out) => {
 
 // ── ⑧ fail-safe:stdin 读不出工具名 → 直接 deny,不弹"unknown"卡 ──────────
 {
+  // r241:本脚本同时挂 PreToolUse,stdin 读不懂时分不清是哪个事件,只能走两个事件下都算拦下的出口:退出码 2 + stderr。
   const { server, received, port } = await startBridge({ json: { decision: 'allow' } });
-  const p = spawn(process.execPath, [HOOK, String(port)], { stdio: ['pipe', 'pipe', 'pipe'] });
-  let out = '';
-  p.stdout.on('data', (d) => { out += d; });
-  p.stdin.end('not json at all');
-  await new Promise((r) => p.on('close', r));
+  const feed = (text) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [HOOK, String(port)], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    p.stdout.on('data', (d) => { out += d; });
+    p.stderr.on('data', (d) => { err += d; });
+    p.on('close', (code) => resolve({ out, err, code }));
+    p.stdin.end(text);
+  });
+  const bad = await feed('not json at all');
+  assert.equal(bad.code, 2, 'stdin 读不懂必须以退出码 2 结束(两个事件下都是拦下)');
+  assert.ok(/按拒绝处理/.test(bad.err), 'stderr 要说清按拒绝处理');
+  assert.equal(bad.out, '', '退出码 2 时不输出 JSON(命令行不解析 stdout)');
+  // PermissionRequest 事件但读不出工具名:照旧 deny,不弹"unknown"卡。
+  const noTool = await feed(JSON.stringify({ ...HOOK_INPUT, tool_name: undefined }));
   stopBridge(server);
-  const d = decisionOf(out);
+  const d = decisionOf(noTool.out);
   assert.equal(d.behavior, 'deny', '解析不出工具名必须拒绝');
   assert.ok(/缺少工具名/.test(d.message), '理由要说清是没解析出工具名');
   assert.equal(received.length, 0, '不得为这种请求弹卡(用户看到 unknown 无从判断)');
@@ -193,18 +203,25 @@ const decisionOf = (out) => {
 {
   const src = readFileSync(join(root, 'server/routes/agents.js'), 'utf8');
   assert.ok(/BG_PERMISSION_MODES = new Set\(\['default', 'acceptEdits', 'plan'\]\)/.test(src), '三档白名单');
-  assert.ok(/BG_PERMISSION_MODES\.has\(permissionMode\) \? permissionMode : 'acceptEdits'/.test(src),
-    '默认必须仍是 acceptEdits(不改变现有用户行为)');
-  assert.ok(/if \(mode !== 'acceptEdits'\) \{/.test(src), 'acceptEdits 不挂 hook(既有默认档一个字不动)');
-  assert.ok(/args\.push\('--settings', await writeBgHookSettings\(req\.socket\?\.localPort\)\)/.test(src),
-    'hook 配置经 --settings 挂上,端口取服务端真实监听端口');
+  // r241:不带档位时仍是 acceptEdits;白名单外回 400(不再静默按 acceptEdits);三档都挂钩子(acceptEdits 挂 PreToolUse)。
+  assert.ok(/if \(permissionMode != null && !BG_PERMISSION_MODES\.has\(permissionMode\)\) \{\s*return res\.status\(400\)/.test(src),
+    '白名单外的档位必须回 400');
+  assert.ok(/const mode = permissionMode \?\? 'acceptEdits';/.test(src), '不带档位时仍是 acceptEdits');
+  assert.ok(/const hookArgs = \['--settings', hookSettings\.file\];/.test(src), '三档都经 --settings 挂钩子(先入账)');
+  assert.ok(/bgHookSettings\(\{ mode, port: req\.socket\?\.localPort,/.test(src), '端口取服务端真实监听端口');
+  assert.ok(/args\.push\('--settings', await writeBgHookSettings\(hookSettings\)\)/.test(src),
+    'hook 配置经 --settings 挂上');
   assert.ok(/return res\.status\(500\)\.json\(\{ error: `无法写入授权 hook 配置/.test(src),
     '挂不上 hook 必须拒绝派发,不能降级成"永久等待"');
-  assert.ok(/timeout: 300/.test(src), 'hook 阻塞窗口(用户应答时间)须显式设定');
-  // matcher '*' = 所有工具(CLI 的匹配函数 matcher 缺省或 '*' 直接 true)。少了它容易被
-  // 后人误以为只覆盖某几个工具。
-  assert.ok(/PermissionRequest: \[\{ matcher: '\*', hooks: \[\{ type: 'command', command, timeout: 300 \}\] \}\]/.test(src),
-    "hook 配置形态:PermissionRequest + matcher '*' → command");
+  // 配置形态用真实调用核对(源码锁换成行为断言):default / plan → PermissionRequest + matcher '*'(r241 安全审计重要 3 起另挂 PreToolUse);
+  // matcher '*' = 所有工具(CLI 的匹配函数 matcher 缺省或 '*' 直接 true)。时限显式设定。
+  const { bgHookSettings, BG_HOOK_TIMEOUT_S } = await import('../../server/utils/bg-hook-settings.js');
+  for (const mode of ['default', 'plan']) {
+    const cfg = JSON.parse(bgHookSettings({ mode, port: 6677, node: '/n', script: '/s', dir: '/d' }).text);
+    assert.deepEqual(Object.keys(cfg.hooks).sort(), ['PermissionRequest', 'PreToolUse'], `${mode}:挂 PermissionRequest 与 PreToolUse`);
+    assert.equal(cfg.hooks.PermissionRequest[0].matcher, '*', `${mode}:matcher '*'`);
+    assert.equal(cfg.hooks.PermissionRequest[0].hooks[0].timeout, BG_HOOK_TIMEOUT_S, `${mode}:hook 阻塞窗口须显式设定`);
+  }
   assert.ok(/for \(const sid of await bgSessionIdsFor\(id\)\) dropPendingForSession\(sid\)/.test(src),
     '停后台代理必须连带清它的权限卡(卡片是独立态,不随进程停止消失)');
   assert.ok(/checkSettingsMergeSentinel/.test(src), '--settings 合并语义须有哨兵');

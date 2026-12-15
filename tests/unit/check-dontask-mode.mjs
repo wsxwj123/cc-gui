@@ -78,7 +78,8 @@ try {
   const auto = chat.slice(chat.indexOf('export function autoDecide'), chat.indexOf('function makeCanUseTool'));
   assert.ok(auto.indexOf("mode === 'dontAsk'") > auto.indexOf("mode === 'bypassPermissions'"),
     'dontAsk 分支排在 bypassPermissions 之后');
-  assert.ok(auto.indexOf("mode === 'dontAsk'") < auto.indexOf('isDangerousBash(toolName, input)'),
+  // r241:危险判断换成 perm-shared.js 的 isDangerousCommand(Bash 与 PowerShell)
+  assert.ok(auto.indexOf("mode === 'dontAsk'") < auto.indexOf('isDangerousCommand(toolName, input)'),
     'dontAsk 分支必须排在危险 Bash 弹卡之前,否则该档会弹窗');
   // r225:切档重裁改走 rejudgePendingForMode(切到不打扰档时在飞卡片按执行前检查规则放行或拒绝,见 check-r225-forced-confirm)。
   assert.ok(/resolvePendingForSession\(sessionId, \(r\) => rejudgePendingForMode\(mode, r,/.test(chat),

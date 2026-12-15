@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { randomUUID } from 'node:crypto';
 import { broadcast } from '../broadcast.js';
 import { isLocalReq } from '../services/auth.js';
+import { isNarrowConfirmCommand } from '../utils/perm-shared.js';
 
 const router = Router();
 
@@ -148,7 +149,7 @@ export function requestUserDialog({ dialogKind, payload, toolUseID, sessionId, c
  * resolve 值: { decision:'allow'|'deny', reason?, updatedInput?, always?, authorizeDir? }
  * blockedPath:SDK canUseTool 第三参透传的沙箱越界路径 → 前端渲染"越界访问"卡。
  */
-export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, decisionReason, toolUseID, mustPrompt, forcedConfirm, noAlways, decisionReasonType, authDirs, authDirRefused, alwaysRules }) {
+export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, insideWorkspace, decisionReason, toolUseID, mustPrompt, forcedConfirm, noAlways, decisionReasonType, authDirs, authDirRefused, alwaysRules }) {
   return new Promise((resolve) => {
     const id = randomUUID();
     const request = {
@@ -160,6 +161,9 @@ export function requestPermission({ toolName, toolInput, sessionId, cwd, blocked
       hookEvent: 'canUseTool',
       createdAt: Date.now(),
       ...(blockedPath ? { blockedPath } : {}),
+      // r241(R225-1):卡片样式标记 —— blockedPath 落在命令行当前的工作目录集合内(工作区、额外目录、本会话授权过的目录),
+      // 前端画普通确认卡样式(「记住」只有「仅此次」);仍带 blockedPath,照旧不吃会话白名单。只在为真且带 blockedPath 时出现。
+      ...(blockedPath && insideWorkspace === true ? { insideWorkspace: true } : {}),
       ...(decisionReason ? { decisionReason } : {}),
       ...(toolUseID ? { toolUseID } : {}),
       // r151a 审查 M1:第三方「自动」档上交的调用必须弹卡 —— 前端"本会话永远允许"白名单遇到它不代为放行。
@@ -230,7 +234,7 @@ setInterval(() => {
 
 /**
  * POST /api/permissions/request   (called by the hook bridge)
- * Body: { toolName, toolInput, sessionId, cwd, hookEvent }
+ * Body: { toolName, toolInput, sessionId, cwd, hookEvent, bgAgent?, toolUseID? }
  * Response (held open): { decision: 'allow'|'deny', reason? }
  *
  * Server holds the HTTP response until the user clicks Allow/Deny in the
@@ -244,14 +248,25 @@ router.post('/permissions/request', (req, res) => {
     return res.status(403).json({ error: 'permission requests must originate locally' });
   }
   const id = randomUUID();
+  const toolName = req.body?.toolName || 'unknown';
+  const toolInput = req.body?.toolInput || {};
+  // r241:卡片的强制确认由服务端按 hookEvent 判,不采信请求体。来自 PreToolUse(后台代理「接受编辑」档执行前检查拦下的命令)
+  // 一律强制确认;来自 PermissionRequest(命令行原生询问)按窄判据重判。认不出的 hookEvent 按 PreToolUse 处理:
+  // 伪造成 PreToolUse 只会让卡更严,伪造成 PermissionRequest 得到的是同一份重判结果。
+  const hookEvent = req.body?.hookEvent === 'PermissionRequest' ? 'PermissionRequest' : 'PreToolUse';
+  const forcedConfirm = hookEvent === 'PreToolUse' || isNarrowConfirmCommand(toolName, toolInput);
+  const toolUseID = typeof req.body?.toolUseID === 'string' ? req.body.toolUseID.slice(0, 200) : '';
   const request = {
     id,
-    toolName: req.body?.toolName || 'unknown',
-    toolInput: req.body?.toolInput || {},
+    toolName,
+    toolInput,
     sessionId: req.body?.sessionId || null,
     cwd: req.body?.cwd || null,
-    hookEvent: req.body?.hookEvent || 'PreToolUse',
+    hookEvent,
     createdAt: Date.now(),
+    ...(toolUseID ? { toolUseID } : {}),
+    // 强制确认:卡上没有「始终允许」,会话白名单不代答,应答接口只认带 userConfirmed 的应答(与 requestPermission 同一个字段)。
+    ...(forcedConfirm ? { forcedConfirm: true } : {}),
     // 与 requestPermission 保持同构:越界路径透传给前端渲染越界卡。
     ...(typeof req.body?.blockedPath === 'string' && req.body.blockedPath ? { blockedPath: req.body.blockedPath } : {}),
     // bgAgent:请求来自后台代理(claude --bg 的 PermissionRequest hook)。前端据此

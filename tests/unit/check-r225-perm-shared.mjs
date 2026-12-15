@@ -50,9 +50,9 @@ check('isHookConfirmCommand(接受编辑档执行前检查拦的):闭集 + 文�
   assert.equal(m.isHookConfirmCommand('PowerShell', { command: ['Remove-Item', 'a'] }), true, 'PowerShell command 不是字符串 → 拦');
   assert.equal(m.isHookConfirmCommand('Bash', { command: 42 }), true, 'Bash command 不是字符串 → 拦');
   assert.equal(m.isHookConfirmCommand('Bash', null), true, 'Bash 没有输入 → 拦');
-  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'a'.repeat(64 * 1024)}`)), true, '超过 64 KB → 拦');
-  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'汉'.repeat(22000)}`)), true, '按 UTF-8 字节数算(2.2 万个汉字 = 6.6 万字节)');
-  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'汉'.repeat(20000)}`)), false, '6 万字节以内照常判断');
+  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'a'.repeat(16 * 1024)}`)), true, '超过 16 KB → 拦(r241 安全复审从 64 KB 降到 16 KB)');
+  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'汉'.repeat(5500)}`)), true, '按 UTF-8 字节数算(5500 个汉字 = 16500 字节)');
+  assert.equal(m.isHookConfirmCommand('Bash', B(`echo ${'汉'.repeat(5000)}`)), false, '1.5 万字节以内照常判断');
   for (const t of ['Write', 'Edit', 'Read', 'WebFetch', 'mcp__x__rm']) assert.equal(m.isHookConfirmCommand(t, { command: 'rm x' }), false, t);
 });
 check('isConfirmCommand(弹卡时强制确认):闭集 + 整份清单 + 超长 / 形态未知', () => {
@@ -119,12 +119,15 @@ const unclearYes = ['"rm" f', "r''m f", '\\rm f', "$'rm' f", 'command rm f', 'en
   'cat <<E"O"F\nx\nEOF\n"rm" f', 'echo "abc', 'echo $(ls', 'sudo -u root ls', "env -S 'rm f'", 'nohup "rm" f &', 'time -p \\rm f', 'r\\\nm f', 'exec rm f',
   'command -p rm f', 'env -i FOO=1 rm f', 'echo "$(eval \\"rm\\" f)"', 'f() { "rm" x; }', 'echo ok\n"rm" f'];
 const unclearNo = ['ls -la', 'git status', 'mkdir d', 'echo x > f', 'git commit -m "fix: \\"x\\""', 'echo $((i * 2))',
-  '[ -f x ] && echo y', '[[ -d d ]] || mkdir d', 'for f in *.md; do wc -l "$f"; done', 'command -v git', 'FOO=$(pwd) make', "find . -name '*.js' -exec grep -l foo {} \;",
+  '[ -f x ] && echo y', '[[ -d d ]] || mkdir d', 'for f in *.md; do wc -l "$f"; done', 'command -v git', 'FOO=$(pwd) make',
   'bash scripts/build.sh', 'ls 2>&1 | head', 'echo a &> log', 'echo "$HOME" >> "out file"', "awk '{print $1}' f", 'cd "/a b" && ls # 注释 "rm"', 'X="a b" node app.js',
   "printf '%s\\n' a | sort", 'echo $(date) > t', 'while read -r l; do echo "$l"; done < in', "sh -c 'ls -la'", 'echo `pwd`'];
 // 第 29 条:这两条原在 unclearNo 里;命令词检查仍不认为认不准,但不是标准提交写法的 heredoc,「接受编辑」档执行前检查一律询问。
 const unclearNoHeredoc = ["cat > f <<'EOF'\n\"rm\" x\nEOF", 'cat <<-EOF\n\tbody\n\tEOF\nls'];
-check(`命令词认不准就问:${unclearYes.length} 条要确认、${unclearNo.length} 条不受影响、${unclearNoHeredoc.length} 条 heredoc 命令词不受影响但执行前检查询问`, () => {
+// r241 第三次安全复审:这条原在 unclearNo 里。命令词检查仍不认为认不准,但带 -exec 系参数的 find 一律算删除类(用户定「改用简单做法」,
+// 非删除的 find -exec 也要确认),执行前检查询问。
+const unclearNoFindExec = ["find . -name '*.js' -exec grep -l foo {} \;"];
+check(`命令词认不准就问:${unclearYes.length} 条要确认、${unclearNo.length} 条不受影响、${unclearNoHeredoc.length} 条 heredoc 命令词不受影响但执行前检查询问、${unclearNoFindExec.length} 条带 -exec 系参数的 find 命令词不受影响但执行前检查询问`, () => {
   for (const c of unclearYes) {
     assert.equal(m.bashCommandUnclear(c), true, `应认不准:${JSON.stringify(c)}`);
     assert.equal(m.isHookConfirmCommand('Bash', { command: c }), true, `执行前检查应拦:${JSON.stringify(c)}`);
@@ -137,6 +140,10 @@ check(`命令词认不准就问:${unclearYes.length} 条要确认、${unclearNo.
   for (const c of unclearNoHeredoc) {
     assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
     assert.equal(m.isHookConfirmCommand('Bash', { command: c }), true, `第 29 条:非标准写法的 heredoc,执行前检查应拦:${JSON.stringify(c)}`);
+  }
+  for (const c of unclearNoFindExec) {
+    assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('Bash', { command: c }), true, `r241 第三次复审:带 -exec 系参数的 find,执行前检查应拦:${JSON.stringify(c)}`);
   }
   assert.equal(m.bashCommandUnclear(undefined), true);
   const d = m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: { command: '"rm" f' } });
@@ -262,7 +269,8 @@ const hdNo = ["cat > a.sh <<'EOF'\necho $(date)\nEOF", "cat > README.md <<'EOF'\
 check(`第 20d 条 $( 与 heredoc(命令词检查):${hdYes.length} 条认不准、${hdNo.length} 条不受影响`, () => {
   for (const c of hdYes) {
     assert.equal(m.bashCommandUnclear(c), true, `应认不准:${JSON.stringify(c)}`);
-    assert.equal(m.isConfirmCommand('Bash', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
+    // r241(R225-3):标准写法(canonicalHeredocText 不为 null)弹卡不再强制确认,其余照旧
+    assert.equal(m.isConfirmCommand('Bash', B(c)), m.canonicalHeredocText(c) === null, `弹卡强制确认与否:${JSON.stringify(c)}`);
   }
   for (const c of hdNo) {
     assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
@@ -272,7 +280,7 @@ check(`第 20d 条 $( 与 heredoc(命令词检查):${hdYes.length} 条认不准�
 // r225 9.10 第 29 条(取代第 26 条的通用 heredoc 正文剔除):「接受编辑」档执行前检查只对标准的多行提交说明写法放行 heredoc ——
 // 整条命令是 <前缀>"$(cat <<'D' + 正文 + D + )"<后缀> 时,"$(cat <<'D' … )" 整段换成占位双引号串,再做文件破坏、删除闭集、认不准判定;
 // 不是标准写法、命令里任何位置出现 <<(<<< 除外;引号、注释、算术里的也算)一律询问。弹卡时的强制确认(isConfirmCommand)与命令词检查
-// 相对提交 8c4aa3b7d 不放宽:标准写法照旧按 20d 认不准。
+// 相对提交 8c4aa3b7d 不放宽:标准写法照旧按 20d 认不准。r241(R225-3)起弹卡时的强制确认改对 confirmText 判,标准写法不再强制确认;命令词检查不变。
 const ASK = { decision: 'ask', forcedConfirm: true, reason: m.HOOK_REASON_CONFIRM_DELETE };
 const hookAsk = (c) => m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: B(c) });
 const MSG = "fix: handle edge case )\n\nrun $(rm x) later\nrm stale\nuse `y` here\ndon't panic";
@@ -308,7 +316,8 @@ check(`第 29 条 heredoc 只认标准写法:${canonNo.length} 条标准写法�
     assert.equal(m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: input }), null, `接受编辑档不表态:${JSON.stringify(c)}`);
     assert.equal(input.command, c, '换占位只用于判定,交给命令行的命令不变');
     assert.equal(m.bashCommandUnclear(c), true, `命令词检查相对 8c4aa3b7d 不放宽(20d):${JSON.stringify(c)}`);
-    assert.equal(m.isConfirmCommand('Bash', B(c)), true, `弹卡时的强制确认相对 8c4aa3b7d 不放宽:${JSON.stringify(c)}`);
+    // r241(R225-3):卡片强制确认改对 confirmText 判,标准写法不再强制确认(卡上恢复「始终允许」,命令行仍询问)
+    assert.equal(m.isConfirmCommand('Bash', B(c)), false, `r241:标准写法弹卡不再强制确认:${JSON.stringify(c)}`);
   }
   assert.equal(m.NATIVE_AUTO_DELETE.test(canonNo[0]), true, '换占位前,正文行首的 rm stale 会命中删除闭集');
   for (const c of canonDelete) { // 第 30 条 b 项起首词不是 git、gh 的不再算标准写法(原断言「是标准写法」);首词为 git 的同类用例见第 30 条一节
@@ -324,10 +333,10 @@ check(`第 29 条 heredoc 只认标准写法:${canonNo.length} 条标准写法�
     assert.equal(m.isConfirmCommand('Bash', B(c)), true, `弹卡应强制确认:${JSON.stringify(c)}`);
   }
   for (const c of hereString) assert.equal(hookAsk(c), null, `<<< 不是 heredoc:${JSON.stringify(c)}`);
-  const big = `git commit -m "$(cat <<'EOF'\n` + 'x ) $(y) `z`\n'.repeat(4000) + 'EOF\n)"'; // 约 5.2 万字节,低于 64 KB 上限
-  const bigOther = "cat <<'EOF' > f\n" + 'x ) $(y) `z`\n'.repeat(4000) + 'EOF\nls';
-  const longHead = 'git commit ' + '"$(cat '.repeat(9000) + '\nEOF\n)"';
-  const longTabs = 'git commit -m "$(cat' + '\t'.repeat(60000) + "x<<'EOF'\nEOF\n)\"";
+  const big = `git commit -m "$(cat <<'EOF'\n` + 'x ) $(y) `z`\n'.repeat(1200) + 'EOF\n)"'; // 约 1.56 万字节,低于 16 KB 上限(r241 安全复审从 64 KB 降到 16 KB)
+  const bigOther = "cat <<'EOF' > f\n" + 'x ) $(y) `z`\n'.repeat(1200) + 'EOF\nls';
+  const longHead = 'git commit ' + '"$(cat '.repeat(2300) + '\nEOF\n)"';
+  const longTabs = 'git commit -m "$(cat' + '\t'.repeat(16000) + "x<<'EOF'\nEOF\n)\"";
   for (const [s, want] of [[big, false], [bigOther, true], [longHead, true], [longTabs, true]]) {
     const t0 = Date.now(); assert.equal(m.isHookConfirmCommand('Bash', B(s)), want); assert.ok(Date.now() - t0 < 500, `用时过长:${s.slice(0, 24)}…`);
   }
@@ -395,11 +404,15 @@ check(`第 31 条:a ${c31aNo.length} 条标准写法(正文含 rm -rf、删除)�
   for (const c of c31aAsk) {
     assert.equal(m.canonicalHeredocText(c), null, `不是标准写法:${JSON.stringify(c)}`);
     assert.deepEqual(hookAsk(c), ASK, `接受编辑档应 ask:${JSON.stringify(c)}`);
+    // r241:第 31 条反例在卡片强制确认、窄判据上同样命中(标准写法的定义只此一份,日后放宽会同时影响两处)
+    assert.equal(m.isConfirmCommand('Bash', B(c)), true, `r241:卡片仍强制确认:${JSON.stringify(c)}`);
+    assert.equal(m.isNarrowConfirmCommand('Bash', B(c)), true, `r241:窄判据仍命中:${JSON.stringify(c)}`);
   }
+  for (const c of c31aNo) assert.equal(m.isConfirmCommand('Bash', B(c)), false, `r241:标准写法(正文含 rm -rf)卡片不强制确认:${JSON.stringify(c)}`);
   for (const c of c31aPlain) assert.deepEqual(hookAsk(c), ASK, `对照:同样内容不用 heredoc 写也询问:${JSON.stringify(c)}`);
-  const longWords = 'git commit ' + 'a '.repeat(25000);
-  for (const [s, want] of [[HD(longWords + '-m ', 'x'), false], [HD(longWords, 'x'), true], [HD('git commit ' + "'a' ".repeat(12000), 'x'), true],
-    [HD("git commit '" + 'a '.repeat(25000) + '-m ', 'x'), true]]) {
+  const longWords = 'git commit ' + 'a '.repeat(8000); // 16 KB 上限以内(r241 安全复审从 64 KB 降到 16 KB)
+  for (const [s, want] of [[HD(longWords + '-m ', 'x'), false], [HD(longWords, 'x'), true], [HD('git commit ' + "'a' ".repeat(4000), 'x'), true],
+    [HD("git commit '" + 'a '.repeat(8000) + '-m ', 'x'), true]]) {
     const t0 = Date.now(); assert.equal(m.isHookConfirmCommand('Bash', B(s)), want, s.slice(0, 24)); assert.ok(Date.now() - t0 < 500, `用时过长:${s.slice(0, 24)}…`);
   }
   for (const c of c31bYes) {

@@ -211,7 +211,7 @@ function BackgroundAgentsSection({ stoppingPid, onStop }) {
         </select>
         <div className="text-[10px] text-ink-faint font-body leading-snug mt-1">
           {permMode === 'acceptEdits'
-            ? '文件编辑自动执行，其余请求仍会询问（询问期间代理处于等待状态）。'
+            ? '文件编辑自动执行。删除类命令执行前以权限卡出现在界面上，标记为「后台代理」，5 分钟内未应答按拒绝；其余请求仍会询问（询问期间代理处于等待状态）。'
             : `${permMode === 'plan' ? '代理只做调研与计划，不写文件。' : '每项操作都要你确认。'}授权请求会以权限卡出现在界面上，标记为「后台代理」；5 分钟内未应答按拒绝处理。`}
         </div>
       </div>

@@ -14,6 +14,7 @@ import {
   workflowSnapshotPath, projectWorkflowSnapshot,
 } from '../utils/workflow-progress.js';
 import { dropPendingForSession } from './permissions.js';
+import { bgHookSettings, writeBgHookSettings, hooksOffReason } from '../utils/bg-hook-settings.js';
 import { readAgents, ownProbePids, invalidateCatalog } from '../services/native-catalog.js';
 
 const execFileP = promisify(execFile);
@@ -494,35 +495,24 @@ router.get('/agents/background', async (req, res) => {
   }
 });
 
-// ── 后台代理的权限应答通道(default 档)────────────────────────────────────
-// GUI 自带的 PermissionRequest hook:把后台代理的授权请求转成界面上的权限卡。
+// ── 后台代理的权限钩子(三档都挂,按档位不同)────────────────────────────────
+// GUI 自带的钩子脚本:「逐步确认」「规划」档挂 PermissionRequest,把授权请求转成界面上的权限卡;
+// 三档都挂 PreToolUse,档位处在「接受编辑」时删除类命令执行前先弹卡(r241,删除仍先问;派发后档位会变,所以三档都挂)。配置内容见 utils/bg-hook-settings.js。
 // 经 `--settings <file>` 挂上,不动用户的 ~/.claude/settings.json(实测 CLI 对
 // --settings 是【追加合并】,用户原有配置照常生效;哨兵见 checkSettingsMergeSentinel)。
-const HOOK_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', 'hooks', 'permission-request-hook.mjs');
-const BG_HOOK_SETTINGS = join(homedir(), '.claude-gui', 'bg-permission-hook.settings.json');
-
-// hook 的 command 是交给 shell 执行的字符串,路径带空格(如 "/…/claude gui/…")必须自己引。
-function shellQuote(s) {
-  const v = String(s);
-  return process.platform === 'win32' ? `"${v.replace(/"/g, '""')}"` : `'${v.replace(/'/g, "'\\''")}'`;
-}
-
 // 写成【稳定文件】而不是内联 JSON:claudeSpawn 的 Windows 分支会把内联 JSON 落成临时
-// 文件、并在**派发进程**退出时删掉,而真正跑代理的是另一个常驻 supervisor,之后再读就
-// 没了。稳定文件没有这个竞态,也方便排查。端口每次重写(GUI 可能落在 6677..6687)。
-async function writeBgHookSettings(port) {
-  const command = `${shellQuote(process.execPath)} ${shellQuote(HOOK_SCRIPT)} ${Number(port) || 6677}`;
-  const body = {
-    hooks: {
-      // matcher '*' = 所有工具(CLI 的匹配函数:matcher 缺省或 '*' 直接返回 true)。写明
-      // 而不是省略,免得日后有人以为它只对某几个工具生效。
-      // timeout 是 hook 允许阻塞的秒数 = 用户的应答窗口(hook 脚本自己在 295s 先超时吐 deny)。
-      PermissionRequest: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 300 }] }],
-    },
+// 文件、并在**派发进程**退出时删掉,而真正跑代理的是另一个常驻 supervisor,之后再读就没了。
+const HOOK_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', 'hooks', 'permission-request-hook.mjs');
+const BG_HOOK_DIR = join(homedir(), '.claude-gui');
+
+// 钩子用的 node 与脚本。测试用环境变量 CGUI_TEST_BG_HOOK_NODE / CGUI_TEST_BG_HOOK_SCRIPT 可换成指定路径(用来构造「不存在」),
+// 只在后端不是由桌面应用拉起(CGUI_TAURI 不为 1)时认。
+function bgHookRunner() {
+  const testable = process.env.CGUI_TAURI !== '1';
+  return {
+    node: (testable && process.env.CGUI_TEST_BG_HOOK_NODE) || process.execPath,
+    script: (testable && process.env.CGUI_TEST_BG_HOOK_SCRIPT) || HOOK_SCRIPT,
   };
-  await mkdir(dirname(BG_HOOK_SETTINGS), { recursive: true });
-  await writeFile(BG_HOOK_SETTINGS, JSON.stringify(body, null, 2), 'utf-8');
-  return BG_HOOK_SETTINGS;
 }
 
 // --settings 合并语义哨兵。实测(CLI 2.1.220)是追加合并:挂了 hook 的后台代理,job
@@ -551,16 +541,19 @@ async function checkSettingsMergeSentinel(sinceMs) {
   } catch {}
 }
 
-// 后台代理的权限档白名单。默认仍是 acceptEdits(不改变现有用户行为)。
+// 后台代理的权限档白名单。不带时为 acceptEdits(既有默认档);白名单外的值回 400,不再静默按 acceptEdits 派发(r241)。
 const BG_PERMISSION_MODES = new Set(['default', 'acceptEdits', 'plan']);
 
 // POST /api/agents/background/dispatch { cwd, prompt, model?, permissionMode? }
-// `claude --bg <prompt>`:派后台代理立即返回。permissionMode 默认 acceptEdits ——
-// 后台无人值守;选 default 时必须同时挂上 PermissionRequest hook,否则代理会卡在
-// 授权等待永不返回。绝不静默 bypass。
+// `claude --bg <prompt>`:派后台代理立即返回。permissionMode 不带时为 acceptEdits。三档都经 --settings 挂钩子:
+// 三档都挂 PreToolUse(档位处在「接受编辑」时删除先弹卡,没人点或界面没开按拒绝;派发后档位会变,所以三档都挂),
+// default / plan 另挂 PermissionRequest(否则代理会卡在授权等待永不返回)。绝不静默 bypass。
 router.post('/agents/background/dispatch', async (req, res) => {
   const { cwd, prompt, model, permissionMode } = req.body || {};
   if (typeof prompt !== 'string' || !prompt.trim()) return res.status(400).json({ error: 'prompt 必填' });
+  if (permissionMode != null && !BG_PERMISSION_MODES.has(permissionMode)) {
+    return res.status(400).json({ error: '后台代理的 permissionMode 只能是 default、acceptEdits、plan(不带时为 acceptEdits)' });
+  }
   // Windows cmd 注入守卫:r110 后 argv 每 token 各自带引号(winCmdSpawnSpec),元字符已不被 cmd
   // 解释,本守卫的原始依据(libuv 只给含空格的参数加引号)不再成立。作为纵深防御保留:引号层
   // 若被改坏,它仍能挡住无空格的注入形态;代价是无空格 prompt 含 `&|<>^` 会被拒。
@@ -575,11 +568,9 @@ router.post('/agents/background/dispatch', async (req, res) => {
   catch (e) { return res.status(400).json({ error: e.message }); }
   // 实测:--bg 与 -p 冲突(-p 不起 interactive 会话,agents 无法 attach)——prompt 必须
   // 走位置参数:`claude --bg '<task>'`。
-  const mode = BG_PERMISSION_MODES.has(permissionMode) ? permissionMode : 'acceptEdits';
-  // 只给用户主动选的 default / plan 挂 hook。acceptEdits 一个字不动 —— 它是既有默认档,
-  // 挂上会改变它的既有行为(GUI 没开时,原本"卡着等、可事后在终端 attach 应答"的请求
-  // 会变成立即拒绝)。注:acceptEdits 档下的非编辑类请求(Bash 等)照旧可能永久等待,
-  // 那是本批之外的老问题,现在至少能在监控面板看见"等待授权"。
+  const mode = permissionMode ?? 'acceptEdits';
+  // acceptEdits 只挂 PreToolUse、不挂 PermissionRequest:原生询问的请求(非删除的 Bash 等)照旧可能永久等待,
+  // 在监控面板显示「等待授权」;删除类命令由 PreToolUse 钩子先弹卡(用户定:没人点或界面没开按拒绝)。
   // model 过白名单:Windows cmd.exe /c 下无空格+含 & 的 model 会被当命令分隔执行(RCE 绕权限)。
   // 注:--bg 要求 prompt 走位置参数无法改 stdin,现实 prompt 多含空格会被 libuv 引用;model 是干净活口。
   const safeModel = safeModelArg(model);
@@ -589,9 +580,10 @@ router.post('/agents/background/dispatch', async (req, res) => {
   // winCmdLineBudget 里:量的是引号展开后交给 CreateProcess 的那条命令行,不是 prompt 原长。
   // 直执行的 .exe / 无扩展名 shim 走 CreateProcess(上限 32767 且超限显式报错)(r111 沿用
   // 口径,未在 Windows 真机复验),不设门。
-  // 量的是**最终**那条 argv:hook 档的 --settings 路径是模块常量(writeBgHookSettings 写的
-  // 就是它),可以先入账再落文件 —— 被拒时不留孤儿 settings 文件。
-  const hookArgs = mode !== 'acceptEdits' ? ['--settings', BG_HOOK_SETTINGS] : [];
+  // 量的是**最终**那条 argv:--settings 的文件名由配置内容算出(bgHookSettings 是纯计算),
+  // 可以先入账再落文件 —— 被拒时不留孤儿 settings 文件。端口取服务端真实监听端口。
+  const hookSettings = bgHookSettings({ mode, port: req.socket?.localPort, waitMs: process.env.CGUI_HOOK_TIMEOUT_MS, dir: BG_HOOK_DIR, ...bgHookRunner() });
+  const hookArgs = ['--settings', hookSettings.file];
   const budget = winCmdLineBudget(resolveClaude()?.path || '', [...args, ...hookArgs, ...modelArgs]);
   if (budget.over) {
     return res.status(400).json({ error: `Windows 上后台代理的提示词经 cmd.exe 传递,展开后的命令行 ${budget.length} 字符(原文 ${prompt.trim().length} 字符),超过上限 ${budget.limit};请缩短提示词或改用会话内发送` });
@@ -602,12 +594,18 @@ router.post('/agents/background/dispatch', async (req, res) => {
   if (budget.newline) {
     return res.status(400).json({ error: 'Windows 上经 cmd.exe 传递的提示词不能含换行(cmd.exe 会在换行处截断整条命令行);请改成单行,或改用会话内发送' });
   }
-  if (mode !== 'acceptEdits') {
-    // 挂不上 hook 就不派:这两档没有应答通道 = 代理必然卡在授权等待永不返回,
-    // 那正是本通道要消灭的静默失败,不能"降级"成它。
-    try { args.push('--settings', await writeBgHookSettings(req.socket?.localPort)); }
-    catch (e) { return res.status(500).json({ error: `无法写入授权 hook 配置(${e.message});已取消派发` }); }
+  // 「接受编辑」档的删除确认靠 PreToolUse 钩子;设置里关了钩子时钩子根本不运行,删除会直接执行 —— 不按这一档派发。
+  if (mode === 'acceptEdits') {
+    // 检查本身出错同样不派发(偏严),也免得异常从 async 路由漏出去把请求挂住。
+    const off = await hooksOffReason({ cwd: dir, home: homedir() }).catch((e) => `设置检查出错:${e?.message || e}`);
+    if (off) {
+      return res.status(409).json({ error: `无法确认钩子会运行(${off}):「接受编辑」档的删除确认靠钩子,已取消派发;请改用「逐步确认」档,或在设置里打开钩子后重试` });
+    }
   }
+  // 挂不上钩子就不派:「逐步确认」「规划」档没有应答通道 = 代理必然卡在授权等待永不返回;
+  // 「接受编辑」档的删除会不问就执行。都不能"降级"成没有钩子。
+  try { args.push('--settings', await writeBgHookSettings(hookSettings)); }
+  catch (e) { return res.status(500).json({ error: `无法写入授权 hook 配置(${e.message});已取消派发` }); }
   args.push(...modelArgs);
   const dispatchedAt = Date.now();
   try {
@@ -627,7 +625,7 @@ router.post('/agents/background/dispatch', async (req, res) => {
     if (!done.timedOut && done.code !== 0) {
       return res.status(500).json({ error: (errOut || out || `claude --bg 退出码 ${done.code}`).trim().slice(0, 1000) });
     }
-    if (mode !== 'acceptEdits') setTimeout(() => { checkSettingsMergeSentinel(dispatchedAt); }, 3000).unref();
+    setTimeout(() => { checkSettingsMergeSentinel(dispatchedAt); }, 3000).unref();
     res.json({ ok: true, mode, output: out.trim().slice(0, 2000), ...(done.timedOut ? { note: '派发进程未在 20s 内退出,代理可能仍已启动' } : {}) });
   } catch (err) {
     res.status(500).json({ error: err.message });
