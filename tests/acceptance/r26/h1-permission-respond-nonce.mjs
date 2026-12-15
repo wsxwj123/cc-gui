@@ -84,7 +84,7 @@ try {
     const legit = await fetch(`${BASE}/api/permissions/respond/${id}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ decision: 'allow', nonce }),
+      body: JSON.stringify({ decision: 'allow', nonce, userConfirmed: true }),
     });
     assert.equal(legit.status, 200, 'H1: 带正确 nonce 的合法 respond 必须照常工作');
     await sleep(200);
