@@ -515,11 +515,11 @@ function readSseBlock(block, junkLimit = Infinity) {
 
 // 透传时的打码(r240 安全审计重要 1;安全复审 R240-8 推广到流里任何位置的块)。
 const NORMAL_EVENT_TYPES = new Set(['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop', 'ping']);
-// JSON 里转义写法的不可见字符(\u0001、\u200b 等,与 cleanMessageText 删掉的是同一批):去掉后再查凭证,被它们隔开的
-// 凭证在命令行显示时会连成一片。
-const INVISIBLE_ESCAPE_RE = /\\u(?:000[0-8b-fB-F]|001[0-9a-fA-F]|007[fF]|00[89][0-9a-fA-F]|200[b-fB-F]|202[a-eA-E]|206[6-9]|[fF][eE][fF][fF])/g;
+// 查凭证前先还原 JSON 里的 \uXXXX 与 \/ 转义:命令行解析后显示的是还原后的字符(整段写成 \u0073k-… 的凭证、
+// 被 \u200b 这类不可见字符隔开的凭证,显示时都会连成一片);还原后再按出口的清理规则去掉不可见字符。
+const JSON_U_ESCAPE_RE = /\\u([0-9a-fA-F]{4})/g;
 function textHasSecret(text, secrets) {
-  const t = cleanMessageText(text.replace(INVISIBLE_ESCAPE_RE, '').replace(/\\\//g, '/'));
+  const t = cleanMessageText(text.replace(JSON_U_ESCAPE_RE, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/\\\//g, '/'));
   return redactSecrets(t, secrets) !== t;
 }
 // 透传时的一个事件块(latin1 字节串,不含分隔的空行)。返回 null 表示原样转发;{ block } 是打码后的整块(文字,按 UTF-8 写出);

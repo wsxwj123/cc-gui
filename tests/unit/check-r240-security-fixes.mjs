@@ -394,6 +394,20 @@ const errMsg = (r) => JSON.parse(r.buf.toString('utf8')).error.message;
   ok();
 }
 
+// ── 复审第 4 条补充:整段写成 \uXXXX 转义的凭证(命令行显示时还原)────────────────────────────
+{
+  const esc = [...KEY].map((c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')).join('');
+  const START = ev('message_start', { type: 'message_start', message: { id: 'm4' } });
+  const r1 = await post(true, [START + PING + `event: error\ndata: {"type":"error","error":{"type":"api_error","message":"bad ${esc}"}}\n\n`]);
+  const tail = r1.buf.toString('utf8').slice((START + PING).length);
+  const d = firstData(tail);
+  assert.equal(d.error.message, 'bad ***', tail.slice(0, 120)); noWindows(JSON.stringify(d), KEY, '转义凭证'); ok();
+  // 键名里转义写法的凭证(逐值打码看不到):400 错误体走统一出口
+  const r2 = await post(false, [`{"type":"error","error":{"type":"invalid_request_error","message":"m","${esc}":1}}`], 'application/json', proxyPort, undefined, 400);
+  const b2 = JSON.parse(r2.buf.toString('utf8'));
+  assert.equal(r2.status, 400); assert.equal(b2.error.message, 'm'); noWindows(JSON.stringify(b2), KEY, '键名转义凭证'); ok();
+}
+
 console.log(`check-r240-security-fixes: ${n} assertion groups passed`);
 upstream.close();
 process.exit(0);
