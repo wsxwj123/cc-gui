@@ -333,3 +333,25 @@ export function sendUpstreamError(res, { status, message, type, noRetry = false,
     }
   } catch { /* 调用方已断开 */ }
 }
+
+// ── 两种「服务商回 200 但出错」的写出口(两个代理共用)。ctx:{ secrets, startedAt } ─────────────────
+// 「200 但不是回复」(第 3 类):502(命中额度类回 429)+ 别重试;message = 固定前缀 + 摘要。
+// raw:上游原文或已解析的对象;summaryOverride 给「流里只有注释」这类没有原文可摘的情形。
+export function sendNotReplyError(res, raw, ctx, summaryOverride) {
+  let obj = isPlainObject(raw) ? raw : null;
+  if (!obj && typeof raw === 'string' && raw.trim()[0] === '{') {
+    try { const j = JSON.parse(raw); if (isPlainObject(j)) obj = j; } catch {}
+  }
+  const summary = summaryOverride || summarizeUpstreamBody(raw, ctx.secrets);
+  const cls = classifyUpstreamError({ status: 502, message: summary, codes: extractUpstreamError(obj)?.codes ?? [], notReply: true, startedAt: ctx.startedAt });
+  sendUpstreamError(res, { status: cls.status, message: UNRECOGNIZED_PREFIX + summary, noRetry: cls.noRetry, secrets: ctx.secrets });
+}
+
+// 「200 但内容是错误」:obj 顶层带真值 error(整段 JSON、流里的数据行、聚合出的错误)。按格式表取原因与数字码:
+// 带 400-599 数字码的按该码归类,没有的回 502(额度类 429)+ 别重试。rewrite(上下文超限改写)只在最终状态不是 429 时用:
+// 某些中转把限流写成 too many tokens,改写会让命令行误触发压缩而非退避。
+export function sendOkBodyError(res, obj, ctx, rewrite) {
+  const hit = extractUpstreamError(obj) || { codeStatus: null, message: summarizeUpstreamBody(obj, ctx.secrets), codes: [] };
+  const cls = classifyUpstreamError({ status: hit.codeStatus ?? 502, message: hit.message, codes: hit.codes, notReply: hit.codeStatus === null, startedAt: ctx.startedAt });
+  sendUpstreamError(res, { status: cls.status, message: hit.message, noRetry: cls.noRetry, secrets: ctx.secrets, rewrite: cls.status === 429 ? undefined : rewrite });
+}

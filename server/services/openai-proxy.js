@@ -19,9 +19,8 @@ import { collectRealToolResultIds } from '../utils/tool-result-reconcile.js';
 import { normalizeOpenAIUsage } from '../utils/openai-usage.js';
 import { resolveUpstreamModel, noteModelFallback } from '../utils/model-fallback.js';
 import {
-  UNRECOGNIZED_PREFIX, SUMMARY_NO_DATA_LINES, isPlainObject, pickUpstreamMsg, summarizeUpstreamBody,
-  extractUpstreamError, reasonFromBodyText, classifyUpstreamError, sendUpstreamError, fetchFailureKind,
-  fetchFailureNoRetry, readCapped,
+  SUMMARY_NO_DATA_LINES, isPlainObject, pickUpstreamMsg, reasonFromBodyText, classifyUpstreamError, sendUpstreamError,
+  sendNotReplyError, sendOkBodyError, fetchFailureKind, fetchFailureNoRetry, readCapped,
 } from '../utils/upstream-errors.js';
 import { recordUsageIssue } from './usage-issue-log.js';
 
@@ -476,19 +475,6 @@ export async function probeUpstreamAuth(url, headers, model) {
     return { status: r.status, contentType: r.headers.get('content-type') || '', body: Buffer.concat(chunks).subarray(0, AUTH_PROBE_MAX_BYTES) };
   } catch { return null; } finally { clearTimeout(timer); }
 }
-// 401/403 给 CLI 加"别重试"(CLI 判状态码前先读 x-should-retry,否则 401 也重试 10 次);其余状态返回空对象。两个代理共 4 处调用。
-export function noRetryHeadersFor(status) {
-  return status === 401 || status === 403 ? { 'x-should-retry': 'false' } : {};
-}
-// 连接没建立 = 服务器没见过这个请求,不可能是它按 Key 判了错,不探测(也免得断网时每次白等 8 秒)。
-// export 仅供 anthropic-proxy.js 复用与 tests/unit 白盒单测,产品其它地方不调用。
-const CONNECT_PHASE_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT', 'EHOSTUNREACH', 'ENETUNREACH']);
-export function isConnectPhaseError(err) {
-  const codes = [err?.code, err?.cause?.code];
-  if (Array.isArray(err?.cause?.errors)) for (const e of err.cause.errors) codes.push(e?.code); // AggregateError:双栈连接失败
-  return codes.some((c) => CONNECT_PHASE_CODES.has(c));
-}
-
 // ── r178b / r240:第 3 类(上游 200 但根本不是回复)的摘要,以及所有上游报错的提取、归类、清理、打码与
 // 唯一错误出口,都在 utils/upstream-errors.js(两个代理共用)。
 // 流里不认识的内容最多累积这么多 UTF-16 码元:只为限住内存,摘要本身不再预截断。
@@ -574,7 +560,7 @@ function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, replayRaw) 
   // chunk:顶层带真值 error 的那一整块。还没发头 → 按归类表回非 200;已发 → 统一出口写 SSE error 事件后结束。
   const emitUpstreamError = (chunk) => {
     aborted = true;
-    sendOkBodyError(clientRes, chunk, ctx);
+    sendOkBodyError(clientRes, chunk, ctx, normalizeContextOverflow);
   };
 
   // Block bookkeeping. Index 0 reserved for text once it starts; tool calls get
@@ -729,12 +715,12 @@ function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, replayRaw) 
       noteLineFlags(buf.trim());
       if (unrecParts.length > 0) {
         aborted = true;
-        sendUnrecognized(clientRes, pickUnrecognizedSource(unrecParts.join('\n'), replayRaw), ctx);
+        sendNotReplyError(clientRes, pickUnrecognizedSource(unrecParts.join('\n'), replayRaw), ctx);
         return;
       }
       if (!sawData) {
         aborted = true;
-        sendUnrecognized(clientRes, '', ctx, sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined);
+        sendNotReplyError(clientRes, '', ctx, sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined);
         return;
       }
     }
@@ -800,30 +786,10 @@ function openAIToAnthropicMessage(json, model) {
   };
 }
 
-// 上游 HTTP 200 时的统一收尾(流式/非流式共用,retry 成功路径也走这里)。
-// A:中转站常在 200 下返 JSON 错误体(Content-Type 非 event-stream)——不能当流处理,
-// 读 JSON 有 .error 则按归类表回非 200 标准错误体(CLI 才透出上游 message);否则按非流式回复转换。
-// r178b:第 3 类(根本不是回复)回 502(命中额度类回 429)+ 别重试;message = 固定前缀 + 上游原文摘要。
-// summaryOverride 给流里「只有注释、没有任何数据行」这类没有原文可摘的情形。
+// 上游 HTTP 200 的两种出错(r240,写出口在 utils/upstream-errors.js):
+// · 200 但内容是错误(sendOkBodyError):中转站常在 200 下返 JSON 错误体,按归类表回非 200 标准错误体(CLI 才透出上游 message);
+// · 200 但不是回复(sendNotReplyError,r178b 第 3 类):502(命中额度类回 429)+ 别重试,message = 固定前缀 + 上游原文摘要。
 // 响应头已经发出时由统一出口退化成 SSE error 事件。
-function sendUnrecognized(clientRes, raw, ctx, summaryOverride) {
-  let obj = isPlainObject(raw) ? raw : null;
-  if (!obj && typeof raw === 'string' && raw.trim()[0] === '{') {
-    try { const j = JSON.parse(raw); if (isPlainObject(j)) obj = j; } catch {}
-  }
-  const summary = summaryOverride || summarizeUpstreamBody(raw, ctx.secrets);
-  const { status, noRetry } = classifyUpstreamError({ status: 502, message: summary, codes: extractUpstreamError(obj)?.codes ?? [], notReply: true, startedAt: ctx.startedAt });
-  sendUpstreamError(clientRes, { status, message: UNRECOGNIZED_PREFIX + summary, noRetry, secrets: ctx.secrets });
-}
-
-// r240:200 但内容是错误(整段 JSON、流里的数据行、非流式聚合出的错误)。按格式表取原因与数字码:
-// 带 400-599 数字码的按该码归类,没有数字码的回 502(额度类 429)并加别重试。上下文超限改写沿用旧口径:
-// 除 429 外都改写(某些中转把限流写成 too many tokens,改写会让 CLI 误触发压缩而非退避)。
-function sendOkBodyError(clientRes, obj, ctx) {
-  const hit = extractUpstreamError(obj) || { codeStatus: null, message: summarizeUpstreamBody(obj, ctx.secrets), codes: [] };
-  const cls = classifyUpstreamError({ status: hit.codeStatus ?? 502, message: hit.message, codes: hit.codes, notReply: hit.codeStatus === null, startedAt: ctx.startedAt });
-  sendUpstreamError(clientRes, { status: cls.status, message: hit.message, noRetry: cls.noRetry, secrets: ctx.secrets, rewrite: cls.status === 429 ? undefined : normalizeContextOverflow });
-}
 
 // 整段 JSON 是不是「回复的形状」:choices 非空数组,第一个元素是带 message 或 finish_reason 字段的对象。
 function isReplyShape(j) {
@@ -891,10 +857,10 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
     try { j = JSON.parse(payload); } catch { j = undefined; }
     take(j, payload);
   }
-  if (errorChunk) { sendOkBodyError(clientRes, errorChunk, ctx); return; }
+  if (errorChunk) { sendOkBodyError(clientRes, errorChunk, ctx, normalizeContextOverflow); return; }
   if (!sawData) {
-    if (unrec.length > 0) sendUnrecognized(clientRes, pickUnrecognizedSource(unrec.join('\n'), txt), ctx);
-    else sendUnrecognized(clientRes, '', ctx, sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined);
+    if (unrec.length > 0) sendNotReplyError(clientRes, pickUnrecognizedSource(unrec.join('\n'), txt), ctx);
+    else sendNotReplyError(clientRes, '', ctx, sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined);
     return;
   }
   const message = { role: 'assistant', content: text || null };
@@ -929,11 +895,11 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
     return;
   }
   // 规则 1:空响应体 → 第 3 类
-  if (!txt.trim()) { sendUnrecognized(clientRes, '', ctx); return; }
+  if (!txt.trim()) { sendNotReplyError(clientRes, '', ctx); return; }
   let j = null;
   try { j = JSON.parse(txt); } catch {}
   // 规则 2:带真值 error → 200 但内容是错误,按归类表(r240)
-  if (j && j.error) { sendOkBodyError(clientRes, j, ctx); return; }
+  if (j && j.error) { sendOkBodyError(clientRes, j, ctx, normalizeContextOverflow); return; }
   // 规则 3:回复的形状 → 第 1 / 2 类,照旧转换
   if (isReplyShape(j)) {
     clientRes.writeHead(200, { 'Content-Type': 'application/json' });
@@ -951,7 +917,7 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
     return;
   }
   // 规则 6:其余全部 → 第 3 类;已解析出的 JSON 对象直接交给摘要
-  sendUnrecognized(clientRes, isPlainObject(j) ? j : txt, ctx);
+  sendNotReplyError(clientRes, isPlainObject(j) ? j : txt, ctx);
 }
 
 // ── proxy server ──────────────────────────────────────────────────────────

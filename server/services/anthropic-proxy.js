@@ -16,7 +16,12 @@
 // Bound to 127.0.0.1 only — no auth, never exposed.
 
 import http from 'node:http';
-import { normalizeContextOverflow, probeUpstreamAuth, noRetryHeadersFor, isConnectPhaseError } from './openai-proxy.js';
+import { normalizeContextOverflow, probeUpstreamAuth } from './openai-proxy.js';
+import {
+  SUMMARY_NO_DATA_LINES, isPlainObject, summarizeUpstreamBody, extractUpstreamError, reasonFromBodyText, classifyUpstreamError,
+  statusForErrorType, parseJsonRedacted, finalizeMessage, sendUpstreamError, sendNotReplyError, sendOkBodyError,
+  fetchFailureKind, fetchFailureNoRetry, readCapped,
+} from '../utils/upstream-errors.js';
 import { isCountTokensRequest, estimateInputTokens, parseUpstreamCountTokens, COUNT_TOKENS_UPSTREAM_TIMEOUT_MS, recordCountTokensOutcome } from '../utils/context-tokens.js';
 import { collectRealToolResultIds } from '../utils/tool-result-reconcile.js';
 import { normalizeUserIdInBody } from '../utils/user-id-normalize.js';
@@ -289,6 +294,7 @@ function applyModelFallbackToBody(body, up) {
 }
 
 async function handle(req, clientRes) {
+  const startedAt = Date.now(); // r240:从代理收到请求起计时(超过 10 秒才决定回错误的,一律别重试)
   // 快照 upstream:整个请求生命周期只用这一份。否则回合在途(await fetch 前后)时
   // 用户切 provider 改了模块级 upstream → 同一请求可能被发到新 baseURL / 注入新 token。
   const up = upstream;
@@ -368,23 +374,34 @@ async function handle(req, clientRes) {
   if (req.headers['accept']) headers['accept'] = req.headers['accept'];
 
   const url = up.baseURL + req.url;
+  // r240:打码用的凭证 = 本次实际发出的 x-api-key 与 Authorization(去掉 Bearer)的值,再并入配置里的 Key;这里都是 authToken。
+  const ctx = { secrets: [up.authToken], startedAt };
+  const isMessagesPost = req.method === 'POST' && req.url.split('?')[0] === '/v1/messages';
+  let wantStream = false;
+  if (isMessagesPost) { try { wantStream = JSON.parse(String(body)).stream === true; } catch {} }
 
   let upstreamResp;
   // 连接超时:上游 TCP 连上却迟迟不吐响应头(错 baseURL/geo 卡/上游挂)时,无超时的 fetch
   // 会无限挂 → CLI 永久 "connecting" 无反馈(用户实报)。90s 到点 abort → 转 502。收到响应头
   // (fetch settle)即 clearTimeout,故正文流式不受影响(长回复不被切断)。
   const ac = new AbortController();
+  // r240:调用方断开(用户点停止、命令行退出)而响应还没结束时,中止对上游的请求与读取(含等首个事件、整体缓冲)。
+  let clientGone = false;
+  clientRes.on('close', () => {
+    if (clientRes.writableEnded) return;
+    clientGone = true;
+    ac.abort();
+  });
   const timer = setTimeout(() => ac.abort(), 90000);
   try {
     // 不跟随重定向:上游 3xx 会把带 authToken 的请求引到任意主机(密钥外泄/SSRF)。
-    // 3xx 状态按原逻辑透传回 CLI,由 CLI 报错。
     upstreamResp = await fetch(url, { method: req.method, headers, body, signal: ac.signal, redirect: 'manual' });
   } catch (err) {
-    // auth-probe:仅 POST /v1/messages,已连上上游后的网络错误(如 DeepSeek 对错 Key 大请求直接重置连接)
-    // 用同一把 Key 向固定路径发一次最小探测;自身 90s 超时(AbortError)与连接阶段错误不探测。
-    // finally 照旧清 90s 计时器:主 fetch 已结束,探测期间到点 abort 无副作用。
-    if (req.method === 'POST' && req.url.split('?')[0] === '/v1/messages'
-      && err?.name !== 'AbortError' && !isConnectPhaseError(err)) {
+    const kind = fetchFailureKind(err);
+    // auth-probe:仅 POST /v1/messages,收发途中连接被重置(如 DeepSeek 对错 Key 大请求直接重置连接)才用同一把 Key
+    // 向固定路径发一次最小探测;连接没建立(域名、证书、连接被拒或超时)、自身 90s 超时或调用方断开、
+    // 服务商读完请求后关连接(other side closed)都不探测。finally 照旧清 90s 计时器。
+    if (isMessagesPost && kind === 'reset' && !clientGone) {
       // model 取最终发给上游的 body(已过模型兜底映射与规范化)。
       let model;
       try { const m = JSON.parse(String(body)).model; if (typeof m === 'string') model = m; } catch {}
@@ -395,76 +412,30 @@ async function handle(req, clientRes) {
         'anthropic-version': req.headers['anthropic-version'] || '2023-06-01',
       };
       const probe = await probeUpstreamAuth(up.baseURL + '/v1/messages', probeHeaders, model);
-      if (probe) {
-        clientRes.writeHead(probe.status, { 'Content-Type': probe.contentType || 'application/json', 'Cache-Control': 'no-cache', ...noRetryHeadersFor(probe.status) });
-        clientRes.end(probe.body);
-        return;
-      }
+      if (probe) { respondErrorBody(clientRes, probe.status, probe.contentType || 'application/json', probe.body, false, ctx); return; }
     }
-    clientRes.writeHead(502, { 'Content-Type': 'application/json' });
-    clientRes.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'upstream fetch failed: ' + err.message } }));
+    // 域名解析失败、证书错误、请求发出后断开:重试无用 → 别重试;连接被拒、连接超时交给命令行重试(超过 10 秒的除外)。
+    const noRetry = fetchFailureNoRetry(kind) || classifyUpstreamError({ status: 502, startedAt }).noRetry;
+    sendUpstreamError(clientRes, { status: 502, message: 'upstream fetch failed: ' + (err?.message || ''), noRetry, secrets: ctx.secrets });
     return;
   } finally {
     clearTimeout(timer);
   }
 
-  // Mirror upstream status + content-type. Deliberately DON'T copy content-encoding:
+  // Mirror upstream content-type. Deliberately DON'T copy content-encoding:
   // fetch already decompressed the body, so re-advertising gzip would corrupt it.
   const ct = upstreamResp.headers.get('content-type') || 'application/json';
 
-  // 唯一的非透传例外(auto-compact 修复):上游 400/413 的 JSON 错误体,若 error.message
-  // 命中上下文超限特征,归一化为 CLI 可识别的 "prompt is too long: <原文>"(CLI 才会缩组
-  // 重试摘要请求,第三方 auto-compact 不再杀回合)。只收 400/413:某些中转 429 限流文案
-  // 含 "too many tokens",改写会让 CLI 误触发 compact 而非退避;其余状态码走下方流式透传,
-  // 字节不变。非 JSON / 非超限 / SSE 均不动。缓冲设 256KB 上限:坏网关可能回 MB 级 HTML
-  // 错误页,超限不解析,已缓冲部分+剩余流原样透传。
-  if ((upstreamResp.status === 400 || upstreamResp.status === 413) && !/event-stream/i.test(ct) && upstreamResp.body) {
-    const MAX_ERR_BODY = 256 * 1024;
-    const chunks = [];
-    let total = 0;
-    let overflow = false;
-    const reader = upstreamResp.body.getReader();
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(Buffer.from(value));
-        total += value.byteLength;
-        if (total > MAX_ERR_BODY) { overflow = true; break; }
-      }
-    } catch { /* 上游中断:把已收到的原样发回 */ }
-    clientRes.writeHead(upstreamResp.status, { 'Content-Type': ct, 'Cache-Control': 'no-cache' });
-    if (overflow) {
-      for (const c of chunks) clientRes.write(c);
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          clientRes.write(Buffer.from(value));
-        }
-      } catch { /* upstream aborted mid-stream */ }
-      clientRes.end();
-      return;
-    }
-    let out = Buffer.concat(chunks).toString('utf8');
-    try {
-      const j = JSON.parse(out);
-      const m = j?.error?.message;
-      if (typeof m === 'string') {
-        const norm = normalizeContextOverflow(m);
-        if (norm !== m) { j.error.message = norm; out = JSON.stringify(j); }
-      }
-    } catch { /* 非 JSON 错误体:原样透传 */ }
-    clientRes.end(out);
+  // r240:非 2xx 一律缓冲(最多 256KB,超出部分不读不转发)、打码,按归类表定状态与别重试(见 respondErrorBody)。
+  if (!upstreamResp.ok) {
+    const { buf, overflow } = await readCapped(upstreamResp.body);
+    respondErrorBody(clientRes, upstreamResp.status, ct, buf, overflow, ctx);
     return;
   }
-
-  // 上游 HTTP 401/403 带 x-should-retry:false,CLI 不再白等重试(不可能成功的鉴权错误)。
-  clientRes.writeHead(upstreamResp.status, { 'Content-Type': ct, 'Cache-Control': 'no-cache', ...noRetryHeadersFor(upstreamResp.status) });
-
+  // r240:POST /v1/messages 的 2xx 做内容检查(方案 2.5);其余端点(如 /v1/models)原样透传。
+  if (isMessagesPost) { await respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx); return; }
+  clientRes.writeHead(upstreamResp.status, { 'Content-Type': ct, 'Cache-Control': 'no-cache' });
   if (!upstreamResp.body) { clientRes.end(); return; }
-
-  // Stream the (already Anthropic-shaped) response straight through, SSE included.
   try {
     const reader = upstreamResp.body.getReader();
     for (;;) {
@@ -474,6 +445,177 @@ async function handle(req, clientRes) {
     }
   } catch { /* upstream aborted mid-stream */ }
   clientRes.end();
+}
+
+// r240:服务商的错误体(非 2xx,或鉴权探测得到的 401/403)。
+// 「error 是对象且带字符串 type」视为服务商的标准错误 JSON:逐值打码后原样转发(没有改动就发原字节,保留它自己的 type;
+// message 照样清理、截断,400/413 的上下文超限改写保留);其余(非 JSON、网页、没有 type 的 error)改写成标准错误体,
+// 原因按格式表取(网页与纯文本取摘要)。状态与别重试按归类表。overflow:读到 256KB 上限被截断,不按 JSON 解析。
+function respondErrorBody(clientRes, upstreamStatus, ct, buf, overflow, ctx) {
+  const text = buf.toString('utf8');
+  const parsed = overflow ? null : parseJsonRedacted(text, ctx.secrets);
+  const obj = parsed && isPlainObject(parsed.value) ? parsed.value : null;
+  const reason = (obj && extractUpstreamError(obj)) || reasonFromBodyText(text, ctx.secrets);
+  const cls = classifyUpstreamError({ status: upstreamStatus, message: reason.message, codes: reason.codes, startedAt: ctx.startedAt });
+  // 只收 400/413(真超限状态码):某些中转 429 限流文案含 "too many tokens",改写会让 CLI 误触发 compact 而非退避。
+  const rewrite = cls.status === 400 || cls.status === 413 ? normalizeContextOverflow : undefined;
+  if (obj && isPlainObject(obj.error) && typeof obj.error.type === 'string') {
+    let changed = parsed.changed;
+    if (typeof obj.error.message === 'string') {
+      const fin = finalizeMessage(obj.error.message, ctx.secrets, rewrite);
+      if (fin !== obj.error.message) { obj.error.message = fin; changed = true; }
+    }
+    try {
+      clientRes.writeHead(cls.status, { 'Content-Type': /json/i.test(ct) ? ct : 'application/json', 'Cache-Control': 'no-cache', ...(cls.noRetry ? { 'x-should-retry': 'false' } : {}) });
+      clientRes.end(changed ? JSON.stringify(obj) : buf);
+    } catch { /* 调用方已断开 */ }
+    return;
+  }
+  sendUpstreamError(clientRes, { status: cls.status, message: reason.message, noRetry: cls.noRetry, secrets: ctx.secrets, rewrite, headers: { 'Cache-Control': 'no-cache' } });
+}
+
+// SSE 正文里各事件的 data(多行 data 按换行拼接)。final 为 false 时最后一块可能还没收全,不算。
+function sseDataEvents(text, final) {
+  const blocks = text.split(/\r?\n\r?\n/);
+  if (!final) blocks.pop();
+  const out = [];
+  for (const b of blocks) {
+    const data = [];
+    for (const line of b.split(/\r?\n/)) if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+    if (data.length) out.push(data.join('\n'));
+  }
+  return out;
+}
+const parseOrUndefined = (s) => { try { return JSON.parse(s); } catch { return undefined; } };
+
+const FIRST_EVENT_MAX_BYTES = 64 * 1024; // 流式请求等首个完整 data 事件:最多缓冲这么多
+const FIRST_EVENT_MAX_MS = 30000; // ……最多等这么久;超出就写头开始透传(退回改前的做法)
+const OK_BODY_MAX_BYTES = 16 * 1024 * 1024; // 整体缓冲上限:非流式回复正文通常在 1MB 以内,超出就把已缓冲部分与其余原样透传
+
+// r240 方案 2.5:POST /v1/messages 的 2xx 内容检查。按请求的 stream 字段与正文首个非空白字符判断,不看 Content-Type
+// (命令行不看它,SSE 正文标成 JSON、纯文本或不标都能正常解析)。正常回复的字节原样发出。
+//   流式请求 + 正文像 SSE(首字符 e、d、:):等到首个完整 data 事件(64KB、30 秒内);是带字符串 type 的对象
+//     (含标准 error 事件,交给命令行按流内错误处理)→ 写头、写出缓冲、之后逐块透传;没有 type 但顶层有 error → 按归类表;
+//     其它对象、不能解析、首事件前流就结束 → 第 3 类。
+//   首字符 {(流式与非流式):整体缓冲;type 为 message → 原样发出;顶层有 error → 按归类表;其它 → 第 3 类。
+//   非流式请求 + SSE 正文:整体缓冲,任一 data 事件是错误(标准 type:error 按 error.type 定状态;顶层 error 按归类表)
+//     → 报错;没有错误事件 → 原样透传。
+//   空体(含 204)、<、其它 → 第 3 类。读正文中途失败 → 已收到的照旧发回(与改前一样)。
+async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
+  const status = upstreamResp.status;
+  const reader = upstreamResp.body ? upstreamResp.body.getReader() : null;
+  const decoder = new TextDecoder();
+  const chunks = [];
+  let total = 0;
+  let text = '';
+  let ended = !reader;
+  let failed = false;
+  let pending = null;
+  // 读下一块进缓冲。deadline(时间戳)先到时返回 'timeout',那一次读留在 pending 里,透传时接着用。
+  const readMore = async (deadline) => {
+    if (ended) return 'end';
+    pending ??= reader.read();
+    let timer;
+    try {
+      const res = await (deadline === undefined ? pending
+        : Promise.race([pending, new Promise((r) => { timer = setTimeout(() => r(null), Math.max(0, deadline - Date.now())); })]));
+      if (res === null) return 'timeout';
+      pending = null;
+      if (res.done) { ended = true; text += decoder.decode(); return 'end'; }
+      const b = Buffer.from(res.value);
+      chunks.push(b);
+      total += b.length;
+      text += decoder.decode(b, { stream: true });
+      return 'data';
+    } catch {
+      pending = null; ended = true; failed = true; return 'end';
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const passThrough = async () => {
+    try {
+      clientRes.writeHead(status, { 'Content-Type': ct, 'Cache-Control': 'no-cache' });
+      for (const c of chunks) clientRes.write(c);
+      chunks.length = 0;
+      if (!ended) {
+        for (;;) {
+          const res = await (pending ?? reader.read());
+          pending = null;
+          if (res.done) break;
+          clientRes.write(Buffer.from(res.value));
+        }
+      }
+    } catch { /* 上游中途断开或调用方已断开 */ }
+    try { clientRes.end(); } catch {}
+  };
+  const stopReading = () => { if (!ended && reader) reader.cancel().catch(() => {}); ended = true; };
+
+  let first = '';
+  for (;;) {
+    const m = /\S/.exec(text);
+    if (m) { first = m[0]; break; }
+    if (ended || total > FIRST_EVENT_MAX_BYTES) break;
+    await readMore();
+  }
+  if (failed) { await passThrough(); return; }
+  const sseLike = first === 'e' || first === 'd' || first === ':';
+
+  if (wantStream && sseLike) {
+    const deadline = Date.now() + FIRST_EVENT_MAX_MS;
+    for (;;) {
+      if (failed) { await passThrough(); return; }
+      const events = sseDataEvents(text, ended);
+      if (events.length > 0) {
+        const j = parseOrUndefined(events[0]);
+        if (isPlainObject(j) && typeof j.type === 'string') { await passThrough(); return; }
+        stopReading();
+        if (isPlainObject(j) && j.error) sendOkBodyError(clientRes, j, ctx);
+        else sendNotReplyError(clientRes, text, ctx);
+        return;
+      }
+      if (ended) {
+        sendNotReplyError(clientRes, text, ctx, /(^|\n)\s*data:/.test(text) ? undefined : SUMMARY_NO_DATA_LINES);
+        return;
+      }
+      if (total > FIRST_EVENT_MAX_BYTES || await readMore(deadline) === 'timeout') { await passThrough(); return; }
+    }
+  }
+
+  // 其余情形整体缓冲(最多 16MB)
+  while (!ended && total <= OK_BODY_MAX_BYTES) await readMore();
+  if (failed) { await passThrough(); return; }
+  if (total > OK_BODY_MAX_BYTES) {
+    if (first === '{' || sseLike) { await passThrough(); return; }
+    stopReading();
+    sendNotReplyError(clientRes, text, ctx);
+    return;
+  }
+  if (!first) { sendNotReplyError(clientRes, '', ctx); return; }
+  if (first === '{') {
+    const j = parseOrUndefined(text);
+    if (isPlainObject(j) && j.type === 'message') { await passThrough(); return; }
+    if (isPlainObject(j) && j.error) { sendOkBodyError(clientRes, j, ctx); return; }
+    sendNotReplyError(clientRes, isPlainObject(j) ? j : text, ctx);
+    return;
+  }
+  if (sseLike) {
+    for (const d of sseDataEvents(text, true)) {
+      const j = parseOrUndefined(d);
+      if (!isPlainObject(j)) continue;
+      if (j.type === 'error') {
+        const hit = extractUpstreamError(j) || { message: summarizeUpstreamBody(j, ctx.secrets), codes: [] };
+        const cls = classifyUpstreamError({ status: statusForErrorType(isPlainObject(j.error) ? j.error.type : undefined), message: hit.message, codes: hit.codes, startedAt: ctx.startedAt });
+        sendUpstreamError(clientRes, { status: cls.status, message: hit.message, noRetry: cls.noRetry, secrets: ctx.secrets });
+        return;
+      }
+      if (typeof j.type !== 'string' && j.error) { sendOkBodyError(clientRes, j, ctx); return; }
+    }
+    // 没有错误事件:原样透传(中转对非流式请求强制回流式正文的情形,本轮不处理)
+    await passThrough();
+    return;
+  }
+  sendNotReplyError(clientRes, text, ctx);
 }
 
 export function startAnthropicProxy(port = ANTHROPIC_PROXY_PORT) {
