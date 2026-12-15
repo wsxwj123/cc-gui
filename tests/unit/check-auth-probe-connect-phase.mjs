@@ -1,4 +1,4 @@
-// 单测:auth-probe 白盒 —— isConnectPhaseError 判定、probeUpstreamAuth 读取上限/非 401 处理/不跟随跳转、
+// 单测:auth-probe 白盒 —— 探测与否的分类(r240 起用 utils/upstream-errors.js 的 fetchFailureKind,只有收发途中被重置才探测)、probeUpstreamAuth 读取上限/非 401 处理/不跟随跳转、
 // OpenAI 代理端到端(大请求被重置 → 探测 401 → message 截 500)。只用 127.0.0.1 临时端口假服务,不打外网。
 // 先把 HOME/USERPROFILE 指到临时空目录,再动态 import 代理模块(代理会按 HOME 读用户级 settings.json)。
 import fs from 'node:fs';
@@ -10,7 +10,8 @@ process.env.USERPROFILE = tmpHome;
 
 const assert = (await import('node:assert/strict')).default;
 const http = await import('node:http');
-const { isConnectPhaseError, probeUpstreamAuth, startOpenAIProxy, setOpenAIUpstream } = await import('../../server/services/openai-proxy.js');
+const { probeUpstreamAuth, startOpenAIProxy, setOpenAIUpstream } = await import('../../server/services/openai-proxy.js');
+const { fetchFailureKind } = await import('../../server/utils/upstream-errors.js');
 
 const listen = (handler) => new Promise((resolve) => {
   const srv = http.createServer(handler);
@@ -19,18 +20,19 @@ const listen = (handler) => new Promise((resolve) => {
 const baseOf = (srv) => `http://127.0.0.1:${srv.address().port}`;
 const servers = [];
 
-// a) isConnectPhaseError
+// a) fetchFailureKind:只有 'reset'(收发途中被重置、未知网络错误)才探测
 {
-  assert.equal(isConnectPhaseError({ code: 'ECONNREFUSED' }), true, 'a: err.code 命中');
-  assert.equal(isConnectPhaseError({ cause: { code: 'ENOTFOUND' } }), true, 'a: err.cause.code 命中');
+  assert.equal(fetchFailureKind({ code: 'ECONNREFUSED' }), 'connect', 'a: err.code 命中连接被拒');
+  assert.equal(fetchFailureKind({ cause: { code: 'ENOTFOUND' } }), 'dns', 'a: err.cause.code 命中域名解析失败');
   const agg = new AggregateError([{ code: 'EHOSTUNREACH' }, { code: 'ENETUNREACH' }], 'connect failed');
-  assert.equal(isConnectPhaseError({ cause: agg }), true, 'a: AggregateError errors 命中');
-  for (const code of ['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT']) {
-    assert.equal(isConnectPhaseError({ cause: { code } }), false, `a: ${code} 不得排除`);
+  assert.equal(fetchFailureKind({ cause: agg }), 'connect', 'a: AggregateError errors 命中');
+  assert.equal(fetchFailureKind({ cause: { code: 'UND_ERR_SOCKET' } }), 'closed', 'a: 服务商读完请求后关连接,不探测');
+  for (const code of ['ECONNRESET', 'EPIPE', 'ETIMEDOUT']) {
+    assert.equal(fetchFailureKind({ cause: { code } }), 'reset', `a: ${code} 应探测`);
   }
-  assert.equal(isConnectPhaseError(null), false, 'a: null');
-  assert.equal(isConnectPhaseError({}), false, 'a: 空对象');
-  assert.equal(isConnectPhaseError(new TypeError('fetch failed')), false, 'a: 无 cause');
+  assert.equal(fetchFailureKind(null), 'reset', 'a: null');
+  assert.equal(fetchFailureKind({}), 'reset', 'a: 空对象');
+  assert.equal(fetchFailureKind(new TypeError('fetch failed')), 'reset', 'a: 无 cause');
 }
 
 // b) probeUpstreamAuth
@@ -99,7 +101,8 @@ const servers = [];
   assert.equal(j.error.message.length, 500, 'c: message 截到 500');
 }
 
-// d) 接线:主请求 fetch 抛错后,连接阶段错误与 AbortError 不探测,其它网络错误才探测(两个代理各测)。
+// d) 接线:主请求 fetch 抛错后,只有收发途中被重置(ECONNRESET 等)才探测;连接阶段错误、AbortError、
+// 服务商读完请求后关连接(UND_ERR_SOCKET)都不探测(r240,两个代理各测)。
 // 换掉 globalThis.fetch:发往代理自身(127.0.0.1:<代理端口>)的放行给真 fetch;其余视为发往上游,
 // 记进 calls 并按脚本抛错或返回合成 Response。上游地址 http://upstream.invalid,不发真实网络请求。
 {
@@ -108,6 +111,7 @@ const servers = [];
   const connectErr = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) });
   const abortErr = () => new DOMException('This operation was aborted', 'AbortError');
   const socketErr = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }) });
+  const resetErr = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) });
   const auth401 = () => new Response('{"error":{"message":"Authentication Fails"}}', { status: 401, headers: { 'content-type': 'application/json' } });
   const minimalBody = JSON.stringify({ model: 'probe-model-1', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
 
@@ -151,6 +155,7 @@ const servers = [];
     const r1 = await runCase(port, {}, [throwing(connectErr)]);
     assert.equal(r1.calls.length, 1, `d/${name}/连接阶段错误: 上游调用应恰为 1 次(不探测),实际 ${r1.calls.length}: ${r1.calls.join(', ')}`);
     assert.equal(r1.status, 502, `d/${name}/连接阶段错误: 应回 502,实际 ${r1.status}`);
+    assert.equal(r1.shouldRetry, null, `d/${name}/连接阶段错误: 连接被拒交给命令行重试,不应带 x-should-retry,实际 ${r1.shouldRetry}`);
     assert.ok(messageOf(r1.text).startsWith('upstream fetch failed'), `d/${name}/连接阶段错误: message 应以 upstream fetch failed 开头,实际 ${r1.text}`);
 
     const r2 = await runCase(port, {}, [throwing(abortErr)]);
@@ -159,14 +164,22 @@ const servers = [];
     assert.ok(messageOf(r2.text).startsWith('upstream fetch failed'), `d/${name}/AbortError: message 应以 upstream fetch failed 开头,实际 ${r2.text}`);
 
     const r3 = await runCase(port, {}, [throwing(socketErr), auth401]);
-    assert.equal(r3.calls.length, 2, `d/${name}/UND_ERR_SOCKET: 上游调用应恰为 2 次(主请求+探测),实际 ${r3.calls.length}: ${r3.calls.join(', ')}`);
-    assert.equal(r3.status, 401, `d/${name}/UND_ERR_SOCKET: 探测得 401 应回 401,实际 ${r3.status} ${r3.text}`);
-    assert.equal(r3.shouldRetry, 'false', `d/${name}/UND_ERR_SOCKET: 应带 x-should-retry:false,实际 ${r3.shouldRetry}`);
+    assert.equal(r3.calls.length, 1, `d/${name}/UND_ERR_SOCKET: 上游调用应恰为 1 次(不探测),实际 ${r3.calls.length}: ${r3.calls.join(', ')}`);
+    assert.equal(r3.status, 502, `d/${name}/UND_ERR_SOCKET: 应回 502,实际 ${r3.status} ${r3.text}`);
+    assert.equal(r3.shouldRetry, 'false', `d/${name}/UND_ERR_SOCKET: 请求发出后断开应带 x-should-retry:false,实际 ${r3.shouldRetry}`);
+    assert.ok(messageOf(r3.text).startsWith('upstream fetch failed'), `d/${name}/UND_ERR_SOCKET: message 应以 upstream fetch failed 开头,实际 ${r3.text}`);
+
+    const r3b = await runCase(port, {}, [throwing(resetErr), auth401]);
+    assert.equal(r3b.calls.length, 2, `d/${name}/ECONNRESET: 上游调用应恰为 2 次(主请求+探测),实际 ${r3b.calls.length}: ${r3b.calls.join(', ')}`);
+    assert.equal(r3b.status, 401, `d/${name}/ECONNRESET: 探测得 401 应回 401,实际 ${r3b.status} ${r3b.text}`);
+    assert.equal(r3b.shouldRetry, 'false', `d/${name}/ECONNRESET: 应带 x-should-retry:false,实际 ${r3b.shouldRetry}`);
+    assert.equal(messageOf(r3b.text), 'Authentication Fails', `d/${name}/ECONNRESET: message 应为探测得到的原因,实际 ${r3b.text}`);
 
     if (name === 'anthropic') {
-      const r4 = await runCase(port, { method: 'GET', urlPath: '/v1/models' }, [throwing(socketErr)]);
+      const r4 = await runCase(port, { method: 'GET', urlPath: '/v1/models' }, [throwing(resetErr)]);
       assert.equal(r4.calls.length, 1, `d/anthropic/GET /v1/models: 非 POST /v1/messages 不探测,上游调用应恰为 1 次,实际 ${r4.calls.length}: ${r4.calls.join(', ')}`);
       assert.equal(r4.status, 502, `d/anthropic/GET /v1/models: 应回 502,实际 ${r4.status}`);
+      assert.equal(r4.shouldRetry, 'false', `d/anthropic/GET /v1/models: 收发途中被重置应带 x-should-retry:false,实际 ${r4.shouldRetry}`);
     }
   }
 }

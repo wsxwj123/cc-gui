@@ -66,7 +66,8 @@ const port = getProxyPort();
 
 mode = 'prestream';
 let r = await post(port);
-assert(r.status === 402, `prestream → 402 (got ${r.status})`);
+// r240:HTTP 402 属额度类,回 429 + x-should-retry:false
+assert(r.status === 429, `prestream 402 → 429 (got ${r.status})`);
 assert(/Insufficient Balance/.test(r.text) && !/\bupstream 402:/.test(r.text), 'prestream → clean message (C), no double-402 JSON');
 
 mode = 'json200';
