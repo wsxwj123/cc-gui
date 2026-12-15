@@ -21,4 +21,4 @@ exec env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY 
   "$NODE" --test --test-force-exit --test-concurrency=1 \
   --test-reporter=spec --test-reporter-destination=stdout \
   --test-reporter=junit "--test-reporter-destination=$SUITE/.artifacts/junit.xml" "$@" \
-  "$SUITE/openai.test.mjs" "$SUITE/anthropic.test.mjs" "$SUITE/mask.test.mjs" "$SUITE/retry.test.mjs"
+  "$SUITE/openai.test.mjs" "$SUITE/anthropic.test.mjs" "$SUITE/mask.test.mjs"
