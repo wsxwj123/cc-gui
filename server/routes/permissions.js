@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { randomUUID } from 'node:crypto';
 import { broadcast } from '../broadcast.js';
 import { isLocalReq } from '../services/auth.js';
+import { isNarrowConfirmCommand } from '../utils/perm-shared.js';
 
 const router = Router();
 
@@ -233,7 +234,7 @@ setInterval(() => {
 
 /**
  * POST /api/permissions/request   (called by the hook bridge)
- * Body: { toolName, toolInput, sessionId, cwd, hookEvent }
+ * Body: { toolName, toolInput, sessionId, cwd, hookEvent, bgAgent?, toolUseID? }
  * Response (held open): { decision: 'allow'|'deny', reason? }
  *
  * Server holds the HTTP response until the user clicks Allow/Deny in the
@@ -247,14 +248,25 @@ router.post('/permissions/request', (req, res) => {
     return res.status(403).json({ error: 'permission requests must originate locally' });
   }
   const id = randomUUID();
+  const toolName = req.body?.toolName || 'unknown';
+  const toolInput = req.body?.toolInput || {};
+  // r241:卡片的强制确认由服务端按 hookEvent 判,不采信请求体。来自 PreToolUse(后台代理「接受编辑」档执行前检查拦下的命令)
+  // 一律强制确认;来自 PermissionRequest(命令行原生询问)按窄判据重判。认不出的 hookEvent 按 PreToolUse 处理:
+  // 伪造成 PreToolUse 只会让卡更严,伪造成 PermissionRequest 得到的是同一份重判结果。
+  const hookEvent = req.body?.hookEvent === 'PermissionRequest' ? 'PermissionRequest' : 'PreToolUse';
+  const forcedConfirm = hookEvent === 'PreToolUse' || isNarrowConfirmCommand(toolName, toolInput);
+  const toolUseID = typeof req.body?.toolUseID === 'string' ? req.body.toolUseID.slice(0, 200) : '';
   const request = {
     id,
-    toolName: req.body?.toolName || 'unknown',
-    toolInput: req.body?.toolInput || {},
+    toolName,
+    toolInput,
     sessionId: req.body?.sessionId || null,
     cwd: req.body?.cwd || null,
-    hookEvent: req.body?.hookEvent || 'PreToolUse',
+    hookEvent,
     createdAt: Date.now(),
+    ...(toolUseID ? { toolUseID } : {}),
+    // 强制确认:卡上没有「始终允许」,会话白名单不代答,应答接口只认带 userConfirmed 的应答(与 requestPermission 同一个字段)。
+    ...(forcedConfirm ? { forcedConfirm: true } : {}),
     // 与 requestPermission 保持同构:越界路径透传给前端渲染越界卡。
     ...(typeof req.body?.blockedPath === 'string' && req.body.blockedPath ? { blockedPath: req.body.blockedPath } : {}),
     // bgAgent:请求来自后台代理(claude --bg 的 PermissionRequest hook)。前端据此
