@@ -131,14 +131,17 @@ try {
       '标题行在整文件回调里顺路收集(零额外 I/O),不要另开一遍读盘');
 
     const chat = readFileSync(join(root, 'server/routes/chat.js'), 'utf8');
-    const title = chat.slice(chat.indexOf("router.post('/chat/title'"), chat.indexOf('const childEnv = { ...process.env };'));
-    // r90:短路搬进 waitForAiTitle(先等原生几秒再决定要不要自己起进程),判据不变 ——
-    // 端点必须走它、它必须读 jsonl 的 ai-title,拿到就直接返回、不起 -p 子进程。
+    const titleAt = chat.indexOf("router.post('/chat/title'");
+    const title = chat.slice(titleAt, chat.indexOf('\n});\n', titleAt));
+    // r90:短路搬进 waitForAiTitle(先等原生几秒再决定要不要调原生起标题),判据不变 ——
+    // 端点必须走它、它必须读 jsonl 的 ai-title,拿到就直接返回、不再请求上游。
     assert.ok(/const aiTitle = await waitForAiTitle\(jsonlSid, TITLE_WAIT_NATIVE_MS\)/.test(title) && /if \(aiTitle\) return res\.json/.test(title),
-      '标题端点必须先看 jsonl 里 CLI 写好的 ai-title,有就直接返回,不起 -p 子进程');
+      '标题端点必须先看 jsonl 里 CLI 写好的 ai-title,有就直接返回,不再请求上游');
     assert.ok(/async function waitForAiTitle\([\s\S]*?readSessionTitles\(f\)[\s\S]*?t\?\.aiTitle/.test(chat),
       'waitForAiTitle 必须读 jsonl 的 ai-title 行');
-    assert.ok(/claudeSpawn\(titleArgs/.test(chat), '自建标题链路必须保留当回退(第三方 provider 未必写 ai-title)');
+    // r234:自建 `claude -p` 兜底已删;没有 ai-title 时改调会话进程的原生起标题,由命令行写进会话记录。
+    assert.ok(/slot\.query\.generateSessionTitle\(material, \{ persist: true \}\)/.test(title) && !/claudeSpawn\(titleArgs/.test(chat),
+      '没有 ai-title 时改调会话进程的原生起标题(persist:true 写进会话记录),不再自起 -p 子进程');
   }
 
   console.log('✓ check-rename-session: 标题追加语义 / 两字段独立 / 优先级链 / draft 降级 全部通过');

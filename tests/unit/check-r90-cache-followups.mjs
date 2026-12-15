@@ -3,9 +3,8 @@
 //
 //  ① MCP_CONNECTION_NONBLOCKING='false' 进第三方 env 包(慢 MCP 让 tools 数组在会话
 //     开头变形两次,每次冷启前两个请求各失配整段历史;假上游实测 82% → 99.9%)。
-//  ② 兜底标题(/api/chat/title)照抄 CLI 原生 generate_session_title 形态:零工具、
-//     无 MCP、不加载技能、自写短 system、小快档模型、<session> 转写、JSON 容错解析,
-//     并先等原生落盘的 ai-title 行;所有瘦身 flag 过 `--help` 探测门。
+//  ② 标题端点先等原生落盘的 ai-title 行;瘦身 flag 共用的 `--help` 探测门。r234 起自建 `claude -p`
+//     兜底标题已删(改调会话进程的原生起标题),它的参数 / 短 system / 解析 / 换模型重跑用例随之删除。
 //  ③ 输入预测三态:'auto' 下第三方关、官方开;显式设过就尊重。
 //
 // 原生标题落点(2.1.257 二进制 + 假上游实测):会话 jsonl 追加一行
@@ -40,9 +39,7 @@ const { snapshotFlagOn } = await import('../../server/utils/prompt-cache-env.js'
 const {
   // r104:resolveExcludeDyn 随「缓存优化」(--exclude-dynamic-system-prompt-sections)
   // 整套接线移除,这里不再 import(见 check-r104-remove-cache-opt.mjs 的 A8/B3)。
-  buildTitleArgs, parseTitleJson, resolveTitleModel, resolvePromptSuggestions,
-  decideTitle, waitForAiTitle, TITLE_SYSTEM_PROMPT,
-  TITLE_WAIT_NATIVE_MS, TITLE_FIRST_TIMEOUT_MS, TITLE_RETRY_TIMEOUT_MS,
+  resolvePromptSuggestions, waitForAiTitle, TITLE_WAIT_NATIVE_MS, TITLE_NATIVE_TIMEOUT_MS,
 } = await import('../../server/routes/chat.js');
 
 const chatSrc = readFileSync(join(root, 'server/routes/chat.js'), 'utf8');
@@ -123,7 +120,7 @@ check('B1-10 面板文案写清 MCP 键与它的代价', () => {
   assert.ok(/首条消息会等最慢的 MCP 连上/.test(panelSrc), '面板未写清代价');
 });
 
-// ── ② 标题:spawn 参数(零工具/无 MCP/短 system/探测门)────────────────────
+// ── ② `--help` 探测门(瘦身 flag 共用;标题的 spawn 参数用例随 r234 删除)────────────────────
 const FULL_HELP = [
   '  --tools <tools...>  Specify the list of available tools',
   '  --mcp-config <configs...>  Load MCP servers from JSON',
@@ -132,39 +129,7 @@ const FULL_HELP = [
   '  --system-prompt <prompt>  System prompt to use for the session',
   '  --system-prompt-snapshot <on|off>  Record the system prompt once',
 ].join('\n');
-const argPair = (args, flag) => { const i = args.indexOf(flag); return i === -1 ? undefined : args[i + 1]; };
 
-check('B2-1 全支持时:零工具 + 空 MCP + 不加载技能 + 自写短 system', () => {
-  _resetSnapFlagCache();
-  cliSupportsFlag('/probe/full', '--tools', () => FULL_HELP);   // 预热同一份 help 缓存
-  const args = buildTitleArgs({ claudePath: '/probe/full', model: 'deepseek-chat' });
-  assert.equal(args[0], '-p');
-  assert.ok(args.includes('--no-session-persistence'), '标题调用绝不能落盘成会话');
-  assert.equal(argPair(args, '--tools'), '', '工具列表必须为空(原生标题就是零工具,26 个工具 ≈ 64k 字符)');
-  assert.equal(argPair(args, '--mcp-config'), '{"mcpServers":{}}');
-  assert.ok(args.includes('--strict-mcp-config'), '不加 strict 时用户配置的 MCP 仍会被加载');
-  assert.ok(args.includes('--disable-slash-commands'));
-  assert.equal(argPair(args, '--system-prompt'), TITLE_SYSTEM_PROMPT);
-  assert.equal(argPair(args, '--model'), 'deepseek-chat');
-  assert.ok(!args.includes('--permission-mode'), '零工具时无权限面,plan 只往 system 多塞一段');
-});
-check('B2-2 退化【只】发生在探测真失败时:探测抛错 → 一个 flag 都不加,但仍能起标题', () => {
-  _resetSnapFlagCache();
-  // 显式注入抛错的 probe(而不是靠"路径不存在"这种间接条件):模拟老 CLI / 二进制跑不起来。
-  cliSupportsFlag('/probe/throws', '--tools', () => { throw new Error('ENOENT'); });
-  const args = buildTitleArgs({ claudePath: '/probe/throws', model: 'x' });
-  for (const f of ['--tools', '--mcp-config', '--strict-mcp-config', '--disable-slash-commands', '--system-prompt']) {
-    assert.ok(!args.includes(f), `${f} 未过探测门`);
-  }
-  assert.deepEqual(args, ['-p', '--no-session-persistence', '--model', 'x'], '探测失败时仍要能起标题(退化,不是失效)');
-  // 反面:同一路径换成能探到的 help,五个 flag 必须全回来 —— 否则"永远退化"也能骗过上面。
-  _resetSnapFlagCache();
-  cliSupportsFlag('/probe/throws', '--tools', () => FULL_HELP);
-  const ok = buildTitleArgs({ claudePath: '/probe/throws', model: 'x' });
-  for (const f of ['--tools', '--mcp-config', '--strict-mcp-config', '--disable-slash-commands', '--system-prompt']) {
-    assert.ok(ok.includes(f), `探测成功时 ${f} 必须加上`);
-  }
-});
 check('B2-9 探测命令经 claudeExecSpec:Windows 的 .cmd 走 cmd.exe /c', () => {
   // r110:.cmd 经 cmd.exe 改为 verbatim 引号(/d /s /c + 整行外层引号 + 每 token 引号),多返回 opts。
   assert.deepEqual(claudeExecSpec('C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd', ['--help'], 'win32'),
@@ -175,25 +140,6 @@ check('B2-9 探测命令经 claudeExecSpec:Windows 的 .cmd 走 cmd.exe /c', () 
   assert.deepEqual(claudeExecSpec('/usr/local/bin/claude', ['--help'], 'darwin'), { file: '/usr/local/bin/claude', args: ['--help'], opts: {} });
   assert.ok(/const spec = claudeExecSpec\(claudePath, \['--help'\]\);/.test(pceSrc),
     'defaultHelpProbe 必须经 claudeExecSpec,裸 execFile 在 Windows 上探不动');
-  assert.ok(/buildTitleArgs\(\{ claudePath: resolveClaude\(\)\?\.path/.test(chatSrc),
-    '探测目标必须与 claudeSpawn 同源(resolveUserClaude 在 Windows 对 .cmd 返 null)');
-});
-check('B2-3 只支持一部分 flag 时逐个门控', () => {
-  _resetSnapFlagCache();
-  const partial = '  --tools <tools...>  x\n  --disable-slash-commands  y';
-  cliSupportsFlag('/probe/partial', '--tools', () => partial);
-  const args = buildTitleArgs({ claudePath: '/probe/partial', model: '' });
-  assert.equal(argPair(args, '--tools'), '');
-  assert.ok(args.includes('--disable-slash-commands'));
-  assert.ok(!args.includes('--mcp-config'));
-  assert.ok(!args.includes('--strict-mcp-config'), 'strict 必须跟着 --mcp-config 一起,单独给它无意义');
-  assert.ok(!args.includes('--system-prompt'));
-  assert.ok(!args.includes('--model'), '空模型不传 --model(回落默认模型)');
-});
-check('B2-4 非法模型名不进 argv(cmd.exe 元字符注入面)', () => {
-  _resetSnapFlagCache();
-  cliSupportsFlag('/probe/full2', '--tools', () => FULL_HELP);
-  assert.ok(!buildTitleArgs({ claudePath: '/probe/full2', model: 'x&calc' }).includes('--model'));
 });
 check('B2-5 探测按二进制路径缓存整份 help(多个 flag 只跑一次子进程)', () => {
   _resetSnapFlagCache();
@@ -233,84 +179,6 @@ check('B2-10 只认选项列:描述正文里提到别的选项名不算支持', 
   assert.equal(cliSupportsFlag('/probe/alias', '--allowed-tools', () => aliases), true);
   _resetSnapFlagCache();
 });
-check('B2-8 短 system 不是抄的 CLI 内部提示(与原生的最长公共子串 < 25 字符)', () => {
-  // fixture 只存原生提示的 25 字符滑窗单向哈希(不存原文:那是 Anthropic 的内部提示)。
-  // 我方提示的任一 25 字符窗口命中该集合 ⇔ 与原生存在 ≥25 字符的逐字重合。
-  const fx = JSON.parse(readFileSync(join(root, 'tests/fixtures/native-title-prompt-shingles.json'), 'utf8'));
-  const K = fx.k, N = fx.hashLen;
-  const native = new Set(fx.shingles);
-  assert.ok(native.size > 2000, 'fixture 指纹数量异常,可能没生成全');
-  const hits = [];
-  for (let i = 0; i + K <= TITLE_SYSTEM_PROMPT.length; i += 1) {
-    const w = TITLE_SYSTEM_PROMPT.slice(i, i + K);
-    if (native.has(createHash('sha1').update(w).digest('hex').slice(0, N))) hits.push(w);
-  }
-  assert.deepEqual(hits, [], `与原生提示逐字重合 ≥${K} 字符的片段:${JSON.stringify(hits.slice(0, 3))}`);
-  // 哨兵:判据本身要能抓到重合,否则空数组是假绿。
-  const probe = 'You are naming a coding session so the user can pick it out of a long list of sessions.';
-  let probeHit = false;
-  for (let i = 0; i + K <= probe.length; i += 1) {
-    if (native.has(createHash('sha1').update(probe.slice(i, i + K)).digest('hex').slice(0, N))) { probeHit = true; break; }
-  }
-  assert.ok(probeHit, '哨兵:原生提示的开头必须被指纹集命中');
-});
-check('B2-7 短 system 遵守 argv 三条 Windows 约束(单行/纯 ASCII/无双引号)', () => {
-  assert.ok(!/[\r\n]/.test(TITLE_SYSTEM_PROMPT), '换行会让 cmd.exe 截断整条命令');
-  assert.ok(/^[\x20-\x7e]*$/.test(TITLE_SYSTEM_PROMPT), '非 ASCII 会被 cmd 码页破坏');
-  assert.ok(!TITLE_SYSTEM_PROMPT.includes('"'), '双引号会被 cmd 重解析');
-  assert.ok(TITLE_SYSTEM_PROMPT.length < 1500, `短提示膨胀到 ${TITLE_SYSTEM_PROMPT.length} 字符,瘦身目标(≤2k token)失守`);
-  assert.ok(/title/.test(TITLE_SYSTEM_PROMPT) && /JSON/.test(TITLE_SYSTEM_PROMPT), '必须要求只回 title 字段的 JSON');
-});
-
-// ── ② 标题:解析容错 ────────────────────────────────────────────────────
-check('B3-1 纯 JSON', () => {
-  assert.deepEqual(parseTitleJson('{"title":"Widget cache prefix"}'), { title: 'Widget cache prefix', json: true });
-});
-check('B3-2 thinking 段 + JSON(DeepSeek 实测形态)', () => {
-  const out = '让我想想这段会话在讲什么…\n\n{"title":"前缀缓存命中率"}';
-  assert.deepEqual(parseTitleJson(out), { title: '前缀缓存命中率', json: true });
-});
-check('B3-3 前后杂文 / 代码围栏包裹', () => {
-  assert.equal(parseTitleJson('```json\n{"title":"MCP blocking connect"}\n```').title, 'MCP blocking connect');
-  assert.equal(parseTitleJson('Here you go: {"title":"Session title"} hope that helps').title, 'Session title');
-  assert.equal(parseTitleJson('{"title":"Widget cache prefix"}3\n').title, 'Widget cache prefix', 'stdout 尾巴带杂字符也要能取到');
-});
-check('B3-4 标题里含转义双引号', () => {
-  assert.deepEqual(parseTitleJson('{"title":"MCP \\"slow\\" server"}'), { title: 'MCP "slow" server', json: true });
-});
-check('B3-5 非 JSON:原样交回并标 json:false(交给既有清洗与元话术兜底)', () => {
-  assert.deepEqual(parseTitleJson('缓存命中率排查'), { title: '缓存命中率排查', json: false });
-  assert.deepEqual(parseTitleJson('  '), { title: '', json: false });
-  assert.deepEqual(parseTitleJson(null), { title: '', json: false });
-});
-check('B3-7 看着像 JSON 却取不出 title:按失败处理,不把 JSON 字面量当标题', () => {
-  for (const bad of ['{"notitle":"x"}', '{"title":null}', '{"title":', '{"title":123}']) {
-    assert.deepEqual(parseTitleJson(bad), { title: '', json: false }, `${bad} 不该变成标题`);
-  }
-});
-check('B3-6 端点:先等原生 ai-title、<session> 转写、JSON 命中即跳过元话术', () => {
-  const title = chatSrc.slice(chatSrc.indexOf("router.post('/chat/title'"), chatSrc.indexOf('const childEnv = { ...process.env };'));
-  assert.ok(/await waitForAiTitle\(jsonlSid, TITLE_WAIT_NATIVE_MS\)/.test(title), '兜底必须先等原生落盘的 ai-title,否则短回合白起一个进程');
-  assert.ok(/<session>\\n\$\{sessionText\}\\n<\/session>/.test(title), 'user 消息未照抄原生的 <session> 转写');
-  assert.ok(/\.slice\(0, 1000\)/.test(title), '会话正文未按原生上限 1000 字符截断');
-  assert.ok(/parsed\.json && parsed\.title/.test(chatSrc), 'JSON 解析成功时必须跳过元话术启发式(会误杀长英文标题)');
-  assert.ok(/buildTitleArgs\(\{ claudePath: resolveClaude\(\)\?\.path \|\| '', model \}\)/.test(chatSrc), 'argv 未走 buildTitleArgs,或探测的不是实际 spawn 的二进制');
-});
-
-// ── ② 标题模型:小快档映射优先,读不到回退会话模型 ──────────────────────────
-check('B4-1 settings 有小快档映射就用它', () => {
-  writeSettings({ ANTHROPIC_BASE_URL: 'http://x', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'deepseek-chat' });
-  assert.equal(resolveTitleModel('deepseek-reasoner'), 'deepseek-chat');
-});
-check('B4-2 没配(官方渠道)就回退会话模型', () => {
-  writeSettings({});
-  assert.equal(resolveTitleModel('claude-sonnet-4-6'), 'claude-sonnet-4-6');
-});
-check('B4-3 小快档值非法时回退会话模型(不把注入串塞进 argv)', () => {
-  writeSettings({ ANTHROPIC_DEFAULT_HAIKU_MODEL: 'x&calc' });
-  assert.equal(resolveTitleModel('deepseek-chat'), 'deepseek-chat');
-});
-
 // ── ② 标题:先等原生 ai-title 的轮询行为 ────────────────────────────────
 await acheck('B3-8 轮询中途落盘的 ai-title 能捞到', async () => {
   const sid = '3c1f0000-1111-2222-3333-444444444444';
@@ -331,35 +199,6 @@ await acheck('B3-9 始终不写 → 预算内返回空串(不无限等)', async 
   assert.equal(await waitForAiTitle('00000000-0000-0000-0000-000000000000', 600, 200), '');
   const dt = Date.now() - t0;
   assert.ok(dt >= 500 && dt < 4000, `等待时长 ${dt}ms 不在预算附近`);
-});
-
-// ── ② 标题:小快档失败要换会话模型重跑一次 ──────────────────────────────
-// CLI 2.1.257 对不存在的模型打的是一句**没有 error 字样的人话**(真机抓到的原文):
-const MODEL_GONE_OUT = "There's an issue with the selected model (ghost-model-does-not-exist). "
-  + 'It may not exist or you may not have access to it. Run --model to pick a different model.\n';
-const FB = '第一条消息很长很长很长很长很长很长很长很长';
-check('B7-1 上游/模型报错 → ok=false(可重跑),标题退化成首条消息', () => {
-  assert.equal(decideTitle(MODEL_GONE_OUT, FB).ok, false,
-    '模型不可用这句没有 error 字样,旧正则漏判成「模型答了散文」→ 永远不换模型重跑');
-  assert.equal(decideTitle(MODEL_GONE_OUT, FB).title, FB.slice(0, 24));
-  assert.equal(decideTitle('Not logged in · Please run /login', FB).ok, false);
-  assert.equal(decideTitle('', FB).ok, false, '空输出(spawn 失败/超时)同样要重跑');
-});
-check('B7-2 拿到标题就不重跑(含答成散文的情况:换模型多半还是散文,不值第二次调用)', () => {
-  assert.deepEqual(decideTitle('{"title":"Widget cache prefix"}', FB), { title: 'Widget cache prefix', ok: true });
-  assert.equal(decideTitle('前缀缓存排查', FB).ok, true);
-  const meta = decideTitle('当前会话内容比较简单,请提供更多信息。', FB);
-  assert.equal(meta.ok, true, '散文不算失败(不重跑)');
-  assert.equal(meta.title, FB.slice(0, 24), '但散文仍要退化成首条消息');
-});
-check('B7-3 端点在小快档失败时用会话模型重跑一次(且只一次)', () => {
-  assert.ok(/let r = decide\(await runTitleOnce\(fastModel, TITLE_FIRST_TIMEOUT_MS\)\);/.test(chatSrc), '第一次必须用小快档模型');
-  assert.ok(/if \(!r\.ok && sessionModel && sessionModel !== fastModel\) \{\s*\n\s*r = decide\(await runTitleOnce\(sessionModel, TITLE_RETRY_TIMEOUT_MS\)\);/.test(chatSrc),
-    '缺「小快档失败 → 换会话模型重跑」:settings 里的 ANTHROPIC_DEFAULT_HAIKU_MODEL 若是残值,'
-    + '原生此时同样写不出 ai-title,用户彻底没标题');
-  // 防循环:重跑条件里必须有 sessionModel !== fastModel(相同就没有第二个候选可试)
-  assert.ok(/sessionModel !== fastModel/.test(chatSrc), '重跑没有防循环条件');
-  assert.equal((chatSrc.match(/runTitleOnce\(/g) || []).length, 2, '恰好两处调用(多于两次 = 可能循环重跑)');
 });
 
 // ── r90 复验:快照 flag 的空路径门 / 端点总预算 / 探测同源 ─────────────────
@@ -397,11 +236,11 @@ check('B8-3 面板显示口径 = 执行口径(同一个函数、同一个入参)
   assert.ok(/if \(snapshotFlagOn\(claudePath, resolveSnapshotOn\(\)\)\) \{/.test(chatSrc), 'spawn 处未走同一个门');
   assert.ok(/SDK 自带的 claude 运行/.test(panelSrc), '面板未说明「经 SDK 自带 CLI 运行」这一成因');
 });
-check('B8-4 标题端点总预算 ≤30s', () => {
-  assert.ok(TITLE_WAIT_NATIVE_MS + TITLE_FIRST_TIMEOUT_MS + TITLE_RETRY_TIMEOUT_MS <= 30000,
-    `等原生 ${TITLE_WAIT_NATIVE_MS} + 首次 ${TITLE_FIRST_TIMEOUT_MS} + 重跑 ${TITLE_RETRY_TIMEOUT_MS} > 30s`);
-  assert.ok(TITLE_RETRY_TIMEOUT_MS < TITLE_FIRST_TIMEOUT_MS, '重跑该比首次短(重跑只在首次快速报错后发生)');
-  assert.ok(/const timer = setTimeout\(\(\) => settle\(out\), timeoutMs\);/.test(chatSrc), '两次调用没有各自的超时');
+check('B8-4 标题端点总预算:接口约定最迟 15 秒内返回(等原生 + 原生起标题限时,留 1 秒读盘)', () => {
+  assert.ok(TITLE_WAIT_NATIVE_MS + TITLE_NATIVE_TIMEOUT_MS <= 14000,
+    `等原生 ${TITLE_WAIT_NATIVE_MS} + 原生起标题限时 ${TITLE_NATIVE_TIMEOUT_MS} > 14s`);
+  assert.ok(/withControlTimeout\(\s*Promise\.resolve\(\)\.then\(\(\) => slot\.query\.generateSessionTitle\(material, \{ persist: true \}\)\),\s*TITLE_NATIVE_TIMEOUT_MS,/.test(chatSrc),
+    '原生起标题必须限时:上游 500 时调用被底层退避重试、一直不返回');
 });
 check('B8-5 探测拿到的就是实际要执行的那个二进制(行为断言)', () => {
   // cliSupportsFlag 必须把 claudePath **原样**交给探测(= 缓存键与被执行的二进制同一个串),
@@ -414,9 +253,6 @@ check('B8-5 探测拿到的就是实际要执行的那个二进制(行为断言)
   assert.equal(claudeExecSpec(seen[0], ['--help']).file, process.platform === 'win32' && !/\.exe$/i.test(seen[0] || 'claude') ? 'cmd.exe' : (seen[0] || 'claude'),
     '探测命令的可执行文件与 claudeExecSpec 的结论不一致');
   _resetSnapFlagCache();
-  // 标题 spawn 处传的必须是 resolveClaude()?.path(与 claudeSpawn 同源),不是 resolveSdkClaude
-  // (后者在 Windows 对 .cmd 返 null,而 claudeSpawn 恰恰能经 cmd.exe 跑它)。
-  assert.ok(/buildTitleArgs\(\{ claudePath: resolveClaude\(\)\?\.path \|\| '', model \}\)/.test(chatSrc));
   assert.notEqual(typeof resolveSdkClaude, 'undefined');
 });
 check('B8-6 compatKey 的 suggest 存解析后的布尔(不是 auto 原值)', () => {

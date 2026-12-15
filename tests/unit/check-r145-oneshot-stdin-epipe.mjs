@@ -9,6 +9,7 @@
 // ② 源码(标题、上下文摘要):标题 prompt 被截到约 1KB,一次就进了管道缓冲,mac 上触发不了 EPIPE(Windows 管道
 //    写是异步的才会);上下文摘要要走完整的 compact-segment 预览(会话文件 + 分段),与这一行监听不成比例 ——
 //    这两处只做源码断言:spawn 后、write 前挂了 stdin 的 error 监听;!proc.pid 分支有 error 处理。
+// r234:会话标题不再起子进程(改调会话进程里命令行原生的起标题),标题的两条源码断言随之删除。
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, chmodSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -76,14 +77,11 @@ try {
     assert.deepEqual(uncaught, [], `出现未捕获异常:${uncaught.slice(0, 3).join(' | ')}`);
   });
 
-  console.log('F9 · 源码:标题 / 旁问 / 上下文摘要');
+  console.log('F9 · 源码:旁问 / 上下文摘要');
   const chatSrc = readFileSync(join(root, 'server', 'routes', 'chat.js'), 'utf8');
   const histSrc = readFileSync(join(root, 'server', 'routes', 'session-history.js'), 'utf8');
-  const title = sliceBetween(chatSrc, "router.post('/chat/title'", "\nrouter.");
   const btwBody = sliceBetween(chatSrc, "router.post('/chat/btw'", "\nrouter.");
   const summary = sliceBetween(histSrc, 'function generateSegmentSummary(', '\n}\n');
-  await check('标题:stdin 挂了 error 监听(在 write 之前)', () => assertStdinGuarded(title, '/chat/title'));
-  await check('标题:!proc.pid 分支有 error 处理', () => assertNoPidGuarded(title, '/chat/title'));
   await check('旁问:stdin 挂了 error 监听(在 write 之前)', () => assertStdinGuarded(btwBody, '/chat/btw'));
   await check('旁问:!proc.pid 分支有 error 处理', () => assertNoPidGuarded(btwBody, '/chat/btw'));
   await check('上下文摘要:stdin 挂了 error 监听(在 write 之前)', () => assertStdinGuarded(summary, 'generateSegmentSummary'));

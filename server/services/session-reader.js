@@ -632,6 +632,20 @@ function findFirstRealUser(head) {
 }
 
 /**
+ * 会话首条真实用户消息的全文(起标题的素材,POST /api/chat/title 用)。判据同列表的 firstPrompt:
+ * findFirstRealUser,只看头部 40 条记录(与列表同一窗口;只读到这里就关文件,大会话不整份扫)。
+ * compact 续接兜底返回的「（接续之前的对话）」是界面占位文字,不是用户说的话,不算。读不到、没有都返回 ''。
+ */
+export async function readFirstRealUserText(filePath) {
+  try {
+    const hit = findFirstRealUser(await parseJsonl(filePath, { limit: 40 }));
+    return hit && !hit.record.isCompactSummary ? hit.text : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
  * 续段回退标题:compact 链的根文件缺失(被清理)时,从续段回放区取第一条真实
  * 用户消息当标题。与 findFirstRealUser 的差异:额外跳过每个续段头部固定出现的
  * "This session is being continued" 接续说明、/compact 命令回声、中断占位——
