@@ -265,12 +265,14 @@ export function statusForErrorType(type) {
 // dns:域名查不到;cert:证书错误;connect:连接被拒 / 连接超时 / 不可达 / 解析临时失败;
 // closed:请求已完整发出,服务商关了连接(undici「other side closed」);reset:收发途中连接被重置等其余错误;
 // abort:自己的超时或调用方断开。dns / cert / closed / reset 重试无用(后两种还可能重复扣费)。
-const CONNECT_CODES = new Set(['ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN']);
+// ETIMEDOUT 只在 syscall 为 connect 时算连接超时;读写途中的 ETIMEDOUT 属于请求发出后断开。
+const CONNECT_CODES = new Set(['ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN']);
 const CERT_CODE_RE = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER|^ERR_TLS_|^ERR_SSL_/;
 function errorCodes(err) {
   const codes = [];
   for (let e = err, depth = 0; e && depth < 4; e = e.cause, depth++) {
-    if (typeof e.code === 'string') codes.push(e.code);
+    if (e.code === 'ETIMEDOUT' && e.syscall === 'connect') codes.push('CONNECT_ETIMEDOUT');
+    else if (typeof e.code === 'string') codes.push(e.code);
     if (Array.isArray(e.errors)) for (const x of e.errors) if (typeof x?.code === 'string') codes.push(x.code); // 双栈连接失败
   }
   return codes;
@@ -280,7 +282,7 @@ export function fetchFailureKind(err) {
   const codes = errorCodes(err);
   if (codes.includes('ENOTFOUND')) return 'dns';
   if (codes.some((c) => CERT_CODE_RE.test(c))) return 'cert';
-  if (codes.some((c) => CONNECT_CODES.has(c))) return 'connect';
+  if (codes.some((c) => CONNECT_CODES.has(c) || c === 'CONNECT_ETIMEDOUT')) return 'connect';
   if (codes.includes('UND_ERR_SOCKET')) return 'closed';
   return 'reset';
 }

@@ -163,6 +163,8 @@ const noWindows = (text, secret, label) => {
     [fe('ENOTFOUND'), 'dns', true], [fe('DEPTH_ZERO_SELF_SIGNED_CERT'), 'cert', true], [fe('CERT_HAS_EXPIRED'), 'cert', true],
     [fe('ERR_TLS_CERT_ALTNAME_INVALID'), 'cert', true], [fe('UNABLE_TO_VERIFY_LEAF_SIGNATURE'), 'cert', true],
     [fe('ECONNREFUSED'), 'connect', false], [fe('UND_ERR_CONNECT_TIMEOUT'), 'connect', false], [fe('EAI_AGAIN'), 'connect', false],
+    [Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT', syscall: 'connect' }) }), 'connect', false],
+    [Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('read ETIMEDOUT'), { code: 'ETIMEDOUT', syscall: 'read' }) }), 'reset', true],
     [fe('UND_ERR_SOCKET'), 'closed', true], [fe('ECONNRESET'), 'reset', true], [fe('EPIPE'), 'reset', true], [new TypeError('fetch failed'), 'reset', true],
     [new DOMException('aborted', 'AbortError'), 'abort', false],
     [Object.assign(new TypeError('fetch failed'), { cause: { errors: [{ code: 'ECONNREFUSED' }, { code: 'ECONNREFUSED' }] } }), 'connect', false],
