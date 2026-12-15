@@ -16,8 +16,11 @@ export const DANGEROUS_BASH = new RegExp(`${FILE_DESTROY_BASH.source}|${OTHER_DA
 // 前缀(9.10 第 20a 条):命令行 2.1.334「接受编辑」档放行判定(SA())先剥掉 timeout <时长>、time、nice、stdbuf、nohup、command、builtin、
 // noglob 与变量赋值,再看首词是不是 rm / rmdir;这里全部照剥,另加命令行不剥的 env、sudo、exec 与 --(并进闭集偏严)。前缀的选项写法
 // 认不全的(合并短选项、缩写长选项等)这条正则不命中,由下面的命令词检查(RUNNER_OPTS)按「认不准」询问。
+// 每段文字只许有一种切法(r241 安全审计致命 1):sudo 的选项若也吃单独的 --,「sudo --」就能按「sudo 带选项」与「sudo + 前缀 --」两种切法匹配,
+// 认不出时回溯随组数翻倍(约 290 字符卡十几分钟,同步判定卡死后端与钩子)。所以 sudo 的选项不吃单独的 --(它只作单独的前缀词);
+// 其余前缀词逐项核过没有重叠(单独的前缀词里只有 -- 以减号开头;stdbuf / timeout 的选项必带参数,不会与单独的前缀词互换)。
 const DELETE_PREFIX_WORDS = [
-  '[A-Za-z_][A-Za-z0-9_]*=\\S*', 'env', 'sudo(?:\\s+-\\S+)*', 'exec', 'nohup', 'noglob', 'builtin', '--',
+  '[A-Za-z_][A-Za-z0-9_]*=\\S*', 'env', 'sudo(?:\\s+-(?!-(?:\\s|$))\\S+)*', 'exec', 'nohup', 'noglob', 'builtin', '--',
   'command(?:\\s+-p+)*',
   'time(?:\\s+-p)?',
   'timeout(?:\\s+(?:--(?:foreground|preserve-status|verbose)|--(?:kill-after|signal)(?:=|\\s+)\\S+|-v|-[ks]\\s*\\S+))*(?:\\s+--)?\\s+\\d+(?:\\.\\d+)?[smhd]?',

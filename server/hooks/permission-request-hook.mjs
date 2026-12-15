@@ -18,12 +18,16 @@
  *      两个事件下退出码 2 都是拦下,命令行不解析 stdout;node 或脚本不存在由钩子命令外包的 `|| exit 2` 转成同一出口。
  * 等卡从本进程启动算起(命令行给钩子的时限也从起进程算):到点先中止对 GUI 的请求(服务端按连接关闭删挂起记录并撤卡)
  * 再拒绝。命令行时限(600 秒)到了会杀掉钩子,PreToolUse 被杀时工具照常执行,所以脚本必须先到点(上限 295 秒)。
+ * 判定在 Worker 线程里跑,限时 JUDGE_LIMIT_MS(r241 安全审计致命 1):判定是同步正则,若被构造的命令拖到很久,在主线程里跑会卡住
+ * 整个进程,上面的计时器都触发不了,命令行 600 秒后杀钩子、工具照常执行;放进 Worker 后主线程到点按出口②(退出码 2)拦下。
  *
  * r26-H1 说明:respond 端点已加一次性 nonce 鉴权(随 WS broadcast 下发给前端,
  * 详见 server/routes/permissions.js)。本 hook 【不受影响也无需改造】:它从不调用
  * /respond —— 它的应答通道是 /request 那条被服务端挂起的 HTTP 响应本身,裁决由
  * 前端(已持有 nonce)发起,经服务端 settle 后顺这条挂起的连接送回来。
  */
+
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 
 // 端口由派发方写进 hook 命令行(GUI 端口可能是 6677..6687 中的任意一个)。
 const PORT = process.argv[2] || process.env.CGUI_PORT || '6677';
@@ -33,6 +37,8 @@ const WAIT_MAX_MS = 295_000;
 const rawWait = Math.floor(Number(process.argv[3]) || Number(process.env.CGUI_HOOK_TIMEOUT_MS));
 const TIMEOUT_MS = rawWait > 0 ? Math.min(rawWait, WAIT_MAX_MS) : WAIT_MAX_MS;
 const STARTED_AT = Date.now() - Math.round(process.uptime() * 1000);
+// 判定限时:正常判定在毫秒级(64 KB 以内的命令),Worker 起线程与加载判定模块也在百毫秒内;超过这个时限只会是被构造的输入拖慢。
+const JUDGE_LIMIT_MS = 5_000;
 
 function emit(hookEventName, fields) {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName, ...fields } }));
@@ -105,6 +111,30 @@ async function onPermissionRequest(input) {
   });
 }
 
+/**
+ * 在 Worker 里跑执行前检查判据(本文件自己作 Worker 入口,见文件末尾)。返回 true / false;判定模块加载失败、判定抛错、
+ * 线程起不来或提前退出、超过 JUDGE_LIMIT_MS 都抛出,由调用方按出口②拦下。到点先结束 Worker(V8 能打断卡在正则里的线程,
+ * 实测 500 毫秒到点后 3 毫秒内退出);万一线程没停下,2 秒后强制以退出码 2 结束进程。
+ */
+function judgeInWorker(toolName, toolInput) {
+  return new Promise((resolve, reject) => {
+    let worker;
+    try { worker = new Worker(new URL(import.meta.url), { workerData: { toolName, toolInput } }); }
+    catch (e) { reject(new Error(`判定线程起不来:${e?.message || e}`)); return; }
+    const settle = (fn, v) => { clearTimeout(timer); worker.terminate().catch(() => {}); fn(v); };
+    const timer = setTimeout(() => {
+      settle(reject, new Error(`判定超过 ${JUDGE_LIMIT_MS / 1000} 秒`));
+      setTimeout(() => process.exit(2), 2_000).unref();
+    }, JUDGE_LIMIT_MS);
+    worker.once('message', (m) => {
+      if (m && typeof m.needsConfirm === 'boolean') settle(resolve, m.needsConfirm);
+      else settle(reject, new Error(m && typeof m.error === 'string' ? m.error : '判定线程的回传读不懂'));
+    });
+    worker.once('error', (e) => settle(reject, new Error(`判定出错:${e?.message || e}`)));
+    worker.once('exit', (code) => settle(reject, new Error(`判定线程提前退出(${code})`)));
+  });
+}
+
 async function onPreToolUse(input) {
   const toolName = input.tool_name;
   if (typeof toolName !== 'string' || !toolName) return fail('输入里没有工具名');
@@ -112,10 +142,9 @@ async function onPreToolUse(input) {
   if (toolName !== 'Bash' && toolName !== 'PowerShell') return;
   let needsConfirm;
   try {
-    const { isHookConfirmCommand } = await import('../utils/perm-shared.js');
-    needsConfirm = isHookConfirmCommand(toolName, input.tool_input);
+    needsConfirm = await judgeInWorker(toolName, input.tool_input);
   } catch (e) {
-    return fail(`判定模块加载失败:${e?.message || e}`);
+    return fail(e?.message || String(e));
   }
   if (!needsConfirm) return;
   const v = await askGui(bridgeBody(input, 'PreToolUse'));
@@ -133,4 +162,12 @@ const main = async () => {
   return fail(`不认识的钩子事件 ${String(input.hook_event_name).slice(0, 40)}`);
 };
 
-main().catch((e) => fail(`意外错误:${e?.message || e}`));
+if (isMainThread) {
+  main().catch((e) => fail(`意外错误:${e?.message || e}`));
+} else {
+  // Worker 入口:只做判定,结果回传主线程;判定抛错经 error 事件回到主线程。
+  let judge = null;
+  try { ({ isHookConfirmCommand: judge } = await import('../utils/perm-shared.js')); }
+  catch (e) { parentPort.postMessage({ error: `判定模块加载失败:${e?.message || e}` }); }
+  if (judge) parentPort.postMessage({ needsConfirm: judge(workerData.toolName, workerData.toolInput) === true });
+}

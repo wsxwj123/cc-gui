@@ -123,5 +123,44 @@ check('PowerShell 删除动词补 .Delete( 与 ::Delete(:执行前检查判据�
   }
 });
 
+// 安全审计致命 1:删除闭集正则的前缀里 sudo 的选项曾也吃单独的 --,「sudo --」有两种切法,认不出时回溯随组数翻倍。
+const PREFIX_WORDS_FOR_PERF = ['X=1', 'env', 'sudo', 'sudo -n', 'sudo --preserve-env', 'exec', 'nohup', 'noglob', 'builtin', '--', 'command', 'command -p',
+  'time', 'time -p', 'timeout 5', 'timeout -k 1 5', 'timeout -- 5', 'timeout --signal=TERM 5', 'nice', 'nice -n 1', 'nice -5', 'stdbuf', 'stdbuf -oL', 'stdbuf -o L'];
+const FOUR_JUDGES = ['isConfirmCommand', 'isHookConfirmCommand', 'isNarrowConfirmCommand', 'isDangerousCommand'];
+check('致命 1 性能:每个前缀词与 -- 组合重复 40 次(两种先后、两种包法),四个判定函数各 50 毫秒内返回', () => {
+  const slow = [];
+  for (const w of PREFIX_WORDS_FOR_PERF) {
+    for (const unit of [`${w} -- `, `-- ${w} `]) {
+      const body = unit.repeat(40);
+      for (const s of [`(${body}x)`, `A="(${body}x)" rm e.txt`, `${body}x`]) {
+        for (const f of FOUR_JUDGES) {
+          const t0 = performance.now();
+          m[f]('Bash', B(s));
+          const ms = performance.now() - t0;
+          if (ms >= 50) slow.push(`${f} ${Math.round(ms)}ms ${JSON.stringify(s.slice(0, 40))}`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(slow, []);
+});
+check('致命 1 审计原例(n = 34、40):四个判定函数各 50 毫秒内返回,结果不变(赋值之后的 rm 由命令词检查认出)', () => {
+  for (const n of [34, 40]) {
+    const s = `A="(${'sudo -- '.repeat(n)}x)" rm e.txt`;
+    for (const f of FOUR_JUDGES) {
+      const t0 = performance.now();
+      const r = m[f]('Bash', B(s));
+      assert.ok(performance.now() - t0 < 50, `${f} n=${n} 用时过长`);
+      if (f !== 'isDangerousCommand' && f !== 'isConfirmCommand') assert.equal(r, true, `${f} n=${n}`);
+    }
+  }
+});
+check('致命 1 改写后 sudo 与 -- 的组合照旧命中删除闭集(-- 只换了一种切法)', () => {
+  for (const c of ['sudo -- rm x', 'sudo -n -- rm x', 'sudo --preserve-env rm x', 'sudo -- -- rm x', '-- sudo -- rm x', 'sudo ---x rm y', 'env -- sudo -- rmdir d'])
+    assert.equal(m.NATIVE_AUTO_DELETE.test(c), true, c);
+  for (const c of ['sudo -- echo rm', 'sudo -- x rm'])
+    assert.equal(m.NATIVE_AUTO_DELETE.test(c), false, c);
+});
+
 if (failed) { console.log(`check-r241-perm-shared: ${failed} 项失败`); process.exit(1); }
 console.log('check-r241-perm-shared: 全部通过');

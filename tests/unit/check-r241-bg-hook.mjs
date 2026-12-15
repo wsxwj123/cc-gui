@@ -223,6 +223,29 @@ await check('C7 判定模块加载失败:退出码 2,不放行也不弹卡', asy
   assert.equal(r.code, 2); assert.equal(r.out, ''); assert.match(r.err, /判定模块加载失败/);
 });
 
+await check('C8 判定卡住(换成死循环的判定模块):5 秒到点按退出码 2 拦下,不输出 JSON、不弹卡', async () => {
+  const base = join(scratch, 'stuck');
+  mkdirSync(join(base, 'hooks'), { recursive: true }); mkdirSync(join(base, 'utils'), { recursive: true });
+  const copy = join(base, 'hooks', 'permission-request-hook.mjs'); copyFileSync(HOOK, copy);
+  writeFileSync(join(base, 'utils', 'perm-shared.js'), 'export function isHookConfirmCommand() { for (;;) {} }\n');
+  const before = (await pending()).length;
+  const t0 = Date.now();
+  const r = await runHook(pre('rm f.txt'), { script: copy });
+  const ms = Date.now() - t0;
+  assert.equal(r.code, 2); assert.equal(r.out, ''); assert.match(r.err, /判定超过 5 秒/);
+  assert.ok(ms >= 4500 && ms < 9000, `用时 ${ms} 毫秒`);
+  assert.equal((await pending()).length, before);
+});
+await check('C9 审计原例真跑钩子:判定很快返回,按命中转卡(赋值之后的 rm)', async () => {
+  const cmd = `A="(${'sudo -- '.repeat(34)}x)" rm e.txt`;
+  const t0 = Date.now();
+  const run = runHook(pre(cmd), { wait: 1500 });
+  const it = await waitPending((i) => i.toolInput?.command === cmd);
+  assert.ok(it, '没有挂起的卡'); assert.ok(Date.now() - t0 < 5000, '判定太慢');
+  const d = decisionOf((await run).out);
+  assert.equal(d.permissionDecision, 'deny');
+});
+
 console.log('D. 路由按 hookEvent 判强制确认');
 const post = (body) => { const c = new AbortController(); fetch(`${BASE}/api/permissions/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: c.signal }).catch(() => {}); return c; };
 await check('D1 PermissionRequest 按窄判据重判;PreToolUse 与认不出的 hookEvent 一律强制确认;请求体里的 forcedConfirm 不采信', async () => {
