@@ -26,6 +26,7 @@ const noWindows = (text, secret, label) => {
 const ev = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
 const errEv = (message, extra = {}) => ev('error', { type: 'error', error: { type: 'overloaded_error', message, ...extra } });
 const PING = ev('ping', { type: 'ping' });
+const SSE_CT = 'text/event-stream';
 
 // 假中转:按 reply 回状态、Content-Type 与分块正文(块是 Buffer 或字符串,块间隔 5ms)
 let reply = null;
@@ -34,7 +35,8 @@ const upstream = http.createServer((req, res) => {
   res.on('error', () => {}); // 代理超出上限后取消读取,之后的写入会失败
   req.on('end', async () => {
     res.writeHead(reply.status ?? 200, { 'content-type': reply.ct ?? 'text/event-stream' });
-    for (const c of reply.chunks) { res.write(c); await new Promise((r) => setTimeout(r, 5)); }
+    // gap 为 'tick' 时块间只让出一轮事件循环(代理在同一进程里,能逐块读到,块数多时不拖慢用例)
+    for (const c of reply.chunks) { res.write(c); await new Promise((r) => (reply.gap === 'tick' ? setImmediate(r) : setTimeout(r, 5))); }
     res.end();
   });
 });
@@ -43,8 +45,8 @@ setAnthropicUpstream({ baseURL: `http://127.0.0.1:${upstream.address().port}`, a
 const proxyPort = await startAnthropicProxy(0);
 setOpenAIUpstream({ baseURL: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: KEY, model: 'test-model' });
 const openaiPort = await startOpenAIProxy(0);
-const post = async (stream, chunks, ct, port = proxyPort) => {
-  reply = { chunks, ct };
+const post = async (stream, chunks, ct, port = proxyPort, gap) => {
+  reply = { chunks, ct, gap };
   const r = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-api-key': 'k', 'anthropic-version': '2023-06-01' },
@@ -246,6 +248,27 @@ const errMsg = (r) => JSON.parse(r.buf.toString('utf8')).error.message;
   const r2 = await post(true, [truncated], 'text/plain', openaiPort);
   const t2 = r2.buf.toString('utf8');
   assert.equal(r2.status, 200); assert.ok(t2.includes('前半') && !t2.includes('后半') && t2.includes('message_stop'), '回放截断后照常收尾'); ok();
+}
+
+// ── 复审第 2 条(R240-4):等首字符、首个事件时只扫新到的片段 ─────────────────────────────
+{
+  const spaces = Array.from({ length: 1024 }, () => Buffer.alloc(16 * 1024, ' ')); // 16MB 空白,分 1024 块
+  for (const stream of [false, true]) {
+    const t0 = Date.now();
+    const r = await post(stream, spaces, 'text/plain', proxyPort, 'tick');
+    const ms = Date.now() - t0;
+    assert.equal(r.status, 502); assert.equal(errMsg(r), UNRECOGNIZED_PREFIX + '响应体为空', `16MB 空白(stream=${stream})`);
+    assert.ok(ms < 1000, `16MB 空白分 1024 块(stream=${stream})耗时 ${ms}ms,应在 1 秒内`);
+  }
+  ok();
+  // 首个事件逐字节到达、块边界被拆开:照样认出并原样透传
+  const evs = ev('message_start', { type: 'message_start', message: { id: 'm1' } }) + PING;
+  const r1 = await post(true, [...Buffer.from(evs, 'utf8')].map((x) => Buffer.from([x])), SSE_CT, proxyPort, 'tick');
+  assert.equal(r1.status, 200); assert.ok(r1.buf.equals(Buffer.from(evs, 'utf8')), '逐字节到达原样透传'); ok();
+  // 单独 \r 断行的首个事件:照样认出(命令行三种行尾都认)
+  const crOnly = 'event: ping\rdata: {"type":"ping"}\r\r' + PING;
+  const r2 = await post(true, [crOnly], SSE_CT);
+  assert.equal(r2.status, 200); assert.ok(r2.buf.equals(Buffer.from(crOnly, 'utf8')), '单独 \\r 断行原样透传'); ok();
 }
 
 console.log(`check-r240-security-fixes: ${n} assertion groups passed`);

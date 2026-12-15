@@ -474,18 +474,6 @@ function respondErrorBody(clientRes, upstreamStatus, ct, buf, overflow, ctx) {
   sendUpstreamError(clientRes, { status: cls.status, message: reason.message, noRetry: cls.noRetry, secrets: ctx.secrets, rewrite, headers: { 'Cache-Control': 'no-cache' } });
 }
 
-// SSE 正文里各事件的 data(多行 data 按换行拼接)。final 为 false 时最后一块可能还没收全,不算。
-function sseDataEvents(text, final) {
-  const blocks = text.split(/\r?\n\r?\n/);
-  if (!final) blocks.pop();
-  const out = [];
-  for (const b of blocks) {
-    const data = [];
-    for (const line of b.split(/\r?\n/)) if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
-    if (data.length) out.push(data.join('\n'));
-  }
-  return out;
-}
 const parseOrUndefined = (s) => { try { return JSON.parse(s); } catch { return undefined; } };
 
 // SSE 的行尾(\r\n、\r、\n,命令行的解析器三种都认)与空行(两个行尾相连,分隔事件块)。只向前扫,不生成整段数组。
@@ -623,10 +611,13 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
 
   // 流式请求从收到响应头起最多等 30 秒(含等首个非空白字符);超时就写头开始透传(退回改前的做法)。
   const deadline = wantStream ? Date.now() + FIRST_EVENT_MAX_MS : undefined;
+  // 安全复审 R240-4:等首字符、首个事件时只扫新到的片段,不每收一块就重扫全文、重新切分。
   let first = '';
+  const nonSpace = /\S/g;
   for (;;) {
-    const m = /\S/.exec(text);
+    const m = nonSpace.exec(text);
     if (m) { first = m[0]; break; }
+    nonSpace.lastIndex = text.length; // 没找到时 lastIndex 会归零:下次从已查过的末尾接着查
     if (ended || total > OK_BODY_MAX_BYTES) break;
     if (await readMore(deadline) === 'timeout') { await passThrough(); return; }
   }
@@ -634,11 +625,19 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
   const sseLike = first === 'e' || first === 'd' || first === ':';
 
   if (wantStream && sseLike) {
+    let blockStart = 0; // text 里还没切出的那一块的开头
+    let searchFrom = 0; // 之前查到的位置:块边界最长 4 个字符,往回让 3 个,接上跨块的边界
     for (;;) {
       if (failed) { await passThrough(); return; }
-      const events = sseDataEvents(text, ended);
-      if (events.length > 0) {
-        const j = parseOrUndefined(events[0]);
+      let firstData = null;
+      for (let b; firstData === null && (b = nextBlockEnd(text, Math.max(blockStart, searchFrom - 3)));) {
+        firstData = readSseBlock(text.slice(blockStart, b.end)).data;
+        blockStart = b.next;
+      }
+      searchFrom = text.length;
+      if (firstData === null && ended && blockStart < text.length) firstData = readSseBlock(text.slice(blockStart)).data;
+      if (firstData !== null) {
+        const j = parseOrUndefined(firstData);
         if (isPlainObject(j) && typeof j.type === 'string') {
           // 首个事件是标准 error:先打码(只在打到码时改字节),再照旧透传
           if (j.type === 'error') chunks.splice(0, chunks.length, redactFirstErrorEvent(Buffer.concat(chunks), ctx.secrets));
