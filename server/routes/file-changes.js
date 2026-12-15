@@ -2,10 +2,11 @@ import { Router } from 'express';
 import { parseJsonl } from '../utils/jsonl-parser.js';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { join, dirname, relative, sep } from 'path';
+import { join, dirname, relative, sep, basename } from 'path';
 import { homedir } from 'os';
-import { stat, unlink, readdir } from 'fs/promises';
+import { stat, unlink } from 'fs/promises';
 import { resolveWorkspacePath } from '../utils/safe-path.js';
+import { listSubagentTranscripts } from '../services/subagent-usage.js';
 
 const execFileP = promisify(execFile);
 
@@ -280,21 +281,25 @@ router.get('/sessions/:sessionId/file-changes', async (req, res) => {
     const filePath = join(PROJECTS_DIR, projectHash, `${req.params.sessionId}.jsonl`);
     const records = await parseJsonl(filePath);
     const changes = extractFileChanges(records);
-    // 子代理(Task)的改动落在 <sid>/subagents/agent-*.jsonl,不在主 jsonl —— 漏掉
-    // 它们=派发出去的文件修改在审查面板完全隐身。每个子代理单独提取(忽略其内部
+    // 子代理(Task)的改动落在 <sid>/subagents/agent-*.jsonl,工作流起的子代理落在
+    // <sid>/subagents/workflows/wf_*/agent-*.jsonl,都不在主 jsonl —— 漏掉它们=派发出去的
+    // 文件修改在审查面板完全隐身。列举与用量统计共用 listSubagentTranscripts(两处位置都列,
+    // 只收 agent- 开头的普通文件,目录不存在时返回空)。每个子代理单独提取(忽略其内部
     // 回合划分),按时间戳归入主时间线的对应回合,带 subagent 字段标来源。
     try {
       const subDir = join(PROJECTS_DIR, projectHash, req.params.sessionId, 'subagents');
-      const files = (await readdir(subDir)).filter((f) => f.endsWith('.jsonl'));
-      if (files.length) {
+      const transcripts = await listSubagentTranscripts(subDir);
+      if (transcripts.length) {
         const turns = [];
         for (const c of changes) {
           if (!turns.length || turns[turns.length - 1].turnIndex !== c.turnIndex) {
             turns.push({ turnIndex: c.turnIndex, turnPrompt: c.turnPrompt, turnTs: c.turnTs });
           }
         }
-        for (const f of files) {
-          const subRecords = await parseJsonl(join(subDir, f)).catch(() => []);
+        for (const { filePath: transcriptPath } of transcripts) {
+          // 直属与工作流子代理同一取法:subagent = 文件名去掉 agent- 与 .jsonl,id 以文件名开头
+          const fileName = basename(transcriptPath);
+          const subRecords = await parseJsonl(transcriptPath).catch(() => []);
           for (const c of extractFileChanges(subRecords)) {
             const t = Date.parse(c.timestamp || '') || 0;
             let owner = null;
@@ -308,15 +313,15 @@ router.get('/sessions/:sessionId/file-changes', async (req, res) => {
               turnIndex: owner ? owner.turnIndex : 0,
               turnPrompt: owner ? owner.turnPrompt : '',
               turnTs: owner ? owner.turnTs : c.turnTs,
-              subagent: f.replace(/^agent-|\.jsonl$/g, ''),
-              id: `${f}:${c.id}`,
+              subagent: fileName.replace(/^agent-|\.jsonl$/g, ''),
+              id: `${fileName}:${c.id}`,
               // r228(接口 3.2.4):子代理改的文件命令行不存备份,恒为 null(子代理记录里即使有快照行也不认)
               messageUuid: null,
             });
           }
         }
       }
-    } catch { /* 无 subagents 目录 = 常态 */ }
+    } catch { /* 提取中的意外异常:已收集的条目照常返回(目录不存在时列举返回空,不走这里) */ }
     res.json(changes);
   } catch (err) {
     res.status(500).json({ error: err.message });

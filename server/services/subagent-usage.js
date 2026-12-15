@@ -67,7 +67,7 @@ export async function readAgentToolUseId(metaPath) {
 }
 
 /** 列出 `subagents/`(含 workflows/wf_*)下的子代理转写,带各自的 stat(bigint,给逐文件缓存认身份)。 */
-async function listSubagentTranscripts(dir) {
+export async function listSubagentTranscripts(dir) {
   const files = [];      // { filePath, metaPath, runId, st }
   const pushDir = async (d, runId) => {
     let entries;
