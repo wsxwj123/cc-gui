@@ -172,17 +172,21 @@ const important1Yes = ['unlink e.txt', 'cd sub && unlink e.txt', '/bin/unlink e.
   `find . -exec /bin/rm {} ${BS};`, `find . -exec ${BS}rm {} ${BS};`, `find . -exec 'rm' {} ${BS};`, 'find . -exec "/bin/rm" {} +', `find . -exec sudo rm {} ${BS};`,
   `find . -exec unlink {} ${BS};`, `find . -EXEC RM {} ${BS};`, 'coproc rm e.txt', 'coproc unlink e.txt', 'coproc sudo rm e.txt', 'X=1 coproc rm e.txt',
   'true && coproc rm e.txt'];
-const important1No = [`find . -name '*.js' -exec grep -l foo {} ${BS};`, `find . -exec echo rm {} ${BS};`, 'echo unlink e.txt', 'unlinked e.txt',
-  'npm run unlink-all', 'git rm --cached e.txt', 'coproc cat e.txt', 'ls -l -exec'];
+const important1No = ['echo unlink e.txt', 'unlinked e.txt', 'npm run unlink-all', 'git rm --cached e.txt', 'coproc cat e.txt', 'ls -l -exec'];
+// r241 第三次安全复审:这两条原在 important1No 里。带 -exec 系参数的 find 一律算删除类(用户定「改用简单做法」,非删除的 find -exec
+// 也要确认),改为四个判定函数都命中。
+const important1NowFindExec = [`find . -name '*.js' -exec grep -l foo {} ${BS};`, `find . -exec echo rm {} ${BS};`];
 check('重要 1:unlink、find … -exec rm、coproc rm 四个判定函数都命中;相近的非删除写法不命中', () => {
   for (const c of important1Yes) {
-    assert.equal(m.NATIVE_AUTO_DELETE.test(c), true, `删除闭集:${c}`);
+    // r241 第三次安全复审:find 的 -exec 系移出删除闭集正则(改由 bashFindExec 判),find 这几条不再断言正则,只看四个判定函数。
+    if (!/^find /i.test(c)) assert.equal(m.NATIVE_AUTO_DELETE.test(c), true, `删除闭集:${c}`);
     for (const f of FOUR_JUDGES) assert.equal(m[f]('Bash', B(c)), true, `${f}:${c}`);
   }
   for (const c of important1No) {
     assert.equal(m.NATIVE_AUTO_DELETE.test(c), false, `删除闭集不应命中:${c}`);
     for (const f of ['isNarrowConfirmCommand', 'isDangerousCommand', 'isHookConfirmCommand']) assert.equal(m[f]('Bash', B(c)), false, `${f}:${c}`);
   }
+  for (const c of important1NowFindExec) for (const f of FOUR_JUDGES) assert.equal(m[f]('Bash', B(c)), true, `第三次复审起命中 ${f}:${c}`);
 });
 check("重要 1:coproc 之后的命令词照常按认不准查(coproc 'rm' e.txt 窄判据命中;危险判断只看闭集与清单,不命中)", () => {
   assert.equal(m.isNarrowConfirmCommand('Bash', B("coproc 'rm' e.txt")), true);
@@ -252,8 +256,11 @@ const REVIEW2_ALL_FOUR = [
 const REVIEW2_UNCLEAR = [`find . -exec r${BS}m {} ${SEMI}`, `find . -exec r''m {} ${SEMI}`, `find . -exec "r"m {} ${SEMI}`, `find . -exec $'rm' {} ${SEMI}`,
   `find . -exec "$X" {} ${SEMI}`, 'find . -exec `which rm` {} +', `find . -exec sudo -E rm {} ${SEMI}`, "r''m e.txt", "$'rm' e.txt"];
 const REVIEW2_NO = ['git commit -m "fix -ok rm issue"', 'echo "see -exec rm docs"', 'grep -e "-execdir unlink" notes.md', 'find . -name x -print',
-  `find . -exec ls {} ${SEMI}`, 'find . -exec grep -l rm {} +', `find . -exec env -i ls {} ${SEMI}`, 'find . -name "x -exec rm" -print', 'busybox ls',
+  'find . -name "x -exec rm" -print', 'busybox ls',
   'doas -u root ls', 'setsid -f ls', 'caffeinate -t 5 ls', '/usr/bin/env ls', 'env -u rm ls'];
+// r241 第三次安全复审:这三条原在 REVIEW2_NO 里。带 -exec 系参数的 find 一律算删除类(非删除的 find -exec 也要确认,是用户接受的代价),
+// 改为四个判定函数都命中。
+const REVIEW2_NO_NOW_YES = [`find . -exec ls {} ${SEMI}`, 'find . -exec grep -l rm {} +', `find . -exec env -i ls {} ${SEMI}`];
 check('复审重要 2:复审列的绕过样例四个判定函数都命中', () => {
   const miss = [];
   for (const c of REVIEW2_ALL_FOUR) for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== true) miss.push(`${f}: ${c}`);
@@ -268,6 +275,9 @@ check('复审建议 1:引号里写的 -exec rm、find 之外的 -exec、清楚�
   const hit = [];
   for (const c of REVIEW2_NO) for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== false) hit.push(`${f}: ${c}`);
   assert.deepEqual(hit, []);
+  const miss = [];
+  for (const c of REVIEW2_NO_NOW_YES) for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== true) miss.push(`${f}: ${c}`);
+  assert.deepEqual(miss, [], '第三次复审起带 -exec 系参数的 find 一律命中');
 });
 check('复审重要 2 性能:find 分支与新增前缀命令的构造取上限长度,四个判定函数各 300 毫秒内', () => {
   const slow = [];

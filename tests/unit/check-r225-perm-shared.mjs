@@ -119,12 +119,15 @@ const unclearYes = ['"rm" f', "r''m f", '\\rm f', "$'rm' f", 'command rm f', 'en
   'cat <<E"O"F\nx\nEOF\n"rm" f', 'echo "abc', 'echo $(ls', 'sudo -u root ls', "env -S 'rm f'", 'nohup "rm" f &', 'time -p \\rm f', 'r\\\nm f', 'exec rm f',
   'command -p rm f', 'env -i FOO=1 rm f', 'echo "$(eval \\"rm\\" f)"', 'f() { "rm" x; }', 'echo ok\n"rm" f'];
 const unclearNo = ['ls -la', 'git status', 'mkdir d', 'echo x > f', 'git commit -m "fix: \\"x\\""', 'echo $((i * 2))',
-  '[ -f x ] && echo y', '[[ -d d ]] || mkdir d', 'for f in *.md; do wc -l "$f"; done', 'command -v git', 'FOO=$(pwd) make', "find . -name '*.js' -exec grep -l foo {} \;",
+  '[ -f x ] && echo y', '[[ -d d ]] || mkdir d', 'for f in *.md; do wc -l "$f"; done', 'command -v git', 'FOO=$(pwd) make',
   'bash scripts/build.sh', 'ls 2>&1 | head', 'echo a &> log', 'echo "$HOME" >> "out file"', "awk '{print $1}' f", 'cd "/a b" && ls # 注释 "rm"', 'X="a b" node app.js',
   "printf '%s\\n' a | sort", 'echo $(date) > t', 'while read -r l; do echo "$l"; done < in', "sh -c 'ls -la'", 'echo `pwd`'];
 // 第 29 条:这两条原在 unclearNo 里;命令词检查仍不认为认不准,但不是标准提交写法的 heredoc,「接受编辑」档执行前检查一律询问。
 const unclearNoHeredoc = ["cat > f <<'EOF'\n\"rm\" x\nEOF", 'cat <<-EOF\n\tbody\n\tEOF\nls'];
-check(`命令词认不准就问:${unclearYes.length} 条要确认、${unclearNo.length} 条不受影响、${unclearNoHeredoc.length} 条 heredoc 命令词不受影响但执行前检查询问`, () => {
+// r241 第三次安全复审:这条原在 unclearNo 里。命令词检查仍不认为认不准,但带 -exec 系参数的 find 一律算删除类(用户定「改用简单做法」,
+// 非删除的 find -exec 也要确认),执行前检查询问。
+const unclearNoFindExec = ["find . -name '*.js' -exec grep -l foo {} \;"];
+check(`命令词认不准就问:${unclearYes.length} 条要确认、${unclearNo.length} 条不受影响、${unclearNoHeredoc.length} 条 heredoc 命令词不受影响但执行前检查询问、${unclearNoFindExec.length} 条带 -exec 系参数的 find 命令词不受影响但执行前检查询问`, () => {
   for (const c of unclearYes) {
     assert.equal(m.bashCommandUnclear(c), true, `应认不准:${JSON.stringify(c)}`);
     assert.equal(m.isHookConfirmCommand('Bash', { command: c }), true, `执行前检查应拦:${JSON.stringify(c)}`);
@@ -137,6 +140,10 @@ check(`命令词认不准就问:${unclearYes.length} 条要确认、${unclearNo.
   for (const c of unclearNoHeredoc) {
     assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
     assert.equal(m.isHookConfirmCommand('Bash', { command: c }), true, `第 29 条:非标准写法的 heredoc,执行前检查应拦:${JSON.stringify(c)}`);
+  }
+  for (const c of unclearNoFindExec) {
+    assert.equal(m.bashCommandUnclear(c), false, `不应认不准:${JSON.stringify(c)}`);
+    assert.equal(m.isHookConfirmCommand('Bash', { command: c }), true, `r241 第三次复审:带 -exec 系参数的 find,执行前检查应拦:${JSON.stringify(c)}`);
   }
   assert.equal(m.bashCommandUnclear(undefined), true);
   const d = m.nativeModeHookDecision({ mode: 'acceptEdits', toolName: 'Bash', toolInput: { command: '"rm" f' } });
