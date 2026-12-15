@@ -64,8 +64,8 @@ const expectOn = (slotKey, wantKey, fields, want, opts) => {
 };
 
 // ── ① 纯函数:偏好类各一条 → defer ──
+// r237:effort 不再进兼容键(复用时经原生 applyFlagSettings 热切),不在偏好类里;下面原来拿 effort 举例的改用 append。
 const PREF_CASES = {
-  effort: () => [keyWith(), keyWith({ effort: 'high' })],
   append: () => [keyWith(), keyWith({ appendSystemPrompt: '多一段系统提示追加' })],
   suggest: () => [keyWith({ promptSuggestions: false }), keyWith({ promptSuggestions: true })],
   genui: () => [keyWith(), keyWith({ genui: false })],
@@ -77,11 +77,16 @@ for (const [field, make] of Object.entries(PREF_CASES)) {
     expectOn(a, b, [field], 'defer');
   });
 }
-check('偏好类:后台子代理 / kind 缺省(unknown)同样算活任务 → defer;五个偏好字段一起变 → defer', () => {
-  const [a, b] = PREF_CASES.effort();
-  expectOn(a, b, ['effort'], 'defer', { liveTasks: tasks(subagent(10 * 60_000)) });
-  expectOn(a, b, ['effort'], 'defer', { liveTasks: tasks({ kind: 'unknown', createdAt: NOW - 1000 }) });
-  const all = mutate(keyWith({ effort: 'high', appendSystemPrompt: 'x', promptSuggestions: true, genui: false }), (o) => { o.settingsFp = 'sha1-changed'; });
+check('r237:思考强度不进兼容键 → 只差强度的两个键相同,常驻开判 reuse', () => {
+  const a = keyWith(); const b = keyWith({ effort: 'high' });
+  assert.equal(b, a, '只差 effort 的两个键必须相同');
+  assert.equal(decide(a, b), 'reuse');
+});
+check('偏好类:后台子代理 / kind 缺省(unknown)同样算活任务 → defer;四个偏好字段一起变 → defer', () => {
+  const [a, b] = PREF_CASES.append();
+  expectOn(a, b, ['append'], 'defer', { liveTasks: tasks(subagent(10 * 60_000)) });
+  expectOn(a, b, ['append'], 'defer', { liveTasks: tasks({ kind: 'unknown', createdAt: NOW - 1000 }) });
+  const all = mutate(keyWith({ appendSystemPrompt: 'x', promptSuggestions: true, genui: false }), (o) => { o.settingsFp = 'sha1-changed'; });
   expectOn(keyWith(), all, Object.keys(PREF_CASES), 'defer');
 });
 
@@ -109,24 +114,24 @@ for (const [field, make] of Object.entries(GUARD_CASES)) {
 }
 check('偏好与护栏同时变 → close', () => {
   const k = keyWith();
-  expectOn(k, mutate(keyWith({ effort: 'high' }), (o) => { o.permEpoch += 1; }), ['effort', 'permEpoch'], 'close');
-  expectOn(keyWith({ workingDir: projDir('wt-a') }), keyWith({ workingDir: projDir('wt-b'), effort: 'high' }), ['cwd', 'effort'], 'close');
+  expectOn(k, mutate(keyWith({ appendSystemPrompt: 'x' }), (o) => { o.permEpoch += 1; }), ['append', 'permEpoch'], 'close');
+  expectOn(keyWith({ workingDir: projDir('wt-a') }), keyWith({ workingDir: projDir('wt-b'), appendSystemPrompt: 'x' }), ['append', 'cwd'], 'close');
   expectOn(k, mutate(keyWith({ acw: 200000 }), (o) => { o.settingsFp = 'sha1-changed'; }), ['acw', 'settingsFp'], 'close');
 });
 check('未知的新字段:有差异 → close;两边相同、只差偏好 → defer', () => {
   const k = keyWith();
   expectOn(k, mutate(k, (o) => { o.futureGuard = 1; }), ['futureGuard'], 'close');
-  expectOn(mutate(k, (o) => { o.futureGuard = 1; }), mutate(keyWith({ effort: 'high' }), (o) => { o.futureGuard = 1; }), ['effort'], 'defer');
+  expectOn(mutate(k, (o) => { o.futureGuard = 1; }), mutate(keyWith({ appendSystemPrompt: 'x' }), (o) => { o.futureGuard = 1; }), ['append'], 'defer');
 });
 check('会话常驻关(keepAlive:false):键相同 → defer;只差偏好 → defer;没有活任务 → close', () => {
   const k = keyWith();
   assert.equal(decide(k, k, { wantKeepAlive: false }), 'defer');
-  expectOn(k, keyWith({ effort: 'high' }), ['effort'], 'defer', { wantKeepAlive: false });
+  expectOn(k, keyWith({ appendSystemPrompt: 'x' }), ['append'], 'defer', { wantKeepAlive: false });
   assert.equal(decide(k, k, { wantKeepAlive: false, liveTasks: new Map() }), 'close');
   assert.equal(decide(k, k, { wantKeepAlive: false, liveTasks: tasks(shell(STALE_MS)) }), 'close');
 });
 check('没有活任务 / 陈旧登记 → close;陈旧与新鲜混着 → defer', () => {
-  const [a, b] = PREF_CASES.effort();
+  const [a, b] = PREF_CASES.append();
   assert.equal(decide(a, b, { liveTasks: new Map() }), 'close', '空 Map');
   // 直接调(辅助函数 decide 的缺省参数会把 undefined 换成一条活任务)
   assert.equal(decideIdleSlotReuse({ slotCompatKey: a, reuseKey: b, wantKeepAlive: true, liveTasks: undefined, now: NOW }), 'close', '没有 liveTasks');
@@ -148,7 +153,7 @@ check('回归:键相同且会话常驻开 → reuse(有没有后台任务都一�
   const k = keyWith();
   assert.equal(decide(k, k, { liveTasks: new Map() }), 'reuse');
   assert.equal(decide(k, k), 'reuse');
-  const b = keyWith({ effort: 'high' });
+  const b = keyWith({ appendSystemPrompt: 'x' }); // r237:effort 不进键,改用仍可延后的 append 造差异
   assert.equal(decideIdleSlotReuse({ slotCompatKey: k, reuseKey: b, wantKeepAlive: true, liveTasks: new Map([['t', { kind: 'shell', createdAt: Date.now() }]]) }), 'defer');
   assert.equal(decideIdleSlotReuse({ slotCompatKey: k, reuseKey: b, wantKeepAlive: true, liveTasks: new Map([['t', { kind: 'shell', createdAt: Date.now() - STALE_MS }]]) }), 'close');
 });
@@ -255,7 +260,8 @@ check('App 位置:读应答之后、"发送失败即抛错"之后、"孤儿流�
 check('chat.js:复用块经 decideIdleSlotReuse 判定;configDeferred 只以条件展开进复用应答', () => {
   const chat = readFileSync(join(ROOT, 'server', 'routes', 'chat.js'), 'utf8');
   assert.equal(countOf(chat, 'decideIdleSlotReuse({ slotCompatKey: s.compatKey, reuseKey, wantKeepAlive, liveTasks: s.liveTasks })'), 1, '复用循环调用判定函数');
-  assert.equal(countOf(chat, "const configDeferred = reuseMode === 'defer';"), 1);
+  // r237:思考强度热切不成、进程为后台任务留着时也置 configDeferred(改动前强度差异走 'defer' 带这个提示),声明改成 let
+  assert.equal(countOf(chat, "let configDeferred = reuseMode === 'defer';"), 1);
   assert.equal(countOf(chat, 'configDeferred: true'), 1, '只有一处产出该字段');
   const reuseResp = chat.split('\n').filter((l) => l.includes("res.json({ ok: true, pid: alivePid, model: s.model, reused: true, runId: alivePid, delivered: true, status: 'running', ...downgradeFields"));
   assert.equal(reuseResp.length, 1, '复用应答一处');

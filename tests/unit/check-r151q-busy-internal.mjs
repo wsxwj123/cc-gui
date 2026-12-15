@@ -99,9 +99,10 @@ try {
   let releaseOld = null;
   const asked = [];
   ctl.onInputEnd = (rec) => { asked.push(rec); return new Promise((r) => { releaseOld = r; }); }; // 被要求退出(关输入)后先不退
-  const autoCold = startInternalTurn(BODY({ sessionId: S2, prompt: 'auto cold', effort: 'high' }), INTERNAL); // effort 不同 → 不能复用
+  // r237:effort 不再进兼容键(复用时热切),改用 append 不同造「不能复用」
+  const autoCold = startInternalTurn(BODY({ sessionId: S2, prompt: 'auto cold', appendSystemPrompt: 'r151q cold' }), INTERNAL); // append 不同 → 不能复用
   await waitFor(() => asked.length > 0, '前置:内部回合换下旧进程(关了它的输入)');
-  const user3 = await api('/chat', BODY({ sessionId: S2, prompt: 'user during hold', effort: 'high' }));
+  const user3 = await api('/chat', BODY({ sessionId: S2, prompt: 'user during hold', appendSystemPrompt: 'r151q cold' }));
   eq([user3.status, user3.body.code], [409, 'CHAT_SESSION_BUSY'], '占位期用户 /chat → 409 CHAT_SESSION_BUSY');
   ok(user3.ms < 1500, `占位期立即回(${user3.ms}ms)`);
   ok(snap(oldPid) && !snap(oldPid).busy, '旧进程仍在收尾(没被这条用户消息动过)');
@@ -111,7 +112,7 @@ try {
   const coldOut = await autoCold;
   eq(coldOut.status, 200, '旧进程退出后内部回合照常起来');
   await waitFor(() => snap(coldOut.body.pid)?.idle, '内部回合跑完');
-  const user4 = await api('/chat', BODY({ sessionId: S2, prompt: 'user after cold', effort: 'high' }));
+  const user4 = await api('/chat', BODY({ sessionId: S2, prompt: 'user after cold', appendSystemPrompt: 'r151q cold' }));
   eq(user4.status, 200, '内部回合跑完后用户消息照常起回合');
   eq(userWaitingOnSession(S2), false, '用户回合开始 → "用户在等"清掉');
 

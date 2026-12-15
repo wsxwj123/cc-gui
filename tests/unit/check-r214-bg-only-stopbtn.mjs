@@ -74,7 +74,8 @@ check('跳过空条目', () => {
 });
 
 // ── ② 复用判定:常驻关、只剩后台任务时沿用同一个进程;没有要延后生效的改动就不带延后提示 ─────────────
-const keyOf = (effort) => chatCompatKey({ workingDir: '/tmp/r214', effort, appendSystemPrompt: '', promptSuggestions: false,
+// r237:effort 不再进兼容键;造「只差一个可延后字段」的两个键改用 append(原来用 effort)
+const keyOf = (append) => chatCompatKey({ workingDir: '/tmp/r214', appendSystemPrompt: append, promptSuggestions: false,
   globalRead: false, dirs: [], maxBudgetUsd: null, acw: null, ams: null, amm: null, genui: false });
 const key = keyOf('medium');
 check('常驻关 + 键相同 + 新鲜活 shell → defer(沿用,不关旧开新)', () => {
@@ -231,7 +232,7 @@ check('复用:判定经 reuseModeWithoutDeferral(读同步之前的常驻开关�
   const iDecide = blk.indexOf('decideIdleSlotReuse({ slotCompatKey: s.compatKey, reuseKey, wantKeepAlive, liveTasks: s.liveTasks }),', iMode);
   const iArgs = blk.indexOf('{ slotCompatKey: s.compatKey, reuseKey, slotKeepAlive: s.keepAlive, wantKeepAlive, inCloseGrace: inBgTaskCloseGrace(s) });', iDecide);
   const iClose = blk.indexOf("if (reuseMode === 'close') {");
-  const iDeferred = blk.indexOf("const configDeferred = reuseMode === 'defer';");
+  const iDeferred = blk.indexOf("let configDeferred = reuseMode === 'defer';"); // r237:强度热切不成时也会置真,改成 let
   const iClear = blk.indexOf('if (s.idleTimer) { clearTimeout(s.idleTimer); s.idleTimer = null; }');
   const iSync = blk.indexOf('s.keepAlive = wantKeepAlive;');
   assert.ok(iMode > 0 && iDecide > iMode && iArgs > iDecide, '两步判定接在一起');

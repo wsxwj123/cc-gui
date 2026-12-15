@@ -606,14 +606,15 @@ await check('C2 取数层借用与改动前一致:读命令清单只借会话号
 await check('C3 MCP 代数:加一后旧键与新算的不同(有新鲜后台任务也判 close);withMcpWsEpoch 改写后与新算的键逐字相等;别的工作区的键不变', () => {
   const wsA = mkWs(HOME, 'ep-a');
   const wsB = mkWs(HOME, 'ep-b');
-  const keyOf = (ws, effort = 'high') => chatCompatKey({ workingDir: ws, effort, appendSystemPrompt: '', promptSuggestions: false, globalRead: false, dirs: [], maxBudgetUsd: null, acw: null, genui: true });
+  // r237:effort 不再进兼容键;第二个参数改成 append(仍是可延后字段)
+  const keyOf = (ws, append = '') => chatCompatKey({ workingDir: ws, effort: 'high', appendSystemPrompt: append, promptSuggestions: false, globalRead: false, dirs: [], maxBudgetUsd: null, acw: null, genui: true });
   const now = Date.now();
   const fresh = new Map([['t1', { kind: 'subagent', createdAt: now - 1000 }]]);
   const decide = (slotCompatKey, reuseKey, liveTasks) => decideIdleSlotReuse({ slotCompatKey, reuseKey, wantKeepAlive: true, liveTasks, now });
   const a0 = keyOf(wsA);
   const b0 = keyOf(wsB);
   assert.equal(Object.hasOwn(JSON.parse(a0), 'mcpWs'), false, '代数 0:键与改动前逐字相同');
-  assert.equal(decide(a0, keyOf(wsA, 'low'), fresh), 'defer', '对照:只差可延后字段时有新鲜后台任务会延后');
+  assert.equal(decide(a0, keyOf(wsA, '对照追加'), fresh), 'defer', '对照:只差可延后字段时有新鲜后台任务会延后');
   assert.equal(bumpMcpWorkspaceEpoch(wsA), 1);
   const a1 = keyOf(wsA);
   assert.notEqual(a1, a0);
