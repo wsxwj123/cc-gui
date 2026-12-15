@@ -6475,7 +6475,8 @@ export function wrapBtwInline(composed) {
 // 主回合进行中可问且不打断;不流式,一次返回整段。返回值:
 //   null      → 命令行不认 side_question(老版命令行),调用方改走子进程做法;
 //   { answer } → 回答正文;
-//   { error }  → 失败文案。不回落:请求可能已到上游,回落等于再付一次费。
+//   { error }  → 失败文案。不回落:请求可能已到上游,回落等于再付一次费。文案不带「旁问失败」前缀:前端显示错误时
+//                统一加(App.jsx 旁问的 catch),这里再带就成了两层。旁问路由的其他错误文案同此。
 // synthetic 为真是命令行把 API 错误写成的合成回答(例「(API error: 500 …)」),不抛异常,只能靠这个标记判失败。
 // history 元素形态 { question, response }(实测);截断沿用子进程做法:最近 20 轮、问 4k、答 8k。问或答为空的条目不传:
 // 没有可延续的内容,且会拼出空的用户 / 助手消息(上游是否拒收未实测)。
@@ -6489,12 +6490,12 @@ export async function askSideQuestionNative(query, question, history, { signal, 
   } catch (e) {
     const msg = String(e?.message || e || '');
     if (/Unsupported control request subtype/i.test(msg)) return null;
-    if (e?.name === 'AbortError' || signal?.aborted) return { error: timedOut?.() ? '旁问失败:超时' : '旁问失败:已取消' };
-    return { error: `旁问失败:${msg || '未知错误'}` };
+    if (e?.name === 'AbortError' || signal?.aborted) return { error: timedOut?.() ? '超时' : '已取消' };
+    return { error: msg || '未知错误' };
   }
   const text = typeof r?.response === 'string' ? r.response : '';
-  if (r?.synthetic === true) return { error: text.trim() || '旁问失败:模型无回答' };
-  if (!text.trim()) return { error: '旁问失败:模型无回答' };
+  if (r?.synthetic === true) return { error: text.trim() || '模型无回答' };
+  if (!text.trim()) return { error: '模型无回答' };
   return { answer: text };
 }
 
@@ -6628,8 +6629,9 @@ router.post('/chat/btw', async (req, res) => {
       if (resultErr) send({ error: resultErr });
       send({ done: true });
     }
-    else if (headersSent) send({ error: resultErr || '旁问失败:超时或模型无回答' });
-    else return res.status(500).json({ error: resultErr || '旁问失败:超时或模型无回答' });
+    // 文案不带「旁问失败」前缀,前端统一加(见 askSideQuestionNative 的注释)。
+    else if (headersSent) send({ error: resultErr || '超时或模型无回答' });
+    else return res.status(500).json({ error: resultErr || '超时或模型无回答' });
     res.end();
   };
   // 大会话 resume + 冷启动可能较慢,给 120s;超时若已有部分输出仍收尾返回已有部分。

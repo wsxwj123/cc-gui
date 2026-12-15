@@ -48,7 +48,7 @@ const fakeQuery = (impl) => {
 // 3. 命令行回 null / 空文本 / 非字符串 → 模型无回答
 for (const ret of [null, undefined, { response: '' }, { response: '  \n' }, { response: 42 }]) {
   const out = await askSideQuestionNative(fakeQuery(() => ret), 'q', [], {});
-  assert.deepEqual(out, { error: '旁问失败:模型无回答' }, `返回 ${JSON.stringify(ret)} 时应判无回答`);
+  assert.deepEqual(out, { error: '模型无回答' }, `返回 ${JSON.stringify(ret)} 时应判无回答`);
 }
 
 // 4. synthetic 为真 = API 错误写成的合成回答 → 按失败返回原文,不当正文
@@ -57,7 +57,7 @@ for (const ret of [null, undefined, { response: '' }, { response: '  \n' }, { re
   assert.deepEqual(await askSideQuestionNative(fakeQuery(() => ({ response: text, synthetic: true })), 'q', [], {}),
     { error: text });
   assert.deepEqual(await askSideQuestionNative(fakeQuery(() => ({ response: '', synthetic: true })), 'q', [], {}),
-    { error: '旁问失败:模型无回答' });
+    { error: '模型无回答' });
 }
 
 // 5. 命令行不认 side_question → null(调用方改走子进程做法)
@@ -75,18 +75,18 @@ for (const ret of [null, undefined, { response: '' }, { response: '  \n' }, { re
   const ac1 = new AbortController();
   const p1 = askSideQuestionNative(hang(), 'q', [], { signal: ac1.signal, timedOut: () => timedOut });
   setTimeout(() => { timedOut = true; ac1.abort(); }, 20);
-  assert.deepEqual(await p1, { error: '旁问失败:超时' });
+  assert.deepEqual(await p1, { error: '超时' });
 
   const ac2 = new AbortController();
   const p2 = askSideQuestionNative(hang(), 'q', [], { signal: ac2.signal, timedOut: () => false });
   setTimeout(() => ac2.abort(), 20);
-  assert.deepEqual(await p2, { error: '旁问失败:已取消' });
+  assert.deepEqual(await p2, { error: '已取消' });
 }
 
 // 7. 其他异常(进程中途退出等)→ 失败文案带原因,不回落
 {
   const q = fakeQuery(() => { throw new Error('Query closed before response received'); });
-  assert.deepEqual(await askSideQuestionNative(q, 'q', [], {}), { error: '旁问失败:Query closed before response received' });
+  assert.deepEqual(await askSideQuestionNative(q, 'q', [], {}), { error: 'Query closed before response received' });
 }
 
 console.log('check-r235-btw-native: OK');
