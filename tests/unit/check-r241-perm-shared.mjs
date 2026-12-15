@@ -256,11 +256,13 @@ const REVIEW2_ALL_FOUR = [
 const REVIEW2_UNCLEAR = [`find . -exec r${BS}m {} ${SEMI}`, `find . -exec r''m {} ${SEMI}`, `find . -exec "r"m {} ${SEMI}`, `find . -exec $'rm' {} ${SEMI}`,
   `find . -exec "$X" {} ${SEMI}`, 'find . -exec `which rm` {} +', `find . -exec sudo -E rm {} ${SEMI}`, "r''m e.txt", "$'rm' e.txt"];
 const REVIEW2_NO = ['git commit -m "fix -ok rm issue"', 'echo "see -exec rm docs"', 'grep -e "-execdir unlink" notes.md', 'find . -name x -print',
-  'find . -name "x -exec rm" -print', 'busybox ls',
+  'busybox ls',
   'doas -u root ls', 'setsid -f ls', 'caffeinate -t 5 ls', '/usr/bin/env ls', 'env -u rm ls'];
 // r241 第三次安全复审:这三条原在 REVIEW2_NO 里。带 -exec 系参数的 find 一律算删除类(非删除的 find -exec 也要确认,是用户接受的代价),
 // 改为四个判定函数都命中。
-const REVIEW2_NO_NOW_YES = [`find . -exec ls {} ${SEMI}`, 'find . -exec grep -l rm {} +', `find . -exec env -i ls {} ${SEMI}`];
+const REVIEW2_NO_NOW_YES = [`find . -exec ls {} ${SEMI}`, 'find . -exec grep -l rm {} +', `find . -exec env -i ls {} ${SEMI}`,
+  // r241 第四次安全复审:判定不再分辨引号内外(删去所有引号后切词,主会话定),find 之后引号里只是提到的 -exec 也算命中(只会多问一次)。这条原在 REVIEW2_NO 里。
+  'find . -name "x -exec rm" -print'];
 check('复审重要 2:复审列的绕过样例四个判定函数都命中', () => {
   const miss = [];
   for (const c of REVIEW2_ALL_FOUR) for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== true) miss.push(`${f}: ${c}`);
@@ -298,17 +300,23 @@ const REVIEW3_YES = [
   '/usr/bin/find . -okdir rmdir {} +', `f''ind . -ex"ec" rm {} +`, `fi${BS}nd . ${BS}-ok rm {} ${SEMI}`, "find . $'-exec' rm {} +", 'echo "$(find . -exec rm {} +)"',
   'x=`find . -execdir rm {} +`', '(cd d && find . -exec rm {} +)', 'FIND . -EXEC rm {} +', `find . -name x ${BS}${NL}  -exec rm {} ${SEMI}`,
   `find . -exec r''m {} ${SEMI}`, `find . -exec $'rm' {} ${SEMI}`];
-const REVIEW3_NO = ['git commit -m "fix -ok rm issue"', 'echo "see -exec rm docs"', 'grep -e "-execdir unlink" notes.md', 'find . -name "x -exec rm" -print',
-  "git log --grep 'find -exec'", 'find . -name x -print', 'ls -exec', 'echo "find" "-exec rm"', 'echo -exec find'];
+const REVIEW3_NO = ['git commit -m "fix -ok rm issue"', 'echo "see -exec rm docs"', 'grep -e "-execdir unlink" notes.md', 'find . -name x -print', 'ls -exec',
+  'echo -exec find'];
+// r241 第四次安全复审:判定不再分辨引号内外(删去所有引号后切词,主会话定),find 之后引号里只是提到的 -exec 也算命中(只会多问一次)。
+// 这三条原在 REVIEW3_NO 里,改为四个判定函数都命中。
+const REVIEW3_NO_NOW_YES = ['find . -name "x -exec rm" -print', "git log --grep 'find -exec'", 'echo "find" "-exec rm"'];
 check('第三次复审:带 -exec 系参数的 find(gfind、包装命令之后、命令替换、反引号、续行、混淆写法)四个判定函数都命中', () => {
   const miss = [];
   for (const c of REVIEW3_YES) for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== true) miss.push(`${f}: ${c}`);
   assert.deepEqual(miss, []);
 });
-check('第三次复审:引号里整体写的 -exec、find 之前的 -exec、没有 -exec 系的 find,四个判定函数都不命中', () => {
+check('第三次复审:没有 find 的引号里的 -exec、find 之前的 -exec、没有 -exec 系的 find,四个判定函数都不命中(第四次复审起 find 之后引号里的 -exec 也命中)', () => {
   const hit = [];
   for (const c of REVIEW3_NO) for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== false) hit.push(`${f}: ${c}`);
   assert.deepEqual(hit, []);
+  const miss = [];
+  for (const c of REVIEW3_NO_NOW_YES) for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== true) miss.push(`${f}: ${c}`);
+  assert.deepEqual(miss, [], '第四次复审起 find 之后引号里的 -exec 也命中');
 });
 check('第三次复审性能:审查的构造取上限长度(16384 字节),四个判定函数各 300 毫秒内,且都按删除类命中', () => {
   const fill = (head, unit, tail = '') => { const k = Math.floor((CAP - head.length - tail.length) / unit.length); const t = head + unit.repeat(k) + tail; return t + ' '.repeat(CAP - t.length); };
