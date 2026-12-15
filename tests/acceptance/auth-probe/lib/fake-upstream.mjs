@@ -198,10 +198,10 @@ export function assertUpstreamCount(upstream, expected, label) {
   assert.equal(upstream.requests.length, expected, `${label}: 假上游应收到 ${expected} 个请求,实际 ${upstream.requests.length} 个`);
 }
 
-// 主请求失败 + 探测失败/其它状态 => 502 + 不带 x-should-retry:false + message 以 upstream fetch failed 开头
+// 主请求失败 + 探测失败/其它状态 => 502 + 带 x-should-retry:false(接口文件第 2 节:连不上-请求发出后断开 → 502 + false) + message 以 upstream fetch failed 开头
 export function assertUpstreamFetchFailed502(res, label) {
   assert.equal(res.status, 502, `${label}: 应回 502,实际 ${res.status}`);
-  assertNoShouldRetryFalse(res, label);
+  assertShouldRetryFalse(res, label);
   const message = res.json?.error?.message;
   assert.equal(typeof message, 'string', `${label}: 502 正文应为 {error:{message}} 形态,实际 ${res.text.slice(0, 200)}`);
   assert.ok(message.startsWith('upstream fetch failed'), `${label}: message 应以 "upstream fetch failed" 开头,实际 ${message.slice(0, 120)}`);
