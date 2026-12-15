@@ -12,6 +12,10 @@ export const SUMMARY_NO_DATA_LINES = '流里没有任何数据行';
 export const MESSAGE_MAX_CODEPOINTS = 500;
 export const SLOW_ERROR_MS = 10000; // 从代理收到请求到决定回错误超过这么久,一律加 x-should-retry:false
 export const ERROR_BODY_MAX_BYTES = 256 * 1024; // 读服务商非 2xx 响应体的上限
+export const UNREC_MAX_UNITS = 65536; // 逐行解析服务商正文时,不认识的内容最多累计这么多 UTF-16 码元
+// 逐行解析的失败上限(安全复审重要 1):解析失败到这么多次、或不认识的内容累计到 UNREC_MAX_UNITS,就不再往下解析,
+// 当正文在这里结束。正常的流碰不到;不设上限时,16MB 的构造正文(首行 data: x,其后全是 a)会让一次同步处理卡住整个后端十几秒。
+export const PARSE_FAIL_MAX = 1024;
 const SUMMARY_MAX_CODEPOINTS = 300;
 // 安全审计重要 2:清理、打码之前先截的有界窗口(UTF-16 码元)。清理与打码对整段同步扫描,服务商回超大正文时会卡住
 // 事件循环;报错文字最终最多 500 码点,64K 码元足够。窗口切口处凭证的残段不少于 8 字时照样被遮,不足 8 字则不构成连续 8 字。

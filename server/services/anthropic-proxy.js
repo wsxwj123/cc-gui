@@ -20,7 +20,7 @@ import { normalizeContextOverflow, probeUpstreamAuth } from './openai-proxy.js';
 import {
   SUMMARY_NO_DATA_LINES, isPlainObject, summarizeUpstreamBody, extractUpstreamError, reasonFromBodyText, classifyUpstreamError,
   statusForErrorType, parseJsonRedacted, finalizeMessage, sendUpstreamError, sendNotReplyError, sendOkBodyError,
-  fetchFailureKind, fetchFailureNoRetry, readCapped, cleanMessageText, redactSecrets,
+  fetchFailureKind, fetchFailureNoRetry, readCapped, cleanMessageText, redactSecrets, UNREC_MAX_UNITS, PARSE_FAIL_MAX,
 } from '../utils/upstream-errors.js';
 import { isCountTokensRequest, estimateInputTokens, parseUpstreamCountTokens, COUNT_TOKENS_UPSTREAM_TIMEOUT_MS, recordCountTokensOutcome } from '../utils/context-tokens.js';
 import { collectRealToolResultIds } from '../utils/tool-result-reconcile.js';
@@ -488,6 +488,34 @@ function sseDataEvents(text, final) {
 }
 const parseOrUndefined = (s) => { try { return JSON.parse(s); } catch { return undefined; } };
 
+// SSE 的行尾(\r\n、\r、\n,命令行的解析器三种都认)与空行(两个行尾相连,分隔事件块)。只向前扫,不生成整段数组。
+const SSE_BLOCK_END_RE = /(?:\r\n|\r|\n)(?:\r\n|\r|\n)/g;
+const SSE_LINE_END_RE = /\r\n|\r|\n/g;
+// s 里从 from 起的下一个事件块边界:{ end: 块结束位置, next: 分隔之后的位置 };没有返回 null。
+function nextBlockEnd(s, from) {
+  SSE_BLOCK_END_RE.lastIndex = from;
+  const m = SSE_BLOCK_END_RE.exec(s);
+  return m ? { end: m.index, next: m.index + m[0].length } : null;
+}
+// 一个事件块:event 名、data(多行按换行拼接,字段值去掉开头一个空格;没有 data 行为 null)、既不是字段行也不是注释的
+// 其它行的码元数 junk。junk 超过 junkLimit 就不再往下看(构造的超长块不逐行走完)。
+function readSseBlock(block, junkLimit = Infinity) {
+  let event = '';
+  const data = [];
+  let junk = 0;
+  for (let pos = 0; ;) {
+    SSE_LINE_END_RE.lastIndex = pos;
+    const m = SSE_LINE_END_RE.exec(block);
+    const line = block.slice(pos, m ? m.index : block.length);
+    if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+    else if (line.startsWith('event:')) event = line.slice(6).replace(/^ /, '');
+    else if (line !== '' && line[0] !== ':' && !/^(id|retry):/.test(line)) { junk += line.length; if (junk > junkLimit) break; }
+    if (!m) break;
+    pos = m.index + m[0].length;
+  }
+  return { event, data: data.length ? data.join('\n') : null, junk };
+}
+
 // r240 安全审计重要 1:流式请求的首个事件是标准 error 时整块透传给命令行(由它按流内错误处理),服务商回显在报错里的
 // 凭证会跟着出去。buf 是缓冲的原字节:对首个带 data 行的事件,data 逐值打码,error.message 再按统一出口清理、打码、截断;
 // 只在打到码时把这一块换成「其它行原样 + 一行重新序列化的 data」(type 不变),其余字节不动;没有打到码返回原 buf,字节不变。
@@ -657,9 +685,25 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       sendNotReplyError(clientRes, text, ctx, SSE_COMMENT_LINE_RE.test(text) ? SUMMARY_NO_DATA_LINES : undefined);
       return;
     }
-    for (const d of sseDataEvents(text, true)) {
-      const j = parseOrUndefined(d);
+    // 逐个事件块往后走(不生成整段数组),任一事件是错误就报错。安全复审重要 1:解析失败到 PARSE_FAIL_MAX 次、或不认识的
+    // 内容累计到 UNREC_MAX_UNITS 就停:还没见过认得的事件(带字符串 type 的对象)→ 第 3 类;见过 → 不再往下找,照旧透传。
+    let recognized = false;
+    let failures = 0;
+    let junk = 0;
+    for (let pos = 0; pos < text.length;) {
+      const b = nextBlockEnd(text, pos);
+      const ev = readSseBlock(text.slice(pos, b ? b.end : text.length), UNREC_MAX_UNITS - junk);
+      pos = b ? b.next : text.length;
+      junk += ev.junk;
+      const j = ev.data === null ? undefined : parseOrUndefined(ev.data);
+      if (ev.data !== null && j === undefined) { failures++; junk += ev.data.length; }
+      else if (ev.data !== null && !(isPlainObject(j) && (typeof j.type === 'string' || j.error))) junk += ev.data.length;
+      if (failures >= PARSE_FAIL_MAX || junk >= UNREC_MAX_UNITS) {
+        if (!recognized) { sendNotReplyError(clientRes, text, ctx); return; }
+        break;
+      }
       if (!isPlainObject(j)) continue;
+      if (typeof j.type === 'string' && j.type !== 'error') recognized = true;
       if (j.type === 'error') {
         const hit = extractUpstreamError(j) || { message: summarizeUpstreamBody(j, ctx.secrets), codes: [] };
         const cls = classifyUpstreamError({ status: statusForErrorType(isPlainObject(j.error) ? j.error.type : undefined), message: hit.message, codes: hit.codes, startedAt: ctx.startedAt });

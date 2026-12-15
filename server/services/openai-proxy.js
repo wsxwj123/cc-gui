@@ -20,7 +20,7 @@ import { normalizeOpenAIUsage } from '../utils/openai-usage.js';
 import { resolveUpstreamModel, noteModelFallback } from '../utils/model-fallback.js';
 import {
   SUMMARY_NO_DATA_LINES, isPlainObject, pickUpstreamMsg, reasonFromBodyText, classifyUpstreamError, sendUpstreamError,
-  sendNotReplyError, sendOkBodyError, fetchFailureKind, fetchFailureNoRetry, readCapped,
+  sendNotReplyError, sendOkBodyError, fetchFailureKind, fetchFailureNoRetry, readCapped, UNREC_MAX_UNITS, PARSE_FAIL_MAX,
 } from '../utils/upstream-errors.js';
 import { recordUsageIssue } from './usage-issue-log.js';
 
@@ -477,8 +477,8 @@ export async function probeUpstreamAuth(url, headers, model) {
 }
 // ── r178b / r240:第 3 类(上游 200 但根本不是回复)的摘要,以及所有上游报错的提取、归类、清理、打码与
 // 唯一错误出口,都在 utils/upstream-errors.js(两个代理共用)。
-// 流里不认识的内容最多累积这么多 UTF-16 码元:只为限住内存,摘要本身不再预截断。
-const UNREC_MAX_UNITS = 65536;
+// 流里不认识的内容最多累积 UNREC_MAX_UNITS 个 UTF-16 码元:只为限住内存,摘要本身不再预截断。
+const PARSE_FAILED = Symbol('parse-failed'); // 逐行解析失败的标记(JSON.parse 不会返回它)
 // 非流式请求读服务商 2xx 正文的上限(与 anthropic-proxy.js 的整体缓冲上限相同):非流式回复正文通常在 1MB 以内,
 // 整段读入后要做多遍同步扫描,超大正文会卡住所有会话(安全审计重要 2)。
 const OK_BODY_MAX_BYTES = 16 * 1024 * 1024;
@@ -526,21 +526,24 @@ function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, replayRaw) 
     unrecUnits += piece.length + 1; // +1:join 时的换行
   };
   const noteShape = (j, text) => { if (isStreamChunkShape(j)) sawData = true; else noteUnrec(text); };
+  // 安全复审重要 1:解析失败计数;返回这一行的解析结果(data: 行解析其后内容,裸行解析整行)供下面复用,每行只解析一次。
+  // 空行、[DONE]、字段行与注释返回 undefined;解析失败返回 PARSE_FAILED。
+  let parseFailures = 0;
+  const parseCounted = (s) => { try { return JSON.parse(s); } catch { parseFailures++; return PARSE_FAILED; } };
   const noteLineFlags = (line) => {
-    if (!line) return;
+    if (!line) return undefined;
     sawNonBlank = true;
     if (line.startsWith('data:')) {
       const payload = line.slice(5).trim();
-      if (payload === '[DONE]') { sawData = true; return; }
-      let j;
-      try { j = JSON.parse(payload); } catch { noteUnrec(payload); return; }
-      noteShape(j, payload);
-      return;
+      if (payload === '[DONE]') { sawData = true; return undefined; }
+      const j = parseCounted(payload);
+      if (j === PARSE_FAILED) noteUnrec(payload); else noteShape(j, payload);
+      return j;
     }
-    if (line[0] === ':' || /^(event|id|retry):/.test(line)) return; // SSE 字段行与注释(心跳)
-    let j;
-    try { j = JSON.parse(line); } catch { noteUnrec(line); return; }
-    noteShape(j, line);
+    if (line[0] === ':' || /^(event|id|retry):/.test(line)) return undefined; // SSE 字段行与注释(心跳)
+    const j = parseCounted(line);
+    if (j === PARSE_FAILED) noteUnrec(line); else noteShape(j, line);
+    return j;
   };
   // 惰性 message_start:收到首个正常块才发。在此之前发现上游流内错误,可以改回非 200 +
   // anthropic 错误体(CLI 只在非 200 时透出上游 message);已发流则退化成 anthropic error 事件。
@@ -686,6 +689,9 @@ function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, replayRaw) 
     if (choice.finish_reason) finishReason = choice.finish_reason;
   };
 
+  // 安全复审重要 1:解析失败到上限、或还没见过认得的数据块时不认识的内容到上限,就当流在这里结束,不再往下逐行解析
+  const overParseBudget = () => parseFailures >= PARSE_FAIL_MAX || (!sawData && unrecUnits >= UNREC_MAX_UNITS);
+
   upstreamRes.on('data', (chunk) => {
     if (aborted) return;
     buf += chunk.toString('utf-8');
@@ -695,27 +701,33 @@ function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, replayRaw) 
       buf = buf.slice(nl + 1);
       if (aborted) return;
       if (!line) continue;
-      if (!started) noteLineFlags(line);
+      const pre = started ? undefined : noteLineFlags(line); // 未发流前已解析过这一行,下面复用
       if (!line.startsWith('data:')) {
         // 兜底:CT 声明是 event-stream,却把裸 JSON 错误体当 body 发(某些中转站)。
         // 未发流时识别 .error → 回非 200。跨行 pretty-JSON 靠改动点 A 的 CT 检查拦下,这里只认单行。
-        if (!started) {
-          try { const j = JSON.parse(line); if (j && j.error) { emitUpstreamError(j); return; } } catch {}
+        if (pre !== undefined && pre !== PARSE_FAILED && pre?.error) { emitUpstreamError(pre); return; }
+      } else {
+        const payload = line.slice(5).trim();
+        if (payload !== '[DONE]') {
+          const j = pre !== undefined ? pre : parseCounted(payload);
+          if (j !== PARSE_FAILED) { try { handleChunk(j); } catch {} }
+          if (aborted) return;
         }
-        continue;
       }
-      const payload = line.slice(5).trim();
-      if (payload === '[DONE]') continue;
-      try { handleChunk(JSON.parse(payload)); } catch {}
-      if (aborted) return;
+      if (overParseBudget()) { finish(); aborted = true; upstreamRes.stop?.(); return; }
     }
   });
 
   upstreamRes.on('end', () => {
     if (aborted) return;
+    // r178b:缓冲区里剩下的半行只拿来更新标记,不送进 handleChunk(与改前一样不处理它)。
+    if (!started) noteLineFlags(buf.trim());
+    finish();
+  });
+
+  // 流结束(或解析超出上限提前结束)时收尾:还没往下发过东西时判断是不是「根本不是回复」,否则补齐收尾事件
+  function finish() {
     if (!started) {
-      // r178b:缓冲区里剩下的半行只拿来更新标记,不送进 handleChunk(与改前一样不处理它)。
-      noteLineFlags(buf.trim());
       if (unrecParts.length > 0) {
         aborted = true;
         sendNotReplyError(clientRes, pickUnrecognizedSource(unrecParts.join('\n'), replayRaw), ctx);
@@ -747,7 +759,7 @@ function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, replayRaw) 
       usage: usage || { output_tokens: 0 } });
     sse(clientRes, 'message_stop', { type: 'message_stop' });
     clientRes.end();
-  });
+  }
 
   upstreamRes.on('error', (err) => {
     if (aborted) return;
@@ -846,8 +858,14 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
     }
     if (choice.finish_reason) finishReason = choice.finish_reason;
   };
-  for (const rawLine of txt.split('\n')) {
-    const line = rawLine.trim();
+  let failures = 0;
+  // 逐行用 indexOf 往后走,不生成整段数组。安全复审重要 1:解析失败到 PARSE_FAIL_MAX 次、或还没见过认得的数据块时
+  // 不认识的内容累计到 UNREC_MAX_UNITS,就当流在这里结束(还没见过数据块即第 3 类)。
+  for (let pos = 0; pos < txt.length;) {
+    let nl = txt.indexOf('\n', pos);
+    if (nl === -1) nl = txt.length;
+    const line = txt.slice(pos, nl).trim();
+    pos = nl + 1;
     if (!line) continue;
     sawNonBlank = true;
     let payload = line;
@@ -858,8 +876,9 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
       continue; // SSE 字段行与注释(心跳)
     }
     let j;
-    try { j = JSON.parse(payload); } catch { j = undefined; }
+    try { j = JSON.parse(payload); } catch { j = undefined; failures++; }
     take(j, payload);
+    if (failures >= PARSE_FAIL_MAX || (!sawData && unrecUnits >= UNREC_MAX_UNITS)) break;
   }
   if (errorChunk) { sendOkBodyError(clientRes, errorChunk, ctx, normalizeContextOverflow); return; }
   if (!sawData) {
@@ -1070,18 +1089,25 @@ async function handle(req, clientRes) {
 // .on('data'|'end'|'error') so streamOpenAIToAnthropic stays transport-agnostic.
 function streamFromWeb(webStream) {
   const listeners = { data: [], end: [], error: [] };
-  const emitter = { on: (ev, cb) => { (listeners[ev] || []).push(cb); return emitter; } };
+  let reader = null;
+  let stopped = false;
+  const emitter = {
+    on: (ev, cb) => { (listeners[ev] || []).push(cb); return emitter; },
+    // 不再往下读(解析超出上限时用):取消读取,之后不再派发任何事件
+    stop: () => { stopped = true; reader?.cancel().catch(() => {}); },
+  };
   (async () => {
     try {
-      const reader = webStream.getReader();
+      reader = webStream.getReader();
       for (;;) {
         const { done, value } = await reader.read();
+        if (stopped) return;
         if (done) break;
         listeners.data.forEach((cb) => cb(Buffer.from(value)));
       }
       listeners.end.forEach((cb) => cb());
     } catch (err) {
-      listeners.error.forEach((cb) => cb(err));
+      if (!stopped) listeners.error.forEach((cb) => cb(err));
     }
   })();
   return emitter;

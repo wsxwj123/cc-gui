@@ -5,6 +5,8 @@
 //   · 裁判建议 1 与第 6 条:Anthropic 格式代理按首字符当成流、正文却没有 data: 或 event: 行时按第 3 类报错;
 //     只有注释行用固定文案(与 OpenAI 转换代理一致),没有任何流格式行的纯文本用原文做摘要。
 //   · 任务文件安全审计修复第 5 条:OpenAI 转换代理判断「是不是流」的正则只在一行内回溯(大量换行时耗时线性)。
+//   · 安全复审修复(任务文件末尾一节):逐行解析的失败上限、只扫新片段、行缓冲上限、流里任何位置的报错块打码、
+//     原样转发前的文本检查、stringify 与出口的兜底。
 // 只连本机回环上的假中转;看不见的字符一律用 String.fromCharCode 构造。
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -214,6 +216,36 @@ const firstData = (text) => JSON.parse(text.split(/\r?\n/).find((l) => l.startsW
   const r2 = await post(false, [`noise\r\n \t data: ${chunk}\n\ndata: [DONE]\n\n`], 'text/plain', openaiPort);
   const b2 = JSON.parse(r2.buf.toString('utf8'));
   assert.equal(r2.status, 200); assert.equal(b2.type, 'message'); assert.equal(b2.content[0].text, 'hi', '行首带空白的 data: 行'); ok();
+}
+
+// ── 复审第 1 条:三条逐行解析路径的失败上限(16MB 构造正文:首行 data: x,其后全是 a)────────────────
+const errMsg = (r) => JSON.parse(r.buf.toString('utf8')).error.message;
+{
+  const body = 'data: x\n' + 'a\n'.repeat(8 * 1024 * 1024 - 4);
+  assert.equal(body.length, 16 * 1024 * 1024);
+  for (const [label, stream, port] of [['A16 聚合', false, openaiPort], ['整段回放', true, openaiPort], ['Anthropic 非流式', false, proxyPort]]) {
+    const t0 = Date.now();
+    const r = await post(stream, [body], 'text/plain', port);
+    const ms = Date.now() - t0;
+    assert.equal(r.status, 502, `${label} 状态`); assert.equal(r.retry, 'false', `${label} 别重试`);
+    assert.ok(errMsg(r).startsWith(UNRECOGNIZED_PREFIX + 'data: x a a'), `${label}:${errMsg(r).slice(0, 60)}`);
+    assert.ok(ms < 1000, `${label} 耗时 ${ms}ms,应在 1 秒内`);
+  }
+  ok();
+  // 已见错误块按错误报:错误块在前、其后是大量解析失败的行
+  const withErr = 'data: {"error":{"message":"余额不足 Z"}}\n' + 'data: x\n'.repeat(5000);
+  for (const [stream, port] of [[false, openaiPort], [true, openaiPort]]) {
+    const r = await post(stream, [withErr], 'text/plain', port);
+    assert.equal(r.status, 429, `错误块在前(stream=${stream})`); assert.ok(errMsg(r).includes('余额不足 Z')); ok();
+  }
+  // 见过认得的数据块之后解析失败到上限:按截断的流收尾,照给已收到的内容
+  const chunkLine = (t) => 'data: ' + JSON.stringify({ id: 'c1', choices: [{ index: 0, delta: { content: t }, finish_reason: null }] }) + '\n';
+  const truncated = chunkLine('前半') + 'data: x\n'.repeat(3000) + chunkLine('后半');
+  const r1 = await post(false, [truncated], 'text/plain', openaiPort);
+  assert.equal(r1.status, 200); assert.equal(JSON.parse(r1.buf.toString('utf8')).content[0].text, '前半', 'A16 截断'); ok();
+  const r2 = await post(true, [truncated], 'text/plain', openaiPort);
+  const t2 = r2.buf.toString('utf8');
+  assert.equal(r2.status, 200); assert.ok(t2.includes('前半') && !t2.includes('后半') && t2.includes('message_stop'), '回放截断后照常收尾'); ok();
 }
 
 console.log(`check-r240-security-fixes: ${n} assertion groups passed`);
