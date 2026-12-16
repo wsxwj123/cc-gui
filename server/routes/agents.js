@@ -6,7 +6,7 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { getActiveChatProcesses, claudeSpawn, cleanChildEnv, safeModelArg, stopBgTaskNative } from './chat.js';
-import { resolveWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
+import { checkWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
 import { resolveClaude } from '../utils/claude-resolver.js';
 import { winCmdLineBudget } from '../utils/win-cmd.js';
 import {
@@ -564,8 +564,10 @@ router.post('/agents/background/dispatch', async (req, res) => {
   // 工作区例外版(fable 审计):后台代理语义=在该项目目录跑 claude --bg,Windows
   // 其他盘项目走严格 $HOME 门禁必 400(与 purge 同类)。spawn cwd 用归一化形态无害
   // (claude 记录的是自身 process.cwd())。
-  try { dir = resolveWorkspacePath(String(cwd || ''), { label: 'cwd' }); }
-  catch (e) { return res.status(400).json({ error: e.message }); }
+  // r243:路径门禁按真实路径判定(工作区里指向外部的链接 400 cwd outside $HOME),起进程用字面路径。
+  const gate = await checkWorkspacePath(String(cwd || ''), { label: 'cwd', legacy: true, mustExist: false });
+  if (!gate.ok) return res.status(gate.status).json({ error: gate.message });
+  dir = gate.lexical;
   // 实测:--bg 与 -p 冲突(-p 不起 interactive 会话,agents 无法 attach)——prompt 必须
   // 走位置参数:`claude --bg '<task>'`。
   const mode = permissionMode ?? 'acceptEdits';

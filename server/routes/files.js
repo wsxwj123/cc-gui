@@ -1,11 +1,11 @@
 import { Router } from 'express';
-import { readdir, stat, lstat, readFile, realpath, writeFile, rm, unlink } from 'fs/promises';
+import { readdir, stat, lstat, readFile, readlink, writeFile, rm, unlink } from 'fs/promises';
 import { createReadStream, watch as fsWatch } from 'fs';
 import { broadcast } from '../broadcast.js';
 import { join, resolve, relative, extname, isAbsolute } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
-import { isPathInside, isKnownClaudeWorkspace, isInsideUploadDir } from '../utils/safe-path.js';
+import { checkWorkspacePath, shouldFollowListedLink } from '../utils/safe-path.js';
 import { rawResponseSecurityHeaders } from '../utils/raw-response-headers.js';
 
 const router = Router();
@@ -71,32 +71,16 @@ const SKIP_EXACT = new Set(['.DS_Store']);
  * — anything else is rejected. Returns the realpath on success, throws on rejection.
  */
 export async function safePath(p) {
-  // isAbsolute is platform-aware (accepts /unix and C:\windows).
-  if (typeof p !== 'string' || !isAbsolute(p)) {
-    const err = new Error('absolute path required'); err.status = 400; throw err;
+  // r243:判定交给路径门禁(按真实路径放行:家目录、上传目录、已登记工作区,含以链接为根的工作区;Windows 网络形态
+  // 在任何文件系统调用之前拒绝;取真实路径限时 5 秒、按卷熔断)。原 400 / 404 / 403 文案不变,新增网络形态 403、
+  // 无法解析 400、超时 504;文案都是固定常量,不回显路径。
+  const g = await checkWorkspacePath(p, { mustExist: true, allowUploadDir: true });
+  if (!g.ok) {
+    const err = new Error(g.code === 'INVALID' ? 'absolute path required' : g.message);
+    err.status = g.status;
+    throw err;
   }
-  const real = await realpath(resolve(p)).catch(() => null);
-  if (!real) { const err = new Error('not found'); err.status = 404; throw err; }
-  // Must be HOME itself or a path UNDER it. isPathInside uses path.relative so it
-  // handles the separator per-OS and isn't fooled by '/Users/alice2'.startsWith(
-  // '/Users/alice').
-  // 例外:claude 用过的工作区(~/.claude/projects 有 hash 目录)及其子路径放行 ——
-  // Windows 项目常在 $HOME 之外(D:\ 等其他盘),纯 $HOME 门禁把合法项目整片 403
-  // (用户实报)。realpath 前后两种形态都试,防 junction/OneDrive 改写路径致 hash 对不上。
-  if (!isPathInside(real, HOME) && !(await isInsideUploadDir(real))) {
-    const lexical = resolve(p);
-    // 工作区例外(任一形态命中即候选放行)。
-    if (!isKnownClaudeWorkspace(real, lexical)) {
-      const err = new Error('路径不在家目录、也不在任何打开过的工作区目录内'); err.status = 403; throw err;
-    }
-    // symlink 逃逸防护(与 resolveWorkspacePath line-96 一致,原 safePath 漏了):realpath 改写过
-    // 路径(如工作区内 /proj/evil-link → /etc)时,只凭 lexical 命中工作区就放行会让 read/write/
-    // delete 作用到越界目标(rm -rf /etc)。故 real 与 lexical 不同时,real 自身必须可信(命中工作区)。
-    if (real !== lexical && !isKnownClaudeWorkspace(real)) {
-      const err = new Error('路径经符号链接指向工作区外,已拒绝'); err.status = 403; throw err;
-    }
-  }
-  return real;
+  return g.real;
 }
 
 /**
@@ -169,7 +153,22 @@ router.get('/files/list', async (req, res) => {
       if (!showAll && (e.name.startsWith('.') || (e.isDirectory() && SKIP_DIRS.has(e.name)))) continue;
       const full = join(real, e.name);
       let s;
-      try { s = await stat(full); } catch { continue; }
+      try {
+        // r243:子项是链接时,Windows 上目标是网络共享形态就不跟随(stat 会连到路径里的主机),按链接项返回;
+        // 其余照旧 stat 取类型与大小(只取元数据,打开该子项仍过门禁)。
+        // readlink 失败时(Windows 上 readdir 把所有重解析点都报成链接,OneDrive 按需文件、去重文件等读不出目标)同样不跟随、
+        // 不丢弃,按 lstat 结果返回链接项(r243 审计后定案第 3 条)。isDir 取 lstat 的 isDirectory():真链接的 lstat 报链接、为 false;
+        // 读不出目标的重解析点(OneDrive 只在云端的文件夹等)lstat 照实报目录,界面上能点进去(复审后定案第 3 条)。
+        if (e.isSymbolicLink()) {
+          const target = await readlink(full).catch(() => null);
+          if (target === null || !shouldFollowListedLink(target, platform())) {
+            const ls = await lstat(full);
+            entries.push({ name: e.name, path: full, isDir: ls.isDirectory(), isLink: true, size: ls.size, mtimeMs: ls.mtimeMs });
+            continue;
+          }
+        }
+        s = await stat(full);
+      } catch { continue; }
       entries.push({
         name: e.name,
         path: full,

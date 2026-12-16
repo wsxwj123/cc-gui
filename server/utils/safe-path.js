@@ -1,7 +1,10 @@
 import { homedir, tmpdir } from 'os';
-import nodePath, { isAbsolute, relative, resolve, join, dirname, basename } from 'path';
+import nodePath, { join, dirname, basename } from 'path';
 import { readdirSync, realpathSync, realpath as fsRealpath } from 'fs';
-import { realpath as realpathPromise } from 'fs/promises';
+import {
+  realpath as realpathPromise, lstat as lstatPromise, readdir as readdirPromise, readFile as readFilePromise, stat as statPromise,
+} from 'fs/promises';
+import { parseJsonl } from './jsonl-parser.js';
 
 /**
  * r26-B4:cwd 归一化比对(/context 409 归属判定用)。收敛不放宽:
@@ -15,14 +18,40 @@ import { realpath as realpathPromise } from 'fs/promises';
  * @param {string} p 待归一化路径
  * @param {string} [platform] 仅供测试注入;默认 process.platform。
  */
+// r243:同步(内部 realpathSync),仅供 chat.js 的同步比对使用,待 R217-3 剩余部分换成异步门禁(checkWorkspacePath)。
 export function canonicalCwd(p, platform = process.platform) {
-  let s = String(p ?? '').trim();
-  if (!s) return '';
-  const stripped = s.replace(/[/\\]+$/, '');
-  s = stripped || (s.startsWith('\\') ? '\\' : '/'); // 全部分隔符 = 根,保留根
-  try { s = realpathSync.native(s); } catch { /* 不存在/无权限 → 回落归一化后的原串 */ }
-  if (platform === 'win32') s = s.replace(/\//g, '\\').toLowerCase();
-  return s;
+  const t = trimCwdText(p);
+  if (!t.text) return '';
+  let s = t.text;
+  // r243(审计后定案第 1 条):Windows 网络共享形态不取真实路径(会连到路径里的主机并交出当前用户的网络凭据),只按字面归一。
+  if (!isWindowsNetworkPath(t.trimmed, platform)) {
+    try { s = realpathSync.native(s); } catch { /* 不存在/无权限 → 回落归一化后的原串 */ }
+  }
+  return finalCwdForm(s, platform);
+}
+
+// canonicalCwd 的限时异步版(r243 审计后定案第 5 条):口径相同,取真实路径改走 realpathOutcome(限时、同路径在途合并、按卷熔断;
+// 用 fs/promises 的 realpath,不展开 Windows 8.3 短名,比对的两侧须同用本函数)。返回 { canonical } | { timedOut: true }。
+export async function canonicalCwdWithin(p, { platform = process.platform, timeoutMs = REALPATH_TIMEOUT_MS, realpathOf = realpathPromise } = {}) {
+  const t = trimCwdText(p);
+  if (!t.text) return { canonical: '' };
+  let s = t.text;
+  if (!isWindowsNetworkPath(t.trimmed, platform)) {
+    const r = await realpathOutcome(s, { timeoutMs, platform, realpathOf });
+    if (r.timedOut) return { timedOut: true };
+    if (r.real) s = r.real;
+  }
+  return { canonical: finalCwdForm(s, platform) };
+}
+
+// 两者共用的字面归一:去首尾空白(trimmed),再去尾部分隔符(text;全是分隔符 = 根,保留根)。
+function trimCwdText(p) {
+  const trimmed = String(p ?? '').trim();
+  return { trimmed, text: trimmed && (trimmed.replace(/[/\\]+$/, '') || (trimmed.startsWith('\\') ? '\\' : '/')) };
+}
+// 两者共用的末步:win32 分隔符统一为反斜杠并小写(Windows 路径大小写不敏感)。
+function finalCwdForm(s, platform) {
+  return platform === 'win32' ? s.replace(/\//g, '\\').toLowerCase() : s;
 }
 
 // ── r219:工作目录 → ~/.claude/projects 下的会话目录名,与命令行一致 ──────────────────────────────
@@ -235,90 +264,470 @@ export function isKnownClaudeWorkspace(...paths) {
 // 同 isKnownClaudeWorkspace,平台与 projects 目录可注入(单测在 macOS 上模拟 Linux / Windows);
 // 路径模块按平台取(win32 用 path.win32),默认与本机 path 模块相同。
 export function isKnownClaudeWorkspaceWith({ platform = process.platform, projectsDir = join(homedir(), '.claude', 'projects') } = {}, ...paths) {
-  const pathModule = platform === 'win32' ? nodePath.win32 : nodePath.posix;
   let knownNames;
   try {
     knownNames = new Set(readdirSync(projectsDir).map((n) => projectDirNameKey(n, platform)));
   } catch { return false; }
-  for (const p of paths) {
-    if (typeof p !== 'string' || !p) continue;
-    let cur = pathModule.resolve(p);
-    for (;;) {
-      const parent = pathModule.dirname(cur);
-      // 文件系统根(/ 或盘符根)不作为工作区匹配:历史上以 `/` 为 cwd 跑过一次 claude
-      // 就会留下 hash 条目 `-`,若认它等于放行整盘(实测抓到:/etc 都过) —— 门禁失效。
-      if (parent === cur) break;
-      if (knownNames.has(projectDirNameKey(projectDirNameOf(cur, platform), platform))) return true;
-      cur = parent;
-    }
-  }
-  return false;
+  return paths.some((p) => typeof p === 'string' && !!p && hasRegisteredAncestor(knownNames, p, platform));
 }
 
-export function resolveUnderHome(input, { label = 'path', requireCanonical = false } = {}) {
-  if (typeof input !== 'string' || !isAbsolute(input)) {
-    throw new Error(`invalid ${label}`);
+// p 本身或它的某个上级按 projectDirNameOf 换算出的目录名在 knownNames(已按 projectDirNameKey 归一)里。纯字符串。
+function hasRegisteredAncestor(knownNames, p, platform) {
+  const pathModule = platform === 'win32' ? nodePath.win32 : nodePath.posix;
+  let cur = pathModule.resolve(p);
+  for (;;) {
+    const parent = pathModule.dirname(cur);
+    // 文件系统根(/ 或盘符根)不作为工作区匹配:历史上以 `/` 为 cwd 跑过一次 claude
+    // 就会留下 hash 条目 `-`,若认它等于放行整盘(实测抓到:/etc 都过) —— 门禁失效。
+    if (parent === cur) return false;
+    if (knownNames.has(projectDirNameKey(projectDirNameOf(cur, platform), platform))) return true;
+    cur = parent;
   }
-  const resolved = resolve(input);
-  // requireCanonical 防止用户传 `..` / `.` 段绕过 $HOME 校验。
-  // 原实现 `resolved !== input` 在 Windows 上把分隔符差异 (`/` vs `\`) 也判成
-  // 非 canonical → worktree 创建报 "invalid path"。但 normalize(both) 又会消除
-  // `..` 段使两边相等漏放攻击。正确做法:显式检查 input 是否含 `..` / `.` 段。
-  if (requireCanonical) {
-    const segs = input.split(/[\\/]+/);
-    if (segs.some((s) => s === '.' || s === '..')) {
-      throw new Error(`invalid ${label}`);
-    }
-  }
-  if (!isPathInside(resolved, homedir())) {
-    throw new Error(`${label} outside $HOME`);
-  }
-  return resolved;
+}
+
+// ── r243:路径门禁 ────────────────────────────────────────────────────────────────────────────────────
+// 收工作目录或文件路径的接口一律经 checkWorkspacePath(取代 resolveUnderHome / resolveWorkspacePath,旧名已删,漏改的调用点在
+// 加载时报错)。只按真实路径(解开全部符号链接)放行:在家目录内,或在已登记工作区内(以链接为根、按链接路径登记的工作区按
+// 链接指向的真实目录算)。门禁不抛异常,返回 { ok:true, real, lexical } 或 { ok:false, status, code, message };调用方只用 real
+// 或 lexical(lexical = path.resolve 之后的形态),不再把原始输入交给文件系统或子进程(`lnk/..` 按系统语义解析到链接目标的
+// 上一级,与 path.resolve 不同)。漏写 await 时 g.ok、g.lexical 都是 undefined,落到拒绝分支或路径函数抛错。
+// 错误文案都是固定常量,不带路径与系统错误原文;原始错误只写服务日志。
+export const PATH_GATE_MESSAGES = Object.freeze({
+  outside: '路径不在家目录、也不在任何打开过的工作区目录内',
+  link: '路径经符号链接指向工作区外,已拒绝',
+  network: '不支持网络共享路径,已拒绝',
+  unresolved: '路径无法解析,已拒绝',
+  timeout: '读取工作区路径超时,请稍后重试',
+  unregistered: '该目录还没有登记为工作区',
+});
+export const PATH_GATE_TIMEOUT_MS = 5000;
+
+/**
+ * Windows 上以两个分隔符开头的路径(`\\主机\共享`、`//主机/共享`、`\\?\…`、`\\.\…`,斜杠方向任意组合):取真实路径、stat 都会
+ * 先连到路径里的主机并交出当前用户的网络凭据,一律在任何文件系统调用之前拒绝。只看字符串;其余平台恒 false。
+ */
+export function isWindowsNetworkPath(p, platform = process.platform) {
+  return platform === 'win32' && typeof p === 'string' && /^[\\/]{2}/.test(p);
+}
+
+/** Windows 长路径前缀:`\\?\UNC\主机\共享` → `\\主机\共享`,`\\?\C:\x` → `C:\x`;其余原样。 */
+export function stripWin32LongPrefix(p) {
+  if (typeof p !== 'string') return p;
+  if (/^\\\\\?\\UNC\\/i.test(p)) return `\\\\${p.slice(8)}`;
+  if (p.startsWith('\\\\?\\')) return p.slice(4);
+  return p;
 }
 
 /**
- * resolveUnderHome + "已知 claude 工作区"例外:$HOME 外但属于用户显式用过 claude 的
- * 项目目录(或其子路径)时放行——Windows 项目常在 D:\ 等其他盘、mac 会话可能改过
- * /tmp 下文件,纯 $HOME 门禁会让审查回滚/恢复整片报 "path outside $HOME"(用户实报)。
- * requireCanonical 语义保留:含 ./.. 段无论在哪都拒。realpath 前后两种形态都试
- * (mac /tmp → /private/tmp symlink、Windows junction 会让 hash 对不上)。
+ * 列目录时子项链接要不要跟随(取类型与大小):Windows 上链接目标是网络形态(去掉长路径前缀后以两个分隔符开头)不跟随,
+ * 该项按链接项返回;其余照旧跟随。只看 readlink 得到的字符串。
  */
-export function resolveWorkspacePath(input, opts = {}) {
-  try {
-    return resolveUnderHome(input, opts);
-  } catch (e) {
-    if (typeof input !== 'string' || !isAbsolute(input)) throw e;
-    if (opts.requireCanonical) {
-      const segs = input.split(/[\\/]+/);
-      if (segs.some((s) => s === '.' || s === '..')) throw e;
-    }
-    const resolved = resolve(input);
-    // realpath best-effort:目标可能不存在(恢复"已被删除的文件"),往上找最近
-    // 存在的祖先做 realpath 再把剩余段拼回(mac /tmp→/private/tmp 靠这步解开)。
-    let real = resolved;
-    {
-      let cur = resolved; const tail = [];
-      for (;;) {
-        try { real = tail.length ? join(realpathSync(cur), ...tail) : realpathSync(cur); break; }
-        catch {}
-        const parent = dirname(cur);
-        if (parent === cur) break;
-        tail.unshift(basename(cur));
-        cur = parent;
-      }
-    }
-    if (isKnownClaudeWorkspace(real, resolved)) {
-      // symlink 逃逸防护:realpath 改写过路径(如 /tmp/evil-link → /etc)时,实际
-      // 落点必须自身可信(在 $HOME 内或自己命中工作区),否则共享目录(/tmp)里
-      // 预埋的 symlink 能把"工作区例外"引到任意外部路径。mac 正常场景不受影响:
-      // /tmp/x → /private/tmp/x,real 自身命中 -private-tmp。
-      if (real !== resolved && !isPathInside(real, homedir()) && !isKnownClaudeWorkspace(real)) {
-        throw e;
-      }
-      return real;
-    }
-    throw e;
+export function shouldFollowListedLink(linkTarget, platform = process.platform) {
+  return !isWindowsNetworkPath(stripWin32LongPrefix(String(linkTarget ?? '')), platform);
+}
+
+// 按卷熔断的卷键:Windows 取盘符;其余系统 /Volumes、/net、/Network、/mnt、/media 下取前两段;其余路径不熔断(null)。
+const MOUNT_PREFIXES = new Set(['Volumes', 'net', 'Network', 'mnt', 'media']);
+export function volumeKeyOf(p, platform = process.platform) {
+  if (typeof p !== 'string') return null;
+  if (platform === 'win32') {
+    const m = /^([A-Za-z]):/.exec(p);
+    return m ? `${m[1].toUpperCase()}:` : null;
   }
+  const segs = p.split('/');
+  return segs[0] === '' && MOUNT_PREFIXES.has(segs[1]) && segs[2] ? `/${segs[1]}/${segs[2]}` : null;
+}
+
+// 某卷上一次取真实路径超时后记为「卡住」,直到那次底层调用返回才清除;期间同卷的解析直接按超时处理、不再发起调用,一个
+// 卡住的卷最多占线程池的一个线程(超时只是不再等,底层调用仍占着线程)。按解析函数分开存,单测注入的桩互不影响。
+// r243 审计后定案第 4 条:标记按来源分开记。'gate' = 门禁(5 秒期限)超时打下的;'probe' = 其余限时探测(列工作区每项 500 毫秒、
+// 斜杠命令清单找配置键等)超时打下的。门禁只认 'gate':冷盘或杀毒扫描让某次 500 毫秒的探测超时时,不至于整个盘(Windows 上按盘符)
+// 的门禁请求都直接 504;探测两种都认(门禁等满 5 秒的卷确实卡住)。
+const stuckVolumes = new WeakMap();
+function stuckMapOf(realpathOf, kind) {
+  let byKind = stuckVolumes.get(realpathOf);
+  if (!byKind) stuckVolumes.set(realpathOf, (byKind = { gate: new Map(), probe: new Map() }));
+  return byKind[kind === 'gate' ? 'gate' : 'probe'];
+}
+function markVolumeStuck(realpathOf, kind, key, pending) {
+  const m = stuckMapOf(realpathOf, kind);
+  m.set(key, pending);
+  const clear = () => { if (m.get(key) === pending) m.delete(key); };
+  pending.then(clear, clear);
+}
+// kind 为 'gate' 时只看门禁的标记,其余两种都看。
+function volumeStuckFor(realpathOf, kind, key) {
+  return stuckMapOf(realpathOf, 'gate').has(key) || (kind !== 'gate' && stuckMapOf(realpathOf, 'probe').has(key));
+}
+/** 该路径所在的卷当前是否标为卡住(kind:'gate' 只看门禁超时打下的标记;缺省两种都看)。 */
+export function isVolumeStuck(p, { platform = process.platform, realpathOf = realpathPromise, kind = 'probe' } = {}) {
+  const key = volumeKeyOf(p, platform);
+  return !!key && volumeStuckFor(realpathOf, kind, key);
+}
+
+/**
+ * 限时取真实路径(同路径在途合并 + 按卷熔断)。返回 { real } | { error }(原始错误,调用方只看 code、只写日志)
+ * | { timedOut: true }(本次超时;卷已标为卡住时另带 stuck: true,且没有发起调用)。
+ * stuckKind:'gate' 只供门禁(checkWorkspacePath、checkFileInsideDir)用;缺省 'probe'(见上方按来源分开记的说明)。
+ */
+export async function realpathOutcome(p, {
+  timeoutMs = REALPATH_TIMEOUT_MS, platform = process.platform, realpathOf = realpathPromise, stuckKind = 'probe',
+} = {}) {
+  const key = volumeKeyOf(p, platform);
+  if (key && volumeStuckFor(realpathOf, stuckKind, key)) return { timedOut: true, stuck: true };
+  if (!(timeoutMs > 0)) return { timedOut: true };
+  const pending = sharedRealpath(realpathOf, p);
+  let timer;
+  const timedOut = new Promise((done) => { timer = setTimeout(done, timeoutMs, REALPATH_TIMED_OUT); });
+  try {
+    const r = await Promise.race([pending.then((real) => ({ real }), (error) => ({ error })), timedOut]);
+    if (r === REALPATH_TIMED_OUT) {
+      if (key) markVolumeStuck(realpathOf, stuckKind, key, pending);
+      return { timedOut: true };
+    }
+    if ('real' in r && (typeof r.real !== 'string' || !r.real)) {
+      return { error: Object.assign(new Error('realpath returned no path'), { code: 'EINVAL' }) };
+    }
+    return r;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 列工作区用:目录是否还在。Windows 网络形态不碰盘、按存在处理;每项限时(默认 500 毫秒)并走按卷熔断,超时或卷卡住按存在
+ * 处理(网络盘慢时工作区照常显示,用户 2026-12-16 定);取不到真实路径(不存在、无权限)按不存在,与改前的 existsSync 相同。
+ */
+export async function workspaceDirPresent(p, { timeoutMs = REALPATH_TIMEOUT_MS, platform = process.platform, realpathOf = realpathPromise } = {}) {
+  if (typeof p !== 'string' || !p) return false;
+  if (isWindowsNetworkPath(p, platform)) return true;
+  const r = await realpathOutcome(p, { timeoutMs, platform, realpathOf });
+  return r.timedOut ? true : !!r.real;
+}
+
+// 限时等一个异步操作:结果 | null(出错或结果为空)| REALPATH_TIMED_OUT。
+async function settleWithin(fn, ms) {
+  if (!(ms > 0)) return REALPATH_TIMED_OUT;
+  let timer;
+  const t = new Promise((done) => { timer = setTimeout(done, ms, REALPATH_TIMED_OUT); });
+  try {
+    return await Promise.race([Promise.resolve().then(fn).then((v) => v || null, () => null), t]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 限时 lstat:Stats | null(取不到)| REALPATH_TIMED_OUT。
+function lstatWithin(lstatOf, p, ms) {
+  return settleWithin(() => lstatOf(p), ms);
+}
+
+function logGateError(label, err) {
+  console.warn(`[path-gate] ${label}: ${err?.code || 'ERR'} ${err?.message || err}`);
+}
+
+// 取真实路径的权限类失败(系统拒绝访问;macOS 上未授权的桌面、文稿目录是 EPERM)。只看错误码:fs 的错误总带 code,
+// 不按错误文本判断(路径里恰好带「permission denied」字样时会误判)。
+const ACCESS_DENIED_CODES = new Set(['EACCES', 'EPERM']);
+
+// 共用期限内取 lexical 的真实路径。只有 ENOENT 按 mustExist 处理:必须存在 → NOT_FOUND;允许不存在 → 往上找最近存在的上级
+// 取真实路径再拼回余下各段(途中某段自身有目录项却取不到真实路径 = 悬空链接,拒绝:写入会跟着链接落到别处)。
+// 其余错误(ELOOP、ENOTDIR、EACCES、EPERM、ENAMETOOLONG 等)→ UNRESOLVED,其中 EACCES、EPERM 另带 accessDenied:true;
+// 超时 → TIMEOUT。返回 { real } | { fail[, accessDenied] }。
+async function resolveRealWithin(lexical, { pathModule, mustExist, left, platform, realpathOf, lstatOf, label }) {
+  let cur = lexical;
+  const tail = [];
+  for (;;) {
+    const r = await realpathOutcome(cur, { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
+    if (r.timedOut) return { fail: 'TIMEOUT' };
+    if (r.real) {
+      const base = platform === 'win32' ? stripWin32LongPrefix(r.real) : r.real;
+      return { real: tail.length ? pathModule.join(base, ...tail) : base };
+    }
+    if (r.error?.code !== 'ENOENT') {
+      logGateError(label, r.error);
+      return { fail: 'UNRESOLVED', accessDenied: ACCESS_DENIED_CODES.has(r.error?.code) };
+    }
+    if (mustExist) return { fail: 'NOT_FOUND' };
+    const own = await lstatWithin(lstatOf, cur, left());
+    if (own === REALPATH_TIMED_OUT) return { fail: 'TIMEOUT' };
+    if (own) return { fail: 'UNRESOLVED' };
+    const parent = pathModule.dirname(cur);
+    if (parent === cur) return { fail: 'UNRESOLVED' };
+    tail.unshift(pathModule.basename(cur));
+    cur = parent;
+  }
+}
+
+// 字面上是不是同一个路径(越界时决定用哪条文案):macOS、Windows 不分大小写。
+function samePathText(a, b, platform) {
+  return platform === 'darwin' || platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+// 已登记的目录名:按 projectDirNameKey 归一的键 → projects 下的原名(不分大小写的盘上同一个键可能有几种拼写)。
+async function registeredNames(projectsDir, platform) {
+  const byKey = new Map();
+  try {
+    for (const n of await readdirPromise(projectsDir)) {
+      const k = projectDirNameKey(n, platform);
+      const list = byKey.get(k);
+      if (list) list.push(n); else byKey.set(k, [n]);
+    }
+  } catch { /* 没有 projects 目录 = 没有登记 */ }
+  return byKey;
+}
+
+// ── 工作区登记的完整路径(列工作区 listProjects 与门禁共用;r243 审计后定案第 2 条)──────────────────────────────────────
+// 添加工作区写的 .cgui-meta.json 的 cwd 优先(非 ASCII 路径的唯一可靠来源:目录名换算单向、有损);没有时按修改时间新 → 旧逐个取
+// 会话记录开头的 cwd(前 10 条可解析记录里第一条带 cwd 的),最多看 REGISTERED_CWD_PROBE_MAX 个文件、取到为止(r146c:最新的那个
+// 可能被回退裁得只剩摘要行)。都取不到时 null:列工作区另按目录名有损回落,门禁不认。
+export const REGISTERED_CWD_PROBE_MAX = 10;
+
+// 创建时间(毫秒,门禁第 ④ 条用):birthtimeMs;取不到(0 或不是有限数,Linux 上部分文件系统如此)时用 ctimeMs;都取不到 null。
+function createdAtMs(st) {
+  if (Number.isFinite(st?.birthtimeMs) && st.birthtimeMs > 0) return st.birthtimeMs;
+  return Number.isFinite(st?.ctimeMs) && st.ctimeMs > 0 ? st.ctimeMs : null;
+}
+
+// projects/<目录名>/.cgui-meta.json 的登记 { cwd, addedAt }:cwd 没有、读不了、不是非空字符串时整份 null;
+// addedAt 是添加工作区时写入的毫秒时间戳(settings.js 写 Date.now()),不是有限数时 null。
+async function readSidecarMeta(projectDir) {
+  try {
+    const meta = JSON.parse(await readFilePromise(join(projectDir, '.cgui-meta.json'), 'utf-8'));
+    if (typeof meta?.cwd !== 'string' || !meta.cwd) return null;
+    return { cwd: meta.cwd, addedAt: Number.isFinite(meta.addedAt) ? meta.addedAt : null };
+  } catch {
+    return null;
+  }
+}
+
+/** projects/<目录名>/.cgui-meta.json 里登记的 cwd;没有、读不了、不是非空字符串时 null。 */
+export async function readSidecarCwd(projectDir) {
+  return (await readSidecarMeta(projectDir))?.cwd ?? null;
+}
+
+/**
+ * 登记的完整路径。newestSessionFiles():按修改时间新 → 旧排好的会话文件名(只在没有 .cgui-meta.json 时调用);
+ * cwdOfSession(文件名):该会话记录开头的 cwd(取不到为 null,出错按取不到)。
+ * 返回 { cwd, sidecarCwd, addedAt }:sidecarCwd、addedAt 只在登记来自 .cgui-meta.json 时非空(addedAt 见 readSidecarMeta)。
+ */
+export async function registeredCwdOf(projectDir, { newestSessionFiles, cwdOfSession }) {
+  const sidecar = await readSidecarMeta(projectDir);
+  if (sidecar) return { cwd: sidecar.cwd, sidecarCwd: sidecar.cwd, addedAt: sidecar.addedAt };
+  for (const f of (await newestSessionFiles()).slice(0, REGISTERED_CWD_PROBE_MAX)) {
+    let cwd = null;
+    try { cwd = await cwdOfSession(f); } catch { /* 读不了的记录跳过 */ }
+    if (typeof cwd === 'string' && cwd) return { cwd, sidecarCwd: null, addedAt: null };
+  }
+  return { cwd: null, sidecarCwd: null, addedAt: null };
+}
+
+// 登记目录(projects/<目录名>)本身的创建时间(门禁第 ④ 条,按会话记录登记时用):只认 lstat 的 birthtimeMs;取不到(0、不是有限数、
+// lstat 失败)时 null、不放行,不退用 ctimeMs:目录的 ctime 每次增删会话文件都会变(开发交回后定案第 1 条)。
+async function registeredDirCreatedAtMs(projectDir, lstatOf) {
+  try {
+    const st = await lstatOf(projectDir);
+    return Number.isFinite(st?.birthtimeMs) && st.birthtimeMs > 0 ? st.birthtimeMs : null;
+  } catch {
+    return null;
+  }
+}
+
+// 门禁用:直接读盘取登记的完整路径与登记时间 { cwd, registeredAtMs }(列工作区走画像缓存;门禁这一支只在上级本身是链接时才走到,
+// 不接缓存)。登记时间:来自 .cgui-meta.json 的取它的 addedAt;来自会话记录的取登记目录本身的创建时间(registeredDirCreatedAtMs),
+// 不取会话文件的:换成链接之后在该路径新起的会话会成为修改时间最新、提供 cwd 的那份,而登记目录不晚于其中任何会话文件创建,
+// 也不受「只看最新 REGISTERED_CWD_PROBE_MAX 个」的限制。取不到 null。lstatOf 同门禁(单测可注入)。
+async function registeredRecordOnDisk(projectDir, lstatOf) {
+  const { cwd, sidecarCwd, addedAt } = await registeredCwdOf(projectDir, {
+    newestSessionFiles: async () => {
+      let names = [];
+      try { names = (await readdirPromise(projectDir)).filter((f) => f.endsWith('.jsonl')); } catch { /* 读不了按没有会话 */ }
+      const timed = [];
+      for (const f of names) {
+        try { timed.push({ f, t: (await statPromise(join(projectDir, f))).mtimeMs }); } catch { /* 跳过 */ }
+      }
+      return timed.sort((a, b) => b.t - a.t).map((x) => x.f);
+    },
+    cwdOfSession: async (f) => (await parseJsonl(join(projectDir, f), { limit: 10 }))
+      .find((r) => typeof r?.cwd === 'string' && r.cwd)?.cwd || null,
+  });
+  if (sidecarCwd) return { cwd, registeredAtMs: addedAt };
+  return { cwd, registeredAtMs: cwd ? await registeredDirCreatedAtMs(projectDir, lstatOf) : null };
+}
+
+/**
+ * 路径门禁。opts:
+ *   label            字段名(不合法与旧口径越界的文案里用);
+ *   mustExist        true(默认):不存在 → 404 not found;false:往上找最近存在的上级取真实路径再拼回(新建文件、撤回已删文件);
+ *   allowUploadDir   上传附件目录内也放行(文件接口);
+ *   homeOnly         只认家目录(局域网来源的会话导出);
+ *   requireCanonical 拒 `.` / `..` 段;
+ *   legacy           原 resolveUnderHome / resolveWorkspacePath 调用点的口径:越界与链接越界 400 `<label> outside $HOME`,网络形态 400;
+ *   timeoutMs        整次判定共用的期限(默认 5 秒),超时 504。
+ *   platform、realpathOf、lstatOf、home、projectsDir、uploadDir 仅供单测注入。
+ * 放行条件只看真实路径 real:在家目录或家目录的真实路径内;或(allowUploadDir)在上传目录内;或 real 本身或其上级已登记;或字面
+ * 路径的某个已登记上级(由近及远)本身是链接或联接点、完整路径与登记记录一致(文本只差大小写或 Unicode 归一时须是同一目录项)、
+ * 链接本身不晚于登记时创建、真实路径包含 real 且不是根、不涉及家目录与 projects 目录(以链接为根、按链接路径登记的工作区,
+ * 见函数末尾的说明;lstatOf 在比对目录项时另收 { bigint: true })。「已登记」= 按命令行规则换算的目录名在 ~/.claude/projects 下存在
+ * (比较目录名,换算有损;real 本身或其上级按目录名判定的撞名局限沿用现状);macOS 与 Windows 不分大小写;文件系统根不算。
+ * 取真实路径因权限失败(EACCES、EPERM)被拒时照样是 400 UNRESOLVED「路径无法解析」,结果另带 errorKind:'ACCESS_DENIED'(错误类别,
+ * 不含系统错误原文)。分叉点 8549e65a0 上对这类失败回 no-disk-access(授权提示 +「打开设置」)的 git 状态与 git 初始化据此回原来
+ * 那份响应;其余调用方不看它,按错误契约回 400。
+ */
+export async function checkWorkspacePath(input, {
+  label = 'path',
+  mustExist = true,
+  allowUploadDir = false,
+  homeOnly = false,
+  requireCanonical = false,
+  legacy = false,
+  timeoutMs = PATH_GATE_TIMEOUT_MS,
+  platform = process.platform,
+  realpathOf = realpathPromise,
+  lstatOf = lstatPromise,
+  home = homedir(),
+  projectsDir = join(home, '.claude', 'projects'),
+  uploadDir = UPLOAD_DIR,
+} = {}) {
+  const pathModule = platform === 'win32' ? nodePath.win32 : nodePath.posix;
+  const deny = (code, status, message) => ({ ok: false, status, code, message });
+  // 1. 形态
+  if (typeof input !== 'string' || !input || input.includes('\0') || !pathModule.isAbsolute(input)
+    || (requireCanonical && input.split(/[\\/]+/).some((s) => s === '.' || s === '..'))) {
+    return deny('INVALID', 400, `invalid ${label}`);
+  }
+  // 2. Windows 网络形态:此前零文件系统调用
+  const network = () => deny('NETWORK', legacy ? 400 : 403, PATH_GATE_MESSAGES.network);
+  if (isWindowsNetworkPath(input, platform)) return network();
+  const lexical = pathModule.resolve(input);
+  if (isWindowsNetworkPath(lexical, platform)) return network();
+  // 3–4. 限时取真实路径(整次共用期限、按卷熔断)
+  const deadline = Date.now() + timeoutMs;
+  const left = () => deadline - Date.now();
+  const failed = (code) => (code === 'TIMEOUT' ? deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout)
+    : code === 'NOT_FOUND' ? deny('NOT_FOUND', 404, 'not found')
+      : deny('UNRESOLVED', 400, PATH_GATE_MESSAGES.unresolved));
+  const resolved = await resolveRealWithin(lexical, { pathModule, mustExist, left, platform, realpathOf, lstatOf, label });
+  // 权限类失败照样按无法解析拒绝,结果另带错误类别(见函数说明)。
+  if (resolved.fail) return resolved.accessDenied ? { ...failed(resolved.fail), errorKind: 'ACCESS_DENIED' } : failed(resolved.fail);
+  const { real } = resolved;
+  const pass = () => ({ ok: true, real, lexical });
+  const inside = (child, parent) => isPathInsideWith(pathModule, child, parent);
+  const realOf = (r) => (platform === 'win32' ? stripWin32LongPrefix(r) : r);
+  const outside = () => {
+    const viaLink = !samePathText(real, lexical, platform);
+    if (legacy) return deny(viaLink ? 'LINK_OUTSIDE' : 'OUTSIDE', 400, `${label} outside $HOME`);
+    return viaLink ? deny('LINK_OUTSIDE', 403, PATH_GATE_MESSAGES.link) : deny('OUTSIDE', 403, PATH_GATE_MESSAGES.outside);
+  };
+  // 5. 放行条件
+  if (inside(real, home)) return pass();
+  const homeReal = await realpathOutcome(pathModule.resolve(home), { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
+  if (homeReal.timedOut) return failed('TIMEOUT');
+  if (homeReal.real && inside(real, realOf(homeReal.real))) return pass();
+  if (homeOnly) return outside();
+  if (allowUploadDir) {
+    const realpathFn = realpathOf === realpathPromise ? realpathNative : realpathOf;
+    if (await isInsideUploadDir(real, { uploadDir, pathModule, realpathFn })) return pass();
+  }
+  const known = await registeredNames(projectsDir, platform);
+  if (!known.size) return outside();
+  if (hasRegisteredAncestor(known, real, platform)) return pass();
+  // 字面路径的已登记上级(由近及远):以链接为根、按链接路径登记的工作区(旧版登记、Windows 联接点)按链接指向的真实目录算。
+  // 目录名换算有损,撞名的链接能借这一支让门禁对它指向的任意目录放行(审计重要 1),目录名命中之后还要同时满足(按代价由低到高判):
+  //   ① 上级本身是符号链接或联接点(lstat);
+  //   ③ 它的真实路径包含 real,且不是文件系统根或盘符根,不等于也不包含家目录(含家目录的真实路径),不包含 projects 目录(含真实路径);
+  //   ② 它的完整路径与登记记录一致(registeredCwdOf:.cgui-meta.json 或会话记录开头的 cwd;macOS、Windows 不分大小写)。两边文本
+  //      不完全相同(只差大小写或 Unicode 归一)时,再对两个路径各 lstat 一次,设备号与 inode 都相同才算对上:区分大小写或区分归一的卷上,
+  //      与登记目录只差写法的兄弟链接是另一个目录项,不能冒用登记(复审建议 1);
+  //   ④ 链接本身的创建时间(lstat 的 birthtimeMs,取不到用 ctimeMs)不晚于登记时间(.cgui-meta.json 的 addedAt;按会话记录登记的取
+  //      登记目录 projects/<目录名> 本身的创建时间,只认 birthtimeMs、取不到不放行,见 registeredDirCreatedAtMs),按毫秒比:
+  //      挡住「先登记真实目录、之后仓库把它换成链接」(复审重要 1;git 不保留时间戳,拉取下来的链接总是新建的)。已知局限:能保留
+  //      创建时间的解包方式可把链接时间往前拨;合法的「先登记、后把目录搬走换成链接」也被拒(同本轮之前,403)。
+  const exactForm = (p) => pathModule.resolve(platform === 'win32' ? stripWin32LongPrefix(p) : p);
+  const foldForm = (s) => (platform === 'darwin' ? s.normalize('NFC') : s);
+  // 目录项身份「设备号:inode」;按 bigint 读,免得 Windows 上 64 位的文件号转成数字丢精度;inode 为 0(文件系统不提供)按取不到。
+  const entryIdOf = (st) => (st && st.dev != null && st.ino != null && String(st.ino) !== '0' ? `${st.dev}:${st.ino}` : null);
+  const sameRegisteredPath = async (registered, cur) => {
+    const a = exactForm(registered); const b = exactForm(cur);
+    if (a === b) return true;
+    if (!samePathText(foldForm(a), foldForm(b), platform)) return false;
+    const sa = await settleWithin(() => lstatOf(a, { bigint: true }), left());
+    if (sa === REALPATH_TIMED_OUT) return 'TIMEOUT';
+    const sb = await settleWithin(() => lstatOf(b, { bigint: true }), left());
+    if (sb === REALPATH_TIMED_OUT) return 'TIMEOUT';
+    const id = entryIdOf(sa);
+    return id !== null && id === entryIdOf(sb);
+  };
+  let projectsReal; // 惰性取一次:undefined 未取 | null 取不到 | 字符串
+  const linkRootVerdict = async (cur, names) => {
+    const own = await lstatWithin(lstatOf, cur, left());
+    if (own === REALPATH_TIMED_OUT) return 'TIMEOUT';
+    if (!own?.isSymbolicLink?.()) return 'SKIP';
+    const r = await realpathOutcome(cur, { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
+    if (r.timedOut) return 'TIMEOUT';
+    if (!r.real) return 'SKIP';
+    const rootReal = realOf(r.real);
+    if (!inside(real, rootReal) || pathModule.dirname(rootReal) === rootReal) return 'SKIP';
+    if (inside(home, rootReal) || (homeReal.real && inside(realOf(homeReal.real), rootReal))) return 'SKIP';
+    if (inside(projectsDir, rootReal)) return 'SKIP';
+    if (projectsReal === undefined) {
+      const pr = await realpathOutcome(pathModule.resolve(projectsDir), { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
+      if (pr.timedOut) return 'TIMEOUT';
+      projectsReal = pr.real ? realOf(pr.real) : null;
+    }
+    if (projectsReal && inside(projectsReal, rootReal)) return 'SKIP';
+    const linkCreatedAt = createdAtMs(own);
+    if (linkCreatedAt === null) return 'SKIP';
+    for (const name of names) {
+      const rec = await settleWithin(() => registeredRecordOnDisk(join(projectsDir, name), lstatOf), left());
+      if (rec === REALPATH_TIMED_OUT) return 'TIMEOUT';
+      if (typeof rec?.cwd !== 'string' || !pathModule.isAbsolute(rec.cwd)) continue;
+      const same = await sameRegisteredPath(rec.cwd, cur);
+      if (same === 'TIMEOUT') return 'TIMEOUT';
+      if (same && Number.isFinite(rec.registeredAtMs) && Math.floor(linkCreatedAt) <= Math.floor(rec.registeredAtMs)) return 'PASS';
+    }
+    return 'SKIP';
+  };
+  for (let cur = lexical; ;) {
+    const parent = pathModule.dirname(cur);
+    if (parent === cur) break;
+    const names = known.get(projectDirNameKey(projectDirNameOf(cur, platform), platform));
+    if (names) {
+      const verdict = await linkRootVerdict(cur, names);
+      if (verdict === 'TIMEOUT') return failed('TIMEOUT');
+      if (verdict === 'PASS') return pass();
+    }
+    cur = parent;
+  }
+  return outside();
+}
+
+/**
+ * 拼出的文件再查一次:记忆的 CLAUDE.md / .claude/CLAUDE.md / CLAUDE.local.md、项目钩子的 .claude/settings.json,在工作目录过门禁
+ * 之后,按「允许不存在」取真实路径,必须落在工作目录的真实路径 dirReal 之内(比「在家目录内」严:挡住仓库里 `CLAUDE.md → ~/.zshrc`
+ * 这类指向家目录其他文件的链接);读写按返回的 real 进行。工作区内部的链接(`CLAUDE.md → AGENTS.md`)照常可用。
+ * 返回 { ok:true, real } 或 { ok:false, status, code, message };越界 403(legacy 时 400)+ 链接越界文案。
+ */
+export async function checkFileInsideDir(filePath, dirReal, {
+  legacy = false,
+  timeoutMs = PATH_GATE_TIMEOUT_MS,
+  platform = process.platform,
+  realpathOf = realpathPromise,
+  lstatOf = lstatPromise,
+} = {}) {
+  const pathModule = platform === 'win32' ? nodePath.win32 : nodePath.posix;
+  const deny = (code, status, message) => ({ ok: false, status, code, message });
+  if (typeof filePath !== 'string' || typeof dirReal !== 'string' || !pathModule.isAbsolute(filePath) || !pathModule.isAbsolute(dirReal)) {
+    return deny('INVALID', 400, 'invalid path');
+  }
+  const deadline = Date.now() + timeoutMs;
+  const resolved = await resolveRealWithin(pathModule.resolve(filePath), {
+    pathModule, mustExist: false, left: () => deadline - Date.now(), platform, realpathOf, lstatOf, label: 'file',
+  });
+  if (resolved.fail === 'TIMEOUT') return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+  if (resolved.fail) return deny('UNRESOLVED', 400, PATH_GATE_MESSAGES.unresolved);
+  if (!isPathInsideWith(pathModule, resolved.real, dirReal)) return deny('LINK_OUTSIDE', legacy ? 400 : 403, PATH_GATE_MESSAGES.link);
+  return { ok: true, real: resolved.real };
 }
 
 // ── r220:会话编号的 UUID 形态(8-4-4-4-12 位十六进制,不分大小写)─────────────────────────────────

@@ -19,7 +19,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { cleanChildEnv } from '../utils/child-env.js';
 import { resolveCatalogCli } from '../utils/claude-resolver.js';
-import { resolveWorkspacePath, canonicalCwd } from '../utils/safe-path.js';
+import { checkWorkspacePath, canonicalCwdWithin, isWindowsNetworkPath, realpathOutcome, REALPATH_TIMEOUT_MS } from '../utils/safe-path.js';
 import { killTreeByPid } from '../utils/process-tree.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
 import { readRegularFileCapped, MCP_JSON_MAX_BYTES } from '../utils/read-capped.js';
@@ -272,7 +272,7 @@ export function createNativeCatalog(overrides = {}) {
     query: sdkQuery,
     execFile: nodeExecFile,
     resolveCli: resolveCatalogCli,
-    resolveWorkspace: resolveWorkspacePath,
+    resolveWorkspace: (raw) => checkWorkspacePath(raw, { label: 'cwd' }), // 返回门禁对象(r243)
     env: cleanChildEnv,
     home: homedir,
     // 给了 maxBytes(工作区 .mcp.json、命令行配置)→ 非阻塞打开、只读普通文件、限量;没给(个人设置)照旧整份读
@@ -335,13 +335,15 @@ export function createNativeCatalog(overrides = {}) {
   const safeResolveCli = () => { try { return d.resolveCli() || null; } catch { return null; } };
 
   // ── cwd 门禁(接口二:相对路径、不存在或不是目录、家目录外且没跑过会话 → 不可用)─────────────────────
-  function checkCwd(raw) {
+  // r243:经路径门禁(d.resolveWorkspace 返回门禁对象)按真实路径判定,工作区里指向外部的链接不可用;statSync 改异步。
+  async function checkCwd(raw) {
     if (raw === undefined || raw === null || raw === '') return { cwd: null, invalid: false };
     if (typeof raw !== 'string' || !path.isAbsolute(raw)) return { cwd: null, invalid: true };
-    let p;
-    try { p = d.resolveWorkspace(raw); } catch { return { cwd: null, invalid: true }; }
-    try { if (!statSync(p).isDirectory()) return { cwd: null, invalid: true }; } catch { return { cwd: null, invalid: true }; }
-    return { cwd: p, invalid: false };
+    const g = await Promise.resolve().then(() => d.resolveWorkspace(raw)).catch(() => null);
+    if (!g || g.ok !== true || typeof g.lexical !== 'string') return { cwd: null, invalid: true };
+    const st = await fsp.stat(g.lexical).catch(() => null);
+    if (!st || !st.isDirectory()) return { cwd: null, invalid: true };
+    return { cwd: g.lexical, invalid: false };
   }
 
   /** 工作区及其各级上级目录,到家目录(不含)或根目录为止;近的在前。 */
@@ -625,7 +627,7 @@ export function createNativeCatalog(overrides = {}) {
    */
   async function readCommands({ cwd, sessionId, refresh } = {}) {
     try {
-      const c = checkCwd(cwd);
+      const c = await checkCwd(cwd);
       const cat = await getCatalog(c.cwd, !!refresh);
       let error = cat.error;
       let commands = null;
@@ -642,7 +644,8 @@ export function createNativeCatalog(overrides = {}) {
         }
       }
       if (!error && c.invalid) error = nativeError(new CatalogError('INVALID_INPUT', '工作区路径不可用,已按中立目录读取'));
-      return { commands, native: nativeOf(cat.origin, cat.stale, error, cat.at) };
+      // r243:工作区路径被门禁拒绝或不可用时另在顶层带 error(不论命令行读取是否出错;前端只读 native,菜单照常)
+      return { commands, native: nativeOf(cat.origin, cat.stale, error, cat.at), ...(c.invalid ? { error: '工作区路径不可用,已按中立目录读取' } : {}) };
     } catch (err) {
       return { commands: null, native: nativeOf('probe', false, nativeError(err), d.now()) };
     }
@@ -687,7 +690,7 @@ export function createNativeCatalog(overrides = {}) {
   /** 子代理。返回 { agents, native };永不抛错。没读到原生代理表时只列个人目录文件(loaded:null)。 */
   async function readAgents({ cwd, refresh } = {}) {
     try {
-      const c = checkCwd(cwd);
+      const c = await checkCwd(cwd);
       const cfg = configDir(); // 个人代理目录在命令行配置目录下;不确定时不列个人目录文件
       const [cat, userFiles, projectIndex] = await Promise.all([
         getCatalog(c.cwd, !!refresh),
@@ -703,7 +706,8 @@ export function createNativeCatalog(overrides = {}) {
       const pluginNames = new Set(cat.value?.pluginNames || []);
       const agents = mergeAgentLists({ nativeAgents, userFiles, projectIndex, pluginNames });
       if (!error && c.invalid) error = nativeError(new CatalogError('INVALID_INPUT', '工作区路径不可用,已按中立目录读取'));
-      return { agents, native: nativeOf(cat.origin, cat.stale, error, cat.at) };
+      // r243:同 readCommands,工作区路径不可用时另在顶层带 error(契约:200 + error)
+      return { agents, native: nativeOf(cat.origin, cat.stale, error, cat.at), ...(c.invalid ? { error: '工作区路径不可用,已按中立目录读取' } : {}) };
     } catch (err) {
       return { agents: [], native: nativeOf('probe', false, nativeError(err), d.now()) };
     }
@@ -758,12 +762,19 @@ export function createNativeCatalog(overrides = {}) {
 
   /**
    * 工作区在 projects 里的键:依次试 realpath 后 NFC(命令行写入时的形式)、realpath 原样、给的路径;
-   * 都没有时找末段同名的键,用 canonicalCwd 比对(符号链接别名、Windows 分隔符与大小写)。找不到 → null。
+   * 都没有时找末段同名的键,用 canonicalCwdWithin 比对(符号链接别名、Windows 分隔符与大小写)。找不到 → null。
    */
   async function projectKeyOf(projects, ws) {
     if (!isPlainObject(projects)) return null;
-    let real = null;
-    try { real = await fsp.realpath(ws); } catch { /* 不存在或无权限:只试给的路径 */ }
+    // r243:网络共享形态的工作区不解析(Windows 上取真实路径会连到路径里的主机)。整个查找共用一个期限(REALPATH_TIMEOUT_MS):
+    // 取工作区的真实路径、末段同名各键的取真实路径都限时并走按卷熔断,任一步超时不再往下比(审计后定案第 5 条;原来后两步是
+    // 同步的 canonicalCwd,键落在卡住的挂载上会冻住主线程)。
+    if (isWindowsNetworkPath(ws, d.platform)) return null;
+    const deadline = Date.now() + REALPATH_TIMEOUT_MS;
+    const limit = () => ({ platform: d.platform, timeoutMs: deadline - Date.now() });
+    const probe = await realpathOutcome(ws, limit());
+    if (probe.timedOut) return null;
+    const real = probe.real || null; // 不存在或无权限:只试给的路径
     for (const k of real ? [real.normalize('NFC'), real, ws] : [ws]) if (Object.hasOwn(projects, k)) return k;
     const lastSeg = (p) => {
       const b = path.basename(String(p).replace(/[/\\]+$/, '')).normalize('NFC');
@@ -771,8 +782,15 @@ export function createNativeCatalog(overrides = {}) {
     };
     const seg = lastSeg(ws);
     if (!seg) return null;
-    const canon = canonicalCwd(ws, d.platform);
-    for (const k of Object.keys(projects)) if (lastSeg(k) === seg && canonicalCwd(k, d.platform) === canon) return k;
+    const canon = await canonicalCwdWithin(ws, limit());
+    if (canon.timedOut) return null;
+    // 网络共享形态的键跳过,不取真实路径(r243)
+    for (const k of Object.keys(projects)) {
+      if (isWindowsNetworkPath(k, d.platform) || lastSeg(k) !== seg) continue;
+      const c = await canonicalCwdWithin(k, limit());
+      if (c.timedOut) return null;
+      if (c.canonical === canon.canonical) return k;
+    }
     return null;
   }
 
@@ -915,7 +933,7 @@ export function createNativeCatalog(overrides = {}) {
     const deadline = d.now() + d.toolsTimeoutMs;
     if (typeof name !== 'string' || !name || name.length > 128) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
     if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
-    const c = checkCwd(cwd);
+    const c = await checkCwd(cwd);
     if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
     const key = `${c.cwd}${KEY_SEP}${name}`;
     const cached = toolsCache.get(key);
@@ -1209,14 +1227,32 @@ export function createNativeCatalog(overrides = {}) {
    * 总时限 toggleTimeoutMs(含排队);排队中到时的移出队列(504),队满 429。先回应,之后关中和进程、同步其余空闲会话,
    * 都结束后才放开队列。不动界面停用表、不 touch 全局换代戳、不清全局列表缓存。
    */
+  // 进写队列的次序(r243 开发交回后定案第 4 条):排在最后的那个开关请求已进队或已退出时兑现,见 toggleMcpInWorkspace
+  let toggleTurnTail = Promise.resolve();
+
   async function toggleMcpInWorkspace({ cwd, sessionId, name, enabled } = {}) {
     const deadline = d.now() + d.toggleTimeoutMs;
     if (typeof name !== 'string' || !TOGGLE_NAME_RE.test(name)) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
     if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
-    const c = checkCwd(cwd);
-    if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
-    if (typeof enabled !== 'boolean') throw new CatalogError('INVALID_INPUT', 'enabled 必须是 true 或 false');
-    const release = await writeLimiter.acquire(deadline).catch((e) => {
+    // 按调用顺序进写队列:路径检查是异步的,各请求同时检查,谁先检查完不定;所以调用时(检查之前)就排定次序,检查通过的等前一个
+    // 请求进了队列或已退出才进队,检查不通过的直接报错、不等。检查与等候都计入总时限,到时回 504(同排队中到时)并让出次序,
+    // 前一个请求的路径检查卡住也不会让后面的一直等。报错先后不变:名字、cwd、enabled,之后才是队满 429 / 超时 504。
+    const prevTurn = toggleTurnTail;
+    let leaveTurn;
+    const turnLeft = new Promise((resolve) => { leaveTurn = resolve; });
+    toggleTurnTail = prevTurn.then(() => turnLeft);
+    let ws;
+    let acquiring;
+    try {
+      const c = await raceTimeout(checkCwd(cwd), deadline - d.now());
+      if (c === TIMEOUT) throw toggleTimeoutError();
+      if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
+      if (typeof enabled !== 'boolean') throw new CatalogError('INVALID_INPUT', 'enabled 必须是 true 或 false');
+      if (await raceTimeout(prevTurn, deadline - d.now()) === TIMEOUT) throw toggleTimeoutError();
+      ws = c.cwd;
+      acquiring = writeLimiter.acquire(deadline); // 同步进队(或直接拿到名额),之后才轮到下一个请求进队
+    } finally { leaveTurn(); }
+    const release = await acquiring.catch((e) => {
       if (e?.code === 'BUSY') throw new CatalogError('BUSY', TOGGLE_MSG.busy);
       throw e?.code === 'CLI_TIMEOUT' ? toggleTimeoutError() : e;
     });
@@ -1224,7 +1260,7 @@ export function createNativeCatalog(overrides = {}) {
     let result = null;
     let failure = null;
     try {
-      result = await runToggle({ ws: c.cwd, sessionId: typeof sessionId === 'string' && sessionId ? sessionId : null, name, enabled, deadline }, after);
+      result = await runToggle({ ws, sessionId: typeof sessionId === 'string' && sessionId ? sessionId : null, name, enabled, deadline }, after);
     } catch (err) { failure = asCatalogError(err); }
     // 先回应:调用方在微任务里拿到结果;下一个宏任务起才关中和进程、同步其余会话,都结束后放开队列
     sleep(0).then(() => Promise.allSettled(after.map((fn) => Promise.resolve().then(fn)))).finally(release);
@@ -1249,7 +1285,7 @@ export function createNativeCatalog(overrides = {}) {
    */
   async function readWorkspaceMcpState({ cwd, sessionId } = {}) {
     if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
-    const c = checkCwd(cwd);
+    const c = await checkCwd(cwd);
     if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
     const ws = c.cwd;
     const [store, live] = await Promise.all([

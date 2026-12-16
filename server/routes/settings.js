@@ -1,12 +1,12 @@
 import { Router } from 'express';
-import { readFile, writeFile, mkdir, copyFile, unlink, readdir, rename, chmod } from 'fs/promises';
+import { readFile, writeFile, mkdir, copyFile, unlink, readdir, rename, chmod, stat as statAsync } from 'fs/promises';
 import { existsSync } from 'fs';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { join, isAbsolute, dirname } from 'path';
 import { homedir } from 'os';
 import { randomUUID } from 'crypto';
-import { resolveWorkspacePath, isPathInside, resolveProjectDirName } from '../utils/safe-path.js';
+import { checkWorkspacePath, checkFileInsideDir, isPathInside, resolveProjectDirName } from '../utils/safe-path.js';
 import { parseAvatar, sanitizeAvatar, AVATAR_FILE_RE } from '../utils/avatar.js';
 import { createConnection } from 'node:net';
 import { startOpenAIProxy, setOpenAIUpstream, getProxyPort } from '../services/openai-proxy.js';
@@ -683,28 +683,38 @@ async function resolveOpenAIUpstreamById(id) {
 // GET /api/settings — read current settings
 // ── 项目级 hooks(<项目>/.claude/settings.json 的 hooks 字段)──────────────
 // 场景:技能自带 hook 但只想在某个项目里生效 → 写项目级而非全局。cwd 必须过
-// resolveWorkspacePath 门禁(HOME 内或已知 claude 工作区,拒任意路径);PUT 读-合-写
-// 只动 hooks 键,不整文件覆盖(项目 settings.json 里手写的权限/env 等其它字段不能丢)。
+// 路径门禁(r243:按真实路径在家目录内或已登记工作区内;被拒 400 path outside $HOME,网络形态 400,超时 504);
+// .claude/settings.json 写的是会执行命令的钩子配置,拼出后再按真实路径查一次,须在工作目录真实路径内(.claude 是指向外部的
+// 链接时 400 链接越界文案),读写按这个真实路径进行。PUT 读-合-写只动 hooks 键,不整文件覆盖(项目 settings.json 里手写的
+// 权限/env 等其它字段不能丢)。
+async function projectHooksFile(rawCwd) {
+  const g = await checkWorkspacePath(rawCwd, { legacy: true, mustExist: false });
+  if (!g.ok) return { status: g.status, error: g.message };
+  const f = await checkFileInsideDir(join(g.real, '.claude', 'settings.json'), g.real, { legacy: true });
+  return f.ok ? { file: f.real } : { status: f.status, error: f.message };
+}
 router.get('/project-hooks', async (req, res) => {
   try {
-    const root = resolveWorkspacePath(String(req.query.cwd || ''));
-    const file = join(root, '.claude', 'settings.json');
-    if (!existsSync(file)) return res.json({ hooks: {}, exists: false });
+    const target = await projectHooksFile(String(req.query.cwd || ''));
+    if (!target.file) return res.status(target.status).json({ error: target.error });
+    const { file } = target;
+    if (!(await statAsync(file).catch(() => null))) return res.json({ hooks: {}, exists: false });
     const data = JSON.parse(await readFile(file, 'utf-8'));
     res.json({ hooks: data.hooks || {}, exists: true });
   } catch (e) {
-    res.status(e instanceof SyntaxError ? 500 : 400).json({ error: e instanceof SyntaxError ? '项目 settings.json 不是合法 JSON,请先手动修复' : e.message });
+    res.status(e instanceof SyntaxError ? 500 : 400).json({ error: e instanceof SyntaxError ? '项目 settings.json 不是合法 JSON,请先手动修复' : '读取项目 settings.json 失败' });
   }
 });
 router.put('/project-hooks', async (req, res) => {
   try {
-    const root = resolveWorkspacePath(String(req.body?.cwd || ''));
+    const target = await projectHooksFile(String(req.body?.cwd || ''));
+    if (!target.file) return res.status(target.status).json({ error: target.error });
     const hooks = req.body?.hooks;
     if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return res.status(400).json({ error: 'hooks 必须是对象' });
-    const dir = join(root, '.claude');
-    const file = join(dir, 'settings.json');
+    const { file } = target;
+    const dir = dirname(file);
     let data = {};
-    if (existsSync(file)) {
+    if (await statAsync(file).catch(() => null)) {
       try { data = JSON.parse(await readFile(file, 'utf-8')); }
       catch { return res.status(500).json({ error: '项目 settings.json 已损坏(非法 JSON),拒绝写入以免覆盖,请先手动修复' }); }
     }
@@ -712,7 +722,7 @@ router.put('/project-hooks', async (req, res) => {
     await mkdir(dir, { recursive: true });
     await writeFile(file, JSON.stringify(data, null, 2));
     res.json({ ok: true });
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  } catch { res.status(400).json({ error: '写入项目 settings.json 失败' }); }
 });
 
 // 全局 hooks 窄端点:HooksTab 保存不再走整文件 PUT /settings(那是"面板打开时快照"的

@@ -5,15 +5,17 @@ import { join, dirname, basename, resolve as pathResolve } from 'path';
 import { mkdir } from 'fs/promises';
 import { homedir } from 'os';
 import { stat } from 'fs/promises';
-import { isPathInside, resolveWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
+import { isPathInside, checkWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
 
-function safe(p) {
-  // resolveWorkspacePath = $HOME 门禁 + 已知 claude 工作区例外(Windows 项目常在
-  // D:\ 等其他盘,纯 $HOME 门禁让 worktree 功能在这类项目上整体不可用);../. 段仍拒。
-  return resolveWorkspacePath(p, { requireCanonical: true });
+// r243:路径门禁 = 按真实路径在家目录内或已登记工作区内(Windows 项目常在 D:\ 等其他盘,工作区例外照旧;工作区里指向外部的
+// 链接不放行);../. 段仍拒。返回字面路径(保持 git、工作树里的路径形态);被拒抛带 status 的错误(400,超时 504)。
+async function safe(p) {
+  const g = await checkWorkspacePath(p, { requireCanonical: true, legacy: true, mustExist: false });
+  if (!g.ok) throw Object.assign(new Error(g.message), { status: g.status });
+  return g.lexical;
 }
 
 async function findGitRoot(start) {
@@ -47,8 +49,8 @@ function normPath(p) {
  *  不开任意路径 git 执行口。校验失败已写响应,调用方拿到 null 直接 return。 */
 async function requireWorktree(req, res) {
   const src = req.method === 'GET' ? req.query : (req.body || {});
-  const cwd = safe(String(src.cwd || ''));
-  const wtPath = safe(String(src.path || ''));
+  const cwd = await safe(String(src.cwd || ''));
+  const wtPath = await safe(String(src.path || ''));
   const root = await findGitRoot(cwd);
   if (!root) { res.status(400).json({ error: 'not inside a git repo' }); return null; }
   const out = await execFileP('git', ['-C', root, 'worktree', 'list', '--porcelain'], { timeout: 10000 });
@@ -99,7 +101,7 @@ export const isValidBaseRef = (s) =>
  *  base(可选):分支名或 commit,新建分支从它出发;缺省保持现状(当前 HEAD)。 */
 router.post('/worktree', async (req, res) => {
   try {
-    const cwd = safe(req.body?.cwd || '');
+    const cwd = await safe(req.body?.cwd || '');
     let name = String(req.body?.name || `session-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '-');
     // 全非 ASCII 名(如中文)会整体塌缩成 '---':与输入毫无关联,且第二个中文名
     // 撞车"分支已存在"。净化后不含任何字母数字 → 回落时间戳名。
@@ -151,14 +153,14 @@ router.post('/worktree', async (req, res) => {
     const projectHash = (await resolveProjectDirName(target)).name;
     res.json({ ok: true, path: target, branch, root, reusedBranch: branchExists, base, projectHash });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
 /** GET /api/worktree?cwd=... → list worktrees + last commit + dirty file count */
 router.get('/worktree', async (req, res) => {
   try {
-    const cwd = safe(String(req.query.cwd || ''));
+    const cwd = await safe(String(req.query.cwd || ''));
     const root = await findGitRoot(cwd);
     if (!root) return res.status(400).json({ error: 'not inside a git repo' });
     const out = await execFileP('git', ['-C', root, 'worktree', 'list', '--porcelain'], { timeout: 10000 });
@@ -234,7 +236,7 @@ router.get('/worktree', async (req, res) => {
 
     res.json({ root, trees, branches });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
@@ -444,8 +446,8 @@ router.post('/worktree/reveal', async (req, res) => {
 /** DELETE /api/worktree  { cwd, path, force?, deleteBranch? } */
 router.delete('/worktree', async (req, res) => {
   try {
-    const cwd = safe(req.body?.cwd || '');
-    const wtPath = safe(req.body?.path || '');
+    const cwd = await safe(req.body?.cwd || '');
+    const wtPath = await safe(req.body?.path || '');
     const root = await findGitRoot(cwd);
     if (!root) return res.status(400).json({ error: 'not inside a git repo' });
     if (wtPath === root) return res.status(400).json({ error: 'refusing to remove main worktree' });
@@ -475,7 +477,7 @@ router.delete('/worktree', async (req, res) => {
     }
     res.json({ ok: true, branch, branchDeleted, branchError });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 

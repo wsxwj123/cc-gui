@@ -17,7 +17,7 @@ import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce } from '../utils/clau
 import { winCmdSpawnSpec, spawnViaCmdExe } from '../utils/win-cmd.js';
 import { repairOfficialCompat } from '../utils/session-repair.js';
 import { contextTimeoutBudget, latestCountTokensOutcome } from '../utils/context-tokens.js';
-import { canonicalCwd, resolveProjectDirName, sameProjectDirName } from '../utils/safe-path.js';
+import { canonicalCwd, resolveProjectDirName, sameProjectDirName, isWindowsNetworkPath, PATH_GATE_MESSAGES } from '../utils/safe-path.js';
 import { GENUI_SECTION_TEXT } from '../utils/genui-section.js';
 import { projectWorkflowProgress } from '../utils/workflow-progress.js';
 import { broadcast, clients, broadcastSessionFileChange } from '../broadcast.js';
@@ -2914,6 +2914,11 @@ async function handleChatPost(req, res) {
   // makes the CLI sit ~3min in an invalid dir before exiting 1 — surfacing in
   // the UI as a stuck "connecting" with no reply. Fail fast with a clear message.
   // 错误体按 R13 统一信封回,error 不夹带请求里的路径(≤300 字符、无主机路径细节)。
+  // r243(用户 2026-12-16 定):Windows 上工作目录是网络共享形态(两个分隔符开头)的会话,发消息一律拒绝,在任何文件系统调用之前:
+  // statSync、取真实路径与命令行都会连到路径里的主机并交出当前用户的网络凭据(会话可能是从别处拷来的);请改用映射盘符。
+  if (isWindowsNetworkPath(workingDir)) {
+    return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });
+  }
   try {
     if (!statSync(workingDir).isDirectory()) throw new Error('not a directory');
   } catch {
@@ -6417,6 +6422,8 @@ router.post('/chat/btw', async (req, res) => {
   }
   const model = safeModelArg(String(req.body?.model || '').replace(/\[1m\]/i, ''));
   const cwd = (typeof req.body?.cwd === 'string' && req.body.cwd) ? req.body.cwd : homedir();
+  // r243:同 /api/chat,Windows 网络共享形态的工作目录在任何文件系统调用之前拒绝。
+  if (isWindowsNetworkPath(cwd)) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });
   try { if (!statSync(cwd).isDirectory()) throw new Error('nd'); }
   catch { return res.status(400).json({ error: '工作目录无效' }); }
 
@@ -6799,6 +6806,9 @@ router.get('/context/:sessionId', async (req, res) => {
   }
   const { sessionId } = request;
   const { projectHash, cwd } = meta;
+  // r243(审计后定案第 1 条):Windows 网络共享形态的工作目录在下面的 stat 与起命令行之前拒绝(两者都会连到路径里的主机),
+  // 响应与 /api/chat 相同。上面两处 canonicalCwd 遇这种形态只按字面归一、不碰盘。
+  if (isWindowsNetworkPath(cwd)) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });
 
   // 快路(#26 常驻进程红利):目标会话的保活进程还在(流式中或 idle)→ 直调 SDK 控制
   // 请求 getContextUsage(),毫秒返回、不 fork、不留 jsonl、不碰 TCC。

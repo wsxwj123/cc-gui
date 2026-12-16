@@ -143,7 +143,7 @@ t('/api/export-file 扩展名白名单恰好 png/csv/json', () => {
 t('/api/export-file 与 /api/export-session 用同一套路径门禁', () => {
   const seg = sessions.slice(sessions.indexOf("router.post('/export-file'"));
   assert.ok(seg.includes('isLocalReq(req)'), '缺本机判据');
-  assert.ok(seg.includes('resolveUnderHome'), '局域网侧缺 $HOME 门禁');
+  assert.ok(seg.includes('checkWorkspacePath') && seg.includes('homeOnly: true'), '局域网侧缺 $HOME 门禁'); // r243:resolveUnderHome 换成路径门禁 homeOnly
   assert.ok(seg.includes("s === '.' || s === '..'"), '缺路径穿透拒绝');
 });
 

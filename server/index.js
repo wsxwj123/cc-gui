@@ -63,7 +63,6 @@ import {
 } from './services/auth.js';
 import { setupFileWatcher } from './services/file-watcher.js';
 import { readStats as readSessionIndexStats } from './services/session-index.js';
-import { resolveWorkspacePath } from './utils/safe-path.js';
 import { clients, broadcast } from './broadcast.js';
 import { getDefaultModel, getAvailableModels, setDefaultModel } from './services/model-resolver.js';
 import { isConfigGuardError, sendConfigGuardError } from './utils/guarded-json.js';
@@ -752,8 +751,9 @@ const isRefreshParam = (v) => v === '1' || v === 'true';
 app.get('/api/slash-commands', async (req, res) => {
   let commands = null;
   let native = null;
+  let cwdError = null; // r243:工作区路径不可用时的说明(200 + 顶层 error)
   try {
-    ({ commands, native } = await readCommands({
+    ({ commands, native, error: cwdError = null } = await readCommands({
       cwd: req.query.cwd,
       sessionId: typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined,
       refresh: isRefreshParam(req.query.refresh),
@@ -769,7 +769,7 @@ app.get('/api/slash-commands', async (req, res) => {
     provider = data.provider || 'Anthropic';
   } catch {}
   const isAnthropic = provider === 'Anthropic';
-  res.json({ commands: applyBuiltinNotes(commands), provider, isAnthropic, native });
+  res.json({ commands: applyBuiltinNotes(commands), provider, isAnthropic, native, ...(cwdError ? { error: cwdError } : {}) });
 });
 
 // CORS / error handler: a blocked cross-origin request reaches here via the

@@ -4,11 +4,10 @@
 //   local(本地)   <cwd>/CLAUDE.local.md          当前项目,仅你(应 gitignore)
 //   managed(组织) 平台固定路径                    只读(IT 下发,GUI 不可改)
 import { Router } from 'express';
-import { readFile, writeFile, mkdir, stat, readdir, unlink } from 'fs/promises';
-import { existsSync } from 'fs';
+import { readFile, writeFile, mkdir, stat, lstat, readdir, unlink } from 'fs/promises';
 import { homedir, platform } from 'os';
-import { join, dirname, resolve } from 'path';
-import { isPathInside, isKnownClaudeWorkspace, resolveProjectDirName } from '../utils/safe-path.js';
+import { join, dirname } from 'path';
+import { isPathInside, checkWorkspacePath, checkFileInsideDir, resolveProjectDirName, PATH_GATE_MESSAGES } from '../utils/safe-path.js';
 
 const router = Router();
 const HOME = homedir();
@@ -19,26 +18,29 @@ function managedPath() {
   return '/etc/claude-code/CLAUDE.md';
 }
 
-// 解析某层级的实际文件路径。project 优先用已存在的 <cwd>/CLAUDE.md,否则
+const INVALID_LEVEL = 'invalid level or missing cwd';
+
+// 解析某层级的实际文件路径,返回 { path } 或 { status, error }。project 优先用已存在的 <cwd>/CLAUDE.md,否则
 // <cwd>/.claude/CLAUDE.md,都不存在则默认 <cwd>/CLAUDE.md(新建时落主位置)。
-function resolvePath(level, cwd) {
-  if (level === 'user') return join(HOME, '.claude', 'CLAUDE.md');
-  if (level === 'managed') return managedPath();
-  if (!cwd) return null;
-  const root = resolve(cwd);
-  // 门禁:project/local 会写 CLAUDE.md/CLAUDE.local.md 到 cwd —— 无校验则任意可写
-  // 目录都能被投放持久 prompt 注入(覆写他人项目的 CLAUDE.md,下次跑 claude 就吃到)。
-  // cwd 必须在 $HOME 内或是打开过的 claude 工作区(与 files.js safePath 同口径)。
-  if (!isPathInside(root, HOME) && !isKnownClaudeWorkspace(root)) return null;
-  if (level === 'local') return join(root, 'CLAUDE.local.md');
+// 门禁(r243):project / local 会写 CLAUDE.md / CLAUDE.local.md 到 cwd,无校验则任意可写目录都能被投放持久 prompt 注入。
+// cwd 先过路径门禁(须存在,按真实路径在家目录内或已登记工作区内,与 files.js safePath 同口径);拼出的文件再按真实路径
+// 查一次,须落在工作目录的真实路径之内(挡住 CLAUDE.md、.claude 指向外部的链接;工作区内部的 CLAUDE.md → AGENTS.md 照常
+// 可用),读写按这个真实路径进行。被拒 403(原 400),cwd 不存在 404,文案不回显路径。
+async function resolveMemoryFile(level, cwd) {
+  if (level === 'user') return { path: join(HOME, '.claude', 'CLAUDE.md') };
+  if (level === 'managed') return { path: managedPath() };
+  if ((level !== 'project' && level !== 'local') || !cwd) return { status: 400, error: INVALID_LEVEL };
+  const g = await checkWorkspacePath(cwd, { label: 'cwd' });
+  if (!g.ok) return { status: g.status, error: g.code === 'INVALID' ? INVALID_LEVEL : g.message };
+  let file = join(g.real, 'CLAUDE.local.md');
   if (level === 'project') {
-    const main = join(root, 'CLAUDE.md');
-    const nested = join(root, '.claude', 'CLAUDE.md');
-    if (existsSync(main)) return main;
-    if (existsSync(nested)) return nested;
-    return main;
+    const main = join(g.real, 'CLAUDE.md');
+    const nested = join(g.real, '.claude', 'CLAUDE.md');
+    const exists = async (p) => !!(await stat(p).catch(() => null));
+    file = (await exists(main)) || !(await exists(nested)) ? main : nested;
   }
-  return null;
+  const f = await checkFileInsideDir(file, g.real);
+  return f.ok ? { path: f.real } : { status: f.status, error: f.message };
 }
 
 const EDITABLE = new Set(['user', 'project', 'local']);
@@ -47,8 +49,9 @@ const EDITABLE = new Set(['user', 'project', 'local']);
 router.get('/memory', async (req, res) => {
   const level = String(req.query.level || '').trim();
   const cwd = req.query.cwd ? String(req.query.cwd) : '';
-  const path = resolvePath(level, cwd);
-  if (!path) return res.status(400).json({ error: 'invalid level or missing cwd' });
+  const resolved = await resolveMemoryFile(level, cwd);
+  if (!resolved.path) return res.status(resolved.status).json({ error: resolved.error });
+  const { path } = resolved;
   let content = '';
   let exists = false;
   let mtime = null;
@@ -64,8 +67,9 @@ router.get('/memory', async (req, res) => {
 router.put('/memory', async (req, res) => {
   const { level, cwd = '', content = '' } = req.body || {};
   if (!EDITABLE.has(level)) return res.status(403).json({ error: '该层级只读，不可编辑' });
-  const path = resolvePath(level, cwd);
-  if (!path) return res.status(400).json({ error: 'invalid level or missing cwd' });
+  const resolved = await resolveMemoryFile(level, cwd);
+  if (!resolved.path) return res.status(resolved.status).json({ error: resolved.error });
+  const { path } = resolved;
   try {
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, String(content), 'utf-8');
@@ -85,15 +89,18 @@ router.put('/memory', async (req, res) => {
 const MEMORY_PROJECTS_DIR = join(HOME, '.claude', 'projects');
 const CWD_TIMEOUT_ERROR = '读取工作区路径超时,请稍后重试';
 
-// cwd → { dir, timedOut }。绝对路径字符串按命令行的规则换算(真实路径、macOS 上 NFC、超长截断加校验码、projects 下已有
-// 只差大小写的目录时用它的拼写),取真实路径限时 5 秒,超时 timedOut = true(路由返回 504,不建目录、不写文件)。
-// 空串、相对路径、非字符串(重复参数 ?cwd=a&cwd=b 解析成数组、请求体里的数字等)按改前的规则只做替换,与改前逐字相同。
+// cwd → { dir, registered } 或 { status, error }(r243)。先过路径门禁(允许不存在:目录已删的工作区仍可查看、清理它的
+// 记忆;空串、相对路径、非字符串 400;越界 403;超时 504),再按命令行的规则换算目录名(真实路径、macOS 上 NFC、超长截断
+// 加校验码、projects 下已有只差大小写的目录时用它的拼写,限时 5 秒),再看 projects/<名> 是否已存在且是真实目录(lstat,
+// 不跟随链接)= 已登记。写入不再新建登记(R219-1:原来写入会建出任意路径对应的目录,该路径随即被文件浏览、终端当作工作区)。
 async function memoryDirFor(cwd) {
-  if (typeof cwd !== 'string') {
-    return { dir: join(MEMORY_PROJECTS_DIR, String(cwd).replace(/[^A-Za-z0-9]/g, '-'), 'memory'), timedOut: false };
-  }
-  const { name, timedOut } = await resolveProjectDirName(cwd, { timeoutMs: 5000, projectsDir: MEMORY_PROJECTS_DIR });
-  return { dir: join(MEMORY_PROJECTS_DIR, name, 'memory'), timedOut };
+  const g = await checkWorkspacePath(cwd, { label: 'cwd', mustExist: false });
+  if (!g.ok) return { status: g.status, error: g.message };
+  const { name, timedOut } = await resolveProjectDirName(g.lexical, { timeoutMs: 5000, projectsDir: MEMORY_PROJECTS_DIR });
+  if (timedOut) return { status: 504, error: CWD_TIMEOUT_ERROR };
+  const projectDir = join(MEMORY_PROJECTS_DIR, name);
+  const st = await lstat(projectDir).catch(() => null);
+  return { dir: join(projectDir, 'memory'), registered: !!st && st.isDirectory() };
 }
 
 // 文件名白名单 + isPathInside 双保险(safe-path)。MEMORY.md 索引不许直接写/删。
@@ -119,8 +126,10 @@ function parseEntryMeta(content) {
 router.get('/memory/entries', async (req, res) => {
   const cwd = String(req.query.cwd || '');
   if (!cwd) return res.status(400).json({ error: 'cwd 必填' });
-  const { dir, timedOut } = await memoryDirFor(req.query.cwd);
-  if (timedOut) return res.status(504).json({ error: CWD_TIMEOUT_ERROR });
+  const m = await memoryDirFor(req.query.cwd);
+  if (!m.dir) return res.status(m.status).json({ error: m.error });
+  const { dir } = m;
+  if (!m.registered) return res.json({ dir, index: '', entries: [] }); // 合规但未登记:没有自动记忆
   const entries = [];
   let index = '';
   try {
@@ -145,10 +154,11 @@ router.get('/memory/entries', async (req, res) => {
 
 // GET /api/memory/entries/:file?cwd=
 router.get('/memory/entries/:file', async (req, res) => {
-  const { dir, timedOut } = await memoryDirFor(req.query.cwd || '');
-  if (timedOut) return res.status(504).json({ error: CWD_TIMEOUT_ERROR });
-  const p = safeEntryPath(dir, req.params.file);
+  const m = await memoryDirFor(req.query.cwd || '');
+  if (!m.dir) return res.status(m.status).json({ error: m.error });
+  const p = safeEntryPath(m.dir, req.params.file);
   if (!p) return res.status(400).json({ error: 'invalid file' });
+  if (!m.registered) return res.status(404).json({ error: 'not found' });
   try {
     const content = await readFile(p, 'utf-8');
     const st = await stat(p);
@@ -160,10 +170,11 @@ router.get('/memory/entries/:file', async (req, res) => {
 // baseMtime 乐观检查:CLI 可能在会话运行中并发重写记忆,磁盘比编辑基线新则拒绝,防静默覆盖。
 router.put('/memory/entries/:file', async (req, res) => {
   const { cwd = '', content = '', baseMtime = null } = req.body || {};
-  const { dir, timedOut } = await memoryDirFor(cwd);
-  if (timedOut) return res.status(504).json({ error: CWD_TIMEOUT_ERROR });
-  const p = safeEntryPath(dir, req.params.file);
+  const m = await memoryDirFor(cwd);
+  if (!m.dir) return res.status(m.status).json({ error: m.error });
+  const p = safeEntryPath(m.dir, req.params.file);
   if (!p) return res.status(400).json({ error: 'invalid file' });
+  if (!m.registered) return res.status(403).json({ error: PATH_GATE_MESSAGES.unregistered });
   try {
     if (baseMtime != null) {
       try {
@@ -173,7 +184,8 @@ router.put('/memory/entries/:file', async (req, res) => {
         }
       } catch { /* 文件不存在 = 新建,放行 */ }
     }
-    await mkdir(dir, { recursive: true });
+    // 只在已登记的 projects/<名> 下建 memory 子目录,不递归(不再新建登记)。
+    await mkdir(m.dir).catch((e) => { if (e.code !== 'EEXIST') throw e; });
     await writeFile(p, String(content), 'utf-8');
     const st = await stat(p);
     res.json({ ok: true, mtime: st.mtimeMs });
@@ -182,13 +194,14 @@ router.put('/memory/entries/:file', async (req, res) => {
 
 // DELETE /api/memory/entries/:file?cwd= — 删条目 + 联动删 MEMORY.md 里它的索引行
 router.delete('/memory/entries/:file', async (req, res) => {
-  const { dir, timedOut } = await memoryDirFor(req.query.cwd || '');
-  if (timedOut) return res.status(504).json({ error: CWD_TIMEOUT_ERROR });
-  const p = safeEntryPath(dir, req.params.file);
+  const m = await memoryDirFor(req.query.cwd || '');
+  if (!m.dir) return res.status(m.status).json({ error: m.error });
+  const p = safeEntryPath(m.dir, req.params.file);
   if (!p) return res.status(400).json({ error: 'invalid file' });
+  if (!m.registered) return res.status(404).json({ error: 'not found' });
   try {
     await unlink(p);
-    const idxPath = join(dir, 'MEMORY.md');
+    const idxPath = join(m.dir, 'MEMORY.md');
     try {
       const idx = await readFile(idxPath, 'utf-8');
       const next = idx.split('\n').filter((l) => !l.includes(`](${req.params.file})`)).join('\n');
