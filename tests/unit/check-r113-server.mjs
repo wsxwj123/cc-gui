@@ -375,6 +375,10 @@ console.log('\nW. --bg 长度守卫按"是否真经 cmd.exe + 展开后长度"�
 const CMD_BIN = 'C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd';
 const EXE_BIN = 'C:\\Users\\me\\.local\\bin\\claude.exe';
 const BG_ARGS = (p) => ['--bg', p, '--permission-mode', 'acceptEdits'];
+// 命令行长度表(W10–W14)原按 7 个字符的 'cmd.exe' 推算;file 现在是 cmdExePath() 的绝对路径,长度随环境而变,
+// 故以其实际长度 CMD_LEN 推算:除 file 外的固定部分为 100(原表 107 - 7),上限 8191 不变。
+const CMD_LEN = need(winCmd, 'cmdExePath')().length;
+const CMD_BASE = 100 + CMD_LEN;
 
 await red('W1 spawnViaCmdExe:win32 + .cmd/.BAT → true(大小写不敏感)', async () => {
   const fn = need(winCmd, 'spawnViaCmdExe');
@@ -434,39 +438,39 @@ await red('W9 winCmdLineBudget:win32 + 无扩展名 shim / 未解析到路径 �
   assert.equal(fn('', BG_ARGS('a'.repeat(9000)), { platform: 'win32' }).over, false, '路径解析失败不按长度拒');
 });
 
-await red('W10 winCmdLineBudget §2.3 表:空 prompt → length 107,不超', async () => {
+await red('W10 winCmdLineBudget §2.3 表:空 prompt → length 100 + cmd.exe 路径长度,不超', async () => {
   const fn = need(winCmd, 'winCmdLineBudget');
   const r = fn(CMD_BIN, BG_ARGS(''), { platform: 'win32' });
   assert.equal(r.viaCmd, true);
-  assert.equal(r.length, 107);
+  assert.equal(r.length, CMD_BASE);
   assert.equal(r.over, false);
 });
 
-await red('W11 winCmdLineBudget §2.3 表:7000 个 a → length 7107,不超(旧守卫在这错拒)', async () => {
+await red('W11 winCmdLineBudget §2.3 表:7000 个 a → length 7100 + cmd.exe 路径长度,不超(旧守卫在这错拒)', async () => {
   const fn = need(winCmd, 'winCmdLineBudget');
   const r = fn(CMD_BIN, BG_ARGS('a'.repeat(7000)), { platform: 'win32' });
-  assert.equal(r.length, 7107);
+  assert.equal(r.length, 7000 + CMD_BASE);
   assert.equal(r.over, false);
 });
 
-await red('W12 winCmdLineBudget §2.3 表:7001 个 a → length 7108,不超(回归本体)', async () => {
+await red('W12 winCmdLineBudget §2.3 表:7001 个 a → length 7101 + cmd.exe 路径长度,不超(回归本体)', async () => {
   const fn = need(winCmd, 'winCmdLineBudget');
   const r = fn(CMD_BIN, BG_ARGS('a'.repeat(7001)), { platform: 'win32' });
-  assert.equal(r.length, 7108);
+  assert.equal(r.length, 7001 + CMD_BASE);
   assert.equal(r.over, false);
 });
 
-await red('W13 winCmdLineBudget §2.3 表:6999 个引号 → 展开 14105,判超(旧守卫在这错放)', async () => {
+await red('W13 winCmdLineBudget §2.3 表:6999 个引号 → 展开 14098 + cmd.exe 路径长度,判超(旧守卫在这错放)', async () => {
   const fn = need(winCmd, 'winCmdLineBudget');
   const r = fn(CMD_BIN, BG_ARGS('"'.repeat(6999)), { platform: 'win32' });
-  assert.equal(r.length, 14105, '长度必须按引号展开后算,不是 prompt.length');
+  assert.equal(r.length, 6999 * 2 + CMD_BASE, '长度必须按引号展开后算,不是 prompt.length');
   assert.equal(r.over, true);
 });
 
-await red('W14 winCmdLineBudget §2.3 边界:8085 个 a → 8192 判超;8084 个 → 8191 不超', async () => {
+await red('W14 winCmdLineBudget §2.3 边界:总长 8192 判超;总长 8191 不超(上限 8191 不变)', async () => {
   const fn = need(winCmd, 'winCmdLineBudget');
-  const over = fn(CMD_BIN, BG_ARGS('a'.repeat(8085)), { platform: 'win32' });
-  const edge = fn(CMD_BIN, BG_ARGS('a'.repeat(8084)), { platform: 'win32' });
+  const over = fn(CMD_BIN, BG_ARGS('a'.repeat(8192 - CMD_BASE)), { platform: 'win32' });
+  const edge = fn(CMD_BIN, BG_ARGS('a'.repeat(8191 - CMD_BASE)), { platform: 'win32' });
   assert.equal(over.length, 8192); assert.equal(over.over, true);
   assert.equal(edge.length, 8191); assert.equal(edge.over, false, 'length === limit 不算超');
 });
