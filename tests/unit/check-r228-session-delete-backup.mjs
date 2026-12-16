@@ -39,6 +39,8 @@ const calls = (globalThis.__r151bSdkCalls ||= []);
 const { default: express } = await import('express');
 const chat = await import('../../server/routes/chat.js');
 const { default: sessionRoutes } = await import('../../server/routes/sessions.js');
+// r249a:夹具工作区 WORK 事先记成已信任(只写 CC-GUI 自己的记录),否则起回合回 403 WORKSPACE_NOT_TRUSTED
+await (await import('./helpers/pretrust.mjs')).pretrustInProcess(WORK);
 
 const app = express();
 app.use(express.json());

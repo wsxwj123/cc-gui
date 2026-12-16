@@ -301,7 +301,9 @@ check('W20 logSdkClaudeOnce:路径行同步落,版本行仍异步(不阻塞事�
   const body = resolverSrc.slice(resolverSrc.indexOf('export function logSdkClaudeOnce'), resolverSrc.indexOf('claudeCommand 的纯函数内核'));
   assert.ok(/log = console\.error/.test(body), '默认 logger 不是 console.error');
   assert.ok(body.indexOf('log(`[chat] sdk claude: ${key}`)') < body.indexOf('safeExecAsync'), '路径行没有先于 --version 探测同步落盘');
-  assert.ok(/safeExecAsync\(spec\.file, spec\.args, 8000, spec\.opts\)/.test(body), '--version 探测被改成同步了(会阻塞事件循环)'); // r110:透传 spec.opts
+  // r110:透传 spec.opts;r249a:再并入 cwd: ownEmptyDir(),所以第 4 个实参是并过 spec.opts 的局部 opts,不再是 spec.opts 本身。
+  assert.ok(/safeExecAsync\(spec\.file, spec\.args, 8000, opts\)/.test(body), '--version 探测被改成同步了(会阻塞事件循环)');
+  assert.ok(/opts = \{ \.\.\.spec\.opts, cwd: ownEmptyDir\(\) \}/.test(body), '--version 探测的选项没有并入 spec.opts(r110 的 verbatim 引号会丢)');
   assert.equal(/execFileSync/.test(body), false, 'logSdkClaudeOnce 里不该出现同步 spawn');
 });
 
