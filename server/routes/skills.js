@@ -16,6 +16,7 @@ import { request as httpRequest } from 'http';
 import { request as httpsRequest } from 'https';
 import { gfetch } from '../utils/github-fetch.js'; // r14-1:代理回落层已抽公用
 import { resolveGithubToken, saveGithubToken, clearGithubToken, TOKEN_RE } from '../utils/github-token.js'; // 限流修复:GitHub 请求自动带令牌
+import { matchFrontmatterLine } from '../services/native-catalog-parse.js'; // R229-13:frontmatter 键值线性扫描
 
 // ── 网络封装:直连失败回落本地代理 ────────────────────────────
 // 墙内直连 GitHub 时断时通,用户常开着 Clash 等本地代理却帮不上忙:Node fetch 不读
@@ -69,15 +70,19 @@ function parseFrontmatter(content) {
   // 先去掉所有 \r 再切:CRLF 文件行尾 \r 会让 `.` 不匹配、`$` 不在 \r 前命中 → 顶层 name/version
   // 全解析不到;且闭合围栏 \r\n--- 的 \r 会残留在最后一行末尾(单纯 /\r?\n/ 切不掉它)。
   for (const line of content.slice(3, end).replace(/\r/g, '').split('\n')) {
-    const m = line.match(/^(name|description|version):\s*(.*)$/);
-    if (m) { out[m[1]] = cleanVal(m[2]); inMetadata = false; continue; }
+    // R229-13:键值用 matchFrontmatterLine 线性扫描。旧正则 /^(name|description|version):\s*(.*)$/ 的 \s* 与 (.*)$
+    // 在值里带 U+2028 / U+2029 时平方级回溯(64KB 一行要一秒以上);值里含这两个字符的行与旧正则一样不算匹配。
+    const kv = matchFrontmatterLine(line);
+    if (kv && (kv.key === 'name' || kv.key === 'description' || kv.key === 'version')) { out[kv.key] = cleanVal(kv.value); inMetadata = false; continue; }
     const topKey = line.match(/^([A-Za-z_][\w-]*):\s*/); // 顶格 key = 退出 metadata 块
     if (topKey) { inMetadata = topKey[1] === 'metadata'; continue; }
     // Anthropic 官方 skill 把版本嵌在 metadata: 下的缩进 version:;限定块内匹配,
     // 否则 description 折行文本/dependencies 块里的 "version:" 会被误当版本号。
     if (inMetadata && !out.version) {
-      const mv = line.match(/^\s+version:\s*(.*)$/);
-      if (mv) out.version = cleanVal(mv[1]);
+      // 缩进的 version:(同旧正则 /^\s+version:\s*(.*)$/),去掉缩进后同样线性扫描
+      const indented = line.trimStart();
+      const mv = indented !== line ? matchFrontmatterLine(indented) : null;
+      if (mv && mv.key === 'version') out.version = cleanVal(mv.value);
     }
   }
   return out;
