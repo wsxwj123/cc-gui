@@ -68,24 +68,50 @@ export function cliSpawnOptions(opts) {
   return o;
 }
 
-// 不执行仓库配置的子命令(方案第 0 节实测:status、diff、ls-files、checkout、add 会执行 fsmonitor 或过滤器;以下不会)。
-const SAFE_GIT = new Set(['rev-parse', 'branch', 'symbolic-ref', 'log', 'rev-list']);
-// log 带出补丁或统计时会跑 diff 驱动 / textconv,不算安全
-const LOG_DIFF_OPT = /^(-p|-u|--patch|--stat|--numstat|--shortstat|--dirstat|--summary|--raw|--name-only|--name-status|--textconv|--ext-diff|--check|-G|-S|--word-diff|--color-words|--cc|-c|-m|--follow)/;
-/** args(不含 -C <目录>)是否只跑不执行仓库配置的子命令。前置的 `-c 键=值` 跳过。 */
+// 未信任时也放行的 git 参数形态(args 不含 -C <目录>),按完整形态逐条列出,每条对应本仓库的调用点。按子命令名放行不够:
+// 仓库配置 log.showSignature + gpg.program 会让 `git log` 起签名程序,branch.sort=signature 会让列分支的 `git branch` 也起
+// (r249a 安全审查致命 1,本机 git 2.50 实测;命令行上再加 --sort 也挡不住)。只收实测不执行仓库配置里程序的只读形态:
+// 不读索引(fsmonitor)、不出补丁(外部 diff / textconv)、不改引用(引用事务钩子;branch -D、两个参数的 symbolic-ref 不收);
+// 读提交内容的 log 一律带 --no-show-signature,列分支改用不读 branch.sort 的 for-each-ref。不再接受前置的 `-c 键=值`。
+const COMMIT_LINE_FORMAT = '--format=%H%x09%ct%x09%s';
+// refs/heads/<分支名>:分支名可含中文;不收空白、修订语法字符与 `..`(范围由 isRange 拆开再判)
+const isBranchRef = (s) => typeof s === 'string' && s.length > 11 && s.startsWith('refs/heads/')
+  && !s.includes('..') && !/[\s~^:?*[\\]/.test(s);
+// POST /worktree 的 base:与 worktree.js 的 isValidBaseRef 同口径,后接 ^{commit}
+const isCommitPeel = (s) => typeof s === 'string' && /^(?!-)[A-Za-z0-9._/-]+\^\{commit\}$/.test(s);
+const isRangeSide = (s) => s === 'HEAD' || s === '@{u}' || isBranchRef(s);
+const isRange = (s) => {
+  if (typeof s !== 'string') return false;
+  const sides = s.split('..');
+  return sides.length === 2 && sides.every(isRangeSide);
+};
+const UNTRUSTED_GIT_SHAPES = [
+  ['rev-parse', '--show-toplevel'], // git.js
+  ['rev-parse', '--is-inside-work-tree'], // settings.js probeGitState
+  ['rev-parse', '--git-common-dir'], // worktree.js findGitRoot
+  ['rev-parse', 'HEAD'],
+  ['rev-parse', '--verify', '--quiet', isCommitPeel], // POST /worktree 的 base
+  ['rev-parse', '--verify', '--quiet', isBranchRef], // POST /worktree 新分支是否已存在
+  ['rev-parse', '--verify', '--quiet', '@{u}'], // /worktree/commits
+  ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], // 合并失败后的核对
+  ['branch', '--show-current'],
+  ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'], // GET /worktree 的分支下拉
+  ['symbolic-ref', '--short', '-q', 'HEAD'], // 只读;带两个参数的写法会改引用
+  ['worktree', 'list', '--porcelain'],
+  ['rev-list', '--count', isRange], // 领先 / 落后计数
+  ['log', '-1', '--no-show-signature', COMMIT_LINE_FORMAT], // GET /worktree 每棵树的最近一次提交
+  ['log', '--no-show-signature', COMMIT_LINE_FORMAT, isRange, '-n', '50'], // /worktree/commits
+  ['log', '--no-show-signature', COMMIT_LINE_FORMAT, '-n', '20'],
+];
+const matchShape = (shape, args) => shape.length === args.length
+  && shape.every((p, i) => (typeof p === 'function' ? p(args[i]) : p === args[i]));
+/** args(不含 -C <目录>)是否与 UNTRUSTED_GIT_SHAPES 里的某一条形态完全一致(逐个参数、个数相同)。 */
 export function isSafeGitArgs(args) {
   if (!Array.isArray(args)) return false;
-  let i = 0;
-  while (args[i] === '-c' && i + 1 < args.length) i += 2;
-  const sub = args[i];
-  const rest = args.slice(i + 1);
-  if (sub === 'worktree') return rest[0] === 'list';
-  if (!SAFE_GIT.has(sub)) return false;
-  if (sub === 'log') return !rest.some((a) => LOG_DIFF_OPT.test(String(a)));
-  return true;
+  return UNTRUSTED_GIT_SHAPES.some((shape) => matchShape(shape, args));
 }
 
-/** git 的统一入口:git -C <cwd> <args>。不安全的子命令要求 cwd 已信任,否则抛 WORKSPACE_NOT_TRUSTED。返回 { stdout, stderr }。 */
+/** git 的统一入口:git -C <cwd> <args>。白名单(UNTRUSTED_GIT_SHAPES)以外的形态要求 cwd 已信任,否则抛 WORKSPACE_NOT_TRUSTED。返回 { stdout, stderr }。 */
 export async function gitIn(cwd, args, opts = {}) {
   if (!isSafeGitArgs(args) && !(await isWorkspaceTrusted(cwd))) throw notTrustedError(cwd);
   return execFileP('git', ['-C', cwd, ...args], opts);

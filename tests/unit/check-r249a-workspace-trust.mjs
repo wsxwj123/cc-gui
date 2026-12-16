@@ -132,10 +132,13 @@ test('claudeConfigPath:CLAUDE_CONFIG_DIR 优先', () => {
 });
 
 test('git 安全子命令判定', () => {
-  for (const a of [['rev-parse', 'HEAD'], ['branch', '--show-current'], ['symbolic-ref', '--short', '-q', 'HEAD'], ['log', '-1', '--format=%H'], ['rev-list', '--count', 'a..b'], ['worktree', 'list', '--porcelain'], ['-c', 'core.fsmonitor=false', 'rev-parse', 'HEAD']]) {
+  for (const a of [['rev-parse', 'HEAD'], ['branch', '--show-current'], ['symbolic-ref', '--short', '-q', 'HEAD'], ['log', '-1', '--no-show-signature', '--format=%H%x09%ct%x09%s'], ['rev-list', '--count', 'refs/heads/main..HEAD'], ['worktree', 'list', '--porcelain'], ['for-each-ref', '--format=%(refname:short)', 'refs/heads/']]) {
     assert.equal(gate.isSafeGitArgs(a), true, a.join(' '));
   }
-  for (const a of [['status', '--porcelain'], ['diff'], ['ls-files'], ['checkout', 'HEAD', '--', 'x'], ['add', '-A'], ['worktree', 'add', 'x'], ['log', '-p'], ['log', '--stat'], ['init'], [], null]) {
+  for (const a of [['status', '--porcelain'], ['diff'], ['ls-files'], ['checkout', 'HEAD', '--', 'x'], ['add', '-A'], ['worktree', 'add', 'x'], ['log', '-p'], ['log', '--stat'], ['init'], [], null,
+    // 安全审查致命 1 后按完整形态放行:不带 --no-show-signature 的 log、列分支的 branch、前置 -c、会改引用的写法都不收
+    ['log', '-1', '--format=%H'], ['branch', '--format=%(refname:short)'], ['-c', 'core.fsmonitor=false', 'rev-parse', 'HEAD'],
+    ['rev-list', '--count', 'a..b'], ['branch', '-D', 'x'], ['symbolic-ref', 'HEAD', 'refs/heads/x']]) {
     assert.equal(gate.isSafeGitArgs(a), false, String(a));
   }
 });

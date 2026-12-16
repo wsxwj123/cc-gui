@@ -202,7 +202,7 @@ router.get('/worktree', async (req, res) => {
       // 算的名字(只用于页面定位,不写盘)。
       t.projectHash = (await resolveProjectDirName(t.path)).name;
       try {
-        const log = await gitIn(t.path, ['log', '-1', '--format=%H%x09%ct%x09%s'], { timeout: 4000 });
+        const log = await gitIn(t.path, ['log', '-1', '--no-show-signature', '--format=%H%x09%ct%x09%s'], { timeout: 4000 });
         const [sha, ts, ...rest] = log.stdout.trim().split('\t');
         t.lastCommit = { sha, ts: Number(ts) * 1000, subject: rest.join('\t') };
       } catch {}
@@ -238,9 +238,10 @@ router.get('/worktree', async (req, res) => {
     // 本地分支列表(供"基于分支"新建下拉);取不到不影响主数据。
     // 过 isValidBaseRef:与 POST 侧白名单同口径,否则中文分支名、detached 时的伪条目
     // "(头指针在 xxx 分离)"会进下拉,选中必 400。
+    // r249a:列分支用 for-each-ref(git branch 会读仓库配置 branch.sort,排序键可让它起签名程序;见 launch-gate 的白名单)
     let branches;
     try {
-      const br = await gitIn(root, ['branch', '--format=%(refname:short)'], { timeout: 4000 });
+      const br = await gitIn(root, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'], { timeout: 4000 });
       branches = br.stdout.split('\n').map((s) => s.trim()).filter(isValidBaseRef);
     } catch {}
 
@@ -270,7 +271,7 @@ router.get('/worktree/commits', async (req, res) => {
         } catch {}
       }
     }
-    const args = ['-C', wtPath, 'log', '--format=%H%x09%ct%x09%s'];
+    const args = ['-C', wtPath, 'log', '--no-show-signature', '--format=%H%x09%ct%x09%s'];
     if (range) args.push(range, '-n', '50');
     else args.push('-n', '20');
     const out = await gitIn(wtPath, args.slice(2), { timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
