@@ -88,6 +88,8 @@ export function migrateLocalNoticeStash(fromKey, toKey) {
 /**
  * 切回时该补回的暂存提示:当前列表里还没有同 uuid 的,且历史里没有晚于提示时刻的用户提问(打断标记不算提问)——
  * 历史里已有更晚的提问,说明之后已有新一轮,旧提示再补就画在新一轮之后了。提示时刻取不到的不补(判不准就不画)。
+ * messages 必须是这个会话已经读到的历史:里面没有提问时一律放行(/clear 之后的空记录本来就没有提问),所以历史还没读到时
+ * 调用方先不调,不能拿占位的空数组来判(App.jsx 的补回 effect 以窗格历史归属本会话 messagesOwned 为准)。
  */
 export function restorableLocalNotices(stashed, messages, present = []) {
   const have = new Set((Array.isArray(present) ? present : []).map((m) => m?.uuid).filter(Boolean));

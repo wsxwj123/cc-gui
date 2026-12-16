@@ -8930,17 +8930,21 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
   // r246(A4):切回本会话后,把切走时暂存的本地提示补回对话末尾(判据见 localNotice.js restorableLocalNotices:历史里已有
   // 晚于提示时刻的提问就不补)。必须定义在上面切会话 effect 之后:同一次提交里 effect 按定义顺序执行,那边先清、这边后补,
-  // 补回不会被同一次切换清掉。依赖 messages:切回时历史可能还没读到,读到后再判一次;按 uuid 去重,不会补两遍。
+  // 补回不会被同一次切换清掉。
+  // 本会话的历史读到之前先不判:切回后、历史读回之前窗格里还是上一个会话的历史,messagesOwned 为假,messages 是占位的空数组;
+  // 空数组里没有提问,判据会一律放行 —— 切走期间别处(另一窗格、别的窗口)推进的新一轮还没读到,旧提示就补在新一轮之后,
+  // 读到之后也不会撤。所以等 messagesOwned 变真(messages 随之换成本会话历史)再按判据判。暂存只在发新一轮、/clear、回退裁剪
+  // 时清,这里只读不清,判定之前不会丢;之后 messages 每变一次再判一次,按 uuid 与当前列表去重,不会补两遍。
   // ownerKey 钉成本会话键:渲染层既有门控(localEntryVisible)保证它不出现在别的会话,且不依赖流归属。
   useEffect(() => {
-    if (!sessionQueueKey) return;
+    if (!sessionQueueKey || !messagesOwned) return; // 本会话历史还没读到:先不判(见上)
     const stashed = stashedLocalNotices(sessionQueueKey);
     if (!stashed.length) return;
     setChatMessages((prev) => {
       const add = restorableLocalNotices(stashed, messages, prev).map((m) => ({ ...m, ownerKey: sessionQueueKey }));
       return add.length ? [...prev, ...add] : prev;
     });
-  }, [messages, sessionQueueKey]);
+  }, [messages, messagesOwned, sessionQueueKey]);
 
   // r190:新会话首页的第一条消息在草稿挂上窗格时立即发出。首页 submit 只是把它存进草稿的待发
   // 队列再换窗格;原来真正发出要等后台状态轮询(上面 subscribeAgentsActive 那段)返回 + 50ms
