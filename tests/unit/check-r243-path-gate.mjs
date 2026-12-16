@@ -1,0 +1,218 @@
+// check-r243-path-gate:路径门禁 checkWorkspacePath / checkFileInsideDir / isWindowsNetworkPath / 按卷熔断(r243 方案三、T1)。
+// node tests/unit/check-r243-path-gate.mjs
+// ① 本机真实链接(夹具建在系统临时目录的物理路径下,家目录与 projects 目录一律注入,不读真实 ~/.claude);
+// ② 注入 win32:网络形态在任何文件系统调用之前被拒;③ 各错误码;④ 用命名管道模拟卡住的路径验证超时与按卷熔断(行为清单 10);
+// ⑤ 拼出的文件再查一次。
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const {
+  checkWorkspacePath, checkFileInsideDir, isWindowsNetworkPath, stripWin32LongPrefix, shouldFollowListedLink, volumeKeyOf,
+  isVolumeStuck, workspaceDirPresent, projectDirNameOf, PATH_GATE_MESSAGES: M,
+} = await import('../../server/utils/safe-path.js');
+
+const results = [];
+async function check(name, fn) {
+  try { await fn(); results.push(true); console.log(`  ok  ${name}`); }
+  catch (e) { results.push(false); console.log(`  FAIL ${name}\n       ${String(e?.stack || e).split('\n').slice(0, 4).join('\n       ')}`); }
+}
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r243-gate-')));
+const H = path.join(TMP, 'home');
+const PROJECTS = path.join(H, '.claude', 'projects');
+const O = path.join(TMP, 'outside');
+const W = path.join(TMP, 'ws');
+const W2 = path.join(TMP, 'w2');
+const R = path.join(TMP, 'r-link');
+const mk = (p) => { fs.mkdirSync(p, { recursive: true }); return p; };
+const register = (p) => mk(path.join(PROJECTS, projectDirNameOf(p)));
+mk(PROJECTS); mk(path.join(O, 'dc')); fs.writeFileSync(path.join(O, 't.md'), 'orig');
+mk(path.join(H, 'sub')); fs.symlinkSync(O, path.join(H, 'lnk')); fs.symlinkSync('loop', path.join(H, 'loop'));
+mk(path.join(W, 'sub')); fs.symlinkSync(O, path.join(W, 'lnk')); register(W);
+mk(path.join(W2, 'sub')); fs.symlinkSync(W2, R); register(R);
+const g = (p, extra = {}) => checkWorkspacePath(p, { home: H, projectsDir: PROJECTS, ...extra });
+const denied = (r, status, code, message) => {
+  assert.equal(r.ok, false, JSON.stringify(r));
+  assert.equal(r.status, status, JSON.stringify(r));
+  assert.equal(r.code, code, JSON.stringify(r));
+  if (message !== undefined) assert.equal(r.message, message);
+  assert.ok(!r.message.includes(TMP), '文案不带路径');
+};
+
+console.log('[① 本机真实链接]');
+await check('家目录内普通子目录放行,real = lexical', async () => {
+  const r = await g(path.join(H, 'sub'));
+  assert.deepEqual(r, { ok: true, real: path.join(H, 'sub'), lexical: path.join(H, 'sub') });
+});
+await check('家目录内指向家目录外的链接:403 链接越界;legacy 400 <label> outside $HOME', async () => {
+  denied(await g(path.join(H, 'lnk')), 403, 'LINK_OUTSIDE', M.link);
+  denied(await g(path.join(H, 'lnk'), { legacy: true, label: 'cwd' }), 400, 'LINK_OUTSIDE', 'cwd outside $HOME');
+});
+await check('已登记工作区 W 与 W/sub 放行;W/lnk 403 链接越界;未登记的 O 403 越界', async () => {
+  assert.equal((await g(W)).ok, true);
+  assert.equal((await g(path.join(W, 'sub'))).ok, true);
+  denied(await g(path.join(W, 'lnk')), 403, 'LINK_OUTSIDE', M.link);
+  denied(await g(O), 403, 'OUTSIDE', M.outside);
+});
+await check('登记家目录后 H/lnk 仍 403 链接越界', async () => {
+  const d = register(H);
+  try { denied(await g(path.join(H, 'lnk')), 403, 'LINK_OUTSIDE', M.link); } finally { fs.rmdirSync(d); }
+});
+await check('按链接路径登记的工作区 R → W2:R 与 R/sub 放行,real 是 W2 下的路径', async () => {
+  assert.deepEqual(await g(R), { ok: true, real: W2, lexical: R });
+  assert.deepEqual(await g(path.join(R, 'sub')), { ok: true, real: path.join(W2, 'sub'), lexical: path.join(R, 'sub') });
+});
+await check('不合法:相对路径、空串、非字符串、含 NUL、requireCanonical 下含 .. → 400 invalid <label>', async () => {
+  for (const bad of ['rel/x', '', 42, null, `${H}/a\0b`]) denied(await g(bad, { label: 'cwd' }), 400, 'INVALID', 'invalid cwd');
+  denied(await g(`${H}/sub/../sub`, { requireCanonical: true }), 400, 'INVALID', 'invalid path');
+  assert.equal((await g(`${H}/sub/../sub`)).ok, true, '不要求时按 path.resolve 归一');
+});
+await check('不存在:mustExist 404 not found;允许不存在时往上找、拼回余下各段', async () => {
+  denied(await g(path.join(W, 'nope')), 404, 'NOT_FOUND', 'not found');
+  assert.deepEqual(await g(path.join(R, 'new', 'x.md'), { mustExist: false }), { ok: true, real: path.join(W2, 'new', 'x.md'), lexical: path.join(R, 'new', 'x.md') });
+  denied(await g(path.join(H, 'lnk', 'new.md'), { mustExist: false }), 403, 'LINK_OUTSIDE', M.link);
+});
+await check('自指链接 400 无法解析;允许不存在时悬空链接也 400(写入会跟着链接落到别处)', async () => {
+  denied(await g(path.join(H, 'loop')), 400, 'UNRESOLVED', M.unresolved);
+  fs.symlinkSync(path.join(O, 'nope.md'), path.join(W, 'dangling.md'));
+  denied(await g(path.join(W, 'dangling.md'), { mustExist: false }), 400, 'UNRESOLVED', M.unresolved);
+});
+await check('homeOnly:已登记但在家目录外的 W 也拒(legacy 400 targetPath outside $HOME)', async () => {
+  denied(await g(path.join(W, 'x.md'), { homeOnly: true, mustExist: false, legacy: true, label: 'targetPath' }), 400, 'OUTSIDE', 'targetPath outside $HOME');
+  assert.equal((await g(path.join(H, 'x.md'), { homeOnly: true, mustExist: false })).ok, true);
+});
+await check('文件系统根的登记名(-)不放行整盘', async () => {
+  const d = mk(path.join(PROJECTS, '-'));
+  try { denied(await g(O), 403, 'OUTSIDE', M.outside); } finally { fs.rmdirSync(d); }
+});
+
+console.log('[② 注入 win32:网络形态零文件系统调用]');
+const counting = (impl) => { const calls = []; const fn = async (p) => { calls.push(p); return impl(p); }; fn.calls = calls; return fn; };
+await check('\\\\主机\\共享、//主机/共享、\\\\?\\UNC、\\\\.\\pipe、混合斜杠:403 网络文案,realpath / lstat 调用 0 次;legacy 400', async () => {
+  const rp = counting((p) => p); const ls = counting(() => null);
+  const bs = String.fromCharCode(92);
+  const inputs = [`${bs}${bs}host${bs}share${bs}p`, '//host/share/p', `${bs}${bs}?${bs}UNC${bs}host${bs}share${bs}p`, `${bs}${bs}.${bs}pipe${bs}x`, `${bs}/host/share`];
+  for (const p of inputs) {
+    assert.equal(isWindowsNetworkPath(p, 'win32'), true, p);
+    assert.equal(isWindowsNetworkPath(p, 'darwin'), false, p);
+    denied(await checkWorkspacePath(p, { platform: 'win32', realpathOf: rp, lstatOf: ls, home: 'C:\\Users\\me', projectsDir: PROJECTS }), 403, 'NETWORK', M.network);
+    denied(await checkWorkspacePath(p, { platform: 'win32', realpathOf: rp, lstatOf: ls, home: 'C:\\Users\\me', projectsDir: PROJECTS, legacy: true }), 400, 'NETWORK', M.network);
+  }
+  assert.equal(rp.calls.length + ls.calls.length, 0);
+});
+await check('C:\\Users\\me\\proj 放行;真实路径带 \\\\?\\ 前缀时去掉再比', async () => {
+  const r1 = await checkWorkspacePath('C:\\Users\\me\\proj', { platform: 'win32', realpathOf: counting((p) => p), home: 'C:\\Users\\me', projectsDir: PROJECTS });
+  assert.equal(r1.ok, true);
+  const r2 = await checkWorkspacePath('c:\\users\\ME\\proj', { platform: 'win32', realpathOf: counting(() => '\\\\?\\C:\\Users\\me\\proj'), home: 'C:\\Users\\me', projectsDir: PROJECTS });
+  assert.deepEqual(r2, { ok: true, real: 'C:\\Users\\me\\proj', lexical: 'c:\\users\\ME\\proj' });
+  assert.equal(stripWin32LongPrefix('\\\\?\\UNC\\h\\s\\p'), '\\\\h\\s\\p');
+  assert.equal(stripWin32LongPrefix('\\\\?\\D:\\x'), 'D:\\x');
+});
+await check('列目录子项链接:win32 下目标为网络形态不跟随,本地目标照常跟随;其余平台都跟随', async () => {
+  assert.equal(shouldFollowListedLink('\\\\h\\s', 'win32'), false);
+  assert.equal(shouldFollowListedLink('\\\\?\\UNC\\h\\s', 'win32'), false);
+  assert.equal(shouldFollowListedLink('C:\\proj', 'win32'), true);
+  assert.equal(shouldFollowListedLink('\\\\?\\C:\\proj', 'win32'), true);
+  assert.equal(shouldFollowListedLink('//h/s', 'darwin'), true);
+});
+await check('列工作区:win32 网络形态按存在处理、不碰盘;本机不存在 false、存在 true', async () => {
+  const rp = counting((p) => p);
+  assert.equal(await workspaceDirPresent('\\\\h\\s\\p', { platform: 'win32', realpathOf: rp }), true);
+  assert.equal(rp.calls.length, 0);
+  assert.equal(await workspaceDirPresent(path.join(TMP, 'nope')), false);
+  assert.equal(await workspaceDirPresent(W), true);
+});
+
+console.log('[③ 错误码]');
+const throwing = (code) => async () => { throw Object.assign(new Error(`${code}: ${TMP}/secret`), { code }); };
+await check('EACCES、ENOTDIR、ELOOP、EPERM、ENAMETOOLONG → 400 无法解析;文案不带系统错误原文', async () => {
+  for (const code of ['EACCES', 'ENOTDIR', 'ELOOP', 'EPERM', 'ENAMETOOLONG']) {
+    const r = await g(path.join(W, 'x'), { realpathOf: throwing(code) });
+    denied(r, 400, 'UNRESOLVED', M.unresolved);
+    assert.ok(!JSON.stringify(r).includes(code));
+  }
+});
+await check('取真实路径超时 → 504 超时文案', async () => {
+  const t0 = Date.now();
+  denied(await g(path.join(W, 'x'), { realpathOf: () => new Promise(() => {}), timeoutMs: 150 }), 504, 'TIMEOUT', M.timeout);
+  assert.ok(Date.now() - t0 < 1000);
+});
+
+console.log('[④ 命名管道模拟卡住的路径:超时与按卷熔断]');
+assert.equal(volumeKeyOf('/Volumes/NAS/proj/x', 'darwin'), '/Volumes/NAS');
+assert.equal(volumeKeyOf('/mnt/share/p', 'linux'), '/mnt/share');
+assert.equal(volumeKeyOf('/Users/me/p', 'darwin'), null);
+assert.equal(volumeKeyOf('d:\\x', 'win32'), 'D:');
+const FIFOS = ['a', 'b', 'c', 'd'].map((n) => path.join(TMP, `fifo-${n}`));
+for (const f of FIFOS) execFileSync('mkfifo', [f]);
+// 解析桩:/Volumes/stuck/<n> 打开对应的命名管道(open 在线程池里阻塞,直到有写端),返回后原样返回该路径。
+const fifoStub = () => {
+  const calls = [];
+  const fn = async (p) => {
+    calls.push(p);
+    const m = /^\/Volumes\/(stuck|other)\/([a-d])/.exec(p);
+    if (!m) return p;
+    const fh = await fsp.open(path.join(TMP, `fifo-${m[2]}`), 'r');
+    await fh.close();
+    return p;
+  };
+  fn.calls = calls;
+  return fn;
+};
+// 打开写端放行阻塞中的读端;没有读端在等时(ENXIO)什么都不做。
+const release = (f) => {
+  try { fs.closeSync(fs.openSync(f, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK)); } catch (e) { if (e.code !== 'ENXIO') throw e; }
+};
+await check('同卷第 1 个超时后,其余 3 个直接 504、不发起调用;列工作区按存在处理;普通 stat 不排队;底层返回后标记清除', async () => {
+  const stub = fifoStub();
+  const opt = { realpathOf: stub, timeoutMs: 300, home: H, projectsDir: PROJECTS };
+  denied(await checkWorkspacePath('/Volumes/stuck/a', opt), 504, 'TIMEOUT', M.timeout);
+  assert.equal(isVolumeStuck('/Volumes/stuck/zz', { realpathOf: stub }), true);
+  for (const n of ['b', 'c', 'd']) {
+    const t0 = Date.now();
+    denied(await checkWorkspacePath(`/Volumes/stuck/${n}`, opt), 504, 'TIMEOUT', M.timeout);
+    assert.ok(Date.now() - t0 < 100, '熔断期间不等待');
+  }
+  assert.equal(await workspaceDirPresent('/Volumes/stuck/c', { realpathOf: stub }), true);
+  assert.deepEqual(stub.calls, ['/Volumes/stuck/a'], '同卷只发起了一次调用');
+  const t1 = Date.now(); await fsp.stat(W); assert.ok(Date.now() - t1 < 200, '普通 stat 不排队');
+  release(FIFOS[0]);
+  for (let i = 0; i < 50 && isVolumeStuck('/Volumes/stuck/a', { realpathOf: stub }); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(isVolumeStuck('/Volumes/stuck/a', { realpathOf: stub }), false, '底层调用返回后清除');
+});
+await check('不同的卷互不熔断;同一路径在途合并(只起一次调用)', async () => {
+  const stub = fifoStub();
+  const opt = { realpathOf: stub, timeoutMs: 200, home: H, projectsDir: PROJECTS };
+  try {
+    const [x, y] = await Promise.all([checkWorkspacePath('/Volumes/other/b', opt), checkWorkspacePath('/Volumes/other/b', opt)]);
+    denied(x, 504, 'TIMEOUT'); denied(y, 504, 'TIMEOUT');
+    denied(await checkWorkspacePath('/Volumes/stuck2/c', opt), 403, 'OUTSIDE');
+    assert.deepEqual(stub.calls.filter((p) => p.startsWith('/Volumes/')), ['/Volumes/other/b', '/Volumes/stuck2/c']);
+  } finally { release(FIFOS[1]); }
+});
+release(FIFOS[2]); release(FIFOS[3]);
+
+console.log('[⑤ 拼出的文件再查一次]');
+const W5 = mk(path.join(TMP, 'w5')); fs.writeFileSync(path.join(W5, 'AGENTS.md'), 'a'); fs.symlinkSync('AGENTS.md', path.join(W5, 'CLAUDE.md'));
+const W6 = mk(path.join(TMP, 'w6')); fs.symlinkSync(path.join(O, 't.md'), path.join(W6, 'CLAUDE.md')); fs.symlinkSync(path.join(O, 'dc'), path.join(W6, '.claude'));
+const HP = mk(path.join(H, 'proj')); fs.writeFileSync(path.join(H, '.zshrc'), 'z'); fs.symlinkSync(path.join(H, '.zshrc'), path.join(HP, 'CLAUDE.md'));
+await check('工作区内部链接 CLAUDE.md → AGENTS.md 放行,real 指向 AGENTS.md;不存在的 CLAUDE.local.md 放行', async () => {
+  assert.deepEqual(await checkFileInsideDir(path.join(W5, 'CLAUDE.md'), W5), { ok: true, real: path.join(W5, 'AGENTS.md') });
+  assert.deepEqual(await checkFileInsideDir(path.join(W5, 'CLAUDE.local.md'), W5), { ok: true, real: path.join(W5, 'CLAUDE.local.md') });
+});
+await check('CLAUDE.md 指向外部、.claude 指向外部、CLAUDE.md 指向家目录其他文件:403 链接越界;legacy 400', async () => {
+  denied(await checkFileInsideDir(path.join(W6, 'CLAUDE.md'), W6), 403, 'LINK_OUTSIDE', M.link);
+  denied(await checkFileInsideDir(path.join(W6, '.claude', 'settings.json'), W6, { legacy: true }), 400, 'LINK_OUTSIDE', M.link);
+  denied(await checkFileInsideDir(path.join(HP, 'CLAUDE.md'), HP), 403, 'LINK_OUTSIDE', M.link);
+});
+await check('悬空链接 400 无法解析', async () => {
+  denied(await checkFileInsideDir(path.join(W, 'dangling.md'), W), 400, 'UNRESOLVED', M.unresolved);
+});
+
+fs.rmSync(TMP, { recursive: true, force: true });
+const failed = results.filter((x) => !x).length;
+console.log(`\ncheck-r243-path-gate: ${results.length - failed}/${results.length} passed`);
+process.exit(failed ? 1 : 0);
