@@ -106,11 +106,10 @@ test('T12 工作树:列表里每个工作树与新建工作树的响应都带 pr
   }
 });
 
-test('T14 非法输入不变:非绝对路径 400、不存在返回 needsCreate、非法会话列表名 400、记忆接口的空 / . / 相对 / 重复参数按旧规则', async () => {
+test('T14 非法输入不变:非绝对路径 400、不存在返回 needsCreate、非法会话列表名 400、记忆接口的空 cwd 400 不变、. / 相对 / 重复参数自 r243 起一律 400', async () => {
   const tag = uniqueTag();
   const base = makeBase(tag);
   const missing = path.join(base, 'not-created');
-  const memDir = (name) => path.join(projectsRoot(), name, 'memory');
   try {
     const rel = await addProject('relative/path');
     expect(rel.status).toBe(400);
@@ -131,12 +130,14 @@ test('T14 非法输入不变:非绝对路径 400、不存在返回 needsCreate�
     const empty = await api('GET', '/api/memory/entries?cwd=');
     expect(empty.status, '空 cwd 应 400').toBe(400);
     expect(empty.body, '空 cwd 的文案不变').toEqual({ error: 'cwd 必填' });
+    // r243(2026-12-16 主会话定案):工作目录统一过路径门禁,相对路径与非字符串的 cwd 改为不合法回 400、不回目录;
+    // 原来按旧规则换算出的目录(如 projects/-/memory)不对应任何工作区,界面的记忆面板只传工作区的绝对路径。
     const dot = await api('GET', '/api/memory/entries?cwd=.');
-    expect([dot.status, dot.body.dir], 'cwd=. 按旧规则').toEqual([200, memDir(oldName('.'))]);
+    expect([dot.status, dot.body.dir], 'cwd=. 自 r243 起回 400').toEqual([400, undefined]);
     const relative = await api('GET', '/api/memory/entries?cwd=rel/dir');
-    expect([relative.status, relative.body.dir], '相对路径按旧规则').toEqual([200, memDir('rel-dir')]);
+    expect([relative.status, relative.body.dir], '相对路径自 r243 起回 400').toEqual([400, undefined]);
     const dup = await api('GET', '/api/memory/entries?cwd=a&cwd=b');
-    expect([dup.status, dup.body.dir], '重复参数 cwd=a&cwd=b 按旧规则(数组转成字符串 a,b)').toEqual([200, memDir(oldName('a,b'))]);
+    expect([dup.status, dup.body.dir], '重复参数 cwd=a&cwd=b(数组,不是字符串)自 r243 起回 400').toEqual([400, undefined]);
   } finally {
     cleanup(base, []);
   }
