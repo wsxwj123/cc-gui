@@ -8,7 +8,7 @@ import { newDeliveryUuid, deliveryUuids, requestDeliver, requestSteer, requestWi
 import { isValidContextResponse, shouldReplaceContextCache } from '../utils/contextCache.js';
 import { reducePinned, initialExpandedProjects, toggleExpanded, mergeSessionList, mergeHiddenOrder } from '../utils/projectPanel.js';
 import { mergeProviderLists } from '../utils/providerList.js';
-import { appendAgentModel, isRealModelName } from '../utils/agentView.js';
+import { appendAgentModel, isRealModelName, agentStreamMark } from '../utils/agentView.js';
 import { fetchProviderList } from '../utils/providerListFetch.js';
 import { attachmentSidecarNotice, draftSidecarBindingsForSessions, recoverAttachmentSidecarBindings } from '../utils/attachments.js';
 import { rotatedPaneGenerations } from '../utils/sessionFlowIdentity.js';
@@ -506,6 +506,7 @@ function appendAgentBlock(blocks, type, delta) {
 // r151a:审核状态的写入序号 —— 广播 / 开关变化每来一次就 +1,拉取返回时序号变了就丢弃(旧结果不盖新广播)。
 let autoAuditSeq = 0;
 let agentDeltaQueue = [];   // { id, kind: 'text' | 'thinking', delta }[]
+const agentHistoryFloor = (agent) => (Number.isFinite(agent?.historyBlockCount) && agent.historyBlockCount > 0 ? agent.historyBlockCount : 0);
 function applyAgentDeltaQueue() {
   if (!agentDeltaQueue.length) return;
   const queue = agentDeltaQueue;
@@ -526,8 +527,10 @@ function applyAgentDeltaQueue() {
         // r183b:子代理的合成报错消息(上游报错原文)单独成块并打标,不并进前面的正文块。
         w.blocks.push({ type: kind, content: delta, errorText: true });
         w.ownLast = true;
-      } else if (last && last.type === kind && !last.errorText) {
+      } else if (last && last.type === kind && !last.errorText && w.blocks.length > agentHistoryFloor(w.cur)) {
         // 之后到来的普通文字也不并进报错块(上面的 !last.errorText)。
+        // r244c:末块在 historyBlockCount 之前(历史已经画了、子代理页面不再画的块)时不并入、另起一块 ——
+        // 否则续派唤醒后新一轮的首段正文并进上一轮的末块,跟着被丢弃(agentStreamMark 按同一规则推块号)。
         // 末块同类型:并入。末块还是 store 里那个对象时先换成新对象,不原地改旧 state。
         if (w.ownLast) last.content += delta;
         else { w.blocks[w.blocks.length - 1] = { ...last, content: (last.content || '') + delta }; w.ownLast = true; }
@@ -2272,21 +2275,19 @@ export const useStore = create((set, get) => ({
   // r200:子代理每次调用都报一次模型(message_start / 整条 assistant)。按先后记下用过的模型(models,
   // 命令行中途换了模型时卡片等处显示「原 → 新」);model 仍是最近一次的。伪模型名(`<synthetic>` 等)不算。
   // 记录还不存在时照旧由这一步建出来(task_started 那刻还没有);没有变化就不写,省一次重绘。
-  // r244:子代理流里每条整条 assistant 消息的 uuid(与写进子代理转写的那条记录相同)和它的内容从第几块起
-  // (streamMarks:[{ uuid, at }])。重新打开在跑的子代理页面时先画读回的历史,流里已落盘的部分据此去掉
-  // (utils/agentView.js 的 agentLiveBlocks)。firstType = 这条消息第一个内容块的类型:与末块同为正文 / 思考时会并进
-  // 末块(appendAgentText 的合并规则),起点记成末块 —— 宁可多显示一段,不丢。条目不存在时不建。
-  noteAgentStreamUuid: (id, uuid, firstType = null) => {
-    if (!uuid) return;
+  // r244:子代理流里每条整条 assistant 消息的对账标记(streamMarks)。重新打开在跑的子代理页面时先画读回的历史,
+  // 流里已落盘的部分据此去掉(utils/agentView.js 的 agentLiveBlocks)。r244c:除记录编号(uuid,真命令行与转写记录相同)外
+  // 还记 API 消息编号与每个内容块落进第几块、它的身份(工具调用编号 / 消息编号 # 块序号)—— 实时事件另起编号、
+  // 一条记录装多个块时也对得上。块号按本文件 applyAgentDeltaQueue / appendAgentTool 的并块规则推(agentStreamMark)。
+  // 记之前先把缓冲的增量落下去,块数才是这条消息到达前的。条目不存在时不建。
+  noteAgentStreamUuid: (id, uuid, content = [], { messageId = null, errorText = false } = {}) => {
+    if (!uuid && !messageId) return;
     flushAgentDeltas();
     const cur = get().activeAgents[id];
     if (!cur) return;
-    const marks = Array.isArray(cur.streamMarks) ? cur.streamMarks : [];
-    if (marks.some((m) => m.uuid === uuid)) return;
-    const blocks = Array.isArray(cur.blocks) ? cur.blocks : [];
-    const last = blocks[blocks.length - 1];
-    const merges = !!last && (firstType === 'text' || firstType === 'thinking') && last.type === firstType;
-    get().upsertAgent(id, { streamMarks: [...marks, { uuid, at: merges ? blocks.length - 1 : blocks.length }] });
+    const mark = agentStreamMark(cur.blocks, cur.streamMarks, { uuid, messageId, content, errorText, floor: agentHistoryFloor(cur) });
+    if (!mark) return;
+    get().upsertAgent(id, { streamMarks: [...(Array.isArray(cur.streamMarks) ? cur.streamMarks : []), mark] });
   },
   noteAgentModel: (id, model) => {
     if (!isRealModelName(model)) return;

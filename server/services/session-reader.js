@@ -1942,6 +1942,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
 
   const messages = [];
   let currentTurn = null;
+  // r244c:读子代理转写时,同一 API 消息编号(message.id)下已编到第几个内容块(跨记录连续编号,见下面 recordBlockKeys)。
+  const subMsgBlockSeq = new Map();
   // CI-6:是否已渲染过真实用户消息。用于放开"开场 bare 斜杠命令"的重建(见下)。
   let sawRealUser = false;
   // 会话级用量汇总(地面真值口径):对全文件 assistant 记录的 message.usage 按
@@ -2113,6 +2115,20 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       // 历史、再接实时流进来的部分;流里每条消息的 uuid 与转写里那条记录相同,据此去掉已落盘的重复内容
       // (client/src/utils/agentView.js 的 agentLiveBlocks)。主会话读取不变(不带这个字段)。
       if (loc.parentSessionId && record.uuid) (currentTurn.recordUuids || (currentTurn.recordUuids = [])).push(record.uuid);
+      // r244c:实时编号与记录编号对不上时(例:一条上游消息落成一条多块记录,实时事件另起编号)按 API 消息编号 + 块的先后认:
+      // 同一 message.id 的内容块跨记录连续编号(命令行把一条消息按内容块拆成多条记录时,序号与只落一条记录时相同),
+      // 正文 / 思考块各记一个「<message.id>#<序号>」;工具调用块由客户端按工具调用编号认。主会话读取不变(不带这个字段)。
+      if (loc.parentSessionId && record.message?.id) {
+        const mid = String(record.message.id);
+        let seq = subMsgBlockSeq.get(mid) || 0;
+        for (const c of content) {
+          if ((c?.type === 'thinking' && c.thinking) || (c?.type === 'text' && c.text)) {
+            (currentTurn.recordBlockKeys || (currentTurn.recordBlockKeys = [])).push(`${mid}#${seq}`);
+          }
+          seq += 1;
+        }
+        subMsgBlockSeq.set(mid, seq);
+      }
 
       // Walk content in ORDER, appending to both the flat arrays AND blocks.
       // r183b:命令行的合成报错消息(isApiErrorMessage)拆出的文字块打 errorText 标记 ——

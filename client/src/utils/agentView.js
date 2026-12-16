@@ -96,39 +96,143 @@ export function agentBlocksFromMessages(messages) {
 }
 
 /**
+ * r244c:子代理流里一条整条 assistant 消息到达时记下的对账标记(store.noteAgentStreamUuid 调用;纯函数,单测直接测)。
+ *   uuid = 这条事件的记录编号(真命令行与转写记录相同);messageId = API 消息编号;count = 内容块总数;
+ *   parts = 每个会落成块的内容块落进第几块(i)与它的身份(key):工具调用 = `tool:<id>`,正文 / 思考 = `msg:<message.id>#<序号>`。
+ *   序号在同一 message.id 下跨事件连续编(真命令行把一条消息按内容块拆成多条事件、多条记录;服务端读转写按同一规则编,
+ *   见 session-reader 的 recordBlockKeys)。块号按 applyAgentDeltaQueue / appendAgentTool 的并块规则推:与末块同为正文 / 思考
+ *   (且末块不是报错原文、不在 floor = historyBlockCount 之前)并进末块,报错原文单独成块,工具调用总是新起一块。
+ *   at = 第一块的块号(老字段,同义)。
+ *   返回 null = 不记(两个编号都没有,或同一记录编号已记过)。
+ */
+export function agentStreamMark(blocks, marks, { uuid = null, messageId = null, content = [], errorText = false, floor = 0 } = {}) {
+  const prev = Array.isArray(marks) ? marks : [];
+  const rid = uuid ? String(uuid) : null;
+  const mid = messageId ? String(messageId) : null;
+  if (!rid && !mid) return null;
+  if (rid && prev.some((m) => m && m.uuid === rid)) return null;
+  const list = Array.isArray(content) ? content : [];
+  const cur = Array.isArray(blocks) ? blocks : [];
+  const keepFrom = Number.isFinite(floor) && floor > 0 ? floor : 0;
+  let seq = 0;
+  if (mid) for (const m of prev) if (m && m.messageId === mid && Number.isFinite(m.count)) seq += m.count;
+  let len = cur.length;
+  const tail = cur[len - 1];
+  let lastType = tail ? tail.type : null;
+  let lastErr = !!tail?.errorText;
+  const parts = [];
+  list.forEach((c, j) => {
+    if (c?.type === 'tool_use') {
+      parts.push({ i: len, key: c.id ? `tool:${c.id}` : null });
+      len += 1; lastType = 'tool_use'; lastErr = false;
+      return;
+    }
+    const kind = (c?.type === 'text' && c.text) ? 'text' : ((c?.type === 'thinking' && c.thinking) ? 'thinking' : null);
+    if (!kind) return;
+    const key = mid ? `msg:${mid}#${seq + j}` : null;
+    const ownBlock = kind === 'text' && !!errorText;
+    if (!ownBlock && lastType === kind && !lastErr && len - 1 >= keepFrom) { parts.push({ i: len - 1, key }); return; }
+    parts.push({ i: len, key });
+    len += 1; lastType = kind; lastErr = ownBlock;
+  });
+  return { uuid: rid, messageId: mid, count: list.length, at: parts.length ? parts[0].i : cur.length, parts };
+}
+
+/**
  * r244:读过历史的子代理条目里,哪些流式块还要接在历史后面画(顺序不变)。
- *   historyBlockCount 之前的是读历史时一起写进来的历史块(卡片 / 监控面板水合的条目),不再画;
- *   其余按所属的那条流式消息对账(streamMarks:uuid + 内容从第几块起,真命令行里与转写记录的 uuid 相同):
- *   uuid 已在历史回合里(回合 uuid 或 recordUuids)= 已落盘,历史已经画了,去掉;不在 = 读历史之后才流进来的,保留。
- *   认不出属于哪条消息的块照旧保留 —— 宁可重复,不丢内容。子代理结束后重读历史,已落盘的全部去掉 = 以历史为准。
+ *   historyBlockCount 之前的块不再画:卡片 / 监控面板水合的条目 = 读历史时一起写进来的历史块;r244c:子代理结束后重读了
+ *   历史的条目 = 结束时已流进来的全部块(结束后以历史为准,实时内容整段丢弃,见 SubagentView)。
+ *   其余按所属的流式消息对账(streamMarks,agentStreamMark 记下):一块算已落盘(历史已经画了,去掉)要它装着的每个内容块都认得出 ——
+ *   记录编号在历史回合里(回合 uuid / recordUuids;真命令行里实时编号与转写记录相同),或工具调用编号在历史里,或
+ *   「API 消息编号 # 块序号」在历史回合的 recordBlockKeys 里(r244c:实时事件另起编号、一条记录装多个块时靠后两样)。
+ *   认不出的块照旧保留 —— 宁可重复,不丢内容。老形态标记(只有 uuid + 起点 at、没有 parts)按起点归属,与改动前相同。
  */
 export function agentLiveBlocks(blocks, { historyMessages = null, historyBlockCount = 0, streamMarks = null } = {}) {
   const list = Array.isArray(blocks) ? blocks : [];
   if (!Array.isArray(historyMessages)) return list;
   const start = Math.min(Number.isFinite(historyBlockCount) && historyBlockCount > 0 ? historyBlockCount : 0, list.length);
   const persisted = new Set();
+  const persistedKeys = new Set();
   for (const m of historyMessages) {
     if (m?.type !== 'turn') continue;
     if (m.uuid) persisted.add(String(m.uuid));
     for (const u of (Array.isArray(m.recordUuids) ? m.recordUuids : [])) if (u) persisted.add(String(u));
+    for (const key of (Array.isArray(m.recordBlockKeys) ? m.recordBlockKeys : [])) if (key) persistedKeys.add(`msg:${key}`);
+    for (const b of (Array.isArray(m.blocks) ? m.blocks : [])) if (b?.type === 'tool_use' && b.toolCall?.id) persistedKeys.add(`tool:${b.toolCall.id}`);
+    for (const tc of (Array.isArray(m.toolCalls) ? m.toolCalls : [])) if (tc?.id) persistedKeys.add(`tool:${tc.id}`);
   }
   const marks = (Array.isArray(streamMarks) ? streamMarks : [])
-    .filter((mk) => mk && mk.uuid && Number.isFinite(mk.at))
+    .filter((mk) => mk && Number.isFinite(mk.at) && (mk.uuid || Array.isArray(mk.parts)))
     .map((mk, order) => ({ ...mk, order }))
     .sort((a, b) => (a.at - b.at) || (a.order - b.order));
+  const partsByBlock = new Map();
+  for (const mk of marks) {
+    if (!Array.isArray(mk.parts)) continue;
+    for (const p of mk.parts) {
+      if (!p || !Number.isFinite(p.i)) continue;
+      if (!partsByBlock.has(p.i)) partsByBlock.set(p.i, []);
+      partsByBlock.get(p.i).push({ uuid: mk.uuid, key: p.key });
+    }
+  }
+  const known = (p) => !!((p.uuid && persisted.has(String(p.uuid))) || (p.key && persistedKeys.has(p.key)));
   const out = [];
   let k = -1;
   for (let i = start; i < list.length; i++) {
     while (k + 1 < marks.length && marks[k + 1].at <= i) k++;
-    if (k >= 0 && persisted.has(String(marks[k].uuid))) continue;
+    const parts = partsByBlock.get(i);
+    if (parts) {
+      if (parts.every(known)) continue;
+    } else if (k >= 0 && !Array.isArray(marks[k].parts) && marks[k].uuid && persisted.has(String(marks[k].uuid))) {
+      continue;
+    }
     out.push(list[i]);
   }
   return out;
 }
 
+// r244c:历史回合里还没回执、实时流已回执的工具调用补上实时结果。在跑时读回的历史里那张工具卡按工具调用编号认出后,
+// 实时那张被去掉,结果只在实时那张上;不补的话工具卡会一直转圈到子代理结束。只补空的,历史里已有的结果不动。
+function withLiveToolResults(history, blocks) {
+  const liveResults = new Map();
+  for (const b of blocks) if (b?.type === 'tool_use' && b.toolCall?.id && b.toolCall.result != null) liveResults.set(String(b.toolCall.id), b.toolCall.result);
+  if (liveResults.size === 0) return [...history];
+  const needs = (tc) => !!tc && tc.result == null && liveResults.has(String(tc.id));
+  const fill = (tc) => (needs(tc) ? { ...tc, result: liveResults.get(String(tc.id)) } : tc);
+  return history.map((m) => {
+    if (m?.type !== 'turn') return m;
+    const tcs = Array.isArray(m.toolCalls) ? m.toolCalls : null;
+    const bl = Array.isArray(m.blocks) ? m.blocks : null;
+    if (!(tcs || []).some(needs) && !(bl || []).some((b) => b?.type === 'tool_use' && needs(b.toolCall))) return m;
+    return {
+      ...m,
+      toolCalls: tcs ? tcs.map(fill) : m.toolCalls,
+      blocks: bl ? bl.map((b) => (b?.type === 'tool_use' && needs(b.toolCall) ? { ...b, toolCall: fill(b.toolCall) } : b)) : m.blocks,
+    };
+  });
+}
+
+// r244c:一个回合里还没回执的工具补合成终态(finalizePendingToolCalls:Task / Agent 除外),块里的同一张卡一起改。
+function finalizeTurnTools(m) {
+  const tcs = Array.isArray(m.toolCalls) ? m.toolCalls : [];
+  const bl = Array.isArray(m.blocks) ? m.blocks : null;
+  const blockCalls = bl ? bl.filter((b) => b?.type === 'tool_use' && b.toolCall).map((b) => b.toolCall) : [];
+  const pending = (tc) => !!tc && !tc.result;
+  if (!tcs.some(pending) && !blockCalls.some(pending)) return m;
+  return {
+    ...m,
+    toolCalls: finalizePendingToolCalls(tcs, true),
+    ...(bl ? { blocks: applyFinalizedToBlocks(bl, finalizePendingToolCalls(blockCalls, true)) } : {}),
+  };
+}
+
 /**
  * r244:子代理页面的消息列表(交给与主会话共用的 MessageList),顺序 = 历史在前、流在后。
- *   读过转写(historyMessages)→ 原样用;流式块里还没落盘的部分(agentLiveBlocks:按消息 uuid 去掉已在历史里的)接成一个回合;
+ *   读过转写(historyMessages)→ 原样用(r244c:历史里还没回执、实时已回执的工具补上实时结果;条目已停止 / 出错且不在跑时,
+ *   其余还没回执的工具补合成终态);流式块里还没落盘的部分
+ *   (agentLiveBlocks:按记录编号 / 工具调用编号 / API 消息编号 + 块序号去掉已在历史里的)接成一个回合。
+ *   r244c:在跑时,这一轮已落盘的部分就是历史的最后一个回合 —— 与流里还没落盘的部分接成同一个在跑回合(主会话同样一轮
+ *   一个在跑气泡,状态行挂在这一轮最后一个工作组的头行);历史是结束后读的(historyFinal)时最后一个回合属于已结束的那一轮
+ *   (之后被续派唤醒),不接。
  *   没读过(实时条目)→ 派发提示一条用户消息 + 由流式块现拼的一个回合。
  *   现拼回合:在跑时 uuid 用 'streaming'(与主会话流式气泡同一哨兵);条目已停止 / 出错时,对还没回执的工具补合成
  *   终态(finalizePendingToolCalls,与主会话停止同一函数),卡片显示「已停止」而不是一直转圈。
@@ -140,27 +244,33 @@ export function agentDisplayMessages(agent, { running = false } = {}) {
   const blocks = Array.isArray(agent.blocks) ? agent.blocks : [];
   const history = Array.isArray(agent.historyMessages) ? agent.historyMessages : null;
   const startedIso = Number.isFinite(agent.startedAt) ? new Date(agent.startedAt).toISOString() : null;
-  const out = history ? [...history] : [];
+  const aborted = agent.status === 'stopped' || agent.status === 'error';
+  const settled = history ? withLiveToolResults(history, blocks) : [];
+  // r244c:停止 / 出错且不在跑 → 历史回合里还没回执的工具同样补合成终态(与下面的实时回合、主会话停止同一函数)。
+  // 结束后只画历史、实时内容丢弃,原先由实时回合承担的这一步落到历史回合上,否则卡片一直转圈。
+  const out = (history && aborted && !running) ? settled.map((m) => (m?.type === 'turn' ? finalizeTurnTools(m) : m)) : settled;
   if (!history && agent.prompt) out.push({ uuid: `agent-prompt:${id}`, type: 'user', text: agent.prompt, timestamp: startedIso });
   let live = agentLiveBlocks(blocks, { historyMessages: history, historyBlockCount: agent.historyBlockCount, streamMarks: agent.streamMarks });
   live = live.filter((b) => b && (b.type === 'text' || b.type === 'thinking' || b.type === 'tool_use'));
-  if (live.length > 0) {
-    const aborted = agent.status === 'stopped' || agent.status === 'error';
-    let toolCalls = live.filter((b) => b.type === 'tool_use' && b.toolCall).map((b) => b.toolCall);
+  const tail = out[out.length - 1];
+  const base = (running && history && !agent.historyFinal && tail?.type === 'turn' && Array.isArray(tail.blocks)) ? out.pop() : null;
+  if (live.length > 0 || base) {
+    let turnBlocks = base ? [...base.blocks, ...live] : live;
+    let toolCalls = turnBlocks.filter((b) => b && b.type === 'tool_use' && b.toolCall).map((b) => b.toolCall);
     if (aborted) {
       toolCalls = finalizePendingToolCalls(toolCalls, true);
-      live = applyFinalizedToBlocks(live, toolCalls);
+      turnBlocks = applyFinalizedToBlocks(turnBlocks, toolCalls);
     }
     out.push({
       // 是否「在跑」与标题栏同一判据(SubagentView 的 running,改前 CoworkBlocks 的 isLive 也是它)。
       uuid: running ? 'streaming' : `agent-live:${id}`,
       type: 'turn',
-      timestamp: startedIso,
-      model: agent.model || null,
-      text: live.filter((b) => b.type === 'text' && b.content).map((b) => b.content),
+      timestamp: base?.timestamp || startedIso,
+      model: agent.model || base?.model || null,
+      text: turnBlocks.filter((b) => b && b.type === 'text' && b.content).map((b) => b.content),
       thinking: [],
       toolCalls,
-      blocks: live,
+      blocks: turnBlocks,
       startedAt: agent.startedAt ?? null,
       usage: null,
     });

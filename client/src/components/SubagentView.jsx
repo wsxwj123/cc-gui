@@ -125,6 +125,11 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
     }
     let cancelled = false;
     const ac = new AbortController();
+    // r244c:结束(完成、停止、出错)后读回的历史含这之前流进来的全部内容 —— 记下发起时的块数,读回后页面只画历史,
+    // 这些实时块整段丢弃(historyBlockCount 之前的块不再画);historyFinal 标明这份历史是结束后读的(之后被续派唤醒时,
+    // 新一轮不并进历史的最后一个回合,见 agentDisplayMessages)。在跑时读的照旧按编号对账。
+    const startBlocks = useStore.getState().activeAgents[agentId]?.blocks;
+    const coverCount = ended && Array.isArray(startBlocks) ? startBlocks.length : 0;
     fetchAgentHistory({ agentSessionId: historySid, projectHash: historyHash, signal: ac.signal }).then((res) => {
       if (cancelled || !res?.ok || !Array.isArray(res.messages)) return;
       historyPassRef.current = { agentId, ended };
@@ -132,7 +137,10 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
       const cur = st.activeAgents[agentId];
       // 归属与打开时一致才写(条目没了 / 换成别的母会话的同编号条目 → 丢弃)。
       if (!cur || (parentSessionId && cur.sessionId && cur.sessionId !== parentSessionId)) return;
-      st.upsertAgent(agentId, { historyMessages: res.messages });
+      const prevCount = Number.isFinite(cur.historyBlockCount) ? cur.historyBlockCount : 0;
+      st.upsertAgent(agentId, ended
+        ? { historyMessages: res.messages, historyFinal: true, historyBlockCount: Math.max(prevCount, coverCount) }
+        : { historyMessages: res.messages, historyFinal: false });
     });
     return () => { cancelled = true; ac.abort(); };
   }, [agentId, hasAgent, hydratedEntry, historySid, historyHash, ended, parentSessionId]);
