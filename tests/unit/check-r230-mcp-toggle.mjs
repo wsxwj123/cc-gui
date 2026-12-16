@@ -972,6 +972,44 @@ await check('D12 入参:名字不合规 / 缺 cwd / cwd 不可用 / enabled 不�
   assert.deepEqual([...triple(e), s.calls, sdk2.calls.length], [503, 'STORE_UNREADABLE', MSG.store, 0, 0]);
 });
 
+await check('D13 并发的开关按调用顺序进写队列:先调用的路径检查后完成,执行顺序仍是调用顺序、最后状态是最后一次操作;路径无效的不等前面的请求(r243 开发交回后定案第 4 条)', async () => {
+  const f = toggleFixture('d13');
+  const order = [];
+  const a = fakeSession('A', { toggle: (n, en) => { order.push(`${n}:${en}`); f.cliWrite(n, en); return Promise.resolve(); } });
+  const DENIED = path.join(f.ws, 'denied');
+  let releaseFirst;
+  const firstHeld = new Promise((r) => { releaseFirst = r; });
+  let gateCalls = 0;
+  // 注入的路径检查:第 1 次调用(第 1 个请求的)等测试放行;DENIED 判不通过;其余立即通过
+  const resolveWorkspace = async (p) => {
+    gateCalls += 1;
+    if (gateCalls === 1) await firstHeld;
+    return p === DENIED ? { ok: false, status: 403 } : { ok: true, real: path.resolve(p), lexical: path.resolve(p) };
+  };
+  const { cat } = mk({ sdk: makeToggleSdk(), env: () => ({}), home: f.home, resolveWorkspace });
+  cat.setLiveQueryLookup({ list: () => [a], bumpMcpEpoch: () => 1 });
+  // 第 2 个请求的路径检查(门禁之后 stat 工作区)返回时才放行第 1 个:包一层 fs.promises.stat 看它返回,不靠计时
+  const origStat = fs.promises.stat;
+  let secondChecked;
+  const secondDone = new Promise((r) => { secondChecked = r; });
+  fs.promises.stat = async function statSpy(...args) {
+    const st = await origStat.apply(this, args);
+    if (path.resolve(String(args[0])) === path.resolve(f.ws)) secondChecked();
+    return st;
+  };
+  try {
+    const p1 = cat.toggleMcpInWorkspace({ cwd: f.ws, sessionId: 'A', name: 'S', enabled: false });
+    const p2 = cat.toggleMcpInWorkspace({ cwd: f.ws, sessionId: 'A', name: 'S', enabled: true });
+    const deniedErr = await errOf(cat.toggleMcpInWorkspace({ cwd: DENIED, sessionId: 'A', name: 'S', enabled: false }));
+    assert.deepEqual(triple(deniedErr), [400, 'INVALID_INPUT', '工作区路径不可用'], '路径无效的不等第 1 个请求');
+    assert.equal(await Promise.race([secondDone.then(() => 'checked'), sleep(5000).then(() => 'stuck')]), 'checked', '夹具自检:第 2 个的路径检查已做完');
+    releaseFirst();
+    assert.deepEqual([(await p1).ok, (await p2).ok], [true, true]);
+  } finally { fs.promises.stat = origStat; releaseFirst(); }
+  assert.deepEqual(order, ['S:false', 'S:true'], '执行顺序 = 调用顺序');
+  assert.deepEqual(f.disabled(), [], '最后状态 = 最后一次操作(启用)');
+});
+
 // ── 安全修复(审计「重要 1」):工作区 .mcp.json 与命令行配置 .claude.json 只读普通文件、限量;读存档以剩余时限为上限 ──
 // 特殊文件:指向 /dev/zero 的符号链接、命名管道(mkfifo,win32 跳过)、超过上限的普通文件。卡住的调用由外层时限判失败。
 const { execFileSync, spawnSync } = await import('node:child_process');

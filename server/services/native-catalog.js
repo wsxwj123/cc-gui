@@ -1227,14 +1227,32 @@ export function createNativeCatalog(overrides = {}) {
    * 总时限 toggleTimeoutMs(含排队);排队中到时的移出队列(504),队满 429。先回应,之后关中和进程、同步其余空闲会话,
    * 都结束后才放开队列。不动界面停用表、不 touch 全局换代戳、不清全局列表缓存。
    */
+  // 进写队列的次序(r243 开发交回后定案第 4 条):排在最后的那个开关请求已进队或已退出时兑现,见 toggleMcpInWorkspace
+  let toggleTurnTail = Promise.resolve();
+
   async function toggleMcpInWorkspace({ cwd, sessionId, name, enabled } = {}) {
     const deadline = d.now() + d.toggleTimeoutMs;
     if (typeof name !== 'string' || !TOGGLE_NAME_RE.test(name)) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
     if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
-    const c = await checkCwd(cwd);
-    if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
-    if (typeof enabled !== 'boolean') throw new CatalogError('INVALID_INPUT', 'enabled 必须是 true 或 false');
-    const release = await writeLimiter.acquire(deadline).catch((e) => {
+    // 按调用顺序进写队列:路径检查是异步的,各请求同时检查,谁先检查完不定;所以调用时(检查之前)就排定次序,检查通过的等前一个
+    // 请求进了队列或已退出才进队,检查不通过的直接报错、不等。检查与等候都计入总时限,到时回 504(同排队中到时)并让出次序,
+    // 前一个请求的路径检查卡住也不会让后面的一直等。报错先后不变:名字、cwd、enabled,之后才是队满 429 / 超时 504。
+    const prevTurn = toggleTurnTail;
+    let leaveTurn;
+    const turnLeft = new Promise((resolve) => { leaveTurn = resolve; });
+    toggleTurnTail = prevTurn.then(() => turnLeft);
+    let ws;
+    let acquiring;
+    try {
+      const c = await raceTimeout(checkCwd(cwd), deadline - d.now());
+      if (c === TIMEOUT) throw toggleTimeoutError();
+      if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
+      if (typeof enabled !== 'boolean') throw new CatalogError('INVALID_INPUT', 'enabled 必须是 true 或 false');
+      if (await raceTimeout(prevTurn, deadline - d.now()) === TIMEOUT) throw toggleTimeoutError();
+      ws = c.cwd;
+      acquiring = writeLimiter.acquire(deadline); // 同步进队(或直接拿到名额),之后才轮到下一个请求进队
+    } finally { leaveTurn(); }
+    const release = await acquiring.catch((e) => {
       if (e?.code === 'BUSY') throw new CatalogError('BUSY', TOGGLE_MSG.busy);
       throw e?.code === 'CLI_TIMEOUT' ? toggleTimeoutError() : e;
     });
@@ -1242,7 +1260,7 @@ export function createNativeCatalog(overrides = {}) {
     let result = null;
     let failure = null;
     try {
-      result = await runToggle({ ws: c.cwd, sessionId: typeof sessionId === 'string' && sessionId ? sessionId : null, name, enabled, deadline }, after);
+      result = await runToggle({ ws, sessionId: typeof sessionId === 'string' && sessionId ? sessionId : null, name, enabled, deadline }, after);
     } catch (err) { failure = asCatalogError(err); }
     // 先回应:调用方在微任务里拿到结果;下一个宏任务起才关中和进程、同步其余会话,都结束后放开队列
     sleep(0).then(() => Promise.allSettled(after.map((fn) => Promise.resolve().then(fn)))).finally(release);
