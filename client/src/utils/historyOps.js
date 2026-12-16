@@ -249,6 +249,11 @@ export const CHECKPOINT_RESTORED_PREFIX = '已回到检查点：会话已回退�
 export const CHECKPOINT_PREVIEW_FAILED = '没有回到检查点：会话回退没有完成，文件与对话都保持原样。';
 export const CHECKPOINT_BEFORE_COMPACT_RESTORED = '已回到检查点：文件已还原，对话保持原样（这条检查点在最近一次压缩之前）。';
 export const CHECKPOINT_BEFORE_COMPACT_MISSING = '这条检查点在最近一次压缩之前，对话不能回退；这一轮也没有文件备份，无法还原文件。';
+// r246(R245-1):回退到会话第一条提问时服务端判定要新建会话(提交结果 sessionReset),原会话保留。行为不变,只把它写明。
+export const FIRST_PROMPT_CONFIRM_LINE = '这是会话的第一条提问：回退后会新建会话，原会话保留在侧栏，内容不变。';
+export const FIRST_PROMPT_ROLLBACK_DONE = '已回到会话开头：已新建会话，原会话保留在侧栏，内容不变。要回到原会话，在侧栏点开它。';
+export const FIRST_PROMPT_RESEND_DONE = '已新建会话并发送这条消息。原会话保留在侧栏，内容不变。要回到原会话，在侧栏点开它。';
+export const CHECKPOINT_FIRST_RESTORED = '已回到检查点：这是会话的第一条提问，已新建会话。原会话保留在侧栏，内容不变。要回到原会话，在侧栏点开它。';
 
 export const fileRewindSkippedText = (k) => `另有 ${k} 个文件是链接或所在目录已变，没有还原。`;
 /** 只还原文件成功:n = 清单文件数减 skippedLinks;skipped > 0 时句末接上跳过的说明。 */
@@ -299,14 +304,17 @@ const listSection = (items) => {
  *   missing:预演 canRewind:false,或预演回 404 MESSAGE_NOT_FOUND;code:missing 时的原因 —— 'MESSAGE_NOT_FOUND' 用「这条消息没有
  *   单独的文件备份…」那一句(3.1.3 测试锁定后补定的一条),其余用「这一轮没有文件备份…」;changed:409 FILE_REWIND_CHANGED 之后按新清单
  *   再确认(只用清单与恒有的提示行)。
+ *   firstPrompt(r246):目标是会话第一条提问(回退后会新建会话)。种类不是 files 时在标题(回到检查点时是标题与提问文字)之后
+ *   加一行说明,没有备份的那种同样加;changed 再确认不加。
  * 返回 { message(按行用 \n 连接), confirmText, cancelText, alert }。alert 为 true 时只是提示(只还原文件没有备份),不需要确认。
  */
-export function fileRewindConfirmText({ kind = 'both', files = [], cwd = '', running = false, label = '', missing = false, code = null, changed = false } = {}) {
+export function fileRewindConfirmText({ kind = 'both', files = [], cwd = '', running = false, label = '', missing = false, code = null, changed = false, firstPrompt = false } = {}) {
   const k = Object.prototype.hasOwnProperty.call(FILE_REWIND_TITLES, kind) ? kind : 'both';
   if (missing && !changed) {
     const reason = code === 'MESSAGE_NOT_FOUND' ? FILE_MESSAGE_NOT_FOUND_REASON : FILE_CHECKPOINT_MISSING_REASON;
     if (k === 'files') return { message: `${reason}，无法还原文件。`, confirmText: '确定', cancelText: FILE_REWIND_CANCEL_TEXT, alert: true };
     const lines = [`${reason}，只能回退对话，工作区文件不会改动。`];
+    if (firstPrompt) lines.push(FIRST_PROMPT_CONFIRM_LINE);
     if (running) lines.push(FILE_REWIND_RUNNING_LINE);
     return { message: lines.join('\n'), confirmText: FILE_REWIND_CONVERSATION_ONLY_TEXT, cancelText: FILE_REWIND_CANCEL_TEXT, alert: false };
   }
@@ -319,6 +327,7 @@ export function fileRewindConfirmText({ kind = 'both', files = [], cwd = '', run
       const head = String(label ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
       if (head) lines.push(head);
     }
+    if (firstPrompt && k !== 'files') lines.push(FIRST_PROMPT_CONFIRM_LINE);
   }
   if (list.length) {
     const inside = [];

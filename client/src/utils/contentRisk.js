@@ -18,12 +18,16 @@ export function classifyUpstreamRefusal(text) {
   return null;
 }
 
-/** 历史里最后一条真实用户消息的下标;没有返回 -1。纯空白不算。 */
+// r246:命令行的打断标记(用户停止时写进记录的 `[Request interrupted by user]` 等)不是用户提问。与 utils/localNotice.js 的
+// isInterruptMarker 同一口径(只认文字开头);本文件保持零依赖,所以在这里写一份。
+const INTERRUPT_MARKER_RE = /^\s*\[Request interrupted/;
+
+/** 历史里最后一条真实用户消息的下标;没有返回 -1。纯空白不算,打断标记不算。 */
 export function lastUserIndex(messages) {
   if (!Array.isArray(messages)) return -1;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m && m.type === 'user' && typeof m.text === 'string' && m.text.trim()) return i;
+    if (m && m.type === 'user' && typeof m.text === 'string' && m.text.trim() && !INTERRUPT_MARKER_RE.test(m.text)) return i;
   }
   return -1;
 }

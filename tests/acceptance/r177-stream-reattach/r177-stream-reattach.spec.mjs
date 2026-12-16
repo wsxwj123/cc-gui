@@ -166,7 +166,7 @@ test('S4 切走再切回、T0+8 秒点停止:5 秒内停止键消失,第 6 秒�
   expect(I, 'S4:夹具状态文件应记下被打断时已输出片段数(说明打断请求送到了命令行)').not.toBeNull();
   expect(at6s.n, `S4:停止后第 6 秒片段数应 ≥ 被打断数 ${I} 的 90%(${Math.ceil(0.9 * I)});实际 ${at6s.n}`).toBeGreaterThanOrEqual(Math.ceil(0.9 * I));
   expect(at6s.n, `S4:停止后第 6 秒片段数应 ≤ 被打断数 ${I}+5;实际 ${at6s.n}`).toBeLessThanOrEqual(I + 5);
-  expect(at6s.interrupted, 'S4:停止后第 6 秒页面上应有 Request interrupted 或「已中断」字样').toBe(true);
+  expect(at6s.interrupted, 'S4:停止后第 6 秒页面上应有 Request interrupted、「已中断」或「已打断」字样').toBe(true);
 });
 
 // ───────────────────────── S5 ─────────────────────────

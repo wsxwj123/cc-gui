@@ -7,6 +7,7 @@
 //
 // 纯模块,不依赖 React。表的读取对同一组键、同一个版本返回同一个引用(空时返回同一个空数组常量),
 // 叠加函数在没有改动时返回传入的原列表引用 —— 两者都是为了不打穿渲染层的记忆化。
+import { isInterruptMarker } from './localNotice.js';
 
 export const EMPTY_RETAINED = Object.freeze([]);
 
@@ -205,9 +206,8 @@ const tsOf = (m) => {
   return Number.isFinite(t) ? t : null;
 };
 const textOfUser = (m) => (Array.isArray(m?.text) ? m.text.join('') : (typeof m?.text === 'string' ? m.text : ''));
-const isInterruptLine = (m) => /^\s*\[Request interrupted/.test(textOfUser(m));
-// 一轮的提示词:用户条目,不是引导(回合中间插进来的)、不是打断标记。
-const isPromptLike = (m) => m?.type === 'user' && !m.steered && !isInterruptLine(m);
+// 一轮的提示词:用户条目,不是引导(回合中间插进来的)、不是打断标记(判定见 localNotice.js)。
+const isPromptLike = (m) => m?.type === 'user' && !m.steered && !isInterruptMarker(m);
 const fp = (s) => String(s || '').replace(/\s+/g, '');
 
 const joinParts = (v) => (Array.isArray(v) ? v.join('') : (typeof v === 'string' ? v : ''));

@@ -3,6 +3,7 @@
 import React, { useRef, useState } from 'react';
 import { Shield } from './Icon.jsx';
 import { isDontAskDenial, DONT_ASK_DENY_TEXT } from '../../../server/utils/cli-strings.js';
+import { isInterruptMarker, INTERRUPT_NOTICE_TEXT } from '../utils/localNotice.js';
 import { MessageBubble } from './MessageBubble.jsx';
 import { TurnBubble, LiveHostContext } from './TurnBubble.jsx';
 import { PeerMessageBubble } from './PeerMessageBubble.jsx';
@@ -127,6 +128,16 @@ export function TaskNoticeRow({ notice }) {
   );
 }
 
+// r246:命令行的打断标记(见 utils/localNotice.js isInterruptMarker)画成的一行灰色提示。没有按钮:它不是用户提问,
+// 不能回退、分叉、复制。
+function InterruptNotice() {
+  return (
+    <div data-cgui="interrupt-notice" className="max-w-[var(--content-max)] mx-auto px-4 py-1">
+      <div className="text-[12px] text-ink-faint font-body">{INTERRUPT_NOTICE_TEXT}</div>
+    </div>
+  );
+}
+
 // AZ11/AZ2 性能根治:历史消息列表抽成 memo 子组件。流式只更新 chatMessages/
 // streamingText(不动 messages),memo 命中 → 2万节点的历史列表在每个 token 不再
 // 重渲染;点功能按钮使 SessionDetail 重渲时同样跳过(根治"流式时/点按钮全局卡、
@@ -169,6 +180,10 @@ export const MessageList = React.memo(function MessageList({ messages, onRetryTu
         ? <DenialNotice denial={msg} />
         : msg.type === 'model-fallback'
         ? <ModelFallbackNotice notice={msg} />
+        // r246:命令行写进记录的打断标记(`[Request interrupted by user]` 等)不是用户提问,不走下面兜底的用户气泡
+        // (那里会挂回退与分叉)。停止后的收尾刷新与读历史都经过这里,主会话与子代理页面共用。
+        : isInterruptMarker(msg)
+        ? <InterruptNotice />
         : msg.type === 'turn'
         // Provider 恒在(值平时为 null = 与默认值相同):承载开始 / 结束时只是值变,TurnBubble 不重挂。
         // r244d:调用方没传工具级重做回调(子代理页面)就不给回合传 onRetryTool —— 「重做此工具」按钮只看它真不真,
