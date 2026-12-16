@@ -634,13 +634,18 @@ export const StripUsageCallsContext = React.createContext(null); // 本轮 usage
 // r152a:本回合起流时刻。只有正在生成的回合给值,其余(历史轮、子代理窗口)都是 null。
 // r154 起头行静态、不再读它(用时挪到底部状态行);导出与 Provider 保留,签名不变。
 export const StripStartedAtContext = React.createContext(null);
-// r157:主会话流式气泡的「实时状态行宿主」开关。只有 App 在主会话流式气泡外包 Provider,
-// 值 = { stopping, compacting };其它地方(子代理窗口、历史轮)拿到默认 null → 行为与改动前完全一样。
+// r157:流式气泡的「实时状态行宿主」开关。App 在主会话流式气泡外包 Provider,值 = { stopping, compacting };
+// r244 起子代理页面也给它在跑的那一轮包同一种值(另带 startedAt = 子代理起跑时刻),与主会话同一套显示。
+// 其它地方(历史轮)拿到默认 null → 行为与改动前完全一样。
 // 有值且本轮在生成时:工作组一律默认收起,最后一个组的头行是否承载状态行由 isLiveLineHostedByGroup 定。
 // 提问 / 计划 / 权限卡由输入框上方的 PermissionPrompt 画,不在组里,折叠不影响它们。
 // r186:重接(历史回合画在跑的那一轮)时,App 只给那一个历史回合包 { reattach: true, stopping, compacting,
 // label, startedAt, headExtra };label / startedAt / headExtra 可缺省(缺省 = 按本组 blocks 取词、本回合起点、无附加)。
 export const LiveHostContext = React.createContext(null);
+// r244:回合读「与回合绑定的全局状态」(异常收尾记录 roundStrip)用的会话标识。默认 null = 用回合自己带的 sessionId
+// (主会话页面不变)。子代理页面给子代理自己的标识 —— 子代理转写里每条记录带的是母会话编号,不覆盖就会读到母会话的
+// 异常收尾记录。只管这一类状态:卡片归属(TaskOwnerContext)与转发仍用回合自己的 sessionId。
+export const TurnStateSessionContext = React.createContext(null);
 
 // ─── CoworkBlocks:母会话 + 子代理共用的有序 blocks 渲染(单一渲染路径)──
 // 非聊天模式 → cowork 分组折叠(WorkGroup);聊天模式 → 维持现状(思考小折叠 +
@@ -749,8 +754,8 @@ export function CoworkBlocks({
   const reattachHost = !!liveHost?.reattach;
   const hostLive = isLive || reattachHost;
   const activeKey = activeGroupKey(segments, hostLive);
-  // r157:主会话流式气泡(有 LiveHostContext)里活跃组默认收起,头行按唯一判定承载实时状态行;
-  // 没有该 context(子代理窗口)仍是活跃组默认展开、状态行在底部。
+  // r157:流式气泡(有 LiveHostContext:主会话流式气泡,r244 起也有子代理页面在跑的那一轮)里活跃组默认收起,
+  // 头行按唯一判定承载实时状态行;没有该 context 的回合仍是活跃组默认展开。
   const hostMode = !!liveHost && hostLive;
   // 宿主值带 label(r186 重接:词取自重新接上的流,与原来底部那行同源)时用它,否则按本组 blocks 取词。
   const hostLabel = hostMode && isLiveLineHostedByGroup({
@@ -840,7 +845,8 @@ export function CoworkBlocks({
 }
 
 // ─── Usage Display ─────────────────────────────────────────────
-function UsageDisplay({ message }) {
+// r244d:hideCost(子代理页面经消息列表传入)—— 只显示 token 与命中率;金额与费用说明(「未定价」之类)都不画,金额只在任务卡上。
+function UsageDisplay({ message, hideCost = false }) {
   // hook 必须无条件调用:移到 early return 之前(原在 if(!usage)return 之后=条件调用 hook,
   // usage 有无切换时 hooks 数量变→React 崩;ESLint rules-of-hooks 抓出的真隐患)。
   const provider = useStore((s) => s.currentProvider);
@@ -855,8 +861,8 @@ function UsageDisplay({ message }) {
   const cacheWrite = usage.cache_creation_input_tokens || 0;
   // 计费唯一入口:带 message 是为了 usageCalls(逐次 API 调用各自的时刻)—— 分时段价的
   // 模型必须按每次调用自己的时间戳判档,汇总后的 usage 拆不回"哪一段在什么时刻"。
-  const cost = computeCostForMessage(message, provider);
-  const unavailable = cost ? null : costUnavailableReason(model, usage, provider, { at: message.timestamp });
+  const cost = hideCost ? null : computeCostForMessage(message, provider);
+  const unavailable = cost || hideCost ? null : costUnavailableReason(model, usage, provider, { at: message.timestamp });
   // Z1:CLI result 事件的 total_cost_usd 是官方计费口径的权威成本,优先于单价表
   // 估算。第三方 provider 下 CLI 仍按 Claude 价目计算(模型名是伪装的),不可信。
   const official = !provider || (provider.providerHint || 'anthropic') === 'anthropic';
@@ -865,7 +871,7 @@ function UsageDisplay({ message }) {
   // 判据必须带 model:订阅态下跑按量付费模型的回合是真花钱的,不能一起藏。
   // R3:用户为这个模型填了实付单价 → 他的单价赢过 CLI 的 total_cost_usd。CLI 那个数字
   // 是按 Anthropic 官网价目算的"这轮值多少钱",用户填的才是他实付的。
-  const authoritative = official && !isPlanBilling(provider, model)
+  const authoritative = !hideCost && official && !isPlanBilling(provider, model)
     && cost?.source !== 'user'
     && typeof costUsd === 'number' && costUsd > 0;
   // R43(用户实报「token 明细过于技术化」):行内只留 输入 / 输出 / 金额,四项明细
@@ -940,7 +946,7 @@ function UsageDisplay({ message }) {
 // making the whole UI (provider & model menus included) feel laggy. `turn` comes
 // from the persisted `messages` array which is referentially stable while a NEW
 // turn streams into separate state, so memo lets the old turns skip re-render.
-function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hiddenSendNotices = null }) {
+function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hiddenSendNotices = null, hideCost = false }) {
   const [showThinking, setShowThinking] = useState(false);
   const chatMode = useStore((s) => s.chatMode);
   const [chatExpanded, setChatExpanded] = useState(false);
@@ -948,7 +954,9 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
   const provider = useStore((s) => s.currentProvider);
   // 条带:本会话的异常收尾记录(按 sessionId 取,不按 uuid)。选择器返回**记录的引用**,
   // 没写过时引用不变 → 同会话其它轮写入那一次之外不触发本行重渲染。
-  const roundStripRec = useStore((s) => (turn.sessionId ? s.roundStrip?.[turn.sessionId] : null));
+  // r244:按哪个会话读由 TurnStateSessionContext 定(子代理页面给子代理自己的标识),默认回合自己的 sessionId。
+  const stateSessionId = useContext(TurnStateSessionContext) || turn.sessionId;
+  const roundStripRec = useStore((s) => (stateSessionId ? s.roundStrip?.[stateSessionId] : null));
   const round = useContext(StripRoundContext);
 
   // 长回复(气泡高过所在窗格可视区)在气泡末尾补一个复制按钮 —— 看到末尾时顶部那个
@@ -1037,7 +1045,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
   // 本地报错副本的 errorAction / 落盘后的异常窗口记录。**没有**"空闲态"这类触发点:
   // 收起是默认值,不是事件(坑 2)。
   const stripAuto = !!round.forceOpen || isLiveStream || !!turn.interrupted
-    || roundStripEnd(roundStripRec, turn.sessionId, turn.timestamp) != null
+    || roundStripEnd(roundStripRec, stateSessionId, turn.timestamp) != null
     || !!turn.errorAction;
   // A 项:本回合子代理金额的两个索引(toolUseId / agentId),供卡片各自取自己那份。
   // 数据来源两份,同一形状(都是 subUsage.agents[]):①读 jsonl 历史时服务端挂的;
@@ -1235,7 +1243,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
               claude-code 原生 tool 名/动词 + 前置 spinner),避免同屏两行语义重复。 */}
 
           {/* Usage */}
-          <UsageDisplay message={turn} />
+          <UsageDisplay message={turn} hideCost={hideCost} />
           {/* 末尾右下操作行:长回复补的复制按钮(与顶部同一个 CopyButton)+ 重做这条回复。
               两者共用一行,免得各占一行叠在正文下面。 */}
           {(showBottomCopy || (onRetry && !isLiveStream && turn.uuid !== 'streaming')) && (

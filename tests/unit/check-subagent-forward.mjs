@@ -99,7 +99,9 @@ const app = readFileSync(join(root, 'client/src/App.jsx'), 'utf8');
 
   // decision_reason_type 是开放集,真机 Bash 规则拒绝发的是 subcommandResults(不在
   // SDK 注释举的四值内)。缺映射不会崩,但来源降级成不显示。
-  const src = app.slice(app.indexOf('const DENIAL_SOURCE'), app.indexOf('function DenialNotice'));
+  // r244:DENIAL_SOURCE 与 DenialNotice 随 MessageList 搬到 components/MessageList.jsx(主会话与子代理页面共用),改读那份。
+  const ml = readFileSync(join(root, 'client/src/components/MessageList.jsx'), 'utf8');
+  const src = ml.slice(ml.indexOf('const DENIAL_SOURCE'), ml.indexOf('function DenialNotice'));
   for (const k of ['classifier', 'asyncAgent', 'mode', 'rule', 'subcommandResults']) {
     assert.ok(new RegExp(`${k}:`).test(src), `DENIAL_SOURCE 缺 ${k} 映射`);
   }
@@ -115,9 +117,10 @@ const app = readFileSync(join(root, 'client/src/App.jsx'), 'utf8');
       && /export function isLocalOnlyEntry[\s\S]{0,200}m\.type === 'btw' \|\| m\.type === 'denial'/.test(localNoticeSrc),
     "回合落盘整清时必须豁免 denial(与 btw 同因:只活在本地、无 jsonl 孪生)");
   // 两个渲染点必须对称(历史列表 memo 组件 + 流式列表),漏一处就是"有数据不显示"。
-  assert.equal(app.split("msg.type === 'denial'").length - 1, 2,
+  // r244:历史列表 memo 组件搬到 components/MessageList.jsx,两份源码合起来数。
+  assert.equal((app + ml).split("msg.type === 'denial'").length - 1, 2,
     "denial 分支必须在 MessageList 与流式列表两处都有(与 goal/compact 同款对称)");
-  assert.ok(/function DenialNotice/.test(app), '必须有独立的拒绝提示组件');
+  assert.ok(/function DenialNotice/.test(ml), '必须有独立的拒绝提示组件'); // r244:组件随 MessageList 搬到 components/MessageList.jsx
 }
 
 console.log('check-subagent-forward: all assertions passed');

@@ -169,7 +169,8 @@ const renderedText = (m) => ((m.attachments?.length && m.displayText !== undefin
     .replace(/^[ \t]*\/\*[\s\S]*?\*\/[ \t]*\n?/gm, '')
     .replace(/^[ \t]*\/\/[^\n]*\n?/gm, '')
     .replace(/^([^'"`/\n]*?)[ \t]+\/\/[^\n]*$/gm, '$1');
-  const app = stripComments(readFileSync(joinPath(ROOT, 'client/src/App.jsx'), 'utf8'));
+  // r244:MessageList、DenialNotice、TaskNoticeRow 从 App.jsx 搬到 components/MessageList.jsx(主会话与子代理页面共用),两份源码拼起来查。
+  const app = stripComments(readFileSync(joinPath(ROOT, 'client/src/App.jsx'), 'utf8') + '\n' + readFileSync(joinPath(ROOT, 'client/src/components/MessageList.jsx'), 'utf8'));
 
   // R36:两处消息列表的回退入口都不许带 steered 门(gate 回来 = 并入消息又没有回退)
   assert.ok(app.includes('onRollback={msg.type === \'user\' ? onRollback : undefined}'),
