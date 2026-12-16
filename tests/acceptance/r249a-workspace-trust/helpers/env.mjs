@@ -177,9 +177,19 @@ export function makeEnv(label, { oldCli = false, preseedClaudeJson = true } = {}
     projectsFiles() { return listFiles(path.join(home, '.claude', 'projects')); },
     markersPresent() { return fs.readdirSync(markers).sort(); },
     clearMarkers() { for (const f of fs.readdirSync(markers)) fs.rmSync(path.join(markers, f), { force: true }); },
-    /** 命令行进程记录里「真正跑会话」的调用(排除 --version 与 workspace-trust 探测)。 */
-    sessionCalls() {
-      return readFile(calls).split('\n').filter(Boolean).filter((l) => { const a = l.split('\t')[2] || ''; return !/^(--version|-v)\b/.test(a) && !/^workspace-trust\b/.test(a); });
+    /**
+     * 命令行进程记录里「在这些工作区里跑起来的」调用:物理工作目录等于某个工作区、或在其之内;
+     * 仍排除 --version 与 workspace-trust 探测。后端在别的目录里自己起的命令行(如启动时的 --help 能力探测)不算。
+     * 记录格式:进程号<TAB>物理工作目录<TAB>参数。
+     */
+    sessionCalls(...dirs) {
+      if (!dirs.length) throw new Error('sessionCalls 需要至少一个工作区目录');
+      // 字符串 = 该目录及其之内;{ exact } = 只算物理工作目录恰好等于它(家目录作工作区时用:~/.claude-gui 等后端自有目录不算)
+      const inside = (cwd) => dirs.some((d) => (typeof d === 'object' ? cwd === d.exact : cwd === d || cwd.startsWith(d.endsWith('/') ? d : `${d}/`)));
+      return readFile(calls).split('\n').filter(Boolean).filter((l) => {
+        const [, cwd = '', a = ''] = l.split('\t');
+        return inside(cwd) && !/^(--version|-v)\b/.test(a) && !/^workspace-trust\b/.test(a);
+      });
     },
     callLines() { return readFile(calls).split('\n').filter(Boolean); },
     claudeJsonBytes() { try { return fs.readFileSync(claudeJson); } catch { return null; } },

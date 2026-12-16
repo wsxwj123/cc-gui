@@ -9,7 +9,7 @@ test.afterEach(async () => { if (env) { await env.cleanup(); env = null; } });
 const q = encodeURIComponent;
 const NOT_TRUSTED = 'WORKSPACE_NOT_TRUSTED';
 const noMarkers = (msg = '标记文件不应出现') => expect(env.markersPresent(), msg).toEqual([]);
-const noSessionProcs = () => expect(env.sessionCalls(), '不应起任何会话类命令行进程').toEqual([]);
+const noSessionProcs = (...dirs) => expect(env.sessionCalls(...dirs), `不应在工作区 ${dirs.map((d) => (typeof d === 'object' ? d.exact : d)).join(' / ')} 里起任何命令行进程(--version、workspace-trust 探测除外)`).toEqual([]);
 
 test('T08 往未信任工作区 POST /api/chat:403 + trust 五字段,不建会话记录、不写文件、不起进程', async () => {
   env = makeEnv('t08'); env.warmUp();
@@ -33,7 +33,7 @@ test('T08 往未信任工作区 POST /api/chat:403 + trust 五字段,不建会�
   expect(typeof t.nativeRequired).toBe('boolean');
   expect(env.projectsFiles(), '不应新增会话记录').toEqual(projBefore);
   expect(listFiles(w.dir), '工作区里不应新增文件').toEqual(wsBefore);
-  noMarkers(); noSessionProcs();
+  noMarkers(); noSessionProcs(w.dir);
 });
 
 test('T09 被拒的 clientTurnId 信任后原样重发:200 得到回复,会话记录里这条用户消息只有一条', async () => {
@@ -75,7 +75,7 @@ test('T11 /api/chat/btw:缺 cwd 返回 400 CHAT_INVALID_CWD;cwd 为未信任工�
   const untrusted = await env.http('POST', '/api/chat/btw', { ...base, cwd: w.dir });
   expect(untrusted.status, `未信任应 403,实际 ${untrusted.status} ${untrusted.text}`).toBe(403);
   expect(untrusted.body.code).toBe(NOT_TRUSTED);
-  noMarkers(); noSessionProcs();
+  noMarkers(); noSessionProcs(w.dir);
 });
 
 test('T12 /api/agents/background/dispatch:cwd 为未信任工作区返回 403,没有新的命令行进程,标记不出现', async () => {
@@ -85,7 +85,7 @@ test('T12 /api/agents/background/dispatch:cwd 为未信任工作区返回 403,�
   const r = await env.http('POST', '/api/agents/background/dispatch', { cwd: w.dir, prompt: 'R249T12 后台任务', description: 'R249T12', name: 'r249-bg' });
   expect(r.status, `应 403,实际 ${r.status} ${r.text}`).toBe(403);
   expect(r.body.code).toBe(NOT_TRUSTED);
-  noMarkers(); noSessionProcs();
+  noMarkers(); noSessionProcs(w.dir);
 });
 
 test('T13 GET /api/context/<会话 id>:未信任工作区返回 200 {available:false, reason:WORKSPACE_NOT_TRUSTED},不起进程', async () => {
@@ -97,7 +97,7 @@ test('T13 GET /api/context/<会话 id>:未信任工作区返回 200 {available:f
   expect(r.status, `应 200,实际 ${r.status} ${r.text}`).toBe(200);
   expect(r.body.available).toBe(false);
   expect(r.body.reason).toBe(NOT_TRUSTED);
-  noMarkers(); noSessionProcs();
+  noMarkers(); noSessionProcs(w.dir);
 });
 
 test('T14 /api/remote-control:家目录会话 409 RC_HOME_UNSUPPORTED;仅「已用过」算信任的工作区 403 且 nativeRequired 为 true;都不起进程', async () => {
@@ -113,7 +113,7 @@ test('T14 /api/remote-control:家目录会话 409 RC_HOME_UNSUPPORTED;仅「已�
   expect(legacyR.status, `仅「已用过」应 403,实际 ${legacyR.status} ${legacyR.text}`).toBe(403);
   expect(legacyR.body.code).toBe(NOT_TRUSTED);
   expect(legacyR.body.trust.nativeRequired).toBe(true);
-  noSessionProcs();
+  noSessionProcs(legacy.dir, { exact: env.home });
 });
 
 test('T15 /api/mcp-workspace:未信任时 GET 列出 .mcp.json 服务器且 state 为 untrusted、服务器不启动;PUT 返回 403', async () => {
@@ -129,7 +129,7 @@ test('T15 /api/mcp-workspace:未信任时 GET 列出 .mcp.json 服务器且 stat
   const p = await env.http('PUT', '/api/mcp-workspace', { cwd: w.dir, name: 'r249srv', enabled: true });
   expect(p.status, `PUT 应 403,实际 ${p.status} ${p.text}`).toBe(403);
   expect(p.body.code).toBe(NOT_TRUSTED);
-  noMarkers('PUT 之后服务器标记仍不应出现'); noSessionProcs();
+  noMarkers('PUT 之后服务器标记仍不应出现'); noSessionProcs(w.dir);
 });
 
 test('T16 /api/slash-commands:未信任时只含家目录的命令,不含工作区 .claude/commands 下的命令', async () => {

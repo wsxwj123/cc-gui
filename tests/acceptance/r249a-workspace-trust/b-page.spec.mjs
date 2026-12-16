@@ -12,6 +12,8 @@ import {
 let env = null;
 test.afterEach(async () => { if (env) { await env.cleanup(); env = null; } });
 const sameBytes = (a, b, msg) => expect(Buffer.compare(a, b) === 0, msg).toBe(true);
+/** 对照实验得出的、真实命令行自己在首次运行时写入 ~/.claude.json 的顶层键(与信任写入无关)。 */
+const CLI_OWN_KEYS = ['firstStartTime', 'firstStartVersion', 'machineID', 'userID', 'seenNotifications', 'hasResetAutoModeOptInForDefaultOffer', 'migrationVersion', 'pluginUsage'];
 /** 工作区 w 之后再登记一个「陪衬」工作区,使首页默认选中的是陪衬(w 的「新建会话」才有可观察的变化)。 */
 async function setup(label, opts = {}, wsOpts = {}) {
   env = makeEnv(label, opts); env.warmUp();
@@ -29,6 +31,10 @@ test('T01 侧栏对未信任工作区点「新建会话」弹框显示该路径;
   const { w, decoy } = await setup('01');
   await env.start();
   await open(page, w, decoy);
+  // 后端启动后会自己起一次 stream-json 模式的命令行读能力目录,命令行在其中首次写入 pluginUsage(见 T02 的对照说明)。
+  // 等这次写入落定再取基线,「逐字节不变」的断言保持不放宽。
+  expect(await waitFor(() => (env.claudeJsonObj() || {}).pluginUsage, 20_000), '先决条件:命令行自己的首次写入(pluginUsage)应已落定').toBeTruthy();
+  await sleep(500);
   const before = env.claudeJsonBytes();
   await clickNewSession(page, w.dir);
   await expectDialog(page);
@@ -37,7 +43,8 @@ test('T01 侧栏对未信任工作区点「新建会话」弹框显示该路径;
   await expectDialogGone(page);
   await sleep(800);
   expect(await selectorTitle(page), '取消后不应新建会话(首页选择仍是原来的)').toBe(decoy.dir);
-  expect(env.projectsFiles(), '不应有会话记录').toEqual([]);
+  // 只看会话记录(*.jsonl):projects 目录下的 .cgui-meta.json 是夹具用 _addProject 登记工作区时写下的登记文件,不是会话记录
+  expect(env.projectsFiles().filter((f) => f.endsWith('.jsonl')), '不应有会话记录(*.jsonl)').toEqual([]);
   expect(env.markersPresent()).toEqual([]);
   sameBytes(env.claudeJsonBytes(), before, '~/.claude.json 应逐字节不变');
 });
@@ -54,8 +61,14 @@ test('T02 点「信任」:只写目标条目、命令行认可、发消息得到
   await expect.poll(() => selectorTitle(page), { timeout: 15_000, message: '信任后应新建会话(首页选择指向该工作区)' }).toBe(w.dir);
   const after = env.claudeJsonObj();
   expect(after.projects[w.dir].hasTrustDialogAccepted, '信任记录应写入').toBe(true);
-  const rest = JSON.parse(JSON.stringify(after)); delete rest.projects[w.dir];
-  expect(jsonEq(rest, before), '文件其余内容解析后应与原来相等').toBe(true);
+  // 排除项:projects[<键>](本次写入的那一项),以及真实命令行自己在首次运行时写入的顶层键 CLI_OWN_KEYS。
+  // 依据(只用真实命令行 2.1.341、隔离家目录的对照实验):
+  //  · 连续跑 `claude workspace-trust --json`:仅第 1 次改写文件,新增 firstStartTime、firstStartVersion、machineID、userID、seenNotifications、hasResetAutoModeOptInForDefaultOffer、migrationVersion;第 2 次起不再变。
+  //  · 以 stream-json 模式起一次命令行(后端读能力目录时就是这样起的):首次新增 pluginUsage;`plugin list`、`mcp list`、`--version`、`--help` 与写入信任记录后再跑 workspace-trust 都不改文件。
+  const strip = (o) => { const c = JSON.parse(JSON.stringify(o)); for (const k of CLI_OWN_KEYS) delete c[k]; if (c.projects) delete c.projects[w.dir]; return c; };
+  const changedKeys = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((k) => !CLI_OWN_KEYS.includes(k) && k !== 'projects' && !jsonEq(before[k], after[k]));
+  expect(changedKeys, `除 projects 与命令行自己维护的键之外,不应有顶层键变化;前后值:${JSON.stringify(changedKeys.map((k) => [k, before[k], after[k]]))};命令行调用记录:${JSON.stringify(env.callLines().map((l) => l.split('\t').slice(1).join(' @ ')))}`).toEqual([]);
+  expect(jsonEq(strip(after), strip(before)), '除 projects[<键>] 与命令行自己维护的键之外,文件其余内容解析后应与原来相等').toBe(true);
   expect(env.nativeTrust(w.dir).trusted, '真实命令行应报告已信任').toBe(true);
   const t = await env.chat({ cwd: w.dir, prompt: `R249T02-${crypto.randomUUID()}`, clientTurnId: crypto.randomUUID() });
   expect(t.status, `发消息应 200,实际 ${t.status} ${t.text}`).toBe(200);
