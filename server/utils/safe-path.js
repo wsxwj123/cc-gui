@@ -1,5 +1,5 @@
 import { homedir, tmpdir } from 'os';
-import nodePath, { isAbsolute, resolve, join, dirname, basename } from 'path';
+import nodePath, { join, dirname, basename } from 'path';
 import { readdirSync, realpathSync, realpath as fsRealpath } from 'fs';
 import { realpath as realpathPromise, lstat as lstatPromise, readdir as readdirPromise } from 'fs/promises';
 
@@ -528,73 +528,6 @@ export async function checkFileInsideDir(filePath, dirReal, {
   if (resolved.fail) return deny('UNRESOLVED', 400, PATH_GATE_MESSAGES.unresolved);
   if (!isPathInsideWith(pathModule, resolved.real, dirReal)) return deny('LINK_OUTSIDE', legacy ? 400 : 403, PATH_GATE_MESSAGES.link);
   return { ok: true, real: resolved.real };
-}
-
-// r243:旧门禁,T4 改完调用点后删除。
-export function resolveUnderHome(input, { label = 'path', requireCanonical = false } = {}) {
-  if (typeof input !== 'string' || !isAbsolute(input)) {
-    throw new Error(`invalid ${label}`);
-  }
-  const resolved = resolve(input);
-  // requireCanonical 防止用户传 `..` / `.` 段绕过 $HOME 校验。
-  // 原实现 `resolved !== input` 在 Windows 上把分隔符差异 (`/` vs `\`) 也判成
-  // 非 canonical → worktree 创建报 "invalid path"。但 normalize(both) 又会消除
-  // `..` 段使两边相等漏放攻击。正确做法:显式检查 input 是否含 `..` / `.` 段。
-  if (requireCanonical) {
-    const segs = input.split(/[\\/]+/);
-    if (segs.some((s) => s === '.' || s === '..')) {
-      throw new Error(`invalid ${label}`);
-    }
-  }
-  if (!isPathInside(resolved, homedir())) {
-    throw new Error(`${label} outside $HOME`);
-  }
-  return resolved;
-}
-
-/**
- * resolveUnderHome + "已知 claude 工作区"例外:$HOME 外但属于用户显式用过 claude 的
- * 项目目录(或其子路径)时放行——Windows 项目常在 D:\ 等其他盘、mac 会话可能改过
- * /tmp 下文件,纯 $HOME 门禁会让审查回滚/恢复整片报 "path outside $HOME"(用户实报)。
- * requireCanonical 语义保留:含 ./.. 段无论在哪都拒。realpath 前后两种形态都试
- * (mac /tmp → /private/tmp symlink、Windows junction 会让 hash 对不上)。
- */
-export function resolveWorkspacePath(input, opts = {}) {
-  try {
-    return resolveUnderHome(input, opts);
-  } catch (e) {
-    if (typeof input !== 'string' || !isAbsolute(input)) throw e;
-    if (opts.requireCanonical) {
-      const segs = input.split(/[\\/]+/);
-      if (segs.some((s) => s === '.' || s === '..')) throw e;
-    }
-    const resolved = resolve(input);
-    // realpath best-effort:目标可能不存在(恢复"已被删除的文件"),往上找最近
-    // 存在的祖先做 realpath 再把剩余段拼回(mac /tmp→/private/tmp 靠这步解开)。
-    let real = resolved;
-    {
-      let cur = resolved; const tail = [];
-      for (;;) {
-        try { real = tail.length ? join(realpathSync(cur), ...tail) : realpathSync(cur); break; }
-        catch {}
-        const parent = dirname(cur);
-        if (parent === cur) break;
-        tail.unshift(basename(cur));
-        cur = parent;
-      }
-    }
-    if (isKnownClaudeWorkspace(real, resolved)) {
-      // symlink 逃逸防护:realpath 改写过路径(如 /tmp/evil-link → /etc)时,实际
-      // 落点必须自身可信(在 $HOME 内或自己命中工作区),否则共享目录(/tmp)里
-      // 预埋的 symlink 能把"工作区例外"引到任意外部路径。mac 正常场景不受影响:
-      // /tmp/x → /private/tmp/x,real 自身命中 -private-tmp。
-      if (real !== resolved && !isPathInside(real, homedir()) && !isKnownClaudeWorkspace(real)) {
-        throw e;
-      }
-      return real;
-    }
-    throw e;
-  }
 }
 
 // ── r220:会话编号的 UUID 形态(8-4-4-4-12 位十六进制,不分大小写)─────────────────────────────────

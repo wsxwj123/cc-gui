@@ -98,7 +98,7 @@ function mk({ sdk = makeSdk(), exec = null, env, home = HOME, ...over } = {}) {
     query: sdk.query,
     execFile: exec?.execFile,
     resolveCli: () => '/fake/claude',
-    resolveWorkspace: (p) => path.resolve(p),
+    resolveWorkspace: async (p) => ({ ok: true, real: path.resolve(p), lexical: path.resolve(p) }) /* r243:门禁返回对象 */,
     ...(env ? { env } : {}),
     home: () => home,
     readFile: (f) => { readPaths.push(f); return fs.promises.readFile(f, 'utf-8'); },
@@ -991,7 +991,7 @@ const SPECIAL = [
 /** 不注入 readFile:用取数层默认的读法(与生产相同)。 */
 function mkReal({ sdk, home, ...over }) {
   return createNativeCatalog({
-    query: sdk.query, resolveCli: () => '/fake/claude', resolveWorkspace: (p) => path.resolve(p), env: () => ({}),
+    query: sdk.query, resolveCli: () => '/fake/claude', resolveWorkspace: async (p) => ({ ok: true, real: path.resolve(p), lexical: path.resolve(p) }) /* r243:门禁返回对象 */, env: () => ({}),
     home: () => home, neutralDir: () => NEUTRAL, platform: 'darwin',
     killTree: (pid) => { sdk.dead.add(pid); return true; }, alive: (pid) => !sdk.dead.has(pid), closeGraceMs: 50, ...over,
   });

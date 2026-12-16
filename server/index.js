@@ -63,7 +63,6 @@ import {
 } from './services/auth.js';
 import { setupFileWatcher } from './services/file-watcher.js';
 import { readStats as readSessionIndexStats } from './services/session-index.js';
-import { resolveWorkspacePath } from './utils/safe-path.js';
 import { clients, broadcast } from './broadcast.js';
 import { getDefaultModel, getAvailableModels, setDefaultModel } from './services/model-resolver.js';
 import { isConfigGuardError, sendConfigGuardError } from './utils/guarded-json.js';

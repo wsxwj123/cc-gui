@@ -82,7 +82,7 @@ function mk({ sdk = makeSdk(), exec = null, defaultNeutral = false, ...over } = 
     query: sdk.query,
     execFile: exec?.execFile,
     resolveCli: () => '/fake/claude',
-    resolveWorkspace: (p) => path.resolve(p),
+    resolveWorkspace: async (p) => ({ ok: true, real: path.resolve(p), lexical: path.resolve(p) }) /* r243:门禁返回对象 */,
     env: () => ({ PATH: '/usr/bin', MARK: 'clean-env' }),
     home: () => HOME,
     ...(defaultNeutral ? {} : { neutralDir: () => NEUTRAL }),

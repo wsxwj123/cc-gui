@@ -19,7 +19,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { cleanChildEnv } from '../utils/child-env.js';
 import { resolveCatalogCli } from '../utils/claude-resolver.js';
-import { resolveWorkspacePath, canonicalCwd } from '../utils/safe-path.js';
+import { checkWorkspacePath, canonicalCwd } from '../utils/safe-path.js';
 import { killTreeByPid } from '../utils/process-tree.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
 import { readRegularFileCapped, MCP_JSON_MAX_BYTES } from '../utils/read-capped.js';
@@ -272,7 +272,7 @@ export function createNativeCatalog(overrides = {}) {
     query: sdkQuery,
     execFile: nodeExecFile,
     resolveCli: resolveCatalogCli,
-    resolveWorkspace: resolveWorkspacePath,
+    resolveWorkspace: (raw) => checkWorkspacePath(raw, { label: 'cwd' }), // 返回门禁对象(r243)
     env: cleanChildEnv,
     home: homedir,
     // 给了 maxBytes(工作区 .mcp.json、命令行配置)→ 非阻塞打开、只读普通文件、限量;没给(个人设置)照旧整份读
@@ -335,13 +335,15 @@ export function createNativeCatalog(overrides = {}) {
   const safeResolveCli = () => { try { return d.resolveCli() || null; } catch { return null; } };
 
   // ── cwd 门禁(接口二:相对路径、不存在或不是目录、家目录外且没跑过会话 → 不可用)─────────────────────
-  function checkCwd(raw) {
+  // r243:经路径门禁(d.resolveWorkspace 返回门禁对象)按真实路径判定,工作区里指向外部的链接不可用;statSync 改异步。
+  async function checkCwd(raw) {
     if (raw === undefined || raw === null || raw === '') return { cwd: null, invalid: false };
     if (typeof raw !== 'string' || !path.isAbsolute(raw)) return { cwd: null, invalid: true };
-    let p;
-    try { p = d.resolveWorkspace(raw); } catch { return { cwd: null, invalid: true }; }
-    try { if (!statSync(p).isDirectory()) return { cwd: null, invalid: true }; } catch { return { cwd: null, invalid: true }; }
-    return { cwd: p, invalid: false };
+    const g = await Promise.resolve().then(() => d.resolveWorkspace(raw)).catch(() => null);
+    if (!g || g.ok !== true || typeof g.lexical !== 'string') return { cwd: null, invalid: true };
+    const st = await fsp.stat(g.lexical).catch(() => null);
+    if (!st || !st.isDirectory()) return { cwd: null, invalid: true };
+    return { cwd: g.lexical, invalid: false };
   }
 
   /** 工作区及其各级上级目录,到家目录(不含)或根目录为止;近的在前。 */
@@ -625,7 +627,7 @@ export function createNativeCatalog(overrides = {}) {
    */
   async function readCommands({ cwd, sessionId, refresh } = {}) {
     try {
-      const c = checkCwd(cwd);
+      const c = await checkCwd(cwd);
       const cat = await getCatalog(c.cwd, !!refresh);
       let error = cat.error;
       let commands = null;
@@ -687,7 +689,7 @@ export function createNativeCatalog(overrides = {}) {
   /** 子代理。返回 { agents, native };永不抛错。没读到原生代理表时只列个人目录文件(loaded:null)。 */
   async function readAgents({ cwd, refresh } = {}) {
     try {
-      const c = checkCwd(cwd);
+      const c = await checkCwd(cwd);
       const cfg = configDir(); // 个人代理目录在命令行配置目录下;不确定时不列个人目录文件
       const [cat, userFiles, projectIndex] = await Promise.all([
         getCatalog(c.cwd, !!refresh),
@@ -915,7 +917,7 @@ export function createNativeCatalog(overrides = {}) {
     const deadline = d.now() + d.toolsTimeoutMs;
     if (typeof name !== 'string' || !name || name.length > 128) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
     if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
-    const c = checkCwd(cwd);
+    const c = await checkCwd(cwd);
     if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
     const key = `${c.cwd}${KEY_SEP}${name}`;
     const cached = toolsCache.get(key);
@@ -1213,7 +1215,7 @@ export function createNativeCatalog(overrides = {}) {
     const deadline = d.now() + d.toggleTimeoutMs;
     if (typeof name !== 'string' || !TOGGLE_NAME_RE.test(name)) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
     if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
-    const c = checkCwd(cwd);
+    const c = await checkCwd(cwd);
     if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
     if (typeof enabled !== 'boolean') throw new CatalogError('INVALID_INPUT', 'enabled 必须是 true 或 false');
     const release = await writeLimiter.acquire(deadline).catch((e) => {
@@ -1249,7 +1251,7 @@ export function createNativeCatalog(overrides = {}) {
    */
   async function readWorkspaceMcpState({ cwd, sessionId } = {}) {
     if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
-    const c = checkCwd(cwd);
+    const c = await checkCwd(cwd);
     if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
     const ws = c.cwd;
     const [store, live] = await Promise.all([

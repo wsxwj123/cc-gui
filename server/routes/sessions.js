@@ -37,7 +37,7 @@ import { repairOfficialCompat } from '../utils/session-repair.js';
 import { sessionTitleLinesAfter } from '../utils/session-title-carry.js';
 import { parseHistoryPaging } from '../utils/history-pagination.js';
 import { startHistoryReadDeadline } from '../utils/history-read-deadline.js';
-import { resolveUnderHome, resolveWorkspacePath, isSessionUuid } from '../utils/safe-path.js';
+import { checkWorkspacePath, isSessionUuid } from '../utils/safe-path.js';
 import { broadcastSessionFileChange } from '../broadcast.js';
 import { mergeDraftBindingsBestEffort } from '../services/draft-session-bindings.js';
 import { createAttachmentSidecarStore } from '../services/attachment-sidecar-store.js';
@@ -813,8 +813,10 @@ router.post('/project/purge', async (req, res) => {
   // (原串即项目列表反解出的记录形态)。
   const rawCwd = String(req.body?.cwd || '');
   let dir;
-  try { resolveWorkspacePath(rawCwd, { label: 'cwd', requireCanonical: true }); dir = rawCwd; }
-  catch (e) { return res.status(400).json({ error: e.message }); }
+  // r243:门禁按真实路径判定;命令行按原串匹配项目(只删 ~/.claude 下的会话记录)。
+  const gate = await checkWorkspacePath(rawCwd, { label: 'cwd', requireCanonical: true, legacy: true, mustExist: false });
+  if (!gate.ok) return res.status(gate.status).json({ error: gate.message });
+  dir = rawCwd;
 
   let proc;
   try {
@@ -909,9 +911,11 @@ router.post('/export-session', async (req, res) => {
         }
         target = resolve(tp);
       } else {
-        try {
-          target = resolveUnderHome(tp, { label: 'targetPath', requireCanonical: true });
-        } catch (e) { return res.status(400).json({ error: e.message }); }
+        // r243:先拼好扩展名再过门禁(只认家目录,按真实路径;H/lnk/x.md 这类经链接指向家目录外的 400),写到真实路径。
+        const want = tp.toLowerCase().endsWith('.md') ? tp : `${tp}.md`;
+        const gate = await checkWorkspacePath(want, { label: 'targetPath', requireCanonical: true, homeOnly: true, mustExist: false, legacy: true });
+        if (!gate.ok) return res.status(gate.status).json({ error: gate.message });
+        target = gate.real;
       }
       target = target.toLowerCase().endsWith('.md') ? target : target + '.md';
       await mkdir(dirname(target), { recursive: true });
@@ -962,9 +966,11 @@ router.post('/export-file', async (req, res) => {
         }
         target = resolve(tp);
       } else {
-        try {
-          target = resolveUnderHome(tp, { label: 'targetPath', requireCanonical: true });
-        } catch (e) { return res.status(400).json({ error: e.message }); }
+        // r243:同上,先拼扩展名再过门禁(只认家目录,按真实路径),写到真实路径。
+        const want = tp.toLowerCase().endsWith(`.${ext}`) ? tp : `${tp}.${ext}`;
+        const gate = await checkWorkspacePath(want, { label: 'targetPath', requireCanonical: true, homeOnly: true, mustExist: false, legacy: true });
+        if (!gate.ok) return res.status(gate.status).json({ error: gate.message });
+        target = gate.real;
       }
       target = target.toLowerCase().endsWith(`.${ext}`) ? target : `${target}.${ext}`;
       await mkdir(dirname(target), { recursive: true });

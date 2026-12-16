@@ -2,19 +2,22 @@ import { Router } from 'express';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { stat } from 'fs/promises';
-import { resolveWorkspacePath } from '../utils/safe-path.js';
+import { checkWorkspacePath } from '../utils/safe-path.js';
 import { ACCESS_DENIED_RE, isAccessDenied, accessDeniedHint, canOpenAccessSettings } from '../utils/access-hint.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
 
-function safeCwd(p) {
+async function safeCwd(p) {
   // Normalize harmless `//+` / trailing slash inputs, but keep the HOME boundary
   // exact (`/Users/me2` must not pass for `/Users/me`).
   // 工作区例外版(fable 审计):Windows 项目常在 D:\ 等其他盘,严格 $HOME 门禁让
   // git status 400 → GitInitBanner 静默失效、git init 必炸(与 purge 同类)。
   // git -C 按文件系统身份工作,realpath 归一化形态无害。
-  return resolveWorkspacePath(p, { label: 'cwd' });
+  // r243:经路径门禁按真实路径判定(工作区里指向外部的链接 400 cwd outside $HOME),返回字面路径;被拒抛带 status 的错误。
+  const g = await checkWorkspacePath(p, { label: 'cwd', legacy: true, mustExist: false });
+  if (!g.ok) throw Object.assign(new Error(g.message), { status: g.status });
+  return g.lexical;
 }
 
 /**
@@ -100,7 +103,7 @@ export function classifyStatError(err) {
  */
 router.get('/git/status', async (req, res) => {
   try {
-    const cwd = safeCwd(String(req.query.cwd || ''));
+    const cwd = await safeCwd(String(req.query.cwd || ''));
     try { await stat(cwd); } catch (e) {
       // r26-E4:按码分类,不再一切 404(拒访被误报成「不存在」)。
       const { status, body } = classifyStatError(e);
@@ -162,7 +165,7 @@ router.get('/git/status', async (req, res) => {
       return res.json({ isRepo: null, gitError: true, error: 'git 探测失败', detail: cls.detail });
     }
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(err.status || 400).json({ error: err.message });
   }
 });
 
@@ -173,7 +176,7 @@ router.get('/git/status', async (req, res) => {
  */
 router.post('/git/init', async (req, res) => {
   try {
-    const cwd = safeCwd(req.body?.cwd || '');
+    const cwd = await safeCwd(req.body?.cwd || '');
     const commit = req.body?.commit !== false;
     const message = String(req.body?.message || 'chore: initial commit (via cc-gui)');
 
@@ -248,7 +251,7 @@ router.post('/git/init', async (req, res) => {
 
     res.json({ ok: true, already, committed, sha, baselineWarning });
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(err.status || 400).json({ error: err.message });
   }
 });
 

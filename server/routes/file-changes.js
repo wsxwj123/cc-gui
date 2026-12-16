@@ -5,7 +5,7 @@ import { promisify } from 'util';
 import { join, dirname, relative, sep, basename } from 'path';
 import { homedir } from 'os';
 import { stat, unlink } from 'fs/promises';
-import { resolveWorkspacePath } from '../utils/safe-path.js';
+import { checkWorkspacePath } from '../utils/safe-path.js';
 import { listSubagentTranscripts } from '../services/subagent-usage.js';
 
 const execFileP = promisify(execFile);
@@ -324,15 +324,17 @@ router.get('/sessions/:sessionId/file-changes', async (req, res) => {
     } catch { /* 提取中的意外异常:已收集的条目照常返回(目录不存在时列举返回空,不走这里) */ }
     res.json(changes);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
 // Make sure callers can't reach outside the user's home with a crafted path.
-function assertSafePath(p) {
-  // resolveWorkspacePath = $HOME 门禁 + 已知 claude 工作区例外(HOME 外项目/tmp 会话
-  // 文件回滚曾报 "path outside $HOME",用户实报);.. / . 段仍一律拒绝。
-  return resolveWorkspacePath(p, { requireCanonical: true });
+// r243:路径门禁 = 按真实路径在家目录内或已登记工作区内(HOME 外项目/tmp 会话文件回滚曾报 "path outside $HOME",用户实报;
+// 工作区里指向外部的链接不放行);允许不存在(撤回已删除的文件);.. / . 段仍一律拒绝。返回字面路径;被拒抛带 status 的错误。
+async function assertSafePath(p) {
+  const g = await checkWorkspacePath(p, { requireCanonical: true, legacy: true, mustExist: false });
+  if (!g.ok) throw Object.assign(new Error(g.message), { status: g.status });
+  return g.lexical;
 }
 
 /**
@@ -342,7 +344,7 @@ function assertSafePath(p) {
  */
 router.post('/file/revert', async (req, res) => {
   try {
-    const file = assertSafePath(req.body?.file);
+    const file = await assertSafePath(req.body?.file);
     const allowDeleteUntracked = req.body?.allowDeleteUntracked === true;
     // Find the git root by climbing parents until `.git` appears.
     // 终止条件用 dirname(cwd)===cwd(平台无关的文件系统根):Windows 上根是 `C:\`
@@ -378,7 +380,7 @@ router.post('/file/revert', async (req, res) => {
     await execFileP('git', ['-C', gitRoot, 'checkout', 'HEAD', '--', rel], { timeout: 10000 });
     res.json({ ok: true, file, gitRoot });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
@@ -388,7 +390,7 @@ router.post('/file/revert', async (req, res) => {
  */
 router.post('/file/open', async (req, res) => {
   try {
-    const file = assertSafePath(req.body?.file);
+    const file = await assertSafePath(req.body?.file);
     const opener = process.platform === 'darwin' ? 'open'
                  : process.platform === 'win32' ? 'explorer'
                  : 'xdg-open';
@@ -397,7 +399,7 @@ router.post('/file/open', async (req, res) => {
     await execFileP(opener, openArgs, { timeout: 5000 }).catch(() => {});
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
