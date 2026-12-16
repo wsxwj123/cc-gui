@@ -221,22 +221,22 @@ async function originalStillThere(page, ctx, laterMarker, firstMarker, what) {
   expect(txt, `${what}:原会话里第一条提问仍在`).toContain(firstMarker);
 }
 
-test('B12 复现 回退第一条提问的消息和文件_确认框多一行说明_确认后出现已回到会话开头提示_原会话仍在侧栏', async ({ page }) => {
+test('B12 复现 回退第一条提问的消息和文件_确认框多一行说明_确认后出现已新建会话并发送这条消息的提示_原会话仍在侧栏', async ({ page }) => {
   const { ctx, ms } = await twoTurnSession(page, 'b12');
   await pickMenu(page, ms[0], MENU.both);
   const d = await waitDialog(page, '回退消息和文件');
   expect(await linesOf(d), '确认框应有第一条提问的说明行').toContain(TXT.firstLine);
   await clickBtn(d, '回退');
-  await expectSeen(page, TXT.doneRewind, '回退完成提示');
+  await expectSeen(page, TXT.doneResend, '回退并重发完成提示');
   await originalStillThere(page, ctx, ms[1], ms[0], '回退消息和文件');
 });
 
-test('B13a 复现 对第一条提问点仅回退消息_不弹确认框_完成后出现已回到会话开头提示', async ({ page }) => {
+test('B13a 复现 对第一条提问点仅回退消息_不弹确认框_完成后出现已新建会话并发送这条消息的提示', async ({ page }) => {
   const { ctx, ms } = await twoTurnSession(page, 'b13a');
   await pickMenu(page, ms[0], MENU.msgOnly);
   await page.waitForTimeout(800);
   expect(await dialogCount(page), '仅回退消息不弹确认框').toBe(0);
-  await expectSeen(page, TXT.doneRewind, '回退完成提示');
+  await expectSeen(page, TXT.doneResend, '回退并重发完成提示');
   await originalStillThere(page, ctx, ms[1], ms[0], '仅回退消息');
 });
 
