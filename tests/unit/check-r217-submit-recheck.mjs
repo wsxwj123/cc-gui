@@ -66,6 +66,8 @@ function writeTwoTurns(sid) {
 
 const { default: express } = await import('express');
 const hist = await import('../../server/routes/session-history.js');
+// r249a:夹具工作区 WORK 事先记成已信任(只写 CC-GUI 自己的记录),否则提交回 403 WORKSPACE_NOT_TRUSTED
+await (await import('./helpers/pretrust.mjs')).pretrustInProcess(WORK);
 const app = express();
 app.use(express.json());
 app.use('/api', hist.default);
