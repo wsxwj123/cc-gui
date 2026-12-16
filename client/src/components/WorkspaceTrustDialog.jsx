@@ -56,7 +56,7 @@ export default function WorkspaceTrustDialog() {
             {info.isHome ? (
               <p className="text-[13px] mb-2 text-ink-soft">这是家目录。信任只在 CC-GUI 本次运行期间有效，不保存。</p>
             ) : info.rootIsHome ? (
-              <p className="text-[13px] mb-2 text-ink-soft">{`此文件夹属于 git 仓库 ${info.root}（家目录本身）。信任作用于家目录里的每个文件夹，包括以后加入的内容。`}</p>
+              <p className="text-[13px] mb-2 text-ink-soft">此仓库包含你的家目录。信任后，家目录里没有单独建仓的文件夹都算已信任，包括以后加入的。</p>
             ) : inGit ? (
               <p className="text-[13px] mb-2 text-ink-soft">{`此文件夹属于 git 仓库 ${info.root}。信任作用于整个仓库，包括以后加入的内容。`}</p>
             ) : null}
