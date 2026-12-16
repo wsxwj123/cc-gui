@@ -205,9 +205,11 @@ router.get('/worktree', async (req, res) => {
       // r219:每个工作树的会话目录名(命令行的换算),页面进入工作树时直接用,不再自己按路径算。取真实路径超时也给按原路径
       // 算的名字(只用于页面定位,不写盘)。
       t.projectHash = (await resolveProjectDirName(t.path)).name;
-      // 未信任:到此为止。已信任时逐棵再判定(结果缓存到本次运行结束;下面的 status 本来也要判):树列表来自仓库自己的记录,
-      // 指到别处的树按它自己的信任算;目录已删除的树判不出来,同样跳过
-      if (!trusted || !(await isWorkspaceTrusted(t.path))) continue;
+      if (!trusted) continue; // 未信任:到此为止
+      // 已信任:先判定这棵树(已信任的结果缓存到本次运行结束,下面的 status 本来也要判),读提交的 git 因此照常按需取对象。
+      // 树自己判不出已信任时(「已用过」只登记了主仓目录的链接工作树、命令行低于门槛、目录已删除等)照旧补提交信息,
+      // 只是读提交时关掉按需取对象(gitIn),status 照旧被拒。
+      await isWorkspaceTrusted(t.path);
       try {
         const log = await gitIn(t.path, ['log', '-1', '--no-show-signature', '--format=%H%x09%ct%x09%s'], { timeout: 4000 });
         const [sha, ts, ...rest] = log.stdout.trim().split('\t');

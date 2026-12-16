@@ -101,9 +101,21 @@ const lazyCopy = (tpl) => {
 };
 // 「已用过」记录(CC-GUI 数据目录 workspace-trust.json 的 legacy):判定按它算已信任,不经命令行;要在第一次判定之前写好
 const LZ_TRUSTED = lazyCopy(LZ_PLAIN);
+// 已信任仓库与它的链接工作树:「已用过」按目录记,只登记主仓目录;链接工作树领先主分支一个提交
+const TR_MAIN = path.join(HOME, 'trusted-main');
+const TR_LINKED = path.join(HOME, 'trusted-linked');
+fs.mkdirSync(TR_MAIN);
+gitAt(TR_MAIN, 'init', '-q', '-b', 'main');
+fs.writeFileSync(path.join(TR_MAIN, 'a.txt'), 'a\n');
+gitAt(TR_MAIN, 'add', 'a.txt');
+gitAt(TR_MAIN, '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '-m', 'base');
+gitAt(TR_MAIN, 'worktree', 'add', '-q', '-b', 'feat', TR_LINKED);
+fs.writeFileSync(path.join(TR_LINKED, 'b.txt'), 'b\n');
+gitAt(TR_LINKED, 'add', 'b.txt');
+gitAt(TR_LINKED, '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '-m', 'feat-1');
 fs.mkdirSync(path.join(HOME, '.claude-gui'), { recursive: true });
 fs.writeFileSync(path.join(HOME, '.claude-gui', 'workspace-trust.json'),
-  `${JSON.stringify({ version: 1, snapshotAt: null, legacy: [LZ_TRUSTED], ccGui: [] })}\n`);
+  `${JSON.stringify({ version: 1, snapshotAt: null, legacy: [LZ_TRUSTED, TR_MAIN], ccGui: [] })}\n`);
 
 const gate = await import('../../server/services/launch-gate.js');
 const wt = await import('../../server/services/workspace-trust.js');
@@ -240,6 +252,37 @@ test('未信任工作区打开「工作树」(GET /api/worktree):200,只给工�
       assert.equal('lastCommit' in res.d.trees[0], false, name);
       assert.equal(marked(), false, `${name}:${markText()}`);
     }
+  } finally {
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+test('已信任仓库打开「工作树」:链接工作树自己判不出已信任(「已用过」只登记了主仓目录)时照常给出最近一次提交与领先计数', async () => {
+  const { default: express } = await import('express');
+  const { default: worktreeRoutes } = await import('../../server/routes/worktree.js');
+  const app = express();
+  app.use('/api', worktreeRoutes);
+  const srv = await listenInRange(app);
+  // 不用 fetch:上一条用例关掉的同端口服务,fetch 连接池里还留着它的长连接,复用时报 ECONNRESET;这里每次新建连接
+  const getJson = (p) => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: srv.address().port, path: p, agent: false }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => { try { resolve({ status: res.statusCode, d: JSON.parse(body) }); } catch (e) { reject(e); } });
+    }).on('error', reject);
+  });
+  try {
+    const { status, d } = await getJson(`/api/worktree?cwd=${encodeURIComponent(TR_MAIN)}`);
+    assert.equal(status, 200, JSON.stringify(d));
+    assert.equal(d.trusted, true);
+    const main = d.trees.find((t) => t.isMain);
+    const linked = d.trees.find((t) => t.branch === 'feat');
+    assert.equal(main?.lastCommit?.subject, 'base', JSON.stringify(d.trees));
+    assert.equal(linked?.lastCommit?.subject, 'feat-1', JSON.stringify(d.trees));
+    assert.equal(linked?.aheadCount, 1);
+    assert.equal(linked?.aheadBase, 'main');
   } finally {
     srv.closeAllConnections?.();
     await new Promise((resolve) => srv.close(resolve));
