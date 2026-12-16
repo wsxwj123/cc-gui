@@ -6,10 +6,10 @@
 // JSON.parse 失败。生产后果:tailRaw40 尾部丢记录 / messageCount 与实际消息视图对不上。
 // 256KB 块不可能正好是行长整数倍 → 这不是罕见边界,是常态。
 //
-// 本文件锁住(全部对照"字节级参考实现"= readline(crlfDelay:Infinity) 语义):
+// 本文件锁住(全部对照"字节级参考实现"= 只按 \n 切、行尾 \r 去掉;r242 起与命令行 / 开发包同口径,改前对照 readline):
 //   ① 跨 1/2/3+ 块的尾窗每条都能 JSON.parse,且与 readJsonlEdges 的 tailRaw 逐字一致;
 //   ② 恰好一块 / 多一字节 / 少一字节 / 恰两块 / 末行无 \n / 空文件 / size=0;
-//   ③ blockBytes=1024 的 fuzz 对拍(行尾 \r\n、孤立 \r、U+2028、U+2029 都算断行符);
+//   ③ blockBytes=1024 的 fuzz 对拍(行尾 \n、\r\n;单独的 \r、U+2028、U+2029 不算断行符,与前后连成一行);
 //   ④ startOffset = 返回首行的字节偏移(修前残片被当整行时它也一起偏)。
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -22,23 +22,23 @@ let seq = 0;
 const w = (buf) => { const p = join(dir, `f${seq++}.jsonl`); writeFileSync(p, buf); return p; };
 const json = (o) => JSON.stringify(o);
 
+const LS = String.fromCharCode(0x2028);
+const PS = String.fromCharCode(0x2029);
+
 /**
- * 字节级参考实现:与 readline(crlfDelay: Infinity) 同断行语义 —— \n、\r\n(算一次)、
- * 孤立 \r、U+2028、U+2029 都是行终止符。行尾 \r 被吃进断行符里,故正文不含尾 \r。
+ * 字节级参考实现(r242):只按 \n 切 —— 与命令行、开发包、forEachLineNL 同口径;单独的 \r、U+2028、U+2029
+ * 都不是行终止符(改前对照 readline,它们都算)。行尾 \r 去掉,文件末没有 \n 的尾段也算一行。
  * 返回 [{ off, text }](文件顺序,非空行)。
  */
 function refLines(buf) {
   const out = [];
   let start = 0;
-  for (let i = 0; i < buf.length;) {
-    const b = buf[i];
-    if (b === 0x0A) { out.push([start, i]); start = ++i; }
-    else if (b === 0x0D) { out.push([start, i]); i += buf[i + 1] === 0x0A ? 2 : 1; start = i; }
-    else if (b === 0xE2 && buf[i + 1] === 0x80 && (buf[i + 2] === 0xA8 || buf[i + 2] === 0xA9)) { out.push([start, i]); i += 3; start = i; }
-    else i++;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 0x0A) { out.push([start, i]); start = i + 1; }
   }
   if (start < buf.length) out.push([start, buf.length]);
-  return out.map(([s, e]) => ({ off: s, text: buf.subarray(s, e).toString('utf-8') })).filter((l) => l.text.trim());
+  return out.map(([s, e]) => ({ off: s, text: buf.subarray(s, e > s && buf[e - 1] === 0x0D ? e - 1 : e).toString('utf-8') }))
+    .filter((l) => l.text.trim());
 }
 
 /** 参考实现的尾窗:最后 minLines 条非空行 + 首行偏移(一条都没取到 = size)。 */
@@ -123,17 +123,24 @@ try {
     assert.deepEqual(await readTailWindow(blank, 3, { blockBytes: 1024 }), { lines: [], startOffset: 3 }, '全空白行');
   }
 
-  // ── 4. U+2028 / U+2029 / 孤立 \r / \r\n 与 readline 同口径 ──────────────
+  // ── 4. r242:记录里的 U+2028 / U+2029 不切行(整条读到);\r\n 去 \r;单独的 \r 不切 ──────────────
+  //   改前这里锁 readline 口径(U+2028 / U+2029 / 单独的 \r 都切行),含这两个字符的记录因此被切成两段坏行、整条丢掉;
+  //   r242 起与命令行、开发包一样只按 \n 切。单独的 \r 只出现在手写文件里,与下一段连成一行(已知局限)。
   {
     const rows = [];
     for (let i = 0; i < 12; i++) rows.push(json({ i, pad: 'z'.repeat(80) }));
-    const text = rows.join('\r\n') + '\r\n' + json({ u: ' sep x' }) + '\r' + json({ r: 1 }) + '\n'
+    const sepRec = { u: `${LS}sep${PS}x` };
+    const bareCr = json({ a: 1 }) + '\r' + json({ b: 2 });
+    const text = rows.join('\r\n') + '\r\n' + json(sepRec) + '\r\n' + bareCr + '\n'
       + json({ tail: 'y'.repeat(400) });
     const buf = Buffer.from(text);
     const p = w(buf);
     const got = await readTailWindow(p, buf.length, { minLines: 40, blockBytes: 1024 });
     assert.deepEqual(got, refTail(buf, 40), '混合断行符对拍');
-    assert.deepEqual(parsable(got.lines), (await readJsonlEdges(p, 40)).tail, '混合断行符 vs readline');
+    assert.equal(got.lines.length, 15, '12 行 + 含分隔符的一行 + 单独 \\r 连成的一行 + 尾行');
+    assert.ok(parsable(got.lines).some((r) => r.u === sepRec.u), '含 U+2028 / U+2029 的记录整条读到');
+    assert.ok(got.lines.includes(bareCr), '单独的 \\r 不切行');
+    assert.deepEqual(parsable(got.lines), (await readJsonlEdges(p, 40)).tail, '混合断行符 vs readJsonlEdges');
   }
 
   // ── 5. fuzz:blockBytes=1024 随机文件对拍(含各种行尾/空行/无尾 \n)─────────
@@ -142,7 +149,7 @@ try {
     const rnd = () => { seed |= 0; seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
     const pick = (a) => a[Math.floor(rnd() * a.length)];
     for (let round = 0; round < 300; round++) {
-      const term = pick(['\n', '\n', '\n', '\n', '\r\n', '\r', ' ', ' ']);
+      const term = pick(['\n', '\n', '\n', '\n', '\r\n', '\r', LS, PS]);
       const rows = [];
       const nRows = 1 + Math.floor(rnd() * 60);
       for (let i = 0; i < nRows; i++) {

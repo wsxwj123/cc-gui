@@ -28,7 +28,7 @@
 import { createHash, randomBytes } from 'crypto';
 import { spawn, spawnSync } from 'child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'fs';
-import { createInterface } from 'readline';
+import { forEachLineNL } from '../utils/jsonl-parser.js';
 import { platform } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -83,7 +83,7 @@ function ensureRuntime() {
 async function bootstrapRuntime() {
   if (!SUPPORTED) throw new Error(`computer use 尚未支持当前平台(${PLATFORM});macOS 与 Windows 才有执行层`);
   // 建 venv + pip install 抽到 cu-common.ensureRuntime:GUI 侧 POST /prepare 要复用同一条路径,
-  // 而本文件一被 import 就会 createInterface(process.stdin),Express 里绝不能 import 它。
+  // 而本文件一被 import 就会开始读 process.stdin(文件末尾的 forEachLineNL),Express 里绝不能 import 它。
   // stamp 落盘仍在本文件(下面那行)完成 —— check-q8-atomic-write 的 Q8-09c allowlist 键是
   // 精确串 `server/computer-use/mcp-server.js::STAMP_FILE`,形态必须保留。
   await ensureRuntimeImpl({
@@ -1836,8 +1836,10 @@ function handleLine(line) {
   }
 }
 
-const rl = createInterface({ input: process.stdin, terminal: false });
-rl.on('line', handleLine);
+// r242:标准输入只按 \n 切(jsonl-parser 的 forEachLineNL)。readline 还把 U+2028 / U+2029 当换行,而 JSON-RPC
+// 一行一条 JSON、JSON.stringify 不转义这两个字符:工具参数里带它们时请求被切开、两段都解析失败,请求丢失。
+// 标准输入读失败 → 退出(原 readline 的 error 无人监听,同样是进程退出);'exit' 里照常收尾。
+forEachLineNL(process.stdin, (line) => { handleLine(line); }).catch(() => { process.exit(1); });
 
 // server 被 CLI 杀掉时,在跑的 helper(可能正在往目标写文本)必须一起死
 function killAllHelpers() {
