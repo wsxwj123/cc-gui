@@ -1213,6 +1213,31 @@ export function peerMessageOf(record) {
   };
 }
 
+// ── r244:续派给子代理的消息的读取端投影 ─────────────────────────────────────────────
+// 命令行 2.1.341 实测落盘:子代理转写里一条 isMeta 用户行,origin.kind 为 coordinator,正文 = 固定前缀 + 原文 + 固定后缀。
+// 认法只看 origin.kind;两段固定文字都找不到时原样保留整段(宁可多显示模板,不丢原文)。
+const COORDINATOR_TEXT_PREFIX = 'The coordinator sent a message while you were working:\n';
+const COORDINATOR_TEXT_SUFFIX = '\n\nAddress this before completing your current task.';
+
+/** 续派消息行 → { type:'user', uuid, timestamp, text, fromCoordinator:true };不是这类行 → null。 */
+export function coordinatorMessageOf(record) {
+  const origin = record?.origin;
+  if (!origin || typeof origin !== 'object' || origin.kind !== 'coordinator') return null;
+  let text = normalizeContent(record.message?.content).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+  if (text.startsWith(COORDINATOR_TEXT_PREFIX)) text = text.slice(COORDINATOR_TEXT_PREFIX.length);
+  // 后缀只认整条末尾那一处(命令行把它追加在最后):原文里碰巧写了同一句时不截短原文。
+  const body = text.replace(/\s+$/, '');
+  if (body.endsWith(COORDINATOR_TEXT_SUFFIX)) text = body.slice(0, -COORDINATOR_TEXT_SUFFIX.length);
+  return {
+    type: 'user',
+    uuid: record.uuid,
+    timestamp: record.timestamp,
+    sessionId: record.sessionId,
+    text,
+    fromCoordinator: true,
+  };
+}
+
 // ── R10:task-notification 的读取端投影 ────────────────────────────────────────
 // CLI 把同一个后台任务通知信封同时以【两种形态】落盘(真机转写实测):
 //   · 普通 user 记录:origin.kind='task-notification' + queueSkipAttachments:true
@@ -1896,6 +1921,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
 
   const messages = [];
   let currentTurn = null;
+  // r244c:读子代理转写时,同一 API 消息编号(message.id)下已编到第几个内容块(跨记录连续编号,见下面 recordBlockKeys)。
+  const subMsgBlockSeq = new Map();
   // CI-6:是否已渲染过真实用户消息。用于放开"开场 bare 斜杠命令"的重建(见下)。
   let sawRealUser = false;
   // 会话级用量汇总(地面真值口径):对全文件 assistant 记录的 message.usage 按
@@ -1952,6 +1979,15 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       if (peer) {
         flushTurn();
         messages.push(peer);
+        continue;
+      }
+      // r244:子代理转写里「续派给它的消息」(发消息工具追加的用户行)落盘是 isMeta + origin.kind=coordinator,
+      // 原先随 isMeta 整条跳过 → 子代理页面看不到中间有人说话、前后两段回复并成一段。只在读子代理转写时投影成
+      // 用户消息(只留原文,去掉命令行加的英文模板),切一刀保住回合边界;不算真实用户提问(不置 sawRealUser)。
+      const coordinator = loc.parentSessionId ? coordinatorMessageOf(record) : null;
+      if (coordinator) {
+        flushTurn();
+        messages.push(coordinator);
         continue;
       }
       if (record.isMeta) continue;
@@ -2054,6 +2090,24 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
           sessionId: record.sessionId,
         };
       }
+      // r244:读子代理转写时记下本回合每条助手记录的 uuid(recordUuids)。重新打开一个还在跑的子代理页面时先画读回的
+      // 历史、再接实时流进来的部分;流里每条消息的 uuid 与转写里那条记录相同,据此去掉已落盘的重复内容
+      // (client/src/utils/agentView.js 的 agentLiveBlocks)。主会话读取不变(不带这个字段)。
+      if (loc.parentSessionId && record.uuid) (currentTurn.recordUuids || (currentTurn.recordUuids = [])).push(record.uuid);
+      // r244c:实时编号与记录编号对不上时(例:一条上游消息落成一条多块记录,实时事件另起编号)按 API 消息编号 + 块的先后认:
+      // 同一 message.id 的内容块跨记录连续编号(命令行把一条消息按内容块拆成多条记录时,序号与只落一条记录时相同),
+      // 正文 / 思考块各记一个「<message.id>#<序号>」;工具调用块由客户端按工具调用编号认。主会话读取不变(不带这个字段)。
+      if (loc.parentSessionId && record.message?.id) {
+        const mid = String(record.message.id);
+        let seq = subMsgBlockSeq.get(mid) || 0;
+        for (const c of content) {
+          if ((c?.type === 'thinking' && c.thinking) || (c?.type === 'text' && c.text)) {
+            (currentTurn.recordBlockKeys || (currentTurn.recordBlockKeys = [])).push(`${mid}#${seq}`);
+          }
+          seq += 1;
+        }
+        subMsgBlockSeq.set(mid, seq);
+      }
 
       // Walk content in ORDER, appending to both the flat arrays AND blocks.
       // r183b:命令行的合成报错消息(isApiErrorMessage)拆出的文字块打 errorText 标记 ——
@@ -2103,7 +2157,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       }
       // W8:usage 按 message.id 去重收集(同一调用的流式分片只记一次),flush 时聚合。
       // 排除 sidechain / 子代理记录(parentToolUseId)——它们的 usage 不属于主回合。
-      if (record.message?.usage && !record.isSidechain && !record.parentToolUseId) {
+      // r244:读子代理自己的转写时每条记录都是 sidechain,那些用量就是这个子代理各回合的,照常归集(主会话读取不变)。
+      if (record.message?.usage && (loc.parentSessionId || (!record.isSidechain && !record.parentToolUseId))) {
         // X2:排除全零 usage —— CLI 在 "Continue from where you left off" meta 后
         // 写入的 synthetic stop_sequence 记录 usage 全零,且因 meta 不触发 flush
         // 被并进上一回合、恰好是 Map 里最后一条 → ctxUsage 全零中毒,徽章恒 0。

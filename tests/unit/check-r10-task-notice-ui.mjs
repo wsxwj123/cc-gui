@@ -11,7 +11,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const APP = readFileSync(join(root, 'client/src/App.jsx'), 'utf8');
+// r244:MessageList 与 TaskNoticeRow 从 App.jsx 搬到 components/MessageList.jsx(主会话与子代理页面共用),两份源码拼起来查。
+const APP = readFileSync(join(root, 'client/src/App.jsx'), 'utf8') + '\n' + readFileSync(join(root, 'client/src/components/MessageList.jsx'), 'utf8');
 
 // 两个渲染清单（历史 MessageList 与实时列表）都要认这个类型——漏一个就会掉进
 // `<MessageBubble message={{ ...msg, role: msg.type }} />` 兜底分支，渲染形态随 type 漂移。

@@ -42,7 +42,8 @@ check('源码锚:界面应答带 userConfirmed;强制确认卡按普通卡显示
   assert.ok(!block.includes('removePendingPermission'), '409 不撤卡');
   // r241:前端危险判断改引共用的 isDangerousCommand(传工具名)
   assert.match(ws, /import \{ isDangerousCommand as isDangerousToolCommand \} from '\.\.\/\.\.\/\.\.\/server\/utils\/perm-shared\.js';/);
-  const app = src('client/src/App.jsx');
+  // r244:MessageList、DenialNotice、TaskNoticeRow 从 App.jsx 搬到 components/MessageList.jsx(主会话与子代理页面共用),两份源码拼起来查。
+  const app = src('client/src/App.jsx') + '\n' + src('client/src/components/MessageList.jsx');
   assert.match(app, /hook: '执行前检查'/);
   assert.match(app, /const shown = dontAsk \? DONT_ASK_DENY_TEXT : denial\.message;/);
   assert.match(app, /title=\{dontAsk \? denial\.message : undefined\}/);

@@ -116,7 +116,7 @@ try {
   {
     const { readFileSync } = await import('node:fs');
     const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
-    const banner = app.slice(app.indexOf('function GitInitBanner'), app.indexOf('function CompactDivider'));
+    const banner = app.slice(app.indexOf('function GitInitBanner'), app.indexOf('function ModeMismatchNotice'));
     assert.ok(banner, 'GitInitBanner 组件不见了');
     assert.match(
       banner,

@@ -148,7 +148,8 @@ const lastCallUsage = {
     '轮末行:公式=加权累计 cacheHitPct(read,creation,input),分母 0 显示 —');
   // 2026-09-11 计价修正:UsageDisplay 的入参由 usage/model/costUsd 三件套换成整个 turn
   // (带 usageCalls 才能按每次调用各自的时刻计价)—— 口径不变:读数仍是 turn.usage(整轮累计)。
-  assert.ok(/<UsageDisplay message=\{turn\} \/>/.test(tb), 'UsageDisplay 仍由 turn 驱动');
+  // r244d:多一个 hideCost 开关(子代理页面的用量行不显示金额);入参仍是整个 turn,不单传 usage / model / costUsd。
+  assert.ok(/<UsageDisplay message=\{turn\}(?: hideCost=\{hideCost\})? \/>/.test(tb), 'UsageDisplay 仍由 turn 驱动');
   assert.ok(/const usage = message\?\.usage;/.test(tb), 'UsageDisplay 取值仍是整轮 usage(不是最后一次调用)');
 }
 
