@@ -131,7 +131,7 @@ import ChatSearch from './components/ChatSearch.jsx';
 import { confirmDialog } from './utils/confirmDialog.jsx';
 import { isMovedToBackground, parseOutputPath, parseBackgroundDeadline, autoMoveNoticeText } from './utils/movedToBackground.js';
 import { HistoryBackupNotice } from './components/HistoryBackupNotice.jsx';
-import { runHistoryOp, runHistoryOpSettled, trimFailureReason, rollbackFollowupFailedText, ROLLBACK_REFRESH_HINT, stopTurnAndWait, rollbackBusyFor, ROLLBACK_STOPPING_NOTICE, ROLLBACK_STOPPING_NOTICE_MS, ROLLBACK_BUSY_NOTICE, previewHistoryOp, cancelQueuedFor, previewTargetAbsent, REWIND_CLEARED_NOTICE, CHECKPOINT_BEFORE_COMPACT_CONFIRM, FILE_NOTE_RESTORED, FILE_NOTE_UNTOUCHED, fileRestoredConversationFailedText, fileRewindPreviewFailedText, trimFailureCause, CHECKPOINT_RESTORED_PREFIX, CHECKPOINT_PREVIEW_FAILED, CHECKPOINT_BEFORE_COMPACT_RESTORED, CHECKPOINT_BEFORE_COMPACT_MISSING, FILE_REWIND_EMPTY_RESULT, fileRewindSkippedText } from './utils/historyOps.js';
+import { runHistoryOp, runHistoryOpSettled, trimFailureReason, rollbackFollowupFailedText, ROLLBACK_REFRESH_HINT, stopTurnAndWait, rollbackBusyFor, ROLLBACK_STOPPING_NOTICE, ROLLBACK_STOPPING_NOTICE_MS, ROLLBACK_BUSY_NOTICE, previewHistoryOp, cancelQueuedFor, previewTargetAbsent, REWIND_CLEARED_NOTICE, CHECKPOINT_BEFORE_COMPACT_CONFIRM, FILE_NOTE_RESTORED, FILE_NOTE_UNTOUCHED, fileRestoredConversationFailedText, fileRewindPreviewFailedText, trimFailureCause, CHECKPOINT_RESTORED_PREFIX, CHECKPOINT_FIRST_RESTORED, FIRST_PROMPT_ROLLBACK_DONE, FIRST_PROMPT_RESEND_DONE, CHECKPOINT_PREVIEW_FAILED, CHECKPOINT_BEFORE_COMPACT_RESTORED, CHECKPOINT_BEFORE_COMPACT_MISSING, FILE_REWIND_EMPTY_RESULT, fileRewindSkippedText } from './utils/historyOps.js';
 import { runFileRewindFlow } from './utils/fileRewindFlow.js';
 import { ChatInput, EffortSelector, EFFORT_LEVELS, markAutoUnavailable, MODE_META, PermissionModeSelector } from './components/ChatInput.jsx';
 import { isThirdPartyProvider } from './utils/autoAudit.js';
@@ -230,7 +230,7 @@ import { PeerMessageBubble } from './components/PeerMessageBubble.jsx';
 import { XsInboundSelect, XsInboundNotice, XsPausedBanner } from './components/XsSessionControls.jsx';
 import ApiErrorActions from './components/ApiErrorActions.jsx';
 import { deriveApiErrorUi, deriveHistoryApiErrorUi, shouldSkipLocalErrorBlock } from './utils/apiErrorActions.js';
-import { isLocalOnlyEntry, dropLocalNoticesOf, isLocalNotice, stashLocalNotices, stashedLocalNotices, dropStashedLocalNotices, migrateLocalNoticeStash, restorableLocalNotices } from './utils/localNotice.js';
+import { isLocalOnlyEntry, dropLocalNoticesOf, isInterruptMarker, isLocalNotice, stashLocalNotices, stashedLocalNotices, dropStashedLocalNotices, migrateLocalNoticeStash, restorableLocalNotices } from './utils/localNotice.js';
 import { modelFallbackNoticeOf } from './utils/modelFallback.js';
 import { ModelFallbackNotice } from './components/ModelFallbackNotice.jsx';
 import { isChatStartTimeoutResponse, isChatStartTimeoutEvent, makeChatStartTimeoutNotice, appendChatStartTimeoutNotice } from './utils/chatStartTimeout.js';
@@ -354,7 +354,11 @@ function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal =
   // r211:点快照 → 交给显示本会话的窗格执行(onRestore,见上面 CHECKPOINT_RESTORE_EVENT 的说明);确认框、先停回合、
   // 还原与裁剪、结果弹窗都在那里。已执行(返回 true)才收起下拉;取消、被回退互斥拦下、还原失败时下拉保持打开。
   const restore = async (entry) => {
-    if (await onRestore?.({ entry, sessionId, cwd, projectHash })) setOpen(false);
+    // r246(R245-1):目标是时间线里最早的一项(会话第一条提问)时,确认框写明回退后会新建会话;时间取不到判不准,不加。
+    const tsOf = (e) => (typeof e?.ts === 'number' ? e.ts : Date.parse(e?.ts));
+    const t0 = tsOf(entry);
+    const firstPrompt = Number.isFinite(t0) && entries.every((e) => e === entry || (Number.isFinite(tsOf(e)) && tsOf(e) > t0));
+    if (await onRestore?.({ entry, sessionId, cwd, projectHash, firstPrompt })) setOpen(false);
   };
 
   // Anchor the dropdown to the button but render it in a body portal with fixed
@@ -4321,6 +4325,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // localUserStash.js 的 settledByWindow);否则孪生在窗口外的旧消息会被当成没存盘、补回到末尾。
   // 分页账不属于本会话时 pagingForHere 为空,按没有更早的页算。
   const stashWindowHasMore = !!pagingForHere?.hasMore;
+  // r246(R245-1):回退判「目标是不是会话第一条提问」要知道左边还有没有更早的页;handleRollback 的依赖里没有它,读这个镜像。
+  const historyHasMoreRef = useRef(false);
+  historyHasMoreRef.current = stashWindowHasMore;
   useEffect(() => {
     if (!sessionQueueKey) return;
     const { pending, persisted } = takePendingUserBubbles(sessionQueueKey, makePersistedIndex(messages),
@@ -9321,13 +9328,17 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     //   → prepareConversation → 真还原。文件这一步成功、清单为空、没有备份或失败后选了「只回退对话」才往下提交对话(proceed);
     //   取消、预演失败、部分还原 → 对话不回退,编辑后重发把改后的内容放回输入框。prepareConversation 里预览失败(aborted)照下面
     //   原有的裁剪失败分支提示。重做整轮(softFiles)不弹框,预演失败时照原来「没有快照就只回退对话」处理。仅回退消息不走这一步。
+    // r246(R245-1):目标是会话第一条提问(已加载历史里第一条提问,且左边没有更早的页)时,确认框写明回退后会新建会话。
+    // 判不准(历史没读全、目标是还没写进记录的气泡)不加这一行,由结束提示说明。
+    const rbFirstPromptEntry = (Array.isArray(messages) ? messages : []).find((m) => m?.type === 'user' && !m.steered && !isInterruptMarker(m));
+    const rbFirstPrompt = !historyHasMoreRef.current && !!msg?.uuid && rbFirstPromptEntry?.uuid === msg.uuid;
     const fileKind = mode === 'both' ? ((resendText && typeof resendText === 'object') ? 'edit' : 'both') : null;
     let rbFileNote = ''; // 文件这一步的结果句(已还原 / 未改动),对话提交成功后接在提示里,两种「不重发」的黄字也带上
     let rbFileRestored = false; // 文件已还原:对话提交若失败,提示改说「文件已还原，但对话没有回退」
     if (fileKind && sel?.sessionId && projectHash && trimAnchor) {
       const fr = await runFileRewindFlow({
         sessionId: sel.sessionId, projectHash, messageUuid: trimAnchor.uuid, kind: fileKind, cwd: cwd || '',
-        running: rbRunning, ui: rbFileUi, beforeRestore: prepareConversation, silent: softFiles,
+        running: rbRunning, ui: rbFileUi, beforeRestore: prepareConversation, silent: softFiles, firstPrompt: rbFirstPrompt,
       });
       if (!fr.proceed && fr.outcome !== 'aborted' && !(softFiles && fr.outcome === 'preview-failed')) {
         if (fileKind === 'edit') restoreEditComposer();
@@ -9387,6 +9398,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r228(接口 3.1.4):对话提交成功 → 结束提示接上文件这一步的结果句(重做整轮照原来不提示)。仍在本会话时等重发真正发出(重发的
     // 气泡出现)那一刻再显示(见下方 resendSentRef),没有可重发的内容时在最后显示;切走、放弃重发时随留给本会话的提示一起给出。
     const rbEndNote = !trimFailed && !softFiles ? rbFileNote : '';
+    // r246(R245-1):回退到第一条提问、窗格转成了新草稿(sessionWasReset)→ 新建会话的说明在前、文件结果句在后,归属新草稿键
+    // (发出后随草稿转正改挂)。重发类入口(编辑后重发、重做此轮)说「已新建会话并发送这条消息」,其余说「已回到会话开头」。
+    // 切走、放弃重发时不出这句(随留给本会话的提示走的仍只有 rbEndNote)。
+    const noteDone = () => {
+      const resetNote = !sessionWasReset ? '' : ((resendText || softFiles) ? FIRST_PROMPT_RESEND_DONE : FIRST_PROMPT_ROLLBACK_DONE);
+      if (resetNote && stillHere()) setProviderSwitchNotice({ text: resetNote + rbEndNote, ownerKey: rbKey });
+      else if (rbEndNote) noteHere(rbEndNote);
+    };
     if (rbEndNote && !stillHere()) diskNotes.push(rbEndNote);
 
     // r146 R3:裁剪期间切走 —— 磁盘已裁,窗格动作与重发全部放弃,本来要重发的内容留给本会话。
@@ -9466,7 +9485,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // r146c:等停止落地(≤4s)期间切走 → resendReplacing 放弃重发时调这个善后(一次性登记、一次性取走)。
       // r228:放弃重发时文件结果句随留言给出;发出时在发出那一刻显示。
       if (rbEndNote) diskNotes.push(rbEndNote);
-      resendSentRef.current = rbEndNote ? () => noteHere(rbEndNote) : null;
+      resendSentRef.current = (sessionWasReset || rbEndNote) ? noteDone : null;
       resendAbandonRef.current = () => leaveForOwner({ notes: diskNotes, trimOk: !trimFailed, wiped: sessionWasReset });
       // r188:「回退进行中」标记交给 resendReplacing,由它在重发真正发出或放弃时清。
       rbHandedOff = true;
@@ -9489,7 +9508,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         }
         resendReplacing(resendText || resendPrompt, resendMeta ? { meta: resendMeta } : {}, rbBusy);
       }
-    } else if (rbEndNote) noteHere(rbEndNote);
+    } else if (sessionWasReset || rbEndNote) noteDone();
     } finally {
       // r188:没交给 resendReplacing 的所有出口(切走放弃、裁剪失败、edit 模式、没有可重发的内容、抛错)清标记。
       if (!rbHandedOff && rollbackBusyRef.current === rbBusy) rollbackBusyRef.current = null;
@@ -9511,7 +9530,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   //   · 检查点在最近一次压缩之前(预览回 SESSION_REWIND_BEFORE_COMPACT,现有判定):有备份时问要不要只还原文件,确认后先停回合、
   //     只调用真还原(公共流程从这里起按只还原文件处理);没有备份时提示两样都做不了,不做改动。
   //   · 其余照旧:删留存副本、裁空转草稿、去掉本地气泡、重载本窗格消息。返回 true = 已执行(时间线据此收起)。
-  const restoreCheckpoint = useCallback(async ({ entry, sessionId, cwd, projectHash } = {}) => {
+  const restoreCheckpoint = useCallback(async ({ entry, sessionId, cwd, projectHash, firstPrompt = false } = {}) => {
     if (!entry || !sessionId) return false;
     const ts = entry.ts ?? null;
     const label = typeof entry.label === 'string' ? entry.label : '';
@@ -9566,7 +9585,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     };
     try {
       const fr = await runFileRewindFlow({
-        sessionId, projectHash, messageUuid, kind: 'checkpoint', cwd: cwd || '', label,
+        sessionId, projectHash, messageUuid, kind: 'checkpoint', cwd: cwd || '', label, firstPrompt: !!firstPrompt,
         running: () => !!runningPidHere(),
         ui: {
           confirm: (message, opts = {}) => confirmDialog(message, { danger: true, ...opts }),
@@ -9609,6 +9628,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // ③ 提交。R25:两步流(预览 → 带令牌提交);r211:遇 SESSION_RUNNING / SESSION_CHANGED 重新预览再提交(最多约 6 秒)。
       // 结果会话要新建时 sessionReset=true(回到第一条之前:转成新草稿,原会话原样保留)。
       let trimOk = false;
+      let cpReset = false; // r246(R245-1):回到的是第一个检查点,会话转成了新草稿
       let trimFailure = null; // r216:失败的结果({code, error};请求抛了异常是 {thrown:true}),弹窗据此写原因
       try {
         const tr = await runHistoryOpSettled(sessionId, 'trim', trimParams);
@@ -9617,6 +9637,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         if (tr.ok) dropRetainedSince(sessionId, cutTsOf(new Date(ts).getTime()));
         if (!tr.ok) trimFailure = tr;
           if (tr.sessionReset) {
+            cpReset = true;
             // 扫全部 pane(不只 selectedSession=pane0 镜像):检查点按钮可能开在 1-5 号
             // pane,或同会话开多 pane。漏扫 → 那些 pane 留僵尸 sessionId,下次发送 CLI
             // 报 "No conversation found"(本项目"按 sessionId 清理必扫全 paneSessions"惯性坑)。
@@ -9651,7 +9672,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const s = getLocalSession();
       if (s?.sessionId && s?.projectHash) fetchMessagesForTab(s.sessionId, s.projectHash, { silent: true });
       // 接口 3.1.4:成功句后接文件这一步的结果句(已还原 / 未改动;有跳过的文件时带跳过句)。
-      confirmDialog(CHECKPOINT_RESTORED_PREFIX + fr.fileNote);
+      // r246(R245-1):回到的是第一个检查点(会话转成了新草稿)→ 用提示条写明新建了会话,文件结果句照旧接在后面
+      // (与消息菜单回退到第一条的提示同一种显示);其余照旧弹结果框。
+      if (cpReset) setProviderSwitchNotice({ text: CHECKPOINT_FIRST_RESTORED + fr.fileNote });
+      else confirmDialog(CHECKPOINT_RESTORED_PREFIX + fr.fileNote);
       return true;
     } catch (err) {
       confirmDialog('恢复失败：' + err.message);

@@ -31,7 +31,7 @@ const pathList = (v) => (Array.isArray(v) ? v.filter((f) => typeof f === 'string
  * 跑一次文件还原。参数:
  *   sessionId、projectHash、messageUuid:请求参数(开始时记下的值)。
  *   kind:'both' | 'edit' | 'files' | 'checkpoint'。'files' 只动文件;其余三种之后还要回退对话(下称对话回退类)。
- *   cwd:会话工作目录(确认框里写相对路径、单列工作区外的文件);label:回到检查点时这条提问的文字。
+ *   cwd:会话工作目录(确认框里写相对路径、单列工作区外的文件);label:回到检查点时这条提问的文字。firstPrompt:目标是会话第一条提问(确认框多一行说明,见 fileRewindConfirmText)。
  *   running:布尔或函数 —— 确认框弹出那一刻本窗格这个会话是否有回合在跑(决定是否加「当前回合还在进行…」一行)。
  *   api:{ rewindFiles(sessionId, body) → Promise<{ status, body }> },默认 fileRewindApi。
  *   ui:{ confirm(message, { danger, confirmText, cancelText }) → Promise<boolean>, alert(message) → Promise, notify(text) }。
@@ -55,7 +55,7 @@ const pathList = (v) => (Array.isArray(v) ? v.filter((f) => typeof f === 'string
  *   fileNote:对话回退类在对话提交成功后显示的文件结果句(3.1.4);其余为 ''。
  */
 export async function runFileRewindFlow({
-  sessionId, projectHash, messageUuid, kind = 'both', cwd = '', label = '', running = false,
+  sessionId, projectHash, messageUuid, kind = 'both', cwd = '', label = '', running = false, firstPrompt = false,
   api = fileRewindApi, ui, beforeRestore = null, silent = false,
 } = {}) {
   let conv = kind !== 'files'; // beforeRestore 返回 'files' 时改成 false(见上)
@@ -79,7 +79,7 @@ export async function runFileRewindFlow({
       await ui.alert(fileRewindConfirmText({ kind, missing: true, code }).message);
       return result('missing', { code });
     }
-    if (!(await ask(fileRewindConfirmText({ kind, missing: true, code, running: isRunning() })))) return result('cancelled', { code });
+    if (!(await ask(fileRewindConfirmText({ kind, missing: true, code, running: isRunning(), firstPrompt })))) return result('cancelled', { code });
     return result('missing', { proceed: true, fileNote: FILE_NOTE_UNTOUCHED, code });
   };
 
@@ -100,7 +100,7 @@ export async function runFileRewindFlow({
   let previewHash = pv.body.previewHash;
 
   // ② 确认(清单为空也弹,框里写明没有需要还原的文件)
-  if (!(await ask(fileRewindConfirmText({ kind, files, cwd, running: isRunning(), label })))) return result('cancelled', { files });
+  if (!(await ask(fileRewindConfirmText({ kind, files, cwd, running: isRunning(), label, firstPrompt })))) return result('cancelled', { files });
   if (!files.length) {
     // 清单为空:不调用真还原
     if (!conv) notify(FILE_REWIND_EMPTY_RESULT);
