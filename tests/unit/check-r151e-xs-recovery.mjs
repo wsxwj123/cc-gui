@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { registerR151bSdkStub } from './helpers/r151b-sdk-stub.mjs';
+import { pretrustInProcess } from './helpers/pretrust.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'cgui-r151e-recovery-')));
 const HOME = join(TMP, 'home'); const BIN = join(TMP, 'bin'); const WORK = join(TMP, 'work');
@@ -32,6 +33,7 @@ const calls = (globalThis.__r151bSdkCalls ||= []);
 ctl.reply = () => 'ok';
 const { default: express } = await import('express');
 const chat = await import('../../server/routes/chat.js');
+await pretrustInProcess([WORK]); // r249a:夹具工作区预先信任(起命令行要求工作区已信任)
 const xs = await import('../../server/services/xsession.js');
 const store = await import('../../server/services/xsession-store.js');
 const prefsMod = await import('../../server/routes/prefs.js');
