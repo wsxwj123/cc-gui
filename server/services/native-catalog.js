@@ -19,7 +19,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { cleanChildEnv } from '../utils/child-env.js';
 import { resolveCatalogCli } from '../utils/claude-resolver.js';
-import { checkWorkspacePath, canonicalCwd } from '../utils/safe-path.js';
+import { checkWorkspacePath, canonicalCwd, isWindowsNetworkPath, realpathOutcome } from '../utils/safe-path.js';
 import { killTreeByPid } from '../utils/process-tree.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
 import { readRegularFileCapped, MCP_JSON_MAX_BYTES } from '../utils/read-capped.js';
@@ -764,8 +764,12 @@ export function createNativeCatalog(overrides = {}) {
    */
   async function projectKeyOf(projects, ws) {
     if (!isPlainObject(projects)) return null;
-    let real = null;
-    try { real = await fsp.realpath(ws); } catch { /* 不存在或无权限:只试给的路径 */ }
+    // r243:网络共享形态的工作区不解析(Windows 上取真实路径会连到路径里的主机);取真实路径限时并走按卷熔断,超时不再往下比
+    // (下面的 canonicalCwd 是同步的,卡住的卷会冻住主线程)。
+    if (isWindowsNetworkPath(ws, d.platform)) return null;
+    const probe = await realpathOutcome(ws, { platform: d.platform });
+    if (probe.timedOut) return null;
+    const real = probe.real || null; // 不存在或无权限:只试给的路径
     for (const k of real ? [real.normalize('NFC'), real, ws] : [ws]) if (Object.hasOwn(projects, k)) return k;
     const lastSeg = (p) => {
       const b = path.basename(String(p).replace(/[/\\]+$/, '')).normalize('NFC');
@@ -774,7 +778,8 @@ export function createNativeCatalog(overrides = {}) {
     const seg = lastSeg(ws);
     if (!seg) return null;
     const canon = canonicalCwd(ws, d.platform);
-    for (const k of Object.keys(projects)) if (lastSeg(k) === seg && canonicalCwd(k, d.platform) === canon) return k;
+    // 网络共享形态的键跳过,不取真实路径(r243)
+    for (const k of Object.keys(projects)) if (!isWindowsNetworkPath(k, d.platform) && lastSeg(k) === seg && canonicalCwd(k, d.platform) === canon) return k;
     return null;
   }
 

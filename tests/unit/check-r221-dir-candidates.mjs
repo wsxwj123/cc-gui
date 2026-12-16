@@ -172,7 +172,7 @@ await check('win32:换算超过 200 字符仍按对不上(会话文件在截断�
   assert.deepEqual(r4.calls, [WW]);
 });
 
-await check('win32:往前找时跳过以两个路径分隔符开头的 cwd(网络共享路径、长路径与设备路径前缀,斜杠任意组合),不交给 realpathOf、不计入 16 个;最后一条不论什么形态照常解析一次;macOS / Linux 不按形态跳过', async () => {
+await check('win32:往前找时跳过以两个路径分隔符开头的 cwd(网络共享路径、长路径与设备路径前缀,斜杠任意组合),不交给 realpathOf、不计入 16 个;最后一条也跳过(r243 改,R221-1;原为不论什么形态照常解析一次);macOS / Linux 不按形态跳过', async () => {
   const WW = 'C:\\work\\proj';
   const LOCAL = 'C:\\work\\proj\\sub';
   const SHARES = ['\\\\server\\share\\proj', '//server/share/proj', '\\\\?\\C:\\work\\proj', '\\\\.\\pipe\\x', '\\/server\\share', '/\\server/share'];
@@ -184,14 +184,15 @@ await check('win32:往前找时跳过以两个路径分隔符开头的 cwd(网�
   const r2 = resolver();
   assert.equal(await sdkReadDirFor(recsOf([WW, ...SHARES, ...locals]), fileIn(nameOf(WW)), 'win32', r2.fn), WW, '跳过的不计入 16 个');
   assert.deepEqual(r2.calls, [...locals].reverse().concat(WW));
-  // 最后一条是网络共享路径:同改前照常交给 realpathOf 解析一次
+  // r243 改(R221-1):最后一条是网络共享路径也跳过、不交给 realpathOf(原断言:同改前照常解析一次,对得上就给它);
+  // 全部跳过或对不上时返回 undefined,读取不带 dir,开发包按会话编号找会话文件、不解析 cwd。
   const UNC = SHARES[0];
   const r3 = resolver();
   assert.equal(await sdkReadDirFor(recsOf([WW, UNC]), fileIn(nameOf(WW)), 'win32', r3.fn), WW);
-  assert.deepEqual(r3.calls, [UNC, WW]);
+  assert.deepEqual(r3.calls, [WW]);
   const r4 = resolver();
-  assert.equal(await sdkReadDirFor(recsOf([WW, UNC]), fileIn(nameOf(UNC)), 'win32', r4.fn), UNC, '最后一条对得上:给它');
-  assert.deepEqual(r4.calls, [UNC]);
+  assert.equal(await sdkReadDirFor(recsOf([WW, UNC]), fileIn(nameOf(UNC)), 'win32', r4.fn), undefined, '最后一条对得上也不给:不带 dir 读');
+  assert.deepEqual(r4.calls, [WW]);
   for (const platform of ['darwin', 'linux']) {
     const r5 = resolver();
     assert.equal(await sdkReadDirFor(recsOf([W, '//server/share', SUB]), fileIn(nameOf(W)), platform, r5.fn), W);

@@ -15,6 +15,7 @@ import { isSessionIdShape, cwdFromHead } from './session-reader.js';
 import { liveRegistration } from './cli-session-registry.js';
 import { isPromptLine } from '../utils/session-branch.js';
 import { isRefId } from '../utils/message-anchor.js';
+import { isWindowsNetworkPath } from '../utils/safe-path.js';
 
 export const FILE_CHECKPOINTS_MAX = 100; // 命令行只保留最近 100 个快照(E14cap)
 const LABEL_MAX = 80;
@@ -148,7 +149,10 @@ export async function planFileRestore({ records, sessionId, messageUuid, file, c
   // 会话工作目录取第一条带 cwd 的记录,不取最后一条(sdkDirOf):模型中途 cd 进子目录之后最后一条是子目录,启动目录里的文件
   // 会被判成工作区外,相对路径也会错拼成 子目录/子目录/…(.devflow/SECURITY-r228-native-checkpoint.md 末尾实测)
   const cwd = cwdFromHead(Array.isArray(records) ? records : []);
-  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return { ...FILE_OUTSIDE_WORKSPACE };
+  // r243:会话 cwd 或要恢复的文件是 Windows 网络共享形态时不碰盘,直接按不在工作区内(取真实路径会连到路径里的主机)。
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || isWindowsNetworkPath(cwd, platform) || isWindowsNetworkPath(file, platform)) {
+    return { ...FILE_OUTSIDE_WORKSPACE };
+  }
   const wantReal = await realFileOf(file);
   const wantKey = fold(wantReal, platform);
   if (!insideDir(fold(await realPathLoose(cwd), platform), wantKey)) return { ...FILE_OUTSIDE_WORKSPACE };
@@ -161,6 +165,7 @@ export async function planFileRestore({ records, sessionId, messageUuid, file, c
     const abs = path.isAbsolute(trackingPath) ? trackingPath
       : entry.realParentDir && path.isAbsolute(entry.realParentDir) ? path.join(entry.realParentDir, path.basename(trackingPath))
         : path.resolve(cwd, trackingPath);
+    if (isWindowsNetworkPath(abs, platform)) continue; // r243:会话记录里的网络共享形态路径不取真实路径
     if (fold(path.basename(abs), platform) !== fold(path.basename(wantReal), platform)) continue; // 先按文件名粗筛,少取真实路径
     const real = await realFileOf(abs);
     if (fold(real, platform) === wantKey) { found = { real, entry }; break; }

@@ -27,7 +27,7 @@ import { isRefId } from '../utils/message-anchor.js';
 import { readRewindPoint, isRewindPointWellFormed, rewindPointPath } from './rewind-points.js';
 import {
   projectDirNameOf, sameProjectDirName, sameDirectoryPath, realpathWithinLimit, REALPATH_TIMED_OUT, PROJECT_DIR_NAME_MAX,
-  REALPATH_TIMEOUT_MS,
+  REALPATH_TIMEOUT_MS, workspaceDirPresent, isWindowsNetworkPath,
 } from '../utils/safe-path.js';
 
 // r114:Workflow 工具的 tool_result 上附一份 workflowRun —— 前端拉磁盘快照(重建历史
@@ -269,9 +269,11 @@ const HOME = homedir();
 // user projects. They otherwise clutter the project list (e.g. ~/.claude/dispatcher
 // agent state, ~/.claude/channels bots, ~/.claude-mem observer sessions, /tmp
 // scratch dirs, and folders that were deleted/moved so their cwd no longer exists).
-function isNonProjectPath(p) {
+// r243(R217-3、R221-1):存在性改异步,每项限时 500 毫秒并走按卷熔断,超时或卷卡住按存在处理(网络盘慢时工作区照常显示,
+// 用户 2026-12-16 定);Windows 网络共享形态不碰盘、按存在处理(列工作区不再自动连到路径里的主机)。
+async function isNonProjectPath(p) {
   if (!p) return true;
-  if (!existsSync(p)) return true;                                       // deleted / moved (stale cwd)
+  if (!(await workspaceDirPresent(p))) return true;                     // deleted / moved (stale cwd)
   if (p === '/') return true;                                            // filesystem root
   if (p === '/tmp' || p.startsWith('/tmp/') || p.startsWith('/private/tmp')) return true;
   // 反斜杠归一后再比:Windows 上 cwd 是 C:\Users\X\.claude\... 形态,直接拿 `${HOME}/.claude`
@@ -530,7 +532,7 @@ export async function listProjects(projectsDir = PROJECTS_DIR) {
 
       // Skip infrastructure/scratch/deleted dirs so the project list shows only
       // real user projects (filters ~/.claude internals, /tmp, deleted folders).
-      if (isNonProjectPath(realPath)) continue;
+      if (await isNonProjectPath(realPath)) continue;
 
       // sessionCount must match what listSessions will actually show. For a
       // sidecar project sharing a collapsed hash dir with another real path,
@@ -1648,9 +1650,9 @@ const SDK_DIR_CANDIDATES_MAX = 16;
  * 限时:整次调用共用一个期限,从第一次取真实路径之前算起 REALPATH_TIMEOUT_MS,每个候选只给剩下的时间;剩下的不大于 0 或
  * 解析超时,都立即返回 undefined、不再往前找。所以一次调用等真实路径合计不超过一次超时,与只解析最后一条时的上限相同:
  * 返回 undefined 时读取不给 dir、不缓存,每次读历史都要再等一遍,不能让每个候选各等一次(卡住的网络盘,或每个都慢而不超时)。
- * win32:往前找的候选(最后一条之外)以两个路径分隔符开头的(反斜杠、正斜杠任意组合:网络共享路径,以及长路径前缀、设备路径
+ * win32:以两个路径分隔符开头的候选(r243 起含最后一条)(反斜杠、正斜杠任意组合:网络共享路径,以及长路径前缀、设备路径
  * 前缀开头的)跳过,不取真实路径、不计入 SDK_DIR_CANDIDATES_MAX。Windows 对网络共享路径取真实路径会连到路径里的主机并带上
- * 当前用户的登录凭据,而会话文件可能是从别处拷来的。最后一条 cwd 不论什么形态都同改前照常解析。macOS / Linux 不按路径形态
+ * 当前用户的登录凭据,而会话文件可能是从别处拷来的。r243 起最后一条也照此跳过(R221-1)。macOS / Linux 不按路径形态
  * 跳过(网络盘从路径上看不出),耗时由共用期限兜住。platform、realpathOf 只供单测模拟其他系统与慢的、卡住或出错的解析。
  */
 export async function sdkReadDirFor(records, filePath, platform = process.platform, realpathOf = realpath) {
@@ -1672,11 +1674,11 @@ export async function sdkReadDirFor(records, filePath, platform = process.platfo
     // 带 cwd 的记录:与 sdkDirOf 同一判据
     if (!r || typeof r !== 'object' || typeof r.cwd !== 'string' || !r.cwd || looked.has(r.cwd)) continue;
     const cwd = r.cwd;
-    const isLastCwd = looked.size === 0;
     looked.add(cwd);
-    // win32 上往前找的候选以两个路径分隔符开头(网络共享路径、长路径前缀、设备路径前缀,斜杠方向任意组合)就跳过、不计数:
-    // 取它的真实路径会连到路径里的主机并带上登录凭据。最后一条 cwd 不论什么形态都同改前照常解析。
-    if (platform === 'win32' && !isLastCwd && /^[\\/]{2}/.test(cwd)) continue;
+    // win32 上以两个路径分隔符开头的 cwd(网络共享路径、长路径前缀、设备路径前缀,斜杠方向任意组合)一律跳过、不计数,最后一条
+    // 也不例外(r243,R221-1):取它的真实路径会连到路径里的主机并带上登录凭据。全部跳过或对不上时返回 undefined,读取随即不带
+    // dir 调开发包,开发包按会话编号找会话文件、不解析 cwd。
+    if (isWindowsNetworkPath(cwd, platform)) continue;
     resolvedCount++;
     const real = await realpathBeforeDeadline(cwd);
     if (real === REALPATH_TIMED_OUT) return undefined;
