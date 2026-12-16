@@ -351,7 +351,9 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
         >
           {/* r244:与主会话同一个消息列表组件。data-chat-scroll 让长回复底部的复制按钮按本滚动容器判定(与主会话同一判据)。 */}
           <TurnStateSessionContext.Provider value={ownSessionKey}>
-            <MessageList messages={displayMessages} liveHostUuid={liveTurn ? 'streaming' : null} liveHostValue={liveHostValue} />
+            <MessageList messages={displayMessages} liveHostUuid={liveTurn ? 'streaming' : null} liveHostValue={liveHostValue}
+              // r244d:用量行只显示 token 与命中率、不显示金额(金额只在任务卡上);不传工具级重做回调,「重做此工具」不画。
+              hideCost />
           </TurnStateSessionContext.Provider>
           {/* #2 底部状态行:与主会话同一个 LiveStatusLine(r154),状态词由该子代理自己的流式状态推出 ——
               最后一个未返回的工具 > 最后一块是正文 / 思考 > 默认;排版与主会话底部流式行相同(对齐气泡正文列)。

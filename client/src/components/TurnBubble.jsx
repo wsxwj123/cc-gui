@@ -845,7 +845,8 @@ export function CoworkBlocks({
 }
 
 // ─── Usage Display ─────────────────────────────────────────────
-function UsageDisplay({ message }) {
+// r244d:hideCost(子代理页面经消息列表传入)—— 只显示 token 与命中率;金额与费用说明(「未定价」之类)都不画,金额只在任务卡上。
+function UsageDisplay({ message, hideCost = false }) {
   // hook 必须无条件调用:移到 early return 之前(原在 if(!usage)return 之后=条件调用 hook,
   // usage 有无切换时 hooks 数量变→React 崩;ESLint rules-of-hooks 抓出的真隐患)。
   const provider = useStore((s) => s.currentProvider);
@@ -860,8 +861,8 @@ function UsageDisplay({ message }) {
   const cacheWrite = usage.cache_creation_input_tokens || 0;
   // 计费唯一入口:带 message 是为了 usageCalls(逐次 API 调用各自的时刻)—— 分时段价的
   // 模型必须按每次调用自己的时间戳判档,汇总后的 usage 拆不回"哪一段在什么时刻"。
-  const cost = computeCostForMessage(message, provider);
-  const unavailable = cost ? null : costUnavailableReason(model, usage, provider, { at: message.timestamp });
+  const cost = hideCost ? null : computeCostForMessage(message, provider);
+  const unavailable = cost || hideCost ? null : costUnavailableReason(model, usage, provider, { at: message.timestamp });
   // Z1:CLI result 事件的 total_cost_usd 是官方计费口径的权威成本,优先于单价表
   // 估算。第三方 provider 下 CLI 仍按 Claude 价目计算(模型名是伪装的),不可信。
   const official = !provider || (provider.providerHint || 'anthropic') === 'anthropic';
@@ -870,7 +871,7 @@ function UsageDisplay({ message }) {
   // 判据必须带 model:订阅态下跑按量付费模型的回合是真花钱的,不能一起藏。
   // R3:用户为这个模型填了实付单价 → 他的单价赢过 CLI 的 total_cost_usd。CLI 那个数字
   // 是按 Anthropic 官网价目算的"这轮值多少钱",用户填的才是他实付的。
-  const authoritative = official && !isPlanBilling(provider, model)
+  const authoritative = !hideCost && official && !isPlanBilling(provider, model)
     && cost?.source !== 'user'
     && typeof costUsd === 'number' && costUsd > 0;
   // R43(用户实报「token 明细过于技术化」):行内只留 输入 / 输出 / 金额,四项明细
@@ -945,7 +946,7 @@ function UsageDisplay({ message }) {
 // making the whole UI (provider & model menus included) feel laggy. `turn` comes
 // from the persisted `messages` array which is referentially stable while a NEW
 // turn streams into separate state, so memo lets the old turns skip re-render.
-function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hiddenSendNotices = null }) {
+function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hiddenSendNotices = null, hideCost = false }) {
   const [showThinking, setShowThinking] = useState(false);
   const chatMode = useStore((s) => s.chatMode);
   const [chatExpanded, setChatExpanded] = useState(false);
@@ -1242,7 +1243,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
               claude-code 原生 tool 名/动词 + 前置 spinner),避免同屏两行语义重复。 */}
 
           {/* Usage */}
-          <UsageDisplay message={turn} />
+          <UsageDisplay message={turn} hideCost={hideCost} />
           {/* 末尾右下操作行:长回复补的复制按钮(与顶部同一个 CopyButton)+ 重做这条回复。
               两者共用一行,免得各占一行叠在正文下面。 */}
           {(showBottomCopy || (onRetry && !isLiveStream && turn.uuid !== 'streaming')) && (

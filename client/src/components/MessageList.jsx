@@ -135,7 +135,8 @@ export function TaskNoticeRow({ notice }) {
 // (历史夹具 + 直播落盘副本可能各带一份)。引用由渲染层 useMemo 稳定,不额外打穿本组件的 memo。
 // r186:liveHostUuid / liveHostValue —— 重接时「正在跑的那一轮」的历史回合 uuid 与宿主值(见 utils/reattachLiveHost.js);
 // 只给那一个 TurnBubble 包 LiveHostContext,其余回合不订阅、不重渲。平时都是 null。
-export const MessageList = React.memo(function MessageList({ messages, onRetryTurn, onRetryTool, onRollback, onFork, retryActiveUuid, hiddenSendIds = null, liveHostUuid = null, liveHostValue = null }) {
+// r244d:hideCost —— 子代理页面传 true,回合用量行只显示 token 与命中率、不显示金额(金额只在任务卡上);主会话不传,页面不变。
+export const MessageList = React.memo(function MessageList({ messages, onRetryTurn, onRetryTool, onRollback, onFork, retryActiveUuid, hiddenSendIds = null, liveHostUuid = null, liveHostValue = null, hideCost = false }) {
   // BK-6:此前每行内联 `(toolCall) => onRetryTool(msg, toolCall)` 每次渲染新建箭头
   // 函数 → TurnBubble(自身 React.memo)的 onRetryTool prop 身份每次变 → memo 失效,
   // retryActiveUuid 一变(进/出"重做"态)就整表 2万节点重渲。改为按 msg.uuid 记忆化:
@@ -170,10 +171,12 @@ export const MessageList = React.memo(function MessageList({ messages, onRetryTu
         ? <ModelFallbackNotice notice={msg} />
         : msg.type === 'turn'
         // Provider 恒在(值平时为 null = 与默认值相同):承载开始 / 结束时只是值变,TurnBubble 不重挂。
+        // r244d:调用方没传工具级重做回调(子代理页面)就不给回合传 onRetryTool —— 「重做此工具」按钮只看它真不真,
+        // 恒传包装函数会让子代理页面多出一个点了没反应的按钮;主会话恒传,行为不变。
         ? (
           <LiveHostContext.Provider value={liveHostUuid && msg.uuid === liveHostUuid ? liveHostValue : null}>
-            <TurnBubble turn={msg} onRetry={onRetryTurn} onRetryTool={getToolCb(msg)} onFork={onFork} retryActive={retryActiveUuid === msg.uuid}
-              hiddenSendNotices={(hiddenSendIds && msg.uuid && hiddenSendIds.get(msg.uuid)) || null} />
+            <TurnBubble turn={msg} onRetry={onRetryTurn} onRetryTool={onRetryTool ? getToolCb(msg) : undefined} onFork={onFork} retryActive={retryActiveUuid === msg.uuid}
+              hiddenSendNotices={(hiddenSendIds && msg.uuid && hiddenSendIds.get(msg.uuid)) || null} hideCost={hideCost} />
           </LiveHostContext.Provider>
         )
         : <MessageBubble message={{ ...msg, role: msg.type }}

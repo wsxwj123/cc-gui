@@ -185,4 +185,36 @@ const fresh = () => ({ blocks: [], streamMarks: [] });
   assert.equal(agentDisplayMessages({ ...base, status: 'stopped', historyFinal: false }, { running: true }).at(-1).blocks[1].toolCall.result?.interrupted, true);
   assert.equal(hist[1].blocks[1].toolCall.result, null);
 }
-console.log('check-r244-subagent-live-history: 17 组全部通过');
+// ── r244d:子代理页面与主会话的两处有意差别(源码断言:JSX 进不了 node,只钉关键判据)──
+const { readFileSync } = await import('node:fs');
+const srcOf = (rel) => readFileSync(new URL('../../client/src/' + rel, import.meta.url), 'utf8');
+const listSrc = srcOf('components/MessageList.jsx');
+const turnSrc = srcOf('components/TurnBubble.jsx');
+const subSrc = srcOf('components/SubagentView.jsx');
+const appSrc = srcOf('App.jsx');
+const subList = (subSrc.match(/<MessageList\b[\s\S]*?\/>/) || [''])[0];
+const appList = (appSrc.match(/<MessageList\b[\s\S]*?\/>/) || [''])[0];
+const turnEl = (listSrc.match(/<TurnBubble\b[\s\S]*?\/>/) || [''])[0];
+// 18. 第 1 项:子代理页面不画「重做此工具」。按钮只在 onRetryTool 为真时画;消息列表只在调用方传了工具级重做回调时
+//     才给回合传包装函数,子代理页面不传;主会话恒传,行为不变。
+{
+  assert.ok(subList && appList && turnEl, '两处 <MessageList> 与消息列表里的 <TurnBubble> 都要找得到');
+  assert.match(turnSrc, /\{onRetryTool && \(/, '「重做此工具」按钮只在 onRetryTool 为真时画');
+  assert.match(turnEl, /onRetryTool=\{onRetryTool \? getToolCb\(msg\) : undefined\}/, '调用方没传工具级重做回调时不给回合传包装函数');
+  assert.doesNotMatch(subList, /onRetryTool/, '子代理页面不传工具级重做回调');
+  assert.match(appList, /onRetryTool=\{stableRetryTool\}/, '主会话照旧传工具级重做回调');
+}
+// 19. 第 2 项:子代理页面的用量行只显示 token 与命中率、不显示金额(金额只在任务卡上);主会话不传开关,页面不变。
+{
+  assert.match(subList, /\bhideCost\b/, '子代理页面给消息列表传 hideCost');
+  assert.doesNotMatch(appList, /hideCost/, '主会话不传 hideCost');
+  assert.match(listSrc, /liveHostValue = null, hideCost = false \}\) \{/, '消息列表的 hideCost 默认关');
+  assert.match(turnEl, /hideCost=\{hideCost\}/, '消息列表把开关交给回合');
+  assert.match(turnSrc, /function TurnBubbleInner\(\{[^}]*, hideCost = false \}\)/, '回合的 hideCost 默认关');
+  assert.match(turnSrc, /<UsageDisplay message=\{turn\} hideCost=\{hideCost\} \/>/, '回合把开关交给用量行');
+  assert.match(turnSrc, /function UsageDisplay\(\{ message, hideCost = false \}\)/, '用量行的 hideCost 默认关');
+  assert.match(turnSrc, /const cost = hideCost \? null : computeCostForMessage\(message, provider\);/, '关金额时不按单价表算金额');
+  assert.match(turnSrc, /const unavailable = cost \|\| hideCost \? null : costUnavailableReason\(/, '关金额时也不画「未定价」之类的费用说明');
+  assert.match(turnSrc, /const authoritative = !hideCost && official && /, '关金额时也不画命令行上报的官方金额');
+}
+console.log('check-r244-subagent-live-history: 19 组全部通过');
