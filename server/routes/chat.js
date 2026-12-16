@@ -6827,8 +6827,11 @@ router.get('/context/:sessionId', async (req, res) => {
   // r243(审计后定案第 1 条):Windows 网络共享形态的工作目录在下面的 stat 与起命令行之前拒绝(两者都会连到路径里的主机),
   // 响应与 /api/chat 相同。上面两处 canonicalCwd 遇这种形态只按字面归一、不碰盘。
   if (isWindowsNetworkPath(cwd)) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });
-  // r249a:工作区未信任 → 不起进程、不借会话进程,回 available:false。
-  if (!(await isWorkspaceTrusted(cwd))) return res.json({ available: false, reason: 'WORKSPACE_NOT_TRUSTED' });
+  // r249a:工作区未信任 → 不起进程、不借会话进程,回 available:false。工作目录不存在或不是目录的不在这里判,留给下面慢路径
+  // 原有的 400 context-cwd-invalid(只 stat 目录,不读会话文件)。
+  let cwdIsDir = false;
+  try { cwdIsDir = statSync(cwd).isDirectory(); } catch { /* 不存在:走原有 400 */ }
+  if (cwdIsDir && !(await isWorkspaceTrusted(cwd))) return res.json({ available: false, reason: 'WORKSPACE_NOT_TRUSTED' });
 
   // 快路(#26 常驻进程红利):目标会话的保活进程还在(流式中或 idle)→ 直调 SDK 控制
   // 请求 getContextUsage(),毫秒返回、不 fork、不留 jsonl、不碰 TCC。
