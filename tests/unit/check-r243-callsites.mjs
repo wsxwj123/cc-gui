@@ -279,10 +279,13 @@ await check('源码顺序:/reveal-path 与 /context/:sessionId 在碰盘、起�
   const reveal = sliceOf('server/routes/sessions.js', "router.post('/reveal-path'", "await import('child_process')");
   const at = reveal.indexOf('if (isWindowsNetworkPath(p)) return res.status(400).json({ error: PATH_GATE_MESSAGES.network });');
   assert.ok(at > 0 && at < reveal.indexOf('await listProjects()'), 'reveal-path 在列工作区与交给资源管理器之前拒绝网络形态');
-  const ctx = sliceOf('server/routes/chat.js', "router.get('/context/:sessionId'", 'statSync(cwd)');
+  // r249a:路由里新加了一处判目录的 stat(信任判定之前),截取终点改为慢路径那行(路由内第二处 stat),快路与信任判定都在片段里。
+  const ctx = sliceOf('server/routes/chat.js', "router.get('/context/:sessionId'", "try { if (!statSync(cwd).isDirectory()) throw new Error('nd'); }");
   assert.ok(ctx.includes("if (isWindowsNetworkPath(cwd)) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });"),
     '/context 在 stat 与起命令行之前拒绝,响应与 /api/chat 相同');
   assert.ok(ctx.indexOf('isWindowsNetworkPath(cwd)') < ctx.indexOf('getContextUsage'), '快路之前就拒绝');
+  const trustAt = ctx.indexOf('isWorkspaceTrusted(cwd)');
+  assert.ok(trustAt > 0 && ctx.indexOf('isWindowsNetworkPath(cwd)') < trustAt, '信任判定(会起命令行)之前就拒绝');
 });
 await check('外部目录 O 全程没有新文件、内容没变', async () => { assert.deepEqual(snapshot(O), O_BEFORE); });
 
