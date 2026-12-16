@@ -7,7 +7,7 @@ import { TodoPanel } from './TodoPanel.jsx';
 import { rebuildTodosFromTaskCalls } from '../utils/todos.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';
 import { LiveStatusLine } from './LiveStatusLine.jsx';
-import { liveStatusLabel } from '../utils/liveStatus.js';
+import { liveStatusLabel, isLiveLineHostedByGroup } from '../utils/liveStatus.js';
 import { tailBlockInfo, latestToolTitles } from '../utils/streamStatus.js';
 import { stopNoOwnerNotice } from './tools/TaskCard.jsx';
 import { resolveOwnedAgent } from '../utils/agentOwner.js';
@@ -91,6 +91,15 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
     for (const m of displayMessages) { if (m?.type === 'turn' && Array.isArray(m.toolCalls)) flat.push(...m.toolCalls); }
     return rebuildTodosFromTaskCalls(flat);
   }, [displayMessages]);
+  // r244:运行态与主会话同一套(r157 LiveHostContext):在跑的那一轮(uuid 'streaming')活跃工作组默认收起,
+  // 「正在… · 已用时长」挂在最后一个工作组的头行上;头行承不承载走主会话同一个判定 isLiveLineHostedByGroup ——
+  // 思考 / 工具阶段由头行承载,正文阶段、聊天模式、还没有任何块时回到底部那一行。子代理没有「停止中」「压缩中」两态,
+  // 恒 false;用时从子代理起跑算(startedAt,与改动前底部那行同一起点)。
+  const chatMode = useStore((s) => s.chatMode);
+  const liveTurn = working ? (displayMessages.find((m) => m?.uuid === 'streaming') || null) : null;
+  const liveLineHosted = !!liveTurn && isLiveLineHostedByGroup({ blocks: liveTurn.blocks, stopping: false, compacting: false, chatMode });
+  const agentStartedAt = agent?.startedAt ?? null;
+  const liveHostValue = useMemo(() => ({ stopping: false, compacting: false, startedAt: agentStartedAt }), [agentStartedAt]);
 
   const scrollOwnerKey = `${paneId}:${parentSessionId}:${agentId}`;
   useEffect(() => {
@@ -297,10 +306,11 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
           className="h-full overflow-y-auto"
         >
           {/* r244:与主会话同一个消息列表组件。data-chat-scroll 让长回复底部的复制按钮按本滚动容器判定(与主会话同一判据)。 */}
-          <MessageList messages={displayMessages} />
+          <MessageList messages={displayMessages} liveHostUuid={liveTurn ? 'streaming' : null} liveHostValue={liveHostValue} />
           {/* #2 底部状态行:与主会话同一个 LiveStatusLine(r154),状态词由该子代理自己的流式状态推出 ——
-              最后一个未返回的工具 > 最后一块是正文 / 思考 > 默认;排版与主会话底部流式行相同(对齐气泡正文列)。 */}
-          {working && (
+              最后一个未返回的工具 > 最后一块是正文 / 思考 > 默认;排版与主会话底部流式行相同(对齐气泡正文列)。
+              r244:与主会话一样,状态行由最后一个工作组的头行承载时底部不再另起一行。 */}
+          {working && !liveLineHosted && (
             <div className="px-6 -mt-2 pb-3 animate-fade-in">
               <div className="max-w-[var(--content-max)] mx-auto flex items-center gap-2 pl-[50px] min-w-0">
                 <LiveStatusLine label={subagentLiveLabel(agent, blocks)} startedAt={agent.startedAt} className="min-w-0" />

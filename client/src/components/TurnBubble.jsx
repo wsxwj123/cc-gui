@@ -634,8 +634,9 @@ export const StripUsageCallsContext = React.createContext(null); // 本轮 usage
 // r152a:本回合起流时刻。只有正在生成的回合给值,其余(历史轮、子代理窗口)都是 null。
 // r154 起头行静态、不再读它(用时挪到底部状态行);导出与 Provider 保留,签名不变。
 export const StripStartedAtContext = React.createContext(null);
-// r157:主会话流式气泡的「实时状态行宿主」开关。只有 App 在主会话流式气泡外包 Provider,
-// 值 = { stopping, compacting };其它地方(子代理窗口、历史轮)拿到默认 null → 行为与改动前完全一样。
+// r157:流式气泡的「实时状态行宿主」开关。App 在主会话流式气泡外包 Provider,值 = { stopping, compacting };
+// r244 起子代理页面也给它在跑的那一轮包同一种值(另带 startedAt = 子代理起跑时刻),与主会话同一套显示。
+// 其它地方(历史轮)拿到默认 null → 行为与改动前完全一样。
 // 有值且本轮在生成时:工作组一律默认收起,最后一个组的头行是否承载状态行由 isLiveLineHostedByGroup 定。
 // 提问 / 计划 / 权限卡由输入框上方的 PermissionPrompt 画,不在组里,折叠不影响它们。
 // r186:重接(历史回合画在跑的那一轮)时,App 只给那一个历史回合包 { reattach: true, stopping, compacting,
@@ -749,8 +750,8 @@ export function CoworkBlocks({
   const reattachHost = !!liveHost?.reattach;
   const hostLive = isLive || reattachHost;
   const activeKey = activeGroupKey(segments, hostLive);
-  // r157:主会话流式气泡(有 LiveHostContext)里活跃组默认收起,头行按唯一判定承载实时状态行;
-  // 没有该 context(子代理窗口)仍是活跃组默认展开、状态行在底部。
+  // r157:流式气泡(有 LiveHostContext:主会话流式气泡,r244 起也有子代理页面在跑的那一轮)里活跃组默认收起,
+  // 头行按唯一判定承载实时状态行;没有该 context 的回合仍是活跃组默认展开。
   const hostMode = !!liveHost && hostLive;
   // 宿主值带 label(r186 重接:词取自重新接上的流,与原来底部那行同源)时用它,否则按本组 blocks 取词。
   const hostLabel = hostMode && isLiveLineHostedByGroup({
