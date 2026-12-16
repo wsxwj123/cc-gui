@@ -5,7 +5,9 @@
 //   a. 超时报错之后不得再收到该 id 的 term-opened(修前应红)
 //   b. 超时之后对该 id 发 term-in 必须是 TERM_NOT_FOUND(shell 不存在/已被杀),而不是静默写进一个幽灵 shell(修前应红)
 //   c. 15s 超时本身照常触发(修前应绿)
-// 测法:把 fs/promises.realpath 对指定 cwd 拖慢 16.5s(product 在 spawn 前 await 它),真 spawn 一个 /bin/sh;
+// 测法:把 fs/promises.stat 对指定 cwd 拖慢 16.5s(product 在 spawn 前 await 它确认是目录),真 spawn 一个 /bin/sh;
+//       r243 起 spawn 前取真实路径改由路径门禁限时 5 秒(超时回 TERM_INVALID_CWD),拖慢 realpath 触发不了 15 秒的打开超时,
+//       故改拖慢门禁之后的 stat(原拖 realpath);三条断言不变。
 //       HOME 指到本目录 .artifacts 下的假家目录。约 25 秒。
 // 跑法:node tests/unit/check-q8-terminal-open-timeout.mjs
 import assert from 'node:assert/strict';
@@ -26,10 +28,12 @@ process.env.USERPROFILE = home;
 process.env.SHELL = '/bin/sh'; // 登录 shell 用最简的 sh,不读用户 zsh 配置
 
 const SLOW_MS = 16_500;
-const realRealpath = fs.promises.realpath;
-fs.promises.realpath = async function patched(p, ...rest) {
-  if (resolve(String(p)) === slowDir) await sleep(SLOW_MS); // 模拟挂死的网络卷 / 杀软扫描
-  return realRealpath.call(this, p, ...rest);
+const slowReal = fs.realpathSync(slowDir);
+const realStat = fs.promises.stat;
+fs.promises.stat = async function patched(p, ...rest) {
+  const r = resolve(String(p));
+  if (r === slowDir || r === slowReal) await sleep(SLOW_MS); // 模拟挂死的网络卷 / 杀软扫描
+  return realStat.call(this, p, ...rest);
 };
 syncBuiltinESMExports();
 
@@ -44,7 +48,7 @@ handleTerminalMessage(ws, { type: 'term-open', id: ID, cols: 80, rows: 24, cwd: 
 
 const timeoutFrame = await waitFor(() => frames.find((f) => f.type === 'term-error' && f.id === ID && f.code === 'TERM_OPEN_TIMEOUT'), { timeoutMs: 20_000, stepMs: 50 });
 const tTimeout = Date.now() - t0;
-// 给迟到的 spawn 留足落地时间(realpath 16.5s + stat + node-pty 加载 + spawn)
+// 给迟到的 spawn 留足落地时间(stat 16.5s + node-pty 加载 + spawn)
 const opened = await waitFor(() => frames.find((f) => f.type === 'term-opened' && f.id === ID), { timeoutMs: 8_000, stepMs: 50 });
 
 await report.check('Q8-08c', 'term-open 超过 15s → 客户端收到 TERM_OPEN_TIMEOUT(超时机制本身在)', 'green', async () => {

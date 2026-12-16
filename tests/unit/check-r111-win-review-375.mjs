@@ -150,7 +150,8 @@ check('B1 Windows 分支拼 %SystemRoot%\\System32\\cmd.exe(不靠 PATH)', () =>
   const src = read('server/routes/remote-control.js');
   assert.match(src, /join\(process\.env\.SystemRoot \|\| 'C:\\\\Windows', 'System32', 'cmd\.exe'\)/,
     'remote-control 没按绝对路径起 cmd.exe(winpty 把 file 当 lpApplicationName,不搜 PATH)');
-  assert.match(src, /import \{ join, resolve \} from 'path';/, 'join 没从 path 导入');
+  // r243 改:remote-control 的 cwd 判定交给路径门禁,不再用 resolve,只核对 join 从 path 导入(原正则要求 { join, resolve })。
+  assert.match(src, /import \{[^}]*\bjoin\b[^}]*\} from 'path';/, 'join 没从 path 导入');
   assert.match(src, /pty\.spawn\(ptyFile, ptyArgs,/, '解析出的绝对路径没交给 pty.spawn');
 });
 

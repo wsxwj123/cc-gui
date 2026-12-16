@@ -1,9 +1,9 @@
 import { Router } from 'express';
 import { randomBytes } from 'crypto';
-import { realpath, stat } from 'fs/promises';
-import { join, resolve } from 'path';
+import { stat } from 'fs/promises';
+import { join } from 'path';
 import { homedir } from 'os';
-import { isPathInside, isKnownClaudeWorkspace } from '../utils/safe-path.js';
+import { checkWorkspacePath } from '../utils/safe-path.js';
 import { loadPty } from './remote-control.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
 
@@ -264,7 +264,8 @@ async function createTerminalLocked(ws, msg, id, attempt) {
       // TERM_OPEN_CONFLICT(尺寸变化应走 term-resize,不接受 open 换参)。
       let expectedDir = HOME;
       if (msg.cwd != null && msg.cwd !== '') {
-        expectedDir = await realpath(resolve(msg.cwd)).catch(() => null);
+        const g = await checkWorkspacePath(msg.cwd, { label: 'cwd' });
+        expectedDir = g.ok ? g.real : null;
       }
       if (attempt?.timedOut) return; // realpath 拖过了 15s:已回超时,不再补发 opened/回放
       if (existing.cols === cols && existing.rows === rows && (expectedDir === existing.cwd)) {
@@ -289,20 +290,22 @@ async function createTerminalLocked(ws, msg, id, attempt) {
     if (typeof msg.cwd !== 'string') {
       return termError(ws, id, 'TERM_INVALID_CWD', 'cwd 必须是字符串路径');
     }
-    // 与 remote-control 同口径:家目录内或 Claude 用过的已知工作区,别处不放行
-    const real = await realpath(resolve(msg.cwd)).catch(() => null);
-    if (!real) {
-      return termError(ws, id, 'TERM_INVALID_CWD', 'cwd 不存在或不可访问');
+    // r243:与 remote-control 同口径,经路径门禁按真实路径判定(家目录内或已登记工作区,工作区里指向外部的链接不放行;
+    // Windows 网络形态在任何文件系统调用之前拒绝),终端开在真实路径上。
+    const g = await checkWorkspacePath(msg.cwd, { label: 'cwd' });
+    if (!g.ok) {
+      const forbidden = g.code === 'OUTSIDE' || g.code === 'LINK_OUTSIDE' || g.code === 'NETWORK';
+      const text = g.code === 'INVALID' ? 'cwd 必须是绝对路径'
+        : g.code === 'NOT_FOUND' ? 'cwd 不存在或不可访问'
+          : g.code === 'OUTSIDE' ? 'cwd 不在家目录、也不在任何打开过的工作区目录内'
+            : g.message;
+      return termError(ws, id, forbidden ? 'TERM_FORBIDDEN_CWD' : 'TERM_INVALID_CWD', text);
     }
     let st = null;
-    try { st = await stat(real); } catch {}
-    if (!st || !st.isDirectory()) {
-      return termError(ws, id, 'TERM_INVALID_CWD', 'cwd 不是目录');
-    }
-    if (!(isPathInside(real, HOME) || isKnownClaudeWorkspace(real, resolve(msg.cwd)))) {
-      return termError(ws, id, 'TERM_FORBIDDEN_CWD', 'cwd 不在家目录、也不在任何打开过的工作区目录内');
-    }
-    dir = real;
+    try { st = await stat(g.real); } catch {}
+    if (!st) return termError(ws, id, 'TERM_INVALID_CWD', 'cwd 不存在或不可访问');
+    if (!st.isDirectory()) return termError(ws, id, 'TERM_INVALID_CWD', 'cwd 不是目录');
+    dir = g.real;
   }
   let term;
   try {

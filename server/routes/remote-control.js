@@ -1,8 +1,8 @@
 import { Router } from 'express';
-import { realpath } from 'fs/promises';
-import { join, resolve } from 'path';
+import { stat } from 'fs/promises';
+import { join } from 'path';
 import { homedir } from 'os';
-import { isPathInside, isKnownClaudeWorkspace } from '../utils/safe-path.js';
+import { checkWorkspacePath } from '../utils/safe-path.js';
 import { claudeCommand } from '../utils/claude-resolver.js';
 import { getAvailableModels } from '../services/model-resolver.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
@@ -135,15 +135,20 @@ router.post('/remote-control', async (req, res) => {
 
     let dir = HOME;
     if (cwd) {
-      const real = await realpath(resolve(cwd)).catch(() => null);
-      // HOME itself or a path under it. isPathInside 平台无关(用 path.relative),既挡掉
-      // startsWith 的旁路('/Users/alice2' 伪装 '/Users/alice'),又修好 Windows 反斜杠路径
-      // 永远匹配不上 `HOME + '/'` → 合法 cwd 也被拒的问题。
-      // claude 用过的工作区($HOME 之外的项目盘,Windows 常见)同样放行,与文件浏览器同判据。
-      if (!real || !(isPathInside(real, HOME) || isKnownClaudeWorkspace(real, resolve(cwd)))) {
-        throw new Error('cwd 不在家目录、也不在任何打开过的工作区目录内');
+      // r243:经路径门禁按真实路径判定(家目录内或已登记工作区,工作区里指向外部的链接不放行;Windows 网络形态在任何
+      // 文件系统调用之前拒绝),与内置终端同口径;拒绝 400,取真实路径超时 504。进程开在真实路径上。
+      const g = await checkWorkspacePath(cwd, { label: 'cwd' });
+      if (!g.ok) {
+        const text = g.code === 'INVALID' ? 'cwd 必须是绝对路径'
+          : g.code === 'NOT_FOUND' ? 'cwd 不存在或不可访问'
+            : g.code === 'OUTSIDE' ? 'cwd 不在家目录、也不在任何打开过的工作区目录内'
+              : g.message;
+        throw Object.assign(new Error(text), { status: g.code === 'TIMEOUT' ? 504 : 400 });
       }
-      dir = real;
+      const st = await stat(g.real).catch(() => null);
+      if (!st) throw Object.assign(new Error('cwd 不存在或不可访问'), { status: 400 });
+      if (!st.isDirectory()) throw Object.assign(new Error('cwd 不是目录'), { status: 400 });
+      dir = g.real;
     }
 
     // Same provider-routing hygiene as the chat spawn (see chat.js): strip
@@ -205,7 +210,7 @@ router.post('/remote-control', async (req, res) => {
 
     res.json({ ok: true, sessionId, ...statusOf(sessionId) });
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(err.status || 400).json({ error: err.message });
   }
 });
 
