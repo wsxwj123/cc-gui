@@ -330,6 +330,10 @@ function requestCheckpointRestoreInPane(req) {
 // 每条 { messageUuid, ts, label }),每条显示提问前 80 字与时间,不显示快照编号。影子快照停用后「新快照」、每条的删除与
 // 「删除本会话的全部回滚点」都已去掉(旧快照的占用与删除只在设置「回滚点占用」里)。列表下方恒有一行说明还原范围。
 const CHECKPOINT_TIMELINE_NOTE = '只还原写文件、改文件工具改过的文件；命令行和子代理改的文件不会还原。';
+// r246(R245-1):检查点列表的条数上限,与服务端 server/services/file-history-restore.js 的 FILE_CHECKPOINTS_MAX 同值(命令行只
+// 保留最近 100 个快照;检查点列表接口 server/routes/file-rewind.js 经 listFileCheckpoints 按它截断,新的在前)。前端不引用
+// 服务端模块,这里抄一份同值,两边要一起改。
+const FILE_CHECKPOINTS_MAX = 100;
 function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal = 0 }) {
   const [open, setOpen] = useState(false);
   const [entries, setEntries] = useState([]);
@@ -354,10 +358,16 @@ function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal =
   // r211:点快照 → 交给显示本会话的窗格执行(onRestore,见上面 CHECKPOINT_RESTORE_EVENT 的说明);确认框、先停回合、
   // 还原与裁剪、结果弹窗都在那里。已执行(返回 true)才收起下拉;取消、被回退互斥拦下、还原失败时下拉保持打开。
   const restore = async (entry) => {
-    // r246(R245-1):目标是时间线里最早的一项(会话第一条提问)时,确认框写明回退后会新建会话;时间取不到判不准,不加。
+    // r246(R245-1):目标是时间线里最早的一项(会话第一条提问)时,确认框写明回退后会新建会话。判不准时不加这一行;完成提示
+    // 照旧按服务端提交结果 sessionReset 选句,不受这里影响。判不准的情况:
+    // ① 时间取不到。
+    // ② 条数达到服务端上限 FILE_CHECKPOINTS_MAX(见上):列表只留最新的那些,最早一项可能不是会话第一条提问(提问超过上限
+    //    时是倒数第 100 条),所以达到上限就不加。
+    // ③ 列表只收有快照行的提问。第一条提问恰好没有快照行(开启原生快照之前的回合等)时,最早一项其实是后面的提问,列表
+    //    本身看不出来,这里仍会加这一行;回退落到哪一条、要不要新建会话以服务端为准,完成提示不会说错。
     const tsOf = (e) => (typeof e?.ts === 'number' ? e.ts : Date.parse(e?.ts));
     const t0 = tsOf(entry);
-    const firstPrompt = Number.isFinite(t0) && entries.every((e) => e === entry || (Number.isFinite(tsOf(e)) && tsOf(e) > t0));
+    const firstPrompt = entries.length < FILE_CHECKPOINTS_MAX && Number.isFinite(t0) && entries.every((e) => e === entry || (Number.isFinite(tsOf(e)) && tsOf(e) > t0));
     if (await onRestore?.({ entry, sessionId, cwd, projectHash, firstPrompt })) setOpen(false);
   };
 
