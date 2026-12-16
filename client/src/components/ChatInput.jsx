@@ -15,7 +15,7 @@ import { QUEUE_NOTICE } from '../utils/nativeQueue.js';
 import { ElapsedTime } from './LoadingBits.jsx';
 import { resolveSelectorModel } from '../utils/routing.js';
 import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback } from '../utils/effortCaps.js';
-import { attachmentBlockReason, buildAttachmentMessage, pendingAttachment, uploadAttachmentFile } from '../utils/attachments.js';
+import { attachmentBlockReason, buildAttachmentMessage, pendingAttachment, uploadAttachmentFile, draftAttachmentRestoreNotice } from '../utils/attachments.js';
 import { attachmentNoVision } from '../../../server/utils/vision-capability.js';
 import { PendingAttachmentList } from './PendingAttachmentList.jsx';
 import { listboxKeyAction, listboxOpenIndex } from '../utils/listboxKeyboard.js';
@@ -391,6 +391,8 @@ function chatInputPropsEqual(prev, next) {
   }
   return true;
 }
+const NO_ATTACHMENTS = Object.freeze([]);
+
 export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0 }) {
   const [text, setText] = useState('');
   // 编辑重发态(#4):点击「重新编辑并发送」后进入。此时历史消息尚未被破坏,
@@ -402,8 +404,21 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   const [commands, setCommands] = useState([]);
   const [provider, setProvider] = useState('Anthropic');
   const [isAnthropic, setIsAnthropic] = useState(true);
-  // Pending attachments: { kind, path, preview?, name, bytes }
-  const [attachments, setAttachments] = useState([]);
+  // Pending attachments: { kind, path, preview?, name, bytes, status, id, file? }
+  // r247:附件按会话键存在状态库(draftAttachments),切会话、分屏换会话、刷新后随文字草稿恢复,分屏各格按各自的键取;
+  // 「取回编辑」期间显示与编辑的是取回条目自己的附件(claimAttachments),不碰会话键下的那份。
+  const attKey = permKey || 'global';
+  const claimMode = !!claimDraft?.sendable;
+  const [claimAttachments, setClaimAttachments] = useState(NO_ATTACHMENTS);
+  const keyedAttachments = useStore((s) => s.draftAttachments?.[attKey]);
+  const attachments = claimMode ? claimAttachments : (keyedAttachments || NO_ATTACHMENTS);
+  const attachmentTargetRef = useRef(null);
+  attachmentTargetRef.current = { claim: claimMode, key: attKey };
+  // 写附件。target 缺省为本窗格此刻显示的会话;上传完成 / 失败按上传开始时记下的 target 写回(见 uploadAttachment)。
+  const setAttachments = (updater, target = attachmentTargetRef.current) => {
+    if (target.claim) setClaimAttachments(updater);
+    else useStore.getState().setDraftAttachments(target.key, updater);
+  };
   const [attachmentError, setAttachmentError] = useState('');
   const [dragging, setDragging] = useState(false);
   const [zoomImage, setZoomImage] = useState(null); // #7 单击放大的图片附件
@@ -533,10 +548,23 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     hydrateSeqRef.current = { key: draftKey, seq: renderSeqRef.current };
     try { setText(claimDraft?.sendable ? claimDraft.text : (localStorage.getItem(draftKey) || '')); }
     catch { setText(''); }
-    setAttachments(claimDraft?.sendable && Array.isArray(claimDraft.attachments) ? claimDraft.attachments : []);
+    setClaimAttachments(claimDraft?.sendable && Array.isArray(claimDraft.attachments) ? claimDraft.attachments : NO_ATTACHMENTS);
+    // r247:提示行(上传失败、附件未能恢复)属于换走之前的会话,换键时清掉,不带进别的会话。
+    setAttachmentError('');
     setHistoryCursor(-1);
     setEditingResend(false);
     draftBeforeHistoryRef.current = '';
+    // r247:会话键下的附件不随换键清空(状态库按键保存)。刷新或重开后第一次进入这个会话、内存里还没有时,由状态库
+    // 从本地存储镜像恢复;恢复不了的个数只提示在仍显示这个会话的输入框里,提示一次。
+    if (!claimDraft?.sendable) {
+      const restoringKey = attKey;
+      useStore.getState().restoreDraftAttachments(restoringKey).then(() => {
+        const now = attachmentTargetRef.current;
+        if (!mountedRef.current || now.claim || now.key !== restoringKey) return;
+        const lost = useStore.getState().takeDraftAttachmentRestoreNotice(restoringKey);
+        if (lost > 0) setAttachmentError(draftAttachmentRestoreNotice(lost));
+      });
+    }
   }, [draftKey, claimDraft?.claimId, claimDraft?.sendable]);
 
   // r26-B2③:切会话防串 —— 本 pane 名下的 sendable claim 若其来源会话不是当前 permKey
@@ -640,21 +668,25 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     const pending = existingId
       ? { id: existingId, file, name: file?.name || 'file', bytes: file?.size || 0, status: 'uploading' }
       : pendingAttachment(file);
+    // r247:写回目标在上传开始时记下(取回编辑的条目,或当时的会话键)。完成 / 失败只改那一份里这个编号的项,不读此刻
+    // 窗格显示的是哪个会话:上传途中切走,结果不会写进别的会话;新会话途中换了正式编号,按编号照样找得到。
+    const target = attachmentTargetRef.current;
+    const settle = (next) => {
+      if (target.claim) setClaimAttachments((prev) => prev.map((item) => (item.id === pending.id ? next : item)));
+      else useStore.getState().patchDraftAttachments([pending.id], () => next);
+    };
     setAttachmentError('');
     setAttachments((prev) => existingId
       ? prev.map((item) => (item.id === existingId ? pending : item))
-      : [...prev, pending]);
+      : [...prev, pending], target);
     try {
       const uploaded = await uploadAttachmentFile(file);
-      setAttachments((prev) => prev.map((item) => (
-        item.id === pending.id ? { ...uploaded, id: pending.id, file } : item
-      )));
+      settle({ ...uploaded, id: pending.id, file });
     } catch (err) {
       const message = `上传失败：${err.message || '未知错误'}`;
-      setAttachmentError(message);
-      setAttachments((prev) => prev.map((item) => (
-        item.id === pending.id ? { ...pending, status: 'failed', error: message } : item
-      )));
+      const now = attachmentTargetRef.current;
+      if (mountedRef.current && now.claim === target.claim && now.key === target.key) setAttachmentError(message);
+      settle({ ...pending, status: 'failed', error: message });
     }
   };
 

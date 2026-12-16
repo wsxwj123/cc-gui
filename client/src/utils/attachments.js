@@ -476,3 +476,103 @@ export function pendingAttachment(file) {
     status: 'uploading',
   };
 }
+
+// r247:输入框里还没发出的附件随草稿按会话保存。完整的附件项(含上传中 / 失败项、原始文件对象、预览)只在内存
+// (状态库 draftAttachments);页面本地存储里留一份镜像,键 cgui-draft-attachments:<会话键>(会话键与文字草稿
+// cgui-draft:<会话键> 相同)。镜像每项只有类型、文件名、服务端路径、大小;上传中或失败的只记文件名(刷新后据此计数提示),
+// 不存预览图与文件内容。
+export const DRAFT_ATTACHMENTS_KEY_PREFIX = 'cgui-draft-attachments:';
+const DRAFT_ATTACHMENT_CHECK_BATCH = 64; // POST /api/upload/check 一次只看前 64 个路径
+
+function defaultDraftStorage() {
+  try { return globalThis.localStorage || null; } catch { return null; }
+}
+
+function isUploadedDraftAttachment(attachment) {
+  return !!attachment && typeof attachment.path === 'string' && attachment.path !== ''
+    && attachment.status !== 'uploading' && attachment.status !== 'failed';
+}
+
+export function newDraftAttachmentId() {
+  nextUploadId += 1;
+  return `attachment-${Date.now()}-${nextUploadId}`;
+}
+
+export function serializeDraftAttachments(list) {
+  return (Array.isArray(list) ? list : []).filter(Boolean).map((attachment) => (isUploadedDraftAttachment(attachment)
+    ? {
+      kind: typeof attachment.kind === 'string' && attachment.kind ? attachment.kind : 'text',
+      name: typeof attachment.name === 'string' ? attachment.name : '',
+      path: attachment.path,
+      bytes: Number.isFinite(attachment.bytes) && attachment.bytes >= 0 ? attachment.bytes : 0,
+    }
+    : { name: typeof attachment.name === 'string' && attachment.name ? attachment.name : 'file' }));
+}
+
+// 写镜像:空列表删键。写不进(本地存储满等)不提示,与文字草稿相同。
+export function writeDraftAttachmentsMirror(key, list, storage = defaultDraftStorage()) {
+  if (!key || !storage) return;
+  try {
+    const records = serializeDraftAttachments(list);
+    if (records.length) storage.setItem(DRAFT_ATTACHMENTS_KEY_PREFIX + key, JSON.stringify(records));
+    else storage.removeItem(DRAFT_ATTACHMENTS_KEY_PREFIX + key);
+  } catch {}
+}
+
+// 读镜像:只接受四个字段的白名单,其余字段丢弃。restorable = 已上传完成、有服务端路径的项;
+// unrecoverable = 刷新前没上传完成或上传失败的项数(没有路径,恢复不了)。
+export function readDraftAttachmentsMirror(key, storage = defaultDraftStorage()) {
+  const result = { restorable: [], unrecoverable: 0 };
+  if (!key || !storage) return result;
+  let records;
+  try { records = JSON.parse(storage.getItem(DRAFT_ATTACHMENTS_KEY_PREFIX + key) || '[]'); } catch { return result; }
+  if (!Array.isArray(records)) return result;
+  for (const record of records) {
+    if (!record || typeof record !== 'object') continue;
+    if (typeof record.path === 'string' && record.path) {
+      result.restorable.push({
+        kind: typeof record.kind === 'string' && record.kind ? record.kind : 'text',
+        name: typeof record.name === 'string' && record.name ? record.name : (record.path.split(/[/\\]+/).pop() || 'file'),
+        path: record.path,
+        bytes: Number.isFinite(record.bytes) && record.bytes >= 0 ? record.bytes : 0,
+      });
+    } else {
+      result.unrecoverable += 1;
+    }
+  }
+  return result;
+}
+
+export function moveDraftAttachmentsMirror(fromKey, toKey, storage = defaultDraftStorage()) {
+  if (!fromKey || !toKey || fromKey === toKey || !storage) return;
+  try {
+    const value = storage.getItem(DRAFT_ATTACHMENTS_KEY_PREFIX + fromKey);
+    if (value == null) return;
+    storage.setItem(DRAFT_ATTACHMENTS_KEY_PREFIX + toKey, value);
+    storage.removeItem(DRAFT_ATTACHMENTS_KEY_PREFIX + fromKey);
+  } catch {}
+}
+
+// 恢复前核对上传目录里的文件是否还在(已有接口 POST /api/upload/check,按 64 个一批)。
+// 返回已不存在的路径集合;任一批请求失败(后端未就绪、网络错误、非 2xx)返回 null,调用方按保存时的样子恢复、不提示。
+export async function findMissingUploads(paths, { fetchImpl = globalThis.fetch } = {}) {
+  const list = (Array.isArray(paths) ? paths : []).filter((p) => typeof p === 'string' && p);
+  const missing = new Set();
+  try {
+    for (let i = 0; i < list.length; i += DRAFT_ATTACHMENT_CHECK_BATCH) {
+      const response = await fetchImpl('/api/upload/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: list.slice(i, i + DRAFT_ATTACHMENT_CHECK_BATCH) }),
+      });
+      if (!response.ok) return null;
+      const data = await response.json();
+      for (const p of (Array.isArray(data?.missing) ? data.missing : [])) if (typeof p === 'string') missing.add(p);
+    }
+  } catch { return null; }
+  return missing;
+}
+
+export function draftAttachmentRestoreNotice(count) {
+  return `${count} 个附件未能恢复（文件已被清理或刷新前未上传完成），请重新添加。`;
+}

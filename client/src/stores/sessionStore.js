@@ -10,7 +10,7 @@ import { reducePinned, initialExpandedProjects, toggleExpanded, mergeSessionList
 import { mergeProviderLists } from '../utils/providerList.js';
 import { appendAgentModel, isRealModelName, agentStreamMark } from '../utils/agentView.js';
 import { fetchProviderList } from '../utils/providerListFetch.js';
-import { attachmentSidecarNotice, draftSidecarBindingsForSessions, recoverAttachmentSidecarBindings } from '../utils/attachments.js';
+import { attachmentSidecarNotice, draftSidecarBindingsForSessions, recoverAttachmentSidecarBindings, writeDraftAttachmentsMirror, readDraftAttachmentsMirror, moveDraftAttachmentsMirror, findMissingUploads, newDraftAttachmentId } from '../utils/attachments.js';
 import { rotatedPaneGenerations } from '../utils/sessionFlowIdentity.js';
 import { createStreamCommit } from '../utils/streamCommit.js';
 import { freeInputHistoryAndRetry } from '../utils/inputHistory.js';
@@ -145,6 +145,9 @@ const readLs = (key, fallback) => {
 const writeLs = (key, val) => {
   try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
 };
+// r247:输入框附件草稿的恢复登记,只在本次页面运行内有效。会话键 → { promise, lost, taken }:每个键只从本地存储镜像
+// 恢复一次;lost 是恢复不了的个数,由之后显示这个会话的输入框取走、提示一次(恢复完成时原来的输入框可能已切走或被重挂载)。
+const draftAttachmentRestores = new Map();
 // 数组类字段:只防解析错不够,残留对象/字符串(旧版格式漂移/手改)会让 .filter/.map 崩(判官 B#4)。
 const readLsArr = (key) => { const v = readLs(key, []); return Array.isArray(v) ? v : []; };
 
@@ -948,6 +951,92 @@ export const useStore = create((set, get) => ({
   // While set, the GUI must NOT spawn `-p` turns for that session (both would
   // write the same jsonl). The composer locks and shows a reclaim banner.
   remoteControlled: {},
+  // r247:输入框里还没发出的附件,按会话键分份(会话键 = 输入框的 permKey,与文字草稿 cgui-draft:<键> 同一个键;
+  // 分屏各格共用这份映射、按各自的键取)。只在内存,含上传中 / 失败项、原始文件对象与预览;
+  // 每次改动按键同步写本地存储镜像(utils/attachments.js writeDraftAttachmentsMirror,不含预览与文件内容)。
+  draftAttachments: {},
+  // 整份改写某个会话键下的附件:输入框添加、移除、回填、发送后清空都走这里,键由调用方显式给出。
+  setDraftAttachments: (key, updater) => {
+    if (!key) return;
+    const all = get().draftAttachments || {};
+    const current = Array.isArray(all[key]) ? all[key] : [];
+    const next = typeof updater === 'function' ? updater(current) : updater;
+    const list = Array.isArray(next) ? next.filter(Boolean) : [];
+    const map = { ...all };
+    if (list.length) map[key] = list; else delete map[key];
+    set({ draftAttachments: map });
+    writeDraftAttachmentsMirror(key, list);
+  },
+  // 按附件编号改写(上传完成 / 失败、恢复后剔除服务端已不存在的):编号全局唯一,在哪个会话键下找到就改哪一份,
+  // 不看哪个窗格正在显示哪个会话 —— 上传途中切走不会写进别的会话;新会话途中拿到正式编号(迁移)后照样找得到。
+  // fn 返回 null 即移除该项;编号已不在任何一份里(用户已移除或已发送)时什么也不做。
+  patchDraftAttachments: (ids, fn) => {
+    const idSet = ids instanceof Set ? ids : new Set(ids || []);
+    if (!idSet.size) return;
+    const all = get().draftAttachments || {};
+    let map = null;
+    for (const [key, list] of Object.entries(all)) {
+      if (!Array.isArray(list) || !list.some((a) => idSet.has(a?.id))) continue;
+      const next = list.map((a) => (idSet.has(a?.id) ? fn(a) : a)).filter(Boolean);
+      if (!map) map = { ...all };
+      if (next.length) map[key] = next; else delete map[key];
+      writeDraftAttachmentsMirror(key, next);
+    }
+    if (map) set({ draftAttachments: map });
+  },
+  // 新会话拿到正式编号:与文字草稿在同一处迁移(App.jsx 草稿迁移块),内存那份与本地存储镜像一起改到新键下。
+  migrateDraftAttachments: (fromKey, toKey) => {
+    if (!fromKey || !toKey || fromKey === toKey) return;
+    if (draftAttachmentRestores.has(fromKey) && !draftAttachmentRestores.has(toKey)) {
+      draftAttachmentRestores.set(toKey, draftAttachmentRestores.get(fromKey));
+    }
+    const all = get().draftAttachments || {};
+    const moving = Array.isArray(all[fromKey]) ? all[fromKey] : [];
+    if (!moving.length) { moveDraftAttachmentsMirror(fromKey, toKey); return; }
+    const existing = Array.isArray(all[toKey]) ? all[toKey] : [];
+    const seen = new Set(existing.map((a) => a?.id));
+    const merged = [...moving.filter((a) => !seen.has(a?.id)), ...existing];
+    const map = { ...all, [toKey]: merged };
+    delete map[fromKey];
+    set({ draftAttachments: map });
+    writeDraftAttachmentsMirror(toKey, merged);
+    writeDraftAttachmentsMirror(fromKey, []);
+  },
+  // 刷新或重开应用后第一次进入某会话、内存里还没有它的附件时,从本地存储镜像恢复(每个键每次页面运行只读一次)。
+  // 已上传完成的按保存时的样子先放回,再经 POST /api/upload/check 核对,服务端已不存在的剔除;刷新前没上传完成或
+  // 上传失败的不恢复。检查请求失败时附件按原样恢复,恢复不了的只算没上传完成的那些。
+  restoreDraftAttachments: (key) => {
+    if (!key) return Promise.resolve();
+    const known = draftAttachmentRestores.get(key);
+    if (known) return known.promise;
+    const entry = { promise: null, lost: 0, taken: false };
+    draftAttachmentRestores.set(key, entry);
+    entry.promise = (async () => {
+      const all = get().draftAttachments || {};
+      if (Array.isArray(all[key]) && all[key].length) return;
+      const { restorable, unrecoverable } = readDraftAttachmentsMirror(key);
+      entry.lost = unrecoverable;
+      if (!restorable.length) {
+        if (unrecoverable) writeDraftAttachmentsMirror(key, []);
+        return;
+      }
+      const restored = restorable.map((a) => ({ ...a, preview: null, status: 'uploaded', id: newDraftAttachmentId() }));
+      get().setDraftAttachments(key, (prev) => [...restored, ...prev]);
+      const missing = await findMissingUploads(restored.map((a) => a.path));
+      if (!missing || !missing.size) return;
+      const gone = new Set(restored.filter((a) => missing.has(a.path)).map((a) => a.id));
+      get().patchDraftAttachments(gone, () => null);
+      entry.lost += gone.size;
+    })().catch(() => {});
+    return entry.promise;
+  },
+  // 取走某会话「附件未能恢复」的个数(只给一次,之后返回 0)。
+  takeDraftAttachmentRestoreNotice: (key) => {
+    const entry = draftAttachmentRestores.get(key);
+    if (!entry || entry.taken || !entry.lost) return 0;
+    entry.taken = true;
+    return entry.lost;
+  },
   // When enabled, spawn includes `--add-dir $HOME` so Claude can READ any file
   // under the user's home directory by default. Writes/edits still require
   // permission (unless mode is bypassPermissions / acceptEdits).

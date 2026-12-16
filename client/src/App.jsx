@@ -6499,6 +6499,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                   const _dv = localStorage.getItem(`cgui-draft:${_dk0}`);
                   if (_dv) { localStorage.setItem(`cgui-draft:${event.session_id}`, _dv); localStorage.removeItem(`cgui-draft:${_dk0}`); }
                 } catch {}
+                // r247:输入框里还没发出的附件随文字草稿一起迁到正式编号下(状态库内存那份与本地存储镜像);
+                // 迁移时还在上传的,上传完成时按附件编号找到迁移后的那一份写回。
+                useStore.getState().migrateDraftAttachments(_dk0, event.session_id);
                 // 输入历史同迁:draft 期 saveHistoryEntry 写的是 cgui-input-history:draft-<hash> 旧键,
                 // 不迁则首条历史滞留旧键、且会污染该项目下一个 draft 的历史列表。幂等(旧键空则不动)。
                 try {
