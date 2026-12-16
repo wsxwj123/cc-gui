@@ -12,7 +12,7 @@ import { execFileSync } from 'node:child_process';
 
 const {
   checkWorkspacePath, checkFileInsideDir, isWindowsNetworkPath, stripWin32LongPrefix, shouldFollowListedLink, volumeKeyOf,
-  isVolumeStuck, workspaceDirPresent, projectDirNameOf, PATH_GATE_MESSAGES: M,
+  isVolumeStuck, workspaceDirPresent, projectDirNameOf, PATH_GATE_MESSAGES: M, canonicalCwd,
 } = await import('../../server/utils/safe-path.js');
 
 const results = [];
@@ -124,6 +124,20 @@ await check('列工作区:win32 网络形态按存在处理、不碰盘;本机�
   assert.equal(rp.calls.length, 0);
   assert.equal(await workspaceDirPresent(path.join(TMP, 'nope')), false);
   assert.equal(await workspaceDirPresent(W), true);
+});
+
+await check('canonicalCwd:win32 网络形态不取真实路径、只按字面归一(审计后定案第 1 条);其余形态照旧取', async () => {
+  const orig = fs.realpathSync.native;
+  const calls = [];
+  fs.realpathSync.native = (p, ...rest) => { calls.push(p); return orig(p, ...rest); };
+  try {
+    for (const p of ['\\\\host\\share\\P\\', '//host/share/p', '\\\\?\\UNC\\host\\s', '\\\\.\\pipe\\x', '/\\host\\s']) canonicalCwd(p, 'win32');
+    assert.deepEqual(calls, [], '网络形态零取真实路径');
+    assert.equal(canonicalCwd('\\\\Host\\Share\\P\\', 'win32'), '\\\\host\\share\\p');
+    assert.equal(canonicalCwd('//host/share/p', 'win32'), '\\\\host\\share\\p');
+    canonicalCwd(W, 'darwin');
+    assert.equal(calls.length, 1, '非网络形态照旧取真实路径');
+  } finally { fs.realpathSync.native = orig; }
 });
 
 console.log('[③ 错误码]');

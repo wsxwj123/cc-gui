@@ -19,9 +19,13 @@ import { realpath as realpathPromise, lstat as lstatPromise, readdir as readdirP
 export function canonicalCwd(p, platform = process.platform) {
   let s = String(p ?? '').trim();
   if (!s) return '';
+  // r243(审计后定案第 1 条):Windows 网络共享形态不取真实路径(会连到路径里的主机并交出当前用户的网络凭据),只按字面归一。
+  const network = isWindowsNetworkPath(s, platform);
   const stripped = s.replace(/[/\\]+$/, '');
   s = stripped || (s.startsWith('\\') ? '\\' : '/'); // 全部分隔符 = 根,保留根
-  try { s = realpathSync.native(s); } catch { /* 不存在/无权限 → 回落归一化后的原串 */ }
+  if (!network) {
+    try { s = realpathSync.native(s); } catch { /* 不存在/无权限 → 回落归一化后的原串 */ }
+  }
   if (platform === 'win32') s = s.replace(/\//g, '\\').toLowerCase();
   return s;
 }
