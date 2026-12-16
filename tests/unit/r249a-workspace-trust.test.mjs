@@ -55,7 +55,7 @@ test('不是 JSON 对象、projects 或条目不是对象 → CONFIG_UNREADABLE,
 });
 
 test('带 UTF-8 BOM 照常解析', async () => {
-  const { file } = freshConfig(`﻿${JSON.stringify({ a: 1 })}`);
+  const { file } = freshConfig(`${String.fromCharCode(0xFEFF)}${JSON.stringify({ a: 1 })}`);
   await wt.updateClaudeConfig(setRoot('/r'), { configPath: file });
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { a: 1, projects: { '/r': { hasTrustDialogAccepted: true } } });
 });

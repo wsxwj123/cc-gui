@@ -282,7 +282,7 @@ async function readConfigObject(target) {
     if (e?.code === 'ENOENT') return { obj: {}, mode };
     throw new TrustError('CONFIG_UNREADABLE', 409, MESSAGES.CONFIG_UNREADABLE);
   }
-  const t = text.replace(/^﻿/, '');
+  const t = text.replace(/^\uFEFF/, '');
   if (!t.trim()) return { obj: {}, mode };
   let obj;
   try { obj = JSON.parse(t); } catch { throw new TrustError('CONFIG_UNREADABLE', 409, MESSAGES.CONFIG_UNREADABLE); }
