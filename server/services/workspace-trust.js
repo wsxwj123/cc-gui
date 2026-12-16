@@ -285,12 +285,25 @@ async function acquireConfigLock(lockPath) {
       if (e?.code === 'ENOENT') { await fsp.mkdir(path.dirname(lockPath), { recursive: true }); continue; }
       if (e?.code !== 'EEXIST') throw new TrustError('WRITE_FAILED', 500, MESSAGES.WRITE_FAILED);
     }
-    let st = null;
-    try { st = await fsp.stat(lockPath); } catch { continue; } // 刚被放掉:立刻再试
-    if (Date.now() - st.mtimeMs > LOCK_STALE_MS) { try { await fsp.rmdir(lockPath); } catch { /* 别人先清了 */ } continue; }
+    // 每轮没拿到锁都先过超时判断、再等一会儿:旧锁清不掉(普通文件、非空目录、没权限、Windows 上被占用)时不空转、不无限挂起
+    await clearStaleLock(lockPath);
     if (Date.now() - t0 >= LOCK_WAIT_MS) throw new TrustError('CONFIG_LOCKED', 423, MESSAGES.CONFIG_LOCKED);
     await sleep(LOCK_RETRY_MS);
   }
+}
+/**
+ * 清掉修改时间超过 LOCK_STALE_MS 的旧锁。只清空目录(双方的锁都是空目录);普通文件、非空目录与删不掉的都不动,交给上面的
+ * 等待与超时。删之前再取一次状态,与判陈旧时是同一个目录(inode、修改时间都没变)才删:两个清理方前后脚时,后一方不会删掉
+ * 前一方刚建的新锁(前一方清完先等 LOCK_RETRY_MS 才建锁,后一方的复核落在这段间隔里)。
+ */
+async function clearStaleLock(lockPath) {
+  let st;
+  try { st = await fsp.lstat(lockPath); } catch { return; } // 刚被放掉
+  if (!st.isDirectory() || Date.now() - st.mtimeMs <= LOCK_STALE_MS) return;
+  let again;
+  try { again = await fsp.lstat(lockPath); } catch { return; }
+  if (again.ino !== st.ino || again.mtimeMs !== st.mtimeMs) return;
+  try { await fsp.rmdir(lockPath); } catch { /* 非空、没权限、被占用或别人先清了:不动 */ }
 }
 /** 配置路径是链接时取它指向的文件(链接本身保留);悬空链接取链接目标;不是链接取自身。 */
 async function configTarget(configPath) {
