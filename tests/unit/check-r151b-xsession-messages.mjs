@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import net from 'node:net';
 import { registerR151bSdkStub } from './helpers/r151b-sdk-stub.mjs';
+import { pretrustInProcess } from './helpers/pretrust.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'cgui-r151b-xsmsg-')));
 const HOME = join(TMP, 'home');
@@ -49,11 +50,12 @@ const wsMsgs = [];
 clients.add({ readyState: 1, send: (s) => wsMsgs.push(JSON.parse(s)) });
 
 let seq = 0;
-function seed(firstPrompt) {
+async function seed(firstPrompt) {
   seq += 1;
   const sid = randomUUID();
   const cwd = join(WS, `proj-${seq}`);
   mkdirSync(cwd, { recursive: true });
+  await pretrustInProcess(cwd); // r249a:夹具工作区预先信任(起命令行要求工作区已信任)
   const proj = join(HOME, '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
   mkdirSync(proj, { recursive: true });
   const t = Date.now() - seq * 1000;
@@ -121,9 +123,9 @@ const send = async (body, to, fromSessionId) => {
 };
 
 try {
-  const A = seed('来源会话甲');
-  const B = seed('目标会话乙');
-  const C = seed('目标会话丙');
+  const A = await seed('来源会话甲');
+  const B = await seed('目标会话乙');
+  const C = await seed('目标会话丙');
 
   // ── ① 总开关关:只有 /chat 入口钩子;两个新字段都没带 = 与改动前相同 ──────────────────────────
   eq(code(await get(`/xsession/messages?sessionId=${B.sid}`)), [409, 'XS_DISABLED'], '关:收件列表 409');
@@ -273,7 +275,7 @@ try {
   ok((await get(`/xsession/messages?sessionId=${C.sid}`)).body.messages.every((m) => m.status !== 'dismissed'), '默认不含 dismissed');
 
   // ── ⑨ 处理中关掉总开关:回合钩子留到结算;停止 → pending / interrupted ───────────────────────────────
-  const D = seed('目标会话丁');
+  const D = await seed('目标会话丁');
   const [mHold] = await send('MAKE-HOLD 等停止', [D.sid]);
   r = await post('/chat', { cwd: D.cwd, sessionId: D.sid, prompt: 'x', keepAlive: true, xsMessageId: mHold.id, xsToken: await claim(mHold.id) });
   eq(r.status, 200, '兑换(会一直跑)');
