@@ -483,48 +483,69 @@ async function registeredNames(projectsDir, platform) {
 // 可能被回退裁得只剩摘要行)。都取不到时 null:列工作区另按目录名有损回落,门禁不认。
 export const REGISTERED_CWD_PROBE_MAX = 10;
 
-/** projects/<目录名>/.cgui-meta.json 里登记的 cwd;没有、读不了、不是非空字符串时 null。 */
-export async function readSidecarCwd(projectDir) {
+// 创建时间(毫秒,门禁第 ④ 条用):birthtimeMs;取不到(0 或不是有限数,Linux 上部分文件系统如此)时用 ctimeMs;都取不到 null。
+function createdAtMs(st) {
+  if (Number.isFinite(st?.birthtimeMs) && st.birthtimeMs > 0) return st.birthtimeMs;
+  return Number.isFinite(st?.ctimeMs) && st.ctimeMs > 0 ? st.ctimeMs : null;
+}
+
+// projects/<目录名>/.cgui-meta.json 的登记 { cwd, addedAt }:cwd 没有、读不了、不是非空字符串时整份 null;
+// addedAt 是添加工作区时写入的毫秒时间戳(settings.js 写 Date.now()),不是有限数时 null。
+async function readSidecarMeta(projectDir) {
   try {
     const meta = JSON.parse(await readFilePromise(join(projectDir, '.cgui-meta.json'), 'utf-8'));
-    return typeof meta?.cwd === 'string' && meta.cwd ? meta.cwd : null;
+    if (typeof meta?.cwd !== 'string' || !meta.cwd) return null;
+    return { cwd: meta.cwd, addedAt: Number.isFinite(meta.addedAt) ? meta.addedAt : null };
   } catch {
     return null;
   }
 }
 
+/** projects/<目录名>/.cgui-meta.json 里登记的 cwd;没有、读不了、不是非空字符串时 null。 */
+export async function readSidecarCwd(projectDir) {
+  return (await readSidecarMeta(projectDir))?.cwd ?? null;
+}
+
 /**
  * 登记的完整路径。newestSessionFiles():按修改时间新 → 旧排好的会话文件名(只在没有 .cgui-meta.json 时调用);
  * cwdOfSession(文件名):该会话记录开头的 cwd(取不到为 null,出错按取不到)。
- * 返回 { cwd, sidecarCwd };sidecarCwd 只在登记来自 .cgui-meta.json 时非空。
+ * 返回 { cwd, sidecarCwd, addedAt, sessionFile }:sidecarCwd、addedAt 只在登记来自 .cgui-meta.json 时非空(addedAt 见 readSidecarMeta);
+ * sessionFile 只在登记来自会话记录时非空,是提供 cwd 的那个会话文件名(门禁取它的创建时间作登记时间)。
  */
 export async function registeredCwdOf(projectDir, { newestSessionFiles, cwdOfSession }) {
-  const sidecarCwd = await readSidecarCwd(projectDir);
-  if (sidecarCwd) return { cwd: sidecarCwd, sidecarCwd };
+  const sidecar = await readSidecarMeta(projectDir);
+  if (sidecar) return { cwd: sidecar.cwd, sidecarCwd: sidecar.cwd, addedAt: sidecar.addedAt, sessionFile: null };
   for (const f of (await newestSessionFiles()).slice(0, REGISTERED_CWD_PROBE_MAX)) {
     let cwd = null;
     try { cwd = await cwdOfSession(f); } catch { /* 读不了的记录跳过 */ }
-    if (typeof cwd === 'string' && cwd) return { cwd, sidecarCwd: null };
+    if (typeof cwd === 'string' && cwd) return { cwd, sidecarCwd: null, addedAt: null, sessionFile: f };
   }
-  return { cwd: null, sidecarCwd: null };
+  return { cwd: null, sidecarCwd: null, addedAt: null, sessionFile: null };
 }
 
-// 门禁用:直接读盘取登记的完整路径(列工作区走画像缓存;门禁这一支只在上级本身是链接时才走到,不接缓存)。
-async function registeredCwdOnDisk(projectDir) {
-  const { cwd } = await registeredCwdOf(projectDir, {
+// 门禁用:直接读盘取登记的完整路径与登记时间 { cwd, registeredAtMs }(列工作区走画像缓存;门禁这一支只在上级本身是链接时才走到,
+// 不接缓存)。登记时间:来自 .cgui-meta.json 的取它的 addedAt;来自会话记录的取提供 cwd 的那个会话文件的创建时间;取不到 null。
+async function registeredRecordOnDisk(projectDir) {
+  const createdAt = new Map(); // 会话文件名 → 创建时间
+  const { cwd, sidecarCwd, addedAt, sessionFile } = await registeredCwdOf(projectDir, {
     newestSessionFiles: async () => {
       let names = [];
       try { names = (await readdirPromise(projectDir)).filter((f) => f.endsWith('.jsonl')); } catch { /* 读不了按没有会话 */ }
       const timed = [];
       for (const f of names) {
-        try { timed.push({ f, t: (await statPromise(join(projectDir, f))).mtimeMs }); } catch { /* 跳过 */ }
+        try {
+          const st = await statPromise(join(projectDir, f));
+          timed.push({ f, t: st.mtimeMs });
+          createdAt.set(f, createdAtMs(st));
+        } catch { /* 跳过 */ }
       }
       return timed.sort((a, b) => b.t - a.t).map((x) => x.f);
     },
     cwdOfSession: async (f) => (await parseJsonl(join(projectDir, f), { limit: 10 }))
       .find((r) => typeof r?.cwd === 'string' && r.cwd)?.cwd || null,
   });
-  return cwd;
+  const registeredAtMs = sidecarCwd ? addedAt : (sessionFile ? createdAt.get(sessionFile) ?? null : null);
+  return { cwd, registeredAtMs };
 }
 
 /**
@@ -538,8 +559,9 @@ async function registeredCwdOnDisk(projectDir) {
  *   timeoutMs        整次判定共用的期限(默认 5 秒),超时 504。
  *   platform、realpathOf、lstatOf、home、projectsDir、uploadDir 仅供单测注入。
  * 放行条件只看真实路径 real:在家目录或家目录的真实路径内;或(allowUploadDir)在上传目录内;或 real 本身或其上级已登记;或字面
- * 路径的某个已登记上级(由近及远)本身是链接或联接点、完整路径与登记记录一致、真实路径包含 real 且不是根、不涉及家目录与 projects
- * 目录(以链接为根、按链接路径登记的工作区,见函数末尾的说明)。「已登记」= 按命令行规则换算的目录名在 ~/.claude/projects 下存在
+ * 路径的某个已登记上级(由近及远)本身是链接或联接点、完整路径与登记记录一致、
+ * 链接本身不晚于登记时创建、真实路径包含 real 且不是根、不涉及家目录与 projects 目录(以链接为根、按链接路径登记的工作区,
+ * 见函数末尾的说明)。「已登记」= 按命令行规则换算的目录名在 ~/.claude/projects 下存在
  * (比较目录名,换算有损;real 本身或其上级按目录名判定的撞名局限沿用现状);macOS 与 Windows 不分大小写;文件系统根不算。
  * 取真实路径因权限失败(EACCES、EPERM)被拒时照样是 400 UNRESOLVED「路径无法解析」,结果另带 errorKind:'ACCESS_DENIED'(错误类别,
  * 不含系统错误原文)。分叉点 8549e65a0 上对这类失败回 no-disk-access(授权提示 +「打开设置」)的 git 状态与 git 初始化据此回原来
@@ -607,10 +629,16 @@ export async function checkWorkspacePath(input, {
   // 目录名换算有损,撞名的链接能借这一支让门禁对它指向的任意目录放行(审计重要 1),目录名命中之后还要同时满足(按代价由低到高判):
   //   ① 上级本身是符号链接或联接点(lstat);
   //   ③ 它的真实路径包含 real,且不是文件系统根或盘符根,不等于也不包含家目录(含家目录的真实路径),不包含 projects 目录(含真实路径);
-  //   ② 它的完整路径与登记记录一致(registeredCwdOf:.cgui-meta.json 或会话记录开头的 cwd;macOS、Windows 不分大小写)。
-  const comparable = (p) => {
-    const s = pathModule.resolve(platform === 'win32' ? stripWin32LongPrefix(p) : p);
-    return platform === 'darwin' ? s.normalize('NFC') : s;
+  //   ② 它的完整路径与登记记录一致(registeredCwdOf:.cgui-meta.json 或会话记录开头的 cwd;macOS、Windows 不分大小写);
+  //   ④ 链接本身的创建时间(lstat 的 birthtimeMs,取不到用 ctimeMs)不晚于登记时间(.cgui-meta.json 的 addedAt;按会话记录登记的取
+  //      该会话文件的创建时间),按毫秒比:挡住「先登记真实目录、之后仓库把它换成链接」(复审重要 1;git 不保留时间戳,拉取下来的链接
+  //      总是新建的)。已知局限:能保留创建时间的解包方式可把链接时间往前拨;合法的「先登记、后把目录搬走换成链接」也被拒(同本轮之前,403)。
+  const exactForm = (p) => pathModule.resolve(platform === 'win32' ? stripWin32LongPrefix(p) : p);
+  const foldForm = (s) => (platform === 'darwin' ? s.normalize('NFC') : s);
+  const sameRegisteredPath = async (registered, cur) => {
+    const a = exactForm(registered); const b = exactForm(cur);
+    if (a === b) return true;
+    return samePathText(foldForm(a), foldForm(b), platform);
   };
   let projectsReal; // 惰性取一次:undefined 未取 | null 取不到 | 字符串
   const linkRootVerdict = async (cur, names) => {
@@ -630,10 +658,15 @@ export async function checkWorkspacePath(input, {
       projectsReal = pr.real ? realOf(pr.real) : null;
     }
     if (projectsReal && inside(projectsReal, rootReal)) return 'SKIP';
+    const linkCreatedAt = createdAtMs(own);
+    if (linkCreatedAt === null) return 'SKIP';
     for (const name of names) {
-      const cwd = await settleWithin(() => registeredCwdOnDisk(join(projectsDir, name)), left());
-      if (cwd === REALPATH_TIMED_OUT) return 'TIMEOUT';
-      if (typeof cwd === 'string' && pathModule.isAbsolute(cwd) && samePathText(comparable(cwd), comparable(cur), platform)) return 'PASS';
+      const rec = await settleWithin(() => registeredRecordOnDisk(join(projectsDir, name)), left());
+      if (rec === REALPATH_TIMED_OUT) return 'TIMEOUT';
+      if (typeof rec?.cwd !== 'string' || !pathModule.isAbsolute(rec.cwd)) continue;
+      const same = await sameRegisteredPath(rec.cwd, cur);
+      if (same === 'TIMEOUT') return 'TIMEOUT';
+      if (same && Number.isFinite(rec.registeredAtMs) && Math.floor(linkCreatedAt) <= Math.floor(rec.registeredAtMs)) return 'PASS';
     }
     return 'SKIP';
   };

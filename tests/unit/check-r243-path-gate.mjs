@@ -35,9 +35,10 @@ const registerWithSession = (p, cwd = p) => {
   fs.writeFileSync(path.join(d, 'a.jsonl'), `${JSON.stringify({ type: 'summary', summary: 's' })}\n${JSON.stringify({ type: 'user', cwd, sessionId: 's' })}\n`);
   return d;
 };
-const registerWithSidecar = (p, cwd = p) => {
+// addedAt 同添加工作区写入的毫秒时间戳(复审后定案第 1 条:链接本身须不晚于它创建)。
+const registerWithSidecar = (p, cwd = p, addedAt = Date.now()) => {
   const d = register(p);
-  fs.writeFileSync(path.join(d, '.cgui-meta.json'), JSON.stringify({ cwd }));
+  fs.writeFileSync(path.join(d, '.cgui-meta.json'), JSON.stringify({ cwd, addedAt }));
   return d;
 };
 mk(PROJECTS); mk(path.join(O, 'dc')); fs.writeFileSync(path.join(O, 't.md'), 'orig');
@@ -120,6 +121,28 @@ await check('② 按 .cgui-meta.json 登记的链接根放行(完整路径不分
   fs.rmSync(path.join(d, '.cgui-meta.json'));
   denied(await g(R3), 403, 'LINK_OUTSIDE', M.link);
 });
+await check('④ 先登记真实目录、之后换成指向家目录外目录的链接:sidecar 与会话记录两种登记都 403(读与新建);先有链接再登记放行(复审重要 1)', async () => {
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const OUT = mk(path.join(TMP, 'out4')); fs.writeFileSync(path.join(OUT, 's.txt'), 's');
+  // 先登记真实目录:sidecar 的 addedAt 写成 1 分钟前;会话记录用 utimes 往前拨 1 分钟(macOS 上创建时间随修改时间前移),再隔 30 毫秒换成链接。
+  const S1 = mk(path.join(TMP, 'swap-sidecar')); registerWithSidecar(S1, S1, Date.now() - 60_000);
+  const S2 = mk(path.join(TMP, 'swap-session')); const f2 = path.join(registerWithSession(S2), 'a.jsonl');
+  const past = new Date(Date.now() - 60_000); fs.utimesSync(f2, past, past);
+  await wait(30);
+  for (const s of [S1, S2]) { fs.rmSync(s, { recursive: true }); fs.symlinkSync(OUT, s); }
+  for (const s of [S1, S2]) {
+    denied(await g(path.join(s, 's.txt')), 403, 'LINK_OUTSIDE', M.link);
+    denied(await g(path.join(s, 'new.txt'), { mustExist: false }), 403, 'LINK_OUTSIDE', M.link);
+  }
+  // 先有链接、隔 30 毫秒再登记(addedAt 取登记当时;会话文件新建):放行
+  const PRE1 = path.join(TMP, 'pre-sidecar'); const PRE2 = path.join(TMP, 'pre-session');
+  fs.symlinkSync(OUT, PRE1); fs.symlinkSync(OUT, PRE2);
+  await wait(30);
+  registerWithSidecar(PRE1); registerWithSession(PRE2);
+  for (const s of [PRE1, PRE2]) {
+    assert.deepEqual(await g(path.join(s, 's.txt')), { ok: true, real: path.join(OUT, 's.txt'), lexical: path.join(s, 's.txt') });
+  }
+});
 await check('win32 注入:按字面路径登记的联接点 D:\\j → E:\\proj 放行(登记记录大小写不同);撞名联接点 D:\\a-b 指向盘符根或别的目录 403', async () => {
   const P2 = mk(path.join(TMP, 'projects-win'));
   const seed = (p, cwd) => fs.writeFileSync(path.join(mk(path.join(P2, projectDirNameOf(p, 'win32'))), 'a.jsonl'), `${JSON.stringify({ type: 'user', cwd })}\n`);
@@ -130,7 +153,8 @@ await check('win32 注入:按字面路径登记的联接点 D:\\j → E:\\proj �
     if (p.startsWith('C:\\Users\\me')) return p;
     throw Object.assign(new Error('nf'), { code: 'ENOENT' });
   };
-  const lstatOf = async (p) => ({ isSymbolicLink: () => p === 'D:\\j' || p === 'D:\\a-b' });
+  // 联接点的创建时间早于登记(会话文件此刻新建),满足第 ④ 条。
+  const lstatOf = async (p) => ({ isSymbolicLink: () => p === 'D:\\j' || p === 'D:\\a-b', birthtimeMs: 1, ctimeMs: 1 });
   const opt = { platform: 'win32', realpathOf, lstatOf, home: 'C:\\Users\\me', projectsDir: P2 };
   assert.deepEqual(await checkWorkspacePath('D:\\j\\sub', opt), { ok: true, real: 'E:\\proj\\sub', lexical: 'D:\\j\\sub' });
   denied(await checkWorkspacePath('D:\\a-b\\x', opt), 403, 'LINK_OUTSIDE', M.link);
