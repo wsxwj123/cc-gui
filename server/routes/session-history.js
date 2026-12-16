@@ -15,7 +15,8 @@ import { randomUUID, randomBytes, createHash } from 'crypto';
 import { mkdirSync, rmSync, existsSync } from 'fs';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { homedir, tmpdir } from 'os';
+import { homedir } from 'os';
+import { ownDir } from '../utils/own-empty-dir.js';
 import { isLocalReq, requestHostname } from '../services/auth.js';
 import { findSessionFile, getSessionMessages as readHistoryView, readCurrentBranch, liveRewindPointOf, isSessionIdShape } from '../services/session-reader.js';
 import { withSessionOp } from '../services/session-op-lock.js';
@@ -606,8 +607,11 @@ function generateSegmentSummary(segment, model) {
   const prompt = `请把下面 <对话></对话> 标签内的一段开发对话压缩成一份信息保全的中文摘要。要求:\n- 保留:任务目标、关键决策与理由、涉及的文件路径与函数名、已完成/未完成事项、重要结论与数据、用户明确的要求与偏好。\n- 省略:寒暄、重复内容、工具调用的过程细节。\n- 用条目式陈述,直接输出摘要本身,不加任何前言或解释。\n\n<对话>\n${transcript}\n</对话>`;
   return new Promise((resolve) => {
     let proc;
-    // 每次请求用唯一子目录(同 /chat/title):并发压缩共用固定 cwd 会互相污染。
-    const compactCwd = join(tmpdir(), 'cgui-compact', `${process.pid}-${randomUUID()}`);
+    // 每次请求用唯一子目录(同 /chat/title):并发压缩共用固定 cwd 会互相污染。父目录 ~/.claude-gui/compact 须是本人的目录、
+    // 不是链接、权限 0700(utils/own-empty-dir.js);以前放系统临时目录下的固定名字 cgui-compact,多人共用的 /tmp 里别的本机
+    // 用户可以预先建好它(r249a 安全复审建议 2)。父目录不可用时按摘要拿不到处理。
+    let compactCwd;
+    try { compactCwd = join(ownDir('compact'), `${process.pid}-${randomUUID()}`); } catch { return resolve(''); }
     const cleanup = () => { try { rmSync(compactCwd, { recursive: true, force: true }); } catch {} };
     try {
       const args = ['-p', '--permission-mode', 'plan', '--no-session-persistence'];

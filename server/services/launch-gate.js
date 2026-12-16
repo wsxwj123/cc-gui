@@ -35,16 +35,15 @@ const inside = (child, parent) => {
   return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel));
 };
 /**
- * 属 CC-GUI 自有目录:~/.claude-gui 之下,或 CC-GUI 在系统临时目录里自建的两处(整理摘要 cgui-compact、官方能力查询
- * cgui-official-query;后者见 utils/cli-official.js)。按真实路径比较。
+ * 属 CC-GUI 自有目录:~/.claude-gui 之下(自有空目录 native-catalog、整理摘要 compact、官方能力查询 official-query 等)。
+ * 按真实路径比较。系统临时目录里的固定名字不算:多人共用的 /tmp 里别的本机用户可以预先建好(r249a 安全复审建议 2;
+ * 整理摘要与官方能力查询已挪到 ~/.claude-gui 下)。
  */
 export function isOwnDir(cwd) {
   const real = typeof cwd === 'string' && cwd ? realOrNull(cwd) : null;
   if (!real) return false;
-  const roots = [path.join(os.homedir(), '.claude-gui')];
-  const tmp = realOrNull(os.tmpdir());
-  if (tmp) roots.push(path.join(tmp, 'cgui-compact'), path.join(tmp, 'cgui-official-query'));
-  return roots.some((r) => { const rr = realOrNull(r); return !!rr && inside(real, rr); });
+  const own = realOrNull(path.join(os.homedir(), '.claude-gui'));
+  return !!own && inside(real, own);
 }
 
 /** 起命令行前的同步检查:工作目录已信任(本次运行已判定过)或属 CC-GUI 自有目录,否则抛 WORKSPACE_NOT_TRUSTED。 */

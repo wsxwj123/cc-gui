@@ -11,14 +11,14 @@ import path from 'node:path';
 const currentUid = () => (typeof process.getuid === 'function' ? process.getuid() : null);
 
 /**
- * 建好并校验 <home>/.claude-gui/native-catalog:是目录、不是链接、属主是当前用户,权限位多于 0700 时收紧
+ * 建好并校验 <home>/.claude-gui/<name>:是目录、不是链接、属主是当前用户,权限位多于 0700 时收紧
  * (Windows 跳过属主与权限位)。以前放系统临时目录下的固定名字:Linux 上 /tmp 多人共用,别的本机用户可以预置
- * .claude/settings.json(AUTO-SECURITY-1 第 2 条)。不合格时抛 code 为 OWN_DIR_UNAVAILABLE 的错误,调用方按起不了进程
- * 处理,不换别的目录、不退回后端当前目录。
+ * .claude/settings.json(AUTO-SECURITY-1 第 2 条;整理摘要 compact、官方能力查询 official-query 两处见 r249a 安全复审建议 2)。
+ * 不合格时抛 code 为 OWN_DIR_UNAVAILABLE 的错误,调用方按起不了进程处理,不换别的目录、不退回后端当前目录。
  */
-export function prepareOwnEmptyDir(home = os.homedir(), { platform = process.platform, getuid = currentUid } = {}) {
+export function prepareOwnDir(home, name, { platform = process.platform, getuid = currentUid } = {}) {
   const unavailable = () => Object.assign(new Error('CC-GUI 自有空目录不可用:它必须是当前用户自己的目录,不能是链接'), { code: 'OWN_DIR_UNAVAILABLE' });
-  const dir = path.join(home, '.claude-gui', 'native-catalog');
+  const dir = path.join(home, '.claude-gui', name);
   try { mkdirSync(path.dirname(dir), { recursive: true }); } catch { /* 下面按 lstat 判 */ }
   try { mkdirSync(dir, { mode: 0o700 }); } catch { /* 已存在或建不了:下面按 lstat 判 */ }
   let st;
@@ -34,7 +34,17 @@ export function prepareOwnEmptyDir(home = os.homedir(), { platform = process.pla
   return dir;
 }
 
+/** <home>/.claude-gui/native-catalog:不带工作区的命令行调用所在的空目录。 */
+export function prepareOwnEmptyDir(home = os.homedir(), opts = {}) {
+  return prepareOwnDir(home, 'native-catalog', opts);
+}
+
 /** 当前家目录下的 CC-GUI 自有空目录(每次调用都重新校验);不可用时抛 OWN_DIR_UNAVAILABLE。 */
 export function ownEmptyDir() {
   return prepareOwnEmptyDir(os.homedir());
+}
+
+/** 当前家目录下的 CC-GUI 自有目录 ~/.claude-gui/<name>(每次调用都重新校验,规则同上);不可用时抛 OWN_DIR_UNAVAILABLE。 */
+export function ownDir(name) {
+  return prepareOwnDir(os.homedir(), name);
 }

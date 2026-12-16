@@ -153,6 +153,34 @@ test('起命令行的统一检查:未信任目录抛 WORKSPACE_NOT_TRUSTED,CC-GU
   assert.doesNotThrow(() => gate.assertCliCwd(own.cwd));
 });
 
+test('自有目录只认 ~/.claude-gui 之下(安全复审建议 2):整理摘要、官方能力查询的工作目录建在这里且为 0700;系统临时目录里的旧固定名字不算', async () => {
+  const { ownDir } = await import('../../server/utils/own-empty-dir.js');
+  for (const name of ['compact', 'official-query']) {
+    const d = ownDir(name);
+    assert.equal(d, path.join(os.homedir(), '.claude-gui', name));
+    assert.equal(fs.lstatSync(d).isDirectory(), true, name);
+    if (process.platform !== 'win32') assert.equal(fs.statSync(d).mode & 0o777, 0o700, name);
+    assert.equal(gate.isOwnDir(d), true, name);
+    assert.doesNotThrow(() => gate.assertCliCwd(path.join(d)));
+  }
+  // 系统临时目录换成用例自己的目录,在里面预先建好以前的两个固定名字(模拟别的本机用户抢先建好)
+  const saved = Object.fromEntries(['TMPDIR', 'TMP', 'TEMP'].map((k) => [k, process.env[k]]));
+  const shared = path.join(root, 'shared-tmp');
+  for (const k of Object.keys(saved)) process.env[k] = shared;
+  try {
+    for (const name of ['cgui-compact', 'cgui-official-query']) {
+      const d = path.join(os.tmpdir(), name);
+      assert.ok(d.startsWith(shared), d);
+      fs.mkdirSync(path.join(d, 'x'), { recursive: true });
+      assert.equal(gate.isOwnDir(d), false, name);
+      assert.equal(gate.isOwnDir(path.join(d, 'x')), false, name);
+      assert.throws(() => gate.assertCliCwd(path.join(d, 'x')), (e) => e.code === 'WORKSPACE_NOT_TRUSTED', name);
+    }
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
 test('快照:登记过的工作目录按真实路径收录,家目录不收', async () => {
   const home = path.join(root, 'snap-home');
   const projects = path.join(home, '.claude', 'projects');
