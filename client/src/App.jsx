@@ -7162,11 +7162,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             // 里的子工具永远转圈(即使监控显示子代理已完成)。路由到 agent store 配对。
             if (event.parent_tool_use_id) {
               const aStore = useStore.getState();
-              for (const block of (Array.isArray(event.message.content) ? event.message.content : [])) {
+              // r244:被转到后台的命令与主对话同一认法(tool_use_result 是整条消息的,只有一个工具结果时才读),
+              // 子代理页面的命令卡同样显示「已移到后台」(读历史时服务端已带这两个字段,实时与历史一致)。
+              const _aContent = Array.isArray(event.message.content) ? event.message.content : [];
+              const _aTur = _aContent.filter((b) => b && b.type === 'tool_result').length === 1 ? event.tool_use_result : null;
+              const _aMoved = isMovedToBackground(_aTur)
+                ? { movedToBackground: true, bgTaskId: typeof _aTur.backgroundTaskId === 'string' ? _aTur.backgroundTaskId : null }
+                : {};
+              for (const block of _aContent) {
                 if (block.type === 'tool_result') {
                   // r226:与主对话同一个出口(带 images),子代理视图里的工具卡才能出图;以前这里只取了文字。
                   aStore.updateAgentTool(event.parent_tool_use_id, block.tool_use_id, {
-                    result: toolResultFromBlock(block),
+                    result: { ...toolResultFromBlock(block), ..._aMoved },
                   });
                   // D7:子代理内部后台任务的 shellId / .output 路径也在这条回执里(与顶层同格式)。
                   // 不取就没有 outputPath → 监控区的 bgList 过滤掉它 → 依旧看不见也停不掉。
