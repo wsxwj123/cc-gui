@@ -6,11 +6,12 @@
 // 另:disabled-mcp.json 读不出时被当 {},下一次禁用把此前所有禁用项冲掉 —— 修好后应拒写并报错。
 //
 // 做法:PATH 前挂一个假 claude,按本机 CLI 2.1.293 实抓的形态模拟 `mcp get / remove / add / add-json / list`,
-// 真实读写临时 HOME 下的 ~/.claude.json(user 顶层 mcpServers;local 记在 projects[cwd].mcpServers),并把
+// 真实读写临时 HOME 下的 ~/.claude.json(user 顶层 mcpServers;local 记在 projects[cwd].mcpServers,cwd 是假 claude
+// 自己的工作目录),并把
 // 每次 argv 记进日志。断言只看"往返前后 ~/.claude.json 里该条目是否深度相等、仍在原 scope",不绑定
 // 实现走 add 还是 add-json。express 挂 mcp 路由,端口 6700–6999。
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { isolateHome, writeFakeCommand, listenInRange, makeChecker } from './r145-helpers/common.mjs';
@@ -18,8 +19,11 @@ import { isolateHome, writeFakeCommand, listenInRange, makeChecker } from './r14
 const { home, bin, cleanup } = isolateHome('f2');
 const PROJ = join(home, 'proj');
 mkdirSync(PROJ, { recursive: true });
+// 后端进程的工作目录故意放在别处:r249a 起 `claude mcp` 子命令固定在 CC-GUI 自有空目录起,local 记在 projects[该目录]
+// 之下,被测代码也须按该目录读,不按本进程的工作目录读(r249a 主会话定案:全局 MCP 面板的 local 与 project 读写对同一个目录)。
 process.chdir(PROJ);
-const CWD = process.cwd(); // 物理路径(macOS 上 /var → /private/var),假 claude 与被测代码看到的是同一个
+const { ownEmptyDir } = await import('../../server/services/launch-gate.js');
+const CWD = realpathSync(ownEmptyDir()); // 物理路径(macOS 上 /var → /private/var),假 claude 的 process.cwd() 与被测代码看到的是同一个
 const CLAUDE_JSON = join(home, '.claude.json');
 const DISABLED = join(home, '.claude', 'gui', 'disabled-mcp.json');
 const LOG = join(home, 'fake-claude.log');

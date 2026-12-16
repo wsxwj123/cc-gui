@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { readFile, readdir, stat, writeFile, mkdir } from 'fs/promises';
+import { readFile, readdir, stat, writeFile, mkdir, realpath } from 'fs/promises';
 import { join, dirname, win32 as winPath } from 'path';
 import { existsSync, readdirSync } from 'fs';
 import { homedir } from 'os';
@@ -772,18 +772,22 @@ function parseEnvFromDetails(details) {
 
 // r145 F2:禁用前取 CLI 落盘的原条目(args 数组边界、env、headers 及其它字段全保真),启用时
 // `claude mcp add-json` 原样写回。只认 CLI 的真实落点:user = ~/.claude.json 顶层 mcpServers;
-// local = ~/.claude.json 的 projects[cwd].mcpServers;project = <cwd>/.mcp.json。cwd 与 `claude mcp
-// get / remove` 子进程同源(runClaude 不设 cwd,继承本进程)。读不到返回 null → 回落解析 get 文本。
+// local = ~/.claude.json 的 projects[目录].mcpServers;project = <目录>/.mcp.json。目录与 `claude mcp
+// get / remove` 子进程同源:r249a 起 runClaude 固定在 CC-GUI 自有空目录起,这里也按它读(取真实路径,子进程的工作
+// 目录就是真实路径)。不按后端进程的工作目录读:正式版那里是应用包内目录,以 npm 包方式启动时是启动处,都与子命令
+// 所在目录不同,读写对不上。读不到返回 null → 回落解析 get 文本。
 async function readMcpEntryForScope(name, scope) {
   const asEntry = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null);
   try {
+    const own = ownEmptyDir();
+    const dir = await realpath(own).catch(() => own);
     if (scope === 'project') {
-      return asEntry(JSON.parse(await readFile(join(process.cwd(), '.mcp.json'), 'utf-8'))?.mcpServers?.[name]);
+      return asEntry(JSON.parse(await readFile(join(dir, '.mcp.json'), 'utf-8'))?.mcpServers?.[name]);
     }
     const j = JSON.parse(await readFile(join(homedir(), '.claude.json'), 'utf-8'));
     if (scope === 'user') return asEntry(j?.mcpServers?.[name]);
-    if (scope === 'local') return asEntry(j?.projects?.[process.cwd()]?.mcpServers?.[name]);
-  } catch { /* 读不到就回落文本解析 */ }
+    if (scope === 'local') return asEntry(j?.projects?.[dir]?.mcpServers?.[name]);
+  } catch { /* 读不到(含自有空目录不可用)就回落文本解析 */ }
   return null;
 }
 
