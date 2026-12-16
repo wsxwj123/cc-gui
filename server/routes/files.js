@@ -157,12 +157,13 @@ router.get('/files/list', async (req, res) => {
         // r243:子项是链接时,Windows 上目标是网络共享形态就不跟随(stat 会连到路径里的主机),按链接项返回;
         // 其余照旧 stat 取类型与大小(只取元数据,打开该子项仍过门禁)。
         // readlink 失败时(Windows 上 readdir 把所有重解析点都报成链接,OneDrive 按需文件、去重文件等读不出目标)同样不跟随、
-        // 不丢弃,按 lstat 结果返回链接项(r243 审计后定案第 3 条)。
+        // 不丢弃,按 lstat 结果返回链接项(r243 审计后定案第 3 条)。isDir 取 lstat 的 isDirectory():真链接的 lstat 报链接、为 false;
+        // 读不出目标的重解析点(OneDrive 只在云端的文件夹等)lstat 照实报目录,界面上能点进去(复审后定案第 3 条)。
         if (e.isSymbolicLink()) {
           const target = await readlink(full).catch(() => null);
           if (target === null || !shouldFollowListedLink(target, platform())) {
             const ls = await lstat(full);
-            entries.push({ name: e.name, path: full, isDir: false, isLink: true, size: ls.size, mtimeMs: ls.mtimeMs });
+            entries.push({ name: e.name, path: full, isDir: ls.isDirectory(), isLink: true, size: ls.size, mtimeMs: ls.mtimeMs });
             continue;
           }
         }

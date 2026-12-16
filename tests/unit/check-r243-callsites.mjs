@@ -83,28 +83,37 @@ await check('files/list:W/lnk 403 链接越界;以链接为根的工作区 R 与
   assert.deepEqual(top.body.entries.map((e) => e.name).sort(), ['sub', 'w2.txt']);
   assert.equal((await call('GET', `/files/list?path=${q(path.join(R, 'sub'))}`)).status, 200);
 });
-await check('files/list:子项 readlink 失败(Windows 的 OneDrive 按需文件等重解析点)按 lstat 返回链接项,不跟随、不丢弃(审计后定案第 3 条)', async () => {
+await check('files/list:子项 readlink 失败(Windows 的 OneDrive 按需文件等重解析点)按 lstat 返回链接项,不跟随、不丢弃(审计后定案第 3 条);isDir 取 lstat 的 isDirectory()(复审后定案第 3 条)', async () => {
   const W7 = mk(path.join(TMP, 'w7')); register(W7);
   fs.writeFileSync(path.join(W7, 'plain.txt'), 'p');
   fs.symlinkSync(path.join(W7, 'plain.txt'), path.join(W7, 'odd'));
+  // oddDir:readdir 报链接、读不出目标、lstat 报目录(模拟 Windows 上只在云端的 OneDrive 文件夹:lstat 对非链接的重解析点照实报类型)。
+  mk(path.join(W7, 'd')); fs.symlinkSync(path.join(W7, 'd'), path.join(W7, 'oddDir'));
   const { syncBuiltinESMExports } = await import('node:module');
   const orig = fs.promises.readlink;
+  const origLstat = fs.promises.lstat;
   let stubCalls = 0;
+  const unreadable = (p) => String(p).endsWith(`${path.sep}odd`) || String(p).endsWith(`${path.sep}oddDir`);
   fs.promises.readlink = async (p, ...rest) => {
-    if (String(p).endsWith(`${path.sep}odd`)) { stubCalls += 1; throw Object.assign(new Error('reparse point'), { code: 'EINVAL' }); }
+    if (unreadable(p)) { stubCalls += 1; throw Object.assign(new Error('reparse point'), { code: 'EINVAL' }); }
     return orig(p, ...rest);
   };
+  fs.promises.lstat = async (p, ...rest) => origLstat(String(p).endsWith(`${path.sep}oddDir`) ? path.join(W7, 'd') : p, ...rest);
   syncBuiltinESMExports();
   try {
     const r = await call('GET', `/files/list?path=${q(W7)}`);
     assert.equal(r.status, 200, r.text.slice(0, 200));
-    assert.ok(stubCalls > 0, '夹具自检:readlink 桩生效');
+    assert.ok(stubCalls >= 2, '夹具自检:readlink 桩生效');
     const odd = r.body.entries.find((e) => e.name === 'odd');
     assert.ok(odd, '读不出目标的链接项不丢弃');
     assert.equal(odd.isLink, true);
-    assert.equal(odd.isDir, false);
+    assert.equal(odd.isDir, false, 'lstat 报链接时 isDir 为 false');
+    const oddDir = r.body.entries.find((e) => e.name === 'oddDir');
+    assert.ok(oddDir, '读不出目标的目录项不丢弃');
+    assert.equal(oddDir.isLink, true);
+    assert.equal(oddDir.isDir, true, 'lstat 报目录时 isDir 为 true');
     assert.equal(r.body.entries.find((e) => e.name === 'plain.txt')?.isLink, undefined);
-  } finally { fs.promises.readlink = orig; syncBuiltinESMExports(); }
+  } finally { fs.promises.readlink = orig; fs.promises.lstat = origLstat; syncBuiltinESMExports(); }
 });
 await check('term-open:W/lnk → TERM_FORBIDDEN_CWD + 链接越界文案,不回显路径,无 term-opened', async () => {
   const frames = [];
