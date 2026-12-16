@@ -53,7 +53,8 @@ async function requireWorktree(req, res, { needTrust = false } = {}) {
   const src = req.method === 'GET' ? req.query : (req.body || {});
   const cwd = await safe(String(src.cwd || ''));
   const wtPath = await safe(String(src.path || ''));
-  // r249a:写操作(提交、合并)在任何 git 调用之前判定工作区信任(工作树与主仓同一个根),未信任回 403、不跑 git
+  // r249a:写操作(提交、合并)与只读的提交列表、脏文件清单在任何 git 调用之前判定工作区信任(工作树与主仓同一个根),
+  // 未信任回 403(接口文件 3.1 节的返回体)、不跑 git
   if (needTrust) {
     const deny = await workspaceTrustGate(cwd);
     if (deny) { res.status(deny.status).json(deny.body); return null; }
@@ -253,7 +254,7 @@ router.get('/worktree', async (req, res) => {
  *  base 解析:@{u} 存在用 upstream;否则主工作区分支;都没有退化为最近 20 条。 */
 router.get('/worktree/commits', async (req, res) => {
   try {
-    const ctx = await requireWorktree(req, res);
+    const ctx = await requireWorktree(req, res, { needTrust: true }); // r249a:未信任回 403,判定在任何 git 调用之前
     if (!ctx) return;
     const { root, wtPath } = ctx;
     let range = null, base = null;
@@ -286,7 +287,8 @@ router.get('/worktree/commits', async (req, res) => {
 /** GET /api/worktree/dirty?cwd=&path= → 脏文件清单(勾选提交的候选;不含 gitignored) */
 router.get('/worktree/dirty', async (req, res) => {
   try {
-    const ctx = await requireWorktree(req, res);
+    // r249a:未信任回 403,判定在任何 git 调用之前(git status 会执行仓库配置里的 fsmonitor 与过滤器;以前在 gitIn 处被拒、回 500)
+    const ctx = await requireWorktree(req, res, { needTrust: true });
     if (!ctx) return;
     res.json({ files: await dirtyFiles(ctx.wtPath) });
   } catch (err) {

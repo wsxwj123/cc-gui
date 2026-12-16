@@ -115,7 +115,8 @@ test('git 写操作接口:未信任回 403 的判定在该接口任何 git 调�
     const gate = body.indexOf('await workspaceTrustGate(');
     assert.ok(gate > 0 && gate < firstGit(body), `${head}:信任判定在第一个 git 调用之前`);
   }
-  for (const head of ["router.post('/worktree/commit', ", "router.post('/worktree/merge', "]) {
+  // 写操作(提交、合并)与只读的提交列表、脏文件清单(r249a 第三轮:未信任回 403,不再在 gitIn 处被拒、回 500)
+  for (const head of ["router.post('/worktree/commit', ", "router.post('/worktree/merge', ", "router.get('/worktree/commits', ", "router.get('/worktree/dirty', "]) {
     assert.match(handler('routes/worktree.js', head), /const ctx = await requireWorktree\(req, res, \{ needTrust: true \}\);/, `${head}:经 requireWorktree 先判信任`);
   }
   const rw = code('routes/worktree.js');

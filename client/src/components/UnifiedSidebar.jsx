@@ -1181,6 +1181,9 @@ export function UnifiedSidebar() {
       confirmDialog('删除失败：' + err.message);
     }
   };
+  // r249a:工作区未信任时提交列表、脏文件清单回 403 WORKSPACE_NOT_TRUSTED。这是预期状态,不按错误显示(不用红字),
+  // 展开区里用普通文字给出服务端的说明。
+  const wtUntrusted = (r, d) => r.status === 403 && d?.code === 'WORKSPACE_NOT_TRUSTED';
   const toggleWtCommits = async (t) => {
     if (wtExpand?.path === t.path && wtExpand.mode === 'commits') { setWtExpand(null); return; }
     setWtExpand({ path: t.path, mode: 'commits', loading: true });
@@ -1190,6 +1193,7 @@ export function UnifiedSidebar() {
       const d = await r.json();
       setWtExpand((s) => s && s.path === t.path
         ? (r.ok ? { ...s, loading: false, commits: d.commits || [], base: d.base }
+                : wtUntrusted(r, d) ? { ...s, loading: false, notice: d.error }
                 : { ...s, loading: false, error: d.error || `${r.status}` })
         : s);
     } catch (e) {
@@ -1205,6 +1209,7 @@ export function UnifiedSidebar() {
       const d = await r.json();
       setWtExpand((s) => s && s.path === t.path
         ? (r.ok ? { ...s, loading: false, files: d.files || [], checked: new Set((d.files || []).map((f) => f.file)) }
+                : wtUntrusted(r, d) ? { ...s, loading: false, notice: d.error }
                 : { ...s, loading: false, error: d.error || `${r.status}` })
         : s);
     } catch (e) {
@@ -1737,6 +1742,8 @@ function WorktreePickerModal({
                      <div className="text-[10.5px] text-ink-faint py-2 text-center font-body">加载中…</div>
                    ) : wtExpand.error ? (
                      <div className="text-[10.5px] text-red-600 py-2 text-center font-body px-2">{wtExpand.error}</div>
+                   ) : wtExpand.notice ? (
+                     <div className="text-[10.5px] text-ink-faint py-2 text-center font-body px-2">{wtExpand.notice}</div>
                    ) : wtExpand.mode === 'commits' ? (
                      (wtExpand.commits || []).length === 0 ? (
                        <div className="text-[10.5px] text-ink-faint py-2 text-center font-body">没有领先的提交</div>
