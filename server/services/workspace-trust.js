@@ -1,8 +1,10 @@
-// r249a 信任此工作区:判定(trustOf)、写入(trustWorkspace)、快照(initWorkspaceTrust)。
+// r249a 信任此工作区:判定(trustOf)、写入(trustWorkspace)、快照(ensureTrustInit,只在后端启动入口调用)。
 // 信任记在命令行配置 .claude.json 的 projects[根].hasTrustDialogAccepted;根 = 命令行 `workspace-trust --json` 报的 root(git 内,
 // 主仓根)或 directory(git 外)。命令行低于 2.1.341 或取不到版本时不调子命令,只认、只写 CC-GUI 自己的记录(根按 directory 算)。
 // CC-GUI 自己的记录在 ~/.claude-gui/workspace-trust.json:legacy = 升级后首次启动时侧栏已有的工作区(按 directory),
 // ccGui = 用户在 CC-GUI 里点过信任、命令行不认或版本低时记下的根;家目录只在本次运行内有效(sessionRun,不落盘)。
+// 快照与落盘只在后端启动入口(server/index.js 在 listen 之前 await ensureTrustInit())执行一次;判定路径只读记录文件,文件不在按空表,
+// 不拍快照、不写文件 —— 载入本模块做判定的单测与脚本不会在当前家目录的数据目录里写出记录文件。
 // 后端写 .claude.json 一律走 updateClaudeConfig:与命令行同一把目录锁(配置路径.lock,不解析链接)、锁内重读、临时文件 + rename。
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -61,7 +63,8 @@ const trustedCache = new Map(); // trustKey(directory) → 已信任的判定结
 const inflight = new Map();
 const sessionRun = new Set(); // 本次运行里点过信任的家目录
 let records = { legacy: new Set(), ccGui: new Set(), snapshotAt: null };
-let initPromise = null;
+let initPromise = null; // 启动入口 ensureTrustInit:读记录,不存在时拍快照并落盘
+let loadPromise = null; // 判定路径 loadTrustRecords:只读
 let versionCache = { bin: null, at: 0, value: null };
 
 function execOut(spec, opts) {
@@ -135,7 +138,7 @@ async function compute(directory) {
  * cwd 取不到真实路径或不是目录时抛错(调用方按未信任处理)。
  */
 export async function trustOf(cwd, { fresh = false } = {}) {
-  await ensureTrustInit();
+  await loadTrustRecords();
   const directory = await realpathNative(String(cwd));
   if (!(await fsp.stat(directory)).isDirectory()) throw new Error('not a directory');
   const k = trustKey(directory);
@@ -226,20 +229,34 @@ export async function snapshotLegacy({ home = os.homedir(), projectsDir = path.j
   }
   return [...out];
 }
-/** 启动时调一次(index.js 在 listen 之前 await):读记录文件;不存在时拍快照并原子写入,写不了只用内存(下次启动重拍)。 */
+/** 读记录文件:不存在 → null;读不出或内容坏 → 空表(全部按未信任)。 */
+async function readRecordFile() {
+  let text = null;
+  try { text = await fsp.readFile(recordPath(), 'utf8'); } catch (e) { if (e?.code !== 'ENOENT') text = ''; }
+  if (text === null) return null;
+  let j = null;
+  try { j = JSON.parse(text); } catch { /* 坏 */ }
+  const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x) : []);
+  return { legacy: new Set(list(j?.legacy)), ccGui: new Set(list(j?.ccGui)), snapshotAt: typeof j?.snapshotAt === 'string' ? j.snapshotAt : null };
+}
+/**
+ * 判定路径用的载入(只读):启动入口调过就沿用它的结果;否则读记录文件,文件不在按空表 —— 不拍快照、不写文件。
+ * 显式写入(POST 信任 → addCcGuiRecord)照旧落盘。
+ */
+function loadTrustRecords() {
+  if (initPromise) return initPromise;
+  if (!loadPromise) loadPromise = readRecordFile().then((r) => { if (r && !initPromise) records = r; });
+  return loadPromise;
+}
+/**
+ * 后端启动入口(只由 server/index.js 在 listen 之前 await 一次):读记录文件;不存在时拍快照并原子写入,写不了只用内存(下次启动重拍)。
+ * 文件已存在不重拍,内容坏当空表。
+ */
 export function ensureTrustInit() {
   if (!initPromise) {
     initPromise = (async () => {
-      let text = null;
-      try { text = await fsp.readFile(recordPath(), 'utf8'); } catch (e) { if (e?.code !== 'ENOENT') text = ''; }
-      if (text !== null) {
-        // 文件已存在:不重拍;内容坏当空表
-        let j = null;
-        try { j = JSON.parse(text); } catch { /* 坏 */ }
-        const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x) : []);
-        records = { legacy: new Set(list(j?.legacy)), ccGui: new Set(list(j?.ccGui)), snapshotAt: typeof j?.snapshotAt === 'string' ? j.snapshotAt : null };
-        return;
-      }
+      const r = await readRecordFile();
+      if (r) { records = r; return; }
       records = { legacy: new Set(await snapshotLegacy()), ccGui: new Set(), snapshotAt: new Date().toISOString() };
       try { await persistRecords(); } catch (e) { console.warn(`[workspace-trust] 快照写不进数据目录,本次只用内存 err=${e?.code || 'Error'}`); }
     })();
@@ -351,5 +368,5 @@ export async function trustWorkspace(cwd, expectRoot, { configPath = claudeConfi
 export function _resetTrustStateForTest() {
   trustedCache.clear(); inflight.clear(); sessionRun.clear();
   records = { legacy: new Set(), ccGui: new Set(), snapshotAt: null };
-  initPromise = null; versionCache = { bin: null, at: 0, value: null };
+  initPromise = null; loadPromise = null; versionCache = { bin: null, at: 0, value: null };
 }
