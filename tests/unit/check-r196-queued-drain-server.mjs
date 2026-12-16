@@ -11,6 +11,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerR151bSdkStub } from './helpers/r151b-sdk-stub.mjs';
+import { pretrustInProcess } from './helpers/pretrust.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'cgui-r196-queued-drain-')));
 const HOME = join(TMP, 'home'); const BIN = join(TMP, 'bin'); const WORK = join(TMP, 'work'); const WORK2 = join(TMP, 'work2');
@@ -28,6 +29,7 @@ const ctl = (globalThis.__r151bSdkControl = {});
 const sdkCalls = globalThis.__r151bSdkCalls;
 const { default: express } = await import('express');
 const chat = await import('../../server/routes/chat.js');
+await pretrustInProcess([WORK, WORK2]); // r249a:夹具工作区预先信任(起命令行要求工作区已信任)
 const { getActiveChatProcesses, closeAllPersistentProcesses } = chat;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
