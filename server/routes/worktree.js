@@ -449,9 +449,12 @@ router.post('/worktree/reveal', async (req, res) => {
     if (!ctx) return;
     const cmd = process.platform === 'darwin' ? 'open'
       : process.platform === 'win32' ? 'explorer' : 'xdg-open';
+    // macOS 用 open -R:在访达里选中该目录,不「打开」它。树的路径来自仓库自己的工作树记录(未信任的仓库可以改写),
+    // open 一个 *.app 目录会直接启动那个应用(r249a 安全复审建议 1)。Windows、Linux 照旧。
+    const args = process.platform === 'darwin' ? ['-R', ctx.wtPath] : [ctx.wtPath];
     try {
       // 数组传参不拼字符串(Windows execFile 内嵌双引号脆);目录路径直接传即可。
-      await execFileP(cmd, [ctx.wtPath], { timeout: 10000 });
+      await execFileP(cmd, args, { timeout: 10000 });
     } catch (err) {
       // explorer.exe 即使成功打开也常以退出码 1 结束,Win 下非零退出不当失败。
       if (process.platform !== 'win32') throw err;
