@@ -159,4 +159,21 @@ for (const [label, eol, finalEol, fill] of [
   }
 }
 
-console.log(`check-r242-line-separators: PASS(${passed} 项)`);
+// ── ④ chat.js readHistoricalContextMeta:取 cwd 与模型的记录里带 U+2028 / U+2029(\r\n 行尾)也读得到 ─────
+//   改前 readline 把这两行各切成两段坏行:cwd 取不到('')、模型取不到(null)。
+{
+  const chat = await import('../../server/routes/chat.js');
+  const proj = '-tmp-r242-meta';
+  const dir = join(HOME, '.claude', 'projects', proj);
+  mkdirSync(dir, { recursive: true });
+  const sid = 'r242-meta';
+  writeFileSync(join(dir, `${sid}.jsonl`), [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: `问${LS}题` }, cwd: '/tmp/r242-meta-cwd' }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: `答${PS}复` }], model: 'model-r242' } }),
+  ].join('\r\n') + '\r\n');
+  eq(await chat.readHistoricalContextMeta(sid), { sessionId: sid, projectHash: proj, cwd: '/tmp/r242-meta-cwd', model: 'model-r242' },
+    'readHistoricalContextMeta 只按 \\n 切:cwd 与模型都取到');
+}
+
+// chat.js 载入后可能留着定时器等句柄:写完结果再显式退出
+process.stdout.write(`check-r242-line-separators: PASS(${passed} 项)\n`, () => process.exit(0));
