@@ -12,7 +12,7 @@ import { execFileSync } from 'node:child_process';
 
 const {
   checkWorkspacePath, checkFileInsideDir, isWindowsNetworkPath, stripWin32LongPrefix, shouldFollowListedLink, volumeKeyOf,
-  isVolumeStuck, workspaceDirPresent, projectDirNameOf, PATH_GATE_MESSAGES: M, canonicalCwd,
+  isVolumeStuck, workspaceDirPresent, projectDirNameOf, PATH_GATE_MESSAGES: M, canonicalCwd, canonicalCwdWithin,
 } = await import('../../server/utils/safe-path.js');
 
 const results = [];
@@ -280,6 +280,27 @@ await check('不同的卷互不熔断;同一路径在途合并(只起一次调�
   } finally { release(FIFOS[1]); }
 });
 release(FIFOS[2]); release(FIFOS[3]);
+
+await check('列工作区的探测超时只打探测标记:同卷的门禁请求照常解析、不直接 504;门禁的标记探测照认(审计后定案第 4 条)', async () => {
+  const stub = fifoStub();
+  try {
+    assert.equal(await workspaceDirPresent('/Volumes/stuck/c', { realpathOf: stub, timeoutMs: 100 }), true, '探测超时按存在');
+    assert.equal(isVolumeStuck('/Volumes/stuck/x', { realpathOf: stub }), true, '探测标记在');
+    assert.equal(isVolumeStuck('/Volumes/stuck/x', { realpathOf: stub, kind: 'gate' }), false, '门禁不认探测标记');
+    denied(await checkWorkspacePath('/Volumes/stuck/zz', { realpathOf: stub, timeoutMs: 300, home: H, projectsDir: PROJECTS }), 403, 'OUTSIDE');
+    assert.ok(stub.calls.includes('/Volumes/stuck/zz'), '门禁照常发起解析');
+  } finally { release(FIFOS[2]); }
+});
+await check('canonicalCwdWithin:口径同 canonicalCwd;取真实路径限时,卡住返回 timedOut;win32 网络形态不取(审计后定案第 5 条)', async () => {
+  for (const p of [`${R}/`, `  ${path.join(W, 'nope')}//  `, '/', '']) assert.deepEqual(await canonicalCwdWithin(p), { canonical: canonicalCwd(p) });
+  const calls = [];
+  const spy = async (p) => { calls.push(p); return p; };
+  assert.deepEqual(await canonicalCwdWithin('\\\\Host\\S\\P\\', { platform: 'win32', realpathOf: spy }), { canonical: '\\\\host\\s\\p' });
+  assert.deepEqual(calls, []);
+  const stub = fifoStub();
+  try { assert.deepEqual(await canonicalCwdWithin('/Volumes/stuck/d', { realpathOf: stub, timeoutMs: 100 }), { timedOut: true }); }
+  finally { release(FIFOS[3]); }
+});
 
 console.log('[⑤ 拼出的文件再查一次]');
 const W5 = mk(path.join(TMP, 'w5')); fs.writeFileSync(path.join(W5, 'AGENTS.md'), 'a'); fs.symlinkSync('AGENTS.md', path.join(W5, 'CLAUDE.md'));

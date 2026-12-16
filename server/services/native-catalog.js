@@ -19,7 +19,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { cleanChildEnv } from '../utils/child-env.js';
 import { resolveCatalogCli } from '../utils/claude-resolver.js';
-import { checkWorkspacePath, canonicalCwd, isWindowsNetworkPath, realpathOutcome } from '../utils/safe-path.js';
+import { checkWorkspacePath, canonicalCwdWithin, isWindowsNetworkPath, realpathOutcome, REALPATH_TIMEOUT_MS } from '../utils/safe-path.js';
 import { killTreeByPid } from '../utils/process-tree.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
 import { readRegularFileCapped, MCP_JSON_MAX_BYTES } from '../utils/read-capped.js';
@@ -762,14 +762,17 @@ export function createNativeCatalog(overrides = {}) {
 
   /**
    * 工作区在 projects 里的键:依次试 realpath 后 NFC(命令行写入时的形式)、realpath 原样、给的路径;
-   * 都没有时找末段同名的键,用 canonicalCwd 比对(符号链接别名、Windows 分隔符与大小写)。找不到 → null。
+   * 都没有时找末段同名的键,用 canonicalCwdWithin 比对(符号链接别名、Windows 分隔符与大小写)。找不到 → null。
    */
   async function projectKeyOf(projects, ws) {
     if (!isPlainObject(projects)) return null;
-    // r243:网络共享形态的工作区不解析(Windows 上取真实路径会连到路径里的主机);取真实路径限时并走按卷熔断,超时不再往下比
-    // (下面的 canonicalCwd 是同步的,卡住的卷会冻住主线程)。
+    // r243:网络共享形态的工作区不解析(Windows 上取真实路径会连到路径里的主机)。整个查找共用一个期限(REALPATH_TIMEOUT_MS):
+    // 取工作区的真实路径、末段同名各键的取真实路径都限时并走按卷熔断,任一步超时不再往下比(审计后定案第 5 条;原来后两步是
+    // 同步的 canonicalCwd,键落在卡住的挂载上会冻住主线程)。
     if (isWindowsNetworkPath(ws, d.platform)) return null;
-    const probe = await realpathOutcome(ws, { platform: d.platform });
+    const deadline = Date.now() + REALPATH_TIMEOUT_MS;
+    const limit = () => ({ platform: d.platform, timeoutMs: deadline - Date.now() });
+    const probe = await realpathOutcome(ws, limit());
     if (probe.timedOut) return null;
     const real = probe.real || null; // 不存在或无权限:只试给的路径
     for (const k of real ? [real.normalize('NFC'), real, ws] : [ws]) if (Object.hasOwn(projects, k)) return k;
@@ -779,9 +782,15 @@ export function createNativeCatalog(overrides = {}) {
     };
     const seg = lastSeg(ws);
     if (!seg) return null;
-    const canon = canonicalCwd(ws, d.platform);
+    const canon = await canonicalCwdWithin(ws, limit());
+    if (canon.timedOut) return null;
     // 网络共享形态的键跳过,不取真实路径(r243)
-    for (const k of Object.keys(projects)) if (!isWindowsNetworkPath(k, d.platform) && lastSeg(k) === seg && canonicalCwd(k, d.platform) === canon) return k;
+    for (const k of Object.keys(projects)) {
+      if (isWindowsNetworkPath(k, d.platform) || lastSeg(k) !== seg) continue;
+      const c = await canonicalCwdWithin(k, limit());
+      if (c.timedOut) return null;
+      if (c.canonical === canon.canonical) return k;
+    }
     return null;
   }
 

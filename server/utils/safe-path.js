@@ -20,17 +20,38 @@ import { parseJsonl } from './jsonl-parser.js';
  */
 // r243:同步(内部 realpathSync),仅供 chat.js 的同步比对使用,待 R217-3 剩余部分换成异步门禁(checkWorkspacePath)。
 export function canonicalCwd(p, platform = process.platform) {
-  let s = String(p ?? '').trim();
-  if (!s) return '';
+  const t = trimCwdText(p);
+  if (!t.text) return '';
+  let s = t.text;
   // r243(审计后定案第 1 条):Windows 网络共享形态不取真实路径(会连到路径里的主机并交出当前用户的网络凭据),只按字面归一。
-  const network = isWindowsNetworkPath(s, platform);
-  const stripped = s.replace(/[/\\]+$/, '');
-  s = stripped || (s.startsWith('\\') ? '\\' : '/'); // 全部分隔符 = 根,保留根
-  if (!network) {
+  if (!isWindowsNetworkPath(t.trimmed, platform)) {
     try { s = realpathSync.native(s); } catch { /* 不存在/无权限 → 回落归一化后的原串 */ }
   }
-  if (platform === 'win32') s = s.replace(/\//g, '\\').toLowerCase();
-  return s;
+  return finalCwdForm(s, platform);
+}
+
+// canonicalCwd 的限时异步版(r243 审计后定案第 5 条):口径相同,取真实路径改走 realpathOutcome(限时、同路径在途合并、按卷熔断;
+// 用 fs/promises 的 realpath,不展开 Windows 8.3 短名,比对的两侧须同用本函数)。返回 { canonical } | { timedOut: true }。
+export async function canonicalCwdWithin(p, { platform = process.platform, timeoutMs = REALPATH_TIMEOUT_MS, realpathOf = realpathPromise } = {}) {
+  const t = trimCwdText(p);
+  if (!t.text) return { canonical: '' };
+  let s = t.text;
+  if (!isWindowsNetworkPath(t.trimmed, platform)) {
+    const r = await realpathOutcome(s, { timeoutMs, platform, realpathOf });
+    if (r.timedOut) return { timedOut: true };
+    if (r.real) s = r.real;
+  }
+  return { canonical: finalCwdForm(s, platform) };
+}
+
+// 两者共用的字面归一:去首尾空白(trimmed),再去尾部分隔符(text;全是分隔符 = 根,保留根)。
+function trimCwdText(p) {
+  const trimmed = String(p ?? '').trim();
+  return { trimmed, text: trimmed && (trimmed.replace(/[/\\]+$/, '') || (trimmed.startsWith('\\') ? '\\' : '/')) };
+}
+// 两者共用的末步:win32 分隔符统一为反斜杠并小写(Windows 路径大小写不敏感)。
+function finalCwdForm(s, platform) {
+  return platform === 'win32' ? s.replace(/\//g, '\\').toLowerCase() : s;
 }
 
 // ── r219:工作目录 → ~/.claude/projects 下的会话目录名,与命令行一致 ──────────────────────────────
@@ -319,31 +340,41 @@ export function volumeKeyOf(p, platform = process.platform) {
 
 // 某卷上一次取真实路径超时后记为「卡住」,直到那次底层调用返回才清除;期间同卷的解析直接按超时处理、不再发起调用,一个
 // 卡住的卷最多占线程池的一个线程(超时只是不再等,底层调用仍占着线程)。按解析函数分开存,单测注入的桩互不影响。
+// r243 审计后定案第 4 条:标记按来源分开记。'gate' = 门禁(5 秒期限)超时打下的;'probe' = 其余限时探测(列工作区每项 500 毫秒、
+// 斜杠命令清单找配置键等)超时打下的。门禁只认 'gate':冷盘或杀毒扫描让某次 500 毫秒的探测超时时,不至于整个盘(Windows 上按盘符)
+// 的门禁请求都直接 504;探测两种都认(门禁等满 5 秒的卷确实卡住)。
 const stuckVolumes = new WeakMap();
-function stuckMapOf(realpathOf) {
-  let m = stuckVolumes.get(realpathOf);
-  if (!m) stuckVolumes.set(realpathOf, (m = new Map()));
-  return m;
+function stuckMapOf(realpathOf, kind) {
+  let byKind = stuckVolumes.get(realpathOf);
+  if (!byKind) stuckVolumes.set(realpathOf, (byKind = { gate: new Map(), probe: new Map() }));
+  return byKind[kind === 'gate' ? 'gate' : 'probe'];
 }
-function markVolumeStuck(realpathOf, key, pending) {
-  const m = stuckMapOf(realpathOf);
+function markVolumeStuck(realpathOf, kind, key, pending) {
+  const m = stuckMapOf(realpathOf, kind);
   m.set(key, pending);
   const clear = () => { if (m.get(key) === pending) m.delete(key); };
   pending.then(clear, clear);
 }
-/** 该路径所在的卷当前是否标为卡住。 */
-export function isVolumeStuck(p, { platform = process.platform, realpathOf = realpathPromise } = {}) {
+// kind 为 'gate' 时只看门禁的标记,其余两种都看。
+function volumeStuckFor(realpathOf, kind, key) {
+  return stuckMapOf(realpathOf, 'gate').has(key) || (kind !== 'gate' && stuckMapOf(realpathOf, 'probe').has(key));
+}
+/** 该路径所在的卷当前是否标为卡住(kind:'gate' 只看门禁超时打下的标记;缺省两种都看)。 */
+export function isVolumeStuck(p, { platform = process.platform, realpathOf = realpathPromise, kind = 'probe' } = {}) {
   const key = volumeKeyOf(p, platform);
-  return !!key && stuckMapOf(realpathOf).has(key);
+  return !!key && volumeStuckFor(realpathOf, kind, key);
 }
 
 /**
  * 限时取真实路径(同路径在途合并 + 按卷熔断)。返回 { real } | { error }(原始错误,调用方只看 code、只写日志)
  * | { timedOut: true }(本次超时;卷已标为卡住时另带 stuck: true,且没有发起调用)。
+ * stuckKind:'gate' 只供门禁(checkWorkspacePath、checkFileInsideDir)用;缺省 'probe'(见上方按来源分开记的说明)。
  */
-export async function realpathOutcome(p, { timeoutMs = REALPATH_TIMEOUT_MS, platform = process.platform, realpathOf = realpathPromise } = {}) {
+export async function realpathOutcome(p, {
+  timeoutMs = REALPATH_TIMEOUT_MS, platform = process.platform, realpathOf = realpathPromise, stuckKind = 'probe',
+} = {}) {
   const key = volumeKeyOf(p, platform);
-  if (key && stuckMapOf(realpathOf).has(key)) return { timedOut: true, stuck: true };
+  if (key && volumeStuckFor(realpathOf, stuckKind, key)) return { timedOut: true, stuck: true };
   if (!(timeoutMs > 0)) return { timedOut: true };
   const pending = sharedRealpath(realpathOf, p);
   let timer;
@@ -351,7 +382,7 @@ export async function realpathOutcome(p, { timeoutMs = REALPATH_TIMEOUT_MS, plat
   try {
     const r = await Promise.race([pending.then((real) => ({ real }), (error) => ({ error })), timedOut]);
     if (r === REALPATH_TIMED_OUT) {
-      if (key) markVolumeStuck(realpathOf, key, pending);
+      if (key) markVolumeStuck(realpathOf, stuckKind, key, pending);
       return { timedOut: true };
     }
     if ('real' in r && (typeof r.real !== 'string' || !r.real)) {
@@ -407,7 +438,7 @@ async function resolveRealWithin(lexical, { pathModule, mustExist, left, platfor
   let cur = lexical;
   const tail = [];
   for (;;) {
-    const r = await realpathOutcome(cur, { timeoutMs: left(), platform, realpathOf });
+    const r = await realpathOutcome(cur, { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
     if (r.timedOut) return { fail: 'TIMEOUT' };
     if (r.real) {
       const base = platform === 'win32' ? stripWin32LongPrefix(r.real) : r.real;
@@ -561,7 +592,7 @@ export async function checkWorkspacePath(input, {
   };
   // 5. 放行条件
   if (inside(real, home)) return pass();
-  const homeReal = await realpathOutcome(pathModule.resolve(home), { timeoutMs: left(), platform, realpathOf });
+  const homeReal = await realpathOutcome(pathModule.resolve(home), { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
   if (homeReal.timedOut) return failed('TIMEOUT');
   if (homeReal.real && inside(real, realOf(homeReal.real))) return pass();
   if (homeOnly) return outside();
@@ -586,7 +617,7 @@ export async function checkWorkspacePath(input, {
     const own = await lstatWithin(lstatOf, cur, left());
     if (own === REALPATH_TIMED_OUT) return 'TIMEOUT';
     if (!own?.isSymbolicLink?.()) return 'SKIP';
-    const r = await realpathOutcome(cur, { timeoutMs: left(), platform, realpathOf });
+    const r = await realpathOutcome(cur, { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
     if (r.timedOut) return 'TIMEOUT';
     if (!r.real) return 'SKIP';
     const rootReal = realOf(r.real);
@@ -594,7 +625,7 @@ export async function checkWorkspacePath(input, {
     if (inside(home, rootReal) || (homeReal.real && inside(realOf(homeReal.real), rootReal))) return 'SKIP';
     if (inside(projectsDir, rootReal)) return 'SKIP';
     if (projectsReal === undefined) {
-      const pr = await realpathOutcome(pathModule.resolve(projectsDir), { timeoutMs: left(), platform, realpathOf });
+      const pr = await realpathOutcome(pathModule.resolve(projectsDir), { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
       if (pr.timedOut) return 'TIMEOUT';
       projectsReal = pr.real ? realOf(pr.real) : null;
     }
