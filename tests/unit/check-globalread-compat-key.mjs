@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, parse, delimiter } from 'node:path';
 import net from 'node:net';
 import { registerR151bSdkStub } from './helpers/r151b-sdk-stub.mjs';
+import { pretrustInProcess } from './helpers/pretrust.mjs';
 
 // HOME / USERPROFILE 必须在 import chat.js 之前指到临时目录(chatCompatKey 会读 HOME 下配置文件的 mtime)。
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'cgui-globalread-compat-')));
@@ -30,6 +31,7 @@ registerR151bSdkStub();
 const calls = (globalThis.__r151bSdkCalls ||= []);
 const { default: express } = await import('express');
 const chat = await import('../../server/routes/chat.js');
+await pretrustInProcess([WORK]); // r249a:夹具工作区预先信任(起命令行要求工作区已信任)
 const { chatCompatKey, getActiveChatProcesses, closeAllPersistentProcesses } = chat;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
