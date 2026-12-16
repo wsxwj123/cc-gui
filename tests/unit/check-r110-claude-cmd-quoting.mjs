@@ -200,12 +200,14 @@ check('T11 claudeCommand 的 execFile 类消费者都把 opts 并进了选项', 
   assert.equal((mcpSrc.match(/\.\.\.execOpts/g) || []).length, 2, 'mcp.js 的 runClaude / runMcpAdd 应各带一处 ...execOpts');
 });
 
+// r249a:不带工作区的命令行改在自有空目录起,`...spec.opts` 之后允许再跟别的属性(如 cwd: ownEmptyDir()),但 spec.opts 仍须展开进选项对象。
 check('T12 探测链路(prompt-cache-env 同步+异步、logSdkClaudeOnce)都透传 spec.opts', () => {
   const pce = read('server/utils/prompt-cache-env.js');
-  assert.ok(/execFileSync\(spec\.file, spec\.args, \{ timeout: 2000, encoding: 'utf8', \.\.\.spec\.opts \}\)/.test(pce), '同步 --help 探测没带 spec.opts');
-  assert.ok(/execFile\(spec\.file, spec\.args, \{ timeout: 8000, encoding: 'utf8', \.\.\.spec\.opts \}/.test(pce), '异步 --help 探测没带 spec.opts');
+  assert.ok(/execFileSync\(spec\.file, spec\.args, \{ timeout: 2000, encoding: 'utf8', \.\.\.spec\.opts(, [^{}]+)? \}\)/.test(pce), '同步 --help 探测没带 spec.opts');
+  assert.ok(/execFile\(spec\.file, spec\.args, \{ timeout: 8000, encoding: 'utf8', \.\.\.spec\.opts(, [^{}]+)? \}/.test(pce), '异步 --help 探测没带 spec.opts');
   const rs = read('server/utils/claude-resolver.js');
-  assert.ok(/safeExecAsync\(spec\.file, spec\.args, 8000, spec\.opts\)/.test(rs), 'logSdkClaudeOnce 的 --version 探测没带 spec.opts');
+  // r249a:logSdkClaudeOnce 先把 spec.opts 展开进带 cwd 的 opts 对象,再传给 safeExecAsync
+  assert.ok(/opts = \{ \.\.\.spec\.opts(, [^{}]+)? \}/.test(rs) && /safeExecAsync\(spec\.file, spec\.args, 8000, opts\)/.test(rs), 'logSdkClaudeOnce 的 --version 探测没带 spec.opts');
   assert.ok(/async function safeExecAsync\(file, args, timeout = 5000, extra = \{\}\)/.test(rs), 'safeExecAsync 没有第四参');
   assert.ok(/execFileP\(file, args, \{ timeout, \.\.\.extra \}\)/.test(rs), 'safeExecAsync 的 extra 没并进 execFileP 选项');
 });
