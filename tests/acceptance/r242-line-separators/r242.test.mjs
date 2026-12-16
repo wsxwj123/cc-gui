@@ -112,29 +112,47 @@ describe('r242 行分隔符 / 段分隔符不切断会话记录', () => {
     assert.equal(item.messageCount, 6);
   });
 
-  it('8 5MB 单条记录内含 U+2028:读历史不丢这条,冷读耗时不超过不含该字符的同样大小记录的 2 倍', async () => {
+  it('8 5MB 单条记录内含 U+2028:按分页读完全部页,拼起来恰为 6 个标记且这条记录完整,读完全部页的冷读总耗时不超过不含该字符的 2 倍', async () => {
     const BIG = 5 * 1024 * 1024;
+    // 一页一页读到头(每页上限 200 条,读历史接口按大小分页:大记录会让第一页只含最后一轮);返回按时间顺序拼好的标记与总耗时
+    const readAllPages = async (s) => {
+      const pages = [];
+      let before; let hasMore = true; let n = 0;
+      const t0 = performance.now();
+      while (hasMore && n < 20) {
+        const r = await getHistory(s.sid, s.hash, 200, before);
+        assert.equal(r.status, 200, r.text.slice(0, 200));
+        pages.unshift(tokensOf(r.body));
+        hasMore = r.body.hasMore;
+        before = r.body.beforeCursor;
+        n++;
+      }
+      const ms = performance.now() - t0;
+      assert.equal(hasMore, false, '20 页内应翻到头');
+      return { tokens: pages.flat(), ms };
+    };
     const warm = seed('t8w', '', { bigFill: 1000 });
-    await getHistory(warm.sid, warm.hash, 200);
+    await readAllPages(warm);
     const tSep = []; const tCtl = [];
-    let lastSepTokens; let lastCtlTokens;
+    let lastSep; let lastCtl; let lastSepSeed; let lastCtlSeed;
     for (let i = 0; i < 3; i++) {
       const a = seed('t8s', LS, { bigFill: BIG });
       const b = seed('t8c', '', { bigFill: BIG });
-      let t0 = performance.now();
-      const ra = await getHistory(a.sid, a.hash, 200);
-      tSep.push(performance.now() - t0);
-      t0 = performance.now();
-      const rb = await getHistory(b.sid, b.hash, 200);
-      tCtl.push(performance.now() - t0);
-      assert.equal(ra.status, 200); assert.equal(rb.status, 200);
-      lastSepTokens = tokensOf(ra.body); lastCtlTokens = tokensOf(rb.body);
+      const ra = await readAllPages(a); tSep.push(ra.ms);
+      const rb = await readAllPages(b); tCtl.push(rb.ms);
+      lastSep = ra.tokens; lastCtl = rb.tokens; lastSepSeed = a; lastCtlSeed = b;
     }
-    assert.equal(lastSepTokens.length, 6, '5MB 会话读到的标记数');
-    assert.ok(lastSepTokens[2].startsWith(`result:${HALF1}${LS}${HALF2}`), '5MB 工具结果文字开头应含两半与其间的分隔符');
-    assert.deepEqual(lastSepTokens.map((t) => t.replace(LS, ' ')), lastCtlTokens, '与不含分隔符的同样大小记录读到的内容一致');
+    for (const [name, tokens, sd] of [['含分隔符', lastSep, lastSepSeed], ['不含分隔符', lastCtl, lastCtlSeed]]) {
+      assert.equal(tokens.length, 6, `${name}的 5MB 会话各页拼起来的标记数`);
+      assert.equal(new Set(tokens).size, tokens.length, `${name}的翻页结果有重复`);
+      assert.deepEqual(tokens.map((t) => t.split(':')[0]), ['user', 'tool', 'result', 'assistant', 'user', 'assistant'], `${name}的标记顺序`);
+      assert.equal(tokens[2].length, `result:${sd.toolText}`.length, `${name}的 5MB 工具结果文字长度应与夹具相同`);
+      assert.equal(tokens[2], `result:${sd.toolText}`, `${name}的 5MB 工具结果文字应与夹具完全一致`);
+    }
+    assert.ok(lastSep[2].startsWith(`result:${HALF1}${LS}${HALF2}`), '5MB 工具结果文字开头应含两半与其间的分隔符');
+    assert.deepEqual(lastSep.map((t) => t.replace(LS, ' ')), lastCtl, '与不含分隔符的同样大小记录读到的内容一致');
     const ms = median(tSep); const mc = median(tCtl);
-    console.log(`8 冷读中位:含分隔符 ${ms.toFixed(0)}ms [${tSep.map((x) => x.toFixed(0))}] / 不含 ${mc.toFixed(0)}ms [${tCtl.map((x) => x.toFixed(0))}]`);
+    console.log(`8 读完全部页冷读中位:含分隔符 ${ms.toFixed(0)}ms [${tSep.map((x) => x.toFixed(0))}] / 不含 ${mc.toFixed(0)}ms [${tCtl.map((x) => x.toFixed(0))}]`);
     assert.ok(ms <= mc * 2 + 30, `含分隔符 ${ms.toFixed(0)}ms 超过不含的 ${mc.toFixed(0)}ms 的 2 倍(+30ms 容差)`);
   });
 
