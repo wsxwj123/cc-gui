@@ -1,3 +1,4 @@
+import { ensureWorkspaceTrusted } from '../utils/workspaceTrust'; // r249a
 // r10-11:单层项目折叠面板 —— ProjectList/SessionList(原 App.jsx 互斥切换)合并为
 // 单面板:项目行(默认折叠)→展开显该项目会话。**展开≠选中**:点项目行只展开+懒拉
 // (fetchSessionsForPanel→sessionsByProject);点会话才走既有 setSelectedProject+选会话
@@ -480,8 +481,10 @@ export function UnifiedSidebar() {
   // r13-p2-8:新建会话统一进 Home(图标+问候+输入框+项目选择器),不再直接开 draft
   // 会话页。项目经 selectProjectIfNeeded 预设 → Home 的 pickHomeProject 即选中它,
   // 发送时才由 buildHomeDraft 建 draft(档位继承 seedNewSessionDefaults 照旧)。
-  const handleNew = (project) => {
+  const handleNew = async (project) => {
     if (!project) return;
+    // r249a:未信任的工作区先确认;取消则不新建会话
+    if (!(await ensureWorkspaceTrusted(project.path))) return;
     selectProjectIfNeeded(project);
     seedNewSessionDefaults(project.hash);
     const st = useStore.getState();
@@ -787,6 +790,8 @@ export function UnifiedSidebar() {
   const registerProjectPath = async (rawPath) => {
     const path = String(rawPath || '').trim();
     if (!path) return;
+    // r249a:未信任的文件夹先确认;取消则不添加
+    if (!(await ensureWorkspaceTrusted(path))) return;
     setAddingProject(true);
     setAddError('');
     try {
