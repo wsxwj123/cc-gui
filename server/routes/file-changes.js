@@ -6,6 +6,8 @@ import { join, dirname, relative, sep, basename } from 'path';
 import { homedir } from 'os';
 import { stat, unlink } from 'fs/promises';
 import { checkWorkspacePath } from '../utils/safe-path.js';
+import { gitIn } from '../services/launch-gate.js';
+import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { listSubagentTranscripts } from '../services/subagent-usage.js';
 
 const execFileP = promisify(execFile);
@@ -362,11 +364,13 @@ router.post('/file/revert', async (req, res) => {
       cwd = parent;
     }
     if (!gitRoot) return res.status(400).json({ error: 'file is not inside a git repo' });
+    // r249a:工作区未信任 → 403(还原要跑 git ls-files / checkout,会执行仓库配置里的过滤器)
+    { const deny = await workspaceTrustGate(gitRoot); if (deny) return res.status(deny.status).json(deny.body); }
 
     const rel = relative(gitRoot, file).split(sep).join('/');
     let tracked = true;
     try {
-      await execFileP('git', ['-C', gitRoot, 'ls-files', '--error-unmatch', '--', rel], { timeout: 5000 });
+      await gitIn(gitRoot, ['ls-files', '--error-unmatch', '--', rel], { timeout: 5000 });
     } catch {
       tracked = false;
     }
@@ -377,7 +381,7 @@ router.post('/file/revert', async (req, res) => {
       await unlink(file);
       return res.json({ ok: true, file, gitRoot, deletedUntracked: true });
     }
-    await execFileP('git', ['-C', gitRoot, 'checkout', 'HEAD', '--', rel], { timeout: 10000 });
+    await gitIn(gitRoot, ['checkout', 'HEAD', '--', rel], { timeout: 10000 });
     res.json({ ok: true, file, gitRoot });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });

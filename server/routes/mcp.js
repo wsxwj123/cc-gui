@@ -5,6 +5,7 @@ import { existsSync, readdirSync } from 'fs';
 import { homedir } from 'os';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
+import { ownEmptyDir } from '../services/launch-gate.js';
 import { syncMcpToAgents } from './agents.js';
 import { assertPublicBaseURL } from './settings.js';
 import { claudeCommand, winLivePathDirsAsync } from '../utils/claude-resolver.js';
@@ -267,6 +268,7 @@ async function runClaude(args, {
   // 非 Win claude 是直接子进程,内建超时直接杀它无孤儿。
   const p = execFileP(file, fullArgs, {
     encoding: 'utf-8',
+    cwd: ownEmptyDir(), // r249a:mcp 子命令固定在 CC-GUI 自有空目录起,不在后端当前目录起
     timeout: (isWin || killTreeOnTimeout) ? 0 : timeout,
     env: env ? { ...env } : { ...process.env, ...(extraEnv || {}) },
     maxBuffer: 8 * 1024 * 1024,
@@ -313,6 +315,7 @@ const router = Router();
 
 // r229:原生列表接口的错误出口 —— { error, code },状态码由错误码决定(接口第三节);非预期异常按 500。
 function sendCatalogError(res, err) {
+  if (err?.code === 'WORKSPACE_NOT_TRUSTED' && err.body) return res.status(403).json(err.body); // r249a
   if (err instanceof CatalogError) return res.status(err.status).json({ error: err.message, code: err.code });
   return res.status(500).json({ error: String(err?.message || err), code: 'CLI_FAILED' });
 }
@@ -1136,7 +1139,7 @@ async function runMcpAdd(args, name) {
     // r110:opts 必须并进来 —— Windows 上 claude 是 claude.cmd,经 cmd.exe 起时参数里的
     // `mcp<2`(paper-search 预设的合法参数)会被 cmd 当成 stdin 重定向,报"找不到指定的文件"。
     const { file, args: fullArgs, opts: execOpts } = claudeCommand(args);
-    res = await execFileP(file, fullArgs, { encoding: 'utf-8', timeout: 20000, env: { ...process.env }, maxBuffer: 8 * 1024 * 1024, ...execOpts });
+    res = await execFileP(file, fullArgs, { encoding: 'utf-8', cwd: ownEmptyDir(), timeout: 20000, env: { ...process.env }, maxBuffer: 8 * 1024 * 1024, ...execOpts });
   } catch (e) {
     // 同名已存在时 claude mcp add **退出码非零** 且把 "already exists" 打到 stderr → 走这里。
     const stderr = (e.stderr?.toString() || e.message || '').trim();

@@ -6,6 +6,8 @@ import { mkdir } from 'fs/promises';
 import { homedir } from 'os';
 import { stat } from 'fs/promises';
 import { isPathInside, checkWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
+import { gitIn } from '../services/launch-gate.js';
+import { workspaceTrustGate } from '../services/workspace-trust.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
@@ -29,7 +31,7 @@ async function findGitRoot(start) {
       // 用 git-common-dir 归一到主工作树:worktree 的 common-dir=主仓/.git(其父=主工作树),
       // 主仓自身 common-dir=.git(父=自身,不变)。取不到(非常规布局)回落当层,不比原来更差。
       try {
-        const { stdout } = await execFileP('git', ['-C', cwd, 'rev-parse', '--git-common-dir'], { timeout: 5000 });
+        const { stdout } = await gitIn(cwd, ['rev-parse', '--git-common-dir'], { timeout: 5000 });
         return dirname(pathResolve(cwd, stdout.trim()));
       } catch { return cwd; }
     } catch {}
@@ -53,7 +55,7 @@ async function requireWorktree(req, res) {
   const wtPath = await safe(String(src.path || ''));
   const root = await findGitRoot(cwd);
   if (!root) { res.status(400).json({ error: 'not inside a git repo' }); return null; }
-  const out = await execFileP('git', ['-C', root, 'worktree', 'list', '--porcelain'], { timeout: 10000 });
+  const out = await gitIn(root, ['worktree', 'list', '--porcelain'], { timeout: 10000 });
   const target = normPath(wtPath);
   const listed = out.stdout.split('\n')
     .some((l) => l.startsWith('worktree ') && normPath(l.slice(9)) === target);
@@ -64,7 +66,7 @@ async function requireWorktree(req, res) {
 /** 该树的脏文件清单(porcelain -z 解析)。gitignored 文件天然不在 status 输出里,
  *  .local/.env 等私有文件不会出现在候选清单。导出供单测(tests/unit/check-worktree-git.mjs)。 */
 export async function dirtyFiles(wtPath) {
-  const out = await execFileP('git', ['-C', wtPath, 'status', '--porcelain=v1', '-z'],
+  const out = await gitIn(wtPath, ['status', '--porcelain=v1', '-z'],
     { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
   const tokens = out.stdout.split('\0');
   const files = [];
@@ -108,6 +110,8 @@ router.post('/worktree', async (req, res) => {
     if (!/[a-zA-Z0-9]/.test(name)) name = `session-${Date.now()}`;
     const root = await findGitRoot(cwd);
     if (!root) return res.status(400).json({ error: 'not inside a git repo' });
+    // r249a:工作区未信任 → 403(worktree add 会检出文件,执行仓库配置里的过滤器)
+    { const deny = await workspaceTrustGate(root); if (deny) return res.status(deny.status).json(deny.body); }
 
     // 可选 base:白名单字符集 + rev-parse 验证确实指向一个 commit,两关都过才用。
     let base = null;
@@ -115,7 +119,7 @@ router.post('/worktree', async (req, res) => {
       const raw = String(req.body.base);
       if (!isValidBaseRef(raw)) return res.status(400).json({ error: `invalid base ref: ${raw}` });
       try {
-        await execFileP('git', ['-C', root, 'rev-parse', '--verify', '--quiet', `${raw}^{commit}`], { timeout: 5000 });
+        await gitIn(root, ['rev-parse', '--verify', '--quiet', `${raw}^{commit}`], { timeout: 5000 });
       } catch {
         return res.status(400).json({ error: `base not found: ${raw}` });
       }
@@ -139,7 +143,7 @@ router.post('/worktree', async (req, res) => {
     // 存在则检出已有分支,不存在才 -b 新建 —— 否则 git 报"分支已存在"500。
     let branchExists = false;
     try {
-      await execFileP('git', ['-C', root, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { timeout: 5000 });
+      await gitIn(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { timeout: 5000 });
       branchExists = true;
     } catch {}
     // 复用已有分支时 base 不适用(检出的是分支现有指向),忽略之;前端已有
@@ -147,7 +151,7 @@ router.post('/worktree', async (req, res) => {
     const addArgs = branchExists
       ? ['-C', root, 'worktree', 'add', target, branch]
       : ['-C', root, 'worktree', 'add', '-b', branch, target, ...(base ? [base] : [])];
-    await execFileP('git', addArgs, { timeout: 30000 });
+    await gitIn(root, addArgs.slice(2), { timeout: 30000 });
     // r219:新工作树的会话目录名(命令行的换算),页面进入工作树时直接用,不再自己按路径算。取真实路径超时也给按原路径
     // 算的名字(只用于页面定位,不写盘)。
     const projectHash = (await resolveProjectDirName(target)).name;
@@ -163,7 +167,7 @@ router.get('/worktree', async (req, res) => {
     const cwd = await safe(String(req.query.cwd || ''));
     const root = await findGitRoot(cwd);
     if (!root) return res.status(400).json({ error: 'not inside a git repo' });
-    const out = await execFileP('git', ['-C', root, 'worktree', 'list', '--porcelain'], { timeout: 10000 });
+    const out = await gitIn(root, ['worktree', 'list', '--porcelain'], { timeout: 10000 });
     const trees = [];
     let cur = null;
     for (const line of out.stdout.split('\n')) {
@@ -192,12 +196,12 @@ router.get('/worktree', async (req, res) => {
       // 算的名字(只用于页面定位,不写盘)。
       t.projectHash = (await resolveProjectDirName(t.path)).name;
       try {
-        const log = await execFileP('git', ['-C', t.path, 'log', '-1', '--format=%H%x09%ct%x09%s'], { timeout: 4000 });
+        const log = await gitIn(t.path, ['log', '-1', '--format=%H%x09%ct%x09%s'], { timeout: 4000 });
         const [sha, ts, ...rest] = log.stdout.trim().split('\t');
         t.lastCommit = { sha, ts: Number(ts) * 1000, subject: rest.join('\t') };
       } catch {}
       try {
-        const status = await execFileP('git', ['-C', t.path, 'status', '--porcelain'], { timeout: 4000 });
+        const status = await gitIn(t.path, ['status', '--porcelain'], { timeout: 4000 });
         t.dirtyFileCount = status.stdout.trim().split('\n').filter(Boolean).length;
       } catch { t.dirtyFileCount = 0; }
       // 领先计数:有 upstream 用 @{u}(口径=未推送);否则非主树相对主分支;
@@ -205,11 +209,11 @@ router.get('/worktree', async (req, res) => {
       try {
         let out = null, base = null, baseRef = null;
         try {
-          out = await execFileP('git', ['-C', t.path, 'rev-list', '--count', '@{u}..HEAD'], { timeout: 4000 });
+          out = await gitIn(t.path, ['rev-list', '--count', '@{u}..HEAD'], { timeout: 4000 });
           base = 'upstream'; baseRef = '@{u}';
         } catch {
           if (!t.isMain && mainBranch && t.branch !== mainBranch) {
-            out = await execFileP('git', ['-C', t.path, 'rev-list', '--count', `refs/heads/${mainBranch}..HEAD`], { timeout: 4000 });
+            out = await gitIn(t.path, ['rev-list', '--count', `refs/heads/${mainBranch}..HEAD`], { timeout: 4000 });
             base = mainBranch; baseRef = `refs/heads/${mainBranch}`;
           }
         }
@@ -218,7 +222,7 @@ router.get('/worktree', async (req, res) => {
         // behind 字段,不影响已写入的 aheadCount。
         if (out && !t.isMain) {
           try {
-            const behind = await execFileP('git', ['-C', t.path, 'rev-list', '--count', `HEAD..${baseRef}`], { timeout: 4000 });
+            const behind = await gitIn(t.path, ['rev-list', '--count', `HEAD..${baseRef}`], { timeout: 4000 });
             t.behindCount = parseInt(behind.stdout.trim(), 10) || 0;
           } catch {}
         }
@@ -230,7 +234,7 @@ router.get('/worktree', async (req, res) => {
     // "(头指针在 xxx 分离)"会进下拉,选中必 400。
     let branches;
     try {
-      const br = await execFileP('git', ['-C', root, 'branch', '--format=%(refname:short)'], { timeout: 4000 });
+      const br = await gitIn(root, ['branch', '--format=%(refname:short)'], { timeout: 4000 });
       branches = br.stdout.split('\n').map((s) => s.trim()).filter(isValidBaseRef);
     } catch {}
 
@@ -249,12 +253,12 @@ router.get('/worktree/commits', async (req, res) => {
     const { root, wtPath } = ctx;
     let range = null, base = null;
     try {
-      await execFileP('git', ['-C', wtPath, 'rev-parse', '--verify', '--quiet', '@{u}'], { timeout: 4000 });
+      await gitIn(wtPath, ['rev-parse', '--verify', '--quiet', '@{u}'], { timeout: 4000 });
       range = '@{u}..HEAD'; base = 'upstream';
     } catch {
       if (normPath(wtPath) !== normPath(root)) {
         try {
-          const r = await execFileP('git', ['-C', root, 'symbolic-ref', '--short', '-q', 'HEAD'], { timeout: 4000 });
+          const r = await gitIn(root, ['symbolic-ref', '--short', '-q', 'HEAD'], { timeout: 4000 });
           const mainBranch = r.stdout.trim();
           if (mainBranch) { range = `refs/heads/${mainBranch}..HEAD`; base = mainBranch; }
         } catch {}
@@ -263,7 +267,7 @@ router.get('/worktree/commits', async (req, res) => {
     const args = ['-C', wtPath, 'log', '--format=%H%x09%ct%x09%s'];
     if (range) args.push(range, '-n', '50');
     else args.push('-n', '20');
-    const out = await execFileP('git', args, { timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
+    const out = await gitIn(wtPath, args.slice(2), { timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
     const commits = out.stdout.split('\n').filter(Boolean).map((l) => {
       const [sha, ts, ...rest] = l.split('\t');
       return { sha, ts: Number(ts) * 1000, subject: rest.join('\t') };
@@ -318,13 +322,13 @@ router.post('/worktree/commit', async (req, res) => {
     const origins = new Set(dirtyList.filter((f) => f.origin).map((f) => f.file));
     const addFiles = files.filter((f) => !origins.has(f));
     // `--` 隔断防选项注入;-A 限定 pathspec,同时覆盖删除/改名。
-    if (addFiles.length) await execFileP('git', ['-C', wtPath, 'add', '-A', '--', ...addFiles], { timeout: 15000 });
+    if (addFiles.length) await gitIn(wtPath, ['add', '-A', '--', ...addFiles], { timeout: 15000 });
     // commit 带 pathspec:只提交勾选路径,别处预先 staged 的文件不会被顺带带上。
-    await execFileP('git', ['-C', wtPath, 'commit', '-m', message, '--', ...files], {
+    await gitIn(wtPath, ['commit', '-m', message, '--', ...files], {
       timeout: 30000,
       env: gitIdentityEnv(),
     });
-    const rev = await execFileP('git', ['-C', wtPath, 'rev-parse', 'HEAD'], { timeout: 4000 });
+    const rev = await gitIn(wtPath, ['rev-parse', 'HEAD'], { timeout: 4000 });
     res.json({ ok: true, sha: rev.stdout.trim(), committed: files.length });
   } catch (err) {
     res.status(500).json({ error: err.stderr || err.message });
@@ -340,7 +344,7 @@ router.post('/worktree/commit', async (req, res) => {
 export async function mergeWorktreeIntoMain(root, wtPath) {
   const fail = (msg, statusCode) => { const e = new Error(msg); e.statusCode = statusCode; return e; };
   // 分支名从 porcelain 取(worktree 行之后、下一个 worktree 行之前的 branch 行)
-  const list = await execFileP('git', ['-C', root, 'worktree', 'list', '--porcelain'], { timeout: 10000 });
+  const list = await gitIn(root, ['worktree', 'list', '--porcelain'], { timeout: 10000 });
   let branch = null, curPath = null;
   for (const line of list.stdout.split('\n')) {
     if (line.startsWith('worktree ')) curPath = line.slice(9);
@@ -352,44 +356,44 @@ export async function mergeWorktreeIntoMain(root, wtPath) {
   // 主树当前分支(detached 时 symbolic-ref 非零退出)
   let targetBranch;
   try {
-    const sym = await execFileP('git', ['-C', root, 'symbolic-ref', '--short', '-q', 'HEAD'], { timeout: 4000 });
+    const sym = await gitIn(root, ['symbolic-ref', '--short', '-q', 'HEAD'], { timeout: 4000 });
     targetBranch = sym.stdout.trim();
   } catch { throw fail('主工作树处于 detached HEAD,无法确定合并目标分支', 400); }
   if (!targetBranch) throw fail('主工作树处于 detached HEAD,无法确定合并目标分支', 400);
   // 前置:主树必须干净(merge 会动主树工作区,脏树冲突时 abort 也救不回混杂改动)
-  const st = await execFileP('git', ['-C', root, 'status', '--porcelain'], { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
+  const st = await gitIn(root, ['status', '--porcelain'], { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
   if (st.stdout.trim()) throw fail('主工作树有未提交改动,先提交或暂存后再合并', 409);
   // 该树自身脏 → 提示但不阻断(merge 只合 commit,未提交内容本来就不在合并范围)
   let warning = null;
   try {
-    const wst = await execFileP('git', ['-C', wtPath, 'status', '--porcelain'], { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
+    const wst = await gitIn(wtPath, ['status', '--porcelain'], { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
     const n = wst.stdout.trim() ? wst.stdout.trim().split('\n').length : 0;
     if (n > 0) warning = `该工作树还有 ${n} 个未提交文件,本次合并不包含它们`;
   } catch {}
   // 摘要用:将要合入的 commit 数
   let mergedCommits = 0;
   try {
-    const c = await execFileP('git', ['-C', root, 'rev-list', '--count', `HEAD..refs/heads/${branch}`], { timeout: 10000 });
+    const c = await gitIn(root, ['rev-list', '--count', `HEAD..refs/heads/${branch}`], { timeout: 10000 });
     mergedCommits = parseInt(c.stdout.trim(), 10) || 0;
   } catch {}
   try {
     // -m 定制提交消息:默认消息会把整个 ref 写进去(Merge branch 'refs/heads/gui/x');
     // 合并目标仍传全 ref(躲开与同名文件的歧义),消息里用短分支名。-m 自带免编辑器。
-    await execFileP('git', ['-C', root, 'merge', '-m', `Merge branch '${branch}' (cc-gui)`, `refs/heads/${branch}`], { timeout: 30000, env: gitIdentityEnv() });
+    await gitIn(root, ['merge', '-m', `Merge branch '${branch}' (cc-gui)`, `refs/heads/${branch}`], { timeout: 30000, env: gitIdentityEnv() });
   } catch (err) {
     // 冲突清单必须在 abort 前取(abort 后 diff-filter=U 就空了)
     let conflicts = [];
     try {
-      const d = await execFileP('git', ['-C', root, 'diff', '--name-only', '--diff-filter=U'], { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
+      const d = await gitIn(root, ['diff', '--name-only', '--diff-filter=U'], { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
       conflicts = d.stdout.split('\n').filter(Boolean);
     } catch {}
     // 无条件 abort,不留半合并;merge 未真正开始(如 unrelated histories 直接拒)时
     // abort 会报 "no merge to abort",吞掉即可。
-    try { await execFileP('git', ['-C', root, 'merge', '--abort'], { timeout: 15000 }); } catch {}
+    try { await gitIn(root, ['merge', '--abort'], { timeout: 15000 }); } catch {}
     // abort 本身可能失败(典型:别的进程持有主树 index.lock),此时 MERGE_HEAD 残留=
     // 半合并状态,不能仍宣称"已自动取消"。用 rev-parse 验证(worktree 场景 .git 可能是
     // 文件,-C 主树 + rev-parse 比拼 .git/MERGE_HEAD 路径更稳):非零退出 = 不存在 = 已清。
-    const aborted = await execFileP('git', ['-C', root, 'rev-parse', '-q', '--verify', 'MERGE_HEAD'], { timeout: 4000 })
+    const aborted = await gitIn(root, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], { timeout: 4000 })
       .then(() => false, () => true);
     return {
       ok: false, branch, targetBranch, conflicts,
@@ -399,7 +403,7 @@ export async function mergeWorktreeIntoMain(root, wtPath) {
     };
   }
   let sha = null;
-  try { sha = (await execFileP('git', ['-C', root, 'rev-parse', 'HEAD'], { timeout: 4000 })).stdout.trim(); } catch {}
+  try { sha = (await gitIn(root, ['rev-parse', 'HEAD'], { timeout: 4000 })).stdout.trim(); } catch {}
   return { ok: true, branch, targetBranch, mergedCommits, sha, warning };
 }
 
@@ -456,7 +460,7 @@ router.delete('/worktree', async (req, res) => {
     let branch = null;
     if (req.body?.deleteBranch === true) {
       try {
-        const out = await execFileP('git', ['-C', root, 'worktree', 'list', '--porcelain'], { timeout: 10000 });
+        const out = await gitIn(root, ['worktree', 'list', '--porcelain'], { timeout: 10000 });
         const target = normPath(wtPath);
         let cur = null;
         for (const line of out.stdout.split('\n')) {
@@ -467,12 +471,12 @@ router.delete('/worktree', async (req, res) => {
     }
     const args = ['-C', root, 'worktree', 'remove', wtPath];
     if (req.body?.force === true) args.push('--force'); // 删带未提交修改/未跟踪文件的工作树
-    await execFileP('git', args, { timeout: 15000 });
+    await gitIn(root, args.slice(2), { timeout: 15000 });
     // 树移除后才能删分支(worktree 占用时 git 拒删)。-D 强删(允许未合并);删分支失败不算
     // 整体失败——树已删成功,把分支删除结果回给前端提示即可。
     let branchDeleted = false, branchError = null;
     if (branch) {
-      try { await execFileP('git', ['-C', root, 'branch', '-D', branch], { timeout: 10000 }); branchDeleted = true; }
+      try { await gitIn(root, ['branch', '-D', branch], { timeout: 10000 }); branchDeleted = true; }
       catch (e) { branchError = e.stderr || e.message; }
     }
     res.json({ ok: true, branch, branchDeleted, branchError });

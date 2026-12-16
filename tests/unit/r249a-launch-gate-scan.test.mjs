@@ -1,0 +1,81 @@
+// r249a:扫描 server/ 下绕过统一入口起命令行或起 git 的直接调用(排除 *.local.*)。
+// 起命令行统一经 services/launch-gate.js(cliQuery / cliSpawnOptions / assertCliCwd);起 git 统一经 gitIn。
+// 唯一例外:services/workspace-trust.js 直接起信任探测子命令 `workspace-trust --json`(2.1.341 起不执行目录里的东西)与 `--version`。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const SERVER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'server');
+function listJs(dir) {
+  const out = [];
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) { if (e.name !== 'node_modules' && e.name !== 'assets') out.push(...listJs(p)); continue; }
+    if (/\.(m?js|cjs)$/.test(e.name) && !e.name.includes('.local.')) out.push(p);
+  }
+  return out;
+}
+// 注释不算调用:去掉块注释与行注释(行首或空白之后的 //,不碰字符串里的网址)
+const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').split('\n').map((l) => l.replace(/(^|\s)\/\/.*$/, '$1')).join('\n');
+const files = listJs(SERVER).map((f) => { const src = fs.readFileSync(f, 'utf8'); return { rel: path.relative(SERVER, f).split(path.sep).join('/'), src, code: stripComments(src) }; });
+const src = (rel) => files.find((f) => f.rel === rel)?.src || '';
+const hits = (re, allow) => files.filter((f) => !allow.includes(f.rel) && re.test(f.code)).map((f) => f.rel);
+
+test('开发包的 query 只经 cliQuery 调用(各文件保留自己的导入,单测替身照常生效)', () => {
+  const bad = [];
+  for (const f of files) {
+    if (f.rel === 'services/launch-gate.js') continue;
+    const m = f.code.match(/import\s*\{([^}]*)\}\s*from\s*['"]@anthropic-ai\/claude-agent-sdk['"]/);
+    const spec = m && m[1].split(',').map((x) => x.trim()).find((x) => /^query(\s+as\s+\w+)?$/.test(x));
+    if (!spec) continue;
+    const alias = spec.split(/\s+as\s+/)[1] || 'query';
+    const body = f.code.replace(m[0], '');
+    if (new RegExp(`(?<![\\w.$])${alias}\\s*\\(`).test(body)) bad.push(`${f.rel}: 直接调用 ${alias}(`);
+    if (!body.includes(`cliQuery(p, ${alias})`)) bad.push(`${f.rel}: 没经 cliQuery`);
+  }
+  assert.deepEqual(bad, []);
+  assert.match(src('services/launch-gate.js'), /export function cliQuery\(params, queryImpl = sdkQuery\) \{[\s\S]*?assertCliCwd\(options\.cwd\);[\s\S]*?return queryImpl\(/);
+});
+
+test('git 只经 gitIn 起', () => {
+  const re = /\b(execFile|execFileP|execFileSync|spawn|spawnSync|exec|execSync)\(\s*['"]git['"]/;
+  assert.deepEqual(hits(re, ['services/launch-gate.js']), []);
+});
+
+test('子进程方式起命令行:claudeSpawn 第一步过 cliSpawnOptions', () => {
+  assert.match(src('routes/chat.js'), /export function claudeSpawn\(args, opts\) \{\n\s*opts = cliSpawnOptions\(opts\);/);
+});
+
+test('伪终端只在远程控制(起命令行前过 assertCliCwd)与内置终端(用户自己的 shell)里起', () => {
+  assert.deepEqual(hits(/\bpty\.spawn\(/, ['routes/remote-control.js', 'routes/terminal.js']), []);
+  assert.match(src('routes/remote-control.js'), /assertCliCwd\(dir\);[^\n]*\n\s*const pty = await loadPty\(\);/);
+});
+
+test('claudeCommand / claudeExecSpec 的调用点:只许 --version / --help,或已审过的几处', () => {
+  const reviewed = {
+    'utils/claude-resolver.js': null, // 定义处
+    'services/workspace-trust.js': /claudeExecSpec\(bin, \['workspace-trust', '--json'\]\)/, // 信任探测(唯一例外)
+    'routes/mcp.js': /cwd: ownEmptyDir\(\)[\s\S]*cwd: ownEmptyDir\(\)/, // mcp 子命令固定在自有空目录
+    'routes/remote-control.js': /assertCliCwd\(dir\)/,
+  };
+  const bad = [];
+  for (const f of files) {
+    const calls = f.code.match(/\b(claudeCommand|claudeExecSpec)\([^)]*\)/g) || [];
+    for (const c of calls) {
+      if (/\[\s*['"]--(version|help)['"]\s*\]\)$/.test(c)) continue;
+      if (/^claude(Command|ExecSpec)\((args|file|bin|b|p|key|claudePath)(, args = \[\], platform = process\.platform)?\)$/.test(c) && f.rel === 'utils/claude-resolver.js') continue;
+      if (Object.hasOwn(reviewed, f.rel)) continue;
+      bad.push(`${f.rel}: ${c}`);
+    }
+  }
+  assert.deepEqual(bad, []);
+  for (const [rel, re] of Object.entries(reviewed)) if (re) assert.match(src(rel), re, rel);
+});
+
+test('不给工作目录的命令行一律落到 CC-GUI 自有空目录', () => {
+  const lg = src('services/launch-gate.js');
+  assert.match(lg, /export function cliSpawnOptions\(opts\) \{[\s\S]*?if \(!o\.cwd\) o\.cwd = ownEmptyDir\(\);[\s\S]*?assertCliCwd\(o\.cwd\);/);
+  assert.match(lg, /if \(!options\.cwd\) options\.cwd = ownEmptyDir\(\);/);
+});

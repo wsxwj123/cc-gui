@@ -3,6 +3,8 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { stat } from 'fs/promises';
 import { checkWorkspacePath } from '../utils/safe-path.js';
+import { gitIn } from '../services/launch-gate.js';
+import { workspaceTrustGate, isWorkspaceTrusted } from '../services/workspace-trust.js';
 import { ACCESS_DENIED_RE, isAccessDenied, accessDeniedHint, canOpenAccessSettings } from '../utils/access-hint.js';
 
 const execFileP = promisify(execFile);
@@ -116,27 +118,31 @@ router.get('/git/status', async (req, res) => {
       return res.status(status).json(body);
     }
     try {
-      const top = await execFileP('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { timeout: 4000 });
+      const top = await gitIn(cwd, ['rev-parse', '--show-toplevel'], { timeout: 4000 });
       const root = top.stdout.trim();
       let branch = '';
       try {
-        const b = await execFileP('git', ['-C', cwd, 'branch', '--show-current'], { timeout: 4000 });
+        const b = await gitIn(cwd, ['branch', '--show-current'], { timeout: 4000 });
         branch = b.stdout.trim();
       } catch {}
-      let hasChanges = false;
-      try {
-        const s = await execFileP('git', ['-C', cwd, 'status', '--porcelain'], { timeout: 4000 });
-        hasChanges = s.stdout.trim().length > 0;
-      } catch {}
+      // r249a:未信任的工作区不跑 status(会执行仓库配置里的 fsmonitor 与过滤器),dirty 为 null。
+      const trusted = await isWorkspaceTrusted(cwd);
+      let hasChanges = trusted ? false : null;
+      if (trusted) {
+        try {
+          const s = await gitIn(cwd, ['status', '--porcelain'], { timeout: 4000 });
+          hasChanges = s.stdout.trim().length > 0;
+        } catch {}
+      }
       // 在仓库里但一个提交都没有(git init 过、从没 commit):worktree 与基于 git 的
       // 回滚都要求至少一个提交,前端据此给「创建基线提交」按钮。此前这一态只在
       // 导入响应里出现一次,存量项目选中时横幅拿不到 → 没提示也没入口(Bug7)。
       // 这里已确认在仓库内(--show-toplevel 成功),HEAD 失败即无提交,不必再细分形态。
       let hasCommit = true;
       try {
-        await execFileP('git', ['-C', cwd, 'rev-parse', 'HEAD'], { timeout: 4000 });
+        await gitIn(cwd, ['rev-parse', 'HEAD'], { timeout: 4000 });
       } catch { hasCommit = false; }
-      res.json({ isRepo: true, root, branch, hasChanges, hasCommit });
+      res.json({ isRepo: true, root, branch, hasChanges, hasCommit, trusted, dirty: trusted ? hasChanges : null });
     } catch (e) {
       // T3: 只有 git 明确说 "not a git repository" 才算 norepo。其他失败形态
       // (macOS TCC 拒 Desktop 等受保护目录:有时 stderr 带 "Operation not
@@ -185,19 +191,21 @@ router.get('/git/status', async (req, res) => {
 router.post('/git/init', async (req, res) => {
   try {
     const cwd = await safeCwd(req.body?.cwd || '');
+    // r249a:工作区未信任 → 403(git init、add、commit 会执行仓库配置)
+    { const deny = await workspaceTrustGate(cwd); if (deny) return res.status(deny.status).json(deny.body); }
     const commit = req.body?.commit !== false;
     const message = String(req.body?.message || 'chore: initial commit (via cc-gui)');
 
     // Already a repo? No-op for init.
     let already = false;
     try {
-      await execFileP('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { timeout: 4000 });
+      await gitIn(cwd, ['rev-parse', '--show-toplevel'], { timeout: 4000 });
       already = true;
     } catch {}
 
     if (!already) {
       try {
-        await execFileP('git', ['-C', cwd, 'init'], { timeout: 8000 });
+        await gitIn(cwd, ['init'], { timeout: 8000 });
       } catch (err) {
         return res.status(400).json(classifyGitInitError(err));
       }
@@ -218,7 +226,7 @@ router.post('/git/init', async (req, res) => {
         // 项目是巨型仓库的子文件夹时(兄弟项目 / node_modules / 嵌套仓库)会扫全树 →
         // 超时 → 基线永远建不出来(用户实测:按钮转几十秒后无效回弹),而且会把兄弟
         // 项目的文件一并提交进去。限定后提交只含项目文件夹自身内容。
-        await execFileP('git', ['-C', cwd, 'add', '-A', '--', '.'], { timeout: 45000 });
+        await gitIn(cwd, ['add', '-A', '--', '.'], { timeout: 45000 });
       } catch (err) {
         baselineWarning = 'add 失败(目录可能过大,或含嵌入式 git 仓库):' + digest(err);
       }
@@ -227,18 +235,18 @@ router.post('/git/init', async (req, res) => {
       try {
         let staged = false;
         try {
-          await execFileP('git', ['-C', cwd, 'diff', '--cached', '--quiet'], { timeout: 4000 });
+          await gitIn(cwd, ['diff', '--cached', '--quiet'], { timeout: 4000 });
         } catch { staged = true; }
         let hasHead = true;
         try {
-          await execFileP('git', ['-C', cwd, 'rev-parse', 'HEAD'], { timeout: 4000 });
+          await gitIn(cwd, ['rev-parse', 'HEAD'], { timeout: 4000 });
         } catch { hasHead = false; }
         // 没东西可提交(空文件夹 / 内容全被 .gitignore 挡掉)且仓库还没有 HEAD 时建空提交:
         // 基线的唯一要求是 HEAD 存在(worktree 与回滚探测都只看 HEAD)。此前这种情况直接
         // 静默返回 ok,HEAD 永远不出现 → 横幅永久循环(用户实测:空项目文件夹 + 上层零
         // 提交仓库)。已经有 HEAD 的仓库不造空提交,免得往正常历史里塞噪音。
         if (staged || !hasHead) {
-          await execFileP('git', ['-C', cwd, 'commit', ...(staged ? [] : ['--allow-empty']), '-m', message], {
+          await gitIn(cwd, ['commit', ...(staged ? [] : ['--allow-empty']), '-m', message], {
             timeout: 30000,
             env: {
               ...process.env,
@@ -249,7 +257,7 @@ router.post('/git/init', async (req, res) => {
             },
           });
           committed = true;
-          const rev = await execFileP('git', ['-C', cwd, 'rev-parse', 'HEAD'], { timeout: 4000 });
+          const rev = await gitIn(cwd, ['rev-parse', 'HEAD'], { timeout: 4000 });
           sha = rev.stdout.trim();
         }
       } catch (err) {

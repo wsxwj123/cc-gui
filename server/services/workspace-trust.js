@@ -1,0 +1,355 @@
+// r249a 信任此工作区:判定(trustOf)、写入(trustWorkspace)、快照(initWorkspaceTrust)。
+// 信任记在命令行配置 .claude.json 的 projects[根].hasTrustDialogAccepted;根 = 命令行 `workspace-trust --json` 报的 root(git 内,
+// 主仓根)或 directory(git 外)。命令行低于 2.1.341 或取不到版本时不调子命令,只认、只写 CC-GUI 自己的记录(根按 directory 算)。
+// CC-GUI 自己的记录在 ~/.claude-gui/workspace-trust.json:legacy = 升级后首次启动时侧栏已有的工作区(按 directory),
+// ccGui = 用户在 CC-GUI 里点过信任、命令行不认或版本低时记下的根;家目录只在本次运行内有效(sessionRun,不落盘)。
+// 后端写 .claude.json 一律走 updateClaudeConfig:与命令行同一把目录锁(配置路径.lock,不解析链接)、锁内重读、临时文件 + rename。
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { resolveClaude, claudeExecSpec } from '../utils/claude-resolver.js';
+import { cleanChildEnv } from '../utils/child-env.js';
+import { registeredCwdOnDisk } from '../utils/safe-path.js';
+
+export const TRUST_MIN_CLI = [2, 1, 341];
+const PROBE_TIMEOUT_MS = 2000;
+const VERSION_TIMEOUT_MS = 5000;
+const VERSION_TTL_MS = 60_000;
+export const LOCK_RETRY_MS = 50;
+export const LOCK_WAIT_MS = 5000;
+export const LOCK_STALE_MS = 10_000;
+const realpathNative = promisify(fs.realpath.native);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export class TrustError extends Error {
+  constructor(code, status, message) { super(message); this.code = code; this.status = status; }
+}
+const MESSAGES = {
+  CONFIG_LOCKED: '命令行配置正被占用(5 秒内没拿到锁),请稍后重试。',
+  CONFIG_UNREADABLE: '命令行配置不是可读的 JSON 对象,未写入。',
+  WRITE_FAILED: '写入信任记录失败,原文件未改动。',
+  TRUST_SCOPE_CHANGED: '信任范围已变化,请重新确认。',
+  NOT_TRUSTED: '此工作区未信任，需先确认信任后再使用。',
+};
+
+/** 路径比较键:macOS / Linux 原样,Windows 转小写(盘符、大小写不敏感)。 */
+export function trustKey(p, platform = process.platform) { return platform === 'win32' ? String(p).toLowerCase() : String(p); }
+/** 命令行配置文件:$CLAUDE_CONFIG_DIR/.claude.json,没设时 ~/.claude.json。 */
+export function claudeConfigPath(env = process.env, home = os.homedir()) {
+  const dir = env.CLAUDE_CONFIG_DIR;
+  return typeof dir === 'string' && dir && path.isAbsolute(dir) ? path.join(dir, '.claude.json') : path.join(home, '.claude.json');
+}
+const recordPath = () => path.join(os.homedir(), '.claude-gui', 'workspace-trust.json');
+
+/** 「2.1.341 (Claude Code)」→ [2,1,341];认不出 null。 */
+export function parseCliVersion(out) {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(String(out || ''));
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+export function versionAtLeast(v, min = TRUST_MIN_CLI) {
+  if (!Array.isArray(v)) return false;
+  for (let i = 0; i < 3; i += 1) { if (v[i] !== min[i]) return v[i] > min[i]; }
+  return true;
+}
+
+// ── 运行期状态 ───────────────────────────────────────────────────────────────────────────────
+const trustedCache = new Map(); // trustKey(directory) → 已信任的判定结果(缓存到本次运行结束)
+const inflight = new Map();
+const sessionRun = new Set(); // 本次运行里点过信任的家目录
+let records = { legacy: new Set(), ccGui: new Set(), snapshotAt: null };
+let initPromise = null;
+let versionCache = { bin: null, at: 0, value: null };
+
+function execOut(spec, opts) {
+  return new Promise((resolve) => {
+    execFile(spec.file, spec.args, { encoding: 'utf8', windowsHide: true, maxBuffer: 1024 * 1024, ...opts, ...spec.opts },
+      (err, stdout) => resolve(err ? null : String(stdout || '')));
+  });
+}
+/** 当前解析到的命令行版本(60 秒内复用);取不到 null。 */
+export async function cliVersion() {
+  const bin = resolveClaude()?.path || null;
+  if (!bin) return null;
+  if (versionCache.bin === bin && Date.now() - versionCache.at < VERSION_TTL_MS) return versionCache.value;
+  const out = await execOut(claudeExecSpec(bin, ['--version']), { timeout: VERSION_TIMEOUT_MS, env: cleanChildEnv(), cwd: ownDataDir() });
+  versionCache = { bin, at: Date.now(), value: parseCliVersion(out) };
+  return versionCache.value;
+}
+/**
+ * 原生读法:以 directory 为工作目录跑 `claude workspace-trust --json`(2 秒限时、干净环境)。2.1.341 起它不执行目录里的东西
+ * (钩子、apiKeyHelper、.mcp.json、fsmonitor 实测都无标记),是唯一允许在未信任目录起的命令行进程。超时、非零退出、输出非 JSON → null。
+ */
+async function probeNative(directory) {
+  const bin = resolveClaude()?.path || null;
+  if (!bin) return null;
+  const out = await execOut(claudeExecSpec(bin, ['workspace-trust', '--json']), { cwd: directory, timeout: PROBE_TIMEOUT_MS, env: cleanChildEnv() });
+  if (out === null) return null;
+  try {
+    const j = JSON.parse(out.trim());
+    return j && typeof j === 'object' && !Array.isArray(j) && typeof j.trusted === 'boolean' ? j : null;
+  } catch { return null; }
+}
+
+// `--version` 不读任何设置;仍放在 CC-GUI 自己的数据目录起,不在家目录或后端当前目录起。
+function ownDataDir() {
+  const dir = path.join(os.homedir(), '.claude-gui');
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { /* 下面 execFile 报错即按取不到版本 */ }
+  return dir;
+}
+async function realHome() { try { return await realpathNative(os.homedir()); } catch { return os.homedir(); } }
+
+async function compute(directory) {
+  const home = await realHome();
+  const gateOn = versionAtLeast(await cliVersion());
+  let root = directory;
+  let nativeTrusted = false;
+  let inGit = false;
+  let nativeCheck = gateOn ? 'failed' : 'skipped';
+  if (gateOn) {
+    const out = await probeNative(directory);
+    if (out) {
+      nativeCheck = 'ok';
+      nativeTrusted = out.trusted === true;
+      inGit = typeof out.root === 'string';
+      if (typeof out.root === 'string' && path.isAbsolute(out.root)) root = out.root;
+    }
+  }
+  const k = trustKey(directory);
+  const isHome = k === trustKey(home);
+  const rootIsHome = !isHome && trustKey(root) === trustKey(home);
+  let source = null;
+  if (nativeTrusted) source = 'native';
+  else if (isHome && sessionRun.has(k)) source = 'session-run';
+  else if (!isHome && records.legacy.has(k)) source = 'legacy';
+  else if (!isHome && records.ccGui.has(trustKey(root))) source = 'cc-gui';
+  return { trusted: !!source, source, directory, root, isHome, rootIsHome, inGit, configPath: claudeConfigPath(), nativeCheck };
+}
+
+/**
+ * 判定一个工作目录是否已信任。返回 { trusted, source, directory, root, isHome, rootIsHome, configPath, nativeCheck };
+ * source:native | legacy | cc-gui | session-run | null。已信任的结果缓存到本次运行结束(fresh:true 重算)。
+ * cwd 取不到真实路径或不是目录时抛错(调用方按未信任处理)。
+ */
+export async function trustOf(cwd, { fresh = false } = {}) {
+  await ensureTrustInit();
+  const directory = await realpathNative(String(cwd));
+  if (!(await fsp.stat(directory)).isDirectory()) throw new Error('not a directory');
+  const k = trustKey(directory);
+  if (!fresh && trustedCache.has(k)) return trustedCache.get(k);
+  if (!fresh && inflight.has(k)) return inflight.get(k);
+  const p = compute(directory).then((info) => {
+    if (info.trusted) trustedCache.set(k, info); else trustedCache.delete(k);
+    return info;
+  }).finally(() => { if (inflight.get(k) === p) inflight.delete(k); });
+  if (!fresh) inflight.set(k, p);
+  return p;
+}
+
+/** 已信任 → true;未信任或判定出错 → false。 */
+export async function isWorkspaceTrusted(cwd) {
+  try { return (await trustOf(cwd)).trusted; } catch { return false; }
+}
+
+/** 同步版(只看本次运行已知的结果:缓存、快照、家目录本次运行),给起进程的统一入口兜底用;不起子命令。 */
+export function isTrustedSync(cwd) {
+  let directory;
+  try { directory = fs.realpathSync.native(String(cwd)); } catch { return false; }
+  const k = trustKey(directory);
+  return trustedCache.has(k) || records.legacy.has(k) || sessionRun.has(k);
+}
+
+/** 未信任时的统一 403 返回体。 */
+export function notTrustedBody(info, { nativeRequired = false, directory = null } = {}) {
+  const dir = info?.directory || directory || null;
+  return {
+    ok: false, code: 'WORKSPACE_NOT_TRUSTED', error: MESSAGES.NOT_TRUSTED,
+    trust: { directory: dir, root: info?.root || dir, isHome: !!info?.isHome, rootIsHome: !!info?.rootIsHome, nativeRequired: !!nativeRequired },
+  };
+}
+/** 路由用的门禁:已信任 → null;否则 { status:403, body }。nativeRequired:只认命令行里的记录(远程控制)。 */
+export async function workspaceTrustGate(cwd, { nativeRequired = false } = {}) {
+  let info = null;
+  try { info = await trustOf(cwd, { fresh: nativeRequired }); } catch { /* 按未信任 */ }
+  if (info && info.trusted && (!nativeRequired || info.source === 'native')) return null;
+  return { status: 403, body: notTrustedBody(info, { nativeRequired, directory: typeof cwd === 'string' ? cwd : null }) };
+}
+
+// ── CC-GUI 自己的记录与快照 ─────────────────────────────────────────────────────────────────
+async function atomicWrite(target, text, mode) {
+  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.cgui-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`);
+  let fh;
+  try {
+    fh = await fsp.open(tmp, 'wx', mode);
+    await fh.writeFile(text, 'utf8');
+    await fh.sync();
+    await fh.close();
+    fh = null;
+    for (let i = 0; ; i += 1) {
+      try { await fsp.rename(tmp, target); break; } catch (e) {
+        // Windows:目标被占用时 rename 报 EPERM / EBUSY / EACCES,稍后重试 3 次
+        if (process.platform !== 'win32' || i >= 3 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e;
+        await sleep(50);
+      }
+    }
+  } catch (e) {
+    try { await fh?.close(); } catch { /* 已关 */ }
+    try { await fsp.unlink(tmp); } catch { /* 没建成 */ }
+    throw e;
+  }
+}
+async function persistRecords() {
+  const file = recordPath();
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  const body = { version: 1, snapshotAt: records.snapshotAt, legacy: [...records.legacy], ccGui: [...records.ccGui] };
+  await atomicWrite(file, `${JSON.stringify(body, null, 2)}\n`, 0o600);
+}
+/** 升级后首次启动的快照:~/.claude/projects 下已登记目录的登记 cwd 取真实路径;家目录不收(命令行对家目录从不保存信任)。 */
+export async function snapshotLegacy({ home = os.homedir(), projectsDir = path.join(home, '.claude', 'projects'), platform = process.platform } = {}) {
+  let ents = [];
+  try { ents = await fsp.readdir(projectsDir, { withFileTypes: true }); } catch { return []; }
+  let homeReal = home;
+  try { homeReal = await realpathNative(home); } catch { /* 用字面 */ }
+  const out = new Set();
+  for (const ent of ents) {
+    if (!ent.isDirectory()) continue;
+    let cwd = null;
+    try { cwd = await registeredCwdOnDisk(path.join(projectsDir, ent.name)); } catch { /* 读不出跳过 */ }
+    if (typeof cwd !== 'string' || !cwd || !path.isAbsolute(cwd)) continue;
+    let real;
+    try { real = await realpathNative(cwd); } catch { continue; }
+    if (trustKey(real, platform) === trustKey(homeReal, platform)) continue;
+    out.add(trustKey(real, platform));
+  }
+  return [...out];
+}
+/** 启动时调一次(index.js 在 listen 之前 await):读记录文件;不存在时拍快照并原子写入,写不了只用内存(下次启动重拍)。 */
+export function ensureTrustInit() {
+  if (!initPromise) {
+    initPromise = (async () => {
+      let text = null;
+      try { text = await fsp.readFile(recordPath(), 'utf8'); } catch (e) { if (e?.code !== 'ENOENT') text = ''; }
+      if (text !== null) {
+        // 文件已存在:不重拍;内容坏当空表
+        let j = null;
+        try { j = JSON.parse(text); } catch { /* 坏 */ }
+        const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x) : []);
+        records = { legacy: new Set(list(j?.legacy)), ccGui: new Set(list(j?.ccGui)), snapshotAt: typeof j?.snapshotAt === 'string' ? j.snapshotAt : null };
+        return;
+      }
+      records = { legacy: new Set(await snapshotLegacy()), ccGui: new Set(), snapshotAt: new Date().toISOString() };
+      try { await persistRecords(); } catch (e) { console.warn(`[workspace-trust] 快照写不进数据目录,本次只用内存 err=${e?.code || 'Error'}`); }
+    })();
+  }
+  return initPromise;
+}
+async function addCcGuiRecord(root) {
+  records.ccGui.add(trustKey(root));
+  try { await persistRecords(); } catch { throw new TrustError('WRITE_FAILED', 500, MESSAGES.WRITE_FAILED); }
+}
+
+// ── 写命令行配置 ────────────────────────────────────────────────────────────────────────────
+async function acquireConfigLock(lockPath) {
+  const t0 = Date.now();
+  for (;;) {
+    try { await fsp.mkdir(lockPath); return; } catch (e) {
+      if (e?.code === 'ENOENT') { await fsp.mkdir(path.dirname(lockPath), { recursive: true }); continue; }
+      if (e?.code !== 'EEXIST') throw new TrustError('WRITE_FAILED', 500, MESSAGES.WRITE_FAILED);
+    }
+    let st = null;
+    try { st = await fsp.stat(lockPath); } catch { continue; } // 刚被放掉:立刻再试
+    if (Date.now() - st.mtimeMs > LOCK_STALE_MS) { try { await fsp.rmdir(lockPath); } catch { /* 别人先清了 */ } continue; }
+    if (Date.now() - t0 >= LOCK_WAIT_MS) throw new TrustError('CONFIG_LOCKED', 423, MESSAGES.CONFIG_LOCKED);
+    await sleep(LOCK_RETRY_MS);
+  }
+}
+/** 配置路径是链接时取它指向的文件(链接本身保留);悬空链接取链接目标;不是链接取自身。 */
+async function configTarget(configPath) {
+  try { return await realpathNative(configPath); } catch { /* 不存在或悬空 */ }
+  try { return path.resolve(path.dirname(configPath), await fsp.readlink(configPath)); } catch { return configPath; }
+}
+/** 读配置:不存在或为空当 {};不是 JSON 对象 → CONFIG_UNREADABLE。返回 { obj, mode }。 */
+async function readConfigObject(target) {
+  let text;
+  let mode = 0o600;
+  try {
+    text = await fsp.readFile(target, 'utf8');
+    try { mode = (await fsp.stat(target)).mode & 0o777; } catch { /* 用默认 */ }
+  } catch (e) {
+    if (e?.code === 'ENOENT') return { obj: {}, mode };
+    throw new TrustError('CONFIG_UNREADABLE', 409, MESSAGES.CONFIG_UNREADABLE);
+  }
+  const t = text.replace(/^﻿/, '');
+  if (!t.trim()) return { obj: {}, mode };
+  let obj;
+  try { obj = JSON.parse(t); } catch { throw new TrustError('CONFIG_UNREADABLE', 409, MESSAGES.CONFIG_UNREADABLE); }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new TrustError('CONFIG_UNREADABLE', 409, MESSAGES.CONFIG_UNREADABLE);
+  return { obj, mode };
+}
+const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * 后端改命令行配置 .claude.json 的唯一入口:取「配置路径.lock」目录锁(50 毫秒重试、最多 5 秒,修改时间超过 10 秒按陈旧清掉),
+ * 锁内重读 → mutate(obj)(返回 false 表示不用写;可抛 TrustError)→ 同目录临时文件 + fsync + rename,放锁。链接保留。
+ */
+export async function updateClaudeConfig(mutate, { configPath = claudeConfigPath() } = {}) {
+  const lockPath = `${configPath}.lock`;
+  await acquireConfigLock(lockPath);
+  try {
+    const target = await configTarget(configPath);
+    const { obj, mode } = await readConfigObject(target);
+    if ((await mutate(obj)) === false) return false;
+    try { await atomicWrite(target, `${JSON.stringify(obj, null, 2)}\n`, mode); } catch (e) {
+      if (e instanceof TrustError) throw e;
+      throw new TrustError('WRITE_FAILED', 500, MESSAGES.WRITE_FAILED);
+    }
+    return true;
+  } finally {
+    try { await fsp.rmdir(lockPath); } catch { /* 已不在 */ }
+  }
+}
+/** 只设 projects[root].hasTrustDialogAccepted=true;projects 或条目不是对象 → CONFIG_UNREADABLE、不写。 */
+export function setTrustEntry(obj, root) {
+  if (obj.projects !== undefined && !isPlainObject(obj.projects)) throw new TrustError('CONFIG_UNREADABLE', 409, MESSAGES.CONFIG_UNREADABLE);
+  const projects = obj.projects || (obj.projects = {});
+  if (projects[root] !== undefined && !isPlainObject(projects[root])) throw new TrustError('CONFIG_UNREADABLE', 409, MESSAGES.CONFIG_UNREADABLE);
+  if (projects[root]?.hasTrustDialogAccepted === true) return false;
+  projects[root] = { ...(projects[root] || {}), hasTrustDialogAccepted: true };
+  return true;
+}
+
+/**
+ * 信任一个工作区。expectRoot = 弹框里显示的根,与重算的不同 → TRUST_SCOPE_CHANGED。
+ * 已原生信任:不写;家目录:只记本次运行;版本低或子命令读不出:只记 CC-GUI 记录;其余写配置后再跑子命令核对,
+ * 命令行仍不认 → 条目保留、另记 CC-GUI 记录、nativeVerified:false。
+ */
+export async function trustWorkspace(cwd, expectRoot, { configPath = claudeConfigPath() } = {}) {
+  // 先看配置读不读得出:读不出时不跑子命令(命令行遇到坏配置可能自行改写它),直接拒绝
+  await readConfigObject(await configTarget(configPath)).then((r) => {
+    if (r.obj.projects !== undefined && !isPlainObject(r.obj.projects)) throw new TrustError('CONFIG_UNREADABLE', 409, MESSAGES.CONFIG_UNREADABLE);
+  });
+  const info = await trustOf(cwd, { fresh: true });
+  if (typeof expectRoot !== 'string' || trustKey(expectRoot) !== trustKey(info.root)) {
+    throw new TrustError('TRUST_SCOPE_CHANGED', 409, MESSAGES.TRUST_SCOPE_CHANGED);
+  }
+  const k = trustKey(info.directory);
+  const done = (patch) => { const r = { ...info, trusted: true, ...patch }; trustedCache.set(k, r); return r; };
+  if (info.source === 'native') return { ...info, written: false };
+  if (info.isHome) { sessionRun.add(k); return done({ source: 'session-run', written: false }); }
+  if (info.nativeCheck !== 'ok') { await addCcGuiRecord(info.root); return done({ source: 'cc-gui', written: false, nativeVerified: false }); }
+  await updateClaudeConfig((obj) => setTrustEntry(obj, info.root), { configPath });
+  const after = await probeNative(info.directory);
+  if (after?.trusted === true) return done({ source: 'native', written: true, nativeVerified: true });
+  await addCcGuiRecord(info.root);
+  return done({ source: 'cc-gui', written: true, nativeVerified: false });
+}
+
+/** 仅供单测:清空运行期状态。 */
+export function _resetTrustStateForTest() {
+  trustedCache.clear(); inflight.clear(); sessionRun.clear();
+  records = { legacy: new Set(), ccGui: new Set(), snapshotAt: null };
+  initPromise = null; versionCache = { bin: null, at: 0, value: null };
+}

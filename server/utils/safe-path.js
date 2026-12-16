@@ -739,3 +739,8 @@ export const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 export function isSessionUuid(s) {
   return typeof s === 'string' && SESSION_UUID_RE.test(s);
 }
+
+/** r249a 信任快照用:projects/<目录名> 登记的工作目录(.cgui-meta.json 优先,否则最新会话记录开头的 cwd);取不到 null。 */
+export async function registeredCwdOnDisk(projectDir) {
+  return (await registeredRecordOnDisk(projectDir, lstatPromise)).cwd;
+}

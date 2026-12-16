@@ -7,6 +7,7 @@ import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { getActiveChatProcesses, claudeSpawn, cleanChildEnv, safeModelArg, stopBgTaskNative } from './chat.js';
 import { checkWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
+import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { resolveClaude } from '../utils/claude-resolver.js';
 import { winCmdLineBudget } from '../utils/win-cmd.js';
 import {
@@ -568,6 +569,8 @@ router.post('/agents/background/dispatch', async (req, res) => {
   const gate = await checkWorkspacePath(String(cwd || ''), { label: 'cwd', legacy: true, mustExist: false });
   if (!gate.ok) return res.status(gate.status).json({ error: gate.message });
   dir = gate.lexical;
+  // r249a:工作区未信任 → 403,不起进程
+  { const deny = await workspaceTrustGate(dir); if (deny) return res.status(deny.status).json(deny.body); }
   // 实测:--bg 与 -p 冲突(-p 不起 interactive 会话,agents 无法 attach)——prompt 必须
   // 走位置参数:`claude --bg '<task>'`。
   const mode = permissionMode ?? 'acceptEdits';

@@ -15,7 +15,10 @@
 //   { ok:false, kind:'running' }:只有常驻进程会给(真还原时本会话有进程不空闲,chat.js 的 rewindFilesOnLiveSlot)。
 //   { busy:true }:只有续接进程会给(名额满,withSideRewind 不调 work)。
 import path from 'node:path';
-import { query } from '@anthropic-ai/claude-agent-sdk';
+import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
+import { cliQuery } from './launch-gate.js';
+// r249a:开发包会话经 cliQuery 把关(未信任工作区不起进程);保留本文件对开发包的导入,单测的开发包替身照常生效。
+const query = (p) => cliQuery(p, sdkQuery);
 import { cleanChildEnv } from '../utils/child-env.js';
 import { isSessionIdShape } from './session-reader.js';
 import { isRefId } from '../utils/message-anchor.js';

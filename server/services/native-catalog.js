@@ -11,7 +11,12 @@
 // 命令行层设置挡住钩子与「设置里写命令」的键(PROBE_SETTINGS),并固定会话记录保留天数(probeSettings);
 // 读完即关,超时或出错后进程连同子进程一并结束。
 // 不导入 chat.js(避免循环导入):活会话的查找由 chat.js 经 setLiveQueryLookup 注入。
-import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
+// r249a:起命令行统一经 launch-gate(工作目录须已信任或属 CC-GUI 自有目录);别名沿用 sdkQuery,注入点不变。
+import { query as sdkQueryRaw } from '@anthropic-ai/claude-agent-sdk';
+import { cliQuery, notTrustedError } from './launch-gate.js';
+// r249a:开发包会话经 cliQuery 把关;保留本文件对开发包的导入,单测替身照常生效。
+const sdkQuery = (p) => cliQuery(p, sdkQueryRaw);
+import { isWorkspaceTrusted } from './workspace-trust.js';
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promises as fsp, statSync, mkdirSync, lstatSync, chmodSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -270,6 +275,7 @@ async function direntKind(dir, ent) {
 export function createNativeCatalog(overrides = {}) {
   const d = {
     query: sdkQuery,
+    isTrusted: isWorkspaceTrusted, // r249a:工作区是否已信任(未信任时清单进程改在中立目录起、只读个人这一层)
     execFile: nodeExecFile,
     resolveCli: resolveCatalogCli,
     resolveWorkspace: (raw) => checkWorkspacePath(raw, { label: 'cwd' }), // 返回门禁对象(r243)
@@ -628,7 +634,10 @@ export function createNativeCatalog(overrides = {}) {
   async function readCommands({ cwd, sessionId, refresh } = {}) {
     try {
       const c = await checkCwd(cwd);
-      const cat = await getCatalog(c.cwd, !!refresh);
+      // r249a:未信任的工作区不在其中起清单进程:按中立目录、只读个人这一层(user + 空 MCP),结果带 workspaceTrusted:false。
+      const trusted = c.cwd ? await d.isTrusted(c.cwd) : true;
+      const catCwd = trusted ? c.cwd : null;
+      const cat = await getCatalog(catCwd, !!refresh);
       let error = cat.error;
       let commands = null;
       if (cat.value) {
@@ -636,7 +645,7 @@ export function createNativeCatalog(overrides = {}) {
         else error = error || nativeError(new CatalogError('CLI_TOO_OLD'));
       }
       // MCP 提示命令只取这个会话号、且工作区与请求相同的进程;不按工作区找别的会话;没有可用工作区不借(安全审计修复四)
-      if (commands && c.cwd && typeof sessionId === 'string' && sessionId) {
+      if (commands && catCwd && typeof sessionId === 'string' && sessionId) {
         const q = findLive({ sessionId, cwd: c.cwd, sessionOnly: true });
         if (q) {
           const names = new Set(commands.map((x) => x.name));
@@ -645,7 +654,7 @@ export function createNativeCatalog(overrides = {}) {
       }
       if (!error && c.invalid) error = nativeError(new CatalogError('INVALID_INPUT', '工作区路径不可用,已按中立目录读取'));
       // r243:工作区路径被门禁拒绝或不可用时另在顶层带 error(不论命令行读取是否出错;前端只读 native,菜单照常)
-      return { commands, native: nativeOf(cat.origin, cat.stale, error, cat.at), ...(c.invalid ? { error: '工作区路径不可用,已按中立目录读取' } : {}) };
+      return { commands, native: nativeOf(cat.origin, cat.stale, error, cat.at), ...(trusted ? {} : { workspaceTrusted: false }), ...(c.invalid ? { error: '工作区路径不可用,已按中立目录读取' } : {}) };
     } catch (err) {
       return { commands: null, native: nativeOf('probe', false, nativeError(err), d.now()) };
     }
@@ -691,11 +700,14 @@ export function createNativeCatalog(overrides = {}) {
   async function readAgents({ cwd, refresh } = {}) {
     try {
       const c = await checkCwd(cwd);
+      // r249a:未信任的工作区不在其中起清单进程:按中立目录、只读个人这一层(user + 空 MCP),结果带 workspaceTrusted:false。
+      const trusted = c.cwd ? await d.isTrusted(c.cwd) : true;
+      const catCwd = trusted ? c.cwd : null;
       const cfg = configDir(); // 个人代理目录在命令行配置目录下;不确定时不列个人目录文件
       const [cat, userFiles, projectIndex] = await Promise.all([
-        getCatalog(c.cwd, !!refresh),
+        getCatalog(catCwd, !!refresh),
         cfg.unsafe ? Promise.resolve([]) : listAgentFiles(path.join(cfg.dir, 'agents'), { withJson: true }),
-        c.cwd ? projectAgentIndex(c.cwd) : Promise.resolve(new Map()),
+        catCwd ? projectAgentIndex(catCwd) : Promise.resolve(new Map()),
       ]);
       let error = cat.error;
       let nativeAgents = null;
@@ -935,6 +947,7 @@ export function createNativeCatalog(overrides = {}) {
     if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
     const c = await checkCwd(cwd);
     if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
+    if (!(await d.isTrusted(c.cwd))) throw notTrustedError(c.cwd); // r249a:未信任不读工具清单(会起 MCP 服务器)
     const key = `${c.cwd}${KEY_SEP}${name}`;
     const cached = toolsCache.get(key);
     if (cached && !refresh && !cached.expired && d.now() - cached.at < d.toolsTtlMs) {
@@ -1247,6 +1260,7 @@ export function createNativeCatalog(overrides = {}) {
       const c = await raceTimeout(checkCwd(cwd), deadline - d.now());
       if (c === TIMEOUT) throw toggleTimeoutError();
       if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
+      if (!(await d.isTrusted(c.cwd))) throw notTrustedError(c.cwd); // r249a:未信任不能启停
       if (typeof enabled !== 'boolean') throw new CatalogError('INVALID_INPUT', 'enabled 必须是 true 或 false');
       if (await raceTimeout(prevTurn, deadline - d.now()) === TIMEOUT) throw toggleTimeoutError();
       ws = c.cwd;
@@ -1288,6 +1302,15 @@ export function createNativeCatalog(overrides = {}) {
     const c = await checkCwd(cwd);
     if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
     const ws = c.cwd;
+    // r249a:未信任时只读 .mcp.json 列名字(state:untrusted),不读运行状态、不起进程。
+    if (!(await d.isTrusted(ws))) {
+      let names = [];
+      try {
+        const j = JSON.parse(String(await readRegularFileCapped(path.join(ws, '.mcp.json'), MCP_JSON_MAX_BYTES) || '').replace(/^\uFEFF/, ''));
+        if (j && typeof j.mcpServers === 'object' && !Array.isArray(j.mcpServers)) names = Object.keys(j.mcpServers || {});
+      } catch { /* 没有或读不出:空名单 */ }
+      return { cwd: ws, live: false, disabled: [], servers: [], error: null, workspaceTrusted: false, mcpjson: { servers: names.map((name) => ({ name, state: 'untrusted' })) } };
+    }
     const [store, live] = await Promise.all([
       storeWithin(ws, d.stateTimeoutMs).then((s) => (s === TIMEOUT ? { unreadable: true } : s), () => ({ unreadable: true })),
       liveServerStatus(ws, typeof sessionId === 'string' && sessionId ? sessionId : null),

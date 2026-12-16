@@ -12,7 +12,10 @@
 //
 // 控制方法带 EXPERIMENTAL 后缀的按 SDK 自己的警告只当"实验通道":失败一律转成稳定 code
 // 上抛,绝不猜数字。
-import { query } from '@anthropic-ai/claude-agent-sdk';
+import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
+import { cliQuery } from '../services/launch-gate.js';
+// r249a:开发包会话经 cliQuery 把关(未信任工作区不起进程);保留本文件对开发包的导入,单测的开发包替身照常生效。
+const query = (p) => cliQuery(p, sdkQuery);
 import { cleanChildEnv } from '../routes/chat.js';
 import { tmpdir } from 'os';
 import { join } from 'path';

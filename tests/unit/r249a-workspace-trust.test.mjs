@@ -1,0 +1,178 @@
+// r249a 信任模块单测:写命令行配置(锁、临时文件 + rename、链接保留、不是 JSON、不存在)、expectRoot 不符、版本门槛与 git 安全子命令。
+// 家目录指向临时目录(在导入被测模块之前设好),不碰真实 ~/.claude.json。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r249a-unit-')));
+process.env.HOME = path.join(root, 'home');
+process.env.USERPROFILE = process.env.HOME;
+delete process.env.CLAUDE_CONFIG_DIR;
+fs.mkdirSync(process.env.HOME, { recursive: true });
+const wt = await import('../../server/services/workspace-trust.js');
+const gate = await import('../../server/services/launch-gate.js');
+
+let seq = 0;
+function freshConfig(content) {
+  const dir = path.join(root, `cfg-${seq += 1}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, '.claude.json');
+  if (content !== undefined) fs.writeFileSync(file, content);
+  return { dir, file };
+}
+const setRoot = (r) => (obj) => wt.setTrustEntry(obj, r);
+
+test('只设 projects[根].hasTrustDialogAccepted,其余内容解析后不变;不留临时文件', async () => {
+  const before = { keep: [1, { a: '中文' }], projects: { '/other': { hasTrustDialogAccepted: false, x: 1 }, '/w': { allowedTools: ['Read'] } } };
+  const { dir, file } = freshConfig(JSON.stringify(before));
+  assert.equal(await wt.updateClaudeConfig(setRoot('/w'), { configPath: file }), true);
+  const after = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(after.projects['/w'], { allowedTools: ['Read'], hasTrustDialogAccepted: true });
+  assert.deepEqual(after.projects['/other'], before.projects['/other']);
+  assert.deepEqual(after.keep, before.keep);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['.claude.json'], '锁目录与临时文件都应已清掉');
+  assert.equal(await wt.updateClaudeConfig(setRoot('/w'), { configPath: file }), false, '已是 true 时不再写');
+});
+
+test('配置不存在或为空 → 新建,只含这一条目', async () => {
+  const a = freshConfig();
+  await wt.updateClaudeConfig(setRoot('/r'), { configPath: a.file });
+  assert.deepEqual(JSON.parse(fs.readFileSync(a.file, 'utf8')), { projects: { '/r': { hasTrustDialogAccepted: true } } });
+  const b = freshConfig('   \n');
+  await wt.updateClaudeConfig(setRoot('/r'), { configPath: b.file });
+  assert.deepEqual(JSON.parse(fs.readFileSync(b.file, 'utf8')), { projects: { '/r': { hasTrustDialogAccepted: true } } });
+});
+
+test('不是 JSON 对象、projects 或条目不是对象 → CONFIG_UNREADABLE,文件逐字节不变', async () => {
+  for (const content of ['{ not json,,', '[1,2]', '"str"', JSON.stringify({ projects: [] }), JSON.stringify({ projects: { '/r': 'x' } })]) {
+    const { file } = freshConfig(content);
+    await assert.rejects(wt.updateClaudeConfig(setRoot('/r'), { configPath: file }), (e) => e.code === 'CONFIG_UNREADABLE' && e.status === 409);
+    assert.equal(fs.readFileSync(file, 'utf8'), content);
+    assert.equal(fs.existsSync(`${file}.lock`), false, '出错也要放锁');
+  }
+});
+
+test('带 UTF-8 BOM 照常解析', async () => {
+  const { file } = freshConfig(`﻿${JSON.stringify({ a: 1 })}`);
+  await wt.updateClaudeConfig(setRoot('/r'), { configPath: file });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { a: 1, projects: { '/r': { hasTrustDialogAccepted: true } } });
+});
+
+test('配置是符号链接:写到目标文件,链接保留;锁按链接路径命名', async () => {
+  const { dir, file } = freshConfig();
+  const target = path.join(dir, 'real-config.json');
+  fs.writeFileSync(target, JSON.stringify({ a: 1 }));
+  fs.symlinkSync(target, file);
+  await wt.updateClaudeConfig(setRoot('/r'), { configPath: file });
+  assert.equal(fs.lstatSync(file).isSymbolicLink(), true);
+  assert.equal(fs.readlinkSync(file), target);
+  assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')).projects, { '/r': { hasTrustDialogAccepted: true } });
+});
+
+test('锁:被占时等到放锁后写入;陈旧锁(修改时间超过 10 秒)清掉后写入', async () => {
+  const a = freshConfig('{}');
+  fs.mkdirSync(`${a.file}.lock`);
+  const t0 = Date.now();
+  setTimeout(() => fs.rmdirSync(`${a.file}.lock`), 300);
+  await wt.updateClaudeConfig(setRoot('/r'), { configPath: a.file });
+  assert.ok(Date.now() - t0 >= 250, '应等到锁被放掉');
+  assert.equal(JSON.parse(fs.readFileSync(a.file, 'utf8')).projects['/r'].hasTrustDialogAccepted, true);
+  const b = freshConfig('{}');
+  fs.mkdirSync(`${b.file}.lock`);
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(`${b.file}.lock`, old, old);
+  await wt.updateClaudeConfig(setRoot('/r'), { configPath: b.file });
+  assert.equal(JSON.parse(fs.readFileSync(b.file, 'utf8')).projects['/r'].hasTrustDialogAccepted, true);
+});
+
+test('锁一直新鲜:约 5 秒后 CONFIG_LOCKED,文件不变', async () => {
+  const { file } = freshConfig('{"a":1}');
+  fs.mkdirSync(`${file}.lock`);
+  const keep = setInterval(() => { const n = new Date(); try { fs.utimesSync(`${file}.lock`, n, n); } catch { /* 已删 */ } }, 500);
+  const t0 = Date.now();
+  try {
+    await assert.rejects(wt.updateClaudeConfig(setRoot('/r'), { configPath: file }), (e) => e.code === 'CONFIG_LOCKED' && e.status === 423);
+  } finally { clearInterval(keep); }
+  assert.ok(Date.now() - t0 >= 4500 && Date.now() - t0 < 9000);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{"a":1}');
+});
+
+test('trustWorkspace:expectRoot 与重算的根不同 → TRUST_SCOPE_CHANGED,配置不变', async () => {
+  const { file } = freshConfig('{"a":1}');
+  const ws = path.join(root, 'ws-scope');
+  fs.mkdirSync(ws);
+  await assert.rejects(wt.trustWorkspace(ws, path.join(ws, 'not-root'), { configPath: file }), (e) => e.code === 'TRUST_SCOPE_CHANGED' && e.status === 409);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{"a":1}');
+});
+
+test('trustWorkspace:配置不是 JSON 时先拒绝(不跑子命令)', async () => {
+  const { file } = freshConfig('nope');
+  const ws = path.join(root, 'ws-bad');
+  fs.mkdirSync(ws);
+  await assert.rejects(wt.trustWorkspace(ws, ws, { configPath: file }), (e) => e.code === 'CONFIG_UNREADABLE');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'nope');
+});
+
+test('版本解析与门槛', () => {
+  assert.deepEqual(wt.parseCliVersion('2.1.341 (Claude Code)'), [2, 1, 341]);
+  assert.equal(wt.parseCliVersion('garbage'), null);
+  assert.equal(wt.versionAtLeast([2, 1, 341]), true);
+  assert.equal(wt.versionAtLeast([2, 1, 318]), false);
+  assert.equal(wt.versionAtLeast([2, 2, 0]), true);
+  assert.equal(wt.versionAtLeast([3, 0, 0]), true);
+  assert.equal(wt.versionAtLeast(null), false);
+});
+
+test('claudeConfigPath:CLAUDE_CONFIG_DIR 优先', () => {
+  assert.equal(wt.claudeConfigPath({ CLAUDE_CONFIG_DIR: '/x/cfg' }, '/h'), path.join('/x/cfg', '.claude.json'));
+  assert.equal(wt.claudeConfigPath({}, '/h'), path.join('/h', '.claude.json'));
+});
+
+test('git 安全子命令判定', () => {
+  for (const a of [['rev-parse', 'HEAD'], ['branch', '--show-current'], ['symbolic-ref', '--short', '-q', 'HEAD'], ['log', '-1', '--format=%H'], ['rev-list', '--count', 'a..b'], ['worktree', 'list', '--porcelain'], ['-c', 'core.fsmonitor=false', 'rev-parse', 'HEAD']]) {
+    assert.equal(gate.isSafeGitArgs(a), true, a.join(' '));
+  }
+  for (const a of [['status', '--porcelain'], ['diff'], ['ls-files'], ['checkout', 'HEAD', '--', 'x'], ['add', '-A'], ['worktree', 'add', 'x'], ['log', '-p'], ['log', '--stat'], ['init'], [], null]) {
+    assert.equal(gate.isSafeGitArgs(a), false, String(a));
+  }
+});
+
+test('起命令行的统一检查:未信任目录抛 WORKSPACE_NOT_TRUSTED,CC-GUI 自有目录放行', () => {
+  const ws = path.join(root, 'ws-untrusted');
+  fs.mkdirSync(ws);
+  assert.throws(() => gate.assertCliCwd(ws), (e) => e.code === 'WORKSPACE_NOT_TRUSTED' && e.status === 403 && e.body.trust.nativeRequired === false);
+  assert.throws(() => gate.cliSpawnOptions({ cwd: ws }), (e) => e.code === 'WORKSPACE_NOT_TRUSTED');
+  const own = gate.cliSpawnOptions({});
+  assert.equal(gate.isOwnDir(own.cwd), true, '没给 cwd 时放到 CC-GUI 自有空目录');
+  assert.doesNotThrow(() => gate.assertCliCwd(own.cwd));
+});
+
+test('快照:登记过的工作目录按真实路径收录,家目录不收', async () => {
+  const home = path.join(root, 'snap-home');
+  const projects = path.join(home, '.claude', 'projects');
+  const a = path.join(root, 'snap-a');
+  fs.mkdirSync(a, { recursive: true });
+  for (const [name, cwd] of [['p-a', a], ['p-home', home]]) {
+    fs.mkdirSync(path.join(projects, name), { recursive: true });
+    fs.writeFileSync(path.join(projects, name, 's.jsonl'), `${JSON.stringify({ type: 'user', cwd, sessionId: 's' })}\n`);
+  }
+  assert.deepEqual(await wt.snapshotLegacy({ home, projectsDir: projects }), [fs.realpathSync(a)]);
+});
+
+test('开发包会话:读工作区配置的要求已信任;不加载设置且 strict 的内部进程放行', () => {
+  assert.equal(gate.queryNeedsTrust({}), true);
+  assert.equal(gate.queryNeedsTrust({ settingSources: ['user', 'project', 'local'], strictMcpConfig: true }), true);
+  assert.equal(gate.queryNeedsTrust({ settingSources: ['local'], strictMcpConfig: true }), true);
+  assert.equal(gate.queryNeedsTrust({ settingSources: [] }), true, '没开 strict 会起 .mcp.json 里的服务');
+  assert.equal(gate.queryNeedsTrust({ settingSources: ['user'], strictMcpConfig: true }), false);
+  assert.equal(gate.queryNeedsTrust({ settingSources: [], strictMcpConfig: true }), false);
+  const ws = path.join(root, 'ws-q');
+  fs.mkdirSync(ws);
+  let called = null;
+  assert.throws(() => gate.cliQuery({ prompt: 'x', options: { cwd: ws } }, (p) => { called = p; }), (e) => e.code === 'WORKSPACE_NOT_TRUSTED');
+  assert.equal(called, null, '被拒时不调开发包');
+  gate.cliQuery({ prompt: 'x', options: { cwd: ws, settingSources: [], strictMcpConfig: true } }, (p) => { called = p; });
+  assert.equal(called.options.cwd, ws);
+});

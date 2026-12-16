@@ -7,7 +7,11 @@ import { readFile, readdir, access } from 'node:fs/promises';
 import { forEachLineNL } from '../utils/jsonl-parser.js';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { query, AbortError } from '@anthropic-ai/claude-agent-sdk';
+import { query as sdkQuery, AbortError } from '@anthropic-ai/claude-agent-sdk';
+import { cliQuery, cliSpawnOptions } from '../services/launch-gate.js';
+// r249a:开发包会话经 cliQuery 把关(未信任工作区不起进程);保留本文件对开发包的导入,单测的开发包替身照常生效。
+const query = (p) => cliQuery(p, sdkQuery);
+import { workspaceTrustGate, isWorkspaceTrusted } from '../services/workspace-trust.js';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, readFirstRealUserText, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence } from '../services/session-reader.js';
 import { dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
@@ -397,6 +401,7 @@ export function resolveCompactWindowSettings(model) {
 // cmd.exe;Node 出于安全也拒绝直接跑 .cmd)→ cmd.exe /c 包一层,并把超长的
 // --settings inline JSON 落临时文件传路径(避开 cmd.exe 对 JSON 引号的破坏)。
 export function claudeSpawn(args, opts) {
+  opts = cliSpawnOptions(opts); // r249a:工作目录须已信任或属 CC-GUI 自有目录;没给工作目录的放到 CC-GUI 自有空目录
   const resolved = resolveClaude()?.path || null;
   if (process.platform === 'win32') {
     if (spawnViaCmdExe(resolved)) {
@@ -2927,6 +2932,12 @@ async function handleChatPost(req, res) {
       code: 'CHAT_INVALID_CWD',
       error: '工作目录不存在或无法访问，请在左侧选择一个有效的工作区后重试。',
     });
+  }
+
+  // r249a:工作区未信任 → 403(在回合登记、建会话、写 .cgui-meta.json、起进程之前;被拒的 clientTurnId 没有登记,信任后可原样重发)。
+  {
+    const deny = await workspaceTrustGate(workingDir);
+    if (deny) return res.status(deny.status).json(deny.body);
   }
 
   // r196:页面的后台排空(不在任何窗格里的会话,这一轮结束后自动发出排队消息)才带 queuedDrain:true;不带时下面两处行为不变。
@@ -6421,11 +6432,18 @@ router.post('/chat/btw', async (req, res) => {
     return res.status(400).json({ error: 'sessionId 格式不合法' });
   }
   const model = safeModelArg(String(req.body?.model || '').replace(/\[1m\]/i, ''));
-  const cwd = (typeof req.body?.cwd === 'string' && req.body.cwd) ? req.body.cwd : homedir();
+  // r249a:缺 cwd 回 400,不再回落家目录(家目录未信任时会在那里起命令行)。
+  if (typeof req.body?.cwd !== 'string' || !req.body.cwd) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: 'cwd 缺失或不是字符串' });
+  const cwd = req.body.cwd;
   // r243:同 /api/chat,Windows 网络共享形态的工作目录在任何文件系统调用之前拒绝。
   if (isWindowsNetworkPath(cwd)) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });
   try { if (!statSync(cwd).isDirectory()) throw new Error('nd'); }
   catch { return res.status(400).json({ error: '工作目录无效' }); }
+  // r249a:工作区未信任 → 403,不起进程(会话进程原生回答的那条路也一并挡在这里之前)。
+  {
+    const deny = await workspaceTrustGate(cwd);
+    if (deny) return res.status(deny.status).json(deny.body);
+  }
 
   // r235:会话有可用进程(空闲或回合进行中)→ 由它原生回答(askSideQuestionNative)。不起进程,所以不过会话锁;
   // model 不用,命令行用该进程当前的模型。草稿(无 sessionId)、没有可用进程、命令行不认 side_question 时走下面的子进程做法。
@@ -6809,6 +6827,8 @@ router.get('/context/:sessionId', async (req, res) => {
   // r243(审计后定案第 1 条):Windows 网络共享形态的工作目录在下面的 stat 与起命令行之前拒绝(两者都会连到路径里的主机),
   // 响应与 /api/chat 相同。上面两处 canonicalCwd 遇这种形态只按字面归一、不碰盘。
   if (isWindowsNetworkPath(cwd)) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });
+  // r249a:工作区未信任 → 不起进程、不借会话进程,回 available:false。
+  if (!(await isWorkspaceTrusted(cwd))) return res.json({ available: false, reason: 'WORKSPACE_NOT_TRUSTED' });
 
   // 快路(#26 常驻进程红利):目标会话的保活进程还在(流式中或 idle)→ 直调 SDK 控制
   // 请求 getContextUsage(),毫秒返回、不 fork、不留 jsonl、不碰 TCC。

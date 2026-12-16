@@ -6,6 +6,8 @@ import { join, resolve, relative, extname, isAbsolute } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
 import { checkWorkspacePath, shouldFollowListedLink } from '../utils/safe-path.js';
+import { gitIn } from '../services/launch-gate.js';
+import { isWorkspaceTrusted } from '../services/workspace-trust.js';
 import { rawResponseSecurityHeaders } from '../utils/raw-response-headers.js';
 
 const router = Router();
@@ -94,14 +96,13 @@ async function listProjectFiles(cwd) {
   const c = _fileSearchCache.get(cwd);
   if (c && Date.now() - c.at < 15_000) return c.list;
   let list = null;
-  try {
-    list = await new Promise((res, rej) => {
-      execFile('git', ['ls-files', '--cached', '--others', '--exclude-standard'], { cwd, timeout: 8000, maxBuffer: 16 * 1024 * 1024 }, (e, out) => {
-        if (e) return rej(e);
-        res(String(out).split('\n').map((s) => s.trim()).filter(Boolean));
-      });
-    });
-  } catch { /* 非 git 项目走递归 */ }
+  // r249a:未信任的工作区不跑 git ls-files(会执行仓库配置里的 fsmonitor),直接走目录遍历。
+  if (await isWorkspaceTrusted(cwd)) {
+    try {
+      const { stdout } = await gitIn(cwd, ['ls-files', '--cached', '--others', '--exclude-standard'], { timeout: 8000, maxBuffer: 16 * 1024 * 1024 });
+      list = String(stdout).split('\n').map((s) => s.trim()).filter(Boolean);
+    } catch { /* 非 git 项目走递归 */ }
+  }
   if (!list) {
     list = [];
     const walk = async (dir, rel, depth) => {
