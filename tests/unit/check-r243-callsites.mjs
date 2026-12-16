@@ -1,0 +1,189 @@
+// check-r243-callsites:路径门禁的各调用点(r243 T6)。真实路由挂到最小 express(听 127.0.0.1 随机端口),内置终端直接调
+// handleTerminalMessage。夹具建在系统临时目录的物理路径下,HOME 指向隔离家目录,剥掉 ANTHROPIC_* 与代理变量。
+// 每个调用点各一条「工作目录链接指向外部 → 被拒」;记忆与项目钩子各一条「文件级链接指向外部 → 被拒」;以链接为根的工作区放行;
+// 局域网来源的会话导出(行为清单 21,Host 头不是本机名 = 局域网来源);Windows 网络形态的数据入口(注入 win32,行为清单 23–24
+// 的判定逻辑)。被拒的用例同时核对外部目录 O 没有新文件、内容没变。
+// node tests/unit/check-r243-callsites.mjs
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r243-callsites-')));
+const HOME = path.join(TMP, 'home');
+const PROJECTS = path.join(HOME, '.claude', 'projects');
+for (const d of [PROJECTS, path.join(HOME, '.claude-gui')]) fs.mkdirSync(d, { recursive: true });
+process.env.HOME = HOME; process.env.USERPROFILE = HOME; process.env.CGUI_DISABLE_FILE_WATCHER = '1';
+for (const k of Object.keys(process.env)) if (/^ANTHROPIC_/.test(k) || /^(https?|all)_proxy$/i.test(k) || k === 'CLAUDE_CONFIG_DIR') delete process.env[k];
+
+const { projectDirNameOf, PATH_GATE_MESSAGES: M } = await import('../../server/utils/safe-path.js');
+const { default: express } = await import('express');
+const app = express();
+app.use(express.json());
+for (const r of ['files', 'memory', 'settings', 'git', 'worktree', 'file-changes', 'agents', 'sessions', 'remote-control']) {
+  app.use('/api', (await import(`../../server/routes/${r}.js`)).default);
+}
+const { handleTerminalMessage } = await import('../../server/routes/terminal.js');
+const { sdkReadDirFor } = await import('../../server/services/session-reader.js');
+const { planFileRestore, FILE_OUTSIDE_WORKSPACE } = await import('../../server/services/file-history-restore.js');
+const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+const port = server.address().port;
+
+// host 不给时是本机来源;给一个非本机名 = 局域网来源(services/auth.js 的 isLocalReq 按 Host 判定)。
+const call = (method, p, body, host) => new Promise((resolve, reject) => {
+  const data = body === undefined ? '' : JSON.stringify(body);
+  const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) };
+  if (host) headers.host = host;
+  const req = http.request({ host: '127.0.0.1', port, path: `/api${p}`, method, headers }, (res) => {
+    let s = ''; res.on('data', (c) => { s += c; });
+    res.on('end', () => { let b = null; try { b = JSON.parse(s); } catch { /* 非 JSON */ } resolve({ status: res.statusCode, body: b, text: s }); });
+  });
+  req.on('error', reject); req.end(data);
+});
+const q = encodeURIComponent;
+
+const results = [];
+async function check(name, fn) {
+  try { await fn(); results.push(true); console.log(`  ok  ${name}`); }
+  catch (e) { results.push(false); console.log(`  FAIL ${name}\n       ${String(e?.stack || e).split('\n').slice(0, 4).join('\n       ')}`); }
+}
+const mk = (p) => { fs.mkdirSync(p, { recursive: true }); return p; };
+const register = (p) => mk(path.join(PROJECTS, projectDirNameOf(p)));
+const O = mk(path.join(TMP, 'outside')); mk(path.join(O, 'dc')); fs.writeFileSync(path.join(O, 't.md'), 'orig');
+mk(path.join(HOME, 'sub')); fs.symlinkSync(O, path.join(HOME, 'lnk'));
+const W = mk(path.join(TMP, 'ws')); fs.symlinkSync(O, path.join(W, 'lnk')); register(W);
+const W6 = mk(path.join(TMP, 'w6')); fs.symlinkSync(path.join(O, 't.md'), path.join(W6, 'CLAUDE.md')); fs.symlinkSync(path.join(O, 'dc'), path.join(W6, '.claude')); register(W6);
+const W5 = mk(path.join(TMP, 'w5')); fs.writeFileSync(path.join(W5, 'AGENTS.md'), 'a'); fs.symlinkSync('AGENTS.md', path.join(W5, 'CLAUDE.md')); register(W5);
+const W2 = mk(path.join(TMP, 'w2')); mk(path.join(W2, 'sub')); fs.writeFileSync(path.join(W2, 'w2.txt'), 'w');
+const R = path.join(TMP, 'r-link'); fs.symlinkSync(W2, R); register(R);
+const WL = path.join(W, 'lnk');
+const snapshot = (dir) => {
+  const out = {};
+  const walk = (d, rel) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); const r = `${rel}/${e.name}`; if (e.isDirectory()) { out[r] = 'dir'; walk(p, r); } else out[r] = fs.readFileSync(p, 'utf8'); } };
+  walk(dir, '');
+  return out;
+};
+const O_BEFORE = snapshot(O);
+const projectsBefore = () => fs.readdirSync(PROJECTS).sort();
+const rejected = (r, status, error) => {
+  assert.equal(r.status, status, r.text.slice(0, 200));
+  assert.equal(r.body?.error, error, r.text.slice(0, 200));
+  assert.ok(!r.text.includes(TMP), `响应回显了路径:${r.text.slice(0, 200)}`);
+};
+
+console.log('[文件浏览、内置终端、远程控制]');
+await check('files/list:W/lnk 403 链接越界;以链接为根的工作区 R 与 R/sub 200,列出 W2 的内容', async () => {
+  rejected(await call('GET', `/files/list?path=${q(WL)}`), 403, M.link);
+  const top = await call('GET', `/files/list?path=${q(R)}`);
+  assert.equal(top.status, 200, top.text.slice(0, 200));
+  assert.deepEqual(top.body.entries.map((e) => e.name).sort(), ['sub', 'w2.txt']);
+  assert.equal((await call('GET', `/files/list?path=${q(path.join(R, 'sub'))}`)).status, 200);
+});
+await check('term-open:W/lnk → TERM_FORBIDDEN_CWD + 链接越界文案,不回显路径,无 term-opened', async () => {
+  const frames = [];
+  const ws = { readyState: 1, send(s) { frames.push(JSON.parse(s)); } };
+  handleTerminalMessage(ws, { type: 'term-open', id: 'r243lnk', cols: 80, rows: 24, cwd: WL });
+  for (let i = 0; i < 100 && !frames.some((f) => f.id === 'r243lnk'); i++) await new Promise((r) => setTimeout(r, 50));
+  const f = frames.find((x) => x.id === 'r243lnk');
+  assert.equal(f?.type, 'term-error', JSON.stringify(frames));
+  assert.equal(f.code, 'TERM_FORBIDDEN_CWD');
+  assert.equal(f.error, M.link);
+  assert.ok(!JSON.stringify(frames).includes(TMP));
+});
+await check('remote-control:cwd=W/lnk 400 链接越界,不起进程', async () => {
+  rejected(await call('POST', '/remote-control', { sessionId: '11111111-2222-4333-8444-555555555555', cwd: WL }), 400, M.link);
+});
+
+console.log('[记忆]');
+await check('PUT /api/memory local cwd=H/lnk 403;project W6(CLAUDE.md → 外部)PUT / GET 403 链接越界;W5(CLAUDE.md → AGENTS.md)200', async () => {
+  rejected(await call('PUT', '/memory', { level: 'local', cwd: path.join(HOME, 'lnk'), content: 'x' }), 403, M.link);
+  rejected(await call('PUT', '/memory', { level: 'project', cwd: W6, content: 'x' }), 403, M.link);
+  rejected(await call('GET', `/memory?level=project&cwd=${q(W6)}`), 403, M.link);
+  const ok = await call('PUT', '/memory', { level: 'project', cwd: W5, content: 'x' });
+  assert.equal(ok.status, 200, ok.text);
+  assert.equal(fs.readFileSync(path.join(W5, 'AGENTS.md'), 'utf8'), 'x');
+  assert.equal(fs.lstatSync(path.join(W5, 'CLAUDE.md')).isSymbolicLink(), true);
+  rejected(await call('GET', `/memory?level=local&cwd=${q(path.join(W, 'nope'))}`), 404, 'not found');
+});
+await check('自动记忆:cwd=W/lnk、cwd=O 写入 403;家目录内未登记 403 未登记文案;不建登记;已登记 W 写入 200', async () => {
+  const before = projectsBefore();
+  rejected(await call('PUT', '/memory/entries/a.md', { cwd: WL, content: 'x' }), 403, M.link);
+  rejected(await call('PUT', '/memory/entries/a.md', { cwd: O, content: 'x' }), 403, M.outside);
+  rejected(await call('PUT', '/memory/entries/a.md', { cwd: path.join(HOME, 'sub'), content: 'x' }), 403, M.unregistered);
+  assert.deepEqual(projectsBefore(), before, 'projects 下不新建目录');
+  const list = await call('GET', `/memory/entries?cwd=${q(path.join(HOME, 'sub'))}`);
+  assert.equal(list.status, 200); assert.deepEqual(list.body.entries, []);
+  assert.equal((await call('GET', `/memory/entries/a.md?cwd=${q(path.join(HOME, 'sub'))}`)).status, 404);
+  assert.equal((await call('DELETE', `/memory/entries/a.md?cwd=${q(path.join(HOME, 'sub'))}`)).status, 404);
+  assert.equal((await call('PUT', '/memory/entries/a.md', { cwd: W, content: 'x' })).status, 200);
+});
+
+console.log('[项目钩子、git、工作树、撤回改动、后台代理、清理工作区]');
+const HOOKS = { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo r243' }] }] };
+await check('project-hooks:cwd=W/lnk 400 path outside $HOME;W6(.claude → 外部)PUT / GET 400 链接越界,外部不出现 settings.json', async () => {
+  rejected(await call('PUT', '/project-hooks', { cwd: WL, hooks: HOOKS }), 400, 'path outside $HOME');
+  rejected(await call('PUT', '/project-hooks', { cwd: W6, hooks: HOOKS }), 400, M.link);
+  rejected(await call('GET', `/project-hooks?cwd=${q(W6)}`), 400, M.link);
+  assert.equal(fs.existsSync(path.join(O, 'dc', 'settings.json')), false);
+});
+await check('git status / git init:cwd=W/lnk 400 cwd outside $HOME;以链接为根的工作区 R 的 git status 200', async () => {
+  rejected(await call('GET', `/git/status?cwd=${q(WL)}`), 400, 'cwd outside $HOME');
+  rejected(await call('POST', '/git/init', { cwd: WL }), 400, 'cwd outside $HOME');
+  assert.equal((await call('GET', `/git/status?cwd=${q(R)}`)).status, 200);
+});
+await check('worktree:GET / POST cwd=W/lnk 400 path outside $HOME', async () => {
+  rejected(await call('GET', `/worktree?cwd=${q(WL)}`), 400, 'path outside $HOME');
+  rejected(await call('POST', '/worktree', { cwd: WL }), 400, 'path outside $HOME');
+});
+await check('file/revert、file/open:file=W/lnk/t.md 400 path outside $HOME', async () => {
+  rejected(await call('POST', '/file/revert', { file: path.join(WL, 't.md') }), 400, 'path outside $HOME');
+  rejected(await call('POST', '/file/open', { file: path.join(WL, 't.md') }), 400, 'path outside $HOME');
+});
+await check('后台代理派发、清理工作区:cwd=W/lnk 400 cwd outside $HOME', async () => {
+  rejected(await call('POST', '/agents/background/dispatch', { cwd: WL, prompt: 'r243 task' }), 400, 'cwd outside $HOME');
+  rejected(await call('POST', '/project/purge', { cwd: WL }), 400, 'cwd outside $HOME');
+});
+
+console.log('[会话导出:局域网来源只认家目录(行为清单 21)]');
+await check('局域网来源 targetPath=H/lnk/x.md 400 targetPath outside $HOME,O 下不出现 x.md;家目录内 200;本机来源不受影响', async () => {
+  const lan = 'lan-r243.example:9';
+  rejected(await call('POST', '/export-session', { md: '# r243', targetPath: path.join(HOME, 'lnk', 'x.md') }, lan), 400, 'targetPath outside $HOME');
+  rejected(await call('POST', '/export-session', { md: '# r243', targetPath: path.join(HOME, 'lnk', 'y') }, lan), 400, 'targetPath outside $HOME');
+  assert.equal(fs.existsSync(path.join(O, 'x.md')) || fs.existsSync(path.join(O, 'y.md')), false);
+  const okLan = await call('POST', '/export-session', { md: '# r243', targetPath: path.join(HOME, 'sub', 'lan.md') }, lan);
+  assert.equal(okLan.status, 200, okLan.text);
+  assert.equal(fs.readFileSync(path.join(HOME, 'sub', 'lan.md'), 'utf8').includes('# r243'), true);
+  const okLocal = await call('POST', '/export-session', { md: '# r243', targetPath: path.join(W2, 'local.md') });
+  assert.equal(okLocal.status, 200, okLocal.text);
+});
+
+console.log('[Windows 网络形态的数据入口(注入 win32)]');
+await check('sdkReadDirFor:最后一条 cwd 是网络共享路径也不取真实路径,返回 undefined(不带 dir 读)', async () => {
+  const calls = [];
+  const stub = async (p) => { calls.push(p); return p; };
+  const bs = String.fromCharCode(92);
+  for (const cwd of [`${bs}${bs}host${bs}s${bs}p`, '//host/s/p', `${bs}${bs}?${bs}UNC${bs}host${bs}s${bs}p`]) {
+    const records = [{ type: 'user', cwd: 'C:\\Users\\me\\proj' }, { type: 'user', cwd }];
+    assert.equal(await sdkReadDirFor(records, path.join(PROJECTS, '--host-s-p', 'a.jsonl'), 'win32', stub), undefined, cwd);
+  }
+  assert.ok(!calls.some((p) => /^[\\/]{2}/.test(p)), `网络形态被解析:${JSON.stringify(calls)}`);
+  assert.ok(calls.includes('C:\\Users\\me\\proj'), '往前找的本地候选照常解析(证明走到了候选逻辑)');
+});
+await check('恢复文件:会话 cwd 是网络形态 → 不在工作区内', async () => {
+  const r = await planFileRestore({
+    records: [{ type: 'user', cwd: '//host/s/p', sessionId: '11111111-2222-4333-8444-555555555555' }],
+    sessionId: '11111111-2222-4333-8444-555555555555', messageUuid: '11111111-2222-4333-8444-666666666666',
+    // file 在 cwd 之内(按字符串):不拦网络形态时会继续往下查登记、得到 FILE_BACKUP_MISSING,可鉴别
+    file: '//host/s/p/f.txt', configDir: path.join(HOME, '.claude'), platform: 'win32',
+  });
+  assert.deepEqual(r, { ...FILE_OUTSIDE_WORKSPACE });
+});
+
+await check('外部目录 O 全程没有新文件、内容没变', async () => { assert.deepEqual(snapshot(O), O_BEFORE); });
+
+await new Promise((r) => server.close(r));
+fs.rmSync(TMP, { recursive: true, force: true });
+const failed = results.filter((x) => !x).length;
+console.log(`\ncheck-r243-callsites: ${results.length - failed}/${results.length} passed`);
+process.exit(failed ? 1 : 0);
