@@ -6391,8 +6391,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             setChatMessages([]);
             roundUuidsRef.current = new Set();   // r141:旧会话归档,它的 uuid 不得留到新会话
             dropUserStash(conversationResetFrom); // r118:旧会话归档,它的暂存气泡别在切回时被补回来
-            dropStashedLocalNotices(conversationResetFrom); // r246:旧会话的暂存提示同样作废
             dropRetained(conversationResetFrom); // r182:旧会话归档,它的留存副本一并删
+            dropStashedLocalNotices(conversationResetFrom); // r246:旧会话的暂存提示同样作废
             continue;
           }
 
