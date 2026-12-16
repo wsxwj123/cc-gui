@@ -49,10 +49,15 @@ function normPath(p) {
 /** 校验 query/body 里的 path 是本仓 `git worktree list` 登记的树。
  *  safe() 只挡 $HOME 外与 ../,白名单再收紧到"只能对本仓 worktree 执行 git",
  *  不开任意路径 git 执行口。校验失败已写响应,调用方拿到 null 直接 return。 */
-async function requireWorktree(req, res) {
+async function requireWorktree(req, res, { needTrust = false } = {}) {
   const src = req.method === 'GET' ? req.query : (req.body || {});
   const cwd = await safe(String(src.cwd || ''));
   const wtPath = await safe(String(src.path || ''));
+  // r249a:写操作(提交、合并)在任何 git 调用之前判定工作区信任(工作树与主仓同一个根),未信任回 403、不跑 git
+  if (needTrust) {
+    const deny = await workspaceTrustGate(cwd);
+    if (deny) { res.status(deny.status).json(deny.body); return null; }
+  }
   const root = await findGitRoot(cwd);
   if (!root) { res.status(400).json({ error: 'not inside a git repo' }); return null; }
   const out = await gitIn(root, ['worktree', 'list', '--porcelain'], { timeout: 10000 });
@@ -108,10 +113,10 @@ router.post('/worktree', async (req, res) => {
     // 全非 ASCII 名(如中文)会整体塌缩成 '---':与输入毫无关联,且第二个中文名
     // 撞车"分支已存在"。净化后不含任何字母数字 → 回落时间戳名。
     if (!/[a-zA-Z0-9]/.test(name)) name = `session-${Date.now()}`;
+    // r249a:工作区未信任 → 403,判定在任何 git 调用之前(worktree add 会检出文件,执行仓库配置里的过滤器)
+    { const deny = await workspaceTrustGate(cwd); if (deny) return res.status(deny.status).json(deny.body); }
     const root = await findGitRoot(cwd);
     if (!root) return res.status(400).json({ error: 'not inside a git repo' });
-    // r249a:工作区未信任 → 403(worktree add 会检出文件,执行仓库配置里的过滤器)
-    { const deny = await workspaceTrustGate(root); if (deny) return res.status(deny.status).json(deny.body); }
 
     // 可选 base:白名单字符集 + rev-parse 验证确实指向一个 commit,两关都过才用。
     let base = null;
@@ -301,7 +306,7 @@ const gitIdentityEnv = () => ({
 /** POST /api/worktree/commit  { cwd, path, files[], message } → 勾选的脏文件提交 */
 router.post('/worktree/commit', async (req, res) => {
   try {
-    const ctx = await requireWorktree(req, res);
+    const ctx = await requireWorktree(req, res, { needTrust: true });
     if (!ctx) return;
     const { wtPath } = ctx;
     const message = String(req.body?.message || '').trim();
@@ -410,7 +415,7 @@ export async function mergeWorktreeIntoMain(root, wtPath) {
 /** POST /api/worktree/merge  { cwd, path } → 把该树分支 merge 进主树当前分支 */
 router.post('/worktree/merge', async (req, res) => {
   try {
-    const ctx = await requireWorktree(req, res);
+    const ctx = await requireWorktree(req, res, { needTrust: true });
     if (!ctx) return;
     const { root, wtPath } = ctx;
     if (normPath(wtPath) === normPath(root)) {
@@ -452,6 +457,8 @@ router.delete('/worktree', async (req, res) => {
   try {
     const cwd = await safe(req.body?.cwd || '');
     const wtPath = await safe(req.body?.path || '');
+    // r249a:工作区未信任 → 403,判定在任何 git 调用之前(删树、删分支是写操作)
+    { const deny = await workspaceTrustGate(cwd); if (deny) return res.status(deny.status).json(deny.body); }
     const root = await findGitRoot(cwd);
     if (!root) return res.status(400).json({ error: 'not inside a git repo' });
     if (wtPath === root) return res.status(400).json({ error: 'refusing to remove main worktree' });

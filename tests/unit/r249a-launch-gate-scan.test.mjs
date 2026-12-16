@@ -93,6 +93,35 @@ test('起命令行的子进程不以家目录为工作目录(家目录未必已�
   assert.deepEqual(hits(/\bclaudeSpawn\([^;]*?\bcwd:\s*(homedir\(\)|os\.homedir\(\)|HOME)\b/, []), []);
 });
 
+test('git 写操作接口:未信任回 403 的判定在该接口任何 git 调用之前', () => {
+  const code = (rel) => files.find((f) => f.rel === rel)?.code || '';
+  const handler = (rel, head) => {
+    const c = code(rel);
+    const i = c.indexOf(head);
+    assert.ok(i >= 0, `${rel} 找不到 ${head}`);
+    const j = c.indexOf('\nrouter.', i + head.length);
+    return c.slice(i, j > 0 ? j : undefined);
+  };
+  const firstGit = (body) => Math.min(...[/\bgitIn\(/, /\bfindGitRoot\(/, /\brequireWorktree\(/].map((re) => { const m = re.exec(body); return m ? m.index : Infinity; }));
+  for (const [rel, head] of [
+    ['routes/worktree.js', "router.post('/worktree', "],
+    ['routes/worktree.js', "router.delete('/worktree', "],
+    ['routes/git.js', "router.post('/git/init', "],
+    ['routes/file-changes.js', "router.post('/file/revert', "],
+  ]) {
+    const body = handler(rel, head);
+    const gate = body.indexOf('await workspaceTrustGate(');
+    assert.ok(gate > 0 && gate < firstGit(body), `${head}:信任判定在第一个 git 调用之前`);
+  }
+  for (const head of ["router.post('/worktree/commit', ", "router.post('/worktree/merge', "]) {
+    assert.match(handler('routes/worktree.js', head), /const ctx = await requireWorktree\(req, res, \{ needTrust: true \}\);/, `${head}:经 requireWorktree 先判信任`);
+  }
+  const rw = code('routes/worktree.js');
+  const fn = rw.slice(rw.indexOf('async function requireWorktree('));
+  const gate = fn.indexOf('await workspaceTrustGate(cwd)');
+  assert.ok(gate > 0 && gate < fn.indexOf('findGitRoot(') && gate < fn.indexOf('gitIn('), 'requireWorktree:needTrust 时判定在 git 调用之前');
+});
+
 test('不给工作目录的命令行一律落到 CC-GUI 自有空目录', () => {
   const lg = src('services/launch-gate.js');
   assert.match(lg, /export function cliSpawnOptions\(opts\) \{[\s\S]*?if \(!o\.cwd\) o\.cwd = ownEmptyDir\(\);[\s\S]*?assertCliCwd\(o\.cwd\);/);
