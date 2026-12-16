@@ -1,3 +1,6 @@
 # Markdown 一律以 LF 检出:CHANGELOG.md / README.md 由 scripts/gen-changelog-md.mjs 生成并
 # 逐字比对,Windows 开发机 core.autocrlf=true 时检出成 CRLF 会让 `--check` 恒红。
 *.md text eol=lf
+# 批处理一律以 CRLF 检出:cmd.exe 读 LF 行尾的批处理时,goto / call 找标签有已知缺陷(文件越长越容易报找不到标签),
+# gui.bat 的守护循环靠 goto loop 回到开头。仓库内照常存 LF,检出、git archive(含 GitHub 源码 zip)时转成 CRLF。
+*.bat text eol=crlf

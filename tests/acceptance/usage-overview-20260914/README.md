@@ -151,4 +151,4 @@
 - `.artifacts/runtime-data/`:合成夹具、各 HOME 变体(`home-*`)、`fixture-manifest.json`(期望值表)
 - `.artifacts/runtime-data/logs/*.log`:每个隔离实例的 stdout/stderr
 - `.artifacts/playwright/`:`--ui` 失败时的现场(`error-context.md`,只留失败用例)
-- `measure.mjs`:BRIEF 里那份实测脚本(原样保留,不参与判据)
+- `measure.mjs`:BRIEF 里那份实测脚本,没有调用方,取空闲端口与家目录隔离的写法有缺陷,2026-12-16 删除;需要时从 git 历史取回。
