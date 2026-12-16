@@ -10,7 +10,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const APP = readFileSync(join(root, 'client/src/App.jsx'), 'utf8');
+// r244:MessageList 与 TaskNoticeRow 从 App.jsx 搬到 components/MessageList.jsx(主会话与子代理页面共用),两份源码拼起来查。
+const APP = readFileSync(join(root, 'client/src/App.jsx'), 'utf8') + '\n' + readFileSync(join(root, 'client/src/components/MessageList.jsx'), 'utf8');
 const SKILL = readFileSync(join(root, 'client/src/components/tools/SkillCard.jsx'), 'utf8');
 
 const row = APP.match(/function TaskNoticeRow\(\{ notice \}\) \{[\s\S]*?\n\}/)?.[0];

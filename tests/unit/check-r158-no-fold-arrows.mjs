@@ -54,8 +54,9 @@ for (const rel of FILES) {
 }
 
 // App.jsx 只查后台任务通知横幅 TaskNoticeRow 这一段
+// r244:TaskNoticeRow 随 MessageList 搬到 components/MessageList.jsx(主会话与子代理页面共用),改读那份。
 {
-  const src = read('client/src/App.jsx');
+  const src = read('client/src/components/MessageList.jsx');
   const start = src.indexOf('function TaskNoticeRow(');
   assert.ok(start >= 0, 'App.jsx:找不到 TaskNoticeRow');
   const nextFn = src.slice(start + 1).search(/\n(?:export\s+)?function\s/);
