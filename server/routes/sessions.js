@@ -37,7 +37,7 @@ import { repairOfficialCompat } from '../utils/session-repair.js';
 import { sessionTitleLinesAfter } from '../utils/session-title-carry.js';
 import { parseHistoryPaging } from '../utils/history-pagination.js';
 import { startHistoryReadDeadline } from '../utils/history-read-deadline.js';
-import { checkWorkspacePath, isSessionUuid } from '../utils/safe-path.js';
+import { checkWorkspacePath, isSessionUuid, isWindowsNetworkPath, PATH_GATE_MESSAGES } from '../utils/safe-path.js';
 import { broadcastSessionFileChange } from '../broadcast.js';
 import { mergeDraftBindingsBestEffort } from '../services/draft-session-bindings.js';
 import { createAttachmentSidecarStore } from '../services/attachment-sidecar-store.js';
@@ -316,6 +316,9 @@ router.post('/reveal-path', async (req, res) => {
   try {
     const p = String(req.body?.path || '');
     if (!p) return res.status(400).json({ error: 'path required' });
+    // r243(审计后定案第 6 条):Windows 网络共享形态在交给资源管理器之前拒绝(explorer 会连到路径里的主机并交出当前用户的网络
+    // 凭据);这样的工作区仍在列表里(列工作区不碰盘),文件浏览、终端等入口同样拒绝。
+    if (isWindowsNetworkPath(p)) return res.status(400).json({ error: PATH_GATE_MESSAGES.network });
     const projects = await listProjects();
     if (!projects.some((x) => x && x.path === p)) {
       return res.status(400).json({ error: 'path is not a known project' });
@@ -802,12 +805,12 @@ router.delete('/history-backups/:projectHash/:sessionId', async (req, res) => {
 // POST /api/project/purge { cwd } — 彻底清理某项目的 Claude 本地状态。
 // 危险操作:调用 CLI `claude project purge -y <path>`,删除 ~/.claude/projects/<hash>
 // 下的会话记录(.jsonl)与 memory/ 等 Claude 状态,不触碰项目源码(实测:-y 非交互,
-// 退出码 0,源目录文件保留)。cwd 经 resolveWorkspacePath 校验:$HOME 内直接放行;$HOME 外
+// 退出码 0,源目录文件保留)。cwd 经 checkWorkspacePath 校验:$HOME 内直接放行;$HOME 外
 // 但属于"已知 claude 工作区"(~/.claude/projects 有对应 hash)也放行——Windows 项目常在
 // D:\ 等其他盘,纯 $HOME 门禁让删除项目报"清理失败:outside $HOME"(用户实报);能出现在
 // 项目列表里的路径必然有 hash 目录,恰好被工作区例外覆盖。.. 段仍一律拒绝。
 router.post('/project/purge', async (req, res) => {
-  // 校验不改写(fable 审计 #4):resolveWorkspacePath 可能返回 realpath/normalize 后的
+  // 校验不改写(fable 审计 #4):checkWorkspacePath 可能返回 realpath/normalize 后的
   // 形态(mac /tmp→/private/tmp、Win junction/OneDrive),而 CLI 按【记录时的原始 cwd
   // 字符串】hash 匹配项目——传改写形态可能对不上 hash 清不掉。门禁用解析结果,CLI 用原串
   // (原串即项目列表反解出的记录形态)。
