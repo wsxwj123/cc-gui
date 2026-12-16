@@ -6502,8 +6502,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               {
                 const _dk0 = _draftOwnerKey;
                 migrateUserStash(_dk0, event.session_id); // r118:draft 键下的用户气泡暂存随同改键
-                migrateLocalNoticeStash(_dk0, event.session_id); // r246:draft 键下的本地提示暂存随同改键
                 migrateRetained(_dk0, event.session_id); // r182:draft 键下的留存副本随同改键
+                migrateLocalNoticeStash(_dk0, event.session_id); // r246:draft 键下的本地提示暂存随同改键
                 setChatMessages((prev) => (prev.some((m) => m.ownerKey === _dk0)
                   ? prev.map((m) => (m.ownerKey === _dk0 ? { ...m, ownerKey: event.session_id } : m))
                   : prev));
