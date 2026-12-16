@@ -16,6 +16,27 @@ const PROJECTS = path.join(HOME, '.claude', 'projects');
 for (const d of [PROJECTS, path.join(HOME, '.claude-gui')]) fs.mkdirSync(d, { recursive: true });
 process.env.HOME = HOME; process.env.USERPROFILE = HOME; process.env.CGUI_DISABLE_FILE_WATCHER = '1';
 for (const k of Object.keys(process.env)) if (/^ANTHROPIC_/.test(k) || /^(https?|all)_proxy$/i.test(k) || k === 'CLAUDE_CONFIG_DIR') delete process.env[k];
+// r249a:远程控制的信任判定排在其他所有检查之前(接口文件 3.1 节),只认命令行里的信任记录。远程控制那一例测的是信任之后的
+// 路径门禁,不碰真实命令行:PATH 最前面放一个假 claude,遇 --version 报 2.1.341(门槛版本),遇 workspace-trust --json 只对
+// 该例用到的目录(W/lnk 的真实路径,即外部目录 O)报已信任,其余目录报未信任,其余参数一律失败退出。
+{
+  const fakeBin = path.join(TMP, 'fake-bin');
+  fs.mkdirSync(fakeBin, { recursive: true });
+  fs.writeFileSync(path.join(fakeBin, 'claude'), [
+    '#!/bin/sh',
+    'case "$1" in',
+    "  --version) echo '2.1.341 (Claude Code)'; exit 0 ;;",
+    '  workspace-trust)',
+    '    d=$(pwd -P)',
+    `    if [ "$d" = '${path.join(TMP, 'outside')}' ]; then t=true; else t=false; fi`,
+    `    printf '{"trusted":%s,"directory":"%s"}\\n' "$t" "$d"`,
+    '    exit 0 ;;',
+    'esac',
+    'exit 1',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  process.env.PATH = `${fakeBin}${path.delimiter}${process.env.PATH || ''}`;
+}
 
 const { projectDirNameOf, PATH_GATE_MESSAGES: M } = await import('../../server/utils/safe-path.js');
 const { default: express } = await import('express');
@@ -218,7 +239,7 @@ await check('恢复文件:会话 cwd 是网络形态 → 不在工作区内', as
 console.log('[权限类失败(EACCES、EPERM):git 状态与初始化回分叉点的 no-disk-access,其余接口 400 无法解析]');
 if (process.platform !== 'win32') {
   const { accessDeniedHint, canOpenAccessSettings } = await import('../../server/utils/access-hint.js');
-  await check('cwd 的上级 chmod 000:git status 403、git init 400,响应体与分叉点 8549e65a0 一致;文件浏览、记忆、项目钩子、工作树、远程控制 400 无法解析', async () => {
+  await check('cwd 的上级 chmod 000:git status 403、git init 400,响应体与分叉点 8549e65a0 一致;文件浏览、记忆、项目钩子、工作树 400 无法解析;远程控制 403 未信任(r249a)', async () => {
     const LOCKED = path.join(HOME, 'locked');
     const inner = mk(path.join(LOCKED, 'inner'));
     fs.chmodSync(LOCKED, 0o000);
@@ -237,7 +258,13 @@ if (process.platform !== 'win32') {
       rejected(await call('GET', `/memory?level=project&cwd=${q(inner)}`), 400, M.unresolved);
       rejected(await call('GET', `/project-hooks?cwd=${q(inner)}`), 400, M.unresolved);
       rejected(await call('GET', `/worktree?cwd=${q(inner)}`), 400, M.unresolved);
-      rejected(await call('POST', '/remote-control', { sessionId: '11111111-2222-4333-8444-555555555555', cwd: inner }), 400, M.unresolved);
+      // r249a:远程控制的信任判定排在其他所有检查之前(接口文件 3.1 节):取不到真实路径就无从核实命令行里的信任记录,
+      // 按「命令行里没有该工作区的信任记录」回 403、trust.nativeRequired 为 true,不再走到路径门禁的 400。返回体的
+      // trust.directory 按接口文件回带请求里的 cwd(取不到真实路径,回带的是调用方自己传的字面路径)。
+      const rc = await call('POST', '/remote-control', { sessionId: '11111111-2222-4333-8444-555555555555', cwd: inner });
+      assert.equal(rc.status, 403, rc.text.slice(0, 200));
+      assert.equal(rc.body?.code, 'WORKSPACE_NOT_TRUSTED', rc.text.slice(0, 200));
+      assert.equal(rc.body?.trust?.nativeRequired, true, rc.text.slice(0, 200));
     } finally { fs.chmodSync(LOCKED, 0o755); }
   });
 }
