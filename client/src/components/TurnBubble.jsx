@@ -642,6 +642,10 @@ export const StripStartedAtContext = React.createContext(null);
 // r186:重接(历史回合画在跑的那一轮)时,App 只给那一个历史回合包 { reattach: true, stopping, compacting,
 // label, startedAt, headExtra };label / startedAt / headExtra 可缺省(缺省 = 按本组 blocks 取词、本回合起点、无附加)。
 export const LiveHostContext = React.createContext(null);
+// r244:回合读「与回合绑定的全局状态」(异常收尾记录 roundStrip)用的会话标识。默认 null = 用回合自己带的 sessionId
+// (主会话页面不变)。子代理页面给子代理自己的标识 —— 子代理转写里每条记录带的是母会话编号,不覆盖就会读到母会话的
+// 异常收尾记录。只管这一类状态:卡片归属(TaskOwnerContext)与转发仍用回合自己的 sessionId。
+export const TurnStateSessionContext = React.createContext(null);
 
 // ─── CoworkBlocks:母会话 + 子代理共用的有序 blocks 渲染(单一渲染路径)──
 // 非聊天模式 → cowork 分组折叠(WorkGroup);聊天模式 → 维持现状(思考小折叠 +
@@ -949,7 +953,9 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
   const provider = useStore((s) => s.currentProvider);
   // 条带:本会话的异常收尾记录(按 sessionId 取,不按 uuid)。选择器返回**记录的引用**,
   // 没写过时引用不变 → 同会话其它轮写入那一次之外不触发本行重渲染。
-  const roundStripRec = useStore((s) => (turn.sessionId ? s.roundStrip?.[turn.sessionId] : null));
+  // r244:按哪个会话读由 TurnStateSessionContext 定(子代理页面给子代理自己的标识),默认回合自己的 sessionId。
+  const stateSessionId = useContext(TurnStateSessionContext) || turn.sessionId;
+  const roundStripRec = useStore((s) => (stateSessionId ? s.roundStrip?.[stateSessionId] : null));
   const round = useContext(StripRoundContext);
 
   // 长回复(气泡高过所在窗格可视区)在气泡末尾补一个复制按钮 —— 看到末尾时顶部那个
@@ -1038,7 +1044,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
   // 本地报错副本的 errorAction / 落盘后的异常窗口记录。**没有**"空闲态"这类触发点:
   // 收起是默认值,不是事件(坑 2)。
   const stripAuto = !!round.forceOpen || isLiveStream || !!turn.interrupted
-    || roundStripEnd(roundStripRec, turn.sessionId, turn.timestamp) != null
+    || roundStripEnd(roundStripRec, stateSessionId, turn.timestamp) != null
     || !!turn.errorAction;
   // A 项:本回合子代理金额的两个索引(toolUseId / agentId),供卡片各自取自己那份。
   // 数据来源两份,同一形状(都是 subUsage.agents[]):①读 jsonl 历史时服务端挂的;

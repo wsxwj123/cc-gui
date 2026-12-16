@@ -3,6 +3,7 @@ import { Bot, ChevronDown, GitBranch, Loader2, Square } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { MessageList } from './MessageList.jsx';
+import { TurnStateSessionContext } from './TurnBubble.jsx';
 import { TodoPanel } from './TodoPanel.jsx';
 import { rebuildTodosFromTaskCalls } from '../utils/todos.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';
@@ -100,6 +101,9 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   const liveLineHosted = !!liveTurn && isLiveLineHostedByGroup({ blocks: liveTurn.blocks, stopping: false, compacting: false, chatMode });
   const agentStartedAt = agent?.startedAt ?? null;
   const liveHostValue = useMemo(() => ({ stopping: false, compacting: false, startedAt: agentStartedAt }), [agentStartedAt]);
+  // r244:子代理自己的会话标识(转写编号;还不知道时用条目自己的键,不会与任何主会话编号相同)。子代理转写里每条记录
+  // 带的是母会话编号,页面里的回合读「与回合绑定的全局状态」(异常收尾记录)时按它读,不读母会话的。
+  const ownSessionKey = agent?.agentSessionId || metaAgent?.sessionId || `agent:${agentId}`;
 
   const scrollOwnerKey = `${paneId}:${parentSessionId}:${agentId}`;
   useEffect(() => {
@@ -306,7 +310,9 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
           className="h-full overflow-y-auto"
         >
           {/* r244:与主会话同一个消息列表组件。data-chat-scroll 让长回复底部的复制按钮按本滚动容器判定(与主会话同一判据)。 */}
-          <MessageList messages={displayMessages} liveHostUuid={liveTurn ? 'streaming' : null} liveHostValue={liveHostValue} />
+          <TurnStateSessionContext.Provider value={ownSessionKey}>
+            <MessageList messages={displayMessages} liveHostUuid={liveTurn ? 'streaming' : null} liveHostValue={liveHostValue} />
+          </TurnStateSessionContext.Provider>
           {/* #2 底部状态行:与主会话同一个 LiveStatusLine(r154),状态词由该子代理自己的流式状态推出 ——
               最后一个未返回的工具 > 最后一块是正文 / 思考 > 默认;排版与主会话底部流式行相同(对齐气泡正文列)。
               r244:与主会话一样,状态行由最后一个工作组的头行承载时底部不再另起一行。 */}
