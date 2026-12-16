@@ -500,7 +500,7 @@ await red('W17 winCmdLineBudget:返回五个键齐全(v3 含 newline),length 是
 
 await red('W18 §3 反向用例:claudeExecSpec 与 spawnViaCmdExe 口径故意不同(无扩展名 shim)', async () => {
   const execSpec = need(resolver, 'claudeExecSpec');
-  assert.equal(execSpec('C:\\npm\\claude', ['--help'], 'win32').file, 'cmd.exe',
+  assert.equal(execSpec('C:\\npm\\claude', ['--help'], 'win32').file, need(winCmd, 'cmdExePath')(),
     'claudeExecSpec 必须仍把无扩展名 shim 交给 cmd 按 PATHEXT 解析(r106)');
   const via = need(winCmd, 'spawnViaCmdExe');
   assert.equal(via('C:\\npm\\claude', 'win32'), false, 'spawnViaCmdExe 对同一路径必须是 false');
@@ -509,7 +509,7 @@ await red('W18 §3 反向用例:claudeExecSpec 与 spawnViaCmdExe 口径故意�
 await green('W19 §2.4 不变:winCmdSpawnSpec 形态(cmd.exe /d /s /c + verbatim)未被改动', async () => {
   const spec = need(winCmd, 'winCmdSpawnSpec');
   const s = spec(CMD_BIN, ['--bg', 'x'], {});
-  assert.equal(s.file, 'cmd.exe');
+  assert.equal(s.file, need(winCmd, 'cmdExePath')());
   assert.deepEqual(s.args.slice(0, 3), ['/d', '/s', '/c']);
   assert.equal(s.args.length, 4);
   assert.equal(s.opts.windowsVerbatimArguments, true);

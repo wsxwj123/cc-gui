@@ -589,12 +589,13 @@ await check('D8 先完成时超时 timer 被清掉:调过 withTimeout(…, 60s) 
 // ══════════════════════════════════════════════════════════════════════════
 console.log('\nE. winCmdSpawnSpec 经 cmd.exe 的引号规则');
 
+const { cmdExePath } = await import('../../server/utils/win-cmd.js');
 const NPX = 'C:\\Program Files\\nodejs\\npx.cmd';
 
 await check('E1 file 恒为 cmd.exe', async () => {
   const fn = need(mcp, 'winCmdSpawnSpec');
-  assert.equal(fn(NPX, ['-y'], {}).file, 'cmd.exe');
-  assert.equal(fn('C:\\a\\foo.bat', [], {}).file, 'cmd.exe');
+  assert.equal(fn(NPX, ['-y'], {}).file, cmdExePath());
+  assert.equal(fn('C:\\a\\foo.bat', [], {}).file, cmdExePath());
 });
 
 await check('E2 args 恒为 4 项且前三项是 /d /s /c', async () => {
@@ -657,7 +658,7 @@ await check('E10 opts 省略时不抛,仍带 windowsVerbatimArguments:true', asy
   const fn = need(mcp, 'winCmdSpawnSpec');
   const s = fn(NPX, ['-y']);
   assert.equal(s.opts.windowsVerbatimArguments, true);
-  assert.equal(s.file, 'cmd.exe');
+  assert.equal(s.file, cmdExePath());
 });
 
 await check('E11 边界:args 省略/为 null 时不抛,等价于空参数', async () => {
