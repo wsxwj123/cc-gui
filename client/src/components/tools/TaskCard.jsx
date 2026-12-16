@@ -174,6 +174,8 @@ export function TaskCard({ toolCall }) {
               agentProjectHash: hash,
               ...(histPrompt ? { prompt: histPrompt } : null),
               ...historyModelFields(res), // r200:完整的模型先后与被拦信息(子代理页的「原 → 新」与说明行)
+              // r244:子代理页面按会话消息画(与主会话同一个 MessageList);historyBlockCount = 这批块的条数,读历史之后流进来的块接在它后面。
+              ...(res.messages ? { historyMessages: res.messages, historyBlockCount: blocks.length } : null),
             });
           })
           .catch(() => {});

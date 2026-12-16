@@ -7,6 +7,8 @@
 // 时序当场丢失(工具与正文的交错全没了);监控面板又只吃活流,跑完的子代理 0 条目。
 // 同一份判据只写一遍,三处才可能长期一致。
 
+import { finalizePendingToolCalls, applyFinalizedToBlocks } from './toolResult.js';
+
 export const TASK_TOOL_NAMES = new Set(['Task', 'Agent']);
 // 终态词汇与 server 的 AGENT_TERMINAL_STATUSES 同一套(GUI 侧写 done/error/stopped)。
 export const AGENT_TERMINAL_STATUSES = new Set(['done', 'error', 'stopped']);
@@ -78,6 +80,67 @@ export function splitHistoryBlocks(blocks) {
     if (b?.type === 'text' || b?.type === 'thinking' || b?.type === 'tool_use') rest.push(b);
   }
   return { prompt, blocks: rest };
+}
+
+/**
+ * r244:会话消息 → 有序展示块。规则与服务端 agentViewBlocks 逐条相同:用户消息是 prompt 块,
+ * AI 回合沿用 blocks 原顺序,其余类型(通知、压缩分隔等)不进块序列。
+ */
+export function agentBlocksFromMessages(messages) {
+  const blocks = [];
+  for (const m of (Array.isArray(messages) ? messages : [])) {
+    if (m?.type === 'user') blocks.push({ type: 'prompt', content: m.text, uuid: m.uuid, timestamp: m.timestamp });
+    else if (m?.type === 'turn') for (const b of (Array.isArray(m.blocks) ? m.blocks : [])) blocks.push(b);
+  }
+  return blocks;
+}
+
+/**
+ * r244:子代理页面的消息列表(交给与主会话共用的 MessageList),顺序 = 历史在前、流在后。
+ *   读过转写(historyMessages)→ 原样用;读历史之后又流进来的块(blocks 里 historyBlockCount 之后那段)接成一个回合;
+ *   没读过(实时条目)→ 派发提示一条用户消息 + 由流式块现拼的一个回合。
+ *   现拼回合:在跑时 uuid 用 'streaming'(与主会话流式气泡同一哨兵);条目已停止 / 出错时,对还没回执的工具补合成
+ *   终态(finalizePendingToolCalls,与主会话停止同一函数),卡片显示「已停止」而不是一直转圈。
+ *   一个回合都没有、但有结果(某些 provider 不流式子代理内部)→ 用结果兜底成一个回合。
+ */
+export function agentDisplayMessages(agent, { running = false } = {}) {
+  if (!agent) return [];
+  const id = agent.id || 'agent';
+  const blocks = Array.isArray(agent.blocks) ? agent.blocks : [];
+  const history = Array.isArray(agent.historyMessages) ? agent.historyMessages : null;
+  const startedIso = Number.isFinite(agent.startedAt) ? new Date(agent.startedAt).toISOString() : null;
+  const out = history ? [...history] : [];
+  if (!history && agent.prompt) out.push({ uuid: `agent-prompt:${id}`, type: 'user', text: agent.prompt, timestamp: startedIso });
+  let live = history ? blocks.slice(Math.min(agent.historyBlockCount || 0, blocks.length)) : blocks;
+  live = live.filter((b) => b && (b.type === 'text' || b.type === 'thinking' || b.type === 'tool_use'));
+  if (live.length > 0) {
+    const aborted = agent.status === 'stopped' || agent.status === 'error';
+    let toolCalls = live.filter((b) => b.type === 'tool_use' && b.toolCall).map((b) => b.toolCall);
+    if (aborted) {
+      toolCalls = finalizePendingToolCalls(toolCalls, true);
+      live = applyFinalizedToBlocks(live, toolCalls);
+    }
+    out.push({
+      // 是否「在跑」与标题栏同一判据(SubagentView 的 running,改前 CoworkBlocks 的 isLive 也是它)。
+      uuid: running ? 'streaming' : `agent-live:${id}`,
+      type: 'turn',
+      timestamp: startedIso,
+      model: agent.model || null,
+      text: live.filter((b) => b.type === 'text' && b.content).map((b) => b.content),
+      thinking: [],
+      toolCalls,
+      blocks: live,
+      startedAt: agent.startedAt ?? null,
+      usage: null,
+    });
+  }
+  if (agent.result && !out.some((m) => m && m.type === 'turn')) {
+    out.push({
+      uuid: `agent-result:${id}`, type: 'turn', timestamp: startedIso, model: agent.model || null,
+      text: [typeof agent.result === 'string' ? agent.result : JSON.stringify(agent.result)], thinking: [], toolCalls: [], usage: null,
+    });
+  }
+  return out;
 }
 
 /**
@@ -173,10 +236,13 @@ export async function fetchAgentHistory({ agentSessionId, projectHash, signal = 
     );
     const body = await r.json().catch(() => null);
     if (!r.ok) return { ok: false, status: r.status, code: body?.code || null, message: historyReadFailureText(r.status, body?.code) };
-    const blocks = Array.isArray(body?.view?.blocks) ? body.view.blocks : [];
+    // r244:messages 与主会话同形(user / turn / task-notice …),子代理页面交给与主会话共用的 MessageList 画。
+    // 有它时块由它现算(与服务端 agentViewBlocks 同一摊平规则),两份共用同一批块对象,状态库里不多存一份。
+    const messages = Array.isArray(body?.messages) ? body.messages : null;
+    const blocks = messages ? agentBlocksFromMessages(messages) : (Array.isArray(body?.view?.blocks) ? body.view.blocks : []);
     // r200:子代理按先后用过的模型与被拦信息(服务端从转写里认出,见 session-reader 的 agentModelTrail)
     return {
-      ok: true, owner: body?.owner || null, blocks,
+      ok: true, owner: body?.owner || null, blocks, messages,
       models: Array.isArray(body?.view?.models) ? body.view.models : null,
       modelRefusal: body?.view?.modelRefusal || null,
     };

@@ -1,19 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, ChevronDown, GitBranch, Loader2, Square, User } from './Icon.jsx';
+import { Bot, ChevronDown, GitBranch, Loader2, Square } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
-import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
-import { CoworkBlocks } from './TurnBubble.jsx';
+import { MessageList } from './MessageList.jsx';
+import { TodoPanel } from './TodoPanel.jsx';
+import { rebuildTodosFromTaskCalls } from '../utils/todos.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';
 import { LiveStatusLine } from './LiveStatusLine.jsx';
 import { liveStatusLabel } from '../utils/liveStatus.js';
 import { tailBlockInfo, latestToolTitles } from '../utils/streamStatus.js';
 import { stopNoOwnerNotice } from './tools/TaskCard.jsx';
 import { resolveOwnedAgent } from '../utils/agentOwner.js';
-import { AGENT_TERMINAL_STATUSES, agentSourceState, taskRunEvidence, agentModelLabel } from '../utils/agentView.js';
+import { AGENT_TERMINAL_STATUSES, agentSourceState, taskRunEvidence, agentModelLabel, agentDisplayMessages } from '../utils/agentView.js';
 import { modelRefusalText } from '../utils/modelFallback.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { advanceScrollTransaction, beginScrollTransaction, keyRequestsReading, shouldPauseAutoScroll } from '../utils/scroll.js';
+
+const EMPTY_BLOCKS = [];
 
 // 上下文占用简写(与主会话徽章同口径:k 计)。
 function fmtTok(n) {
@@ -33,9 +36,10 @@ function subagentLiveLabel(agent, blocks) {
   return liveStatusLabel({ pendingTool, pendingTitle, lastType, lastThinkingText });
 }
 
-// #9/O4 子代理会话窗口:样式对齐正常会话(用户气泡在右、回复在左、思考/工具折叠),
-// 标题处「母会话标题 / 子代理名」层级面包屑,点母会话标题返回。
-// 数据来自 store.activeAgents[agentId](流式累积的 text/thinking/toolCalls)。
+// #9/O4 子代理会话窗口:标题处「母会话标题 / 子代理名」层级面包屑,点母会话标题返回。
+// r244:消息区与主会话页面是同一个 MessageList(头像、时间、复制、用量行、续派消息、聊天模式折叠都与主会话一致),
+// 不传重做 / 回滚 / 分叉回调,对应按钮不画。数据 = 读过的转写消息(historyMessages)+ 流式块现拼的一个回合
+// (utils/agentView.js 的 agentDisplayMessages);底部另有它自己的待办条。
 export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, parentTitle, parentSessionId = null, onBack }) {
   // 与 TaskCard 同一归属判定:activeAgents 按 tool_use.id 全局唯一,分支(fork)会话
   // 复制出的卡片撞源会话的 id —— 不校验就会在分支窗格里渲染【源会话正在流的实时内容】,
@@ -65,8 +69,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   const name = (isGeneric && metaAgent?.agentType) ? metaAgent.agentType : (rawName || '子代理');
   const agentModel = agentModelLabel(agent, metaAgent); // r200:换过模型时「原 → 新」
   const description = agent?.description || '';
-  const prompt = agent?.prompt || '';
-  const blocks = agent?.blocks || [];
+  const blocks = agent?.blocks || EMPTY_BLOCKS;
   const status = agent?.status || 'working';
   const nonTerminal = !AGENT_TERMINAL_STATUSES.has(status);
   // R12 来源:实时 = 源还在跑,历史 = 只剩历史。证据优先取母会话消息里这条 Task 调用的
@@ -81,6 +84,13 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   const { running, label: sourceLabel } = agentSourceState({ evidence, nonTerminal });
   const canStop = running;
   const working = running;
+  // r244:与主会话同形的消息列表;待办条与主会话同一个重建函数,输入只来自这个子代理自己的回合。
+  const displayMessages = useMemo(() => agentDisplayMessages(agent, { running: working }), [agent, working]);
+  const todos = useMemo(() => {
+    const flat = [];
+    for (const m of displayMessages) { if (m?.type === 'turn' && Array.isArray(m.toolCalls)) flat.push(...m.toolCalls); }
+    return rebuildTodosFromTaskCalls(flat);
+  }, [displayMessages]);
 
   const scrollOwnerKey = `${paneId}:${parentSessionId}:${agentId}`;
   useEffect(() => {
@@ -109,7 +119,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
       }
     });
     return () => cancelAnimationFrame(id);
-  }, [blocks, agent?.result, working, writeProgrammaticScroll]);
+  }, [displayMessages, working, writeProgrammaticScroll]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -283,61 +293,20 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
             if (event.clientX >= rect.right - 16) markReading();
           }}
           data-subagent-scroll
+          data-chat-scroll
           className="h-full overflow-y-auto"
         >
-          {/* 派发 prompt = 用户气泡(右侧) */}
-          {prompt && (
-            <div className="group px-6 py-4">
-            <div className="max-w-[var(--content-max)] mx-auto flex flex-row-reverse gap-3">
-              <div className="shrink-0 mt-0.5 w-[34px] h-[34px] rounded-full bg-accent/15 flex items-center justify-center">
-                <User size={16} className="text-accent" />
-              </div>
-              <div className="flex-1 min-w-0 flex flex-col items-end">
-                <div className="text-[13px] font-medium text-ink font-body mb-1.5">派发任务</div>
-                <div className="max-w-[85%] bg-canvas-warm border border-canvas-deep rounded-panel px-4 py-2.5">
-                  <div className="text-[13.5px] text-ink font-body whitespace-pre-wrap max-h-[40vh] overflow-y-auto">{prompt}</div>
-                </div>
+          {/* r244:与主会话同一个消息列表组件。data-chat-scroll 让长回复底部的复制按钮按本滚动容器判定(与主会话同一判据)。 */}
+          <MessageList messages={displayMessages} />
+          {/* #2 底部状态行:与主会话同一个 LiveStatusLine(r154),状态词由该子代理自己的流式状态推出 ——
+              最后一个未返回的工具 > 最后一块是正文 / 思考 > 默认;排版与主会话底部流式行相同(对齐气泡正文列)。 */}
+          {working && (
+            <div className="px-6 -mt-2 pb-3 animate-fade-in">
+              <div className="max-w-[var(--content-max)] mx-auto flex items-center gap-2 pl-[50px] min-w-0">
+                <LiveStatusLine label={subagentLiveLabel(agent, blocks)} startedAt={agent.startedAt} className="min-w-0" />
               </div>
             </div>
-          </div>
           )}
-
-        {/* 子代理回复 = Claude 气泡(左侧):思考折叠 + 工具列表 + 正文 */}
-        <div className="group px-6 py-4">
-          <div className="max-w-[var(--content-max)] mx-auto flex gap-3">
-            <div className="mt-0.5 w-[34px] h-[34px] rounded-full bg-violet-100 flex items-center justify-center shrink-0">
-              <Bot size={17} className="text-violet-600" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-2 mb-1.5">
-                <span className="text-[13px] font-medium text-ink font-body">{name}</span>
-                {agentModel && (
-                  <span className="text-[10px] px-1.5 py-px bg-violet-100 text-violet-700 rounded font-mono">{agentModel}</span>
-                )}
-              </div>
-
-              {/* §1.5 硬约束:与母会话共用 CoworkBlocks(思考+工具按时序分组折叠、活跃段
-                  实时展开、正文落地自动收起),逐字节一致,仅多"子代理"标识。子代理无重做入口,
-                  onRetryTool 不传。blocks 空(某些 provider 不流式子代理内部)→ 走下方 result 兜底。 */}
-              {blocks.length > 0 ? (
-                // CoworkBlocks 已按时序渲染思考/工具/正文,正文无需再单独渲染。
-                <CoworkBlocks blocks={blocks} isLive={working} dockKeyPrefix={`agent:${agentId}`} />
-              ) : agent.result ? (
-                // 有些 provider 不流式子代理内部内容,输出在 tool_result 里。
-                <div className="text-[13.5px] text-ink font-body">
-                  <MarkdownRenderer content={typeof agent.result === 'string' ? agent.result : JSON.stringify(agent.result)} />
-                </div>
-              ) : null}
-              {/* #2 底部状态行:与主会话同一个 LiveStatusLine(r154),状态词由该子代理自己的
-                  流式状态推出 —— 最后一个未返回的工具 > 最后一块是正文 / 思考 > 默认。 */}
-              {working && (
-                <div className="mt-2 animate-fade-in">
-                  <LiveStatusLine label={subagentLiveLabel(agent, blocks)} startedAt={agent.startedAt} />
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
         </div>
         {!atBottom && (
           <button
@@ -358,6 +327,16 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
           </button>
         )}
       </div>
+
+      {/* r244:子代理自己的待办清单(TodoWrite / TaskCreate…),与主会话输入框上方的待办条同一个组件、只读。
+          折叠状态按子代理分开记(planKey / key),不与主会话的待办条串。 */}
+      {Array.isArray(todos) && todos.length > 0 && (
+        <div className="shrink-0 px-6 pt-2">
+          <div className="max-w-[var(--content-max)] mx-auto">
+            <TodoPanel key={`todo-agent-${agentId}`} planKey={`agent:${agentId}`} todos={todos} isStreaming={working} />
+          </div>
+        </div>
+      )}
 
       {/* 子代理的权限申请也在此显示,使在子代理视图内同样可审批(母会话视图同一张卡;
           二者共享 store,按 id 幂等;hydrate 交给母会话那张避免重复 respond)。 */}

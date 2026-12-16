@@ -241,8 +241,13 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
             // 扁平数组 = 点开内层助手永远空白(SubagentView 读 agent.blocks,兜底 result)。
             if (Array.isArray(m.blocks)) blocks.push(...m.blocks);
           }
-          if (text.length || thinking.length || toolCalls.length || blocks.length) {
-            useStore.getState().upsertAgent(key, { text, thinking, toolCalls, blocks });
+          // r244:工作流内助手与普通子代理走同一个页面(SubagentView)与同一个读取端点,页面同样按会话消息画。
+          const historyMessages = Array.isArray(d) || !Array.isArray(d?.messages) ? null : d.messages;
+          if (text.length || thinking.length || toolCalls.length || blocks.length || historyMessages?.length) {
+            useStore.getState().upsertAgent(key, {
+              text, thinking, toolCalls, blocks,
+              ...(historyMessages ? { historyMessages, historyBlockCount: blocks.length } : null),
+            });
           }
         })
         .catch(() => {});
