@@ -328,6 +328,10 @@ export async function updateClaudeConfig(mutate, { configPath = claudeConfigPath
     const target = await configTarget(configPath);
     const { obj, mode } = await readConfigObject(target);
     if ((await mutate(obj)) === false) return false;
+    // 目标(链接时为链接目标)已存在却不可写:用户设的写保护,不能靠临时文件 + 改名绕过去(所在目录可写时改名照样成功)
+    try { await fsp.access(target, fs.constants.W_OK); } catch (e) {
+      if (e?.code !== 'ENOENT') throw new TrustError('WRITE_FAILED', 500, MESSAGES.WRITE_FAILED);
+    }
     try { await atomicWrite(target, `${JSON.stringify(obj, null, 2)}\n`, mode); } catch (e) {
       if (e instanceof TrustError) throw e;
       throw new TrustError('WRITE_FAILED', 500, MESSAGES.WRITE_FAILED);
