@@ -154,7 +154,7 @@ async function readPage(page) {
       hasList: Boolean(ml),
       stop: Boolean(document.querySelector('[data-cgui="stop-btn"]')),
       takeover: /接管|连接中断/.test(body),
-      interrupted: /Request interrupted|已中断/.test(body),
+      interrupted: /Request interrupted|已中断|已打断/.test(body), // r246 起停止后显示「已打断 · 请发送接下来要做的事」
       startFail: /启动失败|fake start failure/.test(body),
       outputting: /正在输出/.test(body),
       listOutputting: /正在输出/.test(listText),
