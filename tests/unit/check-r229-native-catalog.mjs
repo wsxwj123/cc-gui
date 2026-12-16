@@ -336,14 +336,19 @@ await check('C5 全局最多 3 个清单进程,其余排队;排队超过上限 �
   const ps = ['c5a', 'c5b', 'c5c', 'c5d', 'c5e'].map((n) => cat.readCommands({ cwd: wsN(n) }));
   await sleep(150);
   assert.equal(sdk.calls.length, 3, '同时最多 3 个');
-  const busy = await ps[4];
+  // r243 改:checkCwd 改为异步(门禁 + 异步 stat)后,五个请求到达限流器的先后随 stat 完成先后而定,被拒的不再固定是最后一个;
+  // 改为断言此刻恰有一个已返回且它是 BUSY(原断言:ps[4] 是 BUSY)
+  const PENDING = Symbol('pending');
+  const done = (await Promise.all(ps.map((p) => Promise.race([p, sleep(0).then(() => PENDING)])))).filter((x) => x !== PENDING);
+  assert.equal(done.length, 1, '恰有一个被拒');
+  const busy = done[0];
   assert.equal(busy.commands, null);
   assert.equal(busy.native.error.code, 'BUSY');
   gates[0]();
   await sleep(100);
   assert.equal(sdk.calls.length, 4, '有空位后排队的那个开始');
   gates.forEach((g) => g());
-  await Promise.all(ps.slice(0, 4));
+  await Promise.all(ps);
 });
 await check('C6 第 2 行:命令行缺失 → commands:null + CLI_UNAVAILABLE;子代理只列个人目录文件、loaded:null', async () => {
   const { cat, sdk } = mk({ resolveCli: () => null });
@@ -529,9 +534,9 @@ await check('T9 第 7 行:读到过之后出错 → 旧值 + stale + error;第 6
   const hold = makeSdk(() => ({ init: 'hang' }));
   const b = mk({ sdk: hold, toolsMax: 1, queueMax: 1, toolsTimeoutMs: 300 });
   const ps = ['a', 'b', 'c'].map((n) => b.cat.readMcpTools({ cwd: ws, name: n }).catch((x) => x));
-  const third = await ps[2];
-  assert.deepEqual([third.code, third.status], ['BUSY', 429]);
-  await Promise.all(ps);
+  // r243 改:checkCwd 改为异步后三个请求到达限流器的先后不再固定;改为断言恰有一个是 BUSY(429)(原断言:第三个是 BUSY)
+  const rs = await Promise.all(ps);
+  assert.deepEqual(rs.filter((x) => x?.code === 'BUSY').map((x) => x.status), [429]);
 });
 
 // ── 插件内容 ──

@@ -644,7 +644,8 @@ export function createNativeCatalog(overrides = {}) {
         }
       }
       if (!error && c.invalid) error = nativeError(new CatalogError('INVALID_INPUT', '工作区路径不可用,已按中立目录读取'));
-      return { commands, native: nativeOf(cat.origin, cat.stale, error, cat.at) };
+      // r243:工作区路径被门禁拒绝或不可用时另在顶层带 error(不论命令行读取是否出错;前端只读 native,菜单照常)
+      return { commands, native: nativeOf(cat.origin, cat.stale, error, cat.at), ...(c.invalid ? { error: '工作区路径不可用,已按中立目录读取' } : {}) };
     } catch (err) {
       return { commands: null, native: nativeOf('probe', false, nativeError(err), d.now()) };
     }
@@ -705,7 +706,8 @@ export function createNativeCatalog(overrides = {}) {
       const pluginNames = new Set(cat.value?.pluginNames || []);
       const agents = mergeAgentLists({ nativeAgents, userFiles, projectIndex, pluginNames });
       if (!error && c.invalid) error = nativeError(new CatalogError('INVALID_INPUT', '工作区路径不可用,已按中立目录读取'));
-      return { agents, native: nativeOf(cat.origin, cat.stale, error, cat.at) };
+      // r243:同 readCommands,工作区路径不可用时另在顶层带 error(契约:200 + error)
+      return { agents, native: nativeOf(cat.origin, cat.stale, error, cat.at), ...(c.invalid ? { error: '工作区路径不可用,已按中立目录读取' } : {}) };
     } catch (err) {
       return { agents: [], native: nativeOf('probe', false, nativeError(err), d.now()) };
     }
