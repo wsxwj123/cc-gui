@@ -85,6 +85,7 @@ function mk({ sdk = makeSdk(), exec = null, defaultNeutral = false, ...over } = 
     resolveWorkspace: async (p) => ({ ok: true, real: path.resolve(p), lexical: path.resolve(p) }) /* r243:门禁返回对象 */,
     env: () => ({ PATH: '/usr/bin', MARK: 'clean-env' }),
     home: () => HOME,
+    isTrusted: async () => true, // r249a:夹具工作区按已信任处理(测的是信任之后的清单行为;本单测没改 HOME,真实判定会读真实家目录)
     ...(defaultNeutral ? {} : { neutralDir: () => NEUTRAL }),
     platform: 'darwin',
     killTree: (pid) => { killed.push(pid); sdk.dead.add(pid); exec?.onKill?.(pid); return true; },

@@ -95,6 +95,7 @@ function makeExec() {
 function mk({ sdk = makeSdk(), exec = null, env, home = HOME, ...over } = {}) {
   const readPaths = [];
   const cat = createNativeCatalog({
+    isTrusted: async () => true, // r249a:夹具工作区按已信任处理(测的是信任之后的启停与清单行为)
     query: sdk.query,
     execFile: exec?.execFile,
     resolveCli: () => '/fake/claude',
@@ -1029,6 +1030,7 @@ const SPECIAL = [
 /** 不注入 readFile:用取数层默认的读法(与生产相同)。 */
 function mkReal({ sdk, home, ...over }) {
   return createNativeCatalog({
+    isTrusted: async () => true, // r249a:同上
     query: sdk.query, resolveCli: () => '/fake/claude', resolveWorkspace: async (p) => ({ ok: true, real: path.resolve(p), lexical: path.resolve(p) }) /* r243:门禁返回对象 */, env: () => ({}),
     home: () => home, neutralDir: () => NEUTRAL, platform: 'darwin',
     killTree: (pid) => { sdk.dead.add(pid); return true; }, alive: (pid) => !sdk.dead.has(pid), closeGraceMs: 50, ...over,
@@ -1209,6 +1211,8 @@ await check('F1 GET /api/mcp/:name/tools:名字是 __proto__、constructor 且�
   const { setLiveQueryLookup } = await import('../../server/services/native-catalog.js');
   const ws = path.join(PROC_HOME, 'work', 'f1');
   fs.mkdirSync(ws, { recursive: true });
+  // r249a:工具清单接口在工作区未信任时回 403;夹具工作区是这里新建的,先记成已信任(只写 CC-GUI 自己的记录)
+  await (await import('./helpers/pretrust.mjs')).pretrustInProcess(ws);
   put(path.join(PROC_HOME, '.claude', 'gui', 'disabled-mcp-tools.json'), JSON.stringify({ srv: ['t1'] }));
   const names = ['__proto__', 'constructor', 'srv'];
   const status = async () => names.map((name) => ({ name, status: 'connected', tools: [{ name: 't1' }, { name: 't2' }] }));

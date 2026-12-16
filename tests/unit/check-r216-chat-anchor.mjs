@@ -30,6 +30,8 @@ process.env.CGUI_DISABLE_FILE_WATCHER = '1';
 
 const express = (await import('express')).default;
 const chat = await import('../../server/routes/chat.js');
+// r249a:后端首次判定信任之后才用到的夹具工作区算未信任(发送回 403);先记成已信任(只写 CC-GUI 自己的记录)
+await (await import('./helpers/pretrust.mjs')).pretrustInProcess(work);
 const anchor = await import('../../server/utils/message-anchor.js');
 
 const results = [];

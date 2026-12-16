@@ -13,7 +13,7 @@
 // 所以夹具必须落在临时 HOME 下;git.js 在请求时才读 homedir(),故 import 后再改也有效)。
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -36,8 +36,11 @@ const call = async (handler, req) => {
   await handler(req, { status(c) { code = c; return this; }, json(p) { body = p; return this; } }, () => {});
   return { code, body };
 };
-const init = (cwd) => call(initHandler, { body: { cwd } });
-const status = (cwd) => call(statusHandler, { query: { cwd } });
+// r249a:git init、add、commit 会执行仓库配置,工作区未信任回 403;夹具目录是用例里新建的,调接口前先记成已信任
+const { pretrustInProcess } = await import('./helpers/pretrust.mjs');
+const trustIfDir = async (cwd) => { try { if (statSync(cwd).isDirectory()) await pretrustInProcess(cwd); } catch { /* 不存在的目录照原样交给被测接口 */ } };
+const init = async (cwd) => { await trustIfDir(cwd); return call(initHandler, { body: { cwd } }); };
+const status = async (cwd) => { await trustIfDir(cwd); return call(statusHandler, { query: { cwd } }); };
 const newRepo = (name, { commit = false } = {}) => {
   const dir = join(home, name);
   mkdirSync(dir, { recursive: true });
