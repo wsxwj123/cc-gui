@@ -143,6 +143,44 @@ await check('④ 先登记真实目录、之后换成指向家目录外目录的
     assert.deepEqual(await g(path.join(s, 's.txt')), { ok: true, real: path.join(OUT, 's.txt'), lexical: path.join(s, 's.txt') });
   }
 });
+await check('② 登记记录与链接路径只差大小写或 Unicode 归一:区分大小写、区分归一的卷上冒名的兄弟链接 403;不区分的卷上是同一目录项放行(复审建议 1)', async () => {
+  const P3 = mk(path.join(TMP, 'projects-cs'));
+  const NFC_E = String.fromCharCode(0xe9); const ACUTE = String.fromCharCode(0x301);
+  // [登记的路径, 链接路径, 链接指向]:大小写不同;NFC 登记、NFD 链接
+  const pairs = [['/v/packages/app', '/v/packages/APP', '/x/t1'], [`/v/caf${NFC_E}`, `/v/cafe${ACUTE}`, '/x/t2']];
+  for (const [reg] of pairs) {
+    fs.writeFileSync(path.join(mk(path.join(P3, projectDirNameOf(reg, 'darwin'))), '.cgui-meta.json'), JSON.stringify({ cwd: reg, addedAt: Date.now() }));
+  }
+  // sensitive:区分大小写、区分归一的卷,登记的真实目录与冒名链接是两个目录项;否则两种写法指同一个链接。
+  let sensitive = true;
+  const key = (p) => (sensitive ? p : p.normalize('NFC').toLowerCase());
+  const entryOf = (p) => {
+    for (const [i, [reg, link]] of pairs.entries()) {
+      if (key(p) === key(link)) return { ino: 10 + i, link: true };
+      if (sensitive && p === reg) return { ino: 20 + i, link: false };
+    }
+    return null;
+  };
+  const lstatOf = async (p) => {
+    const e = entryOf(p);
+    if (!e) throw Object.assign(new Error('nf'), { code: 'ENOENT' });
+    return { dev: 7, ino: e.ino, birthtimeMs: 1, ctimeMs: 1, isSymbolicLink: () => e.link };
+  };
+  const realpathOf = async (p) => {
+    if (p === '/h' || p.startsWith(TMP)) return p;
+    for (const [, link, target] of pairs) {
+      if (key(p) === key(link)) return target;
+      if (key(path.posix.dirname(p)) === key(link)) return path.posix.join(target, path.posix.basename(p));
+    }
+    throw Object.assign(new Error('nf'), { code: 'ENOENT' });
+  };
+  const opt = { platform: 'darwin', realpathOf, lstatOf, home: '/h', projectsDir: P3 };
+  for (const [, link] of pairs) denied(await checkWorkspacePath(`${link}/f`, opt), 403, 'LINK_OUTSIDE', M.link);
+  sensitive = false;
+  for (const [, link, target] of pairs) {
+    assert.deepEqual(await checkWorkspacePath(`${link}/f`, opt), { ok: true, real: `${target}/f`, lexical: `${link}/f` });
+  }
+});
 await check('win32 注入:按字面路径登记的联接点 D:\\j → E:\\proj 放行(登记记录大小写不同);撞名联接点 D:\\a-b 指向盘符根或别的目录 403', async () => {
   const P2 = mk(path.join(TMP, 'projects-win'));
   const seed = (p, cwd) => fs.writeFileSync(path.join(mk(path.join(P2, projectDirNameOf(p, 'win32'))), 'a.jsonl'), `${JSON.stringify({ type: 'user', cwd })}\n`);
@@ -153,8 +191,11 @@ await check('win32 注入:按字面路径登记的联接点 D:\\j → E:\\proj �
     if (p.startsWith('C:\\Users\\me')) return p;
     throw Object.assign(new Error('nf'), { code: 'ENOENT' });
   };
-  // 联接点的创建时间早于登记(会话文件此刻新建),满足第 ④ 条。
-  const lstatOf = async (p) => ({ isSymbolicLink: () => p === 'D:\\j' || p === 'D:\\a-b', birthtimeMs: 1, ctimeMs: 1 });
+  // 联接点的创建时间早于登记(会话文件此刻新建),满足第 ④ 条;目录项身份按不分大小写的卷给(D:\j 与 d:\J 是同一项,第 ② 条)。
+  const ids = new Map([['d:\\j', 101], ['d:\\a-b', 102]]);
+  const lstatOf = async (p) => ({
+    isSymbolicLink: () => p === 'D:\\j' || p === 'D:\\a-b', birthtimeMs: 1, ctimeMs: 1, dev: 7, ino: ids.get(p.toLowerCase()) ?? 0,
+  });
   const opt = { platform: 'win32', realpathOf, lstatOf, home: 'C:\\Users\\me', projectsDir: P2 };
   assert.deepEqual(await checkWorkspacePath('D:\\j\\sub', opt), { ok: true, real: 'E:\\proj\\sub', lexical: 'D:\\j\\sub' });
   denied(await checkWorkspacePath('D:\\a-b\\x', opt), 403, 'LINK_OUTSIDE', M.link);

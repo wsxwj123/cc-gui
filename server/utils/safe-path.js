@@ -559,9 +559,9 @@ async function registeredRecordOnDisk(projectDir) {
  *   timeoutMs        整次判定共用的期限(默认 5 秒),超时 504。
  *   platform、realpathOf、lstatOf、home、projectsDir、uploadDir 仅供单测注入。
  * 放行条件只看真实路径 real:在家目录或家目录的真实路径内;或(allowUploadDir)在上传目录内;或 real 本身或其上级已登记;或字面
- * 路径的某个已登记上级(由近及远)本身是链接或联接点、完整路径与登记记录一致、
+ * 路径的某个已登记上级(由近及远)本身是链接或联接点、完整路径与登记记录一致(文本只差大小写或 Unicode 归一时须是同一目录项)、
  * 链接本身不晚于登记时创建、真实路径包含 real 且不是根、不涉及家目录与 projects 目录(以链接为根、按链接路径登记的工作区,
- * 见函数末尾的说明)。「已登记」= 按命令行规则换算的目录名在 ~/.claude/projects 下存在
+ * 见函数末尾的说明;lstatOf 在比对目录项时另收 { bigint: true })。「已登记」= 按命令行规则换算的目录名在 ~/.claude/projects 下存在
  * (比较目录名,换算有损;real 本身或其上级按目录名判定的撞名局限沿用现状);macOS 与 Windows 不分大小写;文件系统根不算。
  * 取真实路径因权限失败(EACCES、EPERM)被拒时照样是 400 UNRESOLVED「路径无法解析」,结果另带 errorKind:'ACCESS_DENIED'(错误类别,
  * 不含系统错误原文)。分叉点 8549e65a0 上对这类失败回 no-disk-access(授权提示 +「打开设置」)的 git 状态与 git 初始化据此回原来
@@ -629,16 +629,26 @@ export async function checkWorkspacePath(input, {
   // 目录名换算有损,撞名的链接能借这一支让门禁对它指向的任意目录放行(审计重要 1),目录名命中之后还要同时满足(按代价由低到高判):
   //   ① 上级本身是符号链接或联接点(lstat);
   //   ③ 它的真实路径包含 real,且不是文件系统根或盘符根,不等于也不包含家目录(含家目录的真实路径),不包含 projects 目录(含真实路径);
-  //   ② 它的完整路径与登记记录一致(registeredCwdOf:.cgui-meta.json 或会话记录开头的 cwd;macOS、Windows 不分大小写);
+  //   ② 它的完整路径与登记记录一致(registeredCwdOf:.cgui-meta.json 或会话记录开头的 cwd;macOS、Windows 不分大小写)。两边文本
+  //      不完全相同(只差大小写或 Unicode 归一)时,再对两个路径各 lstat 一次,设备号与 inode 都相同才算对上:区分大小写或区分归一的卷上,
+  //      与登记目录只差写法的兄弟链接是另一个目录项,不能冒用登记(复审建议 1);
   //   ④ 链接本身的创建时间(lstat 的 birthtimeMs,取不到用 ctimeMs)不晚于登记时间(.cgui-meta.json 的 addedAt;按会话记录登记的取
   //      该会话文件的创建时间),按毫秒比:挡住「先登记真实目录、之后仓库把它换成链接」(复审重要 1;git 不保留时间戳,拉取下来的链接
   //      总是新建的)。已知局限:能保留创建时间的解包方式可把链接时间往前拨;合法的「先登记、后把目录搬走换成链接」也被拒(同本轮之前,403)。
   const exactForm = (p) => pathModule.resolve(platform === 'win32' ? stripWin32LongPrefix(p) : p);
   const foldForm = (s) => (platform === 'darwin' ? s.normalize('NFC') : s);
+  // 目录项身份「设备号:inode」;按 bigint 读,免得 Windows 上 64 位的文件号转成数字丢精度;inode 为 0(文件系统不提供)按取不到。
+  const entryIdOf = (st) => (st && st.dev != null && st.ino != null && String(st.ino) !== '0' ? `${st.dev}:${st.ino}` : null);
   const sameRegisteredPath = async (registered, cur) => {
     const a = exactForm(registered); const b = exactForm(cur);
     if (a === b) return true;
-    return samePathText(foldForm(a), foldForm(b), platform);
+    if (!samePathText(foldForm(a), foldForm(b), platform)) return false;
+    const sa = await settleWithin(() => lstatOf(a, { bigint: true }), left());
+    if (sa === REALPATH_TIMED_OUT) return 'TIMEOUT';
+    const sb = await settleWithin(() => lstatOf(b, { bigint: true }), left());
+    if (sb === REALPATH_TIMED_OUT) return 'TIMEOUT';
+    const id = entryIdOf(sa);
+    return id !== null && id === entryIdOf(sb);
   };
   let projectsReal; // 惰性取一次:undefined 未取 | null 取不到 | 字符串
   const linkRootVerdict = async (cur, names) => {
