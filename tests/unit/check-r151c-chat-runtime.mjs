@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import { registerR151bSdkStub } from './helpers/r151b-sdk-stub.mjs';
+import { pretrustInProcess } from './helpers/pretrust.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'cgui-r151c-chat-')));
 const HOME = join(TMP, 'home'); const BIN = join(TMP, 'bin'); const WORK = join(TMP, 'work');
@@ -36,6 +37,7 @@ const { clients } = await import('../../server/broadcast.js');
 const wsMsgs = [];
 clients.add({ readyState: 1, send: (s) => wsMsgs.push(JSON.parse(s)) });
 const chat = await import('../../server/routes/chat.js');
+await pretrustInProcess([WORK]); // r249a:夹具工作区预先信任(起命令行要求工作区已信任)
 const { registerSessionRuntimeHooks, startInternalTurn, makeInternalTurnAdapters, getActiveChatProcesses, closeAllPersistentProcesses, chatCompatKey, TURN_PARAM_KEYS } = chat;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
