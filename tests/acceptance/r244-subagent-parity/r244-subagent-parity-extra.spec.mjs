@@ -52,16 +52,6 @@ async function openSub(page, ctx, lastText) {
   await expect(view, '子代理页里应有子代理的回复').toContainText(lastText, { timeout: 30_000 });
   return view;
 }
-async function expandAll(scope) {
-  for (let round = 0; round < 3; round += 1) {
-    const heads = scope.locator('[data-work-group-head]');
-    for (let i = 0; i < await heads.count(); i += 1) {
-      const h = heads.nth(i);
-      if ((await h.getAttribute('aria-expanded')) !== 'true') await h.click().catch(() => {});
-    }
-    await scope.page().waitForTimeout(250);
-  }
-}
 async function expandCards(scope) {
   const heads = scope.locator('[data-tool-card-head]');
   for (let i = 0; i < await heads.count(); i += 1) {
@@ -114,18 +104,36 @@ const chatEvents = () => [
   { a: [{ type: 'text', text: 'R244-CHAT-DONE 做完了' }], usage: USAGE_B, t: 20 },
 ];
 const stepLines = async (scope) => (await scope.innerText()).split('\n').map(norm).filter((l) => /R244STEP|步骤[12]/.test(l));
+const GROUP_HEAD = /\d+\s*次工具调用/;
+/** 逐层点开并读数:第一层「执行了 N 步操作」→ 第二层工具调用分组头行(「2 次工具调用…」)→ 第三层工具卡。 */
 async function foldState(scope) {
   const label = scope.getByText(STEP_LABEL).first();
   const found = await label.waitFor({ state: 'visible', timeout: 12_000 }).then(() => true, () => false);
-  if (!found) return { found, n: null, before: await stepLines(scope), after: [], text: norm((await scope.innerText()).slice(0, 300)) };
+  if (!found) return { found, n: null, before: await stepLines(scope), heads: [], headsBefore: [], mid: [], after: [], labelGone: null, text: norm((await scope.innerText()).slice(0, 300)) };
   const n = Number(norm(await label.innerText()).match(STEP_LABEL)[1]);
   const before = await stepLines(scope);
+  // 第一层:点开「执行了 N 步操作」
   await label.click();
+  const labelGone = await scope.getByText(STEP_LABEL).first().waitFor({ state: 'hidden', timeout: 5_000 }).then(() => true, () => false);
+  // 第二层:分组头行,默认收起;先读文字与展开状态,再点开
+  const headBtns = scope.getByRole('button', { name: GROUP_HEAD });
+  await headBtns.first().waitFor({ state: 'visible', timeout: 8_000 }).catch(() => {});
+  const headCount = await headBtns.count();
+  const heads = [];
+  const headsBefore = [];
+  for (let i = 0; i < headCount; i += 1) {
+    heads.push(norm(await headBtns.nth(i).innerText()));
+    headsBefore.push(await headBtns.nth(i).getAttribute('aria-expanded'));
+  }
+  const mid = await stepLines(scope);
+  for (let i = 0; i < headCount; i += 1) {
+    if ((await headBtns.nth(i).getAttribute('aria-expanded')) !== 'true') await headBtns.nth(i).click();
+  }
   await scope.page().waitForTimeout(500);
-  await expandAll(scope);
+  // 第三层:列出的工具卡
   await expandCards(scope);
   await scope.page().waitForTimeout(500);
-  return { found, n, before, after: await stepLines(scope) };
+  return { found, n, before, heads, headsBefore, mid, after: await stepLines(scope), labelGone };
 }
 test('L12 聊天模式打开时:子代理页的过程折叠成「执行了 N 步操作」,N 与主会话同内容页面相同,点开后展开出同样的步骤', async ({ page }) => {
   const ctx = seedStatic(uniqueTag('t'), { events: chatEvents(), twin: true });
@@ -137,16 +145,26 @@ test('L12 聊天模式打开时:子代理页的过程折叠成「执行了 N 步
   const sub = await foldState(view);
   soft(sub.found, `L12 子代理页应有「执行了 N 步操作」折叠行;实际页面开头 = ${sub.text}`).toBe(true);
   soft(sub.before, 'L12 点开之前子代理页里看不到步骤内容').toEqual([]);
-  soft(sub.after.some((t) => /R244STEP1|步骤1/.test(t)) && sub.after.some((t) => /R244STEP2|步骤2/.test(t)), `L12 点开后应看到两步;实际 ${JSON.stringify(sub.after)}`).toBe(true);
+  soft(sub.labelGone, 'L12 点开「执行了 N 步操作」后子代理页里该按钮应消失').toBe(true);
+  soft(sub.heads.length, `L12 点开第一层后子代理页应出现 1 个工具调用分组头行;实际 ${JSON.stringify(sub.heads)}`).toBe(1);
+  soft(sub.headsBefore, 'L12 子代理页的分组头行默认应收起(aria-expanded=false)').toEqual(['false']);
+  soft(sub.mid, 'L12 只点开第一层时子代理页里仍看不到步骤内容').toEqual([]);
+  soft(sub.after.some((t) => /R244STEP1|步骤1/.test(t)) && sub.after.some((t) => /R244STEP2|步骤2/.test(t)), `L12 逐层点开后子代理页应看到两步;实际 ${JSON.stringify(sub.after)}`).toBe(true);
   // 回母会话,再打开孪生主会话(同一份内容)
   await view.getByRole('button', { name: /R244H/ }).first().click();
   await expect(view, '点标题回到母会话后子代理页应关闭').toHaveCount(0, { timeout: 10_000 });
   const twin = await foldState(await openTwin(page, ctx, 'R244-CHAT-DONE'));
   expect(twin.found, `L12 孪生主会话应有「执行了 N 步操作」折叠行(夹具自检);实际页面开头 = ${twin.text}`).toBe(true);
   expect(twin.before, 'L12 孪生主会话点开之前看不到步骤内容(夹具自检)').toEqual([]);
-  expect(twin.after.some((t) => /R244STEP1|步骤1/.test(t)) && twin.after.some((t) => /R244STEP2|步骤2/.test(t)), `L12 孪生主会话点开后应看到两步(夹具自检);实际 ${JSON.stringify(twin.after)}`).toBe(true);
+  expect(twin.labelGone, 'L12 孪生主会话点开「执行了 N 步操作」后该按钮应消失(夹具自检)').toBe(true);
+  expect(twin.heads.length, `L12 孪生主会话点开第一层后应出现 1 个工具调用分组头行(夹具自检);实际 ${JSON.stringify(twin.heads)}`).toBe(1);
+  expect(twin.heads[0], 'L12 孪生主会话的分组头行文字应含「2 次工具调用」(夹具自检)').toMatch(/2\s*次工具调用/);
+  expect(twin.headsBefore, 'L12 孪生主会话的分组头行默认应收起(夹具自检)').toEqual(['false']);
+  expect(twin.mid, 'L12 孪生主会话只点开第一层时仍看不到步骤内容(夹具自检)').toEqual([]);
+  expect(twin.after.some((t) => /R244STEP1|步骤1/.test(t)) && twin.after.some((t) => /R244STEP2|步骤2/.test(t)), `L12 孪生主会话逐层点开后应看到两步(夹具自检);实际 ${JSON.stringify(twin.after)}`).toBe(true);
   soft(sub.n, 'L12 子代理页的 N 应与主会话同内容页面相同').toBe(twin.n);
-  soft(sub.after, 'L12 点开后展开出的步骤应与主会话一致').toEqual(twin.after);
+  soft(sub.heads, 'L12 子代理页的分组头行文字应与主会话一致').toEqual(twin.heads);
+  soft(sub.after, 'L12 逐层点开后展开出的步骤应与主会话一致').toEqual(twin.after);
 });
 
 // ───────────────────────── L13 ─────────────────────────
