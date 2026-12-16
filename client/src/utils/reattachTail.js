@@ -13,6 +13,7 @@
 //     或回合是干净结束的并且收尾后历史应用过,
 //     或收尾的重读已经结束(settled),整条尾巴退场。
 // 退场在渲染期计算(visibleTailBlocks),历史换上新内容与尾巴消失在同一帧。
+import { isInterruptMarker } from './localNotice.js';
 
 const fpOf = (s) => String(s || '').replace(/\s+/g, '');
 
@@ -21,8 +22,7 @@ function blockFp(type, content) {
   return fp ? `${type}:${fp}` : '';
 }
 
-const userTextOf = (m) => (Array.isArray(m?.text) ? m.text.join('') : String(m?.text || ''));
-const isInterruptEntry = (m) => m?.type === 'user' && /^\s*\[Request interrupted/.test(userTextOf(m));
+const isInterruptEntry = isInterruptMarker; // r246:打断标记的判定统一在 localNotice.js
 const isPromptEntry = (m) => m?.type === 'user' && !m.steered && !isInterruptEntry(m);
 
 /**

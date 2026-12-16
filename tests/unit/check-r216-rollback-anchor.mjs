@@ -123,7 +123,9 @@ ok(!names.has('checkpointResolveParams') && !A.includes('checkpointResolveParams
   // 结果弹窗(接口 3.1.4,不再带快照编号)
   eq(CP.split('${CHECKPOINT_PREVIEW_FAILED}${trimFailureReason(').length - 1, 3, '失败:定位不到编号、预览失败、文件没动时提交失败三处,接原因句');
   ok(CP.includes('? fileRestoredConversationFailedText(trimFailureCause(trimFailure))'), '文件已还原而对话提交失败');
-  ok(CP.includes('confirmDialog(CHECKPOINT_RESTORED_PREFIX + fr.fileNote);'), '成功句接文件结果句');
+  // r246(R245-1):回到第一个检查点(提交结果 sessionReset,会话转成新草稿)时同一个结果弹窗换开头句;其余检查点仍是
+  // CHECKPOINT_RESTORED_PREFIX 接文件结果句,原句不变。弹窗调用仍是这一处(计数见 check-r99-dev-wiring / check-r99-content-risk)。
+  ok(CP.includes('confirmDialog((cpReset ? CHECKPOINT_FIRST_RESTORED : CHECKPOINT_RESTORED_PREFIX) + fr.fileNote);'), '成功句接文件结果句(第一个检查点换开头句,其余原句不变)');
   ok(!CP.includes('sha.slice('), '不再带快照编号');
   ok(CP.includes('} catch { if (!trimOk && !trimFailure) trimFailure = { thrown: true }; }'), '请求抛错 → 原因写「请求没有发出去」');
   eq(trimFailureReason({ thrown: true }), '原因：请求没有发出去。', '请求没发出去的原因句');
