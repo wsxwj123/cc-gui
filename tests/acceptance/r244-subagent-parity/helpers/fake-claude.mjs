@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // r244 假命令行(只说 stream-json)。场景文件 $CGUI_FAKE_CLAUDE_DIR/scenario-<工作目录名>.json:
 //   { "form": "sub-running" }  派一个后台子代理:子代理说一句话、调一个 Bash(只有 tool_use,没有结果),然后一直不结束,直到收到停止请求
+//   { "form": "main-running" }  主会话自己调一个 Bash(只有 tool_use,没有结果,描述「长命令」),不结束,直到收到停止/中断请求(L11 的孪生主会话)
 //   { "form": "normal", "text": "..." }
 import fs from 'node:fs';
 import path from 'node:path';
@@ -103,6 +104,19 @@ async function runSubRunning() {
   emitResult('R244-MAIN-STOPPED');
 }
 
+async function runMainRunning() {
+  const id = newMsgId();
+  const content = [{ type: 'text', text: 'R244-TWIN-LEAD 我先跑一条命令' }, { type: 'tool_use', id: 'toolu_r244_twin_bash_run', name: 'Bash', input: { command: 'sleep 600 # R244RUNCMD', description: '长命令' } }];
+  emitAssistant(id, content, 'tool_use');
+  transcriptAssistant(id, content, 'tool_use');
+  await gate; // 一直不结束,直到收到停止 / 中断请求
+  const mid = newMsgId();
+  const done = [{ type: 'text', text: 'R244-TWIN-STOPPED' }];
+  emitAssistant(mid, done, 'end_turn');
+  transcriptAssistant(mid, done, 'end_turn');
+  emitResult('R244-TWIN-STOPPED');
+}
+
 async function runRound(userText) {
   if (TITLE_GEN) {
     out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', uuid: crypto.randomUUID() });
@@ -115,6 +129,7 @@ async function runRound(userText) {
   out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', uuid: crypto.randomUUID() });
   await sleep(800);
   if (sc.form === 'sub-running') { await runSubRunning(); return; }
+  if (sc.form === 'main-running') { await runMainRunning(); return; }
   const id = newMsgId();
   const text = [{ type: 'text', text: sc.text || '好的' }];
   emitAssistant(id, text, 'end_turn');

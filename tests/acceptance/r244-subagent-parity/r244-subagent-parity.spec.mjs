@@ -395,13 +395,10 @@ test('L10 子代理用待办清单工具建了清单:子代理页底部显示它
   ];
   const ctx = seedStatic(uniqueTag('t'), { events, twin: true });
   await openWorkspace(page, ctx);
-  const barOf = (scope) => scope.evaluate((root) => {
-    const clone = root.cloneNode(true);
-    clone.querySelectorAll('[data-tool-card],[data-work-group]').forEach((e) => e.remove());
-    return (clone.innerText || '').replace(/\s+/g, ' ');
-  });
+  // 两侧同一种读法:取页面上实际显示的元素的可见文字(innerText,带布局空白),不读脱离页面的复制节点
+  const barOf = (scope) => scope.evaluate((root) => (root.innerText || '').replace(/\s+/g, ' '));
   const twinText = await barOf(await openTwin(page, ctx, 'R244-TODO-DONE'));
-  const twinBar = await page.evaluate(() => document.body.innerText.replace(/\s+/g, ' '));
+  const twinBar = await barOf(page.locator('body'));
   expect(twinBar, 'L10 孪生主会话的待办条(夹具自检:输入框上方显示进度与进行中事项)').toMatch(/任务清单 2\/3 67% R244做丙/);
   expect(twinText, 'L10 夹具自检').toContain('R244-TODO-DONE');
   const view = await openSub(page, ctx, 'R244-TODO-DONE');
@@ -421,7 +418,35 @@ test('L10 子代理用待办清单工具建了清单:子代理页底部显示它
 });
 
 // ───────────────────────── L11 ─────────────────────────
-test('L11 子代理正在运行:状态行与主会话同样显示「已用时长 · 词」并随时间增长;被停止后未完成的 Bash 显示「已停止」而不是一直转圈', async ({ page }) => {
+test('L11 子代理正在运行:状态行与同状态的主会话在同一位置、同样格式显示「已用时长 · 状态词」并随时间增长;被停止后未完成的 Bash 显示「已停止」而不是一直转圈', async ({ page }) => {
+  // 状态行位置(接口文件补充事实):最后一段是工具分组且在跑工具时,「用时 · 状态词」挂在分组头行(data-work-group-head)里;工具在跑时状态词 = 该工具的标题(这里是 Bash 的描述「长命令」)
+  const STATUS_RE = /(\d+)\s*s\s*·\s*([^\s·]+)/;
+  const liveHead = (scope) => scope.locator('[data-work-group][data-work-group-live="true"] [data-work-group-head]').first();
+  const readStatus = async (scope) => {
+    const head = liveHead(scope);
+    if (!(await head.count())) return null;
+    const t = norm(await head.innerText());
+    const m = t.match(STATUS_RE);
+    return m ? { seconds: Number(m[1]), word: m[2], head: t } : null;
+  };
+
+  // 一、孪生主会话:主会话自己的 Bash 在跑(同一个工具、同一个描述),在分组头行读状态行
+  const twinCtx = seedWorkspace(uniqueTag('q'));
+  writeScenario(twinCtx.workspaceName, { form: 'main-running' });
+  await openNewSession(page, twinCtx);
+  await sendText(page, `你好 ${uniqueTag('M')}`);
+  await expect(stopBtn(page).first(), '主会话:发送后应出现停止键').toBeVisible({ timeout: 20_000 });
+  await expect(liveHead(page), '主会话:最后一段是正在跑工具的分组,应有 data-work-group-live 的分组头行').toBeVisible({ timeout: 20_000 });
+  await expect.poll(() => readStatus(page), { message: '主会话:分组头行里应有状态行「N s · 词」(夹具自检)', timeout: 15_000 }).not.toBeNull();
+  const t1 = await readStatus(page);
+  await page.waitForTimeout(3000);
+  const t2 = await readStatus(page);
+  expect(t1.word, '主会话:工具在跑时状态词应是该工具的标题(夹具自检)').toBe('长命令');
+  expect((t2 ? t2.seconds : -999) - t1.seconds, `主会话:3 秒后已用时长应增长(夹具自检;之前 ${JSON.stringify(t1)},之后 ${JSON.stringify(t2)})`).toBeGreaterThanOrEqual(2);
+  await stopBtn(page).first().click();
+  await expect(stopBtn(page), '主会话:点停止后回合应结束').toHaveCount(0, { timeout: 30_000 });
+
+  // 二、子代理页:同一个工具(Bash「长命令」)在跑,同一位置找同样的状态行
   const ctx = seedWorkspace(uniqueTag('r'));
   writeScenario(ctx.workspaceName, { form: 'sub-running' });
   await openNewSession(page, ctx);
@@ -430,26 +455,37 @@ test('L11 子代理正在运行:状态行与主会话同样显示「已用时长
   await expandGroup(page);
   const view = await openSubagentView(page);
   await expect(view, '子代理页应显示运行中的状态').toContainText('工作中', { timeout: 20_000 });
-  await expect(view.locator('[data-tool-card][data-tool-name="Bash"]'), '子代理页应有运行中的 Bash 卡').toHaveCount(1, { timeout: 20_000 });
-  const statusLine = () => view.evaluate((root) => {
-    const clone = root.cloneNode(true);
-    clone.querySelectorAll('[data-tool-card],[data-work-group]').forEach((e) => e.remove());
-    const t = (clone.innerText || '').replace(/\s+/g, ' ');
-    // 运行中的工具条目自己也带「6s · 工具描述」,那不是状态行:跳过词 = 工具描述「长命令」的匹配
-    const hit = [...t.matchAll(/(\d+)\s*s\s*·\s*([^\s·]+)/g)].find((m) => m[2] !== '长命令');
-    return hit ? { seconds: Number(hit[1]), word: hit[2] } : null;
-  });
-  await soft.poll(statusLine, { message: 'L11 子代理页(工具卡之外)应有与主会话同样的状态行「N s · 词」(词不是工具描述)', timeout: 15_000 }).not.toBeNull();
-  const s1 = await statusLine();
+  await expect(liveHead(view), 'L11 子代理页:最后一段是正在跑工具的分组,应与主会话同样有 data-work-group-live 的分组头行').toBeVisible({ timeout: 20_000 });
+  await soft.poll(() => readStatus(view), { message: 'L11 子代理页的分组头行里应有与主会话同样的状态行「N s · 词」', timeout: 15_000 }).not.toBeNull();
+  const s1 = await readStatus(view);
   await page.waitForTimeout(3000);
-  const s2 = await statusLine();
+  const s2 = await readStatus(view);
+  soft(s1 ? s1.word : null, `L11 子代理页状态词应与主会话一致(工具在跑 = 该工具的标题);主会话 ${JSON.stringify(t1)},子代理 ${JSON.stringify(s1)}`).toBe(t1.word);
   soft(s2 && s1 ? s2.seconds - s1.seconds : -999, `L11 3 秒后已用时长应增长(之前 ${JSON.stringify(s1)},之后 ${JSON.stringify(s2)})`).toBeGreaterThanOrEqual(2);
-  const entryState = () => view.locator('[data-tool-card][data-tool-name="Bash"]').first().evaluate((el) => (el.closest('[data-entry-state]') || el).getAttribute('data-entry-state'));
-  const running = await entryState();
+
+  // 运行中的工具分组默认收起,先点头行展开才看得到 Bash 卡
+  const head = liveHead(view);
+  if ((await head.getAttribute('aria-expanded')) !== 'true') await head.click();
+  const cards = view.locator('[data-tool-card][data-tool-name="Bash"]');
+  await expect(cards.first(), '展开分组后子代理页应有运行中的 Bash 卡').toBeVisible({ timeout: 20_000 });
+  const stateOf = () => cards.evaluateAll((els) => els.map((el) => (el.closest('[data-entry-state]') || el).getAttribute('data-entry-state')));
+  const running = await stateOf();
   await view.locator('button[title="停止该子代理/teammate"]').click();
-  const card = view.locator('[data-tool-card][data-tool-name="Bash"]').first();
-  await expect(card, 'L11 停止后未完成的 Bash 应显示「已停止」').toContainText('已停止', { timeout: 30_000 });
-  soft(await entryState(), 'L11 停止后 Bash 卡的状态应与运行中不同(不再转圈)').not.toBe(running);
+  // 被停止后分组不再是运行中状态;逐个展开所有分组头行,再核对每一张 Bash 卡
+  await expect(view.locator('[data-work-group-head]').first(), '停止后应仍有工具分组头行').toBeVisible({ timeout: 30_000 });
+  await expect(view, '停止后子代理页的状态应变为已停止').toContainText('已停止', { timeout: 30_000 });
+  // 停止后页面会重绘,分组可能被重新收起或多出一个:反复展开直到所有 Bash 卡都显示「已停止」或超时
+  const settle = Date.now() + 15_000;
+  do {
+    await expandAll(view);
+  } while (Date.now() < settle && !(await cards.evaluateAll((els) => els.length > 0 && els.every((e) => /已停止/.test(e.innerText)))));
+  await expandAll(view);
+  const finalTexts = await cards.evaluateAll((els) => els.map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim()));
+  const finalStatus = await cards.evaluateAll((els) => els.map((e) => e.getAttribute('data-status')));
+  soft(finalTexts.length, `L11 整个子代理页只应有 1 张 Bash 卡(同一条回复不应显示两遍);实际各卡文字 ${JSON.stringify(finalTexts)}`).toBe(1);
+  soft(finalTexts.every((t) => t.includes('已停止')), `L11 停止后每一张未完成的 Bash 卡都应显示「已停止」;各卡文字 ${JSON.stringify(finalTexts)},各卡状态 ${JSON.stringify(finalStatus)}`).toBe(true);
+  soft(finalStatus.some((st) => st === 'run'), `L11 停止后不应还有一张 Bash 卡停在运行中(转圈)状态;各卡状态 ${JSON.stringify(finalStatus)}`).toBe(false);
+  soft(JSON.stringify(await stateOf()), 'L11 停止后 Bash 卡的 entry 状态应与运行中不同').not.toBe(JSON.stringify(running));
 });
 
 // ───────────────────────── L14 ─────────────────────────
