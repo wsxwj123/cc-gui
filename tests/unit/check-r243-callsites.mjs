@@ -83,6 +83,29 @@ await check('files/list:W/lnk 403 链接越界;以链接为根的工作区 R 与
   assert.deepEqual(top.body.entries.map((e) => e.name).sort(), ['sub', 'w2.txt']);
   assert.equal((await call('GET', `/files/list?path=${q(path.join(R, 'sub'))}`)).status, 200);
 });
+await check('files/list:子项 readlink 失败(Windows 的 OneDrive 按需文件等重解析点)按 lstat 返回链接项,不跟随、不丢弃(审计后定案第 3 条)', async () => {
+  const W7 = mk(path.join(TMP, 'w7')); register(W7);
+  fs.writeFileSync(path.join(W7, 'plain.txt'), 'p');
+  fs.symlinkSync(path.join(W7, 'plain.txt'), path.join(W7, 'odd'));
+  const { syncBuiltinESMExports } = await import('node:module');
+  const orig = fs.promises.readlink;
+  let stubCalls = 0;
+  fs.promises.readlink = async (p, ...rest) => {
+    if (String(p).endsWith(`${path.sep}odd`)) { stubCalls += 1; throw Object.assign(new Error('reparse point'), { code: 'EINVAL' }); }
+    return orig(p, ...rest);
+  };
+  syncBuiltinESMExports();
+  try {
+    const r = await call('GET', `/files/list?path=${q(W7)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 200));
+    assert.ok(stubCalls > 0, '夹具自检:readlink 桩生效');
+    const odd = r.body.entries.find((e) => e.name === 'odd');
+    assert.ok(odd, '读不出目标的链接项不丢弃');
+    assert.equal(odd.isLink, true);
+    assert.equal(odd.isDir, false);
+    assert.equal(r.body.entries.find((e) => e.name === 'plain.txt')?.isLink, undefined);
+  } finally { fs.promises.readlink = orig; syncBuiltinESMExports(); }
+});
 await check('term-open:W/lnk → TERM_FORBIDDEN_CWD + 链接越界文案,不回显路径,无 term-opened', async () => {
   const frames = [];
   const ws = { readyState: 1, send(s) { frames.push(JSON.parse(s)); } };
