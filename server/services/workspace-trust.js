@@ -92,7 +92,10 @@ export async function cliVersion() {
 async function probeNative(directory) {
   const bin = resolveClaude()?.path || null;
   if (!bin) return null;
-  const out = await execOut(claudeExecSpec(bin, ['workspace-trust', '--json']), { cwd: directory, timeout: PROBE_TIMEOUT_MS, env: cleanChildEnv() });
+  // Windows:探测以未信任目录为工作目录,cmd.exe(.cmd 垫片里按裸名找 node)与命令行自己按裸名找程序时默认先查当前目录,
+  // 带上这个变量让它们跳过当前目录(r249a 安全审查重要 3;其它平台上没有作用)
+  const env = { ...cleanChildEnv(), NoDefaultCurrentDirectoryInExePath: '1' };
+  const out = await execOut(claudeExecSpec(bin, ['workspace-trust', '--json']), { cwd: directory, timeout: PROBE_TIMEOUT_MS, env });
   if (out === null) return null;
   try {
     const j = JSON.parse(out.trim());
