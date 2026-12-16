@@ -6444,6 +6444,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               // 清历史 + 归属守卫直接认领新 sid(旧会话历史不属于新会话;
               // setPaneMessages 同写 arr+sid+pane0 镜像,无需再 claimPaneMessages)。
               { const _pi = paneIndexNow(); if (_pi >= 0) useStore.getState().setPaneMessages(_pi, [], event.session_id); } // r146 R5
+              // r246 新1:这次换绑是同一条流换编号,不是切会话 —— 登记一次性标记,切会话 effect 认它(不断开本流、
+              // 不清本地条目;否则流被中止,「✅ 会话已清空」完成提示执行不到,或刚加上就被同一个 effect 清掉)。
+              clearRebindRef.current = { from: sel?.sessionId || null, to: event.session_id, projectHash: sel?.projectHash || null };
               // 新会话对象:身份/路径/模型继承,标题类字段清零(旧会话的标题不属于它,
               // 侧栏刷新后由 jsonl 重新解析)。
               setSelectedSession({
@@ -8835,6 +8838,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // real sessionId mid-stream via the system/init event. We don't want to wipe
   // the user's just-sent message in that case.
   const prevSessionRef = useRef(selectedSession);
+  // r246 新1:/clear 轮换在 init 到达时把窗格换成新编号(见 init 处理里的 resetIsOrigin 分支),换绑前写这个一次性标记
+  // { from: 旧编号, to: 新编号, projectHash }。下面的 effect 只在新旧编号与工作区和它完全一致时按「不是切换」处理并消费它。
+  // 不用「流归属等于新会话」做通用判据:切走时 detach 不改流归属 ref,A→B→A 会被误判成跟随本流而跳过清理。
+  const clearRebindRef = useRef(null);
   // #4:{ [sessionId]: detach时刻 }。原用途是 reattach 的历史截断口径,现已废弃(turn 粒度
   // 时间戳让它恒失效,见 utils/reattach.js)——保留写入点,不再有读取点。
   const detachTsBySidRef = useRef({});
@@ -8846,6 +8853,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         prev && curr &&
         !prev.sessionId && curr.sessionId &&
         prev.projectHash === curr.projectHash;
+      // r246 新1:/clear 换编号 —— 同一条流,不是切换:不断流、不清本地条目、不计离开次数。标记只放过紧接着的这一次,
+      // 对不上(期间又换了会话)也消费掉,按普通切换处理。
+      const rebind = clearRebindRef.current;
+      if (rebind) clearRebindRef.current = null;
+      if (rebind && prev && curr && prev.sessionId
+        && prev.sessionId === rebind.from && curr.sessionId === rebind.to
+        && prev.projectHash === rebind.projectHash && curr.projectHash === rebind.projectHash) {
+        prevSessionRef.current = curr;
+        return;
+      }
       if (!isPromotion) {
         // Detach (NOT kill) any in-flight stream. Aborting the client-side
         // fetch closes our SSE connection — the server now keeps the CLI
