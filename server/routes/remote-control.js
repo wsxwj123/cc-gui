@@ -1,6 +1,5 @@
 import { Router } from 'express';
 import { stat } from 'fs/promises';
-import { join } from 'path';
 import { homedir } from 'os';
 import { checkWorkspacePath } from '../utils/safe-path.js';
 import { trustOf, notTrustedBody } from '../services/workspace-trust.js';
@@ -187,9 +186,10 @@ router.post('/remote-control', async (req, res) => {
       // node-pty 在 Windows 接受 string 作为原样命令行,故整条 join 后传字符串。.exe 形态仍传数组。
       const ptyArgs = opts?.windowsVerbatimArguments ? args.join(' ') : args;
       // node-pty 的 winpty 回退路径(Win10 build < 18309,无 ConPTY)把 file 当 lpApplicationName
-      // 用,不搜 PATH → 裸 `cmd.exe` 起不来。给绝对路径(ConPTY 路径下同样正常)。
-      const ptyFile = file === 'cmd.exe' ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe') : file;
-      term = pty.spawn(ptyFile, ptyArgs, { name: 'xterm-color', cols: 100, rows: 30, cwd: dir, env: rcEnv });
+      // 用,不搜 PATH → 裸 `cmd.exe` 起不来,必须给绝对路径。claudeCommand 给的 file 已是绝对路径:经 cmd.exe 时为
+      // cmdExePath()(utils/win-cmd.js,r249a 起),.exe 形态为解析出的命令行路径。原先把裸名 cmd.exe 换成
+      // %SystemRoot%\System32\cmd.exe 的分支因此不再命中,已删(r249a 安全复审建议 4)。
+      term = pty.spawn(file, ptyArgs, { name: 'xterm-color', cols: 100, rows: 30, cwd: dir, env: rcEnv });
     } else {
       const shell = process.env.SHELL || '/bin/bash';
       // sessionId 已 UUID 校验,插值安全;cwd 走 pty option(不插值)。

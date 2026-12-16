@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = (rel) => readFileSync(join(ROOT, rel), 'utf8');
 const { winCmdSpawnSpec } = await import('../../server/utils/win-cmd.js');
+const { claudeExecSpec } = await import('../../server/utils/claude-resolver.js');
 const { renderAll, applyReadme, START_MARK, END_MARK } = await import('../../scripts/gen-changelog-md.mjs');
 
 let pass = 0;
@@ -146,13 +147,18 @@ check('A12 往返:cmd 剥外层引号后 CRT 还原出的 argv 与原始逐字�
 
 console.log('\n§2 remote-control:winpty 回退路径给 cmd.exe 绝对路径');
 
-check('B1 Windows 分支拼 %SystemRoot%\\System32\\cmd.exe(不靠 PATH)', () => {
+// r249a 起 claudeCommand 经 cmd.exe 时给的就是 cmdExePath() 的绝对路径(ComSpec 或 %SystemRoot%\System32\cmd.exe),
+// remote-control 原先把裸名 'cmd.exe' 换成绝对路径的分支不再命中、已删;这里改为核对「claudeCommand 的 file 直接交给
+// pty.spawn」与「经 cmd.exe 时 file 是带盘符的绝对路径」两件事(winpty 把 file 当 lpApplicationName,不搜 PATH)。
+check('B1 Windows 分支把 claudeCommand 给的绝对路径直接交给 pty.spawn(经 cmd.exe 时为 cmd.exe 的绝对路径,不靠 PATH)', () => {
   const src = read('server/routes/remote-control.js');
-  assert.match(src, /join\(process\.env\.SystemRoot \|\| 'C:\\\\Windows', 'System32', 'cmd\.exe'\)/,
-    'remote-control 没按绝对路径起 cmd.exe(winpty 把 file 当 lpApplicationName,不搜 PATH)');
-  // r243 改:remote-control 的 cwd 判定交给路径门禁,不再用 resolve,只核对 join 从 path 导入(原正则要求 { join, resolve })。
-  assert.match(src, /import \{[^}]*\bjoin\b[^}]*\} from 'path';/, 'join 没从 path 导入');
-  assert.match(src, /pty\.spawn\(ptyFile, ptyArgs,/, '解析出的绝对路径没交给 pty.spawn');
+  assert.match(src, /const \{ file, args, opts \} = claudeCommand\(\['--remote-control', '--resume', sessionId\]\);/);
+  assert.match(src, /pty\.spawn\(file, ptyArgs,/, 'claudeCommand 给的路径没直接交给 pty.spawn');
+  assert.doesNotMatch(src, /=== 'cmd\.exe'/, 'remote-control 还在按裸名比较 cmd.exe');
+  for (const bin of ['claude', 'C:\\npm\\claude.cmd']) {
+    const { file } = claudeExecSpec(bin, ['--remote-control'], 'win32');
+    assert.match(file, /^[A-Za-z]:\\(?:.*\\)?cmd\.exe$/i, `经 cmd.exe 时不是带盘符的绝对路径:${file}`);
+  }
 });
 
 console.log('\n§3 gen-changelog-md:CRLF 检出的仓库(Windows autocrlf)');
