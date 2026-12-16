@@ -349,6 +349,16 @@ export function shouldApplyHistory(current, expectedSessionId) {
   return true;
 }
 
+/**
+ * r244d:子代理结束后重读历史,读回的消息能不能覆盖页面(覆盖后页面只画历史,结束时的实时块整段不画)。
+ * 读回的消息里一个回合都没有(转写还没写到)而实时块不为空 → 不覆盖,保留实时内容;否则页面会变空,重开才恢复。
+ */
+export function endedHistoryReplacesLive(messages, liveBlocks) {
+  if (!Array.isArray(messages)) return false;
+  if (messages.some((m) => m?.type === 'turn')) return true;
+  return !(Array.isArray(liveBlocks) && liveBlocks.length > 0);
+}
+
 // 合同:代理打开 15 秒没拿到就是超时。服务端自己也有一条 15 秒超时(504
 // HISTORY_READ_TIMEOUT),这里再兜一层客户端计时 —— 服务端没回话(网络半死)时同样要有终点。
 export const AGENT_HISTORY_TIMEOUT_MS = 15_000;

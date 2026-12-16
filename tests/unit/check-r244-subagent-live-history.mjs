@@ -4,7 +4,7 @@
 // 对象:client/src/utils/agentView.js 的 agentLiveBlocks(去重)与 agentDisplayMessages(拼接),都是纯函数。
 // node tests/unit/check-r244-subagent-live-history.mjs
 import assert from 'node:assert/strict';
-import { agentLiveBlocks, agentDisplayMessages, agentStreamMark } from '../../client/src/utils/agentView.js';
+import { agentLiveBlocks, agentDisplayMessages, agentStreamMark, endedHistoryReplacesLive } from '../../client/src/utils/agentView.js';
 
 const txt = (content) => ({ type: 'text', content });
 const think = (content) => ({ type: 'thinking', content });
@@ -217,4 +217,22 @@ const turnEl = (listSrc.match(/<TurnBubble\b[\s\S]*?\/>/) || [''])[0];
   assert.match(turnSrc, /const unavailable = cost \|\| hideCost \? null : costUnavailableReason\(/, '关金额时也不画「未定价」之类的费用说明');
   assert.match(turnSrc, /const authoritative = !hideCost && official && /, '关金额时也不画命令行上报的官方金额');
 }
-console.log('check-r244-subagent-live-history: 19 组全部通过');
+// 20. 第 4 项:子代理结束后重读的历史一个回合都没有(转写还没写到)而实时块不为空 → 不覆盖,保留实时内容;
+//     有回合 → 覆盖(结束后以历史为准);没有回合、实时块也为空 → 照常写入(没有可丢的内容)。
+{
+  const promptOnly = [{ uuid: 'p0', type: 'user', text: '派发任务' }];
+  const withTurn = [...promptOnly, { uuid: 'h1', type: 'turn', blocks: [txt('甲')], toolCalls: [] }];
+  const liveBlocks = [txt('甲'), tool('t1')];
+  assert.equal(endedHistoryReplacesLive(promptOnly, liveBlocks), false, '没有回合、实时块不为空:不覆盖');
+  assert.equal(endedHistoryReplacesLive([], liveBlocks), false, '读回空列表:不覆盖');
+  assert.equal(endedHistoryReplacesLive(withTurn, liveBlocks), true, '有回合:以历史为准');
+  assert.equal(endedHistoryReplacesLive(promptOnly, []), true, '实时块为空:照常写入');
+  assert.equal(endedHistoryReplacesLive(promptOnly, undefined), true, '没有实时块:照常写入');
+  // 页面效果:不覆盖时照旧画派发提示 + 实时回复;照旧覆盖则只剩派发提示(修前现象)
+  const agent = { id: 'toolu_x', status: 'done', prompt: '派发任务', blocks: liveBlocks, streamMarks: [] };
+  assert.deepEqual(agentDisplayMessages(agent, { running: false }).map((m) => m.type), ['user', 'turn']);
+  assert.deepEqual(agentDisplayMessages({ ...agent, historyMessages: promptOnly, historyFinal: true, historyBlockCount: liveBlocks.length }, { running: false }).map((m) => m.type), ['user']);
+  // 子代理页面结束后重读历史,先过这道判据再写(源码断言)
+  assert.match(subSrc, /if \(ended && !endedHistoryReplacesLive\(res\.messages, cur\.blocks\)\) return;/, '子代理页面结束后重读历史要先过判据');
+}
+console.log('check-r244-subagent-live-history: 20 组全部通过');

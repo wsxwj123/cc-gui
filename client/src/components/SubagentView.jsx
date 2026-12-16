@@ -12,7 +12,7 @@ import { liveStatusLabel, isLiveLineHostedByGroup } from '../utils/liveStatus.js
 import { tailBlockInfo, latestToolTitles } from '../utils/streamStatus.js';
 import { stopNoOwnerNotice } from './tools/TaskCard.jsx';
 import { resolveOwnedAgent } from '../utils/agentOwner.js';
-import { AGENT_TERMINAL_STATUSES, agentSourceState, taskRunEvidence, agentModelLabel, agentDisplayMessages, fetchAgentHistory } from '../utils/agentView.js';
+import { AGENT_TERMINAL_STATUSES, agentSourceState, taskRunEvidence, agentModelLabel, agentDisplayMessages, fetchAgentHistory, endedHistoryReplacesLive } from '../utils/agentView.js';
 import { modelRefusalText } from '../utils/modelFallback.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { advanceScrollTransaction, beginScrollTransaction, keyRequestsReading, shouldPauseAutoScroll } from '../utils/scroll.js';
@@ -137,6 +137,8 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
       const cur = st.activeAgents[agentId];
       // 归属与打开时一致才写(条目没了 / 换成别的母会话的同编号条目 → 丢弃)。
       if (!cur || (parentSessionId && cur.sessionId && cur.sessionId !== parentSessionId)) return;
+      // r244d:结束后读回的历史一个回合都没有(转写还没写到)而实时块不为空 —— 不覆盖,保留实时内容(覆盖了页面会变空)。
+      if (ended && !endedHistoryReplacesLive(res.messages, cur.blocks)) return;
       const prevCount = Number.isFinite(cur.historyBlockCount) ? cur.historyBlockCount : 0;
       st.upsertAgent(agentId, ended
         ? { historyMessages: res.messages, historyFinal: true, historyBlockCount: Math.max(prevCount, coverCount) }
