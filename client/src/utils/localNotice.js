@@ -25,6 +25,17 @@ export function isLocalOnlyEntry(m) {
   return m.type === 'btw' || m.type === 'denial' || m.type === 'mode-mismatch' || isLocalNotice(m);
 }
 
+// r246:命令行在用户停止时写进会话记录的打断标记 —— 用户类型的记录,文字以 `[Request interrupted` 开头
+// (`[Request interrupted by user]`;工具执行中被停是 `[Request interrupted by user for tool use]`;子代理会话的变体同前缀)。
+// 它不是用户提问:对话区画成被停那一轮下方的一行灰色提示(INTERRUPT_NOTICE_TEXT),不挂回退 / 分叉;认最后一条提问、
+// 认轮次时跳过它。只认文字【开头】:用户真打出这段字样(写在正文中间)的提问照常是提问。
+export const INTERRUPT_NOTICE_TEXT = '已打断 · 请发送接下来要做的事';
+const INTERRUPT_MARKER_RE = /^\s*\[Request interrupted/;
+const entryText = (m) => (Array.isArray(m?.text) ? m.text.join('') : (typeof m?.text === 'string' ? m.text : ''));
+export function isInterruptMarker(m) {
+  return !!m && m.type === 'user' && INTERRUPT_MARKER_RE.test(entryText(m));
+}
+
 // 同一会话新起一轮时撤掉上一轮遗留的本地提示(只撤归属本会话的;其它会话的不动)。
 // ownerKeys:一个键或键数组(本会话的队列键与真实 sessionId —— 本地提示的 ownerKey 取
 // streamSid || 队列键,draft 升级前后两种形态都可能出现)。空键忽略;没有有效键时什么都不撤。
