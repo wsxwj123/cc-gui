@@ -383,9 +383,14 @@ function logGateError(label, err) {
   console.warn(`[path-gate] ${label}: ${err?.code || 'ERR'} ${err?.message || err}`);
 }
 
+// 取真实路径的权限类失败(系统拒绝访问;macOS 上未授权的桌面、文稿目录是 EPERM)。只看错误码:fs 的错误总带 code,
+// 不按错误文本判断(路径里恰好带「permission denied」字样时会误判)。
+const ACCESS_DENIED_CODES = new Set(['EACCES', 'EPERM']);
+
 // 共用期限内取 lexical 的真实路径。只有 ENOENT 按 mustExist 处理:必须存在 → NOT_FOUND;允许不存在 → 往上找最近存在的上级
 // 取真实路径再拼回余下各段(途中某段自身有目录项却取不到真实路径 = 悬空链接,拒绝:写入会跟着链接落到别处)。
-// 其余错误(ELOOP、ENOTDIR、EACCES、EPERM、ENAMETOOLONG 等)→ UNRESOLVED;超时 → TIMEOUT。返回 { real } | { fail }。
+// 其余错误(ELOOP、ENOTDIR、EACCES、EPERM、ENAMETOOLONG 等)→ UNRESOLVED,其中 EACCES、EPERM 另带 accessDenied:true;
+// 超时 → TIMEOUT。返回 { real } | { fail[, accessDenied] }。
 async function resolveRealWithin(lexical, { pathModule, mustExist, left, platform, realpathOf, lstatOf, label }) {
   let cur = lexical;
   const tail = [];
@@ -396,7 +401,10 @@ async function resolveRealWithin(lexical, { pathModule, mustExist, left, platfor
       const base = platform === 'win32' ? stripWin32LongPrefix(r.real) : r.real;
       return { real: tail.length ? pathModule.join(base, ...tail) : base };
     }
-    if (r.error?.code !== 'ENOENT') { logGateError(label, r.error); return { fail: 'UNRESOLVED' }; }
+    if (r.error?.code !== 'ENOENT') {
+      logGateError(label, r.error);
+      return { fail: 'UNRESOLVED', accessDenied: ACCESS_DENIED_CODES.has(r.error?.code) };
+    }
     if (mustExist) return { fail: 'NOT_FOUND' };
     const own = await lstatWithin(lstatOf, cur, left());
     if (own === REALPATH_TIMED_OUT) return { fail: 'TIMEOUT' };
@@ -431,6 +439,9 @@ async function registeredNameSet(projectsDir, platform) {
  * 放行条件只看真实路径 real:在家目录或家目录的真实路径内;或(allowUploadDir)在上传目录内;或 real 本身或其上级已登记;或字面
  * 路径的某个已登记上级(由近及远)的真实路径包含 real(以链接为根、按链接路径登记的工作区)。「已登记」= 按命令行规则换算的目录名
  * 在 ~/.claude/projects 下存在(比较目录名,换算有损,撞名的局限沿用现状);macOS 与 Windows 不分大小写;文件系统根不算。
+ * 取真实路径因权限失败(EACCES、EPERM)被拒时照样是 400 UNRESOLVED「路径无法解析」,结果另带 errorKind:'ACCESS_DENIED'(错误类别,
+ * 不含系统错误原文)。分叉点 8549e65a0 上对这类失败回 no-disk-access(授权提示 +「打开设置」)的 git 状态与 git 初始化据此回原来
+ * 那份响应;其余调用方不看它,按错误契约回 400。
  */
 export async function checkWorkspacePath(input, {
   label = 'path',
@@ -466,7 +477,8 @@ export async function checkWorkspacePath(input, {
     : code === 'NOT_FOUND' ? deny('NOT_FOUND', 404, 'not found')
       : deny('UNRESOLVED', 400, PATH_GATE_MESSAGES.unresolved));
   const resolved = await resolveRealWithin(lexical, { pathModule, mustExist, left, platform, realpathOf, lstatOf, label });
-  if (resolved.fail) return failed(resolved.fail);
+  // 权限类失败照样按无法解析拒绝,结果另带错误类别(见函数说明)。
+  if (resolved.fail) return resolved.accessDenied ? { ...failed(resolved.fail), errorKind: 'ACCESS_DENIED' } : failed(resolved.fail);
   const { real } = resolved;
   const pass = () => ({ ok: true, real, lexical });
   const inside = (child, parent) => isPathInsideWith(pathModule, child, parent);

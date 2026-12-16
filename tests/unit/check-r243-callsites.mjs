@@ -180,6 +180,33 @@ await check('恢复文件:会话 cwd 是网络形态 → 不在工作区内', as
   assert.deepEqual(r, { ...FILE_OUTSIDE_WORKSPACE });
 });
 
+console.log('[权限类失败(EACCES、EPERM):git 状态与初始化回分叉点的 no-disk-access,其余接口 400 无法解析]');
+if (process.platform !== 'win32') {
+  const { accessDeniedHint, canOpenAccessSettings } = await import('../../server/utils/access-hint.js');
+  await check('cwd 的上级 chmod 000:git status 403、git init 400,响应体与分叉点 8549e65a0 一致;文件浏览、记忆、项目钩子、工作树、远程控制 400 无法解析', async () => {
+    const LOCKED = path.join(HOME, 'locked');
+    const inner = mk(path.join(LOCKED, 'inner'));
+    fs.chmodSync(LOCKED, 0o000);
+    try {
+      const st = await call('GET', `/git/status?cwd=${q(inner)}`);
+      assert.equal(st.status, 403, st.text);
+      assert.deepEqual(st.body, { code: 'no-disk-access', hint: accessDeniedHint(), canOpenSettings: canOpenAccessSettings() });
+      const init = await call('POST', '/git/init', { cwd: inner });
+      assert.equal(init.status, 400, init.text);
+      assert.deepEqual(init.body, {
+        code: 'no-disk-access', error: '初始化 git 仓库失败：系统拒绝访问该文件夹。',
+        hint: accessDeniedHint(), canOpenSettings: canOpenAccessSettings(), detail: '',
+      });
+      assert.ok(!st.text.includes(TMP) && !init.text.includes(TMP), '不回显路径');
+      rejected(await call('GET', `/files/list?path=${q(inner)}`), 400, M.unresolved);
+      rejected(await call('GET', `/memory?level=project&cwd=${q(inner)}`), 400, M.unresolved);
+      rejected(await call('GET', `/project-hooks?cwd=${q(inner)}`), 400, M.unresolved);
+      rejected(await call('GET', `/worktree?cwd=${q(inner)}`), 400, M.unresolved);
+      rejected(await call('POST', '/remote-control', { sessionId: '11111111-2222-4333-8444-555555555555', cwd: inner }), 400, M.unresolved);
+    } finally { fs.chmodSync(LOCKED, 0o755); }
+  });
+}
+
 await check('外部目录 O 全程没有新文件、内容没变', async () => { assert.deepEqual(snapshot(O), O_BEFORE); });
 
 await new Promise((r) => server.close(r));

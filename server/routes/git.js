@@ -15,10 +15,16 @@ async function safeCwd(p) {
   // git status 400 → GitInitBanner 静默失效、git init 必炸(与 purge 同类)。
   // git -C 按文件系统身份工作,realpath 归一化形态无害。
   // r243:经路径门禁按真实路径判定(工作区里指向外部的链接 400 cwd outside $HOME),返回字面路径;被拒抛带 status 的错误。
+  // 取真实路径因权限失败被拒(门禁结果带 errorKind:'ACCESS_DENIED')时另标 accessDenied,由 status / init 回分叉点那份
+  // no-disk-access 响应(授权提示 +「打开设置」),不回「路径无法解析」。
   const g = await checkWorkspacePath(p, { label: 'cwd', legacy: true, mustExist: false });
-  if (!g.ok) throw Object.assign(new Error(g.message), { status: g.status });
+  if (!g.ok) throw Object.assign(new Error(g.message), { status: g.status, accessDenied: g.errorKind === 'ACCESS_DENIED' });
   return g.lexical;
 }
+
+// r243:门禁因权限失败拒绝时交给下面两个分类器的错误形态,得到分叉点 8549e65a0 上 stat / git init 碰到系统拒绝时的同一份
+// 响应体(classifyStatError → 403;classifyGitInitError → 400)。门禁不回系统错误原文,git init 响应的 detail 因此为空串。
+const GATE_ACCESS_DENIED = Object.freeze({ code: 'EACCES' });
 
 /**
  * r17-8:`git init` 失败形态判定(纯函数,输入是 execFile 的错误对象)。
@@ -165,6 +171,8 @@ router.get('/git/status', async (req, res) => {
       return res.json({ isRepo: null, gitError: true, error: 'git 探测失败', detail: cls.detail });
     }
   } catch (err) {
+    // r243:门禁因权限失败拒绝 → 分叉点那份 403 no-disk-access(契约 C-E4),不回 400「路径无法解析」。
+    if (err.accessDenied) { const { status, body } = classifyStatError(GATE_ACCESS_DENIED); return res.status(status).json(body); }
     res.status(err.status || 400).json({ error: err.message });
   }
 });
@@ -251,6 +259,8 @@ router.post('/git/init', async (req, res) => {
 
     res.json({ ok: true, already, committed, sha, baselineWarning });
   } catch (err) {
+    // r243:门禁因权限失败拒绝 → 分叉点上 git init 被系统拒绝时那份 400 no-disk-access。
+    if (err.accessDenied) return res.status(400).json(classifyGitInitError(GATE_ACCESS_DENIED));
     res.status(err.status || 400).json({ error: err.message });
   }
 });

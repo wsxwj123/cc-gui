@@ -212,6 +212,41 @@ await check('悬空链接 400 无法解析', async () => {
   denied(await checkFileInsideDir(path.join(W, 'dangling.md'), W), 400, 'UNRESOLVED', M.unresolved);
 });
 
+console.log('[⑥ 权限类失败带错误类别(主会话定案第一条)]');
+await check('取真实路径 EACCES / EPERM:照样 400 无法解析,另带 errorKind ACCESS_DENIED;ELOOP 等其余错误、文本像权限但错误码不是的都不带', async () => {
+  const failWith = (code, message = `${code}: injected`) => async () => { throw Object.assign(new Error(message), { code }); };
+  for (const code of ['EACCES', 'EPERM']) {
+    for (const mustExist of [true, false]) {
+      const r = await g(path.join(H, 'sub'), { realpathOf: failWith(code), mustExist });
+      denied(r, 400, 'UNRESOLVED', M.unresolved);
+      assert.equal(r.errorKind, 'ACCESS_DENIED', `${code} mustExist=${mustExist}`);
+    }
+  }
+  for (const code of ['ELOOP', 'ENOTDIR', 'ENAMETOOLONG']) {
+    const r = await g(path.join(H, 'sub'), { realpathOf: failWith(code) });
+    denied(r, 400, 'UNRESOLVED', M.unresolved);
+    assert.equal(r.errorKind, undefined, code);
+  }
+  assert.equal((await g(path.join(H, 'sub'), { realpathOf: failWith('ELOOP', 'permission denied') })).errorKind, undefined, '只看错误码');
+  const loop = await g(path.join(H, 'loop'));
+  denied(loop, 400, 'UNRESOLVED', M.unresolved);
+  assert.equal(loop.errorKind, undefined, '真实自指链接(ELOOP)不带');
+  assert.equal((await g(path.join(H, 'sub'))).ok, true, '放行结果不变');
+  if (process.platform !== 'win32') {
+    const inner = mk(path.join(H, 'locked', 'inner'));
+    fs.chmodSync(path.join(H, 'locked'), 0o000);
+    try {
+      for (const mustExist of [true, false]) {
+        for (const p of [inner, path.join(inner, 'new.md')]) {
+          const r = await g(p, { mustExist });
+          denied(r, 400, 'UNRESOLVED', M.unresolved);
+          assert.equal(r.errorKind, 'ACCESS_DENIED', `真实上级 chmod 000:${path.basename(p)} mustExist=${mustExist}`);
+        }
+      }
+    } finally { fs.chmodSync(path.join(H, 'locked'), 0o755); }
+  }
+});
+
 fs.rmSync(TMP, { recursive: true, force: true });
 const failed = results.filter((x) => !x).length;
 console.log(`\ncheck-r243-path-gate: ${results.length - failed}/${results.length} passed`);
