@@ -234,3 +234,48 @@ export function runCli({ home, cwd, sessionId, prompt, timeoutSec = 110 }) {
     });
   });
 }
+
+// ---------------- 回退预览用(6b):假命令行 + 带假命令行的后端 ----------------
+/** 在 dir 里放一个名为 claude 的 shell 薄壳,转交给 r217 套件的假命令行(只当可执行程序启动,不 import)。返回 dir */
+export function writeFakeClaudeShim(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const shim = path.join(dir, 'claude');
+  const fake = path.join(REPO, 'tests/acceptance/r217-native-rollback/helpers/fake-claude.mjs');
+  fs.writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`);
+  fs.chmodSync(shim, 0o755);
+  return dir;
+}
+
+/** 起隔离后端,PATH 最前面挂假命令行;日志目录 ctlDir 由假命令行写启动记录。收尾只杀自己记录的 pid。 */
+export async function startBackendWithFakeClaude(home, logFile, fakeBinDir, ctlDir) {
+  fs.mkdirSync(ctlDir, { recursive: true });
+  const env = cleanEnv({
+    HOME: home, USERPROFILE: home, CU_TEST_HOME: home, PORT: String(PORT),
+    PATH: `${fakeBinDir}:${process.env.PATH || ''}`, CGUI_FAKE_CLAUDE_DIR: ctlDir,
+    CGUI_DISABLE_FILE_WATCHER: '1', NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
+  });
+  const log = fs.openSync(logFile, 'a');
+  const child = spawn(process.execPath,
+    ['--import', path.join(REPO, 'tests/unit/q8-helpers/cu-preload.mjs'), path.join(REPO, 'server/index.js')],
+    { cwd: REPO, env, stdio: ['ignore', log, log] });
+  const pid = child.pid;
+  let exited = false;
+  child.on('exit', () => { exited = true; });
+  const stop = async () => {
+    if (exited) return;
+    try { process.kill(pid, 'SIGTERM'); } catch { /* 已退出 */ }
+    for (let i = 0; i < 20 && !exited; i++) await sleep(250);
+    if (!exited) { try { process.kill(pid, 'SIGKILL'); } catch { /* 已退出 */ } }
+  };
+  for (let i = 0; i < 240; i++) {
+    if (exited) throw new Error(`后端提前退出,日志 ${logFile}`);
+    try { const r = await fetch(`${BASE}/api/health`); if (r.status === 200) return { pid, stop }; } catch { /* 还没起来 */ }
+    await sleep(250);
+  }
+  await stop();
+  throw new Error(`后端 60 秒内未就绪,日志 ${logFile}`);
+}
+
+/** 回退预览(带校验进程):anchorUuid 为要回退到的那条提问的编号;返回 { status, body, text } */
+export const rewindPreview = (sid, hash, anchorUuid) =>
+  postJson(`/api/sessions/${sid}/trim`, { projectHash: hash, uuid: anchorUuid, dryRun: true, probe: true, seenUuids: [anchorUuid] });
