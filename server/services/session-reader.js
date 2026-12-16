@@ -2109,6 +2109,10 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
           sessionId: record.sessionId,
         };
       }
+      // r244:读子代理转写时记下本回合每条助手记录的 uuid(recordUuids)。重新打开一个还在跑的子代理页面时先画读回的
+      // 历史、再接实时流进来的部分;流里每条消息的 uuid 与转写里那条记录相同,据此去掉已落盘的重复内容
+      // (client/src/utils/agentView.js 的 agentLiveBlocks)。主会话读取不变(不带这个字段)。
+      if (loc.parentSessionId && record.uuid) (currentTurn.recordUuids || (currentTurn.recordUuids = [])).push(record.uuid);
 
       // Walk content in ORDER, appending to both the flat arrays AND blocks.
       // r183b:命令行的合成报错消息(isApiErrorMessage)拆出的文字块打 errorText 标记 ——

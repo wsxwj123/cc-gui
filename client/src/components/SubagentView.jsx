@@ -12,7 +12,7 @@ import { liveStatusLabel, isLiveLineHostedByGroup } from '../utils/liveStatus.js
 import { tailBlockInfo, latestToolTitles } from '../utils/streamStatus.js';
 import { stopNoOwnerNotice } from './tools/TaskCard.jsx';
 import { resolveOwnedAgent } from '../utils/agentOwner.js';
-import { AGENT_TERMINAL_STATUSES, agentSourceState, taskRunEvidence, agentModelLabel, agentDisplayMessages } from '../utils/agentView.js';
+import { AGENT_TERMINAL_STATUSES, agentSourceState, taskRunEvidence, agentModelLabel, agentDisplayMessages, fetchAgentHistory } from '../utils/agentView.js';
 import { modelRefusalText } from '../utils/modelFallback.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { advanceScrollTransaction, beginScrollTransaction, keyRequestsReading, shouldPauseAutoScroll } from '../utils/scroll.js';
@@ -56,11 +56,12 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   // sessions.subagents 按 toolUseId(= agentId)对回 agentType / model / 上下文占用 / cwd。
   const sessionsList = useStore((s) => s.sessions);
   let metaAgent;
+  let metaSess = null;
   for (const sess of (Array.isArray(sessionsList) ? sessionsList : [])) {
     // 工作流内层助手的 store 键是 'agent-<agentId>'(= server 侧那条子代理的 sessionId),
     // 不是 tool_use_id —— 只按 toolUseId 对,内层助手就永远拿不到 agentType/model/占用。
     metaAgent = sess?.subagents?.find?.((a) => a.toolUseId === agentId || a.sessionId === agentId);
-    if (metaAgent) break;
+    if (metaAgent) { metaSess = sess; break; }
   }
 
   // 与 TaskCard 同一优先级:命名实例名(teammateName,未被 subagent_type 抢占的那份)
@@ -104,6 +105,37 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   // r244:子代理自己的会话标识(转写编号;还不知道时用条目自己的键,不会与任何主会话编号相同)。子代理转写里每条记录
   // 带的是母会话编号,页面里的回合读「与回合绑定的全局状态」(异常收尾记录)时按它读,不读母会话的。
   const ownSessionKey = agent?.agentSessionId || metaAgent?.sessionId || `agent:${agentId}`;
+  // r244:读子代理自己的转写(与主会话同一个读取端点),页面先画已落盘的历史,再接实时流进来的部分(按消息 uuid
+  // 去掉已落盘的重复,见 agentLiveBlocks)。打开页面时读一次 —— 读历史水合的条目刚由卡片 / 监控面板读过,跳过;
+  // 在跑的子代理结束时再读一次,结束后以历史为准。读不回来就保持原样(只画流);转写位置还不知道时等它出现再读。
+  const historySid = agent?.agentSessionId || metaAgent?.sessionId || null;
+  const historyHash = agent?.agentProjectHash || metaAgent?.projectHash || metaSess?.projectHash || null;
+  const hasAgent = !!agent;
+  const hydratedEntry = !!agent?.hydrated;
+  const ended = hasAgent && AGENT_TERMINAL_STATUSES.has(status);
+  const historyPassRef = useRef({ agentId: null, ended: null });
+  useEffect(() => {
+    if (!hasAgent || !historySid || !historyHash) return undefined;
+    const prev = historyPassRef.current;
+    if (prev.agentId === agentId && prev.ended === ended) return undefined;
+    // 水合条目打开时不重读;同一条目由结束变回在跑(被唤醒)时不读,等它再结束。
+    if ((prev.agentId !== agentId && hydratedEntry) || (prev.agentId === agentId && !ended)) {
+      historyPassRef.current = { agentId, ended };
+      return undefined;
+    }
+    let cancelled = false;
+    const ac = new AbortController();
+    fetchAgentHistory({ agentSessionId: historySid, projectHash: historyHash, signal: ac.signal }).then((res) => {
+      if (cancelled || !res?.ok || !Array.isArray(res.messages)) return;
+      historyPassRef.current = { agentId, ended };
+      const st = useStore.getState();
+      const cur = st.activeAgents[agentId];
+      // 归属与打开时一致才写(条目没了 / 换成别的母会话的同编号条目 → 丢弃)。
+      if (!cur || (parentSessionId && cur.sessionId && cur.sessionId !== parentSessionId)) return;
+      st.upsertAgent(agentId, { historyMessages: res.messages });
+    });
+    return () => { cancelled = true; ac.abort(); };
+  }, [agentId, hasAgent, hydratedEntry, historySid, historyHash, ended, parentSessionId]);
 
   const scrollOwnerKey = `${paneId}:${parentSessionId}:${agentId}`;
   useEffect(() => {

@@ -7040,6 +7040,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               // r183b:合成报错消息的 `<synthetic>` 等伪模型名不记成子代理的模型;它的文字是上游报错原文,单独成块打标。
               const isAgentApiError = event.is_api_error_message === true;
               aStore.noteAgentModel(aid, event.message.model); // r200:按先后记用过的模型;伪模型名在里面滤掉
+              // r244:记下这条消息的 uuid 与内容起点(重新打开在跑的子代理页面时,按它与读回的历史对账去重)。
+              if (event.uuid) aStore.noteAgentStreamUuid(aid, String(event.uuid), (Array.isArray(event.message.content) ? event.message.content : [])[0]?.type || null);
               for (const block of (Array.isArray(event.message.content) ? event.message.content : [])) {
                 if (block.type === 'text' && block.text) (isAgentApiError ? aStore.appendAgentErrorText : aStore.appendAgentText)(aid, block.text);
                 else if (block.type === 'thinking' && block.thinking) aStore.appendAgentThinking(aid, block.thinking);

@@ -2272,6 +2272,22 @@ export const useStore = create((set, get) => ({
   // r200:子代理每次调用都报一次模型(message_start / 整条 assistant)。按先后记下用过的模型(models,
   // 命令行中途换了模型时卡片等处显示「原 → 新」);model 仍是最近一次的。伪模型名(`<synthetic>` 等)不算。
   // 记录还不存在时照旧由这一步建出来(task_started 那刻还没有);没有变化就不写,省一次重绘。
+  // r244:子代理流里每条整条 assistant 消息的 uuid(与写进子代理转写的那条记录相同)和它的内容从第几块起
+  // (streamMarks:[{ uuid, at }])。重新打开在跑的子代理页面时先画读回的历史,流里已落盘的部分据此去掉
+  // (utils/agentView.js 的 agentLiveBlocks)。firstType = 这条消息第一个内容块的类型:与末块同为正文 / 思考时会并进
+  // 末块(appendAgentText 的合并规则),起点记成末块 —— 宁可多显示一段,不丢。条目不存在时不建。
+  noteAgentStreamUuid: (id, uuid, firstType = null) => {
+    if (!uuid) return;
+    flushAgentDeltas();
+    const cur = get().activeAgents[id];
+    if (!cur) return;
+    const marks = Array.isArray(cur.streamMarks) ? cur.streamMarks : [];
+    if (marks.some((m) => m.uuid === uuid)) return;
+    const blocks = Array.isArray(cur.blocks) ? cur.blocks : [];
+    const last = blocks[blocks.length - 1];
+    const merges = !!last && (firstType === 'text' || firstType === 'thinking') && last.type === firstType;
+    get().upsertAgent(id, { streamMarks: [...marks, { uuid, at: merges ? blocks.length - 1 : blocks.length }] });
+  },
   noteAgentModel: (id, model) => {
     if (!isRealModelName(model)) return;
     const cur = get().activeAgents[id];

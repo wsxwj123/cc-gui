@@ -96,8 +96,39 @@ export function agentBlocksFromMessages(messages) {
 }
 
 /**
+ * r244:读过历史的子代理条目里,哪些流式块还要接在历史后面画(顺序不变)。
+ *   historyBlockCount 之前的是读历史时一起写进来的历史块(卡片 / 监控面板水合的条目),不再画;
+ *   其余按所属的那条流式消息对账(streamMarks:uuid + 内容从第几块起,真命令行里与转写记录的 uuid 相同):
+ *   uuid 已在历史回合里(回合 uuid 或 recordUuids)= 已落盘,历史已经画了,去掉;不在 = 读历史之后才流进来的,保留。
+ *   认不出属于哪条消息的块照旧保留 —— 宁可重复,不丢内容。子代理结束后重读历史,已落盘的全部去掉 = 以历史为准。
+ */
+export function agentLiveBlocks(blocks, { historyMessages = null, historyBlockCount = 0, streamMarks = null } = {}) {
+  const list = Array.isArray(blocks) ? blocks : [];
+  if (!Array.isArray(historyMessages)) return list;
+  const start = Math.min(Number.isFinite(historyBlockCount) && historyBlockCount > 0 ? historyBlockCount : 0, list.length);
+  const persisted = new Set();
+  for (const m of historyMessages) {
+    if (m?.type !== 'turn') continue;
+    if (m.uuid) persisted.add(String(m.uuid));
+    for (const u of (Array.isArray(m.recordUuids) ? m.recordUuids : [])) if (u) persisted.add(String(u));
+  }
+  const marks = (Array.isArray(streamMarks) ? streamMarks : [])
+    .filter((mk) => mk && mk.uuid && Number.isFinite(mk.at))
+    .map((mk, order) => ({ ...mk, order }))
+    .sort((a, b) => (a.at - b.at) || (a.order - b.order));
+  const out = [];
+  let k = -1;
+  for (let i = start; i < list.length; i++) {
+    while (k + 1 < marks.length && marks[k + 1].at <= i) k++;
+    if (k >= 0 && persisted.has(String(marks[k].uuid))) continue;
+    out.push(list[i]);
+  }
+  return out;
+}
+
+/**
  * r244:子代理页面的消息列表(交给与主会话共用的 MessageList),顺序 = 历史在前、流在后。
- *   读过转写(historyMessages)→ 原样用;读历史之后又流进来的块(blocks 里 historyBlockCount 之后那段)接成一个回合;
+ *   读过转写(historyMessages)→ 原样用;流式块里还没落盘的部分(agentLiveBlocks:按消息 uuid 去掉已在历史里的)接成一个回合;
  *   没读过(实时条目)→ 派发提示一条用户消息 + 由流式块现拼的一个回合。
  *   现拼回合:在跑时 uuid 用 'streaming'(与主会话流式气泡同一哨兵);条目已停止 / 出错时,对还没回执的工具补合成
  *   终态(finalizePendingToolCalls,与主会话停止同一函数),卡片显示「已停止」而不是一直转圈。
@@ -111,7 +142,7 @@ export function agentDisplayMessages(agent, { running = false } = {}) {
   const startedIso = Number.isFinite(agent.startedAt) ? new Date(agent.startedAt).toISOString() : null;
   const out = history ? [...history] : [];
   if (!history && agent.prompt) out.push({ uuid: `agent-prompt:${id}`, type: 'user', text: agent.prompt, timestamp: startedIso });
-  let live = history ? blocks.slice(Math.min(agent.historyBlockCount || 0, blocks.length)) : blocks;
+  let live = agentLiveBlocks(blocks, { historyMessages: history, historyBlockCount: agent.historyBlockCount, streamMarks: agent.streamMarks });
   live = live.filter((b) => b && (b.type === 'text' || b.type === 'thinking' || b.type === 'tool_use'));
   if (live.length > 0) {
     const aborted = agent.status === 'stopped' || agent.status === 'error';
