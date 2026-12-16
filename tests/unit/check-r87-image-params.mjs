@@ -196,13 +196,14 @@ const oa = (over) => buildImageRequest({ protocol: 'openai', ...BASE, ...over },
 }
 
 // ───────────── 1b. 回归锁:与 master 基线逐字对跑 ─────────────
-// 把基线版的 image-protocols.js 拉到临时目录(连同它唯一的本地依赖 safe-path.js)直接
-// import,新旧两份真函数同参对跑 —— 比人工比对可靠,也挡得住"以后有人顺手改了别的分支"。
+// 把基线版的 image-protocols.js 拉到临时目录(连同它唯一的本地依赖 safe-path.js,以及 safe-path.js 自 r243 起引的
+// jsonl-parser.js)直接 import,新旧两份真函数同参对跑 —— 比人工比对可靠,也挡得住"以后有人顺手改了别的分支"。
 {
   const dir = mkdtempSync(join(tmpdir(), 'cgui-r87-base-'));
   const oldSrc = execFileSync('git', ['show', `${BASELINE}:server/utils/image-protocols.js`], { cwd: REPO, maxBuffer: 8 << 20 });
   writeFileSync(join(dir, 'image-protocols.js'), oldSrc);
   copyFileSync(join(REPO, 'server/utils/safe-path.js'), join(dir, 'safe-path.js'));
+  copyFileSync(join(REPO, 'server/utils/jsonl-parser.js'), join(dir, 'jsonl-parser.js'));
   const old = await import(join(dir, 'image-protocols.js'));
 
   // FormData 不能 deepEqual:压成可比对的条目数组(Blob 只比类型与长度)。

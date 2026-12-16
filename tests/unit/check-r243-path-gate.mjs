@@ -29,10 +29,21 @@ const W2 = path.join(TMP, 'w2');
 const R = path.join(TMP, 'r-link');
 const mk = (p) => { fs.mkdirSync(p, { recursive: true }); return p; };
 const register = (p) => mk(path.join(PROJECTS, projectDirNameOf(p)));
+// 按链接路径登记(审计后定案第 2 条要求完整路径与登记记录一致):登记目录里写一条会话记录(旧版形态)或 .cgui-meta.json(添加工作区)。
+const registerWithSession = (p, cwd = p) => {
+  const d = register(p);
+  fs.writeFileSync(path.join(d, 'a.jsonl'), `${JSON.stringify({ type: 'summary', summary: 's' })}\n${JSON.stringify({ type: 'user', cwd, sessionId: 's' })}\n`);
+  return d;
+};
+const registerWithSidecar = (p, cwd = p) => {
+  const d = register(p);
+  fs.writeFileSync(path.join(d, '.cgui-meta.json'), JSON.stringify({ cwd }));
+  return d;
+};
 mk(PROJECTS); mk(path.join(O, 'dc')); fs.writeFileSync(path.join(O, 't.md'), 'orig');
 mk(path.join(H, 'sub')); fs.symlinkSync(O, path.join(H, 'lnk')); fs.symlinkSync('loop', path.join(H, 'loop'));
 mk(path.join(W, 'sub')); fs.symlinkSync(O, path.join(W, 'lnk')); register(W);
-mk(path.join(W2, 'sub')); fs.symlinkSync(W2, R); register(R);
+mk(path.join(W2, 'sub')); fs.symlinkSync(W2, R); registerWithSession(R);
 const g = (p, extra = {}) => checkWorkspacePath(p, { home: H, projectsDir: PROJECTS, ...extra });
 const denied = (r, status, code, message) => {
   assert.equal(r.ok, false, JSON.stringify(r));
@@ -64,6 +75,67 @@ await check('登记家目录后 H/lnk 仍 403 链接越界', async () => {
 await check('按链接路径登记的工作区 R → W2:R 与 R/sub 放行,real 是 W2 下的路径', async () => {
   assert.deepEqual(await g(R), { ok: true, real: W2, lexical: R });
   assert.deepEqual(await g(path.join(R, 'sub')), { ok: true, real: path.join(W2, 'sub'), lexical: path.join(R, 'sub') });
+});
+// ── 审计重要 1 / 定案第 2 条:字面路径的已登记上级须本身是链接、完整路径与登记记录一致、真实路径不是根且不涉及家目录与 projects ──
+await check('撞名链接(与已登记子包 mono/packages/app 同目录名的 mono/packages_app):指向根、/Users、家目录外的普通目录都 403', async () => {
+  const MONO = mk(path.join(TMP, 'mono')); register(MONO);
+  const APP = mk(path.join(MONO, 'packages', 'app')); registerWithSession(APP);
+  const L = path.join(MONO, 'packages_app');
+  assert.equal(projectDirNameOf(L), projectDirNameOf(APP), '夹具自检:撞名');
+  const OTHER = mk(path.join(TMP, 'other')); fs.writeFileSync(path.join(OTHER, 'x.txt'), 'x');
+  try {
+    fs.symlinkSync('/', L);
+    denied(await g(path.join(L, 'etc', 'hosts')), 403, 'LINK_OUTSIDE', M.link);
+    denied(await g(path.join(L, 'Users', 'Shared', 'new.txt'), { mustExist: false }), 403, 'LINK_OUTSIDE', M.link);
+    if (fs.existsSync('/Users')) { fs.unlinkSync(L); fs.symlinkSync('/Users', L); denied(await g(L), 403, 'LINK_OUTSIDE', M.link); }
+    fs.unlinkSync(L); fs.symlinkSync(OTHER, L);
+    denied(await g(path.join(L, 'x.txt')), 403, 'LINK_OUTSIDE', M.link);
+    denied(await g(path.join(L, 'new.txt'), { mustExist: false }), 403, 'LINK_OUTSIDE', M.link);
+    assert.equal((await g(path.join(APP))).ok, true, '子包本身照常放行');
+  } finally { fs.rmSync(L, { force: true }); }
+});
+await check('① 上级本身不是链接(只是它的上级是链接)不按链接根放行;链接本身按链接路径登记后放行', async () => {
+  const T2 = mk(path.join(TMP, 't2', 'sub')); fs.writeFileSync(path.join(T2, 'f.txt'), 'f');
+  const L2 = path.join(mk(path.join(TMP, 'm2')), 'L'); fs.symlinkSync(path.dirname(T2), L2);
+  registerWithSession(path.join(L2, 'sub'));
+  denied(await g(path.join(L2, 'sub', 'f.txt')), 403, 'LINK_OUTSIDE', M.link);
+  registerWithSession(L2);
+  assert.deepEqual(await g(path.join(L2, 'sub', 'f.txt')), { ok: true, real: path.join(T2, 'f.txt'), lexical: path.join(L2, 'sub', 'f.txt') });
+});
+await check('③ 按链接路径合法登记、但链接指向根或指向包含家目录与 projects 目录的上级:不放行', async () => {
+  const toRoot = path.join(TMP, 'r-root'); const toTmp = path.join(TMP, 'r-tmp');
+  fs.symlinkSync('/', toRoot); registerWithSession(toRoot);
+  fs.symlinkSync(TMP, toTmp); registerWithSession(toTmp);
+  try {
+    denied(await g(path.join(toRoot, 'etc', 'hosts')), 403, 'LINK_OUTSIDE', M.link);
+    denied(await g(path.join(toTmp, 'outside', 't.md')), 403, 'LINK_OUTSIDE', M.link);
+  } finally { fs.unlinkSync(toRoot); fs.unlinkSync(toTmp); }
+});
+await check('② 按 .cgui-meta.json 登记的链接根放行(完整路径不分大小写);登记记录对不上、没有登记记录时 403', async () => {
+  const W3 = mk(path.join(TMP, 'w3')); const R3 = path.join(TMP, 'r3-link'); fs.symlinkSync(W3, R3);
+  const d = registerWithSidecar(R3, path.join(TMP, 'R3-LINK'));
+  assert.deepEqual(await g(R3), { ok: true, real: W3, lexical: R3 });
+  fs.writeFileSync(path.join(d, '.cgui-meta.json'), JSON.stringify({ cwd: path.join(TMP, 'r3_link') }));
+  denied(await g(R3), 403, 'LINK_OUTSIDE', M.link);
+  fs.rmSync(path.join(d, '.cgui-meta.json'));
+  denied(await g(R3), 403, 'LINK_OUTSIDE', M.link);
+});
+await check('win32 注入:按字面路径登记的联接点 D:\\j → E:\\proj 放行(登记记录大小写不同);撞名联接点 D:\\a-b 指向盘符根或别的目录 403', async () => {
+  const P2 = mk(path.join(TMP, 'projects-win'));
+  const seed = (p, cwd) => fs.writeFileSync(path.join(mk(path.join(P2, projectDirNameOf(p, 'win32'))), 'a.jsonl'), `${JSON.stringify({ type: 'user', cwd })}\n`);
+  seed('D:\\j', 'd:\\J'); seed('D:\\a\\b', 'D:\\a\\b');
+  const map = new Map([['D:\\j', 'E:\\proj'], ['D:\\j\\sub', 'E:\\proj\\sub'], ['D:\\a-b', 'E:\\'], ['D:\\a-b\\x', 'E:\\x']]);
+  const realpathOf = async (p) => {
+    if (map.has(p)) return map.get(p);
+    if (p.startsWith('C:\\Users\\me')) return p;
+    throw Object.assign(new Error('nf'), { code: 'ENOENT' });
+  };
+  const lstatOf = async (p) => ({ isSymbolicLink: () => p === 'D:\\j' || p === 'D:\\a-b' });
+  const opt = { platform: 'win32', realpathOf, lstatOf, home: 'C:\\Users\\me', projectsDir: P2 };
+  assert.deepEqual(await checkWorkspacePath('D:\\j\\sub', opt), { ok: true, real: 'E:\\proj\\sub', lexical: 'D:\\j\\sub' });
+  denied(await checkWorkspacePath('D:\\a-b\\x', opt), 403, 'LINK_OUTSIDE', M.link);
+  map.set('D:\\a-b', 'E:\\data'); map.set('D:\\a-b\\x', 'E:\\data\\x');
+  denied(await checkWorkspacePath('D:\\a-b\\x', opt), 403, 'LINK_OUTSIDE', M.link);
 });
 await check('不合法:相对路径、空串、非字符串、含 NUL、requireCanonical 下含 .. → 400 invalid <label>', async () => {
   for (const bad of ['rel/x', '', 42, null, `${H}/a\0b`]) denied(await g(bad, { label: 'cwd' }), 400, 'INVALID', 'invalid cwd');

@@ -27,7 +27,7 @@ import { isRefId } from '../utils/message-anchor.js';
 import { readRewindPoint, isRewindPointWellFormed, rewindPointPath } from './rewind-points.js';
 import {
   projectDirNameOf, sameProjectDirName, sameDirectoryPath, realpathWithinLimit, REALPATH_TIMED_OUT, PROJECT_DIR_NAME_MAX,
-  REALPATH_TIMEOUT_MS, workspaceDirPresent, isWindowsNetworkPath,
+  REALPATH_TIMEOUT_MS, workspaceDirPresent, isWindowsNetworkPath, readSidecarCwd, registeredCwdOf,
 } from '../utils/safe-path.js';
 
 // r114:Workflow 工具的 tool_result 上附一份 workflowRun —— 前端拉磁盘快照(重建历史
@@ -312,21 +312,7 @@ export function isInternalWorktreePath(realPath, listedPaths) {
   return false;
 }
 
-/**
- * Read the real absolute cwd a GUI-registered project was created with, from
- * the `.cgui-meta.json` sidecar. Returns null when absent (legacy / CLI-made
- * dirs). The sidecar is the only reliable source for non-ASCII paths because
- * the CLI hash collapses Unicode to dashes (one-way, and possibly colliding).
- */
-async function readSidecarCwd(projectDir) {
-  try {
-    const raw = await readFile(join(projectDir, '.cgui-meta.json'), 'utf-8');
-    const meta = JSON.parse(raw);
-    return typeof meta?.cwd === 'string' && meta.cwd ? meta.cwd : null;
-  } catch {
-    return null;
-  }
-}
+// readSidecarCwd(读 .cgui-meta.json 登记的 cwd)r243 起挪到 safe-path.js,与门禁核对登记的上级共用。
 
 /**
  * Extract the exact launch cwd from a session jsonl's head records.
@@ -462,9 +448,6 @@ async function mapLimit(items, limit, fn) {
  * (否则首启 /api/projects 回 500)。只吞 ENOENT:它是唯一表示"本来就没有"的正常状态;
  * EACCES/EPERM、ENOTDIR 等是真故障或配置问题,吞成 [] 会把"读不到"伪装成"没有项目"。
  */
-// r146c:推断项目真实路径时最多往回看几个会话文件(最新的取不到 cwd 才继续;画像有落盘缓存)。
-const CWD_PROBE_MAX = 10;
-
 export async function listProjects(projectsDir = PROJECTS_DIR) {
   let entries;
   try {
@@ -493,13 +476,12 @@ export async function listProjects(projectsDir = PROJECTS_DIR) {
       // until they send their first message. Use directory mtime as a
       // proxy for activity in that case.
       let lastModified = 0;
-      let newestFile = null;
       const stats = new Map(); // 文件 → stat:下面判 cwd 与画像校验复用同一份,不再重复系统调用
       if (jsonlFiles.length > 0) {
         for (const f of jsonlFiles) {
           const s = await stat(join(projectPath, f));
           stats.set(f, s);
-          if (s.mtimeMs > lastModified) { lastModified = s.mtimeMs; newestFile = f; }
+          if (s.mtimeMs > lastModified) lastModified = s.mtimeMs;
         }
       } else {
         const ds = await stat(projectPath);
@@ -510,24 +492,19 @@ export async function listProjects(projectsDir = PROJECTS_DIR) {
       //   1. .cgui-meta.json sidecar (exact, Unicode-safe — set when GUI added it)
       //   2. newest session jsonl's launch cwd (exact, recovers Unicode)
       //   3. decodeProjectHash (lossy fallback for pure-ASCII dirs)
-      const sidecarCwd = await readSidecarCwd(projectPath);
-      let realPath = sidecarCwd;
-      if (!realPath && newestFile) {
-        // r146c:按修改时间新 → 旧逐个取 cwd,取到为止(最多 CWD_PROBE_MAX 个)。原来只看最新的那一个:
-        // 回退到第一条会把会话裁得只剩摘要行(没有 cwd),它又恰是最新修改的文件 → cwd 落空、退回有损的
-        // decodeProjectHash(路径里的空格 / 点 / 中文都被编成了 -)→ 解出的路径不存在 → 下面 isNonProjectPath
-        // 把整个项目当"已删除的目录"滤掉:项目连同其余会话一起从列表里消失。
-        const byNewest = [...jsonlFiles].sort((a, b) => stats.get(b).mtimeMs - stats.get(a).mtimeMs);
-        for (const f of byNewest.slice(0, CWD_PROBE_MAX)) {
-          try {
-            // 只要头 10 条判 cwd:head10 级画像读满 10 条可解析记录即收工(不至于为一行
-            // cwd 走完整个文件),与 parseJsonl({limit:10})+cwdFromHead 等价(INTERFACE §A.5),
-            // 且结果按 (ino,mtimeMs,size) 落盘 —— 冷启动的 /api/projects 因此不必再逐文件头读。
-            realPath = (await loadProfile(join(projectPath, f), stats.get(f), 'head10', idxHash)).cwd10;
-          } catch {}
-          if (realPath) break;
-        }
-      }
+      // r243:1、2 两步的取法与门禁核对「按链接路径登记的上级」共用 registeredCwdOf(safe-path.js)。
+      // r146c:按修改时间新 → 旧逐个取 cwd,取到为止(最多 REGISTERED_CWD_PROBE_MAX 个)。原来只看最新的那一个:
+      // 回退到第一条会把会话裁得只剩摘要行(没有 cwd),它又恰是最新修改的文件 → cwd 落空、退回有损的
+      // decodeProjectHash(路径里的空格 / 点 / 中文都被编成了 -)→ 解出的路径不存在 → 下面 isNonProjectPath
+      // 把整个项目当"已删除的目录"滤掉:项目连同其余会话一起从列表里消失。
+      const { cwd: registeredCwd, sidecarCwd } = await registeredCwdOf(projectPath, {
+        newestSessionFiles: async () => [...jsonlFiles].sort((a, b) => stats.get(b).mtimeMs - stats.get(a).mtimeMs),
+        // 只要头 10 条判 cwd:head10 级画像读满 10 条可解析记录即收工(不至于为一行
+        // cwd 走完整个文件),与 parseJsonl({limit:10})+cwdFromHead 等价(INTERFACE §A.5),
+        // 且结果按 (ino,mtimeMs,size) 落盘 —— 冷启动的 /api/projects 因此不必再逐文件头读。
+        cwdOfSession: async (f) => (await loadProfile(join(projectPath, f), stats.get(f), 'head10', idxHash)).cwd10,
+      });
+      let realPath = registeredCwd;
       if (!realPath) realPath = decodeProjectHash(entry.name);
 
       // Skip infrastructure/scratch/deleted dirs so the project list shows only

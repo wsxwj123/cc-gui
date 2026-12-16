@@ -1,7 +1,10 @@
 import { homedir, tmpdir } from 'os';
 import nodePath, { join, dirname, basename } from 'path';
 import { readdirSync, realpathSync, realpath as fsRealpath } from 'fs';
-import { realpath as realpathPromise, lstat as lstatPromise, readdir as readdirPromise } from 'fs/promises';
+import {
+  realpath as realpathPromise, lstat as lstatPromise, readdir as readdirPromise, readFile as readFilePromise, stat as statPromise,
+} from 'fs/promises';
+import { parseJsonl } from './jsonl-parser.js';
 
 /**
  * r26-B4:cwd 归一化比对(/context 409 归属判定用)。收敛不放宽:
@@ -371,16 +374,21 @@ export async function workspaceDirPresent(p, { timeoutMs = REALPATH_TIMEOUT_MS, 
   return r.timedOut ? true : !!r.real;
 }
 
-// 限时 lstat:Stats | null(取不到)| REALPATH_TIMED_OUT。
-async function lstatWithin(lstatOf, p, ms) {
+// 限时等一个异步操作:结果 | null(出错或结果为空)| REALPATH_TIMED_OUT。
+async function settleWithin(fn, ms) {
   if (!(ms > 0)) return REALPATH_TIMED_OUT;
   let timer;
   const t = new Promise((done) => { timer = setTimeout(done, ms, REALPATH_TIMED_OUT); });
   try {
-    return await Promise.race([Promise.resolve().then(() => lstatOf(p)).then((s) => s || null, () => null), t]);
+    return await Promise.race([Promise.resolve().then(fn).then((v) => v || null, () => null), t]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+// 限时 lstat:Stats | null(取不到)| REALPATH_TIMED_OUT。
+function lstatWithin(lstatOf, p, ms) {
+  return settleWithin(() => lstatOf(p), ms);
 }
 
 function logGateError(label, err) {
@@ -425,9 +433,67 @@ function samePathText(a, b, platform) {
   return platform === 'darwin' || platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-async function registeredNameSet(projectsDir, platform) {
-  try { return new Set((await readdirPromise(projectsDir)).map((n) => projectDirNameKey(n, platform))); }
-  catch { return new Set(); }
+// 已登记的目录名:按 projectDirNameKey 归一的键 → projects 下的原名(不分大小写的盘上同一个键可能有几种拼写)。
+async function registeredNames(projectsDir, platform) {
+  const byKey = new Map();
+  try {
+    for (const n of await readdirPromise(projectsDir)) {
+      const k = projectDirNameKey(n, platform);
+      const list = byKey.get(k);
+      if (list) list.push(n); else byKey.set(k, [n]);
+    }
+  } catch { /* 没有 projects 目录 = 没有登记 */ }
+  return byKey;
+}
+
+// ── 工作区登记的完整路径(列工作区 listProjects 与门禁共用;r243 审计后定案第 2 条)──────────────────────────────────────
+// 添加工作区写的 .cgui-meta.json 的 cwd 优先(非 ASCII 路径的唯一可靠来源:目录名换算单向、有损);没有时按修改时间新 → 旧逐个取
+// 会话记录开头的 cwd(前 10 条可解析记录里第一条带 cwd 的),最多看 REGISTERED_CWD_PROBE_MAX 个文件、取到为止(r146c:最新的那个
+// 可能被回退裁得只剩摘要行)。都取不到时 null:列工作区另按目录名有损回落,门禁不认。
+export const REGISTERED_CWD_PROBE_MAX = 10;
+
+/** projects/<目录名>/.cgui-meta.json 里登记的 cwd;没有、读不了、不是非空字符串时 null。 */
+export async function readSidecarCwd(projectDir) {
+  try {
+    const meta = JSON.parse(await readFilePromise(join(projectDir, '.cgui-meta.json'), 'utf-8'));
+    return typeof meta?.cwd === 'string' && meta.cwd ? meta.cwd : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 登记的完整路径。newestSessionFiles():按修改时间新 → 旧排好的会话文件名(只在没有 .cgui-meta.json 时调用);
+ * cwdOfSession(文件名):该会话记录开头的 cwd(取不到为 null,出错按取不到)。
+ * 返回 { cwd, sidecarCwd };sidecarCwd 只在登记来自 .cgui-meta.json 时非空。
+ */
+export async function registeredCwdOf(projectDir, { newestSessionFiles, cwdOfSession }) {
+  const sidecarCwd = await readSidecarCwd(projectDir);
+  if (sidecarCwd) return { cwd: sidecarCwd, sidecarCwd };
+  for (const f of (await newestSessionFiles()).slice(0, REGISTERED_CWD_PROBE_MAX)) {
+    let cwd = null;
+    try { cwd = await cwdOfSession(f); } catch { /* 读不了的记录跳过 */ }
+    if (typeof cwd === 'string' && cwd) return { cwd, sidecarCwd: null };
+  }
+  return { cwd: null, sidecarCwd: null };
+}
+
+// 门禁用:直接读盘取登记的完整路径(列工作区走画像缓存;门禁这一支只在上级本身是链接时才走到,不接缓存)。
+async function registeredCwdOnDisk(projectDir) {
+  const { cwd } = await registeredCwdOf(projectDir, {
+    newestSessionFiles: async () => {
+      let names = [];
+      try { names = (await readdirPromise(projectDir)).filter((f) => f.endsWith('.jsonl')); } catch { /* 读不了按没有会话 */ }
+      const timed = [];
+      for (const f of names) {
+        try { timed.push({ f, t: (await statPromise(join(projectDir, f))).mtimeMs }); } catch { /* 跳过 */ }
+      }
+      return timed.sort((a, b) => b.t - a.t).map((x) => x.f);
+    },
+    cwdOfSession: async (f) => (await parseJsonl(join(projectDir, f), { limit: 10 }))
+      .find((r) => typeof r?.cwd === 'string' && r.cwd)?.cwd || null,
+  });
+  return cwd;
 }
 
 /**
@@ -441,8 +507,9 @@ async function registeredNameSet(projectsDir, platform) {
  *   timeoutMs        整次判定共用的期限(默认 5 秒),超时 504。
  *   platform、realpathOf、lstatOf、home、projectsDir、uploadDir 仅供单测注入。
  * 放行条件只看真实路径 real:在家目录或家目录的真实路径内;或(allowUploadDir)在上传目录内;或 real 本身或其上级已登记;或字面
- * 路径的某个已登记上级(由近及远)的真实路径包含 real(以链接为根、按链接路径登记的工作区)。「已登记」= 按命令行规则换算的目录名
- * 在 ~/.claude/projects 下存在(比较目录名,换算有损,撞名的局限沿用现状);macOS 与 Windows 不分大小写;文件系统根不算。
+ * 路径的某个已登记上级(由近及远)本身是链接或联接点、完整路径与登记记录一致、真实路径包含 real 且不是根、不涉及家目录与 projects
+ * 目录(以链接为根、按链接路径登记的工作区,见函数末尾的说明)。「已登记」= 按命令行规则换算的目录名在 ~/.claude/projects 下存在
+ * (比较目录名,换算有损;real 本身或其上级按目录名判定的撞名局限沿用现状);macOS 与 Windows 不分大小写;文件系统根不算。
  * 取真实路径因权限失败(EACCES、EPERM)被拒时照样是 400 UNRESOLVED「路径无法解析」,结果另带 errorKind:'ACCESS_DENIED'(错误类别,
  * 不含系统错误原文)。分叉点 8549e65a0 上对这类失败回 no-disk-access(授权提示 +「打开设置」)的 git 状态与 git 初始化据此回原来
  * 那份响应;其余调用方不看它,按错误契约回 400。
@@ -502,16 +569,51 @@ export async function checkWorkspacePath(input, {
     const realpathFn = realpathOf === realpathPromise ? realpathNative : realpathOf;
     if (await isInsideUploadDir(real, { uploadDir, pathModule, realpathFn })) return pass();
   }
-  const known = await registeredNameSet(projectsDir, platform);
+  const known = await registeredNames(projectsDir, platform);
   if (!known.size) return outside();
   if (hasRegisteredAncestor(known, real, platform)) return pass();
+  // 字面路径的已登记上级(由近及远):以链接为根、按链接路径登记的工作区(旧版登记、Windows 联接点)按链接指向的真实目录算。
+  // 目录名换算有损,撞名的链接能借这一支让门禁对它指向的任意目录放行(审计重要 1),目录名命中之后还要同时满足(按代价由低到高判):
+  //   ① 上级本身是符号链接或联接点(lstat);
+  //   ③ 它的真实路径包含 real,且不是文件系统根或盘符根,不等于也不包含家目录(含家目录的真实路径),不包含 projects 目录(含真实路径);
+  //   ② 它的完整路径与登记记录一致(registeredCwdOf:.cgui-meta.json 或会话记录开头的 cwd;macOS、Windows 不分大小写)。
+  const comparable = (p) => {
+    const s = pathModule.resolve(platform === 'win32' ? stripWin32LongPrefix(p) : p);
+    return platform === 'darwin' ? s.normalize('NFC') : s;
+  };
+  let projectsReal; // 惰性取一次:undefined 未取 | null 取不到 | 字符串
+  const linkRootVerdict = async (cur, names) => {
+    const own = await lstatWithin(lstatOf, cur, left());
+    if (own === REALPATH_TIMED_OUT) return 'TIMEOUT';
+    if (!own?.isSymbolicLink?.()) return 'SKIP';
+    const r = await realpathOutcome(cur, { timeoutMs: left(), platform, realpathOf });
+    if (r.timedOut) return 'TIMEOUT';
+    if (!r.real) return 'SKIP';
+    const rootReal = realOf(r.real);
+    if (!inside(real, rootReal) || pathModule.dirname(rootReal) === rootReal) return 'SKIP';
+    if (inside(home, rootReal) || (homeReal.real && inside(realOf(homeReal.real), rootReal))) return 'SKIP';
+    if (inside(projectsDir, rootReal)) return 'SKIP';
+    if (projectsReal === undefined) {
+      const pr = await realpathOutcome(pathModule.resolve(projectsDir), { timeoutMs: left(), platform, realpathOf });
+      if (pr.timedOut) return 'TIMEOUT';
+      projectsReal = pr.real ? realOf(pr.real) : null;
+    }
+    if (projectsReal && inside(projectsReal, rootReal)) return 'SKIP';
+    for (const name of names) {
+      const cwd = await settleWithin(() => registeredCwdOnDisk(join(projectsDir, name)), left());
+      if (cwd === REALPATH_TIMED_OUT) return 'TIMEOUT';
+      if (typeof cwd === 'string' && pathModule.isAbsolute(cwd) && samePathText(comparable(cwd), comparable(cur), platform)) return 'PASS';
+    }
+    return 'SKIP';
+  };
   for (let cur = lexical; ;) {
     const parent = pathModule.dirname(cur);
     if (parent === cur) break;
-    if (known.has(projectDirNameKey(projectDirNameOf(cur, platform), platform))) {
-      const r = await realpathOutcome(cur, { timeoutMs: left(), platform, realpathOf });
-      if (r.timedOut) return failed('TIMEOUT');
-      if (r.real && inside(real, realOf(r.real))) return pass();
+    const names = known.get(projectDirNameKey(projectDirNameOf(cur, platform), platform));
+    if (names) {
+      const verdict = await linkRootVerdict(cur, names);
+      if (verdict === 'TIMEOUT') return failed('TIMEOUT');
+      if (verdict === 'PASS') return pass();
     }
     cur = parent;
   }

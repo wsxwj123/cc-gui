@@ -56,7 +56,10 @@ const W = mk(path.join(TMP, 'ws')); fs.symlinkSync(O, path.join(W, 'lnk')); regi
 const W6 = mk(path.join(TMP, 'w6')); fs.symlinkSync(path.join(O, 't.md'), path.join(W6, 'CLAUDE.md')); fs.symlinkSync(path.join(O, 'dc'), path.join(W6, '.claude')); register(W6);
 const W5 = mk(path.join(TMP, 'w5')); fs.writeFileSync(path.join(W5, 'AGENTS.md'), 'a'); fs.symlinkSync('AGENTS.md', path.join(W5, 'CLAUDE.md')); register(W5);
 const W2 = mk(path.join(TMP, 'w2')); mk(path.join(W2, 'sub')); fs.writeFileSync(path.join(W2, 'w2.txt'), 'w');
-const R = path.join(TMP, 'r-link'); fs.symlinkSync(W2, R); register(R);
+// 按链接路径登记(旧版形态):登记目录里有会话记录,开头的 cwd = 链接路径(r243 审计后定案第 2 条:完整路径须与登记记录一致)。
+const R = path.join(TMP, 'r-link'); fs.symlinkSync(W2, R);
+fs.writeFileSync(path.join(register(R), '00000000-0000-4000-8000-000000000243.jsonl'),
+  `${JSON.stringify({ type: 'user', cwd: R, sessionId: '00000000-0000-4000-8000-000000000243', message: { role: 'user', content: 'r' } })}\n`);
 const WL = path.join(W, 'lnk');
 const snapshot = (dir) => {
   const out = {};
