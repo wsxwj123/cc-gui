@@ -302,8 +302,10 @@ async function acquireConfigLock(lockPath) {
   const t0 = Date.now();
   for (;;) {
     try { await fsp.mkdir(lockPath); return; } catch (e) {
-      if (e?.code === 'ENOENT') { await fsp.mkdir(path.dirname(lockPath), { recursive: true }); continue; }
-      if (e?.code !== 'EEXIST') throw new TrustError('WRITE_FAILED', 500, MESSAGES.WRITE_FAILED);
+      // 上级目录(CLAUDE_CONFIG_DIR)不存在:建好后同样落到下面的超时判断与等待,不直接重试 —— 上级目录反复被删时不空转、
+      // 不无限挂起(r249a 安全复审建议 3)
+      if (e?.code === 'ENOENT') await fsp.mkdir(path.dirname(lockPath), { recursive: true });
+      else if (e?.code !== 'EEXIST') throw new TrustError('WRITE_FAILED', 500, MESSAGES.WRITE_FAILED);
     }
     // 每轮没拿到锁都先过超时判断、再等一会儿:旧锁清不掉(普通文件、非空目录、没权限、Windows 上被占用)时不空转、不无限挂起
     await clearStaleLock(lockPath);

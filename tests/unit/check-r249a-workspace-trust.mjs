@@ -181,6 +181,38 @@ test('自有目录只认 ~/.claude-gui 之下(安全复审建议 2):整理摘要
   }
 });
 
+test('取锁报 ENOENT(锁的上级目录不存在或反复消失):建好上级目录后同样先过超时判断与等待(安全复审建议 3)', async () => {
+  // 上级目录不存在:建好后照常写入,不留锁
+  const missing = path.join(root, `cfg-missing-${seq += 1}`, 'sub', '.claude.json');
+  assert.equal(await wt.updateClaudeConfig(setRoot('/m'), { configPath: missing }), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(missing, 'utf8')), { projects: { '/m': { hasTrustDialogAccepted: true } } });
+  assert.equal(fs.existsSync(`${missing}.lock`), false);
+  // 取锁一直报 ENOENT(模拟上级目录每次刚建好就被删掉):5 秒后回 CONFIG_LOCKED,期间每轮都等,不空转。
+  // 只拦前 500 次:改前的写法不等也不判超时,500 次后放行、写入成功,用例据此失败而不是挂住
+  const { file } = freshConfig('{}');
+  const lockPath = `${file}.lock`;
+  const fsp = fs.promises;
+  const orig = fsp.mkdir;
+  let tries = 0;
+  fsp.mkdir = async function mkdirStub(p, ...rest) {
+    if (p === lockPath && tries < 500) {
+      tries += 1;
+      throw Object.assign(new Error('ENOENT(模拟)'), { code: 'ENOENT' });
+    }
+    return orig.call(this, p, ...rest);
+  };
+  const t0 = Date.now();
+  try {
+    await assert.rejects(wt.updateClaudeConfig(setRoot('/x'), { configPath: file }), (e) => e.code === 'CONFIG_LOCKED' && e.status === 423);
+  } finally {
+    fsp.mkdir = orig;
+  }
+  const ms = Date.now() - t0;
+  assert.ok(ms >= wt.LOCK_WAIT_MS - 100 && ms < wt.LOCK_WAIT_MS + 3000, `用时 ${ms} 毫秒`);
+  assert.ok(tries <= Math.ceil(wt.LOCK_WAIT_MS / wt.LOCK_RETRY_MS) + 5, `取锁试了 ${tries} 次`);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{}');
+});
+
 test('快照:登记过的工作目录按真实路径收录,家目录不收', async () => {
   const home = path.join(root, 'snap-home');
   const projects = path.join(home, '.claude', 'projects');
