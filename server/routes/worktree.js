@@ -7,7 +7,7 @@ import { homedir } from 'os';
 import { stat } from 'fs/promises';
 import { isPathInside, checkWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
 import { gitIn } from '../services/launch-gate.js';
-import { workspaceTrustGate } from '../services/workspace-trust.js';
+import { workspaceTrustGate, isWorkspaceTrusted } from '../services/workspace-trust.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
@@ -167,10 +167,14 @@ router.post('/worktree', async (req, res) => {
   }
 });
 
-/** GET /api/worktree?cwd=... → list worktrees + last commit + dirty file count */
+/** GET /api/worktree?cwd=... → list worktrees + last commit + dirty file count
+ *  r249a:未信任时仍回 200,只给工作树列表与分支下拉(trusted:false),不读提交(log、rev-list)、不跑 status —— 部分克隆仓库里
+ *  读到缺失的提交会按仓库配置起取对象的程序(安全复审致命 1);与 /worktree/commits、/worktree/dirty 未信任回 403 一致。
+ *  前端缺这几项时不显示。信任判定排在第一个 git 调用之前:已信任时判定结果进缓存,下面的 git 照常(不关按需取对象)。 */
 router.get('/worktree', async (req, res) => {
   try {
     const cwd = await safe(String(req.query.cwd || ''));
+    const trusted = await isWorkspaceTrusted(cwd);
     const root = await findGitRoot(cwd);
     if (!root) return res.status(400).json({ error: 'not inside a git repo' });
     const out = await gitIn(root, ['worktree', 'list', '--porcelain'], { timeout: 10000 });
@@ -201,6 +205,9 @@ router.get('/worktree', async (req, res) => {
       // r219:每个工作树的会话目录名(命令行的换算),页面进入工作树时直接用,不再自己按路径算。取真实路径超时也给按原路径
       // 算的名字(只用于页面定位,不写盘)。
       t.projectHash = (await resolveProjectDirName(t.path)).name;
+      // 未信任:到此为止。已信任时逐棵再判定(结果缓存到本次运行结束;下面的 status 本来也要判):树列表来自仓库自己的记录,
+      // 指到别处的树按它自己的信任算;目录已删除的树判不出来,同样跳过
+      if (!trusted || !(await isWorkspaceTrusted(t.path))) continue;
       try {
         const log = await gitIn(t.path, ['log', '-1', '--no-show-signature', '--format=%H%x09%ct%x09%s'], { timeout: 4000 });
         const [sha, ts, ...rest] = log.stdout.trim().split('\t');
@@ -245,7 +252,7 @@ router.get('/worktree', async (req, res) => {
       branches = br.stdout.split('\n').map((s) => s.trim()).filter(isValidBaseRef);
     } catch {}
 
-    res.json({ root, trees, branches });
+    res.json({ root, trees, branches, trusted });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
   }

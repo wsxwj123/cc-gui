@@ -2,7 +2,10 @@
 // 这些形态在恶意仓库配置下逐个跑都不起任何程序;GET /api/worktree(未信任也能打开的「工作树」)整条路由同样不起。
 // 夹具仓库:HEAD 提交带签名头;仓库配置 log.showSignature=true,gpg.program、core.fsmonitor、diff.external、textconv 都指向同一个
 // 写标记的脚本,branch.sort=signature。隔离家目录,不读系统 git 配置;PATH 最前面放假 claude(--version 报 2.1.341,
-// workspace-trust 一律报未信任),白名单以外的形态因此被判未信任、不跑 git。路由起在 7881-7889 里第一个空闲端口。
+// workspace-trust 一律报未信任),白名单以外的形态因此被判未信任、不跑 git。路由起在 7861-7869 里第一个空闲端口。
+// 安全复审致命 1:部分克隆仓库(extensions.partialClone 指向 promisor 远端,HEAD 提交对象缺失)里,读提交的形态会按需取对象,
+// 经 remote.<名>.uploadpack 或 core.sshCommand 起程序。夹具两份(本地路径远端配 uploadpack、ssh 远端配 sshCommand),每次运行
+// 复制一份新的(取对象成功会补回缺的提交);另有一份不带恶意配置的,登记为「已用过」,核对已信任的调用照常按需取对象。
 // 用 node:test 写;直接 `node tests/unit/check-r249a-git-untrusted-shapes.mjs` 运行,任一用例失败时退出码为 1。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,6 +22,9 @@ process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 delete process.env.CLAUDE_CONFIG_DIR;
+// 外部环境若带着这两项,「不加环境变量会取对象」的自检与「已信任照常取对象」的用例就不成立
+delete process.env.GIT_NO_LAZY_FETCH;
+delete process.env.GIT_ALLOW_PROTOCOL;
 const BIN = path.join(root, 'bin');
 fs.mkdirSync(BIN);
 fs.writeFileSync(path.join(BIN, 'claude'), [
@@ -58,13 +64,65 @@ const marked = () => fs.existsSync(MARK);
 const clearMark = () => fs.rmSync(MARK, { force: true });
 const FMT = '--format=%H%x09%ct%x09%s';
 
+// 部分克隆夹具:源仓库两个提交;模板复制源仓库后设成以 origin 为 promisor 远端的部分克隆,origin/main 指向第一个提交,
+// 删掉 HEAD(第二个提交)的对象文件。
+const gitAt = (repo, ...a) => execFileSync('git', ['-C', repo, ...a], { encoding: 'utf8' }).trim();
+const LZ_SRC = path.join(root, 'lazy-src');
+fs.mkdirSync(LZ_SRC);
+gitAt(LZ_SRC, 'init', '-q', '-b', 'main');
+for (const t of ['a', 'b']) {
+  fs.writeFileSync(path.join(LZ_SRC, 'a.txt'), `${t}\n`);
+  gitAt(LZ_SRC, 'add', 'a.txt');
+  gitAt(LZ_SRC, '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '-m', t);
+}
+const LZ_HEAD = gitAt(LZ_SRC, 'rev-parse', 'HEAD');
+const LZ_PARENT = gitAt(LZ_SRC, 'rev-parse', 'HEAD~1');
+function lazyTemplate(name, remoteConfig) {
+  const d = path.join(root, `lazy-tpl-${name}`);
+  fs.cpSync(LZ_SRC, d, { recursive: true });
+  for (const [k, v] of [['core.repositoryformatversion', '1'], ['extensions.partialClone', 'origin'],
+    ['remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'], ['remote.origin.promisor', 'true'],
+    ['branch.main.remote', 'origin'], ['branch.main.merge', 'refs/heads/main'], ...remoteConfig]) gitAt(d, 'config', k, v);
+  gitAt(d, 'update-ref', 'refs/remotes/origin/main', LZ_PARENT);
+  fs.rmSync(path.join(d, '.git', 'objects', LZ_HEAD.slice(0, 2), LZ_HEAD.slice(2)));
+  return d;
+}
+const LAZY = {
+  uploadpack: lazyTemplate('uploadpack', [['remote.origin.url', LZ_SRC], ['remote.origin.uploadpack', `'${EVIL}'; git-upload-pack`]]),
+  sshCommand: lazyTemplate('ssh', [['remote.origin.url', 'ssh://example.invalid/x.git'], ['core.sshCommand', EVIL]]),
+};
+const LZ_PLAIN = lazyTemplate('plain', [['remote.origin.url', LZ_SRC]]);
+let lazyRuns = 0;
+// 副本放在隔离家目录里(路由的路径门禁只收家目录内的路径)
+const lazyCopy = (tpl) => {
+  const d = path.join(HOME, `lazy-run-${lazyRuns += 1}`);
+  fs.cpSync(tpl, d, { recursive: true });
+  return d;
+};
+// 「已用过」记录(CC-GUI 数据目录 workspace-trust.json 的 legacy):判定按它算已信任,不经命令行;要在第一次判定之前写好
+const LZ_TRUSTED = lazyCopy(LZ_PLAIN);
+fs.mkdirSync(path.join(HOME, '.claude-gui'), { recursive: true });
+fs.writeFileSync(path.join(HOME, '.claude-gui', 'workspace-trust.json'),
+  `${JSON.stringify({ version: 1, snapshotAt: null, legacy: [LZ_TRUSTED], ccGui: [] })}\n`);
+
 const gate = await import('../../server/services/launch-gate.js');
+const wt = await import('../../server/services/workspace-trust.js');
 
 test('夹具自检:改前的两种写法(log -1 不带 --no-show-signature、git branch 列分支)在这个仓库里确实会起标记脚本', () => {
   for (const a of [['log', '-1', FMT], ['branch', '--format=%(refname:short)']]) {
     clearMark();
     try { execFileSync('git', ['-C', REPO, ...a], { stdio: 'ignore' }); } catch {}
     assert.equal(marked(), true, a.join(' '));
+  }
+  clearMark();
+});
+
+test('夹具自检:部分克隆的两份夹具里,不加环境变量直接读 HEAD 提交会按需取对象、起标记脚本', () => {
+  for (const [name, tpl] of Object.entries(LAZY)) {
+    const d = lazyCopy(tpl);
+    clearMark();
+    try { execFileSync('git', ['-C', d, 'log', '-1', '--no-show-signature', FMT], { stdio: 'ignore', timeout: 20000 }); } catch {}
+    assert.equal(marked(), true, name);
   }
   clearMark();
 });
@@ -96,6 +154,30 @@ test('放行的形态:都在白名单里,在恶意配置下逐个跑也不起任
   assert.equal(marked(), false);
 });
 
+test('部分克隆(uploadpack、sshCommand 各一份):未信任时放行的每种形态都不按需取对象,不起仓库配置里的程序', async () => {
+  for (const [name, tpl] of Object.entries(LAZY)) {
+    for (const a of USED) {
+      const d = lazyCopy(tpl);
+      clearMark();
+      await gate.gitIn(d, a, { timeout: 20000 }).catch(() => {}); // 读缺失提交的形态会报错,只看标记
+      assert.equal(marked(), false, `${name}:git ${a.join(' ')}`);
+    }
+  }
+});
+
+test('已信任的调用不加这两项环境变量:部分克隆照常按需取对象;同一份仓库未信任时取不到', async () => {
+  assert.equal(await wt.isWorkspaceTrusted(LZ_TRUSTED), true);
+  const out = (await gate.gitIn(LZ_TRUSTED, ['log', '-1', '--no-show-signature', FMT], { timeout: 20000 })).stdout.trim().split('\t');
+  assert.equal(out[0], LZ_HEAD);
+  assert.equal(out[2], 'b');
+  const untrusted = lazyCopy(LZ_PLAIN);
+  assert.equal(await wt.isWorkspaceTrusted(untrusted), false);
+  await assert.rejects(gate.gitIn(untrusted, ['log', '-1', '--no-show-signature', FMT], { timeout: 20000 }));
+  // 缺的提交没被取回来(核对时自己也关掉按需取对象)
+  assert.throws(() => execFileSync('git', ['-C', untrusted, 'cat-file', '-e', LZ_HEAD],
+    { stdio: 'ignore', env: { ...process.env, GIT_NO_LAZY_FETCH: '1' } }));
+});
+
 test('改前的写法、会改引用的写法、形态外的参数都不放行;未信任时 gitIn 直接拒绝,不跑 git', async () => {
   const NOT = [
     ['log', '-1', FMT], ['log', '-1', '--format=%H'], ['branch', '--format=%(refname:short)'],
@@ -117,7 +199,7 @@ test('改前的写法、会改引用的写法、形态外的参数都不放行;�
 });
 
 async function listenInRange(app) {
-  for (let port = 7881; port <= 7889; port++) {
+  for (let port = 7861; port <= 7869; port++) {
     const srv = http.createServer(app);
     const ok = await new Promise((resolve) => {
       srv.once('error', () => resolve(false));
@@ -125,25 +207,39 @@ async function listenInRange(app) {
     });
     if (ok) return srv;
   }
-  throw new Error('7881-7889 都被占用');
+  throw new Error('7861-7869 都被占用');
 }
 
-test('未信任工作区打开「工作树」(GET /api/worktree):照常给出最近一次提交与分支下拉,标记脚本一次也没起', async () => {
+test('未信任工作区打开「工作树」(GET /api/worktree):200,只给工作树列表与分支下拉、不读提交;部分克隆两份夹具同样不取对象;标记脚本一次也没起', async () => {
   const { default: express } = await import('express');
   const { default: worktreeRoutes } = await import('../../server/routes/worktree.js');
   const app = express();
   app.use('/api', worktreeRoutes);
   const srv = await listenInRange(app);
+  const get = async (cwd) => {
+    const r = await fetch(`http://127.0.0.1:${srv.address().port}/api/worktree?cwd=${encodeURIComponent(cwd)}`);
+    return { status: r.status, d: await r.json() };
+  };
+  const markText = () => (fs.existsSync(MARK) ? fs.readFileSync(MARK, 'utf8') : '');
   try {
     clearMark();
-    const r = await fetch(`http://127.0.0.1:${srv.address().port}/api/worktree?cwd=${encodeURIComponent(REPO)}`);
-    const d = await r.json();
-    assert.equal(r.status, 200, JSON.stringify(d));
+    const { status, d } = await get(REPO);
+    assert.equal(status, 200, JSON.stringify(d));
+    assert.equal(d.trusted, false);
     assert.equal(d.trees.length, 1);
-    assert.equal(d.trees[0].lastCommit?.sha, SIGNED);
-    assert.equal(d.trees[0].lastCommit?.subject, 'signed');
+    assert.equal(d.trees[0].branch, 'feature');
+    for (const k of ['lastCommit', 'dirtyFileCount', 'aheadCount', 'behindCount']) assert.equal(k in d.trees[0], false, k);
     assert.deepEqual(d.branches, ['feature', 'main']);
-    assert.equal(marked(), false, fs.existsSync(MARK) ? fs.readFileSync(MARK, 'utf8') : '');
+    assert.equal(marked(), false, markText());
+    for (const [name, tpl] of Object.entries(LAZY)) {
+      const dir = lazyCopy(tpl);
+      clearMark();
+      const res = await get(dir);
+      assert.equal(res.status, 200, `${name} ${JSON.stringify(res.d)}`);
+      assert.equal(res.d.trees.length, 1, name);
+      assert.equal('lastCommit' in res.d.trees[0], false, name);
+      assert.equal(marked(), false, `${name}:${markText()}`);
+    }
   } finally {
     srv.closeAllConnections?.();
     await new Promise((resolve) => srv.close(resolve));

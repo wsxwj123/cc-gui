@@ -85,6 +85,19 @@ export async function cliVersion() {
   versionCache = { bin, at: Date.now(), value: parseCliVersion(out) };
   return versionCache.value;
 }
+// 未信任目录里起的进程(信任探测、gitIn 放行的只读形态)关掉部分克隆的按需取对象(r249a 安全复审致命 1):仓库配置
+// extensions.partialClone 指向 promisor 远端时,git 读到缺失的对象会自动去取,经 remote.<名>.uploadpack 或 core.sshCommand
+// 起任意程序。GIT_NO_LAZY_FETCH=1(git 2.44 起认)不取;GIT_ALLOW_PROTOCOL=none 禁用全部传输协议,旧版 git 也认,且压过
+// 仓库配置的 protocol.*.allow。不用 --no-lazy-fetch 参数:旧版 git 不认这个选项,整条命令报错。
+// Windows 的环境变量名不分大小写:先去掉任意大小写写法的同名旧值,子进程只拿到这里的取值。返回新对象,不改 base。
+const NO_LAZY_FETCH_ENV = { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: 'none' };
+export function noLazyFetchEnv(base = process.env) {
+  const env = {};
+  for (const [k, v] of Object.entries(base || {})) {
+    if (!Object.hasOwn(NO_LAZY_FETCH_ENV, k.toUpperCase())) env[k] = v;
+  }
+  return { ...env, ...NO_LAZY_FETCH_ENV };
+}
 /**
  * 原生读法:以 directory 为工作目录跑 `claude workspace-trust --json`(2 秒限时、干净环境)。2.1.341 起它不执行目录里的东西
  * (钩子、apiKeyHelper、.mcp.json、fsmonitor 实测都无标记),是唯一允许在未信任目录起的命令行进程。超时、非零退出、输出非 JSON → null。
@@ -93,8 +106,8 @@ async function probeNative(directory) {
   const bin = resolveClaude()?.path || null;
   if (!bin) return null;
   // Windows:探测以未信任目录为工作目录,cmd.exe(.cmd 垫片里按裸名找 node)与命令行自己按裸名找程序时默认先查当前目录,
-  // 带上这个变量让它们跳过当前目录(r249a 安全审查重要 3;其它平台上没有作用)
-  const env = { ...cleanChildEnv(), NoDefaultCurrentDirectoryInExePath: '1' };
+  // 带上这个变量让它们跳过当前目录(r249a 安全审查重要 3;其它平台上没有作用)。命令行在目录里跑的 git 同样不按需取对象(复审致命 1)
+  const env = { ...noLazyFetchEnv(cleanChildEnv()), NoDefaultCurrentDirectoryInExePath: '1' };
   const out = await execOut(claudeExecSpec(bin, ['workspace-trust', '--json']), { cwd: directory, timeout: PROBE_TIMEOUT_MS, env });
   if (out === null) return null;
   try {

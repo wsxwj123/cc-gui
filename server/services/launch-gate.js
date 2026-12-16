@@ -5,7 +5,8 @@
 //   `workspace-trust --json`,由 workspace-trust.js 直接起(2.1.341 起它不执行目录里的东西)。
 // · 这里的检查是同步的,只认本次运行已判定过的结果(isTrustedSync)。要在工作区里起内部进程的调用方(回退校验、文件还原的续接
 //   进程)先 await workspaceTrustGate(cwd):未信任时回 403,已信任时顺带把判定写进缓存,同步检查随之放行。
-// · git:gitIn(cwd, args)。不执行仓库配置(fsmonitor、过滤器、diff 驱动)的只读子命令随时可跑,其余要求工作区已信任。
+// · git:gitIn(cwd, args)。不执行仓库配置(fsmonitor、过滤器、diff 驱动)的只读子命令随时可跑,其余要求工作区已信任;
+//   本次运行未判定为已信任时,放行的子命令在关掉部分克隆按需取对象的环境里跑(见 gitIn)。
 // tests/unit/check-r249a-launch-gate-scan.mjs 扫描绕过这两个入口的直接调用。
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,7 +14,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
-import { isTrustedSync, isWorkspaceTrusted, notTrustedBody } from './workspace-trust.js';
+import { isTrustedSync, isWorkspaceTrusted, notTrustedBody, noLazyFetchEnv } from './workspace-trust.js';
 import { ownEmptyDir } from '../utils/own-empty-dir.js';
 
 const execFileP = promisify(execFile);
@@ -73,6 +74,7 @@ export function cliSpawnOptions(opts) {
 // (r249a 安全审查致命 1,本机 git 2.50 实测;命令行上再加 --sort 也挡不住)。只收实测不执行仓库配置里程序的只读形态:
 // 不读索引(fsmonitor)、不出补丁(外部 diff / textconv)、不改引用(引用事务钩子;branch -D、两个参数的 symbolic-ref 不收);
 // 读提交内容的 log 一律带 --no-show-signature,列分支改用不读 branch.sort 的 for-each-ref。不再接受前置的 `-c 键=值`。
+// 部分克隆仓库里读到缺失的提交会按需取对象并起程序,按形态挡不住,由 gitIn 给子进程的环境关掉(安全复审致命 1)。
 const COMMIT_LINE_FORMAT = '--format=%H%x09%ct%x09%s';
 // refs/heads/<分支名>:分支名可含中文;不收空白、修订语法字符与 `..`(范围由 isRange 拆开再判)
 const isBranchRef = (s) => typeof s === 'string' && s.length > 11 && s.startsWith('refs/heads/')
@@ -111,8 +113,18 @@ export function isSafeGitArgs(args) {
   return UNTRUSTED_GIT_SHAPES.some((shape) => matchShape(shape, args));
 }
 
-/** git 的统一入口:git -C <cwd> <args>。白名单(UNTRUSTED_GIT_SHAPES)以外的形态要求 cwd 已信任,否则抛 WORKSPACE_NOT_TRUSTED。返回 { stdout, stderr }。 */
+/**
+ * git 的统一入口:git -C <cwd> <args>,返回 { stdout, stderr }。
+ * · 本次运行已判定 cwd 已信任(isTrustedSync,不起探测):照常跑。
+ * · 否则形态在白名单(UNTRUSTED_GIT_SHAPES)里的照样放行,但子进程环境关掉部分克隆的按需取对象(noLazyFetchEnv):白名单里读提交
+ *   的形态(rev-parse X^{commit}、rev-list --count、三种 log)遇到缺失的提交会自动从 promisor 远端取,经仓库配置的
+ *   remote.<名>.uploadpack 或 core.sshCommand 起程序(r249a 安全复审致命 1)。读提交的路由先判定信任(GET /worktree 与
+ *   requireWorktree),已信任的调用因此照常按需取对象。
+ * · 其余形态要求 cwd 已信任,否则抛 WORKSPACE_NOT_TRUSTED。
+ */
 export async function gitIn(cwd, args, opts = {}) {
-  if (!isSafeGitArgs(args) && !(await isWorkspaceTrusted(cwd))) throw notTrustedError(cwd);
+  if (isTrustedSync(cwd)) return execFileP('git', ['-C', cwd, ...args], opts);
+  if (isSafeGitArgs(args)) return execFileP('git', ['-C', cwd, ...args], { ...opts, env: noLazyFetchEnv(opts.env || process.env) });
+  if (!(await isWorkspaceTrusted(cwd))) throw notTrustedError(cwd);
   return execFileP('git', ['-C', cwd, ...args], opts);
 }
