@@ -234,8 +234,10 @@ test('E 子代理转写里没有用量记录(第三方 provider):回复照常显
 });
 
 // ───────────────────────── L5 ─────────────────────────
-test('L5 子代理被续派了「请继续做事」:两段回复之间有一个用户气泡,正文只有这句中文,没有英文模板句', async ({ page }) => {
-  const ctx = seedStatic(uniqueTag('t'), { events: mainEvents(), twin: true });
+test('L5 子代理被续派了「请继续做事」:两段回复之间有一个用户气泡,正文只有这句中文,整页看不到英文模板句', async ({ page }) => {
+  // 续派消息按命令行 2.1.341 的真实落盘形态:isMeta + origin.kind=coordinator + 英文模板句包着原文(见接口文件「补充事实」)。
+  const events = mainEvents().map((e) => (e.u === '请继续做事' ? { coord: '请继续做事', t: e.t } : e));
+  const ctx = seedStatic(uniqueTag('t'), { events, twin: true });
   await openWorkspace(page, ctx);
   const twinB = await bubbles(await openTwin(page, ctx, 'R244-TURN2'));
   expect(twinB.map((b) => b.role), 'L5 孪生主会话的气泡顺序(夹具自检)').toEqual(['turn', 'user', 'turn']);
@@ -245,6 +247,11 @@ test('L5 子代理被续派了「请继续做事」:两段回复之间有一个�
   const userText = cleanUser(b[1].text);
   soft(userText, 'L5 用户气泡正文只有「请继续做事」').toBe('请继续做事');
   soft(userText, 'L5 用户气泡里不应有英文模板句').not.toMatch(/[A-Za-z]{3,}/);
+  const pageText = norm(await page.locator('body').innerText());
+  for (const sentence of ['The coordinator sent a message while you were working', 'Address this before completing your current task']) {
+    soft(pageText, `L5 整页不应出现英文模板句「${sentence}」`).not.toContain(sentence);
+  }
+  soft(pageText, 'L5 整页不应出现模板句里的 coordinator 字样').not.toMatch(/coordinator/i);
   soft(userText, 'L5 与主会话里同一句用户消息显示一致').toBe(cleanUser(twinB[1].text));
   soft(b[0].text, 'L5 用户气泡之前是第一回合回复').toContain('R244-TURN1');
   soft(b[2].text, 'L5 用户气泡之后是第二回合回复').toContain('R244-TURN2');

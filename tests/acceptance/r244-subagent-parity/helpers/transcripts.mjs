@@ -42,7 +42,15 @@ export function recordsFromEvents(events, { tag, sid, cwd, base0, sidechain, age
     const uuid = uid();
     const ts = new Date(base0 + sec * 1000).toISOString();
     let rec;
-    if (ev.u !== undefined) {
+    if (ev.coord !== undefined) {
+      // 续派消息:子代理转写里是命令行真实落盘的协调者模板句(isMeta + origin.kind=coordinator);孪生主会话里同一句话就是一条普通用户消息。
+      const body = sidechain
+        ? `The coordinator sent a message while you were working:\n${ev.coord}\n\nAddress this before completing your current task.`
+        : ev.coord;
+      rec = sidechain
+        ? { type: 'user', isMeta: true, origin: { kind: 'coordinator' }, message: { role: 'user', content: body } }
+        : { type: 'user', message: { role: 'user', content: body }, promptId: 'r244-prompt', isMeta: false, permissionMode: 'default', promptSource: 'sdk' };
+    } else if (ev.u !== undefined) {
       rec = { type: 'user', message: { role: 'user', content: ev.u }, ...(sidechain ? {} : { promptId: 'r244-prompt', isMeta: false, permissionMode: 'default', promptSource: 'sdk' }) };
     } else if (ev.a) {
       k += 1;
