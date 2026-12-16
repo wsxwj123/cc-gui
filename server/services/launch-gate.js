@@ -14,7 +14,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
 import { isTrustedSync, isWorkspaceTrusted, notTrustedBody } from './workspace-trust.js';
-import { prepareNeutralDir } from './native-catalog.js';
+import { ownEmptyDir } from '../utils/own-empty-dir.js';
 
 const execFileP = promisify(execFile);
 
@@ -24,10 +24,9 @@ export function notTrustedError(cwd) {
   return Object.assign(new Error(body.error), { code: 'WORKSPACE_NOT_TRUSTED', status: 403, body });
 }
 
-/** CC-GUI 自有空目录(~/.claude-gui/native-catalog,0700、不是链接、属主是本人;与清单进程的中立目录同一个)。 */
-export function ownEmptyDir() {
-  return prepareNeutralDir(os.homedir());
-}
+// CC-GUI 自有空目录(~/.claude-gui/native-catalog,0700、不是链接、属主是本人;与清单进程的中立目录同一个)。实现在
+// utils/own-empty-dir.js(底层模块直接导入它,避免循环导入),这里转出,路由与单测照旧从统一入口取。
+export { ownEmptyDir };
 
 const realOrNull = (p) => { try { return fs.realpathSync.native(p); } catch { return null; } };
 const inside = (child, parent) => {

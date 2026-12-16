@@ -18,7 +18,8 @@ import { cliQuery, notTrustedError } from './launch-gate.js';
 const sdkQuery = (p) => cliQuery(p, sdkQueryRaw);
 import { isWorkspaceTrusted } from './workspace-trust.js';
 import { execFile as nodeExecFile } from 'node:child_process';
-import { promises as fsp, statSync, mkdirSync, lstatSync, chmodSync } from 'node:fs';
+import { promises as fsp, statSync } from 'node:fs';
+import { prepareOwnEmptyDir } from '../utils/own-empty-dir.js';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -237,21 +238,10 @@ export function pickLiveQueries(slots, { sessionId, cwd } = {}, { usable, canoni
  * 以前放系统临时目录下的固定名字:Linux 上 /tmp 多人共用,别的本机用户可以预置 .claude/settings.json(AUTO-SECURITY-1 第 2 条)。
  */
 export function prepareNeutralDir(home, { platform = process.platform, getuid = currentUid } = {}) {
-  const unavailable = () => new CatalogError('CLI_UNAVAILABLE', '中立目录不可用:它必须是当前用户自己的目录,不能是链接');
-  const dir = path.join(home, '.claude-gui', 'native-catalog');
-  try { mkdirSync(path.dirname(dir), { recursive: true }); } catch { /* 下面按 lstat 判 */ }
-  try { mkdirSync(dir, { mode: 0o700 }); } catch { /* 已存在或建不了:下面按 lstat 判 */ }
-  let st;
-  try { st = lstatSync(dir); } catch { throw unavailable(); }
-  if (st.isSymbolicLink() || !st.isDirectory()) throw unavailable();
-  if (platform !== 'win32') {
-    const uid = getuid();
-    if (!Number.isInteger(uid) || st.uid !== uid) throw unavailable();
-    if ((st.mode & 0o077) !== 0) {
-      try { chmodSync(dir, 0o700); } catch { throw unavailable(); }
-    }
+  // r249a:建与校验挪到 utils/own-empty-dir.js(不经统一入口的小模块,起 --version 等的底层模块直接用它);这里只把错误换成清单的码。
+  try { return prepareOwnEmptyDir(home, { platform, getuid }); } catch {
+    throw new CatalogError('CLI_UNAVAILABLE', '中立目录不可用:它必须是当前用户自己的目录,不能是链接');
   }
-  return dir;
 }
 
 async function readHead(file, bytes) {

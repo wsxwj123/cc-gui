@@ -13,6 +13,7 @@ import { promisify } from 'util';
 import { closeAllPersistentProcesses } from './chat.js';
 import { updatePrefs } from './prefs.js'; // r26-C6:prefs 写统一走共享队列(契约 C-C6)
 import { isLocalReq } from '../services/auth.js';
+import { ownEmptyDir } from '../utils/own-empty-dir.js';
 
 const execFileP = promisify(execFile);
 
@@ -383,8 +384,9 @@ async function getClaudeVersion(claudePath) {
     // tab 永远 installed:false(用户报告:npm 装好仍扫不到)。与 cli-check.js 同款修法。
     // 超时 15s(原 8s):冷启动实测会偶发擦线,超时值比"回退旧值"更早生效,先给足时间。
     // r110:组装统一走 claudeExecSpec(经 cmd.exe 时按 verbatim 引号),opts 并进 execFile 选项。
+    // r249a:在 CC-GUI 自有空目录起,不在后端进程的工作目录起(npm 包方式启动时那里可能是未信任的目录)。
     const spec = claudeExecSpec(claudePath, ['--version']);
-    const { stdout } = await execFileP(spec.file, spec.args, { timeout: 15000, ...spec.opts });
+    const { stdout } = await execFileP(spec.file, spec.args, { timeout: 15000, ...spec.opts, cwd: ownEmptyDir() });
     const m = String(stdout).match(/(\d+\.\d+\.\d+)/);
     if (m) { ccVersionByPath.set(cacheKey, m[1]); return m[1]; }
     return ccVersionByPath.get(cacheKey) || null; // 输出没版本号(异常形态)→ 有旧值先顶着
@@ -394,7 +396,7 @@ async function getClaudeVersion(claudePath) {
     // 否则缓存会让 GUI 一直报一个已经不存在的版本、"未安装"提示永远出不来。
     const transient = err?.killed === true
       || err?.signal != null
-      || ['ETIMEDOUT', 'EBUSY', 'EAGAIN'].includes(err?.code);
+      || ['ETIMEDOUT', 'EBUSY', 'EAGAIN', 'OWN_DIR_UNAVAILABLE'].includes(err?.code); // 自有空目录不可用:探测没跑成
     if (!transient) return null;
     return ccVersionByPath.get(cacheKey) || null;
   }
@@ -1149,7 +1151,8 @@ router.post('/claude-update/stream', async (req, res) => {
   let child;
   try {
     // detached(非 Win)让 shell 成为新进程组组长,超时可整组 SIGKILL(-pid)。
-    child = spawn(cmd, { shell: true, env, detached: process.platform !== 'win32' });
+    // r249a:更新命令(claude update、装完后的 claude --version)在 CC-GUI 自有空目录起,不在后端进程的工作目录起。
+    child = spawn(cmd, { shell: true, env, detached: process.platform !== 'win32', cwd: ownEmptyDir() });
   } catch (e) {
     updateTask.status = 'error';
     updateTask.error = withRecoveryHint(e.message, cmd);

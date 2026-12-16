@@ -16,6 +16,7 @@ import { promisify } from 'node:util';
 import { resolveClaude, claudeExecSpec } from '../utils/claude-resolver.js';
 import { cleanChildEnv } from '../utils/child-env.js';
 import { registeredCwdOnDisk } from '../utils/safe-path.js';
+import { ownEmptyDir } from '../utils/own-empty-dir.js';
 
 export const TRUST_MIN_CLI = [2, 1, 341];
 const PROBE_TIMEOUT_MS = 2000;
@@ -78,7 +79,9 @@ export async function cliVersion() {
   const bin = resolveClaude()?.path || null;
   if (!bin) return null;
   if (versionCache.bin === bin && Date.now() - versionCache.at < VERSION_TTL_MS) return versionCache.value;
-  const out = await execOut(claudeExecSpec(bin, ['--version']), { timeout: VERSION_TIMEOUT_MS, env: cleanChildEnv(), cwd: ownDataDir() });
+  let out = null;
+  // `--version` 不读任何设置;仍在 CC-GUI 自有空目录起,不在家目录或后端当前目录起。自有空目录不可用 → 按取不到版本
+  try { out = await execOut(claudeExecSpec(bin, ['--version']), { timeout: VERSION_TIMEOUT_MS, env: cleanChildEnv(), cwd: ownEmptyDir() }); } catch { /* 同上 */ }
   versionCache = { bin, at: Date.now(), value: parseCliVersion(out) };
   return versionCache.value;
 }
@@ -97,12 +100,6 @@ async function probeNative(directory) {
   } catch { return null; }
 }
 
-// `--version` 不读任何设置;仍放在 CC-GUI 自己的数据目录起,不在家目录或后端当前目录起。
-function ownDataDir() {
-  const dir = path.join(os.homedir(), '.claude-gui');
-  try { fs.mkdirSync(dir, { recursive: true }); } catch { /* 下面 execFile 报错即按取不到版本 */ }
-  return dir;
-}
 async function realHome() { try { return await realpathNative(os.homedir()); } catch { return os.homedir(); } }
 
 async function compute(directory) {

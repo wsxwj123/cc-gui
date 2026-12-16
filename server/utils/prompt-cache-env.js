@@ -23,7 +23,7 @@
 
 import { execFileSync, execFile } from 'node:child_process';
 import { claudeExecSpec } from './claude-resolver.js';
-import { ownEmptyDir } from '../services/launch-gate.js'; // r249a:`--help` 能力探测也在 CC-GUI 自有空目录起
+import { ownEmptyDir } from './own-empty-dir.js'; // r249a:`--help` 能力探测也在 CC-GUI 自有空目录起(直接取小模块,不经统一入口)
 
 export const SNAPSHOT_ENV_KEY = 'CLAUDE_CODE_CARVED_SLATE';
 export const TOOL_SEARCH_ENV_KEY = 'ENABLE_TOOL_SEARCH';

@@ -1,6 +1,7 @@
 // r249a:扫描 server/ 下绕过统一入口起命令行或起 git 的直接调用(排除 *.local.*)。
 // 起命令行统一经 services/launch-gate.js(cliQuery / cliSpawnOptions / assertCliCwd);起 git 统一经 gitIn。
-// 唯一例外:services/workspace-trust.js 直接起信任探测子命令 `workspace-trust --json`(2.1.341 起不执行目录里的东西)与 `--version`。
+// 唯一例外:services/workspace-trust.js 直接在工作区里起信任探测子命令 `workspace-trust --json`(2.1.341 起不执行目录里的东西)。
+// 不带工作区的命令行调用(--version、--help、更新命令)一律在 CC-GUI 自有空目录起(utils/own-empty-dir.js)。
 // 用 node:test 写;直接 `node tests/unit/check-r249a-launch-gate-scan.mjs` 运行,任一用例失败时退出码为 1(与其他 check-*.mjs 一致)。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -127,4 +128,27 @@ test('不给工作目录的命令行一律落到 CC-GUI 自有空目录', () => 
   const lg = src('services/launch-gate.js');
   assert.match(lg, /export function cliSpawnOptions\(opts\) \{[\s\S]*?if \(!o\.cwd\) o\.cwd = ownEmptyDir\(\);[\s\S]*?assertCliCwd\(o\.cwd\);/);
   assert.match(lg, /if \(!options\.cwd\) options\.cwd = ownEmptyDir\(\);/);
+});
+
+test('不带工作区的命令行调用(--version、--help、更新命令)在 CC-GUI 自有空目录起,不在后端进程的工作目录起(主会话定稿补充第 1 条)', () => {
+  const bad = [];
+  let seen = 0;
+  for (const f of files) {
+    const re = /\bclaude(?:Command|ExecSpec)\([^)]*\[\s*['"]--(?:version|help)['"]\s*\]\)/g;
+    for (let m = re.exec(f.code); m; m = re.exec(f.code)) {
+      seen += 1;
+      if (!/cwd: ownEmptyDir\(\)/.test(f.code.slice(m.index, m.index + 400))) bad.push(`${f.rel}: ${m[0]}`);
+    }
+  }
+  assert.deepEqual(bad, []);
+  assert.ok(seen >= 6, `夹具自检:应扫到 cli-check、version-check、claude-resolver、workspace-trust 与 --help 探测两处,实际 ${seen}`);
+  assert.match(src('routes/version-check.js'), /child = spawn\(cmd, \{ shell: true, env, detached: process\.platform !== 'win32', cwd: ownEmptyDir\(\) \}\);/, '更新命令');
+  // 小模块只依赖 node 内置模块;底层模块直接导入它,不经统一入口(launch-gate → workspace-trust → claude-resolver 会循环导入)
+  const own = files.find((f) => f.rel === 'utils/own-empty-dir.js')?.code || '';
+  const imports = [...own.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((x) => x[1]);
+  assert.ok(imports.length > 0 && imports.every((x) => x.startsWith('node:')), `own-empty-dir.js 的导入:${imports.join(', ')}`);
+  for (const rel of ['utils/claude-resolver.js', 'utils/prompt-cache-env.js', 'routes/cli-check.js', 'routes/version-check.js', 'services/workspace-trust.js', 'services/launch-gate.js']) {
+    assert.match(src(rel), /import \{ ownEmptyDir \} from '\.{1,2}\/(utils\/)?own-empty-dir\.js';/, rel);
+  }
+  assert.doesNotMatch(src('services/launch-gate.js'), /from '\.\/native-catalog\.js'/, '统一入口不再导入清单模块');
 });
