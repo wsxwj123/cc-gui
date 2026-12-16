@@ -46,6 +46,34 @@ test('git 只经 gitIn 起', () => {
   assert.deepEqual(hits(re, ['services/launch-gate.js']), []);
 });
 
+test('git 不经变量绕开 gitIn:字面量 git 只出现在已审过的工具探测文件里,也不赋给变量或参数默认值(安全审查建议 4)', () => {
+  // env-scanner、version-check 探测 git 是否安装与版本:比较工具名、按名起 --version,不带工作区 cwd。新文件出现字面量 git 要先审
+  assert.deepEqual(hits(/(['"`])git\1/, ['services/launch-gate.js', 'utils/env-scanner.js', 'routes/version-check.js']), []);
+  // `x = 'git'`、`(cmd = 'git')` 之类;比较(=== / !==)不算
+  assert.deepEqual(hits(/(?:^|[^=!<>])=\s*(['"`])git\1/m, ['services/launch-gate.js']), []);
+});
+
+test('整包导入、动态导入开发包的写法不调 .query;包名只出现在静态导入与已审过的动态导入里(安全审查建议 4)', () => {
+  const PKG_LIT = /(['"`])@anthropic-ai\/claude-agent-sdk\1/g;
+  const NS = /import\s*\*\s*as\s+[\w$]+\s+from\s*(['"])@anthropic-ai\/claude-agent-sdk\1/;
+  const DYN = /\bimport\s*\(\s*(['"`])@anthropic-ai\/claude-agent-sdk\1\s*\)/g;
+  const QUERY = /\.\s*query\s*\(|\[\s*(['"`])query\1\s*\]/;
+  const bad = [];
+  for (const f of files) {
+    if (f.rel === 'services/launch-gate.js') continue;
+    const dyn = f.code.match(DYN) || [];
+    if ((NS.test(f.code) || dyn.length) && QUERY.test(f.code)) bad.push(`${f.rel}: 整包或动态导入开发包,又有 .query 调用`);
+    // 去掉静态导入的 from '包名' 与动态导入后,包名字面量还在:赋给变量再导入、createRequire 载入之类
+    const rest = f.code.replace(/from\s*(['"])@anthropic-ai\/claude-agent-sdk\1/g, '').replace(DYN, '');
+    if (PKG_LIT.test(rest)) bad.push(`${f.rel}: 包名字面量出现在导入语句以外`);
+    PKG_LIT.lastIndex = 0;
+  }
+  assert.deepEqual(bad, []);
+  // 动态导入开发包只在读会话历史处(getSessionMessages 等,不起会话);新增要先审
+  assert.deepEqual(files.filter((f) => /\bimport\s*\(\s*(['"`])@anthropic-ai\/claude-agent-sdk\1\s*\)/.test(f.code)).map((f) => f.rel),
+    ['services/session-reader.js']);
+});
+
 test('子进程方式起命令行:claudeSpawn 第一步过 cliSpawnOptions', () => {
   assert.match(src('routes/chat.js'), /export function claudeSpawn\(args, opts\) \{\n\s*opts = cliSpawnOptions\(opts\);/);
 });
