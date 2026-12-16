@@ -161,18 +161,21 @@ test('快照:登记过的工作目录按真实路径收录,家目录不收', asy
   assert.deepEqual(await wt.snapshotLegacy({ home, projectsDir: projects }), [fs.realpathSync(a)]);
 });
 
-test('开发包会话:读工作区配置的要求已信任;不加载设置且 strict 的内部进程放行', () => {
-  assert.equal(gate.queryNeedsTrust({}), true);
-  assert.equal(gate.queryNeedsTrust({ settingSources: ['user', 'project', 'local'], strictMcpConfig: true }), true);
-  assert.equal(gate.queryNeedsTrust({ settingSources: ['local'], strictMcpConfig: true }), true);
-  assert.equal(gate.queryNeedsTrust({ settingSources: [] }), true, '没开 strict 会起 .mcp.json 里的服务');
-  assert.equal(gate.queryNeedsTrust({ settingSources: ['user'], strictMcpConfig: true }), false);
-  assert.equal(gate.queryNeedsTrust({ settingSources: [], strictMcpConfig: true }), false);
+test('开发包会话:不分设置来源与 strict,工作目录未信任一律拒绝;CC-GUI 自有目录放行(主会话定稿补充第 1 条)', () => {
+  assert.equal(gate.queryNeedsTrust, undefined, '按设置来源放行的旧判定已删除');
   const ws = path.join(root, 'ws-q');
   fs.mkdirSync(ws);
   let called = null;
-  assert.throws(() => gate.cliQuery({ prompt: 'x', options: { cwd: ws } }, (p) => { called = p; }), (e) => e.code === 'WORKSPACE_NOT_TRUSTED');
+  const impl = (p) => { called = p; };
+  for (const options of [{}, { settingSources: ['user', 'project', 'local'] }, { settingSources: ['user'], strictMcpConfig: true }, { settingSources: [], strictMcpConfig: true, mcpServers: {} }]) {
+    assert.throws(() => gate.cliQuery({ prompt: 'x', options: { ...options, cwd: ws } }, impl), (e) => e.code === 'WORKSPACE_NOT_TRUSTED' && e.status === 403, JSON.stringify(options));
+  }
   assert.equal(called, null, '被拒时不调开发包');
-  gate.cliQuery({ prompt: 'x', options: { cwd: ws, settingSources: [], strictMcpConfig: true } }, (p) => { called = p; });
-  assert.equal(called.options.cwd, ws);
+  // 不给 cwd:落到 CC-GUI 自有空目录(属自有目录,放行)
+  gate.cliQuery({ prompt: 'x', options: { settingSources: [], strictMcpConfig: true } }, impl);
+  assert.equal(called.options.cwd, gate.ownEmptyDir());
+  assert.equal(gate.isOwnDir(called.options.cwd), true);
+  // 子进程方式同一规则
+  assert.throws(() => gate.cliSpawnOptions({ cwd: ws }), (e) => e.code === 'WORKSPACE_NOT_TRUSTED');
+  assert.equal(gate.cliSpawnOptions({}).cwd, gate.ownEmptyDir());
 });

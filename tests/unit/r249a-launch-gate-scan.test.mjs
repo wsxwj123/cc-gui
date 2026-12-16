@@ -74,6 +74,25 @@ test('claudeCommand / claudeExecSpec 的调用点:只许 --version / --help,或�
   for (const [rel, re] of Object.entries(reviewed)) if (re) assert.match(src(rel), re, rel);
 });
 
+test('开发包会话不分设置来源一律检查工作目录(主会话定稿补充第 1 条:没有按设置来源或 strict 放行的分支)', () => {
+  const lg = src('services/launch-gate.js');
+  assert.doesNotMatch(lg, /queryNeedsTrust/);
+  assert.match(lg, /export function cliQuery\(params, queryImpl = sdkQuery\) \{\n\s*const options = \{ \.\.\.\(params\?\.options \|\| \{\}\) \};\n\s*if \(!options\.cwd\) options\.cwd = ownEmptyDir\(\);\n\s*assertCliCwd\(options\.cwd\);\n\s*return queryImpl\(/);
+});
+
+test('要在工作区里起内部进程的入口先过异步信任判定(未信任回 403,不起进程)', () => {
+  const sh = files.find((f) => f.rel === 'routes/session-history.js')?.code || '';
+  const probe = sh.slice(sh.indexOf('async function probeRewind('));
+  assert.ok(probe.indexOf('await workspaceTrustGate(probeCwd)') > 0 && probe.indexOf('await workspaceTrustGate(probeCwd)') < probe.indexOf('probeGate.probe('), '回退校验进程');
+  const fr = files.find((f) => f.rel === 'routes/file-rewind.js')?.code || '';
+  const ex = fr.slice(fr.indexOf('async function withExecutor('));
+  assert.ok(ex.indexOf('await d.trustGate(cwd)') > 0 && ex.indexOf('await d.trustGate(cwd)') < ex.indexOf('d.sideRewind('), '文件还原的续接进程');
+});
+
+test('起命令行的子进程不以家目录为工作目录(家目录未必已信任;不需要工作区的放到 CC-GUI 自有空目录)', () => {
+  assert.deepEqual(hits(/\bclaudeSpawn\([^;]*?\bcwd:\s*(homedir\(\)|os\.homedir\(\)|HOME)\b/, []), []);
+});
+
 test('不给工作目录的命令行一律落到 CC-GUI 自有空目录', () => {
   const lg = src('services/launch-gate.js');
   assert.match(lg, /export function cliSpawnOptions\(opts\) \{[\s\S]*?if \(!o\.cwd\) o\.cwd = ownEmptyDir\(\);[\s\S]*?assertCliCwd\(o\.cwd\);/);

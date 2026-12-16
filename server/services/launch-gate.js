@@ -1,7 +1,10 @@
 // r249a 起命令行与起 git 的统一入口(方案 1.2 与主会话定稿补充第 1 条)。
 // · 命令行:开发包会话(cliQuery)、子进程(cliSpawnOptions,由 chat.js 的 claudeSpawn 调)、伪终端(assertCliCwd)一律要求工作目录
-//   已信任或属 CC-GUI 自有目录;不给工作目录的一律放到 CC-GUI 自有空目录起,不在后端当前目录或家目录起。唯一例外是信任探测子命令
+//   已信任或属 CC-GUI 自有目录,不分设置来源与 strictMcpConfig(主会话定稿补充第 1 条:标记实验没覆盖 git 过滤器,未信任目录里
+//   一律不起);不给工作目录的一律放到 CC-GUI 自有空目录起,不在后端当前目录或家目录起。唯一例外是信任探测子命令
 //   `workspace-trust --json`,由 workspace-trust.js 直接起(2.1.341 起它不执行目录里的东西)。
+// · 这里的检查是同步的,只认本次运行已判定过的结果(isTrustedSync)。要在工作区里起内部进程的调用方(回退校验、文件还原的续接
+//   进程)先 await workspaceTrustGate(cwd):未信任时回 403,已信任时顺带把判定写进缓存,同步检查随之放行。
 // · git:gitIn(cwd, args)。不执行仓库配置(fsmonitor、过滤器、diff 驱动)的只读子命令随时可跑,其余要求工作区已信任。
 // tests/unit/r249a-launch-gate-scan.test.mjs 扫描绕过这两个入口的直接调用。
 import fs from 'node:fs';
@@ -50,19 +53,11 @@ export function assertCliCwd(cwd) {
   throw notTrustedError(cwd);
 }
 
-// 会话会读工作区内容(project / local 设置来源,或没给设置来源;没开 strictMcpConfig 时还会起 .mcp.json 里的服务)才要求已信任。
-// 不加载设置且 strict 的内部进程(回退探测、文件回退)不读工作区配置,照方案放行。
-export function queryNeedsTrust(options) {
-  const src = options?.settingSources;
-  const loadsWorkspace = !Array.isArray(src) || src.includes('project') || src.includes('local');
-  return loadsWorkspace || options?.strictMcpConfig !== true;
-}
-
-/** 开发包会话的统一入口:没给 cwd 时放到 CC-GUI 自有空目录。 */
+/** 开发包会话的统一入口:没给 cwd 时放到 CC-GUI 自有空目录;工作目录未信任且不属 CC-GUI 自有目录时抛 WORKSPACE_NOT_TRUSTED。 */
 export function cliQuery(params, queryImpl = sdkQuery) {
   const options = { ...(params?.options || {}) };
   if (!options.cwd) options.cwd = ownEmptyDir();
-  if (queryNeedsTrust(options)) assertCliCwd(options.cwd);
+  assertCliCwd(options.cwd);
   return queryImpl({ ...params, options });
 }
 

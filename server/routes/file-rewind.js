@@ -20,6 +20,7 @@ import { branchFilter, isPromptLine } from '../utils/session-branch.js';
 import { isRefId } from '../utils/message-anchor.js';
 import { withSessionOp } from '../services/session-op-lock.js';
 import { withSideRewind, isCheckpointMissingText, SIDE_REWIND_TIMEOUT_MS } from '../services/native-file-rewind.js';
+import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { listFileCheckpoints, planFileRestore, applyFileRestore } from '../services/file-history-restore.js';
 import { rewindFilesOnLiveSlot, rewindProbeLaunch, LIVE_REWIND_TIMEOUT_MS } from './chat.js';
 import { safeId } from './sessions.js';
@@ -45,6 +46,7 @@ const DEFAULT_DEPS = Object.freeze({
   liveRewind: (sessionId, messageUuid, opts) => rewindFilesOnLiveSlot(sessionId, messageUuid, opts),
   sideRewind: withSideRewind,
   sideLaunch: rewindProbeLaunch,
+  trustGate: workspaceTrustGate, // r249a:起续接进程前的工作区信任判定
   liveTimeoutMs: LIVE_REWIND_TIMEOUT_MS,
   sideTimeoutMs: SIDE_REWIND_TIMEOUT_MS,
 });
@@ -114,6 +116,10 @@ async function withExecutor(d, { sessionId, messageUuid, cwd }, flow) {
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) {
     return { failed: { ok: false, kind: 'failed', reason: 'spawn', error: '会话记录里没有工作目录', partial: false } };
   }
+  // r249a:续接进程在会话工作目录里起命令行(还原的是这个工作区里的文件);工作区未信任时不起,回 403。已信任时这一步顺带
+  // 把判定写进缓存,起进程的同步检查(launch-gate.js)随之放行。常驻进程那条路不起新进程,不在这里判。
+  const deny = await d.trustGate(cwd);
+  if (deny) return http(deny.status, deny.body);
   const { env, claudePath } = d.sideLaunch();
   const side = await d.sideRewind({ sessionId, cwd, env, claudePath, timeoutMs: d.sideTimeoutMs },
     (rewind) => flow((dryRun) => rewind(messageUuid, { dryRun })));
@@ -208,6 +214,7 @@ async function restoreFileLocked(d, { sessionId, file, messageUuid, target }) {
     return errorHttp(planned);
   }
   const pv = await withExecutor(d, { sessionId, messageUuid, cwd: cwdFromHead(read.records) }, restorePreviewFlow);
+  if (pv.http) return pv; // r249a:工作区未信任(403)
   if (pv.busy) {
     logOp('restore-file', sessionId, REWIND_BUSY.code);
     return errorHttp(REWIND_BUSY);
