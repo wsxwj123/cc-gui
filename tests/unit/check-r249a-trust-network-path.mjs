@@ -1,6 +1,7 @@
 // r249a:信任判定自己挡住 Windows 网络共享形态(两个反斜杠开头、两个斜杠开头、长路径 UNC 前缀)。trustOf、isWorkspaceTrusted、
 // isTrustedSync 最前面按 isWindowsNetworkPath 判断,遇这种形态直接按未信任返回:不 stat、不取真实路径、不起探测进程(三样都会连到
 // 路径里的主机)。非 Windows 上注入 platform:'win32' 覆盖这条路。
+// 非绝对路径(相对路径、空串、非字符串;Windows 上不带盘符的写法)同样在最前面挡住(安全审查建议 1,远程控制的信任判定排在路径门禁之前)。
 // 隔离家目录;PATH 最前面放一个记录每次调用的假 claude(--version 报 2.1.341,workspace-trust --json 一律报已信任):判定若漏挡,
 // 就会调到它并得出「已信任」。
 // 用 node:test 写;直接 `node tests/unit/check-r249a-trust-network-path.mjs` 运行,任一用例失败时退出码为 1。
@@ -59,4 +60,29 @@ test('夹具自检:同一个目录按本机形态判定时会调到假 claude �
   assert.equal(info.trusted, true);
   assert.equal(info.source, 'native');
   assert.ok(calls().some((c) => c.startsWith('workspace-trust')), JSON.stringify(calls()));
+});
+
+test('非绝对路径(相对路径、空串、非字符串;Windows 上不带盘符的写法):按未信任返回,不 stat、不起探测,假 claude 调用 0 次', async () => {
+  const prev = process.cwd();
+  // 后端工作目录切到夹具根:'ws' 相对它就是真实存在、上一条已判为信任的目录 —— 漏挡就会取到真实路径、起假 claude 或命中缓存
+  process.chdir(root);
+  try {
+    const before = calls().length;
+    for (const p of ['ws', './ws', 'ws/../ws', '.', '', undefined, null, 42]) {
+      assert.equal((await wt.trustOf(p)).trusted, false, String(p));
+      assert.equal((await wt.trustOf(p, { fresh: true })).trusted, false, String(p));
+      assert.equal(await wt.isWorkspaceTrusted(p), false, String(p));
+      assert.equal(wt.isTrustedSync(p), false, String(p));
+    }
+    // Windows 只认带盘符的绝对路径:相对、盘符相对、不带盘符的根路径,以及本机真实存在的 POSIX 绝对路径都不判
+    for (const p of ['ws', `.${bs}ws`, `${bs}ws`, 'C:ws', WS]) {
+      assert.equal((await wt.trustOf(p, W32)).trusted, false, p);
+      assert.equal(await wt.isWorkspaceTrusted(p, W32), false, p);
+      assert.equal(wt.isTrustedSync(p, W32), false, p);
+    }
+    await assert.rejects(wt.trustWorkspace('ws'), (e) => e.code === 'UNRESOLVED' && e.status === 400);
+    assert.equal(calls().length, before, `判定起了命令行:${JSON.stringify(calls().slice(before))}`);
+  } finally {
+    process.chdir(prev);
+  }
 });

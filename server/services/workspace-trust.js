@@ -134,11 +134,15 @@ async function compute(directory) {
 
 // Windows 网络共享形态(\\主机\共享、//主机/共享、\\?\UNC\…)的工作目录:判定一律按未信任,不 stat、不取真实路径、不起探测
 // 进程 —— 这三样都会连到路径里的主机。判定标准与各入口现用的 isWindowsNetworkPath 相同;入口漏判时由这里兜住。
+// 非绝对路径(含空串、非字符串)同样直接按未信任返回:相对路径会按后端进程的工作目录解析,在任意目录 stat、起探测
+// (r249a 安全审查建议 1;远程控制等入口的信任判定排在路径门禁之前,由这里挡住)。Windows 只认带盘符的绝对路径。
 // platform 可注入只为单测在非 Windows 上覆盖这条路。
-const networkUntrusted = (cwd) => ({
+const untrustedWithoutProbe = (cwd) => ({
   trusted: false, source: null, directory: String(cwd), root: String(cwd), isHome: false, rootIsHome: false, inGit: false,
   configPath: claudeConfigPath(), nativeCheck: 'failed',
 });
+const skipJudgment = (cwd, platform) => typeof cwd !== 'string' || isWindowsNetworkPath(cwd, platform)
+  || !(platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(cwd) : cwd.startsWith('/'));
 
 /**
  * 判定一个工作目录是否已信任。返回 { trusted, source, directory, root, isHome, rootIsHome, configPath, nativeCheck };
@@ -147,7 +151,7 @@ const networkUntrusted = (cwd) => ({
  * 其余 cwd 取不到真实路径或不是目录时抛错(调用方按未信任处理)。
  */
 export async function trustOf(cwd, { fresh = false, platform = process.platform } = {}) {
-  if (isWindowsNetworkPath(cwd, platform)) return networkUntrusted(cwd);
+  if (skipJudgment(cwd, platform)) return untrustedWithoutProbe(cwd);
   await loadTrustRecords();
   const directory = await realpathNative(String(cwd));
   if (!(await fsp.stat(directory)).isDirectory()) throw new Error('not a directory');
@@ -164,13 +168,13 @@ export async function trustOf(cwd, { fresh = false, platform = process.platform 
 
 /** 已信任 → true;未信任、Windows 网络共享形态或判定出错 → false。 */
 export async function isWorkspaceTrusted(cwd, { platform = process.platform } = {}) {
-  if (isWindowsNetworkPath(cwd, platform)) return false;
+  if (skipJudgment(cwd, platform)) return false;
   try { return (await trustOf(cwd, { platform })).trusted; } catch { return false; }
 }
 
 /** 同步版(只看本次运行已知的结果:缓存、快照、家目录本次运行),给起进程的统一入口兜底用;不起子命令。 */
 export function isTrustedSync(cwd, { platform = process.platform } = {}) {
-  if (isWindowsNetworkPath(cwd, platform)) return false; // 网络共享形态:不取真实路径(会连到路径里的主机)
+  if (skipJudgment(cwd, platform)) return false; // 网络共享形态与非绝对路径:不取真实路径
   let directory;
   try { directory = fs.realpathSync.native(String(cwd)); } catch { return false; }
   const k = trustKey(directory);
@@ -374,7 +378,7 @@ export function setTrustEntry(obj, root) {
  */
 export async function trustWorkspace(cwd, expectRoot, { configPath = claudeConfigPath() } = {}) {
   // Windows 网络共享形态:判定按未信任返回(不碰盘),这里不能接着把它记成 CC-GUI 的信任;路由的路径门禁已先拒绝,此处兜底
-  if (isWindowsNetworkPath(cwd)) throw new TrustError('UNRESOLVED', 400, '路径无法解析');
+  if (skipJudgment(cwd, process.platform)) throw new TrustError('UNRESOLVED', 400, '路径无法解析');
   // 先看配置读不读得出:读不出时不跑子命令(命令行遇到坏配置可能自行改写它),直接拒绝
   await readConfigObject(await configTarget(configPath)).then((r) => {
     if (r.obj.projects !== undefined && !isPlainObject(r.obj.projects)) throw new TrustError('CONFIG_UNREADABLE', 409, MESSAGES.CONFIG_UNREADABLE);
