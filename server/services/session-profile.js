@@ -10,12 +10,13 @@
 //   · 非空行(!line.trim())才计数;坏行计(JSON.parse 失败只在 head 收集时丢)
 //   · head = 前 N 条**可解析**记录(坏行不占名额)
 //   · tailRaw = 最后 N 条**非空原始行**(坏行占名额)——与 readTailWindow 逐字同口径
-//   · 行尾 \r 去掉(同 readline 的 crlfDelay:Infinity)
+//   · 只按 \n 切、行尾 \r 去掉(r242:与 readJsonlEdges 的 forEachLineNL 同口径;U+2028、U+2029、单独的 \r 不算换行)
 import { createHash } from 'crypto';
 import { open } from 'fs/promises';
 import { readBytesAt, readTailWindow, newLineBreaker } from '../utils/jsonl-parser.js';
 
-export const PROFILE_VERSION = 1;
+// r242 起为 2:断行改为只认 \n,含 U+2028 / U+2029 的会话行数与头尾窗口口径变了,旧画像一律重扫。
+export const PROFILE_VERSION = 2;
 
 const HEAD_SIZE = 40;      // 会话边窗口(head/tailRaw 各 40 条),= 今天的 edgeSize 40
 const HEAD10 = 10;         // listProjects 的 cwd10 只需要前 10 条可解析记录
@@ -55,17 +56,18 @@ async function eachLine(filePath, start, end, chunkBytes, onLine) {
       for (;;) {
         const br = breaker.next(p);
         if (!br) break;
-        // maybeAt:尾部字节不足以判定是不是被截断的 U+2028/U+2029 → [p, end) 整段留给下一块
-        if (br.maybeAt !== undefined) break;
-        if (onLine(region.subarray(p, br.at).toString('utf-8'), regionBase + p, regionBase + br.at) === false) { stopped = true; break; }
+        if (onLine(region.subarray(p, br.end).toString('utf-8'), regionBase + p, regionBase + br.at) === false) { stopped = true; break; }
         p = br.next;
       }
       if (stopped) return;
       pendingOff = regionBase + p;
       pending = p >= region.length ? Buffer.alloc(0) : Buffer.from(region.subarray(p));
     }
-    // 文件末没有断行符的尾段也算一行(与 readline 一样)
-    if (pending.length) onLine(pending.toString('utf-8'), pendingOff, -1);
+    // 文件末没有 \n 的尾段也算一行(同 forEachLineNL),行尾 \r 去掉
+    if (pending.length) {
+      const textEnd = pending[pending.length - 1] === 0x0D ? pending.length - 1 : pending.length;
+      onLine(pending.toString('utf-8', 0, textEnd), pendingOff, -1);
+    }
   } finally {
     await fh.close();
   }

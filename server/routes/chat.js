@@ -4,7 +4,7 @@ import { dirname, join as pathJoin, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, statSync, writeFileSync, unlinkSync, readdirSync, watch, existsSync, createReadStream } from 'node:fs';
 import { readFile, readdir, access } from 'node:fs/promises';
-import { createInterface } from 'node:readline';
+import { forEachLineNL } from '../utils/jsonl-parser.js';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { query, AbortError } from '@anthropic-ai/claude-agent-sdk';
@@ -6714,25 +6714,24 @@ export async function readHistoricalContextMeta(sessionId) {
   if (!file) return null;
   let cwd = '';
   let model = null;
-  let failed = false;
   const stream = createReadStream(file, { encoding: 'utf8' });
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
-  // readline 不替输入流兜 error:不接住的话,文件在探到之后被删 / 读失败会变成未处理的 error 事件。
-  stream.on('error', () => { failed = true; lines.close(); });
+  // 只按 \n 切(r242,同 jsonl-parser 与命令行:记录里的 U+2028 / U+2029 不切行)。文件在探到之后被删 / 读失败
+  // → forEachLineNL 拒绝 → 返回 null(它挂着 error 监听,不会变成未处理的 error 事件)。
   try {
-    for await (const line of lines) {
-      if (!line.trim()) continue;
+    await forEachLineNL(stream, (line) => {
+      if (!line.trim()) return;
       // 工作目录已经有了之后,只有 assistant 记录还可能改变结果;别的行不必解析(行里必有 "assistant" 字样才可能是)。
-      if (cwd && !line.includes('"assistant"')) continue;
+      if (cwd && !line.includes('"assistant"')) return;
       try {
         const record = JSON.parse(line);
         if (!cwd && typeof record?.cwd === 'string' && record.cwd) cwd = record.cwd;
         if (record?.type === 'assistant' && typeof record.message?.model === 'string'
           && record.message.model && !record.message.model.startsWith('<')) model = record.message.model;
       } catch {}
-    }
-  } catch { failed = true; }
-  if (failed) return null;
+    });
+  } catch {
+    return null;
+  }
   return { sessionId, projectHash, cwd, model };
 }
 
