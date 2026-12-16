@@ -6,7 +6,7 @@
 // · 这里的检查是同步的,只认本次运行已判定过的结果(isTrustedSync)。要在工作区里起内部进程的调用方(回退校验、文件还原的续接
 //   进程)先 await workspaceTrustGate(cwd):未信任时回 403,已信任时顺带把判定写进缓存,同步检查随之放行。
 // · git:gitIn(cwd, args)。不执行仓库配置(fsmonitor、过滤器、diff 驱动)的只读子命令随时可跑,其余要求工作区已信任。
-// tests/unit/r249a-launch-gate-scan.test.mjs 扫描绕过这两个入口的直接调用。
+// tests/unit/check-r249a-launch-gate-scan.mjs 扫描绕过这两个入口的直接调用。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

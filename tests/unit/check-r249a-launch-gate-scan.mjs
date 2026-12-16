@@ -1,6 +1,7 @@
 // r249a:扫描 server/ 下绕过统一入口起命令行或起 git 的直接调用(排除 *.local.*)。
 // 起命令行统一经 services/launch-gate.js(cliQuery / cliSpawnOptions / assertCliCwd);起 git 统一经 gitIn。
 // 唯一例外:services/workspace-trust.js 直接起信任探测子命令 `workspace-trust --json`(2.1.341 起不执行目录里的东西)与 `--version`。
+// 用 node:test 写;直接 `node tests/unit/check-r249a-launch-gate-scan.mjs` 运行,任一用例失败时退出码为 1(与其他 check-*.mjs 一致)。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

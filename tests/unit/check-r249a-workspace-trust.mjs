@@ -1,5 +1,6 @@
 // r249a 信任模块单测:写命令行配置(锁、临时文件 + rename、链接保留、不是 JSON、不存在)、expectRoot 不符、版本门槛与 git 安全子命令。
 // 家目录指向临时目录(在导入被测模块之前设好),不碰真实 ~/.claude.json。
+// 用 node:test 写;直接 `node tests/unit/check-r249a-workspace-trust.mjs` 运行,任一用例失败时退出码为 1(与其他 check-*.mjs 一致)。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
