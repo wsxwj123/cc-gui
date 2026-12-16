@@ -31,7 +31,8 @@ assert.equal(isAuditStreakReason(null), false);
 assert.equal(isAuditStreakReason({ reason: 'x' }), false);
 
 // ── 3. 文案与验收 texts.mjs 逐字一致 ──
-const app = readFileSync(join(root, 'client/src/App.jsx'), 'utf8');
+// r244:MessageList、DenialNotice、TaskNoticeRow 从 App.jsx 搬到 components/MessageList.jsx(主会话与子代理页面共用),两份源码拼起来查。
+const app = readFileSync(join(root, 'client/src/App.jsx'), 'utf8') + '\n' + readFileSync(join(root, 'client/src/components/MessageList.jsx'), 'utf8');
 const perm = readFileSync(join(root, 'client/src/components/PermissionPrompt.jsx'), 'utf8');
 // blocked:「已拒绝 <工具>(自动档审核):<原因>」—— 源码里分两段(原因为空时不带冒号)
 assert.equal(UI.denialBlocked('T', 'R'), '已拒绝 T（自动档审核）：R');
