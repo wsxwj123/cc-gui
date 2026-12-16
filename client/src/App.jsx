@@ -9673,10 +9673,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const s = getLocalSession();
       if (s?.sessionId && s?.projectHash) fetchMessagesForTab(s.sessionId, s.projectHash, { silent: true });
       // 接口 3.1.4:成功句后接文件这一步的结果句(已还原 / 未改动;有跳过的文件时带跳过句)。
-      // r246(R245-1):回到的是第一个检查点(会话转成了新草稿)→ 用提示条写明新建了会话,文件结果句照旧接在后面
-      // (与消息菜单回退到第一条的提示同一种显示);其余照旧弹结果框。
-      if (cpReset) setProviderSwitchNotice({ text: CHECKPOINT_FIRST_RESTORED + fr.fileNote });
-      else confirmDialog(CHECKPOINT_RESTORED_PREFIX + fr.fileNote);
+      // r246(R245-1):回到的是第一个检查点(会话转成了新草稿)→ 同一个结果框把开头句换成写明已新建会话、原会话保留的那句,
+      // 文件结果句照旧接在后面;其余检查点开头句不变。结果框要用户点掉,长句看得完,也不会留到别的会话上。
+      confirmDialog((cpReset ? CHECKPOINT_FIRST_RESTORED : CHECKPOINT_RESTORED_PREFIX) + fr.fileNote);
       return true;
     } catch (err) {
       confirmDialog('恢复失败：' + err.message);
