@@ -509,43 +509,50 @@ export async function readSidecarCwd(projectDir) {
 /**
  * 登记的完整路径。newestSessionFiles():按修改时间新 → 旧排好的会话文件名(只在没有 .cgui-meta.json 时调用);
  * cwdOfSession(文件名):该会话记录开头的 cwd(取不到为 null,出错按取不到)。
- * 返回 { cwd, sidecarCwd, addedAt, sessionFile }:sidecarCwd、addedAt 只在登记来自 .cgui-meta.json 时非空(addedAt 见 readSidecarMeta);
- * sessionFile 只在登记来自会话记录时非空,是提供 cwd 的那个会话文件名(门禁取它的创建时间作登记时间)。
+ * 返回 { cwd, sidecarCwd, addedAt }:sidecarCwd、addedAt 只在登记来自 .cgui-meta.json 时非空(addedAt 见 readSidecarMeta)。
  */
 export async function registeredCwdOf(projectDir, { newestSessionFiles, cwdOfSession }) {
   const sidecar = await readSidecarMeta(projectDir);
-  if (sidecar) return { cwd: sidecar.cwd, sidecarCwd: sidecar.cwd, addedAt: sidecar.addedAt, sessionFile: null };
+  if (sidecar) return { cwd: sidecar.cwd, sidecarCwd: sidecar.cwd, addedAt: sidecar.addedAt };
   for (const f of (await newestSessionFiles()).slice(0, REGISTERED_CWD_PROBE_MAX)) {
     let cwd = null;
     try { cwd = await cwdOfSession(f); } catch { /* 读不了的记录跳过 */ }
-    if (typeof cwd === 'string' && cwd) return { cwd, sidecarCwd: null, addedAt: null, sessionFile: f };
+    if (typeof cwd === 'string' && cwd) return { cwd, sidecarCwd: null, addedAt: null };
   }
-  return { cwd: null, sidecarCwd: null, addedAt: null, sessionFile: null };
+  return { cwd: null, sidecarCwd: null, addedAt: null };
+}
+
+// 登记目录(projects/<目录名>)本身的创建时间(门禁第 ④ 条,按会话记录登记时用):只认 lstat 的 birthtimeMs;取不到(0、不是有限数、
+// lstat 失败)时 null、不放行,不退用 ctimeMs:目录的 ctime 每次增删会话文件都会变(开发交回后定案第 1 条)。
+async function registeredDirCreatedAtMs(projectDir, lstatOf) {
+  try {
+    const st = await lstatOf(projectDir);
+    return Number.isFinite(st?.birthtimeMs) && st.birthtimeMs > 0 ? st.birthtimeMs : null;
+  } catch {
+    return null;
+  }
 }
 
 // 门禁用:直接读盘取登记的完整路径与登记时间 { cwd, registeredAtMs }(列工作区走画像缓存;门禁这一支只在上级本身是链接时才走到,
-// 不接缓存)。登记时间:来自 .cgui-meta.json 的取它的 addedAt;来自会话记录的取提供 cwd 的那个会话文件的创建时间;取不到 null。
-async function registeredRecordOnDisk(projectDir) {
-  const createdAt = new Map(); // 会话文件名 → 创建时间
-  const { cwd, sidecarCwd, addedAt, sessionFile } = await registeredCwdOf(projectDir, {
+// 不接缓存)。登记时间:来自 .cgui-meta.json 的取它的 addedAt;来自会话记录的取登记目录本身的创建时间(registeredDirCreatedAtMs),
+// 不取会话文件的:换成链接之后在该路径新起的会话会成为修改时间最新、提供 cwd 的那份,而登记目录不晚于其中任何会话文件创建,
+// 也不受「只看最新 REGISTERED_CWD_PROBE_MAX 个」的限制。取不到 null。lstatOf 同门禁(单测可注入)。
+async function registeredRecordOnDisk(projectDir, lstatOf) {
+  const { cwd, sidecarCwd, addedAt } = await registeredCwdOf(projectDir, {
     newestSessionFiles: async () => {
       let names = [];
       try { names = (await readdirPromise(projectDir)).filter((f) => f.endsWith('.jsonl')); } catch { /* 读不了按没有会话 */ }
       const timed = [];
       for (const f of names) {
-        try {
-          const st = await statPromise(join(projectDir, f));
-          timed.push({ f, t: st.mtimeMs });
-          createdAt.set(f, createdAtMs(st));
-        } catch { /* 跳过 */ }
+        try { timed.push({ f, t: (await statPromise(join(projectDir, f))).mtimeMs }); } catch { /* 跳过 */ }
       }
       return timed.sort((a, b) => b.t - a.t).map((x) => x.f);
     },
     cwdOfSession: async (f) => (await parseJsonl(join(projectDir, f), { limit: 10 }))
       .find((r) => typeof r?.cwd === 'string' && r.cwd)?.cwd || null,
   });
-  const registeredAtMs = sidecarCwd ? addedAt : (sessionFile ? createdAt.get(sessionFile) ?? null : null);
-  return { cwd, registeredAtMs };
+  if (sidecarCwd) return { cwd, registeredAtMs: addedAt };
+  return { cwd, registeredAtMs: cwd ? await registeredDirCreatedAtMs(projectDir, lstatOf) : null };
 }
 
 /**
@@ -633,8 +640,9 @@ export async function checkWorkspacePath(input, {
   //      不完全相同(只差大小写或 Unicode 归一)时,再对两个路径各 lstat 一次,设备号与 inode 都相同才算对上:区分大小写或区分归一的卷上,
   //      与登记目录只差写法的兄弟链接是另一个目录项,不能冒用登记(复审建议 1);
   //   ④ 链接本身的创建时间(lstat 的 birthtimeMs,取不到用 ctimeMs)不晚于登记时间(.cgui-meta.json 的 addedAt;按会话记录登记的取
-  //      该会话文件的创建时间),按毫秒比:挡住「先登记真实目录、之后仓库把它换成链接」(复审重要 1;git 不保留时间戳,拉取下来的链接
-  //      总是新建的)。已知局限:能保留创建时间的解包方式可把链接时间往前拨;合法的「先登记、后把目录搬走换成链接」也被拒(同本轮之前,403)。
+  //      登记目录 projects/<目录名> 本身的创建时间,只认 birthtimeMs、取不到不放行,见 registeredDirCreatedAtMs),按毫秒比:
+  //      挡住「先登记真实目录、之后仓库把它换成链接」(复审重要 1;git 不保留时间戳,拉取下来的链接总是新建的)。已知局限:能保留
+  //      创建时间的解包方式可把链接时间往前拨;合法的「先登记、后把目录搬走换成链接」也被拒(同本轮之前,403)。
   const exactForm = (p) => pathModule.resolve(platform === 'win32' ? stripWin32LongPrefix(p) : p);
   const foldForm = (s) => (platform === 'darwin' ? s.normalize('NFC') : s);
   // 目录项身份「设备号:inode」;按 bigint 读,免得 Windows 上 64 位的文件号转成数字丢精度;inode 为 0(文件系统不提供)按取不到。
@@ -671,7 +679,7 @@ export async function checkWorkspacePath(input, {
     const linkCreatedAt = createdAtMs(own);
     if (linkCreatedAt === null) return 'SKIP';
     for (const name of names) {
-      const rec = await settleWithin(() => registeredRecordOnDisk(join(projectsDir, name)), left());
+      const rec = await settleWithin(() => registeredRecordOnDisk(join(projectsDir, name), lstatOf), left());
       if (rec === REALPATH_TIMED_OUT) return 'TIMEOUT';
       if (typeof rec?.cwd !== 'string' || !pathModule.isAbsolute(rec.cwd)) continue;
       const same = await sameRegisteredPath(rec.cwd, cur);

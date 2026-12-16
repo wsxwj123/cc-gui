@@ -143,6 +143,28 @@ await check('④ 先登记真实目录、之后换成指向家目录外目录的
     assert.deepEqual(await g(path.join(s, 's.txt')), { ok: true, real: path.join(OUT, 's.txt'), lexical: path.join(s, 's.txt') });
   }
 });
+await check('④ 按会话记录登记的取登记目录本身的创建时间:换成链接后在登记目录里新写一份开头 cwd 等于链接路径的会话,读与新建仍 403;先有链接再建登记目录放行;登记目录取不到创建时间 403、不退用 ctimeMs(开发交回后定案第 1 条)', async () => {
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const OUT = mk(path.join(TMP, 'out5')); fs.writeFileSync(path.join(OUT, 's.txt'), 's');
+  // 先建登记目录与会话(真实目录),隔 30 毫秒换成链接,再隔 30 毫秒在登记目录里新写一份开头 cwd 等于链接路径的会话(修改时间最新的那份)
+  const S3 = mk(path.join(TMP, 'swap-session-later')); const d3 = registerWithSession(S3);
+  await wait(30);
+  fs.rmSync(S3, { recursive: true }); fs.symlinkSync(OUT, S3);
+  await wait(30);
+  fs.writeFileSync(path.join(d3, 'b.jsonl'), `${JSON.stringify({ type: 'user', cwd: S3, sessionId: 'b' })}\n`);
+  denied(await g(path.join(S3, 's.txt')), 403, 'LINK_OUTSIDE', M.link);
+  denied(await g(path.join(S3, 'new.txt'), { mustExist: false }), 403, 'LINK_OUTSIDE', M.link);
+  // 先有链接、隔 30 毫秒再建登记目录与会话:放行
+  const PRE3 = path.join(TMP, 'pre-session-dir'); fs.symlinkSync(OUT, PRE3);
+  await wait(30);
+  const d4 = registerWithSession(PRE3);
+  assert.deepEqual(await g(path.join(PRE3, 's.txt')), { ok: true, real: path.join(OUT, 's.txt'), lexical: path.join(PRE3, 's.txt') });
+  // 同一份登记,注入的 lstat 让登记目录的 birthtimeMs 取不到(0、NaN、没有):403;ctimeMs 给成很晚也不退用它
+  for (const birthtimeMs of [0, NaN, undefined]) {
+    const lstatOf = async (p, o) => (p === d4 ? { birthtimeMs, ctimeMs: Date.now() + 1e9, isSymbolicLink: () => false } : fsp.lstat(p, o));
+    denied(await g(path.join(PRE3, 's.txt'), { lstatOf }), 403, 'LINK_OUTSIDE', M.link);
+  }
+});
 await check('② 登记记录与链接路径只差大小写或 Unicode 归一:区分大小写、区分归一的卷上冒名的兄弟链接 403;不区分的卷上是同一目录项放行(复审建议 1)', async () => {
   const P3 = mk(path.join(TMP, 'projects-cs'));
   const NFC_E = String.fromCharCode(0xe9); const ACUTE = String.fromCharCode(0x301);
