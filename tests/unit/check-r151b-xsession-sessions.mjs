@@ -3,12 +3,13 @@
 // 临时 HOME(工作区放在 os.tmpdir() 下,不在 /tmp,侧栏列表认得);SDK 换成替身,不起 claude 进程;端口在 6800–6899 里挑。
 // node tests/unit/check-r151b-xsession-sessions.mjs
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, utimesSync, chmodSync } from 'node:fs';
+import { readdirSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, utimesSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import net from 'node:net';
 import { registerR151bSdkStub } from './helpers/r151b-sdk-stub.mjs';
+import { pretrustInProcess } from './helpers/pretrust.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'cgui-r151b-xsess-')));
 const HOME = join(TMP, 'home');
@@ -129,6 +130,8 @@ try {
   const { default: xsRoutes } = await import('../../server/routes/xsession.js');
   const reader = await import('../../server/services/session-reader.js');
   const chat = await import('../../server/routes/chat.js');
+  // r249a:夹具工作区(WS 下的每个 proj-*)事先记成已信任,否则 /api/chat 起回合回 403 WORKSPACE_NOT_TRUSTED
+  await pretrustInProcess(readdirSync(WS).map((d) => join(WS, d)));
   const app = express();
   app.use(express.json());
   app.use('/api', xsRoutes);
