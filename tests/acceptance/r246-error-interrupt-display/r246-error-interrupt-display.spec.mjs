@@ -269,6 +269,9 @@ test('B14 复现 检查点下拉选第一个检查点_确认框多一行说明_�
   expect(await linesOf(d), '确认框应有第一条提问的说明行').toContain(TXT.firstLine);
   await clickBtn(d, '回到这里');
   await expectSeen(page, TXT.doneCheckpoint, '回到检查点完成提示');
+  // 主会话 2026-12-16 补:回到检查点的结果框(与第二个检查点相同的那种)要先点掉,才能操作侧栏;完成提示已在上一句核对过。
+  await confirmIfDialog(page);
+  await expect(dialogLoc(page), '结果框点掉后应关闭').toBeHidden({ timeout: 20_000 });
   await originalStillThere(page, ctx, ms[1], ms[0], '回到检查点');
 });
 
