@@ -15,6 +15,7 @@ fs.mkdirSync(HOME, { recursive: true });
 process.env.HOME = HOME;
 process.env.USERPROFILE = HOME;
 delete process.env.CLAUDE_CONFIG_DIR;
+// 先清掉外部环境可能带进来的值(本机终端环境就带着它),下面断言探测拿到的 1 只能来自探测自己的设置
 delete process.env.NoDefaultCurrentDirectoryInExePath;
 const BIN = path.join(root, 'bin');
 fs.mkdirSync(BIN);
@@ -32,7 +33,8 @@ fs.writeFileSync(path.join(BIN, 'claude'), [
 process.env.PATH = `${BIN}${path.delimiter}${process.env.PATH || ''}`;
 
 const wt = await import('../../server/services/workspace-trust.js');
-// 本机终端环境带着这个变量,导入 workspace-trust.js 之后它又出现在 process.env 里(来源未查明),导入后再删一次,确保探测拿到的值只能来自探测自己的设置
+// 导入后端模块后,外部环境带进来的值可能重新出现在 process.env 里,这里再清一次;用例最后断言探测前后后端自身环境都没有它
+// (probeNative 只往 cleanChildEnv() 复制出的子进程环境里加这一项,不改后端自身环境)
 delete process.env.NoDefaultCurrentDirectoryInExePath;
 
 test('信任探测:在被判定的目录里起,环境带 NoDefaultCurrentDirectoryInExePath=1;后端自己的环境不受影响', async () => {
