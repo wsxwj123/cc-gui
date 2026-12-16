@@ -46,3 +46,60 @@ export function dropLocalNoticesOf(list, ownerKeys) {
   const next = list.filter((m) => !(isLocalNotice(m) && keys.includes(m.ownerKey)));
   return next.length === list.length ? list : next;
 }
+
+// ── r246(A4):本地提示按会话暂存 ─────────────────────────────────────────────────────────────
+// 切会话的 effect 为防串会话清掉本地条目,本地提示又没有历史孪生,切回后就看不出那一轮为什么失败。与 r118 用户气泡暂存
+// (localUserStash.js)同构:模块级 Map(分屏两个窗格是 SessionDetail 的两个实例,组件 state 正是被清的那份),键严格等于
+// queueKeyFor(session)。只在内存里,刷新页面后不保留。撤销点(调用方):同一会话新起一轮、/clear 归档旧会话、回退裁掉记录
+// 时清除;草稿拿到真编号时改键。
+const NOTICE_STASH_KEYS = 8;      // 只留最近 8 个会话键(Map 保插入序 = 天然 LRU)
+const NOTICE_STASH_PER_KEY = 10;  // 每个会话键最多 10 条,超出丢最旧的
+const noticeStash = new Map();
+
+/** 存入:只收本地提示;按 uuid 合并(同一会话反复切走只留一份,同 uuid 以新到的为准)。 */
+export function stashLocalNotices(key, entries) {
+  const add = (Array.isArray(entries) ? entries : []).filter(isLocalNotice);
+  if (!key || !add.length) return;
+  const byUuid = new Map((noticeStash.get(key) || []).map((m) => [m.uuid, m]));
+  for (const m of add) { byUuid.delete(m.uuid); byUuid.set(m.uuid, m); }
+  noticeStash.delete(key);          // 重新插入,刷新它的 LRU 位置
+  noticeStash.set(key, [...byUuid.values()].slice(-NOTICE_STASH_PER_KEY));
+  while (noticeStash.size > NOTICE_STASH_KEYS) noticeStash.delete(noticeStash.keys().next().value);
+}
+
+/** 取出某会话的暂存。不清掉:分屏两个窗格看同一会话时各自都要拿得到;补回按 uuid 去重,反复调用结果不变。 */
+export function stashedLocalNotices(key) {
+  return (key && noticeStash.get(key)) || [];
+}
+
+/** 清除(一个键或键数组;空键忽略)。 */
+export function dropStashedLocalNotices(keys) {
+  for (const k of (Array.isArray(keys) ? keys : [keys])) if (k) noticeStash.delete(k);
+}
+
+/** 改键:草稿拿到真编号时,草稿键下的暂存并到真编号下(条目的 ownerKey 同步改挂)。 */
+export function migrateLocalNoticeStash(fromKey, toKey) {
+  if (!fromKey || !toKey || fromKey === toKey) return;
+  const entries = noticeStash.get(fromKey);
+  noticeStash.delete(fromKey);
+  if (entries?.length) stashLocalNotices(toKey, entries.map((m) => (m.ownerKey === fromKey ? { ...m, ownerKey: toKey } : m)));
+}
+
+/**
+ * 切回时该补回的暂存提示:当前列表里还没有同 uuid 的,且历史里没有晚于提示时刻的用户提问(打断标记不算提问)——
+ * 历史里已有更晚的提问,说明之后已有新一轮,旧提示再补就画在新一轮之后了。提示时刻取不到的不补(判不准就不画)。
+ */
+export function restorableLocalNotices(stashed, messages, present = []) {
+  const have = new Set((Array.isArray(present) ? present : []).map((m) => m?.uuid).filter(Boolean));
+  let latestPromptTs = null;
+  for (const m of (Array.isArray(messages) ? messages : [])) {
+    if (m?.type !== 'user' || isInterruptMarker(m)) continue;
+    const t = Date.parse(m.timestamp);
+    if (Number.isFinite(t) && (latestPromptTs === null || t > latestPromptTs)) latestPromptTs = t;
+  }
+  return (Array.isArray(stashed) ? stashed : []).filter((m) => {
+    if (!m?.uuid || have.has(m.uuid)) return false;
+    const t = Date.parse(m.timestamp);
+    return Number.isFinite(t) && (latestPromptTs === null || latestPromptTs <= t);
+  });
+}

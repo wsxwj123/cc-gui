@@ -230,7 +230,7 @@ import { PeerMessageBubble } from './components/PeerMessageBubble.jsx';
 import { XsInboundSelect, XsInboundNotice, XsPausedBanner } from './components/XsSessionControls.jsx';
 import ApiErrorActions from './components/ApiErrorActions.jsx';
 import { deriveApiErrorUi, deriveHistoryApiErrorUi, shouldSkipLocalErrorBlock } from './utils/apiErrorActions.js';
-import { isLocalOnlyEntry, dropLocalNoticesOf } from './utils/localNotice.js';
+import { isLocalOnlyEntry, dropLocalNoticesOf, isLocalNotice, stashLocalNotices, stashedLocalNotices, dropStashedLocalNotices, migrateLocalNoticeStash, restorableLocalNotices } from './utils/localNotice.js';
 import { modelFallbackNoticeOf } from './utils/modelFallback.js';
 import { ModelFallbackNotice } from './components/ModelFallbackNotice.jsx';
 import { isChatStartTimeoutResponse, isChatStartTimeoutEvent, makeChatStartTimeoutNotice, appendChatStartTimeoutNotice } from './utils/chatStartTimeout.js';
@@ -5502,6 +5502,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const noticeOwnerKeys = [sessionQueueKey, selectedSession?.sessionId];
     // r178:不画用户气泡的新回合(隐藏续跑消息:工具局部重做、计划执行等)同样撤掉上一轮的本地提示;
     // 画气泡的发送在 pushBubble 里与气泡同一次更新撤。reattach 是接着同一回合,不撤。
+    // r246:切走时暂存的上一轮提示一并撤掉,切回时不再补回。
+    if (!reattachPid && hiddenUserMessage) dropStashedLocalNotices(noticeOwnerKeys);
     if (!reattachPid && hiddenUserMessage) setChatMessages((prev) => dropLocalNoticesOf(prev, noticeOwnerKeys));
 
     // 本次真正起流的 generation。必须在任何 await、updateStreaming(true) 和用户消息写入前
@@ -5639,6 +5641,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         attachments: meta?.attachments,
         displayText: meta?.displayText,
       };
+      dropStashedLocalNotices(noticeOwnerKeys); // r246:新一轮开始,切走时暂存的上一轮提示不再补回(窗格已切走也要撤)
       if (!paneStillOn(bubbleOwnerKey)) { stashUserBubbles(bubbleOwnerKey, [bubble]); return; }
       // r178:新一轮开始 → 撤掉本会话上一轮留下的本地提示(报错块 / 空回复提示 / 花费上限),
       // 否则新回合存盘后旧提示排到新回合后面,连续报错时两块叠在一起。
@@ -6381,6 +6384,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             setChatMessages([]);
             roundUuidsRef.current = new Set();   // r141:旧会话归档,它的 uuid 不得留到新会话
             dropUserStash(conversationResetFrom); // r118:旧会话归档,它的暂存气泡别在切回时被补回来
+            dropStashedLocalNotices(conversationResetFrom); // r246:旧会话的暂存提示同样作废
             dropRetained(conversationResetFrom); // r182:旧会话归档,它的留存副本一并删
             continue;
           }
@@ -6491,6 +6495,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               {
                 const _dk0 = _draftOwnerKey;
                 migrateUserStash(_dk0, event.session_id); // r118:draft 键下的用户气泡暂存随同改键
+                migrateLocalNoticeStash(_dk0, event.session_id); // r246:draft 键下的本地提示暂存随同改键
                 migrateRetained(_dk0, event.session_id); // r182:draft 键下的留存副本随同改键
                 setChatMessages((prev) => (prev.some((m) => m.ownerKey === _dk0)
                   ? prev.map((m) => (m.ownerKey === _dk0 ? { ...m, ownerKey: event.session_id } : m))
@@ -8892,6 +8897,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           ownerKey: leavingKey, streamOwnerKey: leavingOwnerKey,
         });
         if (leavingBubbles.length) stashUserBubbles(leavingKey, leavingBubbles);
+        // r246(A4):本地提示(❌ 报错块、⏳ 启动超时、⚠️ 空回复、花费上限、静默超时、✅ 完成提示)没有历史孪生,下一行清掉之后
+        // 切回就再也看不到 —— 同样按切走那个会话的键暂存,切回时由下面紧跟的 effect 补回。
+        const leavingNotices = chatMessagesRef.current.filter((m) => isLocalNotice(m)
+          && localEntryVisible({ ownerKey: m.ownerKey, streamOwnerKey: leavingOwnerKey, sessionQueueKey: leavingKey }));
+        if (leavingNotices.length) stashLocalNotices(leavingKey, leavingNotices);
         setChatMessages((prev) => prev.filter((m) => m.type === 'btw'));
         setStreamingText('');
         setStreamingThinking('');
@@ -8910,6 +8920,20 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       prevSessionRef.current = curr;
     }
   }, [selectedSession]);
+
+  // r246(A4):切回本会话后,把切走时暂存的本地提示补回对话末尾(判据见 localNotice.js restorableLocalNotices:历史里已有
+  // 晚于提示时刻的提问就不补)。必须定义在上面切会话 effect 之后:同一次提交里 effect 按定义顺序执行,那边先清、这边后补,
+  // 补回不会被同一次切换清掉。依赖 messages:切回时历史可能还没读到,读到后再判一次;按 uuid 去重,不会补两遍。
+  // ownerKey 钉成本会话键:渲染层既有门控(localEntryVisible)保证它不出现在别的会话,且不依赖流归属。
+  useEffect(() => {
+    if (!sessionQueueKey) return;
+    const stashed = stashedLocalNotices(sessionQueueKey);
+    if (!stashed.length) return;
+    setChatMessages((prev) => {
+      const add = restorableLocalNotices(stashed, messages, prev).map((m) => ({ ...m, ownerKey: sessionQueueKey }));
+      return add.length ? [...prev, ...add] : prev;
+    });
+  }, [messages, sessionQueueKey]);
 
   // r190:新会话首页的第一条消息在草稿挂上窗格时立即发出。首页 submit 只是把它存进草稿的待发
   // 队列再换窗格;原来真正发出要等后台状态轮询(上面 subscribeAgentsActive 那段)返回 + 50ms
@@ -9118,6 +9142,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const truncateUi = () => {
       // r118:回滚把尾部从 jsonl 裁掉了 —— 暂存里的副本已不代表现实,留着会在切回时被补回来。
       dropUserStash(queueKeyFor(sel));
+      dropStashedLocalNotices(queueKeyFor(sel)); // r246:裁掉记录后,暂存的本地提示同样不再代表现实
       // r182 / r188:回滚 / 编辑重发 → 只删停止时刻不早于被回退那条消息的留存副本(更早轮次留下的不动),
       // 并记墓碑。回合进行中回滚时,被中止那条流的半截已在等停止期间进表(停止时刻晚于截断点),在这里删掉;
       // 它若迟到才写表,起流时刻早于墓碑,会被拒收。
@@ -9617,6 +9642,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // r216:按编号裁剪成功(找到或本来就不在)→ 本地消息里这条的气泡及其后的本地内容去掉(旁问保留),并清掉该会话键的
       // 本地暂存气泡,做法同回退菜单(truncateUi)。只按 messageUuid 相等定位,没有相等的就不动。
       dropUserStash(rbKey);
+      dropStashedLocalNotices(rbKey); // r246:同上,暂存的本地提示一并作废
       setChatMessages((prev) => {
         const at = prev.findIndex((m) => m.messageUuid === messageUuid);
         return at === -1 ? prev : prev.filter((m, i) => i < at || m.type === 'btw');
