@@ -9399,10 +9399,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 气泡出现)那一刻再显示(见下方 resendSentRef),没有可重发的内容时在最后显示;切走、放弃重发时随留给本会话的提示一起给出。
     const rbEndNote = !trimFailed && !softFiles ? rbFileNote : '';
     // r246(R245-1):回退到第一条提问、窗格转成了新草稿(sessionWasReset)→ 新建会话的说明在前、文件结果句在后,归属新草稿键
-    // (发出后随草稿转正改挂)。重发类入口(编辑后重发、重做此轮)说「已新建会话并发送这条消息」,其余说「已回到会话开头」。
-    // 切走、放弃重发时不出这句(随留给本会话的提示走的仍只有 rbEndNote)。
-    const noteDone = () => {
-      const resetNote = !sessionWasReset ? '' : ((resendText || softFiles) ? FIRST_PROMPT_RESEND_DONE : FIRST_PROMPT_ROLLBACK_DONE);
+    // (发出后随草稿转正改挂)。说明句按重发是否真的发出来选,不按入口:仅回退消息、回退消息和文件、编辑后重发、重做此轮回退后
+    // 都会重发,重发发出那一刻(resendSentRef,sent 为真)说「已新建会话并发送这条消息」;没有可重发的内容、回退后没有重发
+    // (sent 为假)说「已回到会话开头」。切走、放弃重发时不出这句(随留给本会话的提示走的仍只有 rbEndNote)。
+    const noteDone = (sent) => {
+      const resetNote = !sessionWasReset ? '' : (sent ? FIRST_PROMPT_RESEND_DONE : FIRST_PROMPT_ROLLBACK_DONE);
       if (resetNote && stillHere()) setProviderSwitchNotice({ text: resetNote + rbEndNote, ownerKey: rbKey });
       else if (rbEndNote) noteHere(rbEndNote);
     };
@@ -9485,7 +9486,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // r146c:等停止落地(≤4s)期间切走 → resendReplacing 放弃重发时调这个善后(一次性登记、一次性取走)。
       // r228:放弃重发时文件结果句随留言给出;发出时在发出那一刻显示。
       if (rbEndNote) diskNotes.push(rbEndNote);
-      resendSentRef.current = (sessionWasReset || rbEndNote) ? noteDone : null;
+      resendSentRef.current = (sessionWasReset || rbEndNote) ? () => noteDone(true) : null;
       resendAbandonRef.current = () => leaveForOwner({ notes: diskNotes, trimOk: !trimFailed, wiped: sessionWasReset });
       // r188:「回退进行中」标记交给 resendReplacing,由它在重发真正发出或放弃时清。
       rbHandedOff = true;
@@ -9508,7 +9509,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         }
         resendReplacing(resendText || resendPrompt, resendMeta ? { meta: resendMeta } : {}, rbBusy);
       }
-    } else if (sessionWasReset || rbEndNote) noteDone();
+    } else if (sessionWasReset || rbEndNote) noteDone(false);
     } finally {
       // r188:没交给 resendReplacing 的所有出口(切走放弃、裁剪失败、edit 模式、没有可重发的内容、抛错)清标记。
       if (!rbHandedOff && rollbackBusyRef.current === rbBusy) rollbackBusyRef.current = null;
