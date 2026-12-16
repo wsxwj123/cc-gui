@@ -14,6 +14,14 @@ test.afterEach(async () => { if (env) { await env.cleanup(); env = null; } });
 const sameBytes = (a, b, msg) => expect(Buffer.compare(a, b) === 0, msg).toBe(true);
 /** 对照实验得出的、真实命令行自己在首次运行时写入 ~/.claude.json 的顶层键(与信任写入无关)。 */
 const CLI_OWN_KEYS = ['firstStartTime', 'firstStartVersion', 'machineID', 'userID', 'seenNotifications', 'hasResetAutoModeOptInForDefaultOffer', 'migrationVersion', 'pluginUsage'];
+/**
+ * 后端启动后会自己起一次 stream-json 模式的命令行读能力目录,命令行在其中首次写入 pluginUsage(见 T02 的对照说明)。
+ * 取「逐字节不变」的基准前先等这次写入落定;断言本身不放宽。
+ */
+async function settleCliOwnWrites() {
+  expect(await waitFor(() => (env.claudeJsonObj() || {}).pluginUsage, 20_000), '先决条件:命令行自己的首次写入(pluginUsage)应已落定').toBeTruthy();
+  await sleep(500);
+}
 /** 工作区 w 之后再登记一个「陪衬」工作区,使首页默认选中的是陪衬(w 的「新建会话」才有可观察的变化)。 */
 async function setup(label, opts = {}, wsOpts = {}) {
   env = makeEnv(label, opts); env.warmUp();
@@ -31,10 +39,7 @@ test('T01 侧栏对未信任工作区点「新建会话」弹框显示该路径;
   const { w, decoy } = await setup('01');
   await env.start();
   await open(page, w, decoy);
-  // 后端启动后会自己起一次 stream-json 模式的命令行读能力目录,命令行在其中首次写入 pluginUsage(见 T02 的对照说明)。
-  // 等这次写入落定再取基线,「逐字节不变」的断言保持不放宽。
-  expect(await waitFor(() => (env.claudeJsonObj() || {}).pluginUsage, 20_000), '先决条件:命令行自己的首次写入(pluginUsage)应已落定').toBeTruthy();
-  await sleep(500);
+  await settleCliOwnWrites();
   const before = env.claudeJsonBytes();
   await clickNewSession(page, w.dir);
   await expectDialog(page);
@@ -144,6 +149,7 @@ test('T06 家目录:弹框写明本次运行有效、点信任后可发消息且
   await clickNewSession(page, env.home);
   await expectDialog(page);
   expect(await pageText(page), '应写明家目录的特殊规则').toContain(compact('这是家目录。信任只在 CC-GUI 本次运行期间有效，不保存。'));
+  await settleCliOwnWrites();
   const before = env.claudeJsonBytes();
   await dlgBtn(page, '信任').click();
   await expectDialogGone(page);
@@ -163,6 +169,7 @@ test('T07 首页「选择工作区」与侧栏「添加工作区文件夹」选�
   const extra = env.ws('x07', { plainOnly: true });
   await env.start();
   await open(page, w, decoy);
+  await settleCliOwnWrites();
   const before = env.claudeJsonBytes();
   // 首页下拉
   await selector(page).click();
