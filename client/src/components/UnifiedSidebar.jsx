@@ -481,21 +481,23 @@ export function UnifiedSidebar() {
   // r13-p2-8:新建会话统一进 Home(图标+问候+输入框+项目选择器),不再直接开 draft
   // 会话页。项目经 selectProjectIfNeeded 预设 → Home 的 pickHomeProject 即选中它,
   // 发送时才由 buildHomeDraft 建 draft(档位继承 seedNewSessionDefaults 照旧)。
-  const handleNew = async (project) => {
+  const handleNew = (project) => {
     if (!project) return;
-    // r249a:未信任的工作区先确认;取消则不新建会话
-    if (!(await ensureWorkspaceTrusted(project.path))) return;
-    selectProjectIfNeeded(project);
-    seedNewSessionDefaults(project.hash);
-    const st = useStore.getState();
-    if (splitMode) {
-      st.setActiveTabSession(null);
-      st.setPaneMessages(activeTabIndex, []);
-    } else {
-      st.setSelectedSession(null);
-      useStore.setState({ messages: [] });
-      st.setPaneMessages(0, []);
-    }
+    // r249a:未信任的工作区先确认(弹框异步);取消则不新建会话,确认后才动选择与窗格
+    void ensureWorkspaceTrusted(project.path).then((trusted) => {
+      if (!trusted) return;
+      selectProjectIfNeeded(project);
+      seedNewSessionDefaults(project.hash);
+      const st = useStore.getState();
+      if (splitMode) {
+        st.setActiveTabSession(null);
+        st.setPaneMessages(activeTabIndex, []);
+      } else {
+        st.setSelectedSession(null);
+        useStore.setState({ messages: [] });
+        st.setPaneMessages(0, []);
+      }
+    });
   };
 
   // ── 归档 / 分叉(原 SessionList 逻辑,刷新改按 session.projectHash 双路)────────

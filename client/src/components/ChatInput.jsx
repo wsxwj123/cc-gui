@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { fetchWorkspaceTrust, onWorkspaceTrustChange, ensureWorkspaceTrusted } from '../utils/workspaceTrust';
 import { Send, Loader2, Square, Gauge, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff } from './Icon.jsx';
+import { fetchWorkspaceTrust, onWorkspaceTrustChange, ensureWorkspaceTrusted } from '../utils/workspaceTrust'; // r249a
 import { repairMojibake, insertTextAtCaret } from '../utils/mojibake.js';
 import { useStore, PERMISSION_MODES, openPaneSessionKeys } from '../stores/sessionStore.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';

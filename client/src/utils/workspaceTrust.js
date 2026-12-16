@@ -49,3 +49,17 @@ export async function ensureWorkspaceTrusted(cwd) {
   if (ok) notifyWorkspaceTrusted(cwd);
   return !!ok;
 }
+
+/**
+ * 发送收到 403 WORKSPACE_NOT_TRUSTED 时:弹框确认,点「信任」且写入成功 → 调 resend() 用同一请求体重发(同一 clientTurnId),
+ * 返回重发的应答;其余情况(不是这种 403、resend 为 null、用户取消、读不出应答)原样返回第一次的应答,由调用方按 403 收尾。
+ * 只用 clone() 偷看应答体,调用方照常对返回的应答 res.json()。
+ */
+export async function resendAfterWorkspaceTrust(first, cwd, resend) {
+  if (!first || first.status !== 403 || typeof resend !== 'function') return first; // 不重发的(resend 为 null)不弹框
+  let body = null;
+  try { body = await first.clone().json(); } catch { return first; }
+  if (body?.code !== 'WORKSPACE_NOT_TRUSTED') return first;
+  if (!(await ensureWorkspaceTrusted(cwd || body.trust?.directory))) return first;
+  return resend();
+}

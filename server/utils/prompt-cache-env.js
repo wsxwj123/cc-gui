@@ -24,7 +24,6 @@
 import { execFileSync, execFile } from 'node:child_process';
 import { claudeExecSpec } from './claude-resolver.js';
 import { ownEmptyDir } from '../services/launch-gate.js'; // r249a:`--help` 能力探测也在 CC-GUI 自有空目录起
-const ownCwdSpec = (s) => ({ ...s, opts: { ...(s.opts || {}), cwd: ownEmptyDir() } });
 
 export const SNAPSHOT_ENV_KEY = 'CLAUDE_CODE_CARVED_SLATE';
 export const TOOL_SEARCH_ENV_KEY = 'ENABLE_TOOL_SEARCH';
@@ -133,17 +132,17 @@ export const HELP_MISS_TTL_MS = 60_000;
 // 执行要被 Defender 全量扫描,坏情况吃满超时。探不到只是少一个 flag,不值得冻 5 秒。
 // 正常路径已由启动时的 primeHelpCache 异步预热覆盖,这里只是兜底。
 function defaultHelpProbe(claudePath) {
-  const spec = ownCwdSpec(claudeExecSpec(claudePath, ['--help']));
-  return String(execFileSync(spec.file, spec.args, { timeout: 2000, encoding: 'utf8', ...spec.opts }));
+  const spec = claudeExecSpec(claudePath, ['--help']);
+  return String(execFileSync(spec.file, spec.args, { timeout: 2000, encoding: 'utf8', ...spec.opts, cwd: ownEmptyDir() }));
 }
 
 // primeHelpCache 的默认探测:同一条 `--help`,但走**异步** execFile,不阻塞事件循环,
 // 故超时可以给足 8s(冷启动 + 杀毒扫描)。失败/超时/非零退出一律给空串。
 function defaultHelpProbeAsync(claudePath) {
-  const spec = ownCwdSpec(claudeExecSpec(claudePath, ['--help']));
+  const spec = claudeExecSpec(claudePath, ['--help']);
   return new Promise((resolve) => {
     try {
-      execFile(spec.file, spec.args, { timeout: 8000, encoding: 'utf8', ...spec.opts },
+      execFile(spec.file, spec.args, { timeout: 8000, encoding: 'utf8', ...spec.opts, cwd: ownEmptyDir() },
         (err, stdout) => resolve(err ? '' : String(stdout || '')));
     } catch { resolve(''); }
   });
