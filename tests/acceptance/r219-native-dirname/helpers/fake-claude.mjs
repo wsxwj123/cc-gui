@@ -4,6 +4,7 @@
 //   每行记录的 cwd = 真实路径。(本文件自带一份规则实现,不引用产品代码;与 nname.mjs 同一规则。)
 // 一条标准输入用户消息 { type:'user', message:{role:'user',content} } → 写 user 行 → 吐 system/init、assistant、result → 写 assistant 行。
 // 页面起标题那次调用(工作目录含 cgui-title):立刻回短标题,不写会话记录。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

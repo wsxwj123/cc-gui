@@ -6,8 +6,9 @@ import { execFileSync } from 'node:child_process';
 import { test, expect } from '@playwright/test';
 import { nameOf, nameOfReal, oldName } from './helpers/nname.mjs';
 import {
-  addProject, api, makeBase, makeLongStem, cleanup, uniqueTag, projectsRoot,
+  addProject, api, makeBase, makeLongStem, cleanup, uniqueTag, projectsRoot, homeDir,
 } from './helpers/env.mjs';
+import { pretrustWorkspace } from '../pretrust.mjs';
 
 const filesList = (p) => api('GET', `/api/files/list?path=${encodeURIComponent(p)}`);
 
@@ -83,6 +84,7 @@ test('T12 工作树:列表里每个工作树与新建工作树的响应都带 pr
   fs.writeFileSync(path.join(repo, 'a.txt'), 'r219\n');
   git(repo, ['add', 'a.txt']);
   git(repo, ['commit', '-q', '-m', 'init']);
+  pretrustWorkspace(homeDir(), repo); // r249c:仓库登记为已信任(新建工作树要求),否则 POST /api/worktree 被 403 挡下
   const hashes = [nameOf(repo)];
   try {
     const add = await addProject(repo);
