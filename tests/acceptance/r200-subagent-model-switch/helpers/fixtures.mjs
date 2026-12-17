@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 import { subIds, writeSubagentFiles, mainFallbackRecord } from './transcripts.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -35,7 +36,7 @@ function baseOf(cwd, sid) { return { isSidechain: false, userType: 'external', e
 function writeLines(file, lines) {
   // 会话文件里记的工作目录(cwd)必须真实存在,否则侧栏不列这个工作区
   const cwd = lines.find((l) => l && l.cwd)?.cwd;
-  if (cwd) fs.mkdirSync(cwd, { recursive: true });
+  if (cwd) { fs.mkdirSync(cwd, { recursive: true }); pretrustWorkspace(homeDir(), cwd); } // r249c:工作区登记为已信任,否则发送被 403 挡下
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
 }
