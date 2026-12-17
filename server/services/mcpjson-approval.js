@@ -71,13 +71,13 @@ async function readJsonFile(file, maxBytes) {
   try { text = await readRegularFileCapped(file, maxBytes); } catch (e) {
     return e?.code === 'ENOENT' || e?.code === 'ENOTDIR' ? { kind: 'missing' } : { kind: 'bad' };
   }
-  try { return { kind: 'ok', value: JSON.parse(String(text).replace(/^﻿/, '')) }; } catch { return { kind: 'bad' }; }
+  try { return { kind: 'ok', value: JSON.parse(String(text).replace(/^\uFEFF/, '')) }; } catch { return { kind: 'bad' }; }
 }
 
 /** .mcp.json 正文 → mcpServers 对象;没有 mcpServers 键 → {};不是合法 JSON、顶层或 mcpServers 不是对象 → null(解析不了)。 */
 export function parseMcpjson(text) {
   let j;
-  try { j = JSON.parse(String(text).replace(/^﻿/, '')); } catch { return null; }
+  try { j = JSON.parse(String(text).replace(/^\uFEFF/, '')); } catch { return null; }
   if (!isPlainObject(j)) return null;
   const servers = own(j, 'mcpServers');
   if (servers === undefined) return {};
@@ -289,7 +289,7 @@ async function readTarget(root, dir, file) {
   if (st && !st.isFile()) throw fail('SETTINGS_UNREADABLE', 409);
   if (!st) return { obj: {}, st: null, mode: 0o644, dirSt };
   let text;
-  try { text = String(await readRegularFileCapped(file, SETTINGS_MAX_BYTES)).replace(/^﻿/, ''); } catch { throw fail('SETTINGS_UNREADABLE', 409); }
+  try { text = String(await readRegularFileCapped(file, SETTINGS_MAX_BYTES)).replace(/^\uFEFF/, ''); } catch { throw fail('SETTINGS_UNREADABLE', 409); }
   let obj = {};
   if (text.trim()) {
     try { obj = JSON.parse(text); } catch { throw fail('SETTINGS_UNREADABLE', 409); }
@@ -350,7 +350,7 @@ async function writeOnce({ dir, file, obj, st, mode, dirSt, name, decision, befo
   }
   // 回读核对:rename 之后又被别人改掉 → 按冲突重做
   let back = null;
-  try { back = JSON.parse(String(await readRegularFileCapped(file, SETTINGS_MAX_BYTES)).replace(/^﻿/, '')); } catch { back = null; }
+  try { back = JSON.parse(String(await readRegularFileCapped(file, SETTINGS_MAX_BYTES)).replace(/^\uFEFF/, '')); } catch { back = null; }
   return decisionHolds(back, name, decision) ? 'ok' : 'conflict';
 }
 
