@@ -13,7 +13,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { trustOf, trustKey, claudeConfigPath, notTrustedBody } from './workspace-trust.js';
+import { trustOf, trustKey, claudeConfigPath, notTrustedBody, isWorkspaceTrusted } from './workspace-trust.js';
 import { gitGlobalConfigGet } from './launch-gate.js';
 import { readRegularFileCapped } from '../utils/read-capped.js';
 import { checkWorkspacePath } from '../utils/safe-path.js';
@@ -197,14 +197,16 @@ export async function mcpjsonBlockedNames(cwd) {
   }
 }
 
-/** 面板启用、工具清单用:已信任工作区里名单内的这台是 pending / rejected → true;未信任、不在名单、判定出错 → false(交给后续检查)。 */
+/**
+ * 面板启用、工具清单用:已信任工作区里名单内的这台是 pending / rejected → true;路径不合规、未信任、不在名单、判定出错 → false
+ * (交给后续检查给原有的错误)。cwd 来自请求:先过路径门禁与信任判定(与目录层同一口径),不对任意路径起信任探测。
+ */
 export async function isMcpjsonNotApproved(cwd, name) {
   if (typeof cwd !== 'string' || !cwd || typeof name !== 'string' || !name) return false;
-  let info = null;
-  try { info = await trustOf(cwd); } catch { return false; }
-  if (!info?.trusted) return false;
+  const gate = await checkWorkspacePath(cwd, { label: 'cwd' }).catch(() => null);
+  if (!gate?.ok || !(await isWorkspaceTrusted(gate.real))) return false;
   try {
-    const s = (await mcpjsonStatus(cwd, { info })).servers.find((x) => x.name === name);
+    const s = (await mcpjsonStatus(gate.real)).servers.find((x) => x.name === name);
     return !!s && s.state !== 'approved';
   } catch { return false; }
 }
@@ -350,7 +352,7 @@ export async function decideMcpjson({ cwd, name, decision } = {}, opts = {}) {
   const gate = await checkWorkspacePath(cwd, { label: 'cwd' });
   if (!gate?.ok) throw new ApprovalError('INVALID_INPUT', 400, gate?.message || MESSAGES.INVALID_INPUT);
   let info;
-  try { info = await (opts.trustOf || trustOf)(gate.lexical || cwd); } catch { throw fail('INVALID_INPUT', 400); }
+  try { info = await (opts.trustOf || trustOf)(gate.real || cwd); } catch { throw fail('INVALID_INPUT', 400); }
   if (!info.trusted) {
     const e = new ApprovalError('WORKSPACE_NOT_TRUSTED', 403, notTrustedBody(info).error);
     Object.defineProperty(e, 'body', { value: notTrustedBody(info) });
