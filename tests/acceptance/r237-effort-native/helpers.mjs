@@ -5,6 +5,7 @@ import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { pretrustWorkspace } from '../pretrust.mjs';
 
 export const BPORT = 7771; // 隔离后端
 export const UPORT = 7772; // 假上游
@@ -100,9 +101,12 @@ export const firstReqWith = (marker) => mainReqs().find((r) => r.raw.includes(ma
 export const reqsFrom = (marker) => { const f = firstReqWith(marker); return f ? mainReqs().filter((r) => r.n >= f.n) : []; };
 
 // ───────────── 会话夹具 ─────────────
+/** r249c:把工作区登记为已信任(后端已在运行,真实命令行的 workspace-trust 读隔离家目录的 .claude.json)。 */
+export function trust(workspace) { pretrustWorkspace(path.join(ROOT, 'home'), workspace); }
 export function newCtx(tag) {
   const workspace = path.join(ROOT, 'ws', `${tag}${rid().slice(0, 6)}`);
   fs.mkdirSync(workspace, { recursive: true });
+  trust(workspace);
   return { tag, workspace, hash: workspace.replace(/[^a-zA-Z0-9]/g, '-'), sid: null };
 }
 /** 新会话发完第一条消息后,按工作区记录目录里唯一的 jsonl 认出会话号。 */
