@@ -1929,8 +1929,10 @@ router.get('/mcp/:name/tools', async (req, res) => {
   try {
     const { name } = req.params;
     if (typeof name !== 'string' || !NAME_RE.test(name)) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
-    // r249b(接口 3.2):已信任工作区里未批准、已拒绝的 .mcp.json 服务器不看工具清单(会起这台服务器或借会话连它)
-    if (await isMcpjsonNotApproved(req.query.cwd, name)) return res.status(409).json(notApprovedBody());
+    // r249b(接口 3.2):已信任工作区里未批准、已拒绝的 .mcp.json 服务器不看工具清单(会起这台服务器或借会话连它);
+    // 名单读不全时任何名字都不看
+    const denied = await isMcpjsonNotApproved(req.query.cwd, name);
+    if (denied) return res.status(409).json(notApprovedBody(denied));
     const r = await readMcpTools({
       cwd: req.query.cwd,
       sessionId: typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined,
@@ -1996,8 +1998,9 @@ router.put('/mcp-workspace', async (req, res) => {
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     const field = (k) => (Object.hasOwn(body, k) ? body[k] : undefined);
     const sessionId = field('sessionId');
-    // r249b(接口 3.2):启用未批准、已拒绝的 .mcp.json 服务器 → 409,不起进程、不改配置;停用照常
-    if (field('enabled') === true && await isMcpjsonNotApproved(field('cwd'), field('name'))) return res.status(409).json(notApprovedBody());
+    // r249b(接口 3.2):启用未批准、已拒绝的 .mcp.json 服务器 → 409,不起进程、不改配置;名单读不全时启用任何名字都 409;停用照常
+    const denied = field('enabled') === true && await isMcpjsonNotApproved(field('cwd'), field('name'));
+    if (denied) return res.status(409).json(notApprovedBody(denied));
     res.json(await toggleMcpInWorkspace({
       cwd: field('cwd'),
       sessionId: typeof sessionId === 'string' ? sessionId : undefined,

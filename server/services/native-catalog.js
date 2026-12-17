@@ -17,7 +17,7 @@ import { cliQuery, notTrustedError } from './launch-gate.js';
 // r249a:开发包会话经 cliQuery 把关;保留本文件对开发包的导入,单测替身照常生效。
 const sdkQuery = (p) => cliQuery(p, sdkQueryRaw);
 import { isWorkspaceTrusted } from './workspace-trust.js';
-import { readMcpjsonList } from './mcpjson-approval.js'; // r249b:工作区 .mcp.json 名单(逐级向上)
+import { readMcpjsonList, mcpjsonLaunch, notApprovedBody } from './mcpjson-approval.js'; // r249b:工作区 .mcp.json 名单(逐级向上)与起进程时的拦截名单
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promises as fsp, statSync } from 'node:fs';
 import { prepareOwnEmptyDir } from '../utils/own-empty-dir.js';
@@ -84,7 +84,7 @@ export function cliConfigDir(env, home) {
 const HTTP_STATUS = Object.freeze({
   INVALID_INPUT: 400, CLI_UNAVAILABLE: 503, CLI_TOO_OLD: 503, CLI_TIMEOUT: 504, PROBE_CLOSED: 503,
   BUSY: 429, MCP_NOT_FOUND: 404, PLUGIN_NOT_FOUND: 404, CLI_FAILED: 502,
-  MCP_NAME_UNSUPPORTED: 409, STORE_UNREADABLE: 503, NEEDS_SESSION: 409,
+  MCP_NAME_UNSUPPORTED: 409, STORE_UNREADABLE: 503, NEEDS_SESSION: 409, MCP_NOT_APPROVED: 409,
 });
 const MESSAGES = Object.freeze({
   INVALID_INPUT: '输入不合规',
@@ -267,6 +267,7 @@ export function createNativeCatalog(overrides = {}) {
   const d = {
     query: sdkQuery,
     isTrusted: isWorkspaceTrusted, // r249a:工作区是否已信任(未信任时清单进程改在中立目录起、只读个人这一层)
+    mcpjsonLaunch, // r249b:工作区 .mcp.json 的拦截名单与「名单读不全」(工具清单进程用;单测注入替身,免得起信任探测)
     execFile: nodeExecFile,
     resolveCli: resolveCatalogCli,
     resolveWorkspace: (raw) => checkWorkspacePath(raw, { label: 'cwd' }), // 返回门禁对象(r243)
@@ -866,8 +867,14 @@ export function createNativeCatalog(overrides = {}) {
     return { serverCommand: [e.command, ...e.args] };
   }
 
-  /** 起工具清单进程:不连其余服务器,只放行被点开的那一个(allowedMcpServers,E11;条目见 allowEntryFor);取完即关。 */
+  /**
+   * 起工具清单进程:不连其余服务器,只放行被点开的那一个(allowedMcpServers,E11;条目见 allowEntryFor);取完即关。
+   * r249b(接口 3.2):进程在工作区里起、会读 .mcp.json —— 名单读不全时不起(读不出的那份里可能有同名的仓库服务器);
+   * 否则未批准、已拒绝的名字放进命令行层 disabledMcpjsonServers(按启动命令放行时,命令相同的未批准服务器也不起)。
+   */
   async function probeTools(ws, name, deadline, allow) {
+    const mj = await d.mcpjsonLaunch(ws);
+    if (mj.noMcp) throw new CatalogError('MCP_NOT_APPROVED', notApprovedBody('unreadable').error);
     const release = await toolsLimiter.acquire(deadline).catch((e) => {
       throw e.code === 'CLI_TIMEOUT' ? timeoutError(d.toolsTimeoutMs) : e;
     });
@@ -876,7 +883,7 @@ export function createNativeCatalog(overrides = {}) {
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
       const run = launch({
         cli, cwd: ws, settingSources: ['user', 'project', 'local'],
-        settings: await probeSettings({ allowedMcpServers: [allow] }), noMcp: false,
+        settings: await probeSettings({ allowedMcpServers: [allow], ...(mj.off.length ? { disabledMcpjsonServers: mj.off } : {}) }), noMcp: false,
       });
       try {
         await awaitHandshake(run, deadline, d.toolsTimeoutMs);

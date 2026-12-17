@@ -138,3 +138,28 @@ test('mcpjsonStatus:已信任按设置判定、pending 不带 via;未信任 stat
   assert.deepEqual(un.servers.filter((s) => s.name === 'a' || s.name === 'b'), [{ name: 'a', state: 'untrusted' }, { name: 'b', state: 'untrusted' }]);
   assert.equal(un.trusted, false);
 });
+
+test('isMcpjsonNotApproved:名单读不全 → 任何名字都回 unreadable;pending、rejected、判定出错 → not-approved;已批准、不在名单、未信任、路径不合规 → false', async () => {
+  // 路径门禁只放行家目录内的路径:夹具工作区建在隔离家目录里
+  const w = path.join(HOME, 'ws', 'deny');
+  write(path.join(w, '.mcp.json'), mcp('a', 'b', 'c'));
+  write(path.join(w, '.claude', 'settings.local.json'), { enabledMcpjsonServers: ['a'], disabledMcpjsonServers: ['b'] });
+  const trusted = async (p) => ({ trusted: true, directory: p, root: p, inGit: false });
+  const judge = (name, trustOf = trusted, cwd = w) => M.isMcpjsonNotApproved(cwd, name, { trustOf });
+  assert.deepEqual([await judge('a'), await judge('b'), await judge('c'), await judge('zzz')], [false, 'not-approved', 'not-approved', false]);
+  assert.equal(await judge('c', async (p) => ({ trusted: false, directory: p, root: p })), false, '未信任交给后续检查回 403');
+  assert.equal(await judge('c', async () => { throw new Error('probe failed'); }), false, '信任判定出错按未信任');
+  assert.equal(await judge('a', async () => ({ trusted: true, get directory() { throw new Error('boom'); } })), 'not-approved', '判定出错按未批准');
+  assert.equal(await judge('c', trusted, 'relative/dir'), false, '路径不合规交给后续检查');
+  // 上级目录里有一份超过上限的 .mcp.json:已批准的 a、名单外的个人级名字都不放行
+  const big = path.join(HOME, 'ws', 'deny-big');
+  const sub = path.join(big, 'sub');
+  write(path.join(sub, '.mcp.json'), mcp('a'));
+  write(path.join(sub, '.claude', 'settings.local.json'), { enabledMcpjsonServers: ['a'] });
+  const fd = fs.openSync(path.join(big, '.mcp.json'), 'w');
+  fs.ftruncateSync(fd, M.MCPJSON_LIST_MAX_BYTES + 1); fs.closeSync(fd);
+  assert.deepEqual([await judge('a', trusted, sub), await judge('personal-u', trusted, sub)], ['unreadable', 'unreadable']);
+  assert.deepEqual([M.notApprovedBody('unreadable').code, M.notApprovedBody('not-approved').code], ['MCP_NOT_APPROVED', 'MCP_NOT_APPROVED']);
+  assert.match(M.notApprovedBody('unreadable').error, /无法完整读取/);
+  assert.match(M.notApprovedBody('not-approved').error, /未批准或已拒绝/);
+});

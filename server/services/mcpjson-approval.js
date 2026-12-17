@@ -14,7 +14,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { trustOf, trustKey, claudeConfigPath, notTrustedBody, isWorkspaceTrusted } from './workspace-trust.js';
+import { trustOf, trustKey, claudeConfigPath, notTrustedBody } from './workspace-trust.js';
 import { gitGlobalConfigGet } from './launch-gate.js';
 import { readRegularFileCapped } from '../utils/read-capped.js';
 import { checkWorkspacePath } from '../utils/safe-path.js';
@@ -38,6 +38,7 @@ const MESSAGES = {
   SETTINGS_BUSY: '工作区本地设置正被其他程序反复改写,请稍后重试',
   WRITE_FAILED: '写入工作区本地设置失败,原文件未改动',
   MCP_NOT_APPROVED: '这台 .mcp.json 服务器在此工作区未批准或已拒绝,未启动;在 MCP 面板中批准后再试',
+  MCPJSON_UNREADABLE: '工作区 .mcp.json 无法完整读取,这个工作区不启动任何 MCP 服务器',
 };
 const LOCATION_LABELS = { user: '个人设置', project: '工作区共享设置', local: '工作区本地设置', 'root-local': '仓库根本地设置', legacy: '命令行配置' };
 
@@ -206,19 +207,28 @@ export async function mcpjsonLaunch(cwd) {
 }
 
 /**
- * 面板启用、工具清单用:已信任工作区里名单内的这台是 pending / rejected → true;路径不合规、未信任、不在名单、判定出错 → false
- * (交给后续检查给原有的错误)。cwd 来自请求:先过路径门禁与信任判定(与目录层同一口径),不对任意路径起信任探测。
+ * 面板启用、工具清单用(接口 3.2)→ 不放行的原因,放行时为 false。已信任工作区里:
+ * · 'unreadable':名单读不全 —— 任何名字都不放行(读不出的那份里可能藏着与个人级服务器同名的仓库服务器,命令行会起它);
+ * · 'not-approved':名单内的这台是 pending / rejected;判定出错也按这一条(与 mcpjsonLaunch 出错时全拦一致)。
+ * 路径不合规、未信任(含信任判定出错,同 isWorkspaceTrusted)、不在名单 → false(交给后续检查给原有的错误)。
+ * cwd 来自请求:先过路径门禁与信任判定(与目录层同一口径),不对任意路径起信任探测。
+ * opts.trustOf:信任判定(默认 workspace-trust.js 的 trustOf,单测传入替身以免起探测)。
  */
-export async function isMcpjsonNotApproved(cwd, name) {
+export async function isMcpjsonNotApproved(cwd, name, opts = {}) {
   if (typeof cwd !== 'string' || !cwd || typeof name !== 'string' || !name) return false;
-  const gate = await checkWorkspacePath(cwd, { label: 'cwd' }).catch(() => null);
-  if (!gate?.ok || !(await isWorkspaceTrusted(gate.real))) return false;
   try {
-    const s = (await mcpjsonStatus(gate.real)).servers.find((x) => x.name === name);
-    return !!s && s.state !== 'approved';
-  } catch { return false; }
+    const gate = await checkWorkspacePath(cwd, { label: 'cwd' });
+    if (!gate?.ok) return false;
+    const info = await (opts.trustOf || trustOf)(gate.real).catch(() => null);
+    if (!info?.trusted) return false;
+    const st = await mcpjsonStatus(gate.real, { info });
+    if (st.unreadable.length) return 'unreadable';
+    const s = st.servers.find((x) => x.name === name);
+    return !!s && s.state !== 'approved' ? 'not-approved' : false;
+  } catch { return 'not-approved'; }
 }
-export const notApprovedBody = () => ({ code: 'MCP_NOT_APPROVED', error: MESSAGES.MCP_NOT_APPROVED });
+/** 409 MCP_NOT_APPROVED 的返回体;reason 为 isMcpjsonNotApproved 给的原因,名单读不全时说明换成整个工作区不起。 */
+export const notApprovedBody = (reason) => ({ code: 'MCP_NOT_APPROVED', error: reason === 'unreadable' ? MESSAGES.MCPJSON_UNREADABLE : MESSAGES.MCP_NOT_APPROVED });
 
 // ── 写入 ────────────────────────────────────────────────────────────────────────────────────
 const writeChains = new Map(); // 写入目标(真实路径键)→ 排队的 Promise:同一文件的写入在本进程内串行
