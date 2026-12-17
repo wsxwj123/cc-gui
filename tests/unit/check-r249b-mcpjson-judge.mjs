@@ -87,13 +87,13 @@ test('readLocations + stateFrom:顺序 user、project、local、root-local、leg
   write(path.join(HOME, '.claude.json'), { projects: { [ws]: { enabledMcpjsonServers: ['s5'] }, [root]: { enabledMcpjsonServers: ['s6'] } } });
   const loc = await M.readLocations(ws, root, { env: ENV, home: HOME });
   assert.equal(loc.target, 'root-local');
-  assert.deepEqual(loc.list.map(([l]) => l), ['user', 'project', 'local', 'root-local', 'legacy', 'legacy']);
+  assert.deepEqual(loc.list.map(([l]) => l), ['user', 'project', 'local', 'root-local', 'legacy']);
   const st = (n) => M.stateFrom(n, loc.list);
   assert.deepEqual(st('s1'), { state: 'pending' });
   assert.deepEqual(st('s2'), { state: 'approved', via: 'user' });
   assert.deepEqual(st('s3'), { state: 'rejected', via: 'local' });
   assert.deepEqual(st('s4'), { state: 'approved', via: 'root-local' });
-  assert.deepEqual(st('s5'), { state: 'approved', via: 'legacy' });
+  assert.deepEqual(st('s5'), { state: 'pending' }); // 按子目录记的旧位置条目命令行不读,不算
   assert.deepEqual(st('s6'), { state: 'approved', via: 'legacy' });
   assert.deepEqual(st('s7'), { state: 'rejected', via: 'user' }); // 拒绝压过别处的批准
   // 根就是工作区:那份本地设置记为 local,不单列 root-local;legacy 只一条

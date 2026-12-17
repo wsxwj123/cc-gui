@@ -137,7 +137,8 @@ function userSettingsPath(env, home) {
 
 /**
  * 读五处设置 → { list:[[位置, 记录|null], …], target }。list 按 user、project、local、root-local、legacy 的顺序;
- * root-local 只在根不是工作区时单列;legacy 为按工作区、按根两个条目(同一路径只列一次)。target = 写入目标的位置名。
+ * root-local 只在根不是工作区时单列;legacy 只认 ~/.claude.json 里按根真实路径的那一个条目(与命令行一致:工作区是仓库子目录时,
+ * 按子目录记的条目命令行不读,这里也不算)。target = 写入目标的位置名。
  */
 export async function readLocations(ws, root, { env = process.env, home = os.homedir(), platform = process.platform } = {}) {
   const sameRoot = trustKey(root, platform) === trustKey(ws, platform);
@@ -153,8 +154,7 @@ export async function readLocations(ws, root, { env = process.env, home = os.hom
   const list = [['user', rec(user)], ['project', rec(project)], ['local', rec(local)]];
   if (!sameRoot) list.push(['root-local', rec(rootLocal)]);
   const projects = cfg.kind === 'ok' ? own(cfg.value, 'projects') : undefined;
-  const keys = sameRoot ? [ws] : [ws, root];
-  for (const k of keys) list.push(['legacy', recordsOf(projectEntry(projects, k, platform))]);
+  list.push(['legacy', recordsOf(projectEntry(projects, root, platform))]);
   return { list, target: sameRoot ? 'local' : 'root-local' };
 }
 
