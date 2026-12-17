@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Bug3:第三方 provider 下「远程控制」照样能开(界面显示已激活、输入框锁死,手机永远接不上)。
 // Run: node tests/unit/check-remote-control-gate.mjs
+// 平台:下面放在 PATH 最前面的假 claude 是 /bin/sh 脚本,只能在 macOS、Linux 上运行;Windows 上本测试不可用(r249a 裁判建议 4)。
 //
 // 【修的是什么】官方 Remote Control 是第一方能力:CLI 自 2.1.196 起,ANTHROPIC_BASE_URL 指向
 // api.anthropic.com 以外的主机就禁用它(二进制原文 "Remote Control is only available when using
@@ -14,7 +15,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, delimiter } from 'node:path';
 import { readFile } from 'node:fs/promises';
 
 // 隔离 HOME:remote-control.js / model-resolver.js 都在模块加载期用 homedir() 定住路径,
@@ -45,7 +46,7 @@ writeFileSync(join(fakeBin, 'claude'), [
   'exit 1',
   '',
 ].join('\n'), { mode: 0o755 });
-process.env.PATH = `${fakeBin}:${process.env.PATH || ''}`;
+process.env.PATH = `${fakeBin}${delimiter}${process.env.PATH || ''}`;
 
 const SETTINGS = join(home, '.claude', 'settings.json');
 const ANTHROPIC_ACTIVE = join(home, '.claude-gui', 'anthropic-active.json');

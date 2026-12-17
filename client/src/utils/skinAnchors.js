@@ -58,6 +58,9 @@ export const SKIN_ANCHORS = [
   { id: 'message-assistant', desc: 'AI 回复气泡容器' },
   // r183:报错原文(上游接口 / 命令行 / 发送失败给出的文字)按原样显示的那一段;没有报错时选择器落空。
   { id: 'error-text', desc: '对话里报错原文那一段(原样显示,不按 Markdown 排版)' },
+  // r246:命令行的打断标记(utils/localNotice.js isInterruptMarker)不再画成打断原文气泡,改画成一行灰色提示,没有按钮。
+  // 挂在 MessageList.jsx 里 InterruptNotice 的外层行容器(div)上;没有被打断的回合时选择器落空,不炸。
+  { id: 'interrupt-notice', desc: '对话里「已打断 · 请发送接下来要做的事」那一行灰色提示的行容器(点停止后出现,取代打断原文气泡)' },
   // R10:CLI 后台任务通知(harness 喂给模型的 <task-notification> 信封)在转写里的两种落盘
   // 形态被投影成同一行系统提示 —— 与 message-user/message-assistant 同级的消息行类型,
   // 永久留在历史里(不是转瞬即逝的提示)。通知行不存在时选择器落空不炸。

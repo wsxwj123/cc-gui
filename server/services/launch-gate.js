@@ -34,16 +34,24 @@ const inside = (child, parent) => {
   const rel = path.relative(parent, child);
   return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel));
 };
+// CC-GUI 自己建、并在里面起命令行的目录 ~/.claude-gui/<名>(都经 utils/own-empty-dir.js 建好并校验),各自的调用点:
+// · native-catalog:自有空目录 ownEmptyDir()(不带工作区的命令行调用、开发包会话没给 cwd 时);原生清单的中立目录
+//   (native-catalog.js 的 prepareNeutralDir)也是它;
+// · compact:整理摘要,每次调用在它下面建 <pid>-<uuid> 子目录再起命令行(routes/session-history.js);
+// · official-query:官方能力查询(utils/cli-official.js)。
+// 新加的自有目录要同步列进来;没列进来的按未信任处理(拒绝,方向安全)。
+const OWN_DIR_NAMES = ['native-catalog', 'compact', 'official-query'];
 /**
- * 属 CC-GUI 自有目录:~/.claude-gui 之下(自有空目录 native-catalog、整理摘要 compact、官方能力查询 official-query 等)。
- * 按真实路径比较。系统临时目录里的固定名字不算:多人共用的 /tmp 里别的本机用户可以预先建好(r249a 安全复审建议 2;
- * 整理摘要与官方能力查询已挪到 ~/.claude-gui 下)。
+ * 属 CC-GUI 自有目录:OWN_DIR_NAMES 里的目录本身或其子目录(整理摘要的每次调用目录在 compact 之下),按真实路径比较。
+ * ~/.claude-gui 本身与其下别的目录不算:皮肤包 skins/<名> 是第三方压缩包解出来的,里面的 .claude/settings.json 钩子不能
+ * 因为放在 ~/.claude-gui 下就被执行(r249a 安全复审第三轮建议 2)。系统临时目录里的固定名字也不算:多人共用的 /tmp 里别的
+ * 本机用户可以预先建好(安全复审建议 2)。自有目录本身被换成链接时,链接目标不在「~/.claude-gui 的真实路径/<名>」之下,也不算。
  */
 export function isOwnDir(cwd) {
   const real = typeof cwd === 'string' && cwd ? realOrNull(cwd) : null;
   if (!real) return false;
-  const own = realOrNull(path.join(os.homedir(), '.claude-gui'));
-  return !!own && inside(real, own);
+  const base = realOrNull(path.join(os.homedir(), '.claude-gui'));
+  return !!base && OWN_DIR_NAMES.some((name) => inside(real, path.join(base, name)));
 }
 
 /** 起命令行前的同步检查:工作目录已信任(本次运行已判定过)或属 CC-GUI 自有目录,否则抛 WORKSPACE_NOT_TRUSTED。 */

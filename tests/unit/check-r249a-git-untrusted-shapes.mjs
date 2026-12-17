@@ -4,8 +4,10 @@
 // 写标记的脚本,branch.sort=signature。隔离家目录,不读系统 git 配置;PATH 最前面放假 claude(--version 报 2.1.341,
 // workspace-trust 一律报未信任),白名单以外的形态因此被判未信任、不跑 git。路由起在 7861-7869 里第一个空闲端口。
 // 安全复审致命 1:部分克隆仓库(extensions.partialClone 指向 promisor 远端,HEAD 提交对象缺失)里,读提交的形态会按需取对象,
-// 经 remote.<名>.uploadpack 或 core.sshCommand 起程序。夹具两份(本地路径远端配 uploadpack、ssh 远端配 sshCommand),每次运行
-// 复制一份新的(取对象成功会补回缺的提交);另有一份不带恶意配置的,登记为「已用过」,核对已信任的调用照常按需取对象。
+// 经 remote.<名>.uploadpack 或 core.sshCommand 起程序。夹具六份:本地路径远端配 uploadpack、ssh 远端配 sshCommand,以及远端助手
+// 一类(安全复审第三轮建议 4:remote.<名>.vcs 加仓库别名、<名>::<地址> 加仓库别名、ext:: 加 protocol.ext.allow、ssh 远端加仓库级
+// protocol.allow 与 protocol.ssh.allow);每次运行复制一份新的(取对象成功会补回缺的提交)。夹具自检是阳性对照:不加那两项环境
+// 变量时每份都起标记脚本。另有一份不带恶意配置的,登记为「已用过」,核对已信任的调用照常按需取对象。
 // 用 node:test 写;直接 `node tests/unit/check-r249a-git-untrusted-shapes.mjs` 运行,任一用例失败时退出码为 1。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -36,6 +38,11 @@ fs.writeFileSync(path.join(BIN, 'claude'), [
   'exit 1',
   '',
 ].join('\n'), { mode: 0o755 });
+// 文件管理器(macOS open、Linux xdg-open)换成只记参数的假程序:「显示工作树」的用例不真的打开访达
+const OPEN_LOG = path.join(root, 'open.log');
+for (const name of ['open', 'xdg-open']) {
+  fs.writeFileSync(path.join(BIN, name), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${OPEN_LOG}'\nexit 0\n`, { mode: 0o755 });
+}
 process.env.PATH = `${BIN}${path.delimiter}${process.env.PATH || ''}`;
 
 // 夹具仓库放在隔离家目录里(路由的路径门禁只收家目录内的路径)
@@ -87,9 +94,18 @@ function lazyTemplate(name, remoteConfig) {
   fs.rmSync(path.join(d, '.git', 'objects', LZ_HEAD.slice(0, 2), LZ_HEAD.slice(2)));
   return d;
 }
+// 远端助手一类(安全复审第三轮建议 4):remote.<名>.vcs 与 <名>::<地址> 让 git 起 git-remote-<名>,找不到这个程序时用仓库配置
+// 里的别名 alias.remote-<名>(! 开头即 shell 命令);ext:: 远端直接起地址里写的命令,默认禁用,仓库配置 protocol.ext.allow=always
+// 放开;仓库级 protocol.allow、protocol.<名>.allow 设成 always 也要压不过 GIT_ALLOW_PROTOCOL=none。
+const EXT_CMD = EVIL.replace(/%/g, '%%').replace(/ /g, '% '); // ext:: 的命令按空格分参数,路径里的空格写成「% 」
 const LAZY = {
   uploadpack: lazyTemplate('uploadpack', [['remote.origin.url', LZ_SRC], ['remote.origin.uploadpack', `'${EVIL}'; git-upload-pack`]]),
   sshCommand: lazyTemplate('ssh', [['remote.origin.url', 'ssh://example.invalid/x.git'], ['core.sshCommand', EVIL]]),
+  vcsAlias: lazyTemplate('vcs', [['remote.origin.url', 'x'], ['remote.origin.vcs', 'cguivcs'], ['alias.remote-cguivcs', `!'${EVIL}'`]]),
+  helperUrl: lazyTemplate('helper-url', [['remote.origin.url', 'cguihelper::x'], ['alias.remote-cguihelper', `!'${EVIL}'`]]),
+  ext: lazyTemplate('ext', [['remote.origin.url', `ext::${EXT_CMD}`], ['protocol.ext.allow', 'always']]),
+  protocolAllow: lazyTemplate('protocol-allow', [['remote.origin.url', 'ssh://example.invalid/x.git'], ['core.sshCommand', EVIL],
+    ['protocol.allow', 'always'], ['protocol.ssh.allow', 'always']]),
 };
 const LZ_PLAIN = lazyTemplate('plain', [['remote.origin.url', LZ_SRC]]);
 let lazyRuns = 0;
@@ -129,7 +145,7 @@ test('夹具自检:改前的两种写法(log -1 不带 --no-show-signature、git
   clearMark();
 });
 
-test('夹具自检:部分克隆的两份夹具里,不加环境变量直接读 HEAD 提交会按需取对象、起标记脚本', () => {
+test('夹具自检(阳性对照):部分克隆的每份夹具(含远端助手一类)里,不加那两项环境变量直接读 HEAD 提交会按需取对象、起标记脚本', () => {
   for (const [name, tpl] of Object.entries(LAZY)) {
     const d = lazyCopy(tpl);
     clearMark();
@@ -166,7 +182,7 @@ test('放行的形态:都在白名单里,在恶意配置下逐个跑也不起任
   assert.equal(marked(), false);
 });
 
-test('部分克隆(uploadpack、sshCommand 各一份):未信任时放行的每种形态都不按需取对象,不起仓库配置里的程序', async () => {
+test('部分克隆(uploadpack、sshCommand 与远端助手一类各一份):未信任时放行的每种形态都不按需取对象,不起仓库配置里的程序', async () => {
   for (const [name, tpl] of Object.entries(LAZY)) {
     for (const a of USED) {
       const d = lazyCopy(tpl);
@@ -210,8 +226,8 @@ test('改前的写法、会改引用的写法、形态外的参数都不放行;�
   assert.equal(git('rev-parse', 'refs/heads/feature'), SIGNED); // branch -D 没有跑
 });
 
-async function listenInRange(app) {
-  for (let port = 7861; port <= 7869; port++) {
+async function listenInRange(app, from = 7861, to = 7869) {
+  for (let port = from; port <= to; port++) {
     const srv = http.createServer(app);
     const ok = await new Promise((resolve) => {
       srv.once('error', () => resolve(false));
@@ -219,10 +235,10 @@ async function listenInRange(app) {
     });
     if (ok) return srv;
   }
-  throw new Error('7861-7869 都被占用');
+  throw new Error(`${from}-${to} 都被占用`);
 }
 
-test('未信任工作区打开「工作树」(GET /api/worktree):200,只给工作树列表与分支下拉、不读提交;部分克隆两份夹具同样不取对象;标记脚本一次也没起', async () => {
+test('未信任工作区打开「工作树」(GET /api/worktree):200,只给工作树列表与分支下拉、不读提交;部分克隆各份夹具同样不取对象;标记脚本一次也没起', async () => {
   const { default: express } = await import('express');
   const { default: worktreeRoutes } = await import('../../server/routes/worktree.js');
   const app = express();
@@ -283,6 +299,54 @@ test('已信任仓库打开「工作树」:链接工作树自己判不出已信�
     assert.equal(linked?.lastCommit?.subject, 'feat-1', JSON.stringify(d.trees));
     assert.equal(linked?.aheadCount, 1);
     assert.equal(linked?.aheadBase, 'main');
+  } finally {
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+test('显示工作树(POST /api/worktree/reveal):工作树记录指向的不是目录时回 400、不起文件管理器;是目录时才交给它(安全复审第三轮建议 1)', async () => {
+  // 仓库自己的工作树记录可以被改写:把 .git/worktrees/<名>/gitdir 改成指向仓库里的可执行文件,「工作树」列表随之列出这个文件
+  const REV = path.join(HOME, 'reveal-repo');
+  fs.mkdirSync(REV);
+  gitAt(REV, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(REV, 'a.txt'), 'a\n');
+  gitAt(REV, 'add', 'a.txt');
+  gitAt(REV, '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '-m', 'base');
+  gitAt(REV, 'worktree', 'add', '-q', '--detach', path.join(HOME, 'reveal-wt'));
+  const PAYLOAD = path.join(REV, 'payload.sh');
+  fs.writeFileSync(PAYLOAD, `#!/bin/sh\necho payload >> '${MARK}'\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(REV, '.git', 'worktrees', 'reveal-wt', 'gitdir'), `${path.join(PAYLOAD, '.git')}\n`);
+  assert.ok(gitAt(REV, 'worktree', 'list', '--porcelain').split('\n').includes(`worktree ${PAYLOAD}`), '夹具:伪造的工作树记录已被列出');
+  const { default: express } = await import('express');
+  const { default: worktreeRoutes } = await import('../../server/routes/worktree.js');
+  const app = express();
+  app.use(express.json());
+  app.use('/api', worktreeRoutes);
+  const srv = await listenInRange(app, 7881, 7889);
+  const reveal = (p) => new Promise((resolve, reject) => {
+    const body = JSON.stringify({ cwd: REV, path: p });
+    const rq = http.request({ host: '127.0.0.1', port: srv.address().port, path: '/api/worktree/reveal', method: 'POST', agent: false,
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => { try { resolve({ status: res.statusCode, d: JSON.parse(text) }); } catch (e) { reject(e); } });
+    });
+    rq.on('error', reject);
+    rq.end(body);
+  });
+  try {
+    fs.rmSync(OPEN_LOG, { force: true });
+    clearMark();
+    const bad = await reveal(PAYLOAD);
+    assert.equal(bad.status, 400, JSON.stringify(bad.d));
+    assert.equal(bad.d.error, 'worktree path is not a directory');
+    assert.equal(fs.existsSync(OPEN_LOG), false, '不是目录时不起文件管理器');
+    assert.equal(marked(), false);
+    const ok = await reveal(REV);
+    assert.equal(ok.status, 200, JSON.stringify(ok.d));
+    assert.equal(fs.readFileSync(OPEN_LOG, 'utf8').trim(), process.platform === 'darwin' ? `-R ${REV}` : REV);
   } finally {
     srv.closeAllConnections?.();
     await new Promise((resolve) => srv.close(resolve));

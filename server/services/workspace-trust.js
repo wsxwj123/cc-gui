@@ -21,7 +21,12 @@ import { ownEmptyDir } from '../utils/own-empty-dir.js';
 export const TRUST_MIN_CLI = [2, 1, 341];
 const PROBE_TIMEOUT_MS = 2000;
 const VERSION_TIMEOUT_MS = 5000;
-const VERSION_TTL_MS = 60_000;
+export const VERSION_TTL_MS = 60_000;
+// 取不到版本(超时、出错、输出认不出)多半是一时的:Windows 首次运行时杀毒软件扫描超过 5 秒、命令行正被升级替换。这种结果
+// 只缓存 5 秒(r249a 裁判建议 2):紧挨着的一批判定(侧栏一次载入几个工作区、弹框前的查询)共用这一次结果,不各起一个可能要
+// 等满 5 秒超时的进程;过后就重取,不会一整分钟都按「版本未知」只认、只写 CC-GUI 自己的记录(那期间点「信任」不写命令行配置,
+// 根也按目录本身算)。取 5 秒与单次取版本的限时相同:一直取不到时,每次重取之间至少隔开一次取版本可能花掉的时间。
+export const VERSION_FAIL_TTL_MS = 5_000;
 export const LOCK_RETRY_MS = 50;
 export const LOCK_WAIT_MS = 5000;
 export const LOCK_STALE_MS = 10_000;
@@ -74,11 +79,12 @@ function execOut(spec, opts) {
       (err, stdout) => resolve(err ? null : String(stdout || '')));
   });
 }
-/** 当前解析到的命令行版本(60 秒内复用);取不到 null。 */
+/** 当前解析到的命令行版本:取到的 60 秒内复用;取不到返回 null,只复用 VERSION_FAIL_TTL_MS(5 秒)。 */
 export async function cliVersion() {
   const bin = resolveClaude()?.path || null;
   if (!bin) return null;
-  if (versionCache.bin === bin && Date.now() - versionCache.at < VERSION_TTL_MS) return versionCache.value;
+  const ttl = versionCache.value ? VERSION_TTL_MS : VERSION_FAIL_TTL_MS;
+  if (versionCache.bin === bin && Date.now() - versionCache.at < ttl) return versionCache.value;
   let out = null;
   // `--version` 不读任何设置;仍在 CC-GUI 自有空目录起,不在家目录或后端当前目录起。自有空目录不可用 → 按取不到版本
   try { out = await execOut(claudeExecSpec(bin, ['--version']), { timeout: VERSION_TIMEOUT_MS, env: cleanChildEnv(), cwd: ownEmptyDir() }); } catch { /* 同上 */ }
@@ -293,8 +299,15 @@ export function ensureTrustInit() {
   return initPromise;
 }
 async function addCcGuiRecord(root) {
-  records.ccGui.add(trustKey(root));
-  try { await persistRecords(); } catch { throw new TrustError('WRITE_FAILED', 500, MESSAGES.WRITE_FAILED); }
+  const k = trustKey(root);
+  const added = !records.ccGui.has(k);
+  records.ccGui.add(k);
+  try { await persistRecords(); } catch {
+    // 落盘失败:先撤掉这一次加进内存的记录再报错,否则回了 500 之后这个根在本次运行里仍按已信任处理(r249a 裁判建议 1)。
+    // 调用之前就有的记录(来自记录文件或之前已落盘的写入)不撤
+    if (added) records.ccGui.delete(k);
+    throw new TrustError('WRITE_FAILED', 500, MESSAGES.WRITE_FAILED);
+  }
 }
 
 // ── 写命令行配置 ────────────────────────────────────────────────────────────────────────────

@@ -12,6 +12,29 @@ process.env.HOME = path.join(root, 'home');
 process.env.USERPROFILE = process.env.HOME;
 delete process.env.CLAUDE_CONFIG_DIR;
 fs.mkdirSync(process.env.HOME, { recursive: true });
+// PATH 最前面放一个假 claude,全程不碰真实命令行(本文件里的假命令行脚本只能在 macOS、Linux 上运行):遇 --version 按模式文件
+// 输出(ok:2.1.341;fail:非零退出;garbage:认不出的输出;模式文件不存在:2.1.318,低于门槛,不调 workspace-trust 子命令),
+// 其余参数一律失败退出。每次收到的参数逐行记进 FAKE_LOG。
+const BIN = path.join(root, 'bin');
+fs.mkdirSync(BIN);
+const FAKE_LOG = path.join(root, 'fake-claude.log');
+const FAKE_MODE = path.join(root, 'fake-claude.mode');
+fs.writeFileSync(path.join(BIN, 'claude'), [
+  '#!/bin/sh',
+  `printf '%s\\n' "$*" >> '${FAKE_LOG}'`,
+  'if [ "$1" = "--version" ]; then',
+  `  case "$(cat '${FAKE_MODE}' 2>/dev/null)" in`,
+  "    ok) echo '2.1.341 (Claude Code)' ;;",
+  '    fail) exit 1 ;;',
+  "    garbage) echo 'not a version' ;;",
+  "    *) echo '2.1.318 (Claude Code)' ;;",
+  '  esac',
+  '  exit 0',
+  'fi',
+  'exit 1',
+  '',
+].join('\n'), { mode: 0o755 });
+process.env.PATH = `${BIN}${path.delimiter}${process.env.PATH || ''}`;
 const wt = await import('../../server/services/workspace-trust.js');
 const gate = await import('../../server/services/launch-gate.js');
 
@@ -116,6 +139,45 @@ test('trustWorkspace:配置不是 JSON 时先拒绝(不跑子命令)', async () 
   assert.equal(fs.readFileSync(file, 'utf8'), 'nope');
 });
 
+test('写 CC-GUI 信任记录落盘失败:先撤掉这一次加进内存的记录再报 WRITE_FAILED;原来就有的记录不撤(裁判建议 1)', async () => {
+  // 假 claude 报 2.1.318(低于门槛):信任只记在 CC-GUI 自己这里。落盘失败用另一个家目录模拟:它的 .claude-gui 是普通文件,
+  // 记录文件的上级目录建不出来
+  const goodHome = process.env.HOME;
+  const badHome = path.join(root, 'home-unwritable');
+  fs.mkdirSync(badHome);
+  fs.writeFileSync(path.join(badHome, '.claude-gui'), 'not a directory');
+  const useHome = (h) => { process.env.HOME = h; process.env.USERPROFILE = h; };
+  const { file } = freshConfig('{"a":1}');
+  const wsA = path.join(root, 'ws-record-new');
+  const wsB = path.join(root, 'ws-record-kept');
+  fs.mkdirSync(wsA);
+  fs.mkdirSync(wsB);
+  try {
+    // 新记录落盘失败:内存里也撤掉,仍按未信任
+    wt._resetTrustStateForTest();
+    useHome(badHome);
+    await assert.rejects(wt.trustWorkspace(wsA, wsA, { configPath: file }), (e) => e.code === 'WRITE_FAILED' && e.status === 500);
+    const a = await wt.trustOf(wsA, { fresh: true });
+    assert.equal(a.trusted, false);
+    assert.equal(a.source, null);
+    assert.equal(await wt.isWorkspaceTrusted(wsA), false);
+    assert.throws(() => gate.assertCliCwd(wsA), (e) => e.code === 'WORKSPACE_NOT_TRUSTED');
+    // 原来就有的记录:先正常写进去,再在落盘失败时重写一次 → 报 WRITE_FAILED,记录仍在
+    wt._resetTrustStateForTest();
+    useHome(goodHome);
+    assert.equal((await wt.trustWorkspace(wsB, wsB, { configPath: file })).source, 'cc-gui');
+    useHome(badHome);
+    await assert.rejects(wt.trustWorkspace(wsB, wsB, { configPath: file }), (e) => e.code === 'WRITE_FAILED');
+    const b = await wt.trustOf(wsB, { fresh: true });
+    assert.equal(b.trusted, true);
+    assert.equal(b.source, 'cc-gui');
+    assert.equal(fs.readFileSync(file, 'utf8'), '{"a":1}', '版本低于门槛时不写命令行配置');
+  } finally {
+    useHome(goodHome);
+    wt._resetTrustStateForTest();
+  }
+});
+
 test('版本解析与门槛', () => {
   assert.deepEqual(wt.parseCliVersion('2.1.341 (Claude Code)'), [2, 1, 341]);
   assert.equal(wt.parseCliVersion('garbage'), null);
@@ -124,6 +186,46 @@ test('版本解析与门槛', () => {
   assert.equal(wt.versionAtLeast([2, 2, 0]), true);
   assert.equal(wt.versionAtLeast([3, 0, 0]), true);
   assert.equal(wt.versionAtLeast(null), false);
+});
+
+test('命令行版本:取不到(出错、输出认不出)只缓存几秒,取到的照旧缓存 60 秒(裁判建议 2)', async () => {
+  assert.ok(wt.VERSION_FAIL_TTL_MS > 0 && wt.VERSION_FAIL_TTL_MS <= 10_000, '取不到的只缓存几秒');
+  assert.equal(wt.VERSION_TTL_MS, 60_000);
+  // 时间由用例拨动;每次取版本都会在假 claude 的参数记录里留一行 --version
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  const versionCalls = () => (fs.existsSync(FAKE_LOG) ? fs.readFileSync(FAKE_LOG, 'utf8').split('\n').filter((l) => l === '--version').length : 0);
+  try {
+    // 超时与出错走同一个分支(execFile 报错 → 输出为 null),这里用出错与认不出两种
+    for (const mode of ['fail', 'garbage']) {
+      wt._resetTrustStateForTest();
+      fs.writeFileSync(FAKE_MODE, mode);
+      const c0 = versionCalls();
+      assert.equal(await wt.cliVersion(), null, mode);
+      assert.equal(versionCalls(), c0 + 1, mode);
+      now += wt.VERSION_FAIL_TTL_MS - 1;
+      assert.equal(await wt.cliVersion(), null, mode);
+      assert.equal(versionCalls(), c0 + 1, `${mode}:几秒之内复用,不重取`);
+      now += 1;
+      fs.writeFileSync(FAKE_MODE, 'ok');
+      assert.deepEqual(await wt.cliVersion(), [2, 1, 341], `${mode}:过了几秒重取`);
+      assert.equal(versionCalls(), c0 + 2, mode);
+    }
+    // 取到的:60 秒内复用(这期间命令行坏了也不重取),满 60 秒才重取
+    fs.writeFileSync(FAKE_MODE, 'fail');
+    const c1 = versionCalls();
+    now += wt.VERSION_TTL_MS - 1;
+    assert.deepEqual(await wt.cliVersion(), [2, 1, 341]);
+    assert.equal(versionCalls(), c1);
+    now += 1;
+    assert.equal(await wt.cliVersion(), null);
+    assert.equal(versionCalls(), c1 + 1);
+  } finally {
+    Date.now = realNow;
+    fs.rmSync(FAKE_MODE, { force: true });
+    wt._resetTrustStateForTest();
+  }
 });
 
 test('claudeConfigPath:CLAUDE_CONFIG_DIR 优先', () => {
@@ -179,6 +281,28 @@ test('自有目录只认 ~/.claude-gui 之下(安全复审建议 2):整理摘要
   } finally {
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
+});
+
+test('自有目录只认 CC-GUI 自己建的几个目录(native-catalog、compact、official-query)及其子目录;~/.claude-gui 本身、皮肤目录不算(安全复审第三轮建议 2)', async () => {
+  const { ownDir, ownEmptyDir } = await import('../../server/utils/own-empty-dir.js');
+  const base = path.join(os.homedir(), '.claude-gui');
+  // 第三方皮肤包解压在 ~/.claude-gui/skins/<名>,里面可以带工作区设置
+  const skin = path.join(base, 'skins', 'some-pack');
+  fs.mkdirSync(path.join(skin, '.claude'), { recursive: true });
+  assert.equal(gate.isOwnDir(skin), false, '皮肤目录');
+  assert.throws(() => gate.assertCliCwd(skin), (e) => e.code === 'WORKSPACE_NOT_TRUSTED', '皮肤目录');
+  assert.equal(gate.isOwnDir(base), false, '~/.claude-gui 本身');
+  assert.throws(() => gate.assertCliCwd(base), (e) => e.code === 'WORKSPACE_NOT_TRUSTED', '~/.claude-gui 本身');
+  // 整理摘要每次调用在 compact 下面建 <pid>-<uuid> 子目录,在那里起命令行
+  const sub = path.join(ownDir('compact'), `${process.pid}-sub`);
+  fs.mkdirSync(sub);
+  assert.equal(gate.isOwnDir(sub), true, '自有目录的子目录');
+  assert.doesNotThrow(() => gate.assertCliCwd(sub));
+  assert.equal(gate.isOwnDir(ownEmptyDir()), true, '自有空目录(原生清单的中立目录)');
+  // 名字只是开头相同的兄弟目录不算
+  const sibling = path.join(base, 'compact-x');
+  fs.mkdirSync(sibling);
+  assert.equal(gate.isOwnDir(sibling), false, '名字开头相同的兄弟目录');
 });
 
 test('取锁报 ENOENT(锁的上级目录不存在或反复消失):建好上级目录后同样先过超时判断与等待(安全复审建议 3)', async () => {

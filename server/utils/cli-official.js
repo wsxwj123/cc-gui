@@ -7,8 +7,8 @@
 // GUI 全程不接触任何凭证。
 //
 // 【为什么没有用户消息也安全】prompt 是一个「永远不吐消息」的 AsyncIterable,CLI 起来后
-// 只等控制请求;persistSession:false 不落任何会话 jsonl,cwd 隔离在系统临时目录,
-// `skipBehaviors:true` 让 /usage 控制不去扫本机最近七天的转写正文。
+// 只等控制请求;persistSession:false 不落任何会话 jsonl,cwd 隔离在 CC-GUI 自有目录
+// ~/.claude-gui/official-query,`skipBehaviors:true` 让 /usage 控制不去扫本机最近七天的转写正文。
 //
 // 控制方法带 EXPERIMENTAL 后缀的按 SDK 自己的警告只当"实验通道":失败一律转成稳定 code
 // 上抛,绝不猜数字。
