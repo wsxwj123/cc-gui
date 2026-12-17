@@ -20,6 +20,7 @@
 // 状态文件 $CGUI_FAKE_CLAUDE_DIR/status-<工作目录名>.json:openedAt、chunksEmitted、interruptedAtChunks、ended。
 // 收场:往 $CGUI_FAKE_CLAUDE_DIR/abort-<工作目录名> 放一个文件,当前回合(以及之后的回合)立刻正常收尾。
 // 流里每条助手快照事件的 uuid = 它对应的会话文件记录的 uuid。一回合结束后进程不退出,继续等下一条用户消息。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
