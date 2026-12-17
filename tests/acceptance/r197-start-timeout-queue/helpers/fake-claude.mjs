@@ -14,6 +14,7 @@
 // 同级合成一轮(文字换行拼接);两轮之间留 1 秒空档(让 <sid>.phase = final 来得及被观察到);
 // 回合被按住(<sid>.slow-ms / .hold-once)期间进程一条事件都不吐,收到的 queued 事件攒着,放行后再依次补发。
 // 新增观察文件 <sid>.stdin.jsonl:命令行从标准输入收到的每条用户消息 { t, uuid, priority, text }。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
