@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const E = process.env;
 export const HOME = E.R230_HOME;
@@ -63,7 +64,13 @@ export function mkHome(name, { servers = {}, configDir = null, settings = {}, ho
   return { home: h, cfg, claudeJson, calls, wrap, work: path.join(h, 'work'), configDir };
 }
 /** 在家目录 h 下建一个工作区(物理路径)。 */
-export function mkWs(h, name) { const w = path.join(h.work, `${name}-${uniq()}`); fs.mkdirSync(w, { recursive: true }); return fs.realpathSync(w); }
+export function mkWs(h, name) {
+  const w = path.join(h.work, `${name}-${uniq()}`); fs.mkdirSync(w, { recursive: true });
+  const real = fs.realpathSync(w);
+  // r249c:工作区登记为已信任。信任记录在命令行读的那份 .claude.json 里:默认在家目录,指定了配置目录时在配置目录下。
+  pretrustWorkspace(h.configDir || h.home, real);
+  return real;
+}
 /** 读出整份命令行配置、只改目标字段、原子写回。 */
 export function editClaudeJson(file, fn) { const j = readJson(file) || {}; fn(j); const tmp = `${file}.r230tmp`; fs.writeFileSync(tmp, JSON.stringify(j, null, 2)); fs.renameSync(tmp, file); }
 export const disabledOf = (file, ws) => ((readJson(file) || {}).projects || {})[ws]?.disabledMcpServers || [];
