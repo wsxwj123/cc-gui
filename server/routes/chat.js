@@ -3143,7 +3143,7 @@ async function handleChatPost(req, res) {
   // r249b:这个工作区 .mcp.json 里未批准、已拒绝的服务器名(排序;只读文件)。进兼容键;冷启时放进命令行层设置
   // disabledMcpjsonServers(列入的服务器不起),与压缩联动合成同一个 --settings 文件(一个进程只带一个),两样都没有时不写文件。
   // 名单读不全(某份 .mcp.json 超过上限或读取出错)时 mcpjsonNoMcp:不起任何 MCP 服务器,写法同第一段读清单进程
-  // (strictMcpConfig 加空 mcpServers,即 --strict-mcp-config 加空配置,并进 options 字面量开头),也进兼容键。
+  // (strictMcpConfig 加空 mcpServers,即 --strict-mcp-config 加空配置,展开在 options 字面量里),也进兼容键。
   const { off: mcpjsonOff, noMcp: mcpjsonNoMcp } = await mcpjsonLaunch(workingDir);
   const mcpjsonLayer = mcpjsonOff.length ? { disabledMcpjsonServers: mcpjsonOff } : null;
   const mcpjsonStrict = mcpjsonNoMcp ? { mcpServers: {}, strictMcpConfig: true } : null;
@@ -3728,8 +3728,8 @@ async function handleChatPost(req, res) {
   // 同开也不加分,能力并入快照。老客户端仍可能带对应请求字段,静默忽略。
 
   const options = {
-    ...mcpjsonStrict,
     model,
+    ...mcpjsonStrict,
     // 新模型(Fable5/Opus4.8·4.7/Sonnet5)默认 adaptive 思考的 display 是 omitted(不回摘要),
     // GUI 就看不到思考内容。显式设 display:'summarized' 让其返回思考摘要;老模型本就 summarized,
     // 设了无副作用。摘要由旁路模型生成、不计入用户 token 计费,恒定常量对所有请求一致(不进 compatKey)。
