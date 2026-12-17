@@ -135,3 +135,22 @@ export async function gitIn(cwd, args, opts = {}) {
   if (!(await isWorkspaceTrusted(cwd))) throw notTrustedError(cwd);
   return execFileP('git', ['-C', cwd, ...args], opts);
 }
+
+/**
+ * r249b:读 git 全局配置的一项(`git config --global --get <key>`),不带工作区:在 CC-GUI 自有空目录起,GIT_CEILING_DIRECTORIES
+ * 设为它的上级,git 不往上找仓库、不读任何仓库配置;同样关掉按需取对象。值原样返回(不展开 ~);没设(git 退出码 1)→ null;
+ * git 不可用、超时等其余错误抛出,由调用方决定怎么处理。
+ */
+export async function gitGlobalConfigGet(key, { env = process.env, timeoutMs = 5000 } = {}) {
+  if (typeof key !== 'string' || !/^[A-Za-z0-9.-]+$/.test(key)) throw new TypeError('gitGlobalConfigGet:key 不合规');
+  const cwd = ownEmptyDir();
+  const childEnv = { ...noLazyFetchEnv(env), GIT_CEILING_DIRECTORIES: path.dirname(cwd) };
+  try {
+    const { stdout } = await execFileP('git', ['config', '--global', '--get', key], { cwd, env: childEnv, timeout: timeoutMs, windowsHide: true, encoding: 'utf8' });
+    const v = String(stdout).replace(/\r?\n$/, '');
+    return v === '' ? null : v;
+  } catch (e) {
+    if (e?.code === 1) return null;
+    throw e;
+  }
+}

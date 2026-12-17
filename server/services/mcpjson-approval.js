@@ -8,11 +8,15 @@
 //   只用「临时文件 + rename」写(硬链接的原文件不受影响),rename 前比对 inode、大小与修改时间,变了就整轮重做,重做 3 次仍冲突回
 //   SETTINGS_BUSY;rename 后回读核对。根是 git 仓库时,批准或拒绝成功后照命令行往全局 git 忽略文件追加 **/.claude/settings.local.json。
 // · 起命令行(mcpjsonBlockedNames):pending、rejected 的名字(排序),由调用方放进命令行层 --settings 的 disabledMcpjsonServers。
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { trustOf, trustKey, claudeConfigPath, notTrustedBody } from './workspace-trust.js';
+import { gitGlobalConfigGet } from './launch-gate.js';
 import { readRegularFileCapped } from '../utils/read-capped.js';
+import { checkWorkspacePath } from '../utils/safe-path.js';
 
 // .mcp.json 的读取上限:比面板展示用的 1 MiB 宽 —— 读不出的文件不贡献名字,而命令行照样会读它、起其中的服务器,上限只防内存耗尽
 export const MCPJSON_LIST_MAX_BYTES = 16 * 1024 * 1024;
@@ -205,3 +209,180 @@ export async function isMcpjsonNotApproved(cwd, name) {
   } catch { return false; }
 }
 export const notApprovedBody = () => ({ code: 'MCP_NOT_APPROVED', error: MESSAGES.MCP_NOT_APPROVED });
+
+// ── 写入 ────────────────────────────────────────────────────────────────────────────────────
+const writeChains = new Map(); // 写入目标(真实路径键)→ 排队的 Promise:同一文件的写入在本进程内串行
+function serialized(key, fn) {
+  const prev = writeChains.get(key) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.catch(() => {});
+  writeChains.set(key, tail);
+  tail.then(() => { if (writeChains.get(key) === tail) writeChains.delete(key); });
+  return run;
+}
+
+/** 按 decision 改两个列表键(原对象上改,其余键与键序不动)→ 是否有变化。新建的列表键只在要加名字时出现。 */
+export function applyDecision(obj, name, decision) {
+  const before = JSON.stringify(obj);
+  const edit = (key, add) => {
+    const cur = own(obj, key);
+    if (add) { if (!(cur || []).includes(name)) obj[key] = [...(cur || []), name]; } else if (cur !== undefined) obj[key] = cur.filter((x) => x !== name);
+  };
+  edit('enabledMcpjsonServers', decision === 'approve');
+  edit('disabledMcpjsonServers', decision === 'reject');
+  return JSON.stringify(obj) !== before;
+}
+const decisionHolds = (obj, name, decision) => {
+  const r = recordsOf(obj);
+  if (!r) return false;
+  if (decision === 'approve') return r.enabled.has(name) && !r.disabled.has(name);
+  if (decision === 'reject') return r.disabled.has(name) && !r.enabled.has(name);
+  return !r.enabled.has(name) && !r.disabled.has(name);
+};
+const sameFile = (a, b) => (!a && !b) || (!!a && !!b && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs);
+
+/** 读写入目标 → { obj, st, mode, dirSt };路径不安全、读不出时抛 ApprovalError。 */
+async function readTarget(root, dir, file) {
+  let dirSt;
+  let st;
+  try { dirSt = await lstatOrNull(dir); } catch { throw fail('SETTINGS_UNREADABLE', 409); }
+  if (dirSt?.isSymbolicLink()) throw fail('SETTINGS_PATH_UNSAFE', 409);
+  if (dirSt && !dirSt.isDirectory()) throw fail('SETTINGS_UNREADABLE', 409);
+  if (dirSt && !inside(await realOr(dir), root)) throw fail('SETTINGS_PATH_UNSAFE', 409);
+  try { st = dirSt ? await lstatOrNull(file) : null; } catch { throw fail('SETTINGS_UNREADABLE', 409); }
+  if (st?.isSymbolicLink()) throw fail('SETTINGS_PATH_UNSAFE', 409);
+  if (st && !st.isFile()) throw fail('SETTINGS_UNREADABLE', 409);
+  if (!st) return { obj: {}, st: null, mode: 0o644, dirSt };
+  let text;
+  try { text = String(await readRegularFileCapped(file, SETTINGS_MAX_BYTES)).replace(/^﻿/, ''); } catch { throw fail('SETTINGS_UNREADABLE', 409); }
+  let obj = {};
+  if (text.trim()) {
+    try { obj = JSON.parse(text); } catch { throw fail('SETTINGS_UNREADABLE', 409); }
+  }
+  if (!recordsOf(obj)) throw fail('SETTINGS_UNREADABLE', 409);
+  return { obj, st, mode: st.mode & 0o777, dirSt };
+}
+
+/**
+ * 写一轮:可写检查 → 建目录(没有时)→ 同目录临时文件 → beforeRename → 比对 → rename → 回读核对。
+ * 返回 'ok' | 'conflict';写不了抛 WRITE_FAILED(新建的 .claude 目录与临时文件清掉,原文件不动)。
+ */
+async function writeOnce({ dir, file, obj, st, mode, dirSt, name, decision, beforeRename }) {
+  try { await fsp.access(st ? file : dirSt ? dir : path.dirname(dir), fs.constants.W_OK); } catch { throw fail('WRITE_FAILED', 500); }
+  let madeDir = false;
+  if (!dirSt) {
+    try { await fsp.mkdir(dir); madeDir = true; } catch (e) {
+      if (e?.code === 'EEXIST') return 'conflict';
+      throw fail('WRITE_FAILED', 500);
+    }
+  }
+  const tmp = path.join(dir, `.settings.local.json.cgui-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`);
+  const cleanup = async () => {
+    await fsp.unlink(tmp).catch(() => {});
+    if (madeDir) await fsp.rmdir(dir).catch(() => {});
+  };
+  let fh = null;
+  try {
+    fh = await fsp.open(tmp, 'wx', mode);
+    await fh.writeFile(`${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+    await fh.sync();
+    await fh.close();
+    fh = null;
+  } catch {
+    try { await fh?.close(); } catch { /* 已关 */ }
+    await cleanup();
+    throw fail('WRITE_FAILED', 500);
+  }
+  if (beforeRename) await beforeRename();
+  // 读出之后到这里,目录或文件被换掉、改动过:这一轮作废,整轮重做
+  const dirNow = await lstatOrNull(dir).catch(() => null);
+  const fileNow = await lstatOrNull(file).catch(() => undefined);
+  if (!dirNow || dirNow.isSymbolicLink() || !dirNow.isDirectory() || (dirSt && dirNow.ino !== dirSt.ino) || fileNow === undefined || !sameFile(st, fileNow)) {
+    await fsp.unlink(tmp).catch(() => {});
+    return 'conflict';
+  }
+  try {
+    for (let i = 0; ; i += 1) {
+      try { await fsp.rename(tmp, file); break; } catch (e) {
+        // Windows:目标被占用时 rename 报 EPERM / EBUSY / EACCES,稍后重试 3 次
+        if (process.platform !== 'win32' || i >= 3 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  } catch {
+    await cleanup();
+    throw fail('WRITE_FAILED', 500);
+  }
+  // 回读核对:rename 之后又被别人改掉 → 按冲突重做
+  let back = null;
+  try { back = JSON.parse(String(await readRegularFileCapped(file, SETTINGS_MAX_BYTES)).replace(/^﻿/, '')); } catch { back = null; }
+  return decisionHolds(back, name, decision) ? 'ok' : 'conflict';
+}
+
+/** 全局 git 忽略文件路径:core.excludesFile(开头的 ~/ 展开为家目录),没设时 ~/.config/git/ignore;取不到或不是绝对路径 → null。 */
+export async function globalIgnoreFile({ home = os.homedir(), readConfig = gitGlobalConfigGet } = {}) {
+  const raw = await readConfig('core.excludesFile');
+  if (raw === null || raw === undefined || raw === '') return path.join(home, '.config/git/ignore'); // path.join 在 Windows 上把 / 换成 \\
+  let p = String(raw);
+  if (p === '~') p = home;
+  else if (p.startsWith('~/') || (process.platform === 'win32' && p.startsWith('~\\'))) p = path.join(home, p.slice(2));
+  return path.isAbsolute(p) ? p : null;
+}
+/** 全局忽略文件里没有 IGNORE_LINE 就追加一行(按去掉首尾空白后整行比较);已有则不动。 */
+export async function ensureGlobalIgnoreLine(opts = {}) {
+  const file = await globalIgnoreFile(opts);
+  if (!file) return { file: null, appended: false };
+  let text = '';
+  try { text = await fsp.readFile(file, 'utf8'); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+  if (text.split(/\r?\n/).some((l) => l.trim() === IGNORE_LINE)) return { file, appended: false };
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  await fsp.appendFile(file, `${text && !text.endsWith('\n') ? '\n' : ''}${IGNORE_LINE}\n`, 'utf8');
+  return { file, appended: true };
+}
+
+/**
+ * PUT /api/mcp-workspace/approval 的实现(接口 3.1)。成功 → { name, state, via? };失败抛 ApprovalError(status、body)。
+ * opts.beforeRename:每轮 rename 之前调用(只供单测模拟并发改动);opts.ignore:全局忽略行的选项(home、readConfig);
+ * opts.trustOf:信任判定(默认 workspace-trust.js 的 trustOf,单测传入替身以免起探测);opts.env / home:读设置用的环境与家目录。
+ */
+export async function decideMcpjson({ cwd, name, decision } = {}, opts = {}) {
+  if (typeof cwd !== 'string' || !cwd || typeof name !== 'string' || !name || !DECISIONS.has(decision)) throw fail('INVALID_INPUT', 400);
+  const gate = await checkWorkspacePath(cwd, { label: 'cwd' });
+  if (!gate?.ok) throw new ApprovalError('INVALID_INPUT', 400, gate?.message || MESSAGES.INVALID_INPUT);
+  let info;
+  try { info = await (opts.trustOf || trustOf)(gate.lexical || cwd); } catch { throw fail('INVALID_INPUT', 400); }
+  if (!info.trusted) {
+    const e = new ApprovalError('WORKSPACE_NOT_TRUSTED', 403, notTrustedBody(info).error);
+    Object.defineProperty(e, 'body', { value: notTrustedBody(info) });
+    throw e;
+  }
+  const ws = info.directory;
+  const root = await realOr(info.root || ws);
+  if (!(await readMcpjsonList(ws)).names.includes(name)) throw fail('MCP_NOT_IN_MCPJSON', 404);
+  const dir = path.join(root, '.claude');
+  const file = path.join(dir, 'settings.local.json');
+  const result = await serialized(trustKey(file), async () => {
+    for (let attempt = 0; ; attempt += 1) {
+      const loc = await readLocations(ws, root, opts);
+      if (decision !== 'revoke') {
+        // 相反记录在写入目标以外:批准看别处的拒绝,拒绝看别处的批准列表(别处的 enableAll 不算)
+        const key = decision === 'approve' ? 'disabled' : 'enabled';
+        for (const [where, r] of loc.list) {
+          if (where !== loc.target && r && r[key].has(name)) {
+            throw new ApprovalError('DECIDED_ELSEWHERE', 409, `${MESSAGES.DECIDED_ELSEWHERE}(${LOCATION_LABELS[where]})`, { location: where });
+          }
+        }
+      }
+      const t = await readTarget(root, dir, file);
+      const outcome = applyDecision(t.obj, name, decision)
+        ? await writeOnce({ dir, file, ...t, name, decision, beforeRename: opts.beforeRename })
+        : 'ok';
+      if (outcome === 'ok') return stateFrom(name, (await readLocations(ws, root, opts)).list);
+      if (attempt >= MAX_REDO) throw fail('SETTINGS_BUSY', 409);
+    }
+  });
+  if (decision !== 'revoke' && info.inGit) {
+    try { await ensureGlobalIgnoreLine(opts.ignore); } catch (e) { console.warn(`[mcpjson-approval] 全局 git 忽略行未写入 err=${e?.code || e?.message || 'Error'}`); }
+  }
+  return { name, ...result };
+}

@@ -18,6 +18,7 @@ import { makeListCache } from '../utils/list-cache.js';
 import {
   readMcpTools, readPluginDetails, invalidateCatalog, CatalogError, toggleMcpInWorkspace, readWorkspaceMcpState,
 } from '../services/native-catalog.js';
+import { decideMcpjson, ApprovalError } from '../services/mcpjson-approval.js'; // r249b
 
 const execFileP = promisify(execFile);
 
@@ -1987,6 +1988,21 @@ router.put('/mcp-workspace', async (req, res) => {
       enabled: field('enabled'),
     }));
   } catch (err) { sendCatalogError(res, err); }
+});
+
+// PUT /api/mcp-workspace/approval { cwd, name, decision:approve|reject|revoke } — r249b(接口 3.1):批准、拒绝或撤销工作区 .mcp.json
+// 里的一台服务器。写根的 .claude/settings.local.json(根就是工作区时即工作区本地设置),只改两个列表键;成功 → { name, state, via? }。
+// 校验、判定、写入与错误码都在 services/mcpjson-approval.js;失败 → { code, error, location? },未信任 → 第一段的统一 403 返回体。
+router.put('/mcp-workspace/approval', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const field = (k) => (Object.hasOwn(body, k) ? body[k] : undefined);
+    res.json(await decideMcpjson({ cwd: field('cwd'), name: field('name'), decision: field('decision') }));
+  } catch (err) {
+    if (err instanceof ApprovalError) return res.status(err.status).json(err.body);
+    console.warn(`[mcp-approval] 未预期的错误 err=${err?.code || 'Error'}`);
+    res.status(500).json({ code: 'WRITE_FAILED', error: '写入工作区本地设置失败,原文件未改动' });
+  }
 });
 
 export default router;
