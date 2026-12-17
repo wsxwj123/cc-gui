@@ -81,3 +81,21 @@ export async function pretrustViaApi(base, workspace) {
   if (p.status !== 200) throw new Error(`夹具前置:POST /api/workspace-trust 应 200,实际 ${p.status} ${JSON.stringify(pb)}`);
   return pb;
 }
+
+/**
+ * 同 pretrustWorkspace,另外在 <home>/.claude/.claude.json 也登记一份。
+ * 套件的 claude 垫片若把真实命令行的 CLAUDE_CONFIG_DIR 指到 <home>/.claude,命令行读的是这一份(假命令行与后端读 <home>/.claude.json)。
+ */
+export function pretrustWorkspaceAlsoConfigDir(home, workspace) {
+  const key = pretrustWorkspace(home, workspace);
+  const file = path.join(home, '.claude', '.claude.json');
+  let obj = {};
+  try { obj = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { obj = {}; }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) obj = {};
+  if (!obj.projects || typeof obj.projects !== 'object' || Array.isArray(obj.projects)) obj.projects = {};
+  const entry = obj.projects[key] && typeof obj.projects[key] === 'object' ? obj.projects[key] : {};
+  obj.projects[key] = { ...entry, hasTrustDialogAccepted: true };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  writeJsonAtomic(file, obj);
+  return key;
+}
