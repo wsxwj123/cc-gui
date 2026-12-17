@@ -29,6 +29,11 @@ test('chatCompatKey:名单为空或不给时键相同;名单不同键不同;mjOf
   const keys = Object.keys(JSON.parse(withEpoch));
   assert.deepEqual(keys.slice(-2), ['mjOff', 'mcpWs']);
   assert.equal(withMcpWsEpoch(withEpoch, 0), kab);
+  // 名单读不全:mjNone 进键(为 false 时不出现),也排在 mcpWs 之前
+  assert.equal(chatCompatKey({ ...base, mjNone: false }), k0);
+  const kn = chatCompatKey({ ...base, mjOff: ['a'], mjNone: true });
+  assert.notEqual(kn, chatCompatKey({ ...base, mjOff: ['a'] }));
+  assert.deepEqual(Object.keys(JSON.parse(withMcpWsEpoch(kn, 2))).slice(-3), ['mjOff', 'mjNone', 'mcpWs']);
 });
 
 test('bgHookSettings:名单非空时并进设置、文件名随之变化;为空时与改动前逐字相同', () => {

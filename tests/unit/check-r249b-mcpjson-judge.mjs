@@ -48,15 +48,26 @@ test('readMcpjsonList:逐级向上、就近优先、同名只算一台;解析不
   assert.ok(!n.unparsable.some((f) => f.startsWith(none)));
 });
 
-test('readMcpjsonList:.mcp.json 是目录 → 算解析不了;超过上限 → 算解析不了', async () => {
+test('readMcpjsonList:.mcp.json 是目录 → 按没有处理;超过上限、读取出错(权限不足)→ 列在 unreadable,不算 unparsable', async () => {
   const d = mkdir('dirjson');
   fs.mkdirSync(path.join(d, '.mcp.json'));
-  assert.ok((await M.readMcpjsonList(d)).unparsable.includes(path.join(d, '.mcp.json')));
+  const rd = await M.readMcpjsonList(d);
+  assert.ok(!rd.unparsable.includes(path.join(d, '.mcp.json')) && !rd.unreadable.includes(path.join(d, '.mcp.json')));
   const big = mkdir('big');
   const fd = fs.openSync(path.join(big, '.mcp.json'), 'w');
   fs.ftruncateSync(fd, M.MCPJSON_LIST_MAX_BYTES + 1); fs.closeSync(fd);
   const r = await M.readMcpjsonList(big);
-  assert.ok(r.unparsable.includes(path.join(big, '.mcp.json')));
+  assert.ok(r.unreadable.includes(path.join(big, '.mcp.json')));
+  assert.ok(!r.unparsable.includes(path.join(big, '.mcp.json')));
+  if (process.getuid?.() !== 0) {
+    const locked = mkdir('locked');
+    write(path.join(locked, '.mcp.json'), { mcpServers: { hidden: {} } });
+    fs.chmodSync(path.join(locked, '.mcp.json'), 0o000);
+    try {
+      const rl = await M.readMcpjsonList(locked);
+      assert.deepEqual([rl.unreadable.includes(path.join(locked, '.mcp.json')), rl.names.includes('hidden'), rl.unparsable.includes(path.join(locked, '.mcp.json'))], [true, false, false]);
+    } finally { fs.chmodSync(path.join(locked, '.mcp.json'), 0o644); }
+  }
 });
 
 test('recordsOf:列表键不是数组、顶层不是对象 → null;enableAll 只认 true', () => {

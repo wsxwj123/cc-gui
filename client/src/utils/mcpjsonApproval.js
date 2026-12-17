@@ -21,7 +21,8 @@ export function mcpjsonDecisions(state, elsewhere) {
 }
 
 /**
- * 提示行文案(接口第 1 节):有 N 台 pending 用第一句,有解析不了的 .mcp.json 用第二句,两者都有时接成一行;都没有为空串。
+ * 提示行文案(接口第 1 节):有 N 台 pending 用第一句,有解析不了的 .mcp.json 用第二句,有超过上限或读取出错的用第三句,
+ * 几种都有时接成一行;都没有为空串。
  * 未信任的工作区(mcpjson 缺失或 state 为 untrusted)不出这一行。
  */
 export function mcpjsonHintText(mcpjson) {
@@ -32,6 +33,7 @@ export function mcpjsonHintText(mcpjson) {
   const parts = [];
   if (pending > 0) parts.push(`工作区 .mcp.json 中有 ${pending} 个 MCP 服务器未经批准，未启动。可在 MCP 面板中批准，下一条消息起生效。`);
   if (Array.isArray(mcpjson.unparsable) && mcpjson.unparsable.length > 0) parts.push('工作区 .mcp.json 无法解析，其中的 MCP 服务器未启动。');
+  if (Array.isArray(mcpjson.unreadable) && mcpjson.unreadable.length > 0) parts.push('工作区 .mcp.json 无法完整读取，本会话不启动任何 MCP 服务器。');
   return parts.join(' ');
 }
 

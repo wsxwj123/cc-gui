@@ -16,7 +16,7 @@ import {
 } from '../utils/workflow-progress.js';
 import { dropPendingForSession } from './permissions.js';
 import { bgHookSettings, writeBgHookSettings, hooksOffReason } from '../utils/bg-hook-settings.js';
-import { mcpjsonBlockedNames } from '../services/mcpjson-approval.js'; // r249b
+import { mcpjsonLaunch } from '../services/mcpjson-approval.js'; // r249b
 import { readAgents, ownProbePids, invalidateCatalog } from '../services/native-catalog.js';
 
 const execFileP = promisify(execFile);
@@ -589,7 +589,7 @@ router.post('/agents/background/dispatch', async (req, res) => {
   // 量的是**最终**那条 argv:--settings 的文件名由配置内容算出(bgHookSettings 是纯计算),
   // 可以先入账再落文件 —— 被拒时不留孤儿 settings 文件。端口取服务端真实监听端口。
   // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器名并进同一个设置文件(disabledMcpjsonServers),后台代理里不起
-  const mcpjsonOff = await mcpjsonBlockedNames(dir);
+  const { off: mcpjsonOff, noMcp: mcpjsonNoMcp } = await mcpjsonLaunch(dir);
   const hookSettings = bgHookSettings({ mode, port: req.socket?.localPort, waitMs: process.env.CGUI_HOOK_TIMEOUT_MS, dir: BG_HOOK_DIR, disabledMcpjsonServers: mcpjsonOff, ...bgHookRunner() });
   const hookArgs = ['--settings', hookSettings.file];
   const budget = winCmdLineBudget(resolveClaude()?.path || '', [...args, ...hookArgs, ...modelArgs]);
@@ -612,6 +612,8 @@ router.post('/agents/background/dispatch', async (req, res) => {
   }
   // 挂不上钩子就不派:「逐步确认」「规划」档没有应答通道 = 代理必然卡在授权等待永不返回;
   // 「接受编辑」档的删除会不问就执行。都不能"降级"成没有钩子。
+  // r249b:名单读不全(某份 .mcp.json 超过上限或读取出错)→ 不起任何 MCP 服务器(空配置 + 只认它)
+  if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config');
   try { args.push('--settings', await writeBgHookSettings(hookSettings)); }
   catch (e) { return res.status(500).json({ error: `无法写入授权 hook 配置(${e.message});已取消派发` }); }
   args.push(...modelArgs);

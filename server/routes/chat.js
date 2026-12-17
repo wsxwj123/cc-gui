@@ -9,7 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { query as sdkQuery, AbortError } from '@anthropic-ai/claude-agent-sdk';
 import { cliQuery, cliSpawnOptions } from '../services/launch-gate.js';
-import { mcpjsonBlockedNames } from '../services/mcpjson-approval.js'; // r249b
+import { mcpjsonLaunch } from '../services/mcpjson-approval.js'; // r249b
 // r249a:开发包会话经 cliQuery 把关(未信任工作区不起进程);保留本文件对开发包的导入,单测的开发包替身照常生效。
 const query = (p) => cliQuery(p, sdkQuery);
 import { workspaceTrustGate, isWorkspaceTrusted } from '../services/workspace-trust.js';
@@ -2153,7 +2153,7 @@ function readSettingsSplit() {
   return settingsSplitCache;
 }
 
-export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff }) { // export 仅为可单测
+export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone }) { // export 仅为可单测
   const { nonPerm, perm } = readSettingsSplit();
   if (lastPermFp === null) lastPermFp = perm;              // 首次调用建基线,不推进代数
   else if (perm !== lastPermFp) {
@@ -2215,6 +2215,8 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
     // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器名(排序后),冷启时放进命令行层 disabledMcpjsonServers(进程起时定死)。
     // 批准状态变了,下一条消息算出的键不同:空闲的常驻进程关掉、按新名单另起。名单为空时不出现(键与改动前逐字相同)。
     ...(Array.isArray(mjOff) && mjOff.length ? { mjOff } : {}),
+    // r249b:名单读不全时整个工作区不起任何 MCP 服务器;这个状态变了也要另起进程。为 false 时不出现。
+    ...(mjNone ? { mjNone: 1 } : {}),
     // r230:这个工作区的 MCP 代数(按工作区停用 / 启用 MCP 服务器后加一);必须排在最后,为 0 时不出现(见 withMcpWsEpoch)。
     ...(mcpWs ? { mcpWs } : {}),
   });
@@ -3140,11 +3142,14 @@ async function handleChatPost(req, res) {
   const wantEffort = (effort && VALID_EFFORTS.has(effort)) ? effort : null;
   // r249b:这个工作区 .mcp.json 里未批准、已拒绝的服务器名(排序;只读文件)。进兼容键;冷启时放进命令行层设置
   // disabledMcpjsonServers(列入的服务器不起),与压缩联动合成同一个 --settings 文件(一个进程只带一个),两样都没有时不写文件。
-  const mcpjsonOff = await mcpjsonBlockedNames(workingDir);
+  // 名单读不全(某份 .mcp.json 超过上限或读取出错)时 mcpjsonNoMcp:不起任何 MCP 服务器,写法同第一段读清单进程
+  // (strictMcpConfig 加空 mcpServers,即 --strict-mcp-config 加空配置,并进 options 字面量开头),也进兼容键。
+  const { off: mcpjsonOff, noMcp: mcpjsonNoMcp } = await mcpjsonLaunch(workingDir);
   const mcpjsonLayer = mcpjsonOff.length ? { disabledMcpjsonServers: mcpjsonOff } : null;
+  const mcpjsonStrict = mcpjsonNoMcp ? { mcpServers: {}, strictMcpConfig: true } : null;
   const reuseKey = chatCompatKey({
     workingDir, appendSystemPrompt, promptSuggestions,
-    mjOff: mcpjsonOff,
+    mjOff: mcpjsonOff, mjNone: mcpjsonNoMcp,
     globalRead, dirs: [...dirSet].sort(),
     maxBudgetUsd: budget,
     acw: acwSettings?.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS ?? null,
@@ -3723,6 +3728,7 @@ async function handleChatPost(req, res) {
   // 同开也不加分,能力并入快照。老客户端仍可能带对应请求字段,静默忽略。
 
   const options = {
+    ...mcpjsonStrict,
     model,
     // 新模型(Fable5/Opus4.8·4.7/Sonnet5)默认 adaptive 思考的 display 是 omitted(不回摘要),
     // GUI 就看不到思考内容。显式设 display:'summarized' 让其返回思考摘要;老模型本就 summarized,
@@ -3802,7 +3808,7 @@ async function handleChatPost(req, res) {
   let acwTmpFile = null;
   {
     const acw = acwSettings; // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)
-    const cliLayer = (acw || mcpjsonLayer) ? { ...acw, ...mcpjsonLayer } : null; // r249b:见 mcpjsonLayer 处注释
+    const cliLayer = (acw || mcpjsonLayer) ? { ...acw, ...mcpjsonLayer } : null;
     if (cliLayer) {
       try {
         acwTmpFile = pathJoin(tmpdir(), `cgui-acw-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
@@ -6890,8 +6896,9 @@ router.get('/context/:sessionId', async (req, res) => {
   const model = safeModelArg(request.model || meta.model);
   if (model) args.push('--model', model);
   // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器不起(命令行层设置;Windows 经 cmd.exe 时由 claudeSpawn 落成临时文件)
-  const mcpjsonOff = await mcpjsonBlockedNames(cwd);
+  const { off: mcpjsonOff, noMcp: mcpjsonNoMcp } = await mcpjsonLaunch(cwd);
   if (mcpjsonOff.length) args.push('--settings', JSON.stringify({ disabledMcpjsonServers: mcpjsonOff }));
+  if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'); // 名单读不全:不起任何 MCP 服务器
   let proc;
   try {
     proc = claudeSpawn(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv(), shell: false });

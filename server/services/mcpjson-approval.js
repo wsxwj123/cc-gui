@@ -7,7 +7,8 @@
 // · 写入(decideMcpjson):根的 .claude/settings.local.json(根就是工作区时即 local),只改两个列表键;命令行写它不取锁,这里按文件串行,
 //   只用「临时文件 + rename」写(硬链接的原文件不受影响),rename 前比对 inode、大小与修改时间,变了就整轮重做,重做 3 次仍冲突回
 //   SETTINGS_BUSY;rename 后回读核对。根是 git 仓库时,批准或拒绝成功后照命令行往全局 git 忽略文件追加 **/.claude/settings.local.json。
-// · 起命令行(mcpjsonBlockedNames):pending、rejected 的名字(排序),由调用方放进命令行层 --settings 的 disabledMcpjsonServers。
+// · 起命令行(mcpjsonLaunch):pending、rejected 的名字(排序)由调用方放进命令行层 --settings 的 disabledMcpjsonServers;
+//   名单读不全(某份 .mcp.json 超过上限或读取出错)时,整个工作区不起任何 MCP 服务器。
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -82,30 +83,34 @@ export function parseMcpjson(text) {
 }
 
 /**
- * 名单:从 dir 起逐级向上到文件系统根读 .mcp.json → { names, unparsable }。names 按就近优先、同名只算一台;
- * unparsable 为解析不了(或存在却读不出、超过上限)的文件的真实路径。不存在的不算。
+ * 名单:从 dir 起逐级向上到文件系统根读 .mcp.json → { names, unparsable, unreadable }。names 按就近优先、同名只算一台;
+ * unparsable 为解析不了的文件的真实路径;unreadable 为普通文件却超过上限或读取出错(权限不足等)的文件的真实路径
+ * (名字列不全,起命令行时整个工作区不起任何 MCP 服务器)。与命令行的读法一致:符号链接跟随到目标;不存在、不是普通文件
+ * (目录等)的按没有这份文件处理。
  */
 export async function readMcpjsonList(dir) {
   const names = [];
   const seen = new Set();
   const unparsable = [];
+  const unreadable = [];
   let d = path.resolve(String(dir));
   for (let i = 0; i < MAX_WALK_LEVELS; i += 1) {
     const file = path.join(d, '.mcp.json');
-    let servers = null;
-    let present = true;
-    try { servers = parseMcpjson(await readRegularFileCapped(file, MCPJSON_LIST_MAX_BYTES)); } catch (e) {
-      present = !(e?.code === 'ENOENT' || e?.code === 'ENOTDIR');
+    let text = null;
+    try { text = await readRegularFileCapped(file, MCPJSON_LIST_MAX_BYTES); } catch (e) {
+      if (!ABSENT_CODES.has(e?.code)) unreadable.push(await realOr(file));
     }
+    const servers = text === null ? null : parseMcpjson(text);
     if (servers) {
       for (const n of Object.keys(servers)) if (!seen.has(n)) { seen.add(n); names.push(n); }
-    } else if (present) unparsable.push(await realOr(file));
+    } else if (text !== null) unparsable.push(await realOr(file));
     const up = path.dirname(d);
     if (up === d) break;
     d = up;
   }
-  return { names, unparsable };
+  return { names, unparsable, unreadable };
 }
+const ABSENT_CODES = new Set(['ENOENT', 'ENOTDIR', 'ENOTREG', 'EISDIR']); // 没有这份文件 / 不是普通文件
 
 /** 一处设置里的记录:{ enabled:Set, disabled:Set, all } ;不是对象、列表键存在却不是数组 → null(按没有记录处理)。 */
 export function recordsOf(obj) {
@@ -172,28 +177,31 @@ export function stateFrom(name, list) {
 export async function mcpjsonStatus(cwd, { info = null, env, home, platform } = {}) {
   const t = info || await trustOf(cwd);
   const ws = t.directory;
-  const { names, unparsable } = await readMcpjsonList(ws);
+  const { names, unparsable, unreadable } = await readMcpjsonList(ws);
   if (!t.trusted) {
-    return { trusted: false, directory: ws, root: t.root, inGit: !!t.inGit, target: null, servers: names.map((name) => ({ name, state: 'untrusted' })), unparsable };
+    return { trusted: false, directory: ws, root: t.root, inGit: !!t.inGit, target: null, servers: names.map((name) => ({ name, state: 'untrusted' })), unparsable, unreadable };
   }
   const root = await realOr(t.root || ws);
   const loc = await readLocations(ws, root, { env, home, platform });
   return {
     trusted: true, directory: ws, root, inGit: !!t.inGit, target: loc.target,
-    servers: names.map((name) => ({ name, ...stateFrom(name, loc.list) })), unparsable,
+    servers: names.map((name) => ({ name, ...stateFrom(name, loc.list) })), unparsable, unreadable,
   };
 }
 
 /**
- * 起命令行时要拦的名字:名单里 pending、rejected 的(排序后)。未信任时为名单全部;判定出错(工作区取不到真实路径等)时
- * 按给的路径读名单、全部拦下。只读文件,不起进程(信任判定走缓存;未缓存时由 trustOf 起探测)。
+ * 起命令行时用 → { off, noMcp }。off:名单里 pending、rejected 的名字(排序后;未信任时为名单全部),放进命令行层
+ * disabledMcpjsonServers。noMcp:有 .mcp.json 超过上限或读取出错(名字列不全)→ 这个工作区不起任何 MCP 服务器
+ * (--strict-mcp-config 加空配置)。判定出错时按给的路径读名单、全部拦下;连名单也读不了按列不全处理。
+ * 只读文件,不起进程(信任判定走缓存;未缓存时由 trustOf 起探测)。
  */
-export async function mcpjsonBlockedNames(cwd) {
+export async function mcpjsonLaunch(cwd) {
+  const pick = (names, unreadable) => ({ off: names.slice().sort(), noMcp: unreadable.length > 0 });
   try {
     const st = await mcpjsonStatus(cwd);
-    return st.servers.filter((s) => s.state !== 'approved').map((s) => s.name).sort();
+    return pick(st.servers.filter((s) => s.state !== 'approved').map((s) => s.name), st.unreadable);
   } catch {
-    try { return (await readMcpjsonList(cwd)).names.sort(); } catch { return []; }
+    try { const l = await readMcpjsonList(cwd); return pick(l.names, l.unreadable); } catch { return { off: [], noMcp: true }; }
   }
 }
 

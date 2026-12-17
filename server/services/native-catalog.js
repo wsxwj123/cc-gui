@@ -1294,13 +1294,13 @@ export function createNativeCatalog(overrides = {}) {
     if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
     const ws = c.cwd;
     // r249a:未信任时只读 .mcp.json 列名字(state:untrusted),不读运行状态、不起进程。r249b:名单改由 mcpjson-approval 的
-    // readMcpjsonList 读(工作区起逐级向上、去 BOM、严格解析),与判定、提示行共用一份;解析不了的文件列在 unparsable。
+    // readMcpjsonList 读(工作区起逐级向上、去 BOM、严格解析),与判定、提示行共用一份;解析不了的文件列在 unparsable,超过上限或读取出错的列在 unreadable。
     if (!(await d.isTrusted(ws))) {
-      let list = { names: [], unparsable: [] };
+      let list = { names: [], unparsable: [], unreadable: [] };
       try { list = await readMcpjsonList(ws); } catch { /* 读不出:空名单 */ }
       return {
         cwd: ws, live: false, disabled: [], servers: [], error: null, workspaceTrusted: false,
-        mcpjson: { servers: list.names.map((name) => ({ name, state: 'untrusted' })), unparsable: list.unparsable },
+        mcpjson: { servers: list.names.map((name) => ({ name, state: 'untrusted' })), unparsable: list.unparsable, unreadable: list.unreadable },
       };
     }
     const [store, live] = await Promise.all([

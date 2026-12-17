@@ -6,6 +6,7 @@ import { mcpjsonHintText, mcpjsonDecisions, onMcpjsonChange, notifyMcpjsonChange
 
 const PENDING = (n) => `工作区 .mcp.json 中有 ${n} 个 MCP 服务器未经批准，未启动。可在 MCP 面板中批准，下一条消息起生效。`;
 const BAD = '工作区 .mcp.json 无法解析，其中的 MCP 服务器未启动。';
+const PARTIAL = '工作区 .mcp.json 无法完整读取，本会话不启动任何 MCP 服务器。';
 
 test('提示行:按 pending 台数出第一句,有解析不了的出第二句,两者都有时接成一行;都没有、未信任、缺字段为空串', () => {
   const s = (state) => ({ name: state, state });
@@ -14,6 +15,8 @@ test('提示行:按 pending 台数出第一句,有解析不了的出第二句,�
   assert.equal(mcpjsonHintText({ servers: [s('pending')], unparsable: ['/w/.mcp.json'] }), `${PENDING(1)} ${BAD}`);
   assert.equal(mcpjsonHintText({ servers: [s('approved'), s('rejected')], unparsable: [] }), '');
   assert.equal(mcpjsonHintText({ servers: [s('untrusted')], unparsable: ['/w/.mcp.json'] }), '');
+  assert.equal(mcpjsonHintText({ servers: [], unparsable: [], unreadable: ['/w/.mcp.json'] }), PARTIAL);
+  assert.equal(mcpjsonHintText({ servers: [s('pending')], unparsable: ['/a'], unreadable: ['/b'] }), `${PENDING(1)} ${BAD} ${PARTIAL}`);
   assert.equal(mcpjsonHintText(null), '');
   assert.equal(mcpjsonHintText({}), '');
 });
