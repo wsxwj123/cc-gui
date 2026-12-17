@@ -181,6 +181,28 @@ test('自有目录只认 ~/.claude-gui 之下(安全复审建议 2):整理摘要
   }
 });
 
+test('自有目录只认 CC-GUI 自己建的几个目录(native-catalog、compact、official-query)及其子目录;~/.claude-gui 本身、皮肤目录不算(安全复审第三轮建议 2)', async () => {
+  const { ownDir, ownEmptyDir } = await import('../../server/utils/own-empty-dir.js');
+  const base = path.join(os.homedir(), '.claude-gui');
+  // 第三方皮肤包解压在 ~/.claude-gui/skins/<名>,里面可以带工作区设置
+  const skin = path.join(base, 'skins', 'some-pack');
+  fs.mkdirSync(path.join(skin, '.claude'), { recursive: true });
+  assert.equal(gate.isOwnDir(skin), false, '皮肤目录');
+  assert.throws(() => gate.assertCliCwd(skin), (e) => e.code === 'WORKSPACE_NOT_TRUSTED', '皮肤目录');
+  assert.equal(gate.isOwnDir(base), false, '~/.claude-gui 本身');
+  assert.throws(() => gate.assertCliCwd(base), (e) => e.code === 'WORKSPACE_NOT_TRUSTED', '~/.claude-gui 本身');
+  // 整理摘要每次调用在 compact 下面建 <pid>-<uuid> 子目录,在那里起命令行
+  const sub = path.join(ownDir('compact'), `${process.pid}-sub`);
+  fs.mkdirSync(sub);
+  assert.equal(gate.isOwnDir(sub), true, '自有目录的子目录');
+  assert.doesNotThrow(() => gate.assertCliCwd(sub));
+  assert.equal(gate.isOwnDir(ownEmptyDir()), true, '自有空目录(原生清单的中立目录)');
+  // 名字只是开头相同的兄弟目录不算
+  const sibling = path.join(base, 'compact-x');
+  fs.mkdirSync(sibling);
+  assert.equal(gate.isOwnDir(sibling), false, '名字开头相同的兄弟目录');
+});
+
 test('取锁报 ENOENT(锁的上级目录不存在或反复消失):建好上级目录后同样先过超时判断与等待(安全复审建议 3)', async () => {
   // 上级目录不存在:建好后照常写入,不留锁
   const missing = path.join(root, `cfg-missing-${seq += 1}`, 'sub', '.claude.json');
