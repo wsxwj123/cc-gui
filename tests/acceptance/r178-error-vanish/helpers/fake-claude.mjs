@@ -15,6 +15,7 @@
 // 夹具里每个用例一个独立工作区、一个会话,所以按工作目录名计数 = 按会话计数。
 // 回合结束后进程不退出,继续等下一条用户消息。
 // GUI 起标题用的另一次调用(工作目录名里带 cgui-title-)立刻回一个短标题,不落盘、不碰状态文件。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
