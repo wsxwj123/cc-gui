@@ -11,6 +11,7 @@
 // 用例才能区分「回合还没开始」与「回合已结束」,也让「回合进行中」的观察有时间窗。
 // 回合结束后进程不退出,继续等下一条用户消息。
 // GUI 起标题用的另一次调用(工作目录名里带 cgui-title-)立刻回一个短标题,不落盘。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
