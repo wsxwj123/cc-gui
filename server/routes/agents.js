@@ -592,6 +592,9 @@ router.post('/agents/background/dispatch', async (req, res) => {
   const { off: mcpjsonOff, noMcp: mcpjsonNoMcp } = await mcpjsonLaunch(dir);
   const hookSettings = bgHookSettings({ mode, port: req.socket?.localPort, waitMs: process.env.CGUI_HOOK_TIMEOUT_MS, dir: BG_HOOK_DIR, disabledMcpjsonServers: mcpjsonOff, ...bgHookRunner() });
   const hookArgs = ['--settings', hookSettings.file];
+  // r249b:名单读不全(某份 .mcp.json 超过上限或读取出错)→ 不起任何 MCP 服务器(空配置 + 只认它)。先推入再量长度,
+  // 这两个参数也算进经 cmd.exe 的命令行长度(安全审计建议 4)
+  if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config');
   const budget = winCmdLineBudget(resolveClaude()?.path || '', [...args, ...hookArgs, ...modelArgs]);
   if (budget.over) {
     return res.status(400).json({ error: `Windows 上后台代理的提示词经 cmd.exe 传递,展开后的命令行 ${budget.length} 字符(原文 ${prompt.trim().length} 字符),超过上限 ${budget.limit};请缩短提示词或改用会话内发送` });
@@ -612,8 +615,6 @@ router.post('/agents/background/dispatch', async (req, res) => {
   }
   // 挂不上钩子就不派:「逐步确认」「规划」档没有应答通道 = 代理必然卡在授权等待永不返回;
   // 「接受编辑」档的删除会不问就执行。都不能"降级"成没有钩子。
-  // r249b:名单读不全(某份 .mcp.json 超过上限或读取出错)→ 不起任何 MCP 服务器(空配置 + 只认它)
-  if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config');
   try { args.push('--settings', await writeBgHookSettings(hookSettings)); }
   catch (e) { return res.status(500).json({ error: `无法写入授权 hook 配置(${e.message});已取消派发` }); }
   args.push(...modelArgs);

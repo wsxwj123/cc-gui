@@ -13,7 +13,7 @@ const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r249b-launch
 process.env.HOME = path.join(ROOT, 'home');
 process.env.USERPROFILE = process.env.HOME;
 fs.mkdirSync(path.join(process.env.HOME, '.claude'), { recursive: true });
-const { chatCompatKey, withMcpWsEpoch, writeSessionSettingsLayer } = await import('../../server/routes/chat.js');
+const { chatCompatKey, withMcpWsEpoch, writeSessionSettingsLayer, jsonArgsToTempFiles } = await import('../../server/routes/chat.js');
 const { bgHookSettings, writeBgHookSettings } = await import('../../server/utils/bg-hook-settings.js');
 
 const base = { workingDir: path.join(ROOT, 'ws'), appendSystemPrompt: '', promptSuggestions: false, globalRead: false, dirs: [], maxBudgetUsd: null, acw: null, genui: true };
@@ -115,4 +115,38 @@ test('writeBgHookSettings:临时文件独占创建、0600、名字带随机数(�
       assert.deepEqual(fs.readdirSync(ro), []);
     } finally { fs.chmodSync(ro, 0o700); }
   }
+});
+
+test('jsonArgsToTempFiles(Windows 经 cmd.exe):内联 JSON 落成独占、0600 的文件;写不出时抛 CLI_SETTINGS_WRITE_FAILED、删掉已写的,不退回内联', () => {
+  const settings = JSON.stringify({ disabledMcpjsonServers: ['%PATH%', 'a'] });
+  const args = ['-p', '/context', '--settings', settings, '--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'];
+  const dir = fs.mkdtempSync(path.join(ROOT, 'jsonargs-'));
+  const r = jsonArgsToTempFiles(args, { dir });
+  assert.equal(r.tempFiles.length, 2);
+  assert.deepEqual([r.args[3], r.args[5]], r.tempFiles);
+  assert.deepEqual([fs.readFileSync(r.tempFiles[0], 'utf8'), fs.readFileSync(r.tempFiles[1], 'utf8')], [settings, '{"mcpServers":{}}']);
+  if (process.platform !== 'win32') assert.deepEqual(r.tempFiles.map((f) => fs.statSync(f).mode & 0o777), [0o600, 0o600]);
+  assert.deepEqual(args[3], settings, '原数组不改');
+  const asPath = ['--settings', '/x/s.json'];
+  assert.equal(jsonArgsToTempFiles(asPath, { dir }).args, asPath, '已是路径的不落盘');
+  // 第二个写不出:抛出,第一个已写的删掉
+  const half = fs.mkdtempSync(path.join(ROOT, 'jsonargs-half-'));
+  const write = (f, t, o) => {
+    if (f.includes('cgui-mcp-config-')) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    fs.writeFileSync(f, t, o);
+  };
+  assert.throws(() => jsonArgsToTempFiles(args, { dir: half, write }), (e) => e.code === 'CLI_SETTINGS_WRITE_FAILED' && /EACCES/.test(e.message));
+  assert.deepEqual(fs.readdirSync(half), []);
+  if (canChmodDeny) {
+    const ro = fs.mkdtempSync(path.join(ROOT, 'jsonargs-ro-'));
+    fs.chmodSync(ro, 0o500);
+    try {
+      assert.throws(() => jsonArgsToTempFiles(args, { dir: ro }), (e) => e.code === 'CLI_SETTINGS_WRITE_FAILED');
+      assert.deepEqual(fs.readdirSync(ro), []);
+    } finally { fs.chmodSync(ro, 0o700); }
+  }
+  // /context:这一错误按拿不到回 available:false(源码守卫)
+  const src = fs.readFileSync(new URL('../../server/routes/chat.js', import.meta.url), 'utf8');
+  const ctx = src.slice(src.indexOf("router.get('/context/:sessionId'"));
+  assert.match(ctx.slice(0, ctx.indexOf('proc.stderr?.resume();')), /if \(e\?\.code === 'CLI_SETTINGS_WRITE_FAILED'\) return res\.json\(\{ available: false/);
 });

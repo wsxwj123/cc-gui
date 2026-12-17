@@ -184,7 +184,9 @@ const MAX_EARLY_LINES = 5000;
 // Windows(cmd.exe /c 分支)专用:把内联 JSON 参数落成临时文件、改传路径。cmd.exe 会重
 // 解析参数里的双引号(它不认 MSVCRT 的 \" 转义),内联 JSON 必被打碎。--settings 与
 // --mcp-config 都接受"文件路径或 JSON 字符串",落盘即绕开。文件由调用方在进程退出后删。
-function jsonArgsToTempFiles(args) {
+// r249b(安全审计建议 4):落盘失败不再退回内联传参(内联时名字里的 %VAR% 会被 cmd.exe 展开,拦截名单对不上实际名字),
+// 改为删掉这次已写出的文件、抛 CLI_SETTINGS_WRITE_FAILED,命令行不起;文件独占创建、0600。opts.dir、opts.write 只供单测注入。
+export function jsonArgsToTempFiles(args, { dir = tmpdir(), write } = {}) {
   let next = args;
   const tempFiles = [];
   for (const flag of ['--settings', '--mcp-config']) {
@@ -192,13 +194,14 @@ function jsonArgsToTempFiles(args) {
     if (idx === -1 || idx + 1 >= next.length) continue;
     const val = next[idx + 1];
     if (typeof val !== 'string' || !val.trim().startsWith('{')) continue; // 已是路径
-    try {
-      const f = pathJoin(tmpdir(), `cgui-${flag.slice(2)}-${process.pid}-${Math.round(process.hrtime()[1])}.json`);
-      writeFileSync(f, val, 'utf8');
-      if (next === args) next = args.slice();
-      next[idx + 1] = f;
-      tempFiles.push(f);
-    } catch { /* 落盘失败就保持内联,不因临时文件问题阻断 spawn */ }
+    let f;
+    try { f = writePrivateFileSync(pathJoin(dir, tempSettingsName(flag.slice(2))), val, write); } catch (e) {
+      for (const t of tempFiles) { try { unlinkSync(t); } catch {} }
+      throw settingsWriteError(e, '命令行参数的临时文件');
+    }
+    if (next === args) next = args.slice();
+    next[idx + 1] = f;
+    tempFiles.push(f);
   }
   return { args: next, tempFiles };
 }
@@ -212,8 +215,8 @@ function writePrivateFileSync(file, text, write = writeFileSync) {
   return file;
 }
 const tempSettingsName = (tag) => `cgui-${tag}-${process.pid}-${randomUUID()}.json`;
-const settingsWriteError = (e) => Object.assign(
-  new Error(`带 MCP 拦截名单的临时设置文件写入失败(${e?.code || 'Error'}),未启动命令行`), { code: 'CLI_SETTINGS_WRITE_FAILED' });
+const settingsWriteError = (e, what = '带 MCP 拦截名单的临时设置文件') => Object.assign(
+  new Error(`${what}写入失败(${e?.code || 'Error'}),未启动命令行`), { code: 'CLI_SETTINGS_WRITE_FAILED' });
 
 /**
  * r249b(接口 3.3):冷启动的命令行层设置(压缩联动 + .mcp.json 拦截名单,合成一个 --settings)落成临时文件 → { file, error }。
@@ -6922,7 +6925,11 @@ router.get('/context/:sessionId', async (req, res) => {
   let proc;
   try {
     proc = claudeSpawn(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv(), shell: false });
-  } catch { return res.status(500).json({ ok: false, code: 'context-cli-unavailable', error: '无法启动上下文计算' }); }
+  } catch (e) {
+    // r249b(接口 3.3):带拦截名单的临时设置文件写不出(Windows 经 cmd.exe 时由 claudeSpawn 落盘)→ 命令行没起,按拿不到回
+    if (e?.code === 'CLI_SETTINGS_WRITE_FAILED') return res.json({ available: false, reason: 'SETTINGS_WRITE_FAILED' });
+    return res.status(500).json({ ok: false, code: 'context-cli-unavailable', error: '无法启动上下文计算' });
+  }
   if (!proc.pid) {
     proc.on('error', () => {});
     return res.status(500).json({ ok: false, code: 'context-cli-unavailable', error: '无法启动上下文计算' });
