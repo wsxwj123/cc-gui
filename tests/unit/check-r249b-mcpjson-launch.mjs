@@ -89,7 +89,7 @@ test('writeSessionSettingsLayer:独占创建、0600;带名单写不出 → CLI_S
 
 test('起会话:名单文件写不出时在同一个 try 里、紧挨起进程之前抛出,走起进程失败的报错与清理(源码守卫)', () => {
   const src = fs.readFileSync(new URL('../../server/routes/chat.js', import.meta.url), 'utf8');
-  const i = src.indexOf('const sessionSettings = writeSessionSettingsLayer({ acw: acwSettings, mcpjsonLayer });');
+  const i = src.indexOf('const sessionSettings = writeSessionSettingsLayer({ acw, mcpjsonLayer });');
   const j = src.indexOf('if (sessionSettings.error) throw sessionSettings.error;');
   const k = src.indexOf('q = startQuery();', j);
   assert.ok(i > 0 && j > i && k > j, '先写文件,再在起进程前抛出');

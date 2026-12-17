@@ -3836,9 +3836,10 @@ async function handleChatPost(req, res) {
   if (budget) options.maxBudgetUsd = budget;
   // 自动压缩窗口联动(1M 开关/provider contextWindow):per-spawn --settings 覆盖文件。
   // extraArgs 经 SDK 透传为 CLI --settings <path>;进程随流结束,文件在 finally 清理。
-  // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)。r249b(接口 3.3):文件带 .mcp.json 拦截名单却写不出时
-  // sessionSettings.error 不为空,下面起进程处抛出:不起命令行,走起进程失败的报错与清理。
-  const sessionSettings = writeSessionSettingsLayer({ acw: acwSettings, mcpjsonLayer });
+  const acw = acwSettings; // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)
+  // r249b(接口 3.3):文件带 .mcp.json 拦截名单却写不出时 sessionSettings.error 不为空,下面起进程处抛出:
+  // 不起命令行,走起进程失败的报错与清理。
+  const sessionSettings = writeSessionSettingsLayer({ acw, mcpjsonLayer });
   const acwTmpFile = sessionSettings.file;
   if (acwTmpFile) options.extraArgs = { ...(options.extraArgs || {}), settings: acwTmpFile };
   // 手动禁用的 MCP 工具:模型这一回合看不到它们(解决 paper-search crossref 噪音等)。
