@@ -14,6 +14,7 @@
 //   /compact 开头的单独成轮;响应 cancel_async_message。inputs.jsonl 另记 uuid、priority。
 // 挂着:<CTL>/r199/hold/<pid> = {signals?:true}:stdin 关闭后不退出,直到 <CTL>/r199/release/<pid> 出现(最多 90 秒);signals:true 时无视终止信号。
 //   不管有没有 hold,stdin 关闭时手上还有回合 / 续跑,先等它结束再退(真命令行就是这样)。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
