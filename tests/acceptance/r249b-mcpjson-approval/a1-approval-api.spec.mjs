@@ -107,13 +107,16 @@ test('T05 三处已有批准记录照认:用户级、项目级、旧版 ~/.claud
   writeJson(path.join(w.dir, '.claude', 'settings.json'), { enabledMcpjsonServers: ['b'] });
   await env.start(); await env.trust(w.dir);
   env.claudeJsonEdit((o) => { o.projects = o.projects || {}; o.projects[w.dir] = { ...(o.projects[w.dir] || {}), enabledMcpjsonServers: ['c'] }; });
-  await turn(w.dir);
-  expect(await started('a') && await started('b') && await started('c'), 'a、b、c 都应启动').toBeTruthy();
+  // 开会话之前先 GET:命令行一开会话就会把旧位置(legacy)的记录搬走,之后 via 会变
   const g = await env.mcpGet(w.dir);
   expect(g.status, `GET 应 200,实际 ${g.status} ${g.text.slice(0, 300)}`).toBe(200);
   expect(['a', 'b', 'c'].map((n) => stateOf(g.body, n))).toEqual([
     { name: 'a', state: 'approved', via: 'user' }, { name: 'b', state: 'approved', via: 'project' }, { name: 'c', state: 'approved', via: 'legacy' },
   ]);
+  await turn(w.dir);
+  expect(await started('a'), 'a 应启动').toBeTruthy();
+  expect(await started('b'), 'b 应启动').toBeTruthy();
+  expect(await started('c'), 'c 应启动').toBeTruthy();
 });
 
 test('T06 enableAllProjectMcpServers 与本地拒绝:a 启动 b 不启动;GET 中 a 为 approved/project,b 为 rejected/local', async () => {
@@ -316,8 +319,13 @@ test('T17 解析不了的 .mcp.json 不启动且列入 unparsable;带 BOM 的照
   fs.writeFileSync(path.join(bom.dir, '.mcp.json'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify({ mcpServers: { bom1: env.srv('bom1') } }))]));
   writeJson(localOf(bom.dir), { enabledMcpjsonServers: ['bom1'] });
   const none = env.ws('none', { servers: [] });
+  const huge = env.ws('huge', { servers: [] });
+  // 第四个工作区:超过 16 MiB 的合法 JSON 普通文件(用无关字段撑大),其中有服务器 big
+  const hugePath = path.join(huge.dir, '.mcp.json');
+  fs.writeFileSync(hugePath, JSON.stringify({ mcpServers: { big: env.srv('big') }, pad: 'x'.repeat(16 * 1024 * 1024 + 4096) }));
+  expect(fs.statSync(hugePath).size, '先决条件:文件应超过 16 MiB').toBeGreaterThan(16 * 1024 * 1024);
   await env.start();
-  for (const w of [bad, bom, none]) await env.trust(w.dir);
+  for (const w of [bad, bom, none, huge]) await env.trust(w.dir);
   await turn(bad.dir);
   notStarted('bad1', '带尾逗号的 .mcp.json 里的服务器不应启动');
   const gBad = await env.mcpGet(bad.dir);
@@ -330,6 +338,15 @@ test('T17 解析不了的 .mcp.json 不启动且列入 unparsable;带 BOM 的照
   expect(gNone.status).toBe(200);
   expect(gNone.body.mcpjson.servers).toEqual([]);
   expect(gNone.body.mcpjson.unparsable).toEqual([]);
+  expect(gNone.body.mcpjson.unreadable, '没有 .mcp.json 时 unreadable 也应为空').toEqual([]);
+  // 个人级 u 在最后才放进 ~/.claude.json,这样前面几个工作区的会话不会碰到它
+  env.claudeJsonEdit((o) => { o.mcpServers = { ...(o.mcpServers || {}), u: env.srv('u') }; });
+  await turn(huge.dir);
+  const gHuge = await env.mcpGet(huge.dir);
+  expect(gHuge.status, `GET 应 200,实际 ${gHuge.status} ${gHuge.text.slice(0, 300)}`).toBe(200);
+  expect(gHuge.body.mcpjson.unreadable, '超过 16 MiB 的 .mcp.json 应列入 unreadable').toEqual([hugePath]);
+  notStarted('big', '超过上限的 .mcp.json 里的 big 不应启动');
+  notStarted('u', '名单列不全时个人级的 u 也不应启动');
 });
 
 test('T18 /api/context 与后台派发同样不启动未批准的服务器', async () => {
@@ -393,14 +410,22 @@ test('T24 与命令行一致:六种状态的服务器,GET 的 state 与真实 cl
   const g = await env.mcpGet(S);
   expect(g.status, `GET 应 200,实际 ${g.status} ${g.text.slice(0, 300)}`).toBe(200);
   const gotState = names.map((n) => (stateOf(g.body, n) || {}).state);
-  expect(gotState, 'GET 的六台状态').toEqual(['pending', 'approved', 'rejected', 'approved', 'approved', 'approved']);
+  // s5 的记录按工作区子目录真实路径存放,命令行只认根的键,所以应为 pending
+  expect(gotState, 'GET 的六台状态').toEqual(['pending', 'approved', 'rejected', 'approved', 'pending', 'approved']);
   const cli = env.cli(['mcp', 'list'], S);
   expect(cli.code, `claude mcp list 应退出 0:${cli.err}`).toBe(0);
-  const cliState = names.map((n) => {
-    // 实测(命令行 2.1.341):mcp list 对 pending 的写 Pending approval,approved 的写 Connected 等连接状态,rejected 的整行不列出(没有 Rejected 字样)
-    const line = cli.out.split('\n').find((l) => l.startsWith(`${n}:`));
-    if (line === undefined) return 'rejected';
-    return line.includes('Pending approval') ? 'pending' : line.includes('Rejected') ? 'rejected' : 'approved';
+  // 判据(命令行 2.1.341):pending 的那一行含 Pending approval;rejected 的不出现在列表里;approved 的在列表里且不含 Pending approval
+  const lineOf = (n) => cli.out.split('\n').find((l) => l.startsWith(`${n}:`));
+  names.forEach((n, i) => {
+    const line = lineOf(n);
+    if (gotState[i] === 'pending') {
+      expect(line, `${n}(pending)应在 mcp list 里:${cli.out}`).toBeDefined();
+      expect(line, `${n}(pending)那一行应含 Pending approval`).toContain('Pending approval');
+    } else if (gotState[i] === 'rejected') {
+      expect(line, `${n}(rejected)不应出现在 mcp list 里:${cli.out}`).toBeUndefined();
+    } else {
+      expect(line, `${n}(approved)应在 mcp list 里:${cli.out}`).toBeDefined();
+      expect(line, `${n}(approved)那一行不应含 Pending approval`).not.toContain('Pending approval');
+    }
   });
-  expect(gotState, 'GET 的 state 应与 claude mcp list 逐台一致').toEqual(cliState);
 });
