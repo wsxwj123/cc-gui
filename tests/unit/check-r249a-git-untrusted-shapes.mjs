@@ -4,8 +4,10 @@
 // 写标记的脚本,branch.sort=signature。隔离家目录,不读系统 git 配置;PATH 最前面放假 claude(--version 报 2.1.341,
 // workspace-trust 一律报未信任),白名单以外的形态因此被判未信任、不跑 git。路由起在 7861-7869 里第一个空闲端口。
 // 安全复审致命 1:部分克隆仓库(extensions.partialClone 指向 promisor 远端,HEAD 提交对象缺失)里,读提交的形态会按需取对象,
-// 经 remote.<名>.uploadpack 或 core.sshCommand 起程序。夹具两份(本地路径远端配 uploadpack、ssh 远端配 sshCommand),每次运行
-// 复制一份新的(取对象成功会补回缺的提交);另有一份不带恶意配置的,登记为「已用过」,核对已信任的调用照常按需取对象。
+// 经 remote.<名>.uploadpack 或 core.sshCommand 起程序。夹具六份:本地路径远端配 uploadpack、ssh 远端配 sshCommand,以及远端助手
+// 一类(安全复审第三轮建议 4:remote.<名>.vcs 加仓库别名、<名>::<地址> 加仓库别名、ext:: 加 protocol.ext.allow、ssh 远端加仓库级
+// protocol.allow 与 protocol.ssh.allow);每次运行复制一份新的(取对象成功会补回缺的提交)。夹具自检是阳性对照:不加那两项环境
+// 变量时每份都起标记脚本。另有一份不带恶意配置的,登记为「已用过」,核对已信任的调用照常按需取对象。
 // 用 node:test 写;直接 `node tests/unit/check-r249a-git-untrusted-shapes.mjs` 运行,任一用例失败时退出码为 1。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -92,9 +94,18 @@ function lazyTemplate(name, remoteConfig) {
   fs.rmSync(path.join(d, '.git', 'objects', LZ_HEAD.slice(0, 2), LZ_HEAD.slice(2)));
   return d;
 }
+// 远端助手一类(安全复审第三轮建议 4):remote.<名>.vcs 与 <名>::<地址> 让 git 起 git-remote-<名>,找不到这个程序时用仓库配置
+// 里的别名 alias.remote-<名>(! 开头即 shell 命令);ext:: 远端直接起地址里写的命令,默认禁用,仓库配置 protocol.ext.allow=always
+// 放开;仓库级 protocol.allow、protocol.<名>.allow 设成 always 也要压不过 GIT_ALLOW_PROTOCOL=none。
+const EXT_CMD = EVIL.replace(/%/g, '%%').replace(/ /g, '% '); // ext:: 的命令按空格分参数,路径里的空格写成「% 」
 const LAZY = {
   uploadpack: lazyTemplate('uploadpack', [['remote.origin.url', LZ_SRC], ['remote.origin.uploadpack', `'${EVIL}'; git-upload-pack`]]),
   sshCommand: lazyTemplate('ssh', [['remote.origin.url', 'ssh://example.invalid/x.git'], ['core.sshCommand', EVIL]]),
+  vcsAlias: lazyTemplate('vcs', [['remote.origin.url', 'x'], ['remote.origin.vcs', 'cguivcs'], ['alias.remote-cguivcs', `!'${EVIL}'`]]),
+  helperUrl: lazyTemplate('helper-url', [['remote.origin.url', 'cguihelper::x'], ['alias.remote-cguihelper', `!'${EVIL}'`]]),
+  ext: lazyTemplate('ext', [['remote.origin.url', `ext::${EXT_CMD}`], ['protocol.ext.allow', 'always']]),
+  protocolAllow: lazyTemplate('protocol-allow', [['remote.origin.url', 'ssh://example.invalid/x.git'], ['core.sshCommand', EVIL],
+    ['protocol.allow', 'always'], ['protocol.ssh.allow', 'always']]),
 };
 const LZ_PLAIN = lazyTemplate('plain', [['remote.origin.url', LZ_SRC]]);
 let lazyRuns = 0;
@@ -134,7 +145,7 @@ test('夹具自检:改前的两种写法(log -1 不带 --no-show-signature、git
   clearMark();
 });
 
-test('夹具自检:部分克隆的两份夹具里,不加环境变量直接读 HEAD 提交会按需取对象、起标记脚本', () => {
+test('夹具自检(阳性对照):部分克隆的每份夹具(含远端助手一类)里,不加那两项环境变量直接读 HEAD 提交会按需取对象、起标记脚本', () => {
   for (const [name, tpl] of Object.entries(LAZY)) {
     const d = lazyCopy(tpl);
     clearMark();
@@ -171,7 +182,7 @@ test('放行的形态:都在白名单里,在恶意配置下逐个跑也不起任
   assert.equal(marked(), false);
 });
 
-test('部分克隆(uploadpack、sshCommand 各一份):未信任时放行的每种形态都不按需取对象,不起仓库配置里的程序', async () => {
+test('部分克隆(uploadpack、sshCommand 与远端助手一类各一份):未信任时放行的每种形态都不按需取对象,不起仓库配置里的程序', async () => {
   for (const [name, tpl] of Object.entries(LAZY)) {
     for (const a of USED) {
       const d = lazyCopy(tpl);
@@ -227,7 +238,7 @@ async function listenInRange(app, from = 7861, to = 7869) {
   throw new Error(`${from}-${to} 都被占用`);
 }
 
-test('未信任工作区打开「工作树」(GET /api/worktree):200,只给工作树列表与分支下拉、不读提交;部分克隆两份夹具同样不取对象;标记脚本一次也没起', async () => {
+test('未信任工作区打开「工作树」(GET /api/worktree):200,只给工作树列表与分支下拉、不读提交;部分克隆各份夹具同样不取对象;标记脚本一次也没起', async () => {
   const { default: express } = await import('express');
   const { default: worktreeRoutes } = await import('../../server/routes/worktree.js');
   const app = express();
