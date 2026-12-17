@@ -25,6 +25,7 @@
 //   · control_request cancel_async_message:消息还在排队 → 应答 {cancelled:true}、从队列取出、不写提问行(写一条无编号的 dequeue);否则 {cancelled:false};
 //   · control_request interrupt 带 cancel_queued:true:取消全部排队消息,应答 {still_queued:[],cancelled:[…]};不带时照旧应答 {};
 //   · system/init 的 capabilities 声明 interrupt_cancel_queued_v1。其余行为不变(仍不发 command_lifecycle)。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
