@@ -1,0 +1,4 @@
+#!/bin/sh
+case "$1" in --version|-v) echo "99.0.0 (Claude Code)"; exit 0;; workspace-trust) exec "/opt/homebrew/Cellar/node/25.9.0_1/bin/node" "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/fake-workspace-trust.mjs" "$@";; esac
+echo "$(pwd -P) $*" >> "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r243-cwd-realpath/.artifacts/runtime-data/home/fake-claude/calls.log"
+exit 0
