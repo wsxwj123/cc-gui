@@ -2,13 +2,16 @@
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { ROOT, RES, http, mkBareHome, startBackend, stopBackend, lines, alive, sleep, uniq, getCommands, getAgents, getTools, getPlugin, mkWorkspace, fakeHistory } from './helpers/lib.mjs';
 import { boot, typeInComposer, bodyText, openSessionBySearch } from './helpers/ui.mjs';
 
 const fakeA = () => { const p = path.join(ROOT, `fake-claude-a-${uniq()}.sh`); fs.writeFileSync(p, '#!/bin/sh\nexit 1\n', { mode: 0o755 }); return p; };
 const fakeB = () => {
   const p = path.join(ROOT, `fake-claude-b-${uniq()}.mjs`); const log = path.join(RES, `fake-b-${uniq()}.log`);
-  fs.writeFileSync(p, `#!${process.execPath}\nimport fs from 'node:fs';\nfs.appendFileSync(${JSON.stringify(log)}, process.pid + ' ' + process.argv.slice(2).join(' ') + '\\n');\nsetInterval(() => {}, 1000);\n`, { mode: 0o755 });
+  // r249c:只有 `--version`(后端判断命令行版本用)与 `workspace-trust --json`(后端查信任记录用)立刻应答,其余调用照旧不出声不退出
+  const trustFake = pathToFileURL(path.resolve(process.env.R229_SUITE, '..', 'fake-workspace-trust.mjs')).href;
+  fs.writeFileSync(p, `#!${process.execPath}\nimport ${JSON.stringify(trustFake)};\nimport fs from 'node:fs';\nif (process.argv.includes('--version')) { console.log('2.1.341 (Claude Code)'); process.exit(0); }\nfs.appendFileSync(${JSON.stringify(log)}, process.pid + ' ' + process.argv.slice(2).join(' ') + '\\n');\nsetInterval(() => {}, 1000);\n`, { mode: 0o755 });
   return { bin: p, log };
 };
 const pidsOf = (log) => lines(log).map((l) => Number(l.split(' ')[0])).filter(Boolean);

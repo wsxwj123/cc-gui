@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const E = process.env;
 export const HOME = E.R229_HOME;
@@ -56,6 +57,7 @@ export function mkWorkspace(name, opts = {}) {
   const local = { hooks: hooks('local') };
   if (opts.approveMcp) { local.enableAllProjectMcpServers = true; local.enabledMcpjsonServers = ['r229-proj-stdio']; }
   put(path.join(w, '.claude', 'settings.local.json'), local);
+  pretrustWorkspace(HOME, w); // r249c:工作区登记为已信任(写隔离家目录的 .claude.json),否则工作区设置不生效、会话被 403 挡下
   return fs.realpathSync(w);
 }
 export const readFile = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
@@ -118,6 +120,18 @@ export function mkBareHome(name, binPath) {
   put(path.join(home, '.claude.json'), { hasCompletedOnboarding: true });
   put(path.join(home, '.claude-gui', 'claude-bin.json'), { path: binPath });
   fs.mkdirSync(path.join(home, 'work', 'ws'), { recursive: true });
+  // r249c:这里的命令行是假的(起不来 / 不出声),查不到命令行里的信任记录;改走「已用过」:后端第一次启动之前,
+  // 家目录里已有一条工作目录为该工作区的会话记录,后端就把它算作已信任。
+  const ws = fs.realpathSync(path.join(home, 'work', 'ws'));
+  const sid = crypto.randomUUID();
+  const projDir = path.join(home, '.claude', 'projects', ws.replace(/[^A-Za-z0-9]/g, '-'));
+  fs.mkdirSync(projDir, { recursive: true });
+  const base = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd: ws, sessionId: sid, version: '2.1.296', gitBranch: '' };
+  fs.writeFileSync(path.join(projDir, `${sid}.jsonl`), [
+    { type: 'summary', summary: 'R229 已用过', leafUuid: `${sid}-u0` },
+    { ...base, type: 'user', uuid: `${sid}-u0`, parentUuid: null, timestamp: '2026-10-01T08:00:00.000Z', message: { role: 'user', content: 'R229 已用过' } },
+  ].map((l) => JSON.stringify(l)).join('\n') + '\n');
+  pretrustWorkspace(home, ws); // r249c:同时写命令行的信任记录,供假命令行 B 应答 workspace-trust --json 时读
   return home;
 }
 export async function startBackend(home) {
