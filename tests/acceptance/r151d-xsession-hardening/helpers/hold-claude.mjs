@@ -10,6 +10,7 @@
 //   其余 can_use_tool 照旧转给宿主。放行的记进 <CTL>/r151d-autoallow.jsonl。
 // 每次被要求退出、真正退出都记进 <CTL>/r151d-exit.jsonl:{ at, t, pid, sid, ev:"exit-requested"|"exit", why, held }。
 // 没有推迟时行为与假 claude 完全相同(立即退出,信号照原样)。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`(放在最前,先于本外壳的记录逻辑)
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
