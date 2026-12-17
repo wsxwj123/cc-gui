@@ -35,6 +35,7 @@
 //   r151f-switch.jsonl(每条切档请求怎么处理的:muted / rejected / delayed / delayed-passed / passed)、
 //   r151g-model.jsonl(每条换模型请求怎么处理的:muted / delayed / delayed-passed / passed)、
 //   r151f-tools.jsonl(写出的文件)、r151f-exec.jsonl(定时命令:executed / skipped / failed)、r151f-exit.jsonl(客气退出:exit-requested / exit)、r151f-bgtask.jsonl(报过的后台任务开始)。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`(放在最前,先于本外壳的记录逻辑)
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
