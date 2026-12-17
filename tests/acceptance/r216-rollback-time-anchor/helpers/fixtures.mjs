@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const WORKTREE = path.resolve(suiteDir, '..', '..', '..');
@@ -56,6 +57,7 @@ export function seedSession(tag, opt) {
   const marker = `R216H${tag}`;
   const cwd = workspaceDir(tag);
   fs.mkdirSync(cwd, { recursive: true });
+  pretrustWorkspace(homeDir(), cwd); // r249c:工作区登记为已信任,否则发送被 403 挡下
   fs.writeFileSync(path.join(cwd, 'note.txt'), 'v0\n');
   // 大目录夹具:opt.bigBytes 给了就在工作区里放一个这么大的文件(须超过 run.sh 注入的快照大小阈值),发送前快照时会弹「要不要保存快照」的询问。
   if (opt && typeof opt === 'object' && opt.bigBytes) fs.writeFileSync(path.join(cwd, 'big.bin'), Buffer.alloc(opt.bigBytes, 0x61));
