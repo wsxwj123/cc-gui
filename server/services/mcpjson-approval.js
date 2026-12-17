@@ -1,6 +1,7 @@
 // r249b 工作区 .mcp.json 服务器逐个批准(接口 .devflow/r249b-mcpjson-approval-接口.md 第 1–3 节,规则与命令行 2.1.341 一致)。
 // · 名单(readMcpjsonList):从工作区起逐级向上到文件系统根,每级 .mcp.json 的 mcpServers 的键;去 BOM 后严格按 JSON 解析,
-//   解析不了(含读不出、超过上限)的文件不贡献名字,记进 unparsable。判定、提示行、未信任时的面板名单共用这一份。
+//   解析不了的文件不贡献名字,记进 unparsable;读不全的(命名管道等类型、超过上限、不是有效 UTF-8、读取出错)记进 unreadable。
+//   判定、提示行、未信任时的面板名单共用这一份。
 // · 判定(mcpjsonStatus):五处设置 user、project、local、root-local(根不是工作区时)、legacy(~/.claude.json 里按工作区与按根的两个条目),
 //   任一处拒绝 → rejected;否则任一处批准或 enableAllProjectMcpServers:true → approved;否则 pending。via 按这个顺序取第一处。
 //   读不出的设置文件(不是 JSON 对象、列表键不是数组、读不了)按没有记录处理;管理员设置不读。只有已信任的工作区才判定。
@@ -16,7 +17,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { trustOf, trustKey, claudeConfigPath, notTrustedBody } from './workspace-trust.js';
 import { gitGlobalConfigGet } from './launch-gate.js';
-import { readRegularFileCapped } from '../utils/read-capped.js';
+import { readRegularFileCapped, readRegularFileCappedBuffer } from '../utils/read-capped.js';
 import { checkWorkspacePath } from '../utils/safe-path.js';
 
 // .mcp.json 的读取上限:比面板展示用的 1 MiB 宽 —— 读不出的文件不贡献名字,而命令行照样会读它、起其中的服务器,上限只防内存耗尽
@@ -83,11 +84,28 @@ export function parseMcpjson(text) {
   return isPlainObject(servers) ? servers : null;
 }
 
+// 没有这份文件:不存在、路径中途不是目录、是目录(Windows 打开目录报 EISDIR;其他平台由 fstat 认出,见 readMcpjsonText)
+const ABSENT_CODES = new Set(['ENOENT', 'ENOTDIR', 'EISDIR']);
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }); // ignoreBOM:UTF-8 BOM 留给 parseMcpjson 去掉
+
+/**
+ * 读一份 .mcp.json 的正文(非阻塞打开,在同一个句柄上 fstat 判类型,符号链接跟随到目标)。没有这份文件 → null;其余读不全的抛错:
+ * 命名管道、字符设备、套接字等既非目录也非普通文件(ENOTREG)、超过上限(EFBIG)、读取出错、内容不是有效的 UTF-8(EILSEQ;
+ * 以 UTF-16 的 BOM FF FE 或 FE FF 开头的也在内,这两个字节不会出现在 UTF-8 里)。
+ */
+async function readMcpjsonText(file) {
+  let buf;
+  try { buf = await readRegularFileCappedBuffer(file, MCPJSON_LIST_MAX_BYTES); } catch (e) {
+    if (ABSENT_CODES.has(e?.code) || (e?.code === 'ENOTREG' && e.isDirectory === true)) return null;
+    throw e;
+  }
+  try { return STRICT_UTF8.decode(buf); } catch { throw Object.assign(new Error('不是有效的 UTF-8'), { code: 'EILSEQ' }); }
+}
+
 /**
  * 名单:从 dir 起逐级向上到文件系统根读 .mcp.json → { names, unparsable, unreadable }。names 按就近优先、同名只算一台;
- * unparsable 为解析不了的文件的真实路径;unreadable 为普通文件却超过上限或读取出错(权限不足等)的文件的真实路径
- * (名字列不全,起命令行时整个工作区不起任何 MCP 服务器)。与命令行的读法一致:符号链接跟随到目标;不存在、不是普通文件
- * (目录等)的按没有这份文件处理。
+ * unparsable 为有效 UTF-8 而解析不了的文件的真实路径;unreadable 为读不全的文件的真实路径(见 readMcpjsonText;名字列不全,
+ * 起命令行时整个工作区不起任何 MCP 服务器)。与命令行的读法一致:符号链接跟随到目标;不存在、是目录的按没有这份文件处理。
  */
 export async function readMcpjsonList(dir) {
   const names = [];
@@ -98,9 +116,7 @@ export async function readMcpjsonList(dir) {
   for (let i = 0; i < MAX_WALK_LEVELS; i += 1) {
     const file = path.join(d, '.mcp.json');
     let text = null;
-    try { text = await readRegularFileCapped(file, MCPJSON_LIST_MAX_BYTES); } catch (e) {
-      if (!ABSENT_CODES.has(e?.code)) unreadable.push(await realOr(file));
-    }
+    try { text = await readMcpjsonText(file); } catch { unreadable.push(await realOr(file)); }
     const servers = text === null ? null : parseMcpjson(text);
     if (servers) {
       for (const n of Object.keys(servers)) if (!seen.has(n)) { seen.add(n); names.push(n); }
@@ -111,7 +127,6 @@ export async function readMcpjsonList(dir) {
   }
   return { names, unparsable, unreadable };
 }
-const ABSENT_CODES = new Set(['ENOENT', 'ENOTDIR', 'ENOTREG', 'EISDIR']); // 没有这份文件 / 不是普通文件
 
 /** 一处设置里的记录:{ enabled:Set, disabled:Set, all } ;不是对象、列表键存在却不是数组 → null(按没有记录处理)。 */
 export function recordsOf(obj) {

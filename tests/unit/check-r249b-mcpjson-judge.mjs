@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r249b-judge-')));
 process.env.HOME = path.join(ROOT, 'home');
@@ -68,6 +69,47 @@ test('readMcpjsonList:.mcp.json 是目录 → 按没有处理;超过上限、读
       assert.deepEqual([rl.unreadable.includes(path.join(locked, '.mcp.json')), rl.names.includes('hidden'), rl.unparsable.includes(path.join(locked, '.mcp.json'))], [true, false, false]);
     } finally { fs.chmodSync(path.join(locked, '.mcp.json'), 0o644); }
   }
+});
+
+test('readMcpjsonList:命名管道(含指向它的链接)、字符设备、不是有效 UTF-8(含 UTF-16 BOM)→ unreadable;目录(含指向目录的链接)仍按没有;有效 UTF-8 而 JSON 坏 → unparsable', async () => {
+  const listOf = (d) => Promise.race([M.readMcpjsonList(d), new Promise((_, rej) => setTimeout(() => rej(new Error(`读名单阻塞:${d}`)), 5000).unref())]);
+  const verdict = async (d, real) => { const r = await listOf(d); return [r.unreadable.includes(real), r.unparsable.includes(real)]; };
+  if (process.platform !== 'win32') {
+    const fifo = mkdir('fifo');
+    const pipe = path.join(fifo, '.mcp.json');
+    execFileSync('mkfifo', [pipe]);
+    const viaLink = mkdir('fifo-link');
+    fs.symlinkSync(pipe, path.join(viaLink, '.mcp.json'));
+    const dev = mkdir('chardev');
+    fs.symlinkSync('/dev/null', path.join(dev, '.mcp.json'));
+    assert.deepEqual(await verdict(fifo, pipe), [true, false], '命名管道');
+    assert.deepEqual(await verdict(viaLink, pipe), [true, false], '指向命名管道的链接');
+    assert.deepEqual(await verdict(dev, '/dev/null'), [true, false], '字符设备');
+    const dirLink = mkdir('dir-link');
+    fs.mkdirSync(path.join(dirLink, 'real-dir'));
+    fs.symlinkSync(path.join(dirLink, 'real-dir'), path.join(dirLink, '.mcp.json'));
+    assert.deepEqual(await verdict(dirLink, path.join(dirLink, 'real-dir')), [false, false], '指向目录的链接按没有');
+  }
+  const body = JSON.stringify(mcp('u16'));
+  const cases = [
+    ['utf16le', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(body, 'utf16le')])],
+    ['utf16be', Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(body, 'utf16le').swap16()])],
+    ['badutf8', Buffer.concat([Buffer.from('{"mcpServers":{"a'), Buffer.from([0xc3, 0x28]), Buffer.from('":{},"ok":{}}}')])],
+  ];
+  for (const [label, bytes] of cases) {
+    const d = mkdir(label);
+    write(path.join(d, '.mcp.json'), bytes);
+    const r = await listOf(d);
+    assert.deepEqual([r.unreadable.includes(path.join(d, '.mcp.json')), r.unparsable.includes(path.join(d, '.mcp.json')), r.names.includes('u16') || r.names.includes('ok')], [true, false, false], label);
+  }
+  // 有效 UTF-8(多字节字符、UTF-8 BOM)照常列名字;有效 UTF-8 而 JSON 坏的仍归 unparsable
+  const ok = mkdir('utf8ok');
+  write(path.join(ok, '.mcp.json'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify(mcp('名字 ü')))]));
+  const rOk = await listOf(ok);
+  assert.deepEqual([rOk.names.includes('名字 ü'), rOk.unreadable.includes(path.join(ok, '.mcp.json'))], [true, false]);
+  const broken = mkdir('utf8broken');
+  write(path.join(broken, '.mcp.json'), '{"mcpServers":{"名字":{}},}');
+  assert.deepEqual(await verdict(broken, path.join(broken, '.mcp.json')), [false, true]);
 });
 
 test('recordsOf:列表键不是数组、顶层不是对象 → null;enableAll 只认 true', () => {
