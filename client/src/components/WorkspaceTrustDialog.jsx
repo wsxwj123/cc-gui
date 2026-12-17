@@ -50,7 +50,7 @@ export default function WorkspaceTrustDialog() {
     <>
       {state && (
         <div className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/40" onMouseDown={(e) => { if (e.target === e.currentTarget && !state.busy) close(false); }}>
-          <div role="dialog" aria-modal="true" aria-labelledby="cgui-trust-title" className="w-[min(560px,92vw)] rounded-xl bg-canvas p-5 shadow-2xl border border-canvas-deep/60 font-body text-ink">
+          <div role="dialog" aria-modal="true" aria-labelledby="cgui-trust-title" className="w-[min(560px,92vw)] rounded-panel bg-canvas p-5 shadow-popover border border-canvas-deep/60 font-body text-ink">
             <h2 id="cgui-trust-title" className="text-[15px] font-semibold mb-3">信任此工作区？</h2>
             <div className="text-[12px] font-mono break-all rounded-md bg-canvas-warm px-2.5 py-1.5 mb-3">{info.directory}</div>
             {info.isHome ? (
@@ -73,7 +73,7 @@ export default function WorkspaceTrustDialog() {
         </div>
       )}
       {toast && (
-        <div role="status" className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[1201] rounded-lg bg-canvas border border-canvas-deep/60 shadow-xl px-4 py-2 text-[12px] font-body text-ink">{toast}</div>
+        <div role="status" className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[1201] rounded-lg bg-canvas border border-canvas-deep/60 shadow-popover px-4 py-2 text-[12px] font-body text-ink">{toast}</div>
       )}
     </>
   );
