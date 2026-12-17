@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Send, Loader2, Square, Gauge, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff } from './Icon.jsx';
 import { fetchWorkspaceTrust, onWorkspaceTrustChange, ensureWorkspaceTrusted } from '../utils/workspaceTrust'; // r249a
+import { fetchMcpjsonHint, onMcpjsonChange } from '../utils/mcpjsonApproval.js'; // r249b
 import { repairMojibake, insertTextAtCaret } from '../utils/mojibake.js';
 import { useStore, PERMISSION_MODES, openPaneSessionKeys } from '../stores/sessionStore.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';
@@ -438,6 +439,22 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     check();
     const off = onWorkspaceTrustChange(check);
     return () => { alive = false; off(); };
+  }, [sessionId, atCwd]);
+  // r249b:工作区 .mcp.json 有未批准或解析不了的服务器:输入框上方一行提示。按本窗格会话的工作区读(分屏各格各读各的);
+  // 信任状态变了、面板里批准 / 拒绝 / 撤销之后重读。只采纳最后一次读取,工作区未信任时服务端不给名单、不出这一行。
+  const [mcpjsonHint, setMcpjsonHint] = useState('');
+  useEffect(() => {
+    let alive = true;
+    let seq = 0;
+    const check = () => {
+      const mine = ++seq;
+      if (!sessionId || !atCwd) { setMcpjsonHint(''); return; }
+      fetchMcpjsonHint(atCwd).then((t) => { if (alive && mine === seq) setMcpjsonHint(t); });
+    };
+    check();
+    const offTrust = onWorkspaceTrustChange(check);
+    const offMcp = onMcpjsonChange(check);
+    return () => { alive = false; offTrust(); offMcp(); };
   }, [sessionId, atCwd]);
   // r249a:发送因未信任被拒、用户在框里点了「取消」:原文放回这个会话的输入框(输入框已有内容时不覆盖)。
   useEffect(() => {
@@ -1148,6 +1165,9 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             <span>此工作区未信任，发送前需确认。</span>
             <button type="button" onClick={() => { void ensureWorkspaceTrusted(atCwd); }} className="px-1.5 py-0.5 rounded border border-canvas-deep text-accent hover:bg-canvas-warm">信任此工作区</button>
           </div>
+        )}
+        {!wsUntrusted && mcpjsonHint && (
+          <div className="mb-2 px-2 text-[11px] text-ink-muted font-body leading-snug">{mcpjsonHint}</div>
         )}
         {attachmentError && (
           <div data-testid="attachment-error" role="alert" className="mb-2 px-2 text-[11px] text-error font-body leading-snug">
