@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const WORKTREE = path.resolve(suiteDir, '..', '..', '..');
@@ -36,6 +37,7 @@ export function buildFixtures() {
   fs.writeFileSync(path.join(GUI_DIR(), 'permission-guide-shown.flag'), '2026-09-15T00:00:00.000Z');
   fs.writeFileSync(path.join(GUI_DIR(), 'network.json'), JSON.stringify({ host: '127.0.0.1' }));
   fs.writeFileSync(SETTINGS(), JSON.stringify(cleanSettings(), null, 2));
+  pretrustWorkspace(home, wsRoot()); // r249c:本套件工作区都在 wsRoot() 下(在 git 仓库里时信任按主仓根算)
   const shim = path.join(fakebinDir(), 'claude');
   fs.writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${suitePath('helpers', 'fake-claude.mjs')}" "$@"\n`);
   fs.chmodSync(shim, 0o755);
@@ -46,6 +48,7 @@ export function buildFixtures() {
 export function makeWorkspace(name) {
   const dir = path.join(wsRoot(), name);
   fs.mkdirSync(dir, { recursive: true });
+  pretrustWorkspace(homeDir(), dir); // r249c:不在 git 里时每个工作区各登记一条
   return fs.realpathSync(dir);
 }
 
