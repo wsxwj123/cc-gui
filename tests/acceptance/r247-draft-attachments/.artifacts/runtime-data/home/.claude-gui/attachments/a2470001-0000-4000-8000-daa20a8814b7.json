@@ -1,0 +1,29 @@
+{
+  "dd517eeb5d2300c8": {
+    "attachments": [
+      {
+        "kind": "text",
+        "name": "r247-big.txt",
+        "path": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments/.artifacts/runtime-data/home/tmp/cgui-attachments/d514fdba-642c-4235-847b-545f2aa918b6.txt",
+        "preview": null,
+        "bytes": 2425
+      }
+    ],
+    "displayText": "发这个"
+  },
+  "messages": {
+    "chat-user-1797512672475": {
+      "text": "发这个\n\n附件:\n@/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments/.artifacts/runtime-data/home/tmp/cgui-attachments/d514fdba-642c-4235-847b-545f2aa918b6.txt",
+      "attachments": [
+        {
+          "kind": "text",
+          "name": "r247-big.txt",
+          "path": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments/.artifacts/runtime-data/home/tmp/cgui-attachments/d514fdba-642c-4235-847b-545f2aa918b6.txt",
+          "preview": null,
+          "bytes": 2425
+        }
+      ],
+      "displayText": "发这个"
+    }
+  }
+}

@@ -1,0 +1,644 @@
+{
+  "config": {
+    "argv": [
+      "/opt/homebrew/Cellar/node/25.9.0_1/bin/node",
+      "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/node_modules/.bin/playwright",
+      "test",
+      "-c",
+      "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments/playwright.config.mjs"
+    ],
+    "configFile": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments/playwright.config.mjs",
+    "rootDir": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments",
+    "failOnFlakyTests": false,
+    "forbidOnly": false,
+    "fullyParallel": false,
+    "globalSetup": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments/global-setup.mjs",
+    "globalTeardown": null,
+    "globalTimeout": 0,
+    "grep": {},
+    "grepInvert": null,
+    "maxFailures": 0,
+    "metadata": {
+      "actualWorkers": 1
+    },
+    "preserveOutput": "always",
+    "projects": [
+      {
+        "outputDir": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments/.artifacts/playwright",
+        "repeatEach": 1,
+        "retries": 0,
+        "metadata": {
+          "actualWorkers": 1
+        },
+        "id": "webkit",
+        "name": "webkit",
+        "testDir": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments",
+        "testIgnore": [
+          "**/.artifacts/**",
+          "**/node_modules/**"
+        ],
+        "testMatch": [
+          "/.*\\.spec\\.mjs$/"
+        ],
+        "timeout": 240000
+      }
+    ],
+    "quiet": false,
+    "reporter": [
+      [
+        "list",
+        null
+      ],
+      [
+        "json",
+        {
+          "outputFile": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments/.artifacts/results.json"
+        }
+      ]
+    ],
+    "reportSlowTests": {
+      "max": 5,
+      "threshold": 300000
+    },
+    "shard": null,
+    "tags": [],
+    "updateSnapshots": "missing",
+    "updateSourceMethod": "patch",
+    "version": "1.62.1",
+    "workers": 1,
+    "webServer": null
+  },
+  "suites": [
+    {
+      "title": "r247-draft-attachments.spec.mjs",
+      "file": "r247-draft-attachments.spec.mjs",
+      "column": 0,
+      "line": 0,
+      "specs": [
+        {
+          "title": "T01 【复现】会话A粘贴图片并写字不发送,切到B再切回A:文字与图片卡片都在,点发送消息带这张图",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [
+                {
+                  "type": "paste-route",
+                  "description": "paste"
+                }
+              ],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 4068,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:04:05.334Z",
+                  "annotations": [
+                    {
+                      "type": "paste-route",
+                      "description": "paste"
+                    }
+                  ],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-62eb692b79c5abd677ea",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 60,
+          "column": 1
+        },
+        {
+          "title": "T02 【复现】会话A选一个PDF上传完成不发送,刷新页面后进入A:卡片在且有文件名与大小,发送后消息带这个文件",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 5160,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:04:09.573Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-be379f74e33312922607",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 79,
+          "column": 1
+        },
+        {
+          "title": "T03 【复现】会话A两张图移除一张,切走切回、再刷新进入:两次都只剩未移除的那张",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 6588,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:04:14.740Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-a989e12ca866a7b93f11",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 95,
+          "column": 1
+        },
+        {
+          "title": "T04 【复现】分屏左格A挂图、右格B挂文件,左格换到C再换回A:左格恢复图片卡片,右格始终只有b.txt,C里没有附件",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 5528,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:04:21.336Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-81054dffaeff047c105f",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 119,
+          "column": 1
+        },
+        {
+          "title": "T05 【复现】卡片显示「上传中…」时切到B:B里没有这张卡;上传完成后切回A:卡片显示文件名与大小并可发送",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 5989,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:04:26.870Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-bf0894cbe1754879f34e",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 146,
+          "column": 1
+        },
+        {
+          "title": "T06 【回归】会话A挂附件发送成功后:切走再切回、刷新后进入A,输入框里都没有附件卡片",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 16061,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:04:32.866Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-8dcf4cbae3d6dfaf922d",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 168,
+          "column": 1
+        },
+        {
+          "title": "T07 【复现】新建会话回复进行中写「第二条」并挂图,这一轮结束后切走再切回、刷新后进入:两次都有文字和图",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 17044,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:04:48.934Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-7fedd47160ec47ceb2ce",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 185,
+          "column": 1
+        },
+        {
+          "title": "T08 【复现】附件上传完成后上传目录里的文件被删,刷新后进入A:卡片不恢复,出现「1 个附件未能恢复」提示,文字草稿在、发送按钮可用",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 7208,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:05:05.987Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-47ce479fc4e554e427e6",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 215,
+          "column": 1
+        },
+        {
+          "title": "T09a 【复现】上传返回500后卡片显示「上传失败」:切到B再切回A,失败卡片仍在,点「重试上传」可重新上传",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 3898,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:05:13.204Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-cd75e9c4efa8878b4e84",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 230,
+          "column": 1
+        },
+        {
+          "title": "T09b 【复现】上传返回500的失败卡片,刷新后进入A:不显示该卡片,出现「1 个附件未能恢复」提示",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 6328,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:05:17.111Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-709d9d106a189bd2bae0",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 244,
+          "column": 1
+        },
+        {
+          "title": "T10 【复现】会话A挂20MB的PNG上传完成不发送,刷新后进入A:卡片在且缩略图能显示,本地存储里的附件记录不含图片内容且不超过1KB",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 7210,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:05:23.450Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-43ca3d2905f2d7cad4eb",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 256,
+          "column": 1
+        },
+        {
+          "title": "T11 【复现】会话A一次选30个小文本文件上传完成,刷新后进入A:30张卡片都在,顺序与添加时一致",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 5299,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:05:30.670Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-af7c7a68a628be95b700",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 279,
+          "column": 1
+        },
+        {
+          "title": "T12 【回归】会话A只写文字不发送:切到B再切回、刷新后进入A,两次文字都在;B的输入框始终为空",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 7002,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:05:35.978Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-2d5f28059b841dc2621c",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 293,
+          "column": 1
+        },
+        {
+          "title": "T13 【回归】回复进行中挂图发送进入待发列表,点「取出到输入框重新编辑」:文字与图片卡片回到输入框,再发送重新进入待发列表且输入框清空",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 2739,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:05:42.989Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-3387792c8c787d555361",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 308,
+          "column": 1
+        },
+        {
+          "title": "T14 【复现】退出应用后重开(浏览器里关页再开新页代替):进入A,附件卡片在,文字在",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 5530,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:05:45.736Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-ac11ff63e6c9395812d7",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 334,
+          "column": 1
+        },
+        {
+          "title": "T15 【复现】存在性检查接口返回500:刷新后进入A,附件按保存时的样子恢复,且不提示",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 240000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "webkit",
+              "projectName": "webkit",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 7773,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-17T13:05:51.273Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "9861ba8b50eeaf82a197-aaa8c7d9401241138ce2",
+          "file": "r247-draft-attachments.spec.mjs",
+          "line": 354,
+          "column": 1
+        }
+      ]
+    }
+  ],
+  "errors": [],
+  "stats": {
+    "startTime": "2026-12-17T13:04:03.415Z",
+    "duration": 115720.775,
+    "expected": 16,
+    "skipped": 0,
+    "unexpected": 0,
+    "flaky": 0
+  }
+}

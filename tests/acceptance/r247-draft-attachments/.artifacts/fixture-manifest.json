@@ -1,0 +1,10 @@
+{
+  "dataRoot": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments/.artifacts/runtime-data",
+  "home": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments/.artifacts/runtime-data/home",
+  "workspace": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments/.artifacts/runtime-data/home/r247-ws-seed",
+  "fakebin": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r247-draft-attachments/.artifacts/fakebin",
+  "seed": {
+    "sid": "a2470000-0000-4000-8000-000000000001",
+    "marker": "R247SEEDX"
+  }
+}

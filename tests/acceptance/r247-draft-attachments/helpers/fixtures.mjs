@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const BPORT = 7831;
@@ -32,6 +33,7 @@ export const SEED = { sid: 'a2470000-0000-4000-8000-000000000001', marker: 'R247
 function writeHistorySession({ sid, marker, label, minute, tag }) {
   fs.mkdirSync(workspaceDir(tag), { recursive: true });
   const cwd = fs.realpathSync(workspaceDir(tag));
+  pretrustWorkspace(homeDir(), cwd); // r249c:工作区登记为已信任,否则发送被 403 挡下
   const base = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: sid, version: '2.1.322', gitBranch: '' };
   const lines = [
     { type: 'summary', summary: `${marker} ${label}`, leafUuid: `leaf-${sid}` },
