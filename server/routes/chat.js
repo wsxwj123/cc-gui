@@ -3138,8 +3138,10 @@ async function handleChatPost(req, res) {
   const linkedWin = resolveLinkedWindowInfo(model);
   // r237:这条消息要的思考强度;null = 「默认」(不传强度,由命令行按设置文件定)。冷启传不传 options.effort、复用时热切对账都用它。
   const wantEffort = (effort && VALID_EFFORTS.has(effort)) ? effort : null;
-  // r249b:这个工作区 .mcp.json 里未批准、已拒绝的服务器名(排序;只读文件)。进兼容键,冷启时与压缩联动合成同一个 --settings 文件。
+  // r249b:这个工作区 .mcp.json 里未批准、已拒绝的服务器名(排序;只读文件)。进兼容键;冷启时放进命令行层设置
+  // disabledMcpjsonServers(列入的服务器不起),与压缩联动合成同一个 --settings 文件(一个进程只带一个),两样都没有时不写文件。
   const mcpjsonOff = await mcpjsonBlockedNames(workingDir);
+  const mcpjsonLayer = mcpjsonOff.length ? { disabledMcpjsonServers: mcpjsonOff } : null;
   const reuseKey = chatCompatKey({
     workingDir, appendSystemPrompt, promptSuggestions,
     mjOff: mcpjsonOff,
@@ -3800,11 +3802,7 @@ async function handleChatPost(req, res) {
   let acwTmpFile = null;
   {
     const acw = acwSettings; // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)
-    // r249b:.mcp.json 拦截名单并进同一个命令行层设置文件(disabledMcpjsonServers,列入的服务器不起;
-    // 一个进程只带一个 --settings),两样都没有时不写文件。
-    const cliLayer = (acw || mcpjsonOff.length)
-      ? { ...(acw || {}), ...(mcpjsonOff.length ? { disabledMcpjsonServers: mcpjsonOff } : {}) }
-      : null;
+    const cliLayer = (acw || mcpjsonLayer) ? { ...acw, ...mcpjsonLayer } : null; // r249b:见 mcpjsonLayer 处注释
     if (cliLayer) {
       try {
         acwTmpFile = pathJoin(tmpdir(), `cgui-acw-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
