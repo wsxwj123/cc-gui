@@ -449,14 +449,28 @@ router.post('/worktree/reveal', async (req, res) => {
   try {
     const ctx = await requireWorktree(req, res);
     if (!ctx) return;
-    const cmd = process.platform === 'darwin' ? 'open'
-      : process.platform === 'win32' ? 'explorer' : 'xdg-open';
-    // macOS 用 open -R:在访达里选中该目录,不「打开」它。树的路径来自仓库自己的工作树记录(未信任的仓库可以改写),
-    // open 一个 *.app 目录会直接启动那个应用(r249a 安全复审建议 1)。Windows、Linux 照旧。
-    const args = process.platform === 'darwin' ? ['-R', ctx.wtPath] : [ctx.wtPath];
+    // 树的路径来自仓库自己的工作树记录(.git/worktrees/<名>/gitdir),未信任的仓库可以把它改成指向仓库里的可执行文件:
+    // explorer、xdg-open 打开文件会按文件关联运行它。三个平台都先确认是已存在的目录,不是就回参数错误,不起任何程序
+    // (r249a 安全复审第三轮建议 1)。pathResolve:git 在 Windows 上报的是正斜杠路径,explorer 只认反斜杠。
+    const target = pathResolve(ctx.wtPath);
+    let isDir = false;
+    try { isDir = (await stat(target)).isDirectory(); } catch { /* 不存在或读不到:按不是目录处理 */ }
+    if (!isDir) return res.status(400).json({ error: 'worktree path is not a directory' });
+    let cmd = 'xdg-open';
+    let args = [target];
+    let execOpts = { timeout: 10000 };
+    if (process.platform === 'darwin') {
+      // open -R:在访达里选中该目录,不「打开」它(open 一个 *.app 目录会直接启动那个应用)
+      cmd = 'open'; args = ['-R', target];
+    } else if (process.platform === 'win32') {
+      // explorer /select,<路径>:在上级文件夹里选中该目录,不打开它。explorer 自己解析整条命令行,不按常规(CRT)引号规则:
+      // `/select,` 之后按逗号分段,路径带空格或逗号时只能把路径本身括进引号,写成 /select,"<路径>"(explorer 命令行开关
+      // 的通行写法)。Node 默认会把整段参数 /select,<路径> 包进一对引号,与此不同,所以用 windowsVerbatimArguments 原样
+      // 拼出这一段。上面已确认路径是存在的目录,Windows 的文件名里不能有双引号,拼出的引号不会被路径提前截断。
+      cmd = 'explorer'; args = [`/select,"${target}"`]; execOpts = { ...execOpts, windowsVerbatimArguments: true };
+    }
     try {
-      // 数组传参不拼字符串(Windows execFile 内嵌双引号脆);目录路径直接传即可。
-      await execFileP(cmd, args, { timeout: 10000 });
+      await execFileP(cmd, args, execOpts);
     } catch (err) {
       // explorer.exe 即使成功打开也常以退出码 1 结束,Win 下非零退出不当失败。
       if (process.platform !== 'win32') throw err;
