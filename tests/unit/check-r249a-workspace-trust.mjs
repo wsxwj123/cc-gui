@@ -188,6 +188,46 @@ test('版本解析与门槛', () => {
   assert.equal(wt.versionAtLeast(null), false);
 });
 
+test('命令行版本:取不到(出错、输出认不出)只缓存几秒,取到的照旧缓存 60 秒(裁判建议 2)', async () => {
+  assert.ok(wt.VERSION_FAIL_TTL_MS > 0 && wt.VERSION_FAIL_TTL_MS <= 10_000, '取不到的只缓存几秒');
+  assert.equal(wt.VERSION_TTL_MS, 60_000);
+  // 时间由用例拨动;每次取版本都会在假 claude 的参数记录里留一行 --version
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  const versionCalls = () => (fs.existsSync(FAKE_LOG) ? fs.readFileSync(FAKE_LOG, 'utf8').split('\n').filter((l) => l === '--version').length : 0);
+  try {
+    // 超时与出错走同一个分支(execFile 报错 → 输出为 null),这里用出错与认不出两种
+    for (const mode of ['fail', 'garbage']) {
+      wt._resetTrustStateForTest();
+      fs.writeFileSync(FAKE_MODE, mode);
+      const c0 = versionCalls();
+      assert.equal(await wt.cliVersion(), null, mode);
+      assert.equal(versionCalls(), c0 + 1, mode);
+      now += wt.VERSION_FAIL_TTL_MS - 1;
+      assert.equal(await wt.cliVersion(), null, mode);
+      assert.equal(versionCalls(), c0 + 1, `${mode}:几秒之内复用,不重取`);
+      now += 1;
+      fs.writeFileSync(FAKE_MODE, 'ok');
+      assert.deepEqual(await wt.cliVersion(), [2, 1, 341], `${mode}:过了几秒重取`);
+      assert.equal(versionCalls(), c0 + 2, mode);
+    }
+    // 取到的:60 秒内复用(这期间命令行坏了也不重取),满 60 秒才重取
+    fs.writeFileSync(FAKE_MODE, 'fail');
+    const c1 = versionCalls();
+    now += wt.VERSION_TTL_MS - 1;
+    assert.deepEqual(await wt.cliVersion(), [2, 1, 341]);
+    assert.equal(versionCalls(), c1);
+    now += 1;
+    assert.equal(await wt.cliVersion(), null);
+    assert.equal(versionCalls(), c1 + 1);
+  } finally {
+    Date.now = realNow;
+    fs.rmSync(FAKE_MODE, { force: true });
+    wt._resetTrustStateForTest();
+  }
+});
+
 test('claudeConfigPath:CLAUDE_CONFIG_DIR 优先', () => {
   assert.equal(wt.claudeConfigPath({ CLAUDE_CONFIG_DIR: '/x/cfg' }, '/h'), path.join('/x/cfg', '.claude.json'));
   assert.equal(wt.claudeConfigPath({}, '/h'), path.join('/h', '.claude.json'));
