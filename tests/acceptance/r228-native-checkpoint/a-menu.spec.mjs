@@ -9,6 +9,8 @@ import {
   disk, ALL, FOUR, AFTER_TWO, RESTORED, TXT, rEdit, write, bash, stopBtn, uniq, wsRoot, sleep, startTurn, records,
   SUB_FILES, SUB_NAMES, SUB_AFTER, SUB_ORIG, subSteps, cwdsOf, mkOffline, openOffline, runCliTurn,
 } from './helpers/kit.mjs';
+import { homeDir, claudeDir } from './helpers/kit.mjs';
+import { pretrustWorkspace } from '../pretrust.mjs';
 
 const rewindReqs = (reqs, dry) => reqs.filter((r) => r.method === 'POST' && /\/rewind-files$/.test(r.path) && r.body.includes(`"dryRun":${dry}`));
 const listed = (lines) => lines.filter((l) => l.startsWith('· ')).map((l) => l.slice(2));
@@ -287,6 +289,8 @@ test('R30 刚发出还没写进会话记录的消息_回退消息和文件_弹�
 // 页面里打开后点「回退消息和文件」,清单里的路径以启动目录为基准:a.txt、sub/a.txt、new.txt,而不是 sub/sub/… 或绝对路径。
 test('R33 会话中途换目录_没有命令行进程的会话_回退消息和文件_清单是启动目录为基准的三个相对路径_确认后三个文件都回到这一轮之前', async ({ page }) => {
   const w = mkOffline('r33', SUB_FILES);
+  // r249c:会话中途换到的子目录(不在 git 里,自成一个信任范围)也登记为已信任;回退时命令行按会话最后的工作目录启动。命令行配置目录钉在 HOME/.claude,两处都写
+  pretrustWorkspace(homeDir(), path.join(w.cwd, 'sub')); pretrustWorkspace(claudeDir(), path.join(w.cwd, 'sub'));
   const t1 = await runCliTurn(w, subSteps(w));
   expect(disk(w, SUB_NAMES), '前置:这一轮改完之后的磁盘').toEqual(SUB_AFTER);
   expect(cwdsOf(w), '前置:换目录之后记录里的 cwd 是子目录').toContain(path.join(w.cwd, 'sub'));
