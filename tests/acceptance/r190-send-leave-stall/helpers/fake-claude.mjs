@@ -6,6 +6,7 @@
 //   3. 过 REPLY_DELAY_MS 毫秒后输出一条助手消息(文字带 R190OK,同时落盘)+ result:success,并在状态文件里记 processed。
 // 状态文件 $CGUI_FAKE_CLAUDE_DIR/status-<工作目录名>.json:{ received, processed }。
 // GUI 起标题用的另一次调用(工作目录名里带 cgui-title-)立刻回一个短标题,不落盘、不碰状态文件、不记收信日志。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
