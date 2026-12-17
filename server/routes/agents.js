@@ -16,6 +16,7 @@ import {
 } from '../utils/workflow-progress.js';
 import { dropPendingForSession } from './permissions.js';
 import { bgHookSettings, writeBgHookSettings, hooksOffReason } from '../utils/bg-hook-settings.js';
+import { mcpjsonBlockedNames } from '../services/mcpjson-approval.js'; // r249b
 import { readAgents, ownProbePids, invalidateCatalog } from '../services/native-catalog.js';
 
 const execFileP = promisify(execFile);
@@ -587,7 +588,9 @@ router.post('/agents/background/dispatch', async (req, res) => {
   // 口径,未在 Windows 真机复验),不设门。
   // 量的是**最终**那条 argv:--settings 的文件名由配置内容算出(bgHookSettings 是纯计算),
   // 可以先入账再落文件 —— 被拒时不留孤儿 settings 文件。端口取服务端真实监听端口。
-  const hookSettings = bgHookSettings({ mode, port: req.socket?.localPort, waitMs: process.env.CGUI_HOOK_TIMEOUT_MS, dir: BG_HOOK_DIR, ...bgHookRunner() });
+  // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器名并进同一个设置文件(disabledMcpjsonServers),后台代理里不起
+  const mcpjsonOff = await mcpjsonBlockedNames(dir);
+  const hookSettings = bgHookSettings({ mode, port: req.socket?.localPort, waitMs: process.env.CGUI_HOOK_TIMEOUT_MS, dir: BG_HOOK_DIR, disabledMcpjsonServers: mcpjsonOff, ...bgHookRunner() });
   const hookArgs = ['--settings', hookSettings.file];
   const budget = winCmdLineBudget(resolveClaude()?.path || '', [...args, ...hookArgs, ...modelArgs]);
   if (budget.over) {

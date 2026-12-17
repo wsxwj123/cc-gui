@@ -33,13 +33,15 @@ function shellQuote(s, platform) {
  * 文件按内容取名:同名即同内容。不同档位、端口、node 与脚本路径各用各的文件,并发派发、多个 cc-gui 实例互不覆盖
  * (共用一个文件时,后一次派发会把前一个还没读到配置的代理换成别的档位的钩子)。
  */
-export function bgHookSettings({ mode, port, node, script, waitMs, dir, platform = process.platform }) {
+// r249b:disabledMcpjsonServers(工作区 .mcp.json 里未批准、已拒绝的服务器名)非空时并进同一个设置对象,文件名随内容变;为空时内容与改动前逐字相同。
+export function bgHookSettings({ mode, port, node, script, waitMs, dir, platform = process.platform, disabledMcpjsonServers = [] }) {
   const command = `${shellQuote(node, platform)} ${shellQuote(script, platform)} ${Number(port) || 6677} ${bgHookWaitMs(waitMs)} || exit 2`;
   const entry = { type: 'command', command, timeout: BG_HOOK_TIMEOUT_S };
   const withPermissionRequest = mode !== 'acceptEdits';
   const hooks = { PreToolUse: [{ matcher: 'Bash|PowerShell', hooks: [entry] }] };
   if (withPermissionRequest) hooks.PermissionRequest = [{ matcher: '*', hooks: [entry] }];
-  const text = JSON.stringify({ hooks }, null, 2);
+  const off = Array.isArray(disabledMcpjsonServers) ? disabledMcpjsonServers.filter((n) => typeof n === 'string' && n) : [];
+  const text = JSON.stringify({ hooks, ...(off.length ? { disabledMcpjsonServers: off } : {}) }, null, 2);
   const digest = createHash('sha256').update(text).digest('hex').slice(0, 16);
   return { file: join(dir, `bg-hook-${withPermissionRequest ? 'permissionrequest' : 'pretooluse'}-${digest}.settings.json`), text };
 }

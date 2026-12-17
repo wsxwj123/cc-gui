@@ -9,6 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { query as sdkQuery, AbortError } from '@anthropic-ai/claude-agent-sdk';
 import { cliQuery, cliSpawnOptions } from '../services/launch-gate.js';
+import { mcpjsonBlockedNames } from '../services/mcpjson-approval.js'; // r249b
 // r249a:开发包会话经 cliQuery 把关(未信任工作区不起进程);保留本文件对开发包的导入,单测的开发包替身照常生效。
 const query = (p) => cliQuery(p, sdkQuery);
 import { workspaceTrustGate, isWorkspaceTrusted } from '../services/workspace-trust.js';
@@ -2152,7 +2153,7 @@ function readSettingsSplit() {
   return settingsSplitCache;
 }
 
-export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm }) { // export 仅为可单测
+export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff }) { // export 仅为可单测
   const { nonPerm, perm } = readSettingsSplit();
   if (lastPermFp === null) lastPermFp = perm;              // 首次调用建基线,不推进代数
   else if (perm !== lastPermFp) {
@@ -2211,6 +2212,9 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
     // r151c:挂着 sessionOptions(跨会话总开关开)时冷启的进程带会话工具 —— 只在挂着时出现,关时键与改动前逐字相同;
     // 开关翻转后该会话下一条消息换新进程(带不带工具在 spawn 时定死)。
     ...(runtimeHooks.sessionOptions ? { xs: 1 } : {}),
+    // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器名(排序后),冷启时放进命令行层 disabledMcpjsonServers(进程起时定死)。
+    // 批准状态变了,下一条消息算出的键不同:空闲的常驻进程关掉、按新名单另起。名单为空时不出现(键与改动前逐字相同)。
+    ...(Array.isArray(mjOff) && mjOff.length ? { mjOff } : {}),
     // r230:这个工作区的 MCP 代数(按工作区停用 / 启用 MCP 服务器后加一);必须排在最后,为 0 时不出现(见 withMcpWsEpoch)。
     ...(mcpWs ? { mcpWs } : {}),
   });
@@ -3134,8 +3138,11 @@ async function handleChatPost(req, res) {
   const linkedWin = resolveLinkedWindowInfo(model);
   // r237:这条消息要的思考强度;null = 「默认」(不传强度,由命令行按设置文件定)。冷启传不传 options.effort、复用时热切对账都用它。
   const wantEffort = (effort && VALID_EFFORTS.has(effort)) ? effort : null;
+  // r249b:这个工作区 .mcp.json 里未批准、已拒绝的服务器名(排序;只读文件)。进兼容键,冷启时与压缩联动合成同一个 --settings 文件。
+  const mcpjsonOff = await mcpjsonBlockedNames(workingDir);
   const reuseKey = chatCompatKey({
     workingDir, appendSystemPrompt, promptSuggestions,
+    mjOff: mcpjsonOff,
     globalRead, dirs: [...dirSet].sort(),
     maxBudgetUsd: budget,
     acw: acwSettings?.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS ?? null,
@@ -3792,7 +3799,11 @@ async function handleChatPost(req, res) {
   // extraArgs 经 SDK 透传为 CLI --settings <path>;进程随流结束,文件在 finally 清理。
   let acwTmpFile = null;
   {
-    const acw = acwSettings; // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)
+    // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)。r249b:.mcp.json 拦截名单并进同一个命令行层设置文件
+    // (disabledMcpjsonServers,列入的服务器不起;一个进程只带一个 --settings),两样都没有时不写文件。
+    const acw = (acwSettings || mcpjsonOff.length)
+      ? { ...(acwSettings || {}), ...(mcpjsonOff.length ? { disabledMcpjsonServers: mcpjsonOff } : {}) }
+      : null;
     if (acw) {
       try {
         acwTmpFile = pathJoin(tmpdir(), `cgui-acw-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
@@ -6879,6 +6890,9 @@ router.get('/context/:sessionId', async (req, res) => {
   // meta.model(jsonl 裸 id)只在客户端没传时兜底。safeModelArg 白名单不变。
   const model = safeModelArg(request.model || meta.model);
   if (model) args.push('--model', model);
+  // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器不起(命令行层设置;Windows 经 cmd.exe 时由 claudeSpawn 落成临时文件)
+  const mcpjsonOff = await mcpjsonBlockedNames(cwd);
+  if (mcpjsonOff.length) args.push('--settings', JSON.stringify({ disabledMcpjsonServers: mcpjsonOff }));
   let proc;
   try {
     proc = claudeSpawn(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv(), shell: false });
