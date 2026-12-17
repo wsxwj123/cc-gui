@@ -340,6 +340,23 @@ test('T16 pending 与 rejected 不能启用或看工具清单:PUT enabled:true �
   notStarted('personal-u', '名单读不全时个人级的 u 也不应启动');
 });
 
+test('T16d 变体:a 已批准、b 为 pending 且启动命令与 a 完全相同:看 a 的工具清单后只启动一个进程(区分「按名单屏蔽」与「按命令区分」)', async () => {
+  // a、b 用同一条启动命令、同一个标记文件(env.srv('shared') 两次):若实现按命令区分,会把 a、b 一起放行(2 行)或一起拦下(0 行);
+  // 按名单屏蔽则只放行已批准的 a,标记文件恰好 1 行。
+  const w = begin('t16d', { servers: [] });
+  writeJson(path.join(w.dir, '.mcp.json'), { mcpServers: { a: env.srv('shared'), b: env.srv('shared') } });
+  writeJson(localOf(w.dir), { enabledMcpjsonServers: ['a'] });
+  await env.start(); await env.trust(w.dir);
+  const g = await env.mcpGet(w.dir);
+  expect([stateOf(g.body, 'a').state, stateOf(g.body, 'b').state], '先决条件:a approved、b pending').toEqual(['approved', 'pending']);
+  const tools = await env.http('GET', `/api/mcp/a/tools?cwd=${q(w.dir)}`);
+  expect(tools.status, `已批准的 a 看工具清单不应 409,实际 ${tools.status} ${tools.text.slice(0, 300)}`).not.toBe(409);
+  expect(tools.body && tools.body.code, 'a 的工具清单不应返回 MCP_NOT_APPROVED').not.toBe('MCP_NOT_APPROVED');
+  expect(await started('shared'), '已批准的 a 看工具清单时应被启动(标记文件至少 1 行)').toBeTruthy();
+  await sleep(3000);
+  expect(env.starts('shared').length, `a、b 同命令:只应启动已批准的 a 这一个进程(标记文件恰 1 行),实际 ${env.starts('shared').length} 行`).toBe(1);
+});
+
 test('T17 解析不了的 .mcp.json 不启动且列入 unparsable;带 BOM 的照常解析;没有 .mcp.json 的列表全空', async () => {
   const bad = begin('t17');
   fs.writeFileSync(path.join(bad.dir, '.mcp.json'), `{"mcpServers":{"bad1":${JSON.stringify(env.srv('bad1'))},}}`);
@@ -388,6 +405,26 @@ test('T18 /api/context 与后台派发同样不启动未批准的服务器', asy
   expect(await waitFor(() => env.sessionCalls(w.dir).length >= 1, 30_000, 300), '先决条件:应有命令行在该工作区里被拉起').toBeTruthy();
   await sleep(5000);
   notStarted('a'); notStarted('b');
+});
+
+test('T18b 正向对照:已批准的 a 在 /api/context 与后台派发里会启动,未批准的 b 仍不启动(与 T18 成对,证明拦截真的生效)', async () => {
+  const w = begin('t18b');
+  writeJson(localOf(w.dir), { enabledMcpjsonServers: ['a'] });
+  await env.start(); await env.trust(w.dir);
+  const sid = env.seedSession(w.dir, 'R249BT18B');
+  const g = await env.mcpGet(w.dir);
+  expect([stateOf(g.body, 'a').state, stateOf(g.body, 'b').state], '先决条件:a approved、b pending').toEqual(['approved', 'pending']);
+  const ctx = await env.http('GET', `/api/context/${sid}?cwd=${q(w.dir)}`);
+  expect(ctx.status, `context 应 200,实际 ${ctx.status} ${ctx.text.slice(0, 300)}`).toBe(200);
+  expect(await started('a'), '/api/context 之后:已批准的 a 应启动(标记文件至少 1 行)').toBeTruthy();
+  await sleep(2000);
+  const afterCtx = env.starts('a').length;
+  notStarted('b', '/api/context 之后:未批准的 b 不应启动');
+  const bg = await env.http('POST', '/api/agents/background/dispatch', { cwd: w.dir, prompt: 'R249BT18B 后台任务', description: 'R249BT18B', name: 'r249b-bg' });
+  expect(bg.status >= 200 && bg.status < 300, `后台派发应成功受理,实际 ${bg.status} ${bg.text.slice(0, 300)}`).toBe(true);
+  expect(await waitFor(() => env.starts('a').length > afterCtx, 30_000, 300), `后台派发之后:已批准的 a 应再启动一次(派发前 ${afterCtx} 行,现 ${env.starts('a').length} 行)`).toBeTruthy();
+  await sleep(2000);
+  notStarted('b', '后台派发之后:未批准的 b 仍不应启动');
 });
 
 test('T19 全局 git 忽略行:默认写 ~/.config/git/ignore 恰一行且不重复;有 core.excludesFile 时写它;不在 git 里不碰任何忽略文件', async () => {
