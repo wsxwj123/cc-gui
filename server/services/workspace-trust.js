@@ -17,6 +17,7 @@ import { resolveClaude, claudeExecSpec } from '../utils/claude-resolver.js';
 import { cleanChildEnv } from '../utils/child-env.js';
 import { registeredCwdOnDisk, isWindowsNetworkPath } from '../utils/safe-path.js';
 import { ownEmptyDir } from '../utils/own-empty-dir.js';
+import { readRegularFileCapped } from '../utils/read-capped.js';
 
 export const TRUST_MIN_CLI = [2, 1, 341];
 const PROBE_TIMEOUT_MS = 2000;
@@ -245,29 +246,58 @@ async function persistRecords() {
   const body = { version: 1, snapshotAt: records.snapshotAt, legacy: [...records.legacy], ccGui: [...records.ccGui] };
   await atomicWrite(file, `${JSON.stringify(body, null, 2)}\n`, 0o600);
 }
-/** 升级后首次启动的快照:~/.claude/projects 下已登记目录的登记 cwd 取真实路径;家目录不收(命令行对家目录从不保存信任)。 */
-export async function snapshotLegacy({ home = os.homedir(), projectsDir = path.join(home, '.claude', 'projects'), platform = process.platform } = {}) {
-  let ents = [];
-  try { ents = await fsp.readdir(projectsDir, { withFileTypes: true }); } catch { return []; }
-  let homeReal = home;
-  try { homeReal = await realpathNative(home); } catch { /* 用字面 */ }
+// r249d:快照在后端监听端口之前跑完,整次共用一个期限。会话记录里的命名管道、设备文件已在读取处跳过(safe-path.js 的
+// registeredRecordOnDisk);期限兜住其余读不动的情况(卡住的网络盘等)。到期即停:已读完的目录照收,没读到的不收(按未信任,
+// 不因读不出而放行);照常落盘,之后启动不重拍(「首次启动之后才出现的会话记录不算」)。卡住的那次读取留在后台,结果不再采用。
+export const SNAPSHOT_TIMEOUT_MS = 10_000;
+const SNAPSHOT_TIMED_OUT = Symbol('snapshot-timed-out');
+/**
+ * 升级后首次启动的快照:~/.claude/projects 下已登记目录的登记 cwd 取真实路径;家目录不收(命令行对家目录从不保存信任)。
+ * 整次限时 timeoutMs(见 SNAPSHOT_TIMEOUT_MS),到期返回已收的部分。cwdOf 仅供单测注入(默认 registeredCwdOnDisk)。
+ */
+export async function snapshotLegacy({
+  home = os.homedir(), projectsDir = path.join(home, '.claude', 'projects'), platform = process.platform,
+  timeoutMs = SNAPSHOT_TIMEOUT_MS, cwdOf = registeredCwdOnDisk,
+} = {}) {
+  const deadline = Date.now() + timeoutMs;
+  // 限时做一步:结果 | null(出错)| SNAPSHOT_TIMED_OUT(到期;已到期的不再开始)
+  const step = (fn) => {
+    const left = deadline - Date.now();
+    if (!(left > 0)) return Promise.resolve(SNAPSHOT_TIMED_OUT);
+    let timer;
+    const expire = new Promise((done) => { timer = setTimeout(done, left, SNAPSHOT_TIMED_OUT); });
+    return Promise.race([Promise.resolve().then(fn).catch(() => null), expire]).finally(() => clearTimeout(timer));
+  };
   const out = new Set();
+  const partial = () => {
+    console.warn(`[workspace-trust] 快照超过 ${timeoutMs} 毫秒未完成,只收已读完的 ${out.size} 个工作区,其余按未信任`);
+    return [...out];
+  };
+  const ents = await step(() => fsp.readdir(projectsDir, { withFileTypes: true }));
+  if (ents === SNAPSHOT_TIMED_OUT) return partial();
+  if (!Array.isArray(ents)) return [];
+  const homeReal = await step(() => realpathNative(home));
+  if (homeReal === SNAPSHOT_TIMED_OUT) return partial();
+  const homeKey = trustKey(typeof homeReal === 'string' ? homeReal : home, platform); // 取不到真实路径用字面
   for (const ent of ents) {
     if (!ent.isDirectory()) continue;
-    let cwd = null;
-    try { cwd = await registeredCwdOnDisk(path.join(projectsDir, ent.name)); } catch { /* 读不出跳过 */ }
+    const cwd = await step(() => cwdOf(path.join(projectsDir, ent.name))); // 读不出跳过
+    if (cwd === SNAPSHOT_TIMED_OUT) return partial();
     if (typeof cwd !== 'string' || !cwd || !path.isAbsolute(cwd)) continue;
-    let real;
-    try { real = await realpathNative(cwd); } catch { continue; }
-    if (trustKey(real, platform) === trustKey(homeReal, platform)) continue;
+    const real = await step(() => realpathNative(cwd));
+    if (real === SNAPSHOT_TIMED_OUT) return partial();
+    if (typeof real !== 'string') continue;
+    if (trustKey(real, platform) === homeKey) continue;
     out.add(trustKey(real, platform));
   }
   return [...out];
 }
-/** 读记录文件:不存在 → null;读不出或内容坏 → 空表(全部按未信任)。 */
+// 记录文件的读取上限:只存工作区路径,上万个也远小于它;超过按读不出处理(空表)。
+const RECORD_MAX_BYTES = 16 * 1024 * 1024;
+/** 读记录文件:不存在 → null;读不出或内容坏 → 空表(全部按未信任)。只读普通文件、限量读(r249d:命名管道等不会卡住启动)。 */
 async function readRecordFile() {
   let text = null;
-  try { text = await fsp.readFile(recordPath(), 'utf8'); } catch (e) { if (e?.code !== 'ENOENT') text = ''; }
+  try { text = await readRegularFileCapped(recordPath(), RECORD_MAX_BYTES); } catch (e) { if (e?.code !== 'ENOENT') text = ''; }
   if (text === null) return null;
   let j = null;
   try { j = JSON.parse(text); } catch { /* 坏 */ }

@@ -2,9 +2,10 @@ import { homedir, tmpdir } from 'os';
 import nodePath, { join, dirname, basename } from 'path';
 import { readdirSync, realpathSync, realpath as fsRealpath } from 'fs';
 import {
-  realpath as realpathPromise, lstat as lstatPromise, readdir as readdirPromise, readFile as readFilePromise, stat as statPromise,
+  realpath as realpathPromise, lstat as lstatPromise, readdir as readdirPromise, stat as statPromise,
 } from 'fs/promises';
 import { parseJsonl } from './jsonl-parser.js';
+import { readRegularFileCapped } from './read-capped.js';
 
 /**
  * r26-B4:cwd 归一化比对(/context 409 归属判定用)。收敛不放宽:
@@ -491,9 +492,11 @@ function createdAtMs(st) {
 
 // projects/<目录名>/.cgui-meta.json 的登记 { cwd, addedAt }:cwd 没有、读不了、不是非空字符串时整份 null;
 // addedAt 是添加工作区时写入的毫秒时间戳(settings.js 写 Date.now()),不是有限数时 null。
+// r249d:只读普通文件、限量读(命名管道不等写端、设备文件不会读不完);不是普通文件或超过上限按读不了。
+const SIDECAR_MAX_BYTES = 1024 * 1024;
 async function readSidecarMeta(projectDir) {
   try {
-    const meta = JSON.parse(await readFilePromise(join(projectDir, '.cgui-meta.json'), 'utf-8'));
+    const meta = JSON.parse(await readRegularFileCapped(join(projectDir, '.cgui-meta.json'), SIDECAR_MAX_BYTES));
     if (typeof meta?.cwd !== 'string' || !meta.cwd) return null;
     return { cwd: meta.cwd, addedAt: Number.isFinite(meta.addedAt) ? meta.addedAt : null };
   } catch {
@@ -537,6 +540,8 @@ async function registeredDirCreatedAtMs(projectDir, lstatOf) {
 // 不接缓存)。登记时间:来自 .cgui-meta.json 的取它的 addedAt;来自会话记录的取登记目录本身的创建时间(registeredDirCreatedAtMs),
 // 不取会话文件的:换成链接之后在该路径新起的会话会成为修改时间最新、提供 cwd 的那份,而登记目录不晚于其中任何会话文件创建,
 // 也不受「只看最新 REGISTERED_CWD_PROBE_MAX 个」的限制。取不到 null。lstatOf 同门禁(单测可注入)。
+// r249d:会话记录只读普通文件(信任快照与门禁共用这里):名字以 .jsonl 结尾、却是命名管道、设备文件、目录的不算会话,不占
+// 「最新 REGISTERED_CWD_PROBE_MAX 个」的名额;读的时候再在打开的句柄上核一次(parseJsonl 的 regularOnly),两次之间被换掉的同样不读。
 async function registeredRecordOnDisk(projectDir, lstatOf) {
   const { cwd, sidecarCwd, addedAt } = await registeredCwdOf(projectDir, {
     newestSessionFiles: async () => {
@@ -544,11 +549,14 @@ async function registeredRecordOnDisk(projectDir, lstatOf) {
       try { names = (await readdirPromise(projectDir)).filter((f) => f.endsWith('.jsonl')); } catch { /* 读不了按没有会话 */ }
       const timed = [];
       for (const f of names) {
-        try { timed.push({ f, t: (await statPromise(join(projectDir, f))).mtimeMs }); } catch { /* 跳过 */ }
+        try {
+          const st = await statPromise(join(projectDir, f));
+          if (st.isFile()) timed.push({ f, t: st.mtimeMs });
+        } catch { /* 跳过 */ }
       }
       return timed.sort((a, b) => b.t - a.t).map((x) => x.f);
     },
-    cwdOfSession: async (f) => (await parseJsonl(join(projectDir, f), { limit: 10 }))
+    cwdOfSession: async (f) => (await parseJsonl(join(projectDir, f), { limit: 10, regularOnly: true }))
       .find((r) => typeof r?.cwd === 'string' && r.cwd)?.cwd || null,
   });
   if (sidecarCwd) return { cwd, registeredAtMs: addedAt };
