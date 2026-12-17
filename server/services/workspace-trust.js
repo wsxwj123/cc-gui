@@ -293,8 +293,15 @@ export function ensureTrustInit() {
   return initPromise;
 }
 async function addCcGuiRecord(root) {
-  records.ccGui.add(trustKey(root));
-  try { await persistRecords(); } catch { throw new TrustError('WRITE_FAILED', 500, MESSAGES.WRITE_FAILED); }
+  const k = trustKey(root);
+  const added = !records.ccGui.has(k);
+  records.ccGui.add(k);
+  try { await persistRecords(); } catch {
+    // 落盘失败:先撤掉这一次加进内存的记录再报错,否则回了 500 之后这个根在本次运行里仍按已信任处理(r249a 裁判建议 1)。
+    // 调用之前就有的记录(来自记录文件或之前已落盘的写入)不撤
+    if (added) records.ccGui.delete(k);
+    throw new TrustError('WRITE_FAILED', 500, MESSAGES.WRITE_FAILED);
+  }
 }
 
 // ── 写命令行配置 ────────────────────────────────────────────────────────────────────────────

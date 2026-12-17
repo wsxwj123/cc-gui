@@ -12,6 +12,29 @@ process.env.HOME = path.join(root, 'home');
 process.env.USERPROFILE = process.env.HOME;
 delete process.env.CLAUDE_CONFIG_DIR;
 fs.mkdirSync(process.env.HOME, { recursive: true });
+// PATH 最前面放一个假 claude,全程不碰真实命令行(本文件里的假命令行脚本只能在 macOS、Linux 上运行):遇 --version 按模式文件
+// 输出(ok:2.1.341;fail:非零退出;garbage:认不出的输出;模式文件不存在:2.1.318,低于门槛,不调 workspace-trust 子命令),
+// 其余参数一律失败退出。每次收到的参数逐行记进 FAKE_LOG。
+const BIN = path.join(root, 'bin');
+fs.mkdirSync(BIN);
+const FAKE_LOG = path.join(root, 'fake-claude.log');
+const FAKE_MODE = path.join(root, 'fake-claude.mode');
+fs.writeFileSync(path.join(BIN, 'claude'), [
+  '#!/bin/sh',
+  `printf '%s\\n' "$*" >> '${FAKE_LOG}'`,
+  'if [ "$1" = "--version" ]; then',
+  `  case "$(cat '${FAKE_MODE}' 2>/dev/null)" in`,
+  "    ok) echo '2.1.341 (Claude Code)' ;;",
+  '    fail) exit 1 ;;',
+  "    garbage) echo 'not a version' ;;",
+  "    *) echo '2.1.318 (Claude Code)' ;;",
+  '  esac',
+  '  exit 0',
+  'fi',
+  'exit 1',
+  '',
+].join('\n'), { mode: 0o755 });
+process.env.PATH = `${BIN}${path.delimiter}${process.env.PATH || ''}`;
 const wt = await import('../../server/services/workspace-trust.js');
 const gate = await import('../../server/services/launch-gate.js');
 
@@ -114,6 +137,45 @@ test('trustWorkspace:配置不是 JSON 时先拒绝(不跑子命令)', async () 
   fs.mkdirSync(ws);
   await assert.rejects(wt.trustWorkspace(ws, ws, { configPath: file }), (e) => e.code === 'CONFIG_UNREADABLE');
   assert.equal(fs.readFileSync(file, 'utf8'), 'nope');
+});
+
+test('写 CC-GUI 信任记录落盘失败:先撤掉这一次加进内存的记录再报 WRITE_FAILED;原来就有的记录不撤(裁判建议 1)', async () => {
+  // 假 claude 报 2.1.318(低于门槛):信任只记在 CC-GUI 自己这里。落盘失败用另一个家目录模拟:它的 .claude-gui 是普通文件,
+  // 记录文件的上级目录建不出来
+  const goodHome = process.env.HOME;
+  const badHome = path.join(root, 'home-unwritable');
+  fs.mkdirSync(badHome);
+  fs.writeFileSync(path.join(badHome, '.claude-gui'), 'not a directory');
+  const useHome = (h) => { process.env.HOME = h; process.env.USERPROFILE = h; };
+  const { file } = freshConfig('{"a":1}');
+  const wsA = path.join(root, 'ws-record-new');
+  const wsB = path.join(root, 'ws-record-kept');
+  fs.mkdirSync(wsA);
+  fs.mkdirSync(wsB);
+  try {
+    // 新记录落盘失败:内存里也撤掉,仍按未信任
+    wt._resetTrustStateForTest();
+    useHome(badHome);
+    await assert.rejects(wt.trustWorkspace(wsA, wsA, { configPath: file }), (e) => e.code === 'WRITE_FAILED' && e.status === 500);
+    const a = await wt.trustOf(wsA, { fresh: true });
+    assert.equal(a.trusted, false);
+    assert.equal(a.source, null);
+    assert.equal(await wt.isWorkspaceTrusted(wsA), false);
+    assert.throws(() => gate.assertCliCwd(wsA), (e) => e.code === 'WORKSPACE_NOT_TRUSTED');
+    // 原来就有的记录:先正常写进去,再在落盘失败时重写一次 → 报 WRITE_FAILED,记录仍在
+    wt._resetTrustStateForTest();
+    useHome(goodHome);
+    assert.equal((await wt.trustWorkspace(wsB, wsB, { configPath: file })).source, 'cc-gui');
+    useHome(badHome);
+    await assert.rejects(wt.trustWorkspace(wsB, wsB, { configPath: file }), (e) => e.code === 'WRITE_FAILED');
+    const b = await wt.trustOf(wsB, { fresh: true });
+    assert.equal(b.trusted, true);
+    assert.equal(b.source, 'cc-gui');
+    assert.equal(fs.readFileSync(file, 'utf8'), '{"a":1}', '版本低于门槛时不写命令行配置');
+  } finally {
+    useHome(goodHome);
+    wt._resetTrustStateForTest();
+  }
 });
 
 test('版本解析与门槛', () => {
