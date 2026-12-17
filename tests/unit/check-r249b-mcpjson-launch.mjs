@@ -46,6 +46,10 @@ test('bgHookSettings:名单非空时并进设置、文件名随之变化;为空�
   assert.deepEqual(JSON.parse(off.text).disabledMcpjsonServers, ['a', 'my.srv x']);
   assert.deepEqual(JSON.parse(off.text).hooks, JSON.parse(plain.text).hooks);
   assert.notEqual(off.file, plain.file);
+  // 空字符串是合法的服务器名,照样拦;只去掉非字符串
+  assert.deepEqual(JSON.parse(bgHookSettings({ ...args, disabledMcpjsonServers: ['', 'a', 1, null] }).text).disabledMcpjsonServers, ['', 'a']);
+  assert.deepEqual(JSON.parse(bgHookSettings({ ...args, disabledMcpjsonServers: [''] }).text).disabledMcpjsonServers, ['']);
+  assert.deepEqual(bgHookSettings({ ...args, disabledMcpjsonServers: [1, null] }), plain);
 });
 
 const canChmodDeny = process.platform !== 'win32' && process.getuid?.() !== 0;
