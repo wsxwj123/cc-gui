@@ -150,3 +150,13 @@ test('jsonArgsToTempFiles(Windows 经 cmd.exe):内联 JSON 落成独占、0600 �
   const ctx = src.slice(src.indexOf("router.get('/context/:sessionId'"));
   assert.match(ctx.slice(0, ctx.indexOf('proc.stderr?.resume();')), /if \(e\?\.code === 'CLI_SETTINGS_WRITE_FAILED'\) return res\.json\(\{ available: false/);
 });
+
+test('整理摘要与 insights 起命令行时不加载任何 MCP 服务器:带空 --mcp-config 与 --strict-mcp-config(源码守卫)', () => {
+  const read = (rel) => fs.readFileSync(new URL(`../../server/routes/${rel}`, import.meta.url), 'utf8');
+  const strict = "'--mcp-config', '{\"mcpServers\":{}}', '--strict-mcp-config'";
+  const hist = read('session-history.js');
+  const summary = hist.slice(hist.indexOf('function generateSegmentSummary('), hist.indexOf('claudeSpawn(args, { cwd: compactCwd'));
+  assert.ok(/const args = \[[^\]]*\];/.test(summary) && summary.match(/const args = \[[^\n]*\];/)[0].includes(strict), '整理摘要');
+  const insights = read('subscription-usage.js').match(/claudeSpawn\(\['-p', '\/insights'[^\]]*\]/);
+  assert.ok(insights && insights[0].includes(strict), 'insights');
+});

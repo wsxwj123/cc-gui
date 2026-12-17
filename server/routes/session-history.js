@@ -614,7 +614,9 @@ function generateSegmentSummary(segment, model) {
     try { compactCwd = join(ownDir('compact'), `${process.pid}-${randomUUID()}`); } catch { return resolve(''); }
     const cleanup = () => { try { rmSync(compactCwd, { recursive: true, force: true }); } catch {} };
     try {
-      const args = ['-p', '--permission-mode', 'plan', '--no-session-persistence'];
+      // r249b(安全审计建议 6):不加载任何 MCP 服务器(空配置 + 只认它,写法同旁问 buildBtwArgs):自有目录逐级向上仍会读到
+      // 家目录等上级目录的 .mcp.json
+      const args = ['-p', '--permission-mode', 'plan', '--no-session-persistence', '--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'];
       if (model) args.push('--model', model);
       mkdirSync(compactCwd, { recursive: true }); // 必须同步建目录:spawn 的 cwd 不存在 = 首次必失败
       proc = claudeSpawn(args, { cwd: compactCwd, stdio: ['pipe', 'pipe', 'pipe'], env: cleanChildEnv() });

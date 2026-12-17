@@ -285,7 +285,8 @@ export function insightsReportCandidates(out, home = homedir()) {
 router.post('/insights-report', async (_req, res) => {
   let proc;
   try {
-    proc = claudeSpawn(['-p', '/insights', '--dangerously-skip-permissions'], {
+    // r249b(安全审计建议 6):不加载任何 MCP 服务器(空配置 + 只认它,写法同旁问);自有目录逐级向上仍会读到家目录等上级的 .mcp.json
+    proc = claudeSpawn(['-p', '/insights', '--dangerously-skip-permissions', '--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'], {
       stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv(), // r249a:不给 cwd = CC-GUI 自有空目录(家目录未必已信任)
     });
   } catch (e) { return res.status(500).json({ error: 'spawn failed: ' + e.message }); }
