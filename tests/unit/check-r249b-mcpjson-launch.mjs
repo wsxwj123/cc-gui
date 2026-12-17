@@ -1,6 +1,7 @@
 // r249b:起命令行处带上 .mcp.json 拦截名单(接口第 2 节「哪些服务器启动」)。
 // · chatCompatKey:名单进兼容键(排在 mcpWs 之前),为空时键与改动前逐字相同;withMcpWsEpoch 改代数时名单保留。
 // · bgHookSettings:名单并进后台派发的同一个设置文件,为空时内容与改动前逐字相同。
+// · 带名单的临时设置文件(接口 3.3):独占创建、0600;写不出时起会话、后台派发都不起命令行。
 // 用 node:test 写;直接 `node tests/unit/check-r249b-mcpjson-launch.mjs` 运行,任一用例失败时退出码为 1。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,8 +13,8 @@ const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r249b-launch
 process.env.HOME = path.join(ROOT, 'home');
 process.env.USERPROFILE = process.env.HOME;
 fs.mkdirSync(path.join(process.env.HOME, '.claude'), { recursive: true });
-const { chatCompatKey, withMcpWsEpoch } = await import('../../server/routes/chat.js');
-const { bgHookSettings } = await import('../../server/utils/bg-hook-settings.js');
+const { chatCompatKey, withMcpWsEpoch, writeSessionSettingsLayer } = await import('../../server/routes/chat.js');
+const { bgHookSettings, writeBgHookSettings } = await import('../../server/utils/bg-hook-settings.js');
 
 const base = { workingDir: path.join(ROOT, 'ws'), appendSystemPrompt: '', promptSuggestions: false, globalRead: false, dirs: [], maxBudgetUsd: null, acw: null, genui: true };
 
@@ -45,4 +46,69 @@ test('bgHookSettings:名单非空时并进设置、文件名随之变化;为空�
   assert.deepEqual(JSON.parse(off.text).disabledMcpjsonServers, ['a', 'my.srv x']);
   assert.deepEqual(JSON.parse(off.text).hooks, JSON.parse(plain.text).hooks);
   assert.notEqual(off.file, plain.file);
+});
+
+const canChmodDeny = process.platform !== 'win32' && process.getuid?.() !== 0;
+const acw = { env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: '1000000' }, autoCompactWindow: 900000 };
+const list = { disabledMcpjsonServers: ['a'] };
+
+test('writeSessionSettingsLayer:独占创建、0600;带名单写不出 → CLI_SETTINGS_WRITE_FAILED、不留文件;只有压缩联动时写不出照旧不报错', () => {
+  const dir = fs.mkdtempSync(path.join(ROOT, 'layer-'));
+  assert.deepEqual(writeSessionSettingsLayer({}, { dir }), { file: null, error: null });
+  assert.deepEqual(fs.readdirSync(dir), []);
+  const ok = writeSessionSettingsLayer({ acw, mcpjsonLayer: { disabledMcpjsonServers: ['a', ''] } }, { dir });
+  assert.equal(ok.error, null);
+  assert.equal(path.dirname(ok.file), dir);
+  assert.deepEqual(JSON.parse(fs.readFileSync(ok.file, 'utf8')), { ...acw, disabledMcpjsonServers: ['a', ''] });
+  if (process.platform !== 'win32') assert.equal(fs.statSync(ok.file).mode & 0o777, 0o600);
+  const seen = [];
+  writeSessionSettingsLayer({ mcpjsonLayer: list }, { dir, write: (f, t, o) => { seen.push(o); fs.writeFileSync(f, t, o); } });
+  assert.deepEqual(seen.map((o) => [o.flag, o.mode]), [['wx', 0o600]], '同名已存在即失败、不跟随预先放好的链接');
+  if (canChmodDeny) {
+    const ro = fs.mkdtempSync(path.join(ROOT, 'ro-'));
+    fs.chmodSync(ro, 0o500);
+    try {
+      const bad = writeSessionSettingsLayer({ acw, mcpjsonLayer: list }, { dir: ro });
+      assert.equal(bad.file, null);
+      assert.equal(bad.error?.code, 'CLI_SETTINGS_WRITE_FAILED');
+      assert.deepEqual(writeSessionSettingsLayer({ acw }, { dir: ro }), { file: null, error: null });
+      assert.deepEqual(fs.readdirSync(ro), []);
+    } finally { fs.chmodSync(ro, 0o700); }
+  }
+  // 写到一半失败(磁盘满):报错,写了一半的文件删掉
+  const half = fs.mkdtempSync(path.join(ROOT, 'half-'));
+  const r = writeSessionSettingsLayer({ mcpjsonLayer: list }, { dir: half, write: (f) => { fs.writeFileSync(f, '{"disab'); throw Object.assign(new Error('no space'), { code: 'ENOSPC' }); } });
+  assert.equal(r.error?.code, 'CLI_SETTINGS_WRITE_FAILED');
+  assert.match(r.error.message, /ENOSPC/);
+  assert.deepEqual(fs.readdirSync(half), []);
+});
+
+test('起会话:名单文件写不出时在同一个 try 里、紧挨起进程之前抛出,走起进程失败的报错与清理(源码守卫)', () => {
+  const src = fs.readFileSync(new URL('../../server/routes/chat.js', import.meta.url), 'utf8');
+  const i = src.indexOf('const sessionSettings = writeSessionSettingsLayer({ acw: acwSettings, mcpjsonLayer });');
+  const j = src.indexOf('if (sessionSettings.error) throw sessionSettings.error;');
+  const k = src.indexOf('q = startQuery();', j);
+  assert.ok(i > 0 && j > i && k > j, '先写文件,再在起进程前抛出');
+  assert.equal(src.slice(j, k).split('\n').length, 2, '抛出与起进程之间没有别的语句');
+  assert.match(src.slice(src.lastIndexOf('try {', j), j), /^try \{\s*$/);
+  assert.match(src.slice(k, k + 1500), /code: 'CHAT_START_FAILED'/);
+});
+
+test('writeBgHookSettings:临时文件独占创建、0600、名字带随机数(同内容并发写不撞名);目录不可写时抛错,不留临时文件', async () => {
+  const args = { mode: 'default', port: 7881, node: '/usr/bin/node', script: '/x/hook.mjs', waitMs: 1000, platform: 'darwin', disabledMcpjsonServers: ['a'] };
+  const dir = fs.mkdtempSync(path.join(ROOT, 'bg-'));
+  const s = bgHookSettings({ ...args, dir });
+  const [f1, f2] = await Promise.all([writeBgHookSettings(s), writeBgHookSettings(s)]);
+  assert.deepEqual([f1, f2], [s.file, s.file]);
+  assert.equal(fs.readFileSync(s.file, 'utf8'), s.text);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(s.file).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readdirSync(dir).filter((n) => n.endsWith('.tmp')), []);
+  if (canChmodDeny) {
+    const ro = fs.mkdtempSync(path.join(ROOT, 'bg-ro-'));
+    fs.chmodSync(ro, 0o500);
+    try {
+      await assert.rejects(writeBgHookSettings(bgHookSettings({ ...args, dir: ro })));
+      assert.deepEqual(fs.readdirSync(ro), []);
+    } finally { fs.chmodSync(ro, 0o700); }
+  }
 });

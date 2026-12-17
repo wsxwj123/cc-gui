@@ -202,6 +202,34 @@ function jsonArgsToTempFiles(args) {
   }
   return { args: next, tempFiles };
 }
+// r249b(接口 3.3,安全审计建议 1):起命令行用的临时设置文件。独占创建(wx:同名已存在即失败,不跟随别人在共享临时目录里
+// 预先放好的链接)、权限 0600;写不出抛错,写了一半的文件删掉(EEXIST 时那份文件不是这次建的,不删)。write 可注入只为单测模拟写失败。
+function writePrivateFileSync(file, text, write = writeFileSync) {
+  try { write(file, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 }); } catch (e) {
+    if (e?.code !== 'EEXIST') { try { unlinkSync(file); } catch { /* 没建出来 */ } }
+    throw e;
+  }
+  return file;
+}
+const tempSettingsName = (tag) => `cgui-${tag}-${process.pid}-${randomUUID()}.json`;
+const settingsWriteError = (e) => Object.assign(
+  new Error(`带 MCP 拦截名单的临时设置文件写入失败(${e?.code || 'Error'}),未启动命令行`), { code: 'CLI_SETTINGS_WRITE_FAILED' });
+
+/**
+ * r249b(接口 3.3):冷启动的命令行层设置(压缩联动 + .mcp.json 拦截名单,合成一个 --settings)落成临时文件 → { file, error }。
+ * 两样都没有 → 不写。写不出时:带拦截名单 → error(调用方不起命令行,走起进程失败的报错与清理,兼容键随进程一起不留);
+ * 只有压缩联动 → error 为 null,照旧不带这份设置起。opts.dir、opts.write 只供单测注入。
+ */
+export function writeSessionSettingsLayer({ acw = null, mcpjsonLayer = null } = {}, { dir = tmpdir(), write } = {}) {
+  const cliLayer = (acw || mcpjsonLayer) ? { ...acw, ...mcpjsonLayer } : null;
+  if (!cliLayer) return { file: null, error: null };
+  try {
+    return { file: writePrivateFileSync(pathJoin(dir, tempSettingsName('acw')), JSON.stringify(cliLayer), write), error: null };
+  } catch (e) {
+    return { file: null, error: mcpjsonLayer ? settingsWriteError(e) : null };
+  }
+}
+
 // 模型名白名单:一次性 spawn(title/context/compact)把 model 当 `--model <v>` 参数传,
 // Windows 走 cmd.exe /c。r110 后每个 token 各自带引号(winCmdSpawnSpec),`x&calc` 里的 `&`
 // 已落在引号内不被 cmd 解释,本白名单降级为纵深防御:合法模型名只含 [\w.:\-\[\]/],不匹配
@@ -3805,20 +3833,11 @@ async function handleChatPost(req, res) {
   if (budget) options.maxBudgetUsd = budget;
   // 自动压缩窗口联动(1M 开关/provider contextWindow):per-spawn --settings 覆盖文件。
   // extraArgs 经 SDK 透传为 CLI --settings <path>;进程随流结束,文件在 finally 清理。
-  let acwTmpFile = null;
-  {
-    const acw = acwSettings; // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)
-    const cliLayer = (acw || mcpjsonLayer) ? { ...acw, ...mcpjsonLayer } : null;
-    if (cliLayer) {
-      try {
-        acwTmpFile = pathJoin(tmpdir(), `cgui-acw-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
-        writeFileSync(acwTmpFile, JSON.stringify(cliLayer), 'utf8');
-        options.extraArgs = { ...(options.extraArgs || {}), settings: acwTmpFile };
-        // (此块内别调用声明在下方的辅助 —— TDZ 抛错会被本 catch 吞掉并把
-        // acwTmpFile 置 null → finally 清理失效、每次联动冷启泄漏一个临时文件。)
-      } catch { acwTmpFile = null; }
-    }
-  }
+  // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)。r249b(接口 3.3):文件带 .mcp.json 拦截名单却写不出时
+  // sessionSettings.error 不为空,下面起进程处抛出:不起命令行,走起进程失败的报错与清理。
+  const sessionSettings = writeSessionSettingsLayer({ acw: acwSettings, mcpjsonLayer });
+  const acwTmpFile = sessionSettings.file;
+  if (acwTmpFile) options.extraArgs = { ...(options.extraArgs || {}), settings: acwTmpFile };
   // 手动禁用的 MCP 工具:模型这一回合看不到它们(解决 paper-search crossref 噪音等)。
   const disallowedMcpTools = buildDisallowedMcpTools();
   if (disallowedMcpTools.length) options.disallowedTools = disallowedMcpTools;
@@ -3884,6 +3903,7 @@ async function handleChatPost(req, res) {
     return qq;
   };
   try {
+    if (sessionSettings.error) throw sessionSettings.error; // r249b:带拦截名单的设置文件没写出,不起命令行
     q = startQuery();
     slot.query = q;
   } catch (err) {
