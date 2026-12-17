@@ -17,6 +17,7 @@ import { cliQuery, notTrustedError } from './launch-gate.js';
 // r249a:开发包会话经 cliQuery 把关;保留本文件对开发包的导入,单测替身照常生效。
 const sdkQuery = (p) => cliQuery(p, sdkQueryRaw);
 import { isWorkspaceTrusted } from './workspace-trust.js';
+import { readMcpjsonList } from './mcpjson-approval.js'; // r249b:工作区 .mcp.json 名单(逐级向上)
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promises as fsp, statSync } from 'node:fs';
 import { prepareOwnEmptyDir } from '../utils/own-empty-dir.js';
@@ -1292,14 +1293,15 @@ export function createNativeCatalog(overrides = {}) {
     const c = await checkCwd(cwd);
     if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
     const ws = c.cwd;
-    // r249a:未信任时只读 .mcp.json 列名字(state:untrusted),不读运行状态、不起进程。
+    // r249a:未信任时只读 .mcp.json 列名字(state:untrusted),不读运行状态、不起进程。r249b:名单改由 mcpjson-approval 的
+    // readMcpjsonList 读(工作区起逐级向上、去 BOM、严格解析),与判定、提示行共用一份;解析不了的文件列在 unparsable。
     if (!(await d.isTrusted(ws))) {
-      let names = [];
-      try {
-        const j = JSON.parse(String(await readRegularFileCapped(path.join(ws, '.mcp.json'), MCP_JSON_MAX_BYTES) || '').replace(/^\uFEFF/, ''));
-        if (j && typeof j.mcpServers === 'object' && !Array.isArray(j.mcpServers)) names = Object.keys(j.mcpServers || {});
-      } catch { /* 没有或读不出:空名单 */ }
-      return { cwd: ws, live: false, disabled: [], servers: [], error: null, workspaceTrusted: false, mcpjson: { servers: names.map((name) => ({ name, state: 'untrusted' })) } };
+      let list = { names: [], unparsable: [] };
+      try { list = await readMcpjsonList(ws); } catch { /* 读不出:空名单 */ }
+      return {
+        cwd: ws, live: false, disabled: [], servers: [], error: null, workspaceTrusted: false,
+        mcpjson: { servers: list.names.map((name) => ({ name, state: 'untrusted' })), unparsable: list.unparsable },
+      };
     }
     const [store, live] = await Promise.all([
       storeWithin(ws, d.stateTimeoutMs).then((s) => (s === TIMEOUT ? { unreadable: true } : s), () => ({ unreadable: true })),
