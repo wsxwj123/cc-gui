@@ -3799,15 +3799,16 @@ async function handleChatPost(req, res) {
   // extraArgs 经 SDK 透传为 CLI --settings <path>;进程随流结束,文件在 finally 清理。
   let acwTmpFile = null;
   {
-    // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)。r249b:.mcp.json 拦截名单并进同一个命令行层设置文件
-    // (disabledMcpjsonServers,列入的服务器不起;一个进程只带一个 --settings),两样都没有时不写文件。
-    const acw = (acwSettings || mcpjsonOff.length)
-      ? { ...(acwSettings || {}), ...(mcpjsonOff.length ? { disabledMcpjsonServers: mcpjsonOff } : {}) }
+    const acw = acwSettings; // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)
+    // r249b:.mcp.json 拦截名单并进同一个命令行层设置文件(disabledMcpjsonServers,列入的服务器不起;
+    // 一个进程只带一个 --settings),两样都没有时不写文件。
+    const cliLayer = (acw || mcpjsonOff.length)
+      ? { ...(acw || {}), ...(mcpjsonOff.length ? { disabledMcpjsonServers: mcpjsonOff } : {}) }
       : null;
-    if (acw) {
+    if (cliLayer) {
       try {
         acwTmpFile = pathJoin(tmpdir(), `cgui-acw-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
-        writeFileSync(acwTmpFile, JSON.stringify(acw), 'utf8');
+        writeFileSync(acwTmpFile, JSON.stringify(cliLayer), 'utf8');
         options.extraArgs = { ...(options.extraArgs || {}), settings: acwTmpFile };
         // (此块内别调用声明在下方的辅助 —— TDZ 抛错会被本 catch 吞掉并把
         // acwTmpFile 置 null → finally 清理失效、每次联动冷启泄漏一个临时文件。)
