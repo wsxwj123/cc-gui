@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { pretrustWorkspace } from '../pretrust.mjs';
 
 export const BPORT = 7761;
 export const UPORT = 7762;
@@ -28,13 +29,16 @@ export async function api(method, urlPath, body) {
 export function newSession(tag, model = 'claude-sonnet-4-6') {
   const dir = path.join(ROOT, 'ws', `${tag}-${rid().slice(0, 6)}`);
   fs.mkdirSync(dir, { recursive: true });
-  return { sid: rid(), cwd: fs.realpathSync(dir), tag, model };
+  const cwd = fs.realpathSync(dir);
+  pretrustWorkspace(HOME, cwd); // r249c:工作区登记为已信任(后端已在运行,真实命令行的 workspace-trust 读这份记录)
+  return { sid: rid(), cwd, tag, model };
 }
 /** 会话号 + 工作区 + 一份只有「旧一轮」的记录文件(标记 SEEDQ<tag> / SEEDA<tag>);主回合发送时命令行续接它。 */
 export function seededSession(tag, model = 'claude-sonnet-4-6') {
   const dir = path.join(ROOT, 'ws', `${tag}-${rid().slice(0, 6)}`);
   fs.mkdirSync(dir, { recursive: true });
   const cwd = fs.realpathSync(dir);
+  pretrustWorkspace(HOME, cwd); // r249c:工作区登记为已信任
   const sid = rid();
   const proj = path.join(PROJECTS, cwd.replace(/[^A-Za-z0-9]/g, '-'));
   fs.mkdirSync(proj, { recursive: true });
