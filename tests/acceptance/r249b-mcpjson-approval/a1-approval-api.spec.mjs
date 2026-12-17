@@ -310,6 +310,34 @@ test('T16 pending 与 rejected 不能启用或看工具清单:PUT enabled:true �
   notStarted('a'); notStarted('b');
   const off = await env.http('PUT', '/api/mcp-workspace', { cwd: w.dir, name: 'a', enabled: false });
   expect(off.status, `enabled:false 应 200,实际 ${off.status} ${off.text.slice(0, 300)}`).toBe(200);
+  // 另起一例:a 已批准、b 为 pending。看 a 的工具清单不返回 409,b 没启动
+  await env.stop();
+  const w2 = begin('t16b');
+  writeJson(localOf(w2.dir), { enabledMcpjsonServers: ['a'] });
+  await env.start(); await env.trust(w2.dir);
+  const g2 = await env.mcpGet(w2.dir);
+  expect([stateOf(g2.body, 'a').state, stateOf(g2.body, 'b').state], '先决条件:a approved、b pending').toEqual(['approved', 'pending']);
+  const tools = await env.http('GET', `/api/mcp/a/tools?cwd=${q(w2.dir)}`);
+  expect(tools.status, `已批准的 a 看工具清单不应 409,实际 ${tools.status} ${tools.text.slice(0, 300)}`).not.toBe(409);
+  expect(tools.body && tools.body.code, 'a 的工具清单不应返回 MCP_NOT_APPROVED').not.toBe('MCP_NOT_APPROVED');
+  await sleep(1500);
+  notStarted('b', '看 a 的工具清单时,同一工作区 pending 的 b 不应启动');
+  // 再起一例:.mcp.json 超过 16 MiB(名单读不全),其中有 u;个人级也有一台同名 u(各写自己的标记)
+  await env.stop();
+  const w3 = begin('t16c', { servers: [] });
+  const hugePath = path.join(w3.dir, '.mcp.json');
+  fs.writeFileSync(hugePath, JSON.stringify({ mcpServers: { u: env.srv('u') }, pad: 'x'.repeat(16 * 1024 * 1024 + 4096) }));
+  expect(fs.statSync(hugePath).size, '先决条件:文件应超过 16 MiB').toBeGreaterThan(16 * 1024 * 1024);
+  env.claudeJsonEdit((o) => { o.mcpServers = { ...(o.mcpServers || {}), u: env.srvTag('personal-u') }; });
+  await env.start(); await env.trust(w3.dir);
+  const g3 = await env.mcpGet(w3.dir);
+  expect(g3.status, `GET 应 200,实际 ${g3.status} ${g3.text.slice(0, 300)}`).toBe(200);
+  expect(g3.body.mcpjson.unreadable, '先决条件:该文件应列入 unreadable').toEqual([hugePath]);
+  expectErr(await env.http('GET', `/api/mcp/u/tools?cwd=${q(w3.dir)}`), 409, 'MCP_NOT_APPROVED');
+  expectErr(await env.http('PUT', '/api/mcp-workspace', { cwd: w3.dir, name: 'u', enabled: true }), 409, 'MCP_NOT_APPROVED');
+  await sleep(1500);
+  notStarted('u', '名单读不全时 .mcp.json 里的 u 不应启动');
+  notStarted('personal-u', '名单读不全时个人级的 u 也不应启动');
 });
 
 test('T17 解析不了的 .mcp.json 不启动且列入 unparsable;带 BOM 的照常解析;没有 .mcp.json 的列表全空', async () => {
