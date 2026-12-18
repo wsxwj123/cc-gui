@@ -267,7 +267,7 @@
      玻璃家族置 transparent 恢复透底。--surface-alpha(界面不透明度)仍生效:
      调低时底色补齐同步变透,全局背景图照常透出。 */
   --glass-underlay: color-mix(in srgb, var(--color-canvas) var(--surface-alpha), transparent);
-  /* r158:工具卡 / 代码块 / diff 的派生色。全部从主题基础色混出来,34 套主题自动跟随;
+  /* r158:工具卡 / 代码块 / diff 的派生色。全部从主题基础色混出来,每套主题自动跟随;
      加 cg- 前缀防与皮肤 / 开发者样式重名。不写任何固定色相。 */
   --cg-line:    color-mix(in srgb, var(--color-ink) 10%, transparent);
   --cg-line-2:  color-mix(in srgb, var(--color-ink) 17%, transparent);
@@ -331,7 +331,7 @@
 /* ── r11-⑧ 玻璃拟态(经典)— shape 恢复块 ─────────────────────────
    THEME_FAMILIES 的「玻璃拟态(经典)」家族:色值即默认主题(light=@theme 原值,
    dark=上方 data-theme 深色 mixin 原值,本块不重复声明色值),只恢复扁平化前的
-   全部形状现值(圆角/阴影/磨砂/透底)。28 套配色预设与此正交:其它任何主题下
+   全部形状现值(圆角/阴影/磨砂/透底)。32 套配色预设与此正交:其它任何主题下
    一律扁平。哨兵锚:删本块任一恢复值 → check-flat-tokens 红。 */
 :root[data-cgui-theme="glass-classic"],
 :root[data-cgui-theme="glass-classic-dark"] {
