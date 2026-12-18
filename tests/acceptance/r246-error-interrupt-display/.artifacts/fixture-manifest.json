@@ -1,9 +1,0 @@
-{
-  "dataRoot": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r246-error-interrupt-display/.artifacts/runtime-data",
-  "home": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r246-error-interrupt-display/.artifacts/runtime-data/home",
-  "fakebin": "/Users/wsxwj/Desktop/claude/claude gui/.claude/worktrees/r249e/tests/acceptance/r246-error-interrupt-display/.artifacts/fakebin",
-  "seed": {
-    "sid": "a2460000-0000-4000-8000-5c860f3e020d",
-    "marker": "R246SEEDwarm"
-  }
-}
