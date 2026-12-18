@@ -288,7 +288,34 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.477">v0.2.477</a></b>(2026-12-07)· 优化 4 条 · 新增 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.478">v0.2.478</a></b>(2026-12-18)· 新增 2 条 · 修复 1 条</summary>
+
+**新增**
+
+<details><summary>打开未用过的工作区前先确认信任</summary>
+
+从未使用过的工作区，在侧栏点「新建会话」、首页「选择工作区」或侧栏「添加工作区文件夹」选中时，先弹出「信任此工作区？」确认框，显示路径、所属 git 仓库与信任范围；点「信任」后正常新建会话，点「取消」则新建会话与添加工作区都不进行。信任记录写入与命令行共用的 `~/.claude.json`。未信任的工作区仍可浏览已有会话，输入框上方提示并提供「信任此工作区」按钮；未信任时不在该工作区启动命令行进程，也不执行会加载仓库配置的 git 命令。家目录的信任只在本次运行期间有效，不写入记录。
+
+</details>
+
+<details><summary>工作区 `.mcp.json` 里的 MCP 服务器逐个批准</summary>
+
+工作区及上级目录 `.mcp.json` 中的服务器在批准前不启动（开会话、每回合、后台派发、`/context` 与查看工具清单均如此），在 MCP 面板中逐个批准、拒绝或撤销，下一条消息起生效；会话页输入框上方提示未批准的服务器数量，`.mcp.json` 无法解析或无法完整读取时给出提示，后者不启动任何 MCP 服务器。批准记录写入该仓库的 `.claude/settings.local.json`（与命令行共用），并把 `.claude/settings.local.json` 加入全局 git 忽略。
+
+</details>
+
+**修复**
+
+<details><summary>会话目录里有命名管道时后端启动被卡住</summary>
+
+启动时建立信任快照只读取普通文件并设总时限，遇到命名管道、设备文件等不再阻塞，后端正常启动。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.477</b>(2026-12-07)· 优化 4 条 · 新增 1 条</summary>
 
 **优化**
 
