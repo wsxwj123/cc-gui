@@ -8,7 +8,7 @@ import { api, resetMain, enableMain, mainToken, expectError, grantsFile, stateFi
 import { openMcpPanel, openFreshSession, waitSpawnForCwd, dialogLoc, reloadApp, TESTID } from './helpers/runtime.mjs';
 
 const baseStatus = (o = {}) => ({
-  platform: 'darwin', supported: true, reason: null, enabled: false, appIdKind: 'bundleId',
+  platform: 'darwin', supported: true, reason: null, runtimeLock: null, enabled: false, appIdKind: 'bundleId',
   runtimeDir: '/tmp/fake/.claude-gui/cu-runtime', grantsPath: '/tmp/fake/.claude-gui/cu-runtime/grants.json',
   legacyRegistration: false,
   driver: { path: '/opt/fake/cua-driver', source: 'override', version: '0.76.7', expectedVersion: '0.76.7', versionMismatch: false, invalidReason: null },
@@ -66,9 +66,10 @@ test('U02 卡片权限缺失/Session 0/单实例锁文案与按钮', async ({ pa
   cur = baseStatus({ platform: 'win32', permissions: null, sessionZero: true });
   await reloadApp(page); await openMcpPanel(page);
   await expect(page.getByTestId('cu-session-zero')).toHaveText('电脑操控需要在已登录的桌面会话中运行，当前后端运行在系统服务会话（Session 0）。');
-  cur = baseStatus({ reason: 'CU_RUNTIME_LOCKED' });
+  cur = baseStatus({ reason: 'CU_RUNTIME_LOCKED', runtimeLock: { pid: 42424, port: 6677, startedAt: '2026-12-18T00:00:00.000Z' } });
   await reloadApp(page); await openMcpPanel(page);
-  await expect(page.getByTestId('cu-runtime-error')).toHaveText(/^电脑操控运行时启动失败：被另一个 CC-GUI 实例（进程 \d+）占用。$/);
+  await expect(page.getByTestId('cu-runtime-error')).toContainText('42424');
+  await expect(page.getByTestId('cu-runtime-error')).toHaveText('电脑操控运行时启动失败：被另一个 CC-GUI 实例（进程 42424）占用。');
 });
 
 test('U03 安装态:安装按钮、删除准备环境、第三方开关默认开并可关闭、启用说明与说明行、开关与删除每行前台', async ({ page }) => {
