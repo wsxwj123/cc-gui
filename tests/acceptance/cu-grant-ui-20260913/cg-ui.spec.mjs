@@ -7,7 +7,6 @@ import { api, requireFlag } from './helpers/harness.mjs';
 import { expandCandidates, grantedFromServer, grantFirstCandidate, openCuGrants, setGrantViaApi, waitAppListed, waitCandidateList } from './helpers/ui.mjs';
 
 const WRITE_WHY = '这条要真的改授权状态(收尾会按原字节还原 grants.json)';
-const EMPTY_TEXT = '尚未授权任何应用。未授权时 window_list 不返回窗口，操控动作返回 CU_APP_NOT_ALLOWED。';
 const DESC_TEXT = '只有列在下面的应用才能被查询窗口、点击或输入。授权按 bundleId 逐个生效，撤销立即生效。';
 
 test.afterAll(() => { disposeFixture(); });
@@ -94,12 +93,8 @@ test('CG-12 撤销 → 行消失,GET /grants 交叉核对无残留', async ({ pa
   expect(await grantedFromServer()).not.toContain('com.apple.TextEdit');
 });
 
-test('CG-13 空授权态:出现空态文案(D.5 HARD 串)', async ({ page }) => {
-  requireFlag('CU_ALLOW_GRANT_WRITE', WRITE_WHY); // 造空态要经端点撤销(不是手改文件),所以同样算写
-  await clearAllGrants();
-  await openCuGrants(page);
-  await expect(page.getByTestId('cu-grants-empty')).toHaveText(EMPTY_TEXT);
-});
+// CG-13（空授权态文案）旧文案引用了已删除的 window_list 与 CU_APP_NOT_ALLOWED；
+// INTERFACE §2.2 未规定新的空态文案，该条无对应断言，已删除。
 
 test('CG-14 主屏开关:开→确认框;取消 → aria-checked 与服务端都不变', async ({ page }) => {
   requireFlag('CU_ALLOW_GRANT_WRITE', WRITE_WHY);
@@ -235,7 +230,7 @@ test('CG-R13 写失败(注入 4xx)→ 行内报错,绝不显示成已授权', as
   await page.route('**/api/computer-use/grants', async (route) => {
     if (route.request().method() === 'POST') {
       return route.fulfill({ status: 500, contentType: 'application/json',
-        body: JSON.stringify({ ok: false, code: 'CU_RUNTIME_UNAVAILABLE', error: '注入的写失败' }) });
+        body: JSON.stringify({ ok: false, code: 'CU_WRITE_FAILED', error: '注入的写失败' }) });
     }
     return route.continue();
   });

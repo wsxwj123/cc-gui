@@ -1,17 +1,14 @@
-// 授权真源(~/.claude-gui/cu-runtime/grants.json)的备份/还原。
-//
-// 为什么不能像别的套件那样用夹具 HOME 隔走:cu-common.js 刻意用 os.userInfo().homedir
-// (不受 $HOME 影响)算运行时目录,保证 GUI 后端与 CLI 起的 MCP 进程读到【同一份】授权
-// (INTERFACE §I1 / PLAN §CG-8)。所以写授权的用例只能:
-//   ① 显式带 CU_ALLOW_GRANT_WRITE=1(操作者同意改真实授权状态);
-//   ② setup 备份、teardown 还原【原字节】。
-// 缺 flag = ENVIRONMENT_BLOCKED,不静默跳过。只读用例(§F.0.4)不需要 flag。
+// 授权真源的备份/还原（r250 新接口：运行时目录在隔离家目录的 .claude-gui/cu-runtime/grants.json）。
+// 仍保留 setup 备份、teardown 按原字节还原的保险做法；夹具家目录由 run-isolated.sh 经
+// CGUI_TEST_HOME 传入，绝不读写真实家目录。
 import fs from 'node:fs';
 import path from 'node:path';
-import { userInfo } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { artifacts } from './harness.mjs';
 
-export const GRANTS_FILE = path.join(userInfo().homedir, '.claude-gui', 'cu-runtime', 'grants.json');
+const testHome = process.env.CGUI_TEST_HOME
+  || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.artifacts', 'runtime-data', 'home');
+export const GRANTS_FILE = path.join(testHome, '.claude-gui', 'cu-runtime', 'grants.json');
 const BACKUP_FILE = path.join(artifacts, 'grants-backup.json');
 
 /** 备份当前 grants.json 的原字节(不存在也记下来,还原时删掉测试期间新建的那份)。 */

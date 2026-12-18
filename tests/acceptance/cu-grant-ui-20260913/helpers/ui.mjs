@@ -9,15 +9,15 @@ import { GRANT_TOKEN_HEADER, getGrantToken } from './grant-token.mjs';
 
 /**
  * 打开「应用授权」区块并返回它的 locator。
- * 前置(§F.0.7):/api/computer-use/status 得回 registered:true —— 卡片只在已注册时渲染这一块。
- * 夹具 HOME 里已备好一份合成的 .claude.json(见 helpers/prepare-home.mjs);为 false 就是环境不成立。
+ * 前置（r250 新接口 §2.2）：/api/computer-use/status 得回 enabled:true —— 应用授权区块在
+ * 「已安装」时显示。夹具 HOME 的 state.json 已预置 enabled:true（见 helpers/prepare-home.mjs）。
  */
 export async function openCuGrants(page) {
   const status = await api('/api/computer-use/status');
   if (status.status !== 200) throw new EnvironmentBlocked(`/api/computer-use/status 不可用(HTTP ${status.status})`);
   if (status.body?.supported !== true) throw new EnvironmentBlocked('computer use 只在 macOS 提供,卡片不会渲染');
-  if (status.body?.registered !== true) {
-    throw new EnvironmentBlocked('隔离实例的夹具 HOME 里没有 ccgui-computer-use 注册项:卡片只在 registered:true 时渲染 cu-grants,先看 helpers/prepare-home.mjs');
+  if (status.body?.enabled !== true) {
+    throw new EnvironmentBlocked('隔离实例当前未启用电脑操控（enabled 不是 true）：cu-grants 只在已安装时显示，先看 helpers/prepare-home.mjs');
   }
   await page.goto(uiBase(), { waitUntil: 'domcontentloaded' });
   await dismissOverlays(page);
