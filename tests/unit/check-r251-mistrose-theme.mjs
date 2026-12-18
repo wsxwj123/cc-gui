@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// r250:新内置配色「雾玫」(mistrose) —— 浅色/深色各一套,低饱和暖粉灰。
+// r251:新内置配色「雾玫」(mistrose) —— 浅色/深色各一套,低饱和暖粉灰。
 // 断言:家族注册与 CSS 变体都在、色值与弹层预览卡自洽、本主题的正文 / 强调色 / on-accent 对比度过线。
 // (折叠行对比度与 genui 8 色板由全主题单测 check-r158-fold-contrast / check-genui-palette 自动覆盖。)
-// 运行:node tests/unit/check-r250-mistrose-theme.mjs
+// 运行:node tests/unit/check-r251-mistrose-theme.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { THEME_FAMILIES } from '../../client/src/stores/sessionStore.js';
@@ -71,4 +71,4 @@ for (const [tag, b] of [['light', L], ['dark', D]]) {
 assert.ok(contrast(rgb(L['color-canvas']), [255, 255, 255]) < contrast(rgb(L['color-canvas']), [0, 0, 0]), 't5: 浅色画布应偏亮');
 assert.ok(contrast(rgb(D['color-canvas']), [255, 255, 255]) > contrast(rgb(D['color-canvas']), [0, 0, 0]), 't5: 深色画布应偏暗');
 
-console.log('check-r250-mistrose-theme: all passed');
+console.log('check-r251-mistrose-theme: all passed');
