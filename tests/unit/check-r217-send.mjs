@@ -109,6 +109,8 @@ globalThis.__r217SendQuery = ({ prompt, options = {} }) => {
 
 const { default: express } = await import('express');
 const chat = await import('../../server/routes/chat.js');
+// r249a:夹具工作区 WORK 事先记成已信任(只写 CC-GUI 自己的记录),否则发送回 403 WORKSPACE_NOT_TRUSTED
+await (await import('./helpers/pretrust.mjs')).pretrustInProcess(WORK);
 const app = express();
 app.use(express.json());
 app.use('/api', chat.default);
@@ -269,6 +271,8 @@ try {
     const sid = randomUUID(); const ids = {};
     for (const n of [1, 2, 3]) { ids[`U${n}`] = randomUUID(); ids[`A${n}`] = randomUUID(); }
     const WORK2 = join(TMP, `work-dup-${sid.slice(0, 8)}`); mkdirSync(WORK2, { recursive: true });
+    // r249a:后端首次判定信任之后才建的夹具工作区算未信任(发送回 403);先记成已信任(只写 CC-GUI 自己的记录)
+    await (await import('./helpers/pretrust.mjs')).pretrustInProcess(WORK2);
     const root = join(HOME, '.claude', 'projects');
     const dirOf = (cwd) => cwd.replace(/[^A-Za-z0-9]/g, '-');
     mkdirSync(join(root, dirOf(WORK2)), { recursive: true });

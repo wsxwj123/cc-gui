@@ -22,6 +22,7 @@
 //   writeUuidLineOnExit:true 退出时追加一条带编号记录
 // 日志(按工作目录名分开):launch-<目录>.jsonl 每次启动一行;stdin-<目录>.jsonl 每条标准输入用户消息一行;control-<目录>.jsonl 每个控制请求一行。
 // 页面给新会话起标题时另起的一次命令行(工作目录含 cgui-title):立刻回短标题,不写会话记录,不碰场景与日志。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

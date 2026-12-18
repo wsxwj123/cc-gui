@@ -16,10 +16,17 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, renameSync, rmSync, appendFileSync, existsSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dirtyFiles, mergeWorktreeIntoMain, isValidBaseRef } from '../../server/routes/worktree.js';
+// r249a:worktree.js 的 git 调用经 gitIn,会执行仓库配置的子命令要求工作区已信任,信任记录按家目录读写。家目录指向临时目录
+// (不碰真实 ~/.claude-gui),夹具仓库与工作树建好后记成已信任(helpers/pretrust.mjs,只写 CC-GUI 自己的记录)。
+const testHome = realpathSync(mkdtempSync(join(tmpdir(), 'cgui-wt-home-')));
+process.env.HOME = testHome; process.env.USERPROFILE = testHome;
+const { dirtyFiles, mergeWorktreeIntoMain, isValidBaseRef } = await import('../../server/routes/worktree.js');
+const trustMod = await import('../../server/services/workspace-trust.js');
+const { pretrust } = await import('./helpers/pretrust.mjs');
+const trustDir = (d) => { pretrust(d); trustMod._resetTrustStateForTest(); };
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
-const roots = [];
+const roots = [testHome];
 function makeRepo() {
   // realpath:mac 的 tmpdir 是 symlink(/var→/private/var),git porcelain 记 realpath,
   // 不解开会让 normPath 匹配不上 worktree 路径。
@@ -32,6 +39,7 @@ function makeRepo() {
   writeFileSync(join(dir, 'b.txt'), 'other\n');
   git(dir, 'add', '-A');
   git(dir, 'commit', '-qm', 'init');
+  trustDir(dir);
   return dir;
 }
 const byFile = (files, f) => files.find((x) => x.file === f);
@@ -92,7 +100,7 @@ const byFile = (files, f) => files.find((x) => x.file === f);
 {
   const dir = makeRepo();
   const wt = dir + '-wt-feature'; roots.push(wt); // 兄弟目录,单独清理
-  git(dir, 'worktree', 'add', '-q', '-b', 'gui/feat', wt);
+  git(dir, 'worktree', 'add', '-q', '-b', 'gui/feat', wt); trustDir(wt);
   writeFileSync(join(wt, 'new.txt'), 'from-feature\n');
   git(wt, 'add', '-A');
   git(wt, 'commit', '-qm', 'feat commit');
@@ -109,7 +117,7 @@ const byFile = (files, f) => files.find((x) => x.file === f);
 {
   const dir = makeRepo();
   const wt = dir + '-wt-conflict'; roots.push(wt); // 兄弟目录,单独清理
-  git(dir, 'worktree', 'add', '-q', '-b', 'gui/conflict', wt);
+  git(dir, 'worktree', 'add', '-q', '-b', 'gui/conflict', wt); trustDir(wt);
   writeFileSync(join(wt, 'b.txt'), 'worktree-side\n');
   git(wt, 'add', '-A');
   git(wt, 'commit', '-qm', 'wt edit');
@@ -132,7 +140,7 @@ const byFile = (files, f) => files.find((x) => x.file === f);
 {
   const dir = makeRepo();
   const wt = dir + '-wt-x'; roots.push(wt); // 兄弟目录,单独清理
-  git(dir, 'worktree', 'add', '-q', '-b', 'gui/x', wt);
+  git(dir, 'worktree', 'add', '-q', '-b', 'gui/x', wt); trustDir(wt);
   writeFileSync(join(wt, 'new.txt'), 'x\n');
   git(wt, 'add', '-A');
   git(wt, 'commit', '-qm', 'x');
@@ -149,7 +157,7 @@ const byFile = (files, f) => files.find((x) => x.file === f);
 {
   const dir = makeRepo();
   const wt = dir + '-wt-detached'; roots.push(wt); // 兄弟目录,单独清理
-  git(dir, 'worktree', 'add', '-q', '--detach', wt);
+  git(dir, 'worktree', 'add', '-q', '--detach', wt); trustDir(wt);
   await assert.rejects(() => mergeWorktreeIntoMain(dir, wt), (e) => e.statusCode === 400);
 }
 
@@ -157,7 +165,7 @@ const byFile = (files, f) => files.find((x) => x.file === f);
 {
   const dir = makeRepo();
   const wt = dir + '-wt-dirty'; roots.push(wt); // 兄弟目录,单独清理
-  git(dir, 'worktree', 'add', '-q', '-b', 'gui/dirty', wt);
+  git(dir, 'worktree', 'add', '-q', '-b', 'gui/dirty', wt); trustDir(wt);
   writeFileSync(join(wt, 'new.txt'), 'y\n');
   git(wt, 'add', '-A');
   git(wt, 'commit', '-qm', 'y');

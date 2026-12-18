@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export function suitePath(...parts) { return path.join(suiteDir, ...parts); }
@@ -36,6 +37,7 @@ const USAGE = { input_tokens: 120, output_tokens: 34, cache_read_input_tokens: 5
 function writeHistorySession({ sid, marker, label, minute, tag }) {
   const cwd = workspaceDir(tag);
   fs.mkdirSync(cwd, { recursive: true });
+  pretrustWorkspace(homeDir(), cwd); // r249c:工作区登记为已信任,否则发送被 403 挡下
   const base = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: sid, version: '2.1.322', gitBranch: '' };
   const lines = [
     { type: 'summary', summary: `${marker} ${label}`, leafUuid: `leaf-${sid}` },

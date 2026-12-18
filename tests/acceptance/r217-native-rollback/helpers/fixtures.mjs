@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const WORKTREE = path.resolve(suiteDir, '..', '..', '..');
@@ -88,6 +89,7 @@ export function seedSession(tag, opt) {
   const marker = `R217H${tag}`;
   const cwd = workspaceDir(tag);
   fs.mkdirSync(cwd, { recursive: true });
+  pretrustWorkspace(homeDir(), cwd); // r249c:工作区登记为已信任,否则发送被 403 挡下
   fs.writeFileSync(path.join(cwd, 'note.txt'), 'v0\n');
   if (opt && typeof opt === 'object' && opt.bigBytes) fs.writeFileSync(path.join(cwd, 'big.bin'), Buffer.alloc(opt.bigBytes, 0x61));
   const base = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: sid, version: '2.1.331', gitBranch: '' };

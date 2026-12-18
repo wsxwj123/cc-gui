@@ -8,6 +8,7 @@
 //        主对话换模型轮:claude-opus-5-5 回一段 → system/model_refusal_fallback(接口文件数据形态第 5 条) → claude-opus-5 回完。
 //   { "form": "normal", "text": "好的" }
 // GUI 起标题用的另一次调用(工作目录名里带 cgui-title-)立刻回一个短标题,不落盘。回合结束后进程不退出,等下一条用户消息。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

@@ -228,6 +228,8 @@ export function RemoteControlButton({ session, stacked }) {
         body: JSON.stringify({ sessionId: sid, cwd }),
       });
       const d = await r.json();
+      // r249a:远程控制的信任判定按码说明原因(家目录、无法核实、命令行里没有信任记录),不弹信任框
+      if (!r.ok && d?.code === 'WORKSPACE_NOT_TRUSTED' && d?.trust?.nativeRequired) throw new Error('远程控制需要命令行里有这个工作区的信任记录（CC-GUI 内的信任不算）。请先在终端里进入该文件夹运行 claude 并确认信任，再开启远程控制。');
       if (!r.ok) throw new Error(d.error || r.status);
       useStore.getState().setRemoteControl(sid, !active);
     } catch (e) {

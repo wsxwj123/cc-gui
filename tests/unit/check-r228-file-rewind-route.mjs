@@ -24,6 +24,8 @@ const { projectDirNameOf } = await import('../../server/utils/safe-path.js');
 const CONFIG = path.join(tmp, '.claude');
 const WS = path.join(tmp, 'ws');
 fs.mkdirSync(WS, { recursive: true });
+// r249a:夹具工作区 WS 事先记成已信任(只写 CC-GUI 自己的记录),否则续接进程起不来(403 WORKSPACE_NOT_TRUSTED)
+await (await import('./helpers/pretrust.mjs')).pretrustInProcess(WS);
 const PH = projectDirNameOf(WS);
 fs.mkdirSync(path.join(CONFIG, 'projects', PH), { recursive: true });
 const FAKE = path.join(tmp, 'fake-claude.mjs');

@@ -16,6 +16,7 @@
 // 一轮:消息一 = 正文 P0(10 片)+ 工具 1;消息二 = P1(思考或正文)+ 正文 P1B + 工具 2;消息三 = 正文 P2,结束。
 // 每一片 = `R201L-<段名>-<三位编号> `。阶段写进 status-<工作区名>.json;写盘标志 written-<名>-<工作区名>;事件流水 events-<工作区名>.jsonl。
 // 收到 interrupt:正在写的那一段写进会话文件,发 [Request interrupted by user] 和出错的结束事件。abort-<工作区名> 出现:尽快正常收尾。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

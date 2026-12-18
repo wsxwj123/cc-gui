@@ -41,7 +41,8 @@ ok(/boom/.test(classifyGitInitError(new Error('boom')).error), '兜底支保留�
 // —— 路由确实用上了它(防止分类器写了却没接进去) ——
 const src = readFileSync(new URL('../../server/routes/git.js', import.meta.url), 'utf-8');
 ok(/catch \(err\) \{\s*\n\s*return res\.status\(400\)\.json\(classifyGitInitError\(err\)\);/.test(src), 'git init 的 catch 走分类器');
-ok(/if \(!already\) \{\s*\n\s*try \{\s*\n\s*await execFileP\('git', \['-C', cwd, 'init'\]/.test(src), 'init 调用被 try 包住(此前失败会直接落到外层 catch,只回一句 err.message)');
+// r249a:起 git 统一经 gitIn(cwd, args)(任务文件 1.2),「被 try 包住」的要求不变
+ok(/if \(!already\) \{\s*\n\s*try \{\s*\n\s*await gitIn\(cwd, \['init'\]/.test(src), 'init 调用被 try 包住(此前失败会直接落到外层 catch,只回一句 err.message)');
 
 
 // ── r20:平台化。此前判据只认 macOS/Linux 的措辞、指引只写 macOS 的「完全磁盘访问」，

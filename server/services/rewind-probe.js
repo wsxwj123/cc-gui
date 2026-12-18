@@ -2,7 +2,10 @@
 // 经开发包 query() 起一次命令行:流式输入、一条消息都不推,只带续接参数(resume + resumeSessionAt [+ resumeDropsTurn])。
 // 命令行在应答 initialize 之前载入并校验会话(RESEARCH 第 2 节):初始化正常返回 = 接受;在此之前出错误结果或报错退出 = 拒绝。
 // 不加载设置、不起 MCP(settingSources:[]、strictMcpConfig、mcpServers:{}),不发模型请求;工作目录、环境、命令行路径由调用方传入。
-import { query } from '@anthropic-ai/claude-agent-sdk';
+import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
+import { cliQuery } from './launch-gate.js';
+// r249a:开发包会话经 cliQuery 把关(未信任工作区不起进程);保留本文件对开发包的导入,单测的开发包替身照常生效。
+const query = (p) => cliQuery(p, sdkQuery);
 import { cleanChildEnv } from '../utils/child-env.js';
 import { isSessionIdShape } from './session-reader.js';
 import { isRefId } from '../utils/message-anchor.js';

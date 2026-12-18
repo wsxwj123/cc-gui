@@ -23,6 +23,7 @@
 
 import { execFileSync, execFile } from 'node:child_process';
 import { claudeExecSpec } from './claude-resolver.js';
+import { ownEmptyDir } from './own-empty-dir.js'; // r249a:`--help` 能力探测也在 CC-GUI 自有空目录起(直接取小模块,不经统一入口)
 
 export const SNAPSHOT_ENV_KEY = 'CLAUDE_CODE_CARVED_SLATE';
 export const TOOL_SEARCH_ENV_KEY = 'ENABLE_TOOL_SEARCH';
@@ -132,7 +133,7 @@ export const HELP_MISS_TTL_MS = 60_000;
 // 正常路径已由启动时的 primeHelpCache 异步预热覆盖,这里只是兜底。
 function defaultHelpProbe(claudePath) {
   const spec = claudeExecSpec(claudePath, ['--help']);
-  return String(execFileSync(spec.file, spec.args, { timeout: 2000, encoding: 'utf8', ...spec.opts }));
+  return String(execFileSync(spec.file, spec.args, { timeout: 2000, encoding: 'utf8', ...spec.opts, cwd: ownEmptyDir() }));
 }
 
 // primeHelpCache 的默认探测:同一条 `--help`,但走**异步** execFile,不阻塞事件循环,
@@ -141,7 +142,7 @@ function defaultHelpProbeAsync(claudePath) {
   const spec = claudeExecSpec(claudePath, ['--help']);
   return new Promise((resolve) => {
     try {
-      execFile(spec.file, spec.args, { timeout: 8000, encoding: 'utf8', ...spec.opts },
+      execFile(spec.file, spec.args, { timeout: 8000, encoding: 'utf8', ...spec.opts, cwd: ownEmptyDir() },
         (err, stdout) => resolve(err ? '' : String(stdout || '')));
     } catch { resolve(''); }
   });

@@ -13,6 +13,7 @@
 //   → 全部输出完才把整段正文作为一条助手消息写进会话文件 → 回合结束事件。
 // 被打断(control_request / interrupt):立刻停,回成功应答;输出完整助手消息(已流出的半截正文)+ 用户消息
 //   `[Request interrupted by user]` + 回合结束事件(error_during_execution / is_error:true),前两条同时写进会话文件。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

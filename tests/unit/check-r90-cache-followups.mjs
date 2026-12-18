@@ -35,6 +35,7 @@ const {
 } = await import('../../server/utils/prompt-cache-env.js');
 const { readSessionTitles } = await import('../../server/services/session-reader.js');
 const { claudeExecSpec, resolveClaude, resolveSdkClaude } = await import('../../server/utils/claude-resolver.js');
+const { cmdExePath } = await import('../../server/utils/win-cmd.js');
 const { snapshotFlagOn } = await import('../../server/utils/prompt-cache-env.js');
 const {
   // r104:resolveExcludeDyn 随「缓存优化」(--exclude-dynamic-system-prompt-sections)
@@ -133,10 +134,10 @@ const FULL_HELP = [
 check('B2-9 探测命令经 claudeExecSpec:Windows 的 .cmd 走 cmd.exe /c', () => {
   // r110:.cmd 经 cmd.exe 改为 verbatim 引号(/d /s /c + 整行外层引号 + 每 token 引号),多返回 opts。
   assert.deepEqual(claudeExecSpec('C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd', ['--help'], 'win32'),
-    { file: 'cmd.exe', args: ['/d', '/s', '/c', '""C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd" "--help""'], opts: { windowsVerbatimArguments: true } },
+    { file: cmdExePath(), args: ['/d', '/s', '/c', '""C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd" "--help""'], opts: { windowsVerbatimArguments: true } },
     'npm 装的 claude.cmd 裸 execFile 会 ENOENT → 探测恒失败 → 瘦身在 Windows 空转');
   assert.deepEqual(claudeExecSpec('C:\\p\\claude.exe', ['--help'], 'win32'), { file: 'C:\\p\\claude.exe', args: ['--help'], opts: {} });
-  assert.deepEqual(claudeExecSpec('', ['--help'], 'win32'), { file: 'cmd.exe', args: ['/d', '/s', '/c', '""claude" "--help""'], opts: { windowsVerbatimArguments: true } }, '无扩展名 shim / 裸名同样要经 cmd.exe');
+  assert.deepEqual(claudeExecSpec('', ['--help'], 'win32'), { file: cmdExePath(), args: ['/d', '/s', '/c', '""claude" "--help""'], opts: { windowsVerbatimArguments: true } }, '无扩展名 shim / 裸名同样要经 cmd.exe');
   assert.deepEqual(claudeExecSpec('/usr/local/bin/claude', ['--help'], 'darwin'), { file: '/usr/local/bin/claude', args: ['--help'], opts: {} });
   assert.ok(/const spec = claudeExecSpec\(claudePath, \['--help'\]\);/.test(pceSrc),
     'defaultHelpProbe 必须经 claudeExecSpec,裸 execFile 在 Windows 上探不动');
@@ -251,7 +252,7 @@ check('B8-5 探测拿到的就是实际要执行的那个二进制(行为断言)
   const wanted = resolveClaude()?.path || '';
   cliSupportsFlag(wanted, '--tools', (p) => { seen.push(p); return FULL_HELP; });
   assert.deepEqual(seen, [wanted], '探测收到的路径与传入的不是同一个');
-  assert.equal(claudeExecSpec(seen[0], ['--help']).file, process.platform === 'win32' && !/\.exe$/i.test(seen[0] || 'claude') ? 'cmd.exe' : (seen[0] || 'claude'),
+  assert.equal(claudeExecSpec(seen[0], ['--help']).file, process.platform === 'win32' && !/\.exe$/i.test(seen[0] || 'claude') ? cmdExePath() : (seen[0] || 'claude'),
     '探测命令的可执行文件与 claudeExecSpec 的结论不一致');
   _resetSnapFlagCache();
   assert.notEqual(typeof resolveSdkClaude, 'undefined');

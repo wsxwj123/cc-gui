@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, expect } from '@playwright/test';
 import { nameOf, oldName } from './helpers/nname.mjs';
-import { api, wsUrl, makeBase, cleanup, uniqueTag, projectsRoot, sessionIds } from './helpers/env.mjs';
+import { api, wsUrl, makeBase, cleanup, uniqueTag, projectsRoot, sessionIds, homeDir } from './helpers/env.mjs';
+import { pretrustWorkspace } from '../pretrust.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -30,6 +31,7 @@ test('T02 符号链接·发消息:turn-complete 的 projectHash 是真实目录�
   const L = path.join(base, 'link-dir');
   fs.mkdirSync(R);
   fs.symlinkSync(R, L);
+  pretrustWorkspace(homeDir(), L); // r249c:工作区(链接指向的真实目录)登记为已信任,否则发送被 403 挡下
   const hashReal = nameOf(R);
   const hashOldLink = oldName(L);
   const sid = crypto.randomUUID();

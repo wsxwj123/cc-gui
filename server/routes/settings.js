@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import { updateClaudeConfig } from '../services/workspace-trust.js';
+import { gitIn } from '../services/launch-gate.js';
 import { readFile, writeFile, mkdir, copyFile, unlink, readdir, rename, chmod, stat as statAsync } from 'fs/promises';
 import { existsSync } from 'fs';
 import { execFile, spawn } from 'child_process';
@@ -150,12 +152,14 @@ async function readCurrentSettings() {
 // 读-合-写只动这一个键;文件损坏(非 ENOENT)时不动,宁可保留用户数据。
 // 仅第三方路径调用,官方订阅路径不写(登录流程由 CLI 自己管)。
 async function ensureOnboardingFlag() {
-  const p = join(homedir(), '.claude.json');
-  let cur = {};
-  try { cur = JSON.parse(await readFile(p, 'utf-8')); }
-  catch (e) { if (e.code !== 'ENOENT') return; }
-  if (cur && cur.hasCompletedOnboarding === true) return;
-  try { await writeFile(p, JSON.stringify({ ...(cur || {}), hasCompletedOnboarding: true }, null, 2)); } catch {}
+  // r249a:写命令行配置统一走 updateClaudeConfig(与命令行同一把锁、锁内重读、临时文件 + rename);读不出时抛错 → 不写。
+  try {
+    await updateClaudeConfig((cur) => {
+      if (cur.hasCompletedOnboarding === true) return false;
+      cur.hasCompletedOnboarding = true;
+      return true;
+    });
+  } catch {}
 }
 // Remembers the LAST provider switched via the GUI (claude or openai). CC Switch's
 // own is_current flag never reflects a GUI switch (we only write settings.json,
@@ -872,11 +876,11 @@ export function classifyGitProbe({ headErr = null, insideErr = null } = {}) {
 export async function probeGitState(dir) {
   let headErr = null, insideErr = null;
   try {
-    await execFileP('git', ['-C', dir, 'rev-parse', 'HEAD'], { timeout: 4000 });
+    await gitIn(dir, ['rev-parse', 'HEAD'], { timeout: 4000 });
   } catch (err) { headErr = err; }
   if (headErr) {
     try {
-      await execFileP('git', ['-C', dir, 'rev-parse', '--is-inside-work-tree'], { timeout: 4000 });
+      await gitIn(dir, ['rev-parse', '--is-inside-work-tree'], { timeout: 4000 });
     } catch (err) { insideErr = err; }
   }
   return classifyGitProbe({ headErr, insideErr });

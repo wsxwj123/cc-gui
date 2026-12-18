@@ -7,16 +7,17 @@
 // GUI 全程不接触任何凭证。
 //
 // 【为什么没有用户消息也安全】prompt 是一个「永远不吐消息」的 AsyncIterable,CLI 起来后
-// 只等控制请求;persistSession:false 不落任何会话 jsonl,cwd 隔离在系统临时目录,
-// `skipBehaviors:true` 让 /usage 控制不去扫本机最近七天的转写正文。
+// 只等控制请求;persistSession:false 不落任何会话 jsonl,cwd 隔离在 CC-GUI 自有目录
+// ~/.claude-gui/official-query,`skipBehaviors:true` 让 /usage 控制不去扫本机最近七天的转写正文。
 //
 // 控制方法带 EXPERIMENTAL 后缀的按 SDK 自己的警告只当"实验通道":失败一律转成稳定 code
 // 上抛,绝不猜数字。
-import { query } from '@anthropic-ai/claude-agent-sdk';
+import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
+import { cliQuery } from '../services/launch-gate.js';
+// r249a:开发包会话经 cliQuery 把关(未信任工作区不起进程);保留本文件对开发包的导入,单测的开发包替身照常生效。
+const query = (p) => cliQuery(p, sdkQuery);
 import { cleanChildEnv } from '../routes/chat.js';
-import { tmpdir } from 'os';
-import { join } from 'path';
-import { mkdirSync } from 'fs';
+import { ownDir } from './own-empty-dir.js';
 import { resolveSdkClaude } from './claude-resolver.js';
 
 export const CLI_TIMEOUT_MS = 15_000;
@@ -34,11 +35,12 @@ function cliError(code, message) {
   return e;
 }
 
-// 隔离工作目录:存在性保证在读取时同步建好(spawn 的 cwd 不存在 = CLI 起不来)。
-export const CLI_CWD = join(tmpdir(), 'cgui-official-query');
+// 隔离工作目录 ~/.claude-gui/official-query:每次读取时同步建好并校验(spawn 的 cwd 不存在 = CLI 起不来;须是本人的目录、
+// 不是链接、权限 0700,见 utils/own-empty-dir.js),不可用时抛 OWN_DIR_UNAVAILABLE,由 withOfficialCli 按失败返回。
+// 以前放系统临时目录下的固定名字 cgui-official-query:多人共用的 /tmp 里,别的本机用户可以预先建好它、放进带钩子的
+// .claude/settings.json,命令行在这里起时钩子以本用户身份执行(r249a 安全复审建议 2)。
 function cliCwd() {
-  try { mkdirSync(CLI_CWD, { recursive: true }); } catch {}
-  return CLI_CWD;
+  return ownDir('official-query');
 }
 
 /**

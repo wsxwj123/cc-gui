@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 import { workspaceDir, projectDir, homeDir } from './fixtures.mjs';
 import { recordsFromEvents, writeJsonl, MODEL } from './transcripts.mjs';
 
@@ -21,6 +22,7 @@ export function seedWorkflow(tag, { events }) {
   const agentId = `a${hex.slice(8, 23)}`;
   const callId = `toolu_r244_wf_${tag}`;
   const cwd = workspaceDir(tag);
+  pretrustWorkspace(homeDir(), cwd); // r249c:工作区登记为已信任
   const pdir = projectDir(tag);
   const sid = sidFor(tag, 4);
   const marker = `R244W${tag}`;

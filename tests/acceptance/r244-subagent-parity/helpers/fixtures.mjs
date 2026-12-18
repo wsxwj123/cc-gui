@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 import { subIds, recordsFromEvents, writeJsonl, writeSubagentFiles, MODEL } from './transcripts.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -30,6 +31,7 @@ const baseOf = (cwd, sid) => ({ isSidechain: false, userType: 'external', entryp
 
 function writeHistorySession({ sid, marker, tag, base0 }) {
   const cwd = workspaceDir(tag);
+  pretrustWorkspace(homeDir(), cwd); // r249c:工作区登记为已信任,否则发送被 403 挡下
   const b = baseOf(cwd, sid);
   const ts = (s) => new Date(base0 + s * 1000).toISOString();
   writeJsonl(path.join(projectDir(tag), `${sid}.jsonl`), [
@@ -56,6 +58,7 @@ export function seedWorkspace(tag) {
 export function seedStatic(tag, spec) {
   const ids = subIds(tag);
   const cwd = workspaceDir(tag);
+  pretrustWorkspace(homeDir(), cwd); // r249c:工作区登记为已信任
   const base0 = Date.now() - 3_600_000;
   const mainSid = sidFor(tag, 2);
   const marker = `R244H${tag}`;

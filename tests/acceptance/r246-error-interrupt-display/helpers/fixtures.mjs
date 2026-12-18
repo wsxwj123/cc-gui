@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const suitePath = (...p) => path.join(suiteDir, ...p);
@@ -23,6 +24,7 @@ export const SEED_MARK = 'R246SEED';
 export function seedWorkspace(tag) {
   const cwd = workspaceDir(tag);
   fs.mkdirSync(cwd, { recursive: true });
+  pretrustWorkspace(homeDir(), cwd); // r249c:工作区登记为已信任,否则发送被 403 挡下
   fs.writeFileSync(path.join(cwd, 'note.txt'), 'v0\n');
   const sid = `a2460000-0000-4000-8000-${crypto.createHash('sha1').update(`s${tag}`).digest('hex').slice(0, 12)}`;
   const marker = `${SEED_MARK}${tag}`;

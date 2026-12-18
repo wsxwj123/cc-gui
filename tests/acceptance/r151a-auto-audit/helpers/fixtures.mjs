@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const WORKTREE = path.resolve(suiteDir, '..', '..', '..');
@@ -36,6 +37,7 @@ export function buildFixtures() {
   fs.writeFileSync(path.join(GUI_DIR(), 'permission-guide-shown.flag'), '2026-09-15T00:00:00.000Z');
   fs.writeFileSync(path.join(GUI_DIR(), 'network.json'), JSON.stringify({ host: '127.0.0.1' }));
   fs.writeFileSync(SETTINGS(), JSON.stringify(cleanSettings(), null, 2));
+  pretrustWorkspace(home, wsRoot()); // r249c:本套件工作区都在 wsRoot() 下(在 git 仓库里时信任按主仓根算)
   const shim = path.join(fakebinDir(), 'claude');
   fs.writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${suitePath('helpers', 'fake-claude.mjs')}" "$@"\n`);
   fs.chmodSync(shim, 0o755);
@@ -46,6 +48,9 @@ export function buildFixtures() {
 export function makeWorkspace(name) {
   const dir = path.join(wsRoot(), name);
   fs.mkdirSync(dir, { recursive: true });
+  // r249c:这里不再登记信任。工作区都在 wsRoot() 下,buildFixtures 已按 wsRoot() 登记一次(git 内按主仓根,不在 git 内时假命令行按上级目录判;真命令行未实测);
+  // 若在此处同步起 git 子进程并重写 .claude.json,seedSession 会多耗约 10 毫秒,界面用例「先 boot 再落会话」的页面首次 /api/projects
+  // 抢在会话文件落盘之前返回空列表,侧栏搜索命中行点下去找不到工作区,会话打不开(y7 等 35 条)。
   return fs.realpathSync(dir);
 }
 

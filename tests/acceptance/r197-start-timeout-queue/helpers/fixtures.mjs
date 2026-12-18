@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const WORKTREE = path.resolve(suiteDir, '..', '..', '..');
@@ -43,6 +44,7 @@ export function buildFixtures() {
   fs.mkdirSync(WORKSPACE_RAW, { recursive: true });
   const cwd = fs.realpathSync(WORKSPACE_RAW);   // 与服务端起假命令行时子进程拿到的 cwd 一致
   const home = homeDir();
+  pretrustWorkspace(home, cwd); // r249c:工作区登记为已信任,否则发送被 403 挡下
   const proj = path.join(home, '.claude', 'projects', encodeProjectDir(cwd));
   for (const d of [proj, path.join(home, '.claude-gui'), fakeCtlDir(), fakebinDir()]) fs.mkdirSync(d, { recursive: true });
 

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { getActiveChatProcesses, claudeSpawn, cleanChildEnv, safeModelArg, stopBgTaskNative } from './chat.js';
 import { checkWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
+import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { resolveClaude } from '../utils/claude-resolver.js';
 import { winCmdLineBudget } from '../utils/win-cmd.js';
 import {
@@ -15,6 +16,7 @@ import {
 } from '../utils/workflow-progress.js';
 import { dropPendingForSession } from './permissions.js';
 import { bgHookSettings, writeBgHookSettings, hooksOffReason } from '../utils/bg-hook-settings.js';
+import { mcpjsonLaunch } from '../services/mcpjson-approval.js'; // r249b
 import { readAgents, ownProbePids, invalidateCatalog } from '../services/native-catalog.js';
 
 const execFileP = promisify(execFile);
@@ -568,6 +570,8 @@ router.post('/agents/background/dispatch', async (req, res) => {
   const gate = await checkWorkspacePath(String(cwd || ''), { label: 'cwd', legacy: true, mustExist: false });
   if (!gate.ok) return res.status(gate.status).json({ error: gate.message });
   dir = gate.lexical;
+  // r249a:工作区未信任 → 403,不起进程
+  { const deny = await workspaceTrustGate(dir); if (deny) return res.status(deny.status).json(deny.body); }
   // 实测:--bg 与 -p 冲突(-p 不起 interactive 会话,agents 无法 attach)——prompt 必须
   // 走位置参数:`claude --bg '<task>'`。
   const mode = permissionMode ?? 'acceptEdits';
@@ -584,8 +588,13 @@ router.post('/agents/background/dispatch', async (req, res) => {
   // 口径,未在 Windows 真机复验),不设门。
   // 量的是**最终**那条 argv:--settings 的文件名由配置内容算出(bgHookSettings 是纯计算),
   // 可以先入账再落文件 —— 被拒时不留孤儿 settings 文件。端口取服务端真实监听端口。
-  const hookSettings = bgHookSettings({ mode, port: req.socket?.localPort, waitMs: process.env.CGUI_HOOK_TIMEOUT_MS, dir: BG_HOOK_DIR, ...bgHookRunner() });
+  // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器名并进同一个设置文件(disabledMcpjsonServers),后台代理里不起
+  const { off: mcpjsonOff, noMcp: mcpjsonNoMcp } = await mcpjsonLaunch(dir);
+  const hookSettings = bgHookSettings({ mode, port: req.socket?.localPort, waitMs: process.env.CGUI_HOOK_TIMEOUT_MS, dir: BG_HOOK_DIR, disabledMcpjsonServers: mcpjsonOff, ...bgHookRunner() });
   const hookArgs = ['--settings', hookSettings.file];
+  // r249b:名单读不全(某份 .mcp.json 超过上限或读取出错)→ 不起任何 MCP 服务器(空配置 + 只认它)。先推入再量长度,
+  // 这两个参数也算进经 cmd.exe 的命令行长度(安全审计建议 4)
+  if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config');
   const budget = winCmdLineBudget(resolveClaude()?.path || '', [...args, ...hookArgs, ...modelArgs]);
   if (budget.over) {
     return res.status(400).json({ error: `Windows 上后台代理的提示词经 cmd.exe 传递,展开后的命令行 ${budget.length} 字符(原文 ${prompt.trim().length} 字符),超过上限 ${budget.limit};请缩短提示词或改用会话内发送` });

@@ -1,3 +1,4 @@
+import WorkspaceTrustDialog from './components/WorkspaceTrustDialog'; // r249a
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App.jsx';
@@ -101,6 +102,7 @@ ReactDOM.createRoot(document.getElementById('root')).render(
     {/* 根边界:整棵树崩了也给错误块+重试,不再整页白屏 */}
     <ErrorBoundary label="应用">
       <App />
+      <WorkspaceTrustDialog />
     </ErrorBoundary>
   </React.StrictMode>
 );

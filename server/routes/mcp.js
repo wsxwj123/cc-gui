@@ -1,10 +1,11 @@
 import { Router } from 'express';
-import { readFile, readdir, stat, writeFile, mkdir } from 'fs/promises';
+import { readFile, readdir, stat, writeFile, mkdir, realpath } from 'fs/promises';
 import { join, dirname, win32 as winPath } from 'path';
 import { existsSync, readdirSync } from 'fs';
 import { homedir } from 'os';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
+import { ownEmptyDir } from '../services/launch-gate.js';
 import { syncMcpToAgents } from './agents.js';
 import { assertPublicBaseURL } from './settings.js';
 import { claudeCommand, winLivePathDirsAsync } from '../utils/claude-resolver.js';
@@ -17,6 +18,7 @@ import { makeListCache } from '../utils/list-cache.js';
 import {
   readMcpTools, readPluginDetails, invalidateCatalog, CatalogError, toggleMcpInWorkspace, readWorkspaceMcpState,
 } from '../services/native-catalog.js';
+import { decideMcpjson, ApprovalError, isMcpjsonNotApproved, notApprovedBody, mcpjsonStatus } from '../services/mcpjson-approval.js'; // r249b
 
 const execFileP = promisify(execFile);
 
@@ -267,6 +269,7 @@ async function runClaude(args, {
   // 非 Win claude 是直接子进程,内建超时直接杀它无孤儿。
   const p = execFileP(file, fullArgs, {
     encoding: 'utf-8',
+    cwd: ownEmptyDir(), // r249a:mcp 子命令固定在 CC-GUI 自有空目录起,不在后端当前目录起
     timeout: (isWin || killTreeOnTimeout) ? 0 : timeout,
     env: env ? { ...env } : { ...process.env, ...(extraEnv || {}) },
     maxBuffer: 8 * 1024 * 1024,
@@ -313,6 +316,7 @@ const router = Router();
 
 // r229:原生列表接口的错误出口 —— { error, code },状态码由错误码决定(接口第三节);非预期异常按 500。
 function sendCatalogError(res, err) {
+  if (err?.code === 'WORKSPACE_NOT_TRUSTED' && err.body) return res.status(403).json(err.body); // r249a
   if (err instanceof CatalogError) return res.status(err.status).json({ error: err.message, code: err.code });
   return res.status(500).json({ error: String(err?.message || err), code: 'CLI_FAILED' });
 }
@@ -769,18 +773,22 @@ function parseEnvFromDetails(details) {
 
 // r145 F2:禁用前取 CLI 落盘的原条目(args 数组边界、env、headers 及其它字段全保真),启用时
 // `claude mcp add-json` 原样写回。只认 CLI 的真实落点:user = ~/.claude.json 顶层 mcpServers;
-// local = ~/.claude.json 的 projects[cwd].mcpServers;project = <cwd>/.mcp.json。cwd 与 `claude mcp
-// get / remove` 子进程同源(runClaude 不设 cwd,继承本进程)。读不到返回 null → 回落解析 get 文本。
+// local = ~/.claude.json 的 projects[目录].mcpServers;project = <目录>/.mcp.json。目录与 `claude mcp
+// get / remove` 子进程同源:r249a 起 runClaude 固定在 CC-GUI 自有空目录起,这里也按它读(取真实路径,子进程的工作
+// 目录就是真实路径)。不按后端进程的工作目录读:正式版那里是应用包内目录,以 npm 包方式启动时是启动处,都与子命令
+// 所在目录不同,读写对不上。读不到返回 null → 回落解析 get 文本。
 async function readMcpEntryForScope(name, scope) {
   const asEntry = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null);
   try {
+    const own = ownEmptyDir();
+    const dir = await realpath(own).catch(() => own);
     if (scope === 'project') {
-      return asEntry(JSON.parse(await readFile(join(process.cwd(), '.mcp.json'), 'utf-8'))?.mcpServers?.[name]);
+      return asEntry(JSON.parse(await readFile(join(dir, '.mcp.json'), 'utf-8'))?.mcpServers?.[name]);
     }
     const j = JSON.parse(await readFile(join(homedir(), '.claude.json'), 'utf-8'));
     if (scope === 'user') return asEntry(j?.mcpServers?.[name]);
-    if (scope === 'local') return asEntry(j?.projects?.[process.cwd()]?.mcpServers?.[name]);
-  } catch { /* 读不到就回落文本解析 */ }
+    if (scope === 'local') return asEntry(j?.projects?.[dir]?.mcpServers?.[name]);
+  } catch { /* 读不到(含自有空目录不可用)就回落文本解析 */ }
   return null;
 }
 
@@ -1136,7 +1144,7 @@ async function runMcpAdd(args, name) {
     // r110:opts 必须并进来 —— Windows 上 claude 是 claude.cmd,经 cmd.exe 起时参数里的
     // `mcp<2`(paper-search 预设的合法参数)会被 cmd 当成 stdin 重定向,报"找不到指定的文件"。
     const { file, args: fullArgs, opts: execOpts } = claudeCommand(args);
-    res = await execFileP(file, fullArgs, { encoding: 'utf-8', timeout: 20000, env: { ...process.env }, maxBuffer: 8 * 1024 * 1024, ...execOpts });
+    res = await execFileP(file, fullArgs, { encoding: 'utf-8', cwd: ownEmptyDir(), timeout: 20000, env: { ...process.env }, maxBuffer: 8 * 1024 * 1024, ...execOpts });
   } catch (e) {
     // 同名已存在时 claude mcp add **退出码非零** 且把 "already exists" 打到 stderr → 走这里。
     const stderr = (e.stderr?.toString() || e.message || '').trim();
@@ -1921,6 +1929,10 @@ router.get('/mcp/:name/tools', async (req, res) => {
   try {
     const { name } = req.params;
     if (typeof name !== 'string' || !NAME_RE.test(name)) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
+    // r249b(接口 3.2):已信任工作区里未批准、已拒绝的 .mcp.json 服务器不看工具清单(会起这台服务器或借会话连它);
+    // 名单读不全时任何名字都不看
+    const denied = await isMcpjsonNotApproved(req.query.cwd, name);
+    if (denied) return res.status(409).json(notApprovedBody(denied));
     const r = await readMcpTools({
       cwd: req.query.cwd,
       sessionId: typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined,
@@ -1956,12 +1968,25 @@ router.put('/mcp/:name/tools', async (req, res) => {
 
 // GET /api/mcp-workspace?cwd=&sessionId= — r230(方案 1.4、接口 2.1):面板读这个工作区的 MCP 状态。停用名单一律读命令行配置,
 // 连接状态借这个工作区的运行中会话(1.5 秒上限,取不到 live:false);不起任何命令行进程。cwd 门禁同工具清单路由(在取数层)。
+// r249b(接口第 2 节):已信任时返回体另带 mcpjson:{ servers:[{name, state, via?}], unparsable:[文件真实路径], unreadable:[同], target },
+// target = 写入目标的位置名(local 或 root-local),面板据此判断决定是否来自写入目标以外;原有字段不变。未信任时沿用取数层给的
+// mcpjson(state:untrusted)。判定只读文件、不起进程;出错时给空名单并记日志,不影响原有字段。
 router.get('/mcp-workspace', async (req, res) => {
   try {
-    res.json(await readWorkspaceMcpState({
+    const r = await readWorkspaceMcpState({
       cwd: req.query.cwd,
       sessionId: typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined,
-    }));
+    });
+    if (r && r.workspaceTrusted !== false) {
+      try {
+        const st = await mcpjsonStatus(r.cwd);
+        r.mcpjson = { servers: st.servers, unparsable: st.unparsable, unreadable: st.unreadable, target: st.target };
+      } catch (e) {
+        console.warn(`[mcp-workspace] .mcp.json 批准状态读取失败 err=${e?.code || 'Error'}`);
+        r.mcpjson = { servers: [], unparsable: [], unreadable: [], target: null };
+      }
+    }
+    res.json(r);
   } catch (err) { sendCatalogError(res, err); }
 });
 
@@ -1973,6 +1998,9 @@ router.put('/mcp-workspace', async (req, res) => {
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     const field = (k) => (Object.hasOwn(body, k) ? body[k] : undefined);
     const sessionId = field('sessionId');
+    // r249b(接口 3.2):启用未批准、已拒绝的 .mcp.json 服务器 → 409,不起进程、不改配置;名单读不全时启用任何名字都 409;停用照常
+    const denied = field('enabled') === true && await isMcpjsonNotApproved(field('cwd'), field('name'));
+    if (denied) return res.status(409).json(notApprovedBody(denied));
     res.json(await toggleMcpInWorkspace({
       cwd: field('cwd'),
       sessionId: typeof sessionId === 'string' ? sessionId : undefined,
@@ -1980,6 +2008,21 @@ router.put('/mcp-workspace', async (req, res) => {
       enabled: field('enabled'),
     }));
   } catch (err) { sendCatalogError(res, err); }
+});
+
+// PUT /api/mcp-workspace/approval { cwd, name, decision:approve|reject|revoke } — r249b(接口 3.1):批准、拒绝或撤销工作区 .mcp.json
+// 里的一台服务器。写根的 .claude/settings.local.json(根就是工作区时即工作区本地设置),只改两个列表键;成功 → { name, state, via? }。
+// 校验、判定、写入与错误码都在 services/mcpjson-approval.js;失败 → { code, error, location? },未信任 → 第一段的统一 403 返回体。
+router.put('/mcp-workspace/approval', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const field = (k) => (Object.hasOwn(body, k) ? body[k] : undefined);
+    res.json(await decideMcpjson({ cwd: field('cwd'), name: field('name'), decision: field('decision') }));
+  } catch (err) {
+    if (err instanceof ApprovalError) return res.status(err.status).json(err.body);
+    console.warn(`[mcp-approval] 未预期的错误 err=${err?.code || 'Error'}`);
+    res.status(500).json({ code: 'WRITE_FAILED', error: '写入工作区本地设置失败,原文件未改动' });
+  }
 });
 
 export default router;

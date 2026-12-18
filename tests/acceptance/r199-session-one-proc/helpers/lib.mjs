@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const SUITE = path.resolve(here, '..');
@@ -43,6 +44,7 @@ export function newSession(name) {
   const dir = path.join(wsRoot(), tag);
   fs.mkdirSync(dir, { recursive: true });
   const cwd = fs.realpathSync(dir);
+  pretrustWorkspace(homeDir(), cwd); // r249c:工作区登记为已信任(后端已在运行,假命令行的 workspace-trust 读这份记录)
   const proj = path.join(homeDir(), '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
   fs.mkdirSync(proj, { recursive: true });
   const title = `R199 ${tag}`;
@@ -60,7 +62,9 @@ export function newSession(name) {
 export function newWorkspace(name) {
   const dir = path.join(wsRoot(), `${name}-${uniq()}`);
   fs.mkdirSync(dir, { recursive: true });
-  return fs.realpathSync(dir);
+  const real = fs.realpathSync(dir);
+  pretrustWorkspace(homeDir(), real); // r249c:工作区登记为已信任
+  return real;
 }
 
 // ---------------- HTTP ----------------

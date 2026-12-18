@@ -1,8 +1,9 @@
 import { Router } from 'express';
 import { stat } from 'fs/promises';
-import { join } from 'path';
 import { homedir } from 'os';
 import { checkWorkspacePath } from '../utils/safe-path.js';
+import { trustOf, notTrustedBody } from '../services/workspace-trust.js';
+import { assertCliCwd } from '../services/launch-gate.js';
 import { claudeCommand } from '../utils/claude-resolver.js';
 import { getAvailableModels } from '../services/model-resolver.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
@@ -88,6 +89,8 @@ const RC_FAILURE_RE = new RegExp([
 ].join('|'));
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+// r249a:命令行信任框的字样(交互式第一次进文件夹时弹出)
+const RC_TRUST_PROMPT_RE = /Do you trust the files in this folder|trust this folder|Yes, I trust/i;
 export function rcFailureIn(output) {
   const clean = String(output || '').replace(ANSI_RE, '');
   if (!RC_FAILURE_RE.test(clean)) return null;
@@ -114,6 +117,15 @@ router.post('/remote-control', async (req, res) => {
   try {
     const { sessionId, cwd } = req.body || {};
     if (!UUID_RE.test(String(sessionId || ''))) throw new Error('invalid sessionId');
+    // r249a:信任判定排在其他所有检查之前。家目录:命令行在家目录每次都弹信任框,不支持;命令行版本低于门槛:无从核实;
+    // 只认命令行里的信任记录(「已用过」与 CC-GUI 自己的记录不算,命令行仍会弹框),否则 403 且 nativeRequired:true。
+    {
+      const rcDir = (typeof cwd === 'string' && cwd) ? cwd : HOME;
+      const t = await trustOf(rcDir, { fresh: true }).catch(() => null);
+      if (t?.isHome) return res.status(409).json({ ok: false, code: 'RC_HOME_UNSUPPORTED', error: '命令行在家目录每次启动都会询问是否信任，远程控制不支持家目录。请在具体的工作区里开启。' });
+      if (t && t.nativeCheck === 'skipped') return res.status(409).json({ ok: false, code: 'RC_TRUST_UNVERIFIABLE', error: '命令行版本低于 2.1.341，无法核实信任记录，远程控制未开启。请升级命令行后重试。' });
+      if (!t || t.source !== 'native') return res.status(403).json(notTrustedBody(t, { nativeRequired: true, directory: rcDir }));
+    }
 
     if (active.has(sessionId)) {
       return res.json({ ok: true, sessionId, ...statusOf(sessionId), reused: true });
@@ -158,6 +170,7 @@ router.post('/remote-control', async (req, res) => {
     for (const k of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY']) {
       delete rcEnv[k];
     }
+    assertCliCwd(dir); // r249a:起命令行的统一检查(上面已判定为原生信任)
     const pty = await loadPty();
     // 平台分支:此前恒用 `process.env.SHELL || '/bin/bash'` + `-lc`,Windows 上 SHELL 为空
     // → 落到不存在的 /bin/bash,pty.spawn 直接抛(ENOENT),手机远程控制在 Windows 主机上
@@ -173,9 +186,10 @@ router.post('/remote-control', async (req, res) => {
       // node-pty 在 Windows 接受 string 作为原样命令行,故整条 join 后传字符串。.exe 形态仍传数组。
       const ptyArgs = opts?.windowsVerbatimArguments ? args.join(' ') : args;
       // node-pty 的 winpty 回退路径(Win10 build < 18309,无 ConPTY)把 file 当 lpApplicationName
-      // 用,不搜 PATH → 裸 `cmd.exe` 起不来。给绝对路径(ConPTY 路径下同样正常)。
-      const ptyFile = file === 'cmd.exe' ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe') : file;
-      term = pty.spawn(ptyFile, ptyArgs, { name: 'xterm-color', cols: 100, rows: 30, cwd: dir, env: rcEnv });
+      // 用,不搜 PATH → 裸 `cmd.exe` 起不来,必须给绝对路径。claudeCommand 给的 file 已是绝对路径:经 cmd.exe 时为
+      // cmdExePath()(utils/win-cmd.js,r249a 起),.exe 形态为解析出的命令行路径。原先把裸名 cmd.exe 换成
+      // %SystemRoot%\System32\cmd.exe 的分支因此不再命中,已删(r249a 安全复审建议 4)。
+      term = pty.spawn(file, ptyArgs, { name: 'xterm-color', cols: 100, rows: 30, cwd: dir, env: rcEnv });
     } else {
       const shell = process.env.SHELL || '/bin/bash';
       // sessionId 已 UUID 校验,插值安全;cwd 走 pty option(不插值)。
@@ -199,6 +213,14 @@ router.post('/remote-control', async (req, res) => {
       if (!scanning) return;
       head += chunk;
       if (head.length >= SCAN_LIMIT) scanning = false;
+      // r249a:命令行仍弹信任框 → 结束进程,记为无法核实(RC_TRUST_UNVERIFIABLE),不卡在框上
+      if (RC_TRUST_PROMPT_RE.test(head.replace(ANSI_RE, ''))) {
+        scanning = false;
+        failures.set(sessionId, 'RC_TRUST_UNVERIFIABLE:命令行仍在询问是否信任此文件夹，远程控制未开启。请先在终端里进入该文件夹运行 claude 并确认信任。');
+        try { term.kill(); } catch {}
+        active.delete(sessionId);
+        return;
+      }
       const failure = rcFailureIn(head);
       if (!failure) return;
       scanning = false;

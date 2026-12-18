@@ -15,7 +15,8 @@ import { randomUUID, randomBytes, createHash } from 'crypto';
 import { mkdirSync, rmSync, existsSync } from 'fs';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { homedir, tmpdir } from 'os';
+import { homedir } from 'os';
+import { ownDir } from '../utils/own-empty-dir.js';
 import { isLocalReq, requestHostname } from '../services/auth.js';
 import { findSessionFile, getSessionMessages as readHistoryView, readCurrentBranch, liveRewindPointOf, isSessionIdShape } from '../services/session-reader.js';
 import { withSessionOp } from '../services/session-op-lock.js';
@@ -32,6 +33,7 @@ import {
   rewindPointPath, readRewindPoint, isRewindPointWellFormed, writeRewindPoint, deleteRewindPoint, REWIND_PENDING_CODE, REWIND_PENDING_ERROR,
 } from '../services/rewind-points.js';
 import { createProbeGate, PROBE_RUNNING_MAX } from '../services/rewind-probe.js';
+import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { handoffStateOf, handoffVerdictOf, withdrawUuids, pendingHandoffs } from '../services/handoff-ledger.js';
 import {
   claudeSpawn, cleanChildEnv, safeModelArg, closePersistentForSession, getActiveChatProcesses, rewindProbeLaunch,
@@ -48,8 +50,8 @@ const execFileP = promisify(execFile);
 // ── 错误信封与身份 ─────────────────────────────────────────────────────────
 // 合同「公共规则、身份与错误」:本节新增/修改的 JSON 失败一律 {ok:false,code,error}。
 // 兼容保留旧字段时也必须在同一 body 里带这三个(旧前端读 error,新前端读 code)。
-function fail(res, status, code, error, detail) {
-  return res.status(status).json({ ok: false, code, error, ...(detail !== undefined ? { detail } : {}) });
+function fail(res, status, code, error, detail, trust) {
+  return res.status(status).json({ ok: false, code, error, ...(detail !== undefined ? { detail } : {}), ...(trust ? { trust } : {}) });
 }
 
 const SESSION_INVALID_INPUT = 'SESSION_INVALID_INPUT';
@@ -239,12 +241,19 @@ const probeBusyFailure = () => ({ ok: false, status: 503, code: SESSION_PREVIEW_
 // waitMs = 没有名额时排队等多久(提交用,预览不等)。
 async function probeRewind(sid, state, plan, { version, signal = null, waitMs = 0 } = {}) {
   const { records } = state;
+  // r249a:校验进程以会话工作目录起命令行(续接按目录找会话记录,需要这个工作区);工作区未信任时不起,回 403。
+  // 已信任时这一步顺带把判定写进缓存,起进程的同步检查(launch-gate.js)随之放行。
+  const probeCwd = sdkDirOf(records);
+  if (probeCwd) {
+    const deny = await workspaceTrustGate(probeCwd);
+    if (deny) return { ok: false, status: deny.status, code: deny.body.code, error: deny.body.error, trust: deny.body.trust };
+  }
   const { env, claudePath } = rewindProbeLaunch();
   const key = JSON.stringify([sid, plan.forkAtUuid, plan.dropsTurnUuid ?? null, version]);
   let out;
   try {
     out = await probeGate.probe(key, {
-      sessionId: sid, cwd: sdkDirOf(records), env, claudePath, forkAtUuid: plan.forkAtUuid, dropsTurnUuid: plan.dropsTurnUuid,
+      sessionId: sid, cwd: probeCwd, env, claudePath, forkAtUuid: plan.forkAtUuid, dropsTurnUuid: plan.dropsTurnUuid,
     }, { signal, waitMs });
   } catch {
     return unconfirmedFailure();
@@ -598,11 +607,16 @@ function generateSegmentSummary(segment, model) {
   const prompt = `请把下面 <对话></对话> 标签内的一段开发对话压缩成一份信息保全的中文摘要。要求:\n- 保留:任务目标、关键决策与理由、涉及的文件路径与函数名、已完成/未完成事项、重要结论与数据、用户明确的要求与偏好。\n- 省略:寒暄、重复内容、工具调用的过程细节。\n- 用条目式陈述,直接输出摘要本身,不加任何前言或解释。\n\n<对话>\n${transcript}\n</对话>`;
   return new Promise((resolve) => {
     let proc;
-    // 每次请求用唯一子目录(同 /chat/title):并发压缩共用固定 cwd 会互相污染。
-    const compactCwd = join(tmpdir(), 'cgui-compact', `${process.pid}-${randomUUID()}`);
+    // 每次请求用唯一子目录(同 /chat/title):并发压缩共用固定 cwd 会互相污染。父目录 ~/.claude-gui/compact 须是本人的目录、
+    // 不是链接、权限 0700(utils/own-empty-dir.js);以前放系统临时目录下的固定名字 cgui-compact,多人共用的 /tmp 里别的本机
+    // 用户可以预先建好它(r249a 安全复审建议 2)。父目录不可用时按摘要拿不到处理。
+    let compactCwd;
+    try { compactCwd = join(ownDir('compact'), `${process.pid}-${randomUUID()}`); } catch { return resolve(''); }
     const cleanup = () => { try { rmSync(compactCwd, { recursive: true, force: true }); } catch {} };
     try {
-      const args = ['-p', '--permission-mode', 'plan', '--no-session-persistence'];
+      // r249b(安全审计建议 6):不加载任何 MCP 服务器(空配置 + 只认它,写法同旁问 buildBtwArgs):自有目录逐级向上仍会读到
+      // 家目录等上级目录的 .mcp.json
+      const args = ['-p', '--permission-mode', 'plan', '--no-session-persistence', '--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'];
       if (model) args.push('--model', model);
       mkdirSync(compactCwd, { recursive: true }); // 必须同步建目录:spawn 的 cwd 不存在 = 首次必失败
       proc = claudeSpawn(args, { cwd: compactCwd, stdio: ['pipe', 'pipe', 'pipe'], env: cleanChildEnv() });
@@ -1005,9 +1019,9 @@ function logHistoryOpAfterResponse(req, opName, err) {
 }
 
 async function handleHistoryOp(req, res, opName, dryRunFlag) {
-  const failOp = (status, code, error, detail) => {
+  const failOp = (status, code, error, detail, trust) => {
     logHistoryOpFailure(req, opName, status, code);
-    return fail(res, status, code, error, detail);
+    return fail(res, status, code, error, detail, trust);
   };
   const def = resolveOp(opName);
   if (!def) return failOp(404, SESSION_NOT_FOUND, '未知的历史操作');
@@ -1045,7 +1059,7 @@ async function handleHistoryOp(req, res, opName, dryRunFlag) {
     } finally {
       res.off('close', onClose);
     }
-    if (!out.ok) return failOp(out.status, out.code, out.error, out.detail);
+    if (!out.ok) return failOp(out.status, out.code, out.error, out.detail, out.trust);
     return res.json(out.payload);
   }
   if (typeof body.previewToken !== 'string' || !body.previewToken) {
@@ -1058,7 +1072,7 @@ async function handleHistoryOp(req, res, opName, dryRunFlag) {
     op: opName, sid, projectHash, principal, params: parsed.params,
     previewToken: body.previewToken, baseVersion: body.baseVersion,
   });
-  if (!out.ok) return failOp(out.status, out.code, out.error, out.detail);
+  if (!out.ok) return failOp(out.status, out.code, out.error, out.detail, out.trust);
   return res.json(out.result);
 }
 

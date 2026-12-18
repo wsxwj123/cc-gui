@@ -42,6 +42,8 @@ ROOT="$(mktemp -d "$TMPREAL/r215-rollback-pairing.XXXXXX")"
 ROOT="$(cd "$ROOT" && pwd -P)"
 mkdir -p "$ROOT/home/.claude" "$ROOT/home/.claude-gui" "$ROOT/ws" "$ROOT/tmp"
 printf '{ "model": "claude-opus-4-6" }\n' > "$ROOT/home/.claude/settings.json"
+# r249c:后端第一次启动前,把测试工作区登记为已信任(隔离家目录的 .claude.json;后端用真实命令行的 workspace-trust 读这份记录)
+node --input-type=module -e 'const m = await import(process.argv[1]); m.pretrustWorkspace(process.argv[2], process.argv[3]);' "$SUITE/../pretrust.mjs" "$ROOT/home" "$ROOT/ws"
 echo "$ROOT" > "$ART/last-root"
 PIDFILE="$ART/pids"; : > "$PIDFILE"
 cat > "$ART/sandbox.sb" <<SBEOF

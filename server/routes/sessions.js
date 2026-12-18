@@ -824,7 +824,7 @@ router.post('/project/purge', async (req, res) => {
   let proc;
   try {
     proc = claudeSpawn(['project', 'purge', '-y', dir], {
-      cwd: homedir(), stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv(), // r249a:不给 cwd = CC-GUI 自有空目录(家目录未必已信任;dir 已作为参数给出)
     });
   } catch (e) { return res.status(500).json({ error: 'spawn failed: ' + e.message }); }
   if (!proc.pid) { proc.on('error', () => {}); return res.status(500).json({ error: 'claude CLI not found' }); }

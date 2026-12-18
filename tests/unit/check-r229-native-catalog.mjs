@@ -85,6 +85,8 @@ function mk({ sdk = makeSdk(), exec = null, defaultNeutral = false, ...over } = 
     resolveWorkspace: async (p) => ({ ok: true, real: path.resolve(p), lexical: path.resolve(p) }) /* r243:门禁返回对象 */,
     env: () => ({ PATH: '/usr/bin', MARK: 'clean-env' }),
     home: () => HOME,
+    isTrusted: async () => true, // r249a:夹具工作区按已信任处理(测的是信任之后的清单行为;本单测没改 HOME,真实判定会读真实家目录)
+    mcpjsonLaunch: async () => ({ off: [], noMcp: false }), // r249b:工作区 .mcp.json 拦截名单为空(真实判定会起信任探测)
     ...(defaultNeutral ? {} : { neutralDir: () => NEUTRAL }),
     platform: 'darwin',
     killTree: (pid) => { killed.push(pid); sdk.dead.add(pid); exec?.onKill?.(pid); return true; },
@@ -440,6 +442,23 @@ await check('T1 工具清单进程:不设空 MCP 与 strictMcpConfig,只放行�
   assert.deepEqual([r.status, r.scope, r.native.origin], ['connected', 'user', 'probe']);
   assert.deepEqual(r.tools, [{ name: 'ping', readOnly: true }, { name: 'wipe', destructive: true }, { name: 'echo' }]);
   assert.equal(sdk.calls[0].closed, true);
+});
+await check('T1b r249b 工具清单进程带工作区 .mcp.json 拦截名单;名单读不全 → 不起进程、409 MCP_NOT_APPROVED,不写缓存', async () => {
+  const sdk = makeSdk(() => ({ status: () => [connected('srv')] }));
+  const seen = [];
+  const { cat } = mk({ sdk, mcpjsonLaunch: async (ws) => { seen.push(ws); return { off: ['b', 'my.srv x'], noMcp: false }; } });
+  const ws = wsN('t1b');
+  await cat.readMcpTools({ cwd: ws, name: 'srv' });
+  assert.deepEqual(seen, [ws], '按工具清单进程的工作目录取名单');
+  assert.deepEqual(sdk.calls[0].options.settings.disabledMcpjsonServers, ['b', 'my.srv x']);
+  assert.deepEqual(sdk.calls[0].options.settings.allowedMcpServers, [{ serverName: 'srv' }]);
+  const sdk2 = makeSdk(() => ({ status: () => [connected('srv')] }));
+  const { cat: cat2 } = mk({ sdk: sdk2, mcpjsonLaunch: async () => ({ off: [], noMcp: true }) });
+  const ws2 = wsN('t1b-none');
+  for (const refresh of [false, true]) {
+    await assert.rejects(cat2.readMcpTools({ cwd: ws2, name: 'srv', refresh }), (e) => e instanceof CatalogError && e.code === 'MCP_NOT_APPROVED' && e.status === 409);
+  }
+  assert.equal(sdk2.calls.length, 0, '名单读不全时不起工具清单进程');
 });
 await check('T2 30 秒缓存:再查 origin=cache 不起进程;refresh 重新起进程', async () => {
   const sdk = makeSdk(() => ({ status: () => [connected('srv')] }));

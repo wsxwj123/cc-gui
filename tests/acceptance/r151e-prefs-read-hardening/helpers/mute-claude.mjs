@@ -7,6 +7,7 @@
 // 做法:假 claude 用 readline 读 process.stdin。这里先接管真正的 stdin 逐行过滤,把 process.stdin 换成过滤后的流,再加载假 claude ——
 // 同一个进程,pid 不变(进程列表、假 claude 自己的记录里看到的都是这个 pid);真 stdin 关闭照样传给假 claude(它照旧退出)。
 // 没有标记(或标记里不是本进程 pid)时,行为与假 claude 完全相同。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`(放在最前,先于本外壳的记录逻辑)
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

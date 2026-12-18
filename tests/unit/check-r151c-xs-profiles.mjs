@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import { registerR151bSdkStub } from './helpers/r151b-sdk-stub.mjs';
+import { pretrustInProcess } from './helpers/pretrust.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'cgui-r151c-prof-')));
 const HOME = join(TMP, 'home'); const BIN = join(TMP, 'bin'); const WORK = join(TMP, 'work');
@@ -44,6 +45,7 @@ writeAccount(ACCOUNT_UUID);
 registerR151bSdkStub();
 const { default: express } = await import('express');
 const chat = await import('../../server/routes/chat.js');
+await pretrustInProcess([WORK]); // r249a:夹具工作区预先信任(起命令行要求工作区已信任)
 const { default: xsRoutes } = await import('../../server/routes/xsession.js');
 const { default: sessionRoutes } = await import('../../server/routes/sessions.js');
 const xs = await import('../../server/services/xsession.js');

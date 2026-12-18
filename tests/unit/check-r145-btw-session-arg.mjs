@@ -21,6 +21,11 @@ const btwCalls = () => (existsSync(LOG) ? readFileSync(LOG, 'utf8').trim().split
   .filter((a) => a.includes('--strict-mcp-config'));
 
 const chatRouter = (await import('../../server/routes/chat.js')).default;
+// r249a:旁问缺 cwd 回 400、不再回落家目录(接口文件 3.1 旁问一行),工作区未信任回 403。各用例测的是会话编号参数,
+// 请求里补上一个已信任的工作区(只写 CC-GUI 自己的记录,不调真实命令行)。
+const BTW_CWD = join(home, 'ws');
+(await import('node:fs')).mkdirSync(BTW_CWD, { recursive: true });
+await (await import('./helpers/pretrust.mjs')).pretrustInProcess(BTW_CWD);
 const express = (await import('express')).default;
 const app = express();
 app.use(express.json({ limit: '25mb' }));
@@ -28,7 +33,7 @@ app.use('/api', chatRouter);
 const httpServer = createServer(app);
 const port = await listenInRange(httpServer);
 const btw = async (body) => {
-  const r = await fetch(`http://127.0.0.1:${port}/api/chat/btw`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const r = await fetch(`http://127.0.0.1:${port}/api/chat/btw`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cwd: BTW_CWD, ...body }) });
   return { status: r.status, text: await r.text() };
 };
 

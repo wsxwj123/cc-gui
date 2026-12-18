@@ -3,6 +3,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { existsSync } from 'fs';
 import { resolveClaude, getClaudeOverride, getClaudeOverrideRaw, claudeExecSpec } from '../utils/claude-resolver.js';
+import { ownEmptyDir } from '../utils/own-empty-dir.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
@@ -12,9 +13,10 @@ const router = Router();
 // execFileP('xxx.cmd') 会抛 EINVAL/ENOENT。
 // r110:组装统一走 claudeExecSpec(经 cmd.exe 时按 verbatim 引号,路径里带 `&` 等元字符也不会
 // 被 cmd 拆坏),opts 必须并进 execFile 选项。
+// r249a:不带工作区的命令行调用在 CC-GUI 自有空目录起,不在后端进程的工作目录起(npm 包方式启动时那里可能是未信任的目录)。
 async function claudeVersion(p) {
   const spec = claudeExecSpec(p, ['--version']);
-  const { stdout } = await execFileP(spec.file, spec.args, { timeout: 5000, ...spec.opts });
+  const { stdout } = await execFileP(spec.file, spec.args, { timeout: 5000, ...spec.opts, cwd: ownEmptyDir() });
   return stdout.trim();
 }
 

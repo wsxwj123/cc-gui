@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const { claudeExecSpec, claudeCommand } = await import('../../server/utils/claude-resolver.js');
-const { winCmdSpawnSpec } = await import('../../server/utils/win-cmd.js');
+const { winCmdSpawnSpec, cmdExePath } = await import('../../server/utils/win-cmd.js');
 const mcp = await import('../../server/routes/mcp.js');
 
 let pass = 0;
@@ -35,7 +35,7 @@ console.log('\n§6-1 claude.cmd:经 cmd.exe 且 mcp<2 落在自己的引号内')
 
 check('T1 file=cmd.exe / 前三项 /d /s /c / opts 带 windowsVerbatimArguments', () => {
   const s = claudeExecSpec(CMD_BIN, PAPER_ARGS, 'win32');
-  assert.equal(s.file, 'cmd.exe');
+  assert.equal(s.file, cmdExePath());
   assert.deepEqual(s.args.slice(0, 3), ['/d', '/s', '/c']);
   assert.equal(s.args.length, 4, 'verbatim 形态恒为 4 项(整条命令行是最后一项)');
   assert.equal(s.opts.windowsVerbatimArguments, true);
@@ -75,7 +75,7 @@ check('T5 darwin → file 即 bin、args 原样、opts 不含 windowsVerbatimArg
 
 check('T5b 空 bin 回落 claude:win32 仍经 cmd.exe,darwin 直跑 claude', () => {
   const w = claudeExecSpec('', ['--version'], 'win32');
-  assert.equal(w.file, 'cmd.exe');
+  assert.equal(w.file, cmdExePath());
   assert.equal(w.args[3], '""claude" "--version""', '无扩展名 shim / 裸名同样要经 cmd.exe');
   assert.equal(claudeExecSpec('', ['--version'], 'darwin').file, 'claude');
 });
@@ -200,12 +200,14 @@ check('T11 claudeCommand 的 execFile 类消费者都把 opts 并进了选项', 
   assert.equal((mcpSrc.match(/\.\.\.execOpts/g) || []).length, 2, 'mcp.js 的 runClaude / runMcpAdd 应各带一处 ...execOpts');
 });
 
+// r249a:不带工作区的命令行改在自有空目录起,`...spec.opts` 之后允许再跟别的属性(如 cwd: ownEmptyDir()),但 spec.opts 仍须展开进选项对象。
 check('T12 探测链路(prompt-cache-env 同步+异步、logSdkClaudeOnce)都透传 spec.opts', () => {
   const pce = read('server/utils/prompt-cache-env.js');
-  assert.ok(/execFileSync\(spec\.file, spec\.args, \{ timeout: 2000, encoding: 'utf8', \.\.\.spec\.opts \}\)/.test(pce), '同步 --help 探测没带 spec.opts');
-  assert.ok(/execFile\(spec\.file, spec\.args, \{ timeout: 8000, encoding: 'utf8', \.\.\.spec\.opts \}/.test(pce), '异步 --help 探测没带 spec.opts');
+  assert.ok(/execFileSync\(spec\.file, spec\.args, \{ timeout: 2000, encoding: 'utf8', \.\.\.spec\.opts(, [^{}]+)? \}\)/.test(pce), '同步 --help 探测没带 spec.opts');
+  assert.ok(/execFile\(spec\.file, spec\.args, \{ timeout: 8000, encoding: 'utf8', \.\.\.spec\.opts(, [^{}]+)? \}/.test(pce), '异步 --help 探测没带 spec.opts');
   const rs = read('server/utils/claude-resolver.js');
-  assert.ok(/safeExecAsync\(spec\.file, spec\.args, 8000, spec\.opts\)/.test(rs), 'logSdkClaudeOnce 的 --version 探测没带 spec.opts');
+  // r249a:logSdkClaudeOnce 先把 spec.opts 展开进带 cwd 的 opts 对象,再传给 safeExecAsync
+  assert.ok(/opts = \{ \.\.\.spec\.opts(, [^{}]+)? \}/.test(rs) && /safeExecAsync\(spec\.file, spec\.args, 8000, opts\)/.test(rs), 'logSdkClaudeOnce 的 --version 探测没带 spec.opts');
   assert.ok(/async function safeExecAsync\(file, args, timeout = 5000, extra = \{\}\)/.test(rs), 'safeExecAsync 没有第四参');
   assert.ok(/execFileP\(file, args, \{ timeout, \.\.\.extra \}\)/.test(rs), 'safeExecAsync 的 extra 没并进 execFileP 选项');
 });

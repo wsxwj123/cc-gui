@@ -10,6 +10,7 @@ import { TOOL_TABS, readToolTab, writeToolTab } from '../utils/toolTabs.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
 import { makeFetchGate } from '../utils/fetchGate.js';
 import { useStore } from '../stores/sessionStore.js';
+import { notifyMcpjsonChanged, MCPJSON_STATE_LABEL, MCPJSON_VIA_LABEL, MCPJSON_DECISION_LABEL, mcpjsonDecisions } from '../utils/mcpjsonApproval.js'; // r249b
 
 // /api/mcp/:name/ping 结果 → 展示文案(PingButton 与「添加后自动探测」共用)。
 // 失败时优先展示真实子进程 stderr(后端 spawn 抓的),这才是用户要看的"为什么连不上"。
@@ -338,6 +339,8 @@ export function MCPPanel() {
           disabled: Array.isArray(d.disabled) ? d.disabled.filter((n) => typeof n === 'string') : [],
           servers: Array.isArray(d.servers) ? d.servers.filter((x) => x && typeof x.name === 'string' && x.name) : [],
           error: typeof d.error?.message === 'string' ? d.error.message : '',
+          // r249b:.mcp.json 名单与批准状态({ servers:[{name, state, via?}], unparsable, target });未信任时不用
+          mcpjson: d.workspaceTrusted !== false && d.mcpjson && typeof d.mcpjson === 'object' ? d.mcpjson : null,
         });
       })
       .catch((err) => {
@@ -345,6 +348,41 @@ export function MCPPanel() {
         const error = err?.message || String(err);
         setWsState((prev) => (prev?.cwd === cwd ? { ...prev, error } : { cwd, disabled: [], servers: [], error }));
       });
+  };
+
+  // r249b:批准 / 拒绝 / 撤销工作区 .mcp.json 里的一台(PUT /api/mcp-workspace/approval);请求绑定发起时的工作区。
+  // 成功后先按回应改这一行,再重读这个工作区的状态,并通知同一页面的提示行重读;失败把原因放在卡片下方一行。
+  const [approvalBusy, setApprovalBusy] = useState({}); // JSON [cwd, 名字] → true
+  const handleDecision = async (name, decision) => {
+    const cwd = wsCwd;
+    if (!cwd) return;
+    const key = JSON.stringify([cwd, name]);
+    if (ownGet(approvalBusy, key)) return;
+    setWsErrors((m) => omitKey(m, name));
+    setApprovalBusy((m) => ({ ...m, [key]: true }));
+    let failure = '';
+    let result = null;
+    try {
+      const r = await fetch('/api/mcp-workspace/approval', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cwd, name, decision }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && typeof d?.state === 'string') result = d;
+      else failure = (typeof d?.error === 'string' && d.error) || `HTTP ${r.status}`;
+    } catch (err) { failure = err?.message || String(err); }
+    if (!mounted.current) return;
+    setApprovalBusy((m) => omitKey(m, key));
+    if (wsCwdRef.current === cwd) {
+      if (failure) setWsErrors((m) => ({ ...m, [name]: `${MCPJSON_DECISION_LABEL[decision]}失败:${failure}` }));
+      if (result) {
+        setWsState((prev) => (prev?.cwd === cwd && prev.mcpjson ? {
+          ...prev,
+          mcpjson: { ...prev.mcpjson, servers: (prev.mcpjson.servers || []).map((x) => (x?.name === name ? { name, state: result.state, ...(result.via ? { via: result.via } : {}) } : x)) },
+        } : prev));
+      }
+      readWsState(cwd);
+    }
+    notifyMcpjsonChanged(cwd);
   };
 
   // 新添加的 server 自动 ping 一次:失败立刻把真实原因(stderr)摆出来,不用等用户手动点测试。
@@ -592,6 +630,13 @@ export function MCPPanel() {
       .map((x) => ({ name: x.name, status: x.status, tag: x.name.startsWith('plugin:') ? '插件' : ownGet(WS_SCOPE_TAG, x.scope) }))
       .filter((x) => x.tag)
     : [];
+  // r249b:.mcp.json 名单(含上级目录的)里还没有卡片的服务器也单独成卡,用来显示批准状态与按钮
+  const mcpjsonServers = wsReady && Array.isArray(wsState.mcpjson?.servers)
+    ? wsState.mcpjson.servers.filter((x) => x && typeof x.name === 'string' && x.name && x.state !== 'untrusted')
+    : [];
+  for (const x of mcpjsonServers) {
+    if (!globalNames.has(x.name) && !wsExtras.some((e) => e.name === x.name)) wsExtras.push({ name: x.name, status: 'unknown', tag: '项目' });
+  }
   // user 范围(有「⋯」菜单):全局列表里从命令行配置顶层读到的,或界面停用表里记着 user 范围、刚在这里恢复的。
   const isUserScope = (srv) => srv.source === 'config'
     || (!srv.source && !!srv.disabledConfig && (srv.disabledConfig.scope || 'user') === 'user');
@@ -607,6 +652,29 @@ export function MCPPanel() {
         ariaChecked
         title={!wsCwd ? WS_NO_CWD_HINT : on ? WS_TITLE_ON : WS_TITLE_OFF}
       />
+    );
+  };
+  // r249b:卡片里的批准状态一行(字样 + 按钮,与名字同在一张卡片里);名字不在 .mcp.json 名单里时不显示。
+  // 决定来自写入目标以外的位置:字样后注明位置,不给「撤销」。
+  const approvalLine = (name) => {
+    const a = mcpjsonServers.find((x) => x.name === name);
+    const label = a && ownGet(MCPJSON_STATE_LABEL, a.state);
+    if (!label) return null;
+    const elsewhere = !!a.via && a.via !== wsState.mcpjson.target;
+    const busy = !!ownGet(approvalBusy, JSON.stringify([wsCwd, name]));
+    const tone = a.state === 'approved' ? 'text-success' : a.state === 'rejected' ? 'text-error' : 'text-amber-700';
+    return (
+      <div className="flex items-center gap-1.5 mt-1.5 text-[10.5px] font-body">
+        <span className={`min-w-0 flex-1 truncate ${tone}`}>
+          {label}{elsewhere ? `(${ownGet(MCPJSON_VIA_LABEL, a.via) || a.via})` : ''}
+        </span>
+        {mcpjsonDecisions(a.state, elsewhere).map((dec) => (
+          <button key={dec} type="button" disabled={busy} onClick={() => { void handleDecision(name, dec); }}
+            className="shrink-0 px-1.5 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep transition-colors disabled:opacity-50">
+            {MCPJSON_DECISION_LABEL[dec]}
+          </button>
+        ))}
+      </div>
     );
   };
   const wsErrorLine = (name) => {
@@ -952,6 +1020,7 @@ export function MCPPanel() {
                       可能缺 {tplEnvKeys.join(' / ')},点编辑填写。
                     </div>
                   )}
+                  {approvalLine(srv.name)}
                 </div>
                 {moreOpen === srv.name && userScope && (
                   <div data-mcp-more-menu
@@ -991,6 +1060,7 @@ export function MCPPanel() {
                     </div>
                     {/* 同上:停用徽章放名字下方一行,不与开关挤在同一行。 */}
                     {!wsOn && <div className="text-[10px] text-ink-ghost mt-1">在这个工作区已停用</div>}
+                    {approvalLine(x.name)}
                   </div>
                   {wsErrorLine(x.name)}
                 </div>

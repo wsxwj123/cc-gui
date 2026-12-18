@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { pretrustWorkspace } from '../pretrust.mjs';
 
 export const REPO = process.env.R242_REPO || path.resolve(import.meta.dirname, '../../..');
 export const PORT = Number(process.env.R242_PORT || 7791);
@@ -39,6 +40,7 @@ export function newWorkspace(ctx, name) {
   const W = path.join(ctx.root, 'ws', name);
   fs.mkdirSync(W, { recursive: true });
   const real = fs.realpathSync(W);
+  pretrustWorkspace(ctx.home, real); // r249c:工作区登记为已信任(隔离家目录的 .claude.json;假命令行与真实命令行的 workspace-trust 都读这份记录)
   return { W: real, hash: dirNameOf(real) };
 }
 

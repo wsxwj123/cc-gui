@@ -13,6 +13,7 @@
 import { execFileSync, execFile } from 'child_process';
 import { promisify } from 'util';
 import { winCmdSpawnSpec } from './win-cmd.js';
+import { ownEmptyDir } from './own-empty-dir.js';
 const execFileP = promisify(execFile);
 // 同 safeExec 但**异步**(不阻塞事件循环)。非零退出也救回已捕获的 stdout(同 safeExecStdout)。
 // 仅用于 listClaudeInstallsAsync ——那是唯一"每次全量扫所有策略"的重活,同步版会在 Windows
@@ -497,8 +498,11 @@ export function logSdkClaudeOnce(claudePath, log = console.error) {
   // 路径先同步落一行:--version 探测要 spawn(Windows 上首次执行 80MB+ exe 会被 Defender
   // 全量扫描,最坏 8s 超时),挂住/被杀毒隔离时至少 server.log 里已经有"SDK 在用哪个二进制"。
   log(`[chat] sdk claude: ${key}`);
+  // r249a:在 CC-GUI 自有空目录起,不在后端进程的工作目录起;自有空目录不可用时不取版本(只是日志)。
   const spec = claudeExecSpec(key, ['--version']);
-  safeExecAsync(spec.file, spec.args, 8000, spec.opts)
+  let opts;
+  try { opts = { ...spec.opts, cwd: ownEmptyDir() }; } catch { log(`[chat] sdk claude: ${key} → (CC-GUI 自有空目录不可用,未取版本)`); return; }
+  safeExecAsync(spec.file, spec.args, 8000, opts)
     .then((out) => log(`[chat] sdk claude: ${key} → ${String(out).split(/\r?\n/)[0] || '(--version 无输出)'}`))
     .catch(() => {}); // 纯日志,注入的 log 抛异常也不能变成 unhandled rejection
 }

@@ -21,6 +21,7 @@
 //   出错的结束事件(error_during_execution / is_error:true);persistPartialOnInterrupt 为真时,半截正文记录和打断用户行写进会话文件。
 // 流里每条助手快照事件的 uuid = 它对应的会话文件记录的 uuid(没写盘时事件照样带这个编号)。
 // 一回合结束后进程不退出,继续等下一条用户消息。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

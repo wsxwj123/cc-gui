@@ -11,6 +11,7 @@
 // 带 uuid 的用户消息:收到即吐 command_lifecycle queued;被并入(甲)时吐 started、本回合 result 后吐 completed;没被并入(乙)就在当前回合 result 后另起一回合:
 //   started → 脚本 → result → completed。不带 uuid 的是普通回合:system init → 脚本 → result。
 // 记录(<CTL> 下,一行一条 JSON,带 t(毫秒时间戳)/pid/sid):spawn.jsonl(被拉起)、stdin.jsonl(从标准输入收到的每一行原文)、emit.jsonl(吐出的每个事件摘要)、turns.jsonl。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

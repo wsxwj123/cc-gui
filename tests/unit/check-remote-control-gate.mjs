@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Bug3:第三方 provider 下「远程控制」照样能开(界面显示已激活、输入框锁死,手机永远接不上)。
 // Run: node tests/unit/check-remote-control-gate.mjs
+// 平台:下面放在 PATH 最前面的假 claude 是 /bin/sh 脚本,只能在 macOS、Linux 上运行;Windows 上本测试不可用(r249a 裁判建议 4)。
 //
 // 【修的是什么】官方 Remote Control 是第一方能力:CLI 自 2.1.196 起,ANTHROPIC_BASE_URL 指向
 // api.anthropic.com 以外的主机就禁用它(二进制原文 "Remote Control is only available when using
@@ -14,7 +15,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, delimiter } from 'node:path';
 import { readFile } from 'node:fs/promises';
 
 // 隔离 HOME:remote-control.js / model-resolver.js 都在模块加载期用 homedir() 定住路径,
@@ -26,6 +27,26 @@ mkdirSync(join(home, '.claude-gui'), { recursive: true });
 process.env.HOME = home;
 process.env.USERPROFILE = home;
 for (const k of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_URL', 'ANTHROPIC_MODEL', 'CLAUDE_MODEL']) delete process.env[k];
+
+// r249a:远程控制的信任判定排在其他所有检查之前(接口文件 3.1 节),只认命令行里的信任记录。本测试测的是信任之后的
+// provider 门与 cwd 门,不碰真实命令行:PATH 最前面放一个假 claude,遇 --version 报 2.1.341(门槛版本),遇
+// workspace-trust --json 只对保险丝目录 /usr 报已信任,其余参数一律失败退出。下面的原断言不变。
+const fakeBin = join(home, 'fake-bin');
+mkdirSync(fakeBin, { recursive: true });
+writeFileSync(join(fakeBin, 'claude'), [
+  '#!/bin/sh',
+  'case "$1" in',
+  "  --version) echo '2.1.341 (Claude Code)'; exit 0 ;;",
+  '  workspace-trust)',
+  '    d=$(pwd -P)',
+  '    if [ "$d" = "/usr" ]; then t=true; else t=false; fi',
+  `    printf '{"trusted":%s,"directory":"%s"}\\n' "$t" "$d"`,
+  '    exit 0 ;;',
+  'esac',
+  'exit 1',
+  '',
+].join('\n'), { mode: 0o755 });
+process.env.PATH = `${fakeBin}${delimiter}${process.env.PATH || ''}`;
 
 const SETTINGS = join(home, '.claude', 'settings.json');
 const ANTHROPIC_ACTIVE = join(home, '.claude-gui', 'anthropic-active.json');

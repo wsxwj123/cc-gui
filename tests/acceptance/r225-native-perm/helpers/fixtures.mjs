@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const WORKTREE = path.resolve(suiteDir, '..', '..', '..');
@@ -56,7 +57,11 @@ export function buildFixtures() {
 export function makeWorkspace(name) {
   const dir = path.join(wsRoot(), `real-${name}`);
   fs.mkdirSync(dir, { recursive: true });
-  return fs.realpathSync(dir);
+  const real = fs.realpathSync(dir);
+  // r249c:登记为已信任。垫片把命令行配置目录钉在 HOME/.claude,命令行读的信任记录在 HOME/.claude/.claude.json;家目录那份供后端自己的查询用。
+  pretrustWorkspace(homeDir(), real);
+  pretrustWorkspace(claudeDir(), real);
+  return real;
 }
 export const uniq = (tag) => `${tag}${Date.now().toString(36)}${crypto.randomBytes(2).toString('hex')}`;
 

@@ -11,9 +11,16 @@
 // 命令行层设置挡住钩子与「设置里写命令」的键(PROBE_SETTINGS),并固定会话记录保留天数(probeSettings);
 // 读完即关,超时或出错后进程连同子进程一并结束。
 // 不导入 chat.js(避免循环导入):活会话的查找由 chat.js 经 setLiveQueryLookup 注入。
-import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
+// r249a:起命令行统一经 launch-gate(工作目录须已信任或属 CC-GUI 自有目录);别名沿用 sdkQuery,注入点不变。
+import { query as sdkQueryRaw } from '@anthropic-ai/claude-agent-sdk';
+import { cliQuery, notTrustedError } from './launch-gate.js';
+// r249a:开发包会话经 cliQuery 把关;保留本文件对开发包的导入,单测替身照常生效。
+const sdkQuery = (p) => cliQuery(p, sdkQueryRaw);
+import { isWorkspaceTrusted } from './workspace-trust.js';
+import { readMcpjsonList, mcpjsonLaunch, notApprovedBody } from './mcpjson-approval.js'; // r249b:工作区 .mcp.json 名单(逐级向上)与起进程时的拦截名单
 import { execFile as nodeExecFile } from 'node:child_process';
-import { promises as fsp, statSync, mkdirSync, lstatSync, chmodSync } from 'node:fs';
+import { promises as fsp, statSync } from 'node:fs';
+import { prepareOwnEmptyDir } from '../utils/own-empty-dir.js';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -77,7 +84,7 @@ export function cliConfigDir(env, home) {
 const HTTP_STATUS = Object.freeze({
   INVALID_INPUT: 400, CLI_UNAVAILABLE: 503, CLI_TOO_OLD: 503, CLI_TIMEOUT: 504, PROBE_CLOSED: 503,
   BUSY: 429, MCP_NOT_FOUND: 404, PLUGIN_NOT_FOUND: 404, CLI_FAILED: 502,
-  MCP_NAME_UNSUPPORTED: 409, STORE_UNREADABLE: 503, NEEDS_SESSION: 409,
+  MCP_NAME_UNSUPPORTED: 409, STORE_UNREADABLE: 503, NEEDS_SESSION: 409, MCP_NOT_APPROVED: 409,
 });
 const MESSAGES = Object.freeze({
   INVALID_INPUT: '输入不合规',
@@ -232,21 +239,10 @@ export function pickLiveQueries(slots, { sessionId, cwd } = {}, { usable, canoni
  * 以前放系统临时目录下的固定名字:Linux 上 /tmp 多人共用,别的本机用户可以预置 .claude/settings.json(AUTO-SECURITY-1 第 2 条)。
  */
 export function prepareNeutralDir(home, { platform = process.platform, getuid = currentUid } = {}) {
-  const unavailable = () => new CatalogError('CLI_UNAVAILABLE', '中立目录不可用:它必须是当前用户自己的目录,不能是链接');
-  const dir = path.join(home, '.claude-gui', 'native-catalog');
-  try { mkdirSync(path.dirname(dir), { recursive: true }); } catch { /* 下面按 lstat 判 */ }
-  try { mkdirSync(dir, { mode: 0o700 }); } catch { /* 已存在或建不了:下面按 lstat 判 */ }
-  let st;
-  try { st = lstatSync(dir); } catch { throw unavailable(); }
-  if (st.isSymbolicLink() || !st.isDirectory()) throw unavailable();
-  if (platform !== 'win32') {
-    const uid = getuid();
-    if (!Number.isInteger(uid) || st.uid !== uid) throw unavailable();
-    if ((st.mode & 0o077) !== 0) {
-      try { chmodSync(dir, 0o700); } catch { throw unavailable(); }
-    }
+  // r249a:建与校验挪到 utils/own-empty-dir.js(不经统一入口的小模块,起 --version 等的底层模块直接用它);这里只把错误换成清单的码。
+  try { return prepareOwnEmptyDir(home, { platform, getuid }); } catch {
+    throw new CatalogError('CLI_UNAVAILABLE', '中立目录不可用:它必须是当前用户自己的目录,不能是链接');
   }
-  return dir;
 }
 
 async function readHead(file, bytes) {
@@ -270,6 +266,8 @@ async function direntKind(dir, ent) {
 export function createNativeCatalog(overrides = {}) {
   const d = {
     query: sdkQuery,
+    isTrusted: isWorkspaceTrusted, // r249a:工作区是否已信任(未信任时清单进程改在中立目录起、只读个人这一层)
+    mcpjsonLaunch, // r249b:工作区 .mcp.json 的拦截名单与「名单读不全」(工具清单进程用;单测注入替身,免得起信任探测)
     execFile: nodeExecFile,
     resolveCli: resolveCatalogCli,
     resolveWorkspace: (raw) => checkWorkspacePath(raw, { label: 'cwd' }), // 返回门禁对象(r243)
@@ -628,7 +626,10 @@ export function createNativeCatalog(overrides = {}) {
   async function readCommands({ cwd, sessionId, refresh } = {}) {
     try {
       const c = await checkCwd(cwd);
-      const cat = await getCatalog(c.cwd, !!refresh);
+      // r249a:未信任的工作区不在其中起清单进程:按中立目录、只读个人这一层(user + 空 MCP),结果带 workspaceTrusted:false。
+      const trusted = c.cwd ? await d.isTrusted(c.cwd) : true;
+      const catCwd = trusted ? c.cwd : null;
+      const cat = await getCatalog(catCwd, !!refresh);
       let error = cat.error;
       let commands = null;
       if (cat.value) {
@@ -636,7 +637,7 @@ export function createNativeCatalog(overrides = {}) {
         else error = error || nativeError(new CatalogError('CLI_TOO_OLD'));
       }
       // MCP 提示命令只取这个会话号、且工作区与请求相同的进程;不按工作区找别的会话;没有可用工作区不借(安全审计修复四)
-      if (commands && c.cwd && typeof sessionId === 'string' && sessionId) {
+      if (commands && catCwd && typeof sessionId === 'string' && sessionId) {
         const q = findLive({ sessionId, cwd: c.cwd, sessionOnly: true });
         if (q) {
           const names = new Set(commands.map((x) => x.name));
@@ -645,7 +646,7 @@ export function createNativeCatalog(overrides = {}) {
       }
       if (!error && c.invalid) error = nativeError(new CatalogError('INVALID_INPUT', '工作区路径不可用,已按中立目录读取'));
       // r243:工作区路径被门禁拒绝或不可用时另在顶层带 error(不论命令行读取是否出错;前端只读 native,菜单照常)
-      return { commands, native: nativeOf(cat.origin, cat.stale, error, cat.at), ...(c.invalid ? { error: '工作区路径不可用,已按中立目录读取' } : {}) };
+      return { commands, native: nativeOf(cat.origin, cat.stale, error, cat.at), ...(trusted ? {} : { workspaceTrusted: false }), ...(c.invalid ? { error: '工作区路径不可用,已按中立目录读取' } : {}) };
     } catch (err) {
       return { commands: null, native: nativeOf('probe', false, nativeError(err), d.now()) };
     }
@@ -691,11 +692,14 @@ export function createNativeCatalog(overrides = {}) {
   async function readAgents({ cwd, refresh } = {}) {
     try {
       const c = await checkCwd(cwd);
+      // r249a:未信任的工作区不在其中起清单进程:按中立目录、只读个人这一层(user + 空 MCP),结果带 workspaceTrusted:false。
+      const trusted = c.cwd ? await d.isTrusted(c.cwd) : true;
+      const catCwd = trusted ? c.cwd : null;
       const cfg = configDir(); // 个人代理目录在命令行配置目录下;不确定时不列个人目录文件
       const [cat, userFiles, projectIndex] = await Promise.all([
-        getCatalog(c.cwd, !!refresh),
+        getCatalog(catCwd, !!refresh),
         cfg.unsafe ? Promise.resolve([]) : listAgentFiles(path.join(cfg.dir, 'agents'), { withJson: true }),
-        c.cwd ? projectAgentIndex(c.cwd) : Promise.resolve(new Map()),
+        catCwd ? projectAgentIndex(catCwd) : Promise.resolve(new Map()),
       ]);
       let error = cat.error;
       let nativeAgents = null;
@@ -863,8 +867,14 @@ export function createNativeCatalog(overrides = {}) {
     return { serverCommand: [e.command, ...e.args] };
   }
 
-  /** 起工具清单进程:不连其余服务器,只放行被点开的那一个(allowedMcpServers,E11;条目见 allowEntryFor);取完即关。 */
+  /**
+   * 起工具清单进程:不连其余服务器,只放行被点开的那一个(allowedMcpServers,E11;条目见 allowEntryFor);取完即关。
+   * r249b(接口 3.2):进程在工作区里起、会读 .mcp.json —— 名单读不全时不起(读不出的那份里可能有同名的仓库服务器);
+   * 否则未批准、已拒绝的名字放进命令行层 disabledMcpjsonServers(按启动命令放行时,命令相同的未批准服务器也不起)。
+   */
   async function probeTools(ws, name, deadline, allow) {
+    const mj = await d.mcpjsonLaunch(ws);
+    if (mj.noMcp) throw new CatalogError('MCP_NOT_APPROVED', notApprovedBody('unreadable').error);
     const release = await toolsLimiter.acquire(deadline).catch((e) => {
       throw e.code === 'CLI_TIMEOUT' ? timeoutError(d.toolsTimeoutMs) : e;
     });
@@ -873,7 +883,7 @@ export function createNativeCatalog(overrides = {}) {
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
       const run = launch({
         cli, cwd: ws, settingSources: ['user', 'project', 'local'],
-        settings: await probeSettings({ allowedMcpServers: [allow] }), noMcp: false,
+        settings: await probeSettings({ allowedMcpServers: [allow], ...(mj.off.length ? { disabledMcpjsonServers: mj.off } : {}) }), noMcp: false,
       });
       try {
         await awaitHandshake(run, deadline, d.toolsTimeoutMs);
@@ -935,6 +945,7 @@ export function createNativeCatalog(overrides = {}) {
     if (cwd === undefined || cwd === null || cwd === '') throw new CatalogError('INVALID_INPUT', '缺少工作区路径(cwd)');
     const c = await checkCwd(cwd);
     if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
+    if (!(await d.isTrusted(c.cwd))) throw notTrustedError(c.cwd); // r249a:未信任不读工具清单(会起 MCP 服务器)
     const key = `${c.cwd}${KEY_SEP}${name}`;
     const cached = toolsCache.get(key);
     if (cached && !refresh && !cached.expired && d.now() - cached.at < d.toolsTtlMs) {
@@ -1247,6 +1258,7 @@ export function createNativeCatalog(overrides = {}) {
       const c = await raceTimeout(checkCwd(cwd), deadline - d.now());
       if (c === TIMEOUT) throw toggleTimeoutError();
       if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
+      if (!(await d.isTrusted(c.cwd))) throw notTrustedError(c.cwd); // r249a:未信任不能启停
       if (typeof enabled !== 'boolean') throw new CatalogError('INVALID_INPUT', 'enabled 必须是 true 或 false');
       if (await raceTimeout(prevTurn, deadline - d.now()) === TIMEOUT) throw toggleTimeoutError();
       ws = c.cwd;
@@ -1288,6 +1300,16 @@ export function createNativeCatalog(overrides = {}) {
     const c = await checkCwd(cwd);
     if (!c.cwd) throw new CatalogError('INVALID_INPUT', '工作区路径不可用');
     const ws = c.cwd;
+    // r249a:未信任时只读 .mcp.json 列名字(state:untrusted),不读运行状态、不起进程。r249b:名单改由 mcpjson-approval 的
+    // readMcpjsonList 读(工作区起逐级向上、去 BOM、严格解析),与判定、提示行共用一份;解析不了的文件列在 unparsable,超过上限或读取出错的列在 unreadable。
+    if (!(await d.isTrusted(ws))) {
+      let list = { names: [], unparsable: [], unreadable: [] };
+      try { list = await readMcpjsonList(ws); } catch { /* 读不出:空名单 */ }
+      return {
+        cwd: ws, live: false, disabled: [], servers: [], error: null, workspaceTrusted: false,
+        mcpjson: { servers: list.names.map((name) => ({ name, state: 'untrusted' })), unparsable: list.unparsable, unreadable: list.unreadable },
+      };
+    }
     const [store, live] = await Promise.all([
       storeWithin(ws, d.stateTimeoutMs).then((s) => (s === TIMEOUT ? { unreadable: true } : s), () => ({ unreadable: true })),
       liveServerStatus(ws, typeof sessionId === 'string' && sessionId ? sessionId : null),

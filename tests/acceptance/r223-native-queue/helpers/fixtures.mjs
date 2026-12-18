@@ -8,6 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const WORKTREE = path.resolve(suiteDir, '..', '..', '..');
@@ -52,6 +53,7 @@ export function seedSession(tag, opt = {}) {
   const marker = `R223H${tag}`;
   const cwd = path.join(fs.realpathSync(os.tmpdir()), `r223-ws-${tag}`);
   fs.mkdirSync(cwd, { recursive: true });
+  pretrustWorkspace(homeDir(), cwd); // r249c:工作区登记为已信任(后端已在运行,假命令行的 workspace-trust 读这份记录)
   fs.appendFileSync(wsListPath(), `${cwd}\n`);
   fs.writeFileSync(path.join(cwd, 'note.txt'), 'v0\n');
   const base = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: sid, version: '2.1.334', gitBranch: '' };

@@ -40,6 +40,8 @@ import pickerRoutes from './routes/picker.js';
 import permissionsRoutes from './routes/permissions.js';
 import filesRoutes from './routes/files.js';
 import remoteControlRoutes from './routes/remote-control.js';
+import workspaceTrustRoutes from './routes/workspace-trust.js';
+import { ensureTrustInit } from './services/workspace-trust.js';
 import prefsRoutes, { readXsEnabledSync } from './routes/prefs.js';
 import cliCheckRoutes from './routes/cli-check.js';
 import permissionCheckRoutes from './routes/permission-check.js';
@@ -509,6 +511,7 @@ app.use('/api', pickerRoutes);
 app.use('/api', permissionsRoutes);
 app.use('/api', filesRoutes);
 app.use('/api', remoteControlRoutes);
+app.use('/api', workspaceTrustRoutes); // r249a 信任此工作区
 app.use('/api', prefsRoutes);
 app.use('/api', cliCheckRoutes);
 app.use('/api', permissionCheckRoutes);
@@ -857,6 +860,9 @@ if (existsSync(clientDist)) {
 }
 
 // HTTP + WebSocket server
+// r249a:信任记录与快照在开始接请求之前就绪(快照只拍「这次启动之前」侧栏已有的工作区)。快照与落盘只在这里做:
+// 判定路径只读记录文件,文件不在按空表(载入服务端模块做判定的单测、脚本不在数据目录里写记录文件)。
+await ensureTrustInit();
 const server = createServer(app);
 // Gate the WS handshake with the same rule as the HTTP API: local + no-password
 // pass; external clients need a valid cookie token. Without this an

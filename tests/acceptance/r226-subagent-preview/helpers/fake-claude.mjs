@@ -5,6 +5,7 @@
 //   { "form": "sub-img" | "sub-mcp" | "sub-bash" | "sub-text" }  派一个子代理,子代理调一个工具(见 subSpec)、说一段正文(事件都带 parent_tool_use_id),并写好子代理记录文件
 //   { "form": "normal", "text": "..." }
 // 图片文件:工作目录下 r226-shot.png(不存在就写一个 1x1 的 PNG)。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

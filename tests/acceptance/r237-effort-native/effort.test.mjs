@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   PROJECTS, SETTINGS, upstream, startUpstream, newCtx, sendAndWait, chat, waitReply, pidOrFail, bgAlive, mk, sleep, envFail,
-  firstReqWith, reqsFrom, readSettingsBytes,
+  firstReqWith, reqsFrom, readSettingsBytes, trust,
 } from './helpers.mjs';
 
 let up;
@@ -125,6 +125,7 @@ describe('行为8 强度变了且工作区也换了:换新进程、带新强度'
     r.pid1 = pidOrFail(ctx);
     const ws2 = path.join(path.dirname(ctx.workspace), `${path.basename(ctx.workspace)}-moved`);
     fs.mkdirSync(ws2, { recursive: true });
+    trust(ws2); // r249c:换到的工作区同样登记为已信任
     ctx.workspace = ws2; // 同一会话编号,换工作区
     await sendAndWait(ctx, `${m2} 第二条(换了工作区)`, m2, { effort: 'low' });
     r.pid2 = pidOrFail(ctx);

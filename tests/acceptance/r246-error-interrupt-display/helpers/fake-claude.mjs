@@ -9,6 +9,7 @@
 //   /compact   system compact_boundary → result(success, 空串)
 //   其他       一条助手文字(R246OK ...)+ result(success)
 // 工作目录名含 cgui-title- 的调用是应用起标题用的,立刻回一个短标题。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

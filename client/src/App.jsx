@@ -1,5 +1,6 @@
 import React, { startTransition, useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
+import { ensureWorkspaceTrusted, resendAfterWorkspaceTrust } from './utils/workspaceTrust'; // r249a
 
 // Stable empty array reference for zustand selectors — prevents React error
 // #185 (Maximum update depth exceeded) caused by returning fresh `[]` on
@@ -2259,11 +2260,13 @@ function HomeState({ tabIndex = 0 }) {
     setProjOpen(false);
     if (restoreFocus) requestAnimationFrame(() => projTriggerRef.current?.focus());
   };
-  const selectProjectIndex = (index) => {
+  const selectProjectIndex = async (index) => {
     const selected = recent[index];
     if (!selected) return;
-    setChosenHash(selected.hash);
     closeProjectListbox(true);
+    // r249a:未信任的工作区先确认;取消则选择不变
+    if (!(await ensureWorkspaceTrusted(selected.path))) return;
+    setChosenHash(selected.hash);
   };
   const onProjectListboxKeyDown = (event) => {
     const action = listboxKeyAction(event.key, activeProjectIndex, recent.length);
@@ -6018,10 +6021,24 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // 其它发送 xsFields 为 null,请求体与改动前逐字相同。
           ...(xsFields || {}),
         }),
-      });
+        // r249a:工作区未信任(403)→ 弹框;点「信任」后用同一请求体(同一 clientTurnId)重发,下面读的是重发的应答。普通发送不带
+        // 跨会话凭据,重发的请求体 JSON.stringify(_chatReq.body) 与上面逐字相同;点卡片发出的那条带一次性凭据,不重发,按下面
+        // 「点卡片的被拒」既有处理收尾。
+      }).then((first) => resendAfterWorkspaceTrust(first, _chatReq.body?.cwd, opts.xsProcess ? null : () => fetch('/api/chat', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(_chatReq.body),
+      })));
       const respJson = await res.json();
       // r216:这条消息已被一次回退判定为「本来就不在会话记录里」并登记撤回,服务端没交给命令行 —— 同交付门拦下的那种,静默收尾。
       if (res.status === 409 && respJson.code === 'CHAT_MESSAGE_WITHDRAWN') return;
+      // r249a:仍是未信任(用户在弹框里取消)→ 没发出:撤掉气泡、原文放回输入框,走既有 finally 收尾。点卡片那条走下面的既有处理。
+      if (res.status === 403 && respJson?.code === 'WORKSPACE_NOT_TRUSTED' && !opts.xsProcess) {
+        if (userMsgUuid) {
+          setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
+          dropStashedUserBubble(sessionQueueKey, userMsgUuid);
+        }
+        window.dispatchEvent(new CustomEvent('cgui:restore-input', { detail: { text: prompt, sessionId: sid || null } }));
+        return;
+      }
       // r217(接口 3.2、3.3):带回退点启动的进程在吐出任何事件之前就退出 → 500 CHAT_START_FAILED 带 rewindCleared(发送流接不上,
       // 流里那一行到不了)。与流里收到 cgui_rewind_cleared 同一份处理,不另画启动失败提示;走既有 finally 收尾。
       if (res.status === 500 && respJson.code === 'CHAT_START_FAILED' && respJson.rewindCleared) { await applyRewindCleared(respJson.rewindCleared.sessionId); return; }

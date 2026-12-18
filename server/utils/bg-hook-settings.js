@@ -1,6 +1,6 @@
 // r241(NAT-8b):后台代理(`claude --bg`)经 `--settings` 挂的权限钩子配置,与「接受编辑」档派发前的钩子开关检查。
 // 只依赖 node 内置模块、不 import 路由,单测直接引用(tests/unit/check-r241-bg-hook.mjs)。
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFile, writeFile, mkdir, rename, unlink } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 
@@ -33,27 +33,34 @@ function shellQuote(s, platform) {
  * 文件按内容取名:同名即同内容。不同档位、端口、node 与脚本路径各用各的文件,并发派发、多个 cc-gui 实例互不覆盖
  * (共用一个文件时,后一次派发会把前一个还没读到配置的代理换成别的档位的钩子)。
  */
-export function bgHookSettings({ mode, port, node, script, waitMs, dir, platform = process.platform }) {
+// r249b:disabledMcpjsonServers(工作区 .mcp.json 里未批准、已拒绝的服务器名)非空时并进同一个设置对象,文件名随内容变;为空时内容与改动前逐字相同。
+// 只去掉非字符串:空字符串也是 .mcp.json 里合法的服务器名,与会话、/context 一致照样拦(安全审计建议 2)。
+export function bgHookSettings({ mode, port, node, script, waitMs, dir, platform = process.platform, disabledMcpjsonServers = [] }) {
   const command = `${shellQuote(node, platform)} ${shellQuote(script, platform)} ${Number(port) || 6677} ${bgHookWaitMs(waitMs)} || exit 2`;
   const entry = { type: 'command', command, timeout: BG_HOOK_TIMEOUT_S };
   const withPermissionRequest = mode !== 'acceptEdits';
   const hooks = { PreToolUse: [{ matcher: 'Bash|PowerShell', hooks: [entry] }] };
   if (withPermissionRequest) hooks.PermissionRequest = [{ matcher: '*', hooks: [entry] }];
-  const text = JSON.stringify({ hooks }, null, 2);
+  const off = Array.isArray(disabledMcpjsonServers) ? disabledMcpjsonServers.filter((n) => typeof n === 'string') : [];
+  const text = JSON.stringify({ hooks, ...(off.length ? { disabledMcpjsonServers: off } : {}) }, null, 2);
   const digest = createHash('sha256').update(text).digest('hex').slice(0, 16);
   return { file: join(dir, `bg-hook-${withPermissionRequest ? 'permissionrequest' : 'pretooluse'}-${digest}.settings.json`), text };
 }
 
-/** 落盘 bgHookSettings 的结果。已有同名文件且内容相同就不重写(重写会先截断,正在启动的代理可能读到半截);否则写临时文件再改名。 */
+/**
+ * 落盘 bgHookSettings 的结果。已有同名文件且内容相同就不重写(重写会先截断,正在启动的代理可能读到半截);否则写临时文件再改名。
+ * r249b(安全审计建议 1):文件可能带 MCP 拦截名单,临时文件独占创建(wx)、权限 0600,名字带随机数(同一毫秒并发派发不撞名);
+ * 写不出时抛错,调用方取消派发、不起命令行。
+ */
 export async function writeBgHookSettings({ file, text }) {
   await mkdir(dirname(file), { recursive: true });
   try { if (await readFile(file, 'utf-8') === text) return file; } catch { /* 不存在或读不了:重写 */ }
-  const tmp = `${file}.${process.pid}-${Date.now()}.tmp`;
+  const tmp = `${file}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`;
   try {
-    await writeFile(tmp, text, 'utf-8');
+    await writeFile(tmp, text, { encoding: 'utf-8', flag: 'wx', mode: 0o600 });
     await rename(tmp, file);
   } catch (e) {
-    await unlink(tmp).catch(() => {});
+    if (e?.code !== 'EEXIST') await unlink(tmp).catch(() => {}); // EEXIST:那份文件不是这次建的,不删
     throw e;
   }
   return file;

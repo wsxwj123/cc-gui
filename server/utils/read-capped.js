@@ -39,11 +39,17 @@ const fileError = (code) => Object.assign(new Error(code === 'EFBIG' ? '文件�
 function checkCapArgs(maxBytes, st) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new TypeError('maxBytes 必须是非负整数');
   if (!st) return;
-  if (!st.isFile()) throw fileError('ENOTREG');
+  // isDirectory:调用方据此分开「是目录」与命名管道、设备、套接字等(r249b:.mcp.json 名单前者按没有这份文件、后者按读不全)
+  if (!st.isFile()) throw Object.assign(fileError('ENOTREG'), { isDirectory: st.isDirectory() });
   if (st.size > maxBytes) throw fileError('EFBIG');
 }
 
 export async function readRegularFileCapped(file, maxBytes) {
+  return (await readRegularFileCappedBuffer(file, maxBytes)).toString('utf-8');
+}
+
+/** 同 readRegularFileCapped,返回原始字节(r249b:.mcp.json 名单按严格 UTF-8 解码,认出不是有效 UTF-8 的文件)。 */
+export async function readRegularFileCappedBuffer(file, maxBytes) {
   checkCapArgs(maxBytes);
   const fh = await fsp.open(file, OPEN_FLAGS);
   try {
@@ -60,7 +66,7 @@ export async function readRegularFileCapped(file, maxBytes) {
       total += bytesRead;
     }
     if (total > maxBytes) throw fileError('EFBIG');
-    return Buffer.concat(chunks, total).toString('utf-8');
+    return Buffer.concat(chunks, total);
   } finally { await fh.close(); }
 }
 

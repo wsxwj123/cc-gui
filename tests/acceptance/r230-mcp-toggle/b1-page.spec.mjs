@@ -6,6 +6,7 @@ import {
   HOME, P_NAME, api, sleep, uniq, readJson, waitFor, cli, mkWs, stdioSrv, setDisabled, disabledOf, addLocalServer,
   editClaudeJson, fakeHistory, statusOf, put,
 } from './helpers/lib.mjs';
+import { approveMcpServers } from '../pretrust.mjs';
 import { boot, openPanel, openToolsTab, openSessionBySearch, cardOf, toggleOf, waitPluginCard, openEditAndViewTools, bodyText, NO_WS_HINT } from './helpers/ui.mjs';
 
 const h = { home: HOME, claudeJson: path.join(HOME, '.claude.json'), work: path.join(HOME, 'work'), configDir: null };
@@ -95,6 +96,7 @@ test('行为7b 插件带的服务器:没有运行中会话的工作区关开关,
 test('行为8 工作区 .mcp.json 与 local 范围的服务器单独成卡(带「项目」「本地」小标),各有开关,关与开都落进命令行配置', async ({ page }) => {
   const ws = mkWs(h, 'jia');
   put(path.join(ws, '.mcp.json'), { mcpServers: { q08: stdioSrv('q08') } });
+  approveMcpServers(ws, ['q08']); // r249b:.mcp.json 里的服务器要批准才能启用(登记到工作区根的 .claude/settings.local.json)
   addLocalServer(h.claudeJson, ws, 'l08', stdioSrv('l08'));
   const m = mark('H'); fakeHistory(h, ws, m);
   await openPanel(page, m);

@@ -18,7 +18,21 @@
 //   · 换行:cmd 在换行处截断整条命令行,后面的内容变成"下一条命令"。多行文本不得当 argv 传
 //     (chat.js:2683 对 BTW_SYSTEM_REMINDER 已焊死成单行)。
 //
-// 纯函数(export 仅为可单测);不改写调用方的 opts 对象。
+import path from 'node:path';
+
+// cmd.exe 的绝对路径(r249a 安全审查重要 3):Windows 上按裸名起程序会先查工作目录,以未信任目录为工作目录起的进程(信任探测)
+// 若按裸名起 cmd.exe,目录里放一个 cmd.exe 就会被执行。ComSpec 是带盘符的绝对路径、文件名是 cmd.exe 时用它,否则用
+// %SystemRoot%\System32\cmd.exe(SystemRoot 不可用时 C:\Windows,与 routes/terminal.js 内置终端的回退写法一致;那一行被
+// check-r111-win-review-375 按原文核对,未改成调用这里)。只认带盘符的绝对路径:不带盘符的 \Windows\… 跟着当前盘符走。
+const DRIVE_ABS = /^[A-Za-z]:[\\/]/;
+export function cmdExePath(env = process.env) {
+  const spec = env.ComSpec || env.COMSPEC;
+  if (typeof spec === 'string' && DRIVE_ABS.test(spec) && path.win32.basename(spec).toLowerCase() === 'cmd.exe') return spec;
+  const root = env.SystemRoot || env.SYSTEMROOT;
+  return path.win32.join(typeof root === 'string' && DRIVE_ABS.test(root) ? root : 'C:\\Windows', 'System32', 'cmd.exe');
+}
+
+// 除了按 cmdExePath() 读环境定位 cmd.exe,是纯函数(export 仅为可单测);不改写调用方的 opts 对象。
 export function winCmdSpawnSpec(resolved, args = [], opts = {}) {
   // 反斜杠只在**紧邻引号**时才有转义含义(CRT / CommandLineToArgvW:2N 个 `\` + `"` = N 个 `\`
   // 加引号开关,2N+1 个 `\` + `"` = N 个 `\` 加一个字面引号)。所以要翻倍的反斜杠有两处:
@@ -30,7 +44,7 @@ export function winCmdSpawnSpec(resolved, args = [], opts = {}) {
   const q = (a) => `"${String(a).replace(/(\\*)"/g, '$1$1""').replace(/(\\+)$/, '$1$1')}"`;
   const line = [resolved, ...(Array.isArray(args) ? args : [])].map(q).join(' ');
   return {
-    file: 'cmd.exe',
+    file: cmdExePath(),
     args: ['/d', '/s', '/c', `"${line}"`],
     opts: { ...(opts || {}), windowsVerbatimArguments: true },
   };

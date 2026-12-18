@@ -33,6 +33,22 @@ fs.writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${path.join(SUITE
 fs.chmodSync(shim, 0o755);
 fs.writeFileSync(path.join(ctl, 'mode'), 'exit');
 
+// r249c:后端第一次启动之前,在隔离家目录里为工作区 proj 落一条会话记录——后端把「首次启动时已有会话记录的工作目录」算作已在 CC-GUI 用过(= 已信任);
+// 假命令行版本 2.1.257 低于 2.1.341,后端不会去问命令行,只认这一条(接口文件 r249a 第 1 节「已用过」)。
+{
+  const sid = '0a8c0000-0000-4000-8000-000000000013';
+  const pdir = path.join(home, '.claude', 'projects', proj.replace(/[^A-Za-z0-9]/g, '-'));
+  fs.mkdirSync(pdir, { recursive: true });
+  const base = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd: proj, sessionId: sid, version: '2.1.257', gitBranch: '' };
+  const rows = [
+    { type: 'summary', summary: 'Q8-13 夹具', leafUuid: `${sid}-a1` },
+    { ...base, type: 'user', uuid: `${sid}-u0`, parentUuid: null, timestamp: '2026-10-01T08:00:00.000Z', message: { role: 'user', content: 'Q8-13 夹具' } },
+    { ...base, type: 'assistant', uuid: `${sid}-a1`, parentUuid: `${sid}-u0`, timestamp: '2026-10-01T08:00:01.000Z', requestId: 'req_q813',
+      message: { id: 'msg_q813', type: 'message', role: 'assistant', model: 'q8-chat', content: [{ type: 'text', text: '旧回复' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } } },
+  ];
+  fs.writeFileSync(path.join(pdir, `${sid}.jsonl`), `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+}
+
 const env = { ...process.env };
 for (const k of Object.keys(env)) if (/^ANTHROPIC_|^CLAUDE_CODE_OAUTH_TOKEN$/.test(k)) delete env[k];
 Object.assign(env, {

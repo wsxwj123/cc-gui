@@ -21,6 +21,7 @@ import { join } from 'node:path';
 import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { registerR151bSdkStub } from './helpers/r151b-sdk-stub.mjs';
+import { pretrustInProcess } from './helpers/pretrust.mjs';
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'cgui-r151c-auto-')));
 const HOME = join(TMP, 'home'); const BIN = join(TMP, 'bin'); const WORK = join(TMP, 'work'); const WORK5 = join(TMP, 'work5');
@@ -66,6 +67,7 @@ const { clients } = await import('../../server/broadcast.js');
 const ws = [];
 clients.add({ readyState: 1, send: (s) => ws.push({ ...JSON.parse(s), at: Date.now() }) });
 const chat = await import('../../server/routes/chat.js');
+await pretrustInProcess([WORK, WORK5]); // r249a:夹具工作区预先信任(起命令行要求工作区已信任)
 const xs = await import('../../server/services/xsession.js');
 const store = await import('../../server/services/xsession-store.js');
 const prefsMod = await import('../../server/routes/prefs.js');
@@ -267,6 +269,7 @@ try {
   eq((await msgById(s7.id)).heldReason, 'wake-failed', '不自动重试;结束通知后到也不改判');
   const WORK7 = join(TMP, 'work7');
   mkdirSync(WORK7);
+  await pretrustInProcess(WORK7); // r249a:夹具工作区预先信任
   const S7 = mk('发送方 S7'); const T7b = mk('目标 T7b 进不了目录');
   await userTurn(S7);
   await waitIdle(S7);

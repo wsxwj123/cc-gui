@@ -87,18 +87,22 @@ export function forEachLineNL(readable, onLine) {
  * @param {number} [options.skip] - Skip first N lines
  * @param {AbortSignal} [options.signal] - r168:中止即停读、关文件,以 AbortError 拒绝(不给半截
  *   结果,免得调用方当成完整文件);不传 = 旧行为逐字不变
+ * @param {boolean} [options.regularOnly] - r249d:只读普通文件(见 openRegularStream);不传 = 旧行为逐字不变
  * @returns {Promise<object[]>}
  */
-export async function parseJsonl(filePath, { limit, skip, signal } = {}) {
+export async function parseJsonl(filePath, { limit, skip, signal, regularOnly = false } = {}) {
   // r168:请求方在开读前就已断开 → 不开文件。
   if (signal?.aborted) throw readAbortedError();
   const results = [];
   let lineNum = 0;
-  const input = createReadStream(filePath, { encoding: 'utf-8' });
+  const input = regularOnly ? await openRegularStream(filePath) : createReadStream(filePath, { encoding: 'utf-8' });
+  if (!input) return results; // regularOnly 下的空文件
   // 提前收工(limit / 中止)都要销毁流 = 关 fd:listProjects 每次请求要跑几百到几千次(每个 jsonl 一次),
   // 早收工不关 fd 必然 EMFILE(实测 readline 的 close 不关流,300 次早关 = 300 个常开 fd)。销毁后流若补发
   // 'error',无人处理会直接掀翻进程,因此挂一个空 handler 吞掉;真正的读取错误由 forEachLineNL 转成 reject。
   input.on('error', () => {});
+  // regularOnly 是异步打开:打开期间被中止 → 销毁流(关句柄)后拒绝。默认读法同步建流,走不到这里。
+  if (signal?.aborted) { input.destroy(); throw readAbortedError(); }
   // r168:中止 = 销毁流;forEachLineNL 随之收工,下面按 aborted 拒绝。
   let aborted = false;
   const onAbort = () => {
@@ -132,6 +136,27 @@ export async function parseJsonl(filePath, { limit, skip, signal } = {}) {
 
 function readAbortedError() {
   return Object.assign(new Error('jsonl read aborted'), { name: 'AbortError', code: 'ABORT_ERR' });
+}
+
+// r249d:parseJsonl 的 regularOnly。会话目录里可能有命名管道、指向设备文件的链接:阻塞方式打开命名管道会一直等写端(占住线程池
+// 线程,调用方的 await 永不返回;后端启动时的信任快照曾因此不监听端口),设备文件可能读不完。所以非阻塞打开,在同一个句柄上取文件
+// 信息:不是普通文件 → 关句柄、抛 code 'EISDIR'(目录)或 'ENOTREG'(命名管道、设备文件、套接字等),一个字节都不读;是普通文件
+// → 只读到打开时的长度(边写边长的文件也有尽头)。空文件返回 null(没有可读的行)。返回的流关闭时一并关句柄。
+async function openRegularStream(filePath) {
+  const fh = await open(filePath, constants.O_RDONLY | (constants.O_NONBLOCK || 0));
+  let st;
+  try {
+    st = await fh.stat();
+  } catch (err) {
+    await fh.close().catch(() => {});
+    throw err;
+  }
+  if (!st.isFile() || st.size === 0) {
+    await fh.close().catch(() => {});
+    if (st.isFile()) return null;
+    throw Object.assign(new Error('parseJsonl: not a regular file'), { code: st.isDirectory() ? 'EISDIR' : 'ENOTREG' });
+  }
+  return fh.createReadStream({ encoding: 'utf-8', start: 0, end: st.size - 1 });
 }
 
 /**

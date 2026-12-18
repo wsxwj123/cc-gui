@@ -7,7 +7,12 @@ import { readFile, readdir, access } from 'node:fs/promises';
 import { forEachLineNL } from '../utils/jsonl-parser.js';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { query, AbortError } from '@anthropic-ai/claude-agent-sdk';
+import { query as sdkQuery, AbortError } from '@anthropic-ai/claude-agent-sdk';
+import { cliQuery, cliSpawnOptions } from '../services/launch-gate.js';
+import { mcpjsonLaunch } from '../services/mcpjson-approval.js'; // r249b
+// r249a:开发包会话经 cliQuery 把关(未信任工作区不起进程);保留本文件对开发包的导入,单测的开发包替身照常生效。
+const query = (p) => cliQuery(p, sdkQuery);
+import { workspaceTrustGate, isWorkspaceTrusted } from '../services/workspace-trust.js';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, readFirstRealUserText, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence } from '../services/session-reader.js';
 import { dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
@@ -179,7 +184,9 @@ const MAX_EARLY_LINES = 5000;
 // Windows(cmd.exe /c 分支)专用:把内联 JSON 参数落成临时文件、改传路径。cmd.exe 会重
 // 解析参数里的双引号(它不认 MSVCRT 的 \" 转义),内联 JSON 必被打碎。--settings 与
 // --mcp-config 都接受"文件路径或 JSON 字符串",落盘即绕开。文件由调用方在进程退出后删。
-function jsonArgsToTempFiles(args) {
+// r249b(安全审计建议 4):落盘失败不再退回内联传参(内联时名字里的 %VAR% 会被 cmd.exe 展开,拦截名单对不上实际名字),
+// 改为删掉这次已写出的文件、抛 CLI_SETTINGS_WRITE_FAILED,命令行不起;文件独占创建、0600。opts.dir、opts.write 只供单测注入。
+export function jsonArgsToTempFiles(args, { dir = tmpdir(), write } = {}) {
   let next = args;
   const tempFiles = [];
   for (const flag of ['--settings', '--mcp-config']) {
@@ -187,16 +194,45 @@ function jsonArgsToTempFiles(args) {
     if (idx === -1 || idx + 1 >= next.length) continue;
     const val = next[idx + 1];
     if (typeof val !== 'string' || !val.trim().startsWith('{')) continue; // 已是路径
-    try {
-      const f = pathJoin(tmpdir(), `cgui-${flag.slice(2)}-${process.pid}-${Math.round(process.hrtime()[1])}.json`);
-      writeFileSync(f, val, 'utf8');
-      if (next === args) next = args.slice();
-      next[idx + 1] = f;
-      tempFiles.push(f);
-    } catch { /* 落盘失败就保持内联,不因临时文件问题阻断 spawn */ }
+    let f;
+    try { f = writePrivateFileSync(pathJoin(dir, tempSettingsName(flag.slice(2))), val, write); } catch (e) {
+      for (const t of tempFiles) { try { unlinkSync(t); } catch {} }
+      throw settingsWriteError(e, '命令行参数的临时文件');
+    }
+    if (next === args) next = args.slice();
+    next[idx + 1] = f;
+    tempFiles.push(f);
   }
   return { args: next, tempFiles };
 }
+// r249b(接口 3.3,安全审计建议 1):起命令行用的临时设置文件。独占创建(wx:同名已存在即失败,不跟随别人在共享临时目录里
+// 预先放好的链接)、权限 0600;写不出抛错,写了一半的文件删掉(EEXIST 时那份文件不是这次建的,不删)。write 可注入只为单测模拟写失败。
+function writePrivateFileSync(file, text, write = writeFileSync) {
+  try { write(file, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 }); } catch (e) {
+    if (e?.code !== 'EEXIST') { try { unlinkSync(file); } catch { /* 没建出来 */ } }
+    throw e;
+  }
+  return file;
+}
+const tempSettingsName = (tag) => `cgui-${tag}-${process.pid}-${randomUUID()}.json`;
+const settingsWriteError = (e, what = '带 MCP 拦截名单的临时设置文件') => Object.assign(
+  new Error(`${what}写入失败(${e?.code || 'Error'}),未启动命令行`), { code: 'CLI_SETTINGS_WRITE_FAILED' });
+
+/**
+ * r249b(接口 3.3):冷启动的命令行层设置(压缩联动 + .mcp.json 拦截名单,合成一个 --settings)落成临时文件 → { file, error }。
+ * 两样都没有 → 不写。写不出时:带拦截名单 → error(调用方不起命令行,走起进程失败的报错与清理,兼容键随进程一起不留);
+ * 只有压缩联动 → error 为 null,照旧不带这份设置起。opts.dir、opts.write 只供单测注入。
+ */
+export function writeSessionSettingsLayer({ acw = null, mcpjsonLayer = null } = {}, { dir = tmpdir(), write } = {}) {
+  const cliLayer = (acw || mcpjsonLayer) ? { ...acw, ...mcpjsonLayer } : null;
+  if (!cliLayer) return { file: null, error: null };
+  try {
+    return { file: writePrivateFileSync(pathJoin(dir, tempSettingsName('acw')), JSON.stringify(cliLayer), write), error: null };
+  } catch (e) {
+    return { file: null, error: mcpjsonLayer ? settingsWriteError(e) : null };
+  }
+}
+
 // 模型名白名单:一次性 spawn(title/context/compact)把 model 当 `--model <v>` 参数传,
 // Windows 走 cmd.exe /c。r110 后每个 token 各自带引号(winCmdSpawnSpec),`x&calc` 里的 `&`
 // 已落在引号内不被 cmd 解释,本白名单降级为纵深防御:合法模型名只含 [\w.:\-\[\]/],不匹配
@@ -397,6 +433,7 @@ export function resolveCompactWindowSettings(model) {
 // cmd.exe;Node 出于安全也拒绝直接跑 .cmd)→ cmd.exe /c 包一层,并把超长的
 // --settings inline JSON 落临时文件传路径(避开 cmd.exe 对 JSON 引号的破坏)。
 export function claudeSpawn(args, opts) {
+  opts = cliSpawnOptions(opts); // r249a:工作目录须已信任或属 CC-GUI 自有目录;没给工作目录的放到 CC-GUI 自有空目录
   const resolved = resolveClaude()?.path || null;
   if (process.platform === 'win32') {
     if (spawnViaCmdExe(resolved)) {
@@ -2147,7 +2184,7 @@ function readSettingsSplit() {
   return settingsSplitCache;
 }
 
-export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm }) { // export 仅为可单测
+export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone }) { // export 仅为可单测
   const { nonPerm, perm } = readSettingsSplit();
   if (lastPermFp === null) lastPermFp = perm;              // 首次调用建基线,不推进代数
   else if (perm !== lastPermFp) {
@@ -2206,6 +2243,11 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
     // r151c:挂着 sessionOptions(跨会话总开关开)时冷启的进程带会话工具 —— 只在挂着时出现,关时键与改动前逐字相同;
     // 开关翻转后该会话下一条消息换新进程(带不带工具在 spawn 时定死)。
     ...(runtimeHooks.sessionOptions ? { xs: 1 } : {}),
+    // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器名(排序后),冷启时放进命令行层 disabledMcpjsonServers(进程起时定死)。
+    // 批准状态变了,下一条消息算出的键不同:空闲的常驻进程关掉、按新名单另起。名单为空时不出现(键与改动前逐字相同)。
+    ...(Array.isArray(mjOff) && mjOff.length ? { mjOff } : {}),
+    // r249b:名单读不全时整个工作区不起任何 MCP 服务器;这个状态变了也要另起进程。为 false 时不出现。
+    ...(mjNone ? { mjNone: 1 } : {}),
     // r230:这个工作区的 MCP 代数(按工作区停用 / 启用 MCP 服务器后加一);必须排在最后,为 0 时不出现(见 withMcpWsEpoch)。
     ...(mcpWs ? { mcpWs } : {}),
   });
@@ -2929,6 +2971,12 @@ async function handleChatPost(req, res) {
     });
   }
 
+  // r249a:工作区未信任 → 403(在回合登记、建会话、写 .cgui-meta.json、起进程之前;被拒的 clientTurnId 没有登记,信任后可原样重发)。
+  {
+    const deny = await workspaceTrustGate(workingDir);
+    if (deny) return res.status(deny.status).json(deny.body);
+  }
+
   // r196:页面的后台排空(不在任何窗格里的会话,这一轮结束后自动发出排队消息)才带 queuedDrain:true;不带时下面两处行为不变。
   // 带它时:①会话文件不在 → 404,不起进程、不留回合记录(放在回合记录之前),免得命令行对不存在的会话另起一个新会话。
   // 查法用 session-reader.findSessionFile(唯一的路径拼接闸门:先校验会话编号格式,再逐个项目目录找 <sid>.jsonl),
@@ -3123,8 +3171,16 @@ async function handleChatPost(req, res) {
   const linkedWin = resolveLinkedWindowInfo(model);
   // r237:这条消息要的思考强度;null = 「默认」(不传强度,由命令行按设置文件定)。冷启传不传 options.effort、复用时热切对账都用它。
   const wantEffort = (effort && VALID_EFFORTS.has(effort)) ? effort : null;
+  // r249b:这个工作区 .mcp.json 里未批准、已拒绝的服务器名(排序;只读文件)。进兼容键;冷启时放进命令行层设置
+  // disabledMcpjsonServers(列入的服务器不起),与压缩联动合成同一个 --settings 文件(一个进程只带一个),两样都没有时不写文件。
+  // 名单读不全(某份 .mcp.json 超过上限或读取出错)时 mcpjsonNoMcp:不起任何 MCP 服务器,写法同第一段读清单进程
+  // (strictMcpConfig 加空 mcpServers,即 --strict-mcp-config 加空配置,展开在 options 字面量里),也进兼容键。
+  const { off: mcpjsonOff, noMcp: mcpjsonNoMcp } = await mcpjsonLaunch(workingDir);
+  const mcpjsonLayer = mcpjsonOff.length ? { disabledMcpjsonServers: mcpjsonOff } : null;
+  const mcpjsonStrict = mcpjsonNoMcp ? { mcpServers: {}, strictMcpConfig: true } : null;
   const reuseKey = chatCompatKey({
     workingDir, appendSystemPrompt, promptSuggestions,
+    mjOff: mcpjsonOff, mjNone: mcpjsonNoMcp,
     globalRead, dirs: [...dirSet].sort(),
     maxBudgetUsd: budget,
     acw: acwSettings?.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS ?? null,
@@ -3704,6 +3760,7 @@ async function handleChatPost(req, res) {
 
   const options = {
     model,
+    ...mcpjsonStrict,
     // 新模型(Fable5/Opus4.8·4.7/Sonnet5)默认 adaptive 思考的 display 是 omitted(不回摘要),
     // GUI 就看不到思考内容。显式设 display:'summarized' 让其返回思考摘要;老模型本就 summarized,
     // 设了无副作用。摘要由旁路模型生成、不计入用户 token 计费,恒定常量对所有请求一致(不进 compatKey)。
@@ -3779,19 +3836,12 @@ async function handleChatPost(req, res) {
   if (budget) options.maxBudgetUsd = budget;
   // 自动压缩窗口联动(1M 开关/provider contextWindow):per-spawn --settings 覆盖文件。
   // extraArgs 经 SDK 透传为 CLI --settings <path>;进程随流结束,文件在 finally 清理。
-  let acwTmpFile = null;
-  {
-    const acw = acwSettings; // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)
-    if (acw) {
-      try {
-        acwTmpFile = pathJoin(tmpdir(), `cgui-acw-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
-        writeFileSync(acwTmpFile, JSON.stringify(acw), 'utf8');
-        options.extraArgs = { ...(options.extraArgs || {}), settings: acwTmpFile };
-        // (此块内别调用声明在下方的辅助 —— TDZ 抛错会被本 catch 吞掉并把
-        // acwTmpFile 置 null → finally 清理失效、每次联动冷启泄漏一个临时文件。)
-      } catch { acwTmpFile = null; }
-    }
-  }
+  const acw = acwSettings; // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)
+  // r249b(接口 3.3):文件带 .mcp.json 拦截名单却写不出时 sessionSettings.error 不为空,下面起进程处抛出:
+  // 不起命令行,走起进程失败的报错与清理。
+  const sessionSettings = writeSessionSettingsLayer({ acw, mcpjsonLayer });
+  const acwTmpFile = sessionSettings.file;
+  if (acwTmpFile) options.extraArgs = { ...(options.extraArgs || {}), settings: acwTmpFile };
   // 手动禁用的 MCP 工具:模型这一回合看不到它们(解决 paper-search crossref 噪音等)。
   const disallowedMcpTools = buildDisallowedMcpTools();
   if (disallowedMcpTools.length) options.disallowedTools = disallowedMcpTools;
@@ -3857,6 +3907,7 @@ async function handleChatPost(req, res) {
     return qq;
   };
   try {
+    if (sessionSettings.error) throw sessionSettings.error; // r249b:带拦截名单的设置文件没写出,不起命令行
     q = startQuery();
     slot.query = q;
   } catch (err) {
@@ -6421,11 +6472,18 @@ router.post('/chat/btw', async (req, res) => {
     return res.status(400).json({ error: 'sessionId 格式不合法' });
   }
   const model = safeModelArg(String(req.body?.model || '').replace(/\[1m\]/i, ''));
-  const cwd = (typeof req.body?.cwd === 'string' && req.body.cwd) ? req.body.cwd : homedir();
+  // r249a:缺 cwd 回 400,不再回落家目录(家目录未信任时会在那里起命令行)。
+  if (typeof req.body?.cwd !== 'string' || !req.body.cwd) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: 'cwd 缺失或不是字符串' });
+  const cwd = req.body.cwd;
   // r243:同 /api/chat,Windows 网络共享形态的工作目录在任何文件系统调用之前拒绝。
   if (isWindowsNetworkPath(cwd)) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });
   try { if (!statSync(cwd).isDirectory()) throw new Error('nd'); }
   catch { return res.status(400).json({ error: '工作目录无效' }); }
+  // r249a:工作区未信任 → 403,不起进程(会话进程原生回答的那条路也一并挡在这里之前)。
+  {
+    const deny = await workspaceTrustGate(cwd);
+    if (deny) return res.status(deny.status).json(deny.body);
+  }
 
   // r235:会话有可用进程(空闲或回合进行中)→ 由它原生回答(askSideQuestionNative)。不起进程,所以不过会话锁;
   // model 不用,命令行用该进程当前的模型。草稿(无 sessionId)、没有可用进程、命令行不认 side_question 时走下面的子进程做法。
@@ -6809,6 +6867,11 @@ router.get('/context/:sessionId', async (req, res) => {
   // r243(审计后定案第 1 条):Windows 网络共享形态的工作目录在下面的 stat 与起命令行之前拒绝(两者都会连到路径里的主机),
   // 响应与 /api/chat 相同。上面两处 canonicalCwd 遇这种形态只按字面归一、不碰盘。
   if (isWindowsNetworkPath(cwd)) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });
+  // r249a:工作区未信任 → 不起进程、不借会话进程,回 available:false。工作目录不存在或不是目录的不在这里判,留给下面慢路径
+  // 原有的 400 context-cwd-invalid(只 stat 目录,不读会话文件)。
+  let cwdIsDir = false;
+  try { cwdIsDir = statSync(cwd).isDirectory(); } catch { /* 不存在:走原有 400 */ }
+  if (cwdIsDir && !(await isWorkspaceTrusted(cwd))) return res.json({ available: false, reason: 'WORKSPACE_NOT_TRUSTED' });
 
   // 快路(#26 常驻进程红利):目标会话的保活进程还在(流式中或 idle)→ 直调 SDK 控制
   // 请求 getContextUsage(),毫秒返回、不 fork、不留 jsonl、不碰 TCC。
@@ -6856,10 +6919,18 @@ router.get('/context/:sessionId', async (req, res) => {
   // meta.model(jsonl 裸 id)只在客户端没传时兜底。safeModelArg 白名单不变。
   const model = safeModelArg(request.model || meta.model);
   if (model) args.push('--model', model);
+  // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器不起(命令行层设置;Windows 经 cmd.exe 时由 claudeSpawn 落成临时文件)
+  const { off: mcpjsonOff, noMcp: mcpjsonNoMcp } = await mcpjsonLaunch(cwd);
+  if (mcpjsonOff.length) args.push('--settings', JSON.stringify({ disabledMcpjsonServers: mcpjsonOff }));
+  if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'); // 名单读不全:不起任何 MCP 服务器
   let proc;
   try {
     proc = claudeSpawn(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv(), shell: false });
-  } catch { return res.status(500).json({ ok: false, code: 'context-cli-unavailable', error: '无法启动上下文计算' }); }
+  } catch (e) {
+    // r249b(接口 3.3):带拦截名单的临时设置文件写不出(Windows 经 cmd.exe 时由 claudeSpawn 落盘)→ 命令行没起,按拿不到回
+    if (e?.code === 'CLI_SETTINGS_WRITE_FAILED') return res.json({ available: false, reason: 'SETTINGS_WRITE_FAILED' });
+    return res.status(500).json({ ok: false, code: 'context-cli-unavailable', error: '无法启动上下文计算' });
+  }
   if (!proc.pid) {
     proc.on('error', () => {});
     return res.status(500).json({ ok: false, code: 'context-cli-unavailable', error: '无法启动上下文计算' });

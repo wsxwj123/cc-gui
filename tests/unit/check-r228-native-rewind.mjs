@@ -24,6 +24,8 @@ const FAKE = path.join(tmp, 'fake-claude.mjs');
 const LOG = path.join(tmp, 'fake.jsonl');
 const WS = path.join(tmp, 'ws');
 fs.mkdirSync(WS, { recursive: true });
+// r249a:起命令行前要求工作目录已信任;夹具目录是这里新建的,先记成已信任(只写 CC-GUI 自己的记录,不调真实命令行)
+await (await import('./helpers/pretrust.mjs')).pretrustInProcess(WS);
 fs.writeFileSync(FAKE, `import fs from 'node:fs';
 import readline from 'node:readline';
 const mode = process.env.R228_MODE || 'ok';

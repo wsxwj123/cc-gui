@@ -1,5 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Send, Loader2, Square, Gauge, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff } from './Icon.jsx';
+import { fetchWorkspaceTrust, onWorkspaceTrustChange, ensureWorkspaceTrusted } from '../utils/workspaceTrust'; // r249a
+import { fetchMcpjsonHint, onMcpjsonChange } from '../utils/mcpjsonApproval.js'; // r249b
 import { repairMojibake, insertTextAtCaret } from '../utils/mojibake.js';
 import { useStore, PERMISSION_MODES, openPaneSessionKeys } from '../stores/sessionStore.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';
@@ -426,6 +428,44 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   // @ 引用面板的上下文:优先本窗格会话,回落全局选中项目(per-pane 不串扰)。
   // 两个选择器各自只返回字符串(不返回对象),避免 zustand 新引用重渲。
   const atCwd = useStore((s) => (((s.paneSessions || []).find((x) => x?.sessionId && x.sessionId === sessionId) || s.selectedSession)?.projectPath || s.selectedProject?.path || ''));
+  // r249a:未信任工作区里的已有会话:输入框上方一行提示 +「信任此工作区」按钮,信任后提示消失。
+  const [wsUntrusted, setWsUntrusted] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    const check = () => {
+      if (!sessionId || !atCwd) { setWsUntrusted(false); return; }
+      fetchWorkspaceTrust(atCwd).then((info) => { if (alive) setWsUntrusted(!!info && !info.trusted); });
+    };
+    check();
+    const off = onWorkspaceTrustChange(check);
+    return () => { alive = false; off(); };
+  }, [sessionId, atCwd]);
+  // r249b:工作区 .mcp.json 有未批准或解析不了的服务器:输入框上方一行提示。按本窗格会话的工作区读(分屏各格各读各的);
+  // 信任状态变了、面板里批准 / 拒绝 / 撤销之后重读。只采纳最后一次读取,工作区未信任时服务端不给名单、不出这一行。
+  const [mcpjsonHint, setMcpjsonHint] = useState('');
+  useEffect(() => {
+    let alive = true;
+    let seq = 0;
+    const check = () => {
+      const mine = ++seq;
+      if (!sessionId || !atCwd) { setMcpjsonHint(''); return; }
+      fetchMcpjsonHint(atCwd).then((t) => { if (alive && mine === seq) setMcpjsonHint(t); });
+    };
+    check();
+    const offTrust = onWorkspaceTrustChange(check);
+    const offMcp = onMcpjsonChange(check);
+    return () => { alive = false; offTrust(); offMcp(); };
+  }, [sessionId, atCwd]);
+  // r249a:发送因未信任被拒、用户在框里点了「取消」:原文放回这个会话的输入框(输入框已有内容时不覆盖)。
+  useEffect(() => {
+    const f = (e) => {
+      const d = e?.detail || {};
+      if ((d.sessionId || null) !== (sessionId || null)) return;
+      setText((t) => (t && t.trim() ? t : String(d.text || '')));
+    };
+    window.addEventListener('cgui:restore-input', f);
+    return () => window.removeEventListener('cgui:restore-input', f);
+  }, [sessionId]);
   const atProjectHash = useStore((s) => (((s.paneSessions || []).find((x) => x?.sessionId && x.sessionId === sessionId) || s.selectedSession)?.projectHash || s.selectedProject?.hash || ''));
   // P2.4:data-tour 锚点只挂在【活跃窗格】—— composer per-pane 渲染后锚点会出现多份,
   // GuideTour querySelector 取首个可能圈错窗格;cgui:open-provider 也按此门控单实例响应。
@@ -1120,6 +1160,15 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           onRetry={(attachment) => uploadAttachment(attachment.file, attachment.id)}
           onPreview={(attachment, displaySrc) => setZoomImage({ src: displaySrc || attachment.preview, name: attachment.name, path: attachment.path })}
         />
+        {wsUntrusted && (
+          <div data-testid="workspace-untrusted-hint" className="mb-2 px-2 flex items-center gap-2 text-[11px] text-ink-muted font-body leading-snug">
+            <span>此工作区未信任，发送前需确认。</span>
+            <button type="button" onClick={() => { void ensureWorkspaceTrusted(atCwd); }} className="px-1.5 py-0.5 rounded border border-canvas-deep text-accent hover:bg-canvas-warm">信任此工作区</button>
+          </div>
+        )}
+        {!wsUntrusted && mcpjsonHint && (
+          <div className="mb-2 px-2 text-[11px] text-ink-muted font-body leading-snug">{mcpjsonHint}</div>
+        )}
         {attachmentError && (
           <div data-testid="attachment-error" role="alert" className="mb-2 px-2 text-[11px] text-error font-body leading-snug">
             {attachmentError}
