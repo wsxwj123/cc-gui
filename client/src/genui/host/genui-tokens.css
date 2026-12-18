@@ -13,7 +13,7 @@
    2. 8 个 `--dsw-static-*` 系列色是**新造的固定分类色板**,明暗两套,**不绑 accent**。
       理由(§1.6.2 坑 B):default-dark 的 accent 是 `#52525B`,对画布 `#1A1A1B` 只有 2.25:1,
       低于 WCAG 非文本 3:1;且 charts.tsx / PlotBlock.tsx 走 inline var() 没有运行时兜底的机会。
-      当前取值在全部 34 个主题变体的 canvas / canvas-warm 上最差 3.2:1(单测逐组算)。
+      当前取值在全部主题变体的 canvas / canvas-warm 上最差 3.2:1(单测逐组算)。
    3. 明暗切换只认 `data-theme`(含 auto + 系统深色)。本仓从不设 `documentElement.style.colorScheme`
       —— SPIKE V7 实测 34/34 恒为空串,别拿它当探测源。
 

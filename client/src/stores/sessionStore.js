@@ -411,6 +411,9 @@ export const THEME_FAMILIES = [
   { id: 'skyline', name: '晴空',
     light: { id: 'skyline-light', bg: '#EEF5FA', bg2: '#E4EFF6', fg: '#1F2E3A', accent: '#C8901E' },
     dark:  { id: 'skyline-dark',  bg: '#141E28', bg2: '#1C2A36', fg: '#E6EEF4', accent: '#F0C24E' } },
+  { id: 'mistrose', name: '雾玫',
+    light: { id: 'mistrose-light', bg: '#F6F0EE', bg2: '#E5DBD8', fg: '#3B3135', accent: '#96626F' },
+    dark:  { id: 'mistrose-dark',  bg: '#221E20', bg2: '#3A3235', fg: '#EFE9E8', accent: '#D39AA7' } },
 ];
 
 // Extra theme families registered at runtime by optional local-only widgets
