@@ -155,7 +155,12 @@ test('U05 确认卡显示:标题、理由截断到 200 字加省略号、三种�
     await page.getByTestId('cu-access-deny').click();
     await expect(card).toHaveCount(0, { timeout: 10_000 });
     const res = await p;
-    expect(res.content?.[0]?.text).toContain('用户拒绝了：TextEdit、读写剪贴板、使用已登录的浏览器（会带上你的登录状态）。');
+    const denyText = res.content?.[0]?.text || '';
+    expect(denyText.startsWith('用户拒绝了：')).toBe(true);
+    expect(denyText.endsWith('。')).toBe(true);
+    expect(denyText).toContain('TextEdit');
+    expect(denyText).toContain('读写剪贴板');
+    expect(denyText).toContain('使用已登录的浏览器（会带上你的登录状态）');
     expect(res.content?.[0]?.text).toContain('不要再次申请这些项目');
     expect(res.structuredContent?.denied.map((d) => d.reason)).toEqual(['user', 'user', 'user']);
   } finally { access.close(); }

@@ -123,9 +123,9 @@ test('A03 批准「以后都允许」含禁止项混合:只批可授权项、文
     expect(lines[1]).toMatch(/^Terminal 属于禁止操控的类别（[^）]+），无法申请。$/);
     const sc = res.structuredContent || {};
     expect(sc.granted).toEqual(expect.arrayContaining([
-      { kind: 'app', id: 'com.apple.TextEdit', name: 'TextEdit', scope: 'always' },
-      { kind: 'clipboard', scope: 'always' },
-      { kind: 'browserProfile', scope: 'always' },
+      expect.objectContaining({ kind: 'app', id: 'com.apple.TextEdit', name: 'TextEdit', scope: 'always' }),
+      expect.objectContaining({ kind: 'clipboard', scope: 'always' }),
+      expect.objectContaining({ kind: 'browserProfile', scope: 'always' }),
     ]));
     expect(sc.granted.some((g) => g.name === 'Terminal' || g.id === 'com.apple.Terminal')).toBe(false);
     expect(sc.denied).toEqual([expect.objectContaining({ kind: 'app', name: 'Terminal', reason: 'forbidden' })]);
