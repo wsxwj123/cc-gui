@@ -3,7 +3,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { WORKTREE, fakebinDir, guiDir, claudeDir, prefsPath, homeDir, ctlDir } from '../../r151b-xsession-p1/helpers/fixtures.mjs';
+import { WORKTREE, fakebinDir, guiDir, claudeDir, prefsPath, homeDir, ctlDir, wsRoot } from '../../r151b-xsession-p1/helpers/fixtures.mjs';
+import { pretrustWorkspaceAlsoConfigDir } from '../../pretrust.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const pkgVersion = () => JSON.parse(fs.readFileSync(path.join(WORKTREE, 'package.json'), 'utf8')).version;
@@ -23,6 +24,7 @@ export function buildHomeS(home, ctl, prefs) {
   fs.writeFileSync(path.join(guiDir(home), 'permission-guide-shown.flag'), '2026-09-15T00:00:00.000Z');
   fs.writeFileSync(path.join(guiDir(home), 'network.json'), JSON.stringify({ host: '127.0.0.1' }));
   fs.writeFileSync(path.join(claudeDir(home), 'settings.json'), JSON.stringify({ env: {} }, null, 2));
+  pretrustWorkspaceAlsoConfigDir(home, wsRoot()); // r249c:工作区都在 wsRoot() 下,登记为已信任
 }
 
 /** claude 垫片:本套件全部走假 claude(不接真 CLI、不接任何模型接口,不会有模型请求)。 */

@@ -16,6 +16,7 @@
 // 收场:控制目录里出现 abort-<工作目录名> 文件时,当前回合尽快正常收尾(不写半截、不算打断)。
 // 回合开头先写两行 queue-operation + 用户消息(侧栏才会列这条会话)。回合结束后进程不退出,继续等下一条用户消息。
 // GUI 起标题的另一次调用(工作目录在 cgui-title 下、或 -p 非流式)立刻回短标题,不落盘。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

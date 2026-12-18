@@ -25,6 +25,7 @@
 // r223 起(按真命令行 2.1.334 的排队规则,参照 r223-native-queue/helpers/fake-claude.mjs 的一小部分):
 //   system/init 的能力表含 msg_lifecycle_v1 与 interrupt_cancel_queued_v1;带 uuid 的每条用户消息依次吐 command_lifecycle:收到即 queued,轮到它(上一回合 result 之后)started,这一回合 result 之后 completed;
 //   cancel_async_message 对还排在队里的回 cancelled:true 并吐 cancelled,否则 cancelled:false。回合进行中收到的消息(页面把排队消息交给命令行的 POST /api/chat/queue)排在队里,上一回合之后才处理。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

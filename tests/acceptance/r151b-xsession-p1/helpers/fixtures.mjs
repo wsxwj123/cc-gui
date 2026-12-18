@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { pretrustWorkspaceAlsoConfigDir } from '../../pretrust.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const WORKTREE = path.resolve(suiteDir, '..', '..', '..');
@@ -43,6 +44,8 @@ export function buildHome(home, ctl, prefsExtra = {}) {
   fs.writeFileSync(path.join(guiDir(home), 'permission-guide-shown.flag'), '2026-09-15T00:00:00.000Z');
   fs.writeFileSync(path.join(guiDir(home), 'network.json'), JSON.stringify({ host: '127.0.0.1' }));
   fs.writeFileSync(path.join(claudeDir(home), 'settings.json'), JSON.stringify({ env: {} }, null, 2));
+  // r249c:本套件所有工作区都建在 wsRoot() 下(在 git 仓库里时信任按主仓根算,一条记录管全部);每个家目录(含一次性实例)各登记一次
+  pretrustWorkspaceAlsoConfigDir(home, wsRoot());
 }
 
 function writeShim() {
@@ -93,6 +96,7 @@ export function buildFixtures() {
 export function makeWorkspace(name) {
   const dir = path.join(wsRoot(), name);
   fs.mkdirSync(dir, { recursive: true });
+  pretrustWorkspaceAlsoConfigDir(homeDir(), dir); // r249c:不在 git 里时每个工作区各登记一条
   return fs.realpathSync(dir);
 }
 
@@ -109,6 +113,7 @@ export function seedSession(name, opts = {}) {
   const home = opts.home || homeDir();
   const sid = opts.sid || newSid();
   const cwd = opts.cwd || makeWorkspace(name);
+  pretrustWorkspaceAlsoConfigDir(home, cwd); // r249c:该家目录(可能是一次性实例的)也登记
   const proj = path.join(claudeDir(home), 'projects', encodeProjectDir(cwd));
   fs.mkdirSync(proj, { recursive: true });
   const title = opts.title === undefined ? `R151B ${name}` : opts.title;

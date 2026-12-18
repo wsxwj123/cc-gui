@@ -13,6 +13,7 @@
 //   { received: 已收到的用户消息条数, processed: 已处理完(回合结束事件已输出)的用户消息条数 }
 // 夹具里每个用例一个独立工作区,所以按工作目录名计数 = 按用例计数。
 // GUI 起标题用的另一次调用(工作目录名里带 cgui-title-)立刻回一个短标题,不落盘、不碰状态文件。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

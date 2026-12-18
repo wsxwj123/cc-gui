@@ -4,7 +4,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { WORKTREE, dataRoot, fakebinDir, buildHome } from '../../r151b-xsession-p1/helpers/fixtures.mjs';
+import { WORKTREE, dataRoot, fakebinDir, buildHome, wsRoot } from '../../r151b-xsession-p1/helpers/fixtures.mjs';
+import { pretrustWorkspaceAlsoConfigDir } from '../../pretrust.mjs';
 import { client } from '../../r151b-xsession-p1/helpers/api.mjs';
 import { freePort } from '../../r151b-xsession-p1/helpers/instance.mjs';
 
@@ -15,6 +16,7 @@ export async function startInstanceQ(tag, { prefs = {}, envExtra = {}, settings 
   buildHome(home, ctl, prefs);
   if (settings) fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify(settings, null, 2));
   if (claudeJson) fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify(claudeJson, null, 2));
+  if (claudeJson) pretrustWorkspaceAlsoConfigDir(home, wsRoot()); // r249c:上一行整体覆盖了 ~/.claude.json,把工作区信任记录合并回去
   const inst = { root, home, ctl, tmp };
   const launch = async () => {
     const port = await freePort();

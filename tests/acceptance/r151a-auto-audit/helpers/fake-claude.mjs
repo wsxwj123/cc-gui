@@ -20,6 +20,7 @@
 //                                不给 transcript 时只吐 result、会话记录里没有这条报错(与加这个选项之前完全相同)。
 //    {result:{…}}                以给定字段的 result 收场
 // 没写 result 的脚本,演完自动补一条成功的 result。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

@@ -8,6 +8,7 @@
 // 会话文件开头先写两行 queue-operation(入队带 content、出队不带),再写用户消息。
 // 阶段写进 status-<工作目录名>.json 的 stage 字段(tool1-returned / tool2-returned / tool3-sent / idle-waiting / done / stopped)。
 // 回合结束后进程不退出,继续等下一条用户消息。GUI 起标题的另一次调用(工作目录在 cgui-title 下、或 -p 非流式)立刻回短标题,不落盘。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
