@@ -3,6 +3,7 @@
 // 以 r217-native-rollback 的假命令行为底改出(复制,不引用)。用法、记号、环境变量、场景文件见同目录 FAKE-CLI.md。
 // 取样来源:r223 方案阶段对真实命令行 2.1.334 的实测(实验 E1、E1b、E1d、E3、E4、E5a/b/c、E7/E7c、E8、E10a、E11、E12、E13、E14、E15、E16、E17/E17b)。
 // 取样没有覆盖的行为在 FAKE-CLI.md 的「推断」一节逐条列出。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

@@ -3,6 +3,7 @@
 //   { "form": "sub-running" }  派一个后台子代理:子代理说一句话、调一个 Bash(只有 tool_use,没有结果),然后一直不结束,直到收到停止请求
 //   { "form": "main-running" }  主会话自己调一个 Bash(只有 tool_use,没有结果,描述「长命令」),不结束,直到收到停止/中断请求(L11 的孪生主会话)
 //   { "form": "normal", "text": "..." }
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

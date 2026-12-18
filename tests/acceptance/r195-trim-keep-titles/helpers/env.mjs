@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { expect } from '@playwright/test';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 export class EnvironmentBlocked extends Error {
   constructor(message) { super(`ENVIRONMENT_BLOCKED: ${message}`); this.name = 'EnvironmentBlocked'; }
@@ -64,6 +65,7 @@ export const lastOfType = (recs, type) => { for (let i = recs.length - 1; i >= 0
 export function newSession(opts = {}) {
   const ws = path.join(fs.realpathSync(os.tmpdir()), `r195ws-${crypto.randomBytes(5).toString('hex')}`);
   fs.mkdirSync(ws, { recursive: true });
+  pretrustWorkspace(HOME, ws); // r249c:工作区登记为已信任(后端已在运行,假命令行的 workspace-trust 读这份记录)
   const hash = ws.replace(/\//g, '-');
   const sid = uuid();
   const c = { sid, ws, hash, dir: path.join(HOME, '.claude', 'projects', hash) };

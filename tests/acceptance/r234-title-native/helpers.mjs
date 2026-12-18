@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { pretrustWorkspace } from '../pretrust.mjs';
 
 export const BPORT = 7751; // 隔离后端
 export const UPORT = 7752; // 假上游
@@ -72,6 +73,7 @@ export const mark = () => upstream.seq; // 取当前水位,之后的请求 n 都
 export function newCtx(tag, isNew = false) {
   const workspace = path.join(ROOT, 'ws', `${tag}${rid().slice(0, 6)}`);
   fs.mkdirSync(workspace, { recursive: true });
+  pretrustWorkspace(HOME, workspace); // r249c:工作区登记为已信任(后端已在运行,真实命令行的 workspace-trust 读这份记录)
   const hash = workspace.replace(/[^a-zA-Z0-9]/g, '-');
   const sid = isNew ? null : rid();
   return { tag, workspace, hash, sid, isNew, file: sid ? path.join(PROJECTS, hash, `${sid}.jsonl`) : null };

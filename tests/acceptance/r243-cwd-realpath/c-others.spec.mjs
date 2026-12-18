@@ -7,6 +7,7 @@ import {
   MSG, homeDir, oldName, makeBase, makeOutside, snapshot, register, cleanup, uniqueTag, homeEntry, projectsRoot,
   api, rejectInfo, git, seedSession, openWs, termOpen, termClose, addProject, callsLog,
 } from './helpers/env.mjs';
+import { pretrustWorkspace } from '../pretrust.mjs';
 
 const HOOKS = { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo r243' }] }] };
 
@@ -97,6 +98,8 @@ test('T18b 内置终端·cwd 是普通文件:TERM_INVALID_CWD「cwd 不是目录
 test('T19 远程控制:cwd=W/lnk 400 链接越界或越界文案,不起进程', async () => {
   const tag = uniqueTag(); const base = makeBase(tag); const O = makeOutside(base, tag);
   const W = path.join(base, 'ws'); fs.mkdirSync(W); fs.symlinkSync(O, path.join(W, 'lnk'));
+  // r249c:远程控制先查命令行里的信任记录(排在路径检查之前);工作区与链接指向的目录都登记为已信任,用例才测得到原本的路径拒绝
+  pretrustWorkspace(homeDir(), W); pretrustWorkspace(homeDir(), O);
   try {
     await register(W);
     const before = snapshot(O);

@@ -7,6 +7,7 @@
 //   2. 输出 init,并立刻往会话文件写回合开头三行(两行 queue-operation + user 记录);
 //   3. 过 REPLY_DELAY_MS 后输出助手消息(正文带 R203OK,message.model = 当前模型,同时落盘)+ result:success,再追加 {kind:'done', text}。
 // control_request 一律回成功;set_model 额外改当前模型。起标题的调用(工作目录名含 cgui-title)立刻回短标题,不落盘、不记日志。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

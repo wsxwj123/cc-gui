@@ -7,6 +7,7 @@
 //      · cancel_async_message 应答 {cancelled:false}(这个夹具从不让消息排队);带 cancel_queued 的 interrupt 应答 {still_queued:[],cancelled:[]};
 //      · 本套件从不往命令行推用户消息,所以「续接后第一条记录的 parentUuid」「message.id 全局唯一」这两条无从体现,也不写会话记录。
 // --version 等其它调用给个短输出。
+import '../../fake-workspace-trust.mjs'; // r249c:应答 `workspace-trust --json`
 import fs from 'node:fs';
 import readline from 'node:readline';
 
