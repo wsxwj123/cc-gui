@@ -267,7 +267,7 @@
      玻璃家族置 transparent 恢复透底。--surface-alpha(界面不透明度)仍生效:
      调低时底色补齐同步变透,全局背景图照常透出。 */
   --glass-underlay: color-mix(in srgb, var(--color-canvas) var(--surface-alpha), transparent);
-  /* r158:工具卡 / 代码块 / diff 的派生色。全部从主题基础色混出来,32 套主题自动跟随;
+  /* r158:工具卡 / 代码块 / diff 的派生色。全部从主题基础色混出来,每套主题自动跟随;
      加 cg- 前缀防与皮肤 / 开发者样式重名。不写任何固定色相。 */
   --cg-line:    color-mix(in srgb, var(--color-ink) 10%, transparent);
   --cg-line-2:  color-mix(in srgb, var(--color-ink) 17%, transparent);
@@ -331,7 +331,7 @@
 /* ── r11-⑧ 玻璃拟态(经典)— shape 恢复块 ─────────────────────────
    THEME_FAMILIES 的「玻璃拟态(经典)」家族:色值即默认主题(light=@theme 原值,
    dark=上方 data-theme 深色 mixin 原值,本块不重复声明色值),只恢复扁平化前的
-   全部形状现值(圆角/阴影/磨砂/透底)。28 套配色预设与此正交:其它任何主题下
+   全部形状现值(圆角/阴影/磨砂/透底)。32 套配色预设与此正交:其它任何主题下
    一律扁平。哨兵锚:删本块任一恢复值 → check-flat-tokens 红。 */
 :root[data-cgui-theme="glass-classic"],
 :root[data-cgui-theme="glass-classic-dark"] {
@@ -1251,6 +1251,64 @@
   --glass-shadow: 0 1px 1px rgba(0, 0, 0, 0.46), 0 14px 40px -16px rgba(0, 0, 0, 0.6);
   --scrollbar-thumb: rgba(230, 238, 244, 0.14);
   --scrollbar-thumb-hover: rgba(230, 238, 244, 0.26);
+}
+
+/* 雾玫 Mistrose — 低饱和暖粉灰画布 + 灰玫瑰强调,整体柔和不刺眼。 */
+:root[data-cgui-theme="mistrose-light"] {
+  --color-canvas: #F6F0EE;
+  --color-canvas-warm: #EFE7E5;
+  --color-canvas-deep: #E5DBD8;
+  --color-canvas-sunken: #DDD2CE;
+  --color-ink: #3B3135;
+  --color-ink-soft: #4E4146;
+  --color-ink-muted: #73636A;
+  --color-ink-faint: #95858C;
+  --color-ink-ghost: #C6B8BD;
+  --color-accent: #96626F;
+  --color-accent-hover: #83525E;
+  --color-accent-subtle: rgba(150, 98, 111, 0.13);
+  --color-accent-muted: rgba(150, 98, 111, 0.30);
+  --color-on-accent: #FFFFFF;
+  --glass-base-bg: rgba(246, 240, 238, 0.18);
+  --glass-thick-bg: rgba(246, 240, 238, 0.82);
+  --glass-thin-bg: rgba(239, 231, 229, 0.46);
+  --glass-bar-bg: rgba(246, 240, 238, 0.70);
+  --glass-specular: rgba(255, 255, 255, 0.78);
+  --glass-shade: rgba(59, 49, 53, 0.04);
+  --glass-edge: rgba(150, 98, 111, 0.20);
+  --glass-edge-outer: rgba(59, 49, 53, 0.06);
+  --glass-shadow: 0 1px 1px rgba(59, 49, 53, 0.05), 0 14px 40px -16px rgba(59, 49, 53, 0.16);
+  --scrollbar-thumb: rgba(115, 99, 106, 0.22);
+  --scrollbar-thumb-hover: rgba(115, 99, 106, 0.36);
+}
+
+/* 雾玫 Mistrose Dark — 暖炭灰底 + 提亮灰玫瑰,保持柔和与可读。 */
+:root[data-cgui-theme="mistrose-dark"] {
+  --color-canvas: #221E20;
+  --color-canvas-warm: #2C2729;
+  --color-canvas-deep: #3A3235;
+  --color-canvas-sunken: #191618;
+  --color-ink: #EFE9E8;
+  --color-ink-soft: #D5CBCB;
+  --color-ink-muted: #A6979A;
+  --color-ink-faint: #7D7074;
+  --color-ink-ghost: #4B4245;
+  --color-accent: #D39AA7;
+  --color-accent-hover: #E2B0BC;
+  --color-accent-subtle: rgba(211, 154, 167, 0.16);
+  --color-accent-muted: rgba(211, 154, 167, 0.32);
+  --color-on-accent: #2A1D21;
+  --glass-base-bg: rgba(44, 39, 41, 0.30);
+  --glass-thick-bg: rgba(44, 39, 41, 0.88);
+  --glass-thin-bg: rgba(58, 50, 53, 0.58);
+  --glass-bar-bg: rgba(34, 30, 32, 0.82);
+  --glass-specular: rgba(255, 255, 255, 0.06);
+  --glass-shade: rgba(0, 0, 0, 0.32);
+  --glass-edge: rgba(211, 154, 167, 0.14);
+  --glass-edge-outer: rgba(0, 0, 0, 0.55);
+  --glass-shadow: 0 1px 1px rgba(0, 0, 0, 0.46), 0 14px 40px -16px rgba(0, 0, 0, 0.6);
+  --scrollbar-thumb: rgba(239, 233, 232, 0.14);
+  --scrollbar-thumb-hover: rgba(239, 233, 232, 0.26);
 }
 
 /* ════════════════════════════════════════════════════════════════
