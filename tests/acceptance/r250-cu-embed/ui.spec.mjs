@@ -233,6 +233,10 @@ test('U08 刷新页面后按 /access/pending 恢复未决卡;卸载时卡片消�
     await expect(page.getByTestId('cu-access-card')).toHaveAttribute('data-request-id', pend.id, { timeout: 15_000 });
     await reloadApp(page);
     await page.waitForTimeout(800);
+    // 刷新后界面回到空白新会话占位,从左侧重新打开刚才新建的会话;未决卡应从 /access/pending 恢复。
+    const row = page.locator('[data-cgui="session-row"]').filter({ hasText: 'R250 你好 开始会话' }).first();
+    await expect(row, '刷新后侧栏应有刚新建的会话').toBeVisible({ timeout: 15_000 });
+    await row.click();
     const card = page.getByTestId('cu-access-card');
     await expect(card, '刷新后应重新出现未决卡').toBeVisible({ timeout: 15_000 });
     expect(await card.getAttribute('data-request-id')).toBe(pend.id);
