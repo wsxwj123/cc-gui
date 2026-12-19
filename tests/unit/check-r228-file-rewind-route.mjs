@@ -527,6 +527,12 @@ await check('r250·运行目录保护:回退清单含电脑操控运行目录文
   assert.equal(rel.status, 403); assert.deepEqual(rel.body, denyBody, '相对路径按会话工作目录解析后命中');
   liveImpl = liveFake({ canRewind: true, filesChanged: [rtDir] });
   assert.equal((await rewind(s.sid, { messageUuid: s.U2, dryRun: true })).status, 403, '运行目录本身也在保护范围');
+  const link = path.join(WS, 'link-to-grants.json');
+  fs.symlinkSync(rtFile, link);
+  liveImpl = liveFake({ canRewind: true, filesChanged: [link] });
+  const viaLink = await rewind(s.sid, { messageUuid: s.U2, dryRun: true });
+  assert.equal(viaLink.status, 403); assert.deepEqual(viaLink.body, denyBody, '末段符号链接取真实路径后命中');
+  fs.unlinkSync(link);
   liveImpl = liveFake({ canRewind: true, filesChanged: [b] });
   const okr = await rewind(s.sid, { messageUuid: s.U2, dryRun: true });
   assert.equal(okr.status, 200); assert.equal(okr.body.ok, true); assert.deepEqual(okr.body.files, [b]);

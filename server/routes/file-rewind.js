@@ -10,6 +10,7 @@
 // 日志(方案 R12):只记操作名、会话编号前 8 位、错误代码、原因类别与文件数;命令行「没有备份」一类的原文另记(只进日志);
 // 执行失败的 detail(命令行报错原文,可能含路径)不进响应也不进日志。
 import { Router } from 'express';
+import { realpathSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -141,15 +142,27 @@ async function rewindFilesFlow(exec, { dryRun, expectedHash, sessionId, cwd }) {
   const files = r.filesChanged;
   // r250 安全修复(第 3 轮):与 restore-file 同一道门——回退清单里任一文件落在电脑操控运行目录下时，预演与真还原都按 403 拒绝。
   // 原生文件回退会把检查点备份写回磁盘，不拦就绕过了通用文件接口对运行目录的封禁（可把 grants.json 等写回旧内容）。
-  // 清单条目按会话工作目录解析成绝对路径；非字符串或无法解析成绝对路径的条目按拒绝处理（fail closed）。
-  const absOf = (f) => {
-    const s = typeof f === 'string' ? f : '';
-    if (!s) return '';
+  // 清单必须是字符串数组；条目按会话工作目录解析成绝对路径，末段符号链接存在时先取真实路径再判定（与 files.js 口径一致）。
+  // 非字符串数组、空条目、无法解析成绝对路径、或真实路径查询出错（ENOENT/ENOTDIR 以外）都按拒绝处理（fail closed）。
+  const absOf = (s) => {
     if (path.isAbsolute(s)) return s;
     return typeof cwd === 'string' && path.isAbsolute(cwd) ? path.resolve(cwd, s) : '';
   };
-  const blocked = [...files].find((f) => { const abs = absOf(f); return !abs || isCuaRuntimePath(abs); });
-  if (blocked !== undefined) {
+  let blocked = !Array.isArray(files) || !files.every((f) => typeof f === 'string' && f.length > 0);
+  if (!blocked) {
+    for (const f of files) {
+      const abs = absOf(f);
+      if (!abs) { blocked = true; break; }
+      let real = abs;
+      try {
+        real = realpathSync(abs);
+      } catch (e) {
+        if (!e || (e.code !== 'ENOENT' && e.code !== 'ENOTDIR')) { blocked = true; break; }
+      }
+      if (isCuaRuntimePath(real)) { blocked = true; break; }
+    }
+  }
+  if (blocked) {
     logOp('rewind-files', sessionId, 'FILE_REWIND_REJECTED', ' status=403 reason=cu-runtime');
     return http(403, { ok: false, code: 'FILE_REWIND_REJECTED', error: '该路径属于电脑操控运行目录,不提供访问' });
   }

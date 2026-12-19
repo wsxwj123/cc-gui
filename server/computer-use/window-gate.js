@@ -5,7 +5,8 @@
 // 读出 ~/.claude-gui/cu-runtime/panel-token 并调用审批接口自批。根因是后端把「原生桌面窗口」
 // 与「本机普通浏览器页面」混为一谈(回环一律免密)。这里在桌面宿主下要求本机回环的 /api/* 与
 // /ws 握手携带只有原生窗口能取得的窗口凭证(与面板凭证同一枚 token):
-//   - 请求头 x-cgui-grant-token、Cookie cgui_wt 或查询参数 wt 任一命中 grantTokenMatches;
+//   - 请求头 x-cgui-grant-token、Cookie cgui_wt 或查询参数 wt 任一命中 grantTokenMatches
+//     (原生窗口只写 Cookie 与请求头;查询参数 wt 仅作测试与诊断备用,客户端不把凭证放进 URL);
 //   - 有密码时用户本人经密码登录的本机浏览器带有效登录 Cookie(cgui_token)也放行;
 //   - 密码登录页需要的 /api/login、/api/auth-status 与健康检查 /api/health 放行;
 //   - 非 /api 路径(静态页面)放行:模型浏览器可加载页面外壳,但所有 API 与 WS 被拒。
@@ -50,7 +51,7 @@ function queryParam(req, name) {
 }
 
 /**
- * 请求携带的窗口凭证是否有效:依次看请求头 x-cgui-grant-token、Cookie cgui_wt、查询参数 wt。
+ * 请求携带的窗口凭证是否有效:依次看请求头 x-cgui-grant-token、Cookie cgui_wt、查询参数 wt(测试/诊断备用通道)。
  * 任何一步异常按不通过处理;比对走 grantTokenMatches(定长常量时间)。
  */
 export function windowCredentialOk(req) {
