@@ -10,6 +10,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { claudeExecSpec, resolveClaude } from '../utils/claude-resolver.js';
+import { ownEmptyDir } from '../utils/own-empty-dir.js';
 import { LEGACY_MIGRATION_SOURCE, migratedFromForRemoveExit, readState, updateState } from './cu-grants.js';
 
 export const LEGACY_MCP_NAME = 'ccgui-computer-use';
@@ -47,7 +48,10 @@ export function defaultRemoveRunner({ command, args, timeoutMs } = {}) {
     try {
       const spec = claudeExecSpec(command || 'claude', Array.isArray(args) ? args : []);
       child = spawn(spec.file, spec.args, {
-        stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true, ...(spec.opts || {}),
+        ...(spec.opts || {}),
+        stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true,
+        // r249a:不带工作区的命令行(mcp 子命令)固定在 CC-GUI 自有空目录起,不在后端工作目录或家目录起。
+        cwd: ownEmptyDir(),
       });
     } catch (e) {
       finish({ exitCode: null, error: errCode(e) });

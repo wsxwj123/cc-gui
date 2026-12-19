@@ -88,6 +88,7 @@ test('claudeCommand / claudeExecSpec 的调用点:只许 --version / --help,或�
     'utils/claude-resolver.js': null, // 定义处
     'services/workspace-trust.js': /claudeExecSpec\(bin, \['workspace-trust', '--json'\]\)/, // 信任探测(唯一例外)
     'routes/mcp.js': /cwd: ownEmptyDir\(\)[\s\S]*cwd: ownEmptyDir\(\)/, // mcp 子命令固定在自有空目录
+    'computer-use/cu-legacy-migration.js': /cwd: ownEmptyDir\(\)/, // r250:旧用户级登记迁移的 mcp remove 子命令,同样固定在自有空目录
     'routes/remote-control.js': /assertCliCwd\(dir\)/,
   };
   const bad = [];

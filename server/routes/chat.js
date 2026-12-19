@@ -3918,6 +3918,11 @@ async function handleChatPost(req, res) {
   // (DeepSeek,冷启动 + git 状态变化)测得单独开第 2 轮命中 0.0%,与静态系统提示快照
   // 同开也不加分,能力并入快照。老客户端仍可能带对应请求字段,静默忽略。
 
+  // r250:query 对象就绪 / 进程收尾通知(电脑操控等经钩子按 procId 登记重连接口与吊销令牌)。
+  const notifyProcessStarted = (qq) => {
+    if (!hasRuntimeHook('processStarted')) return;
+    callRuntimeHook('processStarted', { procId, query: qq, sessionId: slot.sessionId || null, prepared: slot.preparedSession || null });
+  };
   const options = {
     model,
     ...mcpjsonStrict,
@@ -4056,11 +4061,6 @@ async function handleChatPost(req, res) {
   let q;
   // r225 第 21 条:带了 onFailure 时第一条消息等握手成功再交(见 makeInitGatedInput),握手被拒时可去掉它重起一次。
   const hookBlockOn = () => (options.hooks?.PreToolUse || []).some((mm) => mm?.onFailure === 'block');
-  // r250:query 对象就绪 / 进程收尾通知(电脑操控等经钩子按 procId 登记重连接口与吊销令牌)。
-  const notifyProcessStarted = (qq) => {
-    if (!hasRuntimeHook('processStarted')) return;
-    callRuntimeHook('processStarted', { procId, query: qq, sessionId: slot.sessionId || null, prepared: slot.preparedSession || null });
-  };
   const startQuery = () => {
     const gate = hookBlockOn() ? makeInitGatedInput(input.iterable) : null;
     const qq = query({ prompt: gate ? gate.iterable : input.iterable, options });
