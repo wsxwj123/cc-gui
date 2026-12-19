@@ -1,5 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Loader2, Square, Gauge, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff } from './Icon.jsx';
+import { Send, Loader2, Square, Gauge, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff, Activity, Target, Clock, CornerLeftUp, FileText } from './Icon.jsx';
+import { useAtomicIconGroup } from '../hooks/useAtomicIconGroup.js';
+import { useXsEnabled, useXsInbox } from '../utils/xsession.js';
+import { visiblePlanItems } from '../utils/plan.js';
 import { fetchWorkspaceTrust, onWorkspaceTrustChange, ensureWorkspaceTrusted } from '../utils/workspaceTrust'; // r249a
 import { fetchMcpjsonHint, onMcpjsonChange } from '../utils/mcpjsonApproval.js'; // r249b
 import { repairMojibake, insertTextAtCaret } from '../utils/mojibake.js';
@@ -290,9 +293,9 @@ export function EffortSelector({ permKey = null, hideLabel = false, tourAnchor =
           : openAIProtocol
           ? `Effort: ${current.label}（OpenAI 兼容模式会映射为 reasoning_effort；不支持的端点自动降级）`
           : `Effort: ${current.label}`}>
-        <Gauge size={12} className="text-ink-muted" />
-        {!hideLabel && <span className="text-[11px] font-body text-ink-muted whitespace-nowrap">{locked ? '不支持' : current.label}</span>}
-        <ChevronDown size={10} className="text-ink-faint" />
+        <Gauge size={12} className="text-ink-muted shrink-0" />
+        {!hideLabel && <span className="ctrl-label text-[11px] font-body text-ink-muted whitespace-nowrap">{locked ? '不支持' : current.label}</span>}
+        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {fellNotice && (
         <div className="absolute top-full left-1/2 -translate-x-1/2 mt-1 z-[120] px-2.5 py-1 rounded-md bg-ink/90 text-canvas text-[11px] font-body whitespace-nowrap shadow-popover pointer-events-none">
@@ -424,6 +427,67 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   const [attachmentError, setAttachmentError] = useState('');
   const [dragging, setDragging] = useState(false);
   const [zoomImage, setZoomImage] = useState(null); // #7 单击放大的图片附件
+  // Layout C 输入框上方状态胶囊条：
+  // · 会话监控默认收起，点击原地向上展开；
+  // · 审批(PermissionPrompt)与跨会话(XsInbox)有待处理时默认展开，点击胶囊可一键收起/再展开；
+  //   当新增待处理条目到达时自动恢复展开，防止漏看阻塞性审批。
+  const [monitorOpen, setMonitorOpen] = useState(false);
+  const [permFolded, setPermFolded] = useState(false);
+  const [xsFolded, setXsFolded] = useState(false);
+  const [goalFolded, setGoalFolded] = useState(false);
+  const [todoFolded, setTodoFolded] = useState(false);
+  const [queueFolded, setQueueFolded] = useState(false);
+  const composerColRef = useRef(null);
+  const pillsRef = useRef(null);
+  const xsEnabled = useXsEnabled();
+  const xsItems = useXsInbox(sessionId);
+  const xsCount = xsEnabled && sessionId ? xsItems.length : 0;
+  const pendingPermCount = useStore((s) => (
+    sessionId ? (s.pendingPermissions || []).filter((p) => p?.sessionId === sessionId).length : 0
+  ));
+  const sessionActiveAgentsCount = useStore((s) => {
+    if (!sessionId) return 0;
+    return Object.values(s.activeAgents || {}).filter((a) => (
+      a && !a.hydrated && a.sessionId === sessionId
+      && !['done', 'stopped', 'error'].includes(a.status)
+    )).length;
+  });
+  const sessionActiveBgCount = useStore((s) => {
+    if (!sessionId) return 0;
+    return Object.values(s.bgTasks || {}).filter((t) => (
+      t && t.outputPath && t.sessionId === sessionId
+      && !TODO_BG_TERMINAL.includes(t.status) && t.livePhase !== 'idle'
+    )).length;
+  });
+  const prevPermCountRef = useRef(pendingPermCount);
+  useEffect(() => {
+    if (pendingPermCount > prevPermCountRef.current) setPermFolded(false);
+    if (pendingPermCount === 0) setPermFolded(false);
+    prevPermCountRef.current = pendingPermCount;
+  }, [pendingPermCount]);
+  const prevXsCountRef = useRef(xsCount);
+  useEffect(() => {
+    if (xsCount > prevXsCountRef.current) setXsFolded(false);
+    if (xsCount === 0) setXsFolded(false);
+    prevXsCountRef.current = xsCount;
+  }, [xsCount]);
+  useEffect(() => {
+    setMonitorOpen(false);
+    setPermFolded(false);
+    setXsFolded(false);
+    setGoalFolded(false);
+    setTodoFolded(false);
+    setQueueFolded(false);
+  }, [permKey]);
+  const visiblePlanCount = visiblePlanItems(plans, plan).length;
+  const todoTotal = Array.isArray(todos) ? todos.length : 0;
+  const todoDone = todoTotal > 0 ? todos.filter((t) => t.status === 'completed').length : 0;
+  const visibleQueueCount = queueItems.filter((q) => !q.hidden && !isSteeringItem(q)).length;
+  const pillsIconOnly = useAtomicIconGroup(
+    pillsRef,
+    [sessionActiveAgentsCount, sessionActiveBgCount, !!goal, visiblePlanCount, todoTotal, todoDone, xsCount, visibleQueueCount, pendingPermCount],
+    { availRef: composerColRef, hysteresis: 10 },
+  );
   const sessions = useStore((s) => s.sessions);
   // @ 引用面板的上下文:优先本窗格会话,回落全局选中项目(per-pane 不串扰)。
   // 两个选择器各自只返回字符串(不返回对象),避免 zustand 新引用重渲。
@@ -1091,19 +1155,21 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     <div>
       {/* Permission popup — sits ABOVE the composer (Claude Desktop style),
           filtered to the active session. No-op when no requests pending. */}
-      <PermissionPrompt
-        sessionId={sessionId}
-        tabIndex={tabIndex}
-        onExecutePlan={() => {
-          // 批准计划 → 只同步本会话 GUI 档位为 acceptEdits。SDK 引擎下模型在同一回合内
-          // 继续执行(approvePlan 已 allow ExitPlanMode + 切活跃 query 档位),无需另起回合。
-          // (旧裸 CLI 因 headless plan 无法原进程内续跑才 respawn,迁 SDK 后去掉。)
-          setPermissionMode('acceptEdits', permKey);
-        }}
-      />
-      {/* r151b:跨会话消息卡片区(与权限卡同在输入框上方);总开关关 / 没有消息时不渲染任何东西。
-          折叠行为与权限档无关(r151y):「放任」档也折叠、也走【展开全文】,旧的 noFold 例外已移除。 */}
-      <XsInbox sessionId={sessionId} onSend={onSend} />
+      {/* 权限/计划确认卡片：有待审批时默认展开，点击胶囊「审批」可收起/再展开 */}
+      {!permFolded && (
+        <PermissionPrompt
+          sessionId={sessionId}
+          tabIndex={tabIndex}
+          onExecutePlan={() => {
+            // 批准计划 → 只同步本会话 GUI 档位为 acceptEdits。SDK 引擎下模型在同一回合内
+            // 继续执行(approvePlan 已 allow ExitPlanMode + 切活跃 query 档位),无需另起回合。
+            // (旧裸 CLI 因 headless plan 无法原进程内续跑才 respawn,迁 SDK 后去掉。)
+            setPermissionMode('acceptEdits', permKey);
+          }}
+        />
+      )}
+      {/* r151b:跨会话消息卡片区(与权限卡同在输入框上方);有待处理时默认展开，点击胶囊「跨会话」可收起/再展开。 */}
+      {!xsFolded && <XsInbox sessionId={sessionId} onSend={onSend} />}
       {editingResend && (
         <div className="px-6 pt-3">
           <div className="max-w-[var(--content-max)] mx-auto flex items-center justify-between gap-3 rounded-lg border border-accent/30 bg-accent/8 px-3 py-2 text-[12px] text-accent font-body">
@@ -1129,8 +1195,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           </div>
         </div>
       )}
-    <div className="chat-input-shell px-4 py-5">
-      <div className="max-w-[var(--content-max)] mx-auto relative">
+    <div className="chat-input-shell px-4 py-4">
+      <div ref={composerColRef} className="max-w-[var(--content-max)] mx-auto relative">
         {/* Slash command dropdown(外观在 SlashCommandMenu.jsx,与首页共用) */}
         {showCommands && (
           <SlashCommandMenu
@@ -1181,7 +1247,9 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         {/* 任务清单 — 紧贴输入框上方(同一列内),作为输入框的附着条而非独立悬浮面板。
             折叠/隐藏/全完成自动折叠见 TodoPanel。key=permKey:折叠/隐藏是组件本地态,按会话
             重挂以免跨会话串扰(每个会话独立的折叠/隐藏状态)。 */}
-        <TodoPanel key={`todo-${permKey || 'global'}`} planKey={permKey || 'global'} todos={todos} plan={plan} plans={plans} isStreaming={isStreaming || agentsWorking || bgWorking} />
+        {!todoFolded && (
+          <TodoPanel key={`todo-${permKey || 'global'}`} planKey={permKey || 'global'} todos={todos} plan={plan} plans={plans} isStreaming={isStreaming || agentsWorking || bgWorking} />
+        )}
 
         {/* 输入预测(A):回合末模型预测的下一条输入。点击建议文本直接发送;
             铅笔=填入输入框编辑;X=忽略。新回合开始/发送时上层自动清掉。 */}
@@ -1219,7 +1287,120 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         {/* r30:goal 常驻条 —— 有生效中的 /goal 时显示在 composer 正上方。与任务清单/
             已批准计划同列叠加(顺序:计划 → 任务清单 → 目标条 → 输入框)。key=permKey:
             分屏各窗格各挂各的,切会话即重置编辑态。 */}
-        <GoalBar key={`goal-${permKey || 'global'}`} permKey={permKey || 'global'} goal={goal} onSend={onSend} />
+        {!goalFolded && (
+          <GoalBar key={`goal-${permKey || 'global'}`} permKey={permKey || 'global'} goal={goal} onSend={onSend} />
+        )}
+
+        {/* Layout C 输入框上方统一状态胶囊组：最左侧固定为「会话监控」，整组接入 useAtomicIconGroup 原子退化 */}
+        <div
+          ref={pillsRef}
+          data-cgui-group="composer-pills"
+          className={`flex items-center gap-1.5 mb-2 overflow-hidden${pillsIconOnly ? ' group-icon-only' : ''}`}
+        >
+          <button
+            type="button"
+            data-testid="session-monitor-toggle"
+            onClick={() => setMonitorOpen((v) => !v)}
+            aria-expanded={monitorOpen}
+            title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子代理 / ${sessionActiveBgCount} 个后台命令）`}
+            className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-mono flex items-center gap-1.5 transition-colors shrink-0 ${
+              monitorOpen
+                ? 'border-accent bg-accent text-on-accent font-medium'
+                : (sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0)
+                  ? 'border-accent/50 bg-accent/10 text-accent font-medium hover:bg-accent/15'
+                  : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
+            }`}
+          >
+            <Activity size={11} className="shrink-0" />
+            <span className="ctrl-label whitespace-nowrap">
+              会话监控{(sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0) ? ` ${sessionActiveAgentsCount}/${sessionActiveBgCount}` : ''}
+            </span>
+          </button>
+          {goal && (
+            <button
+              type="button"
+              onClick={() => setGoalFolded((v) => !v)}
+              aria-pressed={!goalFolded}
+              title={goalFolded ? '展开目标条 (/goal)' : '收起目标条 (/goal)'}
+              className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-body flex items-center gap-1 transition-colors shrink-0 ${
+                !goalFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+              }`}
+            >
+              <Target size={11} className="shrink-0" />
+              <span className="ctrl-label whitespace-nowrap">目标</span>
+            </button>
+          )}
+          {visiblePlanCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setTodoFolded((v) => !v)}
+              aria-pressed={!todoFolded}
+              title={`已批准计划 (${visiblePlanCount}) — 点击切换展开/收起`}
+              className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-body flex items-center gap-1 transition-colors shrink-0 ${
+                !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+              }`}
+            >
+              <FileText size={11} className="shrink-0" />
+              <span className="ctrl-label whitespace-nowrap">计划{visiblePlanCount > 1 ? ` ${visiblePlanCount}` : ''}</span>
+            </button>
+          )}
+          {todoTotal > 0 && (
+            <button
+              type="button"
+              onClick={() => setTodoFolded((v) => !v)}
+              aria-pressed={!todoFolded}
+              title={`待办任务 ${todoDone}/${todoTotal} — 点击切换展开/收起`}
+              className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+                !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+              }`}
+            >
+              <ClipboardList size={11} className="shrink-0" />
+              <span className="ctrl-label whitespace-nowrap">待办 {todoDone}/{todoTotal}</span>
+            </button>
+          )}
+          {xsCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setXsFolded((v) => !v)}
+              aria-pressed={!xsFolded}
+              title={`跨会话待处理消息 (${xsCount}) — 点击一键收起/展开`}
+              className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+                !xsFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-amber-400/60 bg-amber-50 text-amber-800'
+              }`}
+            >
+              <CornerLeftUp size={11} className="shrink-0" />
+              <span className="ctrl-label whitespace-nowrap">跨会话 {xsCount}</span>
+            </button>
+          )}
+          {visibleQueueCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setQueueFolded((v) => !v)}
+              aria-pressed={!queueFolded}
+              title={`排队消息 (${visibleQueueCount}) — 点击切换展开/收起`}
+              className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+                !queueFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+              }`}
+            >
+              <Clock size={11} className="shrink-0" />
+              <span className="ctrl-label whitespace-nowrap">排队 {visibleQueueCount}</span>
+            </button>
+          )}
+          {pendingPermCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setPermFolded((v) => !v)}
+              aria-pressed={!permFolded}
+              title={`待审批权限请求 (${pendingPermCount}) — 点击一键收起/展开`}
+              className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+                !permFolded ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 font-medium' : 'border-amber-500 bg-amber-500 text-white font-medium animate-pulse'
+              }`}
+            >
+              <Shield size={11} className="shrink-0" />
+              <span className="ctrl-label whitespace-nowrap">审批 {pendingPermCount}</span>
+            </button>
+          )}
+        </div>
 
         {/* 修正批#1b 两行 composer:上行整宽输入框,下行工具行
             [权限模式▾][+附件][旁问⊙] … [发送 | 入队/转后台/停止](桌面/手机同一套)。
@@ -1377,7 +1558,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             改由对话流里的用户气泡呈现(Desktop 形态)。
             r116: 但"已送进回合、还没被模型读到(accepted)"的条目必须显示 —— 它是队首时
             「⚡ 并入」恒为灰,原来它在这里零痕迹,用户只看到按钮点不动(详见行内状态行)。 */}
-        {queueItems.filter((q) => !q.hidden && !isSteeringItem(q)).length > 0 && (
+        {!queueFolded && queueItems.filter((q) => !q.hidden && !isSteeringItem(q)).length > 0 && (
           <div data-testid="queue-bar" className="mt-2 rounded-lg bg-accent/8 border border-accent/20 text-[11px] font-body overflow-hidden">
             <div className="px-3 py-1.5 flex items-center gap-2 border-b border-accent/15">
               <Send size={11} className="text-accent shrink-0" />

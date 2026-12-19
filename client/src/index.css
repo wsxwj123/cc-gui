@@ -1509,6 +1509,24 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   top: 2px;
 }
 
+/* Layout C 组级原子退化：同组任一按钮文本放不下时整组加 .group-icon-only 同步切纯图标 */
+.group-icon-only .ctrl-label,
+.group-icon-only .ctrl-caret {
+  display: none !important;
+}
+.group-icon-only button {
+  gap: 0 !important;
+}
+.group-icon-only .cgui-atomic-btn {
+  padding-left: 7px !important;
+  padding-right: 7px !important;
+}
+.group-icon-only .cgui-rail-item {
+  justify-content: center !important;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+}
+
 /* r11-⑧:backdrop-blur 散写收敛。soft = 遮罩/卡片级轻磨砂(玻璃 4px),
    glass = 面板级磨砂(玻璃 18px);扁平默认均 none(纯色/纯遮罩,零 backdrop 开销)。 */
 .backdrop-blur-soft {

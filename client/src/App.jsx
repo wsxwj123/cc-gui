@@ -154,6 +154,7 @@ import { SkillsPanel } from './components/SkillsPanel.jsx';
 import { MarketPanel } from './components/MarketPanel.jsx';
 import { GuideTour } from './components/GuideTour.jsx';
 import { useResizable as useResizableHook, Splitter as SplitterCmp } from './hooks/useResizable.jsx';
+import { useAtomicIconGroup, useAtomicTopbarGroups } from './hooks/useAtomicIconGroup.js';
 import { MCPPanel } from './components/MCPPanel.jsx';
 import { TerminalPanel } from './components/TerminalPanel.jsx';
 import { FileReviewPanel } from './components/FileChangesPanel.jsx';
@@ -1280,6 +1281,8 @@ const RAIL_PANEL_IDS = [
   'skills', 'memory', 'market', 'usage', 'image', 'settings',
 ];
 function RightPanelRail({ width, rightPanel, setRightPanel, updateNotice, jumpToUpdate, attentionCount = 0 }) {
+  const railRef = useRef(null);
+  const railIconOnly = useAtomicIconGroup(railRef, [rightPanel, !!updateNotice], { minTextWidth: 82, hysteresis: 10 });
   // 兼容 GuideTour 既有事件（竖轨常驻，监听保持无害 no-op）。
   useEffect(() => {
     const noop = () => {};
@@ -1293,10 +1296,11 @@ function RightPanelRail({ width, rightPanel, setRightPanel, updateNotice, jumpTo
 
   return (
     <aside
+      ref={railRef}
       data-cgui="panel-dock"
       data-tour="panel-dock"
       style={{ width }}
-      className="cgui-rail-flank shrink-0 flex flex-col overflow-hidden"
+      className={`cgui-rail-flank shrink-0 flex flex-col overflow-hidden${railIconOnly ? ' group-icon-only' : ''}`}
     >
       <div className="flex-1 min-h-0 overflow-y-auto p-1.5 flex flex-col gap-1">
         {RAIL_PANEL_IDS.map((id) => {
@@ -1733,6 +1737,8 @@ function SplitMain({ activeTabIndex, setActiveTabIndex }) {
 }
 
 function RightPanel({ panelId, onClose, width }) {
+  const headRef = useRef(null);
+  const headIconOnly = useAtomicIconGroup(headRef, [panelId], { minTextWidth: 255, hysteresis: 10 });
   if (!panelId || !PANEL_MAP[panelId]) return null;
   const { label, icon: Icon, component: PanelComponent } = PANEL_MAP[panelId];
 
@@ -1740,13 +1746,20 @@ function RightPanel({ panelId, onClose, width }) {
   // (面板内输入框的 Esc 不得外泄到会话级停止监听)。别删。
   return (
     <div data-cgui-panel style={{ width }} className="panel-flank shrink-0 flex flex-col overflow-hidden">
-      <div className="flex items-center justify-between px-4 py-3 border-b border-canvas-deep shrink-0">
-        <div className="flex items-center gap-2">
-          <Icon size={14} className="text-accent" />
-          <span className="text-sm font-medium text-ink font-body">{label}</span>
+      <div ref={headRef} className={`flex items-center justify-between gap-2 px-3 py-2.5 border-b border-canvas-deep shrink-0 overflow-hidden${headIconOnly ? ' group-icon-only' : ''}`}>
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <Icon size={14} className="text-accent shrink-0" />
+          <span className="text-xs font-medium text-ink font-body truncate">{label}</span>
         </div>
-        <button onClick={onClose} className="p-1 hover:bg-canvas-warm rounded transition-colors">
-          <X size={14} className="text-ink-faint" />
+        <button
+          type="button"
+          onClick={onClose}
+          title="收起面板"
+          aria-label="收起面板"
+          className="cgui-atomic-btn h-6 px-1.5 hover:bg-canvas-warm rounded transition-colors text-ink-faint hover:text-ink flex items-center gap-1 text-[10.5px] font-body shrink-0"
+        >
+          <X size={13} className="shrink-0" />
+          <span className="ctrl-label whitespace-nowrap">收起</span>
         </button>
       </div>
       <div className="flex-1 min-h-0 overflow-hidden">
@@ -14884,6 +14897,17 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Layout C 顶栏三组协同原子退化（必须在 authLocked / isMobile 早返回之前无条件调用，遵循 React hooks 规则）
+  const topbarRef = useRef(null);
+  const topLeftRef = useRef(null);
+  const topModelRef = useRef(null);
+  const topSysRef = useRef(null);
+  const topbarAtomic = useAtomicTopbarGroups(
+    topbarRef,
+    { left: topLeftRef, model: topModelRef, sys: topSysRef },
+    [selectedProject?.hash, headerPane?.sessionId, headerModelKey, headerPermKey, paneCount, sidebarCollapsed, uiFontScale, isMobile, authLocked],
+  );
+
   // All hooks above; safe to short-circuit to the login gate here.
   if (authLocked) return <LoginScreen onSuccess={() => window.location.reload()} />;
 
@@ -14971,13 +14995,13 @@ export default function App() {
           让位(flex-1 min-w-0 + truncate),仍不够右簇整体换行且行内右对齐(justify-end)。
           原来左簇不收缩,默认窗宽+中字号就把右簇挤下去 → 打开必两行。 */}
       {/* Layout C 顶栏：单行不折行、移除 CC-GUI 品牌文本，左 / 模型 / 系统三组编排，全部 8 项下拉统一 AnchoredPopover 视口钳制 */}
-      <header data-cgui="topbar" className="glass-bar h-11 min-h-11 px-3 flex items-center justify-between gap-2 flex-nowrap overflow-hidden shrink-0 relative z-40">
-        <div data-cgui-group="topbar-left" className="flex items-center gap-1.5 min-w-0 shrink-0">
+      <header ref={topbarRef} data-cgui="topbar" className="glass-bar h-11 min-h-11 px-3 flex items-center justify-between gap-2 flex-nowrap overflow-hidden shrink-0 relative z-40">
+        <div ref={topLeftRef} data-cgui-group="topbar-left" className={`flex items-center gap-1.5 min-w-0 shrink-0${topbarAtomic.left ? ' group-icon-only' : ''}`}>
           <button
             type="button"
             data-tour="sidebar-toggle"
             onClick={toggleSidebar}
-            className={`h-7 px-2 py-1 rounded-md transition-colors flex items-center gap-1 text-[11px] font-body shrink-0 ${
+            className={`cgui-atomic-btn h-7 px-2 py-1 rounded-md transition-colors flex items-center gap-1 text-[11px] font-body shrink-0 ${
               !sidebarCollapsed ? 'bg-accent-subtle text-accent' : 'btn-glass text-ink-muted hover:text-ink'
             }`}
             title={sidebarCollapsed ? '展开左侧会话栏' : '收起左侧会话栏'}
@@ -14991,7 +15015,7 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2 min-w-0 shrink-0">
-          <div data-cgui-group="topbar-model" className="flex items-center gap-1 shrink-0">
+          <div ref={topModelRef} data-cgui-group="topbar-model" className={`flex items-center gap-1 shrink-0${topbarAtomic.model ? ' group-icon-only' : ''}`}>
             <ProviderSwitcher tourAnchor respondOpenProvider />
             <ModelSelector compact permKey={headerModelKey} tourAnchor />
             <EffortSelector permKey={headerPermKey} tourAnchor />
@@ -14999,7 +15023,7 @@ export default function App() {
             <PaneCountPicker />
           </div>
           <div className="h-4 w-px bg-canvas-deep shrink-0" aria-hidden="true" />
-          <div data-cgui-group="topbar-sys" className="flex items-center gap-1 shrink-0">
+          <div ref={topSysRef} data-cgui-group="topbar-sys" className={`flex items-center gap-1 shrink-0${topbarAtomic.sys ? ' group-icon-only' : ''}`}>
             <span data-tour="remote-control" className="inline-flex">
               <RemoteControlButton session={headerPane} />
             </span>
@@ -15010,7 +15034,7 @@ export default function App() {
               onClick={() => { setTourModal(true); setTourOpen(true); }}
               title="使用指引 — 逐个介绍界面功能"
               aria-label="使用指引"
-              className="h-7 px-2 py-1 rounded-md text-ink-muted hover:text-ink hover:bg-black/5 transition-colors flex items-center gap-1 text-[11px] font-body shrink-0"
+              className="cgui-atomic-btn h-7 px-2 py-1 rounded-md text-ink-muted hover:text-ink hover:bg-black/5 transition-colors flex items-center gap-1 text-[11px] font-body shrink-0"
             >
               <HelpCircle size={13} className="shrink-0" />
               <span className="ctrl-label whitespace-nowrap">指引</span>

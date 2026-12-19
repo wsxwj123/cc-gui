@@ -32,6 +32,7 @@ import {
 import { removeInputHistory } from '../utils/inputHistory.js';
 import { dropRetained } from '../utils/retainedCopies.js';
 import { useXsProjectPendingMap, xsProjectPending } from '../utils/xsession.js';
+import { useAtomicIconGroup } from '../hooks/useAtomicIconGroup.js';
 
 const EMPTY_ARRAY = Object.freeze([]);
 const EMPTY_OBJECT = Object.freeze({});
@@ -128,8 +129,9 @@ function SidebarViewMenu() {
   return (
     <>
       <button ref={btnRef} data-tour="sidebar-view" onClick={() => setOpen((v) => !v)} aria-label="排序与分组" title="排序与分组"
-        className={`p-1 rounded transition-colors ${open ? 'bg-canvas-warm' : 'hover:bg-canvas-warm'}`}>
-        <SlidersHorizontal size={13} className="text-ink-faint" />
+        className={`cgui-atomic-btn h-6 px-1.5 rounded border border-canvas-deep/60 text-[10px] font-body text-ink-muted hover:text-ink flex items-center gap-1 transition-colors shrink-0 ${open ? 'bg-canvas-warm' : 'hover:bg-canvas-warm'}`}>
+        <SlidersHorizontal size={11} className="shrink-0" />
+        <span className="ctrl-label whitespace-nowrap">{view.groupMode === 'single' ? '平铺' : '分组'}</span>
       </button>
       <AnchoredPopover anchorRef={btnRef} open={open} onRequestClose={() => setOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" className="w-52 py-1">
         <div className={head}>分组方式</div>
@@ -1246,24 +1248,59 @@ export function UnifiedSidebar() {
     }
   };
 
+  const sidebarHeaderRef = useRef(null);
+  const sidebarToolsRef = useRef(null);
+  const sidebarToolsIconOnly = useAtomicIconGroup(
+    sidebarToolsRef,
+    [view.groupMode, showWorktreeProjects],
+    { availRef: sidebarHeaderRef, reservePx: 56, hysteresis: 10 },
+  );
+  const toggleWorktreeVisibility = () => {
+    const next = !showWorktreeProjects;
+    setShowWorktreeProjects(next);
+    try { localStorage.setItem('cgui-show-worktree-projects', next ? '1' : '0'); } catch {}
+    window.dispatchEvent(new CustomEvent('cgui:worktree-visibility'));
+  };
+
   // ── 渲染 ───────────────────────────────────────────────────────────────────
   return (
     <div data-cgui="sidebar" data-tour="sidebar-list" className="relative flex flex-col h-full" onKeyDown={onSidebarKeyDown}>
-      <div className="px-4 pt-4 pb-3">
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-[11px] font-medium uppercase tracking-widest text-ink-faint font-body">
+      <div className="px-3 pt-3 pb-2.5">
+        <div ref={sidebarHeaderRef} className="flex items-center justify-between gap-2 mb-2.5 overflow-hidden">
+          <h2 className="text-[11px] font-medium uppercase tracking-widest text-ink-faint font-body truncate min-w-0">
             工作区
           </h2>
-          <div className="flex items-center gap-0.5">
+          <div
+            ref={sidebarToolsRef}
+            data-cgui-group="sidebar-tools"
+            className={`flex items-center gap-1 shrink-0${sidebarToolsIconOnly ? ' group-icon-only' : ''}`}
+          >
             <SidebarViewMenu />
+            <button
+              type="button"
+              onClick={toggleWorktreeVisibility}
+              aria-pressed={showWorktreeProjects}
+              aria-label={showWorktreeProjects ? '隐藏 Worktree 项目' : '显示 Worktree 项目'}
+              title={showWorktreeProjects ? '隐藏 Worktree 工作区' : '显示 Worktree 工作区'}
+              className={`cgui-atomic-btn h-6 px-1.5 rounded border text-[10px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+                showWorktreeProjects
+                  ? 'border-accent/40 bg-accent-subtle text-accent'
+                  : 'border-canvas-deep/60 text-ink-muted hover:text-ink hover:bg-canvas-warm'
+              }`}
+            >
+              <GitBranch size={11} className="shrink-0" />
+              <span className="ctrl-label whitespace-nowrap">WT</span>
+            </button>
             <button
               onClick={openAddProject}
               data-cgui="add-project-btn"
               data-tour="add-project"
-              className="p-1 hover:bg-canvas-warm rounded transition-colors"
+              aria-label="添加工作区"
+              className="cgui-atomic-btn h-6 px-1.5 rounded border border-canvas-deep/60 hover:bg-canvas-warm text-[10px] font-body text-ink-muted hover:text-accent flex items-center gap-1 transition-colors shrink-0"
               title="添加工作区（系统文件选择器）"
             >
-              <Plus size={14} className="text-ink-faint hover:text-accent" />
+              <Plus size={11} className="shrink-0" />
+              <span className="ctrl-label whitespace-nowrap">新建</span>
             </button>
           </div>
         </div>
