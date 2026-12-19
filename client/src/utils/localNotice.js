@@ -6,7 +6,7 @@
 //   'budget' 花费上限提示;
 //   'stall'  r178c:静默超时结束了本回合时的提示(服务端事件带 ended:true;只提示、不结束
 //            的那种不打标,回合结束即过期,照旧被清);
-//   'done'   r178c:「会话已清空 / 上下文已压缩」完成提示。
+//   'done'   r178c:「会话已清空」完成提示(/compact 的完成提示已并入压缩分隔线 CompactDivider,不再进本地列表)。
 // 打标字段 localNotice。这类条目不得带 srcUuids / roundStartTs(localTurnTakenOver 会据此把它
 // 当成已被历史接管而藏掉)。
 //
