@@ -783,7 +783,7 @@ function PreviewBody({ preview, onAddToContext, onDelete, onClose }) {
       {/* flex-wrap:面板拖窄时按钮整行下折,不再溢出右缘被裁(宽面板单行无变化)。 */}
       <div className="px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm/60 flex flex-wrap items-center gap-x-2 gap-y-1 shrink-0">
         <HeaderIcon size={11} className="text-ink-faint shrink-0" />
-        <span className="text-[11px] font-mono text-ink truncate flex-1 min-w-[80px]" title={preview.path}>
+        <span className="text-[11px] font-mono text-ink truncate flex-1 min-w-0" title={preview.path}>
           {preview.name}{dirty ? ' ·' : ''}
         </span>
         <span className="text-[10px] text-ink-faint font-mono shrink-0">

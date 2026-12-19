@@ -169,6 +169,7 @@ import { SubagentView } from './components/SubagentView.jsx';
 import BtwWindow from './components/BtwWindow.jsx';
 import { contextCanonicalKey, isValidContextResponse, pickBreakdownTier, applyExactResult, relativeAgeLabel } from './utils/contextCache.js';
 import { readCacheUsage, addCacheUsage, formatHitPct, formatHitPctOrDash, EMPTY_CACHE_USAGE } from './utils/cacheStats.js';
+import { computeTokenRate, formatTokenRate, rememberTurnRate } from './utils/tokenRate.js';
 import { publishTurnCache, subscribeTurnCache, readTurnCache } from './utils/turnCacheBus.js';
 import { ensurePricingCatalog, subscribePricingVersion, getPricingVersion } from './utils/pricingCatalog.js';
 import { afterBoot, bootSettled } from './utils/bootDefer.js';
@@ -1762,7 +1763,7 @@ function RightPanel({ panelId, onClose, width }) {
           <span className="ctrl-label whitespace-nowrap">收起</span>
         </button>
       </div>
-      <div className="flex-1 min-h-0 overflow-hidden">
+      <div className="cgui-stage-body flex-1 min-h-0 overflow-hidden">
         <PanelComponent />
       </div>
     </div>
@@ -2882,13 +2883,23 @@ function streamingLineLabel({ blocks = [], thinking, text, toolCalls = [], sawMo
   return liveStatusLabel({ stopping, compacting, pendingTool, pendingTitle, lastType, lastThinkingText, text: !!text, thinking: !!thinking, sawModelOutput });
 }
 
-function StreamingStatusLine({ blocks = [], thinking, text, toolCalls, streamStart, lastUpdateAt = null, sawModelOutput = true, stopping = false, compacting = false }) {
+function StreamingStatusLine({ blocks = [], thinking, text, toolCalls, streamStart, lastUpdateAt = null, sawModelOutput = true, stopping = false, compacting = false, tokenRate = null }) {
   const label = streamingLineLabel({ blocks, thinking, text, toolCalls, sawModelOutput, stopping, compacting });
+  const rateText = formatTokenRate(tokenRate);
   // 缩进 50px(34px 头像 + 16px gap)与气泡正文列对齐,渲染在气泡下方。
   return (
     <div className="px-6 -mt-2 pb-3 animate-fade-in">
       <div className="max-w-[var(--content-max)] mx-auto flex items-center gap-2 pl-[50px] min-w-0">
         <LiveStatusLine label={label} startedAt={streamStart} className="min-w-0" />
+        {rateText && (
+          <span
+            data-testid="live-tok-rate"
+            className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas-warm/70 text-[10px] font-mono text-ink-soft"
+            title="当前流式输出速率"
+          >
+            {rateText}
+          </span>
+        )}
         {/* 只有 reattach 分支传 lastUpdateAt(它那边没有流式气泡,唯一的活体指示就是这行) */}
         {lastUpdateAt && <LastUpdateAgo getAt={lastUpdateAt} />}
       </div>
@@ -4229,6 +4240,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 确实还一无所有"(连接窗 → Connecting)与"内容正在流"(→ 循环动词/正文)。message_start
   // 不置位(不代表可见产出,CLI 终端此态也仍显示等待)。每次发送起点重置为 false。
   const [sawModelOutput, setSawModelOutput] = useState(false);
+  const [liveTokenRate, setLiveTokenRate] = useState(null);
   const loadedSidRef = useRef(null); // I4:本窗格已加载历史的 sessionId,切会话时据此强制重载
   // 编辑重发待回滚(#4):点击「重新编辑并发送」时只回填输入框、记录目标消息,不做
   // 任何破坏性操作;真正发送时才回退,ESC 取消则原样保留。ref 供 handleSend 读取
@@ -5805,6 +5817,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r65:本流产出信号复位(reattach 与首发都从"尚未见产出"起算)。
     // r68:有快照 = 已有产出,直接置位(防"种回后又被接管/三振退回无快照 reattach"时状态位不一致)。
     setSawModelOutput(!!seed);
+    setLiveTokenRate(null);
     // ⚡引导的流式切口(锚点表)也随快照回来:关窗格会卸载组件、锚点丢,不带就只能回落
     // "切在末尾",引导气泡位置偏(内容不丢)。合并而不是覆盖:别动本会话其他回合的锚点。
     if (seed?.steerAnchors) steerAnchorRef.current = { ...steerAnchorRef.current, ...seed.steerAnchors };
@@ -5959,7 +5972,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     let endedClean = false;
     // r65:本流是否见过任何模型产出。本地闩住只翻一次 state,免每片 delta 重复 setState。
     let sawOutput = false;
-    const markSawOutput = () => { if (!sawOutput) { sawOutput = true; setSawModelOutput(true); } };
+    let firstOutputAt = 0;
+    let liveOutputTokens = 0;
+    let resultDurationMs = null;
+    const markSawOutput = () => {
+      if (!sawOutput) {
+        sawOutput = true;
+        firstOutputAt = Date.now();
+        setSawModelOutput(true);
+      }
+    };
     // ── 流式提交合并(r119)────────────────────────────────────────────────────
     // 原来每个 delta/快照消息都直接 setStreamingText/setStreamingBlocks(= 每来一块就一次
     // 整份累积正文的重渲染 + markdown 重解析,O(n²)),主线程被长任务占满 → 点「停止」/按 Esc
@@ -7154,11 +7176,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 // V1:带时间戳,供徽章与 /context 实测结果比新鲜度。
                 setLiveContextUsage({ ...u, _ts: Date.now() });
               }
-            } else if (ev.type === 'message_delta' && ev.usage
-              && ((ev.usage.input_tokens || 0) + (ev.usage.cache_read_input_tokens || 0) + (ev.usage.cache_creation_input_tokens || 0)) > 0) {
-              // W6:message_delta 携带该次 API 调用的最终 usage(官方 statusline 同款
-              // 时机)。工具循环的每次调用结束即刷新徽章,不必等整轮 result。
-              setLiveContextUsage({ ...ev.usage, _ts: Date.now() });
+            } else if (ev.type === 'message_delta' && ev.usage) {
+              if (((ev.usage.input_tokens || 0) + (ev.usage.cache_read_input_tokens || 0) + (ev.usage.cache_creation_input_tokens || 0)) > 0) {
+                // W6:message_delta 携带该次 API 调用的最终 usage(官方 statusline 同款
+                // 时机)。工具循环的每次调用结束即刷新徽章,不必等整轮 result。
+                setLiveContextUsage({ ...ev.usage, _ts: Date.now() });
+              }
+              if (Number(ev.usage.output_tokens) > 0) {
+                liveOutputTokens += Number(ev.usage.output_tokens);
+                const t0 = firstOutputAt || turnStreamStart || 0;
+                const r = t0 ? computeTokenRate(liveOutputTokens, Date.now() - t0) : null;
+                if (r && isCurrentTurn()) setLiveTokenRate(r);
+              }
             } else if (ev.type === 'content_block_start') {
               markSawOutput(); // r65:主回合有块开始(text/thinking/tool_use)= 已有产出,离开 Connecting
               partialBlocksSeen = true; // 主回合的块已由 partial 路径接管(见 partialBlocksSeen 声明处)
@@ -7802,6 +7831,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // 实时提供(末次调用 = 当前真实上下文)。compact 回合的 usage 也是旧大上下文,同样不取。
           if (event.type === 'result' && !isCompact && (event.usage || event.modelUsage)) {
             resultUsage = resolveTurnUsage(event.usage, event.modelUsage, turnModel);
+            if (typeof event.duration_api_ms === 'number' && event.duration_api_ms > 0) {
+              resultDurationMs = event.duration_api_ms;
+            } else if (typeof event.duration_ms === 'number' && event.duration_ms > 0) {
+              resultDurationMs = event.duration_ms;
+            }
           }
           // R8-6:CLI 自报窗口(result.modelUsage[*].contextWindow,静态字段)→ 徽章分母。
           // matchedModel 与 turnModel 两个 key 都写(第三方中转两者可能有别名差,徽章按
@@ -7953,11 +7987,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           ...(sawApiErrorMessage && apiErrorUi?.action ? { errorAction: apiErrorUi.action } : {}),
           ...(sawApiErrorMessage && apiErrorUi?.hints?.length ? { errorHints: apiErrorUi.hints } : {}),
         };
+        const finalTurnUuid = 'chat-assistant-' + Date.now();
+        const finalDurationMs = resultDurationMs || (firstOutputAt ? (Date.now() - firstOutputAt) : (turnStreamStart ? (Date.now() - turnStreamStart) : 0));
+        const finalOutputTok = resultUsage?.output_tokens || liveOutputTokens || 0;
+        const finalTokensPerSec = computeTokenRate(finalOutputTok, finalDurationMs);
+        if (finalTokensPerSec) {
+          rememberTurnRate([finalTurnUuid, ...roundUuidsRef.current], finalTokensPerSec);
+        }
         if (retainKind && (!reattachPid || seeded)) {
           // 静默超时 / 进程退出时常带着没回执的工具调用:像停止那条路径一样补终态,工具卡不再一直转圈。
           const retainedCalls = finalizePendingToolCalls(currentToolCalls, true);
           retainStreamCopy(retainKind, {
-            uuid: 'chat-assistant-' + Date.now(), type: 'turn',
+            uuid: finalTurnUuid, type: 'turn',
             ownerKey: streamSid || sessionQueueKey,
             timestamp: new Date().toISOString(), model: streamingModel,
             text: accumulatedText ? [accumulatedText] : [],
@@ -7966,11 +8007,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             blocks: applyFinalizedToBlocks(orderedBlocks, retainedCalls),
             usage: resultUsage,
             costUsd: resultCostUsd,
+            tokensPerSec: finalTokensPerSec,
             subUsage: liveSubUsageAgents(useStore.getState().liveSubUsage),
             ...errorMarks,
           });
         } else if (!reattachPid || seeded) setChatMessages((prev) => [...prev, {
-          uuid: 'chat-assistant-' + Date.now(), type: 'turn',
+          uuid: finalTurnUuid, type: 'turn',
           ownerKey: streamSid || sessionQueueKey,
           timestamp: new Date().toISOString(), model: streamingModel,
           text: accumulatedText ? [accumulatedText] : [],
@@ -7980,6 +8022,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           blocks: orderedBlocks,
           usage: resultUsage,
           costUsd: resultCostUsd,
+          tokensPerSec: finalTokensPerSec,
           // 直播补齐:冻结副本到历史接管之间这段窗口也要看得见子代理金额,否则回合结束
           // 那一刻金额会先消失、等历史刷新回来才重现。取当时的快照(不是渲染时那份 memo)。
           subUsage: liveSubUsageAgents(useStore.getState().liveSubUsage),
@@ -11215,6 +11258,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                       streamStart={streamStartRef.current}
                       stopping={stopping}
                       compacting={liveCompacting}
+                      tokenRate={liveTokenRate}
                     />
                   )}
                 </>

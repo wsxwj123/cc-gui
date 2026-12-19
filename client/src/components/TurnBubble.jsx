@@ -9,6 +9,7 @@ import { useXsStore, xsSendNotices, rememberXsSendReceipts, XS_SEND_BODY_MISSING
 import { ModelBadge, ProviderAvatar, AssistantName } from './ModelBadge.jsx';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { cacheHitPct, formatHitPct } from '../utils/cacheStats.js';
+import { formatTokenRate, lookupTurnRate } from '../utils/tokenRate.js';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { BashCard, MoveToBgButton } from './tools/BashCard.jsx';
 import { foregroundMoveTarget, hasMovedCommand, movedIdsKey } from '../utils/movedToBackground.js';
@@ -859,6 +860,7 @@ function UsageDisplay({ message, hideCost = false }) {
   const output = usage.output_tokens || 0;
   const cacheRead = usage.cache_read_input_tokens || 0;
   const cacheWrite = usage.cache_creation_input_tokens || 0;
+  const rateText = formatTokenRate(lookupTurnRate(message));
   // 计费唯一入口:带 message 是为了 usageCalls(逐次 API 调用各自的时刻)—— 分时段价的
   // 模型必须按每次调用自己的时间戳判档,汇总后的 usage 拆不回"哪一段在什么时刻"。
   const cost = hideCost ? null : computeCostForMessage(message, provider);
@@ -890,6 +892,15 @@ function UsageDisplay({ message, hideCost = false }) {
     >
       <span title="input_tokens — 仅指未命中缓存的新 token(Anthropic 计费口径),不是全部输入">输入 {input.toLocaleString()}</span>
       <span>输出 {output.toLocaleString()}</span>
+      {rateText && (
+        <span
+          data-testid="usage-tok-rate"
+          className="px-1.5 py-px rounded border border-canvas-deep bg-canvas-warm/70 text-ink-soft font-mono"
+          title="平均输出速率（输出 token / 生成耗时）"
+        >
+          {rateText}
+        </span>
+      )}
       {/* R24 轮末徽章:这里是【整轮】口径(整轮所有 API 调用累计),名字必须叫「整轮命中率」;
           顶部标题行那条单次调用口径叫「最近API命中率」,会话累计在用量面板 —— 三处不得混用。
           R43:整段(名字 + 加权累计公式 + 分母守卫 + 0 分母回退)原样搬进行容器悬停,一字未改;

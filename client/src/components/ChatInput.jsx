@@ -12,6 +12,7 @@ import { XsInbox } from './XsInbox.jsx';
 import { TodoPanel } from './TodoPanel.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { GoalBar } from './GoalBar.jsx';
+import { SessionMonitorDrawer } from './SessionMonitorDrawer.jsx';
 import { ImageLightbox } from './ImageLightbox.jsx';
 import { AnchoredPopover } from './SessionSelectors.jsx';
 import { isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp } from '../utils/steerQueue.js';
@@ -1290,6 +1291,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         {!goalFolded && (
           <GoalBar key={`goal-${permKey || 'global'}`} permKey={permKey || 'global'} goal={goal} onSend={onSend} />
         )}
+
+        {/* Layout C 会话监控抽屉：点击「会话监控」胶囊原地向上展开，严格按当前聚焦会话过滤 */}
+        <SessionMonitorDrawer
+          open={monitorOpen}
+          onClose={() => setMonitorOpen(false)}
+          sessionId={sessionId}
+          tabIndex={tabIndex ?? 0}
+        />
 
         {/* Layout C 输入框上方统一状态胶囊组：最左侧固定为「会话监控」，整组接入 useAtomicIconGroup 原子退化 */}
         <div

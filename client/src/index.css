@@ -1527,6 +1527,26 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   padding-right: 0 !important;
 }
 
+/* Layout C 右侧功能舞台容器查询：220px 最小宽下 12 个功能面板自动降单列、零溢出、零压边 */
+.cgui-stage-body {
+  container-type: inline-size;
+  container-name: cgui-stage;
+  overflow-x: hidden;
+}
+.cgui-stage-body .grid > * {
+  min-width: 0;
+}
+@container cgui-stage (max-width: 260px) {
+  .cgui-stage-body .grid-cols-2,
+  .cgui-stage-body .grid-cols-3,
+  .cgui-stage-body .cgui-stage-grid-2 {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  .cgui-stage-body .grid-cols-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+}
+
 /* r11-⑧:backdrop-blur 散写收敛。soft = 遮罩/卡片级轻磨砂(玻璃 4px),
    glass = 面板级磨砂(玻璃 18px);扁平默认均 none(纯色/纯遮罩,零 backdrop 开销)。 */
 .backdrop-blur-soft {
