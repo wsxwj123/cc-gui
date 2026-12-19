@@ -128,9 +128,11 @@ function makeCtl(over = {}) {
   };
   const syncSession = over.syncSession || (async () => { events.push('sync'); return { ok: true, enabled: false, stopped: 0 }; });
   const ctl = controlMod.createComputerUseControl({
-    platform: 'darwin',
+    platform: over.platform || 'darwin',
     manager,
     ...(over.listApps ? { listApps: over.listApps } : {}),
+    ...(over.fileExists ? { fileExists: over.fileExists } : {}),
+    ...(over.realpath ? { realpath: over.realpath } : {}),
     now: () => st.clock,
     setTimer: timers.setTimer,
     clearTimer: timers.clearTimer,
@@ -750,6 +752,89 @@ await check('A2', 'GET /app-info:已安装返回 name/path;未安装 installed:f
   assert.deepEqual(await ctl.appInfo('com.example.Nope'), {
     ok: true, bundleId: 'com.example.Nope', installed: false, name: null, path: null,
   });
+});
+
+await check('A3', 'Windows app-info:拒 UNC/设备/../相对/控制符且解析前不触发文件系统;合法盘符路径走 resolveWindowsApp(真实路径、显示名)', async () => {
+  const GOOD = 'C:\\Program Files\\Demo\\demo.exe';
+  const calls = [];
+  const winOver = {
+    platform: 'win32',
+    fileExists: (p) => { calls.push(['exists', p]); return p === GOOD; },
+    realpath: (p) => {
+      calls.push(['realpath', p]);
+      if (p === GOOD) return `\\\\?\\${GOOD}`;
+      throw Object.assign(new Error('not found'), { code: 'ENOENT' });
+    },
+  };
+  const { ctl } = makeCtl(winOver);
+  for (const bad of [
+    '\\\\attacker\\share\\x',
+    '\\\\?\\C:\\Windows\\cmd.exe',
+    '\\\\.\\C:\\x\\a.exe',
+    'C:\\x\\..\\..\\cmd.exe',
+    'relative\\x.exe',
+    `C:\\x\\a${String.fromCharCode(0)}.exe`,
+    '',
+  ]) {
+    calls.length = 0;
+    const r = await ctl.appInfo(bad);
+    assert.deepEqual(r, { ok: true, bundleId: bad, installed: false, name: null, path: null }, `${JSON.stringify(bad)} 应判未安装`);
+    assert.deepEqual(calls, [], `${JSON.stringify(bad)} 不得触发任何文件系统访问(防 UNC 触发 SMB)`);
+  }
+  // 合法盘符但不存在:fileExists 注入返回 false → 不调用 realpath,判未安装
+  calls.length = 0;
+  const missing = await ctl.appInfo('C:\\Program Files\\Demo\\missing.exe');
+  assert.deepEqual(missing, { ok: true, bundleId: 'C:\\Program Files\\Demo\\missing.exe', installed: false, name: null, path: null });
+  assert.deepEqual(calls.map((c) => c[0]), ['exists'], '不存在时不再调用 realpath');
+  // 合法存在(正斜杠输入按词法规范化为反斜杠路径,realpath 去 \\?\ 前缀)
+  calls.length = 0;
+  const ok = await ctl.appInfo('C:/Program Files/Demo/demo.exe');
+  assert.deepEqual(ok, { ok: true, bundleId: 'C:/Program Files/Demo/demo.exe', installed: true, name: 'demo', path: GOOD });
+});
+
+await check('A4', 'Windows grants 写入:拒 UNC/设备/../不存在(400 CU_INVALID_ARGUMENT 不写盘、解析前不碰文件系统);合法盘符按解析后 id/name 写入', async () => {
+  const GOOD = 'C:\\Program Files\\Demo\\demo.exe';
+  const seen = [];
+  const winOver = {
+    platform: 'win32',
+    fileExists: (p) => { seen.push(p); return p === GOOD; },
+    realpath: (p) => p,
+  };
+  const { ctl } = makeCtl(winOver);
+  for (const bad of [
+    '\\\\attacker\\share\\x.exe',
+    '\\\\?\\C:\\Windows\\cmd.exe',
+    '\\\\.\\C:\\x\\a.exe',
+    'C:\\x\\..\\cmd.exe',
+    'relative.exe',
+    `C:\\x\\a${String.fromCharCode(0)}.exe`,
+  ]) {
+    seen.length = 0;
+    await assert.rejects(() => ctl.updateGrants({ bundleId: bad, granted: true }, { credential: TOKEN }),
+      (e) => e.status === 400 && e.code === 'CU_INVALID_ARGUMENT', `${JSON.stringify(bad)} 应参数错误`);
+    assert.deepEqual(seen, [], `${JSON.stringify(bad)} 解析前不得调用文件系统`);
+  }
+  seen.length = 0;
+  await assert.rejects(() => ctl.updateGrants({ bundleId: 'C:\\Nope\\missing.exe', granted: true }, { credential: TOKEN }),
+    (e) => e.status === 400 && e.code === 'CU_INVALID_ARGUMENT', '不存在的盘符路径应参数错误');
+  assert.equal(seen.length, 1, '仅对语法合法的盘符路径做一次存在性检查');
+  assert.equal(existsSync(join(CU_DIR, 'grants.json')), false, '校验失败不写盘');
+
+  const r = await ctl.updateGrants({ bundleId: 'C:/Program Files/Demo/demo.exe', granted: true }, { credential: TOKEN });
+  assert.equal(r.ok, true);
+  const disk = readJsonSafe(join(CU_DIR, 'grants.json'));
+  assert.deepEqual(Object.keys(disk.apps), [GOOD], '授权使用解析后的规范 id');
+  assert.equal(disk.apps[GOOD].name, 'demo', '未传 name 时使用解析后的显示名');
+  // 更新授权同样重新解析;显式传入的展示名保留
+  const r2 = await ctl.updateGrants({ bundleId: GOOD, name: 'Demo 应用', granted: true }, { credential: TOKEN });
+  assert.equal(r2.ok, true);
+  const disk2 = readJsonSafe(join(CU_DIR, 'grants.json'));
+  assert.equal(disk2.apps[GOOD].name, 'Demo 应用');
+  // 撤销不需解析存在性:文件已不在也能按规范 id 撤掉既有授权
+  const { ctl: ctlGone } = makeCtl({ platform: 'win32', fileExists: () => false, realpath: () => { throw new Error('gone'); } });
+  await ctlGone.updateGrants({ bundleId: GOOD, granted: false }, { credential: '' });
+  const disk3 = readJsonSafe(join(CU_DIR, 'grants.json'));
+  assert.deepEqual(Object.keys(disk3.apps), []);
 });
 
 // ── 7. 启动引导 ───────────────────────────────────────────────────────────

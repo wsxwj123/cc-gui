@@ -3,7 +3,7 @@
 // 路由(server/routes/computer-use.js)只做 HTTP 封装;启动接线(server/index.js)调 startComputerUseControl()。
 // 所有可注入依赖都能经 createComputerUseControl(options) 替换,便于单测(假 manager / 假探测 / 假时钟与定时器)。
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { mkdirSync, readdirSync, statSync } from 'node:fs';
 import os from 'node:os';
 import { join } from 'node:path';
 import { registerShutdownTask } from '../utils/shutdown.js';
@@ -16,7 +16,7 @@ import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId, normalizeAppIdForGrant } from 
 import { forbiddenAppReason, forbiddenGrantMessage } from './forbidden-apps.js';
 import { grantTokenMatches } from './grant-token.js';
 import { getCuAccessService } from './cu-access.js';
-import { appFromBundleDir } from './cu-apps.js';
+import { appFromBundleDir, resolveWindowsApp } from './cu-apps.js';
 import { probePermissions, fallbackHostApp, hostAppFromSource } from './cu-doctor.js';
 import { hasLegacyRegistration, migrateLegacyRegistration } from './cu-legacy-migration.js';
 
@@ -627,10 +627,21 @@ export function createComputerUseControl(options = {}) {
     const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
     const hasApp = b.bundleId !== undefined;
     let appId = null;
+    let winResolvedName = '';
     if (hasApp) {
       const checked = normalizeAppIdForGrant(b.bundleId, platform);
       if (!checked.ok) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', checked.error);
       appId = checked.id;
+      // r250 安全修复(第 2 轮):Windows 应用授权(新增或更新)与申请链路同一解析:只接受存在且可解析的
+      // 盘符绝对路径,UNC/设备路径、`..`、控制符、不存在一律按参数错误拒绝;解析结果用于授权 id 与显示名。
+      if (platform === 'win32' && b.granted !== false) {
+        const r = resolveWindowsApp(appId, { fileExists: opts.fileExists, realpath: opts.realpath });
+        if (!r.ok) {
+          throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'Windows 应用只接受存在且可解析的盘符绝对路径。');
+        }
+        appId = r.app.id;
+        winResolvedName = r.app.name;
+      }
     }
     if (hasApp && b.foreground !== undefined) {
       throw new CuControlError(400, 'CU_INVALID_ARGUMENT', CU_ERROR_TEXT.FOREGROUND_MOVED);
@@ -717,7 +728,7 @@ export function createComputerUseControl(options = {}) {
           }
         }
         const prevName = existingKey && next.apps[existingKey] ? next.apps[existingKey].name : '';
-        const nameIn = typeof b.name === 'string' && b.name.trim() ? b.name.trim() : (prevName || appId);
+        const nameIn = typeof b.name === 'string' && b.name.trim() ? b.name.trim() : (prevName || winResolvedName || appId);
         if (existingKey && existingKey !== appId) delete next.apps[existingKey];
         next.apps[appId] = { name: nameIn, grantedAt: isoOf(nowMs) };
       } else if (appRevoke) {
@@ -804,18 +815,27 @@ export function createComputerUseControl(options = {}) {
     return { ok: true, apps };
   }
   async function appInfo(bundleId) {
+    // r250 安全修复(第 2 轮):Windows 分支先经 resolveWindowsApp 校验与解析(拒绝 UNC/设备/相对/`..`/控制符/不存在),
+    // 解析失败直接返回「未安装」形状,解析前不做任何文件系统访问(防 UNC 触发 SMB 与任意路径存在性探测)。
+    if (platform === 'win32') {
+      const resolved = resolveWindowsApp(bundleId, { fileExists: opts.fileExists, realpath: opts.realpath });
+      if (!resolved.ok) return { ok: true, bundleId, installed: false, name: null, path: null };
+      const app = resolved.app;
+      const installed = await installedApps();
+      const list = Array.isArray(installed) ? installed : [];
+      const hit = list.find((a) => a && (a.id === app.id || a.bundleId === app.id || a.id === bundleId || a.bundleId === bundleId))
+        || { id: app.id, name: app.name, path: app.id };
+      return {
+        ok: true,
+        bundleId,
+        installed: true,
+        name: typeof hit.name === 'string' && hit.name ? hit.name : app.name,
+        path: typeof hit.path === 'string' && hit.path ? hit.path : app.id,
+      };
+    }
     const installed = await installedApps();
     const list = Array.isArray(installed) ? installed : [];
-    let hit = list.find((a) => a && (a.id === bundleId || a.bundleId === bundleId)) || null;
-    if (!hit && platform === 'win32') {
-      let ok = false;
-      try { ok = existsSync(bundleId); } catch { ok = false; }
-      if (ok) {
-        const parts = String(bundleId).split(/[\\/]+/).filter(Boolean);
-        const file = parts.length ? parts[parts.length - 1] : bundleId;
-        hit = { id: bundleId, name: file.replace(/\.exe$/i, '') || bundleId, path: bundleId };
-      }
-    }
+    const hit = list.find((a) => a && (a.id === bundleId || a.bundleId === bundleId)) || null;
     if (!hit) return { ok: true, bundleId, installed: false, name: null, path: null };
     return {
       ok: true,
