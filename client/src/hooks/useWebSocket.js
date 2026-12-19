@@ -7,7 +7,7 @@ import { sessionWhitelistAllows } from '../utils/sessionAllow.js';
 import { isDangerousCommand as isDangerousToolCommand } from '../../../server/utils/perm-shared.js';
 import { getSkinState, deactivateSkin } from '../utils/skins.js';
 import { handleXsWsEvent } from '../utils/xsession.js';
-import { setCuGrantToken, loadCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
+import { setCuGrantToken, loadCuGrantTokenFromTauri, refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
 
 // r194:回合完成浮条。会话名与侧栏同一口径:会话对象按编号到已加载的会话列表里找(所在工作区那一组优先,
 // 见 utils/sessionTitle.js 的 findLoadedSession)。原来只在当前选中工作区的旧槽 st.sessions 里找,
@@ -244,9 +244,9 @@ export function useWebSocket() {
 
     async function connect() {
       if (cancelled) return;
-      // r250:原生 Tauri 窗口建连前先等窗口凭证就绪(写入同源 Cookie,随握手自动发送;非 Tauri 立即返回,
-      // 失败照常建连由服务端决定)。Cookie 覆盖同源 WS,无需在 URL 上加查询参数。
-      try { await loadCuGrantTokenFromTauri(); } catch { /* 失败照常建连 */ }
+      // r250:原生 Tauri 窗口建连前先取窗口凭证(写入同源 Cookie,随握手自动发送;非 Tauri 立即返回,
+      // 失败照常建连由服务端决定)。每次建连都强制重新读取:后端重启后面板凭证会换新,沿用缓存的旧值会被窗口凭证门拒绝。
+      try { await refreshCuGrantTokenFromTauri(); } catch { /* 失败照常建连 */ }
       if (cancelled) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);

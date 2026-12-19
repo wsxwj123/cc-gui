@@ -54,7 +54,7 @@ async function readGrantTokenFromTauri() {
   return '';
 }
 
-// 缓存 Promise:多次调用(挂载、WS 建连、每个 fetch)复用一次 invoke;失败后清缓存允许下次重试。
+// 缓存 Promise:挂载与每个 fetch 复用一次 invoke;失败后清缓存允许下次重试。
 // 缓存成功时每次调用再写一次同值 Cookie(幂等),避免会话期间 Cookie 被清掉后取不到。
 export async function loadCuGrantTokenFromTauri() {
   if (!isTauriWindow()) return '';
@@ -71,6 +71,13 @@ export async function loadCuGrantTokenFromTauri() {
   const token = await tokenLoadPromise;
   if (token) applyWindowCookie(token);
   return token;
+}
+
+// 强制重新读取窗口凭证:后端进程重启后面板凭证会换新,缓存里的旧值会让 Cookie 与请求头持续被窗口凭证门拒绝。
+// 丢弃缓存(含已成功缓存的值)后走一次 invoke,成功后同时更新内存凭证、Cookie 并派发就绪事件;失败时缓存为空,下次可重试。
+export async function refreshCuGrantTokenFromTauri() {
+  tokenLoadPromise = null;
+  return loadCuGrantTokenFromTauri();
 }
 
 function sameOriginApiUrl(input) {

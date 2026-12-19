@@ -182,6 +182,7 @@ await check('H06', '前端 loadCuGrantTokenFromTauri:非 Tauri 返回空串;调�
     assert.equal(await tokenMod.loadCuGrantTokenFromTauri(), '', '无 window 返回空串');
     globalThis.window = {};
     assert.equal(await tokenMod.loadCuGrantTokenFromTauri(), '', '非 Tauri 页面返回空串');
+    assert.equal(await tokenMod.refreshCuGrantTokenFromTauri(), '', '非 Tauri 页面 refresh 返回空串');
     tokenMod.setCuGrantToken('p'.repeat(64));
     assert.equal(await tokenMod.loadCuGrantTokenFromTauri(), '', '非 Tauri 不清掉已有凭证');
     assert.equal(tokenMod.getCuGrantToken(), 'p'.repeat(64));
@@ -197,6 +198,8 @@ await check('H06', '前端 loadCuGrantTokenFromTauri:非 Tauri 返回空串;调�
   assert.ok(srcToken.includes("invoke('cu_grant_token')"));
   assert.ok(srcToken.includes('/^[0-9a-fA-F]{64}$/'));
   assert.ok(srcToken.includes('setCuGrantToken(token)'));
+  assert.ok(srcToken.includes('export async function refreshCuGrantTokenFromTauri()'), '导出强制刷新窗口凭证的函数');
+  assert.match(srcToken, /export async function refreshCuGrantTokenFromTauri\(\) \{\s*tokenLoadPromise = null;\s*return loadCuGrantTokenFromTauri\(\);/, 'refresh 丢弃缓存后重新 invoke');
   // r250 第 2 轮:窗口凭证 Cookie、就绪事件与 fetch 包装
   assert.ok(srcToken.includes('document.cookie = `cgui_wt=${token}; Path=/; SameSite=Strict`'), '写入仅路径 Cookie cgui_wt(SameSite=Strict)');
   assert.ok(srcToken.includes("new CustomEvent('cgui:cu-grant-token', { detail: { ok: true } })"), '拿到 token 后派发就绪事件');
@@ -213,10 +216,13 @@ await check('H06', '前端 loadCuGrantTokenFromTauri:非 Tauri 返回空串;调�
     const events = [];
     const calls = [];
     const fakeToken = 'c'.repeat(64);
+    const rotatedToken = 'd'.repeat(64);
+    let currentToken = fakeToken;
+    let invokeCalls = 0;
     try {
       globalThis.document = { set cookie(v) { cookies.push(v); }, get cookie() { return cookies[cookies.length - 1] || ''; } };
       globalThis.window = {
-        __TAURI_INTERNALS__: { invoke: async (cmd) => (cmd === 'cu_grant_token' ? fakeToken : '') },
+        __TAURI_INTERNALS__: { invoke: async (cmd) => { if (cmd !== 'cu_grant_token') return ''; invokeCalls += 1; return currentToken; } },
         location: { href: 'http://127.0.0.1:6677/' },
         dispatchEvent: (ev) => { events.push(ev); return true; },
         fetch: async (input, init) => { calls.push({ url: typeof input === 'string' ? input : input?.url, init }); return { ok: true }; },
@@ -228,6 +234,9 @@ await check('H06', '前端 loadCuGrantTokenFromTauri:非 Tauri 返回空串;调�
       assert.equal(cookies.some((c) => c === `cgui_wt=${fakeToken}; Path=/; SameSite=Strict`), true, '拿到 token 后写 Cookie');
       assert.equal(events.some((e) => e?.type === 'cgui:cu-grant-token' && e?.detail?.ok === true), true, '派发凭证就绪事件');
       assert.equal(tokenMod.getCuGrantToken(), fakeToken);
+      assert.equal(invokeCalls, 1, '首次 load invoke 一次');
+      assert.equal(await tokenMod.loadCuGrantTokenFromTauri(), fakeToken, '成功结果缓存复用');
+      assert.equal(invokeCalls, 1, '缓存命中不再 invoke');
       // 同源 /api 请求:自动补 X-CGUI-Grant-Token 头(不改调用方传入的头对象)
       const callerHeaders = { 'X-Other': '1' };
       await wrapped('/api/computer-use/status', { method: 'GET', headers: callerHeaders });
@@ -246,6 +255,24 @@ await check('H06', '前端 loadCuGrantTokenFromTauri:非 Tauri 返回空串;调�
       // 幂等:二次安装不再包裹
       tokenMod.installTauriFetchGate();
       assert.equal(window.fetch, wrapped, '只包一次');
+      // 后端重启换凭证:refresh 丢弃缓存重新 invoke,内存凭证、Cookie、请求头与就绪事件都跟上新值
+      const eventsBeforeRefresh = events.length;
+      currentToken = rotatedToken;
+      assert.equal(await tokenMod.refreshCuGrantTokenFromTauri(), rotatedToken, 'refresh 重新 invoke 取到新凭证');
+      assert.equal(invokeCalls, 2, 'refresh 确实重新调用了原生命令');
+      assert.equal(tokenMod.getCuGrantToken(), rotatedToken, '内存凭证更新为新值');
+      assert.equal(cookies[cookies.length - 1], `cgui_wt=${rotatedToken}; Path=/; SameSite=Strict`, 'Cookie 覆盖为新凭证');
+      assert.ok(events.slice(eventsBeforeRefresh).some((e) => e?.type === 'cgui:cu-grant-token' && e?.detail?.ok === true), '刷新后再次派发就绪事件');
+      assert.equal(await tokenMod.loadCuGrantTokenFromTauri(), rotatedToken, '刷新后的新值进入缓存');
+      assert.equal(invokeCalls, 2, '新值缓存后 load 不再 invoke');
+      await wrapped('/api/computer-use/status');
+      assert.equal(new Headers(calls[calls.length - 1].init.headers).get('X-CGUI-Grant-Token'), rotatedToken, '后续 fetch 补的是新凭证');
+      // 刷新失败不清掉已有凭证,且不缓存失败结果(下次可重试)
+      currentToken = '';
+      assert.equal(await tokenMod.refreshCuGrantTokenFromTauri(), '', '原生命令失败返回空串');
+      assert.equal(tokenMod.getCuGrantToken(), rotatedToken, '刷新失败保留已有凭证');
+      currentToken = rotatedToken;
+      assert.equal(await tokenMod.loadCuGrantTokenFromTauri(), rotatedToken, '失败后下次 load 可重试');
     } finally {
       if (savedWin) Object.defineProperty(globalThis, 'window', savedWin); else delete globalThis.window;
       if (savedDoc) Object.defineProperty(globalThis, 'document', savedDoc); else delete globalThis.document;
@@ -254,10 +281,11 @@ await check('H06', '前端 loadCuGrantTokenFromTauri:非 Tauri 返回空串;调�
 
   const wsSrc = fs.readFileSync(path.join(ROOT, 'client/src/hooks/useWebSocket.js'), 'utf8');
   assert.match(wsSrc, /ws\.onopen = \(\) => \{[\s\S]{0,400}?loadCuGrantTokenFromTauri\(\)/);
-  assert.match(wsSrc, /await loadCuGrantTokenFromTauri\(\);[\s\S]{0,400}?new WebSocket\(/, 'useWebSocket 建连前先等窗口凭证');
+  assert.ok(wsSrc.includes("import { setCuGrantToken, loadCuGrantTokenFromTauri, refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js'"));
+  assert.match(wsSrc, /await refreshCuGrantTokenFromTauri\(\);[\s\S]{0,400}?new WebSocket\(/, 'useWebSocket 每次建连前强制重新读取窗口凭证(后端重启换凭证后跟上)');
   const termSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/TerminalPanel.jsx'), 'utf8');
-  assert.ok(termSrc.includes("import { loadCuGrantTokenFromTauri } from '../utils/cuGrantToken.js'"));
-  assert.match(termSrc, /await loadCuGrantTokenFromTauri\(\);[\s\S]{0,400}?new WebSocket\(/, 'TerminalPanel 建连前先等窗口凭证');
+  assert.ok(termSrc.includes("import { refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js'"));
+  assert.match(termSrc, /await refreshCuGrantTokenFromTauri\(\);[\s\S]{0,400}?new WebSocket\(/, 'TerminalPanel 建连前强制重新读取窗口凭证');
   assert.ok(wsSrc.includes("case 'cu:grant-token':"), '非 Tauri 宿主靠 WS 帧仍保留');
   assert.match(wsSrc, /case 'cu:grant-token':\s*(\/\/[^\n]*\n\s*)*setCuGrantToken\(data\.token\);/);
   const appSrc = fs.readFileSync(path.join(ROOT, 'client/src/App.jsx'), 'utf8');

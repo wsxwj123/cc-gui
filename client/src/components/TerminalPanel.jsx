@@ -3,7 +3,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { takePendingTerminalCommand } from '../utils/terminalBus.js';
-import { loadCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
+import { refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
 import {
   readTerminalTheme, subscribeTerminalTheme, TERMINAL_FONT_FAMILY, TERMINAL_FONT_SIZE,
 } from '../utils/terminalTheme.js';
@@ -235,11 +235,12 @@ export function TerminalPanel() {
       teardownConnections();
     });
     {
-      // r250:原生 Tauri 窗口建连前先等窗口凭证就绪(写入同源 Cookie,随握手自动发送;非 Tauri 立即返回,
-      // 失败照常建连由服务端决定)。等待期间若面板收起/重连,wsAttemptRef 已变化,放弃这次建连。
+      // r250:原生 Tauri 窗口建连前先取窗口凭证(写入同源 Cookie,随握手自动发送;非 Tauri 立即返回,
+      // 失败照常建连由服务端决定)。每次建连都强制重新读取,后端重启换凭证后不会沿用旧值被窗口凭证门拒绝。
+      // 等待期间若面板收起/重连,wsAttemptRef 已变化,放弃这次建连。
       const attempt = wsAttemptRef.current;
       void (async () => {
-        try { await loadCuGrantTokenFromTauri(); } catch { /* 失败照常建连 */ }
+        try { await refreshCuGrantTokenFromTauri(); } catch { /* 失败照常建连 */ }
         if (!mountedRef.current || attempt !== wsAttemptRef.current) return;
       const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
       wsRef.current = ws;
