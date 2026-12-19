@@ -1419,7 +1419,6 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
    刻意不含 border-radius/margin/box-shadow 投影:通栏卡不是浮起卡。 */
 .sidebar-flank {
   background: color-mix(in srgb, var(--glass-thick-bg) var(--surface-alpha), var(--glass-underlay));
-  border-right: 1px solid var(--flank-edge);
   box-shadow: var(--shadow-bevel);
   -webkit-backdrop-filter: var(--backdrop-glass);
   backdrop-filter: var(--backdrop-glass);
@@ -1437,27 +1436,117 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 /* r13-p2-18:顶栏控件统一高度 —— 面板坞按钮(图标+标签两行)34px,而
    provider/model/力度/远程 只有 24.5-27px,一排高低不齐(导入皮肤后尤其明显)。
    按语义锚点统一,零 JSX 改动;内部仍各自居中。 */
-:root { --topbar-control-h: 34px; }
-[data-cgui="provider-selector"] > button,
-[data-cgui="model-selector"] > button,
-[data-cgui="effort-selector"] > button,
-[data-cgui="panel-dock"] > button,
-[data-cgui="theme-btn"],
-header [data-tour="remote-control"] {
+:root { --topbar-control-h: 28px; }
+[data-cgui="topbar"] [data-cgui="provider-selector"] > button,
+[data-cgui="topbar"] [data-cgui="model-selector"] > button,
+[data-cgui="topbar"] [data-cgui="effort-selector"] > button,
+[data-cgui="topbar"] [data-cgui="mode-selector"] > button,
+[data-cgui="topbar"] [data-cgui="theme-btn"],
+[data-cgui="topbar"] [data-tour="remote-control"] > button {
   height: var(--topbar-control-h);
   display: inline-flex;
   align-items: center;
 }
 
-/* r13-p2-17:右侧面板通栏(dsh 式)——与 .sidebar-flank 同源,分隔线在左缘。
-   m-3 悬浮圆角卡退役:顶天立地贴右缘,零外边距零圆角零投影,观感全走 token
-   (玻璃拟态家族经同批 token 自动恢复透底/磨砂,同样通栏)。 */
-.panel-flank {
+/* r13-p2-17 / Layout C:右侧面板通栏与最右侧 12 面板竖轨(单线分隔统一由 .cgui-resizer 承担,无双边框) */
+.panel-flank,
+.cgui-rail-flank {
   background: color-mix(in srgb, var(--glass-thick-bg) var(--surface-alpha), var(--glass-underlay));
-  border-left: 1px solid var(--flank-edge);
   box-shadow: var(--shadow-bevel);
   -webkit-backdrop-filter: var(--backdrop-glass);
   backdrop-filter: var(--backdrop-glass);
+}
+
+/* Layout C 单线分隔条:自身提供 6px 负外边距拖拽热区,唯一 1px 视觉线由 ::after 渲染,杜绝双边框 */
+.cgui-resizer {
+  width: 6px;
+  margin-left: -3px;
+  margin-right: -3px;
+  cursor: col-resize;
+  position: relative;
+  flex-shrink: 0;
+  z-index: 20;
+}
+.cgui-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2.5px;
+  width: 1px;
+  background: var(--flank-edge);
+  transition: background 120ms ease, width 120ms ease, left 120ms ease;
+}
+.cgui-resizer:hover::after,
+.cgui-resizer.dragging::after {
+  background: var(--color-accent);
+  width: 2px;
+  left: 2px;
+}
+.cgui-resizer-y {
+  height: 6px;
+  margin-top: -3px;
+  margin-bottom: -3px;
+  cursor: row-resize;
+  position: relative;
+  flex-shrink: 0;
+  z-index: 20;
+}
+.cgui-resizer-y::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 2.5px;
+  height: 1px;
+  background: var(--flank-edge);
+  transition: background 120ms ease, height 120ms ease, top 120ms ease;
+}
+.cgui-resizer-y:hover::after,
+.cgui-resizer-y.dragging::after {
+  background: var(--color-accent);
+  height: 2px;
+  top: 2px;
+}
+
+/* Layout C 组级原子退化：同组任一按钮文本放不下时整组加 .group-icon-only 同步切纯图标 */
+.group-icon-only .ctrl-label,
+.group-icon-only .ctrl-caret {
+  display: none !important;
+}
+.group-icon-only button {
+  gap: 0 !important;
+  padding-left: 6px !important;
+  padding-right: 6px !important;
+}
+.group-icon-only .cgui-atomic-btn {
+  padding-left: 6px !important;
+  padding-right: 6px !important;
+}
+.group-icon-only .cgui-rail-item {
+  justify-content: center !important;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+}
+
+/* Layout C 右侧功能舞台容器查询：220px 最小宽下 12 个功能面板自动降单列、零溢出、零压边 */
+.cgui-stage-body {
+  container-type: inline-size;
+  container-name: cgui-stage;
+  overflow-x: hidden;
+}
+.cgui-stage-body .grid > * {
+  min-width: 0;
+}
+@container cgui-stage (max-width: 260px) {
+  .cgui-stage-body .grid-cols-2,
+  .cgui-stage-body .grid-cols-3,
+  .cgui-stage-body .cgui-stage-grid-2 {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  .cgui-stage-body .grid-cols-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
 }
 
 /* r11-⑧:backdrop-blur 散写收敛。soft = 遮罩/卡片级轻磨砂(玻璃 4px),

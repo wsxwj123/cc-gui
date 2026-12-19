@@ -1931,9 +1931,19 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   // 与上面 per-turn 的 usage 口径不同,后者只归集主回合)。绝不能用 result 事件
   // 的整轮累加 usage 替代(cache_read 会被加 N 遍)。
   const sessionUsageById = new Map();
+  let lastPromptTsMs = null;
 
   function flushTurn() {
     if (currentTurn && (currentTurn.text.length > 0 || currentTurn.thinking.length > 0 || currentTurn.toolCalls.length > 0)) {
+      if (!(Number.isFinite(currentTurn.durationMs) && currentTurn.durationMs > 0)) {
+        const endMs = currentTurn.timestamp ? Date.parse(currentTurn.timestamp) : NaN;
+        const startMs = Number.isFinite(currentTurn._startTsMs) ? currentTurn._startTsMs : lastPromptTsMs;
+        if (Number.isFinite(endMs) && Number.isFinite(startMs)) {
+          const diff = endMs - startMs;
+          if (diff >= 50 && diff <= 3_600_000) currentTurn.durationMs = diff;
+        }
+      }
+      delete currentTurn._startTsMs;
       // W8(R1/R2):一轮可含 N 次 API 调用(工具循环),usage 此前 last-one-wins →
       // output 系统性少算(只剩最后一次调用的)。改为按 message.id 去重后四字段分别
       // 累加 → `usage`(消耗口径,供气泡输入/输出/缓存与成本)。
@@ -1968,6 +1978,10 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
 
   for (const record of records) {
     if (record.type === 'user') {
+      if (!record.isMeta && record.timestamp) {
+        const parsedTs = Date.parse(record.timestamp);
+        if (Number.isFinite(parsedTs)) lastPromptTsMs = parsedTs;
+      }
       // Claude Desktop injects a synthetic user message ("Continue from where
       // you left off.") flagged isMeta when it resumes a session. isMeta records
       // are CLI/Desktop bookkeeping, never a real prompt — Desktop itself never
@@ -2087,6 +2101,9 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
           model: record.message?.model || null,
           usage: null,
           timestamp: record.timestamp,
+          _startTsMs: Number.isFinite(lastPromptTsMs)
+            ? lastPromptTsMs
+            : (record.timestamp ? Date.parse(record.timestamp) : NaN),
           sessionId: record.sessionId,
         };
       }
@@ -2177,6 +2194,15 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         }
       }
       if (record.timestamp) currentTurn.timestamp = record.timestamp;
+    } else if (record.type === 'system' && record.subtype === 'turn_duration') {
+      const dur = Number(record.durationMs);
+      if (Number.isFinite(dur) && dur > 0) {
+        if (currentTurn) {
+          currentTurn.durationMs = dur;
+        } else if (messages.length > 0 && messages[messages.length - 1]?.type === 'turn' && !messages[messages.length - 1].durationMs) {
+          messages[messages.length - 1].durationMs = dur;
+        }
+      }
     } else if (record.type === 'system' && record.subtype === 'model_refusal_fallback') {
       // r200:命令行中途换了模型的通知。在换模型的位置切开这一轮、放一行说明(与 task-notice 同口径:切段保住位置)。
       // r206:scope 为 'local' 的是子代理 / 旁问 / 后台分支那一次回复换了模型,会话的模型没变 —— 不画进主对话,
