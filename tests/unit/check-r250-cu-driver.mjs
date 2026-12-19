@@ -72,14 +72,12 @@ async function main() {
     });
   });
 
-  await check('D03', 'exec_failed:不存在可执行文件、非零退出、超时(2 秒口径,测试缩短)、exec 抛错', async () => {
+  await check('D03', '覆盖路径不存在→视为缺失返回 null;exec_failed:非零退出、超时(2 秒口径,测试缩短)、exec 抛错', async () => {
     const missing = await resolveDriver({
       env: { [DRIVER_ENV_OVERRIDE]: join(base, 'no-such-driver') }, platform: 'darwin',
       resourcesDir: null, repoRoot: join(base, 'none'), lockFile: join(base, 'no-lock.json'),
     });
-    assert.equal(missing.invalidReason, 'exec_failed');
-    assert.equal(missing.version, null);
-    assert.equal(missing.source, 'override');
+    assert.equal(missing, null);
 
     const nonzero = await resolveDriver({
       env: { [DRIVER_ENV_OVERRIDE]: script('echo "cua-driver 0.76.7"; exit 3') }, platform: 'darwin',
@@ -98,6 +96,7 @@ async function main() {
       env: { [DRIVER_ENV_OVERRIDE]: '/abs/driver' }, platform: 'darwin',
       resourcesDir: null, repoRoot: join(base, 'none'), lockFile: join(base, 'no-lock.json'),
       exec: async () => { throw new Error('boom'); },
+      exists: () => true,
     });
     assert.equal(threw.invalidReason, 'exec_failed');
   });

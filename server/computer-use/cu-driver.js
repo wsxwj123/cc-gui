@@ -169,6 +169,9 @@ export async function resolveDriver(options = {}) {
         invalidReason: 'not_absolute',
       };
     }
+    // 绝对路径但文件不存在 = 没找到驱动(INTERFACE §3.1/§6:CU_DRIVER_MISSING、driver:null);
+    // 存在但执行失败/超时/输出不可解析才算无效驱动。
+    if (!exists(override)) return null;
     return validateCandidate(override, 'override', ctx);
   }
 
