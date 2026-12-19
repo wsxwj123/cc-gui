@@ -578,6 +578,40 @@ try {
     } finally { handle.uninstall(); }
   });
 
+  await check('G2 生产装配:「只这个会话」授权经 installComputerUseAccess 进入运行时清单', async () => {
+    const accessMod = await import('../../server/computer-use/cu-access.js');
+    const routeMod = await import('../../server/routes/computer-use-access.js');
+    routeMod.installComputerUseAccess();
+    routeMod.installComputerUseAccess(); // 幂等
+    const svc = accessMod.getCuAccessService();
+    const sid = 'sid-prod-grants';
+    svc.addSessionGrant(sid, [
+      { kind: 'app', id: 'com.example.Notes', name: 'Notes' },
+      { kind: 'clipboard' },
+      { kind: 'browserProfile' },
+    ]);
+    const handle = cu.installComputerUseSession({
+      runtimeDir: join(TMP, 'rt-g2'),
+      readGrants: () => null,
+      port: 7788, logger: () => {},
+    });
+    try {
+      const reader = handle.manager.getGrantsForSession(sid);
+      assert.deepEqual(reader.sessionApps, [{ id: 'com.example.Notes', name: 'Notes' }]);
+      assert.equal(reader.sessionClipboard, true);
+      assert.equal(reader.sessionBrowserProfile, true);
+      const plan = handle.manager._computePlan(sid);
+      assert.equal(plan.browserProfile, true);
+      assert.ok(plan.manifestYaml.includes('bundle_id: com.example.Notes'), '清单应含会话级应用');
+      assert.ok(plan.manifestYaml.includes('system_clipboard') && plan.manifestYaml.includes('- text'), '清单应含会话级剪贴板');
+      assert.ok(plan.manifestYaml.includes('kind: existing_profile'), '清单应含会话级现有浏览器');
+    } finally {
+      cu.setSessionGrantsProvider(null);
+      svc.onComputerUseDisabled();
+      handle.uninstall();
+    }
+  });
+
   await check('S1 manager 复用、幂等安装与 syncComputerUseSession 卸载/恢复', async () => {
     const { mgr, deps, state } = makeDeps();
     const handle = cu.installComputerUseSession(deps);

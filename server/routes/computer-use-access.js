@@ -7,7 +7,9 @@
 // 同时导出 installComputerUseAccess():装配 cu-access 的令牌校验/运行时/权限档来源,并注册会话生命周期钩子。
 import { Router } from 'express';
 import { grantTokenMatches } from '../computer-use/grant-token.js';
-import { verifyAccessToken, accessTokenRevoked, getRuntimeManager } from '../computer-use/cu-session.js';
+import {
+  verifyAccessToken, accessTokenRevoked, getRuntimeManager, setSessionGrantsProvider,
+} from '../computer-use/cu-session.js';
 import { registerSessionRuntimeHooks, getActiveChatProcesses } from './chat.js';
 import { ACCESS_ERRORS, CuAccessError, configureCuAccessRuntime, getCuAccessService } from '../computer-use/cu-access.js';
 
@@ -40,6 +42,8 @@ export function installComputerUseAccess() {
     getSessionMode: (sessionId) => resolveSessionMode(sessionId),
     grantTokenMatches: (token) => grantTokenMatches(token),
   });
+  // 「只这个会话」授权保存在 cu-access 单例内存里,接到会话运行时的授权读取(读不到会话清单时返回空摘要)。
+  setSessionGrantsProvider((sessionId) => getCuAccessService().getSessionGrantSummary(sessionId));
   if (hooksInstalled) return;
   hooksInstalled = true;
   registerSessionRuntimeHooks({
