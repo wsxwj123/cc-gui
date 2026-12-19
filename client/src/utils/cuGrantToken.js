@@ -1,11 +1,15 @@
-// r154:电脑操控「面板凭证」。非 Tauri 宿主(开发/测试/旧验收自起后端)在 WS 握手通过后对该连接单发
-// {type:'cu:grant-token', token};原生 Tauri 外壳宿主(r250 安全修复起)不经 WS 下发,由后端写入
+// r250:电脑操控「面板凭证」与桌面窗口凭证。非 Tauri 宿主(开发/测试/旧验收自起后端)在 WS 握手通过后对该连接
+// 单发 {type:'cu:grant-token', token};原生 Tauri 外壳宿主(r250 安全修复起)不经 WS 下发,由后端写入
 // ~/.claude-gui/cu-runtime/panel-token,页面经原生命令 cu_grant_token() 读取(见 loadCuGrantTokenFromTauri)。
-// 面板发授权类写入(正向意图)时放进请求头回传。
-// 只放内存(模块级变量):不写 localStorage / sessionStorage —— 凭证落到持久存储,
+// 原生窗口拿到凭证后同时写入仅同源路径 Cookie cgui_wt 并包装 window.fetch(同源 /api 请求先等凭证就绪再补
+// 请求头),覆盖 <img>/<audio>/<video>/CSS/WebSocket 等不经过 fetch 的同源请求;普通浏览器页面没有
+// __TAURI_INTERNALS__,不取凭证、不写 Cookie、不包装 fetch。
+// 凭证只放内存(模块级变量):不写 localStorage / sessionStorage —— 凭证落到持久存储,
 // 任何能读浏览器存储的东西都能拿去盲打授权接口。服务重启后 WS 重连或外壳重新读取会覆盖。
 
 let grantToken = '';
+let tokenLoadPromise = null;
+let fetchGateInstalled = false;
 
 export function setCuGrantToken(token) {
   if (typeof token !== 'string' || !token) return; // 非字符串 / 空串忽略,不清掉已有值
@@ -16,17 +20,111 @@ export function getCuGrantToken() {
   return grantToken;
 }
 
-// 仅在原生 Tauri 外壳的页面里读面板凭证(普通浏览器页面没有 __TAURI_INTERNALS__,立即返回空串)。
-// 不静态 import pickDirectory:旧单测在 node 里直接 import 本模块。
-export async function loadCuGrantTokenFromTauri() {
-  if (!(typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window)) return '';
+function isTauriWindow() {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+function applyWindowCookie(token) {
   try {
+    if (typeof document !== 'undefined') document.cookie = `cgui_wt=${token}; Path=/; SameSite=Strict`;
+  } catch { /* 无 document(非浏览器环境) */ }
+}
+
+function announceTokenReady() {
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('cgui:cu-grant-token', { detail: { ok: true } }));
+    }
+  } catch { /* 事件派发失败不影响凭证使用 */ }
+}
+
+async function readGrantTokenFromTauri() {
+  if (!isTauriWindow()) return '';
+  try {
+    // 不静态 import @tauri-apps/api/core:旧单测在 node 里直接 import 本模块,无 window 时不会走到这里。
     const core = await import('@tauri-apps/api/core');
     const token = await core.invoke('cu_grant_token');
     if (typeof token === 'string' && /^[0-9a-fA-F]{64}$/.test(token)) {
       setCuGrantToken(token);
+      applyWindowCookie(token);
+      announceTokenReady();
       return token;
     }
   } catch { /* 非 Tauri 环境或原生命令失败:静默 */ }
   return '';
 }
+
+// 缓存 Promise:多次调用(挂载、WS 建连、每个 fetch)复用一次 invoke;失败后清缓存允许下次重试。
+// 缓存成功时每次调用再写一次同值 Cookie(幂等),避免会话期间 Cookie 被清掉后取不到。
+export async function loadCuGrantTokenFromTauri() {
+  if (!isTauriWindow()) return '';
+  if (!tokenLoadPromise) {
+    const p = readGrantTokenFromTauri().then((token) => {
+      if (!token && tokenLoadPromise === p) tokenLoadPromise = null;
+      return token;
+    }).catch(() => {
+      if (tokenLoadPromise === p) tokenLoadPromise = null;
+      return '';
+    });
+    tokenLoadPromise = p;
+  }
+  const token = await tokenLoadPromise;
+  if (token) applyWindowCookie(token);
+  return token;
+}
+
+function sameOriginApiUrl(input) {
+  try {
+    const raw = typeof input === 'string' ? input
+      : (input && typeof input.url === 'string' ? input.url : '');
+    if (!raw) return false;
+    const base = (typeof window !== 'undefined' && window.location && typeof window.location.href === 'string' && window.location.href)
+      || 'http://localhost/';
+    const target = new URL(raw, base);
+    const origin = new URL(base).origin;
+    if (target.origin !== origin) return false;
+    const p = target.pathname.toLowerCase();
+    return p === '/api' || p.startsWith('/api/');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 原生 Tauri 窗口内包装 window.fetch(幂等,只包一次):同源 /api/ 请求先 await 凭证就绪(保证 Cookie 已设;
+ * 失败不阻止请求,由服务端拒绝),拿到 token 且调用方未显式带 X-CGUI-Grant-Token 时补上该请求头。
+ * 非 Tauri 页面不包装任何东西。
+ */
+export function installTauriFetchGate() {
+  if (fetchGateInstalled) return;
+  if (!isTauriWindow() || typeof window.fetch !== 'function') return;
+  const origFetch = window.fetch;
+  window.fetch = async function tauriWindowFetch(input, init) {
+    let token = '';
+    const isRequestObj = typeof Request !== 'undefined' && input instanceof Request;
+    const rawUrl = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : '');
+    if (sameOriginApiUrl(rawUrl)) {
+      try { token = await loadCuGrantTokenFromTauri(); } catch { token = ''; }
+    }
+    if (token) {
+      if (isRequestObj) {
+        if (!input.headers.has('X-CGUI-Grant-Token')) {
+          const headers = new Headers(input.headers);
+          headers.set('X-CGUI-Grant-Token', token);
+          input = new Request(input, { headers });
+        }
+      } else {
+        const headers = new Headers((init && init.headers) || undefined);
+        if (!headers.has('X-CGUI-Grant-Token')) {
+          headers.set('X-CGUI-Grant-Token', token);
+          init = { ...(init || {}), headers };
+        }
+      }
+    }
+    return origFetch.call(window, input, init);
+  };
+  fetchGateInstalled = true;
+}
+
+// 模块加载即尝试安装(非 Tauri / 无 window 时什么都不做,旧单测在 node 里直接 import 不受影响)。
+installTauriFetchGate();

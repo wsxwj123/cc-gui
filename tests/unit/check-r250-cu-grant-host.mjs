@@ -39,6 +39,13 @@ async function check(id, title, fn) {
   }
 }
 
+const GRANT_FORBIDDEN_BODY = (body) => assert.deepEqual(body, {
+  ok: false, code: 'CU_GRANT_FORBIDDEN', error: commonMod.GRANT_FORBIDDEN_MESSAGE,
+});
+const CU_WINDOW_FORBIDDEN_BODY = (body) => assert.deepEqual(body, {
+  ok: false, code: 'CU_WINDOW_FORBIDDEN', error: '本机浏览器访问受限：请使用 CC-GUI 桌面窗口。',
+});
+
 // ── 1. isTauriHost ─────────────────────────────────────────────────────────
 await check('H01', 'isTauriHost:CGUI_TAURI=1 真,未设/其他值假', () => {
   assert.equal(grantMod.isTauriHost({ CGUI_TAURI: '1' }), true);
@@ -190,8 +197,67 @@ await check('H06', '前端 loadCuGrantTokenFromTauri:非 Tauri 返回空串;调�
   assert.ok(srcToken.includes("invoke('cu_grant_token')"));
   assert.ok(srcToken.includes('/^[0-9a-fA-F]{64}$/'));
   assert.ok(srcToken.includes('setCuGrantToken(token)'));
+  // r250 第 2 轮:窗口凭证 Cookie、就绪事件与 fetch 包装
+  assert.ok(srcToken.includes('document.cookie = `cgui_wt=${token}; Path=/; SameSite=Strict`'), '写入仅路径 Cookie cgui_wt(SameSite=Strict)');
+  assert.ok(srcToken.includes("new CustomEvent('cgui:cu-grant-token', { detail: { ok: true } })"), '拿到 token 后派发就绪事件');
+  assert.ok(srcToken.includes('export function installTauriFetchGate()'));
+  assert.ok(srcToken.includes("if (!isTauriWindow() || typeof window.fetch !== 'function') return;"), '非 Tauri 不包装 fetch');
+  assert.ok(srcToken.includes("if (!headers.has('X-CGUI-Grant-Token'))"), '调用方已带凭证头时不覆盖');
+  assert.ok(srcToken.includes('installTauriFetchGate();'), '模块加载自动尝试安装');
+
+  // 运行期:模拟 Tauri 窗口的 window/document,验证 Cookie、事件与 fetch 包装行为
+  {
+    const savedWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const savedDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const cookies = [];
+    const events = [];
+    const calls = [];
+    const fakeToken = 'c'.repeat(64);
+    try {
+      globalThis.document = { set cookie(v) { cookies.push(v); }, get cookie() { return cookies[cookies.length - 1] || ''; } };
+      globalThis.window = {
+        __TAURI_INTERNALS__: { invoke: async (cmd) => (cmd === 'cu_grant_token' ? fakeToken : '') },
+        location: { href: 'http://127.0.0.1:6677/' },
+        dispatchEvent: (ev) => { events.push(ev); return true; },
+        fetch: async (input, init) => { calls.push({ url: typeof input === 'string' ? input : input?.url, init }); return { ok: true }; },
+      };
+      tokenMod.installTauriFetchGate();
+      const wrapped = window.fetch;
+      assert.notEqual(wrapped, undefined);
+      assert.equal(await tokenMod.loadCuGrantTokenFromTauri(), fakeToken, '原生 IPC 取到 64 位 hex token');
+      assert.equal(cookies.some((c) => c === `cgui_wt=${fakeToken}; Path=/; SameSite=Strict`), true, '拿到 token 后写 Cookie');
+      assert.equal(events.some((e) => e?.type === 'cgui:cu-grant-token' && e?.detail?.ok === true), true, '派发凭证就绪事件');
+      assert.equal(tokenMod.getCuGrantToken(), fakeToken);
+      // 同源 /api 请求:自动补 X-CGUI-Grant-Token 头(不改调用方传入的头对象)
+      const callerHeaders = { 'X-Other': '1' };
+      await wrapped('/api/computer-use/status', { method: 'GET', headers: callerHeaders });
+      const h1 = calls[calls.length - 1].init.headers;
+      assert.equal(h1.get('X-CGUI-Grant-Token'), fakeToken);
+      assert.equal(h1.get('X-Other'), '1');
+      assert.equal(callerHeaders['X-CGUI-Grant-Token'], undefined, '不污染调用方头对象');
+      // 调用方已显式带头:保留原值
+      await wrapped('/api/computer-use/status', { headers: { 'X-CGUI-Grant-Token': 'custom' } });
+      assert.equal(new Headers(calls[calls.length - 1].init.headers).get('X-CGUI-Grant-Token'), 'custom');
+      // 跨源 /api 与非 /api 路径不补头
+      await wrapped('http://evil.example/api/computer-use/status');
+      assert.equal(calls[calls.length - 1].init, undefined, '跨源不补头不改 init');
+      await wrapped('/apiary/other');
+      assert.equal(calls[calls.length - 1].init, undefined, '非 /api 路径不补头');
+      // 幂等:二次安装不再包裹
+      tokenMod.installTauriFetchGate();
+      assert.equal(window.fetch, wrapped, '只包一次');
+    } finally {
+      if (savedWin) Object.defineProperty(globalThis, 'window', savedWin); else delete globalThis.window;
+      if (savedDoc) Object.defineProperty(globalThis, 'document', savedDoc); else delete globalThis.document;
+    }
+  }
+
   const wsSrc = fs.readFileSync(path.join(ROOT, 'client/src/hooks/useWebSocket.js'), 'utf8');
   assert.match(wsSrc, /ws\.onopen = \(\) => \{[\s\S]{0,400}?loadCuGrantTokenFromTauri\(\)/);
+  assert.match(wsSrc, /await loadCuGrantTokenFromTauri\(\);[\s\S]{0,400}?new WebSocket\(/, 'useWebSocket 建连前先等窗口凭证');
+  const termSrc = fs.readFileSync(path.join(ROOT, 'client/src/components/TerminalPanel.jsx'), 'utf8');
+  assert.ok(termSrc.includes("import { loadCuGrantTokenFromTauri } from '../utils/cuGrantToken.js'"));
+  assert.match(termSrc, /await loadCuGrantTokenFromTauri\(\);[\s\S]{0,400}?new WebSocket\(/, 'TerminalPanel 建连前先等窗口凭证');
   assert.ok(wsSrc.includes("case 'cu:grant-token':"), '非 Tauri 宿主靠 WS 帧仍保留');
   assert.match(wsSrc, /case 'cu:grant-token':\s*(\/\/[^\n]*\n\s*)*setCuGrantToken\(data\.token\);/);
   const appSrc = fs.readFileSync(path.join(ROOT, 'client/src/App.jsx'), 'utf8');
@@ -206,11 +272,71 @@ await check('H06', '前端 loadCuGrantTokenFromTauri:非 Tauri 返回空串;调�
   assert.ok(cardSrc.includes('/api/computer-use/access/pending?sessionId=${encodeURIComponent(sid)}'));
   assert.ok(cardSrc.includes("headers['X-CGUI-Grant-Token'] = token"));
   assert.ok(cardSrc.includes('\\p{Cf}'), 'reasonShown 做同等清洗');
+  assert.ok(cardSrc.includes("window.addEventListener('cgui:cu-grant-token', onReconnect)"), '凭证就绪后补拉待决列表');
+  assert.ok(cardSrc.includes("window.removeEventListener('cgui:cu-grant-token', onReconnect)"));
   const docsSrc = fs.readFileSync(path.join(ROOT, 'docs/computer-use.md'), 'utf8');
   assert.ok(docsSrc.includes('安全机制与边界'));
   assert.equal(docsSrc.includes('X-CGUI-Grant-Token'), false, '文档不得出现大写请求头字面量(旧验收约束)');
   assert.equal(docsSrc.includes('cu:grant-token'), false, '文档不得出现 WS 帧类型字面量(旧验收约束)');
   assert.ok(docsSrc.includes('8.3 短名') && docsSrc.includes('UNC'));
+});
+
+// ── 6b. 窗口凭证门(window-gate.js)纯函数与中间件 ────────────────────────────
+await check('H06b', 'window-gate:isAuthExemptPath 最小放行集;windowCredentialOk 认头/Cookie/查询参数;中间件仅 Tauri 本机生效', async () => {
+  const gate = await importFile('server/computer-use/window-gate.js');
+  assert.equal(gate.isAuthExemptPath('/api/login'), true);
+  assert.equal(gate.isAuthExemptPath('/api/auth-status'), true);
+  assert.equal(gate.isAuthExemptPath('/api/health'), true);
+  assert.equal(gate.isAuthExemptPath('/API/LOGIN/'), true, '与 Express 同样大小写不敏感、容尾斜杠');
+  for (const p of ['/api/computer-use/status', '/api/files/read', '/api/healthz', '/api/login/x', '/api', '', null]) {
+    assert.equal(gate.isAuthExemptPath(p), false, `${p} 不应放行`);
+  }
+  const token = grantMod.getGrantToken();
+  const reqOf = (o = {}) => ({ headers: o.headers || {}, url: o.url || '/api/computer-use/status', originalUrl: o.originalUrl });
+  assert.equal(gate.windowCredentialOk(reqOf({ headers: { 'x-cgui-grant-token': token } })), true, '请求头凭证');
+  assert.equal(gate.windowCredentialOk(reqOf({ headers: { cookie: `a=1; cgui_wt=${token}; b=2` } })), true, 'Cookie 凭证');
+  assert.equal(gate.windowCredentialOk(reqOf({ url: `/api/computer-use/status?wt=${token}` })), true, '查询参数凭证');
+  assert.equal(gate.windowCredentialOk(reqOf({ headers: { 'x-cgui-grant-token': 'f'.repeat(64) } })), false, '错 token 拒绝');
+  assert.equal(gate.windowCredentialOk(reqOf({ headers: { cookie: 'cgui_wt=bad; other=%zz' } })), false, '畸形 Cookie 不抛');
+  assert.equal(gate.windowCredentialOk(reqOf({ headers: { 'x-cgui-grant-token': [token, token] } })), false, '重复头拼数组不认');
+  assert.equal(gate.windowCredentialOk(reqOf({ url: `/api/computer-use/status?wt=${'0'.repeat(64)}` })), false);
+
+  let mw = null;
+  gate.installWindowGate({ use(fn) { mw = fn; } });
+  assert.equal(typeof mw, 'function');
+  const run = (req, env) => {
+    const prev = process.env.CGUI_TAURI;
+    if (env === undefined) delete process.env.CGUI_TAURI; else process.env.CGUI_TAURI = env;
+    try {
+      let nextCalled = false;
+      let out = null;
+      const res = { status(s) { out = { status: s, body: null }; return res; }, json(b) { out.body = b; return res; } };
+      mw({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:6677' }, ...req, path: req.path }, res, () => { nextCalled = true; });
+      return { nextCalled, out };
+    } finally {
+      if (prev === undefined) delete process.env.CGUI_TAURI; else process.env.CGUI_TAURI = prev;
+    }
+  };
+  // 非 Tauri 宿主:原样放行
+  assert.equal(run({ path: '/api/computer-use/status' }, undefined).nextCalled, true, '非 Tauri 不设门');
+  // Tauri 本机:无凭证 403 窗口拒绝;带凭证/豁免路径/静态页面放行
+  const denied = run({ path: '/api/computer-use/status' }, '1');
+  assert.equal(denied.nextCalled, false);
+  assert.equal(denied.out.status, 403);
+  CU_WINDOW_FORBIDDEN_BODY(denied.out.body);
+  assert.equal(run({ path: '/api/computer-use/status', headers: { host: '127.0.0.1:6677', cookie: `cgui_wt=${token}` } }, '1').nextCalled, true);
+  assert.equal(run({ path: '/api/health' }, '1').nextCalled, true);
+  assert.equal(run({ path: '/api/login' }, '1').nextCalled, true);
+  assert.equal(run({ path: '/index.html' }, '1').nextCalled, true, '静态页面放行');
+  // 非回环(来自 LAN/隧道):不归窗口门管,继续走密码闸
+  {
+    const prev = process.env.CGUI_TAURI; process.env.CGUI_TAURI = '1';
+    try {
+      let nextCalled = false;
+      mw({ socket: { remoteAddress: '192.168.1.20' }, headers: { host: '127.0.0.1:6677' }, path: '/api/computer-use/status', url: '/api/computer-use/status' }, null, () => { nextCalled = true; });
+      assert.equal(nextCalled, true, '远程请求不由窗口门拒绝');
+    } finally { if (prev === undefined) delete process.env.CGUI_TAURI; else process.env.CGUI_TAURI = prev; }
+  }
 });
 
 // ── 7. 隔离后端黑盒:WS、panel-token、管理端点凭证 ───────────────────────────
@@ -276,10 +402,11 @@ async function startBackend({ home, tauri }) {
   };
 }
 
-async function api(base, method, p, { body, token } = {}) {
-  const headers = {};
+async function api(base, method, p, { body, token, cookie, headers: extraHeaders } = {}) {
+  const headers = { ...(extraHeaders || {}) };
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (token) headers['x-cgui-grant-token'] = token;
+  if (cookie) headers.cookie = cookie;
   const r = await fetch(base + p, {
     method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
   });
@@ -289,25 +416,30 @@ async function api(base, method, p, { body, token } = {}) {
   return { status: r.status, body: json, text };
 }
 
-function observeWs(base, waitMs, stopOnToken = false) {
+function observeWs(base, waitMs, stopOnToken = false, { headers = null, query = '' } = {}) {
   const wsBase = base.replace(/^http/, 'ws');
   return new Promise((resolve) => {
     const frames = [];
     let done = false;
+    let opened = false;
+    let status = null;
     let ws;
-    const finish = (opened) => {
+    const finish = (op, st) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       try { ws?.terminate(); } catch { /* ignore */ }
-      resolve({ frames, opened });
+      resolve({ frames, opened: op, status: st === undefined ? status : st });
     };
-    const timer = setTimeout(() => finish(true), waitMs + 4000);
+    const timer = setTimeout(() => finish(opened), waitMs + 4000);
     try {
-      ws = new WebSocket(`${wsBase}/ws`, { origin: base });
-    } catch (e) { resolve({ frames, opened: false, error: String(e) }); return; }
+      ws = new WebSocket(`${wsBase}/ws${query}`, { origin: base, ...(headers ? { headers } : {}) });
+    } catch (e) { resolve({ frames, opened: false, status: null, error: String(e) }); return; }
+    ws.on('unexpected-response', (_req, res) => { status = res.statusCode; finish(false, status); });
     ws.on('open', () => {
+      opened = true;
       if (stopOnToken) return;
+      try { ws.send(JSON.stringify({ type: 'ping' })); } catch { /* ignore */ }
       setTimeout(() => finish(true), waitMs);
     });
     ws.on('message', (d) => {
@@ -316,15 +448,12 @@ function observeWs(base, waitMs, stopOnToken = false) {
       frames.push(j);
       if (stopOnToken && j?.type === 'cu:grant-token') finish(true);
     });
-    ws.on('error', () => { /* 连接失败由超时收尾 */ });
+    ws.on('error', () => { if (!opened) finish(false); });
+    ws.on('close', () => { if (!opened) finish(false); });
   });
 }
 
-const GRANT_FORBIDDEN_BODY = (body) => assert.deepEqual(body, {
-  ok: false, code: 'CU_GRANT_FORBIDDEN', error: commonMod.GRANT_FORBIDDEN_MESSAGE,
-});
-
-await check('H07', '隔离后端(CGUI_TAURI=1):WS 不下发凭证;panel-token 0600/64hex;管理端点无凭证 403、带凭证通过、错凭证 403', async () => {
+await check('H07', '隔离后端(CGUI_TAURI=1):窗口凭证门挡住无凭证 HTTP/WS;头/Cookie/查询参数通过;终端 WS 无凭证被拒;管理端点仍需面板凭证', async () => {
   const home = makeHome('tauri-home');
   const backend = await startBackend({ home, tauri: true });
   try {
@@ -334,26 +463,76 @@ await check('H07', '隔离后端(CGUI_TAURI=1):WS 不下发凭证;panel-token 06
     const token = raw.trim();
     assert.match(raw, /^[0-9a-f]{64}\n$/, 'panel-token 内容为 64 位 hex 加换行');
     if (POSIX) assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
-    const wsRes = await observeWs(backend.base, 600);
-    assert.equal(wsRes.opened, true, 'WS 应能连上');
-    assert.equal(wsRes.frames.filter((f) => f?.type === 'cu:grant-token').length, 0, 'Tauri 宿主下不得经 WS 下发凭证');
+    const plainFile = path.join(home, 'plain-note.txt');
+    fs.writeFileSync(plainFile, 'hello-r250');
+    const plainApi = `/api/files/read?path=${encodeURIComponent(plainFile)}`;
 
-    const noTokEnable = await api(backend.base, 'POST', '/api/computer-use/enable', { body: { thirdPartyLoad: false } });
-    assert.equal(noTokEnable.status, 403);
-    GRANT_FORBIDDEN_BODY(noTokEnable.body);
-    const noTokDoctor = await api(backend.base, 'POST', '/api/computer-use/doctor', { body: {} });
-    assert.equal(noTokDoctor.status, 403);
-    GRANT_FORBIDDEN_BODY(noTokDoctor.body);
-    const noTokRestart = await api(backend.base, 'POST', '/api/computer-use/runtime/restart-all', { body: {} });
-    assert.equal(noTokRestart.status, 403);
-    GRANT_FORBIDDEN_BODY(noTokRestart.body);
-    const noTokPending = await api(backend.base, 'GET', '/api/computer-use/access/pending');
-    assert.equal(noTokPending.status, 403);
-    GRANT_FORBIDDEN_BODY(noTokPending.body);
-    const badTok = await api(backend.base, 'GET', '/api/computer-use/access/pending', { token: 'f'.repeat(64) });
-    assert.equal(badTok.status, 403);
-    GRANT_FORBIDDEN_BODY(badTok.body);
+    // 健康检查、登录页所需接口与静态页面外壳放行
+    const health = await api(backend.base, 'GET', '/api/health');
+    assert.equal(health.status, 200, '健康检查始终放行');
+    assert.equal(health.body?.ok, true);
+    const authStatus = await api(backend.base, 'GET', '/api/auth-status');
+    assert.equal(authStatus.status, 200, '登录页判定接口放行');
+    const staticPage = await api(backend.base, 'GET', '/');
+    assert.notEqual(staticPage.status, 403, '静态页面外壳放行(200 或未构建时 404)');
 
+    // 无凭证:/api/* 一律 403 CU_WINDOW_FORBIDDEN
+    const noCredStatus = await api(backend.base, 'GET', '/api/computer-use/status');
+    assert.equal(noCredStatus.status, 403);
+    CU_WINDOW_FORBIDDEN_BODY(noCredStatus.body);
+    const noCredRead = await api(backend.base, 'GET', plainApi);
+    assert.equal(noCredRead.status, 403);
+    CU_WINDOW_FORBIDDEN_BODY(noCredRead.body);
+    assert.equal(noCredRead.text.includes('hello-r250'), false, '拒绝响应不得含文件内容');
+    const noCredEnable = await api(backend.base, 'POST', '/api/computer-use/enable', { body: { thirdPartyLoad: false } });
+    assert.equal(noCredEnable.status, 403, '无凭证 enable 被窗口门拒绝(不需要带 token)');
+    CU_WINDOW_FORBIDDEN_BODY(noCredEnable.body);
+    const noCredPending = await api(backend.base, 'GET', '/api/computer-use/access/pending');
+    assert.equal(noCredPending.status, 403);
+    CU_WINDOW_FORBIDDEN_BODY(noCredPending.body);
+
+    // 错凭证(头 / Cookie)同样被窗口门拒绝
+    const badHeader = await api(backend.base, 'GET', '/api/computer-use/status', { token: 'f'.repeat(64) });
+    assert.equal(badHeader.status, 403);
+    CU_WINDOW_FORBIDDEN_BODY(badHeader.body);
+    const badCookie = await api(backend.base, 'GET', '/api/computer-use/status', { cookie: `cgui_wt=${'f'.repeat(64)}` });
+    assert.equal(badCookie.status, 403);
+    CU_WINDOW_FORBIDDEN_BODY(badCookie.body);
+
+    // 带凭证:请求头 / Cookie / 查询参数三种形态都通过窗口门
+    for (const [label, opt] of [
+      ['header', { token }],
+      ['cookie', { cookie: `cgui_wt=${token}` }],
+      ['query', {}],
+    ]) {
+      const p = label === 'query' ? `/api/computer-use/status?wt=${token}` : '/api/computer-use/status';
+      const r = await api(backend.base, 'GET', p, opt);
+      assert.equal(r.status, 200, `${label} 凭证应通过窗口门: ${r.text.slice(0, 160)}`);
+      assert.notEqual(r.body?.code, 'CU_WINDOW_FORBIDDEN');
+      assert.equal(r.body?.ok === false && r.body?.code === 'CU_GRANT_FORBIDDEN', false);
+    }
+    const readCookie = await api(backend.base, 'GET', plainApi, { cookie: `cgui_wt=${token}` });
+    assert.equal(readCookie.status, 200, `Cookie 凭证读普通文件应通过: ${readCookie.text.slice(0, 160)}`);
+    assert.equal(readCookie.body?.content, 'hello-r250');
+    const readHeader = await api(backend.base, 'GET', plainApi, { token });
+    assert.equal(readHeader.status, 200);
+    assert.equal(readHeader.body?.content, 'hello-r250');
+
+    // 窗口凭证通过(Cookie)但管理端点缺面板凭证请求头 → 仍按路由级 CU_GRANT_FORBIDDEN 拒绝
+    const cookieOnlyEnable = await api(backend.base, 'POST', '/api/computer-use/enable', { body: { thirdPartyLoad: false }, cookie: `cgui_wt=${token}` });
+    assert.equal(cookieOnlyEnable.status, 403);
+    GRANT_FORBIDDEN_BODY(cookieOnlyEnable.body);
+    const cookieOnlyDoctor = await api(backend.base, 'POST', '/api/computer-use/doctor', { body: {}, cookie: `cgui_wt=${token}` });
+    assert.equal(cookieOnlyDoctor.status, 403);
+    GRANT_FORBIDDEN_BODY(cookieOnlyDoctor.body);
+    const cookieOnlyRestart = await api(backend.base, 'POST', '/api/computer-use/runtime/restart-all', { body: {}, cookie: `cgui_wt=${token}` });
+    assert.equal(cookieOnlyRestart.status, 403);
+    GRANT_FORBIDDEN_BODY(cookieOnlyRestart.body);
+    const cookieOnlyPending = await api(backend.base, 'GET', '/api/computer-use/access/pending', { cookie: `cgui_wt=${token}` });
+    assert.equal(cookieOnlyPending.status, 403);
+    GRANT_FORBIDDEN_BODY(cookieOnlyPending.body);
+
+    // 带面板凭证请求头:窗口门与路由级凭证同时通过
     const okEnable = await api(backend.base, 'POST', '/api/computer-use/enable', { body: { thirdPartyLoad: false }, token });
     assert.equal(okEnable.status, 200, `带凭证 enable 应通过: ${okEnable.text}`);
     assert.equal(okEnable.body?.ok, true);
@@ -367,32 +546,44 @@ await check('H07', '隔离后端(CGUI_TAURI=1):WS 不下发凭证;panel-token 06
     const okRestart = await api(backend.base, 'POST', '/api/computer-use/runtime/restart-all', { body: {}, token });
     assert.equal(okRestart.status === 403 && okRestart.body?.code === 'CU_GRANT_FORBIDDEN', false);
     assert.equal(okRestart.status, 200, `restart-all: ${okRestart.text}`);
+
+    // WS:无凭证(或错凭证)握手被拒;带 Cookie 或 ?wt= 握手成功并可收帧;Tauri 宿主仍不经 WS 下发凭证。
+    // 终端面板的第二条 WS 连接同样受此握手门保护:无凭证连不上,term-open 等终端控制帧不可达。
+    const wsReject = await observeWs(backend.base, 300);
+    assert.equal(wsReject.opened, false, '无凭证 WS 握手应被拒');
+    assert.notEqual(wsReject.status, 101);
+    const wsRejectBad = await observeWs(backend.base, 300, false, { headers: { Cookie: `cgui_wt=${'f'.repeat(64)}` } });
+    assert.equal(wsRejectBad.opened, false, '错 Cookie 的 WS 握手应被拒');
+    const wsCookie = await observeWs(backend.base, 400, false, { headers: { Cookie: `cgui_wt=${token}` } });
+    assert.equal(wsCookie.opened, true, '带 Cookie 的 WS 握手应成功');
+    assert.ok(wsCookie.frames.some((f) => f?.type === 'pong'), '带凭证 WS 应能收发帧(ping→pong)');
+    assert.equal(wsCookie.frames.filter((f) => f?.type === 'cu:grant-token').length, 0, 'Tauri 宿主下不得经 WS 下发凭证');
+    const wsQuery = await observeWs(backend.base, 400, false, { query: `?wt=${token}` });
+    assert.equal(wsQuery.opened, true, '带 ?wt= 的 WS 握手应成功');
+    assert.ok(wsQuery.frames.some((f) => f?.type === 'pong'), '?wt= 凭证 WS 应能收发帧');
+    const wsHeader = await observeWs(backend.base, 400, false, { headers: { 'x-cgui-grant-token': token } });
+    assert.equal(wsHeader.opened, true, '带请求头的 WS 握手应成功');
+
     const logs = backend.logs();
     assert.equal(`${logs.out}\n${logs.err}`.includes(token), false, '凭证值不得出现在服务日志');
 
-    // 通用文件接口不得读出/列举电脑操控运行目录(panel-token、grants 等);整棵 cu-runtime 子树一律 403。
+    // 通用文件接口不得读出/列举电脑操控运行目录(panel-token、grants 等);整棵 cu-runtime 子树一律 403(带窗口凭证后仍生效)。
     const rtDir = path.dirname(tokenFile);
-    const readTok = await api(backend.base, 'GET', `/api/files/read?path=${encodeURIComponent(tokenFile)}`);
+    const readTok = await api(backend.base, 'GET', `/api/files/read?path=${encodeURIComponent(tokenFile)}`, { token });
     assert.equal(readTok.status, 403, `files/read 不得读出 panel-token: ${readTok.text.slice(0, 160)}`);
     assert.equal(readTok.text.includes(token), false, '响应不得含凭证');
-    const readTokRaw = await api(backend.base, 'GET', `/api/files/read?raw=1&path=${encodeURIComponent(tokenFile)}`);
+    const readTokRaw = await api(backend.base, 'GET', `/api/files/read?raw=1&path=${encodeURIComponent(tokenFile)}`, { token });
     assert.equal(readTokRaw.status, 403, 'raw 读同样拒绝');
     assert.equal(readTokRaw.text.includes(token), false, 'raw 响应不得含凭证');
-    const listRt = await api(backend.base, 'GET', `/api/files/list?path=${encodeURIComponent(rtDir)}`);
+    const listRt = await api(backend.base, 'GET', `/api/files/list?path=${encodeURIComponent(rtDir)}`, { token });
     assert.equal(listRt.status, 403, 'files/list 不得列出 cu-runtime 目录');
-    const searchRt = await api(backend.base, 'GET', `/api/files/search?cwd=${encodeURIComponent(rtDir)}&q=panel`);
+    const searchRt = await api(backend.base, 'GET', `/api/files/search?cwd=${encodeURIComponent(rtDir)}&q=panel`, { token });
     assert.equal(searchRt.status, 403, 'files/search 不得搜索 cu-runtime 目录');
     // 大小写变体:大小写不敏感文件系统(macOS/Windows)上也不得读出;Linux 上路径解析失败同样非 200。
     const upper = tokenFile.replace(/\.claude-gui([\\/])cu-runtime([\\/])panel-token$/, '.CLAUDE-GUI$1CU-RUNTIME$2panel-token');
-    const readUpper = await api(backend.base, 'GET', `/api/files/read?path=${encodeURIComponent(upper)}`);
+    const readUpper = await api(backend.base, 'GET', `/api/files/read?path=${encodeURIComponent(upper)}`, { token });
     assert.notEqual(readUpper.status, 200, '大小写变体不得读出 panel-token');
     assert.equal(readUpper.text.includes(token), false, '大小写变体响应不得含凭证');
-    // 对照:HOME 下普通文件仍可经 files/read 读出(保护只限 cu-runtime 子树)。
-    const plainFile = path.join(home, 'plain-note.txt');
-    fs.writeFileSync(plainFile, 'hello-r250');
-    const readPlain = await api(backend.base, 'GET', `/api/files/read?path=${encodeURIComponent(plainFile)}`);
-    assert.equal(readPlain.status, 200, `普通家目录文件应仍可读: ${readPlain.text.slice(0, 160)}`);
-    assert.equal(readPlain.body?.content, 'hello-r250');
   } finally { await backend.stop(); }
   // 后端经 SIGTERM 正常退出时应删除 panel-token(退出清理任务)。
   assert.equal(fs.existsSync(path.join(home, '.claude-gui', 'cu-runtime', 'panel-token')), false, '后端退出应删除 panel-token');

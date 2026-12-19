@@ -27,6 +27,7 @@ import terminalRoutes, { handleTerminalMessage, handleTerminalClose, handleTermi
 import computerUseRoutes from './routes/computer-use.js';
 import computerUseAccessRoutes, { installComputerUseAccess } from './routes/computer-use-access.js';
 import { getGrantToken, isTauriHost, publishGrantTokenFile, removeGrantTokenFile } from './computer-use/grant-token.js';
+import { installWindowGate, windowCredentialOk, windowLoginCookieOk } from './computer-use/window-gate.js';
 import forkRoutes from './routes/fork.js';
 import fileChangesRoutes from './routes/file-changes.js';
 import searchRoutes from './routes/search.js';
@@ -327,6 +328,10 @@ app.use('/api', (req, res, next) => {
   err.cguiOriginBlocked = true;
   return next(err);
 });
+// r250 安全修复(第 2 轮):原生桌面宿主下的窗口凭证门。模型浏览器打开本机地址后,回环与原生窗口
+// 一样免密;这里要求本机回环的 /api/* 带窗口凭证(仅原生窗口经 IPC 取得的 panel-token),静态页面
+// 与登录/健康检查放行。挂在所有 /api 路由与 body 解析之前;非 Tauri 宿主与远程请求不生效。
+installWindowGate(app);
 // Bumped from default 100kb to 25mb so dragged-in screenshots fit in the JSON body.
 // r43:皮肤文件夹导入把 30MB 目录 base64 进 JSON(≈40MB),必须让路给该路由自己挂的
 // 45mb 解析器(routes/skins-packs.js);全局限额对其余所有路径原样不动。
@@ -543,6 +548,8 @@ try { await startComputerUseControl({ port: PORT }); } catch (e) { console.error
 // r250 安全修复:原生 Tauri 外壳宿主下把面板凭证写到 ~/.claude-gui/cu-runtime/panel-token(0600),
 // 由外壳经原生 IPC 交给页面;普通浏览器页面拿不到。失败只记原因(绝不打印 token),不影响启动。
 if (isTauriHost()) {
+  // 上一进程强杀/崩溃可能留下旧 panel-token:先清除再写入本次的新凭证(旧凭证随旧进程失效)。
+  try { removeGrantTokenFile(); } catch { /* 不存在或删除失败都继续覆盖写入 */ }
   try { publishGrantTokenFile(); } catch (e) { console.warn(`[computer-use] 写面板凭证文件失败：${e && e.message ? e.message : e}`); }
   // 退出清理:结束信号统一处理(utils/shutdown.js)的 kill 阶段同步删除 panel-token,不留凭证文件。
   registerShutdownTask('cu-panel-token', () => { removeGrantTokenFile(); }, { phase: 'kill' });
@@ -900,6 +907,11 @@ const wss = new WebSocketServer({
       if (!verdict.ok) {
         console.warn(`[ws] blocked origin=${logValue(origin)} host=${logValue(requestHostname(info.req))} sfs=${logValue(info.req?.headers?.['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(info.req?.headers?.host)}`);
         return false;
+      }
+      // r250 安全修复(第 2 轮):原生桌面宿主下,本机回环 WS(主连接、终端面板的第二条连接、
+      // term-open 等控制帧)必须带窗口凭证;有密码时带有效登录 Cookie 的本机浏览器照常放行。
+      if (isTauriHost() && isLocalReq(info.req)) {
+        if (!windowCredentialOk(info.req) && !windowLoginCookieOk(info.req)) return false;
       }
       if (!hasPassword()) return true;
       if (isLocalReq(info.req)) return true;

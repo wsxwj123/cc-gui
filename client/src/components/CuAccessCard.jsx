@@ -61,11 +61,14 @@ export function CuAccessCard({ sessionId = null }) {
     window.addEventListener('cgui:cu:access-request', onRequest);
     window.addEventListener('cgui:cu:access-resolved', onResolved);
     window.addEventListener('cgui:ws-reconnected', onReconnect);
+    // r250:确认卡 effect 可能早于原生窗口取得面板凭证,挂载那次拉取拿 403;凭证就绪后补拉一次。
+    window.addEventListener('cgui:cu-grant-token', onReconnect);
     return () => {
       cancelled = true;
       window.removeEventListener('cgui:cu:access-request', onRequest);
       window.removeEventListener('cgui:cu:access-resolved', onResolved);
       window.removeEventListener('cgui:ws-reconnected', onReconnect);
+      window.removeEventListener('cgui:cu-grant-token', onReconnect);
     };
   }, [sid]);
 

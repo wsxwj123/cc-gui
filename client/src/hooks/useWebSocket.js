@@ -242,7 +242,11 @@ export function useWebSocket() {
     // 首连不发(组件挂载本来就全量拉取,再发一次是浪费)。
     let hadConnected = false;
 
-    function connect() {
+    async function connect() {
+      if (cancelled) return;
+      // r250:原生 Tauri 窗口建连前先等窗口凭证就绪(写入同源 Cookie,随握手自动发送;非 Tauri 立即返回,
+      // 失败照常建连由服务端决定)。Cookie 覆盖同源 WS,无需在 URL 上加查询参数。
+      try { await loadCuGrantTokenFromTauri(); } catch { /* 失败照常建连 */ }
       if (cancelled) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);

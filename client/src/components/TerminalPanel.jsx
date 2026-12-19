@@ -3,6 +3,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { takePendingTerminalCommand } from '../utils/terminalBus.js';
+import { loadCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
 import {
   readTerminalTheme, subscribeTerminalTheme, TERMINAL_FONT_FAMILY, TERMINAL_FONT_SIZE,
 } from '../utils/terminalTheme.js';
@@ -78,6 +79,7 @@ export function TerminalPanel() {
   const hostRefs = useRef(new Map());   // tabId -> 挂载 div(每 tab 常驻 DOM,滚回不丢)
   const termsRef = useRef(new Map());   // tabId -> { term, fit }
   const wsRef = useRef(null);
+  const wsAttemptRef = useRef(0);
   const stateRef = useRef('init');
   const mountedRef = useRef(true);
   const credsRef = useRef(new Map());   // tabId -> { generation, resumeToken }(活终端凭据)
@@ -206,6 +208,7 @@ export function TerminalPanel() {
 
   // ── ws 生命周期 ──
   const teardownConnections = useCallback(() => {
+    wsAttemptRef.current += 1; // 作废尚未建连完成的异步尝试
     try { wsRef.current?.close(); } catch {}
     wsRef.current = null;
     for (const { term } of termsRef.current.values()) { try { term.dispose(); } catch {} }
@@ -232,6 +235,12 @@ export function TerminalPanel() {
       teardownConnections();
     });
     {
+      // r250:原生 Tauri 窗口建连前先等窗口凭证就绪(写入同源 Cookie,随握手自动发送;非 Tauri 立即返回,
+      // 失败照常建连由服务端决定)。等待期间若面板收起/重连,wsAttemptRef 已变化,放弃这次建连。
+      const attempt = wsAttemptRef.current;
+      void (async () => {
+        try { await loadCuGrantTokenFromTauri(); } catch { /* 失败照常建连 */ }
+        if (!mountedRef.current || attempt !== wsAttemptRef.current) return;
       const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
       wsRef.current = ws;
       ws.onopen = () => {
@@ -322,6 +331,7 @@ export function TerminalPanel() {
         wsRef.current = null;
         if (stateRef.current !== 'unavailable') goState('ws-dead');
       };
+      })();
     }
   }, [send, teardownConnections, goState]);
 
