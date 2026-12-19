@@ -45,13 +45,26 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
   return [size, onMouseDown];
 }
 
-export function Splitter({ onMouseDown, axis = 'x' }) {
+export function Splitter({ onMouseDown, axis = 'x', title }) {
   const isVert = axis === 'x';
+  const [dragging, setDragging] = useState(false);
+  const handleDown = useCallback((e) => {
+    setDragging(true);
+    const onUp = () => {
+      setDragging(false);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('pointerup', onUp);
+    onMouseDown?.(e);
+  }, [onMouseDown]);
   return (
     <div
-      onMouseDown={onMouseDown}
-      className={`shrink-0 ${isVert ? 'w-1 cursor-col-resize hover:w-1.5' : 'h-1 cursor-row-resize hover:h-1.5'} bg-transparent hover:bg-accent/30 transition-all relative z-10`}
-      title={isVert ? '拖动调节宽度' : '拖动调节高度'}
+      onMouseDown={handleDown}
+      data-cgui-resizer={axis}
+      className={`${isVert ? 'cgui-resizer' : 'cgui-resizer-y'}${dragging ? ' dragging' : ''}`}
+      title={title || (isVert ? '拖动调节宽度' : '拖动调节高度')}
     />
   );
 }

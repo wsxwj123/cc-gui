@@ -86,7 +86,7 @@ export function useVisiblePermissionModes(permKey = null) {
 // 修正批#1b 模式按钮:composer 工具行最左(桌面+手机同入口),弹层上弹。
 // 文案自适应:有空间显示档位名,容器变窄自动只留图标(container query,
 // .cgui-composer-tools / .cgui-perm-label 见 index.css)——桌面窄分屏与手机同一套逻辑。
-export function PermissionModeSelector({ permKey, tourAnchor = false }) {
+export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up' }) {
   // Read THIS session's mode (keyed). Subscribing to the map slice keeps the
   // chip in sync when the active session changes underneath us.
   const permissionMode = useStore((s) => (permKey ? (s.permissionModeBySession[permKey] || s.permissionMode) : s.permissionMode));
@@ -159,8 +159,8 @@ export function PermissionModeSelector({ permKey, tourAnchor = false }) {
         className="flex items-center gap-1 px-2 py-1 rounded-md hover:bg-black/5 transition-colors"
         title={`权限模式: ${current.label} — ${descOf(permissionMode)}`}>
         <Icon size={12} className={current.tone} />
-        <span className={`cgui-perm-label text-[11px] font-body whitespace-nowrap ${current.tone}`}>{current.label}</span>
-        <ChevronDown size={10} className="text-ink-faint" />
+        <span className={`ctrl-label cgui-perm-label text-[11px] font-body whitespace-nowrap ${current.tone}`}>{current.label}</span>
+        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {myNotice && (
         <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1 z-[120] px-2.5 py-1 rounded-md bg-ink/90 text-canvas text-[11px] font-body max-w-[18rem] shadow-popover pointer-events-none">
@@ -168,7 +168,7 @@ export function PermissionModeSelector({ permKey, tourAnchor = false }) {
         </div>
       )}
       <AnchoredPopover anchorRef={wrapRef} open={open}
-        onRequestClose={(reason) => closeListbox(reason === 'escape')} drop="up"
+        onRequestClose={(reason) => closeListbox(reason === 'escape')} drop={drop}
         className="w-64 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] overflow-y-auto">
         <div className="px-3 py-1.5 text-[10px] text-ink-faint uppercase tracking-wider font-body">权限模式 (--permission-mode)</div>
         <div role="listbox" aria-label="权限模式" onKeyDown={onListboxKeyDown}>
@@ -395,7 +395,7 @@ function chatInputPropsEqual(prev, next) {
 }
 const NO_ATTACHMENTS = Object.freeze([]);
 
-export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0 }) {
+export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, mobileChrome = false }) {
   const [text, setText] = useState('');
   // 编辑重发态(#4):点击「重新编辑并发送」后进入。此时历史消息尚未被破坏,
   // 按 Esc 可整条取消(清空输入+通知上层撤销待回滚),给用户反悔余地。
@@ -1256,7 +1256,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               ⋮ 删除)。cgui-composer-tools = container query 容器:窄了权限按钮自动藏文字
               只留图标(桌面窄分屏与手机同一套自适应,见 index.css)。 */}
           <div className="cgui-composer-tools flex items-center gap-0.5 mt-1">
-            <PermissionModeSelector permKey={permKey} tourAnchor={paneIsActive} />
+            {mobileChrome && <PermissionModeSelector permKey={permKey} tourAnchor={paneIsActive} />}
             <button
               type="button"
               data-cgui="attach-btn"

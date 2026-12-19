@@ -94,7 +94,7 @@ export function fixedCalibration() {
 // 不传 = 既有行为逐字不变。
 // testId:可选可测锚,透传到浮层根元素(不传 = 不加属性,既有调用方零变化)。
 // 浮层是 portal,DOM 上不在触发按钮附近,只能由调用方在这里点名。
-export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down', align = 'left', gap: gapProp = 8, clampSelector = null, topAlignRef = null, className = '', 'data-testid': testId, children }) {
+export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down', align = 'left', gap: gapProp = 8, clampSelector = null, topAlignRef = null, ignoreOutsideSelector = null, className = '', 'data-testid': testId, children }) {
   const elRef = useRef(null);
   const [pos, setPos] = useState(null);
   const [bump, setBump] = useState(0);
@@ -149,7 +149,9 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
 
   useEffect(() => {
     if (!open) return;
+    const isIgnoredOpen = () => !!(ignoreOutsideSelector && document.querySelector(ignoreOutsideSelector));
     const onDown = (e) => {
+      if (isIgnoredOpen()) return;
       if (elRef.current?.contains(e.target)) return;
       if (anchorRef?.current?.contains(e.target)) return;
       onRequestClose?.('outside');
@@ -158,7 +160,7 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
     // R1:相位挂 window 捕获(与灯箱/预览/文件树等浮层同款)。原来挂 document 冒泡 → 晚于
     // 右侧面板监听的 document 捕获,面板开着时这一击先关面板、弹层留着(层级颠倒)。
     // r147 K5:组字中的 Esc 是取消候选词(WebKit 上 isComposing 可能已为 false,只剩 keyCode 229),不关弹层。
-    const onEsc = (e) => { if (e.key === 'Escape' && !isImeKeydown(e)) { e.stopPropagation(); onRequestClose?.('escape'); } };
+    const onEsc = (e) => { if (e.key === 'Escape' && !isImeKeydown(e)) { if (isIgnoredOpen()) return; e.stopPropagation(); onRequestClose?.('escape'); } };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onEsc, true);
     return () => {
@@ -166,7 +168,7 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
       window.removeEventListener('keydown', onEsc, true);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, ignoreOutsideSelector]);
 
   if (!open) return null;
   return createPortal(
@@ -262,8 +264,8 @@ export function RemoteControlButton({ session, stacked }) {
         ? <Loader2 size={stacked ? 15 : 13} className="animate-spin" />
         : <Smartphone size={stacked ? 15 : 13} />}
       {stacked
-        ? <span className="text-[9px] leading-none font-body">{active ? '已激活' : '远程'}</span>
-        : (active ? '已激活' : '远程')}
+        ? <span className="ctrl-label text-[9px] leading-none font-body">{active ? '已激活' : '远程'}</span>
+        : <span className="ctrl-label whitespace-nowrap">{active ? '已激活' : '远程'}</span>}
     </button>
   );
 }

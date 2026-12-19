@@ -214,7 +214,7 @@ import {
   Archive, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Gauge, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
   Download, ClipboardCopy, LayoutGrid, MoreHorizontal, Star, Puzzle,
-  Image as ImageIcon, Paperclip, Send, CornerLeftUp,
+  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Zap,
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
 import { copyText } from './utils/clipboard.js';
@@ -681,28 +681,6 @@ function ThemeToggle() {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
   const themeTone = useStore((s) => s.themeTone);
-
-  useEffect(() => {
-    if (!open) return;
-    // r11-p2-2 根因:皮肤「导入/生成器」对话框经 createPortal 挂 document.body,
-    // 天然在 wrapRef 之外 → 对话框内任意点击(AI 提示词按钮/textarea/复制)都命中
-    // "点在弹层外"判定 → 主题弹层关闭 → SkinSection 连带对话框整体卸载(用户实报
-    // "点提示词按钮设置面板退出")。对话框存在期间,弹层的外点/Esc 判定整体让位
-    // (对话框自己管自己的关闭:遮罩点击/Esc/×)。
-    const skinDialogOpen = () => !!document.querySelector('[data-cgui-skin-dialog]');
-    const onDown = (e) => { if (skinDialogOpen()) return; if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
-    // 修正批#3:补 Esc 关闭(所有弹层统一)。stopPropagation:关弹层的 Esc 不冒到 window 上的会话级监听(生成中单击即停)。
-    // R1:keydown 挂 window 捕获(与灯箱/预览/文件树等 12 处浮层同款相位)。原来挂 document
-    // 冒泡 → 晚于面板监听的 document 捕获,面板开着时这一击先关面板、弹层留着(层级颠倒)。
-    const onEsc = (e) => { if (e.key === 'Escape') { if (skinDialogOpen()) return; e.stopPropagation(); setOpen(false); } };
-    document.addEventListener('mousedown', onDown);
-    window.addEventListener('keydown', onEsc, true);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      window.removeEventListener('keydown', onEsc, true);
-    };
-  }, [open]);
-
   const ToneIcon = themeTone === 'light' ? Sun : themeTone === 'dark' ? Moon : Monitor;
 
   return (
@@ -710,22 +688,27 @@ function ThemeToggle() {
       <button onClick={() => setOpen((v) => !v)}
         data-cgui="theme-btn"
         data-tour="theme-toggle"
-        className="px-1.5 py-1 rounded-lg text-ink-muted hover:text-ink hover:bg-black/5 transition-colors flex flex-col items-center gap-0.5"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        className="px-2 py-1 rounded-md text-ink-muted hover:text-ink hover:bg-black/5 transition-colors flex items-center gap-1 text-[11px] font-body"
         title="主题与外观">
-        <ToneIcon size={15} />
-        <span className="text-[9px] leading-none font-body">主题</span>
+        <ToneIcon size={13} className="shrink-0" />
+        <span className="ctrl-label whitespace-nowrap">主题</span>
+        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
-
-      {/* CJ-2:桌面端也要限高+整体滚动。此前只有移动端有 max-h,桌面端弹窗内容
-          (配色网格+动画网格)在大字号 zoom 下总高超过视口,动画网格的内部滚动窗口
-          有一截伸到屏幕外 → 用户把内部滚动条拖到底也看不全(实报)。 */}
-      {/* 修正批#3:限高单位改 --app-h(zoom 折算后的真实视口)。dvh 在 Chromium 系
-          (dev/Windows WebView2)是布局px,大字号 zoom 下 ×1.45 视觉超屏(实测 976>800)。 */}
-      {open && (
-        <div className="absolute right-0 top-full mt-2 z-[60] w-[300px] glass-popover rounded-panel border border-canvas-deep shadow-popover p-3 space-y-3 max-h-[calc(var(--app-h,100dvh)-6rem)] overflow-y-auto max-md:fixed max-md:left-3 max-md:right-3 max-md:top-16 max-md:w-auto max-md:mt-0 max-md:max-h-[calc(var(--app-h,100dvh)*0.78)]">
-          <ThemeAppearanceBody />
-        </div>
-      )}
+      {/* Layout C:统一走 AnchoredPopover(portal 顶层 + 视口边界钳制),不再受顶栏 overflow-hidden 裁切;
+          ignoreOutsideSelector 保住皮肤导入弹窗(createPortal 到 body)内点击与 Esc 不误关主题弹层。 */}
+      <AnchoredPopover
+        anchorRef={wrapRef}
+        open={open}
+        onRequestClose={() => setOpen(false)}
+        drop="down"
+        align="right"
+        ignoreOutsideSelector="[data-cgui-skin-dialog]"
+        className="w-[300px] max-w-[calc(var(--app-w,100vw)-1.5rem)] rounded-panel border border-canvas-deep shadow-popover p-3 space-y-3 max-h-[calc(var(--app-h,100dvh)-6rem)] overflow-y-auto"
+      >
+        <ThemeAppearanceBody />
+      </AnchoredPopover>
     </div>
   );
 }
@@ -1125,147 +1108,243 @@ function PaneCountPicker() {
   const setPaneCount = useStore((s) => s.setPaneCount);
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
-  useEffect(() => {
-    if (!open) return;
-    const onDoc = (e) => { if (!wrapRef.current?.contains(e.target)) setOpen(false); };
-    // R1:window 捕获(同 ThemeToggle,详见那里注释);stopPropagation 仍挡住会话级停止监听。
-    const onEsc = (e) => { if (e.key === 'Escape') { e.stopPropagation(); setOpen(false); } };
-    document.addEventListener('mousedown', onDoc);
-    window.addEventListener('keydown', onEsc, true);
-    return () => { document.removeEventListener('mousedown', onDoc); window.removeEventListener('keydown', onEsc, true); };
-  }, [open]);
   return (
-    <div ref={wrapRef} className="relative">
+    <div ref={wrapRef} className="relative" data-tour="dock-pane">
       <button
         data-testid="pane-count"
-        onClick={() => setOpen(!open)}
-        title="分屏数量（1–6）"
-        className={`px-1.5 py-1 rounded-lg transition-all flex flex-col items-center gap-0.5 ${
+        onClick={() => setOpen((v) => !v)}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title={`分屏数量（当前 ${paneCount}，可选 1–6）`}
+        className={`h-7 px-2 py-1 rounded-md transition-colors flex items-center gap-1 text-[11px] font-body ${
           paneCount > 1 ? 'bg-accent-subtle text-accent' : 'text-ink-muted hover:text-ink hover:bg-black/5'
         }`}
       >
-        <Columns2 size={15} />
-        <span className="text-[9px] leading-none font-body">分屏{paneCount > 1 ? ` ${paneCount}` : ''}</span>
+        <Columns2 size={13} className="shrink-0" />
+        <span className="ctrl-label whitespace-nowrap">分屏{paneCount > 1 ? `:${paneCount}` : ''}</span>
+        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
-      {open && (
-        <div className="glass-popover absolute right-0 top-full mt-2 w-44 z-50 py-1 animate-glass-rise">
-          <div className="px-3 py-1.5 text-[10px] text-ink-faint uppercase tracking-wider font-body">分屏数量</div>
-          <div className="grid grid-cols-3 gap-1 px-2 pb-2">
-            {[1, 2, 3, 4, 5, 6].map((n) => (
-              <button
-                key={n}
-                data-testid={`pane-count-${n}`}
-                onClick={() => { setPaneCount(n); setOpen(false); }}
-                className={`py-1.5 rounded text-[12px] font-mono transition-colors ${
-                  paneCount === n ? 'bg-accent text-on-accent' : 'hover:bg-canvas-warm text-ink'
-                }`}
-              >{n}</button>
-            ))}
-          </div>
-          <div className="px-3 pb-2 text-[10px] text-ink-faint font-body leading-snug">
-            点格选数量，再点左侧会话填入当前高亮分屏。关闭分屏用每栏右上角 ✕（不结束会话/进程）。
-          </div>
+      <AnchoredPopover
+        anchorRef={wrapRef}
+        open={open}
+        onRequestClose={() => setOpen(false)}
+        drop="down"
+        align="right"
+        className="w-44 py-1"
+      >
+        <div className="px-3 py-1.5 text-[10px] text-ink-faint uppercase tracking-wider font-body">分屏数量</div>
+        <div className="grid grid-cols-3 gap-1 px-2 pb-2">
+          {[1, 2, 3, 4, 5, 6].map((n) => (
+            <button
+              key={n}
+              data-testid={`pane-count-${n}`}
+              onClick={() => { setPaneCount(n); setOpen(false); }}
+              className={`py-1.5 rounded text-[12px] font-mono transition-colors ${
+                paneCount === n ? 'bg-accent text-on-accent' : 'hover:bg-canvas-warm text-ink'
+              }`}
+            >{n}</button>
+          ))}
         </div>
-      )}
+        <div className="px-3 pb-2 text-[10px] text-ink-faint font-body leading-snug">
+          点格选数量，再点左侧会话填入当前高亮分屏。关闭分屏用每栏右上角 ✕（不结束会话/进程）。
+        </div>
+      </AnchoredPopover>
     </div>
   );
 }
 
-// P1.1 面板坞:顶栏 10 个面板按钮收纳为 1 个坞图标(Mac 折叠菜单栏式)。
-// 常态只显坞图标;点击原位展开成横向图标条(rail,含原 10 个面板按钮),再点某图标开
-// 对应面板;rail 持久展开 —— 再点坞图标才收起,点外部不收。rightPanel 状态机不变,rail 只是入口层。
-// 更新提醒并入坞:入口红点常驻 + rail 内条件「更新」按钮(跳设置更新区)。
-// 点 rail 图标后不收起:方便连续切换面板。持久展开也根治了导引 panel 步骤间 rail 被点暗区/外部收起反复开合的闪烁。
+// Layout C 顶栏工作区/项目下拉选择器：复接 store projects + ensureWorkspaceTrusted 门控 + 目录浏览。
+function TopbarWorkspacePicker() {
+  const projects = useStore((s) => s.projects) || EMPTY_ARRAY;
+  const selectedProject = useStore((s) => s.selectedProject);
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef(null);
+  const visible = useMemo(() => {
+    const hidden = readHiddenHashes();
+    return visibleHomeProjects(projects, hidden)
+      .slice()
+      .sort((a, b) => (b.lastActivity ? new Date(b.lastActivity).getTime() : -1) - (a.lastActivity ? new Date(a.lastActivity).getTime() : -1));
+  }, [projects]);
+
+  const pickProject = async (proj) => {
+    setOpen(false);
+    if (!proj) return;
+    if (!(await ensureWorkspaceTrusted(proj.path))) return;
+    const st = useStore.getState();
+    st.setSelectedProject(proj);
+    if (proj.hash) st.fetchSessions(proj.hash, { silent: true });
+  };
+
+  const browseProject = async () => {
+    setOpen(false);
+    // 侧栏挂载时直接复接 UnifiedSidebar 的完整添加流程（含 gitState 提示与自定义路径对话框）。
+    if (!useStore.getState().sidebarCollapsed) {
+      window.dispatchEvent(new CustomEvent('cgui:add-project'));
+      return;
+    }
+    try {
+      const lastStart = (() => { try { return localStorage.getItem('cgui-picker-last-start') || ''; } catch { return ''; } })();
+      const data = await pickDirectory({ prompt: '选择工作区目录', startDir: lastStart || undefined });
+      const picked = data?.path;
+      if (!picked) return;
+      if (!(await ensureWorkspaceTrusted(picked))) return;
+      const r = await fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ _addProject: picked }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) return;
+      const st = useStore.getState();
+      await st.fetchProjects();
+      const fresh = useStore.getState().projects || [];
+      const clean = d.addedPath || picked.replace(/\/+$/, '') || '/';
+      const proj = (d.addedHash && fresh.find((p) => p.hash === d.addedHash))
+        || fresh.find((p) => p.path === clean)
+        || (d.addedHash ? { path: clean, hash: d.addedHash, sessionCount: 0, lastActivity: null } : null);
+      if (proj) {
+        st.setSelectedProject(proj);
+        st.fetchSessions(proj.hash, { silent: true });
+      }
+    } catch {}
+  };
+
+  const label = selectedProject ? formatPathShort(selectedProject.path) : '选择工作区';
+  return (
+    <div ref={wrapRef} className="relative min-w-0">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        title={selectedProject ? `切换工作区：${formatPath(selectedProject.path)}` : '选择工作区'}
+        className="h-7 px-2 py-1 rounded-md border border-canvas-deep/70 bg-canvas/70 hover:bg-canvas-warm text-[11px] font-mono text-ink flex items-center gap-1.5 min-w-0 transition-colors"
+      >
+        <FolderOpen size={13} className="text-ink-muted shrink-0" />
+        <span className="ctrl-label truncate max-w-[148px]">{label}</span>
+        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
+      </button>
+      <AnchoredPopover
+        anchorRef={wrapRef}
+        open={open}
+        onRequestClose={() => setOpen(false)}
+        drop="down"
+        align="left"
+        className="w-72 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] flex flex-col overflow-hidden"
+      >
+        <div className="px-3 py-1.5 text-[10px] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep/60 shrink-0">
+          切换工作区 / Worktree
+        </div>
+        <div role="listbox" aria-label="切换工作区" className="overflow-y-auto flex-1 py-0.5">
+          {visible.length === 0 ? (
+            <div className="px-3 py-2 text-[11px] text-ink-faint font-body">暂无工作区</div>
+          ) : visible.map((p) => {
+            const active = selectedProject?.hash === p.hash;
+            return (
+              <button
+                key={p.hash}
+                type="button"
+                role="option"
+                aria-selected={active}
+                onClick={() => pickProject(p)}
+                title={formatPath(p.path)}
+                className={`w-full text-left px-3 py-1.5 text-[11px] font-body flex items-center justify-between gap-2 hover:bg-canvas-warm transition-colors ${active ? 'bg-accent/10 text-accent font-medium' : 'text-ink-soft'}`}
+              >
+                <span className="min-w-0 flex-1 truncate font-mono">{formatPathShort(p.path)}</span>
+                {p.isWorktree && <span className="shrink-0 text-[9px] px-1 py-px rounded bg-canvas-deep/60 text-ink-faint font-mono">WT</span>}
+                {active && <Check size={12} className="shrink-0 text-accent" />}
+              </button>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          onClick={browseProject}
+          className="w-full text-left px-3 py-1.5 text-[11px] font-body text-accent hover:bg-canvas-warm border-t border-canvas-deep/60 shrink-0"
+        >
+          + 浏览新文件夹…
+        </button>
+      </AnchoredPopover>
+    </div>
+  );
+}
+
+// Layout C 最右侧常驻 12 面板竖轨：完整保留 PANEL_MAP 键序（保 Cmd/Ctrl+1..9/0 快捷键）与
+// data-cgui="panel-dock" / settings-btn 皮肤锚点；processes 维持归并至 settings 内部。
 const PANEL_SHORT = {
   files: '文件', term: '终端', monitor: '监控', agents: 'Agent', usage: '用量', processes: '进程',
-  changes: '审查', mcp: '工具', skills: '技能', memory: '指令', image: '生图', market: '市场', settings: '通用',
+  changes: '审查', mcp: '工具', skills: '技能', memory: '指令', image: '生图', market: '市场', settings: '设置',
 };
-function PanelDock({ rightPanel, setRightPanel, updateNotice, jumpToUpdate, attentionCount = 0 }) {
-  const [railOpen, setRailOpen] = useState(false);
-  // 持久展开:点外部不收(用户要「展开项常驻,再点坞按钮才收起」)。
-  // Esc 已让位给停会话(Esc 的全局语义归会话:生成中停回合、空闲双击清输入/开检查点,dock 不抢);收起只保留再点坞图标
-  // 和 cgui:dock-rail-close 事件。
-  // 导引联动:tour 的面板步骤经此事件展开 rail 做演示(GuideTour 只 dispatch,不直接碰状态)。
+const RAIL_PANEL_IDS = [
+  'files', 'changes', 'monitor', 'term', 'agents', 'mcp',
+  'skills', 'memory', 'market', 'usage', 'image', 'settings',
+];
+function RightPanelRail({ width, rightPanel, setRightPanel, updateNotice, jumpToUpdate, attentionCount = 0 }) {
+  // 兼容 GuideTour 既有事件（竖轨常驻，监听保持无害 no-op）。
   useEffect(() => {
-    const onOpen = () => setRailOpen(true);
-    const onClose = () => setRailOpen(false); // 导引结束时收起(持久化删了点外部自动收,否则 rail 残留占顶栏)
-    window.addEventListener('cgui:dock-rail-open', onOpen);
-    window.addEventListener('cgui:dock-rail-close', onClose);
-    return () => { window.removeEventListener('cgui:dock-rail-open', onOpen); window.removeEventListener('cgui:dock-rail-close', onClose); };
+    const noop = () => {};
+    window.addEventListener('cgui:dock-rail-open', noop);
+    window.addEventListener('cgui:dock-rail-close', noop);
+    return () => {
+      window.removeEventListener('cgui:dock-rail-open', noop);
+      window.removeEventListener('cgui:dock-rail-close', noop);
+    };
   }, []);
-  // r106:终端是顶栏的独立常驻开关,不在坞的面板条里(见下面 rail 的 filter),坞按钮代表的是
-  // 「当前开着哪个坞面板」。所以终端开着时坞按钮身份统一回落为「设置」(图标/提示/点亮/文字
-  // 四处都认这个派生值),不能借终端的 meta 把自己变成第二个终端按钮。只改读取侧,不动状态机。
-  const activeMeta = rightPanel && rightPanel !== 'term' ? PANEL_MAP[rightPanel] : null;
-  const DockIcon = activeMeta ? activeMeta.icon : LayoutGrid;
+
   return (
-    <span data-cgui="panel-dock" data-tour="panel-dock" className="inline-flex items-center gap-1">
-      {/* R01:顶栏常驻「终端」开关(显示/收起面板,不再收进 rail —— 终端是高频入口,
-          且黑盒合同以可访问名「终端」点名该控件)。rail 里不再重复渲染终端按钮,
-          避免同名按钮双匹配。 */}
-      {(() => {
-        const TermIcon = PANEL_MAP.term.icon;
-        return (
-          <button
-            data-tour="panel-term"
-            onClick={() => setRightPanel(rightPanel === 'term' ? null : 'term')}
-            className={`px-1.5 py-1 rounded-lg transition-all flex flex-col items-center gap-0.5 ${rightPanel === 'term' ? 'bg-accent-subtle text-accent' : 'text-ink-muted hover:text-ink hover:bg-black/5'}`}
-            title="终端"
-          >
-            <TermIcon size={15} />
-            <span className="text-[9px] leading-none font-body">终端</span>
-          </button>
-        );
-      })()}
-      {railOpen && (
-        <span className="cgui-dock-rail inline-flex items-center gap-1 rounded-panel bg-black/5 px-1 py-0.5">
-          {/* P2.3:分屏迁入坞 rail 首位(窗口级操作,与面板同属"工作区"语义)。 */}
-          <span data-tour="dock-pane" className="inline-flex"><PaneCountPicker /></span>
-          <span className="w-px h-4 bg-ink-ghost/30 mx-0.5" />
-          {/* R44:「进程」不再进 rail(入口移到「设置 → 高级 → 进程管理 / 停止」,同一组件内嵌)。
-              PANEL_MAP 条目保留 → Cmd/Ctrl+7 直达、手机菜单、面板本体身份全不变,只是坞里少一枚按钮。 */}
-          {Object.entries(PANEL_MAP).filter(([id]) => id !== 'term' && id !== 'processes').map(([id, { icon: Icon, label }]) => (
-            <button key={id} data-cgui={id === 'settings' ? 'settings-btn' : undefined} data-tour={`panel-${id}`} onClick={() => setRightPanel(rightPanel === id ? null : id)}
-              className={`px-1.5 py-1 rounded-lg transition-all flex flex-col items-center gap-0.5 ${rightPanel === id ? 'bg-accent-subtle text-accent' : 'text-ink-muted hover:text-ink hover:bg-black/5'}`}
-              title={label}>
-              <Icon size={15} />
-              <span className="text-[9px] leading-none font-body">{PANEL_SHORT[id] || label}</span>
-            </button>
-          ))}
-          {/* CJ-2 更新提醒(原顶栏常驻按钮收进 rail;坞图标红点常驻提示) */}
-          {updateNotice && (
+    <aside
+      data-cgui="panel-dock"
+      data-tour="panel-dock"
+      style={{ width }}
+      className="cgui-rail-flank shrink-0 flex flex-col overflow-hidden"
+    >
+      <div className="flex-1 min-h-0 overflow-y-auto p-1.5 flex flex-col gap-1">
+        {RAIL_PANEL_IDS.map((id) => {
+          const meta = PANEL_MAP[id];
+          if (!meta) return null;
+          const { icon: Icon, label } = meta;
+          const active = rightPanel === id;
+          return (
             <button
-              onClick={() => { setRailOpen(false); jumpToUpdate(updateNotice.gui ? 'gui-update' : 'cc-update'); }}
-              title={`有可用更新${updateNotice.gui ? ` · GUI v${updateNotice.gui}` : ''}${updateNotice.cc ? ` · Claude Code v${updateNotice.cc}` : ''} — 点击前往更新`}
-              className="flex items-center gap-1 px-1.5 py-1 rounded-lg text-red-500 hover:bg-red-500/10 transition-colors animate-pulse">
-              <RefreshCw size={15} />
-              <span className="text-[11px] leading-none font-body">更新</span>
+              key={id}
+              type="button"
+              data-cgui={id === 'settings' ? 'settings-btn' : undefined}
+              data-tour={`panel-${id}`}
+              onClick={() => setRightPanel(active ? null : id)}
+              title={label}
+              aria-label={PANEL_SHORT[id] || label}
+              aria-pressed={active}
+              className={`cgui-rail-item relative w-full h-7 px-2 rounded-md transition-colors flex items-center gap-2 text-[11px] font-body shrink-0 ${
+                active ? 'bg-accent-subtle text-accent font-medium' : 'text-ink-muted hover:text-ink hover:bg-black/5'
+              }`}
+            >
+              <Icon size={14} className="shrink-0" />
+              <span className="ctrl-label truncate">{PANEL_SHORT[id] || label}</span>
+              {id === 'settings' && updateNotice && (
+                <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" title="有可用更新" />
+              )}
+              {id === 'monitor' && attentionCount > 0 && (
+                <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse"
+                  title={`${attentionCount} 项在等你处理（待处理授权 / 卡住的后台代理），见监控面板`} />
+              )}
             </button>
-          )}
-        </span>
+          );
+        })}
+      </div>
+      {updateNotice && (
+        <div className="shrink-0 p-1.5 border-t border-canvas-deep/50">
+          <button
+            type="button"
+            onClick={() => jumpToUpdate?.(updateNotice.gui ? 'gui-update' : 'cc-update')}
+            title={`有可用更新${updateNotice.gui ? ` · GUI v${updateNotice.gui}` : ''}${updateNotice.cc ? ` · Claude Code v${updateNotice.cc}` : ''} — 点击前往更新`}
+            className="cgui-rail-item w-full h-7 px-2 rounded-md text-red-500 hover:bg-red-500/10 transition-colors flex items-center gap-2 text-[11px] font-body animate-pulse"
+          >
+            <RefreshCw size={13} className="shrink-0" />
+            <span className="ctrl-label truncate">更新</span>
+          </button>
+        </div>
       )}
-      <button
-        data-testid="panel-dock-toggle"
-        onClick={() => setRailOpen((v) => !v)}
-        title={`设置${activeMeta ? ` — 当前:${activeMeta.label}` : ''}（分屏 + 文件 / 审查 / 监控 / Agent / 用量 / 工具 / 技能 / 指令 / 生图 / 市场 / 通用。Cmd/Ctrl+1..9、0 直达；进程管理在 设置 → 高级）`}
-        className={`relative px-1.5 py-1 rounded-lg transition-all flex flex-col items-center gap-0.5 ${
-          railOpen || activeMeta ? 'bg-accent-subtle text-accent' : 'text-ink-muted hover:text-ink hover:bg-black/5'
-        }`}
-      >
-        <DockIcon size={15} />
-        {/* 终端面板打开时也不显示「终端」字样(顶栏已有常驻终端按钮,避免同名双匹配),回落显示「设置」 */}
-        <span className="text-[9px] leading-none font-body">{activeMeta ? PANEL_SHORT[rightPanel] : '设置'}</span>
-        {updateNotice && (
-          <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" title="有可用更新" />
-        )}
-        {/* 在等你:待处理授权卡 + 卡住的后台代理。与更新红点错开位置(左下角),两者可同时出现。
-            Dock 角标只在 mac 有,窗口标题计数是跨平台兜底,这个点是前台可见的第三路。 */}
-        {attentionCount > 0 && (
-          <span className="absolute bottom-0.5 left-0.5 w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse"
-            title={`${attentionCount} 项在等你处理（待处理授权 / 卡住的后台代理），见监控面板`} />
-        )}
-      </button>
-    </span>
+    </aside>
   );
 }
 
@@ -1285,12 +1364,15 @@ function useIsMobile() {
   return isMobile;
 }
 
-function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, isMobile, updateNotice = null }) {
+function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, isMobile, updateNotice = null, jumpToUpdate = null, attentionCount = 0 }) {
   const [sidebarWidth, onSidebarDrag] = useResizable({
-    initial: 268, min: 200, max: 480, axis: 'x', storageKey: 'cgui-sidebar-width',
+    initial: 248, min: 180, max: 420, axis: 'x', storageKey: 'cgui-sidebar-width',
   });
   const [rightPanelWidth, onRightDrag] = useResizable({
-    initial: 340, min: 280, max: 600, axis: 'x', invert: true, storageKey: 'cgui-right-panel-width',
+    initial: 328, min: 220, max: 600, axis: 'x', invert: true, storageKey: 'cgui-right-panel-width',
+  });
+  const [railWidth, onRailDrag] = useResizable({
+    initial: 96, min: 44, max: 132, axis: 'x', invert: true, storageKey: 'cgui-panel-rail-width',
   });
   const uiFontScale = useStore((s) => s.uiFontScale); // r144:字号档变了要重算内容区基准
   // r144:把「可见内容区」的位置与宽度暴露成 CSS 变量(挂 <html>,portal 出去的浮层也读得到),供更新提示 /
@@ -1350,7 +1432,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
       s.removeProperty('--content-left');
       s.removeProperty('--content-w');
     };
-  }, [isMobile, sidebarCollapsed, sidebarWidth, rightPanel, rightPanelWidth, uiFontScale]);
+  }, [isMobile, sidebarCollapsed, sidebarWidth, rightPanel, rightPanelWidth, railWidth, uiFontScale]);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
   const setActiveTabIndex = useStore((s) => s.setActiveTabIndex);
   const toggleSidebar = useStore((s) => s.toggleSidebar);
@@ -1430,7 +1512,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
           两列,dock 在最右,不遮挡文件树。 */}
       {artifactDock?.coexist && rightPanel ? (
         <>
-          <Splitter onMouseDown={onRightDrag} axis="x" />
+          <Splitter onMouseDown={onRightDrag} axis="x" title="拖动调节功能面板宽度" />
           <ErrorBoundary label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width={rightPanelWidth} /></ErrorBoundary>
           <ArtifactDock />
         </>
@@ -1438,10 +1520,19 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
         <ArtifactDock />
       ) : rightPanel && (
         <>
-          <Splitter onMouseDown={onRightDrag} axis="x" />
+          <Splitter onMouseDown={onRightDrag} axis="x" title="拖动调节功能面板宽度" />
           <ErrorBoundary label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width={rightPanelWidth} /></ErrorBoundary>
         </>
       )}
+      <Splitter onMouseDown={onRailDrag} axis="x" title="拖动调节右侧 12 面板竖轨宽度" />
+      <RightPanelRail
+        width={railWidth}
+        rightPanel={rightPanel}
+        setRightPanel={setRightPanel}
+        updateNotice={updateNotice}
+        jumpToUpdate={jumpToUpdate}
+        attentionCount={attentionCount}
+      />
     </div>
   );
 }
@@ -1584,8 +1675,8 @@ function SplitMain({ activeTabIndex, setActiveTabIndex }) {
               data-generation={paneGeneration || undefined}
               onMouseDown={!soloPane ? () => setActiveTabIndex(i) : undefined}
               style={soloPane
-                // 唯一窗格:填满,无需固定宽
-                ? { flexGrow: 1, flexShrink: 1, minWidth: '26em' }
+                // 唯一窗格:填满,最低 320px(Layout C 规范)
+                ? { flexGrow: 1, flexShrink: 1, minWidth: '320px' }
                 : i === paneCount - 1
                   // 最后一个窗格 flex 填满剩余宽度:行永远正好占满,不会有手柄贴 GUI 右边界,
                   // 也不留空白。前面的窗格固定宽 + 右缘手柄调整,最后一个吸收余量。
@@ -3509,24 +3600,110 @@ function RepairCompatModal({ sessionId, projectHash, onClose, onHint, onCleaned,
 // 订阅的数据变化仍会正常重渲染,不影响功能。
 // R24:把当前窗格「最近一次 API 调用」的缓存口径上报给全局顶栏(空渲染,只负责 publish)。
 // 做成独立子组件的原因:SessionDetail 在早返回之后不能再加 hook(会 "Rendered fewer hooks")。
-function TurnCachePublisher({ sessionId, cache }) {
+function TurnCachePublisher({ sessionId, cache, context }) {
   const { hitPct, total, read, creation, input } = cache || {};
+  const { tokens, window: win, pct, winLabel, winSource, totalCostUsd, canCompact, onCompact } = context || {};
+  const compactRef = useRef(onCompact);
+  compactRef.current = onCompact;
   useEffect(() => {
-    publishTurnCache(sessionId ? { sessionId, hitPct, total, read, creation, input } : null);
-  }, [sessionId, hitPct, total, read, creation, input]);
+    publishTurnCache(sessionId ? {
+      sessionId, hitPct, total, read, creation, input,
+      contextTokens: tokens || 0,
+      contextWindow: win || 0,
+      contextPct: pct || 0,
+      winLabel: winLabel || '',
+      winSource: winSource || '',
+      totalCostUsd: totalCostUsd || 0,
+      canCompact: !!canCompact,
+      onCompact: () => compactRef.current?.(),
+    } : null);
+  }, [sessionId, hitPct, total, read, creation, input, tokens, win, pct, winLabel, winSource, totalCostUsd, canCompact]);
   return null;
 }
 
-// 顶栏上的「最近API命中率」:只在快照确实属于当前焦点会话时显示,切窗格不串数。
+// Layout C 顶栏缓存命中与上下文下拉选择器：点击经 AnchoredPopover 弹出详情与 /compact 快捷操作。
 function TopbarHitRate({ sessionId }) {
   const [snap, setSnap] = useState(readTurnCache());
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef(null);
   useEffect(() => subscribeTurnCache(() => setSnap(readTurnCache())), []);
-  if (!sessionId || !snap || snap.sessionId !== sessionId) return null;
+  const matched = sessionId && snap && snap.sessionId === sessionId ? snap : null;
+  if (!matched) return null;
+  const hitText = formatHitPctOrDash(matched.hitPct, matched.total);
+  const ctxTokStr = matched.contextTokens > 0
+    ? `${matched.contextTokens >= 1000 ? `${(matched.contextTokens / 1000).toFixed(1)}k` : matched.contextTokens}`
+    : '';
+  const summaryLabel = ctxTokStr && matched.winLabel
+    ? `命中 ${hitText} · ${ctxTokStr}/${matched.winLabel}`
+    : `最近API命中率 ${hitText}`;
   return (
-    <span className="text-[10px] text-ink-muted font-mono shrink-0 whitespace-nowrap"
-      title="最近API命中率 = 最近一次 API 调用的 cache_read /（cache_read + cache_creation + input）；整轮口径见每条回复末尾，会话累计见用量面板">
-      最近API命中率 {formatHitPctOrDash(snap.hitPct, snap.total)}
-    </span>
+    <div ref={wrapRef} className="relative shrink-0">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title="最近API命中率与上下文占用详情 — 点击查看并可执行压缩"
+        className="h-7 px-2 py-1 rounded-md border border-canvas-deep/70 bg-canvas/70 hover:bg-canvas-warm text-[11px] font-mono text-ink-muted hover:text-ink flex items-center gap-1 whitespace-nowrap transition-colors"
+      >
+        <Zap size={12} className="text-accent shrink-0" />
+        <span className="ctrl-label">{summaryLabel}</span>
+        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
+      </button>
+      <AnchoredPopover
+        anchorRef={wrapRef}
+        open={open}
+        onRequestClose={() => setOpen(false)}
+        drop="down"
+        align="left"
+        className="w-72 max-w-[calc(var(--app-w,100vw)-1.5rem)] p-3 space-y-2"
+      >
+        <div className="text-[11px] font-semibold text-ink font-body border-b border-canvas-deep/60 pb-1.5">
+          缓存命中与上下文占用
+        </div>
+        <div className="space-y-1.5 text-[11px] font-mono">
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-ink-faint font-body">最近API命中率</span>
+            <span className="text-ink">{hitText}</span>
+          </div>
+          {matched.contextWindow > 0 && (
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-ink-faint font-body">上下文窗口</span>
+              <span className="text-ink">
+                {ctxTokStr || '0'} / {matched.winLabel} ({Math.round(matched.contextPct || 0)}%)
+              </span>
+            </div>
+          )}
+          {matched.winSource && (
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-ink-faint font-body">分母来源</span>
+              <span className="text-ink-muted truncate max-w-[160px]" title={matched.winSource}>{matched.winSource}</span>
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-ink-faint font-body">本次读缓存 / 新写入</span>
+            <span className="text-ink-muted">{(matched.read || 0).toLocaleString()} / {(matched.creation || 0).toLocaleString()}</span>
+          </div>
+          {matched.totalCostUsd > 0 && (
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-ink-faint font-body">会话累计花费</span>
+              <span className="text-accent">{formatCost(matched.totalCostUsd)}</span>
+            </div>
+          )}
+        </div>
+        {matched.canCompact && (
+          <div className="pt-1.5 border-t border-canvas-deep/60 flex justify-end">
+            <button
+              type="button"
+              onClick={() => { setOpen(false); matched.onCompact?.(); }}
+              className="px-2.5 py-1 rounded-md text-[11px] font-body bg-accent/10 text-accent hover:bg-accent/20 transition-colors"
+            >
+              压缩上下文 (/compact)
+            </button>
+          </div>
+        )}
+      </AnchoredPopover>
+    </div>
   );
 }
 
@@ -10549,8 +10726,20 @@ ${statsScopeLabel}`;
   return (
     <div className="flex-1 flex flex-col min-h-0 glass-base relative">
       {/* R24:最近一次 API 调用的缓存口径上报给全局顶栏(顶栏要显示「最近API命中率」)。 */}
-      <TurnCachePublisher sessionId={selectedSession?.sessionId || null}
-        cache={{ hitPct: turnCache.hitPct, total: turnCache.total, read: turnCache.read, creation: turnCache.creation, input: turnCache.input }} />
+      <TurnCachePublisher
+        sessionId={selectedSession?.sessionId || null}
+        cache={{ hitPct: turnCache.hitPct, total: turnCache.total, read: turnCache.read, creation: turnCache.creation, input: turnCache.input }}
+        context={{
+          tokens: contextTokens,
+          window: contextWindow,
+          pct: contextPct,
+          winLabel,
+          winSource,
+          totalCostUsd,
+          canCompact: !isStreaming && !compacting && !!selectedSession?.sessionId,
+          onCompact: () => handleSend('/compact'),
+        }}
+      />
       {/* ③ 背景层已升级为全局(见 App 根节点的 GlobalBackgroundLayer),此处不再各 pane
           单独渲染;pane 的 glass-base 半透明即透出全局背景。 */}
       {/* #9 子代理对话视图:覆盖在本 pane 之上,顶部面包屑可返回母会话。 */}
@@ -11177,6 +11366,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         tabIndex={tabIndex}
         onBtwOpen={(messages.length > 0 || selectedSession?.sessionId || paneCount <= 1) ? openBtw : undefined}
         btwUnread={btwUnread}
+        mobileChrome={mobileChrome}
       />
     </div>
   );
@@ -14780,59 +14970,52 @@ export default function App() {
       {/* 排版规则(用户要求):所有内容放得下就一行;放不下时左簇(项目/标题)先截断
           让位(flex-1 min-w-0 + truncate),仍不够右簇整体换行且行内右对齐(justify-end)。
           原来左簇不收缩,默认窗宽+中字号就把右簇挤下去 → 打开必两行。 */}
-      <header data-cgui="topbar" className="glass-bar min-h-12 px-4 py-1 flex items-center gap-y-1 flex-wrap shrink-0 relative z-40">
-        <div className="flex items-center gap-2 min-w-0 flex-1 basis-64">
-          <button data-tour="sidebar-toggle" onClick={toggleSidebar} className="btn-glass p-1.5 transition-colors shrink-0" title={sidebarCollapsed ? '展开' : '收起'}>
-            {sidebarCollapsed ? <ChevronRight size={15} className="text-ink-muted" /> : <ChevronLeft size={15} className="text-ink-muted" />}
+      {/* Layout C 顶栏：单行不折行、移除 CC-GUI 品牌文本，左 / 模型 / 系统三组编排，全部 8 项下拉统一 AnchoredPopover 视口钳制 */}
+      <header data-cgui="topbar" className="glass-bar h-11 min-h-11 px-3 flex items-center justify-between gap-2 flex-nowrap overflow-hidden shrink-0 relative z-40">
+        <div data-cgui-group="topbar-left" className="flex items-center gap-1.5 min-w-0 shrink-0">
+          <button
+            type="button"
+            data-tour="sidebar-toggle"
+            onClick={toggleSidebar}
+            className={`h-7 px-2 py-1 rounded-md transition-colors flex items-center gap-1 text-[11px] font-body shrink-0 ${
+              !sidebarCollapsed ? 'bg-accent-subtle text-accent' : 'btn-glass text-ink-muted hover:text-ink'
+            }`}
+            title={sidebarCollapsed ? '展开左侧会话栏' : '收起左侧会话栏'}
+            aria-label={sidebarCollapsed ? '展开左侧会话栏' : '收起左侧会话栏'}
+          >
+            {sidebarCollapsed ? <ChevronRight size={14} className="shrink-0" /> : <ChevronLeft size={14} className="shrink-0" />}
+            <span className="ctrl-label whitespace-nowrap">会话</span>
           </button>
-          {/* 顶栏品牌:cc-gui 自有标识(双同心开口弧=cc + 光标点,暗示命令行)。
-              不使用任何第三方品牌的图形或字标(r13-p2-5 去商标)。 */}
-          <span className="cgui-brand shrink-0 select-none" aria-label="cc-gui">
-            <svg className="cgui-brand-spark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-              <path d="M23.2 8.6A10 10 0 1 0 23.2 23.4" stroke="currentColor" strokeWidth="3.1" strokeLinecap="round" />
-              <path d="M19.6 12.3A5 5 0 1 0 19.6 19.7" stroke="currentColor" strokeWidth="3.1" strokeLinecap="round" opacity="0.55" />
-              <circle cx="26.6" cy="16" r="1.9" fill="currentColor" />
-            </svg>
-            <span className="cgui-brand-name">CC-GUI</span>
-          </span>
-          {selectedProject && (
-            <span className="chip font-mono truncate min-w-0 max-w-[160px]">
-              {formatPathShort(selectedProject.path)}
-            </span>
-          )}
-          {/* 标题跟随焦点 pane(headerPane,判官盲审#2):全局 selectedSession 只是
-              pane 0 镜像,分屏焦点在别的 pane 时标题不跟随。同 headerPermKey 口径。 */}
-          {/* R24:命中率三处口径名之一必须出现在顶栏 —— 这里是单次调用口径「最近API命中率」。 */}
+          <TopbarWorkspacePicker />
           {headerPane?.sessionId && <TopbarHitRate sessionId={headerPane.sessionId} />}
-          {headerPane && (
-            <>
-              <span className="text-ink-ghost shrink-0">/</span>
-              <span className="text-[11px] text-ink-muted font-body truncate min-w-0 max-w-[180px]">
-                {headerPaneTitle.slice(0, 36) || headerPane.sessionId?.slice(0, 8) || '新会话'}
-              </span>
-            </>
-          )}
         </div>
-        {/* 顶栏终稿:右簇 [Provider][模型][力度][远程][主题][设置坞][?帮助]
-            (问号最右)。Provider/模型/力度/远程作用于「活跃窗格」的会话
-            (headerPermKey,分屏时跟随聚焦格);composer 只留
-            [权限模式][附件][旁问]。弹层均走 AnchoredPopover(portal 顶层)向下弹。 */}
-        <div className="flex items-center gap-1 flex-wrap justify-end min-w-0 ml-auto">
-          <ProviderSwitcher tourAnchor respondOpenProvider />
-          <ModelSelector compact permKey={headerModelKey} tourAnchor />
-          <EffortSelector permKey={headerPermKey} tourAnchor />
-          <span data-tour="remote-control" className="inline-flex">
-            {/* r39:顶栏按钮一律竖排(图标上/文字下),与「主题」「设置」同高 —— 原来是
-                横排单行,比左右邻居矮一截(用户实报)。手机菜单里那处仍走横排形态。 */}
-            <RemoteControlButton session={headerPane} stacked />
-          </span>
-          <ThemeToggle />
-          {/* 面板坞:分屏 + 10 个面板 + 更新提醒收纳于此(点击展开 rail)。 */}
-          <PanelDock rightPanel={rightPanel} setRightPanel={setRightPanel} updateNotice={updateNotice} jumpToUpdate={jumpToUpdate} attentionCount={attentionCount} />
-          <button data-tour="help" onClick={() => { setTourModal(true); setTourOpen(true); }} title="使用指引 — 逐个介绍界面功能"
-            className="flex items-center justify-center p-1.5 rounded-lg text-ink-muted hover:text-ink hover:bg-black/5 transition-colors">
-            <HelpCircle size={15} />
-          </button>
+
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
+          <div data-cgui-group="topbar-model" className="flex items-center gap-1 shrink-0">
+            <ProviderSwitcher tourAnchor respondOpenProvider />
+            <ModelSelector compact permKey={headerModelKey} tourAnchor />
+            <EffortSelector permKey={headerPermKey} tourAnchor />
+            <PermissionModeSelector permKey={headerPermKey} drop="down" tourAnchor />
+            <PaneCountPicker />
+          </div>
+          <div className="h-4 w-px bg-canvas-deep shrink-0" aria-hidden="true" />
+          <div data-cgui-group="topbar-sys" className="flex items-center gap-1 shrink-0">
+            <span data-tour="remote-control" className="inline-flex">
+              <RemoteControlButton session={headerPane} />
+            </span>
+            <ThemeToggle />
+            <button
+              type="button"
+              data-tour="help"
+              onClick={() => { setTourModal(true); setTourOpen(true); }}
+              title="使用指引 — 逐个介绍界面功能"
+              aria-label="使用指引"
+              className="h-7 px-2 py-1 rounded-md text-ink-muted hover:text-ink hover:bg-black/5 transition-colors flex items-center gap-1 text-[11px] font-body shrink-0"
+            >
+              <HelpCircle size={13} className="shrink-0" />
+              <span className="ctrl-label whitespace-nowrap">指引</span>
+            </button>
+          </div>
         </div>
       </header>
       {/* r151c:跨会话自动处理暂停提示条(只在总开关开、已暂停时渲染) */}
@@ -14845,6 +15028,9 @@ export default function App() {
         rightPanel={rightPanel}
         setRightPanel={setRightPanel}
         isMobile={isMobile}
+        updateNotice={updateNotice}
+        jumpToUpdate={jumpToUpdate}
+        attentionCount={attentionCount}
       />
       {LocalWidgets()}
       <GuideTour open={tourOpen} onClose={closeTour} hasProject={!!selectedProject} modal={tourModal} />
