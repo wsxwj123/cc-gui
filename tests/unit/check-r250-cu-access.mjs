@@ -701,6 +701,50 @@ await check('A09-access-server', 'access-server 握手/工具描述/参数校验
   }
 });
 
+await check('A10-security', '确认卡清洗(理由/应用名)、pending 按会话过滤、win32 真实路径身份命中禁止名单', async () => {
+  const env = makeEnv();
+  const tok = env.issue('s1');
+  const bidi = String.fromCharCode(0x202e);
+  const zwsp = String.fromCharCode(0x200b);
+  const reason = `读取${bidi}文件\n\n${zwsp}内容\t${'长'.repeat(260)}`;
+  const p = env.svc.handleRequest({ token: tok, body: { apps: ['TextEdit'], reason } });
+  await new Promise((r) => setTimeout(r, 0));
+  const ev = env.requestEvents()[0];
+  assert.ok(ev.payload.reason.startsWith('读取文件 内容 长'));
+  assert.equal(ev.payload.reason.includes(bidi), false);
+  assert.equal(ev.payload.reason.includes(zwsp), false);
+  assert.equal(ev.payload.reason.includes('\n'), false);
+  assert.ok(Array.from(ev.payload.reason).length <= 501);
+  const pend = env.svc.listPending('s1');
+  assert.equal(pend.length, 1);
+  assert.equal(pend[0].reason, ev.payload.reason, 'pending 返回清洗后的理由');
+  assert.deepEqual(env.svc.listPending('other'), [], '按会话过滤');
+  assert.equal(env.svc.listPending().length, 1);
+  await env.svc.respond(ev.payload.id, 'deny');
+  await p;
+
+  const env2 = makeEnv({ apps: [{ id: 'com.example.Weird', name: `We${bidi}ird\nName` }] });
+  const tok2 = env2.issue('s2');
+  const p2 = env2.svc.handleRequest({ token: tok2, body: { apps: ['com.example.Weird'], reason: '正常理由' } });
+  await new Promise((r) => setTimeout(r, 0));
+  const ev2 = env2.requestEvents()[0];
+  assert.equal(ev2.payload.reason, '正常理由', '正常文本清洗后不变');
+  assert.equal(ev2.payload.items[0].name, 'Weird Name');
+  await env2.svc.respond(ev2.payload.id, 'deny');
+  await p2;
+
+  const winEnv = makeEnv({
+    deps: {
+      platform: 'win32', fileExists: () => true,
+      realpath: (input) => (input === 'C:\\PROGRA~1\\x\\cmd.exe' ? '\\\\?\\C:\\Program Files\\x\\cmd.exe' : input),
+    },
+  });
+  const wtok = winEnv.issue('w1');
+  const wres = await winEnv.svc.handleRequest({ token: wtok, body: { apps: ['C:\\PROGRA~1\\x\\cmd.exe'], reason: '终端' } });
+  assert.equal(wres.denied[0].reason, 'forbidden', '8.3 短名解析为真实路径后命中禁止类');
+  assert.ok(wres.text.includes('禁止操控'));
+});
+
 console.log(`${passed} passed, ${failed} failed`);
 process.exitCode = failed ? 1 : 0;
 setTimeout(() => process.exit(process.exitCode), 100).unref();

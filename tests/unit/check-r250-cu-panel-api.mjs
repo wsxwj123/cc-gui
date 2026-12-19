@@ -10,6 +10,9 @@ import os from 'node:os';
 import { join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 
+// r250:管理端点的面板凭证门禁只在原生 Tauri 宿主(CGUI_TAURI=1)下生效;本单测按非 Tauri(开发/测试)口径跑。
+// 测试进程若从桌面应用内启动会继承 CGUI_TAURI=1,这里显式清掉,避免把宿主环境带进用例。
+delete process.env.CGUI_TAURI;
 const TMP = realpathSync(mkdtempSync(join(os.tmpdir(), 'cu-panel-')));
 const HOME = join(TMP, 'h');
 const CU_DIR = join(HOME, '.claude-gui', 'cu-runtime');

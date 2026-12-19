@@ -60,7 +60,7 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
 
 ### 禁止操控名单
 
-四类应用无论是否授权都不能被操控（面板与接口拒绝授权，`CU_APP_FORBIDDEN`；授权文件里即使有也会在读取/清单生成时剔除）：终端类、CC-GUI 自身、系统设置与脚本自动化工具、钥匙串与密码管理器。类别与示例以 `server/computer-use/forbidden-apps.js` 与 `forbiddenCategoryLabels()` 为准；匹配不区分大小写，Windows 按 exe 文件名（去掉 `.exe`、统一 `/` 与 `\` 后比较，比较前转小写）。这是已知高危的下限，名单不穷举。Windows 的 UWP（`ApplicationFrameHost`）/经典控制面板（`explorer`）托管窗口的身份判定待真机验证（见「Windows 待真机项」），不要授权 `ApplicationFrameHost.exe` 或 `explorer.exe`。
+四类应用无论是否授权都不能被操控（面板与接口拒绝授权，`CU_APP_FORBIDDEN`；授权文件里即使有也会在读取/清单生成时剔除）：终端类、CC-GUI 自身、系统设置与脚本自动化工具、钥匙串与密码管理器。类别与示例以 `server/computer-use/forbidden-apps.js` 与 `forbiddenCategoryLabels()` 为准；匹配不区分大小写。Windows 侧整串与末段文件名先去掉尾部空格与点、统一 `/` 与 `\`，末段循环剥掉可执行/脚本扩展名（`.exe .com .bat .cmd .ps1 .psm1 .psd1 .vbs .vbe .js .jse .wsf .wsh .msc .scr .pif .hta .cpl .msi .lnk`），`~N` 形式的 8.3 短名按前缀与名单双向前缀匹配；应用申请只接受盘符绝对路径，UNC/设备路径、`..` 段与控制符一律拒绝，存在性按真实路径校验。这是已知高危的下限，名单不穷举。Windows 的 UWP（`ApplicationFrameHost`）/经典控制面板（`explorer`）托管窗口的身份判定待真机验证（见「Windows 待真机项」），不要授权 `ApplicationFrameHost.exe` 或 `explorer.exe`。
 
 ## 前台操控（整体限时开关）
 
@@ -85,7 +85,8 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
   `{"version":2,"screenScope":{"granted":false,"grantedAt":null},"clipboard":{"granted":false,"grantedAt":null},"browserProfile":{"granted":false,"grantedAt":null},"foreground":{"granted":false,"grantedAt":null,"expiresAt":null},"apps":{"<bundleId 或 exe 绝对路径>":{"name":"<名>","grantedAt":"<ISO>"}}}`
   - 读到旧版 v1 时只在内存迁移：应用与 `screenScope` 保留，各应用的 `foreground` 丢弃，禁止项剔除；**仅读取不写盘**。首次写回前把原文件逐字节备份为 `grants.v1.bak.json`（已存在不覆盖），备份失败则中止写回。
 - `state.json`：`{"enabled":false,"thirdPartyLoad":true,"migratedFrom":null}`；`migratedFrom` 取 `null` 或 `"mcp-user-registration"`。
-- `lock`：`{"pid":n,"port":<后端端口>,"startedAt":"<ISO>"}`，单实例目录锁；持有后端退出时删除。
+- `lock`：`{"pid":n,"port":<后端端口>,"startedAt":"<ISO>"}`，单实例目录锁；先在同目录临时文件写满并 fsync，再硬链接原子发布（不支持硬链接的文件系统回退 O_EXCL 直写），持有后端退出时删除。无法解析的损坏锁不立即删除（先短等重读，多轮仍损坏才删）。
+- `panel-token`：仅原生桌面应用宿主（由 Tauri 外壳启动后端）写入，内容为面板凭证加换行，权限 0600；外壳经原生 IPC 交给页面。
 - `grants.bak.json`：前台到期清理写回前的最近一次备份（不碰 `grants.v1.bak.json`）。
 - 每个运行时的文件在 `s/` 下，按会话短号命名（完整会话编号的 SHA-256 前 12 位十六进制；被另一存活运行时占用时追加 `-<4 位随机十六进制>`）：
   - macOS 端点为 `s/<base>.sock`（路径须短于约 104 字节）；Windows 端点为命名管道 `\\.\pipe\ccgui-cu-<base>`，没有 `.sock` 文件；
@@ -153,6 +154,13 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
 
 ## 已知边界与 Windows 待真机项
 
+- **安全机制与边界（r250 安全修复）**：
+  - 面板凭证只给原生桌面应用窗口持有：Tauri 外壳启动后端时写入 `panel-token`，页面经原生命令读取；非桌面宿主（开发、测试、旧验收自起后端）才经 WebSocket 连接下发凭证帧。普通浏览器页面（包括模型自带浏览器工具打开的页面）拿不到凭证，无法批准确认卡或修改授权。
+  - 桌面宿主下，管理端点 `POST /computer-use/enable`、`POST /computer-use/doctor`、`POST /computer-use/runtime/restart-all` 与 `GET /computer-use/access/pending` 要求 `x-cgui-grant-token` 请求头（不通过返回 403 `CU_GRANT_FORBIDDEN`）；确认卡批准与授权写入同样要求凭证。拒绝与撤销类操作不需要凭证。待决列表支持可选 `sessionId` 查询参数只返回该会话的条目。
+  - 驱动子进程只继承白名单环境变量（`PATH`、`HOME`/`USERPROFILE`、`TMPDIR`/`TEMP`、系统根与区域设置等，以及 `CUA_` 前缀键）；其它变量（`ANTHROPIC_*`、SSH 代理、云凭证、代理口令、`CCGUI_*` 等）一律不继承；三个遥测/更新开关始终强制关闭。
+  - 运行目录与父目录校验为真实目录、非符号链接、属主为当前用户，权限 0700；文件 0600；写盘用同目录临时文件原子替换。
+  - 确认卡的理由与应用名展示前清洗：剔除非空白控制符、格式符（含 bidi 与零宽字符）与行/段分隔符，折叠空白并按 200 字截断；React 文本渲染不变。
+  - Windows 路径与禁止名单已按上节加固（拒绝 UNC/设备路径与 `..`、真实路径与存在性校验、扩展名与 8.3 短名匹配），仍需 Windows 真机验证（任务 #11）；macOS 的辅助功能/屏幕录制授权归属与同用户进程边界同理不变。
 - 不在本运行时启动过、也未调用 `launch_app` 的既有应用，没有开放工具直接枚举其 pid/window；模型可先 `launch_app` 取得 `pid`、`window_id` 再读窗口/点击（E1 实测）。
 - `kill_app` 的「本运行时启动」证明绑定 MCP 会话；跨 MCP 连接或重启后可能返回 `foreign_process_termination_denied`。后端清理残留进程按 pid 文件直接发信号，不依赖 `kill_app`。
 - `mcp` 代理在无守护进程或套接字缺失时立即退出；卸载后已启动的代理保持存活、调用立即报错不挂起（E9 实测）。
@@ -166,7 +174,7 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
   4. 安装后首次派生的 SmartScreen/Defender 反应；
   5. 清单 `executable:` 路径大小写与反斜杠匹配规则；
   6. UWP 应用（`ApplicationFrameHost`）的身份判定；
-  7. 终端类禁止项（cmd、powershell、wt）实际被拒；
+  7. 终端类禁止项（cmd、powershell、wt）实际被拒；真实路径解析、8.3 短名（如 `cmd~1.exe`、`powersh~1.exe`）与尾随点/空格写法均命中禁止名单，UNC/设备路径（`\\server\share\...`、`\\?\...`）在应用申请时被拒绝；
   8. 剪贴板单独批准；
   9. 前台策略的开关与到期；
   10. 管理员窗口操作失败时的提示；

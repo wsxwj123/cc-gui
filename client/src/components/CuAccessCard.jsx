@@ -7,10 +7,18 @@ import { getCuGrantToken } from '../utils/cuGrantToken.js';
 const CLIPBOARD_NAME = '读写剪贴板';
 const BROWSER_NAME = '使用已登录的浏览器（会带上你的登录状态）';
 
+// r250:与服务端 sanitizeDisplayText 同口径的展示清洗(双保险):剔除非空白控制符/格式符(含 bidi、零宽)/
+// 行段分隔符,空白控制符与连续空白折叠为单个空格,trim,按码点截断 200 加省略号。
 function reasonShown(raw) {
-  if (typeof raw !== 'string' || !raw.trim()) return '';
-  const chars = Array.from(raw);
-  return chars.length > 200 ? `${chars.slice(0, 200).join('')}…` : raw;
+  if (typeof raw !== 'string') return '';
+  const text = raw
+    .replace(/[\t\n\v\f\r\u0085]/g, ' ')
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return '';
+  const chars = Array.from(text);
+  return chars.length > 200 ? `${chars.slice(0, 200).join('')}…` : text;
 }
 
 export function CuAccessCard({ sessionId = null }) {
@@ -26,7 +34,10 @@ export function CuAccessCard({ sessionId = null }) {
     setBusy(false);
     if (!sid) return undefined;
     const load = () => {
-      fetch('/api/computer-use/access/pending')
+      const headers = {};
+      const token = getCuGrantToken();
+      if (token) headers['X-CGUI-Grant-Token'] = token;
+      fetch(`/api/computer-use/access/pending?sessionId=${encodeURIComponent(sid)}`, { headers })
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
           if (cancelled || !d) return;

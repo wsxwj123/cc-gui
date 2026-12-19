@@ -3,6 +3,7 @@ client/node_modules/
 client/node_modules
 client/dist/
 *.log
+.env
 .DS_Store
 *.swp
 *.swo

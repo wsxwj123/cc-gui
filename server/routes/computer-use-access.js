@@ -6,7 +6,8 @@
 //   DELETE /api/computer-use/session-grants/:sessionId/:itemId 撤销「只这个会话」授权
 // 同时导出 installComputerUseAccess():装配 cu-access 的令牌校验/运行时/权限档来源,并注册会话生命周期钩子。
 import { Router } from 'express';
-import { grantTokenMatches } from '../computer-use/grant-token.js';
+import { grantTokenMatches, isTauriHost } from '../computer-use/grant-token.js';
+import { GRANT_FORBIDDEN_MESSAGE } from '../computer-use/cu-common.js';
 import {
   verifyAccessToken, accessTokenRevoked, getRuntimeManager, setSessionGrantsProvider,
 } from '../computer-use/cu-session.js';
@@ -102,8 +103,18 @@ router.post('/computer-use/access/respond/:id', async (req, res) => {
 });
 
 router.get('/computer-use/access/pending', (req, res) => {
+  // r250 安全修复:原生 Tauri 外壳宿主下待决列表要求面板凭证(普通浏览器页面拿不到凭证)。
+  // 可选 query sessionId:非空字符串时只返回该会话的条目;不传保持返回全部(兼容旧验收)。
+  if (isTauriHost()) {
+    const header = req.headers['x-cgui-grant-token'];
+    const credential = typeof header === 'string' ? header : '';
+    let ok = false;
+    try { ok = grantTokenMatches(credential) === true; } catch { ok = false; }
+    if (!ok) return res.status(403).json({ ok: false, code: 'CU_GRANT_FORBIDDEN', error: GRANT_FORBIDDEN_MESSAGE });
+  }
   try {
-    res.json({ requests: getCuAccessService().listPending() });
+    const sid = typeof req.query.sessionId === 'string' && req.query.sessionId ? req.query.sessionId : '';
+    res.json({ requests: getCuAccessService().listPending(sid) });
   } catch (e) {
     sendError(res, e);
   }

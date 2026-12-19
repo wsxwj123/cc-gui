@@ -15,7 +15,7 @@ import { broadcast } from '../broadcast.js';
 import { forbiddenAppReason } from './forbidden-apps.js';
 import { grantTokenMatches } from './grant-token.js';
 import { readGrants, readState, writeGrants, effectiveGrants, effectiveForeground } from './cu-grants.js';
-import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId } from './cu-common.js';
+import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId, sanitizeDisplayText } from './cu-common.js';
 import { listInstalledApps, resolveMacAppInput, resolveWindowsApp, formatAppCandidates } from './cu-apps.js';
 
 export const ACCESS_WINDOW_MS = 600_000;
@@ -127,6 +127,7 @@ export function createCuAccessService(provided = {}) {
     log: options.log || ((line) => { try { console.warn(line); } catch { /* ignore */ } }),
     generateId: options.generateId || randomUUID,
     fileExists: options.fileExists || null,
+    realpath: options.realpath || null,
   };
 
   const sessionGrants = new Map(); // sessionId → Map<itemId, {itemId, kind, id, name}>
@@ -303,14 +304,19 @@ export function createCuAccessService(provided = {}) {
     id: req.id,
     sessionId: req.sessionId,
     sessionTitle: req.sessionTitle,
-    reason: req.reason,
-    items: req.cardItems.map((it) => ({ ...it, forbidden: it.forbidden ? { ...it.forbidden } : null })),
+    reason: sanitizeDisplayText(req.reason, 500),
+    items: req.cardItems.map((it) => ({
+      ...it,
+      name: sanitizeDisplayText(it.name, 200),
+      id: sanitizeDisplayText(it.id, 200),
+      forbidden: it.forbidden ? { ...it.forbidden } : null,
+    })),
     expiresAt: new Date(req.expiresAtMs).toISOString(),
   });
-  function listPending() {
-    return [...activeRequests.values()]
-      .filter((r) => r.state === 'active')
-      .map((r) => pendingPayload(r));
+  function listPending(sessionId = '') {
+    const list = [...activeRequests.values()].filter((r) => r.state === 'active');
+    const sid = typeof sessionId === 'string' ? sessionId : '';
+    return (sid ? list.filter((r) => r.sessionId === sid) : list).map((r) => pendingPayload(r));
   }
   const cooldownFor = (sessionId) => cooldowns.get(String(sessionId ?? '')) || null;
   function setCooldown(sessionId, key, nowMs) {
@@ -359,7 +365,7 @@ export function createCuAccessService(provided = {}) {
     const notFound = [];
     for (const input of appsInput) {
       if (deps.platform === 'win32') {
-        const r = resolveWindowsApp(input, { fileExists: deps.fileExists });
+        const r = resolveWindowsApp(input, { fileExists: deps.fileExists, realpath: deps.realpath });
         if (!r.ok) notFound.push({ input, ambiguous: false, candidates: [] });
         else resolved.push(r.app);
       } else {
@@ -375,7 +381,8 @@ export function createCuAccessService(provided = {}) {
       const key = normalizeAppId(app.id, deps.platform);
       if (!key || seen.has(key)) continue;
       seen.add(key);
-      unique.push(app);
+      const cleanName = sanitizeDisplayText(typeof app.name === 'string' ? app.name : '', 200);
+      unique.push(cleanName === app.name ? app : { ...app, name: cleanName });
     }
     return { resolved: unique, notFound };
   }
@@ -439,7 +446,7 @@ export function createCuAccessService(provided = {}) {
       text: `${it.name} 属于禁止操控的类别（${it.forbidden.label}），无法申请。`,
     }));
     return {
-      sessionId, reason: input.reason, pendingItems, forbiddenItems, alreadyItems, cardItems,
+      sessionId, reason: sanitizeDisplayText(input.reason, 500), pendingItems, forbiddenItems, alreadyItems, cardItems,
       orderKeys, notFoundEntries, forbiddenEntries,
       cardKey: cardItems.length ? cardItems.map(itemKey).sort().join('|') : '',
     };

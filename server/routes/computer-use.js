@@ -14,8 +14,23 @@ import { Router } from 'express';
 import { realpathSync } from 'fs';
 import { delimiter, dirname, isAbsolute, join, sep } from 'path';
 import { CuControlError, getComputerUseControl } from '../computer-use/cu-control.js';
+import { grantTokenMatches, isTauriHost } from '../computer-use/grant-token.js';
+import { GRANT_FORBIDDEN_MESSAGE } from '../computer-use/cu-common.js';
 
 const router = Router();
+
+// r250 安全修复:仅原生 Tauri 外壳宿主下,启停/自检/重启类管理端点要求面板凭证
+// (普通浏览器页面拿不到凭证)。非 Tauri 宿主(开发/测试/旧验收自起后端)保持原行为。
+function tauriGrantDenied(req, res) {
+  if (!isTauriHost()) return false;
+  const header = req.headers['x-cgui-grant-token'];
+  const credential = typeof header === 'string' ? header : '';
+  let ok = false;
+  try { ok = grantTokenMatches(credential) === true; } catch { ok = false; }
+  if (ok) return false;
+  res.status(403).json({ ok: false, code: 'CU_GRANT_FORBIDDEN', error: GRANT_FORBIDDEN_MESSAGE });
+  return true;
+}
 
 function sendError(res, e) {
   if (e instanceof CuControlError || (e && typeof e.status === 'number' && typeof e.code === 'string')) {
@@ -52,14 +67,17 @@ router.get('/computer-use/status', wrap(async (req, res) => {
 }));
 
 router.post('/computer-use/enable', wrap(async (req, res) => {
+  if (tauriGrantDenied(req, res)) return;
   res.json(await getComputerUseControl().enable(req.body));
 }));
 
 router.post('/computer-use/doctor', wrap(async (req, res) => {
+  if (tauriGrantDenied(req, res)) return;
   res.json(await getComputerUseControl().doctor());
 }));
 
 router.post('/computer-use/runtime/restart-all', wrap(async (req, res) => {
+  if (tauriGrantDenied(req, res)) return;
   res.json(await getComputerUseControl().restartAll());
 }));
 

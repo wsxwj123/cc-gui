@@ -5,6 +5,7 @@ import { BUILTIN_PLUGINS, pluginInstallErrorMessage } from '../utils/builtinPlug
 import { findBuiltinMcp } from '../utils/builtinMcpServers.js';
 import { McpForm } from './McpForm.jsx';
 import { CuGrants } from './CuGrants.jsx';
+import { getCuGrantToken } from '../utils/cuGrantToken.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { TOOL_TABS, readToolTab, writeToolTab } from '../utils/toolTabs.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
@@ -47,6 +48,14 @@ function permissionMissingParts(st) {
   const hostName = host.name || host.bundleId || 'CC-GUI';
   const pane = p.accessibility === false ? 'accessibility' : 'screenRecording';
   return { missing, hostName, pane };
+}
+
+// r250:原生 Tauri 宿主下 enable/doctor 管理端点要求面板凭证(有 token 时带上;非 Tauri 空串不加)。
+function cuGrantHeaders(base = {}) {
+  const headers = { ...base };
+  const token = getCuGrantToken();
+  if (token) headers['X-CGUI-Grant-Token'] = token;
+  return headers;
 }
 
 function ComputerUseCard({ onChanged }) {
@@ -98,7 +107,7 @@ function ComputerUseCard({ onChanged }) {
     setBusy('install'); setErr(''); setRuntimeErr('');
     try {
       const r = await fetch('/api/computer-use/enable', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: cuGrantHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ enabled: true }),
       });
       const d = await r.json().catch(() => null);
@@ -116,7 +125,7 @@ function ComputerUseCard({ onChanged }) {
     setBusy('uninstall'); setErr(''); setRuntimeErr('');
     try {
       const r = await fetch('/api/computer-use/enable', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: cuGrantHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ enabled: false }),
       });
       const d = await r.json().catch(() => null);
@@ -127,7 +136,7 @@ function ComputerUseCard({ onChanged }) {
   const runDoctor = async () => {
     setBusy('doctor'); setErr(''); setRuntimeErr(''); setDoctor(null);
     try {
-      const r = await fetch('/api/computer-use/doctor', { method: 'POST' });
+      const r = await fetch('/api/computer-use/doctor', { method: 'POST', headers: cuGrantHeaders() });
       const d = await r.json().catch(() => null);
       if (d) setDoctor(d); else setErr(`自检失败(HTTP ${r.status})`);
     } catch (e) { setErr(e.message); } finally { setBusy(''); load(); onChanged?.(); }
@@ -139,7 +148,7 @@ function ComputerUseCard({ onChanged }) {
     setThird(next); setThirdBusy(true); setErr('');
     try {
       const r = await fetch('/api/computer-use/enable', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: cuGrantHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ thirdPartyLoad: next }),
       });
       const d = await r.json().catch(() => null);

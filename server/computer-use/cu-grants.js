@@ -10,13 +10,13 @@
 //     已到期或无法解析 → 写回 {granted:false,grantedAt:null,expiresAt:null};写回前把原文件备份为
 //     grants.bak.json(每次覆盖为最近一次清理前的状态,不碰 grants.v1.bak.json)。
 import {
-  chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fsyncSync, mkdirSync,
+  chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fsyncSync,
   lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync,
 } from 'fs';
 import { dirname, join } from 'path';
 import { forbiddenAppReason } from './forbidden-apps.js';
 import {
-  APP_NAME_MAX_LENGTH, GRANTS_FILE, RUNTIME_DIR, normalizeAppIdForGrant,
+  APP_NAME_MAX_LENGTH, GRANTS_FILE, RUNTIME_DIR, ensureSafeDir, normalizeAppIdForGrant,
 } from './cu-common.js';
 
 export { APP_NAME_MAX_LENGTH, GRANTS_FILE, RUNTIME_DIR };
@@ -204,10 +204,7 @@ export function readGrants({ now = Date.now(), platformName = process.platform }
 }
 
 function ensureRuntimeDir(dir) {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dir, 0o700);
-  } catch { /* Windows 等不支持 POSIX 权限的平台 */ }
+  ensureSafeDir(dir, 0o700);
 }
 
 /** 写临时文件(0600)+ fsync + rename 原子替换;目标文件从不被直接写入。 */
