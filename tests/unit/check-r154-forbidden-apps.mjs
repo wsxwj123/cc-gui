@@ -51,6 +51,26 @@ check('M7-2', 'win32:notepad.exe 不被判禁止', () => {
   assert.equal(forbiddenAppReason('C:\\tools\\cmdline-helper.exe', 'win32'), null, '只按完整文件名比,不按子串');
 });
 
+check('M7-2b', 'win32 加固:尾随点/空格、扩展名、8.3 短名、UNC 均命中;notepad 不命中', () => {
+  const hit = [
+    '\\\\server\\share\\cmd.exe',
+    'C:\\Windows\\System32\\cmd~1.exe',
+    'C:\\...\\powersh~1.exe',
+    'C:\\Windows\\System32\\window~1.exe',
+    'cmd.exe.',
+    'cmd.exe ',
+    'C:\\x\\terminal.BAT',
+    'C:\\x\\pwsh.cmd',
+    'C:\\x\\cmd.bat.exe',
+    'C:\\x\\CMD.COM',
+  ];
+  for (const p of hit) assert.ok(forbiddenAppReason(p, 'win32'), `${p} 应命中禁止名单`);
+  assert.equal(forbiddenAppReason('C:\\Windows\\System32\\cmd.exe.', 'win32')?.category, 'terminal');
+  assert.equal(forbiddenAppReason('notepad.exe', 'win32'), null);
+  assert.equal(forbiddenAppReason('C:\\Windows\\System32\\notepad.exe', 'win32'), null);
+  assert.equal(forbiddenAppReason('C:\\Windows\\explorer.exe', 'win32'), null, '不在名单内不误伤');
+});
+
 check('M7-3', 'darwin:同样的 exe 路径不被判禁止', () => {
   for (const p of [...WIN_FORBIDDEN, NOTEPAD]) assert.equal(forbiddenAppReason(p, 'darwin'), null, p);
 });

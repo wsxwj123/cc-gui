@@ -1,8 +1,9 @@
 // r250 T5 —— 已安装应用的枚举与身份解析(macOS 扫描 .app 的 Info.plist;Windows 分支留接口待真机 E7)。
 // 不依赖第三方库:XML plist 用正则取三个键;二进制 plist(bplist00)用最小解析器读字典/数组/字符串。
-import { readFileSync as fsReadFileSync, readdirSync as fsReaddirSync, statSync as fsStatSync } from 'node:fs';
+import { existsSync, readFileSync as fsReadFileSync, readdirSync as fsReaddirSync, realpathSync, statSync as fsStatSync } from 'node:fs';
 import { homedir as osHomedir } from 'node:os';
 import { basename, join } from 'node:path';
+import { stripWindowsExecutableExtension } from './forbidden-apps.js';
 
 const MAC_APP_MAX = 3000;
 const MAC_SCAN_DEPTH = 4;
@@ -227,22 +228,67 @@ export function resolveMacAppInput(input, apps) {
   return { matches: byName, byId: false };
 }
 
+function lexicalWindowsPath(raw) {
+  const unified = raw.replace(/\//g, '\\');
+  const segs = unified.split('\\');
+  const drive = segs[0];
+  const rest = segs.slice(1).filter((s) => s !== '' && s !== '.');
+  return `${drive}\\${rest.join('\\')}`;
+}
+
+function isWindowsDrivePath(text) {
+  return /^[A-Za-z]:[\\/]/.test(text);
+}
+
+function hasParentSegment(text) {
+  return text.split(/[\\/]+/).slice(1).some((s) => s === '..');
+}
+
 /**
- * Windows 分支(待真机 E7 校准):应用身份为可执行文件绝对路径;这里按路径字符串接受并取文件名作显示名。
- * fileExists 可注入;路径大小写/反斜杠归一化与 UWP(ApplicationFrameHost)身份以真机实测为准。
+ * Windows 分支(静态加固;真机 E7 仍待验证):应用身份为可执行文件绝对路径。
+ * - 只接受盘符绝对路径(^[A-Za-z]:[\\/]);UNC / \\?\ / \\.\ 设备路径、相对路径、含 `..` 段或控制符一律拒绝;
+ * - 解析真实路径(realpath 注入优先;未注入时仅 win32 平台用 realpathSync.native),去掉 `\\?\` 前缀;
+ *   解析失败 → not_found;非 win32 且未注入 realpath 时只做词法规范化(便于单测);
+ * - 存在性:fileExists 注入则用之;未注入且 win32 用 existsSync;注入 realpath 且成功即存在;
+ * - id 用规范化后的真实路径(保留大小写),显示名取末段去尾部空格/点并剥可执行扩展名。
  */
-export function resolveWindowsApp(input, { fileExists = null } = {}) {
+export function resolveWindowsApp(input, { fileExists = null, realpath = null } = {}) {
   const raw = typeof input === 'string' ? input.trim() : '';
-  if (!raw || !/^(?:[A-Za-z]:[\\/]|\\\\)/.test(raw)) return { ok: false, reason: 'not_found' };
+  if (!raw) return { ok: false, reason: 'not_found' };
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(raw)) return { ok: false, reason: 'not_found' };
+  if (!isWindowsDrivePath(raw)) return { ok: false, reason: 'not_found' };
+  if (hasParentSegment(raw)) return { ok: false, reason: 'not_found' };
+  const lexical = lexicalWindowsPath(raw);
+  if (!isWindowsDrivePath(lexical)) return { ok: false, reason: 'not_found' };
+
   if (typeof fileExists === 'function') {
     let exists = false;
-    try { exists = fileExists(raw) === true; } catch { exists = false; }
+    try { exists = fileExists(lexical) === true; } catch { exists = false; }
     if (!exists) return { ok: false, reason: 'not_found' };
   }
-  const parts = raw.split(/[\\/]+/).filter(Boolean);
-  const file = parts[parts.length - 1] || raw;
-  const name = file.replace(/\.exe$/i, '') || file;
-  return { ok: true, app: { id: raw, name: name.slice(0, 200) } };
+  let resolved = lexical;
+  const realFn = typeof realpath === 'function'
+    ? realpath
+    : (process.platform === 'win32' ? (p) => realpathSync.native(p) : null);
+  if (realFn) {
+    let real;
+    try { real = realFn(lexical); } catch { return { ok: false, reason: 'not_found' }; }
+    if (typeof real !== 'string' || !real) return { ok: false, reason: 'not_found' };
+    let clean = real.replace(/^\\\\\?\\/, '');
+    if (clean.startsWith('\\\\')) return { ok: false, reason: 'not_found' };
+    if (!isWindowsDrivePath(clean)) return { ok: false, reason: 'not_found' };
+    clean = lexicalWindowsPath(clean);
+    if (!isWindowsDrivePath(clean) || hasParentSegment(clean)) return { ok: false, reason: 'not_found' };
+    resolved = clean;
+  } else if (typeof fileExists !== 'function' && process.platform === 'win32') {
+    if (!existsSync(lexical)) return { ok: false, reason: 'not_found' };
+  }
+
+  const parts = resolved.split(/[\\/]+/).filter(Boolean);
+  let file = parts.length ? parts[parts.length - 1] : resolved;
+  while (file.endsWith(' ') || file.endsWith('.')) file = file.slice(0, -1);
+  const name = stripWindowsExecutableExtension(file) || file;
+  return { ok: true, app: { id: resolved, name: name.slice(0, 200) } };
 }
 
 /** 候选列表的展示文本:名称加身份,用「、」连接。 */

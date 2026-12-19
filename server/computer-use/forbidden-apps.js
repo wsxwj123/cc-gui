@@ -21,7 +21,7 @@ export const FORBIDDEN_CATEGORIES = Object.freeze({
     ],
     macPrefixes: [],
     winExeNames: [
-      'cmd', 'powershell', 'pwsh', 'powershell_ise', 'windowsterminal', 'wt', 'conhost', 'openconsole',
+      'cmd', 'powershell', 'pwsh', 'powershell_ise', 'windowsterminal', 'terminal', 'wt', 'conhost', 'openconsole',
       'mintty', 'wsl', 'bash', 'alacritty', 'wezterm-gui', 'wezterm', 'hyper', 'tabby', 'putty',
     ],
   },
@@ -61,6 +61,29 @@ for (const [category, def] of Object.entries(FORBIDDEN_CATEGORIES)) {
   for (const name of def.winExeNames) WIN_NAME_TO_CATEGORY.set(name.toLowerCase(), category);
 }
 
+/** Windows 可执行/脚本扩展名集合:显示名去扩展名与禁止名单剥离扩展名共用(单一来源)。 */
+export const WIN_EXECUTABLE_EXTENSIONS = Object.freeze([
+  '.exe', '.com', '.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh',
+  '.msc', '.scr', '.pif', '.hta', '.cpl', '.msi', '.lnk',
+]);
+
+/** 循环剥掉 Windows 可执行扩展名(`x.bat.exe` → `x`);无扩展名时原样返回。 */
+export function stripWindowsExecutableExtension(name) {
+  let cur = typeof name === 'string' ? name : '';
+  for (;;) {
+    const lower = cur.toLowerCase();
+    const ext = WIN_EXECUTABLE_EXTENSIONS.find((e) => lower.endsWith(e) && cur.length > e.length);
+    if (!ext) return cur;
+    cur = cur.slice(0, -ext.length);
+  }
+}
+
+function trimTrailingSpaceAndDot(text) {
+  let cur = text;
+  while (cur.endsWith(' ') || cur.endsWith('.')) cur = cur.slice(0, -1);
+  return cur;
+}
+
 /** 所有类别标签,用「、」连接。提示文案统一从这里生成,不各写一份。 */
 export function forbiddenCategoryLabels() {
   return Object.values(FORBIDDEN_CATEGORIES).map((def) => def.label).join('、');
@@ -70,8 +93,9 @@ export function forbiddenCategoryLabels() {
  * 应用身份是否属禁止类别 → null | { category, label }。
  * macOS:去首尾空白 + NFC 后,不区分大小写精确匹配,或命中前缀。
  * Windows:应用身份是 exe 路径,口径与 cu-common 的 normalizeAppId 一致(大小写不敏感、
- * `/` 与 `\` 等价),取最后一段文件名、去掉 `.exe` 后按名单比。这里自己切文件名而不 import
- * cu-common,是为了让本模块保持无依赖的纯函数(cu-common 反过来要 import 本模块)。
+ * `/` 与 `\` 等价);整串与末段文件名去尾部空格/点,末段循环剥可执行扩展名;`~N` 形式的 8.3 短名
+ * (如 powersh~1.exe)取 `~` 前前缀(至少 3 字符)与名单项双向前缀匹配。
+ * 这里自己切文件名而不 import cu-common,是为了让本模块保持无依赖的纯函数。
  */
 export function forbiddenAppReason(appId, platformName = process.platform) {
   if (typeof appId !== 'string') return null;
@@ -79,10 +103,20 @@ export function forbiddenAppReason(appId, platformName = process.platform) {
   if (!text) return null;
   let category = null;
   if (platformName === 'win32') {
-    const parts = text.split(/[\\/]+/).filter(Boolean);
-    const fileName = parts.length ? parts[parts.length - 1] : '';
-    const stem = fileName.endsWith('.exe') ? fileName.slice(0, -4) : fileName;
+    const norm = trimTrailingSpaceAndDot(text.replace(/\//g, '\\').replace(/\\+/g, '\\'));
+    const parts = norm.split(/\\+/).filter(Boolean);
+    const fileName = parts.length ? trimTrailingSpaceAndDot(parts[parts.length - 1]) : '';
+    const stem = stripWindowsExecutableExtension(fileName);
     category = WIN_NAME_TO_CATEGORY.get(stem) || null;
+    if (!category) {
+      const short = /^(.{3,})~(\d+)$/.exec(stem);
+      if (short) {
+        const prefix = short[1];
+        for (const [name, cat] of WIN_NAME_TO_CATEGORY) {
+          if (name.startsWith(prefix) || prefix.startsWith(name)) { category = cat; break; }
+        }
+      }
+    }
   } else {
     category = MAC_ID_TO_CATEGORY.get(text) || null;
     if (!category) {
