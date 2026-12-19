@@ -3,7 +3,7 @@
 // ChatInput,留在 App.jsx 会形成循环 import。逻辑原样搬运,不改行为。
 import React, { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, Check, X, Settings, Server, Loader2, Smartphone, Pencil } from './Icon.jsx';
+import { ChevronDown, Check, X, Settings, Server, Loader2, Smartphone, Pencil, Cpu } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { clampPopoverX, popoverMaxWidth } from '../utils/popover.js';
 import { ModelBadge, ProviderMark } from './ModelBadge.jsx';
@@ -94,7 +94,7 @@ export function fixedCalibration() {
 // 不传 = 既有行为逐字不变。
 // testId:可选可测锚,透传到浮层根元素(不传 = 不加属性,既有调用方零变化)。
 // 浮层是 portal,DOM 上不在触发按钮附近,只能由调用方在这里点名。
-export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down', align = 'left', gap: gapProp = 8, clampSelector = null, topAlignRef = null, className = '', 'data-testid': testId, children }) {
+export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down', align = 'left', gap: gapProp = 8, clampSelector = null, topAlignRef = null, ignoreOutsideSelector = null, className = '', 'data-testid': testId, children }) {
   const elRef = useRef(null);
   const [pos, setPos] = useState(null);
   const [bump, setBump] = useState(0);
@@ -149,7 +149,9 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
 
   useEffect(() => {
     if (!open) return;
+    const isIgnoredOpen = () => !!(ignoreOutsideSelector && document.querySelector(ignoreOutsideSelector));
     const onDown = (e) => {
+      if (isIgnoredOpen()) return;
       if (elRef.current?.contains(e.target)) return;
       if (anchorRef?.current?.contains(e.target)) return;
       onRequestClose?.('outside');
@@ -158,7 +160,7 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
     // R1:相位挂 window 捕获(与灯箱/预览/文件树等浮层同款)。原来挂 document 冒泡 → 晚于
     // 右侧面板监听的 document 捕获,面板开着时这一击先关面板、弹层留着(层级颠倒)。
     // r147 K5:组字中的 Esc 是取消候选词(WebKit 上 isComposing 可能已为 false,只剩 keyCode 229),不关弹层。
-    const onEsc = (e) => { if (e.key === 'Escape' && !isImeKeydown(e)) { e.stopPropagation(); onRequestClose?.('escape'); } };
+    const onEsc = (e) => { if (e.key === 'Escape' && !isImeKeydown(e)) { if (isIgnoredOpen()) return; e.stopPropagation(); onRequestClose?.('escape'); } };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onEsc, true);
     return () => {
@@ -166,7 +168,7 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
       window.removeEventListener('keydown', onEsc, true);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, ignoreOutsideSelector]);
 
   if (!open) return null;
   return createPortal(
@@ -262,8 +264,8 @@ export function RemoteControlButton({ session, stacked }) {
         ? <Loader2 size={stacked ? 15 : 13} className="animate-spin" />
         : <Smartphone size={stacked ? 15 : 13} />}
       {stacked
-        ? <span className="text-[9px] leading-none font-body">{active ? '已激活' : '远程'}</span>
-        : (active ? '已激活' : '远程')}
+        ? <span className="ctrl-label text-[9px] leading-none font-body">{active ? '已激活' : '远程'}</span>
+        : <span className="ctrl-label whitespace-nowrap">{active ? '已激活' : '远程'}</span>}
     </button>
   );
 }
@@ -465,8 +467,8 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
         className="flex items-center gap-1 px-2 py-1 rounded-md hover:bg-canvas-deep transition-colors"
         title={`Provider: ${label} — 点击切换;增删改/测试在弹层底部「管理 Provider」`}>
         <Server size={12} className="text-ink-muted shrink-0" />
-        {!hideLabel && <span className="text-[11px] font-body text-ink-muted whitespace-nowrap max-w-[96px] truncate">{label}</span>}
-        <ChevronDown size={10} className="text-ink-faint" />
+        {!hideLabel && <span className="ctrl-label text-[11px] font-body text-ink-muted whitespace-nowrap max-w-[96px] truncate">{label}</span>}
+        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {/* r16-2:低额度红点(按钮的兄弟节点,不嵌套在 button 里) */}
       {quotaLow && <QuotaLowDot className="absolute -top-0.5 -right-0.5" />}
@@ -715,14 +717,17 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
       <button onClick={() => setOpen(!open)}
         className={`flex items-center gap-1 px-2 py-1 rounded-md hover:bg-canvas-deep transition-colors ${compact ? '' : 'px-2.5'}`}
         title={`模型: ${currentModel}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''}`}>
-        <ModelBadge model={currentModel} compact={compact} />
-        {/* The vendor tag is redundant with the Claude model badge when on the
-            official Anthropic endpoint — only show it for relays (DeepSeek/MiMo/
-            OpenRouter) where it warns that aliases may be redirected. */}
-        {provider && provider !== 'Anthropic' && !compact && (
-          <span className="text-[9px] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">{provider}</span>
-        )}
-        <ChevronDown size={10} className="text-ink-faint" />
+        <Cpu size={12} className="text-ink-muted shrink-0" />
+        <span className="ctrl-label inline-flex items-center gap-1">
+          <ModelBadge model={currentModel} compact={compact} />
+          {/* The vendor tag is redundant with the Claude model badge when on the
+              official Anthropic endpoint — only show it for relays (DeepSeek/MiMo/
+              OpenRouter) where it warns that aliases may be redirected. */}
+          {provider && provider !== 'Anthropic' && !compact && (
+            <span className="text-[9px] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">{provider}</span>
+          )}
+        </span>
+        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {/* 审计批挂账:sticky 头改壳层 flex 列三段 —— AnchoredPopover 带 animate-glass-rise
           (fill:both 收尾残留 transform),WKWebView/WebView2 里 transform 滚动容器内的

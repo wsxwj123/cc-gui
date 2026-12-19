@@ -813,25 +813,25 @@ export function UsagePanel() {
           )}
         </div>
         <div className="grid grid-cols-2 gap-2">
-          <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3">
-            <div className="text-[10px] text-ink-faint font-body mb-0.5">总输入</div>
-            <div className="text-lg font-mono font-medium text-ink">{formatNum(stats.total.input)}</div>
+          <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0">
+            <div className="text-[10px] text-ink-faint font-body mb-0.5 truncate">总输入</div>
+            <div className="text-lg font-mono font-medium text-ink truncate">{formatNum(stats.total.input)}</div>
           </div>
-          <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3">
-            <div className="text-[10px] text-ink-faint font-body mb-0.5">总输出</div>
-            <div className="text-lg font-mono font-medium text-ink">{formatNum(stats.total.output)}</div>
+          <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0">
+            <div className="text-[10px] text-ink-faint font-body mb-0.5 truncate">总输出</div>
+            <div className="text-lg font-mono font-medium text-ink truncate">{formatNum(stats.total.output)}</div>
           </div>
-          <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3">
-            <div className="text-[10px] text-ink-faint font-body mb-0.5">缓存命中</div>
-            <div className="text-lg font-mono font-medium text-ink">{formatNum(stats.total.cacheRead)}</div>
+          <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0">
+            <div className="text-[10px] text-ink-faint font-body mb-0.5 truncate">缓存命中</div>
+            <div className="text-lg font-mono font-medium text-ink truncate">{formatNum(stats.total.cacheRead)}</div>
           </div>
-          <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3">
-            <div className="text-[10px] text-ink-faint font-body mb-0.5">缓存写入</div>
-            <div className="text-lg font-mono font-medium text-ink">{formatNum(stats.total.cacheWrite || 0)}</div>
+          <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0">
+            <div className="text-[10px] text-ink-faint font-body mb-0.5 truncate">缓存写入</div>
+            <div className="text-lg font-mono font-medium text-ink truncate">{formatNum(stats.total.cacheWrite || 0)}</div>
           </div>
-          <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3">
-            <div className="text-[10px] text-ink-faint font-body mb-0.5">会话数</div>
-            <div className="text-lg font-mono font-medium text-ink">{stats.total.sessionCount}</div>
+          <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0">
+            <div className="text-[10px] text-ink-faint font-body mb-0.5 truncate">会话数</div>
+            <div className="text-lg font-mono font-medium text-ink truncate">{stats.total.sessionCount}</div>
           </div>
           {/* r89:累计缓存命中率与累计未命中 token。命中率 = 缓存命中 /(输入+缓存命中+缓存写入);
               未命中 = 输入 + 缓存写入,即按未命中价计费的那部分提示 token(第三方 provider 上
@@ -844,15 +844,15 @@ export function UsagePanel() {
             });
             return (
               <>
-                <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3"
+                <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0"
                   title="会话累计命中率 = 缓存命中 /（普通 input + 缓存命中 + 缓存写入）。统计口径为全部已落盘会话的加权累计值（先加总量再算比例，不是按次平均）；分母为 0 时显示 —。">
-                  <div className="text-[10px] text-ink-faint font-body mb-0.5">会话累计命中率</div>
-                  <div className="text-lg font-mono font-medium text-ink">{formatHitPctOrDash(c.hitPct, c.total)}</div>
+                  <div className="text-[10px] text-ink-faint font-body mb-0.5 truncate">会话累计命中率</div>
+                  <div className="text-lg font-mono font-medium text-ink truncate">{formatHitPctOrDash(c.hitPct, c.total)}</div>
                 </div>
-                <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3"
+                <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0"
                   title="未命中 = 输入 + 缓存写入，即按未命中价计费的提示 token 累计量。">
-                  <div className="text-[10px] text-ink-faint font-body mb-0.5">未命中 token</div>
-                  <div className="text-lg font-mono font-medium text-ink">{formatNum(c.miss)}</div>
+                  <div className="text-[10px] text-ink-faint font-body mb-0.5 truncate">未命中 token</div>
+                  <div className="text-lg font-mono font-medium text-ink truncate">{formatNum(c.miss)}</div>
                 </div>
               </>
             );

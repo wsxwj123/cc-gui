@@ -503,7 +503,7 @@ export function ArtifactDock() {
   const [fullscreen, setFullscreen] = useState(false);
   const [iframeKey, setIframeKey] = useState(0);
   const [width, onDrag] = useResizable({
-    initial: 480, min: 360, max: 900, axis: 'x', invert: true, storageKey: 'cgui-artifact-dock-width',
+    initial: 300, min: 220, max: 900, axis: 'x', invert: true, storageKey: 'cgui-artifact-dock-width',
   });
   const code = artifactDock?.code || '';
   const language = normLang(artifactDock?.lang);
@@ -573,7 +573,7 @@ export function ArtifactDock() {
       <div
         data-cgui="artifact-dock"
         style={{ width }}
-        className="shrink-0 flex flex-col overflow-hidden border-l-[0.5px] border-[#3a342b] bg-[#1a1714]"  /* r13-p2-17:与右侧面板同口径通栏(悬浮卡退役) */
+        className="shrink-0 flex flex-col overflow-hidden bg-[#1a1714]"  /* Layout C:左缘单线分隔由左侧 Splitter 唯一承担,去双边框 */
       >
         {toolbar(false)}
         <div className="flex-1 min-h-0 bg-[#1a1714]">

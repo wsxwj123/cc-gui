@@ -6,6 +6,7 @@ import {
   formatCost, displayUsd, costTitle,
 } from '../utils/pricing.js';
 import { formatHitPctOrDash } from '../utils/cacheStats.js';
+import { formatTokenRate, lookupTurnRate } from '../utils/tokenRate.js';
 import { copyText } from '../utils/clipboard.js';
 import { useStore } from '../stores/sessionStore.js';
 import { isActionMessage, parseActionMessage } from '../genui/host/action-fold.js';
@@ -447,6 +448,7 @@ function UsageDisplay({ message }) {
   const output = usage.output_tokens || 0;
   const cacheRead = usage.cache_read_input_tokens || 0;
   const cacheWrite = usage.cache_creation_input_tokens || 0;
+  const rateText = formatTokenRate(lookupTurnRate(message));
   // 计费唯一入口:带 message 是为了 usageCalls(逐次 API 调用各自的时刻)—— 分时段价的
   // 模型必须按每次调用自己的时间戳判档,汇总后的 usage 拆不回"哪一段在什么时刻"。
   const cost = computeCostForMessage(message, provider);
@@ -473,6 +475,15 @@ function UsageDisplay({ message }) {
     >
       <span>输入 {input.toLocaleString()}</span>
       <span>输出 {output.toLocaleString()}</span>
+      {output > 0 && (
+        <span
+          data-testid="usage-tok-rate"
+          className={`px-1.5 py-px rounded border border-canvas-deep font-mono ${rateText ? 'bg-canvas-warm/70 text-ink-soft' : 'text-ink-ghost'}`}
+          title={rateText ? '平均输出速率（输出 token / 生成耗时）' : '本轮未记录生成耗时'}
+        >
+          {rateText || '-- tok/s'}
+        </span>
+      )}
       {usageCodes.length > 0 && (
         <span className="text-error" title="上游回报的用量字段无效或自相矛盾，数字原样保留、费用按未知处理">
           {usageCodes.join(' / ')}
