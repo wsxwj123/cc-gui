@@ -76,7 +76,7 @@ if (argv[0] === 'mcp') {
 }
 `);
 chmodSync(FAKE, 0o755);
-// r250 安全修复(第 2 轮):驱动环境不透传 CUA_DRIVER_ 前缀的驱动配置键;假驱动需要的开关经 extraEnv 显式传入(生产不传)。
+// r250 安全修复(第 2/3 轮):驱动环境除 CUA_FAKE_ 夹具命名空间外不透传 CUA_ 键;假驱动需要的开关经 extraEnv 显式传入(生产不传)。
 const MODE_ENV = (mode, recFile) => ({
   env: process.env,
   extraEnv: { CUA_FAKE_PROBE_MODE: mode || '', CUA_FAKE_RECORD: recFile || '' },

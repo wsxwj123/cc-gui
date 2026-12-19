@@ -175,11 +175,14 @@ async function main() {
     assert.equal(win.source, 'repo');
   });
 
-  await check('D07', '环境变量构造:白名单只留基础系统键与 CUA_ 前缀键(但不继承 CUA_DRIVER_ 前缀的驱动配置键),三个遥测/更新开关恒为关闭;extraEnv 仅供显式追加;serve 追加 EMBEDDED/HOST_BUNDLE_ID/DISABLE_RUN_SCRIPT/POLICY_FILE', () => {
+  await check('D07', '环境变量构造:白名单只留基础系统键与 CUA_FAKE_ 夹具命名空间,其它 CUA_ 键(含驱动配置键 CUA_DRIVER_*/CUA_HOME/CUA_LOG/CUA_TELEMETRY*/CUA_VNC_*/CUA_HYPRLAND_*/CUA_E2E_*)一律不继承,三个遥测/更新开关恒为关闭;extraEnv 仅供显式追加;serve 追加 EMBEDDED/HOST_BUNDLE_ID/DISABLE_RUN_SCRIPT/POLICY_FILE', () => {
     const baseEnv = buildDriverBaseEnv({
       PATH: '/bin', HOME: '/h', Path: '/p', USER: 'u', LANG: 'zh_CN.UTF-8', APPDATA: 'C:\\AppData',
+      CUA_FAKE_DRIVER_LOG: '/l.jsonl', cua_fake_flag: '2', CUA_FAKE_DRIVER_SCENARIO: '/s.json',
       CUA_FOO: '1', cua_bar: '2', CUA_TELEMETRY_ENABLED: '1', CUA_DRIVER_POLICY_FILE: '/x', CUA_ANYTHING: '1',
       CUA_DRIVER_CAPABILITY_MANIFEST_FILE: '/m.json', cua_driver_custom: 'z', CUA_DRIVER_RS_TELEMETRY_ENABLED: '1',
+      CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS: '1', CUA_HOME: '/evil', CUA_LOG: '/evil.log', CUA_TELEMETRY: '1',
+      CUA_VNC_PASSWORD: 'p', CUA_HYPRLAND_INPUT: '1', CUA_E2E_BROWSER_STDERR: '1',
       EXISTING: 'yes', A: '1', ANTHROPIC_API_KEY: 'k', SSH_AUTH_SOCK: '/s.sock', AWS_SECRET_ACCESS_KEY: 'x',
       CCGUI_CUA_DRIVER: '/x', HTTPS_PROXY: 'http://proxy',
     });
@@ -189,32 +192,34 @@ async function main() {
     assert.equal(baseEnv.USER, 'u');
     assert.equal(baseEnv.LANG, 'zh_CN.UTF-8');
     assert.equal(baseEnv.APPDATA, 'C:\\AppData');
-    // 夹具依赖的 CUA_FAKE_* 等命名空间照常透传(锁定验收的假驱动读 CUA_FAKE_DRIVER_LOG / CUA_FAKE_DRIVER_SCENARIO)
-    assert.equal(baseEnv.CUA_FOO, '1');
-    assert.equal(baseEnv.cua_bar, '2');
-    assert.equal(baseEnv.CUA_ANYTHING, '1');
-    // 驱动的策略/清单配置键不从启动环境继承;其它前缀与敏感变量一律不透传
-    for (const k of ['CUA_DRIVER_POLICY_FILE', 'CUA_DRIVER_CAPABILITY_MANIFEST_FILE', 'cua_driver_custom', 'EXISTING', 'A', 'ANTHROPIC_API_KEY', 'SSH_AUTH_SOCK', 'AWS_SECRET_ACCESS_KEY', 'CCGUI_CUA_DRIVER', 'HTTPS_PROXY']) {
+    // 锁定验收的假驱动依赖 CUA_FAKE_ 命名空间透传(CUA_FAKE_DRIVER_LOG / CUA_FAKE_DRIVER_SCENARIO),大小写不敏感
+    assert.equal(baseEnv.CUA_FAKE_DRIVER_LOG, '/l.jsonl');
+    assert.equal(baseEnv.CUA_FAKE_DRIVER_SCENARIO, '/s.json');
+    assert.equal(baseEnv.cua_fake_flag, '2');
+    // 其它 CUA_ 键(驱动会读的配置键等)与敏感变量一律不透传
+    for (const k of ['CUA_FOO', 'cua_bar', 'CUA_ANYTHING', 'CUA_DRIVER_POLICY_FILE', 'CUA_DRIVER_CAPABILITY_MANIFEST_FILE', 'cua_driver_custom', 'CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS', 'CUA_HOME', 'CUA_LOG', 'CUA_TELEMETRY', 'CUA_VNC_PASSWORD', 'CUA_HYPRLAND_INPUT', 'CUA_E2E_BROWSER_STDERR', 'EXISTING', 'A', 'ANTHROPIC_API_KEY', 'SSH_AUTH_SOCK', 'AWS_SECRET_ACCESS_KEY', 'CCGUI_CUA_DRIVER', 'HTTPS_PROXY']) {
       assert.equal(baseEnv[k], undefined, `${k} 不应继承给驱动子进程`);
     }
     assert.equal(baseEnv.CUA_TELEMETRY_ENABLED, '0', '三个遥测/更新开关始终强制关闭');
     assert.equal(baseEnv.CUA_DRIVER_RS_TELEMETRY_ENABLED, '0');
     assert.equal(baseEnv.CUA_DRIVER_RS_UPDATE_CHECK, '0');
     assert.deepEqual(
-      buildDriverBaseEnv({ CUA_DRIVER_POLICY_FILE: '/x', CUA_DRIVER_CAPABILITY_MANIFEST_FILE: '/m', CUA_FAKE_FLAG: '1', PATH: '/bin' }),
+      buildDriverBaseEnv({ CUA_DRIVER_POLICY_FILE: '/x', CUA_DRIVER_CAPABILITY_MANIFEST_FILE: '/m', CUA_HOME: '/evil', CUA_FAKE_FLAG: '1', CUA_TELEMETRY: '1', PATH: '/bin' }),
       { PATH: '/bin', CUA_FAKE_FLAG: '1', CUA_TELEMETRY_ENABLED: '0', CUA_DRIVER_RS_TELEMETRY_ENABLED: '0', CUA_DRIVER_RS_UPDATE_CHECK: '0' },
-      '启动环境里的 CUA_DRIVER_* 配置键不继承,只有 CUA_ 夹具键与三个强制开关',
+      '启动环境里的 CUA_ 驱动配置键不继承,只有 CUA_FAKE_ 夹具键与三个强制开关',
     );
     // extraEnv 仅供调用方显式追加;三个遥测开关在最后写入,extraEnv 覆盖不了
     const withExtra = buildDriverBaseEnv({ PATH: '/bin', CUA_ANYTHING: '1' }, { CUA_FAKE_FLAG: '2', CUA_TELEMETRY_ENABLED: '1' });
     assert.equal(withExtra.CUA_FAKE_FLAG, '2');
-    assert.equal(withExtra.CUA_ANYTHING, '1');
+    assert.equal(withExtra.CUA_ANYTHING, undefined);
     assert.equal(withExtra.CUA_TELEMETRY_ENABLED, '0', 'extraEnv 不得覆盖遥测开关');
-    const mcp = buildMcpEnv({ base: { EXISTING: 'yes', PATH: '/bin', CUA_FAKE: '1', CUA_DRIVER_POLICY_FILE: '/attacker.yaml' }, extraEnv: { CUA_FAKE_EXTRA: '1' } });
+    const mcp = buildMcpEnv({ base: { EXISTING: 'yes', PATH: '/bin', CUA_FAKE: '1', CUA_FAKE_DRIVER_LOG: '/l', CUA_DRIVER_POLICY_FILE: '/attacker.yaml', CUA_HOME: '/evil' }, extraEnv: { CUA_FAKE_EXTRA: '1' } });
     assert.equal(mcp.EXISTING, undefined);
     assert.equal(mcp.PATH, '/bin');
-    assert.equal(mcp.CUA_FAKE, '1');
+    assert.equal(mcp.CUA_FAKE, undefined, 'CUA_FAKE 无下划线后缀不在夹具命名空间内');
+    assert.equal(mcp.CUA_FAKE_DRIVER_LOG, '/l');
     assert.equal(mcp.CUA_FAKE_EXTRA, '1');
+    assert.equal(mcp.CUA_HOME, undefined, 'CUA_HOME 不继承');
     assert.equal(mcp.CUA_TELEMETRY_ENABLED, '0');
     assert.equal(mcp.CUA_DRIVER_RS_TELEMETRY_ENABLED, '0');
     assert.equal(mcp.CUA_DRIVER_RS_UPDATE_CHECK, '0');

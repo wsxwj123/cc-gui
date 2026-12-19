@@ -191,11 +191,12 @@ export async function resolveDriver(options = {}) {
   return null;
 }
 
-// 驱动子进程只继承运行所需的最小环境(白名单,大小写不敏感):其它键(ANTHROPIC_*、SSH_AUTH_SOCK、
-// 云凭证、代理凭据、CCGUI_* 等)一律不传给第三方驱动。CUA_ 前缀的键原样透传(驱动配置/单测夹具),
-// 但 CUA_DRIVER_ 前缀是驱动自身的策略与清单配置键(POLICY_FILE / CAPABILITY_MANIFEST_FILE 等),
-// 不从启动环境继承——启动环境里的这两个键可能把驱动指向非预期文件;serve/mcp 需要的 CUA_DRIVER_*
-// 键由 buildServeEnv 显式追加。三个遥测/更新开关始终强制关闭。
+// 驱动子进程只继承运行所需的最小环境(白名单,大小写不敏感):除基础系统键外只透传 CUA_FAKE_ 前缀的
+// 夹具命名空间(锁定验收的假驱动读 CUA_FAKE_DRIVER_LOG / CUA_FAKE_DRIVER_SCENARIO 等)。其它 CUA_ 键一律
+// 不继承:驱动自身会读 CUA_DRIVER_*(策略/清单/绕行开关)、CUA_HOME、CUA_LOG、CUA_TELEMETRY*、CUA_VNC_*、
+// CUA_HYPRLAND_*、CUA_E2E_* 等,启动环境里的这些键不得改变驱动行为;serve/mcp 需要的 CUA_DRIVER_* 键
+// 由 buildServeEnv 显式追加。其它变量(ANTHROPIC_*、SSH_AUTH_SOCK、云凭证、代理凭据、CCGUI_* 等)同样
+// 一律不传给第三方驱动。三个遥测/更新开关始终强制关闭。
 const DRIVER_BASE_ENV_KEYS = [
   'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TMP', 'TEMP',
   'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ',
@@ -206,12 +207,12 @@ const DRIVER_BASE_ENV_KEYS = [
   'CommonProgramFiles', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS',
 ];
 const DRIVER_BASE_ENV_LOWER = new Set(DRIVER_BASE_ENV_KEYS.map((k) => k.toLowerCase()));
-const DRIVER_RESERVED_ENV_PREFIX = 'cua_driver_';
+const DRIVER_FIXTURE_ENV_PREFIX = 'cua_fake_';
 
 /**
- * serve 与 mcp 共用的白名单环境变量:保留基础系统键与 CUA_ 前缀键(单测夹具依赖 CUA_FAKE_* 等命名空间),
- * 但不继承 CUA_DRIVER_ 前缀的驱动配置键;三个遥测/更新开关强制关闭。
- * extraEnv 仅供调用方显式追加所需键,生产不传;三个遥测开关在最后写入,extraEnv 覆盖不了。
+ * serve 与 mcp 共用的白名单环境变量:只保留基础系统键与 CUA_FAKE_ 夹具命名空间,其它 CUA_ 键(含驱动配置)
+ * 一律不继承;三个遥测/更新开关强制关闭。extraEnv 仅供调用方显式追加所需键,生产不传;
+ * 三个遥测开关在最后写入,extraEnv 覆盖不了。
  */
 export function buildDriverBaseEnv(base = process.env, extraEnv = null) {
   const out = {};
@@ -220,7 +221,7 @@ export function buildDriverBaseEnv(base = process.env, extraEnv = null) {
       if (typeof v !== 'string') continue;
       const lower = k.toLowerCase();
       if (DRIVER_BASE_ENV_LOWER.has(lower)) out[k] = v;
-      else if (lower.startsWith('cua_') && !lower.startsWith(DRIVER_RESERVED_ENV_PREFIX)) out[k] = v;
+      else if (lower.startsWith(DRIVER_FIXTURE_ENV_PREFIX)) out[k] = v;
     }
   }
   if (extraEnv && typeof extraEnv === 'object') {

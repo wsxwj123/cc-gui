@@ -129,7 +129,7 @@ async function withExecutor(d, { sessionId, messageUuid, cwd }, flow) {
 
 // ── 3.2.1 rewind-files ──────────────────────────────────────────────────────────────────────────────
 // 在一个执行者上:预演 → (真还原时)核对清单哈希 → 清单非空才真还原。→ { http } | { failed } | null(常驻进程不可用)
-async function rewindFilesFlow(exec, { dryRun, expectedHash, sessionId }) {
+async function rewindFilesFlow(exec, { dryRun, expectedHash, sessionId, cwd }) {
   const pre = await exec(true);
   if (pre === null) return null;
   if (!pre.ok) return pre.kind === 'running' ? runningHttp('会话正在回复，请先停止再还原文件') : { failed: pre };
@@ -139,6 +139,20 @@ async function rewindFilesFlow(exec, { dryRun, expectedHash, sessionId }) {
     return dryRun ? http(200, { ok: true, canRewind: false, ...CHECKPOINT_MISSING }) : http(409, { ok: false, ...CHECKPOINT_MISSING });
   }
   const files = r.filesChanged;
+  // r250 安全修复(第 3 轮):与 restore-file 同一道门——回退清单里任一文件落在电脑操控运行目录下时，预演与真还原都按 403 拒绝。
+  // 原生文件回退会把检查点备份写回磁盘，不拦就绕过了通用文件接口对运行目录的封禁（可把 grants.json 等写回旧内容）。
+  // 清单条目按会话工作目录解析成绝对路径；非字符串或无法解析成绝对路径的条目按拒绝处理（fail closed）。
+  const absOf = (f) => {
+    const s = typeof f === 'string' ? f : '';
+    if (!s) return '';
+    if (path.isAbsolute(s)) return s;
+    return typeof cwd === 'string' && path.isAbsolute(cwd) ? path.resolve(cwd, s) : '';
+  };
+  const blocked = [...files].find((f) => { const abs = absOf(f); return !abs || isCuaRuntimePath(abs); });
+  if (blocked !== undefined) {
+    logOp('rewind-files', sessionId, 'FILE_REWIND_REJECTED', ' status=403 reason=cu-runtime');
+    return http(403, { ok: false, code: 'FILE_REWIND_REJECTED', error: '该路径属于电脑操控运行目录,不提供访问' });
+  }
   const previewHash = previewHashOf(files);
   if (dryRun) return http(200, { ok: true, canRewind: true, files, previewHash, insertions: r.insertions, deletions: r.deletions });
   if (previewHash !== expectedHash) {
@@ -174,8 +188,9 @@ async function rewindFilesLocked(d, { sessionId, file, messageUuid, dryRun, expe
     return rewindFailedHttp(READ_FAILED_REASON, false);
   }
   if (!isPromptInView(read.view, messageUuid)) return errorHttp(MESSAGE_NOT_FOUND);
-  const out = await withExecutor(d, { sessionId, messageUuid, cwd: cwdFromHead(read.records) },
-    (exec) => rewindFilesFlow(exec, { dryRun, expectedHash, sessionId }));
+  const cwd = cwdFromHead(read.records);
+  const out = await withExecutor(d, { sessionId, messageUuid, cwd },
+    (exec) => rewindFilesFlow(exec, { dryRun, expectedHash, sessionId, cwd }));
   if (out.busy) {
     logOp('rewind-files', sessionId, REWIND_BUSY.code);
     return errorHttp(REWIND_BUSY);

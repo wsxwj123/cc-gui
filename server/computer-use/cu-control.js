@@ -12,7 +12,7 @@ import {
   GRANTS_FILE, RUNTIME_DIR, effectiveAppEntries, effectiveForeground, foregroundRemainingMs,
   readGrants, readState, restoreForegroundOnStartup, updateState, writeGrants,
 } from './cu-grants.js';
-import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId, normalizeAppIdForGrant } from './cu-common.js';
+import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId, normalizeAppIdForGrant, sanitizeDisplayText } from './cu-common.js';
 import { forbiddenAppReason, forbiddenGrantMessage } from './forbidden-apps.js';
 import { grantTokenMatches } from './grant-token.js';
 import { getCuAccessService } from './cu-access.js';
@@ -728,7 +728,9 @@ export function createComputerUseControl(options = {}) {
           }
         }
         const prevName = existingKey && next.apps[existingKey] ? next.apps[existingKey].name : '';
-        const nameIn = typeof b.name === 'string' && b.name.trim() ? b.name.trim() : (prevName || winResolvedName || appId);
+        const rawName = typeof b.name === 'string' && b.name.trim() ? b.name.trim() : (prevName || winResolvedName || appId);
+        // r250 安全修复(第 3 轮复审建议):写入前与读取归一同一口径清洗(去控制/格式字符、折叠空白、200 字截断)。
+        const nameIn = sanitizeDisplayText(rawName) || appId;
         if (existingKey && existingKey !== appId) delete next.apps[existingKey];
         next.apps[appId] = { name: nameIn, grantedAt: isoOf(nowMs) };
       } else if (appRevoke) {

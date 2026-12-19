@@ -588,6 +588,15 @@ await check('G6', 'POST /grants 写入 v2:字段与顺序、0600/0700、expiresA
   // 缺省 60 分钟
   const r6 = await ctl.updateGrants({ foreground: { granted: true } }, { credential: TOKEN });
   assert.equal(r6.foreground.expiresAt, '2026-12-19T13:00:00.000Z');
+  // r250 安全修复(第 3 轮复审建议):写入前即按展示口径清洗应用名(bidi/零宽/换行/制表符),落盘不含原始字符
+  const RLO = String.fromCharCode(0x202e);
+  const ZWSP = String.fromCharCode(0x200b);
+  const sneakyName = `Notes${RLO}${ZWSP}\n第二行\t末尾`;
+  const r7 = await ctl.updateGrants({ bundleId: 'com.apple.Notes', name: sneakyName, granted: true }, { credential: TOKEN });
+  assert.ok(r7.apps.some((a) => a.bundleId === 'com.apple.Notes' && a.name === 'Notes 第二行 末尾'), `写入即清洗: ${JSON.stringify(r7.apps)}`);
+  const diskName = readJsonSafe(join(CU_DIR, 'grants.json')).apps['com.apple.Notes'].name;
+  assert.equal(diskName, 'Notes 第二行 末尾', '落盘的名称已清洗');
+  for (const bad of [RLO, ZWSP, '\n', '\t']) assert.equal(diskName.includes(bad), false);
 });
 
 await check('G7', 'v1 首次写回前逐字节备份 grants.v1.bak.json;v2 写回不改备份', async () => {
