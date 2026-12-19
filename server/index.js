@@ -58,6 +58,7 @@ import clientLogRoutes, { rotateLogIfBig, writeCrashLog } from './routes/client-
 import xsessionRoutes, { xsessionBodyErrorHandler } from './routes/xsession.js'; // r151b 跨会话消息
 import { loadXsInbox, sweepXsLeftovers } from './services/xsession-store.js';
 import { installXsessionRuntime } from './services/xsession.js';
+import { installComputerUseSession } from './computer-use/cu-session.js';
 import {
   authMiddleware, isLocalReq, isAuthorized, parseCookies, verifyToken,
   hasPassword, setPassword, setDefaultRandomPassword, clearPassword, verifyPassword, issueToken, updateConfig, loadConfig,
@@ -530,6 +531,8 @@ app.use('/api', xsessionBodyErrorHandler); // 必须在下方通用错误处理�
 // r151b:向 chat.js 挂跨会话钩子 —— /chat 入口钩子常驻(请求没带两个新字段时立即放行),回合开始 / 结束钩子只在总开关开着时挂。
 // 在 server.listen 之前做,保证第一个 /chat 请求到来时入口钩子已在位。
 installXsessionRuntime();
+// r250:向 chat.js 挂电脑操控会话注入钩子(冷启前建运行时、按会话注入两个 MCP、工具名单、令牌登记)。
+installComputerUseSession({ port: PORT });
 
 // Auto-load optional local-only routes only when explicitly requested. These
 // files are gitignored personal integrations; packaged/public builds must not

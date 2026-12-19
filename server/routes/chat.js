@@ -1332,6 +1332,9 @@ function finishSlot(slot, procId) {
   if (slot.pumpEnded) return;
   slot.pumpEnded = true;
   slot.idle = false;
+  if (hasRuntimeHook('processEnded')) {
+    callRuntimeHook('processEnded', { procId, sessionId: slot.sessionId || null, query: slot.query || null, reason: 'exit', prepared: slot.preparedSession || null });
+  }
   if (slot.idleTimer) { clearTimeout(slot.idleTimer); slot.idleTimer = null; }
   if (slot.stopTimer) { clearTimeout(slot.stopTimer); slot.stopTimer = null; }
   // r185:进程收尾(退出 / 出错 / 被停)= 不会再写这个会话文件了,停掉对新会话文件的检查,不留定时器。
@@ -1441,10 +1444,16 @@ export function autoDecide(mode, toolName, input, boundary, { thirdParty = false
 // 不多 await 一次、不往 slot 上写钩子用的字段 —— 行为与改动前相同(check-r151b-baseline*)。例外:r151c 的
 // slot.suggestWaitSince(结果已出、只差输入预测时的结果时刻)不论挂没挂接都会写,只供运行快照的 awaitingSuggestion /
 // suggestWaitSince 读,不改变既有行为。
-const runtimeHooks = { chatEntry: null, turnStart: null, turnEnd: null, preToolUse: null, sessionOptions: null, modeChange: null, sessionBound: null };
+// r250:每个钩子位按注册顺序存多个注册点(每处注册一个独立对象,同名多次注册互不影响;注销只撤本次).
+const RUNTIME_HOOK_SITES = Object.freeze([
+  'chatEntry', 'turnStart', 'turnEnd', 'preToolUse', 'sessionOptions', 'modeChange', 'sessionBound',
+  'prepareProcess', 'processStarted', 'processEnded',
+]);
+const runtimeHooks = Object.fromEntries(RUNTIME_HOOK_SITES.map((name) => [name, []]));
+const hasRuntimeHook = (name) => (runtimeHooks[name]?.length || 0) > 0;
 
 /**
- * 挂接钩子(启动时调用)。只认上面七个键,值必须是函数;返回注销函数(只撤本次挂上、且仍在位的那几个)。
+ * 挂接钩子(启动时调用)。只认 RUNTIME_HOOK_SITES 里的钩子位,值必须是函数;返回注销函数(只撤本次挂上的注册点)。
  * · chatEntry(ctx) → null | { reject: { status, body } } | { prompt, tag, recheck? }(可异步)。
  *   ctx = { body, sessionId, clientTurnId, principal, internal }(internal:经 startInternalTurn 起的回合是调用方给的对象,
  *   HTTP 请求恒为 null)。调用时机:输入闸门、工作目录检查、同 clientTurnId 命中
@@ -1466,9 +1475,10 @@ const runtimeHooks = { chatEntry: null, turnStart: null, turnEnd: null, preToolU
  * · preToolUse(input, ctx) → null | PreToolUse 的 deny 输出(可异步);ctx = { toolUseID, sessionId, cwd, runId }。
  *   守卫只能拒绝:只认 hookSpecificOutput.permissionDecision === 'deny'(输出只保留拒绝与原因);其它返回值、null、
  *   抛错都按没挂接处理(既有判定照常);2 秒没给结果按"检查失效"处理(既有判定照常,记下时刻,见 preToolUseGuardTimeoutAt)。
- * · sessionOptions(view) → null | { mcpServers?, autoAllow? }(r151c,必须同步返回):冷启建 options 时调用。view 是本槽的只读窄视图
- *   (sessionId、runId、turnEpoch、guiMode、cwd 的 getter,取的是调用那一刻的值)。mcpServers(对象)并进 options.mcpServers;
- *   挂上 mcpServers 时本进程 env 另置 ENABLE_TOOL_SEARCH=false / MCP_CONNECTION_NONBLOCKING=false(见 applySessionOptions);
+ * · sessionOptions(view) → null | { mcpServers?, autoAllow?, allowedTools?, disallowedTools? }(r151c,必须同步返回):冷启建 options 时调用。
+ *   view 是本槽的只读窄视图(sessionId、runId、turnEpoch、guiMode、cwd、model、thirdPartyProvider、prepared 的 getter,
+ *   取的是调用那一刻的值)。mcpServers(对象)并进 options.mcpServers;allowedTools/disallowedTools 并集去重进 options 同名项;
+ *   并入的 mcpServers 里有非 stdio(进程内 SDK MCP)时本进程 env 另置 ENABLE_TOOL_SEARCH=false / MCP_CONNECTION_NONBLOCKING=false(见 applySessionOptions);
  *   autoAllow(完整工具名的字符串数组)记在本槽:canUseTool 在既有判定之前,只在"名单含此名且挂上它的那个挂接点仍在位"时放行
  *   (本文件不认识任何工具名;撤掉挂接点即不再放行;没经它挂上工具的槽一概不放行)。抛错、返回 Promise 或形状不对 → 什么都不挂,
  *   记一行日志。挂着它时复用兼容键多一项 xs:1(开关翻转后该会话下一条消息换新进程)。
@@ -1477,16 +1487,40 @@ const runtimeHooks = { chatEntry: null, turnStart: null, turnEnd: null, preToolU
  *   MODE_CHANGE_PERSIST_WAIT_MS;超时照常回 200,它在后台继续;拒绝只记日志。其它返回值忽略。
  * · sessionBound(info)(r151c):新会话的回合拿到会话 id(收到 CLI 的 init)时通知,只认本槽当前那一回合、且它还没报结束;
  *   info 同 turnEnd 的公共部分(带 sessionId,无 outcome)。同步通知,返回值忽略,抛错只记日志;没挂接 = 不调。
+ * · r250 多注册:同一钩子位可多次注册,按注册先后依次调用;注销函数只撤本次挂上的注册点(同名多次注册互不影响)。
+ *   chatEntry 依次调用,命中 reject 立即停;preToolUse 依次调用,任一明确 deny 即拒绝(总时限仍 2 秒);
+ *   modeChange 依次调用,返回的 Promise 一起等;turnStart/turnEnd/sessionBound 逐个通知。
+ *   sessionOptions 各方独立校验后合并 mcpServers(后者覆盖同名)、autoAllow(并集,放行按注册点身份校验)、
+ *   allowedTools/disallowedTools(并集去重)。
+ * · prepareProcess(view)(r250,可异步):冷启建槽/建 options/起进程之前按注册顺序 await,view 是只读普通对象
+ *   { sessionId, draftId, cwd, model, thirdPartyProvider, guiMode };返回值须为普通对象或空,按注册顺序浅合并成
+ *   sessionOptions view.prepared(没有注册点时不多 await 一次,行为与改动前相同);抛错只记日志、不挡会话启动。
+ * · processStarted(info) / processEnded(info)(r250,同步通知,返回值忽略,抛错只记日志):命令行 query 对象创建后
+ *   (info={procId, query, sessionId, prepared};onFailure 重起会再通知一次)与进程收尾(exit)/起进程失败(start_failed)/
+ *   prepare 后冷启被放弃(aborted,procId 为 null)时通知。
  */
 export function registerSessionRuntimeHooks(hooks) {
   if (!hooks || typeof hooks !== 'object') throw new TypeError('registerSessionRuntimeHooks:参数必须是对象');
   const entries = Object.entries(hooks);
+  const regs = [];
   for (const [k, fn] of entries) {
     if (!Object.hasOwn(runtimeHooks, k)) throw new TypeError(`registerSessionRuntimeHooks:没有这个钩子位 ${k}`);
     if (typeof fn !== 'function') throw new TypeError(`registerSessionRuntimeHooks:${k} 必须是函数`);
   }
-  for (const [k, fn] of entries) runtimeHooks[k] = fn;
-  return () => { for (const [k, fn] of entries) if (runtimeHooks[k] === fn) runtimeHooks[k] = null; };
+  for (const [k, fn] of entries) {
+    const reg = { name: k, fn, active: true };
+    regs.push(reg);
+    runtimeHooks[k].push(reg);
+  }
+  return () => {
+    for (const reg of regs) {
+      if (!reg.active) continue;
+      reg.active = false;
+      const list = runtimeHooks[reg.name];
+      const i = list.indexOf(reg);
+      if (i >= 0) list.splice(i, 1);
+    }
+  };
 }
 
 /** 往某个运行(pid)的事件流补一条事件:走与 CLI 事件同一个投递口(盖 runId + seq、没人连着时进缓冲)。找不到运行或事件不合规返回 false。 */
@@ -1499,18 +1533,23 @@ export function deliverRunEvent(pid, event) {
   return true;
 }
 
-// 返回钩子的返回值;是 Promise 时换成"拒绝只记日志、兑现为 undefined"的那一个(调用方可以等它也可以不管,都不会有未处理的拒绝)。
+// r250:依次调用该钩子位全部注册点。同步抛错只记日志、继续后面的;返回的 Promise 拒绝只记日志。
+// 全部同步返回时返回 undefined;有 Promise 时返回一个等全部兑现(永不拒绝)的 Promise,供 modeChange 等调用方等。
 function callRuntimeHook(name, arg) {
-  const fn = runtimeHooks[name];
-  if (!fn) return undefined;
+  const list = runtimeHooks[name];
+  if (!list || !list.length) return undefined;
   const warn = (e) => console.warn(`[r151b] 钩子 ${name} 出错:${e?.message || e}`);
-  try {
-    const r = fn(arg);
-    return r && typeof r.then === 'function' ? r.then(null, warn) : r;
-  } catch (e) {
-    warn(e);
-    return undefined;
+  const pending = [];
+  for (const reg of list.slice()) {
+    try {
+      const r = reg.fn(arg);
+      if (r && typeof r.then === 'function') pending.push(Promise.resolve(r).then(() => undefined, warn));
+    } catch (e) {
+      warn(e);
+    }
   }
+  if (!pending.length) return undefined;
+  return Promise.all(pending).then(() => undefined);
 }
 const runtimeTurnInfo = (slot, pid) => ({
   pid, runId: slot.runId || pid, sessionId: slot.sessionId || null, draftId: slot.draftId || null,
@@ -1524,7 +1563,7 @@ const turnStartedByRequest = new WeakMap();
 // interrupted;主会话裁定:没等到结果不等于回合出错,不报 failed);此时事件窗已随新回合清空,摘要为 null。(export 仅为可单测。)
 // r151c:makeParams(可选)= 构造本回合 params 的函数,只在挂接了回合钩子时才调(没挂接 = 不构造)。
 export function notifyTurnStart(slot, pid, reused, tag, req, makeParams) {
-  if (!runtimeHooks.turnStart && !runtimeHooks.turnEnd) return;
+  if (!hasRuntimeHook('turnStart') && !hasRuntimeHook('turnEnd')) return;
   const prev = slot.runtimeTurn;
   if (prev && !prev.ended) {
     prev.ended = true;
@@ -1542,43 +1581,123 @@ export function notifyTurnStart(slot, pid, reused, tag, req, makeParams) {
 // r151c:turnStart 的 params.body 收的会话级参数 = handleChatPost 从请求体解构的键去掉 prompt / sessionId / agent。
 export const TURN_PARAM_KEYS = Object.freeze(['cwd', 'model', 'effort', 'addDirs', 'permissionMode', 'globalRead', 'appendSystemPrompt', 'promptSuggestions', 'keepAlive', 'maxBudgetUsd', 'genui']);
 
+// sessionOptions 返回的工具名数组校验:缺省/null 返回 null;其它必须是只含非空字符串的数组。
+function normalizeSessionToolList(value, field) {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || !value.every((n) => typeof n === 'string' && n)) throw new Error(`${field} 必须是工具名数组`);
+  return value;
+}
+// 合并工具名名单(保留已有顺序,去重追加)。
+function mergeToolLists(existing, extra) {
+  const prev = Array.isArray(existing) ? existing : [];
+  return [...new Set([...prev, ...extra])];
+}
+// 进程内 SDK MCP 服务(对象形态 / type 不是 'stdio')才需要关工具搜索;外部 stdio 服务不碰。
+function requiresToolSearchDisabled(servers) {
+  if (!servers || typeof servers !== 'object') return false;
+  return Object.values(servers).some((srv) => !srv || typeof srv !== 'object' || srv.type !== 'stdio');
+}
+// 注册点是否仍在位(按注册点对象身份;兼容手工构造的槽直接放旧测试函数引用:该函数仍有任一注册点在位即算)。
+function sessionOptionsRegistrationLive(hook) {
+  if (!hook) return false;
+  const list = runtimeHooks.sessionOptions;
+  if (typeof hook === 'function') return list.some((reg) => reg.fn === hook);
+  if (typeof hook === 'object') return list.includes(hook);
+  return false;
+}
+// 槽级 autoAllow:每个注册点各自一份名单,只在该注册点仍在位时放行;未注册的槽不放行。
+function isSessionAutoAllowed(pa, toolName) {
+  if (!pa || typeof pa !== 'object' || typeof toolName !== 'string') return false;
+  if (Array.isArray(pa.entries)) {
+    return pa.entries.some((e) => e && sessionOptionsRegistrationLive(e.hook) && e.names instanceof Set && e.names.has(toolName));
+  }
+  return !!pa.hook && sessionOptionsRegistrationLive(pa.hook) && pa.names instanceof Set && pa.names.has(toolName);
+}
+
 // r151c:冷启建 options 时调 sessionOptions 挂接点(没挂接 = 跳过)。见 registerSessionRuntimeHooks 的说明;整体兜住,出错只是不挂。
+// r250:多个注册点各自校验、依次合并:任何一个出错或形状不合规只丢它自己的输出,其它注册点照常。
 export function applySessionOptions(slot, options) { // export 仅为可单测
-  const fn = runtimeHooks.sessionOptions;
-  if (!fn) return;
+  const list = runtimeHooks.sessionOptions;
+  if (!list.length) return;
   const view = Object.freeze({
     get sessionId() { return slot.sessionId || null; },
     get runId() { return slot.runId; },
     get turnEpoch() { return slot.turnEpoch | 0; },
     get guiMode() { return slot.guiMode; },
     get cwd() { return slot.cwd || null; },
+    get model() { return slot.model || null; },
+    get thirdPartyProvider() { return slot.thirdPartyProvider === true; },
+    get prepared() { return slot.preparedSession || null; },
   });
-  try {
-    const out = fn(view);
-    if (out == null) return;
-    if (typeof out !== 'object' || typeof out.then === 'function') throw new Error('返回值必须是同步的对象或 null');
-    const { mcpServers, autoAllow } = out;
-    if (mcpServers !== undefined && (!mcpServers || typeof mcpServers !== 'object' || Array.isArray(mcpServers))) throw new Error('mcpServers 必须是对象');
-    if (autoAllow !== undefined && (!Array.isArray(autoAllow) || !autoAllow.every((n) => typeof n === 'string' && n))) throw new Error('autoAllow 必须是工具名数组');
-    if (mcpServers) {
-      options.mcpServers = { ...(options.mcpServers || {}), ...mcpServers };
-      // CLI 2.1.x 默认开启工具搜索,把 MCP 工具推迟到 ToolSearch 后面(首屏工具表只剩 DeferredToolPlaceholder);
-      // 进程内会话工具必须在第一条请求的工具表里,模型才能直接调用。SDK 的 alwaysLoad 元数据在 SDK 0.3.306 + CLI
-      // 2.1.306 下实测仍不足(P01:开启跨会话后同会话下一条消息的工具表依旧没有 mcp__ccgui-sessions__*)。
-      // 这两个键只写本次 spawn 的 options.env,不改 ~/.claude/settings.json、不改全局/用户偏好:
-      //   · ENABLE_TOOL_SEARCH=false:本进程关掉工具搜索,不做 deferred loading;
-      //   · MCP_CONNECTION_NONBLOCKING=false:CLI 等 MCP server 连上再发首个请求,避免第一条消息先带占位/缺工具、
-      //     连上后工具表再变形(进程内 server 连接是瞬时的,代价可忽略)。
-      // 第三方 provider 的全局策略原本就把这两个键写成 false(utils/prompt-cache-env.js);这里只是把同一结论限定到
-      // 挂着进程内工具的这一次 spawn,其余 env 原样保留。代价:该进程所有 MCP 工具的说明都进上下文,提示变长。
-      // options.env 缺失时以 cleanChildEnv() 为底(与正常起进程同一个构造函数):SDK 的 env 是"整体替换",
-      // 只写这两个键会让子进程丢掉 PATH / HOME 等;也不能用 process.env,那会带上宿主的 ANTHROPIC_* 等应剥掉的键。
+  let mergedMcp = null;
+  let mergedAuto = null;
+  let mergedAllowed = null;
+  let mergedDisallowed = null;
+  const autoEntries = [];
+  for (const reg of list.slice()) {
+    let out;
+    try {
+      out = reg.fn(view);
+      if (out == null) continue;
+      if (typeof out !== 'object' || typeof out.then === 'function') throw new Error('返回值必须是同步的对象或 null');
+      const { mcpServers, autoAllow, allowedTools, disallowedTools } = out;
+      if (mcpServers !== undefined && (!mcpServers || typeof mcpServers !== 'object' || Array.isArray(mcpServers))) throw new Error('mcpServers 必须是对象');
+      if (autoAllow !== undefined && autoAllow !== null && (!Array.isArray(autoAllow) || !autoAllow.every((n) => typeof n === 'string' && n))) throw new Error('autoAllow 必须是工具名数组');
+      const extraAllowed = normalizeSessionToolList(allowedTools, 'allowedTools');
+      const extraDisallowed = normalizeSessionToolList(disallowedTools, 'disallowedTools');
+      // 本注册点校验都通过后才提交
+      if (mcpServers) mergedMcp = { ...(mergedMcp || {}), ...mcpServers };
+      if (autoAllow?.length) {
+        autoEntries.push({ hook: reg, names: new Set(autoAllow) });
+        mergedAuto = [...new Set([...(mergedAuto || []), ...autoAllow])];
+      }
+      if (extraAllowed?.length) mergedAllowed = [...(mergedAllowed || []), ...extraAllowed];
+      if (extraDisallowed?.length) mergedDisallowed = [...(mergedDisallowed || []), ...extraDisallowed];
+    } catch (e) {
+      console.warn(`[r151c] sessionOptions 挂接点出错,本进程不挂会话工具:${e?.message || e}`);
+    }
+  }
+  if (mergedMcp) {
+    options.mcpServers = { ...(options.mcpServers || {}), ...mergedMcp };
+    // CLI 2.1.x 默认开启工具搜索,把 MCP 工具推迟到 ToolSearch 后面(首屏工具表只剩 DeferredToolPlaceholder);
+    // 进程内会话工具必须在第一条请求的工具表里,模型才能直接调用。只有并入的服务里有非 stdio(进程内 SDK MCP)
+    // 才关工具搜索;只有外部 stdio 服务(如内置电脑操控的两个 MCP)时不碰,保持工具搜索现状。
+    //   · ENABLE_TOOL_SEARCH=false:本进程关掉工具搜索,不做 deferred loading;
+    //   · MCP_CONNECTION_NONBLOCKING=false:CLI 等 MCP server 连上再发首个请求,避免第一条消息先带占位/缺工具、
+    //     连上后工具表再变形(进程内 server 连接是瞬时的,代价可忽略)。
+    // 第三方 provider 的全局策略原本就把这两个键写成 false(utils/prompt-cache-env.js);这里只是把同一结论限定到
+    // 挂着进程内工具的这一次 spawn,其余 env 原样保留。代价:该进程所有 MCP 工具的说明都进上下文,提示变长。
+    // options.env 缺失时以 cleanChildEnv() 为底(与正常起进程同一个构造函数):SDK 的 env 是"整体替换",
+    // 只写这两个键会让子进程丢掉 PATH / HOME 等;也不能用 process.env,那会带上宿主的 ANTHROPIC_* 等应剥掉的键。
+    if (requiresToolSearchDisabled(options.mcpServers)) {
       options.env = { ...(options.env || cleanChildEnv()), ENABLE_TOOL_SEARCH: 'false', MCP_CONNECTION_NONBLOCKING: 'false' };
     }
-    if (autoAllow?.length) slot.sessionAutoAllow = { names: new Set(autoAllow), hook: fn };
-  } catch (e) {
-    console.warn(`[r151c] sessionOptions 挂接点出错,本进程不挂会话工具:${e?.message || e}`);
   }
+  if (mergedAllowed?.length) options.allowedTools = mergeToolLists(options.allowedTools, mergedAllowed);
+  if (mergedDisallowed?.length) options.disallowedTools = mergeToolLists(options.disallowedTools, mergedDisallowed);
+  if (autoEntries.length) slot.sessionAutoAllow = { names: new Set(mergedAuto), entries: autoEntries, hook: autoEntries.length === 1 ? autoEntries[0].hook : null };
+}
+
+// r250:冷启前异步准备挂接点。没有注册点时调用方不调本函数(零 await、零开销)。
+// 按注册顺序 await 每个注册点;返回普通对象时浅合并(后注册覆盖同键);抛错/返回非对象只记日志、继续,不挡会话启动。
+export async function runPrepareSessionHooks(view) { // export 仅为可单测
+  const list = runtimeHooks.prepareProcess;
+  if (!list.length) return null;
+  let merged = null;
+  for (const reg of list.slice()) {
+    try {
+      const out = await reg.fn(view);
+      if (out == null) continue;
+      if (typeof out !== 'object' || Array.isArray(out)) {
+        console.warn('[r151b] prepareProcess 钩子返回值必须是对象或空,已忽略');
+        continue;
+      }
+      merged = { ...(merged || {}), ...out };
+    } catch (e) {
+      console.warn(`[r151b] prepareProcess 钩子出错,继续会话启动:${e?.message || e}`);
+    }
+  }
+  return merged;
 }
 // 请求结束时:它开始过的回合所在的槽已被撤下(只有"进程没起来"会在请求期间撤槽),该回合不会再有收尾 → 补报结束。
 function settleTurnStartedByRequest(req) {
@@ -1590,7 +1709,7 @@ function settleTurnStartedByRequest(req) {
 // r151c:新会话的回合拿到会话 id(init)—— 通知一次(没挂接 = 跳过;回合钩子没挂接时本槽也没有 runtimeTurn)。
 function notifyTurnSessionBound(slot, pid) {
   const rt = slot.runtimeTurn;
-  if (!runtimeHooks.sessionBound || !rt || rt.ended || rt.epoch !== (slot.turnEpoch | 0)) return;
+  if (!hasRuntimeHook('sessionBound') || !rt || rt.ended || rt.epoch !== (slot.turnEpoch | 0)) return;
   callRuntimeHook('sessionBound', runtimeTurnInfo(slot, pid));
 }
 // 回合结束:只认本 slot 当前那一回合,且只报一次。
@@ -1660,20 +1779,25 @@ export function summarizeTurnError(text) {
 const REWRITTEN_TURN_PREVIEW = '（跨会话消息）';
 const ENTRY_HOOK_FAILED = { reject: { status: 500, body: { ok: false, code: 'CHAT_ENTRY_HOOK_FAILED', error: '服务端内部错误，本条消息没有发出，请重试' } } };
 async function runChatEntryHook(ctx) {
-  let out;
-  try { out = await runtimeHooks.chatEntry(ctx); } catch (e) {
-    console.warn(`[r151b] /chat 入口钩子出错,不起进程:${e?.message || e}`);
+  const list = runtimeHooks.chatEntry;
+  if (!list.length) return null;
+  for (const reg of list.slice()) {
+    let out;
+    try { out = await reg.fn(ctx); } catch (e) {
+      console.warn(`[r151b] /chat 入口钩子出错,不起进程:${e?.message || e}`);
+      return ENTRY_HOOK_FAILED;
+    }
+    if (out == null) continue;
+    if (out.reject) {
+      const { status, body } = out.reject;
+      if (Number.isInteger(status) && status >= 400 && status <= 599 && body && typeof body === 'object') return { reject: { status, body } };
+    } else if (typeof out.prompt === 'string' && out.prompt) {
+      return { prompt: out.prompt, tag: out.tag, recheck: typeof out.recheck === 'function' ? out.recheck : null };
+    }
+    console.warn('[r151b] /chat 入口钩子的返回值不合规,不起进程');
     return ENTRY_HOOK_FAILED;
   }
-  if (out == null) return null;
-  if (out.reject) {
-    const { status, body } = out.reject;
-    if (Number.isInteger(status) && status >= 400 && status <= 599 && body && typeof body === 'object') return { reject: { status, body } };
-  } else if (typeof out.prompt === 'string' && out.prompt) {
-    return { prompt: out.prompt, tag: out.tag, recheck: typeof out.recheck === 'function' ? out.recheck : null };
-  }
-  console.warn('[r151b] /chat 入口钩子的返回值不合规,不起进程');
-  return ENTRY_HOOK_FAILED;
+  return null;
 }
 // r151d:入口钩子给的 recheck(见 registerSessionRuntimeHooks 的说明)。没给 → null(不多做任何事);只认同步返回值。
 function runEntryRecheck(entry) {
@@ -1707,26 +1831,41 @@ function guardDenyOutput(out) {
 }
 
 async function runPreToolUseGuard(slot, input, toolUseID) {
-  let timer = null;
+  const list = runtimeHooks.preToolUse;
+  if (!list.length) return null;
+  const deadline = Date.now() + PRE_TOOL_USE_GUARD_TIMEOUT_MS;
   try {
     // r227:取守卫函数、构造上下文也在 try 内,出错同样按守卫失效处理
-    const fn = runtimeHooks.preToolUse;
     const ctx = { toolUseID: toolUseID ?? null, sessionId: slot.sessionId || null, cwd: slot.cwd || null, runId: slot.runId || null };
-    const call = (async () => fn(input, ctx))(); // 同步抛错也变成 rejection
-    call.catch(() => {}); // 超时后迟到的错误丢弃
-    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, PRE_TOOL_USE_GUARD_TIMEOUT_MS, GUARD_TIMED_OUT); });
-    const out = await Promise.race([call, timeout]);
-    if (out === GUARD_TIMED_OUT) {
-      preToolUseGuardLastTimeoutAt = new Date().toISOString();
-      safeWarn(() => `[r151b] PreToolUse 守卫 ${PRE_TOOL_USE_GUARD_TIMEOUT_MS}ms 没给结果,按检查失效处理(既有判定照常)`);
-      return GUARD_FAILED;
+    for (const reg of list.slice()) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        preToolUseGuardLastTimeoutAt = new Date().toISOString();
+        safeWarn(() => `[r151b] PreToolUse 守卫 ${PRE_TOOL_USE_GUARD_TIMEOUT_MS}ms 没给结果,按检查失效处理(既有判定照常)`);
+        return GUARD_FAILED;
+      }
+      const fn = reg.fn;
+      const call = (async () => fn(input, ctx))(); // 同步抛错也变成 rejection
+      call.catch(() => {}); // 超时后迟到的错误丢弃
+      let timer = null;
+      try {
+        const timeout = new Promise((resolve) => { timer = setTimeout(resolve, remaining, GUARD_TIMED_OUT); });
+        const out = await Promise.race([call, timeout]);
+        if (out === GUARD_TIMED_OUT) {
+          preToolUseGuardLastTimeoutAt = new Date().toISOString();
+          safeWarn(() => `[r151b] PreToolUse 守卫 ${PRE_TOOL_USE_GUARD_TIMEOUT_MS}ms 没给结果,按检查失效处理(既有判定照常)`);
+          return GUARD_FAILED;
+        }
+        const denied = guardDenyOutput(out);
+        if (denied) return denied; // 任一注册点明确 deny 即拒绝
+      } finally {
+        clearTimeout(timer);
+      }
     }
-    return guardDenyOutput(out);
+    return null;
   } catch (e) {
     safeWarn(() => `[r151b] PreToolUse 守卫出错:${e?.message || e}`);
     return GUARD_FAILED;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -1808,7 +1947,7 @@ function readGuiMode(slot) {
 
 async function preToolUseDecision(slot, input, toolUseID) {
   const toolName = input?.tool_name;
-  if (runtimeHooks.preToolUse) {
+  if (hasRuntimeHook('preToolUse')) {
     const guarded = await runPreToolUseGuard(slot, input, toolUseID);
     const { mode } = readGuiMode(slot); // 守卫等过 2 秒,档位读等它之后的
     if (guarded === GUARD_FAILED) {
@@ -1838,7 +1977,7 @@ async function preToolUseDecision(slot, input, toolUseID) {
   const rule = nativeModeHookDecision({
     mode, toolName, toolInput: input?.tool_input,
     mcpAutoApproved: mcpAutoApproved(String(toolName || '')),
-    preAllowed: !!(pa && pa.hook === runtimeHooks.sessionOptions && pa.names?.has(toolName)),
+    preAllowed: isSessionAutoAllowed(pa, toolName),
   });
   return rule ? hookOutput(rule.decision, rule.reason) : { continue: true };
 }
@@ -1937,8 +2076,7 @@ export function makeCanUseTool(slot) {
   return async (toolName, input, opts = {}) => {
     // r151c 槽级放行:本槽冷启时经 sessionOptions 挂上的工具里声明免确认的那几个,且挂上它们的挂接点仍在位(见 applySessionOptions)。
     // 先于下面一切判定;不按名字认(没经它挂上工具的槽、挂接点撤了之后,同名工具照既有规则走)。
-    const preAllowed = slot.sessionAutoAllow;
-    if (preAllowed && preAllowed.hook === runtimeHooks.sessionOptions && preAllowed.names.has(toolName)) {
+    if (isSessionAutoAllowed(slot.sessionAutoAllow, toolName)) {
       return { behavior: 'allow', updatedInput: input };
     }
     // r225:decisionReasonType(命令行为什么问,开发包类型声明里没有、运行时有)记进挂起记录,切档重裁据此认「原因不明」的请求。
@@ -2242,7 +2380,7 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
     ...(amm ? { amm } : {}),
     // r151c:挂着 sessionOptions(跨会话总开关开)时冷启的进程带会话工具 —— 只在挂着时出现,关时键与改动前逐字相同;
     // 开关翻转后该会话下一条消息换新进程(带不带工具在 spawn 时定死)。
-    ...(runtimeHooks.sessionOptions ? { xs: 1 } : {}),
+    ...(hasRuntimeHook('sessionOptions') ? { xs: 1 } : {}),
     // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器名(排序后),冷启时放进命令行层 disabledMcpjsonServers(进程起时定死)。
     // 批准状态变了,下一条消息算出的键不同:空闲的常驻进程关掉、按新名单另起。名单为空时不出现(键与改动前逐字相同)。
     ...(Array.isArray(mjOff) && mjOff.length ? { mjOff } : {}),
@@ -3073,7 +3211,7 @@ async function handleChatPost(req, res) {
 
   // r151b X.1.9:/chat 路由入口改写位(没挂接 = 跳过,不多 await)。拒绝 → 撤掉本回合记录、回它给的应答、不起进程;
   // 改写 → 本回合推给模型的内容换成它给的(R13 指纹仍按请求原文算,同 clientTurnId 重发照旧命中上面的记录)。
-  const entry = runtimeHooks.chatEntry
+  const entry = hasRuntimeHook('chatEntry')
     ? await runChatEntryHook({ body: req.body, sessionId: sessionId || null, clientTurnId, principal, internal })
     : null;
   if (entry?.reject) {
@@ -3577,21 +3715,39 @@ async function handleChatPost(req, res) {
       if (await settleSessionSlots(false) === 'handled') return;
     }
   }
-  // r151d:等旧进程退出的这几秒让出过事件循环,入口钩子要求的话在建进程之前再核对一次(跨会话自动处理:这期间切了档就
-  // 不起回合、退回排队重判)。从这里到下面回合开始通知之间没有 await:通过了,回合就按此刻的档位开始。
+  // r250:冷启前异步准备(电脑操控运行时等)。没有注册点时零开销、不 await;view 是这次冷启的只读会话视图。
+  // 放在入口复核与起进程之前的同步段之前:准备期间若同会话被别的请求占住,后面几道「会话正忙」闸照常回 409。
+  const thirdPartyProvider = !settingsProviderIsOfficial();
+  let preparedSession = null;
+  if (hasRuntimeHook('prepareProcess')) {
+    const draftId = (!sessionId && typeof req.body?.draftId === 'string' && req.body.draftId) ? req.body.draftId : null;
+    preparedSession = await runPrepareSessionHooks(Object.freeze({
+      sessionId: sessionId || null, draftId, cwd: workingDir, model, thirdPartyProvider, guiMode: chosenMode,
+    }));
+  }
+  // prepare 之后被放弃的冷启:通知钩子撤掉它准备的资源(没走到建槽/起进程)。
+  const abortPreparedSession = () => {
+    if (!preparedSession || !hasRuntimeHook('processEnded')) return;
+    callRuntimeHook('processEnded', { procId: null, sessionId: sessionId || null, query: null, reason: 'aborted', prepared: preparedSession });
+  };
+  // r151d:入口钩子要求的话在建进程之前再核对一次(跨会话自动处理:等旧进程退出 / 冷启准备期间切了档就不起回合、退回排队重判)。
+  // 从这里到下面回合开始通知之间没有 await:通过了,回合就按此刻的档位开始。
   const recheckOut = runEntryRecheck(entry);
   if (recheckOut) {
+    abortPreparedSession();
     releaseInternalColdStart(req);
     dropTurnRecord(turnRecord);
     return res.status(recheckOut.reject.status).json(recheckOut.reject.body);
   }
   // r216:起进程之前最后查一次撤回登记,放在下面几道「会话正忙」判断之前(撤回优先于忙碌)。从这里到推入没有 await,
   // 与回退判定在同一个事件循环里互斥:判定在先 → 这里拒;推入在先 → 判定时看到回合在跑。
+  if (preparedSession && messageUuid && isMessageWithdrawn(messageUuid)) abortPreparedSession();
   if (messageUuid && isMessageWithdrawn(messageUuid)) return rejectWithdrawn();
   // r151g 项3:等旧进程退出的这几秒里,同一会话可能有别的请求选中了槽(占位)→ 同样 409,不另起进程。
   // r151q 第 9 项:强制中止之后那 1 秒里对方才占住会话的,同样让出(用户请求让内部回合,内部回合让用户回合)。
   if (sessionId && (sessionSlotReserved(sessionId)
     || (internal ? findBusySlot(activeProcesses, sessionId) : sessionHeldByInternalTurn(sessionId)))) {
+    abortPreparedSession();
     return rejectSessionBusy();
   }
   // r199 硬闸:同会话还有能接新消息的进程 → 不另起第二个(一个会话同一时间只有一个能接新消息的进程,否则后面的消息
@@ -3600,6 +3756,7 @@ async function handleChatPost(req, res) {
   // 之后才空闲)→ 旧形态 409。内部回合一律旧形态。从这里到 activeProcesses.set 之间没有 await。
   const keeper = sessionId ? findUsableSessionSlot(sessionId) : null;
   if (keeper) {
+    abortPreparedSession();
     const running = !keeper.slot.idle;
     return rejectSessionBusy(!internal && running ? { reason: 'session-turn-running', pid: keeper.pid } : null);
   }
@@ -3663,7 +3820,9 @@ async function handleChatPost(req, res) {
     guiMode: chosenMode,
     autoDowngrade: autoGate.downgraded,   // r151a:服务端门控降级,init 到达时补发一条带 reason 的 mode_mismatch
     // r151a:本进程连的是不是第三方端点(T-Y10 两条收紧的前置条件)。provider 一变 settings 指纹就变,不会复用到这个槽。
-    thirdPartyProvider: !settingsProviderIsOfficial(),
+    thirdPartyProvider,
+    // r250:冷启前 prepareProcess 钩子合并出的准备结果(sessionOptions 经 view.prepared 读它)。
+    preparedSession,
     startedAt: Date.now(),
     turnUnread: true, // r177:本回合开始以来还没有连接读过事件(见 replayCompleteNotice)
     // #26 会话常驻状态
@@ -3896,6 +4055,11 @@ async function handleChatPost(req, res) {
   let q;
   // r225 第 21 条:带了 onFailure 时第一条消息等握手成功再交(见 makeInitGatedInput),握手被拒时可去掉它重起一次。
   const hookBlockOn = () => (options.hooks?.PreToolUse || []).some((mm) => mm?.onFailure === 'block');
+  // r250:query 对象就绪 / 进程收尾通知(电脑操控等经钩子按 procId 登记重连接口与吊销令牌)。
+  const notifyProcessStarted = (qq) => {
+    if (!hasRuntimeHook('processStarted')) return;
+    callRuntimeHook('processStarted', { procId, query: qq, sessionId: slot.sessionId || null, prepared: slot.preparedSession || null });
+  };
   const startQuery = () => {
     const gate = hookBlockOn() ? makeInitGatedInput(input.iterable) : null;
     const qq = query({ prompt: gate ? gate.iterable : input.iterable, options });
@@ -3904,6 +4068,7 @@ async function handleChatPost(req, res) {
     if (gate) gate.setInit(init);
     // r225:能力探测(不 await,不挡发送);探到的结果只影响之后新起的进程。
     if (init) init.then((r) => noteHookOnFailureSupport(claudePath, r), () => {});
+    notifyProcessStarted(qq);
     return qq;
   };
   try {
@@ -3912,6 +4077,9 @@ async function handleChatPost(req, res) {
     slot.query = q;
   } catch (err) {
     activeProcesses.delete(procId);
+    if (hasRuntimeHook('processEnded')) {
+      callRuntimeHook('processEnded', { procId, sessionId: slot.sessionId || null, query: slot.query || null, reason: 'start_failed', prepared: slot.preparedSession || null });
+    }
     // r217:进程没起来 = 首条消息没交给命令行,撤销账本记录、注销撤回函数
     if (messageUuid) abortHandoff(messageUuid);
     unregisterSlot(procId);
