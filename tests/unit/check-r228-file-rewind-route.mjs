@@ -506,6 +506,39 @@ await check('3.2.3 常驻进程不可用 → 续接进程上预演后写回;同�
   assert.equal(fakeLog().length, n1);
 });
 
+await check('r250·运行目录保护:回退清单含电脑操控运行目录文件时预演与真还原都 403 FILE_REWIND_REJECTED,不调真还原;相对路径按会话工作目录解析;普通清单照常 200', async () => {
+  const s = session();
+  const b = path.join(WS, 'b.txt');
+  const rtDir = path.join(tmp, '.claude-gui', 'cu-runtime');
+  fs.mkdirSync(rtDir, { recursive: true });
+  const rtFile = path.join(rtDir, 'grants.json');
+  fs.writeFileSync(rtFile, '{"version":2}');
+  const denyBody = { ok: false, code: 'FILE_REWIND_REJECTED', error: '该路径属于电脑操控运行目录,不提供访问' };
+  const files = [b, rtFile];
+  liveImpl = liveFake({ canRewind: true, filesChanged: files });
+  const dry = await rewind(s.sid, { messageUuid: s.U2, dryRun: true });
+  assert.equal(dry.status, 403); assert.deepEqual(dry.body, denyBody);
+  const real = await rewind(s.sid, { messageUuid: s.U2, dryRun: false, expectedHash: previewHashOf(files) });
+  assert.equal(real.status, 403); assert.deepEqual(real.body, denyBody);
+  assert.equal(liveCalls.every((c) => c[2].dryRun === true), true, '被拒时只做了预演,没有调用真还原');
+  assert.equal(liveCalls.length, 2, '预演与真还原各调用一次预演,真还原在预演之后就被拒');
+  liveImpl = liveFake({ canRewind: true, filesChanged: [b, path.relative(WS, rtFile)] });
+  const rel = await rewind(s.sid, { messageUuid: s.U2, dryRun: true });
+  assert.equal(rel.status, 403); assert.deepEqual(rel.body, denyBody, '相对路径按会话工作目录解析后命中');
+  liveImpl = liveFake({ canRewind: true, filesChanged: [rtDir] });
+  assert.equal((await rewind(s.sid, { messageUuid: s.U2, dryRun: true })).status, 403, '运行目录本身也在保护范围');
+  const link = path.join(WS, 'link-to-grants.json');
+  fs.symlinkSync(rtFile, link);
+  liveImpl = liveFake({ canRewind: true, filesChanged: [link] });
+  const viaLink = await rewind(s.sid, { messageUuid: s.U2, dryRun: true });
+  assert.equal(viaLink.status, 403); assert.deepEqual(viaLink.body, denyBody, '末段符号链接取真实路径后命中');
+  fs.unlinkSync(link);
+  liveImpl = liveFake({ canRewind: true, filesChanged: [b] });
+  const okr = await rewind(s.sid, { messageUuid: s.U2, dryRun: true });
+  assert.equal(okr.status, 200); assert.equal(okr.body.ok, true); assert.deepEqual(okr.body.files, [b]);
+  fs.rmSync(path.join(tmp, '.claude-gui'), { recursive: true, force: true });
+});
+
 server.close();
 fs.rmSync(tmp, { recursive: true, force: true }); // 只删本次 mkdtemp 建的临时目录
 const failed = results.filter((x) => !x).length;

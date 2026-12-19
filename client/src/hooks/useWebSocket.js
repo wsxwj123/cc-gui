@@ -7,7 +7,7 @@ import { sessionWhitelistAllows } from '../utils/sessionAllow.js';
 import { isDangerousCommand as isDangerousToolCommand } from '../../../server/utils/perm-shared.js';
 import { getSkinState, deactivateSkin } from '../utils/skins.js';
 import { handleXsWsEvent } from '../utils/xsession.js';
-import { setCuGrantToken } from '../utils/cuGrantToken.js';
+import { setCuGrantToken, loadCuGrantTokenFromTauri, refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
 
 // r194:回合完成浮条。会话名与侧栏同一口径:会话对象按编号到已加载的会话列表里找(所在工作区那一组优先,
 // 见 utils/sessionTitle.js 的 findLoadedSession)。原来只在当前选中工作区的旧槽 st.sessions 里找,
@@ -238,12 +238,19 @@ export function useWebSocket() {
 
   useEffect(() => {
     let cancelled = false;
+    // r250:connect 改为异步等窗口凭证后,等待期间可能再次被调用(如 visibilitychange);只认最后一次调用,旧的放弃建连。
+    let connectSeq = 0;
     // 是否已成功连过一次:重连成功(非首连)才发 cgui:ws-reconnected 让各处对账,
     // 首连不发(组件挂载本来就全量拉取,再发一次是浪费)。
     let hadConnected = false;
 
-    function connect() {
+    async function connect() {
       if (cancelled) return;
+      const seq = ++connectSeq;
+      // r250:原生 Tauri 窗口建连前先取窗口凭证(写入同源 Cookie,随握手自动发送;非 Tauri 立即返回,
+      // 失败照常建连由服务端决定)。每次建连都强制重新读取:后端重启后面板凭证会换新,沿用缓存的旧值会被窗口凭证门拒绝。
+      try { await refreshCuGrantTokenFromTauri(); } catch { /* 失败照常建连 */ }
+      if (cancelled || seq !== connectSeq) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
       wsRef.current = ws;
@@ -254,6 +261,8 @@ export function useWebSocket() {
           reconnectRef.current = null;
         }
         lastMsgRef.current = Date.now();
+        // r250:原生 Tauri 外壳宿主经原生命令取面板凭证(非 Tauri 立即返回空串,WS 帧路径保留在下方 switch)。
+        void loadCuGrantTokenFromTauri();
         // 重连成功即补拉断线期间错过的权限卡(首连时列表通常为空,幂等无害)。
         refetchPendingPermissions();
         // 断线期间的 file-change 等广播已永久丢失(Tailscale 半死连接常态)→ 重连
@@ -335,6 +344,11 @@ export function useWebSocket() {
             case 'cu:grant-token':
               // r154:电脑操控面板凭证(连接建立时对本连接单发一次;重连收到新值直接覆盖)。只放内存。
               setCuGrantToken(data.token);
+              break;
+            case 'cu:access-request':
+            case 'cu:access-resolved':
+              // r250 T5:电脑操控确认卡事件转给对话区底部的 CuAccessCard(按会话过滤)。
+              window.dispatchEvent(new CustomEvent(`cgui:${data.type}`, { detail: data.payload || data }));
               break;
             case 'custom-titles':
               // Another device renamed a session. Adopt the server's full map

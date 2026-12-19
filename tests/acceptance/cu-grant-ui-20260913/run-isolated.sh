@@ -55,6 +55,7 @@ if [ "$UI_MODE" != "http" ]; then
 fi
 
 mkdir -p "$ROOT/home" "$SUITE/.artifacts/logs"
+export CGUI_TEST_HOME="$ROOT/home"
 node "$SUITE/helpers/prepare-home.mjs" "$ROOT/home" "$WORKTREE"
 # 备份授权真源(写授权的用例会改到它)。还原在 cleanup 里做 —— 不管 playwright 是绿是红、
 # 还是根本没跑起来,退出时一定按原字节还回去。
@@ -64,6 +65,8 @@ node "$SUITE/helpers/grants-cli.mjs" backup
 cd "$ROOT"
 env -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_MODEL -u ANTHROPIC_API_KEY \
   HOME="$ROOT/home" USERPROFILE="$ROOT/home" PORT="$API_PORT" CGUI_DISABLE_FILE_WATCHER=1 \
+  CCGUI_CUA_DRIVER="$ROOT/home/cua-driver/cua-driver" \
+  CUA_FAKE_DRIVER_LOG="$ROOT/driver.jsonl" CUA_FAKE_DRIVER_SCENARIO="$ROOT/driver-scenario.json" \
   nohup node "$WORKTREE/server/index.js" > "$ROOT/server.log" 2>&1 &
 API_PID=$!
 

@@ -2,9 +2,10 @@ import { Router } from 'express';
 import { readdir, stat, lstat, readFile, readlink, writeFile, rm, unlink } from 'fs/promises';
 import { createReadStream, watch as fsWatch } from 'fs';
 import { broadcast } from '../broadcast.js';
-import { join, resolve, relative, extname, isAbsolute } from 'path';
+import { dirname, join, resolve, relative, extname } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
+import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import { checkWorkspacePath, shouldFollowListedLink } from '../utils/safe-path.js';
 import { gitIn } from '../services/launch-gate.js';
 import { isWorkspaceTrusted } from '../services/workspace-trust.js';
@@ -80,6 +81,12 @@ export async function safePath(p) {
   if (!g.ok) {
     const err = new Error(g.code === 'INVALID' ? 'absolute path required' : g.message);
     err.status = g.status;
+    throw err;
+  }
+  // r250:电脑操控运行目录整棵子树一律拒绝(见 isCuaRuntimePath 注释)。
+  if (isCuaRuntimePath(g.real)) {
+    const err = new Error('该路径属于电脑操控运行目录,不提供访问');
+    err.status = 403;
     throw err;
   }
   return g.real;

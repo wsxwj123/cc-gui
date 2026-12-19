@@ -25,8 +25,9 @@ import promptTemplateRoutes from './routes/prompt-templates.js';
 import mcpRoutes from './routes/mcp.js';
 import terminalRoutes, { handleTerminalMessage, handleTerminalClose, handleTerminalInvalidJson } from './routes/terminal.js';
 import computerUseRoutes from './routes/computer-use.js';
-import { getGrantToken } from './computer-use/grant-token.js';
-import { pruneForbiddenGrants, safeLogString } from './computer-use/cu-common.js';
+import computerUseAccessRoutes, { installComputerUseAccess } from './routes/computer-use-access.js';
+import { getGrantToken, isTauriHost, publishGrantTokenFile, removeGrantTokenFile } from './computer-use/grant-token.js';
+import { installWindowGate, windowCredentialOk, windowLoginCookieOk } from './computer-use/window-gate.js';
 import forkRoutes from './routes/fork.js';
 import fileChangesRoutes from './routes/file-changes.js';
 import searchRoutes from './routes/search.js';
@@ -58,6 +59,8 @@ import clientLogRoutes, { rotateLogIfBig, writeCrashLog } from './routes/client-
 import xsessionRoutes, { xsessionBodyErrorHandler } from './routes/xsession.js'; // r151b 跨会话消息
 import { loadXsInbox, sweepXsLeftovers } from './services/xsession-store.js';
 import { installXsessionRuntime } from './services/xsession.js';
+import { installComputerUseSession } from './computer-use/cu-session.js';
+import { startComputerUseControl } from './computer-use/cu-control.js';
 import {
   authMiddleware, isLocalReq, isAuthorized, parseCookies, verifyToken,
   hasPassword, setPassword, setDefaultRandomPassword, clearPassword, verifyPassword, issueToken, updateConfig, loadConfig,
@@ -325,6 +328,10 @@ app.use('/api', (req, res, next) => {
   err.cguiOriginBlocked = true;
   return next(err);
 });
+// r250 安全修复(第 2 轮):原生桌面宿主下的窗口凭证门。模型浏览器打开本机地址后,回环与原生窗口
+// 一样免密;这里要求本机回环的 /api/* 带窗口凭证(仅原生窗口经 IPC 取得的 panel-token),静态页面
+// 与登录/健康检查放行。挂在所有 /api 路由与 body 解析之前;非 Tauri 宿主与远程请求不生效。
+installWindowGate(app);
 // Bumped from default 100kb to 25mb so dragged-in screenshots fit in the JSON body.
 // r43:皮肤文件夹导入把 30MB 目录 base64 进 JSON(≈40MB),必须让路给该路由自己挂的
 // 45mb 解析器(routes/skins-packs.js);全局限额对其余所有路径原样不动。
@@ -499,6 +506,7 @@ app.use('/api', promptTemplateRoutes);
 app.use('/api', mcpRoutes);
 app.use('/api', terminalRoutes);
 app.use('/api', computerUseRoutes);
+app.use('/api', computerUseAccessRoutes);
 app.use('/api', forkRoutes);
 app.use('/api', fileChangesRoutes);
 app.use('/api', searchRoutes);
@@ -530,6 +538,22 @@ app.use('/api', xsessionBodyErrorHandler); // 必须在下方通用错误处理�
 // r151b:向 chat.js 挂跨会话钩子 —— /chat 入口钩子常驻(请求没带两个新字段时立即放行),回合开始 / 结束钩子只在总开关开着时挂。
 // 在 server.listen 之前做,保证第一个 /chat 请求到来时入口钩子已在位。
 installXsessionRuntime();
+// r250:向 chat.js 挂电脑操控会话注入钩子(冷启前建运行时、按会话注入两个 MCP、工具名单、令牌登记)。
+installComputerUseSession({ port: PORT });
+// r250 T5:确认卡通道装配(令牌校验、权限档来源、会话结束/停止钩子)。
+installComputerUseAccess();
+// r250 T6:电脑操控启动引导(单实例目录锁、陈旧残留清理、前台到期恢复、权限基线、退出停运行时并释放锁)。
+// 必须在 server.listen 之前做,保证第一个请求到来时锁已取、状态可读。
+try { await startComputerUseControl({ port: PORT }); } catch (e) { console.error('[computer-use] 启动引导失败:', e?.message || e); }
+// r250 安全修复:原生 Tauri 外壳宿主下把面板凭证写到 ~/.claude-gui/cu-runtime/panel-token(0600),
+// 由外壳经原生 IPC 交给页面;普通浏览器页面拿不到。失败只记原因(绝不打印 token),不影响启动。
+if (isTauriHost()) {
+  // 上一进程强杀/崩溃可能留下旧 panel-token:先清除再写入本次的新凭证(旧凭证随旧进程失效)。
+  try { removeGrantTokenFile(); } catch { /* 不存在或删除失败都继续覆盖写入 */ }
+  try { publishGrantTokenFile(); } catch (e) { console.warn(`[computer-use] 写面板凭证文件失败：${e && e.message ? e.message : e}`); }
+  // 退出清理:结束信号统一处理(utils/shutdown.js)的 kill 阶段同步删除 panel-token,不留凭证文件。
+  registerShutdownTask('cu-panel-token', () => { removeGrantTokenFile(); }, { phase: 'kill' });
+}
 
 // Auto-load optional local-only routes only when explicitly requested. These
 // files are gitignored personal integrations; packaged/public builds must not
@@ -884,6 +908,11 @@ const wss = new WebSocketServer({
         console.warn(`[ws] blocked origin=${logValue(origin)} host=${logValue(requestHostname(info.req))} sfs=${logValue(info.req?.headers?.['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(info.req?.headers?.host)}`);
         return false;
       }
+      // r250 安全修复(第 2 轮):原生桌面宿主下,本机回环 WS(主连接、终端面板的第二条连接、
+      // term-open 等控制帧)必须带窗口凭证;有密码时带有效登录 Cookie 的本机浏览器照常放行。
+      if (isTauriHost() && isLocalReq(info.req)) {
+        if (!windowCredentialOk(info.req) && !windowLoginCookieOk(info.req)) return false;
+      }
       if (!hasPassword()) return true;
       if (isLocalReq(info.req)) return true;
       return verifyToken(parseCookies(info.req).cgui_token);
@@ -914,11 +943,15 @@ wss.on('connection', (ws) => {
   clients.add(ws);
   ws.on('close', () => clients.delete(ws));
   ws.on('error', () => clients.delete(ws));
-  // r154:电脑操控授权的面板凭证,只对**该连接**单发一次(不广播)。握手阶段的 Host / Origin /
-  // 密码闸早于 connection 事件,被拒的客户端收不到。发送失败(连接已关)静默忽略。
-  try {
-    ws.send(JSON.stringify({ type: 'cu:grant-token', token: getGrantToken() }), () => {});
-  } catch { /* 连接已不可写:无其他副作用 */ }
+  // r154/r250:电脑操控授权的面板凭证。原生 Tauri 外壳宿主(CGUI_TAURI=1)下不再经 WebSocket 下发——
+  // 页面由外壳通过原生命令 cu_grant_token() 读取 ~/.claude-gui/cu-runtime/panel-token 取得,普通浏览器
+  // 页面(含模型自带浏览器工具打开的页面)收不到凭证。非 Tauri 宿主(开发/测试/旧验收自起后端)保持原样,
+  // 只对**该连接**单发一次(不广播);握手阶段的 Host / Origin / 密码闸早于 connection 事件,被拒的客户端收不到。
+  if (!isTauriHost()) {
+    try {
+      ws.send(JSON.stringify({ type: 'cu:grant-token', token: getGrantToken() }), () => {});
+    } catch { /* 连接已不可写:无其他副作用 */ }
+  }
   // 客户端应用层心跳:回 pong 供对端确认链路存活。Tailscale/手机网络的"半死连接"
   // 不触发 close 事件,客户端靠"发 ping 后收不到任何消息"判死并重连(useWebSocket)。
   ws.on('message', (buf) => {
@@ -1097,14 +1130,8 @@ async function relisten(newHost) {
   } catch { /* tmpdir 不可读等,静默 */ }
 })();
 
-// r154:启动时一次性把授权表里属禁止类别的旧条目移除(读取时仍经 effectiveGrants 过滤,双保险)。
-// 放在 listen 之前:第一个请求到达时授权文件已是清理后的状态。失败只打日志,不影响服务。
-try {
-  const removedGrants = pruneForbiddenGrants();
-  if (removedGrants.length) {
-    console.warn('[cu-grants] 启动清理:已从授权表移除禁止操控类别的应用 %s', removedGrants.map((id) => safeLogString(id)).join(', '));
-  }
-} catch (e) { console.error('[cu-grants] 启动清理失败(已忽略):', e?.message || e); }
+// r250 T6:旧引擎的授权表启动清理(pruneForbiddenGrants)已移除 —— v2 授权表由 cu-grants 读取时剔除禁止项、
+// 写回时保持剔除,不再在启动时改写文件。
 
 // 启动监听失败的处理只在首次监听成功之前生效,成功回调里摘掉(同 relisten 的 once + removeListener),
 // 否则运行中切换监听地址失败时它会抢在 relisten 的回退之前让进程退出。失败一律打印提示并以退出码 1 退出:

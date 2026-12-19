@@ -175,33 +175,5 @@ for (const [label, eol, finalEol, fill] of [
     'readHistoricalContextMeta 只按 \\n 切:cwd 与模型都取到');
 }
 
-// ── ⑤ computer-use MCP 服务读标准输入只按 \n 切:参数里带 U+2028 / U+2029 的请求不丢 ────────────────
-//   改前 readline 把这一行请求切成两段,两段都解析失败,id=1 收不到结果。子进程沿用本进程的 execArgv(cu-preload 与隔离家目录)。
-{
-  const { spawn } = await import('node:child_process');
-  const script = join(dirname(SELF), '..', '..', 'server', 'computer-use', 'mcp-server.js');
-  const child = spawn(process.execPath, [...process.execArgv, script], { stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
-  const replies = [];
-  let out = '';
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (d) => {
-    out += d;
-    for (let i = out.indexOf('\n'); i !== -1; i = out.indexOf('\n')) {
-      try { replies.push(JSON.parse(out.slice(0, i))); } catch { /* 非 JSON 输出不计 */ }
-      out = out.slice(i + 1);
-    }
-  });
-  const req = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: `unit${LS}r242${PS}`, version: '0' } } };
-  const line = JSON.stringify(req);
-  ok(line.includes(LS) && line.includes(PS), '夹具:请求行里两个字符是原始字符');
-  child.stdin.write(`${line}\n`);
-  const t0 = Date.now();
-  while (!replies.some((m) => m.id === 1) && Date.now() - t0 < 15000) await new Promise((r) => setTimeout(r, 50));
-  child.kill('SIGTERM');
-  const reply = replies.find((m) => m.id === 1);
-  ok(reply && reply.result, `参数里带 U+2028 / U+2029 的 initialize 得到 id=1 的结果(收到 ${JSON.stringify(replies).slice(0, 200)})`);
-  ok(!replies.some((m) => m.error && m.error.code === -32700), '没有半截请求的解析错误');
-}
-
 // chat.js 载入后可能留着定时器等句柄:写完结果再显式退出
 process.stdout.write(`check-r242-line-separators: PASS(${passed} 项)\n`, () => process.exit(0));

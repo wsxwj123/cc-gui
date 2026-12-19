@@ -1,7 +1,7 @@
-// U1-U3:面板(浏览器页面)里的授权 / 主屏开关 / 禁止类别提示。
+// U1-U3:面板(浏览器页面)里的授权 / 主屏开关 / 禁止类别提示（r250 新接口）。
 // 页面来源是本套件自己起的 vite dev server(源码直出,不产 client/dist),/api 与 /ws 代理到隔离实例;
-// 实例跑在假家目录里,"运行中应用"由假 helper 的剧本给 —— 不碰真实授权、不打开真实应用窗口。
-// 导航口径与既有授权面板套件一致:坞 → 「工具」→ 页签「MCP 服务器」→ 桌面操控卡里的「应用授权」区块。
+// 实例跑在假家目录里，配自备假驱动；候选应用列表按公开的 GET /api/computer-use/apps 契约在页面侧
+// 给一份固定响应（旧引擎的假 helper/venv 已删除），授权写入仍走真实实例。
 import { test, expect } from '@playwright/test';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -9,7 +9,7 @@ import path from 'node:path';
 import { dismissOverlays, openPanel } from '../bugs-20260912/helpers/runtime.mjs';
 import { waitHealthy } from '../cu-grant-ui-20260913/helpers/harness.mjs';
 import {
-  ID, WIN, makeWorld, startServer, stopInstance, pickPort, trackPid, suiteDir, worktree,
+  ID, makeWorld, startServer, stopInstance, pickPort, trackPid, suiteDir, worktree,
   getStatus, grantedIds, screenScopeGranted,
 } from './helpers/world.mjs';
 
@@ -20,12 +20,6 @@ let uiBase;
 
 test.beforeAll(async () => {
   world = makeWorld('ui');
-  world.setScenario({
-    apps: [
-      { bundleId: ID.textedit, name: 'TextEdit', pid: WIN.textedit.pid },
-      { bundleId: ID.notes, name: 'Notes', pid: WIN.notes.pid },
-    ],
-  });
   server = await startServer(world, { label: 'ui' });
   const uiPort = pickPort();
   const logFd = fs.openSync(path.join(world.base, 'vite.log'), 'a');
@@ -51,6 +45,21 @@ test.afterAll(async () => {
 });
 test.beforeEach(() => { world.setGrants({}); });
 
+/** 固定候选应用响应（公开接口形状；旧引擎假 helper 已随 r250 删除）。 */
+async function mockApps(page) {
+  await page.route('**/api/computer-use/apps', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      ok: true,
+      apps: [
+        { bundleId: ID.textedit, name: 'TextEdit', granted: false },
+        { bundleId: ID.notes, name: 'Notes', granted: false },
+      ],
+    }),
+  }));
+}
+
 /** 在已加载的页面里打开「应用授权」区块。 */
 async function openGrantsSection(page) {
   await dismissOverlays(page);
@@ -65,7 +74,8 @@ async function openGrantsSection(page) {
 async function gotoGrants(page) {
   const st = await getStatus(server.base);
   expect(st.json?.supported, 'computer use 只在 macOS 提供').toBe(true);
-  expect(st.json?.registered, '夹具 .claude.json 必须登记 ccgui-computer-use(否则面板不渲染授权区块)').toBe(true);
+  expect(st.json?.enabled, '夹具状态文件必须预置 enabled:true（已安装时渲染授权区块）').toBe(true);
+  await mockApps(page);
   await page.goto(uiBase, { waitUntil: 'domcontentloaded' });
   return openGrantsSection(page);
 }
@@ -83,7 +93,7 @@ test('U1 面板里对运行中应用点"授权" → 出现在已授权列表(无
   page.on('dialog', (d) => { dialogs.push(d.message()); d.dismiss().catch(() => {}); });
   await gotoGrants(page);
   await expandCandidates(page);
-  await expect(grantButton(page, ID.textedit), '候选列表里应有 TextEdit(假 helper 剧本里的运行中应用)').toBeVisible({ timeout: 15_000 });
+  await expect(grantButton(page, ID.textedit), '候选列表里应有 TextEdit').toBeVisible({ timeout: 15_000 });
   await grantButton(page, ID.textedit).click();
   await expect(grantRow(page, ID.textedit), '点"授权"后 TextEdit 应出现在已授权列表').toBeVisible({ timeout: 15_000 });
   expect(await grantedIds(server.base), '服务端授权列表也应含 TextEdit').toContain(ID.textedit);
@@ -91,6 +101,7 @@ test('U1 面板里对运行中应用点"授权" → 出现在已授权列表(无
   await expect(page.locator('[role="dialog"]'), '授权过程不应弹出任何额外对话框(用户无感)').toHaveCount(0);
 
   await page.reload({ waitUntil: 'domcontentloaded' }); // 刷新后立即再授权,中间不做任何额外等待/操作
+  await mockApps(page);
   await openGrantsSection(page);
   await expandCandidates(page);
   await expect(grantButton(page, ID.notes), '刷新后候选列表里应有 Notes').toBeVisible({ timeout: 15_000 });

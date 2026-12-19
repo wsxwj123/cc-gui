@@ -3,6 +3,7 @@ client/node_modules/
 client/node_modules
 client/dist/
 *.log
+.env
 .DS_Store
 *.swp
 *.swo
@@ -38,3 +39,6 @@ __pycache__/
 
 # 验收套件运行时生成的产物(各套件自己也会忽略;根上兜底,免得误跟踪)
 .artifacts/
+
+# r250:取包脚本 scripts/fetch-cua-driver.mjs 下载的驱动二进制(不进库;版本与 SHA256 锁在 vendor/cua-driver.lock.json)
+vendor/cua-driver/

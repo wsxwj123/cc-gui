@@ -44,8 +44,17 @@ const ok = (label) => { n += 1; console.log(`  ✓ ${label}`); };
 // ── B. 只放内存 ──────────────────────────────────────────────────────────────
 {
   const src = fs.readFileSync(TOKEN_MODULE, 'utf8').replace(/\/\/.*$/gm, ''); // 去掉注释再查
-  assert.ok(!/localStorage|sessionStorage|indexedDB|document\.cookie/.test(src), 'cuGrantToken.js 不得写任何持久存储');
-  ok('cuGrantToken.js 不碰持久存储');
+  assert.ok(!/localStorage|sessionStorage|indexedDB/.test(src), 'cuGrantToken.js 不得写浏览器持久存储');
+  // r250 安全修复(第 2 轮):原生窗口需写仅同源路径的会话 Cookie cgui_wt(无 Max-Age/Expires)供同源 <img>/WebSocket
+  // 等不经 fetch 的请求自动携带;仍不得写持久 Cookie。
+  const cookieLines = src.split('\n').filter((line) => line.includes('document.cookie'));
+  assert.ok(cookieLines.length >= 1, 'cuGrantToken.js 应写入同源会话 Cookie cgui_wt');
+  for (const line of cookieLines) {
+    assert.ok(line.includes('cgui_wt='), 'Cookie 名须为 cgui_wt');
+    assert.ok(line.includes('Path=/') && line.includes('SameSite=Strict'), 'Cookie 须 Path=/ 且 SameSite=Strict');
+    assert.ok(!/Max-Age|Expires/i.test(line), '不得写持久 Cookie');
+  }
+  ok('cuGrantToken.js 不碰持久存储,只写同源会话 Cookie cgui_wt');
 }
 
 // ── C. CuGrants.jsx:授权写调用唯一出口 = postGrant ─────────────────────────────

@@ -82,10 +82,9 @@ run_step() { # run_step <日志名> <步骤名> <命令...>;stdout/stderr 全量
 step_syntax() {
   local f
   for f in server/index.js server/routes/terminal.js server/routes/computer-use.js \
-           server/routes/remote-control.js server/computer-use/mcp-server.js; do
+           server/routes/remote-control.js; do
     node --check "$f" || return 1
   done
-  python3 -m py_compile server/computer-use/cu_helper.py || return 1
 }
 
 # ── 2/5 必需单测(缺依赖的跳过由 main 里的标记检查单独判失败) ──
@@ -96,7 +95,7 @@ step_syntax() {
 step_tests() {
   node tests/unit/check-stream-image.mjs || return 1
   node tests/unit/check-terminal-pty.mjs || return 1
-  node tests/unit/check-cu-mapping.mjs || return 1
+  node tests/unit/check-r250-cu-tool-policy.mjs || return 1
   node tests/unit/check-r94-panel.mjs || return 1
   node tests/unit/check-r95-image-nav.mjs || return 1
 }
@@ -150,7 +149,7 @@ const getJson = async (p) => {
 const checks = [
   ['/api/health', (s, b) => s === 200 && b?.ok === true, 'HTTP 200 且 ok:true'],
   ['/api/terminal/status', (s, b) => s === 200 && b?.available === true && b?.maxTerminals === 4, 'HTTP 200、available:true、maxTerminals:4'],
-  ['/api/computer-use/status', (s, b) => s === 200 && b?.supported === true, 'HTTP 200 且 supported:true(当前只支持 macOS)'],
+  ['/api/computer-use/status', (s, b) => s === 200 && b?.supported === true, 'HTTP 200 且 supported:true'],
   ['/api/mcp', (s, b) => s === 200 && Array.isArray(b?.mcpServers), 'HTTP 200 且 mcpServers 为数组'],
 ];
 for (const [path, ok, rule] of checks) {
@@ -169,51 +168,28 @@ if (problems.length) {
 }
 EOF
 
-# MCP schema 冒烟:initialize + tools/list,按名称/schema 核对 11 个既有工具
+# MCP 工具表冒烟(内置 cua-driver 0.76.7:开放 41 + 访问 2,不开放 22)
 cat > "$RUN_DIR/mcp-smoke.mjs" <<'EOF'
-import { spawn } from 'child_process';
-const REQUIRED = ['screenshot', 'window_list', 'cursor_position', 'doctor', 'left_click',
-  'double_click', 'right_click', 'drag', 'scroll', 'type', 'key'];
-const srv = spawn('node', ['server/computer-use/mcp-server.js'], { stdio: ['pipe', 'pipe', 'inherit'] });
-let buf = '';
-const pending = new Map();
-let id = 0;
-srv.stdout.on('data', (d) => {
-  buf += d;
-  let n;
-  while ((n = buf.indexOf('\n')) >= 0) {
-    const line = buf.slice(0, n).trim();
-    buf = buf.slice(n + 1);
-    if (!line) continue;
-    try { const m = JSON.parse(line); if (pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } } catch {}
-  }
-});
-const call = (method, params) => new Promise((resolve, reject) => {
-  const i = ++id;
-  pending.set(i, resolve);
-  try { srv.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i, method, params }) + '\n'); }
-  catch (err) { pending.delete(i); reject(err); return; }
-  setTimeout(() => { pending.delete(i); reject(new Error(`timeout ${method}(8s)`)); }, 8000);
-});
-try {
-  const init = await call('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'iv', version: '1' } });
-  if (!init?.result?.serverInfo) throw new Error('initialize 未返回 serverInfo');
-  const list = await call('tools/list', {});
-  const tools = list?.result?.tools || [];
-  console.log(`  MCP tools=${tools.length}(必需 ${REQUIRED.length} 个按名称核对)`);
-  const byName = new Map(tools.map((t) => [t.name, t]));
-  const missing = REQUIRED.filter((n) => !byName.has(n));
-  if (missing.length) throw new Error(`缺少工具:${missing.join(',')}`);
-  const noSchema = REQUIRED.filter((n) => byName.get(n).inputSchema?.type !== 'object');
-  if (noSchema.length) throw new Error(`工具缺 inputSchema:${noSchema.join(',')}`);
-  console.log('  ok MCP schema');
-} catch (err) {
-  console.log(`  MCP schema 检查未通过:${err.message}`);
-  process.exitCode = 1;
-} finally {
-  try { srv.stdin.end(); } catch {}
-  srv.kill();
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const mod = await import(pathToFileURL(join(process.cwd(), 'server', 'computer-use', 'cu-tool-policy.js')).href);
+const open = mod.OPEN_TOOL_NAMES, closed = mod.CLOSED_TOOL_NAMES, all = mod.ALL_TOOL_NAMES;
+const allowed = mod.ALLOWED_TOOLS, denied = mod.DISALLOWED_TOOLS;
+const problems = [];
+if (all.length !== 63) problems.push(`全部工具应为 63,实为 ${all.length}`);
+if (open.length !== 41) problems.push(`开放工具应为 41,实为 ${open.length}`);
+if (closed.length !== 22) problems.push(`不开放工具应为 22,实为 ${closed.length}`);
+if (allowed.length !== 43) problems.push(`allowedTools 应为 43(41+访问 2),实为 ${allowed.length}`);
+if (denied.length !== 22) problems.push(`disallowedTools 应为 22,实为 ${denied.length}`);
+const inter = allowed.filter((n) => denied.includes(n));
+if (inter.length) problems.push(`allowed 与 disallowed 有交集:${inter.join(',')}`);
+if (problems.length) {
+  console.log('MCP 工具表检查未通过:');
+  for (const p of problems) console.log(`  - ${p}`);
+  process.exit(1);
 }
+console.log(`  MCP 工具表 checks=${all.length}(开放 ${open.length} + 不开放 ${closed.length})`);
+console.log('  ok MCP schema');
 EOF
 
 echo "工作树 $ROOT"

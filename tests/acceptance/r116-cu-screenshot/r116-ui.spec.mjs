@@ -38,7 +38,7 @@ async function openHistory(page, marker) {
 async function openShotCard(page, i) {
   // r159：总栏已去掉、过程块恒展开，不再先点总栏头行；等工作组头行画出来，作为"会话已渲染"的前置。
   await expect(page.locator('[data-work-group-head]').first()).toBeVisible({ timeout: 15_000 });
-  const header = page.locator('[data-strip-item="group"] button').filter({ hasText: 'screenshot' }).nth(i);
+  const header = page.locator('[data-strip-item="group"] button').filter({ hasText: 'get_desktop_state' }).nth(i);
   if (!(await header.isVisible())) await page.getByRole('button', { name: /次工具调用/ }).first().click();
   await expect(header).toBeVisible({ timeout: 10_000 });
   const body = header.locator('xpath=following-sibling::*[1]');

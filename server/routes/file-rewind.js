@@ -10,6 +10,7 @@
 // 日志(方案 R12):只记操作名、会话编号前 8 位、错误代码、原因类别与文件数;命令行「没有备份」一类的原文另记(只进日志);
 // 执行失败的 detail(命令行报错原文,可能含路径)不进响应也不进日志。
 import { Router } from 'express';
+import { realpathSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -23,6 +24,7 @@ import { withSideRewind, isCheckpointMissingText, SIDE_REWIND_TIMEOUT_MS } from 
 import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { listFileCheckpoints, planFileRestore, applyFileRestore } from '../services/file-history-restore.js';
 import { rewindFilesOnLiveSlot, rewindProbeLaunch, LIVE_REWIND_TIMEOUT_MS } from './chat.js';
+import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import { safeId } from './sessions.js';
 
 const INVALID = 'SESSION_INVALID_INPUT';
@@ -128,7 +130,7 @@ async function withExecutor(d, { sessionId, messageUuid, cwd }, flow) {
 
 // ── 3.2.1 rewind-files ──────────────────────────────────────────────────────────────────────────────
 // 在一个执行者上:预演 → (真还原时)核对清单哈希 → 清单非空才真还原。→ { http } | { failed } | null(常驻进程不可用)
-async function rewindFilesFlow(exec, { dryRun, expectedHash, sessionId }) {
+async function rewindFilesFlow(exec, { dryRun, expectedHash, sessionId, cwd }) {
   const pre = await exec(true);
   if (pre === null) return null;
   if (!pre.ok) return pre.kind === 'running' ? runningHttp('会话正在回复，请先停止再还原文件') : { failed: pre };
@@ -138,6 +140,32 @@ async function rewindFilesFlow(exec, { dryRun, expectedHash, sessionId }) {
     return dryRun ? http(200, { ok: true, canRewind: false, ...CHECKPOINT_MISSING }) : http(409, { ok: false, ...CHECKPOINT_MISSING });
   }
   const files = r.filesChanged;
+  // r250 安全修复(第 3 轮):与 restore-file 同一道门——回退清单里任一文件落在电脑操控运行目录下时，预演与真还原都按 403 拒绝。
+  // 原生文件回退会把检查点备份写回磁盘，不拦就绕过了通用文件接口对运行目录的封禁（可把 grants.json 等写回旧内容）。
+  // 清单必须是字符串数组；条目按会话工作目录解析成绝对路径，末段符号链接存在时先取真实路径再判定（与 files.js 口径一致）。
+  // 非字符串数组、空条目、无法解析成绝对路径、或真实路径查询出错（ENOENT/ENOTDIR 以外）都按拒绝处理（fail closed）。
+  const absOf = (s) => {
+    if (path.isAbsolute(s)) return s;
+    return typeof cwd === 'string' && path.isAbsolute(cwd) ? path.resolve(cwd, s) : '';
+  };
+  let blocked = !Array.isArray(files) || !files.every((f) => typeof f === 'string' && f.length > 0);
+  if (!blocked) {
+    for (const f of files) {
+      const abs = absOf(f);
+      if (!abs) { blocked = true; break; }
+      let real = abs;
+      try {
+        real = realpathSync(abs);
+      } catch (e) {
+        if (!e || (e.code !== 'ENOENT' && e.code !== 'ENOTDIR')) { blocked = true; break; }
+      }
+      if (isCuaRuntimePath(real)) { blocked = true; break; }
+    }
+  }
+  if (blocked) {
+    logOp('rewind-files', sessionId, 'FILE_REWIND_REJECTED', ' status=403 reason=cu-runtime');
+    return http(403, { ok: false, code: 'FILE_REWIND_REJECTED', error: '该路径属于电脑操控运行目录,不提供访问' });
+  }
   const previewHash = previewHashOf(files);
   if (dryRun) return http(200, { ok: true, canRewind: true, files, previewHash, insertions: r.insertions, deletions: r.deletions });
   if (previewHash !== expectedHash) {
@@ -173,8 +201,9 @@ async function rewindFilesLocked(d, { sessionId, file, messageUuid, dryRun, expe
     return rewindFailedHttp(READ_FAILED_REASON, false);
   }
   if (!isPromptInView(read.view, messageUuid)) return errorHttp(MESSAGE_NOT_FOUND);
-  const out = await withExecutor(d, { sessionId, messageUuid, cwd: cwdFromHead(read.records) },
-    (exec) => rewindFilesFlow(exec, { dryRun, expectedHash, sessionId }));
+  const cwd = cwdFromHead(read.records);
+  const out = await withExecutor(d, { sessionId, messageUuid, cwd },
+    (exec) => rewindFilesFlow(exec, { dryRun, expectedHash, sessionId, cwd }));
   if (out.busy) {
     logOp('rewind-files', sessionId, REWIND_BUSY.code);
     return errorHttp(REWIND_BUSY);
@@ -212,6 +241,11 @@ async function restoreFileLocked(d, { sessionId, file, messageUuid, target }) {
   if (!planned.ok) {
     logOp('restore-file', sessionId, planned.code, ` status=${planned.status}`);
     return errorHttp(planned);
+  }
+  // r250 安全修复(第 2 轮建议 6):计划恢复的目标落在电脑操控运行目录时按 403 拒绝(错误形状同本路由既有拒绝)。
+  if (isCuaRuntimePath(planned.plan.target)) {
+    logOp('restore-file', sessionId, 'FILE_RESTORE_REJECTED', ' status=403 reason=cu-runtime');
+    return errorHttp({ status: 403, code: 'FILE_RESTORE_REJECTED', error: '该路径属于电脑操控运行目录,不提供访问' });
   }
   const pv = await withExecutor(d, { sessionId, messageUuid, cwd: cwdFromHead(read.records) }, restorePreviewFlow);
   if (pv.http) return pv; // r249a:工作区未信任(403)

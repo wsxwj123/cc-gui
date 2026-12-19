@@ -2,6 +2,8 @@
 // 全程跑在假家目录里的隔离实例上(见 helpers/world.mjs),授权文件是套件自己的,不碰真实 ~/.claude-gui。
 // 取不到凭证(修前这条帧不存在)时,用例用"具体断言失败"报告,而不是超时或抛错。
 import { test, expect } from '@playwright/test';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   ID, makeWorld, startServer, stopInstance, httpRequest, postGrants, getGrants, getStatus, postDoctor,
   grantedIds, screenScopeGranted, getToken, expectValidToken, openWs, tokenFrames,
@@ -175,23 +177,37 @@ test('B7 参数校验先于凭证检查:非法入参(不带凭证)一律 400 CU_
   }
 });
 
-test('B8a 授权文件里预置 Terminal(旧版数据)→ 服务启动后条目已被移除,服务日志有一行提到它', async () => {
+test('B8a 授权文件里预置 v1 Terminal(旧版数据)→ 读取时内存迁移剔除禁止项且不写盘;首次写回生成 v2 与 v1 备份', async () => {
   const w = makeWorld('b8a');
-  w.setGrants({ apps: [ID.terminal, ID.textedit] });
+  w.setGrantsV1({ apps: [ID.terminal, ID.textedit], screenScope: true });
+  const original = w.rawGrants();
   const s = await startServer(w, { label: 'b8a' });
   try {
-    await expect.poll(() => w.fileAppIds().map((x) => x.toLowerCase()).includes('com.apple.terminal'), {
-      timeout: 6000, message: '启动后授权文件里不应再有 com.apple.Terminal',
-    }).toBe(false);
-    expect(w.fileAppIds(), '普通应用 TextEdit 不应被误删').toContain(ID.textedit);
-    const lines = s.readLog().split('\n').filter((l) => l.toLowerCase().includes('com.apple.terminal'));
-    expect(lines.length, `服务日志里应有一行提到被移除的 ${ID.terminal};日志尾部:${s.readLog().slice(-300)}`).toBeGreaterThanOrEqual(1);
+    const g = await getGrants(s.base);
+    expect(g.status).toBe(200);
+    const ids = (g.json?.apps || []).map((a) => a.bundleId);
+    expect(ids.map((x) => x.toLowerCase()), 'GET /grants 不应含旧文件里的禁止应用 Terminal').not.toContain('com.apple.terminal');
+    expect(ids, '普通应用 TextEdit 不应被误删').toContain(ID.textedit);
+    expect(g.json?.screenScope?.granted, 'v1 的 screenScope 保留').toBe(true);
+    expect(w.rawGrants(), '仅读取不写盘:首次写回前授权文件原样保留').toBe(original);
+
+    const token = await getToken(s.base);
+    expectValidToken(token);
+    const r = await postGrants(s.base, { bundleId: ID.notes, granted: true }, token);
+    expect(r.status, `首次写回应成功,响应 ${r.text.slice(0, 160)}`).toBe(200);
+    const onDisk = JSON.parse(w.rawGrants());
+    expect(onDisk.version, '首次写回写成 v2').toBe(2);
+    expect(Object.keys(onDisk.apps).map((x) => x.toLowerCase()), 'v2 文件里不含禁止项 Terminal').not.toContain('com.apple.terminal');
+    expect(Object.keys(onDisk.apps), 'v2 文件里含 TextEdit 与新授权的 Notes').toEqual(expect.arrayContaining([ID.textedit, ID.notes]));
+    const backup = path.join(w.runtime, 'grants.v1.bak.json');
+    expect(fs.existsSync(backup), '首次写回前生成 grants.v1.bak.json').toBe(true);
+    expect(fs.readFileSync(backup, 'utf8'), '备份与原 v1 文件逐字节一致').toBe(original);
   } finally {
     await stopInstance(s);
   }
 });
 
-test('B8b 服务启动后文件里才出现 Terminal:不带凭证的纯撤销 → 200,且该条目从授权文件里被移除', async () => {
+test('B8b 启动后授权文件里才出现 Terminal:不带凭证的纯撤销 → 200,响应与写回文件都不含它', async () => {
   world.setGrants({ apps: [ID.terminal, ID.textedit] }); // 启动之后写入,不经启动清理
   const r = await postGrants(server.base, { bundleId: ID.terminal, granted: false });
   expect(r.status, `HTTP 状态,响应 ${r.text.slice(0, 160)}`).toBe(200);

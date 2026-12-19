@@ -8,6 +8,7 @@ import { fetchMcpjsonHint, onMcpjsonChange } from '../utils/mcpjsonApproval.js';
 import { repairMojibake, insertTextAtCaret } from '../utils/mojibake.js';
 import { useStore, PERMISSION_MODES, openPaneSessionKeys } from '../stores/sessionStore.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';
+import { CuAccessCard } from './CuAccessCard.jsx';
 import { XsInbox } from './XsInbox.jsx';
 import { TodoPanel } from './TodoPanel.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -1169,6 +1170,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           }}
         />
       )}
+      {/* r250 T5:电脑操控确认卡(模型申请新授权时弹在本会话对话区底部)。 */}
+      <CuAccessCard sessionId={sessionId} />
       {/* r151b:跨会话消息卡片区(与权限卡同在输入框上方);有待处理时默认展开，点击胶囊「跨会话」可收起/再展开。 */}
       {!xsFolded && <XsInbox sessionId={sessionId} onSend={onSend} />}
       {editingResend && (

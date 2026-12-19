@@ -71,7 +71,8 @@ export const TEXT = {
   live: 'R116LIVE 截图完成',
   liveDone: 'R116LIVE 收尾:看完了。',
 };
-export const CU_TOOL = 'mcp__ccgui-computer-use__screenshot';
+// r250 起旧截图工具 screenshot 已被 cua-driver 的 41 个开放工具取代，截图读取走 get_desktop_state。
+export const CU_TOOL = 'mcp__ccgui-computer-use__get_desktop_state';
 // 会话 id 必须是十六进制 UUID:侧栏只列合法 id 的会话(实测带 r 的 id 整个项目都不出现)
 export const SESSION = { hist: 'a1160001-0000-4000-8000-0000000000a1', big: 'a1160002-0000-4000-8000-0000000000b2', userImg: 'a1160003-0000-4000-8000-0000000000c3', read: 'a1160004-0000-4000-8000-0000000000d4', strImg: 'a1160005-0000-4000-8000-0000000000e5' };
 

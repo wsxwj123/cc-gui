@@ -1,0 +1,834 @@
+// r250 T5 —— 电脑操控确认卡通道与会话级授权(纯逻辑,依赖可注入便于单测)。
+//
+// 职责:
+//   - 会话级授权内存存储(「只这个会话」):addSessionGrant / listSessionGrants / revokeSessionGrant /
+//     listAllSessionGrants / clearAllSessionGrants / getSessionGrantSummary;
+//   - POST /computer-use/access/request 的申请校验、应用匹配、权限档拒绝、冷却、同会话排队(共用 10 分钟窗口)、
+//     超时/取消收尾;
+//   - 页面作答(respond)后的授权写入、运行时重启、返回文本与审计日志;WS 事件 cu:access-request / cu:access-resolved。
+// 不在本模块:HTTP 路由与令牌来源(见 routes/computer-use-access.js)、运行时管理器(cu-runtime.js)。
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
+import { homedir as osHomedir } from 'node:os';
+import { join } from 'node:path';
+import { broadcast } from '../broadcast.js';
+import { forbiddenAppReason } from './forbidden-apps.js';
+import { grantTokenMatches } from './grant-token.js';
+import { readGrants, readState, writeGrants, effectiveGrants, effectiveForeground } from './cu-grants.js';
+import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId, sanitizeDisplayText } from './cu-common.js';
+import { listInstalledApps, resolveMacAppInput, resolveWindowsApp, formatAppCandidates } from './cu-apps.js';
+
+export const ACCESS_WINDOW_MS = 600_000;
+export const ACCESS_COOLDOWN_MS = 30_000;
+export const ACCESS_HTTP_MAX_MS = 630_000;
+export const ACCESS_EVENT_REQUEST = 'cu:access-request';
+export const ACCESS_EVENT_RESOLVED = 'cu:access-resolved';
+export const CLIPBOARD_ITEM = Object.freeze({ kind: 'clipboard', id: 'clipboard', name: '读写剪贴板' });
+export const BROWSER_ITEM = Object.freeze({
+  kind: 'browserProfile', id: 'browser-profile', name: '使用已登录的浏览器（会带上你的登录状态）',
+});
+export const ACCESS_ERRORS = Object.freeze({
+  TOKEN_INVALID: '访问令牌无效。',
+  NO_ITEMS: '至少要申请一个应用、剪贴板或浏览器。',
+  BAD_REASON: 'reason 必须是不超过 500 字的文本。',
+  SESSION_GONE: '会话已结束。',
+  DISABLED: '电脑操控已停用。',
+  NOT_FOUND: '这条申请已结束或不存在。',
+  BAD_DECISION: 'decision 必须是 session、always 或 deny。',
+  GRANT_NOT_FOUND: '这条授权已失效或不存在。',
+});
+
+export class CuAccessError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.name = 'CuAccessError';
+    this.status = status;
+    this.code = code;
+    this.error = message;
+  }
+}
+
+export function cuShortSessionId(sessionId) {
+  return createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 12);
+}
+
+const sanitizeLogText = (value) => String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 200);
+const logItemsText = (items) => (Array.isArray(items) && items.length
+  ? items.map((it) => `${sanitizeLogText(it.kind)}:${sanitizeLogText(it.id)}`).join(',')
+  : '-');
+const itemKey = (it) => `${it.kind}:${it.id}`;
+
+function readTailText(file, maxBytes = 65536) {
+  const size = statSync(file).size;
+  const len = Math.min(size, maxBytes);
+  const fd = openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, size - len);
+    return buf.toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** 会话标题回退链:prefs.customTitles → prefs.autoTitles → 会话 jsonl 的 custom-title/ai-title → sessionId。 */
+export function defaultGetSessionTitle(sessionId, home = null) {
+  if (typeof sessionId !== 'string' || !sessionId) return '';
+  const base = home || (() => { try { return osHomedir(); } catch { return osHomedir(); } })();
+  try {
+    const prefs = JSON.parse(readFileSync(join(base, '.claude-gui', 'prefs.json'), 'utf8'));
+    for (const key of ['customTitles', 'autoTitles']) {
+      const map = prefs && typeof prefs[key] === 'object' && !Array.isArray(prefs[key]) ? prefs[key] : null;
+      const title = map && typeof map[sessionId] === 'string' ? map[sessionId].trim() : '';
+      if (title) return title;
+    }
+  } catch { /* prefs 不存在或损坏:继续找会话记录 */ }
+  if (/^[0-9a-fA-F-]{8,64}$/.test(sessionId)) {
+    try {
+      const projects = join(base, '.claude', 'projects');
+      for (const dir of readdirSync(projects)) {
+        const file = join(projects, dir, `${sessionId}.jsonl`);
+        if (!existsSync(file)) continue;
+        const lines = readTailText(file).split('\n').reverse();
+        for (const line of lines) {
+          if (!line.includes('title')) continue;
+          let obj;
+          try { obj = JSON.parse(line); } catch { continue; }
+          const title = typeof obj?.customTitle === 'string' ? obj.customTitle.trim()
+            : (typeof obj?.aiTitle === 'string' ? obj.aiTitle.trim() : '');
+          if (title) return title;
+        }
+      }
+    } catch { /* 会话目录不可读 */ }
+  }
+  return sessionId;
+}
+
+export function createCuAccessService(provided = {}) {
+  const options = provided && typeof provided === 'object' ? provided : {};
+  const homedirFn = options.homedir || (() => { try { return osHomedir(); } catch { return osHomedir(); } });
+  const deps = {
+    platform: options.platform || process.platform,
+    now: options.now || (() => Date.now()),
+    setTimer: options.setTimer || ((fn, ms) => { const t = setTimeout(fn, ms); if (typeof t.unref === 'function') t.unref(); return t; }),
+    clearTimer: options.clearTimer || ((t) => { try { clearTimeout(t); } catch { /* ignore */ } }),
+    broadcast: options.broadcast || broadcast,
+    readState: options.readState || readState,
+    readGrants: options.readGrants || (() => readGrants({ platformName: deps.platform, now: deps.now() })),
+    writeGrants: options.writeGrants || ((next) => writeGrants(next, { platformName: deps.platform, now: deps.now() })),
+    listInstalledApps: options.listInstalledApps || (() => listInstalledApps({ platform: deps.platform, homedir: homedirFn })),
+    verifyToken: options.verifyToken || (() => null),
+    isTokenRevoked: options.isTokenRevoked || (() => false),
+    grantTokenMatches: options.grantTokenMatches || grantTokenMatches,
+    triggerRestart: options.triggerRestart || (async () => ({ restarted: false })),
+    restartAll: options.restartAll || (async () => ({ ok: true, restarted: 0 })),
+    getSessionMode: options.getSessionMode || (() => 'default'),
+    getSessionTitle: options.getSessionTitle || ((sid) => defaultGetSessionTitle(sid, homedirFn())),
+    log: options.log || ((line) => { try { console.warn(line); } catch { /* ignore */ } }),
+    generateId: options.generateId || randomUUID,
+    fileExists: options.fileExists || null,
+    realpath: options.realpath || null,
+  };
+
+  const sessionGrants = new Map(); // sessionId → Map<itemId, {itemId, kind, id, name}>
+  const titleCache = new Map(); // sessionId → title
+  const cooldowns = new Map(); // sessionId → Map<key, untilMs>
+  const queues = new Map(); // sessionId → { activeId, waiting: [], windowExpiresAt }
+  const requests = new Map(); // id → req(含 waiting/active/resolving)
+  const activeRequests = new Map(); // id → req(已广播待作答/作答中)
+
+  const logAccess = (decision, sessionId, items) => {
+    try { deps.log(`[cu-access] session=${cuShortSessionId(sessionId)} decision=${decision} items=${logItemsText(items)}`); } catch { /* 日志失败不影响流程 */ }
+  };
+  const resolveTitle = (sessionId) => {
+    const sid = String(sessionId ?? '');
+    if (titleCache.has(sid)) return titleCache.get(sid);
+    let title = '';
+    try { title = deps.getSessionTitle(sid); } catch { title = ''; }
+    const text = typeof title === 'string' && title.trim() ? title.trim() : sid;
+    if (sid) titleCache.set(sid, text);
+    return text;
+  };
+  const rememberTitle = (sessionId, title) => {
+    const sid = String(sessionId ?? '');
+    const text = typeof title === 'string' && title.trim() ? title.trim() : '';
+    if (sid && text) titleCache.set(sid, text);
+  };
+  const normalizeGrantItem = (raw) => {
+    if (!raw || typeof raw !== 'object') return null;
+    const kind = raw.kind === 'app' || raw.kind === 'clipboard' || raw.kind === 'browserProfile' ? raw.kind : null;
+    if (kind === 'clipboard') return { ...CLIPBOARD_ITEM, itemId: CLIPBOARD_ITEM.id };
+    if (kind === 'browserProfile') return { ...BROWSER_ITEM, itemId: BROWSER_ITEM.id };
+    if (kind !== 'app') return null;
+    const id = typeof raw.id === 'string' ? raw.id : (typeof raw.bundleId === 'string' ? raw.bundleId : '');
+    if (!id || forbiddenAppReason(id, deps.platform)) return null;
+    const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 200) : id;
+    const itemId = typeof raw.itemId === 'string' && raw.itemId ? raw.itemId : id;
+    return { itemId, kind: 'app', id, name };
+  };
+  const mapForSession = (sessionId, create = false) => {
+    const sid = String(sessionId ?? '');
+    let map = sessionGrants.get(sid);
+    if (!map && create) { map = new Map(); sessionGrants.set(sid, map); }
+    return map || null;
+  };
+  /** 写「只这个会话」授权(内存)。item 可为单条或数组;禁止项与非法条目忽略。返回生效条目列表。 */
+  function addSessionGrant(sessionId, itemOrItems) {
+    const sid = typeof sessionId === 'string' ? sessionId : '';
+    if (!sid) return [];
+    const list = Array.isArray(itemOrItems) ? itemOrItems : [itemOrItems];
+    const map = mapForSession(sid, true);
+    const added = [];
+    for (const raw of list) {
+      const it = normalizeGrantItem(raw);
+      if (!it) continue;
+      map.set(it.itemId, it);
+      added.push({ itemId: it.itemId, kind: it.kind, id: it.id, name: it.name });
+    }
+    if (!map.size) sessionGrants.delete(sid);
+    return added;
+  }
+  /** 某会话的会话级授权条目 [{itemId, kind, id, name}](副本)。 */
+  function listSessionGrants(sessionId) {
+    const map = mapForSession(sessionId);
+    if (!map) return [];
+    return [...map.values()].map((it) => ({ itemId: it.itemId, kind: it.kind, id: it.id, name: it.name }));
+  }
+  /** 撤销一条会话级授权;返回被移除的条目(副本)或 null。 */
+  function revokeSessionGrant(sessionId, itemId) {
+    const sid = typeof sessionId === 'string' ? sessionId : '';
+    const map = mapForSession(sid);
+    if (!map) return null;
+    const key = String(itemId ?? '');
+    let foundKey = map.has(key) ? key : null;
+    if (foundKey === null) {
+      for (const k of map.keys()) { if (k === key || decodeURIComponentSafe(k) === key) { foundKey = k; break; } }
+    }
+    if (foundKey === null) return null;
+    const removed = map.get(foundKey);
+    map.delete(foundKey);
+    if (!map.size) sessionGrants.delete(sid);
+    return { itemId: removed.itemId, kind: removed.kind, id: removed.id, name: removed.name };
+  }
+  const decodeURIComponentSafe = (value) => { try { return decodeURIComponent(value); } catch { return value; } };
+  /** 撤销并重启该会话运行时(reason=session-grant);未找到返回 null。 */
+  async function revokeSessionGrantAndRestart(sessionId, itemId) {
+    const removed = revokeSessionGrant(sessionId, itemId);
+    if (!removed) return null;
+    try { await deps.triggerRestart(sessionId, { reason: 'session-grant' }); } catch { /* 撤销已生效,重启失败不挡响应 */ }
+    return removed;
+  }
+  /** 全部会话级授权(GET /grants 的 sessionGrants 形状)。 */
+  function listAllSessionGrants() {
+    const out = [];
+    for (const [sessionId, map] of sessionGrants) {
+      if (!map || !map.size) continue;
+      out.push({
+        sessionId,
+        sessionTitle: resolveTitle(sessionId),
+        items: [...map.values()].map((it) => ({ itemId: it.itemId, kind: it.kind, id: it.id, name: it.name })),
+      });
+    }
+    return out;
+  }
+  function clearSessionGrants(sessionId) { sessionGrants.delete(String(sessionId ?? '')); }
+  function clearAllSessionGrants() { sessionGrants.clear(); }
+  /** 给 T4 setSessionGrantsProvider 的摘要(该会话的「只这个会话」授权)。 */
+  function getSessionGrantSummary(sessionId) {
+    const map = mapForSession(sessionId);
+    const apps = [];
+    let clipboard = false;
+    let browserProfile = false;
+    if (map) {
+      for (const it of map.values()) {
+        if (it.kind === 'app') apps.push({ id: it.id, name: it.name });
+        else if (it.kind === 'clipboard') clipboard = true;
+        else if (it.kind === 'browserProfile') browserProfile = true;
+      }
+    }
+    return { apps, clipboard, browserProfile };
+  }
+
+  const readGrantsSafe = () => {
+    try { const g = deps.readGrants(); return g && typeof g === 'object' ? g : {}; } catch { return {}; }
+  };
+  const readEnabled = () => {
+    try { return deps.readState()?.enabled === true; } catch { return false; }
+  };
+  const sameApp = (a, b) => {
+    const na = normalizeAppId(a, deps.platform);
+    return na !== '' && na === normalizeAppId(b, deps.platform);
+  };
+  const alwaysAppEntry = (grants, id) => {
+    const apps = grants && grants.apps && typeof grants.apps === 'object' ? grants.apps : {};
+    if (Object.prototype.hasOwnProperty.call(apps, id)) return apps[id] || null;
+    for (const [k, v] of Object.entries(apps)) if (sameApp(k, id)) return v || null;
+    return null;
+  };
+  const sessionAppItem = (sessionId, id) => {
+    const map = mapForSession(sessionId);
+    if (!map) return null;
+    for (const it of map.values()) if (it.kind === 'app' && sameApp(it.id, id)) return it;
+    return null;
+  };
+  /** 该会话当前生效授权(以后都允许 ∪ 只这个会话,不含禁止项)+ screenScope/foreground。 */
+  function getEffectiveGrants(sessionId) {
+    const raw = readGrantsSafe();
+    let eff;
+    try { eff = effectiveGrants(raw, deps.platform); } catch { eff = raw; }
+    const apps = [];
+    const seen = new Map();
+    const addApp = (id, name, scope) => {
+      if (!id || forbiddenAppReason(id, deps.platform)) return;
+      const key = normalizeAppId(id, deps.platform);
+      if (seen.has(key)) return;
+      seen.set(key, true);
+      apps.push({ kind: 'app', id, name: name || id, scope });
+    };
+    for (const [id, entry] of Object.entries(eff.apps || {})) addApp(id, entry && entry.name, 'always');
+    const map = mapForSession(sessionId);
+    if (map) for (const it of map.values()) if (it.kind === 'app') addApp(it.id, it.name, 'session');
+    const sessionClipboard = Boolean(map && [...map.values()].some((it) => it.kind === 'clipboard'));
+    const sessionBrowser = Boolean(map && [...map.values()].some((it) => it.kind === 'browserProfile'));
+    let fg = { granted: false, expiresAt: null };
+    try { fg = effectiveForeground(eff, deps.now()); } catch { fg = { granted: false, expiresAt: null }; }
+    return {
+      apps,
+      clipboard: Boolean(eff.clipboard && eff.clipboard.granted === true) || sessionClipboard,
+      browserProfile: Boolean(eff.browserProfile && eff.browserProfile.granted === true) || sessionBrowser,
+      screenScope: Boolean(eff.screenScope && eff.screenScope.granted === true),
+      foreground: { granted: fg.granted === true, expiresAt: fg.granted === true ? fg.expiresAt : null },
+    };
+  }
+  const pendingPayload = (req) => ({
+    id: req.id,
+    sessionId: req.sessionId,
+    sessionTitle: req.sessionTitle,
+    reason: sanitizeDisplayText(req.reason, 500),
+    items: req.cardItems.map((it) => ({
+      ...it,
+      name: sanitizeDisplayText(it.name, 200),
+      id: sanitizeDisplayText(it.id, 200),
+      forbidden: it.forbidden ? { ...it.forbidden } : null,
+    })),
+    expiresAt: new Date(req.expiresAtMs).toISOString(),
+  });
+  function listPending(sessionId = '') {
+    const list = [...activeRequests.values()].filter((r) => r.state === 'active');
+    const sid = typeof sessionId === 'string' ? sessionId : '';
+    return (sid ? list.filter((r) => r.sessionId === sid) : list).map((r) => pendingPayload(r));
+  }
+  const cooldownFor = (sessionId) => cooldowns.get(String(sessionId ?? '')) || null;
+  function setCooldown(sessionId, key, nowMs) {
+    if (!key) return;
+    const sid = String(sessionId ?? '');
+    let m = cooldowns.get(sid);
+    if (!m) { m = new Map(); cooldowns.set(sid, m); }
+    m.set(key, nowMs + ACCESS_COOLDOWN_MS);
+  }
+  function isCooling(sessionId, key, nowMs) {
+    const m = cooldownFor(sessionId);
+    if (!m || !key) return false;
+    for (const [k, until] of [...m.entries()]) {
+      if (until <= nowMs) { m.delete(k); continue; }
+      if (k === key) return true;
+    }
+    if (!m.size) cooldowns.delete(String(sessionId ?? ''));
+    return false;
+  }
+  const clearCooldown = (sessionId) => { cooldowns.delete(String(sessionId ?? '')); };
+
+  function validateRequestBody(body) {
+    const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    let apps = [];
+    if (b.apps !== undefined) {
+      if (!Array.isArray(b.apps) || b.apps.length > 200 || b.apps.some((a) => typeof a !== 'string')) {
+        throw new CuAccessError(400, 'CU_INVALID_ARGUMENT', ACCESS_ERRORS.NO_ITEMS);
+      }
+      apps = [...new Set(b.apps.map((s) => s.trim()).filter(Boolean))];
+    }
+    const clipboard = b.clipboard === true;
+    const browserProfile = b.browserProfile === true;
+    if (!apps.length && !clipboard && !browserProfile) {
+      throw new CuAccessError(400, 'CU_INVALID_ARGUMENT', ACCESS_ERRORS.NO_ITEMS);
+    }
+    const reason = b.reason;
+    const chars = typeof reason === 'string' ? Array.from(reason).length : -1;
+    if (typeof reason !== 'string' || !reason.trim() || chars < 1 || chars > 500) {
+      throw new CuAccessError(400, 'CU_INVALID_ARGUMENT', ACCESS_ERRORS.BAD_REASON);
+    }
+    return { apps, clipboard, browserProfile, reason };
+  }
+
+  function resolveRequestApps(appsInput, installedApps) {
+    const resolved = [];
+    const notFound = [];
+    for (const input of appsInput) {
+      if (deps.platform === 'win32') {
+        const r = resolveWindowsApp(input, { fileExists: deps.fileExists, realpath: deps.realpath });
+        if (!r.ok) notFound.push({ input, ambiguous: false, candidates: [] });
+        else resolved.push(r.app);
+      } else {
+        const r = resolveMacAppInput(input, installedApps);
+        if (!r.matches.length) notFound.push({ input, ambiguous: false, candidates: [] });
+        else if (r.matches.length > 1) notFound.push({ input, ambiguous: true, candidates: r.matches });
+        else resolved.push(r.matches[0]);
+      }
+    }
+    const seen = new Set();
+    const unique = [];
+    for (const app of resolved) {
+      const key = normalizeAppId(app.id, deps.platform);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const cleanName = sanitizeDisplayText(typeof app.name === 'string' ? app.name : '', 200);
+      unique.push(cleanName === app.name ? app : { ...app, name: cleanName });
+    }
+    return { resolved: unique, notFound };
+  }
+
+  function analyzeRequest(sessionId, body, installedApps) {
+    const input = validateRequestBody(body);
+    const grants = readGrantsSafe();
+    const map = mapForSession(sessionId);
+    const { resolved, notFound } = resolveRequestApps(input.apps, installedApps);
+    const pendingItems = [];
+    const forbiddenItems = [];
+    const alreadyItems = [];
+    const cardItems = [];
+    const orderKeys = [];
+    for (const app of resolved) {
+      const key = `app:${app.id}`;
+      orderKeys.push(key);
+      const forb = forbiddenAppReason(app.id, deps.platform);
+      if (forb) {
+        forbiddenItems.push({ kind: 'app', id: app.id, name: app.name, forbidden: forb });
+        cardItems.push({ kind: 'app', id: app.id, name: app.name, forbidden: { category: forb.category, label: forb.label } });
+        continue;
+      }
+      const always = alwaysAppEntry(grants, app.id);
+      if (always) { alreadyItems.push({ kind: 'app', id: app.id, name: always.name || app.name, scope: 'always' }); continue; }
+      const sessIt = sessionAppItem(sessionId, app.id);
+      if (sessIt) { alreadyItems.push({ kind: 'app', id: app.id, name: sessIt.name || app.name, scope: 'session' }); continue; }
+      pendingItems.push({ kind: 'app', id: app.id, name: app.name });
+      cardItems.push({ kind: 'app', id: app.id, name: app.name, forbidden: null });
+    }
+    if (input.clipboard) {
+      orderKeys.push(`clipboard:${CLIPBOARD_ITEM.id}`);
+      const always = Boolean(grants.clipboard && grants.clipboard.granted === true);
+      const sess = Boolean(map && [...map.values()].some((it) => it.kind === 'clipboard'));
+      if (always) alreadyItems.push({ ...CLIPBOARD_ITEM, scope: 'always' });
+      else if (sess) alreadyItems.push({ ...CLIPBOARD_ITEM, scope: 'session' });
+      else {
+        pendingItems.push({ ...CLIPBOARD_ITEM });
+        cardItems.push({ ...CLIPBOARD_ITEM, forbidden: null });
+      }
+    }
+    if (input.browserProfile) {
+      orderKeys.push(`browserProfile:${BROWSER_ITEM.id}`);
+      const always = Boolean(grants.browserProfile && grants.browserProfile.granted === true);
+      const sess = Boolean(map && [...map.values()].some((it) => it.kind === 'browserProfile'));
+      if (always) alreadyItems.push({ ...BROWSER_ITEM, scope: 'always' });
+      else if (sess) alreadyItems.push({ ...BROWSER_ITEM, scope: 'session' });
+      else {
+        pendingItems.push({ ...BROWSER_ITEM });
+        cardItems.push({ ...BROWSER_ITEM, forbidden: null });
+      }
+    }
+    const notFoundEntries = notFound.map((nf) => {
+      const text = nf.ambiguous
+        ? `找到多个名为「${nf.input}」的应用，请改用 bundle id（macOS）或可执行文件完整路径（Windows）指定：${formatAppCandidates(nf.candidates)}。`
+        : `找不到名为「${nf.input}」的应用。请改用 bundle id（macOS）或可执行文件完整路径（Windows）重新申请。`;
+      return { denied: { kind: 'app', id: nf.input, name: nf.input, reason: 'not_found' }, text, ambiguous: nf.ambiguous };
+    });
+    const forbiddenEntries = forbiddenItems.map((it) => ({
+      denied: { kind: 'app', id: it.id, name: it.name, reason: 'forbidden' },
+      text: `${it.name} 属于禁止操控的类别（${it.forbidden.label}），无法申请。`,
+    }));
+    return {
+      sessionId, reason: sanitizeDisplayText(input.reason, 500), pendingItems, forbiddenItems, alreadyItems, cardItems,
+      orderKeys, notFoundEntries, forbiddenEntries,
+      cardKey: cardItems.length ? cardItems.map(itemKey).sort().join('|') : '',
+    };
+  }
+
+  function orderedItems(items, orderKeys) {
+    const idx = new Map((Array.isArray(orderKeys) ? orderKeys : []).map((k, i) => [k, i]));
+    return items.map((it, i) => ({ it, i })).sort((a, b) => {
+      const ia = idx.has(itemKey(a.it)) ? idx.get(itemKey(a.it)) : 1e9;
+      const ib = idx.has(itemKey(b.it)) ? idx.get(itemKey(b.it)) : 1e9;
+      return ia - ib || a.i - b.i;
+    }).map((x) => x.it);
+  }
+  const namesOf = (items) => (Array.isArray(items) ? items : []).map((it) => it.name).join('、');
+  const alreadyLine = (items) => `这些项目已获准，无需申请：${namesOf(items)}。`;
+  const formatRestartReason = (e) => String(e?.reason || e?.message || e || '未知原因')
+    .replace(/^电脑操控运行时启动失败：/, '').replace(/。$/, '');
+
+  function buildImmediateResult(analysis, { extraDenied = [], extraTexts = [] } = {}) {
+    const granted = orderedItems(analysis.alreadyItems, analysis.orderKeys)
+      .map(({ kind, id, name, scope }) => ({ kind, id, name, scope }));
+    const denied = orderedItems([
+      ...analysis.forbiddenEntries.map((e) => e.denied),
+      ...analysis.notFoundEntries.map((e) => e.denied),
+      ...extraDenied,
+    ], analysis.orderKeys).map(({ kind, id, name, reason }) => ({ kind, id, name, reason }));
+    const segs = [];
+    for (const e of analysis.forbiddenEntries) segs.push(e.text);
+    for (const e of analysis.notFoundEntries.filter((x) => !x.ambiguous)) segs.push(e.text);
+    for (const e of analysis.notFoundEntries.filter((x) => x.ambiguous)) segs.push(e.text);
+    for (const t of extraTexts) if (t) segs.push(t);
+    if (analysis.alreadyItems.length) segs.push(alreadyLine(analysis.alreadyItems));
+    return { ok: true, granted, denied, text: segs.join('\n') };
+  }
+
+  function modeDenial(mode, sessionId) {
+    if (mode === 'dontAsk') {
+      let view = null;
+      try { view = getEffectiveGrants(sessionId); } catch { view = null; }
+      const list = [];
+      if (view) {
+        for (const a of view.apps || []) list.push(a.name || a.id);
+        if (view.clipboard) list.push(CLIPBOARD_ITEM.name);
+        if (view.browserProfile) list.push(BROWSER_ITEM.name);
+      }
+      return `当前为「不打扰」模式，不能申请新的授权。已获准的项目：${list.length ? list.join('、') : '无'}。如需操控其他应用，请告诉用户切换权限模式后再试。`;
+    }
+    if (mode === 'plan') return '当前为「规划」模式，不能申请新的授权。请在规划中写明需要操控的应用。';
+    return null;
+  }
+
+  function buildCardResult(req, outcome, extra = {}) {
+    const pending = req.pendingItems;
+    const grantedNew = (outcome === 'session' || outcome === 'always')
+      ? pending.map((p) => ({ kind: p.kind, id: p.id, name: p.name, scope: outcome })) : [];
+    const granted = orderedItems([...req.alreadyItems, ...grantedNew], req.orderKeys)
+      .map(({ kind, id, name, scope }) => ({ kind, id, name, scope }));
+    let deniedPending = [];
+    let pendingText = '';
+    if (outcome === 'deny') {
+      deniedPending = pending.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'user' }));
+      pendingText = `用户拒绝了：${namesOf(pending)}。不要再次申请这些项目，也不要换用其他工具绕过；请告诉用户你需要什么，或改用不需要这些项目的做法。`;
+    } else if (outcome === 'timeout') {
+      deniedPending = pending.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'timeout' }));
+      pendingText = '用户未在 10 分钟内答复，本次申请按拒绝处理。';
+    } else if (outcome === 'cancelled') {
+      deniedPending = pending.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'cancelled' }));
+      pendingText = '本次申请已取消。';
+    }
+    const denied = orderedItems([
+      ...req.forbiddenEntries.map((e) => e.denied),
+      ...req.notFoundEntries.map((e) => e.denied),
+      ...deniedPending,
+    ], req.orderKeys).map(({ kind, id, name, reason }) => ({ kind, id, name, reason }));
+    const segs = [];
+    if (grantedNew.length) {
+      const scopeLabel = outcome === 'session' ? '只这个会话' : '以后都允许';
+      segs.push(`已获准：${namesOf(grantedNew)}（范围：${scopeLabel}）。电脑操控运行时已按新授权重启，之前的 snapshot_id 与 element_token 已失效，请先重新读取窗口状态再操作。`);
+    }
+    if (outcome === 'deny') segs.push(pendingText);
+    for (const e of req.forbiddenEntries) segs.push(e.text);
+    for (const e of req.notFoundEntries.filter((x) => !x.ambiguous)) segs.push(e.text);
+    for (const e of req.notFoundEntries.filter((x) => x.ambiguous)) segs.push(e.text);
+    if (outcome === 'timeout' || outcome === 'cancelled') segs.push(pendingText);
+    if (req.alreadyItems.length) segs.push(alreadyLine(req.alreadyItems));
+    if (extra.restartErr) {
+      const failText = `授权已保存，但电脑操控运行时重启失败：${formatRestartReason(extra.restartErr)}。请告诉用户到电脑操控面板点「重新检测」。`;
+      return { ok: true, granted, denied, text: failText, isError: true };
+    }
+    if (outcome === 'cancelled' && !req.forbiddenEntries.length && !req.notFoundEntries.length && !req.alreadyItems.length) {
+      return { ok: true, granted, denied, text: pendingText };
+    }
+    return { ok: true, granted, denied, text: segs.join('\n') };
+  }
+
+  function getQueue(sessionId) {
+    const sid = String(sessionId ?? '');
+    let q = queues.get(sid);
+    if (!q) { q = { activeId: null, waiting: [], windowExpiresAt: 0 }; queues.set(sid, q); }
+    return q;
+  }
+  const clearReqTimer = (req) => {
+    if (req.timer !== null && req.timer !== undefined) { try { deps.clearTimer(req.timer); } catch { /* ignore */ } }
+    req.timer = null;
+  };
+  function activateNext(sessionId) {
+    const sid = String(sessionId ?? '');
+    const q = queues.get(sid);
+    if (!q || q.activeId) return;
+    while (q.waiting.length) {
+      const id = q.waiting.shift();
+      const req = requests.get(id);
+      if (!req || req.state !== 'waiting' || req.settled) continue;
+      if (req.expiresAtMs <= deps.now()) { settleRequest(req, 'timeout'); return; }
+      q.activeId = id;
+      req.state = 'active';
+      activeRequests.set(id, req);
+      try { deps.broadcast({ type: ACCESS_EVENT_REQUEST, payload: pendingPayload(req) }); } catch { /* 广播失败不影响等待 */ }
+      return;
+    }
+    if (!q.activeId && !q.waiting.length) queues.delete(sid);
+  }
+  function settleRequest(req, outcome, extra = {}) {
+    if (!req || req.settled) return;
+    req.settled = true;
+    clearReqTimer(req);
+    activeRequests.delete(req.id);
+    const q = queues.get(String(req.sessionId ?? ''));
+    if (q) {
+      const wi = q.waiting.indexOf(req.id);
+      if (wi >= 0) q.waiting.splice(wi, 1);
+      if (q.activeId === req.id) q.activeId = null;
+    }
+    const result = buildCardResult(req, outcome, extra);
+    if (outcome === 'deny' || outcome === 'timeout') {
+      if (req.cardKey) setCooldown(req.sessionId, req.cardKey, deps.now());
+    }
+    const logSource = [...req.pendingItems, ...req.forbiddenItems, ...req.notFoundEntries.map((e) => e.denied)];
+    try { deps.broadcast({ type: ACCESS_EVENT_RESOLVED, payload: { id: req.id, decision: outcome } }); } catch { /* ignore */ }
+    logAccess(outcome, req.sessionId, logSource);
+    req.state = 'done';
+    requests.delete(req.id);
+    const resolve = req.resolve;
+    req.resolve = null;
+    if (typeof resolve === 'function') { try { resolve(result); } catch { /* ignore */ } }
+    const q2 = queues.get(String(req.sessionId ?? ''));
+    if (q2 && !q2.activeId) activateNext(req.sessionId);
+    const q3 = queues.get(String(req.sessionId ?? ''));
+    if (q3 && !q3.activeId && !q3.waiting.length) queues.delete(String(req.sessionId ?? ''));
+  }
+  function armRequestTimer(req, delayMs = req.expiresAtMs - deps.now()) {
+    req.timer = deps.setTimer(() => {
+      const cur = requests.get(req.id);
+      if (!cur || cur.settled || cur.state === 'resolving') return;
+      settleRequest(cur, 'timeout');
+    }, Math.max(0, delayMs));
+  }
+
+  function requireToken(token) {
+    const tok = typeof token === 'string' ? token : '';
+    let info = null;
+    try { info = deps.verifyToken(tok); } catch { info = null; }
+    if (info && typeof info.sessionId === 'string' && info.sessionId) return info.sessionId;
+    let revoked = false;
+    try { revoked = deps.isTokenRevoked(tok) === true; } catch { revoked = false; }
+    if (revoked) throw new CuAccessError(409, 'CU_SESSION_GONE', ACCESS_ERRORS.SESSION_GONE);
+    throw new CuAccessError(401, 'CU_ACCESS_TOKEN_INVALID', ACCESS_ERRORS.TOKEN_INVALID);
+  }
+
+  /** 模型侧 request_access:返回 {ok:true, granted, denied, text, isError?} 或抛 CuAccessError(HTTP 映射)。 */
+  async function handleRequest({ token, body } = {}) {
+    if (!readEnabled()) throw new CuAccessError(409, 'CU_ACCESS_DISABLED', ACCESS_ERRORS.DISABLED);
+    const sessionId = requireToken(token);
+    validateRequestBody(body); // 先于枚举应用/读目录,非法参数立即 400
+    let installed = [];
+    try { installed = await deps.listInstalledApps(); } catch { installed = []; }
+    const analysis = analyzeRequest(sessionId, body, Array.isArray(installed) ? installed : []);
+    if (!analysis.pendingItems.length) {
+      const refused = [...analysis.forbiddenItems, ...analysis.notFoundEntries.map((e) => e.denied)];
+      if (refused.length) logAccess('deny', sessionId, refused);
+      return buildImmediateResult(analysis);
+    }
+    let mode = 'default';
+    try { mode = await deps.getSessionMode(sessionId); } catch { mode = 'default'; }
+    const modeText = modeDenial(mode, sessionId);
+    if (modeText) {
+      const extraDenied = analysis.pendingItems.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'mode' }));
+      logAccess('deny', sessionId, [...analysis.pendingItems, ...analysis.forbiddenItems, ...analysis.notFoundEntries.map((e) => e.denied)]);
+      return buildImmediateResult(analysis, { extraDenied, extraTexts: [modeText] });
+    }
+    const nowMs = deps.now();
+    if (analysis.cardKey && isCooling(sessionId, analysis.cardKey, nowMs)) {
+      const extraDenied = analysis.pendingItems.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'user' }));
+      logAccess('deny', sessionId, [...analysis.pendingItems, ...analysis.forbiddenItems, ...analysis.notFoundEntries.map((e) => e.denied)]);
+      return buildImmediateResult(analysis, { extraDenied, extraTexts: ['刚刚已拒绝过相同申请，请勿在 30 秒内重复申请。'] });
+    }
+    const q = getQueue(sessionId);
+    if (!q.windowExpiresAt || q.windowExpiresAt <= nowMs) q.windowExpiresAt = nowMs + ACCESS_WINDOW_MS;
+    const expiresAtMs = q.windowExpiresAt; // 同一会话共用 10 分钟窗口(排队等待也计入)
+    const id = deps.generateId();
+    const req = {
+      id, sessionId, sessionTitle: resolveTitle(sessionId), reason: analysis.reason,
+      expiresAtMs, enqueuedAtMs: nowMs,
+      pendingItems: analysis.pendingItems, forbiddenItems: analysis.forbiddenItems,
+      alreadyItems: analysis.alreadyItems, cardItems: analysis.cardItems, orderKeys: analysis.orderKeys,
+      notFoundEntries: analysis.notFoundEntries, forbiddenEntries: analysis.forbiddenEntries,
+      cardKey: analysis.cardKey, state: 'waiting', timer: null, settled: false, resolve: null,
+    };
+    const waitPromise = new Promise((resolve) => { req.resolve = resolve; });
+    requests.set(id, req);
+    armRequestTimer(req, expiresAtMs - nowMs);
+    if (!q.activeId) {
+      q.activeId = id;
+      req.state = 'active';
+      activeRequests.set(id, req);
+      try { deps.broadcast({ type: ACCESS_EVENT_REQUEST, payload: pendingPayload(req) }); } catch { /* 页面断线由 pending 补拉兜底 */ }
+    } else {
+      q.waiting.push(id);
+    }
+    return waitPromise;
+  }
+
+  /** 模型侧 list_granted 的内部读接口:校验与 request 同口径,返回该会话生效授权。 */
+  async function handleListGrants({ token } = {}) {
+    if (!readEnabled()) throw new CuAccessError(409, 'CU_ACCESS_DISABLED', ACCESS_ERRORS.DISABLED);
+    const sessionId = requireToken(token);
+    return getEffectiveGrants(sessionId);
+  }
+
+  /** 页面作答:decision ∈ session|always|deny;session/always 需面板凭证。批准时等重启完成再返回。 */
+  async function respond(id, decision, { grantToken } = {}) {
+    if (decision !== 'session' && decision !== 'always' && decision !== 'deny') {
+      throw new CuAccessError(400, 'CU_INVALID_ARGUMENT', ACCESS_ERRORS.BAD_DECISION);
+    }
+    if (!readEnabled()) throw new CuAccessError(409, 'CU_ACCESS_DISABLED', ACCESS_ERRORS.DISABLED);
+    const req = activeRequests.get(typeof id === 'string' ? id : '');
+    if (!req || req.state !== 'active' || req.settled) {
+      throw new CuAccessError(404, 'CU_ACCESS_NOT_FOUND', ACCESS_ERRORS.NOT_FOUND);
+    }
+    if (decision !== 'deny') {
+      let ok = false;
+      try { ok = deps.grantTokenMatches(typeof grantToken === 'string' ? grantToken : '') === true; } catch { ok = false; }
+      if (!ok) throw new CuAccessError(403, 'CU_GRANT_FORBIDDEN', GRANT_FORBIDDEN_MESSAGE);
+    }
+    if (decision === 'deny') {
+      settleRequest(req, 'deny');
+      return { ok: true };
+    }
+    // 进入 resolving 前清掉定时器并撤下未决卡;写授权失败时把申请放回 active 并重建超时定时器。
+    const restoreActive = () => {
+      if (req.settled) return;
+      req.state = 'active';
+      activeRequests.set(req.id, req);
+      const remaining = req.expiresAtMs - deps.now();
+      if (remaining <= 0) settleRequest(req, 'timeout');
+      else armRequestTimer(req, remaining);
+    };
+    req.state = 'resolving';
+    clearReqTimer(req);
+    activeRequests.delete(req.id);
+    try {
+      if (decision === 'session') {
+        addSessionGrant(req.sessionId, req.pendingItems.map((p) => ({ kind: p.kind, id: p.id, name: p.name })));
+      } else {
+        const grants = readGrantsSafe();
+        const next = {
+          ...grants,
+          apps: { ...(grants.apps || {}) },
+          clipboard: { ...(grants.clipboard || {}) },
+          browserProfile: { ...(grants.browserProfile || {}) },
+        };
+        const nowIso = new Date(deps.now()).toISOString();
+        for (const p of req.pendingItems) {
+          if (p.kind === 'app') next.apps[p.id] = { name: p.name, grantedAt: nowIso };
+          else if (p.kind === 'clipboard') next.clipboard = { granted: true, grantedAt: nowIso };
+          else if (p.kind === 'browserProfile') next.browserProfile = { granted: true, grantedAt: nowIso };
+        }
+        deps.writeGrants(next);
+      }
+    } catch {
+      restoreActive();
+      throw new CuAccessError(500, 'CU_WRITE_FAILED', '写授权文件失败。');
+    }
+    let restartErr = null;
+    try {
+      if (decision === 'session') await deps.triggerRestart(req.sessionId, { reason: 'session-grant' });
+      else await deps.restartAll({ reason: 'grant' });
+    } catch (e) { restartErr = e; }
+    if (!req.settled) {
+      req.state = 'active';
+      settleRequest(req, decision, { restartErr });
+    }
+    return { ok: true };
+  }
+
+  function cancelRequestsForSession(sessionId, opts = {}) {
+    const sid = String(sessionId ?? '');
+    queues.delete(sid);
+    const list = [...requests.values()].filter((r) => r.sessionId === sid && !r.settled && r.state !== 'resolving');
+    for (const req of list) settleRequest(req, 'cancelled');
+    if (opts.clearGrants) clearSessionGrants(sid);
+    if (opts.clearCooldown) clearCooldown(sid);
+    if (opts.clearGrants) titleCache.delete(sid);
+  }
+  function cancelAllAccessRequests() {
+    queues.clear();
+    const list = [...requests.values()].filter((r) => !r.settled);
+    for (const req of list) settleRequest(req, 'cancelled');
+    activeRequests.clear();
+    requests.clear();
+  }
+  function onComputerUseDisabled() {
+    cancelAllAccessRequests();
+    clearAllSessionGrants();
+    cooldowns.clear();
+    titleCache.clear();
+  }
+  function handleSessionEnded(sessionId) {
+    cancelRequestsForSession(sessionId, { clearGrants: true, clearCooldown: true });
+  }
+  function handleTurnStopped(sessionId) {
+    cancelRequestsForSession(sessionId);
+  }
+
+  return {
+    handleRequest, handleListGrants, respond, listPending, getEffectiveGrants,
+    addSessionGrant, listSessionGrants, revokeSessionGrant, revokeSessionGrantAndRestart,
+    listAllSessionGrants, clearSessionGrants, clearAllSessionGrants, getSessionGrantSummary,
+    cancelRequestsForSession, cancelAllAccessRequests, onComputerUseDisabled,
+    handleSessionEnded, handleTurnStopped,
+  };
+}
+
+// ── 默认单例与运行时装配(路由/启动时经 configureCuAccessRuntime 注入会话与运行时)──
+let runtimeDeps = {};
+let singleton = null;
+
+function buildDefaultService() {
+  return createCuAccessService({
+    verifyToken: (token) => (typeof runtimeDeps.verifyToken === 'function' ? runtimeDeps.verifyToken(token) : null),
+    isTokenRevoked: (token) => (typeof runtimeDeps.isTokenRevoked === 'function' ? runtimeDeps.isTokenRevoked(token) === true : false),
+    triggerRestart: (sessionId, opts) => (typeof runtimeDeps.triggerRestart === 'function'
+      ? runtimeDeps.triggerRestart(sessionId, opts) : Promise.resolve({ restarted: false })),
+    restartAll: (opts) => (typeof runtimeDeps.restartAll === 'function'
+      ? runtimeDeps.restartAll(opts) : Promise.resolve({ ok: true, restarted: 0 })),
+    getSessionMode: (sessionId) => (typeof runtimeDeps.getSessionMode === 'function' ? runtimeDeps.getSessionMode(sessionId) : 'default'),
+    grantTokenMatches: (token) => (typeof runtimeDeps.grantTokenMatches === 'function'
+      ? runtimeDeps.grantTokenMatches(token) === true : grantTokenMatches(token)),
+  });
+}
+
+/** 注入会话/运行时依赖(路由模块加载时调一次);可多次调用合并。 */
+export function configureCuAccessRuntime(next = {}) {
+  runtimeDeps = { ...runtimeDeps, ...(next && typeof next === 'object' ? next : {}) };
+  if (!singleton) singleton = buildDefaultService();
+}
+
+/** 模块级单例(T6 路由、启动钩子共用同一份会话级授权与未决申请)。 */
+export function getCuAccessService() {
+  if (!singleton) singleton = buildDefaultService();
+  return singleton;
+}
+
+/** 仅供单测替换默认单例。 */
+export function setCuAccessServiceForTests(service) {
+  singleton = service || null;
+}
+
+export const addSessionGrant = (sessionId, item) => getCuAccessService().addSessionGrant(sessionId, item);
+export const listSessionGrants = (sessionId) => getCuAccessService().listSessionGrants(sessionId);
+export const revokeSessionGrant = (sessionId, itemId) => getCuAccessService().revokeSessionGrant(sessionId, itemId);
+export const revokeSessionGrantAndRestart = (sessionId, itemId) => getCuAccessService().revokeSessionGrantAndRestart(sessionId, itemId);
+export const listAllSessionGrants = () => getCuAccessService().listAllSessionGrants();
+export const clearAllSessionGrants = () => getCuAccessService().clearAllSessionGrants();
+export const clearSessionGrants = (sessionId) => getCuAccessService().clearSessionGrants(sessionId);
+export const getSessionGrantSummary = (sessionId) => getCuAccessService().getSessionGrantSummary(sessionId);
+export const getEffectiveAccessGrants = (sessionId) => getCuAccessService().getEffectiveGrants(sessionId);
+export const listPendingAccessRequests = () => getCuAccessService().listPending();
+// 模块级 cancelAllAccessRequests 按卸载语义做完整停用收尾(未决卡 cancelled + 清空会话级授权与冷却);
+// 只要取消未决申请时用单例的 cancelAllAccessRequests()。
+export const cancelAllAccessRequests = () => getCuAccessService().onComputerUseDisabled();
+export const cancelRequestsForSession = (sessionId, opts) => getCuAccessService().cancelRequestsForSession(sessionId, opts);
+export const onComputerUseDisabled = () => getCuAccessService().onComputerUseDisabled();
+export const handleSessionEnded = (sessionId) => getCuAccessService().handleSessionEnded(sessionId);
+export const handleTurnStopped = (sessionId) => getCuAccessService().handleTurnStopped(sessionId);

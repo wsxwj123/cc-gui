@@ -67,7 +67,8 @@ PATH_DECOY="/nonexistent-r142-path-decoy"
 env -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_MODEL -u ANTHROPIC_API_KEY \
   HOME="$ROOT/home" USERPROFILE="$ROOT/home" PORT="$API_PORT" CGUI_DISABLE_FILE_WATCHER=1 \
   CGUI_TEST_PLATFORM="$PLATFORM" PATH="$PATH_DECOY:$ROOT/home/bin:$PATH" \
-  CU_STUB_LOG="$ROOT/home/argv.jsonl" CU_STUB_SCENARIO="$ROOT/home/scenario.json" \
+  CCGUI_CUA_DRIVER="$ROOT/home/cua-driver/cua-driver" \
+  CUA_FAKE_DRIVER_LOG="$ROOT/driver.jsonl" CUA_FAKE_DRIVER_SCENARIO="$ROOT/driver-scenario.json" \
   nohup node --import "$SUITE/helpers/win-preload.mjs" "$WORKTREE/server/index.js" \
   > "$ROOT/server.log" 2>&1 &
 API_PID=$!
