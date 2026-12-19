@@ -9,7 +9,10 @@ import { pretrustWorkspace } from '../../pretrust.mjs';
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const suitePath = (...p) => path.join(suiteDir, ...p);
-export const dataRoot = () => suitePath('.artifacts', 'runtime-data');
+// 运行时数据根目录放在短路径 /tmp 下:macOS unix 套接字路径上限约 103 字节,工作树长路径放不下。
+const shortRoot = () => process.env.R250_SHORT_ROOT || '/tmp/r250cu';
+export const dataRoot = () => path.join(shortRoot(), 'run');
+export const tmpRoot = () => path.join(shortRoot(), 't');
 export const homeDir = () => path.join(dataRoot(), 'home');
 export const guiConfigDir = () => path.join(homeDir(), '.claude-gui');
 export const cuRuntimeDir = () => path.join(guiConfigDir(), 'cu-runtime');

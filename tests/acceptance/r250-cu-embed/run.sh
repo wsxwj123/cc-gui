@@ -5,7 +5,7 @@
 #   bash .../run.sh --grep 'U01'                              # 额外参数原样转给 playwright
 #   bash .../run.sh --list                                    # 只收集用例
 # 端口:后端 7841、开发服务器 7842(写死);启动前用 lsof 确认空闲,被占就退出。硬拒 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799。
-# 隔离:HOME/USERPROFILE 指向本套件 .artifacts/runtime-data/home;后端带 cu-preload(把 os.userInfo().homedir 指到假家目录)
+# 隔离:HOME/USERPROFILE 指向短临时目录(<R250_SHORT_ROOT>/run/home,macOS unix 套接字路径上限约 103 字节);后端带 cu-preload(把 os.userInfo().homedir 指到假家目录)
 #       与 no-outbound 预加载;PATH 最前面挂假 claude;CCGUI_CUA_DRIVER 指向本套件自造假驱动。
 # 收尾:kill 只按 .artifacts/pids 里记录的 pid,绝不 pkill / 不按端口或进程名去杀。
 # 本套件不要和别的验收套件同时运行,也不要同时跑两份。
@@ -14,7 +14,9 @@ set -euo pipefail
 SUITE="$(cd "$(dirname "$0")" && pwd)"
 WORKTREE="$(cd "$SUITE/../../.." && pwd)"
 ART="$SUITE/.artifacts"
-ROOT="$ART/runtime-data"
+SHORT_ROOT="/tmp/r25-$$"
+export R250_SHORT_ROOT="$SHORT_ROOT"
+ROOT="$SHORT_ROOT/run"
 PIDFILE="$ART/pids"
 BPORT=7841
 VPORT=7842
@@ -25,6 +27,7 @@ done
 
 for v in $(env | sed -n 's/^\(CU_ALLOW_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 
+node -e 'for (const p of process.argv.slice(1)) require("fs").rmSync(p, { recursive: true, force: true });' "$SHORT_ROOT" "$ROOT"
 mkdir -p "$ROOT/home/.claude" "$ROOT/home/.claude-gui" "$ROOT/fixture-workspace" "$ART"
 chmod 755 "$SUITE/helpers/fake-driver.mjs"
 node "$SUITE/helpers/fixtures.mjs" >/dev/null

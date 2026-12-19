@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
-import { manifestPath, fakebinDir, suitePath } from './fixtures.mjs';
+import { manifestPath, fakebinDir, suitePath, tmpRoot } from './fixtures.mjs';
 
 export const BACKEND_PORT = 7841;
 export const PAGE_PORT = 7842;
@@ -30,7 +30,9 @@ export async function http(base, method, p, body, { token, accessToken, timeoutM
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (token) headers['x-cgui-grant-token'] = token;
   if (accessToken) headers['X-CGUI-CU-Access'] = accessToken;
-  const r = await fetch(`${base}${p}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
+  // 用例里的接口路径按 INTERFACE 的短写法(/computer-use/...);HTTP 前缀统一 /api。
+  const urlPath = p.startsWith('/api/') || p === '/api' ? p : `/api${p.startsWith('/') ? p : `/${p}`}`;
+  const r = await fetch(`${base}${urlPath}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
   const text = await r.text();
   let json = null; try { json = JSON.parse(text); } catch { /* 非 JSON */ }
   return { status: r.status, body: json, text };
@@ -115,7 +117,8 @@ export function parseToolsFromArgv(argv, flag) {
 /** 起一个隔离后端(测试自带的临时实例)。driver 可为绝对路径/相对路径/不存在路径;不传走假驱动。 */
 export function spawnBackend(label, { port, driver = FAKE_DRIVER, scenario = {}, home = null, driverPathCopy = null } = {}) {
   if (RESERVED.includes(port) || port === BACKEND_PORT || port === PAGE_PORT) throw new Error(`端口 ${port} 不合规`);
-  const root = path.join(suitePath('.artifacts'), 'tmp-instances', `${label}-${uniq()}`);
+  const root = path.join(tmpRoot(), `${label}-${uniq()}`);
+  fs.mkdirSync(root, { recursive: true });
   const h = home || path.join(root, 'home');
   const claudeCtl = path.join(h, 'fake-claude');
   fs.mkdirSync(path.join(h, '.claude'), { recursive: true });

@@ -227,7 +227,8 @@ test('H06 前台授权按 expiresAt 恢复(不延长);到期/无法解析视为�
   const a = spawnBackend('h06-a', { port: nextPort(), home });
   const b = spawnBackend('h06-b', { port: nextPort(), home });
   const c = spawnBackend('h06-c', { port: nextPort(), home });
-  let bUp = false; let cUp = false;
+  const d = spawnBackend('h06-d', { port: nextPort(), home });
+  let bUp = false; let cUp = false; let dUp = false;
   try {
     await a.start();
     const g1 = await a.http('GET', '/computer-use/grants');
@@ -246,13 +247,14 @@ test('H06 前台授权按 expiresAt 恢复(不延长);到期/无法解析视为�
     expect(disk.foreground).toEqual({ granted: false, grantedAt: null, expiresAt: null });
     await c.stop(); cUp = false;
     seed('not-a-date');
-    await a.start();
-    const g4 = await waitFor(async () => { const r = await a.http('GET', '/computer-use/grants'); return r.body?.foreground?.granted === false ? r.body : null; }, 6_000, 150);
+    await d.start(); dUp = true;
+    const g4 = await waitFor(async () => { const r = await d.http('GET', '/computer-use/grants'); return r.body?.foreground?.granted === false ? r.body : null; }, 6_000, 150);
     expect(g4, '无法解析的 expiresAt 应视为关闭').toBeTruthy();
     expect(g4.foreground.expiresAt).toBeNull();
   } finally {
     if (bUp) await b.stop();
     if (cUp) await c.stop();
+    if (dUp) await d.stop();
     await a.stop();
   }
 });

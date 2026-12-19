@@ -33,18 +33,15 @@ export async function reloadApp(page) {
   await dismissOverlays(page);
   await expect(page.locator('[data-cgui="panel-dock"]')).toBeVisible({ timeout: 60_000 });
 }
-/** 打开坞 rail →「工具」→ 页签「MCP 服务器」,停在电脑操控卡片。 */
+/** 打开最右侧常驻面板竖轨 →「工具」→ 页签「MCP 服务器」,停在电脑操控卡片。
+ *  版式 C(Layout C)起面板坞为常驻 12 面板竖轨([data-cgui="panel-dock"] 内按钮始终可见),不再有折叠开关。 */
 export async function openMcpPanel(page) {
   await openApp(page);
-  const toggle = page.locator('[data-cgui="panel-dock"] [data-testid="panel-dock-toggle"]').first();
-  if (!(await page.locator('span.cgui-dock-rail').first().isVisible().catch(() => false))) {
-    await toggle.click({ timeout: 10_000 }).catch(() => {});
-  }
-  const rail = page.locator('span.cgui-dock-rail').first();
-  await expect(rail, '面板坞 rail 应展开').toBeVisible({ timeout: 15_000 });
-  const btn = rail.getByRole('button', { name: /^工具$/ }).first();
-  await expect(btn, 'rail 里应有「工具」按钮').toBeVisible({ timeout: 15_000 });
-  await btn.click();
+  const dock = page.locator('[data-cgui="panel-dock"]').first();
+  await expect(dock, '最右侧面板竖轨应可见').toBeVisible({ timeout: 15_000 });
+  const btn = dock.getByRole('button', { name: /^工具$/ }).first();
+  await expect(btn, '竖轨里应有「工具」按钮').toBeVisible({ timeout: 15_000 });
+  if ((await btn.getAttribute('aria-pressed')) !== 'true') await btn.click();
   const tab = page.getByRole('tab', { name: 'MCP 服务器' });
   await expect(tab, '工具面板应显示「MCP 服务器」页签').toBeVisible({ timeout: 20_000 });
   if ((await tab.getAttribute('aria-selected')) !== 'true') await tab.click();
