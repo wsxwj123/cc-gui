@@ -79,9 +79,9 @@ export async function openFreshSession(page, ctx) {
   await expect(box, '新会话输入框应出现').toBeVisible({ timeout: 15_000 });
   await box.fill('R250 你好 开始会话');
   await box.press('Enter');
-  await expect(stopBtn(page), '发出消息后应看到停止键').toBeVisible({ timeout: 20_000 });
+  // 假命令行应答很快:停止键可能来不及出现在画面上就已结束,不强制它出现;以最终回复到达且无停止键为回合结束。
+  await expect(page.locator('[data-cgui="message-list"]').first()).toContainText('R250OK', { timeout: 60_000 });
   await expect(stopBtn(page), '回合应结束').toHaveCount(0, { timeout: 60_000 });
-  await expect(page.locator('[data-cgui="message-list"]').first()).toContainText('R250OK', { timeout: 20_000 });
 }
 /** 当前工作区最近的会话启动记录。 */
 export async function waitSpawnForCwd(root, cwd, ms = 15_000) {
