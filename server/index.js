@@ -26,7 +26,7 @@ import mcpRoutes from './routes/mcp.js';
 import terminalRoutes, { handleTerminalMessage, handleTerminalClose, handleTerminalInvalidJson } from './routes/terminal.js';
 import computerUseRoutes from './routes/computer-use.js';
 import computerUseAccessRoutes, { installComputerUseAccess } from './routes/computer-use-access.js';
-import { getGrantToken } from './computer-use/grant-token.js';
+import { getGrantToken, isTauriHost, publishGrantTokenFile } from './computer-use/grant-token.js';
 import forkRoutes from './routes/fork.js';
 import fileChangesRoutes from './routes/file-changes.js';
 import searchRoutes from './routes/search.js';
@@ -540,6 +540,11 @@ installComputerUseAccess();
 // r250 T6:电脑操控启动引导(单实例目录锁、陈旧残留清理、前台到期恢复、权限基线、退出停运行时并释放锁)。
 // 必须在 server.listen 之前做,保证第一个请求到来时锁已取、状态可读。
 try { await startComputerUseControl({ port: PORT }); } catch (e) { console.error('[computer-use] 启动引导失败:', e?.message || e); }
+// r250 安全修复:原生 Tauri 外壳宿主下把面板凭证写到 ~/.claude-gui/cu-runtime/panel-token(0600),
+// 由外壳经原生 IPC 交给页面;普通浏览器页面拿不到。失败只记原因(绝不打印 token),不影响启动。
+if (isTauriHost()) {
+  try { publishGrantTokenFile(); } catch (e) { console.warn(`[computer-use] 写面板凭证文件失败：${e && e.message ? e.message : e}`); }
+}
 
 // Auto-load optional local-only routes only when explicitly requested. These
 // files are gitignored personal integrations; packaged/public builds must not
@@ -924,11 +929,15 @@ wss.on('connection', (ws) => {
   clients.add(ws);
   ws.on('close', () => clients.delete(ws));
   ws.on('error', () => clients.delete(ws));
-  // r154:电脑操控授权的面板凭证,只对**该连接**单发一次(不广播)。握手阶段的 Host / Origin /
-  // 密码闸早于 connection 事件,被拒的客户端收不到。发送失败(连接已关)静默忽略。
-  try {
-    ws.send(JSON.stringify({ type: 'cu:grant-token', token: getGrantToken() }), () => {});
-  } catch { /* 连接已不可写:无其他副作用 */ }
+  // r154/r250:电脑操控授权的面板凭证。原生 Tauri 外壳宿主(CGUI_TAURI=1)下不再经 WebSocket 下发——
+  // 页面由外壳通过原生命令 cu_grant_token() 读取 ~/.claude-gui/cu-runtime/panel-token 取得,普通浏览器
+  // 页面(含模型自带浏览器工具打开的页面)收不到凭证。非 Tauri 宿主(开发/测试/旧验收自起后端)保持原样,
+  // 只对**该连接**单发一次(不广播);握手阶段的 Host / Origin / 密码闸早于 connection 事件,被拒的客户端收不到。
+  if (!isTauriHost()) {
+    try {
+      ws.send(JSON.stringify({ type: 'cu:grant-token', token: getGrantToken() }), () => {});
+    } catch { /* 连接已不可写:无其他副作用 */ }
+  }
   // 客户端应用层心跳:回 pong 供对端确认链路存活。Tailscale/手机网络的"半死连接"
   // 不触发 close 事件,客户端靠"发 ping 后收不到任何消息"判死并重连(useWebSocket)。
   ws.on('message', (buf) => {

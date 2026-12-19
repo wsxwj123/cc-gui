@@ -126,6 +126,7 @@ import { ORBIT_VARIANTS, RANDOM_POOL } from './utils/orbitVariants.js';
 import { ErrorBoundary } from './components/ErrorBoundary.jsx';
 import { useMultiSelect, SelModeToggle, BatchBar, SelCheckbox } from './components/MultiSelect.jsx';
 import { pickDirectory, isTauri } from './utils/pickDirectory.js';
+import { loadCuGrantTokenFromTauri } from './utils/cuGrantToken.js';
 import { applyProgrammaticText } from './utils/inputUndo.js';
 import { repairMojibake, insertTextAtCaret } from './utils/mojibake.js';
 import ChatSearch from './components/ChatSearch.jsx';
@@ -13881,6 +13882,8 @@ export default function App() {
     return () => drainer.stop();
   }, []);
   useWebSocket();
+  // r250:原生 Tauri 外壳宿主在应用挂载时就取一次面板凭证(免等首屏 WS 建立;非 Tauri 立即返回空串)。
+  useEffect(() => { void loadCuGrantTokenFromTauri(); }, []);
   // 应用重启后恢复所有已绑定真实 session 的附件 sidecar。失败项仍在持久 outbox，
   // SessionDetail 挂载和后续发送还会按 session 重试。
   useEffect(() => { void retryAttachmentSidecars(); }, []);

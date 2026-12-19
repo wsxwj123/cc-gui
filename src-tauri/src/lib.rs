@@ -369,6 +369,27 @@ fn focus_main_window(app: tauri::AppHandle) {
     }
 }
 
+// r250 安全修复:把后端写到 ~/.claude-gui/cu-runtime/panel-token 的电脑操控面板凭证交给原生页面。
+// 只有原生 Tauri 外壳的页面能调用本命令;普通浏览器页面(含模型自带浏览器工具)拿不到凭证。
+// 校验 trim 后恰为 64 个十六进制字符才返回;错误信息不含文件内容。
+#[tauri::command]
+fn cu_grant_token() -> Result<String, String> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let p = PathBuf::from(home)
+        .join(".claude-gui")
+        .join("cu-runtime")
+        .join("panel-token");
+    let raw = std::fs::read_to_string(&p).map_err(|_| "读不到面板凭证文件。".to_string())?;
+    let token = raw.trim();
+    if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(token.to_string())
+    } else {
+        Err("面板凭证文件内容无效。".to_string())
+    }
+}
+
 // 自动更新装好后重启:先回收常驻 node 后端(否则老 node 变孤儿占端口,新实例健康检查/kill_stale
 // 竞态可能顶掉,见 memory stale-backend),再 app.restart() 加载 updater 已替换好的新 .app。
 // 挪到 Rust 侧做,绕开 process 插件在 remote 上下文(生产 webview = http://127.0.0.1:<port>)的
@@ -1351,7 +1372,7 @@ pub fn run() {
     let builder = builder.menu(build_app_menu);
     builder
         // F1: 设置页实时重注册热键 + 截图完成后置前主窗。app 本地命令无需 capability 授权。
-        .invoke_handler(tauri::generate_handler![set_screenshot_hotkey, focus_main_window, restart_app])
+        .invoke_handler(tauri::generate_handler![set_screenshot_hotkey, focus_main_window, restart_app, cu_grant_token])
         .setup(|app| {
             // ① 启动加速:窗口带内置启动页立即创建并显示。后端初始化(健康检查/杀旧
             // 进程/spawn node + 等端口就绪,常规 1~3s,杀旧/重试路径可达 20s+)以前全部

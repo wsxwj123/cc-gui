@@ -7,8 +7,9 @@
 //
 // r250 起旧引擎(mcp-server/cu_helper)已移除:旧版运行时/venv/能力表/前授权读写不再留在这里。
 // 授权 v2 存储见 cu-grants.js;禁止名单见 forbidden-apps.js;面板凭证见 grant-token.js。
+import { chmodSync, lstatSync, mkdirSync } from 'fs';
 import { homedir, userInfo } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 
 export const RUNTIME_DIR = cuRuntimeDir();
 export const GRANTS_FILE = join(RUNTIME_DIR, 'grants.json');
@@ -25,6 +26,59 @@ function cuRuntimeDir() {
 }
 
 export const GRANT_FORBIDDEN_MESSAGE = '新增授权需要来自 CC-GUI「桌面操控」面板的确认凭证。请让用户在面板里操作。';
+
+/**
+ * 目录安全校验：目录必须是真实目录（非符号链接）、属主为当前用户（POSIX），权限收紧到 mode。
+ * 父目录（dirname(dir)，例如 ~/.claude-gui）同样校验：存在时须是真实目录、非符号链接、属主本人，
+ * 权限位含 group/other 时收紧到 0700（失败抛错）。Windows 跳过属主与权限位检查。
+ * 任何不满足都抛普通 Error，调用方按各自错误契约包装（如 CU_WRITE_FAILED）。
+ */
+export function ensureSafeDir(dir, mode = 0o700) {
+  if (typeof dir !== 'string' || !dir) throw new Error('运行目录路径无效。');
+  const parent = dirname(dir);
+  if (parent && parent !== dir) ensureOneDir(parent, 0o700);
+  ensureOneDir(dir, mode);
+}
+
+function ensureOneDir(dir, mode) {
+  let st = null;
+  try {
+    st = lstatSync(dir);
+  } catch (e) {
+    if (!e || e.code !== 'ENOENT') throw e;
+  }
+  if (!st) {
+    mkdirSync(dir, { recursive: true, mode });
+    st = lstatSync(dir);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`运行目录不是真实目录：${dir}`);
+  }
+  if (process.platform !== 'win32') {
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error(`运行目录不属于当前用户：${dir}`);
+    }
+    // 权限位有 group/other 位时收紧（chmod 失败直接抛错，不继续写入）。
+    if ((st.mode & 0o077) !== 0) chmodSync(dir, mode);
+  }
+}
+
+/**
+ * 确认卡展示文本清洗：剔除非空白控制符、格式符（含 bidi、零宽）、行/段分隔符；
+ * 空白控制符与连续空白折叠为单个空格后 trim；按码点截断到 maxChars（超出加 …）。
+ */
+export function sanitizeDisplayText(raw, maxChars = 200) {
+  if (typeof raw !== 'string') return '';
+  const max = Number.isInteger(maxChars) && maxChars > 0 ? maxChars : 200;
+  let text = raw
+    .replace(/[\t\n\v\f\r\u0085]/g, ' ')
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const chars = Array.from(text);
+  if (chars.length > max) text = `${chars.slice(0, max).join('')}…`;
+  return text;
+}
 
 /**
  * 应用身份的规范形态(仅用于**比较/查表**,不改写用户看到的原文)。

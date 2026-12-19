@@ -7,7 +7,7 @@ import { sessionWhitelistAllows } from '../utils/sessionAllow.js';
 import { isDangerousCommand as isDangerousToolCommand } from '../../../server/utils/perm-shared.js';
 import { getSkinState, deactivateSkin } from '../utils/skins.js';
 import { handleXsWsEvent } from '../utils/xsession.js';
-import { setCuGrantToken } from '../utils/cuGrantToken.js';
+import { setCuGrantToken, loadCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
 
 // r194:回合完成浮条。会话名与侧栏同一口径:会话对象按编号到已加载的会话列表里找(所在工作区那一组优先,
 // 见 utils/sessionTitle.js 的 findLoadedSession)。原来只在当前选中工作区的旧槽 st.sessions 里找,
@@ -254,6 +254,8 @@ export function useWebSocket() {
           reconnectRef.current = null;
         }
         lastMsgRef.current = Date.now();
+        // r250:原生 Tauri 外壳宿主经原生命令取面板凭证(非 Tauri 立即返回空串,WS 帧路径保留在下方 switch)。
+        void loadCuGrantTokenFromTauri();
         // 重连成功即补拉断线期间错过的权限卡(首连时列表通常为空,幂等无害)。
         refetchPendingPermissions();
         // 断线期间的 file-change 等广播已永久丢失(Tailscale 半死连接常态)→ 重连
