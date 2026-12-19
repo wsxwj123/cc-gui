@@ -76,7 +76,11 @@ if (argv[0] === 'mcp') {
 }
 `);
 chmodSync(FAKE, 0o755);
-const MODE_ENV = (mode, recFile) => ({ ...process.env, CUA_FAKE_PROBE_MODE: mode || '', CUA_FAKE_RECORD: recFile || '' });
+// r250 安全修复(第 2 轮):驱动环境不再透传 CUA_ 前缀键;假驱动需要的开关经 extraEnv 显式传入(生产不传)。
+const MODE_ENV = (mode, recFile) => ({
+  env: process.env,
+  extraEnv: { CUA_FAKE_PROBE_MODE: mode || '', CUA_FAKE_RECORD: recFile || '' },
+});
 
 await check('P1', 'appNameFromExecutable:取最内层 *.app 名字(去 .app)', async () => {
   assert.equal(doc.appNameFromExecutable('/Applications/CC-GUI.app/Contents/MacOS/claude-gui'), 'CC-GUI');
@@ -130,7 +134,7 @@ const resetRec = () => { try { writeFileSync(recFile, ''); } catch { /* ignore *
 
 await check('P4', 'probePermissions:假驱动返回 check_permissions JSON → ok:true;清理临时目录与进程;三开关为 0;socket 路径 < 104 字节', async () => {
   resetRec();
-  const res = await doc.probePermissions({ driverPath: FAKE, env: MODE_ENV('json', recFile), tmpRoot: ROOT, timeoutMs: 4000 });
+  const res = await doc.probePermissions({ driverPath: FAKE, ...MODE_ENV('json', recFile), tmpRoot: ROOT, timeoutMs: 4000 });
   assert.equal(res.ok, true, JSON.stringify(res));
   assert.equal(res.accessibility, true);
   assert.equal(res.screenRecording, false);
@@ -155,7 +159,7 @@ await check('P4', 'probePermissions:假驱动返回 check_permissions JSON → o
 await check('P5', 'probePermissions:假驱动返回非 JSON / isError / 不存在驱动 → ok:false 回退,同样清理干净', async () => {
   for (const mode of ['text', 'error']) {
     resetRec();
-    const res = await doc.probePermissions({ driverPath: FAKE, env: MODE_ENV(mode, recFile), tmpRoot: ROOT, timeoutMs: 3000 });
+    const res = await doc.probePermissions({ driverPath: FAKE, ...MODE_ENV(mode, recFile), tmpRoot: ROOT, timeoutMs: 3000 });
     assert.equal(res.ok, false, `${mode} 应失败回退`);
     assert.equal(typeof res.error, 'string');
     assert.deepEqual(readdirSync(ROOT), [], `${mode}:临时目录应清理`);
@@ -166,12 +170,12 @@ await check('P5', 'probePermissions:假驱动返回非 JSON / isError / 不存�
 });
 
 await check('P6', 'probePermissions:文本 JSON 与 nested 模式;mcp 进程退出后不残留', async () => {
-  const a = await doc.probePermissions({ driverPath: FAKE, env: MODE_ENV('nested', recFile), tmpRoot: ROOT, timeoutMs: 4000 });
+  const a = await doc.probePermissions({ driverPath: FAKE, ...MODE_ENV('nested', recFile), tmpRoot: ROOT, timeoutMs: 4000 });
   assert.equal(a.ok, true);
   assert.equal(a.accessibility, false);
   assert.equal(a.screenRecording, false);
   assert.equal(a.source.responsible_bundle_id, 'com.apple.Terminal');
-  const b = await doc.probePermissions({ driverPath: FAKE, env: MODE_ENV('textjson', recFile), tmpRoot: ROOT, timeoutMs: 4000 });
+  const b = await doc.probePermissions({ driverPath: FAKE, ...MODE_ENV('textjson', recFile), tmpRoot: ROOT, timeoutMs: 4000 });
   assert.equal(b.ok, true);
   assert.equal(b.accessibility, true);
   assert.equal(b.screenRecording, true);

@@ -16,7 +16,7 @@ import {
 import { dirname, join } from 'path';
 import { forbiddenAppReason } from './forbidden-apps.js';
 import {
-  APP_NAME_MAX_LENGTH, GRANTS_FILE, RUNTIME_DIR, ensureSafeDir, normalizeAppIdForGrant,
+  APP_NAME_MAX_LENGTH, GRANTS_FILE, RUNTIME_DIR, ensureSafeDir, normalizeAppIdForGrant, sanitizeDisplayText,
 } from './cu-common.js';
 
 export { APP_NAME_MAX_LENGTH, GRANTS_FILE, RUNTIME_DIR };
@@ -26,13 +26,13 @@ export const GRANTS_BACKUP_FILE = join(RUNTIME_DIR, 'grants.bak.json');
 export const STATE_FILE = join(RUNTIME_DIR, 'state.json');
 export const LEGACY_MIGRATION_SOURCE = 'mcp-user-registration';
 
+// r250 安全修复(第 2 轮建议 7):授权里的应用名可能是手改 grants.json 或应用元数据带入的,展示前与确认卡同口径清洗
+// (剔除非空白控制符/格式符(含 bidi、零宽)/行段分隔符、折叠空白、trim);截断口径仍为最多 200 个码点(不追加省略号)。
 function normalizeGrantName(name, fallbackId) {
-  const text = typeof name === 'string' ? name : fallbackId;
-  if (text.length <= APP_NAME_MAX_LENGTH) return text;
-  let cut = text.slice(0, APP_NAME_MAX_LENGTH);
-  const last = cut.charCodeAt(cut.length - 1);
-  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
-  return cut;
+  const raw = typeof name === 'string' ? name : (typeof fallbackId === 'string' ? fallbackId : '');
+  const cleaned = sanitizeDisplayText(raw, APP_NAME_MAX_LENGTH);
+  const chars = Array.from(cleaned);
+  return chars.length > APP_NAME_MAX_LENGTH ? chars.slice(0, APP_NAME_MAX_LENGTH).join('') : cleaned;
 }
 
 function toggleField(raw) {

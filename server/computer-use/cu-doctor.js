@@ -118,7 +118,7 @@ function waitExit(child, timeoutMs) {
 }
 
 /** 启动短命 mcp 进程调 check_permissions;成功返回 parse 后的结果。 */
-function callMcpCheckPermissions({ driverPath, socketPath, env, timeoutMs }) {
+function callMcpCheckPermissions({ driverPath, socketPath, env, extraEnv = null, timeoutMs }) {
   return new Promise((resolve) => {
     let child = null;
     let settled = false;
@@ -135,7 +135,7 @@ function callMcpCheckPermissions({ driverPath, socketPath, env, timeoutMs }) {
     if (timer.unref) timer.unref();
     try {
       child = spawn(driverPath, ['mcp', '--embedded', '--socket', socketPath], {
-        env: buildMcpEnv({ base: env }), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+        env: buildMcpEnv({ base: env, extraEnv }), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
       });
     } catch (e) {
       clearTimeout(timer);
@@ -176,7 +176,7 @@ function callMcpCheckPermissions({ driverPath, socketPath, env, timeoutMs }) {
  * 失败(假驱动不支持、启动失败、超时、返回非 JSON 等)返回 {ok:false},清理彻底、不抛错。
  */
 export async function probePermissions({
-  driverPath, env = process.env, timeoutMs = 4500, tmpRoot = tmpdir(), platform = process.platform,
+  driverPath, env = process.env, extraEnv = null, timeoutMs = 4500, tmpRoot = tmpdir(), platform = process.platform,
 } = {}) {
   if (typeof driverPath !== 'string' || !driverPath) return { ok: false, error: '缺少驱动路径' };
   const startedAt = Date.now();
@@ -203,14 +203,14 @@ export async function probePermissions({
       '--capability-manifest', manifestPath, '--approve-capability-manifest',
     ];
     let serveDead = false;
-    serve = spawn(driverPath, args, { env: buildServeEnv({ base: env, policyFile: null }), stdio: 'ignore', windowsHide: true });
+    serve = spawn(driverPath, args, { env: buildServeEnv({ base: env, policyFile: null, extraEnv }), stdio: 'ignore', windowsHide: true });
     serve.on('error', () => { serveDead = true; });
     serve.on('exit', () => { serveDead = true; });
     const readyBudget = Math.max(500, Math.min(3200, timeoutMs - 800));
     const ready = await waitForReady(socketPath, readyBudget, () => serveDead || serve.exitCode !== null);
     if (!ready) return { ok: false, error: '临时守护未就绪' };
     const left = Math.max(300, timeoutMs - (Date.now() - startedAt));
-    const res = await callMcpCheckPermissions({ driverPath, socketPath, env, timeoutMs: left });
+    const res = await callMcpCheckPermissions({ driverPath, socketPath, env, extraEnv, timeoutMs: left });
     if (!res.ok) return { ok: false, error: res.error || '探测失败' };
     return { ok: true, accessibility: res.accessibility, screenRecording: res.screenRecording, source: res.source || null };
   } catch (e) {

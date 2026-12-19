@@ -837,6 +837,87 @@ await check('A4', 'Windows grants 写入:拒 UNC/设备/../不存在(400 CU_INVA
   assert.deepEqual(Object.keys(disk3.apps), []);
 });
 
+await check('A5', '授权名称展示清洗(建议 7):bidi/零宽/换行与制表符被剔除、空白折叠、仍截断 200 码点、正常名称不变;isCuaRuntimePath 移入 cu-common 后可判定运行目录', () => {
+  const ISO = '2026-01-01T00:00:00.000Z';
+  const RLO = String.fromCharCode(0x202e);
+  const PDF = String.fromCharCode(0x202c);
+  const ZWSP = String.fromCharCode(0x200b);
+  const LS = String.fromCharCode(0x2028);
+  const raw = {
+    version: 2,
+    apps: {
+      'com.example.Clean': { name: 'Normal App', grantedAt: ISO },
+      'com.example.Sneaky': { name: `读取${RLO}合法${PDF}内容${ZWSP}\n第二行\t末尾${LS}`, grantedAt: ISO },
+      'com.example.Long': { name: 'x'.repeat(300), grantedAt: ISO },
+      'com.example.NonString': { name: 12345, grantedAt: ISO },
+    },
+  };
+  writeFileSync(join(CU_DIR, 'grants.json'), JSON.stringify(raw));
+  const g = grantsMod.readGrants({ now: Date.parse(ISO), platformName: 'darwin' });
+  assert.equal(g.apps['com.example.Clean'].name, 'Normal App', '正常名称不变');
+  const sneaky = g.apps['com.example.Sneaky'].name;
+  assert.equal(sneaky, '读取合法内容 第二行 末尾', `清洗后名称: ${JSON.stringify(sneaky)}`);
+  for (const bad of [RLO, PDF, ZWSP, LS, '\n', '\t']) assert.equal(sneaky.includes(bad), false, `不得含 ${bad.charCodeAt(0).toString(16)}`);
+  assert.equal(Array.from(g.apps['com.example.Long'].name).length, 200, '超长仍截断到 200 码点');
+  assert.equal(g.apps['com.example.Long'].name.endsWith('…'), false, '不追加省略号');
+  assert.equal(g.apps['com.example.NonString'].name, 'com.example.NonString', '非字符串名称回退到 id');
+
+  const plain = join(HOME, 'plain-a5.txt');
+  writeFileSync(plain, 'plain');
+  assert.equal(commonMod.isCuaRuntimePath(join(CU_DIR, 'grants.json')), true);
+  assert.equal(commonMod.isCuaRuntimePath(CU_DIR), true);
+  assert.equal(commonMod.isCuaRuntimePath(join(CU_DIR, 's', 'not-exist-yet.sock')), true, '尚不存在的后代路径按存在的祖先目录判定');
+  assert.equal(commonMod.isCuaRuntimePath(join(HOME, 'no-such-dir', 'file.txt')), false, '普通家目录下不存在的路径不误判');
+  assert.equal(commonMod.isCuaRuntimePath(plain), false);
+  assert.equal(commonMod.isCuaRuntimePath(''), false);
+  assert.equal(typeof commonMod.cuaRuntimeCandidates, 'function');
+  assert.ok(commonMod.cuaRuntimeCandidates().includes(CU_DIR));
+});
+
+await check('A6', 'file/open、file/revert 与 restore-file 命中电脑操控运行目录按 403 拒绝(建议 6)', async () => {
+  const express = (await import('express')).default;
+  const fcMod = await import('../../server/routes/file-changes.js');
+  const frMod = await import('../../server/routes/file-rewind.js');
+  const target = join(CU_DIR, 'grants.json');
+  writeFileSync(target, '{"version":2,"apps":{}}');
+  const app = express();
+  app.use(express.json());
+  app.use('/api', fcMod.default);
+  app.use('/api', frMod.default);
+  const srv = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const post = async (p, body) => {
+    const r = await fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(10000) });
+    const text = await r.text();
+    let json = null; try { json = JSON.parse(text); } catch { /* ignore */ }
+    return { status: r.status, body: json, text };
+  };
+  const projectHash = `r250-a6-${process.pid}`;
+  const sid = '11111111-1111-4111-8111-111111111111';
+  const msgUuid = 'msg-11111111';
+  const projDir = join(HOME, '.claude', 'projects', projectHash);
+  mkdirSync(projDir, { recursive: true });
+  try {
+    for (const p of ['/api/file/open', '/api/file/revert']) {
+      const r = await post(p, { file: target });
+      assert.equal(r.status, 403, `${p} 应 403: ${r.text.slice(0, 160)}`);
+      assert.deepEqual(r.body, { error: '该路径属于电脑操控运行目录,不提供访问' });
+    }
+    // restore-file:会话记录登记的待恢复文件落在电脑操控运行目录 → 403 FILE_RESTORE_REJECTED
+    writeFileSync(join(projDir, `${sid}.jsonl`), [
+      JSON.stringify({ type: 'user', uuid: msgUuid, cwd: HOME, message: { role: 'user', content: 'hi' } }),
+      JSON.stringify({ type: 'file-history-snapshot', snapshot: { messageId: msgUuid, trackedFileBackups: { 'grants.json': { backupFileName: null, version: 1, realParentDir: CU_DIR } } } }),
+    ].join('\n') + '\n');
+    const r = await post(`/api/sessions/${sid}/restore-file`, { projectHash, messageUuid: msgUuid, file: target });
+    assert.equal(r.status, 403, `restore-file 应 403: ${r.text.slice(0, 160)}`);
+    assert.deepEqual(r.body, { ok: false, code: 'FILE_RESTORE_REJECTED', error: '该路径属于电脑操控运行目录,不提供访问' });
+  } finally {
+    try { srv.closeAllConnections?.(); } catch { /* ignore */ }
+    await new Promise((resolve) => { try { srv.close(() => resolve()); } catch { resolve(); } });
+    try { rmSync(projDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
+
 // ── 7. 启动引导 ───────────────────────────────────────────────────────────
 await check('B1', 'start:取锁、清陈旧残留(持锁时)、注册退出任务(stopAll+releaseLock)、backendStartedAt 与锁对齐、幂等', async () => {
   const tasks = [];

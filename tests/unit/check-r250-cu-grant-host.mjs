@@ -455,6 +455,10 @@ function observeWs(base, waitMs, stopOnToken = false, { headers = null, query = 
 
 await check('H07', '隔离后端(CGUI_TAURI=1):窗口凭证门挡住无凭证 HTTP/WS;头/Cookie/查询参数通过;终端 WS 无凭证被拒;管理端点仍需面板凭证', async () => {
   const home = makeHome('tauri-home');
+  // 模拟上次被强杀/崩溃残留的旧 panel-token:启动时应先清除再写入本次新凭证
+  const staleTokenFile = path.join(home, '.claude-gui', 'cu-runtime', 'panel-token');
+  fs.mkdirSync(path.dirname(staleTokenFile), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(staleTokenFile, `${'a'.repeat(64)}\n`, { mode: 0o600 });
   const backend = await startBackend({ home, tauri: true });
   try {
     const tokenFile = path.join(home, '.claude-gui', 'cu-runtime', 'panel-token');
@@ -462,6 +466,7 @@ await check('H07', '隔离后端(CGUI_TAURI=1):窗口凭证门挡住无凭证 HT
     const raw = fs.readFileSync(tokenFile, 'utf8');
     const token = raw.trim();
     assert.match(raw, /^[0-9a-f]{64}\n$/, 'panel-token 内容为 64 位 hex 加换行');
+    assert.notEqual(token, 'a'.repeat(64), '启动应先清除/覆盖上次残留的旧凭证');
     if (POSIX) assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
     const plainFile = path.join(home, 'plain-note.txt');
     fs.writeFileSync(plainFile, 'hello-r250');

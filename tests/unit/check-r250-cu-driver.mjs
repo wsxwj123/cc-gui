@@ -175,10 +175,10 @@ async function main() {
     assert.equal(win.source, 'repo');
   });
 
-  await check('D07', '环境变量构造:白名单只留基础键与 CUA_ 前缀键,三个遥测/更新开关恒为关闭;serve 追加 EMBEDDED/HOST_BUNDLE_ID/DISABLE_RUN_SCRIPT/POLICY_FILE', () => {
+  await check('D07', '环境变量构造:白名单只留基础系统键(不透传任何 CUA_ 前缀键),三个遥测/更新开关恒为关闭;extraEnv 仅供显式追加;serve 追加 EMBEDDED/HOST_BUNDLE_ID/DISABLE_RUN_SCRIPT/POLICY_FILE', () => {
     const baseEnv = buildDriverBaseEnv({
       PATH: '/bin', HOME: '/h', Path: '/p', USER: 'u', LANG: 'zh_CN.UTF-8', APPDATA: 'C:\\AppData',
-      CUA_FOO: '1', cua_bar: '2', CUA_TELEMETRY_ENABLED: '1',
+      CUA_FOO: '1', cua_bar: '2', CUA_TELEMETRY_ENABLED: '1', CUA_DRIVER_POLICY_FILE: '/x', CUA_ANYTHING: '1',
       EXISTING: 'yes', A: '1', ANTHROPIC_API_KEY: 'k', SSH_AUTH_SOCK: '/s.sock', AWS_SECRET_ACCESS_KEY: 'x',
       CCGUI_CUA_DRIVER: '/x', HTTPS_PROXY: 'http://proxy',
     });
@@ -188,35 +188,48 @@ async function main() {
     assert.equal(baseEnv.USER, 'u');
     assert.equal(baseEnv.LANG, 'zh_CN.UTF-8');
     assert.equal(baseEnv.APPDATA, 'C:\\AppData');
-    assert.equal(baseEnv.CUA_FOO, '1');
-    assert.equal(baseEnv.cua_bar, '2');
-    for (const k of ['EXISTING', 'A', 'ANTHROPIC_API_KEY', 'SSH_AUTH_SOCK', 'AWS_SECRET_ACCESS_KEY', 'CCGUI_CUA_DRIVER', 'HTTPS_PROXY']) {
+    for (const k of ['CUA_FOO', 'cua_bar', 'CUA_DRIVER_POLICY_FILE', 'CUA_ANYTHING', 'EXISTING', 'A', 'ANTHROPIC_API_KEY', 'SSH_AUTH_SOCK', 'AWS_SECRET_ACCESS_KEY', 'CCGUI_CUA_DRIVER', 'HTTPS_PROXY']) {
       assert.equal(baseEnv[k], undefined, `${k} 不应继承给驱动子进程`);
     }
     assert.equal(baseEnv.CUA_TELEMETRY_ENABLED, '0', '三个遥测/更新开关始终强制关闭');
     assert.equal(baseEnv.CUA_DRIVER_RS_TELEMETRY_ENABLED, '0');
     assert.equal(baseEnv.CUA_DRIVER_RS_UPDATE_CHECK, '0');
-    const mcp = buildMcpEnv({ base: { EXISTING: 'yes', PATH: '/bin', CUA_FAKE: '1' } });
+    assert.deepEqual(
+      buildDriverBaseEnv({ CUA_DRIVER_POLICY_FILE: '/x', CUA_ANYTHING: '1', PATH: '/bin' }),
+      { PATH: '/bin', CUA_TELEMETRY_ENABLED: '0', CUA_DRIVER_RS_TELEMETRY_ENABLED: '0', CUA_DRIVER_RS_UPDATE_CHECK: '0' },
+      '基础白名单不含任何 CUA_ 键,只有三个强制开关与 PATH',
+    );
+    // extraEnv 仅供测试夹具显式追加;三个遥测开关在最后写入,extraEnv 覆盖不了
+    const withExtra = buildDriverBaseEnv({ PATH: '/bin', CUA_ANYTHING: '1' }, { CUA_FAKE_FLAG: '1', CUA_TELEMETRY_ENABLED: '1' });
+    assert.equal(withExtra.CUA_FAKE_FLAG, '1');
+    assert.equal(withExtra.CUA_ANYTHING, undefined);
+    assert.equal(withExtra.CUA_TELEMETRY_ENABLED, '0', 'extraEnv 不得覆盖遥测开关');
+    const mcp = buildMcpEnv({ base: { EXISTING: 'yes', PATH: '/bin', CUA_FAKE: '1' }, extraEnv: { CUA_FAKE_EXTRA: '1' } });
     assert.equal(mcp.EXISTING, undefined);
     assert.equal(mcp.PATH, '/bin');
-    assert.equal(mcp.CUA_FAKE, '1');
+    assert.equal(mcp.CUA_FAKE, undefined);
+    assert.equal(mcp.CUA_FAKE_EXTRA, '1');
     assert.equal(mcp.CUA_TELEMETRY_ENABLED, '0');
     assert.equal(mcp.CUA_DRIVER_RS_TELEMETRY_ENABLED, '0');
     assert.equal(mcp.CUA_DRIVER_RS_UPDATE_CHECK, '0');
     assert.equal(mcp.CUA_DRIVER_EMBEDDED, undefined);
     assert.equal(mcp.CUA_DRIVER_POLICY_FILE, undefined);
     const serve = buildServeEnv({
-      policyFile: '/tmp/p.yaml', hostBundleId: 'com.example.host', base: { PATH: '/bin', SECRET: 'no' }, platform: 'darwin',
+      policyFile: '/tmp/p.yaml', hostBundleId: 'com.example.host',
+      base: { PATH: '/bin', SECRET: 'no', CUA_DRIVER_POLICY_FILE: '/attacker.yaml' },
+      platform: 'darwin',
+      extraEnv: { CUA_FAKE_SERVE: '1', CUA_DRIVER_POLICY_FILE: '/attacker.yaml' },
     });
     assert.equal(serve.PATH, '/bin');
     assert.equal(serve.SECRET, undefined);
+    assert.equal(serve.CUA_FAKE_SERVE, '1');
     assert.equal(serve.CUA_TELEMETRY_ENABLED, '0');
     assert.equal(serve.CUA_DRIVER_RS_TELEMETRY_ENABLED, '0');
     assert.equal(serve.CUA_DRIVER_RS_UPDATE_CHECK, '0');
     assert.equal(serve.CUA_DRIVER_EMBEDDED, '1');
     assert.equal(serve.CUA_DRIVER_HOST_BUNDLE_ID, 'com.example.host');
     assert.equal(serve.CUA_DRIVER_DISABLE_RUN_SCRIPT, '1');
-    assert.equal(serve.CUA_DRIVER_POLICY_FILE, '/tmp/p.yaml');
+    assert.equal(serve.CUA_DRIVER_POLICY_FILE, '/tmp/p.yaml', 'serve 强制写入本次策略文件,extraEnv/启动环境覆盖不了');
     const dflt = buildServeEnv({ base: {}, platform: 'darwin' });
     assert.equal(dflt.CUA_DRIVER_HOST_BUNDLE_ID, HOST_BUNDLE_ID_DEFAULT);
     assert.equal(dflt.CUA_DRIVER_POLICY_FILE, undefined);

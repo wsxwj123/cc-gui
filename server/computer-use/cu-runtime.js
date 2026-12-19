@@ -53,12 +53,11 @@ export function runtimeStartError(reason, extra = {}) {
 
 /** CU_RUNTIME_LOCKED:带锁主 {pid, port, startedAt} 供 status.runtimeLock 与 409 文案使用。 */
 export function runtimeLockedError(lock) {
-  const pid = lock && lock.pid != null ? lock.pid : '?';
-  return new CuRuntimeError(
-    'CU_RUNTIME_LOCKED',
-    `电脑操控运行时被另一个 CC-GUI 实例（进程 ${pid}）占用。`,
-    { lock: lock || null },
-  );
+  const pid = lock && lock.pid != null ? lock.pid : null;
+  const message = pid !== null
+    ? `电脑操控运行时被另一个 CC-GUI 实例（进程 ${pid}）占用。`
+    : '电脑操控运行时被另一个 CC-GUI 实例占用（锁文件正在写入或损坏）。';
+  return new CuRuntimeError('CU_RUNTIME_LOCKED', message, { lock: lock || null });
 }
 
 export function sleep(ms) {
@@ -314,11 +313,10 @@ export function inspectDirLock(runtimeDir, options = {}) {
  * 返回 {acquired:true, alreadyHeld, lock, release} 或 {acquired:false, locked:true, lock}。
  * 陈旧锁(锁主已死/pid 复用/损坏)会被清理后重试;被存活后端占有时不接管。
  */
-// 损坏锁(无法解析)的延迟删除参数:年龄达到阈值直接删;否则短等多轮重读仍损坏才删,
-// 避免删掉另一个后端刚创建/正在写入的锁。
+// 损坏锁(无法解析)的延迟删除参数:只有 mtime 年龄达到阈值才删除;年龄不足时以 CORRUPT_LOCK_WAIT_MS
+// 为步长等待重读,总等待不超过阈值,仍不足且未变成有效锁则按被占用返回(不删除)。
 export const CORRUPT_LOCK_MIN_AGE_MS = 2000;
 const CORRUPT_LOCK_WAIT_MS = 50;
-const CORRUPT_LOCK_WAIT_ROUNDS = 3;
 const LINK_UNSUPPORTED_CODES = new Set(['EPERM', 'ENOSYS', 'EXDEV', 'ENOTSUP', 'EOPNOTSUPP']);
 
 function defaultLockSleep(ms) {
@@ -331,7 +329,7 @@ function defaultLockSleep(ms) {
  * 获取单实例目录锁(目录 0700,文件 0600)。
  * 原子发布:先在同目录写临时文件(JSON+换行、fsync、chmod 0600),再 linkSync 到 lock;
  * linkSync 不可用的文件系统回退为 openSync('wx') 直接写。EEXIST 时读完整锁判断 own/alive/stale;
- * 无法解析的损坏锁不立即删除:年龄不足先短等重读,多轮仍损坏才删。
+ * 无法解析的损坏锁不立即删除:年龄不足先等重读(总等待不超过约 2000ms),仍不足且未有效按占用返回。
  * 返回 {acquired:true, alreadyHeld, lock, release} 或 {acquired:false, locked:true, lock}。
  */
 export function acquireDirLock({
@@ -419,8 +417,13 @@ export function acquireDirLock({
     const current = readLockFile(runtimeDir);
     if (!current.exists) continue; // 刚好被删,重试
     if (!current.valid) {
+      // 损坏锁(无法解析):只有 mtime 年龄 ≥ CORRUPT_LOCK_MIN_AGE_MS 才可删除;年龄不足时等待后重读,
+      // 总等待不超过约 CORRUPT_LOCK_MIN_AGE_MS,仍不足且未变成有效锁 → 按被占用返回,绝不无条件删除
+      // (否则可能删掉另一个后端刚创建、正在写入的锁)。注入的 now/sleep 语义保持不变。
       let cleared = false;
-      for (let w = 0; w < CORRUPT_LOCK_WAIT_ROUNDS; w += 1) {
+      let becameValid = false;
+      let waited = 0;
+      for (;;) {
         let mtimeMs = null;
         try {
           mtimeMs = statSync(lockPath).mtimeMs;
@@ -428,24 +431,24 @@ export function acquireDirLock({
           if (e && e.code === 'ENOENT') { cleared = true; break; }
           mtimeMs = null;
         }
-        const age = mtimeMs === null ? CORRUPT_LOCK_MIN_AGE_MS : now() - mtimeMs;
+        if (mtimeMs === null) break; // 查不到 mtime:无法证明年龄足够,按占用处理
+        const age = now() - mtimeMs;
         if (age >= CORRUPT_LOCK_MIN_AGE_MS) {
           try { unlinkSync(lockPath); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
           cleared = true;
           break;
         }
-        sleep(CORRUPT_LOCK_WAIT_MS);
+        const remaining = CORRUPT_LOCK_MIN_AGE_MS - waited;
+        if (remaining <= 0) break;
+        const step = Math.min(CORRUPT_LOCK_WAIT_MS, remaining);
+        sleep(step);
+        waited += step;
         const reread = readLockFile(runtimeDir);
         if (!reread.exists) { cleared = true; break; }
-        if (reread.valid) break; // 已写成有效锁:下一轮按有效锁处理
+        if (reread.valid) { becameValid = true; break; } // 已写成有效锁:下一轮按有效锁处理
       }
-      if (cleared) continue;
-      // 多轮重读仍损坏:删除后重试
-      const reread = readLockFile(runtimeDir);
-      if (reread.exists && !reread.valid) {
-        try { unlinkSync(lockPath); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
-      }
-      continue;
+      if (cleared || becameValid) continue;
+      return { acquired: false, locked: true, lock: null };
     }
     const owner = evaluateLockOwner(current.lock, evalOpts);
     if (owner === 'own') {

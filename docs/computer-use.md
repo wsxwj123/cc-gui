@@ -85,8 +85,8 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
   `{"version":2,"screenScope":{"granted":false,"grantedAt":null},"clipboard":{"granted":false,"grantedAt":null},"browserProfile":{"granted":false,"grantedAt":null},"foreground":{"granted":false,"grantedAt":null,"expiresAt":null},"apps":{"<bundleId 或 exe 绝对路径>":{"name":"<名>","grantedAt":"<ISO>"}}}`
   - 读到旧版 v1 时只在内存迁移：应用与 `screenScope` 保留，各应用的 `foreground` 丢弃，禁止项剔除；**仅读取不写盘**。首次写回前把原文件逐字节备份为 `grants.v1.bak.json`（已存在不覆盖），备份失败则中止写回。
 - `state.json`：`{"enabled":false,"thirdPartyLoad":true,"migratedFrom":null}`；`migratedFrom` 取 `null` 或 `"mcp-user-registration"`。
-- `lock`：`{"pid":n,"port":<后端端口>,"startedAt":"<ISO>"}`，单实例目录锁；先在同目录临时文件写满并 fsync，再硬链接原子发布（不支持硬链接的文件系统回退 O_EXCL 直写），持有后端退出时删除。无法解析的损坏锁不立即删除（先短等重读，多轮仍损坏才删）。
-- `panel-token`：仅原生桌面应用宿主（由 Tauri 外壳启动后端）写入，内容为面板凭证加换行，权限 0600；外壳经原生 IPC 交给页面。
+- `lock`：`{"pid":n,"port":<后端端口>,"startedAt":"<ISO>"}`，单实例目录锁；先在同目录临时文件写满并 fsync，再硬链接原子发布（不支持硬链接的文件系统回退 O_EXCL 直写），持有后端退出时删除。无法解析的损坏锁不立即删除：只有 mtime 年龄达到 2 秒才可删除；年龄不足时等待重读（总等待不超过约 2 秒），仍不足且未变为有效锁按被占用处理（`CU_RUNTIME_LOCKED`），不删除锁文件。
+- `panel-token`：仅原生桌面应用宿主（由 Tauri 外壳启动后端）写入，内容为面板凭证加换行，权限 0600；外壳经原生 IPC 交给页面。后端收到结束信号正常退出时删除该文件；强杀或崩溃残留的旧文件在下次启动先被清除再写入本次新凭证，旧凭证随旧进程失效。
 - `grants.bak.json`：前台到期清理写回前的最近一次备份（不碰 `grants.v1.bak.json`）。
 - 每个运行时的文件在 `s/` 下，按会话短号命名（完整会话编号的 SHA-256 前 12 位十六进制；被另一存活运行时占用时追加 `-<4 位随机十六进制>`）：
   - macOS 端点为 `s/<base>.sock`（路径须短于约 104 字节）；Windows 端点为命名管道 `\\.\pipe\ccgui-cu-<base>`，没有 `.sock` 文件；
@@ -158,10 +158,10 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
   - 面板凭证只给原生桌面应用窗口持有：Tauri 外壳启动后端时写入 `panel-token`，页面经原生命令读取；非桌面宿主（开发、测试、旧验收自起后端）才经 WebSocket 连接下发凭证帧。普通浏览器页面（包括模型自带浏览器工具打开的页面）拿不到凭证，无法批准确认卡或修改授权。
   - 桌面宿主下的窗口凭证门：由原生桌面应用拉起的后端（环境变量 `CGUI_TAURI=1`）对本机回环地址发出的所有 `/api` 请求与 WebSocket 握手要求窗口凭证（与面板凭证同一枚，经仅同源路径 Cookie `cgui_wt`、请求头或查询参数传递；原生窗口取得凭证后自动写入 Cookie 并给同源接口请求补请求头）。模型自带浏览器工具或本机普通浏览器页面因此访问不到任何 API，也无法建立 WebSocket（内置终端同样不可用）；静态页面外壳可加载但拿不到数据。登录页所需的 `/api/login`、`/api/auth-status` 与健康检查 `/api/health` 放行；已设访问密码时，经密码登录的本机浏览器凭有效登录 Cookie 照常放行；远程访问继续走既有密码闸。非 Tauri 宿主（从源码直接运行 `node server/index.js`、浏览器打开开发地址或旧验收自起后端）不设此门。Tauri 外壳在端口上已有健康且版本相符的后端时会复用：若那是手动从源码起的非 Tauri 后端，仍保留非 Tauri 行为（无窗口凭证门）；只有外壳自己拉起的后端才有该防线。
   - 桌面宿主下，管理端点 `POST /computer-use/enable`、`POST /computer-use/doctor`、`POST /computer-use/runtime/restart-all` 与 `GET /computer-use/access/pending` 要求 `x-cgui-grant-token` 请求头（不通过返回 403 `CU_GRANT_FORBIDDEN`）；确认卡批准与授权写入同样要求凭证。拒绝与撤销类操作不需要凭证。待决列表支持可选 `sessionId` 查询参数只返回该会话的条目。
-  - 驱动子进程只继承白名单环境变量（`PATH`、`HOME`/`USERPROFILE`、`TMPDIR`/`TEMP`、系统根与区域设置等，以及 `CUA_` 前缀键）；其它变量（`ANTHROPIC_*`、SSH 代理、云凭证、代理口令、`CCGUI_*` 等）一律不继承；三个遥测/更新开关始终强制关闭。
+  - 驱动子进程只继承基础系统键白名单（`PATH`、`HOME`/`USERPROFILE`、`TMPDIR`/`TEMP`、系统根与区域设置等）；其它变量（`ANTHROPIC_*`、SSH 代理、云凭证、代理口令、`CCGUI_*` 以及任何 `CUA_` 前缀键）一律不继承；serve 所需的 `CUA_DRIVER_*` 键由后端显式写入，三个遥测/更新开关始终强制关闭。
   - 运行目录与父目录校验为真实目录、非符号链接、属主为当前用户，权限 0700；文件 0600；写盘用同目录临时文件原子替换。
-  - 通用文件接口（`/api/files/*`）拒绝整个 `~/.claude-gui/cu-runtime` 子树（含 `panel-token`、授权文件、锁与运行时描述；按真实路径比较，大小写不敏感平台归一化，HOME 为符号链接时也按真实路径判定），否则同源页面可经文件读接口读出 `panel-token`；后端正常退出时删除 `panel-token`。同用户进程（例如用户自己开的终端）仍能读该目录，这属于既有的同用户进程边界（同用户进程也能直接改授权文件），`panel-token` 文件仅作为原生外壳经 IPC 取凭证的传输媒介。
-  - 确认卡的理由与应用名展示前清洗：剔除非空白控制符、格式符（含 bidi 与零宽字符）与行/段分隔符，折叠空白并按 200 字截断；React 文本渲染不变。
+  - 通用文件接口（`/api/files/*`）拒绝整个 `~/.claude-gui/cu-runtime` 子树（含 `panel-token`、授权文件、锁与运行时描述；按真实路径比较，大小写不敏感平台归一化，HOME 为符号链接时也按真实路径判定），否则同源页面可经文件读接口读出 `panel-token`；`/api/file/open`、`/api/file/revert` 与文件恢复接口也复用同一目录判定并拒绝运行目录。后端收到结束信号正常退出时删除 `panel-token`；强杀或崩溃残留的旧文件在下次启动先被清除再写入本次新凭证，旧凭证已随旧进程失效。同用户进程（例如用户自己开的终端）仍能读该目录，这属于既有的同用户进程边界（同用户进程也能直接改授权文件），`panel-token` 文件仅作为原生外壳经 IPC 取凭证的传输媒介。
+  - 确认卡的理由与应用名展示前清洗：剔除非空白控制符、格式符（含 bidi 与零宽字符）与行/段分隔符，折叠空白并按 200 字截断；React 文本渲染不变。授权文件与授权面板里的应用名在写入与读取规范化时按同一口径清洗（仍截断最多 200 码点）。
   - Windows 路径与禁止名单已按上节加固（拒绝 UNC/设备路径与 `..`、真实路径与存在性校验、扩展名与 8.3 短名匹配）；管理端点 `app-info` 与 `grants` 写入同样走这套路径校验（解析失败按参数错误拒绝，解析前不做文件系统访问），仍需 Windows 真机验证（任务 #11）；macOS 的辅助功能/屏幕录制授权归属与同用户进程边界同理不变。
 - 不在本运行时启动过、也未调用 `launch_app` 的既有应用，没有开放工具直接枚举其 pid/window；模型可先 `launch_app` 取得 `pid`、`window_id` 再读窗口/点击（E1 实测）。
 - `kill_app` 的「本运行时启动」证明绑定 MCP 会话；跨 MCP 连接或重启后可能返回 `foreign_process_termination_denied`。后端清理残留进程按 pid 文件直接发信号，不依赖 `kill_app`。

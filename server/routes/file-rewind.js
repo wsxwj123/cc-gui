@@ -23,6 +23,7 @@ import { withSideRewind, isCheckpointMissingText, SIDE_REWIND_TIMEOUT_MS } from 
 import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { listFileCheckpoints, planFileRestore, applyFileRestore } from '../services/file-history-restore.js';
 import { rewindFilesOnLiveSlot, rewindProbeLaunch, LIVE_REWIND_TIMEOUT_MS } from './chat.js';
+import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import { safeId } from './sessions.js';
 
 const INVALID = 'SESSION_INVALID_INPUT';
@@ -212,6 +213,11 @@ async function restoreFileLocked(d, { sessionId, file, messageUuid, target }) {
   if (!planned.ok) {
     logOp('restore-file', sessionId, planned.code, ` status=${planned.status}`);
     return errorHttp(planned);
+  }
+  // r250 安全修复(第 2 轮建议 6):计划恢复的目标落在电脑操控运行目录时按 403 拒绝(错误形状同本路由既有拒绝)。
+  if (isCuaRuntimePath(planned.plan.target)) {
+    logOp('restore-file', sessionId, 'FILE_RESTORE_REJECTED', ' status=403 reason=cu-runtime');
+    return errorHttp({ status: 403, code: 'FILE_RESTORE_REJECTED', error: '该路径属于电脑操控运行目录,不提供访问' });
   }
   const pv = await withExecutor(d, { sessionId, messageUuid, cwd: cwdFromHead(read.records) }, restorePreviewFlow);
   if (pv.http) return pv; // r249a:工作区未信任(403)

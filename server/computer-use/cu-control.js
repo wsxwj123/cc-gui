@@ -866,15 +866,17 @@ export function createComputerUseControl(options = {}) {
     if (started) return { started: true };
     started = true;
     const m = await getManager().catch((e) => { logErr(`[cu-control] 运行时管理器不可用: ${errText(e)}`); return null; });
+    let lockHeld = false;
     if (m && typeof m.acquireLock === 'function') {
-      try { await m.acquireLock(); } catch (e) {
+      try { await m.acquireLock(); lockHeld = true; } catch (e) {
         if (e && e.code === 'CU_RUNTIME_LOCKED') { /* 被另一个存活后端占用:保持锁定态,不接管 */ }
         else logErr(`[cu-control] 获取单实例锁失败: ${errText(e)}`);
       }
       syncBackendStartedAt(m);
     }
     const { lockedByOther } = await lockInfo();
-    if (m && !lockedByOther && typeof m.cleanupStale === 'function') {
+    // r250 第 2 轮:未取得单实例锁(含新近损坏锁等待后仍被占用)时不做残留清理,避免无锁状态清理其他实例的文件。
+    if (m && lockHeld && !lockedByOther && typeof m.cleanupStale === 'function') {
       try { await m.cleanupStale(); } catch (e) { logErr(`[cu-control] 启动清理残留运行时失败: ${errText(e)}`); }
     }
     try {

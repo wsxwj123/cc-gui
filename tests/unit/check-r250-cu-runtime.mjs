@@ -14,7 +14,7 @@ import os from 'node:os';
 import { join } from 'node:path';
 import {
   CuRuntimeManager, CuRuntimeError, RESTART_REASONS, acquireDirLock, checkSocketPathLength,
-  evaluateLockOwner, inspectDirLock, readLockFile, releaseDirLock,
+  evaluateLockOwner, inspectDirLock, readLockFile, releaseDirLock, runtimeLockedError,
   runtimeFilePaths, shortSessionId, socketPathFor,
 } from '../../server/computer-use/cu-runtime.js';
 
@@ -34,13 +34,18 @@ async function check(id, title, fn) {
 // 短路径临时目录(macOS 套接字路径须短于 104 字节)
 const base = mkdtempSync('/tmp/cu-rt-');
 const logFile = join(base, 'driver.log');
-process.env.CUA_FAKE_DRIVER_LOG = logFile;
+// r250 安全修复(第 2 轮):驱动环境不再透传 CUA_ 前缀键;假驱动的日志路径与行为开关由测试脚本直接
+// 写死在假驱动源码 / 同目录控制文件里(生产白名单不为此留键)。
+const ctlFile = join(base, 'driver-control.json');
+writeFileSync(ctlFile, '{}');
 const driverPath = join(base, 'fake-cua-driver');
 const FAKE_DRIVER = `#!/usr/bin/env node
 import fs from "node:fs";
 import net from "node:net";
 const args = process.argv.slice(2);
-const logFile = process.env.CUA_FAKE_DRIVER_LOG;
+const logFile = ${JSON.stringify(logFile)};
+const ctlFile = ${JSON.stringify(ctlFile)};
+const ctl = (() => { try { return JSON.parse(fs.readFileSync(ctlFile, "utf8")); } catch { return {}; } })();
 function log(event, extra) {
   if (!logFile) return;
   try { fs.appendFileSync(logFile, JSON.stringify(Object.assign({ event, pid: process.pid, t: Date.now() }, extra || {})) + "\\n"); } catch {}
@@ -56,13 +61,13 @@ if (args[0] === "serve") {
   const env = {};
   for (const k of Object.keys(process.env)) if (k.startsWith("CUA_")) env[k] = process.env[k];
   log("start", { argv: args, socket, socketExisted, env });
-  const ignoreTerm = process.env.CUA_FAKE_IGNORE_SIGTERM === "1";
+  const ignoreTerm = ctl.ignoreSigterm === true;
   process.on("SIGTERM", () => {
     log("sigterm", { ignored: ignoreTerm, socket });
     if (ignoreTerm) return;
     process.exit(143);
   });
-  if (process.env.CUA_FAKE_NO_LISTEN === "1") { setInterval(() => {}, 1000); } else {
+  if (ctl.noListen === true) { setInterval(() => {}, 1000); } else {
     const srv = net.createServer((c) => { c.on("error", () => {}); c.end(); });
     srv.on("error", (e) => { log("listen-error", { socket, message: e.message }); process.exit(2); });
     srv.listen(socket, () => log("listening", { socket }));
@@ -214,18 +219,45 @@ async function main() {
     assert.equal(rCleanup.release(), true);
     assert.equal(existsSync(lockPath), false);
 
-    // 损坏锁(无法解析)且 mtime 很新:先短等重读不立即删;多轮仍损坏才删后重试成功
+    // 新近损坏锁(年龄 < 2000ms,注入 now 固定在该文件的 mtime 附近):等待重读、总等待约 2000ms 后仍不足
+    // 且未变为有效锁 → 返回锁定,绝不删除(第 2 轮复审建议 5)。
     writeFileSync(lockPath, '{not-json');
     const slept = [];
+    const fixedNow = Date.now();
     const rNew = acquireDirLock({
       runtimeDir: rt, pid: 557, port: 8792, startedAt: iso, selfPid: 9999, isAlive: () => false,
-      sleep: (ms) => slept.push(ms),
+      now: () => fixedNow, sleep: (ms) => slept.push(ms),
     });
-    assert.equal(rNew.acquired, true);
-    assert.ok(slept.length >= 3, `mtime 很新的损坏锁应先短等重读,实际 sleep ${slept.length} 次`);
-    assert.ok(slept.every((ms) => ms === 50));
-    assert.equal(rNew.release(), true);
+    assert.equal(rNew.acquired, false, '新近损坏锁不得被删除后接管');
+    assert.equal(rNew.locked, true);
+    assert.equal(rNew.lock, null);
+    assert.ok(slept.length >= 1, '新近损坏锁应先等待重读');
+    assert.ok(slept.every((ms) => ms === 50), `等待步长应为 50ms: ${JSON.stringify(slept)}`);
+    const totalWaited = slept.reduce((a, b) => a + b, 0);
+    assert.ok(totalWaited > 0 && totalWaited <= 2050, `总等待不超过约 2000ms,实际 ${totalWaited}`);
+    assert.equal(existsSync(lockPath), true, '年龄不足的损坏锁不得被删除');
+    assert.equal(readFileSync(lockPath, 'utf8'), '{not-json', '锁文件内容保持原样');
+
+    // 等待期间若别的后端把锁写成有效锁:按有效锁继续处理(陈旧锁接管)
+    const sleptValid = [];
+    const rBecomesValid = acquireDirLock({
+      runtimeDir: rt, pid: 559, port: 8794, startedAt: iso, selfPid: 9999, isAlive: () => false,
+      now: () => fixedNow, sleep: (ms) => {
+        sleptValid.push(ms);
+        writeFileSync(lockPath, JSON.stringify({ pid: 999, port: 1, startedAt: iso }));
+      },
+    });
+    assert.equal(rBecomesValid.acquired, true, '等待期间锁变为有效且陈旧时应接管');
+    assert.equal(rBecomesValid.lock.pid, 559);
+    assert.equal(rBecomesValid.release(), true);
     assert.equal(existsSync(lockPath), false);
+
+    // 取锁失败(acquired:false, lock:null)经 runtimeLockedError 映射为 CU_RUNTIME_LOCKED
+    const corruptLockErr = runtimeLockedError(null);
+    assert.ok(corruptLockErr instanceof CuRuntimeError);
+    assert.equal(corruptLockErr.code, 'CU_RUNTIME_LOCKED');
+    assert.equal(corruptLockErr.lock, null);
+    assert.ok(corruptLockErr.message.includes('占用'));
 
     // 损坏锁年龄 ≥ 2000ms(注入 now):直接按损坏锁删除,不等待
     writeFileSync(lockPath, '{not-json');
@@ -390,7 +422,7 @@ async function main() {
   await check('R05', '就绪超时与启动失败:判 CU_RUNTIME_START_FAILED 并清理子进程、套接字与配套文件', async () => {
     const { mgr, rt } = makeManager({ getGrantsForSession: () => ({ grants: null }), readyTimeoutMs: 250, readyPollMs: 10 });
     const before = readEvents({ event: 'start' }).length;
-    process.env.CUA_FAKE_NO_LISTEN = '1';
+    writeFileSync(ctlFile, JSON.stringify({ noListen: true }));
     try {
       await assert.rejects(() => mgr.ensureRuntime('sess-timeout'), (e) => {
         assert.ok(e instanceof CuRuntimeError);
@@ -400,7 +432,7 @@ async function main() {
         return true;
       });
     } finally {
-      delete process.env.CUA_FAKE_NO_LISTEN;
+      writeFileSync(ctlFile, '{}');
     }
     const started = readEvents({ event: 'start' }).slice(before);
     assert.equal(started.length, 1);
@@ -672,7 +704,7 @@ async function main() {
     const { mgr } = makeManager({
       getGrantsForSession: () => ({ grants: null }), killTimeoutMs: 250, exitPollMs: 15,
     });
-    process.env.CUA_FAKE_IGNORE_SIGTERM = '1';
+    writeFileSync(ctlFile, JSON.stringify({ ignoreSigterm: true }));
     let desc;
     let elapsed = 0;
     try {
@@ -681,7 +713,7 @@ async function main() {
       await mgr.stopSession('sess-kill');
       elapsed = Date.now() - t0;
     } finally {
-      delete process.env.CUA_FAKE_IGNORE_SIGTERM;
+      writeFileSync(ctlFile, '{}');
     }
     assert.ok(elapsed >= 200, `应先等 SIGTERM 超时再 SIGKILL, elapsed=${elapsed}`);
     assert.equal(await waitDead(desc.pid), true);
@@ -784,9 +816,6 @@ try {
   for (const child of helpers) {
     try { child.kill('SIGKILL'); } catch { /* ignore */ }
   }
-  delete process.env.CUA_FAKE_DRIVER_LOG;
-  delete process.env.CUA_FAKE_IGNORE_SIGTERM;
-  delete process.env.CUA_FAKE_NO_LISTEN;
   try { rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
 }
 console.log(`\n${passed} passed, ${failed} failed`);

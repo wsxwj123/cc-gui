@@ -6,6 +6,7 @@ import { join, dirname, relative, sep, basename } from 'path';
 import { homedir } from 'os';
 import { stat, unlink } from 'fs/promises';
 import { checkWorkspacePath } from '../utils/safe-path.js';
+import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import { gitIn } from '../services/launch-gate.js';
 import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { listSubagentTranscripts } from '../services/subagent-usage.js';
@@ -336,6 +337,10 @@ router.get('/sessions/:sessionId/file-changes', async (req, res) => {
 async function assertSafePath(p) {
   const g = await checkWorkspacePath(p, { requireCanonical: true, legacy: true, mustExist: false });
   if (!g.ok) throw Object.assign(new Error(g.message), { status: g.status });
+  // r250 安全修复(第 2 轮建议 6):电脑操控运行目录整棵子树同样拒绝(与通用文件接口同一判定)。
+  if (isCuaRuntimePath(g.real)) {
+    throw Object.assign(new Error('该路径属于电脑操控运行目录,不提供访问'), { status: 403 });
+  }
   return g.lexical;
 }
 

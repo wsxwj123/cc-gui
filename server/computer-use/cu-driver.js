@@ -192,8 +192,9 @@ export async function resolveDriver(options = {}) {
 }
 
 // 驱动子进程只继承运行所需的最小环境(白名单,大小写不敏感):其它键(ANTHROPIC_*、SSH_AUTH_SOCK、
-// 云凭证、代理凭据、CCGUI_* 等)一律不传给第三方驱动。CUA_ 前缀的键原样透传(驱动配置/单测夹具),
-// 三个遥测/更新开关始终强制关闭。
+// 云凭证、代理凭据、CCGUI_* 以及全部 CUA_* 键)一律不传给第三方驱动 —— 启动环境里的
+// CUA_DRIVER_POLICY_FILE / CUA_DRIVER_CAPABILITY_MANIFEST_FILE 等不得顺手透传;三个遥测/更新开关
+// 始终强制关闭,serve/mcp 自己需要的 CUA_DRIVER_* 键由 buildServeEnv 显式追加。
 const DRIVER_BASE_ENV_KEYS = [
   'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TMP', 'TEMP',
   'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ',
@@ -205,22 +206,29 @@ const DRIVER_BASE_ENV_KEYS = [
 ];
 const DRIVER_BASE_ENV_LOWER = new Set(DRIVER_BASE_ENV_KEYS.map((k) => k.toLowerCase()));
 
-/** serve 与 mcp 共用的白名单环境变量(只保留基础键与 CUA_ 前缀键,三个遥测/更新开关强制关闭)。 */
-export function buildDriverBaseEnv(base = process.env) {
+/**
+ * serve 与 mcp 共用的白名单环境变量:只保留基础系统键白名单,三个遥测/更新开关强制关闭。
+ * extraEnv 仅供调用方(测试夹具)显式追加所需键,生产不传;三个遥测开关在最后写入,extraEnv 覆盖不了。
+ */
+export function buildDriverBaseEnv(base = process.env, extraEnv = null) {
   const out = {};
   if (base && typeof base === 'object') {
     for (const [k, v] of Object.entries(base)) {
       if (typeof v !== 'string') continue;
-      const lower = k.toLowerCase();
-      if (DRIVER_BASE_ENV_LOWER.has(lower) || lower.startsWith('cua_')) out[k] = v;
+      if (DRIVER_BASE_ENV_LOWER.has(k.toLowerCase())) out[k] = v;
+    }
+  }
+  if (extraEnv && typeof extraEnv === 'object') {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (typeof v === 'string') out[k] = v;
     }
   }
   return { ...out, ...DRIVER_TELEMETRY_ENV };
 }
 
 /** mcp 服务器配置的 env(INTERFACE §4:三个开关必须同时设置)。 */
-export function buildMcpEnv({ base = process.env } = {}) {
-  return buildDriverBaseEnv(base);
+export function buildMcpEnv({ base = process.env, extraEnv = null } = {}) {
+  return buildDriverBaseEnv(base, extraEnv);
 }
 
 /** 从 Info.plist 文本提取 CFBundleIdentifier;取不到或不合法返回 null。 */
@@ -274,8 +282,9 @@ export function buildServeEnv({
   infoPlistPath = null,
   execPath = process.execPath,
   platform = process.platform,
+  extraEnv = null,
 } = {}) {
-  const out = buildDriverBaseEnv(base);
+  const out = buildDriverBaseEnv(base, extraEnv);
   out.CUA_DRIVER_EMBEDDED = '1';
   out.CUA_DRIVER_HOST_BUNDLE_ID = hostId || hostBundleId({ execPath, platform, infoPlistPath });
   out.CUA_DRIVER_DISABLE_RUN_SCRIPT = '1';
