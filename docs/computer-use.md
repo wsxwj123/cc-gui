@@ -156,6 +156,7 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
 - 不在本运行时启动过、也未调用 `launch_app` 的既有应用，没有开放工具直接枚举其 pid/window；模型可先 `launch_app` 取得 `pid`、`window_id` 再读窗口/点击（E1 实测）。
 - `kill_app` 的「本运行时启动」证明绑定 MCP 会话；跨 MCP 连接或重启后可能返回 `foreign_process_termination_denied`。后端清理残留进程按 pid 文件直接发信号，不依赖 `kill_app`。
 - `mcp` 代理在无守护进程或套接字缺失时立即退出；卸载后已启动的代理保持存活、调用立即报错不挂起（E9 实测）。
+- 清单与策略按锁定的 0.76.7 工具表（`cu-tool-policy.js`）生成，运行时未读取驱动 `tools/list`：使用自备或版本不符的驱动时仅开放表中 41 个工具，策略未覆盖的新工具默认拒绝；若新版本给表内工具新增 `delivery_mode`、`scope` 或 `foreground_fallback` 参数，不保证被前台关闭策略约束（面板已显示版本不符警告）。
 - 授权文件与同用户进程不在防线内：直接修改 `grants.json` 可绕过面板凭证；禁止名单在读取与清单生成时仍会剔除禁止项。模型若有 Bash，可直接运行别的程序，不走 MCP 授权闸——这是既有边界。
 - macOS 的辅助功能/屏幕录制授权记在宿主 App 名下；外层签名变化或从终端/App 不同方式启动时，授权归属随之改变，需重新授权。
 - **Windows 待真机验证清单**（本机 macOS 未跑，以下项目不作已通过承诺，详见 `.devflow/r250-cu-embed-PLAN.md` §8 的 12 条）：

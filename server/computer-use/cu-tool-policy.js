@@ -3,9 +3,9 @@
 // 为什么集中一张表:INTERFACE §4 的 41 个开放工具、22 个 disallowedTools、41+2 个 allowedTools、清单
 // allow.tools 与前台关闭策略的规则必须同源,分处维护迟早出现「列在 allow 却被 policy deny」之类的漂移。
 //
-// 自备/更新驱动(版本不符仍允许使用):只开放表中同名工具,表中不开放或未知的新工具一律不开放;策略
-// 约束在快照表之外再叠一次驱动 tools/list 的 inputSchema(凡顶层含 delivery_mode/scope/foreground_fallback
-// 的开放工具都必须约束),防止新版本改了参数表后漏约束。
+// 自备/更新驱动(版本不符仍允许使用):只开放表中同名工具,表中不开放或未知的新工具一律不开放。
+// 清单与策略按锁定版本 0.76.7 的工具表生成,运行时未读取自备驱动的 tools/list;新版本若给表内工具
+// 新增 delivery_mode/scope/foreground_fallback 参数,策略不保证能约束(见 docs/computer-use.md 已知边界)。
 
 export const LOCKED_DRIVER_VERSION = '0.76.7';
 

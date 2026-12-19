@@ -177,7 +177,8 @@ export function generateManifestYaml(input) {
 
 /**
  * 生成策略模型:foreground=true 时全部开放工具放 allow.tools、无约束;false 时按 E5 实测 v2 约束生成规则。
- * inputSchemas 为可选驱动 tools/list 的 inputSchema(数组或映射),用于在快照表之外兜底约束新参数。
+ * inputSchemas 为可选驱动 tools/list 的 inputSchema(数组或映射),可在快照表之外约束新参数;
+ * 当前运行时未读取驱动 tools/list(见 docs/computer-use.md 的已知边界)。
  */
 export function buildPolicy({
   foreground = false,
