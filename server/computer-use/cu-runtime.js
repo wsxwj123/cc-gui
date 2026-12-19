@@ -12,11 +12,12 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync,
-  readlinkSync, renameSync, unlinkSync, writeFileSync, writeSync,
+  chmodSync, closeSync, existsSync, fsyncSync, linkSync, openSync, readFileSync, readdirSync,
+  readlinkSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { connect } from 'node:net';
 import { join, resolve as resolvePath } from 'node:path';
+import { ensureSafeDir } from './cu-common.js';
 import { RUNTIME_DIR, effectiveForeground, effectiveGrants, screenScopeGranted } from './cu-grants.js';
 import { generateManifestYaml, generatePolicyYaml } from './cu-manifest.js';
 import { buildServeEnv } from './cu-driver.js';
@@ -101,8 +102,8 @@ export function checkSocketPathLength(socketPath, platform = process.platform) {
 }
 
 export function ensureDirMode(dir, mode = 0o700) {
-  mkdirSync(dir, { recursive: true, mode });
-  try { chmodSync(dir, mode); } catch { /* Windows 等不支持 POSIX 权限的平台 */ }
+  // r250 安全修复:目录与父目录须是真实目录(非符号链接)、属主本人,权限收紧到 mode(见 cu-common.ensureSafeDir)。
+  ensureSafeDir(dir, mode);
 }
 
 function removeFileIfExists(file) {
@@ -313,6 +314,26 @@ export function inspectDirLock(runtimeDir, options = {}) {
  * 返回 {acquired:true, alreadyHeld, lock, release} 或 {acquired:false, locked:true, lock}。
  * 陈旧锁(锁主已死/pid 复用/损坏)会被清理后重试;被存活后端占有时不接管。
  */
+// 损坏锁(无法解析)的延迟删除参数:年龄达到阈值直接删;否则短等多轮重读仍损坏才删,
+// 避免删掉另一个后端刚创建/正在写入的锁。
+export const CORRUPT_LOCK_MIN_AGE_MS = 2000;
+const CORRUPT_LOCK_WAIT_MS = 50;
+const CORRUPT_LOCK_WAIT_ROUNDS = 3;
+const LINK_UNSUPPORTED_CODES = new Set(['EPERM', 'ENOSYS', 'EXDEV', 'ENOTSUP', 'EOPNOTSUPP']);
+
+function defaultLockSleep(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch { /* 不支持同步等待时跳过(极端环境) */ }
+}
+
+/**
+ * 获取单实例目录锁(目录 0700,文件 0600)。
+ * 原子发布:先在同目录写临时文件(JSON+换行、fsync、chmod 0600),再 linkSync 到 lock;
+ * linkSync 不可用的文件系统回退为 openSync('wx') 直接写。EEXIST 时读完整锁判断 own/alive/stale;
+ * 无法解析的损坏锁不立即删除:年龄不足先短等重读,多轮仍损坏才删。
+ * 返回 {acquired:true, alreadyHeld, lock, release} 或 {acquired:false, locked:true, lock}。
+ */
 export function acquireDirLock({
   runtimeDir = RUNTIME_DIR,
   pid = process.pid,
@@ -322,6 +343,8 @@ export function acquireDirLock({
   getStartTime = defaultGetProcessStartTime,
   selfPid = process.pid,
   startTimeToleranceMs = START_TIME_TOLERANCE_MS,
+  now = () => Date.now(),
+  sleep = defaultLockSleep,
 } = {}) {
   ensureDirMode(runtimeDir, 0o700);
   const lockPath = lockPathFor(runtimeDir);
@@ -330,53 +353,118 @@ export function acquireDirLock({
   const evalOpts = { selfPid, ownPid: lock.pid, isAlive, getStartTime, startTimeToleranceMs, lockPath };
   let lastLock = null;
 
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    let fd = null;
+  const publishAtomic = () => {
+    const tmp = `${lockPath}.${pid}.${randomBytes(6).toString('hex')}.tmp`;
+    let linked = false;
+    let linkError = null;
     try {
-      fd = openSync(lockPath, 'wx', 0o600);
+      const fd = openSync(tmp, 'wx', 0o600);
+      try {
+        writeSync(fd, text);
+        try { fsyncSync(fd); } catch { /* 不支持 fsync 的文件系统 */ }
+      } finally {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      try { chmodSync(tmp, 0o600); } catch { /* Windows */ }
+      try {
+        linkSync(tmp, lockPath);
+        linked = true;
+      } catch (e) {
+        if (e && LINK_UNSUPPORTED_CODES.has(e.code)) {
+          // 不支持硬链接的文件系统:回退旧的 O_EXCL 直接创建(旧路径竞态仅存于此类文件系统)。
+          let fd2 = null;
+          try {
+            fd2 = openSync(lockPath, 'wx', 0o600);
+            try {
+              writeSync(fd2, text);
+              try { fsyncSync(fd2); } catch { /* 同前 */ }
+            } catch (e2) {
+              try { closeSync(fd2); } catch { /* ignore */ }
+              try { unlinkSync(lockPath); } catch { /* ignore */ }
+              throw new CuRuntimeError('CU_WRITE_FAILED', `写运行时锁失败：${e2 && e2.message ? e2.message : e2}`, { cause: e2 });
+            }
+            try { closeSync(fd2); } catch { /* ignore */ }
+            try { chmodSync(lockPath, 0o600); } catch { /* Windows */ }
+            linked = true;
+          } catch (e2) {
+            if (e2 instanceof CuRuntimeError) throw e2;
+            if (e2 && e2.code === 'EEXIST') linkError = e2;
+            else throw new CuRuntimeError('CU_WRITE_FAILED', `写运行时锁失败：${e2 && e2.message ? e2.message : e2}`, { cause: e2 });
+          }
+        } else {
+          linkError = e;
+        }
+      }
     } catch (e) {
-      if (!e || e.code !== 'EEXIST') {
-        throw new CuRuntimeError('CU_WRITE_FAILED', `写运行时锁失败：${e && e.message ? e.message : e}`, { cause: e });
-      }
-      const current = readLockFile(runtimeDir);
-      if (!current.exists) continue; // 刚好被删,重试
-      if (!current.valid) {
-        removeFileIfExists(lockPath);
-        continue;
-      }
-      const owner = evaluateLockOwner(current.lock, evalOpts);
-      if (owner === 'own') {
-        const held = heldLocks.get(lockPath);
-        const owned = held ? held.lock : current.lock;
-        return {
-          acquired: true,
-          alreadyHeld: true,
-          lock: owned,
-          release: () => releaseDirLock(runtimeDir, owned),
-        };
-      }
-      if (owner === 'alive') {
-        lastLock = current.lock;
-        return { acquired: false, locked: true, lock: current.lock };
-      }
-      // 陈旧锁:删除后重试
-      try { unlinkSync(lockPath); } catch (e2) { if (!e2 || e2.code !== 'ENOENT') throw e2; }
-      continue;
+      if (e instanceof CuRuntimeError) throw e;
+      throw new CuRuntimeError('CU_WRITE_FAILED', `写运行时锁失败：${e && e.message ? e.message : e}`, { cause: e });
+    } finally {
+      try { unlinkSync(tmp); } catch { /* 已清理或未创建 */ }
     }
-    try {
-      writeSync(fd, text);
-      try { fsyncSync(fd); } catch { /* 不支持 fsync 的文件系统 */ }
-    } catch (e) {
-      try { closeSync(fd); } catch { /* ignore */ }
-      try { unlinkSync(lockPath); } catch { /* ignore */ }
+    return { linked, linkError };
+  };
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const { linked, linkError } = publishAtomic();
+    if (linked) {
+      heldLocks.set(lockPath, { lock, runtimeDir });
+      installExitHook();
+      const release = () => releaseDirLock(runtimeDir, lock);
+      return { acquired: true, alreadyHeld: false, lock, release };
+    }
+    if (!linkError || linkError.code !== 'EEXIST') {
+      const e = linkError;
       throw new CuRuntimeError('CU_WRITE_FAILED', `写运行时锁失败：${e && e.message ? e.message : e}`, { cause: e });
     }
-    try { closeSync(fd); } catch { /* ignore */ }
-    try { chmodSync(lockPath, 0o600); } catch { /* Windows */ }
-    heldLocks.set(lockPath, { lock, runtimeDir });
-    installExitHook();
-    const release = () => releaseDirLock(runtimeDir, lock);
-    return { acquired: true, alreadyHeld: false, lock, release };
+    const current = readLockFile(runtimeDir);
+    if (!current.exists) continue; // 刚好被删,重试
+    if (!current.valid) {
+      let cleared = false;
+      for (let w = 0; w < CORRUPT_LOCK_WAIT_ROUNDS; w += 1) {
+        let mtimeMs = null;
+        try {
+          mtimeMs = statSync(lockPath).mtimeMs;
+        } catch (e) {
+          if (e && e.code === 'ENOENT') { cleared = true; break; }
+          mtimeMs = null;
+        }
+        const age = mtimeMs === null ? CORRUPT_LOCK_MIN_AGE_MS : now() - mtimeMs;
+        if (age >= CORRUPT_LOCK_MIN_AGE_MS) {
+          try { unlinkSync(lockPath); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+          cleared = true;
+          break;
+        }
+        sleep(CORRUPT_LOCK_WAIT_MS);
+        const reread = readLockFile(runtimeDir);
+        if (!reread.exists) { cleared = true; break; }
+        if (reread.valid) break; // 已写成有效锁:下一轮按有效锁处理
+      }
+      if (cleared) continue;
+      // 多轮重读仍损坏:删除后重试
+      const reread = readLockFile(runtimeDir);
+      if (reread.exists && !reread.valid) {
+        try { unlinkSync(lockPath); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+      }
+      continue;
+    }
+    const owner = evaluateLockOwner(current.lock, evalOpts);
+    if (owner === 'own') {
+      const held = heldLocks.get(lockPath);
+      const owned = held ? held.lock : current.lock;
+      return {
+        acquired: true,
+        alreadyHeld: true,
+        lock: owned,
+        release: () => releaseDirLock(runtimeDir, owned),
+      };
+    }
+    if (owner === 'alive') {
+      lastLock = current.lock;
+      return { acquired: false, locked: true, lock: current.lock };
+    }
+    // 陈旧锁:删除后重试
+    try { unlinkSync(lockPath); } catch (e2) { if (!e2 || e2.code !== 'ENOENT') throw e2; }
+    continue;
   }
   if (lastLock) return { acquired: false, locked: true, lock: lastLock };
   throw new CuRuntimeError('CU_WRITE_FAILED', '写运行时锁失败：多次重试仍被占用。');

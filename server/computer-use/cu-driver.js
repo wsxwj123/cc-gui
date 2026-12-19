@@ -191,12 +191,28 @@ export async function resolveDriver(options = {}) {
   return null;
 }
 
-/** serve 与 mcp 共用的关闭遥测/更新检查环境变量(含 base 继承)。 */
+// 驱动子进程只继承运行所需的最小环境(白名单,大小写不敏感):其它键(ANTHROPIC_*、SSH_AUTH_SOCK、
+// 云凭证、代理凭据、CCGUI_* 等)一律不传给第三方驱动。CUA_ 前缀的键原样透传(驱动配置/单测夹具),
+// 三个遥测/更新开关始终强制关闭。
+const DRIVER_BASE_ENV_KEYS = [
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TMP', 'TEMP',
+  'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ',
+  'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE', 'DBUS_SESSION_BUS_ADDRESS',
+  'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'USERNAME',
+  'SystemRoot', 'windir', 'SystemDrive', 'ComSpec', 'PATHEXT',
+  'APPDATA', 'LOCALAPPDATA', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)',
+  'CommonProgramFiles', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS',
+];
+const DRIVER_BASE_ENV_LOWER = new Set(DRIVER_BASE_ENV_KEYS.map((k) => k.toLowerCase()));
+
+/** serve 与 mcp 共用的白名单环境变量(只保留基础键与 CUA_ 前缀键,三个遥测/更新开关强制关闭)。 */
 export function buildDriverBaseEnv(base = process.env) {
   const out = {};
   if (base && typeof base === 'object') {
     for (const [k, v] of Object.entries(base)) {
-      if (typeof v === 'string') out[k] = v;
+      if (typeof v !== 'string') continue;
+      const lower = k.toLowerCase();
+      if (DRIVER_BASE_ENV_LOWER.has(lower) || lower.startsWith('cua_')) out[k] = v;
     }
   }
   return { ...out, ...DRIVER_TELEMETRY_ENV };

@@ -34,13 +34,13 @@ async function check(id, title, fn) {
 // 短路径临时目录(macOS 套接字路径须短于 104 字节)
 const base = mkdtempSync('/tmp/cu-rt-');
 const logFile = join(base, 'driver.log');
-process.env.FAKE_DRIVER_LOG = logFile;
+process.env.CUA_FAKE_DRIVER_LOG = logFile;
 const driverPath = join(base, 'fake-cua-driver');
 const FAKE_DRIVER = `#!/usr/bin/env node
 import fs from "node:fs";
 import net from "node:net";
 const args = process.argv.slice(2);
-const logFile = process.env.FAKE_DRIVER_LOG;
+const logFile = process.env.CUA_FAKE_DRIVER_LOG;
 function log(event, extra) {
   if (!logFile) return;
   try { fs.appendFileSync(logFile, JSON.stringify(Object.assign({ event, pid: process.pid, t: Date.now() }, extra || {})) + "\\n"); } catch {}
@@ -56,13 +56,13 @@ if (args[0] === "serve") {
   const env = {};
   for (const k of Object.keys(process.env)) if (k.startsWith("CUA_")) env[k] = process.env[k];
   log("start", { argv: args, socket, socketExisted, env });
-  const ignoreTerm = process.env.FAKE_IGNORE_SIGTERM === "1";
+  const ignoreTerm = process.env.CUA_FAKE_IGNORE_SIGTERM === "1";
   process.on("SIGTERM", () => {
     log("sigterm", { ignored: ignoreTerm, socket });
     if (ignoreTerm) return;
     process.exit(143);
   });
-  if (process.env.FAKE_NO_LISTEN === "1") { setInterval(() => {}, 1000); } else {
+  if (process.env.CUA_FAKE_NO_LISTEN === "1") { setInterval(() => {}, 1000); } else {
     const srv = net.createServer((c) => { c.on("error", () => {}); c.end(); });
     srv.on("error", (e) => { log("listen-error", { socket, message: e.message }); process.exit(2); });
     srv.listen(socket, () => log("listening", { socket }));
@@ -205,6 +205,39 @@ async function main() {
     assert.equal(r5.lock.pid, 555);
     releaseDirLock(rt, r4.lock);
     assert.equal(existsSync(lockPath), false);
+
+    // r250 安全修复:原子落锁(临时文件写满后 linkSync 发布)不残留临时文件
+    const rCleanup = acquireDirLock({ runtimeDir: rt, pid: 556, port: 8791, startedAt: iso, isAlive: () => true });
+    assert.equal(rCleanup.acquired, true);
+    assert.deepEqual(readdirSync(rt).filter((f) => f.endsWith('.tmp')), [], '残留临时文件不得留在 runtimeDir');
+    assert.equal(statSync(lockPath).mode & 0o777, 0o600, '新写出的锁权限 0600');
+    assert.equal(rCleanup.release(), true);
+    assert.equal(existsSync(lockPath), false);
+
+    // 损坏锁(无法解析)且 mtime 很新:先短等重读不立即删;多轮仍损坏才删后重试成功
+    writeFileSync(lockPath, '{not-json');
+    const slept = [];
+    const rNew = acquireDirLock({
+      runtimeDir: rt, pid: 557, port: 8792, startedAt: iso, selfPid: 9999, isAlive: () => false,
+      sleep: (ms) => slept.push(ms),
+    });
+    assert.equal(rNew.acquired, true);
+    assert.ok(slept.length >= 3, `mtime 很新的损坏锁应先短等重读,实际 sleep ${slept.length} 次`);
+    assert.ok(slept.every((ms) => ms === 50));
+    assert.equal(rNew.release(), true);
+    assert.equal(existsSync(lockPath), false);
+
+    // 损坏锁年龄 ≥ 2000ms(注入 now):直接按损坏锁删除,不等待
+    writeFileSync(lockPath, '{not-json');
+    const sleptOld = [];
+    const rOld = acquireDirLock({
+      runtimeDir: rt, pid: 558, port: 8793, startedAt: iso, selfPid: 9999, isAlive: () => false,
+      now: () => Date.now() + 60000, sleep: (ms) => sleptOld.push(ms),
+    });
+    assert.equal(rOld.acquired, true);
+    assert.equal(sleptOld.length, 0, '年龄足够的损坏锁不等待,直接删除重试');
+    assert.equal(rOld.release(), true);
+    assert.deepEqual(readdirSync(rt).filter((f) => f.endsWith('.tmp')), []);
 
     // 被其他存活后端占用:管理器拒绝所有运行时操作
     const lockRt = freshRt();
@@ -357,7 +390,7 @@ async function main() {
   await check('R05', '就绪超时与启动失败:判 CU_RUNTIME_START_FAILED 并清理子进程、套接字与配套文件', async () => {
     const { mgr, rt } = makeManager({ getGrantsForSession: () => ({ grants: null }), readyTimeoutMs: 250, readyPollMs: 10 });
     const before = readEvents({ event: 'start' }).length;
-    process.env.FAKE_NO_LISTEN = '1';
+    process.env.CUA_FAKE_NO_LISTEN = '1';
     try {
       await assert.rejects(() => mgr.ensureRuntime('sess-timeout'), (e) => {
         assert.ok(e instanceof CuRuntimeError);
@@ -367,7 +400,7 @@ async function main() {
         return true;
       });
     } finally {
-      delete process.env.FAKE_NO_LISTEN;
+      delete process.env.CUA_FAKE_NO_LISTEN;
     }
     const started = readEvents({ event: 'start' }).slice(before);
     assert.equal(started.length, 1);
@@ -639,7 +672,7 @@ async function main() {
     const { mgr } = makeManager({
       getGrantsForSession: () => ({ grants: null }), killTimeoutMs: 250, exitPollMs: 15,
     });
-    process.env.FAKE_IGNORE_SIGTERM = '1';
+    process.env.CUA_FAKE_IGNORE_SIGTERM = '1';
     let desc;
     let elapsed = 0;
     try {
@@ -648,7 +681,7 @@ async function main() {
       await mgr.stopSession('sess-kill');
       elapsed = Date.now() - t0;
     } finally {
-      delete process.env.FAKE_IGNORE_SIGTERM;
+      delete process.env.CUA_FAKE_IGNORE_SIGTERM;
     }
     assert.ok(elapsed >= 200, `应先等 SIGTERM 超时再 SIGKILL, elapsed=${elapsed}`);
     assert.equal(await waitDead(desc.pid), true);
@@ -751,9 +784,9 @@ try {
   for (const child of helpers) {
     try { child.kill('SIGKILL'); } catch { /* ignore */ }
   }
-  delete process.env.FAKE_DRIVER_LOG;
-  delete process.env.FAKE_IGNORE_SIGTERM;
-  delete process.env.FAKE_NO_LISTEN;
+  delete process.env.CUA_FAKE_DRIVER_LOG;
+  delete process.env.CUA_FAKE_IGNORE_SIGTERM;
+  delete process.env.CUA_FAKE_NO_LISTEN;
   try { rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
 }
 console.log(`\n${passed} passed, ${failed} failed`);

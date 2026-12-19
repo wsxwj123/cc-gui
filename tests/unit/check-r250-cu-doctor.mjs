@@ -38,7 +38,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 const argv = process.argv.slice(2);
 const argOf = (n) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : undefined; };
-const rec = (o) => { try { if (process.env.FAKE_RECORD) fs.appendFileSync(process.env.FAKE_RECORD, JSON.stringify({ argv, ...o }) + '\\n'); } catch {} };
+const rec = (o) => { try { if (process.env.CUA_FAKE_RECORD) fs.appendFileSync(process.env.CUA_FAKE_RECORD, JSON.stringify({ argv, ...o }) + '\\n'); } catch {} };
 rec({ kind: argv[0], env: { t: process.env.CUA_TELEMETRY_ENABLED, r: process.env.CUA_DRIVER_RS_TELEMETRY_ENABLED, u: process.env.CUA_DRIVER_RS_UPDATE_CHECK, e: process.env.CUA_DRIVER_EMBEDDED } });
 if (argv[0] === 'serve') {
   const sock = argOf('--socket');
@@ -62,7 +62,7 @@ if (argv[0] === 'mcp') {
       if (m.id === undefined) continue;
       if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'fake', version: '1' } } });
       else if (m.method === 'tools/call') {
-        const mode = process.env.FAKE_PROBE_MODE || 'json';
+        const mode = process.env.CUA_FAKE_PROBE_MODE || 'json';
         if (mode === 'text') send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'FAKE_DRIVER_TOOL_OK' }], isError: false } });
         else if (mode === 'error') send({ jsonrpc: '2.0', id: m.id, result: { isError: true, content: [{ type: 'text', text: 'denied' }] } });
         else if (mode === 'nested') send({ jsonrpc: '2.0', id: m.id, result: { structuredContent: { accessibility: false, screen_recording: false, source: { responsible_bundle_id: 'com.apple.Terminal', responsible_executable: '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal' } } } });
@@ -76,7 +76,7 @@ if (argv[0] === 'mcp') {
 }
 `);
 chmodSync(FAKE, 0o755);
-const MODE_ENV = (mode, recFile) => ({ ...process.env, FAKE_PROBE_MODE: mode || '', FAKE_RECORD: recFile || '' });
+const MODE_ENV = (mode, recFile) => ({ ...process.env, CUA_FAKE_PROBE_MODE: mode || '', CUA_FAKE_RECORD: recFile || '' });
 
 await check('P1', 'appNameFromExecutable:取最内层 *.app 名字(去 .app)', async () => {
   assert.equal(doc.appNameFromExecutable('/Applications/CC-GUI.app/Contents/MacOS/claude-gui'), 'CC-GUI');

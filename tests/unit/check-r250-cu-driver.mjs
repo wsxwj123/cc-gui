@@ -175,18 +175,41 @@ async function main() {
     assert.equal(win.source, 'repo');
   });
 
-  await check('D07', '环境变量构造:serve 含三个遥测/更新开关、EMBEDDED、HOST_BUNDLE_ID、DISABLE_RUN_SCRIPT、POLICY_FILE;mcp 只带三个开关', () => {
-    const mcp = buildMcpEnv({ base: { EXISTING: 'yes' } });
-    assert.equal(mcp.EXISTING, 'yes');
+  await check('D07', '环境变量构造:白名单只留基础键与 CUA_ 前缀键,三个遥测/更新开关恒为关闭;serve 追加 EMBEDDED/HOST_BUNDLE_ID/DISABLE_RUN_SCRIPT/POLICY_FILE', () => {
+    const baseEnv = buildDriverBaseEnv({
+      PATH: '/bin', HOME: '/h', Path: '/p', USER: 'u', LANG: 'zh_CN.UTF-8', APPDATA: 'C:\\AppData',
+      CUA_FOO: '1', cua_bar: '2', CUA_TELEMETRY_ENABLED: '1',
+      EXISTING: 'yes', A: '1', ANTHROPIC_API_KEY: 'k', SSH_AUTH_SOCK: '/s.sock', AWS_SECRET_ACCESS_KEY: 'x',
+      CCGUI_CUA_DRIVER: '/x', HTTPS_PROXY: 'http://proxy',
+    });
+    assert.equal(baseEnv.PATH, '/bin');
+    assert.equal(baseEnv.HOME, '/h');
+    assert.equal(baseEnv.Path, '/p', '大小写不敏感匹配,保留原键名');
+    assert.equal(baseEnv.USER, 'u');
+    assert.equal(baseEnv.LANG, 'zh_CN.UTF-8');
+    assert.equal(baseEnv.APPDATA, 'C:\\AppData');
+    assert.equal(baseEnv.CUA_FOO, '1');
+    assert.equal(baseEnv.cua_bar, '2');
+    for (const k of ['EXISTING', 'A', 'ANTHROPIC_API_KEY', 'SSH_AUTH_SOCK', 'AWS_SECRET_ACCESS_KEY', 'CCGUI_CUA_DRIVER', 'HTTPS_PROXY']) {
+      assert.equal(baseEnv[k], undefined, `${k} 不应继承给驱动子进程`);
+    }
+    assert.equal(baseEnv.CUA_TELEMETRY_ENABLED, '0', '三个遥测/更新开关始终强制关闭');
+    assert.equal(baseEnv.CUA_DRIVER_RS_TELEMETRY_ENABLED, '0');
+    assert.equal(baseEnv.CUA_DRIVER_RS_UPDATE_CHECK, '0');
+    const mcp = buildMcpEnv({ base: { EXISTING: 'yes', PATH: '/bin', CUA_FAKE: '1' } });
+    assert.equal(mcp.EXISTING, undefined);
+    assert.equal(mcp.PATH, '/bin');
+    assert.equal(mcp.CUA_FAKE, '1');
     assert.equal(mcp.CUA_TELEMETRY_ENABLED, '0');
     assert.equal(mcp.CUA_DRIVER_RS_TELEMETRY_ENABLED, '0');
     assert.equal(mcp.CUA_DRIVER_RS_UPDATE_CHECK, '0');
     assert.equal(mcp.CUA_DRIVER_EMBEDDED, undefined);
     assert.equal(mcp.CUA_DRIVER_POLICY_FILE, undefined);
     const serve = buildServeEnv({
-      policyFile: '/tmp/p.yaml', hostBundleId: 'com.example.host', base: { PATH: '/bin' }, platform: 'darwin',
+      policyFile: '/tmp/p.yaml', hostBundleId: 'com.example.host', base: { PATH: '/bin', SECRET: 'no' }, platform: 'darwin',
     });
     assert.equal(serve.PATH, '/bin');
+    assert.equal(serve.SECRET, undefined);
     assert.equal(serve.CUA_TELEMETRY_ENABLED, '0');
     assert.equal(serve.CUA_DRIVER_RS_TELEMETRY_ENABLED, '0');
     assert.equal(serve.CUA_DRIVER_RS_UPDATE_CHECK, '0');
@@ -197,7 +220,6 @@ async function main() {
     const dflt = buildServeEnv({ base: {}, platform: 'darwin' });
     assert.equal(dflt.CUA_DRIVER_HOST_BUNDLE_ID, HOST_BUNDLE_ID_DEFAULT);
     assert.equal(dflt.CUA_DRIVER_POLICY_FILE, undefined);
-    assert.ok(buildDriverBaseEnv({ A: '1' }).A === '1');
   });
 
   await check('D08', '宿主 bundle id:从 Info.plist 解析,取不到或非法退回 com.claudegui.desktop', () => {
