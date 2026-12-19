@@ -136,20 +136,20 @@ export function MarketPanel() {
             </button>
           )}
         </div>
-        <div role="tablist" aria-label="扩展市场分类" className="flex items-center gap-0.5 border-b border-canvas-deep -mx-4 px-4">
+        <div role="tablist" aria-label="扩展市场分类" className="flex flex-wrap items-center gap-x-0.5 gap-y-1 border-b border-canvas-deep -mx-4 px-4">
           {MARKET_TABS.map((t) => (
             <button key={t.id} role="tab" aria-selected={tab === t.id} data-testid="ext-market-tab" data-tab={t.id}
               onClick={() => setTab(t.id)}
-              className={`flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-body transition-colors border-b-2 -mb-px ${
+              className={`flex items-center gap-1 px-2 py-1.5 text-[11px] font-body transition-colors border-b-2 -mb-px shrink-0 whitespace-nowrap ${
                 tab === t.id ? 'border-accent text-ink font-medium' : 'border-transparent text-ink-muted hover:text-ink'}`}>
-              <t.icon size={11} />{t.label}
+              <t.icon size={11} className="shrink-0" />{t.label}
             </button>
           ))}
           {/* r74 分工互链:市场只管发现,已装的三态/启停/OAuth 在原面板。跳转走既有
               cgui:open-panel 事件(r16-2),技能→skills 面板,插件/MCP→工具面板。 */}
           <button data-testid="ext-market-manage-link"
             onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-panel', { detail: { id: tab === 'skills' ? 'skills' : 'mcp' } }))}
-            className="ml-auto text-[10px] text-ink-faint hover:text-accent font-body shrink-0">
+            className="ml-auto text-[10px] text-ink-faint hover:text-accent font-body shrink-0 whitespace-nowrap py-1">
             管理已装 →
           </button>
         </div>
@@ -245,8 +245,8 @@ export function MarketPanel() {
             {mcpView.map((it) => (
               <div key={it.name} data-testid="mcp-market-row" style={ROW_CV}
                 className="bg-canvas-warm border border-canvas-deep rounded-lg p-3">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-medium text-ink font-body truncate flex-1" title={it.name}>{it.id || it.name}</span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-xs font-medium text-ink font-body truncate min-w-0 flex-1" title={it.name}>{it.id || it.name}</span>
                   <span className="shrink-0 text-[9px] px-1 py-px bg-canvas-deep text-ink-faint rounded font-body" data-testid="mcp-row-kind">
                     {KIND_LABELS[it.kind] || it.kind}
                   </span>
@@ -265,8 +265,8 @@ export function MarketPanel() {
                   // 本就拦 target=_blank,裸链接在装机版是死链(判官 r73 建议级)。
                   <a href={it.repository} target="_blank" rel="noreferrer"
                     onClick={(e) => { e.preventDefault(); openExternalUrl(it.repository); }}
-                    className="inline-flex items-center gap-1 text-[10px] text-ink-faint hover:text-accent font-mono mt-1">
-                    <ExternalLink size={10} />{it.repository}
+                    className="inline-flex items-center gap-1 text-[10px] text-ink-faint hover:text-accent font-mono mt-1 max-w-full truncate">
+                    <ExternalLink size={10} className="shrink-0" /><span className="truncate">{it.repository}</span>
                   </a>
                 )}
               </div>

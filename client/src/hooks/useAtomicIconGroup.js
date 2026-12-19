@@ -35,11 +35,13 @@ export function useAtomicIconGroup(containerRef, deps = [], options = {}) {
     const availEl = availRef?.current || groupEl;
     if (!groupEl || !availEl) return undefined;
 
+    let measuring = false;
     const measureNaturalWidth = () => {
       if (typeof minTextWidth === 'number') {
         naturalWidthRef.current = minTextWidth;
         return minTextWidth;
       }
+      measuring = true;
       const hadClass = groupEl.classList.contains('group-icon-only');
       if (hadClass) groupEl.classList.remove('group-icon-only');
       // 测量子项图文态的真实不换行总宽（含 flex gap）
@@ -61,11 +63,13 @@ export function useAtomicIconGroup(containerRef, deps = [], options = {}) {
         needed = Math.max(needed, Math.ceil(sum));
       }
       if (hadClass) groupEl.classList.add('group-icon-only');
+      measuring = false;
       naturalWidthRef.current = needed;
       return needed;
     };
 
     const evaluate = (remeasure = false) => {
+      if (measuring) return;
       const avail = Math.max(0, availEl.clientWidth - reservePx);
       if (avail <= 0) return;
       const needed = (remeasure || naturalWidthRef.current <= 0)
@@ -82,7 +86,7 @@ export function useAtomicIconGroup(containerRef, deps = [], options = {}) {
     };
 
     evaluate(true);
-    const ro = new ResizeObserver(() => evaluate(false));
+    const ro = new ResizeObserver(() => evaluate(true));
     ro.observe(availEl);
     if (availEl !== groupEl) ro.observe(groupEl);
     return () => ro.disconnect();
@@ -119,8 +123,10 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
     if (!header || !leftEl || !modelEl || !sysEl) return undefined;
 
     const els = { left: leftEl, model: modelEl, sys: sysEl };
+    let measuring = false;
 
     const measureAll = () => {
+      measuring = true;
       const saved = {
         left: leftEl.classList.contains('group-icon-only'),
         model: modelEl.classList.contains('group-icon-only'),
@@ -144,13 +150,15 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
       for (const k of ['left', 'model', 'sys']) {
         els[k].classList.toggle('group-icon-only', saved[k]);
       }
+      measuring = false;
       widthsRef.current = { text, icon };
     };
 
-    const evaluate = (remeasure = false) => {
+    const evaluate = () => {
+      if (measuring) return;
       const avail = header.clientWidth - gapBudget;
       if (avail <= 0) return;
-      if (remeasure || widthsRef.current.text.model <= 0) measureAll();
+      measureAll();
       const { text, icon } = widthsRef.current;
       const cur = stateRef.current;
 
@@ -176,9 +184,12 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
       }
     };
 
-    evaluate(true);
-    const ro = new ResizeObserver(() => evaluate(false));
+    evaluate();
+    const ro = new ResizeObserver(() => evaluate());
     ro.observe(header);
+    ro.observe(leftEl);
+    ro.observe(modelEl);
+    ro.observe(sysEl);
     return () => ro.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hysteresis, gapBudget, ...deps]);

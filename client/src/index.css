@@ -1516,10 +1516,12 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 }
 .group-icon-only button {
   gap: 0 !important;
+  padding-left: 6px !important;
+  padding-right: 6px !important;
 }
 .group-icon-only .cgui-atomic-btn {
-  padding-left: 7px !important;
-  padding-right: 7px !important;
+  padding-left: 6px !important;
+  padding-right: 6px !important;
 }
 .group-icon-only .cgui-rail-item {
   justify-content: center !important;
