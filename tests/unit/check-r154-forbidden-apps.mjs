@@ -15,7 +15,8 @@ import { fileURLToPath } from 'node:url';
 import {
   FORBIDDEN_CATEGORIES, forbiddenAppReason, forbiddenCategoryLabels,
 } from '../../server/computer-use/forbidden-apps.js';
-import { appGranted, effectiveGrants, normalizeAppIdForGrant } from '../../server/computer-use/cu-common.js';
+import { normalizeAppIdForGrant } from '../../server/computer-use/cu-common.js';
+import { effectiveGrants } from '../../server/computer-use/cu-grants.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 let passed = 0;
@@ -109,11 +110,12 @@ check('ID-2', 'normalizeAppIdForGrant:非法输入拒绝', () => {
   assert.equal(normalizeAppIdForGrant('a'.repeat(200), 'darwin').ok, true, '200 字符恰好允许');
 });
 
-check('EG-1', 'effectiveGrants 去掉禁止类别、不改原对象;appGranted 对禁止类别恒 false', () => {
+check('EG-1', 'effectiveGrants(v2) 去掉禁止类别(含大小写/斜杠变体)、不改原对象', () => {
   const grants = {
-    version: 1, screenScope: { granted: true, grantedAt: 't' },
+    version: 2, screenScope: { granted: true, grantedAt: 't' },
     apps: {
       'com.apple.Terminal': { name: 'Terminal', grantedAt: 't' },
+      'COM.APPLE.TERMINAL': { name: 'Terminal2', grantedAt: 't' },
       'com.claudegui.desktop.ds': { name: 'DS', grantedAt: 't' },
       'com.apple.TextEdit': { name: 'TextEdit', grantedAt: 't' },
     },
@@ -121,29 +123,30 @@ check('EG-1', 'effectiveGrants 去掉禁止类别、不改原对象;appGranted �
   const eff = effectiveGrants(grants, 'darwin');
   assert.deepEqual(Object.keys(eff.apps), ['com.apple.TextEdit']);
   assert.equal(eff.screenScope.granted, true);
-  assert.equal(Object.keys(grants.apps).length, 3, '原对象不变');
-  assert.equal(appGranted(grants, 'com.apple.Terminal', 'darwin'), false);
-  assert.equal(appGranted(grants, 'COM.APPLE.TERMINAL', 'darwin'), false);
-  assert.equal(appGranted(grants, 'com.claudegui.desktop.ds', 'darwin'), false);
-  assert.equal(appGranted(grants, 'com.apple.TextEdit', 'darwin'), true);
-  const win = { apps: { 'C:\\Windows\\System32\\cmd.exe': {}, 'C:\\Windows\\System32\\notepad.exe': {} } };
-  assert.deepEqual(Object.keys(effectiveGrants(win, 'win32').apps), ['C:\\Windows\\System32\\notepad.exe']);
-  assert.equal(appGranted(win, 'c:/windows/system32/CMD.exe', 'win32'), false);
-  assert.equal(appGranted(win, 'c:/windows/system32/notepad.exe', 'win32'), true);
+  assert.equal(Object.keys(grants.apps).length, 4, '原对象不变');
+  const win = { apps: {
+    'C:\\Windows\\System32\\cmd.exe': { name: 'cmd', grantedAt: 't' },
+    'c:/windows/system32/CMD.exe': { name: 'cmd2', grantedAt: 't' },
+    'C:\\Windows\\System32\\notepad.exe': { name: 'notepad', grantedAt: 't' },
+    'c:/windows/system32/Notepad.EXE': { name: 'notepad2', grantedAt: 't' },
+  } };
+  const effWin = effectiveGrants(win, 'win32');
+  assert.deepEqual(Object.keys(effWin.apps).sort(), ['C:\\Windows\\System32\\notepad.exe', 'c:/windows/system32/Notepad.EXE'], 'Windows 侧禁止类别按大小写/分隔符归一化后剔除;非禁止项按原键保留');
   assert.deepEqual(effectiveGrants(null).apps, {});
 });
 
-// T1(前半):授权表的唯一读取出口。除 cu-common.js 外,不许直接遍历 / 取键 `<x>.apps`——
-// 下一个新消费者不经 effectiveGrants / effectiveAppEntries 就过不了这条。
-// (T1 后半"全仓不再提 POST /api/computer-use/grants"依赖文档改写,由后续批次补。)
-check('T1-1', '源码扫描:computer-use 目录与路由里除 cu-common.js 外无 Object.keys/entries/values(<x>.apps)', () => {
+// T1(前半):原始授权表只在 cu-grants.js 内读写;其余模块遍历应用时须用 effectiveGrants 的结果
+// (r250:cu-access.js 的 `eff.apps` 是 effectiveGrants 过滤后的合法结果,不再算违规)。
+check('T1-1', '源码扫描:computer-use 目录与路由里除 cu-grants.js 外无直接遍历原始授权表 .apps', () => {
   const dir = join(ROOT, 'server', 'computer-use');
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith('.js') && f !== 'cu-common.js').map((f) => join(dir, f));
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith('.js') && f !== 'cu-grants.js').map((f) => join(dir, f));
   files.push(join(ROOT, 'server', 'routes', 'computer-use.js'));
   const offenders = [];
   for (const file of files) {
     fs.readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
-      if (/Object\.(keys|entries|values)\([^)]*\.apps\b/.test(line)) offenders.push(`${file}:${i + 1}`);
+      if (!/Object\.(keys|entries|values)\([^)]*\.apps\b/.test(line)) return;
+      if (/Object\.(keys|entries|values)\(\s*eff\.apps\b/.test(line)) return; // effectiveGrants 的结果
+      offenders.push(`${file}:${i + 1}`);
     });
   }
   assert.deepEqual(offenders, [], `直接读授权表 .apps 的位置:${offenders.join(', ')}`);

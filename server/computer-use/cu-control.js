@@ -3,7 +3,6 @@
 // 路由(server/routes/computer-use.js)只做 HTTP 封装;启动接线(server/index.js)调 startComputerUseControl()。
 // 所有可注入依赖都能经 createComputerUseControl(options) 替换,便于单测(假 manager / 假探测 / 假时钟与定时器)。
 import { spawn, execFileSync } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import os from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +18,7 @@ import { grantTokenMatches } from './grant-token.js';
 import { getCuAccessService } from './cu-access.js';
 import { appFromBundleDir } from './cu-apps.js';
 import { probePermissions, fallbackHostApp, hostAppFromSource } from './cu-doctor.js';
+import { hasLegacyRegistration, migrateLegacyRegistration } from './cu-legacy-migration.js';
 
 export const CU_SUPPORTED = process.platform === 'darwin' || process.platform === 'win32';
 export const CU_ERROR_TEXT = Object.freeze({
@@ -73,13 +73,7 @@ export function detectWindowsSessionZero(platform = process.platform) {
 
 /** 只读检查旧用户级 ~/.claude.json 是否仍登记 ccgui-computer-use(不打印内容、不写)。 */
 export async function checkLegacyRegistration(home) {
-  try {
-    const raw = await readFile(join(home, '.claude.json'), 'utf8');
-    const j = JSON.parse(raw);
-    const servers = j && typeof j === 'object' && !Array.isArray(j) ? j.mcpServers : null;
-    return Boolean(servers && typeof servers === 'object' && !Array.isArray(servers)
-      && Object.prototype.hasOwnProperty.call(servers, 'ccgui-computer-use'));
-  } catch { return false; }
+  return hasLegacyRegistration(home);
 }
 
 const MAC_ROOTS = [
@@ -837,6 +831,7 @@ export function createComputerUseControl(options = {}) {
   // ── 启动引导(单实例锁 / 陈旧清理 / 前台到期恢复 / 权限基线 / 退出任务)────
   let started = false;
   let shutdownRegistered = false;
+  let legacyMigrationStarted = false;
   async function start() {
     if (started) return { started: true };
     started = true;
@@ -858,6 +853,17 @@ export function createComputerUseControl(options = {}) {
     } catch (e) { logErr(`[cu-grants] 前台到期恢复失败: ${errText(e)}`); }
     if (platform === 'darwin') {
       refreshPermissions({ note: true }).catch(() => { /* 探测失败回退默认 */ });
+    }
+    // 旧用户级 ~/.claude.json 登记迁移:启动时后台尝试一次,不阻塞启动;失败不抛错,下次启动重试。
+    if (!legacyMigrationStarted && opts.legacyMigration !== false) {
+      legacyMigrationStarted = true;
+      const runMigration = typeof opts.runLegacyMigration === 'function' ? opts.runLegacyMigration : migrateLegacyRegistration;
+      const migrationOpts = {
+        ...(opts.legacyMigrationOptions && typeof opts.legacyMigrationOptions === 'object' ? opts.legacyMigrationOptions : {}),
+        home: getHome(), log: logErr,
+      };
+      Promise.resolve().then(() => runMigration(migrationOpts))
+        .catch((e) => logErr(`[cu-legacy] 迁移调用失败: ${errText(e)}`));
     }
     if (shutdownRegister && !shutdownRegistered) {
       shutdownRegistered = true;

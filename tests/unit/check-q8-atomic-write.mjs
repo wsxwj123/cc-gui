@@ -76,7 +76,6 @@ await report.check('Q8-09b', 'usage-issue-log 落盘必须原子(写临时文件
 const ALLOWLIST = new Set([
   'server/services/auth.js::CONFIG_PATH',            // 鉴权配置(历史债,非本批)
   'server/services/model-resolver.js::CLAUDE_SETTINGS', // 写 ~/.claude/settings.json(历史债,非本批)
-  'server/computer-use/mcp-server.js::STAMP_FILE',   // 64 字节 stamp,截断只会触发重装,可自愈
   'server/utils/claude-resolver.js::OVERRIDE_FILE',  // claude 路径覆盖(历史债,非本批)
 ]);
 const TEMP_HINT = /tmp|temp|staging|partial/i;
@@ -122,13 +121,13 @@ await report.check('Q8-09c', '守卫:services/computer-use/utils 下的裸 write
     `以下落盘点直写目标文件(应改为写临时文件 + rename):\n${offenders.map((h) => `  ${h.file}:${h.line}  writeFile(${h.arg}, …)`).join('\n')}`);
 });
 
-await report.check('Q8-09d', '守卫自检:扫描器确实能看见同目录已做对的两处(usage-stats / cu-common 写的是临时文件)', 'green', async () => {
+await report.check('Q8-09d', '守卫自检:扫描器确实能看见同目录已做对的两处(usage-stats / cu-grants 写的是临时文件)', 'green', async () => {
   const src = (p) => fs.readFileSync(join(ROOT, p), 'utf8');
   assert.match(src('server/services/usage-stats.js'), /writeFileSync\(tmp,/, 'usage-stats 应写 tmp 再 rename');
-  assert.match(src('server/computer-use/cu-common.js'), /writeFileSync\(tmp,/, 'cu-common 应写 tmp 再 rename');
+  assert.match(src('server/computer-use/cu-grants.js'), /writeFileSync\(tmp,/, 'cu-grants 应写 tmp 再 rename');
   const hits = bareWrites();
   assert.ok(!hits.some((h) => h.file === 'server/services/usage-stats.js'), 'usage-stats 不该被判成裸写');
-  assert.ok(!hits.some((h) => h.file === 'server/computer-use/cu-common.js'), 'cu-common 不该被判成裸写');
+  assert.ok(!hits.some((h) => h.file === 'server/computer-use/cu-grants.js'), 'cu-grants 不该被判成裸写');
   assert.ok(!hits.some((h) => h.file === 'server/services/rewind-points.js'), 'rewind-points 用句柄写临时文件再改名,不该被判成裸写');
   // 句柄写法的判断本身:开在临时路径上不算裸写,开在目标路径上要算(防止将来改坏判断后静默放行)。
   assert.equal(scanText('x.js', "h = await open(tmp, 'wx');\nawait h.writeFile(data, 'utf8');").length, 0, '句柄开在临时路径上不该算裸写');
