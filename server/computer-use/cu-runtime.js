@@ -1,0 +1,1424 @@
+// r250 T2 —— 每会话 cua-driver 守护进程的运行时管理(INTERFACE §1/§3.2/§5/§6/§7,PLAN §4.2/§4.7)。
+//
+// 包含四块:
+//   1) 单实例目录锁 cu-runtime/lock(O_EXCL 原子创建,0600;锁主存活判断含进程启动时间核对);
+//   2) 会话短号(sha256 前 12 位)、端点路径(unix 套接字 / Windows 命名管道)、冲突后缀与长度检查;
+//   3) 每会话运行时:派生 serve --embedded、按最新授权生成清单/策略、SIGTERM→3 秒→SIGKILL、清理残留文件;
+//   4) 重启队列:每会话串行 + 100ms 去抖合并 + 进行中到达转待办再执行一次;全局队列逐个会话执行;
+//      就绪后逐个重连该会话登记的命令行进程。
+//
+// 所有依赖(目录、平台、驱动、授权读取、重连、日志、超时参数、进程探测/信号)经构造选项注入,
+// 单测用临时目录与假驱动脚本,不碰真实 ~/.claude-gui、不启动真实驱动。
+import { spawn, execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync,
+  readlinkSync, renameSync, unlinkSync, writeFileSync, writeSync,
+} from 'node:fs';
+import { connect } from 'node:net';
+import { join, resolve as resolvePath } from 'node:path';
+import { RUNTIME_DIR, effectiveForeground, effectiveGrants, screenScopeGranted } from './cu-grants.js';
+import { generateManifestYaml, generatePolicyYaml } from './cu-manifest.js';
+import { buildServeEnv } from './cu-driver.js';
+import { MCP_SERVER_NAME } from './cu-tool-policy.js';
+
+export { RUNTIME_DIR, MCP_SERVER_NAME };
+export const LOCK_FILE_NAME = 'lock';
+export const RUNTIME_SUBDIR = 's';
+export const MAX_UNIX_SOCKET_BYTES = 103; // macOS SUN_LEN 104 含结尾 NUL,路径须短于 104 字节
+export const PIPE_PREFIX = '\\\\.\\pipe\\ccgui-cu-';
+export const DEFAULT_DEBOUNCE_MS = 100;
+export const DEFAULT_KILL_TIMEOUT_MS = 3000;
+export const DEFAULT_READY_TIMEOUT_MS = 5000;
+export const DEFAULT_READY_POLL_MS = 20;
+export const START_TIME_TOLERANCE_MS = 2000;
+
+export const RESTART_REASONS = Object.freeze(['grant', 'session-grant', 'foreground-on', 'foreground-expire', 'recheck']);
+
+/** 带 code 的运行时错误;HTTP 层按 code 映射状态码与文案。 */
+export class CuRuntimeError extends Error {
+  constructor(code, message, extra = {}) {
+    super(message);
+    this.name = 'CuRuntimeError';
+    this.code = code;
+    Object.assign(this, extra);
+  }
+}
+
+/** CU_RUNTIME_START_FAILED:文案固定为「电脑操控运行时启动失败：<原因>」。 */
+export function runtimeStartError(reason, extra = {}) {
+  return new CuRuntimeError('CU_RUNTIME_START_FAILED', `电脑操控运行时启动失败：${reason}`, { reason, ...extra });
+}
+
+/** CU_RUNTIME_LOCKED:带锁主 {pid, port, startedAt} 供 status.runtimeLock 与 409 文案使用。 */
+export function runtimeLockedError(lock) {
+  const pid = lock && lock.pid != null ? lock.pid : '?';
+  return new CuRuntimeError(
+    'CU_RUNTIME_LOCKED',
+    `电脑操控运行时被另一个 CC-GUI 实例（进程 ${pid}）占用。`,
+    { lock: lock || null },
+  );
+}
+
+export function sleep(ms) {
+  return new Promise((r) => setTimeout(r, Math.max(0, ms)));
+}
+
+/** 会话短号:SHA-256(完整 sessionId) 前 12 位十六进制。 */
+export function shortSessionId(sessionId) {
+  return createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 12);
+}
+
+export function runtimeBaseName(shortId, suffix = null) {
+  return suffix ? `${shortId}-${suffix}` : shortId;
+}
+
+/** 端点:macOS 为 <runtimeDir>/s/<base>.sock;Windows 为命名管道 \\.\pipe\ccgui-cu-<base>。 */
+export function socketPathFor(runtimeDir, base, platform = process.platform) {
+  return platform === 'win32' ? `${PIPE_PREFIX}${base}` : join(runtimeDir, RUNTIME_SUBDIR, `${base}.sock`);
+}
+
+/** 每个运行时的配套文件路径(Windows 无套接字文件,socketFile 为 null)。 */
+export function runtimeFilePaths(runtimeDir, base, platform = process.platform) {
+  const dir = join(runtimeDir, RUNTIME_SUBDIR);
+  const socket = socketPathFor(runtimeDir, base, platform);
+  return {
+    base,
+    dir,
+    socket,
+    socketFile: platform === 'win32' ? null : socket,
+    pidPath: join(dir, `${base}.pid`),
+    manifestPath: join(dir, `${base}.manifest.yaml`),
+    policyPath: join(dir, `${base}.policy.yaml`),
+  };
+}
+
+/** 检查端点路径长度;macOS/Unix 上 UTF-8 字节数须 <= 103(否则 serve 报 SUN_LEN)。 */
+export function checkSocketPathLength(socketPath, platform = process.platform) {
+  if (platform === 'win32') return { ok: true, bytes: Buffer.byteLength(socketPath, 'utf8'), max: null };
+  const bytes = Buffer.byteLength(socketPath, 'utf8');
+  return { ok: bytes <= MAX_UNIX_SOCKET_BYTES, bytes, max: MAX_UNIX_SOCKET_BYTES };
+}
+
+export function ensureDirMode(dir, mode = 0o700) {
+  mkdirSync(dir, { recursive: true, mode });
+  try { chmodSync(dir, mode); } catch { /* Windows 等不支持 POSIX 权限的平台 */ }
+}
+
+function removeFileIfExists(file) {
+  if (!file) return false;
+  try { unlinkSync(file); return true; } catch (e) { if (e && e.code === 'ENOENT') return false; throw e; }
+}
+
+/** 写 0600 文件(同目录临时文件 + rename 原子替换);用于 manifest/policy/pid。 */
+export function writeModeFile(target, text, mode = 0o600) {
+  ensureDirMode(join(target, '..'));
+  const tmp = `${target}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
+  try {
+    writeFileSync(tmp, text, { mode });
+    try { chmodSync(tmp, mode); } catch { /* 平台不支持 */ }
+    renameSync(tmp, target);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch { /* 未创建 */ }
+    throw e;
+  }
+}
+
+function writeJsonModeFile(target, value, mode = 0o600) {
+  writeModeFile(target, `${JSON.stringify(value, null, 2)}\n`, mode);
+}
+
+// ── 进程探测默认实现(单测可整体注入) ────────────────────────────────────
+
+export function defaultIsProcessAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    return Boolean(e && e.code === 'EPERM');
+  }
+}
+
+/** 取进程启动时刻(毫秒时间戳);取不到返回 null(此时只靠存活判断)。 */
+export function defaultGetProcessStartTime(pid) {
+  if (process.platform === 'win32') return null; // Windows 待 E7 真机补:可改用 PowerShell/CIM
+  try {
+    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (!out) return null;
+    const ms = Date.parse(out);
+    return Number.isFinite(ms) ? ms : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 取进程可执行文件路径;取不到返回 null(cleanupStale 此时不杀,宁可不杀)。 */
+export function defaultGetProcessExe(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return null;
+  if (process.platform === 'linux') {
+    try {
+      return readlinkSync(`/proc/${n}/exe`);
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('ps', ['-ww', '-o', 'comm=', '-p', String(n)], {
+        encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      return out || null;
+    } catch {
+      return null;
+    }
+  }
+  return null; // Windows 待 E7 真机
+}
+
+export function defaultKillProcess(pid, signal) {
+  process.kill(Number(pid), signal);
+}
+
+/** 连通性探测:unix 套接字与 Windows 命名管道都用 net.connect(path)。 */
+export function defaultProbeReady(socketPath, { platform = process.platform, timeoutMs = 300 } = {}) {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const sock = platform === 'win32' ? connect(socketPath) : connect({ path: socketPath });
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch { /* 已关闭 */ }
+      resolvePromise(ok);
+    };
+    const timer = setTimeout(() => finish(false), Math.max(1, timeoutMs));
+    if (timer.unref) timer.unref();
+    sock.once('connect', () => finish(true));
+    sock.once('error', () => finish(false));
+  });
+}
+
+function sameExecutable(a, b, platformName) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const norm = (p) => {
+    let v = p.trim();
+    if (platformName === 'win32') v = v.replace(/\//g, '\\').toLowerCase();
+    return v;
+  };
+  if (norm(a) === norm(b)) return true;
+  try { return norm(resolvePath(a)) === norm(resolvePath(b)); } catch { return false; }
+}
+
+// ── 单实例目录锁(cu-runtime/lock) ────────────────────────────────────────
+
+// 本进程内已持有的锁(路径 → {lock})。用 Map 区分「本进程持有」与「pid 被复用成自己」。
+const heldLocks = new Map();
+let exitHookInstalled = false;
+
+function installExitHook() {
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  process.once('exit', () => {
+    for (const [lockPath, entry] of heldLocks) {
+      try {
+        const raw = JSON.parse(readFileSync(lockPath, 'utf8'));
+        if (raw && raw.pid === entry.lock.pid && raw.startedAt === entry.lock.startedAt) unlinkSync(lockPath);
+      } catch { /* 已不存在或不可读 */ }
+    }
+    heldLocks.clear();
+  });
+}
+
+export function lockPathFor(runtimeDir) {
+  return join(runtimeDir, LOCK_FILE_NAME);
+}
+
+/** 读并规范化锁文件:缺失 none;损坏 corrupt;有效返回 {pid, port, startedAt}。 */
+export function readLockFile(runtimeDir) {
+  let text;
+  try {
+    text = readFileSync(lockPathFor(runtimeDir), 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return { exists: false, valid: false, lock: null };
+    return { exists: true, valid: false, lock: null, unreadable: true };
+  }
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { return { exists: true, valid: false, lock: null }; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { exists: true, valid: false, lock: null };
+  const pid = Number(parsed.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return { exists: true, valid: false, lock: null };
+  if (typeof parsed.startedAt !== 'string' || !parsed.startedAt) return { exists: true, valid: false, lock: null };
+  const port = parsed.port === null || parsed.port === undefined ? null : Number(parsed.port);
+  return {
+    exists: true,
+    valid: true,
+    lock: { pid, port: Number.isFinite(port) ? port : null, startedAt: parsed.startedAt },
+  };
+}
+
+/**
+ * 判断锁主是否存活。
+ * 判据:
+ *   - 本模块记录为当前进程持有 → 'own';
+ *   - lock.pid === 当前进程但不在持有表 → pid 被复用成自己(旧锁)→ 'stale';
+ *   - 进程不存在 → 'stale';
+ *   - 进程启动时间晚于锁创建时间 + 容差 → pid 复用 → 'stale';
+ *   - 其余 → 'alive'。
+ */
+export function evaluateLockOwner(lock, {
+  selfPid = process.pid,
+  ownPid = undefined,
+  lockPath = null,
+  isAlive = defaultIsProcessAlive,
+  getStartTime = defaultGetProcessStartTime,
+  startTimeToleranceMs = START_TIME_TOLERANCE_MS,
+} = {}) {
+  if (!lock) return 'stale';
+  const own = ownPid === undefined ? selfPid : Number(ownPid);
+  if (lockPath && heldLocks.has(lockPath) && lock.pid === own) {
+    const held = heldLocks.get(lockPath);
+    if (held.lock.pid === lock.pid && held.lock.startedAt === lock.startedAt) return 'own';
+  }
+  if (lock.pid === selfPid) return 'stale';
+  if (!isAlive(lock.pid)) return 'stale';
+  let startTime = null;
+  try { startTime = getStartTime(lock.pid); } catch { startTime = null; }
+  const startedMs = Date.parse(lock.startedAt);
+  if (Number.isFinite(startTime) && Number.isFinite(startedMs)
+    && startTime > startedMs + Math.max(0, startTimeToleranceMs)) {
+    return 'stale'; // 进程在锁文件写出之后才启动:原锁主已死,pid 被复用
+  }
+  return 'alive';
+}
+
+/** 只读查看锁状态:{status:'none'|'own'|'other-alive'|'stale'|'corrupt', lock, lockPath}。 */
+export function inspectDirLock(runtimeDir, options = {}) {
+  const lockPath = lockPathFor(runtimeDir);
+  const read = readLockFile(runtimeDir);
+  if (!read.exists) return { status: 'none', lock: null, lockPath };
+  if (!read.valid) return { status: 'corrupt', lock: null, lockPath };
+  const owner = evaluateLockOwner(read.lock, { ...options, lockPath });
+  if (owner === 'own') return { status: 'own', lock: read.lock, lockPath };
+  if (owner === 'alive') return { status: 'other-alive', lock: read.lock, lockPath };
+  return { status: 'stale', lock: read.lock, lockPath };
+}
+
+/**
+ * 获取单实例目录锁(O_EXCL 原子创建,目录 0700,文件 0600)。
+ * 返回 {acquired:true, alreadyHeld, lock, release} 或 {acquired:false, locked:true, lock}。
+ * 陈旧锁(锁主已死/pid 复用/损坏)会被清理后重试;被存活后端占有时不接管。
+ */
+export function acquireDirLock({
+  runtimeDir = RUNTIME_DIR,
+  pid = process.pid,
+  port = null,
+  startedAt = new Date().toISOString(),
+  isAlive = defaultIsProcessAlive,
+  getStartTime = defaultGetProcessStartTime,
+  selfPid = process.pid,
+  startTimeToleranceMs = START_TIME_TOLERANCE_MS,
+} = {}) {
+  ensureDirMode(runtimeDir, 0o700);
+  const lockPath = lockPathFor(runtimeDir);
+  const lock = { pid: Number(pid), port: port === undefined || port === null ? null : Number(port), startedAt };
+  const text = `${JSON.stringify(lock)}\n`;
+  const evalOpts = { selfPid, ownPid: lock.pid, isAlive, getStartTime, startTimeToleranceMs, lockPath };
+  let lastLock = null;
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    let fd = null;
+    try {
+      fd = openSync(lockPath, 'wx', 0o600);
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') {
+        throw new CuRuntimeError('CU_WRITE_FAILED', `写运行时锁失败：${e && e.message ? e.message : e}`, { cause: e });
+      }
+      const current = readLockFile(runtimeDir);
+      if (!current.exists) continue; // 刚好被删,重试
+      if (!current.valid) {
+        removeFileIfExists(lockPath);
+        continue;
+      }
+      const owner = evaluateLockOwner(current.lock, evalOpts);
+      if (owner === 'own') {
+        const held = heldLocks.get(lockPath);
+        const owned = held ? held.lock : current.lock;
+        return {
+          acquired: true,
+          alreadyHeld: true,
+          lock: owned,
+          release: () => releaseDirLock(runtimeDir, owned),
+        };
+      }
+      if (owner === 'alive') {
+        lastLock = current.lock;
+        return { acquired: false, locked: true, lock: current.lock };
+      }
+      // 陈旧锁:删除后重试
+      try { unlinkSync(lockPath); } catch (e2) { if (!e2 || e2.code !== 'ENOENT') throw e2; }
+      continue;
+    }
+    try {
+      writeSync(fd, text);
+      try { fsyncSync(fd); } catch { /* 不支持 fsync 的文件系统 */ }
+    } catch (e) {
+      try { closeSync(fd); } catch { /* ignore */ }
+      try { unlinkSync(lockPath); } catch { /* ignore */ }
+      throw new CuRuntimeError('CU_WRITE_FAILED', `写运行时锁失败：${e && e.message ? e.message : e}`, { cause: e });
+    }
+    try { closeSync(fd); } catch { /* ignore */ }
+    try { chmodSync(lockPath, 0o600); } catch { /* Windows */ }
+    heldLocks.set(lockPath, { lock, runtimeDir });
+    installExitHook();
+    const release = () => releaseDirLock(runtimeDir, lock);
+    return { acquired: true, alreadyHeld: false, lock, release };
+  }
+  if (lastLock) return { acquired: false, locked: true, lock: lastLock };
+  throw new CuRuntimeError('CU_WRITE_FAILED', '写运行时锁失败：多次重试仍被占用。');
+}
+
+/** 释放锁:仅当锁文件仍是本次持有的 pid+startedAt 时删除;重复调用安全。 */
+export function releaseDirLock(runtimeDir, lock = null) {
+  const lockPath = lockPathFor(runtimeDir);
+  const held = heldLocks.get(lockPath);
+  const target = lock || (held ? held.lock : null);
+  heldLocks.delete(lockPath);
+  if (!target) return false;
+  const current = readLockFile(runtimeDir);
+  if (!current.exists || !current.valid) return false;
+  if (current.lock.pid !== target.pid || current.lock.startedAt !== target.startedAt) return false;
+  try { unlinkSync(lockPath); return true; } catch { return false; }
+}
+
+// ── 运行时管理器 ─────────────────────────────────────────────────────────
+
+function normalizeDriver(driver) {
+  if (!driver) return null;
+  if (typeof driver === 'string') return { path: driver, source: 'override', invalidReason: null };
+  if (typeof driver === 'object') return { ...driver };
+  return null;
+}
+
+function defaultReconnect() { return Promise.resolve(); }
+
+export class CuRuntimeManager {
+  /**
+   * options:
+   *   runtimeDir                   默认 cu-grants 的 RUNTIME_DIR(~/.claude-gui/cu-runtime)
+   *   platform                     默认 process.platform
+   *   driver                       驱动对象(见 cu-driver.resolveDriver)或路径字符串;也可后调 setDriver
+   *   getGrantsForSession(id)      返回 {grants, sessionApps?, sessionClipboard?, sessionBrowserProfile?}
+   *                                或直接返回 grants 对象
+   *   logger                       日志钩子(行字符串),默认 console.log
+   *   port                         写进 lock 的后端端口;backendPid/backendStartedAt 写入 .pid
+   *   debounceMs=100 killTimeoutMs=3000 readyTimeoutMs=5000 readyPollMs=20 exitPollMs=15
+   *   spawnProcess / probeReady / isProcessAlive / getProcessStartTime / getProcessExe / killProcess
+   *   hostBundleId / infoPlistPath / execPath(传给 buildServeEnv)
+   *   comparePermissions(prev,next) 默认比较 accessibility 与 screenRecording
+   *   recheckChanged()             可选;restartAll({reason:'recheck'}) 时由调用方给结论
+   *   randomHex(n) / now()
+   */
+  constructor(options = {}) {
+    this.runtimeDir = options.runtimeDir || RUNTIME_DIR;
+    this.platform = options.platform || process.platform;
+    this.driver = normalizeDriver(options.driver);
+    this.getGrantsForSession = typeof options.getGrantsForSession === 'function'
+      ? options.getGrantsForSession : (() => ({ grants: null }));
+    this.logger = typeof options.logger === 'function' ? options.logger : (line) => console.log(line);
+    this.debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
+    this.killTimeoutMs = options.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS;
+    this.readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
+    this.readyPollMs = options.readyPollMs ?? DEFAULT_READY_POLL_MS;
+    this.exitPollMs = options.exitPollMs ?? 15;
+    this.probeTimeoutMs = options.probeTimeoutMs ?? 300;
+    this.backendPid = options.backendPid ?? process.pid;
+    this.backendStartedAt = options.backendStartedAt || new Date(options.now ? options.now() : Date.now()).toISOString();
+    this.port = options.port ?? null;
+    this.hostBundleId = options.hostBundleId || null;
+    this.infoPlistPath = options.infoPlistPath || null;
+    this.execPath = options.execPath || process.execPath;
+    this.spawnProcess = options.spawnProcess || spawn;
+    this.probeReady = options.probeReady
+      || ((socketPath) => defaultProbeReady(socketPath, { platform: this.platform, timeoutMs: this.probeTimeoutMs }));
+    this.isAlive = options.isProcessAlive || defaultIsProcessAlive;
+    this.getStartTime = options.getProcessStartTime || defaultGetProcessStartTime;
+    this.getProcessExe = options.getProcessExe || defaultGetProcessExe;
+    this.killProcess = options.killProcess || defaultKillProcess;
+    this.comparePermissions = typeof options.comparePermissions === 'function'
+      ? options.comparePermissions
+      : (a, b) => a.accessibility !== b.accessibility || a.screenRecording !== b.screenRecording;
+    this.recheckChanged = typeof options.recheckChanged === 'function' ? options.recheckChanged : null;
+    this.randomHex = typeof options.randomHex === 'function'
+      ? options.randomHex : (n) => randomBytes(Math.ceil(n / 2)).toString('hex').slice(0, n);
+    this.now = typeof options.now === 'function' ? options.now : () => Date.now();
+    this.startTimeToleranceMs = options.startTimeToleranceMs ?? START_TIME_TOLERANCE_MS;
+
+    this.sessions = new Map(); // sessionId → state
+    this.lock = null;          // 本管理器持有的锁 {pid,port,startedAt}
+    this._releaseLockFn = null;
+    this.lockedByOther = null; // 被其他存活后端占用时的锁主信息
+    this._globalTail = Promise.resolve();
+    this._globalActive = false;
+    this._unloading = false;
+    this._lastPermissions = null;
+    this._recheckChangedFlag = false;
+  }
+
+  setDriver(driver) {
+    this.driver = normalizeDriver(driver);
+  }
+
+  _driverPath() {
+    const d = this.driver;
+    if (!d || !d.path) {
+      throw new CuRuntimeError('CU_DRIVER_MISSING', '未找到电脑操控驱动（cua-driver）。');
+    }
+    if (d.invalidReason) {
+      throw new CuRuntimeError('CU_DRIVER_INVALID', `电脑操控驱动无法使用：${d.invalidReason}`);
+    }
+    return d.path;
+  }
+
+  // ── 单实例锁 ──────────────────────────────────────────────────────────
+  lockOptions() {
+    return {
+      runtimeDir: this.runtimeDir,
+      pid: this.backendPid,
+      port: this.port,
+      startedAt: new Date(this.now()).toISOString(),
+      isAlive: this.isAlive,
+      getStartTime: this.getStartTime,
+      selfPid: this.backendPid,
+      startTimeToleranceMs: this.startTimeToleranceMs,
+    };
+  }
+
+  inspectLock() {
+    return inspectDirLock(this.runtimeDir, {
+      isAlive: this.isAlive,
+      getStartTime: this.getStartTime,
+      selfPid: this.backendPid,
+      startTimeToleranceMs: this.startTimeToleranceMs,
+    });
+  }
+
+  /**
+   * 供状态接口:返回 {held, lockedByOther, lock}。
+   * lockedByOther 仅在锁主是另一个存活后端时有值(与 status.runtimeLock 对应)。
+   */
+  lockStatus() {
+    if (this.lock) return { held: true, lockedByOther: null, lock: this.lock };
+    const info = this.inspectLock();
+    if (info.status === 'other-alive') {
+      this.lockedByOther = info.lock;
+      return { held: false, lockedByOther: info.lock, lock: null };
+    }
+    if (info.status === 'own') {
+      // 同进程内另一模块实例持有:视为已有锁(不接管也不释放)
+      this.lockedByOther = null;
+      return { held: true, lockedByOther: null, lock: info.lock, foreignOwn: true };
+    }
+    this.lockedByOther = null;
+    return { held: false, lockedByOther: null, lock: null };
+  }
+
+  /** 已被其他存活后端占用的锁主信息;未被占用返回 null。 */
+  getLockOwner() {
+    const st = this.lockStatus();
+    return st.lockedByOther || null;
+  }
+
+  /** 取锁;被其他存活后端占用抛 CU_RUNTIME_LOCKED(带 lock)。 */
+  async acquireLock() {
+    if (this.lock) return this.lock;
+    const res = acquireDirLock({ ...this.lockOptions(), startedAt: new Date(this.now()).toISOString() });
+    if (!res.acquired) {
+      this.lockedByOther = res.lock || null;
+      throw runtimeLockedError(res.lock);
+    }
+    this.lock = res.lock;
+    this._releaseLockFn = res.release;
+    this.lockedByOther = null;
+    return this.lock;
+  }
+
+  async ensureLock() {
+    if (this.lock) return this.lock;
+    return this.acquireLock();
+  }
+
+  /** 释放本后端持有的锁(后端退出时由调用方或 process exit 钩子触发)。 */
+  releaseLock() {
+    if (this._releaseLockFn) {
+      try { this._releaseLockFn(); } catch { /* ignore */ }
+    }
+    this.lock = null;
+    this._releaseLockFn = null;
+  }
+
+  // ── 会话状态与端点分配 ────────────────────────────────────────────────
+  _createState(sessionId) {
+    return {
+      sessionId,
+      shortId: shortSessionId(sessionId),
+      base: null,
+      socket: null,
+      socketFile: null,
+      pidPath: null,
+      manifestPath: null,
+      policyPath: null,
+      child: null,
+      pid: null,
+      exited: false,
+      startedAt: null,
+      hasRuntime: false,
+      restarts: 0,
+      lastRestartReason: null,
+      clients: new Set(),
+      opChain: Promise.resolve(),
+      timer: null,
+      pending: null,
+      active: null,
+      activePromise: null,
+      deferred: null,
+      stopping: false,
+    };
+  }
+
+  _readPidRecord(pidPath) {
+    try {
+      const parsed = JSON.parse(readFileSync(pidPath, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  _baseOccupiedByOther(base, sessionId) {
+    for (const [id, st] of this.sessions) {
+      if (id === sessionId || st.stopping) continue;
+      if (st.base === base) return true;
+    }
+    const paths = runtimeFilePaths(this.runtimeDir, base, this.platform);
+    const rec = this._readPidRecord(paths.pidPath);
+    if (rec && typeof rec.sessionId === 'string' && rec.sessionId !== sessionId
+      && Number.isInteger(Number(rec.pid)) && this.isAlive(Number(rec.pid))) {
+      return true;
+    }
+    return false;
+  }
+
+  /** 分配运行时端点:短号被另一会话的存活运行时占用时追加 -<4 位随机十六进制>。 */
+  _ensureEndpoint(state) {
+    if (state.base) return;
+    let base = state.shortId;
+    if (this._baseOccupiedByOther(base, state.sessionId)) {
+      let found = null;
+      for (let i = 0; i < 8; i += 1) {
+        const cand = runtimeBaseName(state.shortId, this.randomHex(4));
+        if (!this._baseOccupiedByOther(cand, state.sessionId)) { found = cand; break; }
+      }
+      if (!found) {
+        throw runtimeStartError(`无法分配运行时端点：短号 ${state.shortId} 的候选后缀均被占用`);
+      }
+      base = found;
+    }
+    const paths = runtimeFilePaths(this.runtimeDir, base, this.platform);
+    const len = checkSocketPathLength(paths.socket, this.platform);
+    if (!len.ok) {
+      throw runtimeStartError(
+        `套接字路径过长（${len.bytes} 字节，上限 ${len.max} 字节）：${paths.socket}`,
+        { socketPath: paths.socket, bytes: len.bytes, maxBytes: len.max },
+      );
+    }
+    Object.assign(state, paths);
+  }
+
+  _computePlan(sessionId) {
+    let raw;
+    try {
+      raw = this.getGrantsForSession(sessionId);
+    } catch (e) {
+      throw runtimeStartError(`读取授权失败：${e && e.message ? e.message : e}`, { cause: e });
+    }
+    let grantsInput = null;
+    let sessionApps = [];
+    let sessionClipboard = false;
+    let sessionBrowserProfile = false;
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const isWrapper = (raw.grants !== undefined && (raw.grants === null || typeof raw.grants === 'object'))
+        || 'sessionApps' in raw || 'sessionClipboard' in raw || 'sessionBrowserProfile' in raw;
+      if (isWrapper) {
+        grantsInput = raw.grants && typeof raw.grants === 'object' ? raw.grants : null;
+        sessionApps = Array.isArray(raw.sessionApps) ? raw.sessionApps : [];
+        sessionClipboard = raw.sessionClipboard === true;
+        sessionBrowserProfile = raw.sessionBrowserProfile === true;
+      } else {
+        grantsInput = raw;
+      }
+    }
+    const eff = effectiveGrants(grantsInput, this.platform);
+    const screenScope = screenScopeGranted(eff);
+    const browserProfile = (eff.browserProfile && eff.browserProfile.granted === true) || sessionBrowserProfile;
+    const foreground = effectiveForeground(eff, this.now()).granted;
+    const manifestYaml = generateManifestYaml({
+      grants: eff,
+      sessionApps,
+      sessionClipboard,
+      sessionBrowserProfile,
+      screenScope,
+      platformName: this.platform,
+    });
+    const policyYaml = generatePolicyYaml({ foreground });
+    return { manifestYaml, policyYaml, browserProfile, foreground, screenScope };
+  }
+
+  _removeRuntimeFiles(state) {
+    for (const file of [state.socketFile, state.pidPath, state.manifestPath, state.policyPath]) {
+      if (!file) continue;
+      try { removeFileIfExists(file); } catch { /* 清理失败不掩盖原错误 */ }
+    }
+  }
+
+  _withProcessLock(state, fn) {
+    const run = state.opChain.then(fn, fn);
+    state.opChain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  async _waitReady(state, getSpawnError, getExitInfo) {
+    const deadline = Date.now() + this.readyTimeoutMs;
+    let lastErr = null;
+    for (;;) {
+      const se = getSpawnError();
+      if (se) return { ok: false, reason: `无法启动驱动进程：${se && se.message ? se.message : se}` };
+      const ex = getExitInfo();
+      if (ex) {
+        return {
+          ok: false,
+          reason: `守护进程提前退出（退出码 ${ex.code == null ? 'null' : ex.code}${ex.signal ? `，信号 ${ex.signal}` : ''}）`,
+        };
+      }
+      try {
+        if (await this.probeReady(state.socket)) return { ok: true };
+      } catch (e) {
+        lastErr = e;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await sleep(Math.min(this.readyPollMs, remaining));
+    }
+    const se = getSpawnError();
+    if (se) return { ok: false, reason: `无法启动驱动进程：${se && se.message ? se.message : se}` };
+    const ex = getExitInfo();
+    if (ex) {
+      return {
+        ok: false,
+        reason: `守护进程提前退出（退出码 ${ex.code == null ? 'null' : ex.code}${ex.signal ? `，信号 ${ex.signal}` : ''}）`,
+      };
+    }
+    const suffix = lastErr && lastErr.message ? `（${lastErr.message}）` : '';
+    return { ok: false, reason: `等待运行时套接字就绪超时（${this.readyTimeoutMs}ms）：${state.socket}${suffix}` };
+  }
+
+  _signal(pid, signal) {
+    if (!pid) return;
+    try {
+      this.killProcess(Number(pid), signal);
+    } catch (e) {
+      if (!e || e.code !== 'ESRCH') {
+        this.logger(`[cu-runtime] kill pid=${pid} signal=${signal} failed: ${e && e.message ? e.message : e}`);
+      }
+    }
+  }
+
+  _waitChildExit(child, pid, timeoutMs, state = null) {
+    return new Promise((resolvePromise) => {
+      let done = false;
+      let timer = null;
+      let poll = null;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        if (poll) clearInterval(poll);
+        try { child.removeListener('exit', onExit); } catch { /* ignore */ }
+        resolvePromise(ok);
+      };
+      const onExit = () => finish(true);
+      child.once('exit', onExit);
+      if (state && state.exited) { finish(true); return; }
+      timer = setTimeout(() => finish(false), Math.max(1, timeoutMs));
+      poll = setInterval(() => {
+        if (state && state.exited) finish(true);
+        else if (pid && !this.isAlive(pid)) finish(true);
+      }, Math.max(1, this.exitPollMs));
+    });
+  }
+
+  async _killChild(child, state, { immediate = false } = {}) {
+    const pid = child && child.pid;
+    if (!child || !pid) return;
+    if (!immediate) {
+      this._signal(pid, 'SIGTERM');
+      const exited = await this._waitChildExit(child, pid, this.killTimeoutMs, state);
+      if (exited) return;
+    }
+    this._signal(pid, 'SIGKILL');
+    await this._waitChildExit(child, pid, Math.min(500, Math.max(50, this.killTimeoutMs)), state);
+    state.exited = true;
+  }
+
+  /** 停止进程(SIGTERM → killTimeoutMs → SIGKILL)并删除套接字/pid/清单/策略。 */
+  async _stopProcessLocked(state) {
+    const child = state.child;
+    const pid = state.pid || (child && child.pid) || null;
+    if (child && pid && !state.exited) {
+      this._signal(pid, 'SIGTERM');
+      const exited = await this._waitChildExit(child, pid, this.killTimeoutMs, state);
+      if (!exited && this.isAlive(pid)) {
+        this._signal(pid, 'SIGKILL');
+        await this._waitChildExit(child, pid, Math.min(1000, Math.max(50, this.killTimeoutMs)), state);
+      }
+    } else if (!child && pid && this.isAlive(pid)) {
+      // 只记录了 pid(如来自旧记录):同样先 SIGTERM 再 SIGKILL
+      this._signal(pid, 'SIGTERM');
+      const deadline = Date.now() + this.killTimeoutMs;
+      while (Date.now() < deadline && this.isAlive(pid)) await sleep(this.exitPollMs);
+      if (this.isAlive(pid)) this._signal(pid, 'SIGKILL');
+    }
+    this._removeRuntimeFiles(state);
+    state.child = null;
+    state.pid = null;
+    state.exited = false;
+    state.hasRuntime = false;
+    state.startedAt = null;
+  }
+
+  /** 按最新授权生成清单/策略并派生守护进程(调用方须持有进程锁与目录锁)。 */
+  async _startProcessLocked(state) {
+    const driverPath = this._driverPath();
+    await this.ensureLock();
+    if (!state.base) this._ensureEndpoint(state);
+    // 残留套接字与旧记录先删(E2/E4/E9:残留套接字会使 serve 拒绝启动)
+    this._removeRuntimeFiles(state);
+    const plan = this._computePlan(state.sessionId);
+    try {
+      ensureDirMode(this.runtimeDir, 0o700);
+      ensureDirMode(join(this.runtimeDir, RUNTIME_SUBDIR), 0o700);
+      writeModeFile(state.manifestPath, plan.manifestYaml, 0o600);
+      writeModeFile(state.policyPath, plan.policyYaml, 0o600);
+    } catch (e) {
+      this._removeRuntimeFiles(state);
+      throw runtimeStartError(`写清单/策略文件失败：${e && e.message ? e.message : e}`, { cause: e });
+    }
+    const args = [
+      'serve', '--embedded', '--socket', state.socket,
+      '--no-permissions-gate', '--permission-mode', 'standard',
+      '--capability-manifest', state.manifestPath, '--approve-capability-manifest',
+    ];
+    if (plan.browserProfile === true) args.push('--grant', 'existing-profile');
+    const env = buildServeEnv({
+      policyFile: state.policyPath,
+      hostBundleId: this.hostBundleId,
+      infoPlistPath: this.infoPlistPath,
+      base: process.env,
+      platform: this.platform,
+      execPath: this.execPath,
+    });
+    let child;
+    try {
+      child = this.spawnProcess(driverPath, args, { detached: true, stdio: 'ignore', env, windowsHide: true });
+    } catch (e) {
+      this._removeRuntimeFiles(state);
+      throw runtimeStartError(`无法启动驱动进程：${e && e.message ? e.message : e}`, { cause: e });
+    }
+    let spawnError = null;
+    let exitInfo = null;
+    child.on('error', (e) => { spawnError = e; });
+    child.once('exit', (code, signal) => {
+      exitInfo = { code, signal };
+      state.exited = true;
+    });
+    if (typeof child.unref === 'function') child.unref();
+    const ready = await this._waitReady(state, () => spawnError, () => exitInfo);
+    if (!ready.ok || !child.pid) {
+      await this._killChild(child, state, { immediate: true });
+      this._removeRuntimeFiles(state);
+      state.child = null;
+      state.pid = null;
+      state.exited = false;
+      state.hasRuntime = false;
+      state.startedAt = null;
+      throw runtimeStartError(ready.ok ? '驱动进程没有进程号' : ready.reason);
+    }
+    state.child = child;
+    state.pid = child.pid;
+    state.exited = false;
+    state.hasRuntime = true;
+    state.startedAt = new Date(this.now()).toISOString();
+    const record = {
+      pid: child.pid,
+      exe: driverPath,
+      startedAt: state.startedAt,
+      sessionId: state.sessionId,
+      backendPid: this.backendPid,
+      backendStartedAt: this.backendStartedAt,
+    };
+    try {
+      writeJsonModeFile(state.pidPath, record, 0o600);
+    } catch (e) {
+      await this._killChild(child, state, { immediate: true });
+      this._removeRuntimeFiles(state);
+      state.child = null;
+      state.pid = null;
+      state.exited = false;
+      state.hasRuntime = false;
+      state.startedAt = null;
+      throw runtimeStartError(`写 pid 文件失败：${e && e.message ? e.message : e}`, { cause: e });
+    }
+    return this._describe(state);
+  }
+
+  _describe(state) {
+    return {
+      sessionId: state.sessionId,
+      pid: state.pid,
+      socket: state.socket,
+      manifestPath: state.manifestPath,
+      policyPath: state.policyPath,
+      startedAt: state.startedAt,
+      restarts: state.restarts,
+      lastRestartReason: state.lastRestartReason,
+      shortId: state.shortId,
+      pidPath: state.pidPath,
+    };
+  }
+
+  /**
+   * 为会话起运行时(幂等;同一会话多个命令行进程共用一个运行时)。
+   * 被其他后端占用锁时抛 CU_RUNTIME_LOCKED;启动失败抛 CU_RUNTIME_START_FAILED 并清理半成品。
+   */
+  async ensureRuntime(sessionId) {
+    if (this._unloading) throw runtimeStartError('电脑操控正在卸载。');
+    await this.ensureLock();
+    let state = this.sessions.get(sessionId);
+    if (!state) {
+      state = this._createState(sessionId);
+      this.sessions.set(sessionId, state);
+    }
+    if (state.hasRuntime && state.pid && !state.exited) return this._describe(state);
+    try {
+      return await this._withProcessLock(state, async () => {
+        if (state.stopping) throw runtimeStartError('会话运行时已停止。');
+        if (state.hasRuntime && state.pid && !state.exited) return this._describe(state);
+        return this._startProcessLocked(state);
+      });
+    } catch (e) {
+      this._discardSessionState(state);
+      throw e;
+    }
+  }
+
+  _discardSessionState(state) {
+    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+    this._settleCycle(state.pending, null, { restarted: false, stopped: true });
+    if (state.pending) { state.pending.settled = true; state.pending = null; }
+    this._settleCycle(state.deferred, null, { restarted: false, stopped: true });
+    if (state.deferred) { state.deferred.settled = true; state.deferred = null; }
+    if (!state.hasRuntime && state.clients.size === 0) {
+      state.stopping = true;
+      this._removeRuntimeFiles(state);
+      if (this.sessions.get(state.sessionId) === state) this.sessions.delete(state.sessionId);
+    }
+  }
+
+  _newCycle(reason) { return { reason, waiters: [], settled: false }; }
+
+  _addWaiter(cycle) {
+    return new Promise((resolvePromise, rejectPromise) => {
+      if (cycle.settled) { resolvePromise({ restarted: false, stopped: true }); return; }
+      cycle.waiters.push({ resolve: resolvePromise, reject: rejectPromise });
+    });
+  }
+
+  _settleCycle(cycle, err, value) {
+    if (!cycle || cycle.settled) return;
+    cycle.settled = true;
+    const waiters = cycle.waiters;
+    cycle.waiters = [];
+    for (const w of waiters) {
+      if (err) w.reject(err);
+      else w.resolve(value);
+    }
+  }
+
+  /** 把 source 的触发并入 target(reason 取后到者;等待者挂到 target)。 */
+  _mergeCycleInto(target, source) {
+    if (!source) return target;
+    if (source.reason !== undefined && source.reason !== null) target.reason = source.reason;
+    if (!source.settled) {
+      target.waiters.push(...source.waiters);
+      source.waiters = [];
+      source.settled = true;
+    }
+    return target;
+  }
+
+  _deferCycle(state, reason) {
+    if (!state.deferred) state.deferred = this._newCycle(reason);
+    else if (reason !== undefined && reason !== null) state.deferred.reason = reason;
+    return state.deferred;
+  }
+
+  async _reconnectClients(state) {
+    const clients = [...state.clients];
+    for (const client of clients) {
+      if (state.stopping) break;
+      try {
+        await client.reconnect(MCP_SERVER_NAME);
+      } catch (e) {
+        this.logger(`[cu-runtime] reconnect failed session=${state.shortId}: ${e && e.message ? e.message : e}`);
+      }
+    }
+  }
+
+  /** 完整重启序列: SIGTERM→等退出(3s)→SIGKILL→删残留→按最新授权重写清单/策略→派生→等就绪→逐个重连。 */
+  async _restartProcess(state, reason) {
+    return this._withProcessLock(state, async () => {
+      await this.ensureLock();
+      await this._stopProcessLocked(state);
+      await this._startProcessLocked(state);
+      await this._reconnectClients(state);
+      return this._describe(state);
+    });
+  }
+
+  /**
+   * 为会话登记一个命令行进程(重连回调)。返回句柄;unregister() 后若该会话已无命令行进程,
+   * 自动结束守护进程并删除套接字/pid/清单/策略(保留 grants.json)。
+   */
+  registerClient(sessionId, client = {}) {
+    let state = this.sessions.get(sessionId);
+    if (!state) {
+      state = this._createState(sessionId);
+      this.sessions.set(sessionId, state);
+    }
+    const entry = {
+      sessionId,
+      reconnect: client && typeof client.reconnect === 'function' ? client.reconnect : defaultReconnect,
+      label: client && client.label ? String(client.label) : null,
+    };
+    state.clients.add(entry);
+    let active = true;
+    const manager = this;
+    return {
+      client: entry,
+      get active() { return active; },
+      async unregister() {
+        if (!active) return;
+        active = false;
+        state.clients.delete(entry);
+        if (state.clients.size === 0) {
+          try {
+            await manager.stopSession(sessionId);
+          } catch (e) {
+            manager.logger(`[cu-runtime] stop session=${state.shortId} failed: ${e && e.message ? e.message : e}`);
+          }
+        }
+      },
+    };
+  }
+
+  // ── 每会话重启队列(去抖合并 + 进行中到达再执行一次) ──────────────────
+  /**
+   * 触发某会话重启。返回 Promise:在本次触发所归入的实际重启完成时 resolve({restarted:true,...});
+   * 会话没有运行时则立即 resolve({restarted:false})。失败时 reject(CuRuntimeError)。
+   * 空闲时 100ms 窗口内多次触发合并且 reason 取最后到达者;重启进行中到达只置待办,结束后立即再执行一次。
+   */
+  triggerRestart(sessionId, { reason = 'grant', immediate = false } = {}) {
+    if (this._unloading) return Promise.reject(runtimeStartError('电脑操控正在卸载。'));
+    const state = this.sessions.get(sessionId);
+    if (!state || state.stopping) return Promise.resolve({ restarted: false });
+    if (this._globalActive || state.active) {
+      const cycle = this._deferCycle(state, reason);
+      return this._addWaiter(cycle);
+    }
+    if (!state.hasRuntime) return Promise.resolve({ restarted: false });
+    if (state.pending) {
+      state.pending.reason = reason;
+      return this._addWaiter(state.pending);
+    }
+    const cycle = this._newCycle(reason);
+    state.pending = cycle;
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      this._runPendingCycle(state);
+    }, immediate ? 0 : this.debounceMs);
+    return this._addWaiter(cycle);
+  }
+
+  _runPendingCycle(state) {
+    if (state.stopping || this._unloading) {
+      const c = state.pending;
+      state.pending = null;
+      this._settleCycle(c, null, { restarted: false, stopped: true });
+      return Promise.resolve();
+    }
+    if (!state.pending) return Promise.resolve();
+    if (this._globalActive || state.active) {
+      const p = state.pending;
+      state.pending = null;
+      const def = this._deferCycle(state, p.reason);
+      this._mergeCycleInto(def, p);
+      if (p.reason !== undefined) def.reason = p.reason;
+      return Promise.resolve();
+    }
+    const cycle = state.pending;
+    state.pending = null;
+    if (!state.hasRuntime) {
+      this._settleCycle(cycle, null, { restarted: false });
+      return Promise.resolve();
+    }
+    state.active = cycle;
+    state.restarts += 1;
+    state.lastRestartReason = cycle.reason;
+    this.logger(`[cu-runtime] restart session=${state.shortId} reason=${cycle.reason}`);
+    const run = (async () => {
+      try {
+        const desc = await this._restartProcess(state, cycle.reason);
+        this._settleCycle(cycle, null, { restarted: true, ...desc });
+      } catch (e) {
+        this._settleCycle(cycle, e);
+      } finally {
+        if (state.active === cycle) state.active = null;
+        state.activePromise = null;
+        if (!state.stopping && !this._unloading && !this._globalActive && state.deferred) {
+          const def = state.deferred;
+          state.deferred = null;
+          state.pending = def;
+          await this._runPendingCycle(state);
+        }
+      }
+    })();
+    state.activePromise = run;
+    return run;
+  }
+
+  // ── 全局重启队列(逐个会话执行,不并发 SIGTERM/删套接字) ──────────────
+  async _globalCycle(state, cycle) {
+    if (!state.hasRuntime) {
+      this._settleCycle(cycle, null, { restarted: false });
+      return false;
+    }
+    state.active = cycle;
+    state.restarts += 1;
+    state.lastRestartReason = cycle.reason;
+    this.logger(`[cu-runtime] restart session=${state.shortId} reason=${cycle.reason}`);
+    const run = (async () => {
+      try {
+        const desc = await this._restartProcess(state, cycle.reason);
+        this._settleCycle(cycle, null, { restarted: true, ...desc });
+        return true;
+      } catch (e) {
+        this._settleCycle(cycle, e);
+        throw e;
+      } finally {
+        if (state.active === cycle) state.active = null;
+        state.activePromise = null;
+      }
+    })();
+    state.activePromise = run;
+    return run;
+  }
+
+  async _restartInGlobal(state, reason) {
+    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+    const pending = state.pending;
+    state.pending = null;
+    if (state.active && state.activePromise) {
+      try { await state.activePromise; } catch { /* 前一次失败不影响本次全局重启 */ }
+    }
+    const cycle = this._newCycle(reason);
+    if (pending && !pending.settled) {
+      cycle.waiters.push(...pending.waiters);
+      pending.waiters = [];
+      pending.settled = true;
+    }
+    return this._globalCycle(state, cycle);
+  }
+
+  async _runGlobalRestart(reason) {
+    this._globalActive = true;
+    let restarted = 0;
+    let firstError = null;
+    try {
+      const states = [...this.sessions.values()];
+      for (const state of states) {
+        if (this._unloading) break;
+        if (!state || state.stopping) continue;
+        try {
+          const did = await this._restartInGlobal(state, reason);
+          if (did) restarted += 1;
+        } catch (e) {
+          if (!firstError) firstError = e;
+        }
+      }
+      // 全局重启期间到达的新触发:主循环后逐个会话执行一次(仍串行,期间再到的继续并入待办)
+      const deferredStates = [...this.sessions.values()].filter((s) => s.deferred && !s.stopping);
+      for (const state of deferredStates) {
+        if (this._unloading) break;
+        const def = state.deferred;
+        state.deferred = null;
+        try {
+          await this._globalCycle(state, def);
+        } catch (e) {
+          if (!firstError) firstError = e;
+        }
+      }
+    } finally {
+      this._globalActive = false;
+      for (const state of this.sessions.values()) {
+        if (state.deferred && !state.active && !state.stopping && !this._unloading) {
+          const def = state.deferred;
+          state.deferred = null;
+          if (state.pending && !state.pending.settled) this._mergeCycleInto(state.pending, def);
+          else state.pending = def;
+          if (!state.timer) {
+            state.timer = setTimeout(() => {
+              state.timer = null;
+              this._runPendingCycle(state);
+            }, 0);
+          }
+        }
+      }
+    }
+    if (firstError) throw firstError;
+    return { ok: true, restarted };
+  }
+
+  /** 记录一次成功的环境自检结果(辅助功能、屏幕录制);返回相对上次是否变化并供 recheck 用。 */
+  notePermissionCheck(result) {
+    const normalized = {
+      accessibility: Boolean(result && result.accessibility === true),
+      screenRecording: Boolean(result && result.screenRecording === true),
+    };
+    const prev = this._lastPermissions;
+    const changed = prev === null ? false : Boolean(this.comparePermissions(prev, normalized));
+    this._lastPermissions = normalized;
+    this._recheckChangedFlag = changed;
+    return changed;
+  }
+
+  async _recheckChanged(previous, next) {
+    if (previous !== undefined && next !== undefined) {
+      return Boolean(this.comparePermissions(previous, next));
+    }
+    if (this.recheckChanged) return Boolean(await this.recheckChanged(this._lastPermissions));
+    return this._recheckChangedFlag === true;
+  }
+
+  /**
+   * 重启全部会话运行时(串行)。
+   *   reason='recheck' 且 force!==true:仅在辅助功能/屏幕录制相对上次成功检测有变化时重启,
+   *     否则返回 {ok:true, restarted:0, skipped:true};可用 previous/next 直接比较。
+   *   force:true(如 POST /computer-use/runtime/restart-all):总是重启,不再比对。
+   * 返回 {ok:true, restarted:<成功重启的会话数>}。
+   */
+  restartAll({ reason = 'grant', force = false, previous = undefined, next = undefined } = {}) {
+    if (this._unloading) return Promise.reject(runtimeStartError('电脑操控正在卸载。'));
+    const job = async () => {
+      if (reason === 'recheck' && !force) {
+        const changed = await this._recheckChanged(previous, next);
+        this._recheckChangedFlag = false;
+        if (!changed) return { ok: true, restarted: 0, skipped: true };
+      }
+      return this._runGlobalRestart(reason);
+    };
+    const run = this._globalTail.then(job);
+    this._globalTail = run.then(() => {}, () => {});
+    return run;
+  }
+
+  // ── 结束、卸载与启动清理 ──────────────────────────────────────────────
+  async _stopSessionState(state) {
+    state.stopping = true;
+    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+    this._settleCycle(state.pending, null, { restarted: false, stopped: true });
+    if (state.pending) { state.pending.settled = true; state.pending = null; }
+    if (state.activePromise) {
+      try { await state.activePromise; } catch { /* 进行中的重启失败不影响停止 */ }
+    }
+    try { await state.opChain; } catch { /* 同上 */ }
+    await this._withProcessLock(state, async () => {
+      await this._stopProcessLocked(state);
+    });
+    this._settleCycle(state.deferred, null, { restarted: false, stopped: true });
+    if (state.deferred) { state.deferred.settled = true; state.deferred = null; }
+    state.base = null;
+    if (this.sessions.get(state.sessionId) === state) this.sessions.delete(state.sessionId);
+  }
+
+  /** 结束某会话运行时并删除套接字/pid/清单/策略(保留 grants.json)。 */
+  async stopSession(sessionId) {
+    const state = this.sessions.get(sessionId);
+    if (!state) return { stopped: false, sessionId };
+    await this._stopSessionState(state);
+    return { stopped: true, sessionId };
+  }
+
+  /**
+   * 卸载:结束全部运行时(SIGTERM,3 秒后 SIGKILL),删除套接字/pid/清单/策略(policy/manifest)。
+   * 保留 grants.json 与目录锁。返回 {ok:true, stopped:<个数>}。
+   */
+  async stopAll() {
+    this._unloading = true;
+    const states = [...this.sessions.values()];
+    let stopped = 0;
+    try {
+      await Promise.all(states.map(async (state) => {
+        try {
+          await this._stopSessionState(state);
+          stopped += 1;
+        } catch (e) {
+          this.logger(`[cu-runtime] stopAll session=${state.shortId} failed: ${e && e.message ? e.message : e}`);
+        }
+      }));
+      try { await this._globalTail; } catch { /* ignore */ }
+    } finally {
+      this._unloading = false;
+    }
+    return { ok: true, stopped };
+  }
+
+  _removePaths(paths) {
+    for (const f of [paths.socketFile, paths.pidPath, paths.manifestPath, paths.policyPath]) {
+      if (!f) continue;
+      try { removeFileIfExists(f); } catch { /* ignore */ }
+    }
+  }
+
+  /**
+   * 启动清理:扫描 s/*.pid。
+   *   - 记录的父后端仍存活(含启动时间核对)→ 跳过,不碰;
+   *   - 父后端已死 → 只结束 exe 与记录一致的进程(SIGTERM,3 秒后 SIGKILL),再删遗留文件;
+   *   - 损坏记录 → 直接删遗留文件。
+   * 锁被其他存活后端占有时整体跳过。返回 {skipped, reason?, checked, killed, removed, skippedAlive}。
+   */
+  async cleanupStale() {
+    const ls = this.lockStatus();
+    if (ls.lockedByOther) {
+      return { skipped: true, reason: 'CU_RUNTIME_LOCKED', lock: ls.lockedByOther, checked: 0, killed: 0, removed: 0, skippedAlive: 0 };
+    }
+    await this.ensureLock();
+    const sDir = join(this.runtimeDir, RUNTIME_SUBDIR);
+    let names;
+    try {
+      names = readdirSync(sDir);
+    } catch (e) {
+      if (e && e.code === 'ENOENT') return { skipped: false, checked: 0, killed: 0, removed: 0, skippedAlive: 0 };
+      throw new CuRuntimeError('CU_RUNTIME_START_FAILED', `电脑操控运行时启动失败：读取运行时目录失败：${e && e.message ? e.message : e}`, { reason: '读取运行时目录失败', cause: e });
+    }
+    const pidNames = names.filter((n) => n.endsWith('.pid')).sort();
+    let checked = 0;
+    let killed = 0;
+    let removed = 0;
+    let skippedAlive = 0;
+    for (const name of pidNames) {
+      checked += 1;
+      const base = name.slice(0, -4);
+      const paths = runtimeFilePaths(this.runtimeDir, base, this.platform);
+      let rec = null;
+      try { rec = JSON.parse(readFileSync(paths.pidPath, 'utf8')); } catch { rec = null; }
+      const valid = rec && typeof rec === 'object' && !Array.isArray(rec)
+        && Number.isInteger(Number(rec.pid)) && Number(rec.pid) > 0
+        && Number.isInteger(Number(rec.backendPid)) && Number(rec.backendPid) > 0;
+      if (!valid) {
+        this._removePaths(paths);
+        removed += 1;
+        continue;
+      }
+      const parentPid = Number(rec.backendPid);
+      let parentAlive = this.isAlive(parentPid);
+      if (parentAlive && typeof rec.backendStartedAt === 'string') {
+        let st = null;
+        try { st = this.getStartTime(parentPid); } catch { st = null; }
+        const startedMs = Date.parse(rec.backendStartedAt);
+        if (Number.isFinite(st) && Number.isFinite(startedMs) && st > startedMs + this.startTimeToleranceMs) {
+          parentAlive = false; // 进程在记录时间之后才启动:pid 被复用,原父后端已死
+        }
+      }
+      if (parentAlive) {
+        skippedAlive += 1;
+        continue;
+      }
+      const targetPid = Number(rec.pid);
+      if (this.isAlive(targetPid) && typeof rec.exe === 'string' && rec.exe) {
+        let actualExe = null;
+        try { actualExe = await this.getProcessExe(targetPid); } catch { actualExe = null; }
+        if (sameExecutable(actualExe, rec.exe, this.platform)) {
+          this._signal(targetPid, 'SIGTERM');
+          const deadline = Date.now() + this.killTimeoutMs;
+          while (Date.now() < deadline && this.isAlive(targetPid)) await sleep(this.exitPollMs);
+          if (this.isAlive(targetPid)) this._signal(targetPid, 'SIGKILL');
+          killed += 1;
+        }
+      }
+      this._removePaths(paths);
+      removed += 1;
+    }
+    return { skipped: false, checked, killed, removed, skippedAlive };
+  }
+
+  // ── 状态快照 ──────────────────────────────────────────────────────────
+  /** §3.1 status.runtimes:[{sessionId, pid, socket, startedAt, restarts}]。 */
+  getRuntimes() {
+    return [...this.sessions.values()]
+      .filter((s) => s.hasRuntime && s.pid)
+      .map((s) => ({ sessionId: s.sessionId, pid: s.pid, socket: s.socket, startedAt: s.startedAt, restarts: s.restarts }));
+  }
+
+  /** §3.2 GET /computer-use/runtime.runtimes(含 manifestPath/policyPath/lastRestartReason)。 */
+  listForStatus() {
+    return [...this.sessions.values()]
+      .filter((s) => s.hasRuntime && s.pid)
+      .map((s) => ({
+        sessionId: s.sessionId,
+        pid: s.pid,
+        socket: s.socket,
+        manifestPath: s.manifestPath,
+        policyPath: s.policyPath,
+        startedAt: s.startedAt,
+        restarts: s.restarts,
+        lastRestartReason: s.lastRestartReason,
+      }));
+  }
+
+  getRuntime(sessionId) {
+    const s = this.sessions.get(sessionId);
+    return s && s.hasRuntime && s.pid ? this._describe(s) : null;
+  }
+
+  /** 实际套接字路径/管道名;会话未建运行时返回 null(供 T4 注入 mcp 参数)。 */
+  getSocket(sessionId) {
+    const s = this.sessions.get(sessionId);
+    return s ? s.socket : null;
+  }
+
+  /** 已登记客户端数(仅调试/单测)。 */
+  clientCount(sessionId) {
+    const s = this.sessions.get(sessionId);
+    return s ? s.clients.size : 0;
+  }
+}
+
+/** 工厂函数(与 new CuRuntimeManager 等价)。 */
+export function createRuntimeManager(options = {}) {
+  return new CuRuntimeManager(options);
+}
