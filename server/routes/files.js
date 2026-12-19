@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import { readdir, stat, lstat, readFile, readlink, writeFile, rm, unlink } from 'fs/promises';
-import { createReadStream, watch as fsWatch } from 'fs';
+import { createReadStream, realpathSync, watch as fsWatch } from 'fs';
 import { broadcast } from '../broadcast.js';
-import { join, resolve, relative, extname, isAbsolute } from 'path';
+import { join, resolve, relative, extname, isAbsolute, sep } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
 import { checkWorkspacePath, shouldFollowListedLink } from '../utils/safe-path.js';
@@ -29,6 +29,29 @@ const PROTECTED_WRITE_RELPATHS = new Set([
   '.claude.json',                             // mcpServers(启动即连,可植恶意 MCP)
 ]);
 const MAX_PREVIEW_BYTES = 256 * 1024; // 256KB cap for the read endpoint
+
+// r250 安全修复:电脑操控运行时目录(~/.claude-gui/cu-runtime)含面板凭证 panel-token、授权 grants.json、
+// 单实例锁与运行时描述。整棵子树不经通用文件接口列出/读取/写入/删除——否则任何同源页面(含模型浏览器
+// 打开的本机页面)请求 /api/files/read?path=…/panel-token 即可读出凭证,把"凭证只给原生外壳"的防线绕开。
+// 比较在 realpath 之后进行;大小写不敏感平台统一转小写(防大小写变体);HOME 与 realpath(HOME) 两个基准
+// 都比,防 HOME 为符号链接时 relative 落到 .. 而放行。
+const CUA_RUNTIME_RELPATH = join('.claude-gui', 'cu-runtime');
+const FS_CASE_INSENSITIVE = process.platform === 'darwin' || process.platform === 'win32';
+let HOME_REAL = null;
+try { HOME_REAL = realpathSync(HOME); } catch { /* HOME 不可解析时只用字面值 */ }
+function isCuaRuntimePath(real) {
+  if (typeof real !== 'string' || !real) return false;
+  const norm = (s) => (FS_CASE_INSENSITIVE ? String(s).toLowerCase() : String(s));
+  const target = norm(real);
+  const dirRel = norm(CUA_RUNTIME_RELPATH);
+  for (const base of [HOME, HOME_REAL]) {
+    if (!base) continue;
+    const rel = relative(norm(base), target);
+    if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) continue;
+    if (rel === dirRel || rel.startsWith(dirRel + sep)) return true;
+  }
+  return false;
+}
 
 // raw 字节入口的并发/时长边界(合同:最多 4 个并行 raw 读,超出 429 FILE_READ_BUSY;
 // 15 秒无读/写进展中止)。activeRawReads 只记在飞行中的流,响应结束/客户端取消即释放。
@@ -80,6 +103,12 @@ export async function safePath(p) {
   if (!g.ok) {
     const err = new Error(g.code === 'INVALID' ? 'absolute path required' : g.message);
     err.status = g.status;
+    throw err;
+  }
+  // r250:电脑操控运行目录整棵子树一律拒绝(见 isCuaRuntimePath 注释)。
+  if (isCuaRuntimePath(g.real)) {
+    const err = new Error('该路径属于电脑操控运行目录,不提供访问');
+    err.status = 403;
     throw err;
   }
   return g.real;

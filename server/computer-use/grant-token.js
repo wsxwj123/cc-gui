@@ -77,3 +77,11 @@ export function publishGrantTokenFile({ runtimeDir = RUNTIME_DIR, token = GRANT_
     throw new Error(`写面板凭证文件失败：${e && e.message ? e.message : e}`);
   }
 }
+
+/**
+ * 删除 <runtimeDir>/panel-token(后端退出清理,缩短凭证文件在盘上的停留时间)。
+ * 文件不存在或删除失败都不抛;只返回是否确实删掉。
+ */
+export function removeGrantTokenFile({ runtimeDir = RUNTIME_DIR } = {}) {
+  try { unlinkSync(join(runtimeDir, 'panel-token')); return true; } catch { return false; }
+}

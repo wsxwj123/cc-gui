@@ -26,7 +26,7 @@ import mcpRoutes from './routes/mcp.js';
 import terminalRoutes, { handleTerminalMessage, handleTerminalClose, handleTerminalInvalidJson } from './routes/terminal.js';
 import computerUseRoutes from './routes/computer-use.js';
 import computerUseAccessRoutes, { installComputerUseAccess } from './routes/computer-use-access.js';
-import { getGrantToken, isTauriHost, publishGrantTokenFile } from './computer-use/grant-token.js';
+import { getGrantToken, isTauriHost, publishGrantTokenFile, removeGrantTokenFile } from './computer-use/grant-token.js';
 import forkRoutes from './routes/fork.js';
 import fileChangesRoutes from './routes/file-changes.js';
 import searchRoutes from './routes/search.js';
@@ -544,6 +544,8 @@ try { await startComputerUseControl({ port: PORT }); } catch (e) { console.error
 // 由外壳经原生 IPC 交给页面;普通浏览器页面拿不到。失败只记原因(绝不打印 token),不影响启动。
 if (isTauriHost()) {
   try { publishGrantTokenFile(); } catch (e) { console.warn(`[computer-use] 写面板凭证文件失败：${e && e.message ? e.message : e}`); }
+  // 退出清理:结束信号统一处理(utils/shutdown.js)的 kill 阶段同步删除 panel-token,不留凭证文件。
+  registerShutdownTask('cu-panel-token', () => { removeGrantTokenFile(); }, { phase: 'kill' });
 }
 
 // Auto-load optional local-only routes only when explicitly requested. These

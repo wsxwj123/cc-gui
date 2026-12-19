@@ -64,6 +64,10 @@ await check('H02', 'publishGrantTokenFile:0600、token+换行、重复覆盖、�
   assert.equal(fs.readFileSync(file, 'utf8'), `${token2}\n`, '重复调用应覆盖');
   if (POSIX) assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.throws(() => grantMod.publishGrantTokenFile({ runtimeDir: rt, token: 'bad' }), /凭证/);
+  // 退出清理:removeGrantTokenFile 删文件后返回 true,再删返回 false 且不抛
+  assert.equal(grantMod.removeGrantTokenFile({ runtimeDir: rt }), true);
+  assert.equal(fs.existsSync(file), false, 'removeGrantTokenFile 应删除 panel-token');
+  assert.equal(grantMod.removeGrantTokenFile({ runtimeDir: rt }), false, '文件不在时返回 false 不抛');
   if (POSIX) {
     const real = path.join(TMP, 'pub-real');
     const link = path.join(TMP, 'pub-link');
@@ -365,7 +369,33 @@ await check('H07', '隔离后端(CGUI_TAURI=1):WS 不下发凭证;panel-token 06
     assert.equal(okRestart.status, 200, `restart-all: ${okRestart.text}`);
     const logs = backend.logs();
     assert.equal(`${logs.out}\n${logs.err}`.includes(token), false, '凭证值不得出现在服务日志');
+
+    // 通用文件接口不得读出/列举电脑操控运行目录(panel-token、grants 等);整棵 cu-runtime 子树一律 403。
+    const rtDir = path.dirname(tokenFile);
+    const readTok = await api(backend.base, 'GET', `/api/files/read?path=${encodeURIComponent(tokenFile)}`);
+    assert.equal(readTok.status, 403, `files/read 不得读出 panel-token: ${readTok.text.slice(0, 160)}`);
+    assert.equal(readTok.text.includes(token), false, '响应不得含凭证');
+    const readTokRaw = await api(backend.base, 'GET', `/api/files/read?raw=1&path=${encodeURIComponent(tokenFile)}`);
+    assert.equal(readTokRaw.status, 403, 'raw 读同样拒绝');
+    assert.equal(readTokRaw.text.includes(token), false, 'raw 响应不得含凭证');
+    const listRt = await api(backend.base, 'GET', `/api/files/list?path=${encodeURIComponent(rtDir)}`);
+    assert.equal(listRt.status, 403, 'files/list 不得列出 cu-runtime 目录');
+    const searchRt = await api(backend.base, 'GET', `/api/files/search?cwd=${encodeURIComponent(rtDir)}&q=panel`);
+    assert.equal(searchRt.status, 403, 'files/search 不得搜索 cu-runtime 目录');
+    // 大小写变体:大小写不敏感文件系统(macOS/Windows)上也不得读出;Linux 上路径解析失败同样非 200。
+    const upper = tokenFile.replace(/\.claude-gui([\\/])cu-runtime([\\/])panel-token$/, '.CLAUDE-GUI$1CU-RUNTIME$2panel-token');
+    const readUpper = await api(backend.base, 'GET', `/api/files/read?path=${encodeURIComponent(upper)}`);
+    assert.notEqual(readUpper.status, 200, '大小写变体不得读出 panel-token');
+    assert.equal(readUpper.text.includes(token), false, '大小写变体响应不得含凭证');
+    // 对照:HOME 下普通文件仍可经 files/read 读出(保护只限 cu-runtime 子树)。
+    const plainFile = path.join(home, 'plain-note.txt');
+    fs.writeFileSync(plainFile, 'hello-r250');
+    const readPlain = await api(backend.base, 'GET', `/api/files/read?path=${encodeURIComponent(plainFile)}`);
+    assert.equal(readPlain.status, 200, `普通家目录文件应仍可读: ${readPlain.text.slice(0, 160)}`);
+    assert.equal(readPlain.body?.content, 'hello-r250');
   } finally { await backend.stop(); }
+  // 后端经 SIGTERM 正常退出时应删除 panel-token(退出清理任务)。
+  assert.equal(fs.existsSync(path.join(home, '.claude-gui', 'cu-runtime', 'panel-token')), false, '后端退出应删除 panel-token');
 });
 
 await check('H08', '隔离后端(非 Tauri):WS 仍下发 cu:grant-token;不写 panel-token;管理端点无凭证放行', async () => {

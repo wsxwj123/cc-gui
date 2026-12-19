@@ -159,6 +159,7 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
   - 桌面宿主下，管理端点 `POST /computer-use/enable`、`POST /computer-use/doctor`、`POST /computer-use/runtime/restart-all` 与 `GET /computer-use/access/pending` 要求 `x-cgui-grant-token` 请求头（不通过返回 403 `CU_GRANT_FORBIDDEN`）；确认卡批准与授权写入同样要求凭证。拒绝与撤销类操作不需要凭证。待决列表支持可选 `sessionId` 查询参数只返回该会话的条目。
   - 驱动子进程只继承白名单环境变量（`PATH`、`HOME`/`USERPROFILE`、`TMPDIR`/`TEMP`、系统根与区域设置等，以及 `CUA_` 前缀键）；其它变量（`ANTHROPIC_*`、SSH 代理、云凭证、代理口令、`CCGUI_*` 等）一律不继承；三个遥测/更新开关始终强制关闭。
   - 运行目录与父目录校验为真实目录、非符号链接、属主为当前用户，权限 0700；文件 0600；写盘用同目录临时文件原子替换。
+  - 通用文件接口（`/api/files/*`）拒绝整个 `~/.claude-gui/cu-runtime` 子树（含 `panel-token`、授权文件、锁与运行时描述；按真实路径比较，大小写不敏感平台归一化，HOME 为符号链接时也按真实路径判定），否则同源页面可经文件读接口读出 `panel-token`；后端正常退出时删除 `panel-token`。同用户进程（例如用户自己开的终端）仍能读该目录，这属于既有的同用户进程边界（同用户进程也能直接改授权文件），`panel-token` 文件仅作为原生外壳经 IPC 取凭证的传输媒介。
   - 确认卡的理由与应用名展示前清洗：剔除非空白控制符、格式符（含 bidi 与零宽字符）与行/段分隔符，折叠空白并按 200 字截断；React 文本渲染不变。
   - Windows 路径与禁止名单已按上节加固（拒绝 UNC/设备路径与 `..`、真实路径与存在性校验、扩展名与 8.3 短名匹配），仍需 Windows 真机验证（任务 #11）；macOS 的辅助功能/屏幕录制授权归属与同用户进程边界同理不变。
 - 不在本运行时启动过、也未调用 `launch_app` 的既有应用，没有开放工具直接枚举其 pid/window；模型可先 `launch_app` 取得 `pid`、`window_id` 再读窗口/点击（E1 实测）。
