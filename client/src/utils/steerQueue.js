@@ -78,7 +78,7 @@ export function isDeliveryBarrier(item) {
 //   ① 发送路径依赖:`const isCompact = /^\/compact\b/.test(String(prompt || '').trim());`、
 //      `const isClear = /^\/clear\b/.test(String(prompt || '').trim());`(约 5708–5709 行)——/compact 的请求体去掉模型的 [1m]
 //      (utils/chatRequest.js `isCompact ? String(model || '').replace(/\[1m\]/i, '') : model`)、显示「正在压缩上下文…」、
-//      不计用量与花费;/clear 把命令行的 "(no content)" 当空串;两者空结果时补「✅ 上下文已压缩 / 会话已清空」提示。交给命令行
+//      不计用量与花费;/clear 把命令行的 "(no content)" 当空串;两者空结果时 /clear 补「✅ 会话已清空」提示(/compact 的完成提示并入压缩分隔线)。交给命令行
 //      合批时这些都不会发生。写法与 handleSend 一致(区分大小写、先去首尾空白)。
 //   ② 入队前已拦截(约 5547–5583 行 `cmd === '/remote-control' || cmd === '/rc' || cmd === 'remote-control'`、
 //      `cmd === '/btw' || cmd.startsWith('/btw ')`,cmd 为去空白后转小写):正常不会进队列;万一在队列里(旧条目),

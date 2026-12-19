@@ -11,14 +11,15 @@ import { ModelFallbackNotice } from './ModelFallbackNotice.jsx';
 
 // Collapsed marker shown where the CLI compacted the conversation (/compact).
 // The full summary lives in the JSONL; we deliberately don't render it.
-
+// 压缩完成提示并入这一行(位于压缩发生处):/compact 的空结果不再作为本地助手消息追加到列表末尾——
+// 本地条目没有历史孪生、总排在历史之后,压缩后继续对话会一直挡在最新消息下面。文本拆成三个相邻的行内
+// span 只为兼容既有验收:最内层「上下文已压缩」保持原文(按整段文字数分隔线条数),整句仍是
+// 「✅ 上下文已压缩，可继续对话。」(innerText / textContent 在行内元素间不插空白)。
 export function CompactDivider() {
   return (
-    <div className="max-w-[var(--content-max)] mx-auto px-4 py-3 flex items-center gap-3">
+    <div data-cgui="compact-divider" className="max-w-[var(--content-max)] mx-auto px-4 py-3 flex items-center gap-3">
       <div className="flex-1 h-px bg-canvas-deep/60" />
-      <span className="text-[10px] text-ink-faint font-body uppercase tracking-wider whitespace-nowrap">
-        上下文已压缩
-      </span>
+      <span className="text-[10px] text-ink-faint font-body uppercase tracking-wider whitespace-nowrap"><span>✅ </span><span>上下文已压缩</span><span>，可继续对话。</span></span>
       <div className="flex-1 h-px bg-canvas-deep/60" />
     </div>
   );

@@ -8037,24 +8037,29 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // abort,完成代码根本执行不到 —— 挂在这里的 toast 从未生效过。
       } else if ((isClear || isCompact) && !sawError && !reattachPid) {
         // /clear 与 /compact 在 headless 下都返回空 result(无 assistant 文本),不是
-        // 错误:/clear 清空、/compact 只发 compact_boundary。给出明确提示,而不是误报
+        // 错误:/clear 清空会话、/compact 只发 compact_boundary。不误报
         // "provider 没有返回任何内容"(#4 / U8)。
+        // /clear 追加一条本地完成提示;/compact 的完成提示并入压缩分隔线(CompactDivider 显示
+        // “✅ 上下文已压缩，可继续对话。”,就在压缩发生的那一行),不再作为助手消息追加到列表末尾——
+        // 本地条目没有历史孪生、永远排在历史之后,压缩后继续对话会一直挡在最新消息下面。
         producedReply = true;
         setLiveContextUsage(null);
-        const okText = isClear ? '✅ 会话已清空，请发送新的消息。' : '✅ 上下文已压缩，可继续对话。';
-        setChatMessages((prev) => [...prev, {
-          uuid: 'chat-cleared-' + Date.now(),
-          type: 'turn',
-          localNotice: 'done', // r178c:本地提示,无历史孪生(见 utils/localNotice.js)
-          ownerKey: streamSid || sessionQueueKey,
-          timestamp: new Date().toISOString(),
-          model: streamingModel,
-          text: [okText],
-          thinking: [],
-          toolCalls: [],
-          blocks: [{ type: 'text', content: okText }],
-          usage: null,
-        }]);
+        const okText = isClear ? '✅ 会话已清空，请发送新的消息。' : '';
+        if (okText) {
+          setChatMessages((prev) => [...prev, {
+            uuid: 'chat-cleared-' + Date.now(),
+            type: 'turn',
+            localNotice: 'done', // r178c:本地提示,无历史孪生(见 utils/localNotice.js)
+            ownerKey: streamSid || sessionQueueKey,
+            timestamp: new Date().toISOString(),
+            model: streamingModel,
+            text: [okText],
+            thinking: [],
+            toolCalls: [],
+            blocks: [{ type: 'text', content: okText }],
+            usage: null,
+          }]);
+        }
       } else if (!sawError && !sawGap && !reattachPid) {
         // Stream ended with NOTHING — no text, no tools, no error envelope.
         // Long first-token latency on big sessions is handled by the server's SSE
