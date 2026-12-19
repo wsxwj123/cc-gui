@@ -61,6 +61,11 @@ jobs:
           NPM_CONFIG_REGISTRY: https://registry.npmjs.org
           NPM_CONFIG_REPLACE_REGISTRY_HOST: always
 
+      # r250:下载并校验内置电脑操控驱动 cua-driver(版本与 SHA256 见 vendor/cua-driver.lock.json),
+      # 解压到 vendor/cua-driver/,再由 tauri.conf.json 的 bundle.resources 打进安装包。
+      - name: Fetch cua-driver
+        run: node scripts/fetch-cua-driver.mjs
+
       # Build ONLY — no release inputs, so tauri-action just bundles per-OS
       # installers (dmg on macOS, nsis/msi on Windows; bundle.targets="all").
       # CGUI_PUBLIC_BUILD=1 satisfies require-public-build.cjs; a CI checkout has

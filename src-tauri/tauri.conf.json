@@ -45,7 +45,8 @@
       "../server",
       "../client/dist",
       "../node_modules",
-      "../package.json"
+      "../package.json",
+      "../vendor/cua-driver"
     ],
     "windows": {
       "webviewInstallMode": {
