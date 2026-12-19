@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import { readdir, stat, lstat, readFile, readlink, writeFile, rm, unlink } from 'fs/promises';
-import { createReadStream, realpathSync, watch as fsWatch } from 'fs';
+import { createReadStream, realpathSync, statSync, watch as fsWatch } from 'fs';
 import { broadcast } from '../broadcast.js';
-import { join, resolve, relative, extname, isAbsolute, sep } from 'path';
+import { dirname, join, resolve, relative, extname, isAbsolute, sep } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
+import { RUNTIME_DIR } from '../computer-use/cu-common.js';
 import { checkWorkspacePath, shouldFollowListedLink } from '../utils/safe-path.js';
 import { gitIn } from '../services/launch-gate.js';
 import { isWorkspaceTrusted } from '../services/workspace-trust.js';
@@ -30,25 +31,63 @@ const PROTECTED_WRITE_RELPATHS = new Set([
 ]);
 const MAX_PREVIEW_BYTES = 256 * 1024; // 256KB cap for the read endpoint
 
-// r250 安全修复:电脑操控运行时目录(~/.claude-gui/cu-runtime)含面板凭证 panel-token、授权 grants.json、
-// 单实例锁与运行时描述。整棵子树不经通用文件接口列出/读取/写入/删除——否则任何同源页面(含模型浏览器
-// 打开的本机页面)请求 /api/files/read?path=…/panel-token 即可读出凭证,把"凭证只给原生外壳"的防线绕开。
-// 比较在 realpath 之后进行;大小写不敏感平台统一转小写(防大小写变体);HOME 与 realpath(HOME) 两个基准
-// 都比,防 HOME 为符号链接时 relative 落到 .. 而放行。
+// r250 安全修复:电脑操控运行时目录含面板凭证 panel-token、授权文件 grants.json、单实例锁与运行时描述。
+// 整棵子树不经通用文件接口列出/读取/写入/删除——否则任何同源页面(含模型浏览器打开的本机页面)请求
+// /api/files/read?path=…/panel-token 即可读出凭证,把"凭证只给原生外壳"的防线绕开。
+// 基准直接取写入凭证/授权的同源常量 cu-common.RUNTIME_DIR(按 os.userInfo().homedir 定,不受 HOME 环境
+// 变量影响),并附带 HOME 派生的同名目录作双保险;每个候选按字面与 realpath 两种形态参与比较。
+// 判定以目录身份(dev+ino,沿目标真实路径向上逐级 stat)为主:不依赖平台大小写推断,大小写变体、挂载别名
+// 都按同一目录身份认;路径前缀比较仅在目录身份取不到时兜底。任何一步无法确认安全按拒绝处理(fail closed)。
 const CUA_RUNTIME_RELPATH = join('.claude-gui', 'cu-runtime');
 const FS_CASE_INSENSITIVE = process.platform === 'darwin' || process.platform === 'win32';
-let HOME_REAL = null;
-try { HOME_REAL = realpathSync(HOME); } catch { /* HOME 不可解析时只用字面值 */ }
+
+function cuaRuntimeCandidates() {
+  const list = [];
+  for (const cand of [RUNTIME_DIR, join(HOME, CUA_RUNTIME_RELPATH)]) {
+    if (typeof cand !== 'string' || !cand) continue;
+    if (!list.includes(cand)) list.push(cand);
+    try {
+      const r = realpathSync(cand);
+      if (r && !list.includes(r)) list.push(r);
+    } catch { /* 目录尚不存在:无凭证可保护,字面候选仍参与前缀兜底 */ }
+  }
+  return list;
+}
+
 function isCuaRuntimePath(real) {
   if (typeof real !== 'string' || !real) return false;
+  const dirs = cuaRuntimeCandidates();
+  // ① 目录身份:保护目录存在时取 dev+ino,沿目标真实路径逐级向上 stat 比对。
+  const ids = new Set();
+  for (const d of dirs) {
+    try {
+      const st = statSync(d);
+      if (st && st.isDirectory()) ids.add(`${st.dev}:${st.ino}`);
+    } catch { /* 目录不存在或无法查询:不进 ids */ }
+  }
+  if (ids.size > 0) {
+    let cur = real;
+    for (let i = 0; i < 64; i += 1) {
+      try {
+        const st = statSync(cur);
+        if (ids.has(`${st.dev}:${st.ino}`)) return true;
+      } catch {
+        return true; // 目标真实路径(safePath 已验存在)的祖先查不到:无法证明安全,按拒绝处理
+      }
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  // ② 前缀兜底(目录身份取不到时):与各候选目录按路径前缀比。
   const norm = (s) => (FS_CASE_INSENSITIVE ? String(s).toLowerCase() : String(s));
   const target = norm(real);
-  const dirRel = norm(CUA_RUNTIME_RELPATH);
-  for (const base of [HOME, HOME_REAL]) {
-    if (!base) continue;
-    const rel = relative(norm(base), target);
+  for (const d of dirs) {
+    const base = norm(d);
+    if (target === base) return true;
+    const rel = relative(base, target);
     if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) continue;
-    if (rel === dirRel || rel.startsWith(dirRel + sep)) return true;
+    return true;
   }
   return false;
 }
