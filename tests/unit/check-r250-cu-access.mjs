@@ -440,6 +440,52 @@ await check('A05-respond', 'respond 校验:400/403/404/409 与拒绝免凭证', 
   await assert.rejects(() => env.svc.respond(id, 'deny'), (e) => e.status === 404);
 });
 
+await check('A05b', '批准写授权失败:恢复 active 并重建超时定时器,超时后同会话可继续申请', async () => {
+  let fail = true;
+  const env = makeEnv({ deps: { writeGrants: () => { if (fail) throw new Error('disk full'); } } });
+  const tok = env.issue('s1');
+  const p = env.svc.handleRequest({ token: tok, body: { apps: ['TextEdit'], reason: '写盘失败' } });
+  await flush();
+  const id = env.requestEvents()[0].payload.id;
+  assert.equal(env.clock.pending(), 1);
+  await assert.rejects(() => env.svc.respond(id, 'always', { grantToken: 'good-panel-token' }),
+    (e) => e.status === 500 && e.code === 'CU_WRITE_FAILED' && e.error === '写授权文件失败。');
+  assert.equal(env.svc.listPending().length, 1, '失败后卡片仍为未决');
+  assert.equal(env.svc.listPending()[0].id, id);
+  assert.equal(env.clock.pending(), 1, '超时定时器已重建');
+  env.clock.advance(599_999);
+  await flush();
+  assert.equal(env.resolvedEvents().length, 0, '未到点仍挂起');
+  env.clock.advance(1);
+  const r = await p;
+  assert.equal(r.denied[0].reason, 'timeout');
+  assert.equal(r.text, '用户未在 10 分钟内答复，本次申请按拒绝处理。');
+  assert.equal(env.svc.listPending().length, 0);
+  assert.equal(env.clock.pending(), 0);
+  fail = false;
+  env.clock.advance(30_001);
+  const p3 = env.svc.handleRequest({ token: tok, body: { clipboard: true, reason: '超时后继续' } });
+  await flush();
+  assert.equal(env.requestEvents().length, 2, '超时后同会话新申请可再次弹卡');
+  await env.svc.respond(env.requestEvents()[1].payload.id, 'deny');
+  await p3;
+});
+
+await check('A05c', '批准写授权时已到期:恢复后立即按 timeout 收尾,不挂起', async () => {
+  let env;
+  env = makeEnv({ deps: { writeGrants: () => { env.clock.advance(600_000); throw new Error('late fail'); } } });
+  const tok = env.issue('s1');
+  const p = env.svc.handleRequest({ token: tok, body: { clipboard: true, reason: '到期失败' } });
+  await flush();
+  const id = env.requestEvents()[0].payload.id;
+  await assert.rejects(() => env.svc.respond(id, 'always', { grantToken: 'good-panel-token' }),
+    (e) => e.status === 500 && e.code === 'CU_WRITE_FAILED');
+  const r = await p;
+  assert.equal(r.denied[0].reason, 'timeout');
+  assert.equal(env.svc.listPending().length, 0);
+  assert.equal(env.clock.pending(), 0);
+});
+
 await check('A06-cancel', '卸载/会话结束/停止:未决申请 cancelled 收尾与广播、清空会话授权与冷却', async () => {
   const env = makeEnv();
   const tok = env.issue('s1');

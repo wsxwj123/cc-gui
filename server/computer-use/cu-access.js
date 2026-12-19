@@ -590,6 +590,13 @@ export function createCuAccessService(provided = {}) {
     const q3 = queues.get(String(req.sessionId ?? ''));
     if (q3 && !q3.activeId && !q3.waiting.length) queues.delete(String(req.sessionId ?? ''));
   }
+  function armRequestTimer(req, delayMs = req.expiresAtMs - deps.now()) {
+    req.timer = deps.setTimer(() => {
+      const cur = requests.get(req.id);
+      if (!cur || cur.settled || cur.state === 'resolving') return;
+      settleRequest(cur, 'timeout');
+    }, Math.max(0, delayMs));
+  }
 
   function requireToken(token) {
     const tok = typeof token === 'string' ? token : '';
@@ -643,11 +650,7 @@ export function createCuAccessService(provided = {}) {
     };
     const waitPromise = new Promise((resolve) => { req.resolve = resolve; });
     requests.set(id, req);
-    req.timer = deps.setTimer(() => {
-      const cur = requests.get(id);
-      if (!cur || cur.settled || cur.state === 'resolving') return;
-      settleRequest(cur, 'timeout');
-    }, Math.max(0, expiresAtMs - nowMs));
+    armRequestTimer(req, expiresAtMs - nowMs);
     if (!q.activeId) {
       q.activeId = id;
       req.state = 'active';
@@ -685,6 +688,15 @@ export function createCuAccessService(provided = {}) {
       settleRequest(req, 'deny');
       return { ok: true };
     }
+    // 进入 resolving 前清掉定时器并撤下未决卡;写授权失败时把申请放回 active 并重建超时定时器。
+    const restoreActive = () => {
+      if (req.settled) return;
+      req.state = 'active';
+      activeRequests.set(req.id, req);
+      const remaining = req.expiresAtMs - deps.now();
+      if (remaining <= 0) settleRequest(req, 'timeout');
+      else armRequestTimer(req, remaining);
+    };
     req.state = 'resolving';
     clearReqTimer(req);
     activeRequests.delete(req.id);
@@ -708,8 +720,7 @@ export function createCuAccessService(provided = {}) {
         deps.writeGrants(next);
       }
     } catch {
-      req.state = 'active';
-      activeRequests.set(req.id, req);
+      restoreActive();
       throw new CuAccessError(500, 'CU_WRITE_FAILED', '写授权文件失败。');
     }
     let restartErr = null;
