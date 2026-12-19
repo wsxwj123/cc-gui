@@ -676,6 +676,69 @@ async function main() {
     assert.equal(mgr.getRuntimes().length, 0);
     mgr.releaseLock();
   });
+
+  await check('R14', 'rekeySession:草稿临时键改到正式键(sessionId/shortId/pid 文件更新、socket 路径不变、客户端保留、triggerRestart/listForStatus/注销按新键、冲突与 no-op)', async () => {
+    const { mgr } = makeManager({ getGrantsForSession: () => ({ grants: null }) });
+    const oldKey = 'draft:draft-r14';
+    const newKey = 'dddddddd-0000-4000-8000-0000000000d1';
+    const desc = await mgr.ensureRuntime(oldKey);
+    const oldShort = shortSessionId(oldKey);
+    assert.equal(desc.shortId, oldShort);
+    const pidRec = JSON.parse(readFileSync(desc.pidPath, 'utf8'));
+    assert.equal(pidRec.sessionId, oldKey);
+    const reconnects = [];
+    const handle = mgr.registerClient(oldKey, { label: 'proc-r14', reconnect: (name) => { reconnects.push(name); } });
+    const res = mgr.rekeySession(oldKey, newKey);
+    assert.deepEqual(res, { rekeyed: true, oldKey, newKey, sessionId: newKey });
+    assert.equal(mgr.getRuntime(oldKey), null, '旧键不再可查');
+    const cur = mgr.getRuntime(newKey);
+    assert.ok(cur, '新键可查');
+    assert.equal(cur.sessionId, newKey);
+    assert.equal(cur.shortId, shortSessionId(newKey));
+    assert.equal(cur.socket, desc.socket, '已有套接字路径不变');
+    assert.equal(cur.pidPath, desc.pidPath, '文件名不变');
+    assert.equal(cur.pid, desc.pid);
+    assert.equal(cur.restarts, 0);
+    assert.equal(mgr.getSocket(newKey), desc.socket);
+    assert.equal(mgr.getSocket(oldKey), null);
+    assert.equal(existsSync(desc.socket), true);
+    const pidAfter = JSON.parse(readFileSync(desc.pidPath, 'utf8'));
+    assert.deepEqual(pidAfter, { ...pidRec, sessionId: newKey }, 'pid 文件只改 sessionId');
+    assert.equal(statSync(desc.pidPath).mode & 0o777, 0o600);
+    assert.equal(mgr.clientCount(newKey), 1, '已登记客户端保留');
+    assert.equal(mgr.clientCount(oldKey), 0);
+    assert.equal(mgr.getRuntimes()[0].sessionId, newKey);
+    assert.equal(mgr.listForStatus()[0].sessionId, newKey);
+    assert.equal(mgr.listForStatus()[0].socket, desc.socket);
+    // no-op 与目标已存在不覆盖
+    assert.deepEqual(mgr.rekeySession('no-such-old', 'x'), { rekeyed: false, reason: 'not_found' });
+    assert.deepEqual(mgr.rekeySession(newKey, newKey), { rekeyed: false, reason: 'same' });
+    assert.deepEqual(mgr.rekeySession('', newKey), { rekeyed: false, reason: 'invalid' });
+    await mgr.ensureRuntime('sess-r14-other');
+    assert.deepEqual(mgr.rekeySession(newKey, 'sess-r14-other'), { rekeyed: false, reason: 'target_exists' });
+    assert.ok(mgr.getRuntime(newKey), '冲突时源运行时保持');
+    assert.equal(mgr.getRuntime('sess-r14-other').sessionId, 'sess-r14-other', '目标不被覆盖');
+    // triggerRestart(newKey) 生效并重连,套接字沿用旧路径
+    const rr = await mgr.triggerRestart(newKey, { reason: 'grant' });
+    assert.equal(rr.restarted, true);
+    const st = mgr.listForStatus().find((x) => x.sessionId === newKey);
+    assert.equal(st.restarts, 1);
+    assert.equal(st.lastRestartReason, 'grant');
+    assert.equal(st.socket, desc.socket);
+    assert.notEqual(st.pid, desc.pid, '重启派生新进程');
+    assert.equal(await waitDead(desc.pid), true, '旧守护退出');
+    assert.deepEqual(reconnects, ['ccgui-computer-use']);
+    const pidRestarted = JSON.parse(readFileSync(desc.pidPath, 'utf8'));
+    assert.equal(pidRestarted.sessionId, newKey, '重启后 pid 文件写新正式编号');
+    assert.equal(pidRestarted.pid, st.pid);
+    // 最后一个客户端注销按新键停止运行时并删文件
+    await handle.unregister();
+    assert.equal(mgr.getRuntime(newKey), null);
+    for (const f of [desc.socket, desc.pidPath, desc.manifestPath, desc.policyPath]) assert.equal(existsSync(f), false);
+    assert.equal(mgr.getRuntime('sess-r14-other').sessionId, 'sess-r14-other');
+    await mgr.stopSession('sess-r14-other');
+    mgr.releaseLock();
+  });
 }
 
 try {

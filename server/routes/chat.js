@@ -1706,10 +1706,11 @@ function settleTurnStartedByRequest(req) {
   turnStartedByRequest.delete(req);
   if (activeProcesses.get(slot.runId) !== slot) notifyTurnEnd(slot, slot.runId);
 }
-// r151c:新会话的回合拿到会话 id(init)—— 通知一次(没挂接 = 跳过;回合钩子没挂接时本槽也没有 runtimeTurn)。
+// r151c:新会话的回合拿到会话 id(init)—— 通知一次(没挂接 = 跳过;回合钩子没挂接时本槽没有 runtimeTurn,照常通知)。
 function notifyTurnSessionBound(slot, pid) {
+  if (!hasRuntimeHook('sessionBound')) return;
   const rt = slot.runtimeTurn;
-  if (!hasRuntimeHook('sessionBound') || !rt || rt.ended || rt.epoch !== (slot.turnEpoch | 0)) return;
+  if (rt && (rt.ended || rt.epoch !== (slot.turnEpoch | 0))) return;
   callRuntimeHook('sessionBound', runtimeTurnInfo(slot, pid));
 }
 // 回合结束:只认本 slot 当前那一回合,且只报一次。

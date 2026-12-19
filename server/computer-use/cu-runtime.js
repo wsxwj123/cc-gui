@@ -926,6 +926,44 @@ export class CuRuntimeManager {
     }
   }
 
+  /**
+   * r250:草稿首进程拿到正式会话编号后改键。把会话状态从 oldKey 移到 newKey:
+   *   · sessionId/shortId 改为正式编号;已登记的客户端、重启计数、待办/进行中周期原样保留;
+   *   · 已有套接字/管道与配套文件名(`base` 及其路径)保持不变,不打断进行中的回合(草稿首进程的例外:
+   *     文件名沿用草稿期短号;之后的重启仍用现有套接字);
+   *   · `.pid` 文件里的 sessionId 改写为正式编号;
+   *   · 之后 triggerRestart(newKey)/stopSession(newKey)/客户端注销都按新键工作。
+   * 旧键不存在、新旧相同或目标键已有会话状态时安全 no-op(不覆盖),返回 {rekeyed, reason}。
+   */
+  rekeySession(oldKey, newKey) {
+    if (typeof oldKey !== 'string' || !oldKey || typeof newKey !== 'string' || !newKey) {
+      return { rekeyed: false, reason: 'invalid' };
+    }
+    if (oldKey === newKey) return { rekeyed: false, reason: 'same' };
+    const state = this.sessions.get(oldKey);
+    if (!state) return { rekeyed: false, reason: 'not_found' };
+    if (this.sessions.has(newKey)) {
+      this.logger(`[cu-runtime] rekey session=${state.shortId} target exists, skipped`);
+      return { rekeyed: false, reason: 'target_exists' };
+    }
+    this.sessions.delete(oldKey);
+    state.sessionId = newKey;
+    state.shortId = shortSessionId(newKey);
+    this.sessions.set(newKey, state);
+    for (const client of state.clients) client.sessionId = newKey;
+    if (state.pidPath) {
+      const rec = this._readPidRecord(state.pidPath);
+      if (rec && typeof rec === 'object' && !Array.isArray(rec)) {
+        try {
+          writeJsonModeFile(state.pidPath, { ...rec, sessionId: newKey }, 0o600);
+        } catch (e) {
+          this.logger(`[cu-runtime] rekey pid update failed session=${state.shortId}: ${e && e.message ? e.message : e}`);
+        }
+      }
+    }
+    return { rekeyed: true, oldKey, newKey, sessionId: newKey };
+  }
+
   _discardSessionState(state) {
     if (state.timer) { clearTimeout(state.timer); state.timer = null; }
     this._settleCycle(state.pending, null, { restarted: false, stopped: true });
@@ -1027,7 +1065,8 @@ export class CuRuntimeManager {
         state.clients.delete(entry);
         if (state.clients.size === 0) {
           try {
-            await manager.stopSession(sessionId);
+            // 用 state 当前的键(草稿首进程改键后已变成正式会话编号)
+            await manager.stopSession(state.sessionId);
           } catch (e) {
             manager.logger(`[cu-runtime] stop session=${state.shortId} failed: ${e && e.message ? e.message : e}`);
           }

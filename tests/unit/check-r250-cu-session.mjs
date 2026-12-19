@@ -55,7 +55,7 @@ const ACCESS_SERVER = join(WORKTREE, 'server', 'computer-use', 'access-server.js
 
 // 假运行时管理器:不派生任何真实进程;client 连接/注销、运行时存在与否、stopAll 都记下来供断言。
 function makeFakeManager(ctl = {}) {
-  const calls = { ensure: [], setDriver: [], register: [], unregister: [], stopSession: [], stopAll: 0 };
+  const calls = { ensure: [], setDriver: [], register: [], unregister: [], stopSession: [], rekey: [], stopAll: 0 };
   const runtimes = new Map();
   const clients = new Map();
   const m = {
@@ -72,11 +72,23 @@ function makeFakeManager(ctl = {}) {
     getSocket(sid) { return runtimes.get(sid)?.socket || null; },
     getRuntime(sid) { return runtimes.get(sid) || null; },
     clientCount(sid) { return clients.get(sid)?.size || 0; },
+    rekeySession(oldKey, newKey) {
+      calls.rekey.push([oldKey, newKey]);
+      if (typeof oldKey !== 'string' || !oldKey || typeof newKey !== 'string' || !newKey) return { rekeyed: false, reason: 'invalid' };
+      if (oldKey === newKey) return { rekeyed: false, reason: 'same' };
+      if (runtimes.has(newKey) || clients.has(newKey)) return { rekeyed: false, reason: 'target_exists' };
+      const rt = runtimes.get(oldKey);
+      const set = clients.get(oldKey);
+      if (!rt && !set) return { rekeyed: false, reason: 'not_found' };
+      if (rt) { runtimes.set(newKey, { ...rt, sessionId: newKey }); runtimes.delete(oldKey); }
+      if (set) { for (const e of set) { e.sid = newKey; e.key = newKey; } clients.set(newKey, set); clients.delete(oldKey); }
+      return { rekeyed: true, oldKey, newKey, sessionId: newKey };
+    },
     registerClient(sid, client) {
       calls.register.push({ sid, client });
       let set = clients.get(sid);
       if (!set) { set = new Set(); clients.set(sid, set); }
-      const entry = { sid, client, active: true };
+      const entry = { sid, key: sid, client, active: true };
       set.add(entry); m.lastEntry = entry;
       return {
         client, get active() { return entry.active; },
@@ -84,8 +96,8 @@ function makeFakeManager(ctl = {}) {
           if (!entry.active) return;
           entry.active = false;
           set.delete(entry);
-          calls.unregister.push({ sid, label: client.label });
-          if (set.size === 0) await m.stopSession(sid);
+          calls.unregister.push({ sid: entry.key, label: client.label });
+          if (set.size === 0) await m.stopSession(entry.key);
         },
       };
     },
@@ -351,11 +363,106 @@ try {
       r = await tryInject({}, 39);
       assert.equal(r.injected, false, 'ensureRuntime 报锁被占不注入');
       assert.ok(logs.some((l) => l.includes('CU_RUNTIME_LOCKED')));
-      // 草稿新会话(无正式 sessionId)不注入,绝不用 draftId 当会话短号
+      // 草稿新会话(无正式 sessionId)用临时键 draft:<draftId> 照常注入;正式编号与草稿编号都没有时不注入
       startError = null;
       const draftView = { ...base, sessionId: null, draftId: 'draft-abc', runId: 40 };
       const dp = await handle.hooks.prepareProcess(draftView);
-      assert.equal(dp, null, '草稿冷启没有正式会话编号时不注入');
+      assert.ok(dp?.computerUse?.inject, '草稿首进程应准备注入');
+      assert.equal(dp.computerUse.sessionId, 'draft:draft-abc', '临时键带 draft: 前缀');
+      assert.equal(dp.computerUse.provisional, true);
+      const noIdView = { ...base, sessionId: null, draftId: null, runId: 41 };
+      assert.equal(await handle.hooks.prepareProcess(noIdView), null, '没有正式编号也没有草稿编号时不注入');
+    } finally { handle.uninstall(); }
+  });
+
+  await check('D1 草稿首进程注入、sessionBound 改键、processEnded 用正式键收尾', async () => {
+    const { mgr, deps, logs } = makeDeps();
+    const handle = cu.installComputerUseSession(deps);
+    try {
+      const formal = 'bbbbbbbb-0000-4000-8000-0000000000b1';
+      const draftKey = 'draft:draft-first';
+      const view = { sessionId: null, draftId: 'draft-first', runId: 71, cwd: WORK, model: 'claude-sonnet-4-6', thirdPartyProvider: false, guiMode: 'default' };
+      const prepared = await handle.hooks.prepareProcess(view);
+      assert.equal(prepared?.computerUse?.inject, true);
+      assert.equal(prepared.computerUse.sessionId, draftKey);
+      assert.equal(prepared.computerUse.provisional, true);
+      assert.equal(prepared.computerUse.draftId, 'draft-first');
+      assert.deepEqual(mgr.calls.ensure, [draftKey], 'ensureRuntime 用临时键');
+      const opts = {};
+      chat.applySessionOptions(makeSlot({ ...view, prepared }), opts);
+      assert.deepEqual(Object.keys(opts.mcpServers || {}).sort(), ['ccgui-computer-use', 'ccgui-cu-access']);
+      assert.deepEqual(opts.mcpServers['ccgui-computer-use'].args, ['mcp', '--embedded', '--socket', `/tmp/fake-cu-${draftKey}.sock`]);
+      assert.deepEqual(new Set(opts.allowedTools), new Set(policy.ALLOWED_TOOLS));
+      assert.deepEqual(new Set(opts.disallowedTools), new Set(policy.disallowedToolsFor()));
+      const token = opts.mcpServers['ccgui-cu-access'].env.CCGUI_CU_ACCESS_TOKEN;
+      assert.deepEqual(cu.verifyAccessToken(token), { sessionId: draftKey }, '草稿期令牌校验返回临时键');
+      const reconnects = [];
+      const query = { reconnectMcpServer: async (name) => { reconnects.push(name); } };
+      handle.hooks.processStarted({ procId: 71, query, sessionId: null, prepared });
+      assert.equal(mgr.calls.register.at(-1).sid, draftKey, 'processStarted 按临时键登记');
+      assert.equal(mgr.clientCount(draftKey), 1);
+      // 正式编号到达:sessionBound 带 pid/procId 与正式 sessionId/info.draftId
+      handle.hooks.sessionBound({ pid: 71, runId: 71, sessionId: formal, draftId: 'draft-first' });
+      assert.deepEqual(mgr.calls.rekey, [[draftKey, formal]], 'manager.rekeySession 按临时键→正式键调用');
+      assert.deepEqual(cu.verifyAccessToken(token), { sessionId: formal }, '改键后令牌返回正式编号');
+      assert.equal(mgr.getSocket(draftKey), null);
+      assert.equal(mgr.getSocket(formal), `/tmp/fake-cu-${draftKey}.sock`);
+      assert.equal(mgr.clientCount(formal), 1, '客户端随运行时移到正式键');
+      await mgr.lastEntry.client.reconnect();
+      assert.deepEqual(reconnects, ['ccgui-computer-use']);
+      // 重复 sessionBound 安全 no-op
+      handle.hooks.sessionBound({ pid: 71, runId: 71, sessionId: formal, draftId: 'draft-first' });
+      assert.equal(mgr.calls.rekey.length, 1, '重复 sessionBound 不再改键');
+      // 进程结束用正式键注销客户端/吊销令牌/停运行时
+      handle.hooks.processEnded({ procId: 71, query, sessionId: formal, reason: 'exit', prepared });
+      await waitFor(() => mgr.clientCount(formal) === 0 && mgr.calls.stopSession.includes(formal), '退出后用正式键注销并停运行时');
+      await sleep(10);
+      assert.equal(cu.verifyAccessToken(token), null);
+      assert.equal(mgr.calls.stopSession.includes(draftKey), false, '不再按临时键停运行时');
+      assert.equal(mgr.calls.unregister.at(-1).sid, formal);
+      assert.ok(mgr.runtimes.size === 0);
+      assert.ok(Array.isArray(logs));
+    } finally { handle.uninstall(); }
+  });
+
+  await check('D2 草稿首进程资格失败不注入;改键目标已存在时跳过不覆盖', async () => {
+    let state = { enabled: false, thirdPartyLoad: true };
+    let driver = FAKE_DRIVER;
+    let lockOwner = null;
+    const mgr = makeFakeManager({ lockOwner: () => lockOwner });
+    const logs = [];
+    const handle = cu.installComputerUseSession({
+      manager: mgr, readState: () => state, readGrants: () => ({ apps: {} }),
+      resolveDriver: async () => driver, port: 7788, execPath: '/usr/bin/node', logger: (l) => logs.push(String(l)),
+    });
+    try {
+      const view = { sessionId: null, draftId: 'draft-q', runId: 72, cwd: WORK, model: 'claude-sonnet-4-6', thirdPartyProvider: false, guiMode: 'default' };
+      assert.equal(await handle.hooks.prepareProcess(view), null, '未启用不注入');
+      state = { enabled: true, thirdPartyLoad: true };
+      driver = { ...FAKE_DRIVER, invalidReason: 'exec_failed' };
+      assert.equal(await handle.hooks.prepareProcess(view), null, '驱动无效不注入');
+      driver = FAKE_DRIVER;
+      lockOwner = { pid: 4321, port: 7000, startedAt: '2026-01-01T00:00:00.000Z' };
+      assert.equal(await handle.hooks.prepareProcess(view), null, '单实例锁被占不注入');
+      lockOwner = null;
+      state = { enabled: true, thirdPartyLoad: false };
+      assert.equal(await handle.hooks.prepareProcess({ ...view, thirdPartyProvider: true }), null, '第三方开关关闭不注入');
+      assert.equal(mgr.calls.ensure.length, 0, '资格失败不创建运行时');
+      // 改键目标已存在:跳过不改,令牌仍归临时键
+      state = { enabled: true, thirdPartyLoad: true };
+      const formal = 'cccccccc-0000-4000-8000-0000000000c1';
+      const draftKey = 'draft:draft-q';
+      const prepared = await handle.hooks.prepareProcess(view);
+      const opts = {};
+      chat.applySessionOptions(makeSlot({ ...view, prepared }), opts);
+      const token = opts.mcpServers['ccgui-cu-access'].env.CCGUI_CU_ACCESS_TOKEN;
+      mgr.runtimes.set(formal, { sessionId: formal, socket: `/tmp/fake-cu-${formal}.sock` });
+      handle.hooks.sessionBound({ pid: 72, runId: 72, sessionId: formal, draftId: 'draft-q' });
+      assert.equal(mgr.calls.rekey.at(-1)[0], draftKey);
+      assert.deepEqual(cu.verifyAccessToken(token), { sessionId: draftKey }, '目标已存在时不改令牌归属');
+      assert.ok(logs.some((l) => l.includes('跳过')), '目标已存在记录日志并跳过');
+      assert.equal(mgr.getRuntime(formal).sessionId, formal, '目标运行时不被覆盖');
+      assert.ok(mgr.getRuntime(draftKey), '临时键运行时保留');
     } finally { handle.uninstall(); }
   });
 
@@ -539,6 +646,22 @@ try {
       assert.equal(mgr.calls.register.length, 1, 'query 创建后登记重连客户端');
       assert.equal(mgr.calls.register[0].sid, sid);
       await waitFor(() => mgr.calls.unregister.length >= 1 && mgr.clientCount(sid) === 0, '进程收尾后注销客户端', 5000);
+      // 草稿新会话(无 sessionId、带 draftId):首进程用临时键注入,sessionBound 收到正式编号后改键
+      const draftKey = 'draft:draft-int-1';
+      const r2 = await fetch(`http://127.0.0.1:${port}/api/chat`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ draftId: 'draft-int-1', cwd: WORK, prompt: 'draft cu', model: 'claude-sonnet-4-6', permissionMode: 'default', promptSuggestions: false, keepAlive: false }),
+      });
+      const body2 = await r2.json();
+      assert.equal(r2.status, 200, JSON.stringify(body2));
+      const rec2 = (globalThis.__r151bSdkCalls || []).at(-1);
+      assert.ok(rec2.options.mcpServers && Object.keys(rec2.options.mcpServers).sort().join(',') === 'ccgui-computer-use,ccgui-cu-access', '草稿首进程也注入两个 MCP');
+      assert.deepEqual(rec2.options.mcpServers['ccgui-computer-use'].args, ['mcp', '--embedded', '--socket', `/tmp/fake-cu-${draftKey}.sock`]);
+      assert.ok(mgr.calls.ensure.includes(draftKey), '草稿 ensureRuntime 用临时键');
+      const pair = mgr.calls.rekey.find(([oldKey]) => oldKey === draftKey);
+      assert.ok(pair, 'chat 的 sessionBound 触发了改键');
+      assert.match(pair[1], /^[0-9a-f-]{36}$/, '改键目标是正式会话编号');
+      await waitFor(() => mgr.calls.stopSession.includes(pair[1]), '草稿进程收尾后用正式键停运行时', 5000);
       try { chat.closeAllPersistentProcesses(); } catch {}
       await sleep(30);
     } finally {

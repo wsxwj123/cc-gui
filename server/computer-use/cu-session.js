@@ -101,6 +101,25 @@ function revokeAllTokens() {
   digestsBySession.clear();
 }
 
+// r250:草稿首进程拿到正式会话编号后,把挂在临时键下的令牌改归正式编号(verify 此后返回正式编号)。
+function rekeyAccessTokens(oldKey, newKey) {
+  if (typeof oldKey !== 'string' || !oldKey || typeof newKey !== 'string' || !newKey || oldKey === newKey) return 0;
+  const oldSet = digestsBySession.get(oldKey);
+  if (!oldSet || !oldSet.size) return 0;
+  let target = digestsBySession.get(newKey);
+  if (!target) { target = new Set(); digestsBySession.set(newKey, target); }
+  let moved = 0;
+  for (const key of oldSet) {
+    const rec = tokenByDigest.get(key);
+    if (!rec) continue;
+    rec.sessionId = newKey;
+    target.add(key);
+    moved += 1;
+  }
+  digestsBySession.delete(oldKey);
+  return moved;
+}
+
 // 「只这个会话」授权提供者(T5 经 install 参数或 setSessionGrantsProvider 登记);缺省无会话级授权。
 let sessionGrantsProvider = null;
 /** 登记「只这个会话」授权读取函数(sessionId → {apps?, clipboard?, browserProfile?} | {sessionApps?…} | null);传 null 清除。 */
@@ -194,9 +213,13 @@ async function handlePrepareProcess(inst, view) {
   const state = getState(inst);
   if (!state || state.enabled !== true) return null;
   if (view?.thirdPartyProvider === true && state.thirdPartyLoad !== true) return null;
-  // 草稿新会话冷启时没有正式会话编号:不注入(绝不拿 draftId 当会话短号);拿到会话后重开新进程才会注入。
-  const sessionId = typeof view?.sessionId === 'string' && view.sessionId ? view.sessionId : null;
-  if (!sessionId) return null;
+  // r250:界面新开的草稿会话冷启时还没有正式会话编号,用明确前缀的临时键 draft:<draftId> 照常准备运行时并注入;
+  // 拿到正式编号后经 sessionBound 改键(见 handleSessionBound)。绝不让 draftId 以裸编号形式进入对外接口字段。
+  const formalId = typeof view?.sessionId === 'string' && view.sessionId ? view.sessionId : null;
+  const draftId = !formalId && typeof view?.draftId === 'string' && view.draftId ? view.draftId : null;
+  if (!formalId && !draftId) return null;
+  const provisional = !formalId;
+  const sessionKey = formalId || `draft:${draftId}`;
   const generation = inst.generation;
   let driver;
   try {
@@ -222,27 +245,32 @@ async function handlePrepareProcess(inst, view) {
   }
   let runtime = null;
   try {
-    runtime = await m.ensureRuntime(sessionId);
+    runtime = await m.ensureRuntime(sessionKey);
   } catch (e) {
     // 不抛出中断会话启动:锁被占 / 启动失败 / 其它错误都只是本会话不注入
     logWarn(inst, `运行时启动失败，本会话不注入电脑操控：${e?.code ? `${e.code} ` : ''}${errText(e)}`);
     return null;
   }
   if (current !== inst || inst.generation !== generation) {
-    void maybeStopIdle(inst, sessionId);
+    void maybeStopIdle(inst, sessionKey);
     return null;
   }
   let socket = runtime && typeof runtime.socket === 'string' && runtime.socket ? runtime.socket : null;
   if (!socket && typeof m.getSocket === 'function') {
-    try { socket = m.getSocket(sessionId); } catch { socket = null; }
+    try { socket = m.getSocket(sessionKey); } catch { socket = null; }
   }
   if (typeof socket !== 'string' || !socket) {
-    void maybeStopIdle(inst, sessionId);
+    void maybeStopIdle(inst, sessionKey);
     return null;
   }
   const prepareId = ++inst.prepareSeq;
-  inst.preps.set(prepareId, { sessionId });
-  return { computerUse: { inject: true, prepareId, sessionId, driver, socket, generation } };
+  inst.preps.set(prepareId, { sessionId: sessionKey, provisional });
+  return {
+    computerUse: {
+      inject: true, prepareId, sessionId: sessionKey, provisional,
+      draftId: provisional ? draftId : null, driver, socket, generation,
+    },
+  };
 }
 
 // ── 钩子:sessionOptions(同步)──────────────────────────────────────────────
@@ -252,8 +280,10 @@ function handleSessionOptions(inst, view) {
   const cu = view?.prepared?.computerUse;
   if (!cu || cu.inject !== true) return null;
   if (cu.generation !== inst.generation || !inst.preps.has(cu.prepareId)) return null;
-  const sessionId = typeof view.sessionId === 'string' && view.sessionId ? view.sessionId : cu.sessionId;
-  if (!sessionId || sessionId !== cu.sessionId) return null;
+  const formalId = typeof view.sessionId === 'string' && view.sessionId ? view.sessionId : null;
+  if (!cu.provisional && (!formalId || formalId !== cu.sessionId)) return null;
+  const sessionId = cu.sessionId;
+  if (typeof sessionId !== 'string' || !sessionId) return null;
   let socket = cu.socket || null;
   if (!socket && typeof inst.manager.getSocket === 'function') {
     try { socket = inst.manager.getSocket(sessionId); } catch { socket = null; }
@@ -266,7 +296,10 @@ function handleSessionOptions(inst, view) {
   if (procId !== null) {
     const prev = inst.procs.get(procId);
     if (prev?.token) revokeAccessToken(prev.token);
-    inst.procs.set(procId, { sessionId, token, prepareId: cu.prepareId, handle: null });
+    inst.procs.set(procId, {
+      sessionId, token, prepareId: cu.prepareId, handle: null,
+      provisional: cu.provisional === true, draftId: cu.draftId || null,
+    });
   } else {
     inst.untrackedTokens.add(token);
   }
@@ -318,6 +351,48 @@ function handleProcessStarted(inst, info) {
   if (prev && prev !== handle && typeof prev.unregister === 'function') {
     Promise.resolve(prev.unregister()).catch((e) => logWarn(inst, `注销旧客户端失败：${errText(e)}`));
   }
+}
+
+// r250:草稿首进程拿到正式会话编号(sessionBound:info.pid=procId、info.sessionId=正式编号)。
+// 只处理仍挂在临时键 draft:... 上的运行时/令牌/进程映射:运行时经 rekeySession 改到正式键(套接字/pid 文件保留),
+// 令牌改归正式编号,procId→键 映射改为正式键,之后的重连/注销/清令牌/停空运行时都用正式键。
+function handleSessionBound(inst, info) {
+  if (current !== inst || !info) return;
+  const formal = typeof info.sessionId === 'string' && info.sessionId ? info.sessionId : null;
+  if (!formal) return;
+  const procId = info.pid ?? info.runId ?? null;
+  const proc = procId !== null && procId !== undefined ? inst.procs.get(procId) : null;
+  const oldKey = (proc && typeof proc.sessionId === 'string' && proc.sessionId.startsWith('draft:'))
+    ? proc.sessionId
+    : (typeof info.draftId === 'string' && info.draftId ? `draft:${info.draftId}` : null);
+  if (!oldKey || !oldKey.startsWith('draft:') || oldKey === formal) return;
+  const hasProc = [...inst.procs.values()].some((p) => p.sessionId === oldKey);
+  const hasPrep = [...inst.preps.values()].some((p) => p.sessionId === oldKey);
+  const hasTokens = digestsBySession.has(oldKey);
+  let hasRuntime = true;
+  if (typeof inst.manager.getRuntime === 'function') {
+    try { hasRuntime = !!inst.manager.getRuntime(oldKey); } catch { hasRuntime = false; }
+  }
+  if (!hasProc && !hasPrep && !hasTokens && !hasRuntime) return;
+  const m = inst.manager;
+  if (typeof m.rekeySession === 'function') {
+    let res = null;
+    try { res = m.rekeySession(oldKey, formal); } catch (e) {
+      logWarn(inst, `会话改键失败(${oldKey} → ${formal})：${errText(e)}`);
+      return;
+    }
+    if (res && res.rekeyed === false && res.reason === 'target_exists') {
+      logWarn(inst, `会话改键跳过：正式键 ${formal} 已有运行时(临时键 ${oldKey})`);
+      return;
+    }
+  }
+  for (const p of inst.preps.values()) {
+    if (p.sessionId === oldKey) { p.sessionId = formal; p.provisional = false; }
+  }
+  for (const p of inst.procs.values()) {
+    if (p.sessionId === oldKey) { p.sessionId = formal; p.provisional = false; }
+  }
+  rekeyAccessTokens(oldKey, formal);
 }
 
 // 进程结束 / 起进程失败 / prepare 后被放弃:吊销该进程令牌、注销重连客户端,必要时收掉空运行时。
@@ -404,6 +479,7 @@ export function installComputerUseSession(deps = {}) {
     sessionOptions: (view) => handleSessionOptions(inst, view),
     processStarted: (info) => handleProcessStarted(inst, info),
     processEnded: (info) => handleProcessEnded(inst, info),
+    sessionBound: (info) => handleSessionBound(inst, info),
   };
   const unhook = registerSessionRuntimeHooks(hooks);
   const handle = {
