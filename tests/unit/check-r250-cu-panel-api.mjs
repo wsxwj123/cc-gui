@@ -681,6 +681,37 @@ await check('G9', '前台到期定时器:按剩余时长设;重新开启替换;�
   assert.equal(readJsonSafe(join(CU_DIR, 'grants.json')).foreground.granted, false);
 });
 
+await check('G9b', '改剪贴板/应用保留有效前台;显式关闭才关;已过期不复活', async () => {
+  const mgr = makeManager({ runtimes: [{ sessionId: 's1' }] });
+  const { ctl, st, timers } = makeCtl({ manager: mgr });
+  st.clock = Date.parse('2026-12-19T12:00:00.000Z');
+  await ctl.updateGrants({ foreground: { granted: true, minutes: 10 } }, { credential: TOKEN });
+  const onDisk1 = readJsonSafe(join(CU_DIR, 'grants.json')).foreground;
+  assert.deepEqual(onDisk1, {
+    granted: true, grantedAt: '2026-12-19T12:00:00.000Z', expiresAt: '2026-12-19T12:10:00.000Z',
+  });
+  const n = mgr.restarts.length;
+  const r1 = await ctl.updateGrants({ clipboard: true }, { credential: TOKEN });
+  assert.deepEqual(r1.foreground, { granted: true, expiresAt: '2026-12-19T12:10:00.000Z' });
+  assert.deepEqual(readJsonSafe(join(CU_DIR, 'grants.json')).foreground, onDisk1, '改剪贴板不丢 grantedAt/expiresAt');
+  assert.deepEqual(mgr.restarts[n], { reason: 'grant' }, '仅因剪贴板变化重启,不是前台变化');
+  await ctl.updateGrants({ bundleId: 'com.example.Notes', name: 'Notes', granted: true }, { credential: TOKEN });
+  assert.deepEqual(readJsonSafe(join(CU_DIR, 'grants.json')).foreground, onDisk1, '加应用不丢前台');
+  assert.equal(timers.active().length, 1, '前台到期定时器仍有效');
+  const beforeRestarts = mgr.restarts.length;
+  await ctl.updateGrants({ clipboard: true }, { credential: TOKEN });
+  assert.equal(mgr.restarts.length, beforeRestarts, '授权未变化不重启');
+  await ctl.updateGrants({ foreground: { granted: false } }, { credential: '' });
+  assert.deepEqual(readJsonSafe(join(CU_DIR, 'grants.json')).foreground, { granted: false, grantedAt: null, expiresAt: null });
+  assert.equal(timers.active().length, 0);
+  // 已过期(到期定时器尚未触发)时改剪贴板:按关闭归一,不复活
+  await ctl.updateGrants({ foreground: { granted: true, minutes: 5 } }, { credential: TOKEN });
+  st.clock = Date.parse('2026-12-19T12:16:00.000Z');
+  await ctl.updateGrants({ clipboard: false }, { credential: '' });
+  assert.deepEqual(readJsonSafe(join(CU_DIR, 'grants.json')).foreground, { granted: false, grantedAt: null, expiresAt: null });
+  assert.deepEqual((await ctl.getGrants()).foreground, { granted: false, expiresAt: null });
+});
+
 await check('G10', '写授权文件失败 → 500 CU_WRITE_FAILED「写授权文件失败。」', async () => {
   mkdirSync(join(CU_DIR, 'grants.json'), { recursive: true });
   try {

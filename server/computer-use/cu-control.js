@@ -692,7 +692,17 @@ export function createComputerUseControl(options = {}) {
           granted: before.browserProfile && before.browserProfile.granted === true,
           grantedAt: before.browserProfile && before.browserProfile.granted === true ? (before.browserProfile.grantedAt ?? null) : null,
         },
-        foreground: { granted: false, grantedAt: null, expiresAt: null },
+        // 默认保留仍在有效期内的前台授权,避免改剪贴板/应用时静默关闭前台;已过期按关闭归一,不复活。
+        foreground: (() => {
+          const eff = effectiveForeground(before, nowMs);
+          if (eff.granted !== true) return { granted: false, grantedAt: null, expiresAt: null };
+          return {
+            granted: true,
+            grantedAt: before.foreground && typeof before.foreground.grantedAt === 'string'
+              ? before.foreground.grantedAt : null,
+            expiresAt: eff.expiresAt,
+          };
+        })(),
         apps: {},
       };
       for (const [id, entry] of effectiveAppEntries(before, platform)) {
