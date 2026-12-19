@@ -176,7 +176,7 @@ function listDir(dir, readdir) {
  */
 export function listInstalledApps({
   platform = process.platform,
-  homedir = osHomedir(),
+  homedir = () => osHomedir(),
   readdir = fsReaddirSync,
   readFile = fsReadFileSync,
   stat = fsStatSync,
