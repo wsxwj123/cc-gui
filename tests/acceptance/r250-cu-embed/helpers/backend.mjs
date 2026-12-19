@@ -21,7 +21,7 @@ export const readText = (f) => { try { return fs.readFileSync(f, 'utf8'); } catc
 export const exists = (f) => fs.existsSync(f);
 export async function waitFor(fn, ms = 15_000, step = 150) {
   const t0 = Date.now();
-  for (;;) { const v = await fn().catch(() => null); if (v) return v; if (Date.now() - t0 > ms) return null; await sleep(step); }
+  for (;;) { const v = await Promise.resolve().then(() => fn()).catch(() => null); if (v) return v; if (Date.now() - t0 > ms) return null; await sleep(step); }
 }
 export function manifest() { return JSON.parse(fs.readFileSync(manifestPath(), 'utf8')); }
 
@@ -118,7 +118,7 @@ export function parseToolsFromArgv(argv, flag) {
 export function spawnBackend(label, { port, driver = FAKE_DRIVER, scenario = {}, home = null, driverPathCopy = null } = {}) {
   if (RESERVED.includes(port) || port === BACKEND_PORT || port === PAGE_PORT) throw new Error(`端口 ${port} 不合规`);
   const root = path.join(tmpRoot(), `${label}-${uniq()}`);
-  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const h = home || path.join(root, 'home');
   const claudeCtl = path.join(h, 'fake-claude');
   fs.mkdirSync(path.join(h, '.claude'), { recursive: true });
@@ -151,15 +151,22 @@ export function spawnBackend(label, { port, driver = FAKE_DRIVER, scenario = {},
     CUA_FAKE_DRIVER_LOG: driverLog, CUA_FAKE_DRIVER_SCENARIO: scenarioFile,
     NODE_OPTIONS: `--import=${noout} --import=${pre}`,
   });
-  if (driverPathCopy) { fs.mkdirSync(path.dirname(driverPathCopy), { recursive: true }); fs.copyFileSync(FAKE_DRIVER, driverPathCopy); fs.chmodSync(driverPathCopy, 0o755); env.CCGUI_CUA_DRIVER = driverPathCopy; }
+  if (driverPathCopy) {
+    // 假驱动 import './tool-lists.mjs',复制可执行文件时把同目录的依赖一并复制。
+    fs.mkdirSync(path.dirname(driverPathCopy), { recursive: true });
+    fs.copyFileSync(FAKE_DRIVER, driverPathCopy); fs.chmodSync(driverPathCopy, 0o755);
+    const tl = path.join(path.dirname(FAKE_DRIVER), 'tool-lists.mjs');
+    if (fs.existsSync(tl)) fs.copyFileSync(tl, path.join(path.dirname(driverPathCopy), 'tool-lists.mjs'));
+    env.CCGUI_CUA_DRIVER = driverPathCopy;
+  }
   else if (driver === null) env.CCGUI_CUA_DRIVER = path.join(root, 'no-such-driver');
   else env.CCGUI_CUA_DRIVER = driver;
-  fs.mkdirSync(root, { recursive: true });
   const logPath = path.join(root, 'server.log');
-  const out = fs.openSync(logPath, 'w');
-  const child = spawn('sandbox-exec', ['-f', sb, process.execPath, path.join(WORKTREE, 'server', 'index.js')], { cwd: root, env, stdio: ['ignore', out, out], detached: false });
+  // 子进程推迟到 start() 才派生:只创建不 start 的实例(如失败路径里的后续夹具)不会占端口与单实例锁。
+  let child = null;
+  let out = null;
   const inst = {
-    label, root, home: h, port, base: `http://127.0.0.1:${port}`, proc: child, child,
+    label, root, home: h, port, base: `http://127.0.0.1:${port}`, proc: null, child: null,
     runtimeDir: path.join(h, '.claude-gui', 'cu-runtime'), driverLog, scenarioFile, logPath, claudeCtl,
     http: (method, p, body, opts) => http(inst.base, method, p, body, opts),
     token: () => wsGrantToken(inst.base),
@@ -168,6 +175,11 @@ export function spawnBackend(label, { port, driver = FAKE_DRIVER, scenario = {},
     spawnRecords: () => spawnRecords(root),
     spawnOf: (sid) => spawnRecordOfSession(sid, root),
     async start(timeoutMs = 30_000) {
+      if (!child) {
+        out = fs.openSync(logPath, 'w');
+        child = spawn('sandbox-exec', ['-f', sb, process.execPath, path.join(WORKTREE, 'server', 'index.js')], { cwd: root, env, stdio: ['ignore', out, out], detached: false });
+        inst.child = child; inst.proc = child;
+      }
       const ok = await waitFor(async () => { const r = await fetch(`${inst.base}/api/health`, { signal: AbortSignal.timeout(1500) }); return r.ok; }, timeoutMs, 200);
       if (!ok) throw new Error(`临时后端 ${label}(端口 ${port})起不来:看 ${logPath}`);
       return inst;
@@ -179,11 +191,12 @@ export function spawnBackend(label, { port, driver = FAKE_DRIVER, scenario = {},
       return pids;
     },
     async stop() {
+      if (!child) return;
       try { child.kill('SIGTERM'); } catch { /* */ }
       const dead = await waitFor(async () => { try { process.kill(child.pid, 0); return false; } catch { return true; } }, 3000, 100);
       if (!dead) { try { child.kill('SIGKILL'); } catch { /* */ } }
       for (const pid of inst.driverPids()) { try { process.kill(pid, 'SIGKILL'); } catch { /* */ } }
-      try { fs.closeSync(out); } catch { /* */ }
+      try { if (out !== null) fs.closeSync(out); } catch { /* */ }
     },
   };
   return inst;

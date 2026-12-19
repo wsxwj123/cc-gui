@@ -101,7 +101,8 @@ test('M02 授权变化重启运行时:串行递增 restarts、reason 取值、�
     const B = await prepSession(inst, 'm02b');
     const b0 = await runtimeOf(inst, B.sess.sid);
     expect(b0 && b0.restarts === 0).toBe(true);
-    const pA = access.callTool('request_access', { clipboard: true, reason: '会话内剪贴板' }, 60_000);
+    // 剪贴板已在前面全局授权,改申请尚未获准的另一个应用来验证「只这个会话」不影响会话 B。
+    const pA = access.callTool('request_access', { apps: ['Calculator'], reason: '会话内应用' }, 60_000);
     const pend2 = await waitFor(async () => { const r = await inst.http('GET', '/computer-use/access/pending'); return r.body?.requests?.[0] || null; }, 10_000, 150);
     expect(pend2).toBeTruthy();
     expect((await inst.http('POST', `/computer-use/access/respond/${pend2.id}`, { decision: 'session' }, { token: tok })).status).toBe(200);
@@ -172,7 +173,8 @@ test('M03 命令行 MCP 注入与工具名单:两份 MCP 配置、43 个允许�
     expect(allowed.sort()).toEqual(expAllowed);
     expect(denied.sort()).toEqual(expDenied);
     expect(allowed.filter((n) => denied.includes(n)), '允许与禁用不得有交集').toEqual([]);
-    expect(allowed.length + denied.length).toBe(63);
+    // 63 = 41 个开放电脑操控工具 + 22 个不开放;另外 2 个是 ccgui-cu-access 的申请/查询工具(只在 allowed)。
+    expect(allowed.length + denied.length).toBe(65);
     const cj = readJson(path.join(inst.home, '.claude.json'));
     expect(cj?.mcpServers?.['ccgui-computer-use'], '不应写 ~/.claude.json').toBeUndefined();
     const state = readJson(path.join(inst.runtimeDir, 'state.json'));

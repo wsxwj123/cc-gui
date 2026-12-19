@@ -283,7 +283,8 @@ test('H07 卸载(enabled:false):未决申请按 cancelled 收尾、守护进程�
     const aenv = mcp?.mcpServers?.['ccgui-cu-access']?.env || {};
     access = startAccessServer({ HOME: inst.home, ...aenv });
     await access.initialize();
-    const pendingCall = access.callTool('request_access', { apps: ['TextEdit'], reason: '卸载前申请' }, 60_000);
+    // TextEdit 已在上面授权为「以后都允许」,改申请未获准的剪贴板才会弹卡等待答复。
+    const pendingCall = access.callTool('request_access', { clipboard: true, reason: '卸载前申请' }, 60_000);
     const pend = await waitFor(async () => { const r = await inst.http('GET', '/computer-use/access/pending'); return r.body?.requests?.length ? r.body.requests : null; }, 10_000, 150);
     expect(pend && pend[0].items[0].id, '未决申请应出现在 pending').toBeTruthy();
     const dis = await inst.http('POST', '/computer-use/enable', { enabled: false });

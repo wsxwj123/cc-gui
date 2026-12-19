@@ -10,11 +10,13 @@
 # 收尾:kill 只按 .artifacts/pids 里记录的 pid,绝不 pkill / 不按端口或进程名去杀。
 # 本套件不要和别的验收套件同时运行,也不要同时跑两份。
 set -euo pipefail
+umask 077
 
 SUITE="$(cd "$(dirname "$0")" && pwd)"
 WORKTREE="$(cd "$SUITE/../../.." && pwd)"
 ART="$SUITE/.artifacts"
-SHORT_ROOT="/tmp/r25-$$"
+SHORT_ROOT="$(mktemp -d /tmp/r25.XXXXXX)"
+[ -O "$SHORT_ROOT" ] && [ ! -L "$SHORT_ROOT" ] || { echo "临时目录不合规:$SHORT_ROOT" >&2; exit 1; }
 export R250_SHORT_ROOT="$SHORT_ROOT"
 ROOT="$SHORT_ROOT/run"
 PIDFILE="$ART/pids"
@@ -27,7 +29,6 @@ done
 
 for v in $(env | sed -n 's/^\(CU_ALLOW_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 
-node -e 'for (const p of process.argv.slice(1)) require("fs").rmSync(p, { recursive: true, force: true });' "$SHORT_ROOT" "$ROOT"
 mkdir -p "$ROOT/home/.claude" "$ROOT/home/.claude-gui" "$ROOT/fixture-workspace" "$ART"
 chmod 755 "$SUITE/helpers/fake-driver.mjs"
 node "$SUITE/helpers/fixtures.mjs" >/dev/null
@@ -54,6 +55,7 @@ cleanup() {
     sleep 0.5
   done
   while read -r name pid; do if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null || true; fi; done < "$PIDFILE"
+  node -e 'for (const p of process.argv.slice(1)) require("fs").rmSync(p, { recursive: true, force: true });' "$SHORT_ROOT" 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT
