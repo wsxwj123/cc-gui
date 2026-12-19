@@ -1,0 +1,906 @@
+// r250 T6 —— 电脑操控的后端控制层:状态、单实例锁、启用/卸载、授权表读写、环境自检、
+// 全局重启调度与前台到期定时器(INTERFACE §2.1 / §3 / §5 / §7 / §8;PLAN §4.2 / §4.7)。
+// 路由(server/routes/computer-use.js)只做 HTTP 封装;启动接线(server/index.js)调 startComputerUseControl()。
+// 所有可注入依赖都能经 createComputerUseControl(options) 替换,便于单测(假 manager / 假探测 / 假时钟与定时器)。
+import { spawn, execFileSync } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import os from 'node:os';
+import { join } from 'node:path';
+import { registerShutdownTask } from '../utils/shutdown.js';
+import { resolveDriver, hostBundleId as computeHostBundleId } from './cu-driver.js';
+import {
+  GRANTS_FILE, RUNTIME_DIR, effectiveAppEntries, effectiveForeground, foregroundRemainingMs,
+  readGrants, readState, restoreForegroundOnStartup, updateState, writeGrants,
+} from './cu-grants.js';
+import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId, normalizeAppIdForGrant } from './cu-common.js';
+import { forbiddenAppReason, forbiddenGrantMessage } from './forbidden-apps.js';
+import { grantTokenMatches } from './grant-token.js';
+import { getCuAccessService } from './cu-access.js';
+import { appFromBundleDir } from './cu-apps.js';
+import { probePermissions, fallbackHostApp, hostAppFromSource } from './cu-doctor.js';
+
+export const CU_SUPPORTED = process.platform === 'darwin' || process.platform === 'win32';
+export const CU_ERROR_TEXT = Object.freeze({
+  DRIVER_MISSING: '未找到电脑操控驱动（cua-driver）。',
+  WRITE_FAILED: '写状态文件失败。',
+  GRANTS_WRITE_FAILED: '写授权文件失败。',
+  INVALID_ENABLED: 'enabled 必须是布尔值。',
+  INVALID_THIRD_PARTY: 'thirdPartyLoad 必须是布尔值。',
+  INVALID_MINUTES: 'minutes 必须是 5 到 240 之间的整数。',
+  FOREGROUND_MOVED: '前台操控已改为整体开关，请使用 foreground 字段。',
+  NEEDS_FIELD: '至少要给 bundleId 或 screenScope。',
+  RUNTIME_FAILED_PREFIX: '电脑操控运行时启动失败：',
+});
+
+export class CuControlError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.name = 'CuControlError';
+    this.status = status;
+    this.code = code;
+    this.error = message;
+  }
+}
+
+const errText = (e) => (e && typeof e.message === 'string' ? e.message : String(e ?? ''));
+const isoOf = (ms) => new Date(ms).toISOString();
+
+/** 审计日志值(永不抛错;字符串转义+截断,对象只记类型)。 */
+export function auditValue(value) {
+  if (value === undefined || value === null) return '-';
+  if (typeof value === 'string') return JSON.stringify(value.replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ').slice(0, 200)).slice(1, -1);
+  if (typeof value === 'boolean' || typeof value === 'number') return String(value);
+  if (Array.isArray(value)) return '[array]';
+  return `[${typeof value}]`;
+}
+
+let _winSessionZero = null;
+/** Windows:后端进程是否位于 Session 0(系统服务会话)。进程内只判定一次,判定失败按 false(不误报)。 */
+export function detectWindowsSessionZero(platform = process.platform) {
+  if (platform !== 'win32') return false;
+  if (_winSessionZero !== null) return _winSessionZero;
+  let result = false;
+  try {
+    const out = execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-Command', '(Get-Process -Id $PID).SessionId',
+    ], { timeout: 4000, encoding: 'utf8', windowsHide: true });
+    result = Number(String(out).trim()) === 0;
+  } catch { result = false; }
+  _winSessionZero = result;
+  return result;
+}
+
+/** 只读检查旧用户级 ~/.claude.json 是否仍登记 ccgui-computer-use(不打印内容、不写)。 */
+export async function checkLegacyRegistration(home) {
+  try {
+    const raw = await readFile(join(home, '.claude.json'), 'utf8');
+    const j = JSON.parse(raw);
+    const servers = j && typeof j === 'object' && !Array.isArray(j) ? j.mcpServers : null;
+    return Boolean(servers && typeof servers === 'object' && !Array.isArray(servers)
+      && Object.prototype.hasOwnProperty.call(servers, 'ccgui-computer-use'));
+  } catch { return false; }
+}
+
+const MAC_ROOTS = [
+  '/Applications', '/Applications/Utilities',
+  '/System/Applications', '/System/Applications/Utilities',
+  '/System/Library/CoreServices/Applications', '/System/Library/CoreServices',
+];
+const MAC_SKIP_DIRS = new Set(['Contents', 'Resources', 'Frameworks', 'PlugIns', 'Helpers', 'XPCServices', 'MacOS']);
+const MAC_APP_MAX = 3000;
+
+/** 扫描已安装应用(含 .app 路径,供 /apps 与 /app-info)。macOS 读 Info.plist;Windows/其它返回空。 */
+export function scanInstalledApps({ platform = process.platform, home = null } = {}) {
+  if (platform !== 'darwin') return [];
+  const roots = [...MAC_ROOTS, home ? join(home, 'Applications') : null].filter(Boolean);
+  const seen = new Set();
+  const out = [];
+  const queue = roots.map((dir) => ({ dir, depth: 0 }));
+  while (queue.length && out.length < MAC_APP_MAX) {
+    const { dir, depth } = queue.shift();
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const ent of entries) {
+      const name = String(ent && ent.name ? ent.name : '');
+      if (!name || name.startsWith('.')) continue;
+      const full = join(dir, name);
+      let isDir = false;
+      try { isDir = typeof ent.isDirectory === 'function' ? ent.isDirectory() : statSync(full).isDirectory(); } catch { isDir = false; }
+      if (/\.app$/i.test(name)) {
+        const app = appFromBundleDir(full, { platform });
+        if (!app || seen.has(app.id)) continue;
+        seen.add(app.id);
+        out.push({ id: app.id, name: app.name, path: full });
+        if (out.length >= MAC_APP_MAX) break;
+        continue;
+      }
+      if (isDir && depth < 4 && !MAC_SKIP_DIRS.has(name)) queue.push({ dir: full, depth: depth + 1 });
+    }
+  }
+  return out;
+}
+
+function restartFailureMessage(e) {
+  const msg = errText(e);
+  if (e && e.code === 'CU_RUNTIME_START_FAILED' && msg.startsWith(CU_ERROR_TEXT.RUNTIME_FAILED_PREFIX)) return msg;
+  return `${CU_ERROR_TEXT.RUNTIME_FAILED_PREFIX}${msg}`;
+}
+
+/** 授权表对外视图(INTERFACE §3.2 GET/POST /grants 共用)。 */
+export function grantsView(grants, { sessionGrants = [] } = {}, now = Date.now()) {
+  const fg = effectiveForeground(grants, now);
+  return {
+    screenScope: Boolean(grants && grants.screenScope && grants.screenScope.granted === true),
+    clipboard: Boolean(grants && grants.clipboard && grants.clipboard.granted === true),
+    browserProfile: Boolean(grants && grants.browserProfile && grants.browserProfile.granted === true),
+    foreground: { granted: fg.granted === true, expiresAt: fg.granted === true ? fg.expiresAt : null },
+    apps: effectiveAppEntries(grants).map(([bundleId, entry]) => ({
+      bundleId,
+      name: entry && typeof entry.name === 'string' && entry.name ? entry.name : bundleId,
+      granted: true,
+      grantedAt: entry && typeof entry.grantedAt === 'string' ? entry.grantedAt : null,
+    })),
+    sessionGrants: Array.isArray(sessionGrants) ? sessionGrants : [],
+    grantsPath: GRANTS_FILE,
+  };
+}
+
+/** 控制层工厂。options 均可省略;单测可注入 manager/probe/时钟/定时器/会话授权等。 */
+export function createComputerUseControl(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const platform = opts.platform || process.platform;
+  const supported = typeof opts.supported === 'boolean' ? opts.supported : (platform === 'darwin' || platform === 'win32');
+  const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+  const setTimer = typeof opts.setTimer === 'function'
+    ? opts.setTimer
+    : ((fn, ms) => { const t = setTimeout(fn, ms); if (typeof t.unref === 'function') t.unref(); return t; });
+  const clearTimer = typeof opts.clearTimer === 'function'
+    ? opts.clearTimer
+    : ((t) => { try { clearTimeout(t); } catch { /* ignore */ } });
+  const getHome = () => {
+    try { return typeof opts.getHomedir === 'function' ? opts.getHomedir() : os.homedir(); } catch { return os.homedir(); }
+  };
+  const resolveDriverFn = typeof opts.resolveDriver === 'function' ? opts.resolveDriver : (() => resolveDriver());
+  const probeFn = typeof opts.probePermissions === 'function' ? opts.probePermissions : probePermissions;
+  const probeTimeoutMs = opts.probeTimeoutMs ?? 4500;
+  const debounceMs = opts.restartDebounceMs ?? 100;
+  const access = opts.access || {
+    listAllSessionGrants: () => { try { return getCuAccessService().listAllSessionGrants(); } catch { return []; } },
+    onComputerUseDisabled: () => { try { getCuAccessService().onComputerUseDisabled(); } catch { /* ignore */ } },
+  };
+  const syncSession = typeof opts.syncSession === 'function'
+    ? opts.syncSession
+    : async (o) => {
+      try {
+        const mod = await import('./cu-session.js');
+        if (typeof mod.syncComputerUseSession === 'function') return await mod.syncComputerUseSession(o);
+      } catch { /* 未装配会话钩子时按无操作处理 */ }
+      return { ok: true, enabled: false, stopped: 0 };
+    };
+  const shutdownRegister = opts.registerShutdownTask === undefined ? registerShutdownTask : opts.registerShutdownTask;
+  const logErr = (line) => { try { console.error(line); } catch { /* ignore */ } };
+
+  let managerInstance = opts.manager || null;
+  async function getManager() {
+    if (managerInstance) return managerInstance;
+    if (typeof opts.getManager === 'function') {
+      managerInstance = await opts.getManager();
+      return managerInstance;
+    }
+    const mod = await import('./cu-session.js');
+    managerInstance = mod.getRuntimeManager();
+    return managerInstance;
+  }
+
+  // ── 驱动解析缓存 ─────────────────────────────────────────────────────────
+  let driverPromise = null;
+  function ensureDriver() {
+    if (!driverPromise) {
+      driverPromise = Promise.resolve()
+        .then(() => resolveDriverFn())
+        .catch((e) => { logErr(`[cu-driver] 解析驱动失败: ${errText(e)}`); return null; });
+    }
+    return driverPromise;
+  }
+
+  // ── 系统授权探测(单飞 + 上次成功值缓存)───────────────────────────────────
+  const hostAppFallback = () => fallbackHostApp({
+    platform,
+    execPath: typeof opts.execPath === 'string' ? opts.execPath : process.execPath,
+    hostBundleId: typeof opts.hostBundleId === 'string' ? opts.hostBundleId : null,
+  });
+  let permCurrent = null;
+  let permPromise = null;
+  const ensurePermCurrent = () => {
+    if (!permCurrent) permCurrent = { accessibility: false, screenRecording: false, hostApp: hostAppFallback() };
+    return permCurrent;
+  };
+
+  async function runProbe() {
+    if (platform !== 'darwin') return { ok: false, skipped: true, error: '仅 macOS 需要系统授权探测' };
+    const driver = await ensureDriver();
+    if (!driver || typeof driver.path !== 'string' || !driver.path || driver.invalidReason) {
+      return { ok: false, error: '驱动不可用' };
+    }
+    let res;
+    try {
+      res = await probeFn({ driverPath: driver.path, platform, timeoutMs: probeTimeoutMs, env: opts.probeEnv || process.env });
+    } catch (e) { res = { ok: false, error: errText(e) }; }
+    if (!res || res.ok !== true) return { ok: false, error: (res && res.error) || '探测失败' };
+    const hostApp = hostAppFromSource(res.source || null, hostAppFallback());
+    return { ok: true, accessibility: res.accessibility === true, screenRecording: res.screenRecording === true, hostApp };
+  }
+
+  /** 发起一次探测(单飞):成功更新当前值与上次成功基线;失败保留上次成功值/保守默认。 */
+  function refreshPermissions({ note = false } = {}) {
+    if (permPromise) return permPromise;
+    const p = (async () => {
+      const res = await runProbe();
+      if (res.ok) {
+        permCurrent = { accessibility: res.accessibility, screenRecording: res.screenRecording, hostApp: res.hostApp };
+        if (note) {
+          const m = await getManager().catch(() => null);
+          if (m && typeof m.notePermissionCheck === 'function') {
+            try { m.notePermissionCheck({ accessibility: res.accessibility, screenRecording: res.screenRecording }); } catch { /* ignore */ }
+          }
+        }
+      }
+      return res;
+    })();
+    permPromise = p;
+    p.then(() => { if (permPromise === p) permPromise = null; }, () => { if (permPromise === p) permPromise = null; });
+    return p;
+  }
+
+  async function lockInfo() {
+    const m = await getManager().catch(() => null);
+    if (!m || typeof m.lockStatus !== 'function') return { manager: m, held: false, lockedByOther: null };
+    let ls;
+    try { ls = m.lockStatus() || {}; } catch { ls = {}; }
+    return { manager: m, held: ls.held === true, lockedByOther: ls.lockedByOther || null };
+  }
+
+  function lockedError(lock) {
+    const pid = lock && lock.pid != null ? lock.pid : '?';
+    return new CuControlError(409, 'CU_RUNTIME_LOCKED', `电脑操控运行时被另一个 CC-GUI 实例（进程 ${pid}）占用。`);
+  }
+
+  async function permissionSnapshot() {
+    if (platform !== 'darwin') return null;
+    // 首次启动真驱动冷启动可能较慢(实测数秒):status 最多等 2.5 秒,过后用当前缓存(探测在后台继续,
+    // 完成后下次 status 读到真实值),避免面板首次打开长时间空着。
+    if (permPromise) {
+      await Promise.race([
+        Promise.resolve(permPromise).catch(() => {}),
+        new Promise((resolve) => { const t = setTimeout(resolve, 2500); if (typeof t.unref === 'function') t.unref(); }),
+      ]);
+    }
+    const cur = ensurePermCurrent();
+    return {
+      accessibility: cur.accessibility === true,
+      screenRecording: cur.screenRecording === true,
+      hostApp: {
+        bundleId: String(cur.hostApp && cur.hostApp.bundleId || ''),
+        executable: String(cur.hostApp && cur.hostApp.executable || ''),
+        name: String(cur.hostApp && cur.hostApp.name || ''),
+      },
+    };
+  }
+
+  /** GET /computer-use/status 的字段与 reason 优先级(INTERFACE §3.1)。 */
+  async function status() {
+    const driver = await ensureDriver();
+    const { manager: m, lockedByOther } = await lockInfo();
+    const st = readState();
+    const sessionZero = detectWindowsSessionZero(platform);
+    const reason = !driver ? 'CU_DRIVER_MISSING'
+      : driver.invalidReason ? 'CU_DRIVER_INVALID'
+        : lockedByOther ? 'CU_RUNTIME_LOCKED'
+          : sessionZero ? 'CU_SESSION_ZERO' : null;
+    const permissions = await permissionSnapshot();
+    let runtimes = [];
+    if (!lockedByOther && m && typeof m.getRuntimes === 'function') {
+      try { runtimes = Array.isArray(m.getRuntimes()) ? m.getRuntimes() : []; } catch { runtimes = []; }
+    }
+    return {
+      platform,
+      supported,
+      reason,
+      runtimeLock: lockedByOther
+        ? { pid: lockedByOther.pid, port: lockedByOther.port ?? null, startedAt: lockedByOther.startedAt }
+        : null,
+      enabled: st.enabled === true,
+      appIdKind: platform === 'win32' ? 'exePath' : 'bundleId',
+      runtimeDir: RUNTIME_DIR,
+      grantsPath: GRANTS_FILE,
+      legacyRegistration: await checkLegacyRegistration(getHome()),
+      driver: driver ? {
+        path: driver.path,
+        source: driver.source,
+        version: driver.version ?? null,
+        expectedVersion: driver.expectedVersion ?? null,
+        versionMismatch: driver.versionMismatch === true,
+        invalidReason: driver.invalidReason || null,
+      } : null,
+      permissions,
+      sessionZero,
+      runtimes,
+    };
+  }
+
+  // ── 启用 / 卸载(INTERFACE §3.2;PLAN §4.7 顺序)─────────────────────────
+  // backendStartedAt 与锁记录的 startedAt 对齐:运行时 pid 文件里的 backendStartedAt 必须等于 lock.startedAt。
+  function syncBackendStartedAt(m) {
+    try { if (m && m.lock && typeof m.lock.startedAt === 'string') m.backendStartedAt = m.lock.startedAt; } catch { /* ignore */ }
+  }
+
+  async function acquireLockForEnable() {
+    const m = await getManager();
+    if (m && typeof m.acquireLock === 'function') {
+      try { await m.acquireLock(); } catch (e) {
+        if (e && e.code === 'CU_RUNTIME_LOCKED') {
+          throw new CuControlError(409, 'CU_RUNTIME_LOCKED', errText(e));
+        }
+        throw new CuControlError(500, 'CU_WRITE_FAILED', CU_ERROR_TEXT.WRITE_FAILED);
+      }
+      syncBackendStartedAt(m);
+    }
+    const { lockedByOther } = await lockInfo();
+    if (lockedByOther) throw lockedError(lockedByOther);
+  }
+
+  async function enable(body) {
+    const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    const hasEnabled = b.enabled !== undefined;
+    const hasThird = b.thirdPartyLoad !== undefined;
+    if (hasEnabled && typeof b.enabled !== 'boolean') {
+      throw new CuControlError(400, 'CU_INVALID_ARGUMENT', CU_ERROR_TEXT.INVALID_ENABLED);
+    }
+    if (hasThird && typeof b.thirdPartyLoad !== 'boolean') {
+      throw new CuControlError(400, 'CU_INVALID_ARGUMENT', CU_ERROR_TEXT.INVALID_THIRD_PARTY);
+    }
+    if (!hasEnabled && !hasThird) {
+      throw new CuControlError(400, 'CU_INVALID_ARGUMENT', CU_ERROR_TEXT.INVALID_ENABLED);
+    }
+    if (!hasEnabled) {
+      // 只改第三方会话开关:不触碰运行时与锁
+      try { updateState({ thirdPartyLoad: b.thirdPartyLoad }); } catch (e) {
+        logErr(`[cu-control] 写状态文件失败: ${errText(e)}`);
+        throw new CuControlError(500, 'CU_WRITE_FAILED', CU_ERROR_TEXT.WRITE_FAILED);
+      }
+      const st = readState();
+      return { ok: true, enabled: st.enabled === true, thirdPartyLoad: st.thirdPartyLoad === true };
+    }
+    if (b.enabled === true) {
+      await acquireLockForEnable();
+      const driver = await ensureDriver();
+      if (!driver) throw new CuControlError(409, 'CU_DRIVER_MISSING', CU_ERROR_TEXT.DRIVER_MISSING);
+      if (driver.invalidReason) throw new CuControlError(409, 'CU_DRIVER_INVALID', `电脑操控驱动无法使用：${driver.invalidReason}`);
+      try {
+        updateState({ enabled: true, ...(hasThird ? { thirdPartyLoad: b.thirdPartyLoad } : {}) });
+      } catch (e) {
+        logErr(`[cu-control] 写状态文件失败: ${errText(e)}`);
+        throw new CuControlError(500, 'CU_WRITE_FAILED', CU_ERROR_TEXT.WRITE_FAILED);
+      }
+      scheduleForegroundTimerFromDisk();
+      return { ok: true, enabled: true };
+    }
+    // 卸载:① state.json ② 未决申请按 cancelled 并清会话级授权 ③ 停运行时/吊销令牌 ④ 清前台定时器
+    try {
+      updateState({ enabled: false, ...(hasThird ? { thirdPartyLoad: b.thirdPartyLoad } : {}) });
+    } catch (e) {
+      logErr(`[cu-control] 写状态文件失败: ${errText(e)}`);
+      throw new CuControlError(500, 'CU_WRITE_FAILED', CU_ERROR_TEXT.WRITE_FAILED);
+    }
+    try { access.onComputerUseDisabled(); } catch (e) { logErr(`[cu-control] 清理未决申请失败: ${errText(e)}`); }
+    try { await syncSession({ enabled: false }); } catch (e) { logErr(`[cu-control] 停止运行时失败: ${errText(e)}`); }
+    clearForegroundTimer();
+    return { ok: true, enabled: false };
+  }
+
+  // ── 环境自检与重启全部(INTERFACE §3.2)──────────────────────────────────
+  async function doctor() {
+    const driver = await ensureDriver();
+    const { manager: m, lockedByOther } = await lockInfo();
+    const sessionZero = detectWindowsSessionZero(platform);
+    const checks = {};
+    let driverOk = false;
+    if (!driver) {
+      checks.driver = { ok: false, detail: CU_ERROR_TEXT.DRIVER_MISSING };
+    } else if (driver.invalidReason) {
+      checks.driver = { ok: false, detail: driver.invalidReason };
+    } else {
+      driverOk = true;
+      checks.driver = { ok: true, detail: `${driver.version || '未知版本'}（${driver.path}）` };
+    }
+    if (!supported) {
+      checks.runtime = { ok: false, detail: '当前平台不支持电脑操控。' };
+    } else if (lockedByOther) {
+      checks.runtime = { ok: false, detail: `被另一个 CC-GUI 实例（进程 ${lockedByOther.pid}）占用。` };
+    } else {
+      checks.runtime = { ok: true, detail: '单实例锁与运行时目录可用' };
+    }
+
+    let permissionMissing = false;
+    let hostApp = (permCurrent && permCurrent.hostApp) || hostAppFallback();
+    if (platform === 'darwin') {
+      const pr = await refreshPermissions({ note: false });
+      if (pr && pr.ok) {
+        hostApp = pr.hostApp;
+        checks.accessibility = { ok: pr.accessibility === true, detail: pr.accessibility === true ? '已授权' : '未授权' };
+        checks.screenRecording = { ok: pr.screenRecording === true, detail: pr.screenRecording === true ? '已授权' : '未授权' };
+        permissionMissing = checks.accessibility.ok === false || checks.screenRecording.ok === false;
+        let changed = false;
+        if (m && typeof m.notePermissionCheck === 'function') {
+          try {
+            changed = m.notePermissionCheck({ accessibility: pr.accessibility === true, screenRecording: pr.screenRecording === true }) === true;
+          } catch { changed = false; }
+        }
+        if (changed && m && typeof m.restartAll === 'function') {
+          try { await m.restartAll({ reason: 'recheck' }); } catch (e) {
+            logErr(`[cu-runtime] recheck 重启失败: ${errText(e)}`);
+          }
+        }
+      } else {
+        const detail = `无法取得系统授权状态${pr && pr.error ? `：${pr.error}` : ''}`;
+        checks.accessibility = { ok: null, detail };
+        checks.screenRecording = { ok: null, detail };
+      }
+    } else {
+      checks.accessibility = { ok: null, detail: platform === 'win32' ? '不适用（Windows 没有系统授权模型）' : '不适用' };
+      checks.screenRecording = { ok: null, detail: platform === 'win32' ? '不适用（Windows 没有系统授权模型）' : '不适用' };
+    }
+    if (platform === 'win32') {
+      checks.interactiveSession = sessionZero
+        ? { ok: false, detail: '后端运行在系统服务会话（Session 0），不是交互式桌面会话。' }
+        : { ok: true, detail: '交互式桌面会话' };
+    } else {
+      checks.interactiveSession = { ok: null, detail: '不适用' };
+    }
+    const ok = driverOk && checks.runtime.ok === true
+      && checks.accessibility.ok !== false && checks.screenRecording.ok !== false
+      && checks.interactiveSession.ok !== false;
+    return {
+      ok,
+      ...(permissionMissing ? { code: 'CU_PERMISSION_REQUIRED' } : {}),
+      checks: {
+        driver: checks.driver,
+        runtime: checks.runtime,
+        accessibility: checks.accessibility,
+        screenRecording: checks.screenRecording,
+        interactiveSession: checks.interactiveSession,
+      },
+      hostApp: {
+        bundleId: String(hostApp.bundleId || ''),
+        executable: String(hostApp.executable || ''),
+        name: String(hostApp.name || ''),
+      },
+    };
+  }
+
+  async function restartAll() {
+    const { manager: m, lockedByOther } = await lockInfo();
+    if (lockedByOther) throw lockedError(lockedByOther);
+    if (!m || typeof m.restartAll !== 'function') {
+      throw new CuControlError(500, 'CU_RUNTIME_START_FAILED', `${CU_ERROR_TEXT.RUNTIME_FAILED_PREFIX}运行时管理器不可用`);
+    }
+    try {
+      const r = await m.restartAll({ reason: 'recheck', force: true });
+      return { ok: true, restarted: typeof r?.restarted === 'number' ? r.restarted : 0 };
+    } catch (e) {
+      if (e && e.code === 'CU_RUNTIME_LOCKED') {
+        const { lockedByOther: lock } = await lockInfo();
+        throw lockedError(e.lock || lock);
+      }
+      throw new CuControlError(500, 'CU_RUNTIME_START_FAILED', restartFailureMessage(e));
+    }
+  }
+
+  async function runtime() {
+    const { manager: m, lockedByOther } = await lockInfo();
+    let runtimes = [];
+    if (!lockedByOther && m && typeof m.listForStatus === 'function') {
+      try { runtimes = Array.isArray(m.listForStatus()) ? m.listForStatus() : []; } catch { runtimes = []; }
+    }
+    return { runtimes };
+  }
+
+  // ── 授权表(op /grants)与前台的到期定时器 ─────────────────────────────────
+  function sessionGrantsSafe() {
+    try { const list = access.listAllSessionGrants(); return Array.isArray(list) ? list : []; } catch { return []; }
+  }
+  function viewNow() {
+    const t = now();
+    let g;
+    try { g = readGrants({ now: t, platformName: platform }); } catch { g = null; }
+    return grantsView(g || {}, { sessionGrants: sessionGrantsSafe() }, t);
+  }
+  async function getGrants() { return viewNow(); }
+
+  /** 只读当前启用与第三方会话开关(GET /computer-use/state;补 status 字段集合之外的读取入口)。 */
+  function getState() {
+    const st = readState();
+    return { ok: true, enabled: st.enabled === true, thirdPartyLoad: st.thirdPartyLoad === true };
+  }
+
+  let fgTimer = null;
+  let fgToken = 0;
+  function clearForegroundTimer() {
+    if (fgTimer !== null) { try { clearTimer(fgTimer); } catch { /* ignore */ } fgTimer = null; }
+    fgToken += 1;
+  }
+  function armForegroundTimer(ms) {
+    clearForegroundTimer();
+    const token = fgToken;
+    const delay = Math.max(0, Math.min(Number.isFinite(ms) ? ms : 0, 2147483647));
+    fgTimer = setTimer(() => {
+      if (token !== fgToken) return;
+      fgTimer = null;
+      onForegroundTimer();
+    }, delay);
+  }
+  function scheduleForegroundTimerFromDisk() {
+    try {
+      const t = now();
+      const g = readGrants({ now: t, platformName: platform });
+      const eff = effectiveForeground(g, t);
+      if (!eff.granted) { clearForegroundTimer(); return; }
+      const remain = foregroundRemainingMs(g, t);
+      armForegroundTimer(remain <= 0 ? 0 : remain);
+    } catch { clearForegroundTimer(); }
+  }
+  function onForegroundTimer() {
+    let res;
+    try { res = restoreForegroundOnStartup({ now: now(), platformName: platform }); } catch (e) {
+      logErr(`[cu-grants] 前台到期复核失败: ${errText(e)}`);
+      return;
+    }
+    if (res && res.cleared) {
+      clearForegroundTimer();
+      scheduleRestart('foreground-expire').catch((e) => logErr(`[cu-runtime] foreground-expire 重启失败: ${errText(e)}`));
+      return;
+    }
+    if (res && res.active && res.remainingMs > 0) { armForegroundTimer(res.remainingMs); return; }
+    clearForegroundTimer();
+  }
+
+  // 重启合并窗口(§3.2:100ms 内多次触发合并一次,原因取最后到达者)
+  let pendingRestart = null;
+  function settleRestart(batch, err, value) {
+    const waiters = batch.waiters;
+    batch.waiters = [];
+    for (const w of waiters) { if (err) w.reject(err); else w.resolve(value); }
+  }
+  function scheduleRestart(reason) {
+    return new Promise((resolvePromise, rejectPromise) => {
+      if (!pendingRestart) {
+        const batch = { reason, waiters: [], timer: null };
+        pendingRestart = batch;
+        batch.timer = setTimeout(() => {
+          if (pendingRestart === batch) pendingRestart = null;
+          (async () => {
+            try {
+              const { manager: m, lockedByOther } = await lockInfo();
+              if (lockedByOther) { settleRestart(batch, lockedError(lockedByOther)); return; }
+              if (!m || typeof m.restartAll !== 'function') { settleRestart(batch, null, { ok: true, restarted: 0 }); return; }
+              const r = await m.restartAll({ reason: batch.reason });
+              settleRestart(batch, null, { ok: true, restarted: typeof r?.restarted === 'number' ? r.restarted : 0 });
+            } catch (e) {
+              if (e && e.code === 'CU_RUNTIME_LOCKED') {
+                const { lockedByOther: lock } = await lockInfo().catch(() => ({ lockedByOther: null }));
+                settleRestart(batch, lockedError(e.lock || lock));
+              } else {
+                settleRestart(batch, new CuControlError(500, 'CU_RUNTIME_START_FAILED', restartFailureMessage(e)));
+              }
+            }
+          })();
+        }, debounceMs);
+      }
+      pendingRestart.reason = reason;
+      pendingRestart.waiters.push({ resolve: resolvePromise, reject: rejectPromise });
+    });
+  }
+
+  let mutationTail = Promise.resolve();
+  function enqueueMutation(fn) {
+    const run = mutationTail.then(fn, fn);
+    mutationTail = run.then(() => {}, () => {});
+    return run;
+  }
+
+  function parseForegroundField(raw) {
+    if (raw === undefined) return null;
+    const obj = typeof raw === 'boolean' ? { granted: raw } : raw;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'foreground 必须是对象。');
+    }
+    if (typeof obj.granted !== 'boolean') {
+      throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'foreground.granted 必须是布尔值。');
+    }
+    if (obj.granted === true) {
+      const minutes = obj.minutes === undefined ? 60 : obj.minutes;
+      if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 5 || minutes > 240) {
+        throw new CuControlError(400, 'CU_INVALID_ARGUMENT', CU_ERROR_TEXT.INVALID_MINUTES);
+      }
+      return { granted: true, minutes };
+    }
+    return { granted: false };
+  }
+
+  /** POST /computer-use/grants:参数校验(400)→ 凭证(403)→ 禁止名单(403)→ 串行写入 → 等重启完成。 */
+  async function updateGrants(body, { credential = '' } = {}) {
+    const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    const hasApp = b.bundleId !== undefined;
+    let appId = null;
+    if (hasApp) {
+      const checked = normalizeAppIdForGrant(b.bundleId, platform);
+      if (!checked.ok) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', checked.error);
+      appId = checked.id;
+    }
+    if (hasApp && b.foreground !== undefined) {
+      throw new CuControlError(400, 'CU_INVALID_ARGUMENT', CU_ERROR_TEXT.FOREGROUND_MOVED);
+    }
+    if (b.granted !== undefined && typeof b.granted !== 'boolean') {
+      throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'granted 必须是布尔值。');
+    }
+    for (const k of ['screenScope', 'clipboard', 'browserProfile']) {
+      if (b[k] !== undefined && typeof b[k] !== 'boolean') {
+        throw new CuControlError(400, 'CU_INVALID_ARGUMENT', `${k} 必须是布尔值。`);
+      }
+    }
+    const fg = parseForegroundField(b.foreground);
+    const appGrant = hasApp && b.granted !== false;
+    const appRevoke = hasApp && b.granted === false;
+    const hasAny = hasApp || b.screenScope !== undefined || b.clipboard !== undefined || b.browserProfile !== undefined || fg !== null;
+    if (!hasAny) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', CU_ERROR_TEXT.NEEDS_FIELD);
+
+    const positive = appGrant || b.screenScope === true || b.clipboard === true || b.browserProfile === true
+      || (fg !== null && fg.granted === true);
+    const fgText = fg ? (fg.granted ? `yes:${fg.minutes}` : 'no') : '-';
+    const audit = (outcome, cred) => {
+      try {
+        console.warn('[cu-grants] %s %s credential=%s bundleId=%s screenScope=%s foreground=%s',
+          positive ? 'grant' : 'revoke', outcome, cred ? 'yes' : 'no',
+          auditValue(b.bundleId), auditValue(b.screenScope), fgText);
+      } catch { /* 记日志失败不影响请求 */ }
+    };
+    let credOk = false;
+    if (typeof credential === 'string' && credential) {
+      try { credOk = grantTokenMatches(credential) === true; } catch { credOk = false; }
+    }
+    if (positive && !credOk) {
+      audit('rejected:CU_GRANT_FORBIDDEN', false);
+      throw new CuControlError(403, 'CU_GRANT_FORBIDDEN', GRANT_FORBIDDEN_MESSAGE);
+    }
+    if (appGrant) {
+      const reason = forbiddenAppReason(appId, platform);
+      if (reason) {
+        audit('rejected:CU_APP_FORBIDDEN', credOk);
+        throw new CuControlError(403, 'CU_APP_FORBIDDEN', forbiddenGrantMessage(reason));
+      }
+    }
+
+    const outcome = await enqueueMutation(async () => {
+      const nowMs = now();
+      const before = readGrants({ now: nowMs, platformName: platform });
+      const next = {
+        version: 2,
+        screenScope: {
+          granted: before.screenScope && before.screenScope.granted === true,
+          grantedAt: before.screenScope && before.screenScope.granted === true ? (before.screenScope.grantedAt ?? null) : null,
+        },
+        clipboard: {
+          granted: before.clipboard && before.clipboard.granted === true,
+          grantedAt: before.clipboard && before.clipboard.granted === true ? (before.clipboard.grantedAt ?? null) : null,
+        },
+        browserProfile: {
+          granted: before.browserProfile && before.browserProfile.granted === true,
+          grantedAt: before.browserProfile && before.browserProfile.granted === true ? (before.browserProfile.grantedAt ?? null) : null,
+        },
+        foreground: { granted: false, grantedAt: null, expiresAt: null },
+        apps: {},
+      };
+      for (const [id, entry] of effectiveAppEntries(before, platform)) {
+        next.apps[id] = { name: entry && entry.name ? entry.name : id, grantedAt: entry && entry.grantedAt ? entry.grantedAt : null };
+      }
+      if (appGrant) {
+        let existingKey = Object.prototype.hasOwnProperty.call(next.apps, appId) ? appId : null;
+        if (!existingKey) {
+          const want = normalizeAppId(appId, platform);
+          for (const [k] of effectiveAppEntries(next, platform)) {
+            if (normalizeAppId(k, platform) === want) { existingKey = k; break; }
+          }
+        }
+        const prevName = existingKey && next.apps[existingKey] ? next.apps[existingKey].name : '';
+        const nameIn = typeof b.name === 'string' && b.name.trim() ? b.name.trim() : (prevName || appId);
+        if (existingKey && existingKey !== appId) delete next.apps[existingKey];
+        next.apps[appId] = { name: nameIn, grantedAt: isoOf(nowMs) };
+      } else if (appRevoke) {
+        let hit = Object.prototype.hasOwnProperty.call(next.apps, appId) ? appId : null;
+        if (!hit) {
+          const want = normalizeAppId(appId, platform);
+          for (const [k] of effectiveAppEntries(next, platform)) {
+            if (normalizeAppId(k, platform) === want) { hit = k; break; }
+          }
+        }
+        if (hit) delete next.apps[hit];
+      }
+      const applyToggle = (key, val) => {
+        if (val === undefined) return;
+        const cur = next[key];
+        if ((cur.granted === true) === (val === true)) return;
+        next[key] = val === true ? { granted: true, grantedAt: isoOf(nowMs) } : { granted: false, grantedAt: null };
+      };
+      applyToggle('screenScope', b.screenScope);
+      applyToggle('clipboard', b.clipboard);
+      applyToggle('browserProfile', b.browserProfile);
+      if (fg) {
+        next.foreground = fg.granted
+          ? { granted: true, grantedAt: isoOf(nowMs), expiresAt: isoOf(nowMs + fg.minutes * 60000) }
+          : { granted: false, grantedAt: null, expiresAt: null };
+      }
+      const fingerprint = (g) => JSON.stringify({
+        s: g.screenScope && g.screenScope.granted === true,
+        c: g.clipboard && g.clipboard.granted === true,
+        b: g.browserProfile && g.browserProfile.granted === true,
+        f: effectiveForeground(g, nowMs),
+        a: effectiveAppEntries(g, platform).map(([id, e]) => [id, e && e.name ? e.name : id, e && e.grantedAt ? e.grantedAt : null]),
+      });
+      if (fingerprint(before) === fingerprint(next)) {
+        audit('ok', credOk);
+        return { changed: false, reason: null };
+      }
+      try {
+        writeGrants(next, { platformName: platform, now: nowMs });
+      } catch (e) {
+        logErr(`[cu-grants] 写授权文件失败: ${errText(e)}`);
+        audit('rejected:CU_WRITE_FAILED', credOk);
+        throw new CuControlError(500, 'CU_WRITE_FAILED', CU_ERROR_TEXT.GRANTS_WRITE_FAILED);
+      }
+      audit('ok', credOk);
+      scheduleForegroundTimerFromDisk();
+      return { changed: true, reason: fg && fg.granted === true ? 'foreground-on' : 'grant' };
+    });
+    // 重启调度放在串行写盘队列之外:并发到达的多次授权变化才能归入同一个 100ms 合并窗口。
+    if (outcome && outcome.changed) {
+      try { await scheduleRestart(outcome.reason); } catch (e) {
+        if (e instanceof CuControlError) throw e;
+        throw new CuControlError(500, 'CU_RUNTIME_START_FAILED', restartFailureMessage(e));
+      }
+    }
+    return { ok: true, ...viewNow() };
+  }
+
+  // ── 应用枚举、app-info、打开系统设置(旧接口行为不变)────────────────────
+  async function installedApps() {
+    try {
+      if (typeof opts.listApps === 'function') return await opts.listApps();
+      return scanInstalledApps({ platform, home: getHome() });
+    } catch { return []; }
+  }
+  async function listApps() {
+    const grants = readGrants({ now: now(), platformName: platform });
+    const grantedIds = new Set(effectiveAppEntries(grants, platform).map(([id]) => normalizeAppId(id, platform)));
+    const installed = await installedApps();
+    const byId = new Map();
+    for (const entry of Array.isArray(installed) ? installed : []) {
+      const id = entry && typeof entry.id === 'string' ? entry.id
+        : (entry && typeof entry.bundleId === 'string' ? entry.bundleId : '');
+      if (!id) continue;
+      const key = normalizeAppId(id, platform);
+      if (byId.has(key)) continue;
+      byId.set(key, {
+        bundleId: id,
+        name: typeof entry.name === 'string' && entry.name ? entry.name : id,
+        granted: grantedIds.has(key),
+      });
+    }
+    const apps = [...byId.values()].sort((a, b) => (a.bundleId < b.bundleId ? -1 : a.bundleId > b.bundleId ? 1 : 0));
+    return { ok: true, apps };
+  }
+  async function appInfo(bundleId) {
+    const installed = await installedApps();
+    const list = Array.isArray(installed) ? installed : [];
+    let hit = list.find((a) => a && (a.id === bundleId || a.bundleId === bundleId)) || null;
+    if (!hit && platform === 'win32') {
+      let ok = false;
+      try { ok = existsSync(bundleId); } catch { ok = false; }
+      if (ok) {
+        const parts = String(bundleId).split(/[\\/]+/).filter(Boolean);
+        const file = parts.length ? parts[parts.length - 1] : bundleId;
+        hit = { id: bundleId, name: file.replace(/\.exe$/i, '') || bundleId, path: bundleId };
+      }
+    }
+    if (!hit) return { ok: true, bundleId, installed: false, name: null, path: null };
+    return {
+      ok: true,
+      bundleId,
+      installed: true,
+      name: typeof hit.name === 'string' && hit.name ? hit.name : bundleId,
+      path: typeof hit.path === 'string' && hit.path ? hit.path : null,
+    };
+  }
+  async function openSettings({ pane = 'accessibility' } = {}) {
+    if (platform !== 'darwin') return { ok: false, error: '仅 macOS 支持打开系统设置。' };
+    const url = pane === 'screenRecording'
+      ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
+      : 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility';
+    try {
+      const child = spawn('open', [url], { detached: true, stdio: 'ignore' });
+      child.on('error', () => { /* 打开失败不抛 */ });
+      if (typeof child.unref === 'function') child.unref();
+      return { ok: true };
+    } catch (e) { return { ok: false, error: errText(e) }; }
+  }
+
+  // ── 启动引导(单实例锁 / 陈旧清理 / 前台到期恢复 / 权限基线 / 退出任务)────
+  let started = false;
+  let shutdownRegistered = false;
+  async function start() {
+    if (started) return { started: true };
+    started = true;
+    const m = await getManager().catch((e) => { logErr(`[cu-control] 运行时管理器不可用: ${errText(e)}`); return null; });
+    if (m && typeof m.acquireLock === 'function') {
+      try { await m.acquireLock(); } catch (e) {
+        if (e && e.code === 'CU_RUNTIME_LOCKED') { /* 被另一个存活后端占用:保持锁定态,不接管 */ }
+        else logErr(`[cu-control] 获取单实例锁失败: ${errText(e)}`);
+      }
+      syncBackendStartedAt(m);
+    }
+    const { lockedByOther } = await lockInfo();
+    if (m && !lockedByOther && typeof m.cleanupStale === 'function') {
+      try { await m.cleanupStale(); } catch (e) { logErr(`[cu-control] 启动清理残留运行时失败: ${errText(e)}`); }
+    }
+    try {
+      const res = restoreForegroundOnStartup({ now: now(), platformName: platform });
+      if (res && res.active && res.remainingMs > 0) armForegroundTimer(res.remainingMs);
+    } catch (e) { logErr(`[cu-grants] 前台到期恢复失败: ${errText(e)}`); }
+    if (platform === 'darwin') {
+      refreshPermissions({ note: true }).catch(() => { /* 探测失败回退默认 */ });
+    }
+    if (shutdownRegister && !shutdownRegistered) {
+      shutdownRegistered = true;
+      try {
+        shutdownRegister('computer-use', async () => {
+          clearForegroundTimer();
+          try {
+            const cur = await getManager().catch(() => null);
+            if (cur && typeof cur.stopAll === 'function') await cur.stopAll();
+          } catch (e) { logErr(`[cu-control] 退出停止运行时失败: ${errText(e)}`); }
+          try {
+            const cur = await getManager().catch(() => null);
+            if (cur && typeof cur.releaseLock === 'function') cur.releaseLock();
+          } catch { /* ignore */ }
+        }, { phase: 'release' });
+        shutdownRegister('computer-use-lock', () => {
+          try { if (managerInstance && typeof managerInstance.releaseLock === 'function') managerInstance.releaseLock(); } catch { /* ignore */ }
+        }, { phase: 'kill' });
+      } catch (e) { logErr(`[cu-control] 注册退出任务失败: ${errText(e)}`); }
+    }
+    return { started: true, lockedByOther: Boolean(lockedByOther) };
+  }
+
+  return {
+    start, status, enable, doctor, restartAll, runtime,
+    getGrants, getState, updateGrants, listApps, appInfo, openSettings,
+    refreshPermissions, scheduleForegroundTimerFromDisk, onForegroundTimer, clearForegroundTimer,
+    getManager, ensureDriver,
+  };
+}
+
+let singleton = null;
+/** 路由与启动接线共用的默认控制层单例。 */
+export function getComputerUseControl() {
+  if (!singleton) singleton = createComputerUseControl({});
+  return singleton;
+}
+/** 仅供单测替换默认单例。 */
+export function setComputerUseControlForTests(control) { singleton = control || null; }
+/** 启动接线:按需以 options 创建默认单例并执行启动引导。 */
+export async function startComputerUseControl(options = {}) {
+  if (options && typeof options === 'object' && Object.keys(options).length > 0) {
+    singleton = createComputerUseControl(options);
+  }
+  return getComputerUseControl().start();
+}

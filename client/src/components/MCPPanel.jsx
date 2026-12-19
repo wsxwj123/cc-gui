@@ -21,104 +21,144 @@ function formatPingDetail(d) {
     : `${head}${d.stderr ? '\n\n' + d.stderr : '\n(未捕获到子进程报错;可能是命令静默挂起或网络超时)'}`;
 }
 
-// ── 桌面操控(computer use)一键安装卡 ─────────────────────────────────
-// 自带 MCP server(零依赖 Node 脚本 + Python 执行层,见 server/computer-use/)。
-// 注册走通用 POST/DELETE /api/mcp(缓存失效/换代戳/agents 同步全在那一侧),
-// 这里只负责:拿脚本绝对路径拼命令行、装/卸、跑 doctor 给权限状态。
-//
-// 平台差异(r142):mac 的卖点是"后台定向投递不抢前台";Windows 上后台是**阶梯**
-// (UI Automation 元素级 → 消息投递),覆盖不到的应用会明确报错,全局投递只在用户显式
-// 同意后才走。所以副标题与降级提示条都按 /status.inputMode 写实话(mac 那句在 Windows 上是假话)。
-const CU_SUBTITLE = {
-  background: '让会话能截图、点鼠标、敲键盘、读窗口。模型可见的工具注册为「computer-use」;截图/窗口查询完全被动,点击优先后台投递不抢你的前台。',
-  'background-partial': '让会话能截图、点鼠标、敲键盘、读窗口。模型可见的工具注册为「computer-use」;点击/输入优先后台(UI Automation 元素级 → 消息投递),覆盖不到的应用会明确报错,不会偷偷改成抢前台的操作。',
-  'background-message-only': '让会话能截图、点鼠标、敲键盘、读窗口。模型可见的工具注册为「computer-use」;点击/输入只能走消息投递(仅传统桌面程序有效,浏览器类应用大概率无效);不会抢前台。',
-  'global-only': '让会话能截图、点鼠标、敲键盘、读窗口。模型可见的工具注册为「computer-use」;后台通道不可用,只有你显式同意后才走全局投递 ⇒ 不会自动抢前台。',
-  none: '让会话能截图、窗口列表与光标查询。当前阶段仅支持截图、窗口列表与光标查询;点击与输入尚未提供。',
-};
-// 降级提示条:partial/message-only 是黄(能用但有边界),global-only 是红(后台通道不可用),
-// none 是灰(还没建立结论)。mac('background')没有这一条 —— 输出与修前逐字一致。
-const CU_MODE_NOTE = {
-  'background-partial': { tone: 'warn', text: 'Windows 后台通道:优先后台(UIA 元素级 + 消息投递),覆盖不到的应用会明确报错,不会偷偷抢前台。' },
-  'background-message-only': { tone: 'warn', text: 'UIA 不可用(comtypes 未就绪):点击/输入只能走消息投递,仅传统桌面程序有效、浏览器类应用大概率无效;不会抢前台。' },
-  'global-only': { tone: 'error', text: '后台通道不可用;只有你显式同意(foreground:true)后才走全局投递 ⇒ 不会自动抢前台。' },
-  none: { tone: 'muted', text: '点击与输入尚未建立可用性结论:先点「准备环境」跑一次探测;结论出来之前不声明输入可用。' },
-};
+// ── 电脑操控卡片(r250:内置 cua-driver)─────────────────────────────────
+// 状态从 GET /api/computer-use/status 读取,提示文案与 testid 对齐 INTERFACE §2.1;
+// 安装/卸载走 POST /api/computer-use/enable {enabled};第三方会话开关写 state.json.thirdPartyLoad;
+// 「环境自检」与「重新检测」走 POST /api/computer-use/doctor(缺授权用 check_permissions 的真实宿主 App 名);
+// 旧引擎的运行时准备入口已移除。
+const CU_DRIVER_MISSING_TEXT = '未找到电脑操控驱动（cua-driver）。安装包已自带驱动；从源码运行时请执行 node scripts/fetch-cua-driver.mjs，或设置环境变量 CCGUI_CUA_DRIVER 指向驱动程序。';
+const CU_ENABLE_NOTE = '已启用电脑操控：新开的会话立即生效，已打开的会话需重开后再使用。';
+const CU_MODE_NOTE = '默认在后台操作，不移动你的鼠标；需要前台操控时在下方开启。';
+const CU_THIRD_PARTY_LABEL = '第三方模型会话也加载电脑操控（每次请求约多 2.7 万 token）';
+const CU_SESSION_ZERO_TEXT = '电脑操控需要在已登录的桌面会话中运行，当前后端运行在系统服务会话（Session 0）。';
+const CU_PERM_OPEN = '打开系统设置';
+const CU_RECHECK = '重新检测';
+const CU_ENGINE_SUBTITLE = '让会话能查看窗口、点击、输入、读写剪贴板与操作浏览器。模型可见的 41 个工具由内置 cua-driver 提供；默认在后台操作，不移动你的鼠标。';
+
+function permissionMissingParts(st) {
+  if (!st || st.platform !== 'darwin') return null;
+  const p = st.permissions;
+  if (!p || typeof p !== 'object') return null;
+  const missing = [];
+  if (p.accessibility === false) missing.push('辅助功能');
+  if (p.screenRecording === false) missing.push('屏幕录制');
+  if (!missing.length) return null;
+  const host = p.hostApp && typeof p.hostApp === 'object' ? p.hostApp : {};
+  const hostName = host.name || host.bundleId || 'CC-GUI';
+  const pane = p.accessibility === false ? 'accessibility' : 'screenRecording';
+  return { missing, hostName, pane };
+}
 
 function ComputerUseCard({ onChanged }) {
   const [st, setSt] = useState(null); // /api/computer-use/status
   const [busy, setBusy] = useState('');
   const [doctor, setDoctor] = useState(null);
   const [err, setErr] = useState('');
+  const [runtimeErr, setRuntimeErr] = useState('');
+  const [third, setThird] = useState(true); // state.json.thirdPartyLoad 默认开
+  const [thirdBusy, setThirdBusy] = useState(false);
+  const thirdTouched = useRef(false);
 
-  const load = () => {
-    fetch('/api/computer-use/status').then((r) => r.json()).then(setSt).catch(() => {});
-  };
-  useEffect(load, []);
+  const load = () => fetch('/api/computer-use/status')
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => { if (d && typeof d === 'object') setSt(d); })
+    .catch(() => {});
+  useEffect(() => {
+    load();
+    // thirdPartyLoad 不在 status 字段集合里:单独只读当前状态;取不到时按默认开。
+    fetch('/api/computer-use/state')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (!thirdTouched.current && d && typeof d.thirdPartyLoad === 'boolean') setThird(d.thirdPartyLoad); })
+      .catch(() => {});
+  }, []);
 
-  if (!st) return null;                       // 还没拿到 status:先不画(与修前一致)
-  if (!st.supported) {                        // 平台不支持:给占位卡,不许整张消失(§4.2)
+  if (!st) return null; // 还没拿到 status:先不画
+  if (!st.supported) {
     return (
       <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 mb-2">
         <div className="text-[12px] text-ink font-body font-medium">桌面操控(computer use)</div>
         <div data-testid="cu-card-subtitle" className="text-[10.5px] text-ink-faint font-body leading-snug mt-0.5">
-          当前平台({st.platform})不支持:{st.reason || '没有可用的执行层'}
+          当前平台({st.platform})不支持:没有可用的执行层
         </div>
       </div>
     );
   }
 
-  const mode = st.inputMode || (st.platform === 'darwin' ? 'background' : 'none');
-  const subtitle = CU_SUBTITLE[mode] || CU_SUBTITLE.none;
-  const note = CU_MODE_NOTE[mode];
-  const noteClass = note?.tone === 'error'
-    ? 'text-error border-error/30 bg-error/10'
-    : note?.tone === 'warn'
-      ? 'text-amber-700 border-amber-500/30 bg-amber-500/10'
-      : 'text-ink-faint border-canvas-deep bg-canvas';
+  const enabled = st.enabled === true;
+  const driver = st.driver && typeof st.driver === 'object' ? st.driver : null;
+  const driverMissing = st.reason === 'CU_DRIVER_MISSING' || !driver;
+  const driverInvalid = !driverMissing && (st.reason === 'CU_DRIVER_INVALID' || Boolean(driver && driver.invalidReason));
+  const versionWarn = !driverMissing && !driverInvalid && Boolean(driver && driver.versionMismatch === true);
+  const locked = st.reason === 'CU_RUNTIME_LOCKED' && st.runtimeLock && typeof st.runtimeLock === 'object';
+  const lockedPid = locked ? st.runtimeLock.pid : null;
+  const perm = permissionMissingParts(st);
+  const sessionZero = st.sessionZero === true || st.reason === 'CU_SESSION_ZERO';
 
   const install = async () => {
-    setBusy('install'); setErr('');
+    setBusy('install'); setErr(''); setRuntimeErr('');
     try {
-      const commandLine = `"${st.nodePath}" "${st.mcpPath}"`;
-      const r = await fetch('/api/mcp', {
+      const r = await fetch('/api/computer-use/enable', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'ccgui-computer-use', transport: 'stdio', commandLine, scope: 'user', label: '桌面操控', autoApprove: false }),
+        body: JSON.stringify({ enabled: true }),
       });
-      const d = await r.json();
-      if (!r.ok) throw new Error(d.error || '安装失败');
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d || d.ok === false) {
+        const msg = d?.error || `安装失败(HTTP ${r.status})`;
+        if (d?.code === 'CU_RUNTIME_LOCKED' || d?.code === 'CU_RUNTIME_START_FAILED') setRuntimeErr(msg);
+        throw new Error(msg);
+      }
       load(); onChanged?.();
     } catch (e) { setErr(e.message); } finally { setBusy(''); }
   };
   const uninstall = async () => {
-    const ok = await confirmDialog('卸载桌面操控(computer-use)?\n\n将从 Claude Code 的 MCP 配置移除;Python 运行时(~/.claude-gui/cu-runtime)保留。', { danger: true, confirmText: '卸载' });
+    const ok = await confirmDialog('卸载电脑操控?\n\n将停止全部会话的电脑操控运行时,并移除后续会话的电脑操控工具;授权设置(grants.json)保留。', { danger: true, confirmText: '卸载' });
     if (!ok) return;
-    setBusy('uninstall'); setErr('');
+    setBusy('uninstall'); setErr(''); setRuntimeErr('');
     try {
-      const r = await fetch('/api/mcp/ccgui-computer-use', { method: 'DELETE' });
-      if (!r.ok) throw new Error((await r.json()).error || '卸载失败');
+      const r = await fetch('/api/computer-use/enable', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      });
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d || d.ok === false) throw new Error(d?.error || `卸载失败(HTTP ${r.status})`);
       setDoctor(null); load(); onChanged?.();
     } catch (e) { setErr(e.message); } finally { setBusy(''); }
   };
   const runDoctor = async () => {
-    setBusy('doctor'); setErr(''); setDoctor(null);
+    setBusy('doctor'); setErr(''); setRuntimeErr(''); setDoctor(null);
     try {
       const r = await fetch('/api/computer-use/doctor', { method: 'POST' });
-      setDoctor(await r.json());
-    } catch (e) { setErr(e.message); } finally { setBusy(''); load(); }
-  };
-  // 「准备环境」只给 Windows:mac 的运行时由首次调用工具时自动准备(现状不变)。
-  // Windows 上首次要建 venv-win + 装 comtypes,给一个显式入口 + 进度,顺带跑 UIA 可用性探测。
-  const prepare = async () => {
-    setBusy('prepare'); setErr('');
-    try {
-      const r = await fetch('/api/computer-use/prepare', { method: 'POST' });
       const d = await r.json().catch(() => null);
-      if (!r.ok || !d || d.ok === false) throw new Error(d?.error || `准备失败(HTTP ${r.status})`);
-      if (d.uiaReady === false && d.comtypes) setErr(`UIA 探测结论:不可用(${d.comtypes})`);
-      load();
-    } catch (e) { setErr(e.message); } finally { setBusy(''); load(); }
+      if (d) setDoctor(d); else setErr(`自检失败(HTTP ${r.status})`);
+    } catch (e) { setErr(e.message); } finally { setBusy(''); load(); onChanged?.(); }
   };
+  const toggleThird = async () => {
+    if (thirdBusy) return;
+    thirdTouched.current = true;
+    const next = !third;
+    setThird(next); setThirdBusy(true); setErr('');
+    try {
+      const r = await fetch('/api/computer-use/enable', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ thirdPartyLoad: next }),
+      });
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d || d.ok === false) throw new Error(d?.error || `开关保存失败(HTTP ${r.status})`);
+      if (typeof d.thirdPartyLoad === 'boolean') setThird(d.thirdPartyLoad);
+    } catch (e) { setThird(!next); setErr(e.message); } finally { setThirdBusy(false); }
+  };
+  const openSettings = async (pane) => {
+    try {
+      await fetch('/api/computer-use/open-settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pane }),
+      });
+    } catch { /* 打开失败不影响面板 */ }
+  };
+
+  const toneWarn = 'mt-2 text-[10.5px] font-body leading-snug border rounded px-2 py-1.5 text-amber-700 border-amber-500/30 bg-amber-500/10';
+  const toneErr = 'mt-2 text-[10.5px] font-body leading-snug border rounded px-2 py-1.5 text-error border-error/30 bg-error/10';
+  const toneMuted = 'mt-2 text-[10.5px] font-body leading-snug border rounded px-2 py-1.5 text-ink-faint border-canvas-deep bg-canvas';
 
   return (
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 mb-2">
@@ -126,20 +166,14 @@ function ComputerUseCard({ onChanged }) {
         <div className="min-w-0">
           <div className="text-[12px] text-ink font-body font-medium flex items-center gap-1.5">
             桌面操控(computer use)
-            {st.registered && <span className="text-[10px] text-green-600">● 已注册</span>}
+            {enabled && <span className="text-[10px] text-green-600">● 已启用</span>}
           </div>
           <div data-testid="cu-card-subtitle" className="text-[10.5px] text-ink-faint font-body leading-snug mt-0.5">
-            {subtitle}
+            {CU_ENGINE_SUBTITLE}
           </div>
         </div>
         <div className="flex items-center gap-1 shrink-0 ml-2">
-          {st.platform === 'win32' && st.runtimeReady === false && (
-            <button onClick={prepare} disabled={!!busy}
-              className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50">
-              {busy === 'prepare' ? '准备中…' : '准备环境'}
-            </button>
-          )}
-          {st.registered ? (
+          {enabled ? (
             <>
               <button onClick={runDoctor} disabled={!!busy}
                 className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50">
@@ -158,21 +192,63 @@ function ComputerUseCard({ onChanged }) {
           )}
         </div>
       </div>
-      {note && (
-        <div data-testid="cu-mode-note"
-          className={`mt-2 text-[10.5px] font-body leading-snug border rounded px-2 py-1.5 ${noteClass}`}>
-          {note.text}
+
+      {driverMissing && (
+        <div data-testid="cu-driver-missing" className={toneWarn}>{CU_DRIVER_MISSING_TEXT}</div>
+      )}
+      {driverInvalid && (
+        <div data-testid="cu-driver-invalid" className={toneErr}>
+          {`电脑操控驱动无法使用：${(driver && driver.invalidReason) || 'unknown'}。请检查 CCGUI_CUA_DRIVER 指向的可执行文件。`}
         </div>
       )}
-      {/* r151q:注册命令里写的是安装当时的 node 绝对路径(Homebrew 下带版本号),升级并清理旧版 node 后
-          该路径消失,MCP 起不来,但注册项还在 —— 状态接口给 registeredNodeMissing,这里明确提示怎么修。 */}
-      {st.registered && st.registeredNodeMissing === true && (
-        <div data-testid="cu-node-missing"
-          className="mt-2 text-[10.5px] font-body leading-snug border rounded px-2 py-1.5 text-amber-700 border-amber-500/30 bg-amber-500/10">
-          已注册的 node 路径不存在(可能升级过 node),请卸载后重新安装。
+      {versionWarn && (
+        <div data-testid="cu-driver-version-warn" className={toneWarn}>
+          {`正在使用自备驱动 ${driver.version}，与 CC-GUI 适配的 ${driver.expectedVersion} 不同，部分功能可能不可用。`}
         </div>
       )}
-      {st.registered && <CuGrants runtimeReady={st.runtimeReady} appIdKind={st.appIdKind || 'bundleId'} />}
+      {sessionZero && (
+        <div data-testid="cu-session-zero" className={toneWarn}>{CU_SESSION_ZERO_TEXT}</div>
+      )}
+      {perm && (
+        <div className={toneWarn}>
+          <div data-testid="cu-permission-missing" className="font-body leading-snug">
+            {`缺少系统授权：${perm.missing.join('、')}。请在「系统设置 → 隐私与安全性」中为「${perm.hostName}」开启，然后点「重新检测」。`}
+          </div>
+          <div className="flex items-center gap-1.5 mt-1.5">
+            <button type="button" data-testid="cu-open-settings" onClick={() => openSettings(perm.pane)}
+              className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors">
+              {CU_PERM_OPEN}
+            </button>
+            <button type="button" data-testid="cu-recheck" onClick={runDoctor} disabled={!!busy}
+              className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50">
+              {CU_RECHECK}
+            </button>
+          </div>
+        </div>
+      )}
+      {locked && (
+        <div data-testid="cu-runtime-error" className={toneErr}>
+          {`电脑操控运行时启动失败：被另一个 CC-GUI 实例（进程 ${lockedPid}）占用。`}
+        </div>
+      )}
+      {!locked && runtimeErr && (
+        <div data-testid="cu-runtime-error" className={toneErr}>
+          {`电脑操控运行时启动失败：${String(runtimeErr).replace(/^电脑操控运行时启动失败：/, '')}`}
+        </div>
+      )}
+      {enabled && <div data-testid="cu-enable-note" className={toneMuted}>{CU_ENABLE_NOTE}</div>}
+      {enabled && <div data-testid="cu-mode-note" className={toneMuted}>{CU_MODE_NOTE}</div>}
+
+      <div className="mt-2 flex items-start gap-2">
+        <button type="button" data-testid="cu-thirdparty-toggle" role="switch" aria-checked={third}
+          onClick={toggleThird} disabled={thirdBusy}
+          className={`mt-0.5 shrink-0 w-9 h-5 rounded-full transition-colors relative ${third ? 'bg-accent' : 'bg-ink-faint/30'} disabled:opacity-50`}>
+          <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${third ? 'left-[18px]' : 'left-0.5'}`} />
+        </button>
+        <div data-testid="cu-thirdparty-label" className="text-[10.5px] text-ink-muted font-body leading-snug">{CU_THIRD_PARTY_LABEL}</div>
+      </div>
+
+      {enabled && <CuGrants appIdKind={st.appIdKind || 'bundleId'} />}
       {err && <div className="mt-2 text-[10.5px] text-error font-body">{err}</div>}
       {doctor && (
         <pre className="mt-2 text-[10px] font-mono whitespace-pre-wrap break-all leading-snug max-h-40 overflow-auto text-ink-soft border border-canvas-deep rounded p-2">
@@ -182,6 +258,7 @@ function ComputerUseCard({ onChanged }) {
     </div>
   );
 }
+
 
 function PingButton({ name }) {
   const [state, setState] = useState(null); // null | 'busy' | 'ok' | 'err'

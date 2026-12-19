@@ -27,7 +27,6 @@ import terminalRoutes, { handleTerminalMessage, handleTerminalClose, handleTermi
 import computerUseRoutes from './routes/computer-use.js';
 import computerUseAccessRoutes, { installComputerUseAccess } from './routes/computer-use-access.js';
 import { getGrantToken } from './computer-use/grant-token.js';
-import { pruneForbiddenGrants, safeLogString } from './computer-use/cu-common.js';
 import forkRoutes from './routes/fork.js';
 import fileChangesRoutes from './routes/file-changes.js';
 import searchRoutes from './routes/search.js';
@@ -60,6 +59,7 @@ import xsessionRoutes, { xsessionBodyErrorHandler } from './routes/xsession.js';
 import { loadXsInbox, sweepXsLeftovers } from './services/xsession-store.js';
 import { installXsessionRuntime } from './services/xsession.js';
 import { installComputerUseSession } from './computer-use/cu-session.js';
+import { startComputerUseControl } from './computer-use/cu-control.js';
 import {
   authMiddleware, isLocalReq, isAuthorized, parseCookies, verifyToken,
   hasPassword, setPassword, setDefaultRandomPassword, clearPassword, verifyPassword, issueToken, updateConfig, loadConfig,
@@ -537,6 +537,9 @@ installXsessionRuntime();
 installComputerUseSession({ port: PORT });
 // r250 T5:确认卡通道装配(令牌校验、权限档来源、会话结束/停止钩子)。
 installComputerUseAccess();
+// r250 T6:电脑操控启动引导(单实例目录锁、陈旧残留清理、前台到期恢复、权限基线、退出停运行时并释放锁)。
+// 必须在 server.listen 之前做,保证第一个请求到来时锁已取、状态可读。
+try { await startComputerUseControl({ port: PORT }); } catch (e) { console.error('[computer-use] 启动引导失败:', e?.message || e); }
 
 // Auto-load optional local-only routes only when explicitly requested. These
 // files are gitignored personal integrations; packaged/public builds must not
@@ -1104,14 +1107,8 @@ async function relisten(newHost) {
   } catch { /* tmpdir 不可读等,静默 */ }
 })();
 
-// r154:启动时一次性把授权表里属禁止类别的旧条目移除(读取时仍经 effectiveGrants 过滤,双保险)。
-// 放在 listen 之前:第一个请求到达时授权文件已是清理后的状态。失败只打日志,不影响服务。
-try {
-  const removedGrants = pruneForbiddenGrants();
-  if (removedGrants.length) {
-    console.warn('[cu-grants] 启动清理:已从授权表移除禁止操控类别的应用 %s', removedGrants.map((id) => safeLogString(id)).join(', '));
-  }
-} catch (e) { console.error('[cu-grants] 启动清理失败(已忽略):', e?.message || e); }
+// r250 T6:旧引擎的授权表启动清理(pruneForbiddenGrants)已移除 —— v2 授权表由 cu-grants 读取时剔除禁止项、
+// 写回时保持剔除,不再在启动时改写文件。
 
 // 启动监听失败的处理只在首次监听成功之前生效,成功回调里摘掉(同 relisten 的 once + removeListener),
 // 否则运行中切换监听地址失败时它会抢在 relisten 的回退之前让进程退出。失败一律打印提示并以退出码 1 退出:
