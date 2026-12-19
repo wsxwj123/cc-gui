@@ -5,6 +5,7 @@ import { fetchMcpjsonHint, onMcpjsonChange } from '../utils/mcpjsonApproval.js';
 import { repairMojibake, insertTextAtCaret } from '../utils/mojibake.js';
 import { useStore, PERMISSION_MODES, openPaneSessionKeys } from '../stores/sessionStore.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';
+import { CuAccessCard } from './CuAccessCard.jsx';
 import { XsInbox } from './XsInbox.jsx';
 import { TodoPanel } from './TodoPanel.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -1101,6 +1102,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           setPermissionMode('acceptEdits', permKey);
         }}
       />
+      {/* r250 T5:电脑操控确认卡(模型申请新授权时弹在本会话对话区底部)。 */}
+      <CuAccessCard sessionId={sessionId} />
       {/* r151b:跨会话消息卡片区(与权限卡同在输入框上方);总开关关 / 没有消息时不渲染任何东西。
           折叠行为与权限档无关(r151y):「放任」档也折叠、也走【展开全文】,旧的 noFold 例外已移除。 */}
       <XsInbox sessionId={sessionId} onSend={onSend} />

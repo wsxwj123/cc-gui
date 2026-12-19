@@ -25,6 +25,15 @@ const ACCESS_SERVER_PATH = join(MODULE_DIR, 'access-server.js');
 const tokenByDigest = new Map(); // digestHex → { sessionId, digest }
 const digestsBySession = new Map(); // sessionId → Set<digestHex>
 const tokenDigest = (t) => createHash('sha256').update(t).digest();
+// r250 T5:已吊销令牌摘要(有界,只用于把"吊销"与"从未签发/乱填"区分成 CU_SESSION_GONE / CU_ACCESS_TOKEN_INVALID)。
+const revokedDigests = new Map(); // digestHex → true
+const MAX_REVOKED_DIGESTS = 4096;
+function rememberRevokedDigest(key) {
+  if (!key) return;
+  if (revokedDigests.has(key)) revokedDigests.delete(key);
+  revokedDigests.set(key, true);
+  while (revokedDigests.size > MAX_REVOKED_DIGESTS) revokedDigests.delete(revokedDigests.keys().next().value);
+}
 
 /** 为会话签发访问令牌(64 位十六进制)。 */
 export function issueAccessToken(sessionId) {
@@ -55,9 +64,21 @@ export function revokeSessionTokens(sessionId) {
   const set = digestsBySession.get(sessionId);
   if (!set) return 0;
   let n = 0;
-  for (const key of set) if (tokenByDigest.delete(key)) n += 1;
+  for (const key of set) if (tokenByDigest.delete(key)) { rememberRevokedDigest(key); n += 1; }
   digestsBySession.delete(sessionId);
   return n;
+}
+
+/** r250 T5:该令牌是否曾签发且已被吊销(区分 CU_SESSION_GONE 与 CU_ACCESS_TOKEN_INVALID)。定长摘要比较。 */
+export function accessTokenRevoked(token) {
+  if (typeof token !== 'string' || !token) return false;
+  const digest = tokenDigest(token);
+  const key = digest.toString('hex');
+  let hit = false;
+  for (const k of revokedDigests.keys()) {
+    if (k.length === key.length && timingSafeEqual(Buffer.from(k, 'hex'), digest)) hit = true;
+  }
+  return hit;
 }
 
 /** 吊销令牌:传会话编号吊销该会话全部令牌;传令牌本身吊销该一条。返回吊销个数。 */
@@ -68,12 +89,14 @@ export function revokeAccessToken(sessionIdOrToken) {
   const rec = tokenByDigest.get(key);
   if (!rec) return 0;
   tokenByDigest.delete(key);
+  rememberRevokedDigest(key);
   const set = digestsBySession.get(rec.sessionId);
   if (set) { set.delete(key); if (!set.size) digestsBySession.delete(rec.sessionId); }
   return 1;
 }
 
 function revokeAllTokens() {
+  for (const key of tokenByDigest.keys()) rememberRevokedDigest(key);
   tokenByDigest.clear();
   digestsBySession.clear();
 }

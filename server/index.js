@@ -25,6 +25,7 @@ import promptTemplateRoutes from './routes/prompt-templates.js';
 import mcpRoutes from './routes/mcp.js';
 import terminalRoutes, { handleTerminalMessage, handleTerminalClose, handleTerminalInvalidJson } from './routes/terminal.js';
 import computerUseRoutes from './routes/computer-use.js';
+import computerUseAccessRoutes, { installComputerUseAccess } from './routes/computer-use-access.js';
 import { getGrantToken } from './computer-use/grant-token.js';
 import { pruneForbiddenGrants, safeLogString } from './computer-use/cu-common.js';
 import forkRoutes from './routes/fork.js';
@@ -500,6 +501,7 @@ app.use('/api', promptTemplateRoutes);
 app.use('/api', mcpRoutes);
 app.use('/api', terminalRoutes);
 app.use('/api', computerUseRoutes);
+app.use('/api', computerUseAccessRoutes);
 app.use('/api', forkRoutes);
 app.use('/api', fileChangesRoutes);
 app.use('/api', searchRoutes);
@@ -533,6 +535,8 @@ app.use('/api', xsessionBodyErrorHandler); // 必须在下方通用错误处理�
 installXsessionRuntime();
 // r250:向 chat.js 挂电脑操控会话注入钩子(冷启前建运行时、按会话注入两个 MCP、工具名单、令牌登记)。
 installComputerUseSession({ port: PORT });
+// r250 T5:确认卡通道装配(令牌校验、权限档来源、会话结束/停止钩子)。
+installComputerUseAccess();
 
 // Auto-load optional local-only routes only when explicitly requested. These
 // files are gitignored personal integrations; packaged/public builds must not

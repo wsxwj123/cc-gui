@@ -336,6 +336,11 @@ export function useWebSocket() {
               // r154:电脑操控面板凭证(连接建立时对本连接单发一次;重连收到新值直接覆盖)。只放内存。
               setCuGrantToken(data.token);
               break;
+            case 'cu:access-request':
+            case 'cu:access-resolved':
+              // r250 T5:电脑操控确认卡事件转给对话区底部的 CuAccessCard(按会话过滤)。
+              window.dispatchEvent(new CustomEvent(`cgui:${data.type}`, { detail: data.payload || data }));
+              break;
             case 'custom-titles':
               // Another device renamed a session. Adopt the server's full map
               // so titles converge live (no refresh needed).
