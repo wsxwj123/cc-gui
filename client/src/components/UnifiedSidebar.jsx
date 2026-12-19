@@ -1278,6 +1278,7 @@ export function UnifiedSidebar() {
             <SidebarViewMenu />
             <button
               type="button"
+              data-tour="sidebar-wt"
               onClick={toggleWorktreeVisibility}
               aria-pressed={showWorktreeProjects}
               aria-label={showWorktreeProjects ? '隐藏 Worktree 项目' : '显示 Worktree 项目'}

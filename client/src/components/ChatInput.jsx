@@ -1309,6 +1309,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           <button
             type="button"
             data-testid="session-monitor-toggle"
+            data-tour="session-monitor"
             onClick={() => setMonitorOpen((v) => !v)}
             aria-expanded={monitorOpen}
             title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子代理 / ${sessionActiveBgCount} 个后台命令）`}

@@ -892,13 +892,13 @@ function UsageDisplay({ message, hideCost = false }) {
     >
       <span title="input_tokens — 仅指未命中缓存的新 token(Anthropic 计费口径),不是全部输入">输入 {input.toLocaleString()}</span>
       <span>输出 {output.toLocaleString()}</span>
-      {rateText && (
+      {output > 0 && (
         <span
           data-testid="usage-tok-rate"
-          className="px-1.5 py-px rounded border border-canvas-deep bg-canvas-warm/70 text-ink-soft font-mono"
-          title="平均输出速率（输出 token / 生成耗时）"
+          className={`px-1.5 py-px rounded border border-canvas-deep font-mono ${rateText ? 'bg-canvas-warm/70 text-ink-soft' : 'text-ink-ghost'}`}
+          title={rateText ? '平均输出速率（输出 token / 生成耗时）' : '本轮未记录生成耗时'}
         >
-          {rateText}
+          {rateText || '-- tok/s'}
         </span>
       )}
       {/* R24 轮末徽章:这里是【整轮】口径(整轮所有 API 调用累计),名字必须叫「整轮命中率」;

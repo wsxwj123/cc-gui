@@ -61,5 +61,8 @@ export function lookupTurnRate(message) {
       if (u && rateCache.has(u)) return rateCache.get(u);
     }
   }
+  if (Number.isFinite(message.durationMs) && message.durationMs > 0 && message.usage?.output_tokens > 0) {
+    return computeTokenRate(message.usage.output_tokens, message.durationMs);
+  }
   return null;
 }

@@ -475,13 +475,13 @@ function UsageDisplay({ message }) {
     >
       <span>输入 {input.toLocaleString()}</span>
       <span>输出 {output.toLocaleString()}</span>
-      {rateText && (
+      {output > 0 && (
         <span
           data-testid="usage-tok-rate"
-          className="px-1.5 py-px rounded border border-canvas-deep bg-canvas-warm/70 text-ink-soft font-mono"
-          title="平均输出速率（输出 token / 生成耗时）"
+          className={`px-1.5 py-px rounded border border-canvas-deep font-mono ${rateText ? 'bg-canvas-warm/70 text-ink-soft' : 'text-ink-ghost'}`}
+          title={rateText ? '平均输出速率（输出 token / 生成耗时）' : '本轮未记录生成耗时'}
         >
-          {rateText}
+          {rateText || '-- tok/s'}
         </span>
       )}
       {usageCodes.length > 0 && (

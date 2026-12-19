@@ -1213,7 +1213,7 @@ function TopbarWorkspacePicker() {
 
   const label = selectedProject ? formatPathShort(selectedProject.path) : '选择工作区';
   return (
-    <div ref={wrapRef} className="relative min-w-0">
+    <div ref={wrapRef} data-tour="workspace-picker" className="relative min-w-0">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -3661,7 +3661,7 @@ function TopbarHitRate({ sessionId }) {
     ? `命中 ${hitText} · ${ctxTokStr}/${matched.winLabel}`
     : `最近API命中率 ${hitText}`;
   return (
-    <div ref={wrapRef} className="relative shrink-0">
+    <div ref={wrapRef} data-tour="topbar-hitrate" className="relative shrink-0">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
