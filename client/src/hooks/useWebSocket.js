@@ -238,16 +238,19 @@ export function useWebSocket() {
 
   useEffect(() => {
     let cancelled = false;
+    // r250:connect 改为异步等窗口凭证后,等待期间可能再次被调用(如 visibilitychange);只认最后一次调用,旧的放弃建连。
+    let connectSeq = 0;
     // 是否已成功连过一次:重连成功(非首连)才发 cgui:ws-reconnected 让各处对账,
     // 首连不发(组件挂载本来就全量拉取,再发一次是浪费)。
     let hadConnected = false;
 
     async function connect() {
       if (cancelled) return;
+      const seq = ++connectSeq;
       // r250:原生 Tauri 窗口建连前先取窗口凭证(写入同源 Cookie,随握手自动发送;非 Tauri 立即返回,
       // 失败照常建连由服务端决定)。每次建连都强制重新读取:后端重启后面板凭证会换新,沿用缓存的旧值会被窗口凭证门拒绝。
       try { await refreshCuGrantTokenFromTauri(); } catch { /* 失败照常建连 */ }
-      if (cancelled) return;
+      if (cancelled || seq !== connectSeq) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
       wsRef.current = ws;

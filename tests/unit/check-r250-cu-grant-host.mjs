@@ -315,8 +315,9 @@ await check('H06b', 'window-gate:isAuthExemptPath 最小放行集;windowCredenti
   assert.equal(gate.isAuthExemptPath('/api/login'), true);
   assert.equal(gate.isAuthExemptPath('/api/auth-status'), true);
   assert.equal(gate.isAuthExemptPath('/api/health'), true);
+  assert.equal(gate.isAuthExemptPath('/api/bots/available'), true, '桌面外壳探测本地 bot 路由用(只返回布尔值)');
   assert.equal(gate.isAuthExemptPath('/API/LOGIN/'), true, '与 Express 同样大小写不敏感、容尾斜杠');
-  for (const p of ['/api/computer-use/status', '/api/files/read', '/api/healthz', '/api/login/x', '/api', '', null]) {
+  for (const p of ['/api/computer-use/status', '/api/files/read', '/api/healthz', '/api/login/x', '/api/bots/restart', '/api/bots/stop', '/api/bots/available/x', '/api', '', null]) {
     assert.equal(gate.isAuthExemptPath(p), false, `${p} 不应放行`);
   }
   const token = grantMod.getGrantToken();
@@ -355,6 +356,8 @@ await check('H06b', 'window-gate:isAuthExemptPath 最小放行集;windowCredenti
   assert.equal(run({ path: '/api/computer-use/status', headers: { host: '127.0.0.1:6677', cookie: `cgui_wt=${token}` } }, '1').nextCalled, true);
   assert.equal(run({ path: '/api/health' }, '1').nextCalled, true);
   assert.equal(run({ path: '/api/login' }, '1').nextCalled, true);
+  assert.equal(run({ path: '/api/bots/available' }, '1').nextCalled, true, '外壳探测本地路由的端点放行');
+  assert.equal(run({ path: '/api/bots/restart' }, '1').nextCalled, false, 'bot 控制端点仍需窗口凭证');
   assert.equal(run({ path: '/index.html' }, '1').nextCalled, true, '静态页面放行');
   // 非回环(来自 LAN/隧道):不归窗口门管,继续走密码闸
   {

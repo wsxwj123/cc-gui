@@ -8,7 +8,8 @@
 //   - 请求头 x-cgui-grant-token、Cookie cgui_wt 或查询参数 wt 任一命中 grantTokenMatches
 //     (原生窗口只写 Cookie 与请求头;查询参数 wt 仅作测试与诊断备用,客户端不把凭证放进 URL);
 //   - 有密码时用户本人经密码登录的本机浏览器带有效登录 Cookie(cgui_token)也放行;
-//   - 密码登录页需要的 /api/login、/api/auth-status 与健康检查 /api/health 放行;
+//   - 密码登录页需要的 /api/login、/api/auth-status、健康检查 /api/health,以及桌面外壳复用时探测
+//     本机构建是否带本地 bot 路由用的 /api/bots/available(只返回几个布尔值)放行;
 //   - 非 /api 路径(静态页面)放行:模型浏览器可加载页面外壳,但所有 API 与 WS 被拒。
 // 远程请求(非回环,走既有密码闸)与非 Tauri 宿主(开发/测试/旧验收自起后端)不启用此门。
 import { hasPassword, isLocalReq, parseCookies, verifyToken } from '../services/auth.js';
@@ -20,8 +21,9 @@ export const WINDOW_FORBIDDEN_MESSAGE = '本机浏览器访问受限：请使用
 const WINDOW_COOKIE_NAME = 'cgui_wt';
 
 // 密码登录页在 API 层真正需要的端点:登录页只调 GET /api/auth-status 判定是否锁定、POST /api/login 提交密码;
-// /api/health 供外壳健康/版本探测,始终放行。其余一律不放行(保守取最小)。
-const AUTH_EXEMPT_API_PATHS = new Set(['/api/login', '/api/auth-status', '/api/health']);
+// /api/health 供外壳健康/版本探测,/api/bots/available 供外壳判断已有后端是否带本地 bot 路由(只返回 available/telegram/wechat
+// 三个布尔值,路由只在带 bots.local.js 的本机构建里存在),始终放行。其余一律不放行(保守取最小)。
+const AUTH_EXEMPT_API_PATHS = new Set(['/api/login', '/api/auth-status', '/api/health', '/api/bots/available']);
 
 function normalizePathname(pathname) {
   if (typeof pathname !== 'string' || !pathname) return '';
@@ -30,7 +32,7 @@ function normalizePathname(pathname) {
   return p;
 }
 
-/** 登录页所需的最小 API 放行路径(含 /api/health)。参数为完整请求路径(如 /api/login)。 */
+/** 登录页与桌面外壳探测所需的最小 API 放行路径(含 /api/health、/api/bots/available)。参数为完整请求路径(如 /api/login)。 */
 export function isAuthExemptPath(pathname) {
   return AUTH_EXEMPT_API_PATHS.has(normalizePathname(pathname));
 }
