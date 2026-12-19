@@ -96,11 +96,21 @@ export function isOpenTool(name) {
   return typeof name === 'string' && OPEN_NAMES.includes(name);
 }
 
+/**
+ * 把 availableTools 规范成工具名集合:null/undefined 返回 null(表示按锁定版本快照);
+ * Set、Array、Map(取 keys)可用;其它类型或含非字符串项一律抛 TypeError,不静默退回全表。
+ */
 function toNameSet(names) {
   if (names === null || names === undefined) return null;
-  if (names instanceof Set) return names;
-  if (Array.isArray(names)) return new Set(names.filter((n) => typeof n === 'string'));
-  return null;
+  let items;
+  if (names instanceof Set) items = [...names];
+  else if (Array.isArray(names)) items = names;
+  else if (names instanceof Map) items = [...names.keys()];
+  else throw new TypeError('availableTools 只接受 Set、Array、Map 或 null/undefined');
+  for (const n of items) {
+    if (typeof n !== 'string') throw new TypeError('availableTools 中的工具名必须是字符串');
+  }
+  return names instanceof Set ? names : new Set(items);
 }
 
 /**

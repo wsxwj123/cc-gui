@@ -284,6 +284,130 @@ out.backupFail = {
 };
 fs.rmdirSync(G.GRANTS_V1_BACKUP_FILE);
 
+// ── E2: now 校验(非法 now fail-closed,Date 可用) ──
+writeRaw(G.GRANTS_FILE, futureV2);
+unlinkIf(G.GRANTS_V1_BACKUP_FILE);
+unlinkIf(G.GRANTS_BACKUP_FILE);
+const fgView = { version: 2, foreground: { granted: true, grantedAt: 'g', expiresAt: futureIso } };
+const invalidNows = [NaN, Infinity, -Infinity, '2026-06-01T00:00:00.000Z', {}, [], true, new Date('bad'), () => NOW];
+out.nowValidation = invalidNows.map((bad) => ({
+  eff: G.effectiveForeground(fgView, bad),
+  granted: G.foregroundGranted(fgView, bad),
+  remaining: G.foregroundRemainingMs(fgView, bad),
+}));
+let restoreBadNowThrew = false;
+let rBadNow = null;
+try { rBadNow = G.restoreForegroundOnStartup({ now: 'toString', platformName: 'darwin' }); } catch { restoreBadNowThrew = true; }
+out.badNowRestore = {
+  threw: restoreBadNowThrew,
+  active: rBadNow && rBadNow.active,
+  cleared: rBadNow && rBadNow.cleared,
+  remainingMs: rBadNow && rBadNow.remainingMs,
+  expiresAt: rBadNow && rBadNow.expiresAt,
+  backupPath: rBadNow && rBadNow.backupPath,
+  grantsForeground: rBadNow && rBadNow.grants.foreground,
+  diskUnchanged: bytes(G.GRANTS_FILE).toString('utf8') === futureV2,
+  noBackup: !fs.existsSync(G.GRANTS_BACKUP_FILE),
+};
+const rDateNow = G.restoreForegroundOnStartup({ now: new Date(NOW), platformName: 'darwin' });
+out.dateNow = {
+  eff: G.effectiveForeground(fgView, new Date(NOW)),
+  granted: G.foregroundGranted(fgView, new Date(NOW)),
+  remaining: G.foregroundRemainingMs(fgView, new Date(NOW)),
+  expired: G.effectiveForeground(fgView, new Date(NOW + 3600_000)),
+  readGrantsFg: G.readGrants({ now: new Date(NOW), platformName: 'darwin' }).foreground,
+  restore: { active: rDateNow.active, remainingMs: rDateNow.remainingMs, expiresAt: rDateNow.expiresAt, cleared: rDateNow.cleared },
+};
+
+// ── E3: 非 v2 文件(损坏/未知版本/无法读取)写回前备份;备份失败不写坏原文件 ──
+const corruptText = '{"version":2, "apps": {broken';
+unlinkIf(G.GRANTS_V1_BACKUP_FILE);
+writeRaw(G.GRANTS_FILE, corruptText);
+G.writeGrants({ version: 2, apps: {} }, { platformName: 'darwin', now: NOW });
+out.invalidBackup = {
+  backupExact: fs.existsSync(G.GRANTS_V1_BACKUP_FILE) && bytes(G.GRANTS_V1_BACKUP_FILE).toString('utf8') === corruptText,
+  diskVersion: JSON.parse(bytes(G.GRANTS_FILE).toString('utf8')).version,
+};
+unlinkIf(G.GRANTS_V1_BACKUP_FILE);
+const unknownText = JSON.stringify({ version: 9, apps: { 'com.apple.TextEdit': { name: 'T' } } });
+writeRaw(G.GRANTS_FILE, unknownText);
+G.writeGrants({ version: 2, apps: {} }, { platformName: 'darwin', now: NOW });
+out.unknownBackup = {
+  backupExact: bytes(G.GRANTS_V1_BACKUP_FILE).toString('utf8') === unknownText,
+  diskVersion: JSON.parse(bytes(G.GRANTS_FILE).toString('utf8')).version,
+  diskApps: Object.keys(JSON.parse(bytes(G.GRANTS_FILE).toString('utf8')).apps),
+};
+unlinkIf(G.GRANTS_V1_BACKUP_FILE);
+writeRaw(G.GRANTS_FILE, JSON.stringify({ version: 2, apps: {} }));
+G.writeGrants({ version: 2, apps: {} }, { platformName: 'darwin', now: NOW });
+out.v2NoBackup = !fs.existsSync(G.GRANTS_V1_BACKUP_FILE);
+writeRaw(G.GRANTS_FILE, corruptText);
+fs.mkdirSync(G.GRANTS_V1_BACKUP_FILE);
+let corruptBackupErr = null;
+try { G.writeGrants({ version: 2, apps: {} }, { platformName: 'darwin' }); } catch (e) { corruptBackupErr = String(e.message || e); }
+out.corruptBackupFail = {
+  threw: corruptBackupErr !== null,
+  originalIntact: bytes(G.GRANTS_FILE).toString('utf8') === corruptText,
+  leftoverTmp: listing().filter((f) => f.endsWith('.tmp')),
+};
+fs.rmdirSync(G.GRANTS_V1_BACKUP_FILE);
+if (POSIX) {
+  unlinkIf(G.GRANTS_V1_BACKUP_FILE);
+  writeRaw(G.GRANTS_FILE, '{"version":1}');
+  fs.chmodSync(G.GRANTS_FILE, 0o000);
+  let unreadableErr = null;
+  try { G.writeGrants({ version: 2, apps: {} }, { platformName: 'darwin' }); } catch (e) { unreadableErr = String(e.message || e); }
+  fs.chmodSync(G.GRANTS_FILE, 0o600);
+  const intactUnreadable = fs.readFileSync(G.GRANTS_FILE, 'utf8') === '{"version":1}';
+  out.unreadableBackup = {
+    threw: unreadableErr !== null,
+    originalIntact: intactUnreadable,
+    noBackup: !fs.existsSync(G.GRANTS_V1_BACKUP_FILE),
+  };
+}
+
+// ── E4: v2 含禁止项,读取/写回即剔除(无需先写回再剔除) ──
+const mixedV2 = JSON.stringify({
+  version: 2,
+  screenScope: { granted: true, grantedAt: 's' },
+  clipboard: { granted: false, grantedAt: null },
+  browserProfile: { granted: false, grantedAt: null },
+  foreground: { granted: false, grantedAt: null, expiresAt: null },
+  apps: {
+    'com.apple.TextEdit': { name: 'TextEdit', grantedAt: 't' },
+    'com.apple.Terminal': { name: 'Terminal', grantedAt: 't' },
+    'com.claudegui.desktop': { name: 'CC-GUI', grantedAt: 't' },
+    'com.apple.Notes': { name: 'Notes', grantedAt: 't' },
+  },
+}, null, 2) + '\\n';
+writeRaw(G.GRANTS_FILE, mixedV2);
+unlinkIf(G.GRANTS_V1_BACKUP_FILE);
+const mixedRead = G.readGrants({ now: NOW, platformName: 'darwin' });
+const mixedEff = G.effectiveGrants(mixedRead, 'darwin');
+const mixedEntries = G.effectiveAppEntries(mixedRead, 'darwin').map(([id]) => id);
+const mixedNormalized = G.normalizeGrants(JSON.parse(mixedV2), 'darwin');
+out.v2ForbiddenFiltered = {
+  readApps: Object.keys(mixedRead.apps).sort(),
+  effApps: Object.keys(mixedEff.apps).sort(),
+  entries: mixedEntries.sort(),
+  normalized: Object.keys(mixedNormalized.apps).sort(),
+  expected: ['com.apple.Notes', 'com.apple.TextEdit'],
+  pruneIds: G.pruneForbiddenGrants({ platformName: 'darwin' }).sort(),
+  pruneIdsExpected: ['com.apple.Terminal', 'com.claudegui.desktop'],
+  diskAppsAfterPrune: Object.keys(JSON.parse(bytes(G.GRANTS_FILE).toString('utf8')).apps).sort(),
+  diskVersion: JSON.parse(bytes(G.GRANTS_FILE).toString('utf8')).version,
+  noBackupOnPrune: !fs.existsSync(G.GRANTS_V1_BACKUP_FILE),
+};
+const wForbidden = G.writeGrants({
+  version: 2,
+  apps: {
+    'com.apple.TextEdit': { name: 'TextEdit', grantedAt: 't' },
+    'com.apple.Terminal': { name: 'Terminal', grantedAt: 't' },
+    'com.claudegui.desktop': { name: 'CC-GUI', grantedAt: 't' },
+  },
+}, { platformName: 'darwin', now: NOW });
+out.writeForbidden = Object.keys(wForbidden.apps).sort();
+
 // ── F: state.json ──
 unlinkIf(G.STATE_FILE);
 const sDefault = G.readState();
@@ -481,6 +605,68 @@ check('G09', 'state.json:默认 thirdPartyLoad=true,读写规范化、0600 权�
   assert.equal(out.state.exitNull, null);
   assert.equal(out.state.exitUndef, null);
   assert.deepEqual(out.state.leftoverTmp, []);
+});
+
+const FUTURE_ISO = new Date(Date.parse('2026-06-01T00:00:00.000Z') + 30 * 60_000).toISOString();
+
+check('G10', '前台 now 校验:非法 now 按未开启 fail-closed 且不抛错不写盘;Date 可用', () => {
+  assert.ok(out, diag());
+  assert.equal(out.nowValidation.length, 9);
+  for (const r of out.nowValidation) {
+    assert.deepEqual(r.eff, { granted: false, expiresAt: null });
+    assert.equal(r.granted, false);
+    assert.equal(r.remaining, 0);
+  }
+  assert.equal(out.badNowRestore.threw, false, '非法 now 不应抛错');
+  assert.equal(out.badNowRestore.active, false);
+  assert.equal(out.badNowRestore.cleared, false, '非法 now 不应被当作已到期去写盘清理');
+  assert.equal(out.badNowRestore.remainingMs, 0);
+  assert.equal(out.badNowRestore.expiresAt, null);
+  assert.equal(out.badNowRestore.backupPath, null);
+  assert.deepEqual(out.badNowRestore.grantsForeground, { granted: false, grantedAt: null, expiresAt: null });
+  assert.equal(out.badNowRestore.diskUnchanged, true, '非法 now 不应改写磁盘授权');
+  assert.equal(out.badNowRestore.noBackup, true, '非法 now 不应产生 grants.bak.json');
+  assert.deepEqual(out.dateNow.eff, { granted: true, expiresAt: FUTURE_ISO });
+  assert.equal(out.dateNow.granted, true);
+  assert.equal(out.dateNow.remaining, 30 * 60_000);
+  assert.deepEqual(out.dateNow.expired, { granted: false, expiresAt: null });
+  assert.equal(out.dateNow.readGrantsFg.granted, true);
+  assert.equal(out.dateNow.readGrantsFg.expiresAt, FUTURE_ISO);
+  assert.equal(out.dateNow.restore.active, true);
+  assert.equal(out.dateNow.restore.cleared, false);
+  assert.equal(out.dateNow.restore.remainingMs, 30 * 60_000);
+  assert.equal(out.dateNow.restore.expiresAt, FUTURE_ISO);
+});
+
+check('G11', '非 v2 文件(损坏/未知版本/无法读取)写回前逐字节备份;已是 v2 或不存不备份;备份失败不写坏原文件', () => {
+  assert.ok(out, diag());
+  assert.equal(out.invalidBackup.backupExact, true, '损坏文件写回前应逐字节备份');
+  assert.equal(out.invalidBackup.diskVersion, 2);
+  assert.equal(out.unknownBackup.backupExact, true, '未知版本文件写回前应逐字节备份');
+  assert.equal(out.unknownBackup.diskVersion, 2);
+  assert.deepEqual(out.unknownBackup.diskApps, []);
+  assert.equal(out.v2NoBackup, true, '已是 v2 时不应建 v1 备份');
+  assert.equal(out.corruptBackupFail.threw, true);
+  assert.equal(out.corruptBackupFail.originalIntact, true);
+  assert.deepEqual(out.corruptBackupFail.leftoverTmp, []);
+  if (out.unreadableBackup) {
+    assert.equal(out.unreadableBackup.threw, true, '无法读取的 grants.json 写回前应抛错中止');
+    assert.equal(out.unreadableBackup.originalIntact, true);
+    assert.equal(out.unreadableBackup.noBackup, true);
+  }
+});
+
+check('G12', 'v2 含禁止项:读取/规范化/有效授权/写回即剔除;prune 返回被剔除 id 并清理磁盘', () => {
+  assert.ok(out, diag());
+  assert.deepEqual(out.v2ForbiddenFiltered.readApps, out.v2ForbiddenFiltered.expected);
+  assert.deepEqual(out.v2ForbiddenFiltered.effApps, out.v2ForbiddenFiltered.expected);
+  assert.deepEqual(out.v2ForbiddenFiltered.entries, out.v2ForbiddenFiltered.expected);
+  assert.deepEqual(out.v2ForbiddenFiltered.normalized, out.v2ForbiddenFiltered.expected);
+  assert.deepEqual(out.v2ForbiddenFiltered.pruneIds, out.v2ForbiddenFiltered.pruneIdsExpected);
+  assert.deepEqual(out.v2ForbiddenFiltered.diskAppsAfterPrune, out.v2ForbiddenFiltered.expected);
+  assert.equal(out.v2ForbiddenFiltered.diskVersion, 2);
+  assert.equal(out.v2ForbiddenFiltered.noBackupOnPrune, true);
+  assert.deepEqual(out.writeForbidden, ['com.apple.TextEdit']);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

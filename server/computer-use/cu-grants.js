@@ -57,8 +57,9 @@ export function emptyGrants() {
 /**
  * 规范化 v2 授权对象(读取与写入共用)。字段顺序固定:version, screenScope, clipboard, browserProfile,
  * foreground, apps。应用键按 normalizeAppIdForGrant 校验(保留名/逗号/控制符/平台字符集),丢弃非法键;
- * 应用条目只保留 { name, grantedAt }(每应用 foreground 等旧字段丢弃);name 截到上限。不按时间清前台,
- * 到期判定交给 effectiveForeground / readGrants。
+ * 命中 forbiddenAppReason 的禁止项一律剔除(与 migrateV1Grants 同口径);应用条目只保留 { name, grantedAt }
+ * (每应用 foreground 等旧字段丢弃);name 截到上限。不按时间清前台,到期判定交给
+ * effectiveForeground / readGrants。
  */
 export function normalizeGrants(raw, platformName = process.platform) {
   const out = emptyGrants();
@@ -79,6 +80,7 @@ export function normalizeGrants(raw, platformName = process.platform) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
     const checked = normalizeAppIdForGrant(rawKey, platformName);
     if (!checked.ok) continue;
+    if (forbiddenAppReason(checked.id, platformName)) continue;
     out.apps[checked.id] = {
       name: normalizeGrantName(entry.name, checked.id),
       grantedAt: typeof entry.grantedAt === 'string' ? entry.grantedAt : null,
@@ -110,16 +112,30 @@ export function migrateV1Grants(rawV1, platformName = process.platform) {
 }
 
 /**
+ * 把注入的 now 规范为毫秒数:只接受有限数字或合法 Date(取 getTime);其它一律返回 null(调用方 fail-closed)。
+ */
+function normalizeNow(now) {
+  if (typeof now === 'number') return Number.isFinite(now) ? now : null;
+  if (now instanceof Date || Object.prototype.toString.call(now) === '[object Date]') {
+    const ms = now.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+/**
  * 读时实算的前台状态:granted=true 且 expiresAt 可解析且晚于 now 才算开启;否则 {granted:false, expiresAt:null}。
- * 纯函数,now 可注入便于单测。
+ * now 非法(非有限数字且非合法 Date)按前台未开启处理。纯函数,now 可注入便于单测。
  */
 export function effectiveForeground(grants, now = Date.now()) {
+  const at = normalizeNow(now);
+  if (at === null) return { granted: false, expiresAt: null };
   const fg = grants && typeof grants === 'object' ? grants.foreground : null;
   if (!fg || typeof fg !== 'object' || fg.granted !== true || typeof fg.expiresAt !== 'string') {
     return { granted: false, expiresAt: null };
   }
   const expires = Date.parse(fg.expiresAt);
-  if (!Number.isFinite(expires) || expires <= now) return { granted: false, expiresAt: null };
+  if (!Number.isFinite(expires) || expires <= at) return { granted: false, expiresAt: null };
   return { granted: true, expiresAt: fg.expiresAt };
 }
 
@@ -127,11 +143,13 @@ export function foregroundGranted(grants, now = Date.now()) {
   return effectiveForeground(grants, now).granted;
 }
 
-/** 前台剩余毫秒;未开启或已过期返回 0。供 T6 设到期定时器。 */
+/** 前台剩余毫秒;未开启、已过期或 now 非法返回 0。供 T6 设到期定时器。 */
 export function foregroundRemainingMs(grants, now = Date.now()) {
-  const eff = effectiveForeground(grants, now);
+  const at = normalizeNow(now);
+  if (at === null) return 0;
+  const eff = effectiveForeground(grants, at);
   if (!eff.granted) return 0;
-  return Math.max(0, Date.parse(eff.expiresAt) - now);
+  return Math.max(0, Date.parse(eff.expiresAt) - at);
 }
 
 function applyEffectiveForeground(grants, now) {
@@ -270,14 +288,20 @@ function backupBeforeClear() {
 }
 
 /**
- * 写 v2 授权(规范化后原子落盘,0600/0700)。若磁盘上当前是 v1,先建 grants.v1.bak.json 再写;
- * 备份失败直接抛出且不写目标文件(原文件保持原样)。返回写后读取的视图。
+ * 写 v2 授权(规范化后原子落盘,0600/0700)。若磁盘上存在 grants.json 且格式不是确认的 v2
+ * (v1、unknown、invalid、unreadable),先建 grants.v1.bak.json 再写;无法读取或备份失败直接抛出
+ * 且不写目标文件(原文件保持原样)。磁盘上不存在或已是 v2 时不备份。返回写后读取的视图。
  */
 export function writeGrants(next, { platformName = process.platform, backupV1 = true, now = Date.now() } = {}) {
   const normalized = normalizeGrants(next, platformName);
   if (backupV1) {
     const current = loadGrantsFile();
-    if (current.format === 'v1') ensureV1Backup();
+    if (current.exists && current.format !== 'v2') {
+      if (current.format === 'unreadable') {
+        throw new Error('grants.json 无法读取，无法建立安全备份，已中止写回。');
+      }
+      ensureV1Backup();
+    }
   }
   writeJsonAtomic(GRANTS_FILE, normalized);
   return readGrants({ now, platformName });
@@ -295,7 +319,19 @@ export function restoreForegroundOnStartup({ now = Date.now(), platformName = pr
   const file = loadGrantsFile();
   if (file.format === 'v2') {
     const stored = normalizeGrants(file.parsed, platformName);
-    const eff = effectiveForeground(stored, now);
+    const nowMs = normalizeNow(now);
+    if (nowMs === null) {
+      // now 非法:按前台未开启返回,不当作已到期去改写磁盘,不延长授权,也不抛异常。
+      return {
+        grants: applyEffectiveForeground(stored, now),
+        active: false,
+        expiresAt: null,
+        cleared: false,
+        backupPath: null,
+        remainingMs: 0,
+      };
+    }
+    const eff = effectiveForeground(stored, nowMs);
     if (stored.foreground.granted === true && !eff.granted) {
       backupBeforeClear();
       const cleared = {
@@ -319,7 +355,7 @@ export function restoreForegroundOnStartup({ now = Date.now(), platformName = pr
       expiresAt: eff.granted ? eff.expiresAt : null,
       cleared: false,
       backupPath: null,
-      remainingMs: eff.granted ? Math.max(0, Date.parse(eff.expiresAt) - now) : 0,
+      remainingMs: eff.granted ? Math.max(0, Date.parse(eff.expiresAt) - nowMs) : 0,
     };
   }
   if (file.format === 'v1') {
@@ -382,15 +418,18 @@ export function pruneForbiddenGrants({ platformName = process.platform } = {}) {
     return removed;
   }
   if (file.format !== 'v2') return [];
-  const stored = normalizeGrants(file.parsed, platformName);
-  const apps = stored.apps;
+  // normalizeGrants 已在读取时剔除禁止项;这里按磁盘原始键核算「将被/已从视图剔除的 id」,
+  // 有命中时写回规范化后的 v2(不含禁止项),保持清理入口的对外返回值与落盘效果。
+  const rawApps = file.parsed && file.parsed.apps && typeof file.parsed.apps === 'object'
+    && !Array.isArray(file.parsed.apps) ? file.parsed.apps : {};
   const removed = [];
-  const kept = {};
-  for (const [id, entry] of Object.entries(apps)) {
-    if (forbiddenAppReason(id, platformName)) removed.push(id);
-    else kept[id] = entry;
+  for (const [rawKey, entry] of Object.entries(rawApps)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const checked = normalizeAppIdForGrant(rawKey, platformName);
+    if (!checked.ok) continue;
+    if (forbiddenAppReason(checked.id, platformName) && !removed.includes(checked.id)) removed.push(checked.id);
   }
-  if (removed.length) writeJsonAtomic(GRANTS_FILE, { ...stored, apps: kept });
+  if (removed.length) writeJsonAtomic(GRANTS_FILE, normalizeGrants(file.parsed, platformName));
   return removed;
 }
 

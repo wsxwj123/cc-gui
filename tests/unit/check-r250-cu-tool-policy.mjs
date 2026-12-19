@@ -210,5 +210,28 @@ check('P07', '前台开启:allow.tools 为全部 41 个开放工具,无规则无
   assert.deepEqual(off.rules.map((r) => r.tool), ['click']);
 });
 
+check('P08', 'toNameSet 经公开函数:Map 取 keys 可用;其它类型或含非字符串项抛 TypeError 不静默退回全表', () => {
+  const mapTools = new Map([['zoom', {}], ['list_apps', {}], ['new_magic_tool', {}]]);
+  assert.deepEqual(openToolNamesFor(mapTools), ['list_apps', 'zoom']);
+  const disMap = disallowedToolsFor(mapTools);
+  assert.ok(disMap.includes('mcp__ccgui-computer-use__new_magic_tool'));
+  assert.equal(disMap.length, 22 + 1);
+  assert.deepEqual(openToolNamesFor(new Map()), []);
+  for (const bad of [42, 'click', true, {}, () => {}, Symbol('x')]) {
+    assert.throws(() => openToolNamesFor(bad), TypeError, `openToolNamesFor 应拒绝 ${String(typeof bad)}`);
+    assert.throws(() => disallowedToolsFor(bad), TypeError, `disallowedToolsFor 应拒绝 ${String(typeof bad)}`);
+  }
+  for (const bad of [[1], ['click', null], new Set(['click', 2]), new Map([['click', {}], [3, {}]])]) {
+    assert.throws(() => openToolNamesFor(bad), TypeError, '含非字符串项应抛 TypeError');
+    assert.throws(() => disallowedToolsFor(bad), TypeError, '含非字符串项应抛 TypeError');
+  }
+  assert.throws(() => foregroundOffPolicyParts({ availableTools: [null] }), TypeError);
+  assert.throws(() => foregroundOnPolicyParts({ availableTools: 123 }), TypeError);
+  // null/undefined 仍表示按锁定版本快照
+  assert.deepEqual(openToolNamesFor(null), [...OPEN_TOOL_NAMES]);
+  assert.deepEqual(openToolNamesFor(undefined), [...OPEN_TOOL_NAMES]);
+  assert.deepEqual(disallowedToolsFor(null), [...DISALLOWED_TOOLS]);
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
