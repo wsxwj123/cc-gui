@@ -74,16 +74,24 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   const blocks = agent?.blocks || EMPTY_BLOCKS;
   const status = agent?.status || 'working';
   const nonTerminal = !AGENT_TERMINAL_STATUSES.has(status);
-  // R12 来源:实时 = 源还在跑,历史 = 只剩历史。证据优先取母会话消息里这条 Task 调用的
-  // 状态(没回结果 / 后台启动且无终态通知 = 在跑);拿不到证据时才沿用条目自己的非终态判定。
+  // R12 来源:实时 = 源还在跑,历史 = 只剩历史。证据说结束 → 历史;条目终态可信 → 立即历史
+  // (R183b-5/R244-1);其余按条目自身非终态判定、证据说在跑时保持实时。
   // 刻意不用"有没有历史响应"当判据 —— 迟到的历史响应不得把在跑的源说成已完成。
   const parentMessages = useStore((s) => (
     parentSessionId && s.paneMessagesSid?.[tabIndex] === parentSessionId ? s.paneMessages?.[tabIndex] : null
   ));
   const evidence = useMemo(() => taskRunEvidence(parentMessages, agentId), [parentMessages, agentId]);
-  // 判据集中在 utils/agentView.js(视图与监控列表同一套)。停止按钮 = 有运行证据:
-  // 证据说结束(含分支复制品里复制的源代理终态通知)就摘掉,不拿可能过期的索引去否证。
-  const { running, label: sourceLabel } = agentSourceState({ evidence, nonTerminal });
+  // 判据集中在 utils/agentView.js。停止按钮 = running:
+  // 证据说结束(含分支复制品里复制的源代理终态通知)或条目终态可信就摘掉,不拿可能过期的索引去否证。
+  // 终态是否可信(R244-1/R183b-5):只有来自权威任务事件(taskManaged 且非 level 猜测终态)、用户单卡停止的
+  // 乐观终态、停止后服务端已无该任务的 gone,才允许压过母会话里仍在跑的证据;水合条目(hydrated,status done
+  // 由静态结果推出)与非 taskManaged 的回合兜底终态不算,仍由证据纠正。
+  const terminalAuthoritative = !nonTerminal && (
+    agent?.optimisticStop === true
+    || agent?.settledBy === 'gone'
+    || (agent?.taskManaged === true && agent?.settledBy !== 'level')
+  );
+  const { running, label: sourceLabel } = agentSourceState({ evidence, nonTerminal, terminalAuthoritative });
   const canStop = running;
   const working = running;
   // r244:与主会话同形的消息列表;待办条与主会话同一个重建函数,输入只来自这个子代理自己的回合。

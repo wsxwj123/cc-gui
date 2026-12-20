@@ -285,16 +285,22 @@ export function agentDisplayMessages(agent, { running = false } = {}) {
 }
 
 /**
- * 来源与停止按钮的唯一判据(视图与列表共用一份,免得两处各判一套)。
- *   running:证据说结束 → 历史;条目已到终态 → 立即历史(不再被尚未等到终态通知的运行证据压回:
- *   R183b-5 后台子代理失败、R244-1 停止后母会话收到通知之前,子代理视图即时按自身终态显示);
- *   没证据 → 沿用条目自身的非终态判定。
+ * 子代理视图来源与停止按钮的判据(列表 buildAgentRows 另有一套活流判据)。
+ *   running:证据说结束 → false;条目终态可信(terminalAuthoritative 且 nonTerminal 为假) → false,
+ *   立即历史,不再被母会话里尚未等到终态通知的运行证据压回(R183b-5 后台子代理失败、
+ *   R244-1 停止后收到通知之前);其余按条目自身非终态判定(证据说在跑且条目非终态 → true;
+ *   没证据沿用 nonTerminal)。terminalAuthoritative 缺省 false:不带该信息的调用方保持旧契约
+ *   (证据说在跑优先于终态)。
  *   label:合同要求的两档来源,只有"实时/历史"两种说法。
- *   停止按钮 = running:证据说结束或条目已终态就摘掉按钮 —— 分支复制品那条正是这么收官的
+ *   停止按钮 = running:可信终态或证据说结束都摘掉按钮 —— 分支复制品那条正是这么收官的
  *   (复制品的母会话历史里带着源代理的终态通知 → 证据 ended → 没有运行证据 → 不给停)。
  */
-export function agentSourceState({ evidence, nonTerminal }) {
-  const running = !!nonTerminal && evidence !== 'ended';
+export function agentSourceState({ evidence, nonTerminal, terminalAuthoritative = false }) {
+  const running = evidence === 'ended'
+    ? false
+    : (evidence === 'running'
+      ? !(terminalAuthoritative && !nonTerminal)
+      : !!nonTerminal);
   return { running, label: running ? '实时' : '历史' };
 }
 
