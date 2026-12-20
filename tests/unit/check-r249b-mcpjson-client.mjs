@@ -52,6 +52,8 @@ test('r249-14 接线:批准行显示命令行(带完整 title);批准后本地�
   assert.match(line, /title=\{cmdLine\}/, '命令行截断显示时 title 给全文');
   assert.ok(line.includes('font-mono'), '命令行用等宽字体');
   assert.match(panel, /\.\.\.x,\s*state:\s*result\.state/, '批准后本地更新须展开原条目,保留 command/args');
+  // 服务端 servers 条目形状不变,命令信息在 mcpjson.commands 按名字给出;面板派生时合入条目再交给 mcpjsonCommandLine
+  assert.match(panel, /\.commands\b/, '面板须读 mcpjson.commands');
 });
 
 test('页面内通知:订阅方收到工作区路径,取消订阅后不再收到,一个订阅方抛错不影响其他', () => {

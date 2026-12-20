@@ -174,37 +174,46 @@ test('mcpjsonStatus:已信任按设置判定、pending 不带 via;未信任 stat
   write(path.join(w, '.claude', 'settings.local.json'), { enabledMcpjsonServers: ['a'] });
   const trusted = await M.mcpjsonStatus(w, { info: { trusted: true, directory: w, root: w, inGit: true }, env: ENV, home: HOME });
   assert.equal(trusted.target, 'local');
-  // r249-14:已信任的每台另带 .mcp.json 里的 command 与 args(此夹具为 node、空参数表),批准前能看到将执行什么。
+  // r249-14:servers 条目形状保持 {name,state,via?} 不变(既有验收套件按精确结构断言),命令信息另放 commands。
   assert.deepEqual(trusted.servers.filter((s) => s.name === 'a' || s.name === 'b'), [
-    { name: 'a', state: 'approved', via: 'local', command: 'node', args: [] },
-    { name: 'b', state: 'pending', command: 'node', args: [] },
+    { name: 'a', state: 'approved', via: 'local' },
+    { name: 'b', state: 'pending' },
   ]);
   assert.ok(!Object.hasOwn(trusted.servers.find((s) => s.name === 'b'), 'via'));
+  assert.deepEqual(trusted.commands, { a: { command: 'node', args: [] }, b: { command: 'node', args: [] } });
   const un = await M.mcpjsonStatus(w, { info: { trusted: false, directory: w, root: w } });
   assert.deepEqual(un.servers.filter((s) => s.name === 'a' || s.name === 'b'), [{ name: 'a', state: 'untrusted' }, { name: 'b', state: 'untrusted' }]);
   assert.equal(un.trusted, false);
+  assert.ok(!Object.hasOwn(un, 'commands'), '未信任分支输出形状不变');
 });
 
-test('r249-14:mcpjsonStatus 每台带 command 与 args(就近定义生效;非字符串与畸形值不带出;没有的不带键)', async () => {
+test('r249-14:mcpjsonStatus.commands 按名字给 command 与 args(就近定义生效;畸形值不带出;无命令的不列)', async () => {
   const parent = mkdir('cmd-parent');
   const w = path.join(parent, 'child');
   fs.mkdirSync(w, { recursive: true });
   write(path.join(parent, '.mcp.json'), { mcpServers: {
     up: { command: 'parent-cmd', args: ['-p'] },
   } });
-  write(path.join(w, '.mcp.json'), { mcpServers: {
-    up: { command: 'npx', args: ['-y', 'pkg', '--flag', 'has space'] },
-    http: { type: 'http', url: 'https://x.invalid/mcp' },
-    weird: { command: 42, args: 'not-array' },
-    mixed: { command: 'node', args: ['a', 7, null, 'b'] },
-  } });
+  write(path.join(w, '.mcp.json'), `{"mcpServers":{
+    "up":{"command":"npx","args":["-y","pkg","--flag","has space"]},
+    "http":{"type":"http","url":"https://x.invalid/mcp"},
+    "weird":{"command":42,"args":"not-array"},
+    "mixed":{"command":"node","args":["a",7,null,"b"]},
+    "nulled":null,
+    "__proto__":{"command":"proto-cmd","args":[]}
+  }}`);
   const st = await M.mcpjsonStatus(w, { info: { trusted: true, directory: w, root: w, inGit: true }, env: ENV, home: HOME });
-  const of = (n) => st.servers.find((s) => s.name === n);
-  assert.deepEqual(of('up'), { name: 'up', state: 'pending', command: 'npx', args: ['-y', 'pkg', '--flag', 'has space'] }, '同名以最近一份 .mcp.json 为准');
-  assert.deepEqual(of('http'), { name: 'http', state: 'pending' }, '没有 command/args 的服务器不带这两个键');
-  assert.ok(!Object.hasOwn(of('http'), 'command') && !Object.hasOwn(of('http'), 'args'));
-  assert.deepEqual(of('weird'), { name: 'weird', state: 'pending' }, '非字符串 command 与非数组 args 不带出');
-  assert.deepEqual(of('mixed'), { name: 'mixed', state: 'pending', command: 'node', args: ['a', 'b'] }, 'args 只保留字符串项');
+  assert.deepEqual(st.servers.filter((s) => ['up', 'http', 'weird', 'mixed', 'nulled'].includes(s.name)), [
+    { name: 'up', state: 'pending' }, { name: 'http', state: 'pending' }, { name: 'weird', state: 'pending' }, { name: 'mixed', state: 'pending' }, { name: 'nulled', state: 'pending' },
+  ], 'servers 条目不多带键');
+  assert.deepEqual(st.commands.up, { command: 'npx', args: ['-y', 'pkg', '--flag', 'has space'] }, '同名以最近一份 .mcp.json 为准');
+  assert.ok(!Object.hasOwn(st.commands, 'http'), '没有 command/args 的服务器不列');
+  assert.ok(!Object.hasOwn(st.commands, 'weird'), '非字符串 command 与非数组 args 不列');
+  assert.ok(!Object.hasOwn(st.commands, 'nulled'), '定义不是对象不列');
+  assert.deepEqual(st.commands.mixed, { command: 'node', args: ['a', 'b'] }, 'args 只保留字符串项');
+  assert.ok(Object.hasOwn(st.commands, '__proto__'), '名字为 __proto__ 的按自有属性保存');
+  assert.deepEqual(Object.getOwnPropertyDescriptor(st.commands, '__proto__').value, { command: 'proto-cmd', args: [] });
+  assert.equal(Object.getPrototypeOf(st.commands), Object.prototype, '不得改写 commands 原型');
 });
 
 test('isMcpjsonNotApproved:名单读不全 → 任何名字都回 unreadable;pending、rejected、判定出错 → not-approved;已批准、不在名单、未信任、路径不合规 → false', async () => {
