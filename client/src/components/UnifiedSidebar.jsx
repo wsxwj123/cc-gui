@@ -915,8 +915,17 @@ export function UnifiedSidebar() {
   // 读到"上一屏"的窗格身份)。列表对象优先(标题/路径/计数都全);列表里还没有这条会话
   // 时先用命中行 + 项目路径造最小对象顶上,列表回来后再用完整对象补齐 —— 只在窗格仍停
   // 在这条会话时补,绝不抢用户后来的选择。
-  const handlePickHit = (hit) => {
-    const project = projects.find((p) => p.hash === hit.projectHash);
+  const handlePickHit = async (hit) => {
+    let project = projects.find((p) => p.hash === hit.projectHash);
+    if (!project) {
+      // 工作区可能是在页面打开之后才新建的:重取一次列表再从最新快照里找
+      try {
+        await fetchProjects();
+      } catch {
+        // 重取失败按找不到处理,不留下未处理的 Promise 拒绝
+      }
+      project = (useStore.getState().projects || []).find((p) => p.hash === hit.projectHash);
+    }
     if (project) {
       const st = useStore.getState();
       const sid = hit.sessionId;
