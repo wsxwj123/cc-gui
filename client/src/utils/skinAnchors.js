@@ -56,6 +56,8 @@ export const SKIN_ANCHORS = [
   { id: 'message-list', desc: '消息滚动列表' },
   { id: 'message-user', desc: '用户消息气泡' },
   { id: 'message-assistant', desc: 'AI 回复气泡容器' },
+  // 0.2.479:压缩位置的分隔线(挂点在 MessageList.jsx 的 CompactDivider);上下文被压缩后出现。
+  { id: 'compact-divider', desc: '上下文压缩分隔线（含合并后的压缩完成提示）' },
   // r183:报错原文(上游接口 / 命令行 / 发送失败给出的文字)按原样显示的那一段;没有报错时选择器落空。
   { id: 'error-text', desc: '对话里报错原文那一段(原样显示,不按 Markdown 排版)' },
   // r246:命令行的打断标记(utils/localNotice.js isInterruptMarker)不再画成打断原文气泡,改画成一行灰色提示,没有按钮。
