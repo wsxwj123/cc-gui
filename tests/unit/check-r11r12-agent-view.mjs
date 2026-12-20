@@ -136,8 +136,14 @@ await check('R244-1 + R183b-5:终态可信的条目立即历史,水合/猜测终
   assert.match(view, /const terminalAuthoritative = agentTerminalAuthoritative\(agent, nonTerminal\);/);
   assert.match(view, /agentSourceState\(\{ evidence, nonTerminal, terminalAuthoritative \}\)/);
   assert.match(view, /const canStop = running;\s*\n\s*const working = running;/);
-  // 结果未知的 gone 显示中性「已结束」,不冒充绿勾完成(R244 评审建议 3)
-  assert.match(view, /已结束/, 'settledBy 的 done 须有中性「已结束」字样');
+  // 结果未知的 gone 显示中性「已结束」,不冒充绿勾完成(R244 评审建议 3),条件与绑定要具体。
+  assert.match(view, /const unknownDone = !running && status === 'done' && !!agent\?\.settledBy;/, 'unknownDone 条件');
+  assert.match(view, /const statusMeta = unknownDone\s*\?\s*\{ label: '已结束', cls: 'text-ink-muted' \}/, 'statusMeta 绑定 unknownDone 到中性已结束');
+  // 水合终态只有被运行证据证实确在跑(hydratedInFlight)才允许收尾改写;历史已完成/失败水合条目不碰。
+  assert.match(view, /agent\.hydratedInFlight/, '视图在证据 running 时给水合在跑条目打 hydratedInFlight 标记');
+  const card = readFileSync(join(ROOT, 'client/src/components/tools/TaskCard.jsx'), 'utf8');
+  assert.ok(card.includes('isAsyncTaskResult'), 'TaskCard 水合用 isAsyncTaskResult 判异步启动回执');
+  assert.ok(card.includes('hydratedInFlight'), 'TaskCard 水合在跑条目带 hydratedInFlight');
 });
 
 await check('agentTerminalAuthoritative:只有可信终态才压过运行证据(水合/兜底/level 猜测不算)', () => {

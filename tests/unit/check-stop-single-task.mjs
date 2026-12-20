@@ -145,19 +145,29 @@ stopTaskError = null;
 // 11) R244-1/R183b-5:水合 done 的后台在跑子代理(视图凭证据显示在跑)点停止,服务端确认停掉 → 落可信的 stopped,
 //     否则条目永远停在「工作中」且证据压过水合 done。
 stopTaskStopped = true; stopTaskError = null;
-st().upsertAgent('tu-9', { sessionId: 'sid-A', status: 'done', hydrated: true });
+st().upsertAgent('tu-9', { sessionId: 'sid-A', status: 'done', hydrated: true, hydratedInFlight: true });
 const r9 = await st().stopSingleTask('sid-A', 'tu-9');
-assert.equal(st().activeAgents['tu-9'].status, 'stopped', '水合 done 的后台子代理停掉后显示已停止');
+assert.equal(st().activeAgents['tu-9'].status, 'stopped', '水合 done 的后台在跑子代理停掉后显示已停止');
 assert.equal(st().activeAgents['tu-9'].terminalAuthoritative, true, '服务端确认停掉写可信终态');
 assert.equal(st().activeAgents['tu-9'].optimisticStop, false);
 assert.ok(r9 && r9.stopped === true);
 
-// 12) 水合 done 的后台子代理点停止但服务端查无此任务(早已结束/重启丢记账)→ 落 settledBy:gone,不冒充完成
+// 12) 同为水合在跑(done+hydratedInFlight)的后台子代理点停止但服务端查无此任务 → 落 settledBy:gone,不冒充完成
 stopTaskStopped = false;
-st().upsertAgent('tu-10', { sessionId: 'sid-A', status: 'done', hydrated: true });
+st().upsertAgent('tu-10', { sessionId: 'sid-A', status: 'done', hydrated: true, hydratedInFlight: true });
 await st().stopSingleTask('sid-A', 'tu-10');
 assert.equal(st().activeAgents['tu-10'].settledBy, 'gone', '查无任务 → gone(中性已结束)');
 stopTaskStopped = true;
+
+// 12b) 早已完成/失败的历史水合条目(hydrated 无 hydratedInFlight)不是"在跑",点停止不得改写其终态
+stopTaskStopped = true;
+st().upsertAgent('tu-12', { sessionId: 'sid-A', status: 'done', hydrated: true });
+await st().stopSingleTask('sid-A', 'tu-12');
+assert.equal(st().activeAgents['tu-12'].status, 'done', '历史已完成条目保持 done');
+assert.equal(st().activeAgents['tu-12'].terminalAuthoritative, undefined, '不给历史条目盖权威终态');
+st().upsertAgent('tu-13', { sessionId: 'sid-A', status: 'error', hydrated: true });
+await st().stopSingleTask('sid-A', 'tu-13');
+assert.equal(st().activeAgents['tu-13'].status, 'error', '历史失败条目保持 error');
 
 // 13) 停止请求网络抛错 → 乐观 stopped 必须回滚为原状态并清标记,不许把仍在跑的子代理显示成已停止
 stopTaskThrow = true;
