@@ -288,7 +288,7 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.479">v0.2.479</a></b>(2026-12-20)· 新增 2 条 · 修复 1 条 · 优化 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.479">v0.2.479</a></b>(2026-12-20)· 新增 5 条 · 修复 1 条 · 优化 1 条</summary>
 
 **新增**
 
@@ -301,6 +301,24 @@ npm run tauri:build
 <details><summary>电脑操控确认卡与授权面板</summary>
 
 「桌面操控」面板可启用、卸载、重新检测权限，查看与撤销已授权的应用；模型申请操控其他应用、读取剪贴板、使用浏览器资料或前台控制时，在对话区弹出确认卡，可选「只这个会话」「以后都允许」或拒绝。禁止名单与前台限时授权由后端强制，模型无法自行批准。
+
+</details>
+
+<details><summary>桌面端版式 C 布局重构与组级原子退化</summary>
+
+推拉式左栏 + 单线分隔条去双边框 + 最右侧常驻可拖拽 12 面板竖轨 + 顶栏 8 项原生下拉视口钳制；窄窗或拖窄竖轨时同组控件整组原子退化为纯图标；右侧 12 个功能面板支持容器查询自适应（220px 下自动降单列零溢出）。
+
+</details>
+
+<details><summary>会话监控抽屉与消息 `tok/s` 输出速率</summary>
+
+输入框上方新增状态胶囊条与「会话监控」抽屉（按当前聚焦会话查看并操作绑定子代理与后台命令行）；每条回复底部与流式状态行新增平均输出速率（`tok/s`，兼容历史会话 `turn_duration` 记录）。
+
+</details>
+
+<details><summary>使用指引按新布局重排</summary>
+
+按从上到下、从左到右分块分组引导，覆盖全部 12 个右侧面板入口。
 
 </details>
 
