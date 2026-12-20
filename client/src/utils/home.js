@@ -227,10 +227,8 @@ export function dragAdjacentPaneWeights({ weights, paneCount, index, startLeft, 
   const n = Math.max(1, Math.floor(Number(paneCount) || 1));
   const base = Array.from({ length: n }, (_, i) => (Array.isArray(weights) && Number.isFinite(weights[i]) && weights[i] > 0 ? weights[i] : 1));
   if (!(index >= 0) || index >= n - 1 || !(pairTotal > minPx * 2) || !(startLeft > 0)) return base;
-  // 保底口径(与锁定单测 A2/A3 一致):往左拖不过最小宽 minPx;未越过两格合计宽时
-  // 左格按 startLeft + dx 换算;越过合计宽(右格将为负)时停在对侧保底 pairTotal - minPx。
-  const rawLeft = startLeft + dx;
-  const left = rawLeft < minPx ? minPx : rawLeft > pairTotal ? pairTotal - minPx : rawLeft;
+  // 左格夹在 [minPx, pairTotal - minPx],两格都不低于最小宽。
+  const left = Math.max(minPx, Math.min(pairTotal - minPx, startLeft + dx));
   const pairWeight = base[index] + base[index + 1];
   base[index] = pairWeight * (left / pairTotal);
   base[index + 1] = pairWeight - base[index];
