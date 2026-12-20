@@ -2507,13 +2507,14 @@ export const useStore = create((set, get) => ({
     // 任何权威终态到达时清掉(App.jsx),回滚只认还带此标记的乐观 stopped。
     if (didOptimistic) st.upsertAgent(toolUseId, { status: 'stopped', finishedAt: Date.now(), optimisticStop: true });
     try {
-      const d = await fetch('/api/agents/active').then((r) => r.json());
+      const d = await fetch('/api/agents/active', { signal: AbortSignal.timeout(15000) }).then((r) => r.json());
       const procs = (d.agents || []).filter((a) => a.kind === 'chat-process' && a.sessionId === sessionId && a.stoppable === true);
       // R12 合同:请求带母 pid 与 toolUseId,母归属字段用 parentSessionId(sessionId 是旧拼写,
       // 服务端两条都认)。response.ok 不判定成败 —— 四档结果都可能是 409/200,判据在 body.code/stopped。
       const results = await Promise.allSettled(procs.map((a) => fetch(`/api/chat/${a.pid}/stop-task`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ parentSessionId: sessionId, parentPid: String(a.pid), toolUseId }),
+        signal: AbortSignal.timeout(15000),
       }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) }))));
       // S1:无一命中(所有属主 pid 都 stopped:false)= 该 task 已不在任何 slot 的 liveTasks。
       // 【落终态,不回滚成"工作中"】(批A A6):原来回滚成 prevStatus(working)。可落空恰恰
@@ -2524,6 +2525,9 @@ export const useStore = create((set, get) => ({
       // 即便 status 同为 stopped 也够不着。
       const bodies = results.filter((r) => r.status === 'fulfilled').map((r) => r.value || {});
       const anyStopped = bodies.some((b) => b.body?.ok === true && b.body.stopped === true);
+      // 停止请求网络抛错或超时(AbortSignal.timeout)会被 allSettled 吞成 rejected;没有确认停掉时
+      // 交给 catch 回滚乐观态,不许当成"查无任务"落 done 谎称已结束。
+      if (results.some((r) => r.status === 'rejected') && !anyStopped) throw new Error('停止请求失败或超时');
       // 服务端四档 → 人话。stopped:false 带真实终态 = 它早已结束(诚实落终态,不冒充刚停);
       // AGENT_NOT_RUNNING = 只有历史、没有运行实例;AGENT_OWNER_MISMATCH = 归属不符(不动状态);
       // AGENT_STOP_TIMEOUT = 15 秒没确认退出,不能宣称已停(回滚乐观态,提示可重试)。
@@ -2539,6 +2543,25 @@ export const useStore = create((set, get) => ({
           } else {
             get().upsertAgent(toolUseId, { status: 'done', settledBy: 'gone', finishedAt: Date.now(), optimisticStop: false });
           }
+        }
+      }
+      if (didOptimistic && anyStopped) {
+        // 服务端已确认停掉:摘掉乐观标记,写可信终态,防止随后的权威通知清标记后又被误回滚。
+        const cur = get().activeAgents[toolUseId];
+        if (cur && cur.status === 'stopped' && cur.optimisticStop) {
+          get().upsertAgent(toolUseId, { optimisticStop: false, terminalAuthoritative: true });
+        }
+      } else if (!didOptimistic && anyStopped) {
+        // 水合 done 的后台子代理被停掉:落可信 stopped,否则视图永远停在「工作中」。
+        const cur = get().activeAgents[toolUseId];
+        if (cur?.hydrated) {
+          get().upsertAgent(toolUseId, { status: 'stopped', settledBy: null, finishedAt: Date.now(), optimisticStop: false, terminalAuthoritative: true });
+        }
+      } else if (!didOptimistic && !anyStopped) {
+        // 水合 done 且服务端查无任务:落中性已结束(成败未知),不冒充完成。
+        const cur = get().activeAgents[toolUseId];
+        if (cur?.hydrated && failCode !== 'AGENT_STOP_TIMEOUT' && failCode !== 'AGENT_OWNER_MISMATCH') {
+          get().upsertAgent(toolUseId, { status: 'done', settledBy: 'gone', finishedAt: Date.now(), optimisticStop: false });
         }
       }
       if (failCode === 'AGENT_STOP_TIMEOUT') {
@@ -2562,8 +2585,13 @@ export const useStore = create((set, get) => ({
       // 无进程 = 回合早已结束;有进程却无人认领 = 该 task 已不在服务端任务表(早已结束,
       // 或宿主进程重启后丢了记账)。与 provider 无关:代码从没判过 provider。
       return { stopped: anyStopped, noOwner: didOptimistic && !anyStopped, procAlive: procs.length > 0 };
-    } catch {}
-    return { stopped: false, noOwner: false, procAlive: false };
+    } catch {
+      const cur = get().activeAgents[toolUseId];
+      if (didOptimistic && cur && cur.status === 'stopped' && cur.optimisticStop) {
+        get().upsertAgent(toolUseId, { status: prevStatus || 'working', finishedAt: null, optimisticStop: false });
+      }
+      return { stopped: false, noOwner: false, procAlive: false, code: 'STOP_REQUEST_FAILED', error: '停止请求失败或超时，子代理可能仍在运行，请重试。' };
+    }
   },
   // #9/AZ6 子代理会话窗口:按 tab 记录在主区打开查看的子代理 id(null = 看正常会话)。
   setViewingAgent: (tab, id) => set((s) => ({

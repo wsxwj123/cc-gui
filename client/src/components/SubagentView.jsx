@@ -12,7 +12,7 @@ import { liveStatusLabel, isLiveLineHostedByGroup } from '../utils/liveStatus.js
 import { tailBlockInfo, latestToolTitles } from '../utils/streamStatus.js';
 import { stopNoOwnerNotice } from './tools/TaskCard.jsx';
 import { resolveOwnedAgent } from '../utils/agentOwner.js';
-import { AGENT_TERMINAL_STATUSES, agentSourceState, taskRunEvidence, agentModelLabel, agentDisplayMessages, fetchAgentHistory, endedHistoryReplacesLive } from '../utils/agentView.js';
+import { AGENT_TERMINAL_STATUSES, agentTerminalAuthoritative, agentSourceState, taskRunEvidence, agentModelLabel, agentDisplayMessages, fetchAgentHistory, endedHistoryReplacesLive } from '../utils/agentView.js';
 import { modelRefusalText } from '../utils/modelFallback.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { advanceScrollTransaction, beginScrollTransaction, keyRequestsReading, shouldPauseAutoScroll } from '../utils/scroll.js';
@@ -83,14 +83,9 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   const evidence = useMemo(() => taskRunEvidence(parentMessages, agentId), [parentMessages, agentId]);
   // 判据集中在 utils/agentView.js。停止按钮 = running:
   // 证据说结束(含分支复制品里复制的源代理终态通知)或条目终态可信就摘掉,不拿可能过期的索引去否证。
-  // 终态是否可信(R244-1/R183b-5):只有来自权威任务事件(taskManaged 且非 level 猜测终态)、用户单卡停止的
-  // 乐观终态、停止后服务端已无该任务的 gone,才允许压过母会话里仍在跑的证据;水合条目(hydrated,status done
-  // 由静态结果推出)与非 taskManaged 的回合兜底终态不算,仍由证据纠正。
-  const terminalAuthoritative = !nonTerminal && (
-    agent?.optimisticStop === true
-    || agent?.settledBy === 'gone'
-    || (agent?.taskManaged === true && agent?.settledBy !== 'level')
-  );
+  // 终态是否可信由 agentView.js 的 agentTerminalAuthoritative 判定(显式 terminalAuthoritative 标记/
+  // 乐观停止/gone/taskManaged 非 level);水合 done 与兜底终态不可信,仍由证据纠正。
+  const terminalAuthoritative = agentTerminalAuthoritative(agent, nonTerminal);
   const { running, label: sourceLabel } = agentSourceState({ evidence, nonTerminal, terminalAuthoritative });
   const canStop = running;
   const working = running;
@@ -235,14 +230,15 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
     );
   }
 
-  const statusMeta = {
+  const unknownDone = !running && status === 'done' && !!agent?.settledBy;
+  const statusMeta = unknownDone ? { label: '已结束', cls: 'text-ink-muted' } : ({
     starting: { label: '启动中', cls: 'text-blue-600' },
     working:  { label: '工作中', cls: 'text-blue-600' },
     needs_input: { label: '等待输入', cls: 'text-violet-600' },
     done:     { label: '已完成', cls: 'text-green-600' },
     error:    { label: '错误', cls: 'text-red-600' },
     stopped:  { label: '已停止', cls: 'text-ink-muted' },
-  }[running ? 'working' : status] || { label: running ? '工作中' : status, cls: 'text-ink-muted' };
+  }[running ? 'working' : status] || { label: running ? '工作中' : status, cls: 'text-ink-muted' });
 
   return (
     // B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):子代理结果是只读面 —— 这里的内容

@@ -921,7 +921,7 @@ function reviveAgentIfTerminal(store, agentId) {
   if (!agentId) return;
   const ag = store.activeAgents?.[agentId];
   if (!ag) return;
-  if (AGENT_TERMINAL_STATUS.includes(ag.status)) store.upsertAgent(agentId, { status: 'working', finishedAt: null });
+  if (AGENT_TERMINAL_STATUS.includes(ag.status)) store.upsertAgent(agentId, { status: 'working', finishedAt: null, terminalAuthoritative: false });
 }
 
 // 按 task_id 反查 agent id(批A A4)。task_updated 的类型里没有 tool_use_id,原来只能查
@@ -980,8 +980,12 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
   // level 信号恒在权威终态事件之前 <1ms 到达,若不许覆盖,每个任务都会先被猜成"已结束",
   // 紧随其后的真状态(failed/stopped)反而被终态幂等守卫吞掉 = 状态保真度倒退。故凡带
   // settledBy 的终态一律可被权威事件覆盖,覆盖时清掉标记。
+  // 非权威路径写的终态没有 terminalAuthoritative 标记,权威通知可覆盖(含水合 done 收到真实
+  // failed/stopped)。taskManaged 的 stopped / 乐观 stopped / 带 settledBy 的猜测终态同样可覆盖。
   const canOverride = !!authoritative
-    && (!!ag.settledBy || (ag.status === 'stopped' && (!!ag.taskManaged || !!ag.optimisticStop)));
+    && (!!ag.settledBy
+      || !ag.terminalAuthoritative
+      || (ag.status === 'stopped' && (!!ag.taskManaged || !!ag.optimisticStop)));
   if (!terminal) {
     // stopped 语义(fable A 实测修正):用户主动停止时,CLI 给顶层 agent 发的是 is_error 的
     // "interrupted"回执(resultSeen+resultIsError),那不是真失败——只有【确实成功返回过】
@@ -992,7 +996,10 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
         // (非真完成,真完成只认 task_notification;能走到这说明 notification 未到=仍在跑)→ stopped。
         ? (ag.resultSeen && !ag.resultIsError && !ag.taskManaged ? 'done' : 'stopped')
       : (ag.resultIsError ? 'error' : 'done');
-    const patch = { status, finishedAt: Date.now() };
+    const patch = {
+      status, finishedAt: Date.now(),
+      ...(authoritative ? { terminalAuthoritative: true } : {}),
+    };
     if (ag.toolCalls?.some((t) => !t.result)) {
       patch.toolCalls = ag.toolCalls.map((t) => t.result ? t : { ...t, result: { content: '', isError: false, synthetic: true } });
     }
@@ -1003,10 +1010,11 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
     // 真完成会被误标 error。状态没变(stopped→stopped)不写,避免无谓刷新 finishedAt。
     const status = tnStatus === 'failed' ? 'error' : tnStatus === 'completed' ? 'done' : 'stopped';
     // settledBy 必须清 —— 哪怕 status 恰好同值(猜的 done 撞上真 completed),留着标记
-    // 卡片就会一直显示中性的"已结束"而不是绿勾"完成"。
-    const patch = ag.settledBy ? { settledBy: null } : {};
+    // 卡片就会一直显示中性的"已结束"而不是绿勾"完成"。权威覆盖总是写 terminalAuthoritative 标记。
+    const patch = { terminalAuthoritative: true };
+    if (ag.settledBy) patch.settledBy = null;
     if (status !== ag.status) { patch.status = status; patch.finishedAt = Date.now(); }
-    if (Object.keys(patch).length) st.upsertAgent(agentId, patch);
+    st.upsertAgent(agentId, patch);
   }
   // 级联:本 agent 的 toolCalls 里 id 也是 activeAgents 条目的 = 它起的嵌套子代理,一并收尾。
   // 只收【还没有终态】的后代:2026-07-27 实测(P4 probe)推翻了原来"嵌套子代理永远等不到
@@ -1021,7 +1029,7 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
     if (tc?.id && st.activeAgents[tc.id] && !visited.has(tc.id)) {
       const child = st.activeAgents[tc.id];
       const childTerminal = ['done', 'error', 'stopped'].includes(child.status);
-      if (!childTerminal) {
+      if (!childTerminal || (authoritative && child.hydrated && !child.terminalAuthoritative)) {
         finalizeAgent(st, tc.id, tnStatus, visited, authoritative);
       }
     }
@@ -1047,8 +1055,8 @@ export function finalizeSessionAgents(sessionId, tnStatus = 'stopped', excludeId
   const visited = new Set(Array.isArray(excludeIds) ? excludeIds : []);
   for (const [id, ag] of Object.entries(st.activeAgents || {})) {
     if (!ag || ag.sessionId !== sessionId) continue;
-    if (['done', 'error', 'stopped'].includes(ag.status)) continue;
-    finalizeAgent(st, id, tnStatus, visited);
+    if (['done', 'error', 'stopped'].includes(ag.status) && !(ag.hydrated && !ag.terminalAuthoritative)) continue;
+    finalizeAgent(st, id, tnStatus, visited, true);
   }
 }
 
@@ -8237,7 +8245,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             // finalizeAgent('stopped')级联:顶层 agent 若 resultSeen 标 done 否则 stopped,
             // 并顺 toolCalls 递归收尾嵌套子代理(未 resultSeen→stopped)——修"嵌套子代理停止后
             // 监控永久工作中"(fable 评估:嵌套 B 是独立 activeAgents 条目,不在 currentToolCalls)。
-            finalizeAgent(_st, tc.id, 'stopped', _visited);
+            // 仅用户主动停止 turnAborted 时为权威;正常回合结束的兜底仍不可信,taskManaged 照旧跳过。
+            finalizeAgent(_st, tc.id, 'stopped', _visited, turnAborted);
           }
         }
         // 前台停止的穷举兜底(调研钉死的唯一漏网入口):上面只遍历本回合 currentToolCalls

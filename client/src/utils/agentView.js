@@ -285,12 +285,26 @@ export function agentDisplayMessages(agent, { running = false } = {}) {
 }
 
 /**
+ * 条目终态是否可信(R244-1/R183b-5):可信的来源是显式标记 terminalAuthoritative(权威任务通知
+ * 或强制停止写入)、用户单卡乐观停止 optimisticStop、停止后服务端已无该任务的 settledBy:'gone'、
+ * 以及 taskManaged 且非 level 猜测的终态。水合 done、顶层 result/正常回合 finally 兜底终态、
+ * level 猜测不可信。非终态或没有条目一律不可信。
+ */
+export function agentTerminalAuthoritative(agent, nonTerminal) {
+  if (nonTerminal || !agent) return false;
+  if (agent.terminalAuthoritative === true) return true;
+  if (agent.optimisticStop === true) return true;
+  if (agent.settledBy === 'gone') return true;
+  return agent.taskManaged === true && agent.settledBy !== 'level';
+}
+
+/**
  * 子代理视图来源与停止按钮的判据(列表 buildAgentRows 另有一套活流判据)。
  *   running:证据说结束 → false;条目终态可信(terminalAuthoritative 且 nonTerminal 为假) → false,
  *   立即历史,不再被母会话里尚未等到终态通知的运行证据压回(R183b-5 后台子代理失败、
  *   R244-1 停止后收到通知之前);其余按条目自身非终态判定(证据说在跑且条目非终态 → true;
  *   没证据沿用 nonTerminal)。terminalAuthoritative 缺省 false:不带该信息的调用方保持旧契约
- *   (证据说在跑优先于终态)。
+ *   (证据说在跑优先于终态)。可信终态由 agentTerminalAuthoritative 判定。
  *   label:合同要求的两档来源,只有"实时/历史"两种说法。
  *   停止按钮 = running:可信终态或证据说结束都摘掉按钮 —— 分支复制品那条正是这么收官的
  *   (复制品的母会话历史里带着源代理的终态通知 → 证据 ended → 没有运行证据 → 不给停)。
