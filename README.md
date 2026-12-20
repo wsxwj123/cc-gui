@@ -288,7 +288,20 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.481">v0.2.481</a></b>(2026-12-20)· 优化 2 条 · 修复 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.482">v0.2.482</a></b>(2026-12-20)· 修复 1 条</summary>
+
+**修复**
+
+<details><summary>工具（MCP）面板首帧崩溃与错误边界粘连</summary>
+
+修复打开右侧「工具」面板时 `wsState` 初始为空导致首帧抛出 `null is not an object (evaluating 'E.mcpjson')` 渲染出错的问题；同时为右侧面板错误边界按面板标识重置状态，单个面板异常时切换至其他功能面板不再被错误页粘住。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.481</b>(2026-12-20)· 优化 2 条 · 修复 1 条</summary>
 
 **优化**
 
