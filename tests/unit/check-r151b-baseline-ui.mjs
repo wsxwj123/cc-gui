@@ -138,9 +138,13 @@ const EXPECTED = {
   //      测试标识、新增 session-monitor-toggle;渲染长度 3333→3111、4099→3877,指纹按新渲染重录。
   //   ② 侧栏头部按组级原子退化改版(SidebarViewMenu 由图标改为带文字的「平铺/分组」按钮,新增「WT」显示/隐藏 Worktree
   //      按钮,「添加工作区」加「新建」文字),sidebar 8345→9575、sidebar-collapsed 6056→7286;testid / cgui 集合不变。
+  // r251 重录(权限模式/思考强度迁回输入框工具行;只读渲染,其余五个场景 turn-text / turn-tool / tool-group / sidebar /
+  //   sidebar-collapsed 的长度与指纹逐字不变):桌面输入框恢复恒渲染 PermissionModeSelector(data-cgui="mode-selector",
+  //   data-testid="permission-mode-selector")并在其右侧加挂 EffortSelector(data-cgui="effort-selector",仅桌面 !mobileChrome),
+  //   故 input-idle / input-streaming 的 testid 与 cgui 集合各增两项,渲染长度 3111→5228、3877→5994,指纹按新渲染重录。
   // 总开关关时的原有守卫(不得出现 xs-* / xsession-* 测试标识)照旧生效。
-  'input-idle': { testids: ['session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'send-btn'], len: 3111, sha: '49f80071370bcfe7' },
-  'input-streaming': { testids: ['session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'queue-btn', 'stop-btn'], len: 3877, sha: 'e36160baf93125e6' },
+  'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'send-btn'], len: 5228, sha: 'f6a13a0e41b452a6' },
+  'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'queue-btn', 'stop-btn'], len: 5994, sha: '06727c2f5881f7de' },
   sidebar: { testids: ['session-actions-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar', 'sidebar-search'], len: 9575, sha: '913c202a61c8af31' },
   'sidebar-collapsed': { testids: [], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar', 'sidebar-search'], len: 7286, sha: '16a03a1b7cae640f' },
 };
