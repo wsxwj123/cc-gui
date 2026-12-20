@@ -1002,6 +1002,7 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
       ...(authoritative ? { terminalAuthoritative: true } : {}),
     };
     if (ag.settledBy) patch.settledBy = null;
+    if (ag.hydratedInFlight) patch.hydratedInFlight = false;
     if (ag.toolCalls?.some((t) => !t.result)) {
       patch.toolCalls = ag.toolCalls.map((t) => t.result ? t : { ...t, result: { content: '', isError: false, synthetic: true } });
     }
@@ -1015,6 +1016,7 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
     // 卡片就会一直显示中性的"已结束"而不是绿勾"完成"。权威覆盖总是写 terminalAuthoritative 标记。
     const patch = { terminalAuthoritative: true };
     if (ag.settledBy) patch.settledBy = null;
+    if (ag.hydratedInFlight) patch.hydratedInFlight = false;
     if (status !== ag.status) { patch.status = status; patch.finishedAt = Date.now(); }
     st.upsertAgent(agentId, patch);
   }
@@ -1059,8 +1061,8 @@ export function finalizeSessionAgents(sessionId, tnStatus = 'stopped', excludeId
   const visited = new Set(Array.isArray(excludeIds) ? excludeIds : []);
   for (const [id, ag] of Object.entries(st.activeAgents || {})) {
     if (!ag || ag.sessionId !== sessionId) continue;
-    // 历史水合终态不翻成 stopped;只有 hydratedInFlight(证据证实仍在跑)才收尾。
-    if (['done', 'error', 'stopped'].includes(ag.status) && !(ag.hydratedInFlight === true && !ag.terminalAuthoritative)) continue;
+    // 历史水合终态不翻成 stopped;只有 hydratedInFlight(证据证实仍在跑)且未落空/未乐观停止才收尾。
+    if (['done', 'error', 'stopped'].includes(ag.status) && !(ag.hydratedInFlight === true && !ag.terminalAuthoritative && !ag.settledBy && !ag.optimisticStop)) continue;
     finalizeAgent(st, id, tnStatus, visited, true);
   }
 }

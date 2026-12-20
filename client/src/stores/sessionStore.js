@@ -2562,7 +2562,7 @@ export const useStore = create((set, get) => ({
         // 水合在跑且服务端查无任务:落中性已结束(成败未知),不冒充完成;历史水合终态不碰。
         const cur = get().activeAgents[toolUseId];
         if (cur?.hydratedInFlight === true && failCode !== 'AGENT_STOP_TIMEOUT' && failCode !== 'AGENT_OWNER_MISMATCH') {
-          get().upsertAgent(toolUseId, { status: 'done', settledBy: 'gone', finishedAt: Date.now(), optimisticStop: false });
+          get().upsertAgent(toolUseId, { status: 'done', settledBy: 'gone', finishedAt: Date.now(), optimisticStop: false, hydratedInFlight: false });
         }
       }
       if (failCode === 'AGENT_STOP_TIMEOUT') {
