@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { readdir, stat, readFile, writeFile, rename, mkdir, unlink, rm } from 'fs/promises';
+import { readdir, stat, readFile, writeFile, rename, mkdir, unlink, rm, chmod } from 'fs/promises';
 import { join, dirname, isAbsolute, resolve } from 'path';
 import { isLocalReq } from '../services/auth.js';
 import { homedir } from 'os';
@@ -89,7 +89,11 @@ export async function writeJsonlAtomic(file, text) {
     const finalText = text.length && !text.endsWith('\n') ? text + '\n' : text;
     const tmp = `${file}.tmp-trim-${randomUUID()}`;
     try {
-      await writeFile(tmp, finalText, 'utf-8');
+      // R4:保留原文件权限(原文件 0600 不能被 rename 后的新文件放宽成 0644);原文件不存在按 0600。
+      const st = await stat(file).catch(() => null);
+      const mode = st && Number.isFinite(st.mode) ? (st.mode & 0o777) || 0o600 : 0o600;
+      await writeFile(tmp, finalText, { encoding: 'utf-8', mode });
+      await chmod(tmp, mode).catch(() => {}); // 抵消 umask 对创建权限的裁剪
       await rename(tmp, file);
     } catch (err) {
       // rename 前抛错会留 tmp-uuid 残留,兜底清掉(文件可能没写成,ENOENT 忽略)。
@@ -672,18 +676,20 @@ async function removeNativeBackupForDeletedSession(sessionId) {
  */
 router.delete('/sessions/:sessionId', async (req, res) => {
   try {
+    // R228-SEC-1:sessionId 统一转小写再比对/拼接,与落盘文件名大小写一致。
+    const sid = req.params.sessionId.toLowerCase();
     const { projectHash } = req.query;
     if (!projectHash) return res.status(400).json({ error: 'projectHash required' });
-    if (!safeId(projectHash) || !safeId(req.params.sessionId)) {
+    if (!safeId(projectHash) || !safeId(sid)) {
       return res.status(400).json({ error: 'invalid projectHash or sessionId' });
     }
-    const file = join(homedir(), '.claude', 'projects', projectHash, `${req.params.sessionId}.jsonl`);
+    const file = join(homedir(), '.claude', 'projects', projectHash, `${sid}.jsonl`);
     // #26:删除前关掉该会话的常驻/在跑进程 —— 残余进程可能把刚删的 jsonl 写"复活"。
     // 客户端删除链路已先调 /stop,这里是服务端兜底(直连 API 删除也安全)。
     // await 等进程真退出再 unlink,彻底排除退出前旧写入复活文件。
     // r228(方案 1.7):关之前记下本会话各进程起的命令行进程号,关掉之后等它们真正退出再删
-    const ownCliPids = sessionCliPids(req.params.sessionId);
-    await closePersistentForSession(req.params.sessionId);
+    const ownCliPids = sessionCliPids(sid);
+    await closePersistentForSession(sid);
     await waitCliExit(ownCliPids);
     const { unlink } = await import('fs/promises');
     let deletedJsonl = false;
@@ -698,34 +704,34 @@ router.delete('/sessions/:sessionId', async (req, res) => {
     }
     // r220:记录文件删掉之后、其余附带清理之前删同名附属目录(同开发包 deleteSession 先记录后目录);
     // 记录文件不在时上面已回 404,只剩 <编号>/ 的残留不动。内部吞错只记日志,不改变响应。
-    await removeSessionSidecarDir(projectsRoot(), projectHash, req.params.sessionId);
+    await removeSessionSidecarDir(projectsRoot(), projectHash, sid);
     // r228(方案 1.7、接口 3.2.5):连带删命令行的原生备份目录;内部吞错只记日志,不改变响应
-    await removeNativeBackupForDeletedSession(req.params.sessionId);
+    await removeNativeBackupForDeletedSession(sid);
     // r217(接口 3.6、3.0.6):会话删了,它的待生效回退点一并删(回退点只在提交、发送、删会话三处删)。
     // 删不掉只记日志(只记错误代码,不记路径),不改变删除会话的结果;留下的回退点对不上任何会话记录,读取时按无效忽略。
-    try { await deleteRewindPoint(req.params.sessionId); } catch (e) {
+    try { await deleteRewindPoint(sid); } catch (e) {
       console.warn(`[rewind-point] 删除会话时未能删回退点:${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
     }
     // Best-effort: remove the .archived marker and the registry sidecar if present.
     try { await unlink(file + '.archived'); } catch {}
-    try { await unlink(join(homedir(), '.claude', 'sessions', `${req.params.sessionId}.json`)); } catch {}
+    try { await unlink(join(homedir(), '.claude', 'sessions', `${sid}.json`)); } catch {}
     // Best-effort prefs GC(1M 标记/双份标题/置顶),失败不阻断删除响应。
-    try { await removeSessionFromPrefs(req.params.sessionId); } catch {}
+    try { await removeSessionFromPrefs(sid); } catch {}
     // r151b:以它为目标、还没结束的跨会话消息连同正文一并删除并广播(否则 Dock 角标留下没处可清的数字)。
     // best-effort:清理失败只记日志,不阻断删除(消息留在收件箱,不丢别的数据)。
-    try { await dropXsMessagesForSession(req.params.sessionId); } catch (e) {
+    try { await dropXsMessagesForSession(sid); } catch (e) {
       console.warn(`[xsession] 删除会话时未能清理以它为目标的跨会话消息:${e?.cause?.code || e?.message || e}`);
     }
     // r151c:同时删它的发送档案(接收设置已随上面的 prefs GC 清掉)。best-effort,失败只记日志。
-    try { await forgetXsSession(req.params.sessionId); } catch (e) {
+    try { await forgetXsSession(sid); } catch (e) {
       console.warn(`[xsession] 删除会话时未能清理它的发送档案:${e?.cause?.code || e?.message || e}`);
     }
     // R4:回滚检查点连带清理 —— 会话没了,它的快照目录(可能几十 G)必须一并清掉,
     // 否则空间永远只涨不跌。best-effort:清理失败只记日志,绝不阻断会话删除。
-    await dropSessionCheckpoints(req.params.sessionId);
+    await dropSessionCheckpoints(sid);
     // r209:连带删掉这个会话在本目录的三种备份(.histbak-<时刻>-<令牌>、.histbak-<时刻>、.bak-<时刻>,不论新旧;
     // .jsonl.bak 不删,会话忙的跳过)。内部吞掉一切错误、只记日志,不改变删除会话的结果与响应。
-    await dropSessionBackups(projectsRoot(), projectHash, req.params.sessionId);
+    await dropSessionBackups(projectsRoot(), projectHash, sid);
     broadcastSessionFileChange(file, 'unlink'); // 文件已删,path 仍发原 jsonl 路径(客户端判据纯字符串)
     res.json({ deleted: deletedJsonl });
   } catch (err) {

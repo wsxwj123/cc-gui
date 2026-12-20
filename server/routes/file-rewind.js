@@ -72,7 +72,9 @@ const cliTextForLog = (text) => JSON.stringify(String(text ?? '').slice(0, 200))
 // ── 公共部分(接口 3.2 公共约定)────────────────────────────────────────────────────────────────────
 // sessionId、projectHash(与 messageUuid,给了 needMessage 时)的形态。→ { sessionId, projectHash, file } | { error }
 function baseInput(d, req, projectHash, { messageUuid, needMessage }) {
-  const sessionId = req.params.sessionId;
+  // R228-SEC-1:统一转小写再校验与拼路径,与落盘文件名的大小写一致。
+  const raw = req.params.sessionId;
+  const sessionId = typeof raw === 'string' ? raw.toLowerCase() : raw;
   if (!isSessionIdShape(sessionId)) return { error: 'sessionId 必须是会话编号' };
   if (typeof projectHash !== 'string' || !projectHash || !safeId(projectHash)) return { error: 'projectHash 必填且必须是合法标识' };
   if (needMessage && !isRefId(messageUuid)) return { error: 'messageUuid 必须是 1 到 128 位字母、数字、_ 或 -' };

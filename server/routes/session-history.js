@@ -9,7 +9,7 @@
 // 版本变了?)各不相同。这里收敛成一台引擎:参数校验 → 定位/改写(纯计算) → 预览令牌 →
 // 提交(备份+双闸+原子替换)。单测直接 import 纯函数。
 import { Router } from 'express';
-import { readFile, writeFile, stat, unlink } from 'fs/promises';
+import { readFile, writeFile, stat, unlink, chmod } from 'fs/promises';
 import { join, basename, dirname } from 'path';
 import { randomUUID, randomBytes, createHash } from 'crypto';
 import { mkdirSync, rmSync, existsSync } from 'fs';
@@ -518,7 +518,11 @@ async function writeHistoryBackup(file, raw, meta) {
   const token = randomBytes(12).toString('hex');
   const path = `${file}.histbak-${ts}-${token}`;
   try {
-    await writeFile(path, raw, 'utf-8'); // 备份失败 → 调用方 500,原文件一个字都不动
+    // R4:备份沿用原文件权限(原文件 0600 不能被备份文件放宽成 0644);原文件不存在按 0600。
+    const st = await stat(file).catch(() => null);
+    const mode = st && Number.isFinite(st.mode) ? (st.mode & 0o777) || 0o600 : 0o600;
+    await writeFile(path, raw, { encoding: 'utf-8', mode }); // 备份失败 → 调用方 500,原文件一个字都不动
+    await chmod(path, mode).catch(() => {}); // 抵消 umask 对创建权限的裁剪
   } catch (e) {
     // r209:写到一半失败(磁盘满等)会留下名字合法、内容截断的一份,会被当成备份占名额。尽力删掉再抛;
     // 名字里带这次新生成的随机令牌,删到的只可能是这次自己建的文件。
