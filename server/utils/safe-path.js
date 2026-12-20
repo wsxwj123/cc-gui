@@ -573,11 +573,12 @@ async function registeredRecordOnDisk(projectDir, lstatOf) {
  *   legacy           原 resolveUnderHome / resolveWorkspacePath 调用点的口径:越界与链接越界 400 `<label> outside $HOME`,网络形态 400;
  *   timeoutMs        整次判定共用的期限(默认 5 秒),超时 504。
  *   platform、realpathOf、lstatOf、home、projectsDir、uploadDir 仅供单测注入。
- * 放行条件只看真实路径 real:在家目录或家目录的真实路径内;或(allowUploadDir)在上传目录内;或 real 本身或其上级已登记;或字面
+ * 放行条件只看真实路径 real:在家目录或家目录的真实路径内;或(allowUploadDir)在上传目录内;或 real 本身或其某个上级的目录名
+ * 命中 ~/.claude/projects 下的已登记目录名、且该真实路径与某条登记记录的完整路径一致(读不到完整路径的登记不认);或字面
  * 路径的某个已登记上级(由近及远)本身是链接或联接点、完整路径与登记记录一致(文本只差大小写或 Unicode 归一时须是同一目录项)、
  * 链接本身不晚于登记时创建、真实路径包含 real 且不是根、不涉及家目录与 projects 目录(以链接为根、按链接路径登记的工作区,
  * 见函数末尾的说明;lstatOf 在比对目录项时另收 { bigint: true })。「已登记」= 按命令行规则换算的目录名在 ~/.claude/projects 下存在
- * (比较目录名,换算有损;real 本身或其上级按目录名判定的撞名局限沿用现状);macOS 与 Windows 不分大小写;文件系统根不算。
+ * (命中登记目录名后还要按登记记录核对完整路径,读不到不认);macOS 与 Windows 不分大小写;文件系统根不算。
  * 取真实路径因权限失败(EACCES、EPERM)被拒时照样是 400 UNRESOLVED「路径无法解析」,结果另带 errorKind:'ACCESS_DENIED'(错误类别,
  * 不含系统错误原文)。分叉点 8549e65a0 上对这类失败回 no-disk-access(授权提示 +「打开设置」)的 git 状态与 git 初始化据此回原来
  * 那份响应;其余调用方不看它,按错误契约回 400。
@@ -639,7 +640,6 @@ export async function checkWorkspacePath(input, {
   }
   const known = await registeredNames(projectsDir, platform);
   if (!known.size) return outside();
-  if (hasRegisteredAncestor(known, real, platform)) return pass();
   // 字面路径的已登记上级(由近及远):以链接为根、按链接路径登记的工作区(旧版登记、Windows 联接点)按链接指向的真实目录算。
   // 目录名换算有损,撞名的链接能借这一支让门禁对它指向的任意目录放行(审计重要 1),目录名命中之后还要同时满足(按代价由低到高判):
   //   ① 上级本身是符号链接或联接点(lstat);
@@ -696,6 +696,31 @@ export async function checkWorkspacePath(input, {
     }
     return 'SKIP';
   };
+  // R243-2:目录名换算有损(非字母数字字符换成 -, 中文只看字数),命中已登记目录名后还要按登记记录
+  // (.cgui-meta.json 或会话记录开头的 cwd)核对完整路径:real 本身或其某个上级与某条登记记录的完整路径一致才放行;
+  // 读不到完整路径的登记(无记录、记录是相对路径)不认;文件系统根不参与判定(与 hasRegisteredAncestor 同口径);
+  // 读记录限时,超时按 504 拒绝。链接根一支(linkRootVerdict)不变。
+  const registeredRealVerdict = async () => {
+    for (let cur = real; ;) {
+      const parent = pathModule.dirname(cur);
+      if (parent === cur) return 'SKIP';
+      const hit = known.get(projectDirNameKey(projectDirNameOf(cur, platform), platform));
+      if (hit) {
+        for (const name of hit) {
+          const rec = await settleWithin(() => registeredRecordOnDisk(join(projectsDir, name), lstatOf), left());
+          if (rec === REALPATH_TIMED_OUT) return 'TIMEOUT';
+          if (typeof rec?.cwd !== 'string' || !pathModule.isAbsolute(rec.cwd)) continue;
+          const same = await sameRegisteredPath(rec.cwd, cur);
+          if (same === 'TIMEOUT') return 'TIMEOUT';
+          if (same) return 'PASS';
+        }
+      }
+      cur = parent;
+    }
+  };
+  const regVerdict = await registeredRealVerdict();
+  if (regVerdict === 'TIMEOUT') return failed('TIMEOUT');
+  if (regVerdict === 'PASS') return pass();
   for (let cur = lexical; ;) {
     const parent = pathModule.dirname(cur);
     if (parent === cur) break;
