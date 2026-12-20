@@ -1487,7 +1487,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
             无此问题)。flex 默认 stretch 把 RightPanel 高度钉成屏高,内部滚动恢复。 */}
         {rightPanel && (
           <div className="fixed inset-0 z-50 bg-canvas animate-glass-rise flex">
-            <ErrorBoundary label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width="100%" /></ErrorBoundary>
+            <ErrorBoundary key={rightPanel} label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width="100%" /></ErrorBoundary>
           </div>
         )}
       </div>
@@ -1528,7 +1528,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
       {artifactDock?.coexist && rightPanel ? (
         <>
           <Splitter onMouseDown={onRightDrag} axis="x" title="拖动调节功能面板宽度" />
-          <ErrorBoundary label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width={rightPanelWidth} /></ErrorBoundary>
+          <ErrorBoundary key={rightPanel} label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width={rightPanelWidth} /></ErrorBoundary>
           <ArtifactDock />
         </>
       ) : artifactDock ? (
@@ -1536,7 +1536,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
       ) : rightPanel && (
         <>
           <Splitter onMouseDown={onRightDrag} axis="x" title="拖动调节功能面板宽度" />
-          <ErrorBoundary label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width={rightPanelWidth} /></ErrorBoundary>
+          <ErrorBoundary key={rightPanel} label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width={rightPanelWidth} /></ErrorBoundary>
         </>
       )}
       <Splitter onMouseDown={onRailDrag} axis="x" title="拖动调节右侧 12 面板竖轨宽度" />

@@ -723,8 +723,8 @@ export function MCPPanel() {
     : [];
   // r249b:.mcp.json 名单(含上级目录的)里还没有卡片的服务器也单独成卡,用来显示批准状态与按钮
   // r249-14:服务端 servers 条目形状不变,命令信息在 mcpjson.commands 按名字给出,这里合入条目供批准行显示。
-  const mcpjsonCmds = wsState.mcpjson?.commands;
-  const mcpjsonServers = wsReady && Array.isArray(wsState.mcpjson?.servers)
+  const mcpjsonCmds = wsReady ? wsState?.mcpjson?.commands : null;
+  const mcpjsonServers = wsReady && Array.isArray(wsState?.mcpjson?.servers)
     ? wsState.mcpjson.servers
       .map((x) => {
         if (!x || typeof x.name !== 'string' || !mcpjsonCmds || typeof mcpjsonCmds !== 'object') return x;
@@ -760,7 +760,7 @@ export function MCPPanel() {
     const a = mcpjsonServers.find((x) => x.name === name);
     const label = a && ownGet(MCPJSON_STATE_LABEL, a.state);
     if (!label) return null;
-    const elsewhere = !!a.via && a.via !== wsState.mcpjson.target;
+    const elsewhere = !!a.via && a.via !== wsState?.mcpjson?.target;
     const busy = !!ownGet(approvalBusy, JSON.stringify([wsCwd, name]));
     const tone = a.state === 'approved' ? 'text-success' : a.state === 'rejected' ? 'text-error' : 'text-amber-700';
     const cmdLine = mcpjsonCommandLine(a);
