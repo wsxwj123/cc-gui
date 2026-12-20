@@ -105,6 +105,7 @@ try {
     ok();
   }
   console.log(`check-r240-11-sse-parse: ${passed} 项通过`);
+  process.exit(0); // 代理监听没有停止接口,成功跑完显式退出;断言失败按未捕获异常退出码 1 退出
 } finally {
   upstream.close();
 }
