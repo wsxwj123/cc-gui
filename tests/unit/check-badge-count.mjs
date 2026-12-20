@@ -71,8 +71,10 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
     'pendingPermissions 选择器必须返回字符串');
   assert.ok(/useState\(''\);/.test(app.slice(app.indexOf('const [waitingKeys'), app.indexOf('const [waitingKeys') + 200)),
     '等待集合存字符串,不存数组');
-  assert.ok(/attentionCount=\{attentionCount\}/.test(app), '坞图标要拿到计数才能画小红点');
-  assert.ok(/\{attentionCount > 0 && \(/.test(app), '前台可见的小红点');
+  assert.ok(/attentionCount=\{attentionCount\}/.test(app), '竖轨(及布局)要拿到计数才能画小红点');
+  // 版式 C(0.2.479):小红点从旧坞图标移到右侧 12 面板竖轨的监控项上,条件仍是「计数大于 0」;计数口径与下发不变。
+  assert.ok(/\{id === 'monitor' && attentionCount > 0 && \(/.test(app), '前台可见的小红点(竖轨监控项,计数大于 0 才画)');
+  assert.ok(/title=\{`\$\{attentionCount\} 项在等你处理/.test(app), '小红点悬停提示带等待数量');
 
   const util = readFileSync(join(root, 'client/src/utils/attention.js'), 'utf8');
   // Tauri API 必须动态 import + 静默降级:浏览器/手机端没有 Tauri,顶层 import 会整页崩

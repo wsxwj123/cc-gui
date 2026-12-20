@@ -67,9 +67,14 @@ import { validateManifest, validateT2Script, ICON_SEMANTIC_NAMES } from '../../s
   // p2-2 根因守卫:portal 对话框在主题弹层 wrapRef 之外——对话框存在期间弹层的
   // 外点/Esc 判定必须让位(否则点「AI 提示词」等任意对话框内容=关弹层连带卸载对话框)
   assert.match(src, /<div data-cgui-skin-dialog /, 't3-p2: 对话框根节点带让位标记(哨兵锚)');
-  assert.match(app, /const skinDialogOpen = \(\) => !!document\.querySelector\('\[data-cgui-skin-dialog\]'\)/, 't3-p2: 弹层侧让位判定存在');
-  assert.match(app, /onDown = \(e\) => \{ if \(skinDialogOpen\(\)\) return;/, 't3-p2: 外点判定让位');
-  assert.match(app, /if \(skinDialogOpen\(\)\) return; e\.stopPropagation\(\); setOpen\(false\);/, 't3-p2: Esc 判定让位');
+  // 版式 C(0.2.479):主题弹层改用通用 AnchoredPopover(portal + 视口钳制),让位改由它的 ignoreOutsideSelector 承担:
+  // 外点与 Esc 判定前都先看该选择器是否命中,App.jsx 的主题弹层传入皮肤对话框标记;皮肤对话框自管 Esc 不变。
+  const sel = readFileSync(new URL('../../client/src/components/SessionSelectors.jsx', import.meta.url), 'utf8');
+  assert.equal((app.match(/ignoreOutsideSelector=/g) || []).length, 1, 't3-p2: 只有主题弹层传让位选择器一处');
+  assert.match(app, /ignoreOutsideSelector="\[data-cgui-skin-dialog\]"/, 't3-p2: 主题弹层把皮肤对话框标记交给通用弹层让位');
+  assert.match(sel, /const isIgnoredOpen = \(\) => !\!\(ignoreOutsideSelector && document\.querySelector\(ignoreOutsideSelector\)\);/, 't3-p2: 通用弹层的让位判定存在');
+  assert.match(sel, /const onDown = \(e\) => \{\s*if \(isIgnoredOpen\(\)\) return;/, 't3-p2: 外点判定让位');
+  assert.match(sel, /if \(e\.key === 'Escape' && !isImeKeydown\(e\)\) \{ if \(isIgnoredOpen\(\)\) return;/, 't3-p2: Esc 判定让位');
   assert.match(src, /window\.addEventListener\('keydown', onEsc, true\)/, 't3-p2: 对话框自管 Esc(capture+stopPropagation)');
   // 皮肤区按钮 type 清一色(防 form 隐式 submit,同面板既有口径)
   const btnCount = (src.match(/<button/g) || []).length;

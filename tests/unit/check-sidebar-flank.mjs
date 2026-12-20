@@ -20,17 +20,26 @@ const css = readFileSync(new URL('../../client/src/index.css', import.meta.url),
   assert.doesNotMatch(aside, /animate-glass-rise/, 't1: 浮起卡入场动画退役(通栏非浮卡)');
 }
 
-// t2 .sidebar-flank:纯 token 观感——underlay 混色纯色面/仅右缘发丝/无投影/backdrop 走 token
+// t2 .sidebar-flank:纯 token 观感——underlay 混色纯色面/无边框(单线分隔由可拖拽分隔条承担)/无投影/backdrop 走 token
+// 版式 C(0.2.479):侧栏与内容的边界不再由类自己的 border-right 画,改由唯一的 1 像素拖拽分隔条画(去双边框),
+// 线下颜色仍是 r13-p2-18 的 --flank-edge 专用 token。
 {
   const i = css.indexOf('.sidebar-flank {');
   assert.ok(i > 0, 't2: 类定义存在');
   const block = css.slice(i, css.indexOf('}', i) + 1);
   assert.match(block, /background: color-mix\(in srgb, var\(--glass-thick-bg\) var\(--surface-alpha\), var\(--glass-underlay\)\);/, 't2: 纯色面=underlay 混画布(扁平),玻璃家族 transparent 自动透底');
-  assert.match(block, /border-right: 1px solid var\(--flank-edge\);/, 't2: 右缘细线分隔(r13-p2-18 专用 token,--glass-edge 太淡分不清边界)');
-  assert.doesNotMatch(block, /\n\s*border:\s/, 't2: 无四边边框(卡片边退役)');
+  assert.doesNotMatch(block, /\n\s*border(?:-(?:right|left|top|bottom))?:\s/, 't2: 类内无边框(卡片边退役;边界线归单线分隔条,不再双边框)');
   assert.match(block, /box-shadow: var\(--shadow-bevel\);/, 't2: 无投影(bevel 扁平=无影,玻璃家族=内高光)');
   assert.match(block, /backdrop-filter: var\(--backdrop-glass\);/, 't2: 磨砂走 token(扁平 none/玻璃家族恢复,同样通栏)');
   assert.doesNotMatch(block, /border-radius|margin/, 't2: 类内零圆角零外边距(布局归布局)');
+  const ai = css.indexOf('.cgui-resizer::after {');
+  assert.ok(ai > 0, 't2: 单线分隔条 .cgui-resizer::after 定义存在');
+  const after = css.slice(ai, css.indexOf('}', ai) + 1);
+  assert.match(after, /width: 1px;/, 't2: 分隔线宽 1 像素(唯一视觉线)');
+  assert.match(after, /background: var\(--flank-edge\);/, 't2: 分隔线用 --flank-edge 专用 token(--glass-edge 太淡分不清边界)');
+  const rz = readFileSync(new URL('../../client/src/hooks/useResizable.jsx', import.meta.url), 'utf8');
+  assert.match(rz, /data-cgui-resizer=\{axis\}/, 't2: 可拖拽分隔组件带 data-cgui-resizer 锚点');
+  assert.match(rz, /isVert \? 'cgui-resizer' : 'cgui-resizer-y'/, 't2: 竖向分隔条挂 cgui-resizer 类(接线在位)');
 }
 
 // t3 手机端抽屉不动:mobile 分支(fixed 面板/页式)不含通栏类,零涉入
@@ -43,8 +52,12 @@ console.log('check-sidebar-flank: all passed');
 // r13-p2-17:右侧面板与代码停靠区同样通栏(dsh 式),悬浮圆角卡退役。
 {
   const css = readFileSync(new URL('../../client/src/index.css', import.meta.url), 'utf8');
-  const block = css.slice(css.indexOf('.panel-flank {'), css.indexOf('.panel-flank {') + 400);
-  assert.match(block, /border-left: 1px solid var\(--flank-edge\)/, 'p2-17: 左缘发丝分隔(哨兵锚)');
+  // 版式 C:右面板与最右竖轨共用同一观感块(.panel-flank, .cgui-rail-flank),左缘边界线与侧栏同理归单线分隔条(不再在类内画 border-left)。
+  const pi = css.indexOf('.panel-flank,');
+  assert.ok(pi > 0, 'p2-17: 通栏类定义存在(与竖轨共用观感块)');
+  const block = css.slice(pi, css.indexOf('}', pi) + 1);
+  assert.doesNotMatch(block, /\n\s*border(?:-(?:right|left|top|bottom))?:\s/, 'p2-17: 类内无边框(边界线归单线分隔条,不再双边框)');
+  assert.match(block, /background: color-mix\(in srgb, var\(--glass-thick-bg\) var\(--surface-alpha\), var\(--glass-underlay\)\);/, 'p2-17: 纯色面 token 仍在');
   assert.doesNotMatch(block, /border-radius|margin/, 'p2-17: 零圆角零外边距');
   const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
   assert.match(app, /data-cgui-panel[^>]*className="panel-flank/, 'p2-17: RightPanel 用通栏类');

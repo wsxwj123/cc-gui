@@ -82,16 +82,16 @@ const S = (over = {}) => ({ sessionId: 's1', firstPrompt: 'hi', archived: false,
 
 console.log('check-sidebar-perf: all passed (r13-p2)');
 
-// t5 品牌去商标(r13-p2-5):顶栏标识与产品名不得使用第三方品牌字标/图形;
+// t5 品牌去商标(r13-p2-5):产品名与包配置不得使用第三方品牌字标/图形;
 // bundle identifier 必须保持不变(改了 = 用户 localStorage/WebKit 数据目录与端口全丢)。
+// 版式 C(0.2.479):顶栏有意移除 CC-GUI 品牌文本(cgui-brand 片段退役,原 aria-label 与字标断言随之退役),
+// 改为断言顶栏在位、全文件没有第三方字标、productName 与 identifier 不变。
 {
   const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
-  const brand = app.slice(app.indexOf('cgui-brand shrink-0'), app.indexOf('cgui-brand shrink-0') + 1200);
-  assert.match(brand, /aria-label="cc-gui"/, 't5: 顶栏 aria 名为 cc-gui');
-  assert.match(brand, /cgui-brand-name">CC-GUI</, 't5: 字标为 cc-gui');
-  assert.ok(!brand.includes('>Claude<'), 't5: 顶栏不再出现 Claude 字标');
+  assert.match(app, /<header[^>]*data-cgui="topbar"/, 't5: 顶栏在位(哨兵锚)');
+  assert.ok(!app.includes('>Claude<'), 't5: 顶栏不再出现 Claude 字标');
   const conf = JSON.parse(readFileSync(new URL('../../src-tauri/tauri.conf.json', import.meta.url), 'utf8'));
-  assert.equal(conf.productName, 'CC-GUI', 't5: productName 已改(全大写,与顶栏字标一致)');
+  assert.equal(conf.productName, 'CC-GUI', 't5: productName 保持 CC-GUI');
   assert.equal(conf.identifier, 'com.claudegui.desktop', 't5: identifier 必须原样保留(设置与数据目录依赖)');
 }
 

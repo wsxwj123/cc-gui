@@ -845,10 +845,16 @@ await check('R7/§5.6/M30 迁走的 @ 符号在 ChatInput 内计数为 0(三条�
     assert.strictEqual(countS(C, bad), 0, `ChatInput 里还剩 ${countS(C, bad)} 处 ${bad}(应全部迁到 atRef.js/useAtRef.js)`);
   }
 });
-await check('§5.6 图标计数表:Terminal/Puzzle/Wrench/AtSign/CornerLeftUp/FileText/Folder 各 0 次(含 import 行)', () => {
-  for (const ic of ['Terminal', 'Puzzle', 'Wrench', 'AtSign', 'CornerLeftUp', 'FileText', 'Folder']) {
+await check('§5.6 图标计数表:Terminal/Puzzle/Wrench/AtSign/Folder 各 0 次;FileText / CornerLeftUp 只用于版式 C 状态胶囊条(各 2 次:import + 按钮)', () => {
+  for (const ic of ['Terminal', 'Puzzle', 'Wrench', 'AtSign', 'Folder']) {
     assert.strictEqual(count(C, new RegExp(`\\b${ic}\\b`, 'g')), 0, `ChatInput 里还剩 ${ic}(应随 TYPE_ICONS / @ 面板迁走)`);
   }
+  // 版式 C(0.2.479):输入框上方状态胶囊条的「计划 N」(FileText)与「跨会话 N」(CornerLeftUp)按钮合法使用这两个图标;
+  // 精确计数并锚定到那两个按钮,防止再被别的用途扩用。
+  assert.strictEqual(count(C, /\bFileText\b/g), 2, 'FileText 只出现 import 与「计划 N」按钮各 1 次');
+  assert.strictEqual(count(C, /<FileText size=\{11\} className="shrink-0" \/>/g), 1, 'FileText 只用在「计划 N」状态胶囊按钮上');
+  assert.strictEqual(count(C, /\bCornerLeftUp\b/g), 2, 'CornerLeftUp 只出现 import 与「跨会话 N」按钮各 1 次');
+  assert.strictEqual(count(C, /<CornerLeftUp size=\{11\} className="shrink-0" \/>/g), 1, 'CornerLeftUp 只用在「跨会话 N」状态胶囊按钮上');
 });
 await check('§5.6/M35 MessagesSquare 恰 2 次(import 1 + 旁问按钮 1);@ 面板那行 <MessagesSquare size={12} 为 0 次', () => {
   assert.strictEqual(count(C, /\bMessagesSquare\b/g), 2,

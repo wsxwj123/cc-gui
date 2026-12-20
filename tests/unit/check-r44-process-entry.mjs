@@ -20,9 +20,17 @@ const app = read('client/src/App.jsx');
 const settings = read('client/src/components/SettingsPanel.jsx');
 const procPanel = read('client/src/components/ProcessPanel.jsx');
 
-// ① rail 不再渲染进程按钮(与终端同一处过滤;rail 只此一处遍历 PANEL_MAP 建按钮)
-assert.ok(/Object\.entries\(PANEL_MAP\)\.filter\(\(\[id\]\) => id !== 'term' && id !== 'processes'\)/.test(app),
-  'rail 渲染必须过滤掉 processes(入口已收到设置页,坞里不该再有这枚按钮)');
+// ① rail 不再渲染进程按钮。0.2.479 版式 C 起 rail 改为按显式 12 项名单 RAIL_PANEL_IDS 建按钮(有意把终端放回竖轨),
+//    名单里不得有 processes(入口仍在设置页),名单每一项都要在 PANEL_MAP 里有定义(否则按钮不渲染或错位)。
+const railListMatch = app.match(/const RAIL_PANEL_IDS = \[([\s\S]*?)\];/);
+assert.ok(railListMatch, 'rail 的面板名单 RAIL_PANEL_IDS 存在');
+const railIds = (railListMatch[1].match(/'[a-z]+'/g) || []).map((s) => s.slice(1, -1));
+assert.ok(railIds.length === 12, `rail 名单 12 项(实际 ${railIds.length})`);
+assert.ok(!railIds.includes('processes'), 'rail 渲染必须不含 processes(入口已收到设置页,竖轨里不该再有这枚按钮)');
+assert.ok(/RAIL_PANEL_IDS\.map\(\(id\) =>/.test(app), 'rail 只按 RAIL_PANEL_IDS 遍历建按钮');
+for (const id of railIds) {
+  assert.ok(new RegExp(`\\n  ${id}: \\{ label:`).test(app), `RAIL_PANEL_IDS 的 ${id} 在 PANEL_MAP 有定义`);
+}
 // ② PANEL_MAP / 短名条目保留 —— 快捷键按 PANEL_MAP 顺序取,删条目 = Cmd/Ctrl+7 错位
 assert.ok(/processes: \{ label: '进程管理 \/ 停止', icon: \w+, component: ProcessPanel \}/.test(app),
   'PANEL_MAP 的 processes 条目必须保留(Cmd/Ctrl+7 与手机菜单都按它取)');

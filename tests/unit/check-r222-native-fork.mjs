@@ -145,8 +145,11 @@ function legacyFork(src, dest, oldId, newId, anchor) {
   return matched;
 }
 const DROP = /^(uuid|parentUuid|logicalParentUuid|sessionId|timestamp|forkedFrom|sourceToolAssistantUUID|leafUuid|promptId)$/;
+// 版式 C(0.2.479)起读历史会用时间戳差给没有 turn_duration 记录的回合推算 durationMs;分叉按 r222 设计把最后一条消息的
+// 时间记为分叉时刻,该回合由此派生的耗时与旧式复制不同(其余字段必须逐条相同),所以比较时豁免回合上的 durationMs。
+// 记录里的 turn_duration 是否照常读出由 sameAsLegacy 里 S1 whole 的专项断言钉住(不靠时间差,分叉文件里两样都在)。
 const strip = (v) => (Array.isArray(v) ? v.map(strip) : (v && typeof v === 'object')
-  ? Object.fromEntries(Object.entries(v).filter(([k]) => !DROP.test(k)).map(([k, x]) => [k, strip(x)])) : v);
+  ? Object.fromEntries(Object.entries(v).filter(([k]) => !DROP.test(k) && !(k === 'durationMs' && v.type === 'turn')).map(([k, x]) => [k, strip(x)])) : v);
 const history = async (sid, hash) => strip((await reader.getSessionMessages(sid, hash, {})).messages || []);
 
 const sentinelDir = await native.forkSentinelDir();
@@ -165,7 +168,16 @@ async function sameAsLegacy(ws, sid, label, anchor) {
   assert.ok(legacyFork(file, join(ws.pdir, oldId + '.jsonl'), sid, oldId, anchor), `${label}: 对照分叉找到锚点`);
   const got = await history(newId, ws.hash);
   assert.ok(got.length > 0, `${label}: 历史非空`);
-  assert.deepEqual(got, await history(oldId, ws.hash), `${label}: 读历史与改动前分叉逐条相同`);
+  assert.deepEqual(got, await history(oldId, ws.hash), `${label}: 读历史与改动前分叉逐条相同(耗时字段除外,见 strip)`);
+  if (label === 'S1 whole') {
+    // 分叉保留 system/turn_duration 记录:第一轮(turn_duration 1000 毫秒)读出的耗时仍来自记录本身,不是时间差兜底。
+    const rawNew = (await reader.getSessionMessages(newId, ws.hash, {})).messages || [];
+    const firstTurn = rawNew.find((m) => m.type === 'turn');
+    assert.equal(firstTurn?.durationMs, 1000, 'S1 whole: 记录里的 turn_duration(1000 毫秒)分叉后照常读出');
+    const newRecs = readJsonl(join(ws.pdir, newId + '.jsonl'));
+    assert.ok(newRecs.some((r) => r.type === 'system' && r.subtype === 'turn_duration' && Number(r.durationMs) === 1000),
+      'S1 whole: 分叉文件保留 turn_duration 记录');
+  }
   for (const r of readJsonl(join(ws.pdir, newId + '.jsonl'))) {
     if (r.uuid) assert.ok(!srcUuids.has(r.uuid), `${label}: 编号全新`);
     if (r.type === 'user' || r.type === 'assistant') {

@@ -132,13 +132,17 @@ const EXPECTED = {
   'turn-tool': { testids: [], cgui: [], len: 4540, sha: '22baa50915ac3b7a' },
   // r162 新增场景(没有旧基线可对照):工具分组 ToolCallsGroup 直接渲染一条通用工具调用;结构断言见场景代码(头行文字 / 无灰条 / 头行 class)。
   'tool-group': { testids: [], cgui: [], len: 728, sha: '30588f04f8605ecb' },
-  'input-idle': { testids: ['permission-mode-selector'], cgui: ['attach-btn', 'composer', 'composer-input', 'mode-selector', 'send-btn'], len: 3333, sha: '7e99c29e2c559931' },
-  'input-streaming': { testids: ['permission-mode-selector'], cgui: ['attach-btn', 'composer', 'composer-input', 'mode-selector', 'queue-btn', 'stop-btn'], len: 4099, sha: '992c6c419dcae4ff' },
-  // 界面「项目」→「工作区」改名重录(下面两个侧栏场景的渲染结果各含 7 处改名文字,每处多 1 个字):
-  // 把现渲染结果里的「工作区」还原成「项目」后,长度与指纹和改名前的旧基线逐字一致
-  // (sidebar 8338 / 71538d6ce1e7c510,sidebar-collapsed 6049 / 63f8dca8e993e3de),即只差改名;testid / cgui 集合不变。
-  sidebar: { testids: ['session-actions-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar', 'sidebar-search'], len: 8345, sha: 'a9501a1cd3294f25' },
-  'sidebar-collapsed': { testids: [], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar', 'sidebar-search'], len: 6056, sha: '29550c243030ddf2' },
+  // 版式 C 重录(0.2.479;只读渲染,三个场景 turn-text / turn-tool / tool-group 的长度与指纹逐字不变):
+  //   ① 输入框上方新增「会话监控」开关(测试标识 session-monitor-toggle);权限模式选择器移到顶栏,只有手机端
+  //      (mobileChrome)才留在输入框,故 input-idle / input-streaming 少了 mode-selector 挂点与 permission-mode-selector
+  //      测试标识、新增 session-monitor-toggle;渲染长度 3333→3111、4099→3877,指纹按新渲染重录。
+  //   ② 侧栏头部按组级原子退化改版(SidebarViewMenu 由图标改为带文字的「平铺/分组」按钮,新增「WT」显示/隐藏 Worktree
+  //      按钮,「添加工作区」加「新建」文字),sidebar 8345→9575、sidebar-collapsed 6056→7286;testid / cgui 集合不变。
+  // 总开关关时的原有守卫(不得出现 xs-* / xsession-* 测试标识)照旧生效。
+  'input-idle': { testids: ['session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'send-btn'], len: 3111, sha: '49f80071370bcfe7' },
+  'input-streaming': { testids: ['session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'queue-btn', 'stop-btn'], len: 3877, sha: 'e36160baf93125e6' },
+  sidebar: { testids: ['session-actions-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar', 'sidebar-search'], len: 9575, sha: '913c202a61c8af31' },
+  'sidebar-collapsed': { testids: [], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar', 'sidebar-search'], len: 7286, sha: '16a03a1b7cae640f' },
 };
 
 const renderer = await loadRenderer();
