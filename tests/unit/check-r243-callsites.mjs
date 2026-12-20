@@ -70,7 +70,12 @@ async function check(name, fn) {
   catch (e) { results.push(false); console.log(`  FAIL ${name}\n       ${String(e?.stack || e).split('\n').slice(0, 4).join('\n       ')}`); }
 }
 const mk = (p) => { fs.mkdirSync(p, { recursive: true }); return p; };
-const register = (p) => mk(path.join(PROJECTS, projectDirNameOf(p)));
+// R243-2:门禁核对登记记录的完整路径——登记目录里写一条开头带 cwd 的会话记录(旧版登记形态),否则家目录外的登记不被认。
+const register = (p, cwd = p) => {
+  const d = mk(path.join(PROJECTS, projectDirNameOf(p)));
+  fs.writeFileSync(path.join(d, 'a.jsonl'), `${JSON.stringify({ type: 'summary', summary: 's' })}\n${JSON.stringify({ type: 'user', cwd, sessionId: 's' })}\n`);
+  return d;
+};
 const O = mk(path.join(TMP, 'outside')); mk(path.join(O, 'dc')); fs.writeFileSync(path.join(O, 't.md'), 'orig');
 mk(path.join(HOME, 'sub')); fs.symlinkSync(O, path.join(HOME, 'lnk'));
 const W = mk(path.join(TMP, 'ws')); fs.symlinkSync(O, path.join(W, 'lnk')); register(W);

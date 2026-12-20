@@ -43,7 +43,7 @@ const registerWithSidecar = (p, cwd = p, addedAt = Date.now()) => {
 };
 mk(PROJECTS); mk(path.join(O, 'dc')); fs.writeFileSync(path.join(O, 't.md'), 'orig');
 mk(path.join(H, 'sub')); fs.symlinkSync(O, path.join(H, 'lnk')); fs.symlinkSync('loop', path.join(H, 'loop'));
-mk(path.join(W, 'sub')); fs.symlinkSync(O, path.join(W, 'lnk')); register(W);
+mk(path.join(W, 'sub')); fs.symlinkSync(O, path.join(W, 'lnk')); registerWithSession(W);
 mk(path.join(W2, 'sub')); fs.symlinkSync(W2, R); registerWithSession(R);
 const g = (p, extra = {}) => checkWorkspacePath(p, { home: H, projectsDir: PROJECTS, ...extra });
 const denied = (r, status, code, message) => {
@@ -243,9 +243,14 @@ await check('homeOnly:已登记但在家目录外的 W 也拒(legacy 400 targetP
   denied(await g(path.join(W, 'x.md'), { homeOnly: true, mustExist: false, legacy: true, label: 'targetPath' }), 400, 'OUTSIDE', 'targetPath outside $HOME');
   assert.equal((await g(path.join(H, 'x.md'), { homeOnly: true, mustExist: false })).ok, true);
 });
-await check('文件系统根的登记名(-)不放行整盘', async () => {
+await check('文件系统根的登记名(-)不放行整盘(登记目录名 - 里即使写着 cwd 为 / 也不放行家目录外路径)', async () => {
   const d = mk(path.join(PROJECTS, '-'));
-  try { denied(await g(O), 403, 'OUTSIDE', M.outside); } finally { fs.rmdirSync(d); }
+  try {
+    denied(await g(O), 403, 'OUTSIDE', M.outside);
+    fs.writeFileSync(path.join(d, '.cgui-meta.json'), JSON.stringify({ cwd: '/', addedAt: Date.now() }));
+    denied(await g(O), 403, 'OUTSIDE', M.outside);
+    denied(await g(path.join(O, 't.md')), 403, 'OUTSIDE', M.outside);
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });
 
 console.log('[② 注入 win32:网络形态零文件系统调用]');
@@ -439,6 +444,53 @@ await check('取真实路径 EACCES / EPERM:照样 400 无法解析,另带 error
       }
     } finally { fs.chmodSync(path.join(H, 'locked'), 0o755); }
   }
+});
+
+console.log('[R243-2 命中登记目录名后核对登记记录的完整路径]');
+await check('R243-2 中文撞名(会话记录登记):X/项目 与 X/项目/sub 放行;目录名相同的 X/机密 与 X/机密/sub 403 越界', async () => {
+  const X = mk(path.join(TMP, 'x-zh'));
+  const P = mk(path.join(X, '项目')); const S = mk(path.join(P, 'sub'));
+  const Q = mk(path.join(X, '机密')); const QS = mk(path.join(Q, 'sub'));
+  assert.equal(projectDirNameOf(P), projectDirNameOf(Q), '夹具自检:目录名碰撞');
+  registerWithSession(P);
+  assert.deepEqual(await g(P), { ok: true, real: P, lexical: P });
+  assert.deepEqual(await g(S), { ok: true, real: S, lexical: S });
+  denied(await g(Q), 403, 'OUTSIDE', M.outside);
+  denied(await g(QS), 403, 'OUTSIDE', M.outside);
+  denied(await g(path.join(Q, 'new.md'), { mustExist: false }), 403, 'OUTSIDE', M.outside);
+});
+await check('R243-2 .cgui-meta.json 登记同样核对完整路径(记录带尾斜杠仍算一致):项目放行、机密 403', async () => {
+  const X2 = mk(path.join(TMP, 'x-zh2'));
+  const P2 = mk(path.join(X2, '项目')); const Q2 = mk(path.join(X2, '机密'));
+  assert.equal(projectDirNameOf(P2), projectDirNameOf(Q2), '夹具自检:目录名碰撞');
+  const d = registerWithSidecar(P2, `${P2}${path.sep}`);
+  assert.deepEqual(await g(P2), { ok: true, real: P2, lexical: P2 });
+  denied(await g(Q2), 403, 'OUTSIDE', M.outside);
+  fs.rmSync(path.join(d, '.cgui-meta.json'));
+});
+await check('R243-2 只有登记目录名、读不到完整路径(无 .cgui-meta.json 也无带 cwd 的会话记录)的家目录外目录 403', async () => {
+  const N = mk(path.join(TMP, 'norec'));
+  register(N); // 仅建目录名,不写记录
+  denied(await g(N), 403, 'OUTSIDE', M.outside);
+  denied(await g(path.join(N, 'sub')), 403, 'OUTSIDE', M.outside);
+});
+await check('R243-2 登记记录 cwd 与真实路径不符 403;改成一致后放行;未登记的别处路径仍 403', async () => {
+  const A = mk(path.join(TMP, 'rec-mismatch', 'alpha')); const B = mk(path.join(TMP, 'rec-mismatch', 'beta'));
+  const d = registerWithSidecar(A, B); // 目录名按 A 建,记录却写 B
+  denied(await g(A), 403, 'OUTSIDE', M.outside);
+  fs.writeFileSync(path.join(d, '.cgui-meta.json'), JSON.stringify({ cwd: 'alpha', addedAt: Date.now() })); // 相对路径记录不算
+  denied(await g(A), 403, 'OUTSIDE', M.outside);
+  fs.writeFileSync(path.join(d, '.cgui-meta.json'), JSON.stringify({ cwd: A, addedAt: Date.now() }));
+  assert.deepEqual(await g(A), { ok: true, real: A, lexical: A });
+  denied(await g(B), 403, 'OUTSIDE', M.outside);
+});
+await check('R243-2 读登记记录超时 → 504 超时文案(fail-closed,不再按目录名直接放行)', async () => {
+  const TT = mk(path.join(TMP, 'timeout-reg'));
+  const d = registerWithSession(TT); // 无 sidecar:读记录要 lstatOf 取登记目录创建时间
+  assert.deepEqual(await g(TT), { ok: true, real: TT, lexical: TT }, '夹具自检:正常时放行');
+  // 延迟 1000ms 返回而不是永不返回:实现若漏了限时,会等到记录读出后放行(200)而断言失败,不会把整个套件挂住。
+  const hang = (p, o) => (p === d ? new Promise((r) => setTimeout(() => r({ birthtimeMs: 1, ctimeMs: 1 }), 1000)) : fsp.lstat(p, o));
+  denied(await g(TT, { lstatOf: hang, timeoutMs: 200 }), 504, 'TIMEOUT', M.timeout);
 });
 
 fs.rmSync(TMP, { recursive: true, force: true });
