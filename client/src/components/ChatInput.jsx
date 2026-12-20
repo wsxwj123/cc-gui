@@ -89,8 +89,9 @@ export function useVisiblePermissionModes(permKey = null) {
 }
 
 // 修正批#1b 模式按钮:composer 工具行最左(桌面+手机同入口),弹层上弹。
+// r251:桌面端其右侧紧跟思考强度(EffortSelector),手机端工具行只放权限模式。
 // 文案自适应:有空间显示档位名,容器变窄自动只留图标(container query,
-// .cgui-composer-tools / .cgui-perm-label 见 index.css)——桌面窄分屏与手机同一套逻辑。
+// .cgui-composer-tools / .cgui-perm-label / .cgui-effort-label 见 index.css)——桌面窄分屏与手机同一套逻辑。
 export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up' }) {
   // Read THIS session's mode (keyed). Subscribing to the map slice keeps the
   // chip in sync when the active session changes underneath us.
@@ -221,7 +222,8 @@ export const EFFORT_LEVELS = [
   { id: 'max',    label: '极限', desc: '最大努力' },
 ];
 
-// 修正批#1b:力度按钮(顶栏,作用于活跃窗格会话)。弹层走 AnchoredPopover。
+// 修正批#1b:力度按钮(r251 起在输入框工具行,权限模式右侧,仅桌面;Home 输入框也放一颗)。
+// 作用于活跃窗格会话(Home 不传 permKey,写全局默认)。弹层走 AnchoredPopover。
 // r10-9:按当前模型自适应——reasoning:false 锁灰;efforts 声明只列支持档;切模型时
 // 当前档不支持回落最高可用档+toast;per-model 上次选择记忆(localStorage cgui-effort-<id>)。
 export function EffortSelector({ permKey = null, hideLabel = false, tourAnchor = false, drop = 'down' }) {
@@ -296,11 +298,11 @@ export function EffortSelector({ permKey = null, hideLabel = false, tourAnchor =
           ? `Effort: ${current.label}（OpenAI 兼容模式会映射为 reasoning_effort；不支持的端点自动降级）`
           : `Effort: ${current.label}`}>
         <Gauge size={12} className="text-ink-muted shrink-0" />
-        {!hideLabel && <span className="ctrl-label text-[11px] font-body text-ink-muted whitespace-nowrap">{locked ? '不支持' : current.label}</span>}
+        {!hideLabel && <span className={`ctrl-label cgui-effort-label text-[11px] font-body text-ink-muted whitespace-nowrap`}>{locked ? '不支持' : current.label}</span>}
         <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {fellNotice && (
-        <div className="absolute top-full left-1/2 -translate-x-1/2 mt-1 z-[120] px-2.5 py-1 rounded-md bg-ink/90 text-canvas text-[11px] font-body whitespace-nowrap shadow-popover pointer-events-none">
+        <div className={`absolute left-1/2 -translate-x-1/2 ${drop === 'up' ? 'bottom-full mb-1' : 'top-full mt-1'} z-[120] px-2.5 py-1 rounded-md bg-ink/90 text-canvas text-[11px] font-body whitespace-nowrap shadow-popover pointer-events-none`}>
           {fellNotice}
         </div>
       )}
@@ -1446,11 +1448,12 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             rows={1}
             className="w-full bg-transparent text-[14px] text-ink placeholder-ink-faint resize-none focus:outline-none font-body leading-relaxed py-1 min-h-[28px] max-h-[200px]"
           />
-          {/* 修正批#1b:工具行只留 [权限模式][附件][旁问](Provider/模型/力度/远程迁顶栏,
-              ⋮ 删除)。cgui-composer-tools = container query 容器:窄了权限按钮自动藏文字
+          {/* r251:工具行从左到右 [权限模式][思考强度(仅桌面)][附件][旁问](Provider/模型/远程在顶栏,
+              ⋮ 删除)。cgui-composer-tools = container query 容器:窄了权限与思考强度按钮自动藏文字
               只留图标(桌面窄分屏与手机同一套自适应,见 index.css)。 */}
           <div className="cgui-composer-tools flex items-center gap-0.5 mt-1">
-            {mobileChrome && <PermissionModeSelector permKey={permKey} tourAnchor={paneIsActive} />}
+            <PermissionModeSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />
+            {!mobileChrome && <EffortSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />}
             <button
               type="button"
               data-cgui="attach-btn"

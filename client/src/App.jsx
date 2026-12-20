@@ -203,7 +203,7 @@ import { createMcpNoticeLedger, formatMcpServerNotice } from './utils/mcpStatus.
 import { classifyRepairOutcome, classifyCheckOutcome, upsertRepairHint, removeRepairHint, loadRepairHints, persistRepairHints } from './utils/repairFlow.js';
 import { autoCompactTransition } from './utils/compactStatus.js';
 import { THEME_TABS, readThemeTab, writeThemeTab } from './utils/themeTabs.js';
-import { homeView, pickHomeProject, buildHomeDraft, enqueueHomeDraft, enqueueRestoredHomeDraft, homeDraftFromOrphan, homeGreetingParts, readHomeCustom, readHiddenHashes, visibleHomeProjects, paneMountsSessionDetail, shouldSendHomeFirstNow } from './utils/home.js';
+import { homeView, pickHomeProject, buildHomeDraft, enqueueHomeDraft, enqueueRestoredHomeDraft, homeDraftFromOrphan, homeGreetingParts, readHomeCustom, readHiddenHashes, visibleHomeProjects, paneMountsSessionDetail, shouldSendHomeFirstNow, equalPaneWeights, dragAdjacentPaneWeights } from './utils/home.js';
 import { subscribeSkin, getSkinVersion, getSkinState, reconcileSkinOnBoot, watchThemeForSkin } from './utils/skins.js';
 import { resolveSessionDot, completionTracker, subscribeDots, getDotsVersion, RUN_MATRIX_CELLS, runCellDelayMs } from './utils/sessionDots.js';
 import { seedNewSessionDefaults } from './components/UnifiedSidebar.jsx';
@@ -1563,9 +1563,11 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
 // pane carries a slim chrome bar (pane # + close ✕). Closing only removes the
 // pane from view (closePane) — it never kills the CLI process or the session.
 //
-// Adaptive: min-width is `em` (scales with font + zoom). 26em ≈ 416px keeps a
-// pane's chrome usable; the row scrolls horizontally when N panes exceed the
-// viewport instead of crushing each pane.
+// r251: panes share the row by proportional weights (flexGrow = weight,
+// flexBasis = 0); each pane keeps min-width 240px and the row scrolls
+// horizontally only when the total minimum width exceeds the viewport.
+// Dragging a splitter redistributes only its two adjacent panes; double-click
+// resets all panes to equal weights.
 // 关窗格前的守卫:被关窗格的会话正在运行(runningCwds)或有待处理授权(pendingPermissions)时先确认。
 // 授权卡只在该窗格的 SessionDetail 里渲染,关掉窗格 = 卡片随之 unmount,后端进程不被杀、会一直
 // 挂着等授权 → 会话卡住(用户实报 Bug4)。这里让用户知情:关闭后可在左侧列表重开该会话继续处理。
@@ -1596,57 +1598,38 @@ function SplitMain({ activeTabIndex, setActiveTabIndex }) {
   const paneGenerations = useStore((s) => s.paneGenerations);
   const artifactDock = useStore((s) => s.artifactDock);
   const rowRef = useRef(null);
-  const MIN_PANE_PX = 280;
-  // Per-pane width in px. Each pane keeps its own fixed width; the row scrolls
-  // horizontally when their sum exceeds the viewport. Default = half the
-  // viewport so 2 panes fill the screen and 3+ overflow into a scroll (rather
-  // than crushing every pane to fit). Reset on paneCount change.
-  const [widths, setWidths] = useState([]);
-  // Persist per-pane widths per paneCount so a refresh keeps your split layout
-  // (#15). Restore saved widths if they match the current pane count; else fall
-  // back to the half-viewport default.
-  const widthsKey = `cgui-pane-widths-${paneCount}`;
-  useEffect(() => {
-    const cw = rowRef.current?.getBoundingClientRect().width || 0;
-    // Subtract per-pane margins + splitter so 2 panes fit without a scrollbar.
-    const def = cw > 0 ? Math.max(MIN_PANE_PX, Math.round(cw / 2) - 18) : 480;
-    let restored = null;
-    try {
-      const saved = JSON.parse(localStorage.getItem(widthsKey) || 'null');
-      if (Array.isArray(saved) && saved.length === paneCount
-          && saved.every((n) => typeof n === 'number' && n >= MIN_PANE_PX)) {
-        restored = saved;
-      }
-    } catch {}
-    setWidths(restored || Array(paneCount).fill(def));
-  }, [paneCount, widthsKey]);
+  const MIN_PANE_PX = 240;
+  // Per-pane proportional weights (equal by default, reset on paneCount change).
+  // Each pane grows/shrinks by its weight with flexBasis 0 and min-width 240px;
+  // the row scrolls horizontally only when the total minimum width overflows.
+  const [weights, setWeights] = useState(() => equalPaneWeights(paneCount));
+  useEffect(() => { setWeights(equalPaneWeights(paneCount)); }, [paneCount]);
 
-  // Splitter drag: resize ONLY the pane left of the handle (independent sizing).
-  // Panes to the right just shift along; the row scrolls if the total grows.
+  // Splitter drag: adjust only the two panes adjacent to the handle by
+  // redistributing their combined weight in proportion to their pixel widths.
   const startResize = (idx) => (e) => {
     e.preventDefault();
     e.stopPropagation();
+    const nodes = rowRef.current
+      ? Array.from(rowRef.current.children).filter((el) => el.getAttribute('data-testid') === 'pane')
+      : [];
+    const leftRect = nodes[idx]?.getBoundingClientRect();
+    const rightRect = nodes[idx + 1]?.getBoundingClientRect();
+    if (!leftRect || !rightRect) return;
+    const startLeft = leftRect.width;
+    const pairTotal = leftRect.width + rightRect.width;
     const startX = e.clientX;
-    const startW = widths[idx] ?? 480;
     const onMove = (ev) => {
-      const w = Math.max(MIN_PANE_PX, startW + (ev.clientX - startX));
-      setWidths((prev) => {
-        const n = [...prev];
-        while (n.length < paneCount) n.push(startW);
-        n[idx] = w;
-        return n;
-      });
+      const dx = ev.clientX - startX;
+      setWeights((prev) => dragAdjacentPaneWeights({
+        weights: prev, paneCount, index: idx, startLeft, pairTotal, dx, minPx: MIN_PANE_PX,
+      }));
     };
     const onUp = () => {
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      // Save the final widths so they survive a page refresh.
-      setWidths((prev) => {
-        try { localStorage.setItem(widthsKey, JSON.stringify(prev)); } catch {}
-        return prev;
-      });
     };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
@@ -1698,11 +1681,8 @@ function SplitMain({ activeTabIndex, setActiveTabIndex }) {
               style={soloPane
                 // 唯一窗格:填满,最低 320px(Layout C 规范)
                 ? { flexGrow: 1, flexShrink: 1, minWidth: '320px' }
-                : i === paneCount - 1
-                  // 最后一个窗格 flex 填满剩余宽度:行永远正好占满,不会有手柄贴 GUI 右边界,
-                  // 也不留空白。前面的窗格固定宽 + 右缘手柄调整,最后一个吸收余量。
-                  ? { flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: '26em' }
-                  : { width: widths[i] ?? 480, flexShrink: 0, flexGrow: 0 }}
+                // 多窗格:按比例权重伸缩(默认等权),每格最低 240px
+                : { flexGrow: weights[i] ?? 1, flexShrink: 1, flexBasis: 0, minWidth: 240 }}
               className={soloPane
                 // 唯一窗格:无分屏头/边框,样式同旧单栏(始终走 SplitMain 以避免 1↔分屏切换
                 // 时整棵会话树 unmount/remount 卡顿)。
@@ -1744,8 +1724,8 @@ function SplitMain({ activeTabIndex, setActiveTabIndex }) {
               )}
             </div>
             {/* 手柄只放在窗格【之间】(最后一个窗格右缘不放,否则会贴 GUI 右边界难抓)。
-                拖第 i 个手柄=调整第 i 个窗格宽,最后一个窗格 flex 吸收余量。 */}
-            {!soloPane && i < paneCount - 1 && <SplitterCmp onMouseDown={startResize(i)} axis="x" />}
+                拖第 i 个手柄=只调第 i 与 i+1 两格的权重比例;双击恢复全员均分。 */}
+            {!soloPane && i < paneCount - 1 && <SplitterCmp onMouseDown={startResize(i)} onDoubleClick={() => setWeights(equalPaneWeights(paneCount))} axis="x" />}
           </React.Fragment>
         );
       })}
@@ -2654,6 +2634,7 @@ function HomeState({ tabIndex = 0 }) {
           />
           <div className="flex items-center gap-2 px-2 pb-2">
             <PermissionModeSelector />
+            <EffortSelector drop="up" />
             <button
               type="button"
               data-testid="home-attachment-add"
@@ -13965,7 +13946,7 @@ export default function App() {
   const toggleSidebar = useStore((s) => s.toggleSidebar);
   const selectedProject = useStore((s) => s.selectedProject);
   const selectedSession = useStore((s) => s.selectedSession);
-  // r202:顶栏选择器(Provider/模型/力度/远程)只作用于聚焦窗格的会话,聚焦窗格为空时取 null,不退回 selectedSession——
+  // r202:顶栏选择器(Provider/模型/远程)只作用于聚焦窗格的会话,聚焦窗格为空时取 null,不退回 selectedSession——
   // 分屏时聚焦的空窗格就是新会话首页,而 selectedSession 是最左一格的镜像,退回会让顶栏作用于最左一格的会话。
   const headerPane = useStore((s) => (s.paneSessions && s.paneSessions[s.activeTabIndex || 0]) || null);
   // r194:顶栏会话名按编号取已加载列表里最新的那一项解析(与侧栏同口径;headerPane 可能只有编号或是旧快照)。
@@ -13974,9 +13955,8 @@ export default function App() {
   const headerPermKey = headerPane ? queueKeyFor(headerPane) : null;
   // r80(A1):模型选择器在 Home(无会话)时改落 HOME_DRAFT_KEY —— null 分支的
   // setModelFor 只改内存全局、零落盘,重启必回全局默认(BUGREPORT 档 G)。
-  // 只改模型这一颗:力度的 null 分支 setEffortFor(null,e) 本来就落盘(写全局
-  // cgui-effort,新会话经 seedNewSessionDefaults 继承),改成 pin 键反而会把
-  // 「在 Home 设全局默认力度」退化成一次性 pin,故 EffortSelector 维持 headerPermKey。
+  // 只改模型这一颗:力度选择器 r251 起迁回输入框工具行,Home 那颗不传 permKey,
+  // setEffortFor(null,e) 落盘写全局 cgui-effort(新会话经 seedNewSessionDefaults 继承)。
   const headerModelKey = headerPane ? headerPermKey : HOME_DRAFT_KEY;
   const [rightPanel, setRightPanelRaw] = useState(null);
   // 修正批#7:原 T5#1 "离开设置面板丢 Provider 表单输入"守卫已删——表单随 Provider tab
@@ -15095,8 +15075,6 @@ export default function App() {
           <div ref={topModelRef} data-cgui-group="topbar-model" className={`flex items-center gap-1 shrink-0${topbarAtomic.model ? ' group-icon-only' : ''}`}>
             <ProviderSwitcher tourAnchor respondOpenProvider />
             <ModelSelector compact permKey={headerModelKey} tourAnchor />
-            <EffortSelector permKey={headerPermKey} tourAnchor />
-            <PermissionModeSelector permKey={headerPermKey} drop="down" tourAnchor />
             <PaneCountPicker />
           </div>
           <div className="h-4 w-px bg-canvas-deep shrink-0" aria-hidden="true" />

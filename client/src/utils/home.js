@@ -214,3 +214,25 @@ export function homeGreetingParts(hour, custom, name) {
 export function homeGreeting(hour, custom, name) {
   return homeGreetingParts(hour, custom, name).map((p) => p.text).join('');
 }
+
+// r251:分屏窗格按比例权重伸缩(flexGrow = 权重, flexBasis = 0),总最小宽超出视图区时横向滚动。
+export const PANE_MIN_WIDTH_PX = 240;
+export function equalPaneWeights(paneCount) {
+  const n = Math.max(1, Math.floor(Number(paneCount) || 1));
+  return Array.from({ length: n }, () => 1);
+}
+// 拖动分隔条只调整相邻两格:按两格的像素宽度比例重新分配这两格的权重和,其余格权重不动。
+// 两格合计宽不严格大于最小宽之和(已贴底限)或入参非法时原样返回副本,不改动传入数组。
+export function dragAdjacentPaneWeights({ weights, paneCount, index, startLeft, pairTotal, dx, minPx = PANE_MIN_WIDTH_PX }) {
+  const n = Math.max(1, Math.floor(Number(paneCount) || 1));
+  const base = Array.from({ length: n }, (_, i) => (Array.isArray(weights) && Number.isFinite(weights[i]) && weights[i] > 0 ? weights[i] : 1));
+  if (!(index >= 0) || index >= n - 1 || !(pairTotal > minPx * 2) || !(startLeft > 0)) return base;
+  // 保底口径(与锁定单测 A2/A3 一致):往左拖不过最小宽 minPx;未越过两格合计宽时
+  // 左格按 startLeft + dx 换算;越过合计宽(右格将为负)时停在对侧保底 pairTotal - minPx。
+  const rawLeft = startLeft + dx;
+  const left = rawLeft < minPx ? minPx : rawLeft > pairTotal ? pairTotal - minPx : rawLeft;
+  const pairWeight = base[index] + base[index + 1];
+  base[index] = pairWeight * (left / pairTotal);
+  base[index + 1] = pairWeight - base[index];
+  return base;
+}

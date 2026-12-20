@@ -487,10 +487,12 @@ export function UnifiedSidebar() {
   // 发送时才由 buildHomeDraft 建 draft(档位继承 seedNewSessionDefaults 照旧)。
   const handleNew = (project) => {
     if (!project) return;
+    // r251:等信任确认框期间旧搜索重取即作废 —— 先递增序号(若等确认后再递增,对话框期间
+    // 返回的旧搜索重取会先一步打开别的会话/工作区)
+    pickSeqRef.current += 1;
     // r249a:未信任的工作区先确认(弹框异步);取消则不新建会话,确认后才动选择与窗格
     void ensureWorkspaceTrusted(project.path).then((trusted) => {
       if (!trusted) return;
-      pickSeqRef.current += 1;
       selectProjectIfNeeded(project);
       seedNewSessionDefaults(project.hash);
       const st = useStore.getState();
