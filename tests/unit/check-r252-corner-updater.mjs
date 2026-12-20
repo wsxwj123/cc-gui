@@ -2,7 +2,7 @@
 // r252【单测】:右下角就地后台更新 store 防重、CLI 更新中拦截 GUI 重启、后端半装期路径保护。
 // Run: node tests/unit/check-r252-corner-updater.mjs
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
@@ -74,6 +74,10 @@ function makeControlledNdjsonResponse() {
     },
   });
 
+  // guiInfo 未加载时 fail-closed，绝不盲目发起更新
+  await startGuiAutoUpdate();
+  assert.equal(checkCalls, 0, 'r252: guiInfo 未加载时 fail-closed，不得发起自动更新');
+
   // localBuild=true 硬禁止
   syncPollResults({ guiData: { currentVersion: '0.2.480', latestVersion: '9.9.9', hasUpdate: true, localBuild: true } });
   await startGuiAutoUpdate();
@@ -138,10 +142,12 @@ function makeControlledNdjsonResponse() {
   let attachCalls = 0;
   let statusCalls = 0;
   let restartCalls = 0;
+  let serverRunning = true;
   const confirmMsgs = [];
   const stream = makeControlledNdjsonResponse();
 
   setUpdateStoreAdapters({
+    reconnectBackoffMs: 0,
     confirmDialog: async (msg) => {
       confirmMsgs.push(msg);
       return true;
@@ -160,7 +166,7 @@ function makeControlledNdjsonResponse() {
       }
       if (url === '/api/claude-update/status') {
         statusCalls += 1;
-        return new Response(JSON.stringify({ status: 'running', running: true, log: ['STEP-1'] }), {
+        return new Response(JSON.stringify({ status: serverRunning ? 'running' : 'done', running: serverRunning, log: ['STEP-1'] }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -207,6 +213,7 @@ function makeControlledNdjsonResponse() {
   );
 
   // 放行 CLI 更新完成帧
+  serverRunning = false;
   stream.push({ type: 'done', code: 0, error: '' });
   stream.close();
   await runP;
@@ -217,6 +224,191 @@ function makeControlledNdjsonResponse() {
   const restartedAfterDone = await restartGuiApp();
   assert.equal(restartedAfterDone, true, 'r252: CLI 更新完成后允许重启');
   assert.equal(restartCalls, 1, 'r252: 正常调用 invoke(restart_app)');
+}
+
+// ── 6. 断流重连、静默 EOF 对账与 finally 单飞锁释放 ──────────────────────
+{
+  useUpdateStore.getState().resetForTests();
+  let streamCalls = 0;
+  let attachCalls = 0;
+  let sleepCalls = 0;
+  let statusCalls = 0;
+  setUpdateStoreAdapters({
+    reconnectBackoffMs: 10,
+    sleep: async () => { sleepCalls += 1; },
+    fetch: async (url) => {
+      if (url === '/api/claude-update/stream') {
+        streamCalls += 1;
+        if (streamCalls === 1) throw new Error('Load failed');
+        // 第二轮：首流无终态帧直接 EOF，验证 !sawFinal 对账续看
+        return new Response(JSON.stringify({ type: 'start', command: 'claude upgrade' }) + '\n', {
+          status: 200,
+          headers: { 'Content-Type': 'application/x-ndjson' },
+        });
+      }
+      if (url === '/api/claude-update/status') {
+        statusCalls += 1;
+        return new Response(JSON.stringify({ status: 'running', running: true, log: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/api/claude-update/attach') {
+        attachCalls += 1;
+        return new Response(JSON.stringify({ type: 'done', code: 0, error: '' }) + '\n', {
+          status: 200,
+          headers: { 'Content-Type': 'application/x-ndjson' },
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+
+  // 场景 A：首流异常断流 → 退避后走 /attach 续看拿到 done → finally 解锁
+  await doUpdateStream();
+  assert.equal(streamCalls, 1);
+  assert.equal(attachCalls, 1, 'r252: 异常断流后自动走 /attach 续看');
+  assert.equal(sleepCalls, 1, 'r252: 重连前执行短暂退避');
+  assert.equal(useUpdateStore.getState().ccRunning, false, 'r252: 重连收尾后 ccRunning 归零');
+  assert.deepEqual(useUpdateStore.getState().ccResult, { ok: true, done: true });
+
+  // 场景 B：验证单飞锁已释放，可再次发起新一轮更新，且首流静默 EOF 走 /status 对账并续看
+  await doUpdateStream();
+  assert.equal(streamCalls, 2, 'r252: 上一轮收尾后单飞锁释放，允许发起新一轮更新');
+  assert.equal(statusCalls, 1, 'r252: 非 attach 首流无终态帧时走 /status 对账');
+  assert.equal(attachCalls, 2, 'r252: 对账发现仍在运行后自动走 /attach 续看');
+  assert.equal(useUpdateStore.getState().ccRunning, false);
+
+  // 场景 C：连续断流耗尽 3 次上限后报错且释放单飞锁
+  useUpdateStore.getState().resetForTests();
+  let failAttempts = 0;
+  setUpdateStoreAdapters({
+    reconnectBackoffMs: 0,
+    fetch: async () => {
+      failAttempts += 1;
+      throw new Error('network down');
+    },
+  });
+  await doUpdateStream();
+  assert.equal(failAttempts, 1 + UPDATE_STREAM_MAX_RECONNECT, 'r252: 首流 1 次 + 重连 3 次上限');
+  assert.equal(useUpdateStore.getState().ccRunning, false, 'r252: 耗尽重连后释放运行态');
+  assert.deepEqual(useUpdateStore.getState().ccResult, { ok: false, error: 'network down' });
+}
+
+// ── 7. reconcileCcUpdate 与 startCcUpdate 异步竞态与并发去重 ───────────────
+{
+  useUpdateStore.getState().resetForTests();
+  let statusCalls = 0;
+  let resolveOldStatus;
+  const freshStream = makeControlledNdjsonResponse();
+
+  setUpdateStoreAdapters({
+    reconnectBackoffMs: 0,
+    confirmDialog: async () => true,
+    fetch: async (url) => {
+      if (url === '/api/claude-update/status') {
+        statusCalls += 1;
+        return new Promise((resolve) => {
+          resolveOldStatus = () => resolve(new Response(JSON.stringify({
+            status: 'error',
+            running: false,
+            error: 'STALE-OLD-ERROR',
+            log: ['STALE-OLD-LOG'],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        });
+      }
+      if (url === '/api/claude-update/stream') {
+        return freshStream.response;
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+
+  syncPollResults({
+    ccData: { currentVersion: '2.1.300', latestVersion: '9.9.9', hasUpdate: true, installed: true, method: 'native', updateCommand: 'claude upgrade', crossChannel: false },
+  });
+
+  // 并发触发两次 reconcileCcUpdate → 去重只发 1 次 /status
+  const rec1 = reconcileCcUpdate();
+  const rec2 = reconcileCcUpdate();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(statusCalls, 1, 'r252: 并发 reconcileCcUpdate 必须去重只发 1 次 /status');
+
+  // 旧 /status 未返回期间，用户启动新一轮 startCcUpdate
+  const runP = startCcUpdate();
+  freshStream.push({ type: 'start', command: 'claude upgrade' });
+  freshStream.push({ type: 'log', line: 'FRESH-LOG-LINE' });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 放行迟到的旧 /status 响应 → 绝不得覆盖新日志与新结果
+  resolveOldStatus();
+  await Promise.all([rec1, rec2]);
+  assert.ok(useUpdateStore.getState().ccLogLines.includes('FRESH-LOG-LINE'), 'r252: 新日志保留');
+  assert.ok(!useUpdateStore.getState().ccLogLines.includes('STALE-OLD-LOG'), 'r252: 迟到旧 /status 不得覆盖新日志');
+  assert.equal(useUpdateStore.getState().ccResult, null, 'r252: 迟到旧 /status 不得写入旧错误');
+
+  freshStream.push({ type: 'done', code: 0, error: '' });
+  freshStream.close();
+  await runP;
+  assert.deepEqual(useUpdateStore.getState().ccResult, { ok: true, done: true });
+}
+
+// ── 8. restartGuiApp 服务端 /status 兜底拦截 + 后端 TOCTOU 复检 ────────────
+{
+  useUpdateStore.getState().resetForTests();
+  let restartCalls = 0;
+  let attachCalls = 0;
+  const confirmMsgs = [];
+  const attachStream = makeControlledNdjsonResponse();
+
+  setUpdateStoreAdapters({
+    reconnectBackoffMs: 0,
+    confirmDialog: async (msg) => {
+      confirmMsgs.push(msg);
+      return true;
+    },
+    invokeTauri: async (cmd) => {
+      if (cmd === 'restart_app') restartCalls += 1;
+    },
+    fetch: async (url) => {
+      if (url === '/api/claude-update/status') {
+        return new Response(JSON.stringify({ status: 'running', running: true, log: ['REMOTE-RUNNING'] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/api/claude-update/attach') {
+        attachCalls += 1;
+        return attachStream.response;
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+
+  // 本地 ccRunning 为 false，但服务端 /status 显示仍在运行 → 必须拦截重启并触发对账续看
+  assert.equal(useUpdateStore.getState().ccRunning, false);
+  const restarted = await restartGuiApp();
+  assert.equal(restarted, false, 'r252: 服务端 running=true 时必须兜底拦截 GUI 重启');
+  assert.equal(restartCalls, 0, 'r252: 拦截后绝不调用 invoke(restart_app)');
+  assert.ok(confirmMsgs.some((m) => m.includes('Claude Code 正在更新中')), 'r252: 弹出中文拦截提示');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(attachCalls, 1, 'r252: 兜底发现服务端在跑时触发对账续看');
+  attachStream.push({ type: 'done', code: 0, error: '' });
+  attachStream.close();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 后端 TOCTOU 复检源码守卫：两个路由都在异步探测后再次检查 updateTask.status === 'running'
+  const vcSrc = readFileSync(join(WORKTREE, 'server/routes/version-check.js'), 'utf8');
+  const verRoute = vcSrc.slice(vcSrc.indexOf("router.get('/claude-version-check'"), vcSrc.indexOf("router.post('/claude-update'"));
+  const instRoute = vcSrc.slice(vcSrc.indexOf("router.get('/claude-installs'"), vcSrc.indexOf("router.put('/claude-active'"));
+  assert.ok(
+    verRoute.indexOf("const updatingNow = isUpdating || updateTask.status === 'running'") > verRoute.indexOf('await getClaudeVersion(claudePath)'),
+    'r252: /claude-version-check 必须在异步探测后复检 updateTask.status === running（防 TOCTOU）',
+  );
+  assert.ok(
+    instRoute.indexOf("const updatingNow = isUpdating || updateTask.status === 'running'") > instRoute.indexOf('await listClaudeInstallsAsync()'),
+    'r252: /claude-installs 必须在异步扫描后复检 updateTask.status === running（防 TOCTOU）',
+  );
 }
 
 // ── 5. 后端半装期路径保护（隔离 HOME + 空 PATH 子进程实测）────────────────

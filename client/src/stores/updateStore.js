@@ -72,6 +72,8 @@ const defaultAdapters = {
     const { invoke } = await import('@tauri-apps/api/core');
     return invoke(cmd, args);
   },
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  reconnectBackoffMs: 500,
 };
 
 let _adapters = { ...defaultAdapters };
@@ -80,8 +82,9 @@ export function setUpdateStoreAdapters(overrides = null) {
   _adapters = overrides ? { ...defaultAdapters, ...overrides } : { ...defaultAdapters };
 }
 
-// 模块级单飞状态：确保流式消费/重连/安装轮询与任何组件挂载生命周期彻底解耦。
+// 模块级单飞状态：确保流式消费/重连/对账/安装轮询与任何组件挂载生命周期彻底解耦。
 let _ccStreamInFlight = false;
+let _reconcilePromise = null;
 const reconnectRef = { current: 0 };
 let _installPollTimer = null;
 
@@ -219,10 +222,21 @@ export const useUpdateStore = create((set, get) => {
           }
         }
       }
-      // r62:attach 流没给结论(更新已完成退出、服务端已回 idle)→ 走既有对账拿结果。
-      if (attach && !sawFinal) {
+      // r62/r252:无论是否 attach，流没给终态结论(!sawFinal)均走既有 /status 对账；
+      // 对账若发现服务端仍在运行且未超重连上限，退避后自动 attach 续看。
+      if (!sawFinal) {
         try {
-          applyUpdateStatus(await (await _adapters.fetch('/api/claude-update/status')).json());
+          const d = await (await _adapters.fetch('/api/claude-update/status')).json();
+          if (d?.running === true && reconnectRef.current < UPDATE_STREAM_MAX_RECONNECT) {
+            reconnectRef.current += 1;
+            set((s) => ({
+              ccLogLines: [...s.ccLogLines, `连接中断,正在续看更新进度…(第 ${reconnectRef.current}/${UPDATE_STREAM_MAX_RECONNECT} 次)`],
+            }));
+            if (_adapters.reconnectBackoffMs > 0) await _adapters.sleep(_adapters.reconnectBackoffMs);
+            handoffReconnect = true;
+            return doUpdateStream({ attach: true, _reconnecting: true });
+          }
+          applyUpdateStatus(d);
         } catch {}
       }
     } catch (e) {
@@ -232,6 +246,7 @@ export const useUpdateStore = create((set, get) => {
         set((s) => ({
           ccLogLines: [...s.ccLogLines, `连接中断,正在续看更新进度…(第 ${reconnectRef.current}/${UPDATE_STREAM_MAX_RECONNECT} 次)`],
         }));
+        if (_adapters.reconnectBackoffMs > 0) await _adapters.sleep(_adapters.reconnectBackoffMs);
         handoffReconnect = true;
         return doUpdateStream({ attach: true, _reconnecting: true });
       }
@@ -306,7 +321,7 @@ export const useUpdateStore = create((set, get) => {
     startGuiAutoUpdate: async () => {
       const { guiAu, guiInfo } = get();
       if (guiAu.status === 'checking' || guiAu.status === 'downloading') return;
-      if (guiInfo?.localBuild === true) return;
+      if (!guiInfo || guiInfo.localBuild === true) return;
       set({ guiAu: { status: 'checking' }, cornerDismissed: false });
       try {
         const update = await _adapters.checkTauriUpdate({
@@ -344,7 +359,7 @@ export const useUpdateStore = create((set, get) => {
     startGuiDownload: async (assetArg) => {
       const { guiDl, guiInfo } = get();
       if (guiDl.status === 'downloading') return;
-      if (guiInfo?.localBuild === true) return;
+      if (!guiInfo || guiInfo.localBuild === true) return;
       const asset = assetArg || pickAssetForPlatform(guiInfo?.assets, guiInfo?.serverPlatform);
       if (!asset) return;
       set({
@@ -395,19 +410,32 @@ export const useUpdateStore = create((set, get) => {
     },
 
     restartGuiApp: async () => {
+      const blockMsg = 'Claude Code 正在更新中，请等更新完成后再重启，避免中断导致 claude 路径失效。';
       if (get().ccRunning) {
-        await _adapters.confirmDialog(
-          'Claude Code 正在更新中，请等更新完成后再重启，避免中断导致 claude 路径失效。',
-          { confirmText: '知道了' },
-        );
+        await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
         return false;
       }
+      // r252:服务端兜底核查（防止断流放弃、刷新窗口或另一端发起 CLI 更新时误重启杀掉半截更新）。
+      try {
+        const opts = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? { signal: AbortSignal.timeout(1500) }
+          : undefined;
+        const d = await (await _adapters.fetch('/api/claude-update/status', opts)).json();
+        if (d?.running === true) {
+          get().reconcileCcUpdate();
+          await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
+          return false;
+        }
+      } catch {}
       try {
         await _adapters.invokeTauri('restart_app');
         return true;
       } catch (e) {
+        const quitHint = get().guiInfo?.serverPlatform === 'win32'
+          ? '请手动完全退出 CC-GUI 再重新打开即可完成更新。'
+          : '请手动完全退出 App(Cmd+Q)再重新打开即可完成更新。';
         await _adapters.confirmDialog(
-          '自动重启失败：' + String(e?.message || e) + '\n\n更新其实已下载安装,请手动完全退出 App(Cmd+Q)再重新打开即可完成更新。',
+          '自动重启失败：' + String(e?.message || e) + `\n\n更新其实已下载安装，${quitHint}`,
           { confirmText: '知道了' },
         );
         return false;
@@ -506,7 +534,7 @@ export const useUpdateStore = create((set, get) => {
       } catch (e) {
         set({ ccResult: { ok: false, error: e.message || '切换失败' } });
       }
-      set({ ccBusy: false });
+      if (!get().ccRunning) set({ ccBusy: false });
     },
 
     pauseCcOverride: async () => {
@@ -526,7 +554,7 @@ export const useUpdateStore = create((set, get) => {
       } catch (e) {
         set({ ccResult: { ok: false, error: e.message || '暂停失败' } });
       }
-      set({ ccBusy: false });
+      if (!get().ccRunning) set({ ccBusy: false });
     },
 
     startCcUpdate: async () => {
@@ -571,7 +599,7 @@ export const useUpdateStore = create((set, get) => {
       } catch (e) {
         set({ ccResult: { ok: false, error: e.message || '请求失败' } });
       }
-      set({ ccBusy: false });
+      if (!get().ccRunning) set({ ccBusy: false });
     },
 
     installCc: async (method = 'npm', isSwitch = false) => {
@@ -595,24 +623,31 @@ export const useUpdateStore = create((set, get) => {
       } catch (e) {
         set({ ccResult: { ok: false, error: e.message || '请求失败' } });
       }
-      set({ ccBusy: false });
+      if (!get().ccRunning) set({ ccBusy: false });
     },
 
-    reconcileCcUpdate: async () => {
-      if (_ccStreamInFlight) return;
-      try {
-        const d = await (await _adapters.fetch('/api/claude-update/status')).json();
-        if (!d) return;
-        if (d.running) {
-          set({ ccBusy: true, cornerDismissed: false });
-          doUpdateStream({ attach: true });
-          return;
+    reconcileCcUpdate: () => {
+      if (_ccStreamInFlight) return Promise.resolve();
+      if (_reconcilePromise) return _reconcilePromise;
+      _reconcilePromise = (async () => {
+        try {
+          const d = await (await _adapters.fetch('/api/claude-update/status')).json();
+          // r252:await 期间若已由 startCcUpdate 启动新一轮更新流，立即放弃旧对账，避免覆盖新日志/结果。
+          if (!d || _ccStreamInFlight) return;
+          if (d.running) {
+            set({ ccBusy: true, cornerDismissed: false });
+            doUpdateStream({ attach: true });
+            return;
+          }
+          if (Array.isArray(d.log) && d.log.length) {
+            set({ ccLogLines: d.log.slice(-200) });
+          }
+          applyUpdateStatus(d);
+        } catch {} finally {
+          _reconcilePromise = null;
         }
-        if (Array.isArray(d.log) && d.log.length) {
-          set({ ccLogLines: d.log.slice(-200) });
-        }
-        applyUpdateStatus(d);
-      } catch {}
+      })();
+      return _reconcilePromise;
     },
 
     dismissCornerFinished: () => {
@@ -625,6 +660,7 @@ export const useUpdateStore = create((set, get) => {
 
     resetForTests: () => {
       _ccStreamInFlight = false;
+      _reconcilePromise = null;
       reconnectRef.current = 0;
       if (_installPollTimer) {
         clearInterval(_installPollTimer);

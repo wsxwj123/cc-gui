@@ -988,7 +988,7 @@ function UpdateAvailable({ state }) {
             onClick={startDownload}
             disabled={dl.status === 'downloading'}
             className="px-3 py-1.5 text-[12px] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
-            title={`将下载 ${asset.name} 到 ~/Downloads 并自动启动安装`}
+            title={`将下载 ${asset.name} 到${state.serverPlatform === 'win32' ? '下载目录' : ' ~/Downloads '}并自动启动安装`}
           >
             {dl.status === 'downloading' ? (
               <>
@@ -1199,7 +1199,7 @@ function CcUpdater() {
     useUpdateStore.setState({ ccBusy: true });
     let fresh = Array.isArray(installs) ? installs : [];
     try { fresh = (await (await fetch('/api/claude-installs')).json()).installs || []; } catch {}
-    useUpdateStore.setState({ ccInstalls: fresh, ccBusy: false });
+    useUpdateStore.setState((s) => ({ ccInstalls: fresh, ccBusy: s.ccRunning }));
     const list = fresh.filter((i) => i.method === m && !i.broken);
     if (list.find((i) => i.active)) return;
     if (list.length > 0) { await switchActive(list[0].path); return; }
@@ -1216,6 +1216,7 @@ function CcUpdater() {
           <div className="text-[14px] font-mono text-ink mt-0.5">
             {state.installed === false ? '未安装'
               : state.currentVersion ? `v${state.currentVersion}`
+              : (state.updating || updateRunning) ? '更新中…'
               : state.loadError
                 ? <button onClick={check} className="text-[12px] text-error hover:underline font-body">检测超时,点重试</button>
                 : '加载中…'}
@@ -1285,7 +1286,12 @@ function CcUpdater() {
         </>
       )}
       {state.status === 'ok' && (
-        state.hasUpdate ? (
+        (state.updating || updateRunning) ? (
+          <div className="text-[12px] text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 flex items-center gap-1.5">
+            <RefreshCw size={12} className="animate-spin shrink-0" />
+            <span>Claude Code 正在后台更新中…</span>
+          </div>
+        ) : state.hasUpdate ? (
           <div className="text-[12px] bg-amber-50 border border-amber-200 text-amber-900 rounded p-2.5 space-y-2">
             <div className="flex items-center gap-1.5">
               <span>Claude Code 新版:</span><b className="font-mono">v{state.latestVersion}</b>

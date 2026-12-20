@@ -1,13 +1,59 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { RefreshCw, Check, AlertCircle, X, Settings } from './Icon.jsx';
 import { AnchoredPopover } from './SessionSelectors.jsx';
 import { isTauri } from '../utils/pickDirectory.js';
 import { openExternalUrl } from '../utils/openExternal.js';
+import { copyText } from '../utils/clipboard.js';
 import {
   useUpdateStore,
   pickAssetForPlatform,
   describeAssetTarget,
 } from '../stores/updateStore.js';
+
+function CornerNpmUpgradeHint({ info }) {
+  const [copied, setCopied] = useState(false);
+  if (info?.viaNpm !== true) return null;
+  const copyCmd = async () => {
+    if (await copyText(info.npmUpgradeCommand)) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }
+  };
+  if (info.npmUpgradeCommand) {
+    return (
+      <div className="text-[11px] text-amber-800 bg-amber-100/60 border border-amber-300 rounded p-2 space-y-1.5">
+        <div>你是用 npm 安装的，升级请执行：</div>
+        <div className="flex items-center gap-1.5">
+          <code className="font-mono text-[10.5px] bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 flex-1 min-w-0 truncate select-all">
+            {info.npmUpgradeCommand}
+          </code>
+          <button
+            type="button"
+            onClick={copyCmd}
+            className="px-2 py-0.5 text-[10.5px] bg-amber-700 text-white rounded hover:bg-amber-800 shrink-0"
+          >
+            {copied ? '已复制' : '复制命令'}
+          </button>
+        </div>
+        <div>
+          {info.serverPlatform === 'win32'
+            ? '装完后完全退出 CC-GUI，再执行 cc-gui 重新打开。'
+            : '装完后完全退出 CC-GUI（macOS 按 Cmd+Q），再执行 cc-gui 重新打开。'}
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="text-[11px] text-amber-800 bg-amber-100/60 border border-amber-300 rounded p-2 space-y-1">
+      <div>
+        {info.npmChannelUnknown
+          ? '暂时查询不到 npm 通道的最新版本（可能是 registry 不可达）。'
+          : `GitHub 已发布${info.githubLatestVersion ? ` v${info.githubLatestVersion}` : ''}，npm 通道还没同步到这个版本。`}
+      </div>
+      <div>可以过一会儿再来看，或直接到 Release 页手动下载安装。</div>
+    </div>
+  );
+}
 
 export function CornerUpdateWidget({ updateNotice, jumpToUpdate, onPopoverOpen }) {
   const [open, setOpen] = useState(false);
@@ -41,6 +87,10 @@ export function CornerUpdateWidget({ updateNotice, jumpToUpdate, onPopoverOpen }
   const hasFinished = !cornerDismissed && (isDone || isFailed);
 
   const visible = hasUpdate || isRunning || isGuiReady || hasFinished;
+  useEffect(() => {
+    if (!visible) setOpen(false);
+  }, [visible]);
+
   if (!visible) return null;
 
   const dlPercent = guiAu.status === 'downloading' ? (guiAu.percent || 0) : (guiDl.percent || 0);
@@ -65,14 +115,14 @@ export function CornerUpdateWidget({ updateNotice, jumpToUpdate, onPopoverOpen }
     btnLabel = '重启';
     btnClass = 'text-emerald-600 hover:bg-emerald-500/10';
     btnIcon = <Check size={13} className="shrink-0" />;
-  } else if (hasFinished && isDone) {
-    btnLabel = '已完成';
-    btnClass = 'text-emerald-600 hover:bg-emerald-500/10';
-    btnIcon = <Check size={13} className="shrink-0" />;
   } else if (hasFinished && isFailed) {
     btnLabel = '失败';
     btnClass = 'text-red-500 hover:bg-red-500/10';
     btnIcon = <AlertCircle size={13} className="shrink-0" />;
+  } else if (hasFinished && isDone) {
+    btnLabel = '已完成';
+    btnClass = 'text-emerald-600 hover:bg-emerald-500/10';
+    btnIcon = <Check size={13} className="shrink-0" />;
   }
 
   const guiLatest = guiInfo?.latestVersion || updateNotice?.gui || null;
@@ -81,7 +131,7 @@ export function CornerUpdateWidget({ updateNotice, jumpToUpdate, onPopoverOpen }
   const target = describeAssetTarget(asset, guiInfo?.serverPlatform);
   const canAutoUpdate = isTauri() && guiInfo?.localBuild !== true && guiAu.status !== 'fallback';
 
-  const showGuiSection = !!(updateNotice?.gui || (guiInfo?.hasUpdate && !guiInfo?.localBuild) || guiInfo?.localBuild === true && updateNotice?.gui || guiAu.status !== 'idle' || guiDl.status !== 'idle');
+  const showGuiSection = !!(updateNotice?.gui || (guiInfo?.hasUpdate && !guiInfo?.localBuild) || guiAu.status !== 'idle' || guiDl.status !== 'idle');
   const showCcSection = !!(updateNotice?.cc || ccInfo?.hasUpdate || ccRunning || ccLogLines.length > 0 || ccResult != null);
 
   const toggleOpen = () => {
@@ -98,11 +148,13 @@ export function CornerUpdateWidget({ updateNotice, jumpToUpdate, onPopoverOpen }
       ? 'Claude Code 正在后台更新中 — 点击查看进度'
       : isGuiReady
         ? 'CC-GUI 更新已就绪 — 点击立即重启'
-        : hasFinished && isDone
-          ? '更新已完成 — 点击查看详情'
-          : hasFinished && isFailed
-            ? '更新失败 — 点击查看原因'
+        : hasFinished && isFailed
+          ? '更新失败 — 点击查看原因'
+          : hasFinished && isDone
+            ? '更新已完成 — 点击查看详情'
             : `有可用更新${updateNotice?.gui ? ` · GUI v${updateNotice.gui}` : ''}${updateNotice?.cc ? ` · Claude Code v${updateNotice.cc}` : ''} — 点击展开更新面板`;
+
+  const downloadDirHint = guiInfo?.serverPlatform === 'win32' ? '下载目录' : '~/Downloads';
 
   return (
     <div className="shrink-0 p-1.5 border-t border-canvas-deep/50">
@@ -112,6 +164,7 @@ export function CornerUpdateWidget({ updateNotice, jumpToUpdate, onPopoverOpen }
         data-testid="corner-update-btn"
         onClick={toggleOpen}
         title={btnTitle}
+        aria-label={btnTitle}
         aria-expanded={open}
         className={`cgui-rail-item w-full h-7 px-2 rounded-md transition-colors flex items-center gap-2 text-[11px] font-body ${btnClass}`}
       >
@@ -166,6 +219,7 @@ export function CornerUpdateWidget({ updateNotice, jumpToUpdate, onPopoverOpen }
                 </div>
               ) : (
                 <>
+                  <CornerNpmUpgradeHint info={guiInfo} />
                   <div className="flex items-center gap-2 flex-wrap">
                     {canAutoUpdate && guiAu.status === 'ready' && (
                       <button
@@ -198,7 +252,7 @@ export function CornerUpdateWidget({ updateNotice, jumpToUpdate, onPopoverOpen }
                         onClick={() => startGuiDownload(asset)}
                         disabled={guiDl.status === 'downloading'}
                         className="px-2.5 py-1 text-[11.5px] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1"
-                        title={`将下载 ${asset.name} 到 ~/Downloads 并自动启动安装`}
+                        title={`将下载 ${asset.name} 到${downloadDirHint}并自动启动安装`}
                       >
                         {guiDl.status === 'downloading' ? (
                           <><RefreshCw size={11} className="animate-spin" />下载中… {guiDl.percent || 0}%</>
@@ -256,14 +310,27 @@ export function CornerUpdateWidget({ updateNotice, jumpToUpdate, onPopoverOpen }
                   )}
 
                   {guiDl.status === 'done' && (
-                    <div className="text-[11.5px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded p-1.5 space-y-0.5">
+                    <div className="text-[11.5px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded p-1.5 space-y-1">
                       <div>✓ 已下载并打开安装包</div>
                       {guiDl.path && <div className="text-[10.5px] break-all font-mono">{guiDl.path}</div>}
+                      <div className="text-[10.5px] text-ink-muted">
+                        {guiDl.platform === 'darwin'
+                          ? '把弹出的「cc-gui.app」拖到「应用程序」即可。装完关闭旧版，运行新版。'
+                          : guiDl.platform === 'win32'
+                          ? 'SmartScreen 提示时点「更多信息 → 仍要运行」。装完关闭旧版，运行新版。'
+                          : '装完关闭旧版，运行新版。'}
+                      </div>
                     </div>
                   )}
 
                   {guiDl.status === 'err' && (
                     <div className="text-[11.5px] text-error">下载失败：{guiDl.message}</div>
+                  )}
+
+                  {!canAutoUpdate && !asset && (
+                    <div className="text-[11px] text-amber-700">
+                      ⚠️ 没找到当前平台的安装包，请点上方链接手动下载。
+                    </div>
                   )}
                 </>
               )}
@@ -348,7 +415,7 @@ export function CornerUpdateWidget({ updateNotice, jumpToUpdate, onPopoverOpen }
 
         <div className="px-3 py-2 border-t border-canvas-deep bg-canvas-warm/40 flex items-center justify-between gap-2">
           <div>
-            {!isRunning && !hasUpdate && hasFinished && (
+            {!isRunning && hasFinished && (
               <button
                 type="button"
                 onClick={() => { dismissCornerFinished(); setOpen(false); }}

@@ -90,7 +90,7 @@ try {
   assert.ok(failIdx > attachIdx, 'r62: 认输报错只能排在续看重试之后');
   assert.match(ui, /UPDATE_STREAM_MAX_RECONNECT = 3/, 'r62: 自动续看上限 = 3 次');
   assert.match(catchBody, /reconnectRef\.current < UPDATE_STREAM_MAX_RECONNECT/, 'r62: 重连必须受上限门控(防死循环)');
-  assert.match(fn, /attach && !sawFinal[\s\S]{0,240}applyUpdateStatus/, 'r62: attach 无终态帧 → 复用既有 /status 对账链路');
+  assert.match(fn, /if \(!sawFinal\)[\s\S]{0,650}applyUpdateStatus/, 'r62/r252: 无终态帧(含首流与 attach) → 复用既有 /status 对账链路');
   assert.match(ui, /applyUpdateStatus\(d\)/, 'r62: 挂载对账也走同一个落点(别各写一份结论展示)');
 } finally {
   await stopServer(server);
