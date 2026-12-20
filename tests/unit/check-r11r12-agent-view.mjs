@@ -8,6 +8,8 @@
 //   ④ 来源标注:实时 = 有证据在跑,历史 = 只剩转写;
 //   ⑤ 运行证据的证据链 + 失败文案四档。
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   AGENT_TERMINAL_STATUSES,
   agentHydrationStatus,
@@ -29,6 +31,7 @@ async function check(name, fn) {
   catch (err) { failed++; console.error(`FAIL ${name}\n     ${err.message}`); }
 }
 
+const ROOT = join(import.meta.dirname, '..', '..');
 const PARENT_A = 'aaa-1111';
 const PARENT_B = 'bbb-2222';
 const TOOL = 'call_00_shared';
@@ -93,7 +96,9 @@ await check('taskRunEvidence:不是它的母会话 = null(不知道就不猜)', 
 
 // ── ④ 来源标注 + fork 停止按钮 ────────────────────────────────────────────────
 await check('agentSourceState:实时/历史两档(停止按钮 = 有运行证据)', () => {
-  assert.deepEqual(agentSourceState({ evidence: 'running', nonTerminal: false }), { running: true, label: '实时' });
+  // R244-1 / R183b-5:条目自身已到终态(被停止 error/stopped/done)时立即按历史显示,
+  // 不能被母会话里尚未等到终态通知的运行证据(async 启动结果)压回「工作中 实时」。
+  assert.deepEqual(agentSourceState({ evidence: 'running', nonTerminal: false }), { running: false, label: '历史' });
   assert.deepEqual(agentSourceState({ evidence: 'ended', nonTerminal: true }), { running: false, label: '历史' });
   assert.deepEqual(agentSourceState({ evidence: null, nonTerminal: true }), { running: true, label: '实时' });
   assert.deepEqual(agentSourceState({ evidence: null, nonTerminal: false }), { running: false, label: '历史' });
@@ -105,6 +110,23 @@ await check('agentSourceState:实时/历史两档(停止按钮 = 有运行证据
   ];
   assert.equal(taskRunEvidence(forkMessages, TOOL), 'ended');
   assert.deepEqual(agentSourceState({ evidence: taskRunEvidence(forkMessages, TOOL), nonTerminal: false }), { running: false, label: '历史' });
+});
+
+await check('R244-1 + R183b-5:终态条目立即历史/R244 视图按自身状态显示,不被运行证据压过', () => {
+  // 后台启动的母会话调用(async 结果)+ 尚无终态通知 → 运行证据 'running';但活条目已是终态。
+  const launched = [{ type: 'turn', toolCalls: [taskCall(TOOL, asyncResult)] }];
+  const evidence = taskRunEvidence(launched, TOOL);
+  assert.equal(evidence, 'running');
+  assert.deepEqual(agentSourceState({ evidence, nonTerminal: false }), { running: false, label: '历史' }, '后台失败/停止后立刻不再是实时,不必等主会话收到通知');
+  // 仍在跑(非终态)且没证据 → 照旧实时;证据说结束 → 无论条目状态都历史。
+  assert.deepEqual(agentSourceState({ evidence, nonTerminal: true }), { running: true, label: '实时' });
+  assert.deepEqual(agentSourceState({ evidence: null, nonTerminal: true }), { running: true, label: '实时' });
+  assert.deepEqual(agentSourceState({ evidence: 'ended', nonTerminal: true }), { running: false, label: '历史' });
+  // 视图消费方:SubagentView 用条目自身状态算 nonTerminal,并用 running 驱动标题来源、状态字样、回合与停止按钮。
+  const view = readFileSync(join(ROOT, 'client/src/components/SubagentView.jsx'), 'utf8');
+  assert.match(view, /const nonTerminal = !AGENT_TERMINAL_STATUSES\.has\(status\);/);
+  assert.match(view, /const \{ running, label: sourceLabel \} = agentSourceState\(\{ evidence, nonTerminal \}\);/);
+  assert.match(view, /const canStop = running;\s*\n\s*const working = running;/);
 });
 
 // ── ② 迟到响应丢弃 ────────────────────────────────────────────────────────────
