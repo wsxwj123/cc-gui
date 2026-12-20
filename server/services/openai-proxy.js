@@ -531,13 +531,15 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
   const noteShape = (j, text) => { if (isStreamChunkShape(j)) sawData = true; else noteUnrec(text); };
   // 安全复审重要 1:解析失败计数;返回这一行的解析结果(data: 行解析其后内容,裸行解析整行)供下面复用,每行只解析一次。
   // 空行、[DONE]、字段行与注释返回 undefined;解析失败返回 PARSE_FAILED。
+  // R240-11 第 5 条:空负载 data: 行(个别中转用作心跳)按空行对待,不计失败、不记不认识内容。
   let parseFailures = 0;
-  const parseCounted = (s) => { try { return JSON.parse(s); } catch { parseFailures++; return PARSE_FAILED; } };
+  const parseCounted = (s) => { if (!s) return undefined; try { return JSON.parse(s); } catch { parseFailures++; return PARSE_FAILED; } };
   const noteLineFlags = (line) => {
     if (!line) return undefined;
     sawNonBlank = true;
     if (line.startsWith('data:')) {
       const payload = line.slice(5).trim();
+      if (!payload) return undefined; // R240-11 第 5 条:空负载 data: 行当心跳,不计失败、不记不认识内容
       if (payload === '[DONE]') { sawData = true; return undefined; }
       const j = parseCounted(payload);
       if (j === PARSE_FAILED) noteUnrec(payload); else noteShape(j, payload);
@@ -700,6 +702,19 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
 
   // 安全复审重要 1:解析失败到上限、或还没见过认得的数据块时不认识的内容到上限,就当流在这里结束,不再往下逐行解析
   const overParseBudget = () => parseFailures >= PARSE_FAIL_MAX || (!sawData && unrecUnits >= UNREC_MAX_UNITS);
+  // 达上限中止(R240-11 第 5 条):已经发过 message_start 等(started)又因解析失败到上限,内容不完整,
+  // 不能调 finish() 按正常 end_turn 收尾,改写 SSE error 事件后结束响应(HTTP 状态保持 200);
+  // 还没发流(第 3 类 502 JSON)、以及「不认识内容达上限」触发的上限,仍走 finish()。
+  const stopOverBudget = () => {
+    if (started && parseFailures >= PARSE_FAIL_MAX) {
+      aborted = true;
+      sendUpstreamError(clientRes, { status: 502, message: '上游流解析失败次数过多,回复不完整,已中止', noRetry: true, secrets: ctx.secrets });
+    } else {
+      finish();
+      aborted = true;
+    }
+    upstreamRes.stop?.();
+  };
 
   let scanFrom = 0; // buf 里这个位置之前没有换行(上一块已查过),只从这里往后找(R240-7)
   let skippingLine = false; // 正在丢弃超长的一行,直到下一个换行
@@ -722,13 +737,13 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
         if (pre !== undefined && pre !== PARSE_FAILED && pre?.error) { emitUpstreamError(pre); return; }
       } else {
         const payload = line.slice(5).trim();
-        if (payload !== '[DONE]') {
+        if (payload && payload !== '[DONE]') { // R240-11 第 5 条:空负载 data: 行当心跳,不解析、不进 handleChunk
           const j = pre !== undefined ? pre : parseCounted(payload);
-          if (j !== PARSE_FAILED) { try { handleChunk(j); } catch {} }
+          if (j !== undefined && j !== PARSE_FAILED) { try { handleChunk(j); } catch {} }
           if (aborted) return;
         }
       }
-      if (overParseBudget()) { finish(); aborted = true; upstreamRes.stop?.(); return; }
+      if (overParseBudget()) { stopOverBudget(); return; }
     }
     scanFrom = buf.length;
     if (buf.length > STREAM_LINE_MAX_UNITS) {
@@ -740,7 +755,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
       skippingLine = true;
       buf = '';
       scanFrom = 0;
-      if (overParseBudget()) { finish(); aborted = true; upstreamRes.stop?.(); }
+      if (overParseBudget()) { stopOverBudget(); return; }
     }
   });
 
@@ -844,7 +859,8 @@ function isReplyShape(j) {
 //   1. 有顶层带真值 error 的块 → 按「200 但内容是错误」归类回错误(先给正文后出错的流也在这里显示原因);
 //   2. 没有任何认得的数据块、也没有 [DONE] → 第 3 类(摘要取不认识的内容;只有注释时写「流里没有任何数据行」);
 //   3. 其余 → 200:有结束标记但没有内容时是空回复(与同一份流走流式请求一致);被截断的流照给已收到的内容,
-//      stop_reason 取 end_turn(与流式现状一致)。合成结果交给 openAIToAnthropicMessage,与非流式 JSON 回复同一条翻译路径。
+//      stop_reason 取 end_turn。合成结果交给 openAIToAnthropicMessage,与非流式 JSON 回复同一条翻译路径。
+// R240-11 第 5 条:空负载 data: 行(心跳)跳过,不计入解析失败、不记不认识的内容(与流式转换同口径)。
 function respondAggregatedStream(clientRes, txt, model, ctx) {
   let sawData = false;
   let sawNonBlank = false;
@@ -887,6 +903,7 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
   let failures = 0;
   // 逐行用 indexOf 往后走,不生成整段数组。安全复审重要 1:解析失败到 PARSE_FAIL_MAX 次、或还没见过认得的数据块时
   // 不认识的内容累计到 UNREC_MAX_UNITS,就当流在这里结束(还没见过数据块即第 3 类)。
+  // R240-11 第 5 条:空负载 data: 行是心跳,跳过、不计失败(聚合应答仍按截断流照给已收到内容)。
   for (let pos = 0; pos < txt.length;) {
     let nl = txt.indexOf('\n', pos);
     if (nl === -1) nl = txt.length;
@@ -897,6 +914,7 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
     let payload = line;
     if (line.startsWith('data:')) {
       payload = line.slice(5).trim();
+      if (!payload) continue; // R240-11 第 5 条:空负载 data: 行当心跳,不算解析失败、不记不认识内容
       if (payload === '[DONE]') { sawData = true; continue; }
     } else if (line[0] === ':' || /^(event|id|retry):/.test(line)) {
       continue; // SSE 字段行与注释(心跳)
