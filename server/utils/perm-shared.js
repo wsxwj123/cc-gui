@@ -51,16 +51,21 @@ export const NATIVE_AUTO_DELETE = new RegExp(
   'i',
 );
 // r241 第三、四次安全复审(用户定「改用简单做法」,主会话定第四次口径):find 的 -exec 系与 -delete 不逐段解析,也不分辨引号内外、
-// 注释、heredoc,按下面这条线性规则判,四个判定函数都调。先删去命令里所有引号字符(' " `)与反斜杠($' 与 $" 开头的 $ 一并删去),
-// 再按空白与 ; | & ( ) < > 切词,词转小写;有一个词的最后一段路径(去掉 .exe 后缀)以 find 结尾(find、gfind、/usr/bin/find、
-// find.exe),其后又有词是 -exec / -execdir / -ok / -okdir / -delete 之一,就算删除类(需要确认、危险判断为真)。不配对引号,所以
-// 注释或 heredoc 里落单的撇号不会吞掉后文;bash -c、sh -c、eval、ssh、docker exec 引号里的命令串同样认得。只扫一遍,耗时与长度成正比。
+// 注释、heredoc,按下面这条线性规则判,四个判定函数都调。r241 第五次复审补:词中间的反斜杠续行、紧贴的反引号、$( 前的 $。
+// 规则扫两遍(bashFindExecPass,任一遍命中即算):第一遍删去引号字符(' " `)与反斜杠($'、$"、$( 开头的 $ 一并删去);第二遍把反引号
+// 当分词符(遇反引号先结算当前词)再跳过。反斜杠后接换行或反斜杠时两者成对跳过,词中间的续行片段会粘回一个词(fi\<换行>nd → find、
+// -ex\<换行>ec → -exec);其余按空白与 ; | & ( ) < > 切词,词转小写;有一个词的最后一段路径(去掉 .exe 后缀)以 find 结尾(find、
+// gfind、/usr/bin/find、find.exe),其后又有词是 -exec / -execdir / -ok / -okdir / -delete 之一,就算删除类(需要确认、危险判断为真)。
+// 不配对引号,注释或 heredoc 里落单的撇号不会吞掉后文;bash -c、sh -c、eval、ssh、docker exec 引号里的命令串同样认得。
+// 两遍各只扫一遍,耗时与长度成正比。FIND_DROP_CHARS 里的反引号与反斜杠已由前面的分支先处理,留在这里只作兜底。
 // 只是提到 find … -exec 的文字(引号里、注释里、heredoc 正文)也会命中,只会多问一次;非删除的 find -exec 也要确认(用户接受的代价)。
+// 反引号断词可能让 myfind`x` 这类以 find 结尾的词也命中(偏严,多问一次)。
 // 认不出:花括号拼出的 -exec({-exec,}、-exe{c..c})、变量展开代替 -exec、$'…' 里的编码(如 \x2d)。
+// 续行粘连后不再等于 find 或 -exec 系的写法(如 find\<换行>.)不命中,与 shell 语义一致。
 const FIND_DELETE_FLAGS = new Set(['-exec', '-execdir', '-ok', '-okdir', '-delete']);
 const FIND_DROP_CHARS = new Set(["'", '"', '`', '\\']);
 const FIND_WORD_BREAKS = new Set([' ', '\t', '\n', '\r', ';', '|', '&', '(', ')', '<', '>']);
-function bashFindExec(cmd) {
+function bashFindExecPass(cmd, backtickBreaks) {
   let word = ''; let sawFind = false;
   const endWord = () => {
     if (!word) return false;
@@ -73,12 +78,15 @@ function bashFindExec(cmd) {
   };
   for (let i = 0; i < cmd.length; i += 1) {
     const c = cmd[i];
-    if (FIND_DROP_CHARS.has(c) || (c === '$' && (cmd[i + 1] === "'" || cmd[i + 1] === '"'))) continue;
+    if (c === '\\') { if (cmd[i + 1] === '\n' || cmd[i + 1] === '\\') i += 1; continue; }
+    if (c === '`' && backtickBreaks) { if (endWord()) return true; continue; }
+    if (FIND_DROP_CHARS.has(c) || (c === '$' && (cmd[i + 1] === "'" || cmd[i + 1] === '"' || cmd[i + 1] === '('))) continue;
     if (!FIND_WORD_BREAKS.has(c)) word += c;
     else if (endWord()) return true;
   }
   return endWord();
 }
+function bashFindExec(cmd) { return bashFindExecPass(cmd, false) || bashFindExecPass(cmd, true); }
 // PowerShell 工具(仅 Windows;输入字段没取到样本):命令里出现删除类 cmdlet 或别名即算。
 export const PS_DELETE = /(?:^|[^\w-])(?:remove-item|ri|rm|rmdir|del|erase|rd)(?![\w-])/i;
 // 9.10 第 31 条 b 项:PowerShell 按不分大小写的序数比较认命令名时,无点 i(U+0131)、长 s(U+017F)分别等同于 I、S
