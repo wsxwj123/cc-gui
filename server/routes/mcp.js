@@ -2028,9 +2028,10 @@ router.put('/mcp/:name/tools', async (req, res) => {
 
 // GET /api/mcp-workspace?cwd=&sessionId= — r230(方案 1.4、接口 2.1):面板读这个工作区的 MCP 状态。停用名单一律读命令行配置,
 // 连接状态借这个工作区的运行中会话(1.5 秒上限,取不到 live:false);不起任何命令行进程。cwd 门禁同工具清单路由(在取数层)。
-// r249b(接口第 2 节):已信任时返回体另带 mcpjson:{ servers:[{name, state, via?}], unparsable:[文件真实路径], unreadable:[同], target },
-// target = 写入目标的位置名(local 或 root-local),面板据此判断决定是否来自写入目标以外;原有字段不变。未信任时沿用取数层给的
-// mcpjson(state:untrusted)。判定只读文件、不起进程;出错时给空名单并记日志,不影响原有字段。
+// r249b(接口第 2 节):已信任时返回体另带 mcpjson:{ servers:[{name, state, via?}], unparsable:[文件真实路径], unreadable:[同], target,
+// commands },target = 写入目标的位置名(local 或 root-local),面板据此判断决定是否来自写入目标以外;原有字段不变。r249-14:commands 为
+// 名字 → { command?, args? }(就近 .mcp.json 定义里的命令信息,供批准行显示),servers 条目形状不变。未信任时沿用取数层给的
+// mcpjson(state:untrusted)。判定只读文件、不起进程;出错时给空名单和空 commands 并记日志,不影响原有字段。
 router.get('/mcp-workspace', async (req, res) => {
   try {
     const r = await readWorkspaceMcpState({
@@ -2040,10 +2041,10 @@ router.get('/mcp-workspace', async (req, res) => {
     if (r && r.workspaceTrusted !== false) {
       try {
         const st = await mcpjsonStatus(r.cwd);
-        r.mcpjson = { servers: st.servers, unparsable: st.unparsable, unreadable: st.unreadable, target: st.target };
+        r.mcpjson = { servers: st.servers, unparsable: st.unparsable, unreadable: st.unreadable, target: st.target, commands: st.commands || {} };
       } catch (e) {
         console.warn(`[mcp-workspace] .mcp.json 批准状态读取失败 err=${e?.code || 'Error'}`);
-        r.mcpjson = { servers: [], unparsable: [], unreadable: [], target: null };
+        r.mcpjson = { servers: [], unparsable: [], unreadable: [], target: null, commands: {} };
       }
     }
     res.json(r);

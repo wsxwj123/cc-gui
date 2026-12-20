@@ -425,7 +425,7 @@ export function MCPPanel() {
           disabled: Array.isArray(d.disabled) ? d.disabled.filter((n) => typeof n === 'string') : [],
           servers: Array.isArray(d.servers) ? d.servers.filter((x) => x && typeof x.name === 'string' && x.name) : [],
           error: typeof d.error?.message === 'string' ? d.error.message : '',
-          // r249b:.mcp.json 名单与批准状态({ servers:[{name, state, via?}], unparsable, target });未信任时不用
+          // r249b:.mcp.json 名单与批准状态({ servers:[{name, state, via?}], unparsable, target, commands });未信任时不用
           mcpjson: d.workspaceTrusted !== false && d.mcpjson && typeof d.mcpjson === 'object' ? d.mcpjson : null,
         });
       })
@@ -722,8 +722,17 @@ export function MCPPanel() {
       .filter((x) => x.tag)
     : [];
   // r249b:.mcp.json 名单(含上级目录的)里还没有卡片的服务器也单独成卡,用来显示批准状态与按钮
+  // r249-14:服务端 servers 条目形状不变,命令信息在 mcpjson.commands 按名字给出,这里合入条目供批准行显示。
+  const mcpjsonCmds = wsState.mcpjson?.commands;
   const mcpjsonServers = wsReady && Array.isArray(wsState.mcpjson?.servers)
-    ? wsState.mcpjson.servers.filter((x) => x && typeof x.name === 'string' && x.name && x.state !== 'untrusted')
+    ? wsState.mcpjson.servers
+      .map((x) => {
+        if (!x || typeof x.name !== 'string' || !mcpjsonCmds || typeof mcpjsonCmds !== 'object') return x;
+        if (!Object.prototype.hasOwnProperty.call(mcpjsonCmds, x.name)) return x;
+        const c = mcpjsonCmds[x.name];
+        return c && typeof c === 'object' ? { ...x, ...c } : x;
+      })
+      .filter((x) => x && typeof x.name === 'string' && x.name && x.state !== 'untrusted')
     : [];
   for (const x of mcpjsonServers) {
     if (!globalNames.has(x.name) && !wsExtras.some((e) => e.name === x.name)) wsExtras.push({ name: x.name, status: 'unknown', tag: '项目' });
