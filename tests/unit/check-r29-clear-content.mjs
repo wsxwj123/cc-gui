@@ -56,7 +56,10 @@ import { isResetBindingOrigin, isCliNoContentPlaceholder, isInitBindingOrigin } 
   const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
   const i = app.indexOf("event.type === 'conversation_reset'");
   assert.ok(i > 0, 't4: conversation_reset 分支存在(全仓此前零处理)');
-  const branch = app.slice(i, i + 500);
+  // 取到下一处事件分支为止,不按固定字符数截断(r246 在分支内补了清理行,原 500 字符窗口够不到 continue;)。
+  const nextBranch = app.indexOf('if (event.type ===', i + 10);
+  assert.ok(nextBranch > i, 't4: reset 分支之后应有下一段事件分支');
+  const branch = app.slice(i, nextBranch);
   assert.match(branch, /conversationResetFrom = event\.session_id \|\| streamSid \|\| null;/, 't4: 记旧 sid(缺省兜底本流归属)');
   assert.match(branch, /setChatMessages\(\[\]\);/, 't4: 清本 pane 流式本地消息');
   assert.match(branch, /continue;/, 't4: reset 事件不落入后续消息处理');

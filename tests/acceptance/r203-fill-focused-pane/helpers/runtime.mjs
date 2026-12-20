@@ -149,16 +149,21 @@ export async function sendIn(page, i, text) {
 export const HOME_PLACEHOLDER = '输入消息，开始一个新会话…';
 export const homeBoxIn = (page, i) => panes(page).nth(i).getByPlaceholder(HOME_PLACEHOLDER);
 
-// ───────────────────────── 顶栏观测与操作 ─────────────────────────
+// ───────────────────────── 顶栏模型与聚焦窗格思考强度观测与操作 ─────────────────────────
 const modelBtn = (page) => page.locator('header[data-cgui="topbar"] [data-cgui="model-selector"] button[title^="模型:"]').first();
-const effortBtn = (page) => page.locator('header[data-cgui="topbar"] [data-cgui="effort-selector"] button[title^="Effort:"]').first();
+// r251 起思考强度选择器随输入框渲染在窗格内:会话输入框只在聚焦窗格带 data-tour="effort-selector";
+// 新会话首页只挂载在聚焦空窗格里(未聚焦空窗格是占位提示),其控件没有 data-tour,改按页内 data-cgui="home" 定位。
+const effortBtn = (page) => page.locator(
+  '[data-testid="pane"] [data-cgui="effort-selector"][data-tour="effort-selector"] button[title^="Effort:"], '
+  + '[data-testid="pane"]:has([data-cgui="home"]) [data-cgui="effort-selector"] button[title^="Effort:"]',
+).first();
 
 /** 顶栏当前显示的模型 id(title「模型: <id>」,截掉全角括号「（」及之后)。 */
 export async function topModel(page) {
   const t = (await modelBtn(page).getAttribute('title')) || '';
   return t.replace(/^模型:\s*/, '').split('（')[0].trim();
 }
-/** 顶栏当前显示的思考强度中文名(title「Effort: <档位>」)。 */
+/** 当前聚焦窗格输入框显示的思考强度中文名(title「Effort: <档位>」)。 */
 export async function topEffort(page) {
   const t = (await effortBtn(page).getAttribute('title')) || '';
   return t.replace(/^Effort:\s*/, '').trim();
@@ -175,7 +180,7 @@ export async function selectModel(page, alias) {
   await expect.poll(() => topModel(page), { message: `选了 ${alias} 之后顶栏应显示 ${alias}`, timeout: 10_000 }).toBe(alias);
 }
 
-/** 在顶栏思考强度选择器里选档位 name(默认/低/中/高/极高/极限,按开头匹配);选完等顶栏显示该档。 */
+/** 在当前聚焦窗格输入框的思考强度选择器里选档位 name(默认/低/中/高/极高/极限,按开头匹配);选完等该窗格显示该档。 */
 export async function selectEffort(page, name) {
   await effortBtn(page).click();
   const scoped = page.locator('[data-cgui="effort-selector"] button:not([title^="Effort:"])').filter({ hasText: new RegExp(`^\\s*${name}`) });
@@ -183,7 +188,7 @@ export async function selectEffort(page, name) {
   const row = (await scoped.count()) ? scoped.first() : wide.first();
   await expect(row, `强度列表里应有「${name}」档`).toBeVisible({ timeout: 10_000 });
   await row.click();
-  await expect.poll(() => topEffort(page), { message: `选了 ${name} 之后顶栏应显示 ${name}`, timeout: 10_000 }).toBe(name);
+  await expect.poll(() => topEffort(page), { message: `选了 ${name} 之后聚焦窗格应显示 ${name}`, timeout: 10_000 }).toBe(name);
 }
 
 // ───────────────────────── 假命令行侧观测 ─────────────────────────
@@ -222,11 +227,10 @@ export const shotCardsIn = (page, i) => (i === null ? page : panes(page).nth(i))
 /** 当前窗格输入框(第 i 格里最后一个「输入消息…」框)。 */
 export const inputIn = (page, i) => panes(page).nth(i).getByPlaceholder(/^输入消息/).last();
 
-/** 展开工具坞 → 文件浏览器 → 对名为 fileName 的文件行右键 → 点「添加到上下文」。 */
+/** 右侧功能竖轨常驻:点「文件浏览器」→ 对名为 fileName 的文件行右键 → 点「添加到上下文」。 */
 export async function addFileToContext(page, fileName) {
-  await page.locator('[data-testid="panel-dock-toggle"]').click();
   const fb = page.locator('button[title="文件浏览器"]').first();
-  await expect(fb, '工具坞里应有「文件浏览器」按钮').toBeVisible({ timeout: 15_000 });
+  await expect(fb, '右侧功能竖轨里应有「文件浏览器」按钮').toBeVisible({ timeout: 15_000 });
   await fb.click();
   const row = page.getByText(fileName, { exact: true }).first();
   await expect(row, `文件浏览器里应有文件 ${fileName}`).toBeVisible({ timeout: 20_000 });

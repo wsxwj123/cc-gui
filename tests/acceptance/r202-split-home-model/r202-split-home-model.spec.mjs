@@ -1,4 +1,4 @@
-// r202-split-home-model 黑盒验收:分屏时聚焦「空窗格(新会话首页)」,顶栏的模型 / 思考强度选择器作用于这个首页,不再作用于最左格的会话。
+// r202-split-home-model 黑盒验收:分屏时聚焦「空窗格(新会话首页)」,顶栏的模型选择器与聚焦窗格输入框的思考强度选择器作用于这个首页,不再作用于最左格的会话。
 // 只依据接口文件的行为清单 B1–B6;只通过页面(顶栏 title、窗格、侧栏、输入框)与假命令行的收信日志观测;假命令行见 helpers/fake-claude.mjs。
 // 记号:D = settings 默认模型 claude-opus-4-6;X = sonnet;Y = haiku;E1 = 低(low);E2 = 高(high)。
 import { test, expect } from '@playwright/test';
@@ -79,7 +79,7 @@ test('B4 【复现】左格 S 聚焦:顶栏选 Y,S 里发 N 用 Y;再聚焦右�
   expect(await topModel(page), `B4:聚焦右格空首页后顶栏应显示 ${D}(不是 ${Y})`).toBe(D);
 });
 
-test('B5 【复现】左格 S 设强度 E1(低),右格空首页设 E2(高);回左格顶栏仍显示 E1,S 里发 N 的进程强度 = E1(low)', async ({ page }) => {
+test('B5 【复现】左格 S 设强度 E1(低),右格空首页设 E2(高);回左格输入框仍显示 E1,S 里发 N 的进程强度 = E1(low)', async ({ page }) => {
   const ctx = seedWorkspace(uniqueTag('t'));
   await openSplitWithS(page, ctx);
   await focusPane(page, 0);
@@ -89,7 +89,7 @@ test('B5 【复现】左格 S 设强度 E1(低),右格空首页设 E2(高);回�
   await selectEffort(page, '高');
   await focusPane(page, 0);
   await page.waitForTimeout(500);
-  expect(await topEffort(page), 'B5:回到左格 S 后顶栏思考强度应显示「低」(不是「高」)').toBe('低');
+  expect(await topEffort(page), 'B5:回到左格 S 后输入框思考强度应显示「低」(不是「高」)').toBe('低');
   const N = `R202-B5N-${uniqueTag()} 你好`;
   await sendIn(page, 0, N);
   const n = ONE(await waitReceived(page, receivedMsgs, N, 20_000), 'B5:N');

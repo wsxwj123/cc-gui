@@ -103,7 +103,10 @@ await check('记忆接口:空 cwd 400 cwd 必填;cwd=.、相对路径、重复�
 await check('记忆接口:绝对路径按命令行的目录名 —— 符号链接与真实路径读写同一个目录;普通路径与改前相同', async () => {
   const real = mk(path.join(WS, 'real-m')); const link = path.join(WS, 'link-m'); fs.symlinkSync(real, link);
   const want = path.join(PROJECTS, legacy(real), 'memory');
-  mk(path.dirname(want)); // r243 改:写自动记忆不再新建登记,工作区要先登记(在家目录外,未登记时写入 403)
+  // r243 改:写自动记忆不再新建登记,家目录外的工作区须先经添加工作区正式登记(只有目录名不够,门禁还要核对 .cgui-meta.json)。
+  const reg = await api('PUT', '/settings', { _addProject: link + '/' });
+  assert.equal(reg.status, 200, JSON.stringify(reg.body));
+  assert.equal(reg.body.addedHash, legacy(real));
   const put = await api('PUT', '/memory/entries/x.md', { cwd: link, content: '---\nname: n\ndescription: d\n---\n正文' });
   assert.equal(put.status, 200);
   for (const cwd of [link, real]) {
@@ -112,7 +115,9 @@ await check('记忆接口:绝对路径按命令行的目录名 —— 符号链�
   }
   assert.equal(fs.existsSync(path.join(PROJECTS, legacy(link))), false, '不建按符号链接算的目录');
   const plain = mk(path.join(WS, 'plain m 中文'));
-  mk(path.join(PROJECTS, legacy(plain))); // r243 改:家目录外的目录要先登记,未登记时门禁 403
+  const regPlain = await api('PUT', '/settings', { _addProject: plain });
+  assert.equal(regPlain.status, 200, JSON.stringify(regPlain.body));
+  assert.equal(regPlain.body.addedHash, legacy(plain));
   assert.equal((await api('GET', `/memory/entries?cwd=${encodeURIComponent(plain)}`)).body.dir, oldMemoryDir(plain));
 });
 await check('⑤ 写记忆:取真实路径一直不返回 → 约 5 秒 504「读取工作区路径超时,请稍后重试」,不建记忆目录、不写文件', async () => {
