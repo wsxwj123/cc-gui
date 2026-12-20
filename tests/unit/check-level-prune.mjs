@@ -227,10 +227,11 @@ const payload = (patch) => ({ sessionId: SID, taskIds: [], toolUseIds: [], settl
 
   // settledBy 的终态必须可被权威事件覆盖:A0 实测 level 信号恒【早于】权威终态 <1ms 到达,
   // 不可覆盖就等于每个任务的真实状态都被"猜的 done"吞掉。
-  assert.ok(/const canOverride = !!authoritative\s*&& \(!!ag\.settledBy \|\| \(ag\.status === 'stopped' && \(!!ag\.taskManaged \|\| !!ag\.optimisticStop\)\)\);/.test(app),
+  // r244:非权威路径写的终态没有 terminalAuthoritative 标记(含 level 猜测带 settledBy),权威事件也可覆盖。
+  assert.ok(/const canOverride = !!authoritative\s*&& \(!!ag\.settledBy\s*\|\| !ag\.terminalAuthoritative\s*\|\| \(ag\.status === 'stopped' && \(!!ag\.taskManaged \|\| !!ag\.optimisticStop\)\)\);/.test(app),
     'canOverride 必须放行 settledBy 条目');
-  assert.ok(/const patch = ag\.settledBy \? \{ settledBy: null \} : \{\};/.test(app),
-    '权威覆盖时必须清 settledBy(哪怕 status 同值,否则卡片一直显示中性"已结束")');
+  assert.ok(/const patch = \{ terminalAuthoritative: true \};\s*\n\s*if \(ag\.settledBy\) patch\.settledBy = null;/.test(app),
+    '权威覆盖时必须清 settledBy(哪怕 status 同值,否则卡片一直显示中性"已结束")并写可信终态标记');
 
   // local_bash 不建 agent 条目 → level 剪枝天然碰不到后台 shell 卡
   assert.ok(/else if \(event\.task_type === 'local_agent'\)/.test(app),
