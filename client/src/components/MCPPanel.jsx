@@ -11,7 +11,7 @@ import { TOOL_TABS, readToolTab, writeToolTab } from '../utils/toolTabs.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
 import { makeFetchGate } from '../utils/fetchGate.js';
 import { useStore } from '../stores/sessionStore.js';
-import { notifyMcpjsonChanged, MCPJSON_STATE_LABEL, MCPJSON_VIA_LABEL, MCPJSON_DECISION_LABEL, mcpjsonDecisions } from '../utils/mcpjsonApproval.js'; // r249b
+import { notifyMcpjsonChanged, MCPJSON_STATE_LABEL, MCPJSON_VIA_LABEL, MCPJSON_DECISION_LABEL, mcpjsonDecisions, mcpjsonCommandLine } from '../utils/mcpjsonApproval.js'; // r249b
 
 // /api/mcp/:name/ping 结果 → 展示文案(PingButton 与「添加后自动探测」共用)。
 // 失败时优先展示真实子进程 stderr(后端 spawn 抓的),这才是用户要看的"为什么连不上"。
@@ -463,7 +463,12 @@ export function MCPPanel() {
       if (result) {
         setWsState((prev) => (prev?.cwd === cwd && prev.mcpjson ? {
           ...prev,
-          mcpjson: { ...prev.mcpjson, servers: (prev.mcpjson.servers || []).map((x) => (x?.name === name ? { name, state: result.state, ...(result.via ? { via: result.via } : {}) } : x)) },
+          mcpjson: { ...prev.mcpjson, servers: (prev.mcpjson.servers || []).map((x) => {
+            if (x?.name !== name) return x;
+            const next = { ...x, state: result.state, ...(result.via ? { via: result.via } : {}) };
+            if (!result.via) delete next.via; // 新结果没有 via 时清掉原条目里的旧 via
+            return next;
+          }) },
         } : prev));
       }
       readWsState(cwd);
@@ -749,18 +754,24 @@ export function MCPPanel() {
     const elsewhere = !!a.via && a.via !== wsState.mcpjson.target;
     const busy = !!ownGet(approvalBusy, JSON.stringify([wsCwd, name]));
     const tone = a.state === 'approved' ? 'text-success' : a.state === 'rejected' ? 'text-error' : 'text-amber-700';
+    const cmdLine = mcpjsonCommandLine(a);
     return (
-      <div className="flex items-center gap-1.5 mt-1.5 text-[10.5px] font-body">
-        <span className={`min-w-0 flex-1 truncate ${tone}`}>
-          {label}{elsewhere ? `(${ownGet(MCPJSON_VIA_LABEL, a.via) || a.via})` : ''}
-        </span>
-        {mcpjsonDecisions(a.state, elsewhere).map((dec) => (
-          <button key={dec} type="button" disabled={busy} onClick={() => { void handleDecision(name, dec); }}
-            className="shrink-0 px-1.5 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep transition-colors disabled:opacity-50">
-            {MCPJSON_DECISION_LABEL[dec]}
-          </button>
-        ))}
-      </div>
+      <>
+        <div className="flex items-center gap-1.5 mt-1.5 text-[10.5px] font-body">
+          <span className={`min-w-0 flex-1 truncate ${tone}`}>
+            {label}{elsewhere ? `(${ownGet(MCPJSON_VIA_LABEL, a.via) || a.via})` : ''}
+          </span>
+          {mcpjsonDecisions(a.state, elsewhere).map((dec) => (
+            <button key={dec} type="button" disabled={busy} onClick={() => { void handleDecision(name, dec); }}
+              className="shrink-0 px-1.5 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep transition-colors disabled:opacity-50">
+              {MCPJSON_DECISION_LABEL[dec]}
+            </button>
+          ))}
+        </div>
+        {cmdLine && (
+          <div className="mt-0.5 text-[10px] font-mono text-ink-faint truncate" title={cmdLine} data-testid="mcpjson-command">{cmdLine}</div>
+        )}
+      </>
     );
   };
   const wsErrorLine = (name) => {

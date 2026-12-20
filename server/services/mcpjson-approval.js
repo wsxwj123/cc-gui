@@ -1,7 +1,7 @@
 // r249b 工作区 .mcp.json 服务器逐个批准(接口 .devflow/r249b-mcpjson-approval-接口.md 第 1–3 节,规则与命令行 2.1.341 一致)。
 // · 名单(readMcpjsonList):从工作区起逐级向上到文件系统根,每级 .mcp.json 的 mcpServers 的键;去 BOM 后严格按 JSON 解析,
 //   解析不了的文件不贡献名字,记进 unparsable;读不全的(命名管道等类型、超过上限、不是有效 UTF-8、读取出错)记进 unreadable。
-//   判定、提示行、未信任时的面板名单共用这一份。
+//   判定、提示行、未信任时的面板名单共用这一份。已信任状态的每台另带就近定义里的 command(非空字符串才带)与 args(数组才带,只留字符串项)。
 // · 判定(mcpjsonStatus):五处设置 user、project、local、root-local(根不是工作区时)、legacy(~/.claude.json 里按工作区与按根的两个条目),
 //   任一处拒绝 → rejected;否则任一处批准或 enableAllProjectMcpServers:true → approved;否则 pending。via 按这个顺序取第一处。
 //   读不出的设置文件(不是 JSON 对象、列表键不是数组、读不了)按没有记录处理;管理员设置不读。只有已信任的工作区才判定。
@@ -103,13 +103,15 @@ async function readMcpjsonText(file) {
 }
 
 /**
- * 名单:从 dir 起逐级向上到文件系统根读 .mcp.json → { names, unparsable, unreadable }。names 按就近优先、同名只算一台;
+ * 名单:从 dir 起逐级向上到文件系统根读 .mcp.json → { names, unparsable, unreadable, defs }。names 按就近优先、同名只算一台;
  * unparsable 为有效 UTF-8 而解析不了的文件的真实路径;unreadable 为读不全的文件的真实路径(见 readMcpjsonText;名字列不全,
- * 起命令行时整个工作区不起任何 MCP 服务器)。与命令行的读法一致:符号链接跟随到目标;不存在、是目录的按没有这份文件处理。
+ * 起命令行时整个工作区不起任何 MCP 服务器)。defs 为名字 → 就近那份 .mcp.json 里的服务定义(内部用)。与命令行的读法一致:
+ * 符号链接跟随到目标;不存在、是目录的按没有这份文件处理。
  */
 export async function readMcpjsonList(dir) {
   const names = [];
   const seen = new Set();
+  const defs = new Map();
   const unparsable = [];
   const unreadable = [];
   let d = path.resolve(String(dir));
@@ -119,13 +121,13 @@ export async function readMcpjsonList(dir) {
     try { text = await readMcpjsonText(file); } catch { unreadable.push(await realOr(file)); }
     const servers = text === null ? null : parseMcpjson(text);
     if (servers) {
-      for (const n of Object.keys(servers)) if (!seen.has(n)) { seen.add(n); names.push(n); }
+      for (const n of Object.keys(servers)) if (!seen.has(n)) { seen.add(n); names.push(n); defs.set(n, own(servers, n)); }
     } else if (text !== null) unparsable.push(await realOr(file));
     const up = path.dirname(d);
     if (up === d) break;
     d = up;
   }
-  return { names, unparsable, unreadable };
+  return { names, unparsable, unreadable, defs };
 }
 
 /** 一处设置里的记录:{ enabled:Set, disabled:Set, all } ;不是对象、列表键存在却不是数组 → null(按没有记录处理)。 */
@@ -187,13 +189,14 @@ export function stateFrom(name, list) {
 }
 
 /**
- * 工作区 .mcp.json 服务器的批准状态 → { trusted, directory, root, inGit, target, servers:[{name, state, via?}], unparsable }。
- * 未信任:servers 的 state 一律 untrusted、不读设置。info 可传入已有的信任判定(trustOf 的结果);cwd 取不到真实路径时 trustOf 抛错。
+ * 工作区 .mcp.json 服务器的批准状态 → { trusted, directory, root, inGit, target, servers:[{name, state, via?, command?, args?}], unparsable }。
+ * 已信任的每台另带就近定义里的 command(非空字符串才带)与 args(数组才带,只留字符串项);未信任:servers 的 state 一律 untrusted、
+ * 不读设置。info 可传入已有的信任判定(trustOf 的结果);cwd 取不到真实路径时 trustOf 抛错。
  */
 export async function mcpjsonStatus(cwd, { info = null, env, home, platform } = {}) {
   const t = info || await trustOf(cwd);
   const ws = t.directory;
-  const { names, unparsable, unreadable } = await readMcpjsonList(ws);
+  const { names, unparsable, unreadable, defs } = await readMcpjsonList(ws);
   if (!t.trusted) {
     return { trusted: false, directory: ws, root: t.root, inGit: !!t.inGit, target: null, servers: names.map((name) => ({ name, state: 'untrusted' })), unparsable, unreadable };
   }
@@ -201,7 +204,15 @@ export async function mcpjsonStatus(cwd, { info = null, env, home, platform } = 
   const loc = await readLocations(ws, root, { env, home, platform });
   return {
     trusted: true, directory: ws, root, inGit: !!t.inGit, target: loc.target,
-    servers: names.map((name) => ({ name, ...stateFrom(name, loc.list) })), unparsable, unreadable,
+    servers: names.map((name) => {
+      const def = defs.get(name);
+      const s = { name, ...stateFrom(name, loc.list) };
+      const command = own(def, 'command');
+      if (typeof command === 'string' && command !== '') s.command = command;
+      const args = own(def, 'args');
+      if (Array.isArray(args)) s.args = args.filter((x) => typeof x === 'string');
+      return s;
+    }), unparsable, unreadable,
   };
 }
 
