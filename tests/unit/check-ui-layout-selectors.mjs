@@ -42,12 +42,13 @@ check('A1 等权默认:任意 paneCount 全员 1,每次新数组', () => {
 check('A2 拖动分隔条只改相邻两格:按两格合计像素宽分配,其余不动', () => {
   assert.equal(typeof home.dragAdjacentPaneWeights, 'function', '缺 dragAdjacentPaneWeights');
   const base = [1, 1, 1, 1];
-  const r = home.dragAdjacentPaneWeights({ weights: base, paneCount: 4, index: 1, startLeft: 300, pairTotal: 600, dx: 90 });
+  // 两格合计 800(起始 400+400),向右拖 100 → 500+300,两格都高于最小宽 240
+  const r = home.dragAdjacentPaneWeights({ weights: base, paneCount: 4, index: 1, startLeft: 400, pairTotal: 800, dx: 100 });
   assert.equal(r.length, 4);
   assert.equal(r[0], 1, '第 0 格不动');
   assert.equal(r[3], 1, '第 3 格不动');
   near(r[0] + r[1] + r[2] + r[3], 4, '总权重不变');
-  near(r[1] / (r[1] + r[2]), (300 + 90) / 600, '两格比例对应当前像素宽 390/600');
+  near(r[1] / (r[1] + r[2]), (400 + 100) / 800, '两格比例对应当前像素宽 500/800');
   near(r[1] + r[2], 2, '相邻两格权重和不变');
   assert.deepEqual(base, [1, 1, 1, 1], '不得原地改动传入数组');
 });
@@ -59,15 +60,19 @@ check('A3 拖动保底:两格都不低于 240px,其余分屏比例不动', () =>
   assert.equal(rl[3], 3, '其余分屏权重不变(右外)');
   near(rl[1], 2 * (240 / 600), '左格权重按 240px 比例');
   near(rl[2], 2 * (360 / 600), '右格权重按 360px 比例');
+  // 中等右拖但会把右格压到 240 以下 → 左格须停在 360,右格保底 240(不能被拖成 390+210)
+  const rmid = home.dragAdjacentPaneWeights({ weights: [2, 1, 1, 3], paneCount: 4, index: 1, startLeft: 300, pairTotal: 600, dx: 90 });
+  near(rmid[1], 2 * (360 / 600), '左格停在 360px(总宽 600 时右格不得低于 240)');
+  near(rmid[2], 2 * (240 / 600), '右格保底 240px');
   // 往右猛拖 → 右格停在 240,左格 360
   const rr = home.dragAdjacentPaneWeights({ weights: [2, 1, 1, 3], paneCount: 4, index: 1, startLeft: 300, pairTotal: 600, dx: 500 });
   near(rr[1], 2 * (360 / 600), '左格权重按 360px 比例');
   near(rr[2], 2 * (240 / 600), '右格权重按 240px 比例');
   eqPair(rr, 2);
-  // 第 0 条分隔条(0 与 1)权重不等时也按比例分
-  const r0 = home.dragAdjacentPaneWeights({ weights: [2, 1, 3], paneCount: 3, index: 0, startLeft: 400, pairTotal: 600, dx: 50 });
-  near(r0[0], 3 * (450 / 600), '0 与 1 的合计权重 3 按 450/600 分给左格');
-  near(r0[1], 3 * (150 / 600), '右格按 150/600');
+  // 第 0 条分隔条(0 与 1)权重不等时也按比例分:合计 800(400+400),右拖 50 → 450+350
+  const r0 = home.dragAdjacentPaneWeights({ weights: [2, 1, 3], paneCount: 3, index: 0, startLeft: 400, pairTotal: 800, dx: 50 });
+  near(r0[0], 3 * (450 / 800), '0 与 1 的合计权重 3 按 450/800 分给左格');
+  near(r0[1], 3 * (350 / 800), '右格按 350/800');
   assert.equal(r0[2], 3, '第 2 格权重不动');
   function eqPair(w, sum) { near(w[1] + w[2], sum, '相邻两格权重和保持不变'); }
 });
