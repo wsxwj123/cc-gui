@@ -5,11 +5,12 @@
 //   ① 身份匹配:母会话 + toolUseId 定位,不看窗格位置/序号/模型名;
 //   ② 迟到响应丢弃:只有"仍然是我们水合的那条 + 归属没变"才允许写入;
 //   ③ fork 归属:同一个 toolUseId 在两个母会话下是两条各自的条目,复制品没有运行证据;
-//   ④ 来源标注:实时 = 有证据在跑,历史 = 只剩转写;
+//   ④ 来源标注:证据说结束或条目终态可信 → 历史;否则条目非终态或证据说在跑 → 实时;
 //   ⑤ 运行证据的证据链 + 失败文案四档。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   AGENT_TERMINAL_STATUSES,
   agentHydrationStatus,
@@ -31,7 +32,7 @@ async function check(name, fn) {
   catch (err) { failed++; console.error(`FAIL ${name}\n     ${err.message}`); }
 }
 
-const ROOT = join(import.meta.dirname, '..', '..');
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PARENT_A = 'aaa-1111';
 const PARENT_B = 'bbb-2222';
 const TOOL = 'call_00_shared';
@@ -95,10 +96,10 @@ await check('taskRunEvidence:不是它的母会话 = null(不知道就不猜)', 
 });
 
 // ── ④ 来源标注 + fork 停止按钮 ────────────────────────────────────────────────
-await check('agentSourceState:实时/历史两档(停止按钮 = 有运行证据)', () => {
-  // R244-1 / R183b-5:条目自身已到终态(被停止 error/stopped/done)时立即按历史显示,
-  // 不能被母会话里尚未等到终态通知的运行证据(async 启动结果)压回「工作中 实时」。
-  assert.deepEqual(agentSourceState({ evidence: 'running', nonTerminal: false }), { running: false, label: '历史' });
+await check('agentSourceState:实时/历史两档(证据说结束或终态可信 → 历史,否则证据说在跑优先)', () => {
+  // 未标明终态可信(如水合条目、猜测终态)时保持旧契约:证据说在跑 → 实时(停止按钮不盲目摘掉)。
+  assert.deepEqual(agentSourceState({ evidence: 'running', nonTerminal: false }), { running: true, label: '实时' });
+  assert.deepEqual(agentSourceState({ evidence: 'running', nonTerminal: false, terminalAuthoritative: false }), { running: true, label: '实时' });
   assert.deepEqual(agentSourceState({ evidence: 'ended', nonTerminal: true }), { running: false, label: '历史' });
   assert.deepEqual(agentSourceState({ evidence: null, nonTerminal: true }), { running: true, label: '实时' });
   assert.deepEqual(agentSourceState({ evidence: null, nonTerminal: false }), { running: false, label: '历史' });
@@ -112,20 +113,33 @@ await check('agentSourceState:实时/历史两档(停止按钮 = 有运行证据
   assert.deepEqual(agentSourceState({ evidence: taskRunEvidence(forkMessages, TOOL), nonTerminal: false }), { running: false, label: '历史' });
 });
 
-await check('R244-1 + R183b-5:终态条目立即历史/R244 视图按自身状态显示,不被运行证据压过', () => {
-  // 后台启动的母会话调用(async 结果)+ 尚无终态通知 → 运行证据 'running';但活条目已是终态。
+await check('R244-1 + R183b-5:终态可信的条目立即历史,水合/猜测终态仍由运行证据压住', () => {
+  // 后台启动的母会话调用(async 结果)+ 尚无终态通知 → 运行证据 'running'。
   const launched = [{ type: 'turn', toolCalls: [taskCall(TOOL, asyncResult)] }];
   const evidence = taskRunEvidence(launched, TOOL);
   assert.equal(evidence, 'running');
-  assert.deepEqual(agentSourceState({ evidence, nonTerminal: false }), { running: false, label: '历史' }, '后台失败/停止后立刻不再是实时,不必等主会话收到通知');
+  // 条目终态可信(taskManaged 收到权威通知/停主会话收尾、用户单卡乐观停止、停后落空 gone)→ 立即历史。
+  assert.deepEqual(agentSourceState({ evidence, nonTerminal: false, terminalAuthoritative: true }), { running: false, label: '历史' }, '后台失败/停止后立刻不再是实时,不必等主会话收到通知');
+  // 条目终态不可信(水合 done、非 taskManaged 兜底、settledBy level 猜测)→ 证据说在跑仍显示实时并保留停止按钮。
+  assert.deepEqual(agentSourceState({ evidence, nonTerminal: false, terminalAuthoritative: false }), { running: true, label: '实时' }, '在跑的后台子代理刷新后水合为 done,不得被说成已完成');
   // 仍在跑(非终态)且没证据 → 照旧实时;证据说结束 → 无论条目状态都历史。
   assert.deepEqual(agentSourceState({ evidence, nonTerminal: true }), { running: true, label: '实时' });
+  assert.deepEqual(agentSourceState({ evidence, nonTerminal: true, terminalAuthoritative: true }), { running: true, label: '实时' }, '非终态时可信标记无效');
   assert.deepEqual(agentSourceState({ evidence: null, nonTerminal: true }), { running: true, label: '实时' });
   assert.deepEqual(agentSourceState({ evidence: 'ended', nonTerminal: true }), { running: false, label: '历史' });
-  // 视图消费方:SubagentView 用条目自身状态算 nonTerminal,并用 running 驱动标题来源、状态字样、回合与停止按钮。
+  assert.deepEqual(agentSourceState({ evidence: 'ended', nonTerminal: true, terminalAuthoritative: false }), { running: false, label: '历史' });
+  // 视图消费方:SubagentView 用条目自身状态算 nonTerminal,并算出终态是否可信传给 agentSourceState;
+  // running 驱动标题来源、状态字样、回合与停止按钮。
   const view = readFileSync(join(ROOT, 'client/src/components/SubagentView.jsx'), 'utf8');
   assert.match(view, /const nonTerminal = !AGENT_TERMINAL_STATUSES\.has\(status\);/);
-  assert.match(view, /const \{ running, label: sourceLabel \} = agentSourceState\(\{ evidence, nonTerminal \}\);/);
+  const auth = view.slice(view.indexOf('const terminalAuthoritative'), view.indexOf('agentSourceState({'));
+  assert.ok(auth, '须在调用 agentSourceState 前算出 terminalAuthoritative');
+  assert.match(auth, /!nonTerminal/, '只有条目已是终态才可能是可信终态');
+  assert.match(auth, /taskManaged === true/, 'taskManaged 条目收到权威任务事件');
+  assert.match(auth, /settledBy !== 'level'|settledBy === 'level'/, '按存活集猜测的 level 终态不算可信');
+  assert.match(auth, /optimisticStop === true|!!agent\??\.optimisticStop/, '用户单卡停止的乐观终态可信');
+  assert.match(auth, /settledBy === 'gone'/, '停止后服务端已无该任务的 gone 终态可信');
+  assert.match(view, /agentSourceState\(\{ evidence, nonTerminal, terminalAuthoritative \}\)/);
   assert.match(view, /const canStop = running;\s*\n\s*const working = running;/);
 });
 
