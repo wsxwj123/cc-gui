@@ -215,6 +215,7 @@ export function UnifiedSidebar() {
   // hidden 过滤整轮失效)。
   const hiddenRef = useRef(hidden);
   hiddenRef.current = hidden;
+  const pickSeqRef = useRef(0);
   // r31:本地 `hidden` 集以 store.hiddenProjects 为准(契约 C-I2/WS 'hidden-projects'
   // 广播经 applyHiddenProjects 收敛)——手机端隐藏后 WS 广播 → store 变 → 本地集跟随,
   // 桌面侧栏才即时隐藏该项目的子项(此前侧栏渲染用本地集、watcher 用 store,双轨分割,
@@ -469,6 +470,7 @@ export function UnifiedSidebar() {
     }
   };
   const handleSelect = (session, project) => {
+    pickSeqRef.current += 1;
     selectProjectIfNeeded(project);
     const st = useStore.getState();
     if (splitMode) {
@@ -488,6 +490,7 @@ export function UnifiedSidebar() {
     // r249a:未信任的工作区先确认(弹框异步);取消则不新建会话,确认后才动选择与窗格
     void ensureWorkspaceTrusted(project.path).then((trusted) => {
       if (!trusted) return;
+      pickSeqRef.current += 1;
       selectProjectIfNeeded(project);
       seedNewSessionDefaults(project.hash);
       const st = useStore.getState();
@@ -903,7 +906,6 @@ export function UnifiedSidebar() {
   };
   const openAddProjectRef = useRef(openAddProject);
   openAddProjectRef.current = openAddProject;
-  const pickSeqRef = useRef(0);
   useEffect(() => {
     const f = () => openAddProjectRef.current?.();
     window.addEventListener('cgui:add-project', f);
@@ -918,6 +920,7 @@ export function UnifiedSidebar() {
   // 在这条会话时补,绝不抢用户后来的选择。
   const handlePickHit = async (hit) => {
     const seq = ++pickSeqRef.current;
+    const q0 = useStore.getState().searchQuery;
     let project = projects.find((p) => p.hash === hit.projectHash);
     if (!project) {
       // 工作区可能是在页面打开之后才新建的:重取一次列表再从最新快照里找
@@ -927,8 +930,8 @@ export function UnifiedSidebar() {
         // 重取失败按找不到处理,不留下未处理的 Promise 拒绝
       }
       project = (useStore.getState().projects || []).find((p) => p.hash === hit.projectHash);
-      // 重取在飞期间用户又点了别的命中或清空了搜索:旧续体不再打开,也不动搜索词
-      if (seq !== pickSeqRef.current || !useStore.getState().searchQuery) return;
+      // 重取在飞期间用户又点了别的命中或改了/清空了搜索:旧续体不再打开,也不动搜索词
+      if (seq !== pickSeqRef.current || useStore.getState().searchQuery !== q0) return;
     }
     if (project) {
       const st = useStore.getState();
