@@ -247,7 +247,13 @@ const errMsg = (r) => JSON.parse(r.buf.toString('utf8')).error.message;
   assert.equal(r1.status, 200); assert.equal(JSON.parse(r1.buf.toString('utf8')).content[0].text, '前半', 'A16 截断'); ok();
   const r2 = await post(true, [truncated], 'text/plain', openaiPort);
   const t2 = r2.buf.toString('utf8');
-  assert.equal(r2.status, 200); assert.ok(t2.includes('前半') && !t2.includes('后半') && t2.includes('message_stop'), '回放截断后照常收尾'); ok();
+  // R240-11 第 5 条:见过数据块后解析失败到上限不再按正常 end_turn 收尾,改写 SSE error 事件(已收到内容保留,后续不再处理)。
+  assert.equal(r2.status, 200); assert.ok(t2.includes('前半') && !t2.includes('后半'), '回放截断:已收到内容保留,后续不再处理');
+  assert.ok(!t2.includes('message_stop') && !t2.includes('"stop_reason":"end_turn"'), '回放截断不再按正常收尾');
+  const errAt = t2.lastIndexOf('event: error\ndata: ');
+  assert.ok(errAt >= 0, '回放截断写 SSE error 事件');
+  const errEv = JSON.parse(t2.slice(errAt).split('\n')[1].slice(6));
+  assert.equal(errEv.type, 'error'); assert.equal(errEv.error?.message, '上游流解析失败次数过多,回复不完整,已中止'); ok();
 }
 
 // ── 复审第 2 条(R240-4):等首字符、首个事件时只扫新到的片段 ─────────────────────────────
