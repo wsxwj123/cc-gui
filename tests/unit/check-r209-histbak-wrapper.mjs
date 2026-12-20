@@ -88,7 +88,7 @@ for (const [n, code] of [[2, 'SESSION_CHANGED'], [3, 'SESSION_RUNNING']]) {
   const { file, olds } = setup(sid);
   let ref = null;
   const { v: out } = await quiet(() => SH.__runWithHistoryBackup(ctx(sid, file), async (r) => { ref = r; throw new Error('rename boom'); }));
-  assert.deepEqual(out, { ok: false, status: 500, code: 'SESSION_WRITE_FAILED', error: '改写失败,原会话可能未改动:rename boom' });
+  assert.deepEqual(out, { ok: false, status: 500, code: 'SESSION_WRITE_FAILED', error: '改写失败,原会话可能未改动' });
   assert.deepEqual(backupsOf(sid), [`${sid}.jsonl.bak`, ownOf(ref, sid), olds[0], olds[1]].sort());
   assert.equal(isSessionBusy(sid), false, '抛错之后也解除会话忙');
   const sid2 = sidOf(14);
@@ -107,7 +107,7 @@ for (const [n, code] of [[2, 'SESSION_CHANGED'], [3, 'SESSION_RUNNING']]) {
   let called = false;
   const { v: out, lines } = await quiet(() => SH.__runWithHistoryBackup(ctx(sid, file, halfThenFail()), async () => { called = true; return { outcome: { ok: true } }; }));
   assert.equal(called, false, '备份失败不改写');
-  assert.deepEqual(out, { ok: false, status: 500, code: 'SESSION_BACKUP_FAILED', error: '备份失败,会话未改动:disk full' });
+  assert.deepEqual(out, { ok: false, status: 500, code: 'SESSION_BACKUP_FAILED', error: '备份失败,会话未改动' });
   assert.deepEqual(backupsOf(sid), before, '写了一半的那份已删,别的不动');
   assert.ok(lines.includes('[histbak] 历史操作后清理(删本次) sid=00000209: 删除 1 份, 失败 0 份, 归属不明 0 组, 目录读取失败 0 个'), `半份确实写出来过又被删掉:${lines.join('\n')}`);
   assert.equal(isSessionBusy(sid), false);

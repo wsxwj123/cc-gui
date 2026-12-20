@@ -552,13 +552,15 @@ async function runWithHistoryBackup({ file, raw, sid, projectHash, principal }, 
     try {
       backupRef = await writeHistoryBackup(file, raw, { sid, projectHash, principal });
     } catch (e) {
-      return { ok: false, status: 500, code: SESSION_BACKUP_FAILED, error: `备份失败,会话未改动:${e.message}` };
+      console.warn(`[histbak] 写备份失败 err=${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+      return { ok: false, status: 500, code: SESSION_BACKUP_FAILED, error: '备份失败,会话未改动' };
     }
     let ret;
     try {
       ret = await rewrite(backupRef);
     } catch (e) {
-      ret = { outcome: { ok: false, status: 500, code: 'SESSION_WRITE_FAILED', error: `改写失败,原会话可能未改动:${e.message}` } };
+      console.warn(`[histbak] 改写失败 err=${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+      ret = { outcome: { ok: false, status: 500, code: 'SESSION_WRITE_FAILED', error: '改写失败,原会话可能未改动' } };
     }
     const outcome = ret.outcome;
     await cleanupAfterHistoryOp(projectsRoot(), {
@@ -1089,7 +1091,7 @@ for (const opName of HISTORY_OP_NAMES) {
     } catch (err) {
       if (res.headersSent) { logHistoryOpAfterResponse(req, opName, err); return; }
       logHistoryOpFailure(req, opName, 500, 'SESSION_OPERATION_FAILED');
-      fail(res, 500, 'SESSION_OPERATION_FAILED', `历史操作失败:${err.message}`);
+      fail(res, 500, 'SESSION_OPERATION_FAILED', '历史操作失败');
     }
   });
 }
@@ -1117,7 +1119,8 @@ router.get('/sessions/:sessionId/repair-official-compat', async (req, res) => {
     // wouldChange 是旧前端的兼容字段(与 changed 同义),新前端读 changed/compatibility。
     res.json({ ok: true, changed, report, compatibility: 'compatible', wouldChange: changed });
   } catch (err) {
-    fail(res, 500, 'SESSION_OPERATION_FAILED', `体检失败:${err.message}`);
+    console.warn(`[history-op] repair-official-compat sid=${historyOpSid8(req)} err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    fail(res, 500, 'SESSION_OPERATION_FAILED', '体检失败');
   }
 });
 
@@ -1160,7 +1163,8 @@ router.get('/sessions/:sessionId/backups/:backupRef', async (req, res) => {
       fileName: basename(entry.path),
     });
   } catch (err) {
-    fail(res, 500, 'SESSION_OPERATION_FAILED', `备份读取失败:${err.message}`);
+    console.warn(`[history-op] backups-get sid=${historyOpSid8(req)} err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    fail(res, 500, 'SESSION_OPERATION_FAILED', '备份读取失败');
   }
 });
 
@@ -1201,7 +1205,8 @@ router.post('/sessions/:sessionId/backups/:backupRef/reveal', async (req, res) =
     }
     res.json({ ok: true });
   } catch (err) {
-    fail(res, 500, 'SESSION_OPERATION_FAILED', `打开备份位置失败:${err.message}`);
+    console.warn(`[history-op] backups-reveal sid=${historyOpSid8(req)} err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    fail(res, 500, 'SESSION_OPERATION_FAILED', '打开备份位置失败');
   }
 });
 

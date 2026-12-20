@@ -701,7 +701,8 @@ router.delete('/sessions/:sessionId', async (req, res) => {
       if (e.code === 'ENOENT') {
         return res.status(404).json({ error: 'session not found' });
       }
-      return res.status(500).json({ error: e.message });
+      console.warn(`[session-delete] 删除会话记录失败 err=${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+      return res.status(500).json({ error: '删除会话失败' });
     }
     // r220:记录文件删掉之后、其余附带清理之前删同名附属目录(同开发包 deleteSession 先记录后目录);
     // 记录文件不在时上面已回 404,只剩 <编号>/ 的残留不动。内部吞错只记日志,不改变响应。
@@ -721,11 +722,11 @@ router.delete('/sessions/:sessionId', async (req, res) => {
     // r151b:以它为目标、还没结束的跨会话消息连同正文一并删除并广播(否则 Dock 角标留下没处可清的数字)。
     // best-effort:清理失败只记日志,不阻断删除(消息留在收件箱,不丢别的数据)。
     try { await dropXsMessagesForSession(sid); } catch (e) {
-      console.warn(`[xsession] 删除会话时未能清理以它为目标的跨会话消息:${e?.cause?.code || e?.message || e}`);
+      console.warn(`[xsession] 删除会话时未能清理以它为目标的跨会话消息:${String(e?.cause?.code || e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
     }
     // r151c:同时删它的发送档案(接收设置已随上面的 prefs GC 清掉)。best-effort,失败只记日志。
     try { await forgetXsSession(sid); } catch (e) {
-      console.warn(`[xsession] 删除会话时未能清理它的发送档案:${e?.cause?.code || e?.message || e}`);
+      console.warn(`[xsession] 删除会话时未能清理它的发送档案:${String(e?.cause?.code || e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
     }
     // R4:回滚检查点连带清理 —— 会话没了,它的快照目录(可能几十 G)必须一并清掉,
     // 否则空间永远只涨不跌。best-effort:清理失败只记日志,绝不阻断会话删除。
@@ -736,7 +737,8 @@ router.delete('/sessions/:sessionId', async (req, res) => {
     broadcastSessionFileChange(file, 'unlink'); // 文件已删,path 仍发原 jsonl 路径(客户端判据纯字符串)
     res.json({ deleted: deletedJsonl });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.warn(`[session-delete] 删除会话失败 err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    res.status(500).json({ error: '删除会话失败' });
   }
 });
 

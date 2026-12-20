@@ -75,7 +75,8 @@ router.put('/memory', async (req, res) => {
     await writeFile(path, String(content), 'utf-8');
     res.json({ ok: true, path });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.warn(`[memory] PUT /memory 保存失败 err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    res.status(500).json({ error: '保存失败' });
   }
 });
 
@@ -189,7 +190,10 @@ router.put('/memory/entries/:file', async (req, res) => {
     await writeFile(p, String(content), 'utf-8');
     const st = await stat(p);
     res.json({ ok: true, mtime: st.mtimeMs });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) {
+    console.warn(`[memory] PUT /memory/entries/:file 保存失败 err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    res.status(500).json({ error: '保存失败' });
+  }
 });
 
 // DELETE /api/memory/entries/:file?cwd= — 删条目 + 联动删 MEMORY.md 里它的索引行
@@ -208,7 +212,10 @@ router.delete('/memory/entries/:file', async (req, res) => {
       if (next !== idx) await writeFile(idxPath, next, 'utf-8');
     } catch { /* 无索引文件,忽略 */ }
     res.json({ ok: true });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) {
+    console.warn(`[memory] DELETE /memory/entries/:file 删除失败 err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    res.status(500).json({ error: '删除失败' });
+  }
 });
 
 export default router;
