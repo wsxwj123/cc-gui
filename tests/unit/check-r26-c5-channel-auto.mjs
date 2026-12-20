@@ -74,8 +74,10 @@ try {
     await stopServer(server);
   }
 
-  // ④前端哨兵:跟随选项 + 显式选中态 + null 透传
-  const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8');
+  // ④前端哨兵:跟随选项 + 显式选中态 + null 透传(r252:请求逻辑迁至 updateStore.js)
+  const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8')
+    + '\n'
+    + readFileSync(new URL('../../client/src/stores/updateStore.js', import.meta.url), 'utf8');
   assert.match(ui, /跟随安装方式\(推荐\)/, 'C5: 渠道选择器必须含「跟随安装方式(推荐)」选项');
   assert.match(ui, /\{ id: null, label: '跟随安装方式\(推荐\)' \}/, 'C5: 跟随选项映射 null');
   assert.match(ui, /channelExplicit === c\.id/, 'C5: 选中态按显式选择画(跟随是真实可选状态)');

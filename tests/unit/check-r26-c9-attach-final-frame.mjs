@@ -59,9 +59,11 @@ try {
     assert.equal(body.trim(), '', 'C9: idle 态 attach 保持空流(无结论可补,防误报)');
   }
 
-  // ④前端钉:doUpdateStream 的 done 分支消化 attach 形态(零改动复用)
+  // ④前端钉:doUpdateStream 的 done 分支消化 attach 形态(r252:流消费逻辑迁至 updateStore.js)
   const { readFileSync } = await import('node:fs');
-  const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8');
+  const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8')
+    + '\n'
+    + readFileSync(new URL('../../client/src/stores/updateStore.js', import.meta.url), 'utf8');
   assert.match(ui, /ev\.type === 'done'/, 'C9: 前端流消费有 done 分支(attach 终态帧自动复用)');
   assert.match(ui, /ev\.code === 0\s*\?\s*\{ ok: true, done: true \}/, 'C9: done 分支按 code 分成功/失败');
 } finally {

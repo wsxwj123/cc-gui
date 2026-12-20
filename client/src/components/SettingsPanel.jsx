@@ -6,6 +6,12 @@ import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { desktopNotifyEnabled, NOTIFY_PREF_KEY } from '../utils/desktopNotify.js';
 import { copyText } from '../utils/clipboard.js';
 import { useStore } from '../stores/sessionStore.js';
+import {
+  useUpdateStore,
+  METHOD_LABEL,
+  pickAssetForPlatform,
+  describeAssetTarget,
+} from '../stores/updateStore.js';
 import { findLoadedSession, resolveLatestSessionTitle } from '../utils/sessionTitle.js';
 import { useXsEnabled, useXsGuardFailureAt, useXsStoredUnfinished, useXsAutoPaused, useXsAutoUsed, useXsAutoLimit, loadXsConfig, setXsEnabled, clearXsStored, resumeXsAuto } from '../utils/xsession.js';
 import EnvCheckPanel from './EnvCheckPanel.jsx';
@@ -834,47 +840,7 @@ function CheckpointsTab() {
   );
 }
 
-// 自动选当前平台对应的安装包资产。
-// 优先用 serverPlatform(后端 process.platform)— Tauri WebView2/WKWebView 的
-// navigator.userAgent 在某些版本被改写过,光靠前端 UA 容易 miss。serverPlatform
-// 是 Node 报告的 'darwin' / 'win32' / 'linux',绝对可靠。
-function pickAssetForPlatform(assets, serverPlatform) {
-  if (!Array.isArray(assets) || assets.length === 0) return null;
-  // 优先 serverPlatform,fallback 到 UA(老 server 没传 serverPlatform 时)
-  let platform = serverPlatform;
-  if (!platform) {
-    const ua = (navigator.userAgent || '').toLowerCase();
-    if (ua.includes('mac')) platform = 'darwin';
-    else if (ua.includes('windows') || (navigator.platform || '').toLowerCase().includes('win')) platform = 'win32';
-  }
-  if (platform === 'darwin') return assets.find((a) => /\.dmg$/i.test(a.name)) || null;
-  if (platform === 'win32') {
-    return assets.find((a) => /x64-setup\.exe$/i.test(a.name))
-        || assets.find((a) => /\.exe$/i.test(a.name))
-        || assets.find((a) => /\.msi$/i.test(a.name)) || null;
-  }
-  return null;
-}
-
-// 把 serverPlatform + asset 文件名翻译成人类可读的"目标系统"标签,
-// 让按钮文字明确告知用户下载的是哪个平台版本(避免 Intel Mac 用户误装 ARM 包等)。
-function describeAssetTarget(asset, serverPlatform) {
-  if (!asset) return null;
-  const name = (asset.name || '').toLowerCase();
-  if (serverPlatform === 'darwin' || /\.dmg$/.test(name)) {
-    if (name.includes('aarch64') || name.includes('arm64')) return 'Mac · Apple Silicon (M 芯片)';
-    if (name.includes('x86_64') || name.includes('x64')) return 'Mac · Intel';
-    return 'Mac';
-  }
-  if (serverPlatform === 'win32' || /\.(exe|msi)$/.test(name)) {
-    const installer = /\.msi$/.test(name) ? 'MSI 安装包' : '安装程序';
-    if (name.includes('x64')) return `Windows · x64 · ${installer}`;
-    if (name.includes('arm64')) return `Windows · ARM64 · ${installer}`;
-    return `Windows · ${installer}`;
-  }
-  if (serverPlatform === 'linux') return 'Linux';
-  return null;
-}
+// r252:pickAssetForPlatform / describeAssetTarget 已抽至 ../stores/updateStore.js 与右下角更新浮层共用。
 
 // r63:npm 装法(viaNpm)时置于更新卡片最顶部的升级指引块。两个互斥形态,判据只看
 // npmUpgradeCommand 字段在不在("该不该给命令"由后端一处判完,前端不重算):
@@ -923,100 +889,19 @@ function NpmUpgradeHint({ state }) {
 }
 
 function UpdateAvailable({ state }) {
-  // status: idle | downloading | done | err
-  const [dl, setDl] = useState({ status: 'idle' });
-  // 自动更新(Tauri updater)状态:idle | checking | downloading | ready(装完待重启)
-  //  | none(updater 侧无更新) | fallback(任一步失败,回落旧下载流)
-  const [au, setAu] = useState({ status: 'idle' });
+  // r252:托管至全局 updateStore，关闭右侧设置面板不再丢失下载/自动更新进度或触发重下。
+  const dl = useUpdateStore((s) => s.guiDl);
+  const au = useUpdateStore((s) => s.guiAu);
+  const startAutoUpdate = useUpdateStore((s) => s.startGuiAutoUpdate);
+  const restartNow = useUpdateStore((s) => s.restartGuiApp);
+  const startGuiDownload = useUpdateStore((s) => s.startGuiDownload);
   const asset = pickAssetForPlatform(state.assets, state.serverPlatform);
   const target = describeAssetTarget(asset, state.serverPlatform);
   // 自动更新 gate:必须在 Tauri 壳内,且服务端判定非本地 bot 版(localBuild=true 的本机
   // 构建含 gitignored 的 bots.local.js 与 FDA 存活的本地签名,公开更新包都没有,自动覆盖
   // = 丢 bot + 丢 FDA,只能走旧的手动下载流)。浏览器访问同样走旧流。
   const canAutoUpdate = isTauri() && state.localBuild !== true && au.status !== 'fallback';
-
-  const startAutoUpdate = async () => {
-    setAu({ status: 'checking' });
-    try {
-      // 动态 import:浏览器环境没有 Tauri IPC,静态 import 会在非 Tauri 下直接崩。
-      const { check } = await import('@tauri-apps/plugin-updater');
-      const update = await check({ ...(state.proxy ? { proxy: state.proxy } : {}), timeout: 30000 });
-      if (!update) { setAu({ status: 'none' }); return; }
-      let received = 0, total = 0;
-      setAu({ status: 'downloading', percent: 0, received: 0, total: 0 });
-      await update.downloadAndInstall((ev) => {
-        if (ev.event === 'Started') {
-          total = ev.data.contentLength || 0;
-        } else if (ev.event === 'Progress') {
-          received += ev.data.chunkLength || 0;
-          const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0;
-          setAu({ status: 'downloading', percent: pct, received, total });
-        } else if (ev.event === 'Finished') {
-          setAu({ status: 'downloading', percent: 100, received, total });
-        }
-      });
-      setAu({ status: 'ready' });
-    } catch (e) {
-      // 静默回落旧下载流(不弹错误):endpoint 不可达 / 签名校验失败 / 权限被拒都可能,
-      // 用户仍可用原「一键下载并安装」完成更新。
-      console.warn('[updater] 自动更新失败,回落手动下载流:', e);
-      setAu({ status: 'fallback', message: String(e?.message || e || '').slice(0, 200) });
-    }
-  };
-
-  const restartNow = async () => {
-    try {
-      // 改走 Rust 侧 restart_app 命令(杀 node 后端+app.restart()),绕开 process 插件在 remote
-      // 上下文(http://127.0.0.1:<port>)的 ACL 门控——原 plugin-process 的 relaunch() 在端口
-      // fallback 出白名单时被 ACL 拒、又被 catch 静默吞掉 = 用户"点重启没反应"的根因。
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('restart_app');
-    } catch (e) {
-      // 不再静默吞:真失败时把错误 + 手动兜底告诉用户(更新其实已下载安装,手动重开即完成)。
-      confirmDialog('自动重启失败：' + String(e?.message || e) + '\n\n更新其实已下载安装,请手动完全退出 App(Cmd+Q)再重新打开即可完成更新。', { confirmText: '知道了' });
-    }
-  };
-
-  const startDownload = async () => {
-    if (!asset) return;
-    setDl({ status: 'downloading', percent: 0, received: 0, total: asset.size || 0 });
-    try {
-      const r = await fetch('/api/download-update', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: asset.url, filename: asset.name }),
-      });
-      // CJ-1:成功路径是 NDJSON 流(逐行 progress/done/error);早期校验失败仍是普通 JSON。
-      const ct = r.headers.get('content-type') || '';
-      if (!r.ok || !ct.includes('ndjson')) {
-        const d = await r.json().catch(() => ({}));
-        setDl({ status: 'err', message: d.error || `HTTP ${r.status}` });
-        return;
-      }
-      const reader = r.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '', final = null;
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
-          if (!line) continue;
-          let ev; try { ev = JSON.parse(line); } catch { continue; }
-          if (ev.type === 'progress') {
-            const pct = ev.total > 0 ? Math.min(100, Math.round((ev.received / ev.total) * 100)) : 0;
-            setDl({ status: 'downloading', percent: pct, received: ev.received, total: ev.total });
-          } else if (ev.type === 'done') final = { status: 'done', path: ev.path, platform: ev.platform };
-          else if (ev.type === 'error') final = { status: 'err', message: ev.error };
-        }
-      }
-      setDl(final || { status: 'err', message: '下载中断' });
-    } catch (e) {
-      setDl({ status: 'err', message: e.message || '网络错误' });
-    }
-  };
+  const startDownload = () => startGuiDownload(asset);
 
   // 本机 bot 版硬 gate:localBuild=true 的构建含 gitignored 的 bots.local.js 与本地签名,
   // 公开更新包都没有。app 内任何下载/覆盖都会丢 bot + 丢 FDA(用户曾误点公开版覆盖 →
@@ -1103,7 +988,7 @@ function UpdateAvailable({ state }) {
             onClick={startDownload}
             disabled={dl.status === 'downloading'}
             className="px-3 py-1.5 text-[12px] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
-            title={`将下载 ${asset.name} 到 ~/Downloads 并自动启动安装`}
+            title={`将下载 ${asset.name} 到${state.serverPlatform === 'win32' ? '下载目录' : ' ~/Downloads '}并自动启动安装`}
           >
             {dl.status === 'downloading' ? (
               <>
@@ -1194,27 +1079,18 @@ function UpdateAvailable({ state }) {
 }
 
 function UpdateChecker() {
-  // status: idle(只显示版本) | checking | ok(有最新版本信息) | err
-  const [state, setState] = useState({ status: 'idle', currentVersion: null });
+  // r252:改接共享 updateStore，避免关闭设置面板导致检查结果与下载状态清零。
+  const guiInfo = useUpdateStore((s) => s.guiInfo);
+  const guiCheckStatus = useUpdateStore((s) => s.guiCheckStatus);
+  const guiCheckError = useUpdateStore((s) => s.guiCheckError);
+  const fetchGuiVersionOnly = useUpdateStore((s) => s.fetchGuiVersionOnly);
+  const check = useUpdateStore((s) => s.checkGuiUpdate);
+  const state = { ...(guiInfo || {}), status: guiCheckStatus, message: guiCheckError };
 
-  // 进面板时只读当前版本(避免每次开设置都打 GitHub API);用户点按钮才真比对。
+  // 进面板时只读当前版本(避免每次开设置都打 GitHub API);已有检测/下载态时完整保留。
   useEffect(() => {
-    fetch('/api/version-check').then((r) => r.json()).then((d) => {
-      setState((s) => ({ ...s, currentVersion: d.currentVersion }));
-    }).catch(() => {});
-  }, []);
-
-  const check = async () => {
-    setState((s) => ({ ...s, status: 'checking' }));
-    try {
-      const r = await fetch('/api/version-check');
-      const d = await r.json();
-      if (d.error) setState({ status: 'err', currentVersion: d.currentVersion, message: d.error });
-      else setState({ status: 'ok', ...d });
-    } catch (e) {
-      setState((s) => ({ ...s, status: 'err', message: e.message || '网络错误' }));
-    }
-  };
+    fetchGuiVersionOnly();
+  }, [fetchGuiVersionOnly]);
 
   return (
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 space-y-2">
@@ -1277,326 +1153,57 @@ function UpdateChecker() {
   );
 }
 
-// 安装方式中文标签(检测结果 method → 展示名)。brew 版本滞后,不作为切换目标。
-const METHOD_LABEL = { npm: 'npm', native: '官方安装器', brew: 'Homebrew(版本滞后)', unknown: '未知' };
-
 function CcUpdater() {
-  // status: idle | checking | ok | err ; updating: false | true
-  const [state, setState] = useState({ status: 'idle' });
-  const [updating, setUpdating] = useState(false);
-  // r34-⑥:updating 是本面板的通用忙标志(switchActive / pauseOverride / 安装都置真),
-  // 拿它当"更新进程在跑"用会让取消按钮乱现乱隐。更新流单独一个标志。
-  const [updateRunning, setUpdateRunning] = useState(false);
-  const [result, setResult] = useState(null);
-  const [logLines, setLogLines] = useState([]);   // CN-2 更新实时日志
-  const [installs, setInstalls] = useState(null); // 机器上检测到的所有 claude 安装(null=未加载)
-  // R8-2:手动指定的 claude 路径已失效(文件没了,resolver 静默回落中)。{ override } | null。
-  const [overrideDead, setOverrideDead] = useState(null);
-  // r12-①b:暂停中的手动指定({ path } | null)与扫描触发的自动恢复提示。
-  const [overridePaused, setOverridePaused] = useState(null);
-  const [restoredNote, setRestoredNote] = useState(null);
-  // 「重新选择」动作滚动到下方安装切换区
+  // r252:改接应用级共享 updateStore，卸载设置面板不再丢进度/日志或重发流请求。
+  const ccInfo = useUpdateStore((s) => s.ccInfo);
+  const ccCheckStatus = useUpdateStore((s) => s.ccCheckStatus);
+  const ccLoadError = useUpdateStore((s) => s.ccLoadError);
+  const updating = useUpdateStore((s) => s.ccBusy);
+  const updateRunning = useUpdateStore((s) => s.ccRunning);
+  const result = useUpdateStore((s) => s.ccResult);
+  const logLines = useUpdateStore((s) => s.ccLogLines);
+  const installs = useUpdateStore((s) => s.ccInstalls);
+  const overrideDead = useUpdateStore((s) => s.ccOverrideDead);
+  const overridePaused = useUpdateStore((s) => s.ccOverridePaused);
+  const restoredNote = useUpdateStore((s) => s.ccRestoredNote);
+  const channel = useUpdateStore((s) => s.ccChannel);
+  const channelExplicit = useUpdateStore((s) => s.ccChannelExplicit);
+  const channelNote = useUpdateStore((s) => s.ccChannelNote);
+
+  const loadCcVersion = useUpdateStore((s) => s.loadCcVersion);
+  const check = useUpdateStore((s) => s.checkCcUpdate);
+  const loadInstalls = useUpdateStore((s) => s.loadCcInstalls);
+  const loadCcChannel = useUpdateStore((s) => s.loadCcChannel);
+  const pickChannel = useUpdateStore((s) => s.pickCcChannel);
+  const switchActive = useUpdateStore((s) => s.switchCcActive);
+  const pauseOverride = useUpdateStore((s) => s.pauseCcOverride);
+  const doUpdate = useUpdateStore((s) => s.startCcUpdate);
+  const doUpdateCancel = useUpdateStore((s) => s.cancelCcUpdate);
+  const doUpdateTerminal = useUpdateStore((s) => s.startCcUpdateTerminal);
+  const doInstall = useUpdateStore((s) => s.installCc);
+  const reconcileCcUpdate = useUpdateStore((s) => s.reconcileCcUpdate);
+
+  const state = { ...(ccInfo || {}), status: ccCheckStatus, loadError: ccLoadError };
   const installListRef = useRef(null);
-
-  const loadInstalls = async () => {
-    try {
-      const d = await (await fetch('/api/claude-installs')).json();
-      setInstalls(d.installs || []);
-      setOverrideDead(d.overrideDead ? { override: d.override || '' } : null); // 旧后端无字段 → 不渲染横幅
-      setOverridePaused(d.overridePaused ? { path: d.overridePausedPath || '' } : null);
-      if (d.overrideRestored) setRestoredNote(d.overrideRestoredPath || '');
-    }
-    catch { setInstalls([]); }
-  };
-
-  // r12-①b:暂停指定(可恢复)——不丢用户钉选,重装探测健康后服务端自动回钉。
-  const pauseOverride = async () => {
-    setUpdating(true);
-    try {
-      const r = await fetch('/api/claude-active', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pause: true }),
-      });
-      if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || 'HTTP ' + r.status); }
-      await loadInstalls();
-      await check();
-    } catch (e) {
-      setResult({ ok: false, error: e.message || '暂停失败' });
-    }
-    setUpdating(false);
-  };
+  const [manualPath, setManualPath] = useState('');
 
   useEffect(() => {
-    // 30s 超时兜底:后端已异步化不阻塞,但 claude-version-check 仍会 await npm registry 拉最新版
-    // (墙内慢/无代理可能久等)。原来 `.catch(()=>{})` 吞掉失败 → state 停在初始 idle → 永久"加载中"
-    // 且无报错(用户实报)。超时/失败置 loadError,渲染出"点重试",不再静默卡死。
-    fetch('/api/claude-version-check', { signal: AbortSignal.timeout(30000) }).then((r) => r.json()).then((d) => {
-      // 已装但查询出错(如 npm registry 失败)时标 err 让错误可见;未装时走安装按钮分支。
-      // BI-3: 挂载时已拿到 hasUpdate/latestVersion,直接置 ok 让"一键更新"按钮立即显示,
-      // 不再要求用户先点"检查更新"(更新弹窗"前往更新"落到设置页即见一键更新)。
-      setState({ status: d.installed === false ? 'idle' : (d.error ? 'err' : 'ok'), ...d });
-    }).catch(() => setState((s) => ({ ...s, loadError: true })));
-    // 不论是否检测到安装都拉安装列表:原生/npm 切换按钮常驻,未装态也要能显示"未安装"。
+    loadCcVersion();
     loadInstalls();
-  }, []);
+    loadCcChannel();
+    reconcileCcUpdate();
+  }, [loadCcVersion, loadInstalls, loadCcChannel, reconcileCcUpdate]);
 
-  const [manualPath, setManualPath] = useState('');
-  // 切换 GUI 用哪个 claude(不重装)。path 空串=回到自动优先级。切完重刷列表 + 版本徽章。
-  // 复用于手动指定路径:PUT /api/claude-active 已校验 existsSync(不存在返回 400),
-  // 写入 override 后 resolver 立即改用它 → 检测转"已安装"。检测够不到的安装位的唯一出口。
-  const switchActive = async (path) => {
-    setUpdating(true);
-    try {
-      const r = await fetch('/api/claude-active', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }),
-      });
-      if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || 'HTTP ' + r.status); }
-      await loadInstalls();
-      await check();
-    } catch (e) {
-      setResult({ ok: false, error: e.message || '切换失败' });
-    }
-    setUpdating(false);
-  };
-
-  const check = async () => {
-    setState((s) => ({ ...s, status: 'checking' }));
-    try {
-      const d = await (await fetch('/api/claude-version-check')).json();
-      setState({ status: d.error ? 'err' : 'ok', ...d });
-    } catch (e) {
-      setState((s) => ({ ...s, status: 'err', error: e.message || '网络错误' }));
-    }
-    // 检查更新同时重扫安装列表(此前只在挂载时扫一次 → 终端里刚装完 npm 版,
-    // 点"检查更新"版本变了但切换区不出现,用户报告的"没有切换按钮"根因)。
-    loadInstalls();
-  };
-
-  // 常驻的「原生版/npm 版」按钮:点击时先重扫安装列表(覆盖刚在终端装完、挂载时
-  // 快照还没有它的场景),该方式已装→直接切换;未装→走安装流程(确认后开终端)。
+  // 常驻的「原生版/npm 版」按钮:点击时先重扫安装列表,该方式已装→直接切换;未装→走安装流程。
   const clickMethod = async (m) => {
-    setUpdating(true);
+    useUpdateStore.setState({ ccBusy: true });
     let fresh = Array.isArray(installs) ? installs : [];
     try { fresh = (await (await fetch('/api/claude-installs')).json()).installs || []; } catch {}
-    setInstalls(fresh);
-    setUpdating(false);
-    // R8-1 补齐:broken 壳包不算"已装"(切过去 spawn 必废,服务端也会 400 拒绝)——
-    // 点方式卡走安装流程重装修复,是坏壳包用户的正确出口。
+    useUpdateStore.setState((s) => ({ ccInstalls: fresh, ccBusy: s.ccRunning }));
     const list = fresh.filter((i) => i.method === m && !i.broken);
-    if (list.find((i) => i.active)) return;                    // 已是当前使用
+    if (list.find((i) => i.active)) return;
     if (list.length > 0) { await switchActive(list[0].path); return; }
     await doInstall(m, state.installed !== false);
-  };
-
-  // CN-2:在 GUI 内更新并实时显示进度(流式 NDJSON),不用开外部终端。
-  const doUpdate = async () => {
-    // r26-C1:跨渠道(显式 npm 渠道 × 非 npm 安装)先明示再确认 —— 裸跑会把更新
-    // 写进 npm 前缀的另一份安装,PATH 里先生效的仍是当前安装(假成功)。
-    if (state.crossChannel) {
-      if (!(await confirmDialog(`你选择的更新渠道(npm)与当前安装方式(${METHOD_LABEL[state.method] || state.method || '未知'})不一致:将安装到 npm 全局前缀,与当前安装是两份;PATH 里先生效的仍是当前安装(更新后这里显示的版本可能不变)。\n更新将安装 npm 渠道的最新版,该版本号可能与上方显示的版本号不同(上方比对的是当前安装所属渠道)。\n建议先把更新渠道改回「跟随安装方式」。\n更新期间请勿在 GUI 内发消息(Windows 会重新锁住 claude.exe,导致覆盖失败)。仍要继续吗?`))) return;
-      setUpdating(true); setResult(null); setLogLines([]);
-      return doUpdateStream({ allowCrossChannel: true });
-    }
-    const cmd = state.updateCommand || 'claude upgrade';
-    if (!(await confirmDialog(`将在应用内运行【${cmd}】更新 Claude Code 到 v${state.latestVersion}（安装方式：${state.method || '未知'}），进度实时显示在下方。\n更新在后台进行:关掉这个面板不会中断,回来还能接着看进度。\n更新期间请勿在 GUI 内发消息(Windows 会重新锁住 claude.exe,导致覆盖失败)。\n（墙内需已开系统代理;若卡住可点"改用终端"。）确定继续?`))) return;
-    setUpdating(true); setResult(null); setLogLines([]);
-    return doUpdateStream();
-  };
-
-  // r62:更新任务状态 → UI 的唯一落点(挂载对账与断流续看后的对账共用,别各写一份)。
-  const applyUpdateStatus = (d) => {
-    if (!d) return;
-    // 判官r62-P2③:对账拿到 done 也要熄更新红点(断流续看后这条路径概率升高)。
-    if (d.status === 'done') { setResult({ ok: true, done: true }); try { window.dispatchEvent(new Event('cgui:recheck-updates')); } catch { /* 非窗口环境 */ } }
-    else if (d.status === 'error' && d.error) setResult({ ok: false, error: d.error });
-    if (d.restored?.path) setRestoredNote(d.restored.path);
-  };
-
-  // r62:断流自动续看的次数上限(防 attach 也一断就重连的死循环)。
-  // 口径=【每轮更新总额】:成功续上不回充,只在用户新发起一轮更新时归零——是刻意取舍不是 bug
-  // (15s 心跳已消除主要断因,3 次总额只兜极端网络)。
-  const UPDATE_STREAM_MAX_RECONNECT = 3;
-  const reconnectRef = useRef(0);
-
-  // r13-p2-21:流消费单独成函数 —— 首次发起与「重开面板续看」共用同一条链路。
-  // r22-③:attach=true 走【只续看、绝不 spawn】的 /attach 入口。原来两者都打 /stream
-  // (会启动安装的那个),而这个参数根本没人读 —— 更新恰好在 GET /status 与这次 POST
-  // 之间跑完,用户只是打开设置面板就静默起了一次全局安装,毫无确认。
-  const doUpdateStream = async ({ attach = false, allowCrossChannel = false } = {}) => {
-    setUpdateRunning(true);
-    if (!attach) reconnectRef.current = 0; // 新一轮更新,重连额度归零
-    let sawFinal = false; // 本条流是否给出了结论(done/error)
-    try {
-      // r26-C1:跨渠道确认回执随请求体下发;服务端无回执的裸调用一律拒绝(409/error 帧)。
-      const r = await fetch(attach ? '/api/claude-update/attach' : '/api/claude-update/stream', allowCrossChannel
-        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowCrossChannel: true }) }
-        : { method: 'POST' });
-      if (!r.ok || !r.body) throw new Error('HTTP ' + r.status);
-      const reader = r.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split('\n'); buf = lines.pop() || '';
-        for (const ln of lines) {
-          if (!ln.trim()) continue;
-          let ev; try { ev = JSON.parse(ln); } catch { continue; }
-          if (ev.type === 'log') setLogLines((p) => [...p.slice(-200), ev.line]);
-          else if (ev.type === 'start') setLogLines((p) => [...p, `$ ${ev.command}`]);
-          else if (ev.type === 'error') { sawFinal = true; setResult({ ok: false, error: ev.error }); }
-          // r12-①c:更新流尾的自动回钉回执 → 日志一行 + 顶部回执横幅 + 刷新安装列表。
-          else if (ev.type === 'override-restored') {
-            setLogLines((p) => [...p, `✓ 已自动恢复你的手动指定:${ev.path}${ev.version ? ` (v${ev.version})` : ''}`]);
-            setRestoredNote(ev.path || '');
-            loadInstalls();
-          }
-          else if (ev.type === 'done') {
-            sawFinal = true;
-            // r34-③:done 无条件覆盖 result —— 取消/兜底超时刚推的 error(含恢复指引)
-            // 会被「命令退出码 null」盖掉。服务端已在 done 帧带上 error,优先用它。
-            setResult(ev.code === 0
-              ? { ok: true, done: true }
-              : { ok: false, error: ev.error || `命令退出码 ${ev.code}（见下方日志)` });
-            // 更新成功后让顶栏红色「更新」按钮立刻重查并熄灭(原来要重启 GUI 才消)。
-            if (ev.code === 0) window.dispatchEvent(new CustomEvent('cgui:recheck-updates'));
-          }
-        }
-      }
-      // r62:attach 流没给结论(更新已完成退出、服务端已回 idle)→ 走既有对账拿结果,
-      // 否则用户停在"正在更新"永远等不到回执。
-      if (attach && !sawFinal) {
-        try { applyUpdateStatus(await (await fetch('/api/claude-update/status')).json()); } catch {}
-      }
-    } catch (e) {
-      // r62:断流 ≠ 更新失败。WKWebView 约 60s 无活动就掐断请求,而原生安装器下大包时
-      // 长时间零输出 —— 用户看到「更新失败:Load failed」,实际更新照常跑完并成功。
-      // 进程归服务端持有,先自动改走【只续看、绝不 spawn】的 attach 通道对账,连不上
-      // 3 次才认输报错(「改用终端更新」兜底照旧)。
-      if (reconnectRef.current < UPDATE_STREAM_MAX_RECONNECT) {
-        reconnectRef.current += 1;
-        setLogLines((p) => [...p, `连接中断,正在续看更新进度…(第 ${reconnectRef.current}/${UPDATE_STREAM_MAX_RECONNECT} 次)`]);
-        return doUpdateStream({ attach: true });
-      }
-      setResult({ ok: false, error: e.message || '请求失败' });
-    }
-    setUpdating(false);
-    setUpdateRunning(false);
-  };
-
-  // r34-①:更新不再有 8 分钟自动强杀(强杀落在「旧包已删、新包没解压完」的窗口会直接
-  // 毁掉安装)。代价是必须给用户一个显式的终止口 —— 服务端 cancel 端点本来就在,只是
-  // 一直没有入口。确认文案必须说清"取消可能留下半成品",否则用户点完不知道要重跑一次。
-  const doUpdateCancel = async () => {
-    if (!(await confirmDialog('终止正在进行的更新?\n下载/解压到一半被终止可能留下半成品安装(claude 暂时不可用),重新运行一次更新即可补齐。', { danger: true }))) return;
-    try {
-      const d = await (await fetch('/api/claude-update/cancel', { method: 'POST' })).json();
-      // r34-②:回执要读 —— 服务端可能根本没在跑(cancelled:false),或进程还没起
-      // (deferred:true,取消已记下、spawn 前兑现)。以前一律当"已终止"是在撒谎。
-      if (!d?.cancelled) setResult({ ok: false, error: '没有正在进行的更新(可能已经结束)。' });
-      else if (d.deferred) setLogLines((p) => [...p, '已记下取消:更新进程尚未启动,将在启动前中止(不会有半成品)。']);
-    } catch (e) { setResult({ ok: false, error: e.message || '终止请求失败' }); }
-  };
-
-  // 兜底:headless 卡住(如 npm -g 需 sudo)时改用外部终端。
-  const doUpdateTerminal = async () => {
-    setUpdating(true); setResult(null);
-    try { setResult(await (await fetch('/api/claude-update', { method: 'POST' })).json()); }
-    catch (e) { setResult({ ok: false, error: e.message || '请求失败' }); }
-    setUpdating(false);
-  };
-
-  // 装后自动重扫:安装在外部终端跑,GUI 不知道何时完成 → 每 5s 重扫安装列表(最长 3 分钟),
-  // 一旦目标方式出现就自动切换过去 + 刷新版本徽章,用户装完回来"已经好了"。
-  const pollRef = useRef(null);
-  useEffect(() => () => { if (pollRef.current) clearInterval(pollRef.current); }, []);
-  const pollForInstall = (method) => {
-    if (pollRef.current) clearInterval(pollRef.current);
-    let tries = 0;
-    pollRef.current = setInterval(async () => {
-      if (++tries > 36) { clearInterval(pollRef.current); pollRef.current = null; return; }
-      let list = [];
-      try { list = (await (await fetch('/api/claude-installs')).json()).installs || []; } catch { return; }
-      // broken 壳包不算装完(postinstall 半途而废的残骸也会被扫到),等真二进制落地
-      const hit = list.find((i) => i.method === method && !i.broken);
-      if (!hit) return;
-      clearInterval(pollRef.current); pollRef.current = null;
-      setInstalls(list);
-      if (!hit.active) await switchActive(hit.path); else await check();
-      setResult({ ok: true, installedMethod: method });
-    }, 5000);
-  };
-
-  // r13-p2-20:更新渠道(auto 跟随安装方式 / npm / native)。镜像源用户 npm 通常更快
-  // (实测 cdn.npmmirror 2.2MB/s vs 原生二进制源经代理 1.0MB/s),故不再一律导向原生。
-  const [channel, setChannel] = useState(null); // 生效渠道(未选过=跟随安装方式)
-  // r26-C5:显式选择(null=跟随)。选中态按 explicit 画 —— 跟随是真实可选状态,
-  // 选过 npm/native 后还能切回来(原来一旦选过就永远回不去)。
-  const [channelExplicit, setChannelExplicit] = useState(null);
-  useEffect(() => {
-    fetch('/api/claude-update-channel').then((r) => r.json())
-      .then((d) => {
-        if (d?.channel) setChannel(d.channel);
-        setChannelExplicit(d?.explicit ?? null);
-      }).catch(() => {});
-  }, []);
-  // r13-p2-21:更新已改服务端后台任务 —— 挂载时对账,若还在跑就自动续看(不用重点),
-  // 若已结束则直接展示结果与日志(关面板期间完成的也看得到)。
-  useEffect(() => {
-    let cancelled = false;
-    fetch('/api/claude-update/status').then((r) => r.json()).then((d) => {
-      if (cancelled || !d) return;
-      if (Array.isArray(d.log) && d.log.length) setLogLines(d.log.slice(-200));
-      if (d.running) { setUpdating(true); doUpdateStream({ attach: true }); return; }
-      applyUpdateStatus(d);
-    }).catch(() => {});
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // r36-②:选渠道 = 服务端同时把 GUI 使用的 claude 钉到该渠道的安装;该渠道未安装时
-  // 回执 channelInstallMissing,此处如实提示(不静默,否则用户以为已切过去)。
-  const [channelNote, setChannelNote] = useState('');
-  const pickChannel = async (ch) => {
-    setChannelExplicit(ch); // ch=null → 跟随安装方式(r26-C5)
-    setChannelNote('');
-    try {
-      const d = await (await fetch('/api/claude-update-channel', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel: ch }),
-      })).json();
-      if (d?.channelInstallMissing) {
-        setChannelNote(`本机未检测到${ch === 'npm' ? ' npm ' : '原生'}渠道的 claude 安装,继续使用当前安装。若需切换,请在下方安装列表选择或以该方式安装。`);
-      }
-      check(); // 命令随渠道变,重新取一次展示
-      loadInstalls(); // 钉选可能已变更,刷新"当前使用"标记
-    } catch {}
-  };
-
-  const doInstall = async (method = 'npm', isSwitch = false) => {
-    // npm:需 Node ≥ 20(此 GUI 后端就是 node 跑的,故本机必有),认 HTTP_PROXY 代理、终端有进度。
-    // native:官方安装器,自包含不依赖 node,从 claude.ai 拉。
-    // isSwitch:已装状态下换一种安装方式(复用同一安装端点,以目标方式重装、接管 claude 命令)。
-    const label = method === 'npm'
-      ? 'npm install -g @anthropic-ai/claude-code --allow-scripts=@anthropic-ai/claude-code(需 Node ≥ 20)'
-      : '官方安装器(irm claude.ai/install.ps1 | iex / curl claude.ai/install.sh | bash)';
-    const msg = isSwitch
-      ? `将打开终端以【${label}】重新安装 Claude Code,把安装方式从「${METHOD_LABEL[state.method] || state.method || '未知'}」切换为「${METHOD_LABEL[method]}」。\n安装需联网访问 npm / claude.ai —— 墙内请先开代理(Clash 等开启系统代理)。\n完成后回来点"检查更新"重新识别;若仍显示旧方式,是 PATH 里旧安装更靠前所致(旧的不会被自动删除)。确定继续?`
-      : `将打开终端运行【${label}】安装 Claude Code。\n安装需联网访问 npm / claude.ai —— 墙内请先开代理(Clash 等开启系统代理)。\n请在弹出的终端里查看进度,完成后回来点"检查更新"。确定继续?`;
-    if (!(await confirmDialog(msg))) return;
-    setUpdating(true); setResult(null);
-    try {
-      const d = await (await fetch('/api/claude-install', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ method }),
-      })).json();
-      setResult(d);
-      if (d.ok) pollForInstall(method); // 装完自动检测到并切换,不用手点"检查更新"
-    } catch (e) {
-      setResult({ ok: false, error: e.message || '请求失败' });
-    }
-    setUpdating(false);
   };
 
   return (
@@ -1609,6 +1216,7 @@ function CcUpdater() {
           <div className="text-[14px] font-mono text-ink mt-0.5">
             {state.installed === false ? '未安装'
               : state.currentVersion ? `v${state.currentVersion}`
+              : (state.updating || updateRunning) ? '更新中…'
               : state.loadError
                 ? <button onClick={check} className="text-[12px] text-error hover:underline font-body">检测超时,点重试</button>
                 : '加载中…'}
@@ -1678,7 +1286,12 @@ function CcUpdater() {
         </>
       )}
       {state.status === 'ok' && (
-        state.hasUpdate ? (
+        (state.updating || updateRunning) ? (
+          <div className="text-[12px] text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 flex items-center gap-1.5">
+            <RefreshCw size={12} className="animate-spin shrink-0" />
+            <span>Claude Code 正在后台更新中…</span>
+          </div>
+        ) : state.hasUpdate ? (
           <div className="text-[12px] bg-amber-50 border border-amber-200 text-amber-900 rounded p-2.5 space-y-2">
             <div className="flex items-center gap-1.5">
               <span>Claude Code 新版:</span><b className="font-mono">v{state.latestVersion}</b>

@@ -109,7 +109,9 @@ try {
   assert.match(env, /item\?\.overridePaused && !item\?\.overrideDead/, 't3b: overridePaused 恢复横幅');
   assert.match(env, /立即恢复/, 't3b: 立即恢复按钮');
   assert.match(env, /改钉当前回落安装/, 't3b: 不自动改钉,一键按钮代替');
-  const sp = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8');
+  const sp = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8')
+    + '\n'
+    + readFileSync(new URL('../../client/src/stores/updateStore.js', import.meta.url), 'utf8');
   assert.match(sp, /暂停指定\(可恢复\)/, 't3b: SettingsPanel 同语义');
   assert.match(sp, /body: JSON\.stringify\(\{ pause: true \}\)/, 't3b: SettingsPanel pause 接线');
   assert.match(sp, /overridePaused && !overrideDead/, 't3b: SettingsPanel 恢复横幅');

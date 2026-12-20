@@ -1,0 +1,683 @@
+import { create } from 'zustand';
+
+// r62:断流自动续看的次数上限(防 attach 也一断就重连的死循环)。
+// 口径=【每轮更新总额】:成功续上不回充,只在用户新发起一轮更新时归零——是刻意取舍不是 bug
+// (15s 心跳已消除主要断因,3 次总额只兜极端网络)。
+export const UPDATE_STREAM_MAX_RECONNECT = 3;
+
+// 安装方式中文标签(检测结果 method → 展示名)。brew 版本滞后,不作为切换目标。
+export const METHOD_LABEL = {
+  npm: 'npm',
+  native: '官方安装器',
+  brew: 'Homebrew(版本滞后)',
+  unknown: '未知',
+};
+
+// 自动选当前平台对应的安装包资产。
+// 优先用 serverPlatform(后端 process.platform)— Tauri WebView2/WKWebView 的
+// navigator.userAgent 在某些版本被改写过,光靠前端 UA 容易 miss。serverPlatform
+// 是 Node 报告的 'darwin' / 'win32' / 'linux',绝对可靠。
+export function pickAssetForPlatform(assets, serverPlatform) {
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+  let platform = serverPlatform;
+  if (!platform && typeof navigator !== 'undefined') {
+    const ua = (navigator.userAgent || '').toLowerCase();
+    if (ua.includes('mac')) platform = 'darwin';
+    else if (ua.includes('windows') || (navigator.platform || '').toLowerCase().includes('win')) platform = 'win32';
+  }
+  if (platform === 'darwin') return assets.find((a) => /\.dmg$/i.test(a.name)) || null;
+  if (platform === 'win32') {
+    return assets.find((a) => /x64-setup\.exe$/i.test(a.name))
+      || assets.find((a) => /\.exe$/i.test(a.name))
+      || assets.find((a) => /\.msi$/i.test(a.name)) || null;
+  }
+  return null;
+}
+
+// 把 serverPlatform + asset 文件名翻译成人类可读的"目标系统"标签,
+// 让按钮文字明确告知用户下载的是哪个平台版本(避免 Intel Mac 用户误装 ARM 包等)。
+export function describeAssetTarget(asset, serverPlatform) {
+  if (!asset) return null;
+  const name = (asset.name || '').toLowerCase();
+  if (serverPlatform === 'darwin' || /\.dmg$/.test(name)) {
+    if (name.includes('aarch64') || name.includes('arm64')) return 'Mac · Apple Silicon (M 芯片)';
+    if (name.includes('x86_64') || name.includes('x64')) return 'Mac · Intel';
+    return 'Mac';
+  }
+  if (serverPlatform === 'win32' || /\.(exe|msi)$/.test(name)) {
+    const installer = /\.msi$/.test(name) ? 'MSI 安装包' : '安装程序';
+    if (name.includes('x64')) return `Windows · x64 · ${installer}`;
+    if (name.includes('arm64')) return `Windows · ARM64 · ${installer}`;
+    return `Windows · ${installer}`;
+  }
+  if (serverPlatform === 'linux') return 'Linux';
+  return null;
+}
+
+// 运行时外部依赖适配层：默认指向真实浏览器/Tauri 实现；支持依赖注入以便 Node 单测。
+const defaultAdapters = {
+  fetch: (...args) => globalThis.fetch(...args),
+  confirmDialog: async (message, opts) => {
+    const { confirmDialog } = await import('../utils/confirmDialog.jsx');
+    return confirmDialog(message, opts);
+  },
+  checkTauriUpdate: async (opts) => {
+    // 动态 import:浏览器环境没有 Tauri IPC,静态 import 会在非 Tauri 下直接崩。
+    const { check } = await import('@tauri-apps/plugin-updater');
+    return check(opts);
+  },
+  invokeTauri: async (cmd, args) => {
+    // 改走 Rust 侧 restart_app 命令(杀 node 后端+app.restart()),绕开 process 插件在 remote
+    // 上下文(http://127.0.0.1:<port>)的 ACL 门控。
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke(cmd, args);
+  },
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  reconnectBackoffMs: 500,
+};
+
+let _adapters = { ...defaultAdapters };
+
+export function setUpdateStoreAdapters(overrides = null) {
+  _adapters = overrides ? { ...defaultAdapters, ...overrides } : { ...defaultAdapters };
+}
+
+// 模块级单飞状态：确保流式消费/重连/对账/安装轮询与任何组件挂载生命周期彻底解耦。
+let _ccStreamInFlight = false;
+let _reconcilePromise = null;
+const reconnectRef = { current: 0 };
+let _installPollTimer = null;
+
+function dispatchRecheckUpdates() {
+  try {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cgui:recheck-updates'));
+    }
+  } catch { /* 非窗口环境 */ }
+}
+
+const initialState = {
+  // CC-GUI 更新状态
+  guiInfo: null,
+  guiCheckStatus: 'idle', // idle | checking | ok | err
+  guiCheckError: null,
+  guiAu: { status: 'idle' }, // idle | checking | downloading | ready | none | fallback
+  guiDl: { status: 'idle' }, // idle | downloading | done | err
+
+  // Claude Code CLI 更新状态
+  ccInfo: null,
+  ccCheckStatus: 'idle', // idle | checking | ok | err
+  ccLoadError: false,
+  ccRunning: false,
+  ccBusy: false,
+  ccResult: null,
+  ccLogLines: [],
+  ccRestoredNote: null,
+  ccInstalls: null,
+  ccOverrideDead: null,
+  ccOverridePaused: null,
+  ccChannel: null,
+  ccChannelExplicit: null,
+  ccChannelNote: '',
+
+  // 角标已完成/失败提示手动关闭标记
+  cornerDismissed: false,
+};
+
+export const useUpdateStore = create((set, get) => {
+  const applyUpdateStatus = (d) => {
+    if (!d) return;
+    // 判官r62-P2③:对账拿到 done 也要熄更新红点(断流续看后这条路径概率升高)。
+    if (d.status === 'done') {
+      set({ ccResult: { ok: true, done: true }, cornerDismissed: false });
+      dispatchRecheckUpdates();
+    } else if (d.status === 'error' && d.error) {
+      set({ ccResult: { ok: false, error: d.error }, cornerDismissed: false });
+    }
+    if (d.restored?.path) set({ ccRestoredNote: d.restored.path });
+  };
+
+  const pollForInstall = (method) => {
+    if (_installPollTimer) clearInterval(_installPollTimer);
+    let tries = 0;
+    _installPollTimer = setInterval(async () => {
+      if (++tries > 36) {
+        clearInterval(_installPollTimer);
+        _installPollTimer = null;
+        return;
+      }
+      let list = [];
+      try {
+        list = (await (await _adapters.fetch('/api/claude-installs')).json()).installs || [];
+      } catch { return; }
+      const hit = list.find((i) => i.method === method && !i.broken);
+      if (!hit) return;
+      clearInterval(_installPollTimer);
+      _installPollTimer = null;
+      set({ ccInstalls: list });
+      if (!hit.active) await get().switchCcActive(hit.path);
+      else await get().checkCcUpdate();
+      set({ ccResult: { ok: true, installedMethod: method }, cornerDismissed: false });
+    }, 5000);
+  };
+
+  // r13-p2-21 / r22-③ / r252:应用级单飞流消费 —— 首次发起与「续看」共用同一条链路。
+  const doUpdateStream = async ({ attach = false, allowCrossChannel = false, _reconnecting = false } = {}) => {
+    if (_ccStreamInFlight && !_reconnecting) return;
+    _ccStreamInFlight = true;
+    set({ ccRunning: true, ccBusy: true, cornerDismissed: false });
+    if (!attach) reconnectRef.current = 0; // 新一轮更新,重连额度归零
+    let sawFinal = false; // 本条流是否给出了结论(done/error)
+    let handoffReconnect = false;
+    try {
+      // r26-C1:跨渠道确认回执随请求体下发;服务端无回执的裸调用一律拒绝(409/error 帧)。
+      const r = await _adapters.fetch(
+        attach ? '/api/claude-update/attach' : '/api/claude-update/stream',
+        allowCrossChannel
+          ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowCrossChannel: true }) }
+          : { method: 'POST' },
+      );
+      if (!r.ok || !r.body) throw new Error('HTTP ' + r.status);
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const ln of lines) {
+          if (!ln.trim()) continue;
+          let ev;
+          try { ev = JSON.parse(ln); } catch { continue; }
+          if (ev.type === 'log') {
+            set((s) => ({ ccLogLines: [...s.ccLogLines.slice(-200), ev.line] }));
+          } else if (ev.type === 'start') {
+            set((s) => ({
+              ccLogLines: ev.attached && !_reconnecting
+                ? [`$ ${ev.command}`]
+                : [...s.ccLogLines, `$ ${ev.command}`],
+            }));
+          } else if (ev.type === 'error') {
+            sawFinal = true;
+            set({ ccResult: { ok: false, error: ev.error }, cornerDismissed: false });
+          } else if (ev.type === 'override-restored') {
+            set((s) => ({
+              ccLogLines: [...s.ccLogLines, `✓ 已自动恢复你的手动指定:${ev.path}${ev.version ? ` (v${ev.version})` : ''}`],
+              ccRestoredNote: ev.path || '',
+            }));
+            get().loadCcInstalls();
+          } else if (ev.type === 'done') {
+            sawFinal = true;
+            // r34-③:done 无条件覆盖 result —— 服务端已在 done 帧带上 error,优先用它。
+            set({
+              ccResult: ev.code === 0
+                ? { ok: true, done: true }
+                : { ok: false, error: ev.error || `命令退出码 ${ev.code}（见下方日志)` },
+              cornerDismissed: false,
+            });
+            // 更新成功后立刻重查并更新角标与版本信息。
+            if (ev.code === 0) dispatchRecheckUpdates();
+          }
+        }
+      }
+      // r62/r252:无论是否 attach，流没给终态结论(!sawFinal)均走既有 /status 对账；
+      // 对账若发现服务端仍在运行且未超重连上限，退避后自动 attach 续看。
+      if (!sawFinal) {
+        try {
+          const d = await (await _adapters.fetch('/api/claude-update/status')).json();
+          if (d?.running === true && reconnectRef.current < UPDATE_STREAM_MAX_RECONNECT) {
+            reconnectRef.current += 1;
+            set((s) => ({
+              ccLogLines: [...s.ccLogLines, `连接中断,正在续看更新进度…(第 ${reconnectRef.current}/${UPDATE_STREAM_MAX_RECONNECT} 次)`],
+            }));
+            if (_adapters.reconnectBackoffMs > 0) await _adapters.sleep(_adapters.reconnectBackoffMs);
+            handoffReconnect = true;
+            return doUpdateStream({ attach: true, _reconnecting: true });
+          }
+          applyUpdateStatus(d);
+        } catch {}
+      }
+    } catch (e) {
+      // r62:断流 ≠ 更新失败。先自动改走【只续看、绝不 spawn】的 attach 通道对账,连不上 3 次才认输报错。
+      if (reconnectRef.current < UPDATE_STREAM_MAX_RECONNECT) {
+        reconnectRef.current += 1;
+        set((s) => ({
+          ccLogLines: [...s.ccLogLines, `连接中断,正在续看更新进度…(第 ${reconnectRef.current}/${UPDATE_STREAM_MAX_RECONNECT} 次)`],
+        }));
+        if (_adapters.reconnectBackoffMs > 0) await _adapters.sleep(_adapters.reconnectBackoffMs);
+        handoffReconnect = true;
+        return doUpdateStream({ attach: true, _reconnecting: true });
+      }
+      set({ ccResult: { ok: false, error: e.message || '请求失败' }, cornerDismissed: false });
+    } finally {
+      if (!handoffReconnect) {
+        _ccStreamInFlight = false;
+        set({ ccBusy: false, ccRunning: false });
+      }
+    }
+  };
+
+  return {
+    ...initialState,
+
+    applyUpdateStatus,
+    doUpdateStream,
+
+    syncPollResults: ({ guiData, ccData } = {}) => {
+      const patch = {};
+      if (guiData && typeof guiData === 'object') {
+        patch.guiInfo = guiData;
+        if (guiData.error) {
+          if (get().guiCheckStatus !== 'ok') {
+            patch.guiCheckStatus = 'err';
+            patch.guiCheckError = guiData.error;
+          }
+        } else {
+          patch.guiCheckStatus = 'ok';
+          patch.guiCheckError = null;
+        }
+      }
+      if (ccData && typeof ccData === 'object') {
+        patch.ccInfo = ccData;
+        patch.ccLoadError = false;
+        patch.ccCheckStatus = ccData.installed === false ? 'idle' : (ccData.error ? 'err' : 'ok');
+      }
+      if (Object.keys(patch).length > 0) set(patch);
+    },
+
+    fetchGuiVersionOnly: async () => {
+      try {
+        const d = await (await _adapters.fetch('/api/version-check')).json();
+        set((s) => {
+          if (s.guiCheckStatus === 'ok' || s.guiAu.status !== 'idle' || s.guiDl.status !== 'idle') {
+            return { guiInfo: { ...(s.guiInfo || {}), ...d } };
+          }
+          return { guiInfo: { ...(s.guiInfo || {}), currentVersion: d.currentVersion } };
+        });
+      } catch {}
+    },
+
+    checkGuiUpdate: async () => {
+      set({ guiCheckStatus: 'checking', guiCheckError: null });
+      try {
+        const r = await _adapters.fetch('/api/version-check');
+        const d = await r.json();
+        if (d.error) {
+          set((s) => ({
+            guiCheckStatus: 'err',
+            guiCheckError: d.error,
+            guiInfo: { ...(s.guiInfo || {}), currentVersion: d.currentVersion ?? s.guiInfo?.currentVersion ?? null },
+          }));
+        } else {
+          set({ guiCheckStatus: 'ok', guiCheckError: null, guiInfo: d });
+        }
+      } catch (e) {
+        set({ guiCheckStatus: 'err', guiCheckError: e.message || '网络错误' });
+      }
+    },
+
+    startGuiAutoUpdate: async () => {
+      const { guiAu, guiInfo } = get();
+      if (guiAu.status === 'checking' || guiAu.status === 'downloading') return;
+      if (!guiInfo || guiInfo.localBuild === true) return;
+      set({ guiAu: { status: 'checking' }, cornerDismissed: false });
+      try {
+        const update = await _adapters.checkTauriUpdate({
+          ...(guiInfo?.proxy ? { proxy: guiInfo.proxy } : {}),
+          timeout: 30000,
+        });
+        if (!update) {
+          set({ guiAu: { status: 'none' } });
+          return;
+        }
+        let received = 0;
+        let total = 0;
+        set({ guiAu: { status: 'downloading', percent: 0, received: 0, total: 0 } });
+        await update.downloadAndInstall((ev) => {
+          if (ev.event === 'Started') {
+            total = ev.data.contentLength || 0;
+          } else if (ev.event === 'Progress') {
+            received += ev.data.chunkLength || 0;
+            const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0;
+            set({ guiAu: { status: 'downloading', percent: pct, received, total } });
+          } else if (ev.event === 'Finished') {
+            set({ guiAu: { status: 'downloading', percent: 100, received, total } });
+          }
+        });
+        set({ guiAu: { status: 'ready' }, cornerDismissed: false });
+      } catch (e) {
+        console.warn('[updater] 自动更新失败,回落手动下载流:', e);
+        set({
+          guiAu: { status: 'fallback', message: String(e?.message || e || '').slice(0, 200) },
+          cornerDismissed: false,
+        });
+      }
+    },
+
+    startGuiDownload: async (assetArg) => {
+      const { guiDl, guiInfo } = get();
+      if (guiDl.status === 'downloading') return;
+      if (!guiInfo || guiInfo.localBuild === true) return;
+      const asset = assetArg || pickAssetForPlatform(guiInfo?.assets, guiInfo?.serverPlatform);
+      if (!asset) return;
+      set({
+        guiDl: { status: 'downloading', percent: 0, received: 0, total: asset.size || 0 },
+        cornerDismissed: false,
+      });
+      try {
+        const r = await _adapters.fetch('/api/download-update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: asset.url, filename: asset.name }),
+        });
+        const ct = r.headers.get('content-type') || '';
+        if (!r.ok || !ct.includes('ndjson')) {
+          const d = await r.json().catch(() => ({}));
+          set({ guiDl: { status: 'err', message: d.error || `HTTP ${r.status}` }, cornerDismissed: false });
+          return;
+        }
+        const reader = r.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        let final = null;
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) continue;
+            let ev;
+            try { ev = JSON.parse(line); } catch { continue; }
+            if (ev.type === 'progress') {
+              const pct = ev.total > 0 ? Math.min(100, Math.round((ev.received / ev.total) * 100)) : 0;
+              set({ guiDl: { status: 'downloading', percent: pct, received: ev.received, total: ev.total } });
+            } else if (ev.type === 'done') {
+              final = { status: 'done', path: ev.path, platform: ev.platform };
+            } else if (ev.type === 'error') {
+              final = { status: 'err', message: ev.error };
+            }
+          }
+        }
+        set({ guiDl: final || { status: 'err', message: '下载中断' }, cornerDismissed: false });
+      } catch (e) {
+        set({ guiDl: { status: 'err', message: e.message || '网络错误' }, cornerDismissed: false });
+      }
+    },
+
+    restartGuiApp: async () => {
+      const blockMsg = 'Claude Code 正在更新中，请等更新完成后再重启，避免中断导致 claude 路径失效。';
+      if (get().ccRunning) {
+        await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
+        return false;
+      }
+      // r252:服务端兜底核查（防止断流放弃、刷新窗口或另一端发起 CLI 更新时误重启杀掉半截更新）。
+      try {
+        const opts = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? { signal: AbortSignal.timeout(1500) }
+          : undefined;
+        const d = await (await _adapters.fetch('/api/claude-update/status', opts)).json();
+        if (d?.running === true) {
+          get().reconcileCcUpdate();
+          await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
+          return false;
+        }
+      } catch {}
+      try {
+        await _adapters.invokeTauri('restart_app');
+        return true;
+      } catch (e) {
+        const quitHint = get().guiInfo?.serverPlatform === 'win32'
+          ? '请手动完全退出 CC-GUI 再重新打开即可完成更新。'
+          : '请手动完全退出 App(Cmd+Q)再重新打开即可完成更新。';
+        await _adapters.confirmDialog(
+          '自动重启失败：' + String(e?.message || e) + `\n\n更新其实已下载安装，${quitHint}`,
+          { confirmText: '知道了' },
+        );
+        return false;
+      }
+    },
+
+    loadCcVersion: async () => {
+      try {
+        const opts = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? { signal: AbortSignal.timeout(30000) }
+          : undefined;
+        const d = await (await _adapters.fetch('/api/claude-version-check', opts)).json();
+        set({
+          ccInfo: d,
+          ccLoadError: false,
+          ccCheckStatus: d.installed === false ? 'idle' : (d.error ? 'err' : 'ok'),
+        });
+      } catch {
+        set({ ccLoadError: true });
+      }
+    },
+
+    checkCcUpdate: async () => {
+      set({ ccCheckStatus: 'checking', ccLoadError: false });
+      try {
+        const d = await (await _adapters.fetch('/api/claude-version-check')).json();
+        set({
+          ccInfo: d,
+          ccCheckStatus: d.error ? 'err' : 'ok',
+        });
+      } catch (e) {
+        set((s) => ({
+          ccCheckStatus: 'err',
+          ccInfo: { ...(s.ccInfo || {}), error: e.message || '网络错误' },
+        }));
+      }
+      get().loadCcInstalls();
+    },
+
+    loadCcInstalls: async () => {
+      try {
+        const d = await (await _adapters.fetch('/api/claude-installs')).json();
+        set((s) => ({
+          ccInstalls: d.installs || [],
+          ccOverrideDead: d.overrideDead ? { override: d.override || '' } : null,
+          ccOverridePaused: d.overridePaused ? { path: d.overridePausedPath || '' } : null,
+          ...(d.overrideRestored ? { ccRestoredNote: d.overrideRestoredPath || '' } : { ccRestoredNote: s.ccRestoredNote }),
+        }));
+      } catch {
+        set({ ccInstalls: [] });
+      }
+    },
+
+    loadCcChannel: async () => {
+      try {
+        const d = await (await _adapters.fetch('/api/claude-update-channel')).json();
+        set((s) => ({
+          ccChannel: d?.channel || s.ccChannel,
+          ccChannelExplicit: d?.explicit ?? null,
+        }));
+      } catch {}
+    },
+
+    pickCcChannel: async (ch) => {
+      set({ ccChannelExplicit: ch, ccChannelNote: '' });
+      try {
+        const d = await (await _adapters.fetch('/api/claude-update-channel', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channel: ch }),
+        })).json();
+        if (d?.channelInstallMissing) {
+          set({
+            ccChannelNote: `本机未检测到${ch === 'npm' ? ' npm ' : '原生'}渠道的 claude 安装,继续使用当前安装。若需切换,请在下方安装列表选择或以该方式安装。`,
+          });
+        }
+        get().checkCcUpdate();
+        get().loadCcInstalls();
+      } catch {}
+    },
+
+    switchCcActive: async (path) => {
+      set({ ccBusy: true });
+      try {
+        const r = await _adapters.fetch('/api/claude-active', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path }),
+        });
+        if (!r.ok) {
+          const d = await r.json().catch(() => ({}));
+          throw new Error(d.error || 'HTTP ' + r.status);
+        }
+        await get().loadCcInstalls();
+        await get().checkCcUpdate();
+      } catch (e) {
+        set({ ccResult: { ok: false, error: e.message || '切换失败' } });
+      }
+      if (!get().ccRunning) set({ ccBusy: false });
+    },
+
+    pauseCcOverride: async () => {
+      set({ ccBusy: true });
+      try {
+        const r = await _adapters.fetch('/api/claude-active', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pause: true }),
+        });
+        if (!r.ok) {
+          const d = await r.json().catch(() => ({}));
+          throw new Error(d.error || 'HTTP ' + r.status);
+        }
+        await get().loadCcInstalls();
+        await get().checkCcUpdate();
+      } catch (e) {
+        set({ ccResult: { ok: false, error: e.message || '暂停失败' } });
+      }
+      if (!get().ccRunning) set({ ccBusy: false });
+    },
+
+    startCcUpdate: async () => {
+      if (get().ccRunning || _ccStreamInFlight) return;
+      const state = get().ccInfo || {};
+      // r26-C1:跨渠道(显式 npm 渠道 × 非 npm 安装)先明示再确认 —— 裸跑会把更新
+      // 写进 npm 前缀的另一份安装,PATH 里先生效的仍是当前安装(假成功)。
+      if (state.crossChannel) {
+        if (!(await _adapters.confirmDialog(`你选择的更新渠道(npm)与当前安装方式(${METHOD_LABEL[state.method] || state.method || '未知'})不一致:将安装到 npm 全局前缀,与当前安装是两份;PATH 里先生效的仍是当前安装(更新后这里显示的版本可能不变)。\n更新将安装 npm 渠道的最新版,该版本号可能与上方显示的版本号不同(上方比对的是当前安装所属渠道)。\n建议先把更新渠道改回「跟随安装方式」。\n更新期间请勿在 GUI 内发消息(Windows 会重新锁住 claude.exe,导致覆盖失败)。仍要继续吗?`))) return;
+        if (get().ccRunning || _ccStreamInFlight) return;
+        set({ ccBusy: true, ccResult: null, ccLogLines: [], cornerDismissed: false });
+        return doUpdateStream({ allowCrossChannel: true });
+      }
+      const cmd = state.updateCommand || 'claude upgrade';
+      if (!(await _adapters.confirmDialog(`将在应用内运行【${cmd}】更新 Claude Code 到 v${state.latestVersion}（安装方式：${state.method || '未知'}），进度实时显示在下方。\n更新在后台进行:关掉这个面板不会中断,回来还能接着看进度。\n更新期间请勿在 GUI 内发消息(Windows 会重新锁住 claude.exe,导致覆盖失败)。\n（墙内需已开系统代理;若卡住可点"改用终端"。）确定继续?`))) return;
+      if (get().ccRunning || _ccStreamInFlight) return;
+      set({ ccBusy: true, ccResult: null, ccLogLines: [], cornerDismissed: false });
+      return doUpdateStream();
+    },
+
+    cancelCcUpdate: async () => {
+      if (!(await _adapters.confirmDialog('终止正在进行的更新?\n下载/解压到一半被终止可能留下半成品安装(claude 暂时不可用),重新运行一次更新即可补齐。', { danger: true }))) return;
+      try {
+        const d = await (await _adapters.fetch('/api/claude-update/cancel', { method: 'POST' })).json();
+        if (!d?.cancelled) {
+          set({ ccResult: { ok: false, error: '没有正在进行的更新(可能已经结束)。' } });
+        } else if (d.deferred) {
+          set((s) => ({
+            ccLogLines: [...s.ccLogLines, '已记下取消:更新进程尚未启动,将在启动前中止(不会有半成品)。'],
+          }));
+        }
+      } catch (e) {
+        set({ ccResult: { ok: false, error: e.message || '终止请求失败' } });
+      }
+    },
+
+    startCcUpdateTerminal: async () => {
+      set({ ccBusy: true, ccResult: null, cornerDismissed: false });
+      try {
+        const d = await (await _adapters.fetch('/api/claude-update', { method: 'POST' })).json();
+        set({ ccResult: d });
+      } catch (e) {
+        set({ ccResult: { ok: false, error: e.message || '请求失败' } });
+      }
+      if (!get().ccRunning) set({ ccBusy: false });
+    },
+
+    installCc: async (method = 'npm', isSwitch = false) => {
+      const state = get().ccInfo || {};
+      const label = method === 'npm'
+        ? 'npm install -g @anthropic-ai/claude-code --allow-scripts=@anthropic-ai/claude-code(需 Node ≥ 20)'
+        : '官方安装器(irm claude.ai/install.ps1 | iex / curl claude.ai/install.sh | bash)';
+      const msg = isSwitch
+        ? `将打开终端以【${label}】重新安装 Claude Code,把安装方式从「${METHOD_LABEL[state.method] || state.method || '未知'}」切换为「${METHOD_LABEL[method]}」。\n安装需联网访问 npm / claude.ai —— 墙内请先开代理(Clash 等开启系统代理)。\n完成后回来点"检查更新"重新识别;若仍显示旧方式,是 PATH 里旧安装更靠前所致(旧的不会被自动删除)。确定继续?`
+        : `将打开终端运行【${label}】安装 Claude Code。\n安装需联网访问 npm / claude.ai —— 墙内请先开代理(Clash 等开启系统代理)。\n请在弹出的终端里查看进度,完成后回来点"检查更新"。确定继续?`;
+      if (!(await _adapters.confirmDialog(msg))) return;
+      set({ ccBusy: true, ccResult: null, cornerDismissed: false });
+      try {
+        const d = await (await _adapters.fetch('/api/claude-install', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ method }),
+        })).json();
+        set({ ccResult: d });
+        if (d.ok) pollForInstall(method);
+      } catch (e) {
+        set({ ccResult: { ok: false, error: e.message || '请求失败' } });
+      }
+      if (!get().ccRunning) set({ ccBusy: false });
+    },
+
+    reconcileCcUpdate: () => {
+      if (_ccStreamInFlight) return Promise.resolve();
+      if (_reconcilePromise) return _reconcilePromise;
+      _reconcilePromise = (async () => {
+        try {
+          const d = await (await _adapters.fetch('/api/claude-update/status')).json();
+          // r252:await 期间若已由 startCcUpdate 启动新一轮更新流，立即放弃旧对账，避免覆盖新日志/结果。
+          if (!d || _ccStreamInFlight) return;
+          if (d.running) {
+            set({ ccBusy: true, cornerDismissed: false });
+            doUpdateStream({ attach: true });
+            return;
+          }
+          if (Array.isArray(d.log) && d.log.length) {
+            set({ ccLogLines: d.log.slice(-200) });
+          }
+          applyUpdateStatus(d);
+        } catch {} finally {
+          _reconcilePromise = null;
+        }
+      })();
+      return _reconcilePromise;
+    },
+
+    dismissCornerFinished: () => {
+      const { guiDl, guiAu } = get();
+      const patch = { cornerDismissed: true, ccResult: null };
+      if (guiDl.status === 'done' || guiDl.status === 'err') patch.guiDl = { status: 'idle' };
+      if (guiAu.status === 'fallback' || guiAu.status === 'none') patch.guiAu = { status: 'idle' };
+      set(patch);
+    },
+
+    resetForTests: () => {
+      _ccStreamInFlight = false;
+      _reconcilePromise = null;
+      reconnectRef.current = 0;
+      if (_installPollTimer) {
+        clearInterval(_installPollTimer);
+        _installPollTimer = null;
+      }
+      set({ ...initialState });
+    },
+  };
+});
+
+// 顶层具名导出，便于组件、App.jsx 与单测直接调用。
+export const startGuiAutoUpdate = () => useUpdateStore.getState().startGuiAutoUpdate();
+export const startGuiDownload = (asset) => useUpdateStore.getState().startGuiDownload(asset);
+export const restartGuiApp = () => useUpdateStore.getState().restartGuiApp();
+export const doUpdateStream = (opts) => useUpdateStore.getState().doUpdateStream(opts);
+export const startCcUpdate = () => useUpdateStore.getState().startCcUpdate();
+export const cancelCcUpdate = () => useUpdateStore.getState().cancelCcUpdate();
+export const reconcileCcUpdate = () => useUpdateStore.getState().reconcileCcUpdate();
+export const syncPollResults = (payload) => useUpdateStore.getState().syncPollResults(payload);
+export const dismissCornerFinished = () => useUpdateStore.getState().dismissCornerFinished();
