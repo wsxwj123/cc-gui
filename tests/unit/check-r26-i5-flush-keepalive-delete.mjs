@@ -30,7 +30,9 @@ assert.ok(!/keepalive/.test(normal[0]), 't3: 正常路径不需要 keepalive(页
 const sessions = readFileSync(new URL('../../server/routes/sessions.js', import.meta.url), 'utf8');
 const delRoute = sessions.match(/router\.delete\('\/sessions\/:sessionId'[\s\S]*?\n\}\);/);
 assert.ok(delRoute, 't4: DELETE 会话路由应存在');
-assert.match(delRoute[0], /await closePersistentForSession\(req\.params\.sessionId\)/, 't4: 服务端删除前必须停该会话进程(分支一前提)');
+// R228-SEC-1: 路由入口将 req.params.sessionId 统一转小写为 sid，停进程传小写 sid
+assert.match(delRoute[0], /const sid = req\.params\.sessionId\.toLowerCase\(\);/, 't4: DELETE 路由入口必须将 sessionId 转小写为 sid');
+assert.match(delRoute[0], /await closePersistentForSession\(sid\)/, 't4: 服务端删除前必须停该会话进程(分支一前提)');
 const unlinkIdx = delRoute[0].indexOf('await unlink(file)');
 const closeIdx = delRoute[0].indexOf('await closePersistentForSession');
 assert.ok(closeIdx > -1 && unlinkIdx > -1 && closeIdx < unlinkIdx, 't4: 停进程必须先于 unlink(防残余进程复活已删 jsonl)');
