@@ -288,7 +288,58 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.479">v0.2.479</a></b>(2026-12-20)· 新增 5 条 · 修复 1 条 · 优化 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.480">v0.2.480</a></b>(2026-12-20)· 优化 3 条 · 修复 4 条</summary>
+
+**优化**
+
+<details><summary>分屏比例均分与右侧面板联动</summary>
+
+多窗格分屏改为按比例权重伸缩，切换分屏数自动等宽均分；展开右侧功能面板时各分屏同步等比收窄，不再将最右侧分屏裁切遮挡；拖动分屏分隔条仅调整相邻两格比例，双击分隔条一键恢复均分。
+
+</details>
+
+<details><summary>权限模式与思考强度迁回输入框</summary>
+
+将「权限模式」与「思考强度」从顶栏移回每个会话输入框与新会话首页输入框底部工具行，窄分屏自动缩为图标不溢出，使用指引步骤顺序同步更新。
+
+</details>
+
+<details><summary>MCP 批准行展示启动命令</summary>
+
+工作区 `.mcp.json` 服务器批准行在按钮下方展示该服务器的 `command` 与 `args`，批准前即可核对将执行的命令。
+
+</details>
+
+**修复**
+
+<details><summary>每轮输出速率（`tok/s`）串值与耗时失真</summary>
+
+修复重接会话时内存速率缓存覆写历史多轮导致全显同一速率的问题，优先按磁盘回合自身耗时独立计算；服务端同回合多条 `turn_duration` 改为累加、真实耗时覆盖推算值，并排除工具结果时间戳对提问时间的污染。
+
+</details>
+
+<details><summary>子代理终态、未信任停止键与侧栏搜索命中</summary>
+
+子代理停止或后台失败后视图立即退出「工作中」并摘掉停止按钮；发送触发未信任工作区弹框等待选择期间点停止，立即取消本次发送并收起弹框；侧栏搜索命中页面打开后外部新建工作区的会话时自动重取列表并打开。
+
+</details>
+
+<details><summary>代理心跳与 MCP 子命令钩子</summary>
+
+OpenAI 转换代理不再把空负载 `data:` 心跳计入解析失败，流式解析失败达上限改写 SSE 错误事件；后端调用 `claude` MCP 子命令在个人设置含钩子或外部命令时条件禁用个人钩子。
+
+</details>
+
+<details><summary>安全加固</summary>
+
+修复 `find -exec` 词间反斜杠续行与反引号紧贴绕过删除确认；工作区路径门禁命中登记目录名后核对登记完整路径，防止中文等有损目录名碰撞；改写会话与备份保留原文件权限（`0600`）；文件回退与删除会话统一小写化 `sessionId`；历史、删除与记忆接口 500 响应不再回显本机路径。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.479</b>(2026-12-20)· 新增 5 条 · 修复 1 条 · 优化 1 条</summary>
 
 **新增**
 
