@@ -2,6 +2,7 @@
 // 判定与写入都在服务端(GET / POST /api/workspace-trust);这里只负责问用户。判定接口出错时不拦界面,真正起进程时服务端仍会把关。
 let opener = null;
 let closer = null;
+let sendWaitingForTrust = 0;
 const listeners = new Set();
 
 /** WorkspaceTrustDialog 挂载时登记弹框函数:opener(info) → Promise<boolean>(true = 用户点了「信任」且写入成功)。 */
@@ -9,14 +10,18 @@ export function registerTrustDialogOpener(fn) {
   opener = fn;
   return () => { if (opener === fn) opener = null; };
 }
-/** WorkspaceTrustDialog 挂载时登记取消函数:返回 true 表示当时确有一个等待用户选择的信任框并已按「取消」关闭。 */
+/** WorkspaceTrustDialog 挂载时登记取消函数:返回 'cancelled'(确有一个等待选择的信任框并已按取消关闭) / 'busy'(正在写入信任记录) / 'none'(没有弹框)。 */
 export function registerTrustDialogCloser(fn) {
   closer = fn;
   return () => { if (closer === fn) closer = null; };
 }
-/** 发送后正等用户在信任框里选择(尚无命令行进程)时点停止:收起信任框并等同用户点了「取消」。无弹框或正在写入时返回 false。 */
+/** 发送后正等用户在信任框里选择(尚无命令行进程)时点停止:收起信任框并等同用户点了「取消」。返回 'cancelled' / 'busy' / 'none'。 */
 export function cancelWorkspaceTrustPrompt() {
-  try { return closer ? closer() === true : false; } catch { return false; }
+  if (sendWaitingForTrust <= 0) return 'none'; // 只管发送被拒后等信任的重发;其它入口打开的信任框不归停止键管
+  try {
+    const r = closer ? closer() : 'none';
+    return r === 'cancelled' || r === 'busy' ? r : 'none';
+  } catch { return 'none'; }
 }
 /** 信任状态变化(某个工作区刚被信任)时通知,参数为被信任的 cwd。返回取消订阅函数。 */
 export function onWorkspaceTrustChange(fn) {
@@ -70,6 +75,10 @@ export async function resendAfterWorkspaceTrust(first, cwd, resend) {
   let body = null;
   try { body = await first.clone().json(); } catch { return first; }
   if (body?.code !== 'WORKSPACE_NOT_TRUSTED') return first;
-  if (!(await ensureWorkspaceTrusted(cwd || body.trust?.directory))) return first;
+  sendWaitingForTrust += 1;
+  let ok = false;
+  try { ok = await ensureWorkspaceTrusted(cwd || body.trust?.directory); }
+  finally { sendWaitingForTrust -= 1; }
+  if (!ok) return first;
   return resend();
 }

@@ -9,9 +9,10 @@ export default function WorkspaceTrustDialog() {
   const [toast, setToast] = useState('');
   const cancelRef = useRef(null);
   const stateRef = useRef(null);
-  useEffect(() => { stateRef.current = state; }, [state]);
+  const putState = (next) => { stateRef.current = next; setState(next); };
   useEffect(() => registerTrustDialogOpener((info) => new Promise((resolve) => {
-    setState((prev) => { prev?.resolve(false); return { info, resolve, busy: false, error: '' }; });
+    stateRef.current?.resolve(false);
+    putState({ info, resolve, busy: false, error: '' });
   })), []);
   useEffect(() => { if (state) cancelRef.current?.focus(); }, [state?.info]);
   useEffect(() => {
@@ -19,17 +20,21 @@ export default function WorkspaceTrustDialog() {
     const t = setTimeout(() => setToast(''), 8000);
     return () => clearTimeout(t);
   }, [toast]);
-  const close = (value) => { setState((s) => { s?.resolve(value); return null; }); };
+  const close = (value) => {
+    const s = stateRef.current;
+    stateRef.current = null;
+    if (s) s.resolve(value);
+    setState(null);
+  };
   // r249-20:等待用户选择(非 busy)时可被输入框停止键取消——等同点「取消」:close(false) 让发送方按 403 收尾。
   const closer = () => {
     const s = stateRef.current;
-    if (!s || s.busy) return false;
+    if (!s) return 'none';
+    if (s.busy) return 'busy';
     close(false);
-    return true;
+    return 'cancelled';
   };
-  useEffect(() => {
-    return registerTrustDialogCloser(closer);
-  }, []);
+  useEffect(() => registerTrustDialogCloser(closer), []);
   useEffect(() => {
     if (!state) return undefined;
     const onKey = (e) => { if (e.key === 'Escape' && !state.busy) { e.preventDefault(); close(false); } };
@@ -38,8 +43,10 @@ export default function WorkspaceTrustDialog() {
   }, [state]);
 
   const onTrust = async () => {
-    const { info } = state;
-    setState((s) => (s ? { ...s, busy: true, error: '' } : s));
+    const cur = stateRef.current;
+    if (!cur) return;
+    const { info } = cur;
+    putState({ ...cur, busy: true, error: '' });
     let r = null;
     try { r = await postWorkspaceTrust(info.directory, info.root); } catch { /* 网络失败 */ }
     if (r?.ok) {
@@ -51,9 +58,14 @@ export default function WorkspaceTrustDialog() {
       // 根变了(比如刚在这里建了 git 仓库):按新的判定重新显示,请用户再确认一次
       const fresh = await fetchWorkspaceTrust(info.directory);
       if (fresh?.trusted) { close(true); return; }
-      if (fresh) { setState((s) => (s ? { ...s, info: fresh, busy: false, error: '信任范围已变化，请核对后重新确认。' } : s)); return; }
+      if (fresh) {
+        const latest = stateRef.current;
+        if (latest) putState({ ...latest, info: fresh, busy: false, error: '信任范围已变化，请核对后重新确认。' });
+        return;
+      }
     }
-    setState((s) => (s ? { ...s, busy: false, error: r?.body?.error || '信任没有写入，请重试。' } : s));
+    const latest = stateRef.current;
+    if (latest) putState({ ...latest, busy: false, error: r?.body?.error || '信任没有写入，请重试。' });
   };
 
   const info = state?.info;

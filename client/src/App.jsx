@@ -8888,7 +8888,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // (见 handleSend 里 killedRef 重置之后)。只认本窗格当前这一代流、发起后没切过会话的那次发送。
   const handleStop = useCallback(() => {
     // r249-20:发送后正等用户在「信任此工作区？」框里选择(尚无命令行进程在跑):点停止等同取消这次发送并收起信任框。
-    if (cancelWorkspaceTrustPrompt()) { setStopping(false); return; }
+    // 正在写入信任记录时吞掉这次停止(不关框、不记延迟停止记号,等写入结果);有真实进程时一律走原停止链路。
+    const _trust = (!activeProcRef.current && !backgroundPid) ? cancelWorkspaceTrustPrompt() : 'none';
+    if (_trust === 'cancelled') { setStopping(false); return; }
+    if (_trust === 'busy') return;
     const preStart = preStartStopRef.current;
     if (!activeProcRef.current && !backgroundPid && preStart
       && preStart.token === streamTurnTokenRef.current && preStart.switchCount === paneSwitchCountRef.current) {
