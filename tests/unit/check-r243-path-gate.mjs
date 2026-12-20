@@ -469,7 +469,7 @@ await check('R243-2 .cgui-meta.json 登记同样核对完整路径(记录带尾�
   fs.rmSync(path.join(d, '.cgui-meta.json'));
 });
 await check('R243-2 只有登记目录名、读不到完整路径(无 .cgui-meta.json 也无带 cwd 的会话记录)的家目录外目录 403', async () => {
-  const N = mk(path.join(TMP, 'norec'));
+  const N = mk(path.join(TMP, 'norec')); mk(path.join(N, 'sub'));
   register(N); // 仅建目录名,不写记录
   denied(await g(N), 403, 'OUTSIDE', M.outside);
   denied(await g(path.join(N, 'sub')), 403, 'OUTSIDE', M.outside);
