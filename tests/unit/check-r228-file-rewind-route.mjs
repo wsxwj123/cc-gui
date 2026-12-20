@@ -225,7 +225,9 @@ await check('公共约定·404 SESSION_NOT_FOUND:会话记录不在(三个接口
   assert.equal(liveCalls.length, 0);
 });
 
-await check('R228-SEC-1 编号大小写:大写编号的检查点列表与预演按同一小写会话处理(传给执行者的编号是小写)', async () => {
+await check('R228-SEC-1 编号大小写:大写编号的检查点列表、预演与真还原按同一小写会话处理(传给执行者的编号是小写)', async () => {
+  // 本机测试目录所在磁盘不区分大小写,文件层面大小写都能找到;真正的鉴别是「传给执行者的编号已是小写」
+  // (大小写敏感的磁盘上,按大写拼出的会话文件路径会找不到记录)。
   const s = session();
   const q = `?projectHash=${encodeURIComponent(PH)}`;
   const lower = await checkpoints(s.sid, q);
@@ -233,11 +235,22 @@ await check('R228-SEC-1 编号大小写:大写编号的检查点列表与预演�
   const upper = await checkpoints(s.sid.toUpperCase(), q);
   assert.equal(upper.status, 200, '大写编号也定位到同一份会话记录');
   assert.deepEqual(upper.body, lower.body, '大写与小写读到同一份检查点');
-  liveImpl = liveFake({ canRewind: true, filesChanged: [path.join(WS, 'b.txt')], insertions: 1, deletions: 0 });
+  const files = [path.join(WS, 'b.txt')];
+  liveImpl = liveFake({ canRewind: true, filesChanged: files, insertions: 1, deletions: 0 });
   const r = await rewind(s.sid.toUpperCase(), { messageUuid: s.U2, dryRun: true });
   assert.equal(r.status, 200, '大写编号预演 200');
   assert.equal(r.body.ok, true);
   assert.deepEqual(liveCalls, [[s.sid, s.U2, { dryRun: true, timeoutMs: 300 }]], '大写编号进到接口前已转小写');
+  // 真还原(共用入参解析):预演与还原两步传给执行者的编号都应是同一小写编号
+  liveCalls.splice(0);
+  liveImpl = liveFake({ canRewind: true, filesChanged: files, insertions: 1, deletions: 0 }, { canRewind: true, skippedLinks: 0 });
+  const real = await rewind(s.sid.toUpperCase(), { messageUuid: s.U2, dryRun: false, expectedHash: previewHashOf(files) });
+  assert.equal(real.status, 200, '大写编号真还原 200');
+  assert.deepEqual(real.body, { ok: true, restored: true, files, skippedLinks: 0 });
+  assert.deepEqual(liveCalls, [
+    [s.sid, s.U2, { dryRun: true, timeoutMs: 300 }],
+    [s.sid, s.U2, { dryRun: false, timeoutMs: 300 }],
+  ], '真还原的预演与还原传给执行者的编号都是小写');
 });
 
 await check('公共约定·404 MESSAGE_NOT_FOUND:编号合格但不在当前分支视图里(没有这条、旧分支)或不是用户提问(助手回复);不叫执行者', async () => {

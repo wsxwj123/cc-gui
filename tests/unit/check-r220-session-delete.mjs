@@ -205,12 +205,13 @@ try {
     eq(listTree(dRoute), without(before, sid), 'U5 两边都只少了记录文件与整个 <编号>/');
   }
 
-  // 另:大写 UUID 编号也删 <编号>/(UUID 形态不分大小写)
+  // 另:大写 UUID 编号也删 <编号>/(UUID 形态不分大小写)。R228-SEC-1 起入口统一按小写定位,夹具文件名按命令行习惯用小写,
+  // 这样在大小写敏感的磁盘上这条用例也成立(修复前在大小写敏感盘上按大写拼路径会找不到记录)。
   {
-    const hash = 'r220-upper'; const dir = join(PROJECTS, hash); const sid = randomUUID().toUpperCase();
+    const hash = 'r220-upper'; const dir = join(PROJECTS, hash); const sid = randomUUID();
     seedSession(dir, sid);
-    eq(await del(sid, hash), { status: 200, body: { deleted: true } }, '大写 UUID 删除成功');
-    eq(listTree(dir), [], '大写 UUID 的记录与附属目录都删了');
+    eq(await del(sid.toUpperCase(), hash), { status: 200, body: { deleted: true } }, '大写 UUID 请求删除成功');
+    eq(listTree(dir), [], '大写 UUID 请求的记录与附属目录都删了');
   }
 
   // R228-SEC-1:入口先把编号统一转小写再定位与清理——只有小写命名的记录与附属目录时,大写编号的请求也删得掉
