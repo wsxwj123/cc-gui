@@ -1,13 +1,16 @@
 #!/usr/bin/env node
-// R229-1 + R229-12 锁定测试:mcp.js 起的每个 claude 子命令都在命令行层禁用个人设置钩子
-// (--settings 前置参数,与 native-catalog.js 的 PROBE_SETTINGS 同源),且固定在 CC-GUI
-// 自有空目录(~/.claude-gui/native-catalog)起,不在后端当前目录起。
+// R229-1 + R229-12 锁定测试:mcp.js 起的 claude 子命令
+//   · 用户个人设置(~/.claude/settings.json)里有钩子或四个外部命令键时,在命令行层加前置
+//     `--settings <自有目录里的设置文件>`(内容与 native-catalog.js 的 PROBE_SETTINGS 同源),
+//     挡住 SessionEnd 等个人钩子与外部命令;
+//   · 个人设置里没有这些键时,子命令参数保持原样(不改动无关用户与既有夹具见到的 argv);
+//   · 所有调用都固定在 CC-GUI 自有空目录(~/.claude-gui/native-catalog)起,不在后端当前目录起。
 //
 // 全程隔离家目录:临时 HOME + PATH 首位放假 claude 脚本,记录每次调用的 cwd 与完整 argv,
 // 不读取、不写入真实家目录。运行:
 //   env -u CGUI_TAURI -u CGUI_ENABLE_LOCAL_ROUTES -u CGUI_DISABLE_FILE_WATCHER node tests/unit/check-r229-cli-settings.mjs
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, existsSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, existsSync, realpathSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +21,9 @@ const home = join(tmpRoot, 'home');
 const fakeBin = join(tmpRoot, 'bin');
 mkdirSync(home, { recursive: true });
 mkdirSync(fakeBin, { recursive: true });
+mkdirSync(join(home, '.claude'), { recursive: true });
 const logFile = join(tmpRoot, 'calls.log');
+const settingsFile = join(home, '.claude', 'settings.json');
 const fake = join(fakeBin, 'claude');
 // 假 claude:每次调用把 cwd 与每个参数逐行写入日志,自身不输出任何内容(列表解析为空即可)。
 writeFileSync(fake, [
@@ -36,6 +41,7 @@ writeFileSync(fake, [
   '',
 ].join('\n'));
 chmodSync(fake, 0o755);
+writeFileSync(logFile, '');
 
 process.env.HOME = home;
 process.env.USERPROFILE = home;
@@ -53,16 +59,18 @@ function readCalls() {
     if (line.startsWith('CALL ')) { cur = { cwd: line.slice(5), args: [] }; continue; }
     if (line.startsWith('ARG ') && cur) cur.args.push(line.slice(4));
   }
-  return recs;
+  return recs.filter((c) => c.args[0] !== '--version');
 }
+function resetLog() { writeFileSync(logFile, ''); }
+function setUserSettings(v) { writeFileSync(settingsFile, typeof v === 'string' ? v : JSON.stringify(v)); }
+function clearUserSettings() { try { unlinkSync(settingsFile); } catch {} }
 
 const express = (await import('express')).default;
 const mcpMod = await import('../../server/routes/mcp.js');
 const { PROBE_SETTINGS } = await import('../../server/services/native-catalog.js');
-const router = mcpMod.default;
 const app = express();
 app.use(express.json());
-app.use('/api', router);
+app.use('/api', mcpMod.default);
 const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
 const base = `http://127.0.0.1:${server.address().port}`;
 
@@ -74,22 +82,68 @@ async function check(name, fn) {
 }
 
 const EXPECTED = JSON.parse(JSON.stringify(PROBE_SETTINGS));
+const expectDir = () => realpathSync(join(home, '.claude-gui', 'native-catalog'));
+const probeFile = () => join(expectDir(), 'probe-settings.json');
+const findCall = (calls, ...tokens) => calls.find((c) => tokens.every((t) => c.args.includes(t)));
 
-console.log('\nR229-1 每个 claude 子命令都带前置 --settings(禁用钩子等)');
-
-await check('T1 GET /api/mcp?fresh=1 触发的 mcp list 与 plugin list 均带前置 --settings', async () => {
+async function freshList() {
   const r = await fetch(`${base}/api/mcp?fresh=1`);
-  assert.equal(r.status, 200, `HTTP ${r.status}`);
-  const calls = readCalls().filter((c) => c.args[0] !== '--version');
-  const list = calls.find((c) => c.args.includes('mcp') && c.args.includes('list'));
+  assert.equal(r.status, 200, `GET /api/mcp HTTP ${r.status}`);
+  await r.text();
+}
+
+console.log('\n无个人钩子/外部命令键时:参数保持原样(R229-12 cwd 固定)');
+
+await check('T0 GET /api/mcp?fresh=1 的 mcp list 与 plugin list 参数原样、cwd 为自有空目录', async () => {
+  clearUserSettings();
+  resetLog();
+  await freshList();
+  const calls = readCalls();
+  const list = findCall(calls, 'mcp', 'list');
   assert.ok(list, `未观察到 mcp list 调用,实际:${JSON.stringify(calls.map((c) => c.args))}`);
-  const plugin = calls.find((c) => c.args.includes('plugin') && c.args.includes('list'));
+  assert.deepEqual(list.args, ['mcp', 'list'], '无钩子时不得改动参数');
+  const plugin = findCall(calls, 'plugin', 'list');
   assert.ok(plugin, `未观察到 plugin list 调用,实际:${JSON.stringify(calls.map((c) => c.args))}`);
-  for (const c of [list, plugin]) {
-    assert.equal(c.args[0], '--settings', `--settings 必须是第一个参数(子命令之前),实际:${JSON.stringify(c.args.slice(0, 4))}`);
-    assert.deepEqual(JSON.parse(c.args[1]), EXPECTED, 'settings JSON 须与 PROBE_SETTINGS 一致');
-    assert.equal(c.args[2], c === list ? 'mcp' : 'plugin', '子命令须在 --settings 之后');
-  }
+  assert.deepEqual(plugin.args, ['plugin', 'list'], '无钩子时不得改动参数');
+  for (const c of [list, plugin]) assert.equal(realpathSync(c.cwd), expectDir(), `cwd 须为自有空目录,实际:${c.cwd}`);
+});
+
+await check('T0b 无钩子时 logout 与 mcp add 参数原样', async () => {
+  clearUserSettings();
+  resetLog();
+  const r1 = await fetch(`${base}/api/mcp/cgui-r229-plain/logout`, { method: 'POST' });
+  assert.equal(r1.status, 200, `logout HTTP ${r1.status}`);
+  const r2 = await fetch(`${base}/api/mcp`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'cgui-r229-plain', transport: 'http', url: 'https://example.invalid/mcp', scope: 'user' }),
+  });
+  assert.equal(r2.status, 200, `add HTTP ${r2.status}`);
+  const calls = readCalls();
+  const lo = findCall(calls, 'logout');
+  assert.ok(lo, '未观察到 logout 调用');
+  assert.deepEqual(lo.args, ['mcp', 'logout', 'cgui-r229-plain']);
+  const add = findCall(calls, 'add');
+  assert.ok(add, '未观察到 mcp add 调用');
+  assert.deepEqual(add.args.slice(0, 2), ['mcp', 'add']);
+  assert.ok(add.args.includes('cgui-r229-plain') && add.args.includes('https://example.invalid/mcp'), '原有参数须保留');
+  for (const c of [lo, add]) assert.equal(realpathSync(c.cwd), expectDir());
+});
+
+console.log('\n个人设置里有钩子或外部命令键时:前置 --settings <自有目录设置文件>');
+
+await check('T1 GET /api/mcp?fresh=1 的 mcp list 与 plugin list 带前置 --settings 文件路径', async () => {
+  setUserSettings({ hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: 'true' }] }] } });
+  resetLog();
+  await freshList();
+  const calls = readCalls();
+  const list = findCall(calls, 'mcp', 'list');
+  const plugin = findCall(calls, 'plugin', 'list');
+  assert.ok(list && plugin, `缺少调用:${JSON.stringify(calls.map((c) => c.args))}`);
+  assert.deepEqual(list.args, ['--settings', probeFile(), 'mcp', 'list'], '--settings 须在子命令之前并指向自有目录设置文件');
+  assert.deepEqual(plugin.args, ['--settings', probeFile(), 'plugin', 'list']);
+  assert.ok(existsSync(probeFile()), '设置文件须已写入自有目录');
+  assert.deepEqual(JSON.parse(readFileSync(probeFile(), 'utf-8')), EXPECTED, '设置文件内容须与 PROBE_SETTINGS 一致');
+  if (process.platform !== 'win32') assert.equal(statSync(probeFile()).mode & 0o777, 0o600, '设置文件权限须为 0600');
 });
 
 await check('T2 settings 至少禁用钩子并清空四个外部命令键', () => {
@@ -99,55 +153,75 @@ await check('T2 settings 至少禁用钩子并清空四个外部命令键', () =
   }
 });
 
-await check('T3 POST /api/mcp/:name/logout 走的 runClaude 也带前置 --settings', async () => {
-  const before = readCalls().length;
+await check('T3 有钩子时 logout(runClaude)带前置 --settings 文件路径', async () => {
+  setUserSettings({ hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: 'true' }] }] } });
+  resetLog();
   const r = await fetch(`${base}/api/mcp/cgui-r229-probe/logout`, { method: 'POST' });
   assert.equal(r.status, 200, `HTTP ${r.status}`);
-  const calls = readCalls().slice(before).filter((c) => c.args[0] !== '--version');
-  const lo = calls.find((c) => c.args.includes('logout'));
+  const lo = findCall(readCalls(), 'logout');
   assert.ok(lo, '未观察到 logout 调用');
-  assert.equal(lo.args[0], '--settings');
-  assert.deepEqual(JSON.parse(lo.args[1]), EXPECTED);
-  assert.deepEqual(lo.args.slice(2), ['mcp', 'logout', 'cgui-r229-probe']);
+  assert.deepEqual(lo.args, ['--settings', probeFile(), 'mcp', 'logout', 'cgui-r229-probe']);
 });
 
-console.log('\nR229-1 + R229-12 claude mcp add(runMcpAdd)同样带 --settings 且 cwd 固定');
-
-await check('T4 POST /api/mcp(添加 http 服务器)走的 runMcpAdd 带前置 --settings', async () => {
-  const before = readCalls().length;
+await check('T4 有钩子时 POST /api/mcp(runMcpAdd)带前置 --settings 文件路径', async () => {
+  setUserSettings({ hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: 'true' }] }] } });
+  resetLog();
   const r = await fetch(`${base}/api/mcp`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name: 'cgui-r229-probe', transport: 'http', url: 'https://example.invalid/mcp', scope: 'user' }),
   });
-  assert.equal(r.status, 200, `HTTP ${r.status}: ${await r.clone().text().catch(() => '')}`);
-  const calls = readCalls().slice(before).filter((c) => c.args[0] !== '--version');
-  const add = calls.find((c) => c.args.includes('mcp') && c.args.includes('add'));
-  assert.ok(add, `未观察到 mcp add 调用,实际:${JSON.stringify(calls.map((c) => c.args.slice(0, 4)))}`);
+  assert.equal(r.status, 200, `HTTP ${r.status}`);
+  const add = findCall(readCalls(), 'add');
+  assert.ok(add, `未观察到 mcp add 调用:${JSON.stringify(readCalls().map((c) => c.args.slice(0, 4)))}`);
   assert.equal(add.args[0], '--settings', `--settings 必须在子命令之前,实际:${JSON.stringify(add.args.slice(0, 4))}`);
-  assert.deepEqual(JSON.parse(add.args[1]), EXPECTED);
-  assert.equal(add.args[2], 'mcp');
-  assert.equal(add.args[3], 'add');
+  assert.equal(add.args[1], probeFile());
+  assert.deepEqual(add.args.slice(2, 4), ['mcp', 'add']);
   assert.ok(add.args.includes('cgui-r229-probe') && add.args.includes('https://example.invalid/mcp'), '原有参数须保留');
 });
 
-await check('T5 所有观察到的非 --version 调用都带同一前置 --settings 且 cwd 为自有空目录', () => {
-  const all = readCalls().filter((c) => c.args[0] !== '--version');
-  assert.ok(all.length >= 4, `调用次数过少:${all.length}`);
-  const expectDir = realpathSync(join(home, '.claude-gui', 'native-catalog'));
+await check('T5 有钩子时所有调用都带前置 --settings 且 cwd 为自有空目录', async () => {
+  const all = readCalls();
+  assert.ok(all.length >= 1);
   for (const c of all) {
-    assert.equal(c.args[0], '--settings', `有调用未带 --settings:${JSON.stringify(c.args.slice(0, 4))}`);
-    assert.deepEqual(JSON.parse(c.args[1]), EXPECTED);
-    assert.equal(realpathSync(c.cwd), expectDir, `cwd 须为自有空目录,实际:${c.cwd}`);
+    assert.deepEqual(c.args.slice(0, 2), ['--settings', probeFile()], `有调用未带 --settings:${JSON.stringify(c.args.slice(0, 4))}`);
+    assert.equal(realpathSync(c.cwd), expectDir(), `cwd 须为自有空目录,实际:${c.cwd}`);
   }
 });
 
-await check('T6 源码锚:mcp.js 仅两处 claudeCommand 调用,且都经同一前置参数 helper', () => {
+await check('T6 只配了外部命令键(apiKeyHelper)也加前置 --settings', async () => {
+  setUserSettings({ apiKeyHelper: '/bin/echo key' });
+  resetLog();
+  await freshList();
+  const list = findCall(readCalls(), 'mcp', 'list');
+  assert.ok(list, '未观察到 mcp list 调用');
+  assert.deepEqual(list.args, ['--settings', probeFile(), 'mcp', 'list']);
+});
+
+await check('T6b 个人设置解析失败按有风险处理(保守加 --settings)', async () => {
+  setUserSettings('{not json');
+  resetLog();
+  await freshList();
+  const list = findCall(readCalls(), 'mcp', 'list');
+  assert.ok(list, '未观察到 mcp list 调用');
+  assert.deepEqual(list.args, ['--settings', probeFile(), 'mcp', 'list']);
+});
+
+await check('T6c 无关设置或空 hooks 时参数保持原样', async () => {
+  setUserSettings({ model: 'x', hooks: {} });
+  resetLog();
+  await freshList();
+  const list = findCall(readCalls(), 'mcp', 'list');
+  assert.ok(list, '未观察到 mcp list 调用');
+  assert.deepEqual(list.args, ['mcp', 'list']);
+});
+
+await check('T7 源码锚:mcp.js 仅两处 claudeCommand 调用,且都经同一前置参数 helper', () => {
   const src = readFileSync(join(ROOT, 'server/routes/mcp.js'), 'utf-8');
   const hits = src.match(/claudeCommand\(/g) || [];
   assert.equal(hits.length, 2, `claudeCommand 调用应恰为 2 处,实际 ${hits.length}`);
-  assert.ok(!/claudeCommand\(\s*args\s*\)/.test(src), '不得再有未经前置参数的 claudeCommand(args)');
+  const viaHelper = src.match(/claudeCommand\(await withProbeSettings\(args\)\)/g) || [];
+  assert.equal(viaHelper.length, 2, `两处都须经 withProbeSettings,实际 ${viaHelper.length}`);
   assert.ok(/import\s*\{[^}]*\bPROBE_SETTINGS\b[^}]*\}\s*from\s*'\.\.\/services\/native-catalog\.js'/.test(src), '须从 native-catalog.js 引入 PROBE_SETTINGS');
-  assert.ok(src.includes("JSON.stringify(PROBE_SETTINGS)"), '须序列化 PROBE_SETTINGS 作为 --settings 值');
 });
 
 server.close();

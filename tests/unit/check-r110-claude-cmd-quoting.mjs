@@ -186,7 +186,7 @@ const read = (rel) => readFileSync(join(ROOT, rel), 'utf8');
 check('T11 claudeCommand 的 execFile 类消费者都把 opts 并进了选项', () => {
   for (const [rel, needle] of [
     // r229:mcp.js 在子命令前加 --settings 前置参数(经 withProbeSettings helper),仍须解构 opts 并并进 execFile。
-    ['server/routes/mcp.js', /const \{ file, args: fullArgs, opts: execOpts \} = claudeCommand\((?:withProbeSettings\(args\)|args)\);/],
+    ['server/routes/mcp.js', /const \{ file, args: fullArgs, opts: execOpts \} = claudeCommand\((?:await )?(?:withProbeSettings\(args\)|args)\);/],
     // (subscription-usage.js 已不是 claudeCommand 消费者 —— 它自起 CLI 的旧路径被 R28 合同删除,
     //  新形态见 T10c。若将来它重新自起 CLI,须按本检查的现成形态把 opts 并进 execFile/spawn 选项,
     //  并在这里补回 needle。)
