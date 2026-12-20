@@ -45,17 +45,17 @@ function makeHarness({ initialProjects, freshProjects, splitMode = false, active
   };
   const useStore = { getState: () => state };
   let fetchCount = 0;
-  let release = null;
+  const releases = [];
   const fetchProjects = () => {
     fetchCount += 1;
     calls.push(['fetchProjects']);
     if (deferred) {
       return new Promise((resolve) => {
-        release = () => {
+        releases.push(() => {
           if (fetchFails) { state.projects = []; resolve(); return; } // 与真实 store 失败分支一致:列表落空、不抛
           state.projects = freshProjects;
           resolve();
-        };
+        });
       });
     }
     return (async () => {
@@ -74,7 +74,8 @@ function makeHarness({ initialProjects, freshProjects, splitMode = false, active
     fn, calls, state,
     get fetchCount() { return fetchCount; },
     get query() { return state.searchQuery; },
-    releaseFetch() { assert.ok(release, '没有在飞的重取请求'); release(); },
+    pickSeqRef,
+    releaseFetch(i = 0) { assert.ok(releases[i], '没有第 ' + (i + 1) + ' 个在飞的重取请求'); releases[i](); },
   };
 }
 
@@ -171,6 +172,8 @@ await check('P6 重取在飞期间用户又点了已加载的命中:重取回来
   assert.deepEqual(opened, ['s-a'], '最终只打开后点的 B,A 的续体不得再切走');
   assert.ok(!h.calls.some((c) => c[0] === 'fetchMessages' && c[1] === 'sess-ext'), '不得为 A 拉消息');
   assert.ok(!h.calls.some((c) => c[0] === 'setSelectedProject' && c[1].hash === tmp), '不得选中 A 的工作区');
+  assert.ok(!h.calls.some((c) => c[0] === 'ensureProjectExpanded' && c[1] === tmp), '不得展开 A 的工作区');
+  assert.ok(!h.calls.some((c) => c[0] === 'fetchSessionsForPanel' && c[1] === tmp), '不得刷新 A 的工作区列表');
   assert.equal(h.query, '', '搜索词保持清空');
 });
 
@@ -185,6 +188,50 @@ await check('P7 重取在飞期间用户清空了搜索(Esc/点 X):重取回来�
   assert.ok(!names(h.calls).includes('setSelectedSession') && !names(h.calls).includes('setActiveTabSession'), '取消后不得切会话');
   assert.ok(!names(h.calls).includes('fetchMessages'), '取消后不得拉消息');
   assert.equal(h.query, '', '搜索词保持清空');
+});
+
+await check('P8 重取在飞期间用户改了搜索词:旧续体不得打开也不得清掉新搜索词', async () => {
+  const h = makeHarness({ initialProjects: [projA], freshProjects: [projA, projTmp], deferred: true });
+  const pending = h.fn(hitTmp);
+  h.state.setSearchQuery('新的搜索词');
+  h.releaseFetch();
+  await pending;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(!names(h.calls).includes('setSelectedProject'), '改词后旧命中不得打开');
+  assert.ok(!names(h.calls).includes('fetchMessages'), '改词后旧命中不得拉消息');
+  assert.equal(h.query, '新的搜索词', '不得清掉用户新输入的搜索词');
+});
+
+await check('P9 连点两条未加载命中、各自重取先后返回:先点的续体不得覆盖后点的(序号守卫)', async () => {
+  const tmp2 = 'tmp-ext-2';
+  const projTmp2 = { hash: tmp2, path: '/work/外部新建2', sessionCount: 1, lastActivity: '2026-12-20T00:00:00.000Z' };
+  const hitTmp2 = { sessionId: 'sess-ext-2', projectHash: tmp2, role: 'user', timestamp: null, snippet: '命中2' };
+  const h = makeHarness({ initialProjects: [projA], freshProjects: [projA, projTmp, projTmp2], deferred: true });
+  const pA = h.fn(hitTmp); // 先点 A(未加载)
+  const pC = h.fn(hitTmp2); // 再点 C(未加载),搜索词未变、仍非空
+  assert.equal(h.fetchCount, 2, '两次各自重取');
+  h.releaseFetch(0); // A 的重取先回来
+  await pA;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(!names(h.calls).includes('setSelectedProject'), 'A 先回来但已被 C 取代,不得打开');
+  assert.equal(h.query, '需要搜索的词', '搜索词保持(等 C 的结果)');
+  h.releaseFetch(1); // C 的重取后回来
+  await pC;
+  await new Promise((r) => setTimeout(r, 0));
+  const opened = h.calls.filter((c) => c[0] === 'setSelectedSession').map((c) => c[1].sessionId);
+  assert.deepEqual(opened, ['sess-ext-2'], '最终只打开后点的 C');
+  assert.equal(h.query, '', 'C 打开后收起搜索');
+});
+
+await check('T3 源码锚:用户随后点侧栏会话行或新建会话会使旧拾取作废(递增 pickSeqRef)', async () => {
+  const selAt = sb.indexOf('const handleSelect = (session, project) => {');
+  assert.ok(selAt > 0, '找不到 handleSelect');
+  const selBlock = sb.slice(selAt, sb.indexOf('\n  };', selAt));
+  assert.match(selBlock, /pickSeqRef\.current\s*(\+\+|\+= 1)/, 'handleSelect 选中会话时递增 pickSeqRef');
+  const newAt = sb.indexOf('const handleNew = (project) => {');
+  assert.ok(newAt > 0, '找不到 handleNew');
+  const newBlock = sb.slice(newAt, sb.indexOf('\n  };', newAt));
+  assert.match(newBlock, /pickSeqRef\.current\s*(\+\+|\+= 1)/, 'handleNew 确认后新建会话时递增 pickSeqRef');
 });
 
 await check('T1 源码锚:handlePickHit 仍然只清空自己的搜索词、分屏口径不变', async () => {
