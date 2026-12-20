@@ -2655,6 +2655,10 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 @container (max-width: 400px) {
   .cgui-perm-label, .cgui-effort-label { display: none; }
 }
+/* 极窄(最小窗格 240px → 工具行约 174px):只藏文字时两枚选择器带箭头仍会溢出;连下拉箭头一起藏掉,只留图标 */
+@container (max-width: 200px) {
+  .cgui-composer-tools .ctrl-caret { display: none; }
+}
 
 /* ═══ r158:工具卡统一骨架(ToolCardShell)═══
    只用 --cg-* 派生色与主题基础色;状态靠图标色与边:出错红边、已停止虚线边略淡。 */
