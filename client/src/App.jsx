@@ -8250,8 +8250,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             // finalizeAgent('stopped')级联:顶层 agent 若 resultSeen 标 done 否则 stopped,
             // 并顺 toolCalls 递归收尾嵌套子代理(未 resultSeen→stopped)——修"嵌套子代理停止后
             // 监控永久工作中"(fable 评估:嵌套 B 是独立 activeAgents 条目,不在 currentToolCalls)。
-            // 仅用户主动停止 turnAborted 时为权威;正常回合结束的兜底仍不可信,taskManaged 照旧跳过。
-            finalizeAgent(_st, tc.id, 'stopped', _visited, turnAborted);
+            // 仅用户主动停止 turnAborted 且条目尚未终态时为权威;正常回合结束的兜底仍不可信,taskManaged 照旧跳过。
+            // 已终态条目在此保持旧 no-op(不被本回合停止翻成 stopped);turnAborted 时仍在跑的水合条目由下面 finalizeSessionAgents 收尾。
+            const _terminal = AGENT_TERMINAL_STATUS.includes(_st.activeAgents[tc.id].status);
+            finalizeAgent(_st, tc.id, 'stopped', _visited, turnAborted && !_terminal);
           }
         }
         // 前台停止的穷举兜底(调研钉死的唯一漏网入口):上面只遍历本回合 currentToolCalls
