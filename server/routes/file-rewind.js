@@ -304,7 +304,7 @@ export function createFileRewindRouter(deps = {}) {
       const out = await d.withSessionOp(file, dryRun ? 'rewind-preview' : 'rewind-files', () => rewindFilesLocked(d, ctx));
       return sendOutcome(res, op, sessionId, out);
     } catch (err) {
-      logOp(op, req.params?.sessionId, 'FILE_REWIND_FAILED', ` reason=server err=${errClass(err)}`);
+      logOp(op, typeof req.params?.sessionId === 'string' ? req.params.sessionId.toLowerCase() : req.params?.sessionId,'FILE_REWIND_FAILED', ` reason=server err=${errClass(err)}`);
       if (!res.headersSent) res.status(500).json({ ok: false, code: 'FILE_REWIND_FAILED', error: '文件还原没有完成：服务端出错', partial: false });
     }
   });
@@ -328,7 +328,7 @@ export function createFileRewindRouter(deps = {}) {
       }
       return res.json({ ok: true, entries: listFileCheckpoints(read.view) });
     } catch (err) {
-      logOp(op, req.params?.sessionId, HISTORY_READ_FAILED.code, ` reason=server err=${errClass(err)}`);
+      logOp(op, typeof req.params?.sessionId === 'string' ? req.params.sessionId.toLowerCase() : req.params?.sessionId,HISTORY_READ_FAILED.code, ` reason=server err=${errClass(err)}`);
       if (!res.headersSent) res.status(500).json({ ok: false, code: HISTORY_READ_FAILED.code, error: HISTORY_READ_FAILED.error });
     }
   });
@@ -351,7 +351,7 @@ export function createFileRewindRouter(deps = {}) {
       const out = await d.withSessionOp(file, 'restore-file', () => restoreFileLocked(d, ctx));
       return sendOutcome(res, op, sessionId, out);
     } catch (err) {
-      logOp(op, req.params?.sessionId, 'FILE_RESTORE_FAILED', ` reason=server err=${errClass(err)}`);
+      logOp(op, typeof req.params?.sessionId === 'string' ? req.params.sessionId.toLowerCase() : req.params?.sessionId,'FILE_RESTORE_FAILED', ` reason=server err=${errClass(err)}`);
       if (!res.headersSent) res.status(500).json({ ok: false, code: 'FILE_RESTORE_FAILED', error: '恢复没有完成：服务端出错' });
     }
   });

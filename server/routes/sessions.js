@@ -91,7 +91,8 @@ export async function writeJsonlAtomic(file, text) {
     try {
       // R4:保留原文件权限(原文件 0600 不能被 rename 后的新文件放宽成 0644);原文件不存在按 0600。
       const st = await stat(file).catch(() => null);
-      const mode = st && Number.isFinite(st.mode) ? (st.mode & 0o777) || 0o600 : 0o600;
+      // Windows 没有 POSIX 权限位,chmod 只影响只读属性;沿用原 mode(如 0444)会让后续 unlink 报 EPERM,统一按 0600。
+      const mode = process.platform === 'win32' ? 0o600 : (st && Number.isFinite(st.mode) ? (st.mode & 0o777) || 0o600 : 0o600);
       await writeFile(tmp, finalText, { encoding: 'utf-8', mode });
       await chmod(tmp, mode).catch(() => {}); // 抵消 umask 对创建权限的裁剪
       await rename(tmp, file);
