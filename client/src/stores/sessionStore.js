@@ -2514,7 +2514,7 @@ export const useStore = create((set, get) => ({
       const results = await Promise.allSettled(procs.map((a) => fetch(`/api/chat/${a.pid}/stop-task`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ parentSessionId: sessionId, parentPid: String(a.pid), toolUseId }),
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(25000),
       }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) }))));
       // S1:无一命中(所有属主 pid 都 stopped:false)= 该 task 已不在任何 slot 的 liveTasks。
       // 【落终态,不回滚成"工作中"】(批A A6):原来回滚成 prevStatus(working)。可落空恰恰
@@ -2552,15 +2552,16 @@ export const useStore = create((set, get) => ({
           get().upsertAgent(toolUseId, { optimisticStop: false, terminalAuthoritative: true });
         }
       } else if (!didOptimistic && anyStopped) {
-        // 水合 done 的后台子代理被停掉:落可信 stopped,否则视图永远停在「工作中」。
+        // 水合在跑(hydratedInFlight)的后台子代理被停掉:落可信 stopped,否则视图永远停在「工作中」。
+        // 历史已完成/失败的水合条目(hydrated 无 hydratedInFlight)不被改写。
         const cur = get().activeAgents[toolUseId];
-        if (cur?.hydrated) {
+        if (cur?.hydratedInFlight === true) {
           get().upsertAgent(toolUseId, { status: 'stopped', settledBy: null, finishedAt: Date.now(), optimisticStop: false, terminalAuthoritative: true });
         }
       } else if (!didOptimistic && !anyStopped) {
-        // 水合 done 且服务端查无任务:落中性已结束(成败未知),不冒充完成。
+        // 水合在跑且服务端查无任务:落中性已结束(成败未知),不冒充完成;历史水合终态不碰。
         const cur = get().activeAgents[toolUseId];
-        if (cur?.hydrated && failCode !== 'AGENT_STOP_TIMEOUT' && failCode !== 'AGENT_OWNER_MISMATCH') {
+        if (cur?.hydratedInFlight === true && failCode !== 'AGENT_STOP_TIMEOUT' && failCode !== 'AGENT_OWNER_MISMATCH') {
           get().upsertAgent(toolUseId, { status: 'done', settledBy: 'gone', finishedAt: Date.now(), optimisticStop: false });
         }
       }

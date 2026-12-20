@@ -34,6 +34,16 @@ export function locateParentPane(paneSessions, paneCount, parentSessionId) {
 }
 
 /**
+ * 工具结果是否是后台启动回执(async agent launched / working in the background)。
+ * 这类结果不代表子代理已完成,仍算在跑;报错结果不算。
+ */
+export function isAsyncTaskResult(result) {
+  if (!result || result.isError) return false;
+  const text = typeof result.content === 'string' ? result.content : JSON.stringify(result.content || '');
+  return ASYNC_LAUNCH_RE.test(text);
+}
+
+/**
  * 运行证据:某母会话的消息里,这条子代理调用现在处于什么状态。
  *   'running' = 还没回结果(前台 Task 在飞),或结果是"后台启动"且此后没有终态通知;
  *   'ended'   = 已有结果(非后台启动)或收到过终态通知;
@@ -63,8 +73,7 @@ export function taskRunEvidence(messages, toolUseId) {
   const result = call.result;
   if (!result) return 'running';            // 前台 Task 还没回结果 = 还在飞
   if (result.isError) return 'ended';
-  const text = typeof result.content === 'string' ? result.content : JSON.stringify(result.content || '');
-  return ASYNC_LAUNCH_RE.test(text) ? 'running' : 'ended';
+  return isAsyncTaskResult(result) ? 'running' : 'ended';
 }
 
 /**
@@ -288,7 +297,8 @@ export function agentDisplayMessages(agent, { running = false } = {}) {
  * 条目终态是否可信(R244-1/R183b-5):可信的来源是显式标记 terminalAuthoritative(权威任务通知
  * 或强制停止写入)、用户单卡乐观停止 optimisticStop、停止后服务端已无该任务的 settledBy:'gone'、
  * 以及 taskManaged 且非 level 猜测的终态。水合 done、顶层 result/正常回合 finally 兜底终态、
- * level 猜测不可信。非终态或没有条目一律不可信。
+ * level 猜测不可信。非终态或没有条目一律不可信。水合条目只有被运行证据证实确在跑
+ * (hydratedInFlight)才允许被收尾改写;该标记只用于收尾判定,本身不代表可信终态。
  */
 export function agentTerminalAuthoritative(agent, nonTerminal) {
   if (nonTerminal || !agent) return false;

@@ -86,6 +86,13 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   // 终态是否可信由 agentView.js 的 agentTerminalAuthoritative 判定(显式 terminalAuthoritative 标记/
   // 乐观停止/gone/taskManaged 非 level);水合 done 与兜底终态不可信,仍由证据纠正。
   const terminalAuthoritative = agentTerminalAuthoritative(agent, nonTerminal);
+  // R244-1/R183b-5:水合终态的历史条目一旦被母会话运行证据证实仍在跑(例如刷新后从监控面板打开仍在跑的后台子代理),
+  // 记下 hydratedInFlight;之后权威通知/强制停止/单卡停止才允许收尾改写它。历史已完成/失败的条目不标记、不被改写。
+  useEffect(() => {
+    if (agent && agent.hydrated && !terminalAuthoritative && evidence === 'running' && !agent.hydratedInFlight) {
+      useStore.getState().upsertAgent(agentId, { hydratedInFlight: true });
+    }
+  }, [agent, agentId, terminalAuthoritative, evidence]);
   const { running, label: sourceLabel } = agentSourceState({ evidence, nonTerminal, terminalAuthoritative });
   const canStop = running;
   const working = running;

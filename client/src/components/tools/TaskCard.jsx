@@ -4,7 +4,7 @@ import { useStore } from '../../stores/sessionStore.js';
 import { MarkdownRenderer } from '../MarkdownRenderer.jsx';
 import { extractToolResultText } from '../../utils/toolResult.js';
 import { resolveOwnedAgent } from '../../utils/agentOwner.js';
-import { fetchAgentHistory, historyLegacyArrays, shouldApplyHistory, splitAgentReply, splitHistoryBlocks, agentModelLabel, historyModelFields } from '../../utils/agentView.js';
+import { fetchAgentHistory, historyLegacyArrays, shouldApplyHistory, splitAgentReply, splitHistoryBlocks, agentModelLabel, historyModelFields, isAsyncTaskResult } from '../../utils/agentView.js';
 import ErrorPlainText from '../ErrorPlainText.jsx';
 import { confirmDialog } from '../../utils/confirmDialog.jsx';
 import { SubagentCostContext, SubagentCostTag } from './SubagentCost.jsx';
@@ -135,6 +135,7 @@ export function TaskCard({ toolCall }) {
     // 显示「该子代理数据已不可用」,不会渲染源会话的实时内容。
     if (!st.activeAgents[toolCall.id]) {
       const resContent = toolCall.result?.content;
+      const inFlight = isAsyncTaskResult(toolCall.result);
       st.upsertAgent(toolCall.id, {
         // hydrated:这条是翻历史时为了放大视图现补的,不是本次对话跑起来的子代理 ——
         // 监控面板据此排除,否则每点开一张历史 Task 卡就往「已完成」里塞一条久远条目。
@@ -145,13 +146,14 @@ export function TaskCard({ toolCall }) {
         model: agent?.model || metaAgent?.model || null,
         models: Array.isArray(metaAgent?.models) ? metaAgent.models : null,
         // 中断残骸注册为 stopped 而非 working:否则放大视图对早已死掉的 Task 永远转圈
-        status: isError ? 'error' : (isStopped ? 'stopped' : (toolCall.result ? 'done' : 'working')),
+        status: isError ? 'error' : (isStopped ? 'stopped' : (toolCall.result && !inFlight ? 'done' : 'working')),
         startedAt: Date.now(),
         // 归属优先取卡片自己的会话:补写的条目与卡片同源,下一帧才过得了归属校验。
         sessionId: ownerSid || st.paneSessions[st.activeTabIndex]?.sessionId || st.selectedSession?.sessionId || null,
         // R12:没有自己的转写(分支复制品)= 本实例没有它的运行证据,停止按钮不给。
         hasTranscript: !!metaAgent?.sessionId,
         result: resContent != null ? extractToolResultText(resContent) : null,
+        ...(inFlight ? { hydratedInFlight: true } : {}),
       });
       // R12 水合完整转写:历史子代理的 prompt/思考/工具/正文躺在 subagents/agent-*.jsonl,
       // 此前没人读 → 放大只有 prompt+最终结果("过程假丢失")。按原顺序读回 view.blocks

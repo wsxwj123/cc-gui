@@ -921,7 +921,7 @@ function reviveAgentIfTerminal(store, agentId) {
   if (!agentId) return;
   const ag = store.activeAgents?.[agentId];
   if (!ag) return;
-  if (AGENT_TERMINAL_STATUS.includes(ag.status)) store.upsertAgent(agentId, { status: 'working', finishedAt: null, terminalAuthoritative: false });
+  if (AGENT_TERMINAL_STATUS.includes(ag.status)) store.upsertAgent(agentId, { status: 'working', finishedAt: null, terminalAuthoritative: false, optimisticStop: false, settledBy: null });
 }
 
 // 按 task_id 反查 agent id(批A A4)。task_updated 的类型里没有 tool_use_id,原来只能查
@@ -980,12 +980,13 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
   // level 信号恒在权威终态事件之前 <1ms 到达,若不许覆盖,每个任务都会先被猜成"已结束",
   // 紧随其后的真状态(failed/stopped)反而被终态幂等守卫吞掉 = 状态保真度倒退。故凡带
   // settledBy 的终态一律可被权威事件覆盖,覆盖时清掉标记。
-  // 非权威路径写的终态没有 terminalAuthoritative 标记,权威通知可覆盖(含水合 done 收到真实
-  // failed/stopped)。taskManaged 的 stopped / 乐观 stopped / 带 settledBy 的猜测终态同样可覆盖。
+  // r244:非权威路径写的终态没有 terminalAuthoritative 标记;水合终态只有 hydratedInFlight(证据证实确在跑)
+  // 才允许被收尾改写,历史已完成/失败水合条目不碰。taskManaged 的 stopped / 乐观 stopped / 带 settledBy
+  // 的猜测终态同样可覆盖。
   const canOverride = !!authoritative
     && (!!ag.settledBy
-      || !ag.terminalAuthoritative
-      || (ag.status === 'stopped' && (!!ag.taskManaged || !!ag.optimisticStop)));
+      || (ag.status === 'stopped' && (!!ag.taskManaged || !!ag.optimisticStop))
+      || (!ag.terminalAuthoritative && (!ag.hydrated || ag.hydratedInFlight === true)));
   if (!terminal) {
     // stopped 语义(fable A 实测修正):用户主动停止时,CLI 给顶层 agent 发的是 is_error 的
     // "interrupted"回执(resultSeen+resultIsError),那不是真失败——只有【确实成功返回过】
@@ -1000,6 +1001,7 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
       status, finishedAt: Date.now(),
       ...(authoritative ? { terminalAuthoritative: true } : {}),
     };
+    if (ag.settledBy) patch.settledBy = null;
     if (ag.toolCalls?.some((t) => !t.result)) {
       patch.toolCalls = ag.toolCalls.map((t) => t.result ? t : { ...t, result: { content: '', isError: false, synthetic: true } });
     }
@@ -1007,7 +1009,7 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
   } else if (canOverride) {
     // 覆盖路径直接按通知 status 映射,不掺 resultIsError——interrupt 回执会把
     // resultIsError 置真,若沿用上面的 completed→(resultIsError?error:done) 逻辑,
-    // 真完成会被误标 error。状态没变(stopped→stopped)不写,避免无谓刷新 finishedAt。
+    // 真完成会被误标 error。恒写 terminalAuthoritative:true 并清 settledBy,按需改 status/finishedAt。
     const status = tnStatus === 'failed' ? 'error' : tnStatus === 'completed' ? 'done' : 'stopped';
     // settledBy 必须清 —— 哪怕 status 恰好同值(猜的 done 撞上真 completed),留着标记
     // 卡片就会一直显示中性的"已结束"而不是绿勾"完成"。权威覆盖总是写 terminalAuthoritative 标记。
@@ -1029,7 +1031,9 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
     if (tc?.id && st.activeAgents[tc.id] && !visited.has(tc.id)) {
       const child = st.activeAgents[tc.id];
       const childTerminal = ['done', 'error', 'stopped'].includes(child.status);
-      if (!childTerminal || (authoritative && child.hydrated && !child.terminalAuthoritative)) {
+      // 仅改写证据证实仍在跑的水合子条目,且不碰属于别的母会话的同 id 条目(fork 共享 tool_use_id);
+      // 历史已完成/失败水合子条目不动。
+      if (!childTerminal || (authoritative && child.hydratedInFlight === true && !child.terminalAuthoritative && (!child.sessionId || child.sessionId === ag.sessionId))) {
         finalizeAgent(st, tc.id, tnStatus, visited, authoritative);
       }
     }
@@ -1055,7 +1059,8 @@ export function finalizeSessionAgents(sessionId, tnStatus = 'stopped', excludeId
   const visited = new Set(Array.isArray(excludeIds) ? excludeIds : []);
   for (const [id, ag] of Object.entries(st.activeAgents || {})) {
     if (!ag || ag.sessionId !== sessionId) continue;
-    if (['done', 'error', 'stopped'].includes(ag.status) && !(ag.hydrated && !ag.terminalAuthoritative)) continue;
+    // 历史水合终态不翻成 stopped;只有 hydratedInFlight(证据证实仍在跑)才收尾。
+    if (['done', 'error', 'stopped'].includes(ag.status) && !(ag.hydratedInFlight === true && !ag.terminalAuthoritative)) continue;
     finalizeAgent(st, id, tnStatus, visited, true);
   }
 }
@@ -14516,13 +14521,15 @@ export default function App() {
   // finalizeAgent 收尾(幂等:已终态条目 no-op),级联嵌套子代理一并收。
   useEffect(() => {
     const onBgTaskNotification = (e) => {
-      const { tool_use_id, task_id, status } = e.detail || {};
+      const { tool_use_id, task_id, status, sessionId: notifySid } = e.detail || {};
       const st = useStore.getState();
       // 双键(批A A4):服务端带了 task_id 却只用 tool_use_id,而 task_updated 转来的通知在
       // 第三方 provider / 早期条目上可能没有 tool_use_id → 广播白发。
       const id = (tool_use_id && st.activeAgents[tool_use_id]) ? tool_use_id : findAgentIdByTaskId(st, task_id);
+      const ag = id ? st.activeAgents[id] : null;
       // authoritative=true:真 task_notification 允许覆盖 taskManaged 的猜测性 stopped(#1 UI 侧)。
-      if (id) finalizeAgent(st, id, status, undefined, true);
+      // 归属校验:迟到/跨会话广播不得改写 fork 副本或其他会话的同 id 条目(条目未记 sessionId 时才放行)。
+      if (id && (!notifySid || !ag?.sessionId || ag.sessionId === notifySid)) finalizeAgent(st, id, status, undefined, true);
     };
     // 直播补齐(2026-09-13):子代理【完成那一刻】服务端定向读它那一条转写,把金额条目
     // 经全局 WS 兜底送来(跨回合跑完的后台子代理只走这条路,那时它的 SSE 早已关)。
