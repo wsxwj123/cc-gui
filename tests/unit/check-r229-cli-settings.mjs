@@ -106,6 +106,7 @@ await check('T0 GET /api/mcp?fresh=1 的 mcp list 与 plugin list 参数原样�
   assert.ok(plugin, `未观察到 plugin list 调用,实际:${JSON.stringify(calls.map((c) => c.args))}`);
   assert.deepEqual(plugin.args, ['plugin', 'list'], '无钩子时不得改动参数');
   for (const c of [list, plugin]) assert.equal(realpathSync(c.cwd), expectDir(), `cwd 须为自有空目录,实际:${c.cwd}`);
+  assert.equal(existsSync(probeFile()), false, '无钩子时不应写出设置文件');
 });
 
 await check('T0b 无钩子时 logout 与 mcp add 参数原样', async () => {
@@ -213,6 +214,48 @@ await check('T6c 无关设置或空 hooks 时参数保持原样', async () => {
   const list = findCall(readCalls(), 'mcp', 'list');
   assert.ok(list, '未观察到 mcp list 调用');
   assert.deepEqual(list.args, ['mcp', 'list']);
+});
+
+await check('T8 CLAUDE_CONFIG_DIR 重定向的个人设置里有钩子时按该目录判断并前置 --settings', async () => {
+  clearUserSettings();
+  const alt = join(tmpRoot, 'alt-cfg-hooks');
+  mkdirSync(alt, { recursive: true });
+  writeFileSync(join(alt, 'settings.json'), JSON.stringify({ hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: 'true' }] }] } }));
+  process.env.CLAUDE_CONFIG_DIR = alt;
+  try {
+    resetLog();
+    await freshList();
+    const list = findCall(readCalls(), 'mcp', 'list');
+    assert.ok(list, '未观察到 mcp list 调用');
+    assert.deepEqual(list.args, ['--settings', probeFile(), 'mcp', 'list'], '钩子写在 CLAUDE_CONFIG_DIR 指向目录时也须防护');
+  } finally { delete process.env.CLAUDE_CONFIG_DIR; }
+});
+
+await check('T9 CLAUDE_CONFIG_DIR 为相对路径时保守前置 --settings', async () => {
+  clearUserSettings();
+  process.env.CLAUDE_CONFIG_DIR = 'relative-cfg';
+  try {
+    resetLog();
+    await freshList();
+    const list = findCall(readCalls(), 'mcp', 'list');
+    assert.ok(list, '未观察到 mcp list 调用');
+    assert.deepEqual(list.args, ['--settings', probeFile(), 'mcp', 'list']);
+  } finally { delete process.env.CLAUDE_CONFIG_DIR; }
+});
+
+await check('T10 CLAUDE_CONFIG_DIR 指向无钩子的设置时参数保持原样', async () => {
+  clearUserSettings();
+  const alt = join(tmpRoot, 'alt-cfg-plain');
+  mkdirSync(alt, { recursive: true });
+  writeFileSync(join(alt, 'settings.json'), JSON.stringify({ model: 'x' }));
+  process.env.CLAUDE_CONFIG_DIR = alt;
+  try {
+    resetLog();
+    await freshList();
+    const list = findCall(readCalls(), 'mcp', 'list');
+    assert.ok(list, '未观察到 mcp list 调用');
+    assert.deepEqual(list.args, ['mcp', 'list']);
+  } finally { delete process.env.CLAUDE_CONFIG_DIR; }
 });
 
 await check('T7 源码锚:mcp.js 仅两处 claudeCommand 调用,且都经同一前置参数 helper', () => {
