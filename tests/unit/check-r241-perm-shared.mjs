@@ -372,5 +372,68 @@ check('第四次复审性能:各构造取上限长度(16384 字节),四个判定
   assert.deepEqual(slow, []); assert.deepEqual(wrong, []);
 });
 
+// R241-13(r241 第五次安全复审):词中间的反斜杠续行拆词、反引号紧贴、$( 前删 $——四个判定函数都认。
+// 对照 .devflow/r241-sec5/cmp2.mjs 与 extra.txt(含 \\<换行> 对照),限量 25 条输入。
+const BT13 = String.fromCharCode(96);
+const CR13 = String.fromCharCode(13);
+const R241_13_YES = [
+  `find . -ex${BS}${NL}ec rm {} +`,
+  `fi${BS}${NL}nd . -exec rm {} +`,
+  `find . -o${BS}${NL}k rm {} ${SEMI}`,
+  `find . -de${BS}${NL}lete`,
+  `find . "-ex${BS}${NL}ec" rm {} +`,
+  `eval 'find . -ex${BS}${NL}ec rm {} +'`,
+  `find . ${BT13}:${BT13}-exec rm {} +`,
+  `find${BT13}:${BT13} . -exec rm {} +`,
+  `/usr/bin/find${BT13}true${BT13} . -exec rm {} +`,
+  `find . -exec$(:) rm {} +`,
+];
+const R241_13_KEEP = [
+  `find . ${BS}${BS}${NL}-exec rm {} +`,
+  `# note${BS}${NL}find . -exec rm {} +`,
+  `find . -ex${BT13}${BT13}ec rm {} +`,
+  `find . -exec rm {} +${BT13}`,
+  `find . -exec rm {} +${BS}`,
+];
+const R241_13_NO = [
+  `echo -ex${BS}${NL}ec rm {} +`,
+  `ls -de${BS}${NL}lete`,
+  `find . -n${BS}${NL}ame x -print`,
+  `find . x${BT13}${BT13}y -print`,
+  `find . -de${BS}${NL}mo`,
+  `find${BS}${NL}. -exec rm {} +`,
+  `find${BS}${NL}-exec rm {} +`,
+  '',
+  `find .${BS}${NL}`,
+  `find . -ex${BS}${CR13}${NL}ec rm {} +`,
+];
+check('R241-13:词中间续行拆词、反引号紧贴、$( 前删 $ 四个判定函数都命中;双反斜杠接续行、注释续行、旧反引号删法、尾随反引号/反斜杠保持命中;非删除写法与续行粘连后不成 find/-exec 的不命中', () => {
+  const miss = [];
+  for (const c of [...R241_13_YES, ...R241_13_KEEP]) for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== true) miss.push(`${f}: ${JSON.stringify(c)}`);
+  for (const c of R241_13_NO) for (const f of FOUR_JUDGES) if (m[f]('Bash', B(c)) !== false) miss.push(`不应命中 ${f}: ${JSON.stringify(c)}`);
+  assert.deepEqual(miss, []);
+});
+check('R241-13 性能:16KB 续行密集与反引号密集构造,四个判定函数各 300 毫秒内,且都按删除类命中', () => {
+  const enc = new TextEncoder();
+  const fill = (unit, tail) => {
+    const unitBytes = enc.encode(unit).length;
+    const k = Math.floor((CAP - enc.encode(tail).length) / unitBytes);
+    let s = unit.repeat(k) + tail;
+    s += ' '.repeat(CAP - enc.encode(s).length);
+    assert.equal(enc.encode(s).length, CAP, '构造长度应正好是上限');
+    return s;
+  };
+  const cases = [fill(`x${BS}${NL}`, ' find . -exec rm {} +'), fill(`${BT13}:`, ' find . -exec rm {} +')];
+  const slow = []; const wrong = [];
+  for (const s of cases) {
+    for (const f of FOUR_JUDGES) {
+      const t0 = performance.now(); const r = m[f]('Bash', B(s)); const ms = performance.now() - t0;
+      if (ms >= 300) slow.push(`${f} ${Math.round(ms)}ms ${JSON.stringify(s.slice(0, 24))}`);
+      if (r !== true) wrong.push(`${f} ${JSON.stringify(s.slice(0, 24))}`);
+    }
+  }
+  assert.deepEqual(slow, []); assert.deepEqual(wrong, []);
+});
+
 if (failed) { console.log(`check-r241-perm-shared: ${failed} 项失败`); process.exit(1); }
 console.log('check-r241-perm-shared: 全部通过');
