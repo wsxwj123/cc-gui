@@ -18,7 +18,7 @@ import { parsePluginList, isSafePluginName } from '../utils/plugin-list.js';
 import { makeListCache } from '../utils/list-cache.js';
 import {
   readMcpTools, readPluginDetails, invalidateCatalog, CatalogError, toggleMcpInWorkspace, readWorkspaceMcpState,
-  PROBE_SETTINGS,
+  PROBE_SETTINGS, cliConfigDir,
 } from '../services/native-catalog.js';
 import { decideMcpjson, ApprovalError, isMcpjsonNotApproved, notApprovedBody, mcpjsonStatus } from '../services/mcpjson-approval.js'; // r249b
 
@@ -258,22 +258,27 @@ async function probeStdioStderr(cfg, timeoutMs = 6000) {
 const PROBE_HELPER_KEYS = ['apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'otelHeadersHelper'];
 async function withProbeSettings(args) {
   let need = false;
-  let raw;
-  try { raw = await readFile(join(CLAUDE_DIR, 'settings.json'), 'utf-8'); }
-  catch (e) { need = e?.code !== 'ENOENT'; } // 不存在:无需防护;其它读错:保守视为需要
-  if (raw !== undefined) {
-    let s;
-    try { s = JSON.parse(raw); } catch { need = true; } // 解析失败:保守视为需要
-    if (s && typeof s === 'object' && !Array.isArray(s)) {
-      const h = s.hooks;
-      if (h && typeof h === 'object' && (Array.isArray(h) ? h.length > 0 : Object.keys(h).length > 0)) need = true;
-      if (PROBE_HELPER_KEYS.some((k) => typeof s[k] === 'string' && s[k].length > 0)) need = true;
+  const cfg = cliConfigDir(process.env, homedir());
+  if (cfg.unsafe) {
+    need = true; // CLAUDE_CONFIG_DIR 为非空相对路径:配置目录不确定,保守防护
+  } else {
+    let raw;
+    try { raw = await readFile(cfg.settingsFile, 'utf-8'); }
+    catch (e) { need = e?.code !== 'ENOENT'; } // 不存在:无需防护;其它读错:保守视为需要
+    if (raw !== undefined) {
+      let s;
+      try { s = JSON.parse(raw); } catch { need = true; } // 解析失败:保守视为需要
+      if (s && typeof s === 'object' && !Array.isArray(s)) {
+        const h = s.hooks;
+        if (h && typeof h === 'object' && (Array.isArray(h) ? h.length > 0 : Object.keys(h).length > 0)) need = true;
+        if (PROBE_HELPER_KEYS.some((k) => typeof s[k] === 'string' && s[k].length > 0)) need = true;
+      }
     }
   }
   if (!need) return args;
   const text = JSON.stringify(PROBE_SETTINGS);
-  // 写文件或改名失败时退回内联,保证子命令仍能起
-  const inline = ['--settings', text, ...args];
+  // 写文件或改名失败:非 Windows 退回内联;Windows 经 cmd.exe 时内联 JSON 的双引号会被打碎,退回原始 args 保证子命令仍能起
+  const fallback = () => (process.platform === 'win32' ? args : ['--settings', text, ...args]);
   try {
     const file = join(ownEmptyDir(), 'probe-settings.json');
     let same = false;
@@ -287,7 +292,10 @@ async function withProbeSettings(args) {
         await rename(tmp, file);
       } catch (e) {
         if (e?.code !== 'EEXIST') await unlink(tmp).catch(() => {}); // EEXIST:那份文件不是这次建的不删
-        throw e;
+        // Windows 并发首次创建可能共享冲突:重读目标文件已是本文内容就视为成功
+        let ok = false;
+        try { ok = (await readFile(file, 'utf-8')) === text; } catch { /* 真失败 */ }
+        if (!ok) return fallback();
       }
     } else {
       await chmod(file, 0o600).catch(() => {});
@@ -296,7 +304,7 @@ async function withProbeSettings(args) {
     try { shown = await realpath(file); } catch { /* 用原路径 */ }
     return ['--settings', shown, ...args];
   } catch {
-    return inline;
+    return fallback();
   }
 }
 
