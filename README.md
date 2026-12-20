@@ -288,7 +288,34 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.480">v0.2.480</a></b>(2026-12-20)· 优化 3 条 · 修复 4 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.481">v0.2.481</a></b>(2026-12-20)· 优化 2 条 · 修复 1 条</summary>
+
+**优化**
+
+<details><summary>右下角就地后台更新与面板解耦</summary>
+
+将 CC-GUI 本体更新（自动更新与一键下载流）及 Claude Code CLI 更新状态全部提升至应用级全局管理，关闭或切换右侧功能面板不再中断更新或丢失下载进度；右下角更新按钮平时隐藏、有更新/更新中/结束态时出现，点击在右下角弹出紧凑浮层就地启动并可随时收起，按钮实时显示进度百分比或更新态，设置面板与右下角进度日志完全同步。
+
+</details>
+
+<details><summary>右侧功能竖轨图标对齐</summary>
+
+调整 4 处功能面板图标以匹配文本语义（监控改用波形图标、Agent 改用机器人图标、工具改用扳手图标、市场改用扩展包图标），桌面竖轨与手机菜单同步生效。
+
+</details>
+
+**修复**
+
+<details><summary>Claude Code CLI 更新半装期误报路径失效与误重启中断</summary>
+
+CLI 更新进行中时，版本检测与安装列表接口屏蔽 `npm` 替换二进制期间的半装窗口，不再误报「未安装」或「手动指定路径已失效」；CLI 更新期间同步拦截 CC-GUI 的「立即重启」（并向服务端二次核对），防止重启中断半截更新导致找不到 `claude` 路径。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.480</b>(2026-12-20)· 优化 3 条 · 修复 4 条</summary>
 
 **优化**
 
