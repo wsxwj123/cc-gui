@@ -141,9 +141,17 @@ await check('R244-1 + R183b-5:终态可信的条目立即历史,水合/猜测终
   assert.match(view, /const statusMeta = unknownDone\s*\?\s*\{ label: '已结束', cls: 'text-ink-muted' \}/, 'statusMeta 绑定 unknownDone 到中性已结束');
   // 水合终态只有被运行证据证实确在跑(hydratedInFlight)才允许收尾改写;历史已完成/失败水合条目不碰。
   assert.match(view, /agent\.hydratedInFlight/, '视图在证据 running 时给水合在跑条目打 hydratedInFlight 标记');
+  // TaskCard 水合:只有母会话消息的运行证据 taskRunEvidence === 'running' 才标 working + hydratedInFlight;
+  // 异步启动回执+已有终态通知(证据 ended)仍按历史 done 水合,不能一律当在跑(否则历史卡常转圈且被停止改写)。
   const card = readFileSync(join(ROOT, 'client/src/components/tools/TaskCard.jsx'), 'utf8');
-  assert.ok(card.includes('isAsyncTaskResult'), 'TaskCard 水合用 isAsyncTaskResult 判异步启动回执');
-  assert.ok(card.includes('hydratedInFlight'), 'TaskCard 水合在跑条目带 hydratedInFlight');
+  assert.match(card, /import\s*\{[^}]*\btaskRunEvidence\b[^}]*\}\s*from\s*'\.\.\/\.\.\/utils\/agentView\.js'/, 'TaskCard 须引入 taskRunEvidence');
+  assert.match(card, /const evidenceNow = taskRunEvidence\(/, '水合前对母会话消息求运行证据');
+  assert.match(card, /const inFlight = evidenceNow === 'running';/, '只有证据 running 才算在跑');
+  assert.match(card, /status: isError \? 'error' : \(isStopped \? 'stopped' : \(inFlight \|\| !toolCall\.result \? 'working' : 'done'\)\),/, '水合状态按证据决定');
+  assert.match(card, /\.\.\.\(inFlight \? \{ hydratedInFlight: true \} : \{\}\)/, '仅证据 running 才带 hydratedInFlight');
+  // 终态收尾后清掉 hydratedInFlight,且会话收尾不把 gone/乐观停止条目再翻成已停止
+  const appSrc = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
+  assert.match(appSrc, /ag\.hydratedInFlight === true && !ag\.terminalAuthoritative && !ag\.settledBy && !ag\.optimisticStop/, 'finalizeSessionAgents 只收尾未落空/未乐观停止的水合在跑条目');
 });
 
 await check('agentTerminalAuthoritative:只有可信终态才压过运行证据(水合/兜底/level 猜测不算)', () => {
