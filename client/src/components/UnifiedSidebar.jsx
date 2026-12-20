@@ -903,6 +903,7 @@ export function UnifiedSidebar() {
   };
   const openAddProjectRef = useRef(openAddProject);
   openAddProjectRef.current = openAddProject;
+  const pickSeqRef = useRef(0);
   useEffect(() => {
     const f = () => openAddProjectRef.current?.();
     window.addEventListener('cgui:add-project', f);
@@ -916,6 +917,7 @@ export function UnifiedSidebar() {
   // 时先用命中行 + 项目路径造最小对象顶上,列表回来后再用完整对象补齐 —— 只在窗格仍停
   // 在这条会话时补,绝不抢用户后来的选择。
   const handlePickHit = async (hit) => {
+    const seq = ++pickSeqRef.current;
     let project = projects.find((p) => p.hash === hit.projectHash);
     if (!project) {
       // 工作区可能是在页面打开之后才新建的:重取一次列表再从最新快照里找
@@ -925,6 +927,8 @@ export function UnifiedSidebar() {
         // 重取失败按找不到处理,不留下未处理的 Promise 拒绝
       }
       project = (useStore.getState().projects || []).find((p) => p.hash === hit.projectHash);
+      // 重取在飞期间用户又点了别的命中或清空了搜索:旧续体不再打开,也不动搜索词
+      if (seq !== pickSeqRef.current || !useStore.getState().searchQuery) return;
     }
     if (project) {
       const st = useStore.getState();

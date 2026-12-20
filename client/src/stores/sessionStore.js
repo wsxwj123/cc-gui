@@ -3329,6 +3329,7 @@ export const useStore = create((set, get) => ({
         });
         return;
       }
+      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
       const projects = Array.isArray(data) ? data : [];
       set((st) => ({
         projects,
@@ -3336,7 +3337,7 @@ export const useStore = create((set, get) => ({
         ...(st.projectsAccessError ? { projectsAccessError: null } : {}),
       }));
     } catch (err) {
-      set({ projects: [], error: err.message, listLoading: false });
+      set((st) => ({ error: err.message, listLoading: false }));
     }
   },
   // r26-E3:顶层 projects 目录 403 的错误态;null = 正常。
