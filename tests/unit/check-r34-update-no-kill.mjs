@@ -252,17 +252,19 @@ try {
     assert.ok(/taskPush\(\{ type: 'done', code, error: updateTask\.error \}\)/.test(src),
       'r34-③: done 帧必须带上 error');
 
-    // 前端接线
-    const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8');
+    // 前端接线(r252:更新逻辑抽至 updateStore.js 与右下角更新浮层共用,面板与 store 合并核查)
+    const panelUi = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8');
+    const storeUi = readFileSync(new URL('../../client/src/stores/updateStore.js', import.meta.url), 'utf8');
+    const ui = panelUi + '\n' + storeUi;
     assert.ok(/claude-update\/cancel/.test(ui), 'r34-⑧: 前端要有取消入口(端点在此之前零 UI 调用)');
     assert.ok(/ev\.error \|\| `命令退出码/.test(ui), 'r34-③: 前端 done 分支优先用服务端给的 error');
-    const btnIdx = ui.indexOf('<button onClick={doUpdateCancel}');
+    const btnIdx = panelUi.indexOf('<button onClick={doUpdateCancel}');
     assert.ok(btnIdx > 0, 'r34-⑥: 取消按钮要真的渲染出来');
-    const gate = ui.slice(Math.max(0, btnIdx - 260), btnIdx); // 按钮上方的门控条件
+    const gate = panelUi.slice(Math.max(0, btnIdx - 260), btnIdx); // 按钮上方的门控条件
     assert.ok(/updateRunning && \(/.test(gate), 'r34-⑥: 取消按钮由 updateRunning 门控');
     assert.ok(!/\{updating && \(/.test(gate),
       'r34-⑥: 不得绑通用忙标志 updating(switchActive/pauseOverride 也置真 → 按钮乱现)');
-    assert.ok(!/state\.hasUpdate[\s\S]{0,4000}<button onClick=\{doUpdateCancel\}/.test(ui),
+    assert.ok(!/state\.hasUpdate[\s\S]{0,4000}<button onClick=\{doUpdateCancel\}/.test(panelUi),
       'r34-⑥: 按钮不能埋在"已装且有新版"分支里 —— 半装时 claude 检测不到会走"未装"分支');
     assert.ok(/更新期间请勿在 GUI 内发消息/.test(ui), 'r34-⑦: 确认文案提示更新期间别发消息(Win 会重锁 claude.exe)');
   }

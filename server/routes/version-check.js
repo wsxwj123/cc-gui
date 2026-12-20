@@ -835,19 +835,34 @@ function launchInTerminal(cmd, title, proxyUrl = null) {
  * 失败永远返回 200(只看字段)。
  */
 router.get('/claude-version-check', async (req, res) => {
+  const isUpdating = updateTask.status === 'running';
   const { method, path: claudePath } = await detectInstall();
   const currentVersion = await getClaudeVersion(claudePath);
+  if (isUpdating && (!currentVersion || !claudePath)) {
+    return res.json({
+      currentVersion: (claudePath && ccVersionByPath.get(claudePath)) || [...ccVersionByPath.values()].pop() || null,
+      latestVersion: ccCache || null,
+      installed: true,
+      updating: true,
+      hasUpdate: false,
+      method: method || null,
+      path: claudePath || null,
+      updateCommand: null,
+      updateChannel: effectiveChannel(readUpdateChannel(), method),
+      crossChannel: false,
+    });
+  }
   if (!currentVersion) {
     // 区分两种落空:①完全没解析到二进制 = 真未安装;②解析到路径但 --version 超时/异常
     // (杀毒实时扫描、npm shim 里 node 冷启动 >8s)= 已装但探测失败,别误报"未安装"诱导重装。
     if (claudePath) {
       return res.json({
-        currentVersion: null, installed: true, method, path: claudePath,
+        currentVersion: null, installed: true, updating: isUpdating, method, path: claudePath,
         error: '已检测到 Claude 但读取版本超时(可能被杀毒扫描拦截),稍后重试',
       });
     }
     return res.json({
-      currentVersion: null, installed: false,
+      currentVersion: null, installed: false, updating: isUpdating,
       installCommand: installCmdFor(),
       error: 'Claude Code 未安装或不在 PATH',
     });
@@ -878,13 +893,14 @@ router.get('/claude-version-check', async (req, res) => {
         latest = ccCache;
         const mins = Math.max(1, Math.round((now - ccCachedAt) / 60000));
         staleError = `${err.message || '版本查询失败'}(这次没查成,显示的是 ${mins} 分钟前的结果)`;
-      } else return res.json({ currentVersion, installed: true, method, path: claudePath, error: err.message || '版本查询失败' });
+      } else return res.json({ currentVersion, installed: true, updating: isUpdating, method, path: claudePath, error: err.message || '版本查询失败' });
     }
   }
   res.json({
     currentVersion,
     latestVersion: latest,
     installed: true,
+    updating: isUpdating,
     ...(staleError ? { staleError } : {}),
     method,                         // native | brew | npm | unknown
     path: claudePath,               // r36-③:检测对象(前端显示"在比的是哪个二进制")
@@ -1326,6 +1342,7 @@ router.post('/claude-install', async (req, res) => {
 // 列出机器上所有 claude 安装(不止当前用的那个)+ 各自版本 + 分类,并标出当前
 // 实际激活的是哪个(供设置页"切换用哪个 claude")。overridden = 用户是否已手动钉死。
 router.get('/claude-installs', async (_req, res) => {
+  const isUpdating = updateTask.status === 'running';
   // r12-①c 触发点二:覆盖终端内/GUI 外重装——扫描时同款恢复探测(幂等,失败保持 paused)。
   let restored = null;
   try { restored = await tryRestorePausedOverride(); } catch {}
@@ -1355,11 +1372,12 @@ router.get('/claude-installs', async (_req, res) => {
   })));
   // R8-2:手动指定的路径已失效(卸载/移动)→ 显式标注,前端渲染横幅给「清除指定 /
   // 重新选择」出口;此前 resolver 只静默回落,用户以为还在用指定的那个。只增字段。
-  const overrideDead = !!override && !existsSync(override);
+  // r252:更新进行中(半装期删旧未落新)不误报 overrideDead,避免诱导用户清除指定或中断更新。
+  const overrideDead = !isUpdating && !!override && !existsSync(override);
   // r12-①a:paused 态只增字段(老前端忽略)。
   const rawOv = getClaudeOverrideRaw();
   res.json({
-    installs, overridden: !!override, override, overrideDead, activeVia: active?.via || null,
+    installs, overridden: !!override, override, overrideDead, updating: isUpdating, activeVia: active?.via || null,
     overridePaused: rawOv.paused, overridePausedPath: rawOv.paused ? rawOv.path : '',
     ...(restored ? { overrideRestored: true, overrideRestoredPath: restored.path } : {}),
   });

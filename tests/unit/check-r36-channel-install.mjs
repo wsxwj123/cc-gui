@@ -18,7 +18,9 @@ try {
   const vc = await import('../../server/routes/version-check.js');
   const { compareSrcKey, pickChannelInstall, resolveSrcKey, resolveUpdateMethod, isCrossChannel } = vc;
   const src = readFileSync(new URL('../../server/routes/version-check.js', import.meta.url), 'utf8');
-  const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8');
+  const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8')
+    + '\n'
+    + readFileSync(new URL('../../client/src/stores/updateStore.js', import.meta.url), 'utf8');
 
   // ── ① 比较源只由在用二进制的安装方式决定 ────────────────────────────────
   {

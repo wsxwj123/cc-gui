@@ -150,6 +150,8 @@ import { UsagePanel } from './components/UsagePanel.jsx';
 import { HomeUsage } from './components/HomeUsage.jsx';
 import { ProcessPanel } from './components/ProcessPanel.jsx';
 import { SettingsPanel, ChatBackgroundCard } from './components/SettingsPanel.jsx';
+import { CornerUpdateWidget } from './components/CornerUpdateWidget.jsx';
+import { syncPollResults, reconcileCcUpdate } from './stores/updateStore.js';
 import { FileExplorerPanel } from './components/FileExplorerPanel.jsx';
 import { SkillsPanel } from './components/SkillsPanel.jsx';
 import { MarketPanel } from './components/MarketPanel.jsx';
@@ -1352,19 +1354,11 @@ function RightPanelRail({ width, rightPanel, setRightPanel, updateNotice, jumpTo
           );
         })}
       </div>
-      {updateNotice && (
-        <div className="shrink-0 p-1.5 border-t border-canvas-deep/50">
-          <button
-            type="button"
-            onClick={() => jumpToUpdate?.(updateNotice.gui ? 'gui-update' : 'cc-update')}
-            title={`有可用更新${updateNotice.gui ? ` · GUI v${updateNotice.gui}` : ''}${updateNotice.cc ? ` · Claude Code v${updateNotice.cc}` : ''} — 点击前往更新`}
-            className="cgui-rail-item w-full h-7 px-2 rounded-md text-red-500 hover:bg-red-500/10 transition-colors flex items-center gap-2 text-[11px] font-body animate-pulse"
-          >
-            <RefreshCw size={13} className="shrink-0" />
-            <span className="ctrl-label truncate">更新</span>
-          </button>
-        </div>
-      )}
+      <CornerUpdateWidget
+        updateNotice={updateNotice}
+        jumpToUpdate={jumpToUpdate}
+        onPopoverOpen={() => window.dispatchEvent(new CustomEvent('cgui:dismiss-update-modal'))}
+      />
     </aside>
   );
 }
@@ -14382,22 +14376,42 @@ export default function App() {
       if (!force && now - lastRun < 5 * 60_000) return;
       lastRun = now;
       const n = {};
+      let guiData = null;
+      let ccData = null;
       // 本机 bot 版(localBuild)不提示 GUI 更新:app 内更新会覆盖丢 bot(SettingsPanel 也硬 gate
       // 了下载入口),且本机版本号通常≥公开版,提示"有新版"是误导。version-check 响应已含 localBuild,
       // 直接取用,不必多打 /api/health。Claude Code 更新与此无关,照常提示。
-      try { const d = await (await fetch('/api/version-check')).json(); if (d.hasUpdate && !d.localBuild) n.gui = d.latestVersion; } catch {}
-      try { const d = await (await fetch('/api/claude-version-check')).json(); if (d.hasUpdate) n.cc = d.latestVersion; } catch {}
+      try {
+        const d = await (await fetch('/api/version-check')).json();
+        guiData = d;
+        if (d.hasUpdate && !d.localBuild) n.gui = d.latestVersion;
+      } catch {}
+      try {
+        const d = await (await fetch('/api/claude-version-check')).json();
+        ccData = d;
+        if (d.hasUpdate) n.cc = d.latestVersion;
+      } catch {}
+      syncPollResults({ guiData, ccData });
       setUpdateNotice((n.gui || n.cc) ? n : null);
     };
     // r148 P8:启动时的这一次延后到启动闸之后(两个接口都要问外网,不必和首屏请求挤在第一批)。
     // 闸开之前的窗口聚焦事件不抢跑(闸一开这里就会查)。
-    const cancelBootCheck = afterBoot(() => checkUpdates(true));
+    // r252:启动后同步对账后台 CLI 更新任务，页面刷新/重开时右下角自动续看进度。
+    const cancelBootCheck = afterBoot(() => { checkUpdates(true); reconcileCcUpdate(); });
     const timer = setInterval(() => checkUpdates(true), 30 * 60_000);
     const onFocus = () => { if (bootSettled()) checkUpdates(false); };
     const onRecheck = () => checkUpdates(true);
+    const onDismissModal = () => setUpdateModalDismissed(true);
     window.addEventListener('focus', onFocus);
     window.addEventListener('cgui:recheck-updates', onRecheck);
-    return () => { cancelBootCheck(); clearInterval(timer); window.removeEventListener('focus', onFocus); window.removeEventListener('cgui:recheck-updates', onRecheck); };
+    window.addEventListener('cgui:dismiss-update-modal', onDismissModal);
+    return () => {
+      cancelBootCheck();
+      clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('cgui:recheck-updates', onRecheck);
+      window.removeEventListener('cgui:dismiss-update-modal', onDismissModal);
+    };
   }, []);
 
   // r17-2:装完新版打开 GUI → 弹「更新说明」。内容全程离线(CHANGELOG.md 构建期切成

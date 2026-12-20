@@ -77,8 +77,10 @@ console.log('check-update-channel: all passed (r13-p2-20)');
   // r34-③:正向计数锚 —— 三个"把代理喂给子进程/终端脚本"的注入点都必须走探活版本。
   // 反向断言(不许出现 detectLocalProxy().catch)挡不住换名/换写法的回退。
   assert.equal((src.match(/detectLiveProxy\(\)/g) || []).length, 3 + 1, 't6: 三个注入点 + 一处定义,全走探活代理');
-  // 前端:挂载对账 + 续看复用同一流函数
-  const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8');
+  // 前端:挂载对账 + 续看复用同一流函数(r252:逻辑迁至 updateStore.js)
+  const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8')
+    + '\n'
+    + readFileSync(new URL('../../client/src/stores/updateStore.js', import.meta.url), 'utf8');
   assert.match(ui, /fetch\('\/api\/claude-update\/status'\)/, 't6: 前端挂载对账');
   assert.match(ui, /doUpdateStream\(\{ attach: true \}\)/, 't6: 还在跑则自动续看');
 }
