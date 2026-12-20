@@ -1,6 +1,6 @@
 import React, { startTransition, useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { ensureWorkspaceTrusted, resendAfterWorkspaceTrust } from './utils/workspaceTrust'; // r249a
+import { ensureWorkspaceTrusted, resendAfterWorkspaceTrust, cancelWorkspaceTrustPrompt } from './utils/workspaceTrust'; // r249a
 
 // Stable empty array reference for zustand selectors — prevents React error
 // #185 (Maximum update depth exceeded) caused by returning fresh `[]` on
@@ -8887,6 +8887,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 记下「这一轮已被要求停止」并立即进入「停止中」;拿到进程号后由发送流程调 stopCurrentTurn(false) 停下
   // (见 handleSend 里 killedRef 重置之后)。只认本窗格当前这一代流、发起后没切过会话的那次发送。
   const handleStop = useCallback(() => {
+    // r249-20:发送后正等用户在「信任此工作区？」框里选择(尚无命令行进程在跑):点停止等同取消这次发送并收起信任框。
+    if (cancelWorkspaceTrustPrompt()) { setStopping(false); return; }
     const preStart = preStartStopRef.current;
     if (!activeProcRef.current && !backgroundPid && preStart
       && preStart.token === streamTurnTokenRef.current && preStart.switchCount === paneSwitchCountRef.current) {

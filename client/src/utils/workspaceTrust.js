@@ -1,12 +1,22 @@
 // r249a 信任此工作区:界面上的入口(侧栏新建会话、首页选择工作区、添加工作区、发送被拒、输入框上方的提示行)统一走这里。
 // 判定与写入都在服务端(GET / POST /api/workspace-trust);这里只负责问用户。判定接口出错时不拦界面,真正起进程时服务端仍会把关。
 let opener = null;
+let closer = null;
 const listeners = new Set();
 
 /** WorkspaceTrustDialog 挂载时登记弹框函数:opener(info) → Promise<boolean>(true = 用户点了「信任」且写入成功)。 */
 export function registerTrustDialogOpener(fn) {
   opener = fn;
   return () => { if (opener === fn) opener = null; };
+}
+/** WorkspaceTrustDialog 挂载时登记取消函数:返回 true 表示当时确有一个等待用户选择的信任框并已按「取消」关闭。 */
+export function registerTrustDialogCloser(fn) {
+  closer = fn;
+  return () => { if (closer === fn) closer = null; };
+}
+/** 发送后正等用户在信任框里选择(尚无命令行进程)时点停止:收起信任框并等同用户点了「取消」。无弹框或正在写入时返回 false。 */
+export function cancelWorkspaceTrustPrompt() {
+  try { return closer ? closer() === true : false; } catch { return false; }
 }
 /** 信任状态变化(某个工作区刚被信任)时通知,参数为被信任的 cwd。返回取消订阅函数。 */
 export function onWorkspaceTrustChange(fn) {

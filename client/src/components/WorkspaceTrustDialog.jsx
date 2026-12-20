@@ -1,6 +1,6 @@
 // r249a「信任此工作区？」框。由 utils/workspaceTrust.js 的 ensureWorkspaceTrusted 打开;默认按钮是「取消」,Esc 等于取消。
 import React, { useEffect, useRef, useState } from 'react';
-import { registerTrustDialogOpener, postWorkspaceTrust, fetchWorkspaceTrust } from '../utils/workspaceTrust';
+import { registerTrustDialogOpener, registerTrustDialogCloser, postWorkspaceTrust, fetchWorkspaceTrust } from '../utils/workspaceTrust';
 
 const NATIVE_UNVERIFIED = '命令行未认这条信任记录。CC-GUI 内可用，命令行里仍会询问。';
 
@@ -8,6 +8,8 @@ export default function WorkspaceTrustDialog() {
   const [state, setState] = useState(null); // { info, resolve, busy, error }
   const [toast, setToast] = useState('');
   const cancelRef = useRef(null);
+  const stateRef = useRef(null);
+  useEffect(() => { stateRef.current = state; }, [state]);
   useEffect(() => registerTrustDialogOpener((info) => new Promise((resolve) => {
     setState((prev) => { prev?.resolve(false); return { info, resolve, busy: false, error: '' }; });
   })), []);
@@ -18,6 +20,16 @@ export default function WorkspaceTrustDialog() {
     return () => clearTimeout(t);
   }, [toast]);
   const close = (value) => { setState((s) => { s?.resolve(value); return null; }); };
+  // r249-20:等待用户选择(非 busy)时可被输入框停止键取消——等同点「取消」:close(false) 让发送方按 403 收尾。
+  const closer = () => {
+    const s = stateRef.current;
+    if (!s || s.busy) return false;
+    close(false);
+    return true;
+  };
+  useEffect(() => {
+    return registerTrustDialogCloser(closer);
+  }, []);
   useEffect(() => {
     if (!state) return undefined;
     const onKey = (e) => { if (e.key === 'Escape' && !state.busy) { e.preventDefault(); close(false); } };
