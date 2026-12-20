@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { readFile, readdir, stat, writeFile, mkdir, realpath } from 'fs/promises';
+import { readFile, readdir, stat, writeFile, mkdir, realpath, chmod, rename, unlink } from 'fs/promises';
+import { randomUUID } from 'crypto';
 import { join, dirname, win32 as winPath } from 'path';
 import { existsSync, readdirSync } from 'fs';
 import { homedir } from 'os';
@@ -249,10 +250,54 @@ async function probeStdioStderr(cfg, timeoutMs = 6000) {
   });
 }
 
-// r229:命令行层禁用个人设置里的钩子(SessionEnd 等)与四个外部命令键,与 native-catalog.js 探测同源。
-// --settings 必须放在子命令之前,命令行才按命令行层设置处理;不放在前面会被当成 mcp 的参数。
-function withProbeSettings(args) {
-  return ['--settings', JSON.stringify(PROBE_SETTINGS), ...args];
+// r229:个人设置(~/.claude/settings.json)里有钩子或会执行外部命令的键时,给 mcp 子命令加前置 --settings,
+// 在命令行层禁用个人设置里的钩子(SessionEnd 等)与四个外部命令键,内容与 native-catalog.js 探测同源。
+// --settings 传自有目录里的文件路径而非内联 JSON:Windows 经 cmd.exe 起 claude.cmd 时内联 JSON 的双引号会被打碎
+// (见 chat.js jsonArgsToTempFiles 注释),传路径各平台走同一条路;--settings 必须放在子命令之前。
+// 个人设置里没有这些键时原样返回 args,不改变无关调用的 argv。
+const PROBE_HELPER_KEYS = ['apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'otelHeadersHelper'];
+async function withProbeSettings(args) {
+  let need = false;
+  let raw;
+  try { raw = await readFile(join(CLAUDE_DIR, 'settings.json'), 'utf-8'); }
+  catch (e) { need = e?.code !== 'ENOENT'; } // 不存在:无需防护;其它读错:保守视为需要
+  if (raw !== undefined) {
+    let s;
+    try { s = JSON.parse(raw); } catch { need = true; } // 解析失败:保守视为需要
+    if (s && typeof s === 'object' && !Array.isArray(s)) {
+      const h = s.hooks;
+      if (h && typeof h === 'object' && (Array.isArray(h) ? h.length > 0 : Object.keys(h).length > 0)) need = true;
+      if (PROBE_HELPER_KEYS.some((k) => typeof s[k] === 'string' && s[k].length > 0)) need = true;
+    }
+  }
+  if (!need) return args;
+  const text = JSON.stringify(PROBE_SETTINGS);
+  // 写文件或改名失败时退回内联,保证子命令仍能起
+  const inline = ['--settings', text, ...args];
+  try {
+    const file = join(ownEmptyDir(), 'probe-settings.json');
+    let same = false;
+    try { same = (await readFile(file, 'utf-8')) === text; } catch { /* 不存在或读不了:重写 */ }
+    if (!same) {
+      // 唯一临时文件 + rename:并发不会读到半截,同进程并发也不撞名
+      const tmp = `${file}.${process.pid}-${randomUUID()}.tmp`;
+      try {
+        await writeFile(tmp, text, { encoding: 'utf-8', flag: 'wx', mode: 0o600 });
+        await chmod(tmp, 0o600).catch(() => {});
+        await rename(tmp, file);
+      } catch (e) {
+        if (e?.code !== 'EEXIST') await unlink(tmp).catch(() => {}); // EEXIST:那份文件不是这次建的不删
+        throw e;
+      }
+    } else {
+      await chmod(file, 0o600).catch(() => {});
+    }
+    let shown = file;
+    try { shown = await realpath(file); } catch { /* 用原路径 */ }
+    return ['--settings', shown, ...args];
+  } catch {
+    return inline;
+  }
 }
 
 // All `claude ...` invocations go through execFile with an args array — no shell, no injection.
@@ -268,7 +313,7 @@ async function runClaude(args, {
 } = {}) {
   // 路径解析统一走 claude-resolver(与检测面板/聊天链路同源,PATH 外安装位也可用);
   // Windows 的 .cmd/.bat 不是真正可执行文件,claudeCommand 已包好 cmd.exe /c。
-  const { file, args: fullArgs, opts: execOpts } = claudeCommand(withProbeSettings(args));
+  const { file, args: fullArgs, opts: execOpts } = claudeCommand(await withProbeSettings(args));
   const isWin = process.platform === 'win32';
   // Windows:直接子进程是 cmd.exe,execFile 内建超时只 TerminateProcess 掉 cmd.exe,真正的
   // claude(mcp login 时内含 OAuth 回调 HTTP server)成孤儿占死端口 → 重试登录一直失败。
@@ -1150,7 +1195,7 @@ async function runMcpAdd(args, name) {
   try {
     // r110:opts 必须并进来 —— Windows 上 claude 是 claude.cmd,经 cmd.exe 起时参数里的
     // `mcp<2`(paper-search 预设的合法参数)会被 cmd 当成 stdin 重定向,报"找不到指定的文件"。
-    const { file, args: fullArgs, opts: execOpts } = claudeCommand(withProbeSettings(args));
+    const { file, args: fullArgs, opts: execOpts } = claudeCommand(await withProbeSettings(args));
     res = await execFileP(file, fullArgs, { encoding: 'utf-8', cwd: ownEmptyDir(), timeout: 20000, env: { ...process.env }, maxBuffer: 8 * 1024 * 1024, ...execOpts });
   } catch (e) {
     // 同名已存在时 claude mcp add **退出码非零** 且把 "already exists" 打到 stderr → 走这里。
