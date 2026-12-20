@@ -94,6 +94,7 @@ try {
     assert.deepEqual(out, { ok: false, status: 500, code: 'SESSION_WRITE_FAILED', error: '改写失败,原会话可能未改动' });
     clean(lines.join('\n'), '改写抛错的日志');
     assert.ok(!lines.join('\n').includes('rename boom'), '日志不得记系统错误原文');
+    assert.ok(lines.join('\n').includes('Error'), '日志应保留错误类名');
   });
   await check('② 写备份抛错:返回 error 为固定文案「备份失败,会话未改动」,不带系统原文与路径', async () => {
     const sid = randomUUID();
@@ -107,16 +108,17 @@ try {
     assert.deepEqual(out, { ok: false, status: 500, code: 'SESSION_BACKUP_FAILED', error: '备份失败,会话未改动' });
     clean(lines.join('\n'), '写备份抛错的日志');
     assert.ok(!lines.join('\n').includes('disk full'), '日志不得记系统错误原文');
+    assert.ok(lines.join('\n').includes('ENOSPC'), '日志应保留错误码');
   });
 
   // ── sessions.js 删除会话路由:unlink 失败(697)与外层 catch ──
-  await check('③ 删除会话 unlink 失败:500 固定文案「删除会话失败」,不带系统原文与路径;路由体内不再有 e.message', async () => {
+  await check('③ 删除会话 unlink 失败:500 固定文案「无法删除会话文件」(前端另拼「删除失败：」前缀,避免重复),不带系统原文与路径', async () => {
     const sid = randomUUID();
     const file = path.join(DIR, `${sid}.jsonl`);
     fs.mkdirSync(path.join(file, 'keep'), { recursive: true }); // 目录占用 jsonl 路径 → unlink 失败且错误原文含完整路径
     const { v: r, lines } = await quiet(() => call('DELETE', `/sessions/${sid}?projectHash=${HASH}`));
     assert.equal(r.status, 500, r.text.slice(0, 240));
-    assert.deepEqual(r.body, { error: '删除会话失败' });
+    assert.deepEqual(r.body, { error: '无法删除会话文件' });
     clean(r.text, '删会话 unlink 失败响应');
     clean(lines.join('\n'), '删会话 unlink 失败日志');
   });
@@ -128,7 +130,8 @@ try {
     assert.ok(b > a, '找不到删除会话路由结束位置');
     const body = src.slice(a, b);
     assert.ok(!body.includes('.message'), '删除会话路由仍把系统错误原文拼进响应');
-    assert.equal((body.match(/error: '删除会话失败'/g) || []).length, 2, '内层与外层两处 500 都应为固定文案');
+    assert.equal((body.match(/error: '无法删除会话文件'/g) || []).length, 2, '内层与外层两处 500 都应为固定文案');
+    assert.ok(!/error:\s*'[^']*'\s*\+/.test(body) && !/error:\s*`/.test(body), '两处 error 必须是不含拼接的固定字面量');
   });
 
   // ── memory.js 三处 ──
@@ -165,7 +168,7 @@ try {
   });
 
   // ── session-history.js 路由级三处 + 源码锚(历史操作失败兜底难注入) ──
-  await check('⑧ GET 体检 500:固定文案「体检失败」,保持 {ok:false,code,error} 形状,不带系统原文与路径', async () => {
+  await check('⑧ GET 体检 500:固定文案「服务内部错误」(前端另拼「体检失败：」前缀,避免重复),保持 {ok:false,code,error} 形状,不带系统原文与路径', async () => {
     const sid = randomUUID();
     const file = path.join(DIR, `${sid}.jsonl`);
     fs.writeFileSync(file, `${JSON.stringify({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'q' } })}\n`);
@@ -177,7 +180,7 @@ try {
     try {
       const { v: r, lines } = await quiet(() => call('GET', `/sessions/${sid}/repair-official-compat?projectHash=${HASH}`));
       assert.equal(r.status, 500, r.text.slice(0, 240));
-      assert.deepEqual(r.body, { ok: false, code: 'SESSION_OPERATION_FAILED', error: '体检失败' });
+      assert.deepEqual(r.body, { ok: false, code: 'SESSION_OPERATION_FAILED', error: '服务内部错误' });
       clean(r.text, '体检查询失败响应');
       clean(lines.join('\n'), '体检查询失败日志');
     } finally { await restore(); }
@@ -214,8 +217,15 @@ try {
   await check('⑩ 源码锚:session-history.js 无 ${err.message}/${e.message} 拼接且六条固定文案齐全;memory.js 三处为固定文案且无 err.message', async () => {
     const sh = fs.readFileSync(new URL('../../server/routes/session-history.js', import.meta.url), 'utf8');
     assert.ok(!sh.includes('${err.message}') && !sh.includes('${e.message}'), 'session-history.js 仍把系统错误原文拼进文案');
-    for (const s of ['备份失败,会话未改动', '改写失败,原会话可能未改动', '历史操作失败', '体检失败', '备份读取失败', '打开备份位置失败']) {
-      assert.ok(sh.includes(s), `session-history.js 缺固定文案「${s}」`);
+    for (const re of [
+      /error: '备份失败,会话未改动'/,
+      /error: '改写失败,原会话可能未改动'/,
+      /fail\(res, 500, 'SESSION_OPERATION_FAILED', '历史操作失败'\)/,
+      /fail\(res, 500, 'SESSION_OPERATION_FAILED', '服务内部错误'\)/,
+      /fail\(res, 500, 'SESSION_OPERATION_FAILED', '备份读取失败'\)/,
+      /fail\(res, 500, 'SESSION_OPERATION_FAILED', '打开备份位置失败'\)/,
+    ]) {
+      assert.match(sh, re, `session-history.js 缺完整固定文案:${re}`);
     }
     const mem = fs.readFileSync(new URL('../../server/routes/memory.js', import.meta.url), 'utf8');
     assert.ok(!mem.includes('err.message'), 'memory.js 仍把系统错误原文回给页面');
