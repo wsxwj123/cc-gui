@@ -1120,7 +1120,7 @@ router.get('/sessions/:sessionId/repair-official-compat', async (req, res) => {
     res.json({ ok: true, changed, report, compatibility: 'compatible', wouldChange: changed });
   } catch (err) {
     console.warn(`[history-op] repair-official-compat sid=${historyOpSid8(req)} err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
-    fail(res, 500, 'SESSION_OPERATION_FAILED', '体检失败');
+    fail(res, 500, 'SESSION_OPERATION_FAILED', '服务内部错误');
   }
 });
 

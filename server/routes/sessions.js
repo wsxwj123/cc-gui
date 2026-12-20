@@ -702,7 +702,7 @@ router.delete('/sessions/:sessionId', async (req, res) => {
         return res.status(404).json({ error: 'session not found' });
       }
       console.warn(`[session-delete] 删除会话记录失败 err=${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
-      return res.status(500).json({ error: '删除会话失败' });
+      return res.status(500).json({ error: '无法删除会话文件' });
     }
     // r220:记录文件删掉之后、其余附带清理之前删同名附属目录(同开发包 deleteSession 先记录后目录);
     // 记录文件不在时上面已回 404,只剩 <编号>/ 的残留不动。内部吞错只记日志,不改变响应。
@@ -738,7 +738,7 @@ router.delete('/sessions/:sessionId', async (req, res) => {
     res.json({ deleted: deletedJsonl });
   } catch (err) {
     console.warn(`[session-delete] 删除会话失败 err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
-    res.status(500).json({ error: '删除会话失败' });
+    res.status(500).json({ error: '无法删除会话文件' });
   }
 });
 
