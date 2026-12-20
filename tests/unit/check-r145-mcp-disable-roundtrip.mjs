@@ -33,7 +33,9 @@ import { readFileSync, writeFileSync, appendFileSync, existsSync } from 'node:fs
 import { join } from 'node:path';
 const home = process.env.HOME;
 const CFG = join(home, '.claude.json');
-const argv = process.argv.slice(2);
+const rawArgv = process.argv.slice(2);
+// r229:被测代码在子命令前加 --settings <json>(命令行层禁用个人设置钩子);日志与解析都从子命令起。
+const argv = rawArgv[0] === '--settings' ? rawArgv.slice(2) : rawArgv;
 appendFileSync(join(home, 'fake-claude.log'), JSON.stringify(argv) + '\n');
 const [sub, cmd, ...rest] = argv;
 if (sub !== 'mcp') process.exit(0);

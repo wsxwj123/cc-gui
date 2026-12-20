@@ -17,6 +17,7 @@ import { parsePluginList, isSafePluginName } from '../utils/plugin-list.js';
 import { makeListCache } from '../utils/list-cache.js';
 import {
   readMcpTools, readPluginDetails, invalidateCatalog, CatalogError, toggleMcpInWorkspace, readWorkspaceMcpState,
+  PROBE_SETTINGS,
 } from '../services/native-catalog.js';
 import { decideMcpjson, ApprovalError, isMcpjsonNotApproved, notApprovedBody, mcpjsonStatus } from '../services/mcpjson-approval.js'; // r249b
 
@@ -248,6 +249,12 @@ async function probeStdioStderr(cfg, timeoutMs = 6000) {
   });
 }
 
+// r229:命令行层禁用个人设置里的钩子(SessionEnd 等)与四个外部命令键,与 native-catalog.js 探测同源。
+// --settings 必须放在子命令之前,命令行才按命令行层设置处理;不放在前面会被当成 mcp 的参数。
+function withProbeSettings(args) {
+  return ['--settings', JSON.stringify(PROBE_SETTINGS), ...args];
+}
+
 // All `claude ...` invocations go through execFile with an args array — no shell, no injection.
 // Async (not execFileSync) so a slow CLI cold start doesn't freeze the whole event loop —
 // and with it every other client's live SSE stream — for up to `timeout` ms.
@@ -261,7 +268,7 @@ async function runClaude(args, {
 } = {}) {
   // 路径解析统一走 claude-resolver(与检测面板/聊天链路同源,PATH 外安装位也可用);
   // Windows 的 .cmd/.bat 不是真正可执行文件,claudeCommand 已包好 cmd.exe /c。
-  const { file, args: fullArgs, opts: execOpts } = claudeCommand(args);
+  const { file, args: fullArgs, opts: execOpts } = claudeCommand(withProbeSettings(args));
   const isWin = process.platform === 'win32';
   // Windows:直接子进程是 cmd.exe,execFile 内建超时只 TerminateProcess 掉 cmd.exe,真正的
   // claude(mcp login 时内含 OAuth 回调 HTTP server)成孤儿占死端口 → 重试登录一直失败。
@@ -1143,7 +1150,7 @@ async function runMcpAdd(args, name) {
   try {
     // r110:opts 必须并进来 —— Windows 上 claude 是 claude.cmd,经 cmd.exe 起时参数里的
     // `mcp<2`(paper-search 预设的合法参数)会被 cmd 当成 stdin 重定向,报"找不到指定的文件"。
-    const { file, args: fullArgs, opts: execOpts } = claudeCommand(args);
+    const { file, args: fullArgs, opts: execOpts } = claudeCommand(withProbeSettings(args));
     res = await execFileP(file, fullArgs, { encoding: 'utf-8', cwd: ownEmptyDir(), timeout: 20000, env: { ...process.env }, maxBuffer: 8 * 1024 * 1024, ...execOpts });
   } catch (e) {
     // 同名已存在时 claude mcp add **退出码非零** 且把 "already exists" 打到 stderr → 走这里。
