@@ -213,6 +213,25 @@ try {
     eq(listTree(dir), [], '大写 UUID 的记录与附属目录都删了');
   }
 
+  // R228-SEC-1:入口先把编号统一转小写再定位与清理——只有小写命名的记录与附属目录时,大写编号的请求也删得掉
+  // (修前按大写拼文件路径找不到记录,回 404;只看记录文件在不在,别的会话不动)。
+  {
+    const hash = 'r220-upper-mixed'; const dir = join(PROJECTS, hash);
+    const sid = randomUUID(); const other = randomUUID();
+    seedSession(dir, sid); seedSession(dir, other); // 文件名与目录名都是小写
+    const before = listTree(dir);
+    eq(await del(sid.toUpperCase(), hash), { status: 200, body: { deleted: true } }, 'R228-SEC-1 大写编号删小写命名的会话');
+    eq(listTree(dir), without(before, sid), 'R228-SEC-1 小写记录与附属目录都删了,另一会话不动');
+    // 大小写不敏感的磁盘上文件层面看不出差别,再钉入口本身:删会话路由一开始把编号转小写,路由体内只经转小写后的变量使用
+    // (进程表、登记表、回退点等按编号查的内存/目录在小写名下登记,用大写编号查会漏)。
+    const sessionsSrc = readFileSync(new URL('../../server/routes/sessions.js', import.meta.url), 'utf8');
+    const routeAt = sessionsSrc.indexOf("router.delete('/sessions/:sessionId'");
+    ok(routeAt > 0, 'R228-SEC-1 找到删会话路由');
+    const routeBody = sessionsSrc.slice(routeAt, sessionsSrc.indexOf('\n});', routeAt) + 4);
+    ok(/const sid = (?:String\()?req\.params\.sessionId\)?\.toLowerCase\(\);/.test(routeBody), 'R228-SEC-1 删会话路由入口把 sessionId 转小写');
+    eq((routeBody.match(/req\.params\.sessionId/g) || []).length, 1, 'R228-SEC-1 删会话路由体内只在转小写那一行读原始参数');
+  }
+
   // 另:<编号>/ 删不掉(里面有去掉写权限的子目录)→ 仍 200;其后的附带清理照做;日志恰好一行、只含错误代码
   if (!(process.getuid && process.getuid() === 0)) {
     const hash = 'r220-locked'; const dir = join(PROJECTS, hash); const sid = randomUUID();

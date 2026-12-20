@@ -225,6 +225,21 @@ await check('公共约定·404 SESSION_NOT_FOUND:会话记录不在(三个接口
   assert.equal(liveCalls.length, 0);
 });
 
+await check('R228-SEC-1 编号大小写:大写编号的检查点列表与预演按同一小写会话处理(传给执行者的编号是小写)', async () => {
+  const s = session();
+  const q = `?projectHash=${encodeURIComponent(PH)}`;
+  const lower = await checkpoints(s.sid, q);
+  assert.equal(lower.status, 200, '小写编号读检查点 200');
+  const upper = await checkpoints(s.sid.toUpperCase(), q);
+  assert.equal(upper.status, 200, '大写编号也定位到同一份会话记录');
+  assert.deepEqual(upper.body, lower.body, '大写与小写读到同一份检查点');
+  liveImpl = liveFake({ canRewind: true, filesChanged: [path.join(WS, 'b.txt')], insertions: 1, deletions: 0 });
+  const r = await rewind(s.sid.toUpperCase(), { messageUuid: s.U2, dryRun: true });
+  assert.equal(r.status, 200, '大写编号预演 200');
+  assert.equal(r.body.ok, true);
+  assert.deepEqual(liveCalls, [[s.sid, s.U2, { dryRun: true, timeoutMs: 300 }]], '大写编号进到接口前已转小写');
+});
+
 await check('公共约定·404 MESSAGE_NOT_FOUND:编号合格但不在当前分支视图里(没有这条、旧分支)或不是用户提问(助手回复);不叫执行者', async () => {
   const s = session();
   liveImpl = liveFake({ canRewind: true, filesChanged: [path.join(WS, 'b.txt')] });
