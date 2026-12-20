@@ -3,8 +3,9 @@
  *
  * 口径约定：
  * - 仅当 outputTokens > 0 且 durationMs > 0 且均为有限数时返回有效速率，杜绝 NaN / Infinity；
- * - 流式结束落盘后，MessageList 会用磁盘 jsonl 的 turn 接管本地副本，通过 uuid / srcUuids
- *   短期缓存延续本轮实测平均速率；历史老消息无耗时数据时返回 null 安全降级隐藏。
+ * - r251:回合自带 durationMs 时优先按磁盘回合自身 usage.output_tokens / durationMs 计算，
+ *   无输出 token 就返回 null，绝不拿 rateCache 顶替；仅当缺少 durationMs 时才回退
+ *   tokensPerSec 与 uuid / srcUuids / mergedUuids 短期缓存；历史老消息无耗时数据时返回 null 安全降级隐藏。
  */
 
 const MAX_CACHE = 240;
@@ -45,6 +46,13 @@ export function rememberTurnRate(keys, rate) {
 
 export function lookupTurnRate(message) {
   if (!message) return null;
+  const hasDur = Number.isFinite(message.durationMs) && message.durationMs > 0;
+  if (hasDur) {
+    const fromDisk = computeTokenRate(message.usage?.output_tokens, message.durationMs);
+    if (fromDisk) return fromDisk;
+    if (Number.isFinite(message.tokensPerSec) && message.tokensPerSec > 0) return message.tokensPerSec;
+    return null;
+  }
   if (Number.isFinite(message.tokensPerSec) && message.tokensPerSec > 0) {
     return message.tokensPerSec;
   }
@@ -60,9 +68,6 @@ export function lookupTurnRate(message) {
     for (const u of message.mergedUuids) {
       if (u && rateCache.has(u)) return rateCache.get(u);
     }
-  }
-  if (Number.isFinite(message.durationMs) && message.durationMs > 0 && message.usage?.output_tokens > 0) {
-    return computeTokenRate(message.usage.output_tokens, message.durationMs);
   }
   return null;
 }

@@ -1932,9 +1932,13 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   // 的整轮累加 usage 替代(cache_read 会被加 N 遍)。
   const sessionUsageById = new Map();
   let lastPromptTsMs = null;
+  let lastFlushedTurn = null;
+  let lastFlushedNativeDur = false;
 
   function flushTurn() {
     if (currentTurn && (currentTurn.text.length > 0 || currentTurn.thinking.length > 0 || currentTurn.toolCalls.length > 0)) {
+      const nativeDur = currentTurn._durFromSystem === true;
+      delete currentTurn._durFromSystem;
       if (!(Number.isFinite(currentTurn.durationMs) && currentTurn.durationMs > 0)) {
         const endMs = currentTurn.timestamp ? Date.parse(currentTurn.timestamp) : NaN;
         const startMs = Number.isFinite(currentTurn._startTsMs) ? currentTurn._startTsMs : lastPromptTsMs;
@@ -1972,16 +1976,14 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       }
       delete currentTurn._usageById;
       messages.push(currentTurn);
+      lastFlushedTurn = currentTurn;
+      lastFlushedNativeDur = nativeDur;
     }
     currentTurn = null;
   }
 
   for (const record of records) {
     if (record.type === 'user') {
-      if (!record.isMeta && record.timestamp) {
-        const parsedTs = Date.parse(record.timestamp);
-        if (Number.isFinite(parsedTs)) lastPromptTsMs = parsedTs;
-      }
       // Claude Desktop injects a synthetic user message ("Continue from where
       // you left off.") flagged isMeta when it resumes a session. isMeta records
       // are CLI/Desktop bookkeeping, never a real prompt — Desktop itself never
@@ -2044,6 +2046,10 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
           // This is a real user prompt — flush previous turn and start new user message
           flushTurn();
           sawRealUser = true;
+          if (record.timestamp) {
+            const promptTs = Date.parse(record.timestamp);
+            if (Number.isFinite(promptTs)) lastPromptTsMs = promptTs;
+          }
           // r223(接口 3.8):合批提问行多给 mergedUuids,附件按推入顺序合并(合并前各编号在前、提问行自己的 uuid 最后,
           // 与命令行拼接文字的先后一致);其余提问行与改动前逐字节相同。
           const mergedUuids = mergedSendUuidsOf(record);
@@ -2198,9 +2204,19 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       const dur = Number(record.durationMs);
       if (Number.isFinite(dur) && dur > 0) {
         if (currentTurn) {
-          currentTurn.durationMs = dur;
-        } else if (messages.length > 0 && messages[messages.length - 1]?.type === 'turn' && !messages[messages.length - 1].durationMs) {
-          messages[messages.length - 1].durationMs = dur;
+          if (currentTurn._durFromSystem === true) {
+            currentTurn.durationMs = (Number.isFinite(currentTurn.durationMs) ? currentTurn.durationMs : 0) + dur;
+          } else {
+            currentTurn.durationMs = dur;
+            currentTurn._durFromSystem = true;
+          }
+        } else if (lastFlushedTurn) {
+          if (lastFlushedNativeDur) {
+            lastFlushedTurn.durationMs = (Number.isFinite(lastFlushedTurn.durationMs) ? lastFlushedTurn.durationMs : 0) + dur;
+          } else {
+            lastFlushedTurn.durationMs = dur;
+            lastFlushedNativeDur = true;
+          }
         }
       }
     } else if (record.type === 'system' && record.subtype === 'model_refusal_fallback') {

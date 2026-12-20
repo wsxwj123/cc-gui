@@ -5760,6 +5760,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r141:uuid 集合按【一条流】一个生命周期。普通发送(新回合)无条件复位;seeded reattach 是
     // 同一回合的续挂 —— 复位会把原流已收到的 uuid 丢掉,那个回合的判据① 静默失效、退化到 ②③。
     if (!reattachPid) roundUuidsRef.current = new Set();
+    // r251:速率缓存只记本流新收到的 uuid(重接不清 roundUuidsRef,不能拿它整批写缓存,否则历史回合被覆写成同一速率)
+    const streamOwnUuids = new Set();
     streamStartRef.current = seed?.streamStart
       || (reattachPid && detachTsBySidRef.current[selectedSession?.sessionId]) || Date.now();
     // r146 R2:本流自己的起流时刻(闭包常量)。streamStartRef 是【窗格级】的:切到别的会话后,
@@ -6626,6 +6628,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             conversationResetFrom = event.session_id || streamSid || null;
             setChatMessages([]);
             roundUuidsRef.current = new Set();   // r141:旧会话归档,它的 uuid 不得留到新会话
+            streamOwnUuids.clear();
             dropUserStash(conversationResetFrom); // r118:旧会话归档,它的暂存气泡别在切回时被补回来
             dropRetained(conversationResetFrom); // r182:旧会话归档,它的留存副本一并删
             dropStashedLocalNotices(conversationResetFrom); // r246:旧会话的暂存提示同样作废
@@ -7158,7 +7161,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             // r141:partial 路径的 uuid 收集。真 CLI 实测:stream_event 包装层每条事件的 uuid
             // 互不相同,只有 message_start 那条是消息级 —— 逐 delta 收会把 5 个非消息级 uuid
             // 也塞进集合(永远对不上历史,只会污染判据)。
-            if (ev.type === 'message_start' && event.uuid) roundUuidsRef.current.add(String(event.uuid));
+            if (ev.type === 'message_start' && event.uuid) { const _u = String(event.uuid); roundUuidsRef.current.add(_u); streamOwnUuids.add(_u); }
 
             // Main turn — top-level model output
             // 等待状态(G):新一次 API 调用的内容开始到达 → 之前的重试/限流等待已结束,清行。
@@ -7327,7 +7330,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             }
             // r141:判据① 的 uuid 来源 —— 整条快照型 assistant 事件(真 CLI 实测:这条事件的
             // `uuid` 与写进 jsonl 的同一条记录逐字相同)。子代理的已在上面 `continue` 分流掉。
-            if (event.uuid) roundUuidsRef.current.add(String(event.uuid));
+            if (event.uuid) { const _u = String(event.uuid); roundUuidsRef.current.add(_u); streamOwnUuids.add(_u); }
             if (event.is_api_error_message === true) sawApiErrorMessage = true;
             // r65:非 partial 的第三方(mimo 等)不发 delta,整条 assistant 快照即其全部产出;据此置位。
             markSawOutput();
@@ -7988,8 +7991,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         const finalDurationMs = resultDurationMs || (firstOutputAt ? (Date.now() - firstOutputAt) : (turnStreamStart ? (Date.now() - turnStreamStart) : 0));
         const finalOutputTok = resultUsage?.output_tokens || liveOutputTokens || 0;
         const finalTokensPerSec = computeTokenRate(finalOutputTok, finalDurationMs);
-        if (finalTokensPerSec) {
-          rememberTurnRate([finalTurnUuid, ...roundUuidsRef.current], finalTokensPerSec);
+        // r251:速率缓存只写本流新收到的 uuid(重接不清 roundUuidsRef,整批写入会把历史回合覆写成同一速率);
+        // 重接却没拿到真实 resultDurationMs 时不拿残缺计时写缓存。
+        if (finalTokensPerSec && (!reattachPid || resultDurationMs)) {
+          rememberTurnRate([finalTurnUuid, ...streamOwnUuids], finalTokensPerSec);
         }
         if (retainKind && (!reattachPid || seeded)) {
           // 静默超时 / 进程退出时常带着没回执的工具调用:像停止那条路径一样补终态,工具卡不再一直转圈。
