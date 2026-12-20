@@ -218,7 +218,7 @@ import {
   Sun, Moon, Monitor, Bot, History, Loader2, Shield, FolderTree, Terminal,
   Archive, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Gauge, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
-  Download, ClipboardCopy, LayoutGrid, MoreHorizontal, Star, Puzzle,
+  Download, ClipboardCopy, LayoutGrid, MoreHorizontal, Star, Puzzle, Package,
   Image as ImageIcon, Paperclip, Send, CornerLeftUp, Zap,
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
@@ -1090,11 +1090,11 @@ const PANEL_MAP = {
   // cgui-run-in-terminal 事件落到这个面板。
   term: { label: '终端', icon: Terminal, component: TerminalPanel },
   changes: { label: '文件审查', icon: FileDiff, component: FileReviewPanel },
-  monitor: { label: 'Subagent 监控', icon: Bot, component: AgentMonitorPanel },
-  agents: { label: '自定义 Agent（写入 ~/.claude/agents）', icon: SquarePen, component: AgentsPanel },
+  monitor: { label: 'Subagent 监控', icon: Activity, component: AgentMonitorPanel },
+  agents: { label: '自定义 Agent（写入 ~/.claude/agents）', icon: Bot, component: AgentsPanel },
   usage: { label: '用量统计', icon: BarChart3, component: UsagePanel },
   processes: { label: '进程管理 / 停止', icon: Activity, component: ProcessPanel },
-  mcp: { label: '工具（MCP 服务器 · 插件）', icon: Server, component: MCPPanel },
+  mcp: { label: '工具（MCP 服务器 · 插件）', icon: Wrench, component: MCPPanel },
   skills: { label: 'Skill 市场（导入官方技能）', icon: Sparkles, component: SkillsPanel },
   memory: { label: 'CLAUDE.md 指令', icon: BookText, component: MemoryPanel },
   // r16-3 生图:自定义生图 provider(独立配置,不写 ~/.claude/settings.json)
@@ -1102,7 +1102,7 @@ const PANEL_MAP = {
   // r73 统一扩展市场:三类扩展的发现层(Skill / 插件 / MCP)。既有三个入口全部保留,
   // 这里只并"逛与装"这半边。位置排在 settings 之前:Cmd/Ctrl+1..9 按前 9 项取,
   // 插在此处不改动任何既有快捷键(image 本就在 9 之外,settings 恒为 0)。
-  market: { label: '扩展市场（Skill · 插件 · MCP 浏览与安装）', icon: Puzzle, component: MarketPanel },
+  market: { label: '扩展市场（Skill · 插件 · MCP 浏览与安装）', icon: Package, component: MarketPanel },
   // 文案改名(用户指定,仅显示名,id/组件/事件不动):坞入口叫「设置」,本面板入口叫「通用」。
   settings: { label: '通用', icon: Settings, component: SettingsPanel },
 };
