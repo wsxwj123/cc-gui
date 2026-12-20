@@ -37,7 +37,7 @@ export default function WorkspaceTrustDialog() {
   useEffect(() => registerTrustDialogCloser(closer), []);
   useEffect(() => {
     if (!state) return undefined;
-    const onKey = (e) => { if (e.key === 'Escape' && !state.busy) { e.preventDefault(); close(false); } };
+    const onKey = (e) => { const cur = stateRef.current; if (e.key === 'Escape' && cur && !cur.busy) { e.preventDefault(); close(false); } };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [state]);
