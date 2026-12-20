@@ -3,8 +3,11 @@
 // (例如页面打开之后才由终端或其他客户端新建的工作区),点击命中行原先什么也不发生、只清空搜索词。
 // 期望:找不到时向服务端重取一次工作区列表再按 hash 重找;找到就用重取到的 project(含 path)走原打开链路;
 // 仍找不到才只清空搜索词;已加载的情况保持同步打开、不额外请求。
+// 重取在飞期间用户又点了别的命中或清空了搜索(Esc/点 X):重取回来不得覆盖后来的选择/撤销取消。
+// 重取失败(网络断/服务端 500)时侧栏已加载的工作区列表不得被清空。
 // 做法:从 UnifiedSidebar.jsx 取出 handlePickHit 函数字面量,用最小桩依赖(projects 快照、useStore.getState、
-// fetchProjects、setSearchQuery)直接执行,对调用结果做行为断言;再补一条源码锚(分屏写聚焦窗格)。
+// fetchProjects、setSearchQuery、pickSeqRef)直接执行,对调用结果做行为断言;另加真实 store 验证 fetchProjects
+// 失败分支;再补一条源码锚(分屏写聚焦窗格)。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -22,13 +25,13 @@ function extractPickHit() {
   return sb.slice(at + 'const handlePickHit = '.length, semi); // 去掉声明的结尾分号,得到函数字面量
 }
 
-function makeHarness({ initialProjects, freshProjects, splitMode = false, activeTabIndex = 0, fetchFails = false, sessions = [] }) {
+function makeHarness({ initialProjects, freshProjects, splitMode = false, activeTabIndex = 0, fetchFails = false, sessions = [], deferred = false }) {
   const calls = [];
-  let query = '需要搜索的词';
   const state = {
     splitMode,
     activeTabIndex,
     projects: initialProjects, // 重取完成后 store 里换成新列表
+    searchQuery: '需要搜索的词',
     sessions,
     sessionsByProject: {},
     paneSessions: [],
@@ -42,18 +45,37 @@ function makeHarness({ initialProjects, freshProjects, splitMode = false, active
   };
   const useStore = { getState: () => state };
   let fetchCount = 0;
-  const fetchProjects = async () => {
+  let release = null;
+  const fetchProjects = () => {
     fetchCount += 1;
     calls.push(['fetchProjects']);
-    await Promise.resolve();
-    if (fetchFails) throw new Error('network-down');
-    state.projects = freshProjects;
+    if (deferred) {
+      return new Promise((resolve) => {
+        release = () => {
+          if (fetchFails) { state.projects = []; resolve(); return; } // 与真实 store 失败分支一致:列表落空、不抛
+          state.projects = freshProjects;
+          resolve();
+        };
+      });
+    }
+    return (async () => {
+      await Promise.resolve();
+      if (fetchFails) { state.projects = []; return; }
+      state.projects = freshProjects;
+    })();
   };
-  const setSearchQuery = (q) => { query = q; };
-  const fn = new Function('projects', 'useStore', 'fetchProjects', 'setSearchQuery', `return (${extractPickHit()});`)(
-    initialProjects, useStore, fetchProjects, setSearchQuery,
+  const setSearchQuery = (q) => { state.searchQuery = q; };
+  state.setSearchQuery = setSearchQuery;
+  const pickSeqRef = { current: 0 };
+  const fn = new Function('projects', 'useStore', 'fetchProjects', 'setSearchQuery', 'pickSeqRef', `return (${extractPickHit()});`)(
+    initialProjects, useStore, fetchProjects, setSearchQuery, pickSeqRef,
   );
-  return { fn, calls, state, get fetchCount() { return fetchCount; }, get query() { return query; } };
+  return {
+    fn, calls, state,
+    get fetchCount() { return fetchCount; },
+    get query() { return state.searchQuery; },
+    releaseFetch() { assert.ok(release, '没有在飞的重取请求'); release(); },
+  };
 }
 
 const flush = async (fn, hit) => { await fn(hit); await new Promise((r) => setTimeout(r, 0)); };
@@ -122,7 +144,7 @@ await check('P4 分屏:未加载工作区打开到聚焦窗格', async () => {
   assert.ok(fm && fm[3] && fm[3].tab === 2, '消息拉到聚焦窗格');
 });
 
-await check('P5 重取失败:不抛未处理异常,只清空搜索词', async () => {
+await check('P5 重取失败(列表落空):不抛未处理异常、不打开、只清空搜索词', async () => {
   const h = makeHarness({ initialProjects: [projA], freshProjects: [], fetchFails: true });
   let unhandled = null;
   const onUnhandled = (e) => { unhandled = e; };
@@ -135,6 +157,36 @@ await check('P5 重取失败:不抛未处理异常,只清空搜索词', async ()
   assert.equal(h.query, '', '清空搜索词');
 });
 
+await check('P6 重取在飞期间用户又点了已加载的命中:重取回来不得覆盖后点的选择', async () => {
+  const h = makeHarness({ initialProjects: [projA], freshProjects: [projA, projTmp], deferred: true });
+  const pending = h.fn(hitTmp); // 点未加载命中 A,重取在飞
+  assert.equal(h.fetchCount, 1, 'A 触发重取');
+  await flush(h.fn, { ...hitTmp, projectHash: 'hA', sessionId: 's-a' }); // 用户随后点已加载命中 B
+  assert.ok(h.calls.some((c) => c[0] === 'setSelectedSession' && c[1].sessionId === 's-a'), 'B 当场打开');
+  assert.equal(h.query, '', 'B 收起搜索');
+  h.releaseFetch();
+  await pending;
+  await new Promise((r) => setTimeout(r, 0));
+  const opened = h.calls.filter((c) => c[0] === 'setSelectedSession').map((c) => c[1].sessionId);
+  assert.deepEqual(opened, ['s-a'], '最终只打开后点的 B,A 的续体不得再切走');
+  assert.ok(!h.calls.some((c) => c[0] === 'fetchMessages' && c[1] === 'sess-ext'), '不得为 A 拉消息');
+  assert.ok(!h.calls.some((c) => c[0] === 'setSelectedProject' && c[1].hash === tmp), '不得选中 A 的工作区');
+  assert.equal(h.query, '', '搜索词保持清空');
+});
+
+await check('P7 重取在飞期间用户清空了搜索(Esc/点 X):重取回来不得再打开', async () => {
+  const h = makeHarness({ initialProjects: [projA], freshProjects: [projA, projTmp], deferred: true });
+  const pending = h.fn(hitTmp);
+  h.state.setSearchQuery(''); // 用户按 Esc 或点 X 清除搜索
+  h.releaseFetch();
+  await pending;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(!names(h.calls).includes('setSelectedProject'), '取消后不得打开工作区');
+  assert.ok(!names(h.calls).includes('setSelectedSession') && !names(h.calls).includes('setActiveTabSession'), '取消后不得切会话');
+  assert.ok(!names(h.calls).includes('fetchMessages'), '取消后不得拉消息');
+  assert.equal(h.query, '', '搜索词保持清空');
+});
+
 await check('T1 源码锚:handlePickHit 仍然只清空自己的搜索词、分屏口径不变', async () => {
   const body = extractPickHit();
   assert.match(body, /\.splitMode/, 'pickHit 分 splitMode');
@@ -143,6 +195,40 @@ await check('T1 源码锚:handlePickHit 仍然只清空自己的搜索词、分�
   assert.match(body, /setSelectedSession\(/, '非 split 仍走选中槽');
   assert.ok(!body.match(/setPaneSession\(0,/), '不许恒写 pane 0');
   assert.match(body, /setSearchQuery\(''\)/, '仍会清空搜索词');
+});
+
+await check('T2 真实 store:fetchProjects 网络失败或服务端 500 时保留已加载的工作区列表(不清空)', async () => {
+  const storage = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+  if (!globalThis.window) globalThis.window = globalThis;
+  if (!globalThis.addEventListener) globalThis.addEventListener = () => {};
+  if (!globalThis.removeEventListener) globalThis.removeEventListener = () => {};
+  if (!globalThis.matchMedia) globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  let mode = 'ok';
+  globalThis.fetch = async () => {
+    if (mode === 'ok') return { status: 200, ok: true, json: async () => [projA] };
+    if (mode === '500') return { status: 500, ok: false, json: async () => ({ error: 'boom' }) };
+    throw new Error('network-down');
+  };
+  const { useStore } = await import('../../client/src/stores/sessionStore.js');
+  const st = () => useStore.getState();
+  await st().fetchProjects();
+  assert.equal(st().projects.length, 1, 'T2 前置:先加载到一个工作区');
+  mode = 'throw';
+  await st().fetchProjects();
+  assert.deepEqual(st().projects.map((p) => p.hash), ['hA'], 'T2 网络失败不得清空已加载的工作区列表');
+  assert.ok(st().error, 'T2 网络失败照旧记 error');
+  mode = '500';
+  await st().fetchProjects();
+  assert.deepEqual(st().projects.map((p) => p.hash), ['hA'], 'T2 服务端 500 不得清空已加载的工作区列表');
+  assert.ok(st().error, 'T2 服务端 500 要记 error(不再静默落空)');
+  mode = 'ok';
+  await st().fetchProjects();
+  assert.equal(st().error, null, 'T2 成功即清 error');
 });
 
 console.log(`\ncheck-r249-22-pick-hit: ${pass} passed, ${fails.length} failed`);
