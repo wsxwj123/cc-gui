@@ -191,13 +191,19 @@ check('C4 EffortSelector:文字 span 加 cgui-effort-label;drop="up" 时回落�
     '回落只写本实例 permKey(多窗格各自独立,不写全局)');
 });
 
-check('C5 窄工具行容器(max-width 400px)同时隐藏权限与思考强度的文字标签', () => {
+check('C5 窄工具行容器:≤400px 隐藏权限与思考强度文字;极窄(最小窗格 240px)连下拉箭头也隐藏不溢出', () => {
   const at = css.indexOf('@container (max-width: 400px)');
   assert.ok(at > 0, '找不到 @container (max-width: 400px)');
   const block = css.slice(at, css.indexOf('}', at) + 1);
   assert.match(block, /\.cgui-perm-label[^{]*\{\s*display:\s*none;\s*\}/, '隐藏权限文字');
   assert.match(block, /\.cgui-effort-label[^{]*\{\s*display:\s*none;\s*\}/, '隐藏思考强度文字');
   assert.match(css, /\.cgui-composer-tools \{ container-type: inline-size; \}/, '工具行仍是尺寸查询容器');
+  // 实测:最小窗格(240px)工具行仅约 174px,只藏文字时两枚选择器各约 42px+三个 32px 图标按钮+间隙≈198px 会溢出 24px;
+  // 更窄断点把两个下拉箭头也藏掉(各省约 14px),余量足够不溢出。
+  const tightAt = css.indexOf('@container (max-width: 200px)');
+  assert.ok(tightAt > 0, '缺少更窄断点 @container (max-width: 200px) 隐藏下拉箭头');
+  const tight = css.slice(tightAt, css.indexOf('}', tightAt) + 1);
+  assert.match(tight, /\.cgui-composer-tools\s+\.ctrl-caret\s*\{\s*display:\s*none;\s*\}/, '极窄断点隐藏 .cgui-composer-tools .ctrl-caret');
 });
 
 // ── D. GuideTour 步骤顺序 ─────────────────────────────────────────
