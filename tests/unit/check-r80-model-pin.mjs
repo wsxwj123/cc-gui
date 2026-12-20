@@ -114,9 +114,13 @@ check('T2b 模型选择器 Home 分支指向待发草稿键 HOME_DRAFT_KEY', () 
   assert.match(app, /<ModelSelector[^>]*permKey=\{headerModelKey\}/,
     'ModelSelector 未绑 headerModelKey');
 });
-check('T2f 力度选择器仍绑 headerPermKey(Home 力度写全局,不许改成一次性 pin)', () => {
-  assert.match(app, /<EffortSelector[^>]*permKey=\{headerPermKey\}/,
-    'EffortSelector 被改绑 → Home 设的全局默认力度会退化成一次性 pin');
+check('T2f 力度选择器随输入框迁回后,Home 那颗不绑会话键(Home 力度写全局,不许改成一次性 pin)', () => {
+  // 版式调整:顶栏不再放力度/权限;Home 输入框并排渲染 PermissionModeSelector + EffortSelector(drop="up"),
+  // 后者不传 permKey → setEffortFor(null, e) 写全局默认,与原顶栏 headerPermKey=null 时同一落盘行为。
+  assert.match(app, /<PermissionModeSelector\s*\/>\s*<EffortSelector\s+drop="up"\s*\/>/,
+    'Home 输入框应有不绑 permKey 的力度选择器(Home 设的力度写全局默认,不退化成一次性 pin)');
+  assert.ok(!/<EffortSelector[^>]*permKey=\{headerPermKey\}/.test(app),
+    '顶栏的力度选择器已移除,不得再出现绑定 headerPermKey 的旧挂法');
 });
 check('T2c HOME_DRAFT_KEY 由键构造单一来源 steerQueue.js 导出', () => {
   assert.match(steer, /export const HOME_DRAFT_KEY\s*=/,

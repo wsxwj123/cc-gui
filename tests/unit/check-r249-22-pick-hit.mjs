@@ -231,7 +231,11 @@ await check('T3 源码锚:用户随后点侧栏会话行或新建会话会使旧
   const newAt = sb.indexOf('const handleNew = (project) => {');
   assert.ok(newAt > 0, '找不到 handleNew');
   const newBlock = sb.slice(newAt, sb.indexOf('\n  };', newAt));
-  assert.match(newBlock, /pickSeqRef\.current\s*(\+\+|\+= 1)/, 'handleNew 确认后新建会话时递增 pickSeqRef');
+  assert.match(newBlock, /pickSeqRef\.current\s*(\+\+|\+= 1)/, 'handleNew 新建会话时递增 pickSeqRef');
+  const bumpAt = newBlock.search(/pickSeqRef\.current\s*(\+\+|\+= 1)/);
+  const trustAt = newBlock.indexOf('ensureWorkspaceTrusted(');
+  assert.ok(trustAt > 0, 'handleNew 仍先经 ensureWorkspaceTrusted 确认');
+  assert.ok(bumpAt < trustAt, 'handleNew 须在调用 ensureWorkspaceTrusted 之前递增 pickSeqRef:等信任框期间旧搜索重取返回即作废');
 });
 
 await check('T1 源码锚:handlePickHit 仍然只清空自己的搜索词、分屏口径不变', async () => {

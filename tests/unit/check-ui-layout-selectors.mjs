@@ -1,0 +1,225 @@
+#!/usr/bin/env node
+// 分屏比例布局 + 权限模式/思考强度迁回输入框 + 使用指引顺序 的单测(轻档)。
+// A. 分屏比例纯函数(utils/home.js):等权默认、拖动只改相邻两格且不低于最小宽、其余比例不动。
+// B. SplitMain 源码锚:比例权重 + 统一 flex 样式 + 双击均分 + 不再恢复旧像素缓存 + 既有锚点保留。
+// C. 选择器位置:顶栏模型组只剩 ProviderSwitcher/ModelSelector/PaneCountPicker;桌面输入框含权限+思考强度(权限在左、
+//    思考强度紧随其后且仅桌面);手机输入框只有权限;首页输入框权限+思考强度;思考强度文字加 cgui-effort-label;
+//    drop="up" 时回落提示向上弹出;窄容器隐藏两个文字标签。
+// D. GuideTour:「权限模式（6 档）」「推理力度」两步移回输入框段,顺序与工具行从左到右一致。
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import * as home from '../../client/src/utils/home.js';
+
+const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+const read = (p) => readFileSync(join(ROOT, p), 'utf8');
+const app = read('client/src/App.jsx');
+const chat = read('client/src/components/ChatInput.jsx');
+const css = read('client/src/index.css');
+const guide = read('client/src/components/GuideTour.jsx');
+const splitterSrc = read('client/src/hooks/useResizable.jsx');
+
+let pass = 0; const fails = [];
+const check = (name, fn) => {
+  try { fn(); pass += 1; console.log('  ok  ' + name); }
+  catch (e) { fails.push(name + ': ' + e.message); console.log('  FAIL ' + name + '\n       ' + e.message); }
+};
+const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg}(实际 ${a},期望 ${b})`);
+
+// ── A. 分屏比例纯函数 ─────────────────────────────────────────────
+check('A1 等权默认:任意 paneCount 全员 1,每次新数组', () => {
+  assert.equal(typeof home.equalPaneWeights, 'function', '缺 equalPaneWeights');
+  for (const n of [2, 3, 4, 6]) {
+    const w = home.equalPaneWeights(n);
+    assert.deepEqual(w, Array(n).fill(1), `${n} 分屏应全员等权`);
+    assert.notEqual(w, home.equalPaneWeights(n), '每次返回新数组');
+  }
+  assert.deepEqual(home.equalPaneWeights(0), [1], '非法数量回落 1 格');
+  assert.deepEqual(home.equalPaneWeights(undefined), [1], '未传数量回落 1 格');
+});
+
+check('A2 拖动分隔条只改相邻两格:按两格合计像素宽分配,其余不动', () => {
+  assert.equal(typeof home.dragAdjacentPaneWeights, 'function', '缺 dragAdjacentPaneWeights');
+  const base = [1, 1, 1, 1];
+  const r = home.dragAdjacentPaneWeights({ weights: base, paneCount: 4, index: 1, startLeft: 300, pairTotal: 600, dx: 90 });
+  assert.equal(r.length, 4);
+  assert.equal(r[0], 1, '第 0 格不动');
+  assert.equal(r[3], 1, '第 3 格不动');
+  near(r[0] + r[1] + r[2] + r[3], 4, '总权重不变');
+  near(r[1] / (r[1] + r[2]), (300 + 90) / 600, '两格比例对应当前像素宽 390/600');
+  near(r[1] + r[2], 2, '相邻两格权重和不变');
+  assert.deepEqual(base, [1, 1, 1, 1], '不得原地改动传入数组');
+});
+
+check('A3 拖动保底:两格都不低于 240px,其余分屏比例不动', () => {
+  // 起始两格 300+300=600,往左猛拖 → 左格停在 240,右格 360
+  const rl = home.dragAdjacentPaneWeights({ weights: [2, 1, 1, 3], paneCount: 4, index: 1, startLeft: 300, pairTotal: 600, dx: -500 });
+  assert.equal(rl[0], 2, '其余分屏权重不变(左外)');
+  assert.equal(rl[3], 3, '其余分屏权重不变(右外)');
+  near(rl[1], 2 * (240 / 600), '左格权重按 240px 比例');
+  near(rl[2], 2 * (360 / 600), '右格权重按 360px 比例');
+  // 往右猛拖 → 右格停在 240,左格 360
+  const rr = home.dragAdjacentPaneWeights({ weights: [2, 1, 1, 3], paneCount: 4, index: 1, startLeft: 300, pairTotal: 600, dx: 500 });
+  near(rr[1], 2 * (360 / 600), '左格权重按 360px 比例');
+  near(rr[2], 2 * (240 / 600), '右格权重按 240px 比例');
+  eqPair(rr, 2);
+  // 第 0 条分隔条(0 与 1)权重不等时也按比例分
+  const r0 = home.dragAdjacentPaneWeights({ weights: [2, 1, 3], paneCount: 3, index: 0, startLeft: 400, pairTotal: 600, dx: 50 });
+  near(r0[0], 3 * (450 / 600), '0 与 1 的合计权重 3 按 450/600 分给左格');
+  near(r0[1], 3 * (150 / 600), '右格按 150/600');
+  assert.equal(r0[2], 3, '第 2 格权重不动');
+  function eqPair(w, sum) { near(w[1] + w[2], sum, '相邻两格权重和保持不变'); }
+});
+
+check('A4 边界:两格合计已到最小宽或非法入参时不产生 NaN/不改变权重', () => {
+  const base = [1, 1, 1];
+  const tight = home.dragAdjacentPaneWeights({ weights: base, paneCount: 3, index: 0, startLeft: 240, pairTotal: 480, dx: 50 });
+  assert.deepEqual(tight, base, '合计恰为 2×240 时拖不动,原样返回');
+  assert.notEqual(tight, base, '返回副本');
+  const bad = home.dragAdjacentPaneWeights({ weights: base, paneCount: 3, index: 5, startLeft: 300, pairTotal: 600, dx: 10 });
+  assert.deepEqual(bad, base, '越界分隔条原样返回');
+  const sparse = home.dragAdjacentPaneWeights({ weights: [1], paneCount: 3, index: 1, startLeft: 300, pairTotal: 600, dx: 0 });
+  assert.equal(sparse.length, 3, '权重数组长度不足时补齐');
+  for (const v of sparse) assert.ok(Number.isFinite(v) && v > 0, '权重均为有限正数');
+});
+
+// ── B. SplitMain 源码锚 ───────────────────────────────────────────
+const smAt = app.indexOf('function SplitMain(');
+const smEnd = app.indexOf('\nfunction RightPanel(', smAt);
+const sm = smAt >= 0 && smEnd > smAt ? app.slice(smAt, smEnd) : '';
+
+check('B1 SplitMain 用比例权重:默认等权,paneCount 变化重置,不恢复旧像素缓存', () => {
+  assert.ok(sm, '找不到 SplitMain 函数体');
+  assert.ok(!sm.includes('cgui-pane-widths-'), '不得恢复旧的绝对像素宽度缓存 cgui-pane-widths-*');
+  assert.ok(!/localStorage/.test(sm), 'SplitMain 不再读写 localStorage 像素宽度');
+  assert.match(sm, /const \[weights, setWeights\] = useState\(\(\) => equalPaneWeights\(paneCount\)\);?/,
+    '初始权重全员等权');
+  assert.match(sm, /useEffect\(\(\) => \{\s*setWeights\(equalPaneWeights\(paneCount\)\);\s*\}, \[paneCount\]\)/,
+    '切换 paneCount 时重置全员等权');
+  const homeImport = (app.match(/import\s*\{[^}]*\}\s*from\s*'\.\/utils\/home\.js'/) || [''])[0];
+  assert.ok(/\bequalPaneWeights\b/.test(homeImport), 'App 从 utils/home.js 引入 equalPaneWeights');
+  assert.ok(/\bdragAdjacentPaneWeights\b/.test(homeImport), 'App 从 utils/home.js 引入 dragAdjacentPaneWeights');
+});
+
+check('B2 多分屏统一按权重伸缩(最小宽 240),soloPane 单屏样式保留', () => {
+  assert.match(sm, /\{ flexGrow: weights\[i\] \?\? 1, flexShrink: 1, flexBasis: 0, minWidth: 240 \}/,
+    '非 solo 的每个窗格统一 flexGrow=权重、flexShrink=1、flexBasis=0、minWidth=240');
+  assert.ok(sm.includes("{ flexGrow: 1, flexShrink: 1, minWidth: '320px' }"), '单屏 soloPane 原有样式保留');
+  assert.ok(!sm.includes('26em'), '最后一格不再用 minWidth 26em 单独吸收余量');
+  assert.ok(!sm.includes('flexShrink: 0'), '不再有固定像素宽不收缩的窗格');
+  assert.ok(!sm.includes('widths[i] ?? 480'), '去掉旧的固定像素宽度数组');
+  assert.ok(!sm.includes('i === paneCount - 1'), '窗格样式不再按是否最后一格分支');
+});
+
+check('B3 拖动只调相邻两格比例;双击分隔条恢复全员均分', () => {
+  assert.match(sm, /const MIN_PANE_PX = 240;/, '最小窗格宽常量为 240');
+  assert.match(sm, /dragAdjacentPaneWeights\(\{/, '拖动走比例纯函数');
+  assert.match(sm, /startLeft/, '拖动起点取相邻两格像素宽');
+  assert.match(sm, /pairTotal/, '拖动按两格合计像素宽换算');
+  assert.match(sm, /onDoubleClick=\{\(\) => setWeights\(equalPaneWeights\(paneCount\)\)\}/,
+    '双击分隔条恢复全员均分');
+  assert.match(splitterSrc, /export function Splitter\(\{[^}]*onDoubleClick[^}]*\}\)/, 'Splitter 接收 onDoubleClick');
+  assert.match(splitterSrc, /onDoubleClick=\{onDoubleClick\}/, 'Splitter 把 onDoubleClick 透传到分隔条节点');
+});
+
+check('B4 既有锚点与身份保留:data-testid、data-cgui-pane-split、paneKey、closePaneGuarded、单显门控', () => {
+  for (const token of [
+    'data-testid="pane-split"', 'data-cgui-pane-split=""', 'data-pane-count={panes.length}',
+    'data-testid="pane"', 'const paneKey = (paneIds && paneIds[i]) ?? `pane-${i}`;',
+    'closePaneGuarded(i)', 'paneMountsSessionDetail({ soloPane, hasSession, focused })',
+    'data-owner-key={paneOwnerKey || undefined}',
+  ]) {
+    assert.ok(sm.includes(token), 'SplitMain 缺少既有锚点/逻辑: ' + token);
+  }
+});
+
+// ── C. 权限模式与思考强度迁回输入框 ───────────────────────────────
+check('C1 顶栏模型组只剩 ProviderSwitcher、ModelSelector、PaneCountPicker', () => {
+  const topAt = app.indexOf('data-cgui-group="topbar-model"');
+  assert.ok(topAt > 0, '找不到 topbar-model 组');
+  const groupEnd = app.indexOf('</div>', topAt);
+  const topGroup = app.slice(topAt, groupEnd);
+  for (const name of ['<ProviderSwitcher', '<ModelSelector', '<PaneCountPicker']) {
+    assert.ok(topGroup.includes(name), '顶栏模型组应保留 ' + name);
+  }
+  assert.ok(!topGroup.includes('<EffortSelector'), '顶栏模型组不得再有 EffortSelector');
+  assert.ok(!topGroup.includes('<PermissionModeSelector'), '顶栏模型组不得再有 PermissionModeSelector');
+  assert.equal((app.match(/<EffortSelector\b/g) || []).length, 1, 'App 里仅首页输入框保留一处 EffortSelector');
+  assert.equal((app.match(/<PermissionModeSelector\b/g) || []).length, 1, 'App 里仅首页输入框保留一处 PermissionModeSelector');
+});
+
+check('C2 首页输入框:权限模式旁并排思考强度(drop="up",不绑 permKey 写全局)', () => {
+  assert.match(app, /<PermissionModeSelector\s*\/>\s*<EffortSelector\s+drop="up"\s*\/>/,
+    '首页输入框应有 <PermissionModeSelector /> 与紧跟其后的 <EffortSelector drop="up" />');
+  assert.ok(!/<EffortSelector[^>]*permKey=\{headerPermKey\}/.test(app), '不再有绑 headerPermKey 的顶栏力度选择器');
+});
+
+check('C3 会话输入框工具行:权限在最左(桌面+手机),桌面紧跟思考强度,手机不加', () => {
+  assert.match(chat, /\{!mobileChrome && <EffortSelector permKey=\{permKey\} drop="up" tourAnchor=\{paneIsActive\} \/>\}/,
+    '桌面端(!mobileChrome)紧跟权限按钮渲染 EffortSelector(drop=up, tourAnchor=paneIsActive)');
+  const toolsAt = chat.indexOf('className="cgui-composer-tools');
+  assert.ok(toolsAt > 0, '找不到 .cgui-composer-tools 工具行');
+  const tools = chat.slice(toolsAt, toolsAt + 1400);
+  const pAt = tools.indexOf('<PermissionModeSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />');
+  const eAt = tools.indexOf('<EffortSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />');
+  assert.ok(pAt >= 0, '工具行最左无条件渲染 PermissionModeSelector(桌面与手机统一)');
+  assert.ok(eAt > pAt, '思考强度紧跟权限模式右侧');
+  assert.ok(!tools.includes('{mobileChrome && <PermissionModeSelector'), '旧的「仅手机渲染权限」写法已移除');
+  const beforePerm = tools.slice(0, pAt);
+  assert.ok(!/<button|data-cgui="attach-btn"/.test(beforePerm), '权限按钮之前不得再插别的按钮(它是最左侧)');
+});
+
+check('C4 EffortSelector:文字 span 加 cgui-effort-label;drop="up" 时回落提示向上弹出', () => {
+  const effAt = chat.indexOf('export function EffortSelector(');
+  assert.ok(effAt > 0, '找不到 EffortSelector');
+  const nextExport = chat.indexOf('\nexport ', effAt + 10);
+  const eff = chat.slice(effAt, nextExport > effAt ? nextExport : effAt + 9000);
+  assert.match(eff, /className=\{`ctrl-label cgui-effort-label text-\[11px\][^`]*`\}/,
+    '思考强度文字 span 带 cgui-effort-label 类');
+  const fellAt = eff.indexOf('{fellNotice && (');
+  assert.ok(fellAt > 0, '找不到 fellNotice 提示');
+  const fell = eff.slice(fellAt, fellAt + 600);
+  assert.match(fell, /drop === 'up'\s*\?\s*'bottom-full mb-1'\s*:\s*'top-full mt-1'/,
+    '回落提示按 drop 选方向:up 用 bottom-full mb-1,默认仍 top-full mt-1');
+  assert.match(eff, /setEffort: \(id\) => useStore\.getState\(\)\.setEffortFor\(permKey, id\)/,
+    '回落只写本实例 permKey(多窗格各自独立,不写全局)');
+});
+
+check('C5 窄工具行容器(max-width 400px)同时隐藏权限与思考强度的文字标签', () => {
+  const at = css.indexOf('@container (max-width: 400px)');
+  assert.ok(at > 0, '找不到 @container (max-width: 400px)');
+  const block = css.slice(at, css.indexOf('}', at) + 1);
+  assert.match(block, /\.cgui-perm-label[^{]*\{\s*display:\s*none;\s*\}/, '隐藏权限文字');
+  assert.match(block, /\.cgui-effort-label[^{]*\{\s*display:\s*none;\s*\}/, '隐藏思考强度文字');
+  assert.match(css, /\.cgui-composer-tools \{ container-type: inline-size; \}/, '工具行仍是尺寸查询容器');
+});
+
+// ── D. GuideTour 步骤顺序 ─────────────────────────────────────────
+check('D1 权限模式与推理力度两步回到输入框段,顺序与工具行一致(composer → 权限 → 推理力度 → 附件 → 旁问)', () => {
+  const step = (sel) => {
+    const re = new RegExp(`\\['${sel}', '([^']+)', '([^']+)'`);
+    const m = guide.match(re);
+    assert.ok(m, `找不到步骤 ${sel}`);
+    return { group: m[1], title: m[2], at: m.index };
+  };
+  const composer = step('composer');
+  const mode = step('mode-selector');
+  const effort = step('effort-selector');
+  const attach = step('attach');
+  const aside = step('aside');
+  assert.equal(mode.group, '主会话区 · 输入框', '权限模式归入输入框段');
+  assert.equal(effort.group, '主会话区 · 输入框', '推理力度归入输入框段');
+  assert.ok(mode.at > composer.at, '输入框本体先介绍,再介绍其中的权限模式');
+  assert.ok(effort.at > mode.at, '从左到右:权限模式在推理力度左边');
+  assert.ok(attach.at > effort.at && aside.at > attach.at, '工具行从左到右:权限 → 推理力度 → 附件 → 旁问');
+  const topStart = guide.indexOf('顶栏 · 模型与布局组');
+  const topEnd = guide.indexOf('顶栏 · 系统组', topStart);
+  const topBlock = guide.slice(topStart, topEnd);
+  assert.ok(topStart > 0 && topEnd > topStart, '找不到顶栏模型组注释段');
+  assert.ok(!topBlock.includes("'effort-selector'") && !topBlock.includes("'mode-selector'"),
+    '顶栏 · 模型与布局 段不得再列出推理力度/权限模式');
+});
+
+console.log(`\ncheck-ui-layout-selectors: ${pass} passed, ${fails.length} failed`);
+process.exit(fails.length ? 1 : 0);
