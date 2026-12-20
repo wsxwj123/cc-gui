@@ -17,6 +17,7 @@ import {
   agentKey,
   agentOpenFailureAction,
   agentSourceState,
+  agentTerminalAuthoritative,
   buildAgentRows,
   fetchAgentHistory,
   historyReadFailureText,
@@ -128,19 +129,32 @@ await check('R244-1 + R183b-5:终态可信的条目立即历史,水合/猜测终
   assert.deepEqual(agentSourceState({ evidence: null, nonTerminal: true }), { running: true, label: '实时' });
   assert.deepEqual(agentSourceState({ evidence: 'ended', nonTerminal: true }), { running: false, label: '历史' });
   assert.deepEqual(agentSourceState({ evidence: 'ended', nonTerminal: true, terminalAuthoritative: false }), { running: false, label: '历史' });
-  // 视图消费方:SubagentView 用条目自身状态算 nonTerminal,并算出终态是否可信传给 agentSourceState;
-  // running 驱动标题来源、状态字样、回合与停止按钮。
+  // 视图消费方:SubagentView 用条目自身状态算 nonTerminal,并调用纯函数 agentTerminalAuthoritative 算可信终态
+  // 传给 agentSourceState;running 驱动标题来源、状态字样、回合与停止按钮。
   const view = readFileSync(join(ROOT, 'client/src/components/SubagentView.jsx'), 'utf8');
   assert.match(view, /const nonTerminal = !AGENT_TERMINAL_STATUSES\.has\(status\);/);
-  const auth = view.slice(view.indexOf('const terminalAuthoritative'), view.indexOf('agentSourceState({'));
-  assert.ok(auth, '须在调用 agentSourceState 前算出 terminalAuthoritative');
-  assert.match(auth, /!nonTerminal/, '只有条目已是终态才可能是可信终态');
-  assert.match(auth, /taskManaged === true/, 'taskManaged 条目收到权威任务事件');
-  assert.match(auth, /settledBy !== 'level'|settledBy === 'level'/, '按存活集猜测的 level 终态不算可信');
-  assert.match(auth, /optimisticStop === true|!!agent\??\.optimisticStop/, '用户单卡停止的乐观终态可信');
-  assert.match(auth, /settledBy === 'gone'/, '停止后服务端已无该任务的 gone 终态可信');
+  assert.match(view, /const terminalAuthoritative = agentTerminalAuthoritative\(agent, nonTerminal\);/);
   assert.match(view, /agentSourceState\(\{ evidence, nonTerminal, terminalAuthoritative \}\)/);
   assert.match(view, /const canStop = running;\s*\n\s*const working = running;/);
+  // 结果未知的 gone 显示中性「已结束」,不冒充绿勾完成(R244 评审建议 3)
+  assert.match(view, /已结束/, 'settledBy 的 done 须有中性「已结束」字样');
+});
+
+await check('agentTerminalAuthoritative:只有可信终态才压过运行证据(水合/兜底/level 猜测不算)', () => {
+  // 可信:权威通知写入的标记(含水合条目收到真实失败/停止)、用户单卡乐观停止、停止后落空 gone、taskManaged 非 level。
+  assert.equal(agentTerminalAuthoritative({ terminalAuthoritative: true, status: 'error' }, false), true, '权威通知标记(水合条目也适用)');
+  assert.equal(agentTerminalAuthoritative({ optimisticStop: true, status: 'stopped' }, false), true, '单卡乐观停止');
+  assert.equal(agentTerminalAuthoritative({ settledBy: 'gone', status: 'done' }, false), true, '停止落空 gone');
+  assert.equal(agentTerminalAuthoritative({ taskManaged: true, status: 'stopped' }, false), true, 'taskManaged 权威终态');
+  // 不可信:水合 done/stopped/working、非 taskManaged 兜底终态、level 猜测、非终态、无条目。
+  assert.equal(agentTerminalAuthoritative({ hydrated: true, status: 'done' }, false), false, '水合 done(后台启动回执)不可信');
+  assert.equal(agentTerminalAuthoritative({ hydrated: true, status: 'working' }, false), false);
+  assert.equal(agentTerminalAuthoritative({ status: 'done' }, false), false, '顶层 result 兜底终态不可信');
+  assert.equal(agentTerminalAuthoritative({ status: 'stopped' }, false), false, '正常回合 finally 兜底 stopped 不可信');
+  assert.equal(agentTerminalAuthoritative({ taskManaged: true, status: 'done', settledBy: 'level' }, false), false, 'level 猜测不算');
+  assert.equal(agentTerminalAuthoritative({ terminalAuthoritative: true, status: 'error' }, true), false, '非终态时不适用');
+  assert.equal(agentTerminalAuthoritative({ optimisticStop: true, status: 'working' }, true), false, '非终态时不适用');
+  assert.equal(agentTerminalAuthoritative(null, false), false);
 });
 
 // ── ② 迟到响应丢弃 ────────────────────────────────────────────────────────────

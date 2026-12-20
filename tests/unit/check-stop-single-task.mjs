@@ -17,8 +17,10 @@ const st = () => useStore.getState();
 const calls = [];
 let stopTaskStopped = true;   // 属主 slot 是否命中
 let stopTaskError = null;     // { status, code, error } = 服务端失败信封(四档用例)
+let stopTaskThrow = false;    // true = stop-task 网络抛错(验证乐观态回滚)
 globalThis.fetch = async (url, opts) => {
   calls.push({ url: String(url), opts });
+  if (stopTaskThrow && String(url).includes('/stop-task')) throw new Error('network down');
   if (String(url) === '/api/agents/active') {
     return { status: 200, json: async () => ({ agents: [
       { kind: 'chat-process', pid: 'sdk-1', sessionId: 'sid-A', stoppable: true },   // 属主,应发
@@ -139,5 +141,31 @@ stopTaskError = null;
     '落空必须落终态 + settledBy:gone');
   assert.ok(!/status: prevStatus, finishedAt: null/.test(store), '不得再回滚成原状态(僵尸卡根因)');
 }
+
+// 11) R244-1/R183b-5:水合 done 的后台在跑子代理(视图凭证据显示在跑)点停止,服务端确认停掉 → 落可信的 stopped,
+//     否则条目永远停在「工作中」且证据压过水合 done。
+stopTaskStopped = true; stopTaskError = null;
+st().upsertAgent('tu-9', { sessionId: 'sid-A', status: 'done', hydrated: true });
+const r9 = await st().stopSingleTask('sid-A', 'tu-9');
+assert.equal(st().activeAgents['tu-9'].status, 'stopped', '水合 done 的后台子代理停掉后显示已停止');
+assert.equal(st().activeAgents['tu-9'].terminalAuthoritative, true, '服务端确认停掉写可信终态');
+assert.equal(st().activeAgents['tu-9'].optimisticStop, false);
+assert.ok(r9 && r9.stopped === true);
+
+// 12) 水合 done 的后台子代理点停止但服务端查无此任务(早已结束/重启丢记账)→ 落 settledBy:gone,不冒充完成
+stopTaskStopped = false;
+st().upsertAgent('tu-10', { sessionId: 'sid-A', status: 'done', hydrated: true });
+await st().stopSingleTask('sid-A', 'tu-10');
+assert.equal(st().activeAgents['tu-10'].settledBy, 'gone', '查无任务 → gone(中性已结束)');
+stopTaskStopped = true;
+
+// 13) 停止请求网络抛错 → 乐观 stopped 必须回滚为原状态并清标记,不许把仍在跑的子代理显示成已停止
+stopTaskThrow = true;
+st().upsertAgent('tu-11', { sessionId: 'sid-A', status: 'working' });
+const r11 = await st().stopSingleTask('sid-A', 'tu-11');
+stopTaskThrow = false;
+assert.equal(st().activeAgents['tu-11'].status, 'working', '请求失败回滚原状态,不谎称已停');
+assert.equal(st().activeAgents['tu-11'].optimisticStop, false, '乐观标记清掉');
+assert.ok(r11 && r11.stopped === false && r11.code && r11.error, '把失败原因回给调用方');
 
 console.log('PASS check-stop-single-task');
