@@ -106,6 +106,23 @@ await check('T4 WorkspaceTrustDialog:stateRef 同步写(不靠滞后 effect);clo
   const onTrustHead = src.slice(onTrustAt, src.indexOf('let r = null;', onTrustAt));
   assert.ok(onTrustHead.includes('busy: true'), 'onTrust 先同步写 busy:true');
   assert.ok(onTrustHead.includes('putState('), 'onTrust 经 putState 同步写 stateRef');
+  // 写入失败/范围变化复位 busy 也须走 putState,否则 stateRef 会永久停在 busy:true(停止键之后一直被吞)
+  const onTrustBody = src.slice(onTrustAt, src.indexOf('\n  };', onTrustAt));
+  assert.equal((onTrustBody.match(/putState\(/g) || []).length >= 3, true, 'onTrust 的 busy 复位与错误态也经 putState 写 ref');
+  assert.ok(!/setState\(\(s\) =>/.test(src), '组件内不得再有只改 state 不改 ref 的函数式 setState');
+  // close 须同步清 ref,否则关闭后 closer 仍看到旧框
+  const closeAt = src.indexOf('const close = (value) => {');
+  assert.ok(closeAt > 0, '缺少 close');
+  const closeBody = src.slice(closeAt, src.indexOf('\n  };', closeAt));
+  assert.match(closeBody, /stateRef\.current\s*=\s*null\s*;/, 'close 同步置 stateRef.current = null');
+  // 重复打开时先用 ref 结算旧框
+  assert.match(src, /stateRef\.current\?\.resolve\(false\)\s*;/, 'open 时先同步结算旧框');
+  // Esc 监听必须同步读 ref 的 busy,不能读渲染闭包里的 state.busy(同帧连按 Esc 会取消正在写入的信任框)
+  const keyAt = src.indexOf('const onKey = (e) => {');
+  assert.ok(keyAt > 0, '缺少 Esc 监听');
+  const keyLine = src.slice(keyAt, src.indexOf('\n', keyAt));
+  assert.ok(keyLine.includes('stateRef.current'), 'Esc 监听同步读 stateRef.current');
+  assert.ok(!/!state\.busy/.test(keyLine), 'Esc 监听不得读渲染闭包里的 state.busy');
 });
 
 await check('T5 App.handleStop:无进程时可取消/写入中吞掉停止;不误关无关弹框;取消后不置停止中', () => {
