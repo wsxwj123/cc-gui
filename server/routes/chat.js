@@ -5296,7 +5296,14 @@ function applyEffortForBusySlot(procs, sessionId, effort) {
   if (!hit) return null;
   const { slot } = hit;
   if (slot.currentEffort === effort || typeof slot.query?.applyFlagSettings !== 'function') return null;
-  return withControlTimeout(slot.query.applyFlagSettings({ effortLevel: effort }), QUEUE_EFFORT_HOT_SWITCH_TIMEOUT_MS, '切换思考强度')
+  let pending;
+  try {
+    pending = slot.query.applyFlagSettings({ effortLevel: effort });
+  } catch (e) {
+    console.warn(`[chat] 推入前热切思考强度失败(${effort}):`, e?.message || e);
+    return null;
+  }
+  return withControlTimeout(Promise.resolve(pending), QUEUE_EFFORT_HOT_SWITCH_TIMEOUT_MS, '切换思考强度')
     .then(() => {
       slot.currentEffort = effort;
       return true;
@@ -5308,8 +5315,8 @@ function applyEffortForBusySlot(procs, sessionId, effort) {
     });
 }
 
-// r237-2:steer 热切前的只读预检(口径与 acceptSteer / pushToBusySlot 对齐),
-// 避免在重号/冲突/已撤回/无在跑槽/跨会话内部回合/旧版 CLI 等无需或不可热切场景下篡改进程 currentEffort。
+// r237-2:steer 热切前的只读预检(口径与 acceptSteer / pushToBusySlot(priority:null) / promote 对齐),
+// 避免在重号/冲突/已撤回/无在跑槽场景下篡改进程 currentEffort。
 function canPrecheckEffortForSteer(procs, request) {
   for (const slot of procs.values()) {
     if (!slot || slot.sessionId !== request.sessionId) continue;
@@ -5321,13 +5328,7 @@ function canPrecheckEffortForSteer(procs, request) {
     && (!prior.sessionId || prior.sessionId === request.sessionId))) {
     return false;
   }
-  const hit = findBusySlot(procs, request.sessionId);
-  if (!hit || hit.slot.internalTurn) return false;
-  if (hit.slot.cliInitSeen === true
-    && !(Array.isArray(hit.slot.cliCapabilities) && hit.slot.cliCapabilities.includes('msg_lifecycle_v1'))) {
-    return false;
-  }
-  return true;
+  return !!findBusySlot(procs, request.sessionId);
 }
 
 export async function handleSteerPost(req, res, procs = activeProcesses) {
