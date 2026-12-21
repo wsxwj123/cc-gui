@@ -867,8 +867,8 @@ check('安全审计八轮回归(5致命+2重要):结构化封闭find路径、f (
   ]) {
     assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R8-F5/I2 应全部命中(含危险判据): ${cmd}`);
   }
-  // 非目标短骨架插值不误报
-  assert.equal(m.isDangerousCommand('PowerShell', B('$obj."Get$(\'Name\')"()')), false);
+  // 非目标短骨架普通变量插值不误报(含 $( 的动态双引号成员调用已于十五轮致命 3 统一保守拦截)
+  assert.equal(m.isDangerousCommand('PowerShell', B('$obj."Get$name"()')), false);
 });
 
 check('安全审计九轮回归(5致命+1重要):谓词位未引号拆词、撤销dir豁免、case三修净、PS写命令禁动态参数与显式inBareWord状态机', () => {
@@ -1374,6 +1374,73 @@ check('安全审计十四轮回归(4致命+2重要+2建议):双引号嵌套$@与
   ]) {
     assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R14-I2 应命中: ${cmd}`);
   }
+});
+
+check('安全审计十五轮回归(4致命):双引号${x:-$\'$@\'}、续行<\\<LF><EOF、废除psSkipParenExpr动态双引号成员调用、首词花括号列表{find,.,-delete}', () => {
+  // 致命 1:Bash find 双引号内 ${x:-$'$@'} 多词展开(禁止按 ANSI-C 吞字面量)
+  for (const cmd of [
+    'set -- a -de\'\'lete b; find . -name "${x:-$\'$@\'}"',
+    'set -- f -de\'\'lete; find . -type "${x:-$\'$@\'}"',
+    'set -- f -de\'\'lete; find . -type "${x:-$\'${@}\'}"',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R15-F1 应命中: ${cmd}`);
+  }
+
+  // 致命 2:Bash <\<LF><EOF 续行拆分 heredoc 运算符
+  assert.deepEqual(
+    f4('Bash', "cat <\\\n<EOF\necho '\nEOF\nr''m -r''f /tmp/x # '"),
+    [true, true, true, false]
+  );
+  assert.deepEqual(
+    f4('Bash', "cat <\\\n<EOF\n'\nEOF\nfind . -name 'a;b' -de$(true)lete # '"),
+    [true, true, true, true]
+  );
+  // 合法 <<< here-string 不误判为 heredoc
+  assert.deepEqual(f4('Bash', 'cat <<< "hello"'), [false, false, false, false]);
+
+  // 致命 3:废除 psSkipParenExpr,合法成员名前缀后出现 $( 且后续存在 '(' 直接保守判危险
+  for (const cmd of [
+    '[IO.File]::"De$(Out-Null -InputObject +\' ; Write-Output l)ete"(\'a.txt\')',
+    '[IO.File]::"De$(Out-Null -InputObject +# ; Write-Output l)ete"(\'a.txt\')',
+    '[IO.File]::"De$(Out-Null -InputObject +<# ; Write-Output l)ete"(\'a.txt\')',
+    '[IO.File]::"De$($x=1+#)\n2;\'l\')ete"(\'a.txt\')',
+    '[IO.File]::"De$($x=1+<#)#>2;\'l\')ete"(\'a.txt\')',
+    '[IO.File]::"De$($x=1=<#)#>1;\'l\')ete"(\'a.txt\')',
+    '[IO.File]::"De$((pwd).Path+\')\'\'|Out-Null;\'l\')ete"(\'a.txt\')',
+    '[IO.File]::"De$($x=(pwd).Path+\')\'\';\'l\')ete"(\'a.txt\')',
+    '[IO.File]::"De$(Out-Null -InputObject:\')\'\';\'l\')ete"(\'a.txt\')',
+    '[IO.File]::"$(Write-Output Delete)"(\'a.txt\')',
+    '$f."De$(Write-Output l)ete"()',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R15-F3 危险判据应命中: ${cmd}`);
+  }
+  // 正常双引号字符串与成员调用防误报
+  for (const cmd of [
+    'Write-Output "$(Get-Date)"',
+    'Write-Output "a.$(Get-Date)"',
+    'Write-Output "x." $(Get-Date)',
+    'Write-Output "x."; $(Get-Date)',
+    'Write-Output "a.delete-old()"',
+  ]) {
+    assert.equal(m.isDangerousCommand('PowerShell', B(cmd)), false, `R15-F3 不应误报 isDangerousCommand: ${cmd}`);
+  }
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Write-Output "$(Get-Date)"')), false);
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Write-Output "a.$(Get-Date)"')), false);
+
+  // 致命 4:Bash 首词单花括号列表 {find,.,-delete} / {f''ind,.,-de''lete} / {f''ind,.,-ex''ec,sh,-c,id,{},+}
+  for (const cmd of [
+    '{find,.,-delete}',
+    "{f''ind,.,-de''lete}",
+    "{f''ind,.,-ex''ec,sh,-c,id,{},+}",
+    '{/usr/bin/find,.,-delete}',
+    '{find,.,-de$(true)lete}',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R15-F4 应命中: ${cmd}`);
+  }
+  // 普通非 find 首词花括号列表与安全 find 列表防误报
+  assert.equal(m.isDangerousCommand('Bash', B('{a,b} foo bar')), false);
+  assert.equal(m.isDangerousCommand('Bash', B('{echo,hello,-delete}')), false);
+  assert.equal(m.isDangerousCommand('Bash', B('{find,.,-type,f}')), false);
 });
 
 check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及全部 16 KB PowerShell 注释/成员/空白 DoS 压测):全部达标且无异常', () => {
