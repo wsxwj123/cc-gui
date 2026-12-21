@@ -17,10 +17,6 @@ import { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SELF = fileURLToPath(import.meta.url);
-if (process.platform === 'win32') {
-  console.log('check-r242-line-separators: skipped on win32(分叉段依赖 POSIX 夹具)');
-  process.exit(0);
-}
 if (!process.env.CU_TEST_HOME) {
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'cgui-r242-unit-')));
   const home = join(tmp, 'home');
@@ -123,7 +119,7 @@ for (const [label, eol, finalEol, fill] of [
 }
 
 // ── ③ 分叉:新文件含带 U+2028 的记录,父链不断 ─────────────────────────────
-{
+if (process.platform !== 'win32') {
   const native = await import('../../server/services/fork-native.js');
   const { resolveProjectDirName } = await import('../../server/utils/safe-path.js');
   const sentinelDir = await native.forkSentinelDir();
@@ -157,6 +153,8 @@ for (const [label, eol, finalEol, fill] of [
     ok(out[2].message.content[0].content === `前半${LS}后半`, `${label}:第 3 条工具结果文字完整`);
     eq(out.slice(1).map((r) => r.parentUuid), out.slice(0, 5).map((r) => r.uuid), `${label}:父链不断(第 4 条的上一条是第 3 条)`);
   }
+} else {
+  console.log('check-r242-line-separators: ③ fork skipped on win32');
 }
 
 // ── ④ chat.js readHistoricalContextMeta:取 cwd 与模型的记录里带 U+2028 / U+2029(\r\n 行尾)也读得到 ─────

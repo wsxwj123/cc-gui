@@ -18,6 +18,28 @@
 
 const SYNCED_HEADER = /^\s*Synced from claude\.ai\b/i;
 const SYNCED_MARKET = 'synced';
+const PLUGIN_FIELDS = new Set(['version', 'path', 'status']);
+
+function matchPluginField(line) {
+  let start = 0;
+  const len = line.length;
+  while (start < len) {
+    const ch = line.charCodeAt(start);
+    if (ch !== 32 && ch !== 9 && ch !== 13 && ch !== 11 && ch !== 12 && ch !== 0xa0 && ch !== 0x2028 && ch !== 0x2029 && ch !== 0xfeff) break;
+    start += 1;
+  }
+  const colon = line.indexOf(':', start);
+  if (colon === -1) return null;
+  const key = line.slice(start, colon).toLowerCase();
+  if (!PLUGIN_FIELDS.has(key)) return null;
+  let valStart = colon + 1;
+  while (valStart < len) {
+    const ch = line.charCodeAt(valStart);
+    if (ch !== 32 && ch !== 9 && ch !== 13 && ch !== 11 && ch !== 12) break;
+    valStart += 1;
+  }
+  return [key, line.slice(valStart).trim()];
+}
 
 /**
  * @param {string} output `claude plugin list` 的标准输出(外部数据:只取用到的字段,形态不对就当没有)
@@ -53,10 +75,9 @@ export function parsePluginList(output) {
       continue;
     }
     if (!cur) continue;
-    const field = rawLine.match(/^\s*(Version|Path|Status):\s*(.*)$/i);
+    const field = matchPluginField(rawLine);
     if (!field) continue;
-    const key = field[1].toLowerCase();
-    cur[key] = field[2].trim();
+    cur[field[0]] = field[1];
   }
   flush();
   return { installed, synced };
