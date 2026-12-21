@@ -34,6 +34,7 @@ import { readOfficialModels } from '../utils/cli-official.js';
 import { checkQuotaConfig, sameHostURL } from '../services/provider-quota.js';
 // r126:GUI 配置 json 的守卫读写 —— 读不出(半写 / 损坏)就不许写、首读先备份、修好即恢复(BRIEF-r126)。
 import { readJsonGuarded, assertWritable, corruptWarning, isConfigGuardError, sendConfigGuardError } from '../utils/guarded-json.js';
+import { revealInFileManager } from '../utils/reveal-path.js';
 
 const execFileP = promisify(execFile);
 const CC_SWITCH_DB = join(homedir(), '.cc-switch', 'cc-switch.db');
@@ -819,19 +820,10 @@ export function computeUpdatedSettings(current, body, replace = false) {
 router.post('/settings/reveal', async (_req, res) => {
   try {
     const hasFile = existsSync(SETTINGS_PATH);
-    let cmd, args;
-    if (process.platform === 'darwin') {
-      cmd = 'open'; args = hasFile ? ['-R', SETTINGS_PATH] : [dirname(SETTINGS_PATH)];
-    } else if (process.platform === 'win32') {
-      cmd = 'explorer'; args = hasFile ? [`/select,${SETTINGS_PATH}`] : [dirname(SETTINGS_PATH)];
+    if (hasFile) {
+      await revealInFileManager(SETTINGS_PATH, { isDir: false, openDirOnly: false });
     } else {
-      cmd = 'xdg-open'; args = [dirname(SETTINGS_PATH)];
-    }
-    try {
-      await execFileP(cmd, args, { timeout: 10000 });
-    } catch (err) {
-      // explorer.exe 成功打开也常以非零退出码结束,Win 下不当失败(同 worktree/reveal)。
-      if (process.platform !== 'win32') throw err;
+      await revealInFileManager(dirname(SETTINGS_PATH), { isDir: true, openDirOnly: true });
     }
     res.json({ ok: true });
   } catch (err) {
