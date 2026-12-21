@@ -619,11 +619,11 @@ function findSafeTailSplit(s) {
   return findNormalizedTailSplit(s, 256);
 }
 
-// 互不锁死的多轨互补可见滑窗(六轮致命 1):
+// 互不锁死的多轨互补可见滑窗(六/八轮致命 1):
 // 轨 A1(visCarryOsc, mode:'osc'): 专管跨片 >4096B OSC, 永不被前文未闭合 DCS/SOS/PM/APC 锁死;
 // 轨 A2(visCarryDcs, mode:'dcs'): 专管跨片 >4096B DCS/SOS/PM/APC, 永不被前文未闭合 OSC 锁死;
 // 轨 A3(visCarry, mode:'all'): 覆盖跨片混合 OSC + DCS;
-// 轨 B(visCarryStateless): 无跨片持久化状态, 剥本片已闭合注释/ANSI/OSC/DCS/CSI;
+// 轨 B(visCarryStateless, mode:'none'): 永不锁死 OSC/DCS, 同时完整保留 CSI/nF 跨片态与有界 htmlPending;
 // 轨 C(visCarryKeep): 保留注释与 OSC/DCS 载荷正文。
 function createVisibleWindowState() {
   return {
@@ -636,6 +636,7 @@ function createVisibleWindowState() {
     escStateOsc: { inEscString: 0, mode: 'osc', htmlPending: '' },
     escStateDcs: { inEscString: 0, mode: 'dcs', htmlPending: '' },
     escState: { inEscString: 0, mode: 'all', htmlPending: '' },
+    escStateNone: { inEscString: 0, mode: 'none', htmlPending: '' },
   };
 }
 
@@ -665,7 +666,7 @@ function feedVisibleWindow(pieceUtf8, visState, matcher) {
       if (hasSecretInText(winMain, matcher)) return true;
       visState.visCarry = winMain.slice(-4096);
     }
-    const visStateless = normalizeVisibleForScan(safePrefix, false, null, false);
+    const visStateless = normalizeVisibleForScan(safePrefix, false, visState.escStateNone, false);
     if (visStateless) {
       const winStateless = visState.visCarryStateless + visStateless;
       if (hasSecretInText(winStateless, matcher)) return true;
@@ -679,7 +680,8 @@ function feedVisibleWindow(pieceUtf8, visState, matcher) {
     }
   }
   const hasHtmlPending = Boolean(
-    visState.escStateOsc.htmlPending || visState.escStateDcs.htmlPending || visState.escState.htmlPending
+    visState.escStateOsc.htmlPending || visState.escStateDcs.htmlPending
+    || visState.escState.htmlPending || visState.escStateNone.htmlPending
   );
   if (tail || hasHtmlPending) {
     // 对尚未提交的 rawTail 与 htmlPending 做全轨只读即时探测(复制 escState 快照且 flush=true), 防止末尾明文凭证漏检
@@ -689,9 +691,9 @@ function feedVisibleWindow(pieceUtf8, visState, matcher) {
     if (tailDcs && hasSecretInText(visState.visCarryDcs + tailDcs, matcher)) return true;
     const tailMain = normalizeVisibleForScan(tail, false, { ...visState.escState }, true);
     if (tailMain && hasSecretInText(visState.visCarry + tailMain, matcher)) return true;
+    const tailNone = normalizeVisibleForScan(tail, false, { ...visState.escStateNone }, true);
+    if (tailNone && hasSecretInText(visState.visCarryStateless + tailNone, matcher)) return true;
     if (tail) {
-      const tailStateless = normalizeVisibleForScan(tail, false, null, true);
-      if (tailStateless && hasSecretInText(visState.visCarryStateless + tailStateless, matcher)) return true;
       const tailKeep = normalizeVisibleForScan(tail, true, null, true);
       if (tailKeep && hasSecretInText(visState.visCarryKeep + tailKeep, matcher)) return true;
     }
@@ -702,7 +704,8 @@ function feedVisibleWindow(pieceUtf8, visState, matcher) {
 
 function flushVisibleWindow(visState, matcher) {
   const hasHtmlPending = Boolean(
-    visState.escStateOsc.htmlPending || visState.escStateDcs.htmlPending || visState.escState.htmlPending
+    visState.escStateOsc.htmlPending || visState.escStateDcs.htmlPending
+    || visState.escState.htmlPending || visState.escStateNone.htmlPending
   );
   if (!visState.rawTail && !hasHtmlPending) return false;
   const tail = visState.rawTail;
@@ -713,9 +716,9 @@ function flushVisibleWindow(visState, matcher) {
   if (visDcs && hasSecretInText(visState.visCarryDcs + visDcs, matcher)) return true;
   const visMain = normalizeVisibleForScan(tail, false, visState.escState, true);
   if (visMain && hasSecretInText(visState.visCarry + visMain, matcher)) return true;
+  const visNone = normalizeVisibleForScan(tail, false, visState.escStateNone, true);
+  if (visNone && hasSecretInText(visState.visCarryStateless + visNone, matcher)) return true;
   if (tail) {
-    const visStateless = normalizeVisibleForScan(tail, false, null, true);
-    if (visStateless && hasSecretInText(visState.visCarryStateless + visStateless, matcher)) return true;
     const visKeep = normalizeVisibleForScan(tail, true, null, true);
     if (visKeep && hasSecretInText(visState.visCarryKeep + visKeep, matcher)) return true;
   }

@@ -629,8 +629,8 @@ export function hasSecretInText(text, secretsOrMatcher) {
 
 // 供流式滑窗复用完整的 Stage 2 / 3a / 3b / 4 归一化(JSON/%XX 解码 + 双次 ANSI 剥离 + 零宽控制符 + HTML 标签 + 去空白)
 // keepPayloads=true 时保留 OSC/DCS/SOS/PM/APC 与 HTML 注释内部载荷文本;
-// escState({ inEscString: 0|1|2|3|4|5, mode?: 'all'|'osc'|'dcs', htmlPending?: '' }):
-//   1=OSC, 2=DCS/SOS/PM/APC, 3=CSI参数, 4=CSI中间, 5=nF ESC中间; 均严格 O(n) 且跨片不失真
+// escState({ inEscString: 0|1|2|3|4|5, mode?: 'all'|'osc'|'dcs'|'none', htmlPending?: '' }):
+//   1=OSC, 2=DCS/SOS/PM/APC, 3=CSI参数, 4=CSI中间, 5=nF ESC中间; mode==='none' 永不锁 1/2, 均严格 O(n) 且跨片不失真
 function stripAnsiWithEscState(str, escState) {
   const len = str.length;
   const trackMode = escState.mode || 'all';
@@ -779,9 +779,11 @@ export function normalizeVisibleForScan(text, keepPayloads = false, escState = n
     if (!flush) {
       const hMin = Math.max(0, s3a.length - 255);
       let holdAt = s3a.length;
-      const lastCmt = s3a.lastIndexOf('<!--');
-      if (lastCmt >= hMin && s3a.indexOf('-->', lastCmt + 4) === -1) {
-        holdAt = Math.min(holdAt, lastCmt);
+      const lastCmtClose = s3a.lastIndexOf('-->');
+      const cmtAfterClose = lastCmtClose === -1 ? 0 : lastCmtClose + 3;
+      const earliestCmt = s3a.indexOf('<!--', Math.max(hMin, cmtAfterClose));
+      if (earliestCmt !== -1) {
+        holdAt = Math.min(holdAt, earliestCmt);
       }
       const lastLt = s3a.lastIndexOf('<');
       if (lastLt >= hMin && s3a.indexOf('>', lastLt + 1) === -1) {
@@ -985,13 +987,18 @@ export function findNormalizedTailSplit(text, windowBytes = 256) {
     if (ch === 0x5c) {
       const rem = tLen - i;
       if (rem === 1) { cut = Math.min(cut, winStart + i); break; }
-      if (tail.charCodeAt(i + 1) === 0x75) {
+      const nextCh = tail.charCodeAt(i + 1);
+      if (nextCh === 0x75) {
         if (rem < 6) { cut = Math.min(cut, winStart + i); break; }
         const cp = parseHex4(tail, i + 2);
-        if (cp >= 0xd800 && cp <= 0xdbff && rem < 12) { cut = Math.min(cut, winStart + i); break; }
-        if (cp === 0x1b && rem === 7 && tail.charCodeAt(i + 6) === 0x5c) { cut = Math.min(cut, winStart + i); break; }
-        i += 5;
-      } else {
+        if (cp !== -1) {
+          if (cp >= 0xd800 && cp <= 0xdbff && rem < 12) { cut = Math.min(cut, winStart + i); break; }
+          if (cp === 0x1b && rem === 7 && tail.charCodeAt(i + 6) === 0x5c) { cut = Math.min(cut, winStart + i); break; }
+          i += 5;
+        }
+      } else if (nextCh === 0x2f || nextCh === 0x22 || nextCh === 0x5c
+        || nextCh === 0x6e || nextCh === 0x72 || nextCh === 0x74
+        || nextCh === 0x62 || nextCh === 0x66) {
         i += 1;
       }
     } else if (ch === 0x25) {
@@ -1056,10 +1063,12 @@ export function findNormalizedTailSplit(text, windowBytes = 256) {
   }
   const normHtml = uint16ToString(htmlCodes, htmlLen);
 
-  // 5) 在同源归一化串 normHtml 上统一扫描未闭合 <!-- 与未闭合 <
-  const lastCmt = normHtml.lastIndexOf('<!--');
-  if (lastCmt !== -1 && normHtml.indexOf('-->', lastCmt + 4) === -1) {
-    cut = Math.min(cut, winStart + htmlStarts[lastCmt]);
+  // 5) 在同源归一化串 normHtml 上统一扫描最早未闭合 <!-- 与未闭合 <
+  const lastCmtClose = normHtml.lastIndexOf('-->');
+  const cmtAfterClose = lastCmtClose === -1 ? 0 : lastCmtClose + 3;
+  const earliestCmt = normHtml.indexOf('<!--', cmtAfterClose);
+  if (earliestCmt !== -1) {
+    cut = Math.min(cut, winStart + htmlStarts[earliestCmt]);
   }
   const lastLt = normHtml.lastIndexOf('<');
   if (lastLt !== -1 && normHtml.indexOf('>', lastLt + 1) === -1) {
@@ -1336,14 +1345,14 @@ export async function readCapped(body, maxBytes = ERROR_BODY_MAX_BYTES) {
         total += value.byteLength;
         if (total > maxBytes) { overflow = true; break; }
       }
-      } catch {
-        failed = true;
-      } finally {
-        if (overflow || failed) {
-          try { await Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
-        }
-        try { reader.releaseLock(); } catch {}
+    } catch {
+      failed = true;
+    } finally {
+      if (overflow || failed) {
+        try { await Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
       }
+      try { reader.releaseLock(); } catch {}
+    }
   }
   const buf = Buffer.concat(chunks);
   return { buf: overflow ? buf.subarray(0, maxBytes) : buf, overflow, failed };

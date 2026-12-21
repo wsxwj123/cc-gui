@@ -1614,6 +1614,107 @@ process.on('unhandledRejection', (err) => unhandled.push(err));
     ok('W13-F4 normalized htmlPending (<256) defeats inflated zero-width/ANSI comments & tags');
   }
 
+  // (6n) W14 八轮安全审计精准边界回归(全段 <=7 字节切分, 覆盖致命 1/2/3)
+  {
+    const validHead = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"';
+    const segs7 = KEY.match(/.{1,7}/g); // 全部 <=7 字节, 任何单片不自命中 8 字窗口
+
+    // 致命 1: 片 1 未闭合 OSC + 片 2 未闭合 DCS 双锁 A1/A2/A3 后, 段间插跨片 >4096B CSI 与 23 片膨胀零宽注释 → mode:'none' 轨 B 捕获
+    {
+      const unclosedOsc = '\u001b]0;' + 'o'.repeat(300);
+      const unclosedDcs = '\u001bP' + 'd'.repeat(300);
+      // (a) 双锁 + 跨片 >4096B CSI
+      const csiChunks = [
+        validHead + 'a'.repeat(1100 * 1024) + unclosedOsc,
+        unclosedDcs + segs7[0] + '\u001b[' + '0'.repeat(4100),
+      ];
+      for (let i = 1; i < segs7.length - 1; i++) {
+        csiChunks.push('0'.repeat(4200) + 'm' + segs7[i] + '\u001b[' + '0'.repeat(4100));
+      }
+      csiChunks.push('0'.repeat(4200) + 'm' + segs7[segs7.length - 1] + '"}}\n\n');
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        for (const c of csiChunks) { res.write(c); await new Promise((r) => setTimeout(r, 3)); }
+        res.end();
+      };
+      const rCsi = await postAn(true);
+      assert.equal(rCsi.status, 200);
+      assert.ok(rCsi.buf.toString('utf8').includes('event: error'), 'W14-F1a 双锁 + 跨片 >4096B CSI 必须触发 fatal');
+
+      // (b) 双锁 + 23 片膨胀零宽注释
+      const openInflated = '<!-- ' + '\\u200b'.repeat(700) + 'z'.repeat(190);
+      const cmtChunks = [
+        validHead + 'a'.repeat(1100 * 1024) + unclosedOsc,
+        unclosedDcs + segs7[0] + openInflated,
+      ];
+      for (let i = 0; i < 22; i++) cmtChunks.push('-->' + openInflated);
+      cmtChunks.push('-->' + segs7[1] + openInflated);
+      for (let i = 0; i < 22; i++) cmtChunks.push('-->' + openInflated);
+      cmtChunks.push('-->' + segs7[2] + '"}}\n\n');
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        for (const c of cmtChunks) { res.write(c); await new Promise((r) => setTimeout(r, 2)); }
+        res.end();
+      };
+      const rCmt = await postAn(true);
+      assert.equal(rCmt.status, 200);
+      assert.ok(rCmt.buf.toString('utf8').includes('event: error'), 'W14-F1b 双锁 + 23 片膨胀零宽注释必须触发 fatal');
+      ok('W14-F1 mode:none track defeats dual OSC+DCS lock + >4096B CSI & inflated comments');
+    }
+
+    // 致命 2: 纯 ASCII 合法 JSON, 24 片 <span></span> 填足 4160B + <!-- + z*180 + <!--<!-- 跨片 -->
+    {
+      const spanPad = '<span></span>'.repeat(320); // 4160B
+      const nestedOpen = '<!--' + 'z'.repeat(180) + '<!--<!--';
+      const chunks = [validHead + 'a'.repeat(1100 * 1024) + segs7[0] + spanPad + nestedOpen];
+      for (let i = 0; i < 23; i++) chunks.push('-->' + spanPad + nestedOpen);
+      chunks.push('-->' + segs7[1] + spanPad + nestedOpen);
+      for (let i = 0; i < 23; i++) chunks.push('-->' + spanPad + nestedOpen);
+      chunks.push('-->' + segs7[2] + '"}}\n\n');
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        for (const c of chunks) { res.write(c); await new Promise((r) => setTimeout(r, 2)); }
+        res.end();
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 200);
+      assert.ok(r.buf.toString('utf8').includes('event: error'), 'W14-F2 24 片 <!--z*180<!--<!-- 跨片 --> 必须触发 fatal');
+      ok('W14-F2 earliest unclosed <!-- beats nested <!--<!-- comment flood');
+    }
+
+    // 致命 3: findNormalizedTailSplit 与解码器严格同源 + 端到端流式 \uXX\u00 与 \%1 跨片拼接 OSC
+    {
+      assert.equal(findNormalizedTailSplit('x'.repeat(300) + '\\uXX\\u00', 256), 304, 'W14-F3 \\uXX\\u00 精确返回 304');
+      assert.equal(findNormalizedTailSplit('x'.repeat(300) + '\\%1', 256), 301, 'W14-F3 \\%1 精确返回 301');
+      assert.equal(findNormalizedTailSplit('x'.repeat(300) + '\\%C2%9', 256), 301, 'W14-F3 \\%C2%9 精确返回 301');
+
+      for (const [lbl, tailHead, nextHead] of [
+        ['\\uXX\\u00 + 1b]0;', '\\uXX\\u00', '1b]0;' + 'z'.repeat(4200) + '\u0007"></span>'],
+        ['\\%1 + B]0;', '\\%1', 'B]0;' + 'z'.repeat(4200) + '\u0007"></span>'],
+      ]) {
+        const openTag = '<span x="' + '\u200B'.repeat(300);
+        const pieces = [
+          validHead + 'a'.repeat(1100 * 1024) + segs7[0] + openTag + tailHead,
+          nextHead + segs7[1] + openTag + tailHead,
+          nextHead + segs7[2] + '"}}\n\n',
+        ];
+        handler = async (_req, res) => {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(START);
+          for (const c of pieces) { res.write(c); await new Promise((r) => setTimeout(r, 4)); }
+          res.end();
+        };
+        const r = await postAn(true);
+        assert.equal(r.status, 200);
+        assert.ok(r.buf.toString('utf8').includes('event: error'), `W14-F3 流式 ${lbl} 必须触发 fatal`);
+      }
+      ok('W14-F3 strict escape alignment on \\uXX\\u00 & \\%1/%C2%9');
+    }
+  }
+
   await new Promise((r) => upstream.close(r));
 }
 
