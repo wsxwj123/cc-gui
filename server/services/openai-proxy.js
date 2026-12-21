@@ -596,17 +596,31 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
         stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
     });
   };
+  const withFallbackEnd = (fn) => {
+    try {
+      fn();
+    } finally {
+      if (!clientRes.writableEnded) {
+        abortProxyTiming(timingEntry);
+        try {
+          sendUpstreamError(clientRes, { status: 502, message: MESSAGE_UNPROCESSABLE, noRetry: true, secrets: [] });
+        } catch {
+          try { clientRes.end(); } catch {}
+        }
+        if (!clientRes.writableEnded) {
+          try { clientRes.end(); } catch {}
+        }
+      }
+    }
+  };
   // chunk:顶层带真值 error 的那一整块。还没发头 → 按归类表回非 200;已发 → 统一出口写 SSE error 事件后结束。
   const emitUpstreamError = (chunk) => {
     aborted = true;
     abortProxyTiming(timingEntry);
-    try {
+    upstreamRes.stop?.();
+    withFallbackEnd(() => {
       sendOkBodyError(clientRes, chunk, ctx, normalizeContextOverflow);
-    } finally {
-      // 安全复审 R240-5:出口里任何一步抛异常也要结束响应:aborted 已置,之后的事件都不再处理,不结束调用方会一直等。
-      // 异常照旧往外抛(由调用处处理);这里只补一个固定文案的报错(响应头未发回 502 + 别重试,已发写 SSE error 事件)。
-      if (!clientRes.writableEnded) sendUpstreamError(clientRes, { status: 502, message: MESSAGE_UNPROCESSABLE, noRetry: true, secrets: [] });
-    }
+    });
   };
 
   // Block bookkeeping. Index 0 reserved for text once it starts; tool calls get
@@ -624,7 +638,6 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
   const toolBlocks = new Map(); // openaiToolIndex → { anthropicIndex, id, name, jsonBuf }
   let finishReason = null;
   let usage = null;
-  let buf = '';
 
   const closeThinkingBlock = () => {
     if (thinkingOpen !== false) {
@@ -750,61 +763,121 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
     if (started && parseFailures >= PARSE_FAIL_MAX) {
       aborted = true;
       abortProxyTiming(timingEntry);
-      sendUpstreamError(clientRes, { status: 502, message: '上游流解析失败次数过多,回复不完整,已中止', noRetry: true, secrets: ctx.secrets });
+      upstreamRes.stop?.();
+      withFallbackEnd(() => {
+        sendUpstreamError(clientRes, { status: 502, message: '上游流解析失败次数过多,回复不完整,已中止', noRetry: true, secrets: ctx.secrets });
+      });
     } else {
-      finish();
       aborted = true;
+      upstreamRes.stop?.();
+      finish();
     }
-    upstreamRes.stop?.();
   };
 
-  let scanFrom = 0; // buf 里这个位置之前没有换行(上一块已查过),只从这里往后找(R240-7)
+  // r255:流式 TextDecoder + lineParts 线性行缓冲,消除 ConsString O(n^2) 展平与跨 chunk 多字节乱码
+  const decoder = new TextDecoder('utf-8');
+  const lineParts = [];
+  let lineUnits = 0;
   let skippingLine = false; // 正在丢弃超长的一行,直到下一个换行
+  const recordOversizedLine = (tail) => {
+    parseFailures++;
+    if (!started) {
+      sawNonBlank = true;
+      let prefix = '';
+      for (let i = 0; i < lineParts.length && prefix.length < UNREC_MAX_UNITS; i++) {
+        const need = UNREC_MAX_UNITS - prefix.length;
+        const p = lineParts[i];
+        prefix += p.length <= need ? p : p.slice(0, need);
+      }
+      if (prefix.length < UNREC_MAX_UNITS && tail) {
+        const need = UNREC_MAX_UNITS - prefix.length;
+        prefix += tail.length <= need ? tail : tail.slice(0, need);
+      }
+      noteUnrec(prefix);
+    }
+    lineParts.length = 0;
+    lineUnits = 0;
+  };
+  const consumeCompleteLine = (raw) => {
+    if (aborted) return;
+    const line = raw.trim();
+    if (!line) return;
+    const pre = started ? undefined : noteLineFlags(line); // 未发流前已解析过这一行,下面复用
+    if (!line.startsWith('data:')) {
+      // 兜底:CT 声明是 event-stream,却把裸 JSON 错误体当 body 发(某些中转站)。
+      // 未发流时识别 .error → 回非 200。跨行 pretty-JSON 靠改动点 A 的 CT 检查拦下,这里只认单行。
+      if (pre !== undefined && pre !== PARSE_FAILED && pre?.error) { emitUpstreamError(pre); return; }
+    } else {
+      const payload = line.slice(5).trim();
+      if (payload && payload !== '[DONE]') { // R240-11 第 5 条:空负载 data: 行当心跳,不解析、不进 handleChunk
+        const j = pre !== undefined ? pre : parseCounted(payload);
+        if (j !== undefined && j !== PARSE_FAILED) { try { handleChunk(j); } catch {} }
+        if (aborted) return;
+      }
+    }
+    if (overParseBudget()) { stopOverBudget(); return; }
+  };
   upstreamRes.on('data', (chunk) => {
     if (aborted) return;
-    buf += chunk.toString('utf-8');
-    let nl;
-    while ((nl = buf.indexOf('\n', scanFrom)) !== -1) {
-      const raw = buf.slice(0, nl);
-      buf = buf.slice(nl + 1);
-      scanFrom = 0;
+    const piece = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
+    if (!piece) return;
+    let pos = 0;
+    while (pos < piece.length) {
       if (aborted) return;
-      if (skippingLine) { skippingLine = false; continue; } // 超长那一行的剩余部分
-      const line = raw.trim();
-      if (!line) continue;
-      const pre = started ? undefined : noteLineFlags(line); // 未发流前已解析过这一行,下面复用
-      if (!line.startsWith('data:')) {
-        // 兜底:CT 声明是 event-stream,却把裸 JSON 错误体当 body 发(某些中转站)。
-        // 未发流时识别 .error → 回非 200。跨行 pretty-JSON 靠改动点 A 的 CT 检查拦下,这里只认单行。
-        if (pre !== undefined && pre !== PARSE_FAILED && pre?.error) { emitUpstreamError(pre); return; }
-      } else {
-        const payload = line.slice(5).trim();
-        if (payload && payload !== '[DONE]') { // R240-11 第 5 条:空负载 data: 行当心跳,不解析、不进 handleChunk
-          const j = pre !== undefined ? pre : parseCounted(payload);
-          if (j !== undefined && j !== PARSE_FAILED) { try { handleChunk(j); } catch {} }
-          if (aborted) return;
+      const nl = piece.indexOf('\n', pos);
+      if (nl !== -1) {
+        if (skippingLine) {
+          skippingLine = false;
+          lineParts.length = 0;
+          lineUnits = 0;
+          pos = nl + 1;
+          continue;
         }
+        const seg = piece.slice(pos, nl);
+        pos = nl + 1;
+        if (lineUnits + seg.length > STREAM_LINE_MAX_UNITS) {
+          recordOversizedLine(seg);
+          if (overParseBudget()) { stopOverBudget(); return; }
+          continue;
+        }
+        let raw;
+        if (lineParts.length === 0) {
+          raw = seg;
+        } else {
+          lineParts.push(seg);
+          raw = lineParts.join('');
+          lineParts.length = 0;
+          lineUnits = 0;
+        }
+        consumeCompleteLine(raw);
+        if (aborted) return;
+        continue;
       }
-      if (overParseBudget()) { stopOverBudget(); return; }
-    }
-    scanFrom = buf.length;
-    if (buf.length > STREAM_LINE_MAX_UNITS) {
-      // 超长的一行:每行只计一次解析失败;还没往下发过东西时记进不认识的内容(摘要用),之后丢弃到下一个换行
-      if (!skippingLine) {
-        parseFailures++;
-        if (!started) { sawNonBlank = true; noteUnrec(buf.slice(0, UNREC_MAX_UNITS)); }
+      if (skippingLine) return;
+      const tail = piece.slice(pos);
+      if (lineUnits + tail.length > STREAM_LINE_MAX_UNITS) {
+        recordOversizedLine(tail);
+        skippingLine = true;
+        if (overParseBudget()) { stopOverBudget(); return; }
+        return;
       }
-      skippingLine = true;
-      buf = '';
-      scanFrom = 0;
-      if (overParseBudget()) { stopOverBudget(); return; }
+      lineParts.push(tail);
+      lineUnits += tail.length;
+      return;
     }
   });
 
   upstreamRes.on('end', () => {
     if (aborted) return;
-    // r178b:缓冲区里剩下的半行只拿来更新标记,不送进 handleChunk(与改前一样不处理它)。
-    if (!started && !skippingLine) noteLineFlags(buf.trim());
+    const flushTail = decoder.decode();
+    // r178b / r255:缓冲区里剩下的半行只拿来更新标记,不送进 handleChunk(与改前一样不处理它)。
+    if (!skippingLine) {
+      if (flushTail) lineParts.push(flushTail);
+      if (!started && lineParts.length > 0) noteLineFlags(lineParts.join('').trim());
+    }
+    lineParts.length = 0;
+    lineUnits = 0;
+    if (aborted) return;
     finish();
   });
 
@@ -813,44 +886,65 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
     if (!started) {
       if (unrecParts.length > 0) {
         aborted = true;
-        sendNotReplyError(clientRes, pickUnrecognizedSource(unrecParts.join('\n'), replayRaw), ctx);
+        abortProxyTiming(timingEntry);
+        upstreamRes.stop?.();
+        withFallbackEnd(() => {
+          sendNotReplyError(clientRes, pickUnrecognizedSource(unrecParts.join('\n'), replayRaw), ctx);
+        });
         return;
       }
       if (!sawData) {
         aborted = true;
-        sendNotReplyError(clientRes, '', ctx, sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined);
+        abortProxyTiming(timingEntry);
+        upstreamRes.stop?.();
+        withFallbackEnd(() => {
+          sendNotReplyError(clientRes, '', ctx, sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined);
+        });
         return;
       }
     }
-    ensureStarted(); // 空但成功的流:仍补出合法(空)的 anthropic 收尾
-    closeTextBlock();
-    closeThinkingBlock();
-    pendingThinking = ''; // r151r:流结束时仍未开块的纯空白思考不发出
-    for (const entry of toolBlocks.values()) {
-      let input = {};
-      try { input = JSON.parse(entry.jsonBuf || '{}'); } catch {}
-      const clean = JSON.stringify(sanitizeToolInput(entry.name, input));
-      if (clean !== '{}') {
-        sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: entry.anthropicIndex,
-          delta: { type: 'input_json_delta', partial_json: clean } });
+    let sentStop = false;
+    try {
+      ensureStarted(); // 空但成功的流:仍补出合法(空)的 anthropic 收尾
+      closeTextBlock();
+      closeThinkingBlock();
+      pendingThinking = ''; // r151r:流结束时仍未开块的纯空白思考不发出
+      for (const entry of toolBlocks.values()) {
+        let input = {};
+        try { input = JSON.parse(entry.jsonBuf || '{}'); } catch {}
+        const clean = JSON.stringify(sanitizeToolInput(entry.name, input));
+        if (clean !== '{}') {
+          sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: entry.anthropicIndex,
+            delta: { type: 'input_json_delta', partial_json: clean } });
+        }
+        sse(clientRes, 'content_block_stop', { type: 'content_block_stop', index: entry.anthropicIndex });
       }
-      sse(clientRes, 'content_block_stop', { type: 'content_block_stop', index: entry.anthropicIndex });
+      noteUsageIssues(msgId, model, usage);
+      finishProxyTiming(timingEntry, { finishedMs: Date.now() });
+      sse(clientRes, 'message_delta', { type: 'message_delta',
+        delta: { stop_reason: STOP_MAP[finishReason] || 'end_turn', stop_sequence: null },
+        usage: usage || { output_tokens: 0 } });
+      sse(clientRes, 'message_stop', { type: 'message_stop' });
+      sentStop = true;
+      clientRes.end();
+    } catch {
+      if (!sentStop) abortProxyTiming(timingEntry);
+      if (!clientRes.writableEnded) {
+        try { clientRes.end(); } catch {}
+      }
     }
-    noteUsageIssues(msgId, model, usage);
-    finishProxyTiming(timingEntry, { finishedMs: Date.now() });
-    sse(clientRes, 'message_delta', { type: 'message_delta',
-      delta: { stop_reason: STOP_MAP[finishReason] || 'end_turn', stop_sequence: null },
-      usage: usage || { output_tokens: 0 } });
-    sse(clientRes, 'message_stop', { type: 'message_stop' });
-    clientRes.end();
   }
 
   upstreamRes.on('error', (err) => {
     if (aborted) return;
+    aborted = true;
     abortProxyTiming(timingEntry);
+    upstreamRes.stop?.();
     if (!started) {
       // 服务商已回 200 后读正文断开:请求已发出、服务商可能已开始处理,重试可能重复扣费 → 别重试
-      sendUpstreamError(clientRes, { status: 502, message: 'upstream stream error: ' + (err?.message || ''), noRetry: true, secrets: ctx.secrets });
+      withFallbackEnd(() => {
+        sendUpstreamError(clientRes, { status: 502, message: 'upstream stream error: ' + (err?.message || ''), noRetry: true, secrets: ctx.secrets });
+      });
     } else {
       try { clientRes.end(); } catch {}
     }
@@ -1001,7 +1095,9 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
   if (wantStream) {
     const ct = upstreamResp.headers.get('content-type') || '';
     if (/event-stream/i.test(ct)) {
-      streamOpenAIToAnthropic(streamFromWeb(upstreamResp.body), clientRes, model, ctx);
+      const s = streamFromWeb(upstreamResp.body);
+      ctx.registerStream?.(s);
+      streamOpenAIToAnthropic(s, clientRes, model, ctx);
       return;
     }
   }
@@ -1050,7 +1146,9 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
   if (!j && /(?:^|\n)[^\S\n]*data:/.test(txt)) {
     // 规则 4:流式请求 → 回放给流转换,整段原文作摘要来源
     if (wantStream) {
-      streamOpenAIToAnthropic(streamFromWeb(new Response(txt).body), clientRes, model, ctx, txt);
+      const s = streamFromWeb(new Response(txt).body);
+      ctx.registerStream?.(s);
+      streamOpenAIToAnthropic(s, clientRes, model, ctx, txt);
       return;
     }
     // 规则 5(r240 A16):非流式请求收到流式文本 → 合成完整回复,或按流里的错误报错
@@ -1119,15 +1217,24 @@ async function handle(req, clientRes) {
   const wantStream = oaReq.stream;
   const url = up.baseURL + '/chat/completions';
 
-  // r240:打码用的凭证 = 本次实际发往上游的 Authorization(去掉 Bearer)与配置里的 Key,这里是同一个值。
-  const ctx = { secrets: [up.apiKey], startedAt };
-  // r240:调用方断开(用户点停止、命令行退出)而响应还没结束时,中止对上游的请求与读取,不再占着上游连接。
+  // r240/r255:打码用的凭证 = 本次实际发往上游的 Authorization(去掉 Bearer)与配置里的 Key,这里是同一个值。
   let inflight = null;
+  let activeStream = null;
   let clientGone = false;
+  const ctx = {
+    secrets: [up.apiKey],
+    startedAt,
+    registerStream: (s) => {
+      activeStream = s;
+      if (clientGone) s?.stop?.();
+    },
+  };
+  // r240/r255:调用方断开(用户点停止、命令行退出)而响应还没结束时,中止对上游的请求与流读取,不再占着上游连接。
   clientRes.on('close', () => {
     if (clientRes.writableEnded) return;
     clientGone = true;
     inflight?.abort();
+    activeStream?.stop?.();
   });
 
   // 连接超时:上游 TCP 连上却迟迟不吐响应头(错 baseURL/geo 卡/上游挂)时,无超时的
@@ -1202,28 +1309,65 @@ async function handle(req, clientRes) {
 
 // Wrap a WHATWG ReadableStream in a minimal EventEmitter-like object exposing
 // .on('data'|'end'|'error') so streamOpenAIToAnthropic stays transport-agnostic.
-function streamFromWeb(webStream) {
+export function streamFromWeb(webStream) { // export 仅为可单测
   const listeners = { data: [], end: [], error: [] };
   let reader = null;
   let stopped = false;
+  let finished = false;
+  let cancelPromise = null;
+  const cancelOnce = () => {
+    if (cancelPromise) return cancelPromise;
+    const target = reader || webStream;
+    cancelPromise = (target && typeof target.cancel === 'function')
+      ? Promise.resolve(target.cancel()).catch(() => {})
+      : Promise.resolve();
+    return cancelPromise;
+  };
   const emitter = {
     on: (ev, cb) => { (listeners[ev] || []).push(cb); return emitter; },
-    // 不再往下读(解析超出上限时用):取消读取,之后不再派发任何事件
-    stop: () => { stopped = true; reader?.cancel().catch(() => {}); },
+    // 不再往下读(解析超出上限、报错或客户端断开时用):取消读取,之后不再派发任何事件
+    stop: () => {
+      if (finished) return;
+      stopped = true;
+      cancelOnce();
+    },
   };
   (async () => {
     try {
+      await Promise.resolve();
+      if (stopped) { await cancelOnce(); return; }
+      if (!webStream) {
+        finished = true;
+        for (const cb of listeners.end) { try { cb(); } catch {} }
+        return;
+      }
       reader = webStream.getReader();
+      if (stopped) { await cancelOnce(); return; }
       for (;;) {
         const { done, value } = await reader.read();
         if (stopped) return;
         if (done) break;
-        listeners.data.forEach((cb) => cb(Buffer.from(value)));
+        const buf = Buffer.from(value);
+        for (const cb of listeners.data) {
+          if (stopped) break;
+          cb(buf);
+        }
+        if (stopped) return;
       }
-      listeners.end.forEach((cb) => cb());
+      finished = true;
     } catch (err) {
-      if (!stopped) listeners.error.forEach((cb) => cb(err));
+      const wasStopped = stopped;
+      stopped = true;
+      await cancelOnce();
+      if (!wasStopped) {
+        for (const cb of listeners.error) { try { cb(err); } catch {} }
+      }
+      return;
+    } finally {
+      if (!finished || stopped || cancelPromise) await cancelOnce();
+      try { reader?.releaseLock(); } catch {}
     }
+    for (const cb of listeners.end) { try { cb(); } catch {} }
   })();
   return emitter;
 }

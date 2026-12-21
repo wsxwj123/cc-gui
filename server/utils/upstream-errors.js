@@ -42,6 +42,113 @@ export function cleanMessageText(s) {
   return String(s ?? '').replace(MESSAGE_STRIP_RE, '');
 }
 
+// 全 ECMA-48 / C1 ANSI 终端转义序列剥离(线性零回溯,全用 \uXXXX 转义):
+// 覆盖 7-bit & 8-bit C1 CSI、OSC、DCS/SOS/PM/APC 及 2-3 字节 ESC 序列。
+const ANSI_C1_TRIGGER_RE = /[\u001B\u0080-\u009F]/;
+
+function matchAnsiAt(str, i, state) {
+  const len = str.length;
+  const c = str.charCodeAt(i);
+  if (c === 0x1b) {
+    if (i + 1 >= len) return i + 1;
+    const c1 = str.charCodeAt(i + 1);
+    // 7-bit CSI: ESC [
+    if (c1 === 0x5b) {
+      let j = i + 2;
+      while (j < len && str.charCodeAt(j) >= 0x30 && str.charCodeAt(j) <= 0x3f) j++;
+      while (j < len && str.charCodeAt(j) >= 0x20 && str.charCodeAt(j) <= 0x2f) j++;
+      if (j < len && str.charCodeAt(j) >= 0x40 && str.charCodeAt(j) <= 0x7e) return j + 1;
+      return j;
+    }
+    // 7-bit OSC: ESC ] ... (BEL | ST)
+    if (c1 === 0x5d) {
+      if (state.noOscTerm) return i + 2;
+      for (let j = i + 2; j < len; j++) {
+        const cj = str.charCodeAt(j);
+        if (cj === 0x07 || cj === 0x9c) return j + 1;
+        if (cj === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) return j + 2;
+      }
+      state.noOscTerm = true;
+      return i + 2;
+    }
+    // 7-bit DCS (P) / SOS (X) / PM (^) / APC (_): ... ST
+    if (c1 === 0x50 || c1 === 0x58 || c1 === 0x5e || c1 === 0x5f) {
+      if (state.noStTerm) return i + 2;
+      for (let j = i + 2; j < len; j++) {
+        const cj = str.charCodeAt(j);
+        if (cj === 0x9c) return j + 1;
+        if (cj === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) return j + 2;
+      }
+      state.noStTerm = true;
+      return i + 2;
+    }
+    // nF 3+ 字节 ESC 序列: ESC [0x20..0x2F]+ [0x30..0x7E]
+    if (c1 >= 0x20 && c1 <= 0x2f) {
+      let j = i + 2;
+      while (j < len && str.charCodeAt(j) >= 0x20 && str.charCodeAt(j) <= 0x2f) j++;
+      if (j < len && str.charCodeAt(j) >= 0x30 && str.charCodeAt(j) <= 0x7e) return j + 1;
+      return j;
+    }
+    // 2 字节 ESC 序列: ESC [0x30..0x7E]
+    if (c1 >= 0x30 && c1 <= 0x7e) return i + 2;
+    return i + 1;
+  }
+  if (c >= 0x80 && c <= 0x9f) {
+    // 8-bit CSI: 0x9B
+    if (c === 0x9b) {
+      let j = i + 1;
+      while (j < len && str.charCodeAt(j) >= 0x30 && str.charCodeAt(j) <= 0x3f) j++;
+      while (j < len && str.charCodeAt(j) >= 0x20 && str.charCodeAt(j) <= 0x2f) j++;
+      if (j < len && str.charCodeAt(j) >= 0x40 && str.charCodeAt(j) <= 0x7e) return j + 1;
+      return j;
+    }
+    // 8-bit OSC: 0x9D
+    if (c === 0x9d) {
+      if (state.noOscTerm) return i + 1;
+      for (let j = i + 1; j < len; j++) {
+        const cj = str.charCodeAt(j);
+        if (cj === 0x07 || cj === 0x9c) return j + 1;
+        if (cj === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) return j + 2;
+      }
+      state.noOscTerm = true;
+      return i + 1;
+    }
+    // 8-bit DCS (0x90) / SOS (0x98) / PM (0x9E) / APC (0x9F)
+    if (c === 0x90 || c === 0x98 || c === 0x9e || c === 0x9f) {
+      if (state.noStTerm) return i + 1;
+      for (let j = i + 1; j < len; j++) {
+        const cj = str.charCodeAt(j);
+        if (cj === 0x9c) return j + 1;
+        if (cj === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) return j + 2;
+      }
+      state.noStTerm = true;
+      return i + 1;
+    }
+    return i + 1;
+  }
+  return -1;
+}
+
+export function stripAnsi(s) {
+  const t = String(s ?? '');
+  if (!ANSI_C1_TRIGGER_RE.test(t)) return t;
+  const state = { noOscTerm: false, noStTerm: false };
+  let out = '';
+  let plainStart = 0;
+  for (let i = 0; i < t.length;) {
+    const c = t.charCodeAt(i);
+    if (c === 0x1b || (c >= 0x80 && c <= 0x9f)) {
+      if (i > plainStart) out += t.slice(plainStart, i);
+      i = matchAnsiAt(t, i, state);
+      plainStart = i;
+    } else {
+      i++;
+    }
+  }
+  if (plainStart < t.length) out += t.slice(plainStart);
+  return out;
+}
+
 // 按 Unicode 码点截断(按 UTF-16 码元截会把代理对切成半个字符)。for...of 逐码点走,到上限即停。
 export function truncateCodePoints(s, max) {
   const t = String(s ?? '');
@@ -56,7 +163,14 @@ export function truncateCodePoints(s, max) {
   return t;
 }
 
-// ── Key 打码(方案第 5 节)──────────────────────────────────────────────────────
+// ── Key 打码与 4 阶段渐进累加位置映射流水线(r255)──────────────────────────────────
+const SECRET_MATCHER_TAG = Symbol('secret-matcher');
+const MAX_WINDOWS_PER_SECRET = 1024;
+const EDGE_FULL_UNITS = 256;
+const STAGE2_TRIGGER_RE = /[\u001B\u0080-\u009F\\%]/;
+const STAGE3A_STRIP_RE = /[\u0000-\u0008\u000A-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/;
+const STAGE4_SPACE_RE = /\s/;
+
 // secrets:单个字符串或字符串数组(本次请求实际发出的凭证 + 配置里的 Key)。去重、去掉少于 4 字的。
 function normalizeSecrets(secrets) {
   const list = Array.isArray(secrets) ? secrets : [secrets];
@@ -65,28 +179,422 @@ function normalizeSecrets(secrets) {
   return out;
 }
 
-// 长度 ≥ 8 的凭证:任意连续 8 字片段的每一处出现都标记;4-7 字的短凭证整串匹配;少于 4 字不处理
-// (误伤面过大)。区分大小写。每段连续被标记的文字换成 ***。编码后的 Key 只要还剩连续 8 字原文就被遮住。
-export function redactSecrets(text, secrets) {
-  const t = typeof text === 'string' ? text : String(text ?? '');
-  const list = normalizeSecrets(secrets);
-  if (!t || list.length === 0) return t;
-  const marks = new Uint8Array(t.length);
-  let any = false;
-  const seen = new Set();
-  const markAll = (frag) => {
-    if (seen.has(frag)) return;
-    seen.add(frag);
-    for (let p = t.indexOf(frag); p !== -1; p = t.indexOf(frag, p + 1)) {
-      marks.fill(1, p, p + frag.length);
-      any = true;
-    }
-  };
-  for (const s of list) {
-    if (s.length < 8) { markAll(s); continue; }
-    for (let i = 0; i + 8 <= s.length; i++) markAll(s.slice(i, i + 8));
+function collectWindows(str, winLen, outSet) {
+  if (str.length < winLen) { outSet.add(str); return; }
+  const total = str.length - winLen + 1;
+  if (str.length <= MAX_WINDOWS_PER_SECRET) {
+    for (let i = 0; i < total; i++) outSet.add(str.slice(i, i + winLen));
+    return;
   }
+  // 超长凭证(>1024 码元):保留首尾各 256 码元全量窗口,中段按步长均匀抽样,单凭证窗口数封顶 <=1024
+  const headCount = EDGE_FULL_UNITS - winLen + 1;
+  for (let i = 0; i < headCount; i++) outSet.add(str.slice(i, i + winLen));
+  const tailStart = str.length - EDGE_FULL_UNITS;
+  for (let i = tailStart; i < total; i++) outSet.add(str.slice(i, i + winLen));
+  const tailCount = total - tailStart;
+  const midBudget = MAX_WINDOWS_PER_SECRET - headCount - tailCount;
+  const midStart = headCount;
+  const midEnd = tailStart;
+  const midSpan = midEnd - midStart;
+  if (midBudget > 0 && midSpan > 0) {
+    if (midSpan <= midBudget) {
+      for (let i = midStart; i < midEnd; i++) outSet.add(str.slice(i, i + winLen));
+    } else {
+      for (let k = 0; k < midBudget; k++) {
+        const idx = midStart + Math.floor((k * midSpan) / midBudget);
+        outSet.add(str.slice(idx, idx + winLen));
+      }
+    }
+  }
+}
+
+export function compileSecretMatcher(secrets) {
+  if (secrets && typeof secrets === 'object' && secrets[SECRET_MATCHER_TAG]) return secrets;
+  const list = normalizeSecrets(secrets);
+  if (list.length === 0) return { [SECRET_MATCHER_TAG]: true, empty: true, frags8: [], frags12: [] };
+  const f8 = new Set();
+  const f12 = new Set();
+  for (const s of list) {
+    if (s.length < 8) f8.add(s);
+    else collectWindows(s, 8, f8);
+    const sc = s.replace(/\s+/g, '');
+    if (sc.length >= 8) {
+      if (sc.length < 12) f12.add(sc);
+      else collectWindows(sc, 12, f12);
+    }
+  }
+  return { [SECRET_MATCHER_TAG]: true, empty: false, frags8: [...f8], frags12: [...f12] };
+}
+
+function hexVal(c) {
+  if (c >= 0x30 && c <= 0x39) return c - 0x30;
+  if (c >= 0x41 && c <= 0x46) return c - 0x37;
+  if (c >= 0x61 && c <= 0x66) return c - 0x57;
+  return -1;
+}
+
+function parseHex2(s, pos) {
+  if (pos + 1 >= s.length) return -1;
+  const h1 = hexVal(s.charCodeAt(pos));
+  const h2 = hexVal(s.charCodeAt(pos + 1));
+  return (h1 === -1 || h2 === -1) ? -1 : ((h1 << 4) | h2);
+}
+
+function parseHex4(s, pos) {
+  if (pos + 3 >= s.length) return -1;
+  const h1 = hexVal(s.charCodeAt(pos));
+  const h2 = hexVal(s.charCodeAt(pos + 1));
+  const h3 = hexVal(s.charCodeAt(pos + 2));
+  const h4 = hexVal(s.charCodeAt(pos + 3));
+  return (h1 === -1 || h2 === -1 || h3 === -1 || h4 === -1) ? -1 : ((h1 << 12) | (h2 << 8) | (h3 << 4) | h4);
+}
+
+function isAsciiLetter(c) {
+  return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
+}
+
+function isStage3aStripChar(c) {
+  if (c <= 0x1f) return c !== 0x09;
+  if (c >= 0x7f && c <= 0x9f) return true;
+  if (c === 0x00ad || c === 0x2060 || c === 0xfeff) return true;
+  if (c >= 0x200b && c <= 0x200f) return true;
+  if (c >= 0x202a && c <= 0x202e) return true;
+  if (c >= 0x2066 && c <= 0x2069) return true;
+  return false;
+}
+
+function isWhitespaceChar(c) {
+  return c === 0x20 || (c >= 0x09 && c <= 0x0d) || c === 0xa0 || c === 0x1680
+    || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f
+    || c === 0x205f || c === 0x3000 || c === 0xfeff;
+}
+
+// 阶段 2:解码 JSON 转义 / 严格 RFC 3629 UTF-8 %XX + 双次保坐标 ANSI/C1 剥离
+function buildStage2View(t) {
+  const len = t.length;
+  const starts = new Int32Array(len);
+  const ends = new Int32Array(len);
+  const codes = new Uint16Array(len);
+  let outLen = 0;
+  const ansiState = { noOscTerm: false, noStTerm: false };
+  const push = (code, s, e) => {
+    codes[outLen] = code;
+    starts[outLen] = s;
+    ends[outLen] = e;
+    outLen++;
+  };
+  let hasAnsiOut = false;
+  for (let i = 0; i < len;) {
+    const c = t.charCodeAt(i);
+    // ANSI / C1 剥离
+    if (c === 0x1b || (c >= 0x80 && c <= 0x9f)) {
+      i = matchAnsiAt(t, i, ansiState);
+      continue;
+    }
+    // JSON 转义解码
+    if (c === 0x5c && i + 1 < len) {
+      const n = t.charCodeAt(i + 1);
+      if (n === 0x75) {
+        const cp1 = parseHex4(t, i + 2);
+        if (cp1 !== -1) {
+          if (cp1 >= 0xd800 && cp1 <= 0xdbff && i + 11 < len
+            && t.charCodeAt(i + 6) === 0x5c && t.charCodeAt(i + 7) === 0x75) {
+            const cp2 = parseHex4(t, i + 8);
+            if (cp2 >= 0xdc00 && cp2 <= 0xdfff) {
+              push(cp1, i, i + 12);
+              push(cp2, i, i + 12);
+              i += 12;
+              continue;
+            }
+          }
+          if (cp1 === 0x1b || (cp1 >= 0x80 && cp1 <= 0x9f)) hasAnsiOut = true;
+          push(cp1, i, i + 6);
+          i += 6;
+          continue;
+        }
+      } else if (n === 0x2f) { push(0x2f, i, i + 2); i += 2; continue; }
+      else if (n === 0x22) { push(0x22, i, i + 2); i += 2; continue; }
+      else if (n === 0x5c) { push(0x5c, i, i + 2); i += 2; continue; }
+      else if (n === 0x6e) { push(0x0a, i, i + 2); i += 2; continue; }
+      else if (n === 0x72) { push(0x0d, i, i + 2); i += 2; continue; }
+      else if (n === 0x74) { push(0x09, i, i + 2); i += 2; continue; }
+      else if (n === 0x62) { push(0x08, i, i + 2); i += 2; continue; }
+      else if (n === 0x66) { push(0x0c, i, i + 2); i += 2; continue; }
+    }
+    // 严格 RFC 3629 UTF-8 %XX 解码
+    if (c === 0x25 && i + 2 < len) {
+      const b1 = parseHex2(t, i + 1);
+      if (b1 !== -1) {
+        if (b1 <= 0x7f) {
+          if (b1 === 0x1b) hasAnsiOut = true;
+          push(b1, i, i + 3);
+          i += 3;
+          continue;
+        }
+        if (b1 >= 0xc2 && b1 <= 0xdf && i + 5 < len && t.charCodeAt(i + 3) === 0x25) {
+          const b2 = parseHex2(t, i + 4);
+          if (b2 !== -1 && (b2 & 0xc0) === 0x80) {
+            const cp = ((b1 & 0x1f) << 6) | (b2 & 0x3f);
+            if (cp >= 0x80 && cp <= 0x9f) hasAnsiOut = true;
+            push(cp, i, i + 6);
+            i += 6;
+            continue;
+          }
+        } else if (b1 >= 0xe0 && b1 <= 0xef && i + 8 < len
+          && t.charCodeAt(i + 3) === 0x25 && t.charCodeAt(i + 6) === 0x25) {
+          const b2 = parseHex2(t, i + 4);
+          const b3 = parseHex2(t, i + 7);
+          if (b2 !== -1 && b3 !== -1 && (b2 & 0xc0) === 0x80 && (b3 & 0xc0) === 0x80
+            && !(b1 === 0xe0 && b2 < 0xa0) && !(b1 === 0xed && b2 >= 0xa0)) {
+            const cp = ((b1 & 0x0f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+            push(cp, i, i + 9);
+            i += 9;
+            continue;
+          }
+        } else if (b1 >= 0xf0 && b1 <= 0xf4 && i + 11 < len
+          && t.charCodeAt(i + 3) === 0x25 && t.charCodeAt(i + 6) === 0x25 && t.charCodeAt(i + 9) === 0x25) {
+          const b2 = parseHex2(t, i + 4);
+          const b3 = parseHex2(t, i + 7);
+          const b4 = parseHex2(t, i + 10);
+          if (b2 !== -1 && b3 !== -1 && b4 !== -1
+            && (b2 & 0xc0) === 0x80 && (b3 & 0xc0) === 0x80 && (b4 & 0xc0) === 0x80
+            && !(b1 === 0xf0 && b2 < 0x90) && !(b1 === 0xf4 && b2 > 0x8f)) {
+            const cp = (((b1 & 0x07) << 18) | ((b2 & 0x3f) << 12) | ((b3 & 0x3f) << 6) | (b4 & 0x3f)) - 0x10000;
+            push(0xd800 + (cp >> 10), i, i + 12);
+            push(0xdc00 + (cp & 0x3ff), i, i + 12);
+            i += 12;
+            continue;
+          }
+        }
+        // 非法序列单字节回退:仅按字面保留起始 %XX 三个字符,继续向后解码
+        push(t.charCodeAt(i), i, i + 1);
+        push(t.charCodeAt(i + 1), i + 1, i + 2);
+        push(t.charCodeAt(i + 2), i + 2, i + 3);
+        i += 3;
+        continue;
+      }
+    }
+    push(c, i, i + 1);
+    i++;
+  }
+  const str2a = uint16ToString(codes, outLen);
+  if (!hasAnsiOut) return { str: str2a, starts: starts.subarray(0, outLen), ends: ends.subarray(0, outLen) };
+  // 步骤 2b:二次保坐标 ANSI/C1 剥离(处理由 \u001b 或 %1B 等解码而来的转义序列)
+  const starts2b = new Int32Array(outLen);
+  const ends2b = new Int32Array(outLen);
+  const codes2b = new Uint16Array(outLen);
+  let len2b = 0;
+  const ansiState2 = { noOscTerm: false, noStTerm: false };
+  for (let i = 0; i < outLen;) {
+    const c = str2a.charCodeAt(i);
+    if (c === 0x1b || (c >= 0x80 && c <= 0x9f)) {
+      i = matchAnsiAt(str2a, i, ansiState2);
+      continue;
+    }
+    codes2b[len2b] = c;
+    starts2b[len2b] = starts[i];
+    ends2b[len2b] = ends[i];
+    len2b++;
+    i++;
+  }
+  return { str: uint16ToString(codes2b, len2b), starts: starts2b.subarray(0, len2b), ends: ends2b.subarray(0, len2b) };
+}
+
+function uint16ToString(arr, len) {
+  if (len === 0) return '';
+  let out = '';
+  const CHUNK = 8192;
+  for (let i = 0; i < len; i += CHUNK) {
+    const end = Math.min(len, i + CHUNK);
+    out += String.fromCharCode.apply(null, arr.subarray(i, end));
+  }
+  return out;
+}
+
+// 阶段 3a:去换行/零宽/控制符(继承坐标)
+function buildStage3aView(str, prevStarts, prevEnds) {
+  const len = str.length;
+  const starts = new Int32Array(len);
+  const ends = new Int32Array(len);
+  const codes = new Uint16Array(len);
+  let outLen = 0;
+  for (let i = 0; i < len; i++) {
+    const c = str.charCodeAt(i);
+    if (isStage3aStripChar(c)) continue;
+    codes[outLen] = c;
+    starts[outLen] = prevStarts ? prevStarts[i] : i;
+    ends[outLen] = prevEnds ? prevEnds[i] : i + 1;
+    outLen++;
+  }
+  return { str: uint16ToString(codes, outLen), starts: starts.subarray(0, outLen), ends: ends.subarray(0, outLen), changed: outLen !== len };
+}
+
+// 阶段 3b:保坐标线性 HTML 标签跳过(至多向前 256 码元,非注释不跨 <,零 ReDoS)
+function matchHtmlTagEnd(str, i) {
+  const len = str.length;
+  if (i + 2 >= len) return -1;
+  const c1 = str.charCodeAt(i + 1);
+  const limit = Math.min(len, i + 256);
+  // HTML 注释: <!-- ... -->
+  if (c1 === 0x21 && i + 3 < len && str.charCodeAt(i + 2) === 0x2d && str.charCodeAt(i + 3) === 0x2d) {
+    for (let j = i + 6; j < limit; j++) {
+      if (str.charCodeAt(j) === 0x3e && str.charCodeAt(j - 1) === 0x2d && str.charCodeAt(j - 2) === 0x2d) return j + 1;
+    }
+    return -1;
+  }
+  let scanStart = -1;
+  if (isAsciiLetter(c1)) scanStart = i + 2;
+  else if (c1 === 0x2f && isAsciiLetter(str.charCodeAt(i + 2))) scanStart = i + 3;
+  else if (c1 === 0x21) scanStart = i + 2;
+  else return -1;
+  for (let j = scanStart; j < limit; j++) {
+    const cj = str.charCodeAt(j);
+    if (cj === 0x3c) return -1; // 遇嵌套 < 放弃
+    if (cj === 0x3e) return j + 1;
+  }
+  return -1;
+}
+
+function buildStage3bView(str, prevStarts, prevEnds) {
+  const len = str.length;
+  const starts = new Int32Array(len);
+  const ends = new Int32Array(len);
+  const codes = new Uint16Array(len);
+  let outLen = 0;
+  for (let i = 0; i < len;) {
+    const c = str.charCodeAt(i);
+    if (c === 0x3c) {
+      const tagEnd = matchHtmlTagEnd(str, i);
+      if (tagEnd !== -1) { i = tagEnd; continue; }
+    }
+    codes[outLen] = c;
+    starts[outLen] = prevStarts ? prevStarts[i] : i;
+    ends[outLen] = prevEnds ? prevEnds[i] : i + 1;
+    outLen++;
+    i++;
+  }
+  return { str: uint16ToString(codes, outLen), starts: starts.subarray(0, outLen), ends: ends.subarray(0, outLen), changed: outLen !== len };
+}
+
+// 阶段 4:去全部空白 \s(继承坐标)
+function buildStage4View(str, prevStarts, prevEnds) {
+  const len = str.length;
+  const starts = new Int32Array(len);
+  const ends = new Int32Array(len);
+  const codes = new Uint16Array(len);
+  let outLen = 0;
+  for (let i = 0; i < len; i++) {
+    const c = str.charCodeAt(i);
+    if (isWhitespaceChar(c)) continue;
+    codes[outLen] = c;
+    starts[outLen] = prevStarts ? prevStarts[i] : i;
+    ends[outLen] = prevEnds ? prevEnds[i] : i + 1;
+    outLen++;
+  }
+  return { str: uint16ToString(codes, outLen), starts: starts.subarray(0, outLen), ends: ends.subarray(0, outLen), changed: outLen !== len };
+}
+
+function scanFrags(str, frags, starts, ends, onHit) {
+  for (let fi = 0; fi < frags.length; fi++) {
+    const frag = frags[fi];
+    const flen = frag.length;
+    for (let p = str.indexOf(frag); p !== -1; p = str.indexOf(frag, p + 1)) {
+      const s = starts ? starts[p] : p;
+      const e = ends ? ends[p + flen - 1] : p + flen;
+      if (onHit(s, e)) return true;
+    }
+  }
+  return false;
+}
+
+function runSecretPipeline(t, matcher, onHit) {
+  // 阶段 1:原文直扫(必跑)
+  if (scanFrags(t, matcher.frags8, null, null, onHit)) return true;
+
+  let curStr = t;
+  let curStarts = null;
+  let curEnds = null;
+
+  // 阶段 2:解码 JSON / %XX + 双次保坐标 ANSI/C1 剥离
+  if (STAGE2_TRIGGER_RE.test(t)) {
+    const v2 = buildStage2View(t);
+    curStr = v2.str;
+    curStarts = v2.starts;
+    curEnds = v2.ends;
+    if (curStr !== t && scanFrags(curStr, matcher.frags8, curStarts, curEnds, onHit)) return true;
+  }
+
+  // 阶段 3:累加去换行/零宽/控制符 + 线性 HTML 标签跳过
+  let stage3Changed = false;
+  if (STAGE3A_STRIP_RE.test(curStr)) {
+    const v3a = buildStage3aView(curStr, curStarts, curEnds);
+    if (v3a.changed) {
+      curStr = v3a.str;
+      curStarts = v3a.starts;
+      curEnds = v3a.ends;
+      stage3Changed = true;
+    }
+  }
+  if (curStr.indexOf('<') !== -1 && curStr.indexOf('>') !== -1) {
+    const v3b = buildStage3bView(curStr, curStarts, curEnds);
+    if (v3b.changed) {
+      curStr = v3b.str;
+      curStarts = v3b.starts;
+      curEnds = v3b.ends;
+      stage3Changed = true;
+    }
+  }
+  if (stage3Changed && scanFrags(curStr, matcher.frags8, curStarts, curEnds, onHit)) return true;
+
+  // 阶段 4:累加去全部空白 \s(仅 frags12 非空时运行,排除 <8 字短凭证)
+  if (matcher.frags12.length > 0 && STAGE4_SPACE_RE.test(curStr)) {
+    const v4 = buildStage4View(curStr, curStarts, curEnds);
+    if (v4.changed && scanFrags(v4.str, matcher.frags12, v4.starts, v4.ends, onHit)) return true;
+  }
+
+  return false;
+}
+
+// 零 Uint8Array 分配的凭证检测,命中即短路返回 true
+export function hasSecretInText(text, secretsOrMatcher) {
+  const t = typeof text === 'string' ? text : String(text ?? '');
+  if (!t) return false;
+  const matcher = compileSecretMatcher(secretsOrMatcher);
+  if (matcher.empty) return false;
+  return runSecretPipeline(t, matcher, () => true);
+}
+
+// 长度 >= 8 的凭证:任意连续 8 字片段(及经 4 阶段渐进流水线还原后的拆分/编码片段)都标记;4-7 字的短凭证整串匹配;
+// 少于 4 字不处理。区分大小写。每段连续被标记的文字换成 ***;替换边界保护 UTF-16 代理对不被劈裂。
+export function redactSecrets(text, secretsOrMatcher) {
+  const t = typeof text === 'string' ? text : String(text ?? '');
+  if (!t) return t;
+  const matcher = compileSecretMatcher(secretsOrMatcher);
+  if (matcher.empty) return t;
+  let marks = null;
+  let any = false;
+  runSecretPipeline(t, matcher, (s, e) => {
+    if (s >= e) return false;
+    if (!marks) marks = new Uint8Array(t.length);
+    marks.fill(1, s, e);
+    any = true;
+    return false;
+  });
   if (!any) return t;
+  // 保护 UTF-16 代理对边界:任一合法高/低代理对只要一半被标记,另一半一同并入
+  for (let k = 0; k < t.length - 1; k++) {
+    const hi = t.charCodeAt(k);
+    if (hi >= 0xd800 && hi <= 0xdbff) {
+      const lo = t.charCodeAt(k + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        if (marks[k] || marks[k + 1]) {
+          marks[k] = 1;
+          marks[k + 1] = 1;
+        }
+        k++;
+      }
+    }
+  }
   let out = '';
   for (let i = 0; i < t.length;) {
     const start = i;
@@ -103,12 +611,13 @@ export function redactSecrets(text, secrets) {
 
 // JSON 体:解析时逐个字符串值打码(键名不动)。JSON 转义(\/、+ 等)在解析时已还原,所以不单列。
 // 返回 { value, changed };不是合法 JSON(或嵌套过深解析失败)返回 null,由调用方按非 JSON 处理。
-export function parseJsonRedacted(text, secrets) {
+export function parseJsonRedacted(text, secretsOrMatcher) {
+  const matcher = compileSecretMatcher(secretsOrMatcher);
   let changed = false;
   try {
     const value = JSON.parse(text, (_k, v) => {
       if (typeof v !== 'string') return v;
-      const r = redactSecrets(v, secrets);
+      const r = redactSecrets(v, matcher);
       if (r !== v) changed = true;
       return r;
     });
@@ -159,10 +668,6 @@ export function looksLikeHtml(s) {
   const lower = asciiLower(s);
   return HTML_BLOCKS.some(([open]) => lower.includes(open));
 }
-// 摘要用的清理:常见空白控制符当空白;其余控制字符、零宽与双向控制符删掉;压空白、去首尾。
-function cleanSummaryText(s) {
-  return s.replace(/[\t\n\v\f\r]/g, ' ').replace(MESSAGE_STRIP_RE, '').replace(/\s+/g, ' ').trim();
-}
 export function pickUpstreamMsg(obj) {
   for (const f of SUMMARY_MSG_FIELDS) {
     const v = obj[f];
@@ -191,10 +696,12 @@ export function summarizeUpstreamBody(textOrParsed, secrets) {
     }
   }
   text = scanWindow(String(text ?? ''));
+  text = stripAnsi(text);
   if (looksLikeHtml(text)) text = stripHtml(text);
-  text = cleanSummaryText(text);
-  if (!text) return SUMMARY_NO_TEXT;
+  text = cleanMessageText(text);
   text = redactSecrets(text, secrets);
+  text = text.replace(/\s+/g, ' ').trim();
+  if (!text) return SUMMARY_NO_TEXT;
   const cut = truncateCodePoints(text, SUMMARY_MAX_CODEPOINTS);
   return cut === text ? text : cut + '…';
 }
@@ -324,17 +831,21 @@ export async function readCapped(body, maxBytes = ERROR_BODY_MAX_BYTES) {
         total += value.byteLength;
         if (total > maxBytes) { overflow = true; break; }
       }
-    } catch { failed = true; }
-    if (overflow) await reader.cancel().catch(() => {});
+      } catch {
+        failed = true;
+      } finally {
+        if (overflow || failed) await reader.cancel().catch(() => {});
+        try { reader.releaseLock(); } catch {}
+      }
   }
   const buf = Buffer.concat(chunks);
   return { buf: overflow ? buf.subarray(0, maxBytes) : buf, overflow, failed };
 }
 
 // ── 唯一的错误写出口 ──────────────────────────────────────────────────────────
-// 报错文字定稿:截 64K 窗口 → 清理 → 打码 → (可选)改写 → 按码点截到 500。rewrite 给 400/413 的上下文超限改写用。
+// 报错文字定稿:截 64K 窗口 → 剥 ANSI → 清理 → 打码 → (可选)改写 → 按码点截到 500。rewrite 给 400/413 的上下文超限改写用。
 export function finalizeMessage(message, secrets, rewrite) {
-  let s = redactSecrets(cleanMessageText(scanWindow(String(message ?? ''))), secrets);
+  let s = redactSecrets(cleanMessageText(stripAnsi(scanWindow(String(message ?? '')))), secrets);
   if (typeof rewrite === 'function') s = rewrite(s);
   return truncateCodePoints(s, MESSAGE_MAX_CODEPOINTS);
 }

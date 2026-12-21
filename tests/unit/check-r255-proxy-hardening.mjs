@@ -1,0 +1,673 @@
+#!/usr/bin/env node
+// r255-proxy-hardening 专项白盒单测(对应方案 §6 W1–W6)。
+// 覆盖内部异常注入、proxy-timing 结算/作废边界、streamFromWeb 竞态状态机、
+// readCapped 清理、openai-proxy 流式行缓冲边界、upstream-errors 4 阶段流水线与
+// 零字面不可见字符检查、anthropic-proxy 边界切批与混合块/外围 ANSI 清理。
+// 全程使用本机回环随机端口(0),严禁触碰受保护端口。
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  compileSecretMatcher, hasSecretInText, redactSecrets, stripAnsi, cleanMessageText,
+  finalizeMessage, summarizeUpstreamBody, readCapped as readCappedBody,
+  MESSAGE_UNPROCESSABLE, UNRECOGNIZED_PREFIX, UNREC_MAX_UNITS, PARSE_FAIL_MAX,
+} from '../../server/utils/upstream-errors.js';
+import { readCapped as readCappedRes } from '../../server/utils/read-capped.js';
+import {
+  streamOpenAIToAnthropic, streamFromWeb,
+} from '../../server/services/openai-proxy.js';
+import {
+  redactSseBlock, startAnthropicProxy, setAnthropicUpstream,
+} from '../../server/services/anthropic-proxy.js';
+import {
+  resetProxyTimingForTest, claimProxyTiming,
+} from '../../server/utils/proxy-timing.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '../..');
+
+let passed = 0;
+const ok = (label) => { passed++; if (process.env.VERBOSE) console.log('ok', label); };
+
+const KEY = 'sk-r255-test+ab/CD=0123456789abcdefABCDEF';
+const noWindows = (text, secret, label) => {
+  for (let i = 0; i + 8 <= secret.length; i++) {
+    assert.ok(!text.includes(secret.slice(i, i + 8)), `${label}: 泄露凭证片段 ${i}`);
+  }
+};
+const hasLoneSurrogate = (s) => {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= s.length) return true;
+      const n = s.charCodeAt(i + 1);
+      if (n < 0xdc00 || n > 0xdfff) return true;
+      i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const fakeRes = (opts = {}) => ({
+  headersSent: false,
+  writableEnded: false,
+  destroyed: false,
+  status: 0,
+  headers: {},
+  body: '',
+  writeHead(s, h) {
+    if (opts.throwOnWriteHead) throw new Error('writeHead boom');
+    this.status = s;
+    this.headers = h || {};
+    this.headersSent = true;
+  },
+  write(c) {
+    const str = Buffer.isBuffer(c) ? c.toString('utf8') : String(c);
+    if (opts.throwOnWriteMatch && str.includes(opts.throwOnWriteMatch)) {
+      throw new Error('write boom');
+    }
+    this.body += str;
+    return true;
+  },
+  end(c) {
+    if (c) this.body += Buffer.isBuffer(c) ? c.toString('utf8') : String(c);
+    if (opts.throwOnEnd) {
+      this.writableEnded = true;
+      throw new Error('end boom');
+    }
+    this.writableEnded = true;
+  },
+});
+
+const extractMsgIdFromSse = (body) => {
+  const m = /"id":"(msg_[^"]+)"/.exec(body);
+  return m ? m[1] : null;
+};
+
+// 追踪未处理 rejection,确保 W3 零泄漏
+const unhandled = [];
+process.on('unhandledRejection', (err) => unhandled.push(err));
+
+// ── W1: streamOpenAIToAnthropic 异常注入(读 ctx.secrets 抛异常) ────────────────
+{
+  const makeFakeUp = () => {
+    const listeners = {};
+    let stopped = 0;
+    const up = {
+      on(ev, cb) { listeners[ev] = cb; return up; },
+      stop() { stopped++; },
+      get stopped() { return stopped; },
+      listeners,
+    };
+    return up;
+  };
+  const throwingCtx = () => ({
+    get secrets() { throw new Error('injected secrets boom'); },
+    startedAt: Date.now(),
+  });
+
+  // (1a) finish() 第 3 类分支 1: unrecParts.length > 0
+  {
+    const up = makeFakeUp();
+    const res = fakeRes();
+    streamOpenAIToAnthropic(up, res, 'test-model', throwingCtx());
+    up.listeners.data(Buffer.from('not-a-json-line\n'));
+    assert.throws(() => up.listeners.end(), /injected secrets boom/);
+    assert.equal(res.writableEnded, true, 'W1a 必结束响应');
+    assert.equal(res.status, 502);
+    assert.equal(res.headers['x-should-retry'], 'false');
+    assert.equal(JSON.parse(res.body).error.message, MESSAGE_UNPROCESSABLE);
+    assert.ok(up.stopped >= 1, 'W1a 必调 stop()');
+    ok('W1a finish unrecParts');
+  }
+
+  // (1b) finish() 第 3 类分支 2: !sawData (纯注释/空流)
+  {
+    const up = makeFakeUp();
+    const res = fakeRes();
+    streamOpenAIToAnthropic(up, res, 'test-model', throwingCtx());
+    up.listeners.data(Buffer.from(': keepalive\n'));
+    assert.throws(() => up.listeners.end(), /injected secrets boom/);
+    assert.equal(res.writableEnded, true, 'W1b 必结束响应');
+    assert.equal(res.status, 502);
+    assert.equal(res.headers['x-should-retry'], 'false');
+    assert.equal(JSON.parse(res.body).error.message, MESSAGE_UNPROCESSABLE);
+    assert.ok(up.stopped >= 1, 'W1b 必调 stop()');
+    ok('W1b finish !sawData');
+  }
+
+  // (1c) stopOverBudget(): started && parseFailures >= PARSE_FAIL_MAX
+  {
+    resetProxyTimingForTest();
+    const up = makeFakeUp();
+    const res = fakeRes();
+    streamOpenAIToAnthropic(up, res, 'test-model', throwingCtx());
+    up.listeners.data(Buffer.from('data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n'));
+    const msgId = extractMsgIdFromSse(res.body);
+    assert.ok(msgId, 'W1c 已发 message_start');
+    const badChunk = Buffer.from('data: {bad\n'.repeat(PARSE_FAIL_MAX));
+    assert.throws(() => up.listeners.data(badChunk), /injected secrets boom/);
+    assert.equal(res.writableEnded, true, 'W1c 必结束响应');
+    assert.ok(res.body.includes(MESSAGE_UNPROCESSABLE), 'W1c 已发头应写 SSE error 兜底文案');
+    assert.ok(up.stopped >= 1, 'W1c 必调 stop()');
+    assert.equal(claimProxyTiming(msgId), null, 'W1c 必作废 timingEntry');
+    ok('W1c stopOverBudget');
+  }
+
+  // (1d) on('error'): !started 且读 ctx.secrets 抛错
+  {
+    const up = makeFakeUp();
+    const res = fakeRes();
+    streamOpenAIToAnthropic(up, res, 'test-model', throwingCtx());
+    assert.throws(() => up.listeners.error(new Error('socket reset')), /injected secrets boom/);
+    assert.equal(res.writableEnded, true, 'W1d 必结束响应');
+    assert.equal(res.status, 502);
+    assert.equal(res.headers['x-should-retry'], 'false');
+    assert.equal(JSON.parse(res.body).error.message, MESSAGE_UNPROCESSABLE);
+    assert.ok(up.stopped >= 1, 'W1d 必调 stop()');
+    ok('W1d on(error)');
+  }
+}
+
+// ── W2: finish() sentStop 计时守卫 ─────────────────────────────────────────────
+{
+  const runStream = (resOpts) => {
+    resetProxyTimingForTest();
+    const listeners = {};
+    const up = { on(ev, cb) { listeners[ev] = cb; return up; }, stop() {} };
+    const res = fakeRes(resOpts);
+    streamOpenAIToAnthropic(up, res, 'test-model', { secrets: [KEY], startedAt: Date.now() });
+    listeners.data(Buffer.from('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n'));
+    const msgId = extractMsgIdFromSse(res.body);
+    listeners.end();
+    return { res, msgId };
+  };
+
+  // (2a) message_stop 之前写抛错(如写 message_delta 时抛) → 作废 timingEntry
+  const rBefore = runStream({ throwOnWriteMatch: 'message_delta' });
+  assert.ok(rBefore.msgId);
+  assert.equal(rBefore.res.writableEnded, true, 'W2a 异常后必结束响应');
+  assert.equal(claimProxyTiming(rBefore.msgId), null, 'W2a message_stop 前抛错必须作废 timingEntry');
+  ok('W2a throw before message_stop aborts timing');
+
+  // (2b) message_stop 之后 clientRes.end() 抛错 → 保留已结算 timingEntry
+  const rAfter = runStream({ throwOnEnd: true });
+  assert.ok(rAfter.msgId);
+  const claimed = claimProxyTiming(rAfter.msgId);
+  assert.ok(claimed && claimed.aborted === false, 'W2b message_stop 后 end 抛错应保留已结算 timingEntry');
+  assert.ok(claimed.finishedMs >= claimed.requestStartMs);
+  ok('W2b throw after message_stop preserves timing');
+}
+
+// ── W3: streamFromWeb 6 种竞态状态机 + readCapped 清理 ────────────────────────
+{
+  const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
+
+  // (3a) 微任务前 stop()
+  {
+    let cancelCount = 0;
+    const ws = new ReadableStream({
+      pull(ctrl) { ctrl.enqueue(new Uint8Array([65])); },
+      cancel() { cancelCount++; },
+    });
+    const s = streamFromWeb(ws);
+    let dataCount = 0;
+    let endCount = 0;
+    let errCount = 0;
+    s.on('data', () => dataCount++).on('end', () => endCount++).on('error', () => errCount++);
+    s.stop();
+    s.stop(); // 幂等
+    await tick(20);
+    assert.equal(cancelCount, 1, 'W3a 只取消一次');
+    assert.equal(dataCount, 0);
+    assert.equal(endCount, 0);
+    assert.equal(errCount, 0);
+    assert.equal(ws.locked, false, 'W3a 锁已释放');
+    ok('W3a stop before microtask');
+  }
+
+  // (3b) 读中 stop(): 必须先 await cancel 再 releaseLock
+  {
+    const order = [];
+    let releaseRead;
+    const fakeReader = {
+      read() { return new Promise((r) => { releaseRead = () => r({ done: true, value: undefined }); }); },
+      async cancel() {
+        await tick(15);
+        order.push('cancel-done');
+        releaseRead?.();
+      },
+      releaseLock() { order.push('releaseLock'); },
+    };
+    const fakeWs = { getReader: () => fakeReader };
+    const s = streamFromWeb(fakeWs);
+    let endCount = 0;
+    s.on('end', () => endCount++);
+    await tick(5);
+    s.stop();
+    await tick(35);
+    assert.deepEqual(order, ['cancel-done', 'releaseLock'], 'W3b 先 cancel 完成再 releaseLock');
+    assert.equal(endCount, 0, 'W3b stopped 优先于 done,不派发 end');
+    ok('W3b stop mid-read order');
+  }
+
+  // (3c) 读完瞬间 stop(): finished 为真后 stop 不再触发无意义 cancel
+  {
+    let cancelCount = 0;
+    const ws = new ReadableStream({
+      start(ctrl) { ctrl.enqueue(new Uint8Array([65])); ctrl.close(); },
+      cancel() { cancelCount++; },
+    });
+    const s = streamFromWeb(ws);
+    let ended = false;
+    s.on('end', () => { ended = true; s.stop(); });
+    await tick(20);
+    assert.equal(ended, true);
+    s.stop();
+    await tick(10);
+    assert.equal(cancelCount, 0, 'W3c 已正常读完后 stop 不触发 cancel');
+    assert.equal(ws.locked, false);
+    ok('W3c stop after finished');
+  }
+
+  // (3d) listeners.data 抛错: 触发 cancel、派发 error、释放锁
+  {
+    let cancelCount = 0;
+    const ws = new ReadableStream({
+      pull(ctrl) { ctrl.enqueue(new Uint8Array([65])); },
+      cancel() { cancelCount++; },
+    });
+    const s = streamFromWeb(ws);
+    let caught = null;
+    s.on('data', () => { throw new Error('data cb boom'); });
+    s.on('error', (e) => { caught = e; });
+    await tick(20);
+    assert.equal(caught?.message, 'data cb boom', 'W3d 派发 listeners.error');
+    assert.equal(cancelCount, 1, 'W3d 取消底层流');
+    assert.equal(ws.locked, false, 'W3d 释放锁');
+    ok('W3d data listener throw');
+  }
+
+  // (3e) listeners.end 抛错: 绝不误派发成 listeners.error
+  {
+    const ws = new ReadableStream({
+      start(ctrl) { ctrl.close(); },
+    });
+    const s = streamFromWeb(ws);
+    let errCount = 0;
+    s.on('end', () => { throw new Error('end cb boom'); });
+    s.on('error', () => { errCount++; });
+    await tick(20);
+    assert.equal(errCount, 0, 'W3e end 抛错不得误派发 error');
+    assert.equal(ws.locked, false);
+    ok('W3e end listener throw isolated');
+  }
+
+  // (3f) webStream == null: 直接安全派发 end
+  {
+    const s = streamFromWeb(null);
+    let ended = false;
+    let errCount = 0;
+    s.on('end', () => { ended = true; }).on('error', () => { errCount++; });
+    await tick(10);
+    assert.equal(ended, true, 'W3f null 流安全触发 end');
+    assert.equal(errCount, 0);
+    ok('W3f null stream');
+  }
+
+  // (3g) readCapped (upstream-errors.js & read-capped.js) 超限与异常分支均先 cancel 再 releaseLock
+  for (const kind of ['overflow', 'error']) {
+    const order1 = [];
+    const fakeR1 = {
+      calls: 0,
+      async read() {
+        this.calls++;
+        if (kind === 'error') throw new Error('read err');
+        return { done: false, value: new Uint8Array(64) };
+      },
+      async cancel() { await tick(5); order1.push('cancel'); },
+      releaseLock() { order1.push('releaseLock'); },
+    };
+    const r1 = await readCappedBody({ getReader: () => fakeR1 }, 32);
+    assert.equal(kind === 'overflow' ? r1.overflow : r1.failed, true);
+    assert.deepEqual(order1, ['cancel', 'releaseLock'], `W3g upstream-errors readCapped(${kind})`);
+
+    const order2 = [];
+    const fakeR2 = {
+      async read() {
+        if (kind === 'error') throw new Error('read err 2');
+        return { done: false, value: new Uint8Array(64) };
+      },
+      async cancel() { await tick(5); order2.push('cancel'); },
+      releaseLock() { order2.push('releaseLock'); },
+    };
+    const fakeHttpRes = { headers: new Headers(), body: { getReader: () => fakeR2 } };
+    if (kind === 'overflow') {
+      const r2 = await readCappedRes(fakeHttpRes, 32);
+      assert.equal(r2, null);
+    } else {
+      await assert.rejects(() => readCappedRes(fakeHttpRes, 32), /read err 2/);
+    }
+    assert.deepEqual(order2, ['cancel', 'releaseLock'], `W3g read-capped.js readCapped(${kind})`);
+  }
+  ok('W3g readCapped cancel + releaseLock');
+}
+
+// ── W4: openai-proxy 流式行缓冲边界 ───────────────────────────────────────────
+{
+  const makeUp = () => {
+    const listeners = {};
+    const up = { on(ev, cb) { listeners[ev] = cb; return up; }, stop() {} };
+    return { up, listeners };
+  };
+
+  // (4a) 跨 chunk 多字节 UTF-8 中文/emoji 无 \uFFFD
+  {
+    const { up, listeners } = makeUp();
+    const res = fakeRes();
+    streamOpenAIToAnthropic(up, res, 'test-model', { secrets: [KEY], startedAt: Date.now() });
+    const raw = Buffer.from('data: {"choices":[{"index":0,"delta":{"content":"你好🚀世界"}}]}\n\ndata: [DONE]\n\n', 'utf8');
+    // 在每个多字节字符中间切断
+    const idxZh = raw.indexOf(Buffer.from('好', 'utf8')) + 1;
+    const idxEmoji = raw.indexOf(Buffer.from('🚀', 'utf8')) + 2;
+    listeners.data(raw.subarray(0, idxZh));
+    listeners.data(raw.subarray(idxZh, idxEmoji));
+    listeners.data(raw.subarray(idxEmoji));
+    listeners.end();
+    assert.ok(res.body.includes('你好🚀世界'), 'W4a 跨 chunk UTF-8 完整还原');
+    assert.ok(!res.body.includes('\uFFFD'), 'W4a 不得出现替换字符');
+    ok('W4a split UTF-8');
+  }
+
+  // (4b) skippingLine 复位后立即处理同 chunk 后续行(先发首块建流使 sawData=true)
+  {
+    const { up, listeners } = makeUp();
+    const res = fakeRes();
+    streamOpenAIToAnthropic(up, res, 'test-model', { secrets: [KEY], startedAt: Date.now() });
+    listeners.data(Buffer.from('data: {"choices":[{"index":0,"delta":{"content":"前"}}]}\n\n'));
+    const bigLine = 'data: ' + 'x'.repeat(4 * 1024 * 1024 + 100);
+    listeners.data(Buffer.from(bigLine.slice(0, 2 * 1024 * 1024)));
+    listeners.data(Buffer.from(bigLine.slice(2 * 1024 * 1024))); // 触发 skippingLine = true
+    // 同一 chunk 内包含超长行尾 \n 以及下一条合法数据行
+    listeners.data(Buffer.from('tail_of_huge_line\ndata: {"choices":[{"index":0,"delta":{"content":"恢复后"}}]}\n\ndata: [DONE]\n\n'));
+    listeners.end();
+    assert.ok(res.body.includes('前') && res.body.includes('恢复后'), 'W4b skippingLine 复位后应处理同 chunk 后续行');
+    assert.ok(res.body.includes('message_stop'));
+    ok('W4b skippingLine reset same chunk');
+  }
+
+  // (4c) 单 chunk 多行中途 aborted 立即停扫(不处理后续行)
+  {
+    const { up, listeners } = makeUp();
+    const res = fakeRes();
+    streamOpenAIToAnthropic(up, res, 'test-model', { secrets: [KEY], startedAt: Date.now() });
+    const multi = [
+      'data: {"error":{"message":"stop now"}}',
+      'data: {"choices":[{"index":0,"delta":{"content":"SHOULD_NOT_APPEAR"}}]}',
+      'data: [DONE]',
+    ].join('\n') + '\n';
+    listeners.data(Buffer.from(multi));
+    listeners.end();
+    assert.equal(res.status, 502);
+    assert.ok(!res.body.includes('SHOULD_NOT_APPEAR'), 'W4c 中途 aborted 后绝不继续处理同 chunk 后续行');
+    ok('W4c aborted mid-chunk stops immediately');
+  }
+
+  // (4d) 单块直接超 4 MiB(lineParts 为空): 正确保留 tail 前缀进摘要
+  {
+    const { up, listeners } = makeUp();
+    const res = fakeRes();
+    streamOpenAIToAnthropic(up, res, 'test-model', { secrets: [KEY], startedAt: Date.now() });
+    const singleHuge = 'SINGLE_HUGE_PREFIX_' + 'z'.repeat(4 * 1024 * 1024 + 512);
+    listeners.data(Buffer.from(singleHuge));
+    listeners.end();
+    assert.equal(res.status, 502);
+    const msg = JSON.parse(res.body).error.message;
+    assert.ok(msg.startsWith(UNRECOGNIZED_PREFIX + 'SINGLE_HUGE_PREFIX_'), `W4d 应保留 tail 前缀, 实际: ${msg.slice(0, 80)}`);
+    ok('W4d single chunk >4MiB keeps tail prefix');
+  }
+}
+
+// ── W5: upstream-errors 4 阶段流水线 + 零不可见字符 + 零项目内依赖 ──────────────
+{
+  const ueSrc = fs.readFileSync(path.join(ROOT, 'server/utils/upstream-errors.js'), 'utf8');
+  // 零字面不可见字符(C0 除 \t/\n/\r、DEL、C1、零宽、双向控制、BOM、soft-hyphen)
+  const forbiddenLitRe = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/;
+  const badLit = forbiddenLitRe.exec(ueSrc);
+  assert.equal(badLit, null, `W5 upstream-errors.js 不得含字面不可见字符, index=${badLit?.index}`);
+  // 零项目内相对 import
+  assert.ok(!/^\s*import\b.*['"]\.\.?\//m.test(ueSrc), 'W5 upstream-errors.js 必须保持零项目内依赖');
+  // cleanMessageText 本体契约不变
+  assert.equal(cleanMessageText('a\u001b[31mb'), 'a[31mb', 'W5 cleanMessageText 本体不动');
+  ok('W5 source hygiene & zero deps');
+
+  const parts7 = KEY.match(/.{1,7}/g);
+  // (5a) 二次剥离 \u001b[0m 与 %1B[0m
+  const jsonEscAnsi = 'prefix ' + parts7.join('\\u001b[0m') + ' suffix';
+  const pctEscAnsi = 'prefix ' + parts7.join('%1B[0m') + ' suffix';
+  assert.equal(redactSecrets(jsonEscAnsi, [KEY]), 'prefix *** suffix', 'W5a 二次剥离 \\u001b[0m');
+  assert.equal(redactSecrets(pctEscAnsi, [KEY]), 'prefix *** suffix', 'W5a 二次剥离 %1B[0m');
+  assert.equal(hasSecretInText(jsonEscAnsi, [KEY]), true);
+  assert.equal(hasSecretInText(pctEscAnsi, [KEY]), true);
+  ok('W5a second-pass ANSI strip');
+
+  // (5b) JSON \b \f \" \\ 映射
+  const specialKey = 'sk-a"b\\c12345678';
+  const jsonEscSpecial = 'k=' + 'sk-a\\"b\\\\c12345678';
+  assert.equal(redactSecrets(jsonEscSpecial, [specialKey]), 'k=***', 'W5b JSON \\" \\\\ 映射');
+  const bfSplit = 'k=' + parts7.join('\\b\\f');
+  assert.equal(redactSecrets(bfSplit, [KEY]), 'k=***', 'W5b JSON \\b \\f 映射');
+  ok('W5b JSON escapes mapping');
+
+  // (5c) HTML 标签拆分与普通比较式不误伤
+  const htmlSplit = parts7.map((p) => `<p>${p}</p>`).join('');
+  const rHtml = redactSecrets(htmlSplit, [KEY]);
+  assert.equal(rHtml, '<p>***</p>', 'W5c HTML 标签拆分命中并替换');
+  const normalExpr = 'condition failed: a < b && c > d and x<1>y';
+  assert.equal(redactSecrets(normalExpr, [KEY]), normalExpr, 'W5c 普通 < > 表达式绝不误伤');
+  ok('W5c HTML tag skip & benign expressions');
+
+  // (5d) 严格 RFC 3629 %XX: 4 字节 emoji、非法 overlong/代理区/超界、%C3%2F 单字节回退保留 %2F
+  const emojiKey = 'sk-😀-1234567890';
+  const pctEmoji = 'key=' + 'sk-%F0%9F%98%80-1234567890';
+  assert.equal(redactSecrets(pctEmoji, [emojiKey]), 'key=***', 'W5d 4 字节 UTF-8 %XX 解码');
+  const slashKey = 'sk-part1/part2/9999';
+  // %C3%2F 非法起始 %C3 回退保留字面, 后续 %2F 仍正常解码为 /
+  const malformedMix = 'err %80 %C0%AF %ED%A0%80 %F4%90%80%80 %C3' + 'sk-part1%2Fpart2%2F9999';
+  const rMal = redactSecrets(malformedMix, [slashKey]);
+  assert.ok(rMal.includes('%C0%AF') && rMal.includes('***'), `W5d 非法序列容错且不崩: ${rMal}`);
+  assert.ok(!rMal.includes('part1%2Fpart2'), 'W5d 非法字节后合法 %2F 正常打码');
+  const c3Then2f = 'pre sk-part1%C3%2Fpart2%2F9999 post';
+  const rC3 = redactSecrets(c3Then2f, ['part2/9999']);
+  assert.ok(rC3.includes('%C3') && rC3.includes('***') && !rC3.includes('part2%2F9999'), `W5d %C3%2F 紧随合法 %2F 识别: ${rC3}`);
+  ok('W5d strict RFC 3629 %XX');
+
+  // (5e) 替换边界不劈裂裸 UTF-16 代理对
+  const emoji = '\uD83D\uDE00'; // 2 码元代理对
+  const halfHiKey = emoji[1] + 'ABCDEFG12345'; // 从低代理起始的凭证
+  const rawWithEmoji = 'hi ' + emoji + 'ABCDEFG12345 bye';
+  const rSurr = redactSecrets(rawWithEmoji, [halfHiKey]);
+  assert.equal(hasLoneSurrogate(rSurr), false, `W5e 不得劈裂代理对: ${JSON.stringify(rSurr)}`);
+  assert.equal(rSurr, 'hi *** bye', 'W5e 整个代理对一并替换为 ***');
+  const halfLoKey = 'ABCDEFG12345' + emoji[0]; // 以高代理结尾的凭证
+  const rawWithEmoji2 = 'hi ABCDEFG12345' + emoji + ' bye';
+  const rSurr2 = redactSecrets(rawWithEmoji2, [halfLoKey]);
+  assert.equal(hasLoneSurrogate(rSurr2), false, 'W5e 尾边界不得劈裂代理对');
+  assert.equal(rSurr2, 'hi *** bye');
+  ok('W5e surrogate pair boundary protection');
+
+  // (5f) 超长 >1024 码元凭证窗口封顶 <= 1024
+  const hugeKey = Array.from({ length: 3000 }, (_, i) => String.fromCharCode(65 + (i % 26)) + (i % 10)).join('').slice(0, 3000);
+  const compiledHuge = compileSecretMatcher([hugeKey]);
+  assert.ok(compiledHuge.frags8.length <= 1024, `W5f frags8 应封顶 <=1024, 实际 ${compiledHuge.frags8.length}`);
+  assert.ok(compiledHuge.frags12.length <= 1024, `W5f frags12 应封顶 <=1024, 实际 ${compiledHuge.frags12.length}`);
+  // 首部 256 与尾部 256 任意 8 字窗均命中
+  assert.equal(hasSecretInText('x ' + hugeKey.slice(120, 128) + ' y', compiledHuge), true, 'W5f 首 256 覆盖');
+  assert.equal(hasSecretInText('x ' + hugeKey.slice(hugeKey.length - 128, hugeKey.length - 120) + ' y', compiledHuge), true, 'W5f 尾 256 覆盖');
+  assert.equal(hasSecretInText('x ' + hugeKey.slice(1000, 1040) + ' y', compiledHuge), true, 'W5f 中段抽样命中');
+  ok('W5f >1024 secret window cap');
+
+  // (5g) <8 字短凭证不进阶段 4
+  const shortMatcher = compileSecretMatcher(['abcdef']);
+  assert.equal(shortMatcher.frags12.length, 0, 'W5g <8 字短凭证 frags12 必须为空');
+  assert.equal(redactSecrets('abc def', shortMatcher), 'abc def', 'W5g 短凭证跨空格不误伤');
+  assert.equal(redactSecrets('abcdef', shortMatcher), '***', 'W5g 短凭证原文仍打码');
+  ok('W5g short secret excluded from stage 4');
+
+  // (5h) stripAnsi 覆盖 7-bit/8-bit CSI、OSC、DCS/APC、2-3 字节 ESC
+  const ansiMix = '\u001b[31;1mA\u009b32mB\u001b]0;title\u0007C\u001b]8;;u\u001b\\D\u001bP1$r\u001b\\E\u001b(BF\u001bMG';
+  assert.equal(stripAnsi(ansiMix), 'ABCDEFG', 'W5h 全 ECMA-48/C1 stripAnsi');
+  ok('W5h stripAnsi full coverage');
+}
+
+// ── W6: anthropic-proxy 边界与性能白盒验证 ────────────────────────────────────
+{
+  // (6a) redactSseBlock 直接单测: 混合块、控制字段行、error: <KEY>、detail/others 外围 ANSI
+  const L1 = (s) => Buffer.from(s, 'utf8').toString('latin1');
+  const rEventKey = redactSseBlock(L1(`event: ${KEY}`), [KEY]);
+  assert.ok(rEventKey && rEventKey.fatal, 'W6a event: <KEY> 必须 fatal');
+  const rIdPing = redactSseBlock(L1(`id: ${KEY}\ndata: {"type":"ping"}`), [KEY]);
+  assert.ok(rIdPing && rIdPing.fatal, 'W6a id: <KEY> + ping 必须 fatal');
+  const rErrLine = redactSseBlock(L1(`error: ${KEY}`), [KEY]);
+  assert.ok(rErrLine && rErrLine.fatal, 'W6a error: <KEY> (junk) 必须 fatal');
+  const rMix = redactSseBlock(L1(`junk_${KEY}\ndata: {"type":"ping"}`), [KEY]);
+  assert.ok(rMix && rMix.fatal && rMix.fatal.data === '{"type":"ping"}', 'W6a 混合块 fatal 且不透出 junk 行');
+  const ansiPayload = JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'bad', detail: `\u001b[31m${KEY}\u001b[0m` } });
+  const rAnsiDetail = redactSseBlock(L1(`event: error\u001b[0m\ndata: ${ansiPayload}`), [KEY]);
+  assert.ok(rAnsiDetail && rAnsiDetail.block, 'W6a 合法 JSON 含 detail 外围 ANSI 改写');
+  assert.ok(!rAnsiDetail.block.includes('\u001b'), 'W6a detail 与 others 行外围 ANSI 全清理');
+  noWindows(rAnsiDetail.block, KEY, 'W6a detail');
+  ok('W6a redactSseBlock rules');
+
+  // 起隔离本地假上游与临时 anthropic-proxy(端口 0)
+  let handler = null;
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => handler(req, res));
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  setAnthropicUpstream({ baseURL: `http://127.0.0.1:${upstream.address().port}`, authToken: KEY });
+  const proxyPort = await startAnthropicProxy(0);
+
+  const postAn = async (stream = true) => {
+    const r = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'placeholder', 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({ model: 'claude-test', max_tokens: 16, stream, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    return { status: r.status, retry: r.headers.get('x-should-retry'), buf: Buffer.from(await r.arrayBuffer()) };
+  };
+
+  const START = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_w6"}}\n\n';
+  const PING = 'event: ping\ndata: {"type":"ping"}\n\n';
+
+  // (6b) 反向切批 \r\n\r\n 恰好横跨 64 KiB 边界不被劈裂
+  {
+    // 构造: 首事件 + 填充至恰好让 \r\n\r\n 落在 65534..65538 横跨 65536 边界 + 含凭证 error 块
+    const padBlock = 'event: ping\r\ndata: {"type":"ping","p":"' + 'a'.repeat(65470) + '"}\r\n\r\n';
+    const crossLen = padBlock.length; // ~65518, 再补一个短块让 \r\n\r\n 横跨 65536
+    const need = 65536 - (crossLen % 65536);
+    const filler = ':' + 'x'.repeat(Math.max(1, need - 2)) + '\r\n\r\n';
+    const errBlk = `event: error\r\ndata: {"type":"error","error":{"type":"api_error","message":"cross ${KEY}"}}\r\n\r\n`;
+    const full = START + padBlock + filler + errBlk + PING;
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(full);
+    };
+    const r = await postAn(true);
+    const txt = r.buf.toString('utf8');
+    assert.equal(r.status, 200);
+    noWindows(txt, KEY, 'W6b 跨 64 KiB \\r\\n\\r\\n');
+    assert.ok(txt.includes('cross ***') && txt.endsWith(PING), 'W6b 跨 64 KiB 边界打码且尾块完整');
+    ok('W6b 64KiB boundary CRLFCRLF intact');
+  }
+
+  // (6c) 无 event: 且非正常 "type" 超长块(>1 MiB)直接 fatal
+  {
+    const badBig = `data: {"type":"custom_unknown","pad":"${'x'.repeat(1100 * 1024)}","k":"${KEY}"}\n\n`;
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(START);
+      res.end(badBig);
+    };
+    const r = await postAn(true);
+    const txt = r.buf.toString('utf8');
+    assert.equal(r.status, 200);
+    assert.ok(txt.includes('event: error'), 'W6c 非白名单超长块必须 fatal');
+    noWindows(txt, KEY, 'W6c 非白名单超长块');
+    ok('W6c non-whitelist oversized block fatal');
+  }
+
+  // (6d) 1 MiB 未闭合合法块分 4096 x 256B 到达: O(n) 耗时 < 500ms(目标 < 50ms)
+  {
+    const head = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"';
+    const payload = head + 'a'.repeat(1024 * 1024 - head.length - 4) + '"}\n\n';
+    const pieces = [];
+    for (let i = 0; i < payload.length; i += 256) pieces.push(Buffer.from(payload.slice(i, i + 256), 'utf8'));
+    handler = async (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(START);
+      for (const p of pieces) res.write(p);
+      res.end();
+    };
+    const t0 = Date.now();
+    const r = await postAn(true);
+    const ms = Date.now() - t0;
+    assert.equal(r.status, 200);
+    assert.equal(r.buf.length, Buffer.byteLength(START) + Buffer.byteLength(payload), 'W6d 字节完整');
+    assert.ok(ms < 500, `W6d 4096x256B 未闭合块耗时 ${ms}ms 应为 O(n)`);
+    ok(`W6d 1MiB unclosed O(n) (${ms}ms)`);
+  }
+
+  // (6e) 16 MiB `:\n\n` 夹杂 `: key <KEY>\n\n` 抗退化
+  {
+    const unit = ':\n\n'.repeat(20000); // 60 KiB
+    const secretComment = `: key ${KEY}\n\n`;
+    const repeats = Math.floor((16 * 1024 * 1024) / unit.length);
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(START);
+      for (let i = 0; i < repeats; i++) {
+        res.write(unit);
+        if (i === 50 || i === 150) res.write(secretComment);
+      }
+      res.end(PING);
+    };
+    const t0 = Date.now();
+    const r = await postAn(true);
+    const ms = Date.now() - t0;
+    assert.equal(r.status, 200);
+    assert.ok(ms < 1000, `W6e 16MiB 注释夹杂含凭证注释耗时 ${ms}ms 应 < 1000ms`);
+    assert.ok(r.buf.toString('utf8').includes(secretComment), 'W6e 纯注释原字节不变');
+    ok(`W6e 16MiB comments (${ms}ms)`);
+  }
+
+  // (6f) <16 KiB 仅在 smallBuf 及 >256 KiB 单块 text 的读失败非 SSE 藏 Key 检出
+  for (const [label, body] of [
+    ['smallBuf <16KiB', `{"error":{"message":"small fail ${KEY}"`],
+    ['single >256KiB', '{"pad":"' + 'x'.repeat(300 * 1024) + '","leak":"' + KEY + '"'],
+  ]) {
+    handler = (req, res) => {
+      // 显式写 chunked 再直接 destroy socket 制造读失败(不发终结块)
+      res.writeHead(200, { 'content-type': 'application/json', 'transfer-encoding': 'chunked' });
+      res.write(body, () => {
+        setTimeout(() => req.socket.destroy(), 15);
+      });
+    };
+    const r = await postAn(true);
+    assert.equal(r.status, 502, `W6f ${label} 应返回 502`);
+    assert.equal(r.retry, 'false', `W6f ${label} 应带 x-should-retry: false`);
+    noWindows(r.buf.toString('utf8'), KEY, `W6f ${label}`);
+    ok(`W6f ${label}`);
+  }
+
+  await new Promise((r) => upstream.close(r));
+}
+
+assert.equal(unhandled.length, 0, `不得存在未处理 rejection: ${unhandled.map((e) => e?.message).join('; ')}`);
+console.log(`check-r255-proxy-hardening: ${passed} assertion groups passed`);
+process.exit(0);
