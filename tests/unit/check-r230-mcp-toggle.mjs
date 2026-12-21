@@ -418,9 +418,7 @@ await check('B6 命令行配置读不出 → 503 STORE_UNREADABLE,不起进程;C
   const withEntry = { mcpServers: { 's.dot': stdioEntry('/opt/s') } };
   const cases = [
     ['.claude.json 坏掉', () => { f.store('{"mcpServers":'); f.mcp({}); }, {}],
-    ['.mcp.json 坏掉', () => { f.store(withEntry); f.mcp('{oops'); }, {}],
     ['.claude.json 顶层是数组', () => { f.store('[]'); f.mcp({}); }, {}],
-    ['.mcp.json 顶层是 null', () => { f.store(withEntry); f.mcp('null'); }, {}],
     ['无权限', () => { f.store(withEntry); f.mcp({}); }, { readFile: denied }],
     ['CLAUDE_CONFIG_DIR 是相对路径', () => { f.store(withEntry); f.mcp({}); }, { env: () => ({ CLAUDE_CONFIG_DIR: 'rel-cfg' }) }],
   ];
@@ -430,6 +428,22 @@ await check('B6 命令行配置读不出 → 503 STORE_UNREADABLE,不起进程;C
     const { cat } = mk({ sdk, env: () => ({}), home: f.home, ...over });
     assert.deepEqual(await cat.readStoredMcpConfig(f.ws), { unreadable: true }, label);
     const e = await errOf(cat.readMcpTools({ cwd: f.ws, name: 's.dot' }));
+    assert.deepEqual([e?.status, e?.code, e?.message], [503, 'STORE_UNREADABLE', MSG.store], label);
+    assert.equal(sdk.calls.length, 0, label);
+  }
+  // r262 (R230-2): .mcp.json 单独损坏时只清空项目名单并标 projectMcpUnreadable，不牵连 .claude.json；
+  // 查不到于 local/user 层的名字仍回 503 STORE_UNREADABLE，已在 user 层的条目照常可读。
+  for (const [label, badMcp] of [['.mcp.json 坏掉', '{oops'], ['.mcp.json 顶层是 null', 'null']]) {
+    f.store(withEntry);
+    f.mcp(badMcp);
+    const sdk = makeSdk();
+    const { cat } = mk({ sdk, env: () => ({}), home: f.home });
+    const st = await cat.readStoredMcpConfig(f.ws);
+    assert.equal(st.unreadable, undefined, label);
+    assert.equal(st.projectMcpUnreadable, true, label);
+    assert.deepEqual(st.projectNames, [], label);
+    assert.deepEqual(await cat.allowEntryFor(f.ws, 's.dot'), { serverCommand: ['/opt/s'] }, label);
+    const e = await errOf(cat.readMcpTools({ cwd: f.ws, name: 'only.in.project' }));
     assert.deepEqual([e?.status, e?.code, e?.message], [503, 'STORE_UNREADABLE', MSG.store], label);
     assert.equal(sdk.calls.length, 0, label);
   }
@@ -1064,7 +1078,7 @@ await check('E0 readRegularFileCapped / readRegularFileCappedSync:普通文件�
 });
 
 for (const [label, tag, runs, make] of SPECIAL) {
-  const name = `E1 工作区 .mcp.json 是${label}:读状态在时限内带 STORE_UNREADABLE,停用 503 STORE_UNREADABLE;写队列归零,换回普通文件后停用照常完成`;
+  const name = `E1 工作区 .mcp.json 是${label}:读状态在时限内降级标 projectMcpUnreadable 而不牵连 .claude.json，停用 .claude.json 服务器照常完成且不爆内存`;
   if (!runs) { skipCheck(name, `跳过(不计为通过):Windows 上建不了${label}`); continue; }
   await check(name, async () => {
     const f = toggleFixture(`e1-${tag}`);
@@ -1080,20 +1094,21 @@ for (const [label, tag, runs, make] of SPECIAL) {
       const st = await within(cat.readWorkspaceMcpState({ cwd: f.ws }), 3000);
       assert.notEqual(st, HUNG, '读状态卡住');
       assert.ok(Date.now() - t0 < 1000, `读状态用了 ${Date.now() - t0} 毫秒`);
-      assert.deepEqual([st.error?.code, st.disabled], ['STORE_UNREADABLE', []]);
+      assert.deepEqual([st.error, st.projectMcpUnreadable, st.disabled], [null, true, []]);
       t0 = Date.now();
-      const e = await within(errOf(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false })), 3000);
-      assert.notEqual(e, HUNG, '停用卡住');
+      const ok = await within(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false }), 3000);
+      assert.notEqual(ok, HUNG, '停用卡住');
       assert.ok(Date.now() - t0 < 1000, `停用用了 ${Date.now() - t0} 毫秒`);
-      assert.deepEqual([...triple(e), sdk.calls.length], [503, 'STORE_UNREADABLE', MSG.store, 0]);
+      assert.equal(ok?.ok, true);
+      assert.deepEqual(f.disabled(), ['S']);
       assert.ok(process.memoryUsage().rss - rss0 < 200 * 1024 * 1024, `内存多占 ${Math.round((process.memoryUsage().rss - rss0) / 1048576)} MB`);
       await sleep(20);
       assert.deepEqual(cat._stats().write, { running: 0, queued: 0 });
       fs.rmSync(mcpFile);
       fs.writeFileSync(mcpFile, '{}');
-      const ok = await within(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false }), 3000);
-      assert.equal(ok?.ok, true);
-      assert.deepEqual(f.disabled(), ['S']);
+      const ok2 = await within(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: true }), 3000);
+      assert.equal(ok2?.ok, true);
+      assert.deepEqual(f.disabled(), []);
     } finally { if (tag === 'fifo') releaseFifo(mcpFile); }
   });
 }

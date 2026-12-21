@@ -30,7 +30,7 @@ import { checkWorkspacePath, canonicalCwdWithin, isWindowsNetworkPath, realpathO
 import { killTreeByPid } from '../utils/process-tree.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
 import { readRegularFileCapped, MCP_JSON_MAX_BYTES, normalizeReadKey } from '../utils/read-capped.js';
-import { processAlive } from './cli-session-registry.js';
+import { processAlive, processStartTime } from './cli-session-registry.js';
 import {
   buildCommandList, buildMcpCommandList, mergeAgentLists, agentInfoFromFile,
   parsePluginDetails, pluginDetailsArgs, isPluginNameOk, cleanText, cleanMultiline,
@@ -79,6 +79,24 @@ export function cliConfigDir(env, home) {
   }
   const dir = path.join(home, '.claude');
   return { dir, settingsFile: path.join(dir, 'settings.json'), globalConfigFile: path.join(home, '.claude.json') };
+}
+
+/**
+ * 平台感知路径比较(r262 / R229-7):
+ * win32 下统一将 '/' 规范化为 '\\',经 path.win32.resolve 去除非根目录尾斜杠后转小写比较;
+ * POSIX 下经 path.posix.resolve 精确大小写比较。
+ */
+export function sameCatalogPath(a, b, platform = process.platform) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  if (platform === 'win32') {
+    const norm = (p) => {
+      const r = path.win32.resolve(p.replace(/\//g, '\\'));
+      const root = path.win32.parse(r).root;
+      return (r.length > root.length ? r.replace(/\\+$/, '') : r).toLowerCase();
+    };
+    return norm(a) === norm(b);
+  }
+  return path.posix.resolve(a) === path.posix.resolve(b);
 }
 
 const HTTP_STATUS = Object.freeze({
@@ -138,6 +156,8 @@ const PLUGIN_KEYS_MAX = 100;
 const FP_FILES_MAX = 2000;
 const AGENT_FILES_MAX = 500;
 const AGENT_HEAD_BYTES = 64 * 1024;
+const WIN_RETRY_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const PID_REUSE_SLACK_MS = 2000;
 
 export class CatalogError extends Error {
   constructor(code, message) {
@@ -360,6 +380,8 @@ export function createNativeCatalog(overrides = {}) {
     platform: process.platform,
     killTree: killTreeByPid,
     alive: processAlive,
+    startTimeOf: processStartTime,
+    winRetryDelaysMs: [30, 80],
     catalogTimeoutMs: 8000,
     staleWaitMs: 3000,
     catalogTtlMs: 10 * 60 * 1000,
@@ -391,7 +413,15 @@ export function createNativeCatalog(overrides = {}) {
   const pluginLimiter = makeLimiter(d.pluginMax, d.queueMax, d.now);
   // 停用 / 启用共用一条写队列(并发 1):命令行配置 .claude.json 是所有工作区共用的一个文件(方案 1.3)
   const writeLimiter = makeLimiter(1, d.toggleQueueMax, d.now);
-  const ownPids = new Set();
+  const ownPids = new Map(); // pid → Symbol token(按归属校验移除,避免旧清理定时误删新进程登记)
+  const registerOwnPid = (pid) => {
+    const token = Symbol('own-pid');
+    ownPids.set(pid, token);
+    return token;
+  };
+  const removeOwnPid = (pid, token) => {
+    if (ownPids.get(pid) === token) ownPids.delete(pid);
+  };
   const readFileCoalesced = createCoalescedReader((file, maxBytes) => d.readFile(file, maxBytes), () => d.platform);
   const catalog = new Map(); // 工作区(或中立目录)→ { value, at, fp, inflight }
   const toolsCache = new Map(); // `${工作区}\0${服务器}` → { value, at, expired }
@@ -430,10 +460,10 @@ export function createNativeCatalog(overrides = {}) {
     const home = path.resolve(d.home());
     const out = [];
     let cur = path.resolve(ws);
-    for (let i = 0; i < 64 && cur !== home; i += 1) {
+    for (let i = 0; i < 64 && !sameCatalogPath(cur, home, d.platform); i += 1) {
       out.push(cur);
       const parent = path.dirname(cur);
-      if (parent === cur) break;
+      if (sameCatalogPath(parent, cur, d.platform)) break;
       cur = parent;
     }
     return out;
@@ -457,22 +487,54 @@ export function createNativeCatalog(overrides = {}) {
   }
 
   // ── 进程:起、等握手、关 ────────────────────────────────────────────────────────────────────────
-  /** 进程号:确认退出后从 ownPids 移除;关闭 closeGraceMs 后仍在 → 杀进程树(已杀过的不再杀)。 */
-  function watchExit(pid, alreadyKilled = false) {
+  /**
+   * 检测 pid 是否已被新进程复用(r262 / R230-3):
+   * spawnedAt 存在时异步调 d.startTimeOf(pid)(吞异常返回 null),返回有限正数且 actualStart > spawnedAt + 2000
+   * 表示 PID 已被复用(原进程已退出,绝不 killTree);返回 null 时保守按原进程继续(兼容单测 mock)。
+   */
+  async function isPidReused(pid, spawnedAt) {
+    if (typeof spawnedAt !== 'number' || !Number.isFinite(spawnedAt)) return false;
+    let actualStart = null;
+    try {
+      const v = await d.startTimeOf(pid);
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) actualStart = v;
+    } catch { actualStart = null; }
+    return actualStart !== null && actualStart > spawnedAt + PID_REUSE_SLACK_MS;
+  }
+
+  /** 进程号:确认退出或 PID 被复用后按归属 token 从 ownPids 移除;关闭 closeGraceMs 后仍在且未复用 → 杀进程树(已杀过的不再杀)。 */
+  function watchExit(pid, alreadyKilled = false, { spawnedAt = null, run = null, token = run?.pidToken } = {}) {
     const t0 = d.now();
+    const wall0 = Date.now();
     let killed = alreadyKilled;
-    const tick = () => {
-      if (!d.alive(pid)) { ownPids.delete(pid); return; }
-      const age = d.now() - t0;
-      if (!killed && age >= d.closeGraceMs) { killed = true; d.killTree(pid); }
-      if (age >= d.closeGraceMs + 10000) { ownPids.delete(pid); return; }
-      setTimeout(tick, 200).unref?.();
+    const tick = async () => {
+      try {
+        if (token && ownPids.has(pid) && ownPids.get(pid) !== token) return;
+        if (run?.pidReused || !d.alive(pid)) { removeOwnPid(pid, token); return; }
+        if (await isPidReused(pid, spawnedAt)) {
+          if (run) run.pidReused = true;
+          removeOwnPid(pid, token);
+          return;
+        }
+        if (token && ownPids.has(pid) && ownPids.get(pid) !== token) return;
+        if (!d.alive(pid)) { removeOwnPid(pid, token); return; }
+        const age = Math.max(d.now() - t0, Date.now() - wall0);
+        if (!killed && age >= d.closeGraceMs) {
+          killed = true;
+          d.killTree(pid);
+          if (!d.alive(pid)) { removeOwnPid(pid, token); return; }
+        }
+        if (age >= d.closeGraceMs + 10000) { removeOwnPid(pid, token); return; }
+        setTimeout(tick, 200).unref?.();
+      } catch {
+        removeOwnPid(pid, token);
+      }
     };
     setTimeout(tick, 200).unref?.();
   }
 
   function launch({ cli, cwd, settingSources, settings, noMcp }) {
-    const run = { q: null, pid: null, ended: false, closing: false, endInput: () => {}, exited: null };
+    const run = { q: null, pid: null, pidToken: null, spawnedAt: null, pidReused: false, ended: false, closing: false, endInput: () => {}, exited: null };
     let markExited;
     run.exited = new Promise((resolve) => { markExited = resolve; });
     const inputEnded = new Promise((resolve) => { run.endInput = resolve; });
@@ -489,8 +551,23 @@ export function createNativeCatalog(overrides = {}) {
       onProcessSpawned: (pid) => {
         if (!Number.isSafeInteger(pid) || pid <= 0) return;
         run.pid = pid;
-        ownPids.add(pid);
-        if (run.closing) { d.killTree(pid); watchExit(pid, true); } // 关闭之后才起来的(延迟起进程)直接结束
+        run.spawnedAt = d.now();
+        const token = registerOwnPid(pid);
+        run.pidToken = token;
+        if (run.closing) {
+          // 关闭之后才起来的(延迟起进程)先校验未复用再结束
+          void (async () => {
+            try {
+              if (run.pidReused || !d.alive(pid)) { removeOwnPid(pid, token); return; }
+              if (await isPidReused(pid, run.spawnedAt)) { run.pidReused = true; removeOwnPid(pid, token); return; }
+              if (!d.alive(pid)) { removeOwnPid(pid, token); return; }
+              d.killTree(pid);
+              watchExit(pid, true, { spawnedAt: run.spawnedAt, run, token });
+            } catch {
+              removeOwnPid(pid, token);
+            }
+          })();
+        }
       },
       ...(noMcp ? { mcpServers: {}, strictMcpConfig: true } : {}),
     };
@@ -512,10 +589,39 @@ export function createNativeCatalog(overrides = {}) {
   function closeRun(run, { treeFirst = false } = {}) {
     if (!run || run.closing) return;
     run.closing = true;
-    if (treeFirst && run.pid) d.killTree(run.pid);
+    const pid = run.pid;
+    const spawnedAt = run.spawnedAt;
+    const token = run.pidToken;
+    if (treeFirst && pid) {
+      void (async () => {
+        try {
+          if (!run.pidReused && d.alive(pid)) {
+            if (await isPidReused(pid, spawnedAt)) {
+              run.pidReused = true;
+              removeOwnPid(pid, token);
+              return;
+            }
+            if (d.alive(pid)) {
+              d.killTree(pid);
+              watchExit(pid, true, { spawnedAt, run, token });
+            } else {
+              removeOwnPid(pid, token);
+            }
+          } else {
+            removeOwnPid(pid, token);
+          }
+        } catch {
+          removeOwnPid(pid, token);
+        } finally {
+          try { run.endInput(); } catch { /* 忽略 */ }
+          try { run.q?.close(); } catch { /* 已关 */ }
+        }
+      })();
+      return;
+    }
     try { run.endInput(); } catch { /* 忽略 */ }
     try { run.q?.close(); } catch { /* 已关 */ }
-    if (run.pid) watchExit(run.pid, treeFirst);
+    if (pid) watchExit(pid, false, { spawnedAt, run, token });
   }
 
   /** 等启动握手。握手前进程退出 / 起不来 → CLI_UNAVAILABLE(定稿补充 1);到总时限 → CLI_TIMEOUT。 */
@@ -765,7 +871,7 @@ export function createNativeCatalog(overrides = {}) {
     const userDir = cfg.unsafe ? null : path.resolve(cfg.dir, 'agents');
     for (const base of workspaceChain(ws)) {
       const dir = path.join(base, '.claude', 'agents');
-      if (userDir && path.resolve(dir) === userDir) continue;
+      if (userDir && sameCatalogPath(dir, userDir, d.platform)) continue;
       for (const f of await listAgentFiles(dir)) if (!index.has(f.name)) index.set(f.name, { file: f.file });
     }
     return index;
@@ -833,17 +939,37 @@ export function createNativeCatalog(overrides = {}) {
 
   /**
    * 读一个 JSON 对象文件(只认普通文件,超过 maxBytes 字节按读不出):不存在 → null;读不出、解析失败、顶层不是对象
-   * → 抛 STORE_UNREADABLE。内容不写日志。
+   * → 抛 STORE_UNREADABLE。解析前剥离 UTF-8 BOM;Windows 下遇瞬时文件锁(EBUSY/EPERM/EACCES)短重试。内容不写日志。
    */
   async function readJsonObject(file, maxBytes) {
+    const retryDelays = d.platform === 'win32' && Array.isArray(d.winRetryDelaysMs) ? d.winRetryDelaysMs : [];
     let text;
-    try { text = await readFileCoalesced(file, maxBytes); } catch (e) {
-      if (e?.code === 'ENOENT') return null;
-      throw new CatalogError('STORE_UNREADABLE');
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        text = await readFileCoalesced(file, maxBytes);
+        break;
+      } catch (e) {
+        if (e?.code === 'ENOENT') return null;
+        if (attempt < retryDelays.length && WIN_RETRY_CODES.has(e?.code)) {
+          await sleep(retryDelays[attempt]);
+          continue;
+        }
+        const err = new CatalogError('STORE_UNREADABLE');
+        err.causeCode = e?.code || 'READ_ERROR';
+        throw err;
+      }
     }
     let j;
-    try { j = JSON.parse(text); } catch { throw new CatalogError('STORE_UNREADABLE'); }
-    if (!isPlainObject(j)) throw new CatalogError('STORE_UNREADABLE');
+    try { j = JSON.parse(String(text).replace(/^\uFEFF/, '')); } catch {
+      const err = new CatalogError('STORE_UNREADABLE');
+      err.causeCode = 'INVALID_JSON';
+      throw err;
+    }
+    if (!isPlainObject(j)) {
+      const err = new CatalogError('STORE_UNREADABLE');
+      err.causeCode = 'NOT_OBJECT';
+      throw err;
+    }
     return j;
   }
 
@@ -904,17 +1030,31 @@ export function createNativeCatalog(overrides = {}) {
   async function readStoredMcpConfig(ws) {
     const cfg = configDir();
     if (cfg.unsafe) return { unreadable: true };
-    let globalConfig;
-    let mcpJson;
-    try {
-      [globalConfig, mcpJson] = await Promise.all([
-        readJsonObject(cfg.globalConfigFile, CLI_CONFIG_MAX_BYTES),
-        readJsonObject(path.join(ws, '.mcp.json'), MCP_JSON_MAX_BYTES),
-      ]);
-    } catch (e) {
-      if (e?.code === 'STORE_UNREADABLE') return { unreadable: true };
-      throw e;
+    const [globalRes, mcpRes] = await Promise.all([
+      readJsonObject(cfg.globalConfigFile, CLI_CONFIG_MAX_BYTES).then(
+        (v) => ({ ok: true, value: v }),
+        (e) => ({ ok: false, err: e }),
+      ),
+      readJsonObject(path.join(ws, '.mcp.json'), MCP_JSON_MAX_BYTES).then(
+        (v) => ({ ok: true, value: v }),
+        (e) => ({ ok: false, err: e }),
+      ),
+    ]);
+    if (!globalRes.ok) {
+      if (globalRes.err?.code === 'STORE_UNREADABLE') return { unreadable: true };
+      throw globalRes.err;
     }
+    let mcpJson = null;
+    let projectMcpUnreadable = false;
+    if (mcpRes.ok) {
+      mcpJson = mcpRes.value;
+    } else if (mcpRes.err?.code === 'STORE_UNREADABLE') {
+      projectMcpUnreadable = true;
+      console.warn(`[native-catalog] 工作区 .mcp.json 不可读(code=${mcpRes.err?.causeCode || 'STORE_UNREADABLE'}),已降级为空项目名单`);
+    } else {
+      throw mcpRes.err;
+    }
+    const globalConfig = globalRes.value;
     const projects = ownValue(globalConfig, 'projects');
     const key = await projectKeyOf(projects, ws);
     const proj = key === null ? undefined : ownValue(projects, key);
@@ -926,6 +1066,7 @@ export function createNativeCatalog(overrides = {}) {
       disabled: Array.isArray(disabled) ? disabled.filter((n) => typeof n === 'string') : [],
       localNames: ownKeys(local),
       projectNames: ownKeys(project),
+      ...(projectMcpUnreadable ? { projectMcpUnreadable: true } : {}),
       entry(name) {
         for (const [scope, servers] of scopes) if (isPlainObject(servers) && Object.hasOwn(servers, name)) return storedEntry(scope, servers[name]);
         return null;
@@ -945,6 +1086,7 @@ export function createNativeCatalog(overrides = {}) {
     const store = await readStoredMcpConfig(ws);
     if (store.unreadable) throw new CatalogError('STORE_UNREADABLE');
     const e = store.entry(name);
+    if (!e && store.projectMcpUnreadable) throw new CatalogError('STORE_UNREADABLE');
     if (e && (e.type === 'http' || e.type === 'sse')) throw new CatalogError('MCP_NAME_UNSUPPORTED', NAME_UNSUPPORTED.remote);
     if (!e || e.type !== 'stdio' || !e.command || !e.args) throw new CatalogError('MCP_NAME_UNSUPPORTED', NAME_UNSUPPORTED.noCommand);
     return { serverCommand: [e.command, ...e.args] };
@@ -1072,26 +1214,51 @@ export function createNativeCatalog(overrides = {}) {
     return new Promise((resolve) => {
       let child = null;
       let timedOut = false;
+      let finished = false;
       let timer = null;
+      let spawnedAt = null;
+      let pidToken = null;
       try {
         child = d.execFile(cli, pluginDetailsArgs(name), {
           cwd, shell: false, windowsHide: true, env: d.env(), encoding: 'utf8', maxBuffer: 2 * 1024 * 1024,
         }, (error, stdout, stderr) => {
+          finished = true;
           clearTimeout(timer);
-          if (child?.pid) watchExit(child.pid, timedOut);
+          if (child?.pid) {
+            if (timedOut) watchExit(child.pid, true, { spawnedAt, token: pidToken });
+            else removeOwnPid(child.pid, pidToken);
+          }
           resolve({ error, stdout: String(stdout || ''), stderr: String(stderr || ''), timedOut });
         });
       } catch (error) {
         resolve({ error, stdout: '', stderr: '', timedOut: false, spawnThrew: true });
         return;
       }
-      if (child?.pid) ownPids.add(child.pid);
+      if (child?.pid && !finished) {
+        spawnedAt = d.now();
+        pidToken = registerOwnPid(child.pid);
+      }
       try { child?.stdin?.end(); } catch { /* 没有标准输入 */ }
-      timer = setTimeout(() => {
-        timedOut = true;
-        if (child?.pid) d.killTree(child.pid);
-        else { try { child?.kill('SIGKILL'); } catch { /* 已退出 */ } }
-      }, Math.max(0, deadline - d.now()));
+      if (!finished) {
+        timer = setTimeout(() => {
+          if (finished) return;
+          timedOut = true;
+          const pid = child?.pid;
+          if (pid) {
+            const tok = pidToken;
+            void (async () => {
+              try {
+                if (finished || !d.alive(pid)) { removeOwnPid(pid, tok); return; }
+                if (await isPidReused(pid, spawnedAt)) { removeOwnPid(pid, tok); return; }
+                if (finished || !d.alive(pid)) { removeOwnPid(pid, tok); return; }
+                d.killTree(pid);
+              } catch { /* 忽略清理期意外异常 */ }
+            })();
+          } else {
+            try { child?.kill('SIGKILL'); } catch { /* 已退出 */ }
+          }
+        }, Math.max(0, deadline - d.now()));
+      }
     });
   }
 
@@ -1171,8 +1338,19 @@ export function createNativeCatalog(overrides = {}) {
   // 只看回应会把已写入的当成失败、把没写入的当成成功。命令行写存档时按磁盘当前内容合并(R3),任何进程都可以当执行者。
   const toggleTimeoutError = () => new CatalogError('CLI_TIMEOUT', `操作超时(${Math.round(d.toggleTimeoutMs / 1000)} 秒);状态以重新读取为准`);
   const errText = (err) => String(err?.message ?? err ?? '');
-  // 进程是否已退出:知道进程号时以进程是否还在为准(关闭后开发包的消息流先结束,命令行可能还在等 MCP 子进程);不知道时看消息流
-  const runExited = (run) => (run.pid ? !d.alive(run.pid) : run.ended);
+  // 进程是否已退出:知道进程号时以进程是否还在或已被复用为准(关闭后开发包的消息流先结束,命令行可能还在等 MCP 子进程);不知道时看消息流
+  const runExited = (run) => (run.pid ? (run.pidReused || !d.alive(run.pid)) : run.ended);
+  async function runExitedAsync(run) {
+    if (!run.pid) return run.ended;
+    if (run.pidReused || !d.alive(run.pid)) { removeOwnPid(run.pid, run.pidToken); return true; }
+    if (await isPidReused(run.pid, run.spawnedAt)) {
+      run.pidReused = true;
+      removeOwnPid(run.pid, run.pidToken);
+      return true;
+    }
+    if (!d.alive(run.pid)) { removeOwnPid(run.pid, run.pidToken); return true; }
+    return false;
+  }
 
   /**
    * 读存档,最多等 ms:到时返回 TIMEOUT,不再等卡住的文件调用(底层调用取消不了,结果丢弃);出错照常抛。
@@ -1241,7 +1419,8 @@ export function createNativeCatalog(overrides = {}) {
   async function closeAndWait(run) {
     closeRun(run, { treeFirst: d.platform === 'win32' });
     const until = d.now() + d.closeGraceMs + 10000;
-    while (!runExited(run) && d.now() < until) await sleep(50);
+    const wallUntil = Date.now() + d.closeGraceMs + 10000;
+    while (!(await runExitedAsync(run)) && d.now() < until && Date.now() < wallUntil) await sleep(50);
   }
 
   /**
@@ -1435,6 +1614,7 @@ export function createNativeCatalog(overrides = {}) {
       disabled: store.unreadable ? [] : [...new Set(store.disabled)],
       servers,
       error: store.unreadable ? { code: 'STORE_UNREADABLE', message: MESSAGES.STORE_UNREADABLE } : null,
+      ...(store.projectMcpUnreadable ? { projectMcpUnreadable: true } : {}),
     };
   }
 
@@ -1467,9 +1647,9 @@ export function createNativeCatalog(overrides = {}) {
     };
   }
   /** 本模块起的、还没确认退出的命令行进程号(子代理监控面板据此排除它们写的会话登记)。 */
-  function ownProbePids() { return new Set(ownPids); }
+  function ownProbePids() { return new Set(ownPids.keys()); }
   /** 后端退出时同步结束全部取数进程(退出任务的「结束子进程」阶段)。 */
-  function killAllProbes() { for (const pid of ownPids) { try { d.killTree(pid); } catch { /* 忽略 */ } } }
+  function killAllProbes() { for (const pid of ownPids.keys()) { try { d.killTree(pid); } catch { /* 忽略 */ } } }
 
   return {
     readCommands, readAgents, readMcpTools, readPluginDetails,

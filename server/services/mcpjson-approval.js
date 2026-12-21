@@ -190,8 +190,8 @@ export function stateFrom(name, list) {
 
 /**
  * 工作区 .mcp.json 服务器的批准状态 → { trusted, directory, root, inGit, target, servers:[{name, state, via?}], unparsable, commands }。
- * 已信任时 commands 为名字 → { command?, args? }(定义是普通对象且 command 非空字符串才带 command,args 为数组才带且只留字符串项;
- * 两者都没有的名字不列;用 Object.fromEntries 构造,名字为 __proto__ 也是自有数据属性)。未信任:servers 的 state 一律 untrusted、
+ * 已信任时 commands 为名字 → { command?, args?, url? }(定义是普通对象且 command 非空字符串才带 command,args 为数组才带且只留字符串项,
+ * url 去空白非空才带 url;三者都没有的名字不列;用 Object.fromEntries 构造,名字为 __proto__ 也是自有数据属性)。未信任:servers 的 state 一律 untrusted、
  * 不读设置、不带 commands。info 可传入已有的信任判定(trustOf 的结果);cwd 取不到真实路径时 trustOf 抛错。
  */
 export async function mcpjsonStatus(cwd, { info = null, env, home, platform } = {}) {
@@ -212,7 +212,9 @@ export async function mcpjsonStatus(cwd, { info = null, env, home, platform } = 
     if (typeof command === 'string' && command !== '') entry.command = command;
     const args = own(def, 'args');
     if (Array.isArray(args)) entry.args = args.filter((x) => typeof x === 'string');
-    if (entry.command !== undefined || entry.args !== undefined) cmds.push([name, entry]);
+    const url = own(def, 'url');
+    if (typeof url === 'string' && url.trim() !== '') entry.url = url.trim();
+    if (entry.command !== undefined || entry.args !== undefined || entry.url !== undefined) cmds.push([name, entry]);
   }
   return {
     trusted: true, directory: ws, root, inGit: !!t.inGit, target: loc.target,
