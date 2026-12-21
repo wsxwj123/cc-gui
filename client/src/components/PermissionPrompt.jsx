@@ -508,6 +508,8 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
   // r225 安全修复三:服务端算好的「授权此目录」实际授权目录;根目录或家目录不允许整体授权(按钮不可点,只能仅本次允许)。
   const authDirs = Array.isArray(req.authDirs) ? req.authDirs.filter((d) => typeof d === 'string' && d) : [];
   const dirRefused = req.authDirRefused === true;
+  // r241-3:删除类强制确认越界卡默认只允许本次,避免回车直接授权整个外部目录。
+  const isForced = req.forcedConfirm === true || isDangerousCommand(req);
   const [collapsed, setCollapsed] = useState(false);   // r92 折叠态:只属于这张卡,见 CardBody
   const summary = String(req.blockedPath || ''); // 折叠态摘要:越界路径就是这张卡要裁决的对象
   useEffect(() => {
@@ -520,13 +522,14 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
       if (e.key === 'Enter') {
         if (isActivatableTarget(t)) return; // 焦点在按钮 / 链接上:Enter 归控件自己(如「拒绝」的原生激活),不抢成肯定动作(r147 K3)
         e.preventDefault();
-        if (!dirRefused) onAuthorizeDir(req, permanent); // r225:根目录 / 家目录不允许整体授权,Enter 不代点
+        if (isForced) onResolve(req, 'allow'); // r241-3:强制确认越界卡回车仅放行本次,不扩大可访问范围
+        else if (!dirRefused) onAuthorizeDir(req, permanent); // r225:根目录 / 家目录不允许整体授权,Enter 不代点
       }
       else if (e.key === 'Escape') { e.preventDefault(); onResolve(req, 'deny'); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [hydrate, position, tabIndex, req, permanent, onResolve, onAuthorizeDir, dirRefused]);
+  }, [hydrate, position, tabIndex, req, permanent, onResolve, onAuthorizeDir, dirRefused, isForced]);
 
   return (
     <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
@@ -581,20 +584,27 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
         <button
           disabled={processing}
           onClick={() => onResolve(req, 'allow')}
-          className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
-          title="仅放行本次调用，不扩大可访问范围"
-        >仅本次允许</button>
+          className={isForced
+            ? 'px-3 py-1.5 rounded-md text-[12px] font-medium text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 inline-flex items-center gap-1.5'
+            : 'px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50'}
+          title={isForced ? 'Enter。仅放行本次调用，不扩大可访问范围' : '仅放行本次调用，不扩大可访问范围'}
+        >
+          {isForced && processing && <Loader2 size={11} className="animate-spin" />}
+          {isForced ? '仅本次允许 ↵' : '仅本次允许'}
+        </button>
         {dirRefused && (
           <span data-testid="boundary-auth-dir-refused" className="text-[11px] text-rose-600">不能整体授权根目录、家目录或家目录的上级目录,可仅本次允许</span>
         )}
         <button
           disabled={processing || dirRefused}
           onClick={() => { if (!dirRefused) onAuthorizeDir(req, permanent); }}
-          className="px-3 py-1.5 rounded-md text-[12px] font-medium text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 inline-flex items-center gap-1.5"
-          title="Enter。未勾选永久时授权仅在本会话进程内有效"
+          className={isForced
+            ? 'px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50'
+            : 'px-3 py-1.5 rounded-md text-[12px] font-medium text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 inline-flex items-center gap-1.5'}
+          title={isForced ? '未勾选永久时授权仅在本会话进程内有效' : 'Enter。未勾选永久时授权仅在本会话进程内有效'}
         >
-          {processing && <Loader2 size={11} className="animate-spin" />}
-          授权此目录 ↵
+          {!isForced && processing && <Loader2 size={11} className="animate-spin" />}
+          {isForced ? '授权此目录' : '授权此目录 ↵'}
         </button>
       </div>
     </div>
