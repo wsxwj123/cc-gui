@@ -148,11 +148,21 @@ let passed = 0;
   const rB2 = reattachMod.nextReattachGuard({ guard: rB.guard, backgroundPid: '9001', streaming: false, otherPaneStreaming: false });
   assert.equal(rB2.reattach, true, 'Pane A 释放后 Pane B 应能正常接上后台流');
 
+  // T3 (r273): 释放通知须携带 releasedToken，且 App.jsx 订阅方忽略自身释放及 backgroundPid 为空窗口
+  const events = [];
+  const unsub = reattachMod.subscribeActivePaneStreams((k, tok) => events.push([k, tok]));
+  const unregSelf = reattachMod.registerActivePaneStream('sess-self', paneA);
+  unregSelf();
+  unsub();
+  assert.deepEqual(events, [['sess-self', paneA]], '释放通知必须携带被释放窗格的 paneToken');
+
   // App.jsx 源码接线核实
   const appSrc = fs.readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
   assert.match(appSrc, /registerActivePaneStream/, 'App.jsx 须在本地流期间登记活跃窗格流');
   assert.match(appSrc, /hasOtherActivePaneStream/, 'App.jsx 须在 auto-reattach 中检查同页其他活跃窗格流');
   assert.match(appSrc, /otherPaneStreaming/, 'App.jsx 须把 otherPaneStreaming 传给 nextReattachGuard');
+  assert.match(appSrc, /releasedToken === paneStreamTokenRef\.current/, 'App.jsx 须忽略自身窗格释放通知，防冲毁 takeover 闩锁');
+  assert.match(appSrc, /!backgroundPidRef\.current/, 'App.jsx 须仅在存在 backgroundPid 时才由同页释放事件唤醒 attachRetryNonce');
   passed += 1;
 }
 
