@@ -1031,13 +1031,13 @@ export function MCPPanel() {
                 // 外层不透明:失败提示放在卡片外,不跟着停用卡片一起变淡;展开「⋯」菜单时抬高层级防止被下方兄弟卡片遮挡。
                 <div key={srv.name} className={`relative ${moreOpen === srv.name ? 'z-20' : ''}`}>
                 <div
-                  className={`relative bg-canvas-warm border rounded-lg p-3 transition-all duration-150 ${
-                    disabled ? 'border-ink-ghost/30 opacity-50' : 'border-canvas-deep'
+                  className={`relative border rounded-lg p-3 transition-all duration-150 ${
+                    disabled ? 'bg-canvas-warm/50 border-ink-ghost/30' : 'bg-canvas-warm border-canvas-deep'
                   }`}
                 >
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mb-1">
                     {/* 左侧:图标+名称。min-w-[96px] 给名称保底宽度,窄面板下右侧操作组自动换行而不把名称压扁。 */}
-                    <div className="flex items-center gap-1.5 min-w-[96px] flex-1">
+                    <div className={`flex items-center gap-1.5 min-w-[96px] flex-1 ${disabled ? 'opacity-50' : ''}`}>
                       <Plug
                         size={12}
                         className={`shrink-0 ${disabled ? 'text-ink-ghost' : srv.status === 'connected' ? 'text-success' : 'text-ink-faint'}`}
@@ -1048,41 +1048,43 @@ export function MCPPanel() {
                         {srv.label || srv.name}
                       </span>
                     </div>
-                    {/* 右侧操作组:shrink-0 永不被挤出,确保 toggle 始终在卡片内。 */}
-                    <div className="flex items-center gap-1 shrink-0">
-                      {!disabled && srv.status === 'connected' && (
-                        <span className="text-[10px] text-success" title="已连接（claude mcp list 显示 connected）">✓</span>
-                      )}
-                      {!disabled && srv.status === 'disconnected' && (
-                        <span className="text-[10px] text-error" title="未连接">✗</span>
-                      )}
-                      {/* 退出登录:仅 http/sse(OAuth 型)已连接的服务器。stdio 无登录态不显示。 */}
-                      {!disabled && srv.status === 'connected' && srv.transport !== 'stdio' && (
-                        <button onClick={() => handleLogout(srv)} disabled={loggingOut === srv.name}
-                          title="退出登录:执行 claude mcp logout 清除已存储的授权凭证"
-                          className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-body text-ink-faint hover:text-ink-muted hover:bg-canvas-deep transition-colors disabled:opacity-60">
-                          {loggingOut === srv.name ? <RefreshCw size={10} className="animate-spin" /> : <LogOut size={10} />}
-                          退出登录
-                        </button>
-                      )}
-                      {!disabled && srv.status === 'needs-auth' && (
-                        <button onClick={() => handleLogin(srv)} disabled={loggingIn === srv.name}
-                          title="该服务器需要 OAuth 授权。点击执行 claude mcp login，会打开系统浏览器完成授权。"
-                          className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-body bg-amber-50 text-amber-700 hover:bg-amber-500/20 transition-colors disabled:opacity-60">
-                          {loggingIn === srv.name ? <RefreshCw size={10} className="animate-spin" /> : <LogIn size={10} />}
-                          {loggingIn === srv.name ? '等待授权…' : '登录'}
-                        </button>
-                      )}
-                      <PingButton name={srv.name} />
-                      <button onClick={() => setForm(srv)} title="编辑"
-                        className="p-1 rounded text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"><Pencil size={11} /></button>
-                      <button onClick={() => handleDelete(srv)} title="删除"
-                        className="p-1 rounded text-ink-faint hover:text-error hover:bg-canvas-warm transition-colors"><Trash2 size={11} /></button>
+                    {/* 右侧操作组:shrink-0 永不被挤出,ml-auto 确保窄面板换行后右对齐,「⋯」菜单向左内侧展开不溢出。 */}
+                    <div className="flex items-center gap-1 shrink-0 ml-auto">
+                      <div className={`flex items-center gap-1 ${disabled ? 'opacity-50' : ''}`}>
+                        {!disabled && srv.status === 'connected' && (
+                          <span className="text-[10px] text-success" title="已连接（claude mcp list 显示 connected）">✓</span>
+                        )}
+                        {!disabled && srv.status === 'disconnected' && (
+                          <span className="text-[10px] text-error" title="未连接">✗</span>
+                        )}
+                        {/* 退出登录:仅 http/sse(OAuth 型)已连接的服务器。stdio 无登录态不显示。 */}
+                        {!disabled && srv.status === 'connected' && srv.transport !== 'stdio' && (
+                          <button onClick={() => handleLogout(srv)} disabled={loggingOut === srv.name}
+                            title="退出登录:执行 claude mcp logout 清除已存储的授权凭证"
+                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-body text-ink-faint hover:text-ink-muted hover:bg-canvas-deep transition-colors disabled:opacity-60">
+                            {loggingOut === srv.name ? <RefreshCw size={10} className="animate-spin" /> : <LogOut size={10} />}
+                            退出登录
+                          </button>
+                        )}
+                        {!disabled && srv.status === 'needs-auth' && (
+                          <button onClick={() => handleLogin(srv)} disabled={loggingIn === srv.name}
+                            title="该服务器需要 OAuth 授权。点击执行 claude mcp login，会打开系统浏览器完成授权。"
+                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-body bg-amber-50 text-amber-700 hover:bg-amber-500/20 transition-colors disabled:opacity-60">
+                            {loggingIn === srv.name ? <RefreshCw size={10} className="animate-spin" /> : <LogIn size={10} />}
+                            {loggingIn === srv.name ? '等待授权…' : '登录'}
+                          </button>
+                        )}
+                        <PingButton name={srv.name} />
+                        <button onClick={() => setForm(srv)} title="编辑"
+                          className="p-1 rounded text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"><Pencil size={11} /></button>
+                        <button onClick={() => handleDelete(srv)} title="删除"
+                          className="p-1 rounded text-ink-faint hover:text-error hover:bg-canvas-warm transition-colors"><Trash2 size={11} /></button>
+                      </div>
                       {userScope && (
                         <div className="relative" data-mcp-more-menu>
                           <button data-testid="mcp-more" title="更多操作"
                             onClick={() => setMoreOpen((cur) => (cur === srv.name ? null : srv.name))}
-                            className={`p-1 rounded transition-colors hover:bg-canvas-warm ${moreOpen === srv.name ? 'text-ink' : 'text-ink-faint hover:text-ink-muted'}`}>
+                            className={`p-1 rounded transition-colors hover:bg-canvas-warm ${moreOpen === srv.name ? 'text-ink' : 'text-ink-faint hover:text-ink-muted'} ${disabled ? 'opacity-50' : ''}`}>
                             <MoreHorizontal size={11} />
                           </button>
                           {moreOpen === srv.name && (
@@ -1095,52 +1097,56 @@ export function MCPPanel() {
                           )}
                         </div>
                       )}
-                      {allOff ? (
-                        <button data-testid="mcp-restore" title="在所有工作区恢复:写回命令行配置"
-                          onClick={() => handleAllWorkspaces(srv, true)} disabled={allBusy === srv.name}
-                          className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-body bg-accent/10 text-accent hover:bg-accent/20 transition-colors disabled:opacity-60">
-                          {allBusy === srv.name && <RefreshCw size={10} className="animate-spin" />}
-                          恢复
-                        </button>
-                      ) : wsToggleFor(srv)}
+                      <div className={`flex items-center ${disabled ? 'opacity-50' : ''}`}>
+                        {allOff ? (
+                          <button data-testid="mcp-restore" title="在所有工作区恢复:写回命令行配置"
+                            onClick={() => handleAllWorkspaces(srv, true)} disabled={allBusy === srv.name}
+                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-body bg-accent/10 text-accent hover:bg-accent/20 transition-colors disabled:opacity-60">
+                            {allBusy === srv.name && <RefreshCw size={10} className="animate-spin" />}
+                            恢复
+                          </button>
+                        ) : wsToggleFor(srv)}
+                      </div>
                     </div>
                   </div>
-                  {/* r230-1:传输协议、免确认与停用提示统一放在名称下方元信息行,不与右侧操作组争顶行宽度。 */}
-                  {(srv.transport || srv.autoApprove || disabled) && (
-                    <div className="flex flex-wrap items-center gap-1.5 mb-1">
-                      {srv.transport && (
-                        <span className="shrink-0 text-[10px] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono"
-                          title="传输协议 (stdio = 子进程, http = HTTP MCP)">
-                          {srv.transport}
-                        </span>
-                      )}
-                      {srv.autoApprove && (
-                        <span className="shrink-0 text-[10px] px-1.5 py-0.5 bg-amber-50 text-amber-700 rounded font-body flex items-center gap-0.5"
-                          title="自动执行工具:该服务器的工具调用免确认直接放行">
-                          <Zap size={9} />免确认
-                        </span>
-                      )}
-                      {disabled && (
-                        <span className="text-[10px] text-ink-ghost">
-                          {allOff ? '已在所有工作区停用' : '在这个工作区已停用'}
-                        </span>
-                      )}
+                  <div className={disabled ? 'opacity-50' : ''}>
+                    {/* r230-1:传输协议、免确认与停用提示统一放在名称下方元信息行,不与右侧操作组争顶行宽度。 */}
+                    {(srv.transport || srv.autoApprove || disabled) && (
+                      <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                        {srv.transport && (
+                          <span className="shrink-0 text-[10px] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono"
+                            title="传输协议 (stdio = 子进程, http = HTTP MCP)">
+                            {srv.transport}
+                          </span>
+                        )}
+                        {srv.autoApprove && (
+                          <span className="shrink-0 text-[10px] px-1.5 py-0.5 bg-amber-50 text-amber-700 rounded font-body flex items-center gap-0.5"
+                            title="自动执行工具:该服务器的工具调用免确认直接放行">
+                            <Zap size={9} />免确认
+                          </span>
+                        )}
+                        {disabled && (
+                          <span className="text-[10px] text-ink-ghost">
+                            {allOff ? '已在所有工作区停用' : '在这个工作区已停用'}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    <div className="text-[11px] text-ink-muted font-mono truncate">
+                      {srv.command}{srv.args?.length > 0 ? ' ' + srv.args.join(' ') : ''}
                     </div>
-                  )}
-                  <div className="text-[11px] text-ink-muted font-mono truncate">
-                    {srv.command}{srv.args?.length > 0 ? ' ' + srv.args.join(' ') : ''}
+                    {srv.env?.length > 0 && (
+                      <div className="text-[10px] text-ink-faint mt-1">
+                        环境变量: {srv.env.join(', ')}
+                      </div>
+                    )}
+                    {tplEnvKeys.length > 0 && (
+                      <div className="text-[10px] text-amber-700 mt-1 font-body">
+                        可能缺 {tplEnvKeys.join(' / ')},点编辑填写。
+                      </div>
+                    )}
+                    {approvalLine(srv.name)}
                   </div>
-                  {srv.env?.length > 0 && (
-                    <div className="text-[10px] text-ink-faint mt-1">
-                      环境变量: {srv.env.join(', ')}
-                    </div>
-                  )}
-                  {tplEnvKeys.length > 0 && (
-                    <div className="text-[10px] text-amber-700 mt-1 font-body">
-                      可能缺 {tplEnvKeys.join(' / ')},点编辑填写。
-                    </div>
-                  )}
-                  {approvalLine(srv.name)}
                 </div>
                 {wsErrorLine(srv.name)}
                 </div>
