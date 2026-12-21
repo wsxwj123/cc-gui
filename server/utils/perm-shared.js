@@ -331,13 +331,7 @@ function buildExpansionMaps(cmd) {
           k = q + 1;
           continue;
         }
-        if (cmd[j] === '(') {
-          const j2 = skipLineContinuations(cmd, j + 1);
-          if (cmd[j2] !== '(') return { kind: 'fail' };
-          depth += 2;
-          k = j2 + 1;
-          continue;
-        }
+        if (cmd[j] === '(') return { kind: 'fail' };
         k += 1;
         continue;
       }
@@ -1611,11 +1605,13 @@ function bashFindExecExpanded(cmd, depth, budget) {
       const low = lowerParts.join('');
       if (!sawFindItem) {
         let lastSlashPart = -1;
+        let lastSlashIdx = -1;
         for (let bp = lowerParts.length - 1; bp >= 0; bp -= 1) {
-          if (lowerParts[bp].includes('/')) { lastSlashPart = bp; break; }
+          const sepIdx = Math.max(lowerParts[bp].lastIndexOf('/'), lowerParts[bp].lastIndexOf('\\'));
+          if (sepIdx >= 0) { lastSlashPart = bp; lastSlashIdx = sepIdx; break; }
         }
         const baseParts = lastSlashPart >= 0
-          ? [lowerParts[lastSlashPart].slice(lowerParts[lastSlashPart].lastIndexOf('/') + 1), ...lowerParts.slice(lastSlashPart + 1)]
+          ? [lowerParts[lastSlashPart].slice(lastSlashIdx + 1), ...lowerParts.slice(lastSlashPart + 1)]
           : lowerParts.slice();
         if (baseParts[baseParts.length - 1].endsWith('.exe')) {
           baseParts[baseParts.length - 1] = baseParts[baseParts.length - 1].slice(0, -4);
@@ -1635,7 +1631,7 @@ function bashFindExecExpanded(cmd, depth, budget) {
           || (itemHasExp && (
             baseSkeleton === ''
             || partsCanEndWithFind(baseParts, 1, 'find')
-            || partsCanEndWithFind(baseParts, 2, 'find.exe')
+            || partsCanEndWithFind(baseParts, baseParts[0] === '' ? 1 : 2, 'find.exe')
           ))
           || canPathExpandToFind
         ) {
