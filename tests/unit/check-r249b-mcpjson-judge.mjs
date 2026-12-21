@@ -207,7 +207,7 @@ test('r249-14:mcpjsonStatus.commands 按名字给 command 与 args(就近定义�
     { name: 'up', state: 'pending' }, { name: 'http', state: 'pending' }, { name: 'weird', state: 'pending' }, { name: 'mixed', state: 'pending' }, { name: 'nulled', state: 'pending' },
   ], 'servers 条目不多带键');
   assert.deepEqual(st.commands.up, { command: 'npx', args: ['-y', 'pkg', '--flag', 'has space'] }, '同名以最近一份 .mcp.json 为准');
-  assert.ok(!Object.hasOwn(st.commands, 'http'), '没有 command/args 的服务器不列');
+  assert.deepEqual(st.commands.http, { url: 'https://x.invalid/mcp' }, 'r262(R249-27): http/sse 型服务器在 commands 带出 url');
   assert.ok(!Object.hasOwn(st.commands, 'weird'), '非字符串 command 与非数组 args 不列');
   assert.ok(!Object.hasOwn(st.commands, 'nulled'), '定义不是对象不列');
   assert.deepEqual(st.commands.mixed, { command: 'node', args: ['a', 'b'] }, 'args 只保留字符串项');
