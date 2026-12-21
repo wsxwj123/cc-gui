@@ -628,14 +628,173 @@ export function hasSecretInText(text, secretsOrMatcher) {
 }
 
 // 供流式滑窗复用完整的 Stage 2 / 3a / 3b / 4 归一化(JSON/%XX 解码 + 双次 ANSI 剥离 + 零宽控制符 + HTML 标签 + 去空白)
-export function normalizeVisibleForScan(text) {
+// keepPayloads=true 时保留 OSC/DCS/SOS/PM/APC 与 HTML 注释内部载荷文本;
+// escState({ inEscString: 0|1|2 }) 可跨片跟踪超长未闭合 OSC/DCS/SOS/PM/APC(仅 keepPayloads=false 时生效)
+function stripAnsiWithEscState(str, escState) {
+  const len = str.length;
+  let out = '';
+  let plainStart = 0;
+  const flushPlain = (end) => { if (end > plainStart) out += str.slice(plainStart, end); };
+  for (let i = 0; i < len;) {
+    if (escState.inEscString !== 0) {
+      const c = str.charCodeAt(i);
+      if ((escState.inEscString === 1 && c === 0x07) || c === 0x9c) {
+        escState.inEscString = 0;
+        i++;
+        plainStart = i;
+        continue;
+      }
+      if (c === 0x1b && i + 1 < len && str.charCodeAt(i + 1) === 0x5c) {
+        escState.inEscString = 0;
+        i += 2;
+        plainStart = i;
+        continue;
+      }
+      i++;
+      plainStart = i;
+      continue;
+    }
+    const c = str.charCodeAt(i);
+    if (c === 0x1b || (c >= 0x80 && c <= 0x9f)) {
+      flushPlain(i);
+      // 检查是否 7-bit / 8-bit OSC/DCS/SOS/PM/APC
+      const is7Osc = c === 0x1b && i + 1 < len && str.charCodeAt(i + 1) === 0x5d;
+      const is7Str = c === 0x1b && i + 1 < len
+        && (str.charCodeAt(i + 1) === 0x50 || str.charCodeAt(i + 1) === 0x58
+          || str.charCodeAt(i + 1) === 0x5e || str.charCodeAt(i + 1) === 0x5f);
+      const is8Osc = c === 0x9d;
+      const is8Str = c === 0x90 || c === 0x98 || c === 0x9e || c === 0x9f;
+      if (is7Osc || is7Str || is8Osc || is8Str) {
+        const mode = (is7Osc || is8Osc) ? 1 : 2;
+        const bodyStart = c === 0x1b ? i + 2 : i + 1;
+        let closedAt = -1;
+        for (let j = bodyStart; j < len; j++) {
+          const cj = str.charCodeAt(j);
+          if ((mode === 1 && cj === 0x07) || cj === 0x9c) { closedAt = j + 1; break; }
+          if (cj === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) { closedAt = j + 2; break; }
+        }
+        if (closedAt !== -1) {
+          i = closedAt;
+          plainStart = i;
+          continue;
+        }
+        // 未闭合: 置跨片状态并跳过本片剩余载荷(不冲刷主可见轨道)
+        escState.inEscString = mode;
+        return out;
+      }
+      i = matchAnsiAt(str, i, { noOscTerm: false, noStTerm: false, sawStringSeq: false }, false);
+      plainStart = i;
+      continue;
+    }
+    i++;
+  }
+  if (escState.inEscString === 0 && plainStart < len) out += str.slice(plainStart);
+  return out;
+}
+
+export function normalizeVisibleForScan(text, keepPayloads = false, escState = null) {
   let s = typeof text === 'string' ? text : String(text ?? '');
   if (!s) return '';
-  if (STAGE2_TRIGGER_RE.test(s)) s = buildStage2View(s, false).str;
+  if (escState && !keepPayloads) {
+    // 跨片 OSC/DCS 状态机路径: 先以 keepStringPayloads 保留原始与解码出的 0x1B/0x80..0x9F 引导符?
+    // 注意 buildStage2View(s, true) 会剥掉 0x1B]，因此仅做 JSON/%XX 解码后再交由 stripAnsiWithEscState 统一处理
+    if (s.indexOf('\\') !== -1 || s.indexOf('%') !== -1) {
+      s = decodeJsonAndPercentOnly(s);
+    }
+    if (escState.inEscString !== 0 || ANSI_C1_TRIGGER_RE.test(s)) {
+      s = stripAnsiWithEscState(s, escState);
+    }
+  } else if (STAGE2_TRIGGER_RE.test(s)) {
+    s = buildStage2View(s, keepPayloads).str;
+  }
+  if (!s) return '';
   if (STAGE3A_STRIP_RE.test(s)) s = buildStage3aView(s, null, null).str;
-  if (s.indexOf('<') !== -1 && s.indexOf('>') !== -1) s = buildStage3bView(s, null, null, false).str;
+  if (s.indexOf('<') !== -1 && s.indexOf('>') !== -1) s = buildStage3bView(s, null, null, keepPayloads).str;
   if (STAGE4_SPACE_RE.test(s)) s = buildStage4View(s, null, null).str;
   return s;
+}
+
+function decodeJsonAndPercentOnly(t) {
+  const len = t.length;
+  const codes = new Uint16Array(len);
+  let outLen = 0;
+  for (let i = 0; i < len;) {
+    const c = t.charCodeAt(i);
+    if (c === 0x5c && i + 1 < len) {
+      const n = t.charCodeAt(i + 1);
+      if (n === 0x75) {
+        const cp1 = parseHex4(t, i + 2);
+        if (cp1 !== -1) {
+          if (cp1 >= 0xd800 && cp1 <= 0xdbff && i + 11 < len
+            && t.charCodeAt(i + 6) === 0x5c && t.charCodeAt(i + 7) === 0x75) {
+            const cp2 = parseHex4(t, i + 8);
+            if (cp2 >= 0xdc00 && cp2 <= 0xdfff) {
+              codes[outLen++] = cp1;
+              codes[outLen++] = cp2;
+              i += 12;
+              continue;
+            }
+          }
+          codes[outLen++] = cp1;
+          i += 6;
+          continue;
+        }
+      } else if (n === 0x2f) { codes[outLen++] = 0x2f; i += 2; continue; }
+      else if (n === 0x22) { codes[outLen++] = 0x22; i += 2; continue; }
+      else if (n === 0x5c) { codes[outLen++] = 0x5c; i += 2; continue; }
+      else if (n === 0x6e) { codes[outLen++] = 0x0a; i += 2; continue; }
+      else if (n === 0x72) { codes[outLen++] = 0x0d; i += 2; continue; }
+      else if (n === 0x74) { codes[outLen++] = 0x09; i += 2; continue; }
+      else if (n === 0x62) { codes[outLen++] = 0x08; i += 2; continue; }
+      else if (n === 0x66) { codes[outLen++] = 0x0c; i += 2; continue; }
+    }
+    if (c === 0x25 && i + 2 < len) {
+      const b1 = parseHex2(t, i + 1);
+      if (b1 !== -1) {
+        if (b1 <= 0x7f) { codes[outLen++] = b1; i += 3; continue; }
+        if (b1 >= 0xc2 && b1 <= 0xdf && i + 5 < len && t.charCodeAt(i + 3) === 0x25) {
+          const b2 = parseHex2(t, i + 4);
+          if (b2 !== -1 && (b2 & 0xc0) === 0x80) {
+            codes[outLen++] = ((b1 & 0x1f) << 6) | (b2 & 0x3f);
+            i += 6;
+            continue;
+          }
+        } else if (b1 >= 0xe0 && b1 <= 0xef && i + 8 < len
+          && t.charCodeAt(i + 3) === 0x25 && t.charCodeAt(i + 6) === 0x25) {
+          const b2 = parseHex2(t, i + 4);
+          const b3 = parseHex2(t, i + 7);
+          if (b2 !== -1 && b3 !== -1 && (b2 & 0xc0) === 0x80 && (b3 & 0xc0) === 0x80
+            && !(b1 === 0xe0 && b2 < 0xa0) && !(b1 === 0xed && b2 >= 0xa0)) {
+            codes[outLen++] = ((b1 & 0x0f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+            i += 9;
+            continue;
+          }
+        } else if (b1 >= 0xf0 && b1 <= 0xf4 && i + 11 < len
+          && t.charCodeAt(i + 3) === 0x25 && t.charCodeAt(i + 6) === 0x25 && t.charCodeAt(i + 9) === 0x25) {
+          const b2 = parseHex2(t, i + 4);
+          const b3 = parseHex2(t, i + 7);
+          const b4 = parseHex2(t, i + 10);
+          if (b2 !== -1 && b3 !== -1 && b4 !== -1
+            && (b2 & 0xc0) === 0x80 && (b3 & 0xc0) === 0x80 && (b4 & 0xc0) === 0x80
+            && !(b1 === 0xf0 && b2 < 0x90) && !(b1 === 0xf4 && b2 > 0x8f)) {
+            const cp = (((b1 & 0x07) << 18) | ((b2 & 0x3f) << 12) | ((b3 & 0x3f) << 6) | (b4 & 0x3f)) - 0x10000;
+            codes[outLen++] = 0xd800 + (cp >> 10);
+            codes[outLen++] = 0xdc00 + (cp & 0x3ff);
+            i += 12;
+            continue;
+          }
+        }
+        codes[outLen++] = t.charCodeAt(i);
+        codes[outLen++] = t.charCodeAt(i + 1);
+        codes[outLen++] = t.charCodeAt(i + 2);
+        i += 3;
+        continue;
+      }
+    }
+    codes[outLen++] = c;
+    i++;
+  }
+  return uint16ToString(codes, outLen);
 }
 
 // 长度 >= 8 的凭证:任意连续 8 字片段(及经 4 阶段渐进流水线还原后的拆分/编码片段)都标记;4-7 字的短凭证整串匹配;

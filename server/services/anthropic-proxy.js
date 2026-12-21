@@ -554,11 +554,11 @@ const BATCH_BANG_RE = /!|\\u0021|%21/;
 function batchNeedsSlowPath(batchUtf8) {
   return BATCH_ESC_SEQ_RE.test(batchUtf8) || (BATCH_LT_RE.test(batchUtf8) && BATCH_BANG_RE.test(batchUtf8));
 }
-// 致命 3: 进入 oversized 后仅允许单行 data: 负载延续, 禁止块内出现任何后续非空行
+// 致命 3 / 四轮 F1: 进入 oversized 后仅允许单行 data: 负载延续, 禁止块内出现任何后续非空行,
+// 同时拦截未转义的 "type":"error" 与 "error":(含 \uXXXX 写法)
 const OVERSIZED_ANY_NEXT_LINE_RE = /(?:\r\n|\r|\n)[^\r\n]/;
-const OVERSIZED_TYPE_ERROR_RE = /(?<!\\)"type"\s*:\s*"error"/;
+const OVERSIZED_ERROR_FIELD_RE = /(?<!\\)"(?:type"\s*:\s*"error"|error"\s*:)/;
 const JSON_U_ONLY_RE = /\\u([0-9a-fA-F]{4})/g;
-const RAW_TAIL_SPECIAL_RE = /[\\\%\u001B<]/;
 const FIRST_DATA_LINE_RE = /(?:^|\r\n|\r|\n)data:[^\r\n]*/;
 // 重要 1: 顶层 JSON 前 256 字节内匹配未转义 "type" 与 "error", 兼容 {"index":0,"type":"content_block_delta"} 等键序
 const DATA_TYPE_HEAD_RE = /^\s*\{[^{}]{0,256}(?<!\\)"type"\s*:\s*"([^"]+)"/;
@@ -596,17 +596,157 @@ function trimIncompleteUtf8Tail(binStr) {
   return len;
 }
 
-function hasTypeError(winUtf8) {
-  if (OVERSIZED_TYPE_ERROR_RE.test(winUtf8)) return true;
+function hasErrorField(winUtf8) {
+  if (OVERSIZED_ERROR_FIELD_RE.test(winUtf8)) return true;
   if (winUtf8.indexOf('\\u') !== -1) {
     const dec = winUtf8.replace(JSON_U_ONLY_RE, (_, h) => String.fromCharCode(parseInt(h, 16)));
-    if (OVERSIZED_TYPE_ERROR_RE.test(dec)) return true;
+    if (OVERSIZED_ERROR_FIELD_RE.test(dec)) return true;
   }
   return false;
 }
 
-function toVisibleText(s) {
-  return normalizeVisibleForScan(s);
+// 动态寻找流式可见滑窗的安全切点(四轮 F1): 精确落在未闭合 <(256B)、未完结 ANSI/C1(256B)、
+// 或未完结 \uXXXX / %XX(32B) 起始字符之前, 杜绝 16B 硬切劈裂 CSI 或跨片长 HTML 标签
+function findSafeTailSplit(s) {
+  const len = s.length;
+  if (len === 0) return 0;
+  let cut = len;
+  const ltMin = Math.max(0, len - 256);
+  const lastLt = s.lastIndexOf('<');
+  if (lastLt >= ltMin && s.indexOf('>', lastLt + 1) === -1) {
+    cut = Math.min(cut, lastLt);
+  }
+  const escMin = Math.max(0, len - 256);
+  for (let i = len - 1; i >= escMin; i--) {
+    const c = s.charCodeAt(i);
+    if (c === 0x1b) {
+      if (i + 1 >= len) { cut = Math.min(cut, i); break; }
+      const c1 = s.charCodeAt(i + 1);
+      if (c1 === 0x5b) {
+        let j = i + 2;
+        while (j < len && s.charCodeAt(j) >= 0x30 && s.charCodeAt(j) <= 0x3f) j++;
+        while (j < len && s.charCodeAt(j) >= 0x20 && s.charCodeAt(j) <= 0x2f) j++;
+        if (j >= len) cut = Math.min(cut, i);
+        break;
+      }
+      if (c1 === 0x5d || c1 === 0x50 || c1 === 0x58 || c1 === 0x5e || c1 === 0x5f) {
+        let closed = false;
+        for (let j = i + 2; j < len; j++) {
+          const cj = s.charCodeAt(j);
+          if ((c1 === 0x5d && cj === 0x07) || cj === 0x9c) { closed = true; break; }
+          if (cj === 0x1b && j + 1 < len && s.charCodeAt(j + 1) === 0x5c) { closed = true; break; }
+        }
+        if (!closed && len - i < 256) cut = Math.min(cut, i);
+        break;
+      }
+      if (c1 >= 0x20 && c1 <= 0x2f) {
+        let j = i + 2;
+        while (j < len && s.charCodeAt(j) >= 0x20 && s.charCodeAt(j) <= 0x2f) j++;
+        if (j >= len) cut = Math.min(cut, i);
+        break;
+      }
+      break;
+    }
+    if (c === 0x9b) {
+      let j = i + 1;
+      while (j < len && s.charCodeAt(j) >= 0x30 && s.charCodeAt(j) <= 0x3f) j++;
+      while (j < len && s.charCodeAt(j) >= 0x20 && s.charCodeAt(j) <= 0x2f) j++;
+      if (j >= len) cut = Math.min(cut, i);
+      break;
+    }
+    if (c === 0x9d || c === 0x90 || c === 0x98 || c === 0x9e || c === 0x9f) {
+      let closed = false;
+      for (let j = i + 1; j < len; j++) {
+        const cj = s.charCodeAt(j);
+        if ((c === 0x9d && cj === 0x07) || cj === 0x9c) { closed = true; break; }
+        if (cj === 0x1b && j + 1 < len && s.charCodeAt(j + 1) === 0x5c) { closed = true; break; }
+      }
+      if (!closed && len - i < 256) cut = Math.min(cut, i);
+      break;
+    }
+  }
+  const tailMin = Math.max(0, len - 32);
+  const bsMin = Math.max(0, len - 12);
+  for (let i = bsMin; i < len; i++) {
+    if (s.charCodeAt(i) !== 0x5c) continue;
+    const rem = len - i;
+    if (rem === 1) { cut = Math.min(cut, i); break; }
+    const n = s.charCodeAt(i + 1);
+    if (n === 0x75) {
+      if (rem < 6) { cut = Math.min(cut, i); break; }
+      const hex4 = s.slice(i + 2, i + 6);
+      if (/^[dD][89aAbB][0-9a-fA-F]{2}$/.test(hex4) && rem < 12) { cut = Math.min(cut, i); break; }
+      if (/^001[bB]$/.test(hex4)) {
+        const after = s.slice(i + 6);
+        if (after === '' || (after[0] === '[' && !/[@-~]/.test(after.slice(1)))) { cut = Math.min(cut, i); break; }
+      }
+      i += 5;
+    } else {
+      i += 1;
+    }
+  }
+  for (let i = tailMin; i < len; i++) {
+    if (s.charCodeAt(i) !== 0x25) continue;
+    const rem = len - i;
+    if (rem < 3) { cut = Math.min(cut, i); break; }
+    const h = s.slice(i + 1, i + 3);
+    if (!/^[0-9a-fA-F]{2}$/.test(h)) continue;
+    const b1 = parseInt(h, 16);
+    if (b1 === 0x1b) {
+      const after = s.slice(i + 3);
+      if (after === '' || (after[0] === '[' && !/[@-~]/.test(after.slice(1)))) { cut = Math.min(cut, i); break; }
+    } else if (b1 >= 0xc2 && b1 <= 0xdf && rem < 6) { cut = Math.min(cut, i); break; }
+    else if (b1 >= 0xe0 && b1 <= 0xef && rem < 9) { cut = Math.min(cut, i); break; }
+    else if (b1 >= 0xf0 && b1 <= 0xf4 && rem < 12) { cut = Math.min(cut, i); break; }
+  }
+  return cut;
+}
+
+function createVisibleWindowState() {
+  return { visCarry: '', visCarryKeep: '', rawTail: '', escState: { inEscString: 0 } };
+}
+
+function feedVisibleWindow(pieceUtf8, visState, matcher) {
+  const combined = visState.rawTail + pieceUtf8;
+  if (!combined) return false;
+  let cut = findSafeTailSplit(combined);
+  if (cut === 0 && combined.length > 256) cut = combined.length;
+  const safePrefix = cut > 0 ? combined.slice(0, cut) : '';
+  const tail = cut < combined.length ? combined.slice(cut) : '';
+  if (safePrefix) {
+    const visMain = normalizeVisibleForScan(safePrefix, false, visState.escState);
+    if (visMain) {
+      const winMain = visState.visCarry + visMain;
+      if (hasSecretInText(winMain, matcher)) return true;
+      visState.visCarry = winMain.slice(-4096);
+    }
+    const visKeep = normalizeVisibleForScan(safePrefix, true);
+    if (visKeep) {
+      const winKeep = visState.visCarryKeep + visKeep;
+      if (hasSecretInText(winKeep, matcher)) return true;
+      visState.visCarryKeep = winKeep.slice(-4096);
+    }
+  }
+  if (tail) {
+    // 对尚未提交的尾部做只读即时探测(不修改 escState),防止最后一片末尾凭证漏检
+    const tailMain = normalizeVisibleForScan(tail, false, { inEscString: visState.escState.inEscString });
+    if (tailMain && hasSecretInText(visState.visCarry + tailMain, matcher)) return true;
+    const tailKeep = normalizeVisibleForScan(tail, true);
+    if (tailKeep && hasSecretInText(visState.visCarryKeep + tailKeep, matcher)) return true;
+  }
+  visState.rawTail = tail;
+  return false;
+}
+
+function flushVisibleWindow(visState, matcher) {
+  if (!visState.rawTail) return false;
+  const tail = visState.rawTail;
+  visState.rawTail = '';
+  const visMain = normalizeVisibleForScan(tail, false, visState.escState);
+  if (visMain && hasSecretInText(visState.visCarry + visMain, matcher)) return true;
+  const visKeep = normalizeVisibleForScan(tail, true);
+  if (visKeep && hasSecretInText(visState.visCarryKeep + visKeep, matcher)) return true;
+  return false;
 }
 
 // 完整连续换行段感知的反向定界(r255):在 [minStart, maxEnd) 内从右向左查找最后一个不超出 maxEnd 的合法块分隔符终点。
@@ -660,12 +800,12 @@ function textHasSecret(text, secretsOrMatcher) {
   return false;
 }
 
-// 超长块正向白名单门禁(r255 致命 3 + 重要 1):强制要求顶层前 256 字节内存在合法正常 dataType,
+// 超长块正向白名单门禁(r255 致命 3 + 重要 1 + 四轮 F1):强制要求顶层前 256 字节内存在合法正常 dataType,
 // 兼容任意顶层键序且禁止出现 "error": 或 "type":"error"(含 \uXXXX 写法),禁止前 128 KiB 内多行 data:
 // 或首个 data: 行后出现任何其他非空行,同时 event: 若存在须属白名单。
 function canPassOversizedBlock(head, matcher) {
   if (textHasSecret(head, matcher)) return false;
-  if (hasTypeError(head)) return false;
+  if (hasErrorField(head)) return false;
   const headEv = readSseBlock(head, 1);
   if (headEv.data === null || headEv.junk > 0) return false;
   if (headEv.data.indexOf('\n') !== -1) return false;
@@ -684,40 +824,15 @@ function canPassOversizedBlock(head, matcher) {
 function oversizedWindowUnsafe(pieceUtf8, state, matcher) {
   const rawWin = state.carry + pieceUtf8;
   if (OVERSIZED_ANY_NEXT_LINE_RE.test(rawWin)) return true;
-  if (hasTypeError(rawWin)) return true;
+  if (hasErrorField(rawWin)) return true;
   if (textHasSecret(rawWin, matcher)) return true;
   state.carry = rawWin.slice(-4096);
-  // 复用完整 Stage 2/3a/3b/4 归一化 + 保留 16 字节原始转义衔接尾(rawTail)防片边界劈裂 \uXXXX/%XX/<span>
-  const combined = (state.rawTail || '') + pieceUtf8;
-  const tail16 = combined.length > 16 ? combined.slice(-16) : combined;
-  if (combined.length > 16 && RAW_TAIL_SPECIAL_RE.test(tail16)) {
-    const safePrefix = combined.slice(0, combined.length - 16);
-    const visPrefix = toVisibleText(safePrefix);
-    const visTail = toVisibleText(tail16);
-    if (visPrefix || visTail) {
-      if (hasSecretInText(state.visCarry + visPrefix + visTail, matcher)) return true;
-      if (visPrefix) state.visCarry = (state.visCarry + visPrefix).slice(-4096);
-    }
-    state.rawTail = tail16;
-  } else if (combined.length <= 16 && RAW_TAIL_SPECIAL_RE.test(combined)) {
-    const visNow = toVisibleText(combined);
-    if (visNow && hasSecretInText(state.visCarry + visNow, matcher)) return true;
-    state.rawTail = combined;
-  } else {
-    const visPiece = toVisibleText(combined);
-    if (visPiece) {
-      const visWin = state.visCarry + visPiece;
-      if (hasSecretInText(visWin, matcher)) return true;
-      state.visCarry = visWin.slice(-4096);
-    }
-    state.rawTail = '';
-  }
+  if (feedVisibleWindow(pieceUtf8, state.vis, matcher)) return true;
   return false;
 }
 
-function oversizedBodyTailUnsafe(binStr, startOffset, initCarry, initVisCarry, initRawTail, matcher) {
+function oversizedBodyTailUnsafe(binStr, startOffset, state, matcher) {
   const STEP = 256 * 1024;
-  const state = { carry: initCarry || '', visCarry: initVisCarry || '', rawTail: initRawTail || '' };
   let pos = Math.max(0, startOffset);
   while (pos < binStr.length) {
     const rawEnd = Math.min(binStr.length, pos + STEP);
@@ -729,17 +844,11 @@ function oversizedBodyTailUnsafe(binStr, startOffset, initCarry, initVisCarry, i
   return { unsafe: false, state };
 }
 
-function initOversizedHeadState(head) {
-  const initCarry = head.slice(-4096);
-  const tail16 = head.length > 16 ? head.slice(-16) : head;
-  if (head.length > 16 && RAW_TAIL_SPECIAL_RE.test(tail16)) {
-    return {
-      initCarry,
-      initVisCarry: toVisibleText(head.slice(0, head.length - 16)).slice(-4096),
-      initRawTail: tail16,
-    };
-  }
-  return { initCarry, initVisCarry: toVisibleText(head).slice(-4096), initRawTail: '' };
+function initOversizedHeadState(head, matcher) {
+  const vis = createVisibleWindowState();
+  // head 已通过 canPassOversizedBlock(不含凭证),仅建立双轨 visCarry / rawTail / escState 初态
+  const unsafe = feedVisibleWindow(head, vis, matcher);
+  return { unsafe, state: { carry: head.slice(-4096), vis } };
 }
 
 function classifyNonSseStart(s) {
@@ -883,42 +992,30 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
     }
     return out;
   };
-  // 全源滑窗凭证检测(r255):严格按序遍历 text → textParts → smallBuf,单片 >256 KiB 步进切片并留 4 KiB 重叠
+  // 全源滑窗凭证检测(r255 + 四轮 I1):严格按序遍历 text → textParts → smallBuf,
+  // 单片 >256 KiB 步进切片并留 4 KiB 原始重叠,同时并行维护双轨可见文本滑窗防 256 KiB 边界插入 2500x"\\b" 冲刷
   const bufferedHasSecret = () => {
     const STEP = 256 * 1024;
     const OVERLAP = 4 * 1024;
-    let carry = '';
-    const feedSeg = (src) => {
+    let tailPending = '';
+    const visState = createVisibleWindowState();
+    const feedSrc = (src) => {
       if (!src) return false;
-      if (carry.length + src.length <= STEP) { carry += src; return false; }
-      let offset = 0;
-      if (carry) {
-        const take = STEP - carry.length;
-        const win = carry + src.slice(0, take);
+      for (let off = 0; off < src.length; off += STEP) {
+        const piece = src.slice(off, off + STEP);
+        const win = tailPending + piece;
         if (textHasSecret(win, matcher)) return true;
-        carry = win.slice(Math.max(0, win.length - OVERLAP));
-        offset = take;
-      }
-      while (offset < src.length) {
-        const take = Math.min(src.length - offset, STEP - carry.length);
-        const piece = src.slice(offset, offset + take);
-        offset += take;
-        if (carry.length + piece.length >= STEP) {
-          const win = carry + piece;
-          if (textHasSecret(win, matcher)) return true;
-          carry = win.slice(Math.max(0, win.length - OVERLAP));
-        } else {
-          carry += piece;
-        }
+        if (feedVisibleWindow(piece, visState, matcher)) return true;
+        tailPending = win.slice(Math.max(0, win.length - OVERLAP));
       }
       return false;
     };
-    if (text && feedSeg(text)) return true;
+    if (text && feedSrc(text)) return true;
     for (let i = 0; i < textParts.length; i++) {
-      if (feedSeg(textParts[i])) return true;
+      if (feedSrc(textParts[i])) return true;
     }
-    if (smallBuf && feedSeg(smallBuf)) return true;
-    if (carry && textHasSecret(carry, matcher)) return true;
+    if (smallBuf && feedSrc(smallBuf)) return true;
+    if (flushVisibleWindow(visState, matcher)) return true;
     return false;
   };
 
@@ -977,7 +1074,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
     let nonSsePendingLen = 0;
     let nonSseLastScanAt = 0;
     let oversized = false; // 当前块超过上限、开头已原样转发:到下一个空行为止都原样转发
-    let oversizedGuard = { carry: '', visCarry: '', rawTail: '' }; // oversized 状态流式守卫: 原始 4 KiB + 可见文本 4 KiB + 16B 转义尾
+    let oversizedGuard = { carry: '', vis: createVisibleWindowState() }; // oversized 状态流式守卫: 原始 4 KiB + 双轨可见滑窗
     let oversizedPendingParts = []; // oversized 小分片攒批缓冲(>=4 KiB / 换行 / 闭合 / EOF 触发)
     let oversizedPendingLen = 0;
     let fatal = null;
@@ -1121,8 +1218,10 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
                 fatal = { obj: null, data: head };
                 return;
               }
-              const { initCarry, initVisCarry, initRawTail } = initOversizedHeadState(head);
-              if (oversizedBodyTailUnsafe(singleBin.slice(0, singleEndIdx), headEnd, initCarry, initVisCarry, initRawTail, matcher).unsafe) {
+              const init = initOversizedHeadState(head, matcher);
+              if (init.unsafe
+                || oversizedBodyTailUnsafe(singleBin.slice(0, singleEndIdx), headEnd, init.state, matcher).unsafe
+                || flushVisibleWindow(init.state.vis, matcher)) {
                 fatal = { obj: null, data: head };
                 return;
               }
@@ -1201,10 +1300,13 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
           oversizedPendingLen += tailBody.length;
         }
         flushOversizedPending(true);
+        if (!fatal && flushVisibleWindow(oversizedGuard.vis, matcher)) {
+          fatal = { obj: null, data: MESSAGE_UNPROCESSABLE };
+        }
         if (fatal) return;
         writeBin(cur.slice(e.end, e.next));
         oversized = false;
-        oversizedGuard = { carry: '', visCarry: '', rawTail: '' };
+        oversizedGuard = { carry: '', vis: createVisibleWindowState() };
         oversizedPendingParts = [];
         oversizedPendingLen = 0;
         const rest = cur.slice(e.next);
@@ -1277,8 +1379,12 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         const flushLen = keep === 0
           ? trimIncompleteUtf8Tail(cur)
           : alignUtf8Boundary(cur, 0, cur.length - keep);
-        const { initCarry, initVisCarry, initRawTail } = initOversizedHeadState(head);
-        const tailCheck = oversizedBodyTailUnsafe(cur.slice(0, flushLen), headEnd, initCarry, initVisCarry, initRawTail, matcher);
+        const init = initOversizedHeadState(head, matcher);
+        if (init.unsafe) {
+          fatal = { obj: null, data: head };
+          return;
+        }
+        const tailCheck = oversizedBodyTailUnsafe(cur.slice(0, flushLen), headEnd, init.state, matcher);
         if (tailCheck.unsafe) {
           fatal = { obj: null, data: head };
           return;

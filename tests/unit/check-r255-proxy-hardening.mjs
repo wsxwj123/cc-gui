@@ -1081,6 +1081,100 @@ process.on('unhandledRejection', (err) => unhandled.push(err));
     }
   }
 
+  // (6j) W10 独立安全复审四轮终审收口回归(致命 F1 + 重要 I1)
+  {
+    const validHead = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"';
+
+    // F1-1: 256 字节外追加未转义 ,"error":{...} 与 ,"\u0065rror":{...} 拦截(同时验证正常转义 \"error\": 不误杀)
+    for (const [lbl, tail] of [
+      ['256B 外追加 ,"error":', '"},"error":{"message":"smuggled"}}\n\n'],
+      ['256B 外追加 ,"\\u0065rror":', '"},"\\u0065rror":{"message":"smuggled"}}\n\n'],
+    ]) {
+      const payload = validHead + 'a'.repeat(1100 * 1024) + tail;
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.end(payload);
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 200);
+      assert.ok(r.buf.toString('utf8').includes('event: error'), `W10-F1a ${lbl} 必须触发 fatal`);
+    }
+    // 正常转义 \"error\": 在 1.2 MiB 回复文本内绝不误杀
+    {
+      const benign = validHead + 'a'.repeat(1100 * 1024) + ' example {\\"error\\":\\"none\\"} "}}\n\n';
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.end(benign);
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 200);
+      assert.equal(r.buf.length, Buffer.byteLength(START) + Buffer.byteLength(benign), 'W10-F1a 转义 \\"error\\": 绝不误杀');
+    }
+    ok('W10-F1a tail unescaped "error": blocked & escaped allowed');
+
+    // F1-2 & F1-3: 跨片 4 KiB 未闭合 OSC 冲刷、跨片 >16B HTML 标签冲刷、硬切边界 \u001b[0m 劈裂、<!-- parts --> + 2500x"\\b"
+    const p0 = KEY.slice(0, 7);
+    const p1 = KEY.slice(7, 14);
+    const p2 = KEY.slice(14);
+    const f1Cases = [
+      [
+        '跨片 4 KiB 未闭合 OSC 冲刷',
+        [p0 + '\u001b]0;' + 'z'.repeat(2500), 'z'.repeat(2500) + '\u0007' + p1 + p2 + '"}}\n\n'],
+      ],
+      [
+        '跨片 >16B HTML 标签冲刷',
+        [
+          p0 + '<span data-x="012345678901234567890123456789',
+          '0123456789"></span>'.repeat(1) + '<span data-y="abcdefghij0123456789"></span>'.repeat(200) + p1 + p2 + '"}}\n\n',
+        ],
+      ],
+      [
+        '硬切边界 \\u001b[0m 劈裂',
+        [p0 + '\u001b[0m'.repeat(1200) + '\u001b[', '0m' + '\u001b[0m'.repeat(400) + p1 + p2 + '"}}\n\n'],
+      ],
+      [
+        '<!-- parts --> + 2500x"\\\\b" 双轨保留注释载荷',
+        [`<!-- ${p0} -->` + '\\b'.repeat(2500) + `<!-- ${p1} -->` + '\\b'.repeat(2500) + `<!-- ${p2} -->` + '"}}\n\n'],
+      ],
+    ];
+    for (const [lbl, extraChunks] of f1Cases) {
+      const chunk1 = validHead + 'a'.repeat(1100 * 1024);
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(chunk1);
+        for (const c of extraChunks) {
+          await new Promise((r) => setTimeout(r, 10));
+          res.write(c);
+        }
+        res.end();
+      };
+      const r = await postAn(true);
+      const txt = r.buf.toString('utf8');
+      assert.equal(r.status, 200);
+      assert.ok(txt.includes('event: error'), `W10-F1b ${lbl} 必须触发 fatal`);
+      noWindows(txt.replace(/[\s\u001b\[\]0m\u0007<>\/\-!a-zA-Z0-9="\\]+/g, ''), KEY, `W10-F1b ${lbl}`);
+    }
+    ok('W10-F1b cross-chunk OSC / >16B HTML / CSI split / comment+\\b blocked');
+
+    // I1: bufferedHasSecret 在 256 KiB 边界插入 2500x"\\b" 隔断前后 7 字凭证(读失败非 SSE + 超 16 MiB JSON)
+    {
+      const pad256 = 'x'.repeat(256 * 1024 - 16);
+      const body256 = '{"pad":"' + pad256 + p0 + '\\b'.repeat(2500) + p1 + p2 + '"';
+      handler = (req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json', 'transfer-encoding': 'chunked' });
+        res.write(body256, () => setTimeout(() => req.socket.destroy(), 15));
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 502, 'W10-I1 256 KiB 边界 2500x"\\b" 隔断凭证必须拦截返回 502');
+      assert.equal(r.retry, 'false');
+      noWindows(r.buf.toString('utf8').replace(/\\b/g, ''), KEY, 'W10-I1');
+      ok('W10-I1 bufferedHasSecret 256KiB boundary 2500x\\b blocked');
+    }
+  }
+
   await new Promise((r) => upstream.close(r));
 }
 
