@@ -1443,6 +1443,73 @@ check('安全审计十五轮回归(4致命):双引号${x:-$\'$@\'}、续行<\\<L
   assert.equal(m.isDangerousCommand('Bash', B('{find,.,-type,f}')), false);
 });
 
+check('安全审计十六轮回归(3致命+1重要+1建议):花括号列表变量展开槽切分、commandUnclear算术$[]/(( ))、PS非双引号动态成员调用与hasHeredocOp', () => {
+  // 致命 1:isBraceListDangerousFind 变量展开槽切分与 partsCanEndWithFind 复用
+  for (const cmd of [
+    'x=in; {f"$x"d,.,-de\'\'lete}',
+    'x=in; {f"$x"d,.,-delete}',
+    'f=find; {"$f",.,-de\'\'lete}',
+    'f=find; {/usr/bin/"$f",.,-de\'\'lete}',
+    'x=in; {f\'\'"$x"d,.,-ex\'\'ec,sh,-c,id,{},+}',
+    '{$f,.,-de\'\'lete}',
+    '{f${x}d,.,-de\'\'lete}',
+    '{fi${x},.,-de\'\'lete}',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R16-F1 应命中: ${cmd}`);
+  }
+  assert.equal(m.isDangerousCommand('Bash', B('{a,b} foo bar')), false);
+  assert.equal(m.isDangerousCommand('Bash', B('{echo,hello,-delete}')), false);
+  assert.equal(m.isDangerousCommand('Bash', B('{find,.,-type,f}')), false);
+
+  // 致命 2:Bash commandUnclear 识别 $[...] 与 ((...)) 算术上下文,不把左移 << 误当 heredoc
+  for (const cmd of [
+    "echo $[1<<EOF ]\nr''m -r''f /tmp/x\nEOF",
+    "(( 1 << EOF ))\nr''m -r''f /tmp/x\nEOF",
+    '(( 1 << EOF ))\nbash -c "r\'\'m -r\'\'f /tmp/x"\nEOF',
+    "(( 1 <\\\n< EOF ))\nr''m -r''f /tmp/x\nEOF",
+    "for ((i=0; i < 1<<EOF ; i++)); do\nr''m -r''f /tmp/x\ndone\nEOF",
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, false], `R16-F2 应拦截: ${cmd}`);
+  }
+  // 无害算术与嵌套子 shell 零误报
+  for (const cmd of [
+    'for ((i=0; i<10; i++)); do echo $i; done',
+    '((x++))',
+    'echo $[1 + 2]',
+    '((echo a); echo b)',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [false, false, false, false], `R16-F2 无害算术/子shell 不应误报: ${cmd}`);
+  }
+  // 嵌套子 shell 含混淆删除仍拦截
+  assert.deepEqual(f4('Bash', "((echo a); r''m -r''f /tmp/x)"), [true, true, true, false]);
+
+  // 致命 3:PowerShell psDeleteMethod 覆盖非双引号动态成员调用(::(...)() / .(...)() / ::$(...)() / .$(...)() / ::$m() / .$m())
+  for (const cmd of [
+    "[IO.File]::('De'+'lete')('a.txt')",
+    "$f.('De'+'lete')()",
+    "[IO.File]::$(Write-Output Delete)('a.txt')",
+    '$f.$(Write-Output Delete)()',
+    "$m='Delete'; [IO.File]::$m('a.txt')",
+    "[IO.File]::Delete.('In'+'voke')('a.txt')",
+    "$m='Delete'; $f.$m()",
+    "$m='Delete'; $f.${m}()",
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R16-F3 危险判据应命中: ${cmd}`);
+  }
+  // 防误报正例
+  for (const cmd of [
+    'Write-Output "a.$(Get-Date)" ; Write-Output "$(Get-Date)"',
+    'Write-Output "a.(b)"',
+    'Write-Output "a.$name"',
+    'Write-Output "a.${name}"',
+  ]) {
+    assert.equal(m.isDangerousCommand('PowerShell', B(cmd)), false, `R16-F3 不应误报 isDangerousCommand: ${cmd}`);
+  }
+
+  // 建议 1:hasHeredocOp 与 matchHeredocOp 单一事实源,跨续行 here-string <\<LF><\<LF>< 不误判
+  assert.deepEqual(f4('Bash', 'cat <\\\n<\\\n< "hello"'), [false, false, false, false]);
+});
+
 check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及全部 16 KB PowerShell 注释/成员/空白 DoS 压测):全部达标且无异常', () => {
   const MAX = m.CONFIRM_COMMAND_MAX_BYTES;
   const psNested = 'Write-Output ' + '$('.repeat(4000) + 'Get-Date' + ')'.repeat(4000);
@@ -1468,6 +1535,7 @@ check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及全部 16 
   const dosBrace100 = '"${x:-'.repeat(100) + 'echo hi' + '}"'.repeat(100);
   const dosSubst16k = ('"$('.repeat(3276) + 'a' + ')"'.repeat(3276)).slice(0, MAX);
   const dosBrace16k = ('"${x:-'.repeat(2047) + 'a' + '}"'.repeat(2047)).slice(0, MAX);
+  const bashNestedBraceList16k = '{' + '{'.repeat(8180) + '}'.repeat(8180) + ',b}';
   for (const [tool, cmd, label, limitMs, expectDanger] of [
     ['PowerShell', psTrimmed, 'PS-nested-16KB', 300, false],
     ['PowerShell', psUnclosed, 'PS-unclosed-16KB', 300, false],
@@ -1491,6 +1559,7 @@ check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及全部 16 
     ['Bash', dosBrace100, 'Bash-dos-brace-100', 50, false],
     ['Bash', dosSubst16k, 'Bash-dos-subst-16KB', 50, false],
     ['Bash', dosBrace16k, 'Bash-dos-brace-16KB', 50, false],
+    ['Bash', bashNestedBraceList16k, 'Bash-nested-brace-list-16KB', 15, false],
   ]) {
     assert.ok(Buffer.byteLength(cmd, 'utf8') <= MAX, `${label} 不应超 16KB`);
     for (const [fnName, fn] of [
