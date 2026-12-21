@@ -19,7 +19,7 @@ const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 {
   const src = readFileSync(join(REPO, 'client/src/components/PermissionPrompt.jsx'), 'utf8');
   const start = src.indexOf('function BoundaryCard(');
-  const end = src.indexOf('function ElicitationCard(', start);
+  const end = src.indexOf('function ElicitCard(', start);
   assert.ok(start > 0 && end > start, '能定位 BoundaryCard 函数体');
   const body = src.slice(start, end);
 
