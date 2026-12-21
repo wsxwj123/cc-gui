@@ -595,13 +595,21 @@ async function runRound(item) {
       emitSuccessResult({ text: r.text, durationMs: dur, usage: r.usage });
     } else if (spec === 'multi-result-settle') {
       // 行为 12: 带工具耗时的多步流式回合 + 收尾去抖窗内续跑产生两段 result
+      const sumStepUsage = (steps) => makeUsage(
+        steps.reduce((acc, s) => acc + (s.usage?.output_tokens || 0), 0),
+        {
+          input: steps.reduce((acc, s) => acc + (s.usage?.input_tokens || 0), 0),
+          cacheRead: steps.reduce((acc, s) => acc + (s.usage?.cache_read_input_tokens || 0), 0),
+          cacheCreate: steps.reduce((acc, s) => acc + (s.usage?.cache_creation_input_tokens || 0), 0),
+        },
+      );
       const s1 = await streamToolStep({ ttftMs: 250, decodeMs: 500, chunks: 4, outputTokens: 60 });
       await sleep(1400);
       emitAndWriteToolResult(s1.toolId, 'r253 t12 tool result');
       const s2 = await streamTextStep({ ttftMs: 250, decodeMs: 800, chunks: 5, outputTokens: 120, textPrefix: 'R253-T12-P1' });
       const dur1 = Date.now() - tStart;
       writeTurnDuration(dur1);
-      emitSuccessResult({ text: s2.text, durationMs: dur1, numTurns: 2, usage: makeUsage(180) });
+      emitSuccessResult({ text: s2.text, durationMs: dur1, numTurns: 2, usage: sumStepUsage([s1, s2]) });
       // 在收尾去抖窗内续跑第二段
       await sleep(120);
       const tSeg2 = Date.now();
@@ -609,7 +617,7 @@ async function runRound(item) {
       const dur2 = Date.now() - tSeg2;
       writeTurnDuration(dur2);
       append({ type: 'last-prompt', lastPrompt: userText.slice(0, 60), leafUuid: lastUuid, sessionId: sid });
-      emitSuccessResult({ text: `${s2.text}\n${s3.text}`, durationMs: dur2, numTurns: 3, usage: makeUsage(260) });
+      emitSuccessResult({ text: `${s2.text}\n${s3.text}`, durationMs: dur2, numTurns: 3, usage: sumStepUsage([s1, s2, s3]) });
     } else if (spec === 'skip-duration-turn') {
       // 行为 15: 正常生成旁路，但故意不写 turn_duration 行，交由测试后续追加系统耗时记录
       const r = await streamTextStep({ ttftMs: 300, decodeMs: 700, chunks: 4, outputTokens: 80, textPrefix: 'R253-T15-R1' });

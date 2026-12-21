@@ -4,7 +4,7 @@
 #   bash tests/acceptance/r253-pure-decode-tps/run.sh -g T01    # 透传参数给 playwright
 #
 # 安全与隔离约定：
-# - 仅在 7800-7999（回退 6700-6999）探测空闲端口，硬拒 6677/6689/6710/8788/8789/8798/8799；
+# - 优先在 6881-6990（回退 7881-7990）探测空闲端口，硬拒 6677/6689/6710/8788/8789/8798/8799；
 # - HOME / USERPROFILE / CU_TEST_HOME 全部隔离到本套件 .artifacts/runtime-data/home；
 # - 后端运行于 sandbox-exec（封锁外网、受保护端口及钥匙串），且预加载 no-outbound 与 cu-preload；
 # - 退出时仅按 .artifacts/pids 自记录 PID 清理，绝不 pkill 或按端口批量杀进程。
@@ -25,8 +25,8 @@ PORTS="$(node -e '
 const net = require("node:net");
 const DENY = new Set([6677, 6689, 6710, 8788, 8789, 8798, 8799]);
 const candidates = [];
-for (let p = 7881; p <= 7990; p++) if (!DENY.has(p)) candidates.push(p);
 for (let p = 6881; p <= 6990; p++) if (!DENY.has(p)) candidates.push(p);
+for (let p = 7881; p <= 7990; p++) if (!DENY.has(p)) candidates.push(p);
 function canListen(port) {
   return new Promise((resolve) => {
     const srv = net.createServer();
@@ -110,6 +110,7 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u al
   PATH="$ART/fakebin:$PATH" \
   CGUI_FAKE_CLAUDE_DIR="$ROOT/home/fake-claude" \
   CGUI_OPENAI_PROXY_PORT="$OAPORT" \
+  R128_ALLOW_PORTS="6700-7999" \
   CGUI_DISABLE_FILE_WATCHER=1 CGUI_ENABLE_LOCAL_ROUTES=1 \
   NODE_OPTIONS="--import=$NOOUT_URL --import=$CUPRE_URL" \
   nohup sandbox-exec -f "$SBPROFILE" node "$WORKTREE/server/index.js" > "$ROOT/server.log" 2>&1 &

@@ -208,7 +208,10 @@ export async function getCurrentProviderId() {
     ...(r.json?.openaiProviders || []),
   ];
   const cur = all.find((p) => p && p.isCurrent);
-  return cur ? cur.id : 'official';
+  if (cur?.id) return cur.id;
+  const builtin = all.find((p) => p && p.id === 'builtin-official')
+    || all.find((p) => p && p.isBuiltin && p.id);
+  return builtin ? builtin.id : 'builtin-official';
 }
 
 /**
@@ -239,6 +242,7 @@ export async function withIsolatedOpenAIProvider({
   const providerId = createRes.json?.id || createRes.json?.provider?.id;
   expect(providerId, `POST /api/custom-providers 应返回 id: ${createRes.text.slice(0, 300)}`).toBeTruthy();
 
+  let bodyErr = null;
   try {
     const switchRes = await api('POST', '/api/provider/switch', { id: providerId, model });
     expect(switchRes.status, `POST /api/provider/switch 应返回 200: HTTP ${switchRes.status} ${switchRes.text.slice(0, 300)}`).toBe(200);
@@ -253,9 +257,19 @@ export async function withIsolatedOpenAIProvider({
     expect(DENIED_PORTS.has(actualPort), `代理端口不得落入受保护端口（实际 ${actualPort}）`).toBe(false);
 
     return await fn({ providerId, proxyURL: actualBase });
+  } catch (err) {
+    bodyErr = err;
+    throw err;
   } finally {
-    await api('POST', '/api/provider/switch', { id: prevProviderId }).catch(() => {});
+    const restoreRes = await api('POST', '/api/provider/switch', { id: prevProviderId })
+      .catch((e) => ({ status: 0, text: String(e) }));
     await api('DELETE', `/api/custom-providers/${encodeURIComponent(providerId)}`).catch(() => {});
+    if (!bodyErr) {
+      expect(
+        restoreRes.status,
+        `切回原 provider (${prevProviderId}) 应返回 200: HTTP ${restoreRes.status} ${(restoreRes.text || '').slice(0, 200)}`,
+      ).toBe(200);
+    }
   }
 }
 

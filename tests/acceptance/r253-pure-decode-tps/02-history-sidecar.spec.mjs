@@ -332,37 +332,105 @@ test('T22 分叉会话指标隔离与容量上限（单会话 500 步、全局 5
   expect(srcTurnsAfter[1]?.turnMetrics, 'T22: 源会话第 1 轮指标未被破坏').toEqual(srcTurnsBefore[1]?.turnMetrics);
   expect(forkTurnsAfter[1]?.turnMetrics, 'T22: 分叉会话第 1 轮指标未被破坏').toEqual(forkTurnsBefore[1]?.turnMetrics);
 
-  // (b) 单会话 500 步上限验证（基于真实旁路文件结构扩展至 505 步后再追加 1 步触发裁剪）
+  // (b) 单会话 500 步上限验证（基于真实旁路文件结构扩展至 505 步后再追加 1 步触发裁剪，兼容 Array 与 Object 映射）
   const srcFile = sidecarPath(src.sid);
   const parsed = JSON.parse(fs.readFileSync(srcFile, 'utf8'));
-  const findLargestArrayEntry = (obj) => {
+  const UUID_EXACT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const UUID_EMBED_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  const isPlainObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+  const findLargestStepContainer = (obj) => {
+    if (Array.isArray(obj)) {
+      return { kind: 'array', key: null, count: obj.length, value: obj, hasObjItems: obj.some(isPlainObj) };
+    }
+    if (!isPlainObj(obj)) return null;
     let best = null;
+    const isBetter = (cand, cur) => {
+      if (!cur) return true;
+      if (cand.hasObjItems !== cur.hasObjItems) return cand.hasObjItems;
+      return cand.count > cur.count;
+    };
     for (const [k, v] of Object.entries(obj)) {
-      if (Array.isArray(v) && (!best || v.length > best.arr.length)) best = { key: k, arr: v };
+      if (Array.isArray(v)) {
+        const cand = { kind: 'array', key: k, count: v.length, value: v, hasObjItems: v.some(isPlainObj) };
+        if (isBetter(cand, best)) best = cand;
+      } else if (isPlainObj(v)) {
+        const vals = Object.values(v);
+        if (vals.length > 0) {
+          const cand = { kind: 'object', key: k, count: vals.length, value: v, hasObjItems: vals.some(isPlainObj) };
+          if (isBetter(cand, best)) best = cand;
+        }
+      }
+    }
+    if (!best || (!best.hasObjItems && Object.values(obj).some(isPlainObj))) {
+      const vals = Object.values(obj);
+      if (vals.some(isPlainObj)) {
+        return { kind: 'object', key: null, count: vals.length, value: obj, hasObjItems: true };
+      }
     }
     return best;
   };
-  const arrSlot = findLargestArrayEntry(parsed);
-  expect(arrSlot && arrSlot.arr.length >= 1, 'T22b 前置: 真实旁路 JSON 应含步骤记录数组').toBe(true);
-  const templateStep = arrSlot.arr[0];
-  const inflated = [];
-  for (let i = 0; i < 505; i += 1) {
-    inflated.push({
-      ...templateStep,
-      ...(templateStep.assistantUuid ? { assistantUuid: uuidV4() } : {}),
-      ...(templateStep.msgId ? { msgId: `msg_pad_${i}` } : {}),
-      ...(templateStep.messageId ? { messageId: `msg_pad_${i}` } : {}),
-    });
+  const makeUniqueKey = (sampleKey, i) => {
+    const s = String(sampleKey);
+    if (UUID_EXACT_RE.test(s)) return uuidV4();
+    if (UUID_EMBED_RE.test(s)) return s.replace(UUID_EMBED_RE, uuidV4());
+    return `${s}_pad_${i}`;
+  };
+  const cloneStepWithUniqueIds = (template, i, sampleKey = null, newKey = null) => {
+    if (!isPlainObj(template)) return template;
+    const copy = { ...template };
+    for (const [fk, fv] of Object.entries(copy)) {
+      if (typeof fv === 'string') {
+        if (sampleKey !== null && newKey !== null && fv === sampleKey) {
+          copy[fk] = newKey;
+        } else if (UUID_EXACT_RE.test(fv)) {
+          copy[fk] = uuidV4();
+        } else if (/^(msgId|messageId|id)$/i.test(fk)) {
+          copy[fk] = `msg_pad_${i}`;
+        }
+      } else if (typeof fv === 'number' && Number.isFinite(fv) && /^(ts|at|time|timestamp|recordedAt|createdAt|updatedAt)$/i.test(fk)) {
+        copy[fk] = fv - (505 - i) * 1000;
+      }
+    }
+    return copy;
+  };
+
+  const stepSlot = findLargestStepContainer(parsed);
+  expect(stepSlot && stepSlot.count >= 1, 'T22b 前置: 真实旁路 JSON 应含步骤记录集合（Array 或非空 Object 映射）').toBe(true);
+  let inflatedRoot = parsed;
+  if (stepSlot.kind === 'array') {
+    const templateStep = stepSlot.value.find(isPlainObj) ?? stepSlot.value[0];
+    const inflated = [];
+    for (let i = 0; i < 505; i += 1) {
+      inflated.push(cloneStepWithUniqueIds(templateStep, i));
+    }
+    if (stepSlot.key === null) inflatedRoot = inflated;
+    else parsed[stepSlot.key] = inflated;
+  } else {
+    const entries = Object.entries(stepSlot.value);
+    const [sampleKey, templateStep] = entries.find(([, v]) => isPlainObj(v)) ?? entries[0];
+    const inflated = {};
+    for (let i = 0; i < 505; i += 1) {
+      const k = makeUniqueKey(sampleKey, i);
+      inflated[k] = cloneStepWithUniqueIds(templateStep, i, sampleKey, k);
+    }
+    if (stepSlot.key === null) inflatedRoot = inflated;
+    else parsed[stepSlot.key] = inflated;
   }
-  parsed[arrSlot.key] = inflated;
-  fs.writeFileSync(srcFile, JSON.stringify(parsed), 'utf8');
+  fs.writeFileSync(srcFile, JSON.stringify(inflatedRoot), 'utf8');
   expect(fs.statSync(srcFile).size, 'T22b 前置: 扩展后体积应保持 < 512KB 以免触发超大文件忽略').toBeLessThan(500 * 1024);
 
   await runChatTurn({ sessionId: src.sid, cwd: src.cwd, prompt: '[[r253:custom:150:400:75]] T22b 触发单会话 500 步裁剪' });
   const afterTrim = JSON.parse(fs.readFileSync(srcFile, 'utf8'));
-  const trimmedSlot = findLargestArrayEntry(afterTrim);
-  expect(trimmedSlot.arr.length, `T22b: 单会话步骤数组应裁剪至 <= 500（实际 ${trimmedSlot.arr.length}）`).toBeLessThanOrEqual(500);
-  expect(trimmedSlot.arr.length, 'T22b: 裁剪后仍保留最近记录').toBeGreaterThanOrEqual(1);
+  const trimmedContainer = stepSlot.key === null
+    ? findLargestStepContainer(afterTrim)
+    : (Array.isArray(afterTrim?.[stepSlot.key])
+      ? { count: afterTrim[stepSlot.key].length }
+      : (isPlainObj(afterTrim?.[stepSlot.key])
+        ? { count: Object.keys(afterTrim[stepSlot.key]).length }
+        : findLargestStepContainer(afterTrim)));
+  expect(trimmedContainer, 'T22b: 裁剪后旁路 JSON 仍应含步骤记录集合').toBeTruthy();
+  expect(trimmedContainer.count, `T22b: 单会话步骤集合应裁剪至 <= 500（实际 ${trimmedContainer.count}）`).toBeLessThanOrEqual(500);
+  expect(trimmedContainer.count, 'T22b: 裁剪后仍保留最近记录').toBeGreaterThanOrEqual(1);
 
   // (c) 全局 500 会话文件上限 + 非白名单无关文件保护
   const dir = turnMetricsDir();
