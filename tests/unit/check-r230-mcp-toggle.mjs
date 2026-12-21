@@ -1113,10 +1113,18 @@ await check('E2 命令行配置 .claude.json 超过 64 MiB:按读不出处理(�
   } finally { fs.rmSync(file, { force: true }); }
 });
 
-await check('E3 读存档卡住(注入的慢读取):停用到剩余时限回 504、读状态到时限带 STORE_UNREADABLE;写锁已释放,恢复后停用照常完成', async () => {
+await check('E3 读存档卡住(注入的慢读取):停用到剩余时限回 504、读状态到时限带 STORE_UNREADABLE;挂起期间连续请求合并为 1 次底层读取,写锁已释放,释放挂起恢复后停用照常完成', async () => {
   const f = toggleFixture('e3');
   let hang = true;
-  const readFile = (file) => (hang && file.endsWith('.claude.json') ? new Promise(() => {}) : fs.promises.readFile(file, 'utf-8'));
+  let hungReads = 0;
+  const pendingRejects = [];
+  const readFile = (file) => {
+    if (hang && file.endsWith('.claude.json')) {
+      hungReads += 1;
+      return new Promise((_, reject) => { pendingRejects.push(reject); });
+    }
+    return fs.promises.readFile(file, 'utf-8');
+  };
   const sdk = makeToggleSdk(() => ({ toggle: (n, en) => { f.cliWrite(n, en); return Promise.resolve(); } }));
   const { cat } = mk({ sdk, env: () => ({}), home: f.home, readFile, toggleTimeoutMs: 600, toggleRecheckMs: 100, stateTimeoutMs: 200 });
   cat.setLiveQueryLookup({ list: () => [], bumpMcpEpoch: () => 1 });
@@ -1130,9 +1138,11 @@ await check('E3 读存档卡住(注入的慢读取):停用到剩余时限回 504
   assert.notEqual(st, HUNG, '读状态卡住');
   assert.ok(Date.now() - t0 < 1000, `读状态用了 ${Date.now() - t0} 毫秒`);
   assert.deepEqual([st.error?.code, st.disabled], ['STORE_UNREADABLE', []]);
+  assert.equal(hungReads, 1, '挂起期间连续请求合并为 1 次底层读取');
   await sleep(20);
   assert.deepEqual(cat._stats().write, { running: 0, queued: 0 });
   hang = false;
+  for (const reject of pendingRejects.splice(0)) reject(Object.assign(new Error('EIO: hung read released'), { code: 'EIO' }));
   const ok = await within(cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false }), 3000);
   assert.equal(ok?.ok, true);
   assert.deepEqual(f.disabled(), ['S']);

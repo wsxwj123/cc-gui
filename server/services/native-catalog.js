@@ -29,7 +29,7 @@ import { resolveCatalogCli } from '../utils/claude-resolver.js';
 import { checkWorkspacePath, canonicalCwdWithin, isWindowsNetworkPath, realpathOutcome, REALPATH_TIMEOUT_MS } from '../utils/safe-path.js';
 import { killTreeByPid } from '../utils/process-tree.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
-import { readRegularFileCapped, MCP_JSON_MAX_BYTES } from '../utils/read-capped.js';
+import { readRegularFileCapped, MCP_JSON_MAX_BYTES, normalizeReadKey } from '../utils/read-capped.js';
 import { processAlive } from './cli-session-registry.js';
 import {
   buildCommandList, buildMcpCommandList, mergeAgentLists, agentInfoFromFile,
@@ -312,6 +312,7 @@ export function createNativeCatalog(overrides = {}) {
   // 停用 / 启用共用一条写队列(并发 1):命令行配置 .claude.json 是所有工作区共用的一个文件(方案 1.3)
   const writeLimiter = makeLimiter(1, d.toggleQueueMax, d.now);
   const ownPids = new Set();
+  const inflightReads = new Map(); // 词法归一路径 → { promise, limit, maxFiniteWanted, shared }
   const catalog = new Map(); // 工作区(或中立目录)→ { value, at, fp, inflight }
   const toolsCache = new Map(); // `${工作区}\0${服务器}` → { value, at, expired }
   const toolsInflight = new Map();
@@ -359,6 +360,76 @@ export function createNativeCatalog(overrides = {}) {
   }
 
   /**
+   * 实例级在途文件读取合并(r256 / R230-8):包装 d.readFile,同一路径在途读取合并为 1 次,
+   * settle 立即移出(绝不缓存),防挂起路径在轮询或重复请求下耗尽 libuv 线程池。
+   */
+  async function readFileCoalesced(file, maxBytes) {
+    const key = normalizeReadKey(file, d.platform);
+    if (key === null) return await d.readFile(file, maxBytes);
+    const wantLimit = maxBytes === undefined ? Infinity : maxBytes;
+    const startRead = (callLimit) => {
+      const callMaxBytes = Number.isFinite(callLimit) ? callLimit : undefined;
+      let resolveRaw;
+      let rejectRaw;
+      const raw = new Promise((res, rej) => { resolveRaw = res; rejectRaw = rej; });
+      const entry = {
+        promise: raw,
+        limit: callLimit,
+        maxFiniteWanted: Number.isFinite(callLimit) ? callLimit : -1,
+        shared: false,
+      };
+      const cleanup = () => { if (inflightReads.get(key) === entry) inflightReads.delete(key); };
+      raw.then(cleanup, cleanup);
+      inflightReads.set(key, entry);
+      let callRes;
+      try {
+        callRes = d.readFile(file, callMaxBytes);
+      } catch (err) {
+        cleanup();
+        rejectRaw(err);
+        throw err; // 同步抛错不残留在途表
+      }
+      Promise.resolve(callRes).then(resolveRaw, rejectRaw);
+      return entry;
+    };
+    let failedLimit = -1;
+    let retries = 0;
+    let targetLimit = wantLimit;
+    for (;;) {
+      if (retries >= 2) {
+        return await d.readFile(file, Number.isFinite(wantLimit) ? wantLimit : undefined);
+      }
+      let entry = inflightReads.get(key);
+      if (entry) {
+        if (retries > 0 && entry.limit <= failedLimit) {
+          return await d.readFile(file, Number.isFinite(wantLimit) ? wantLimit : undefined);
+        }
+        entry.shared = true;
+        if (Number.isFinite(wantLimit) && wantLimit > entry.maxFiniteWanted) {
+          entry.maxFiniteWanted = wantLimit;
+        }
+      } else {
+        entry = startRead(targetLimit);
+      }
+      try {
+        const text = await entry.promise;
+        if (wantLimit < entry.limit && typeof text === 'string' && Buffer.byteLength(text, 'utf8') > wantLimit) {
+          throw Object.assign(new Error('文件超过读取上限'), { code: 'EFBIG' });
+        }
+        return text;
+      } catch (err) {
+        if (err?.code === 'EFBIG' && wantLimit > entry.limit) {
+          failedLimit = Math.max(failedLimit, entry.limit);
+          targetLimit = Number.isFinite(wantLimit) ? Math.max(wantLimit, entry.maxFiniteWanted) : Infinity;
+          retries += 1;
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  /**
    * 读清单的进程(命令清单两种、工具清单)的命令行层设置:PROBE_SETTINGS + extra + cleanupPeriodDays。
    * 每次起进程前现读命令行配置目录里的个人设置(cliConfigDir,与指纹读的同一个;带 CLAUDE_CONFIG_DIR 时是该目录下的,
    * 命令行清理的也是该目录下的记录,R229-10);文件不存在 → 30,读不出 → 36500(见 cleanupDaysFromText);
@@ -368,7 +439,7 @@ export function createNativeCatalog(overrides = {}) {
     const cfg = configDir();
     let days = CLEANUP_DAYS_MAX;
     if (!cfg.unsafe) {
-      try { days = cleanupDaysFromText(await d.readFile(cfg.settingsFile)); }
+      try { days = cleanupDaysFromText(await readFileCoalesced(cfg.settingsFile)); }
       catch (e) { days = e?.code === 'ENOENT' ? CLEANUP_DAYS_DEFAULT : CLEANUP_DAYS_MAX; }
     }
     return { ...PROBE_SETTINGS, ...extra, cleanupPeriodDays: days };
@@ -754,7 +825,7 @@ export function createNativeCatalog(overrides = {}) {
    */
   async function readJsonObject(file, maxBytes) {
     let text;
-    try { text = await d.readFile(file, maxBytes); } catch (e) {
+    try { text = await readFileCoalesced(file, maxBytes); } catch (e) {
       if (e?.code === 'ENOENT') return null;
       throw new CatalogError('STORE_UNREADABLE');
     }
@@ -1121,8 +1192,15 @@ export function createNativeCatalog(overrides = {}) {
     try { req = Promise.resolve(q.toggleMcpServer(name, enabled)); } catch (e) { req = Promise.reject(e); }
     req.then(() => { resp.done = true; resp.at = d.now(); }, (e) => { resp.done = true; resp.err = e ?? new Error(''); resp.at = d.now(); });
     for (;;) {
-      if (await storeAtTarget(ws, name, enabled, deadline - d.now())) return { ok: true };
-      if (gone()) return (await storeAtTarget(ws, name, enabled, readBudget(deadline))) ? { ok: true } : { ok: false, kind: 'exited' };
+      const left = deadline - d.now();
+      if (left <= 0) return { ok: false, kind: 'timeout' };
+      if (await storeAtTarget(ws, name, enabled, left)) return { ok: true };
+      if (d.now() >= deadline) return { ok: false, kind: 'timeout' };
+      if (gone()) {
+        if (await storeAtTarget(ws, name, enabled, readBudget(deadline))) return { ok: true };
+        if (d.now() >= deadline) return { ok: false, kind: 'timeout' };
+        return { ok: false, kind: 'exited' };
+      }
       if (resp.done && d.now() - resp.at >= (resp.err ? d.toggleErrGraceMs : d.toggleOkGraceMs)) {
         return resp.err ? { ok: false, kind: 'error', err: resp.err } : { ok: false, kind: 'unchanged' };
       }
@@ -1158,14 +1236,18 @@ export function createNativeCatalog(overrides = {}) {
    * 握手前退出 → CLI_UNAVAILABLE;握手后存档写好前退出 → PROBE_CLOSED 甲;到总时限 → 先关进程、等退出,最后回读决定成败。
    */
   async function toggleViaNeutral(job, after) {
+    if (d.now() >= job.deadline) throw toggleTimeoutError();
     const cli = safeResolveCli();
     if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
-    const run = launch({ cli, cwd: job.ws, settingSources: ['user', 'project', 'local'], settings: await probeSettings(), noMcp: true });
+    const settings = await probeSettings();
+    if (d.now() >= job.deadline) throw toggleTimeoutError();
+    const run = launch({ cli, cwd: job.ws, settingSources: ['user', 'project', 'local'], settings, noMcp: true });
     after.push(() => closeAndWait(run));
     let r;
     try {
       await awaitHandshake(run, job.deadline, d.toggleTimeoutMs);
-      r = await attemptToggle(run.q, { ...job, gone: () => run.ended || runExited(run) });
+      if (d.now() >= job.deadline) r = { ok: false, kind: 'timeout' };
+      else r = await attemptToggle(run.q, { ...job, gone: () => run.ended || runExited(run) });
     } catch (err) {
       if (err?.code !== 'CLI_TIMEOUT') throw err;
       r = { ok: false, kind: 'timeout' };
@@ -1202,6 +1284,7 @@ export function createNativeCatalog(overrides = {}) {
     let doneBy = null; // 执行成功的会话:收尾时改成新代数,不再重发
     // 存档已是目标状态 → 不发请求,直接收尾(运行中会话可能与存档不一致,照样同步)
     if (store.disabled.includes(name) === enabled) {
+      if (d.now() >= job.deadline) throw toggleTimeoutError();
       const entries = liveEntries({ sessionId, cwd: ws });
       const session = entries.find((e) => e?.idle && e.query); // 会话号对应的排第一
       let viaNeutral = !session;

@@ -10,6 +10,7 @@
 // 返回: string = 完整 body;null = 超限(调用方按"体积过大"处理,别当内容用)。
 // 默认上限 1MB 保持 provider-quota 既有行为;调用方按场景传自己的限值。
 import { promises as fsp, constants as fsConstants, openSync, fstatSync, readSync, closeSync } from 'node:fs';
+import path from 'node:path';
 
 export async function readCapped(res, maxBytes = 1_000_000) {
   const len = Number(res.headers.get('content-length'));
@@ -44,13 +45,29 @@ function checkCapArgs(maxBytes, st) {
   if (st.size > maxBytes) throw fileError('EFBIG');
 }
 
-export async function readRegularFileCapped(file, maxBytes) {
-  return (await readRegularFileCappedBuffer(file, maxBytes)).toString('utf-8');
+/**
+ * 纯词法路径归一(零磁盘 I/O,避免探测卡住的挂载点):
+ * - 非字符串、空串、含 NUL、Windows 扩展长度路径 `\\?\` 返回 null(跳过合并、直接透传底层);
+ * - 非根路径保留尾斜杠及末段 `.`/`..`(含 Windows `C:.` / `C:..`)目录语义,防止 POSIX `ENOTDIR` 与普通文件碰撞;
+ * - Windows 统一反斜杠并转小写,POSIX 保持大小写敏感。
+ */
+export function normalizeReadKey(file, platform = process.platform) {
+  if (typeof file !== 'string' || file === '' || file.includes('\0') || file.startsWith('\\\\?\\')) return null;
+  const isWin = platform === 'win32';
+  const pathMod = isWin ? path.win32 : path.posix;
+  const resolved = pathMod.resolve(file);
+  const isRoot = resolved === pathMod.parse(resolved).root;
+  const dirSemantic = isWin
+    ? /(?:[\\/]|(?:^|[\\/]|^[A-Za-z]:)\.\.?)$/.test(file)
+    : /(?:\/|(?:^|\/)\.\.?)$/.test(file);
+  let key = dirSemantic && !isRoot ? `${resolved}${pathMod.sep}` : resolved;
+  if (isWin) key = key.replace(/\//g, '\\').toLowerCase();
+  return key;
 }
 
-/** 同 readRegularFileCapped,返回原始字节(r249b:.mcp.json 名单按严格 UTF-8 解码,认出不是有效 UTF-8 的文件)。 */
-export async function readRegularFileCappedBuffer(file, maxBytes) {
-  checkCapArgs(maxBytes);
+const inflightReads = new Map(); // 词法归一路径 → { promise, limit, maxWanted, shared }
+
+async function doReadRegularFileCappedBuffer(file, maxBytes) {
   const fh = await fsp.open(file, OPEN_FLAGS);
   try {
     const st = await fh.stat();
@@ -68,6 +85,72 @@ export async function readRegularFileCappedBuffer(file, maxBytes) {
     if (total > maxBytes) throw fileError('EFBIG');
     return Buffer.concat(chunks, total);
   } finally { await fh.close(); }
+}
+
+/**
+ * 统一在途合并内核(r256 / R230-8):
+ * - 先校验 maxBytes,非法参数立即抛 TypeError 不入表;
+ * - 同路径在途异步读取合并为 1 次底层打开,settle 前置清理不缓存;
+ * - 大上限复用小上限抛 EFBIG 时按 maxWanted 一步升限(同步入表),并受 retries < 2 与小上限插队检测约束必终止。
+ */
+async function coalescedRead(file, maxBytes, { asBuffer }) {
+  checkCapArgs(maxBytes);
+  const key = normalizeReadKey(file, process.platform);
+  if (key === null) {
+    const buf = await doReadRegularFileCappedBuffer(file, maxBytes);
+    return asBuffer ? buf : buf.toString('utf-8');
+  }
+  const wantLimit = maxBytes;
+  let failedLimit = -1;
+  let retries = 0;
+  let targetLimit = wantLimit;
+  for (;;) {
+    if (retries >= 2) {
+      const buf = await doReadRegularFileCappedBuffer(file, wantLimit);
+      return asBuffer ? buf : buf.toString('utf-8');
+    }
+    let entry = inflightReads.get(key);
+    if (entry) {
+      if (retries > 0 && entry.limit <= failedLimit) {
+        const buf = await doReadRegularFileCappedBuffer(file, wantLimit);
+        return asBuffer ? buf : buf.toString('utf-8');
+      }
+      entry.shared = true;
+      if (wantLimit > entry.maxWanted) entry.maxWanted = wantLimit;
+    } else {
+      const limit = targetLimit;
+      let resolveRaw;
+      let rejectRaw;
+      const raw = new Promise((res, rej) => { resolveRaw = res; rejectRaw = rej; });
+      entry = { promise: raw, limit, maxWanted: limit, shared: false };
+      const cleanup = () => { if (inflightReads.get(key) === entry) inflightReads.delete(key); };
+      raw.then(cleanup, cleanup);
+      inflightReads.set(key, entry);
+      doReadRegularFileCappedBuffer(file, limit).then(resolveRaw, rejectRaw);
+    }
+    try {
+      const buf = await entry.promise;
+      if (wantLimit < entry.limit && buf.length > wantLimit) throw fileError('EFBIG');
+      return asBuffer ? (entry.shared ? Buffer.from(buf) : buf) : buf.toString('utf-8');
+    } catch (err) {
+      if (err?.code === 'EFBIG' && wantLimit > entry.limit) {
+        failedLimit = Math.max(failedLimit, entry.limit);
+        targetLimit = Math.max(wantLimit, entry.maxWanted);
+        retries += 1;
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+export function readRegularFileCapped(file, maxBytes) {
+  return coalescedRead(file, maxBytes, { asBuffer: false });
+}
+
+/** 同 readRegularFileCapped,返回原始字节(r249b:.mcp.json 名单按严格 UTF-8 解码,认出不是有效 UTF-8 的文件)。 */
+export function readRegularFileCappedBuffer(file, maxBytes) {
+  return coalescedRead(file, maxBytes, { asBuffer: true });
 }
 
 /** readRegularFileCapped 的同步版(调用方在同步代码里,如会话冷启动时的检查)。 */
