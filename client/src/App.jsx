@@ -244,7 +244,7 @@ import { modelFallbackNoticeOf } from './utils/modelFallback.js';
 import { ModelFallbackNotice } from './components/ModelFallbackNotice.jsx';
 import { isChatStartTimeoutResponse, isChatStartTimeoutEvent, makeChatStartTimeoutNotice, appendChatStartTimeoutNotice } from './utils/chatStartTimeout.js';
 import { notifyWaiting } from './utils/desktopNotify.js';
-import { BG_BANNER_DELAY_MS, backgroundTurnKey, dropStreamSnapshot, histSig, isCurrentStreamTurn, isStoppedSegment, nextAttachTry, nextReattachGuard, putStreamSnapshot, resolveStreamHistCutoff, shouldRefreshHist, shouldUpgradeReattachOnReplayComplete, shouldYieldOrphanSend, takeStreamSnapshot } from './utils/reattach.js';
+import { BG_BANNER_DELAY_MS, backgroundTurnKey, dropStreamSnapshot, hasOtherActivePaneStream, histSig, isCurrentStreamTurn, isStoppedSegment, nextAttachTry, nextReattachGuard, putStreamSnapshot, registerActivePaneStream, resolveStreamHistCutoff, shouldRefreshHist, shouldUpgradeReattachOnReplayComplete, shouldYieldOrphanSend, subscribeActivePaneStreams, takeStreamSnapshot } from './utils/reattach.js';
 import { dropStashedUserBubble, dropUserStash, migrateUserStash, pickStashableUserBubbles, stashUserBubbles, takePendingUserBubbles } from './utils/localUserStash.js';
 import { addRetained, applyRetained, cutTsOf, dropRetained, dropRetainedSince, listRetainedFor, makeRetainedEntry, migrateRetained, removeRetained, retainKindOf, retainedVersion, subscribeRetained } from './utils/retainedCopies.js';
 import { dropStaleUserEchoes } from './utils/userEcho.js';
@@ -4178,6 +4178,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // synchronously alongside every setIsStreaming call.
   const streamingRef = useRef(false);
   const updateStreaming = (v) => { streamingRef.current = v; setIsStreaming(v); };
+  // r270(R198-2PANE): 同页窗格活跃流令牌与注销句柄（切会话/卸载/转后台/流收尾均幂等注销）
+  const paneStreamTokenRef = useRef(null);
+  if (!paneStreamTokenRef.current) paneStreamTokenRef.current = Symbol('pane-stream');
+  const unregPaneStreamRef = useRef(null);
+  const releasePaneStreamReg = useCallback(() => {
+    const fn = unregPaneStreamRef.current;
+    unregPaneStreamRef.current = null;
+    if (fn) fn();
+  }, []);
   const [streamingText, setStreamingText] = useState('');
   const [streamingThinking, setStreamingThinking] = useState('');
   const [streamingModel, setStreamingModel] = useState(null);
@@ -4319,6 +4328,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 历史全空、只剩后台横幅」的根因(僵尸 SSE 让服务端 slot.attached 恒 true,新窗格 attach 吃 409)。
   // 不做任何 setState:卸载路径会调它,组件此时正在拆除。
   const detachStream = useCallback(() => {
+    releasePaneStreamReg();
     if (abortRef.current) { try { abortRef.current.abort(); } catch {} abortRef.current = null; }
     if (attachRetryTimerRef.current) { clearTimeout(attachRetryTimerRef.current); attachRetryTimerRef.current = null; }
     activeProcRef.current = null;
@@ -5809,6 +5819,28 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       ...(over && Number.isFinite(over.roundStartTs) ? { roundStartTs: over.roundStartTs } : {}),
     }));
     updateStreaming(true);
+    // r270(R198-2PANE): 登记本窗格正在消费该会话的流,防止同页另一窗格 auto-reattach 互踢
+    let myPaneStreamUnreg = null;
+    let myPaneStreamKey = null;
+    const unbindMyPaneStream = () => {
+      const fn = myPaneStreamUnreg;
+      myPaneStreamUnreg = null;
+      myPaneStreamKey = null;
+      if (fn) {
+        if (unregPaneStreamRef.current === fn) unregPaneStreamRef.current = null;
+        fn();
+      }
+    };
+    const bindPaneStream = (key) => {
+      unbindMyPaneStream();
+      releasePaneStreamReg();
+      if (!key) return;
+      const fn = registerActivePaneStream(key, paneStreamTokenRef.current);
+      myPaneStreamUnreg = fn;
+      myPaneStreamKey = key;
+      unregPaneStreamRef.current = fn;
+    };
+    bindPaneStream(sessionQueueKey);
     // I4:本次流的归属会话(draft 时是 draft-key,init 收到真 id 后会在下面升级)。
     setStreamOwner(sessionQueueKey);
     // 新回合开始必清上一次 /stop 的响应 ref:上轮 finally 若因异常没读到就清,陈旧 promise
@@ -6705,6 +6737,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // page refresh forgets the session even though it exists on disk.
           if (event.type === 'system' && event.subtype === 'init' && event.session_id) {
             streamSid = event.session_id; // 本次流归属的真 sid(draft 发起时在此确定)
+            if (isCurrentTurn() && streamingRef.current && myPaneStreamKey !== event.session_id) {
+              bindPaneStream(event.session_id);
+            }
             useStore.getState().clearSessionStopped?.(event.session_id); // draft 首发:真 sid 此刻才知道
             // R8-5:MCP server 有问题(needs-auth/failed 等此前静默不可用,用户只看到工具调不动)时提示。
             // 多个合并成一条;字段缺失/空数组纯函数内静默。r163:pending(正在连接)不算问题;
@@ -8435,6 +8470,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setLiveChatPid(null);
         // 状态推迟,但 ref 必须【同步】翻:队列排空、后续判据读的都是 ref。
         streamingRef.current = false;
+        unbindMyPaneStream();
       }
       // 每个更新都写成"还属于本回合本流才动"的守卫形式(updater 形式才在重放/重算时再判一次):
       // 低优先级提交可能被"落盘轮询期间开了新回合"越过,直接写死值会把新回合的直播状态抹掉。
@@ -8787,6 +8823,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         }
         // C1:收尾结束(含中途抛错)一律解锁;归零后 poll 的排队排空恢复接管。
         finalizeInFlightRef.current = Math.max(0, finalizeInFlightRef.current - 1);
+        unbindMyPaneStream(); // r270:兜底释放本流活跃登记(幂等)
         endFinalizing(); // r196
         untrackDelivery(userMessageUuid); // r216:这次发送到此结束(含任何出口),注销交付登记
         // R13:本端已不再消费任何运行 —— data-run-id 收回(迟到的本流事件不会再写它:
@@ -8906,19 +8943,26 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // Without this the user would only see the static "still working in background"
   // banner — exactly what they complained about.
   const reattachedPidRef = useRef(null);
+  const paneStreamWatchKey = selectedSession?.sessionId || sessionQueueKey;
+  const paneStreamWatchKeyRef = useRef(paneStreamWatchKey);
+  paneStreamWatchKeyRef.current = paneStreamWatchKey;
+  useEffect(() => subscribeActivePaneStreams((k) => {
+    if (!k || k === paneStreamWatchKeyRef.current) setAttachRetryNonce((n) => n + 1);
+  }), [paneStreamWatchKey]);
   useEffect(() => {
     // 判据全在 utils/reattach.js 的 nextReattachGuard(纯函数,与 reattach 流收尾那个
     // 复位点共用同一套规则,有单测)。要点:backgroundPid 为空【不等于】后台进程没了 ——
     // 本地正在流时 poll 恒写 null(见它的 `!streamingRef.current` 判据),流式期间清掉守卫
     // 会让"刚被别的视图接管"的本视图立刻回连反踢对方,两边 1.5s 一轮互踢不停。
     // 失败计数已按 pid 记(nextAttachTry),pid 变了自然归零,这里不必也不该动它。
+    const otherPaneStreaming = hasOtherActivePaneStream(paneStreamWatchKeyRef.current, paneStreamTokenRef.current);
     const { guard, reattach } = nextReattachGuard({
-      guard: reattachedPidRef.current, backgroundPid, streaming: streamingRef.current, backgroundTurn,
+      guard: reattachedPidRef.current, backgroundPid, streaming: streamingRef.current, backgroundTurn, otherPaneStreaming,
     });
     reattachedPidRef.current = guard;
     if (reattach) handleSendRef.current?.(null, { reattachPid: backgroundPid });
-    // attachRetryNonce:三振横幅上的「重试」按钮触发器。pid 不变时 setBackgroundPid 被
-    // Object.is 短路,只依赖 backgroundPid 的话 effect 永不重跑 = 按钮点了没反应。
+    // attachRetryNonce:三振横幅上的「重试」按钮与同页另一窗格释放活跃流时的触发器。pid 不变时
+    // setBackgroundPid 被 Object.is 短路,只依赖 backgroundPid 的话 effect 永不重跑。
     // backgroundTurn(r151c):同一进程开了新回合,pid 不变而回合身份变了 → effect 重跑、按回合判要不要接。
   }, [backgroundPid, backgroundTurn, attachRetryNonce]);
 
@@ -8931,6 +8975,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const handleBackgroundify = useCallback(() => {
     const pid = activeProcRef.current;
     if (!pid) return;
+    releasePaneStreamReg();
     reattachedPidRef.current = String(pid);
     backgroundedRef.current = true;
     if (abortRef.current) {

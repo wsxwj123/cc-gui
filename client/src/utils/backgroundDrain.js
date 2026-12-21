@@ -372,16 +372,7 @@ export function createBackgroundDrainer(deps = {}) {
     } finally { clearTimer(timer); timers.delete(timer); }
   }
 
-  async function accept(key, queueId, json, g) {
-    const pid = String(json.pid);
-    st().settleBgSend(key, queueId, { kind: 'accepted', pid });
-    try { onTurnAccepted?.(key, json, (text) => leaveNotice(key, text)); } catch {}
-    let fresh = null;
-    try { fresh = await fetchFresh(); } catch { return; } // 确认不了:保持在途(带 bgAcceptedPid),兜底超时移除
-    if (!live(g)) return;
-    const proc = agentsOf(fresh).find((p) => isChatProc(p) && String(p.pid) === pid);
-    if (proc?.sessionId && proc.sessionId !== key) { review(key, queueId, 'session-mismatch'); return; }
-    removeAccepted(key, queueId, pid);
+  function triggerDeliverQueued(key, pid) {
     // r223(接口 3.9.2):队首已被受理并移出(在途条目是交付器的挡板,移出之后才交得动)→ 其余可交付条目交给命令行。交付器自己
     // 按条件与先进先出判断;这一轮已结束时服务端回 no-active-turn,条目留本地待发,由下一次排空照常发出。pid 让交付器认出
     // 「这个进程是旧版命令行、不再交付」(第二批第 24 条)。
@@ -389,6 +380,22 @@ export function createBackgroundDrainer(deps = {}) {
       const deliver = st().deliverQueued;
       if (typeof deliver === 'function') void Promise.resolve(deliver(key, { turnActive: true, pid, rollbackBusy: () => isRollbackBusy(key) })).catch(() => {});
     } catch {}
+  }
+
+  async function accept(key, queueId, json, g) {
+    const pid = String(json.pid);
+    st().settleBgSend(key, queueId, { kind: 'accepted', pid });
+    try { onTurnAccepted?.(key, json, (text) => leaveNotice(key, text)); } catch {}
+    let fresh = null;
+    try { fresh = await fetchFresh(); } catch { return; } // 确认不了:保持在途(带 bgAcceptedPid),交由后续轮询核对
+    if (!live(g)) return;
+    const proc = agentsOf(fresh).find((p) => isChatProc(p) && String(p.pid) === pid);
+    // r270(R196-VERIFY):核对不到 pid 进程(或进程尚无 sessionId)时绝不盲删,保持 bg-sending 交由 followUp 核对
+    if (!proc) return;
+    if (proc.sessionId && proc.sessionId !== key) { review(key, queueId, 'session-mismatch'); return; }
+    if (proc.sessionId !== key) return;
+    removeAccepted(key, queueId, pid);
+    triggerDeliverQueued(key, pid);
   }
 
   async function deliver(key, queueId, body, phase, resends, g) {
@@ -503,10 +510,26 @@ export function createBackgroundDrainer(deps = {}) {
       track(key, item.queueId, (g) => queryStartTimedOut(key, item.queueId, body, g));
       return;
     }
+    if (!item.bgStartTimedOut && item.bgAcceptedPid) {
+      const pid = String(item.bgAcceptedPid);
+      const proc = items.find((p) => isChatProc(p) && String(p.pid) === pid);
+      if (proc) {
+        if (proc.sessionId && proc.sessionId !== key) { review(key, item.queueId, 'session-mismatch'); return; }
+        if (proc.sessionId === key) {
+          removeAccepted(key, item.queueId, pid);
+          triggerDeliverQueued(key, pid);
+          return;
+        }
+      }
+      // r270(R196-VERIFY):兜底超时仍核对不到匹配进程 → 转 delivery-unconfirmed 复核,绝不静默删除
+      if (t - Number(item.bgStartedAt || 0) >= fallbackTimeoutMs) {
+        review(key, item.queueId, 'delivery-unconfirmed');
+      }
+      return;
+    }
     // 兜底超时:BD 内存里没有对应在途、且标记已超过 fallbackTimeoutMs
     if (t - Number(item.bgStartedAt || 0) < fallbackTimeoutMs) return;
-    if (item.bgAcceptedPid) removeAccepted(key, item.queueId, String(item.bgAcceptedPid));
-    else review(key, item.queueId, 'interrupted');
+    review(key, item.queueId, 'interrupted');
   }
 
   function handleDraft(key, items) {
