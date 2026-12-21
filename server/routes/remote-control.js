@@ -1,12 +1,16 @@
 import { Router } from 'express';
-import { stat } from 'fs/promises';
-import { homedir } from 'os';
+import { randomBytes } from 'crypto';
+import { stat, mkdir, writeFile, chmod, unlink } from 'fs/promises';
+import { homedir, tmpdir } from 'os';
+import { join, resolve } from 'path';
 import { checkWorkspacePath } from '../utils/safe-path.js';
 import { trustOf, notTrustedBody } from '../services/workspace-trust.js';
 import { assertCliCwd } from '../services/launch-gate.js';
 import { claudeCommand } from '../utils/claude-resolver.js';
 import { getAvailableModels } from '../services/model-resolver.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
+import { mcpjsonLaunch } from '../services/mcpjson-approval.js';
+import { emptyMcpConfigSpec, writeBgHookSettings } from '../utils/bg-hook-settings.js';
 
 // node-pty 是本 server 唯一的原生模块,其 .node 二进制按「构建时的 Node ABI」编译。
 // 打包发布时(CI Node 20)编译进 bundle,但 app 运行时 spawn 的是用户机器上「任意版本」
@@ -29,8 +33,44 @@ export function loadPty() {
 
 const router = Router();
 const HOME = homedir();
+const RC_EMPTY_MCP_DIR = join(HOME, '.claude-gui');
 // Claude session ids are UUIDs.
 const UUID_RE = /^[0-9a-fA-F-]{36}$/;
+
+// r269(R249-17):POSIX shell 单引号转义,确保路径中的空格、单引号、$()、分号等不被解释。
+export function shellQuotePosix(s) {
+  return `'${String(s).replace(/'/g, "'\\''")}'`;
+}
+
+// r269(R249-17):按 mcpjsonLaunch 结果组装远程控制交互式 CLI 的 MCP 拦截参数。
+export function buildRemoteControlMcpArgs({ noMcp = false, off = [], emptyMcpFile = '', settingsFile = '' } = {}) {
+  if (noMcp === true && typeof emptyMcpFile === 'string' && emptyMcpFile) {
+    return ['--mcp-config', emptyMcpFile, '--strict-mcp-config'];
+  }
+  if (!noMcp && Array.isArray(off) && off.length > 0 && typeof settingsFile === 'string' && settingsFile) {
+    return ['--settings', settingsFile];
+  }
+  return [];
+}
+
+// r269(R249-17):为远程控制会话写出临时 disabledMcpjsonServers 设置文件(独占 0600,退出/失败时清理)。
+export async function writeRcDisabledMcpSettings(off, baseDir = join(tmpdir(), 'cgui-rc-mcp')) {
+  const list = Array.isArray(off) ? off.filter((x) => typeof x === 'string') : [];
+  const dir = resolve(baseDir);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, `rc-mcp-${process.pid}-${randomBytes(8).toString('hex')}.settings.json`);
+  const text = JSON.stringify({ disabledMcpjsonServers: list });
+  try {
+    await writeFile(file, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      await chmod(file, 0o600);
+    }
+  } catch (e) {
+    if (e?.code !== 'EEXIST') await unlink(file).catch(() => {});
+    throw e;
+  }
+  return file;
+}
 
 /**
  * Active remote-control sessions, keyed by sessionId.
@@ -54,7 +94,10 @@ const active = new Map();
 // the session jsonl, and since the in-memory Map is gone, re-activating the
 // same sessionId spawns a SECOND writer → corruption. Registered once.
 function killAll() {
-  for (const e of active.values()) { try { e.term.kill(); } catch {} }
+  for (const e of active.values()) {
+    try { e.term.kill(); } catch {}
+    e.cleanup?.();
+  }
   active.clear();
 }
 process.once('exit', killAll);
@@ -172,6 +215,33 @@ router.post('/remote-control', async (req, res) => {
     }
     assertCliCwd(dir); // r249a:起命令行的统一检查(上面已判定为原生信任)
     const pty = await loadPty();
+    // r269(R249-17):工作区 .mcp.json 名单读不全时复用持久化空 MCP 配置禁用全部 MCP;
+    // 有未批准/已拒绝名单时写临时 --settings 文件(disabledMcpjsonServers),退出或失败时清理。
+    const mj = await mcpjsonLaunch(dir);
+    let emptyMcpFile = '';
+    let tmpSettingsFile = '';
+    const cleanupTmpSettings = () => {
+      if (!tmpSettingsFile) return;
+      const f = tmpSettingsFile;
+      tmpSettingsFile = '';
+      unlink(f).catch(() => {});
+    };
+    try {
+      if (mj.noMcp) {
+        emptyMcpFile = await writeBgHookSettings(emptyMcpConfigSpec(RC_EMPTY_MCP_DIR));
+      } else if (mj.off.length > 0) {
+        tmpSettingsFile = await writeRcDisabledMcpSettings(mj.off);
+      }
+    } catch (e) {
+      cleanupTmpSettings();
+      throw Object.assign(new Error(`无法写入远程控制 MCP 拦截配置:${e.message}`), { status: 500 });
+    }
+    const mcpArgs = buildRemoteControlMcpArgs({
+      noMcp: mj.noMcp,
+      off: mj.off,
+      emptyMcpFile,
+      settingsFile: tmpSettingsFile,
+    });
     // 平台分支:此前恒用 `process.env.SHELL || '/bin/bash'` + `-lc`,Windows 上 SHELL 为空
     // → 落到不存在的 /bin/bash,pty.spawn 直接抛(ENOENT),手机远程控制在 Windows 主机上
     // 必坏(用户双端 dogfood 场景)。
@@ -180,25 +250,31 @@ router.post('/remote-control', async (req, res) => {
     //  · Windows:无 login shell 概念。用 resolver 找到的 claude 绝对路径直接 spawn(ConPTY
     //    不靠 login shell 补 PATH);.cmd/.bat 经 cmd.exe /c(claudeCommand 已封装)。
     let term;
-    if (process.platform === 'win32') {
-      const { file, args, opts } = claudeCommand(['--remote-control', '--resume', sessionId]);
-      // r110:verbatim 形态(cmd.exe /d /s /c "整行")下 node-pty 会对 string[] 二次加引号,把 " 变成 \" 让 cmd 认不得;
-      // node-pty 在 Windows 接受 string 作为原样命令行,故整条 join 后传字符串。.exe 形态仍传数组。
-      const ptyArgs = opts?.windowsVerbatimArguments ? args.join(' ') : args;
-      // node-pty 的 winpty 回退路径(Win10 build < 18309,无 ConPTY)把 file 当 lpApplicationName
-      // 用,不搜 PATH → 裸 `cmd.exe` 起不来,必须给绝对路径。claudeCommand 给的 file 已是绝对路径:经 cmd.exe 时为
-      // cmdExePath()(utils/win-cmd.js,r249a 起),.exe 形态为解析出的命令行路径。原先把裸名 cmd.exe 换成
-      // %SystemRoot%\System32\cmd.exe 的分支因此不再命中,已删(r249a 安全复审建议 4)。
-      term = pty.spawn(file, ptyArgs, { name: 'xterm-color', cols: 100, rows: 30, cwd: dir, env: rcEnv });
-    } else {
-      const shell = process.env.SHELL || '/bin/bash';
-      // sessionId 已 UUID 校验,插值安全;cwd 走 pty option(不插值)。
-      term = pty.spawn(shell, ['-lc', `claude --remote-control --resume ${sessionId}`], {
-        name: 'xterm-color', cols: 100, rows: 30, cwd: dir, env: rcEnv,
-      });
+    try {
+      if (process.platform === 'win32') {
+        const { file, args, opts } = claudeCommand(['--remote-control', '--resume', sessionId, ...mcpArgs]);
+        // r110:verbatim 形态(cmd.exe /d /s /c "整行")下 node-pty 会对 string[] 二次加引号,把 " 变成 \" 让 cmd 认不得;
+        // node-pty 在 Windows 接受 string 作为原样命令行,故整条 join 后传字符串。.exe 形态仍传数组。
+        const ptyArgs = opts?.windowsVerbatimArguments ? args.join(' ') : args;
+        // node-pty 的 winpty 回退路径(Win10 build < 18309,无 ConPTY)把 file 当 lpApplicationName
+        // 用,不搜 PATH → 裸 `cmd.exe` 起不来,必须给绝对路径。claudeCommand 给的 file 已是绝对路径:经 cmd.exe 时为
+        // cmdExePath()(utils/win-cmd.js,r249a 起),.exe 形态为解析出的命令行路径。原先把裸名 cmd.exe 换成
+        // %SystemRoot%\System32\cmd.exe 的分支因此不再命中,已删(r249a 安全复审建议 4)。
+        term = pty.spawn(file, ptyArgs, { name: 'xterm-color', cols: 100, rows: 30, cwd: dir, env: rcEnv });
+      } else {
+        const shell = process.env.SHELL || '/bin/bash';
+        // 参数统一经 shellQuotePosix 安全单引号转义后拼接进 -lc 命令行;cwd 走 pty option(不插值)。
+        const cmd = ['claude', '--remote-control', '--resume', sessionId, ...mcpArgs].map(shellQuotePosix).join(' ');
+        term = pty.spawn(shell, ['-lc', cmd], {
+          name: 'xterm-color', cols: 100, rows: 30, cwd: dir, env: rcEnv,
+        });
+      }
+    } catch (spawnErr) {
+      cleanupTmpSettings();
+      throw spawnErr;
     }
 
-    const entry = { term, startedAt: Date.now(), cwd: dir };
+    const entry = { term, startedAt: Date.now(), cwd: dir, cleanup: cleanupTmpSettings };
     active.set(sessionId, entry);
 
     // Drain output so the pty buffer never blocks; we don't render it anywhere.
@@ -219,6 +295,7 @@ router.post('/remote-control', async (req, res) => {
         failures.set(sessionId, 'RC_TRUST_UNVERIFIABLE:命令行仍在询问是否信任此文件夹，远程控制未开启。请先在终端里进入该文件夹运行 claude 并确认信任。');
         try { term.kill(); } catch {}
         active.delete(sessionId);
+        cleanupTmpSettings();
         return;
       }
       const failure = rcFailureIn(head);
@@ -227,8 +304,12 @@ router.post('/remote-control', async (req, res) => {
       failures.set(sessionId, failure);
       try { term.kill(); } catch {}
       active.delete(sessionId);
+      cleanupTmpSettings();
     });
-    term.onExit(() => { active.delete(sessionId); });
+    term.onExit(() => {
+      active.delete(sessionId);
+      cleanupTmpSettings();
+    });
 
     res.json({ ok: true, sessionId, ...statusOf(sessionId) });
   } catch (err) {
@@ -245,6 +326,7 @@ router.post('/remote-control/stop', (req, res) => {
     if (e) {
       try { e.term.kill(); } catch {}
       active.delete(sessionId);
+      e.cleanup?.();
     }
     res.json({ ok: true, sessionId, active: false });
   } catch (err) {
