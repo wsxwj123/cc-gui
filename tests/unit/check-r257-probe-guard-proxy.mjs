@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { connect as netConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -95,10 +96,31 @@ app.use(express.json({ limit: '2mb' }));
 app.use('/api', imageRouter);
 
 let proxyHits = [];
-const proxyServer = createServer((req, res) => {
-  proxyHits.push({ url: req.url, auth: req.headers.authorization || '', xkey: req.headers['x-api-key'] || '' });
+// 假上游:真正提供 /v1/models JSON,监听独立端口
+const fakeUpstream = createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ data: [{ id: 'proxied-model-1' }, { id: 'proxied-model-2' }] }));
+});
+await new Promise((r) => { fakeUpstream.listen(0, '127.0.0.1', () => r()); });
+const REAL_UP_PORT = fakeUpstream.address().port;
+
+// 假代理:同时支持 HTTP 明文代理与 undici@^7 ProxyAgent 默认发起的 HTTP CONNECT 隧道;
+// 将不可直连的 DEAD_PORT 目标经代理桥接到 fakeUpstream,从而既证"直连必败"又证"经代理必通"
+const proxyServer = createServer((req, res) => {
+  proxyHits.push({ mode: 'http', url: req.url });
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ data: [{ id: 'proxied-model-1' }, { id: 'proxied-model-2' }] }));
+});
+proxyServer.on('connect', (req, clientSock, head) => {
+  proxyHits.push({ mode: 'connect', url: req.url });
+  const upSock = netConnect(REAL_UP_PORT, '127.0.0.1', () => {
+    clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    if (head && head.length) upSock.write(head);
+    upSock.pipe(clientSock);
+    clientSock.pipe(upSock);
+  });
+  upSock.on('error', () => { try { clientSock.destroy(); } catch {} });
+  clientSock.on('error', () => { try { upSock.destroy(); } catch {} });
 });
 
 const apiServer = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
@@ -135,7 +157,7 @@ try {
   assert.equal(r1.status, 200, `R181-2: openai 表单态应经代理成功, 实得 ${r1.status} ${r1.text}`);
   assert.deepEqual(r1.json?.models, ['proxied-model-1', 'proxied-model-2']);
   assert.ok(proxyHits.length >= 1, 'R181-2: openai 请求确实打到了代理服务器');
-  assert.ok(proxyHits.some((h) => h.url.includes(`/v1/models`)), 'R181-2: 代理收到完整上游目标 URL');
+  assert.ok(proxyHits.some((h) => String(h.url).includes(String(DEAD_PORT))), 'R181-2: 代理收到目标上游端口');
 
   // 3.2 表单态 chat 协议带 proxyUrl → 同样经代理成功
   proxyHits = [];
@@ -157,6 +179,7 @@ try {
     apiKey: 'sk-r257-saved-secret',
     model: 'gemini-3-pro-image',
     proxyUrl: PROXY_URL,
+    savePath: TMP_HOME,
   });
   assert.equal(saved.status, 200, `保存测试 provider 失败: ${saved.text}`);
   const savedId = saved.json?.provider?.id || saved.json?.id;
@@ -173,6 +196,7 @@ try {
 } finally {
   await new Promise((r) => apiServer.close(r));
   await new Promise((r) => proxyServer.close(r));
+  await new Promise((r) => fakeUpstream.close(r));
   rmSync(TMP_HOME, { recursive: true, force: true });
 }
 
