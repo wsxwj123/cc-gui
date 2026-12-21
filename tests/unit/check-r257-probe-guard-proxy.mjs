@@ -96,8 +96,10 @@ app.use(express.json({ limit: '2mb' }));
 app.use('/api', imageRouter);
 
 let proxyHits = [];
+let upstreamHits = 0;
 // 假上游:真正提供 /v1/models JSON,监听独立端口
 const fakeUpstream = createServer((req, res) => {
+  upstreamHits += 1;
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ data: [{ id: 'proxied-model-1' }, { id: 'proxied-model-2' }] }));
 });
@@ -159,8 +161,8 @@ try {
   assert.ok(proxyHits.length >= 1, 'R181-2: openai 请求确实打到了代理服务器');
   assert.ok(proxyHits.some((h) => String(h.url).includes(String(DEAD_PORT))), 'R181-2: 代理收到目标上游端口');
 
-  // 3.2 表单态 chat 协议带 proxyUrl → 同样经代理成功
-  proxyHits = [];
+  // 3.2 表单态 chat 协议带 proxyUrl → 同样经代理(或复用已建代理隧道)成功到达假上游
+  const before2 = upstreamHits;
   const r2 = await postJson('/api/image-providers/fetch-models', {
     baseURL: UPSTREAM_BASE,
     apiKey: 'sk-r257-chat-key',
@@ -169,7 +171,7 @@ try {
   });
   assert.equal(r2.status, 200, `R181-2: chat 表单态应经代理成功, 实得 ${r2.status} ${r2.text}`);
   assert.deepEqual(r2.json?.models, ['proxied-model-1', 'proxied-model-2']);
-  assert.ok(proxyHits.length >= 1, 'R181-2: chat 请求确实打到了代理服务器');
+  assert.ok(upstreamHits > before2, 'R181-2: chat 请求经代理隧道到达假上游');
 
   // 3.3 已保存带 proxyUrl 的 gemini provider,借用 Key 且表单临时切到 openai → 走已保存代理
   const saved = await postJson('/api/image-providers', {
@@ -184,14 +186,14 @@ try {
   assert.equal(saved.status, 200, `保存测试 provider 失败: ${saved.text}`);
   const savedId = saved.json?.provider?.id || saved.json?.id;
   assert.ok(savedId, `未返回已保存 provider id: ${saved.text}`);
-  proxyHits = [];
+  const before3 = upstreamHits;
   const r3 = await postJson('/api/image-providers/fetch-models', {
     id: savedId,
     protocol: 'openai',
   });
   assert.equal(r3.status, 200, `R181-2: 借用态切 openai 应走已保存代理, 实得 ${r3.status} ${r3.text}`);
   assert.deepEqual(r3.json?.models, ['proxied-model-1', 'proxied-model-2']);
-  assert.ok(proxyHits.length >= 1, 'R181-2: 借用态确实走了已保存代理');
+  assert.ok(upstreamHits > before3, 'R181-2: 借用态确实经已保存代理隧道到达假上游');
   assert.ok(!r3.text.includes('sk-r257-saved-secret'), 'R181-2: 响应不泄露已保存密钥');
 } finally {
   await new Promise((r) => apiServer.close(r));
