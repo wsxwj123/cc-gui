@@ -430,7 +430,7 @@ async function saveGoneMemory(stateFile, goneMemory) {
     const payload = JSON.stringify({ version: STATE_VERSION, entries });
     await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     if (process.platform !== 'win32') {
-      await chmod(tmpPath, 0o600);
+      await chmod(tmpPath, 0o600).catch(() => {});
     }
     if (!(await isWritableStateTarget(stateFile))) {
       await unlink(tmpPath).catch(() => {});
@@ -470,9 +470,10 @@ export function scheduleHistoryBackupSweeps(root, plan, opts = {}) {
       if (stateFile && !stateLoaded) {
         stateLoaded = true;
         await loadGoneMemory(stateFile, goneMemory);
+        if (stopped) return;
       }
       await runHistoryBackupSweep(root, goneMemory, kind);
-      if (stateFile) {
+      if (stateFile && !stopped) {
         await saveGoneMemory(stateFile, goneMemory);
       }
     } catch { /* 已在内部打过日志 */ } finally { running = false; }
