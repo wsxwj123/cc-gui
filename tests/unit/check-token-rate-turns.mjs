@@ -68,6 +68,13 @@ check('B1 App 流闭包维护 streamOwnUuids,rememberTurnRate 不再展开 round
     /if \(finalTokensPerSec && \(!reattachPid \|\| resultDurationMs\)\) \{\s*\n\s*rememberTurnRate\(\[finalTurnUuid, \.\.\.streamOwnUuids\], finalTokensPerSec\);/,
     'rememberTurnRate 只写 [finalTurnUuid, ...streamOwnUuids];reattach 未拿到真实 resultDurationMs 时不写缓存',
   );
+  // R251-2 / R253: 消费 turn_metrics 伴随事件且无 turn_metrics 时优先 duration_ms（与磁盘 turn_duration 同源）
+  assert.match(app, /event\.type === 'turn_metrics' && event\.turnMetrics/, '应消费服务端 turn_metrics 伴随事件');
+  assert.match(
+    app,
+    /if \(typeof event\.duration_ms === 'number' && event\.duration_ms > 0\)\s*\{\s*\n\s*resultDurationMs = event\.duration_ms;\s*\n\s*\}\s*else if \(typeof event\.duration_api_ms === 'number' && event\.duration_api_ms > 0\)/,
+    'R251-2: 无 turn_metrics 回落耗时须优先 event.duration_ms 再 event.duration_api_ms',
+  );
 });
 
 // ── C. 真 session-reader(临时 HOME)────────────────────────────────
@@ -152,6 +159,54 @@ await checkAsync('C3 tool_result 记录不更新 lastPromptTsMs(新回合推算�
   assert.equal(turns.length, 2, 'goal 附件切开两个回合');
   assert.equal(turns[1].durationMs, 40000, '第二回合起点取最近一次真实提问 10:00:00 → 40000ms(若被 10:00:30 的工具结果污染会是 10000ms)');
   assert.equal(turns[0].durationMs, 2000, '第一回合估算 10:00:00→10:00:02 不受影响');
+});
+
+await checkAsync('C4a R251-1: 空助手回合被丢弃后，后续 turn_duration 不得累加到上一有效回合', async () => {
+  const sid = 'r251-empty-assistant';
+  write(sid, [
+    user(sid, 'u1', '2026-12-20T10:00:00.000Z', '第一问'),
+    assistant(sid, 'a1', '2026-12-20T10:00:01.000Z', '答一', 100),
+    sysDur(sid, '2026-12-20T10:00:02.000Z', 1000),
+    user(sid, 'u2', '2026-12-20T10:00:10.000Z', '第二问'),
+    assistant(sid, 'a2-empty', '2026-12-20T10:00:11.000Z', '', 0, []), // 无正文、无思考、无工具调用
+    user(sid, 'u3', '2026-12-20T10:00:15.000Z', '第三问'),
+    sysDur(sid, '2026-12-20T10:00:20.000Z', 4500),
+  ]);
+  const { messages } = await getSessionMessages(sid, HASH);
+  const turns = messages.filter((m) => m.type === 'turn');
+  assert.equal(turns.length, 1, '仅有一个有效回合');
+  assert.equal(turns[0].durationMs, 1000, '第一回合保持 1000ms，不得被误累加为 5500ms');
+});
+
+await checkAsync('C4b R251-1: 连续两次无助手回复的新用户提问后，turn_duration 不得累加到更早回合', async () => {
+  const sid = 'r251-double-unanswered';
+  write(sid, [
+    user(sid, 'u1', '2026-12-20T10:00:00.000Z', '第一问'),
+    assistant(sid, 'a1', '2026-12-20T10:00:01.000Z', '答一', 100),
+    sysDur(sid, '2026-12-20T10:00:02.000Z', 1000),
+    user(sid, 'u2', '2026-12-20T10:00:10.000Z', '第二问（无回复）'),
+    user(sid, 'u3', '2026-12-20T10:00:15.000Z', '第三问'),
+    sysDur(sid, '2026-12-20T10:00:20.000Z', 4500),
+  ]);
+  const { messages } = await getSessionMessages(sid, HASH);
+  const turns = messages.filter((m) => m.type === 'turn');
+  assert.equal(turns.length, 1, '仅有一个有效回合');
+  assert.equal(turns[0].durationMs, 1000, '第一回合保持 1000ms，不得被误累加为 5500ms');
+});
+
+await checkAsync('C4c R251-1: compact 压缩分隔后的 turn_duration 不得累加到压缩前回合', async () => {
+  const sid = 'r251-compact-sep';
+  write(sid, [
+    user(sid, 'u1', '2026-12-20T10:00:00.000Z', '第一问'),
+    assistant(sid, 'a1', '2026-12-20T10:00:01.000Z', '答一', 100),
+    sysDur(sid, '2026-12-20T10:00:02.000Z', 1000),
+    { ...base(sid), type: 'user', uuid: 'cmp1', isCompactSummary: true, timestamp: '2026-12-20T10:00:05.000Z', message: { role: 'user', content: 'summary' } },
+    sysDur(sid, '2026-12-20T10:00:09.000Z', 3000),
+  ]);
+  const { messages } = await getSessionMessages(sid, HASH);
+  const turns = messages.filter((m) => m.type === 'turn');
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].durationMs, 1000, '压缩后的耗时不得累加到压缩前回合');
 });
 
 try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ }
