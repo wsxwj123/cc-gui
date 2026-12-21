@@ -15,7 +15,7 @@ import {
   workflowSnapshotPath, projectWorkflowSnapshot,
 } from '../utils/workflow-progress.js';
 import { dropPendingForSession } from './permissions.js';
-import { bgHookSettings, writeBgHookSettings, hooksOffReason } from '../utils/bg-hook-settings.js';
+import { bgHookSettings, writeBgHookSettings, emptyMcpConfigSpec, hooksOffReason } from '../utils/bg-hook-settings.js';
 import { mcpjsonLaunch } from '../services/mcpjson-approval.js'; // r249b
 import { readAgents, ownProbePids, invalidateCatalog } from '../services/native-catalog.js';
 
@@ -580,22 +580,24 @@ router.post('/agents/background/dispatch', async (req, res) => {
   // model 过白名单:Windows cmd.exe /c 下无空格+含 & 的 model 会被当命令分隔执行(RCE 绕权限)。
   // 注:--bg 要求 prompt 走位置参数无法改 stdin,现实 prompt 多含空格会被 libuv 引用;model 是干净活口。
   const safeModel = safeModelArg(model);
-  const args = ['--bg', prompt.trim(), '--permission-mode', mode];
   const modelArgs = safeModel ? ['--model', safeModel] : [];
   // 长度门只对"这次真的经 cmd.exe 起进程"的装法生效(.cmd/.bat),判据与量法都收在
   // winCmdLineBudget 里:量的是引号展开后交给 CreateProcess 的那条命令行,不是 prompt 原长。
   // 直执行的 .exe / 无扩展名 shim 走 CreateProcess(上限 32767 且超限显式报错)(r111 沿用
   // 口径,未在 Windows 真机复验),不设门。
-  // 量的是**最终**那条 argv:--settings 的文件名由配置内容算出(bgHookSettings 是纯计算),
-  // 可以先入账再落文件 —— 被拒时不留孤儿 settings 文件。端口取服务端真实监听端口。
+  // 量的是**最终**那条 argv:--settings 与空 --mcp-config 的文件名均由配置内容纯计算得出,
+  // 可以先入账再落文件 —— 被拒时不留孤儿文件。端口取服务端真实监听端口。
   // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器名并进同一个设置文件(disabledMcpjsonServers),后台代理里不起
   const { off: mcpjsonOff, noMcp: mcpjsonNoMcp } = await mcpjsonLaunch(dir);
   const hookSettings = bgHookSettings({ mode, port: req.socket?.localPort, waitMs: process.env.CGUI_HOOK_TIMEOUT_MS, dir: BG_HOOK_DIR, disabledMcpjsonServers: mcpjsonOff, ...bgHookRunner() });
   const hookArgs = ['--settings', hookSettings.file];
-  // r249b:名单读不全(某份 .mcp.json 超过上限或读取出错)→ 不起任何 MCP 服务器(空配置 + 只认它)。先推入再量长度,
-  // 这两个参数也算进经 cmd.exe 的命令行长度(安全审计建议 4)
-  if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config');
-  const budget = winCmdLineBudget(resolveClaude()?.path || '', [...args, ...hookArgs, ...modelArgs]);
+  // r260(R249-16):名单读不全(某份 .mcp.json 超过上限或读取出错)→ 用持久化空 MCP 配置文件替代内联 JSON
+  // (路径不以 '{' 开头,绕开 Windows jsonArgsToTempFiles 替换与派发进程退出早删);
+  // 所有选项置于 prompt 之前,且 --strict-mcp-config 紧跟在变长选项 --mcp-config <file> 之后,防止吞掉后续参数或 prompt。
+  const emptyMcpSpec = mcpjsonNoMcp ? emptyMcpConfigSpec(BG_HOOK_DIR) : null;
+  const mcpArgs = emptyMcpSpec ? ['--mcp-config', emptyMcpSpec.file, '--strict-mcp-config'] : [];
+  const plannedArgs = ['--bg', ...mcpArgs, '--permission-mode', mode, ...hookArgs, ...modelArgs, prompt.trim()];
+  const budget = winCmdLineBudget(resolveClaude()?.path || '', plannedArgs);
   if (budget.over) {
     return res.status(400).json({ error: `Windows 上后台代理的提示词经 cmd.exe 传递,展开后的命令行 ${budget.length} 字符(原文 ${prompt.trim().length} 字符),超过上限 ${budget.limit};请缩短提示词或改用会话内发送` });
   }
@@ -613,11 +615,17 @@ router.post('/agents/background/dispatch', async (req, res) => {
       return res.status(409).json({ error: `无法确认钩子会运行(${off}):「接受编辑」档的删除确认靠钩子,已取消派发;请改用「逐步确认」档,或在设置里打开钩子后重试` });
     }
   }
-  // 挂不上钩子就不派:「逐步确认」「规划」档没有应答通道 = 代理必然卡在授权等待永不返回;
-  // 「接受编辑」档的删除会不问就执行。都不能"降级"成没有钩子。
+  // 挂不上钩子或写不出空 MCP 配置就不派:「逐步确认」「规划」档没有应答通道 = 代理必然卡在授权等待永不返回;
+  // 「接受编辑」档的删除会不问就执行;名单读不全时缺少空 MCP 配置会放开全部 MCP。都不能降级启动。
+  const args = ['--bg'];
+  if (emptyMcpSpec) {
+    try { args.push('--mcp-config', await writeBgHookSettings(emptyMcpSpec), '--strict-mcp-config'); }
+    catch (e) { return res.status(500).json({ error: `无法写入空 MCP 配置(${e.message});已取消派发` }); }
+  }
+  args.push('--permission-mode', mode);
   try { args.push('--settings', await writeBgHookSettings(hookSettings)); }
   catch (e) { return res.status(500).json({ error: `无法写入授权 hook 配置(${e.message});已取消派发` }); }
-  args.push(...modelArgs);
+  args.push(...modelArgs, prompt.trim());
   const dispatchedAt = Date.now();
   try {
     const proc = claudeSpawn(args, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv() });
