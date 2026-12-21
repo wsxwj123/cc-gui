@@ -413,7 +413,15 @@ export function createNativeCatalog(overrides = {}) {
   const pluginLimiter = makeLimiter(d.pluginMax, d.queueMax, d.now);
   // 停用 / 启用共用一条写队列(并发 1):命令行配置 .claude.json 是所有工作区共用的一个文件(方案 1.3)
   const writeLimiter = makeLimiter(1, d.toggleQueueMax, d.now);
-  const ownPids = new Set();
+  const ownPids = new Map(); // pid → Symbol token(按归属校验移除,避免旧清理定时误删新进程登记)
+  const registerOwnPid = (pid) => {
+    const token = Symbol('own-pid');
+    ownPids.set(pid, token);
+    return token;
+  };
+  const removeOwnPid = (pid, token) => {
+    if (ownPids.get(pid) === token) ownPids.delete(pid);
+  };
   const readFileCoalesced = createCoalescedReader((file, maxBytes) => d.readFile(file, maxBytes), () => d.platform);
   const catalog = new Map(); // 工作区(或中立目录)→ { value, at, fp, inflight }
   const toolsCache = new Map(); // `${工作区}\0${服务器}` → { value, at, expired }
@@ -494,33 +502,39 @@ export function createNativeCatalog(overrides = {}) {
     return actualStart !== null && actualStart > spawnedAt + PID_REUSE_SLACK_MS;
   }
 
-  /** 进程号:确认退出或 PID 被复用后从 ownPids 移除;关闭 closeGraceMs 后仍在且未复用 → 杀进程树(已杀过的不再杀)。 */
-  function watchExit(pid, alreadyKilled = false, { spawnedAt = null, run = null } = {}) {
+  /** 进程号:确认退出或 PID 被复用后按归属 token 从 ownPids 移除;关闭 closeGraceMs 后仍在且未复用 → 杀进程树(已杀过的不再杀)。 */
+  function watchExit(pid, alreadyKilled = false, { spawnedAt = null, run = null, token = run?.pidToken } = {}) {
     const t0 = d.now();
     const wall0 = Date.now();
     let killed = alreadyKilled;
     const tick = async () => {
-      if (run?.pidReused || !d.alive(pid)) { ownPids.delete(pid); return; }
-      if (await isPidReused(pid, spawnedAt)) {
-        if (run) run.pidReused = true;
-        ownPids.delete(pid);
-        return;
+      try {
+        if (token && ownPids.has(pid) && ownPids.get(pid) !== token) return;
+        if (run?.pidReused || !d.alive(pid)) { removeOwnPid(pid, token); return; }
+        if (await isPidReused(pid, spawnedAt)) {
+          if (run) run.pidReused = true;
+          removeOwnPid(pid, token);
+          return;
+        }
+        if (token && ownPids.has(pid) && ownPids.get(pid) !== token) return;
+        if (!d.alive(pid)) { removeOwnPid(pid, token); return; }
+        const age = Math.max(d.now() - t0, Date.now() - wall0);
+        if (!killed && age >= d.closeGraceMs) {
+          killed = true;
+          d.killTree(pid);
+          if (!d.alive(pid)) { removeOwnPid(pid, token); return; }
+        }
+        if (age >= d.closeGraceMs + 10000) { removeOwnPid(pid, token); return; }
+        setTimeout(tick, 200).unref?.();
+      } catch {
+        removeOwnPid(pid, token);
       }
-      if (!d.alive(pid)) { ownPids.delete(pid); return; }
-      const age = Math.max(d.now() - t0, Date.now() - wall0);
-      if (!killed && age >= d.closeGraceMs) {
-        killed = true;
-        d.killTree(pid);
-        if (!d.alive(pid)) { ownPids.delete(pid); return; }
-      }
-      if (age >= d.closeGraceMs + 10000) { ownPids.delete(pid); return; }
-      setTimeout(tick, 200).unref?.();
     };
     setTimeout(tick, 200).unref?.();
   }
 
   function launch({ cli, cwd, settingSources, settings, noMcp }) {
-    const run = { q: null, pid: null, spawnedAt: null, pidReused: false, ended: false, closing: false, endInput: () => {}, exited: null };
+    const run = { q: null, pid: null, pidToken: null, spawnedAt: null, pidReused: false, ended: false, closing: false, endInput: () => {}, exited: null };
     let markExited;
     run.exited = new Promise((resolve) => { markExited = resolve; });
     const inputEnded = new Promise((resolve) => { run.endInput = resolve; });
@@ -538,15 +552,20 @@ export function createNativeCatalog(overrides = {}) {
         if (!Number.isSafeInteger(pid) || pid <= 0) return;
         run.pid = pid;
         run.spawnedAt = d.now();
-        ownPids.add(pid);
+        const token = registerOwnPid(pid);
+        run.pidToken = token;
         if (run.closing) {
           // 关闭之后才起来的(延迟起进程)先校验未复用再结束
           void (async () => {
-            if (run.pidReused || !d.alive(pid)) { ownPids.delete(pid); return; }
-            if (await isPidReused(pid, run.spawnedAt)) { run.pidReused = true; ownPids.delete(pid); return; }
-            if (!d.alive(pid)) { ownPids.delete(pid); return; }
-            d.killTree(pid);
-            watchExit(pid, true, { spawnedAt: run.spawnedAt, run });
+            try {
+              if (run.pidReused || !d.alive(pid)) { removeOwnPid(pid, token); return; }
+              if (await isPidReused(pid, run.spawnedAt)) { run.pidReused = true; removeOwnPid(pid, token); return; }
+              if (!d.alive(pid)) { removeOwnPid(pid, token); return; }
+              d.killTree(pid);
+              watchExit(pid, true, { spawnedAt: run.spawnedAt, run, token });
+            } catch {
+              removeOwnPid(pid, token);
+            }
           })();
         }
       },
@@ -572,24 +591,27 @@ export function createNativeCatalog(overrides = {}) {
     run.closing = true;
     const pid = run.pid;
     const spawnedAt = run.spawnedAt;
+    const token = run.pidToken;
     if (treeFirst && pid) {
       void (async () => {
         try {
           if (!run.pidReused && d.alive(pid)) {
             if (await isPidReused(pid, spawnedAt)) {
               run.pidReused = true;
-              ownPids.delete(pid);
+              removeOwnPid(pid, token);
               return;
             }
             if (d.alive(pid)) {
               d.killTree(pid);
-              watchExit(pid, true, { spawnedAt, run });
+              watchExit(pid, true, { spawnedAt, run, token });
             } else {
-              ownPids.delete(pid);
+              removeOwnPid(pid, token);
             }
           } else {
-            ownPids.delete(pid);
+            removeOwnPid(pid, token);
           }
+        } catch {
+          removeOwnPid(pid, token);
         } finally {
           try { run.endInput(); } catch { /* 忽略 */ }
           try { run.q?.close(); } catch { /* 已关 */ }
@@ -599,7 +621,7 @@ export function createNativeCatalog(overrides = {}) {
     }
     try { run.endInput(); } catch { /* 忽略 */ }
     try { run.q?.close(); } catch { /* 已关 */ }
-    if (pid) watchExit(pid, false, { spawnedAt, run });
+    if (pid) watchExit(pid, false, { spawnedAt, run, token });
   }
 
   /** 等启动握手。握手前进程退出 / 起不来 → CLI_UNAVAILABLE(定稿补充 1);到总时限 → CLI_TIMEOUT。 */
@@ -1192,16 +1214,19 @@ export function createNativeCatalog(overrides = {}) {
     return new Promise((resolve) => {
       let child = null;
       let timedOut = false;
+      let finished = false;
       let timer = null;
       let spawnedAt = null;
+      let pidToken = null;
       try {
         child = d.execFile(cli, pluginDetailsArgs(name), {
           cwd, shell: false, windowsHide: true, env: d.env(), encoding: 'utf8', maxBuffer: 2 * 1024 * 1024,
         }, (error, stdout, stderr) => {
+          finished = true;
           clearTimeout(timer);
           if (child?.pid) {
-            if (timedOut) watchExit(child.pid, true, { spawnedAt });
-            else ownPids.delete(child.pid);
+            if (timedOut) watchExit(child.pid, true, { spawnedAt, token: pidToken });
+            else removeOwnPid(child.pid, pidToken);
           }
           resolve({ error, stdout: String(stdout || ''), stderr: String(stderr || ''), timedOut });
         });
@@ -1209,22 +1234,31 @@ export function createNativeCatalog(overrides = {}) {
         resolve({ error, stdout: '', stderr: '', timedOut: false, spawnThrew: true });
         return;
       }
-      if (child?.pid) {
+      if (child?.pid && !finished) {
         spawnedAt = d.now();
-        ownPids.add(child.pid);
+        pidToken = registerOwnPid(child.pid);
       }
       try { child?.stdin?.end(); } catch { /* 没有标准输入 */ }
-      timer = setTimeout(() => {
-        timedOut = true;
-        if (child?.pid) {
-          void (async () => {
-            if (await isPidReused(child.pid, spawnedAt)) { ownPids.delete(child.pid); return; }
-            d.killTree(child.pid);
-          })();
-        } else {
-          try { child?.kill('SIGKILL'); } catch { /* 已退出 */ }
-        }
-      }, Math.max(0, deadline - d.now()));
+      if (!finished) {
+        timer = setTimeout(() => {
+          if (finished) return;
+          timedOut = true;
+          const pid = child?.pid;
+          if (pid) {
+            const tok = pidToken;
+            void (async () => {
+              try {
+                if (finished || !d.alive(pid)) { removeOwnPid(pid, tok); return; }
+                if (await isPidReused(pid, spawnedAt)) { removeOwnPid(pid, tok); return; }
+                if (finished || !d.alive(pid)) { removeOwnPid(pid, tok); return; }
+                d.killTree(pid);
+              } catch { /* 忽略清理期意外异常 */ }
+            })();
+          } else {
+            try { child?.kill('SIGKILL'); } catch { /* 已退出 */ }
+          }
+        }, Math.max(0, deadline - d.now()));
+      }
     });
   }
 
@@ -1308,13 +1342,13 @@ export function createNativeCatalog(overrides = {}) {
   const runExited = (run) => (run.pid ? (run.pidReused || !d.alive(run.pid)) : run.ended);
   async function runExitedAsync(run) {
     if (!run.pid) return run.ended;
-    if (run.pidReused || !d.alive(run.pid)) { ownPids.delete(run.pid); return true; }
+    if (run.pidReused || !d.alive(run.pid)) { removeOwnPid(run.pid, run.pidToken); return true; }
     if (await isPidReused(run.pid, run.spawnedAt)) {
       run.pidReused = true;
-      ownPids.delete(run.pid);
+      removeOwnPid(run.pid, run.pidToken);
       return true;
     }
-    if (!d.alive(run.pid)) { ownPids.delete(run.pid); return true; }
+    if (!d.alive(run.pid)) { removeOwnPid(run.pid, run.pidToken); return true; }
     return false;
   }
 
@@ -1613,9 +1647,9 @@ export function createNativeCatalog(overrides = {}) {
     };
   }
   /** 本模块起的、还没确认退出的命令行进程号(子代理监控面板据此排除它们写的会话登记)。 */
-  function ownProbePids() { return new Set(ownPids); }
+  function ownProbePids() { return new Set(ownPids.keys()); }
   /** 后端退出时同步结束全部取数进程(退出任务的「结束子进程」阶段)。 */
-  function killAllProbes() { for (const pid of ownPids) { try { d.killTree(pid); } catch { /* 忽略 */ } } }
+  function killAllProbes() { for (const pid of ownPids.keys()) { try { d.killTree(pid); } catch { /* 忽略 */ } } }
 
   return {
     readCommands, readAgents, readMcpTools, readPluginDetails,
