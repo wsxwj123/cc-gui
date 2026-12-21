@@ -167,8 +167,9 @@ function findNextLineGt(arr, minExclusive) {
 // 阶段 A1:唯一 LIFO 统一栈预扫,同时产出 dollarOpen / btOpen / squoteOpen / dquoteOpen 与同步 heredocSkips / heredocBodies。
 // 支持双引号内 ${...} 的 inDquote 单引号字面化(F3)、子 shell(paren) heredoc 同步跳过与 case...in...esac 模式段跟踪(I4)。
 const CASE_LEAD_KEYWORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time', 'coproc', 'function']);
-// 致命 2(九轮):允许 Bash/zsh 合法非标识符函数名(如 a-b、foo.bar、a:b),排除单独 @/+/- 避免误判 extglob 或选项。
-const CASE_FUNC_NAME_RE = /^(?![@+-]$)[A-Za-z0-9_.:/+@-]+$/;
+// 致命 2(十轮):反向排除空白、Shell 元字符、引号、展开/转义符、'=' 及纯数字,覆盖 % , ~ ^ 等全部 Bash/zsh 合法函数名。
+const CASE_FUNC_NAME_RE = /^(?![@+-]$)(?!\d+$)[^ \t\r\n;|&()<>'"`$\\=]+$/;
+const CASE_FUNC_BAD_CHAR_RE = /[ \t\r\n;|&()<>'"`$\\=]/;
 const CASE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function createScanCmdFrame(kind, extra) {
@@ -357,7 +358,7 @@ function buildExpansionMaps(cmd) {
     }
 
     // 非引号作用域:'root' / 'paren' / 'arith' / 'brace' / 'bracket' / 'innerParen'
-    // 致命 2(九轮):arith 帧同步追踪 caseStack(isCaseCtx),但不进 heredoc/注释(isCmdCtx)以避免 $(( 1 << 2 )) 误判 heredoc
+    // 致命 2(十轮):arith 帧同步追踪 caseStack、词首 # 注释(16#ff 必在 inWord===true)与带闭合行 heredoc(不误伤 $(( 1 << 2 )))
     const isCmdCtx = top.kind === 'root' || top.kind === 'paren' || top.kind === 'innerParen';
     const isCaseCtx = isCmdCtx || top.kind === 'arith';
 
@@ -370,21 +371,35 @@ function buildExpansionMaps(cmd) {
       continue;
     }
 
-    // 仅命令上下文('root' / 'paren' / 'innerParen')词首触发 # 注释
-    if (c === '#' && !top.inWord && isCmdCtx) {
+    // 命令上下文与 arith 帧词首触发 # 注释(合法算术进制如 16#ff 必有 top.inWord === true)
+    if (c === '#' && !top.inWord && isCaseCtx) {
       const nl = cmd.indexOf('\n', i);
       i = nl < 0 ? n : nl;
       continue;
     }
 
-    // root / paren / innerParen 帧同步 heredoc 登记与行末消费(I3 + I4)
-    if (isCmdCtx && lineIndex) {
+    // root / paren / innerParen / arith 帧同步 heredoc 登记与行末消费(arith 仅认同行含换行且后续存在闭合行的非纯数字定界符)
+    if (isCaseCtx && lineIndex) {
       if (c === '<' && cmd[i + 1] === '<' && cmd[i + 2] !== '<') {
         flushScanWord(top);
         const hd = readHeredocDelimiter(cmd, i + 2);
         if (hd) {
-          top.pendingHeredocs.push(hd);
-          i = hd.next;
+          let acceptHd = true;
+          if (top.kind === 'arith') {
+            if (cmd.indexOf('\n', hd.next) < 0 || /^\d+$/.test(hd.delim)) {
+              acceptHd = false;
+            } else {
+              while (curLine < lineIndex.lines.length && lineIndex.lines[curLine].end < i) curLine += 1;
+              const table = hd.dash ? lineIndex.tabTrimLines : lineIndex.exactLines;
+              acceptHd = findNextLineGt(table.get(hd.delim), curLine) >= 0;
+            }
+          }
+          if (acceptHd) {
+            top.pendingHeredocs.push(hd);
+            i = hd.next;
+          } else {
+            i += 2;
+          }
         } else {
           i += 2;
         }
@@ -679,7 +694,7 @@ function buildExpansionMaps(cmd) {
       if (top.curWord.length < 16) top.curWord += c;
       else top.wordPure = false;
     }
-    if (top.wordFuncOk && !/[A-Za-z0-9_.:/+@-]/.test(c)) top.wordFuncOk = false;
+    if (top.wordFuncOk && CASE_FUNC_BAD_CHAR_RE.test(c)) top.wordFuncOk = false;
     top.inWord = true;
     i += 1;
   }
@@ -862,6 +877,7 @@ function endExpandedWord(frame, depth, budget) {
   if (!frame.inWord) return false;
   const rawParts = frame.parts;
   const skeletonLen = frame.skeletonLen;
+  const hasAnyExp = frame.hasAnyExp;
   const hasSubExp = frame.hasSubExp;
   const wordHasUnquotedSubExp = frame.wordHasUnquotedSubExp;
   const wordSubCount = frame.wordSubCount;
@@ -926,22 +942,20 @@ function endExpandedWord(frame, depth, budget) {
         // sawCmdPosSubExp 首参纯替换(如 $(printf find) $(printf -delete))直接命中
         return true;
       } else if (skeletonLen > 0) {
-        const okPrefix = skeleton[0] === '-' ? skeletonLen >= 1 : skeletonLen >= 3;
-        if (okPrefix) {
-          for (const target of FIND_DELETE_FLAGS) {
-            if (partsMatchExact(lowerParts, target)) return true;
-          }
+        // 重要 2(十轮):撤销 sawCmdPosSubExp 首参双引号词 skeletonLen >= 3 豁免,统一为 >= 1
+        for (const target of FIND_DELETE_FLAGS) {
+          if (partsMatchExact(lowerParts, target)) return true;
         }
       }
     }
   }
 
-  // F3:仅在路径前遇到原始大写 -D 消费 1 个调试参数;小写 -d 为 0 参 -depth 别名
-  const isDebugOpt = frame.sawFind && !frame.sawFindPathArg && !inPredArg && rawSkeleton === '-D';
+  // F3 + 致命 1(十轮):-D 与带值谓词必须无任何展开(!hasAnyExp)且精确匹配 rawSkeleton,防 "-$(printf no)user" 吞后续参数
+  const isDebugOpt = frame.sawFind && !frame.sawFindPathArg && !inPredArg && !hasAnyExp && rawSkeleton === '-D';
   if (isDebugOpt) {
     frame.predArgRemain = 1;
-  } else if (frame.sawFind && !inPredArg && FIND_VALUE_PREDICATES.has(skeleton)) {
-    frame.predArgRemain = FIND_TWO_ARG_PREDICATES.has(skeleton) ? 2 : 1;
+  } else if (frame.sawFind && !inPredArg && !hasAnyExp && FIND_VALUE_PREDICATES.has(rawSkeleton)) {
+    frame.predArgRemain = FIND_TWO_ARG_PREDICATES.has(rawSkeleton) ? 2 : 1;
   }
 
   if (hadFindBefore && !frame.sawFindPathArg && !inPredArg && !FIND_PRE_PATH_FLAGS.has(skeleton) && !isDebugOpt) {
@@ -970,7 +984,8 @@ function endExpandedWord(frame, depth, budget) {
         return false;
       }
       if (!frame.runnerOptsDone && skeleton.startsWith('-') && !hasSubExp) {
-        if (runner && runner.withArg.has(skeleton)) frame.runnerExpectArg = true;
+        // 重要 1(十轮):用原始大小写 rawSkeleton 查 runner.withArg(覆盖 env -C 等大写带参选项)
+        if (runner && runner.withArg.has(rawSkeleton)) frame.runnerExpectArg = true;
         return false;
       }
       if (runner && runner.operand && !frame.runnerConsumedOperand && runner.operand.test(skeleton)) {
@@ -1383,18 +1398,20 @@ function psFold(text) {
 }
 // r241 + r254(F5 + R3):PowerShell 删除动词只留这一份定义(方案 3.D):折叠之后认删除 cmdlet 与别名(PS_DELETE),
 // 另通过无回溯线性扫描 psDeleteMethod 认 .NET 删除方法调用 .Delete( / ::Delete( / .Delete.Invoke((允许空白、换行、行/块注释与引号成员名去反引号)。
-// 致命 4(九轮):显式裸词分隔符集合(空白与语句/分组/逗号分隔符),取代启发式前导符猜测。
-const PS_BARE_WORD_BREAKS = new Set([' ', '\t', '\n', '\r', ';', '|', '&', '(', ')', '{', '}', ',']);
-function psSkipWsAndBlockComments(s, pos, state) {
+// 致命 4(九/十轮):显式裸词分隔符集合(移出 '{'/'}' 防 a}' / a{# 断裸词);psSkipParenExpr 表达式括号内额外认运算符清 inBareWord。
+const PS_BARE_WORD_BREAKS = new Set([' ', '\t', '\n', '\r', ';', '|', '&', '(', ')', ',']);
+const PS_EXPR_OP_BREAKS = new Set(['=', '+', '-', '*', '/', '%', ':', '[', ']']);
+function psSkipWsAndBlockComments(s, pos, state, allowLeadingHash = true) {
   let k = pos;
+  let canHash = allowLeadingHash;
   const n = s.length;
   while (k < n) {
     const ch = s[k];
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') { k += 1; continue; }
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') { k += 1; canHash = true; continue; }
     // 致命 5(八轮):跳过 PowerShell 反引号续行(`\r\n / `\n / `\r)
     if (ch === '`') {
-      if (s[k + 1] === '\r' && s[k + 2] === '\n') { k += 3; continue; }
-      if (s[k + 1] === '\n' || s[k + 1] === '\r') { k += 2; continue; }
+      if (s[k + 1] === '\r' && s[k + 2] === '\n') { k += 3; canHash = true; continue; }
+      if (s[k + 1] === '\n' || s[k + 1] === '\r') { k += 2; canHash = true; continue; }
       break;
     }
     if (ch === '<' && s[k + 1] === '#') {
@@ -1405,9 +1422,10 @@ function psSkipWsAndBlockComments(s, pos, state) {
         return -1;
       }
       k = end + 2;
+      canHash = true;
       continue;
     }
-    if (ch === '#') {
+    if (ch === '#' && canHash) {
       k += 1;
       while (k < n && s[k] !== '\n' && s[k] !== '\r') k += 1;
       continue;
@@ -1554,11 +1572,21 @@ function psSkipParenExpr(s, openParenPos, state) {
         if (state) state.noBlockClose = true;
         return -1;
       }
+      if (state) {
+        state.skipBudget -= (end + 2 - k);
+        if (state.skipBudget < 0) return -2;
+      }
       k = end + 2;
       continue;
     }
     if (!top.inBareWord && ch === '#') {
-      while (k < n && s[k] !== '\n' && s[k] !== '\r') k += 1;
+      while (k < n && s[k] !== '\n' && s[k] !== '\r') {
+        if (state) {
+          state.skipBudget -= 1;
+          if (state.skipBudget < 0) return -2;
+        }
+        k += 1;
+      }
       continue;
     }
     if (ch === '(') {
@@ -1577,7 +1605,7 @@ function psSkipParenExpr(s, openParenPos, state) {
       k += 1;
       continue;
     }
-    if (PS_BARE_WORD_BREAKS.has(ch)) {
+    if (PS_BARE_WORD_BREAKS.has(ch) || PS_EXPR_OP_BREAKS.has(ch) || ch === '{' || ch === '}') {
       top.inBareWord = false;
     } else {
       top.inBareWord = true;
@@ -1859,7 +1887,7 @@ function psDeleteMethod(folded) {
       }
       continue;
     }
-    const afterDel = psSkipWsAndBlockComments(folded, pos, state);
+    const afterDel = psSkipWsAndBlockComments(folded, pos, state, false);
     if (afterDel < 0) {
       top.inBareWord = true;
       continue;
@@ -1885,7 +1913,7 @@ function psDeleteMethod(folded) {
         }
         continue;
       }
-      const afterInv = psSkipWsAndBlockComments(folded, invEnd, state);
+      const afterInv = psSkipWsAndBlockComments(folded, invEnd, state, false);
       if (afterInv < 0) {
         top.inBareWord = true;
         continue;
@@ -1898,14 +1926,14 @@ function psDeleteMethod(folded) {
         top.inBareWord = false;
         if (afterDot > i + 1) i = afterDot - 1;
       } else if (afterInv > i + 1) {
-        top.inBareWord = false;
+        top.inBareWord = afterInv === invEnd;
         i = afterInv - 1;
       }
     } else if (delHadSub) {
       top.inBareWord = false;
       if (afterComment > i + 1) i = afterComment - 1;
     } else if (afterDel > i + 1) {
-      top.inBareWord = false;
+      top.inBareWord = afterDel === pos;
       i = afterDel - 1;
     }
   }
@@ -2130,7 +2158,7 @@ function psFollowedByCompareOrClose(cmd, pos) {
 }
 
 const PS_FOREACH_BLOCK_PARAMS = new Set(['-begin', '-process', '-end', '-parallel']);
-// 致命 3(九轮):PowerShell provider 写命令严格禁止动态参数(括号/变量/非顶层脚本块/管道右侧)
+// 致命 3(九/十轮):PowerShell provider 写/切路径命令严格禁止动态参数(括号/变量/splatting/非顶层脚本块/管道右侧)
 const PS_PROVIDER_WRITE_COMMANDS = new Set([
   'set-item', 'si',
   'new-item', 'ni',
@@ -2141,13 +2169,13 @@ const PS_PROVIDER_WRITE_COMMANDS = new Set([
   'add-content', 'ac',
   'set-itemproperty', 'sp',
   'new-itemproperty',
+  'set-location', 'sl', 'cd', 'chdir',
+  'push-location', 'pushd',
 ]);
 const PS_PROVIDER_MUTATE_COMMANDS = new Set([
   ...PS_PROVIDER_WRITE_COMMANDS,
   'set-variable', 'sv', 'set',
   'new-variable', 'nv',
-  'set-location', 'sl', 'cd', 'chdir',
-  'push-location', 'pushd',
 ]);
 const PS_UNUSUAL_LINEBREAKS = /[\u0085\u2028\u2029]/;
 
@@ -2229,7 +2257,8 @@ function psNarrowCommandUnclear(cmd) {
     if (c === '`') return true;
     if (c === '@' && (cmd[i + 1] === '"' || cmd[i + 1] === "'")) return true;
 
-    if (c === '<' && cmd[i + 1] === '#') {
+    // 致命 4a(十轮):仅 !top.inBareWord 或点号成员访问(top.afterDot,如 $obj.<# #>Method())识别 <# 块注释,防 a<# ; bash -c x ; #> 吞命令
+    if ((!top.inBareWord || top.afterDot) && c === '<' && cmd[i + 1] === '#') {
       const end = cmd.indexOf('#>', i + 2);
       if (end < 0) return true;
       top.inBareWord = false;
@@ -2263,11 +2292,13 @@ function psNarrowCommandUnclear(cmd) {
         top.inForeachStmt = false;
         top.seenForeachBlock = false;
       }
+      // 致命 3c(十轮):管道符后尚未出现下条命令前的换行续行(|\n)保留 afterPipe = true
+      const keepPipe = (c === '\n' || c === '\r') && top.atCmdStart && top.afterPipe;
       top.atCmdStart = true;
       top.pendingParam = false;
       top.inProviderMutateStmt = top.inheritedProviderMutate;
       top.inProviderWriteStmt = false;
-      top.afterPipe = c === '|';
+      top.afterPipe = c === '|' || keepPipe;
       top.inBareWord = false;
       // F5:点后允许 \r/\n 换行(如 $obj.\nMethod()),保留 afterDot;分号与管道清除 afterDot
       if (c === ';' || c === '|') top.afterDot = false;
@@ -2430,13 +2461,13 @@ function psNarrowCommandUnclear(cmd) {
       continue;
     }
 
-    // 普通词扫描
+    // 普通词扫描(致命 4a 十轮:词中 <# 不触发断词/块注释,仅点号成员访问 $obj.<#...#> 处允许断词)
     let j = i;
     while (j < n) {
       const ch = cmd[j];
       if (PS_NARROW_WORD_STOPS.has(ch)) break;
       if (top.kind !== 'top' && ch === '=') break;
-      if (ch === '<' && cmd[j + 1] === '#') break;
+      if (ch === '<' && cmd[j + 1] === '#' && j > i && cmd[j - 1] === '.') break;
       if (ch === '@' && (cmd[j + 1] === '"' || cmd[j + 1] === "'" || cmd[j + 1] === '(')) break;
       if (ch === '$' && cmd[j + 1] === '(') break;
       j += 1;
@@ -2506,7 +2537,7 @@ function psNarrowCommandUnclear(cmd) {
           return true;
         }
       }
-    } else if (top.inProviderWriteStmt && tok.includes('$')) {
+    } else if (top.inProviderWriteStmt && (tok.includes('$') || tok.startsWith('@'))) {
       return true;
     } else if (top.inForeachStmt) {
       // I4:ForEach-Object / foreach 整条语句段内仅允许合法脚本块引导参数与 {...}
@@ -3107,7 +3138,7 @@ function closeParen(cmd, start, nestDepth = 0) {
       if (curWord.length < 16) curWord += c;
       else wordPure = false;
     }
-    if (wordFuncOk && !/[A-Za-z0-9_.:/+@-]/.test(c)) wordFuncOk = false;
+    if (wordFuncOk && CASE_FUNC_BAD_CHAR_RE.test(c)) wordFuncOk = false;
     inWord = true;
   }
   return -1;

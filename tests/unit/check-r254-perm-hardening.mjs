@@ -968,6 +968,90 @@ check('安全审计九轮回归(5致命+1重要):谓词位未引号拆词、撤�
   assert.equal(m.isNarrowConfirmCommand('PowerShell', B("Get-Process | Where-Object { $_.Name -eq 'node' }")), false);
 });
 
+check('安全审计十轮回归(4致命+2重要+1建议):谓词!hasAnyExp、函数名反排除与arith注释/heredoc、PS写路径三收口、inBareWord四收口与env -C', () => {
+  // 致命 1:带值谓词/-D 必须满足 !hasAnyExp 且精确匹配
+  for (const cmd of [
+    'find . -not "-$(printf no)user" "$(printf \'%s%s\' -de lete)"',
+    'find . -not "-$(printf no)group" "$(printf \'%s%s\' -ex ec)" sh -c id {} +',
+    'x=no ; find . -not "-${x}user" "$(printf \'%s%s\' -de lete)"',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R10-F1 应命中: ${cmd}`);
+  }
+
+  // 致命 2:函数名反向排除元字符(a%b / a,b) + arith 帧词首 # 注释与 heredoc(不误伤 $(( 1 << 2 )))
+  assert.deepEqual(
+    f4('Bash', 'echo "$(a%b() case b in b) echo " # " ; r\'\'m -r\'\'f /tmp/x ; echo " " ;; esac; a%b)"'),
+    [true, true, true, false]
+  );
+  assert.deepEqual(
+    f4('Bash', 'echo "$(a,b() case b in b) echo " # " ; r\'\'m -r\'\'f /tmp/x ; echo " " ;; esac; a,b)"'),
+    [true, true, true, false]
+  );
+  assert.deepEqual(
+    f4('Bash', 'echo "$(function a%b { case b in b) echo " # " ; r\'\'m -r\'\'f /tmp/x ; echo " " ;; esac; }; a%b)"'),
+    [true, true, true, false]
+  );
+  assert.deepEqual(
+    f4('Bash', 'echo "$((echo # )\necho ok ); echo " # " ; find . -name "a;b" -de$(true)lete ; echo " ")"'),
+    [true, true, true, true]
+  );
+  assert.deepEqual(
+    f4('Bash', 'echo "$((cat <<\'EOF\'\n)\nEOF\n); echo " # " ; find . -name "a;b" -de$(true)lete ; echo " ")"'),
+    [true, true, true, true]
+  );
+  // 防误报:真算术左移 $(( 1 << 2 )) 不误判危险(也不误把 << 2 当 heredoc),且 16#ff 四函数全 false
+  assert.equal(m.isDangerousCommand('Bash', B('echo $(( 1 << 2 ))')), false);
+  assert.equal(m.isDangerousCommand('Bash', B('find . -maxdepth $(( 1 << 1 )) -type f')), false);
+  assert.deepEqual(f4('Bash', 'echo $(( 16#ff + 1 ))'), [false, false, false, false]);
+
+  // 致命 3:PowerShell provider 写/切路径三收口(cd/Set-Location、splatting @s、管道续行 |\n)
+  for (const cmd of [
+    "Set-Variable a 'Alias' ; Set-Variable r 'Re' ; cd ($a + ':') ; Copy-Item iex g ; g ($r + 'move-Item a.txt')",
+    "Write-Output 'Alias' | ForEach-Object { Set-Location ($_ + ':') } ; Set-Item g iex ; g ($r + 'move-Item a.txt')",
+    "Set-Location $p ; Copy-Item iex g",
+    "Set-Variable a 'Alias' ; Set-Variable r 'Re' ; Set-Variable s @($a + ':iex', $a + ':g') ; Copy-Item @s ; g ($r + 'move-Item a.txt')",
+    "Set-Variable a 'Alias' ; Write-Output ($a + ':g') |\nSet-Item -Value iex",
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, false], `R10-F3 应拦截: ${cmd}`);
+  }
+  // 合法纯字面 cd / Set-Location 及正常换行防误报
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('cd src')), false);
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Set-Location "C:\\Users\\demo"')), false);
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Get-Process | Select-Object Name\nSet-Location src')), false);
+
+  // 致命 4:inBareWord 四处收口(a<#、a.delete'/a.delete#/a.delete.invoke'、a}'/a{#、$( $x=')' ))
+  assert.deepEqual(
+    f4('PowerShell', 'Write-Output a<# ; bash -c "r\'\'m a.txt" ; #>'),
+    [true, true, true, false]
+  );
+  for (const cmd of [
+    'Write-Output a.delete\' ; [IO.File]::Delete("a.txt") ; # \'',
+    'Write-Output a.delete# ; [IO.File]::Delete("a.txt")',
+    'Write-Output a.delete.invoke\' ; [IO.File]::Delete("a.txt") ; # \'',
+    'Write-Output a}\' ; [IO.File]::Delete("a.txt") ; # \'',
+    'Write-Output a{# ; [IO.File]::Delete("a.txt")',
+    '[IO.File]::"De$($x=\')\';\'l\')ete"(\'a.txt\')',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R10-F4 危险判据应命中: ${cmd}`);
+  }
+
+  // 重要 1:env -C 原始大小写匹配 runner.withArg
+  assert.deepEqual(
+    f4('Bash', "env -C /tmp $(printf '\\x66\\x69\\x6e\\x64') . $(printf '%s%s' -de lete)"),
+    [true, true, true, true]
+  );
+
+  // 重要 2:sawCmdPosSubExp 首参双引号词撤销 skeletonLen >= 3 豁免
+  assert.deepEqual(
+    f4('Bash', "$(printf '\\x66\\x69\\x6e\\x64') \"$(printf '%s%s' -de le)te\""),
+    [true, true, true, true]
+  );
+  assert.deepEqual(
+    f4('Bash', "$(printf '\\x66\\x69\\x6e\\x64') \"$(printf '%s' -o)k\" sh -c id {} +"),
+    [true, true, true, true]
+  );
+});
+
 check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-"、未闭合/闭合 ".<#"、".delete.<#"、"."$("、单引号/花括号、"@\\n$(" 与 "."${$(" DoS 压测):全部达标且无异常', () => {
   const MAX = m.CONFIRM_COMMAND_MAX_BYTES;
   const psNested = 'Write-Output ' + '$('.repeat(4000) + 'Get-Date' + ')'.repeat(4000);
