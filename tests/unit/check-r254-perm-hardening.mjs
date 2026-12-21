@@ -1747,6 +1747,36 @@ check('安全审计十九轮回归(2致命+2重要):findCmdArithClose $[与$( fa
   }
 });
 
+check('R254-1（安全审计二十轮残余收口）:findCmdArithClose 遇 $(( 同源 fail-closed 与 isBraceListDangerousFind 首空槽/反斜杠路径', () => {
+  // 1. findCmdArithClose 遇 $(( 回退命令替换
+  for (const cmd of [
+    '(( 1 << EOF + $((echo 1); case a in a) echo 2 ;; esac) ))\n: \'\nEOF\n\' ; find . -name \'a;b\' -de$(true)lete # \'',
+    'EOF=1; (( 1 << EOF + $((echo 0); echo # )\n) ))\n: \'\nEOF\n\' ; find . -name \'a;b\' -de$(true)lete # \'',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R254-1 F1 应拦截: ${cmd}`);
+  }
+  assert.deepEqual(f4('Bash', '((echo $(date)); echo b)'), [false, false, false, false]);
+  assert.equal(m.isDangerousCommand('Bash', B('((cat <<\'EOF\'\nhi\nEOF\n); find . -type f)')), false);
+
+  // 2. isBraceListDangerousFind 首空槽拼 find.exe 后缀与 Windows 反斜杠路径
+  for (const cmd of [
+    'x=find.ex; {"$x"e,.,-de\'\'lete}',
+    'x=/usr/bin/find.ex; {"$x"e,.,-de\'\'lete}',
+    'x=find.ex; {"${x}"e,.,-de\'\'lete}',
+    'x=\\find; {C:\\\\bin"$x",.,-de\'\'lete}',
+    'x=\\find.ex; {C:\\\\bin"$x"e,.,-de\'\'lete}',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R254-1 I1 应拦截: ${cmd}`);
+  }
+  for (const cmd of [
+    '{echo"$x"e,.,-delete}',
+    '{"$x"e,hello,world}',
+    '{C:\\\\bin"$x"e,hello,world}',
+  ]) {
+    assert.equal(m.isDangerousCommand('Bash', B(cmd)), false, `R254-1 I1 不应误报 isDangerousCommand: ${cmd}`);
+  }
+});
+
 check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及全部 16 KB PowerShell 注释/成员/空白 DoS 压测):全部达标且无异常', () => {
   const MAX = m.CONFIRM_COMMAND_MAX_BYTES;
   const psNested = 'Write-Output ' + '$('.repeat(4000) + 'Get-Date' + ')'.repeat(4000);
