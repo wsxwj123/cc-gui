@@ -144,15 +144,17 @@ export function CornerUpdateWidget({ updateNotice, jumpToUpdate, onPopoverOpen }
 
   const btnTitle = isGuiDownloading
     ? `CC-GUI 下载中 ${dlPercent}%`
-    : ccRunning
-      ? 'Claude Code 正在后台更新中 — 点击查看进度'
-      : isGuiReady
-        ? 'CC-GUI 更新已就绪 — 点击立即重启'
-        : hasFinished && isFailed
-          ? '更新失败 — 点击查看原因'
-          : hasFinished && isDone
-            ? '更新已完成 — 点击查看详情'
-            : `有可用更新${updateNotice?.gui ? ` · GUI v${updateNotice.gui}` : ''}${updateNotice?.cc ? ` · Claude Code v${updateNotice.cc}` : ''} — 点击展开更新面板`;
+    : isGuiChecking
+      ? '正在检查 CC-GUI 更新…'
+      : ccRunning
+        ? 'Claude Code 正在后台更新中 — 点击查看进度'
+        : isGuiReady
+          ? 'CC-GUI 更新已就绪 — 点击立即重启'
+          : hasFinished && isFailed
+            ? '更新失败 — 点击查看原因'
+            : hasFinished && isDone
+              ? '更新已完成 — 点击查看详情'
+              : `有可用更新${updateNotice?.gui ? ` · GUI v${updateNotice.gui}` : ''}${updateNotice?.cc ? ` · Claude Code v${updateNotice.cc}` : ''} — 点击展开更新面板`;
 
   const downloadDirHint = guiInfo?.serverPlatform === 'win32' ? '下载目录' : '~/Downloads';
 
