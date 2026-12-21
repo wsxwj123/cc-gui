@@ -118,7 +118,8 @@ test('要在工作区里起内部进程的入口先过异步信任判定(未信�
   assert.ok(probe.indexOf('await workspaceTrustGate(probeCwd)') > 0 && probe.indexOf('await workspaceTrustGate(probeCwd)') < probe.indexOf('probeGate.probe('), '回退校验进程');
   const fr = files.find((f) => f.rel === 'routes/file-rewind.js')?.code || '';
   const ex = fr.slice(fr.indexOf('async function withExecutor('));
-  assert.ok(ex.indexOf('await d.trustGate(cwd)') > 0 && ex.indexOf('await d.trustGate(cwd)') < ex.indexOf('d.sideRewind('), '文件还原的续接进程');
+  const frGate = ex.indexOf('await d.trustGate(sideCwd)');
+  assert.ok(frGate > 0 && frGate < ex.indexOf('d.sideRewind('), '文件还原的续接进程');
 });
 
 test('起命令行的子进程不以家目录为工作目录(家目录未必已信任;不需要工作区的放到 CC-GUI 自有空目录)', () => {
