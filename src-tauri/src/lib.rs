@@ -269,12 +269,40 @@ struct Backend(Mutex<Option<Child>>);
 // Backend state 为空)此前退出时无人杀,是 Windows"完全退出后 cmd 仍在"的根因。
 struct BackendPort(Mutex<Option<u16>>);
 
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+// 统一按平台口径解析当前用户家目录,与 Node 侧 os.userInfo().homedir / os.homedir() 对齐:
+// Windows 优先非空 USERPROFILE(再回落 HOMEDRIVE+HOMEPATH,最后 HOME),避免装了 Git Bash/MSYS2
+// 配了异值或空串 HOME 时读不到后端写入 %USERPROFILE%\.claude-gui 的凭证与配置。
+fn user_home_dir() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(p) = non_empty_env("USERPROFILE") {
+            return Some(p);
+        }
+        if let (Some(d), Some(p)) = (non_empty_env("HOMEDRIVE"), non_empty_env("HOMEPATH")) {
+            let needs_sep = !d.ends_with('\\') && !d.ends_with('/') && !p.starts_with('\\') && !p.starts_with('/');
+            return Some(if needs_sep { format!("{d}\\{p}") } else { format!("{d}{p}") });
+        }
+        non_empty_env("HOME")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        non_empty_env("HOME").or_else(|| non_empty_env("USERPROFILE"))
+    }
+}
+
 // P1: 关闭行为配置。~/.claude-gui/close-behavior.json {"behavior":"ask|minimize|quit"}
 // GUI 设置页通过 server 端点写同一文件;Rust 侧每次 CloseRequested 时现读(无缓存,改完即生效)。
 fn read_close_behavior() -> String {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
+    let Some(home) = user_home_dir() else {
+        return "ask".to_string();
+    };
     let p = PathBuf::from(home).join(".claude-gui").join("close-behavior.json");
     if let Ok(s) = std::fs::read_to_string(&p) {
         for key in ["\"minimize\"", "\"quit\"", "\"ask\""] {
@@ -296,9 +324,9 @@ struct HotkeyConfig {
 }
 fn read_hotkey_config() -> HotkeyConfig {
     const DEFAULT_ACCEL: &str = "CmdOrCtrl+Shift+2";
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
+    let Some(home) = user_home_dir() else {
+        return HotkeyConfig { enabled: true, accelerator: DEFAULT_ACCEL.to_string() };
+    };
     let p = PathBuf::from(home).join(".claude-gui").join("hotkey.json");
     let s = match std::fs::read_to_string(&p) {
         Ok(s) => s,
@@ -374,9 +402,7 @@ fn focus_main_window(app: tauri::AppHandle) {
 // 校验 trim 后恰为 64 个十六进制字符才返回;错误信息不含文件内容。
 #[tauri::command]
 fn cu_grant_token() -> Result<String, String> {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
+    let home = user_home_dir().ok_or_else(|| "读不到面板凭证文件。".to_string())?;
     let p = PathBuf::from(home)
         .join(".claude-gui")
         .join("cu-runtime")
@@ -484,9 +510,7 @@ fn kill_backend_tree(child: &mut Child) {
 }
 
 fn log_startup(message: &str) {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
+    let home = user_home_dir().unwrap_or_else(|| ".".to_string());
     let dir = PathBuf::from(home).join(".claude-gui");
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(mut file) = OpenOptions::new()
@@ -1005,9 +1029,7 @@ fn spawn_backend(app: &tauri::AppHandle, port: u16) -> Option<Child> {
     // macOS GUI app 的 stdio 本就连到有效目标,这里改动等价无害,顺带也给 Mac 留 server 日志。
     {
         cmd.stdout(std::process::Stdio::null());
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".to_string());
+        let home = user_home_dir().unwrap_or_else(|| ".".to_string());
         let log_dir = PathBuf::from(home).join(".claude-gui");
         let _ = std::fs::create_dir_all(&log_dir);
         // r29 取证:server.log append-only 无滚动会无限涨 —— spawn 前超 5MB 改名
@@ -1185,9 +1207,7 @@ fn node_probe_report() -> String {
 
 // 报错框/日志展示用:启动日志的完整绝对路径(Windows 用户不认识 ~,给全路径可直接粘进资源管理器)。
 fn gui_log_path_display(file_name: &str) -> String {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
+    let home = user_home_dir().unwrap_or_else(|| ".".to_string());
     let sep = if cfg!(windows) { '\\' } else { '/' };
     format!("{home}{sep}.claude-gui{sep}{file_name}")
 }

@@ -211,6 +211,7 @@ export function forkInChild(params, { maxOldSpaceMb = FORK_MAX_OLD_SPACE_MB, tim
         // 沿用父进程的 execArgv(预加载等随之生效),只换堆上限。
         execArgv: [...process.execArgv.filter((a) => !/^--max[-_]old[-_]space[-_]size\b/.test(a)), `--max-old-space-size=${maxOldSpaceMb}`],
         stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+        windowsHide: true,
       });
     } catch (e) {
       settle({ ok: false, code: 'FORK_CHILD_EXIT', detail: 'spawn: ' + e.message });
