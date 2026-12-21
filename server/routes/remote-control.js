@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { randomBytes } from 'crypto';
-import { stat, mkdir, writeFile, chmod, unlink } from 'fs/promises';
-import { homedir, tmpdir } from 'os';
+import { unlinkSync } from 'fs';
+import { stat, lstat, mkdir, open, chmod, unlink } from 'fs/promises';
+import { homedir } from 'os';
 import { join, resolve } from 'path';
 import { checkWorkspacePath } from '../utils/safe-path.js';
 import { trustOf, notTrustedBody } from '../services/workspace-trust.js';
@@ -34,6 +35,7 @@ export function loadPty() {
 const router = Router();
 const HOME = homedir();
 const RC_EMPTY_MCP_DIR = join(HOME, '.claude-gui');
+const RC_MCP_SETTINGS_DIR = join(RC_EMPTY_MCP_DIR, 'rc-mcp');
 // Claude session ids are UUIDs.
 const UUID_RE = /^[0-9a-fA-F-]{36}$/;
 
@@ -53,19 +55,38 @@ export function buildRemoteControlMcpArgs({ noMcp = false, off = [], emptyMcpFil
   return [];
 }
 
-// r269(R249-17):为远程控制会话写出临时 disabledMcpjsonServers 设置文件(独占 0600,退出/失败时清理)。
-export async function writeRcDisabledMcpSettings(off, baseDir = join(tmpdir(), 'cgui-rc-mcp')) {
+// r269(R249-17):为远程控制会话写出临时 disabledMcpjsonServers 设置文件(私有目录、句柄级独占 0600,退出/失败时同步清理)。
+export async function writeRcDisabledMcpSettings(off, baseDir = RC_MCP_SETTINGS_DIR) {
   const list = Array.isArray(off) ? off.filter((x) => typeof x === 'string') : [];
   const dir = resolve(baseDir);
+  const isDefaultDir = dir === resolve(RC_MCP_SETTINGS_DIR);
+  if (isDefaultDir) {
+    const parentSt = await lstat(RC_EMPTY_MCP_DIR).catch((e) => (e?.code === 'ENOENT' ? null : Promise.reject(e)));
+    if (parentSt && (parentSt.isSymbolicLink() || !parentSt.isDirectory())) {
+      throw new Error('远程控制 MCP 临时配置根目录不是安全目录');
+    }
+  }
   await mkdir(dir, { recursive: true, mode: 0o700 });
+  const dirSt = await lstat(dir);
+  if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+    throw new Error('远程控制 MCP 临时配置目录不能是符号链接');
+  }
+  if (isDefaultDir && process.platform !== 'win32') {
+    await chmod(dir, 0o700).catch(() => {});
+  }
   const file = join(dir, `rc-mcp-${process.pid}-${randomBytes(8).toString('hex')}.settings.json`);
   const text = JSON.stringify({ disabledMcpjsonServers: list });
+  let fh = null;
   try {
-    await writeFile(file, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    fh = await open(file, 'wx', 0o600);
+    await fh.writeFile(text, 'utf8');
     if (process.platform !== 'win32') {
-      await chmod(file, 0o600);
+      await fh.chmod(0o600).catch(() => {});
     }
+    await fh.close();
+    fh = null;
   } catch (e) {
+    try { await fh?.close(); } catch {}
     if (e?.code !== 'EEXIST') await unlink(file).catch(() => {});
     throw e;
   }
@@ -224,7 +245,7 @@ router.post('/remote-control', async (req, res) => {
       if (!tmpSettingsFile) return;
       const f = tmpSettingsFile;
       tmpSettingsFile = '';
-      unlink(f).catch(() => {});
+      try { unlinkSync(f); } catch {}
     };
     try {
       if (mj.noMcp) {
@@ -307,7 +328,7 @@ router.post('/remote-control', async (req, res) => {
       cleanupTmpSettings();
     });
     term.onExit(() => {
-      active.delete(sessionId);
+      if (active.get(sessionId) === entry) active.delete(sessionId);
       cleanupTmpSettings();
     });
 
