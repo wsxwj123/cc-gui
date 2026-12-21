@@ -124,13 +124,45 @@ export function createQueueHandlers(deps) {
   const prepareContent = typeof deps.prepareContent === 'function' ? deps.prepareContent : null;
   const applyEffort = typeof deps.applyEffort === 'function' ? deps.applyEffort : null;
 
-  async function maybeApplyEffort(sessionId, effort) {
-    if (!effort || !applyEffort) return;
+  // 与 findBusySlot 同口径的只读查找,用于热切前预检,绝不在拒收/重号前篡改在跑进程的思考强度。
+  function findBusySlotInProcs(sessionId) {
+    if (!procs || !sessionId) return null;
+    for (const s of procs.values()) {
+      if (!s || s.sessionId !== sessionId) continue;
+      if (s.idle || s.closing || s.pumpEnded || s.exitCode !== null) continue;
+      if (!s.input) continue;
+      return s;
+    }
+    return null;
+  }
+
+  function canPrecheckEffort(request, { priority }) {
+    const uuid = priority === 'later' ? request.uuid : request.newUuid;
+    if (ledger.isMessageWithdrawn(uuid) || ledger.handoffStateOf(uuid).known) return false;
+    const slot = findBusySlotInProcs(request.sessionId);
+    if (!slot) return false;
+    if (priority === 'later') {
+      if (slot.cliInitSeen === true
+        && !(Array.isArray(slot.cliCapabilities) && slot.cliCapabilities.includes('msg_lifecycle_v1'))) {
+        return false;
+      }
+      if (slot.internalTurn) return false;
+    }
+    return true;
+  }
+
+  // 非 async:无变化或无需等待时同步返回 null,不引入多余微任务让出。
+  function startApplyEffort(sessionId, effort) {
+    if (!effort || !applyEffort) return null;
     try {
       const r = applyEffort(sessionId, effort);
-      if (isThenable(r)) await r;
+      if (!isThenable(r)) return null;
+      return r.catch((err) => {
+        console.warn(`[queue] 推入前热切思考强度失败(${effort}):`, err?.message || err);
+      });
     } catch (err) {
       console.warn(`[queue] 推入前热切思考强度失败(${effort}):`, err?.message || err);
+      return null;
     }
   }
 
@@ -147,7 +179,10 @@ export function createQueueHandlers(deps) {
       if (!request) return res.status(400).json(invalidBody('排队请求参数无效'));
       const ready = contentOf(request, req.body);
       const { pushContent, imageAttachFields } = prepared(isThenable(ready) ? await ready : ready);
-      if (request.effort && applyEffort) await maybeApplyEffort(request.sessionId, request.effort);
+      if (request.effort && applyEffort && canPrecheckEffort(request, { priority: 'later' })) {
+        const switching = startApplyEffort(request.sessionId, request.effort);
+        if (switching) await switching;
+      }
       const result = pushToBusySlot(procs, { ...request, pushContent: pushContent ?? request.content }, { priority: 'later' });
       res.status(result.status).json(result.status === 200 ? { ...result.body, ...imageAttachFields } : result.body);
     } catch {
@@ -186,7 +221,10 @@ export function createQueueHandlers(deps) {
       if (out.beforeHandoff.length) return res.status(409).json(queueErrorBody('queue-item-unknown'));
       if (!out.cancelled.length) return res.status(409).json(queueErrorBody('queue-withdraw-unconfirmed'));
       // ② 新编号按 /api/chat/steer 的推入规则(不带 priority)推给同一会话在跑的回合;不成时旧编号已撤回,应答照推入结果。
-      if (request.effort && applyEffort) await maybeApplyEffort(request.sessionId, request.effort);
+      if (request.effort && applyEffort && canPrecheckEffort(request, { priority: null })) {
+        const switching = startApplyEffort(request.sessionId, request.effort);
+        if (switching) await switching;
+      }
       const result = pushToBusySlot(procs, {
         sessionId: request.sessionId, uuid: request.newUuid, content: request.content, pushContent: pushContent ?? request.content,
       }, { priority: null });

@@ -5283,23 +5283,51 @@ export function pushToBusySlot(procs, request, { priority = null } = {}) {
 // 处理器是 async:意外异常不再由框架回 500,而会变成没人处理的拒绝、请求悬着。整体兜底 ——
 // 还没发出应答就回与 acceptSteer 推送失败时相同的 500(页面按「结果不明」处理,用同一标识重试、回执去重)。
 // export 仅为可单测(procs 可注入)。
+// r237-2:回合进行中排队/并入/引导推入前的思考强度热切限时(1500ms),小于前端 QUEUE_TIMEOUTS
+// (deliver/steer 4000ms、promote 6000ms 含最多 1500ms 撤回),避免热切卡住导致前端先超时转核对撤回。
+const QUEUE_EFFORT_HOT_SWITCH_TIMEOUT_MS = 1500;
+
 // r237-2:回合进行中排队交付 / 并入 / 引导推入前检测思考强度变化,若与在跑进程当前强度不同则经原生
-// applyFlagSettings 热切并同步 slot.currentEffort。失败或超时仅打警告,绝不阻断推入。
-async function applyEffortForBusySlot(procs, sessionId, effort) {
-  if (typeof effort !== 'string' || !VALID_EFFORTS.has(effort)) return false;
+// applyFlagSettings 热切并同步 slot.currentEffort。无变化或无需热切时同步返回 null(不产生多余微任务让出);
+// 失败或超时仅打警告,绝不阻断推入。
+function applyEffortForBusySlot(procs, sessionId, effort) {
+  if (typeof effort !== 'string' || !VALID_EFFORTS.has(effort)) return null;
   const hit = findBusySlot(procs, sessionId);
-  if (!hit) return false;
+  if (!hit) return null;
   const { slot } = hit;
-  if (slot.currentEffort === effort || typeof slot.query?.applyFlagSettings !== 'function') return false;
-  try {
-    await withControlTimeout(slot.query.applyFlagSettings({ effortLevel: effort }), REUSE_HOT_SWITCH_TIMEOUT_MS, '切换思考强度');
-    slot.currentEffort = effort;
-    return true;
-  } catch (e) {
-    if (e?.controlTimeout) slot.currentEffort = undefined;
-    console.warn(`[chat] 推入前热切思考强度失败(${effort}):`, e?.message || e);
+  if (slot.currentEffort === effort || typeof slot.query?.applyFlagSettings !== 'function') return null;
+  return withControlTimeout(slot.query.applyFlagSettings({ effortLevel: effort }), QUEUE_EFFORT_HOT_SWITCH_TIMEOUT_MS, '切换思考强度')
+    .then(() => {
+      slot.currentEffort = effort;
+      return true;
+    })
+    .catch((e) => {
+      if (e?.controlTimeout) slot.currentEffort = undefined;
+      console.warn(`[chat] 推入前热切思考强度失败(${effort}):`, e?.message || e);
+      return false;
+    });
+}
+
+// r237-2:steer 热切前的只读预检(口径与 acceptSteer / pushToBusySlot 对齐),
+// 避免在重号/冲突/已撤回/无在跑槽/跨会话内部回合/旧版 CLI 等无需或不可热切场景下篡改进程 currentEffort。
+function canPrecheckEffortForSteer(procs, request) {
+  for (const slot of procs.values()) {
+    if (!slot || slot.sessionId !== request.sessionId) continue;
+    if (slot.steerReceipts?.get(request.uuid) !== undefined) return false;
+  }
+  if (isMessageWithdrawn(request.uuid)) return false;
+  const prior = handoffStateOf(request.uuid);
+  if (prior.known && !(!prior.slotAlive && handoffVerdictOf(request.uuid) === null
+    && (!prior.sessionId || prior.sessionId === request.sessionId))) {
     return false;
   }
+  const hit = findBusySlot(procs, request.sessionId);
+  if (!hit || hit.slot.internalTurn) return false;
+  if (hit.slot.cliInitSeen === true
+    && !(Array.isArray(hit.slot.cliCapabilities) && hit.slot.cliCapabilities.includes('msg_lifecycle_v1'))) {
+    return false;
+  }
+  return true;
 }
 
 export async function handleSteerPost(req, res, procs = activeProcesses) {
@@ -5310,7 +5338,10 @@ export async function handleSteerPost(req, res, procs = activeProcesses) {
     }
     const plan = planTurnContent(request.content, () => steerModelFor(req.body, request.sessionId, procs));
     const { content, imageAttachFields } = plan.read ? await readTurnImages(plan.text) : plan;
-    if (request.effort) await applyEffortForBusySlot(procs, request.sessionId, request.effort);
+    if (request.effort && canPrecheckEffortForSteer(procs, request)) {
+      const switching = applyEffortForBusySlot(procs, request.sessionId, request.effort);
+      if (switching && typeof switching.then === 'function') await switching;
+    }
     const result = acceptSteer(procs, { ...request, pushContent: content });
     res.status(result.status).json(result.status === 200 ? { ...result.body, ...imageAttachFields } : result.body);
   } catch {
