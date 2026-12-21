@@ -42,9 +42,9 @@ try {
 
   // 2. agents.js 派发路由源码与参数顺序守卫
   const agentsSrc = readFileSync(join(REPO, 'server/routes/agents.js'), 'utf8');
-  const dispatchStart = agentsSrc.indexOf("router.post('/agents/dispatch'");
+  const dispatchStart = agentsSrc.indexOf("router.post('/agents/background/dispatch'");
   const dispatchEnd = agentsSrc.indexOf('const dispatchedAt = Date.now();', dispatchStart);
-  assert.ok(dispatchStart > 0 && dispatchEnd > dispatchStart, '能定位 /agents/dispatch 主体');
+  assert.ok(dispatchStart > 0 && dispatchEnd > dispatchStart, '能定位 /agents/background/dispatch 主体');
   const body = agentsSrc.slice(dispatchStart, dispatchEnd);
 
   assert.ok(!body.includes("'{\"mcpServers\":{}}'"), 'R249-16: agents.js 后台派发不得再内联 \'{"mcpServers":{}}\'');
