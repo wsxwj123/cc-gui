@@ -83,6 +83,18 @@ let sideRunning = 0;
 /** 正在占名额的续接进程个数(单测与诊断用)。 */
 export const sideRewindRunningCount = () => sideRunning;
 
+// r268 (R228-3): 按小写 sessionId 追踪在跑的续接进程终止句柄，删会话前可主动中止并等它们完全退出。
+const activeSideRewinds = new Map(); // sessionId(小写) -> Set<(reason: string) => Promise<void>>
+
+/** 中止指定会话下全部正在运行的续接进程，并等待它们退出。 */
+export async function abortSideRewindsForSession(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return;
+  const set = activeSideRewinds.get(sessionId.toLowerCase());
+  if (!set || set.size === 0) return;
+  const handles = [...set];
+  await Promise.allSettled(handles.map((terminate) => Promise.resolve().then(() => terminate('aborted'))));
+}
+
 const settleWithin = (promise, ms) => new Promise((resolve) => {
   const timer = setTimeout(resolve, ms);
   Promise.resolve(promise).then(() => { clearTimeout(timer); resolve(); }, () => { clearTimeout(timer); resolve(); });
@@ -183,6 +195,14 @@ async function runSideProcess({ sessionId, cwd, env, claudePath, signal, timeout
   const onAbort = () => { terminate('aborted'); };
   signal?.addEventListener('abort', onAbort, { once: true });
 
+  const sessionKey = sessionId.toLowerCase();
+  let activeSet = activeSideRewinds.get(sessionKey);
+  if (!activeSet) {
+    activeSet = new Set();
+    activeSideRewinds.set(sessionKey, activeSet);
+  }
+  activeSet.add(terminate);
+
   const rewind = async (messageUuid, { dryRun } = {}) => {
     if (!isRefId(messageUuid)) throw new TypeError('rewind:messageUuid 不合格');
     if (typeof dryRun !== 'boolean') throw new TypeError('rewind:dryRun 必须是布尔值');
@@ -215,16 +235,21 @@ async function runSideProcess({ sessionId, cwd, env, claudePath, signal, timeout
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
-    if (terminating) {
-      await terminating;
-    } else if (q) {
-      // 拿到结果后结束输入,等它自己退出(退出前追加两行无编号记录,E6);3 秒不退出则中止
-      endInput();
-      await waitExit(EXIT_WAIT_MS);
-      if (stillRunning()) {
-        abort.abort();
+    try {
+      if (terminating) {
+        await terminating;
+      } else if (q) {
+        // 拿到结果后结束输入,等它自己退出(退出前追加两行无编号记录,E6);3 秒不退出则中止
+        endInput();
         await waitExit(EXIT_WAIT_MS);
+        if (stillRunning()) {
+          abort.abort();
+          await waitExit(EXIT_WAIT_MS);
+        }
       }
+    } finally {
+      activeSet.delete(terminate);
+      if (activeSet.size === 0) activeSideRewinds.delete(sessionKey);
     }
   }
 }

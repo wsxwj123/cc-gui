@@ -739,6 +739,8 @@ function StorageTab() {
 const checkpointCountKnown = (s) => Number.isFinite(s?.count);
 function CheckpointsTab() {
   const [data, setData] = useState({ totalBytes: 0, sessions: [] });
+  const [nativeData, setNativeData] = useState({ totalBytes: 0, sessions: [] });
+  const [nativeError, setNativeError] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
@@ -753,11 +755,23 @@ function CheckpointsTab() {
   const fetchStats = async () => {
     setLoading(true);
     try {
-      const r = await fetch('/api/checkpoints-stats');
-      const d = await r.json();
+      const [r, nr] = await Promise.all([
+        fetch('/api/checkpoints-stats').catch(() => null),
+        fetch('/api/native-file-backups/stats').catch(() => null),
+      ]);
       // 形状防御:端点异常时直收会让下方 .length 抛错 → 设置面板白屏(无错误边界)。
-      if (!r.ok || !Array.isArray(d?.sessions)) { setData({ totalBytes: 0, sessions: [] }); return; }
-      setData(d);
+      if (r && r.ok) {
+        const d = await r.json().catch(() => null);
+        setData(Array.isArray(d?.sessions) ? d : { totalBytes: 0, sessions: [] });
+      } else {
+        setData({ totalBytes: 0, sessions: [] });
+      }
+      if (nr && nr.ok) {
+        const nd = await nr.json().catch(() => null);
+        setNativeData(Array.isArray(nd?.sessions) ? nd : { totalBytes: 0, sessions: [] });
+      } else {
+        setNativeData({ totalBytes: 0, sessions: [] });
+      }
     } catch {}
     finally { setLoading(false); }
   };
@@ -783,6 +797,50 @@ function CheckpointsTab() {
     setBusy(false);
   };
 
+  const deleteNativeOne = async (s) => {
+    if (!(await confirmDialog(`删除已删会话 ${s.sessionId} 遗留的原生备份（${s.fileCount} 个文件，${fmtBytes(s.bytes)}）？\n只清理对应会话已不存在且未在使用的遗留备份目录，不影响当前会话与工作区文件。`, { danger: true }))) return;
+    setBusy(true);
+    setNativeError('');
+    try {
+      const r = await fetch(`/api/native-file-backups/${encodeURIComponent(s.sessionId)}`, { method: 'DELETE' });
+      if (!r.ok) {
+        const d = await r.json().catch(() => null);
+        setNativeError(d?.error || '清理失败');
+      }
+      await fetchStats();
+    } catch {
+      setNativeError('清理失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteNativeAll = async () => {
+    if (!(await confirmDialog(`确定清理全部 ${nativeData.sessions.length} 个已删会话遗留的原生备份？将释放 ${fmtBytes(nativeData.totalBytes)}。\n只清理对应会话已不存在且未在使用的遗留备份目录，不影响当前会话与工作区文件。`, { danger: true }))) return;
+    setBusy(true);
+    setNativeError('');
+    try {
+      const errors = [];
+      for (const s of nativeData.sessions) {
+        try {
+          const r = await fetch(`/api/native-file-backups/${encodeURIComponent(s.sessionId)}`, { method: 'DELETE' });
+          if (!r.ok) {
+            const d = await r.json().catch(() => null);
+            errors.push(d?.error || '清理失败');
+          }
+        } catch {
+          errors.push('清理失败');
+        }
+      }
+      if (errors.length > 0) {
+        setNativeError(errors.length === 1 ? errors[0] : `${errors.length} 项清理失败：${errors[0]}`);
+      }
+      await fetchStats();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (loading) {
     return <div className="flex items-center justify-center py-8"><RefreshCw size={16} className="text-ink-faint animate-spin" /></div>;
   }
@@ -799,7 +857,7 @@ function CheckpointsTab() {
           共 <span className="font-mono text-ink">{data.sessions.length}</span> 个会话 · 占用 <span className="font-mono text-ink">{fmtBytes(data.totalBytes)}</span>
         </div>
         <div className="flex items-center gap-2">
-          <button onClick={fetchStats} disabled={busy}
+          <button onClick={() => { setNativeError(''); fetchStats(); }} disabled={busy}
             className="text-[11px] px-2 py-1 rounded text-ink-muted hover:text-ink hover:bg-canvas-warm font-body inline-flex items-center gap-1">
             <RefreshCw size={11} /> 刷新
           </button>
@@ -836,6 +894,55 @@ function CheckpointsTab() {
           ))}
         </div>
       )}
+
+      <div className="border-t border-canvas-deep pt-3 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-ink font-body">已删会话遗留的命令行原生备份</div>
+            <div className="text-[11px] text-ink-faint font-body mt-0.5">
+              位于 <code className="font-mono">~/.claude/file-history</code>，仅列出对应会话已删除且当前未在使用的遗留目录。
+            </div>
+          </div>
+          {nativeData.sessions.length > 0 && (
+            <button onClick={deleteNativeAll} disabled={busy}
+              className="text-[11px] px-2.5 py-1 rounded bg-error/10 text-error hover:bg-error/15 font-body inline-flex items-center gap-1 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed">
+              <Trash2 size={11} /> 一键清理
+            </button>
+          )}
+        </div>
+
+        {nativeError && (
+          <div className="text-[11px] text-error bg-error/10 border border-error/20 rounded-lg px-2.5 py-1.5 font-body">
+            {nativeError}
+          </div>
+        )}
+
+        {nativeData.sessions.length === 0 ? (
+          <p className="text-[11px] text-ink-faint font-body py-2">没有已删会话遗留的原生备份</p>
+        ) : (
+          <>
+            <div className="text-xs text-ink-muted font-body">
+              共 <span className="font-mono text-ink">{nativeData.sessions.length}</span> 个遗留目录 · 占用 <span className="font-mono text-ink">{fmtBytes(nativeData.totalBytes)}</span>
+            </div>
+            <div className="bg-canvas-warm border border-canvas-deep rounded-lg divide-y divide-canvas-deep">
+              {nativeData.sessions.map((s) => (
+                <div key={s.sessionId} className="flex items-center gap-3 px-3 py-2.5">
+                  <div className="flex-1 min-w-0">
+                    <div className="text-[11px] text-ink font-mono truncate">{s.sessionId}</div>
+                    <div className="text-[10px] text-ink-faint font-body mt-0.5">{s.fileCount} 个备份文件</div>
+                  </div>
+                  <div className="text-[11px] text-ink-muted font-mono shrink-0">{fmtBytes(s.bytes)}</div>
+                  <button onClick={() => deleteNativeOne(s)} disabled={busy}
+                    className="p-1 rounded hover:bg-error/10 text-ink-faint hover:text-error shrink-0"
+                    title="删除该遗留原生备份目录">
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
     </div>
   );
 }

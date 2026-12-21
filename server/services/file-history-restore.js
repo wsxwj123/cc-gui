@@ -9,6 +9,7 @@
 // 记录里的 cwd 会变,登记的基准不变。每条登记还带 realParentDir(备份时所在目录的真实路径)。
 // 本模块不读会话记录文件(调用方传入按分支读取那一遍解析好的记录,方案 1.12),不写日志(新日志的约束见方案 R12,由接口层记)。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { isSessionIdShape, cwdFromHead } from './session-reader.js';
@@ -119,6 +120,133 @@ const insideDir = (dir, file) => {
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 };
 
+// r268 (R228-8): 为续接进程挑出与本轮相对路径备份 realParentDir 全匹配的会话工作目录。
+// 按 records 出现顺序去重收集 cwd（首条 cwdFromHead 排最前）；有相对登记且带绝对 realParentDir 时，
+// 逐个测试候选目录，取第一个全匹配项；无相对登记时沿用首位候选；全不匹配回 409 FILE_REWIND_CWD_MISMATCH。
+export async function selectRewindCwd(records, messageUuid, { platform = process.platform } = {}) {
+  const list = Array.isArray(records) ? records : [];
+  const candidates = [];
+  const seen = new Set();
+  for (const r of list) {
+    const c = isObj(r) && typeof r.cwd === 'string' ? r.cwd : '';
+    if (!c || !path.isAbsolute(c) || isWindowsNetworkPath(c, platform)) continue;
+    const key = fold(c, platform);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push(c);
+  }
+  const registration = typeof messageUuid === 'string' && messageUuid ? readFileHistory(list).get(messageUuid) : null;
+  const relEntries = [];
+  if (registration) {
+    for (const [tp, entry] of registration) {
+      if (path.isAbsolute(tp)) continue;
+      if (typeof entry.realParentDir !== 'string' || !entry.realParentDir) continue;
+      if (isWindowsNetworkPath(entry.realParentDir, platform)) {
+        return { ok: false, status: 409, code: 'FILE_REWIND_CWD_MISMATCH', error: '工作目录与备份登记对不上' };
+      }
+      if (!path.isAbsolute(entry.realParentDir)) continue;
+      relEntries.push({
+        tp,
+        expectRaw: fold(path.resolve(entry.realParentDir), platform),
+        expectReal: fold(await realPathLoose(entry.realParentDir), platform),
+      });
+    }
+  }
+  if (relEntries.length === 0) return { ok: true, cwd: candidates[0] || null };
+  for (const cand of candidates) {
+    let matched = true;
+    for (const item of relEntries) {
+      const parent = path.dirname(path.resolve(cand, item.tp));
+      if (isWindowsNetworkPath(parent, platform)) { matched = false; break; }
+      const got = fold(await realPathLoose(parent), platform);
+      if (got !== item.expectReal && got !== item.expectRaw) { matched = false; break; }
+    }
+    if (matched) return { ok: true, cwd: cand };
+  }
+  return { ok: false, status: 409, code: 'FILE_REWIND_CWD_MISMATCH', error: '工作目录与备份登记对不上' };
+}
+
+// 向上查找包含 .git 的最近目录（git 仓库根）；找不到返回 null。
+async function findGitTop(startDir) {
+  let cur = startDir;
+  while (true) {
+    try {
+      await fs.promises.lstat(path.join(cur, '.git'));
+      return cur;
+    } catch {}
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+// r268 (R228-10): 从 worktree-state 记录收集同仓库下合法的 worktree 根目录（拒绝伪造根/家目录与逃逸路径）。
+async function worktreeRootsOf(records, headCwd, sessionId, platform) {
+  const list = Array.isArray(records) ? records : [];
+  const rawRealHead = await realPathLoose(headCwd);
+  const realHead = fold(rawRealHead, platform);
+  const gitTop = await findGitTop(rawRealHead);
+  const realGitTop = gitTop ? fold(await realPathLoose(gitTop), platform) : null;
+  const homeDir = os.homedir();
+  const realHome = (typeof homeDir === 'string' && path.isAbsolute(homeDir))
+    ? fold(await realPathLoose(homeDir), platform)
+    : null;
+  const sidLower = typeof sessionId === 'string' ? sessionId.toLowerCase() : '';
+  const roots = [];
+  const seen = new Set([realHead]);
+  for (const r of list) {
+    if (!isObj(r) || r.type !== 'worktree-state' || !isObj(r.worktreeSession)) continue;
+    const ws = r.worktreeSession;
+    if (ws.sessionId !== undefined && ws.sessionId !== null && ws.sessionId !== '') {
+      if (typeof ws.sessionId !== 'string' || ws.sessionId.toLowerCase() !== sidLower) continue;
+    }
+    const wtPath = typeof ws.worktreePath === 'string' ? ws.worktreePath : '';
+    const base = (typeof ws.originalCwd === 'string' && ws.originalCwd)
+      ? ws.originalCwd
+      : (typeof ws.extensionRoot === 'string' ? ws.extensionRoot : '');
+    if (!wtPath || !path.isAbsolute(wtPath) || isWindowsNetworkPath(wtPath, platform)) continue;
+    if (!base || !path.isAbsolute(base) || isWindowsNetworkPath(base, platform)) continue;
+    const rawRealBase = await realPathLoose(base);
+    if (path.dirname(rawRealBase) === rawRealBase) continue; // 拒绝文件系统根
+    const realBase = fold(rawRealBase, platform);
+    if (realHome && (realBase === realHome || insideDir(realBase, realHome))) continue;
+    if (realGitTop !== null) {
+      if (realBase !== realGitTop) continue;
+    } else if (realHead !== realBase && !insideDir(realBase, realHead)) {
+      continue;
+    }
+    if (ws.preEnterOriginalCwd !== undefined && ws.preEnterOriginalCwd !== null && ws.preEnterOriginalCwd !== '') {
+      if (typeof ws.preEnterOriginalCwd !== 'string' || !path.isAbsolute(ws.preEnterOriginalCwd) || isWindowsNetworkPath(ws.preEnterOriginalCwd, platform)) continue;
+      const realPre = fold(await realPathLoose(ws.preEnterOriginalCwd), platform);
+      if (realPre !== realHead && realPre !== realBase && !insideDir(realBase, realPre)) continue;
+    }
+    const claudeDir = path.join(rawRealBase, '.claude');
+    const wtContainerRaw = path.join(claudeDir, 'worktrees');
+    let claudeStat;
+    let containerStat;
+    let wtStat;
+    const normalizedWtPath = path.resolve(wtPath); // 剥离尾斜杠，防止 POSIX 下 lstat('/path/symlink/') 解引用软链
+    try {
+      claudeStat = await fs.promises.lstat(claudeDir);
+      containerStat = await fs.promises.lstat(wtContainerRaw);
+      wtStat = await fs.promises.lstat(normalizedWtPath);
+    } catch {
+      continue;
+    }
+    if (claudeStat.isSymbolicLink() || !claudeStat.isDirectory()) continue;
+    if (containerStat.isSymbolicLink() || !containerStat.isDirectory()) continue;
+    if (wtStat.isSymbolicLink() || !wtStat.isDirectory()) continue;
+    const realWt = fold(await realPathLoose(normalizedWtPath), platform);
+    const wtContainer = fold(wtContainerRaw, platform);
+    if (!insideDir(wtContainer, realWt)) continue;
+    if (!seen.has(realWt)) {
+      seen.add(realWt);
+      roots.push(realWt);
+    }
+  }
+  return roots;
+}
+
 // ── 单文件恢复(接口 3.2.3、方案 1.5)──────────────────────────────────────────────────────────────
 const ERRNO_TEXT = Object.freeze({
   EACCES: '没有权限', EPERM: '没有权限', EROFS: '磁盘是只读的', ENOSPC: '磁盘空间不足', EDQUOT: '磁盘配额不足',
@@ -155,7 +283,9 @@ export async function planFileRestore({ records, sessionId, messageUuid, file, c
   }
   const wantReal = await realFileOf(file);
   const wantKey = fold(wantReal, platform);
-  if (!insideDir(fold(await realPathLoose(cwd), platform), wantKey)) return { ...FILE_OUTSIDE_WORKSPACE };
+  const realHead = fold(await realPathLoose(cwd), platform);
+  const allowedRoots = [realHead, ...(await worktreeRootsOf(records, cwd, sessionId, platform))];
+  if (!allowedRoots.some((root) => insideDir(root, wantKey))) return { ...FILE_OUTSIDE_WORKSPACE };
   const registration = readFileHistory(records).get(messageUuid);
   if (!registration) return { ...FILE_BACKUP_MISSING };
   let found = null;
@@ -323,4 +453,103 @@ export async function removeNativeBackupDir(sessionId, { configDir, registration
     return { removed: false, reason: 'remove-failed' };
   }
   return { removed: true, reason: 'removed' };
+}
+
+// r268 (R228-5): 列出已删会话遗留的命令行原生备份目录（~/.claude/file-history/<sid>）。
+// 沿用与 removeNativeBackupDir 一致的三条件过滤（projects 下无同编号记录、进程登记为 none、lstat 非软链真目录），
+// 任何读取 projects 目录出错时保守跳过，宁可不列绝不误删。
+export async function listOrphanNativeBackups({ configDir, registration = null, maxEntries = 200_000 } = {}) {
+  if (typeof configDir !== 'string' || !path.isAbsolute(configDir)) {
+    throw new TypeError('listOrphanNativeBackups:configDir 必须是绝对路径');
+  }
+  const entryLimit = Number.isFinite(maxEntries) && maxEntries >= 0 ? maxEntries : 200_000;
+  const historyRoot = path.join(configDir, 'file-history');
+  let histEntries = [];
+  try {
+    histEntries = await fs.promises.readdir(historyRoot, { withFileTypes: true });
+  } catch (e) {
+    if (NOT_THERE.has(e?.code)) return { totalBytes: 0, sessions: [] };
+    throw e;
+  }
+  const projectsDir = path.join(configDir, 'projects');
+  let projectEntries = [];
+  try {
+    projectEntries = await fs.promises.readdir(projectsDir, { withFileTypes: true });
+  } catch (e) {
+    if (!NOT_THERE.has(e?.code)) return { totalBytes: 0, sessions: [] }; // 读项目目录失败时保守跳过
+  }
+  const projectDirs = projectEntries.filter((d) => d.isDirectory() || d.isSymbolicLink());
+
+  const hasTranscript = async (sid) => {
+    for (const d of projectDirs) {
+      try {
+        await fs.promises.stat(path.join(projectsDir, d.name, `${sid}.jsonl`));
+        return 'found';
+      } catch (e) {
+        if (!NOT_THERE.has(e?.code)) return 'error';
+      }
+    }
+    return 'none';
+  };
+
+  const sessions = [];
+  let totalBytes = 0;
+  let scanned = 0;
+  for (const ent of histEntries) {
+    const sid = ent.name;
+    if (sid !== sid.toLowerCase()) continue; // 跳过非小写目录名，避免区分大小写磁盘与删除接口 toLowerCase() 脱节
+    if (!isSessionIdShape(sid)) continue;
+    const dir = path.join(historyRoot, sid);
+    let st;
+    try {
+      st = await fs.promises.lstat(dir);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) continue;
+    if ((await hasTranscript(sid)) !== 'none') continue;
+    let reg;
+    try {
+      reg = await (registration ? registration(sid) : liveRegistration(sid, { configDir }));
+    } catch {
+      continue;
+    }
+    if (reg !== 'none') continue;
+
+    let bytes = 0;
+    let fileCount = 0;
+    const stack = [dir];
+    while (stack.length && scanned < entryLimit) {
+      const cur = stack.pop();
+      let items;
+      try {
+        items = await fs.promises.readdir(cur);
+      } catch {
+        continue;
+      }
+      for (const name of items) {
+        if (scanned >= entryLimit) break;
+        scanned += 1;
+        const full = path.join(cur, name);
+        let ist;
+        try {
+          ist = await fs.promises.lstat(full);
+        } catch {
+          continue;
+        }
+        if (ist.isSymbolicLink()) continue;
+        if (ist.isDirectory()) stack.push(full);
+        else if (ist.isFile()) {
+          bytes += ist.size;
+          fileCount += 1;
+        }
+      }
+    }
+    if (bytes > 0 || fileCount > 0) {
+      sessions.push({ sessionId: sid, bytes, fileCount });
+      totalBytes += bytes;
+    }
+  }
+  sessions.sort((a, b) => b.bytes - a.bytes);
+  return { totalBytes, sessions };
 }
