@@ -65,7 +65,7 @@ let passed = 0;
     assert.ok(branchMatch, 'gui.command 退避块可抽取');
     const evalDelay = (code, ran, delay) => {
       const script = `code=${code}; ran=${ran}; delay=${delay};\n${branchMatch[0].replace(/sleep "\$delay"/g, ':')}\necho "$quick:$delay"`;
-      return execFileSync('bash', ['-c', script], { encoding: 'utf8' }).trim();
+      return execFileSync('bash', ['-c', script], { encoding: 'utf8' }).trim().split('\n').pop();
     };
     assert.equal(evalDelay(0, 2, 1), '1:2', 'code=0 且 ran<30s 必须退避翻倍');
     assert.equal(evalDelay(0, 5, 16), '1:30', '退避封顶 30s');
