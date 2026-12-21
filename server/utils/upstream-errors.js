@@ -472,17 +472,26 @@ function matchHtmlTagEnd(str, i) {
   return -1;
 }
 
-function buildStage3bView(str, prevStarts, prevEnds) {
+function buildStage3bView(str, prevStarts, prevEnds, keepCommentPayloads = false) {
   const len = str.length;
   const starts = new Int32Array(len);
   const ends = new Int32Array(len);
   const codes = new Uint16Array(len);
   let outLen = 0;
+  let sawComment = false;
   for (let i = 0; i < len;) {
     const c = str.charCodeAt(i);
     if (c === 0x3c) {
+      if (i + 3 < len && str.charCodeAt(i + 1) === 0x21 && str.charCodeAt(i + 2) === 0x2d && str.charCodeAt(i + 3) === 0x2d) {
+        sawComment = true;
+        if (keepCommentPayloads) { i += 4; continue; }
+      }
       const tagEnd = matchHtmlTagEnd(str, i);
       if (tagEnd !== -1) { i = tagEnd; continue; }
+    } else if (keepCommentPayloads && c === 0x2d && i + 2 < len
+      && str.charCodeAt(i + 1) === 0x2d && str.charCodeAt(i + 2) === 0x3e) {
+      i += 3;
+      continue;
     }
     codes[outLen] = c;
     starts[outLen] = prevStarts ? prevStarts[i] : i;
@@ -490,7 +499,13 @@ function buildStage3bView(str, prevStarts, prevEnds) {
     outLen++;
     i++;
   }
-  return { str: uint16ToString(codes, outLen), starts: starts.subarray(0, outLen), ends: ends.subarray(0, outLen), changed: outLen !== len };
+  return {
+    str: uint16ToString(codes, outLen),
+    starts: starts.subarray(0, outLen),
+    ends: ends.subarray(0, outLen),
+    changed: outLen !== len,
+    sawComment,
+  };
 }
 
 // 阶段 4:去全部空白 \s(继承坐标)
@@ -547,12 +562,23 @@ function runStages3And4(baseStr, baseStarts, baseEnds, matcher, onHit) {
   }
   // 分支 B: 跳过 HTML 标签/注释(3b) → frags8 + 基于 3b 的去空白 frags12
   if (str3a.indexOf('<') !== -1 && str3a.indexOf('>') !== -1) {
-    const v3b = buildStage3bView(str3a, starts3a, ends3a);
+    const v3b = buildStage3bView(str3a, starts3a, ends3a, false);
     if (v3b.changed) {
       if (scanFrags(v3b.str, matcher.frags8, v3b.starts, v3b.ends, onHit)) return true;
       if (matcher.frags12.length > 0 && STAGE4_SPACE_RE.test(v3b.str)) {
         const v4b = buildStage4View(v3b.str, v3b.starts, v3b.ends);
         if (v4b.changed && scanFrags(v4b.str, matcher.frags12, v4b.starts, v4b.ends, onHit)) return true;
+      }
+    }
+    // 致命 1 并行注释载荷视图: 仅剥离 <!-- / --> 标记, 保留注释正文并继续剥普通 HTML 标签 <tag>/<\/tag>
+    if (v3b.sawComment) {
+      const v3bKeep = buildStage3bView(str3a, starts3a, ends3a, true);
+      if (v3bKeep.changed && v3bKeep.str !== v3b.str) {
+        if (scanFrags(v3bKeep.str, matcher.frags8, v3bKeep.starts, v3bKeep.ends, onHit)) return true;
+        if (matcher.frags12.length > 0 && STAGE4_SPACE_RE.test(v3bKeep.str)) {
+          const v4bKeep = buildStage4View(v3bKeep.str, v3bKeep.starts, v3bKeep.ends);
+          if (v4bKeep.changed && scanFrags(v4bKeep.str, matcher.frags12, v4bKeep.starts, v4bKeep.ends, onHit)) return true;
+        }
       }
     }
   }
@@ -871,7 +897,9 @@ export async function readCapped(body, maxBytes = ERROR_BODY_MAX_BYTES) {
       } catch {
         failed = true;
       } finally {
-        if (overflow || failed) await reader.cancel().catch(() => {});
+        if (overflow || failed) {
+          try { await Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+        }
         try { reader.releaseLock(); } catch {}
       }
   }

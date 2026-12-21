@@ -544,16 +544,66 @@ function readSseBlock(block, junkLimit = Infinity) {
 // 透传时的打码(r240 安全审计重要 1;安全复审 R240-8 推广到流里任何位置的块;r255 统一收口至 4 阶段流水线)。
 const NORMAL_EVENT_TYPES = new Set(['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop', 'ping']);
 const SSE_DATA_CONT_RE = /(?:\r\n|\r|\n)data: ?/g;
-const SSE_INTERLEAVED_SKIP_RE = /(?:\r\n|\r|\n)(?::[^\r\n]*|(?:event|id|retry):[^\r\n]*)(?=\r\n|\r|\n)/g;
-const SSE_INTERLEAVED_TEST_RE = /(?:\r\n|\r|\n)(?::|(?:event|id|retry):)/;
-const BATCH_SLOW_PATH_RE = /<!--|[\u0090\u0098\u009D\u009E\u009F]|\u001B[\]PX^_]|\\u00(?:1[bB]|9[08dDeEfF])|%1[bB]|%[cC]2%9[08dDeEfF]/;
-const OVERSIZED_CTRL_OR_JUNK_LINE_RE = /(?:\r\n|\r|\n)(?=(?:event:|id:|retry:|[^\r\n:d]|d(?!$|a$|at$|ata$|ata:)))/;
-const OVERSIZED_TYPE_ERROR_RE = /"type"\s*:\s*"error"/;
-const DATA_TYPE_HEAD_RE = /^\s*\{\s*"type"\s*:\s*"([^"]+)"/;
-const DATA_ERROR_HEAD_RE = /^\s*\{\s*"error"\s*:/;
+// 致命 2: 跳过多行 data: 间夹杂的任意非 data: 行(含 foo: bar、无冒号 data、注释及控制字段行)
+const SSE_INTERLEAVED_SKIP_RE = /(?:\r\n|\r|\n)(?!data:)[^\r\n]*(?=\r\n|\r|\n)/g;
+const SSE_INTERLEAVED_TEST_RE = /(?:\r\n|\r|\n)(?!data:)[^\r\n]+(?=\r\n|\r|\n)/;
+// 致命 1/2: 批快路径遇 HTML 注释(含常见编码/零宽形态)或 OSC/DCS/SOS/PM/APC 引导符直接降级逐块慢路径
+const BATCH_SLOW_PATH_RE = /(?:<|\\u003[cC]|%3[cC])[\u200B-\u200F\u00AD\u034F\u061C\u2060-\u2064\u2066-\u2069\uFEFF]*(?:!|\\u0021|%21)(?:--|\\u002[dD]|%2[dD])|[\u0090\u0098\u009D\u009E\u009F]|\u001B[\]PX^_]|\\u00(?:1[bB]|9[08dDeEfF])|%1[bB]|%[cC]2%9[08dDeEfF]/;
+// 致命 3: 进入 oversized 后仅允许单行 data: 负载延续, 禁止块内出现任何后续非空行
+const OVERSIZED_ANY_NEXT_LINE_RE = /(?:\r\n|\r|\n)[^\r\n]/;
+const OVERSIZED_TYPE_ERROR_RE = /(?<!\\)"type"\s*:\s*"error"/;
+const JSON_U_ONLY_RE = /\\u([0-9a-fA-F]{4})/g;
+const VISIBLE_STRIP_RE = /[\s\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
+// 重要 1: 顶层 JSON 前 256 字节内匹配未转义 "type" 与 "error", 兼容 {"index":0,"type":"content_block_delta"} 等键序
+const DATA_TYPE_HEAD_RE = /^\s*\{[^{}]{0,256}(?<!\\)"type"\s*:\s*"([^"]+)"/;
+const DATA_ERROR_HEAD_RE = /^\s*\{[^{}]{0,256}(?<!\\)"error"\s*:/;
+const SMALL_CHUNK_SCAN_THRESHOLD = 4096;
 
 function isLineBreakCode(c) {
   return c === 0x0a || c === 0x0d;
+}
+
+// 建议 2: latin1 按步长切片转 UTF-8 时, 若切点落在 UTF-8 续字节(0x80..0xBF)上, 最多向前回退 3 字节防 \uFFFD
+function alignUtf8Boundary(binStr, minStart, targetEnd) {
+  if (targetEnd >= binStr.length || targetEnd <= minStart) return targetEnd;
+  if ((binStr.charCodeAt(targetEnd) & 0xc0) !== 0x80) return targetEnd;
+  let end = targetEnd;
+  let back = 0;
+  while (end > minStart && back < 3 && (binStr.charCodeAt(end) & 0xc0) === 0x80) {
+    end--;
+    back++;
+  }
+  return end > minStart ? end : targetEnd;
+}
+
+// 检查 latin1 串末尾是否截断了未完结的 UTF-8 多字节序列, 返回完整前缀长度(最多回退 3 字节)
+function trimIncompleteUtf8Tail(binStr) {
+  const len = binStr.length;
+  if (len === 0) return 0;
+  for (let back = 1; back <= 3 && back <= len; back++) {
+    const b = binStr.charCodeAt(len - back);
+    if (b < 0x80) return len; // ASCII, 完整
+    if ((b & 0xc0) === 0x80) continue; // 续字节, 继续向左找引导字节
+    const expected = b >= 0xf0 ? 4 : (b >= 0xe0 ? 3 : (b >= 0xc0 ? 2 : 1));
+    return back < expected ? len - back : len;
+  }
+  return len;
+}
+
+function hasTypeError(winUtf8) {
+  if (OVERSIZED_TYPE_ERROR_RE.test(winUtf8)) return true;
+  if (winUtf8.indexOf('\\u') !== -1) {
+    const dec = winUtf8.replace(JSON_U_ONLY_RE, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    if (OVERSIZED_TYPE_ERROR_RE.test(dec)) return true;
+  }
+  return false;
+}
+
+function toVisibleText(s) {
+  const src = s.indexOf('\\u') !== -1
+    ? s.replace(JSON_U_ONLY_RE, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    : s;
+  return src.replace(VISIBLE_STRIP_RE, '');
 }
 
 // 完整连续换行段感知的反向定界(r255):在 [minStart, maxEnd) 内从右向左查找最后一个不超出 maxEnd 的合法块分隔符终点。
@@ -607,11 +657,11 @@ function textHasSecret(text, secretsOrMatcher) {
   return false;
 }
 
-// 超长块正向白名单门禁(r255 致命 3 收紧):强制要求 dataType 明确属于 NORMAL_EVENT_TYPES,
-// 不允许仅凭 event: ping + 空 data: 放行;同时若存在 event: 字段也必须属于 NORMAL_EVENT_TYPES。
+// 超长块正向白名单门禁(r255 致命 3 + 重要 1):强制要求顶层前 256 字节内存在合法正常 dataType,
+// 兼容任意顶层键序且禁止出现 "error": 或 "type":"error"(含 \uXXXX 写法),同时 event: 若存在须属白名单。
 function canPassOversizedBlock(head, matcher) {
   if (textHasSecret(head, matcher)) return false;
-  if (OVERSIZED_TYPE_ERROR_RE.test(head)) return false;
+  if (hasTypeError(head)) return false;
   const headEv = readSseBlock(head, 1);
   if (headEv.data === null || headEv.junk > 0) return false;
   if (DATA_ERROR_HEAD_RE.test(headEv.data)) return false;
@@ -622,27 +672,33 @@ function canPassOversizedBlock(head, matcher) {
   return true;
 }
 
-function oversizedWindowUnsafe(winUtf8, matcher) {
-  if (OVERSIZED_CTRL_OR_JUNK_LINE_RE.test(winUtf8)) return true;
-  if (OVERSIZED_TYPE_ERROR_RE.test(winUtf8)) return true;
-  if (textHasSecret(winUtf8, matcher)) return true;
+function oversizedWindowUnsafe(pieceUtf8, state, matcher) {
+  const rawWin = state.carry + pieceUtf8;
+  if (OVERSIZED_ANY_NEXT_LINE_RE.test(rawWin)) return true;
+  if (hasTypeError(rawWin)) return true;
+  if (textHasSecret(rawWin, matcher)) return true;
+  state.carry = rawWin.slice(-4096);
+  const visPiece = toVisibleText(pieceUtf8);
+  if (visPiece) {
+    const visWin = state.visCarry + visPiece;
+    if (hasSecretInText(visWin, matcher)) return true;
+    state.visCarry = visWin.slice(-4096);
+  }
   return false;
 }
 
-function oversizedBodyTailUnsafe(binStr, startOffset, matcher) {
+function oversizedBodyTailUnsafe(binStr, startOffset, initVisCarry, matcher) {
   const STEP = 256 * 1024;
-  const OVERLAP = 4 * 1024;
+  const state = { carry: '', visCarry: initVisCarry || '' };
   let pos = Math.max(0, startOffset);
-  let carry = '';
   while (pos < binStr.length) {
-    const end = Math.min(binStr.length, pos + STEP);
+    const rawEnd = Math.min(binStr.length, pos + STEP);
+    const end = alignUtf8Boundary(binStr, pos, rawEnd);
     const pieceUtf8 = Buffer.from(binStr.slice(pos, end), 'latin1').toString('utf8');
-    const win = carry + pieceUtf8;
-    if (oversizedWindowUnsafe(win, matcher)) return { unsafe: true, carry: '' };
-    carry = win.slice(-OVERLAP);
+    if (oversizedWindowUnsafe(pieceUtf8, state, matcher)) return { unsafe: true, state };
     pos = end;
   }
-  return { unsafe: false, carry };
+  return { unsafe: false, state };
 }
 
 function classifyNonSseStart(s) {
@@ -876,11 +932,39 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
     let nonSseState = 0; // 0=待定, 1=合法SSE开头, 2=确定非SSE正文开头
     let nonSseHead = ''; // 待定阶段暂存首个非空白开头(<=16 字节)
     let nonSseCarry = ''; // 非 SSE 未闭合正文跨块滑窗尾部(<=4 KiB)
+    let nonSsePendingParts = []; // 非 SSE 小分片攒批缓冲(>=4 KiB / 换行 / 50ms 触发一次扫描)
+    let nonSsePendingLen = 0;
+    let nonSseLastScanAt = 0;
     let oversized = false; // 当前块超过上限、开头已原样转发:到下一个空行为止都原样转发
-    let oversizedCarry = ''; // oversized 状态流式增量守卫 4 KiB 重叠滑窗
+    let oversizedGuard = { carry: '', visCarry: '' }; // oversized 状态流式守卫: 原始 4 KiB + 可见文本 4 KiB 滑窗
+    let oversizedPendingParts = []; // oversized 小分片攒批缓冲(>=4 KiB / 换行 / 闭合 / EOF 触发)
+    let oversizedPendingLen = 0;
     let fatal = null;
     const writeBin = (s) => clientRes.write(Buffer.from(s, 'latin1'));
-    const resetNonSse = () => { nonSseState = 0; nonSseHead = ''; nonSseCarry = ''; };
+    const resetNonSse = () => {
+      nonSseState = 0;
+      nonSseHead = '';
+      nonSseCarry = '';
+      nonSsePendingParts = [];
+      nonSsePendingLen = 0;
+      nonSseLastScanAt = 0;
+    };
+    const flushOversizedPending = (force = false) => {
+      if (oversizedPendingLen === 0 || fatal) return;
+      const joined = oversizedPendingParts.length === 1 ? oversizedPendingParts[0] : oversizedPendingParts.join('');
+      const cut = force ? joined.length : trimIncompleteUtf8Tail(joined);
+      if (cut === 0) return;
+      const toSend = cut === joined.length ? joined : joined.slice(0, cut);
+      const remain = cut === joined.length ? '' : joined.slice(cut);
+      oversizedPendingParts = remain ? [remain] : [];
+      oversizedPendingLen = remain.length;
+      const pieceUtf8 = Buffer.from(toSend, 'latin1').toString('utf8');
+      if (oversizedWindowUnsafe(pieceUtf8, oversizedGuard, matcher)) {
+        fatal = { obj: null, data: MESSAGE_UNPROCESSABLE };
+        return;
+      }
+      writeBin(toSend);
+    };
     const joinPend = () => {
       if (pendParts.length === 0) return '';
       const s = pendParts.length === 1 ? pendParts[0] : pendParts.join('');
@@ -928,8 +1012,10 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         const fullBin = isInitialRest ? pieceBin : joinPend();
         if (!isInitialRest) { pendParts = [fullBin]; pendLen = fullBin.length; pendTail = fullBin.slice(-3); }
         const fullUtf8 = Buffer.from(fullBin, 'latin1').toString('utf8');
+        nonSseLastScanAt = Date.now();
         if (textHasSecret(fullUtf8, matcher)) {
-          const headText = fullUtf8.length > RAW_CHECK_UNITS ? fullUtf8.slice(0, RAW_CHECK_UNITS) : fullUtf8;
+          const headEnd = alignUtf8Boundary(fullBin, 0, Math.min(fullBin.length, RAW_CHECK_UNITS));
+          const headText = Buffer.from(fullBin.slice(0, headEnd), 'latin1').toString('utf8');
           const j0 = parseOrUndefined(headText.trim());
           fatal = { obj: isPlainObject(j0) ? j0 : null, data: headText };
           return;
@@ -937,12 +1023,28 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         nonSseCarry = fullUtf8.slice(-4096);
         return;
       }
-      const pieceUtf8 = Buffer.from(pieceBin, 'latin1').toString('utf8');
+      // nonSseState === 2: 小分片攒批至 >=4 KiB、含换行或距上次扫描 >=50ms 再触发一次滑窗扫描
+      nonSsePendingParts.push(pieceBin);
+      nonSsePendingLen += pieceBin.length;
+      const now = Date.now();
+      const shouldScan = nonSsePendingLen >= SMALL_CHUNK_SCAN_THRESHOLD
+        || pieceBin.indexOf('\n') !== -1 || pieceBin.indexOf('\r') !== -1
+        || (now - nonSseLastScanAt >= 50);
+      if (!shouldScan) return;
+      const joined = nonSsePendingParts.length === 1 ? nonSsePendingParts[0] : nonSsePendingParts.join('');
+      const cut = trimIncompleteUtf8Tail(joined);
+      if (cut === 0) return;
+      const batchBin = cut === joined.length ? joined : joined.slice(0, cut);
+      const remain = cut === joined.length ? '' : joined.slice(cut);
+      nonSsePendingParts = remain ? [remain] : [];
+      nonSsePendingLen = remain.length;
+      nonSseLastScanAt = now;
+      const pieceUtf8 = Buffer.from(batchBin, 'latin1').toString('utf8');
       const win = nonSseCarry + pieceUtf8;
       if (textHasSecret(win, matcher)) {
         const fullBin = joinPend();
-        const headBin = fullBin.length > RAW_CHECK_UNITS ? fullBin.slice(0, RAW_CHECK_UNITS) : fullBin;
-        const headText = Buffer.from(headBin, 'latin1').toString('utf8');
+        const headEnd = alignUtf8Boundary(fullBin, 0, Math.min(fullBin.length, RAW_CHECK_UNITS));
+        const headText = Buffer.from(fullBin.slice(0, headEnd), 'latin1').toString('utf8');
         const j0 = parseOrUndefined(headText.trim());
         fatal = { obj: isPlainObject(j0) ? j0 : null, data: headText };
         return;
@@ -972,9 +1074,12 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
             if (batchEnd - batchStart > PASS_BLOCK_MAX_BYTES) {
               const singleBin = completePart.slice(batchStart, batchEnd);
               const singleEndIdx = singleEnd ? singleEnd.end - batchStart : singleBin.length;
-              const head = Buffer.from(singleBin.slice(0, RAW_CHECK_UNITS), 'latin1').toString('utf8');
+              const headEnd = alignUtf8Boundary(singleBin, 0, Math.min(singleEndIdx, RAW_CHECK_UNITS));
+              const head = Buffer.from(singleBin.slice(0, headEnd), 'latin1').toString('utf8');
+              const initVisCarry = toVisibleText(head).slice(-4096);
+              const tailStart = alignUtf8Boundary(singleBin, 0, Math.max(0, headEnd - 4096));
               if (!canPassOversizedBlock(head, matcher)
-                || oversizedBodyTailUnsafe(singleBin.slice(0, singleEndIdx), Math.max(0, RAW_CHECK_UNITS - 4096), matcher).unsafe) {
+                || oversizedBodyTailUnsafe(singleBin.slice(0, singleEndIdx), tailStart, initVisCarry, matcher).unsafe) {
                 fatal = { obj: null, data: head };
                 return;
               }
@@ -1025,7 +1130,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       const pieceBin = b.toString('latin1');
       if (!pieceBin) return;
 
-      // 步骤 1:顺序流水处理 oversized === true(含流式增量 4 KiB 滑窗守卫)
+      // 步骤 1:顺序流水处理 oversized === true(含 >=4 KiB 小分片攒批 + 原始/可见双 4 KiB 滑窗守卫)
       if (oversized) {
         const cur = joinPend() + pieceBin;
         const scanLimit = cur.endsWith('\r') ? cur.length - 1 : cur.length;
@@ -1036,28 +1141,29 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
           const flushLen = cur.length - keep;
           if (flushLen > 0) {
             const flushPart = cur.slice(0, flushLen);
-            const win = oversizedCarry + Buffer.from(flushPart, 'latin1').toString('utf8');
-            if (oversizedWindowUnsafe(win, matcher)) {
-              fatal = { obj: null, data: MESSAGE_UNPROCESSABLE };
-              return;
+            oversizedPendingParts.push(flushPart);
+            oversizedPendingLen += flushPart.length;
+            if (oversizedPendingLen >= SMALL_CHUNK_SCAN_THRESHOLD
+              || flushPart.indexOf('\n') !== -1 || flushPart.indexOf('\r') !== -1) {
+              flushOversizedPending(false);
+              if (fatal) return;
             }
-            oversizedCarry = win.slice(-4096);
-            writeBin(flushPart);
           }
           setPend(keep > 0 ? cur.slice(flushLen) : '');
           return;
         }
         if (e.end > 0) {
           const tailBody = cur.slice(0, e.end);
-          const win = oversizedCarry + Buffer.from(tailBody, 'latin1').toString('utf8');
-          if (oversizedWindowUnsafe(win, matcher)) {
-            fatal = { obj: null, data: MESSAGE_UNPROCESSABLE };
-            return;
-          }
+          oversizedPendingParts.push(tailBody);
+          oversizedPendingLen += tailBody.length;
         }
-        writeBin(cur.slice(0, e.next));
+        flushOversizedPending(true);
+        if (fatal) return;
+        writeBin(cur.slice(e.end, e.next));
         oversized = false;
-        oversizedCarry = '';
+        oversizedGuard = { carry: '', visCarry: '' };
+        oversizedPendingParts = [];
+        oversizedPendingLen = 0;
         const rest = cur.slice(e.next);
         if (!rest) return;
         const rLimit = rest.endsWith('\r') ? rest.length - 1 : rest.length;
@@ -1118,21 +1224,26 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       // 步骤 4:未闭合 pend 超长门禁(白名单 + 已累积 128 KiB..pend 尾部流式守卫)
       if (!fatal && pendLen > PASS_BLOCK_MAX_BYTES) {
         const cur = joinPend();
-        const head = Buffer.from(cur.slice(0, RAW_CHECK_UNITS), 'latin1').toString('utf8');
+        const headEnd = alignUtf8Boundary(cur, 0, Math.min(cur.length, RAW_CHECK_UNITS));
+        const head = Buffer.from(cur.slice(0, headEnd), 'latin1').toString('utf8');
         if (!canPassOversizedBlock(head, matcher)) {
           fatal = { obj: null, data: head };
           return;
         }
         const keep = trailingLineBreakKeep(cur);
-        const flushLen = cur.length - keep;
-        const tailCheck = oversizedBodyTailUnsafe(cur.slice(0, flushLen), Math.max(0, RAW_CHECK_UNITS - 4096), matcher);
+        const flushLen = alignUtf8Boundary(cur, 0, cur.length - keep);
+        const initVisCarry = toVisibleText(head).slice(-4096);
+        const tailStart = alignUtf8Boundary(cur, 0, Math.max(0, headEnd - 4096));
+        const tailCheck = oversizedBodyTailUnsafe(cur.slice(0, flushLen), tailStart, initVisCarry, matcher);
         if (tailCheck.unsafe) {
           fatal = { obj: null, data: head };
           return;
         }
-        oversizedCarry = tailCheck.carry;
+        oversizedGuard = tailCheck.state;
+        oversizedPendingParts = [];
+        oversizedPendingLen = 0;
         if (flushLen > 0) writeBin(cur.slice(0, flushLen));
-        setPend(keep > 0 ? cur.slice(flushLen) : '');
+        setPend(flushLen < cur.length ? cur.slice(flushLen) : '');
         oversized = true;
       }
     };
@@ -1158,19 +1269,29 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       abortProxyTiming(timingEntry);
     }
     try {
-      if (!fatal && pendLen > 0) {
-        const cur = joinPend();
-        if (oversized) {
-          writeBin(cur);
-        } else {
-          const lastNext = findLastSeparatorEnd(cur, 0, cur.length);
-          let rest = cur;
-          if (lastNext > 0) {
-            processComplete(cur.slice(0, lastNext));
-            rest = cur.slice(lastNext);
+      if (!fatal && oversized) {
+        if (pendLen > 0) {
+          const cur = joinPend();
+          if (cur.replace(/[\r\n]/g, '').length > 0) {
+            oversizedPendingParts.push(cur);
+            oversizedPendingLen += cur.length;
+            flushOversizedPending(true);
+          } else {
+            flushOversizedPending(true);
+            if (!fatal) writeBin(cur);
           }
-          if (!fatal && rest) emit(rest, '');
+        } else {
+          flushOversizedPending(true);
         }
+      } else if (!fatal && pendLen > 0) {
+        const cur = joinPend();
+        const lastNext = findLastSeparatorEnd(cur, 0, cur.length);
+        let rest = cur;
+        if (lastNext > 0) {
+          processComplete(cur.slice(0, lastNext));
+          rest = cur.slice(lastNext);
+        }
+        if (!fatal && rest) emit(rest, '');
       }
     } catch {
       abortProxyTiming(timingEntry);

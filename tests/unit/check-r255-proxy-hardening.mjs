@@ -867,6 +867,139 @@ process.on('unhandledRejection', (err) => unhandled.push(err));
     ok('W7-S1/S3 extra invisibles, sync cancel throw, client close abort timing');
   }
 
+  // (6h) W8 独立安全复审二轮攻击载荷与回归(3 致命 + 1 重要 + 2 建议)
+  {
+    // 致命 1: HTML 注释内嵌标签拆分 + 编码/零宽态 <!-- 跨块夹击
+    const commentNestedTag = `<!-- ${parts7.map((p) => `<p>${p}</p>`).join('')} -->`;
+    assert.equal(hasSecretInText(commentNestedTag, [KEY]), true, 'W8-F1 注释内嵌 <p> 标签拆分 hasSecretInText');
+    const redNested = redactSecrets(commentNestedTag, [KEY]);
+    assert.ok(redNested.includes('***'), `W8-F1 注释内嵌标签打码: ${redNested}`);
+    noWindows(redNested.replace(/<[^>]*>|\s/g, ''), KEY, 'W8-F1 注释内嵌标签');
+
+    for (const [lbl, openCmt] of [
+      ['\\u003c!--', ': \\u003c!--\n\n'],
+      ['%3C!--', ': %3C!--\n\n'],
+      ['<\\u200b!--', ': <\u200B!--\n\n'],
+      ['<\\u0021--', ': <\\u0021--\n\n'],
+    ]) {
+      const errBlk = `event: error\ndata: {"type":"error","error":{"type":"api_error","message":"${parts7.map((p) => `<p>${p}</p>`).join('')}"}}\n\n`;
+      const full = START + openCmt + errBlk + ': -->\n\n' + PING;
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(full);
+      };
+      const r = await postAn(true);
+      const txt = r.buf.toString('utf8');
+      assert.equal(r.status, 200);
+      assert.ok(txt.includes('***'), `W8-F1b 跨块 ${lbl} 夹击应打码: ${txt}`);
+      noWindows(txt.replace(/<[^>]*>|\s/g, ''), KEY, `W8-F1b ${lbl}`);
+    }
+    ok('W8-F1 HTML comment nested tags & escaped cross-block sandwich');
+
+    // 致命 2: 多行 data: 夹未知字段 foo: bar 或无冒号 data 行
+    for (const [lbl, mid] of [['foo: bar', 'foo: bar'], ['无冒号 data', 'data']]) {
+      const blk = `event: error\ndata: ${parts7.join(`\n${mid}\ndata: `)}`;
+      const rBlk = redactSseBlock(L1(blk), [KEY]);
+      assert.ok(rBlk && rBlk.fatal, `W8-F2 ${lbl} redactSseBlock 必须拦截`);
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(START + blk + '\n\n' + PING);
+      };
+      const r = await postAn(true);
+      const txt = r.buf.toString('utf8');
+      assert.ok(txt.includes('event: error'), `W8-F2 流式 ${lbl} 必须拦截`);
+      noWindows(txt.replace(new RegExp(`\\n${mid}\\ndata: `, 'g'), ''), KEY, `W8-F2 流式 ${lbl}`);
+    }
+    ok('W8-F2 multi-line data interleaved unknown field & bare data');
+
+    // 致命 3: 超长块流式守卫拦截 "\u0065rror"、块内多行 data:/:、以及 5000 \u200b 冲刷 4 KiB 滑窗
+    const validHead = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"';
+    for (const [lbl, attackTail] of [
+      ['\\u0065rror 转义', '","x":{"type":"\\u0065rror","error":{"message":"bad"}}}\n\n'],
+      ['块内多行 data: 续行', '"\ndata: {"type":"error","error":{"message":"bad"}}\n\n'],
+      ['块内夹 : 注释行', '"\n: sneaky\ndata: ok\n\n'],
+      ['5000 \\u200b 冲刷滑窗', parts7.join('\u200B'.repeat(5000)) + '"}\n\n'],
+      ['5000 字面 \\\\u200b 冲刷滑窗', parts7.join('\\u200b'.repeat(5000)) + '"}\n\n'],
+    ]) {
+      const chunk1 = validHead + 'a'.repeat(1100 * 1024);
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(chunk1);
+        await new Promise((r) => setTimeout(r, 10));
+        res.write(attackTail);
+        res.end();
+      };
+      const r = await postAn(true);
+      const txt = r.buf.toString('utf8');
+      assert.equal(r.status, 200);
+      assert.ok(txt.includes('event: error'), `W8-F3 ${lbl} 必须触发 fatal`);
+      noWindows(txt.replace(/[\u200B\s]/g, '').replace(/\\u200b/g, ''), KEY, `W8-F3 ${lbl}`);
+    }
+    ok('W8-F3 oversized unicode error / multi-line / 5000 zwsp flush blocked');
+
+    // 重要 1a: 1.5 MiB 正常超长块 {"index":0,"type":"content_block_delta",...}(含转义 \"type\":\"error\")绝不误杀
+    {
+      const payload = 'event: content_block_delta\ndata: {"index":0,"type":"content_block_delta","delta":{"type":"text_delta","text":"example {\\"type\\":\\"error\\"} '
+        + 'b'.repeat(1500 * 1024) + '"}}\n\n';
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.end(payload);
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 200);
+      assert.equal(r.buf.length, Buffer.byteLength(START) + Buffer.byteLength(payload), 'W8-I1a 1.5 MiB 键序重排合法块完整透传不误杀');
+      ok('W8-I1a 1.5MiB reordered key normal oversized block allowed');
+    }
+
+    // 重要 1b: 小分片流式(16 字节碎片)抗 CPU 放大(< 500ms)
+    {
+      const head = 'event: content_block_delta\ndata: {"index":0,"type":"content_block_delta","delta":{"type":"text_delta","text":"';
+      const bigPrefix = Buffer.from(head + 'c'.repeat(1050 * 1024), 'utf8');
+      const fragTail = Buffer.from('你好世界'.repeat(16 * 1024) + '"}}\n\n', 'utf8'); // ~192 KiB 中文切 16B 碎片
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(bigPrefix);
+        for (let i = 0; i < fragTail.length; i += 16) res.write(fragTail.subarray(i, i + 16));
+        res.end();
+      };
+      const t0 = Date.now();
+      const r = await postAn(true);
+      const ms = Date.now() - t0;
+      assert.equal(r.status, 200);
+      assert.equal(r.buf.length, Buffer.byteLength(START) + bigPrefix.length + fragTail.length, 'W8-I1b 16B 碎片中文完整无丢字节');
+      assert.ok(!r.buf.toString('utf8').includes('\uFFFD'), 'W8-I1b UTF-8 边界对齐无乱码');
+      assert.ok(ms < 500, `W8-I1b 16B 碎片流耗时 ${ms}ms 应 < 500ms`);
+      ok(`W8-I1b 16B fragment oversized O(n) & UTF-8 safe (${ms}ms)`);
+    }
+
+    // 建议 1: readCapped 在 reader.cancel() 同步 throw 时仍释放锁且不抛二次异常
+    {
+      let released1 = false;
+      const syncThrowReader1 = {
+        async read() { return { done: false, value: new Uint8Array(64) }; },
+        cancel() { throw new Error('sync cancel boom 1'); },
+        releaseLock() { released1 = true; },
+      };
+      const rc1 = await readCappedBody({ getReader: () => syncThrowReader1 }, 16);
+      assert.equal(rc1.overflow, true);
+      assert.equal(released1, true, 'W8-S1 upstream-errors readCapped 同步 cancel throw 仍 releaseLock');
+
+      let released2 = false;
+      const syncThrowReader2 = {
+        async read() { return { done: false, value: new Uint8Array(64) }; },
+        cancel() { throw new Error('sync cancel boom 2'); },
+        releaseLock() { released2 = true; },
+      };
+      const rc2 = await readCappedRes({ headers: new Headers(), body: { getReader: () => syncThrowReader2 } }, 16);
+      assert.equal(rc2, null);
+      assert.equal(released2, true, 'W8-S1 read-capped.js readCapped 同步 cancel throw 仍 releaseLock');
+      ok('W8-S1 readCapped sync cancel throw guarded');
+    }
+  }
+
   await new Promise((r) => upstream.close(r));
 }
 

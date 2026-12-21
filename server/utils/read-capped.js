@@ -34,7 +34,9 @@ export async function readCapped(res, maxBytes = 1_000_000) {
       failed = true;
       throw err;
     } finally {
-      if (overflow || failed) await reader.cancel().catch(() => {});
+      if (overflow || failed) {
+        try { await Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+      }
       try { reader.releaseLock(); } catch {}
     }
     return Buffer.concat(parts).toString('utf8');
@@ -51,7 +53,9 @@ export async function readCapped(res, maxBytes = 1_000_000) {
     failed = true;
     throw err;
   } finally {
-    if (overflow || failed) await res.body?.cancel?.().catch(() => {});
+    if (overflow || failed) {
+      try { await Promise.resolve(res.body?.cancel?.()).catch(() => {}); } catch {}
+    }
   }
   return Buffer.concat(parts).toString('utf8');
 }
