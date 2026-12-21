@@ -188,6 +188,7 @@ function createScanCmdFrame(kind, extra) {
     pendingTimeOpt: false,
     pendingCoprocName: false,
     pendingFuncName: false,
+    afterForLead: false,
     afterCmdIdent: false,
     curWord: '',
     wordLen: 0,
@@ -207,6 +208,7 @@ function flushScanWord(frame) {
     const cs = frame.caseStack.length > 0 ? frame.caseStack[frame.caseStack.length - 1] : null;
     const inCmdPos = cs === null || cs === 'body';
     frame.afterCmdIdent = false;
+    frame.afterForLead = false;
     const w = frame.curWord;
     const isKeyword = frame.wordPure && CASE_NON_FUNC_KEYWORDS.has(w);
     const isValidFuncName = frame.wordFuncOk && frame.wordLen > 0 && !isKeyword;
@@ -230,6 +232,12 @@ function flushScanWord(frame) {
         frame.pendingTimeOpt = false;
         frame.pendingCoprocName = false;
         frame.pendingFuncName = false;
+      } else if (inCmdPos && frame.cmdStart && w === 'for') {
+        frame.afterForLead = true;
+        frame.cmdStart = false;
+        frame.pendingTimeOpt = false;
+        frame.pendingCoprocName = false;
+        frame.pendingFuncName = false;
       } else if (inCmdPos && frame.cmdStart && w === 'time') {
         frame.pendingTimeOpt = true;
         frame.pendingCoprocName = false;
@@ -242,7 +250,7 @@ function flushScanWord(frame) {
         frame.pendingFuncName = true;
         frame.pendingTimeOpt = false;
         frame.pendingCoprocName = false;
-      } else if (inCmdPos && frame.pendingTimeOpt && w === '-p') {
+      } else if (inCmdPos && frame.pendingTimeOpt && (w === '-p' || w === '--')) {
         frame.pendingTimeOpt = false;
       } else if (inCmdPos && frame.pendingFuncName && isValidFuncName) {
         frame.pendingFuncName = false;
@@ -298,6 +306,57 @@ function buildExpansionMaps(cmd) {
   let curLine = 0;
   let hasUnclosedCaseParen = false;
   let hasBadHeredoc = false;
+  let cmdArithBudget = n * 2 + 64;
+  // 致命 2(十七轮):轻量判断命令位 (( 是否配对闭合为连续 '))' 算术命令(跳过内部单/双引号与反引号,预算受限防 O(n^2))。
+  const findCmdArithClose = (startPos) => {
+    let depth = 1;
+    let k = startPos;
+    while (k < n) {
+      cmdArithBudget -= 1;
+      if (cmdArithBudget < 0) return null;
+      const ch = cmd[k];
+      if (ch === '\\') { k += 2; continue; }
+      if (ch === "'") {
+        const end = cmd.indexOf("'", k + 1);
+        if (end < 0) return null;
+        k = end + 1;
+        continue;
+      }
+      if (ch === '"') {
+        let q = k + 1;
+        let closed = false;
+        while (q < n) {
+          cmdArithBudget -= 1;
+          if (cmdArithBudget < 0) return null;
+          if (cmd[q] === '\\') { q += 2; continue; }
+          if (cmd[q] === '"') { closed = true; q += 1; break; }
+          q += 1;
+        }
+        if (!closed) return null;
+        k = q;
+        continue;
+      }
+      if (ch === '`') {
+        const end = closeQuoted(cmd, k + 1, '`');
+        if (end < 0) return null;
+        k = end + 1;
+        continue;
+      }
+      if (ch === '(') { depth += 1; k += 1; continue; }
+      if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          const nextParen = skipLineContinuations(cmd, k + 1);
+          if (cmd[nextParen] === ')') return { innerClose: k, outerClose: nextParen };
+          return null;
+        }
+        k += 1;
+        continue;
+      }
+      k += 1;
+    }
+    return null;
+  };
   const frames = [createScanCmdFrame('root')];
 
   for (let i = 0; i < n;) {
@@ -376,6 +435,12 @@ function buildExpansionMaps(cmd) {
 
     // 非引号作用域:'root' / 'paren' / 'arith' / 'brace' / 'bracket' / 'innerParen'
     // 致命 2(十轮):arith 帧同步追踪 caseStack、词首 # 注释(16#ff 必在 inWord===true)与带闭合行 heredoc(不误伤 $(( 1 << 2 )))
+    if (top.kind === 'cmdArith' && i === top.closeInner) {
+      frames.pop();
+      i = top.closeOuter + 1;
+      continue;
+    }
+
     const isCmdCtx = top.kind === 'root' || top.kind === 'paren' || top.kind === 'innerParen';
     const isCaseCtx = isCmdCtx || top.kind === 'arith';
 
@@ -597,6 +662,8 @@ function buildExpansionMaps(cmd) {
     if (c === '(') {
       const wasInWord = top.inWord;
       const wasCmdStart = top.cmdStart;
+      const wasAfterForLead = top.afterForLead;
+      const wasForTight = wasInWord && wasCmdStart && top.wordPure && top.curWord === 'for';
       const wasAfterCmdIdent = top.afterCmdIdent;
       const prevChar = i > 0 ? cmd[i - 1] : '';
       const wasFuncAtCmdStart = wasInWord && wasCmdStart && top.wordFuncOk
@@ -604,6 +671,22 @@ function buildExpansionMaps(cmd) {
         && !(top.wordPure && CASE_NON_FUNC_KEYWORDS.has(top.curWord));
       flushScanWord(top);
       top.afterCmdIdent = false;
+      top.afterForLead = false;
+      if (isCmdCtx && lineIndex && ((!wasInWord && (wasCmdStart || wasAfterForLead) && prevChar !== '<' && prevChar !== '>') || wasForTight)) {
+        const p2 = skipLineContinuations(cmd, i + 1);
+        if (cmd[p2] === '(') {
+          const ca = findCmdArithClose(p2 + 1);
+          if (ca) {
+            top.pendingTimeOpt = false;
+            top.pendingCoprocName = false;
+            top.pendingFuncName = false;
+            top.cmdStart = false;
+            frames.push(createScanCmdFrame('cmdArith', { closeInner: ca.innerClose, closeOuter: ca.outerClose }));
+            i = p2 + 1;
+            continue;
+          }
+        }
+      }
       if (!wasInWord && isCaseCtx && top.caseStack.length > 0) {
         const cs = top.caseStack[top.caseStack.length - 1];
         if (cs === 'patternStart' || cs === 'patternCont') {
@@ -714,7 +797,10 @@ function buildExpansionMaps(cmd) {
 
     if (FIND_WORD_BREAKS.has(c)) {
       flushScanWord(top);
-      if (c !== ' ' && c !== '\t') top.afterCmdIdent = false;
+      if (c !== ' ' && c !== '\t') {
+        top.afterCmdIdent = false;
+        top.afterForLead = false;
+      }
       const cs = (isCaseCtx && top.caseStack.length > 0) ? top.caseStack[top.caseStack.length - 1] : null;
       if (cs === 'patternStart' && c === '|') {
         top.caseStack[top.caseStack.length - 1] = 'patternCont';
@@ -779,7 +865,7 @@ function partsMatchExact(parts, target) {
   return true;
 }
 
-function partsCanEndWithFind(baseParts) {
+function partsCanEndWithFind(baseParts, minMatched = 2) {
   const m = baseParts.length;
   if (m <= 1) return false;
   const target = 'find';
@@ -805,7 +891,7 @@ function partsCanEndWithFind(baseParts) {
       break;
     }
   }
-  return matched >= 2;
+  return matched >= minMatched;
 }
 
 // 致命 1(八轮):结构化封闭前提——仅整条输入为唯一单条简单 find 命令(无前置命令/分隔符/赋值前缀)时才允许只读路径替换放行,
@@ -1500,7 +1586,7 @@ function bashFindExecExpanded(cmd, depth, budget) {
         const baseSkeleton = baseParts.join('');
         if (
           baseSkeleton.endsWith('find')
-          || (itemHasExp && (baseSkeleton === '' || partsCanEndWithFind(baseParts)))
+          || (itemHasExp && (baseSkeleton === '' || partsCanEndWithFind(baseParts, 1)))
         ) {
           sawFindItem = true;
         }
@@ -1791,7 +1877,7 @@ function bashFindExecExpanded(cmd, depth, budget) {
       }
     }
 
-    if (c === '{' && hasUnquotedBraceExpansion(top, i, top.closePos)) {
+    if (c === '{' && (top.sawFind || top.sawCmdPosSubExp || top.atCmdStart) && hasUnquotedBraceExpansion(top, i, top.closePos)) {
       if (top.sawFind || top.sawCmdPosSubExp) return true;
       if (top.atCmdStart) {
         if (isBraceListDangerousFind(i, top.closePos)) return true;
@@ -1957,7 +2043,7 @@ function psDecodeBacktickAt(s, k) {
 }
 // 致命 3(十三轮):PowerShell 简单变量名字符集(含十进制数字与非 ASCII Unicode 字符)
 const PS_SIMPLE_VAR_CHAR = /[A-Za-z0-9_\u0080-\uFFFF]/;
-// 致命 3(十六轮):懒计算全串最后一个满足 ')' 后(经空白/块注释)紧跟 '(' 的下标,O(n) 且全串至多算 1 次。
+// 致命 3(十六/十七轮):懒计算全串最后一个满足 ')' 后(经空白/块注释)紧跟 '(' 或 '.'(且后方存在 '(') 的下标,O(n) 且全串至多算 1 次。
 function psGetLastCloseThenOpenParen(s, state) {
   if (state.lastCloseThenOpenParen !== -3) return state.lastCloseThenOpenParen;
   let last = -1;
@@ -1966,12 +2052,13 @@ function psGetLastCloseThenOpenParen(s, state) {
     if (s[p] !== ')') continue;
     const nx = psSkipWsAndBlockComments(s, p + 1, state, false);
     if (nx === -2) { state.lastCloseThenOpenParen = -2; return -2; }
-    if (nx >= 0 && nx < n && s[nx] === '(') last = p;
+    if (nx >= 0 && nx < n && (s[nx] === '(' || (s[nx] === '.' && state.lastOpenParen > nx))) last = p;
   }
   state.lastCloseThenOpenParen = last;
   return last;
 }
-// 致命 3(十六轮):轻量跳过 .(expr) 括号成员名表达式(感知单/双引号并接入 skipBudget),返回闭合 ')' 下标或 -1 / -2。
+// 致命 3(十六/十七轮):轻量跳过 .(expr) 括号成员名表达式(感知单/双引号并接入 skipBudget),
+// 遇 <# / # / @' / @" 或双引号内 $( 返回 -3(由调用处结合后方是否存在 '(' fail-closed),返回闭合 ')' 下标或 -1 / -2 / -3。
 function psCloseMemberParen(s, openPos, state) {
   const n = s.length;
   let depth = 1;
@@ -1982,6 +2069,8 @@ function psCloseMemberParen(s, openPos, state) {
       if (state.skipBudget < 0) return -2;
     }
     const ch = s[k];
+    if (ch === '#' || (ch === '<' && s[k + 1] === '#')) return -3;
+    if (ch === '@' && (PS_SINGLE_QUOTES.includes(s[k + 1]) || PS_DOUBLE_QUOTES.includes(s[k + 1]))) return -3;
     if (PS_SINGLE_QUOTES.includes(ch)) {
       k += 1;
       while (k < n) {
@@ -2000,6 +2089,7 @@ function psCloseMemberParen(s, openPos, state) {
       while (k < n) {
         if (state) { state.skipBudget -= 1; if (state.skipBudget < 0) return -2; }
         if (s[k] === '`') { k += 2; continue; }
+        if (s[k] === '$' && s[k + 1] === '(') return -3;
         if (PS_DOUBLE_QUOTES.includes(s[k])) {
           if (k + 1 < n && PS_DOUBLE_QUOTES.includes(s[k + 1])) { k += 2; continue; }
           k += 1;
@@ -2022,11 +2112,12 @@ function psMatchMemberWord(s, pos, expected, state, isStatic = false) {
   const n = s.length;
   if (pos >= n) return -1;
   const ch = s[pos];
-  // 致命 3(十六轮):覆盖 ::('De'+'lete')() / .('De'+'lete')() / .Delete.('In'+'voke')() 动态括号成员调用
+  // 致命 3(十六/十七轮):覆盖 ::('De'+'lete')() / .('De'+'lete')() / .Delete.('In'+'voke')() 与含注释/子表达式的动态括号成员调用
   if (ch === '(') {
     if (isStatic) return (state && state.lastOpenParen > pos) ? -2 : -1;
     const close = psCloseMemberParen(s, pos, state);
     if (close === -2) return -2;
+    if (close === -3) return (state && state.lastOpenParen > pos) ? -2 : -1;
     return close >= 0 ? close + 1 : -1;
   }
   // 致命 3(十六轮):覆盖 ::$(...)() / .$(...)() / ::$m() / .$m() / .${m}() 非双引号动态成员调用
@@ -2683,7 +2774,7 @@ function psNarrowCommandUnclear(cmd) {
     }
 
     if ((c === '$' || c === '@') && cmd[i + 1] === '(') {
-      if (top.inForeachStmt || top.inProviderWriteStmt) return true;
+      if (top.inForeachStmt || top.inProviderWriteStmt || top.afterDot) return true;
       top.afterDot = false;
       top.inBareWord = false;
       const inheritPM = top.inProviderMutateStmt || top.inheritedProviderMutate;
@@ -3693,32 +3784,14 @@ function hasHeredocOp(cmd) {
   }
   return false;
 }
-// 致命 2(十六轮):扫描旧式算术展开 $[...](start 在 '[' 之后);含 << / $( / ` 或未闭合返回 -1 fail-closed。
+// 致命 2(十六轮) + 致命 1(十七轮):扫描旧式算术展开 $[...](start 在 '[' 之后);含单/双引号、<<、$(、` 或未闭合一律返回 -1 fail-closed。
 function scanOldArithBracket(cmd, start) {
   const n = cmd.length;
   let depth = 1;
   for (let k = start; k < n;) {
     const ch = cmd[k];
     if (ch === '\\') { k += 2; continue; }
-    if (ch === "'") {
-      const end = cmd.indexOf("'", k + 1);
-      if (end < 0) return -1;
-      k = end + 1;
-      continue;
-    }
-    if (ch === '"') {
-      let q = k + 1;
-      let closed = false;
-      while (q < n) {
-        if (cmd[q] === '\\') { q += 2; continue; }
-        if (cmd[q] === '`' || (cmd[q] === '$' && cmd[skipLineContinuations(cmd, q + 1)] === '(')) return -1;
-        if (cmd[q] === '"') { closed = true; q += 1; break; }
-        q += 1;
-      }
-      if (!closed) return -1;
-      k = q;
-      continue;
-    }
+    if (ch === "'" || ch === '"') return -1;
     if (ch === '<' && matchHeredocOp(cmd, k) >= 0) return -1;
     if (ch === '`') return -1;
     if (ch === '$') {
@@ -3738,6 +3811,38 @@ function scanOldArithBracket(cmd, start) {
     k += 1;
   }
   return -1;
+}
+// 致命 2(十七轮):判定 words 是否为可后接 ((...)) 算术命令的复合前导词链(KEYWORD_PREFIXES、for、time [-p|--]、coproc [NAME]、function NAME)。
+function isArithCmdLeadWords(words) {
+  let idx = 0;
+  while (idx < words.length) {
+    const w = words[idx];
+    if (KEYWORD_PREFIXES.has(w) || w === 'for') { idx += 1; continue; }
+    if (w === 'time') {
+      idx += 1;
+      if (idx < words.length && (words[idx] === '-p' || words[idx] === '--')) idx += 1;
+      continue;
+    }
+    if (w === 'coproc') {
+      idx += 1;
+      if (
+        idx < words.length
+        && !KEYWORD_PREFIXES.has(words[idx])
+        && words[idx] !== 'for' && words[idx] !== 'time' && words[idx] !== 'coproc' && words[idx] !== 'function'
+        && /^[A-Za-z_][A-Za-z0-9_]*$/.test(words[idx])
+      ) {
+        idx += 1;
+      }
+      continue;
+    }
+    if (w === 'function') {
+      idx += 1;
+      if (idx < words.length && !CASE_FUNC_BAD_CHAR_RE.test(words[idx])) idx += 1;
+      continue;
+    }
+    return false;
+  }
+  return true;
 }
 // 致命 2(十六轮):扫描 ((...)) 算术命令(start 在第二个 '(' 之后);
 // 若遇单 ')' 提前闭合(嵌套子 shell 如 ((echo a); echo b))返回 { kind: 'subshell' } 退回逐字符检查;
@@ -4123,7 +4228,7 @@ function commandUnclear(cmd, depth) {
       if (cmd[k - 1] === '&' && /[\d-]/.test(cmd[k] || '')) { while (k < n && /[\d-]/.test(cmd[k])) k += 1; i = k; continue; }
       i = k; target = true; continue;
     }
-    if (c === '(' && !inWord && (words.length === 0 || words.every((w) => KEYWORD_PREFIXES.has(w) || w === 'for'))) {
+    if (c === '(' && ((!inWord && isArithCmdLeadWords(words)) || (inWord && cur === 'for' && !target && isArithCmdLeadWords(words)))) {
       const p2 = skipLineContinuations(cmd, i + 1);
       if (cmd[p2] === '(') {
         const ar = scanArithCommand(cmd, p2 + 1);

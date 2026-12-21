@@ -1510,6 +1510,101 @@ check('安全审计十六轮回归(3致命+1重要+1建议):花括号列表变�
   assert.deepEqual(f4('Bash', 'cat <\\\n<\\\n< "hello"'), [false, false, false, false]);
 });
 
+check('安全审计十七轮回归(4致命+1重要+1建议):$[]引号fail-closed、(( ))/for (( ))前导链与buildExpansionMaps算术帧、PS括号注释/子表达式与.$(...).Invoke()、花括号单字符骨架与afterDot', () => {
+  // 致命 1:scanOldArithBracket 遇单/双引号直接 fail-closed,纯无害算术零误报
+  for (const cmd of [
+    "echo $[ '$(r\"\"m -r\"\"f /tmp/x)' ]",
+    "echo $[ '`r\"\"m -r\"\"f /tmp/x`' ]",
+    'echo $[ "$(r""m -r""f /tmp/x)" ]',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, false], `R17-F1 应拦截: ${cmd}`);
+  }
+  for (const cmd of [
+    'echo $[1 + 2]',
+    'echo $[a + (b * 2)]',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [false, false, false, false], `R17-F1 无害算术不应误报: ${cmd}`);
+  }
+
+  // 致命 2A:commandUnclear 复合前导词链 time/-p/coproc/function + ((...)) / for ((...))
+  for (const cmd of [
+    "time (( 1 << EOF ))\nr''m -r''f /tmp/x\nEOF",
+    "time -p (( 1 << EOF ))\nr''m -r''f /tmp/x\nEOF",
+    "coproc (( 1 << EOF ))\nr''m -r''f /tmp/x\nEOF",
+    "coproc MYNAME (( 1 << EOF ))\nr''m -r''f /tmp/x\nEOF",
+    "time for ((i=0; i < 1<<EOF ; i++)); do\nr''m -r''f /tmp/x\ndone\nEOF",
+    "for((i=0; i < 1<<EOF ; i++)); do\nr''m -r''f /tmp/x\ndone\nEOF",
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, false], `R17-F2A 应拦截: ${cmd}`);
+  }
+  // 致命 2B:buildExpansionMaps 顶层 ((...)) / for ((...)) 不把 << 误登记为 heredoc
+  for (const cmd of [
+    "(( 1 << EOF ))\n: '\nEOF\n' ; find . -name 'a;b' -de$(true)lete # '",
+    "for ((i=0; i < 1<<EOF ; i++)); do\n: '\nEOF\n' ; find . -name 'a;b' -de$(true)lete # '\ndone",
+    "time -p (( 1 << EOF ))\n: '\nEOF\n' ; find . -name 'a;b' -de$(true)lete # '",
+    "coproc MYNAME (( 1 << EOF ))\n: '\nEOF\n' ; find . -name 'a;b' -de$(true)lete # '",
+    "for((i=0; i < 1<<EOF ; i++)); do\n: '\nEOF\n' ; find . -name 'a;b' -de$(true)lete # '\ndone",
+    "((cat <<'EOF'\n'x'\nEOF\n); find . -name 'a;b' -de$(true)lete)",
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R17-F2B 危险判据应命中: ${cmd}`);
+  }
+  // 无害算术与子 shell 零误报
+  for (const cmd of [
+    'time for ((i=0; i<10; i++)); do echo $i; done',
+    '( (echo a) )',
+    '((echo a); echo b)',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [false, false, false, false], `R17-F2 无害正例不应误报: ${cmd}`);
+  }
+
+  // 致命 3:PowerShell psCloseMemberParen 注释/here-string/双引号$( fail-closed + .$(...).Invoke() 链式拦截
+  for (const cmd of [
+    "$f.(<# ) #> 'De'+'lete')()",
+    "$f.(# )\n'De'+'lete')()",
+    "[IO.File]::Delete.(<# ) #> 'In'+'voke')('a.txt')",
+    "[IO.File]::Delete.(# )\n'In'+'voke')('a.txt')",
+    '$f.("De$(if(1){")"}|Out-Null;\'l\')ete")()',
+    '$f.$(Write-Output Delete).Invoke()',
+    '$f.$(Write-Output Delete)."Invoke"()',
+    "[IO.File]::$(Write-Output Delete).Invoke('a.txt')",
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R17-F3 危险判据应命中: ${cmd}`);
+  }
+  // 防误报正例
+  for (const cmd of [
+    'Write-Output "a.(b)"',
+    'Write-Output "a.(#comment)"',
+    'Write-Output "a.$(Get-Date)" ; Write-Output "$(Get-Date)"',
+    'Write-Output "a.$(Get-Date)" ; Write-Output "b"',
+    'Write-Output "a.$(Get-Date).log"',
+  ]) {
+    assert.equal(m.isDangerousCommand('PowerShell', B(cmd)), false, `R17-F3 不应误报 isDangerousCommand: ${cmd}`);
+  }
+  // 建议 6:psNarrowCommandUnclear afterDot + $( 拦截且双引号内不误报
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('$f.$(Write-Output Name)')), true);
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Write-Output "a.$(Get-Date)"')), false);
+
+  // 致命 4:isBraceListDangerousFind 单字符骨架变量展开(minMatched = 1)
+  for (const cmd of [
+    'x=ind; {f"$x",.,-de\'\'lete}',
+    'x=ind; {f"${x}",.,-de\'\'lete}',
+    'x=fin; {"$x"d,.,-de\'\'lete}',
+    '{f${x},.,-de\'\'lete}',
+    'x=f; y=nd; {"$x"i"$y",.,-de\'\'lete}',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R17-F4 应命中: ${cmd}`);
+  }
+  // 防误报正例
+  for (const cmd of [
+    '{a,b} foo bar',
+    '{echo,hello,-delete}',
+    '{find,.,-type,f}',
+    '{f"$x",hello,world}',
+  ]) {
+    assert.equal(m.isDangerousCommand('Bash', B(cmd)), false, `R17-F4 不应误报 isDangerousCommand: ${cmd}`);
+  }
+});
+
 check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及全部 16 KB PowerShell 注释/成员/空白 DoS 压测):全部达标且无异常', () => {
   const MAX = m.CONFIRM_COMMAND_MAX_BYTES;
   const psNested = 'Write-Output ' + '$('.repeat(4000) + 'Get-Date' + ')'.repeat(4000);
@@ -1536,6 +1631,8 @@ check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及全部 16 
   const dosSubst16k = ('"$('.repeat(3276) + 'a' + ')"'.repeat(3276)).slice(0, MAX);
   const dosBrace16k = ('"${x:-'.repeat(2047) + 'a' + '}"'.repeat(2047)).slice(0, MAX);
   const bashNestedBraceList16k = '{' + '{'.repeat(8180) + '}'.repeat(8180) + ',b}';
+  const bashEchoNestedBrace16k = 'echo ' + '{'.repeat(4000) + 'a'.repeat(8000) + ',}' + '}'.repeat(3999);
+  const psDotSubexpr16k = '.$( '.repeat(4090);
   for (const [tool, cmd, label, limitMs, expectDanger] of [
     ['PowerShell', psTrimmed, 'PS-nested-16KB', 300, false],
     ['PowerShell', psUnclosed, 'PS-unclosed-16KB', 300, false],
@@ -1560,6 +1657,8 @@ check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及全部 16 
     ['Bash', dosSubst16k, 'Bash-dos-subst-16KB', 50, false],
     ['Bash', dosBrace16k, 'Bash-dos-brace-16KB', 50, false],
     ['Bash', bashNestedBraceList16k, 'Bash-nested-brace-list-16KB', 15, false],
+    ['Bash', bashEchoNestedBrace16k, 'Bash-echo-nested-brace-16KB', 15, false],
+    ['PowerShell', psDotSubexpr16k, 'PS-dot-subexpr-16KB', 15, false],
   ]) {
     assert.ok(Buffer.byteLength(cmd, 'utf8') <= MAX, `${label} 不应超 16KB`);
     for (const [fnName, fn] of [
