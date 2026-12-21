@@ -233,10 +233,10 @@ export async function openRowContaining(page, ctx, frag) {
 // ───────── 分屏 ─────────
 export const panes = (page) => page.locator('[data-testid="pane"]');
 export async function openSplit(page, n = 2) {
-  let split = page.getByRole('button', { name: '分屏', exact: true }).first();
-  if (!(await split.count())) { await page.locator('[data-testid="panel-dock-toggle"]').first().click().catch(() => {}); await page.waitForTimeout(400); split = page.getByRole('button', { name: '分屏', exact: true }).first(); }
+  const split = page.getByTestId('pane-count').first();
+  await expect(split, '顶栏分屏入口应可见').toBeVisible({ timeout: 8_000 });
   await split.click({ timeout: 8_000 });
-  await page.getByRole('button', { name: String(n), exact: true }).first().click({ timeout: 8_000 });
+  await page.getByTestId(`pane-count-${n}`).first().click({ timeout: 8_000 });
   await page.keyboard.press('Escape').catch(() => {});
   await expect(panes(page), `分屏数应为 ${n}`).toHaveCount(n, { timeout: 10_000 });
 }

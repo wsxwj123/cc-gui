@@ -144,8 +144,7 @@ test('B95 在既有技能管理面板里归档，设置里跟着变（同一个�
   await act(page).click();
   await expect(state(page)).toHaveText('已安装');
   await closeSettings(page);
-  // §9.7 可达性:技能面板的入口在面板坞 rail 里,先展开坞
-  await clickSafe(page, page.getByTestId(TID.panelDockToggle));
+  // §9.7 可达性:版式 C 下技能面板入口在右侧常驻竖轨里,直接点击
   const panel = page.getByRole('button', { name: /技能/ });
   await clickSafe(page, panel.first());
   // 行内的归档按钮只有图标,可访问名取自它的 title「归档 —— …」;

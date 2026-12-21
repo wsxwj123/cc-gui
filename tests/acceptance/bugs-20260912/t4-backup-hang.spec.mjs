@@ -9,7 +9,9 @@
 // 本文件三条用例：
 //   T-402 端点契约：请求发出、成功、**响应里没有全文**；非法/不存在的引用拿不到内容
 //   T-401 界面行为：入口换了新文案、**不再有把全文塞进 DOM 的路径**、点它界面全程有响应
-//   T-403 取证：用户实报的"裁剪历史"路径确实留下整份原文备份（与 T-401 是同一件事的两半）
+//   T-403 取证：改写类历史操作（repair-official-compat）确实留下整份原文备份，且元数据接口不回全文
+//   （注：r217 起 trim 改走原生回退，不再改写 .jsonl 或生成 .histbak-* 备份，因此 T-402/T-403 改用
+//    同属改写类历史操作的 repair-official-compat 验证 .histbak-* 全文备份与不回全文的契约。）
 //   （T-402/T-403 排在 T-401 前面：T-401 修前会把浏览器主线程占住几十秒，历史上偶发过
 //    "跑完它之后隔离实例不再应答"，取证型用例不该被它拖累。）
 //
@@ -124,7 +126,8 @@ test.describe('历史操作备份查看', () => {
   // 这一条故意排在 T-401 前面：T-401 会把浏览器主线程占住 39 秒，历史上偶发过
   // "跑完 T-401 之后隔离实例不再应答"（见 TEST-RUN 的遗留风险）。T-403 只是取证，
   // 不该被排在它后面拖累。
-  test('T-403 用户实报的「裁剪历史」路径同样留下一整份会话原文备份（卡死的直接来源）', async ({ request }) => {
+  // r217 起 trim 改走原生回退，不再改写 .jsonl 或生成 .histbak-*；这里改调同族改写类历史操作 repair-official-compat。
+  test('T-403 改写类历史操作（官方兼容修复）留下一整份会话原文备份且元数据接口不回全文', async ({ request }) => {
     const { baseURL } = getRuntime();
     // 先确认实例还活着：这条若是被"实例没了"害红的，必须报成环境问题而不是产品问题
     const health = await request.get(`${baseURL}/api/health`).catch(() => null);
@@ -135,28 +138,27 @@ test.describe('历史操作备份查看', () => {
     const sessionBytes = fs.statSync(sessionFile).size;
 
     // 与产品客户端同一条合同：先 dryRun 预览，再带令牌与基准版本提交。
-    const preview = await request.post(`${baseURL}/api/sessions/${SESSION_BIG}/trim`, {
-      data: { projectHash: fx.projectHash, fromTimestamp: new Date(Date.UTC(2026, 8, 12, 10, 30)).toISOString(), dryRun: true },
+    const preview = await request.post(`${baseURL}/api/sessions/${SESSION_BIG}/repair-official-compat`, {
+      data: { projectHash: fx.projectHash, dryRun: true },
     });
-    expect(preview.status(), '裁剪预览应当成功').toBe(200);
+    expect(preview.status(), '官方兼容修复预览应当成功').toBe(200);
     const previewBody = await preview.json();
-    expect(previewBody.previewToken, '裁剪预览必须给出预览令牌').toBeTruthy();
+    expect(previewBody.previewToken, '官方兼容修复预览必须给出预览令牌').toBeTruthy();
 
-    const submit = await request.post(`${baseURL}/api/sessions/${SESSION_BIG}/trim`, {
+    const submit = await request.post(`${baseURL}/api/sessions/${SESSION_BIG}/repair-official-compat`, {
       data: {
         projectHash: fx.projectHash,
-        fromTimestamp: new Date(Date.UTC(2026, 8, 12, 10, 30)).toISOString(),
         dryRun: false, baseVersion: previewBody.baseVersion, previewToken: previewBody.previewToken,
       },
     });
-    expect(submit.status(), '裁剪提交应当成功').toBe(200);
+    expect(submit.status(), '官方兼容修复提交应当成功').toBe(200);
     const submitted = await submit.json();
-    expect(submitted.backupRef, '裁剪完成必须给出备份引用（界面上的备份入口就是按它取文件的）').toBeTruthy();
+    expect(submitted.backupRef, '历史操作完成必须给出备份引用（界面上的备份入口就是按它取文件的）').toBeTruthy();
 
     const backups = fs.readdirSync(projectDir()).filter((n) => n.startsWith(`${SESSION_BIG}.jsonl.histbak-`));
     expect(backups.length).toBeGreaterThan(0);
     const biggest = Math.max(...backups.map((n) => fs.statSync(path.join(projectDir(), n)).size));
-    expect(biggest, `裁剪留下的备份 ${biggest} 字节，会话本身 ${sessionBytes} 字节 —— 备份是整份原文`)
+    expect(biggest, `历史操作留下的备份 ${biggest} 字节，会话本身 ${sessionBytes} 字节 —— 备份是整份原文`)
       .toBeGreaterThan(sessionBytes * 0.9);
 
     // 修前这份整份原文就是被倒进 DOM 的东西（正文 347 万 px 高、界面冻 38.1s）。
@@ -235,15 +237,14 @@ test.describe('历史操作备份查看', () => {
     if (!health?.ok()) {
       throw new Error(`ENVIRONMENT_BLOCKED: 隔离实例 ${baseURL} 此刻不可用（HTTP ${health?.status() ?? 'no response'}）`);
     }
-    // 先做一次真历史操作，拿到一个真备份引用
-    const from = new Date(Date.UTC(2026, 8, 12, 10, 30)).toISOString();
-    const preview = await request.post(`${baseURL}/api/sessions/${SESSION_BIG}/trim`, {
-      data: { projectHash: fx.projectHash, fromTimestamp: from, dryRun: true },
+    // 先做一次真改写类历史操作（repair-official-compat），拿到一个真备份引用
+    const preview = await request.post(`${baseURL}/api/sessions/${SESSION_BIG}/repair-official-compat`, {
+      data: { projectHash: fx.projectHash, dryRun: true },
     });
     expect(preview.status()).toBe(200);
     const previewBody = await preview.json();
-    const submit = await request.post(`${baseURL}/api/sessions/${SESSION_BIG}/trim`, {
-      data: { projectHash: fx.projectHash, fromTimestamp: from, dryRun: false, baseVersion: previewBody.baseVersion, previewToken: previewBody.previewToken },
+    const submit = await request.post(`${baseURL}/api/sessions/${SESSION_BIG}/repair-official-compat`, {
+      data: { projectHash: fx.projectHash, dryRun: false, baseVersion: previewBody.baseVersion, previewToken: previewBody.previewToken },
     });
     expect(submit.status()).toBe(200);
     const backupRef = (await submit.json()).backupRef;

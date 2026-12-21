@@ -25,8 +25,7 @@ export async function dismissOverlays(page, passes = 6) {
 
 export async function openDockPanel(page, name) {
   const btn = page.locator('[data-cgui="panel-dock"]').getByRole('button', { name, exact: true }).first();
-  if (!(await btn.isVisible().catch(() => false))) { await page.locator('[data-testid="panel-dock-toggle"]').first().click({ timeout: 8_000 }); await page.waitForTimeout(400); }
-  await expect(btn, `顶栏面板坞里应当有「${name}」`).toBeVisible({ timeout: 10_000 });
+  await expect(btn, `右侧常驻竖轨里应当有「${name}」`).toBeVisible({ timeout: 10_000 });
   await btn.click({ timeout: 8_000 });
 }
 

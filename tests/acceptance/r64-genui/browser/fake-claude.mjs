@@ -12,6 +12,7 @@
 //
 // 协议形态刻意"多发一点":partial 事件与整条 assistant 快照都发,
 // 免得因为 CC-GUI 只认其中一种就整批测试失败。
+import '../../fake-workspace-trust.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';

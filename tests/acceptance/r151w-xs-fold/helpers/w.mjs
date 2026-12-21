@@ -558,7 +558,6 @@ export async function setPanes(page, n) {
   const now = await page.locator('[data-testid="pane"]').count();
   if (now === n) return;
   const probe = page.locator('[data-testid="pane-count"]').first();
-  if (!(await probe.isVisible().catch(() => false))) await page.locator('[data-testid="panel-dock-toggle"]').click();
   await expect(probe).toBeVisible({ timeout: 10_000 });
   if (!(await page.getByTestId(`pane-count-${n}`).first().isVisible().catch(() => false))) await probe.click();
   await page.getByTestId(`pane-count-${n}`).first().click();

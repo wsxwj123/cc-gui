@@ -381,6 +381,7 @@ test('C5 [契约§1.7] 排队消息的排空投递必须落在原会话 A(而不
       await waitForPhase(CTL, A.sid, 'chunk1', 40_000);
       releaseChunk2(CTL, A.sid); await waitForPhase(CTL, A.sid, 'chunk2', 40_000);
       releaseTurnEnd(CTL, A.sid); await waitForPhase(CTL, A.sid, 'final', 40_000);
+      clearSlowStartFor(CTL, A.sid);
 
       // 排空的投递就发生在回合收尾之后的这几秒里 —— 此刻切走,让"投递"发生在用户不在 A 的时候。
       // 串话 bug 的窗口就在这里:投递如果按"当前在看哪一格"找收件人,就会打到 Q 头上。

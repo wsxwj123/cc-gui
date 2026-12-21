@@ -264,7 +264,11 @@ test('G6 [相邻回归] 命令行进程在吐出第一条事件前退出:显示�
   expect(r.status, 'G6:T1 的应答状态码').toBe(500);
   expect(r.body && r.body.code, 'G6:应答 code').toBe('CHAT_START_FAILED');
   expect(String(r.body.error), 'G6:应答 error 的开头').toMatch(/^会话进程启动失败：/);
-  await waitBodyText(page, START_FAILED, 10_000).toBe(true);
+  // r271 (R249-23): 报错提示在紧接自动发出 T2 时会在 ~66-100ms 被顶掉，优先经 MutationObserver 录制确认其确实上过屏
+  await expect.poll(async () => {
+    const recNow = await readPhraseRecorder(page);
+    return recNow.seenStartFailed || (await page.locator('body').innerText()).includes(START_FAILED);
+  }, { timeout: 10_000, intervals: [50] }).toBe(true);
   const p2 = await until(() => chat.postsWith(t2)[0], { timeout: 30_000, message: 'G6:报错后页面应发出含 T2 的 POST /api/chat' });
   expect(p2.t, 'G6:含 T2 的 POST 应发生在报错应答之后').toBeGreaterThanOrEqual(r.t - 200);
   await expect(queueItem(page, t2), 'G6:T2 发出后应从排队栏消失').toHaveCount(0, { timeout: 15_000 });

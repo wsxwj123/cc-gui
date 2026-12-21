@@ -47,8 +47,9 @@ test('git 只经 gitIn 起', () => {
 });
 
 test('git 不经变量绕开 gitIn:字面量 git 只出现在已审过的工具探测文件里,也不赋给变量或参数默认值(安全审查建议 4)', () => {
-  // env-scanner、version-check 探测 git 是否安装与版本:比较工具名、按名起 --version,不带工作区 cwd。新文件出现字面量 git 要先审
-  assert.deepEqual(hits(/(['"`])git\1/, ['services/launch-gate.js', 'utils/env-scanner.js', 'routes/version-check.js']), []);
+  // env-scanner、version-check 探测 git 是否安装与版本:比较工具名、按名起 --version,不带工作区 cwd;
+  // utils/perm-shared.js 仅做静态 Bash 命令词法分析(列出 'git' 命令名以识别只读/危险子命令),不含任何子进程调用。新文件出现字面量 git 要先审
+  assert.deepEqual(hits(/(['"`])git\1/, ['services/launch-gate.js', 'utils/env-scanner.js', 'routes/version-check.js', 'utils/perm-shared.js']), []);
   // `x = 'git'`、`(cmd = 'git')` 之类;比较(=== / !==)不算
   assert.deepEqual(hits(/(?:^|[^=!<>])=\s*(['"`])git\1/m, ['services/launch-gate.js']), []);
 });

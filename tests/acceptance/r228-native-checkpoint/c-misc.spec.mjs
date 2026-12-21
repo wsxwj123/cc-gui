@@ -10,9 +10,6 @@ import {
 } from './helpers/kit.mjs';
 
 async function openReview(page) {
-  if (!(await page.locator('[data-cgui="panel-dock"] button[title="文件审查"]').first().isVisible().catch(() => false))) {
-    await page.locator('[data-testid="panel-dock-toggle"]').click();
-  }
   await page.locator('[data-cgui="panel-dock"] button[title="文件审查"]').first().click();
   await expect(page.getByText('文件审查').first()).toBeVisible({ timeout: 15_000 });
 }
@@ -56,8 +53,7 @@ test('R23 文件改动面板_归git管的文件_仍用git恢复到最近一次�
 
 const squash = (s) => String(s).replace(/\s+/g, '');
 async function openGeneral(page) {
-  const probe = page.locator('[data-cgui="panel-dock"] button').filter({ hasText: /^通用$/ }).first();
-  if (!(await probe.isVisible().catch(() => false))) await page.locator('[data-testid="panel-dock-toggle"]').click();
+  const probe = page.locator('[data-cgui="panel-dock"] button[title="通用"]').first();
   await probe.click();
   await expect(page.getByText('回滚点占用').first()).toBeVisible({ timeout: 20_000 });
 }

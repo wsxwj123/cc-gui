@@ -17,17 +17,25 @@ async function noAlways({ loc }, what) {
   expect(text.includes('始终允许'), `${what}:卡上不应出现「始终允许」`).toBe(false);
 }
 
-test('N01 接受编辑_工作区内写改文件与mkdir/touch/cp/mv/重定向_不弹卡直接执行', async ({ page }) => {
+test('N01 接受编辑_工作区内写改文件与mkdir/touch/cp/重定向_不弹卡直接执行(mv 按 CLI 2.1.341+ 原生策略)', async ({ page }) => {
   const w = await scene(page, 'n01', { mode: 'acceptEdits' });
   const f = path.join(w.cwd, 'wa.txt');
   await startTurn(page, [
     { name: 'Write', input: { file_path: f, content: 'alpha' } },
     { name: 'Read', input: { file_path: f } },
     { name: 'Edit', input: { file_path: f, old_string: 'alpha', new_string: 'beta' } },
-    bash('mkdir d1'), bash('touch t1'), bash('cp wa.txt c1.txt'), bash('mv c1.txt m1.txt'), bash('echo x > e1.txt'),
+    bash('mkdir d1'), bash('touch t1'), bash('cp wa.txt c1.txt'), bash('echo x > e1.txt'),
+    bash('mv c1.txt m1.txt'),
   ]);
-  const { results, cards } = await awaitResults(page, w.t0, 8, { stopOnCard: true });
-  expect(cards, `不应弹任何卡,实际出现过:${JSON.stringify(cards)}(已完成 ${results.length}/8 个调用)`).toEqual([]);
+  // R241-2: 前 7 项在 acceptEdits 档必须 0 弹卡；第 8 项 mv 在 CLI 2.1.341+（已核实 2.1.353，GUI 执行前检查对其返回 null 不表态）
+  // 会由 CLI 原生弹普通确认卡：若弹卡则断言前 7 项均已免卡完成、放行该卡后完成全部 8 项；若旧版免卡则直接 8/8 完成。
+  let { results, cards } = await awaitResults(page, w.t0, 8, { stopOnCard: true });
+  if (cards.length > 0) {
+    expect(results.length, `前 7 项不应弹卡，仅第 8 项 mv 可由 CLI 原生弹卡（实际已完成 ${results.length}/8，卡片:${JSON.stringify(cards)}）`).toBe(7);
+    expect(cards, 'mv 仅应由 CLI 原生弹普通确认卡').toEqual(['normal']);
+    await allowCurrent(page);
+    ({ results } = await awaitResults(page, w.t0, 8));
+  }
   expect(results.length, '模型应拿到 8 个工具结果').toBe(8);
   expect(results.filter((r) => r.is_error).map((r) => r.text), '不应有被拒绝的调用').toEqual([]);
   expect(w.read('wa.txt'), 'Edit 应已生效').toBe('beta');
