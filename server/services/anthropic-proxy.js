@@ -558,7 +558,15 @@ function batchNeedsSlowPath(batchUtf8) {
 // 同时拦截未转义的 "type":"error" 与 "error":(含 \uXXXX 写法)
 const OVERSIZED_ANY_NEXT_LINE_RE = /(?:\r\n|\r|\n)[^\r\n]/;
 const OVERSIZED_ERROR_FIELD_RE = /(?<!\\)"(?:type"\s*:\s*"error"|error"\s*:)/;
-const JSON_U_ONLY_RE = /\\u([0-9a-fA-F]{4})/g;
+const JSON_U_ESCAPED_RE = /(\\+)u([0-9a-fA-F]{4})/g;
+const JSON_WS_STRIP_RE = /[ \t\r\n]+/g;
+const ESC_LT_RE = /\\u003[cC]|%3[cC]/g;
+const ESC_GT_RE = />|\\u003[eE]|%3[eE]/;
+const ESC_CMT_OPEN_RE = /^(?:\\u003[cC]|%3[cC])(?:!|\\u0021|%21)(?:--|(?:\\u002[dD]|%2[dD]){2}|-(?:\\u002[dD]|%2[dD])|(?:\\u002[dD]|%2[dD])-)/;
+const ESC_CMT_CLOSE_RE = /(?:--|(?:\\u002[dD]|%2[dD]){2}|-(?:\\u002[dD]|%2[dD])|(?:\\u002[dD]|%2[dD])-)(?:>|\\u003[eE]|%3[eE])/;
+const ESC_ANSI_START_RE = /\\u001[bB]|%1[bB]/g;
+const ESC_OSC_TERM_RE = /\u0007|\\u0007|%07|\u009C|\\u009[cC]|%[cC]2%9[cC]|\u001B\\|\\u001[bB]\\\\|%1[bB]%5[cC]/;
+const ESC_ST_TERM_RE = /\u009C|\\u009[cC]|%[cC]2%9[cC]|\u001B\\|\\u001[bB]\\\\|%1[bB]%5[cC]/;
 const FIRST_DATA_LINE_RE = /(?:^|\r\n|\r|\n)data:[^\r\n]*/;
 // 重要 1: 顶层 JSON 前 256 字节内匹配未转义 "type" 与 "error", 兼容 {"index":0,"type":"content_block_delta"} 等键序
 const DATA_TYPE_HEAD_RE = /^\s*\{[^{}]{0,256}(?<!\\)"type"\s*:\s*"([^"]+)"/;
@@ -596,28 +604,62 @@ function trimIncompleteUtf8Tail(binStr) {
   return len;
 }
 
+// 仅解码前导奇数个反斜杠的 \uXXXX, 避免将字面 \\u0022error\\u0022: 误解码为 "error":
+function decodeOddJsonUnicode(s) {
+  return s.replace(JSON_U_ESCAPED_RE, (m, slashes, hex) => {
+    if ((slashes.length & 1) === 0) return m;
+    return slashes.slice(0, -1) + String.fromCharCode(parseInt(hex, 16));
+  });
+}
+
 function hasErrorField(winUtf8) {
   if (OVERSIZED_ERROR_FIELD_RE.test(winUtf8)) return true;
   if (winUtf8.indexOf('\\u') !== -1) {
-    const dec = winUtf8.replace(JSON_U_ONLY_RE, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    const dec = decodeOddJsonUnicode(winUtf8);
     if (OVERSIZED_ERROR_FIELD_RE.test(dec)) return true;
   }
   return false;
 }
 
-// 动态寻找流式可见滑窗的安全切点(四轮 F1): 精确落在未闭合 <(256B)、未完结 ANSI/C1(256B)、
-// 或未完结 \uXXXX / %XX(32B) 起始字符之前, 杜绝 16B 硬切劈裂 CSI 或跨片长 HTML 标签
+// 动态寻找流式可见滑窗的安全切点(四/五轮 F1/F2):
+// 在末尾 256B 内精确收紧未闭合 <(含内部带 <x> 的未闭合 <!--)、转义态 \u003c/%3C 标签/注释、
+// 原生及转义态 ANSI/CSI/半截 ST(\u001b\ 与 %1B%5), 以及尾部 12B 未完结 \uXXXX / %XX
 function findSafeTailSplit(s) {
   const len = s.length;
   if (len === 0) return 0;
   let cut = len;
-  const ltMin = Math.max(0, len - 256);
+  const winMin = Math.max(0, len - 256);
+  // 1) 未闭合字面 '<' 与未闭合字面 '<!--'(即使内部包含 '<x>')
   const lastLt = s.lastIndexOf('<');
-  if (lastLt >= ltMin && s.indexOf('>', lastLt + 1) === -1) {
+  if (lastLt >= winMin && s.indexOf('>', lastLt + 1) === -1) {
     cut = Math.min(cut, lastLt);
   }
-  const escMin = Math.max(0, len - 256);
-  for (let i = len - 1; i >= escMin; i--) {
+  const lastHtmlCmt = s.lastIndexOf('<!--');
+  if (lastHtmlCmt >= winMin && s.indexOf('-->', lastHtmlCmt + 4) === -1) {
+    cut = Math.min(cut, lastHtmlCmt);
+  }
+  // 2) 未闭合转义态 HTML / 注释起始(\u003c / %3c 大小写不敏感)
+  const win = s.slice(winMin);
+  if (win.indexOf('\\u') !== -1 || win.indexOf('%3') !== -1) {
+    let lastEscLt = -1;
+    let lastEscLtEnd = -1;
+    let lastEscCmt = -1;
+    ESC_LT_RE.lastIndex = 0;
+    for (let m; (m = ESC_LT_RE.exec(win));) {
+      const absPos = winMin + m.index;
+      lastEscLt = absPos;
+      lastEscLtEnd = absPos + m[0].length;
+      if (ESC_CMT_OPEN_RE.test(s.slice(absPos))) lastEscCmt = absPos;
+    }
+    if (lastEscCmt !== -1 && !ESC_CMT_CLOSE_RE.test(s.slice(lastEscCmt))) {
+      cut = Math.min(cut, lastEscCmt);
+    }
+    if (lastEscLt !== -1 && !ESC_GT_RE.test(s.slice(lastEscLtEnd))) {
+      cut = Math.min(cut, lastEscLt);
+    }
+  }
+  // 3) 原生未完结 ANSI / C1(256B 内)
+  for (let i = len - 1; i >= winMin; i--) {
     const c = s.charCodeAt(i);
     if (c === 0x1b) {
       if (i + 1 >= len) { cut = Math.min(cut, i); break; }
@@ -665,7 +707,33 @@ function findSafeTailSplit(s) {
       break;
     }
   }
-  const tailMin = Math.max(0, len - 32);
+  // 4) 转义态 ANSI/CSI 与半截 ST(256B 内 \u001b / %1b 大小写不敏感)
+  if (win.indexOf('\\u001') !== -1 || win.indexOf('%1') !== -1) {
+    let lastEsc = -1;
+    let lastEscEnd = -1;
+    ESC_ANSI_START_RE.lastIndex = 0;
+    for (let m; (m = ESC_ANSI_START_RE.exec(win));) {
+      lastEsc = winMin + m.index;
+      lastEscEnd = lastEsc + m[0].length;
+    }
+    if (lastEsc !== -1) {
+      const after = s.slice(lastEscEnd);
+      if (after === '' || after === '\\' || after === '%' || /^%[0-9a-fA-F]?$/.test(after)) {
+        cut = Math.min(cut, lastEsc);
+      } else if (after[0] === '[') {
+        // CSI: 扫描参数/中间字节, 未见终结字母 0x40..0x7E 则收紧
+        let j = 1;
+        while (j < after.length && after.charCodeAt(j) >= 0x30 && after.charCodeAt(j) <= 0x3f) j++;
+        while (j < after.length && after.charCodeAt(j) >= 0x20 && after.charCodeAt(j) <= 0x2f) j++;
+        if (j >= after.length) cut = Math.min(cut, lastEsc);
+      } else if (after[0] === ']') {
+        if (!ESC_OSC_TERM_RE.test(after.slice(1)) && len - lastEsc < 256) cut = Math.min(cut, lastEsc);
+      } else if (after[0] === 'P' || after[0] === 'X' || after[0] === '^' || after[0] === '_') {
+        if (!ESC_ST_TERM_RE.test(after.slice(1)) && len - lastEsc < 256) cut = Math.min(cut, lastEsc);
+      }
+    }
+  }
+  // 5) 尾部 12B 未完结 JSON 转义(\、\uXXXX、高代理)与 %XX 多字节
   const bsMin = Math.max(0, len - 12);
   for (let i = bsMin; i < len; i++) {
     if (s.charCodeAt(i) !== 0x5c) continue;
@@ -676,34 +744,37 @@ function findSafeTailSplit(s) {
       if (rem < 6) { cut = Math.min(cut, i); break; }
       const hex4 = s.slice(i + 2, i + 6);
       if (/^[dD][89aAbB][0-9a-fA-F]{2}$/.test(hex4) && rem < 12) { cut = Math.min(cut, i); break; }
-      if (/^001[bB]$/.test(hex4)) {
-        const after = s.slice(i + 6);
-        if (after === '' || (after[0] === '[' && !/[@-~]/.test(after.slice(1)))) { cut = Math.min(cut, i); break; }
-      }
       i += 5;
     } else {
       i += 1;
     }
   }
-  for (let i = tailMin; i < len; i++) {
+  for (let i = bsMin; i < len; i++) {
     if (s.charCodeAt(i) !== 0x25) continue;
     const rem = len - i;
     if (rem < 3) { cut = Math.min(cut, i); break; }
     const h = s.slice(i + 1, i + 3);
     if (!/^[0-9a-fA-F]{2}$/.test(h)) continue;
     const b1 = parseInt(h, 16);
-    if (b1 === 0x1b) {
-      const after = s.slice(i + 3);
-      if (after === '' || (after[0] === '[' && !/[@-~]/.test(after.slice(1)))) { cut = Math.min(cut, i); break; }
-    } else if (b1 >= 0xc2 && b1 <= 0xdf && rem < 6) { cut = Math.min(cut, i); break; }
+    if (b1 >= 0xc2 && b1 <= 0xdf && rem < 6) { cut = Math.min(cut, i); break; }
     else if (b1 >= 0xe0 && b1 <= 0xef && rem < 9) { cut = Math.min(cut, i); break; }
     else if (b1 >= 0xf0 && b1 <= 0xf4 && rem < 12) { cut = Math.min(cut, i); break; }
   }
   return cut;
 }
 
+// 三轨互补可见滑窗(五轮致命 1):
+// 轨 A(visCarry + escState): 跨片追踪超长未闭合 OSC/DCS/SOS/PM/APC;
+// 轨 B(visCarryStateless): 无跨片持久化状态, 剥本片已闭合注释/ANSI/OSC/DCS/CSI, 绝不被前文未闭合串致盲;
+// 轨 C(visCarryKeep): 保留注释与 OSC/DCS 载荷正文。
 function createVisibleWindowState() {
-  return { visCarry: '', visCarryKeep: '', rawTail: '', escState: { inEscString: 0 } };
+  return {
+    visCarry: '',
+    visCarryStateless: '',
+    visCarryKeep: '',
+    rawTail: '',
+    escState: { inEscString: 0 },
+  };
 }
 
 function feedVisibleWindow(pieceUtf8, visState, matcher) {
@@ -720,6 +791,12 @@ function feedVisibleWindow(pieceUtf8, visState, matcher) {
       if (hasSecretInText(winMain, matcher)) return true;
       visState.visCarry = winMain.slice(-4096);
     }
+    const visStateless = normalizeVisibleForScan(safePrefix, false, null);
+    if (visStateless) {
+      const winStateless = visState.visCarryStateless + visStateless;
+      if (hasSecretInText(winStateless, matcher)) return true;
+      visState.visCarryStateless = winStateless.slice(-4096);
+    }
     const visKeep = normalizeVisibleForScan(safePrefix, true);
     if (visKeep) {
       const winKeep = visState.visCarryKeep + visKeep;
@@ -728,9 +805,11 @@ function feedVisibleWindow(pieceUtf8, visState, matcher) {
     }
   }
   if (tail) {
-    // 对尚未提交的尾部做只读即时探测(不修改 escState),防止最后一片末尾凭证漏检
+    // 对尚未提交的尾部做三轨只读即时探测(不修改 escState),防止最后一片末尾凭证漏检
     const tailMain = normalizeVisibleForScan(tail, false, { inEscString: visState.escState.inEscString });
     if (tailMain && hasSecretInText(visState.visCarry + tailMain, matcher)) return true;
+    const tailStateless = normalizeVisibleForScan(tail, false, null);
+    if (tailStateless && hasSecretInText(visState.visCarryStateless + tailStateless, matcher)) return true;
     const tailKeep = normalizeVisibleForScan(tail, true);
     if (tailKeep && hasSecretInText(visState.visCarryKeep + tailKeep, matcher)) return true;
   }
@@ -744,6 +823,8 @@ function flushVisibleWindow(visState, matcher) {
   visState.rawTail = '';
   const visMain = normalizeVisibleForScan(tail, false, visState.escState);
   if (visMain && hasSecretInText(visState.visCarry + visMain, matcher)) return true;
+  const visStateless = normalizeVisibleForScan(tail, false, null);
+  if (visStateless && hasSecretInText(visState.visCarryStateless + visStateless, matcher)) return true;
   const visKeep = normalizeVisibleForScan(tail, true);
   if (visKeep && hasSecretInText(visState.visCarryKeep + visKeep, matcher)) return true;
   return false;
@@ -827,6 +908,13 @@ function oversizedWindowUnsafe(pieceUtf8, state, matcher) {
   if (hasErrorField(rawWin)) return true;
   if (textHasSecret(rawWin, matcher)) return true;
   state.carry = rawWin.slice(-4096);
+  // 去 JSON 空白紧凑滑窗(五轮重要 1): 阻断在键名与冒号间插 4200 空格冲刷 rawWin
+  const errCompact = pieceUtf8.replace(JSON_WS_STRIP_RE, '');
+  if (errCompact) {
+    const errWin = state.errCarry + errCompact;
+    if (hasErrorField(errWin)) return true;
+    state.errCarry = errWin.slice(-4096);
+  }
   if (feedVisibleWindow(pieceUtf8, state.vis, matcher)) return true;
   return false;
 }
@@ -846,9 +934,10 @@ function oversizedBodyTailUnsafe(binStr, startOffset, state, matcher) {
 
 function initOversizedHeadState(head, matcher) {
   const vis = createVisibleWindowState();
-  // head 已通过 canPassOversizedBlock(不含凭证),仅建立双轨 visCarry / rawTail / escState 初态
+  // head 已通过 canPassOversizedBlock(不含凭证),仅建立三轨 visCarry / errCarry / rawTail / escState 初态
   const unsafe = feedVisibleWindow(head, vis, matcher);
-  return { unsafe, state: { carry: head.slice(-4096), vis } };
+  const errCarry = head.replace(JSON_WS_STRIP_RE, '').slice(-4096);
+  return { unsafe, state: { carry: head.slice(-4096), errCarry, vis } };
 }
 
 function classifyNonSseStart(s) {
@@ -1074,7 +1163,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
     let nonSsePendingLen = 0;
     let nonSseLastScanAt = 0;
     let oversized = false; // 当前块超过上限、开头已原样转发:到下一个空行为止都原样转发
-    let oversizedGuard = { carry: '', vis: createVisibleWindowState() }; // oversized 状态流式守卫: 原始 4 KiB + 双轨可见滑窗
+    let oversizedGuard = { carry: '', errCarry: '', vis: createVisibleWindowState() }; // oversized 状态流式守卫: 原始 4 KiB + 去空白紧凑 + 三轨可见滑窗
     let oversizedPendingParts = []; // oversized 小分片攒批缓冲(>=4 KiB / 换行 / 闭合 / EOF 触发)
     let oversizedPendingLen = 0;
     let fatal = null;
@@ -1306,7 +1395,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         if (fatal) return;
         writeBin(cur.slice(e.end, e.next));
         oversized = false;
-        oversizedGuard = { carry: '', vis: createVisibleWindowState() };
+        oversizedGuard = { carry: '', errCarry: '', vis: createVisibleWindowState() };
         oversizedPendingParts = [];
         oversizedPendingLen = 0;
         const rest = cur.slice(e.next);
@@ -1426,12 +1515,21 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
             oversizedPendingParts.push(cur);
             oversizedPendingLen += cur.length;
             flushOversizedPending(true);
+            if (!fatal && flushVisibleWindow(oversizedGuard.vis, matcher)) {
+              fatal = { obj: null, data: MESSAGE_UNPROCESSABLE };
+            }
           } else {
             flushOversizedPending(true);
+            if (!fatal && flushVisibleWindow(oversizedGuard.vis, matcher)) {
+              fatal = { obj: null, data: MESSAGE_UNPROCESSABLE };
+            }
             if (!fatal) writeBin(cur);
           }
         } else {
           flushOversizedPending(true);
+          if (!fatal && flushVisibleWindow(oversizedGuard.vis, matcher)) {
+            fatal = { obj: null, data: MESSAGE_UNPROCESSABLE };
+          }
         }
       } else if (!fatal && pendLen > 0) {
         const cur = joinPend();

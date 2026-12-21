@@ -1175,6 +1175,147 @@ process.on('unhandledRejection', (err) => unhandled.push(err));
     }
   }
 
+  // (6k) W11 五轮安全审计终审收口回归(致命 1/2 + 重要 1 + 建议 1/2/3)
+  {
+    const validHead = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"';
+    const p0 = KEY.slice(0, 7);
+    const p1 = KEY.slice(7, 14);
+    const p2 = KEY.slice(14);
+
+    // 致命 1: 未闭合 DCS (\u001bP + 300B) 致盲轨 A + 短 HTML 注释 / 闭合 OSC 冲刷轨 C → 轨 B 捕获(oversized & 分片 bufferedHasSecret)
+    const unclosedDcs = '\u001bP' + 'q'.repeat(300);
+    const shortCmtFlood = ('<!-- ' + 'z'.repeat(200) + ' -->').repeat(24);
+    const shortOscFlood = ('\u001b]0;' + 'z'.repeat(200) + '\u0007').repeat(24);
+    for (const [lbl, flood] of [['短 HTML 注释冲刷', shortCmtFlood], ['短闭合 OSC 冲刷', shortOscFlood]]) {
+      // (a) oversized 路径
+      const chunk1 = validHead + 'a'.repeat(1100 * 1024) + unclosedDcs;
+      const chunk2 = p0 + flood + p1 + flood + p2 + '"}}\n\n';
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(chunk1);
+        await new Promise((r) => setTimeout(r, 10));
+        res.write(chunk2);
+        res.end();
+      };
+      const rOver = await postAn(true);
+      assert.equal(rOver.status, 200);
+      assert.ok(rOver.buf.toString('utf8').includes('event: error'), `W11-F1 oversized ${lbl} 必须触发 fatal`);
+      noWindows(rOver.buf.toString('utf8').replace(/[^a-zA-Z0-9+/_=-]/g, ''), KEY, `W11-F1 oversized ${lbl}`);
+
+      // (b) 50 KiB 分片 bufferedHasSecret 路径(读失败非 SSE)
+      const bufBody = '{"pad":"' + 'x'.repeat(20 * 1024) + unclosedDcs + 'y'.repeat(40 * 1024) + p0 + flood + p1 + flood + p2 + '"';
+      handler = (req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json', 'transfer-encoding': 'chunked' });
+        let off = 0;
+        const pump = () => {
+          if (off >= bufBody.length) { setTimeout(() => req.socket.destroy(), 15); return; }
+          res.write(bufBody.slice(off, off + 50 * 1024), () => { off += 50 * 1024; setImmediate(pump); });
+        };
+        pump();
+      };
+      const rBuf = await postAn(true);
+      assert.equal(rBuf.status, 502, `W11-F1 buffered ${lbl} 必须拦截返回 502`);
+      assert.equal(rBuf.retry, 'false');
+      noWindows(rBuf.buf.toString('utf8').replace(/[^a-zA-Z0-9+/_=-]/g, ''), KEY, `W11-F1 buffered ${lbl}`);
+    }
+    ok('W11-F1 unclosed DCS + short comment/OSC flood blocked in oversized & buffered');
+
+    // 致命 2: <!-- <x> + 'z'.repeat(190) 跨片 --> (x22) 与 \u003cspan data-x=" + 'z'.repeat(200) 跨片 "></span> (x22)
+    for (const [lbl, openFrag, closeFrag] of [
+      ['<!-- <x> 跨片 -->', '<!-- <x>' + 'z'.repeat(190), '-->'],
+      ['\\u003cspan 跨片 "></span>', '\\u003cspan data-x="' + 'z'.repeat(200), '"></span>'],
+      ['%3Cspan 跨片 "></span>', '%3Cspan data-x="' + 'z'.repeat(200), '"></span>'],
+    ]) {
+      const chunk1 = validHead + 'a'.repeat(1100 * 1024) + p0 + openFrag;
+      const midChunks = [];
+      for (let i = 0; i < 21; i++) midChunks.push(closeFrag + openFrag);
+      midChunks.push(closeFrag + p1 + p2 + '"}}\n\n');
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(chunk1);
+        for (const mc of midChunks) {
+          await new Promise((r) => setTimeout(r, 2));
+          res.write(mc);
+        }
+        res.end();
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 200);
+      assert.ok(r.buf.toString('utf8').includes('event: error'), `W11-F2 ${lbl} 必须触发 fatal`);
+    }
+    ok('W11-F2 cross-chunk <!-- <x> and escaped \\u003c/%3C tags blocked');
+
+    // 重要 1 & 建议 3: 128 KiB 边界单块/跨片 4200 空格 JSON 空白冲刷 hasErrorField 拦截 + 1.2 MiB 字面 \\u0022error\\u0022: 不误杀
+    for (const [lbl, chunksArr] of [
+      ['单块 128KiB 边界 "type" + 4200 空格 :"error"', [validHead + 'a'.repeat(128 * 1024 - 16) + '","type"' + ' '.repeat(4200) + ':"error","pad":"' + 'b'.repeat(1024 * 1024) + '"}\n\n']],
+      ['跨片 "error" + 4200 空格 :{...}', [validHead + 'a'.repeat(1100 * 1024) + '"},"error"' + ' '.repeat(2100), ' '.repeat(2100) + ':{"message":"smuggled"}}\n\n']],
+    ]) {
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        for (const c of chunksArr) {
+          res.write(c);
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        res.end();
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 200);
+      assert.ok(r.buf.toString('utf8').includes('event: error'), `W11-I1 ${lbl} 必须触发 fatal`);
+    }
+    // 1.2 MiB 正常对话含转义 \"error\": 与字面 \\u0022error\\u0022: 绝不误杀
+    {
+      const benign = validHead + 'a'.repeat(1100 * 1024)
+        + ' literal \\\\u0022error\\\\u0022: and escaped {\\"error\\":\\"ok\\"} "}}\n\n';
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.end(benign);
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 200);
+      assert.equal(r.buf.length, Buffer.byteLength(START) + Buffer.byteLength(benign), 'W11-S3 字面 \\\\u0022error\\\\u0022: 绝不误杀');
+    }
+    ok('W11-I1/S3 4200-space JSON error smuggling blocked & literal \\\\u0022error\\\\u0022 allowed');
+
+    // 建议 1 & 2: oversized EOF 尾部凭证拦截、转义态长参数 CSI 跨片、半截 ST \u001b\ 跨片
+    {
+      // (a) oversized EOF 尾部凭证(无 \n\n 直接 EOF)
+      const chunk1 = validHead + 'a'.repeat(1100 * 1024) + p0;
+      const chunk2 = '<span data-k="' + p1 + p2; // 留在 rawTail 至 EOF 由 flushVisibleWindow 捕获
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(chunk1);
+        await new Promise((r) => setTimeout(r, 10));
+        res.end(chunk2);
+      };
+      const rEof = await postAn(true);
+      assert.equal(rEof.status, 200);
+      assert.ok(rEof.buf.toString('utf8').includes('event: error'), 'W11-S1 oversized EOF 尾部凭证必须拦截');
+
+      // (b) 转义态长参数 \u001b[0;31;42;1;4m 跨片 + 半截 ST \u001b\ 跨片
+      const csiChunk1 = validHead + 'a'.repeat(1100 * 1024) + p0 + '\\u001b[0;31;42;1;'.repeat(1) + '4';
+      const csiChunk2 = 'm' + '\\u001bP' + 'z'.repeat(200) + '\\u001b\\';
+      const csiChunk3 = '\\' + p1 + p2 + '"}}\n\n';
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(csiChunk1);
+        await new Promise((r) => setTimeout(r, 5));
+        res.write(csiChunk2);
+        await new Promise((r) => setTimeout(r, 5));
+        res.end(csiChunk3);
+      };
+      const rEsc = await postAn(true);
+      assert.equal(rEsc.status, 200);
+      assert.ok(rEsc.buf.toString('utf8').includes('event: error'), 'W11-S2 转义态长参数 CSI 与半截 ST 跨片必须拦截');
+    }
+    ok('W11-S1/S2 oversized EOF flush & escaped long CSI / half-ST cross-chunk');
+  }
+
   await new Promise((r) => upstream.close(r));
 }
 
