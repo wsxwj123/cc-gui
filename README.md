@@ -288,7 +288,40 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.482">v0.2.482</a></b>(2026-12-20)· 修复 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.483">v0.2.483</a></b>(2026-12-21)· 新增 1 条 · 修复 3 条</summary>
+
+**新增**
+
+<details><summary>纯模型解码吐字速度（tok/s）与悬停明细</summary>
+
+服务端实时采集每次模型调用的首字延迟（TTFT）与纯流式解码耗时，剥离工具执行、人工审批等待、子代理与失败重试干扰，并对假流式缓冲突吐与极短输出自动回落全请求口径；按步旁路安全落盘至 `~/.claude-gui/turn-metrics/`（不改写 CLI 原始记录，删会话同步清理、分叉独立隔离）；回合底部行内保持 `XX.X tok/s`，悬停用量行在原有 3 行缓存明细后追加速率、首字延迟、计算模式与整轮耗时，历史老会话无感回落整轮口径。
+
+</details>
+
+**修复**
+
+<details><summary>实时与刷新读盘速率一致（R251-1 / R251-2）</summary>
+
+流式结束与刷新读盘共用同一聚合口径并累加收尾去抖窗续跑耗时，消除速率跳变；丢弃空助手回合或连续两次无回复提问后清空上一回合引用，避免后续系统耗时误累加到前一轮。
+
+</details>
+
+<details><summary>右下角更新重启防误杀与检查态提示（REL483-6）</summary>
+
+重启前向服务端核对 CLI 更新状态改为 fail-closed（接口报错、超时或返回异常结构均弹窗拦截并提示稍后重试）；自动更新检查期间右下角按钮悬停明确显示「正在检查 CC-GUI 更新…」。
+
+</details>
+
+<details><summary>Windows 电脑操控运行时与应用枚举补齐（REL483-5，代码侧）</summary>
+
+补齐 Windows 侧进程启动时间（含异步热路径缓存）、进程可执行路径与 `taskkill /T /F` 进程树终止，实现单次异步 PowerShell 应用枚举、两阶段清洗、按名申请与歧义提示，异步化 Session 0 检测并加固驱动下载解压脚本（Windows 真机验证待物理机复核）。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.482</b>(2026-12-20)· 修复 1 条</summary>
 
 **修复**
 
