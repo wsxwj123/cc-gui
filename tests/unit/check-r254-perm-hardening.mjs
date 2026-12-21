@@ -1293,6 +1293,89 @@ check('安全审计十三轮回归(5致命+1重要+建议2):find双引号$@与�
   }
 });
 
+check('安全审计十四轮回归(4致命+2重要+2建议):双引号嵌套$@与${!r}/续行、花括号跨帧与首词、PS $alias:/${function:}、psSkipParenExpr表达式/参数模式、heredoc续行/$引号与timeout合并短选项', () => {
+  // 致命 1:Bash find 双引号多词展开嵌套/间接展开/续行 6 条全命中
+  for (const cmd of [
+    'set -- f -de\'\'lete; find . -type "${x:-$@}"',
+    'set -- f -de\'\'lete; find . -type "${x:-"$@"}"',
+    'set -- f -de\'\'lete; find . -type "${x:-${@}}"',
+    'a=(f -de\'\'lete); r=\'a[@]\'; find . -type "${!r}"',
+    'set -- f -de\'\'lete; find . -type "${\\\n@}"',
+    'read -ra a <<< "f -de""lete"; find . -type "${a[\\\n@]}"',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R14-F1 应命中: ${cmd}`);
+  }
+  // 普通双引号变量与数组长度防误报
+  for (const cmd of [
+    'find "$DIR" -type f',
+    'find . -name "${PREFIX}*.js"',
+    'find . -name "${#arr[@]}" -type f',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [false, false, false, false], `R14-F1 防误报: ${cmd}`);
+  }
+
+  // 致命 2:Bash find 花括号展开跨帧隔离、续行 .. 与首词 {f..f}ind
+  for (const cmd of [
+    'find . -name {"$(find . -de{l..l}ete)"}',
+    'find . -name {"$(find {.,-de\'\'lete})"}',
+    'find . -name {"$(find . -type {f,-de\'\'lete})"}',
+    'find . -de{l.\\\n.l}ete',
+    '{f..f}ind . -de\'\'lete',
+    '{f..f}ind . -ex\'\'ec sh -c id {} +',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R14-F2 应命中: ${cmd}`);
+  }
+  // 普通非 find 首词花括号展开不误报 isDangerousCommand
+  assert.equal(m.isDangerousCommand('Bash', B('{a,b} foo bar')), false);
+
+  // 致命 3:PowerShell $alias: / ${alias:} / $function: / ${function:} 变量驱动器拦截
+  for (const cmd of [
+    'Write-Output ($alias:g = \'iex\') ; g "Re$(Write-Output m)ove-Item a.txt"',
+    'Write-Output ($a, ${alias:g} = 1, \'iex\') ; g "Re$(Write-Output m)ove-Item a.txt"',
+    'Get-Process | ForEach-Object { $alias:g = \'iex\' } ; g "Re$(Write-Output m)ove-Item a.txt"',
+    'Write-Output ($function:g = Write-Output "Re$(Write-Output m)ove-Item a.txt") ; g',
+    'Get-Process | ForEach-Object { $a, ${function:g} = 1, "Re$(Write-Output m)ove-Item a.txt" } ; g',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, false], `R14-F3 窄判据应拦截: ${cmd}`);
+  }
+  // 合法环境变量与常规变量防误报
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Write-Output $env:PATH')), false);
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Write-Output $myfunction:x')), false);
+
+  // 致命 4:PowerShell psSkipParenExpr 区分参数模式(a+' 不开引号)与表达式模式($x=@'...'@ / $x=@"..."@ 开 here-string)
+  for (const cmd of [
+    '[IO.File]::"De$(Out-Null -InputObject a+\' ; Write-Output l)ete"(\'a.txt\')',
+    '$f."De$(echo a+\' | Out-Null ; Write-Output l)ete"()',
+    '[IO.File]::"De$($x=@\'\n)\n\'@;\'l\')ete"(\'a.txt\')',
+    '[IO.File]::"De$($x=@"\n)\n"@;\'l\')ete"(\'a.txt\')',
+    '[IO.File]::"De$(echo a>\')\';\'l\')ete"(\'a.txt\')',
+    '[IO.File]::"De$(Out-Null -InputObject a+# ; \'l\')ete"(\'a.txt\')',
+    '[IO.File]::"De$(Out-Null -InputObject a+<# ; \'l\')ete"(\'a.txt\')',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R14-F4 危险判据应命中: ${cmd}`);
+  }
+
+  // 重要 1:readHeredocDelimiter 支持 <<\<LF>-EOF、<<$'EOF'、<<$"EOF" 与 <<"a\$b"
+  for (const cmd of [
+    "cat <<\\\n-EOF\n'\n\tEOF\nfind . -name 'a;b' -de$(true)lete # '",
+    "cat <<$'EOF'\n'\nEOF\nfind . -name 'a;b' -de$(true)lete # '",
+    'cat <<$"EOF"\n\'\nEOF\nfind . -name \'a;b\' -de$(true)lete # \'',
+    'cat <<"a\\$b"\n\'\na$b\nfind . -name \'a;b\' -de$(true)lete # \'',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R14-I1 应命中: ${cmd}`);
+  }
+
+  // 重要 2:DELETE_PREFIX_COMMANDS 的 timeout 合并短选项(-vk / -vs)
+  for (const cmd of [
+    'timeout -vk 1 5 rm a.txt',
+    'timeout -vs 9 5 rm a.txt',
+    'timeout -vvk1 5 rm a.txt',
+    "timeout -vk 1 5 $(printf '\\x66\\x69\\x6e\\x64') . \"$(printf '%s%s' -de lete)\"",
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R14-I2 应命中: ${cmd}`);
+  }
+});
+
 check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及全部 16 KB PowerShell 注释/成员/空白 DoS 压测):全部达标且无异常', () => {
   const MAX = m.CONFIRM_COMMAND_MAX_BYTES;
   const psNested = 'Write-Output ' + '$('.repeat(4000) + 'Get-Date' + ')'.repeat(4000);
