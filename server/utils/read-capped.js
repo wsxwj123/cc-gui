@@ -48,7 +48,7 @@ function checkCapArgs(maxBytes, st) {
 /**
  * 纯词法路径归一(零磁盘 I/O,避免探测卡住的挂载点):
  * - 非字符串、空串、含 NUL、Win32 `\\?\` 扩展前缀返回 null(跳过合并、直接透传底层);
- * - Win32 其余扩展/设备前缀(`//?/`、`\\.\`、`//./`)跳过 path.win32.resolve 词法折叠,返回 `\0raw:<原串>` 精确字面键去重合并;
+ * - Win32 其余扩展/设备前缀(正反混合斜杠形如 `^[\\/]{2}[?.][\\/]`)跳过 path.win32.resolve 词法折叠,返回 `\0raw:<原串>` 精确字面键去重合并;
  * - 非根路径保留尾斜杠及末段 `.`/`..`(含 Windows `C:.` / `C:..`)目录语义,防止 POSIX `ENOTDIR` 与普通文件碰撞;
  * - Windows 统一反斜杠并转小写,POSIX 保持大小写敏感;
  * - 已知前提:纯词法 `path.resolve` 会折叠经过不存在目录段、普通文件段或符号链接的 `..` 路径,这是零磁盘 I/O 权衡下的预期语义。
@@ -56,7 +56,7 @@ function checkCapArgs(maxBytes, st) {
 export function normalizeReadKey(file, platform = process.platform) {
   if (typeof file !== 'string' || file === '' || file.includes('\0') || file.startsWith('\\\\?\\')) return null;
   const isWin = platform === 'win32';
-  if (isWin && /^(?:\/\/\?\/|(?:\\\\|\/\/)\.[\\/])/.test(file)) return `\0raw:${file}`;
+  if (isWin && /^[\\/]{2}[?.][\\/]/.test(file)) return `\0raw:${file}`;
   const pathMod = isWin ? path.win32 : path.posix;
   const resolved = pathMod.resolve(file);
   const isRoot = resolved === pathMod.parse(resolved).root;

@@ -553,11 +553,17 @@ await check('W16 重要3:Finite(100) + Finite(500) + 多个 undefined 并发升�
   assert.deepEqual(seenLimits, [100, 500, undefined], `6 个并发 undefined 在兜底路径必须合并为 1 次,实际调用: ${JSON.stringify(seenLimits)}`);
 });
 
-await check('W17 重要2:Win32 扩展/设备前缀 //?/、\\\\.\\、//./ 跳过词法折叠并返回精确隔离字面键去重,\\\\?\\ 保持透传', () => {
+await check('W17 重要2:Win32 扩展/设备前缀(含正反混合斜杠)跳过词法折叠并返回精确隔离字面键去重,\\\\?\\ 保持透传', () => {
   const prefixCases = [
     ['//?/C:/work/../a.json', '//?/C:/a.json'],
     ['\\\\.\\pipe\\mcp-sock', '\\\\.\\pipe\\MCP-SOCK'],
     ['//./NUL', '//./nul'],
+    ['\\\\?/C:/work/../a.json', '\\\\?/C:/a.json'],
+    ['//?\\C:\\work\\..\\a.json', '//?\\C:\\a.json'],
+    ['/\\./pipe/mcp', '/\\./pipe/MCP'],
+    ['\\/./pipe/mcp', '\\/./pipe/MCP'],
+    ['/\\?\\C:\\work\\..\\a.json', '/\\?\\C:\\a.json'],
+    ['\\/?\\C:\\work\\..\\a.json', '\\/?\\C:\\a.json'],
   ];
   for (const [a, b] of prefixCases) {
     const ka = normalizeReadKey(a, 'win32');

@@ -261,9 +261,9 @@ async function direntKind(dir, ent) {
 }
 
 /**
- * 实例级在途文件读取合并器(r256 / R230-8):包装底层 readFile,同一路径在途读取合并为 1 次,
- * settle 立即移出(绝不缓存);校验 maxBytes 防 NaN/非法值退化为不限量;兜底路径按复合键
- * `${key}\0cap:${wantLimit}` 合并同上限读取,防并发集体穿透。
+ * 实例级在途文件读取合并器(r256 / R230-8):包装底层 readFile(约定返回 UTF-8 字符串,亦兼容 Buffer 长度校验),
+ * 同一路径在途读取合并为 1 次,settle 立即移出(绝不缓存);校验 maxBytes 防 NaN/非法值退化为不限量;
+ * 兜底路径按复合键 `${key}\0cap:${wantLimit}` 合并同上限读取,防并发集体穿透。
  */
 export function createCoalescedReader(readFile, getPlatform = () => process.platform) {
   const inflightReads = new Map(); // 词法归一路径(或兜底键) → { promise, limit, maxFiniteWanted }
@@ -322,7 +322,8 @@ export function createCoalescedReader(readFile, getPlatform = () => process.plat
       }
       try {
         const text = await entry.promise;
-        if (wantLimit < entry.limit && typeof text === 'string' && Buffer.byteLength(text, 'utf8') > wantLimit) {
+        const byteLen = typeof text === 'string' ? Buffer.byteLength(text, 'utf8') : (Buffer.isBuffer(text) ? text.length : -1);
+        if (wantLimit < entry.limit && byteLen > wantLimit) {
           throw Object.assign(new Error('文件超过读取上限'), { code: 'EFBIG' });
         }
         return text;
@@ -352,7 +353,7 @@ export function createNativeCatalog(overrides = {}) {
     resolveWorkspace: (raw) => checkWorkspacePath(raw, { label: 'cwd' }), // 返回门禁对象(r243)
     env: cleanChildEnv,
     home: homedir,
-    // 给了 maxBytes(工作区 .mcp.json、命令行配置)→ 非阻塞打开、只读普通文件、限量;没给(个人设置)照旧整份读
+    // 给了 maxBytes(工作区 .mcp.json、命令行配置 .claude.json、个人设置 settings.json)→ 非阻塞打开、只读普通文件、限量;未传 maxBytes 时整份读
     readFile: (file, maxBytes) => (maxBytes === undefined ? fsp.readFile(file, 'utf-8') : readRegularFileCapped(file, maxBytes)),
     neutralDir: () => prepareNeutralDir(d.home(), { platform: d.platform }),
     now: Date.now,
@@ -632,7 +633,8 @@ export function createNativeCatalog(overrides = {}) {
       const cli = safeResolveCli();
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
       const pluginNames = await readInstalledPluginNames();
-      const settings = await probeSettings();
+      const settings = await raceTimeout(probeSettings(), deadline - d.now());
+      if (settings === TIMEOUT || d.now() >= deadline) throw timeoutError(d.catalogTimeoutMs);
       // 有工作区:三层设置都读(只给 ['user'] 时工作区的命令、技能、代理全部消失,E15)。
       // 没有工作区:中立目录只读个人这一层;中立目录自己的工作区、本地两层设置不属于任何工作区,不读(AUTO-SECURITY-1 第 2 条)。
       const run = cwd
@@ -962,10 +964,12 @@ export function createNativeCatalog(overrides = {}) {
     try {
       const cli = safeResolveCli();
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
-      const run = launch({
-        cli, cwd: ws, settingSources: ['user', 'project', 'local'],
-        settings: await probeSettings({ allowedMcpServers: [allow], ...(mj.off.length ? { disabledMcpjsonServers: mj.off } : {}) }), noMcp: false,
-      });
+      const settings = await raceTimeout(
+        probeSettings({ allowedMcpServers: [allow], ...(mj.off.length ? { disabledMcpjsonServers: mj.off } : {}) }),
+        deadline - d.now(),
+      );
+      if (settings === TIMEOUT || d.now() >= deadline) throw timeoutError(d.toolsTimeoutMs);
+      const run = launch({ cli, cwd: ws, settingSources: ['user', 'project', 'local'], settings, noMcp: false });
       try {
         await awaitHandshake(run, deadline, d.toolsTimeoutMs);
         return await pollServer(run.q, name, deadline, { exited: run.exited });
