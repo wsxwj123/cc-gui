@@ -288,7 +288,32 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.483">v0.2.483</a></b>(2026-12-21)· 新增 1 条 · 修复 3 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.484">v0.2.484</a></b>(2026-12-21)· 修复 3 条</summary>
+
+**修复**
+
+<details><summary>命令权限判定边界与防绕过加固（R225-6 / R241-13b / R254-1）</summary>
+
+加固 PowerShell 嵌套 shell、provider 写入、动态成员调用与窄判据拦截，封堵 Bash 跨续行 `$`、命令替换、反引号、变量展开、花括号列表与算术/heredoc 组合拆词绕过，并全链路补齐 16 KB 线性预算，消除极端构造下的性能退化。
+
+</details>
+
+<details><summary>中转代理流解析性能与上游报错脱敏加固（R240-11）</summary>
+
+重写 Anthropic/OpenAI 中转代理的流式扫描与 5 轨互补滑窗，消除 16 MiB 连续注释流与纯空白响应下的 CPU/内存放大；封堵超长块跨分片换行边界、非 SSE 断连/超时正文的明文凭证泄露及流出口未取消上游连接问题；统一对 ANSI/URL/JSON/HTML/多行拆分等混淆凭证做整体脱敏。
+
+</details>
+
+<details><summary>并发文件限量读取合并与 MCP 配置回读超时守卫（R230-8）</summary>
+
+在 `readRegularFileCapped*` 中引入纯词法键在途读取合并与升限兜底机制，避免阻塞路径在并发请求下耗尽线程池；会话路径回读耗尽总时限时不再误判无变化或继续拉起中和进程。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.483</b>(2026-12-21)· 新增 1 条 · 修复 3 条</summary>
 
 **新增**
 
