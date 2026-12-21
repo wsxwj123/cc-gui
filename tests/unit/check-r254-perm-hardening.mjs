@@ -238,18 +238,159 @@ check('安全审计一轮回归(I1-I4 与建议收口):PS 代理与 ForEach-Obje
   assert.equal(m.isConfirmCommand('PowerShell', B('git pu\u017fh --force')), true);
 });
 
-check('16 KB 性能预算(含 PowerShell 深嵌套与未闭合构造):全量单次 < 300ms 且无异常', () => {
+check('安全审计二轮回归(F1-F5):防 O(n^4) DoS、相邻引号拼词、-d/1字符/dir、case esac 与 PS 点/引号/块注释方法调用', () => {
+  // F1:10 层合法嵌套不误报
+  const brace10 = 'echo ' + '"${x:-'.repeat(10) + 'hi' + '}"'.repeat(10);
+  assert.deepEqual(f4('Bash', brace10), [false, false, false, false], '10 层合法 ${x:-"..."} 不应误报');
+  const subst10 = 'echo ' + '"$('.repeat(10) + 'echo hi' + ')"'.repeat(10);
+  assert.equal(m.isDangerousCommand('Bash', B(subst10)), false, '10 层合法 "$(...)" 不应误报危险');
+  assert.deepEqual(f4('Bash', 'echo "$(echo "$(echo hi)")"'), [false, false, false, false], '3 层合法 "$(...)" 四函数全 false');
+
+  // F2:相邻引号拼词含标准 '\'' 转义与混拼
+  for (const cmd of [
+    "bash -c 'find . -name '\\''a;b'\\'' -delete'",
+    "sh -c 'find . -name '\\''a;b'\\'' -exec echo {} +'",
+    "bash -c 'find . -name '\\''a;b'\\'' -de$(true)lete'",
+    "bash -c 'find . $'\\''\\x2ddelete'\\'''",
+    "bash -c 'find . '\"-name 'a;b' -delete\"",
+    "eval 'find . -name '\\''a;b'\\'' -delete'",
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `F2 应命中: ${cmd}`);
+  }
+
+  // F3:小写 -d 非带参谓词 + 谓词位 1 字符/dir 骨架命中 + 大写 -D/路径位 dir 零误报
+  for (const cmd of [
+    "find . -d $(printf '%s%s' -de lete)",
+    'find . -d -de$(echo lete)',
+    "find . $(printf '%s' -de)l$(printf '%s' ete)",
+    "find . $(printf '%s%s' -ex ec)dir sh -c id {} +",
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `F3 应命中: ${cmd}`);
+  }
+  for (const cmd of [
+    'find -D stat $(pwd) -type f',
+    'find $(app)dir -type f',
+    'find . -name "$(app)dir"',
+    'find . x``y -print',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [false, false, false, false], `F3 防误报: ${cmd}`);
+  }
+
+  // F4:case 中非 cmdStart 的 esac(参数位与 a|esac 模式位)不得提前弹栈
+  assert.deepEqual(
+    f4('Bash', 'echo "$(case b in a) echo esac ;; b) echo "\'" ; r\\m a.txt ;; esac)" # \''),
+    [true, true, true, false]
+  );
+  assert.deepEqual(
+    f4('Bash', 'echo "$(case b in a) echo esac ;; b) echo "\'" ; find . -name "a;b" -de$(true)lete ;; esac)" # \''),
+    [true, true, true, true]
+  );
+  assert.deepEqual(
+    f4('Bash', 'echo "$(case b in a|esac) : ;; b) echo "\'" ; r\\m a.txt ;; esac)" # \''),
+    [true, true, true, false]
+  );
+  assert.deepEqual(
+    f4('Bash', 'echo "$(case b in a|esac) : ;; b) echo "\'" ; find . -name "a;b" -de$(true)lete ;; esac)" # \''),
+    [true, true, true, true]
+  );
+
+  // F5:PowerShell 引号成员名、点后换行、点后块注释与 psDeleteMethod 强化
+  for (const cmd of [
+    'Write-Output $obj."InvokeScript"("r\\m a")',
+    'Write-Output $obj.\'InvokeScript\'("r\\m a")',
+    'Write-Output $obj.\nInvokeScript("r\\m a")',
+    'Write-Output $obj.<# #>InvokeScript("r\\m a")',
+    'Write-Output ($obj).\nInvokeScript("r\\m a")',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, false], `F5 窄判据应拦截: ${cmd}`);
+  }
+  for (const cmd of [
+    'Get-Item a.txt | ForEach-Object { $_.<# #>Delete() }',
+    'Write-Output ($f)."Delete"()',
+    "Write-Output ($f).'Delete'()",
+    'Write-Output ($f).\nDelete()',
+    "[IO.File]:: <# c #> \"Delete\" ('a.txt')",
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `F5 删除方法应全红: ${cmd}`);
+  }
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Get-ChildItem .\nGet-Date')), false, '合法目录点号+换行下条命令不误报');
+  assert.equal(m.isDangerousCommand('PowerShell', B('Write-Output "a.delete-old()"')), false, 'delete-old 不应误判');
+});
+
+check('安全审计二轮回归(I1-I4 与建议 2/3):GNU find 省路径/双替换、skipDoubleSimple、innerParen heredoc、PS 代理与 ForEach 全段守卫', () => {
+  // I1:GNU find 省略路径参数与双命令替换
+  for (const cmd of [
+    "$(printf '%s' find) . $(printf '%s%s' -de lete)",
+    "find $(printf '%s' -)ok rm {} \\;",
+    "find $(printf '%s' -)ex$(printf '%s' ec) rm {} +",
+    "find $(printf '%s%s' -de lete)",
+    "find -L $(printf '%s%s' -de lete)",
+    "find $(printf '%s%s' -ex ec) rm {} + -print",
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `I1 应命中: ${cmd}`);
+  }
+  for (const cmd of [
+    "find $(git rev-parse --show-toplevel) -name '*.js'",
+    'find `pwd` -type f',
+    'find -L $(pwd) -type f',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [false, false, false, false], `I1 防误报: ${cmd}`);
+  }
+
+  // I2:skipDoubleSimple 支持双引号内 $(...) 与反引号,消除合法嵌套误报
+  assert.deepEqual(f4('Bash', 'echo $(echo "$(echo \'"\')")'), [false, false, false, false]);
+  assert.deepEqual(f4('Bash', 'echo $(echo "`echo hi`")'), [false, false, false, false]);
+
+  // I3:innerParen 子 shell 内 heredoc 同步跳过
+  assert.deepEqual(
+    f4('Bash', "echo $( (cat <<'EOF'\ndon't\nEOF\n) ; find . -name \"a;b\" -de$(true)lete )"),
+    [true, true, true, true]
+  );
+
+  // I4:PowerShell 执行代理补全 & ForEach-Object 全段守卫
+  for (const cmd of [
+    'Invoke-Item .', 'ii .', 'Add-Type -TypeDefinition x', 'msiexec /i a.msi', 'scriptrunner -appvscript a',
+  ]) {
+    assert.equal(m.psCommandUnclear(cmd), true, `I4 psCommandUnclear 应拦截: ${cmd}`);
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, false], `I4 F4 应拦截: ${cmd}`);
+  }
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Get-Item a.txt | ForEach-Object -Begin {} Delete')), true);
+  assert.equal(
+    m.isNarrowConfirmCommand('PowerShell', B('Get-ChildItem | ForEach-Object -Begin { Write-Output a } -Process { Write-Output b }')),
+    false
+  );
+
+  // 建议 2 & 3:scanDouble 反引号置 hasSubst + PS 非常规 Unicode 换行拦截
+  assert.equal(m.bashCommandUnclear('echo "`date`" ; cat <<EOF\nhi\nEOF'), true);
+  for (const cp of [0x0085, 0x2028, 0x2029]) {
+    assert.equal(
+      m.isNarrowConfirmCommand('PowerShell', B(`Write-Output ok${String.fromCharCode(cp)}bash -c x`)),
+      true,
+      `U+${cp.toString(16)} 应拦截`
+    );
+  }
+});
+
+check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" DoS 压测):全部 < 50ms 且无异常', () => {
   const MAX = m.CONFIRM_COMMAND_MAX_BYTES;
   const psNested = 'Write-Output ' + '$('.repeat(4000) + 'Get-Date' + ')'.repeat(4000);
   const psTrimmed = psNested.slice(0, MAX);
   const psUnclosed = ('Get-Process | ForEach-Object { ').repeat(600).slice(0, MAX);
   const bashNestedBrace = ('find . -ex' + '${X:-'.repeat(2000) + '}'.repeat(2000) + 'ec rm {} +').slice(0, MAX);
   const bashNestedQuotes = ("bash -c 'sh -c \"echo " + 'a'.repeat(16000) + "\"'").slice(0, MAX);
-  for (const [tool, cmd, label] of [
-    ['PowerShell', psTrimmed, 'PS-nested-16KB'],
-    ['PowerShell', psUnclosed, 'PS-unclosed-16KB'],
-    ['Bash', bashNestedBrace, 'Bash-brace-16KB'],
-    ['Bash', bashNestedQuotes, 'Bash-nested-quotes-16KB'],
+  const dosSubst100 = '"$('.repeat(100) + 'echo hi' + ')"'.repeat(100);
+  const dosBrace100 = '"${x:-'.repeat(100) + 'echo hi' + '}"'.repeat(100);
+  const dosSubst16k = ('"$('.repeat(3276) + 'a' + ')"'.repeat(3276)).slice(0, MAX);
+  const dosBrace16k = ('"${x:-'.repeat(2047) + 'a' + '}"'.repeat(2047)).slice(0, MAX);
+  for (const [tool, cmd, label, limitMs] of [
+    ['PowerShell', psTrimmed, 'PS-nested-16KB', 300],
+    ['PowerShell', psUnclosed, 'PS-unclosed-16KB', 300],
+    ['Bash', bashNestedBrace, 'Bash-brace-16KB', 300],
+    ['Bash', bashNestedQuotes, 'Bash-nested-quotes-16KB', 300],
+    ['Bash', dosSubst100, 'Bash-dos-subst-100', 50],
+    ['Bash', dosBrace100, 'Bash-dos-brace-100', 50],
+    ['Bash', dosSubst16k, 'Bash-dos-subst-16KB', 50],
+    ['Bash', dosBrace16k, 'Bash-dos-brace-16KB', 50],
   ]) {
     assert.ok(Buffer.byteLength(cmd, 'utf8') <= MAX, `${label} 不应超 16KB`);
     for (const [fnName, fn] of [
@@ -261,7 +402,7 @@ check('16 KB 性能预算(含 PowerShell 深嵌套与未闭合构造):全量单�
       const t0 = performance.now();
       fn(tool, B(cmd));
       const ms = performance.now() - t0;
-      assert.ok(ms < 300, `${label} ${fnName} 耗时 ${ms.toFixed(1)}ms >= 300ms`);
+      assert.ok(ms < limitMs, `${label} ${fnName} 耗时 ${ms.toFixed(1)}ms >= ${limitMs}ms`);
     }
   }
 });
