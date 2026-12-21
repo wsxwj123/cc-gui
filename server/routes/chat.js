@@ -5318,6 +5318,7 @@ async function cliSessionFileOf(sessionId, cwd) {
 // 不论空闲与否:本后端自己的进程不算「别处在用」)。
 setSessionOpChecks({
   isRunning: (sessionId) => getActiveChatProcesses().some((p) => p.sessionId === sessionId && p.exitCode === null && !p.idle && p.turnRunning),
+  hasQueuedWork: (sessionId) => sessionHasQueuedWork(activeProcesses, sessionId),
   registration: (sessionId) => {
     const ownPids = [];
     for (const s of activeProcesses.values()) {

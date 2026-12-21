@@ -17,7 +17,8 @@ import { homedir } from 'os';
 import { ownDir } from '../utils/own-empty-dir.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
 import { isLocalReq, requestHostname } from '../services/auth.js';
-import { findSessionFile, getSessionMessages as readHistoryView, readCurrentBranch, liveRewindPointOf, isSessionIdShape } from '../services/session-reader.js';
+import { findSessionFile, getSessionMessages as readHistoryView, readCurrentBranch, liveRewindPointOf, isSessionIdShape, cwdFromHead, sdkReadDirFor } from '../services/session-reader.js';
+import { resolveProjectDirName, sameProjectDirName, isWindowsNetworkPath } from '../utils/safe-path.js';
 import { withSessionOp } from '../services/session-op-lock.js';
 import { repairOfficialCompat } from '../utils/session-repair.js';
 import { markSessionBusy, cleanupAfterHistoryOp, discardPartialBackup } from '../services/history-backup-retention.js';
@@ -201,8 +202,9 @@ function anchorInRecords(records, anchor) {
  */
 async function planRewind({ sid, projectHash, params }) {
   const anchor = anchorOf(params);
+  const filePath = sessionFile(projectHash, sid);
   let buf = null;
-  try { buf = await readFile(sessionFile(projectHash, sid)); } catch { buf = null; }
+  try { buf = await readFile(filePath); } catch { buf = null; }
   if (!buf) {
     // 会话文件读不到:请求编号在交付账本里属于本会话、或已登记撤回 → 按「本来就不在」继续(接口 3.1.2)
     const st = anchor.uuid ? handoffStateOf(anchor.uuid) : null;
@@ -212,7 +214,7 @@ async function planRewind({ sid, projectHash, params }) {
   }
   const raw = buf ? buf.toString('utf-8') : '';
   const records = buf ? parseJsonl(raw) : [];
-  let sdkMessages = buf ? await readCurrentBranch(sid, records, sessionFile(projectHash, sid)) : null;
+  let sdkMessages = buf ? await readCurrentBranch(sid, records, filePath) : null;
   if (sdkMessages && sdkReadFailureOf(records, sdkMessages)) sdkMessages = null;
   if (!sdkMessages && buf && anchorInRecords(records, anchor)) return unconfirmedFailure();
   let plan = planNativeRewind({ records, sdkMessages, params: anchor });
@@ -224,7 +226,7 @@ async function planRewind({ sid, projectHash, params }) {
   }
   if (!plan.ok) return { ok: false, status: plan.status, code: plan.code, error: plan.error };
   const requiresNewSession = plan.kind === 'first' || (plan.kind === 'absent' && !branchHasPrompt(records, sdkMessages));
-  return { ok: true, plan, buf, raw, records, sdkMessages, requiresNewSession };
+  return { ok: true, plan, buf, raw, records, sdkMessages, requiresNewSession, filePath };
 }
 
 // 校验进程限流(r217 安全审计;规则见 rewind-probe.js 的 createProbeGate):预览与提交共用一个闸门,全局同时在跑的校验进程
@@ -234,6 +236,42 @@ const PROBE_SLOT_WAIT_MS = 30_000;
 const probeGate = createProbeGate({ max: PROBE_RUNNING_MAX });
 const probeBusyFailure = () => ({ ok: false, status: 503, code: SESSION_PREVIEW_BUSY, error: '同时在核对的回退太多,请稍后再试' });
 
+const PROBE_CWD_CANDIDATES_MAX = 16;
+
+// r267(R228-6):校验进程的工作目录选择。不再盲取最后一条 cwd(sdkDirOf,模型中途 cd 进临时目录或已删 worktree
+// 时会失配或失效):优先验 cwdFromHead(存在且为目录、非 Windows 网络路径、且能换算出当前会话所在 projectHash),
+// 不成再验 sdkReadDirFor 与记录中的去重候选 cwd,仍无则回落 sdkDirOf(兼容无文件/旧行为)。
+export async function selectProbeCwd(records, filePath) {
+  const list = Array.isArray(records) ? records : [];
+  if (typeof filePath !== 'string' || !filePath) return sdkDirOf(list);
+  const projectHash = basename(dirname(filePath));
+  if (!projectHash) return sdkDirOf(list);
+  const projectsDir = dirname(dirname(filePath));
+  const checked = new Set();
+  const usable = async (dir) => {
+    if (typeof dir !== 'string' || !dir || checked.has(dir)) return false;
+    checked.add(dir);
+    if (isWindowsNetworkPath(dir)) return false;
+    let st;
+    try { st = await stat(dir); } catch { return false; }
+    if (!st.isDirectory()) return false;
+    const resolved = await resolveProjectDirName(dir, { projectsDir }).catch(() => null);
+    return !!resolved && !resolved.timedOut && sameProjectDirName(resolved.name, projectHash);
+  };
+  const head = cwdFromHead(list);
+  if (head && await usable(head)) return head;
+  const sdkDir = await sdkReadDirFor(list, filePath);
+  if (sdkDir && await usable(sdkDir)) return sdkDir;
+  let tried = 0;
+  for (let i = list.length - 1; i >= 0 && tried < PROBE_CWD_CANDIDATES_MAX; i--) {
+    const cwd = list[i]?.cwd;
+    if (typeof cwd !== 'string' || !cwd || checked.has(cwd)) continue;
+    tried += 1;
+    if (await usable(cwd)) return cwd;
+  }
+  return sdkDirOf(list);
+}
+
 // 起校验进程(接口 3.0.5),经上面的闸门:接受返回 null;拒绝返回按 3.1.4 分类的失败(命令行拒绝那一类带 detail);没有名额回 503。
 // version = 会话文件内容的版本(合并键的一部分);signal = 预览请求的连接断开(合并后还有别的请求在等时不中止进程);
 // waitMs = 没有名额时排队等多久(提交用,预览不等)。
@@ -241,7 +279,7 @@ async function probeRewind(sid, state, plan, { version, signal = null, waitMs = 
   const { records } = state;
   // r249a:校验进程以会话工作目录起命令行(续接按目录找会话记录,需要这个工作区);工作区未信任时不起,回 403。
   // 已信任时这一步顺带把判定写进缓存,起进程的同步检查(launch-gate.js)随之放行。
-  const probeCwd = sdkDirOf(records);
+  const probeCwd = await selectProbeCwd(records, state.filePath);
   if (probeCwd) {
     const deny = await workspaceTrustGate(probeCwd);
     if (deny) return { ok: false, status: deny.status, code: deny.body.code, error: deny.body.error, trust: deny.body.trust };
