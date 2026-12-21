@@ -7072,7 +7072,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             });
           }
           // r253: 服务端伴随事件 turn_metrics —— 主回合权威纯解码测速结果
-          if (event.type === 'turn_metrics' && event.turnMetrics) {
+          if (event.type === 'turn_metrics' && event.turnMetrics && typeof event.turnMetrics === 'object' && !Array.isArray(event.turnMetrics)) {
             resultTurnMetrics = event.turnMetrics;
             resultAssistantUuids = Array.isArray(event.assistantUuids)
               ? event.assistantUuids.filter((u) => typeof u === 'string' && u)
@@ -7080,7 +7080,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             if (resultAssistantUuids.length > 0) {
               rememberTurnMetrics([...streamOwnUuids, ...resultAssistantUuids], resultTurnMetrics);
             }
-            const tpsVal = Number(event.turnMetrics.tps);
+            const tpsVal = typeof event.turnMetrics.tps === 'number' ? event.turnMetrics.tps : NaN;
             if (Number.isFinite(tpsVal) && tpsVal > 0 && isCurrentTurn()) {
               setLiveTokenRate(tpsVal);
             }
@@ -7220,8 +7220,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 // 时机)。工具循环的每次调用结束即刷新徽章,不必等整轮 result。
                 setLiveContextUsage({ ...ev.usage, _ts: Date.now() });
               }
-              if (Number(ev.usage.output_tokens) > 0) {
-                const deltaOut = Number(ev.usage.output_tokens);
+              const deltaOut = Number(ev.usage.output_tokens);
+              if (Number.isFinite(deltaOut) && deltaOut > 0) {
                 if (deltaOut > stepOutTok) {
                   liveOutputTokens += (deltaOut - stepOutTok);
                   stepOutTok = deltaOut;

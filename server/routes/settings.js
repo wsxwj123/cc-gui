@@ -1505,6 +1505,9 @@ async function switchToOpenAIUpstream(up, requestedModel, res) {
   // after settings.json is written (r145 F3, see below).
   let port = getProxyPort();
   if (!port) port = await startOpenAIProxy();
+  if (!port || port <= 0) {
+    return res.status(503).json({ error: 'OpenAI 兼容代理启动失败' });
+  }
 
   // Start from the live settings.json so hooks/permissions survive the switch.
   const current = await readClaudeSettingsForWrite();

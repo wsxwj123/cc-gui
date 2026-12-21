@@ -35,10 +35,12 @@ export function isContentDeltaEvent(ev) {
  */
 export function isBufferedTailFlush(outputTokens, streamingMs, durationMs) {
   return Boolean(
-    Number.isFinite(durationMs) && durationMs > 0 &&
-    Number.isFinite(streamingMs) &&
+    typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0 &&
+    typeof streamingMs === 'number' && Number.isFinite(streamingMs) &&
+    streamingMs >= 0 &&
     streamingMs < BUFFERED_TAIL_MAX_STREAM_MS &&
     (streamingMs / durationMs) < BUFFERED_TAIL_MAX_RATIO &&
+    typeof outputTokens === 'number' && Number.isFinite(outputTokens) &&
     outputTokens >= BUFFERED_TAIL_MIN_OUTPUT_TOKENS
   );
 }
@@ -87,38 +89,28 @@ export function rememberTurnRate(keys, rate) {
   }
 }
 
+const isFiniteNum = (v) => typeof v === 'number' && Number.isFinite(v);
+
 function normalizeTurnMetrics(tm, message = null) {
-  if (!tm || typeof tm !== 'object') return null;
-  const tps = Number(tm.tps);
-  if (!Number.isFinite(tps) || tps <= 0) return null;
+  if (!tm || typeof tm !== 'object' || Array.isArray(tm)) return null;
+  if (!isFiniteNum(tm.tps) || tm.tps <= 0) return null;
+  const tps = tm.tps;
   const mode = tm.mode === 'stream' ? 'stream' : (tm.mode === 'whole' ? 'whole' : 'turn');
-  const ttftRaw = tm.ttftMs;
-  const ttftMs = (ttftRaw != null && Number.isFinite(Number(ttftRaw)) && Number(ttftRaw) >= 0)
-    ? Math.round(Number(ttftRaw))
-    : null;
-  const streamRaw = tm.streamingMs;
-  const streamingMs = (streamRaw != null && Number.isFinite(Number(streamRaw)) && Number(streamRaw) > 0)
-    ? Math.round(Number(streamRaw))
-    : null;
-  const apiDurRaw = tm.apiDurationMs;
-  const apiDurationMs = (apiDurRaw != null && Number.isFinite(Number(apiDurRaw)) && Number(apiDurRaw) > 0)
-    ? Math.round(Number(apiDurRaw))
-    : null;
-  const turnDurRaw = tm.turnDurationMs;
-  const msgDur = (message && Number.isFinite(message.durationMs) && message.durationMs > 0)
+  const ttftMs = (isFiniteNum(tm.ttftMs) && tm.ttftMs >= 0) ? Math.round(tm.ttftMs) : null;
+  const streamingMs = (isFiniteNum(tm.streamingMs) && tm.streamingMs > 0) ? Math.round(tm.streamingMs) : null;
+  const apiDurationMs = (isFiniteNum(tm.apiDurationMs) && tm.apiDurationMs > 0) ? Math.round(tm.apiDurationMs) : null;
+  const msgDur = (message && isFiniteNum(message.durationMs) && message.durationMs > 0)
     ? Math.round(message.durationMs)
     : null;
-  const turnDurationMs = (turnDurRaw != null && Number.isFinite(Number(turnDurRaw)) && Number(turnDurRaw) > 0)
-    ? Math.round(Number(turnDurRaw))
+  const turnDurationMs = (isFiniteNum(tm.turnDurationMs) && tm.turnDurationMs > 0)
+    ? Math.round(tm.turnDurationMs)
     : msgDur;
-  const outRaw = Number(tm.outputTokens);
-  const outputTokens = Number.isFinite(outRaw) && outRaw > 0
-    ? outRaw
-    : (Number(message?.usage?.output_tokens) || 0);
-  const stepRaw = Number(tm.stepCount);
-  const stepCount = Number.isFinite(stepRaw) && stepRaw > 0 ? Math.round(stepRaw) : 1;
-  const bufRaw = Number(tm.bufferedCount);
-  const bufferedCount = Number.isFinite(bufRaw) && bufRaw > 0 ? Math.round(bufRaw) : 0;
+  const msgOut = isFiniteNum(message?.usage?.output_tokens) && message.usage.output_tokens > 0
+    ? message.usage.output_tokens
+    : 0;
+  const outputTokens = (isFiniteNum(tm.outputTokens) && tm.outputTokens > 0) ? tm.outputTokens : msgOut;
+  const stepCount = (isFiniteNum(tm.stepCount) && tm.stepCount > 0) ? Math.round(tm.stepCount) : 1;
+  const bufferedCount = (isFiniteNum(tm.bufferedCount) && tm.bufferedCount > 0) ? Math.round(tm.bufferedCount) : 0;
   return {
     tps,
     mode,

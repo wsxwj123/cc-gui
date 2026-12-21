@@ -54,12 +54,22 @@ function noteUsageIssues(messageId, model, usage) {
 // stays valid across server restarts (watchdog). Falls back to an ephemeral
 // port only if this one is already taken.
 export const PROXY_PORT = 8788;
+const RESERVED_OPENAI_PROXY_PORTS = new Set([6677, 8789, 8798, 8799]);
 
-export function resolveConfiguredOpenAIProxyPort() {
-  const raw = process.env.CGUI_OPENAI_PROXY_PORT;
+function parseValidPort(raw) {
   if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) return null;
   const n = Number(raw.trim());
   return Number.isInteger(n) && n >= 1024 && n <= 65535 ? n : null;
+}
+
+export function resolveConfiguredOpenAIProxyPort() {
+  const n = parseValidPort(process.env.CGUI_OPENAI_PROXY_PORT);
+  if (n === null || RESERVED_OPENAI_PROXY_PORTS.has(n)) return null;
+  const ownPort = parseValidPort(process.env.PORT);
+  if (ownPort !== null && n === ownPort) return null;
+  const cguiPort = parseValidPort(process.env.CGUI_PORT);
+  if (cguiPort !== null && n === cguiPort) return null;
+  return n;
 }
 
 // Mutable upstream — set when the user activates an OpenAI-format provider.
@@ -971,14 +981,20 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
       .map(([idx, t]) => ({ ...t, id: t.id || ('toolu_' + idx + '_' + Math.random().toString(36).slice(2, 10)) }));
   }
   const msg = openAIToAnthropicMessage({ id, choices: [{ index: 0, message, finish_reason: finishReason }], usage }, model);
-  recordProxyTimingStart(msg.id, {
+  if (clientRes.writableEnded || clientRes.destroyed) return;
+  const timingEntry = recordProxyTimingStart(msg.id, {
     requestStartMs: ctx?.attemptStartedAt ?? ctx?.startedAt ?? Date.now(),
     finishedMs: Date.now(),
     nonStreaming: true,
     source: 'openai-proxy',
   });
-  clientRes.writeHead(200, { 'Content-Type': 'application/json' });
-  clientRes.end(JSON.stringify(msg));
+  try {
+    clientRes.writeHead(200, { 'Content-Type': 'application/json' });
+    clientRes.end(JSON.stringify(msg));
+  } catch (err) {
+    abortProxyTiming(timingEntry);
+    throw err;
+  }
 }
 
 async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
@@ -1014,14 +1030,20 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
   // 规则 3:回复的形状 → 第 1 / 2 类,照旧转换
   if (isReplyShape(j)) {
     const msg = openAIToAnthropicMessage(j, model);
-    recordProxyTimingStart(msg.id, {
+    if (clientRes.writableEnded || clientRes.destroyed) return;
+    const timingEntry = recordProxyTimingStart(msg.id, {
       requestStartMs: ctx?.attemptStartedAt ?? ctx?.startedAt ?? Date.now(),
       finishedMs: Date.now(),
       nonStreaming: true,
       source: 'openai-proxy',
     });
-    clientRes.writeHead(200, { 'Content-Type': 'application/json' });
-    clientRes.end(JSON.stringify(msg));
+    try {
+      clientRes.writeHead(200, { 'Content-Type': 'application/json' });
+      clientRes.end(JSON.stringify(msg));
+    } catch (err) {
+      abortProxyTiming(timingEntry);
+      throw err;
+    }
     return;
   }
   // 行首(可带空白)的 data: 行。与 /(^|\n)\s*data:/ 等价;\s* 会跨行回溯,正文是大量换行时耗时按平方增长,这里只在一行内回溯。

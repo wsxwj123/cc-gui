@@ -36,13 +36,19 @@ import {
   MAX_STEPS_PER_SESSION,
   MAX_SESSION_FILES,
   MAX_METRICS_FILE_BYTES,
+  MAX_MSG_ID_LEN,
+  MAX_UUIDS_PER_STEP,
+  MAX_UUID_LEN,
   appendTurnMetrics,
   loadTurnMetrics,
   deleteTurnMetrics,
   copyTurnMetrics,
+  flushPruneForTest,
   sessionQueueSizeForTest,
   resetDirPruneStateForTest,
 } from '../../server/services/turn-metrics-store.js';
+
+import { resolveConfiguredOpenAIProxyPort } from '../../server/services/openai-proxy.js';
 
 import {
   isContentDeltaEvent as clientIsContentDeltaEvent,
@@ -459,9 +465,10 @@ try {
       const t = new Date(baseMs + i * 1000);
       utimesSync(p, t, t);
     }
-    // 再写入第 501 个合法文件触发淘汰
+    // 再写入第 501 个合法文件触发非阻塞后台淘汰，并等待后台单飞淘汰结束
     const newestSid = randomUUID();
     await appendTurnMetrics(newestSid, [{ msgId: 'new1', uuids: ['nu1'], at: Date.now(), out: 50, dur: 1000 }]);
+    await flushPruneForTest(pruneDir);
 
     const names = readdirSync(pruneDir);
     const jsonFiles = names.filter((n) => n.endsWith('.json'));
@@ -471,6 +478,52 @@ try {
     assert.ok(names.includes('keep-me.txt'), '无关文件完好保留');
     assert.ok(!names.includes(staleTmp.split(/[/\\]/).pop()), '超过 10 分钟陈旧专属 tmp 被清理');
     assert.ok(names.includes(freshTmp.split(/[/\\]/).pop()), '新鲜 tmp 不误删');
+  });
+
+  await checkAsync('S6 安全加固: 写侧 512KB 自动裁剪、msgId/uuids 长度与数量截断、""/布尔值拒绝', async () => {
+    const capDir = join(storeTmp, 'cap-test');
+    mkdirSync(capDir, { recursive: true, mode: 0o700 });
+    process.env.CGUI_TURN_METRICS_DIR = capDir;
+    resetDirPruneStateForTest();
+
+    // 截断超长 msgId（>256）、超多 uuids（>64）与超长单 uuid（>128），并拒绝 ""/布尔值数值字段
+    const sid = randomUUID();
+    const longMsgId = 'm'.repeat(400);
+    const manyUuids = Array.from({ length: 80 }, (_, i) => `u${String(i).padStart(2, '0')}_${'x'.repeat(200)}`);
+    await appendTurnMetrics(sid, [
+      { msgId: longMsgId, uuids: manyUuids, at: 1000, out: 50, ttft: '', stream: true, dur: 1000, nonStream: false },
+      { msgId: 'bad_bool_out', uuids: ['ub1'], at: 1001, out: true, dur: 1000 }, // out=true 必须拒绝
+      { msgId: 'bad_str_out', uuids: ['ub2'], at: 1002, out: '', dur: 1000 },    // out='' 必须拒绝
+    ]);
+    const idx = await loadTurnMetrics(sid);
+    assert.equal(idx.stepCount, 1, '布尔与空串 out 必须被拒绝');
+    const step = idx.byUniqueMsgId.get('m'.repeat(MAX_MSG_ID_LEN))?.step;
+    assert.ok(step, 'msgId 应截断至 256');
+    assert.equal(step.uuids.length, MAX_UUIDS_PER_STEP, 'uuids 数量上限 64');
+    assert.equal(step.uuids[0].length, MAX_UUID_LEN, '单条 uuid 长度上限 128');
+    assert.equal(step.ttft, null, '空串 ttft 不得转成 0');
+    assert.equal(step.stream, null, '布尔 stream 不得转成 1');
+
+    // 写盘超 512KB 自动按最旧 at 淘汰至 <= 512KB
+    const bigSid = randomUUID();
+    const bigSteps = [];
+    for (let i = 0; i < 160; i++) {
+      bigSteps.push({
+        msgId: `big_${i}_${'a'.repeat(200)}`,
+        uuids: Array.from({ length: 40 }, (_, j) => `id_${i}_${j}_${'z'.repeat(110)}`),
+        at: 1000 + i,
+        out: 100,
+        ttft: 100,
+        stream: 1000,
+        dur: 1100,
+      });
+    }
+    await appendTurnMetrics(bigSid, bigSteps);
+    const diskSize = statSync(join(capDir, `${bigSid}.json`)).size;
+    assert.ok(diskSize <= MAX_METRICS_FILE_BYTES, `写盘体积应 <= 512KB（实际 ${diskSize}）`);
+    const reloaded = await loadTurnMetrics(bigSid);
+    assert.ok(reloaded && reloaded.stepCount > 0 && reloaded.stepCount < 160, '自动裁剪后可读且保留最新步');
+    assert.ok(reloaded.byUniqueMsgId.has(`big_159_${'a'.repeat(200)}`), '最新步应保留');
   });
 } finally {
   if (origEnvDir === undefined) delete process.env.CGUI_TURN_METRICS_DIR;
@@ -526,6 +579,59 @@ check('C1 tokenRate: resolveTurnRateInfo 优先级、null 兜底、formatRateToo
   assert.ok(resolveTurnRateInfo({ uuid: 'mk-229' }));
   rememberTurnRate('rk-1', 40);
   assert.equal(resolveTurnRateInfo({ uuid: 'rk-1' }).mode, 'turn');
+
+  // 审计边界：""/布尔值不得转成 0/1，负 streamingMs 不判缓冲突吐，极慢舍入 0 不当有效速率
+  assert.equal(serverIsBufferedTailFlush(600, -10, 25000), false, '服务端负 streamingMs 不得判缓冲突吐');
+  assert.equal(clientIsBufferedTailFlush(600, -10, 25000), false, '前端负 streamingMs 不得判缓冲突吐');
+  assert.equal(resolveStepSpeed({ outputTokens: 1, durationMs: 600_000 }).tps, null, '极慢舍入为 0.0 不得返回有效速率');
+  assert.equal(resolveStepSpeed({ outputTokens: 1, durationMs: 600_000 }).mode, null);
+
+  const infoWithBadTypes = resolveTurnRateInfo({
+    turnMetrics: { tps: 50, mode: 'stream', ttftMs: '', streamingMs: true, apiDurationMs: false, turnDurationMs: '', outputTokens: 100, stepCount: 1, bufferedCount: 0 },
+  });
+  assert.equal(infoWithBadTypes.ttftMs, null, '空串 ttftMs 不得变 0');
+  assert.equal(infoWithBadTypes.streamingMs, null, '布尔 streamingMs 不得变 1');
+  assert.equal(infoWithBadTypes.turnDurationMs, null, '空串 turnDurationMs 不得变 0');
+  assert.equal(resolveTurnRateInfo({ turnMetrics: { tps: true, mode: 'stream' } }), null, '布尔 tps 必须拒绝');
+});
+
+check('A1 CGUI_OPENAI_PROXY_PORT 排除受保护端口与当前进程 PORT/CGUI_PORT', () => {
+  const prevOa = process.env.CGUI_OPENAI_PROXY_PORT;
+  const prevPort = process.env.PORT;
+  const prevCguiPort = process.env.CGUI_PORT;
+  try {
+    process.env.PORT = '6755';
+    process.env.CGUI_PORT = '6766';
+    for (const denied of ['6677', '8789', '8798', '8799', '6755', '6766', '80', '70000', 'abc', '']) {
+      process.env.CGUI_OPENAI_PROXY_PORT = denied;
+      assert.equal(resolveConfiguredOpenAIProxyPort(), null, `应拒绝端口 ${denied}`);
+    }
+    process.env.CGUI_OPENAI_PROXY_PORT = '7883';
+    assert.equal(resolveConfiguredOpenAIProxyPort(), 7883, '合法隔离端口应放行');
+  } finally {
+    if (prevOa === undefined) delete process.env.CGUI_OPENAI_PROXY_PORT; else process.env.CGUI_OPENAI_PROXY_PORT = prevOa;
+    if (prevPort === undefined) delete process.env.PORT; else process.env.PORT = prevPort;
+    if (prevCguiPort === undefined) delete process.env.CGUI_PORT; else process.env.CGUI_PORT = prevCguiPort;
+  }
+});
+
+check('A2 源码安全守卫: O_NOFOLLOW/分块读、anthropic-proxy abortProxyTiming、settings 503、chat !slot.closing', () => {
+  const storeSrc = readFileSync(new URL('../../server/services/turn-metrics-store.js', import.meta.url), 'utf8');
+  assert.match(storeSrc, /O_NOFOLLOW/, '读旁路须带 O_NOFOLLOW');
+  assert.match(storeSrc, /O_NONBLOCK/, '读旁路须带 O_NONBLOCK');
+  assert.match(storeSrc, /fh\.read\(/, '读旁路须使用限量分块 fh.read');
+  assert.ok(!/fh\.readFile\(/.test(storeSrc), '读旁路不得使用无上限 fh.readFile');
+
+  const anthSrc = readFileSync(new URL('../../server/services/anthropic-proxy.js', import.meta.url), 'utf8');
+  assert.match(anthSrc, /abortProxyTiming\(timingEntry\)/, 'anthropic-proxy 错误/中止分支须调用 abortProxyTiming');
+  assert.match(anthSrc, /clientRes\.writableEnded \|\| clientRes\.destroyed/, 'anthropic-proxy 非流式写前须检查连接态');
+
+  const setSrc = readFileSync(new URL('../../server/routes/settings.js', import.meta.url), 'utf8');
+  assert.match(setSrc, /if \(!port \|\| port <= 0\)/, 'settings.js 须拦截 port <= 0');
+  assert.match(setSrc, /OpenAI 兼容代理启动失败/, 'port <= 0 须返回 503 提示');
+
+  const chatSrc = readFileSync(new URL('../../server/routes/chat.js', import.meta.url), 'utf8');
+  assert.match(chatSrc, /if \(slot\.metricsTracker && !slot\.closing\)/, 'chat.js result 落盘前须带 !slot.closing 守卫');
 });
 
 console.log(`\ncheck-r253-pure-decode-tps: ${pass} passed, ${fails.length} failed`);

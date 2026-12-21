@@ -4569,23 +4569,25 @@ async function handleChatPost(req, res) {
           lastResultLine = line;
           slot.lastResultAt = Date.now(); // stop 端点优雅窗判据(见 /stop 注释)
           slot.lastResultError = !!m.is_error; // R13:本回合真实终态用(completed / failed)
-          if (slot.metricsTracker) {
+          if (slot.metricsTracker && !slot.closing) {
             const settledMetrics = slot.metricsTracker.onResult(m, Date.now());
-            if (settledMetrics) {
+            if (settledMetrics && !slot.closing) {
               const resolvedSid = (typeof m.session_id === 'string' && m.session_id)
                 ? m.session_id
                 : (slot.sessionId || null);
-              if (resolvedSid && settledMetrics.steps.length > 0) {
+              if (resolvedSid && settledMetrics.steps.length > 0 && !slot.closing) {
                 await appendTurnMetrics(resolvedSid, settledMetrics.steps).catch((err) => {
                   console.warn(`[turn-metrics] 落盘失败 code=${String(err?.code || err?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
                 });
               }
-              deliverLine(slot, JSON.stringify({
-                type: 'turn_metrics',
-                sessionId: resolvedSid,
-                turnMetrics: settledMetrics.turnMetrics,
-                assistantUuids: settledMetrics.assistantUuids,
-              }));
+              if (!slot.closing) {
+                deliverLine(slot, JSON.stringify({
+                  type: 'turn_metrics',
+                  sessionId: resolvedSid,
+                  turnMetrics: settledMetrics.turnMetrics,
+                  assistantUuids: settledMetrics.assistantUuids,
+                }));
+              }
             }
           }
           // r10-12 仪表化:官方拒收空内容块的 400(文案在 result,cli-stream-json-error-shape)

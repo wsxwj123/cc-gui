@@ -2,11 +2,13 @@
 // 落盘位置：~/.claude-gui/turn-metrics/<lowercase-sessionId>.json（动态解析 homedir()，
 // 支持 CGUI_TURN_METRICS_DIR 测试隔离覆写）。
 // 安全门禁：仅标准 UUID、目录 0700、文件 0600、随机后缀专属临时文件 open('wx') + sync + rename 原子写、
-// 读与 fork 前 lstat 拒软链/FIFO 且限制 <= 512KB、单会话 500 步与全局 500 文件单飞白名单淘汰。
+// 读与 fork 前 O_NONBLOCK|O_NOFOLLOW + fh.stat + 限量分块读防 FIFO 阻塞/软链 TOCTOU/超大 OOM、
+// 写侧 512KB 自动裁剪、单会话 500 步与全局 500 文件单飞白名单非阻塞淘汰。
 
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import { mkdir, lstat, open, rename, unlink, chmod, readdir } from 'node:fs/promises';
 import { isSessionUuid } from '../utils/safe-path.js';
 
@@ -17,6 +19,17 @@ export const MAX_METRICS_FILE_BYTES = 512 * 1024;
 export const PRUNE_INTERVAL_MS = 30_000;
 export const STALE_TMP_MS = 10 * 60 * 1000;
 
+export const MAX_MSG_ID_LEN = 256;
+export const MAX_UUIDS_PER_STEP = 64;
+export const MAX_UUID_LEN = 128;
+
+const READ_CHUNK_BYTES = 64 * 1024;
+const PRUNE_STAT_CONCURRENCY = 32;
+const WIN_RETRYABLE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const READ_OPEN_FLAGS = process.platform === 'win32'
+  ? fsConstants.O_RDONLY
+  : (fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK || 0) | (fsConstants.O_NOFOLLOW || 0));
+
 export const METRICS_FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/;
 export const METRICS_TMP_RE = /^\.tm-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[0-9a-f]{12}\.tmp$/;
 
@@ -24,6 +37,8 @@ export const METRICS_TMP_RE = /^\.tm-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 const sessionQueues = new Map();
 /** @type {Map<string, { inFlight: Promise<void> | null, lastPruneAt: number, knownFileCount: number | null }>} */
 const dirPruneState = new Map();
+
+const isFiniteNum = (v) => typeof v === 'number' && Number.isFinite(v);
 
 export function metricsDir() {
   const override = process.env.CGUI_TURN_METRICS_DIR;
@@ -57,14 +72,17 @@ function enqueueSession(sid, fn) {
   return run;
 }
 
-function uniqueNonEmptyStrings(list) {
+function uniqueBoundedStrings(list, maxCount = MAX_UUIDS_PER_STEP, maxLen = MAX_UUID_LEN) {
   if (!Array.isArray(list) || list.length === 0) return [];
   const out = [];
   const seen = new Set();
   for (const item of list) {
-    if (typeof item === 'string' && item && !seen.has(item)) {
-      seen.add(item);
-      out.push(item);
+    if (typeof item !== 'string' || !item) continue;
+    const bounded = item.length > maxLen ? item.slice(0, maxLen) : item;
+    if (!seen.has(bounded)) {
+      seen.add(bounded);
+      out.push(bounded);
+      if (out.length >= maxCount) break;
     }
   }
   return out;
@@ -80,20 +98,25 @@ function hasOverlap(a, b) {
 }
 
 function sanitizeStepRecord(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const msgId = (typeof raw.msgId === 'string' && raw.msgId) ? raw.msgId : null;
-  const uuids = uniqueNonEmptyStrings(raw.uuids);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const msgId = (typeof raw.msgId === 'string' && raw.msgId)
+    ? (raw.msgId.length > MAX_MSG_ID_LEN ? raw.msgId.slice(0, MAX_MSG_ID_LEN) : raw.msgId)
+    : null;
+  const uuids = uniqueBoundedStrings(raw.uuids);
   if (!msgId && uuids.length === 0) return null;
-  const out = Number(raw.out ?? raw.outputTokens);
-  if (!Number.isFinite(out) || out <= 0) return null;
-  const atRaw = Number(raw.at);
-  const at = Number.isFinite(atRaw) ? Math.round(atRaw) : Date.now();
+
+  const outRaw = raw.out !== undefined ? raw.out : raw.outputTokens;
+  if (!isFiniteNum(outRaw) || outRaw <= 0) return null;
+  const out = outRaw;
+
+  const at = isFiniteNum(raw.at) ? Math.round(raw.at) : Date.now();
   const ttftRaw = raw.ttft !== undefined ? raw.ttft : raw.ttftMs;
   const streamRaw = raw.stream !== undefined ? raw.stream : raw.streamingMs;
   const durRaw = raw.dur !== undefined ? raw.dur : raw.durationMs;
-  const ttft = (ttftRaw != null && Number.isFinite(Number(ttftRaw)) && Number(ttftRaw) >= 0) ? Math.round(Number(ttftRaw)) : null;
-  const stream = (streamRaw != null && Number.isFinite(Number(streamRaw)) && Number(streamRaw) >= 0) ? Math.round(Number(streamRaw)) : null;
-  const dur = (durRaw != null && Number.isFinite(Number(durRaw)) && Number(durRaw) > 0) ? Math.round(Number(durRaw)) : null;
+
+  const ttft = (isFiniteNum(ttftRaw) && ttftRaw >= 0) ? Math.round(ttftRaw) : null;
+  const stream = (isFiniteNum(streamRaw) && streamRaw >= 0) ? Math.round(streamRaw) : null;
+  const dur = (isFiniteNum(durRaw) && durRaw > 0) ? Math.round(durRaw) : null;
   const nonStream = Boolean(raw.nonStream !== undefined ? raw.nonStream : raw.nonStreaming);
   return { msgId, uuids, at, out, ttft, stream, dur, nonStream };
 }
@@ -107,7 +130,7 @@ function mergeStepIntoMap(stepsMap, rawStep) {
 
   const mergeEntry = (existing, incoming) => ({
     msgId: incoming.msgId || existing.msgId || null,
-    uuids: uniqueNonEmptyStrings([...(existing.uuids || []), ...(incoming.uuids || [])]),
+    uuids: uniqueBoundedStrings([...(existing.uuids || []), ...(incoming.uuids || [])]),
     at: incoming.at,
     out: incoming.out,
     ttft: incoming.ttft,
@@ -122,7 +145,7 @@ function mergeStepIntoMap(stepsMap, rawStep) {
       stepsMap[msgId] = entry;
       return;
     }
-    const existingUuids = uniqueNonEmptyStrings(existing.uuids);
+    const existingUuids = uniqueBoundedStrings(existing.uuids);
     const sameStep = hasOverlap(existingUuids, uuids)
       || ((existingUuids.length === 0 || uuids.length === 0) && existing.at === entry.at);
     if (sameStep) {
@@ -150,6 +173,26 @@ function trimStepsMap(stepsMap) {
   const next = Object.create(null);
   for (const [k, v] of kept) next[k] = v;
   return next;
+}
+
+function serializePayloadCapped(payload) {
+  let json = JSON.stringify(payload);
+  if (Buffer.byteLength(json, 'utf8') <= MAX_METRICS_FILE_BYTES) return json;
+  const entries = Object.entries(payload.steps || {});
+  entries.sort((a, b) => (Number(a[1]?.at) || 0) - (Number(b[1]?.at) || 0));
+  let start = 0;
+  while (start < entries.length) {
+    const remaining = entries.length - start;
+    const drop = Math.max(1, Math.ceil(remaining * 0.1));
+    start = Math.min(entries.length, start + drop);
+    const trimmed = Object.create(null);
+    for (let i = start; i < entries.length; i++) {
+      trimmed[entries[i][0]] = entries[i][1];
+    }
+    json = JSON.stringify({ ...payload, steps: trimmed });
+    if (Buffer.byteLength(json, 'utf8') <= MAX_METRICS_FILE_BYTES) return json;
+  }
+  return JSON.stringify({ ...payload, steps: {} });
 }
 
 async function ensureMetricsDir(dir) {
@@ -186,10 +229,22 @@ async function readValidatedMetricsFile(dir, sid) {
   let fh = null;
   let text;
   try {
-    fh = await open(finalPath, 'r');
+    fh = await open(finalPath, READ_OPEN_FLAGS);
     const fhStat = await fh.stat();
     if (!fhStat.isFile() || fhStat.size > MAX_METRICS_FILE_BYTES) return null;
-    text = await fh.readFile('utf8');
+    const chunks = [];
+    let total = 0;
+    for (let want = Math.min(Math.max(fhStat.size + 1, 1), READ_CHUNK_BYTES); total <= MAX_METRICS_FILE_BYTES; want = READ_CHUNK_BYTES) {
+      const toRead = Math.min(want, MAX_METRICS_FILE_BYTES + 1 - total);
+      if (toRead <= 0) break;
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (!bytesRead) break;
+      chunks.push(buf.subarray(0, bytesRead));
+      total += bytesRead;
+    }
+    if (total > MAX_METRICS_FILE_BYTES) return null;
+    text = Buffer.concat(chunks, total).toString('utf8');
   } catch {
     return null;
   } finally {
@@ -223,18 +278,34 @@ async function renameWithRetry(tmpPath, finalPath) {
       await rename(tmpPath, finalPath);
       return;
     } catch (err) {
-      const retryable = process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EBUSY');
+      const retryable = process.platform === 'win32' && WIN_RETRYABLE_CODES.has(err?.code);
       if (!retryable || attempt === maxAttempts - 1) throw err;
       await new Promise((r) => setTimeout(r, 100));
     }
   }
 }
 
+async function unlinkWithRetry(targetPath) {
+  const maxAttempts = process.platform === 'win32' ? 5 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      await unlink(targetPath);
+      return true;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return false;
+      const retryable = process.platform === 'win32' && WIN_RETRYABLE_CODES.has(err?.code);
+      if (!retryable || attempt === maxAttempts - 1) throw err;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  return false;
+}
+
 async function writeMetricsAtomic(dir, sid, payload) {
   await ensureMetricsDir(dir);
   const finalPath = join(dir, `${sid}.json`);
   const tmpPath = join(dir, `.tm-${sid}-${randomBytes(6).toString('hex')}.tmp`);
-  const json = JSON.stringify(payload);
+  const json = serializePayloadCapped(payload);
   let fh = null;
   try {
     fh = await open(tmpPath, 'wx', 0o600);
@@ -251,6 +322,18 @@ async function writeMetricsAtomic(dir, sid, payload) {
     try { await unlink(tmpPath); } catch {}
     throw err;
   }
+}
+
+async function runPool(items, concurrency, worker) {
+  let cursor = 0;
+  const count = Math.min(concurrency, items.length);
+  const runners = Array.from({ length: count }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      await worker(items[idx]);
+    }
+  });
+  await Promise.all(runners);
 }
 
 async function runDirPrune(dir, state) {
@@ -271,34 +354,31 @@ async function runDirPrune(dir, state) {
 
   const now = Date.now();
   const validFiles = [];
-  for (const name of names) {
-    if (METRICS_FILE_RE.test(name)) {
-      const p = join(dir, name);
-      try {
-        const st = await lstat(p);
-        if (st.isFile() && !st.isSymbolicLink()) {
-          validFiles.push({ path: p, mtimeMs: st.mtimeMs });
-        }
-      } catch {}
-    } else if (METRICS_TMP_RE.test(name)) {
-      const p = join(dir, name);
-      try {
-        const st = await lstat(p);
-        if (st.isFile() && !st.isSymbolicLink() && now - st.mtimeMs > STALE_TMP_MS) {
-          await unlink(p).catch(() => {});
-        }
-      } catch {}
-    }
-  }
+  const candidates = names.filter((n) => METRICS_FILE_RE.test(n) || METRICS_TMP_RE.test(n));
+  await runPool(candidates, PRUNE_STAT_CONCURRENCY, async (name) => {
+    const p = join(dir, name);
+    try {
+      const st = await lstat(p);
+      if (!st.isFile() || st.isSymbolicLink()) return;
+      if (METRICS_FILE_RE.test(name)) {
+        validFiles.push({ sid: name.slice(0, -5), path: p, mtimeMs: st.mtimeMs });
+      } else if (now - st.mtimeMs > STALE_TMP_MS) {
+        await unlink(p).catch(() => {});
+      }
+    } catch {}
+  });
 
   let remaining = validFiles.length;
   if (validFiles.length > MAX_SESSION_FILES) {
     validFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
-    const toDelete = validFiles.slice(0, validFiles.length - MAX_SESSION_FILES);
-    for (const f of toDelete) {
+    let excess = validFiles.length - MAX_SESSION_FILES;
+    for (const f of validFiles) {
+      if (excess <= 0) break;
+      if (sessionQueues.has(f.sid)) continue;
       try {
         await unlink(f.path);
         remaining -= 1;
+        excess -= 1;
       } catch {}
     }
   }
@@ -317,7 +397,7 @@ async function maybePruneDir(dir, createdNewFile) {
     || (now - state.lastPruneAt >= PRUNE_INTERVAL_MS);
   if (!shouldPrune) return;
 
-  if (state.inFlight) {
+  while (state.inFlight) {
     await state.inFlight.catch(() => {});
     if (state.knownFileCount != null && state.knownFileCount <= MAX_SESSION_FILES) return;
   }
@@ -369,7 +449,7 @@ export async function appendTurnMetrics(sessionId, newSteps) {
     };
     await writeMetricsAtomic(dir, sid, payload);
     if (!existedBefore) {
-      await maybePruneDir(dir, true).catch(() => {});
+      void maybePruneDir(dir, true).catch(() => {});
     }
     return true;
   });
@@ -418,7 +498,7 @@ export async function loadTurnMetrics(sessionId) {
 }
 
 /**
- * 删除会话对应的旁路指标文件（串行队列 + lstat 拒软链）。
+ * 删除会话对应的旁路指标文件（串行队列 + lstat 拒软链 + Windows 锁重试 + 忽略 ENOENT）。
  */
 export async function deleteTurnMetrics(sessionId) {
   const sid = normalizeSid(sessionId);
@@ -441,7 +521,8 @@ export async function deleteTurnMetrics(sessionId) {
       return false;
     }
     if (!st.isFile() || st.isSymbolicLink()) return false;
-    await unlink(finalPath);
+    const removed = await unlinkWithRetry(finalPath);
+    if (!removed) return false;
     const state = dirPruneState.get(dir);
     if (state && state.knownFileCount != null) {
       state.knownFileCount = Math.max(0, state.knownFileCount - 1);
@@ -451,14 +532,14 @@ export async function deleteTurnMetrics(sessionId) {
 }
 
 /**
- * 分叉会话时安全拷贝源会话旁路指标到新会话（经 lstat + 512KB 门禁与原子写）。
+ * 分叉会话时安全拷贝源会话旁路指标到新会话（先入队读源一致快照，再入队原子写入目标）。
  */
 export async function copyTurnMetrics(srcSessionId, dstSessionId) {
   const srcSid = normalizeSid(srcSessionId);
   const dstSid = normalizeSid(dstSessionId);
   if (!srcSid || !dstSid || srcSid === dstSid) return false;
   const dir = metricsDir();
-  const parsed = await readValidatedMetricsFile(dir, srcSid);
+  const parsed = await enqueueSession(srcSid, () => readValidatedMetricsFile(dir, srcSid));
   if (!parsed) return false;
 
   const stepsMap = Object.create(null);
@@ -487,13 +568,18 @@ export async function copyTurnMetrics(srcSessionId, dstSessionId) {
     };
     await writeMetricsAtomic(dir, dstSid, payload);
     if (!existedBefore) {
-      await maybePruneDir(dir, true).catch(() => {});
+      void maybePruneDir(dir, true).catch(() => {});
     }
     return true;
   });
 }
 
-/** 仅供单元测试检查队列是否干净释放。 */
+/** 仅供单元测试等待当前目录后台淘汰完成、检查队列与重置状态。 */
+export async function flushPruneForTest(dir = metricsDir()) {
+  const state = dirPruneState.get(dir);
+  if (state?.inFlight) await state.inFlight.catch(() => {});
+}
+
 export function sessionQueueSizeForTest() {
   return sessionQueues.size;
 }

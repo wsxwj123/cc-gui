@@ -17,8 +17,7 @@ const MAX_PROXY_AGE_MS = 600_000;
 const LATE_ASSISTANT_WINDOW_MS = 5_000;
 
 function positiveNumber(v) {
-  const n = Number(v);
-  return Number.isFinite(n) && n > 0 ? n : 0;
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
 }
 
 function uniqueStrings(list) {
@@ -54,10 +53,12 @@ export function isContentDeltaEvent(ev) {
  */
 export function isBufferedTailFlush(outputTokens, streamingMs, durationMs) {
   return Boolean(
-    Number.isFinite(durationMs) && durationMs > 0 &&
-    Number.isFinite(streamingMs) &&
+    typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0 &&
+    typeof streamingMs === 'number' && Number.isFinite(streamingMs) &&
+    streamingMs >= 0 &&
     streamingMs < BUFFERED_TAIL_MAX_STREAM_MS &&
     (streamingMs / durationMs) < BUFFERED_TAIL_MAX_RATIO &&
+    typeof outputTokens === 'number' && Number.isFinite(outputTokens) &&
     outputTokens >= BUFFERED_TAIL_MIN_OUTPUT_TOKENS
   );
 }
@@ -66,24 +67,26 @@ export function isBufferedTailFlush(outputTokens, streamingMs, durationMs) {
  * 单步速率判定。
  */
 export function resolveStepSpeed({ outputTokens, ttftMs, streamingMs, durationMs, nonStreaming = false }) {
-  const outTok = Number.isFinite(outputTokens) && outputTokens > 0 ? outputTokens : 0;
-  const resolvedDurationMs = (Number.isFinite(durationMs) && durationMs > 0)
+  const outTok = typeof outputTokens === 'number' && Number.isFinite(outputTokens) && outputTokens > 0 ? outputTokens : 0;
+  const resolvedDurationMs = (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0)
     ? durationMs
-    : (Number.isFinite(ttftMs) && ttftMs >= 0 && Number.isFinite(streamingMs) && streamingMs > 0
+    : (typeof ttftMs === 'number' && Number.isFinite(ttftMs) && ttftMs >= 0 &&
+       typeof streamingMs === 'number' && Number.isFinite(streamingMs) && streamingMs > 0
       ? ttftMs + streamingMs
       : null);
   const bufferedTail = !nonStreaming && isBufferedTailFlush(outTok, streamingMs, resolvedDurationMs);
   const isStreamed = Boolean(
     !nonStreaming &&
-    Number.isFinite(streamingMs) &&
+    typeof streamingMs === 'number' && Number.isFinite(streamingMs) &&
     streamingMs >= MIN_STREAM_MS &&
     outTok >= MIN_STREAM_OUTPUT_TOKENS &&
     !bufferedTail
   );
   const tpsDurationMs = isStreamed ? streamingMs : resolvedDurationMs;
-  const tps = outTok > 0 && Number.isFinite(tpsDurationMs) && tpsDurationMs >= MIN_VALID_DURATION_MS
+  const rawTps = outTok > 0 && typeof tpsDurationMs === 'number' && Number.isFinite(tpsDurationMs) && tpsDurationMs >= MIN_VALID_DURATION_MS
     ? Number((outTok * 1000 / tpsDurationMs).toFixed(1))
     : null;
+  const tps = rawTps != null && rawTps > 0 ? rawTps : null;
   const mode = tps == null ? null : (isStreamed ? 'stream' : 'whole');
   return { durationMs: resolvedDurationMs, tpsDurationMs, tps, mode, isStreamed, bufferedTail };
 }
@@ -96,10 +99,10 @@ function normalizeStepInput(step) {
   const durationMs = step.durationMs !== undefined ? step.durationMs : (step.dur !== undefined ? step.dur : null);
   const nonStreaming = Boolean(step.nonStreaming !== undefined ? step.nonStreaming : step.nonStream);
   return {
-    outputTokens: Number.isFinite(outputTokens) ? outputTokens : Number(outputTokens),
-    ttftMs: ttftMs == null ? null : Number(ttftMs),
-    streamingMs: streamingMs == null ? null : Number(streamingMs),
-    durationMs: durationMs == null ? null : Number(durationMs),
+    outputTokens: typeof outputTokens === 'number' && Number.isFinite(outputTokens) ? outputTokens : 0,
+    ttftMs: typeof ttftMs === 'number' && Number.isFinite(ttftMs) ? ttftMs : null,
+    streamingMs: typeof streamingMs === 'number' && Number.isFinite(streamingMs) ? streamingMs : null,
+    durationMs: typeof durationMs === 'number' && Number.isFinite(durationMs) ? durationMs : null,
     nonStreaming,
   };
 }
@@ -530,9 +533,9 @@ export class TurnMetricsTracker {
       this.hasTurnDuration = true;
     }
 
+    if (this.isManualCompact) return null;
     const validSteps = this.steps.filter((s) => resolveStepSpeed(s).tps != null);
     if (validSteps.length === 0) return null;
-    if (this.isManualCompact && validSteps.length === 0) return null;
 
     const turnMetrics = aggregateTurnMetrics(
       validSteps,
