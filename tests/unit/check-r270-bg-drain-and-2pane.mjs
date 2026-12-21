@@ -11,11 +11,10 @@ globalThis.localStorage = {
   removeItem: (k) => { ls.delete(k); },
 };
 
-const { useStore } = await import('../../client/src/stores/sessionStore.js');
+const { useStore, RUN_ID } = await import('../../client/src/stores/sessionStore.js');
 const { createBackgroundDrainer } = await import('../../client/src/utils/backgroundDrain.js');
 const reattachMod = await import('../../client/src/utils/reattach.js');
 
-const RUN_ID = 'r270-run';
 let clock = 1_000_000;
 const item = (queueId, extra = {}) => ({
   queueId, text: `msg ${queueId}`, queuedAt: 1, runId: RUN_ID,
@@ -65,7 +64,7 @@ let passed = 0;
   await flush();
   const afterMismatch = useStore.getState().messageQueue.S1 || [];
   assert.equal(afterMismatch.length, 1);
-  assert.equal(afterMismatch[0].steerState, 'review');
+  assert.equal(afterMismatch[0].steerState, 'needs-review');
   assert.equal(afterMismatch[0].holdReason?.code, 'session-mismatch');
   drainer.stop();
 
@@ -114,7 +113,7 @@ let passed = 0;
   await flush();
   const afterTimeout = useStore.getState().messageQueue.S3 || [];
   assert.equal(afterTimeout.length, 1, '兜底超时且未确认送达时不得静默删除');
-  assert.equal(afterTimeout[0].steerState, 'review');
+  assert.equal(afterTimeout[0].steerState, 'needs-review');
   assert.equal(afterTimeout[0].holdReason?.code, 'delivery-unconfirmed');
   drainer3.stop();
   passed += 1;

@@ -214,7 +214,10 @@ const OK200 = (pid) => ({ status: 200, body: { ok: true, pid } });
 { // C4 会话忙 → 退回普通态、内存退避;窗格登记过 → 退避作废
   seed({ C4: [item('a')] });
   let n = 0;
-  const env = makeEnv({ responder: () => (++n === 1 ? { status: 409, body: { code: 'CHAT_SESSION_BUSY' } } : OK200('p4')) });
+  const env = makeEnv({
+    responder: () => (++n === 1 ? { status: 409, body: { code: 'CHAT_SESSION_BUSY' } } : OK200('p4')),
+    fresh: (e) => ({ agents: e.posts.length >= 2 ? [proc('C4', { pid: 'p4' })] : [] }),
+  });
   await env.poll();
   eq([env.posts.length, q('C4')[0].steerState, 'busyRetryAt' in q('C4')[0]], [1, undefined, false], 'C4:被拒 → 原位、普通态、条目上不写 busyRetryAt');
   await advance(1000); await env.poll();
@@ -262,7 +265,10 @@ const OK200 = (pid) => ({ status: 200, body: { ok: true, pid } });
   // 第二次重发收下 → 正常移除;请求超时(45 秒没回音)也按结果不明
   seed({ C8b: [item('a')] });
   let n = 0;
-  const env2 = makeEnv({ responder: () => (++n === 1 ? new Promise(() => {}) : OK200('p8')) });
+  const env2 = makeEnv({
+    responder: () => (++n === 1 ? new Promise(() => {}) : OK200('p8')),
+    fresh: (e) => ({ agents: e.posts.length >= 2 ? [proc('C8b', { pid: 'p8' })] : [] }),
+  });
   await env2.poll();
   await advance(45000); await advance(3000);
   eq([env2.posts.length, env2.posts[1].clientTurnId, q('C8b')], [2, 'bg-t1', []], 'C8:45 秒超时 → 3 秒后同号重发、收下后移除');
@@ -288,7 +294,10 @@ for (const [label, final, expect] of [['completed', { status: 200, body: { ok: t
   ['当新请求收下', { status: 200, body: { ok: true, pid: 'p12' } }, 'removed']]) { // C11 504 后三种终态
   seed({ C11: [item('a')] });
   let n = 0;
-  const env = makeEnv({ responder: () => (++n === 1 ? { status: 504, body: { ok: false, code: 'CHAT_START_TIMEOUT', pid: 'p11' } } : final) });
+  const env = makeEnv({
+    responder: () => (++n === 1 ? { status: 504, body: { ok: false, code: 'CHAT_START_TIMEOUT', pid: 'p11' } } : final),
+    fresh: (e) => ({ agents: e.posts.length >= 2 ? [proc('C11', { pid: 'p12' })] : [] }),
+  });
   await env.poll();
   eq([q('C11')[0].steerState, q('C11')[0].bgAcceptedPid, q('C11')[0].bgStartTimedOut], ['bg-sending', 'p11', true], `C11 ${label}:504 → 保持在途`);
   await env.poll([proc('C11', { pid: 'p11', status: 'starting' })]);

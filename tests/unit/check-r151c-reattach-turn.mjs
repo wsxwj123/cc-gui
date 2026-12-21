@@ -172,7 +172,7 @@ for (const wiring of ['pid', 'turn']) {
   const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
   assert.match(app, /setBackgroundTurn\(next \? backgroundTurnKey\(hit\) : null\);/,
     '轮询必须与 backgroundPid 同口径写回合身份(本地在流时为 null)');
-  assert.match(app, /nextReattachGuard\(\{\s*guard: reattachedPidRef\.current, backgroundPid, streaming: streamingRef\.current, backgroundTurn,\s*\}\)/,
+  assert.match(app, /nextReattachGuard\(\{\s*guard: reattachedPidRef\.current, backgroundPid, streaming: streamingRef\.current, backgroundTurn,(?:\s*otherPaneStreaming,)?\s*\}\)/,
     'auto-reattach effect 必须把回合身份交给判据');
   assert.match(app, /\}, \[backgroundPid, backgroundTurn, attachRetryNonce\]\);/,
     'auto-reattach effect 必须依赖回合身份(同 pid 新回合时 backgroundPid 不变,effect 靠它重跑)');
