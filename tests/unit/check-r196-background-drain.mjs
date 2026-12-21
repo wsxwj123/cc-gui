@@ -191,12 +191,12 @@ const OK200 = (pid) => ({ status: 200, body: { ok: true, pid } });
 }
 { // C2 V4 变体 a:单独设过档位与模型;第三方 auto 未开 → 降档写回并留言
   seed({ C2: [item('a')] }, { permissionModeBySession: { C2: 'acceptEdits', Q: 'bypassPermissions' }, modelBySession: { C2: 'm-a', Q: 'm-q' } });
-  const env = makeEnv({ responder: () => OK200('p2'), fresh: { agents: [] } });
+  const env = makeEnv({ responder: () => OK200('p2'), fresh: (e) => ({ agents: e.posts.length ? [proc('C2', { pid: 'p2' })] : [] }) });
   await env.poll();
   eq([env.posts[0].permissionMode, env.posts[0].model], ['acceptEdits', 'm-a'], 'C2:用 A 自己的档位与模型');
   env.drainer.stop();
   seed({ C2b: [item('a')] }, { permissionModeBySession: { C2b: 'auto' }, currentProvider: { providerHint: 'deepseek' }, autoAuditStatus: { official: false, enabled: false } });
-  const env2 = makeEnv({ responder: () => OK200('p2b'), fresh: { agents: [] } });
+  const env2 = makeEnv({ responder: () => OK200('p2b'), fresh: (e) => ({ agents: e.posts.length ? [proc('C2b', { pid: 'p2b' })] : [] }) });
   await env2.poll();
   eq(env2.posts[0].permissionMode, 'default', 'C2:第三方 auto 未开 → 按逐步确认发');
   eq([useStore.getState().permissionModeBySession.C2b, env2.notices], ['default', [['C2b', AUTO_DOWNGRADE_NOTICE]]], 'C2:写回会话档位并留言');
@@ -214,7 +214,10 @@ const OK200 = (pid) => ({ status: 200, body: { ok: true, pid } });
 { // C4 会话忙 → 退回普通态、内存退避;窗格登记过 → 退避作废
   seed({ C4: [item('a')] });
   let n = 0;
-  const env = makeEnv({ responder: () => (++n === 1 ? { status: 409, body: { code: 'CHAT_SESSION_BUSY' } } : OK200('p4')) });
+  const env = makeEnv({
+    responder: () => (++n === 1 ? { status: 409, body: { code: 'CHAT_SESSION_BUSY' } } : OK200('p4')),
+    fresh: (e) => ({ agents: e.posts.length >= 2 ? [proc('C4', { pid: 'p4' })] : [] }),
+  });
   await env.poll();
   eq([env.posts.length, q('C4')[0].steerState, 'busyRetryAt' in q('C4')[0]], [1, undefined, false], 'C4:被拒 → 原位、普通态、条目上不写 busyRetryAt');
   await advance(1000); await env.poll();
@@ -262,7 +265,10 @@ const OK200 = (pid) => ({ status: 200, body: { ok: true, pid } });
   // 第二次重发收下 → 正常移除;请求超时(45 秒没回音)也按结果不明
   seed({ C8b: [item('a')] });
   let n = 0;
-  const env2 = makeEnv({ responder: () => (++n === 1 ? new Promise(() => {}) : OK200('p8')) });
+  const env2 = makeEnv({
+    responder: () => (++n === 1 ? new Promise(() => {}) : OK200('p8')),
+    fresh: (e) => ({ agents: e.posts.length >= 2 ? [proc('C8b', { pid: 'p8' })] : [] }),
+  });
   await env2.poll();
   await advance(45000); await advance(3000);
   eq([env2.posts.length, env2.posts[1].clientTurnId, q('C8b')], [2, 'bg-t1', []], 'C8:45 秒超时 → 3 秒后同号重发、收下后移除');
@@ -288,7 +294,10 @@ for (const [label, final, expect] of [['completed', { status: 200, body: { ok: t
   ['当新请求收下', { status: 200, body: { ok: true, pid: 'p12' } }, 'removed']]) { // C11 504 后三种终态
   seed({ C11: [item('a')] });
   let n = 0;
-  const env = makeEnv({ responder: () => (++n === 1 ? { status: 504, body: { ok: false, code: 'CHAT_START_TIMEOUT', pid: 'p11' } } : final) });
+  const env = makeEnv({
+    responder: () => (++n === 1 ? { status: 504, body: { ok: false, code: 'CHAT_START_TIMEOUT', pid: 'p11' } } : final),
+    fresh: (e) => ({ agents: e.posts.length >= 2 ? [proc('C11', { pid: 'p12' })] : [] }),
+  });
   await env.poll();
   eq([q('C11')[0].steerState, q('C11')[0].bgAcceptedPid, q('C11')[0].bgStartTimedOut], ['bg-sending', 'p11', true], `C11 ${label}:504 → 保持在途`);
   await env.poll([proc('C11', { pid: 'p11', status: 'starting' })]);
@@ -299,7 +308,7 @@ for (const [label, final, expect] of [['completed', { status: 200, body: { ok: t
   else eq(q('C11')[0].holdReason?.code, expect, `C11 ${label}:复核`);
   env.drainer.stop();
 }
-{ // C12 兜底超时(BD 内存里没有对应在途):有 pid 非 504 → 移除;没有 pid → 复核;504 而内存里没有原请求体 → 复核
+{ // C12 兜底超时(BD 内存里没有对应在途):r270 (R196-VERIFY) 有 pid 非 504 但一直核对不到进程 → 转 delivery-unconfirmed 复核(不再悄悄删);没有 pid → 复核;504 而内存里没有原请求体 → 复核
   const t0 = clock - 120_001;
   seed({ C12a: [item('a', { steerState: 'bg-sending', bgTurnId: 'x', bgStartedAt: t0, bgAcceptedPid: 'p' })],
     C12b: [item('b', { steerState: 'bg-sending', bgTurnId: 'x', bgStartedAt: t0 })],
@@ -307,7 +316,7 @@ for (const [label, final, expect] of [['completed', { status: 200, body: { ok: t
     C12d: [item('d', { steerState: 'bg-sending', bgTurnId: 'x', bgStartedAt: clock - 1000, bgAcceptedPid: 'p', bgStartTimedOut: true })] });
   const env = makeEnv({ responder: () => OK200('x') });
   await env.poll();
-  eq([q('C12a'), q('C12b')[0].holdReason?.code, q('C12c')[0].steerState, q('C12d')[0].holdReason?.code], [[], 'interrupted', 'bg-sending', 'interrupted'],
+  eq([q('C12a')[0].holdReason?.code, q('C12b')[0].holdReason?.code, q('C12c')[0].steerState, q('C12d')[0].holdReason?.code], ['delivery-unconfirmed', 'interrupted', 'bg-sending', 'interrupted'],
     'C12:三分支 + 未到 120 秒的不动');
   eq(env.posts.length, 0, 'C12:都不发');
   env.drainer.stop();

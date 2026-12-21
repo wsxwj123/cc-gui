@@ -182,6 +182,64 @@ export function nextAttachTry(prev, pid, maxTries = 3) {
   return { pid, count, exhausted: count >= maxTries };
 }
 
+// ── r270 (R198-2PANE): 同页活跃窗格流登记表 ──────────────────────────
+// 同页分屏双窗格打开同一会话时,Pane A 正在直播该会话(本地流/reattach 流),
+// Pane B 的共用轮询会看到服务端进程仍在跑。若 Pane B 盲目触发 auto-reattach,
+// 会立刻踢掉 Pane A 的 SSE。这里按 sessionKey 登记当前页面活跃流(每个窗格用
+// 稳定 Symbol 作为令牌,支持同令牌嵌套/换绑计数),让同页另一窗格按 otherPaneStreaming
+// 暂缓 auto-reattach 且不焊死 guard;一旦 Pane A 切走或释放,通知同页其他窗格立刻接上。
+const activePaneStreams = new Map(); // sessionKey → Map<paneToken, count>
+const activePaneStreamListeners = new Set();
+
+function notifyActivePaneStreamChange(sessionKey) {
+  for (const fn of [...activePaneStreamListeners]) {
+    try { fn(sessionKey); } catch {}
+  }
+}
+
+export function registerActivePaneStream(sessionKey, paneToken) {
+  if (!sessionKey || !paneToken) return () => {};
+  let tokens = activePaneStreams.get(sessionKey);
+  if (!tokens) {
+    tokens = new Map();
+    activePaneStreams.set(sessionKey, tokens);
+  }
+  tokens.set(paneToken, (tokens.get(paneToken) || 0) + 1);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    const cur = activePaneStreams.get(sessionKey);
+    if (!cur) return;
+    const next = (cur.get(paneToken) || 0) - 1;
+    if (next > 0) cur.set(paneToken, next);
+    else cur.delete(paneToken);
+    if (cur.size === 0) activePaneStreams.delete(sessionKey);
+    notifyActivePaneStreamChange(sessionKey);
+  };
+}
+
+export function hasOtherActivePaneStream(sessionKey, paneToken) {
+  if (!sessionKey) return false;
+  const cur = activePaneStreams.get(sessionKey);
+  if (!cur || cur.size === 0) return false;
+  for (const tok of cur.keys()) {
+    if (tok !== paneToken) return true;
+  }
+  return false;
+}
+
+export function activePaneStreamCount(sessionKey) {
+  if (!sessionKey) return 0;
+  return activePaneStreams.get(sessionKey)?.size || 0;
+}
+
+export function subscribeActivePaneStreams(listener) {
+  if (typeof listener !== 'function') return () => {};
+  activePaneStreamListeners.add(listener);
+  return () => { activePaneStreamListeners.delete(listener); };
+}
+
 /**
  * reattach 闩锁(App.jsx 的 reattachedPidRef)的唯一决策。两个调用点共用:
  *   ① backgroundPid 轮询驱动的 auto-reattach effect —— streamEnd 传 null;
@@ -211,15 +269,16 @@ export function nextAttachTry(prev, pid, maxTries = 3) {
  * 都不接 —— 那三种语义本来就是"这个进程别再自动接",与回合无关。没有回合身份时(旧服务端)退回只按 pid。
  *
  * @param {{guard?: string|null, backgroundPid?: string|null, backgroundTurn?: string|null,
- *          streaming?: boolean, streamEnd?: null|'done'|'takeover'|'dropped'}} o
+ *          streaming?: boolean, streamEnd?: null|'done'|'takeover'|'dropped', otherPaneStreaming?: boolean}} o
  * @returns {{guard: string|null, reattach: boolean}} guard = 闩锁的新值(原样写回 ref)
  */
-export function nextReattachGuard({ guard = null, backgroundPid = null, backgroundTurn = null, streaming = false, streamEnd = null } = {}) {
+export function nextReattachGuard({ guard = null, backgroundPid = null, backgroundTurn = null, streaming = false, streamEnd = null, otherPaneStreaming = false } = {}) {
   if (streamEnd) return { guard: streamEnd === 'done' ? null : guard, reattach: false };
   // backgroundPid 为空【不等于】后台进程没了:本地正在流时轮询恒写 null。只有真的没有
   // 本地流,这个空值才算「进程闲下来了」的复位信号。
   if (!backgroundPid) return { guard: streaming ? guard : null, reattach: false };
   if (streaming) return { guard, reattach: false };              // 本地已有流,不必也不该再接
+  if (otherPaneStreaming) return { guard, reattach: false };     // 同页另一窗格正在流:不抢占接流,也不焊死 guard
   if (guard === backgroundPid) return { guard, reattach: false }; // 整个进程上了闩(或没有回合身份时:这一次复活已经接过了)
   const key = backgroundTurn || backgroundPid;
   if (guard === key) return { guard, reattach: false };           // 这一回合已经接过了

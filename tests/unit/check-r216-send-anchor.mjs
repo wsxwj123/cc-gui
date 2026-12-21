@@ -137,15 +137,18 @@ function seed(queues) {
   });
 }
 function makeEnv(responder) {
-  const env = { posts: [], snaps: [], epoch: 'ep-1' };
+  const env = { posts: [], snaps: [], epoch: 'ep-1', accepted: null };
   env.drainer = createBackgroundDrainer({
     subscribe: (cb) => { env.cb = cb; return () => { env.cb = null; }; },
-    fetchFresh: async () => ({ agents: [] }),
+    fetchFresh: async () => ({
+      agents: env.accepted ? [{ kind: 'chat-process', pid: env.accepted.pid, sessionId: env.accepted.sessionId, stoppable: true, status: 'streaming' }] : [],
+    }),
     store: useStore, runId: RUN_ID,
     postChat: async (body) => {
       env.posts.push(JSON.parse(JSON.stringify(body)));
       const r = responder(env.posts.length);
       if (r === 'network') throw new Error('network');
+      if (r?.status === 200 && r?.body?.pid != null) env.accepted = { sessionId: body.sessionId, pid: String(r.body.pid) };
       return r;
     },
     getServerEpoch: async () => env.epoch, clearServerEpoch: () => { env.epoch = 'ep-2'; },
