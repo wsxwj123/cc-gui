@@ -11,8 +11,10 @@
 // 【只删什么】四种整串锚定、大小写敏感的文件名(parseBackupName),只在过了三条核验的工作区目录第一层
 // (isWorkspaceDir),且 lstat 为普通文件(不跟随软链接)。会话记录本身、名字差一点的、子目录、软链接一律不碰。
 // 日志只记计数、errno 代码与会话编号前 8 位,不记路径与文件内容(fs 错误的 message 里带路径,不打 message)。
-import { readdir, lstat, realpath, unlink, open } from 'fs/promises';
-import { join, isAbsolute } from 'path';
+import { constants as fsConstants } from 'fs';
+import { readdir, lstat, realpath, unlink, open, writeFile, rename, mkdir, chmod } from 'fs/promises';
+import { join, dirname, isAbsolute } from 'path';
+import { randomBytes } from 'crypto';
 import { SESSION_ID_SHAPE } from './session-reader.js';
 
 export const HISTBAK_MAX_AGE_MS = 14 * 24 * 3600 * 1000; // 1209600000
@@ -20,6 +22,9 @@ export const HISTBAK_MAX_PER_SESSION = 3;
 const MAX_TIMER_MS = 2147483647; // setTimeout / setInterval 的上限:超过会被 Node 当成 1 毫秒反复触发
 const DIR_PAUSE_MS = 50;         // 自动清理每处理完一个工作区目录歇一下,首次启动删十几 GB 时不挤占其他请求
 const TITLE_HEAD_BYTES = 8192;
+const STATE_VERSION = 1;
+const STATE_MAX_BYTES = 4 * 1024 * 1024; // 4 MiB
+const STATE_MAX_ENTRIES = 50_000;
 const NUL = String.fromCharCode(0);
 
 // ── 文件名 ─────────────────────────────────────────────────────────────────
@@ -316,16 +321,144 @@ export async function runHistoryBackupSweep(root, goneMemory, kind) {
   return { ...t, dirCount };
 }
 
+function normalizeStateFile(opts) {
+  const raw = opts?.stateFile;
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string' || raw === '' || !isAbsolute(raw) || raw.includes(NUL)) {
+    throw new TypeError('history-backup-retention: stateFile 必须是绝对路径');
+  }
+  return raw;
+}
+
+function isValidGoneKey(entry) {
+  if (typeof entry !== 'string' || entry.length === 0 || entry.length > 300 || entry.includes(NUL)) return false;
+  const slash = entry.indexOf('/');
+  if (slash <= 0 || slash !== entry.lastIndexOf('/')) return false;
+  const dirName = entry.slice(0, slash);
+  const sid = entry.slice(slash + 1);
+  if (dirName.length > 255 || dirName.startsWith('.') || dirName.includes('\\')) return false;
+  return SESSION_ID_SHAPE.test(sid);
+}
+
+/**
+ * 从持久化状态文件恢复 goneMemory。拒绝符号链接/目录/管道等非普通文件与超限文件；
+ * 文件不存在、损坏、格式非法或读取出错均静默降级为空集合，绝不抛错，日志不含路径。
+ */
+async function loadGoneMemory(stateFile, goneMemory) {
+  goneMemory.clear();
+  let fh = null;
+  try {
+    const st = await lstat(stateFile);
+    if (!st.isFile()) {
+      console.error('[histbak] 读取状态文件失败(已忽略): INVALID_TYPE');
+      return;
+    }
+    if (st.size > STATE_MAX_BYTES) {
+      console.error('[histbak] 读取状态文件失败(已忽略): TOO_LARGE');
+      return;
+    }
+    fh = await open(stateFile, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
+    const fst = await fh.stat();
+    if (!fst.isFile()) {
+      console.error('[histbak] 读取状态文件失败(已忽略): INVALID_TYPE');
+      return;
+    }
+    if (fst.size > STATE_MAX_BYTES) {
+      console.error('[histbak] 读取状态文件失败(已忽略): TOO_LARGE');
+      return;
+    }
+    const limit = STATE_MAX_BYTES + 1;
+    const chunks = [];
+    let total = 0;
+    const chunkSize = Math.min(Math.max(fst.size + 1, 4096), 65536);
+    while (total < limit) {
+      const buf = Buffer.allocUnsafe(Math.min(chunkSize, limit - total));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, total);
+      if (bytesRead === 0) break;
+      chunks.push(buf.subarray(0, bytesRead));
+      total += bytesRead;
+    }
+    if (total > STATE_MAX_BYTES) {
+      console.error('[histbak] 读取状态文件失败(已忽略): TOO_LARGE');
+      return;
+    }
+    const raw = Buffer.concat(chunks, total).toString('utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || parsed.version !== STATE_VERSION || !Array.isArray(parsed.entries)) {
+      console.error('[histbak] 读取状态文件失败(已忽略): INVALID_FORMAT');
+      return;
+    }
+    for (const entry of parsed.entries) {
+      if (goneMemory.size >= STATE_MAX_ENTRIES) break;
+      if (isValidGoneKey(entry)) goneMemory.add(entry);
+    }
+  } catch (e) {
+    goneMemory.clear();
+    if (e?.code !== 'ENOENT') {
+      console.error(`[histbak] 读取状态文件失败(已忽略): ${errCode(e)}`);
+    }
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
+async function isWritableStateTarget(stateFile) {
+  try {
+    const st = await lstat(stateFile);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch (e) {
+    if (e?.code === 'ENOENT') return true;
+    throw e;
+  }
+}
+
+/**
+ * 原子写入 goneMemory 到 stateFile：先检验目标（若存在）非符号链接且为普通文件，
+ * 同目录创建 0600 临时文件后 rename 原子替换；失败时清理临时文件并只打错误码日志。
+ */
+async function saveGoneMemory(stateFile, goneMemory) {
+  let tmpPath = null;
+  try {
+    if (!(await isWritableStateTarget(stateFile))) {
+      console.error('[histbak] 写入状态文件失败(已忽略): INVALID_TARGET');
+      return;
+    }
+    const dir = dirname(stateFile);
+    await mkdir(dir, { recursive: true });
+    tmpPath = join(dir, `.histbak-gone-state.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
+    const entries = [...goneMemory].slice(0, STATE_MAX_ENTRIES);
+    const payload = JSON.stringify({ version: STATE_VERSION, entries });
+    await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    if (process.platform !== 'win32') {
+      await chmod(tmpPath, 0o600);
+    }
+    if (!(await isWritableStateTarget(stateFile))) {
+      await unlink(tmpPath).catch(() => {});
+      tmpPath = null;
+      console.error('[histbak] 写入状态文件失败(已忽略): INVALID_TARGET');
+      return;
+    }
+    await rename(tmpPath, stateFile);
+    tmpPath = null;
+  } catch (e) {
+    if (tmpPath) await unlink(tmpPath).catch(() => {});
+    console.error(`[histbak] 写入状态文件失败(已忽略): ${errCode(e)}`);
+  }
+}
+
 /**
  * 排程:开始监听后 delayMs 跑首轮,首轮结束后再过 delayMs 跑第二轮(专为 gone 组「连续两轮」;第二轮若要等
  * 一个完整间隔,每次只开不到 1 小时的用户就永远删不掉已删会话的备份),之后每 intervalMs 一轮。
  * 上一轮没跑完时到点的那一轮直接跳过。定时器全部 unref,不拖住进程退出。返回 { stop() }。
+ * opts.stateFile:可选显式绝对路径,用于跨重启持久化 goneMemory;未传/null/undefined 维持纯内存行为。
  */
-export function scheduleHistoryBackupSweeps(root, plan) {
+export function scheduleHistoryBackupSweeps(root, plan, opts = {}) {
   requireRoot(root);
+  const stateFile = normalizeStateFile(opts);
   const delayMs = msOr(plan?.delayMs, 0, 60_000);
   const intervalMs = msOr(plan?.intervalMs, 1, 3_600_000);
   const goneMemory = new Set();
+  let stateLoaded = false;
   let running = false;
   let stopped = false;
   let timer = null;
@@ -333,7 +466,16 @@ export function scheduleHistoryBackupSweeps(root, plan) {
   const round = async (kind) => {
     if (running || stopped) return;
     running = true;
-    try { await runHistoryBackupSweep(root, goneMemory, kind); } catch { /* 已在内部打过日志 */ } finally { running = false; }
+    try {
+      if (stateFile && !stateLoaded) {
+        stateLoaded = true;
+        await loadGoneMemory(stateFile, goneMemory);
+      }
+      await runHistoryBackupSweep(root, goneMemory, kind);
+      if (stateFile) {
+        await saveGoneMemory(stateFile, goneMemory);
+      }
+    } catch { /* 已在内部打过日志 */ } finally { running = false; }
   };
   const later = (fn, ms) => { timer = setTimeout(fn, ms); timer.unref?.(); };
   later(async () => {
