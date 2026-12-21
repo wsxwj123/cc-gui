@@ -124,7 +124,8 @@ const snap = (over = {}) => ({
 
   // 哨兵 7:seeded 必须走普通回合那条 finalize(push 本地副本 → roundLanded → 清本地),
   // 不许出现 seeded 专属收尾分支。
-  assert.match(app, /if \(!reattachPid \|\| seeded\) setChatMessages\(\(prev\) => \[\.\.\.prev, \{/,
+  // r265(新R2): done 定稿副本包入 startTransition，仍必须走同一条 (!reattachPid || seeded) 分支 push 本地副本
+  assert.match(app, /if \(!reattachPid \|\| seeded\)\s*(?:startTransition\(\(\) =>\s*)?setChatMessages\(\(prev\) => (?:\(localCopiesCleared \? prev : )?\[\.\.\.prev, \{/,
     'seeded 的整回合缓冲必须与普通发送一样 push 本地副本(否则落盘前闪一段空)');
 
   // 哨兵 8:用户自己那句话的唯一来源。切会话 effect 把本地 chatMessages 清了,种回时

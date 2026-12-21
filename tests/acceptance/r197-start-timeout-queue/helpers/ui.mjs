@@ -116,17 +116,30 @@ export const probe = (page, queuedText) => page.evaluate(({ ph, q }) => {
 
 /** 页内连续录制:每 100 毫秒数一次整页文字里超时句的出现次数,记下最大值与是否见过。 */
 export async function installPhraseRecorder(page) {
-  await page.evaluate((ph) => {
-    const st = { max: 0, seen: false, startedAt: Date.now() };
+  await page.evaluate(({ ph, sf }) => {
+    const st = { max: 0, seen: false, seenStartFailed: false, startedAt: Date.now() };
     window.__r197 = st;
-    setInterval(() => {
-      const n = ((document.body.innerText || '').split(ph).length - 1);
+    const sample = () => {
+      const text = document.body.innerText || '';
+      const n = text.split(ph).length - 1;
       if (n > st.max) st.max = n;
       if (n > 0) st.seen = true;
-    }, 100);
-  }, PHRASE);
+      if (sf && text.includes(sf)) st.seenStartFailed = true;
+    };
+    sample();
+    // r271 (R249-23): MutationObserver 同步采样，避免 500 报错在 66-100ms 内被紧接自动发出的排队消息顶掉而被 200ms 轮询错过
+    try {
+      const obs = new MutationObserver(sample);
+      obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+      st._obs = obs;
+    } catch {}
+    setInterval(sample, 100);
+  }, { ph: PHRASE, sf: START_FAILED });
 }
-export const readPhraseRecorder = (page) => page.evaluate(() => ({ ...window.__r197 }));
+export const readPhraseRecorder = (page) => page.evaluate(() => {
+  const s = window.__r197 || {};
+  return { max: s.max || 0, seen: !!s.seen, seenStartFailed: !!s.seenStartFailed, startedAt: s.startedAt || 0 };
+});
 
 /** 等"停止键"从页面上消失(raf 级轮询,抓得住只亮一瞬的空档)。 */
 export async function waitStopGone(page, timeout = 15_000, label = '') {

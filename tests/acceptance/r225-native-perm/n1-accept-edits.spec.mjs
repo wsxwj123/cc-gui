@@ -17,24 +17,38 @@ async function noAlways({ loc }, what) {
   expect(text.includes('始终允许'), `${what}:卡上不应出现「始终允许」`).toBe(false);
 }
 
-test('N01 接受编辑_工作区内写改文件与mkdir/touch/cp/mv/重定向_不弹卡直接执行', async ({ page }) => {
+test('N01 接受编辑_工作区内写改文件与mkdir/touch/cp/重定向_不弹卡直接执行(mv 按 CLI 2.1.341+ 原生策略)', async ({ page }) => {
   const w = await scene(page, 'n01', { mode: 'acceptEdits' });
   const f = path.join(w.cwd, 'wa.txt');
   await startTurn(page, [
     { name: 'Write', input: { file_path: f, content: 'alpha' } },
     { name: 'Read', input: { file_path: f } },
     { name: 'Edit', input: { file_path: f, old_string: 'alpha', new_string: 'beta' } },
-    bash('mkdir d1'), bash('touch t1'), bash('cp wa.txt c1.txt'), bash('mv c1.txt m1.txt'), bash('echo x > e1.txt'),
+    bash('mkdir d1'), bash('touch t1'), bash('cp wa.txt c1.txt'), bash('echo x > e1.txt'),
   ]);
-  const { results, cards } = await awaitResults(page, w.t0, 8, { stopOnCard: true });
-  expect(cards, `不应弹任何卡,实际出现过:${JSON.stringify(cards)}(已完成 ${results.length}/8 个调用)`).toEqual([]);
-  expect(results.length, '模型应拿到 8 个工具结果').toBe(8);
+  const { results, cards } = await awaitResults(page, w.t0, 7, { stopOnCard: true });
+  expect(cards, `前 7 项不应弹任何卡,实际出现过:${JSON.stringify(cards)}(已完成 ${results.length}/7 个调用)`).toEqual([]);
+  expect(results.length, '模型应拿到 7 个工具结果').toBe(7);
   expect(results.filter((r) => r.is_error).map((r) => r.text), '不应有被拒绝的调用').toEqual([]);
   expect(w.read('wa.txt'), 'Edit 应已生效').toBe('beta');
   expect(w.exists('d1'), 'mkdir 应已执行').toBe(true);
   expect(w.exists('t1'), 'touch 应已执行').toBe(true);
-  expect(w.exists('m1.txt') && !w.exists('c1.txt'), 'cp 后 mv 应已执行(m1.txt 在,c1.txt 不在)').toBe(true);
+  expect(w.exists('c1.txt'), 'cp 应已执行').toBe(true);
   expect(w.read('e1.txt').trim(), '重定向应已执行').toBe('x');
+
+  // R241-2: CLI 2.1.341+（已核实 2.1.353，且 GUI 执行前检查 nativeModeHookDecision 对 mv 返回 null 不表态）
+  // 在 acceptEdits 档会对 mv 弹 CLI 原生普通确认卡；此处验证若弹卡放行（或旧版免卡）后 mv 均正常完成。
+  const tMv = Date.now();
+  await startTurn(page, [bash('mv c1.txt m1.txt')]);
+  const mvRes = await awaitResults(page, tMv, 1, { stopOnCard: true });
+  if (mvRes.cards.length > 0) {
+    await allowCurrent(page);
+    const doneMv = await awaitResults(page, tMv, 1);
+    expect(doneMv.results[0] && doneMv.results[0].is_error, 'mv 放行后应成功执行').toBe(false);
+  } else {
+    expect(mvRes.results[0] && mvRes.results[0].is_error, 'mv 免卡后应成功执行').toBe(false);
+  }
+  expect(w.exists('m1.txt') && !w.exists('c1.txt'), 'cp 后 mv 应已执行(m1.txt 在,c1.txt 不在)').toBe(true);
 });
 
 test('N02a 接受编辑_rm文件_弹普通确认卡无始终允许_点拒绝文件仍在', async ({ page }) => {
