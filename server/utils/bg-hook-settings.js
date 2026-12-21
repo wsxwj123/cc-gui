@@ -48,6 +48,17 @@ export function bgHookSettings({ mode, port, node, script, waitMs, dir, platform
 }
 
 /**
+ * r260(R249-16):后台派发在工作区 .mcp.json 名单读不全时使用的持久化空 MCP 配置文件规格,返回 { file, text }。
+ * 路径按内容哈希命名且不以 '{' 开头,绕开 Windows 路径下的 jsonArgsToTempFiles 临时替换与派发进程退出早删;
+ * 可直接交给 writeBgHookSettings 原子独占(0600)落盘且幂等,并在落盘前计入命令行长度预算。
+ */
+export function emptyMcpConfigSpec(dir) {
+  const text = '{"mcpServers":{}}';
+  const digest = createHash('sha256').update(text).digest('hex').slice(0, 16);
+  return { file: join(dir, `bg-empty-mcp-${digest}.json`), text };
+}
+
+/**
  * 落盘 bgHookSettings 的结果。已有同名文件且内容相同就不重写(重写会先截断,正在启动的代理可能读到半截);否则写临时文件再改名。
  * r249b(安全审计建议 1):文件可能带 MCP 拦截名单,临时文件独占创建(wx)、权限 0600,名字带随机数(同一毫秒并发派发不撞名);
  * 写不出时抛错,调用方取消派发、不起命令行。
