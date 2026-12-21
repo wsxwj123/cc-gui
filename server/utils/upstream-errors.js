@@ -629,36 +629,90 @@ export function hasSecretInText(text, secretsOrMatcher) {
 
 // 供流式滑窗复用完整的 Stage 2 / 3a / 3b / 4 归一化(JSON/%XX 解码 + 双次 ANSI 剥离 + 零宽控制符 + HTML 标签 + 去空白)
 // keepPayloads=true 时保留 OSC/DCS/SOS/PM/APC 与 HTML 注释内部载荷文本;
-// escState({ inEscString: 0|1|2, mode?: 'all'|'osc'|'dcs' }) 可跨片跟踪超长未闭合 OSC/DCS/SOS/PM/APC(仅 keepPayloads=false 时生效)
+// escState({ inEscString: 0|1|2|3|4|5, mode?: 'all'|'osc'|'dcs', htmlPending?: '' }):
+//   1=OSC, 2=DCS/SOS/PM/APC, 3=CSI参数, 4=CSI中间, 5=nF ESC中间; 均严格 O(n) 且跨片不失真
 function stripAnsiWithEscState(str, escState) {
   const len = str.length;
   const trackMode = escState.mode || 'all';
+  let noOscTerm = false;
+  let noStTerm = false;
   let out = '';
   let plainStart = 0;
   const flushPlain = (end) => { if (end > plainStart) out += str.slice(plainStart, end); };
   for (let i = 0; i < len;) {
-    if (escState.inEscString !== 0) {
+    const st = escState.inEscString;
+    if (st !== 0) {
       const c = str.charCodeAt(i);
-      if ((escState.inEscString === 1 && c === 0x07) || c === 0x9c) {
-        escState.inEscString = 0;
+      if (st === 1 || st === 2) {
+        if ((st === 1 && c === 0x07) || c === 0x9c) {
+          escState.inEscString = 0;
+          i++;
+          plainStart = i;
+          continue;
+        }
+        if (c === 0x1b && i + 1 < len && str.charCodeAt(i + 1) === 0x5c) {
+          escState.inEscString = 0;
+          i += 2;
+          plainStart = i;
+          continue;
+        }
         i++;
         plainStart = i;
         continue;
       }
-      if (c === 0x1b && i + 1 < len && str.charCodeAt(i + 1) === 0x5c) {
+      if (st === 3) {
+        // CSI 参数阶段
+        if (c >= 0x30 && c <= 0x3f) { i++; plainStart = i; continue; }
+        if (c >= 0x20 && c <= 0x2f) { escState.inEscString = 4; i++; plainStart = i; continue; }
         escState.inEscString = 0;
-        i += 2;
+        if (c >= 0x40 && c <= 0x7e) { i++; plainStart = i; continue; }
+        plainStart = i;
+        continue; // 非 CSI 字节: 立即退出且不消费, 交由主循环正常处理
+      }
+      if (st === 4) {
+        // CSI 中间阶段
+        if (c >= 0x20 && c <= 0x2f) { i++; plainStart = i; continue; }
+        escState.inEscString = 0;
+        if (c >= 0x40 && c <= 0x7e) { i++; plainStart = i; continue; }
         plainStart = i;
         continue;
       }
-      i++;
-      plainStart = i;
-      continue;
+      if (st === 5) {
+        // nF ESC 中间阶段
+        if (c >= 0x20 && c <= 0x2f) { i++; plainStart = i; continue; }
+        escState.inEscString = 0;
+        if (c >= 0x30 && c <= 0x7e) { i++; plainStart = i; continue; }
+        plainStart = i;
+        continue;
+      }
     }
     const c = str.charCodeAt(i);
     if (c === 0x1b || (c >= 0x80 && c <= 0x9f)) {
       flushPlain(i);
-      // 检查是否 7-bit / 8-bit OSC/DCS/SOS/PM/APC
+      // 7-bit / 8-bit CSI 跨片状态支持
+      const is7Csi = c === 0x1b && i + 1 < len && str.charCodeAt(i + 1) === 0x5b;
+      if (is7Csi || c === 0x9b) {
+        let j = is7Csi ? i + 2 : i + 1;
+        while (j < len && str.charCodeAt(j) >= 0x30 && str.charCodeAt(j) <= 0x3f) j++;
+        if (j >= len) { escState.inEscString = 3; return out; }
+        while (j < len && str.charCodeAt(j) >= 0x20 && str.charCodeAt(j) <= 0x2f) j++;
+        if (j >= len) { escState.inEscString = 4; return out; }
+        if (str.charCodeAt(j) >= 0x40 && str.charCodeAt(j) <= 0x7e) j++;
+        i = j;
+        plainStart = i;
+        continue;
+      }
+      // 7-bit nF ESC 跨片状态支持
+      if (c === 0x1b && i + 1 < len && str.charCodeAt(i + 1) >= 0x20 && str.charCodeAt(i + 1) <= 0x2f) {
+        let j = i + 2;
+        while (j < len && str.charCodeAt(j) >= 0x20 && str.charCodeAt(j) <= 0x2f) j++;
+        if (j >= len) { escState.inEscString = 5; return out; }
+        if (str.charCodeAt(j) >= 0x30 && str.charCodeAt(j) <= 0x7e) j++;
+        i = j;
+        plainStart = i;
+        continue;
+      }
+      // 检查是否 7-bit / 8-bit OSC/DCS/SOS/PM/APC(带 noOscTerm / noStTerm 记忆化防 O(n^2) DoS)
       const is7Osc = c === 0x1b && i + 1 < len && str.charCodeAt(i + 1) === 0x5d;
       const is7Str = c === 0x1b && i + 1 < len
         && (str.charCodeAt(i + 1) === 0x50 || str.charCodeAt(i + 1) === 0x58
@@ -669,10 +723,12 @@ function stripAnsiWithEscState(str, escState) {
         const mode = (is7Osc || is8Osc) ? 1 : 2;
         const bodyStart = c === 0x1b ? i + 2 : i + 1;
         let closedAt = -1;
-        for (let j = bodyStart; j < len; j++) {
-          const cj = str.charCodeAt(j);
-          if ((mode === 1 && cj === 0x07) || cj === 0x9c) { closedAt = j + 1; break; }
-          if (cj === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) { closedAt = j + 2; break; }
+        if (!((mode === 1 && noOscTerm) || (mode === 2 && noStTerm))) {
+          for (let j = bodyStart; j < len; j++) {
+            const cj = str.charCodeAt(j);
+            if ((mode === 1 && cj === 0x07) || cj === 0x9c) { closedAt = j + 1; break; }
+            if (cj === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) { closedAt = j + 2; break; }
+          }
         }
         if (closedAt !== -1) {
           i = closedAt;
@@ -687,6 +743,8 @@ function stripAnsiWithEscState(str, escState) {
           escState.inEscString = mode;
           return out;
         }
+        if (mode === 1) noOscTerm = true;
+        else noStTerm = true;
         i = bodyStart;
         plainStart = i;
         continue;
@@ -701,19 +759,45 @@ function stripAnsiWithEscState(str, escState) {
   return out;
 }
 
-export function normalizeVisibleForScan(text, keepPayloads = false, escState = null) {
+export function normalizeVisibleForScan(text, keepPayloads = false, escState = null, flush = false) {
   let s = typeof text === 'string' ? text : String(text ?? '');
-  if (!s) return '';
+  if (!s && !(flush && escState && !keepPayloads && escState.htmlPending)) return '';
   if (escState && !keepPayloads) {
-    // 跨片 OSC/DCS 状态机路径: 先以 keepStringPayloads 保留原始与解码出的 0x1B/0x80..0x9F 引导符?
-    // 注意 buildStage2View(s, true) 会剥掉 0x1B]，因此仅做 JSON/%XX 解码后再交由 stripAnsiWithEscState 统一处理
-    if (s.indexOf('\\') !== -1 || s.indexOf('%') !== -1) {
-      s = decodeJsonAndPercentOnly(s);
+    if (s) {
+      if (s.indexOf('\\') !== -1 || s.indexOf('%') !== -1) {
+        s = decodeJsonAndPercentOnly(s);
+      }
+      if (escState.inEscString !== 0 || ANSI_C1_TRIGGER_RE.test(s)) {
+        s = stripAnsiWithEscState(s, escState);
+      }
+      if (s && STAGE3A_STRIP_RE.test(s)) s = buildStage3aView(s, null, null).str;
     }
-    if (escState.inEscString !== 0 || ANSI_C1_TRIGGER_RE.test(s)) {
-      s = stripAnsiWithEscState(s, escState);
+    // 致命 4: 在 Stage 3a(膨胀零宽与已闭合 ANSI 已归零)之后、Stage 3b 之前维护严格有界(<256 归一化码元)跨片 htmlPending
+    let s3a = (escState.htmlPending || '') + s;
+    escState.htmlPending = '';
+    if (!s3a) return '';
+    if (!flush) {
+      const hMin = Math.max(0, s3a.length - 255);
+      let holdAt = s3a.length;
+      const lastCmt = s3a.lastIndexOf('<!--');
+      if (lastCmt >= hMin && s3a.indexOf('-->', lastCmt + 4) === -1) {
+        holdAt = Math.min(holdAt, lastCmt);
+      }
+      const lastLt = s3a.lastIndexOf('<');
+      if (lastLt >= hMin && s3a.indexOf('>', lastLt + 1) === -1) {
+        holdAt = Math.min(holdAt, lastLt);
+      }
+      if (holdAt < s3a.length) {
+        escState.htmlPending = s3a.slice(holdAt);
+        s3a = s3a.slice(0, holdAt);
+      }
     }
-  } else if (STAGE2_TRIGGER_RE.test(s)) {
+    if (!s3a) return '';
+    if (s3a.indexOf('<') !== -1 && s3a.indexOf('>') !== -1) s3a = buildStage3bView(s3a, null, null, false).str;
+    if (STAGE4_SPACE_RE.test(s3a)) s3a = buildStage4View(s3a, null, null).str;
+    return s3a;
+  }
+  if (STAGE2_TRIGGER_RE.test(s)) {
     s = buildStage2View(s, keepPayloads).str;
   }
   if (!s) return '';
@@ -891,8 +975,12 @@ export function findNormalizedTailSplit(text, windowBytes = 256) {
   let cut = len;
 
   // 1) 末尾残缺原始转义断口(\、\u、\uXXXX 代理对、半截 JSON ST \u001b\、%、%XX 多字节、半截 %1B%5)
+  // 建议 2: 向前回看 rawMin-1 处连续反斜杠数量判初始奇偶, 避免被前一个 \ 转义的字符误当新转义起点
   const rawMin = Math.max(0, tLen - 16);
-  for (let i = rawMin; i < tLen; i++) {
+  let leadSlashes = 0;
+  for (let k = winStart + rawMin - 1; k >= 0 && s.charCodeAt(k) === 0x5c; k--) leadSlashes++;
+  const rawStart = (leadSlashes & 1) ? rawMin + 1 : rawMin;
+  for (let i = rawStart; i < tLen; i++) {
     const ch = tail.charCodeAt(i);
     if (ch === 0x5c) {
       const rem = tLen - i;
@@ -921,11 +1009,13 @@ export function findNormalizedTailSplit(text, windowBytes = 256) {
     }
   }
 
-  // 2) 保坐标同源 JSON/%XX 解码
-  const dec = (tail.indexOf('\\') !== -1 || tail.indexOf('%') !== -1)
-    ? decodeJsonAndPercentWithMap(tail)
+  // 2) 致命 3: 截除步骤 1 识别出的残缺原始转义尾部后再解码检测, 使前导 \u001b 暴露为孤立 0x1B 一并回退
+  const safeTailLen = cut - winStart;
+  const cleanTail = safeTailLen < tLen ? tail.slice(0, safeTailLen) : tail;
+  const dec = (cleanTail.indexOf('\\') !== -1 || cleanTail.indexOf('%') !== -1)
+    ? decodeJsonAndPercentWithMap(cleanTail)
     : null;
-  const decStr = dec ? dec.str : tail;
+  const decStr = dec ? dec.str : cleanTail;
   const decStarts = dec ? dec.starts : null;
 
   // 3) 剥除零宽/非 ANSI 不可见字符(保留 0x07 BEL、0x1B ESC、0x80..0x9F C1 供 ANSI/C1 扫描)

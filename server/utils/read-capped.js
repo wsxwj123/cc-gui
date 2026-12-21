@@ -48,9 +48,10 @@ export async function readCapped(res, maxBytes = 1_000_000) {
   let failed = false;
   try {
     for await (const chunk of res.body) {
-      size += chunk.length;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buf.length;
       if (size > maxBytes) { overflow = true; return null; }
-      parts.push(chunk);
+      parts.push(buf);
     }
   } catch (err) {
     failed = true;

@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import {
   compileSecretMatcher, hasSecretInText, redactSecrets, parseJsonRedacted, stripAnsi, cleanMessageText,
   finalizeMessage, summarizeUpstreamBody, readCapped as readCappedBody,
+  normalizeVisibleForScan, findNormalizedTailSplit,
   MESSAGE_UNPROCESSABLE, UNRECOGNIZED_PREFIX, UNREC_MAX_UNITS, PARSE_FAIL_MAX,
 } from '../../server/utils/upstream-errors.js';
 import { readCapped as readCappedRes } from '../../server/utils/read-capped.js';
@@ -1463,6 +1464,154 @@ process.on('unhandledRejection', (err) => unhandled.push(err));
       noWindows(txtEof, KEY, 'W12-S2 oversized EOF 绝不先写出明文凭证');
     }
     ok('W12-S1/S2 earliest unclosed DCS+half-ST, %1B%5B, and EOF check-before-write');
+  }
+
+  // (6m) W13 七轮安全审计数学封闭回归(4 致命 + 2 建议)
+  {
+    const validHead = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"';
+    const p0 = KEY.slice(0, 7);
+    const p1 = KEY.slice(7, 14);
+    const p2 = KEY.slice(14, 21);
+    const p3 = KEY.slice(21);
+
+    // 致命 1: 64 KiB '\u001bP'.repeat(32768) (mode:'osc') 与 '\u001b]'.repeat(32768) (mode:'dcs') 严格 O(n) < 50ms
+    {
+      const dcsFlood = '\u001bP'.repeat(32768);
+      const t0 = Date.now();
+      normalizeVisibleForScan(dcsFlood, false, { inEscString: 0, mode: 'osc', htmlPending: '' });
+      const ms1 = Date.now() - t0;
+      assert.ok(ms1 < 50, `W13-F1 64KiB \\u001bP (mode:osc) 耗时 ${ms1}ms 应 < 50ms`);
+
+      const oscFlood = '\u001b]'.repeat(32768);
+      const t1 = Date.now();
+      normalizeVisibleForScan(oscFlood, false, { inEscString: 0, mode: 'dcs', htmlPending: '' });
+      const ms2 = Date.now() - t1;
+      assert.ok(ms2 < 50, `W13-F1 64KiB \\u001b] (mode:dcs) 耗时 ${ms2}ms 应 < 50ms`);
+      ok(`W13-F1 stripAnsiWithEscState memoized O(n) (${ms1}ms / ${ms2}ms)`);
+    }
+
+    // 致命 2: 跨片 >4096B CSI 与 nF ESC 分别在 oversized 与分片 bufferedHasSecret 拦截打码
+    for (const [lbl, openSeq, closeSeq] of [
+      ['跨片 >4096B CSI', '\u001b[' + '0'.repeat(4100), '0'.repeat(4200) + 'm'],
+      ['跨片 >4096B nF ESC', '\u001b' + '!'.repeat(4100), '!'.repeat(4200) + 'B'],
+    ]) {
+      // (a) oversized 路径
+      const overPieces = [
+        validHead + 'a'.repeat(1100 * 1024) + p0 + openSeq,
+        closeSeq + p1 + openSeq,
+        closeSeq + p2 + openSeq,
+        closeSeq + p3 + '"}}\n\n',
+      ];
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        for (const c of overPieces) {
+          res.write(c);
+          await new Promise((r) => setTimeout(r, 4));
+        }
+        res.end();
+      };
+      const rOver = await postAn(true);
+      assert.equal(rOver.status, 200);
+      assert.ok(rOver.buf.toString('utf8').includes('event: error'), `W13-F2 oversized ${lbl} 必须拦截`);
+      noWindows(rOver.buf.toString('utf8').replace(/[^a-zA-Z0-9+/_=-]/g, ''), KEY, `W13-F2 oversized ${lbl}`);
+
+      // (b) 分片 bufferedHasSecret 路径
+      const bufPieces = [
+        '{"pad":"' + 'x'.repeat(20 * 1024) + p0 + openSeq,
+        closeSeq + p1 + openSeq,
+        closeSeq + p2 + openSeq,
+        closeSeq + p3 + '"',
+      ];
+      handler = (req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json', 'transfer-encoding': 'chunked' });
+        let idx = 0;
+        const pump = () => {
+          if (idx >= bufPieces.length) { setTimeout(() => req.socket.destroy(), 15); return; }
+          res.write(bufPieces[idx++], () => setImmediate(pump));
+        };
+        pump();
+      };
+      const rBuf = await postAn(true);
+      assert.equal(rBuf.status, 502, `W13-F2 buffered ${lbl} 必须拦截返回 502`);
+      assert.equal(rBuf.retry, 'false');
+    }
+    ok('W13-F2 cross-chunk >4096B CSI & nF ESC blocked');
+
+    // 致命 3: findNormalizedTailSplit 截除残缺尾部后再检测, \u001b\u005 与 \u001b%5 精确退回 \u001b 之前
+    {
+      const s1 = 'x'.repeat(300) + '\\u001b\\u005';
+      assert.equal(findNormalizedTailSplit(s1, 256), 300, 'W13-F3 \\u001b\\u005 应退回至 \\u001b 之前');
+      const s2 = 'x'.repeat(300) + '\\u001b%5';
+      assert.equal(findNormalizedTailSplit(s2, 256), 300, 'W13-F3 \\u001b%5 应退回至 \\u001b 之前');
+
+      for (const [lbl, headEsc, tailEsc] of [
+        ['\\u001b\\u005 + d0;', '\\u001b\\u005', 'd0;' + 'z'.repeat(4200)],
+        ['\\u001b%5 + D0;', '\\u001b%5', 'D0;' + 'z'.repeat(4200)],
+      ]) {
+        const pieces = [
+          validHead + 'a'.repeat(1100 * 1024) + p0 + headEsc,
+          tailEsc + '\u0007' + p1 + headEsc,
+          tailEsc + '\u0007' + p2 + headEsc,
+          tailEsc + '\u0007' + p3 + '"}}\n\n',
+        ];
+        handler = async (_req, res) => {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(START);
+          for (const c of pieces) {
+            res.write(c);
+            await new Promise((r) => setTimeout(r, 4));
+          }
+          res.end();
+        };
+        const r = await postAn(true);
+        assert.equal(r.status, 200);
+        assert.ok(r.buf.toString('utf8').includes('event: error'), `W13-F3 ${lbl} 必须触发 fatal`);
+      }
+      ok('W13-F3 incomplete raw tail trimmed before ANSI check');
+    }
+
+    // 致命 4: 膨胀零宽/ANSI 跨片未闭合 HTML 注释/标签(22 片) + 末尾残余 htmlPending 含明文不漏检
+    for (const [lbl, openFrag, closeFrag] of [
+      ['<!-- + 700x\\\\u200b + 190B', '<!-- ' + '\\u200b'.repeat(700) + 'z'.repeat(190), '-->'],
+      ['<span + 1050x\\u001b[0m + 190B', '<span data-x="' + '\u001b[0m'.repeat(1050) + 'z'.repeat(190), '"></span>'],
+    ]) {
+      const chunk1 = validHead + 'a'.repeat(1100 * 1024) + p0 + openFrag;
+      const mid = [];
+      for (let i = 0; i < 21; i++) mid.push(closeFrag + openFrag);
+      mid.push(closeFrag + p1 + p2 + p3 + '"}}\n\n');
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(chunk1);
+        for (const m of mid) {
+          await new Promise((r) => setTimeout(r, 2));
+          res.write(m);
+        }
+        res.end();
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 200);
+      assert.ok(r.buf.toString('utf8').includes('event: error'), `W13-F4 ${lbl} 必须触发 fatal`);
+    }
+    // 末尾残余 htmlPending 含明文凭证在 EOF 不漏检
+    {
+      const chunk1 = validHead + 'a'.repeat(1100 * 1024);
+      const chunk2 = '<span data-x="' + '\\u200b'.repeat(100) + KEY; // 进入 htmlPending 且无闭合 > 直接 EOF
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(chunk1);
+        await new Promise((r) => setTimeout(r, 8));
+        res.end(chunk2);
+      };
+      const r = await postAn(true);
+      const txt = r.buf.toString('utf8');
+      assert.equal(r.status, 200);
+      assert.ok(txt.includes('event: error'), 'W13-F4 末尾残余 htmlPending 含明文凭证必须拦截');
+      noWindows(txt, KEY, 'W13-F4 末尾 htmlPending 不泄明文');
+    }
+    ok('W13-F4 normalized htmlPending (<256) defeats inflated zero-width/ANSI comments & tags');
   }
 
   await new Promise((r) => upstream.close(r));
