@@ -262,10 +262,11 @@ test('R05: 小上限在途 EFBIG 后多档大上限一步升限重读（2 次打
           if (idx === 0) await gateFirst.promise;
           if (idx === 1) {
             // 升限重读进行中插队多个小上限请求
-            extraSmalls.push(
-              readRegularFileCapped(file, 50),
-              readRegularFileCapped(file, 20),
-            );
+            const ex1 = readRegularFileCapped(file, 50);
+            const ex2 = readRegularFileCapped(file, 20);
+            ex1.catch(() => {});
+            ex2.catch(() => {});
+            extraSmalls.push(ex1, ex2);
             await gateSecond.promise;
           }
           return await origOpen(filePath, 'r');
@@ -273,6 +274,8 @@ test('R05: 小上限在途 EFBIG 后多档大上限一步升限重读（2 次打
         async (calls) => {
           const pSmall = readRegularFileCapped(file, 100);
           const pLarge = readRegularFileCapped(file, 1000);
+          pSmall.catch(() => {});
+          pLarge.catch(() => {});
           gateFirst.resolve();
           await sleep(20);
           gateSecond.resolve();
