@@ -39,6 +39,7 @@ import { sessionTitleLinesAfter } from '../utils/session-title-carry.js';
 import { parseHistoryPaging } from '../utils/history-pagination.js';
 import { startHistoryReadDeadline } from '../utils/history-read-deadline.js';
 import { checkWorkspacePath, isSessionUuid, isWindowsNetworkPath, PATH_GATE_MESSAGES } from '../utils/safe-path.js';
+import { revealInFileManager } from '../utils/reveal-path.js';
 import { broadcastSessionFileChange } from '../broadcast.js';
 import { mergeDraftBindingsBestEffort } from '../services/draft-session-bindings.js';
 import { createAttachmentSidecarStore } from '../services/attachment-sidecar-store.js';
@@ -329,18 +330,9 @@ router.post('/reveal-path', async (req, res) => {
     if (!projects.some((x) => x && x.path === p)) {
       return res.status(400).json({ error: 'path is not a known project' });
     }
-    const { execFile } = await import('child_process');
-    const { promisify } = await import('util');
-    const execFileP = promisify(execFile);
-    let cmd, args;
-    if (process.platform === 'darwin') { cmd = 'open'; args = ['-R', p]; }
-    else if (process.platform === 'win32') { cmd = 'explorer'; args = [`/select,${p}`]; }
-    else { cmd = 'xdg-open'; args = [p]; }
-    try {
-      await execFileP(cmd, args, { timeout: 10000 });
-    } catch (err) {
-      if (process.platform !== 'win32') throw err;
-    }
+    let isDir = true;
+    try { isDir = (await stat(p)).isDirectory(); } catch { /* 不存在或不可读时沿用目录语义 */ }
+    await revealInFileManager(p, { isDir });
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });

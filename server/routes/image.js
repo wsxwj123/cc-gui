@@ -39,6 +39,7 @@ import { assertPublicBaseURL, probeUpstreamModels } from './settings.js';
 import { resolveFetchTarget, KEY_URL_MISMATCH_MSG } from '../utils/fetch-target.js';
 import { fetchFollowSameOriginOnce, redirectRefusedMessage } from '../utils/probe-fetch.js';
 import { normalizeSavedImageBaseURL } from '../utils/image-url.js';
+import { revealInFileManager } from '../utils/reveal-path.js';
 
 const router = Router();
 
@@ -1806,16 +1807,7 @@ router.post('/image/reveal', async (req, res) => {
   if (full && !realPathInsideSaveDirs(full, revealDirs)) return res.status(400).json({ error: '非法的路径' });
   if (!full) return res.status(400).json({ error: '非法的文件路径' });
   try {
-    const { execFile } = await import('child_process');
-    const { promisify } = await import('util');
-    const execFileP = promisify(execFile);
-    let cmd, args;
-    if (process.platform === 'darwin') { cmd = 'open'; args = ['-R', full]; }
-    else if (process.platform === 'win32') { cmd = 'explorer'; args = [`/select,${full}`]; }
-    else { cmd = 'xdg-open'; args = [full.slice(0, full.lastIndexOf('/'))]; }
-    // explorer 成功也常以非零码退出(Windows 三坑),不当失败。
-    try { await execFileP(cmd, args, { timeout: 10000 }); }
-    catch (e) { if (process.platform !== 'win32') throw e; }
+    await revealInFileManager(full, { isDir: false });
     res.json({ ok: true });
   } catch (err) { res.status(err?.status || 500).json({ error: err.message }); }
 });

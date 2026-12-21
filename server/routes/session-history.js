@@ -13,10 +13,9 @@ import { readFile, writeFile, stat, unlink, chmod } from 'fs/promises';
 import { join, basename, dirname } from 'path';
 import { randomUUID, randomBytes, createHash } from 'crypto';
 import { mkdirSync, rmSync, existsSync } from 'fs';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { homedir } from 'os';
 import { ownDir } from '../utils/own-empty-dir.js';
+import { revealInFileManager } from '../utils/reveal-path.js';
 import { isLocalReq, requestHostname } from '../services/auth.js';
 import { findSessionFile, getSessionMessages as readHistoryView, readCurrentBranch, liveRewindPointOf, isSessionIdShape } from '../services/session-reader.js';
 import { withSessionOp } from '../services/session-op-lock.js';
@@ -45,7 +44,6 @@ import {
 } from './sessions.js';
 
 const router = Router();
-const execFileP = promisify(execFile);
 
 // ── 错误信封与身份 ─────────────────────────────────────────────────────────
 // 合同「公共规则、身份与错误」:本节新增/修改的 JSON 失败一律 {ok:false,code,error}。
@@ -1193,16 +1191,7 @@ router.post('/sessions/:sessionId/backups/:backupRef/reveal', async (req, res) =
     }
     if (!entry || entry.sid !== sid) return fail(res, 404, SESSION_NOT_FOUND, backupMissingText(missReason));
     if (!existsSync(entry.path)) return fail(res, 404, SESSION_NOT_FOUND, backupMissingText('file-missing'));
-    let cmd, args;
-    if (process.platform === 'darwin') { cmd = 'open'; args = ['-R', entry.path]; }
-    else if (process.platform === 'win32') { cmd = 'explorer'; args = [`/select,${entry.path}`]; }
-    else { cmd = 'xdg-open'; args = [dirname(entry.path)]; }
-    try {
-      await execFileP(cmd, args, { timeout: 10000 });
-    } catch (err) {
-      // explorer.exe 成功打开也常以非零退出码结束,Win 下不当失败(同 /settings/reveal)。
-      if (process.platform !== 'win32') throw err;
-    }
+    await revealInFileManager(entry.path, { isDir: false });
     res.json({ ok: true });
   } catch (err) {
     console.warn(`[history-op] backups-reveal sid=${historyOpSid8(req)} err=${String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
