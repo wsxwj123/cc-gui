@@ -61,7 +61,7 @@ async function clickThrough(page, target, { attempts = 4, timeout = 5000 } = {})
 }
 
 /**
- * 打开用量面板:load 应用 → 展开顶栏面板坞 → 点「用量」→ 等面板的慢段挂载。
+ * 打开用量面板:load 应用 → 点常驻右侧功能竖轨的「用量」→ 等面板的慢段挂载。
  * 等「导出 CSV」是必须的:它和那句 stale 提示在同一段里渲染,不等就等于让
  * "提示不出现"这类负向断言在面板还没渲染时通过(恒真)。
  */
@@ -69,8 +69,10 @@ export async function openUsagePanel(page, base) {
   await page.goto(base, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(1500);
   await dismissOverlays(page);
-  await clickThrough(page, page.locator('[data-testid="panel-dock-toggle"]').first());
-  await clickThrough(page, page.getByRole('button', { name: '用量', exact: true }).first());
+  const usageBtn = page.locator('button[title="用量统计"]').first();
+  if ((await usageBtn.getAttribute('aria-pressed', { timeout: 2000 }).catch(() => null)) !== 'true') {
+    await clickThrough(page, usageBtn);
+  }
   await expect(page.getByRole('button', { name: '导出 CSV' }).first(),
     '用量面板(慢段)必须挂载 —— 它是后续断言的前提').toBeVisible({ timeout: 20_000 });
 }

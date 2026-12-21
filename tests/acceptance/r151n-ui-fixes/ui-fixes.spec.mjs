@@ -202,9 +202,8 @@ test('S1 分屏 ≥2 窗格:真实两栏可见、消息操作按钮仍在且文�
   }).toBe(true);
   const single = await paneFacts(page);
 
-  // 分屏入口收在顶栏面板坞的 rail 里(窗口级操作),先展开坞再点。
-  await page.locator('[data-testid="panel-dock-toggle"]').click();
-  await expect(page.locator('[data-testid="pane-count"]'), '展开面板坞后应出现分屏数量入口').toBeVisible({ timeout: 10_000 });
+  // 分屏数量入口常驻顶栏(版式 C 已移除旧 panel-dock-toggle),直接点击切换 2 窗格。
+  await expect(page.locator('[data-testid="pane-count"]'), '顶栏应有分屏数量入口').toBeVisible({ timeout: 10_000 });
   await page.locator('[data-testid="pane-count"]').click();
   await page.locator('[data-testid="pane-count-2"]').click();
 

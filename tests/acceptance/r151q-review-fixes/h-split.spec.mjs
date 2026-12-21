@@ -32,8 +32,7 @@ test('Q22 (相邻) 两个窗格时消息操作按钮只显示图标、按钮有 
   await openSessionBySearch(page, S.title, S.reply);
   await expect.poll(async () => { const f = await paneFacts(page); return f.found && f.paneCount === 1 && f.buttons.length > 0 && f.labels.length > 0; }, { timeout: 25_000, message: '前置:单屏应有 1 个窗格和「重做/分叉」按钮' }).toBe(true);
   const single = summary(await paneFacts(page));
-  await page.locator('[data-testid="panel-dock-toggle"]').click();
-  await expect(page.locator('[data-testid="pane-count"]'), '展开面板坞后应出现分屏数量入口').toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('[data-testid="pane-count"]'), '顶栏应有分屏数量入口').toBeVisible({ timeout: 10_000 });
   await page.locator('[data-testid="pane-count"]').click();
   await page.locator('[data-testid="pane-count-2"]').click();
   await expect.poll(async () => (await paneFacts(page)).paneCount, { timeout: 20_000, message: '切到 2 窗格后应有 2 个真实窗格' }).toBe(2);

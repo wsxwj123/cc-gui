@@ -165,9 +165,10 @@ export async function selectModel(page, alias) {
 /** 在当前聚焦窗格输入框的思考强度选择器里选档位 name(默认/低/中/高/极高/极限,按开头匹配);选完等该窗格显示该档。 */
 export async function selectEffort(page, name) {
   await effortBtn(page).click();
-  const scoped = page.locator('[data-cgui="effort-selector"] button:not([title^="Effort:"])').filter({ hasText: new RegExp(`^\\s*${name}`) });
-  const wide = page.locator('button:not([title^="Effort:"])').filter({ hasText: new RegExp(`^\\s*${name}(?!高)`) });
-  const row = (await scoped.count()) ? scoped.first() : wide.first();
+  // AnchoredPopover 通过 portal 挂在 body 下的 .glass-popover,限定在该弹层容器内查找避免误点页面其他按钮。
+  const popover = page.locator('.glass-popover').filter({ hasText: '推理力度' }).last();
+  await expect(popover, '点击思考强度按钮后应弹出「推理力度」菜单').toBeVisible({ timeout: 10_000 });
+  const row = popover.locator('button').filter({ hasText: new RegExp(`^\\s*${name}(?!高)`) }).first();
   await expect(row, `强度列表里应有「${name}」档`).toBeVisible({ timeout: 10_000 });
   await row.click();
   await expect.poll(() => topEffort(page), { message: `选了 ${name} 之后聚焦窗格应显示 ${name}`, timeout: 10_000 }).toBe(name);
