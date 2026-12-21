@@ -426,11 +426,6 @@ function buildExpansionMaps(cmd) {
         i += 1;
         continue;
       }
-      if (top.kind === 'innerBrace') {
-        frames.pop();
-        i += 1;
-        continue;
-      }
       top.inWord = true;
       top.wordPure = false;
       i += 1;
@@ -453,10 +448,11 @@ function buildExpansionMaps(cmd) {
       continue;
     }
 
-    // 内部辅助括号/花括号压栈
+    // 内部辅助括号压栈(建议 1:仅 !wasInWord 时识别 case 模式可选前导 '(',避免 @(a) extglob 误判)
     if (c === '(') {
+      const wasInWord = top.inWord;
       flushScanWord(top);
-      if (isCmdCtx && top.caseStack.length > 0) {
+      if (!wasInWord && isCmdCtx && top.caseStack.length > 0) {
         const cs = top.caseStack[top.caseStack.length - 1];
         if (cs === 'patternStart' || cs === 'patternCont') {
           top.caseStack[top.caseStack.length - 1] = 'patternCont';
@@ -474,13 +470,10 @@ function buildExpansionMaps(cmd) {
       continue;
     }
 
+    // 致命 2:POSIX/Bash ${...} 内裸 '{' 是字面字符,不得压 innerBrace
     if (c === '{') {
-      if (top.kind === 'brace' || top.kind === 'innerBrace') {
-        frames.push(createScanCmdFrame('innerBrace', { inDquote: top.inDquote }));
-      } else {
-        top.inWord = true;
-        top.wordPure = false;
-      }
+      top.inWord = true;
+      top.wordPure = false;
       i += 1;
       continue;
     }
@@ -489,7 +482,7 @@ function buildExpansionMaps(cmd) {
     if (c === "'") {
       top.inWord = true;
       top.wordPure = false;
-      if (!((top.kind === 'brace' || top.kind === 'innerBrace') && top.inDquote)) {
+      if (!(top.kind === 'brace' && top.inDquote)) {
         frames.push({ kind: 'squote', openPos: i });
       }
       i += 1;
@@ -529,7 +522,7 @@ function buildExpansionMaps(cmd) {
       if (cmd[j] === '{') {
         top.inWord = true;
         top.wordPure = false;
-        const inheritDquote = (top.kind === 'brace' || top.kind === 'innerBrace') ? top.inDquote : false;
+        const inheritDquote = top.kind === 'brace' ? top.inDquote : false;
         frames.push(createScanCmdFrame('brace', { dollarPos: i, openPos: j, inDquote: inheritDquote }));
         i = j + 1;
         continue;
@@ -629,6 +622,43 @@ function partsCanEndWithFind(baseParts) {
   return matched >= 2;
 }
 
+// 重要 2:仅放行已知只读路径查询命令作为 GNU find 首参纯命令替换,防 find $(printf -delete) -print/-type f 洗白。
+const SAFE_GIT_REV_PARSE_FLAGS = new Set([
+  '--show-toplevel', '--git-dir', '--git-common-dir', '--absolute-git-dir',
+  '--show-prefix', '--show-cdup', '--show-superproject-working-tree',
+  '--is-inside-work-tree', '--is-bare-repository', '-q', '--quiet',
+]);
+const SAFE_PATH_ARG_DANGER_RE = /(?:^|[\s/'"`])-?(?:delete|exec|execdir|ok|okdir)\b/i;
+function isSafeReadOnlyPathSub(inner) {
+  const s = inner.trim();
+  if (!s || /[;|&<>`\n\r]|\$\(|\$\{/.test(s)) return false;
+  const toks = s.split(/[ \t]+/);
+  const head = toks[0].replace(/^\/(?:usr\/)?bin\//, '');
+  if (head === 'pwd') {
+    for (let k = 1; k < toks.length; k += 1) {
+      if (toks[k] !== '-L' && toks[k] !== '-P') return false;
+    }
+    return true;
+  }
+  if (head === 'dirname' || head === 'realpath' || head === 'readlink') {
+    return toks.length >= 2 && !SAFE_PATH_ARG_DANGER_RE.test(s.slice(toks[0].length));
+  }
+  if (head === 'git' && toks[1] === 'rev-parse' && toks.length >= 3) {
+    for (let k = 2; k < toks.length; k += 1) {
+      if (!SAFE_GIT_REV_PARSE_FLAGS.has(toks[k])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+// 建议 2:隔离递归统一入口,depth >= FIND_MAX_RECURSE_DEPTH 时若含 find 特征保守 fail-closed 返回 true。
+function recurseFind(text, depth, budget) {
+  if (!FIND_QUOTED_RECURSE_RE.test(text)) return false;
+  if (depth >= FIND_MAX_RECURSE_DEPTH) return /find/i.test(text);
+  return bashFindExecExpanded(text, depth + 1, budget);
+}
+
 function createExpandFrame(closePos, kind) {
   return {
     closePos,
@@ -639,8 +669,6 @@ function createExpandFrame(closePos, kind) {
     dquoteHasOtherLit: false,
     sawFind: false,
     sawFindPathArg: false,
-    pendingFindPathSubExp: false,
-    sawSafeFindPredicate: false,
     atCmdStart: true,
     inRunnerPrefix: false,
     activeRunner: null,
@@ -655,14 +683,12 @@ function createExpandFrame(closePos, kind) {
     inWord: false,
     hasAnyExp: false,
     hasSubExp: false,
+    wordSubCount: 0,
+    wordSafePathSub: true,
     quoteSegCount: 0,
     hasUnquotedInWord: false,
     wordJoined: '',
   };
-}
-
-function checkPendingFind(frame) {
-  return frame.pendingFindPathSubExp && !frame.sawSafeFindPredicate;
 }
 
 function resetExpandCommand(frame) {
@@ -674,8 +700,6 @@ function resetExpandCommand(frame) {
   frame.runnerOptsDone = false;
   frame.sawFind = false;
   frame.sawFindPathArg = false;
-  frame.pendingFindPathSubExp = false;
-  frame.sawSafeFindPredicate = false;
   frame.sawCmdPosSubExp = false;
   frame.predArgRemain = 0;
 }
@@ -704,6 +728,8 @@ function endExpandedWord(frame, depth, budget) {
   const rawParts = frame.parts;
   const skeletonLen = frame.skeletonLen;
   const hasSubExp = frame.hasSubExp;
+  const wordSubCount = frame.wordSubCount;
+  const wordSafePathSub = frame.wordSafePathSub;
   const quoteSegCount = frame.quoteSegCount;
   const hasUnquotedInWord = frame.hasUnquotedInWord;
   const wordJoined = frame.wordJoined;
@@ -712,16 +738,16 @@ function endExpandedWord(frame, depth, budget) {
   frame.inWord = false;
   frame.hasAnyExp = false;
   frame.hasSubExp = false;
+  frame.wordSubCount = 0;
+  frame.wordSafePathSub = true;
   frame.quoteSegCount = 0;
   frame.hasUnquotedInWord = false;
   frame.wordJoined = '';
 
   // F2:相邻引号拼词(含标准 '\'' 转义与混拼)递归检查解码后的完整词
   if (
-    depth < FIND_MAX_RECURSE_DEPTH
-    && (quoteSegCount >= 2 || (quoteSegCount >= 1 && hasUnquotedInWord))
-    && FIND_QUOTED_RECURSE_RE.test(wordJoined)
-    && bashFindExecExpanded(wordJoined, depth + 1, budget)
+    (quoteSegCount >= 2 || (quoteSegCount >= 1 && hasUnquotedInWord))
+    && recurseFind(wordJoined, depth, budget)
   ) {
     return true;
   }
@@ -733,8 +759,6 @@ function endExpandedWord(frame, depth, budget) {
   if (inPredArg) frame.predArgRemain -= 1;
   const hadFindBefore = frame.sawFind || frame.sawCmdPosSubExp;
 
-  if (frame.pendingFindPathSubExp && (skeleton === '{}' || skeleton === ';' || skeleton === '+')) return true;
-
   if ((frame.sawFind || frame.sawCmdPosSubExp) && skeletonLen <= 8) {
     if (FIND_DELETE_FLAGS.has(skeleton)) return true;
     if (!inPredArg && hasSubExp) {
@@ -745,17 +769,17 @@ function endExpandedWord(frame, depth, budget) {
           if (partsMatchExact(lowerParts, target)) return true;
         }
       } else if (frame.sawFind) {
-        // I1:首参数位(未见路径前):非空非 dir 子序列匹配即命中;纯命令替换记 pending 等待命令内是否有合法谓词
+        // 重要 2:首参数位纯命令替换仅当本身为已知只读路径查询(如 pwd / git rev-parse --show-toplevel)才放行
         if (skeletonLen === 0) {
-          frame.pendingFindPathSubExp = true;
+          if (!(wordSubCount === 1 && wordSafePathSub)) return true;
         } else if (skeleton !== 'dir') {
           for (const target of FIND_DELETE_FLAGS) {
             if (partsMatchExact(lowerParts, target)) return true;
           }
         }
       } else if (skeletonLen === 0) {
-        // 重要 3:sawCmdPosSubExp 首参纯替换同样记入 pendingFindPathSubExp
-        frame.pendingFindPathSubExp = true;
+        // sawCmdPosSubExp 首参纯替换(如 $(printf find) $(printf -delete))直接命中
+        return true;
       } else if (skeletonLen > 0) {
         const okPrefix = skeleton[0] === '-' ? skeletonLen >= 1 : (skeletonLen >= 3 && skeleton !== 'dir');
         if (okPrefix) {
@@ -773,20 +797,6 @@ function endExpandedWord(frame, depth, budget) {
     frame.predArgRemain = 1;
   } else if (frame.sawFind && !inPredArg && FIND_VALUE_PREDICATES.has(skeleton)) {
     frame.predArgRemain = FIND_TWO_ARG_PREDICATES.has(skeleton) ? 2 : 1;
-  }
-
-  // I1:pendingFindPathSubExp 之后出现合法非删除谓词(排除前置 -H/-L/-P/-O/-D)才放行首参纯替换
-  if (
-    frame.pendingFindPathSubExp
-    && !inPredArg
-    && !hasSubExp
-    && !isDebugOpt
-    && !FIND_PRE_PATH_FLAGS.has(skeleton)
-    && skeleton.startsWith('-')
-    && skeleton.length >= 2
-    && !FIND_DELETE_FLAGS.has(skeleton)
-  ) {
-    frame.sawSafeFindPredicate = true;
   }
 
   if (hadFindBefore && !frame.sawFindPathArg && !inPredArg && !FIND_PRE_PATH_FLAGS.has(skeleton) && !isDebugOpt) {
@@ -885,6 +895,10 @@ function bashFindExecExpanded(cmd, depth, budget) {
         markExpandSlot(top, isSub);
         if (isSub) {
           top.hadSub = true;
+          top.wordSubCount += 1;
+          if (!isSafeReadOnlyPathSub(cmd.slice(entry.openPos + 1, entry.closePos))) {
+            top.wordSafePathSub = false;
+          }
           if (top.quote === '"') top.dquoteRawLit += '$(:)';
         }
         const child = createExpandFrame(entry.closePos, entry.kind);
@@ -964,8 +978,8 @@ function bashFindExecExpanded(cmd, depth, budget) {
           p += 1;
         }
         top.inWord = true;
-        // F1:对 $'...' 解码后的正文执行同等隔离递归(depth < 3)
-        if (depth < FIND_MAX_RECURSE_DEPTH && FIND_QUOTED_RECURSE_RE.test(decoded) && bashFindExecExpanded(decoded, depth + 1, budget)) {
+        // F1 + 建议 2:对 $'...' 解码后的正文执行同等隔离递归(超深含 find 保守返回 true)
+        if (recurseFind(decoded, depth, budget)) {
           return -1;
         }
         return end + 1;
@@ -1005,11 +1019,13 @@ function bashFindExecExpanded(cmd, depth, budget) {
     let popped = false;
     while (stack.length > 1 && i >= stack[stack.length - 1].closePos) {
       const closed = stack.pop();
-      if (endExpandedWord(closed, depth, budget) || checkPendingFind(closed)) return true;
+      if (endExpandedWord(closed, depth, budget)) return true;
       const parent = stack[stack.length - 1];
       if (closed.hadSub && (closed.kind === '{' || closed.kind === '((' || closed.kind === '[')) {
         parent.hasSubExp = true;
         parent.hadSub = true;
+        parent.wordSubCount += 1;
+        parent.wordSafePathSub = false;
         parent.wordJoined += '$(:)';
         if (parent.quote === '"') parent.dquoteRawLit += '$(:)';
       }
@@ -1023,10 +1039,8 @@ function bashFindExecExpanded(cmd, depth, budget) {
     if (top.quote === "'") {
       if (c === "'") {
         top.quote = null;
-        if (depth < FIND_MAX_RECURSE_DEPTH) {
-          const body = cmd.slice(top.quoteStart + 1, i);
-          if (FIND_QUOTED_RECURSE_RE.test(body) && bashFindExecExpanded(body, depth + 1, budget)) return true;
-        }
+        const body = cmd.slice(top.quoteStart + 1, i);
+        if (recurseFind(body, depth, budget)) return true;
         i += 1;
         continue;
       }
@@ -1069,25 +1083,20 @@ function bashFindExecExpanded(cmd, depth, budget) {
         if (btClose > i && btClose < top.closePos) {
           markExpandSlot(top, true);
           top.hadSub = true;
+          top.wordSubCount += 1;
           top.dquoteRawLit += '$(:)';
-          if (depth < FIND_MAX_RECURSE_DEPTH) {
-            const rawBt = cmd.slice(i + 1, btClose);
-            const unescaped = rawBt.replace(/\\(\n|[`\\$"])/g, (_, g) => (g === '\n' ? '' : g));
-            if (FIND_QUOTED_RECURSE_RE.test(unescaped) && bashFindExecExpanded(unescaped, depth + 1, budget)) return true;
-          }
+          const rawBt = cmd.slice(i + 1, btClose);
+          const unescaped = rawBt.replace(/\\(\n|[`\\$"])/g, (_, g) => (g === '\n' ? '' : g));
+          if (!isSafeReadOnlyPathSub(unescaped)) top.wordSafePathSub = false;
+          if (recurseFind(unescaped, depth, budget)) return true;
           i = btClose + 1;
           continue;
         }
       }
       if (c === '"') {
         top.quote = null;
-        // F1:双引号闭合仅对剔除已扫内嵌展开后的字面体 dquoteRawLit 递归,根除 O(n^4) 爆炸
-        if (
-          depth < FIND_MAX_RECURSE_DEPTH
-          && top.dquoteHasOtherLit
-          && FIND_QUOTED_RECURSE_RE.test(top.dquoteRawLit)
-          && bashFindExecExpanded(top.dquoteRawLit, depth + 1, budget)
-        ) {
+        // F1 + 建议 2:双引号闭合仅对剔除已扫内嵌展开后的字面体 dquoteRawLit 递归,根除 O(n^4) 爆炸
+        if (top.dquoteHasOtherLit && recurseFind(top.dquoteRawLit, depth, budget)) {
           return true;
         }
         top.dquoteRawLit = '';
@@ -1106,14 +1115,12 @@ function bashFindExecExpanded(cmd, depth, budget) {
     if ((top.kind === 'root' || top.kind === '(') && c === '\n' && heredocSkips.has(i)) {
       const skipTo = heredocSkips.get(i);
       if (skipTo <= top.closePos) {
-        if (endExpandedWord(top, depth, budget) || checkPendingFind(top)) return true;
+        if (endExpandedWord(top, depth, budget)) return true;
         resetExpandCommand(top);
-        if (depth < FIND_MAX_RECURSE_DEPTH) {
-          const bodies = heredocBodies.get(i);
-          for (let b = 0; b < bodies.length; b += 1) {
-            const body = cmd.slice(bodies[b][0], bodies[b][1]);
-            if (FIND_QUOTED_RECURSE_RE.test(body) && bashFindExecExpanded(body, depth + 1, budget)) return true;
-          }
+        const bodies = heredocBodies.get(i);
+        for (let b = 0; b < bodies.length; b += 1) {
+          const body = cmd.slice(bodies[b][0], bodies[b][1]);
+          if (recurseFind(body, depth, budget)) return true;
         }
         i = skipTo;
         continue;
@@ -1176,11 +1183,11 @@ function bashFindExecExpanded(cmd, depth, budget) {
       if (btClose > i && btClose < top.closePos) {
         markExpandSlot(top, true);
         top.hadSub = true;
-        if (depth < FIND_MAX_RECURSE_DEPTH) {
-          const rawBt = cmd.slice(i + 1, btClose);
-          const unescaped = rawBt.replace(/\\(\n|[`\\$])/g, (_, g) => (g === '\n' ? '' : g));
-          if (FIND_QUOTED_RECURSE_RE.test(unescaped) && bashFindExecExpanded(unescaped, depth + 1, budget)) return true;
-        }
+        top.wordSubCount += 1;
+        const rawBt = cmd.slice(i + 1, btClose);
+        const unescaped = rawBt.replace(/\\(\n|[`\\$])/g, (_, g) => (g === '\n' ? '' : g));
+        if (!isSafeReadOnlyPathSub(unescaped)) top.wordSafePathSub = false;
+        if (recurseFind(unescaped, depth, budget)) return true;
         i = btClose + 1;
         continue;
       }
@@ -1188,10 +1195,7 @@ function bashFindExecExpanded(cmd, depth, budget) {
 
     if (FIND_WORD_BREAKS.has(c)) {
       if (endExpandedWord(top, depth, budget)) return true;
-      if (FIND_PASS3_CMD_RESETS.has(c)) {
-        if (checkPendingFind(top)) return true;
-        resetExpandCommand(top);
-      }
+      if (FIND_PASS3_CMD_RESETS.has(c)) resetExpandCommand(top);
       i += 1;
       continue;
     }
@@ -1202,8 +1206,7 @@ function bashFindExecExpanded(cmd, depth, budget) {
   }
 
   while (stack.length > 0) {
-    const frame = stack.pop();
-    if (endExpandedWord(frame, depth, budget) || checkPendingFind(frame)) return true;
+    if (endExpandedWord(stack.pop(), depth, budget)) return true;
   }
   return false;
 }
@@ -1293,21 +1296,31 @@ function psDeleteMethod(folded) {
     } else {
       continue;
     }
-    pos = psSkipWsAndBlockComments(folded, pos);
-    if (pos < 0) return false;
-    pos = psMatchMemberWord(folded, pos, 'delete');
-    if (pos < 0) continue;
-    pos = psSkipWsAndBlockComments(folded, pos);
-    if (pos < 0) return false;
-    if (pos < n && folded[pos] === '(') return true;
-    if (pos < n && folded[pos] === '.') {
-      pos = psSkipWsAndBlockComments(folded, pos + 1);
-      if (pos < 0) return false;
-      pos = psMatchMemberWord(folded, pos, 'invoke');
-      if (pos < 0) continue;
-      pos = psSkipWsAndBlockComments(folded, pos);
-      if (pos < 0) return false;
-      if (pos < n && folded[pos] === '(') return true;
+    const afterComment = psSkipWsAndBlockComments(folded, pos);
+    if (afterComment < 0) return false;
+    pos = psMatchMemberWord(folded, afterComment, 'delete');
+    if (pos < 0) {
+      // 重要 1:将外层游标推进至已越过的块/行注释末尾(不越过紧随其后的下一个 '.'),根除 O(n^2)
+      if (afterComment > i + 1) i = afterComment - 1;
+      continue;
+    }
+    const afterDel = psSkipWsAndBlockComments(folded, pos);
+    if (afterDel < 0) return false;
+    if (afterDel < n && folded[afterDel] === '(') return true;
+    if (afterDel < n && folded[afterDel] === '.') {
+      const afterDot = psSkipWsAndBlockComments(folded, afterDel + 1);
+      if (afterDot < 0) return false;
+      const invEnd = psMatchMemberWord(folded, afterDot, 'invoke');
+      if (invEnd < 0) {
+        if (afterDot > i + 1) i = afterDot - 1;
+        continue;
+      }
+      const afterInv = psSkipWsAndBlockComments(folded, invEnd);
+      if (afterInv < 0) return false;
+      if (afterInv < n && folded[afterInv] === '(') return true;
+      if (afterInv > i + 1) i = afterInv - 1;
+    } else if (afterDel > i + 1) {
+      i = afterDel - 1;
     }
   }
   return false;
@@ -1368,6 +1381,22 @@ function isPsNestedShell(raw) {
   return PS_NESTED_SHELL_COMMANDS.has(normalizePsFirstWord(raw));
 }
 
+// 致命 4:拦截 Function: / Alias: provider 路径(含独立驱动器 Alias:、模块限定路径、双引号反引号转义与 Unicode 折叠)。
+const PS_PROVIDER_INJECT_RE = /(?:^|[:\\/])(?:function|alias):/i;
+function psUnescapeDouble(s) {
+  if (!s.includes('`')) return s;
+  let out = '';
+  for (let k = 0; k < s.length; k += 1) {
+    if (s[k] === '`' && k + 1 < s.length) { out += s[k + 1]; k += 1; }
+    else out += s[k];
+  }
+  return out;
+}
+function hasPsProviderInject(text, isDoubleQuoted = false) {
+  const raw = isDoubleQuoted ? psUnescapeDouble(text) : text;
+  return PS_PROVIDER_INJECT_RE.test(psFold(raw));
+}
+
 const PS_FIRST_WORD = /^[A-Za-z0-9_.:\\\/-]+$/; // 第 30 条 c 项:第一个词只认 ASCII 字母、数字与 _ - . : \ /
 function psCommandWhitelisted(cmd) {
   if (PS_FORBIDDEN.test(cmd)) return false;
@@ -1380,12 +1409,14 @@ function psCommandWhitelisted(cmd) {
       if (j < 0 || (j + 1 < cmd.length && cmd[j + 1] !== ' ')) return false;
       const body = cmd.slice(i + 1, j);
       if (!PS_QUOTED_BODY.test(body)) return false;
+      if (hasPsProviderInject(body, c === '"')) return false;
       words.push(body); i = j + 1; continue;
     }
     let j = i;
     while (j < cmd.length && cmd[j] !== ' ') j += 1;
     const w = cmd.slice(i, j);
     if (!PS_PLAIN_WORD.test(w)) return false;
+    if (hasPsProviderInject(w, false)) return false;
     words.push(w); i = j;
   }
   if (words[0] === '.') return false;
@@ -1509,7 +1540,6 @@ function psFollowedByCompareOrClose(cmd, pos) {
 
 const PS_FOREACH_BLOCK_PARAMS = new Set(['-begin', '-process', '-end', '-parallel']);
 const PS_UNUSUAL_LINEBREAKS = /[\u0085\u2028\u2029]/;
-const PS_PROVIDER_INJECT_RE = /(?:^|:)(?:function|alias):[^\s'"]/i;
 
 function createPsNarrowFrame(kind) {
   return {
@@ -1542,7 +1572,7 @@ function psNarrowCommandUnclear(cmd) {
         if (cmd[i + 1] === '"') { i += 2; continue; }
         const dqStart = top.start;
         stack.pop();
-        if (dqStart >= 0 && PS_PROVIDER_INJECT_RE.test(cmd.slice(dqStart + 1, i))) return true;
+        if (dqStart >= 0 && hasPsProviderInject(cmd.slice(dqStart + 1, i), true)) return true;
         const outer = stack[stack.length - 1];
         outer.afterDot = false;
         // F5:任意闭合双引号后跨空白/块注释紧跟 '(' 拦截引号成员方法调用($obj."Method"())
@@ -1679,7 +1709,7 @@ function psNarrowCommandUnclear(cmd) {
         j += 1;
       }
       if (!closed) return true;
-      if (PS_PROVIDER_INJECT_RE.test(cmd.slice(i + 1, j - 1))) return true;
+      if (hasPsProviderInject(cmd.slice(i + 1, j - 1), false)) return true;
       // F5:任意闭合单引号后跨空白/块注释紧跟 '(' 拦截引号成员方法调用($obj.'Method'())
       const nextK = psSkipSpaceAndBlockComments(cmd, j);
       if (nextK < 0 || cmd[nextK] === '(') return true;
@@ -1712,6 +1742,7 @@ function psNarrowCommandUnclear(cmd) {
           j += 1;
         }
         if (!closed) return true;
+        if (hasPsProviderInject(cmd.slice(i + 1, j - 1), true)) return true;
         const nextK = psSkipSpaceAndBlockComments(cmd, j);
         if (nextK < 0 || cmd[nextK] === '(') return true;
         if (!psFollowedByCompareOrClose(cmd, j)) return true;
@@ -1742,7 +1773,7 @@ function psNarrowCommandUnclear(cmd) {
     top.afterDot = tok.endsWith('.');
 
     if (top.atCmdStart && !wasAfterDot && i < n && (cmd[i] === "'" || cmd[i] === '"' || cmd[i] === '`')) return true;
-    if (tok.includes('::') || PS_PROVIDER_INJECT_RE.test(tok)) return true;
+    if (tok.includes('::') || hasPsProviderInject(tok, false)) return true;
     // F5:任意非 $ 与 $ 接收者及点后成员访问(含点后换行/块注释)的方法调用统一拦截
     if (
       wasAfterDot
@@ -2027,8 +2058,63 @@ function skipDoubleSimple(cmd, start, nestDepth = 0) {
       if (cmd[k] === '{') { stack.push('brace'); j = k; }
       continue;
     }
-    if (ch === '{') { stack.push('innerBrace'); continue; }
     if (ch === '}') { stack.pop(); continue; }
+  }
+  return -1;
+}
+// 致命 3:跳过未引号 ${...} 参数展开(start 在 '{' 之后),不压裸 '{',支持引号/转义/嵌套 ${...}/$(...)/反引号。
+function skipBraceSimple(cmd, start, nestDepth = 0) {
+  if (nestDepth > MAX_PAREN_NEST_DEPTH) return -1;
+  let braceDepth = 1;
+  for (let j = start; j < cmd.length; j += 1) {
+    const ch = cmd[j];
+    if (ch === '\\') { j += 1; continue; }
+    if (ch === "'") {
+      const end = cmd.indexOf("'", j + 1);
+      if (end < 0) return -1;
+      j = end;
+      continue;
+    }
+    if (ch === '"') {
+      const end = skipDoubleSimple(cmd, j + 1, nestDepth + 1);
+      if (end < 0) return -1;
+      j = end;
+      continue;
+    }
+    if (ch === '`') {
+      let q = j + 1;
+      while (q < cmd.length && cmd[q] !== '`') q += cmd[q] === '\\' ? 2 : 1;
+      if (q >= cmd.length) return -1;
+      j = q;
+      continue;
+    }
+    if (ch === '$') {
+      const k = skipLineContinuations(cmd, j + 1);
+      if (cmd[k] === "'") {
+        const end = closeQuoted(cmd, k + 1, "'");
+        if (end < 0) return -1;
+        j = end;
+        continue;
+      }
+      if (cmd[k] === '"') {
+        const end = skipDoubleSimple(cmd, k + 1, nestDepth + 1);
+        if (end < 0) return -1;
+        j = end;
+        continue;
+      }
+      if (cmd[k] === '(') {
+        const end = closeParen(cmd, k + 1, nestDepth + 1);
+        if (end < 0) return -1;
+        j = end;
+        continue;
+      }
+      if (cmd[k] === '{') {
+        braceDepth += 1;
+        j = k;
+        continue;
+      }
+    }
+    if (ch === '}' && --braceDepth === 0) return j;
   }
   return -1;
 }
@@ -2085,11 +2171,27 @@ function closeParen(cmd, start, nestDepth = 0) {
       i += 2;
       continue;
     }
-    // 致命 1:识别 ANSI-C $'...' 转义单引号
+    // 致命 1 + 致命 3:识别 ANSI-C $'...'、${...} 参数展开与 $(...) 命令替换(强制进内层括号,不落入 case 前导 '(')
     if (c === '$') {
       const j = skipLineContinuations(cmd, i + 1);
       if (cmd[j] === "'") {
         const end = closeQuoted(cmd, j + 1, "'");
+        if (end < 0) return -1;
+        inWord = true;
+        wordPure = false;
+        i = end;
+        continue;
+      }
+      if (cmd[j] === '{') {
+        const end = skipBraceSimple(cmd, j + 1, nestDepth + 1);
+        if (end < 0) return -1;
+        inWord = true;
+        wordPure = false;
+        i = end;
+        continue;
+      }
+      if (cmd[j] === '(') {
+        const end = closeParen(cmd, j + 1, nestDepth + 1);
         if (end < 0) return -1;
         inWord = true;
         wordPure = false;
@@ -2132,8 +2234,9 @@ function closeParen(cmd, start, nestDepth = 0) {
       continue;
     }
     if (c === '(') {
+      const wasInWord = inWord;
       flush();
-      if (caseStack.length > 0) {
+      if (!wasInWord && caseStack.length > 0) {
         const cs = caseStack[caseStack.length - 1];
         if (cs === 'patternStart' || cs === 'patternCont') {
           caseStack[caseStack.length - 1] = 'patternCont';
@@ -2325,8 +2428,68 @@ function scanDouble(cmd, start, depth) {
       if (subEnd !== null) i = subEnd;
       continue;
     }
-    if (c === '{') { dstack.push('innerBrace'); continue; }
     if (c === '}') { dstack.pop(); continue; }
+  }
+  return { end: -1, hasSubst };
+}
+// 致命 1:顶层 ${...} 参数展开完整扫描(start 在 '{' 之后),帧内禁止 '#' 触发注释,不压裸 '{',同步检查引号/转义/嵌套展开与命令替换。
+function scanBraceExpansion(cmd, start, depth, nestDepth = 0) {
+  if (nestDepth > MAX_PAREN_NEST_DEPTH) return { end: -1, hasSubst: false };
+  let hasSubst = false;
+  let braceDepth = 1;
+  for (let i = start; i < cmd.length; i += 1) {
+    const c = cmd[i];
+    if (c === '\\') { i += 1; continue; }
+    if (c === "'") {
+      const j = cmd.indexOf("'", i + 1);
+      if (j < 0) return { end: -1, hasSubst };
+      i = j;
+      continue;
+    }
+    if (c === '"') {
+      const res = scanDouble(cmd, i + 1, depth);
+      if (res.hasSubst) hasSubst = true;
+      if (res.end < 0) return { end: -1, hasSubst };
+      i = res.end;
+      continue;
+    }
+    if (c === '`') {
+      hasSubst = true;
+      const subEnd = substitutionEnd(cmd, i, depth);
+      if (subEnd === -1) return { end: -1, hasSubst };
+      if (subEnd !== null) i = subEnd;
+      continue;
+    }
+    if (c === '$') {
+      const j = skipLineContinuations(cmd, i + 1);
+      if (cmd[j] === "'") {
+        const end = closeQuoted(cmd, j + 1, "'");
+        if (end < 0) return { end: -1, hasSubst };
+        i = end;
+        continue;
+      }
+      if (cmd[j] === '"') {
+        const res = scanDouble(cmd, j + 1, depth);
+        if (res.hasSubst) hasSubst = true;
+        if (res.end < 0) return { end: -1, hasSubst };
+        i = res.end;
+        continue;
+      }
+      if (cmd[j] === '(') {
+        hasSubst = true;
+        const subEnd = substitutionEnd(cmd, i, depth);
+        if (subEnd === -1) return { end: -1, hasSubst };
+        if (subEnd !== null) i = subEnd;
+        continue;
+      }
+      if (cmd[j] === '{') {
+        braceDepth += 1;
+        i = j;
+        continue;
+      }
+      continue;
+    }
+    if (c === '}' && --braceDepth === 0) return { end: i, hasSubst };
   }
   return { end: -1, hasSubst };
 }
@@ -2444,7 +2607,9 @@ function commandUnclear(cmd, depth) {
         end = res.end;
         if (res.hasSubst) sawSubst = true;
       } else if (cmd[j] === '{') {
-        end = j;
+        const res = scanBraceExpansion(cmd, j + 1, depth);
+        end = res.end;
+        if (res.hasSubst) sawSubst = true;
       } else if (cmd[j] === '(') {
         sawSubst = true;
         end = substitutionEnd(cmd, i, depth);
