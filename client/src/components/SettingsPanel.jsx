@@ -740,6 +740,7 @@ const checkpointCountKnown = (s) => Number.isFinite(s?.count);
 function CheckpointsTab() {
   const [data, setData] = useState({ totalBytes: 0, sessions: [] });
   const [nativeData, setNativeData] = useState({ totalBytes: 0, sessions: [] });
+  const [nativeError, setNativeError] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
@@ -799,23 +800,45 @@ function CheckpointsTab() {
   const deleteNativeOne = async (s) => {
     if (!(await confirmDialog(`删除已删会话 ${s.sessionId} 遗留的原生备份（${s.fileCount} 个文件，${fmtBytes(s.bytes)}）？\n只清理对应会话已不存在且未在使用的遗留备份目录，不影响当前会话与工作区文件。`, { danger: true }))) return;
     setBusy(true);
+    setNativeError('');
     try {
-      await fetch(`/api/native-file-backups/${encodeURIComponent(s.sessionId)}`, { method: 'DELETE' });
+      const r = await fetch(`/api/native-file-backups/${encodeURIComponent(s.sessionId)}`, { method: 'DELETE' });
+      if (!r.ok) {
+        const d = await r.json().catch(() => null);
+        setNativeError(d?.error || '清理失败');
+      }
       await fetchStats();
-    } catch {}
-    setBusy(false);
+    } catch {
+      setNativeError('清理失败');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const deleteNativeAll = async () => {
     if (!(await confirmDialog(`确定清理全部 ${nativeData.sessions.length} 个已删会话遗留的原生备份？将释放 ${fmtBytes(nativeData.totalBytes)}。\n只清理对应会话已不存在且未在使用的遗留备份目录，不影响当前会话与工作区文件。`, { danger: true }))) return;
     setBusy(true);
+    setNativeError('');
     try {
+      const errors = [];
       for (const s of nativeData.sessions) {
-        try { await fetch(`/api/native-file-backups/${encodeURIComponent(s.sessionId)}`, { method: 'DELETE' }); } catch {}
+        try {
+          const r = await fetch(`/api/native-file-backups/${encodeURIComponent(s.sessionId)}`, { method: 'DELETE' });
+          if (!r.ok) {
+            const d = await r.json().catch(() => null);
+            errors.push(d?.error || '清理失败');
+          }
+        } catch {
+          errors.push('清理失败');
+        }
+      }
+      if (errors.length > 0) {
+        setNativeError(errors.length === 1 ? errors[0] : `${errors.length} 项清理失败：${errors[0]}`);
       }
       await fetchStats();
-    } catch {}
-    setBusy(false);
+    } finally {
+      setBusy(false);
+    }
   };
 
   if (loading) {
@@ -834,7 +857,7 @@ function CheckpointsTab() {
           共 <span className="font-mono text-ink">{data.sessions.length}</span> 个会话 · 占用 <span className="font-mono text-ink">{fmtBytes(data.totalBytes)}</span>
         </div>
         <div className="flex items-center gap-2">
-          <button onClick={fetchStats} disabled={busy}
+          <button onClick={() => { setNativeError(''); fetchStats(); }} disabled={busy}
             className="text-[11px] px-2 py-1 rounded text-ink-muted hover:text-ink hover:bg-canvas-warm font-body inline-flex items-center gap-1">
             <RefreshCw size={11} /> 刷新
           </button>
@@ -887,6 +910,12 @@ function CheckpointsTab() {
             </button>
           )}
         </div>
+
+        {nativeError && (
+          <div className="text-[11px] text-error bg-error/10 border border-error/20 rounded-lg px-2.5 py-1.5 font-body">
+            {nativeError}
+          </div>
+        )}
 
         {nativeData.sessions.length === 0 ? (
           <p className="text-[11px] text-ink-faint font-body py-2">没有已删会话遗留的原生备份</p>

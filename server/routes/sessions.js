@@ -34,6 +34,7 @@ import {
   getSessionMeta,
   getActiveSessions,
   attachmentTextHash,
+  isSessionIdShape,
 } from '../services/session-reader.js';
 import { claudeSpawn, cleanChildEnv, getActiveChatProcesses } from './chat.js';
 import { repairOfficialCompat } from '../utils/session-repair.js';
@@ -680,6 +681,16 @@ router.delete('/sessions/:sessionId', async (req, res) => {
       return res.status(400).json({ error: 'invalid projectHash or sessionId' });
     }
     const file = join(homedir(), '.claude', 'projects', projectHash, `${sid}.jsonl`);
+    // r268 (R228-3): 进锁前先确认记录文件在当前 projectHash 下存在（防伪造 projectHash 误杀同名会话），
+    // 再立即中止当前持锁的续接进程；进锁后再兜底中止一次排队期间新起的续接进程。
+    try {
+      await stat(file);
+      await abortSideRewindsForSession(sid);
+    } catch (e) {
+      if (e?.code === 'ENOENT') {
+        return res.status(404).json({ error: 'session not found' });
+      }
+    }
     const runDelete = async () => {
       // #26:删除前关掉该会话的常驻/在跑进程 —— 残余进程可能把刚删的 jsonl 写"复活"。
       // 客户端删除链路已先调 /stop,这里是服务端兜底(直连 API 删除也安全)。
@@ -737,7 +748,7 @@ router.delete('/sessions/:sessionId', async (req, res) => {
       broadcastSessionFileChange(file, 'unlink'); // 文件已删,path 仍发原 jsonl 路径(客户端判据纯字符串)
       return { status: 200, body: { deleted: deletedJsonl } };
     };
-    const out = isSessionUuid(sid)
+    const out = isSessionIdShape(sid)
       ? await withSessionOp(file, 'delete', async () => runDelete())
       : await runDelete();
     if (out && out.ok === false && out.status === 503) {

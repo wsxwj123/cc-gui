@@ -9,6 +9,7 @@
 // 记录里的 cwd 会变,登记的基准不变。每条登记还带 realParentDir(备份时所在目录的真实路径)。
 // 本模块不读会话记录文件(调用方传入按分支读取那一遍解析好的记录,方案 1.12),不写日志(新日志的约束见方案 R12,由接口层记)。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { isSessionIdShape, cwdFromHead } from './session-reader.js';
@@ -139,8 +140,11 @@ export async function selectRewindCwd(records, messageUuid, { platform = process
   if (registration) {
     for (const [tp, entry] of registration) {
       if (path.isAbsolute(tp)) continue;
-      if (typeof entry.realParentDir !== 'string' || !path.isAbsolute(entry.realParentDir)) continue;
-      if (isWindowsNetworkPath(entry.realParentDir, platform)) continue;
+      if (typeof entry.realParentDir !== 'string' || !entry.realParentDir) continue;
+      if (isWindowsNetworkPath(entry.realParentDir, platform)) {
+        return { ok: false, status: 409, code: 'FILE_REWIND_CWD_MISMATCH', error: '工作目录与备份登记对不上' };
+      }
+      if (!path.isAbsolute(entry.realParentDir)) continue;
       relEntries.push({
         tp,
         expectRaw: fold(path.resolve(entry.realParentDir), platform),
@@ -162,30 +166,70 @@ export async function selectRewindCwd(records, messageUuid, { platform = process
   return { ok: false, status: 409, code: 'FILE_REWIND_CWD_MISMATCH', error: '工作目录与备份登记对不上' };
 }
 
-// r268 (R228-10): 从 worktree-state 记录收集同仓库下合法的 worktree 根目录（拒绝逃出仓库根的伪造路径）。
-async function worktreeRootsOf(records, headCwd, platform) {
+// 向上查找包含 .git 的最近目录（git 仓库根）；找不到返回 null。
+async function findGitTop(startDir) {
+  let cur = startDir;
+  while (true) {
+    try {
+      await fs.promises.lstat(path.join(cur, '.git'));
+      return cur;
+    } catch {}
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+// r268 (R228-10): 从 worktree-state 记录收集同仓库下合法的 worktree 根目录（拒绝伪造根/家目录与逃逸路径）。
+async function worktreeRootsOf(records, headCwd, sessionId, platform) {
   const list = Array.isArray(records) ? records : [];
-  const realHead = fold(await realPathLoose(headCwd), platform);
+  const rawRealHead = await realPathLoose(headCwd);
+  const realHead = fold(rawRealHead, platform);
+  const gitTop = await findGitTop(rawRealHead);
+  const realGitTop = gitTop ? fold(await realPathLoose(gitTop), platform) : null;
+  const homeDir = os.homedir();
+  const realHome = (typeof homeDir === 'string' && path.isAbsolute(homeDir))
+    ? fold(await realPathLoose(homeDir), platform)
+    : null;
+  const sidLower = typeof sessionId === 'string' ? sessionId.toLowerCase() : '';
   const roots = [];
   const seen = new Set([realHead]);
   for (const r of list) {
     if (!isObj(r) || r.type !== 'worktree-state' || !isObj(r.worktreeSession)) continue;
     const ws = r.worktreeSession;
+    if (ws.sessionId !== undefined && ws.sessionId !== null && ws.sessionId !== '') {
+      if (typeof ws.sessionId !== 'string' || ws.sessionId.toLowerCase() !== sidLower) continue;
+    }
     const wtPath = typeof ws.worktreePath === 'string' ? ws.worktreePath : '';
     const base = (typeof ws.originalCwd === 'string' && ws.originalCwd)
       ? ws.originalCwd
       : (typeof ws.extensionRoot === 'string' ? ws.extensionRoot : '');
     if (!wtPath || !path.isAbsolute(wtPath) || isWindowsNetworkPath(wtPath, platform)) continue;
     if (!base || !path.isAbsolute(base) || isWindowsNetworkPath(base, platform)) continue;
-    const realBase = fold(await realPathLoose(base), platform);
-    if (realHead !== realBase && !insideDir(realBase, realHead)) continue;
+    const rawRealBase = await realPathLoose(base);
+    if (path.dirname(rawRealBase) === rawRealBase) continue; // 拒绝文件系统根
+    const realBase = fold(rawRealBase, platform);
+    if (realGitTop !== null) {
+      if (realBase !== realGitTop) continue;
+    } else {
+      if (realHead !== realBase && !insideDir(realBase, realHead)) continue;
+      if (realHome && (realBase === realHome || insideDir(realBase, realHome))) continue;
+    }
     if (ws.preEnterOriginalCwd !== undefined && ws.preEnterOriginalCwd !== null && ws.preEnterOriginalCwd !== '') {
       if (typeof ws.preEnterOriginalCwd !== 'string' || !path.isAbsolute(ws.preEnterOriginalCwd) || isWindowsNetworkPath(ws.preEnterOriginalCwd, platform)) continue;
       const realPre = fold(await realPathLoose(ws.preEnterOriginalCwd), platform);
       if (realPre !== realHead && realPre !== realBase && !insideDir(realBase, realPre)) continue;
     }
+    let wtStat;
+    try {
+      wtStat = await fs.promises.lstat(wtPath);
+    } catch {
+      continue;
+    }
+    if (wtStat.isSymbolicLink() || !wtStat.isDirectory()) continue;
     const realWt = fold(await realPathLoose(wtPath), platform);
-    if (!insideDir(realBase, realWt)) continue;
+    const wtContainer = fold(await realPathLoose(path.join(rawRealBase, '.claude', 'worktrees')), platform);
+    if (!insideDir(wtContainer, realWt)) continue;
     if (!seen.has(realWt)) {
       seen.add(realWt);
       roots.push(realWt);
@@ -231,7 +275,7 @@ export async function planFileRestore({ records, sessionId, messageUuid, file, c
   const wantReal = await realFileOf(file);
   const wantKey = fold(wantReal, platform);
   const realHead = fold(await realPathLoose(cwd), platform);
-  const allowedRoots = [realHead, ...(await worktreeRootsOf(records, cwd, platform))];
+  const allowedRoots = [realHead, ...(await worktreeRootsOf(records, cwd, sessionId, platform))];
   if (!allowedRoots.some((root) => insideDir(root, wantKey))) return { ...FILE_OUTSIDE_WORKSPACE };
   const registration = readFileHistory(records).get(messageUuid);
   if (!registration) return { ...FILE_BACKUP_MISSING };
@@ -444,6 +488,7 @@ export async function listOrphanNativeBackups({ configDir, registration = null, 
   let scanned = 0;
   for (const ent of histEntries) {
     const sid = ent.name;
+    if (sid !== sid.toLowerCase()) continue; // 跳过非小写目录名，避免区分大小写磁盘与删除接口 toLowerCase() 脱节
     if (!isSessionIdShape(sid)) continue;
     const dir = path.join(historyRoot, sid);
     let st;
