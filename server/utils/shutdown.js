@@ -5,6 +5,9 @@
 // 「结束子进程」任务须同步完成(返回值不等):它们之后紧接着就退出进程。
 
 export const RELEASE_DEADLINE_MS = 1500;
+// r263(R248-2):应用内重启(POST /api/restart)在 watchdog 模式下的专属退出码。
+// 守护脚本仅对退出码 75 或运行满 30s 复位退避,其余 <30s 退出(含 SIGTERM/SIGINT 的 0)均指数退避。
+export const RESTART_EXIT_CODE = 75;
 const PHASES = new Set(['release', 'kill']);
 const tasks = { release: [], kill: [] };
 let running = null; // 第一次 runShutdown 的 Promise;之后再调用都返回它

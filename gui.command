@@ -28,11 +28,11 @@ fi
 echo "[gui] starting (Ctrl-C twice to fully stop)…"
 # Open the default browser once on first start; flipped off for relaunches.
 export CGUI_OPEN_BROWSER=1
-# A server that dies within 30s with a non-zero code (port taken by another
-# program, startup crash) is retried with a doubling delay capped at 30s, so the
-# loop doesn't respawn it every second. A clean exit (code 0: the in-app
-# "restart" button, or the server shutting down on SIGTERM/SIGINT) or a server
-# that had been running for 30s+ resets it to 1s.
+# A server that exits within 30s with any code other than 75 (including 0,
+# e.g. port taken, startup crash, or repeated early SIGTERM/SIGINT) is retried
+# with a doubling delay capped at 30s, so the loop doesn't respawn it every
+# second. Only exit code 75 (the in-app "restart" button) or a server that had
+# been running for 30s+ resets delay to 1s.
 delay=1
 while true; do
   started=$SECONDS
@@ -40,7 +40,7 @@ while true; do
   code=$?
   ran=$((SECONDS - started))
   export CGUI_OPEN_BROWSER=0
-  if [ "$code" -ne 0 ] && [ "$ran" -lt 30 ]; then
+  if [ "$code" -ne 75 ] && [ "$ran" -lt 30 ]; then
     quick=1
   else
     quick=0

@@ -13,7 +13,7 @@ import fileRewindRoutes from './routes/file-rewind.js';
 import chatRoutes, { queueShutdownDeps } from './routes/chat.js';
 import { readCommands } from './services/native-catalog.js';
 import { releaseQueuedForShutdown, isQueueBodyPath, isChatBodyPath } from './routes/chat-queue.js';
-import { installShutdownSignals, registerShutdownTask, RELEASE_DEADLINE_MS } from './utils/shutdown.js';
+import { installShutdownSignals, registerShutdownTask, RELEASE_DEADLINE_MS, RESTART_EXIT_CODE } from './utils/shutdown.js';
 import processRoutes from './routes/processes.js';
 import settingsRoutes, { restoreOpenAIProvider, restoreAnthropicProvider, activeProviderModelMeta, ensureCustomProvidersMode, reapplyPromptCacheForActiveProvider, applyProviderModelSelection } from './routes/settings.js';
 import usageRoutes from './routes/usage.js';
@@ -460,15 +460,16 @@ app.get('/api/session-index/stats', (req, res) => {
   res.json(readSessionIndexStats());
 });
 
-// POST /api/restart — clean-exit so the gui.command watchdog relaunches with the
-// new config (e.g. after toggling LAN mode). Refuses when NOT under the watchdog
-// so a bare `node server/index.js` isn't silently killed (which would strand a
-// phone client with no way to bring it back).
+// POST /api/restart — exit with RESTART_EXIT_CODE (75) so the gui.command /
+// gui.bat watchdog relaunches immediately without backoff (e.g. after toggling
+// LAN mode). Refuses when NOT under the watchdog so a bare `node server/index.js`
+// isn't silently killed (which would strand a phone client with no way to bring it back).
 app.post('/api/restart', (req, res) => {
-  // watchdog(gui.command)启动:clean-exit,守护脚本拉起新进程读新配置。
+  // watchdog(gui.command / gui.bat)启动:以专属退出码 RESTART_EXIT_CODE(75)退出,
+  // 守护脚本据此识别为应用内重启并免退避立即拉起新进程读新配置。
   if (process.env.CGUI_WATCHDOG === '1') {
     res.json({ ok: true, restarting: true });
-    setTimeout(() => process.exit(0), 250);
+    setTimeout(() => process.exit(RESTART_EXIT_CODE), 250);
     return;
   }
   // Tauri 双击启动:无 watchdog,但能运行时 relisten 切换 host(局域网开关),不重启
