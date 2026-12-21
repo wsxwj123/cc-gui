@@ -301,4 +301,155 @@ test.describe('R252 右下角就地后台更新与面板解耦', () => {
     expect(dlCalls).toBe(1);
     await expect(btn).toContainText(/完成|已下载/, { timeout: 10_000 });
   });
+
+  test('T6: 重启前兜底核对 CLI 更新状态失败（500/超时）时拦截重启并提示稍后重试，恢复正常后允许重启', async ({ page }) => {
+    let statusMode = 'fail500';
+
+    routeHandler = (req, res) => {
+      if (req.url === '/api/version-check') {
+        sendJson(res, {
+          currentVersion: '0.2.482',
+          latestVersion: '9.9.9',
+          hasUpdate: true,
+          localBuild: false,
+          serverPlatform: 'darwin',
+          assets: [],
+        });
+        return true;
+      }
+      if (req.url === '/api/claude-version-check') {
+        sendJson(res, { currentVersion: '2.1.300', latestVersion: '2.1.300', hasUpdate: false, installed: true, method: 'native', path: '/usr/local/bin/claude', updateCommand: 'claude upgrade', updateChannel: 'native', crossChannel: false });
+        return true;
+      }
+      if (req.url === '/api/claude-update/status') {
+        if (statusMode === 'fail500') {
+          sendJson(res, { error: 'internal error' }, 500);
+          return true;
+        }
+        sendJson(res, { status: 'idle', running: false, log: [] });
+        return true;
+      }
+      return false;
+    };
+
+    await prepareCleanPage(page);
+    await page.addInitScript(() => {
+      const cbs = new Map();
+      let seq = 0;
+      window.__restartCalls = 0;
+      window.__TAURI_INTERNALS__ = {
+        transformCallback(cb) { seq += 1; cbs.set(seq, cb); return seq; },
+        unregisterCallback(id) { cbs.delete(id); },
+        async invoke(cmd, args) {
+          if (cmd === 'plugin:updater|check') {
+            return { rid: 101, currentVersion: '0.2.482', version: '9.9.9', date: '', body: '', rawJson: {} };
+          }
+          if (cmd === 'plugin:updater|download_and_install') {
+            return null;
+          }
+          if (cmd === 'restart_app') {
+            window.__restartCalls += 1;
+            return null;
+          }
+          return null;
+        },
+        convertFileSrc: (p) => p,
+        metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+      };
+    });
+
+    await page.goto('/');
+    const btn = page.getByTestId('corner-update-btn');
+    await expect(btn).toBeVisible({ timeout: 15_000 });
+
+    const fdaDismiss = page.getByRole('button', { name: '以后再说' });
+    if (await fdaDismiss.isVisible({ timeout: 1500 }).catch(() => false)) await fdaDismiss.click();
+    const laterBtn = page.getByRole('button', { name: '稍后' });
+    if (await laterBtn.isVisible({ timeout: 1500 }).catch(() => false)) await laterBtn.click();
+
+    // 触发自动更新直至进入 ready 态
+    await btn.click();
+    const pop = page.getByTestId('corner-update-popover');
+    await expect(pop).toBeVisible();
+    await pop.getByRole('button', { name: /自动更新并重启/ }).first().click();
+
+    const restartBtn = pop.getByRole('button', { name: /立即重启/ });
+    await expect(restartBtn).toBeVisible({ timeout: 10_000 });
+
+    // 状态接口返回 500 时点击立即重启：必须拦截，不得调用 restart_app，且弹出明确提示
+    await restartBtn.click();
+    const okBtn = page.getByRole('button', { name: '知道了' });
+    await expect(okBtn, '兜底核对失败时应弹窗提示用户而非静默放行重启').toBeVisible({ timeout: 5_000 });
+    expect(await page.evaluate(() => window.__restartCalls)).toBe(0);
+    await okBtn.click();
+
+    // 恢复状态接口为正常非运行态：再次点击立即重启应放行
+    statusMode = 'ok';
+    await restartBtn.click();
+    await expect.poll(() => page.evaluate(() => window.__restartCalls), { timeout: 5_000 }).toBe(1);
+  });
+
+  test('T7: 自动更新检查期间右下角按钮悬停提示明确单列“正在检查”状态', async ({ page }) => {
+    routeHandler = (req, res) => {
+      if (req.url === '/api/version-check') {
+        sendJson(res, {
+          currentVersion: '0.2.482',
+          latestVersion: '9.9.9',
+          hasUpdate: true,
+          localBuild: false,
+          serverPlatform: 'darwin',
+          assets: [],
+        });
+        return true;
+      }
+      if (req.url === '/api/claude-version-check') {
+        sendJson(res, { currentVersion: '2.1.300', latestVersion: '2.1.300', hasUpdate: false, installed: true, method: 'native', path: '/usr/local/bin/claude', updateCommand: 'claude upgrade', updateChannel: 'native', crossChannel: false });
+        return true;
+      }
+      if (req.url === '/api/claude-update/status') {
+        sendJson(res, { status: 'idle', running: false, log: [] });
+        return true;
+      }
+      return false;
+    };
+
+    await prepareCleanPage(page);
+    await page.addInitScript(() => {
+      const cbs = new Map();
+      let seq = 0;
+      window.__resolveCheck = null;
+      window.__TAURI_INTERNALS__ = {
+        transformCallback(cb) { seq += 1; cbs.set(seq, cb); return seq; },
+        unregisterCallback(id) { cbs.delete(id); },
+        async invoke(cmd) {
+          if (cmd === 'plugin:updater|check') {
+            return await new Promise((resolve) => { window.__resolveCheck = resolve; });
+          }
+          return null;
+        },
+        convertFileSrc: (p) => p,
+        metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+      };
+    });
+
+    await page.goto('/');
+    const btn = page.getByTestId('corner-update-btn');
+    await expect(btn).toBeVisible({ timeout: 15_000 });
+
+    const fdaDismiss = page.getByRole('button', { name: '以后再说' });
+    if (await fdaDismiss.isVisible({ timeout: 1500 }).catch(() => false)) await fdaDismiss.click();
+    const laterBtn = page.getByRole('button', { name: '稍后' });
+    if (await laterBtn.isVisible({ timeout: 1500 }).catch(() => false)) await laterBtn.click();
+
+    await btn.click();
+    const pop = page.getByTestId('corner-update-popover');
+    await expect(pop).toBeVisible();
+    await pop.getByRole('button', { name: /自动更新并重启/ }).first().click();
+
+    await expect(btn).toContainText('检查中', { timeout: 5_000 });
+    await expect(btn, '检查中状态悬停 title 应明确说明正在检查，不误显示有可用更新').toHaveAttribute('title', /正在检查/);
+    await expect(btn, '检查中状态 aria-label 应与 title 同步').toHaveAttribute('aria-label', /正在检查/);
+
+    await page.evaluate(() => window.__resolveCheck?.(null));
+  });
 });

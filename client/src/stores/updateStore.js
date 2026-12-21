@@ -411,22 +411,36 @@ export const useUpdateStore = create((set, get) => {
 
     restartGuiApp: async () => {
       const blockMsg = 'Claude Code 正在更新中，请等更新完成后再重启，避免中断导致 claude 路径失效。';
+      const failCheckMsg = '无法确认 Claude Code 更新状态，为避免中断可能正在进行的 CLI 更新，暂未自动重启。请稍后重试。';
       if (get().ccRunning) {
         await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
         return false;
       }
-      // r252:服务端兜底核查（防止断流放弃、刷新窗口或另一端发起 CLI 更新时误重启杀掉半截更新）。
+      // r252:服务端兜底核查（fail-closed：HTTP 非 ok、超时/网络异常或响应结构无效均不得放行重启，避免误杀半截 CLI 更新）。
+      let statusData = null;
+      let checkFailed = false;
       try {
         const opts = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
           ? { signal: AbortSignal.timeout(1500) }
           : undefined;
-        const d = await (await _adapters.fetch('/api/claude-update/status', opts)).json();
-        if (d?.running === true) {
-          get().reconcileCcUpdate();
-          await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
-          return false;
+        const res = await _adapters.fetch('/api/claude-update/status', opts);
+        if (!res || ('ok' in res && !res.ok)) {
+          checkFailed = true;
+        } else {
+          statusData = await res.json();
         }
-      } catch {}
+      } catch {
+        checkFailed = true;
+      }
+      if (checkFailed || !statusData || typeof statusData !== 'object' || typeof statusData.running !== 'boolean') {
+        await _adapters.confirmDialog(failCheckMsg, { confirmText: '知道了' });
+        return false;
+      }
+      if (statusData.running === true) {
+        get().reconcileCcUpdate();
+        await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
+        return false;
+      }
       try {
         await _adapters.invokeTauri('restart_app');
         return true;

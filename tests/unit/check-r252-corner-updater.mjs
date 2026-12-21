@@ -411,6 +411,81 @@ function makeControlledNdjsonResponse() {
   );
 }
 
+// ── 9. restartGuiApp 服务端 /status 核查失败 fail-closed ──────────────────
+{
+  const runCase = async (fetchImpl) => {
+    useUpdateStore.getState().resetForTests();
+    let restartCalls = 0;
+    const confirmMsgs = [];
+    setUpdateStoreAdapters({
+      reconnectBackoffMs: 0,
+      confirmDialog: async (msg, opts) => {
+        confirmMsgs.push({ msg, opts });
+        return true;
+      },
+      invokeTauri: async (cmd) => {
+        if (cmd === 'restart_app') restartCalls += 1;
+      },
+      fetch: fetchImpl,
+    });
+    const ok = await restartGuiApp();
+    return { ok, restartCalls, confirmMsgs };
+  };
+
+  // HTTP 500 → 拦截不调 restart_app、弹确认提示、返回 false
+  const c500 = await runCase(async (url) => {
+    assert.equal(url, '/api/claude-update/status');
+    return new Response(JSON.stringify({ error: 'internal error' }), {
+      status: 500,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+  assert.equal(c500.ok, false, 'REL483-6: /status 返回 HTTP 500 时不得放行重启');
+  assert.equal(c500.restartCalls, 0, 'REL483-6: HTTP 500 时不调用 restart_app');
+  assert.ok(
+    c500.confirmMsgs.some((c) => c.msg.includes('无法确认 Claude Code 更新状态') && c.opts?.confirmText === '知道了'),
+    'REL483-6: HTTP 500 时弹出明确确认提示',
+  );
+
+  // 网络错误/超时 → 拦截不调 restart_app、弹确认提示、返回 false
+  const cNetErr = await runCase(async () => {
+    throw new Error('The operation was aborted due to timeout');
+  });
+  assert.equal(cNetErr.ok, false, 'REL483-6: /status 超时或网络异常时不得放行重启');
+  assert.equal(cNetErr.restartCalls, 0, 'REL483-6: 网络异常时不调用 restart_app');
+  assert.ok(
+    cNetErr.confirmMsgs.some((c) => c.msg.includes('无法确认 Claude Code 更新状态') && c.opts?.confirmText === '知道了'),
+    'REL483-6: 网络异常时弹出明确确认提示',
+  );
+
+  // 异常响应结构（缺少布尔 running）→ 拦截不调 restart_app、返回 false
+  for (const badBody of [{}, { status: 'idle' }, { running: 'false' }, null]) {
+    const cBad = await runCase(async () => new Response(JSON.stringify(badBody), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+    assert.equal(cBad.ok, false, `REL483-6: 异常响应体 ${JSON.stringify(badBody)} 不得放行重启`);
+    assert.equal(cBad.restartCalls, 0, 'REL483-6: 异常响应体不调用 restart_app');
+    assert.ok(
+      cBad.confirmMsgs.some((c) => c.msg.includes('无法确认 Claude Code 更新状态')),
+      'REL483-6: 异常响应体弹出确认提示',
+    );
+  }
+
+  // 正常 { running: false }（标准 Response 与无 ok 字段简易 mock）→ 正常调用 restart_app 返回 true
+  const cOk = await runCase(async () => new Response(JSON.stringify({ status: 'idle', running: false }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  }));
+  assert.equal(cOk.ok, true, 'REL483-6: /status 返回 running:false 时允许重启');
+  assert.equal(cOk.restartCalls, 1, 'REL483-6: 允许重启时调用 1 次 restart_app');
+  assert.equal(cOk.confirmMsgs.length, 0, 'REL483-6: 允许重启时不弹出拦截提示');
+
+  const cLegacyMock = await runCase(async () => ({ json: async () => ({ running: false }) }));
+  assert.equal(cLegacyMock.ok, true, 'REL483-6: 兼容未设 ok 字段的简易 mock 返回 running:false');
+  assert.equal(cLegacyMock.restartCalls, 1, 'REL483-6: 兼容简易 mock 正常调用 restart_app');
+}
+
 // ── 5. 后端半装期路径保护（隔离 HOME + 空 PATH 子进程实测）────────────────
 async function probeBackend(mode) {
   const home = join(tmpdir(), `cgui-r252-unit-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
