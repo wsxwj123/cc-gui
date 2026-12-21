@@ -286,7 +286,8 @@ fn user_home_dir() -> Option<String> {
             return Some(p);
         }
         if let (Some(d), Some(p)) = (non_empty_env("HOMEDRIVE"), non_empty_env("HOMEPATH")) {
-            return Some(format!("{d}{p}"));
+            let needs_sep = !d.ends_with('\\') && !d.ends_with('/') && !p.starts_with('\\') && !p.starts_with('/');
+            return Some(if needs_sep { format!("{d}\\{p}") } else { format!("{d}{p}") });
         }
         non_empty_env("HOME")
     }

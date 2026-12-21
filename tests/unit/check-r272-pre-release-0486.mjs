@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { managedSettingsPath } from '../../server/utils/bg-hook-settings.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const read = (rel) => readFileSync(join(ROOT, rel), 'utf8');
+const read = (rel) => readFileSync(join(ROOT, rel), 'utf8').replace(/\r\n/g, '\n');
 
 let pass = 0;
 let fail = 0;
@@ -33,11 +33,14 @@ check('1. [必修-1] src-tauri/src/lib.rs 统一使用 user_home_dir()，Windows
   );
   const fnIdx = rs.indexOf('fn user_home_dir()');
   const fnEnd = rs.indexOf('\n}\n', fnIdx);
+  assert.ok(fnIdx >= 0 && fnEnd > fnIdx, '未能完整定位 user_home_dir() 函数体');
   const fnBody = rs.slice(fnIdx, fnEnd);
   assert.match(fnBody, /#\[cfg\(target_os = "windows"\)\]/, 'user_home_dir 须按 target_os = "windows" 分流');
   assert.match(fnBody, /non_empty_env\("USERPROFILE"\)/, 'Windows 分支须优先读非空 USERPROFILE');
   const grantIdx = rs.indexOf('fn cu_grant_token()');
-  const grantBody = rs.slice(grantIdx, rs.indexOf('\n}\n', grantIdx));
+  const grantEnd = rs.indexOf('\n}\n', grantIdx);
+  assert.ok(grantIdx >= 0 && grantEnd > grantIdx, '未能完整定位 cu_grant_token() 函数体');
+  const grantBody = rs.slice(grantIdx, grantEnd);
   assert.match(grantBody, /user_home_dir\(\)/, 'cu_grant_token 须走 user_home_dir()');
 });
 
