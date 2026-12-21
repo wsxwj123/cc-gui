@@ -14,14 +14,53 @@ import path from 'node:path';
 
 export async function readCapped(res, maxBytes = 1_000_000) {
   const len = Number(res.headers.get('content-length'));
-  if (Number.isFinite(len) && len > maxBytes) { await res.body?.cancel?.().catch(() => {}); return null; }
+  if (Number.isFinite(len) && len > maxBytes) {
+    try { await Promise.resolve(res.body?.cancel?.()).catch(() => {}); } catch {}
+    return null;
+  }
   if (!res.body) return '';
   let size = 0;
   const parts = [];
-  for await (const chunk of res.body) {
-    size += chunk.length;
-    if (size > maxBytes) return null; // 退出 for-await 会取消流,不会继续收
-    parts.push(chunk);
+  if (typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    let overflow = false;
+    let failed = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.from(value);
+        size += buf.length;
+        if (size > maxBytes) { overflow = true; return null; }
+        parts.push(buf);
+      }
+    } catch (err) {
+      failed = true;
+      throw err;
+    } finally {
+      if (overflow || failed) {
+        try { await Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+      }
+      try { reader.releaseLock(); } catch {}
+    }
+    return Buffer.concat(parts).toString('utf8');
+  }
+  let overflow = false;
+  let failed = false;
+  try {
+    for await (const chunk of res.body) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buf.length;
+      if (size > maxBytes) { overflow = true; return null; }
+      parts.push(buf);
+    }
+  } catch (err) {
+    failed = true;
+    throw err;
+  } finally {
+    if (overflow || failed) {
+      try { await Promise.resolve(res.body?.cancel?.()).catch(() => {}); } catch {}
+    }
   }
   return Buffer.concat(parts).toString('utf8');
 }
