@@ -14,11 +14,13 @@ export function notifyMcpjsonChanged(cwd) {
 export const MCPJSON_STATE_LABEL = { pending: '未批准', approved: '已批准', rejected: '已拒绝' };
 export const MCPJSON_VIA_LABEL = { user: '个人设置', project: '工作区共享设置', local: '工作区本地设置', 'root-local': '仓库根本地设置', legacy: '命令行配置' };
 export const MCPJSON_DECISION_LABEL = { approve: '批准', reject: '拒绝', revoke: '撤销' };
-/** 批准条目里的命令行:command 与 args 中的非空字符串用单个空格连接;缺失或畸形按无处理,没有时为空串。 */
+/** 批准条目里的命令行:command 与 args 中的非空字符串用单个空格连接;缺失时回落显示去空白后的 url;都没有时为空串。 */
 export function mcpjsonCommandLine(a) {
   const cmd = typeof a?.command === 'string' ? a.command.trim() : '';
   const args = Array.isArray(a?.args) ? a.args.filter((x) => typeof x === 'string' && x !== '') : [];
-  return [cmd, ...args].filter(Boolean).join(' ');
+  const line = [cmd, ...args].filter(Boolean).join(' ');
+  if (line) return line;
+  return typeof a?.url === 'string' ? a.url.trim() : '';
 }
 
 /** 各状态下的按钮;决定来自写入目标以外的位置时不给「撤销」(撤销只删写入目标里的记录)。 */
