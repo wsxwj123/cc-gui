@@ -288,7 +288,34 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.485">v0.2.485</a></b>(2026-12-22)· 修复 5 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.486">v0.2.486</a></b>(2026-12-22)· 修复 2 条 · 说明 1 条</summary>
+
+**修复**
+
+<details><summary>Windows 家目录对齐与 WebView2 缩放适配（r272）</summary>
+
+桌面端 Rust 侧统一按平台口径解析用户主目录（Windows 优先读取非空 `USERPROFILE` / `HOMEDRIVE+HOMEPATH`），避免配置了异值或空串 `HOME` 的 Windows 机器与后端路径失配触发窗口凭证门 403；工作区信任弹窗与右下角更新浮层统一改用 `--app-w` / `--app-h` 缩放不变量，防止 WebView2 高缩放下内容撑出视口；同步加固 Windows 进程启动时间 PowerShell 绝对路径与 `-ExecutionPolicy Bypass`、`ProgramFiles` 环境变量大小写回落、电脑操控运行时默认日志落盘 `server.log` 及会话分叉子进程 `windowsHide: true`。
+
+</details>
+
+<details><summary>多窗口观测同一会话防互踢修复（r273）</summary>
+
+同页活跃流释放通知携带释放窗格令牌，订阅方忽略自身窗格释放事件且仅在存在后台进程时唤醒接流，修复多标签页或桌面/手机同时打开同一运行中会话时接管闩锁被自清除导致的双端互踢。
+
+</details>
+
+**说明**
+
+<details><summary>Windows 平台真机验证边界</summary>
+
+自 `0.2.470` 起新增与重构的内置电脑操控驱动、后台代理权限钩子、工作区信任、远程控制、原生文件还原与权限判定等能力均已完成代码侧跨平台适配与单元测试，但尚未在 Windows 物理机完成全项真机实测（属实验性支持，欢迎反馈具体环境现象）；仓库内 `*.bat` 脚本按 CRLF 检出。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.485</b>(2026-12-22)· 修复 5 条</summary>
 
 **修复**
 
