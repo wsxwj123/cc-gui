@@ -27,10 +27,10 @@ if not exist "client\dist" (
 
 echo [gui] starting (close this window to stop)...
 set CGUI_OPEN_BROWSER=1
-REM A server that dies within 30s with a non-zero code (port taken by another
-REM program, startup crash) is retried with a doubling delay capped at 30s. A
-REM clean exit (code 0: the in-app "restart" button, or the server shutting
-REM down on Ctrl-C) or a server that had been running for 30s+ resets it to 1s.
+REM A server that exits within 30s with any code other than 75 (including 0,
+REM e.g. port taken, startup crash, or repeated early shutdown) is retried with
+REM a doubling delay capped at 30s. Only exit code 75 (the in-app "restart"
+REM button) or a server that had been running for 30s+ resets delay to 1s.
 REM Times come from node rather than the TIME variable, so the locale's time
 REM format doesn't matter; if they can't be read, wait 1s. The wait runs in
 REM node too: "timeout" fails at once when stdin is redirected (e.g. Git Bash).
@@ -46,7 +46,7 @@ set CGUI_OPEN_BROWSER=0
 set CGUI_RAN=?
 if defined CGUI_STARTED for /f %%r in ('node -p "Math.floor((Date.now()-process.argv[1])/1000)" %CGUI_STARTED%') do set CGUI_RAN=%%r
 set CGUI_QUICK=0
-if not "%CGUI_CODE%"=="0" if not "%CGUI_RAN%"=="?" if %CGUI_RAN% LSS 30 set CGUI_QUICK=1
+if not "%CGUI_CODE%"=="75" if not "%CGUI_RAN%"=="?" if %CGUI_RAN% LSS 30 set CGUI_QUICK=1
 if "%CGUI_QUICK%"=="0" set CGUI_DELAY=1
 echo [gui] server exited (code %CGUI_CODE% after %CGUI_RAN%s) - relaunching in %CGUI_DELAY%s...
 node -e "setTimeout(function(){},process.argv[1]*1000)" %CGUI_DELAY%
