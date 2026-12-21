@@ -26,9 +26,8 @@ export async function reloadApp(page) {
 
 /** 打开设置页「会话」tab(入口:面板坞 → 通用 → 「会话」,照 r151b 的 openSessionSettings)。 */
 export async function openSessionSettings(page) {
-  const toggle = page.locator('[data-testid="panel-dock-toggle"]');
   const gen = page.locator('[data-cgui="panel-dock"] button[title="通用"]').first();
-  if (!(await gen.isVisible().catch(() => false))) await toggle.click();
+  await expect(gen, '右侧常驻竖轨应有「通用」按钮').toBeVisible({ timeout: 10_000 });
   await gen.click();
   await page.getByRole('button', { name: '会话', exact: true }).first().click();
   // 前置自检:「会话」tab 里既有的跨会话消息区块出现了,才说明入口走对了(之后找不到静默超时下拉才是本轮功能缺失)

@@ -239,11 +239,6 @@ export async function ensureAtBottom(page, pane) {
 
 // ───────────── 分屏 ─────────────
 export async function setPaneCount(page, n) {
-  const probe = page.locator('[data-cgui="panel-dock"] button').filter({ hasText: /^通用$/ }).first();
-  if (!(await probe.isVisible().catch(() => false))) {
-    await page.locator('[data-testid="panel-dock-toggle"]').click({ force: true });
-    await sleep(600);
-  }
   await page.getByTestId('pane-count').first().click({ force: true });
   await sleep(400);
   await page.getByTestId(`pane-count-${n}`).first().click({ force: true });

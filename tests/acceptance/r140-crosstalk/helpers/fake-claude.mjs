@@ -78,7 +78,7 @@ async function round(userText) {
   append({ ...base(), type: 'user', uuid: crypto.randomUUID(), parentUuid: null, message: { role: 'user', content: userText } });
   out({ type: 'system', subtype: 'init', session_id: sid, cwd, model: MODEL, tools: [], mcp_servers: [], permissionMode: 'default', uuid: crypto.randomUUID() });
 
-  try { fs.unlinkSync(phaseFile('chunk')); fs.unlinkSync(phaseFile('done')); fs.unlinkSync(phaseFile('go')); } catch { /* 本来就没有 */ }
+  for (const s of ['chunk', 'done', 'go']) { try { fs.unlinkSync(phaseFile(s)); } catch { /* 本来就没有 */ } }
   say(live.chunk1(sid, userText));
   writePhase('phase', 'chunk1');
   await waitFor('chunk');                       // 切走/切回就发生在这段停住里

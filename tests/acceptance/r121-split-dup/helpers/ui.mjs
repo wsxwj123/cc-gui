@@ -194,14 +194,9 @@ async function markPane(page, n) {
 
 export const paneScope = markPane;
 
-/** 展开面板坞(幂等:坞已经开着就什么都不做,那颗按钮是开关,重复点会把坞关掉)。 */
+/** 确认右侧常驻竖轨可见（版式 C 已移除折叠面板坞）。 */
 export async function openPanelDock(page) {
-  const probe = page.locator('[data-cgui="panel-dock"] button').filter({ hasText: /^通用$/ }).first();
-  if (await probe.isVisible().catch(() => false)) return true;
-  const toggle = page.locator('[data-testid="panel-dock-toggle"]');
-  if (await toggle.count()) await toggle.click({ force: true }).catch(() => {});
-  await page.waitForTimeout(600);
-  return await probe.isVisible().catch(() => false);
+  return await page.locator('[data-cgui="panel-dock"] button[title="通用"]').first().isVisible().catch(() => false);
 }
 
 /**

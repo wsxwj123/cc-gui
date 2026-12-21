@@ -59,9 +59,8 @@ export function recordRequests(page, pathname) {
 
 /** 打开设置页「会话」分区(入口:面板坞 → 通用 → 「会话」)。 */
 export async function openSessionSettings(page) {
-  const toggle = page.locator('[data-testid="panel-dock-toggle"]');
   const gen = page.locator('[data-cgui="panel-dock"] button[title="通用"]').first();
-  if (!(await gen.isVisible().catch(() => false))) await toggle.click();
+  await expect(gen, '右侧常驻竖轨应有「通用」按钮').toBeVisible({ timeout: 10_000 });
   await gen.click();
   await page.getByRole('button', { name: '会话', exact: true }).first().click();
 }

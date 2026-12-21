@@ -33,10 +33,7 @@ test.describe('探路', () => {
     await page.waitForTimeout(800);
     for (let i = 0; i < 4; i += 1) for (const label of ['稍后', '以后再说', '已知晓']) { const b = page.locator('button').filter({ hasText: label }).last(); if (await b.isVisible().catch(() => false)) { await b.click({ force: true }).catch(() => {}); await page.waitForTimeout(150); } }
 
-    // 面板坞里的格子
-    const toggle = page.locator('[data-testid="panel-dock-toggle"]');
-    const probe = page.locator('[data-cgui="panel-dock"] button').filter({ hasText: /^通用$/ }).first();
-    if (!(await probe.isVisible().catch(() => false)) && await toggle.count()) { await toggle.click({ force: true }).catch(() => {}); await page.waitForTimeout(600); }
+    // 右侧常驻竖轨里的格子
     const labels = [...new Set((await page.locator('[data-cgui="panel-dock"] button').allInnerTexts()).map((s) => s.trim()).filter(Boolean))];
     dump('面板坞格子', labels);
 
@@ -113,9 +110,6 @@ test.describe('探路2', () => {
     await page.locator('[data-cgui="panel-dock"]').waitFor({ state: 'visible', timeout: 40_000 });
     await page.waitForTimeout(800);
     for (let i = 0; i < 4; i += 1) for (const label of ['稍后', '以后再说', '已知晓']) { const b = page.locator('button').filter({ hasText: label }).last(); if (await b.isVisible().catch(() => false)) { await b.click({ force: true }).catch(() => {}); await page.waitForTimeout(150); } }
-    const toggle = page.locator('[data-testid="panel-dock-toggle"]');
-    const probe = page.locator('[data-cgui="panel-dock"] button').filter({ hasText: /^通用$/ }).first();
-    if (!(await probe.isVisible().catch(() => false)) && await toggle.count()) { await toggle.click({ force: true }).catch(() => {}); await page.waitForTimeout(600); }
 
     // A) 技能面板 → 检查更新
     await page.locator('[data-cgui="panel-dock"] button[title^="Skill 市场"]').first().click({ force: true });

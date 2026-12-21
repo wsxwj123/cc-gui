@@ -65,7 +65,7 @@ const NAME = '发送时直接带上图片';
 /** 打开设置页(顶栏面板坞 →「通用」),返回顶部的搜索框。入口照 r151b / r151s 的写法。 */
 async function openSettings(page) {
   const gen = page.locator('[data-cgui="panel-dock"] button[title="通用"]').first();
-  if (!(await gen.isVisible().catch(() => false))) await page.locator('[data-testid="panel-dock-toggle"]').click();
+  await expect(gen, '右侧常驻竖轨应有「通用」按钮').toBeVisible({ timeout: 10_000 });
   await gen.click();
   const box = page.locator('input[data-testid="settings-search"], [data-testid="settings-search"] input, input[placeholder*="搜索设置"]').first();
   await expect(box, '设置页顶部应有搜索框「搜索设置…」').toBeVisible({ timeout: 15_000 });

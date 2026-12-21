@@ -163,10 +163,7 @@ export async function dismissCustomDialogs(page) {
 export const paneCountNow = (page) => page.locator('[data-testid="pane"]').count();
 export const paneAt = (page, i) => page.locator('[data-testid="pane"]').nth(i);
 export async function openDock(page) {
-  const probe = page.locator('[data-testid="pane-count"]').first();
-  if (await probe.isVisible().catch(() => false)) return;
-  await page.locator('[data-testid="panel-dock-toggle"]').click();
-  await expect(probe, '面板坞应展开').toBeVisible({ timeout: 5_000 });
+  await expect(page.locator('[data-testid="pane-count"]').first(), '顶栏分屏入口应可见').toBeVisible({ timeout: 5_000 });
 }
 export async function setPanes(page, n) {
   if ((await paneCountNow(page)) === n) return;

@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
+import { pretrustWorkspace } from '../../pretrust.mjs';
 
 export const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(HERE, '../../../..');
@@ -61,8 +62,7 @@ export const TID = {
   queueItemDelete: 'queue-item-delete',
   pane: 'pane',                         // 每个会话窗格;**判断有没有分屏就数它的个数**(≥2 即分屏)
   paneSplit: 'pane-split',              // 承载全部窗格的容器,**常驻**(单屏也在)——不能用它判断分屏
-  panelDockToggle: 'panel-dock-toggle', // 分屏第一步:展开顶栏的面板坞
-  paneCount: 'pane-count',              // 分屏第二步:坞内的分屏按钮(坞展开时才在 DOM 里)
+  paneCount: 'pane-count',              // 分屏按钮(版式 C 常驻顶栏)
   paneCountN: (n) => `pane-count-${n}`, // 分屏弹层里的数量选项 1..6;别靠数字文字定位
   // 会话行的操作菜单(两步入口)。按**功能名**拼接,不要照中文 label——
   // 置顶↔取消置顶、归档↔取消归档 这些文字会随状态翻转,照文字写必红。
@@ -207,6 +207,7 @@ async function launchOn(port) {
   fs.writeFileSync(path.join(home, '.claude-gui', 'prefs.json'),
     JSON.stringify({ releaseNotesSeen: appVersion }));
   fs.writeFileSync(path.join(home, '.claude-gui', 'permission-guide-shown.flag'), new Date().toISOString());
+  pretrustWorkspace(home, cwd);
 
   // PATH 上的假 claude:一个 shell 薄壳,转交给 fake-claude.mjs
   const shim = path.join(bin, 'claude');
@@ -521,11 +522,10 @@ export async function paneCount(page) {
 }
 
 /**
- * 开分屏。契约 §9.3 写明这是**两步入口**:
- *   panel-dock-toggle(展开面板坞) → pane-count(坞内的分屏按钮) → pane-count-<n>(弹层里的数量选项)
- * 之前只找第二步,坞没展开时那个按钮根本不在 DOM 里,所以怎么都找不到。
+ * 开分屏。版式 C 分屏按钮常驻顶栏:
+ *   pane-count(顶栏分屏按钮) → pane-count-<n>(弹层里的数量选项)
  *
- * 收尾判据也换了:数 [data-testid="pane"] 的个数 ≥ n。这条同时挡住一个"假绿"陷阱——
+ * 收尾判据:数 [data-testid="pane"] 的个数 ≥ n。这条同时挡住一个"假绿"陷阱——
  * 代码/预览停靠面板打开时分屏只渲染聚焦的那一个窗格,pane 只有 1 个;
  * 那种状态下测"A 窗格点按钮别发到 B"根本不是分屏场景,这里会直接红,而不是悄悄过。
  */
@@ -534,12 +534,10 @@ export async function splitPanes(page, n = 2) {
     const loc = page.getByTestId(tid);
     await loc.first().waitFor({ timeout: 8000 }).catch(() => {
       throw new Error(`分屏第「${what}」步够不到:找不到 [data-testid="${tid}"]。\n`
-        + '契约 §9.3 的两步入口:panel-dock-toggle → pane-count → pane-count-<n>。'
-        + '这三个锚都是本轮要补的既有控件,还没补时红属预期。');
+        + '入口:pane-count → pane-count-<n>。');
     });
     await loc.first().click({ timeout: 6000 });
   };
-  await step(TID.panelDockToggle, '展开面板坞');
   await step(TID.paneCount, '点分屏按钮');
   await step(TID.paneCountN(n), `选 ${n} 栏`);
   await expect.poll(() => paneCount(page), { timeout: 8000 }).toBeGreaterThanOrEqual(n);

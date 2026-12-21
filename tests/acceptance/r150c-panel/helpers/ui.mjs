@@ -15,12 +15,9 @@ export async function boot(page) {
   await expect(page.locator('[data-cgui="panel-dock"]')).toBeVisible({ timeout: 40_000 });
 }
 
-/** 展开面板坞(幂等)。 */
+/** 确认右侧常驻竖轨可见（版式 C 已移除折叠面板坞）。 */
 export async function openDock(page) {
-  const probe = page.locator('[data-testid="pane-count"]').first();
-  if (await probe.isVisible().catch(() => false)) return;
-  await page.locator('[data-testid="panel-dock-toggle"]').click();
-  await expect(probe, '面板坞应展开').toBeVisible({ timeout: 5_000 });
+  await expect(page.locator('[data-cgui="panel-dock"]').first(), '右侧常驻竖轨应可见').toBeVisible({ timeout: 5_000 });
 }
 
 /** 打开「工具」面板并切到指定页签('MCP 服务器' / '插件')。 */

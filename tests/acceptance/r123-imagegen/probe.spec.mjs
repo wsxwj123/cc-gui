@@ -53,8 +53,6 @@ test('探路 P2 界面:面板坞按钮 / 生图面板里的表单长什么样', 
     .map((el) => ({ text: (el.innerText || '').trim().slice(0, 16), title: el.getAttribute('title'), aria: el.getAttribute('aria-label'), testid: el.getAttribute('data-testid') }))
     .filter((b) => b.text || b.title || b.aria));
   console.log('[P2] 可见按钮 =', JSON.stringify(dock));
-  const toggle = page.locator('[data-testid="panel-dock-toggle"]').first();
-  if (await toggle.isVisible().catch(() => false)) { await toggle.click(); await page.waitForTimeout(400); }
   const dock2 = await page.evaluate(() => [...document.querySelectorAll('[data-cgui="panel-dock"] button')]
     .filter((el) => el.getClientRects().length).map((el) => ({ text: (el.innerText || el.getAttribute('title') || '').trim().slice(0, 14), title: el.getAttribute('title') })));
   console.log('[P2] 面板坞按钮 =', JSON.stringify(dock2));

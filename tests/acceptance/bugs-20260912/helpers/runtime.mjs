@@ -108,41 +108,23 @@ export async function openSession(page, marker) {
   await dismissOverlays(page);
 }
 
-// ───────────────────────── 顶栏面板坞（T2 的被测对象） ─────────────────────────
-// 坞的公开钩子：data-cgui="panel-dock"（坞容器）、data-testid="panel-dock-toggle"（坞按钮本身）。
-// 终端按钮不属于坞（坞 rail 明确排除它），所以"终端开着时坞按钮的身份"是 T2 的全部内容。
-export const dockToggle = (page) => page.locator('[data-cgui="panel-dock"] [data-testid="panel-dock-toggle"]');
-/** 顶栏常驻「终端」开关（可访问名就叫"终端"，与坞 rail 内按钮不重名）。 */
+// ───────────────────────── 右侧常驻竖轨（data-cgui="panel-dock"） ─────────────────────────
+/** 右侧常驻竖轨里的「终端」开关（可访问名就叫"终端"）。 */
 export const terminalToggle = (page) => page.getByRole('button', { name: '终端', exact: true }).first();
 
-/** 坞按钮当前身份：可访问名里的文字、title、是否点亮、图标是哪一枚。 */
-export async function dockIdentity(page) {
-  const toggle = dockToggle(page);
-  await expect(toggle).toBeVisible();
-  return await toggle.evaluate((el) => {
-    const svg = el.querySelector('svg');
-    return {
-      text: (el.textContent || '').trim(),
-      title: el.getAttribute('title') || '',
-      classes: el.className || '',
-      iconClass: svg ? (svg.getAttribute('class') || '') : '',
-      iconPath: svg ? Array.from(svg.querySelectorAll('path,rect,line,circle,polyline')).map((n) => n.getAttribute('d') || n.getAttribute('points') || n.tagName).join('|').slice(0, 200) : '',
-    };
-  });
-}
-
-/** 展开面板坞 rail（幂等：已展开时 rail 已经可见）。 */
+/** 等待右侧常驻竖轨可见（版式 C 已移除折叠式面板坞，竖轨常驻）。 */
 export async function openDockRail(page) {
-  if (await page.locator('span.cgui-dock-rail').first().isVisible().catch(() => false)) return;
-  await clickThroughOverlays(page, dockToggle(page));
-  await expect(page.locator('span.cgui-dock-rail').first()).toBeVisible();
+  await expect(page.locator('[data-cgui="panel-dock"]').first()).toBeVisible({ timeout: 20_000 });
 }
 
-/** 点 rail 里某个面板按钮（按公开文案，如 文件 / 生图 / 通用 / 终端以外）。 */
+/** 点右侧常驻竖轨里某个面板按钮（按公开文案，如 文件 / 生图 / 通用）。 */
 export async function openPanel(page, label) {
   await openDockRail(page);
-  const rail = page.locator('span.cgui-dock-rail').first();
-  const button = rail.getByRole('button', { name: new RegExp(`^${escapeRegExp(label)}$`) }).first();
+  const dock = page.locator('[data-cgui="panel-dock"]').first();
+  const button = (label === '通用'
+    ? dock.locator('button[title="通用"]')
+    : dock.getByRole('button', { name: new RegExp(`^${escapeRegExp(label)}$`) })
+  ).first();
   await expect(button).toBeVisible({ timeout: 10_000 });
   await clickThroughOverlays(page, button);
 }

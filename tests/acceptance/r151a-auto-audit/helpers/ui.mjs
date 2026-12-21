@@ -124,9 +124,8 @@ export const readLocal = (page, key) => page.evaluate((k) => localStorage.getIte
 export async function openPermissionSettings(page) {
   const section = page.locator('#set-permissions');
   if (await section.isVisible().catch(() => false)) return;
-  const toggle = page.locator('[data-testid="panel-dock-toggle"]');
   const gen = page.locator('[data-cgui="panel-dock"] button[title="通用"]').first();
-  if (!(await gen.isVisible().catch(() => false))) await toggle.click();
+  await expect(gen, '右侧常驻竖轨应有「通用」按钮').toBeVisible({ timeout: 10_000 });
   await gen.click();
   await page.getByRole('button', { name: '权限', exact: true }).first().click();
   await expect(section, '设置 → 权限 分区应打开').toBeVisible({ timeout: 10_000 });

@@ -1,5 +1,5 @@
 // r249b 界面操作层:只用页面可见文字、aria / title 与已有套件用过的固定挂点
-// (panel-dock、project-selector、pane、pane-count、panel-dock-toggle、搜索工作区框),不导入产品代码。
+// (panel-dock、project-selector、pane、pane-count、搜索工作区框),不导入产品代码。
 import { expect } from '@playwright/test';
 import { sleep } from './env.mjs';
 
@@ -44,10 +44,8 @@ export async function openSessionBySearch(page, mark) {
 export const paneAt = (page, i) => page.locator('[data-testid="pane"]').nth(i);
 const paneCountNow = (page) => page.locator('[data-testid="pane"]').count();
 export async function openDock(page) {
-  const probe = page.locator('[data-testid="pane-count"]').first();
-  if (await probe.isVisible().catch(() => false)) return;
-  await page.locator('[data-testid="panel-dock-toggle"]').click();
-  await expect(probe, '面板坞应展开').toBeVisible({ timeout: 5_000 });
+  await expect(page.locator('[data-cgui="panel-dock"]').first(), '右侧常驻竖轨应可见').toBeVisible({ timeout: 5_000 });
+  await expect(page.locator('[data-testid="pane-count"]').first(), '顶栏分屏入口应可见').toBeVisible({ timeout: 5_000 });
 }
 export async function setPanes(page, n) {
   if ((await paneCountNow(page)) === n) return;

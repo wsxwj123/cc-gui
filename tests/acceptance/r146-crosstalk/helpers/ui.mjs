@@ -365,12 +365,9 @@ export const paneAt = (page, i) => page.locator('[data-testid="pane"]').nth(i);
 export const paneOwners = (page) => page.evaluate(() =>
   [...document.querySelectorAll('[data-testid="pane"]')].map((p) => p.getAttribute('data-owner-key') || ''));
 
-/** 展开面板坞(幂等)。 */
+/** 确认顶栏分屏入口可见（版式 C 已移除折叠面板坞）。 */
 export async function openDock(page) {
-  const probe = page.locator('[data-testid="pane-count"]').first();
-  if (await probe.isVisible().catch(() => false)) return;
-  await page.locator('[data-testid="panel-dock-toggle"]').click();
-  await expect(probe, '面板坞应展开').toBeVisible({ timeout: 5_000 });
+  await expect(page.locator('[data-testid="pane-count"]').first(), '顶栏分屏入口应可见').toBeVisible({ timeout: 5_000 });
 }
 
 /** 把分屏数设成 n。 */

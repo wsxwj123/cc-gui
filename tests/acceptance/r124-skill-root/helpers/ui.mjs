@@ -48,13 +48,9 @@ export async function dismissOverlays(page, passes = 6) {
   }
 }
 
-/** 展开面板坞(幂等:已展开就不再点那颗开关)。 */
+/** 确认右侧常驻竖轨可见（版式 C 已移除折叠面板坞）。 */
 async function openDock(page) {
-  const probe = page.locator('[data-cgui="panel-dock"] button').filter({ hasText: /^通用$/ }).first();
-  if (await probe.isVisible().catch(() => false)) return;
-  const toggle = page.locator('[data-testid="panel-dock-toggle"]');
-  if (await toggle.count()) await toggle.click({ force: true }).catch(() => {});
-  await page.waitForTimeout(500);
+  await expect(page.locator('[data-cgui="panel-dock"] button[title="通用"]').first()).toBeVisible({ timeout: 10_000 });
 }
 
 export const market = (page) => page.getByTestId('ext-market');

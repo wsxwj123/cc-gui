@@ -57,7 +57,7 @@ test('B103 某个组件渲染抛异常：灰卡隔离 + 同消息其它内容照
   await expect(page.getByTestId(TID.failCard)).toBeVisible({ timeout: 20_000 });
   await expect(page.getByTestId(TID.failCard)).toContainText(COPY.renderFailed);
   await expect(page.getByText('消息里的其它正文'), '同一条消息的其它内容照常显示').toBeVisible();
-  await expect(page.locator('body')).toContainText('CC-GUI');            // 没白屏
+  await expect(page.locator('[data-cgui="panel-dock"]'), '宿主框架仍在，没白屏').toBeVisible();
 });
 
 test('B104 mermaid 语法错：显示 <pre> 源码 + 降级说明', async ({ page, app }) => {

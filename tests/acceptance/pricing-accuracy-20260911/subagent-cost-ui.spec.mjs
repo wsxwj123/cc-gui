@@ -250,16 +250,11 @@ async function expandToolGroupFor(page, anchor) {
   }
 }
 
-/** 顶栏 → 监控（Subagent 监控）。 */
+/** 右侧常驻竖轨 → 监控（Subagent 监控）。 */
 async function openMonitor(page) {
   await dismissOverlays(page);
-  if (!(await page.getByRole('button', { name: '监控', exact: true }).first().count())) {
-    await page.locator('[data-testid="panel-dock-toggle"]').first().click().catch(() => {});
-    await page.waitForTimeout(500);
-    await dismissOverlays(page);
-  }
   const monitor = page.getByRole('button', { name: '监控', exact: true }).first();
-  await expect(monitor, '顶栏必须有「监控」入口').toBeVisible({ timeout: 10_000 });
+  await expect(monitor, '右侧常驻竖轨必须有「监控」入口').toBeVisible({ timeout: 10_000 });
   await monitor.click();
   await expect(page.getByText('子代理 (', { exact: false }).first(), '监控面板必须渲染出「子代理 (N)」区').toBeVisible({ timeout: 10_000 });
 }

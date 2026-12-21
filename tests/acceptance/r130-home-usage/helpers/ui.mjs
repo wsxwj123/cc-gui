@@ -130,11 +130,7 @@ export { mondayIndex, today, dayAgo };
 /** 分屏数设成 n(INTERFACE §C:面板坞里的 pane-count → pane-count-n)。 */
 export async function setPaneCount(page, n) {
   const ctl = page.getByTestId('pane-count').first();
-  if (!(await ctl.isVisible().catch(() => false))) {
-    await page.locator('[data-testid="panel-dock-toggle"]').first().click({ force: true }).catch(() => {});
-    await page.waitForTimeout(400);
-  }
-  await expect(ctl, '面板坞里应有「分屏」入口 pane-count').toBeVisible({ timeout: 10_000 });
+  await expect(ctl, '顶栏应有「分屏」入口 pane-count').toBeVisible({ timeout: 10_000 });
   const opt = page.getByTestId(`pane-count-${n}`).first();
   if (!(await opt.isVisible().catch(() => false))) { await ctl.click({ force: true }); await page.waitForTimeout(300); }
   await expect(opt, `应能看到 pane-count-${n}`).toBeVisible({ timeout: 5000 });
@@ -144,8 +140,7 @@ export async function setPaneCount(page, n) {
 /** 打开顶栏「用量」面板(照 r122 openUsagePanel)。 */
 export async function openUsagePanel(page) {
   const btn = page.getByRole('button', { name: '用量', exact: true }).first();
-  if (!(await btn.isVisible().catch(() => false))) { await page.locator('[data-testid="panel-dock-toggle"]').first().click({ timeout: 8000 }); await page.waitForTimeout(400); }
-  await expect(btn, '顶栏面板坞里应当有「用量」').toBeVisible({ timeout: 10_000 });
+  await expect(btn, '右侧常驻竖轨里应当有「用量」').toBeVisible({ timeout: 10_000 });
   await btn.click({ timeout: 8000 });
   await expect(page.getByText('价格与来源').first(), '用量面板里应有「价格与来源」版块').toBeVisible({ timeout: 20_000 });
   await expect(page.getByRole('button', { name: '导出 CSV' }).first(), '用量面板的慢段应已挂载').toBeVisible({ timeout: 30_000 });
