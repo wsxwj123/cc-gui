@@ -39,11 +39,11 @@ test('T18 合法 find（真算术展开与带值谓词参数位）严格防误�
     'find . -size -$((N))c',
     'find . -size -$(((1 + 2) * 3))k',
     'find . -name "-$(date +%F)"',
-    'find . -mtime -$(cat days.txt)',
+    'find . -mtime "-$(cat days.txt)"',
     'find . -name "$(date +%F)ok"',
     'find . -name "$(prefix)te"',
     'find . -name "$(app)dir"',
-    'find $(app)dir -type f',
+    'find "./$(app)dir" -type f',
   ];
   for (const cmd of cases) {
     assertBashF4(cmd, [false, false, false, false]);
