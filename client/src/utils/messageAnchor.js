@@ -177,6 +177,12 @@ export function isLocallyWithdrawn(uuid) {
   return Boolean(uuid && deliveries.get(uuid)?.withdrawn);
 }
 
+/** 只读查询:这条消息是否已在本页面发起或完成撤回(含裁剪进行中的 pending 态,避免 409 竞态误报「已在别处回退」)。 */
+export function hasLocalWithdrawal(uuid) {
+  const entry = uuid ? deliveries.get(uuid) : null;
+  return Boolean(entry && (entry.withdrawn === true || entry.pending > 0));
+}
+
 /**
  * 交付门:发出 POST /api/chat 之前 await 它。返回 true = 照常发出;false = 已被回退撤回或兜底超时,不发。
  * 没登记过(或已注销)的编号立即返回 true;有撤回在等裁剪结果时等到 settle 或 timeoutMs 到期。

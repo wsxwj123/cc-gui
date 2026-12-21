@@ -199,7 +199,7 @@ import { localEntryVisible, makeClientTurnId, resolveStopOwner } from './utils/s
 import { localTurnTakenOver, makeTurnIdentityIndex } from './utils/turnIdentity.js';   // r141 渲染期身份闸门
 import { isInitBindingOrigin, isResetBindingOrigin, isCliNoContentPlaceholder, makeProviderModelGuard, paneMessagesOwned, lastRealModelMsg, resolveHistModel, resolveSelectorModel, resolveSendModel } from './utils/routing.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody, chatCwdFor, gateThirdPartyAuto } from './utils/chatRequest.js';
-import { isLocallyWithdrawn, newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
+import { hasLocalWithdrawal, isLocallyWithdrawn, newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
 import { promoteDraftArtifacts } from './utils/draftPromotion.js';
 import { migrateOptimisticGoalOwner, optimisticGoalForOwner, parseGoalCommand } from './utils/goal.js';
 import { approvedPlanItems, migrateSessionVisibilityOwner } from './utils/plan.js';
@@ -2498,6 +2498,7 @@ function HomeState({ tabIndex = 0 }) {
     }
     // r265(R247-2):提交成功后同步清空首页文字草稿与持久化附件(窗格随即切至新草稿卸载 HomeState),防止下次回到首页残留已发内容。
     try { localStorage.removeItem(HOME_DRAFT_STORAGE_KEY); } catch {}
+    setText(() => '');
     useStore.getState().setDraftAttachments(HOME_DRAFT_KEY, []);
     setRestoredOrphan(null);
   };
@@ -6284,8 +6285,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
           dropStashedUserBubble(sessionQueueKey, userMsgUuid);
         }
-        if (!isLocallyWithdrawn(userMessageUuid)) {
-          setProviderSwitchNotice({ text: '这条消息已在别处回退，没有发出。' });
+        if (!hasLocalWithdrawal(userMessageUuid) && paneStillOn(sessionQueueKey)) {
+          setProviderSwitchNotice({ text: '这条消息已在别处回退，没有发出。', ownerKey: sessionQueueKey });
         }
         return;
       }
