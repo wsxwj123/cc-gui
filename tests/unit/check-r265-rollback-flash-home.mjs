@@ -63,13 +63,13 @@ const appSrc = readFileSync(join(REPO, 'client/src/App.jsx'), 'utf8');
 
 // ── 3. R216-6: handleRollback 切走与 trimFollowupFailed 分支补清 stash ─────────
 {
-  const cut1 = appSrc.indexOf('if (!stillHere()) {', appSrc.indexOf('handleRollback'));
+  const cut1 = appSrc.indexOf('if (!stillHere()) {\n      // r182');
   assert.ok(cut1 > 0, '能定位 handleRollback !stillHere 分支');
   const block1 = appSrc.slice(cut1, cut1 + 900);
   assert.ok(block1.includes('dropUserStash('), 'R216-6: !stillHere 分支须补调 dropUserStash');
   assert.ok(block1.includes('dropStashedLocalNotices('), 'R216-6: !stillHere 分支须补调 dropStashedLocalNotices');
 
-  const cut2 = appSrc.indexOf('if (trimFollowupFailed) {', cut1 + 900);
+  const cut2 = appSrc.indexOf('if (trimFollowupFailed) {\n', cut1);
   assert.ok(cut2 > cut1, '能定位 trimFollowupFailed 分支');
   const block2 = appSrc.slice(cut2, cut2 + 900);
   assert.ok(block2.includes('dropUserStash('), 'R216-6: trimFollowupFailed 分支须补调 dropUserStash');

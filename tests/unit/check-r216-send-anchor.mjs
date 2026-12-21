@@ -76,11 +76,12 @@ const dropComments = (s) => s.split('\n').filter((l) => !/^\s*\/\//.test(l)).joi
   ok(!dropComments(H.slice(iGate + GATE.length, at(POST))).includes('await '), '放行后到 fetch 之间没有等待(同一段同步代码)');
   eq(H.split('waitDeliveryGate(').length - 1, 1, '只有一道门');
 
-  // 409 CHAT_MESSAGE_WITHDRAWN:紧跟读应答之后 return(在退回重排、抛错之前),走既有 finally
-  const W409 = "if (res.status === 409 && respJson.code === 'CHAT_MESSAGE_WITHDRAWN') return;";
+  // 409 CHAT_MESSAGE_WITHDRAWN:紧跟读应答之后清理并 return(在退回重排、抛错之前),走既有 finally
+  const W409 = "if (res.status === 409 && respJson.code === 'CHAT_MESSAGE_WITHDRAWN') {";
   const iW = at(W409);
   const iResp = at('const respJson = await res.json();', at(POST));
   ok(iW > iResp && iW - iResp < 300, '409 CHAT_MESSAGE_WITHDRAWN 紧跟在读应答之后');
+  ok(H.slice(iW, iW + 500).includes('return;'), '409 CHAT_MESSAGE_WITHDRAWN 分支须提前 return');
   for (const later of ["if (res.status === 409 && respJson.code === 'CHAT_SESSION_BUSY') {", 'requeueMessageFront(', "} else if (!res.ok || !respJson.pid) throw new Error(", 'pid = respJson.pid;']) {
     ok(at(later, iResp) > iW, `静默收尾在「${later}」之前`);
   }
