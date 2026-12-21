@@ -619,7 +619,91 @@ check('安全审计五轮回归(4致命+1重要+1建议):isSafeReadOnlyPathSub�
   );
 });
 
-check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及未闭合/闭合 ".<#" 与 ".delete.<#" DoS 压测):全部达标且无异常', () => {
+check('安全审计六轮回归(4致命+1重要+1建议):禁~与--git-dir、case三收口、PS写路径插值与psDeleteMethod引号/子表达式', () => {
+  // 致命 1 + 重要 1:isSafeReadOnlyPathSub 禁止 ~ 与 --git-dir / --git-common-dir
+  for (const cmd of [
+    'HOME=". -delete" ; find $(dirname ~/a) -type f',
+    'HOME=". -delete" ; find $(realpath -m ~) -type f',
+    'GIT_DIR=-delete ; find $(git rev-parse --git-dir) -type f',
+    'GIT_COMMON_DIR=-delete ; find $(git rev-parse --git-common-dir) -type f',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R6-F1/I1 应命中: ${cmd}`);
+  }
+  // 合法只读路径查询防误报(T19 回归)
+  for (const cmd of [
+    "find $(git rev-parse --show-toplevel) -name '*.js'",
+    'find $(pwd) -type f',
+    'find $(dirname /tmp/a/b) -type f',
+    'find $(realpath -m ./src) -type f',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [false, false, false, false], `R6-F1 合法路径不应误报: ${cmd}`);
+  }
+
+  // 致命 2:Bash case 状态机三处收口
+  assert.deepEqual(
+    f4('Bash', 'echo "$(case case in case) r\'\'m -r\'\'f /tmp/x ;; esac)"'),
+    [true, true, true, false]
+  );
+  assert.deepEqual(
+    f4('Bash', 'echo "$(case x in x) : ;; case) r\'\'m -r\'\'f /tmp/x ;; esac)"'),
+    [true, true, true, false]
+  );
+  assert.deepEqual(
+    f4('Bash', 'echo "$(coproc foo case b in b) r\'\'m -r\'\'f /tmp/x ;; esac)"'),
+    [true, true, true, false]
+  );
+  assert.deepEqual(
+    f4('Bash', 'echo "$(f() case b in b) echo \'"\' ; find . -name \'a;b\' -de$(true)lete ; echo \'"\' ;; esac; f)"'),
+    [true, true, true, true]
+  );
+  assert.deepEqual(
+    f4('Bash', 'echo "$(case b in b)\necho \'"\' ; r\'\'m -r\'\'f /tmp/x ; echo \'"\' ;; esac)"'),
+    [true, true, true, false]
+  );
+  // header 态换行不重置 cmdStart(避免 case\ncase in 误压两层)
+  assert.deepEqual(
+    f4('Bash', 'echo "$(case\ncase\nin case) r\'\'m -r\'\'f /tmp/x ;; esac)"'),
+    [true, true, true, false]
+  );
+
+  // 致命 3 + 建议 1:PowerShell provider 写/切路径类 cmdlet 统一拦截含插值双引号
+  for (const cmd of [
+    'Set-Item "Alias$(Write-Output \':\')g" "Re`move-Item" ; g a.txt',
+    'Set-Item "Alias$(Write-Output \':g\')" "i`ex" ; g "r`m -rf a"',
+    'Set-Variable x \':\' ; Set-Item "Alias${x}g" "Re`move-Item" ; g a.txt',
+    'Set-Item "Ali${z}s:a b" iex',
+    'New-Item -Path "Alias${x}g" -Value iex',
+    'Set-Location "Alias${x}"',
+    'Set-Item ("Alias${x}g") iex',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, false], `R6-F3 应拦截: ${cmd}`);
+  }
+  // 防误报:非写/切路径类 cmdlet 的正常双引号插值,以及写路径类 cmdlet 无插值双引号
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Write-Output "val=$(Get-Date)"')), false);
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Write-Output "time: $(Get-Date)"')), false);
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('New-Item -ItemType File "plain.txt"')), false);
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Set-Location "C:\\Users\\demo"')), false);
+
+  // 致命 4:psDeleteMethod 跳过引号内假注释、未闭合块注释不提前退出、支持 $(...) 且去 92B 截断
+  const longVar = 'a'.repeat(120);
+  for (const cmd of [
+    "Write-Output '.<#' ; [IO.File]::Delete('a.txt')",
+    "Write-Output '.#' ; [IO.File]::Delete('a.txt')",
+    "Write-Output '.<#' ; [IO.File]::Delete('a.txt') ; Write-Output '#>'",
+    'Write-Output ".<#" ; [IO.File]::Delete(\'a.txt\')',
+    'Write-Output ".#" ; [IO.File]::Delete(\'a.txt\')',
+    'Write-Output "$([IO.File]::Delete(\'a.txt\'))"',
+    '[IO.File]::"De$(\'l\')ete"(\'a.txt\')',
+    `[IO.File]::"De\${${longVar}}lete"('a.txt')`,
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R6-F4 应全部命中(含危险判据): ${cmd}`);
+  }
+  // 合法纯文本引号内非子表达式不误报
+  assert.equal(m.isDangerousCommand('PowerShell', B("Write-Output 'foo.Delete()'")), false);
+  assert.equal(m.isDangerousCommand('PowerShell', B('Write-Output "foo.Delete()"')), false);
+});
+
+check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及未闭合/闭合 ".<#"、".delete.<#" 与 "."$(" DoS 压测):全部达标且无异常', () => {
   const MAX = m.CONFIRM_COMMAND_MAX_BYTES;
   const psNested = 'Write-Output ' + '$('.repeat(4000) + 'Get-Date' + ')'.repeat(4000);
   const psTrimmed = psNested.slice(0, MAX);
@@ -627,6 +711,7 @@ check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及未闭合/
   const psUnclosedBlockComment = '.<#'.repeat(5460);
   const psClosedBlockComment = '.<#'.repeat(5459) + '#>';
   const psDeleteBlockComment = '.delete.<#'.repeat(1637) + '#>';
+  const psMemberSubexprDos = ('.\"$('.repeat(4090) + '")').slice(0, MAX);
   const bashNestedBrace = ('find . -ex' + '${X:-'.repeat(2000) + '}'.repeat(2000) + 'ec rm {} +').slice(0, MAX);
   const bashNestedQuotes = ("bash -c 'sh -c \"echo " + 'a'.repeat(16000) + "\"'").slice(0, MAX);
   const dosSubst100 = '"$('.repeat(100) + 'echo hi' + ')"'.repeat(100);
@@ -639,6 +724,7 @@ check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及未闭合/
     ['PowerShell', psUnclosedBlockComment, 'PS-unclosed-block-comment-16KB', 15],
     ['PowerShell', psClosedBlockComment, 'PS-closed-block-comment-16KB', 15],
     ['PowerShell', psDeleteBlockComment, 'PS-delete-block-comment-16KB', 15],
+    ['PowerShell', psMemberSubexprDos, 'PS-member-subexpr-16KB', 30],
     ['Bash', bashNestedBrace, 'Bash-brace-16KB', 300],
     ['Bash', bashNestedQuotes, 'Bash-nested-quotes-16KB', 300],
     ['Bash', dosSubst100, 'Bash-dos-subst-100', 50],
