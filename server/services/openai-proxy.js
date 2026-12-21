@@ -484,11 +484,19 @@ export async function probeUpstreamAuth(url, headers, model) {
     const chunks = []; let total = 0;
     if (r.body) {
       const reader = r.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(Buffer.from(value)); total += value.byteLength;
-        if (total >= AUTH_PROBE_MAX_BYTES) { await reader.cancel().catch(() => {}); break; }
+      let doneAll = false;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) { doneAll = true; break; }
+          chunks.push(Buffer.from(value)); total += value.byteLength;
+          if (total >= AUTH_PROBE_MAX_BYTES) break;
+        }
+      } finally {
+        if (!doneAll) {
+          try { await Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+        }
+        try { reader.releaseLock(); } catch {}
       }
     }
     // 单块可能超过上限,拼接后再截断。

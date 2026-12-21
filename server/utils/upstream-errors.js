@@ -629,9 +629,10 @@ export function hasSecretInText(text, secretsOrMatcher) {
 
 // 供流式滑窗复用完整的 Stage 2 / 3a / 3b / 4 归一化(JSON/%XX 解码 + 双次 ANSI 剥离 + 零宽控制符 + HTML 标签 + 去空白)
 // keepPayloads=true 时保留 OSC/DCS/SOS/PM/APC 与 HTML 注释内部载荷文本;
-// escState({ inEscString: 0|1|2 }) 可跨片跟踪超长未闭合 OSC/DCS/SOS/PM/APC(仅 keepPayloads=false 时生效)
+// escState({ inEscString: 0|1|2, mode?: 'all'|'osc'|'dcs' }) 可跨片跟踪超长未闭合 OSC/DCS/SOS/PM/APC(仅 keepPayloads=false 时生效)
 function stripAnsiWithEscState(str, escState) {
   const len = str.length;
+  const trackMode = escState.mode || 'all';
   let out = '';
   let plainStart = 0;
   const flushPlain = (end) => { if (end > plainStart) out += str.slice(plainStart, end); };
@@ -678,9 +679,17 @@ function stripAnsiWithEscState(str, escState) {
           plainStart = i;
           continue;
         }
-        // 未闭合: 置跨片状态并跳过本片剩余载荷(不冲刷主可见轨道)
-        escState.inEscString = mode;
-        return out;
+        // 未闭合: 仅当前轨道关注的类别才置跨片锁状态, 防止未闭合 DCS 锁死 OSC 轨道(反之亦然)
+        const shouldLock = trackMode === 'all'
+          || (trackMode === 'osc' && mode === 1)
+          || (trackMode === 'dcs' && mode === 2);
+        if (shouldLock) {
+          escState.inEscString = mode;
+          return out;
+        }
+        i = bodyStart;
+        plainStart = i;
+        continue;
       }
       i = matchAnsiAt(str, i, { noOscTerm: false, noStTerm: false, sawStringSeq: false }, false);
       plainStart = i;
@@ -714,10 +723,12 @@ export function normalizeVisibleForScan(text, keepPayloads = false, escState = n
   return s;
 }
 
-function decodeJsonAndPercentOnly(t) {
+function decodeJsonAndPercentWithMap(t) {
   const len = t.length;
   const codes = new Uint16Array(len);
+  const starts = new Int32Array(len);
   let outLen = 0;
+  const push = (code, s) => { codes[outLen] = code; starts[outLen] = s; outLen++; };
   for (let i = 0; i < len;) {
     const c = t.charCodeAt(i);
     if (c === 0x5c && i + 1 < len) {
@@ -729,33 +740,33 @@ function decodeJsonAndPercentOnly(t) {
             && t.charCodeAt(i + 6) === 0x5c && t.charCodeAt(i + 7) === 0x75) {
             const cp2 = parseHex4(t, i + 8);
             if (cp2 >= 0xdc00 && cp2 <= 0xdfff) {
-              codes[outLen++] = cp1;
-              codes[outLen++] = cp2;
+              push(cp1, i);
+              push(cp2, i);
               i += 12;
               continue;
             }
           }
-          codes[outLen++] = cp1;
+          push(cp1, i);
           i += 6;
           continue;
         }
-      } else if (n === 0x2f) { codes[outLen++] = 0x2f; i += 2; continue; }
-      else if (n === 0x22) { codes[outLen++] = 0x22; i += 2; continue; }
-      else if (n === 0x5c) { codes[outLen++] = 0x5c; i += 2; continue; }
-      else if (n === 0x6e) { codes[outLen++] = 0x0a; i += 2; continue; }
-      else if (n === 0x72) { codes[outLen++] = 0x0d; i += 2; continue; }
-      else if (n === 0x74) { codes[outLen++] = 0x09; i += 2; continue; }
-      else if (n === 0x62) { codes[outLen++] = 0x08; i += 2; continue; }
-      else if (n === 0x66) { codes[outLen++] = 0x0c; i += 2; continue; }
+      } else if (n === 0x2f) { push(0x2f, i); i += 2; continue; }
+      else if (n === 0x22) { push(0x22, i); i += 2; continue; }
+      else if (n === 0x5c) { push(0x5c, i); i += 2; continue; }
+      else if (n === 0x6e) { push(0x0a, i); i += 2; continue; }
+      else if (n === 0x72) { push(0x0d, i); i += 2; continue; }
+      else if (n === 0x74) { push(0x09, i); i += 2; continue; }
+      else if (n === 0x62) { push(0x08, i); i += 2; continue; }
+      else if (n === 0x66) { push(0x0c, i); i += 2; continue; }
     }
     if (c === 0x25 && i + 2 < len) {
       const b1 = parseHex2(t, i + 1);
       if (b1 !== -1) {
-        if (b1 <= 0x7f) { codes[outLen++] = b1; i += 3; continue; }
+        if (b1 <= 0x7f) { push(b1, i); i += 3; continue; }
         if (b1 >= 0xc2 && b1 <= 0xdf && i + 5 < len && t.charCodeAt(i + 3) === 0x25) {
           const b2 = parseHex2(t, i + 4);
           if (b2 !== -1 && (b2 & 0xc0) === 0x80) {
-            codes[outLen++] = ((b1 & 0x1f) << 6) | (b2 & 0x3f);
+            push(((b1 & 0x1f) << 6) | (b2 & 0x3f), i);
             i += 6;
             continue;
           }
@@ -765,7 +776,7 @@ function decodeJsonAndPercentOnly(t) {
           const b3 = parseHex2(t, i + 7);
           if (b2 !== -1 && b3 !== -1 && (b2 & 0xc0) === 0x80 && (b3 & 0xc0) === 0x80
             && !(b1 === 0xe0 && b2 < 0xa0) && !(b1 === 0xed && b2 >= 0xa0)) {
-            codes[outLen++] = ((b1 & 0x0f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+            push(((b1 & 0x0f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f), i);
             i += 9;
             continue;
           }
@@ -778,23 +789,194 @@ function decodeJsonAndPercentOnly(t) {
             && (b2 & 0xc0) === 0x80 && (b3 & 0xc0) === 0x80 && (b4 & 0xc0) === 0x80
             && !(b1 === 0xf0 && b2 < 0x90) && !(b1 === 0xf4 && b2 > 0x8f)) {
             const cp = (((b1 & 0x07) << 18) | ((b2 & 0x3f) << 12) | ((b3 & 0x3f) << 6) | (b4 & 0x3f)) - 0x10000;
-            codes[outLen++] = 0xd800 + (cp >> 10);
-            codes[outLen++] = 0xdc00 + (cp & 0x3ff);
+            push(0xd800 + (cp >> 10), i);
+            push(0xdc00 + (cp & 0x3ff), i);
             i += 12;
             continue;
           }
         }
-        codes[outLen++] = t.charCodeAt(i);
-        codes[outLen++] = t.charCodeAt(i + 1);
-        codes[outLen++] = t.charCodeAt(i + 2);
+        push(t.charCodeAt(i), i);
+        push(t.charCodeAt(i + 1), i + 1);
+        push(t.charCodeAt(i + 2), i + 2);
         i += 3;
         continue;
       }
     }
-    codes[outLen++] = c;
+    push(c, i);
     i++;
   }
-  return uint16ToString(codes, outLen);
+  return { str: uint16ToString(codes, outLen), starts: starts.subarray(0, outLen) };
+}
+
+function decodeJsonAndPercentOnly(t) {
+  return decodeJsonAndPercentWithMap(t).str;
+}
+
+// 严格区分已闭合与未闭合 ANSI/C1 序列(与 matchAnsiAt 同源):
+// 已闭合返回闭合后下标; 未闭合返回 -1
+function matchClosedAnsiAt(str, i) {
+  const len = str.length;
+  const c = str.charCodeAt(i);
+  if (c === 0x1b) {
+    if (i + 1 >= len) return -1;
+    const c1 = str.charCodeAt(i + 1);
+    if (c1 === 0x5b) {
+      let j = i + 2;
+      while (j < len && str.charCodeAt(j) >= 0x30 && str.charCodeAt(j) <= 0x3f) j++;
+      while (j < len && str.charCodeAt(j) >= 0x20 && str.charCodeAt(j) <= 0x2f) j++;
+      return (j < len && str.charCodeAt(j) >= 0x40 && str.charCodeAt(j) <= 0x7e) ? j + 1 : -1;
+    }
+    if (c1 === 0x5d) {
+      for (let j = i + 2; j < len; j++) {
+        const cj = str.charCodeAt(j);
+        if (cj === 0x07 || cj === 0x9c) return j + 1;
+        if (cj === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) return j + 2;
+      }
+      return -1;
+    }
+    if (c1 === 0x50 || c1 === 0x58 || c1 === 0x5e || c1 === 0x5f) {
+      for (let j = i + 2; j < len; j++) {
+        const cj = str.charCodeAt(j);
+        if (cj === 0x9c) return j + 1;
+        if (cj === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) return j + 2;
+      }
+      return -1;
+    }
+    if (c1 >= 0x20 && c1 <= 0x2f) {
+      let j = i + 2;
+      while (j < len && str.charCodeAt(j) >= 0x20 && str.charCodeAt(j) <= 0x2f) j++;
+      return (j < len && str.charCodeAt(j) >= 0x30 && str.charCodeAt(j) <= 0x7e) ? j + 1 : -1;
+    }
+    if (c1 >= 0x30 && c1 <= 0x7e) return i + 2;
+    return i + 1;
+  }
+  if (c >= 0x80 && c <= 0x9f) {
+    if (c === 0x9b) {
+      let j = i + 1;
+      while (j < len && str.charCodeAt(j) >= 0x30 && str.charCodeAt(j) <= 0x3f) j++;
+      while (j < len && str.charCodeAt(j) >= 0x20 && str.charCodeAt(j) <= 0x2f) j++;
+      return (j < len && str.charCodeAt(j) >= 0x40 && str.charCodeAt(j) <= 0x7e) ? j + 1 : -1;
+    }
+    if (c === 0x9d) {
+      for (let j = i + 1; j < len; j++) {
+        const cj = str.charCodeAt(j);
+        if (cj === 0x07 || cj === 0x9c) return j + 1;
+        if (cj === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) return j + 2;
+      }
+      return -1;
+    }
+    if (c === 0x90 || c === 0x98 || c === 0x9e || c === 0x9f) {
+      for (let j = i + 1; j < len; j++) {
+        const cj = str.charCodeAt(j);
+        if (cj === 0x9c) return j + 1;
+        if (cj === 0x1b && j + 1 < len && str.charCodeAt(j + 1) === 0x5c) return j + 2;
+      }
+      return -1;
+    }
+    return i + 1;
+  }
+  return i + 1;
+}
+
+// 单一事实来源的同源保坐标流式尾部安全切点(五轮致命 2 + 建议 1):
+// 取末尾 <=windowBytes 切片, 先处理原始转义断口, 再经与 Stage 2/3a 同源的保坐标解码与零宽剥离,
+// 统一检测未闭合 <!-- / < / 7-bit ESC / 8-bit C1(含全部编码与零宽混排形态), 返回原始精确安全切点。
+export function findNormalizedTailSplit(text, windowBytes = 256) {
+  const s = typeof text === 'string' ? text : String(text ?? '');
+  const len = s.length;
+  if (len === 0) return 0;
+  const winStart = Math.max(0, len - windowBytes);
+  const tail = winStart === 0 ? s : s.slice(winStart);
+  const tLen = tail.length;
+  let cut = len;
+
+  // 1) 末尾残缺原始转义断口(\、\u、\uXXXX 代理对、半截 JSON ST \u001b\、%、%XX 多字节、半截 %1B%5)
+  const rawMin = Math.max(0, tLen - 16);
+  for (let i = rawMin; i < tLen; i++) {
+    const ch = tail.charCodeAt(i);
+    if (ch === 0x5c) {
+      const rem = tLen - i;
+      if (rem === 1) { cut = Math.min(cut, winStart + i); break; }
+      if (tail.charCodeAt(i + 1) === 0x75) {
+        if (rem < 6) { cut = Math.min(cut, winStart + i); break; }
+        const cp = parseHex4(tail, i + 2);
+        if (cp >= 0xd800 && cp <= 0xdbff && rem < 12) { cut = Math.min(cut, winStart + i); break; }
+        if (cp === 0x1b && rem === 7 && tail.charCodeAt(i + 6) === 0x5c) { cut = Math.min(cut, winStart + i); break; }
+        i += 5;
+      } else {
+        i += 1;
+      }
+    } else if (ch === 0x25) {
+      const rem = tLen - i;
+      if (rem < 3) { cut = Math.min(cut, winStart + i); break; }
+      const b1 = parseHex2(tail, i + 1);
+      if (b1 === -1) continue;
+      if (b1 === 0x1b && rem > 3 && rem < 6 && tail.charCodeAt(i + 3) === 0x25) {
+        cut = Math.min(cut, winStart + i);
+        break;
+      }
+      if (b1 >= 0xc2 && b1 <= 0xdf && rem < 6) { cut = Math.min(cut, winStart + i); break; }
+      if (b1 >= 0xe0 && b1 <= 0xef && rem < 9) { cut = Math.min(cut, winStart + i); break; }
+      if (b1 >= 0xf0 && b1 <= 0xf4 && rem < 12) { cut = Math.min(cut, winStart + i); break; }
+    }
+  }
+
+  // 2) 保坐标同源 JSON/%XX 解码
+  const dec = (tail.indexOf('\\') !== -1 || tail.indexOf('%') !== -1)
+    ? decodeJsonAndPercentWithMap(tail)
+    : null;
+  const decStr = dec ? dec.str : tail;
+  const decStarts = dec ? dec.starts : null;
+
+  // 3) 剥除零宽/非 ANSI 不可见字符(保留 0x07 BEL、0x1B ESC、0x80..0x9F C1 供 ANSI/C1 扫描)
+  const dLen = decStr.length;
+  const ansiCodes = new Uint16Array(dLen);
+  const ansiStarts = new Int32Array(dLen);
+  let ansiLen = 0;
+  for (let i = 0; i < dLen; i++) {
+    const c = decStr.charCodeAt(i);
+    if (c !== 0x07 && c !== 0x1b && !(c >= 0x80 && c <= 0x9f) && isStage3aStripChar(c)) continue;
+    ansiCodes[ansiLen] = c;
+    ansiStarts[ansiLen] = decStarts ? decStarts[i] : i;
+    ansiLen++;
+  }
+  const normAnsi = uint16ToString(ansiCodes, ansiLen);
+
+  // 4) 正向扫描 normAnsi 中 7-bit ESC 与 8-bit C1, 找最早未闭合起始; 同时剥离已闭合 ANSI 供 HTML 扫描
+  const htmlCodes = new Uint16Array(ansiLen);
+  const htmlStarts = new Int32Array(ansiLen);
+  let htmlLen = 0;
+  for (let i = 0; i < ansiLen;) {
+    const c = normAnsi.charCodeAt(i);
+    if (c === 0x1b || (c >= 0x80 && c <= 0x9f)) {
+      const endPos = matchClosedAnsiAt(normAnsi, i);
+      if (endPos === -1) {
+        // 最早未闭合 ANSI/C1 起始(同步覆盖前 200B 未闭合 \u001bP + 末尾半截 ST 与全部转义 C1/CSI 变体)
+        cut = Math.min(cut, winStart + ansiStarts[i]);
+        break;
+      }
+      i = endPos;
+      continue;
+    }
+    if (c === 0x07) { i++; continue; }
+    htmlCodes[htmlLen] = c;
+    htmlStarts[htmlLen] = ansiStarts[i];
+    htmlLen++;
+    i++;
+  }
+  const normHtml = uint16ToString(htmlCodes, htmlLen);
+
+  // 5) 在同源归一化串 normHtml 上统一扫描未闭合 <!-- 与未闭合 <
+  const lastCmt = normHtml.lastIndexOf('<!--');
+  if (lastCmt !== -1 && normHtml.indexOf('-->', lastCmt + 4) === -1) {
+    cut = Math.min(cut, winStart + htmlStarts[lastCmt]);
+  }
+  const lastLt = normHtml.lastIndexOf('<');
+  if (lastLt !== -1 && normHtml.indexOf('>', lastLt + 1) === -1) {
+    cut = Math.min(cut, winStart + htmlStarts[lastLt]);
+  }
+
+  return cut;
 }
 
 // 长度 >= 8 的凭证:任意连续 8 字片段(及经 4 阶段渐进流水线还原后的拆分/编码片段)都标记;4-7 字的短凭证整串匹配;

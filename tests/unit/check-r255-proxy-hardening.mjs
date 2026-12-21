@@ -1316,6 +1316,155 @@ process.on('unhandledRejection', (err) => unhandled.push(err));
     ok('W11-S1/S2 oversized EOF flush & escaped long CSI / half-ST cross-chunk');
   }
 
+  // (6l) W12 六轮安全审计终审收口回归(致命 1 拆分 OSC/DCS 状态轨 + 致命 2 同源归一化保坐标切点 + 建议 1/2/3)
+  {
+    const validHead = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"';
+    const p0 = KEY.slice(0, 7);
+    const p1 = KEY.slice(7, 14);
+    const p2 = KEY.slice(14, 21);
+    const p3 = KEY.slice(21);
+
+    // 致命 1: 未闭合 DCS (\u001bP + 300B) 锁死 mode:'all' 轨 + 后续跨片 >4096B OSC 冲刷轨 B/C → 独立 OSC 轨捕获(oversized & buffered)
+    {
+      const unclosedDcs = '\u001bP' + 'q'.repeat(300);
+      const oscFill = '\u001b]0;' + 'z'.repeat(4200);
+      // (a) oversized 路径
+      const chunksOver = [
+        validHead + 'a'.repeat(1100 * 1024) + unclosedDcs,
+        '\u0007' + p0 + oscFill,
+        '\u0007' + p1 + oscFill,
+        '\u0007' + p2 + oscFill,
+        '\u0007' + p3 + '"}}\n\n',
+      ];
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        for (const c of chunksOver) {
+          res.write(c);
+          await new Promise((r) => setTimeout(r, 4));
+        }
+        res.end();
+      };
+      const rOver = await postAn(true);
+      assert.equal(rOver.status, 200);
+      assert.ok(rOver.buf.toString('utf8').includes('event: error'), 'W12-F1 oversized 未闭合 DCS + 跨片 >4096B OSC 必须拦截');
+      noWindows(rOver.buf.toString('utf8').replace(/[^a-zA-Z0-9+/_=-]/g, ''), KEY, 'W12-F1 oversized');
+
+      // (b) 分片 bufferedHasSecret 路径
+      const bufPieces = [
+        '{"pad":"' + 'x'.repeat(20 * 1024) + unclosedDcs,
+        'y'.repeat(40 * 1024) + '\u0007' + p0 + oscFill,
+        '\u0007' + p1 + oscFill,
+        '\u0007' + p2 + oscFill,
+        '\u0007' + p3 + '"',
+      ];
+      handler = (req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json', 'transfer-encoding': 'chunked' });
+        let idx = 0;
+        const pump = () => {
+          if (idx >= bufPieces.length) { setTimeout(() => req.socket.destroy(), 15); return; }
+          res.write(bufPieces[idx++], () => setImmediate(pump));
+        };
+        pump();
+      };
+      const rBuf = await postAn(true);
+      assert.equal(rBuf.status, 502, 'W12-F1 buffered 未闭合 DCS + 跨片 >4096B OSC 必须拦截返回 502');
+      assert.equal(rBuf.retry, 'false');
+      noWindows(rBuf.buf.toString('utf8').replace(/[^a-zA-Z0-9+/_=-]/g, ''), KEY, 'W12-F1 buffered');
+    }
+    ok('W12-F1 isolated OSC/DCS tracks block unclosed DCS + >4096B OSC');
+
+    // 致命 2a: 编码/零宽混排未闭合 HTML 注释(无需 DCS)22 片冲刷
+    for (const [lbl, openMix] of [
+      ['<\\u0021-- <x>', '<\\u0021-- <x>' + 'z'.repeat(190)],
+      ['<\\u200b!-- <x>', '<\u200B!-- <x>' + 'z'.repeat(190)],
+      ['<!%2d- <x>', '<!%2d- <x>' + 'z'.repeat(190)],
+      ['\\u003c\\u200b!-- <x>', '\\u003c\\u200b!-- <x>' + 'z'.repeat(190)],
+    ]) {
+      const spanPad = '<span></span>'.repeat(300);
+      const chunk1 = validHead + 'a'.repeat(1100 * 1024) + p0 + spanPad + openMix;
+      const mid = [];
+      for (let i = 0; i < 21; i++) mid.push('-->' + spanPad + openMix);
+      mid.push('-->' + p1 + p2 + p3 + '"}}\n\n');
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(chunk1);
+        for (const m of mid) {
+          await new Promise((r) => setTimeout(r, 2));
+          res.write(m);
+        }
+        res.end();
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 200);
+      assert.ok(r.buf.toString('utf8').includes('event: error'), `W12-F2a ${lbl} 必须触发 fatal`);
+    }
+    ok('W12-F2a normalized tail split blocks mixed encoded/zwsp comments');
+
+    // 致命 2b: 未闭合 DCS + 转义态 8-bit OSC (\u009d0; / %C2%9D0;) 跨片 \u0007
+    for (const [lbl, osc8] of [
+      ['\\u009d0;', '\\u009d0;' + 'z'.repeat(200)],
+      ['%C2%9D0;', '%C2%9D0;' + 'z'.repeat(200)],
+    ]) {
+      const unclosedDcs = '\u001bP' + 'q'.repeat(300);
+      const chunk1 = validHead + 'a'.repeat(1100 * 1024) + unclosedDcs + p0 + osc8;
+      const mid = [];
+      for (let i = 0; i < 21; i++) mid.push('\u0007' + osc8);
+      mid.push('\u0007' + p1 + p2 + p3 + '"}}\n\n');
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(chunk1);
+        for (const m of mid) {
+          await new Promise((r) => setTimeout(r, 2));
+          res.write(m);
+        }
+        res.end();
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 200);
+      assert.ok(r.buf.toString('utf8').includes('event: error'), `W12-F2b ${lbl} 必须触发 fatal`);
+    }
+    ok('W12-F2b escaped 8-bit C1 OSC cross-chunk blocked');
+
+    // 建议 1 & 2: 前 200B 未闭合 \u001bP + 末尾半截 ST \u001b\、%1B%5B 双编码 CSI、以及 oversized EOF 先检后写不泄明文
+    {
+      const c1 = validHead + 'a'.repeat(1100 * 1024) + p0 + '\\u001bP' + 'z'.repeat(180) + '\\u001b\\';
+      const c2 = '\\' + '%1B%5B0;31;42;1;4';
+      const c3 = 'm' + p1 + p2 + p3 + '"}}\n\n';
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(c1);
+        await new Promise((r) => setTimeout(r, 4));
+        res.write(c2);
+        await new Promise((r) => setTimeout(r, 4));
+        res.end(c3);
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 200);
+      assert.ok(r.buf.toString('utf8').includes('event: error'), 'W12-S1 前 200B 未闭合 DCS + 半截 ST + %1B%5B 必须拦截');
+
+      // 建议 2: oversized EOF 末尾完整凭证明文(先检后写, 响应体不得出现明文凭证尾部!)
+      const eofC1 = validHead + 'a'.repeat(1100 * 1024);
+      const eofC2 = ' tail_secret_' + KEY; // <=4 KiB 留在 oversizedPendingParts 直到 EOF
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(eofC1);
+        await new Promise((r) => setTimeout(r, 10));
+        res.end(eofC2);
+      };
+      const rEof = await postAn(true);
+      const txtEof = rEof.buf.toString('utf8');
+      assert.equal(rEof.status, 200);
+      assert.ok(txtEof.includes('event: error'), 'W12-S2 oversized EOF 先检后写触发 fatal');
+      noWindows(txtEof, KEY, 'W12-S2 oversized EOF 绝不先写出明文凭证');
+    }
+    ok('W12-S1/S2 earliest unclosed DCS+half-ST, %1B%5B, and EOF check-before-write');
+  }
+
   await new Promise((r) => upstream.close(r));
 }
 
