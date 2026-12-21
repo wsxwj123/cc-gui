@@ -4635,6 +4635,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // expose `backgroundPid` so the composer can render the stop button + a
   // "正在继续工作…" indicator, matching how multi-terminal CLI sessions feel.
   const [backgroundPid, setBackgroundPid] = useState(null);
+  const backgroundPidRef = useRef(null);
+  backgroundPidRef.current = backgroundPid;
   // r151c:后台运行的回合身份(pid#turnEpoch,见 utils/reattach.js backgroundTurnKey)。只给 auto-reattach
   // 用:常驻进程上紧跟着开始的新回合 pid 不变,backgroundPid 的值不变 effect 就不重跑,靠它的变化重新接流。
   const [backgroundTurn, setBackgroundTurn] = useState(null);
@@ -8946,7 +8948,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const paneStreamWatchKey = selectedSession?.sessionId || sessionQueueKey;
   const paneStreamWatchKeyRef = useRef(paneStreamWatchKey);
   paneStreamWatchKeyRef.current = paneStreamWatchKey;
-  useEffect(() => subscribeActivePaneStreams((k) => {
+  // r273(修 r270 回归): 只响应同页「其他」窗格的流释放通知,且仅在自身确有 backgroundPid 等待接流时
+  // 才触发 attachRetryNonce;绝不可在自身被 takeover 收尾(此时 backgroundPid 仍为 null)时自唤醒
+  // effect 把刚落好的 takeover 闩锁冲清成 null,导致多窗口无限互踢。
+  useEffect(() => subscribeActivePaneStreams((k, releasedToken) => {
+    if (releasedToken === paneStreamTokenRef.current) return;
+    if (!backgroundPidRef.current) return;
     if (!k || k === paneStreamWatchKeyRef.current) setAttachRetryNonce((n) => n + 1);
   }), [paneStreamWatchKey]);
   useEffect(() => {
@@ -9092,8 +9099,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 都短暂挂着 listener」的竞态(双击 ESC 误停其它 pane 的根因之一)。
   const handleStopRef = useRef(handleStop);
   useEffect(() => { handleStopRef.current = handleStop; }, [handleStop]);
-  const backgroundPidRef = useRef(backgroundPid);
-  useEffect(() => { backgroundPidRef.current = backgroundPid; }, [backgroundPid]);
 
   // 空闲态双击 Esc 的副作用(判定在 utils/escAction.js,纯函数有单测)。
   // 被 Esc 清掉的输入文本记在这里:壳层没有输入框撤销栈,⌘Z 撤不回受控组件的 setText,

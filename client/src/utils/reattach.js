@@ -191,9 +191,9 @@ export function nextAttachTry(prev, pid, maxTries = 3) {
 const activePaneStreams = new Map(); // sessionKey → Map<paneToken, count>
 const activePaneStreamListeners = new Set();
 
-function notifyActivePaneStreamChange(sessionKey) {
+function notifyActivePaneStreamChange(sessionKey, releasedToken) {
   for (const fn of [...activePaneStreamListeners]) {
-    try { fn(sessionKey); } catch {}
+    try { fn(sessionKey, releasedToken); } catch {}
   }
 }
 
@@ -215,7 +215,7 @@ export function registerActivePaneStream(sessionKey, paneToken) {
     if (next > 0) cur.set(paneToken, next);
     else cur.delete(paneToken);
     if (cur.size === 0) activePaneStreams.delete(sessionKey);
-    notifyActivePaneStreamChange(sessionKey);
+    notifyActivePaneStreamChange(sessionKey, paneToken);
   };
 }
 
