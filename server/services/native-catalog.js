@@ -29,7 +29,7 @@ import { resolveCatalogCli } from '../utils/claude-resolver.js';
 import { checkWorkspacePath, canonicalCwdWithin, isWindowsNetworkPath, realpathOutcome, REALPATH_TIMEOUT_MS } from '../utils/safe-path.js';
 import { killTreeByPid } from '../utils/process-tree.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
-import { readRegularFileCapped, MCP_JSON_MAX_BYTES } from '../utils/read-capped.js';
+import { readRegularFileCapped, MCP_JSON_MAX_BYTES, normalizeReadKey } from '../utils/read-capped.js';
 import { processAlive } from './cli-session-registry.js';
 import {
   buildCommandList, buildMcpCommandList, mergeAgentLists, agentInfoFromFile,
@@ -261,6 +261,86 @@ async function direntKind(dir, ent) {
 }
 
 /**
+ * 实例级在途文件读取合并器(r256 / R230-8):包装底层 readFile(约定返回 UTF-8 字符串,亦兼容 Buffer 长度校验),
+ * 同一路径在途读取合并为 1 次,settle 立即移出(绝不缓存);校验 maxBytes 防 NaN/非法值退化为不限量;
+ * 兜底路径按复合键 `${key}\0cap:${wantLimit}` 合并同上限读取,防并发集体穿透。
+ */
+export function createCoalescedReader(readFile, getPlatform = () => process.platform) {
+  const inflightReads = new Map(); // 词法归一路径(或兜底键) → { promise, limit, maxFiniteWanted }
+  const startEntry = (mapKey, file, callLimit) => {
+    const callMaxBytes = Number.isFinite(callLimit) ? callLimit : undefined;
+    let resolveRaw;
+    let rejectRaw;
+    const raw = new Promise((res, rej) => { resolveRaw = res; rejectRaw = rej; });
+    const entry = {
+      promise: raw,
+      limit: callLimit,
+      maxFiniteWanted: Number.isFinite(callLimit) ? callLimit : -1,
+    };
+    const cleanup = () => { if (inflightReads.get(mapKey) === entry) inflightReads.delete(mapKey); };
+    raw.then(cleanup, cleanup);
+    inflightReads.set(mapKey, entry);
+    let callRes;
+    try {
+      callRes = readFile(file, callMaxBytes);
+    } catch (err) {
+      cleanup();
+      rejectRaw(err);
+      throw err; // 同步抛错不残留在途表
+    }
+    Promise.resolve(callRes).then(resolveRaw, rejectRaw);
+    return entry;
+  };
+  const readWithFallbackKey = async (fallbackKey, file, wantLimit) => {
+    let entry = inflightReads.get(fallbackKey);
+    if (!entry) entry = startEntry(fallbackKey, file, wantLimit);
+    return await entry.promise;
+  };
+  return async function readFileCoalesced(file, maxBytes) {
+    if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) {
+      throw new TypeError('maxBytes 必须是非负整数');
+    }
+    const key = normalizeReadKey(file, getPlatform());
+    if (key === null) return await readFile(file, maxBytes);
+    const wantLimit = maxBytes === undefined ? Infinity : maxBytes;
+    const fallbackKey = `${key}\0cap:${wantLimit}`;
+    let failedLimit = -1;
+    let retries = 0;
+    let targetLimit = wantLimit;
+    for (;;) {
+      if (retries >= 2) return await readWithFallbackKey(fallbackKey, file, wantLimit);
+      let entry = inflightReads.get(key);
+      if (entry) {
+        if (retries > 0 && entry.limit <= failedLimit) {
+          return await readWithFallbackKey(fallbackKey, file, wantLimit);
+        }
+        if (Number.isFinite(wantLimit) && wantLimit > entry.maxFiniteWanted) {
+          entry.maxFiniteWanted = wantLimit;
+        }
+      } else {
+        entry = startEntry(key, file, targetLimit);
+      }
+      try {
+        const text = await entry.promise;
+        const byteLen = typeof text === 'string' ? Buffer.byteLength(text, 'utf8') : (Buffer.isBuffer(text) ? text.length : -1);
+        if (wantLimit < entry.limit && byteLen > wantLimit) {
+          throw Object.assign(new Error('文件超过读取上限'), { code: 'EFBIG' });
+        }
+        return text;
+      } catch (err) {
+        if (err?.code === 'EFBIG' && wantLimit > entry.limit) {
+          failedLimit = Math.max(failedLimit, entry.limit);
+          targetLimit = Number.isFinite(wantLimit) ? Math.max(wantLimit, entry.maxFiniteWanted) : Infinity;
+          retries += 1;
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
+}
+
+/**
  * 取数层实例。overrides 只为单测注入(开发包 query、execFile、命令行路径、家目录、时钟与各项时限);生产用下方的默认实例。
  */
 export function createNativeCatalog(overrides = {}) {
@@ -273,7 +353,7 @@ export function createNativeCatalog(overrides = {}) {
     resolveWorkspace: (raw) => checkWorkspacePath(raw, { label: 'cwd' }), // 返回门禁对象(r243)
     env: cleanChildEnv,
     home: homedir,
-    // 给了 maxBytes(工作区 .mcp.json、命令行配置)→ 非阻塞打开、只读普通文件、限量;没给(个人设置)照旧整份读
+    // 给了 maxBytes(工作区 .mcp.json、命令行配置 .claude.json、个人设置 settings.json)→ 非阻塞打开、只读普通文件、限量;未传 maxBytes 时整份读
     readFile: (file, maxBytes) => (maxBytes === undefined ? fsp.readFile(file, 'utf-8') : readRegularFileCapped(file, maxBytes)),
     neutralDir: () => prepareNeutralDir(d.home(), { platform: d.platform }),
     now: Date.now,
@@ -312,6 +392,7 @@ export function createNativeCatalog(overrides = {}) {
   // 停用 / 启用共用一条写队列(并发 1):命令行配置 .claude.json 是所有工作区共用的一个文件(方案 1.3)
   const writeLimiter = makeLimiter(1, d.toggleQueueMax, d.now);
   const ownPids = new Set();
+  const readFileCoalesced = createCoalescedReader((file, maxBytes) => d.readFile(file, maxBytes), () => d.platform);
   const catalog = new Map(); // 工作区(或中立目录)→ { value, at, fp, inflight }
   const toolsCache = new Map(); // `${工作区}\0${服务器}` → { value, at, expired }
   const toolsInflight = new Map();
@@ -361,14 +442,15 @@ export function createNativeCatalog(overrides = {}) {
   /**
    * 读清单的进程(命令清单两种、工具清单)的命令行层设置:PROBE_SETTINGS + extra + cleanupPeriodDays。
    * 每次起进程前现读命令行配置目录里的个人设置(cliConfigDir,与指纹读的同一个;带 CLAUDE_CONFIG_DIR 时是该目录下的,
-   * 命令行清理的也是该目录下的记录,R229-10);文件不存在 → 30,读不出 → 36500(见 cleanupDaysFromText);
+   * 命令行清理的也是该目录下的记录,R229-10);限量非阻塞读普通文件(1 MiB 上限,挡住命名管道与超大文件);
+   * 文件不存在 → 30,读不出或超限 → 36500(见 cleanupDaysFromText);
    * CLAUDE_CONFIG_DIR 是相对路径(配置目录不确定)→ 36500,一份记录都不删。
    */
   async function probeSettings(extra = {}) {
     const cfg = configDir();
     let days = CLEANUP_DAYS_MAX;
     if (!cfg.unsafe) {
-      try { days = cleanupDaysFromText(await d.readFile(cfg.settingsFile)); }
+      try { days = cleanupDaysFromText(await readFileCoalesced(cfg.settingsFile, MCP_JSON_MAX_BYTES)); }
       catch (e) { days = e?.code === 'ENOENT' ? CLEANUP_DAYS_DEFAULT : CLEANUP_DAYS_MAX; }
     }
     return { ...PROBE_SETTINGS, ...extra, cleanupPeriodDays: days };
@@ -551,7 +633,8 @@ export function createNativeCatalog(overrides = {}) {
       const cli = safeResolveCli();
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
       const pluginNames = await readInstalledPluginNames();
-      const settings = await probeSettings();
+      const settings = await raceTimeout(probeSettings(), deadline - d.now());
+      if (settings === TIMEOUT || d.now() >= deadline) throw timeoutError(d.catalogTimeoutMs);
       // 有工作区:三层设置都读(只给 ['user'] 时工作区的命令、技能、代理全部消失,E15)。
       // 没有工作区:中立目录只读个人这一层;中立目录自己的工作区、本地两层设置不属于任何工作区,不读(AUTO-SECURITY-1 第 2 条)。
       const run = cwd
@@ -754,7 +837,7 @@ export function createNativeCatalog(overrides = {}) {
    */
   async function readJsonObject(file, maxBytes) {
     let text;
-    try { text = await d.readFile(file, maxBytes); } catch (e) {
+    try { text = await readFileCoalesced(file, maxBytes); } catch (e) {
       if (e?.code === 'ENOENT') return null;
       throw new CatalogError('STORE_UNREADABLE');
     }
@@ -881,10 +964,12 @@ export function createNativeCatalog(overrides = {}) {
     try {
       const cli = safeResolveCli();
       if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
-      const run = launch({
-        cli, cwd: ws, settingSources: ['user', 'project', 'local'],
-        settings: await probeSettings({ allowedMcpServers: [allow], ...(mj.off.length ? { disabledMcpjsonServers: mj.off } : {}) }), noMcp: false,
-      });
+      const settings = await raceTimeout(
+        probeSettings({ allowedMcpServers: [allow], ...(mj.off.length ? { disabledMcpjsonServers: mj.off } : {}) }),
+        deadline - d.now(),
+      );
+      if (settings === TIMEOUT || d.now() >= deadline) throw timeoutError(d.toolsTimeoutMs);
+      const run = launch({ cli, cwd: ws, settingSources: ['user', 'project', 'local'], settings, noMcp: false });
       try {
         await awaitHandshake(run, deadline, d.toolsTimeoutMs);
         return await pollServer(run.q, name, deadline, { exited: run.exited });
@@ -1121,8 +1206,15 @@ export function createNativeCatalog(overrides = {}) {
     try { req = Promise.resolve(q.toggleMcpServer(name, enabled)); } catch (e) { req = Promise.reject(e); }
     req.then(() => { resp.done = true; resp.at = d.now(); }, (e) => { resp.done = true; resp.err = e ?? new Error(''); resp.at = d.now(); });
     for (;;) {
-      if (await storeAtTarget(ws, name, enabled, deadline - d.now())) return { ok: true };
-      if (gone()) return (await storeAtTarget(ws, name, enabled, readBudget(deadline))) ? { ok: true } : { ok: false, kind: 'exited' };
+      const left = deadline - d.now();
+      if (left <= 0) return { ok: false, kind: 'timeout' };
+      if (await storeAtTarget(ws, name, enabled, left)) return { ok: true };
+      if (d.now() >= deadline) return { ok: false, kind: 'timeout' };
+      if (gone()) {
+        if (await storeAtTarget(ws, name, enabled, readBudget(deadline))) return { ok: true };
+        if (d.now() >= deadline) return { ok: false, kind: 'timeout' };
+        return { ok: false, kind: 'exited' };
+      }
       if (resp.done && d.now() - resp.at >= (resp.err ? d.toggleErrGraceMs : d.toggleOkGraceMs)) {
         return resp.err ? { ok: false, kind: 'error', err: resp.err } : { ok: false, kind: 'unchanged' };
       }
@@ -1158,14 +1250,18 @@ export function createNativeCatalog(overrides = {}) {
    * 握手前退出 → CLI_UNAVAILABLE;握手后存档写好前退出 → PROBE_CLOSED 甲;到总时限 → 先关进程、等退出,最后回读决定成败。
    */
   async function toggleViaNeutral(job, after) {
+    if (d.now() >= job.deadline) throw toggleTimeoutError();
     const cli = safeResolveCli();
     if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
-    const run = launch({ cli, cwd: job.ws, settingSources: ['user', 'project', 'local'], settings: await probeSettings(), noMcp: true });
+    const settings = await raceTimeout(probeSettings(), job.deadline - d.now());
+    if (settings === TIMEOUT || d.now() >= job.deadline) throw toggleTimeoutError();
+    const run = launch({ cli, cwd: job.ws, settingSources: ['user', 'project', 'local'], settings, noMcp: true });
     after.push(() => closeAndWait(run));
     let r;
     try {
       await awaitHandshake(run, job.deadline, d.toggleTimeoutMs);
-      r = await attemptToggle(run.q, { ...job, gone: () => run.ended || runExited(run) });
+      if (d.now() >= job.deadline) r = { ok: false, kind: 'timeout' };
+      else r = await attemptToggle(run.q, { ...job, gone: () => run.ended || runExited(run) });
     } catch (err) {
       if (err?.code !== 'CLI_TIMEOUT') throw err;
       r = { ok: false, kind: 'timeout' };
@@ -1202,6 +1298,7 @@ export function createNativeCatalog(overrides = {}) {
     let doneBy = null; // 执行成功的会话:收尾时改成新代数,不再重发
     // 存档已是目标状态 → 不发请求,直接收尾(运行中会话可能与存档不一致,照样同步)
     if (store.disabled.includes(name) === enabled) {
+      if (d.now() >= job.deadline) throw toggleTimeoutError();
       const entries = liveEntries({ sessionId, cwd: ws });
       const session = entries.find((e) => e?.idle && e.query); // 会话号对应的排第一
       let viaNeutral = !session;
