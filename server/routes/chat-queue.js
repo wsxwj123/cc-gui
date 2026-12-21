@@ -53,13 +53,17 @@ const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const isSessionId = (v) => typeof v === 'string' && SESSION_ID_RE.test(v);
 const isMsgUuid = (v) => typeof v === 'string' && MESSAGE_UUID_RE.test(v);
 const isContent = (v) => typeof v === 'string' && v.trim() !== '';
+// 与 /api/chat 同口径的可选思考强度白名单;省略、空串或非白名单值按无效忽略。
+const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const optionalEffortOf = (v) => (typeof v === 'string' && VALID_EFFORTS.has(v) ? v : null);
 // 1 到 64 个 MSG_UUID(个数按请求原样算),合格时返回去重后的列表(保持先后),否则 null。
 const uuidListOf = (v) => (Array.isArray(v) && v.length >= 1 && v.length <= MAX_UUIDS && v.every(isMsgUuid) ? [...new Set(v)] : null);
 const isThenable = (v) => !!v && typeof v.then === 'function';
 
 function queueRequestOf(body) {
   if (!isPlainObject(body) || !isSessionId(body.sessionId) || !isMsgUuid(body.uuid) || !isContent(body.content)) return null;
-  return { sessionId: body.sessionId, uuid: body.uuid, content: body.content };
+  const effort = optionalEffortOf(body.effort);
+  return effort ? { sessionId: body.sessionId, uuid: body.uuid, content: body.content, effort } : { sessionId: body.sessionId, uuid: body.uuid, content: body.content };
 }
 function withdrawRequestOf(body) {
   if (!isPlainObject(body) || !isSessionId(body.sessionId)) return null;
@@ -112,11 +116,23 @@ function sendFailure(res, code) {
  *   now                () → 毫秒
  *   prepareContent     可选,(content, { body, sessionId }) → { content, imageAttachFields } 或它的 Promise:
  *                      照 /api/chat/steer 读图组装(读图失败时由它退回原文);不给时按原文推入、不带 imageAttach。
+ *   applyEffort        可选,(sessionId, effort) → void | Promise:推入前热切在跑进程的思考强度,失败只打警告不阻断推入。
  */
 export function createQueueHandlers(deps) {
   const { procs, pushToBusySlot, ledger, liveRegistration, sessionFileOf, scanQueueEvidence } = deps;
   const now = typeof deps.now === 'function' ? deps.now : Date.now;
   const prepareContent = typeof deps.prepareContent === 'function' ? deps.prepareContent : null;
+  const applyEffort = typeof deps.applyEffort === 'function' ? deps.applyEffort : null;
+
+  async function maybeApplyEffort(sessionId, effort) {
+    if (!effort || !applyEffort) return;
+    try {
+      const r = applyEffort(sessionId, effort);
+      if (isThenable(r)) await r;
+    } catch (err) {
+      console.warn(`[queue] 推入前热切思考强度失败(${effort}):`, err?.message || err);
+    }
+  }
 
   // 读图在判断之前完成(接口 3.1);不读图时 prepareContent 同步返回,这里不多一个让出点。
   const contentOf = (request, body) => (prepareContent
@@ -131,6 +147,7 @@ export function createQueueHandlers(deps) {
       if (!request) return res.status(400).json(invalidBody('排队请求参数无效'));
       const ready = contentOf(request, req.body);
       const { pushContent, imageAttachFields } = prepared(isThenable(ready) ? await ready : ready);
+      if (request.effort && applyEffort) await maybeApplyEffort(request.sessionId, request.effort);
       const result = pushToBusySlot(procs, { ...request, pushContent: pushContent ?? request.content }, { priority: 'later' });
       res.status(result.status).json(result.status === 200 ? { ...result.body, ...imageAttachFields } : result.body);
     } catch {
@@ -169,6 +186,7 @@ export function createQueueHandlers(deps) {
       if (out.beforeHandoff.length) return res.status(409).json(queueErrorBody('queue-item-unknown'));
       if (!out.cancelled.length) return res.status(409).json(queueErrorBody('queue-withdraw-unconfirmed'));
       // ② 新编号按 /api/chat/steer 的推入规则(不带 priority)推给同一会话在跑的回合;不成时旧编号已撤回,应答照推入结果。
+      if (request.effort && applyEffort) await maybeApplyEffort(request.sessionId, request.effort);
       const result = pushToBusySlot(procs, {
         sessionId: request.sessionId, uuid: request.newUuid, content: request.content, pushContent: pushContent ?? request.content,
       }, { priority: null });

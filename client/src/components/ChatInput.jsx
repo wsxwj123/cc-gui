@@ -700,7 +700,10 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     if (h && h.key === draftKey && h.seq === renderSeqRef.current) return; // r146b:装载尚未生效的那次提交,见上
     try {
       if (claimDraft?.sendable) {
-        useStore.getState().updateClaimDraft(paneId, claimDraft.claimId, { text, attachments });
+        const saved = useStore.getState().updateClaimDraft(paneId, claimDraft.claimId, { text, attachments });
+        const persistErr = '草稿内容过大，未写入本地存储（刷新页面可能丢失）';
+        if (!saved) setAttachmentError(persistErr);
+        else setAttachmentError((prev) => (prev === persistErr ? '' : prev));
         localStorage.removeItem(draftKey);
       } else if (text) localStorage.setItem(draftKey, text);
       else localStorage.removeItem(draftKey);

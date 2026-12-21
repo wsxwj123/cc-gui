@@ -5172,7 +5172,8 @@ export function validateSteerRequest(body) {
   const sessionId = body.sessionId.trim();
   const uuid = body.uuid.trim().toLowerCase();
   if (!STEER_SESSION_RE.test(sessionId) || uuid.length > 128 || !STEER_UUID_RE.test(uuid) || !body.content.trim()) return null;
-  return { sessionId, uuid, content: body.content };
+  const effort = (typeof body.effort === 'string' && VALID_EFFORTS.has(body.effort)) ? body.effort : null;
+  return effort ? { sessionId, uuid, content: body.content, effort } : { sessionId, uuid, content: body.content };
 }
 
 export function acceptSteer(procs, request) {
@@ -5282,6 +5283,25 @@ export function pushToBusySlot(procs, request, { priority = null } = {}) {
 // 处理器是 async:意外异常不再由框架回 500,而会变成没人处理的拒绝、请求悬着。整体兜底 ——
 // 还没发出应答就回与 acceptSteer 推送失败时相同的 500(页面按「结果不明」处理,用同一标识重试、回执去重)。
 // export 仅为可单测(procs 可注入)。
+// r237-2:回合进行中排队交付 / 并入 / 引导推入前检测思考强度变化,若与在跑进程当前强度不同则经原生
+// applyFlagSettings 热切并同步 slot.currentEffort。失败或超时仅打警告,绝不阻断推入。
+async function applyEffortForBusySlot(procs, sessionId, effort) {
+  if (typeof effort !== 'string' || !VALID_EFFORTS.has(effort)) return false;
+  const hit = findBusySlot(procs, sessionId);
+  if (!hit) return false;
+  const { slot } = hit;
+  if (slot.currentEffort === effort || typeof slot.query?.applyFlagSettings !== 'function') return false;
+  try {
+    await withControlTimeout(slot.query.applyFlagSettings({ effortLevel: effort }), REUSE_HOT_SWITCH_TIMEOUT_MS, '切换思考强度');
+    slot.currentEffort = effort;
+    return true;
+  } catch (e) {
+    if (e?.controlTimeout) slot.currentEffort = undefined;
+    console.warn(`[chat] 推入前热切思考强度失败(${effort}):`, e?.message || e);
+    return false;
+  }
+}
+
 export async function handleSteerPost(req, res, procs = activeProcesses) {
   try {
     const request = validateSteerRequest(req.body);
@@ -5290,6 +5310,7 @@ export async function handleSteerPost(req, res, procs = activeProcesses) {
     }
     const plan = planTurnContent(request.content, () => steerModelFor(req.body, request.sessionId, procs));
     const { content, imageAttachFields } = plan.read ? await readTurnImages(plan.text) : plan;
+    if (request.effort) await applyEffortForBusySlot(procs, request.sessionId, request.effort);
     const result = acceptSteer(procs, { ...request, pushContent: content });
     res.status(result.status).json(result.status === 200 ? { ...result.body, ...imageAttachFields } : result.body);
   } catch {
@@ -5339,6 +5360,8 @@ const queueHandlers = createQueueHandlers({
     const plan = planTurnContent(content, () => steerModelFor(body, sessionId, activeProcesses));
     return plan.read ? readTurnImages(plan.text) : plan;
   },
+  // r237-2:排队交付与并入推入前热切思考强度(与 /api/chat/steer 同口径)。
+  applyEffort: (sessionId, effort) => applyEffortForBusySlot(activeProcesses, sessionId, effort),
 });
 router.post('/chat/queue', (req, res) => queueHandlers.queue(req, res));
 router.post('/chat/queue/withdraw', (req, res) => queueHandlers.withdraw(req, res));

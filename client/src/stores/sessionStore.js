@@ -4,13 +4,13 @@ import { mergeSyncedMap, syncableKey, pushLocalOnlyKeys, createInFlightCounter, 
 import { FONT_OPTIONS, readingFontCss } from '../utils/systemFonts.js';
 import { resolveLoadingStyle, readLoadingSpeed, normalizeLoadingSpeed } from '../utils/loadingPrefs.js';
 import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, stripSteerState, queueKeyFor, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields, isDelivered, firstDeliverableIndex, firstSteerableIndex, orderQueue, placeLocal, DELIVERY_UNCONFIRMED } from '../utils/steerQueue.js';
-import { newDeliveryUuid, deliveryUuids, requestDeliver, requestSteer, requestWithdraw, requestPromote, requestStatus, withdrawResultOf, decideAfterDeliver, decideAfterSteer, decideAfterPromote, decideAfterWithdraw, decideAfterStatus, decideRecheck, RECONCILE_RETRY_MS, RECONCILE_HOLD_LIMIT, QUEUE_UUIDS_MAX } from '../utils/nativeQueue.js';
+import { newDeliveryUuid, deliveryUuids, requestDeliver, requestSteer, requestWithdraw, requestPromote, requestStatus, withdrawResultOf, decideAfterDeliver, decideAfterSteer, decideAfterPromote, decideAfterWithdraw, decideAfterStatus, decideRecheck, RECONCILE_RETRY_MS, RECONCILE_HOLD_LIMIT, RECONCILE_MAX_WAIT_MS, QUEUE_UUIDS_MAX } from '../utils/nativeQueue.js';
 import { isValidContextResponse, shouldReplaceContextCache } from '../utils/contextCache.js';
 import { reducePinned, initialExpandedProjects, toggleExpanded, mergeSessionList, mergeHiddenOrder } from '../utils/projectPanel.js';
 import { mergeProviderLists } from '../utils/providerList.js';
 import { appendAgentModel, isRealModelName, agentStreamMark } from '../utils/agentView.js';
 import { fetchProviderList } from '../utils/providerListFetch.js';
-import { attachmentSidecarNotice, draftSidecarBindingsForSessions, recoverAttachmentSidecarBindings, writeDraftAttachmentsMirror, readDraftAttachmentsMirror, moveDraftAttachmentsMirror, findMissingUploads, newDraftAttachmentId } from '../utils/attachments.js';
+import { attachmentMetaForPersistence, attachmentSidecarNotice, draftSidecarBindingsForSessions, recoverAttachmentSidecarBindings, writeDraftAttachmentsMirror, readDraftAttachmentsMirror, moveDraftAttachmentsMirror, findMissingUploads, newDraftAttachmentId } from '../utils/attachments.js';
 import { rotatedPaneGenerations } from '../utils/sessionFlowIdentity.js';
 import { createStreamCommit } from '../utils/streamCommit.js';
 import { freeInputHistoryAndRetry } from '../utils/inputHistory.js';
@@ -659,10 +659,35 @@ export const openPaneSessionKeys = () => {
     return (s.paneSessions || []).slice(0, s.paneCount || 1).filter(Boolean).map((p) => queueKeyFor(p)).filter(Boolean);
   } catch { return []; }
 };
+// r247-1:队列快照写入 localStorage 前剥离 claimDraft.attachments 中超预算的 base64 preview,
+// 避免内存中保留缩略图供 UI 使用的同时在 subscribe 回写时把大图塞进 localStorage。
+const sanitizeQueueForPersistence = (messageQueue) => {
+  if (!messageQueue || typeof messageQueue !== 'object') return messageQueue;
+  let changed = false;
+  const out = {};
+  for (const [key, list] of Object.entries(messageQueue)) {
+    if (!Array.isArray(list) || !list.some((it) => Array.isArray(it?.claimDraft?.attachments) && it.claimDraft.attachments.length > 0)) {
+      out[key] = list;
+      continue;
+    }
+    changed = true;
+    out[key] = list.map((it) => {
+      if (!Array.isArray(it?.claimDraft?.attachments) || !it.claimDraft.attachments.length) return it;
+      return {
+        ...it,
+        claimDraft: {
+          ...it.claimDraft,
+          attachments: attachmentMetaForPersistence({ attachments: it.claimDraft.attachments }).attachments,
+        },
+      };
+    });
+  }
+  return changed ? out : messageQueue;
+};
 const persistQueueSnapshot = (messageQueue, verify = false) => {
   if (typeof localStorage === 'undefined') return true;
   let serialized = '';
-  try { serialized = JSON.stringify(messageQueue); } catch { return false; }
+  try { serialized = JSON.stringify(sanitizeQueueForPersistence(messageQueue)); } catch { return false; }
   const attempt = () => {
     try {
       localStorage.setItem(QUEUE_STORAGE_KEY, serialized);
@@ -803,12 +828,16 @@ const verdictItemsOf = (body, uuids) => {
   const map = new Map(body.items.filter((x) => x && typeof x.uuid === 'string').map((x) => [x.uuid, x.verdict]));
   return uuids.map((uuid) => ({ uuid, verdict: map.has(uuid) ? map.get(uuid) : 'unknown' }));
 };
-// 保持一次(接口 3.9.7):计次数(busyBy 为 'cli' 或 'backend' 不计),连续 12 次 → 去掉 delivery / fromReconcile,转人工复核(delivery-unconfirmed)。
+// 保持一次(接口 3.9.7):计次数(busyBy 为 'cli' 或 'backend' 不计),连续 12 次或总等待达 RECONCILE_MAX_WAIT_MS
+// (覆盖旧版 CLI 无终态导致的永久挂死)→ 去掉 delivery / fromReconcile,转人工复核(delivery-unconfirmed)。
 // expect 给出时按已交付条目比对并改写,否则改本地待发条目。返回 true = 仍在等(5000 毫秒后再查),false = 已转人工复核。
 function noteHold(sessionKey, item, decision, expect) {
-  const count = (reconcileHolds.get(item.queueId)?.count || 0) + (decision.countsTowardLimit ? 1 : 0);
-  if (count < RECONCILE_HOLD_LIMIT) {
-    reconcileHolds.set(item.queueId, { count, nextAt: Date.now() + RECONCILE_RETRY_MS });
+  const now = Date.now();
+  const prev = reconcileHolds.get(item.queueId);
+  const firstAt = prev?.firstAt ?? now;
+  const count = (prev?.count || 0) + (decision.countsTowardLimit ? 1 : 0);
+  if (count < RECONCILE_HOLD_LIMIT && now - firstAt < RECONCILE_MAX_WAIT_MS) {
+    reconcileHolds.set(item.queueId, { count, firstAt, nextAt: now + RECONCILE_RETRY_MS });
     return true;
   }
   reconcileHolds.delete(item.queueId);
@@ -2739,17 +2768,27 @@ export const useStore = create((set, get) => ({
     if (!persistQueueSnapshot(nextQueue, true)) return s;
     return { messageQueue: nextQueue };
   }),
-  updateClaimDraft: (targetPaneId, claimId, patch) => set((s) => {
-    let found = false;
-    const nextQueue = Object.fromEntries(Object.entries(s.messageQueue).map(([key, list]) => [key, list.map((item) => {
-      const current = item?.claimDraft;
-      if (!current?.sendable || current.targetPaneId !== targetPaneId || current.claimId !== claimId) return item;
-      found = true;
-      return { ...item, claimDraft: { ...current, ...patch } };
-    })]));
-    if (!found || !persistQueueSnapshot(nextQueue, true)) return s;
-    return { messageQueue: nextQueue };
-  }),
+  updateClaimDraft: (targetPaneId, claimId, patch) => {
+    let saved = false;
+    set((s) => {
+      let found = false;
+      const persistedPatch = Array.isArray(patch?.attachments)
+        ? { ...patch, attachments: attachmentMetaForPersistence({ attachments: patch.attachments }).attachments }
+        : patch;
+      const mapQueue = (p) => Object.fromEntries(Object.entries(s.messageQueue).map(([key, list]) => [key, list.map((item) => {
+        const cur = item?.claimDraft;
+        if (!cur?.sendable || cur.targetPaneId !== targetPaneId || cur.claimId !== claimId) return item;
+        found = true;
+        return { ...item, claimDraft: { ...cur, ...p } };
+      })]));
+      const nextQueue = mapQueue(patch);
+      const persistedQueue = persistedPatch === patch ? nextQueue : mapQueue(persistedPatch);
+      if (!found || !persistQueueSnapshot(persistedQueue, true)) return s;
+      saved = true;
+      return { messageQueue: nextQueue };
+    });
+    return saved;
+  },
   // ②孤儿回收:claim 槽的 targetPaneId 已不在当前 paneIds(关窗格/单窗格换新 id)时,
   // 该槽永远无人认领 —— hidden 空文本槽既不可见也不可删,还永久阻塞 drain。复位为
   // 可见 needs-review 原条目(①的出口接手)。closePane 两个分支收尾时调用。
@@ -3099,7 +3138,8 @@ export const useStore = create((set, get) => ({
       const claimed = claimDelivery(sessionId, list[index].queueId, 'later', (l, i) => firstDeliverableIndex(l) === i);
       if (!claimed) return { delivered, stop: 'busy' };
       const uuid = claimed.delivery.uuid;
-      const res = await requestDeliver({ sessionId, uuid, content: claimed.text });
+      const effort = get().getEffortFor(sessionId);
+      const res = await requestDeliver({ sessionId, uuid, content: claimed.text, ...(effort ? { effort } : {}) });
       const decision = decideAfterDeliver(res);
       const expect = { uuid, state: 'sending' };
       if (decision === 'queued') {
@@ -3149,7 +3189,8 @@ export const useStore = create((set, get) => ({
     });
     if (!claimed) return { outcome: 'stale', item: null };
     const uuid = claimed.delivery.uuid;
-    const res = await requestSteer({ sessionId: sessionKey, uuid, content: claimed.text });
+    const effort = get().getEffortFor(sessionKey);
+    const res = await requestSteer({ sessionId: sessionKey, uuid, content: claimed.text, ...(effort ? { effort } : {}) });
     const outcome = decideAfterSteer(res);
     const expect = { uuid, state: 'sending' };
     if (outcome === 'ambiguous') {
@@ -3177,7 +3218,8 @@ export const useStore = create((set, get) => ({
     const expect = { uuid: newUuid, state: 'withdrawing' };
     pageWithdrawing.add(oldUuid);
     try {
-      const res = await requestPromote({ sessionId: sessionKey, uuid: oldUuid, newUuid, content: before.text });
+      const effort = get().getEffortFor(sessionKey);
+      const res = await requestPromote({ sessionId: sessionKey, uuid: oldUuid, newUuid, content: before.text, ...(effort ? { effort } : {}) });
       const outcome = decideAfterPromote(res);
       if (outcome === 'ambiguous') {
         const verify = await withdrawAndApply(sessionKey, queueId, expect, verifyChange); // 核对撤回 U2、U 与原 prev
