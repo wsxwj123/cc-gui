@@ -567,6 +567,12 @@ function classifyModelsError(msg) {
   return 'unsupported';
 }
 
+// r257(R181-2):gemini 与非 gemini 拉取模型共用同一套 undici + proxy + redirect:'manual' 包装，
+// 复用既有代理池并保持单栈与安全锚口径一致。
+function proxiedFetchFor(proxyUrl) {
+  return (u, init) => undiciFetch(u, { ...init, ...dispatchOpts(proxyUrl), redirect: 'manual' });
+}
+
 // gemini 的模型列表:GET {base}/models。认证头按端点形态选,401/403 换另一组重试一次
 // (与出图链路的 altHeaders 同口径)。**不按能力过滤** —— 响应里没有可靠的"能否生图"
 // 标记,过滤只会把可用模型误杀,全量返回由用户挑。
@@ -577,11 +583,15 @@ async function fetchGeminiModels(baseURL, apiKey, proxyUrl) {
   // r181:与文本拉模型同一条规则 —— 同源最多跟 1 跳,跨源一律拒绝(fetchFollowSameOriginOnce)。
   // 两次请求共用同一个超时信号,总超时不变。
   const get = (headers) => fetchFollowSameOriginOnce(spec.url, {
-    headers, signal: AbortSignal.timeout(FETCH_MODELS_TIMEOUT_MS), ...dispatchOpts(proxyUrl),
-  }, { fetchImpl: (u, init) => undiciFetch(u, { ...init, redirect: 'manual' }) });
+    headers, signal: AbortSignal.timeout(FETCH_MODELS_TIMEOUT_MS),
+  }, {
+    fetchImpl: proxiedFetchFor(proxyUrl),
+    beforeHop: (u) => assertPublicBaseURL(u),
+  });
   let got;
   try { got = await get(spec.headers); }
   catch (e) {
+    if (e?.status === 400) throw e;
     const floor = nodeFloorHint(e);
     if (floor) throw new ModelsError('network', floor);
     const timedOut = e?.name === 'TimeoutError' || e?.name === 'AbortError';
@@ -596,7 +606,14 @@ async function fetchGeminiModels(baseURL, apiKey, proxyUrl) {
     // 判官r50:重试成功时消费掉首个 401/403 的响应体,及时释放连接(不等 GC)。
     const first = resp;
     let alt = null;
-    try { alt = await get(spec.altHeaders); } catch { /* 保留首次响应 */ }
+    try { alt = await get(spec.altHeaders); }
+    catch (e) {
+      if (e?.status === 400) {
+        await first.body?.cancel?.().catch(() => {});
+        throw e;
+      }
+      /* 保留首次响应 */
+    }
     if (alt?.refused) {
       await first.body?.cancel?.().catch(() => {});
       throw new ModelsError('redirect', redirectRefusedMessage(alt.refused));
@@ -685,12 +702,15 @@ router.post('/image-providers/fetch-models', async (req, res) => {
     }
     // openai / chat 的 baseURL 语义与文本 provider 相同 → 复用同一条探测链路(候选 URL、
     // 双 header 轮询、SSRF 守卫都在里面);gemini 是另一套端点形态,单独走。
-    // ⚠️ 已知边界:probeUpstreamModels 在 settings.js 且与文本 provider 共用(改它要回归
-    // 全部调用入口,见其上方注释),故 openai/chat 的【拉模型】这一次请求仍是直连,不经代理;
-    // 生成与图片下载(真正会被墙掐断的两处)以及 gemini 拉模型都已过代理。
+    // r257(R181-2):配了 proxyUrl 时通过 fetchImpl 透传给 probeUpstreamModels 走代理
+    // (与 gemini 拉模型、生图及下载同口径),未配代理仍走默认 fetch 不影响文本 provider。
     const models = protocol === 'gemini'
       ? await fetchGeminiModels(baseURL, apiKey, proxyUrl)
-      : ((await probeUpstreamModels(baseURL, apiKey)).ids || []);
+      : ((await probeUpstreamModels(
+        baseURL,
+        apiKey,
+        proxyUrl ? { fetchImpl: proxiedFetchFor(proxyUrl) } : {},
+      )).ids || []);
     res.json({ ok: true, models });
   } catch (err) {
     const message = redactKey(err?.message || '拉取模型失败', apiKeyForRedact);
