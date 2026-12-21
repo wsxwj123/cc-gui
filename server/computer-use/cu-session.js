@@ -234,9 +234,9 @@ async function handlePrepareProcess(inst, view) {
   if (typeof m.setDriver === 'function') {
     try { m.setDriver(driver); } catch { /* 假 manager 可不实现 */ }
   }
-  if (typeof m.lockStatus === 'function') {
+  if (typeof m.lockStatusAsync === 'function' || typeof m.lockStatus === 'function') {
     try {
-      const ls = m.lockStatus();
+      const ls = typeof m.lockStatusAsync === 'function' ? await m.lockStatusAsync() : m.lockStatus();
       if (ls && ls.lockedByOther) {
         logWarn(inst, `运行时被另一个 CC-GUI 实例占用，本会话不注入电脑操控：pid=${ls.lockedByOther.pid ?? '?'}`);
         return null;

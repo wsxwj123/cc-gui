@@ -153,11 +153,42 @@ export function sanitizeDisplayText(raw, maxChars = 200) {
  * 不归一化就会出现"面板说已授权、动作却永远被拒"。macOS 的 bundleId 大小写敏感 ⇒ 原样返回。
  */
 export function normalizeAppId(id, platformName = process.platform) {
-  if (typeof id !== 'string' || !id) return '';
+  if (typeof id !== 'string') return '';
   if (platformName !== 'win32') return id;
-  let text = id.replace(/\//g, '\\').replace(/\\+/g, '\\');
-  while (text.endsWith('\\')) text = text.slice(0, -1);
+  let text = id.trim().normalize('NFC');
+  if (!text) return '';
+  text = text.replace(/\//g, '\\');
+  text = text.startsWith('\\\\')
+    ? `\\\\${text.replace(/^\\+/, '').replace(/\\+/g, '\\')}`
+    : text.replace(/\\+/g, '\\');
+  if (/^\\\\\?\\[A-Za-z]:\\/.test(text)) {
+    text = text.slice(4);
+  }
+  while (text.length > 0) {
+    const trimmed = text.replace(/\s+$/u, '');
+    if (trimmed !== text) { text = trimmed; continue; }
+    if (text !== '\\\\' && (text.endsWith('\\') || text.endsWith('.'))) {
+      text = text.slice(0, -1);
+      continue;
+    }
+    break;
+  }
   return text.toLowerCase();
+}
+
+/** 兼容函数 `(msg) => void` 与日志对象 `{ warn?, debug?, log? }` 的安全日志输出辅助。 */
+export function emitLog(logger, level, msg) {
+  if (!logger) return;
+  try {
+    if (typeof logger === 'function') {
+      logger(msg);
+    } else if (typeof logger === 'object') {
+      const fn = typeof logger[level] === 'function'
+        ? logger[level]
+        : (typeof logger.log === 'function' ? logger.log : null);
+      if (fn) fn.call(logger, msg);
+    }
+  } catch { /* 日志异常不干扰主流程 */ }
 }
 
 export const APP_ID_MAX_LENGTH = 200;

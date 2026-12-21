@@ -16,7 +16,7 @@ import { forbiddenAppReason } from './forbidden-apps.js';
 import { grantTokenMatches } from './grant-token.js';
 import { readGrants, readState, writeGrants, effectiveGrants, effectiveForeground } from './cu-grants.js';
 import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId, sanitizeDisplayText } from './cu-common.js';
-import { listInstalledApps, resolveMacAppInput, resolveWindowsApp, formatAppCandidates } from './cu-apps.js';
+import { listInstalledAppsAsync, resolveMacAppInput, resolveWindowsAppInput, formatAppCandidates } from './cu-apps.js';
 
 export const ACCESS_WINDOW_MS = 600_000;
 export const ACCESS_COOLDOWN_MS = 30_000;
@@ -116,7 +116,13 @@ export function createCuAccessService(provided = {}) {
     readState: options.readState || readState,
     readGrants: options.readGrants || (() => readGrants({ platformName: deps.platform, now: deps.now() })),
     writeGrants: options.writeGrants || ((next) => writeGrants(next, { platformName: deps.platform, now: deps.now() })),
-    listInstalledApps: options.listInstalledApps || (() => listInstalledApps({ platform: deps.platform, homedir: homedirFn })),
+    listInstalledApps: options.listInstalledApps || (() => listInstalledAppsAsync({
+      platform: deps.platform,
+      homedir: homedirFn,
+      fileExists: options.fileExists,
+      realpath: options.realpath,
+      execFile: options.execFile,
+    })),
     verifyToken: options.verifyToken || (() => null),
     isTokenRevoked: options.isTokenRevoked || (() => false),
     grantTokenMatches: options.grantTokenMatches || grantTokenMatches,
@@ -365,9 +371,10 @@ export function createCuAccessService(provided = {}) {
     const notFound = [];
     for (const input of appsInput) {
       if (deps.platform === 'win32') {
-        const r = resolveWindowsApp(input, { fileExists: deps.fileExists, realpath: deps.realpath });
-        if (!r.ok) notFound.push({ input, ambiguous: false, candidates: [] });
-        else resolved.push(r.app);
+        const r = resolveWindowsAppInput(input, installedApps, { fileExists: deps.fileExists, realpath: deps.realpath });
+        if (!r.matches.length) notFound.push({ input, ambiguous: false, candidates: [] });
+        else if (r.matches.length > 1) notFound.push({ input, ambiguous: true, candidates: r.matches });
+        else resolved.push(r.matches[0]);
       } else {
         const r = resolveMacAppInput(input, installedApps);
         if (!r.matches.length) notFound.push({ input, ambiguous: false, candidates: [] });

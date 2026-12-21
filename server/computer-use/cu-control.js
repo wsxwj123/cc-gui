@@ -2,23 +2,26 @@
 // 全局重启调度与前台到期定时器(INTERFACE §2.1 / §3 / §5 / §7 / §8;PLAN §4.2 / §4.7)。
 // 路由(server/routes/computer-use.js)只做 HTTP 封装;启动接线(server/index.js)调 startComputerUseControl()。
 // 所有可注入依赖都能经 createComputerUseControl(options) 替换,便于单测(假 manager / 假探测 / 假时钟与定时器)。
-import { spawn, execFileSync } from 'node:child_process';
-import { mkdirSync, readdirSync, statSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
 import os from 'node:os';
-import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { registerShutdownTask } from '../utils/shutdown.js';
+import { powershellExePath } from '../utils/win-cmd.js';
 import { resolveDriver, hostBundleId as computeHostBundleId } from './cu-driver.js';
 import {
   GRANTS_FILE, RUNTIME_DIR, effectiveAppEntries, effectiveForeground, foregroundRemainingMs,
   readGrants, readState, restoreForegroundOnStartup, updateState, writeGrants,
 } from './cu-grants.js';
-import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId, normalizeAppIdForGrant, sanitizeDisplayText } from './cu-common.js';
+import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId, normalizeAppIdForGrant, sameAppId, sanitizeDisplayText } from './cu-common.js';
 import { forbiddenAppReason, forbiddenGrantMessage } from './forbidden-apps.js';
 import { grantTokenMatches } from './grant-token.js';
 import { getCuAccessService } from './cu-access.js';
-import { appFromBundleDir, resolveWindowsApp } from './cu-apps.js';
+import { listInstalledApps, listInstalledAppsAsync, resolveWindowsApp } from './cu-apps.js';
+import { parseValidPid } from './cu-runtime.js';
 import { probePermissions, fallbackHostApp, hostAppFromSource } from './cu-doctor.js';
 import { hasLegacyRegistration, migrateLegacyRegistration } from './cu-legacy-migration.js';
+
+const execFileAsync = promisify(execFile);
 
 export const CU_SUPPORTED = process.platform === 'darwin' || process.platform === 'win32';
 export const CU_ERROR_TEXT = Object.freeze({
@@ -56,19 +59,58 @@ export function auditValue(value) {
 }
 
 let _winSessionZero = null;
-/** Windows:后端进程是否位于 Session 0(系统服务会话)。进程内只判定一次,判定失败按 false(不误报)。 */
-export function detectWindowsSessionZero(platform = process.platform) {
+let _winSessionZeroInFlight = null;
+let _winSessionZeroEpoch = 0;
+
+/** 测试隔离:重置 Windows Session 0 缓存与并发单飞状态。 */
+export function resetWindowsSessionZeroCacheForTests() {
+  _winSessionZeroEpoch += 1;
+  _winSessionZero = null;
+  _winSessionZeroInFlight = null;
+}
+
+/** Windows:后端进程是否位于 Session 0(系统服务会话)。异步单飞缓存;空输出/非数字/异常返回 false 且不写缓存。 */
+export async function detectWindowsSessionZero(platform = process.platform, deps = {}) {
   if (platform !== 'win32') return false;
+  const opts = deps && typeof deps === 'object' ? deps : {};
+  const validPid = parseValidPid(opts.pid !== undefined ? opts.pid : process.pid);
+  if (validPid === null) return false;
   if (_winSessionZero !== null) return _winSessionZero;
-  let result = false;
+  if (_winSessionZeroInFlight) return _winSessionZeroInFlight;
+
+  const run = typeof opts.execFile === 'function' ? opts.execFile : execFileAsync;
+  const timeout = typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : 3000;
+  const env = opts.env || process.env;
+  const startEpoch = _winSessionZeroEpoch;
+
+  const currentPromise = (async () => {
+    try {
+      const res = await run(
+        powershellExePath(env),
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', `(Get-Process -Id ${validPid}).SessionId`],
+        { timeout, encoding: 'utf8', windowsHide: true, maxBuffer: 1024 * 1024 },
+      );
+      const stdout = typeof res === 'string' ? res : (res && typeof res.stdout === 'string' ? res.stdout : '');
+      const trimmed = stdout.replace(/^\uFEFF/, '').trim();
+      if (!/^\d+$/.test(trimmed)) return false;
+      const result = trimmed === '0';
+      if (startEpoch === _winSessionZeroEpoch) {
+        _winSessionZero = result;
+      }
+      return result;
+    } catch {
+      return false;
+    }
+  })();
+
+  _winSessionZeroInFlight = currentPromise;
   try {
-    const out = execFileSync('powershell.exe', [
-      '-NoProfile', '-NonInteractive', '-Command', '(Get-Process -Id $PID).SessionId',
-    ], { timeout: 4000, encoding: 'utf8', windowsHide: true });
-    result = Number(String(out).trim()) === 0;
-  } catch { result = false; }
-  _winSessionZero = result;
-  return result;
+    return await currentPromise;
+  } finally {
+    if (_winSessionZeroInFlight === currentPromise) {
+      _winSessionZeroInFlight = null;
+    }
+  }
 }
 
 /** 只读检查旧用户级 ~/.claude.json 是否仍登记 ccgui-computer-use(不打印内容、不写)。 */
@@ -76,43 +118,14 @@ export async function checkLegacyRegistration(home) {
   return hasLegacyRegistration(home);
 }
 
-const MAC_ROOTS = [
-  '/Applications', '/Applications/Utilities',
-  '/System/Applications', '/System/Applications/Utilities',
-  '/System/Library/CoreServices/Applications', '/System/Library/CoreServices',
-];
-const MAC_SKIP_DIRS = new Set(['Contents', 'Resources', 'Frameworks', 'PlugIns', 'Helpers', 'XPCServices', 'MacOS']);
-const MAC_APP_MAX = 3000;
-
-/** 扫描已安装应用(含 .app 路径,供 /apps 与 /app-info)。macOS 读 Info.plist;Windows/其它返回空。 */
-export function scanInstalledApps({ platform = process.platform, home = null } = {}) {
-  if (platform !== 'darwin') return [];
-  const roots = [...MAC_ROOTS, home ? join(home, 'Applications') : null].filter(Boolean);
-  const seen = new Set();
-  const out = [];
-  const queue = roots.map((dir) => ({ dir, depth: 0 }));
-  while (queue.length && out.length < MAC_APP_MAX) {
-    const { dir, depth } = queue.shift();
-    let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
-    for (const ent of entries) {
-      const name = String(ent && ent.name ? ent.name : '');
-      if (!name || name.startsWith('.')) continue;
-      const full = join(dir, name);
-      let isDir = false;
-      try { isDir = typeof ent.isDirectory === 'function' ? ent.isDirectory() : statSync(full).isDirectory(); } catch { isDir = false; }
-      if (/\.app$/i.test(name)) {
-        const app = appFromBundleDir(full, { platform });
-        if (!app || seen.has(app.id)) continue;
-        seen.add(app.id);
-        out.push({ id: app.id, name: app.name, path: full });
-        if (out.length >= MAC_APP_MAX) break;
-        continue;
-      }
-      if (isDir && depth < 4 && !MAC_SKIP_DIRS.has(name)) queue.push({ dir: full, depth: depth + 1 });
-    }
-  }
-  return out;
+/** 扫描已安装应用(含路径,供 /apps 与 /app-info)。统一委托 cu-apps.js。 */
+export function scanInstalledApps({ platform = process.platform, home = null, ...rest } = {}) {
+  return listInstalledApps({
+    platform,
+    homedir: home ? () => home : undefined,
+    includePath: true,
+    ...rest,
+  });
 }
 
 function restartFailureMessage(e) {
@@ -157,6 +170,9 @@ export function createComputerUseControl(options = {}) {
   };
   const resolveDriverFn = typeof opts.resolveDriver === 'function' ? opts.resolveDriver : (() => resolveDriver());
   const probeFn = typeof opts.probePermissions === 'function' ? opts.probePermissions : probePermissions;
+  const detectSessionZeroFn = typeof opts.detectSessionZero === 'function'
+    ? opts.detectSessionZero
+    : detectWindowsSessionZero;
   const probeTimeoutMs = opts.probeTimeoutMs ?? 4500;
   const debounceMs = opts.restartDebounceMs ?? 100;
   const access = opts.access || {
@@ -249,9 +265,15 @@ export function createComputerUseControl(options = {}) {
 
   async function lockInfo() {
     const m = await getManager().catch(() => null);
-    if (!m || typeof m.lockStatus !== 'function') return { manager: m, held: false, lockedByOther: null };
+    if (!m || (typeof m.lockStatusAsync !== 'function' && typeof m.lockStatus !== 'function')) {
+      return { manager: m, held: false, lockedByOther: null };
+    }
     let ls;
-    try { ls = m.lockStatus() || {}; } catch { ls = {}; }
+    try {
+      ls = typeof m.lockStatusAsync === 'function'
+        ? ((await m.lockStatusAsync()) || {})
+        : (m.lockStatus() || {});
+    } catch { ls = {}; }
     return { manager: m, held: ls.held === true, lockedByOther: ls.lockedByOther || null };
   }
 
@@ -287,7 +309,7 @@ export function createComputerUseControl(options = {}) {
     const driver = await ensureDriver();
     const { manager: m, lockedByOther } = await lockInfo();
     const st = readState();
-    const sessionZero = detectWindowsSessionZero(platform);
+    const sessionZero = Boolean(await detectSessionZeroFn(platform));
     const reason = !driver ? 'CU_DRIVER_MISSING'
       : driver.invalidReason ? 'CU_DRIVER_INVALID'
         : lockedByOther ? 'CU_RUNTIME_LOCKED'
@@ -397,7 +419,7 @@ export function createComputerUseControl(options = {}) {
   async function doctor() {
     const driver = await ensureDriver();
     const { manager: m, lockedByOther } = await lockInfo();
-    const sessionZero = detectWindowsSessionZero(platform);
+    const sessionZero = Boolean(await detectSessionZeroFn(platform));
     const checks = {};
     let driverOk = false;
     if (!driver) {
@@ -639,7 +661,11 @@ export function createComputerUseControl(options = {}) {
         if (!r.ok) {
           throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'Windows 应用只接受存在且可解析的盘符绝对路径。');
         }
-        appId = r.app.id;
+        const postChecked = normalizeAppIdForGrant(r.app.id, 'win32');
+        if (!postChecked.ok) {
+          throw new CuControlError(400, 'CU_INVALID_ARGUMENT', postChecked.error);
+        }
+        appId = postChecked.id;
         winResolvedName = r.app.name;
       }
     }
@@ -793,7 +819,14 @@ export function createComputerUseControl(options = {}) {
   async function installedApps() {
     try {
       if (typeof opts.listApps === 'function') return await opts.listApps();
-      return scanInstalledApps({ platform, home: getHome() });
+      return await listInstalledAppsAsync({
+        platform,
+        homedir: getHome,
+        includePath: true,
+        fileExists: opts.fileExists,
+        realpath: opts.realpath,
+        execFile: opts.execFile,
+      });
     } catch { return []; }
   }
   async function listApps() {
@@ -825,14 +858,16 @@ export function createComputerUseControl(options = {}) {
       const app = resolved.app;
       const installed = await installedApps();
       const list = Array.isArray(installed) ? installed : [];
-      const hit = list.find((a) => a && (a.id === app.id || a.bundleId === app.id || a.id === bundleId || a.bundleId === bundleId))
+      const hit = list.find((a) => a && sameAppId(a.id || a.bundleId, app.id, 'win32'))
         || { id: app.id, name: app.name, path: app.id };
       return {
         ok: true,
         bundleId,
         installed: true,
         name: typeof hit.name === 'string' && hit.name ? hit.name : app.name,
-        path: typeof hit.path === 'string' && hit.path ? hit.path : app.id,
+        path: (typeof hit.path === 'string' && hit.path)
+          ? hit.path
+          : ((typeof hit.id === 'string' && hit.id) ? hit.id : app.id),
       };
     }
     const installed = await installedApps();
@@ -887,6 +922,8 @@ export function createComputerUseControl(options = {}) {
     } catch (e) { logErr(`[cu-grants] 前台到期恢复失败: ${errText(e)}`); }
     if (platform === 'darwin') {
       refreshPermissions({ note: true }).catch(() => { /* 探测失败回退默认 */ });
+    } else if (platform === 'win32') {
+      Promise.resolve().then(() => detectSessionZeroFn(platform)).catch(() => {});
     }
     // 旧用户级 ~/.claude.json 登记迁移:启动时后台尝试一次,不阻塞启动;失败不抛错,下次启动重试。
     if (!legacyMigrationStarted && opts.legacyMigration !== false) {
