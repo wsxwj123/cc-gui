@@ -93,11 +93,9 @@ test('T02 R225-6 PowerShell 嵌套 shell 与动态执行入口集合', () => {
 });
 
 test('T03 R225-6 PowerShell 多语句/管道/换行/脚本块/子表达式/静态与变量方法调用绕过', () => {
-  const cases = [
+  const nonDangerousCases = [
     'echo ok ; bash -c "r\\m a.txt"',
     'echo ok && wsl r\\m a.txt',
-    'echo ok || bash -c "r\\m a.txt"',
-    'echo "r\\m a.txt" | bash',
     'Write-Output hi | iex',
     'echo ok\nbash -c "r\\m a.txt"',
     'echo ok\rbash -c "r\\m a.txt"',
@@ -109,16 +107,25 @@ test('T03 R225-6 PowerShell 多语句/管道/换行/脚本块/子表达式/静�
     'Get-Process | ForEach-Object { param($x) bash -c "r\\m a" }',
     'Get-Process | ForEach-Object { return bash -c "r\\m a" }',
     'Get-Process | ForEach-Object { throw bash -c "r\\m a" }',
-    'Get-Process | ForEach-Object { [Diagnostics.Process]::Start("bash","-c rm") }',
     'Get-Process | Where-Object { $_.Name -eq [Diagnostics.Process]::Start("bash") }',
-    'Get-Process | Where-Object { $_.Name -eq $ExecutionContext.InvokeCommand.InvokeScript("rm a") }',
     'Get-Process | ForEach-Object { $x.m<# #>("a") }',
     'Get-Process | ForEach-Object { Write-Output a=# ; bash -c "r\\m a.txt" }',
     'Get-Process | ForEach-Object { Write-Output a{b}# ; bash -c "r\\m a.txt" }',
   ];
-  for (const cmd of cases) {
+  // 与接口 §1.1 一致：isDangerousCommand('PowerShell', input) 行为不变，以下 4 条命中既有 | bash 或 PS_DELETE
+  const dangerousCases = [
+    'echo ok || bash -c "r\\m a.txt"',
+    'echo "r\\m a.txt" | bash',
+    'Get-Process | ForEach-Object { [Diagnostics.Process]::Start("bash","-c rm") }',
+    'Get-Process | Where-Object { $_.Name -eq $ExecutionContext.InvokeCommand.InvokeScript("rm a") }',
+  ];
+  for (const cmd of nonDangerousCases) {
     assert.strictEqual(psCommandUnclear(cmd), true, `psCommandUnclear(${JSON.stringify(cmd)}) 应为 true`);
     assertPsF4(cmd, [true, true, true, false]);
+  }
+  for (const cmd of dangerousCases) {
+    assert.strictEqual(psCommandUnclear(cmd), true, `psCommandUnclear(${JSON.stringify(cmd)}) 应为 true`);
+    assertPsF4(cmd, [true, true, true, true]);
   }
 });
 
