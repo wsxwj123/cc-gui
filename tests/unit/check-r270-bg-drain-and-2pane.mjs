@@ -161,8 +161,11 @@ let passed = 0;
   assert.match(appSrc, /registerActivePaneStream/, 'App.jsx 须在本地流期间登记活跃窗格流');
   assert.match(appSrc, /hasOtherActivePaneStream/, 'App.jsx 须在 auto-reattach 中检查同页其他活跃窗格流');
   assert.match(appSrc, /otherPaneStreaming/, 'App.jsx 须把 otherPaneStreaming 传给 nextReattachGuard');
-  assert.match(appSrc, /releasedToken === paneStreamTokenRef\.current/, 'App.jsx 须忽略自身窗格释放通知，防冲毁 takeover 闩锁');
-  assert.match(appSrc, /!backgroundPidRef\.current/, 'App.jsx 须仅在存在 backgroundPid 时才由同页释放事件唤醒 attachRetryNonce');
+  const subIdx = appSrc.indexOf('subscribeActivePaneStreams((k, releasedToken) => {');
+  assert.ok(subIdx >= 0, 'App.jsx 须在 subscribeActivePaneStreams 回调中接收 releasedToken');
+  const subBody = appSrc.slice(subIdx, appSrc.indexOf('}), [paneStreamWatchKey]);', subIdx));
+  assert.match(subBody, /releasedToken === paneStreamTokenRef\.current/, 'subscribeActivePaneStreams 回调须忽略自身窗格释放通知，防冲毁 takeover 闩锁');
+  assert.match(subBody, /!backgroundPidRef\.current/, 'subscribeActivePaneStreams 回调须仅在存在 backgroundPid 时才唤醒 attachRetryNonce');
   passed += 1;
 }
 
