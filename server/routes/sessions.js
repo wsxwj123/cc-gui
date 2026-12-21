@@ -13,6 +13,7 @@ import { removeSessionFromPrefs } from './prefs.js';
 import { dropSessionCheckpoints } from '../utils/checkpoint-paths.js';
 import { dropXsMessagesForSession, forgetXsSession } from '../services/xsession.js';
 import { deleteRewindPoint } from '../services/rewind-points.js';
+import { deleteTurnMetrics } from '../services/turn-metrics-store.js';
 
 // Guard against path traversal: projectHash / sessionId arrive from request
 // bodies and queries, then get concatenated into fs paths. A crafted value
@@ -713,6 +714,9 @@ router.delete('/sessions/:sessionId', async (req, res) => {
     // 删不掉只记日志(只记错误代码,不记路径),不改变删除会话的结果;留下的回退点对不上任何会话记录,读取时按无效忽略。
     try { await deleteRewindPoint(sid); } catch (e) {
       console.warn(`[rewind-point] 删除会话时未能删回退点:${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
+    try { await deleteTurnMetrics(sid); } catch (e) {
+      console.warn(`[turn-metrics] 删除会话时未能删测速旁路:${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
     }
     // Best-effort: remove the .archived marker and the registry sidecar if present.
     try { await unlink(file + '.archived'); } catch {}

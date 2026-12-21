@@ -29,6 +29,8 @@ import {
   projectDirNameOf, sameProjectDirName, sameDirectoryPath, realpathWithinLimit, REALPATH_TIMED_OUT, PROJECT_DIR_NAME_MAX,
   REALPATH_TIMEOUT_MS, workspaceDirPresent, isWindowsNetworkPath, readSidecarCwd, registeredCwdOf,
 } from '../utils/safe-path.js';
+import { aggregateTurnMetrics } from './turn-metrics.js';
+import { loadTurnMetrics } from './turn-metrics-store.js';
 
 // r114:Workflow 工具的 tool_result 上附一份 workflowRun —— 前端拉磁盘快照(重建历史
 // 工作流视图)的唯一依据。两个来源:
@@ -1875,6 +1877,9 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   // L4/R07: 加载附件 sidecar,在 user 消息 push 时注入 attachments/displayText
   // (身份索引 messageId 优先,旧 textHash 兜底)。
   const attachmentsSidecar = await readAttachmentsSidecar(sessionId);
+  const turnMetricsIndex = !loc.parentSessionId
+    ? await loadTurnMetrics(sessionId).catch(() => null)
+    : null;
   // r171:上面让出过执行权,期间断开或超时的,不再往下组装。
   signal?.throwIfAborted();
   onProgress?.({ step: 'assemble', bytes: bytesRead });
@@ -1934,6 +1939,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   let lastPromptTsMs = null;
   let lastFlushedTurn = null;
   let lastFlushedNativeDur = false;
+  let userPromptsSinceFlush = 0;
 
   function flushTurn() {
     if (currentTurn && (currentTurn.text.length > 0 || currentTurn.thinking.length > 0 || currentTurn.toolCalls.length > 0)) {
@@ -1975,9 +1981,43 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         currentTurn.usageCalls = calls;
       }
       delete currentTurn._usageById;
+      if (turnMetricsIndex && (currentTurn._metricUuids?.size || currentTurn._metricMsgIds?.size)) {
+        const matchedSteps = [];
+        const seenKeys = new Set();
+        if (currentTurn._metricUuids) {
+          for (const u of currentTurn._metricUuids) {
+            const hit = turnMetricsIndex.byUuid.get(u);
+            if (hit && !seenKeys.has(hit.key)) {
+              seenKeys.add(hit.key);
+              matchedSteps.push(hit.step);
+            }
+          }
+        }
+        if (currentTurn._metricMsgIds) {
+          for (const mid of currentTurn._metricMsgIds) {
+            const hit = turnMetricsIndex.byUniqueMsgId.get(mid);
+            if (hit && !seenKeys.has(hit.key)) {
+              seenKeys.add(hit.key);
+              matchedSteps.push(hit.step);
+            }
+          }
+        }
+        if (matchedSteps.length > 0) {
+          const tm = aggregateTurnMetrics(matchedSteps, currentTurn.durationMs);
+          if (tm) currentTurn.turnMetrics = tm;
+        }
+      }
+      delete currentTurn._metricUuids;
+      delete currentTurn._metricMsgIds;
       messages.push(currentTurn);
       lastFlushedTurn = currentTurn;
       lastFlushedNativeDur = nativeDur;
+      userPromptsSinceFlush = 0;
+    } else if (currentTurn) {
+      // R251-1: 无可见内容的空回合被丢弃时必须清空 lastFlushedTurn，防止后续 turn_duration 误加到更早回合
+      lastFlushedTurn = null;
+      lastFlushedNativeDur = false;
+      userPromptsSinceFlush = 0;
     }
     currentTurn = null;
   }
@@ -2013,6 +2053,9 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       // the CLI terminal UI).
       if (record.isCompactSummary) {
         flushTurn();
+        lastFlushedTurn = null;
+        lastFlushedNativeDur = false;
+        userPromptsSinceFlush = 0;
         messages.push({ type: 'compact', uuid: record.uuid, timestamp: record.timestamp });
       } else {
         const content = normalizeContent(record.message?.content);
@@ -2045,6 +2088,11 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         if (shownText && (cmdPrompt || !isLocalCommandEcho(text))) {
           // This is a real user prompt — flush previous turn and start new user message
           flushTurn();
+          userPromptsSinceFlush += 1;
+          if (userPromptsSinceFlush >= 2) {
+            lastFlushedTurn = null;
+            lastFlushedNativeDur = false;
+          }
           sawRealUser = true;
           if (record.timestamp) {
             const promptTs = Date.parse(record.timestamp);
@@ -2092,6 +2140,9 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
 
       // If no current turn (e.g. assistant message before any user text), start one
       if (!currentTurn) {
+        lastFlushedTurn = null;
+        lastFlushedNativeDur = false;
+        userPromptsSinceFlush = 0;
         currentTurn = {
           type: 'turn',
           uuid: record.uuid,
@@ -2112,6 +2163,16 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
             : (record.timestamp ? Date.parse(record.timestamp) : NaN),
           sessionId: record.sessionId,
         };
+      }
+      if (!loc.parentSessionId && !record.isSidechain && !record.parentToolUseId && record.isApiErrorMessage !== true && !/^</.test(record.message?.model || '')) {
+        if (typeof record.uuid === 'string' && record.uuid) {
+          if (!currentTurn._metricUuids) currentTurn._metricUuids = new Set();
+          currentTurn._metricUuids.add(record.uuid);
+        }
+        if (typeof record.message?.id === 'string' && record.message.id) {
+          if (!currentTurn._metricMsgIds) currentTurn._metricMsgIds = new Set();
+          currentTurn._metricMsgIds.add(record.message.id);
+        }
       }
       // r244:读子代理转写时记下本回合每条助手记录的 uuid(recordUuids)。重新打开一个还在跑的子代理页面时先画读回的
       // 历史、再接实时流进来的部分;流里每条消息的 uuid 与转写里那条记录相同,据此去掉已落盘的重复内容
@@ -2216,6 +2277,9 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
           } else {
             lastFlushedTurn.durationMs = dur;
             lastFlushedNativeDur = true;
+          }
+          if (lastFlushedTurn.turnMetrics && Number.isFinite(lastFlushedTurn.durationMs) && lastFlushedTurn.durationMs > 0) {
+            lastFlushedTurn.turnMetrics.turnDurationMs = Math.round(lastFlushedTurn.durationMs);
           }
         }
       }

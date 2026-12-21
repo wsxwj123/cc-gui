@@ -26,6 +26,7 @@ import { isCountTokensRequest, estimateInputTokens, parseUpstreamCountTokens, CO
 import { collectRealToolResultIds } from '../utils/tool-result-reconcile.js';
 import { normalizeUserIdInBody } from '../utils/user-id-normalize.js';
 import { resolveUpstreamModel, noteModelFallback } from '../utils/model-fallback.js';
+import { recordProxyTimingStart } from '../utils/proxy-timing.js';
 
 // Fixed loopback port (distinct from openai-proxy's 8788) so the URL written into
 // settings.json survives watchdog restarts. Ephemeral fallback if it's taken.
@@ -700,6 +701,12 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       if (firstData !== null) {
         const j = parseOrUndefined(firstData);
         if (isPlainObject(j) && typeof j.type === 'string') {
+          if (j.type === 'message_start' && typeof j.message?.id === 'string' && j.message.id) {
+            recordProxyTimingStart(j.message.id, {
+              requestStartMs: ctx?.startedAt ?? Date.now(),
+              source: 'anthropic-proxy',
+            });
+          }
           await passThrough(); // 首个事件是标准 error 时由透传的逐块打码处理(只在查到凭证时改字节)
           return;
         }
@@ -733,7 +740,18 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
   if (!first) { sendNotReplyError(clientRes, '', ctx); return; }
   if (first === '{') {
     const j = parseOrUndefined(text);
-    if (isPlainObject(j) && j.type === 'message') { await passThrough(false); return; }
+    if (isPlainObject(j) && j.type === 'message') {
+      if (typeof j.id === 'string' && j.id) {
+        recordProxyTimingStart(j.id, {
+          requestStartMs: ctx?.startedAt ?? Date.now(),
+          finishedMs: Date.now(),
+          nonStreaming: true,
+          source: 'anthropic-proxy',
+        });
+      }
+      await passThrough(false);
+      return;
+    }
     if (isPlainObject(j) && j.error) { sendOkBodyError(clientRes, j, ctx); return; }
     sendNotReplyError(clientRes, isPlainObject(j) ? j : text, ctx);
     return;

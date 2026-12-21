@@ -7,6 +7,7 @@ import { liveRewindPointOf } from '../services/session-reader.js';
 import { REWIND_PENDING_CODE, REWIND_PENDING_ERROR } from '../services/rewind-points.js';
 import { SESSION_UUID_RE } from '../utils/safe-path.js';
 import { isRealUserQuestion, runFork } from '../services/fork-native.js';
+import { copyTurnMetrics } from '../services/turn-metrics-store.js';
 
 const router = Router();
 
@@ -103,7 +104,12 @@ router.post('/fork', async (req, res) => {
   } catch (e) {
     result = { ok: false, code: 'FORK_SDK_ERROR', detail: e?.stack || e?.message || String(e) };
   }
-  if (result?.ok) return res.json({ newSessionId: result.newSessionId });
+  if (result?.ok) {
+    try { await copyTurnMetrics(sid, result.newSessionId); } catch (e) {
+      console.warn(`[turn-metrics] 分叉拷贝测速旁路失败 code=${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
+    }
+    return res.json({ newSessionId: result.newSessionId });
+  }
   if (result?.code === 'ANCHOR_NOT_FOUND') return res.status(404).json({ error: 'upToUuid not found in session' });
   return sendForkFailure(res, sid, result);
 });

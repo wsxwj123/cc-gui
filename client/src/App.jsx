@@ -172,7 +172,10 @@ import { SubagentView } from './components/SubagentView.jsx';
 import BtwWindow from './components/BtwWindow.jsx';
 import { contextCanonicalKey, isValidContextResponse, pickBreakdownTier, applyExactResult, relativeAgeLabel } from './utils/contextCache.js';
 import { readCacheUsage, addCacheUsage, formatHitPct, formatHitPctOrDash, EMPTY_CACHE_USAGE } from './utils/cacheStats.js';
-import { computeTokenRate, formatTokenRate, rememberTurnRate } from './utils/tokenRate.js';
+import {
+  computeTokenRate, formatTokenRate, rememberTurnRate,
+  isContentDeltaEvent, isBufferedTailFlush, rememberTurnMetrics,
+} from './utils/tokenRate.js';
 import { publishTurnCache, subscribeTurnCache, readTurnCache } from './utils/turnCacheBus.js';
 import { ensurePricingCatalog, subscribePricingVersion, getPricingVersion } from './utils/pricingCatalog.js';
 import { afterBoot, bootSettled } from './utils/bootDefer.js';
@@ -5968,6 +5971,17 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     let firstOutputAt = 0;
     let liveOutputTokens = 0;
     let resultDurationMs = null;
+    // r253: 流式状态行分离已完成步与当前步，剥离每步 TTFT 与工具耗时
+    let settledDecodeMs = 0;
+    let settledDecodeOutTok = 0;
+    let stepStartedAt = 0;
+    let stepFirstDeltaAt = 0;
+    let stepLastDeltaAt = 0;
+    let stepOutTok = 0;
+    let stepDeltaChars = 0;
+    let lastLiveRateAt = 0;
+    let resultTurnMetrics = null;
+    let resultAssistantUuids = [];
     const markSawOutput = () => {
       if (!sawOutput) {
         sawOutput = true;
@@ -6623,6 +6637,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             setChatMessages([]);
             roundUuidsRef.current = new Set();   // r141:旧会话归档,它的 uuid 不得留到新会话
             streamOwnUuids.clear();
+            settledDecodeMs = 0; settledDecodeOutTok = 0;
+            stepStartedAt = 0; stepFirstDeltaAt = 0; stepLastDeltaAt = 0; stepOutTok = 0; stepDeltaChars = 0; lastLiveRateAt = 0;
+            resultTurnMetrics = null; resultAssistantUuids = [];
             dropUserStash(conversationResetFrom); // r118:旧会话归档,它的暂存气泡别在切回时被补回来
             dropRetained(conversationResetFrom); // r182:旧会话归档,它的留存副本一并删
             dropStashedLocalNotices(conversationResetFrom); // r246:旧会话的暂存提示同样作废
@@ -7054,6 +7071,21 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               toolUseId: event.subagentUsage.toolUseId || event.tool_use_id || null,
             });
           }
+          // r253: 服务端伴随事件 turn_metrics —— 主回合权威纯解码测速结果
+          if (event.type === 'turn_metrics' && event.turnMetrics) {
+            resultTurnMetrics = event.turnMetrics;
+            resultAssistantUuids = Array.isArray(event.assistantUuids)
+              ? event.assistantUuids.filter((u) => typeof u === 'string' && u)
+              : [];
+            if (resultAssistantUuids.length > 0) {
+              rememberTurnMetrics([...streamOwnUuids, ...resultAssistantUuids], resultTurnMetrics);
+            }
+            const tpsVal = Number(event.turnMetrics.tps);
+            if (Number.isFinite(tpsVal) && tpsVal > 0 && isCurrentTurn()) {
+              setLiveTokenRate(tpsVal);
+            }
+            continue;
+          }
           if (event.type === 'system' && event.subtype === 'task_updated'
               && ['completed', 'failed', 'killed'].includes(event.patch?.status)) {
             const _st = useStore.getState();
@@ -7074,6 +7106,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             }
           }
           if (event.type === 'system' && event.subtype === 'api_retry') {
+            stepStartedAt = 0;
+            stepFirstDeltaAt = 0;
+            stepLastDeltaAt = 0;
+            stepOutTok = 0;
+            stepDeltaChars = 0;
             const waitS = Math.ceil((event.retry_delay_ms || 0) / 1000);
             const cause = event.error_status ? `HTTP ${event.error_status}` : '连接失败';
             setLiveStatus({ text: `API 请求失败(${cause}),${waitS ? `${waitS}s 后` : ''}自动重试 第 ${event.attempt}/${event.max_retries} 次…` });
@@ -7159,7 +7196,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
             // Main turn — top-level model output
             // 等待状态(G):新一次 API 调用的内容开始到达 → 之前的重试/限流等待已结束,清行。
-            if (ev.type === 'message_start') setLiveStatus(null);
+            if (ev.type === 'message_start') {
+              setLiveStatus(null);
+              stepStartedAt = Date.now();
+              stepFirstDeltaAt = 0;
+              stepLastDeltaAt = 0;
+              stepOutTok = 0;
+              stepDeltaChars = 0;
+            }
             if (ev.type === 'message_start' && ev.message?.model) {
               setStreamingModel(ev.message.model);
               turnModel = ev.message.model; // R8-6:result.modelUsage exact 匹配用(闭包内新鲜值)
@@ -7177,10 +7221,22 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 setLiveContextUsage({ ...ev.usage, _ts: Date.now() });
               }
               if (Number(ev.usage.output_tokens) > 0) {
-                liveOutputTokens += Number(ev.usage.output_tokens);
-                const t0 = firstOutputAt || turnStreamStart || 0;
-                const r = t0 ? computeTokenRate(liveOutputTokens, Date.now() - t0) : null;
-                if (r && isCurrentTurn()) setLiveTokenRate(r);
+                const deltaOut = Number(ev.usage.output_tokens);
+                if (deltaOut > stepOutTok) {
+                  liveOutputTokens += (deltaOut - stepOutTok);
+                  stepOutTok = deltaOut;
+                }
+                const now = Date.now();
+                const curDecodeMs = stepFirstDeltaAt ? Math.max(0, now - stepFirstDeltaAt) : 0;
+                const totalOut = settledDecodeOutTok + stepOutTok;
+                const totalMs = settledDecodeMs + curDecodeMs;
+                if (totalOut >= 20 && totalMs >= 500) {
+                  const r = computeTokenRate(totalOut, totalMs);
+                  if (r && isCurrentTurn()) {
+                    setLiveTokenRate(r);
+                    lastLiveRateAt = now;
+                  }
+                }
               }
             } else if (ev.type === 'content_block_start') {
               markSawOutput(); // r65:主回合有块开始(text/thinking/tool_use)= 已有产出,离开 Connecting
@@ -7221,6 +7277,33 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               // delta 之前置位。mid-content reattach 的首片 delta 正是孤儿(其 block_start 在
               // detach 前已被消费、不在 earlyLines),它毫秒级到达,据此立刻离开 Connecting。
               markSawOutput();
+              if (isContentDeltaEvent(ev)) {
+                const now = Date.now();
+                if (!stepFirstDeltaAt) {
+                  stepFirstDeltaAt = now;
+                  if (!stepStartedAt) stepStartedAt = now;
+                }
+                stepLastDeltaAt = now;
+                const deltaText = delta.type === 'text_delta'
+                  ? delta.text
+                  : (delta.type === 'thinking_delta' ? delta.thinking : (delta.type === 'input_json_delta' ? delta.partial_json : ''));
+                stepDeltaChars += deltaText.length;
+                if (stepOutTok === 0 && (now - lastLiveRateAt) >= 500) {
+                  const curDecodeMs = now - stepFirstDeltaAt;
+                  if (curDecodeMs >= 500) {
+                    const estTok = Math.round(stepDeltaChars / 3.5);
+                    const totalOut = settledDecodeOutTok + estTok;
+                    const totalMs = settledDecodeMs + curDecodeMs;
+                    if (totalOut >= 20 && totalMs >= 500) {
+                      const r = computeTokenRate(totalOut, totalMs);
+                      if (r && isCurrentTurn()) {
+                        setLiveTokenRate(r);
+                        lastLiveRateAt = now;
+                      }
+                    }
+                  }
+                }
+              }
               if (!block) continue;
               if (delta.type === 'text_delta' && block.type === 'text') {
                 accumulatedText += delta.text || '';
@@ -7279,6 +7362,26 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 if (tailLive) { const _h = getLocalMessages(); const _oi = block.orderIdx; tailUpd((t) => tailMarkBlockDone(t, _oi, _h)); }
                 refreshHistIfDue(true);
               }
+            } else if (ev.type === 'message_stop') {
+              const now = Date.now();
+              const stepEndAt = (stepLastDeltaAt > stepFirstDeltaAt) ? stepLastDeltaAt : now;
+              const stepDecodeMs = stepFirstDeltaAt ? Math.max(0, stepEndAt - stepFirstDeltaAt) : 0;
+              const stepDurationMs = stepStartedAt ? Math.max(0, now - stepStartedAt) : stepDecodeMs;
+              const bufferedTail = isBufferedTailFlush(stepOutTok, stepDecodeMs, stepDurationMs);
+              if (stepOutTok >= 20 && stepDecodeMs >= 500 && !bufferedTail) {
+                settledDecodeOutTok += stepOutTok;
+                settledDecodeMs += stepDecodeMs;
+                const r = computeTokenRate(settledDecodeOutTok, settledDecodeMs);
+                if (r && isCurrentTurn()) {
+                  setLiveTokenRate(r);
+                  lastLiveRateAt = now;
+                }
+              }
+              stepStartedAt = 0;
+              stepFirstDeltaAt = 0;
+              stepLastDeltaAt = 0;
+              stepOutTok = 0;
+              stepDeltaChars = 0;
             }
             continue;
           }
@@ -7825,10 +7928,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // 实时提供(末次调用 = 当前真实上下文)。compact 回合的 usage 也是旧大上下文,同样不取。
           if (event.type === 'result' && !isCompact && (event.usage || event.modelUsage)) {
             resultUsage = resolveTurnUsage(event.usage, event.modelUsage, turnModel);
-            if (typeof event.duration_api_ms === 'number' && event.duration_api_ms > 0) {
-              resultDurationMs = event.duration_api_ms;
-            } else if (typeof event.duration_ms === 'number' && event.duration_ms > 0) {
+            // R251-2: 无 turn_metrics 时的回落耗时统一优先 duration_ms（与磁盘 system/turn_duration 同源）
+            if (typeof event.duration_ms === 'number' && event.duration_ms > 0) {
               resultDurationMs = event.duration_ms;
+            } else if (typeof event.duration_api_ms === 'number' && event.duration_api_ms > 0) {
+              resultDurationMs = event.duration_api_ms;
             }
           }
           // R8-6:CLI 自报窗口(result.modelUsage[*].contextWindow,静态字段)→ 徽章分母。
@@ -7990,6 +8094,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         if (finalTokensPerSec && (!reattachPid || resultDurationMs)) {
           rememberTurnRate([finalTurnUuid, ...streamOwnUuids], finalTokensPerSec);
         }
+        if (resultTurnMetrics) {
+          rememberTurnMetrics([finalTurnUuid, ...streamOwnUuids, ...resultAssistantUuids], resultTurnMetrics);
+        }
         if (retainKind && (!reattachPid || seeded)) {
           // 静默超时 / 进程退出时常带着没回执的工具调用:像停止那条路径一样补终态,工具卡不再一直转圈。
           const retainedCalls = finalizePendingToolCalls(currentToolCalls, true);
@@ -8003,6 +8110,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             blocks: applyFinalizedToBlocks(orderedBlocks, retainedCalls),
             usage: resultUsage,
             costUsd: resultCostUsd,
+            ...(resultDurationMs ? { durationMs: resultDurationMs } : {}),
+            ...(resultTurnMetrics ? { turnMetrics: resultTurnMetrics } : {}),
             tokensPerSec: finalTokensPerSec,
             subUsage: liveSubUsageAgents(useStore.getState().liveSubUsage),
             ...errorMarks,
@@ -8018,6 +8127,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           blocks: orderedBlocks,
           usage: resultUsage,
           costUsd: resultCostUsd,
+          ...(resultDurationMs ? { durationMs: resultDurationMs } : {}),
+          ...(resultTurnMetrics ? { turnMetrics: resultTurnMetrics } : {}),
           tokensPerSec: finalTokensPerSec,
           // 直播补齐:冻结副本到历史接管之间这段窗口也要看得见子代理金额,否则回合结束
           // 那一刻金额会先消失、等历史刷新回来才重现。取当时的快照(不是渲染时那份 memo)。

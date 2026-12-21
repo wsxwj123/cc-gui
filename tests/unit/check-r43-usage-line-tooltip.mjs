@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { cacheHitPct, formatHitPct, formatHitPctOrDash } from '../../client/src/utils/cacheStats.js';
+import { formatUsageLineRateSuffix } from '../../client/src/utils/tokenRate.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const files = {
@@ -57,8 +58,33 @@ for (const [name, src] of Object.entries(files)) {
       turnDenominator: denom,
       turnHitPct: denom > 0 ? (u.cacheRead / denom) * 100 : 0,
       formatHitPctOrDash,
+      usageRateTitleSuffix: '',
     });
     assert.deepEqual(out.split('\n'), golden, `${name} · ${label}: 悬停文案必须逐字等于 INTERFACE §H.2(实际 ${JSON.stringify(out)})`);
+  }
+  // R253: 有有效速率明细时在原 3 行缓存文案后追加第 4 行，不改变前 3 行逐字内容
+  {
+    const u = { input: 10, cacheRead: 90, cacheWrite: 0 };
+    const denom = 100;
+    const suffix = formatUsageLineRateSuffix({
+      tps: 68.4, mode: 'stream', ttftMs: 1120, streamingMs: 5840,
+      apiDurationMs: 6960, turnDurationMs: 14200, outputTokens: 400, stepCount: 1, bufferedCount: 0,
+    });
+    const out = render(raw, {
+      ...u,
+      cacheHitPct, formatHitPct,
+      turnDenominator: denom,
+      turnHitPct: 90,
+      formatHitPctOrDash,
+      usageRateTitleSuffix: suffix,
+    });
+    const lines = out.split('\n');
+    assert.equal(lines.length, 4, `${name}: 带有效速率明细时应为 4 行`);
+    assert.equal(lines[0], '缓存命中 90 · 缓存写入 0');
+    assert.ok(lines[3].includes('纯解码速率 68.4 tok/s'), `${name}: 第 4 行应含纯解码速率`);
+    assert.ok(lines[3].includes('首字延迟 1.1s'), `${name}: 第 4 行应含首字延迟`);
+    assert.ok(lines[3].includes('模式：流式解码'), `${name}: 第 4 行应含流式解码模式`);
+    assert.ok(lines[3].includes('整轮耗时 14.2s'), `${name}: 第 4 行应含整轮耗时`);
   }
   // 行内不得再出现这五项(黑名单按"可见文本"口径:去掉注释与悬停文案本身后再查)
   const visible = src

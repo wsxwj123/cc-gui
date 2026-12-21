@@ -11,7 +11,7 @@ import { randomUUID } from 'crypto';
 import { checkWorkspacePath, checkFileInsideDir, isPathInside, resolveProjectDirName } from '../utils/safe-path.js';
 import { parseAvatar, sanitizeAvatar, AVATAR_FILE_RE } from '../utils/avatar.js';
 import { createConnection } from 'node:net';
-import { startOpenAIProxy, setOpenAIUpstream, getProxyPort } from '../services/openai-proxy.js';
+import { startOpenAIProxy, setOpenAIUpstream, getProxyPort, resolveConfiguredOpenAIProxyPort } from '../services/openai-proxy.js';
 import { startAnthropicProxy, setAnthropicUpstream, getAnthropicProxyPort } from '../services/anthropic-proxy.js';
 import { isOfficialAnthropic, isClaudeModel, readClaudeSettingsForWrite } from '../services/model-resolver.js';
 import { applyCatalogPrefill, catalogPrefillEntry } from '../utils/model-capabilities.js';
@@ -1509,7 +1509,10 @@ async function switchToOpenAIUpstream(up, requestedModel, res) {
   // Start from the live settings.json so hooks/permissions survive the switch.
   const current = await readClaudeSettingsForWrite();
   const env = { ...(current.env || {}) };
-  env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${await pickProxyPort(DAEMON_OPENAI_PORT, port)}`;
+  const targetPort = resolveConfiguredOpenAIProxyPort() !== null
+    ? port
+    : await pickProxyPort(DAEMON_OPENAI_PORT, port);
+  env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${targetPort}`;
   // The CLI must send *some* token; the proxy ignores it and injects the real
   // upstream key itself, so we never expose the real key to the CLI env file
   // beyond what cc-switch already stores.

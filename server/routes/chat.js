@@ -50,6 +50,13 @@ import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 import { normalizeRewindResult, outcomeOfRejection, rewindFailure } from '../services/native-file-rewind.js';
 import { setSessionOpChecks, withSessionOp } from '../services/session-op-lock.js';
+import { TurnMetricsTracker } from '../services/turn-metrics.js';
+import { appendTurnMetrics } from '../services/turn-metrics-store.js';
+
+const MANUAL_COMPACT_PROMPT_RE = /^\/compact(?:\s|$)/i;
+function isManualCompactPrompt(prompt) {
+  return typeof prompt === 'string' && MANUAL_COMPACT_PROMPT_RE.test(prompt.trim());
+}
 
 // T2: 回合完成 WS 通知。前端切走会话时 SSE fetch 已被 abort(I4 渲染隔离的
 // 切会话 effect),完成信号唯一可靠的来源是服务端。每次收尾(给流发 done、会话转空闲)
@@ -3547,6 +3554,8 @@ async function handleChatPost(req, res) {
             if (messageUuid) abortHandoff(messageUuid);
             throw err;
           }
+          if (!s.metricsTracker) s.metricsTracker = new TurnMetricsTracker();
+          s.metricsTracker.startTurn(Date.now(), { isCompact: isManualCompactPrompt(turnPrompt) });
           // R13:复用同一进程开新回合 —— 记录绑到本回合的 turnEpoch 上(旧回合的记录早已
           // 在它自己的收尾点结算,pid→record 的映射换成这一回合,停止才不会停错回合)。
           if (turnRecord) bindTurnRecord(turnRecord, alivePid, s);
@@ -3883,7 +3892,9 @@ async function handleChatPost(req, res) {
     turnStopRequested: false,
     // 跨会话回合里有没有用户消息被 409 过(收尾时据此给"用户在等"续期,见 settleSlotTurn);冷启占位期被拒的,开回合时标记还没到期。
     userWaitedDuringTurn: !!internal && userWaitingOnSession(sessionId),
+    metricsTracker: new TurnMetricsTracker(),
   };
+  slot.metricsTracker.startTurn(Date.now(), { isCompact: isManualCompactPrompt(turnPrompt) });
   activeProcesses.set(procId, slot);
   registerLedgerSlot(procId, slot); // r217:向交付账本登记本进程的原生撤回
   // r151q 第 9 项:槽已登记(上面到这里没有 await),内部回合的占住由槽接替,撤掉冷启占位;起的是用户回合就清掉"用户在等"。
@@ -4337,8 +4348,25 @@ async function handleChatPost(req, res) {
         // r217:生命周期状态记进交付账本(接口 3.0.2)。r223(接口 3.6、3.7):登记过的编号推 queue-lifecycle;later 编号开了新一轮
         // 记「排队回合在跑」。进程空闲时 started 照下面的复活守卫立即转忙(isMainAgentTurnActivity 认 started),不等模型输出。
         const lifecycle = m.type === 'command_lifecycle' ? noteLifecycle(m) : null;
+        const prevQueueMark = slot.queueMark;
         const queuePush = trackQueueLifecycle(slot, procId, m, lifecycle);
         if (queuePush) broadcast(queuePush.state === 'cancelled' && releasingForShutdown.has(queuePush.uuid) ? { ...queuePush, closing: true } : queuePush);
+        if (slot.metricsTracker) {
+          const metricsNow = Date.now();
+          const queueKind = m.type === 'command_lifecycle' ? queueStartKind(prevQueueMark, m).kind : null;
+          if (slot.idle && isMainAgentTurnActivity(m)) {
+            const isToolResultOnlyUser = m.type === 'user'
+              && Array.isArray(m.message?.content)
+              && m.message.content.length > 0
+              && m.message.content.every((b) => b && b.type === 'tool_result');
+            // 仅在真正开启新回合（command_lifecycle 或新用户/任务通知输入）时清空；
+            // 无新输入的续跑（例如无 4s 收尾窗时立刻续跑下一段 stream_event）在磁盘上与上一段合并为同一回合，保留累计指标。
+            if (m.type === 'command_lifecycle' || (m.type === 'user' && !isToolResultOnlyUser)) {
+              slot.metricsTracker.startTurn(metricsNow, { isCompact: false });
+            }
+          }
+          slot.metricsTracker.onMessage(m, { now: metricsNow, queueKind });
+        }
         // r217:停回合据此判能不能发 cancel_queued(接口 3.4)。r223 第三批第 27 条:init 到了就记下、并记能力表(init 里没有能力表记为
         // 空表);能力表不含 msg_lifecycle_v1(旧版命令行)→ 这个进程在 init 之前收下的 later 编号不会有终态,账本里标出来
         // (判「会话忙」与挡新回合时不算,核对按会话文件判)。冷启动时命令行先输出钩子事件、这条消息的生命周期,init 要晚几秒。
@@ -4541,6 +4569,25 @@ async function handleChatPost(req, res) {
           lastResultLine = line;
           slot.lastResultAt = Date.now(); // stop 端点优雅窗判据(见 /stop 注释)
           slot.lastResultError = !!m.is_error; // R13:本回合真实终态用(completed / failed)
+          if (slot.metricsTracker) {
+            const settledMetrics = slot.metricsTracker.onResult(m, Date.now());
+            if (settledMetrics) {
+              const resolvedSid = (typeof m.session_id === 'string' && m.session_id)
+                ? m.session_id
+                : (slot.sessionId || null);
+              if (resolvedSid && settledMetrics.steps.length > 0) {
+                await appendTurnMetrics(resolvedSid, settledMetrics.steps).catch((err) => {
+                  console.warn(`[turn-metrics] 落盘失败 code=${String(err?.code || err?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
+                });
+              }
+              deliverLine(slot, JSON.stringify({
+                type: 'turn_metrics',
+                sessionId: resolvedSid,
+                turnMetrics: settledMetrics.turnMetrics,
+                assistantUuids: settledMetrics.assistantUuids,
+              }));
+            }
+          }
           // r10-12 仪表化:官方拒收空内容块的 400(文案在 result,cli-stream-json-error-shape)
           // → 旁路 fire-and-forget 跑 jsonl 只读体检并发 repair-hint,不碰收尾时序。
           if (m.is_error && matchOfficialEmptyBlockError(m.result)) void emitRepairHint(slot, m);

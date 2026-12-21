@@ -23,6 +23,9 @@ import {
   sendNotReplyError, sendOkBodyError, fetchFailureKind, fetchFailureNoRetry, readCapped, UNREC_MAX_UNITS, PARSE_FAIL_MAX, MESSAGE_UNPROCESSABLE,
 } from '../utils/upstream-errors.js';
 import { recordUsageIssue } from './usage-issue-log.js';
+import {
+  recordProxyTimingStart, updateProxyTimingFirstContent, finishProxyTiming, abortProxyTiming,
+} from '../utils/proxy-timing.js';
 
 // R22/R24:上游 usage 无效/自相矛盾时,把结论(含原始数字)记进服务端自有存储。
 // CLI 落盘只留官方字段,自定义键会被丢掉,所以不能让说明只挂在 usage 上;这里用
@@ -51,6 +54,13 @@ function noteUsageIssues(messageId, model, usage) {
 // stays valid across server restarts (watchdog). Falls back to an ephemeral
 // port only if this one is already taken.
 export const PROXY_PORT = 8788;
+
+export function resolveConfiguredOpenAIProxyPort() {
+  const raw = process.env.CGUI_OPENAI_PROXY_PORT;
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) return null;
+  const n = Number(raw.trim());
+  return Number.isInteger(n) && n >= 1024 && n <= 65535 ? n : null;
+}
 
 // Mutable upstream — set when the user activates an OpenAI-format provider.
 // { baseURL: 'https://host/v1', apiKey: 'sk-...' }
@@ -554,9 +564,17 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
   // anthropic 错误体(CLI 只在非 200 时透出上游 message);已发流则退化成 anthropic error 事件。
   let started = false;
   let aborted = false;
+  let firstContentMs = null;
+  let timingEntry = null;
   const ensureStarted = () => {
     if (started) return;
     started = true;
+    timingEntry = recordProxyTimingStart(msgId, {
+      requestStartMs: ctx?.attemptStartedAt ?? ctx?.startedAt ?? Date.now(),
+      firstContentMs: replayRaw ? null : firstContentMs,
+      bufferedReplay: Boolean(replayRaw),
+      source: 'openai-proxy',
+    });
     clientRes.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache',
@@ -571,6 +589,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
   // chunk:顶层带真值 error 的那一整块。还没发头 → 按归类表回非 200;已发 → 统一出口写 SSE error 事件后结束。
   const emitUpstreamError = (chunk) => {
     aborted = true;
+    abortProxyTiming(timingEntry);
     try {
       sendOkBodyError(clientRes, chunk, ctx, normalizeContextOverflow);
     } finally {
@@ -645,6 +664,18 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
     if (!choice) return;
     const delta = choice.delta || {};
 
+    if (!replayRaw && firstContentMs === null) {
+      const hasContent = (
+        (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) ||
+        (typeof delta.content === 'string' && delta.content.length > 0) ||
+        (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0)
+      );
+      if (hasContent) {
+        firstContentMs = Date.now();
+        if (timingEntry) updateProxyTimingFirstContent(timingEntry, firstContentMs);
+      }
+    }
+
     // r26-G11:deepseek-reasoner 等上游的思考内容走 delta.reasoning_content,此前
     // 没有分支被静默丢弃 → 翻成 anthropic thinking 流(thinking_delta,与 anthropic
     // 路 thinking 块输出形态对齐)。放在 content 分支前:reasoning 正常先于正文到达。
@@ -708,6 +739,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
   const stopOverBudget = () => {
     if (started && parseFailures >= PARSE_FAIL_MAX) {
       aborted = true;
+      abortProxyTiming(timingEntry);
       sendUpstreamError(clientRes, { status: 502, message: '上游流解析失败次数过多,回复不完整,已中止', noRetry: true, secrets: ctx.secrets });
     } else {
       finish();
@@ -795,6 +827,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
       sse(clientRes, 'content_block_stop', { type: 'content_block_stop', index: entry.anthropicIndex });
     }
     noteUsageIssues(msgId, model, usage);
+    finishProxyTiming(timingEntry, { finishedMs: Date.now() });
     sse(clientRes, 'message_delta', { type: 'message_delta',
       delta: { stop_reason: STOP_MAP[finishReason] || 'end_turn', stop_sequence: null },
       usage: usage || { output_tokens: 0 } });
@@ -804,6 +837,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
 
   upstreamRes.on('error', (err) => {
     if (aborted) return;
+    abortProxyTiming(timingEntry);
     if (!started) {
       // 服务商已回 200 后读正文断开:请求已发出、服务商可能已开始处理,重试可能重复扣费 → 别重试
       sendUpstreamError(clientRes, { status: 502, message: 'upstream stream error: ' + (err?.message || ''), noRetry: true, secrets: ctx.secrets });
@@ -936,8 +970,15 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
     message.tool_calls = [...tools.entries()].sort((a, b) => a[0] - b[0])
       .map(([idx, t]) => ({ ...t, id: t.id || ('toolu_' + idx + '_' + Math.random().toString(36).slice(2, 10)) }));
   }
+  const msg = openAIToAnthropicMessage({ id, choices: [{ index: 0, message, finish_reason: finishReason }], usage }, model);
+  recordProxyTimingStart(msg.id, {
+    requestStartMs: ctx?.attemptStartedAt ?? ctx?.startedAt ?? Date.now(),
+    finishedMs: Date.now(),
+    nonStreaming: true,
+    source: 'openai-proxy',
+  });
   clientRes.writeHead(200, { 'Content-Type': 'application/json' });
-  clientRes.end(JSON.stringify(openAIToAnthropicMessage({ id, choices: [{ index: 0, message, finish_reason: finishReason }], usage }, model)));
+  clientRes.end(JSON.stringify(msg));
 }
 
 async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
@@ -972,8 +1013,15 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
   if (j && j.error) { sendOkBodyError(clientRes, j, ctx, normalizeContextOverflow); return; }
   // 规则 3:回复的形状 → 第 1 / 2 类,照旧转换
   if (isReplyShape(j)) {
+    const msg = openAIToAnthropicMessage(j, model);
+    recordProxyTimingStart(msg.id, {
+      requestStartMs: ctx?.attemptStartedAt ?? ctx?.startedAt ?? Date.now(),
+      finishedMs: Date.now(),
+      nonStreaming: true,
+      source: 'openai-proxy',
+    });
     clientRes.writeHead(200, { 'Content-Type': 'application/json' });
-    clientRes.end(JSON.stringify(openAIToAnthropicMessage(j, model)));
+    clientRes.end(JSON.stringify(msg));
     return;
   }
   // 行首(可带空白)的 data: 行。与 /(^|\n)\s*data:/ 等价;\s* 会跨行回溯,正文是大量换行时耗时按平方增长,这里只在一行内回溯。
@@ -1064,6 +1112,7 @@ async function handle(req, clientRes) {
   // fetch 会无限挂 → CLI 永久 "connecting" 无反馈(用户实报)。90s 到点 abort → 转 502 报错。
   // 收到响应头(fetch settle)即 clearTimeout,故正文流式不受影响(长回复不会被切断)。
   const postUpstream = (payload) => {
+    ctx.attemptStartedAt = Date.now();
     const ac = new AbortController();
     inflight = ac;
     if (clientGone) ac.abort();
@@ -1157,7 +1206,7 @@ function streamFromWeb(webStream) {
   return emitter;
 }
 
-export function startOpenAIProxy(port = PROXY_PORT) {
+export function startOpenAIProxy(port = resolveConfiguredOpenAIProxyPort() ?? PROXY_PORT) {
   if (server) return boundPort;
   server = http.createServer((req, res) => { handle(req, res).catch(() => { try { res.end(); } catch {} }); });
   return new Promise((resolve) => {
