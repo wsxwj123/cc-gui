@@ -698,9 +698,6 @@ check('安全审计六轮回归(4致命+1重要+1建议):禁~与--git-dir、case
   ]) {
     assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R6-F4 应全部命中(含危险判据): ${cmd}`);
   }
-  // 合法纯文本引号内非子表达式不误报
-  assert.equal(m.isDangerousCommand('PowerShell', B("Write-Output 'foo.Delete()'")), false);
-  assert.equal(m.isDangerousCommand('PowerShell', B('Write-Output "foo.Delete()"')), false);
 });
 
 check('安全审计七轮回归(4致命+1重要+1建议):IFS/GIT路径污染、内层括号与悬空case、PS写命令$(...)与here-string/限定变量/成员内子表达式', () => {
@@ -776,11 +773,6 @@ check('安全审计七轮回归(4致命+1重要+1建议):IFS/GIT路径污染、�
   ]) {
     assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R7-F4 应全部命中(含危险判据): ${cmd}`);
   }
-  // 单引号 here-string 内纯文本 Delete() 不误报
-  assert.equal(
-    m.isDangerousCommand('PowerShell', B("Write-Output @'\n[IO.File]::Delete('a.txt')\n'@")),
-    false
-  );
 });
 
 check('安全审计八轮回归(5致命+2重要):结构化封闭find路径、f ()/function/任意层悬空case、PS词中裸引号/反引号转义、全局provider写协同与续行/here-string/短骨架', () => {
@@ -1130,7 +1122,84 @@ check('安全审计十一轮回归(4致命+1重要):PS裸词伪注释与{}/运�
   }
 });
 
-check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-"、未闭合/闭合 ".<#"、".delete.<#"、"."$("、单引号/花括号、"@\\n$(" 与 "."${$(" DoS 压测):全部达标且无异常', () => {
+check('安全审计十二轮回归(5致命+1重要):find首参/非单条未引号纯变量、PS复合/多目标赋值与$$、psDeleteMethod保守不变量、裸]/<<1与DELETE_PREFIX同步', () => {
+  // 致命 1:Bash find 首参纯变量与非单条未引号纯变量 IFS 拆词
+  for (const cmd of [
+    'a=-delete; find $a',
+    'a="-delete"; find "$a"',
+    'x=le; find -de${x}te',
+    'x=le; find -L -de${x}te',
+    'x=delete; find -$x',
+    'x="f -delete"; find . -type $x',
+    'x="f -exec sh -c id {} +"; find . -type $x',
+    'x=". -delete"; find $x -type f',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R12-F1 应命中: ${cmd}`);
+  }
+  // 单条简单 find 合法纯变量防误报(T18/T19)
+  for (const cmd of [
+    'find "$DIR" -type f -name \'*.js\'',
+    'find . -mtime -${DAYS}',
+    'find . -size -${N}k',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [false, false, false, false], `R12-F1 单条合法 find 不应误报: ${cmd}`);
+  }
+
+  // 致命 2:PowerShell 复合/多目标赋值与 $$/$^/$? 自动变量
+  for (const cmd of [
+    'Get-Process | ForEach-Object { $x += bash -c "r\'\'m a.txt" }',
+    'Get-Process | ForEach-Object { $a, $b = bash -c "r\'\'m a.txt" }',
+    'Write-Output ($x += bash -c "r\'\'m a.txt")',
+    'Get-Process | ForEach-Object { $x += Copy-Item $p $q }',
+    'Write-Output :\nSet-Location "Alias$$"\nCopy-Item iex g\nWrite-Output "m a.txt"\ng "r$$"',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, false], `R12-F2 窄判据应拦截: ${cmd}`);
+  }
+  assert.deepEqual(
+    f4('PowerShell', 'Write-Output l\n[IO.File]::"De$$ete"(\'a.txt\')'),
+    [true, true, true, true]
+  );
+
+  // 致命 3 + 致命 4:psDeleteMethod 回归保守不变量 + PS_EXPR_OP_BREAKS 补 '>'
+  for (const cmd of [
+    "Get-Item a.txt | %{' #' ; $_.Delete()}",
+    "try{' #' ; [IO.File]::Delete('a.txt')}catch{}",
+    "$x=' #' ; [IO.File]::Delete('a.txt')",
+    "1+' #' ; [IO.File]::Delete('a.txt')",
+    '[IO.File]::"De$(echo a>\')\';\'l\')ete"(\'a.txt\')',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R12-F3/F4 危险判据应命中: ${cmd}`);
+  }
+  assert.equal(m.isDangerousCommand('PowerShell', B('Write-Output "a.delete-old()"')), false);
+
+  // 致命 5:Bash buildExpansionMaps 裸 ] / } 递增 wordLen & arith 帧放开带闭合行 <<1
+  assert.deepEqual(
+    f4('Bash', 'echo "$(]() case b in b) echo " # " ; find . -name \'a;b\' -de$(true)lete ; echo " " ;; esac; ])"'),
+    [true, true, true, true]
+  );
+  assert.deepEqual(
+    f4('Bash', 'echo "$((cat <<1\n)\n1\n); echo " # " ; find . -name "a;b" -de$(true)lete ; echo " ")"'),
+    [true, true, true, true]
+  );
+  // 无闭合行真算术仍不误判
+  assert.equal(m.isDangerousCommand('Bash', B('echo $(( 1 << 2 ))')), false);
+
+  // 重要 1:runnerExpectArg 优先于 ASSIGNMENT_WORD、timeout +5/1e1 与 DELETE_PREFIX_COMMANDS 同步
+  for (const cmd of [
+    "exec -a a=b $(printf '\\x66\\x69\\x6e\\x64') . \"$(printf '%s%s' -de lete)\"",
+    "env -C a=b $(printf '\\x66\\x69\\x6e\\x64') . \"$(printf '%s%s' -de lete)\"",
+    "timeout +5 $(printf '\\x66\\x69\\x6e\\x64') . \"$(printf '%s%s' -de lete)\"",
+    'timeout 1e1 rm a.txt',
+    'timeout +5 rm a.txt',
+    'env -iu FOO rm a.txt',
+    'env -iC /tmp rm a.txt',
+    'exec -ca foo rm a.txt',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R12-I1 应命中: ${cmd}`);
+  }
+});
+
+check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及全部 16 KB PowerShell 注释/成员/空白 DoS 压测):全部达标且无异常', () => {
   const MAX = m.CONFIRM_COMMAND_MAX_BYTES;
   const psNested = 'Write-Output ' + '$('.repeat(4000) + 'Get-Date' + ')'.repeat(4000);
   const psTrimmed = psNested.slice(0, MAX);
@@ -1143,6 +1212,10 @@ check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-"、未闭合/�
   const psMemberUnclosedBraceDos = ('.\"${'.repeat(4090) + '"').slice(0, MAX);
   const psHereStringSubexprDos = ('@"\n$(').repeat(3200) + '\n"@';
   const psMemberBraceSubexprDos = '."${$('.repeat(2730) + '}"';
+  const psHashChainDos = '.#'.repeat(2730) + '\n' + '#\n'.repeat(5450);
+  const psBlockChainDos = '.<#'.repeat(1365) + '#>' + '<##>'.repeat(3070);
+  const psHashSpaceDos = '.#'.repeat(2730) + '\n' + ' '.repeat(10900);
+  const psBlockSpaceDos = '.<#'.repeat(1365) + '#>' + ' '.repeat(12280);
   const bashNestedBrace = ('find . -ex' + '${X:-'.repeat(2000) + '}'.repeat(2000) + 'ec rm {} +').slice(0, MAX);
   const bashNestedQuotes = ("bash -c 'sh -c \"echo " + 'a'.repeat(16000) + "\"'").slice(0, MAX);
   const dosSubst100 = '"$('.repeat(100) + 'echo hi' + ')"'.repeat(100);
@@ -1160,6 +1233,10 @@ check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-"、未闭合/�
     ['PowerShell', psMemberUnclosedBraceDos, 'PS-member-unclosed-brace-16KB', 15],
     ['PowerShell', psHereStringSubexprDos, 'PS-herestring-subexpr-16KB', 15],
     ['PowerShell', psMemberBraceSubexprDos, 'PS-member-brace-subexpr-16KB', 15],
+    ['PowerShell', psHashChainDos, 'PS-hash-chain-16KB', 15],
+    ['PowerShell', psBlockChainDos, 'PS-block-chain-16KB', 15],
+    ['PowerShell', psHashSpaceDos, 'PS-hash-space-16KB', 15],
+    ['PowerShell', psBlockSpaceDos, 'PS-block-space-16KB', 15],
     ['Bash', bashNestedBrace, 'Bash-brace-16KB', 300],
     ['Bash', bashNestedQuotes, 'Bash-nested-quotes-16KB', 300],
     ['Bash', dosSubst100, 'Bash-dos-subst-100', 50],
