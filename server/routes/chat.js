@@ -5172,7 +5172,8 @@ export function validateSteerRequest(body) {
   const sessionId = body.sessionId.trim();
   const uuid = body.uuid.trim().toLowerCase();
   if (!STEER_SESSION_RE.test(sessionId) || uuid.length > 128 || !STEER_UUID_RE.test(uuid) || !body.content.trim()) return null;
-  return { sessionId, uuid, content: body.content };
+  const effort = (typeof body.effort === 'string' && VALID_EFFORTS.has(body.effort)) ? body.effort : null;
+  return effort ? { sessionId, uuid, content: body.content, effort } : { sessionId, uuid, content: body.content };
 }
 
 export function acceptSteer(procs, request) {
@@ -5282,6 +5283,54 @@ export function pushToBusySlot(procs, request, { priority = null } = {}) {
 // 处理器是 async:意外异常不再由框架回 500,而会变成没人处理的拒绝、请求悬着。整体兜底 ——
 // 还没发出应答就回与 acceptSteer 推送失败时相同的 500(页面按「结果不明」处理,用同一标识重试、回执去重)。
 // export 仅为可单测(procs 可注入)。
+// r237-2:回合进行中排队/并入/引导推入前的思考强度热切限时(1500ms),小于前端 QUEUE_TIMEOUTS
+// (deliver/steer 4000ms、promote 6000ms 含最多 1500ms 撤回),避免热切卡住导致前端先超时转核对撤回。
+const QUEUE_EFFORT_HOT_SWITCH_TIMEOUT_MS = 1500;
+
+// r237-2:回合进行中排队交付 / 并入 / 引导推入前检测思考强度变化,若与在跑进程当前强度不同则经原生
+// applyFlagSettings 热切并同步 slot.currentEffort。无变化或无需热切时同步返回 null(不产生多余微任务让出);
+// 失败或超时仅打警告,绝不阻断推入。
+function applyEffortForBusySlot(procs, sessionId, effort) {
+  if (typeof effort !== 'string' || !VALID_EFFORTS.has(effort)) return null;
+  const hit = findBusySlot(procs, sessionId);
+  if (!hit) return null;
+  const { slot } = hit;
+  if (slot.currentEffort === effort || typeof slot.query?.applyFlagSettings !== 'function') return null;
+  let pending;
+  try {
+    pending = slot.query.applyFlagSettings({ effortLevel: effort });
+  } catch (e) {
+    console.warn(`[chat] 推入前热切思考强度失败(${effort}):`, e?.message || e);
+    return null;
+  }
+  return withControlTimeout(Promise.resolve(pending), QUEUE_EFFORT_HOT_SWITCH_TIMEOUT_MS, '切换思考强度')
+    .then(() => {
+      slot.currentEffort = effort;
+      return true;
+    })
+    .catch((e) => {
+      if (e?.controlTimeout) slot.currentEffort = undefined;
+      console.warn(`[chat] 推入前热切思考强度失败(${effort}):`, e?.message || e);
+      return false;
+    });
+}
+
+// r237-2:steer 热切前的只读预检(口径与 acceptSteer / pushToBusySlot(priority:null) / promote 对齐),
+// 避免在重号/冲突/已撤回/无在跑槽场景下篡改进程 currentEffort。
+function canPrecheckEffortForSteer(procs, request) {
+  for (const slot of procs.values()) {
+    if (!slot || slot.sessionId !== request.sessionId) continue;
+    if (slot.steerReceipts?.get(request.uuid) !== undefined) return false;
+  }
+  if (isMessageWithdrawn(request.uuid)) return false;
+  const prior = handoffStateOf(request.uuid);
+  if (prior.known && !(!prior.slotAlive && handoffVerdictOf(request.uuid) === null
+    && (!prior.sessionId || prior.sessionId === request.sessionId))) {
+    return false;
+  }
+  return !!findBusySlot(procs, request.sessionId);
+}
+
 export async function handleSteerPost(req, res, procs = activeProcesses) {
   try {
     const request = validateSteerRequest(req.body);
@@ -5290,6 +5339,10 @@ export async function handleSteerPost(req, res, procs = activeProcesses) {
     }
     const plan = planTurnContent(request.content, () => steerModelFor(req.body, request.sessionId, procs));
     const { content, imageAttachFields } = plan.read ? await readTurnImages(plan.text) : plan;
+    if (request.effort && canPrecheckEffortForSteer(procs, request)) {
+      const switching = applyEffortForBusySlot(procs, request.sessionId, request.effort);
+      if (switching && typeof switching.then === 'function') await switching;
+    }
     const result = acceptSteer(procs, { ...request, pushContent: content });
     res.status(result.status).json(result.status === 200 ? { ...result.body, ...imageAttachFields } : result.body);
   } catch {
@@ -5340,6 +5393,8 @@ const queueHandlers = createQueueHandlers({
     const plan = planTurnContent(content, () => steerModelFor(body, sessionId, activeProcesses));
     return plan.read ? readTurnImages(plan.text) : plan;
   },
+  // r237-2:排队交付与并入推入前热切思考强度(与 /api/chat/steer 同口径)。
+  applyEffort: (sessionId, effort) => applyEffortForBusySlot(activeProcesses, sessionId, effort),
 });
 router.post('/chat/queue', (req, res) => queueHandlers.queue(req, res));
 router.post('/chat/queue/withdraw', (req, res) => queueHandlers.withdraw(req, res));

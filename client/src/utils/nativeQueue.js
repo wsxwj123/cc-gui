@@ -6,9 +6,11 @@ import { isDelivered } from './steerQueue.js';
 
 // 接口 3.9.10 的超时(毫秒)。
 export const QUEUE_TIMEOUTS = Object.freeze({ deliver: 4000, withdraw: 4000, promote: 6000, status: 8000, steer: 4000 });
-// 接口 3.9.7:待核对条目保持时 5000 毫秒后再查;除 busyBy:'cli' 外连续 12 次仍保持 → 转人工复核。
+// 接口 3.9.7:待核对条目保持时 5000 毫秒后再查;除 busyBy:'cli' 外连续 12 次仍保持 → 转人工复核;
+// r223-1:单条目总等待时长达到 10 分钟时,无论 busyBy 为何(含 'cli'/'backend')一律转人工复核,防止旧版 CLI 永久挂死。
 export const RECONCILE_RETRY_MS = 5000;
 export const RECONCILE_HOLD_LIMIT = 12;
+export const RECONCILE_MAX_WAIT_MS = 10 * 60 * 1000;
 // 接口 3.2 / 3.4:一次最多 64 个编号。
 export const QUEUE_UUIDS_MAX = 64;
 
@@ -61,12 +63,14 @@ async function postJson(url, payload, timeoutMs) {
   }
 }
 
-export const requestDeliver = ({ sessionId, uuid, content }) => postJson('/api/chat/queue', { sessionId, uuid, content }, QUEUE_TIMEOUTS.deliver);
+const withOptionalEffort = (payload, effort) => (typeof effort === 'string' && effort ? { ...payload, effort } : payload);
+
+export const requestDeliver = ({ sessionId, uuid, content, effort }) => postJson('/api/chat/queue', withOptionalEffort({ sessionId, uuid, content }, effort), QUEUE_TIMEOUTS.deliver);
 export const requestWithdraw = ({ sessionId, uuids }) => postJson('/api/chat/queue/withdraw', { sessionId, uuids }, QUEUE_TIMEOUTS.withdraw);
-export const requestPromote = ({ sessionId, uuid, newUuid, content }) => postJson('/api/chat/queue/promote', { sessionId, uuid, newUuid, content }, QUEUE_TIMEOUTS.promote);
+export const requestPromote = ({ sessionId, uuid, newUuid, content, effort }) => postJson('/api/chat/queue/promote', withOptionalEffort({ sessionId, uuid, newUuid, content }, effort), QUEUE_TIMEOUTS.promote);
 export const requestStatus = ({ sessionId, cwd, since, uuids }) => postJson('/api/chat/queue/status', { sessionId, cwd, since, uuids }, QUEUE_TIMEOUTS.status);
 // Cmd/Ctrl+Enter 与本地待发队首的 ⚡ 沿用 /api/chat/steer(请求与应答不变,接口 3.12)。
-export const requestSteer = ({ sessionId, uuid, content }) => postJson('/api/chat/steer', { sessionId, content, uuid }, QUEUE_TIMEOUTS.steer);
+export const requestSteer = ({ sessionId, uuid, content, effort }) => postJson('/api/chat/steer', withOptionalEffort({ sessionId, content, uuid }, effort), QUEUE_TIMEOUTS.steer);
 
 // 3.2 的应答 → decideAfterWithdraw 的入参:只有 200 且 ok 的应答体算数,其余(500、网络错误、超时)为 null。
 export const withdrawResultOf = (res) => (res && !res.networkError && res.status === 200 && res.body?.ok === true ? res.body : null);
