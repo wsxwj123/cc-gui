@@ -1715,6 +1715,50 @@ process.on('unhandledRejection', (err) => unhandled.push(err));
     }
   }
 
+  // (6o) W15 九轮安全审计终审收口回归(<!--> / <!---> 同源正向扫描 + 64 KiB 线性性能压测)
+  {
+    const validHead = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"';
+    const segs6 = KEY.match(/.{1,6}/g); // 全部 <=6 字节, 任何单片不自命中
+    const spanPad = '<span></span>'.repeat(320); // 4160B
+
+    for (const [lbl, trickyOpen] of [
+      ['<!--> 伪闭合注释头', '<!-->' + 'z'.repeat(180)],
+      ['<!---> 伪闭合注释头', '<!--->' + 'z'.repeat(180)],
+    ]) {
+      const chunks = [validHead + 'a'.repeat(1100 * 1024) + segs6[0] + spanPad + trickyOpen];
+      for (let i = 0; i < 22; i++) chunks.push('-->' + spanPad + trickyOpen);
+      chunks.push('-->' + segs6[1] + spanPad + trickyOpen);
+      for (let i = 0; i < 22; i++) chunks.push('-->' + spanPad + trickyOpen);
+      chunks.push('-->' + segs6[2] + '"}}\n\n');
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        for (const c of chunks) { res.write(c); await new Promise((r) => setTimeout(r, 2)); }
+        res.end();
+      };
+      const r = await postAn(true);
+      assert.equal(r.status, 200);
+      assert.ok(r.buf.toString('utf8').includes('event: error'), `W15-F1 ${lbl} 23 片冲刷必须触发 fatal`);
+    }
+    ok('W15-F1 <!--> and <!---> fake-closing comment heads blocked');
+
+    // 64 KiB '<!--'.repeat(16384) 与 '<a'.repeat(32768) 严格 O(n) < 20ms
+    const cmt64k = '<!--'.repeat(16384);
+    const tag64k = '<a'.repeat(32768);
+    const t0 = Date.now();
+    normalizeVisibleForScan(cmt64k, false, { inEscString: 0, mode: 'none', htmlPending: '' }, false);
+    findNormalizedTailSplit(cmt64k, 256);
+    const msCmt = Date.now() - t0;
+    assert.ok(msCmt < 20, `W15-Perf 64KiB <!-- 耗时 ${msCmt}ms 应 < 20ms`);
+
+    const t1 = Date.now();
+    normalizeVisibleForScan(tag64k, false, { inEscString: 0, mode: 'none', htmlPending: '' }, false);
+    findNormalizedTailSplit(tag64k, 256);
+    const msTag = Date.now() - t1;
+    assert.ok(msTag < 20, `W15-Perf 64KiB <a 耗时 ${msTag}ms 应 < 20ms`);
+    ok(`W15-Perf 64KiB <!-- / <a O(n) (${msCmt}ms / ${msTag}ms)`);
+  }
+
   await new Promise((r) => upstream.close(r));
 }
 

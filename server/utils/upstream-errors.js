@@ -472,6 +472,59 @@ function matchHtmlTagEnd(str, i) {
   return -1;
 }
 
+// 判断 lt 处是否为 matchHtmlTagEnd 可能匹配的未闭合 HTML/注释前缀(严格同源)
+function isPotentialHtmlStart(s, lt) {
+  const len = s.length;
+  if (lt + 1 >= len) return true; // 孤立尾 '<'
+  const c1 = s.charCodeAt(lt + 1);
+  if (isAsciiLetter(c1) || c1 === 0x21) return true; // <a... / <!... (含 <!- / <!-- / <!--> / <!--->)
+  if (c1 === 0x2f) {
+    if (lt + 2 >= len) return true; // 孤立尾 '</'
+    return isAsciiLetter(s.charCodeAt(lt + 2));
+  }
+  return false;
+}
+
+// 与 matchHtmlTagEnd 100% 同源的正向线性扫描:
+// 寻找末尾 255 码元内最早的未闭合 HTML 标签/注释起点; 找不到返回 -1。
+// 内部按 nextCmtClose / nextGt 单调缓存位置, 对 64 KiB '<!--'.repeat(16384) / '<a'.repeat(32768) 严格 O(n)。
+function findUnclosedHtmlTailStart(s) {
+  const len = s.length;
+  if (len === 0) return -1;
+  const hMin = Math.max(0, len - 255);
+  let nextCmtClose = -2;
+  let nextGt = -2;
+  for (let i = 0; i < len;) {
+    const lt = s.indexOf('<', i);
+    if (lt === -1) return -1;
+    let end = -1;
+    const isComment = lt + 3 < len && s.charCodeAt(lt + 1) === 0x21
+      && s.charCodeAt(lt + 2) === 0x2d && s.charCodeAt(lt + 3) === 0x2d;
+    if (isComment) {
+      if (nextCmtClose !== -1) {
+        if (nextCmtClose < lt + 4) nextCmtClose = s.indexOf('-->', lt + 4);
+        if (nextCmtClose !== -1 && nextCmtClose + 2 < Math.min(len, lt + 256)) {
+          end = nextCmtClose + 3;
+        }
+      }
+    } else if (nextGt !== -1) {
+      if (nextGt <= lt) nextGt = s.indexOf('>', lt + 1);
+      if (nextGt !== -1 && nextGt < Math.min(len, lt + 256)) {
+        end = matchHtmlTagEnd(s, lt);
+      }
+    }
+    if (end !== -1) {
+      i = end;
+      continue;
+    }
+    if (lt >= hMin && isPotentialHtmlStart(s, lt)) {
+      if (isComment || s.indexOf('<', lt + 1) === -1) return lt;
+    }
+    i = lt + 1;
+  }
+  return -1;
+}
+
 function buildStage3bView(str, prevStarts, prevEnds, keepCommentPayloads = false) {
   const len = str.length;
   const starts = new Int32Array(len);
@@ -777,19 +830,8 @@ export function normalizeVisibleForScan(text, keepPayloads = false, escState = n
     escState.htmlPending = '';
     if (!s3a) return '';
     if (!flush) {
-      const hMin = Math.max(0, s3a.length - 255);
-      let holdAt = s3a.length;
-      const lastCmtClose = s3a.lastIndexOf('-->');
-      const cmtAfterClose = lastCmtClose === -1 ? 0 : lastCmtClose + 3;
-      const earliestCmt = s3a.indexOf('<!--', Math.max(hMin, cmtAfterClose));
-      if (earliestCmt !== -1) {
-        holdAt = Math.min(holdAt, earliestCmt);
-      }
-      const lastLt = s3a.lastIndexOf('<');
-      if (lastLt >= hMin && s3a.indexOf('>', lastLt + 1) === -1) {
-        holdAt = Math.min(holdAt, lastLt);
-      }
-      if (holdAt < s3a.length) {
+      const holdAt = findUnclosedHtmlTailStart(s3a);
+      if (holdAt !== -1) {
         escState.htmlPending = s3a.slice(holdAt);
         s3a = s3a.slice(0, holdAt);
       }
@@ -1063,16 +1105,10 @@ export function findNormalizedTailSplit(text, windowBytes = 256) {
   }
   const normHtml = uint16ToString(htmlCodes, htmlLen);
 
-  // 5) 在同源归一化串 normHtml 上统一扫描最早未闭合 <!-- 与未闭合 <
-  const lastCmtClose = normHtml.lastIndexOf('-->');
-  const cmtAfterClose = lastCmtClose === -1 ? 0 : lastCmtClose + 3;
-  const earliestCmt = normHtml.indexOf('<!--', cmtAfterClose);
-  if (earliestCmt !== -1) {
-    cut = Math.min(cut, winStart + htmlStarts[earliestCmt]);
-  }
-  const lastLt = normHtml.lastIndexOf('<');
-  if (lastLt !== -1 && normHtml.indexOf('>', lastLt + 1) === -1) {
-    cut = Math.min(cut, winStart + htmlStarts[lastLt]);
+  // 5) 在同源归一化串 normHtml 上用与 matchHtmlTagEnd 同源的正向线性扫描定位最早未闭合 HTML/注释
+  const unclosedHtml = findUnclosedHtmlTailStart(normHtml);
+  if (unclosedHtml !== -1) {
+    cut = Math.min(cut, winStart + htmlStarts[unclosedHtml]);
   }
 
   return cut;
@@ -1341,9 +1377,15 @@ export async function readCapped(body, maxBytes = ERROR_BODY_MAX_BYTES) {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        chunks.push(Buffer.from(value));
-        total += value.byteLength;
-        if (total > maxBytes) { overflow = true; break; }
+        const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+        if (total + buf.length > maxBytes) {
+          const room = maxBytes - total;
+          if (room > 0) chunks.push(buf.subarray(0, room));
+          overflow = true;
+          break;
+        }
+        chunks.push(buf);
+        total += buf.length;
       }
     } catch {
       failed = true;
@@ -1354,8 +1396,7 @@ export async function readCapped(body, maxBytes = ERROR_BODY_MAX_BYTES) {
       try { reader.releaseLock(); } catch {}
     }
   }
-  const buf = Buffer.concat(chunks);
-  return { buf: overflow ? buf.subarray(0, maxBytes) : buf, overflow, failed };
+  return { buf: Buffer.concat(chunks), overflow, failed };
 }
 
 // ── 唯一的错误写出口 ──────────────────────────────────────────────────────────
