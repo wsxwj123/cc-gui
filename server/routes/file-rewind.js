@@ -22,7 +22,7 @@ import { isRefId } from '../utils/message-anchor.js';
 import { withSessionOp } from '../services/session-op-lock.js';
 import { withSideRewind, isCheckpointMissingText, SIDE_REWIND_TIMEOUT_MS } from '../services/native-file-rewind.js';
 import { workspaceTrustGate } from '../services/workspace-trust.js';
-import { listFileCheckpoints, planFileRestore, applyFileRestore } from '../services/file-history-restore.js';
+import { listFileCheckpoints, planFileRestore, applyFileRestore, selectRewindCwd } from '../services/file-history-restore.js';
 import { rewindFilesOnLiveSlot, rewindProbeLaunch, LIVE_REWIND_TIMEOUT_MS } from './chat.js';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import { safeId } from './sessions.js';
@@ -114,19 +114,26 @@ function isPromptInView(view, messageUuid) {
 // 工作目录展开备份登记里的相对路径,登记又以启动目录为基准;给最后一条的 cwd(sdkDirOf)的话,模型中途 cd 进子目录之后预演
 // 清单会错成 sub/sub/… 、真还原一个文件也不动(.devflow/SECURITY-r228-native-checkpoint.md 末尾实测)。
 // → flow 的返回值 | { busy:true }(续接进程没有名额)| { failed }(会话记录里没有工作目录,起不了续接进程)
-async function withExecutor(d, { sessionId, messageUuid, cwd }, flow) {
-  const live = await flow((dryRun) => d.liveRewind(sessionId, messageUuid, { dryRun, timeoutMs: d.liveTimeoutMs }));
+async function withExecutor(d, { sessionId, messageUuid, cwd, records }, flow) {
+  const live = await flow((dryRun) => d.liveRewind(sessionId, messageUuid, { dryRun, timeoutMs: d.liveTimeoutMs }), cwd);
   if (live !== null) return live;
-  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) {
+  // r268 (R228-8): 起续接进程前按本轮备份登记的 realParentDir 核验并挑出匹配的会话工作目录；对不上直接 409，不起进程。
+  const picked = await selectRewindCwd(records, messageUuid);
+  if (!picked.ok) {
+    logOp('rewind-cwd', sessionId, picked.code, ` status=${picked.status || 409}`);
+    return http(picked.status || 409, { ok: false, code: picked.code, error: picked.error });
+  }
+  const sideCwd = picked.cwd;
+  if (typeof sideCwd !== 'string' || !path.isAbsolute(sideCwd)) {
     return { failed: { ok: false, kind: 'failed', reason: 'spawn', error: '会话记录里没有工作目录', partial: false } };
   }
   // r249a:续接进程在会话工作目录里起命令行(还原的是这个工作区里的文件);工作区未信任时不起,回 403。已信任时这一步顺带
   // 把判定写进缓存,起进程的同步检查(launch-gate.js)随之放行。常驻进程那条路不起新进程,不在这里判。
-  const deny = await d.trustGate(cwd);
+  const deny = await d.trustGate(sideCwd);
   if (deny) return http(deny.status, deny.body);
   const { env, claudePath } = d.sideLaunch();
-  const side = await d.sideRewind({ sessionId, cwd, env, claudePath, timeoutMs: d.sideTimeoutMs },
-    (rewind) => flow((dryRun) => rewind(messageUuid, { dryRun })));
+  const side = await d.sideRewind({ sessionId, cwd: sideCwd, env, claudePath, timeoutMs: d.sideTimeoutMs },
+    (rewind) => flow((dryRun) => rewind(messageUuid, { dryRun }), sideCwd));
   return side && side.busy === true ? { busy: true } : side;
 }
 
@@ -204,8 +211,8 @@ async function rewindFilesLocked(d, { sessionId, file, messageUuid, dryRun, expe
   }
   if (!isPromptInView(read.view, messageUuid)) return errorHttp(MESSAGE_NOT_FOUND);
   const cwd = cwdFromHead(read.records);
-  const out = await withExecutor(d, { sessionId, messageUuid, cwd },
-    (exec) => rewindFilesFlow(exec, { dryRun, expectedHash, sessionId, cwd }));
+  const out = await withExecutor(d, { sessionId, messageUuid, cwd, records: read.records },
+    (exec, execCwd) => rewindFilesFlow(exec, { dryRun, expectedHash, sessionId, cwd: execCwd }));
   if (out.busy) {
     logOp('rewind-files', sessionId, REWIND_BUSY.code);
     return errorHttp(REWIND_BUSY);
@@ -249,7 +256,7 @@ async function restoreFileLocked(d, { sessionId, file, messageUuid, target }) {
     logOp('restore-file', sessionId, 'FILE_RESTORE_REJECTED', ' status=403 reason=cu-runtime');
     return errorHttp({ status: 403, code: 'FILE_RESTORE_REJECTED', error: '该路径属于电脑操控运行目录,不提供访问' });
   }
-  const pv = await withExecutor(d, { sessionId, messageUuid, cwd: cwdFromHead(read.records) }, restorePreviewFlow);
+  const pv = await withExecutor(d, { sessionId, messageUuid, cwd: cwdFromHead(read.records), records: read.records }, restorePreviewFlow);
   if (pv.http) return pv; // r249a:工作区未信任(403)
   if (pv.busy) {
     logOp('restore-file', sessionId, REWIND_BUSY.code);

@@ -13,7 +13,7 @@ export const SESSION_IN_USE = Object.freeze({ ok: false, status: 409, code: 'SES
 
 // 操作种类 → 出队后复查什么。running:回合在跑时回 409 SESSION_RUNNING 用的句子(null = 回合在跑也照做);
 // inUse:命令行进程登记里有本后端以外的存活进程在用这个会话时,是否回 409 SESSION_IN_USE。
-export const SESSION_OP_KINDS = Object.freeze({
+const sessionOpKinds = {
   send: Object.freeze({ running: null, inUse: false }), // 发送:只排队;回合在跑时照常交给命令行(排队、引导另有处理)
   'rewind-preview': Object.freeze({ running: null, inUse: true }), // 3.2.1 预演:回合在跑也可以(只读)
   'rewind-files': Object.freeze({ running: '会话正在回复，请先停止再还原文件', inUse: true }), // 3.2.1 真还原
@@ -22,7 +22,15 @@ export const SESSION_OP_KINDS = Object.freeze({
   'history-preview': Object.freeze({ running: null, inUse: false }),
   'history-submit': Object.freeze({ running: null, inUse: false }),
   trim: Object.freeze({ running: null, inUse: false }),
+};
+// r268 (R228-3): 删会话排入会话锁，不查回合在跑也不查外部进程登记；保持非枚举自有属性以兼容既有 Object.keys 断言。
+Object.defineProperty(sessionOpKinds, 'delete', {
+  value: Object.freeze({ running: null, inUse: false }),
+  enumerable: false,
+  writable: false,
+  configurable: false,
 });
+export const SESSION_OP_KINDS = Object.freeze(sessionOpKinds);
 
 // 队的键:会话记录的真实路径;文件还不在时取所在目录的真实路径 + 文件名,再不行用绝对路径。macOS、Windows 的文件系统默认不分
 // 大小写,同一份记录可能以不同大小写的路径到达(项目目录名、会话编号),这两个平台上键转小写(只会多排队,不会漏排)。

@@ -1,8 +1,10 @@
 import { Router } from 'express';
 import { join, resolve as resolvePath, sep } from 'path';
 import { stat, readFile, rm, readdir } from 'fs/promises';
+import { homedir } from 'os';
 import { CHECKPOINTS_ROOT, CHECKPOINT_SESSION_RE } from '../utils/checkpoint-paths.js';
-import { findSessionFile, readSessionTitles } from '../services/session-reader.js';
+import { findSessionFile, readSessionTitles, isSessionIdShape } from '../services/session-reader.js';
+import { listOrphanNativeBackups, removeNativeBackupDir } from '../services/file-history-restore.js';
 import { readJsonlEdges } from '../utils/jsonl-parser.js';
 
 const router = Router();
@@ -129,6 +131,38 @@ router.delete('/checkpoints/:sessionId', async (req, res) => {
     res.json({ ok: true, deleted: true });
   } catch (err) {
     res.status(400).json({ error: err.message, code: 'CHECKPOINT_NOT_FOUND' });
+  }
+});
+
+/** GET /api/native-file-backups/stats —— 已删会话遗留的命令行原生备份统计（r268 R228-5） */
+router.get('/native-file-backups/stats', async (req, res) => {
+  try {
+    const out = await listOrphanNativeBackups({ configDir: join(homedir(), '.claude') });
+    res.json(out);
+  } catch {
+    res.status(500).json({ error: '读取原生备份占用失败' });
+  }
+});
+
+/** DELETE /api/native-file-backups/:sessionId —— 清理单条遗留原生备份目录，复用三条件校验（r268 R228-5） */
+router.delete('/native-file-backups/:sessionId', async (req, res) => {
+  try {
+    const raw = req.params.sessionId;
+    const sid = typeof raw === 'string' ? raw.toLowerCase() : '';
+    if (!isSessionIdShape(sid)) {
+      return res.status(400).json({ ok: false, code: 'INVALID_SESSION_ID', error: 'sessionId 必须是会话编号' });
+    }
+    const out = await removeNativeBackupDir(sid, { configDir: join(homedir(), '.claude') });
+    if (out.reason === 'removed') return res.json({ ok: true, deleted: true });
+    if (out.reason === 'absent') {
+      return res.status(404).json({ ok: false, code: 'NATIVE_BACKUP_NOT_FOUND', error: '原生备份目录不存在' });
+    }
+    if (out.reason === 'transcript-elsewhere' || out.reason === 'in-use' || out.reason === 'not-a-directory') {
+      return res.status(409).json({ ok: false, code: 'NATIVE_BACKUP_BUSY', reason: out.reason, error: '该原生备份目录当前不可清理' });
+    }
+    return res.status(500).json({ ok: false, code: 'NATIVE_BACKUP_DELETE_FAILED', reason: out.reason, error: '清理原生备份目录失败' });
+  } catch {
+    return res.status(500).json({ ok: false, code: 'NATIVE_BACKUP_DELETE_FAILED', error: '清理原生备份目录失败' });
   }
 });
 
