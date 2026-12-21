@@ -56,7 +56,7 @@ for p in "$BPORT" "$VPORT" "$OAPORT" "$UPORT"; do
 done
 
 for v in $(env | grep -oE '^(CU_ALLOW_|ANTHROPIC_|CLAUDE_CODE_)[A-Za-z0-9_]*' || true); do unset "$v"; done
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy CGUI_TURN_METRICS_DIR CGUI_TAURI
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy CGUI_TURN_METRICS_DIR CGUI_OPENAI_PROXY_PORT CGUI_TAURI
 export NO_PROXY="127.0.0.1,localhost"
 export no_proxy="127.0.0.1,localhost"
 
@@ -68,6 +68,8 @@ SBPROFILE="$ART/sandbox.sb"
   echo '(allow network-outbound (remote ip "localhost:*"))'
   for p in 6677 6689 6710 8788 8789 8798 8799; do
     echo "(deny network-outbound (remote ip \"*:$p\"))"
+    echo "(deny network-bind (local ip \"*:$p\"))"
+    echo "(deny network-inbound (local ip \"*:$p\"))"
   done
   echo '(deny process-exec (literal "/usr/bin/security"))'
 } > "$SBPROFILE"
@@ -101,35 +103,13 @@ NOOUT_URL="$(node -e 'console.log(require("url").pathToFileURL(process.argv[1]).
 CUPRE_URL="$(node -e 'console.log(require("url").pathToFileURL(process.argv[1]).href)' "$WORKTREE/tests/unit/q8-helpers/cu-preload.mjs")"
 
 cd "$ROOT"
-# 启动隔离的 OpenAI 兼容转换代理进程（sandbox-exec 断外网并封受保护端口，上游仅连本套件本地回环 UPORT）
-env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy \
-  -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_MODEL -u ANTHROPIC_API_KEY \
-  -u NODE_OPTIONS \
-  HOME="$ROOT/home" USERPROFILE="$ROOT/home" \
-  nohup sandbox-exec -f "$SBPROFILE" node --input-type=module -e '
-    import path from "node:path";
-    const [worktree, oaPort, upPort] = process.argv.slice(1);
-    const mod = await import(path.join(worktree, "server", "services", "openai-proxy.js"));
-    mod.setOpenAIUpstream({ baseURL: `http://127.0.0.1:${upPort}/v1`, apiKey: "sk-fake-r253-oa", model: "r253-oa-model" });
-    await mod.startOpenAIProxy(Number(oaPort));
-    console.log("R253_OA_PROXY_READY", oaPort);
-  ' "$WORKTREE" "$OAPORT" "$UPORT" > "$ROOT/oa-proxy.log" 2>&1 &
-echo "oaproxy $!" >> "$PIDFILE"
-
-for _ in $(seq 1 40); do
-  grep -q "R253_OA_PROXY_READY" "$ROOT/oa-proxy.log" 2>/dev/null && break
-  sleep 0.25
-done
-grep -q "R253_OA_PROXY_READY" "$ROOT/oa-proxy.log" 2>/dev/null \
-  || { echo "隔离 OpenAI 代理起不来(端口 $OAPORT)，查看 $ROOT/oa-proxy.log" >&2; tail -n 30 "$ROOT/oa-proxy.log" >&2 || true; exit 1; }
-
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy \
   -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_MODEL -u ANTHROPIC_API_KEY \
   -u CLAUDE_CODE_OAUTH_TOKEN -u CGUI_TAURI -u CGUI_TURN_METRICS_DIR \
   HOME="$ROOT/home" USERPROFILE="$ROOT/home" CU_TEST_HOME="$ROOT/home" PORT="$BPORT" \
   PATH="$ART/fakebin:$PATH" \
   CGUI_FAKE_CLAUDE_DIR="$ROOT/home/fake-claude" \
-  R253_OA_PROXY_URL="http://127.0.0.1:$OAPORT" \
+  CGUI_OPENAI_PROXY_PORT="$OAPORT" \
   CGUI_DISABLE_FILE_WATCHER=1 CGUI_ENABLE_LOCAL_ROUTES=1 \
   NODE_OPTIONS="--import=$NOOUT_URL --import=$CUPRE_URL" \
   nohup sandbox-exec -f "$SBPROFILE" node "$WORKTREE/server/index.js" > "$ROOT/server.log" 2>&1 &
@@ -164,7 +144,7 @@ echo "[R253] 隔离实例就绪: UI=$BASE_URL BACKEND=$BACKEND_URL HOME=$ROOT/ho
 : > "$ART/results.json"
 set +e
 BASE_URL="$BASE_URL" R253_BACKEND_URL="$BACKEND_URL" R253_BACKEND_PORT="$BPORT" \
-  R253_OA_PROXY_URL="http://127.0.0.1:$OAPORT" R253_OA_UPSTREAM_PORT="$UPORT" R253_HOME="$ROOT/home" \
+  R253_OA_PROXY_PORT="$OAPORT" R253_OA_PROXY_URL="http://127.0.0.1:$OAPORT" R253_OA_UPSTREAM_PORT="$UPORT" R253_HOME="$ROOT/home" \
   NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost" \
   npx playwright test -c "$SUITE/playwright.config.mjs" "$@"
 rc=$?

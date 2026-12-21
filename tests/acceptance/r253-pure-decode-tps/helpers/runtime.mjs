@@ -1,5 +1,7 @@
 // r253-pure-decode-tps 运行时辅助：隔离端口校验、公开 HTTP/SSE 封装、本地假 OpenAI 上游、Playwright 页面观测。
 // 铁规：不导入任何 server/ 或 client/ 内部模块，仅通过公开 HTTP/SSE、旁路文件系统与浏览器 DOM 观测。
+import fs from 'node:fs';
+import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { expect } from '@playwright/test';
@@ -207,6 +209,54 @@ export async function getCurrentProviderId() {
   ];
   const cur = all.find((p) => p && p.isCurrent);
   return cur ? cur.id : 'official';
+}
+
+/**
+ * 通过隔离后端公开 HTTP 接口注册并切换至进程内 OpenAI 兼容代理，执行 fn 后切回原 provider。
+ * 同时校验隔离 HOME 下的 ~/.claude/settings.json 已将 ANTHROPIC_BASE_URL 指向 run.sh 分配的隔离代理端口（绝不碰 8788/8798）。
+ */
+export async function withIsolatedOpenAIProvider({
+  upstreamBaseURL,
+  model = 'r253-oa-model',
+  name = 'R253 OpenAI Test',
+  apiKey = 'sk-fake-r253-oa',
+}, fn) {
+  const prevProviderId = await getCurrentProviderId();
+  const expectedProxyURL = (
+    process.env.R253_OA_PROXY_URL
+    || (process.env.R253_OA_PROXY_PORT ? `http://127.0.0.1:${process.env.R253_OA_PROXY_PORT}` : '')
+  ).replace(/\/+$/, '');
+  expect(expectedProxyURL, 'run.sh 应设置 R253_OA_PROXY_URL / R253_OA_PROXY_PORT').toBeTruthy();
+
+  const createRes = await api('POST', '/api/custom-providers', {
+    name,
+    type: 'openai',
+    baseURL: upstreamBaseURL,
+    apiKey,
+    models: [model],
+  });
+  expect([200, 201], `POST /api/custom-providers 应成功: HTTP ${createRes.status} ${createRes.text.slice(0, 300)}`).toContain(createRes.status);
+  const providerId = createRes.json?.id || createRes.json?.provider?.id;
+  expect(providerId, `POST /api/custom-providers 应返回 id: ${createRes.text.slice(0, 300)}`).toBeTruthy();
+
+  try {
+    const switchRes = await api('POST', '/api/provider/switch', { id: providerId, model });
+    expect(switchRes.status, `POST /api/provider/switch 应返回 200: HTTP ${switchRes.status} ${switchRes.text.slice(0, 300)}`).toBe(200);
+
+    const home = process.env.R253_HOME;
+    expect(home, 'run.sh 应设置 R253_HOME').toBeTruthy();
+    const settingsPath = path.join(home, '.claude', 'settings.json');
+    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    const actualBase = String(settings?.env?.ANTHROPIC_BASE_URL || '').replace(/\/+$/, '');
+    expect(actualBase, `切换 OpenAI provider 后 settings.json 应写入隔离代理地址 ${expectedProxyURL}（实际 ${actualBase}）`).toBe(expectedProxyURL);
+    const actualPort = Number(new URL(actualBase).port || 80);
+    expect(DENIED_PORTS.has(actualPort), `代理端口不得落入受保护端口（实际 ${actualPort}）`).toBe(false);
+
+    return await fn({ providerId, proxyURL: actualBase });
+  } finally {
+    await api('POST', '/api/provider/switch', { id: prevProviderId }).catch(() => {});
+    await api('DELETE', `/api/custom-providers/${encodeURIComponent(providerId)}`).catch(() => {});
+  }
 }
 
 /** 启动本地假 OpenAI 兼容上游（默认监听 run.sh 分配的 R253_OA_UPSTREAM_PORT 空闲端口，绝不碰受保护端口）。 */

@@ -5,7 +5,8 @@ import { seedSession, uniqueTag, uuidV4 } from './helpers/fixtures.mjs';
 import {
   sleep, getMessages, startChat, queueChat, readChatStream, runChatTurn,
   expectTurnMetricsShape, expectNoPrivateFields,
-  startMockOpenAIUpstream, oaSseChunk, openApp, openSessionInUI, readUsageLineSnapshot,
+  startMockOpenAIUpstream, oaSseChunk, withIsolatedOpenAIProvider,
+  openApp, openSessionInUI, readUsageLineSnapshot,
 } from './helpers/runtime.mjs';
 
 function assertTurnMetricsAfterResultBeforeDone(events, label) {
@@ -196,25 +197,27 @@ test('T08 OpenAI 兼容协议惰性流首字延迟准确：经进程内转换代
   });
 
   try {
-    const ctx = seedSession(uniqueTag('t08'));
-    const { events } = await runChatTurn({
-      sessionId: ctx.sid,
-      cwd: ctx.cwd,
-      model: MODEL,
-      prompt: '[[r253:openai-lazy]] T08 OpenAI 惰性流测试',
-    });
+    await withIsolatedOpenAIProvider({ upstreamBaseURL: upstream.baseURL, model: MODEL }, async () => {
+      const ctx = seedSession(uniqueTag('t08'));
+      const { events } = await runChatTurn({
+        sessionId: ctx.sid,
+        cwd: ctx.cwd,
+        model: MODEL,
+        prompt: '[[r253:openai-lazy]] T08 OpenAI 惰性流测试',
+      });
 
-    expect(upstream.requests.length, `T08: 假 OpenAI 上游应收到至少 1 次转发请求（SSE 事件: ${JSON.stringify(events.slice(-4))}）`).toBeGreaterThanOrEqual(1);
-    const ev = assertTurnMetricsAfterResultBeforeDone(events, 'T08');
-    const tm = ev.turnMetrics;
-    expectTurnMetricsShape(tm, 'T08.turnMetrics');
-    expect(tm.mode, 'T08: 应为 stream 模式').toBe('stream');
-    expect(tm.outputTokens, 'T08: outputTokens 应为 100').toBe(100);
-    expect(tm.ttftMs, `T08: 惰性流 ttftMs 应约 1500ms 且绝不归零（实际 ${tm.ttftMs}）`).toBeGreaterThanOrEqual(1050);
-    expect(tm.ttftMs, `T08: ttftMs 合理上界（实际 ${tm.ttftMs}）`).toBeLessThanOrEqual(2400);
-    expect(tm.streamingMs, `T08: streamingMs 应约 1000ms（实际 ${tm.streamingMs}）`).toBeGreaterThanOrEqual(650);
-    expect(tm.tps, `T08: 纯解码速率应约 100 tok/s（实际 ${tm.tps}）`).toBeGreaterThan(60);
-    expect(tm.tps, `T08: 纯解码速率合理上界（实际 ${tm.tps}）`).toBeLessThan(165);
+      expect(upstream.requests.length, `T08: 假 OpenAI 上游应收到至少 1 次转发请求（SSE 事件: ${JSON.stringify(events.slice(-4))}）`).toBeGreaterThanOrEqual(1);
+      const ev = assertTurnMetricsAfterResultBeforeDone(events, 'T08');
+      const tm = ev.turnMetrics;
+      expectTurnMetricsShape(tm, 'T08.turnMetrics');
+      expect(tm.mode, 'T08: 应为 stream 模式').toBe('stream');
+      expect(tm.outputTokens, 'T08: outputTokens 应为 100').toBe(100);
+      expect(tm.ttftMs, `T08: 惰性流 ttftMs 应约 1500ms 且绝不归零（实际 ${tm.ttftMs}）`).toBeGreaterThanOrEqual(1050);
+      expect(tm.ttftMs, `T08: ttftMs 合理上界（实际 ${tm.ttftMs}）`).toBeLessThanOrEqual(2400);
+      expect(tm.streamingMs, `T08: streamingMs 应约 1000ms（实际 ${tm.streamingMs}）`).toBeGreaterThanOrEqual(650);
+      expect(tm.tps, `T08: 纯解码速率应约 100 tok/s（实际 ${tm.tps}）`).toBeGreaterThan(60);
+      expect(tm.tps, `T08: 纯解码速率合理上界（实际 ${tm.tps}）`).toBeLessThan(165);
+    });
   } finally {
     await upstream.close();
   }
@@ -242,24 +245,26 @@ test('T09 OpenAI 兼容协议纯工具调用步解码时间准确：流式推工
   });
 
   try {
-    const ctx = seedSession(uniqueTag('t09'));
-    const { events } = await runChatTurn({
-      sessionId: ctx.sid,
-      cwd: ctx.cwd,
-      model: MODEL,
-      prompt: '[[r253:openai-tool]] T09 OpenAI 纯工具调用流式测试',
-    });
+    await withIsolatedOpenAIProvider({ upstreamBaseURL: upstream.baseURL, model: MODEL }, async () => {
+      const ctx = seedSession(uniqueTag('t09'));
+      const { events } = await runChatTurn({
+        sessionId: ctx.sid,
+        cwd: ctx.cwd,
+        model: MODEL,
+        prompt: '[[r253:openai-tool]] T09 OpenAI 纯工具调用流式测试',
+      });
 
-    expect(upstream.requests.length, `T09: 假 OpenAI 上游应收到请求（SSE 事件: ${JSON.stringify(events.slice(-4))}）`).toBeGreaterThanOrEqual(1);
-    const ev = assertTurnMetricsAfterResultBeforeDone(events, 'T09');
-    const tm = ev.turnMetrics;
-    expectTurnMetricsShape(tm, 'T09.turnMetrics');
-    expect(tm.mode, 'T09: 纯工具调用流式推送应为 stream 模式').toBe('stream');
-    expect(tm.outputTokens, 'T09: outputTokens 应为 100').toBe(100);
-    expect(tm.streamingMs, `T09: 流式工具入参解码时长应约 1200ms，不退化为 0ms（实际 ${tm.streamingMs}）`).toBeGreaterThanOrEqual(750);
-    expect(tm.streamingMs, `T09: streamingMs 合理上界（实际 ${tm.streamingMs}）`).toBeLessThanOrEqual(2000);
-    expect(tm.tps, `T09: 纯解码速率应约 83.3 tok/s（实际 ${tm.tps}）`).toBeGreaterThan(50);
-    expect(tm.tps, `T09: 速率合理上界（实际 ${tm.tps}）`).toBeLessThan(140);
+      expect(upstream.requests.length, `T09: 假 OpenAI 上游应收到请求（SSE 事件: ${JSON.stringify(events.slice(-4))}）`).toBeGreaterThanOrEqual(1);
+      const ev = assertTurnMetricsAfterResultBeforeDone(events, 'T09');
+      const tm = ev.turnMetrics;
+      expectTurnMetricsShape(tm, 'T09.turnMetrics');
+      expect(tm.mode, 'T09: 纯工具调用流式推送应为 stream 模式').toBe('stream');
+      expect(tm.outputTokens, 'T09: outputTokens 应为 100').toBe(100);
+      expect(tm.streamingMs, `T09: 流式工具入参解码时长应约 1200ms，不退化为 0ms（实际 ${tm.streamingMs}）`).toBeGreaterThanOrEqual(750);
+      expect(tm.streamingMs, `T09: streamingMs 合理上界（实际 ${tm.streamingMs}）`).toBeLessThanOrEqual(2000);
+      expect(tm.tps, `T09: 纯解码速率应约 83.3 tok/s（实际 ${tm.tps}）`).toBeGreaterThan(50);
+      expect(tm.tps, `T09: 速率合理上界（实际 ${tm.tps}）`).toBeLessThan(140);
+    });
   } finally {
     await upstream.close();
   }

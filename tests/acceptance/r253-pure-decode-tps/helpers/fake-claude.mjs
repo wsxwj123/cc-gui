@@ -301,12 +301,22 @@ function readSettingsEnv() {
   }
 }
 
-/** 经隔离的进程内 OpenAI 兼容转换代理（R253_OA_PROXY_URL）真实发起流式请求，并把代理 SSE 实时转发为 stream_event。 */
+const DENIED_PROXY_PORTS = new Set([6677, 6689, 6710, 8788, 8789, 8798, 8799]);
+
+/** 经隔离后端的进程内 OpenAI 兼容转换代理（ANTHROPIC_BASE_URL）真实发起流式请求，并把代理 SSE 实时转发为 stream_event。 */
 async function runViaOpenAIProxy({ withTool = false, promptText }) {
   const senv = readSettingsEnv();
-  const base = process.env.R253_OA_PROXY_URL || process.env.ANTHROPIC_BASE_URL || senv.ANTHROPIC_BASE_URL;
+  const base = process.env.ANTHROPIC_BASE_URL || senv.ANTHROPIC_BASE_URL;
   if (!base) {
-    throw new Error('R253_OA_PROXY_URL / ANTHROPIC_BASE_URL 未配置，无法调用隔离 OpenAI 兼容转换代理');
+    throw new Error('ANTHROPIC_BASE_URL 未配置，无法调用进程内 OpenAI 兼容转换代理');
+  }
+  const parsed = new URL(base);
+  if (!['127.0.0.1', 'localhost', '::1'].includes(parsed.hostname)) {
+    throw new Error(`拒绝访问非回环代理地址: ${base}`);
+  }
+  const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+  if (DENIED_PROXY_PORTS.has(port)) {
+    throw new Error(`拒绝访问受保护端口的代理地址: ${base}`);
   }
   const cleanBase = base.replace(/\/+$/, '');
   const endpoint = cleanBase.endsWith('/v1') ? `${cleanBase}/messages` : `${cleanBase}/v1/messages`;
