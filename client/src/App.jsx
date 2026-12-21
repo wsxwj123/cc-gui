@@ -199,7 +199,7 @@ import { localEntryVisible, makeClientTurnId, resolveStopOwner } from './utils/s
 import { localTurnTakenOver, makeTurnIdentityIndex } from './utils/turnIdentity.js';   // r141 渲染期身份闸门
 import { isInitBindingOrigin, isResetBindingOrigin, isCliNoContentPlaceholder, makeProviderModelGuard, paneMessagesOwned, lastRealModelMsg, resolveHistModel, resolveSelectorModel, resolveSendModel } from './utils/routing.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody, chatCwdFor, gateThirdPartyAuto } from './utils/chatRequest.js';
-import { newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
+import { isLocallyWithdrawn, newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
 import { promoteDraftArtifacts } from './utils/draftPromotion.js';
 import { migrateOptimisticGoalOwner, optimisticGoalForOwner, parseGoalCommand } from './utils/goal.js';
 import { approvedPlanItems, migrateSessionVisibilityOwner } from './utils/plan.js';
@@ -213,7 +213,7 @@ import { subscribeSkin, getSkinVersion, getSkinState, reconcileSkinOnBoot, watch
 import { resolveSessionDot, completionTracker, subscribeDots, getDotsVersion, RUN_MATRIX_CELLS, runCellDelayMs } from './utils/sessionDots.js';
 import { seedNewSessionDefaults } from './components/UnifiedSidebar.jsx';
 import { PendingAttachmentList } from './components/PendingAttachmentList.jsx';
-import { attachmentBlockReason, attachmentMetaForPersistence, attachmentSidecarNotice, bindDraftAttachmentSidecarsOnInit, buildAttachmentMessage, pendingAttachment, persistAttachmentSidecar, resendPayloadForMessage, retryAttachmentSidecars, uploadAttachmentFile } from './utils/attachments.js';
+import { attachmentBlockReason, attachmentMetaForPersistence, attachmentSidecarNotice, bindDraftAttachmentSidecarsOnInit, buildAttachmentMessage, draftAttachmentRestoreNotice, pendingAttachment, persistAttachmentSidecar, resendPayloadForMessage, retryAttachmentSidecars, uploadAttachmentFile } from './utils/attachments.js';
 import {
   FolderOpen, MessageSquare, ChevronLeft, ChevronRight, ChevronDown,
   Search, Hash, Layers, BarChart3, ArrowLeft, Plus,
@@ -2202,12 +2202,35 @@ function HomeState({ tabIndex = 0 }) {
   // 这里只负责触发渲染;无皮肤时 version 恒定零开销。
   useSyncExternalStore(subscribeSkin, getSkinVersion, getSkinVersion);
   const [chosenHash, setChosenHash] = useState(null);
-  const [text, setText] = useState('');
-  const [attachments, setAttachments] = useState([]);
+  // r265(R247-2):新会话首页文字草稿持久化到 localStorage,附件复用 sessionStore.draftAttachments[HOME_DRAFT_KEY]。
+  const HOME_DRAFT_STORAGE_KEY = `cgui-draft:${HOME_DRAFT_KEY}`;
+  const [text, setText] = useState(() => {
+    try { return localStorage.getItem(HOME_DRAFT_STORAGE_KEY) || ''; } catch { return ''; }
+  });
+  const keyedAttachments = useStore((s) => s.draftAttachments?.[HOME_DRAFT_KEY]);
+  const attachments = keyedAttachments || EMPTY_ARRAY;
+  const setAttachments = useCallback((updater) => {
+    useStore.getState().setDraftAttachments(HOME_DRAFT_KEY, updater);
+  }, []);
   const [attachmentError, setAttachmentError] = useState('');
   const [restoredOrphan, setRestoredOrphan] = useState(null);
   const homeFileInputRef = useRef(null);
   const homeInputRef = useRef(null);
+  useEffect(() => {
+    try {
+      if (text) localStorage.setItem(HOME_DRAFT_STORAGE_KEY, text);
+      else localStorage.removeItem(HOME_DRAFT_STORAGE_KEY);
+    } catch {}
+  }, [HOME_DRAFT_STORAGE_KEY, text]);
+  useEffect(() => {
+    let active = true;
+    useStore.getState().restoreDraftAttachments(HOME_DRAFT_KEY).then(() => {
+      if (!active) return;
+      const lost = useStore.getState().takeDraftAttachmentRestoreNotice(HOME_DRAFT_KEY);
+      if (lost > 0) setAttachmentError(draftAttachmentRestoreNotice(lost));
+    });
+    return () => { active = false; };
+  }, []);
   // r203:截图快捷键、文件浏览器「添加到上下文」、预览报错「发给 AI」在聚焦窗格是首页时发 HOME_DRAFT_KEY
   // (steerQueue.focusedComposerKey)。原来只有会话输入框(ChatInput)接 composer-fill,首页没人接,内容丢失。
   // 文字、附件的合并口径与 ChatInput 的 onFill 一致;首页附件按 id 作键、按 id 重试,没有 id 的补一个。
@@ -2473,6 +2496,10 @@ function HomeState({ tabIndex = 0 }) {
       setAttachmentError(queueSaveFailedNotice({ hasAttachments: attachments.length > 0, fromComposer: true }));
       return;
     }
+    // r265(R247-2):提交成功后同步清空首页文字草稿与持久化附件(窗格随即切至新草稿卸载 HomeState),防止下次回到首页残留已发内容。
+    try { localStorage.removeItem(HOME_DRAFT_STORAGE_KEY); } catch {}
+    useStore.getState().setDraftAttachments(HOME_DRAFT_KEY, []);
+    setRestoredOrphan(null);
   };
   const browse = () => {
     setProjOpen(false);
@@ -5934,6 +5961,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 追加会被 React 重放到清空之后 → 同一条回复画两遍(本地副本 + jsonl 孪生)。据此加闩:
     // 清过之后不再补。清之前提交的照旧由那次清理掉,行为不变。
     let localCopiesCleared = false;
+    let awaitingDeliveryGate = false;
     // Count of assistant turns already in the persisted jsonl BEFORE this round.
     // The finally uses this (not a text match on the prompt) to detect when THIS
     // round's reply has landed: a repeated prompt (e.g. "继续") would make a
@@ -6190,7 +6218,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // r216:交付门 —— 上面全部等待(发送前快照、取服务实例标识、凭据认领)之后、发出 POST 之前。用户在等待期间回退了这条
       // 在途消息时,门等到裁剪结果:裁剪成功(含「本来就不在」)→ 不发,按「没有发出」静默收尾(界面已由回退处理,
       // 不画报错、不重试、不入队);裁剪失败 → 照常发出。放行后到下面 fetch 之间没有等待(同一段同步代码)。
+      awaitingDeliveryGate = true;
       if (userMessageUuid && !(await waitDeliveryGate(userMessageUuid))) return;
+      awaitingDeliveryGate = false;
       // r196:请求体由 chatRequest.buildChatRequestBody 组(后台排空共用同一函数,单测锁定同一组输入两边逐字相同;字段含义、
       // 取舍的注释在那里)。各输入取值的时刻与改前相同:档位、模型、思考强度在上面的等待之前取好;常驻、花费上限、genui
       // 开关在这里现读(改前就在请求体字面量里现读)。
@@ -6247,8 +6277,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(_chatReq.body),
       })));
       const respJson = await res.json();
-      // r216:这条消息已被一次回退判定为「本来就不在会话记录里」并登记撤回,服务端没交给命令行 —— 同交付门拦下的那种,静默收尾。
-      if (res.status === 409 && respJson.code === 'CHAT_MESSAGE_WITHDRAWN') return;
+      // r216 / r265(R216-4):这条消息已被一次回退判定为「本来就不在会话记录里」并登记撤回,服务端没交给命令行 ——
+      // 清理本页乐观气泡与暂存气泡;若非本页主动撤回(另一设备或另一页面回退所致)给出轻提示。
+      if (res.status === 409 && respJson.code === 'CHAT_MESSAGE_WITHDRAWN') {
+        if (userMsgUuid) {
+          setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
+          dropStashedUserBubble(sessionQueueKey, userMsgUuid);
+        }
+        if (!isLocallyWithdrawn(userMessageUuid)) {
+          setProviderSwitchNotice({ text: '这条消息已在别处回退，没有发出。' });
+        }
+        return;
+      }
       // r249a:仍是未信任(用户在弹框里取消)→ 没发出:撤掉气泡、原文放回输入框,走既有 finally 收尾。点卡片那条走下面的既有处理。
       if (res.status === 403 && respJson?.code === 'WORKSPACE_NOT_TRUSTED' && !opts.xsProcess) {
         if (userMsgUuid) {
@@ -8116,7 +8156,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             subUsage: liveSubUsageAgents(useStore.getState().liveSubUsage),
             ...errorMarks,
           });
-        } else if (!reattachPid || seeded) setChatMessages((prev) => [...prev, {
+        } else if (!reattachPid || seeded) startTransition(() => setChatMessages((prev) => (localCopiesCleared ? prev : [...prev, {
           uuid: finalTurnUuid, type: 'turn',
           ownerKey: streamSid || sessionQueueKey,
           timestamp: new Date().toISOString(), model: streamingModel,
@@ -8137,7 +8177,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           srcUuids: [...roundUuidsRef.current], roundStartTs: streamStartRef.current,
           // r176:本回合是命令行的合成报错 → 动作与补充提示标在这条副本上(errorMarks,见上)。
           ...errorMarks,
-        }]);
+        }])));
         // M3(Q9)→T2 重构:完成悬浮提醒改由服务端 WS 'turn-complete' 广播驱动
         // (见 useWebSocket)。这里的流闭包在用户切走会话时会被切会话 effect
         // abort,完成代码根本执行不到 —— 挂在这里的 toast 从未生效过。
@@ -8739,6 +8779,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         streamOwnerKeyRef.current = null;
       }
       } finally {
+        // r265(R216-3):若交付门返回 false 且非本页回退主动撤回(例如兜底超时),清理乐观气泡与暂存气泡。
+        if (awaitingDeliveryGate && userMsgUuid && !isLocallyWithdrawn(userMessageUuid)) {
+          setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
+          dropStashedUserBubble(sessionQueueKey, userMsgUuid);
+        }
         // C1:收尾结束(含中途抛错)一律解锁;归零后 poll 的排队排空恢复接管。
         finalizeInFlightRef.current = Math.max(0, finalizeInFlightRef.current - 1);
         endFinalizing(); // r196
@@ -9800,6 +9845,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!stillHere()) {
       // r182 / r188:磁盘已裁,truncateUi 不会再执行 —— 本会话的留存副本在这里按截断点删并记墓碑(同 truncateUi)。
       if (!trimFailed) for (const k of new Set([queueKeyFor(sel), sel?.sessionId].filter(Boolean))) dropRetainedSince(k, rbCutTs);
+      if (!trimFailed) for (const k of new Set([queueKeyFor(sel), sel?.sessionId].filter(Boolean))) { dropUserStash(k); dropStashedLocalNotices(k); }
       // 开始回退时本会话在跑的回合,r188 起已在破坏性阶段开头按 startPid 停过并等过回话,这里不再重复发停止。
       // 会话被裁空(wipedAway)→ 侧栏不再列出它、回不去:内容进首页「未发出的消息」(见 leaveForOwner)。
       // r188:「正在停止」提示挂在窗格上,窗格已换了会话 —— 仍是它时撤掉,别让它留在别的会话上。
@@ -9831,6 +9877,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 静默重新拉一次本会话的消息,让页面回到磁盘上的真实状态(会话文件已删时拉取 404,窗格保持原样不清空)。
     if (trimFollowupFailed) {
       for (const k of new Set([queueKeyFor(sel), sel?.sessionId].filter(Boolean))) dropRetainedSince(k, rbCutTs);
+      for (const k of new Set([queueKeyFor(sel), sel?.sessionId].filter(Boolean))) { dropUserStash(k); dropStashedLocalNotices(k); }
       const where = placeBackForOwner();
       setProviderSwitchNotice({ text: rollbackFollowupFailedText({ where, fileNote: rbFileNote }) });
       try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}

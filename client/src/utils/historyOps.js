@@ -12,11 +12,15 @@ export function emitHistoryBackup(detail) {
   try { window.dispatchEvent(new CustomEvent(HISTORY_BACKUP_EVENT, { detail })); } catch { /* SSR/无 window */ }
 }
 
-async function postJson(url, payload) {
+async function postJson(url, payload, { timeoutMs = 30_000 } = {}) {
+  const signal = Number.isFinite(timeoutMs) && timeoutMs > 0 && typeof AbortSignal?.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined;
   const r = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
   });
   return { status: r.status, body: await r.json().catch(() => ({})) };
 }
