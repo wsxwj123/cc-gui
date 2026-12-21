@@ -1052,6 +1052,84 @@ check('安全审计十轮回归(4致命+2重要+1建议):谓词!hasAnyExp、函�
   );
 });
 
+check('安全审计十一轮回归(4致命+1重要):PS裸词伪注释与{}/运算符、Bash超长/数字/@函数名与<<\'1\'、find谓词位纯变量与RUNNER_OPTS合并短选项/科学计数', () => {
+  // 致命 1:PowerShell 裸词伪注释吞后续命令(窄判据与危险判据)
+  for (const cmd of [
+    'Write-Output a.<# ; bash -c "r\'\'m a.txt" ; #>',
+    'Write-Output $a.<# ; bash -c "r\'\'m a.txt" ; #>',
+    'Get-Process | ForEach-Object { Write-Output a=# ; bash -c "r\'\'m a.txt"\n}',
+    'Get-Process | ForEach-Object { Write-Output a=<# ; bash -c "r\'\'m a.txt" ; #> }',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, false], `R11-F1 窄判据应拦截: ${cmd}`);
+  }
+  for (const cmd of [
+    'Write-Output a.<# ; [IO.File]::Delete("a.txt") ; #>',
+    'Write-Output a.# ; [IO.File]::Delete("a.txt")',
+    'Write-Output a.delete<# ; [IO.File]::Delete("a.txt") ; #>',
+    'Write-Output a.delete.invoke<# ; [IO.File]::Delete("a.txt") ; #>',
+    'Write-Output a::<# ; [IO.File]::Delete("a.txt") ; #>',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R11-F1 危险判据应命中: ${cmd}`);
+  }
+  // 防误报:合法非顶层变量赋值
+  assert.equal(m.isNarrowConfirmCommand('PowerShell', B('Get-Process | ForEach-Object { $x = Get-Date }')), false);
+
+  // 致命 2:psDeleteMethod 对 {/} 保持 inBareWord 不变 + PS_EXPR_OP_BREAKS 补 ! . ?
+  for (const cmd of [
+    "Get-Item a.txt | ForEach-Object {' #' ; $_.Delete()}",
+    "Get-Item a.txt | ForEach-Object {' #' ; [IO.File]::Delete('a.txt')}",
+    "Get-Item a.txt | ForEach-Object {' <#'} ; [IO.File]::Delete('a.txt') ; Write-Output '#>'",
+    '[IO.File]::"De$($a.\')\';\'l\')ete"(\'a.txt\')',
+    '[IO.File]::"De$(!\')\'|Out-Null;\'l\')ete"(\'a.txt\')',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R11-F2 危险判据应命中: ${cmd}`);
+  }
+
+  // 致命 3:Bash case / arith 三处收口(超长 coproc/函数名、纯数字/@ 函数名、arith 引号纯数字 heredoc <<'1')
+  for (const cmd of [
+    'echo "$(coproc aaaaaaaaaaaaaaaaa case b in b) echo " # " ; r\'\'m -r\'\'f /tmp/x ; echo " " ;; esac)"',
+    'echo "$(1234567890123456a() case b in b) echo " # " ; r\'\'m -r\'\'f /tmp/x ; echo " " ;; esac; 1234567890123456a)"',
+    'echo "$(123() case b in b) echo " # " ; r\'\'m -r\'\'f /tmp/x ; echo " " ;; esac; 123)"',
+    'echo "$(@() case b in b) echo " # " ; r\'\'m -r\'\'f /tmp/x ; echo " " ;; esac; @)"',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, false], `R11-F3 应拦截: ${cmd}`);
+  }
+  assert.deepEqual(
+    f4('Bash', 'echo "$((cat <<\'1\'\n)\n1\n); echo " # " ; find . -name "a;b" -de$(true)lete ; echo " ")"'),
+    [true, true, true, true]
+  );
+
+  // 致命 4:Bash find 谓词位纯变量展开拦截(同时保住首参 "$DIR" 与带值谓词 -mtime/-size/-name 防误报)
+  for (const cmd of [
+    'x=le; find . -de${x}te',
+    'x=le; find . "-de${x}te"',
+    'x=delete; find . -$x',
+    'x=exec; find . -$x rm {} +',
+    'a=-delete; find . $a',
+    'a=-exec; find . $a sh -c id {} +',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R11-F4 应命中: ${cmd}`);
+  }
+  for (const cmd of [
+    'find "$DIR" -type f -name \'*.js\'',
+    'find . -mtime -${DAYS}',
+    'find . -size -${N}k',
+    'find . -name "${PREFIX}*.js"',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [false, false, false, false], `R11-F4 合法变量位置不应误报: ${cmd}`);
+  }
+
+  // 重要 1:RUNNER_OPTS 合并短选项与 timeout 科学计数时长
+  for (const cmd of [
+    "env -iu FOO $(printf '\\x66\\x69\\x6e\\x64') . \"$(printf '%s%s' -de lete)\"",
+    "env -iC /tmp $(printf '\\x66\\x69\\x6e\\x64') . \"$(printf '%s%s' -de lete)\"",
+    "exec -ca foo $(printf '\\x66\\x69\\x6e\\x64') . \"$(printf '%s%s' -de lete)\"",
+    "timeout 1e1 $(printf '\\x66\\x69\\x6e\\x64') . \"$(printf '%s%s' -de lete)\"",
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R11-I1 应命中: ${cmd}`);
+  }
+});
+
 check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-"、未闭合/闭合 ".<#"、".delete.<#"、"."$("、单引号/花括号、"@\\n$(" 与 "."${$(" DoS 压测):全部达标且无异常', () => {
   const MAX = m.CONFIRM_COMMAND_MAX_BYTES;
   const psNested = 'Write-Output ' + '$('.repeat(4000) + 'Get-Date' + ')'.repeat(4000);
