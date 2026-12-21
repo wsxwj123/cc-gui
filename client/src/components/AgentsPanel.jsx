@@ -78,9 +78,17 @@ function parseModelValue(content) {
   const lines = String(content || '').split('\n');
   if (lines[0]?.trim() !== '---') return null;
   for (let i = 1; i < lines.length; i++) {
-    if (lines[i].trim() === '---') return '';
-    const m = lines[i].match(/^model:\s*(.*)$/);
-    if (m) return m[1].trim();
+    const line = lines[i];
+    if (line.trim() === '---') return '';
+    if (line.startsWith('model:')) {
+      let pos = 6;
+      while (pos < line.length) {
+        const ch = line.charCodeAt(pos);
+        if (ch !== 32 && ch !== 9 && ch !== 13 && ch !== 11 && ch !== 12) break;
+        pos += 1;
+      }
+      return line.slice(pos).trim();
+    }
   }
   return null;
 }
