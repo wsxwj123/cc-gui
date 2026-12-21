@@ -209,26 +209,35 @@ async function worktreeRootsOf(records, headCwd, sessionId, platform) {
     const rawRealBase = await realPathLoose(base);
     if (path.dirname(rawRealBase) === rawRealBase) continue; // 拒绝文件系统根
     const realBase = fold(rawRealBase, platform);
+    if (realHome && (realBase === realHome || insideDir(realBase, realHome))) continue;
     if (realGitTop !== null) {
       if (realBase !== realGitTop) continue;
-    } else {
-      if (realHead !== realBase && !insideDir(realBase, realHead)) continue;
-      if (realHome && (realBase === realHome || insideDir(realBase, realHome))) continue;
+    } else if (realHead !== realBase && !insideDir(realBase, realHead)) {
+      continue;
     }
     if (ws.preEnterOriginalCwd !== undefined && ws.preEnterOriginalCwd !== null && ws.preEnterOriginalCwd !== '') {
       if (typeof ws.preEnterOriginalCwd !== 'string' || !path.isAbsolute(ws.preEnterOriginalCwd) || isWindowsNetworkPath(ws.preEnterOriginalCwd, platform)) continue;
       const realPre = fold(await realPathLoose(ws.preEnterOriginalCwd), platform);
       if (realPre !== realHead && realPre !== realBase && !insideDir(realBase, realPre)) continue;
     }
+    const claudeDir = path.join(rawRealBase, '.claude');
+    const wtContainerRaw = path.join(claudeDir, 'worktrees');
+    let claudeStat;
+    let containerStat;
     let wtStat;
+    const normalizedWtPath = path.resolve(wtPath); // 剥离尾斜杠，防止 POSIX 下 lstat('/path/symlink/') 解引用软链
     try {
-      wtStat = await fs.promises.lstat(wtPath);
+      claudeStat = await fs.promises.lstat(claudeDir);
+      containerStat = await fs.promises.lstat(wtContainerRaw);
+      wtStat = await fs.promises.lstat(normalizedWtPath);
     } catch {
       continue;
     }
+    if (claudeStat.isSymbolicLink() || !claudeStat.isDirectory()) continue;
+    if (containerStat.isSymbolicLink() || !containerStat.isDirectory()) continue;
     if (wtStat.isSymbolicLink() || !wtStat.isDirectory()) continue;
-    const realWt = fold(await realPathLoose(wtPath), platform);
-    const wtContainer = fold(await realPathLoose(path.join(rawRealBase, '.claude', 'worktrees')), platform);
+    const realWt = fold(await realPathLoose(normalizedWtPath), platform);
+    const wtContainer = fold(wtContainerRaw, platform);
     if (!insideDir(wtContainer, realWt)) continue;
     if (!seen.has(realWt)) {
       seen.add(realWt);
