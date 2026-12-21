@@ -56,10 +56,35 @@ import { isResetBindingOrigin, isCliNoContentPlaceholder, isInitBindingOrigin } 
   const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
   const i = app.indexOf("event.type === 'conversation_reset'");
   assert.ok(i > 0, 't4: conversation_reset 分支存在(全仓此前零处理)');
-  // 取到下一处事件分支为止,不按固定字符数截断(r246 在分支内补了清理行,原 500 字符窗口够不到 continue;)。
-  const nextBranch = app.indexOf('if (event.type ===', i + 10);
-  assert.ok(nextBranch > i, 't4: reset 分支之后应有下一段事件分支');
-  const branch = app.slice(i, nextBranch);
+  // 按花括号配平精确截取 if (event.type === 'conversation_reset') { ... } 整个块,不依赖固定字符数或下一分支字面。
+  const openBrace = app.indexOf('{', i);
+  assert.ok(openBrace > i, 't4: reset 分支应有起始花括号');
+  let depth = 0;
+  let closeBrace = -1;
+  let inStr = null;
+  let inLineComment = false;
+  let inBlockComment = false;
+  for (let p = openBrace; p < app.length; p += 1) {
+    const ch = app[p];
+    const next = app[p + 1];
+    if (inLineComment) { if (ch === '\n') inLineComment = false; continue; }
+    if (inBlockComment) { if (ch === '*' && next === '/') { inBlockComment = false; p += 1; } continue; }
+    if (inStr) {
+      if (ch === '\\') { p += 1; continue; }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '/' && next === '/') { inLineComment = true; p += 1; continue; }
+    if (ch === '/' && next === '*') { inBlockComment = true; p += 1; continue; }
+    if (ch === "'" || ch === '"' || ch === '`') { inStr = ch; continue; }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) { closeBrace = p; break; }
+    }
+  }
+  assert.ok(closeBrace > openBrace, 't4: reset 分支花括号应正确闭合');
+  const branch = app.slice(i, closeBrace + 1);
   assert.match(branch, /conversationResetFrom = event\.session_id \|\| streamSid \|\| null;/, 't4: 记旧 sid(缺省兜底本流归属)');
   assert.match(branch, /setChatMessages\(\[\]\);/, 't4: 清本 pane 流式本地消息');
   assert.match(branch, /continue;/, 't4: reset 事件不落入后续消息处理');
