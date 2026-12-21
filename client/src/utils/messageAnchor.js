@@ -153,11 +153,17 @@ export function withdrawUuidsFrom(targetMsg, localMessages, liveSteers) {
 // 每次带气泡的发送登记一条;回退在途气泡时先撤回(withdrawDelivery),还停在 POST /api/chat 之前的那次发送在交付门
 // (waitDeliveryGate)前等裁剪结果:裁剪成功 → 不发;裁剪失败 → 照常发出。已经发出 POST 的由服务端撤回登记兜住。
 // 页面级(所有窗格共用一份):分屏两格开着同一会话时,另一格的回到检查点也能拦下这一格还没发出的那次发送。
-const deliveries = new Map(); // messageUuid → { pending: 未 settle 的撤回数, withdrawn: 是否已有一次裁剪成功, waiters: [] }
+const deliveries = new Map(); // messageUuid → { pending: 未 settle 的撤回数, withdrawn: 是否已有一次裁剪成功, waiters: [{ resolve, timer }] }
+
+// r265(R216-3):交付门兜底超时(避免远端回退请求异常挂起时发送门永不释放)。
+export const DELIVERY_GATE_TIMEOUT_MS = 30_000;
 
 function releaseWaiters(entry) {
   const go = !entry.withdrawn;
-  for (const resolve of entry.waiters.splice(0)) resolve(go);
+  for (const w of entry.waiters.splice(0)) {
+    if (w.timer) clearTimeout(w.timer);
+    w.resolve(go);
+  }
 }
 
 /** 登记一次交付(生成编号时调)。 */
@@ -166,16 +172,38 @@ export function trackDelivery(uuid) {
   deliveries.set(uuid, { pending: 0, withdrawn: false, waiters: [] });
 }
 
+/** 只读查询:这条消息是否已被本页面主动撤回(裁剪成功)。 */
+export function isLocallyWithdrawn(uuid) {
+  return Boolean(uuid && deliveries.get(uuid)?.withdrawn);
+}
+
+/** 只读查询:这条消息是否已在本页面发起或完成撤回(含裁剪进行中的 pending 态,避免 409 竞态误报「已在别处回退」)。 */
+export function hasLocalWithdrawal(uuid) {
+  const entry = uuid ? deliveries.get(uuid) : null;
+  return Boolean(entry && (entry.withdrawn === true || entry.pending > 0));
+}
+
 /**
- * 交付门:发出 POST /api/chat 之前 await 它。返回 true = 照常发出;false = 已被回退撤回,不发。
- * 没登记过(或已注销)的编号立即返回 true;有撤回在等裁剪结果时等到 settle。
+ * 交付门:发出 POST /api/chat 之前 await 它。返回 true = 照常发出;false = 已被回退撤回或兜底超时,不发。
+ * 没登记过(或已注销)的编号立即返回 true;有撤回在等裁剪结果时等到 settle 或 timeoutMs 到期。
  */
-export function waitDeliveryGate(uuid) {
+export function waitDeliveryGate(uuid, { timeoutMs = DELIVERY_GATE_TIMEOUT_MS } = {}) {
   const entry = uuid ? deliveries.get(uuid) : null;
   if (!entry) return Promise.resolve(true);
   if (entry.withdrawn) return Promise.resolve(false);
   if (entry.pending === 0) return Promise.resolve(true);
-  return new Promise((resolve) => { entry.waiters.push(resolve); });
+  return new Promise((resolve) => {
+    const waiter = { resolve, timer: null };
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      waiter.timer = setTimeout(() => {
+        waiter.timer = null;
+        const idx = entry.waiters.indexOf(waiter);
+        if (idx !== -1) entry.waiters.splice(idx, 1);
+        resolve(false);
+      }, timeoutMs);
+    }
+    entry.waiters.push(waiter);
+  });
 }
 
 /**

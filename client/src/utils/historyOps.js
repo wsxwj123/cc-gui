@@ -12,11 +12,23 @@ export function emitHistoryBackup(detail) {
   try { window.dispatchEvent(new CustomEvent(HISTORY_BACKUP_EVENT, { detail })); } catch { /* SSR/无 window */ }
 }
 
-async function postJson(url, payload) {
+const DEFAULT_HISTORY_OP_TIMEOUT_MS = 60_000;
+const COMPACT_SEGMENT_TIMEOUT_MS = 150_000;
+
+function timeoutForHistoryOp(op, timeoutMs) {
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) return timeoutMs;
+  return op === 'compact-segment' ? COMPACT_SEGMENT_TIMEOUT_MS : DEFAULT_HISTORY_OP_TIMEOUT_MS;
+}
+
+async function postJson(url, payload, { timeoutMs = DEFAULT_HISTORY_OP_TIMEOUT_MS } = {}) {
+  const signal = Number.isFinite(timeoutMs) && timeoutMs > 0 && typeof AbortSignal?.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined;
   const r = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
   });
   return { status: r.status, body: await r.json().catch(() => ({})) };
 }
@@ -27,9 +39,10 @@ async function postJson(url, payload) {
  *      {ok:false, stage:'preview'|'submit', status, code, error, preview?}
  * 调用点据此显示结果;失败时会话一定没被改(服务端保证零改写)。
  */
-export async function runHistoryOp(sessionId, op, params = {}) {
+export async function runHistoryOp(sessionId, op, params = {}, { timeoutMs } = {}) {
   const url = `/api/sessions/${encodeURIComponent(sessionId)}/${encodeURIComponent(op)}`;
-  const preview = await postJson(url, { ...params, dryRun: true });
+  const reqTimeoutMs = timeoutForHistoryOp(op, timeoutMs);
+  const preview = await postJson(url, { ...params, dryRun: true }, { timeoutMs: reqTimeoutMs });
   if (preview.status !== 200 || !preview.body?.previewToken) {
     return {
       ok: false, stage: 'preview', status: preview.status,
@@ -42,7 +55,7 @@ export async function runHistoryOp(sessionId, op, params = {}) {
     dryRun: false,
     baseVersion: preview.body.baseVersion,
     previewToken: preview.body.previewToken,
-  });
+  }, { timeoutMs: reqTimeoutMs });
   if (submit.status !== 200) {
     return {
       ok: false, stage: 'submit', status: submit.status,
@@ -66,9 +79,10 @@ export async function runHistoryOp(sessionId, op, params = {}) {
  * 返回 {ok:true, status, preview(预览应答)} 或 {ok:false, stage:'preview', status, code, error, detail?}(与 runHistoryOp
  * 的预览失败同形,trimFailureReason 认得)。提交仍走 runHistoryOp / runHistoryOpSettled(它们的预览不带 probe,提交总会校验)。
  */
-export async function previewHistoryOp(sessionId, op, params = {}) {
+export async function previewHistoryOp(sessionId, op, params = {}, { timeoutMs } = {}) {
   const url = `/api/sessions/${encodeURIComponent(sessionId)}/${encodeURIComponent(op)}`;
-  const preview = await postJson(url, { ...params, dryRun: true, probe: true });
+  const reqTimeoutMs = timeoutForHistoryOp(op, timeoutMs);
+  const preview = await postJson(url, { ...params, dryRun: true, probe: true }, { timeoutMs: reqTimeoutMs });
   if (preview.status !== 200 || !preview.body?.previewToken) {
     return {
       ok: false, stage: 'preview', status: preview.status,

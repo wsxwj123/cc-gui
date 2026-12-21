@@ -115,14 +115,18 @@ const POST_NAMES = ['stillHere', 'trimFailed', 'queueKeyFor', 'sel', 'dropRetain
   'ROLLBACK_STOPPING_NOTICE', 'trimFollowupFailed', 'leaveForOwner', 'diskNotes', 'ROLLBACK_REFRESH_HINT', 'trimFailureReason',
   'trimFailure', 'wipedAway', 'rbFileNote', 'rbFileRestored', 'placeBackForOwner', 'rollbackFollowupFailedText', 'fetchMessagesForTab', 'projectHash',
   // r228:文件结果改由文件流程给出(rbFileNote 句子本身、rbFileRestored 是否已还原);文件已还原而对话提交失败另有一句
-  'trimFailureCause', 'fileRestoredConversationFailedText', 'FILE_NOTE_RESTORED'];
+  'trimFailureCause', 'fileRestoredConversationFailedText', 'FILE_NOTE_RESTORED',
+  // r265(R216-6):切走与页面处理出错分支同步清理暂存气泡与暂存本地提示
+  'dropUserStash', 'dropStashedLocalNotices'];
 const runPost = new AsyncFunction('ctx', `let { ${POST_NAMES.join(', ')} } = ctx;\n${POST}\nreturn 'continued';`);
 const postCtx = (over = {}) => {
-  const log = { notices: [], leave: [], fetches: [], dropped: [] };
+  const log = { notices: [], leave: [], fetches: [], dropped: [], droppedStash: [], droppedLocalNotices: [] };
   const ctx = {
     stillHere: () => true, trimFailed: false, trimFollowupFailed: false, trimFailure: null, wipedAway: false,
     queueKeyFor: (s) => s.sessionId, sel: { sessionId: 'sid-a', projectHash: 'ph' }, projectHash: 'ph', rbCutTs: 123,
     dropRetainedSince: (k, ts) => log.dropped.push([k, ts]),
+    dropUserStash: (k) => log.droppedStash.push(k),
+    dropStashedLocalNotices: (k) => log.droppedLocalNotices.push(k),
     setProviderSwitchNotice: (v) => log.notices.push(v),
     ROLLBACK_STOPPING_NOTICE, ROLLBACK_REFRESH_HINT, trimFailureReason, rollbackFollowupFailedText,
     leaveForOwner: (o) => log.leave.push(o), diskNotes: ['磁盘提示。'], rbFileNote: RESTORED, rbFileRestored: true,
