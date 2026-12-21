@@ -39,7 +39,7 @@ function queueKeyOf(sessionFile, platform) {
 }
 
 /**
- * 建一把按会话互斥的锁。getChecks() → { isRunning(sessionId) → boolean, registration(sessionId) → Promise<'live'|'unverified'|'none'> }
+ * 建一把按会话互斥的锁。getChecks() → { isRunning(sessionId) → boolean, registration(sessionId) → Promise<'live'|'unverified'|'none'>, hasQueuedWork?(sessionId) → boolean }
  * (登记已排除本后端起的进程)。种类要复查而对应的函数没给 → 抛错(配置错误,不静默放行)。
  * → { withSessionOp(sessionFile, kind, fn), waitingCount(sessionFile) }
  * withSessionOp → fn 的返回值(fn 抛错照抛,锁照样放),或 { ok:false, status, code, error }(排队超时 503、复查不通过 409)。
@@ -67,7 +67,9 @@ export function createSessionOpLock({ getChecks = () => ({}), waitMs = SESSION_O
   };
 
   async function recheck(policy, sessionId, checks) {
-    if (policy.running && checks.isRunning(sessionId)) return { ok: false, status: 409, code: 'SESSION_RUNNING', error: policy.running };
+    if (policy.running && (checks.isRunning(sessionId) || (typeof checks.hasQueuedWork === 'function' && checks.hasQueuedWork(sessionId)))) {
+      return { ok: false, status: 409, code: 'SESSION_RUNNING', error: policy.running };
+    }
     if (policy.inUse) {
       let reg;
       try { reg = await checks.registration(sessionId); } catch { reg = 'unverified'; } // 读不了登记:按在用处理,不起续接进程
@@ -107,11 +109,14 @@ export function createSessionOpLock({ getChecks = () => ({}), waitMs = SESSION_O
 // ── 生产环境的那一把锁 ─────────────────────────────────────────────────────────────────────────────
 // 复查依赖由 chat.js 在模块载入时给(进程表与命令行登记都在那里),本模块不反向引用路由层。
 let configuredChecks = {};
-export function setSessionOpChecks({ isRunning, registration } = {}) {
+export function setSessionOpChecks({ isRunning, registration, hasQueuedWork = null } = {}) {
   if (typeof isRunning !== 'function' || typeof registration !== 'function') {
     throw new TypeError('setSessionOpChecks:isRunning 与 registration 都必须是函数');
   }
-  configuredChecks = { isRunning, registration };
+  if (hasQueuedWork !== null && typeof hasQueuedWork !== 'function') {
+    throw new TypeError('setSessionOpChecks:hasQueuedWork 必须是函数或 null');
+  }
+  configuredChecks = { isRunning, registration, hasQueuedWork };
 }
 const defaultLock = createSessionOpLock({ getChecks: () => configuredChecks });
 
