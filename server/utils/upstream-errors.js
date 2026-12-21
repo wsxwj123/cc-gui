@@ -627,6 +627,17 @@ export function hasSecretInText(text, secretsOrMatcher) {
   return runSecretPipeline(t, matcher, () => true);
 }
 
+// 供流式滑窗复用完整的 Stage 2 / 3a / 3b / 4 归一化(JSON/%XX 解码 + 双次 ANSI 剥离 + 零宽控制符 + HTML 标签 + 去空白)
+export function normalizeVisibleForScan(text) {
+  let s = typeof text === 'string' ? text : String(text ?? '');
+  if (!s) return '';
+  if (STAGE2_TRIGGER_RE.test(s)) s = buildStage2View(s, false).str;
+  if (STAGE3A_STRIP_RE.test(s)) s = buildStage3aView(s, null, null).str;
+  if (s.indexOf('<') !== -1 && s.indexOf('>') !== -1) s = buildStage3bView(s, null, null, false).str;
+  if (STAGE4_SPACE_RE.test(s)) s = buildStage4View(s, null, null).str;
+  return s;
+}
+
 // 长度 >= 8 的凭证:任意连续 8 字片段(及经 4 阶段渐进流水线还原后的拆分/编码片段)都标记;4-7 字的短凭证整串匹配;
 // 少于 4 字不处理。区分大小写。每段连续被标记的文字换成 ***;替换边界保护 UTF-16 代理对不被劈裂。
 export function redactSecrets(text, secretsOrMatcher) {

@@ -1000,6 +1000,87 @@ process.on('unhandledRejection', (err) => unhandled.push(err));
     }
   }
 
+  // (6i) W9 独立安全复审三轮终审收口回归(4 项收口点)
+  {
+    // 1) 6 种 <!-- 混淆跨块夹击(均由 < + ! 规则降级逐块慢路径拦截)
+    for (const [lbl, openCmt] of [
+      ['<!-\\u200B-', ': <!-\u200B-\n\n'],
+      ['<!\\u200B--', ': <!\u200B--\n\n'],
+      ['<\\u202A!--', ': <\u202A!--\n\n'],
+      ['<\\u001b[0m!--', ': <\u001b[0m!--\n\n'],
+      ['<\\u0000!--', ': <\u0000!--\n\n'],
+      ['<\\\\u200b!--', ': <\\u200b!--\n\n'],
+    ]) {
+      const errBlk = `event: error\ndata: {"type":"error","error":{"type":"api_error","message":"${parts7.map((p) => `<p>${p}</p>`).join('')}"}}\n\n`;
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(START + openCmt + errBlk + ': -->\n\n' + PING);
+      };
+      const r = await postAn(true);
+      const txt = r.buf.toString('utf8');
+      assert.equal(r.status, 200);
+      assert.ok(txt.includes('***'), `W9-1 跨块 ${lbl} 应打码`);
+      noWindows(txt.replace(/<[^>]*>|\s/g, ''), KEY, `W9-1 ${lbl}`);
+    }
+    ok('W9-1 6 obfuscated HTML comment cross-block sandwiches');
+
+    // 2) 5 种 visCarry 冲刷载荷(2500x"\\b" / 2500x"\\n" / 2000x"%20" / 1500x"\u001b[0m" / 400x"<span></span>")
+    const validHead = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"';
+    for (const [lbl, filler] of [
+      ['2500x \\\\b', '\\b'.repeat(2500)],
+      ['2500x \\\\n', '\\n'.repeat(2500)],
+      ['2000x %20', '%20'.repeat(2000)],
+      ['1500x ANSI', '\u001b[0m'.repeat(1500)],
+      ['400x <span></span>', '<span></span>'.repeat(400)],
+    ]) {
+      const chunk1 = validHead + 'a'.repeat(1100 * 1024);
+      const attack = parts7.join(filler) + '"}}\n\n';
+      handler = async (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.write(chunk1);
+        await new Promise((r) => setTimeout(r, 10));
+        // 故意切在转义/标签中间验证 rawTail 衔接
+        const mid = Math.floor(attack.length / 2);
+        res.write(attack.slice(0, mid));
+        res.write(attack.slice(mid));
+        res.end();
+      };
+      const r = await postAn(true);
+      const txt = r.buf.toString('utf8');
+      assert.equal(r.status, 200);
+      assert.ok(txt.includes('event: error'), `W9-2 ${lbl} 必须触发 fatal`);
+      noWindows(txt.replace(/[\s\u001b\[\]0m<>\/span%20\\bn]/g, ''), KEY, `W9-2 ${lbl}`);
+    }
+    ok('W9-2 5 visCarry flush payloads blocked');
+
+    // 3) 前 124 KiB 内多行 data: 必须被 canPassOversizedBlock 拒绝
+    {
+      const multiDataHead = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n'
+        + 'data: ' + 'x'.repeat(1100 * 1024) + '\n\n';
+      handler = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(START);
+        res.end(multiDataHead);
+      };
+      const r = await postAn(true);
+      const txt = r.buf.toString('utf8');
+      assert.equal(r.status, 200);
+      assert.ok(txt.includes('event: error'), 'W9-3 前 124 KiB 内多行 data: 超长块必须 fatal');
+      ok('W9-3 multi-line data inside first 124KiB rejected');
+    }
+
+    // 4) read-capped.js:16 content-length 预检分支: cancel() 同步 throw 与返回 undefined 均安全返回 null
+    {
+      const h = new Headers({ 'content-length': '2000000' });
+      const rThrow = await readCappedRes({ headers: h, body: { cancel() { throw new Error('precheck sync throw'); } } }, 1000);
+      assert.equal(rThrow, null, 'W9-4 precheck sync cancel throw returns null');
+      const rUndef = await readCappedRes({ headers: h, body: { cancel() { return undefined; } } }, 1000);
+      assert.equal(rUndef, null, 'W9-4 precheck cancel returning undefined returns null');
+      ok('W9-4 read-capped precheck sync cancel throw & undefined');
+    }
+  }
+
   await new Promise((r) => upstream.close(r));
 }
 

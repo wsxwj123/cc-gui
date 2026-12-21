@@ -20,7 +20,7 @@ import { normalizeContextOverflow, probeUpstreamAuth } from './openai-proxy.js';
 import {
   SUMMARY_NO_DATA_LINES, MESSAGE_UNPROCESSABLE, isPlainObject, summarizeUpstreamBody, extractUpstreamError, reasonFromBodyText, classifyUpstreamError,
   statusForErrorType, parseJsonRedacted, finalizeMessage, sendUpstreamError, sendNotReplyError, sendOkBodyError,
-  fetchFailureKind, fetchFailureNoRetry, readCapped, redactSecrets, compileSecretMatcher, hasSecretInText, stripAnsi,
+  fetchFailureKind, fetchFailureNoRetry, readCapped, redactSecrets, compileSecretMatcher, hasSecretInText, normalizeVisibleForScan, stripAnsi,
   UNREC_MAX_UNITS, PARSE_FAIL_MAX,
 } from '../utils/upstream-errors.js';
 import { isCountTokensRequest, estimateInputTokens, parseUpstreamCountTokens, COUNT_TOKENS_UPSTREAM_TIMEOUT_MS, recordCountTokensOutcome } from '../utils/context-tokens.js';
@@ -547,13 +547,19 @@ const SSE_DATA_CONT_RE = /(?:\r\n|\r|\n)data: ?/g;
 // 致命 2: 跳过多行 data: 间夹杂的任意非 data: 行(含 foo: bar、无冒号 data、注释及控制字段行)
 const SSE_INTERLEAVED_SKIP_RE = /(?:\r\n|\r|\n)(?!data:)[^\r\n]*(?=\r\n|\r|\n)/g;
 const SSE_INTERLEAVED_TEST_RE = /(?:\r\n|\r|\n)(?!data:)[^\r\n]+(?=\r\n|\r|\n)/;
-// 致命 1/2: 批快路径遇 HTML 注释(含常见编码/零宽形态)或 OSC/DCS/SOS/PM/APC 引导符直接降级逐块慢路径
-const BATCH_SLOW_PATH_RE = /(?:<|\\u003[cC]|%3[cC])[\u200B-\u200F\u00AD\u034F\u061C\u2060-\u2064\u2066-\u2069\uFEFF]*(?:!|\\u0021|%21)(?:--|\\u002[dD]|%2[dD])|[\u0090\u0098\u009D\u009E\u009F]|\u001B[\]PX^_]|\\u00(?:1[bB]|9[08dDeEfF])|%1[bB]|%[cC]2%9[08dDeEfF]/;
+// 致命 1/2: 批快路径遇 OSC/DCS/SOS/PM/APC 引导符, 或同时含 <(含 \u003c/%3c) 与 !(含 \u0021/%21) 即降级逐块慢路径
+const BATCH_ESC_SEQ_RE = /[\u0090\u0098\u009D\u009E\u009F]|\u001B[\]PX^_]|\\u00(?:1[bB]|9[08dDeEfF])|%1[bB]|%[cC]2%9[08dDeEfF]/;
+const BATCH_LT_RE = /<|\\u003[cC]|%3[cC]/;
+const BATCH_BANG_RE = /!|\\u0021|%21/;
+function batchNeedsSlowPath(batchUtf8) {
+  return BATCH_ESC_SEQ_RE.test(batchUtf8) || (BATCH_LT_RE.test(batchUtf8) && BATCH_BANG_RE.test(batchUtf8));
+}
 // 致命 3: 进入 oversized 后仅允许单行 data: 负载延续, 禁止块内出现任何后续非空行
 const OVERSIZED_ANY_NEXT_LINE_RE = /(?:\r\n|\r|\n)[^\r\n]/;
 const OVERSIZED_TYPE_ERROR_RE = /(?<!\\)"type"\s*:\s*"error"/;
 const JSON_U_ONLY_RE = /\\u([0-9a-fA-F]{4})/g;
-const VISIBLE_STRIP_RE = /[\s\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
+const RAW_TAIL_SPECIAL_RE = /[\\\%\u001B<]/;
+const FIRST_DATA_LINE_RE = /(?:^|\r\n|\r|\n)data:[^\r\n]*/;
 // 重要 1: 顶层 JSON 前 256 字节内匹配未转义 "type" 与 "error", 兼容 {"index":0,"type":"content_block_delta"} 等键序
 const DATA_TYPE_HEAD_RE = /^\s*\{[^{}]{0,256}(?<!\\)"type"\s*:\s*"([^"]+)"/;
 const DATA_ERROR_HEAD_RE = /^\s*\{[^{}]{0,256}(?<!\\)"error"\s*:/;
@@ -600,10 +606,7 @@ function hasTypeError(winUtf8) {
 }
 
 function toVisibleText(s) {
-  const src = s.indexOf('\\u') !== -1
-    ? s.replace(JSON_U_ONLY_RE, (_, h) => String.fromCharCode(parseInt(h, 16)))
-    : s;
-  return src.replace(VISIBLE_STRIP_RE, '');
+  return normalizeVisibleForScan(s);
 }
 
 // 完整连续换行段感知的反向定界(r255):在 [minStart, maxEnd) 内从右向左查找最后一个不超出 maxEnd 的合法块分隔符终点。
@@ -658,12 +661,18 @@ function textHasSecret(text, secretsOrMatcher) {
 }
 
 // 超长块正向白名单门禁(r255 致命 3 + 重要 1):强制要求顶层前 256 字节内存在合法正常 dataType,
-// 兼容任意顶层键序且禁止出现 "error": 或 "type":"error"(含 \uXXXX 写法),同时 event: 若存在须属白名单。
+// 兼容任意顶层键序且禁止出现 "error": 或 "type":"error"(含 \uXXXX 写法),禁止前 128 KiB 内多行 data:
+// 或首个 data: 行后出现任何其他非空行,同时 event: 若存在须属白名单。
 function canPassOversizedBlock(head, matcher) {
   if (textHasSecret(head, matcher)) return false;
   if (hasTypeError(head)) return false;
   const headEv = readSseBlock(head, 1);
   if (headEv.data === null || headEv.junk > 0) return false;
+  if (headEv.data.indexOf('\n') !== -1) return false;
+  const dataLineMatch = FIRST_DATA_LINE_RE.exec(head);
+  if (!dataLineMatch) return false;
+  const afterData = head.slice(dataLineMatch.index + dataLineMatch[0].length);
+  if (/[^\r\n]/.test(afterData)) return false;
   if (DATA_ERROR_HEAD_RE.test(headEv.data)) return false;
   const m = DATA_TYPE_HEAD_RE.exec(headEv.data);
   const dataType = m ? m[1] : null;
@@ -678,18 +687,37 @@ function oversizedWindowUnsafe(pieceUtf8, state, matcher) {
   if (hasTypeError(rawWin)) return true;
   if (textHasSecret(rawWin, matcher)) return true;
   state.carry = rawWin.slice(-4096);
-  const visPiece = toVisibleText(pieceUtf8);
-  if (visPiece) {
-    const visWin = state.visCarry + visPiece;
-    if (hasSecretInText(visWin, matcher)) return true;
-    state.visCarry = visWin.slice(-4096);
+  // 复用完整 Stage 2/3a/3b/4 归一化 + 保留 16 字节原始转义衔接尾(rawTail)防片边界劈裂 \uXXXX/%XX/<span>
+  const combined = (state.rawTail || '') + pieceUtf8;
+  const tail16 = combined.length > 16 ? combined.slice(-16) : combined;
+  if (combined.length > 16 && RAW_TAIL_SPECIAL_RE.test(tail16)) {
+    const safePrefix = combined.slice(0, combined.length - 16);
+    const visPrefix = toVisibleText(safePrefix);
+    const visTail = toVisibleText(tail16);
+    if (visPrefix || visTail) {
+      if (hasSecretInText(state.visCarry + visPrefix + visTail, matcher)) return true;
+      if (visPrefix) state.visCarry = (state.visCarry + visPrefix).slice(-4096);
+    }
+    state.rawTail = tail16;
+  } else if (combined.length <= 16 && RAW_TAIL_SPECIAL_RE.test(combined)) {
+    const visNow = toVisibleText(combined);
+    if (visNow && hasSecretInText(state.visCarry + visNow, matcher)) return true;
+    state.rawTail = combined;
+  } else {
+    const visPiece = toVisibleText(combined);
+    if (visPiece) {
+      const visWin = state.visCarry + visPiece;
+      if (hasSecretInText(visWin, matcher)) return true;
+      state.visCarry = visWin.slice(-4096);
+    }
+    state.rawTail = '';
   }
   return false;
 }
 
-function oversizedBodyTailUnsafe(binStr, startOffset, initVisCarry, matcher) {
+function oversizedBodyTailUnsafe(binStr, startOffset, initCarry, initVisCarry, initRawTail, matcher) {
   const STEP = 256 * 1024;
-  const state = { carry: '', visCarry: initVisCarry || '' };
+  const state = { carry: initCarry || '', visCarry: initVisCarry || '', rawTail: initRawTail || '' };
   let pos = Math.max(0, startOffset);
   while (pos < binStr.length) {
     const rawEnd = Math.min(binStr.length, pos + STEP);
@@ -699,6 +727,19 @@ function oversizedBodyTailUnsafe(binStr, startOffset, initVisCarry, matcher) {
     pos = end;
   }
   return { unsafe: false, state };
+}
+
+function initOversizedHeadState(head) {
+  const initCarry = head.slice(-4096);
+  const tail16 = head.length > 16 ? head.slice(-16) : head;
+  if (head.length > 16 && RAW_TAIL_SPECIAL_RE.test(tail16)) {
+    return {
+      initCarry,
+      initVisCarry: toVisibleText(head.slice(0, head.length - 16)).slice(-4096),
+      initRawTail: tail16,
+    };
+  }
+  return { initCarry, initVisCarry: toVisibleText(head).slice(-4096), initRawTail: '' };
 }
 
 function classifyNonSseStart(s) {
@@ -936,7 +977,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
     let nonSsePendingLen = 0;
     let nonSseLastScanAt = 0;
     let oversized = false; // 当前块超过上限、开头已原样转发:到下一个空行为止都原样转发
-    let oversizedGuard = { carry: '', visCarry: '' }; // oversized 状态流式守卫: 原始 4 KiB + 可见文本 4 KiB 滑窗
+    let oversizedGuard = { carry: '', visCarry: '', rawTail: '' }; // oversized 状态流式守卫: 原始 4 KiB + 可见文本 4 KiB + 16B 转义尾
     let oversizedPendingParts = []; // oversized 小分片攒批缓冲(>=4 KiB / 换行 / 闭合 / EOF 触发)
     let oversizedPendingLen = 0;
     let fatal = null;
@@ -1076,10 +1117,12 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
               const singleEndIdx = singleEnd ? singleEnd.end - batchStart : singleBin.length;
               const headEnd = alignUtf8Boundary(singleBin, 0, Math.min(singleEndIdx, RAW_CHECK_UNITS));
               const head = Buffer.from(singleBin.slice(0, headEnd), 'latin1').toString('utf8');
-              const initVisCarry = toVisibleText(head).slice(-4096);
-              const tailStart = alignUtf8Boundary(singleBin, 0, Math.max(0, headEnd - 4096));
-              if (!canPassOversizedBlock(head, matcher)
-                || oversizedBodyTailUnsafe(singleBin.slice(0, singleEndIdx), tailStart, initVisCarry, matcher).unsafe) {
+              if (!canPassOversizedBlock(head, matcher)) {
+                fatal = { obj: null, data: head };
+                return;
+              }
+              const { initCarry, initVisCarry, initRawTail } = initOversizedHeadState(head);
+              if (oversizedBodyTailUnsafe(singleBin.slice(0, singleEndIdx), headEnd, initCarry, initVisCarry, initRawTail, matcher).unsafe) {
                 fatal = { obj: null, data: head };
                 return;
               }
@@ -1092,7 +1135,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         const batch = completePart.slice(batchStart, batchEnd);
         batchStart = batchEnd;
         const batchUtf8 = Buffer.from(batch, 'latin1').toString('utf8');
-        if (!BATCH_SLOW_PATH_RE.test(batchUtf8) && !textHasSecret(batchUtf8, matcher)) {
+        if (!batchNeedsSlowPath(batchUtf8) && !textHasSecret(batchUtf8, matcher)) {
           writeBin(batch);
           continue;
         }
@@ -1161,7 +1204,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         if (fatal) return;
         writeBin(cur.slice(e.end, e.next));
         oversized = false;
-        oversizedGuard = { carry: '', visCarry: '' };
+        oversizedGuard = { carry: '', visCarry: '', rawTail: '' };
         oversizedPendingParts = [];
         oversizedPendingLen = 0;
         const rest = cur.slice(e.next);
@@ -1231,10 +1274,11 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
           return;
         }
         const keep = trailingLineBreakKeep(cur);
-        const flushLen = alignUtf8Boundary(cur, 0, cur.length - keep);
-        const initVisCarry = toVisibleText(head).slice(-4096);
-        const tailStart = alignUtf8Boundary(cur, 0, Math.max(0, headEnd - 4096));
-        const tailCheck = oversizedBodyTailUnsafe(cur.slice(0, flushLen), tailStart, initVisCarry, matcher);
+        const flushLen = keep === 0
+          ? trimIncompleteUtf8Tail(cur)
+          : alignUtf8Boundary(cur, 0, cur.length - keep);
+        const { initCarry, initVisCarry, initRawTail } = initOversizedHeadState(head);
+        const tailCheck = oversizedBodyTailUnsafe(cur.slice(0, flushLen), headEnd, initCarry, initVisCarry, initRawTail, matcher);
         if (tailCheck.unsafe) {
           fatal = { obj: null, data: head };
           return;

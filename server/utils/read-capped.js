@@ -13,7 +13,10 @@ import { promises as fsp, constants as fsConstants, openSync, fstatSync, readSyn
 
 export async function readCapped(res, maxBytes = 1_000_000) {
   const len = Number(res.headers.get('content-length'));
-  if (Number.isFinite(len) && len > maxBytes) { await res.body?.cancel?.().catch(() => {}); return null; }
+  if (Number.isFinite(len) && len > maxBytes) {
+    try { await Promise.resolve(res.body?.cancel?.()).catch(() => {}); } catch {}
+    return null;
+  }
   if (!res.body) return '';
   let size = 0;
   const parts = [];
