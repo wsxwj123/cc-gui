@@ -47,13 +47,16 @@ function checkCapArgs(maxBytes, st) {
 
 /**
  * 纯词法路径归一(零磁盘 I/O,避免探测卡住的挂载点):
- * - 非字符串、空串、含 NUL、Windows 扩展长度路径 `\\?\` 返回 null(跳过合并、直接透传底层);
+ * - 非字符串、空串、含 NUL、Win32 `\\?\` 扩展前缀返回 null(跳过合并、直接透传底层);
+ * - Win32 其余扩展/设备前缀(`//?/`、`\\.\`、`//./`)跳过 path.win32.resolve 词法折叠,返回 `\0raw:<原串>` 精确字面键去重合并;
  * - 非根路径保留尾斜杠及末段 `.`/`..`(含 Windows `C:.` / `C:..`)目录语义,防止 POSIX `ENOTDIR` 与普通文件碰撞;
- * - Windows 统一反斜杠并转小写,POSIX 保持大小写敏感。
+ * - Windows 统一反斜杠并转小写,POSIX 保持大小写敏感;
+ * - 已知前提:纯词法 `path.resolve` 会折叠经过不存在目录段、普通文件段或符号链接的 `..` 路径,这是零磁盘 I/O 权衡下的预期语义。
  */
 export function normalizeReadKey(file, platform = process.platform) {
   if (typeof file !== 'string' || file === '' || file.includes('\0') || file.startsWith('\\\\?\\')) return null;
   const isWin = platform === 'win32';
+  if (isWin && /^(?:\/\/\?\/|(?:\\\\|\/\/)\.[\\/])/.test(file)) return `\0raw:${file}`;
   const pathMod = isWin ? path.win32 : path.posix;
   const resolved = pathMod.resolve(file);
   const isRoot = resolved === pathMod.parse(resolved).root;
@@ -65,7 +68,7 @@ export function normalizeReadKey(file, platform = process.platform) {
   return key;
 }
 
-const inflightReads = new Map(); // 词法归一路径 → { promise, limit, maxWanted, shared }
+const inflightReads = new Map(); // 词法归一路径(或兜底键 `${key}\0cap:${wantLimit}`) → { promise, limit, maxWanted, shared }
 
 async function doReadRegularFileCappedBuffer(file, maxBytes) {
   const fh = await fsp.open(file, OPEN_FLAGS);
@@ -87,11 +90,34 @@ async function doReadRegularFileCappedBuffer(file, maxBytes) {
   } finally { await fh.close(); }
 }
 
+/** 同步占位入表后发起一次底层限量读,供主路径与兜底复合键路径共用。 */
+function startInflightRead(mapKey, file, limit) {
+  let resolveRaw;
+  let rejectRaw;
+  const raw = new Promise((res, rej) => { resolveRaw = res; rejectRaw = rej; });
+  const entry = { promise: raw, limit, maxWanted: limit, shared: false };
+  const cleanup = () => { if (inflightReads.get(mapKey) === entry) inflightReads.delete(mapKey); };
+  raw.then(cleanup, cleanup);
+  inflightReads.set(mapKey, entry);
+  doReadRegularFileCappedBuffer(file, limit).then(resolveRaw, rejectRaw);
+  return entry;
+}
+
+/** 兜底路径按 `${key}\0cap:${wantLimit}` 合并同上限读取,与主路径隔离、必终止且防集体穿透。 */
+async function readWithFallbackKey(fallbackKey, file, wantLimit, { asBuffer }) {
+  let entry = inflightReads.get(fallbackKey);
+  if (entry) entry.shared = true;
+  else entry = startInflightRead(fallbackKey, file, wantLimit);
+  const buf = await entry.promise;
+  return asBuffer ? (entry.shared ? Buffer.from(buf) : buf) : buf.toString('utf-8');
+}
+
 /**
  * 统一在途合并内核(r256 / R230-8):
  * - 先校验 maxBytes,非法参数立即抛 TypeError 不入表;
- * - 同路径在途异步读取合并为 1 次底层打开,settle 前置清理不缓存;
- * - 大上限复用小上限抛 EFBIG 时按 maxWanted 一步升限(同步入表),并受 retries < 2 与小上限插队检测约束必终止。
+ * - 同路径在途异步读取按纯词法键(含 `..` 词法折叠前提)合并为 1 次底层打开,settle 前置清理不缓存;
+ * - 大上限复用小上限抛 EFBIG 时按 maxWanted 一步升限(同步入表),受 retries < 2 与小上限插队检测约束必终止,
+ *   兜底路径改走复合键 `${key}\0cap:${wantLimit}` 合并同上限读取,防并发集体穿透。
  */
 async function coalescedRead(file, maxBytes, { asBuffer }) {
   checkCapArgs(maxBytes);
@@ -101,32 +127,21 @@ async function coalescedRead(file, maxBytes, { asBuffer }) {
     return asBuffer ? buf : buf.toString('utf-8');
   }
   const wantLimit = maxBytes;
+  const fallbackKey = `${key}\0cap:${wantLimit}`;
   let failedLimit = -1;
   let retries = 0;
   let targetLimit = wantLimit;
   for (;;) {
-    if (retries >= 2) {
-      const buf = await doReadRegularFileCappedBuffer(file, wantLimit);
-      return asBuffer ? buf : buf.toString('utf-8');
-    }
+    if (retries >= 2) return await readWithFallbackKey(fallbackKey, file, wantLimit, { asBuffer });
     let entry = inflightReads.get(key);
     if (entry) {
       if (retries > 0 && entry.limit <= failedLimit) {
-        const buf = await doReadRegularFileCappedBuffer(file, wantLimit);
-        return asBuffer ? buf : buf.toString('utf-8');
+        return await readWithFallbackKey(fallbackKey, file, wantLimit, { asBuffer });
       }
       entry.shared = true;
       if (wantLimit > entry.maxWanted) entry.maxWanted = wantLimit;
     } else {
-      const limit = targetLimit;
-      let resolveRaw;
-      let rejectRaw;
-      const raw = new Promise((res, rej) => { resolveRaw = res; rejectRaw = rej; });
-      entry = { promise: raw, limit, maxWanted: limit, shared: false };
-      const cleanup = () => { if (inflightReads.get(key) === entry) inflightReads.delete(key); };
-      raw.then(cleanup, cleanup);
-      inflightReads.set(key, entry);
-      doReadRegularFileCappedBuffer(file, limit).then(resolveRaw, rejectRaw);
+      entry = startInflightRead(key, file, targetLimit);
     }
     try {
       const buf = await entry.promise;
@@ -144,6 +159,7 @@ async function coalescedRead(file, maxBytes, { asBuffer }) {
   }
 }
 
+/** 限量读本机普通文件(UTF-8 文本);同路径在途并发按纯词法键(含 `..` 词法折叠前提)合并为 1 次底层打开。 */
 export function readRegularFileCapped(file, maxBytes) {
   return coalescedRead(file, maxBytes, { asBuffer: false });
 }

@@ -18,7 +18,7 @@ process.env.USERPROFILE = PROC_HOME;
 delete process.env.CLAUDE_CONFIG_DIR;
 
 const { readRegularFileCapped, readRegularFileCappedBuffer, normalizeReadKey } = await import('../../server/utils/read-capped.js');
-const { createNativeCatalog } = await import('../../server/services/native-catalog.js');
+const { createNativeCatalog, createCoalescedReader } = await import('../../server/services/native-catalog.js');
 
 let pass = 0;
 let fail = 0;
@@ -429,6 +429,163 @@ await check('W14 native-catalog:toggleViaNeutral 握手完成瞬间越过 deadli
   assert.deepEqual(res, { ok: true, name: 'S', cwd: f.ws, enabled: false });
   assert.equal(closed, true, '必须关闭中和进程');
   assert.equal(neutralToggleCalls, 0, '握手后已越过 deadline 应跳过 attemptToggle');
+});
+
+await check('W15 重要1:settings.json 挂起时 toggleMcpInWorkspace 在时限内返 504 CLI_TIMEOUT 且全局写锁释放,恢复后后续请求成功', async () => {
+  let hangSettings = true;
+  let settingsCalls = 0;
+  const pendingSettings = [];
+  const f = makeCatalogFixture('w15', {
+    extra: {
+      now: Date.now,
+      toggleTimeoutMs: 180,
+      toggleRecheckMs: 60,
+      readFile: (file) => {
+        if (file.endsWith('settings.json') && hangSettings) {
+          settingsCalls += 1;
+          return new Promise((_, reject) => { pendingSettings.push(reject); });
+        }
+        return fsp.readFile(file, 'utf-8');
+      },
+      query: ({ options }) => {
+        let endIter;
+        const iterEnd = new Promise((r) => { endIter = r; });
+        return {
+          initializationResult: async () => ({}),
+          toggleMcpServer: async (name, enabled) => {
+            put(f.claudeFile, JSON.stringify({ mcpServers: { S: { type: 'stdio', command: '/opt/s', args: [] } }, projects: { [options.cwd]: { disabledMcpServers: enabled ? [] : [name] } } }));
+          },
+          mcpServerStatus: async () => [],
+          close: () => endIter(),
+          async* [Symbol.asyncIterator]() { await iterEnd; },
+        };
+      },
+    },
+  });
+  f.cat.setLiveQueryLookup({ list: () => [], bumpMcpEpoch: () => 1 });
+  const t0 = Date.now();
+  const e1 = await errOf(f.cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false }));
+  assert.deepEqual([e1?.status, e1?.code, e1?.message], [504, 'CLI_TIMEOUT', '操作超时(0 秒);状态以重新读取为准']);
+  assert.ok(Date.now() - t0 < 1000, '应在总时限内及时返回 504,不永久阻塞');
+  assert.equal(f.queryCalls.length, 0, 'settings.json 挂起超时不得启动中和进程');
+  await sleep(20);
+  assert.deepEqual(f.cat._stats().write, { running: 0, queued: 0 }, '全局 writeLimiter 写锁必须释放归零');
+
+  // 挂起未释放时再次尝试仍合并复用 1 次底层 settings.json 读取,且写锁同样归零
+  const e2 = await errOf(f.cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false }));
+  assert.equal(e2?.code, 'CLI_TIMEOUT');
+  assert.equal(settingsCalls, 1, '挂起期间连续请求应复用 1 次 settings.json 读取');
+  await sleep(20);
+  assert.deepEqual(f.cat._stats().write, { running: 0, queued: 0 });
+
+  // 释放旧挂起并恢复正常后,后续 toggle 正常完成
+  hangSettings = false;
+  for (const reject of pendingSettings.splice(0)) reject(Object.assign(new Error('EIO settings'), { code: 'EIO' }));
+  const ok = await f.cat.toggleMcpInWorkspace({ cwd: f.ws, name: 'S', enabled: false });
+  assert.deepEqual(ok, { ok: true, name: 'S', cwd: f.ws, enabled: false });
+  for (let i = 0; i < 20 && f.cat._stats().write.running > 0; i += 1) await sleep(20);
+  assert.deepEqual(f.cat._stats().write, { running: 0, queued: 0 });
+
+  // 默认 readFile 走 1 MiB 限量读:settings.json 超限时安全回退 cleanupPeriodDays=36500 而不 OOM
+  const bigHome = path.join(ROOT, 'w15-big-settings');
+  const bigWs = path.join(bigHome, 'ws');
+  const bigNeutral = path.join(bigHome, 'neutral');
+  fs.mkdirSync(bigWs, { recursive: true });
+  fs.mkdirSync(bigNeutral, { recursive: true });
+  put(path.join(bigHome, '.claude', 'settings.json'), `{"cleanupPeriodDays":7,"pad":"${'x'.repeat(1024 * 1024 + 32)}"}`);
+  let seenCleanup = null;
+  const bigCat = createNativeCatalog({
+    isTrusted: async () => true,
+    resolveCli: () => '/fake/claude',
+    resolveWorkspace: async (p) => ({ ok: true, real: path.resolve(p), lexical: path.resolve(p) }),
+    env: () => ({}),
+    home: () => bigHome,
+    neutralDir: () => bigNeutral,
+    platform: 'darwin',
+    killTree: () => true,
+    alive: () => false,
+    closeGraceMs: 20,
+    query: ({ options }) => {
+      seenCleanup = options.settings?.cleanupPeriodDays;
+      let endIter;
+      const iterEnd = new Promise((r) => { endIter = r; });
+      return {
+        initializationResult: async () => ({ commands: [], agents: [] }),
+        mcpServerStatus: async () => [],
+        close: () => endIter(),
+        async* [Symbol.asyncIterator]() { await iterEnd; },
+      };
+    },
+  });
+  await bigCat.readCommands({ cwd: bigWs });
+  assert.equal(seenCleanup, 36500, '超大 settings.json 应触发 EFBIG 并安全回退 cleanupPeriodDays=36500');
+});
+
+await check('W16 重要3:Finite(100) + Finite(500) + 多个 undefined 并发升级到达 retries>=2 时按复合兜底键合并,无集体穿透', async () => {
+  const payload = 'Z'.repeat(800);
+  const gates = [deferred(), deferred(), deferred()];
+  const seenLimits = [];
+  const reader = createCoalescedReader(async (_file, maxBytes) => {
+    const idx = seenLimits.length;
+    seenLimits.push(maxBytes);
+    if (gates[idx]) await gates[idx].promise;
+    if (maxBytes !== undefined && Buffer.byteLength(payload, 'utf8') > maxBytes) {
+      throw Object.assign(new Error('文件超过读取上限'), { code: 'EFBIG' });
+    }
+    return payload;
+  }, () => 'darwin');
+
+  const file = path.join(ROOT, 'w16-coalesce.json');
+  const p100 = errOf(reader(file, 100));
+  const p500 = errOf(reader(file, 500));
+  const pInfList = Array.from({ length: 6 }, () => reader(file, undefined));
+
+  // 第 1 轮(100)失败 -> 500 同步建第 2 轮,6 个 undefined 复用 500 -> 第 2 轮(500)失败 -> 6 个 undefined 进入 retries>=2 兜底键
+  gates[0].resolve();
+  assert.equal((await p100)?.code, 'EFBIG');
+  await sleep(5);
+  gates[1].resolve();
+  assert.equal((await p500)?.code, 'EFBIG');
+  await sleep(5);
+  gates[2].resolve();
+  const infResults = await Promise.all(pInfList);
+  for (const r of infResults) assert.equal(r, payload);
+  assert.deepEqual(seenLimits, [100, 500, undefined], `6 个并发 undefined 在兜底路径必须合并为 1 次,实际调用: ${JSON.stringify(seenLimits)}`);
+});
+
+await check('W17 重要2:Win32 扩展/设备前缀 //?/、\\\\.\\、//./ 跳过词法折叠并返回精确隔离字面键去重,\\\\?\\ 保持透传', () => {
+  const prefixCases = [
+    ['//?/C:/work/../a.json', '//?/C:/a.json'],
+    ['\\\\.\\pipe\\mcp-sock', '\\\\.\\pipe\\MCP-SOCK'],
+    ['//./NUL', '//./nul'],
+  ];
+  for (const [a, b] of prefixCases) {
+    const ka = normalizeReadKey(a, 'win32');
+    const kb = normalizeReadKey(b, 'win32');
+    assert.equal(ka, `\0raw:${a}`, `精确字面键保留原串不词法折叠: ${a}`);
+    assert.equal(normalizeReadKey(a, 'win32'), ka, '相同字面路径合并到同一键');
+    assert.notEqual(ka, kb, `不同字面路径不得错误折叠或大小写合并: ${a} vs ${b}`);
+  }
+  assert.equal(normalizeReadKey('\\\\?\\C:\\work\\a.json', 'win32'), null, '\\\\?\\ 维持透传不破坏 R07');
+});
+
+await check('W18 建议1:createCoalescedReader 拒绝 NaN 与非法 maxBytes(抛 TypeError),绝不静默退化为不限量也不污染合法在途读取', async () => {
+  const gate = deferred();
+  let calls = 0;
+  const reader = createCoalescedReader(async () => {
+    calls += 1;
+    await gate.promise;
+    return '{"ok":true}';
+  }, () => 'darwin');
+
+  const file = path.join(ROOT, 'w18-args.json');
+  const pGood = reader(file, 1024);
+  for (const bad of [Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY, '10', null]) {
+    await assert.rejects(() => reader(file, bad), TypeError, `非法 maxBytes 必须抛 TypeError: ${String(bad)}`);
+  }
+  assert.equal(calls, 1, '非法 maxBytes 不得触发底层读取');
+  gate.resolve();
+  assert.equal(await pGood, '{"ok":true}');
 });
 
 for (const [k, v] of Object.entries(SAVED)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }

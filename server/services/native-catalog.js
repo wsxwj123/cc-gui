@@ -261,6 +261,85 @@ async function direntKind(dir, ent) {
 }
 
 /**
+ * 实例级在途文件读取合并器(r256 / R230-8):包装底层 readFile,同一路径在途读取合并为 1 次,
+ * settle 立即移出(绝不缓存);校验 maxBytes 防 NaN/非法值退化为不限量;兜底路径按复合键
+ * `${key}\0cap:${wantLimit}` 合并同上限读取,防并发集体穿透。
+ */
+export function createCoalescedReader(readFile, getPlatform = () => process.platform) {
+  const inflightReads = new Map(); // 词法归一路径(或兜底键) → { promise, limit, maxFiniteWanted }
+  const startEntry = (mapKey, file, callLimit) => {
+    const callMaxBytes = Number.isFinite(callLimit) ? callLimit : undefined;
+    let resolveRaw;
+    let rejectRaw;
+    const raw = new Promise((res, rej) => { resolveRaw = res; rejectRaw = rej; });
+    const entry = {
+      promise: raw,
+      limit: callLimit,
+      maxFiniteWanted: Number.isFinite(callLimit) ? callLimit : -1,
+    };
+    const cleanup = () => { if (inflightReads.get(mapKey) === entry) inflightReads.delete(mapKey); };
+    raw.then(cleanup, cleanup);
+    inflightReads.set(mapKey, entry);
+    let callRes;
+    try {
+      callRes = readFile(file, callMaxBytes);
+    } catch (err) {
+      cleanup();
+      rejectRaw(err);
+      throw err; // 同步抛错不残留在途表
+    }
+    Promise.resolve(callRes).then(resolveRaw, rejectRaw);
+    return entry;
+  };
+  const readWithFallbackKey = async (fallbackKey, file, wantLimit) => {
+    let entry = inflightReads.get(fallbackKey);
+    if (!entry) entry = startEntry(fallbackKey, file, wantLimit);
+    return await entry.promise;
+  };
+  return async function readFileCoalesced(file, maxBytes) {
+    if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) {
+      throw new TypeError('maxBytes 必须是非负整数');
+    }
+    const key = normalizeReadKey(file, getPlatform());
+    if (key === null) return await readFile(file, maxBytes);
+    const wantLimit = maxBytes === undefined ? Infinity : maxBytes;
+    const fallbackKey = `${key}\0cap:${wantLimit}`;
+    let failedLimit = -1;
+    let retries = 0;
+    let targetLimit = wantLimit;
+    for (;;) {
+      if (retries >= 2) return await readWithFallbackKey(fallbackKey, file, wantLimit);
+      let entry = inflightReads.get(key);
+      if (entry) {
+        if (retries > 0 && entry.limit <= failedLimit) {
+          return await readWithFallbackKey(fallbackKey, file, wantLimit);
+        }
+        if (Number.isFinite(wantLimit) && wantLimit > entry.maxFiniteWanted) {
+          entry.maxFiniteWanted = wantLimit;
+        }
+      } else {
+        entry = startEntry(key, file, targetLimit);
+      }
+      try {
+        const text = await entry.promise;
+        if (wantLimit < entry.limit && typeof text === 'string' && Buffer.byteLength(text, 'utf8') > wantLimit) {
+          throw Object.assign(new Error('文件超过读取上限'), { code: 'EFBIG' });
+        }
+        return text;
+      } catch (err) {
+        if (err?.code === 'EFBIG' && wantLimit > entry.limit) {
+          failedLimit = Math.max(failedLimit, entry.limit);
+          targetLimit = Number.isFinite(wantLimit) ? Math.max(wantLimit, entry.maxFiniteWanted) : Infinity;
+          retries += 1;
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
+}
+
+/**
  * 取数层实例。overrides 只为单测注入(开发包 query、execFile、命令行路径、家目录、时钟与各项时限);生产用下方的默认实例。
  */
 export function createNativeCatalog(overrides = {}) {
@@ -312,7 +391,7 @@ export function createNativeCatalog(overrides = {}) {
   // 停用 / 启用共用一条写队列(并发 1):命令行配置 .claude.json 是所有工作区共用的一个文件(方案 1.3)
   const writeLimiter = makeLimiter(1, d.toggleQueueMax, d.now);
   const ownPids = new Set();
-  const inflightReads = new Map(); // 词法归一路径 → { promise, limit, maxFiniteWanted, shared }
+  const readFileCoalesced = createCoalescedReader((file, maxBytes) => d.readFile(file, maxBytes), () => d.platform);
   const catalog = new Map(); // 工作区(或中立目录)→ { value, at, fp, inflight }
   const toolsCache = new Map(); // `${工作区}\0${服务器}` → { value, at, expired }
   const toolsInflight = new Map();
@@ -360,86 +439,17 @@ export function createNativeCatalog(overrides = {}) {
   }
 
   /**
-   * 实例级在途文件读取合并(r256 / R230-8):包装 d.readFile,同一路径在途读取合并为 1 次,
-   * settle 立即移出(绝不缓存),防挂起路径在轮询或重复请求下耗尽 libuv 线程池。
-   */
-  async function readFileCoalesced(file, maxBytes) {
-    const key = normalizeReadKey(file, d.platform);
-    if (key === null) return await d.readFile(file, maxBytes);
-    const wantLimit = maxBytes === undefined ? Infinity : maxBytes;
-    const startRead = (callLimit) => {
-      const callMaxBytes = Number.isFinite(callLimit) ? callLimit : undefined;
-      let resolveRaw;
-      let rejectRaw;
-      const raw = new Promise((res, rej) => { resolveRaw = res; rejectRaw = rej; });
-      const entry = {
-        promise: raw,
-        limit: callLimit,
-        maxFiniteWanted: Number.isFinite(callLimit) ? callLimit : -1,
-        shared: false,
-      };
-      const cleanup = () => { if (inflightReads.get(key) === entry) inflightReads.delete(key); };
-      raw.then(cleanup, cleanup);
-      inflightReads.set(key, entry);
-      let callRes;
-      try {
-        callRes = d.readFile(file, callMaxBytes);
-      } catch (err) {
-        cleanup();
-        rejectRaw(err);
-        throw err; // 同步抛错不残留在途表
-      }
-      Promise.resolve(callRes).then(resolveRaw, rejectRaw);
-      return entry;
-    };
-    let failedLimit = -1;
-    let retries = 0;
-    let targetLimit = wantLimit;
-    for (;;) {
-      if (retries >= 2) {
-        return await d.readFile(file, Number.isFinite(wantLimit) ? wantLimit : undefined);
-      }
-      let entry = inflightReads.get(key);
-      if (entry) {
-        if (retries > 0 && entry.limit <= failedLimit) {
-          return await d.readFile(file, Number.isFinite(wantLimit) ? wantLimit : undefined);
-        }
-        entry.shared = true;
-        if (Number.isFinite(wantLimit) && wantLimit > entry.maxFiniteWanted) {
-          entry.maxFiniteWanted = wantLimit;
-        }
-      } else {
-        entry = startRead(targetLimit);
-      }
-      try {
-        const text = await entry.promise;
-        if (wantLimit < entry.limit && typeof text === 'string' && Buffer.byteLength(text, 'utf8') > wantLimit) {
-          throw Object.assign(new Error('文件超过读取上限'), { code: 'EFBIG' });
-        }
-        return text;
-      } catch (err) {
-        if (err?.code === 'EFBIG' && wantLimit > entry.limit) {
-          failedLimit = Math.max(failedLimit, entry.limit);
-          targetLimit = Number.isFinite(wantLimit) ? Math.max(wantLimit, entry.maxFiniteWanted) : Infinity;
-          retries += 1;
-          continue;
-        }
-        throw err;
-      }
-    }
-  }
-
-  /**
    * 读清单的进程(命令清单两种、工具清单)的命令行层设置:PROBE_SETTINGS + extra + cleanupPeriodDays。
    * 每次起进程前现读命令行配置目录里的个人设置(cliConfigDir,与指纹读的同一个;带 CLAUDE_CONFIG_DIR 时是该目录下的,
-   * 命令行清理的也是该目录下的记录,R229-10);文件不存在 → 30,读不出 → 36500(见 cleanupDaysFromText);
+   * 命令行清理的也是该目录下的记录,R229-10);限量非阻塞读普通文件(1 MiB 上限,挡住命名管道与超大文件);
+   * 文件不存在 → 30,读不出或超限 → 36500(见 cleanupDaysFromText);
    * CLAUDE_CONFIG_DIR 是相对路径(配置目录不确定)→ 36500,一份记录都不删。
    */
   async function probeSettings(extra = {}) {
     const cfg = configDir();
     let days = CLEANUP_DAYS_MAX;
     if (!cfg.unsafe) {
-      try { days = cleanupDaysFromText(await readFileCoalesced(cfg.settingsFile)); }
+      try { days = cleanupDaysFromText(await readFileCoalesced(cfg.settingsFile, MCP_JSON_MAX_BYTES)); }
       catch (e) { days = e?.code === 'ENOENT' ? CLEANUP_DAYS_DEFAULT : CLEANUP_DAYS_MAX; }
     }
     return { ...PROBE_SETTINGS, ...extra, cleanupPeriodDays: days };
@@ -1239,8 +1249,8 @@ export function createNativeCatalog(overrides = {}) {
     if (d.now() >= job.deadline) throw toggleTimeoutError();
     const cli = safeResolveCli();
     if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
-    const settings = await probeSettings();
-    if (d.now() >= job.deadline) throw toggleTimeoutError();
+    const settings = await raceTimeout(probeSettings(), job.deadline - d.now());
+    if (settings === TIMEOUT || d.now() >= job.deadline) throw toggleTimeoutError();
     const run = launch({ cli, cwd: job.ws, settingSources: ['user', 'project', 'local'], settings, noMcp: true });
     after.push(() => closeAndWait(run));
     let r;
