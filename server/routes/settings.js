@@ -2342,7 +2342,7 @@ router.put('/auto-audit/model', (req, res) => serializeProviderOp(async () => {
 // 等于每次拉目录都注入一次 Claude 专用参数(实测协议桩能收到 anthropic-version);
 // 而这类 provider 可能对未知头直接报错,也违背"非官方分支不注入 Claude 专用参数"。
 // 返回 { ids } (200,可能空数组) 或 { status, body }(非 200);超时抛错。
-async function tryFetchModels(url, apiKey, { protocol = 'anthropic' } = {}) {
+async function tryFetchModels(url, apiKey, { protocol = 'anthropic', fetchImpl } = {}) {
   // Always send a real User-Agent + Accept: Node fetch's default UA is "node",
   // which some relays behind a WAF (e.g. Cloudflare) answer with a 403 challenge.
   const common = { 'User-Agent': 'claude-gui', Accept: 'application/json' };
@@ -2356,11 +2356,18 @@ async function tryFetchModels(url, apiKey, { protocol = 'anthropic' } = {}) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10000);
     // r181:不让底层自动跟随重定向(跨主机会把 x-api-key 带走、跳过内网守卫);同源最多跟 1 跳。
+    // r257(R181-1):同源第二跳前经 beforeHop 重跑内网守卫,防 DNS 重绑定。
     let got;
-    try { got = await fetchFollowSameOriginOnce(url, { headers, signal: ctrl.signal }); }
-    catch (e) {
+    try {
+      got = await fetchFollowSameOriginOnce(
+        url,
+        { headers, signal: ctrl.signal },
+        { ...(fetchImpl ? { fetchImpl } : {}), beforeHop: (u) => assertPublicBaseURL(u) },
+      );
+    } catch (e) {
       clearTimeout(timer);
       if (e.name === 'AbortError') throw new Error('拉取超时(10s)');
+      if (e?.status === 400) throw e;
       // r17-5:原先这里直接 continue,把网络异常整条吃掉 —— 外层 status 保持 0,
       // 用户只看到「返回 错误」四个字,连"域名解析不了"还是"连接被拒"都分不出来。
       // undici 把真实成因放在 e.cause(如 getaddrinfo ENOTFOUND / ECONNREFUSED),
@@ -2489,7 +2496,7 @@ export async function assertQuotaPublicURL(quotaURL) {
 // 按已保存条目或当前 Provider 拉模型(provider/fetch-models)、生图拉模型(image-providers/fetch-models);
 // 测试连接(testProviderConnection)另有 1 处。改候选地址、请求头轮询、超时、窗口大小解析之前,
 // 要把这几个入口的验收全部回归。
-export async function probeUpstreamModels(baseURL, apiKey, { protocol = 'anthropic' } = {}) {
+export async function probeUpstreamModels(baseURL, apiKey, { protocol = 'anthropic', fetchImpl } = {}) {
   // SSRF 守卫放在这里 = 所有调用点(fetch-models 请求值 / provider/fetch-models 存储
   // baseURL / active provider settings.json baseURL)一次全覆盖,不漏 sibling caller。
   await assertPublicBaseURL(baseURL);
@@ -2508,7 +2515,7 @@ export async function probeUpstreamModels(baseURL, apiKey, { protocol = 'anthrop
 
   let lastStatus = 0, lastBody = '', lastUrl = '', lastErr = '', redirected = null;
   for (const url of [...new Set(candidates)]) {
-    const res = await tryFetchModels(url, apiKey, { protocol }); // 超时直接向上抛
+    const res = await tryFetchModels(url, apiKey, { protocol, ...(fetchImpl ? { fetchImpl } : {}) }); // 超时与守卫 400 直接向上抛
     if (res.ids) return res;                       // {ids, windows} 200(空数组也算成功,由前端提示手填)
     lastStatus = res.status; lastBody = res.body; lastUrl = url; lastErr = res.err || lastErr;
     if (res.redirect) redirected = res.redirect;   // r181:有候选的跳转被拒(requestUrl 就是该候选地址)
@@ -2656,7 +2663,12 @@ async function testProviderConnection({ type, baseURL, apiKey, model }) {
   const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
     // r181:同源最多跟 1 跳(POST 只跟 307 / 308,请求体是字符串可原样重发),跨源一律拒绝。
-    const got = await fetchFollowSameOriginOnce(url, { method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal });
+    // r257(R181-1):同源第二跳前经 beforeHop 重跑内网守卫。
+    const got = await fetchFollowSameOriginOnce(
+      url,
+      { method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal },
+      { beforeHop: (u) => assertPublicBaseURL(u) },
+    );
     clearTimeout(timer);
     if (got.refused) return { ok: false, status: got.refused.status, error: redirectRefusedMessage(got.refused) };
     const r = got.response;

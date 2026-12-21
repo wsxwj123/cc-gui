@@ -3,14 +3,14 @@
 //   GET / HEAD 遇到任何 3xx 可以跟;其它方法只在 307 / 308 时跟(这两种保持方法与请求体)。
 //   其余一律当失败,不向跳转目标发任何请求。
 // 调用点:文本拉模型、测试连接(settings.js)、生图 gemini 拉模型(image.js)。
-// 不在这里重跑内网地址守卫:同源跳转目标与第一跳是同一主机名,第一跳前已由调用方守卫过。
+// r257(R181-1):同源第二跳前支持调用方传入 beforeHop(nextUrl) 重跑内网地址守卫(缩短 DNS 重绑定窗口),抛错即止、不发第二跳。
 
 // 发请求,遇 3xx 按上面的规则处理。
 // init.body 只能是字符串 / Buffer(同源 307 / 308 时要原样重发;流式正文重发会是空体)。
 // init.signal 由调用方给,两次请求共用,总超时不变。
 // 返回 { response }(非 3xx,可能是跟了一跳之后的)或 { refused: { status, reason, targetHost, requestUrl } }。
 // 网络异常、超时原样抛出,调用方现有的 catch 不用改。
-export async function fetchFollowSameOriginOnce(url, init = {}, { fetchImpl = fetch } = {}) {
+export async function fetchFollowSameOriginOnce(url, init = {}, { fetchImpl = fetch, beforeHop = null } = {}) {
   const method = String(init.method || 'GET').toUpperCase();
   let current = url;
   for (let hop = 0; ; hop++) {
@@ -38,6 +38,7 @@ export async function fetchFollowSameOriginOnce(url, init = {}, { fetchImpl = fe
     const replayable = method === 'GET' || method === 'HEAD' || r.status === 307 || r.status === 308;
     if (hop >= 1 || !replayable) return refuse('same-origin-stop', target);
     current = target.href;
+    if (typeof beforeHop === 'function') await beforeHop(target.href);
   }
 }
 
