@@ -166,11 +166,14 @@ function findNextLineGt(arr, minExclusive) {
 
 // 阶段 A1:唯一 LIFO 统一栈预扫,同时产出 dollarOpen / btOpen / squoteOpen / dquoteOpen 与同步 heredocSkips / heredocBodies。
 // 支持双引号内 ${...} 的 inDquote 单引号字面化(F3)、子 shell(paren) heredoc 同步跳过与 case...in...esac 模式段跟踪(I4)。
+const CASE_LEAD_KEYWORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time', 'coproc']);
+
 function createScanCmdFrame(kind, extra) {
   return {
     kind,
     inWord: false,
     cmdStart: true,
+    pendingTimeOpt: false,
     curWord: '',
     wordPure: true,
     caseStack: [],
@@ -189,17 +192,26 @@ function flushScanWord(frame) {
       if (w === 'case' && frame.cmdStart) {
         frame.caseStack.push('header');
         frame.cmdStart = false;
+        frame.pendingTimeOpt = false;
       } else if (cs === 'header' && w === 'in') {
         frame.caseStack[frame.caseStack.length - 1] = 'patternStart';
         frame.cmdStart = true;
+        frame.pendingTimeOpt = false;
       } else if ((cs === 'patternStart' || cs === 'body') && w === 'esac' && frame.cmdStart) {
         frame.caseStack.pop();
         frame.cmdStart = false;
+        frame.pendingTimeOpt = false;
+      } else if (frame.cmdStart && w === 'time') {
+        frame.pendingTimeOpt = true;
+      } else if (frame.pendingTimeOpt && w === '-p') {
+        frame.pendingTimeOpt = false;
       } else {
+        frame.pendingTimeOpt = false;
         if (cs === 'patternStart') frame.caseStack[frame.caseStack.length - 1] = 'patternCont';
-        if (frame.cmdStart && !KEYWORD_PREFIXES.has(w)) frame.cmdStart = false;
+        if (frame.cmdStart && !CASE_LEAD_KEYWORDS.has(w)) frame.cmdStart = false;
       }
     } else {
+      frame.pendingTimeOpt = false;
       if (cs === 'patternStart') frame.caseStack[frame.caseStack.length - 1] = 'patternCont';
       frame.cmdStart = false;
     }
@@ -470,15 +482,7 @@ function buildExpansionMaps(cmd) {
       continue;
     }
 
-    // 致命 2:POSIX/Bash ${...} 内裸 '{' 是字面字符,不得压 innerBrace
-    if (c === '{') {
-      top.inWord = true;
-      top.wordPure = false;
-      i += 1;
-      continue;
-    }
-
-    // 引号与反引号开启(F3:双引号内 ${...} 中单引号按字面字符处理,不压 squote)
+    // 引号与反引号开启(F3:双引号内 ${...} 中单引号按字面字符处理,不压 squote;裸 '{' 走普通词累积以识别命令组 '{ case ... }')
     if (c === "'") {
       top.inWord = true;
       top.wordPure = false;
@@ -622,16 +626,17 @@ function partsCanEndWithFind(baseParts) {
   return matched >= 2;
 }
 
-// 重要 2:仅放行已知只读路径查询命令作为 GNU find 首参纯命令替换,防 find $(printf -delete) -print/-type f 洗白。
+// 致命 1(五轮):严格白名单校验已知只读路径查询命令作为 GNU find 首参纯命令替换,禁止引号/转义/通配符/变量与未授权选项。
 const SAFE_GIT_REV_PARSE_FLAGS = new Set([
   '--show-toplevel', '--git-dir', '--git-common-dir', '--absolute-git-dir',
   '--show-prefix', '--show-cdup', '--show-superproject-working-tree',
   '--is-inside-work-tree', '--is-bare-repository', '-q', '--quiet',
 ]);
-const SAFE_PATH_ARG_DANGER_RE = /(?:^|[\s/'"`])-?(?:delete|exec|execdir|ok|okdir)\b/i;
+const SAFE_PATH_TOKEN_RE = /^[A-Za-z0-9._/~@:+-]+$/;
+const SAFE_ANCHORED_PATH_RE = /^(?:\/|\.{1,2}\/|~\/)[A-Za-z0-9._/~@:+-]*$/;
 function isSafeReadOnlyPathSub(inner) {
   const s = inner.trim();
-  if (!s || /[;|&<>`\n\r]|\$\(|\$\{/.test(s)) return false;
+  if (!s || /[;|&<>`'"\\*?[\]$\n\r()]/.test(s)) return false;
   const toks = s.split(/[ \t]+/);
   const head = toks[0].replace(/^\/(?:usr\/)?bin\//, '');
   if (head === 'pwd') {
@@ -640,8 +645,21 @@ function isSafeReadOnlyPathSub(inner) {
     }
     return true;
   }
-  if (head === 'dirname' || head === 'realpath' || head === 'readlink') {
-    return toks.length >= 2 && !SAFE_PATH_ARG_DANGER_RE.test(s.slice(toks[0].length));
+  if (head === 'dirname') {
+    return toks.length === 2 && SAFE_ANCHORED_PATH_RE.test(toks[1]);
+  }
+  if (head === 'realpath') {
+    if (toks.length === 2) return !toks[1].startsWith('-') && SAFE_PATH_TOKEN_RE.test(toks[1]);
+    if (toks.length === 3 && (toks[1] === '-e' || toks[1] === '-m')) {
+      return !toks[2].startsWith('-') && SAFE_PATH_TOKEN_RE.test(toks[2]);
+    }
+    return false;
+  }
+  if (head === 'readlink') {
+    return toks.length === 3
+      && (toks[1] === '-f' || toks[1] === '-e')
+      && !toks[2].startsWith('-')
+      && SAFE_PATH_TOKEN_RE.test(toks[2]);
   }
   if (head === 'git' && toks[1] === 'rev-parse' && toks.length >= 3) {
     for (let k = 2; k < toks.length; k += 1) {
@@ -652,10 +670,10 @@ function isSafeReadOnlyPathSub(inner) {
   return false;
 }
 
-// 建议 2:隔离递归统一入口,depth >= FIND_MAX_RECURSE_DEPTH 时若含 find 特征保守 fail-closed 返回 true。
+// 建议 1(五轮):隔离递归统一入口,depth >= FIND_MAX_RECURSE_DEPTH 直接保守 fail-closed 返回 true。
 function recurseFind(text, depth, budget) {
   if (!FIND_QUOTED_RECURSE_RE.test(text)) return false;
-  if (depth >= FIND_MAX_RECURSE_DEPTH) return /find/i.test(text);
+  if (depth >= FIND_MAX_RECURSE_DEPTH) return true;
   return bashFindExecExpanded(text, depth + 1, budget);
 }
 
@@ -1250,6 +1268,22 @@ function psSkipWsAndBlockComments(s, pos) {
   }
   return k;
 }
+// 致命 4(五轮):解码 PowerShell 双引号内反引号转义(含 PS 7 `u{H...} Unicode 码点转义)。
+function psDecodeBacktickAt(s, k) {
+  const n = s.length;
+  if (k + 1 >= n) return null;
+  if (s[k + 1] === 'u' && s[k + 2] === '{') {
+    const close = s.indexOf('}', k + 3);
+    if (close > k + 3 && close - (k + 3) <= 6) {
+      const hex = s.slice(k + 3, close);
+      if (/^[0-9A-Fa-f]+$/.test(hex)) {
+        const cp = parseInt(hex, 16);
+        if (cp <= 0x10ffff) return { ch: String.fromCodePoint(cp), next: close + 1 };
+      }
+    }
+  }
+  return { ch: s[k + 1], next: k + 2 };
+}
 function psMatchMemberWord(s, pos, expected) {
   const n = s.length;
   if (pos >= n) return -1;
@@ -1261,20 +1295,47 @@ function psMatchMemberWord(s, pos, expected) {
     return -1;
   }
   if (PS_DOUBLE_QUOTES.includes(ch)) {
-    let out = '';
+    let parts = [''];
+    let hadVarInterp = false;
     let k = pos + 1;
-    const limit = Math.min(n, pos + expected.length * 2 + 8);
+    const limit = Math.min(n, pos + expected.length * 10 + 32);
     while (k < limit) {
       if (s[k] === '`') {
-        if (k + 1 >= n) return -1;
-        out += s[k + 1];
-        k += 2;
+        const dec = psDecodeBacktickAt(s, k);
+        if (!dec) return -1;
+        parts[parts.length - 1] += psFold(dec.ch);
+        k = dec.next;
         continue;
       }
-      if (PS_DOUBLE_QUOTES.includes(s[k])) {
-        return out.toLowerCase() === expected ? k + 1 : -1;
+      if (s[k] === '$') {
+        if (s[k + 1] === '{') {
+          const close = s.indexOf('}', k + 2);
+          if (close < 0 || close >= limit) return -1;
+          hadVarInterp = true;
+          if (parts.length === 1 || parts[parts.length - 1] !== '') parts.push('');
+          k = close + 1;
+          continue;
+        }
+        if (k + 1 < n && /[A-Za-z_]/.test(s[k + 1])) {
+          let q = k + 2;
+          while (q < limit && /[A-Za-z0-9_]/.test(s[q])) q += 1;
+          hadVarInterp = true;
+          if (parts.length === 1 || parts[parts.length - 1] !== '') parts.push('');
+          k = q;
+          continue;
+        }
       }
-      out += s[k];
+      if (PS_DOUBLE_QUOTES.includes(s[k])) {
+        const lowerParts = parts.map((p) => p.toLowerCase());
+        const joined = lowerParts.join('');
+        if (!hadVarInterp) return joined === expected ? k + 1 : -1;
+        if (joined === expected) return k + 1;
+        if (joined.length >= 3 && joined.length <= expected.length && partsMatchExact(lowerParts, expected)) {
+          return k + 1;
+        }
+        return -1;
+      }
+      parts[parts.length - 1] += s[k];
       k += 1;
     }
     return -1;
@@ -1312,7 +1373,8 @@ function psDeleteMethod(folded) {
       if (afterDot < 0) return false;
       const invEnd = psMatchMemberWord(folded, afterDot, 'invoke');
       if (invEnd < 0) {
-        if (afterDot > i + 1) i = afterDot - 1;
+        // 重要 1(五轮):回退到 afterDel 处('.'),确保 .delete.Delete() 与 .delete.<#c#>Delete() 不被跳过
+        if (afterDel > i + 1) i = afterDel - 1;
         continue;
       }
       const afterInv = psSkipWsAndBlockComments(folded, invEnd);
@@ -1361,6 +1423,7 @@ const PS_NESTED_SHELL_COMMANDS = new Set([
   'invoke-cimmethod', 'icim', 'invoke-wmimethod', 'iwmi', 'enter-pssession', 'etsn',
   'invoke-item', 'ii', 'add-type',
   'set-alias', 'sal', 'new-alias', 'nal',
+  'new-psdrive', 'ndr', 'mount', 'import-alias', 'ipal',
 ]);
 
 function normalizePsFirstWord(raw) {
@@ -1386,9 +1449,13 @@ const PS_PROVIDER_INJECT_RE = /(?:^|[:\\/])(?:function|alias):/i;
 function psUnescapeDouble(s) {
   if (!s.includes('`')) return s;
   let out = '';
-  for (let k = 0; k < s.length; k += 1) {
-    if (s[k] === '`' && k + 1 < s.length) { out += s[k + 1]; k += 1; }
-    else out += s[k];
+  for (let k = 0; k < s.length;) {
+    if (s[k] === '`') {
+      const dec = psDecodeBacktickAt(s, k);
+      if (dec) { out += dec.ch; k = dec.next; continue; }
+    }
+    out += s[k];
+    k += 1;
   }
   return out;
 }
@@ -1564,14 +1631,19 @@ function psNarrowCommandUnclear(cmd) {
 
     if (top.kind === 'dquote') {
       if (c === '`') {
-        if (i + 1 >= n) return true;
-        i += 2;
+        const dec = psDecodeBacktickAt(cmd, i);
+        if (!dec) return true;
+        if (dec.ch === ':') top.hasColon = true;
+        else if (dec.ch === ' ' || dec.ch === '\t') top.hasTopSpace = true;
+        i = dec.next;
         continue;
       }
       if (c === '"') {
         if (cmd[i + 1] === '"') { i += 2; continue; }
         const dqStart = top.start;
+        const interpColonNoSpace = top.hasInterp && top.hasColon && !top.hasTopSpace;
         stack.pop();
+        if (interpColonNoSpace) return true;
         if (dqStart >= 0 && hasPsProviderInject(cmd.slice(dqStart + 1, i), true)) return true;
         const outer = stack[stack.length - 1];
         outer.afterDot = false;
@@ -1582,9 +1654,17 @@ function psNarrowCommandUnclear(cmd) {
         continue;
       }
       if (c === '$' && cmd[i + 1] === '(') {
+        top.hasInterp = true;
         stack.push(createPsNarrowFrame('subexpr'));
         i += 2;
         continue;
+      }
+      if (c === '$' && i + 1 < n && (cmd[i + 1] === '{' || /[A-Za-z_]/.test(cmd[i + 1]))) {
+        top.hasInterp = true;
+      } else if (c === ':') {
+        top.hasColon = true;
+      } else if (c === ' ' || c === '\t') {
+        top.hasTopSpace = true;
       }
       i += 1;
       continue;
@@ -1750,7 +1830,7 @@ function psNarrowCommandUnclear(cmd) {
         i = j;
         continue;
       }
-      stack.push({ kind: 'dquote', start: i });
+      stack.push({ kind: 'dquote', start: i, hasInterp: false, hasColon: false, hasTopSpace: false });
       i += 1;
       continue;
     }
@@ -2125,22 +2205,44 @@ function closeParen(cmd, start, nestDepth = 0) {
   let depth = 1;
   let inWord = false;
   let cmdStart = true;
+  let pendingTimeOpt = false;
   let curWord = '';
   let wordPure = true;
   const caseStack = [];
+  const topCaseAtDepth = () => {
+    if (caseStack.length === 0) return null;
+    const topC = caseStack[caseStack.length - 1];
+    return topC.depth === depth ? topC : null;
+  };
   const flush = () => {
     if (!inWord) return;
-    const cs = caseStack.length > 0 ? caseStack[caseStack.length - 1] : null;
+    const tc = topCaseAtDepth();
+    const cs = tc ? tc.state : null;
     if (wordPure) {
-      if (curWord === 'case' && cmdStart) { caseStack.push('header'); cmdStart = false; }
-      else if (cs === 'header' && curWord === 'in') { caseStack[caseStack.length - 1] = 'patternStart'; cmdStart = true; }
-      else if ((cs === 'patternStart' || cs === 'body') && curWord === 'esac' && cmdStart) { caseStack.pop(); cmdStart = false; }
-      else {
-        if (cs === 'patternStart') caseStack[caseStack.length - 1] = 'patternCont';
-        if (cmdStart && !KEYWORD_PREFIXES.has(curWord)) cmdStart = false;
+      if (curWord === 'case' && cmdStart) {
+        caseStack.push({ state: 'header', depth });
+        cmdStart = false;
+        pendingTimeOpt = false;
+      } else if (cs === 'header' && curWord === 'in') {
+        tc.state = 'patternStart';
+        cmdStart = true;
+        pendingTimeOpt = false;
+      } else if ((cs === 'patternStart' || cs === 'body') && curWord === 'esac' && cmdStart) {
+        caseStack.pop();
+        cmdStart = false;
+        pendingTimeOpt = false;
+      } else if (cmdStart && curWord === 'time') {
+        pendingTimeOpt = true;
+      } else if (pendingTimeOpt && curWord === '-p') {
+        pendingTimeOpt = false;
+      } else {
+        pendingTimeOpt = false;
+        if (cs === 'patternStart') tc.state = 'patternCont';
+        if (cmdStart && !CASE_LEAD_KEYWORDS.has(curWord)) cmdStart = false;
       }
     } else {
-      if (cs === 'patternStart') caseStack[caseStack.length - 1] = 'patternCont';
+      pendingTimeOpt = false;
+      if (cs === 'patternStart') tc.state = 'patternCont';
       cmdStart = false;
     }
     inWord = false;
@@ -2161,8 +2263,8 @@ function closeParen(cmd, start, nestDepth = 0) {
       const nl = cmd.indexOf('\n', i);
       if (nl < 0) return -1;
       i = nl;
-      const cs = caseStack.length > 0 ? caseStack[caseStack.length - 1] : null;
-      if (cs !== 'patternCont') cmdStart = true;
+      const tc = topCaseAtDepth();
+      if (!tc || tc.state !== 'patternCont') cmdStart = true;
       continue;
     }
     if (c === '<' && cmd[i + 1] === '<') {
@@ -2226,52 +2328,53 @@ function closeParen(cmd, start, nestDepth = 0) {
     }
     if (c === ';' && (cmd[i + 1] === ';' || cmd[i + 1] === '&')) {
       flush();
-      if (caseStack.length > 0 && caseStack[caseStack.length - 1] === 'body') {
-        caseStack[caseStack.length - 1] = 'patternStart';
-      }
+      const tc = topCaseAtDepth();
+      if (tc && tc.state === 'body') tc.state = 'patternStart';
       cmdStart = true;
+      pendingTimeOpt = false;
       i += (cmd[i + 1] === ';' && cmd[i + 2] === '&') ? 2 : 1;
       continue;
     }
     if (c === '(') {
       const wasInWord = inWord;
       flush();
-      if (!wasInWord && caseStack.length > 0) {
-        const cs = caseStack[caseStack.length - 1];
-        if (cs === 'patternStart' || cs === 'patternCont') {
-          caseStack[caseStack.length - 1] = 'patternCont';
-          cmdStart = false;
-          continue;
-        }
+      const tc = topCaseAtDepth();
+      if (!wasInWord && tc && (tc.state === 'patternStart' || tc.state === 'patternCont')) {
+        tc.state = 'patternCont';
+        cmdStart = false;
+        continue;
       }
       depth += 1;
       cmdStart = true;
+      pendingTimeOpt = false;
       continue;
     }
     if (c === ')') {
       flush();
-      if (caseStack.length > 0) {
-        const cs = caseStack[caseStack.length - 1];
-        if (cs === 'patternStart' || cs === 'patternCont') {
-          caseStack[caseStack.length - 1] = 'body';
-          cmdStart = true;
-          continue;
-        }
+      const tc = topCaseAtDepth();
+      if (tc && (tc.state === 'patternStart' || tc.state === 'patternCont')) {
+        tc.state = 'body';
+        cmdStart = true;
+        pendingTimeOpt = false;
+        continue;
       }
       if (--depth === 0) return i;
       cmdStart = true;
+      pendingTimeOpt = false;
       continue;
     }
     if (FIND_WORD_BREAKS.has(c)) {
       flush();
-      const cs = caseStack.length > 0 ? caseStack[caseStack.length - 1] : null;
+      const tc = topCaseAtDepth();
+      const cs = tc ? tc.state : null;
       if (cs === 'patternStart' && c === '|') {
-        caseStack[caseStack.length - 1] = 'patternCont';
+        tc.state = 'patternCont';
         cmdStart = false;
       } else if (cs === 'patternCont') {
         if (c === ';' || c === '&') cmdStart = true;
       } else if (c === ';' || c === '&' || c === '\n' || (c === '|' && cs !== 'patternStart')) {
         cmdStart = true;
+        pendingTimeOpt = false;
       }
       continue;
     }
@@ -2346,7 +2449,7 @@ const HEREDOC_OPERATOR = /(?:^|[^<])<<(?!<)|<{4,}/;
 // i 处若开始命令替换($(…)、$((…))、反引号,支持 $ 与 ( / (( 之间插入 \<LF> 续行),里面的命令按同样规则查。
 // 返回替换结束位置;要确认或不配对返回 -1;不是替换返回 null。
 const ARITH_SUBST_RE = /\$(?:\\\n)*\(|`/;
-function substitutionEnd(cmd, i, depth) {
+function substitutionEnd(cmd, i, depth, inDoubleQuote = false) {
   if (cmd[i] === '$') {
     const j = skipLineContinuations(cmd, i + 1);
     if (cmd[j] === '(') {
@@ -2368,7 +2471,9 @@ function substitutionEnd(cmd, i, depth) {
   if (cmd[i] === '`') {
     const j = closeQuoted(cmd, i + 1, '`');
     if (j < 0) return -1;
-    const unescaped = cmd.slice(i + 1, j).replace(/\\(\n|[`\\$])/g, (_, g) => (g === '\n' ? '' : g));
+    // 致命 2(五轮):双引号内反引号需同步反转义 \"
+    const re = inDoubleQuote ? /\\(\n|[`\\$"])/g : /\\(\n|[`\\$])/g;
+    const unescaped = cmd.slice(i + 1, j).replace(re, (_, g) => (g === '\n' ? '' : g));
     return depth >= MAX_INLINE_DEPTH || commandUnclear(unescaped, depth + 1) ? -1 : j;
   }
   return null;
@@ -2401,13 +2506,13 @@ function scanDouble(cmd, start, depth) {
       }
       if (c === '`') {
         hasSubst = true;
-        const subEnd = substitutionEnd(cmd, i, depth);
+        const subEnd = substitutionEnd(cmd, i, depth, true);
         if (subEnd === -1) return { end: -1, hasSubst };
         if (subEnd !== null) i = subEnd;
       }
       continue;
     }
-    // 'brace' / 'innerBrace':允许内嵌双引号与嵌套花括号,单引号按字面字符不开启 squote
+    // 'brace':允许内嵌双引号与嵌套 ${...},单引号按字面字符不开启 squote
     if (c === '"') { dstack.push('dquote'); continue; }
     if (c === '$') {
       const j = skipLineContinuations(cmd, i + 1);
@@ -2423,7 +2528,7 @@ function scanDouble(cmd, start, depth) {
     }
     if (c === '`') {
       hasSubst = true;
-      const subEnd = substitutionEnd(cmd, i, depth);
+      const subEnd = substitutionEnd(cmd, i, depth, true);
       if (subEnd === -1) return { end: -1, hasSubst };
       if (subEnd !== null) i = subEnd;
       continue;
