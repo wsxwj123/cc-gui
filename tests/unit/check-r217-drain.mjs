@@ -51,12 +51,19 @@ async function advance(ms) {
 }
 const proc = (sessionId, extra = {}) => ({ kind: 'chat-process', pid: 'p-' + sessionId, sessionId, stoppable: true, status: 'idle', ...extra });
 function makeEnv({ responder }) {
-  const env = { posts: [], notices: [], cleared: [] };
+  const env = { posts: [], notices: [], cleared: [], accepted: null };
   env.drainer = createBackgroundDrainer({
     subscribe: (cb) => { env.cb = cb; return () => { env.cb = null; }; },
-    fetchFresh: async () => ({ agents: [] }),
+    fetchFresh: async () => ({
+      agents: env.accepted ? [{ kind: 'chat-process', pid: env.accepted.pid, sessionId: env.accepted.sessionId, stoppable: true, status: 'streaming' }] : [],
+    }),
     store: useStore, runId: RUN_ID,
-    postChat: async (body) => { env.posts.push(JSON.parse(JSON.stringify(body))); return responder(body, env.posts.length); },
+    postChat: async (body) => {
+      env.posts.push(JSON.parse(JSON.stringify(body)));
+      const r = responder(body, env.posts.length);
+      if (r?.status === 200 && r?.body?.pid != null) env.accepted = { sessionId: body.sessionId, pid: String(r.body.pid) };
+      return r;
+    },
     getServerEpoch: async () => 'ep-1', clearServerEpoch: () => {},
     now: () => clock,
     setTimer: (fn, ms) => { const id = ++tid; timers.push({ at: clock + ms, fn, id }); return id; },
