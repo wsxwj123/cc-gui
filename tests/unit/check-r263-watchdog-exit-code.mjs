@@ -6,6 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const ROOT = new URL('../../', import.meta.url);
 const shutdownMod = await import('../../server/utils/shutdown.js');
@@ -80,7 +81,7 @@ let passed = 0;
 // T3: 真实隔离后端子进程实测 POST /api/restart => exit 75，SIGTERM => exit 0
 {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r263-srv-'));
-  const srvFile = new URL('server/index.js', ROOT).pathname;
+  const srvFile = fileURLToPath(new URL('server/index.js', ROOT));
   const runServer = async (trigger) => {
     const port = await pickFreePort();
     const child = spawn(process.execPath, [srvFile], {
