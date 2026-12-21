@@ -319,7 +319,7 @@ function buildExpansionMaps(cmd) {
       if (ch === '\\') { k += 2; continue; }
       if (ch === '$') {
         const j = skipLineContinuations(cmd, k + 1);
-        if (cmd[j] === "'") return { kind: 'fail' };
+        if (cmd[j] === "'" || cmd[j] === '[') return { kind: 'fail' };
         if (cmd[j] === '{') {
           let q = j + 1;
           while (q < n && /[A-Za-z0-9_]/.test(cmd[q])) {
@@ -331,7 +331,13 @@ function buildExpansionMaps(cmd) {
           k = q + 1;
           continue;
         }
-        if (cmd[j] === '(') { depth += 1; k = j + 1; continue; }
+        if (cmd[j] === '(') {
+          const j2 = skipLineContinuations(cmd, j + 1);
+          if (cmd[j2] !== '(') return { kind: 'fail' };
+          depth += 2;
+          k = j2 + 1;
+          continue;
+        }
         k += 1;
         continue;
       }
@@ -897,10 +903,9 @@ function partsMatchExact(parts, target) {
   return true;
 }
 
-function partsCanEndWithFind(baseParts, minMatched = 2) {
+function partsCanEndWithFind(baseParts, minMatched = 2, target = 'find') {
   const m = baseParts.length;
   if (m <= 1) return false;
-  const target = 'find';
   const last = baseParts[m - 1];
   if (!target.endsWith(last)) return false;
   let right = target.length - last.length;
@@ -1616,14 +1621,22 @@ function bashFindExecExpanded(cmd, depth, budget) {
           baseParts[baseParts.length - 1] = baseParts[baseParts.length - 1].slice(0, -4);
         }
         const baseSkeleton = baseParts.join('');
-        // 致命 3(十八轮):路径前缀(/ 或 . / ..)接变量展开槽可补全 /find(如 {/usr/bin"$x",.,-delete} / {."$x",.,-delete})
+        // 致命 3(十八轮) + 重要 2(十九轮):路径前缀(/ 或 . / ..)接变量展开槽可补全 /find 或 /find.exe
         const hasPathPrefix = lastSlashPart >= 0 || lowerParts[0] === '.' || lowerParts[0] === '..';
         const lastBasePart = baseParts[baseParts.length - 1];
         const canPathExpandToFind = itemHasExp && hasPathPrefix && lowerParts.length >= 2
-          && (lastBasePart === '' || partsCanEndWithFind(['', lastBasePart], 1));
+          && (
+            lastBasePart === ''
+            || partsCanEndWithFind(['', lastBasePart], 1, 'find')
+            || partsCanEndWithFind(['', lastBasePart], 1, 'find.exe')
+          );
         if (
           baseSkeleton.endsWith('find')
-          || (itemHasExp && (baseSkeleton === '' || partsCanEndWithFind(baseParts, 1)))
+          || (itemHasExp && (
+            baseSkeleton === ''
+            || partsCanEndWithFind(baseParts, 1, 'find')
+            || partsCanEndWithFind(baseParts, 2, 'find.exe')
+          ))
           || canPathExpandToFind
         ) {
           sawFindItem = true;
@@ -2304,8 +2317,8 @@ function psMatchMemberWord(s, pos, expected, state, isStatic = false) {
         const joined = lowerParts.join('');
         let matched = false;
         if (!hadVarInterp) matched = joined === expected;
-        else if (joined === expected) matched = true;
-        else if (joined.length >= 1 && joined.length <= expected.length && partsMatchExact(lowerParts, expected)) {
+        else if (joined.length === 0 || joined === expected) matched = true;
+        else if (joined.length <= expected.length && partsMatchExact(lowerParts, expected)) {
           matched = true;
         }
         return matched ? k + 1 : -1;
@@ -2370,7 +2383,7 @@ function psDeleteMethod(folded) {
     if (pos === -2) return true;
     if (pos < 0) continue;
     const delEndCh = folded[pos - 1];
-    const allowHashAfterDel = delEndCh === ')' || delEndCh === '}' || PS_SINGLE_QUOTES.includes(delEndCh) || PS_DOUBLE_QUOTES.includes(delEndCh);
+    const allowHashAfterDel = folded[afterComment] === '$' || delEndCh === ')' || delEndCh === '}' || PS_SINGLE_QUOTES.includes(delEndCh) || PS_DOUBLE_QUOTES.includes(delEndCh);
     const afterDel = psSkipWsAndBlockComments(folded, pos, state, allowHashAfterDel);
     if (afterDel === -2) return true;
     if (afterDel < 0) continue;
@@ -2385,7 +2398,7 @@ function psDeleteMethod(folded) {
       if (invEnd === -2) return true;
       if (invEnd < 0) continue;
       const invEndCh = folded[invEnd - 1];
-      const allowHashAfterInv = invEndCh === ')' || invEndCh === '}' || PS_SINGLE_QUOTES.includes(invEndCh) || PS_DOUBLE_QUOTES.includes(invEndCh);
+      const allowHashAfterInv = folded[afterDot] === '$' || invEndCh === ')' || invEndCh === '}' || PS_SINGLE_QUOTES.includes(invEndCh) || PS_DOUBLE_QUOTES.includes(invEndCh);
       const afterInv = psSkipWsAndBlockComments(folded, invEnd, state, allowHashAfterInv);
       if (afterInv === -2) return true;
       if (afterInv < 0) continue;
@@ -3995,8 +4008,13 @@ function scanArithCommand(cmd, start, budget) {
       }
       if (cmd[j] === '(') {
         hasUnsafe = true;
-        depth += 1;
-        k = j + 1;
+        const subClose = closeParen(cmd, j + 1);
+        if (subClose < 0) return { kind: 'arith', end: -1 };
+        if (budget) {
+          budget.left -= (subClose - j);
+          if (budget.left < 0) return { kind: 'arith', end: -1 };
+        }
+        k = subClose + 1;
         continue;
       }
       k += 1;

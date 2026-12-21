@@ -1685,6 +1685,68 @@ check('安全审计十八轮回归(3致命+2重要):全入口$[展开、findCmdA
   }
 });
 
+check('安全审计十九轮回归(2致命+2重要):findCmdArithClose $[与$( fail-closed、PS双引号纯变量成员名与$变量后#注释、花括号变量切分.exe后缀', () => {
+  // 致命 1:findCmdArithClose 遇 $[ 与普通 $( 直接 fail-closed,不影响无 << 普通子 shell
+  for (const cmd of [
+    "(( 1 << EOF + $(echo # )\n) ))\n: '\nEOF\n' ; find . -name 'a;b' -de$(true)lete # '",
+    "(( 1 << EOF + $[ 1 ] ))\n: '\nEOF\n' ; find . -name 'a;b' -de$(true)lete # '",
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R19-F1 应四函数全命中: ${cmd}`);
+  }
+  assert.deepEqual(f4('Bash', '((echo $(date)); echo b)'), [false, false, false, false]);
+
+  // 致命 2:PowerShell psMatchMemberWord 双引号纯变量动态成员名
+  for (const cmd of [
+    '$m=\'Delete\'; $f."$m"()',
+    '$m=\'Delete\'; [IO.File]::"$m"(\'a.txt\')',
+    '$m=\'Delete\'; $f."${m}"()',
+    '$a=\'De\'; $b=\'lete\'; $f."$a$b"()',
+    '$m=\'Delete\'; $f."$m".Invoke()',
+    '$inv=\'Invoke\'; $f.Delete."$inv"()',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R19-F2 危险判据应命中: ${cmd}`);
+  }
+  for (const cmd of [
+    'Write-Output "a.$name"',
+    'Write-Output "a.${name}"',
+    'Write-Output "a.\\"$name\\""',
+  ]) {
+    assert.equal(m.isDangerousCommand('PowerShell', B(cmd)), false, `R19-F2 不应误报 isDangerousCommand: ${cmd}`);
+  }
+
+  // 重要 1:PowerShell $ 变量成员名后 # 行注释
+  for (const cmd of [
+    '($f.$m#c\n())',
+    '($f.$m#c\n.Invoke())',
+    '([IO.File]::$m#c\n(\'a.txt\'))',
+    '($f.Delete.$inv#c\n())',
+    '($f.$$#c\n())',
+  ]) {
+    assert.deepEqual(f4('PowerShell', cmd), [true, true, true, true], `R19-I1 危险判据应命中: ${cmd}`);
+  }
+  assert.equal(m.isDangerousCommand('PowerShell', B('Write-Output a.delete# ; Write-Output ok')), false);
+
+  // 重要 2:isBraceListDangerousFind 变量切分 .exe 后缀
+  for (const cmd of [
+    'x=/find.ex; {/usr/bin"$x"e,.,-de\'\'lete}',
+    'x=/find.e; {/usr/bin"$x"xe,.,-de\'\'lete}',
+    'x=ind.ex; {f"$x"e,.,-de\'\'lete}',
+    'x=/find.ex; {."$x"e,.,-de\'\'lete}',
+  ]) {
+    assert.deepEqual(f4('Bash', cmd), [true, true, true, true], `R19-I2 应命中: ${cmd}`);
+  }
+  for (const cmd of [
+    '{/usr/bin"$x"e,hello,world}',
+    '{f"$x"e,hello,world}',
+    '{echo"$x"e,.,-delete}',
+    '{a,b} foo bar',
+    '{echo,hello,-delete}',
+    '{find,.,-type,f}',
+  ]) {
+    assert.equal(m.isDangerousCommand('Bash', B(cmd)), false, `R19-I2 不应误报 isDangerousCommand: ${cmd}`);
+  }
+});
+
 check('16 KB 性能预算(含 100 层与 16 KB 嵌套 "$("/"${x:-" 及全部 16 KB PowerShell 注释/成员/空白 DoS 压测):全部达标且无异常', () => {
   const MAX = m.CONFIRM_COMMAND_MAX_BYTES;
   const psNested = 'Write-Output ' + '$('.repeat(4000) + 'Get-Date' + ')'.repeat(4000);
