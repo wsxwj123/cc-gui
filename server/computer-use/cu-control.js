@@ -265,9 +265,15 @@ export function createComputerUseControl(options = {}) {
 
   async function lockInfo() {
     const m = await getManager().catch(() => null);
-    if (!m || typeof m.lockStatus !== 'function') return { manager: m, held: false, lockedByOther: null };
+    if (!m || (typeof m.lockStatusAsync !== 'function' && typeof m.lockStatus !== 'function')) {
+      return { manager: m, held: false, lockedByOther: null };
+    }
     let ls;
-    try { ls = m.lockStatus() || {}; } catch { ls = {}; }
+    try {
+      ls = typeof m.lockStatusAsync === 'function'
+        ? ((await m.lockStatusAsync()) || {})
+        : (m.lockStatus() || {});
+    } catch { ls = {}; }
     return { manager: m, held: ls.held === true, lockedByOther: ls.lockedByOther || null };
   }
 
@@ -655,7 +661,11 @@ export function createComputerUseControl(options = {}) {
         if (!r.ok) {
           throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'Windows 应用只接受存在且可解析的盘符绝对路径。');
         }
-        appId = r.app.id;
+        const postChecked = normalizeAppIdForGrant(r.app.id, 'win32');
+        if (!postChecked.ok) {
+          throw new CuControlError(400, 'CU_INVALID_ARGUMENT', postChecked.error);
+        }
+        appId = postChecked.id;
         winResolvedName = r.app.name;
       }
     }

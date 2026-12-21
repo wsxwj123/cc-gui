@@ -27,17 +27,27 @@ import path from 'node:path';
 const DRIVE_ABS = /^[A-Za-z]:[\\/]/;
 const DRIVE_ABS_BS = /^[A-Za-z]:\\/;
 const WIN_SYSTEM_ROOT_FALLBACK = 'C:\\Windows';
+const WIN_PARENT_SEG_RE = /^\.\.[\s.]*$/u;
+
+function readSystemRootRaw(env) {
+  if (!env || typeof env !== 'object') return null;
+  if (typeof env.SystemRoot === 'string' && env.SystemRoot) return env.SystemRoot;
+  if (typeof env.SYSTEMROOT === 'string' && env.SYSTEMROOT) return env.SYSTEMROOT;
+  const key = Object.keys(env).find((k) => k.toLowerCase() === 'systemroot');
+  return key ? env[key] : null;
+}
 
 export function winSystemRoot(env = process.env) {
-  const raw = env && (env.SystemRoot || env.SYSTEMROOT);
+  const raw = readSystemRootRaw(env);
   if (typeof raw !== 'string') return WIN_SYSTEM_ROOT_FALLBACK;
   const trimmed = raw.trim();
   if (!trimmed) return WIN_SYSTEM_ROOT_FALLBACK;
   if (/[\0\p{Cc}"']/u.test(trimmed)) return WIN_SYSTEM_ROOT_FALLBACK;
-  if (trimmed.split(/[\\/]+/).some((s) => s === '..')) return WIN_SYSTEM_ROOT_FALLBACK;
+  if (!DRIVE_ABS.test(trimmed) || trimmed.slice(2).includes(':')) return WIN_SYSTEM_ROOT_FALLBACK;
+  if (trimmed.split(/[\\/]+/).some((s) => WIN_PARENT_SEG_RE.test(s))) return WIN_SYSTEM_ROOT_FALLBACK;
   let norm = path.win32.normalize(trimmed);
   while (norm.length > 3 && norm.endsWith('\\')) norm = norm.slice(0, -1);
-  if (!DRIVE_ABS_BS.test(norm) || norm.split(/[\\/]+/).some((s) => s === '..')) {
+  if (!DRIVE_ABS_BS.test(norm) || norm.slice(2).includes(':') || norm.split(/[\\/]+/).some((s) => WIN_PARENT_SEG_RE.test(s))) {
     return WIN_SYSTEM_ROOT_FALLBACK;
   }
   return norm;

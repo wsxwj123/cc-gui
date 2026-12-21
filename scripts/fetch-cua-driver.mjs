@@ -98,8 +98,9 @@ async function download(url, dest) {
 
 function extractArchive(archive, destDir) {
   if (IS_MAC) {
-    // 系统自带 bsdtar,保留权限位与扩展属性(签名依赖它们)
-    const r = spawnSync('tar', ['-xzf', archive, '-C', destDir], { encoding: 'utf8', timeout: EXTRACT_TIMEOUT_MS });
+    // 系统自带 bsdtar,保留权限位与扩展属性(签名依赖它们);优先绝对路径 /usr/bin/tar
+    const macTar = existsSync('/usr/bin/tar') ? '/usr/bin/tar' : 'tar';
+    const r = spawnSync(macTar, ['-xzf', archive, '-C', destDir], { encoding: 'utf8', timeout: EXTRACT_TIMEOUT_MS });
     if (r.error || r.status !== 0) throw new Error(`解压 tar.gz 失败:${(r.error?.message || r.stderr || '').trim()}`);
     return;
   }
@@ -114,6 +115,9 @@ function extractArchive(archive, destDir) {
     });
     if (!r.error && r.status === 0) return;
     tarErr = (r.error?.message || r.stderr || '').trim();
+    // 回退 Expand-Archive 前清空半截解压残留
+    rmSync(destDir, { recursive: true, force: true });
+    mkdirSync(destDir, { recursive: true });
   }
   const ps = spawnSync(
     powershellExePath(process.env),
@@ -123,7 +127,7 @@ function extractArchive(archive, destDir) {
       '-ExecutionPolicy',
       'Bypass',
       '-Command',
-      "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:CUA_ARCHIVE -DestinationPath $env:CUA_DEST -Force",
+      "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); $ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:CUA_ARCHIVE -DestinationPath $env:CUA_DEST -Force",
     ],
     {
       encoding: 'utf8',

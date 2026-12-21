@@ -48,6 +48,10 @@ const WIN_APPS_PS_SCRIPT = [
   '  $p = [Environment]::ExpandEnvironmentVariables($raw);',
   "  $p = ($p -replace '\\s*,\\s*-?\\d+\\s*$','').Trim().Trim($dq).Trim();",
   "  $p = ($p -replace '\\s*,\\s*-?\\d+\\s*$','').Trim();",
+  "  if ([string]::IsNullOrWhiteSpace($p) -or $p -match '[\\x00-\\x1f\\x7f]') { return $null }",
+  "  if ($p -notmatch '^[A-Za-z]:[\\\\/]') { return $null }",
+  "  if ($p.Substring(2).Contains(':')) { return $null }",
+  "  if ($p -match '(?:^|[\\\\/])\\.\\.[\\s.]*(?:[\\\\/]|$)') { return $null }",
   "  if ($p -match '\\.exe$' -and (Test-Path -LiteralPath $p -PathType Leaf)) { return $p }",
   '  return $null',
   '}',
@@ -73,10 +77,13 @@ const WIN_APPS_PS_SCRIPT = [
   '        if ($it.PSIsContainer) {',
   '          if ($cur.dep -lt 4) { $q.Enqueue(@{ d = $it.FullName; dep = ($cur.dep + 1) }) }',
   "        } elseif ($it.Extension -ieq '.lnk') {",
+  '          $sc = $null;',
   '          try {',
   '            $sc = $sh.CreateShortcut($it.FullName);',
   "            Add-Item 'startmenu' ([System.IO.Path]::GetFileNameWithoutExtension($it.Name)) $sc.TargetPath;",
-  '          } catch {}',
+  '          } catch {} finally {',
+  '            if ($sc) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sc) }',
+  '          }',
   '        }',
   '      }',
   '    }',
@@ -286,9 +293,9 @@ function extractExecStdout(res) {
 }
 
 function parseWindowsAppsJsonStrict(rawText) {
-  if (typeof rawText !== 'string') return { ok: true, entries: [] };
+  if (typeof rawText !== 'string') return { ok: false, entries: [] };
   const text = rawText.replace(/^\uFEFF/, '').trim();
-  if (!text) return { ok: true, entries: [] };
+  if (!text) return { ok: false, entries: [] };
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -355,6 +362,7 @@ export function normalizeWindowsAppEntries(
     if (!extracted) continue;
     if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(extracted)) continue;
     if (!isWindowsDrivePath(extracted)) continue;
+    if (hasWindowsAdsColon(extracted)) continue;
     if (hasParentSegment(extracted)) continue;
     const lexical = lexicalWindowsPath(extracted);
     if (!isWindowsDrivePath(lexical)) continue;
@@ -629,8 +637,12 @@ function isWindowsDrivePath(text) {
   return /^[A-Za-z]:[\\/]/.test(text);
 }
 
+function hasWindowsAdsColon(text) {
+  return typeof text === 'string' && text.length > 2 && text.slice(2).includes(':');
+}
+
 function hasParentSegment(text) {
-  return text.split(/[\\/]+/).slice(1).some((s) => s === '..');
+  return text.split(/[\\/]+/).slice(1).some((s) => /^\.\.[\s.]*$/u.test(s));
 }
 
 /**
@@ -646,9 +658,10 @@ export function resolveWindowsApp(input, { fileExists = null, realpath = null } 
   if (!raw) return { ok: false, reason: 'not_found' };
   if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(raw)) return { ok: false, reason: 'not_found' };
   if (!isWindowsDrivePath(raw)) return { ok: false, reason: 'not_found' };
+  if (hasWindowsAdsColon(raw)) return { ok: false, reason: 'not_found' };
   if (hasParentSegment(raw)) return { ok: false, reason: 'not_found' };
   const lexical = lexicalWindowsPath(raw);
-  if (!isWindowsDrivePath(lexical)) return { ok: false, reason: 'not_found' };
+  if (!isWindowsDrivePath(lexical) || hasWindowsAdsColon(lexical)) return { ok: false, reason: 'not_found' };
 
   if (typeof fileExists === 'function') {
     let exists = false;
@@ -665,9 +678,9 @@ export function resolveWindowsApp(input, { fileExists = null, realpath = null } 
     if (typeof real !== 'string' || !real) return { ok: false, reason: 'not_found' };
     let clean = real.replace(/^\\\\\?\\/, '');
     if (clean.startsWith('\\\\')) return { ok: false, reason: 'not_found' };
-    if (!isWindowsDrivePath(clean)) return { ok: false, reason: 'not_found' };
+    if (!isWindowsDrivePath(clean) || hasWindowsAdsColon(clean)) return { ok: false, reason: 'not_found' };
     clean = lexicalWindowsPath(clean);
-    if (!isWindowsDrivePath(clean) || hasParentSegment(clean)) return { ok: false, reason: 'not_found' };
+    if (!isWindowsDrivePath(clean) || hasWindowsAdsColon(clean) || hasParentSegment(clean)) return { ok: false, reason: 'not_found' };
     resolved = clean;
   } else if (typeof fileExists !== 'function' && process.platform === 'win32') {
     if (!existsSync(lexical)) return { ok: false, reason: 'not_found' };
@@ -694,9 +707,11 @@ export function resolveWindowsAppInput(input, installedApps, { fileExists = null
   if (isPathLike) {
     const r = resolveWindowsApp(raw, { fileExists, realpath });
     if (!r.ok) return { matches: [], byId: false };
-    const hit = list.find((a) => a && sameAppId(a.id || a.bundleId, r.app.id, 'win32'));
+    const grantCheck = normalizeAppIdForGrant(r.app.id, 'win32');
+    if (!grantCheck.ok) return { matches: [], byId: false };
+    const hit = list.find((a) => a && sameAppId(a.id || a.bundleId, grantCheck.id, 'win32'));
     const name = (hit && typeof hit.name === 'string' && hit.name.trim()) ? hit.name.trim() : r.app.name;
-    return { matches: [{ id: r.app.id, name }], byId: true };
+    return { matches: [{ id: grantCheck.id, name }], byId: true };
   }
   const want = raw.normalize('NFC').toLowerCase();
   const byName = [];
@@ -715,8 +730,10 @@ export function resolveWindowsAppInput(input, installedApps, { fileExists = null
   const hit = byName[0];
   const verified = resolveWindowsApp(hit.id, { fileExists, realpath });
   if (!verified.ok) return { matches: [], byId: false };
+  const grantCheck = normalizeAppIdForGrant(verified.app.id, 'win32');
+  if (!grantCheck.ok) return { matches: [], byId: false };
   return {
-    matches: [{ id: verified.app.id, name: hit.name || verified.app.name }],
+    matches: [{ id: grantCheck.id, name: hit.name || verified.app.name }],
     byId: false,
   };
 }

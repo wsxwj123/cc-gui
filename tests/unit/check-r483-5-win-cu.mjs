@@ -5,15 +5,20 @@
 // 以及 scripts/fetch-cua-driver.mjs 静态参数与超时安全校验。
 // 跑法: node tests/unit/check-r483-5-win-cu.mjs
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { powershellExePath, taskkillExePath, winSystemRoot } from '../../server/utils/win-cmd.js';
 import { emitLog, normalizeAppId, sameAppId } from '../../server/computer-use/cu-common.js';
 import {
+  CuRuntimeManager,
+  clearProcessStartTimeCacheForTests,
   defaultGetProcessExe,
   defaultGetProcessStartTime,
+  defaultGetProcessStartTimeAsync,
+  defaultIsProcessAlive,
   defaultKillProcess,
   parseValidPid,
 } from '../../server/computer-use/cu-runtime.js';
@@ -23,6 +28,7 @@ import {
   listInstalledAppsAsync,
   normalizeWindowsAppEntries,
   parseWindowsAppsJson,
+  resolveWindowsApp,
   resolveWindowsAppInput,
 } from '../../server/computer-use/cu-apps.js';
 import {
@@ -52,6 +58,8 @@ await check('W01', 'winSystemRoot / powershellExePath / taskkillExePath 边界�
   assert.equal(winSystemRoot({ SystemRoot: 'D:/Win/' }), 'D:\\Win');
   assert.equal(winSystemRoot({ SystemRoot: 'D:\\Win\\\\\\' }), 'D:\\Win');
   assert.equal(winSystemRoot({ SYSTEMROOT: '  E:\\Windows  ' }), 'E:\\Windows');
+  assert.equal(winSystemRoot({ systemroot: 'F:\\WinLower' }), 'F:\\WinLower');
+  assert.equal(winSystemRoot({ SystemROOT: 'G:\\WinMixed' }), 'G:\\WinMixed');
   assert.equal(winSystemRoot({ SystemRoot: 'D:\\' }), 'D:\\');
 
   const badEnvs = [
@@ -63,6 +71,10 @@ await check('W01', 'winSystemRoot / powershellExePath / taskkillExePath 边界�
     { SystemRoot: 123 },
     { SystemRoot: 'C:\\Windows\\..\\evil' },
     { SystemRoot: 'C:/Windows/../evil' },
+    { SystemRoot: 'C:\\Windows\\.. \\evil' },
+    { SystemRoot: 'C:\\Windows\\...\\evil' },
+    { SystemRoot: 'C:\\Windows:evil' },
+    { SystemRoot: 'C:\\Windows\\System32::$DATA' },
     { SystemRoot: '..\\Windows' },
     { SystemRoot: 'C:\\Win"x' },
     { SystemRoot: "C:\\Win'x" },
@@ -248,9 +260,33 @@ await check('W05', 'cu-apps PS 枚举脚本静态安全 + 两阶段预筛/超长
   const psScript = captured[0].args[5];
   assert.ok(!psScript.includes('"'), '枚举 PS 脚本不得含字面双引号 (W-A7)');
   assert.ok(psScript.includes('UTF8Encoding($false)'), '必须设无 BOM UTF-8');
-  assert.ok(psScript.includes('ReleaseComObject($sh)'), 'COM 对象必须在 finally 释放');
+  assert.ok(psScript.includes('ReleaseComObject($sh)'), 'COM 对象 $sh 必须在 finally 释放');
+  assert.ok(psScript.includes('ReleaseComObject($sc)'), '快捷方式 COM 对象 $sc 必须在 finally 释放');
   assert.ok(psScript.includes('$max = 2000'), '必须设置 2000 条早停上限');
   assert.ok(psScript.includes('-?\\d+'), '预清洗必须支持负数图标索引');
+  const idxDriveCheck = psScript.indexOf("^[A-Za-z]:[\\\\/]");
+  const idxAdsCheck = psScript.indexOf(".Substring(2).Contains(':')");
+  const idxDotDotCheck = psScript.indexOf("(?:^|[\\\\/])\\.\\.[\\s.]*(?:[\\\\/]|$)");
+  const idxTestPathLeaf = psScript.indexOf('Test-Path -LiteralPath $p -PathType Leaf');
+  assert.ok(idxDriveCheck > 0 && idxDriveCheck < idxTestPathLeaf, 'Clean-ExePath 必须在 Test-Path 前校验盘符绝对路径');
+  assert.ok(idxAdsCheck > 0 && idxAdsCheck < idxTestPathLeaf, 'Clean-ExePath 必须在 Test-Path 前拦截 NTFS ADS 冒号');
+  assert.ok(idxDotDotCheck > 0 && idxDotDotCheck < idxTestPathLeaf, 'Clean-ExePath 必须在 Test-Path 前拦截 .. 遍历段');
+
+  // listInstalledAppsAsync 区分空 stdout ''（不缓存）与 '[]'（缓存）
+  clearWindowsAppsCache();
+  let emptyCalls = 0;
+  const emptyExec = async () => {
+    emptyCalls += 1;
+    if (emptyCalls === 1) return { stdout: '' };
+    return { stdout: '[]' };
+  };
+  assert.deepEqual(await listInstalledAppsAsync({ platform: 'win32', execFile: emptyExec }), []);
+  assert.equal(emptyCalls, 1);
+  assert.deepEqual(await listInstalledAppsAsync({ platform: 'win32', execFile: emptyExec }), []);
+  assert.equal(emptyCalls, 2, '空 stdout 不应写入缓存，第 2 次必须触发查询');
+  assert.deepEqual(await listInstalledAppsAsync({ platform: 'win32', execFile: emptyExec }), []);
+  assert.equal(emptyCalls, 2, '合法空数组 [] 应写入缓存，第 3 次命中缓存');
+  clearWindowsAppsCache();
 
   // 超长路径汇总日志 + 阶段 2 realpath 绕过拦截（软链指向 unins000.exe 或 .bat）
   const debugLogs = [];
@@ -389,11 +425,173 @@ await check('W08', 'scripts/fetch-cua-driver.mjs 静态安全与参数校验（�
   assert.equal(src.includes("spawnSync('powershell.exe'"), false, '不得裸名调用 powershell.exe');
   assert.ok(src.includes('AbortSignal.timeout('), '下载请求必须设置有限超时');
   assert.ok(src.includes("'-ExecutionPolicy'") && src.includes("'Bypass'"), 'Expand-Archive 必须带 -ExecutionPolicy Bypass');
+  assert.ok(src.includes('[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false);'), 'Expand-Archive 必须设置无 BOM UTF-8 输出编码');
   assert.ok(src.includes("$ErrorActionPreference = 'Stop';"), 'Expand-Archive 命令必须前置 ErrorActionPreference Stop');
   assert.ok(src.includes('$env:CUA_ARCHIVE') && src.includes('$env:CUA_DEST'), '必须经环境变量传递源与目标路径');
   assert.ok(src.includes('CUA_ARCHIVE: archive') && src.includes('CUA_DEST: destDir'), 'spawnSync env 必须注入 CUA_ARCHIVE 与 CUA_DEST');
+  assert.ok(src.includes("existsSync('/usr/bin/tar') ? '/usr/bin/tar' : 'tar'"), 'macOS 应优先绝对路径 /usr/bin/tar');
+  assert.ok(src.includes('rmSync(destDir, { recursive: true, force: true })') && src.includes('mkdirSync(destDir, { recursive: true })'), 'tar.exe 失败回退前应清空并重建 destDir');
   assert.ok(src.includes('windowsHide: true'), 'Windows 子进程必须设置 windowsHide: true');
   assert.ok(src.includes('timeout: EXTRACT_TIMEOUT_MS'), '解压命令必须设置有限超时');
+});
+
+await check('W09', 'NTFS ADS 冒号与尾空白/点遍历段拦截（resolveWindowsApp / normalizeWindowsAppEntries / resolveWindowsAppInput）', () => {
+  let fsTouched = 0;
+  const spyExists = () => { fsTouched += 1; return true; };
+  const spyReal = (p) => { fsTouched += 1; return p; };
+
+  const badPaths = [
+    'C:\\Windows\\System32\\cmd.exe::$DATA',
+    'C:\\Apps\\demo.exe:stream',
+    'C:\\Apps\\sub:dir\\demo.exe',
+    'C:\\Apps\\.. \\demo.exe',
+    'C:\\Apps\\...\\demo.exe',
+    'C:\\Apps\\.. .\\demo.exe',
+  ];
+  for (const bp of badPaths) {
+    assert.equal(resolveWindowsApp(bp, { fileExists: spyExists, realpath: spyReal }).ok, false, `resolveWindowsApp 必须拒 ${bp}`);
+    assert.deepEqual(
+      resolveWindowsAppInput(bp, [], { fileExists: spyExists, realpath: spyReal }),
+      { matches: [], byId: false },
+      `resolveWindowsAppInput 必须拒 ${bp}`,
+    );
+  }
+  const normalized = normalizeWindowsAppEntries(
+    badPaths.map((p, i) => ({ source: 'startmenu', name: `Bad${i}`, path: p })),
+    { fileExists: spyExists, realpath: spyReal },
+  );
+  assert.deepEqual(normalized, []);
+  assert.equal(fsTouched, 0, 'ADS 与遍历段变体必须在内存预筛阶段拦截，零文件系统访问');
+
+  // realpath 返回含 ADS 冒号的路径也必须被拦截
+  const viaRealpath = resolveWindowsApp('C:\\Apps\\alias.exe', {
+    fileExists: () => true,
+    realpath: () => '\\\\?\\C:\\Windows\\System32\\cmd.exe::$DATA',
+  });
+  assert.equal(viaRealpath.ok, false, 'realpath 返回 ADS 冒号路径必须被拦截');
+});
+
+await check('W10', 'defaultGetProcessStartTimeAsync 5s TTL 单飞缓存与 CuRuntimeManager 异步锁/清理路径', async () => {
+  clearProcessStartTimeCacheForTests();
+  try {
+    let clock = 5_000_000;
+    let execCalls = 0;
+    const execFile = async () => {
+      execCalls += 1;
+      await new Promise((r) => setTimeout(r, 10));
+      return { stdout: '\uFEFF1700000000999\r\n' };
+    };
+    const [t1, t2] = await Promise.all([
+      defaultGetProcessStartTimeAsync(4321, { platform: 'win32', execFile, now: () => clock }),
+      defaultGetProcessStartTimeAsync(4321, { platform: 'win32', execFile, now: () => clock }),
+    ]);
+    assert.equal(t1, 1700000000999);
+    assert.equal(t2, 1700000000999);
+    assert.equal(execCalls, 1, '并发请求应单飞合并为 1 次');
+
+    // 5s 内命中缓存
+    clock += 4000;
+    assert.equal(await defaultGetProcessStartTimeAsync(4321, { platform: 'win32', execFile, now: () => clock }), 1700000000999);
+    assert.equal(execCalls, 1);
+
+    // 超过 5s 重新查询
+    clock += 2000;
+    assert.equal(await defaultGetProcessStartTimeAsync(4321, { platform: 'win32', execFile, now: () => clock }), 1700000000999);
+    assert.equal(execCalls, 2);
+
+    // noCache 跳过缓存且失败不写缓存
+    assert.equal(await defaultGetProcessStartTimeAsync(4321, { platform: 'win32', noCache: true, execFile: async () => { throw new Error('timeout'); } }), null);
+    assert.equal(await defaultGetProcessStartTimeAsync(4321, { platform: 'win32', execFile, now: () => clock }), 1700000000999);
+
+    // CuRuntimeManager lockStatusAsync 走异步 getProcessStartTimeAsync，避免同步阻塞
+    const tmpDir = mkdtempSync(join(os.tmpdir(), 'cu-r483-lock-'));
+    try {
+      const rtDir = join(tmpDir, 'cu-runtime');
+      mkdirSync(rtDir, { recursive: true });
+      const lockIso = '2026-01-01T00:00:00.000Z';
+      writeFileSync(join(rtDir, 'lock'), JSON.stringify({ pid: 77889, port: 6677, startedAt: lockIso }));
+      let asyncStartCalls = 0;
+      let syncStartCalls = 0;
+      const mgr = new CuRuntimeManager({
+        platform: 'win32',
+        runtimeDir: rtDir,
+        backendPid: 99999,
+        isProcessAlive: (p) => p === 77889,
+        getProcessStartTime: () => { syncStartCalls += 1; return Date.parse(lockIso) - 1000; },
+        getProcessStartTimeAsync: async () => { asyncStartCalls += 1; return Date.parse(lockIso) - 1000; },
+      });
+      const st = await mgr.lockStatusAsync();
+      assert.equal(st.held, false);
+      assert.equal(st.lockedByOther?.pid, 77889);
+      assert.equal(asyncStartCalls, 1, 'lockStatusAsync 应使用异步启动时间查询');
+      assert.equal(syncStartCalls, 0, 'lockStatusAsync 不应触发同步启动时间查询');
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    clearProcessStartTimeCacheForTests();
+  }
+});
+
+await check('W11', '授权 id 复核（resolveWindowsAppInput / updateGrants）与 sameExecutable 非盘符拒绝 + defaultIsProcessAlive 严检', async () => {
+  // defaultIsProcessAlive 使用 parseValidPid 拦截非法输入
+  assert.equal(defaultIsProcessAlive('123; calc'), false);
+  assert.equal(defaultIsProcessAlive(true), false);
+  assert.equal(defaultIsProcessAlive(0), false);
+  assert.equal(defaultIsProcessAlive(0xFFFFFFFF + 1), false);
+
+  // resolveWindowsAppInput 在 realpath 展开后超 200 字符或含逗号时拒绝
+  const over200Real = `C:\\Expanded\\${'x'.repeat(200)}\\app.exe`;
+  assert.deepEqual(
+    resolveWindowsAppInput('C:\\Short\\app.exe', [], { fileExists: () => true, realpath: () => over200Real }),
+    { matches: [], byId: false },
+  );
+  assert.deepEqual(
+    resolveWindowsAppInput('MyApp', [{ id: 'C:\\Short\\app.exe', name: 'MyApp' }], { fileExists: () => true, realpath: () => 'C:\\Bad,Dir\\app.exe' }),
+    { matches: [], byId: false },
+  );
+
+  // updateGrants 在 realpath 展开后不合规时抛 400 CU_INVALID_ARGUMENT
+  const ctrl = createComputerUseControl({
+    platform: 'win32',
+    fileExists: () => true,
+    realpath: () => over200Real,
+  });
+  await assert.rejects(
+    () => ctrl.updateGrants({ bundleId: 'C:\\Short\\app.exe', granted: true }),
+    (e) => e && e.status === 400 && e.code === 'CU_INVALID_ARGUMENT',
+  );
+
+  // sameExecutable 在 win32 下对 UNC / 相对路径不判等（fail-closed 不误杀）
+  const tmpDir = mkdtempSync(join(os.tmpdir(), 'cu-r483-same-'));
+  try {
+    const rtDir = join(tmpDir, 'cu-runtime');
+    const sDir = join(rtDir, 's');
+    mkdirSync(sDir, { recursive: true });
+    const oldIso = '2026-01-01T00:00:00.000Z';
+    writeFileSync(join(sDir, 'unc-test.pid'), JSON.stringify({
+      sessionId: 's-unc',
+      pid: 63001,
+      exe: '\\\\server\\share\\cua-driver.exe',
+      startedAt: oldIso,
+      backendPid: 54001,
+      backendStartedAt: oldIso,
+    }));
+    const killed = [];
+    const mgr = new CuRuntimeManager({
+      platform: 'win32',
+      runtimeDir: rtDir,
+      logger: () => {},
+      isProcessAlive: (p) => p === 63001,
+      getProcessExe: async () => '\\\\server\\share\\cua-driver.exe',
+      killProcess: (p, sig) => { if (sig !== 0) killed.push(p); },
+    });
+    const summary = await mgr.cleanupStale();
+    assert.equal(summary.killed, 0, '非盘符 UNC 路径不得经 sameExecutable 判等而误杀');
+    assert.deepEqual(killed, []);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

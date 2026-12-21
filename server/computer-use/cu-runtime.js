@@ -135,11 +135,35 @@ function writeJsonModeFile(target, value, mode = 0o600) {
 const execFileAsync = promisify(execFile);
 const MAX_VALID_PID = 0xFFFFFFFF;
 const PS_MAX_BUFFER = 1024 * 1024;
+const START_TIME_CACHE_TTL_MS = 5000;
+const START_TIME_CACHE_MAX = 256;
+
+const startTimeCache = new Map(); // `${platform}:${pid}` → { expiresAt, value }
+const startTimeInFlight = new Map(); // `${platform}:${pid}` → Promise<number | null>
+let startTimeCacheEpoch = 0;
+
+/** 测试隔离:清空异步进程启动时间缓存与单飞表。 */
+export function clearProcessStartTimeCacheForTests() {
+  startTimeCacheEpoch += 1;
+  startTimeCache.clear();
+  startTimeInFlight.clear();
+}
 
 function extractExecStdout(res) {
   if (typeof res === 'string') return res;
   if (res && typeof res.stdout === 'string') return res.stdout;
   return '';
+}
+
+function buildWinStartTimeScript(n) {
+  return `[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false); $t=$null; try { $t=(Get-Process -Id ${n} -ErrorAction Stop).StartTime } catch {}; if(-not $t){ try { $p=Get-CimInstance Win32_Process -Filter 'ProcessId=${n}' -ErrorAction Stop; if($p -and $p.CreationDate){ $t=$p.CreationDate } } catch {} }; if($t){ [DateTimeOffset]::new($t).ToUnixTimeMilliseconds() }`;
+}
+
+function parseWinStartTimeOutput(raw) {
+  const out = String(raw ?? '').replace(/^\uFEFF/, '').trim();
+  if (!/^\d+$/.test(out)) return null;
+  const ms = Number(out);
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
 }
 
 /** 严格 PID 解析:仅接受 [1, 0xFFFFFFFF] 安全整数或无前导零纯数字串,拒绝布尔/小数/空白/注入字符。 */
@@ -156,8 +180,8 @@ export function parseValidPid(pid) {
 }
 
 export function defaultIsProcessAlive(pid) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return false;
+  const n = parseValidPid(pid);
+  if (n === null) return false;
   try {
     process.kill(n, 0);
     return true;
@@ -177,11 +201,10 @@ export function defaultGetProcessStartTime(
     ? timeoutMs
     : (platform === 'win32' ? 3000 : 1500);
   if (platform === 'win32') {
-    const script = `[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false); $t=$null; try { $t=(Get-Process -Id ${n} -ErrorAction Stop).StartTime } catch {}; if(-not $t){ try { $p=Get-CimInstance Win32_Process -Filter 'ProcessId=${n}' -ErrorAction Stop; if($p -and $p.CreationDate){ $t=$p.CreationDate } } catch {} }; if($t){ [DateTimeOffset]::new($t).ToUnixTimeMilliseconds() }`;
     try {
       const raw = run(
         powershellExePath(env),
-        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', buildWinStartTimeScript(n)],
         {
           encoding: 'utf8',
           timeout,
@@ -190,10 +213,7 @@ export function defaultGetProcessStartTime(
           maxBuffer: PS_MAX_BUFFER,
         },
       );
-      const out = String(raw ?? '').replace(/^\uFEFF/, '').trim();
-      if (!/^\d+$/.test(out)) return null;
-      const ms = Number(out);
-      return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
+      return parseWinStartTimeOutput(raw);
     } catch {
       return null;
     }
@@ -207,6 +227,90 @@ export function defaultGetProcessStartTime(
     return Number.isFinite(ms) ? ms : null;
   } catch {
     return null;
+  }
+}
+
+/** 异步取进程启动时刻(毫秒时间戳,5s TTL + 单飞缓存,避免 HTTP 热路径同步阻塞事件循环)。 */
+export async function defaultGetProcessStartTimeAsync(
+  pid,
+  {
+    platform = process.platform,
+    execFile: run = execFileAsync,
+    timeoutMs,
+    env = process.env,
+    noCache = false,
+    now = () => Date.now(),
+  } = {},
+) {
+  const n = parseValidPid(pid);
+  if (n === null) return null;
+  const timeout = typeof timeoutMs === 'number' && timeoutMs > 0
+    ? timeoutMs
+    : (platform === 'win32' ? 3000 : 1500);
+
+  const fetchOnce = async () => {
+    if (platform === 'win32') {
+      try {
+        const res = await run(
+          powershellExePath(env),
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', buildWinStartTimeScript(n)],
+          {
+            encoding: 'utf8',
+            timeout,
+            windowsHide: true,
+            maxBuffer: PS_MAX_BUFFER,
+          },
+        );
+        return parseWinStartTimeOutput(extractExecStdout(res));
+      } catch {
+        return null;
+      }
+    }
+    try {
+      const res = await run('ps', ['-o', 'lstart=', '-p', String(n)], {
+        encoding: 'utf8',
+        timeout,
+        maxBuffer: PS_MAX_BUFFER,
+      });
+      const out = extractExecStdout(res).trim();
+      if (!out) return null;
+      const ms = Date.parse(out);
+      return Number.isFinite(ms) ? ms : null;
+    } catch {
+      return null;
+    }
+  };
+
+  if (noCache) return fetchOnce();
+
+  const key = `${platform}:${n}`;
+  const nowMs = now();
+  const cached = startTimeCache.get(key);
+  if (cached && cached.expiresAt > nowMs) return cached.value;
+
+  const inflight = startTimeInFlight.get(key);
+  if (inflight) return inflight;
+
+  const startEpoch = startTimeCacheEpoch;
+  const currentPromise = (async () => {
+    const val = await fetchOnce();
+    if (val !== null && startEpoch === startTimeCacheEpoch) {
+      if (startTimeCache.size >= START_TIME_CACHE_MAX) {
+        const oldest = startTimeCache.keys().next().value;
+        if (oldest !== undefined) startTimeCache.delete(oldest);
+      }
+      startTimeCache.set(key, { expiresAt: now() + START_TIME_CACHE_TTL_MS, value: val });
+    }
+    return val;
+  })();
+
+  startTimeInFlight.set(key, currentPromise);
+  try {
+    return await currentPromise;
+  } finally {
+    if (startTimeInFlight.get(key) === currentPromise) {
+      startTimeInFlight.delete(key);
+    }
   }
 }
 
@@ -291,20 +395,17 @@ export function defaultKillProcess(
     kill(n, 0);
     return;
   }
+  const timeout = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : 3000;
   try {
     run(taskkillExePath(env), ['/PID', String(n), '/T', '/F'], {
       stdio: 'ignore',
       windowsHide: true,
-      timeout: timeoutMs,
+      timeout,
     });
     return;
   } catch (tkErr) {
-    // 不依赖本地化文本:通过 kill(n, 0) 的 errno 区分进程已退出 / 无权限 / 仍存活。
-    try {
-      kill(n, 0);
-    } catch (probeErr) {
-      throw probeErr;
-    }
+    // 不依赖本地化文本:通过 kill(n, 0) 的 errno 区分进程已退出 / 无权限 / 仍存活(异常原样上抛)。
+    kill(n, 0);
     emitLog(
       logger,
       'warn',
@@ -338,12 +439,9 @@ function sameExecutable(a, b, platformName) {
   if (platformName === 'win32') {
     const na = normalizeAppId(a, 'win32');
     const nb = normalizeAppId(b, 'win32');
-    if (!na || !nb) return false;
+    if (!/^[a-z]:\\/.test(na) || !/^[a-z]:\\/.test(nb)) return false;
     if (na === nb) return true;
-    if (/^[a-z]:\\/.test(na) && /^[a-z]:\\/.test(nb)) {
-      return normalizeAppId(pathWin32.normalize(na), 'win32') === normalizeAppId(pathWin32.normalize(nb), 'win32');
-    }
-    return false;
+    return normalizeAppId(pathWin32.normalize(na), 'win32') === normalizeAppId(pathWin32.normalize(nb), 'win32');
   }
   const norm = (p) => p.trim();
   if (norm(a) === norm(b)) return true;
@@ -439,6 +537,45 @@ export function inspectDirLock(runtimeDir, options = {}) {
   if (!read.exists) return { status: 'none', lock: null, lockPath };
   if (!read.valid) return { status: 'corrupt', lock: null, lockPath };
   const owner = evaluateLockOwner(read.lock, { ...options, lockPath });
+  if (owner === 'own') return { status: 'own', lock: read.lock, lockPath };
+  if (owner === 'alive') return { status: 'other-alive', lock: read.lock, lockPath };
+  return { status: 'stale', lock: read.lock, lockPath };
+}
+
+/** 异步判定锁主存活状态(避免 Windows 热路径同步 PowerShell 阻塞事件循环)。 */
+export async function evaluateLockOwnerAsync(lock, {
+  selfPid = process.pid,
+  ownPid = undefined,
+  lockPath = null,
+  isAlive = defaultIsProcessAlive,
+  getStartTime = defaultGetProcessStartTimeAsync,
+  startTimeToleranceMs = START_TIME_TOLERANCE_MS,
+} = {}) {
+  if (!lock) return 'stale';
+  const own = ownPid === undefined ? selfPid : Number(ownPid);
+  if (lockPath && heldLocks.has(lockPath) && lock.pid === own) {
+    const held = heldLocks.get(lockPath);
+    if (held.lock.pid === lock.pid && held.lock.startedAt === lock.startedAt) return 'own';
+  }
+  if (lock.pid === selfPid) return 'stale';
+  if (!isAlive(lock.pid)) return 'stale';
+  let startTime = null;
+  try { startTime = await getStartTime(lock.pid); } catch { startTime = null; }
+  const startedMs = Date.parse(lock.startedAt);
+  if (Number.isFinite(startTime) && Number.isFinite(startedMs)
+    && startTime > startedMs + Math.max(0, startTimeToleranceMs)) {
+    return 'stale';
+  }
+  return 'alive';
+}
+
+/** 异步只读查看锁状态:{status:'none'|'own'|'other-alive'|'stale'|'corrupt', lock, lockPath}。 */
+export async function inspectDirLockAsync(runtimeDir, options = {}) {
+  const lockPath = lockPathFor(runtimeDir);
+  const read = readLockFile(runtimeDir);
+  if (!read.exists) return { status: 'none', lock: null, lockPath };
+  if (!read.valid) return { status: 'corrupt', lock: null, lockPath };
+  const owner = await evaluateLockOwnerAsync(read.lock, { ...options, lockPath });
   if (owner === 'own') return { status: 'own', lock: read.lock, lockPath };
   if (owner === 'alive') return { status: 'other-alive', lock: read.lock, lockPath };
   return { status: 'stale', lock: read.lock, lockPath };
@@ -686,6 +823,11 @@ export class CuRuntimeManager {
       })
       : defaultIsProcessAlive);
     this.getStartTime = options.getProcessStartTime || ((pid) => defaultGetProcessStartTime(pid, { platform: this.platform }));
+    this.getStartTimeAsync = typeof options.getProcessStartTimeAsync === 'function'
+      ? options.getProcessStartTimeAsync
+      : (typeof options.getProcessStartTime === 'function'
+        ? (async (pid) => options.getProcessStartTime(pid))
+        : ((pid) => defaultGetProcessStartTimeAsync(pid, { platform: this.platform })));
     this.getProcessExe = options.getProcessExe || ((pid) => defaultGetProcessExe(pid, { platform: this.platform }));
     this.comparePermissions = typeof options.comparePermissions === 'function'
       ? options.comparePermissions
@@ -745,6 +887,15 @@ export class CuRuntimeManager {
     });
   }
 
+  async inspectLockAsync() {
+    return inspectDirLockAsync(this.runtimeDir, {
+      isAlive: this.isAlive,
+      getStartTime: this.getStartTimeAsync,
+      selfPid: this.backendPid,
+      startTimeToleranceMs: this.startTimeToleranceMs,
+    });
+  }
+
   /**
    * 供状态接口:返回 {held, lockedByOther, lock}。
    * lockedByOther 仅在锁主是另一个存活后端时有值(与 status.runtimeLock 对应)。
@@ -758,6 +909,22 @@ export class CuRuntimeManager {
     }
     if (info.status === 'own') {
       // 同进程内另一模块实例持有:视为已有锁(不接管也不释放)
+      this.lockedByOther = null;
+      return { held: true, lockedByOther: null, lock: info.lock, foreignOwn: true };
+    }
+    this.lockedByOther = null;
+    return { held: false, lockedByOther: null, lock: null };
+  }
+
+  /** 异步状态接口(HTTP 热路径与 cleanupStale 首选,避免同步阻塞事件循环)。 */
+  async lockStatusAsync() {
+    if (this.lock) return { held: true, lockedByOther: null, lock: this.lock };
+    const info = await this.inspectLockAsync();
+    if (info.status === 'other-alive') {
+      this.lockedByOther = info.lock;
+      return { held: false, lockedByOther: info.lock, lock: null };
+    }
+    if (info.status === 'own') {
       this.lockedByOther = null;
       return { held: true, lockedByOther: null, lock: info.lock, foreignOwn: true };
     }
@@ -1589,7 +1756,7 @@ export class CuRuntimeManager {
    * 锁被其他存活后端占有时整体跳过。返回 {skipped, reason?, checked, killed, removed, skippedAlive}。
    */
   async cleanupStale() {
-    const ls = this.lockStatus();
+    const ls = await this.lockStatusAsync();
     if (ls.lockedByOther) {
       return { skipped: true, reason: 'CU_RUNTIME_LOCKED', lock: ls.lockedByOther, checked: 0, killed: 0, removed: 0, skippedAlive: 0 };
     }
@@ -1614,22 +1781,20 @@ export class CuRuntimeManager {
       const paths = runtimeFilePaths(this.runtimeDir, base, this.platform);
       let rec = null;
       try { rec = JSON.parse(readFileSync(paths.pidPath, 'utf8')); } catch { rec = null; }
-      const valid = rec && typeof rec === 'object' && !Array.isArray(rec)
-        && Number.isInteger(Number(rec.pid)) && Number(rec.pid) > 0
-        && Number.isInteger(Number(rec.backendPid)) && Number(rec.backendPid) > 0;
-      if (!valid) {
+      const targetPid = rec && typeof rec === 'object' && !Array.isArray(rec) ? parseValidPid(rec.pid) : null;
+      const parentPid = rec && typeof rec === 'object' && !Array.isArray(rec) ? parseValidPid(rec.backendPid) : null;
+      if (targetPid === null || parentPid === null) {
         this._removePaths(paths);
         removed += 1;
         continue;
       }
-      const parentPid = Number(rec.backendPid);
       let parentAlive = this.isAlive(parentPid);
       if (parentAlive && typeof rec.backendStartedAt === 'string') {
         let st = null;
         if (parentStartCache.has(parentPid)) {
           st = parentStartCache.get(parentPid);
         } else {
-          try { st = this.getStartTime(parentPid); } catch { st = null; }
+          try { st = await this.getStartTimeAsync(parentPid); } catch { st = null; }
           parentStartCache.set(parentPid, st);
         }
         const startedMs = Date.parse(rec.backendStartedAt);
@@ -1641,7 +1806,6 @@ export class CuRuntimeManager {
         skippedAlive += 1;
         continue;
       }
-      const targetPid = Number(rec.pid);
       if (this.isAlive(targetPid) && typeof rec.exe === 'string' && rec.exe) {
         let actualExe = null;
         try { actualExe = await this.getProcessExe(targetPid); } catch { actualExe = null; }
