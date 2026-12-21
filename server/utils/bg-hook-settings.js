@@ -80,7 +80,13 @@ export async function writeBgHookSettings({ file, text }) {
 /** 命令行托管设置文件的位置(官方文档的路径;Windows 未在真机核对,列入发版前兼容审查)。 */
 export function managedSettingsPath(platform = process.platform, env = process.env) {
   if (platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
-  if (platform === 'win32') return `${env.ProgramFiles || 'C:\\Program Files'}\\ClaudeCode\\managed-settings.json`;
+  if (platform === 'win32') {
+    const pf = env?.ProgramFiles
+      || env?.PROGRAMFILES
+      || (env && Object.entries(env).find(([k, v]) => k.toLowerCase() === 'programfiles' && typeof v === 'string' && v)?.[1])
+      || 'C:\\Program Files';
+    return `${pf}\\ClaudeCode\\managed-settings.json`;
+  }
   return '/etc/claude-code/managed-settings.json';
 }
 

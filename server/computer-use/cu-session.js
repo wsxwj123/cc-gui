@@ -470,7 +470,7 @@ export function installComputerUseSession(deps = {}) {
       port: config.port,
       driver: safeDeps.driver !== undefined ? safeDeps.driver : null,
       getGrantsForSession: makeGrantsReader(inst),
-      logger: safeDeps.managerLogger || safeDeps.logger || ((line) => console.log(line)),
+      logger: safeDeps.managerLogger || safeDeps.logger || ((line) => console.error(line)),
       ...(safeDeps.managerOptions || {}),
     });
   }

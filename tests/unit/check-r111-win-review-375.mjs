@@ -152,7 +152,7 @@ console.log('\n§2 remote-control:winpty 回退路径给 cmd.exe 绝对路径');
 // pty.spawn」与「经 cmd.exe 时 file 是带盘符的绝对路径」两件事(winpty 把 file 当 lpApplicationName,不搜 PATH)。
 check('B1 Windows 分支把 claudeCommand 给的绝对路径直接交给 pty.spawn(经 cmd.exe 时为 cmd.exe 的绝对路径,不靠 PATH)', () => {
   const src = read('server/routes/remote-control.js');
-  assert.match(src, /const \{ file, args, opts \} = claudeCommand\(\['--remote-control', '--resume', sessionId\]\);/);
+  assert.match(src, /const \{ file, args, opts \} = claudeCommand\(\['--remote-control', '--resume', sessionId(?:, \.\.\.mcpArgs)?\]\);/);
   assert.match(src, /pty\.spawn\(file, ptyArgs,/, 'claudeCommand 给的路径没直接交给 pty.spawn');
   assert.doesNotMatch(src, /=== 'cmd\.exe'/, 'remote-control 还在按裸名比较 cmd.exe');
   for (const bin of ['claude', 'C:\\npm\\claude.cmd']) {

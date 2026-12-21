@@ -198,7 +198,7 @@ export function CornerUpdateWidget({ updateNotice, jumpToUpdate, onPopoverOpen }
           </button>
         </div>
 
-        <div className="p-3 space-y-2.5 max-h-[65vh] overflow-y-auto text-[12px] font-body">
+        <div className="p-3 space-y-2.5 max-h-[calc(var(--app-h,100vh)*0.65)] overflow-y-auto text-[12px] font-body">
           {showGuiSection && (
             <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-2.5 space-y-2">
               <div className="flex items-center justify-between gap-2">

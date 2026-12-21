@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { powershellExePath } from '../utils/win-cmd.js';
 
 const REGISTRATION_NAME = /^\d+\.json$/;
 const START_SLACK_MS = 2000; // 进程启动时刻晚于 startedAt 超过这么多 → 编号已被别的进程复用
@@ -66,7 +67,12 @@ export async function processStartTime(pid) {
   if (process.platform === 'win32') {
     const command = `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; `
       + `if ($p -and $p.CreationDate) { [long](($p.CreationDate.ToUniversalTime() - [datetime]'1970-01-01').TotalMilliseconds) }`;
-    return outputOf('powershell', ['-NoProfile', '-NonInteractive', '-Command', command], { timeout: 8000 }, epochMs);
+    return outputOf(
+      powershellExePath(process.env),
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', command],
+      { timeout: 8000 },
+      epochMs,
+    );
   }
   if (process.platform === 'darwin') {
     const viaSysctl = await outputOf('/usr/bin/perl', ['-e', DARWIN_STARTTIME_PL, String(pid)], { timeout: 3000 }, epochMs);

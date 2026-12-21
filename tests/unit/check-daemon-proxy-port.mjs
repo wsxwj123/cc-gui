@@ -46,9 +46,11 @@ const fnBody = (name) => {
 const oa = fnBody('switchToOpenAIUpstream');
 const an = fnBody('switchToAnthropicUpstream');
 
-// 两处写入点都不许再裸写端口
-assert.match(oa, /env\.ANTHROPIC_BASE_URL = `http:\/\/127\.0\.0\.1:\$\{await pickProxyPort\(DAEMON_OPENAI_PORT, port\)\}`;/,
-  'openai 分支的 ANTHROPIC_BASE_URL 必须经 pickProxyPort(DAEMON_OPENAI_PORT, port)');
+// 两处写入点都不许再裸写端口（openai 分支 r255 支持配置显式覆盖端口，缺省仍经 pickProxyPort(DAEMON_OPENAI_PORT, port)）
+assert.match(oa, /await pickProxyPort\(DAEMON_OPENAI_PORT, port\)/,
+  'openai 分支必须经 pickProxyPort(DAEMON_OPENAI_PORT, port) 选取代理端口');
+assert.match(oa, /env\.ANTHROPIC_BASE_URL = `http:\/\/127\.0\.0\.1:\$\{(?:targetPort|await pickProxyPort\(DAEMON_OPENAI_PORT, port\))\}`;/,
+  'openai 分支的 ANTHROPIC_BASE_URL 必须写入由 pickProxyPort 算出的端口');
 assert.match(an, /env\.ANTHROPIC_BASE_URL = `http:\/\/127\.0\.0\.1:\$\{await pickProxyPort\(DAEMON_ANTHROPIC_PORT, port\)\}`;/,
   'anthropic 分支的 ANTHROPIC_BASE_URL 必须经 pickProxyPort(DAEMON_ANTHROPIC_PORT, port)');
 // 档位交叉:两个分支不能引用对方的 daemon 端口(写反 = anthropic 流量打到 openai daemon)

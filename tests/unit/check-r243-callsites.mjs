@@ -281,7 +281,7 @@ await check('源码顺序:/reveal-path 与 /context/:sessionId 在碰盘、起�
     const j = s.indexOf(end, i); assert.ok(j > i, end);
     return s.slice(i, j);
   };
-  const reveal = sliceOf('server/routes/sessions.js', "router.post('/reveal-path'", "await import('child_process')");
+  const reveal = sliceOf('server/routes/sessions.js', "router.post('/reveal-path'", 'await revealInFileManager(');
   const at = reveal.indexOf('if (isWindowsNetworkPath(p)) return res.status(400).json({ error: PATH_GATE_MESSAGES.network });');
   assert.ok(at > 0 && at < reveal.indexOf('await listProjects()'), 'reveal-path 在列工作区与交给资源管理器之前拒绝网络形态');
   // r249a:路由里新加了一处判目录的 stat(信任判定之前),截取终点改为慢路径那行(路由内第二处 stat),快路与信任判定都在片段里。
