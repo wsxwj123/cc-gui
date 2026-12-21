@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  compileSecretMatcher, hasSecretInText, redactSecrets, stripAnsi, cleanMessageText,
+  compileSecretMatcher, hasSecretInText, redactSecrets, parseJsonRedacted, stripAnsi, cleanMessageText,
   finalizeMessage, summarizeUpstreamBody, readCapped as readCappedBody,
   MESSAGE_UNPROCESSABLE, UNRECOGNIZED_PREFIX, UNREC_MAX_UNITS, PARSE_FAIL_MAX,
 } from '../../server/utils/upstream-errors.js';
@@ -535,7 +535,7 @@ process.on('unhandledRejection', (err) => unhandled.push(err));
   const rErrLine = redactSseBlock(L1(`error: ${KEY}`), [KEY]);
   assert.ok(rErrLine && rErrLine.fatal, 'W6a error: <KEY> (junk) 必须 fatal');
   const rMix = redactSseBlock(L1(`junk_${KEY}\ndata: {"type":"ping"}`), [KEY]);
-  assert.ok(rMix && rMix.fatal && rMix.fatal.data === '{"type":"ping"}', 'W6a 混合块 fatal 且不透出 junk 行');
+  assert.ok(rMix && rMix.fatal && !String(rMix.fatal.data).includes('junk_'), 'W6a 混合块 fatal 且不透出 junk 行');
   const ansiPayload = JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'bad', detail: `\u001b[31m${KEY}\u001b[0m` } });
   const rAnsiDetail = redactSseBlock(L1(`event: error\u001b[0m\ndata: ${ansiPayload}`), [KEY]);
   assert.ok(rAnsiDetail && rAnsiDetail.block, 'W6a 合法 JSON 含 detail 外围 ANSI 改写');
@@ -663,6 +663,208 @@ process.on('unhandledRejection', (err) => unhandled.push(err));
     assert.equal(r.retry, 'false', `W6f ${label} 应带 x-should-retry: false`);
     noWindows(r.buf.toString('utf8'), KEY, `W6f ${label}`);
     ok(`W6f ${label}`);
+  }
+
+  // (6g) W7 独立安全审计一轮攻击载荷全量回归(致命 1–3、重要 1–2、建议 1–3)
+  const parts7 = KEY.match(/.{1,7}/g);
+  const spaceSplit = parts7.join(' ');
+  const zwSplit = parts7.join('\u200B');
+  const nlSplit = parts7.join('\n');
+
+  // 致命 1a: HTML 注释与属性内空格/换行/零宽拆分凭证不得被 3b 吞噬
+  {
+    const cmtPayload = `<!-- ${spaceSplit} -->`;
+    const attrPayload = `<a title="${nlSplit}">x</a>`;
+    const attrZwPayload = `<a title="${zwSplit}">x</a>`;
+    for (const [lbl, p] of [['HTML 注释空格', cmtPayload], ['HTML 属性换行', attrPayload], ['HTML 属性零宽', attrZwPayload]]) {
+      assert.equal(hasSecretInText(p, [KEY]), true, `W7-F1 ${lbl} hasSecretInText`);
+      const red = redactSecrets(p, [KEY]);
+      assert.ok(red.includes('***'), `W7-F1 ${lbl} 应替换为 ***: ${red}`);
+      noWindows(red.replace(/[\s\u200B]/g, ''), KEY, `W7-F1 ${lbl}`);
+    }
+    // 并行 3b 标签拆分仍然生效
+    assert.equal(redactSecrets(parts7.map((x) => `<p>${x}</p>`).join(''), [KEY]), '<p>***</p>', 'W7-F1 3b 标签拆分保留');
+    ok('W7-F1 HTML comment/attr & tag parallel');
+  }
+
+  // 致命 1b: 批快路径跨块 HTML 注释夹击 (: <!--\n\n + event: error + : -->\n\n)
+  {
+    const errBlk = `event: error\ndata: {"type":"error","error":{"type":"api_error","message":"${spaceSplit}"}}\n\n`;
+    const full = START + ': <!--\n\n' + errBlk + ': -->\n\n' + PING;
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(full);
+    };
+    const r = await postAn(true);
+    const txt = r.buf.toString('utf8');
+    assert.equal(r.status, 200);
+    assert.ok(txt.includes('"message":"***"'), `W7-F1b 跨块 <!-- 夹击应打码: ${txt}`);
+    noWindows(txt.replace(/\s+/g, ''), KEY, 'W7-F1b 跨块 <!--');
+    ok('W7-F1b cross-block HTML comment sandwich');
+  }
+
+  // 致命 2a: OSC/DCS/SOS/PM/APC 内部藏拆分凭证(原始与转义态)不被剥离吞噬,且 parseJsonRedacted 清掉恶意序列
+  {
+    const oscSpace = `\u001b]0;${spaceSplit}\u0007`;
+    const oscZw = `\u001b]0;${zwSplit}\u0007`;
+    const dcsSpace = `\u001bP${spaceSplit}\u001b\\`;
+    const c1Osc = `\u009d0;${spaceSplit}\u009c`;
+    const jsonEscOsc = `\\u001b]0;${parts7.join('\\u200b')}\\u0007`;
+    for (const [lbl, p] of [
+      ['OSC 空格', oscSpace], ['OSC 零宽', oscZw], ['DCS 空格', dcsSpace],
+      ['8-bit OSC', c1Osc], ['JSON 转义 OSC+零宽', jsonEscOsc],
+    ]) {
+      assert.equal(hasSecretInText(p, [KEY]), true, `W7-F2 ${lbl} hasSecretInText`);
+      const red = redactSecrets(p, [KEY]);
+      assert.ok(red.includes('***'), `W7-F2 ${lbl} redactSecrets 命中: ${JSON.stringify(red)}`);
+      noWindows(red.replace(/[\s\u200B]/g, ''), KEY, `W7-F2 ${lbl}`);
+    }
+    // parseJsonRedacted 改写后剥除恶意 OSC/DCS
+    const pjr = parseJsonRedacted(JSON.stringify({ detail: `err ${oscSpace}`, dcs: `x ${dcsSpace}` }), [KEY]);
+    assert.ok(pjr && pjr.changed, 'W7-F2 parseJsonRedacted 应改写');
+    assert.ok(!pjr.value.detail.includes('\u001b') && !pjr.value.dcs.includes('\u001b'), 'W7-F2 parseJsonRedacted 清掉恶意 OSC/DCS');
+    noWindows(JSON.stringify(pjr.value).replace(/\s+/g, ''), KEY, 'W7-F2 parseJsonRedacted');
+    ok('W7-F2 OSC/DCS payload parallel & stripAnsi');
+  }
+
+  // 致命 2b: 64 KiB 批快路径跨块 OSC 夹击 (: \u001b]\n\n + event: error + : \u0007\n\n)
+  {
+    const errBlk = `event: error\ndata: {"type":"error","error":{"type":"api_error","message":"osc ${spaceSplit}"}}\n\n`;
+    const full = START + ': \u001b]\n\n' + errBlk + ': \u0007\n\n' + PING;
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(full);
+    };
+    const r = await postAn(true);
+    const txt = r.buf.toString('utf8');
+    assert.equal(r.status, 200);
+    assert.ok(txt.includes('"message":"osc ***"'), `W7-F2b 跨块 OSC 夹击应打码: ${txt}`);
+    noWindows(txt.replace(/\s+/g, ''), KEY, 'W7-F2b 跨块 OSC');
+    ok('W7-F2b cross-block OSC sandwich');
+  }
+
+  // 致命 3a: event: ping + 空 data: 超 1 MiB 绕过必须被拒绝
+  {
+    const bypass1 = `event: ping\ndata: \ndata: ${'a'.repeat(1100 * 1024)} ${KEY}\n\n`;
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(START);
+      res.end(bypass1);
+    };
+    const r = await postAn(true);
+    const txt = r.buf.toString('utf8');
+    assert.equal(r.status, 200);
+    assert.ok(txt.includes('event: error'), 'W7-F3a event: ping + 空 data: 超长块必须 fatal');
+    noWindows(txt, KEY, 'W7-F3a');
+    ok('W7-F3a empty dataType oversized rejected');
+  }
+
+  // 致命 3b: 合法 content_block_delta 进入 oversized 后,128 KiB 之后追加 \nevent: error 或藏凭证均被流式拦截
+  for (const [lbl, suffix] of [
+    ['1.1MiB 后追加 event: error', `\nevent: error\ndata: {"type":"error","error":{"type":"api_error","message":"${KEY}"}}\n\n`],
+    ['1.1MiB 后正文藏凭证', ` ${KEY}"}\n\n`],
+  ]) {
+    const validHead = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"';
+    const chunk1 = validHead + 'a'.repeat(1100 * 1024);
+    handler = async (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(START);
+      res.write(chunk1);
+      await new Promise((r) => setTimeout(r, 15));
+      res.write(suffix);
+      res.end();
+    };
+    const r = await postAn(true);
+    const txt = r.buf.toString('utf8');
+    assert.equal(r.status, 200);
+    assert.ok(txt.includes('event: error'), `W7-F3b ${lbl} 必须触发 fatal SSE error`);
+    noWindows(txt, KEY, `W7-F3b ${lbl}`);
+  }
+  ok('W7-F3b oversized streaming guard');
+
+  // 重要 1: 多行 data: 中间夹 : 注释行或 id:/retry:/event: 行绕过
+  {
+    const interleavedComment = `event: error\ndata: ${parts7.join('\n: sep\ndata: ')}`;
+    const interleavedId = `event: error\ndata: ${parts7.join('\nid: 1\nretry: 10\ndata: ')}`;
+    const interleavedEvent = `event: error\ndata: ${parts7.join('\nevent: error\ndata: ')}`;
+    for (const [lbl, blk] of [
+      ['夹注释行', interleavedComment],
+      ['夹 id/retry 行', interleavedId],
+      ['夹重复 event 行', interleavedEvent],
+    ]) {
+      const resBlk = redactSseBlock(L1(blk), [KEY]);
+      assert.ok(resBlk && resBlk.fatal, `W7-I1 ${lbl} 必须拦截`);
+    }
+    // 端到端流式验证
+    const full = START + interleavedComment + '\n\n' + PING;
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(full);
+    };
+    const r = await postAn(true);
+    const txt = r.buf.toString('utf8');
+    assert.ok(txt.includes('event: error'), 'W7-I1 流式夹行拦截');
+    noWindows(txt.replace(/\n: sep\ndata: /g, ''), KEY, 'W7-I1 流式');
+    ok('W7-I1 interleaved comment/id/retry/event in multi-data');
+  }
+
+  // 重要 2: 8 MiB 纯连续 \n 不触发 findLastSeparatorEnd O(n^2) 阻塞(< 200ms)
+  {
+    const nls = Buffer.alloc(8 * 1024 * 1024, 0x0a);
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(START);
+      res.write(nls);
+      res.end(PING);
+    };
+    const t0 = Date.now();
+    const r = await postAn(true);
+    const ms = Date.now() - t0;
+    assert.equal(r.status, 200);
+    assert.equal(r.buf.length, Buffer.byteLength(START) + nls.length + Buffer.byteLength(PING));
+    assert.ok(ms < 200, `W7-I2 8 MiB 纯 \\n 耗时 ${ms}ms 应 < 200ms`);
+    ok(`W7-I2 8MiB pure newlines O(n) (${ms}ms)`);
+  }
+
+  // 建议 1 & 3: 新增不可见字符 0x034F / 0x061C / 0x2061-0x2064 拆分 + streamFromWeb sync cancel throw + 客户端断开作废 timing
+  {
+    const invSplits = ['\u034F', '\u061C', '\u2061', '\u2062', '\u2063', '\u2064'];
+    for (const sep of invSplits) {
+      const s = parts7.join(sep);
+      assert.equal(hasSecretInText(s, [KEY]), true, `W7-S1 U+${sep.charCodeAt(0).toString(16)}`);
+      assert.equal(redactSecrets(s, [KEY]), '***', `W7-S1 redact U+${sep.charCodeAt(0).toString(16)}`);
+    }
+    // streamFromWeb target.cancel() 同步 throw 不崩、不泄漏 rejection
+    const syncThrowWs = {
+      cancel() { throw new Error('sync cancel throw'); },
+      getReader() {
+        return {
+          read: () => new Promise(() => {}),
+          cancel() { throw new Error('sync reader cancel throw'); },
+          releaseLock() {},
+        };
+      },
+    };
+    const s = streamFromWeb(syncThrowWs);
+    s.stop();
+    await new Promise((r) => setTimeout(r, 15));
+    // openai-proxy 客户端断开且未 sentStop 时作废 timingEntry
+    resetProxyTimingForTest();
+    let onCloseCb = null;
+    const listeners = {};
+    const up = { on(ev, cb) { listeners[ev] = cb; return up; }, stop() {} };
+    const res = fakeRes();
+    streamOpenAIToAnthropic(up, res, 'test-model', {
+      secrets: [KEY],
+      startedAt: Date.now(),
+      setOnClientClose: (fn) => { onCloseCb = fn; },
+    });
+    listeners.data(Buffer.from('data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n'));
+    const mid = extractMsgIdFromSse(res.body);
+    assert.ok(mid && onCloseCb);
+    onCloseCb();
+    assert.equal(claimProxyTiming(mid), null, 'W7-S3 未 sentStop 客户端断开必作废 timingEntry');
+    ok('W7-S1/S3 extra invisibles, sync cancel throw, client close abort timing');
   }
 
   await new Promise((r) => upstream.close(r));

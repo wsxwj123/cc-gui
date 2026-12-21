@@ -574,8 +574,15 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
   // anthropic 错误体(CLI 只在非 200 时透出上游 message);已发流则退化成 anthropic error 事件。
   let started = false;
   let aborted = false;
+  let sentStop = false;
   let firstContentMs = null;
   let timingEntry = null;
+  ctx?.setOnClientClose?.(() => {
+    if (clientRes.writableEnded) return;
+    aborted = true;
+    if (!sentStop) abortProxyTiming(timingEntry);
+    upstreamRes.stop?.();
+  });
   const ensureStarted = () => {
     if (started) return;
     started = true;
@@ -903,7 +910,6 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
         return;
       }
     }
-    let sentStop = false;
     try {
       ensureStarted(); // 空但成功的流:仍补出合法(空)的 anthropic 收尾
       closeTextBlock();
@@ -926,6 +932,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
         usage: usage || { output_tokens: 0 } });
       sse(clientRes, 'message_stop', { type: 'message_stop' });
       sentStop = true;
+      ctx?.setOnClientClose?.(null);
       clientRes.end();
     } catch {
       if (!sentStop) abortProxyTiming(timingEntry);
@@ -1220,6 +1227,7 @@ async function handle(req, clientRes) {
   // r240/r255:打码用的凭证 = 本次实际发往上游的 Authorization(去掉 Bearer)与配置里的 Key,这里是同一个值。
   let inflight = null;
   let activeStream = null;
+  let onClientClose = null;
   let clientGone = false;
   const ctx = {
     secrets: [up.apiKey],
@@ -1228,6 +1236,10 @@ async function handle(req, clientRes) {
       activeStream = s;
       if (clientGone) s?.stop?.();
     },
+    setOnClientClose: (fn) => {
+      onClientClose = fn;
+      if (clientGone && fn) { try { fn(); } catch {} }
+    },
   };
   // r240/r255:调用方断开(用户点停止、命令行退出)而响应还没结束时,中止对上游的请求与流读取,不再占着上游连接。
   clientRes.on('close', () => {
@@ -1235,6 +1247,7 @@ async function handle(req, clientRes) {
     clientGone = true;
     inflight?.abort();
     activeStream?.stop?.();
+    if (onClientClose) { try { onClientClose(); } catch {} }
   });
 
   // 连接超时:上游 TCP 连上却迟迟不吐响应头(错 baseURL/geo 卡/上游挂)时,无超时的
@@ -1318,9 +1331,15 @@ export function streamFromWeb(webStream) { // export 仅为可单测
   const cancelOnce = () => {
     if (cancelPromise) return cancelPromise;
     const target = reader || webStream;
-    cancelPromise = (target && typeof target.cancel === 'function')
-      ? Promise.resolve(target.cancel()).catch(() => {})
-      : Promise.resolve();
+    if (target && typeof target.cancel === 'function') {
+      try {
+        cancelPromise = Promise.resolve(target.cancel()).catch(() => {});
+      } catch {
+        cancelPromise = Promise.resolve();
+      }
+    } else {
+      cancelPromise = Promise.resolve();
+    }
     return cancelPromise;
   };
   const emitter = {

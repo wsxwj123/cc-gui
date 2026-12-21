@@ -46,7 +46,7 @@ export function cleanMessageText(s) {
 // 覆盖 7-bit & 8-bit C1 CSI、OSC、DCS/SOS/PM/APC 及 2-3 字节 ESC 序列。
 const ANSI_C1_TRIGGER_RE = /[\u001B\u0080-\u009F]/;
 
-function matchAnsiAt(str, i, state) {
+function matchAnsiAt(str, i, state, keepStringPayloads = false) {
   const len = str.length;
   const c = str.charCodeAt(i);
   if (c === 0x1b) {
@@ -62,6 +62,8 @@ function matchAnsiAt(str, i, state) {
     }
     // 7-bit OSC: ESC ] ... (BEL | ST)
     if (c1 === 0x5d) {
+      state.sawStringSeq = true;
+      if (keepStringPayloads) return i + 2;
       if (state.noOscTerm) return i + 2;
       for (let j = i + 2; j < len; j++) {
         const cj = str.charCodeAt(j);
@@ -73,6 +75,8 @@ function matchAnsiAt(str, i, state) {
     }
     // 7-bit DCS (P) / SOS (X) / PM (^) / APC (_): ... ST
     if (c1 === 0x50 || c1 === 0x58 || c1 === 0x5e || c1 === 0x5f) {
+      state.sawStringSeq = true;
+      if (keepStringPayloads) return i + 2;
       if (state.noStTerm) return i + 2;
       for (let j = i + 2; j < len; j++) {
         const cj = str.charCodeAt(j);
@@ -104,6 +108,8 @@ function matchAnsiAt(str, i, state) {
     }
     // 8-bit OSC: 0x9D
     if (c === 0x9d) {
+      state.sawStringSeq = true;
+      if (keepStringPayloads) return i + 1;
       if (state.noOscTerm) return i + 1;
       for (let j = i + 1; j < len; j++) {
         const cj = str.charCodeAt(j);
@@ -115,6 +121,8 @@ function matchAnsiAt(str, i, state) {
     }
     // 8-bit DCS (0x90) / SOS (0x98) / PM (0x9E) / APC (0x9F)
     if (c === 0x90 || c === 0x98 || c === 0x9e || c === 0x9f) {
+      state.sawStringSeq = true;
+      if (keepStringPayloads) return i + 1;
       if (state.noStTerm) return i + 1;
       for (let j = i + 1; j < len; j++) {
         const cj = str.charCodeAt(j);
@@ -168,7 +176,7 @@ const SECRET_MATCHER_TAG = Symbol('secret-matcher');
 const MAX_WINDOWS_PER_SECRET = 1024;
 const EDGE_FULL_UNITS = 256;
 const STAGE2_TRIGGER_RE = /[\u001B\u0080-\u009F\\%]/;
-const STAGE3A_STRIP_RE = /[\u0000-\u0008\u000A-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/;
+const STAGE3A_STRIP_RE = /[\u0000-\u0008\u000A-\u001F\u007F-\u009F\u00AD\u034F\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/;
 const STAGE4_SPACE_RE = /\s/;
 
 // secrets:单个字符串或字符串数组(本次请求实际发出的凭证 + 配置里的 Key)。去重、去掉少于 4 字的。
@@ -256,9 +264,10 @@ function isAsciiLetter(c) {
 function isStage3aStripChar(c) {
   if (c <= 0x1f) return c !== 0x09;
   if (c >= 0x7f && c <= 0x9f) return true;
-  if (c === 0x00ad || c === 0x2060 || c === 0xfeff) return true;
+  if (c === 0x00ad || c === 0x034f || c === 0x061c || c === 0xfeff) return true;
   if (c >= 0x200b && c <= 0x200f) return true;
   if (c >= 0x202a && c <= 0x202e) return true;
+  if (c >= 0x2060 && c <= 0x2064) return true;
   if (c >= 0x2066 && c <= 0x2069) return true;
   return false;
 }
@@ -270,13 +279,14 @@ function isWhitespaceChar(c) {
 }
 
 // 阶段 2:解码 JSON 转义 / 严格 RFC 3629 UTF-8 %XX + 双次保坐标 ANSI/C1 剥离
-function buildStage2View(t) {
+// keepStringPayloads=true 时仅剥离 OSC/DCS/SOS/PM/APC 引导符与终结符,保留内部载荷文本防吞噬内部凭证
+function buildStage2View(t, keepStringPayloads = false) {
   const len = t.length;
   const starts = new Int32Array(len);
   const ends = new Int32Array(len);
   const codes = new Uint16Array(len);
   let outLen = 0;
-  const ansiState = { noOscTerm: false, noStTerm: false };
+  const ansiState = { noOscTerm: false, noStTerm: false, sawStringSeq: false };
   const push = (code, s, e) => {
     codes[outLen] = code;
     starts[outLen] = s;
@@ -288,7 +298,7 @@ function buildStage2View(t) {
     const c = t.charCodeAt(i);
     // ANSI / C1 剥离
     if (c === 0x1b || (c >= 0x80 && c <= 0x9f)) {
-      i = matchAnsiAt(t, i, ansiState);
+      i = matchAnsiAt(t, i, ansiState, keepStringPayloads);
       continue;
     }
     // JSON 转义解码
@@ -378,17 +388,19 @@ function buildStage2View(t) {
     i++;
   }
   const str2a = uint16ToString(codes, outLen);
-  if (!hasAnsiOut) return { str: str2a, starts: starts.subarray(0, outLen), ends: ends.subarray(0, outLen) };
+  if (!hasAnsiOut) {
+    return { str: str2a, starts: starts.subarray(0, outLen), ends: ends.subarray(0, outLen), sawStringSeq: ansiState.sawStringSeq };
+  }
   // 步骤 2b:二次保坐标 ANSI/C1 剥离(处理由 \u001b 或 %1B 等解码而来的转义序列)
   const starts2b = new Int32Array(outLen);
   const ends2b = new Int32Array(outLen);
   const codes2b = new Uint16Array(outLen);
   let len2b = 0;
-  const ansiState2 = { noOscTerm: false, noStTerm: false };
+  const ansiState2 = { noOscTerm: false, noStTerm: false, sawStringSeq: false };
   for (let i = 0; i < outLen;) {
     const c = str2a.charCodeAt(i);
     if (c === 0x1b || (c >= 0x80 && c <= 0x9f)) {
-      i = matchAnsiAt(str2a, i, ansiState2);
+      i = matchAnsiAt(str2a, i, ansiState2, keepStringPayloads);
       continue;
     }
     codes2b[len2b] = c;
@@ -397,7 +409,12 @@ function buildStage2View(t) {
     len2b++;
     i++;
   }
-  return { str: uint16ToString(codes2b, len2b), starts: starts2b.subarray(0, len2b), ends: ends2b.subarray(0, len2b) };
+  return {
+    str: uint16ToString(codes2b, len2b),
+    starts: starts2b.subarray(0, len2b),
+    ends: ends2b.subarray(0, len2b),
+    sawStringSeq: ansiState.sawStringSeq || ansiState2.sawStringSeq,
+  };
 }
 
 function uint16ToString(arr, len) {
@@ -507,6 +524,41 @@ function scanFrags(str, frags, starts, ends, onHit) {
   return false;
 }
 
+// 阶段 3 + 4 并行子流水线(致命 1 修法):
+// 分支 A: 保留 HTML 标签/注释内容, 在 3a(去零宽/换行/控制符)后即扫 frags8 与基于 3a 的去空白 frags12;
+// 分支 B: 并行跳过 HTML 标签/注释(3b), 在 3b 后扫 frags8 与基于 3b 的去空白 frags12。
+function runStages3And4(baseStr, baseStarts, baseEnds, matcher, onHit) {
+  let str3a = baseStr;
+  let starts3a = baseStarts;
+  let ends3a = baseEnds;
+  if (STAGE3A_STRIP_RE.test(baseStr)) {
+    const v3a = buildStage3aView(baseStr, baseStarts, baseEnds);
+    if (v3a.changed) {
+      str3a = v3a.str;
+      starts3a = v3a.starts;
+      ends3a = v3a.ends;
+      if (scanFrags(str3a, matcher.frags8, starts3a, ends3a, onHit)) return true;
+    }
+  }
+  // 分支 A 阶段 4: 基于 3a(未删标签/注释)去空白扫 frags12, 捕获注释/属性内空格拆分凭证
+  if (matcher.frags12.length > 0 && STAGE4_SPACE_RE.test(str3a)) {
+    const v4a = buildStage4View(str3a, starts3a, ends3a);
+    if (v4a.changed && scanFrags(v4a.str, matcher.frags12, v4a.starts, v4a.ends, onHit)) return true;
+  }
+  // 分支 B: 跳过 HTML 标签/注释(3b) → frags8 + 基于 3b 的去空白 frags12
+  if (str3a.indexOf('<') !== -1 && str3a.indexOf('>') !== -1) {
+    const v3b = buildStage3bView(str3a, starts3a, ends3a);
+    if (v3b.changed) {
+      if (scanFrags(v3b.str, matcher.frags8, v3b.starts, v3b.ends, onHit)) return true;
+      if (matcher.frags12.length > 0 && STAGE4_SPACE_RE.test(v3b.str)) {
+        const v4b = buildStage4View(v3b.str, v3b.starts, v3b.ends);
+        if (v4b.changed && scanFrags(v4b.str, matcher.frags12, v4b.starts, v4b.ends, onHit)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function runSecretPipeline(t, matcher, onHit) {
   // 阶段 1:原文直扫(必跑)
   if (scanFrags(t, matcher.frags8, null, null, onHit)) return true;
@@ -514,42 +566,27 @@ function runSecretPipeline(t, matcher, onHit) {
   let curStr = t;
   let curStarts = null;
   let curEnds = null;
+  let sawStringSeq = false;
 
-  // 阶段 2:解码 JSON / %XX + 双次保坐标 ANSI/C1 剥离
+  // 阶段 2(主视图):解码 JSON / %XX + 双次保坐标完整 ANSI/C1 剥离
   if (STAGE2_TRIGGER_RE.test(t)) {
-    const v2 = buildStage2View(t);
+    const v2 = buildStage2View(t, false);
     curStr = v2.str;
     curStarts = v2.starts;
     curEnds = v2.ends;
+    sawStringSeq = v2.sawStringSeq;
     if (curStr !== t && scanFrags(curStr, matcher.frags8, curStarts, curEnds, onHit)) return true;
   }
 
-  // 阶段 3:累加去换行/零宽/控制符 + 线性 HTML 标签跳过
-  let stage3Changed = false;
-  if (STAGE3A_STRIP_RE.test(curStr)) {
-    const v3a = buildStage3aView(curStr, curStarts, curEnds);
-    if (v3a.changed) {
-      curStr = v3a.str;
-      curStarts = v3a.starts;
-      curEnds = v3a.ends;
-      stage3Changed = true;
-    }
-  }
-  if (curStr.indexOf('<') !== -1 && curStr.indexOf('>') !== -1) {
-    const v3b = buildStage3bView(curStr, curStarts, curEnds);
-    if (v3b.changed) {
-      curStr = v3b.str;
-      curStarts = v3b.starts;
-      curEnds = v3b.ends;
-      stage3Changed = true;
-    }
-  }
-  if (stage3Changed && scanFrags(curStr, matcher.frags8, curStarts, curEnds, onHit)) return true;
+  if (runStages3And4(curStr, curStarts, curEnds, matcher, onHit)) return true;
 
-  // 阶段 4:累加去全部空白 \s(仅 frags12 非空时运行,排除 <8 字短凭证)
-  if (matcher.frags12.length > 0 && STAGE4_SPACE_RE.test(curStr)) {
-    const v4 = buildStage4View(curStr, curStarts, curEnds);
-    if (v4.changed && scanFrags(v4.str, matcher.frags12, v4.starts, v4.ends, onHit)) return true;
+  // 阶段 2(致命 2 并行载荷视图):仅当出现 OSC/DCS/SOS/PM/APC 序列时,保留其内部载荷文本再扫阶段 2/3a/3b/4
+  if (sawStringSeq) {
+    const v2Keep = buildStage2View(t, true);
+    if (v2Keep.str !== curStr) {
+      if (v2Keep.str !== t && scanFrags(v2Keep.str, matcher.frags8, v2Keep.starts, v2Keep.ends, onHit)) return true;
+      if (runStages3And4(v2Keep.str, v2Keep.starts, v2Keep.ends, matcher, onHit)) return true;
+    }
   }
 
   return false;
@@ -618,8 +655,8 @@ export function parseJsonRedacted(text, secretsOrMatcher) {
     const value = JSON.parse(text, (_k, v) => {
       if (typeof v !== 'string') return v;
       const r = redactSecrets(v, matcher);
-      if (r !== v) changed = true;
-      return r;
+      if (r !== v) { changed = true; return stripAnsi(r); }
+      return v;
     });
     return { value, changed };
   } catch {

@@ -18,7 +18,7 @@
 import http from 'node:http';
 import { normalizeContextOverflow, probeUpstreamAuth } from './openai-proxy.js';
 import {
-  SUMMARY_NO_DATA_LINES, isPlainObject, summarizeUpstreamBody, extractUpstreamError, reasonFromBodyText, classifyUpstreamError,
+  SUMMARY_NO_DATA_LINES, MESSAGE_UNPROCESSABLE, isPlainObject, summarizeUpstreamBody, extractUpstreamError, reasonFromBodyText, classifyUpstreamError,
   statusForErrorType, parseJsonRedacted, finalizeMessage, sendUpstreamError, sendNotReplyError, sendOkBodyError,
   fetchFailureKind, fetchFailureNoRetry, readCapped, redactSecrets, compileSecretMatcher, hasSecretInText, stripAnsi,
   UNREC_MAX_UNITS, PARSE_FAIL_MAX,
@@ -452,7 +452,14 @@ async function handle(req, clientRes) {
   if (!upstreamResp.body) { clientRes.end(); return; }
   const reader = upstreamResp.body.getReader();
   let streamDone = false;
-  ctx.setOnClientClose(() => { if (!streamDone) reader.cancel().catch(() => {}); });
+  let cancelPromise = null;
+  const cancelOnce = () => {
+    if (cancelPromise) return cancelPromise;
+    try { cancelPromise = Promise.resolve(reader.cancel()).catch(() => {}); }
+    catch { cancelPromise = Promise.resolve(); }
+    return cancelPromise;
+  };
+  ctx.setOnClientClose(() => { if (!streamDone) cancelOnce(); });
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -461,7 +468,7 @@ async function handle(req, clientRes) {
     }
   } catch { /* upstream aborted mid-stream */ } finally {
     ctx.setOnClientClose(null);
-    if (!streamDone) await reader.cancel().catch(() => {});
+    if (!streamDone || cancelPromise) await cancelOnce();
     try { reader.releaseLock(); } catch {}
   }
   try { clientRes.end(); } catch {}
@@ -537,6 +544,11 @@ function readSseBlock(block, junkLimit = Infinity) {
 // 透传时的打码(r240 安全审计重要 1;安全复审 R240-8 推广到流里任何位置的块;r255 统一收口至 4 阶段流水线)。
 const NORMAL_EVENT_TYPES = new Set(['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop', 'ping']);
 const SSE_DATA_CONT_RE = /(?:\r\n|\r|\n)data: ?/g;
+const SSE_INTERLEAVED_SKIP_RE = /(?:\r\n|\r|\n)(?::[^\r\n]*|(?:event|id|retry):[^\r\n]*)(?=\r\n|\r|\n)/g;
+const SSE_INTERLEAVED_TEST_RE = /(?:\r\n|\r|\n)(?::|(?:event|id|retry):)/;
+const BATCH_SLOW_PATH_RE = /<!--|[\u0090\u0098\u009D\u009E\u009F]|\u001B[\]PX^_]|\\u00(?:1[bB]|9[08dDeEfF])|%1[bB]|%[cC]2%9[08dDeEfF]/;
+const OVERSIZED_CTRL_OR_JUNK_LINE_RE = /(?:\r\n|\r|\n)(?=(?:event:|id:|retry:|[^\r\n:d]|d(?!$|a$|at$|ata$|ata:)))/;
+const OVERSIZED_TYPE_ERROR_RE = /"type"\s*:\s*"error"/;
 const DATA_TYPE_HEAD_RE = /^\s*\{\s*"type"\s*:\s*"([^"]+)"/;
 const DATA_ERROR_HEAD_RE = /^\s*\{\s*"error"\s*:/;
 
@@ -545,23 +557,29 @@ function isLineBreakCode(c) {
 }
 
 // 完整连续换行段感知的反向定界(r255):在 [minStart, maxEnd) 内从右向左查找最后一个不超出 maxEnd 的合法块分隔符终点。
-// 遇到 \r/\n 时先将 runEnd 向右延伸至整个连续换行段真实末尾(不受 maxEnd 硬截断),绝不劈裂跨边界的 \r\n\r\n。
+// runEnd 右延上限封顶 Math.min(len, hi + 3),既完整覆盖跨 hi 边界的最长 4 字节 \r\n\r\n,又杜绝纯连续换行 O(n^2) 阻塞。
 function findLastSeparatorEnd(str, minStart, maxEnd) {
   const len = str.length;
   const hi = Math.min(maxEnd, len);
+  const runEndLimit = Math.min(len, hi + 3);
   for (let i = hi - 1; i >= minStart;) {
     if (!isLineBreakCode(str.charCodeAt(i))) { i--; continue; }
     let runEnd = i + 1;
-    while (runEnd < len && isLineBreakCode(str.charCodeAt(runEnd))) runEnd++;
+    while (runEnd < runEndLimit && isLineBreakCode(str.charCodeAt(runEnd))) runEnd++;
     let runStart = i;
     while (runStart > minStart && isLineBreakCode(str.charCodeAt(runStart - 1))) runStart--;
-    const runSlice = str.slice(runStart, runEnd);
+    let p = runStart;
     let bestEnd = 0;
-    SSE_BLOCK_END_RE.lastIndex = 0;
-    for (let m; (m = SSE_BLOCK_END_RE.exec(runSlice));) {
-      const endPos = runStart + m.index + m[0].length;
-      if (endPos <= hi) bestEnd = endPos;
-      else break;
+    while (p < runEnd) {
+      const p1 = (str.charCodeAt(p) === 0x0d && p + 1 < runEnd && str.charCodeAt(p + 1) === 0x0a) ? p + 2 : p + 1;
+      if (p1 >= runEnd) break;
+      const p2 = (str.charCodeAt(p1) === 0x0d && p1 + 1 < runEnd && str.charCodeAt(p1 + 1) === 0x0a) ? p1 + 2 : p1 + 1;
+      if (p2 <= hi) {
+        bestEnd = p2;
+        p = p2;
+      } else {
+        break;
+      }
     }
     if (bestEnd > minStart) return bestEnd;
     i = runStart - 1;
@@ -579,22 +597,52 @@ function trailingLineBreakKeep(s) {
 }
 
 function textHasSecret(text, secretsOrMatcher) {
-  const normalized = text.indexOf('data:') !== -1 ? text.replace(SSE_DATA_CONT_RE, '') : text;
-  return hasSecretInText(normalized, secretsOrMatcher);
+  if (text.indexOf('data:') === -1) return hasSecretInText(text, secretsOrMatcher);
+  const withMeta = text.replace(SSE_DATA_CONT_RE, '');
+  if (hasSecretInText(withMeta, secretsOrMatcher)) return true;
+  if (SSE_INTERLEAVED_TEST_RE.test(text)) {
+    const stripped = text.replace(SSE_INTERLEAVED_SKIP_RE, '').replace(SSE_DATA_CONT_RE, '');
+    if (stripped !== withMeta && hasSecretInText(stripped, secretsOrMatcher)) return true;
+  }
+  return false;
 }
 
-// 超长块正向白名单门禁(r255):仅合法正常内容/控制类 SSE 事件且不含凭证才允许进入 oversized 原样写出。
+// 超长块正向白名单门禁(r255 致命 3 收紧):强制要求 dataType 明确属于 NORMAL_EVENT_TYPES,
+// 不允许仅凭 event: ping + 空 data: 放行;同时若存在 event: 字段也必须属于 NORMAL_EVENT_TYPES。
 function canPassOversizedBlock(head, matcher) {
   if (textHasSecret(head, matcher)) return false;
+  if (OVERSIZED_TYPE_ERROR_RE.test(head)) return false;
   const headEv = readSseBlock(head, 1);
   if (headEv.data === null || headEv.junk > 0) return false;
   if (DATA_ERROR_HEAD_RE.test(headEv.data)) return false;
   const m = DATA_TYPE_HEAD_RE.exec(headEv.data);
   const dataType = m ? m[1] : null;
+  if (dataType === null || !NORMAL_EVENT_TYPES.has(dataType)) return false;
   if (headEv.event !== '' && !NORMAL_EVENT_TYPES.has(headEv.event)) return false;
-  if (dataType !== null && !NORMAL_EVENT_TYPES.has(dataType)) return false;
-  return (headEv.event !== '' && NORMAL_EVENT_TYPES.has(headEv.event))
-    || (dataType !== null && NORMAL_EVENT_TYPES.has(dataType));
+  return true;
+}
+
+function oversizedWindowUnsafe(winUtf8, matcher) {
+  if (OVERSIZED_CTRL_OR_JUNK_LINE_RE.test(winUtf8)) return true;
+  if (OVERSIZED_TYPE_ERROR_RE.test(winUtf8)) return true;
+  if (textHasSecret(winUtf8, matcher)) return true;
+  return false;
+}
+
+function oversizedBodyTailUnsafe(binStr, startOffset, matcher) {
+  const STEP = 256 * 1024;
+  const OVERLAP = 4 * 1024;
+  let pos = Math.max(0, startOffset);
+  let carry = '';
+  while (pos < binStr.length) {
+    const end = Math.min(binStr.length, pos + STEP);
+    const pieceUtf8 = Buffer.from(binStr.slice(pos, end), 'latin1').toString('utf8');
+    const win = carry + pieceUtf8;
+    if (oversizedWindowUnsafe(win, matcher)) return { unsafe: true, carry: '' };
+    carry = win.slice(-OVERLAP);
+    pos = end;
+  }
+  return { unsafe: false, carry };
 }
 
 function classifyNonSseStart(s) {
@@ -622,10 +670,10 @@ export function redactSseBlock(blockBin, secretsOrMatcher) {
   const bom = text.charCodeAt(0) === 0xfeff; // 正文开头的 BOM:判断时去掉,改写时照样带上
   if (bom) text = text.slice(1);
   if (!textHasSecret(text, matcher)) return null;
-  const ev = readSseBlock(text);
+  const ev = readSseBlock(text, 1);
   if (ev.junk > 0) {
-    const j0 = parseOrUndefined(ev.data ?? text);
-    return { fatal: { obj: isPlainObject(j0) ? j0 : null, data: ev.data ?? text } };
+    const j0 = ev.data !== null ? parseOrUndefined(ev.data) : undefined;
+    return { fatal: { obj: isPlainObject(j0) ? j0 : null, data: ev.data ?? MESSAGE_UNPROCESSABLE } };
   }
   const lines = text.split(/\r\n|\r|\n/);
   const controlLines = [];
@@ -645,17 +693,8 @@ export function redactSseBlock(blockBin, secretsOrMatcher) {
   const j = parseOrUndefined(ev.data);
   const isError = ev.event === 'error' || (isPlainObject(j) && (j.type === 'error' || !!j.error));
   if (!isError && isPlainObject(j) && NORMAL_EVENT_TYPES.has(j.type)) return null;
-  let parsed = null;
-  try {
-    let changed = false;
-    const value = JSON.parse(ev.data, (_k, v) => {
-      if (typeof v !== 'string') return v;
-      const r = redactSecrets(v, matcher);
-      if (r !== v) { changed = true; return stripAnsi(r); }
-      return v;
-    });
-    parsed = { value, changed };
-  } catch {}
+  const dataHasSecret = hasSecretInText(ev.data, matcher);
+  const parsed = parseJsonRedacted(ev.data, matcher);
   if (parsed && isPlainObject(parsed.value)) {
     const obj = parsed.value;
     if (isPlainObject(obj.error) && typeof obj.error.message === 'string') {
@@ -666,7 +705,9 @@ export function redactSseBlock(blockBin, secretsOrMatcher) {
     if (data !== null) {
       const others = lines.filter((l) => !l.startsWith('data:')).map((l) => stripAnsi(l) + '\n').join('');
       const block = (bom ? '\uFEFF' : '') + others + 'data: ' + data;
-      if (!textHasSecret(block, matcher)) return { block };
+      if (!hasSecretInText(data, matcher) && !textHasSecret(block, matcher)) {
+        if (!dataHasSecret || parsed.changed || block !== text) return { block };
+      }
     }
   }
   return { fatal: { obj: isPlainObject(j) ? j : null, data: ev.data } };
@@ -813,10 +854,21 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       clearTimeout(timer);
     }
   };
-  const stopReading = () => { if (!ended && reader) reader.cancel().catch(() => {}); ended = true; };
-  ctx.setOnClientClose?.(stopReading);
+  let cancelPromise = null;
+  const cancelReaderOnce = () => {
+    if (cancelPromise) return cancelPromise;
+    if (!reader) { cancelPromise = Promise.resolve(); return cancelPromise; }
+    try { cancelPromise = Promise.resolve(reader.cancel()).catch(() => {}); }
+    catch { cancelPromise = Promise.resolve(); }
+    return cancelPromise;
+  };
+  const stopReading = () => { if (!ended && reader) cancelReaderOnce(); ended = true; };
+  ctx.setOnClientClose?.(() => {
+    abortProxyTiming(timingEntry);
+    stopReading();
+  });
 
-  // 透传(r255 增量定界 + 块边界 <=64 KiB 分批 + 快/慢路径 + 正向白名单超长块门禁 + 末尾换行保留)。
+  // 透传(r255 增量定界 + 块边界 <=64 KiB 分批 + 快/慢路径 + 正向白名单超长块门禁与流式守卫 + 末尾换行保留)。
   const passThrough = async (sse = true) => {
     let pendParts = []; // 未闭合段分片暂存,避免 4096x256B 未闭合块触发 V8 ConsString O(n^2) 展平
     let pendLen = 0;
@@ -825,6 +877,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
     let nonSseHead = ''; // 待定阶段暂存首个非空白开头(<=16 字节)
     let nonSseCarry = ''; // 非 SSE 未闭合正文跨块滑窗尾部(<=4 KiB)
     let oversized = false; // 当前块超过上限、开头已原样转发:到下一个空行为止都原样转发
+    let oversizedCarry = ''; // oversized 状态流式增量守卫 4 KiB 重叠滑窗
     let fatal = null;
     const writeBin = (s) => clientRes.write(Buffer.from(s, 'latin1'));
     const resetNonSse = () => { nonSseState = 0; nonSseHead = ''; nonSseCarry = ''; };
@@ -917,12 +970,15 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
             const singleEnd = nextBlockEnd(completePart, batchStart);
             batchEnd = singleEnd ? singleEnd.next : completePart.length;
             if (batchEnd - batchStart > PASS_BLOCK_MAX_BYTES) {
-              const head = Buffer.from(completePart.slice(batchStart, batchStart + RAW_CHECK_UNITS), 'latin1').toString('utf8');
-              if (!canPassOversizedBlock(head, matcher)) {
+              const singleBin = completePart.slice(batchStart, batchEnd);
+              const singleEndIdx = singleEnd ? singleEnd.end - batchStart : singleBin.length;
+              const head = Buffer.from(singleBin.slice(0, RAW_CHECK_UNITS), 'latin1').toString('utf8');
+              if (!canPassOversizedBlock(head, matcher)
+                || oversizedBodyTailUnsafe(singleBin.slice(0, singleEndIdx), Math.max(0, RAW_CHECK_UNITS - 4096), matcher).unsafe) {
                 fatal = { obj: null, data: head };
                 return;
               }
-              writeBin(completePart.slice(batchStart, batchEnd));
+              writeBin(singleBin);
               batchStart = batchEnd;
               continue;
             }
@@ -930,7 +986,8 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         }
         const batch = completePart.slice(batchStart, batchEnd);
         batchStart = batchEnd;
-        if (!textHasSecret(Buffer.from(batch, 'latin1').toString('utf8'), matcher)) {
+        const batchUtf8 = Buffer.from(batch, 'latin1').toString('utf8');
+        if (!BATCH_SLOW_PATH_RE.test(batchUtf8) && !textHasSecret(batchUtf8, matcher)) {
           writeBin(batch);
           continue;
         }
@@ -968,7 +1025,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       const pieceBin = b.toString('latin1');
       if (!pieceBin) return;
 
-      // 步骤 1:顺序流水处理 oversized === true
+      // 步骤 1:顺序流水处理 oversized === true(含流式增量 4 KiB 滑窗守卫)
       if (oversized) {
         const cur = joinPend() + pieceBin;
         const scanLimit = cur.endsWith('\r') ? cur.length - 1 : cur.length;
@@ -977,12 +1034,30 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         if (!e) {
           const keep = trailingLineBreakKeep(cur);
           const flushLen = cur.length - keep;
-          if (flushLen > 0) writeBin(cur.slice(0, flushLen));
+          if (flushLen > 0) {
+            const flushPart = cur.slice(0, flushLen);
+            const win = oversizedCarry + Buffer.from(flushPart, 'latin1').toString('utf8');
+            if (oversizedWindowUnsafe(win, matcher)) {
+              fatal = { obj: null, data: MESSAGE_UNPROCESSABLE };
+              return;
+            }
+            oversizedCarry = win.slice(-4096);
+            writeBin(flushPart);
+          }
           setPend(keep > 0 ? cur.slice(flushLen) : '');
           return;
         }
+        if (e.end > 0) {
+          const tailBody = cur.slice(0, e.end);
+          const win = oversizedCarry + Buffer.from(tailBody, 'latin1').toString('utf8');
+          if (oversizedWindowUnsafe(win, matcher)) {
+            fatal = { obj: null, data: MESSAGE_UNPROCESSABLE };
+            return;
+          }
+        }
         writeBin(cur.slice(0, e.next));
         oversized = false;
+        oversizedCarry = '';
         const rest = cur.slice(e.next);
         if (!rest) return;
         const rLimit = rest.endsWith('\r') ? rest.length - 1 : rest.length;
@@ -1040,7 +1115,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         }
       }
 
-      // 步骤 4:未闭合 pend 超长门禁
+      // 步骤 4:未闭合 pend 超长门禁(白名单 + 已累积 128 KiB..pend 尾部流式守卫)
       if (!fatal && pendLen > PASS_BLOCK_MAX_BYTES) {
         const cur = joinPend();
         const head = Buffer.from(cur.slice(0, RAW_CHECK_UNITS), 'latin1').toString('utf8');
@@ -1050,6 +1125,12 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         }
         const keep = trailingLineBreakKeep(cur);
         const flushLen = cur.length - keep;
+        const tailCheck = oversizedBodyTailUnsafe(cur.slice(0, flushLen), Math.max(0, RAW_CHECK_UNITS - 4096), matcher);
+        if (tailCheck.unsafe) {
+          fatal = { obj: null, data: head };
+          return;
+        }
+        oversizedCarry = tailCheck.carry;
         if (flushLen > 0) writeBin(cur.slice(0, flushLen));
         setPend(keep > 0 ? cur.slice(flushLen) : '');
         oversized = true;
@@ -1273,7 +1354,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
     sendNotReplyError(clientRes, full, ctx);
   } finally {
     ctx.setOnClientClose?.(null);
-    if (reader && !readerDone) await reader.cancel().catch(() => {});
+    if (reader && (!readerDone || cancelPromise)) await cancelReaderOnce();
     if (reader) { try { reader.releaseLock(); } catch {} }
   }
 }
