@@ -1163,7 +1163,9 @@ server.listen(PORT, HOST, () => {
   // 两个环境变量只在这里读一次,之后改 process.env 不生效、也没有接口能改;定时器全部 unref,不推迟就绪、不拖住退出;
   // 每轮内部整轮 try/catch,失败只打日志。
   try {
-    scheduleHistoryBackupSweeps(projectsRoot(), historyBackupSweepPlan(process.env));
+    scheduleHistoryBackupSweeps(projectsRoot(), historyBackupSweepPlan(process.env), {
+      stateFile: join(homedir(), '.claude-gui', 'histbak-gone-state.json'),
+    });
   } catch (e) { console.error('[histbak] 清理排程失败(已忽略):', e?.code || e?.name || 'Error'); }
   const exposure = HOST === '127.0.0.1'
     ? ' (loopback only)'
