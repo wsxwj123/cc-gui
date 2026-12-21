@@ -9,15 +9,17 @@
 //
 // 所有依赖(目录、平台、驱动、授权读取、重连、日志、超时参数、进程探测/信号)经构造选项注入,
 // 单测用临时目录与假驱动脚本,不碰真实 ~/.claude-gui、不启动真实驱动。
-import { spawn, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync, closeSync, existsSync, fsyncSync, linkSync, openSync, readFileSync, readdirSync,
   readlinkSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { connect } from 'node:net';
-import { join, resolve as resolvePath } from 'node:path';
-import { ensureSafeDir } from './cu-common.js';
+import { join, resolve as resolvePath, win32 as pathWin32 } from 'node:path';
+import { promisify } from 'node:util';
+import { emitLog, ensureSafeDir, normalizeAppId } from './cu-common.js';
+import { powershellExePath, taskkillExePath } from '../utils/win-cmd.js';
 import { RUNTIME_DIR, effectiveForeground, effectiveGrants, screenScopeGranted } from './cu-grants.js';
 import { generateManifestYaml, generatePolicyYaml } from './cu-manifest.js';
 import { buildServeEnv } from './cu-driver.js';
@@ -130,6 +132,29 @@ function writeJsonModeFile(target, value, mode = 0o600) {
 
 // ── 进程探测默认实现(单测可整体注入) ────────────────────────────────────
 
+const execFileAsync = promisify(execFile);
+const MAX_VALID_PID = 0xFFFFFFFF;
+const PS_MAX_BUFFER = 1024 * 1024;
+
+function extractExecStdout(res) {
+  if (typeof res === 'string') return res;
+  if (res && typeof res.stdout === 'string') return res.stdout;
+  return '';
+}
+
+/** 严格 PID 解析:仅接受 [1, 0xFFFFFFFF] 安全整数或无前导零纯数字串,拒绝布尔/小数/空白/注入字符。 */
+export function parseValidPid(pid) {
+  if (typeof pid === 'number') {
+    return Number.isSafeInteger(pid) && pid >= 1 && pid <= MAX_VALID_PID ? pid : null;
+  }
+  if (typeof pid === 'string') {
+    if (!/^[1-9]\d*$/.test(pid)) return null;
+    const n = Number(pid);
+    return Number.isSafeInteger(n) && n >= 1 && n <= MAX_VALID_PID ? n : null;
+  }
+  return null;
+}
+
 export function defaultIsProcessAlive(pid) {
   const n = Number(pid);
   if (!Number.isInteger(n) || n <= 0) return false;
@@ -141,13 +166,42 @@ export function defaultIsProcessAlive(pid) {
   }
 }
 
-/** 取进程启动时刻(毫秒时间戳);取不到返回 null(此时只靠存活判断)。 */
-export function defaultGetProcessStartTime(pid) {
-  if (process.platform === 'win32') return null; // Windows 待 E7 真机补:可改用 PowerShell/CIM
+/** 取进程启动时刻(毫秒时间戳);取不到返回 null(此时只靠存活判断)。同步返回。 */
+export function defaultGetProcessStartTime(
+  pid,
+  { platform = process.platform, execFileSync: run = execFileSync, timeoutMs, env = process.env } = {},
+) {
+  const n = parseValidPid(pid);
+  if (n === null) return null;
+  const timeout = typeof timeoutMs === 'number' && timeoutMs > 0
+    ? timeoutMs
+    : (platform === 'win32' ? 3000 : 1500);
+  if (platform === 'win32') {
+    const script = `[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false); $t=$null; try { $t=(Get-Process -Id ${n} -ErrorAction Stop).StartTime } catch {}; if(-not $t){ try { $p=Get-CimInstance Win32_Process -Filter 'ProcessId=${n}' -ErrorAction Stop; if($p -and $p.CreationDate){ $t=$p.CreationDate } } catch {} }; if($t){ [DateTimeOffset]::new($t).ToUnixTimeMilliseconds() }`;
+    try {
+      const raw = run(
+        powershellExePath(env),
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+        {
+          encoding: 'utf8',
+          timeout,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true,
+          maxBuffer: PS_MAX_BUFFER,
+        },
+      );
+      const out = String(raw ?? '').replace(/^\uFEFF/, '').trim();
+      if (!/^\d+$/.test(out)) return null;
+      const ms = Number(out);
+      return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
+    } catch {
+      return null;
+    }
+  }
   try {
-    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
-      encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    const out = String(run('ps', ['-o', 'lstart=', '-p', String(n)], {
+      encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'ignore'],
+    }) ?? '').trim();
     if (!out) return null;
     const ms = Date.parse(out);
     return Number.isFinite(ms) ? ms : null;
@@ -156,32 +210,108 @@ export function defaultGetProcessStartTime(pid) {
   }
 }
 
-/** 取进程可执行文件路径;取不到返回 null(cleanupStale 此时不杀,宁可不杀)。 */
-export function defaultGetProcessExe(pid) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return null;
-  if (process.platform === 'linux') {
+/** 取进程可执行文件路径(异步);取不到返回 null(cleanupStale 此时不杀,宁可不杀)。 */
+export async function defaultGetProcessExe(
+  pid,
+  { platform = process.platform, execFile: run = execFileAsync, readlink = readlinkSync, timeoutMs, env = process.env } = {},
+) {
+  const n = parseValidPid(pid);
+  if (n === null) return null;
+  const timeout = typeof timeoutMs === 'number' && timeoutMs > 0
+    ? timeoutMs
+    : (platform === 'win32' ? 3000 : 1500);
+  if (platform === 'linux') {
     try {
-      return readlinkSync(`/proc/${n}/exe`);
+      return readlink(`/proc/${n}/exe`);
     } catch {
       return null;
     }
   }
-  if (process.platform === 'darwin') {
+  if (platform === 'darwin') {
     try {
-      const out = execFileSync('ps', ['-ww', '-o', 'comm=', '-p', String(n)], {
-        encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
+      const res = await run('ps', ['-ww', '-o', 'comm=', '-p', String(n)], {
+        encoding: 'utf8', timeout, maxBuffer: PS_MAX_BUFFER,
+      });
+      const out = extractExecStdout(res).trim();
       return out || null;
     } catch {
       return null;
     }
   }
-  return null; // Windows 待 E7 真机
+  if (platform === 'win32') {
+    const script = `[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false); $e=$null; try { $e=(Get-Process -Id ${n} -ErrorAction Stop).Path } catch {}; if(-not $e){ try { $p=Get-CimInstance Win32_Process -Filter 'ProcessId=${n}' -ErrorAction Stop; if($p -and $p.ExecutablePath){ $e=$p.ExecutablePath } } catch {} }; if($e){ [Console]::Write($e) }`;
+    try {
+      const res = await run(
+        powershellExePath(env),
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+        {
+          encoding: 'utf8',
+          timeout,
+          windowsHide: true,
+          maxBuffer: PS_MAX_BUFFER,
+        },
+      );
+      let out = extractExecStdout(res).replace(/^\uFEFF/, '').trim();
+      if (!out || /[\r\n\0\p{Cc}]/u.test(out)) return null;
+      if (/^\\\\\?\\[A-Za-z]:[\\/]/.test(out)) out = out.slice(4);
+      if (!/^[A-Za-z]:[\\/]/.test(out)) return null;
+      return out;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
-export function defaultKillProcess(pid, signal) {
-  process.kill(Number(pid), signal);
+export function defaultKillProcess(
+  pid,
+  signal,
+  {
+    platform = process.platform,
+    execFileSync: run = execFileSync,
+    kill = (p, s) => process.kill(p, s),
+    timeoutMs = 3000,
+    env = process.env,
+    selfPid = process.pid,
+    logger = console.warn,
+  } = {},
+) {
+  const n = parseValidPid(pid);
+  if (n === null) {
+    throw Object.assign(new Error(`Invalid pid: ${String(pid)}`), { code: 'EINVAL' });
+  }
+  if (signal !== 0 && n === selfPid) {
+    throw Object.assign(new Error(`Refusing to kill self pid: ${n}`), { code: 'EINVAL' });
+  }
+  if (platform !== 'win32') {
+    kill(n, signal);
+    return;
+  }
+  if (signal === 0) {
+    kill(n, 0);
+    return;
+  }
+  try {
+    run(taskkillExePath(env), ['/PID', String(n), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: timeoutMs,
+    });
+    return;
+  } catch (tkErr) {
+    // 不依赖本地化文本:通过 kill(n, 0) 的 errno 区分进程已退出 / 无权限 / 仍存活。
+    try {
+      kill(n, 0);
+    } catch (probeErr) {
+      throw probeErr;
+    }
+    emitLog(
+      logger,
+      'warn',
+      `[cu-runtime] taskkill failed pid=${n}, fallback to process.kill: ${tkErr && tkErr.message ? tkErr.message : tkErr}`,
+    );
+    kill(n, signal || 'SIGKILL');
+  }
 }
 
 /** 连通性探测:unix 套接字与 Windows 命名管道都用 net.connect(path)。 */
@@ -205,11 +335,17 @@ export function defaultProbeReady(socketPath, { platform = process.platform, tim
 
 function sameExecutable(a, b, platformName) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const norm = (p) => {
-    let v = p.trim();
-    if (platformName === 'win32') v = v.replace(/\//g, '\\').toLowerCase();
-    return v;
-  };
+  if (platformName === 'win32') {
+    const na = normalizeAppId(a, 'win32');
+    const nb = normalizeAppId(b, 'win32');
+    if (!na || !nb) return false;
+    if (na === nb) return true;
+    if (/^[a-z]:\\/.test(na) && /^[a-z]:\\/.test(nb)) {
+      return normalizeAppId(pathWin32.normalize(na), 'win32') === normalizeAppId(pathWin32.normalize(nb), 'win32');
+    }
+    return false;
+  }
+  const norm = (p) => p.trim();
   if (norm(a) === norm(b)) return true;
   try { return norm(resolvePath(a)) === norm(resolvePath(b)); } catch { return false; }
 }
@@ -536,10 +672,21 @@ export class CuRuntimeManager {
     this.spawnProcess = options.spawnProcess || spawn;
     this.probeReady = options.probeReady
       || ((socketPath) => defaultProbeReady(socketPath, { platform: this.platform, timeoutMs: this.probeTimeoutMs }));
-    this.isAlive = options.isProcessAlive || defaultIsProcessAlive;
-    this.getStartTime = options.getProcessStartTime || defaultGetProcessStartTime;
-    this.getProcessExe = options.getProcessExe || defaultGetProcessExe;
-    this.killProcess = options.killProcess || defaultKillProcess;
+    this.killProcess = options.killProcess || ((pid, signal) => defaultKillProcess(pid, signal, { platform: this.platform, logger: this.logger }));
+    this.isAlive = options.isProcessAlive || (typeof options.killProcess === 'function'
+      ? ((pid) => {
+        const n = parseValidPid(pid);
+        if (n === null) return false;
+        try {
+          this.killProcess(n, 0);
+          return true;
+        } catch (e) {
+          return Boolean(e && e.code === 'EPERM');
+        }
+      })
+      : defaultIsProcessAlive);
+    this.getStartTime = options.getProcessStartTime || ((pid) => defaultGetProcessStartTime(pid, { platform: this.platform }));
+    this.getProcessExe = options.getProcessExe || ((pid) => defaultGetProcessExe(pid, { platform: this.platform }));
     this.comparePermissions = typeof options.comparePermissions === 'function'
       ? options.comparePermissions
       : (a, b) => a.accessibility !== b.accessibility || a.screenRecording !== b.screenRecording;
@@ -1460,6 +1607,7 @@ export class CuRuntimeManager {
     let killed = 0;
     let removed = 0;
     let skippedAlive = 0;
+    const parentStartCache = new Map();
     for (const name of pidNames) {
       checked += 1;
       const base = name.slice(0, -4);
@@ -1478,7 +1626,12 @@ export class CuRuntimeManager {
       let parentAlive = this.isAlive(parentPid);
       if (parentAlive && typeof rec.backendStartedAt === 'string') {
         let st = null;
-        try { st = this.getStartTime(parentPid); } catch { st = null; }
+        if (parentStartCache.has(parentPid)) {
+          st = parentStartCache.get(parentPid);
+        } else {
+          try { st = this.getStartTime(parentPid); } catch { st = null; }
+          parentStartCache.set(parentPid, st);
+        }
         const startedMs = Date.parse(rec.backendStartedAt);
         if (Number.isFinite(st) && Number.isFinite(startedMs) && st > startedMs + this.startTimeToleranceMs) {
           parentAlive = false; // 进程在记录时间之后才启动:pid 被复用,原父后端已死

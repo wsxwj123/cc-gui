@@ -10,10 +10,11 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, win32 as pathWin32 } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { powershellExePath, winSystemRoot } from '../server/utils/win-cmd.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const VENDOR = join(ROOT, 'vendor');
@@ -24,6 +25,8 @@ const IS_MAC = process.platform === 'darwin';
 const IS_WIN = process.platform === 'win32';
 const PLATFORM_KEY = IS_MAC ? 'darwin-universal' : IS_WIN ? 'windows-x64' : null;
 const DOWNLOAD_RETRIES = 4;
+const DOWNLOAD_TIMEOUT_MS = 180_000;
+const EXTRACT_TIMEOUT_MS = 120_000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -48,13 +51,13 @@ function isValid(dir, version) {
     CUA_DRIVER_RS_TELEMETRY_ENABLED: '0',
     CUA_DRIVER_RS_UPDATE_CHECK: '0',
   };
-  const r = spawnSync(driverExe(dir), ['--version'], { encoding: 'utf8', timeout: 10000, env });
+  const r = spawnSync(driverExe(dir), ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true, env });
   if (r.error || r.status !== 0) return false;
   return (r.stdout || '').trim() === `cua-driver ${version}`;
 }
 
 async function downloadOnce(url, dest) {
-  const res = await fetch(url, { redirect: 'follow' });
+  const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
   if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
   const total = Number(res.headers.get('content-length')) || 0;
   const hash = createHash('sha256');
@@ -93,26 +96,44 @@ async function download(url, dest) {
   throw lastErr;
 }
 
-function shellQuoteWin(s) {
-  return `'${s.replace(/'/g, "''")}'`;
-}
-
 function extractArchive(archive, destDir) {
   if (IS_MAC) {
     // 系统自带 bsdtar,保留权限位与扩展属性(签名依赖它们)
-    const r = spawnSync('tar', ['-xzf', archive, '-C', destDir], { encoding: 'utf8' });
+    const r = spawnSync('tar', ['-xzf', archive, '-C', destDir], { encoding: 'utf8', timeout: EXTRACT_TIMEOUT_MS });
     if (r.error || r.status !== 0) throw new Error(`解压 tar.gz 失败:${(r.error?.message || r.stderr || '').trim()}`);
     return;
   }
-  // Windows:优先系统自带 tar.exe(bsdtar 支持 zip),不可用时回落 PowerShell Expand-Archive
-  const sysTar = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
-  const tarCmd = existsSync(sysTar) ? sysTar : 'tar.exe';
-  const r = spawnSync(tarCmd, ['-xf', archive, '-C', destDir], { encoding: 'utf8' });
-  if (!r.error && r.status === 0) return;
-  const cmd = `Expand-Archive -LiteralPath ${shellQuoteWin(archive)} -DestinationPath ${shellQuoteWin(destDir)} -Force`;
-  const ps = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { encoding: 'utf8' });
+  // Windows:优先系统目录绝对路径 tar.exe(不回退裸名防工作目录投毒),不可用时回落 PowerShell Expand-Archive
+  const sysTar = pathWin32.join(winSystemRoot(process.env), 'System32', 'tar.exe');
+  let tarErr = '';
+  if (existsSync(sysTar)) {
+    const r = spawnSync(sysTar, ['-xf', archive, '-C', destDir], {
+      encoding: 'utf8',
+      timeout: EXTRACT_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    if (!r.error && r.status === 0) return;
+    tarErr = (r.error?.message || r.stderr || '').trim();
+  }
+  const ps = spawnSync(
+    powershellExePath(process.env),
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:CUA_ARCHIVE -DestinationPath $env:CUA_DEST -Force",
+    ],
+    {
+      encoding: 'utf8',
+      timeout: EXTRACT_TIMEOUT_MS,
+      windowsHide: true,
+      env: { ...process.env, CUA_ARCHIVE: archive, CUA_DEST: destDir },
+    },
+  );
   if (ps.error || ps.status !== 0) {
-    throw new Error(`解压 zip 失败:${(ps.error?.message || ps.stderr || r.stderr || '').trim()}`);
+    throw new Error(`解压 zip 失败:${(ps.error?.message || ps.stderr || tarErr || '').trim()}`);
   }
 }
 

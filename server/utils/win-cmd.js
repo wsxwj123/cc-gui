@@ -25,6 +25,32 @@ import path from 'node:path';
 // %SystemRoot%\System32\cmd.exe(SystemRoot 不可用时 C:\Windows,与 routes/terminal.js 内置终端的回退写法一致;那一行被
 // check-r111-win-review-375 按原文核对,未改成调用这里)。只认带盘符的绝对路径:不带盘符的 \Windows\… 跟着当前盘符走。
 const DRIVE_ABS = /^[A-Za-z]:[\\/]/;
+const DRIVE_ABS_BS = /^[A-Za-z]:\\/;
+const WIN_SYSTEM_ROOT_FALLBACK = 'C:\\Windows';
+
+export function winSystemRoot(env = process.env) {
+  const raw = env && (env.SystemRoot || env.SYSTEMROOT);
+  if (typeof raw !== 'string') return WIN_SYSTEM_ROOT_FALLBACK;
+  const trimmed = raw.trim();
+  if (!trimmed) return WIN_SYSTEM_ROOT_FALLBACK;
+  if (/[\0\p{Cc}"']/u.test(trimmed)) return WIN_SYSTEM_ROOT_FALLBACK;
+  if (trimmed.split(/[\\/]+/).some((s) => s === '..')) return WIN_SYSTEM_ROOT_FALLBACK;
+  let norm = path.win32.normalize(trimmed);
+  while (norm.length > 3 && norm.endsWith('\\')) norm = norm.slice(0, -1);
+  if (!DRIVE_ABS_BS.test(norm) || norm.split(/[\\/]+/).some((s) => s === '..')) {
+    return WIN_SYSTEM_ROOT_FALLBACK;
+  }
+  return norm;
+}
+
+export function powershellExePath(env = process.env) {
+  return path.win32.join(winSystemRoot(env), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
+export function taskkillExePath(env = process.env) {
+  return path.win32.join(winSystemRoot(env), 'System32', 'taskkill.exe');
+}
+
 export function cmdExePath(env = process.env) {
   const spec = env.ComSpec || env.COMSPEC;
   if (typeof spec === 'string' && DRIVE_ABS.test(spec) && path.win32.basename(spec).toLowerCase() === 'cmd.exe') return spec;
