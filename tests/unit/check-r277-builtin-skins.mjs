@@ -21,17 +21,32 @@ const DARK_SIDEBAR_SKINS = new Set(['grand-line', 'nerv-eva']);
 const DARK_BRIGHT_ACCENT_SKINS = new Set(['nerv-eva', 'ghibli-sky']);
 const EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
 
-function hexContrast(a, b) {
-  const toRgb = (h) => {
-    const x = h.replace('#', '');
-    return [0, 2, 4].map((i) => parseInt(x.slice(i, i + 2), 16) / 255);
-  };
+function parseColorRgb(str, fallbackBg = [255, 255, 255]) {
+  const s = String(str || '').trim();
+  if (s.startsWith('#')) {
+    const x = s.slice(1);
+    return [0, 2, 4].map((i) => parseInt(x.slice(i, i + 2), 16));
+  }
+  const m = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i);
+  if (!m) throw new Error(`无法解析颜色: ${s}`);
+  const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+  const a = m[4] === undefined ? 1 : Number(m[4]);
+  return [
+    r * a + fallbackBg[0] * (1 - a),
+    g * a + fallbackBg[1] * (1 - a),
+    b * a + fallbackBg[2] * (1 - a),
+  ];
+}
+function rgbContrast(a, b) {
   const lum = (rgb) => {
-    const c = rgb.map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    const c = rgb.map((v) => {
+      const n = v / 255;
+      return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+    });
     return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
   };
-  const l1 = lum(toRgb(a));
-  const l2 = lum(toRgb(b));
+  const l1 = lum(a);
+  const l2 = lum(b);
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
@@ -55,13 +70,19 @@ for (const slug of SKINS) {
   const varRejected = mv.warnings.filter((w) => w.code === 'var_rejected');
   assert.deepEqual(varRejected, [], `${slug} 有 token 被拒: ${JSON.stringify(varRejected)}`);
 
-  // 基础可读性守卫：canvas 与 canvas-deep 对 ink 对比度 ≥ 7:1（防止黑底黑字）
+  // 全表面可读性守卫：所有 canvas* 与 glass-*-bg 对 ink 对比度 ≥ 7:1（杜绝浅色黑底黑字或深色白底白字）
   for (const mode of ['light', 'dark']) {
     const vars = manifest[mode]?.vars || {};
-    const cCanvas = hexContrast(vars['--color-ink'], vars['--color-canvas']);
-    const cDeep = hexContrast(vars['--color-ink'], vars['--color-canvas-deep']);
-    assert.ok(cCanvas >= 7, `${slug}.${mode} ink/canvas 对比度不足: ${cCanvas.toFixed(2)}`);
-    assert.ok(cDeep >= 7, `${slug}.${mode} ink/canvas-deep 对比度不足: ${cDeep.toFixed(2)}`);
+    const inkRgb = parseColorRgb(vars['--color-ink']);
+    const canvasRgb = parseColorRgb(vars['--color-canvas']);
+    for (const k of [
+      '--color-canvas', '--color-canvas-warm', '--color-canvas-deep', '--color-canvas-sunken',
+      '--glass-base-bg', '--glass-thick-bg', '--glass-thin-bg', '--glass-bar-bg',
+    ]) {
+      const bgRgb = parseColorRgb(vars[k], canvasRgb);
+      const ratio = rgbContrast(inkRgb, bgRgb);
+      assert.ok(ratio >= 7, `${slug}.${mode} ink/${k} 对比度不足: ${ratio.toFixed(2)} (${vars[k]})`);
+    }
   }
 
   const js = texts['client.js'];
@@ -82,6 +103,7 @@ for (const slug of SKINS) {
   assert.equal(/padding-left:\s*\d+px/.test(css), false, `${slug} skin.css 不得硬编码顶栏/容器 padding-left`);
   assert.equal(/\[data-cgui="topbar"\]::after\s*\{[^}]*bottom:\s*-/.test(css), false, `${slug} topbar::after 禁止负 bottom（会被 overflow-hidden 裁切）`);
   assert.equal(/\[data-cgui="panel-dock"\]\s+button(?!\[aria-pressed)/.test(css), false, `${slug} panel-dock 按钮规则必须限定 button[aria-pressed]，禁止误伤「更多」轻按钮`);
+  assert.equal(/\[data-cgui="message-user"\]\s*[,{]/.test(css), false, `${slug} 禁止对满宽行容器 [data-cgui="message-user"] 直接刷背景/边框，须限定 .chat-user-bubble`);
 
   if (DARK_TOPBAR_SKINS.has(slug)) {
     assert.match(css, /\[data-cgui="topbar"\][^{]*\{[^}]*--color-ink-muted:/s, `${slug} 深色顶栏须局部覆写 --color-ink-muted`);

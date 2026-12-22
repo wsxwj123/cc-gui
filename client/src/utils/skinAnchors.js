@@ -54,7 +54,7 @@ export const SKIN_ANCHORS = [
   { id: 'settings-btn', desc: '设置入口按钮' },
   // ── 消息区 ──
   { id: 'message-list', desc: '消息滚动列表' },
-  { id: 'message-user', desc: '用户消息气泡' },
+  { id: 'message-user', desc: '用户消息整行容器（改气泡背景/边框请用 [data-cgui="message-user"] .chat-user-bubble）' },
   { id: 'message-assistant', desc: 'AI 回复气泡容器' },
   // 0.2.479:压缩位置的分隔线(挂点在 MessageList.jsx 的 CompactDivider);上下文被压缩后出现。
   { id: 'compact-divider', desc: '上下文压缩分隔线（含合并后的压缩完成提示）' },
