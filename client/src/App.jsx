@@ -1297,8 +1297,10 @@ function useIsMobile() {
 }
 
 function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, isMobile, updateNotice = null, jumpToUpdate = null, attentionCount = 0 }) {
+  const sidebarRef = useRef(null);
+  const rightShellRef = useRef(null);
   const [sidebarWidth, onSidebarDrag] = useResizable({
-    initial: 248, min: 180, max: 420, axis: 'x', storageKey: 'cgui-sidebar-width',
+    initial: 248, min: 180, max: 420, axis: 'x', storageKey: 'cgui-sidebar-width', targetRef: sidebarRef,
   });
   const { pinned: pinnedPanels, pinPanel, unpinPanel } = usePinnedPanels();
   const runningCount = useStore((s) => s.runningSessionIds?.size || 0);
@@ -1369,6 +1371,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
     resetRightPanelWidth,
   } = useLayoutBudget({
     stageRef: mainStageRef,
+    rightShellRef,
     enabled: !isMobile,
     rightOpen: rightOpenForBudget,
     rightPanelId: rightPanel,
@@ -1497,6 +1500,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
         {!sidebarCollapsed ? (
           <>
             <aside
+              ref={sidebarRef}
               data-cgui="sidebar"
               style={{ width: sidebarWidth }}
               className="sidebar-flank shrink-0 flex flex-col overflow-hidden"
@@ -1577,6 +1581,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                 />
               )}
               <div
+                ref={rightShellRef}
                 data-testid="right-panel-shell"
                 data-panel-mode={budget.expanded ? 'expanded' : budget.rightOverlay ? 'overlay' : 'docked'}
                 style={
@@ -1685,49 +1690,68 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     const pairTotal = leftRect.width + rightRect.width;
     const startX = e.clientX;
     let latestWeights = weightsRef.current;
+    let rafId = 0;
+
+    document.documentElement.setAttribute('data-cgui-resizing', '1');
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const flushFrame = () => {
+      rafId = 0;
+      if (leftNode && rightNode && Array.isArray(latestWeights)) {
+        if (Number.isFinite(latestWeights[leftIdx])) leftNode.style.flexGrow = String(latestWeights[leftIdx]);
+        if (Number.isFinite(latestWeights[rightIdx])) rightNode.style.flexGrow = String(latestWeights[rightIdx]);
+      }
+    };
 
     const onMove = (ev) => {
       const dx = ev.clientX - startX;
-      setWeights((prev) => {
-        let next;
-        if (rightIdx === leftIdx + 1) {
-          next = dragAdjacentPaneWeights({
-            weights: prev, paneCount, index: leftIdx, startLeft, pairTotal, dx, minPx: MIN_PANE_PX,
-          });
-        } else {
-          const base = Array.from({ length: paneCount }, (_, k) => (
-            Array.isArray(prev) && Number.isFinite(prev[k]) && prev[k] > 0 ? prev[k] : 1
-          ));
-          if (pairTotal > MIN_PANE_PX * 2 && startLeft > 0 && leftIdx >= 0 && rightIdx < paneCount) {
-            const leftPx = Math.max(MIN_PANE_PX, Math.min(pairTotal - MIN_PANE_PX, startLeft + dx));
-            const pairW = base[leftIdx] + base[rightIdx];
-            base[leftIdx] = pairW * (leftPx / pairTotal);
-            base[rightIdx] = pairW - base[leftIdx];
-          }
-          next = base;
+      const prev = weightsRef.current;
+      let next;
+      if (rightIdx === leftIdx + 1) {
+        next = dragAdjacentPaneWeights({
+          weights: prev, paneCount, index: leftIdx, startLeft, pairTotal, dx, minPx: MIN_PANE_PX,
+        });
+      } else {
+        const base = Array.from({ length: paneCount }, (_, k) => (
+          Array.isArray(prev) && Number.isFinite(prev[k]) && prev[k] > 0 ? prev[k] : 1
+        ));
+        if (pairTotal > MIN_PANE_PX * 2 && startLeft > 0 && leftIdx >= 0 && rightIdx < paneCount) {
+          const leftPx = Math.max(MIN_PANE_PX, Math.min(pairTotal - MIN_PANE_PX, startLeft + dx));
+          const pairW = base[leftIdx] + base[rightIdx];
+          base[leftIdx] = pairW * (leftPx / pairTotal);
+          base[rightIdx] = pairW - base[leftIdx];
         }
-        latestWeights = next;
-        weightsRef.current = next;
-        return next;
-      });
+        next = base;
+      }
+      latestWeights = next;
+      if (!rafId) rafId = requestAnimationFrame(flushFrame);
     };
 
     let finished = false;
     const onUp = () => {
       if (finished) return;
       finished = true;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('pointerup', onUp);
+      window.removeEventListener('blur', onUp);
+      document.documentElement.removeAttribute('data-cgui-resizing');
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       const saved = writePaneWeightsForCount(paneCount, latestWeights);
       weightsRef.current = saved;
       setWeights(saved);
+      try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
     };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
     document.addEventListener('pointerup', onUp);
+    window.addEventListener('blur', onUp);
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
   };

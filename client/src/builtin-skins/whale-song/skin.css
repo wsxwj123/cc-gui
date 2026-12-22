@@ -68,8 +68,7 @@ body[data-cgui-whale-song] [data-cgui="composer"] {
   border: 1px solid rgba(26, 58, 122, 0.20) !important; /* border-l2 #1a3a7a33 */
 }
 body[data-cgui-whale-song] [data-cgui="composer"]:focus-within {
-  border-color: rgba(217, 180, 91, 0.55) !important;
-  box-shadow: 0 0 0 3px rgba(77, 143, 212, 0.18);
+  border-color: rgba(217, 180, 91, 0.48) !important;
 }
 :root[data-theme="dark"] body[data-cgui-whale-song] [data-cgui="composer"],
 :root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-whale-song] [data-cgui="composer"] {
@@ -78,8 +77,7 @@ body[data-cgui-whale-song] [data-cgui="composer"]:focus-within {
 }
 :root[data-theme="dark"] body[data-cgui-whale-song] [data-cgui="composer"]:focus-within,
 :root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-whale-song] [data-cgui="composer"]:focus-within {
-  border-color: rgba(217, 180, 91, 0.45) !important;
-  box-shadow: 0 0 0 3px rgba(138, 180, 222, 0.20);
+  border-color: rgba(217, 180, 91, 0.42) !important;
 }
 
 /* 用户气泡 = 冰蓝(dsh --dsw-specific-bubble 同值) */

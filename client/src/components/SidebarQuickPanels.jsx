@@ -164,10 +164,10 @@ export function SidebarQuickPanelsExpanded({
       data-cgui="panel-dock"
       data-tour="panel-dock"
       data-testid="sidebar-quick-panels"
-      className="shrink-0 px-2.5 pt-2.5 pb-2 border-b border-canvas-deep/60"
+      className="shrink-0 px-2.5 pt-2.5 pb-2.5 border-b border-canvas-deep/55"
     >
-      <div className="flex items-center justify-between gap-2 mb-1.5">
-        <span className="text-[10.5px] font-medium uppercase tracking-wider text-ink-faint font-body select-none">
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <span className="text-[10.5px] font-medium tracking-wide text-ink-faint font-body select-none">
           快捷面板
         </span>
         <button
@@ -204,7 +204,7 @@ export function SidebarQuickPanelsExpanded({
           暂未固定，点“更多”选择最多 4 项
         </div>
       ) : (
-        <div data-testid="quick-panels-grid" className="grid grid-cols-4 gap-1">
+        <div data-testid="quick-panels-grid" className="grid grid-cols-4 gap-1.5">
           {pinned.map((id) => {
             const meta = PANEL_META[id];
             const Icon = PANEL_ICONS[id];
@@ -221,10 +221,8 @@ export function SidebarQuickPanelsExpanded({
                 aria-pressed={active}
                 aria-label={meta.shortLabel}
                 title={panelTooltip(id, isMac, statusInfo)}
-                className={`relative h-12 px-1 rounded-md transition-colors flex flex-col items-center justify-center gap-1 min-w-0 font-body ${
-                  active
-                    ? 'bg-accent-subtle text-accent font-medium'
-                    : 'text-ink-muted hover:text-ink hover:bg-black/5'
+                className={`cgui-quick-tile relative h-[50px] px-1 rounded-md flex flex-col items-center justify-center gap-1 min-w-0 font-body${
+                  active ? ' is-active' : ''
                 }`}
               >
                 <Icon size={15} className="shrink-0" />
@@ -244,7 +242,7 @@ export function SidebarQuickPanelsExpanded({
         align="left"
         gap={6}
         data-testid="quick-panels-popover"
-        className="w-[268px] max-w-[calc(var(--app-w,100vw)-1.5rem)] rounded-panel border border-canvas-deep shadow-popover p-2.5 space-y-2 max-h-[calc(var(--app-h,100dvh)-6rem)] overflow-y-auto"
+        className="w-[228px] max-w-[calc(var(--app-w,100vw)-1.5rem)] rounded-panel border border-canvas-deep shadow-popover p-2.5 space-y-2 max-h-[calc(var(--app-h,100dvh)-6rem)] overflow-y-auto"
       >
         <div>
           <div className="flex items-center justify-between text-[10.5px] text-ink-faint font-body mb-1.5">
@@ -331,7 +329,7 @@ export function SidebarQuickPanelsExpanded({
                       <Icon size={14} className={active ? 'text-accent' : 'text-ink-muted'} />
                       <StatusDotBadge statusInfo={statusInfo} className="-top-0.5 -right-0.5" />
                     </span>
-                    <span className="min-w-0 flex-1 truncate text-[11.5px]">{meta.label}</span>
+                    <span className="min-w-0 flex-1 truncate text-[12px]">{meta.shortLabel}</span>
                     {shortcut && (
                       <span className="shrink-0 text-[10px] font-mono text-ink-faint">
                         {shortcut}
