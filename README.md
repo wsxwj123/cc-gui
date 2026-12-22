@@ -288,7 +288,20 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.491">v0.2.491</a></b>(2026-12-22)· 修复 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.492">v0.2.492</a></b>(2026-12-22)· 修复 1 条</summary>
+
+**修复**
+
+<details><summary>同步内置皮肤渲染与可读性精修至公开版（r279 / r280）</summary>
+
+- 公开版同步合入 5 套内置 T2 皮肤的完整视觉修复：卡片规则收窄至 `button[aria-pressed]` 不再误伤「更多 ▾」按钮、快捷面板网格补充留白消除阴影裁切、用户消息样式收窄至 `.chat-user-bubble` 消除通栏大边框，以及修复 4 套皮肤浅色模式会话标题栏与浮层黑底黑字问题（全部 80 组明暗表面对比度 ≥ 7:1）。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.491</b>(2026-12-22)· 修复 1 条</summary>
 
 **修复**
 
