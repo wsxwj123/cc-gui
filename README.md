@@ -288,7 +288,20 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.493">v0.2.493</a></b>(2026-12-22)· 优化 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.494">v0.2.494</a></b>(2026-12-22)· 修复 1 条</summary>
+
+**修复**
+
+<details><summary>第三方 1M 模型设置显式自动压缩窗口后跌回 200K 修复（r282）</summary>
+
+- 拆分「显式自动压缩窗口（`autoCompactWindow`）」与「模型物理窗口注入（`CLAUDE_CODE_MAX_CONTEXT_TOKENS`）」：第三方非 `claude-` 模型在设置页选定 500K / 1M 等显式压缩窗口时，仍会注入真实物理窗口并按两者取小生效，不再被钳回 200K；同时防止 128K 小窗模型超出物理上限，且常驻进程在含后台任务时切换自动压缩窗口会立即冷启生效。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.493</b>(2026-12-22)· 优化 1 条</summary>
 
 **优化**
 
