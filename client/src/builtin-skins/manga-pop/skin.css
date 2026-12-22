@@ -92,14 +92,14 @@ body[data-cgui-manga-pop] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[
 body[data-cgui-manga-pop] [data-cgui="message-list"] {
   background: transparent !important;
 }
-body[data-cgui-manga-pop] [data-cgui="message-user"] {
+body[data-cgui-manga-pop] [data-cgui="message-user"] .chat-user-bubble {
   background: #fff8cc;
   border: 1.5px solid var(--mg-ink);
   border-radius: 5px;
   box-shadow: 2.5px 2.5px 0 var(--mg-offset);
 }
-:root[data-theme="dark"] body[data-cgui-manga-pop] [data-cgui="message-user"],
-:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-manga-pop] [data-cgui="message-user"] {
+:root[data-theme="dark"] body[data-cgui-manga-pop] [data-cgui="message-user"] .chat-user-bubble,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-manga-pop] [data-cgui="message-user"] .chat-user-bubble {
   background: #24242c;
 }
 body[data-cgui-manga-pop] [data-cgui="composer"] {

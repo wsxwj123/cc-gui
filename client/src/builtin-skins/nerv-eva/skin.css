@@ -108,12 +108,12 @@ body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="session-row"].active 
 body[data-cgui-nerv-eva] [data-cgui="message-list"] {
   background: transparent !important;
 }
-body[data-cgui-nerv-eva] [data-cgui="message-user"] {
+body[data-cgui-nerv-eva] [data-cgui="message-user"] .chat-user-bubble {
   background: #eae5f3;
   border: 1px solid #c2b4dc;
 }
-:root[data-theme="dark"] body[data-cgui-nerv-eva] [data-cgui="message-user"],
-:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-nerv-eva] [data-cgui="message-user"] {
+:root[data-theme="dark"] body[data-cgui-nerv-eva] [data-cgui="message-user"] .chat-user-bubble,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-nerv-eva] [data-cgui="message-user"] .chat-user-bubble {
   background: #221a33;
   border: 1px solid #483270;
 }

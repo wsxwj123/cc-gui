@@ -113,13 +113,13 @@ body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="session-row"].activ
 body[data-cgui-grand-line] [data-cgui="message-list"] {
   background: transparent !important;
 }
-body[data-cgui-grand-line] [data-cgui="message-user"] {
+body[data-cgui-grand-line] [data-cgui="message-user"] .chat-user-bubble {
   background: #ead9b7;
   border: 1.5px solid #b59560;
   box-shadow: 0 2px 0 rgba(44, 29, 20, 0.14);
 }
-:root[data-theme="dark"] body[data-cgui-grand-line] [data-cgui="message-user"],
-:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-grand-line] [data-cgui="message-user"] {
+:root[data-theme="dark"] body[data-cgui-grand-line] [data-cgui="message-user"] .chat-user-bubble,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-grand-line] [data-cgui="message-user"] .chat-user-bubble {
   background: #242d3e;
   border: 1px solid #4d3e28;
 }

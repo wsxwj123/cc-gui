@@ -84,13 +84,13 @@ body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button
 body[data-cgui-ghibli-sky] [data-cgui="message-list"] {
   background: transparent !important;
 }
-body[data-cgui-ghibli-sky] [data-cgui="message-user"] {
+body[data-cgui-ghibli-sky] [data-cgui="message-user"] .chat-user-bubble {
   background: #f3f8ee;
   border: 1.5px solid var(--gh-outline);
   box-shadow: 1.5px 1.5px 0 var(--gh-outline);
 }
-:root[data-theme="dark"] body[data-cgui-ghibli-sky] [data-cgui="message-user"],
-:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] [data-cgui="message-user"] {
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] [data-cgui="message-user"] .chat-user-bubble,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] [data-cgui="message-user"] .chat-user-bubble {
   background: #293654;
 }
 body[data-cgui-ghibli-sky] [data-cgui="composer"] {
