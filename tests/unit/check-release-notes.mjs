@@ -66,6 +66,15 @@ const FIXTURE = `# 更新说明
   eq(noGroup[0].groups, [{ title: '', items: ['直接写条目没有分组标题'] }], 't2: 缺分组标题落进匿名组');
   eq(parseChangelog('## 1.2.3\n- a\n## 1.2.3\n- b\n').length, 1, 't2: 同版本重复只保留首次');
   eq(parseChangelog('## 1.2.3\n\n### 空组\n\n## 1.2.2\n- x\n')[1].groups.length, 1, 't2: 空组被剔除、后续版本照常解析');
+  // r278: 二级缩进子列表并入上一条顶层条目,弹窗与 README 折叠块不丢子项
+  const nested = parseChangelog('## 1.2.4\n\n### 新增\n- **父项**：\n  - 子项 A\n  - 子项 B\n');
+  eq(nested[0].groups[0].items.length, 1, 't2b: 缩进子项并入父条目不拆成孤立项');
+  ok(nested[0].groups[0].items[0].includes('\n  - 子项 A\n  - 子项 B'), 't2b: 保留全部二级缩进子项');
+  // r278: 内容区弹窗水平居中必须沿 offsetParent 累加至根容器 data-cgui-app-root,
+  // 禁止 sum - base(在 mainStageRef 带 relative 时恒为 0 导致弹窗压左)
+  const appSrc = src('client/src/App.jsx');
+  ok(appSrc.includes('data-cgui-app-root'), 't2c: 顶层壳层标记 data-cgui-app-root');
+  ok(!appSrc.includes('Math.round(sum - base)'), 't2c: 禁止用被 offsetParent 抵消的 sum - base 算 --content-left');
 }
 
 // ── t3 生成:产物结构 / 内容哈希跳过 / 孤儿清理 ─────────────────────────────

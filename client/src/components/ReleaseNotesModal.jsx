@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { X, ChevronLeft, ChevronRight } from './Icon.jsx'; // 全仓 lucide 唯一出口(皮肤可替换)
+import { X, ChevronLeft, ChevronRight, Sparkles } from './Icon.jsx'; // 全仓 lucide 唯一出口(皮肤可替换)
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { loadVersionNotes, releaseNotesIndex } from '../utils/releaseNotes.js';
@@ -67,7 +67,7 @@ export function ReleaseNotesModal({ open, initialVersion, initialNotes = null, o
       >
         {/* 头 */}
         <div className="shrink-0 flex items-start gap-3 px-5 py-4 border-b border-canvas-deep">
-          <div className="w-9 h-9 rounded-lg bg-accent/10 flex items-center justify-center shrink-0 text-[18px]">✨</div>
+          <div className="w-9 h-9 rounded-lg bg-accent/10 flex items-center justify-center shrink-0 text-accent"><Sparkles size={18} /></div>
           <div className="flex-1 min-w-0">
             <div className="text-[14px] font-display font-semibold text-ink">
               本次更新 <span className="font-mono text-accent">v{cur.version}</span>

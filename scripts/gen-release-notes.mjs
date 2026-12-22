@@ -28,6 +28,7 @@ const VERSION_HEADING = /^##\s+v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?)\b(.*)$/;
 const DATE_IN_HEADING = /(\d{4}-\d{2}-\d{2})/;
 const GROUP_HEADING = /^###\s+(.*)$/;
 const BULLET = /^[-*]\s+(.*)$/;
+const SUB_BULLET = /^\s+[-*]\s+(.*)$/;
 
 // 语义化版本降序比较(新的排前面)。预发布后缀只参与字符串兜底比较,够用。
 export function compareVersions(a, b) {
@@ -66,11 +67,18 @@ export function parseChangelog(text) {
     const gh = line.match(GROUP_HEADING);
     if (gh) { openGroup(gh[1].trim()); continue; }
     const b = line.match(BULLET);
-    if (!b) continue;
-    const item = b[1].trim();
-    if (!item) continue;
-    if (!group) openGroup(''); // 缺分组标题:条目照收,渲染时不显组名
-    group.items.push(item);
+    if (b) {
+      const item = b[1].trim();
+      if (!item) continue;
+      if (!group) openGroup(''); // 缺分组标题:条目照收,渲染时不显组名
+      group.items.push(item);
+      continue;
+    }
+    const sb = line.match(SUB_BULLET);
+    if (sb && group && group.items.length > 0) {
+      const sub = sb[1].trim();
+      if (sub) group.items[group.items.length - 1] += `\n  - ${sub}`;
+    }
   }
   const seen = new Set();
   return entries
