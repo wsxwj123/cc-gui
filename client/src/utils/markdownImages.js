@@ -38,6 +38,8 @@ export function resolveImageSrc(src, basePath) {
   if (!src) return src;
   const s = String(src).trim();
   if (/^(https?:|data:|blob:)/i.test(s)) return s;
+  // 同源后端图片端点（/api/...）原样保留，不再二次套 /api/files/read?path=/api/... 导致 404
+  if (s.startsWith('/api/') && !s.includes('..')) return s;
   const baseDir = basePath ? String(basePath).replace(/\\/g, '/').replace(/\/[^/]*$/, '') : '';
   // 解码必须**先于**反斜杠归一:react-markdown 会把 URL 里的空格编码成 %20、反斜杠编码成
   // %5C(AI 也常直接给编码后的路径)。顺序反了的话,%5C 解出来的 `\` 绕过归一 → 整条 Windows

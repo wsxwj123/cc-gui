@@ -332,7 +332,7 @@ export function SidebarQuickPanelsExpanded({
                       <Icon size={14} className={active ? 'text-accent' : 'text-ink-muted'} />
                       <StatusDotBadge statusInfo={statusInfo} className="-top-0.5 -right-0.5" />
                     </span>
-                    <span className="min-w-0 flex-1 truncate text-[11.5px]">{meta.shortLabel}</span>
+                    <span className="min-w-0 flex-1 truncate text-[11.5px]">{meta.label}</span>
                     {shortcut && (
                       <span className="shrink-0 text-[10px] font-mono text-ink-faint">
                         {shortcut}
