@@ -39,7 +39,7 @@ export function buildSkinPrompt() {
     '- client.js 为经典脚本(Blob-URL 注入);禁 fetch/XMLHttpRequest/WebSocket/import()/eval/new Function/sendBeacon(静态校验,命中拒载);',
     '  静态校验的口径是防误导入,不防恶意代码;只导入你完全信任的皮肤。',
     '  必须注册卸载器:window.__cguiSkinDispose = () => { /* 还原你的全部改动 */ };',
-    '- a11y.css 放高对比/焦点可见性补丁。',
+    '- a11y.css 放高对比/焦点可见性补丁；写 :focus-visible 规则时务必排除 :not(textarea):not(input)，勿给会话/首页输入框强加额外边框。',
     '',
     '### 应用尺寸变量 --app-h / --app-w(必读)',
     '- --app-h / --app-w 是根容器的官方尺寸变量:App 以 innerHeight/zoom(及 innerWidth/zoom)实时计算的 zoom 不变量 px,大字体档(html style zoom)下仍然正确。',

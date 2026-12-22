@@ -349,6 +349,15 @@ function moreQuickPanelsBtn(page) {
 }
 
 /** 点击左侧栏「更多」展开浮层，再点击浮层内的目标隐藏面板条目 */
+async function selectPaneCount(page, n) {
+  const trigger = topbar(page).locator('[data-testid="pane-count"]').first();
+  await expect(trigger, '顶栏应有紧凑「分屏」选择器按钮').toBeVisible({ timeout: 10_000 });
+  await trigger.click();
+  const opt = page.locator(`[data-testid="pane-count-${n}"]`).first();
+  await expect(opt, `分屏菜单应含 ${n} 屏选项`).toBeVisible({ timeout: 5_000 });
+  await opt.click();
+}
+
 async function openPanelFromMore(page, panelNameRe) {
   const moreBtn = moreQuickPanelsBtn(page);
   await expect(moreBtn, '左侧栏快捷面板应有「更多」按钮').toBeVisible({ timeout: 10_000 });
@@ -542,10 +551,10 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     const morePop = locateMorePanelsPopover(page);
     await expect(morePop).toBeVisible();
 
-    // 已满 4 格时点「内置终端」行的图钉按钮 → 拒绝静默替换并提示，浮层保持打开
-    const termRow = morePop.locator('div, li').filter({ hasText: '内置终端' }).last();
+    // 已满 4 格时点「终端」行的图钉按钮 → 拒绝静默替换并提示，浮层保持打开
+    const termRow = morePop.locator('div, li').filter({ hasText: /^终端/ }).last();
     const termPin = termRow.getByRole('button', { name: /固定|图钉|pin/i }).first();
-    await expect(termPin, '未固定项「内置终端」旁应有图钉按钮').toBeVisible();
+    await expect(termPin, '未固定项「终端」旁应有图钉按钮').toBeVisible();
     await termPin.click();
 
     await expect(morePop, '满 4 格点图钉时浮层应保持打开').toBeVisible();
@@ -575,11 +584,11 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await page.keyboard.press('Escape');
     await expect(page.getByText(/固定常用面板|点.*更多.*固定|暂[无未]固定/).first(), '0 格时应展示单行引导占位').toBeVisible();
 
-    // 重新打开浮层固定「内置终端」「文件浏览器」「工具」「技能」并刷新验证顺序持久化
+    // 重新打开浮层固定「终端」「文件」「工具」「技能」并刷新验证顺序持久化
     await moreBtn.click();
     await expect(morePop).toBeVisible();
-    for (const name of ['内置终端', '文件浏览器', '工具', '技能']) {
-      const row = morePop.locator('div, li').filter({ hasText: name }).last();
+    for (const re of [/^终端/, /^文件/, /^工具/, /^技能/]) {
+      const row = morePop.locator('div, li').filter({ hasText: re }).last();
       await row.getByRole('button', { name: /固定|图钉|pin/i }).first().click();
     }
     await page.keyboard.press('Escape');
@@ -1055,7 +1064,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     expect(Math.abs(filesWidth - 360), `文件浏览器拖宽后应接近 360px（实际 ${filesWidth}px）`).toBeLessThanOrEqual(24);
 
     // 切至「文件审查」并拖宽至约 460px
-    await openPanelFromMore(page, /文件审查|变更审查/);
+    await openPanelFromMore(page, /^审查|文件审查|变更审查/);
     await page.waitForTimeout(250);
 
     const rBox2 = await resizer.boundingBox();
@@ -1088,7 +1097,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await composer.fill(draftText);
 
     // 打开「文件审查」面板并记录侧栏态宽度
-    await openPanelFromMore(page, /文件审查|变更审查/);
+    await openPanelFromMore(page, /^审查|文件审查|变更审查/);
     const expandBtn = page.getByRole('button', { name: /^扩大到主区$/ }).first();
     await expect(expandBtn, '文件审查标题栏应提供「扩大到主区」按钮').toBeVisible({ timeout: 10_000 });
     await expandBtn.click();
@@ -1118,7 +1127,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await page.setViewportSize({ width: 1440, height: 960 });
     await openDesktopApp(page);
 
-    await topbar(page).getByRole('button', { name: /^2\s*屏?$/ }).first().click();
+    await selectPaneCount(page, 2);
     await expect(page.locator('[data-testid="pane"]'), '点击 2 屏后主区应展示 2 个分屏窗格').toHaveCount(2);
 
     await openSeededSession(page, seedA, 0);
@@ -1161,9 +1170,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await page.setViewportSize({ width: 1440, height: 960 });
     await openDesktopApp(page);
 
-    const btn1 = topbar(page).getByRole('button', { name: /^1\s*屏?$/ }).first();
-    const btn3 = topbar(page).getByRole('button', { name: /^3\s*屏?$/ }).first();
-    await btn3.click();
+    await selectPaneCount(page, 3);
     await expect(page.locator('[data-testid="pane"]')).toHaveCount(3);
 
     const getPaneWidths = async () => {
@@ -1204,19 +1211,17 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await page.waitForTimeout(150);
     const remembered = await getPaneWidths();
 
-    await btn1.click();
+    await selectPaneCount(page, 1);
     await expect(page.locator('[data-testid="pane"]')).toHaveCount(1);
-    await btn3.click();
+    await selectPaneCount(page, 3);
     await expect(page.locator('[data-testid="pane"]')).toHaveCount(3);
     const restored = await getPaneWidths();
     expect(Math.abs(restored[0] - remembered[0]), '切回 3 屏应恢复先前记忆的窗格比例').toBeLessThanOrEqual(10);
 
-    // 点击分屏器尾部下拉选择 4 屏，验证展开 4 屏且下拉按钮高亮显示 4 屏
-    const moreSplitBtn = topbar(page).getByRole('button', { name: /更多分屏|4|分屏/ }).last();
-    await moreSplitBtn.click();
-    await page.getByRole('button', { name: /4\s*屏/ }).first().click();
+    // 通过紧凑「分屏」选择器切到 4 屏，验证展开 4 屏且按钮显示「分屏:4」
+    await selectPaneCount(page, 4);
     await expect(page.locator('[data-testid="pane"]'), '选择 4 屏后主区应展示 4 个分屏').toHaveCount(4);
-    await expect(topbar(page), '4 屏态顶栏分屏器尾部应高亮显示 4 屏').toContainText(/4\s*屏/);
+    await expect(topbar(page).locator('[data-testid="pane-count"]'), '4 屏态顶栏分屏按钮应显示分屏:4').toContainText(/分屏:4/);
   });
 
   // ── T13（覆盖 B14） ──
@@ -1226,7 +1231,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await page.setViewportSize({ width: 1360, height: 900 });
     await openDesktopApp(page);
 
-    await topbar(page).getByRole('button', { name: /^3\s*屏?$/ }).first().click();
+    await selectPaneCount(page, 3);
     await expect(page.locator('[data-testid="pane"]')).toHaveCount(3);
 
     const drafts = ['DRAFT-PANE-1', 'DRAFT-PANE-2', 'DRAFT-PANE-3'];
@@ -1559,7 +1564,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await openDesktopApp(page);
     await openSeededSession(page, seed);
 
-    await openPanelFromMore(page, /文件审查|变更审查/);
+    await openPanelFromMore(page, /^审查|文件审查|变更审查/);
 
     // 验证同名文件自动补显最近一级父目录
     await expect(page.getByText(/components.*index\.tsx|index\.tsx.*components/).first(), '同名文件应自动补显父目录 components').toBeVisible({ timeout: 10_000 });

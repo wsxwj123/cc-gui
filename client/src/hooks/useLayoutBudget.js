@@ -39,6 +39,7 @@ function sameBudget(a, b) {
  */
 export function useLayoutBudget({
   stageRef,
+  rightShellRef = null,
   enabled = true,
   rightOpen = false,
   rightPanelId = null,
@@ -95,6 +96,8 @@ export function useLayoutBudget({
     }
 
     const ro = new ResizeObserver((entries) => {
+      // r276: 面板拖拽期间暂停 ResizeObserver 触发 React 重渲染，松手后由 cgui:resize-end 一次同步。
+      if (document.documentElement.hasAttribute('data-cgui-resizing')) return;
       const entry = entries[0];
       const w = entry?.contentRect?.width ?? el.clientWidth;
       const h = entry?.contentRect?.height ?? el.clientHeight;
@@ -102,13 +105,16 @@ export function useLayoutBudget({
       if (raf) cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
         raf = 0;
-        syncWidth();
+        if (!document.documentElement.hasAttribute('data-cgui-resizing')) syncWidth();
       });
     });
+    const onResizeEnd = () => syncWidth();
     ro.observe(el);
+    window.addEventListener('cgui:resize-end', onResizeEnd);
     return () => {
       if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
+      window.removeEventListener('cgui:resize-end', onResizeEnd);
     };
   }, [stageRef, enabled]);
 
@@ -151,6 +157,16 @@ export function useLayoutBudget({
     recentPaneOrder,
   ]);
 
+  useLayoutEffect(() => {
+    const shellEl = rightShellRef?.current;
+    if (!shellEl || document.documentElement.hasAttribute('data-cgui-resizing')) return;
+    if (budget.expanded) {
+      shellEl.style.width = '';
+    } else if (Number.isFinite(budget.rightRenderWidth) && budget.rightRenderWidth > 0) {
+      shellEl.style.width = `${budget.rightRenderWidth}px`;
+    }
+  }, [rightShellRef, budget.expanded, budget.rightRenderWidth]);
+
   const activeDragCleanupRef = useRef(null);
 
   useEffect(() => () => {
@@ -165,51 +181,84 @@ export function useLayoutBudget({
 
     const startX = e.clientX;
     const startW = clampPanelWidth(panelWidthsRef.current[id], getDefaultPanelWidth(id));
+    let zoom = 1;
+    try {
+      const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom'));
+      if (Number.isFinite(z) && z > 0.2) zoom = z;
+    } catch {}
+    const shellEl = rightShellRef?.current || null;
     let latestW = startW;
+    let rafId = 0;
 
+    document.documentElement.setAttribute('data-cgui-resizing', '1');
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
 
+    const flushFrame = () => {
+      rafId = 0;
+      if (shellEl) {
+        shellEl.style.width = `${latestW}px`;
+      } else {
+        setPanelWidths((prev) => {
+          if (prev[id] === latestW) return prev;
+          const next = Object.assign(Object.create(null), prev, { [id]: latestW });
+          panelWidthsRef.current = next;
+          return next;
+        });
+      }
+    };
+
     const onMove = (ev) => {
-      const delta = ev.clientX - startX;
+      const delta = (ev.clientX - startX) / zoom;
       const nextW = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(startW - delta)));
       if (nextW === latestW) return;
       latestW = nextW;
-      setPanelWidths((prev) => {
-        if (prev[id] === nextW) return prev;
-        const next = Object.assign(Object.create(null), prev, { [id]: nextW });
-        panelWidthsRef.current = next;
-        return next;
-      });
+      if (!rafId) rafId = requestAnimationFrame(flushFrame);
     };
 
     let finished = false;
-    const cleanupListeners = () => {
+    const cleanupListeners = (restoreDom = false) => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('pointerup', onUp);
+      window.removeEventListener('blur', onUp);
+      document.documentElement.removeAttribute('data-cgui-resizing');
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      if (activeDragCleanupRef.current === cleanupListeners) {
+      if (restoreDom && shellEl) shellEl.style.width = `${startW}px`;
+      if (activeDragCleanupRef.current === abortCleanup) {
         activeDragCleanupRef.current = null;
       }
+      try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
+    };
+
+    const abortCleanup = () => {
+      if (finished) return;
+      finished = true;
+      cleanupListeners(true);
     };
 
     const onUp = () => {
       if (finished) return;
       finished = true;
-      cleanupListeners();
+      cleanupListeners(false);
+      if (shellEl) shellEl.style.width = `${latestW}px`;
       const toPersist = Object.assign(Object.create(null), panelWidthsRef.current, { [id]: latestW });
       const saved = writePanelWidths(toPersist);
       panelWidthsRef.current = saved;
       setPanelWidths(saved);
     };
 
-    activeDragCleanupRef.current = cleanupListeners;
+    activeDragCleanupRef.current = abortCleanup;
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
     document.addEventListener('pointerup', onUp);
-  }, []);
+    window.addEventListener('blur', onUp);
+  }, [rightShellRef]);
 
   const resetRightPanelWidth = useCallback(() => {
     const id = rightPanelIdRef.current;

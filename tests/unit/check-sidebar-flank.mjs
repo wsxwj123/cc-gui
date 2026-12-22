@@ -52,9 +52,9 @@ console.log('check-sidebar-flank: all passed');
 // r13-p2-17:右侧面板与代码停靠区同样通栏(dsh 式),悬浮圆角卡退役。
 {
   const css = readFileSync(new URL('../../client/src/index.css', import.meta.url), 'utf8');
-  // 版式 C:右面板与最右竖轨共用同一观感块(.panel-flank, .cgui-rail-flank),左缘边界线与侧栏同理归单线分隔条(不再在类内画 border-left)。
-  const pi = css.indexOf('.panel-flank,');
-  assert.ok(pi > 0, 'p2-17: 通栏类定义存在(与竖轨共用观感块)');
+  // r275: 右侧常驻竖轨已移除，.panel-flank 单独承接右面板通栏观感块，左缘边界线归单线分隔条。
+  const pi = css.indexOf('.panel-flank {');
+  assert.ok(pi > 0, 'p2-17: 通栏类定义存在');
   const block = css.slice(pi, css.indexOf('}', pi) + 1);
   assert.doesNotMatch(block, /\n\s*border(?:-(?:right|left|top|bottom))?:\s/, 'p2-17: 类内无边框(边界线归单线分隔条,不再双边框)');
   assert.match(block, /background: color-mix\(in srgb, var\(--glass-thick-bg\) var\(--surface-alpha\), var\(--glass-underlay\)\);/, 'p2-17: 纯色面 token 仍在');
