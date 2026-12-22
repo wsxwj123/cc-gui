@@ -2,7 +2,7 @@
 
 ## 怎么用
 
-1. **打开终端**：顶栏 ⛁ 坞按钮 → 「终端」图标（`data-tour="panel-term"`，或 Cmd/Ctrl+数字直达）。右侧面板停靠打开，自动起一个登录 shell（mac `$SHELL -l`，Windows `cmd.exe`）。
+1. **打开终端**：左侧栏展开态「快捷面板 → 更多」浮层（可钉选到顶部 4 格）或收起态左侧 44px 竖轨 → 「内置终端」图标（`data-tour="panel-term"`，或 `⌘2` / `Ctrl+2` 直达）。右侧面板停靠打开，自动起一个登录 shell（mac `$SHELL -l`，Windows `cmd.exe`）；面板标题栏支持「扩大到主区 / 还原侧栏」且切换形态不卸载 PTY，并支持内存态「锁定当前项目」。
 2. **代码块 ▶ 运行**：AI 回复里的 `bash/sh/shell/zsh/console/terminal/powershell/pwsh/cmd` 代码块，语言条右上角有「▶ 运行」。点击 → **首次必弹确认框**（显示将要执行的命令全文）→ 可勾「本次会话记住，不再询问」→ 执行。终端面板没开时自动打开。
 3. **生命周期**：关面板 / 刷新页面 = **只分离显示**（`term-detach` / ws 断开），shell 与最近 200KiB 输出保留，重新打开面板凭 `resumeToken` 重连回同一进程；只有标签 ✕ 才真正结束该 shell（`term-close`）。shell 自然退出（`exit`）后留只读记录，点「重新连接」发 `term-restart` 在同一标签上开新 shell（新 generation/新 pid）；记录过期时提示新建终端。分离满 6h 过期清理。cc-gui 后端退出时兜底全杀（killAll），不留孤儿 shell。并发上限 4 个存活终端（含分离，不含已退出）。
    `resumeToken` 是 shell 控制凭据，只存在本页 sessionStorage，不进 localStorage / DOM / 日志 / URL；新标签页与复制标签页会丢弃继承的凭据。

@@ -228,10 +228,10 @@ export const shotCardsIn = (page, i) => (i === null ? page : panes(page).nth(i))
 /** 当前窗格输入框(第 i 格里最后一个「输入消息…」框)。 */
 export const inputIn = (page, i) => panes(page).nth(i).getByPlaceholder(/^输入消息/).last();
 
-/** 右侧功能竖轨常驻:点「文件浏览器」(若已展开则跳过避免误关)→ 对名为 fileName 的文件行右键 → 点「添加到上下文」。 */
+/** 左侧快捷面板/收起态竖轨:点「文件浏览器」(若已展开则跳过避免误关)→ 对名为 fileName 的文件行右键 → 点「添加到上下文」。 */
 export async function addFileToContext(page, fileName) {
-  const fb = page.locator('button[title="文件浏览器"]').first();
-  await expect(fb, '右侧功能竖轨里应有「文件浏览器」按钮').toBeVisible({ timeout: 15_000 });
+  const fb = page.locator('button[title^="文件浏览器"]').first();
+  await expect(fb, '侧栏快捷面板里应有「文件浏览器」按钮').toBeVisible({ timeout: 15_000 });
   if ((await fb.getAttribute('aria-pressed')) !== 'true') await fb.click();
   const row = page.getByText(fileName, { exact: true }).first();
   await expect(row, `文件浏览器里应有文件 ${fileName}`).toBeVisible({ timeout: 20_000 });

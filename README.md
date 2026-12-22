@@ -288,13 +288,23 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.486">v0.2.486</a></b>(2026-12-22)· 修复 2 条 · 说明 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.486">v0.2.486</a></b>(2026-12-22)· 新增 1 条 · 修复 3 条 · 说明 1 条</summary>
+
+**新增**
+
+- **版式 C 深度重构与 macOS Overlay 一体化顶栏（r274 / r275）**
 
 **修复**
 
+<details><summary>输入框焦点视觉去黑框（r274 / r275）</summary>
+
+移除鼠标点击输入框时浏览器默认生硬黑色外框，改为外层输入框容器 `:focus-within` 柔和提亮，同时完整保留键盘 Tab 导航的清晰 `:focus-visible` 焦点环。
+
+</details>
+
 <details><summary>Windows 家目录对齐与 WebView2 缩放适配（r272）</summary>
 
-桌面端 Rust 侧统一按平台口径解析用户主目录（Windows 优先读取非空 `USERPROFILE` / `HOMEDRIVE+HOMEPATH`），避免配置了异值或空串 `HOME` 的 Windows 机器与后端路径失配触发窗口凭证门 403；工作区信任弹窗与右下角更新浮层统一改用 `--app-w` / `--app-h` 缩放不变量，防止 WebView2 高缩放下内容撑出视口；同步加固 Windows 进程启动时间 PowerShell 绝对路径与 `-ExecutionPolicy Bypass`、`ProgramFiles` 环境变量大小写回落、电脑操控运行时默认日志落盘 `server.log` 及会话分叉子进程 `windowsHide: true`。
+桌面端 Rust 侧统一按平台口径解析用户主目录（Windows 优先读取非空 `USERPROFILE` / `HOMEDRIVE+HOMEPATH`），避免配置了异值或空串 `HOME` 的 Windows 机器与后端路径失配触发窗口凭证门 403；工作区信任弹窗与更新浮层统一改用 `--app-w` / `--app-h` 缩放不变量，防止 WebView2 高缩放下内容撑出视口；同步加固 Windows 进程启动时间 PowerShell 绝对路径与 `-ExecutionPolicy Bypass`、`ProgramFiles` 环境变量大小写回落、电脑操控运行时默认日志落盘 `server.log` 及会话分叉子进程 `windowsHide: true`。
 
 </details>
 

@@ -11,7 +11,7 @@
 | 裸路径独立行 | `/Users/x/screenshot.png`（整行恰为一个图片路径） | 自动转成 `![](...)`（`embedBareImagePaths`） |
 | 裸 base64 独立行 | 一整行 base64（≥512 字符且 magic bytes 是图片） | 自动转成 data URL 图片（`embedBareBase64Images`） |
 
-绝对路径统一改写成 `/api/files/read?path=...&raw=1`（此前聊天气泡的 `<img src="/Users/...">` 相对页面 origin 解析 → 404 死图）。
+绝对路径统一改写成 `/api/files/read?path=...&raw=1`（此前聊天气泡的 `<img src="/Users/...">` 相对页面 origin 解析 → 404 死图）。同源 `/api/` 路径仅按只读白名单直通（`/api/files/read` 且 `raw=1`、`/api/image/preview`、`/api/backgrounds/`、`/api/provider-avatars/`、`/api/skins/*/asset/*`），并拦截单/双重编码 `..`、`\` 与控制字符；`<img>` 保留 `loading="lazy"`，并配合非贴底阅读时的滚动锚点保护防止视口上方图片异步加载导致内容跳动。
 
 **大小上限**：data URL / 裸 base64 超过 30 万字符（≈225KB 二进制）只显示占位框，不进 DOM（防几 MB 字符串拖垮渲染）。
 
