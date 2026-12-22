@@ -91,7 +91,7 @@
   var onClick = function (e) {
     if (disposed) return;
     var t = e.target && e.target.closest
-      ? e.target.closest('[data-cgui="send-btn"], [data-testid="home-send"], [data-cgui="panel-dock"] button')
+      ? e.target.closest('[data-cgui="send-btn"], [data-testid="home-send"], [data-cgui="panel-dock"] button[aria-pressed]')
       : null;
     if (!t) return;
     var r = t.getBoundingClientRect();

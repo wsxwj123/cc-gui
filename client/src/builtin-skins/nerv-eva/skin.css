@@ -78,13 +78,13 @@ body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="sidebar-search"] {
   border-color: #483270;
   color: #f4eeff;
 }
-body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="panel-dock"] button {
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed] {
   background: #24193b;
   border: 1px solid #4c3578;
   color: #dfd4f5;
   border-radius: 4px;
 }
-body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="panel-dock"] button:hover {
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed]:hover {
   border-color: var(--eva-orange);
   color: #ffffff;
 }
@@ -108,10 +108,24 @@ body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="session-row"].active 
 body[data-cgui-nerv-eva] [data-cgui="message-list"] {
   background: transparent !important;
 }
+body[data-cgui-nerv-eva] [data-cgui="message-user"] {
+  background: #eae5f3;
+  border: 1px solid #c2b4dc;
+}
+:root[data-theme="dark"] body[data-cgui-nerv-eva] [data-cgui="message-user"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-nerv-eva] [data-cgui="message-user"] {
+  background: #221a33;
+  border: 1px solid #483270;
+}
 body[data-cgui-nerv-eva] [data-cgui="composer"] {
+  background: #ffffff;
   border: 1.5px solid var(--eva-orange);
   border-radius: 4px;
   box-shadow: 0 0 18px -8px rgba(255, 107, 0, 0.42);
+}
+:root[data-theme="dark"] body[data-cgui-nerv-eva] [data-cgui="composer"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-nerv-eva] [data-cgui="composer"] {
+  background: #151021;
 }
 body[data-cgui-nerv-eva] [data-cgui="send-btn"] {
   background: var(--eva-orange);

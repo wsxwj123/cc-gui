@@ -81,6 +81,7 @@ for (const slug of SKINS) {
   assert.ok(texts['a11y.css'].includes('.glass-popover'), `${slug} a11y.css 须显式保护 .glass-popover 不透底`);
   assert.equal(/padding-left:\s*\d+px/.test(css), false, `${slug} skin.css 不得硬编码顶栏/容器 padding-left`);
   assert.equal(/\[data-cgui="topbar"\]::after\s*\{[^}]*bottom:\s*-/.test(css), false, `${slug} topbar::after 禁止负 bottom（会被 overflow-hidden 裁切）`);
+  assert.equal(/\[data-cgui="panel-dock"\]\s+button(?!\[aria-pressed)/.test(css), false, `${slug} panel-dock 按钮规则必须限定 button[aria-pressed]，禁止误伤「更多」轻按钮`);
 
   if (DARK_TOPBAR_SKINS.has(slug)) {
     assert.match(css, /\[data-cgui="topbar"\][^{]*\{[^}]*--color-ink-muted:/s, `${slug} 深色顶栏须局部覆写 --color-ink-muted`);

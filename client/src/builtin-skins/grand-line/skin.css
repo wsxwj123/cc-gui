@@ -78,14 +78,15 @@ body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="sidebar-search"] {
   border-color: rgba(200, 141, 34, 0.35);
   color: #f7ebd2;
 }
-body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="panel-dock"] button {
-  background: rgba(60, 40, 28, 0.85);
-  border: 1px solid rgba(200, 141, 34, 0.32);
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed] {
+  background: rgba(60, 40, 28, 0.88);
+  border: 1px solid rgba(200, 141, 34, 0.34);
   color: #edd9b4;
   border-radius: 8px;
-  transition: transform 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  box-shadow: 0 1.5px 0 rgba(18, 11, 8, 0.45);
+  transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }
-body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="panel-dock"] button:hover {
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed]:hover {
   transform: translateY(-1px);
   border-color: var(--gl-gold-bright);
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
@@ -124,17 +125,15 @@ body[data-cgui-grand-line] [data-cgui="message-user"] {
 }
 body[data-cgui-grand-line] [data-cgui="composer"] {
   background: #fcf5e8;
-  border: 2px solid #8e6b38;
+  border: 1.5px solid #8e6b38;
   border-radius: 10px;
-  outline: 1px dashed rgba(184, 41, 30, 0.42);
-  outline-offset: -5px;
-  box-shadow: 0 6px 20px -10px rgba(44, 29, 20, 0.32);
+  box-shadow: inset 0 0 0 1px rgba(200, 141, 34, 0.25), 0 6px 20px -10px rgba(44, 29, 20, 0.32);
 }
 :root[data-theme="dark"] body[data-cgui-grand-line] [data-cgui="composer"],
 :root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-grand-line] [data-cgui="composer"] {
   background: #1a2230;
   border: 1.5px solid #c88d22;
-  outline-color: rgba(232, 175, 60, 0.35);
+  box-shadow: inset 0 0 0 1px rgba(232, 175, 60, 0.22), 0 8px 22px -10px rgba(0, 0, 0, 0.48);
 }
 body[data-cgui-grand-line] [data-cgui="send-btn"] {
   background: #b8291e;
