@@ -153,9 +153,11 @@ body[data-cgui-whale-song] a:active { color: #122b54; }
 :root[data-theme="dark"] body[data-cgui-whale-song] a:active,
 :root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-whale-song] a:active { color: #cdd6ee; }
 
-body[data-cgui-whale-song] :focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
+@layer base {
+  body[data-cgui-whale-song] :focus-visible:not(textarea):not(input) {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
 }
 
 /* 控件微过渡(dsh 0.13s 统一缓动) */

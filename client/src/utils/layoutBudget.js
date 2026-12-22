@@ -1,0 +1,561 @@
+// r275: 13 面板静态元数据、窄窗无损退让与扩大主区互斥引擎、相邻两屏均分与 3 个 localStorage 强校验读写器。
+// 纯函数模块，零 React/DOM 强依赖，Node 单测可直接导入验证。
+import { equalPaneWeights } from './home.js';
+
+export { equalPaneWeights };
+
+export const MIN_COMFORTABLE_PANE_PX = 312;
+export const HYSTERESIS_PX = 20;
+export const OVERLAY_GUTTER_PX = 16;
+export const MIN_OVERLAY_W = 260;
+
+export const MIN_PANEL_WIDTH = 260;
+export const MAX_PANEL_WIDTH = 620;
+export const MAX_PINNED_PANELS = 4;
+
+export const STORAGE_KEY_PINNED_PANELS = 'cgui-pinned-panels';
+export const STORAGE_KEY_PANEL_WIDTHS = 'cgui-panel-widths';
+export const STORAGE_KEY_LEGACY_RIGHT_WIDTH = 'cgui-right-panel-width';
+export const STORAGE_KEY_PANE_WEIGHTS = 'cgui-pane-weights';
+
+// 严格保持 App.jsx PANEL_MAP 原始键序（老快捷键 Cmd/Ctrl+1..9/0 与视觉顺序彻底解耦）
+export const PANEL_MAP_ORDER = Object.freeze([
+  'files',
+  'term',
+  'changes',
+  'monitor',
+  'agents',
+  'usage',
+  'processes',
+  'mcp',
+  'skills',
+  'memory',
+  'image',
+  'market',
+  'settings',
+]);
+
+// 12 个功能面板白名单（硬排除独立底栏入口 settings）
+export const TOOL_PANEL_IDS = Object.freeze(PANEL_MAP_ORDER.filter((id) => id !== 'settings'));
+
+export const DEFAULT_PINNED_PANELS = Object.freeze(['files', 'mcp', 'skills', 'usage']);
+
+export const EXPANDABLE_PANEL_IDS = Object.freeze(['term', 'changes']);
+
+export const PANEL_META = Object.freeze({
+  files: Object.freeze({
+    id: 'files',
+    shortcutKey: '1',
+    shortLabel: '文件',
+    label: '文件浏览器',
+    scope: 'project',
+    defaultWidth: 300,
+    expandable: false,
+  }),
+  term: Object.freeze({
+    id: 'term',
+    shortcutKey: '2',
+    shortLabel: '终端',
+    label: '终端',
+    scope: 'project',
+    defaultWidth: 410,
+    expandable: true,
+  }),
+  changes: Object.freeze({
+    id: 'changes',
+    shortcutKey: '3',
+    shortLabel: '审查',
+    label: '文件审查',
+    scope: 'project',
+    defaultWidth: 430,
+    expandable: true,
+  }),
+  monitor: Object.freeze({
+    id: 'monitor',
+    shortcutKey: '4',
+    shortLabel: '监控',
+    label: 'Subagent 监控',
+    scope: 'project',
+    defaultWidth: 340,
+    expandable: false,
+  }),
+  agents: Object.freeze({
+    id: 'agents',
+    shortcutKey: '5',
+    shortLabel: 'Agent',
+    label: '自定义 Agent（写入 ~/.claude/agents）',
+    scope: 'global',
+    defaultWidth: 340,
+    expandable: false,
+  }),
+  usage: Object.freeze({
+    id: 'usage',
+    shortcutKey: '6',
+    shortLabel: '用量',
+    label: '用量统计',
+    scope: 'global',
+    defaultWidth: 340,
+    expandable: false,
+  }),
+  processes: Object.freeze({
+    id: 'processes',
+    shortcutKey: '7',
+    shortLabel: '进程',
+    label: '进程管理 / 停止',
+    scope: 'global',
+    defaultWidth: 350,
+    expandable: false,
+  }),
+  mcp: Object.freeze({
+    id: 'mcp',
+    shortcutKey: '8',
+    shortLabel: '工具',
+    label: '工具（MCP 服务器 · 插件）',
+    scope: 'project',
+    defaultWidth: 340,
+    expandable: false,
+  }),
+  skills: Object.freeze({
+    id: 'skills',
+    shortcutKey: '9',
+    shortLabel: '技能',
+    label: 'Skill 市场（导入官方技能）',
+    scope: 'global',
+    defaultWidth: 330,
+    expandable: false,
+  }),
+  memory: Object.freeze({
+    id: 'memory',
+    shortcutKey: null,
+    shortLabel: '指令',
+    label: 'CLAUDE.md 指令',
+    scope: 'project',
+    defaultWidth: 360,
+    expandable: false,
+  }),
+  image: Object.freeze({
+    id: 'image',
+    shortcutKey: null,
+    shortLabel: '生图',
+    label: '生图（自定义生图 provider）',
+    scope: 'global',
+    defaultWidth: 380,
+    expandable: false,
+  }),
+  market: Object.freeze({
+    id: 'market',
+    shortcutKey: null,
+    shortLabel: '市场',
+    label: '扩展市场（Skill · 插件 · MCP 浏览与安装）',
+    scope: 'global',
+    defaultWidth: 380,
+    expandable: false,
+  }),
+  settings: Object.freeze({
+    id: 'settings',
+    shortcutKey: '0',
+    shortLabel: '设置',
+    label: '通用',
+    scope: 'global',
+    defaultWidth: 350,
+    expandable: false,
+  }),
+});
+
+const TOOL_PANEL_SET = new Set(TOOL_PANEL_IDS);
+const ALL_PANEL_SET = new Set(PANEL_MAP_ORDER);
+const EXPANDABLE_PANEL_SET = new Set(EXPANDABLE_PANEL_IDS);
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const VALID_PANE_WEIGHT_KEYS = new Set(['2', '3', '4', '5', '6']);
+
+export function isProjectScopedPanel(panelId) {
+  return Boolean(panelId && ALL_PANEL_SET.has(panelId) && PANEL_META[panelId].scope === 'project');
+}
+
+export function canExpandPanelToMain(panelId) {
+  return Boolean(panelId && EXPANDABLE_PANEL_SET.has(panelId));
+}
+
+export function getDefaultPanelWidth(panelId) {
+  if (panelId && ALL_PANEL_SET.has(panelId)) {
+    return PANEL_META[panelId].defaultWidth;
+  }
+  return 340;
+}
+
+export function clampPanelWidth(width, fallback = 340) {
+  const n = typeof width === 'number' ? width : Number(width);
+  if (!Number.isFinite(n)) {
+    const fb = Number.isFinite(fallback) ? fallback : 340;
+    return Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(fb)));
+  }
+  return Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(n)));
+}
+
+export function formatPanelShortcut(panelId, isMac = false) {
+  if (!panelId || !ALL_PANEL_SET.has(panelId)) return '';
+  const key = PANEL_META[panelId].shortcutKey;
+  if (!key) return '';
+  return isMac ? `⌘${key}` : `Ctrl+${key}`;
+}
+
+/**
+ * 确定性选窗规则：
+ * 1. activeTabIndex 必留；
+ * 2. 其次按 recentPaneOrder 最近活跃顺序取有效下标补足至 maxVisiblePanes；
+ * 3. 仍不足则按与 activeTabIndex 距离由近到远补齐（同距优先右侧）；
+ * 4. 最终按原分屏索引升序排序输出，保持左右空间秩序稳定。
+ */
+export function selectVisiblePaneIndices(paneCount, maxVisiblePanes, activeTabIndex = 0, recentPaneOrder = []) {
+  const n = Math.max(1, Math.min(6, Math.floor(Number(paneCount) || 1)));
+  const limit = Math.max(1, Math.min(n, Math.floor(Number(maxVisiblePanes) || 1)));
+  if (limit >= n) {
+    return Array.from({ length: n }, (_, i) => i);
+  }
+  const active = Math.max(0, Math.min(n - 1, Math.floor(Number(activeTabIndex) || 0)));
+  const picked = new Set([active]);
+
+  if (Array.isArray(recentPaneOrder)) {
+    for (const rawIdx of recentPaneOrder) {
+      if (picked.size >= limit) break;
+      if (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < n && !picked.has(rawIdx)) {
+        picked.add(rawIdx);
+      }
+    }
+  }
+
+  if (picked.size < limit) {
+    const rest = [];
+    for (let i = 0; i < n; i += 1) {
+      if (!picked.has(i)) rest.push(i);
+    }
+    rest.sort((a, b) => {
+      const distA = Math.abs(a - active);
+      const distB = Math.abs(b - active);
+      if (distA !== distB) return distA - distB;
+      // 同距优先右侧
+      if (a > active && b < active) return -1;
+      if (b > active && a < active) return 1;
+      return a - b;
+    });
+    for (const idx of rest) {
+      if (picked.size >= limit) break;
+      picked.add(idx);
+    }
+  }
+
+  return [...picked].sort((a, b) => a - b);
+}
+
+/**
+ * 窄窗无损退让与扩大主区互斥核心计算纯函数（方案 §4.1）。
+ */
+export function computeLayoutBudget({
+  stageWidth = 0,
+  rightOpen = false,
+  rightPanelId = null,
+  rightWidth,
+  panelExpandedToMain = false,
+  paneCount = 1,
+  activeTabIndex = 0,
+  recentPaneOrder = [],
+  prevRightOverlay = false,
+  prevFoldedTabs = false,
+  prevMaxVisiblePanes = null,
+} = {}) {
+  const stageW = Number.isFinite(stageWidth) && stageWidth > 0 ? stageWidth : 0;
+  const nPanes = Math.max(1, Math.min(6, Math.floor(Number(paneCount) || 1)));
+  const activeIdx = Math.max(0, Math.min(nPanes - 1, Math.floor(Number(activeTabIndex) || 0)));
+  const fallbackPanelW = getDefaultPanelWidth(rightPanelId);
+  const panelW = clampPanelWidth(rightWidth, fallbackPanelW);
+
+  // 规则 1：扩大主区与窄窗浮动/折叠严格互斥（仅支持 term / changes）
+  if (rightOpen && panelExpandedToMain && canExpandPanelToMain(rightPanelId)) {
+    return {
+      expanded: true,
+      rightOverlay: false,
+      foldedTabs: false,
+      maxVisiblePanes: 0,
+      visiblePaneIndices: [],
+      rightRenderWidth: stageW > 0 ? stageW : panelW,
+    };
+  }
+
+  // 尚未拿到有效容器宽时的首帧保守兜底（不误触发浮动与折叠）
+  if (stageW <= 0) {
+    return {
+      expanded: false,
+      rightOverlay: false,
+      foldedTabs: false,
+      maxVisiblePanes: nPanes,
+      visiblePaneIndices: Array.from({ length: nPanes }, (_, i) => i),
+      rightRenderWidth: panelW,
+    };
+  }
+
+  // 规则 2：停靠 ↔ 浮动覆盖层（20px 滞回带宽 + 浮动层宽上限钳制）
+  const need = nPanes * MIN_COMFORTABLE_PANE_PX;
+  let rightOverlay = false;
+  let rightRenderWidth = panelW;
+  if (rightOpen) {
+    const chatIfDocked = stageW - (panelW + 1);
+    rightOverlay = prevRightOverlay
+      ? chatIfDocked < need + HYSTERESIS_PX
+      : chatIfDocked < need;
+    if (rightOverlay) {
+      rightRenderWidth = Math.min(panelW, Math.max(MIN_OVERLAY_W, stageW - OVERLAY_GUTTER_PX));
+    }
+  }
+
+  // 规则 3：聊天区并发分屏数（20px 滞回防抖 + 确定性选窗）
+  const chatAvail = stageW - (rightOpen && !rightOverlay ? (panelW + 1) : 0);
+  const rawMax = Math.max(1, Math.floor(Math.max(0, chatAvail) / MIN_COMFORTABLE_PANE_PX));
+  let maxVisiblePanes = rawMax;
+  const prevMax = Number.isInteger(prevMaxVisiblePanes) && prevMaxVisiblePanes >= 1
+    ? prevMaxVisiblePanes
+    : null;
+  if (prevFoldedTabs && prevMax !== null && rawMax > prevMax) {
+    let allowed = prevMax;
+    while (allowed < rawMax && chatAvail >= (allowed + 1) * MIN_COMFORTABLE_PANE_PX + HYSTERESIS_PX) {
+      allowed += 1;
+    }
+    maxVisiblePanes = allowed;
+  }
+  maxVisiblePanes = Math.min(nPanes, Math.max(1, maxVisiblePanes));
+
+  const foldedTabs = nPanes > maxVisiblePanes;
+  const visiblePaneIndices = selectVisiblePaneIndices(nPanes, maxVisiblePanes, activeIdx, recentPaneOrder);
+
+  return {
+    expanded: false,
+    rightOverlay,
+    foldedTabs,
+    maxVisiblePanes,
+    visiblePaneIndices,
+    rightRenderWidth,
+  };
+}
+
+/**
+ * 双击分隔线仅均分相邻两屏（leftIdx 与 leftIdx + 1），其余第 3+ 屏权重纹丝不动。
+ * 不修改原数组，返回新数组副本。
+ */
+export function equalizeAdjacentPaneWeights(weights, leftIdx) {
+  if (!Array.isArray(weights)) return [];
+  const next = [...weights];
+  if (weights.length < 2 || !Number.isInteger(leftIdx) || leftIdx < 0 || leftIdx >= weights.length - 1) {
+    return next;
+  }
+  const leftVal = typeof next[leftIdx] === 'number' && Number.isFinite(next[leftIdx]) && next[leftIdx] > 0
+    ? next[leftIdx]
+    : 1;
+  const rightVal = typeof next[leftIdx + 1] === 'number' && Number.isFinite(next[leftIdx + 1]) && next[leftIdx + 1] > 0
+    ? next[leftIdx + 1]
+    : 1;
+  const half = (leftVal + rightVal) / 2;
+  next[leftIdx] = half;
+  next[leftIdx + 1] = half;
+  return next;
+}
+
+function resolveStorage(storage) {
+  if (storage !== undefined) return storage;
+  try {
+    return typeof globalThis !== 'undefined' && globalThis.localStorage ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function isPlainObject(val) {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * 强校验 cgui-pinned-panels：
+ * 仅接受数组 → 按 12 个功能面板白名单 TOOL_PANEL_IDS 过滤（硬排除 settings/未知值）→ 去重 → 截断 ≤ 4。
+ * 异常（非数组）回退 DEFAULT_PINNED_PANELS；合法空数组 [] 原样保留（0 格模式）。
+ */
+export function sanitizePinnedPanels(raw) {
+  if (!Array.isArray(raw)) return [...DEFAULT_PINNED_PANELS];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    if (!TOOL_PANEL_SET.has(item) || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+    if (out.length >= MAX_PINNED_PANELS) break;
+  }
+  return out;
+}
+
+export function readPinnedPanels(storage) {
+  const store = resolveStorage(storage);
+  if (!store) return [...DEFAULT_PINNED_PANELS];
+  try {
+    const rawStr = store.getItem(STORAGE_KEY_PINNED_PANELS);
+    if (rawStr == null) return [...DEFAULT_PINNED_PANELS];
+    const parsed = JSON.parse(rawStr);
+    return sanitizePinnedPanels(parsed);
+  } catch {
+    return [...DEFAULT_PINNED_PANELS];
+  }
+}
+
+export function writePinnedPanels(panels, storage) {
+  const clean = sanitizePinnedPanels(panels);
+  const store = resolveStorage(storage);
+  if (store) {
+    try {
+      store.setItem(STORAGE_KEY_PINNED_PANELS, JSON.stringify(clean));
+    } catch {
+      // 忽略无痕/配额异常
+    }
+  }
+  return clean;
+}
+
+/**
+ * 强校验 cgui-panel-widths：
+ * 写入 Object.create(null)，硬丢弃 __proto__/constructor/prototype；
+ * 仅接受 PANEL_META 白名单键且值为有限数字，clamp 至 [260, 620]。
+ */
+export function sanitizePanelWidths(raw) {
+  const out = Object.create(null);
+  if (!isPlainObject(raw)) return out;
+  for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_KEYS.has(key) || !ALL_PANEL_SET.has(key)) continue;
+    const val = raw[key];
+    if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+    out[key] = clampPanelWidth(val);
+  }
+  return out;
+}
+
+function parseLegacyRightWidth(rawStr) {
+  if (rawStr == null || String(rawStr).trim() === '') return null;
+  const n = Number(rawStr);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return clampPanelWidth(n);
+}
+
+/**
+ * 读取各面板独立记忆宽度；首次为空（未存过 cgui-panel-widths）时读取旧单键 cgui-right-panel-width
+ * 并 clamp 至 [260, 620] 作为兼容基线。
+ */
+export function readPanelWidths(storage) {
+  const store = resolveStorage(storage);
+  if (!store) return Object.create(null);
+  try {
+    const rawStr = store.getItem(STORAGE_KEY_PANEL_WIDTHS);
+    if (rawStr != null) {
+      const parsed = JSON.parse(rawStr);
+      const clean = sanitizePanelWidths(parsed);
+      if (Object.keys(clean).length > 0 || (isPlainObject(parsed) && Object.keys(parsed).length === 0)) {
+        return clean;
+      }
+    }
+  } catch {
+    // 损坏 JSON 继续尝试回落旧单键
+  }
+
+  const out = Object.create(null);
+  try {
+    const legacy = parseLegacyRightWidth(store.getItem(STORAGE_KEY_LEGACY_RIGHT_WIDTH));
+    if (legacy !== null) {
+      for (const id of PANEL_MAP_ORDER) {
+        out[id] = legacy;
+      }
+    }
+  } catch {
+    // 忽略读取异常
+  }
+  return out;
+}
+
+export function writePanelWidths(widths, storage) {
+  const clean = sanitizePanelWidths(widths);
+  const store = resolveStorage(storage);
+  if (store) {
+    try {
+      store.setItem(STORAGE_KEY_PANEL_WIDTHS, JSON.stringify(clean));
+    } catch {
+      // 忽略无痕/配额异常
+    }
+  }
+  return clean;
+}
+
+/**
+ * 强校验 cgui-pane-weights：
+ * 过滤原型污染键 → 仅接受 '2'..'6' → 长度严格等于 Number(k)、每项有限且 > 0.05、总和 > 0 → 按 paneCount / sum 归一化。
+ */
+export function sanitizePaneWeightsMap(raw) {
+  const out = Object.create(null);
+  if (!isPlainObject(raw)) return out;
+  for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_KEYS.has(key) || !VALID_PANE_WEIGHT_KEYS.has(key)) continue;
+    const expectedLen = Number(key);
+    const arr = raw[key];
+    if (!Array.isArray(arr) || arr.length !== expectedLen) continue;
+    let sum = 0;
+    let valid = true;
+    for (let i = 0; i < expectedLen; i += 1) {
+      const v = arr[i];
+      if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0.05) {
+        valid = false;
+        break;
+      }
+      sum += v;
+    }
+    if (!valid || !Number.isFinite(sum) || sum <= 0) continue;
+    out[key] = arr.map((v) => (v * expectedLen) / sum);
+  }
+  return out;
+}
+
+export function readPaneWeightsMap(storage) {
+  const store = resolveStorage(storage);
+  if (!store) return Object.create(null);
+  try {
+    const rawStr = store.getItem(STORAGE_KEY_PANE_WEIGHTS);
+    if (rawStr == null) return Object.create(null);
+    return sanitizePaneWeightsMap(JSON.parse(rawStr));
+  } catch {
+    return Object.create(null);
+  }
+}
+
+export function readPaneWeightsForCount(paneCount, storage) {
+  const n = Math.max(1, Math.min(6, Math.floor(Number(paneCount) || 1)));
+  if (n <= 1) return equalPaneWeights(1);
+  const map = readPaneWeightsMap(storage);
+  const key = String(n);
+  return Array.isArray(map[key]) ? [...map[key]] : equalPaneWeights(n);
+}
+
+export function writePaneWeightsMap(map, storage) {
+  const clean = sanitizePaneWeightsMap(map);
+  const store = resolveStorage(storage);
+  if (store) {
+    try {
+      store.setItem(STORAGE_KEY_PANE_WEIGHTS, JSON.stringify(clean));
+    } catch {
+      // 忽略无痕/配额异常
+    }
+  }
+  return clean;
+}
+
+export function writePaneWeightsForCount(paneCount, weights, storage) {
+  const n = Math.max(1, Math.min(6, Math.floor(Number(paneCount) || 1)));
+  if (n <= 1) return equalPaneWeights(1);
+  const key = String(n);
+  const nextMap = readPaneWeightsMap(storage);
+  nextMap[key] = weights;
+  const saved = writePaneWeightsMap(nextMap, storage);
+  return Array.isArray(saved[key]) ? [...saved[key]] : equalPaneWeights(n);
+}

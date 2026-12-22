@@ -1627,11 +1627,15 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   color: #ffffff;
 }
 
-/* ── Focus rings ────────────────────────────────────────────── */
-:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-  border-radius: var(--radius-sm);
+/* ── Focus rings ──────────────────────────────────────────────
+ * 放入 @layer base: 保留键盘 Tab 导航焦点环,同时允许 @layer utilities 中的
+ * focus:outline-none(如首页与会话输入框)正常生效,不出现黑色焦点外框(r274/r275)。 */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+    border-radius: var(--radius-sm);
+  }
 }
 
 /* ════════════════════════════════════════════════════════════════
