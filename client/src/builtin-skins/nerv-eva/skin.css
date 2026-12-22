@@ -1,0 +1,136 @@
+/* 初号机 · MAGI 指挥台（T2 内置皮肤）
+ * 作用域：body[data-cgui-nerv-eva]；卸载删属性即 100% 恢复默认。 */
+body[data-cgui-nerv-eva] {
+  --eva-orange: #ff6b00;
+  --eva-purple: #6d28d9;
+  --eva-green: #39ff14;
+  --eva-grid: rgba(109, 40, 217, 0.08);
+}
+:root[data-theme="dark"] body[data-cgui-nerv-eva],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-nerv-eva] {
+  --eva-grid: rgba(255, 107, 0, 0.08);
+  --color-on-accent: #120c08;
+}
+
+/* 战术微网格画布 */
+body[data-cgui-nerv-eva] #root {
+  background-color: var(--color-canvas);
+  background-image:
+    radial-gradient(circle at 82% 18%, rgba(124, 58, 237, 0.14), transparent 46%),
+    linear-gradient(to right, var(--eva-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--eva-grid) 1px, transparent 1px);
+  background-size: 100% 100%, 30px 30px, 30px 30px;
+}
+
+/* 顶栏 + 缓慢巡航黑橙警戒隔离带 */
+body[data-cgui-nerv-eva] [data-cgui="topbar"],
+body[data-cgui-nerv-eva] [data-cgui="topbar-mobile"] {
+  background: #161024 !important;
+  color: #ff7a1a;
+  --color-ink: #f4eeff;
+  --color-ink-soft: #e2d8f5;
+  --color-ink-muted: #b8a5db;
+  --color-ink-faint: #9580be;
+  border-bottom: 1px solid #483070;
+  position: relative;
+}
+body[data-cgui-nerv-eva] [data-cgui="topbar"]::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: repeating-linear-gradient(-45deg, #ff6b00 0 10px, #120d1c 10px 20px);
+  background-size: 28px 28px;
+  animation: cgui-eva-hazard 8s linear infinite;
+  pointer-events: none;
+}
+@keyframes cgui-eva-hazard {
+  from { background-position: 0 0; }
+  to { background-position: 56px 0; }
+}
+body[data-cgui-nerv-eva] [data-cgui="topbar"] button,
+body[data-cgui-nerv-eva] [data-cgui="topbar"] span {
+  color: #e2d8f5;
+}
+body[data-cgui-nerv-eva] [data-cgui="topbar"] button:hover {
+  background: rgba(255, 107, 0, 0.18);
+  color: #ff9c4a;
+}
+
+/* 初号机紫侧栏 */
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] {
+  background: #1a122a !important;
+  color: #f4eeff;
+  --color-ink: #f4eeff;
+  --color-ink-soft: #dfd4f5;
+  --color-ink-muted: #b8a5db;
+  --color-ink-faint: #9580be;
+  --color-ink-ghost: #5a4483;
+  --color-canvas-warm: rgba(255, 107, 0, 0.16);
+  --color-canvas-deep: rgba(124, 58, 237, 0.28);
+  --cgui-surface-elevated: #24193b;
+  border-right: 1px solid #3f2b63;
+}
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="sidebar-search"] {
+  background: #110b1c;
+  border-color: #483270;
+  color: #f4eeff;
+}
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="panel-dock"] button {
+  background: #24193b;
+  border: 1px solid #4c3578;
+  color: #dfd4f5;
+  border-radius: 4px;
+}
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="panel-dock"] button:hover {
+  border-color: var(--eva-orange);
+  color: #ffffff;
+}
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"] {
+  background: var(--eva-orange);
+  border-color: var(--eva-green);
+  color: #120c08;
+  font-weight: 700;
+}
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="project-row"],
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="session-row"],
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="settings-btn"] {
+  color: #d6c8ed;
+}
+body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="session-row"].active {
+  background: rgba(255, 107, 0, 0.22);
+  color: #ffffff;
+}
+
+/* 消息与战术输入框 */
+body[data-cgui-nerv-eva] [data-cgui="message-list"] {
+  background: transparent !important;
+}
+body[data-cgui-nerv-eva] [data-cgui="composer"] {
+  border: 1.5px solid var(--eva-orange);
+  border-radius: 4px;
+  box-shadow: 0 0 18px -8px rgba(255, 107, 0, 0.42);
+}
+body[data-cgui-nerv-eva] [data-cgui="send-btn"] {
+  background: var(--eva-orange);
+  color: #120c08;
+  border-radius: 4px;
+  box-shadow: 0 0 12px rgba(255, 107, 0, 0.42);
+}
+body[data-cgui-nerv-eva] [data-cgui="home-greeting"] {
+  font-family: var(--font-mono);
+  letter-spacing: 0.04em;
+}
+
+/* 蜂巢能量波纹 Canvas */
+.cgui-eva-fx-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+@media (prefers-reduced-motion: reduce) {
+  body[data-cgui-nerv-eva] [data-cgui="topbar"]::after { animation: none; }
+}

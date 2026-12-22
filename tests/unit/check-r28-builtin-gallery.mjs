@@ -4,8 +4,8 @@
 // mock fetch 服务端列表为空,内置皮肤仍激活;未知 id 仍清)、t4 SkinPanel 区块源码哨兵。
 // 依赖:vite-raw-hooks(node 加载 ?raw)+ 最小 DOM/localStorage/fetch 假身(行为级跑通
 // reconcile → activateSkin → applySkinDom → loadT2 全链,不碰真浏览器)。
-// 前置:client/src/builtin-skins/{miku,xp,whale-song}/ 四件套已落地(移植代理产出);
-// 未落地时 t1 即红 —— 这正是「三套齐全」哨兵的职责。
+// 前置:client/src/builtin-skins/{grand-line,nerv-eva,black-myth,ghibli-sky,manga-pop}/ 四件套已落地；
+// 未落地时 t1 即红 —— 这正是「五套齐全」哨兵的职责。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -41,12 +41,12 @@ const {
   BUILTIN_SKINS, getSkinState, reconcileSkinOnBoot, deactivateSkin,
 } = await import('../../client/src/utils/skins.js');
 
-// t1 registry 形状:三套齐全、id 带 builtin- 前缀、manifest tier:2、三件套文本齐
+// t1 registry 形状:5 套世界观皮肤齐全、id 带 builtin- 前缀、manifest tier:2、三件套文本齐
 {
-  assert.equal(BUILTIN_GALLERY.length, 3, 't1: gallery 三套齐全(哨兵锚)');
+  assert.equal(BUILTIN_GALLERY.length, 5, 't1: gallery 五套齐全(哨兵锚)');
   assert.deepEqual(
     BUILTIN_GALLERY.map((s) => s.id),
-    ['builtin-miku', 'builtin-xp', 'builtin-whale-song'],
+    ['builtin-grand-line', 'builtin-nerv-eva', 'builtin-black-myth', 'builtin-ghibli-sky', 'builtin-manga-pop'],
     't1: id 清单与 builtin- 前缀',
   );
   for (const row of BUILTIN_GALLERY) {
@@ -67,7 +67,7 @@ const {
 
 // t2 BUILTIN_SKINS 接线:registry 自注册,数组内容 = gallery(引用同一批 row 对象)
 {
-  assert.equal(BUILTIN_SKINS.length, 3, 't2: BUILTIN_SKINS 已由 registry 填充(哨兵锚)');
+  assert.equal(BUILTIN_SKINS.length, 5, 't2: BUILTIN_SKINS 已由 registry 填充(哨兵锚)');
   for (const row of BUILTIN_GALLERY) {
     assert.ok(BUILTIN_SKINS.includes(row), `t2: BUILTIN_SKINS 含 ${row.id}(同引用)`);
   }
@@ -78,10 +78,10 @@ const {
   localStorage.setItem('cgui-dev-skins', '1'); // T2 总开关开(T1 激活不依赖它,T2 装载依赖)
   // ① 内置 id 仍激活(不被误判成失效皮肤清掉),T2 三件套走本地 t2Texts 装载
   deactivateSkin();
-  localStorage.setItem('cgui-skin-id', 'builtin-miku');
+  localStorage.setItem('cgui-skin-id', 'builtin-grand-line');
   await reconcileSkinOnBoot();
-  assert.equal(getSkinState().id, 'builtin-miku', 't3①: 服务端列表为空,内置皮肤仍激活(哨兵锚)');
-  assert.equal(localStorage.getItem('cgui-skin-id'), 'builtin-miku', 't3①: 激活态未清');
+  assert.equal(getSkinState().id, 'builtin-grand-line', 't3①: 服务端列表为空,内置皮肤仍激活(哨兵锚)');
+  assert.equal(localStorage.getItem('cgui-skin-id'), 'builtin-grand-line', 't3①: 激活态未清');
   assert.ok(getSkinState().t2, 't3①: T2 经 t2Texts 本地装载(不过资源端点)');
   // ② 未注册的 builtin- id(gallery 查无)→ 照常清
   deactivateSkin();

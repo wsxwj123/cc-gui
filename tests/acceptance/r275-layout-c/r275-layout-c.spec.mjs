@@ -541,8 +541,8 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await expect(morePop, '退出组字态后按 Esc 应关闭「更多」浮层').toBeHidden();
   });
 
-  // ── T04（覆盖 B05） ──
-  test('T04 [B05] 满 4 格拒静默替换并提示、1-3 格等宽留空、0 格单行占位、刷新持久化与快捷键解耦', async ({ page }) => {
+  // ── T04（覆盖 B05 + r277 快捷面板不限 4 格） ──
+  test('T04 [B05] 点图钉动态追加(突破4格)、1-3 格等宽留空、0 格单行占位、刷新持久化与快捷键解耦', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 960 });
     await openDesktopApp(page);
 
@@ -551,21 +551,23 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     const morePop = locateMorePanelsPopover(page);
     await expect(morePop).toBeVisible();
 
-    // 已满 4 格时点「终端」行的图钉按钮 → 拒绝静默替换并提示，浮层保持打开
-    const termRow = morePop.locator('div, li').filter({ hasText: /^终端/ }).last();
-    const termPin = termRow.getByRole('button', { name: /固定|图钉|pin/i }).first();
-    await expect(termPin, '未固定项「终端」旁应有图钉按钮').toBeVisible();
-    await termPin.click();
-
-    await expect(morePop, '满 4 格点图钉时浮层应保持打开').toBeVisible();
-    await expect(morePop, '满 4 格点图钉应给出明确满额提示').toContainText(/已满|最多|先取消|4/);
-
-    // 取消 1 格（例如「用量」）并验证剩余 3 格维持 4 列等宽（测量前 3 格宽度差 <= 0.5px）
+    // 默认 4 格时把剩余 8 项全部固定 → 验证可直达 12/12 全固定并展示「全部 12 项已固定」提示，再取消 1 项验证恢复可固定
+    const pinButtons = morePop.locator('[data-testid^="pin-panel-"]');
+    while ((await pinButtons.count()) > 0) {
+      await pinButtons.first().click();
+    }
+    await expect(morePop, '连续固定到 12 项后浮层应保持打开').toBeVisible();
+    await expect(morePop.locator('[data-testid="quick-panels-all-pinned"]'), '全部 12 项固定后应展示引导取消固定提示').toBeVisible();
     const unpinBtns = morePop.getByRole('button', { name: /取消固定|移除|×/ });
-    const initialPinnedCount = await unpinBtns.count();
-    expect(initialPinnedCount, '浮层顶部应展示 4 个可取消固定项').toBe(4);
-    await unpinBtns.last().click();
+    expect(await unpinBtns.count(), '顶部已固定项应增至全部 12 项').toBe(12);
+    await expect(page.locator('[data-testid="quick-panels-grid"] [data-testid^="quick-panel-"]'), '快捷宫格应完整展示全部 12 格').toHaveCount(12);
+
+    // 取消 9 格至剩余 3 格（保留前 3 项「文件」「工具」「技能」），验证维持 4 列等宽（测量前 3 格宽度差 <= 0.5px）
+    for (let i = 0; i < 9; i++) {
+      await unpinBtns.last().click();
+    }
     await expect(morePop, '取消固定期间浮层应保持打开').toBeVisible();
+    expect(await unpinBtns.count(), '取消 9 项后应剩 3 项').toBe(3);
 
     // 测量顶部快捷宫格 3 格宽度应相等且未拉宽占满 4 列
     const fileQuick = page.getByRole('button', { name: /文件/ }).first();
@@ -584,10 +586,10 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await page.keyboard.press('Escape');
     await expect(page.getByText(/固定常用面板|点.*更多.*固定|暂[无未]固定/).first(), '0 格时应展示单行引导占位').toBeVisible();
 
-    // 重新打开浮层固定「终端」「文件」「工具」「技能」并刷新验证顺序持久化
+    // 重新打开浮层固定 5 项（「终端」「文件」「工具」「技能」「用量」）并刷新验证 5 项顺序完整持久化
     await moreBtn.click();
     await expect(morePop).toBeVisible();
-    for (const re of [/^终端/, /^文件/, /^工具/, /^技能/]) {
+    for (const re of [/^终端/, /^文件/, /^工具/, /^技能/, /^用量/]) {
       const row = morePop.locator('div, li').filter({ hasText: re }).last();
       await row.getByRole('button', { name: /固定|图钉|pin/i }).first().click();
     }
@@ -597,7 +599,8 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await expect(topbar(page)).toBeVisible({ timeout: 20_000 });
     await dismissTransientDialogs(page);
 
-    // 校验刷新后自定义第 1 格仍为「终端/内置终端」
+    // 校验刷新后自定义 5 格完整保留且第 1 格仍为「终端」
+    await expect(page.locator('[data-testid="quick-panels-grid"] [data-testid^="quick-panel-"]'), '刷新后 5 个快捷面板应完整持久化').toHaveCount(5);
     const firstQuick = page.getByRole('button', { name: /终端/ }).first();
     await expect(firstQuick, '刷新后自定义固定的内置终端格应持久化').toBeVisible();
 
@@ -1707,9 +1710,9 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
       await checkPopoverOpaque(String(mode));
     }
 
-    // 尝试切换内置皮肤（如初音未来 / Windows XP / 鲸歌）并校验卸载恢复
+    // 尝试切换内置皮肤（伟大航路 / 初号机 / 玄墨金漆 / 夏日云海 / 热血漫画）并校验卸载恢复
     await themeBtn(page).click();
-    for (const skinName of ['初音未来', 'Windows XP', '鲸歌']) {
+    for (const skinName of ['伟大航路', '初号机', '玄墨金漆', '夏日云海', '热血漫画']) {
       const tPop = locateThemePopover(page);
       await expect(tPop).toBeVisible();
       const skinBtn = tPop.getByRole('button', { name: new RegExp(skinName) }).first();

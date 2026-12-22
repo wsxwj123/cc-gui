@@ -152,13 +152,15 @@ caseTest('G8 回复进行中切到别的会话:排着的消息照常在这一轮
 caseTest('G9 回复进行中切模型:正在跑的这一轮不受影响(仍用原模型),排着的消息按新模型处理', async (page, ctx) => {
   const q1 = 'G9 排着的';
   await ui.openCtxSession(page, ctx);
-  const btn = page.locator('header[data-cgui="topbar"] [data-cgui="model-selector"] button[title^="模型:"]').first();
+  const btn = page.locator('[data-testid="pane"] [data-cgui="model-selector"][data-tour="model-selector"] button[title^="模型:"]').first();
   const cur = ((await btn.getAttribute('title')) || '').replace(/^模型:\s*/, '').split('（')[0].trim();
   const target = cur === 'haiku' ? 'Sonnet (alias)' : 'Haiku (alias)';
   await startFirst(page, 'G9 首条 SLOW6');
   await enqueueAll(page, [q1]);
   await btn.click();
-  await page.getByRole('button').filter({ hasText: target }).first().click();
+  const popover = page.locator('.glass-popover').filter({ hasText: '选择模型' }).last();
+  await expect(popover, '点击模型按钮后应弹出「选择模型」菜单').toBeVisible({ timeout: 10_000 });
+  await popover.getByRole('button').filter({ hasText: target }).first().click();
   await settle(page, ctx);
   const turns = turnLog(ctx.workspaceName);
   expect(turns.length, '两轮(首条、排着的)').toBe(2);

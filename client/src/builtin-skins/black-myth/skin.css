@@ -1,0 +1,105 @@
+/* 玄墨金漆 · 东方神话（T2 内置皮肤）
+ * 作用域：body[data-cgui-black-myth]；卸载删属性即 100% 恢复默认。 */
+body[data-cgui-black-myth] {
+  --bm-gold: #b58a34;
+  --bm-gold-glow: rgba(181, 138, 52, 0.14);
+}
+:root[data-theme="dark"] body[data-cgui-black-myth],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-black-myth] {
+  --bm-gold: #d9a441;
+  --bm-gold-glow: rgba(217, 164, 65, 0.16);
+}
+
+body[data-cgui-black-myth] #root {
+  background-color: var(--color-canvas);
+  background-image: radial-gradient(ellipse at 50% 0%, var(--bm-gold-glow), transparent 62%);
+}
+
+/* 漆黑顶栏 + 慢扫鎏金光带 */
+body[data-cgui-black-myth] [data-cgui="topbar"],
+body[data-cgui-black-myth] [data-cgui="topbar-mobile"] {
+  background: #14110e !important;
+  color: #e4b858;
+  --color-ink: #f6e6c4;
+  --color-ink-soft: #d8c6a2;
+  --color-ink-muted: #b9a47e;
+  --color-ink-faint: #96815d;
+  border-bottom: 1px solid rgba(217, 164, 65, 0.42);
+  position: relative;
+}
+body[data-cgui-black-myth] [data-cgui="topbar"]::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent 0%, rgba(217, 164, 65, 0.25) 25%, #e8c476 50%, rgba(201, 59, 43, 0.6) 65%, transparent 100%);
+  background-size: 220% 100%;
+  animation: cgui-bm-sheen 7s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes cgui-bm-sheen {
+  0%, 100% { background-position: 0% 0%; }
+  50% { background-position: 100% 0%; }
+}
+body[data-cgui-black-myth] [data-cgui="topbar"] button,
+body[data-cgui-black-myth] [data-cgui="topbar"] span {
+  color: #d8c6a2;
+}
+body[data-cgui-black-myth] [data-cgui="topbar"] button:hover {
+  background: rgba(217, 164, 65, 0.15);
+  color: #f6e6c4;
+}
+
+/* 侧栏与快捷瓷砖鎏金细框 */
+body[data-cgui-black-myth] [data-cgui="sidebar"] [data-cgui="panel-dock"] button {
+  border: 1px solid rgba(181, 138, 52, 0.34);
+  border-radius: 7px;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+body[data-cgui-black-myth] [data-cgui="sidebar"] [data-cgui="panel-dock"] button:hover {
+  border-color: var(--bm-gold);
+  box-shadow: 0 0 10px rgba(217, 164, 65, 0.18);
+}
+body[data-cgui-black-myth] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"] {
+  background: #1d1814;
+  color: #e8c476;
+  border-color: #d9a441;
+}
+:root[data-theme="dark"] body[data-cgui-black-myth] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-black-myth] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"] {
+  background: #d9a441;
+  color: #14100a;
+  border-color: #f3d283;
+}
+
+/* 消息与双框描金输入框 */
+body[data-cgui-black-myth] [data-cgui="message-list"] {
+  background: transparent !important;
+}
+body[data-cgui-black-myth] [data-cgui="composer"] {
+  border: 1.5px solid var(--bm-gold);
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px rgba(217, 164, 65, 0.22), 0 8px 24px -10px rgba(0, 0, 0, 0.38);
+}
+body[data-cgui-black-myth] [data-cgui="send-btn"] {
+  background: #c93b2b;
+  color: #fff6e8;
+  border: 1px solid #e4b858;
+}
+body[data-cgui-black-myth] [data-cgui="home-greeting"] {
+  font-family: Georgia, "Songti SC", "STSong", serif;
+  letter-spacing: 0.06em;
+}
+
+/* 鎏金余烬 Canvas */
+.cgui-bm-fx-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+@media (prefers-reduced-motion: reduce) {
+  body[data-cgui-black-myth] [data-cgui="topbar"]::after { animation: none; }
+}

@@ -21,7 +21,6 @@ import {
 import {
   TOOL_PANEL_IDS,
   PANEL_META,
-  MAX_PINNED_PANELS,
   readPinnedPanels,
   writePinnedPanels,
   formatPanelShortcut,
@@ -82,16 +81,10 @@ export function usePinnedPanels() {
 
   const pinPanel = useCallback((id) => {
     const cur = pinnedRef.current;
-    if (cur.includes(id)) {
-      return { ok: true, full: false };
-    }
-    if (cur.length >= MAX_PINNED_PANELS) {
-      return { ok: false, full: true };
-    }
+    if (cur.includes(id)) return;
     const next = writePinnedPanels([...cur, id]);
     pinnedRef.current = next;
     setPinned(next);
-    return { ok: true, full: false };
   }, []);
 
   const unpinPanel = useCallback((id) => {
@@ -106,7 +99,7 @@ export function usePinnedPanels() {
 }
 
 /**
- * 版式 C 左栏展开态顶部「快捷面板」置顶宫格（0–4 格）与「更多」锚定浮层。
+ * 版式 C 左栏展开态顶部「快捷面板」置顶宫格（0–12 格，按固定数量动态增减）与「更多」锚定浮层。
  * 挂 data-cgui="panel-dock" data-tour="panel-dock"。
  */
 export function SidebarQuickPanelsExpanded({
@@ -118,7 +111,6 @@ export function SidebarQuickPanelsExpanded({
   panelStatusMap = EMPTY_STATUS_MAP,
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
-  const [fullHint, setFullHint] = useState(false);
   const moreBtnRef = useRef(null);
   const isMac = useMemo(() => detectIsMac(), []);
 
@@ -140,23 +132,15 @@ export function SidebarQuickPanelsExpanded({
 
   const closeMore = useCallback(() => {
     setMoreOpen(false);
-    setFullHint(false);
   }, []);
 
   const handlePinClick = (id) => {
     if (pinned.includes(id)) return;
-    if (pinned.length >= MAX_PINNED_PANELS) {
-      setFullHint(true);
-      return;
-    }
-    const res = onPin(id);
-    if (res?.full) setFullHint(true);
-    else setFullHint(false);
+    onPin(id);
   };
 
   const handleUnpinClick = (id) => {
     onUnpin(id);
-    setFullHint(false);
   };
 
   return (
@@ -175,12 +159,7 @@ export function SidebarQuickPanelsExpanded({
           type="button"
           data-tour="quick-panels-more"
           data-testid="quick-panels-more"
-          onClick={() => {
-            setMoreOpen((v) => {
-              if (v) setFullHint(false);
-              return !v;
-            });
-          }}
+          onClick={() => setMoreOpen((v) => !v)}
           aria-haspopup="dialog"
           aria-expanded={moreOpen}
           title={hiddenStatus ? `更多功能面板（${hiddenStatus.title || '有进行中状态'}）` : '查看与自定义更多功能面板'}
@@ -201,10 +180,10 @@ export function SidebarQuickPanelsExpanded({
           data-testid="quick-panels-empty"
           className="px-2 py-2 rounded-md border border-dashed border-canvas-deep/80 text-[11px] text-ink-faint font-body text-center leading-snug"
         >
-          暂未固定，点“更多”选择最多 4 项
+          暂未固定，点“更多”固定常用面板
         </div>
       ) : (
-        <div data-testid="quick-panels-grid" className="grid grid-cols-4 gap-1.5">
+        <div data-testid="quick-panels-grid" className="grid grid-cols-4 gap-1.5 max-h-[172px] overflow-y-auto">
           {pinned.map((id) => {
             const meta = PANEL_META[id];
             const Icon = PANEL_ICONS[id];
@@ -248,12 +227,12 @@ export function SidebarQuickPanelsExpanded({
           <div className="flex items-center justify-between text-[10.5px] text-ink-faint font-body mb-1.5">
             <span>已固定快捷面板</span>
             <span className="font-mono tabular-nums">
-              {pinned.length}/{MAX_PINNED_PANELS}
+              {pinned.length}/{TOOL_PANEL_IDS.length}
             </span>
           </div>
           {pinned.length === 0 ? (
             <div className="text-[11px] text-ink-faint font-body px-2 py-1.5 rounded-md bg-canvas-warm/60">
-              当前未固定任何项，点下方图钉可固定最多 4 项
+              当前未固定任何项，点下方图钉可固定到快捷面板
             </div>
           ) : (
             <div className="flex flex-wrap gap-1">
@@ -284,21 +263,20 @@ export function SidebarQuickPanelsExpanded({
               })}
             </div>
           )}
-          {fullHint && (
-            <div
-              role="status"
-              data-testid="quick-panels-full-hint"
-              className="mt-1.5 px-2 py-1 rounded-md bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-700 font-body leading-snug"
-            >
-              已满 4 格：请先取消上方任一项再固定
-            </div>
-          )}
         </div>
 
         <div className="border-t border-canvas-deep/60 pt-2">
           <div className="text-[10.5px] text-ink-faint font-body mb-1">
             更多功能面板（共 {hiddenIds.length} 项）
           </div>
+          {hiddenIds.length === 0 ? (
+            <div
+              data-testid="quick-panels-all-pinned"
+              className="text-[11px] text-ink-faint font-body px-2 py-1.5 rounded-md bg-canvas-warm/60 leading-snug"
+            >
+              全部 {TOOL_PANEL_IDS.length} 项已固定，点上方 × 可取消固定
+            </div>
+          ) : (
           <div className="space-y-0.5">
             {hiddenIds.map((id) => {
               const meta = PANEL_META[id];
@@ -307,7 +285,6 @@ export function SidebarQuickPanelsExpanded({
               const active = rightPanel === id;
               const shortcut = formatPanelShortcut(id, isMac);
               const statusInfo = panelStatusMap[id] || null;
-              const isFull = pinned.length >= MAX_PINNED_PANELS;
               return (
                 <div
                   key={id}
@@ -341,12 +318,8 @@ export function SidebarQuickPanelsExpanded({
                     data-testid={`pin-panel-${id}`}
                     onClick={() => handlePinClick(id)}
                     aria-label={`固定${meta.shortLabel}`}
-                    title={isFull ? '已满 4 格，请先取消上方任一项' : `固定「${meta.shortLabel}」到快捷面板`}
-                    className={`w-7 h-7 mr-0.5 rounded-md inline-flex items-center justify-center shrink-0 transition-colors ${
-                      isFull
-                        ? 'text-ink-faint hover:text-amber-600 hover:bg-amber-500/10'
-                        : 'text-ink-faint hover:text-accent hover:bg-accent/10'
-                    }`}
+                    title={`固定「${meta.shortLabel}」到快捷面板`}
+                    className="w-7 h-7 mr-0.5 rounded-md inline-flex items-center justify-center shrink-0 transition-colors text-ink-faint hover:text-accent hover:bg-accent/10"
                   >
                     <Pin size={12} />
                   </button>
@@ -354,6 +327,7 @@ export function SidebarQuickPanelsExpanded({
               );
             })}
           </div>
+          )}
         </div>
       </AnchoredPopover>
     </section>

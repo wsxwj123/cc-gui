@@ -549,7 +549,7 @@ export async function reconcileSkinOnBoot() {
 
 // ── 内置皮肤 gallery(客户端预置,非服务端库) ──────────────────
 // r13-p2-10:旧内置示例(晨光/夜航/霓虹终端)因「和主题没有区别」退役。
-// r28:以三套移植自 dsh theme-gallery 的真 T2 皮肤(miku / xp / whale-song)复活
+// r277: 替换为 5 套原创带特效真 T2 皮肤（grand-line / nerv-eva / black-myth / ghibli-sky / manga-pop）
 // 内置 gallery —— 数据唯一真相源 = client/src/builtin-skins/registry.js(vite ?raw
 // 收四件套文本进 bundle)。skins.js 须保持 node 单测可 import 的纯模块(?raw 在 node
 // 下不可执行),故不正向 import registry,改由 registry 反向调 registerBuiltinSkins

@@ -15,7 +15,7 @@ import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { GoalBar } from './GoalBar.jsx';
 import { SessionMonitorDrawer } from './SessionMonitorDrawer.jsx';
 import { ImageLightbox } from './ImageLightbox.jsx';
-import { AnchoredPopover } from './SessionSelectors.jsx';
+import { AnchoredPopover, ModelSelector } from './SessionSelectors.jsx';
 import { isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp } from '../utils/steerQueue.js';
 import { holdReasonText } from '../utils/backgroundDrain.js';
 import { QUEUE_NOTICE } from '../utils/nativeQueue.js';
@@ -1451,10 +1451,10 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             rows={1}
             className="w-full bg-transparent text-[14px] text-ink placeholder-ink-faint resize-none focus:outline-none font-body leading-relaxed py-1 min-h-[28px] max-h-[200px]"
           />
-          {/* r251:工具行从左到右 [权限模式][思考强度(仅桌面)][附件][旁问](Provider/模型/远程在顶栏,
-              ⋮ 删除)。cgui-composer-tools = container query 容器:窄了权限与思考强度按钮自动藏文字
-              只留图标(桌面窄分屏与手机同一套自适应,见 index.css)。 */}
+          {/* r251/r277:工具行从左到右 [模型(仅桌面)][权限模式][思考强度(仅桌面)][附件][旁问](Provider/分屏/远程在顶栏)。
+              cgui-composer-tools = container query 容器:窄了逐级收窄/隐藏文字只留图标(桌面窄分屏与手机同一套自适应,见 index.css)。 */}
           <div className="cgui-composer-tools flex items-center gap-0.5 mt-1">
+            {!mobileChrome && <ModelSelector compact permKey={permKey} tourAnchor={paneIsActive} drop="up" variant="composer" />}
             <PermissionModeSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />
             {!mobileChrome && <EffortSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />}
             <button
@@ -1486,7 +1486,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 )}
               </button>
             )}
-            <div className="flex-1 min-w-[8px]" />
+            <div className="cgui-composer-spacer flex-1 min-w-[8px]" />
             {/* 主流式中:入队(当前消息发送完后自动发出)+ 转后台。仅前台流有意义,故仍看 isStreaming。 */}
             {isStreaming && (
               <>
@@ -1497,7 +1497,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                   className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-full bg-accent/10 hover:bg-accent/20 text-accent flex items-center justify-center gap-1 transition-colors disabled:opacity-50 text-[11px] font-medium"
                   title="入队（当前消息发送完后自动发出）"
                 >
-                  <Send size={13} /><span className="max-md:hidden">入队</span>
+                  <Send size={13} /><span className="cgui-action-label max-md:hidden">入队</span>
                 </button>
                 {onBackground && (
                   <button
@@ -1522,7 +1522,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 title="停止本会话所有后台子代理与 teammate。run_in_background 启动的 Bash 长任务不在范围内，需在进程管理中单独停止。"
               >
                 <Square size={11} className="fill-current" />
-                <span className="max-md:hidden">停止后台 {bgSubagentCount}</span>
+                <span className="cgui-action-label max-md:hidden">停止后台 {bgSubagentCount}</span>
               </button>
             )}
             {/* 停止按钮按「工作中」显示(主流式 / 活跃子代理 / 后台任务 / 待处理授权卡),恒表明仍在
@@ -1538,7 +1538,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 {stopping
                   ? <Loader2 size={11} className="animate-spin" />
                   : <Square size={11} className="fill-current" />}
-                <span className="max-md:hidden">{stopping ? '停止中' : '停止'}</span>
+                <span className="cgui-action-label max-md:hidden">{stopping ? '停止中' : '停止'}</span>
               </button>
             ) : (
               <button

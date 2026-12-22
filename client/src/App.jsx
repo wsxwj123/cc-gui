@@ -192,7 +192,6 @@ import {
   computeTokenRate, formatTokenRate, rememberTurnRate,
   isContentDeltaEvent, isBufferedTailFlush, rememberTurnMetrics,
 } from './utils/tokenRate.js';
-import { publishTurnCache, subscribeTurnCache, readTurnCache } from './utils/turnCacheBus.js';
 import { ensurePricingCatalog, subscribePricingVersion, getPricingVersion } from './utils/pricingCatalog.js';
 import { afterBoot, bootSettled } from './utils/bootDefer.js';
 import { slimInputHistoryOnce } from './utils/inputHistory.js';
@@ -238,7 +237,7 @@ import {
   Archive, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Gauge, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
   Download, ClipboardCopy, LayoutGrid, MoreHorizontal, Star, Puzzle, Package,
-  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Zap,
+  Image as ImageIcon, Paperclip, Send, CornerLeftUp,
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
 import { copyText } from './utils/clipboard.js';
@@ -664,28 +663,32 @@ function ThemeAppearanceBody() {
               <span className="ml-auto text-[9px] text-ink-faint font-body">当前 {toneKey === 'dark' ? '深色' : '浅色'}</span>
             </div>
             <div className="grid grid-cols-2 gap-1.5 max-h-[300px] overflow-y-auto pr-0.5">
-              {[...THEME_FAMILIES, ...extraThemeFamilies].map((fam) => {
-                const sw = fam[toneKey];
-                const active = themeFamily === fam.id;
-                return (
-                  <button key={fam.id} onClick={() => setTheme(fam.id, themeTone)}
-                    style={{
-                      backgroundColor: sw.bg, color: sw.fg,
-                      borderColor: active ? sw.accent : sw.bg2,
-                      borderWidth: active ? 2 : 1,
-                      boxShadow: active ? `0 0 0 3px ${sw.accent}22` : 'none',
-                    }}
-                    className="text-left px-2 py-2 rounded-lg border flex items-center gap-2 transition-all hover:brightness-110">
-                    <div className="flex gap-0.5 shrink-0 items-stretch">
-                      <div className="w-3 h-6 rounded-sm" style={{ background: sw.accent }} />
-                      <div className="w-1.5 h-6 rounded-sm" style={{ background: sw.bg2 }} />
-                      <div className="w-1.5 h-6 rounded-sm" style={{ background: sw.fg, opacity: 0.85 }} />
-                    </div>
-                    <span style={{ color: sw.fg }} className="text-[10px] font-body font-medium leading-tight flex-1 min-w-0 truncate">{fam.name}</span>
-                    {active && <Check size={12} style={{ color: sw.accent }} className="shrink-0" />}
-                  </button>
-                );
-              })}
+              {(() => {
+                const allFams = [...THEME_FAMILIES, ...extraThemeFamilies];
+                const effectiveId = allFams.some((f) => f.id === themeFamily) ? themeFamily : 'default';
+                return allFams.map((fam) => {
+                  const sw = fam[toneKey];
+                  const active = effectiveId === fam.id;
+                  return (
+                    <button key={fam.id} onClick={() => setTheme(fam.id, themeTone)}
+                      style={{
+                        backgroundColor: sw.bg, color: sw.fg,
+                        borderColor: active ? sw.accent : sw.bg2,
+                        borderWidth: active ? 2 : 1,
+                        boxShadow: active ? `0 0 0 3px ${sw.accent}22` : 'none',
+                      }}
+                      className="text-left px-2 py-2 rounded-lg border flex items-center gap-2 transition-all hover:brightness-110">
+                      <div className="flex gap-0.5 shrink-0 items-stretch">
+                        <div className="w-3 h-6 rounded-sm" style={{ background: sw.accent }} />
+                        <div className="w-1.5 h-6 rounded-sm" style={{ background: sw.bg2 }} />
+                        <div className="w-1.5 h-6 rounded-sm" style={{ background: sw.fg, opacity: 0.85 }} />
+                      </div>
+                      <span style={{ color: sw.fg }} className="text-[10px] font-body font-medium leading-tight flex-1 min-w-0 truncate">{fam.name}</span>
+                      {active && <Check size={12} style={{ color: sw.accent }} className="shrink-0" />}
+                    </button>
+                  );
+                });
+              })()}
             </div>
           </div>
           )}
@@ -1222,7 +1225,7 @@ function TopbarWorkspacePicker() {
         aria-haspopup="listbox"
         aria-expanded={open}
         title={selectedProject ? `切换工作区：${formatPath(selectedProject.path)}` : '选择工作区'}
-        className="h-7 px-2 py-1 rounded-md border border-canvas-deep/70 bg-canvas/70 hover:bg-canvas-warm text-[11px] font-mono text-ink flex items-center gap-1.5 min-w-0 transition-colors"
+        className="h-7 px-2 py-1 rounded-md hover:bg-black/5 text-[11px] font-mono text-ink flex items-center gap-1.5 min-w-0 transition-colors"
       >
         <FolderOpen size={13} className="text-ink-muted shrink-0" />
         <span className="ctrl-label truncate max-w-[128px]">{label}</span>
@@ -2358,7 +2361,7 @@ function EmptyState({ tabIndex = 0 }) {
 // 挂载后的队列排空机制(drainKey 首轮 poll)自动把它经 handleSend 发出,全程走既有
 // 发送链路零旁路。扁平规范首建:小圆角/发丝描边/纯色面/无阴影。icon 与称呼读
 // readHomeCustom 占位(r11-③ 皮肤接管 home.icon/home.greeting),当前为内置默认。
-function HomeState({ tabIndex = 0 }) {
+function HomeState({ tabIndex = 0, mobileChrome = false }) {
   const projects = useStore((s) => s.projects);
   const selectedProject = useStore((s) => s.selectedProject);
   const displayName = useStore((s) => s.displayName); // r11-⑫ 称呼(多端共享)
@@ -2772,7 +2775,7 @@ function HomeState({ tabIndex = 0 }) {
             {attachmentError}
           </div>
         )}
-        <div className="w-full relative rounded-lg border border-canvas-deep/70 bg-canvas-warm/60 transition-colors focus-within:border-accent/45">
+        <div className="cgui-home-composer w-full relative rounded-lg border border-canvas-deep/70 bg-canvas-warm/60 transition-colors focus-within:border-accent/45">
           <input
             ref={homeFileInputRef}
             type="file"
@@ -2825,7 +2828,8 @@ function HomeState({ tabIndex = 0 }) {
             aria-label={project ? '输入消息，开始一个新会话… (/ 打开命令)' : '先选择一个工作区'}
             className="w-full bg-transparent px-3.5 pt-3 pb-1 text-[14px] text-ink font-body resize-none focus:outline-none placeholder-ink-ghost"
           />
-          <div className="flex items-center gap-2 px-2 pb-2">
+          <div className="cgui-composer-tools flex items-center gap-1.5 px-2 pb-2">
+            {!mobileChrome && <ModelSelector compact permKey={HOME_DRAFT_KEY} drop="up" variant="composer" />}
             <PermissionModeSelector />
             <EffortSelector drop="up" />
             <button
@@ -3812,114 +3816,6 @@ function RepairCompatModal({ sessionId, projectHash, onClose, onHint, onCleaned,
 // 分屏数变化等)导致父组件重渲染时,同 props 直接跳过,不再 reconcile 这棵巨大的消息树
 // (重会话可达 2 万+ DOM 节点)——这是"点功能按钮卡、分屏更卡"的根因。组件内部 useStore
 // 订阅的数据变化仍会正常重渲染,不影响功能。
-// R24:把当前窗格「最近一次 API 调用」的缓存口径上报给全局顶栏(空渲染,只负责 publish)。
-// 做成独立子组件的原因:SessionDetail 在早返回之后不能再加 hook(会 "Rendered fewer hooks")。
-function TurnCachePublisher({ sessionId, cache, context }) {
-  const { hitPct, total, read, creation, input } = cache || {};
-  const { tokens, window: win, pct, winLabel, winSource, totalCostUsd, canCompact, onCompact } = context || {};
-  const compactRef = useRef(onCompact);
-  compactRef.current = onCompact;
-  useEffect(() => {
-    publishTurnCache(sessionId ? {
-      sessionId, hitPct, total, read, creation, input,
-      contextTokens: tokens || 0,
-      contextWindow: win || 0,
-      contextPct: pct || 0,
-      winLabel: winLabel || '',
-      winSource: winSource || '',
-      totalCostUsd: totalCostUsd || 0,
-      canCompact: !!canCompact,
-      onCompact: () => compactRef.current?.(),
-    } : null);
-  }, [sessionId, hitPct, total, read, creation, input, tokens, win, pct, winLabel, winSource, totalCostUsd, canCompact]);
-  return null;
-}
-
-// Layout C 顶栏缓存命中与上下文下拉选择器：点击经 AnchoredPopover 弹出详情与 /compact 快捷操作。
-function TopbarHitRate({ sessionId }) {
-  const [snap, setSnap] = useState(readTurnCache());
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef(null);
-  useEffect(() => subscribeTurnCache(() => setSnap(readTurnCache())), []);
-  const matched = sessionId && snap && snap.sessionId === sessionId ? snap : null;
-  if (!matched) return null;
-  const hitText = formatHitPctOrDash(matched.hitPct, matched.total);
-  const ctxTokStr = matched.contextTokens > 0
-    ? `${matched.contextTokens >= 1000 ? `${(matched.contextTokens / 1000).toFixed(1)}k` : matched.contextTokens}`
-    : '';
-  const summaryLabel = ctxTokStr && matched.winLabel
-    ? `命中 ${hitText} · ${ctxTokStr}/${matched.winLabel}`
-    : `最近API命中率 ${hitText}`;
-  return (
-    <div ref={wrapRef} data-tour="topbar-hitrate" className="relative shrink-0">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        title="最近API命中率与上下文占用详情 — 点击查看并可执行压缩"
-        className="h-7 px-2 py-1 rounded-md border border-canvas-deep/70 bg-canvas/70 hover:bg-canvas-warm text-[11px] font-mono text-ink-muted hover:text-ink flex items-center gap-1 whitespace-nowrap transition-colors"
-      >
-        <Zap size={12} className="text-accent shrink-0" />
-        <span className="ctrl-label">{summaryLabel}</span>
-        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
-      </button>
-      <AnchoredPopover
-        anchorRef={wrapRef}
-        open={open}
-        onRequestClose={() => setOpen(false)}
-        drop="down"
-        align="left"
-        className="w-72 max-w-[calc(var(--app-w,100vw)-1.5rem)] p-3 space-y-2"
-      >
-        <div className="text-[11px] font-semibold text-ink font-body border-b border-canvas-deep/60 pb-1.5">
-          缓存命中与上下文占用
-        </div>
-        <div className="space-y-1.5 text-[11px] font-mono">
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-ink-faint font-body">最近API命中率</span>
-            <span className="text-ink">{hitText}</span>
-          </div>
-          {matched.contextWindow > 0 && (
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-ink-faint font-body">上下文窗口</span>
-              <span className="text-ink">
-                {ctxTokStr || '0'} / {matched.winLabel} ({Math.round(matched.contextPct || 0)}%)
-              </span>
-            </div>
-          )}
-          {matched.winSource && (
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-ink-faint font-body">分母来源</span>
-              <span className="text-ink-muted truncate max-w-[160px]" title={matched.winSource}>{matched.winSource}</span>
-            </div>
-          )}
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-ink-faint font-body">本次读缓存 / 新写入</span>
-            <span className="text-ink-muted">{(matched.read || 0).toLocaleString()} / {(matched.creation || 0).toLocaleString()}</span>
-          </div>
-          {matched.totalCostUsd > 0 && (
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-ink-faint font-body">会话累计花费</span>
-              <span className="text-accent">{formatCost(matched.totalCostUsd)}</span>
-            </div>
-          )}
-        </div>
-        {matched.canCompact && (
-          <div className="pt-1.5 border-t border-canvas-deep/60 flex justify-end">
-            <button
-              type="button"
-              onClick={() => { setOpen(false); matched.onCompact?.(); }}
-              className="px-2.5 py-1 rounded-md text-[11px] font-body bg-accent/10 text-accent hover:bg-accent/20 transition-colors"
-            >
-              压缩上下文 (/compact)
-            </button>
-          </div>
-        )}
-      </AnchoredPopover>
-    </div>
-  );
-}
 
 // ── 本地副本「已被落盘接管」判据 ──────────────────────────────────────────
 // 对账(把已在 jsonl 里的条目对应的本地副本清掉,防同一回合画两遍)原来用
@@ -11098,7 +10994,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 零项目保留既有 EmptyState(「添加一个项目开始」)。
   if (!selectedSession) {
     return homeView({ hasSession: false, projectCount }) === 'home'
-      ? <HomeState tabIndex={tabIndex} />
+      ? <HomeState tabIndex={tabIndex} mobileChrome={mobileChrome} />
       : <EmptyState tabIndex={tabIndex} />;
   }
   if (loading && tabIndex === 0) return (
@@ -11322,21 +11218,6 @@ ${statsScopeLabel}`;
 
   return (
     <div className="flex-1 flex flex-col min-h-0 glass-base relative">
-      {/* R24:最近一次 API 调用的缓存口径上报给全局顶栏(顶栏要显示「最近API命中率」)。 */}
-      <TurnCachePublisher
-        sessionId={selectedSession?.sessionId || null}
-        cache={{ hitPct: turnCache.hitPct, total: turnCache.total, read: turnCache.read, creation: turnCache.creation, input: turnCache.input }}
-        context={{
-          tokens: contextTokens,
-          window: contextWindow,
-          pct: contextPct,
-          winLabel,
-          winSource,
-          totalCostUsd,
-          canCompact: !isStreaming && !compacting && !!selectedSession?.sessionId,
-          onCompact: () => handleSend('/compact'),
-        }}
-      />
       {/* ③ 背景层已升级为全局(见 App 根节点的 GlobalBackgroundLayer),此处不再各 pane
           单独渲染;pane 的 glass-base 半透明即透出全局背景。 */}
       {/* #9 子代理对话视图:覆盖在本 pane 之上,顶部面包屑可返回母会话。 */}
@@ -14009,7 +13890,7 @@ function MobileAppearancePage({ push }) {
   const chatMode = useStore((s) => s.chatMode);
   const setChatMode = useStore((s) => s.setChatMode);
   const extraThemeFamilies = useStore((s) => s.extraThemeFamilies);
-  const famName = [...THEME_FAMILIES, ...extraThemeFamilies].find((f) => f.id === themeFamily)?.name || themeFamily;
+  const famName = [...THEME_FAMILIES, ...extraThemeFamilies].find((f) => f.id === themeFamily)?.name || '默认';
   const fontName = FONT_OPTIONS.find((f) => f.id === readingFont)?.name || readingFont;
   return (
     <div className="py-2">
@@ -14477,18 +14358,12 @@ export default function App() {
   const toggleSidebar = useStore((s) => s.toggleSidebar);
   const selectedProject = useStore((s) => s.selectedProject);
   const selectedSession = useStore((s) => s.selectedSession);
-  // r202:顶栏选择器(Provider/模型/远程)只作用于聚焦窗格的会话,聚焦窗格为空时取 null,不退回 selectedSession——
-  // 分屏时聚焦的空窗格就是新会话首页,而 selectedSession 是最左一格的镜像,退回会让顶栏作用于最左一格的会话。
+  // r202/r277:顶栏选择器(Provider/远程)只作用于聚焦窗格的会话,聚焦窗格为空时取 null,不退回 selectedSession。
+  // 模型/权限/思考强度均已迁入每个会话窗格与首页输入框工具行内(首页模型绑 HOME_DRAFT_KEY)。
   const headerPane = useStore((s) => (s.paneSessions && s.paneSessions[s.activeTabIndex || 0]) || null);
   // r194:顶栏会话名按编号取已加载列表里最新的那一项解析(与侧栏同口径;headerPane 可能只有编号或是旧快照)。
   // 选择器返回字符串,改名、自动标题生成、列表刷新后都跟着变(U6:顶栏也要跟随 AI 自动标题)。
   const headerPaneTitle = useStore((s) => (headerPane ? resolveLatestSessionTitle(s, headerPane) : ''));
-  const headerPermKey = headerPane ? queueKeyFor(headerPane) : null;
-  // r80(A1):模型选择器在 Home(无会话)时改落 HOME_DRAFT_KEY —— null 分支的
-  // setModelFor 只改内存全局、零落盘,重启必回全局默认(BUGREPORT 档 G)。
-  // 只改模型这一颗:力度选择器 r251 起迁回输入框工具行,Home 那颗不传 permKey,
-  // setEffortFor(null,e) 落盘写全局 cgui-effort(新会话经 seedNewSessionDefaults 继承)。
-  const headerModelKey = headerPane ? headerPermKey : HOME_DRAFT_KEY;
   const [rightPanel, setRightPanelRaw] = useState(null);
   // 修正批#7:原 T5#1 "离开设置面板丢 Provider 表单输入"守卫已删——表单随 Provider tab
   // 迁出设置,脏数据守卫改由 ProviderManagerModal 的关闭路径(Esc/点外/X)承担。
@@ -15578,7 +15453,6 @@ export default function App() {
 
   // Layout C 顶栏三组协同原子退化（必须在 authLocked / isMobile 早返回之前无条件调用，遵循 React hooks 规则）
   const topbarProviderName = useStore((s) => s.providerName || '');
-  const topbarModelId = useStore((s) => (headerModelKey ? s.modelBySession?.[headerModelKey] : '') || s.currentModel || '');
   const topbarRef = useRef(null);
   const topLeftRef = useRef(null);
   const topModelRef = useRef(null);
@@ -15591,10 +15465,7 @@ export default function App() {
       selectedProject?.path,
       headerPane?.sessionId,
       headerPaneTitle,
-      headerModelKey,
-      headerPermKey,
       topbarProviderName,
-      topbarModelId,
       paneCount,
       sidebarCollapsed,
       uiFontScale,
@@ -15730,7 +15601,6 @@ export default function App() {
               {headerPaneTitle}
             </span>
           )}
-          {headerPane?.sessionId && <TopbarHitRate sessionId={headerPane.sessionId} />}
         </div>
 
         <div data-tauri-drag-region="" className="flex-1 min-w-6 self-stretch" />
@@ -15738,7 +15608,6 @@ export default function App() {
         <div className="flex items-center gap-2 min-w-0 shrink-0">
           <div ref={topModelRef} data-cgui-group="topbar-model" className={`flex items-center gap-1 shrink-0${topbarAtomic.model ? ' group-icon-only' : ''}`}>
             <ProviderSwitcher tourAnchor respondOpenProvider />
-            <ModelSelector compact permKey={headerModelKey} tourAnchor />
             <PaneCountPicker />
           </div>
           <div className="h-4 w-px bg-canvas-deep shrink-0" aria-hidden="true" />

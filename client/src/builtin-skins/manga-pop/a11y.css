@@ -1,0 +1,23 @@
+/* 热血漫画 · 黑墨网点 — 可访问性与实体底色守卫 */
+body[data-cgui-manga-pop] .glass-popover {
+  background: #ffffff !important;
+  color: #111111 !important;
+  border: 2px solid #111111 !important;
+  box-shadow: 4px 4px 0 #111111 !important;
+}
+:root[data-theme="dark"] body[data-cgui-manga-pop] .glass-popover,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-manga-pop] .glass-popover {
+  background: #17171d !important;
+  color: #ffffff !important;
+  border: 2px solid #ffffff !important;
+  box-shadow: 4px 4px 0 #ff2e63 !important;
+}
+body[data-cgui-manga-pop] pre { background-color: #f6f6f4; border: 1.5px solid #111111; }
+body[data-cgui-manga-pop] code { background-color: #fff3b0; color: #111111; }
+body[data-cgui-manga-pop] pre code { background-color: transparent; }
+:root[data-theme="dark"] body[data-cgui-manga-pop] pre,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-manga-pop] pre { background-color: #15151a; border: 1.5px solid #3a3a48; }
+:root[data-theme="dark"] body[data-cgui-manga-pop] code,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-manga-pop] code { background-color: #24242f; color: #00f5d4; }
+:root[data-theme="dark"] body[data-cgui-manga-pop] pre code,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-manga-pop] pre code { background-color: transparent; color: inherit; }

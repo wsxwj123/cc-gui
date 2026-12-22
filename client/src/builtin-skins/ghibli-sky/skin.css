@@ -1,0 +1,93 @@
+/* 夏日云海 · 手绘绘本（T2 内置皮肤）
+ * 作用域：body[data-cgui-ghibli-sky]；卸载删属性即 100% 恢复默认。 */
+body[data-cgui-ghibli-sky] {
+  --gh-outline: #4a3b32;
+  --gh-shadow: 2px 2px 0 #4a3b32;
+}
+:root[data-theme="dark"] body[data-cgui-ghibli-sky],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] {
+  --gh-outline: #0a0e18;
+  --gh-shadow: 2px 2px 0 #0a0e18;
+  --color-on-accent: #1a140e;
+}
+
+body[data-cgui-ghibli-sky] #root {
+  background-color: var(--color-canvas);
+  background-image:
+    radial-gradient(circle at 86% 12%, rgba(251, 191, 36, 0.20), transparent 40%),
+    radial-gradient(circle at 12% 88%, rgba(79, 157, 105, 0.16), transparent 44%);
+}
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] #root,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] #root {
+  background-image:
+    radial-gradient(circle at 84% 16%, rgba(244, 162, 74, 0.18), transparent 42%),
+    radial-gradient(circle at 18% 84%, rgba(99, 179, 237, 0.15), transparent 46%);
+}
+
+/* 晴空顶栏与厚轮廓侧栏 */
+body[data-cgui-ghibli-sky] [data-cgui="topbar"],
+body[data-cgui-ghibli-sky] [data-cgui="topbar-mobile"] {
+  background: #dff0fc !important;
+  border-bottom: 2px solid var(--gh-outline);
+}
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] [data-cgui="topbar"],
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] [data-cgui="topbar-mobile"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] [data-cgui="topbar"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] [data-cgui="topbar-mobile"] {
+  background: #131929 !important;
+}
+body[data-cgui-ghibli-sky] [data-cgui="sidebar"] {
+  border-right: 2px solid var(--gh-outline);
+}
+
+/* 绘本 Q 弹卡片按钮 */
+body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button {
+  border: 1.8px solid var(--gh-outline);
+  border-radius: 12px;
+  box-shadow: var(--gh-shadow);
+  transition: transform 130ms ease, box-shadow 130ms ease;
+}
+body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button:hover {
+  transform: translate(-1px, -1px);
+  box-shadow: 3px 3px 0 var(--gh-outline);
+}
+body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button:active {
+  transform: translate(1px, 1px);
+  box-shadow: 0 0 0 var(--gh-outline);
+}
+body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"] {
+  background: #357a4e;
+  color: #ffffff;
+}
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"] {
+  background: #f4a24a;
+  color: #1a140e;
+}
+
+/* 手绘描边气泡与输入框 */
+body[data-cgui-ghibli-sky] [data-cgui="message-list"] {
+  background: transparent !important;
+}
+body[data-cgui-ghibli-sky] [data-cgui="message-user"] {
+  border: 1.8px solid var(--gh-outline);
+  box-shadow: var(--gh-shadow);
+}
+body[data-cgui-ghibli-sky] [data-cgui="composer"] {
+  border: 2px solid var(--gh-outline);
+  border-radius: 14px;
+  box-shadow: 3px 3px 0 var(--gh-outline);
+}
+body[data-cgui-ghibli-sky] [data-cgui="send-btn"] {
+  background: #b85614;
+  color: #ffffff;
+  border: 1.8px solid var(--gh-outline);
+  box-shadow: var(--gh-shadow);
+}
+
+.cgui-gh-fx-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}

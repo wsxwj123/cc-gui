@@ -247,8 +247,11 @@ export async function waitUntil(fn, { timeout = 15_000, every = 200 } = {}) {
   }
 }
 
-// ───────────────────────── 顶栏模型 / 权限档 ─────────────────────────
-const modelBtn = (page) => page.locator('header[data-cgui="topbar"] [data-cgui="model-selector"] button[title^="模型:"]').first();
+// ───────────────────────── 聚焦窗格输入框模型 / 权限档 ─────────────────────────
+const modelBtn = (page) => page.locator(
+  '[data-testid="pane"] [data-cgui="model-selector"][data-tour="model-selector"] button[title^="模型:"], '
+  + '[data-testid="pane"]:has([data-cgui="home"]) [data-cgui="model-selector"] button[title^="模型:"]',
+).first();
 export async function topModel(page) {
   const t = (await modelBtn(page).getAttribute('title')) || '';
   return t.replace(/^模型:\s*/, '').split('（')[0].trim();
@@ -256,10 +259,12 @@ export async function topModel(page) {
 const ALIAS_LABEL = { sonnet: 'Sonnet (alias)', opus: 'Opus (alias)', haiku: 'Haiku (alias)', fable: 'Fable (alias)' };
 export async function selectModel(page, alias) {
   await modelBtn(page).click();
-  const row = page.getByRole('button').filter({ hasText: ALIAS_LABEL[alias] }).first();
+  const popover = page.locator('.glass-popover').filter({ hasText: '选择模型' }).last();
+  await expect(popover, '点击模型按钮后应弹出「选择模型」菜单').toBeVisible({ timeout: 10_000 });
+  const row = popover.getByRole('button').filter({ hasText: ALIAS_LABEL[alias] }).first();
   await expect(row, `模型列表里应有「${ALIAS_LABEL[alias]}」行`).toBeVisible({ timeout: 10_000 });
   await row.click();
-  await expect.poll(() => topModel(page), { message: `选了 ${alias} 之后顶栏应显示 ${alias}`, timeout: 10_000 }).toBe(alias);
+  await expect.poll(() => topModel(page), { message: `选了 ${alias} 之后聚焦窗格应显示 ${alias}`, timeout: 10_000 }).toBe(alias);
 }
 const modeSelector = (page) => page.locator('[data-testid="permission-mode-selector"]').last();
 /** 在权限档选择器里按 data-mode 选档(default = 逐步确认,bypassPermissions = 全部放行)。 */
