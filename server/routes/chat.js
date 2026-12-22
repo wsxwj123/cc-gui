@@ -324,7 +324,7 @@ function resolveModelWindowInfo(model, providerEntry) {
   if (/\[1m\]/i.test(m)) return { window: 1_000_000, origin: '1m' };
   const base = m.replace(/\[1m\]/i, '');
   const mw = providerEntry?.modelWindows;
-  if (mw && Number.isFinite(Number(mw[base]))) return { window: Number(mw[base]), origin: 'fetched' };
+  if (mw && Object.hasOwn(mw, base) && Number.isFinite(Number(mw[base]))) return { window: Number(mw[base]), origin: 'fetched' };
   if (providerEntry && Number.isFinite(Number(providerEntry.contextWindow))) {
     return { window: Number(providerEntry.contextWindow), origin: 'manual' };
   }
@@ -348,12 +348,26 @@ function readActiveProviderEntry() {
 }
 
 // 供显示层(上下文徽章分母/压缩预警/明细底数)与压缩联动同源取窗口:第三方按
-// resolveModelWindow 解析;官方(无 BASE_URL)返回 null —— 前端本地表对官方是准的,
-// 且避免显示层与 CLI 自身口径打架。
+// resolveModelWindow 解析;若用户手写 CLAUDE_CODE_MAX_CONTEXT_TOKENS、填了非法显式值
+// (如 0/负数/非数字),或显式压缩窗下模型不允许注入物理窗口/无解析窗口,均返回 null 与
+// init/联动让位口径对齐,避免首帧拿被让位的 provider 窗口造成发消息后跳变;
+// 若用户显式设置了正数压缩窗口且模型允许注入物理窗口,则按 min(显式压缩窗, 模型真实物理窗)
+// 对齐;官方(无 BASE_URL)返回 null —— 前端本地表对官方是准的,且避免显示层与 CLI 自身口径打架。
 export function resolveDisplayWindowInfo(model) {
   try {
     const st = JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8'));
     if (!st?.env?.ANTHROPIC_BASE_URL) return { window: null, origin: null };
+    if (hasExplicitMaxContextTokens(st)) return { window: null, origin: null };
+    const explicit = explicitCompactWindow(st);
+    if (explicit !== undefined) {
+      if (!explicit || !canInjectMaxContextTokens(model)) return { window: null, origin: null };
+      const info = resolveModelWindowInfo(model, readActiveProviderEntry());
+      if (!(info.window > 0)) return { window: null, origin: null };
+      return {
+        window: Math.min(explicit, info.window),
+        origin: explicit <= info.window ? 'explicit' : info.origin,
+      };
+    }
     return resolveModelWindowInfo(model, readActiveProviderEntry());
   } catch { return { window: null, origin: null }; }
 }
@@ -361,16 +375,16 @@ export function resolveDisplayWindow(model) {
   return resolveDisplayWindowInfo(model).window;
 }
 
-// r103:本回合【GUI 侧认定的窗口】,随 init 下发给前端当徽章分母。
+// r103/r282:本回合【GUI 侧认定的窗口】,随 init 下发给前端当徽章分母。
 // 为什么需要它:CLI 对它不认识的第三方模型名自报窗口恒 200,000
 // (result.modelUsage[*].contextWindow),而 GUI 已经用 CLAUDE_CODE_MAX_CONTEXT_TOKENS
 // 把它的真实窗口认知与压缩线抬到了这里返回的值 —— 分母不跟着这个走,显示就与 CLI 的
 // 实际压缩行为相反(用户实报:手填 1M,第一轮后徽章变回 200k)。
-// source:'explicit'=用户显式设置(联动整个让位,CLI 按显式值走);'linked'=本联动算出的值;
-// null=不干预(官方 OAuth / 无解析)→ 前端落 CLI 自报。让位判据与
-// resolveCompactWindowSettings 共用 explicitCompactWindow,不是各写一份。
-// 注:显式值这里【原样上报】,min(显式值, CLI 自认窗口) 的钳位在客户端
-// resolveBadgeWindow 做 —— 服务端拿不到 CLI 自报的窗口,只有前端两个值都齐。
+// source:'explicit'=用户显式设置且无法/不注入物理窗口(官方 / claude-* / 手写 MCT / 无解析),
+// 前端按 min(显式值, CLI 自认窗口) 钳位;'linked'=本联动算出的有效窗口(含第三方显式
+// autoCompactWindow 与注入物理窗口取小的情形);null=不干预(官方 OAuth / 无解析)→ 前端落 CLI 自报。
+// 让位判据与 resolveCompactWindowSettings、resolveDisplayWindowInfo 共用 explicitCompactWindow,
+// 不是各写一份。
 export function resolveLinkedWindowInfo(model) {
   try {
     const st = JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8'));
@@ -378,8 +392,18 @@ export function resolveLinkedWindowInfo(model) {
     if (explicit !== undefined) {
       // 设了但解析不出正数(如 autoCompactWindow:0 / env 写了非数字)→ 联动仍让位,但也没有
       // 可上报的分母,回落 CLI 自报。
-      return explicit ? { window: explicit, source: 'explicit', origin: 'explicit' }
-        : { window: null, source: null, origin: null };
+      if (!explicit) return { window: null, source: null, origin: null };
+      if (st?.env?.ANTHROPIC_BASE_URL && !hasExplicitMaxContextTokens(st) && canInjectMaxContextTokens(model)) {
+        const { window: win, origin: modelOrigin } = resolveModelWindowInfo(model, readActiveProviderEntry());
+        if (win > 0) {
+          return {
+            window: Math.min(explicit, win),
+            source: 'linked',
+            origin: explicit <= win ? 'explicit' : (modelOrigin || 'explicit'),
+          };
+        }
+      }
+      return { window: explicit, source: 'explicit', origin: 'explicit' };
     }
     if (!st?.env?.ANTHROPIC_BASE_URL) return { window: null, source: null, origin: null };
     const { window: win, origin } = resolveModelWindowInfo(model, readActiveProviderEntry());
@@ -389,12 +413,12 @@ export function resolveLinkedWindowInfo(model) {
 
 // 本回合要 per-spawn 合并进 --settings 的压缩相关配置。返回 null = 不干预,交 CLI 默认。
 // 返回值就是写进临时 settings 文件的整个对象(见下方 spawn 处),两个键的分工见上方注释。
-// 「用户显式设置了压缩窗口吗」的唯一判据 —— 压缩联动让位(resolveCompactWindowSettings)
-// 与徽章分母标 'explicit'(resolveLinkedWindowInfo)两处共用,避免两份判据漂移。
+// 「用户显式设置了压缩窗口吗」的唯一判据 —— 压缩联动(resolveCompactWindowSettings)、
+// 徽章分母(resolveLinkedWindowInfo)与 /api/model-window(resolveDisplayWindowInfo)共用,
+// 避免多份判据漂移。
 // 三个键都算显式:设置页写的顶层 autoCompactWindow、env 的 CLAUDE_CODE_AUTO_COMPACT_WINDOW,
-// 以及 CLAUDE_CODE_MAX_CONTEXT_TOKENS(改用两键联动后真正决定窗口的就是它;GUI 没有对应
-// UI,用户手写在 settings.json 里就是刻意的,而 --settings 临时文件按键覆盖同名键会赢,
-// 必须一并让位)。
+// 以及 CLAUDE_CODE_MAX_CONTEXT_TOKENS(改用两键联动后真正决定物理窗口的就是它;GUI 没有对应
+// UI,用户手写在 settings.json 里就是刻意的,绝不覆盖)。
 // 返回 undefined = 用户没设;否则返回该显式窗口值,设了但解析不出正数则返回 null。
 function explicitCompactWindow(st) {
   const raw = typeof st?.autoCompactWindow === 'number'
@@ -405,11 +429,46 @@ function explicitCompactWindow(st) {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+// 用户是否在 settings.json 中显式配置了物理窗口覆盖 CLAUDE_CODE_MAX_CONTEXT_TOKENS。
+function hasExplicitMaxContextTokens(st) {
+  const raw = st?.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
+  return raw !== undefined && raw !== null && raw !== '';
+}
+
+// 模型名是否允许通过 CLAUDE_CODE_MAX_CONTEXT_TOKENS 校正物理窗口:
+// CLI 对 claude-* 前缀与裸别名(opus/sonnet/haiku,会被 CLI 展开为 claude-*)忽略该环境变量;
+// 带 [1m] 后缀已有最高优先级 1M,空串无模型可注入,均不额外注入。
+function canInjectMaxContextTokens(model) {
+  const m = String(model || '').trim();
+  if (!m) return false;
+  return !/^(claude-|opus$|sonnet$|haiku$)/i.test(m) && !/\[1m\]/i.test(m);
+}
+
+// compatKey 用的压缩窗口指纹(纯函数,由同一次 acwSettings 与 linkedWin 派生,不增加 IO):
+// 同时覆盖注入物理窗(CLAUDE_CODE_MAX_CONTEXT_TOKENS)与实际生效压缩窗(autoCompactWindow / linkedWin.window),
+// 确保同一物理窗模型在默认/显式压缩窗间切换或官方显式压缩窗变更时 acw 变化,含活后台任务也不命中 defer。
+export function compatKeyAcwFingerprint(acwSettings, linkedWin) {
+  const mct = acwSettings?.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS ?? null;
+  const eff = acwSettings?.autoCompactWindow ?? linkedWin?.window ?? null;
+  if (mct === null && eff === null) return null;
+  return `${mct ?? ''}:${eff ?? ''}`;
+}
+
 export function resolveCompactWindowSettings(model) {
   try {
     const st = JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8'));
-    if (explicitCompactWindow(st) !== undefined) return null;        // 用户显式设置,尊重
     if (!st?.env?.ANTHROPIC_BASE_URL) return null;                   // 官方,CLI 自动已准确
+    if (hasExplicitMaxContextTokens(st)) return null;                // 用户手写物理窗口,绝不覆盖
+    const explicit = explicitCompactWindow(st);
+    if (explicit !== undefined) {
+      // r282:用户显式设置了 autoCompactWindow / CLAUDE_CODE_AUTO_COMPACT_WINDOW 时,不写
+      // autoCompactWindow 覆盖用户选择,但对第三方非 claude- 且无 [1m] 的已知窗口模型仍注入
+      // CLAUDE_CODE_MAX_CONTEXT_TOKENS 校正物理窗口,避免老版 CLI 跌回 200K 或新版 CLI
+      // 对 128K 小窗误用大值撞上游上限。
+      if (!explicit || !canInjectMaxContextTokens(model)) return null;
+      const win = resolveModelWindow(model, readActiveProviderEntry());
+      return win > 0 ? { env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(win) } } : null;
+    }
     const win = resolveModelWindow(model, readActiveProviderEntry());
     if (!win) return null;
     return {
@@ -3329,7 +3388,7 @@ async function handleChatPost(req, res) {
     mjOff: mcpjsonOff, mjNone: mcpjsonNoMcp,
     globalRead, dirs: [...dirSet].sort(),
     maxBudgetUsd: budget,
-    acw: acwSettings?.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS ?? null,
+    acw: compatKeyAcwFingerprint(acwSettings, linkedWin),
     ams: childEnv.CLAUDE_CODE_AUTO_MODE_SERVER ?? null,
     amm: childEnv.CLAUDE_CODE_AUTO_MODE_MODEL ?? null,
     genui,

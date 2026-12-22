@@ -21,7 +21,13 @@ const home = mkdtempSync(join(tmpdir(), 'cgui-compat-test-'));
 process.env.HOME = home;
 process.env.USERPROFILE = home; // Windows 上 homedir() 读 %USERPROFILE%,不同设沙箱失效
 
-const { chatCompatKey, resolveCompactWindowSettings } = await import('../../server/routes/chat.js');
+const {
+  chatCompatKey,
+  resolveCompactWindowSettings,
+  resolveLinkedWindowInfo,
+  compatKeyAcwFingerprint,
+  decideIdleSlotReuse,
+} = await import('../../server/routes/chat.js');
 import { mkdirSync, writeFileSync } from 'node:fs';
 
 const base = {
@@ -45,10 +51,11 @@ try {
   // 背景:per-spawn --settings 的压缩线(CLAUDE_CODE_MAX_CONTEXT_TOKENS)是 spawn 时按
   // 当时 model 写死的,进程活着改不了。key 去掉 model 后,若指纹不进 key,第三方下切
   // 异窗模型会拿旧压缩线跑新模型(小窗认大窗 → 主动压缩失灵 → 撞上游 overflow)。
-  // keyFor 复刻 POST /chat 调用点写法:同一 resolveCompactWindowSettings 结果取指纹。
+  // keyFor 复刻 POST /chat 调用点写法:同一 acwSettings 与 linkedWin 取指纹。
   const keyFor = (model) => {
     const acwS = resolveCompactWindowSettings(model);
-    return chatCompatKey({ ...base, acw: acwS?.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS ?? null });
+    const linkedW = resolveLinkedWindowInfo(model);
+    return chatCompatKey({ ...base, acw: compatKeyAcwFingerprint(acwS, linkedW) });
   };
   mkdirSync(join(home, '.claude'), { recursive: true });
   mkdirSync(join(home, '.claude-gui'), { recursive: true });
@@ -69,6 +76,45 @@ try {
   writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ model: 'sonnet' }), 'utf8');
   assert.equal(keyFor('claude-sonnet-4-6'), keyFor('claude-opus-5'), '官方 provider 任意模型间照旧热切');
   assert.equal(keyFor('kimi-k3'), keyFor('minimax-m2'), '官方下规则表模型也不受联动影响');
+
+  // ── ①c 含活后台任务时切换 autoCompactWindow 不得命中 defer(r282) ────────
+  // 第三方 1M 模型在「默认 1M」「显式 500K」「显式 200K」间切换时物理窗同为 1048576,
+  // reuseKey.acw 必须纳入生效压缩窗;因 acw 不在 DEFERRABLE_KEY_FIELDS 里,即使含新鲜活后台任务也必须 'close'。
+  {
+    const now = Date.now();
+    const freshTasks = new Map([['t1', { kind: 'shell', createdAt: now }]]);
+    const setSettings = (obj) => writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify(obj), 'utf8');
+    const relayEnv = { ANTHROPIC_BASE_URL: 'https://relay.example/v1' };
+    setSettings({ env: relayEnv });
+    const kDefault = keyFor('deepseek-v4-flash');
+    setSettings({ autoCompactWindow: 500_000, env: relayEnv });
+    const k500k = keyFor('deepseek-v4-flash');
+    setSettings({ autoCompactWindow: 200_000, env: relayEnv });
+    const k200k = keyFor('deepseek-v4-flash');
+    assert.notEqual(JSON.parse(kDefault).acw, JSON.parse(k500k).acw, '默认 1M 切显式 500K 时 acw 指纹必须变化');
+    assert.notEqual(JSON.parse(k500k).acw, JSON.parse(k200k).acw, '显式 500K 切显式 200K 时 acw 指纹必须变化');
+    assert.equal(
+      decideIdleSlotReuse({ slotCompatKey: kDefault, reuseKey: k500k, wantKeepAlive: true, liveTasks: freshTasks, now }),
+      'close',
+      '含活后台任务时默认切显式 500K 不得命中 defer',
+    );
+    assert.equal(
+      decideIdleSlotReuse({ slotCompatKey: k500k, reuseKey: k200k, wantKeepAlive: true, liveTasks: freshTasks, now }),
+      'close',
+      '含活后台任务时显式 500K 切 200K 不得命中 defer',
+    );
+    // 官方 OAuth 下切换显式 autoCompactWindow 同样必须改变 acw 且不命中 defer
+    setSettings({ model: 'claude-sonnet-4-6' });
+    const kOffDef = keyFor('claude-sonnet-4-6');
+    setSettings({ model: 'claude-sonnet-4-6', autoCompactWindow: 150_000 });
+    const kOff150k = keyFor('claude-sonnet-4-6');
+    assert.notEqual(JSON.parse(kOffDef).acw, JSON.parse(kOff150k).acw, '官方切换显式 autoCompactWindow 时 acw 指纹必须变化');
+    assert.equal(
+      decideIdleSlotReuse({ slotCompatKey: kOffDef, reuseKey: kOff150k, wantKeepAlive: true, liveTasks: freshTasks, now }),
+      'close',
+      '官方含活后台任务时切换 autoCompactWindow 不得命中 defer',
+    );
+  }
 
   // ── ② 复用对账行为(与 chat.js 复用块同构的最小执行模型,mock query 计数) ──
   // 结构照抄实现:5s race + epoch 复查 + 失败置 closing。源码守卫(下方③)钉住实现
@@ -157,12 +203,15 @@ try {
   assert.ok(/setModel 超时/.test(reuseBlock) && /Promise\.race/.test(reuseBlock), '必须有 5s 超时 race(不能悬空)');
   // slot 定义带 currentModel 初始化(spawn 时 = options.model 实际值)
   assert.ok(/currentModel: model,/.test(src), 'slot 定义必须初始化 currentModel');
-  // 验收必修1:压缩窗口指纹与 spawn 写入值必须来自【同一次】resolveCompactWindowSettings
-  // 调用(恒一致 + 不重复 IO):POST /chat 里先算 acwSettings,key 取其 MCT,spawn 块复用。
+  // 验收必修1 + r282:压缩窗口指纹与 spawn 写入值必须来自【同一次】resolveCompactWindowSettings
+  // 与 resolveLinkedWindowInfo 调用(恒一致 + 不重复 IO):POST /chat 里先算 acwSettings 与 linkedWin,
+  // key 取 compatKeyAcwFingerprint(acwSettings, linkedWin),spawn 块复用 acwSettings。
   assert.ok(/const acwSettings = resolveCompactWindowSettings\(model\)/.test(src),
     'POST /chat 必须先算一次 acwSettings');
-  assert.ok(/acw: acwSettings\?\.env\?\.CLAUDE_CODE_MAX_CONTEXT_TOKENS \?\? null/.test(src),
-    'compatKey 指纹取自同一次计算结果');
+  assert.ok(/const linkedWin = resolveLinkedWindowInfo\(model\)/.test(src),
+    'POST /chat 必须先算一次 linkedWin');
+  assert.ok(/acw: compatKeyAcwFingerprint\(acwSettings, linkedWin\)/.test(src),
+    'compatKey 指纹取自同一次 acwSettings 与 linkedWin 计算结果');
   assert.ok(/const acw = acwSettings;/.test(src) && !/const acw = resolveCompactWindowSettings\(model\)/.test(src),
     'spawn 块复用同一 acwSettings,不得二次调用(两次调用可能不一致)');
 }
