@@ -24,7 +24,11 @@ mkdirSync(join(home, '.claude-gui'), { recursive: true });
 process.env.HOME = home;   // os.homedir() 在 POSIX 上优先读 $HOME
 process.env.USERPROFILE = home; // Windows 上 homedir() 读 %USERPROFILE%,不同设沙箱失效
 
-const { resolveCompactWindowSettings } = await import('../../server/routes/chat.js');
+const {
+  resolveCompactWindowSettings,
+  resolveLinkedWindowInfo,
+  resolveDisplayWindowInfo,
+} = await import('../../server/routes/chat.js');
 
 const write = (rel, obj) => writeFileSync(join(home, rel), JSON.stringify(obj), 'utf8');
 // 默认场景:第三方 provider(有 ANTHROPIC_BASE_URL),无用户显式设置,无 provider 条目。
@@ -84,6 +88,40 @@ try {
   assert.equal(resolveCompactWindowSettings('k3'), null, 'env CLAUDE_CODE_MAX_CONTEXT_TOKENS 显式设置 → 联动整个让位');
   setup({ settings: { autoCompactWindow: 500_000, env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1', CLAUDE_CODE_MAX_CONTEXT_TOKENS: '300000' } } });
   assert.equal(resolveCompactWindowSettings('k3'), null, '同时设 autoCompactWindow 与 MAX_CONTEXT_TOKENS → 仍整块让位');
+
+  // ── 边界:前导空白、空串、Claude 裸别名(opus/sonnet/haiku)均不得注入 MCT 且走 explicit ──
+  setup({
+    settings: { autoCompactWindow: 500_000, env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1' } },
+    provider: { contextWindow: 1_000_000 },
+  });
+  for (const m of [' claude-sonnet-4-6', '', '   ', 'haiku', 'sonnet', 'opus', ' Opus ']) {
+    assert.equal(resolveCompactWindowSettings(m), null, `模型 ${JSON.stringify(m)} 不得注入 MAX_CONTEXT_TOKENS`);
+    assert.deepEqual(
+      resolveLinkedWindowInfo(m),
+      { window: 500_000, source: 'explicit', origin: 'explicit' },
+      `模型 ${JSON.stringify(m)} 在显式 autoCompactWindow 下应走 explicit`,
+    );
+  }
+
+  // ── 边界:非法显式值(0)与手写 MAX_CONTEXT_TOKENS 下 resolveDisplayWindowInfo 与 init 对齐返 null ──
+  setup({
+    settings: { autoCompactWindow: 0, env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1' } },
+    provider: { contextWindow: 1_000_000, modelWindows: { 'deepseek-flash': 1_048_576 } },
+  });
+  assert.deepEqual(
+    resolveDisplayWindowInfo('deepseek-flash'),
+    { window: null, origin: null },
+    'autoCompactWindow=0(非法值)下首帧展示窗口应与 resolveLinkedWindowInfo 对齐返回 null',
+  );
+  setup({
+    settings: { env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1', CLAUDE_CODE_MAX_CONTEXT_TOKENS: '300000' } },
+    provider: { contextWindow: 1_000_000, modelWindows: { 'deepseek-flash': 1_048_576 } },
+  });
+  assert.deepEqual(
+    resolveDisplayWindowInfo('deepseek-flash'),
+    { window: null, origin: null },
+    '手写 CLAUDE_CODE_MAX_CONTEXT_TOKENS 下首帧展示窗口应让位返回 null',
+  );
 
   // ── 小窗(<100K)照常保护 ────────────────────────────────────────
   // autoCompactWindow 钳到 schema 下限 100K 不会谎报窗口:有效窗口 = min(MAX_CONTEXT_TOKENS,
