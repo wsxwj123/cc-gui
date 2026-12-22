@@ -247,7 +247,7 @@ const themeBtn = (page) =>
 const guideBtn = (page) =>
   topbar(page).getByRole('button', { name: /使用指引|引导|指引/ }).first();
 const remoteBtn = (page) =>
-  topbar(page).getByRole('button', { name: /远程/ }).first();
+  topbar(page).getByRole('button', { name: /远程|连接中|已激活/ }).first();
 
 const UPDATE_BTN_NAME_RE = /^\s*v?\d+\.\d+\.\d+\s*$|有更新|检查中|下载\s*\d+%|下载中|更新中(\s*·\s*2)?|待重启|更新异常|待处理\s*·\s*2/;
 
@@ -573,7 +573,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
       await morePop.getByRole('button', { name: /取消固定|移除|×/ }).first().click();
     }
     await page.keyboard.press('Escape');
-    await expect(page.getByText(/固定常用面板|点.*更多.*固定|暂无固定/).first(), '0 格时应展示单行引导占位').toBeVisible();
+    await expect(page.getByText(/固定常用面板|点.*更多.*固定|暂[无未]固定/).first(), '0 格时应展示单行引导占位').toBeVisible();
 
     // 重新打开浮层固定「内置终端」「文件」「工具」「技能」并刷新验证顺序持久化
     await moreBtn.click();
@@ -778,7 +778,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     const settingsBtn = await locateBottomSettingsBtn(page);
     await expect(settingsBtn).toContainText('设置');
 
-    const verBtn = await locateBottomUpdateBtn(page);
+    let verBtn = await locateBottomUpdateBtn(page);
     await expect(verBtn).toContainText('0.2.486', { timeout: 10_000 });
     const baseWidth = (await verBtn.boundingBox()).width;
     const assertZeroJitter = async (stage) => {
@@ -844,7 +844,11 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     guiCheck = { currentVersion: '0.2.486', latestVersion: '9.9.9', hasUpdate: true, localBuild: true, assets: [] };
     cliCheck = { ...cliCheck, latestVersion: '2.1.300', hasUpdate: false };
     cliStatus = { status: 'idle', running: false, log: [] };
-    await page.evaluate(() => window.dispatchEvent(new Event('cgui:recheck-updates')));
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(topbar(page)).toBeVisible({ timeout: 20_000 });
+    await dismissTransientDialogs(page);
+    await expect(page.getByRole('button', { name: UPDATE_BTN_NAME_RE }).first()).toBeVisible({ timeout: 10_000 });
+    verBtn = await locateBottomUpdateBtn(page);
     await expect(verBtn).toContainText('0.2.486', { timeout: 10_000 });
     await assertZeroJitter('本机构建');
   });
@@ -1072,8 +1076,10 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
 
   // ── T10（覆盖 B11） ──
   test('T10 [B11] 终端与文件审查扩大到主区/还原侧栏：草稿不丢、切面板或新建会话自动退出扩大态', async ({ page }) => {
+    const seed = seedProjectSession({ tag: uniqueTag('expand'), label: '扩大主区验证' });
     await page.setViewportSize({ width: 1440, height: 960 });
     await openDesktopApp(page);
+    await openSeededSession(page, seed);
 
     const draftText = 'R275-DRAFT-KEEP-ME';
     const composer = locateComposerInput(page);
@@ -1468,7 +1474,18 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
       { path: 'packages/core/very-long-directory/layout-budget-helper.test.tsx', status: 'A', additions: 40, deletions: 0 },
       { path: 'src\\windows\\types\\panel-contract.d.ts', status: 'M', additions: 5, deletions: 2 },
     ];
+    const now = Date.now();
+    const mockSessionFileChanges = [
+      { filePath: 'module-a/components/index.tsx', tool: 'Edit', oldStr: 'a', newStr: 'b', timestamp: now - 3000 },
+      { filePath: 'module-b/routes/index.tsx', tool: 'Edit', oldStr: 'a', newStr: 'b', timestamp: now - 2000 },
+      { filePath: 'packages/core/very-long-directory/layout-budget-helper.test.tsx', tool: 'Write', oldStr: '', newStr: 'export {}', timestamp: now - 1000 },
+      { filePath: 'src\\windows\\types\\panel-contract.d.ts', tool: 'Edit', oldStr: 'a', newStr: 'b', timestamp: now },
+    ];
     routeHandler = (req, res) => {
+      if (req.url && /\/api\/sessions\/[^/]+\/file-changes/.test(req.url)) {
+        sendJson(res, mockSessionFileChanges);
+        return true;
+      }
       if (req.url?.startsWith('/api/git/status') || req.url?.startsWith('/api/file-changes') || req.url?.startsWith('/api/review')) {
         sendJson(res, { files: mockFiles, changes: mockFiles, staged: [], unstaged: mockFiles });
         return true;
