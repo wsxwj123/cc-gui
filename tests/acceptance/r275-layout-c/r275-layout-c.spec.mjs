@@ -819,9 +819,13 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await assertZeroJitter('下载 42%');
 
     // 状态：双任务并行更新（同时启动 CLI 更新）→ 显「更新中 · 2」（绝不编造合并百分比）
-    await pop.getByRole('button', { name: /一键更新|立即更新|更新/ }).last().click();
-    const confirmBtn = page.getByRole('button', { name: /^确定$|^确认$/ });
-    if (await confirmBtn.isVisible({ timeout: 1000 }).catch(() => false)) await confirmBtn.click();
+    const cliUpdateBtn = pop.getByRole('button', { name: /^一键更新$/ }).first();
+    await expect(cliUpdateBtn, 'CLI 卡片内应可见「一键更新」按钮').toBeVisible({ timeout: 10_000 });
+    await cliUpdateBtn.click();
+    const confirmBtn = page.getByRole('button', { name: /^确定$|^确认$/ }).first();
+    if (await confirmBtn.waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false)) {
+      await confirmBtn.click();
+    }
     await expect(verBtn).toContainText(/更新中\s*·\s*2/, { timeout: 10_000 });
     await expect(verBtn).not.toContainText('%');
     await assertZeroJitter('更新中 · 2');
@@ -1340,11 +1344,12 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await openDesktopApp(page);
     await openSeededSession(page, seed);
 
-    // 代码块「复制」按钮零抖动（严格限定在消息列表区域内，避免误中侧栏含「复制」的会话行）
+    // 代码块「复制」按钮零抖动（严格限定在消息列表区域内并按可见文本定位，避免误中纯图标复制按钮或侧栏会话行）
     const messageList = page.locator('[data-cgui="message-list"]').first();
     await expect(messageList, '应载入种子会话的消息内容').toContainText(seed.marker, { timeout: 15_000 });
-    const copyBtn = messageList.getByRole('button', { name: /复制/ }).first();
+    const copyBtn = messageList.locator('button', { hasText: /^\s*(复制|已复制)\s*$/ }).first();
     await expect(copyBtn).toBeVisible({ timeout: 15_000 });
+    await expect(copyBtn).toContainText(/^复制$/);
     const copyBefore = await copyBtn.boundingBox();
     await copyBtn.click();
     await expect(copyBtn).toContainText(/已复制/, { timeout: 5_000 });
@@ -1493,6 +1498,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
 
   // ── T18（覆盖 B19） ──
   test('T18 [B19] 鼠标点击输入框无生硬黑色外框（仅容器柔亮）；键盘 Tab 遍历按钮时焦点环清晰可见', async ({ page }) => {
+    seedProjectSession({ tag: uniqueTag('focus'), label: '焦点测试' });
     await page.setViewportSize({ width: 1440, height: 960 });
     await openDesktopApp(page);
 
