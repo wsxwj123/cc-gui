@@ -309,6 +309,13 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
         model: modelEl.classList.contains('group-icon-only'),
         sys: sysEl.classList.contains('group-icon-only'),
       };
+      const savedFlexShrink = {
+        left: leftEl.style.flexShrink,
+        model: modelEl.style.flexShrink,
+        sys: sysEl.style.flexShrink,
+      };
+      // 测量未压缩自然宽时临时禁止收缩，避免在窄窗挂载时量出被压扁的宽度导致少退化溢出
+      for (const k of ['left', 'model', 'sys']) els[k].style.flexShrink = '0';
       // 1) 图文态宽度
       for (const k of ['left', 'model', 'sys']) els[k].classList.remove('group-icon-only');
       const text = {
@@ -326,6 +333,7 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
       // 3) 同帧恢复，不触发中间绘制
       for (const k of ['left', 'model', 'sys']) {
         els[k].classList.toggle('group-icon-only', saved[k]);
+        els[k].style.flexShrink = savedFlexShrink[k];
       }
       // 4) 测量非组直系可见子节点占位与真实 gap（基于 DOM 结构，deps 变时刷新）
       const layoutMetrics = measureHeaderLayoutMetrics(header, groupElSet);
@@ -339,6 +347,14 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
       if (clientW <= 0) return;
       if (!widthsRef.current.measured) {
         measureAll();
+      } else {
+        const curState = stateRef.current;
+        const canDegradeFurther = !(curState.left && curState.model && curState.sys);
+        if (canDegradeFurther && header.scrollWidth > clientW + 1) {
+          // 异步子元素（如 ModelSelector / TopbarHitRate / 字体加载）撑宽导致真实溢出时，
+          // 仅刷新一次自然宽缓存并立刻触发更深一档退化，正常无溢出 resize 零重测。
+          measureAll();
+        }
       }
       const headerCs = getComputedStyle(header);
       const paddingLeft = parseFloat(headerCs.paddingLeft) || 0;

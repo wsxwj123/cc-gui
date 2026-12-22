@@ -1225,7 +1225,7 @@ function TopbarWorkspacePicker() {
         className="h-7 px-2 py-1 rounded-md border border-canvas-deep/70 bg-canvas/70 hover:bg-canvas-warm text-[11px] font-mono text-ink flex items-center gap-1.5 min-w-0 transition-colors"
       >
         <FolderOpen size={13} className="text-ink-muted shrink-0" />
-        <span className="ctrl-label truncate max-w-[148px]">{label}</span>
+        <span className="ctrl-label truncate max-w-[128px]">{label}</span>
         <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       <AnchoredPopover
@@ -1496,6 +1496,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
         {!sidebarCollapsed ? (
           <>
             <aside
+              data-cgui="sidebar"
               style={{ width: sidebarWidth }}
               className="sidebar-flank shrink-0 flex flex-col overflow-hidden"
             >
@@ -14086,7 +14087,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
       </div>
 
       {page === 'history' ? (
-        <div className="flex-1 min-h-0"><UnifiedSidebar /></div>
+        <div data-cgui="sidebar" className="flex-1 min-h-0"><UnifiedSidebar /></div>
       ) : (
         <div className="flex-1 min-h-0 overflow-y-auto">
           {page === 'root' && (
@@ -15502,6 +15503,8 @@ export default function App() {
   }, []);
 
   // Layout C 顶栏三组协同原子退化（必须在 authLocked / isMobile 早返回之前无条件调用，遵循 React hooks 规则）
+  const topbarProviderName = useStore((s) => s.providerName || '');
+  const topbarModelId = useStore((s) => (headerModelKey ? s.modelBySession?.[headerModelKey] : '') || s.currentModel || '');
   const topbarRef = useRef(null);
   const topLeftRef = useRef(null);
   const topModelRef = useRef(null);
@@ -15509,7 +15512,21 @@ export default function App() {
   const topbarAtomic = useAtomicTopbarGroups(
     topbarRef,
     { left: topLeftRef, model: topModelRef, sys: topSysRef },
-    [selectedProject?.hash, headerPane?.sessionId, headerPaneTitle, headerModelKey, headerPermKey, paneCount, sidebarCollapsed, uiFontScale, isMobile, authLocked],
+    [
+      selectedProject?.hash,
+      selectedProject?.path,
+      headerPane?.sessionId,
+      headerPaneTitle,
+      headerModelKey,
+      headerPermKey,
+      topbarProviderName,
+      topbarModelId,
+      paneCount,
+      sidebarCollapsed,
+      uiFontScale,
+      isMobile,
+      authLocked,
+    ],
   );
 
   // All hooks above; safe to short-circuit to the login gate here.
@@ -15629,11 +15646,11 @@ export default function App() {
           <div className="h-4 w-px bg-canvas-deep mx-0.5 shrink-0" aria-hidden="true" />
         </div>
 
-        <div ref={topLeftRef} data-cgui-group="topbar-left" className={`flex items-center gap-1.5 min-w-0 shrink-0${topbarAtomic.left ? ' group-icon-only' : ''}`}>
+        <div ref={topLeftRef} data-cgui-group="topbar-left" className={`flex items-center gap-1.5 min-w-0 shrink${topbarAtomic.left ? ' group-icon-only' : ''}`}>
           <TopbarWorkspacePicker />
           {headerPane && headerPaneTitle && (
             <span
-              className="ctrl-label text-[11.5px] font-body text-ink-soft truncate max-w-[180px]"
+              className="ctrl-label text-[11.5px] font-body text-ink-soft truncate max-w-[140px]"
               title={headerPaneTitle}
             >
               {headerPaneTitle}

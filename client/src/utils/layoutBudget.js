@@ -4,7 +4,7 @@ import { equalPaneWeights } from './home.js';
 
 export { equalPaneWeights };
 
-export const MIN_COMFORTABLE_PANE_PX = 312;
+export const MIN_COMFORTABLE_PANE_PX = 288;
 export const HYSTERESIS_PX = 20;
 export const OVERLAY_GUTTER_PX = 16;
 export const MIN_OVERLAY_W = 260;

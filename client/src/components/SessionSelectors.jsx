@@ -739,7 +739,7 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
         className={`flex items-center gap-1 px-2 py-1 rounded-md hover:bg-canvas-deep transition-colors ${compact ? '' : 'px-2.5'}`}
         title={`模型: ${currentModel}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''}`}>
         <Cpu size={12} className="text-ink-muted shrink-0" />
-        <span className="ctrl-label inline-flex items-center gap-1">
+        <span className="ctrl-label inline-flex items-center gap-1 max-w-[120px] overflow-hidden">
           <ModelBadge model={currentModel} compact={compact} />
           {/* The vendor tag is redundant with the Claude model badge when on the
               official Anthropic endpoint — only show it for relays (DeepSeek/MiMo/

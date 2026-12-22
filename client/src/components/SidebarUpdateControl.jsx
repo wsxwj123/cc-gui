@@ -351,7 +351,7 @@ export function SidebarUpdateControl({
                 )}
                 <button
                   type="button"
-                  onClick={checkGuiUpdate}
+                  onClick={() => checkGuiUpdate()}
                   disabled={guiCheckStatus === 'checking' || guiAu.status === 'checking' || guiAu.status === 'downloading' || guiDl.status === 'downloading'}
                   title="检查 CC-GUI 桌面端更新"
                   className="px-1.5 py-0.5 rounded text-[10.5px] text-ink-muted hover:text-ink hover:bg-black/5 disabled:opacity-50 inline-flex items-center gap-1 transition-colors"
@@ -611,7 +611,7 @@ export function SidebarUpdateControl({
                 )}
                 <button
                   type="button"
-                  onClick={checkCcUpdate}
+                  onClick={() => checkCcUpdate()}
                   disabled={ccCheckStatus === 'checking' || ccRunning}
                   title="检查 Claude Code CLI 更新"
                   className="px-1.5 py-0.5 rounded text-[10.5px] text-ink-muted hover:text-ink hover:bg-black/5 disabled:opacity-50 inline-flex items-center gap-1 transition-colors"
@@ -626,7 +626,7 @@ export function SidebarUpdateControl({
               <div className="flex items-center gap-2 flex-wrap">
                 <button
                   type="button"
-                  onClick={startCcUpdate}
+                  onClick={() => startCcUpdate()}
                   disabled={ccBusy || ccRunning}
                   className="px-2.5 py-1 text-[11.5px] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1"
                 >
@@ -680,7 +680,7 @@ export function SidebarUpdateControl({
                     {ccHasUpdate && (
                       <button
                         type="button"
-                        onClick={startCcUpdate}
+                        onClick={() => startCcUpdate()}
                         disabled={ccBusy || ccRunning}
                         className="text-[11px] text-error/80 hover:text-error underline disabled:opacity-50"
                       >

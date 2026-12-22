@@ -427,12 +427,8 @@ export const useUpdateStore = create((set, get) => {
       const blockMsg = 'Claude Code 正在更新中，请等更新完成后再重启，避免中断导致 claude 路径失效。';
       const failCheckMsg = '无法确认 Claude Code 更新状态，为避免中断可能正在进行的 CLI 更新，暂未自动重启。请稍后重试。';
       set({ lastRestartBlockReason: '' });
-      if (get().ccRunning) {
-        set({ lastRestartBlockReason: blockMsg });
-        if (!silentDialog) await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
-        return false;
-      }
-      // r252:服务端兜底核查（fail-closed：HTTP 非 ok、超时/网络异常或响应结构无效均不得放行重启，避免误杀半截 CLI 更新）。
+      // r252/r275: 优先向服务端 /api/claude-update/status 实时对账（fail-closed：HTTP 非 ok、
+      // 超时/网络异常或响应结构无效均不得放行重启；服务端明确非 running 时同步清理过期 ccRunning 放行）。
       let statusData = null;
       let checkFailed = false;
       try {
@@ -453,11 +449,15 @@ export const useUpdateStore = create((set, get) => {
         if (!silentDialog) await _adapters.confirmDialog(failCheckMsg, { confirmText: '知道了' });
         return false;
       }
-      if (statusData.running === true) {
+      if (statusData.running === true || statusData.status === 'running') {
         get().reconcileCcUpdate();
         set({ lastRestartBlockReason: blockMsg });
         if (!silentDialog) await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
         return false;
+      }
+      // 服务端明确确认 CLI 未在运行：若前端残留过期的 ccRunning 标记，同步归零以免永久卡死重启。
+      if (get().ccRunning) {
+        set({ ccRunning: false, ccBusy: false });
       }
       try {
         await _adapters.invokeTauri('restart_app');

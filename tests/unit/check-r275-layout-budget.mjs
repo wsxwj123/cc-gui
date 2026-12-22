@@ -170,11 +170,12 @@ check('3. 浮动层宽上限遵循 min(rightWidth, max(260, stageWidth - 16))', 
 });
 
 check('4. 停靠 ↔ 浮动覆盖层 20px 滞回防抖边界准确', () => {
-  // 2 屏需求 need = 2 * 312 = 624; rightWidth = 340 -> 停靠需 stageWidth >= 624 + 341 = 965
+  assert.equal(MIN_COMFORTABLE_PANE_PX, 288, '舒适分屏最小宽应为 288px（1440px@zoom1.2 稳稳 3 屏并排）');
+  // 2 屏需求 need = 2 * 288 = 576; rightWidth = 340 -> 停靠需 stageWidth >= 576 + 341 = 917
   const rightWidth = 340;
-  const dockThreshold = 2 * MIN_COMFORTABLE_PANE_PX + rightWidth + 1; // 965
+  const dockThreshold = 2 * MIN_COMFORTABLE_PANE_PX + rightWidth + 1; // 917
 
-  // 从停靠态缩到 964 (< 965) -> 立刻切浮动
+  // 从停靠态缩到 916 (< 917) -> 立刻切浮动
   const enterOverlay = computeLayoutBudget({
     stageWidth: dockThreshold - 1,
     rightOpen: true,
@@ -210,10 +211,10 @@ check('4. 停靠 ↔ 浮动覆盖层 20px 滞回防抖边界准确', () => {
 });
 
 check('5. 聊天区并发分屏折叠 20px 滞回防抖准确', () => {
-  // 无右侧面板，3 屏：2 屏门槛 624，3 屏门槛 936
-  // 降到 935 -> 立即折为 2 屏
+  // 无右侧面板，3 屏：2 屏门槛 576，3 屏门槛 864
+  // 降到 863 -> 立即折为 2 屏
   const foldTo2 = computeLayoutBudget({
-    stageWidth: 3 * MIN_COMFORTABLE_PANE_PX - 1, // 935
+    stageWidth: 3 * MIN_COMFORTABLE_PANE_PX - 1, // 863
     rightOpen: false,
     paneCount: 3,
     activeTabIndex: 0,
@@ -223,9 +224,9 @@ check('5. 聊天区并发分屏折叠 20px 滞回防抖准确', () => {
   assert.equal(foldTo2.foldedTabs, true);
   assert.equal(foldTo2.maxVisiblePanes, 2);
 
-  // 拉宽到 955（< 936 + 20 = 956）仍保持 2 屏不闪烁
+  // 拉宽到 883（< 864 + 20 = 884）仍保持 2 屏不闪烁
   const stay2 = computeLayoutBudget({
-    stageWidth: 3 * MIN_COMFORTABLE_PANE_PX + HYSTERESIS_PX - 1, // 955
+    stageWidth: 3 * MIN_COMFORTABLE_PANE_PX + HYSTERESIS_PX - 1, // 883
     rightOpen: false,
     paneCount: 3,
     activeTabIndex: 0,
@@ -235,9 +236,9 @@ check('5. 聊天区并发分屏折叠 20px 滞回防抖准确', () => {
   assert.equal(stay2.foldedTabs, true);
   assert.equal(stay2.maxVisiblePanes, 2);
 
-  // 拉宽到 956 恢复 3 屏并排
+  // 拉宽到 884 恢复 3 屏并排
   const unfoldTo3 = computeLayoutBudget({
-    stageWidth: 3 * MIN_COMFORTABLE_PANE_PX + HYSTERESIS_PX, // 956
+    stageWidth: 3 * MIN_COMFORTABLE_PANE_PX + HYSTERESIS_PX, // 884
     rightOpen: false,
     paneCount: 3,
     activeTabIndex: 0,
