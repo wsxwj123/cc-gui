@@ -288,7 +288,24 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.486">v0.2.486</a></b>(2026-12-22)· 新增 1 条 · 修复 3 条 · 说明 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.487">v0.2.487</a></b>(2026-12-22)· 优化 1 条 · 修复 1 条</summary>
+
+**优化**
+
+- **版式 C 120fps 拖动与视觉质感精修（r276）**
+
+**修复**
+
+<details><summary>全皮肤输入框聚焦零额外边框（r276）</summary>
+
+在样式顶层兜底压制任意内置或外部导入皮肤（含 `[data-cgui]:focus-visible !important`）对会话/首页 `<textarea>` 强加的聚焦外框，收敛 `whale-song` / `xp` 输入框 `:focus-within` 粗描边，并完整保留键盘 Tab 导航焦点环；同步补充皮肤提示词焦点规范。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.486</b>(2026-12-22)· 新增 1 条 · 修复 3 条 · 说明 1 条</summary>
 
 **新增**
 
