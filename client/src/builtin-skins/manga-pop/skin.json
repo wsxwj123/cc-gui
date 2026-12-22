@@ -31,7 +31,7 @@
     "vars": {
       "--color-canvas": "#ffffff",
       "--color-canvas-warm": "#fffce6",
-      "--color-canvas-deep": "#111111",
+      "--color-canvas-deep": "#e8e4d0",
       "--color-canvas-sunken": "#ffe135",
       "--color-ink": "#111111",
       "--color-ink-soft": "#262626",

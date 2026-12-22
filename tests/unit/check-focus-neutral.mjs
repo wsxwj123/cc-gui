@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 单测:r274/r275 输入框焦点体系 —— textarea 点击零黑框（focus:outline-none + @layer base :focus-visible）
-// + 外层容器克制柔和的 :focus-within 边框提亮 + 键盘 Tab 焦点环清晰可见 + whale-song 守卫。
+// + 外层容器克制柔和的 :focus-within 边框提亮 + 键盘 Tab 焦点环清晰可见 + 内置皮肤守卫。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
@@ -44,7 +44,7 @@ import { readFileSync } from 'node:fs';
 }
 
 // t3 r274/r275: 全局 :focus-visible 必须位于 @layer base 内（否则在 Tailwind v4 中优先级高于 @layer utilities 的 focus:outline-none，
-// 导致首页与会话 <textarea> 点击聚焦时仍出现黑色 2px 焦点框）；内置皮肤 whale-song 同理不得覆盖 textarea/input。
+// 导致首页与会话 <textarea> 点击聚焦时仍出现黑色 2px 焦点框）；内置皮肤同理不得覆盖 textarea/input。
 {
   const css = readFileSync(new URL('../../client/src/index.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   assert.doesNotMatch(

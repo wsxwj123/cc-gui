@@ -1,11 +1,24 @@
 // 初号机 · MAGI 指挥台 — T2 客户端特效脚本
 // 特效：点击发送与快捷卡片时扩散橙紫六边形同步涟漪（无背景简笔画水印）。
 (function () {
+  var root = document.documentElement;
   var body = document.body;
-  if (!body) return;
+  if (!root || !body) return;
+  if (root.getAttribute('data-cgui-skin') !== 'builtin-nerv-eva') return;
+  if (typeof window.__cguiSkinDispose === 'function') {
+    try { window.__cguiSkinDispose(); } catch (_) {}
+  }
   body.setAttribute('data-cgui-nerv-eva', '');
 
   var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduced) {
+    window.__cguiSkinDispose = function () {
+      body.removeAttribute('data-cgui-nerv-eva');
+    };
+    return;
+  }
+
+  var disposed = false;
   var canvas = document.createElement('canvas');
   canvas.className = 'cgui-eva-fx-layer';
   canvas.setAttribute('aria-hidden', 'true');
@@ -19,6 +32,7 @@
   var waves = [];
 
   var resize = function () {
+    if (disposed) return;
     dpr = Math.min(window.devicePixelRatio || 1, 2);
     w = window.innerWidth || 1200;
     h = window.innerHeight || 800;
@@ -47,7 +61,12 @@
 
   var tick = function () {
     rafId = 0;
-    if (!ctx || document.hidden) return;
+    if (disposed || !ctx) return;
+    if (document.hidden) {
+      waves.length = 0;
+      ctx.clearRect(0, 0, w, h);
+      return;
+    }
     ctx.clearRect(0, 0, w, h);
     for (var i = waves.length - 1; i >= 0; i--) {
       var q = waves[i];
@@ -64,12 +83,13 @@
   };
 
   var spawnWave = function (x, y) {
-    if (reduced || !ctx) return;
+    if (disposed || !ctx || document.hidden) return;
     waves.push({ x: x, y: y, r: 14, vr: 3.4, life: 1 });
     if (!rafId) rafId = window.requestAnimationFrame(tick);
   };
 
   var onClick = function (e) {
+    if (disposed) return;
     var t = e.target && e.target.closest
       ? e.target.closest('[data-cgui="send-btn"], [data-testid="home-send"], [data-cgui="panel-dock"] button')
       : null;
@@ -78,14 +98,31 @@
     spawnWave(r.left + r.width / 2, r.top + r.height / 2);
   };
 
+  var onVis = function () {
+    if (disposed || !ctx) return;
+    if (document.hidden) {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      waves.length = 0;
+      ctx.clearRect(0, 0, w, h);
+    }
+  };
+
   window.addEventListener('resize', resize);
   document.addEventListener('click', onClick, true);
+  document.addEventListener('visibilitychange', onVis);
 
   window.__cguiSkinDispose = function () {
+    if (disposed) return;
+    disposed = true;
     if (rafId) window.cancelAnimationFrame(rafId);
     rafId = 0;
+    waves.length = 0;
     window.removeEventListener('resize', resize);
     document.removeEventListener('click', onClick, true);
+    document.removeEventListener('visibilitychange', onVis);
     canvas.remove();
     body.removeAttribute('data-cgui-nerv-eva');
   };

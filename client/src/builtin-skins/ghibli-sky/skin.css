@@ -8,6 +8,7 @@ body[data-cgui-ghibli-sky] {
 :root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] {
   --gh-outline: #0a0e18;
   --gh-shadow: 2px 2px 0 #0a0e18;
+  --color-on-accent: #1a140e;
 }
 
 body[data-cgui-ghibli-sky] #root {
@@ -55,7 +56,7 @@ body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button
   box-shadow: 0 0 0 var(--gh-outline);
 }
 body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"] {
-  background: #4f9d69;
+  background: #357a4e;
   color: #ffffff;
 }
 :root[data-theme="dark"] body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"],
@@ -78,7 +79,7 @@ body[data-cgui-ghibli-sky] [data-cgui="composer"] {
   box-shadow: 3px 3px 0 var(--gh-outline);
 }
 body[data-cgui-ghibli-sky] [data-cgui="send-btn"] {
-  background: #e68a2e;
+  background: #b85614;
   color: #ffffff;
   border: 1.8px solid var(--gh-outline);
   box-shadow: var(--gh-shadow);

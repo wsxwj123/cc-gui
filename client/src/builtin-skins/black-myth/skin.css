@@ -20,6 +20,10 @@ body[data-cgui-black-myth] [data-cgui="topbar"],
 body[data-cgui-black-myth] [data-cgui="topbar-mobile"] {
   background: #14110e !important;
   color: #e4b858;
+  --color-ink: #f6e6c4;
+  --color-ink-soft: #d8c6a2;
+  --color-ink-muted: #b9a47e;
+  --color-ink-faint: #96815d;
   border-bottom: 1px solid rgba(217, 164, 65, 0.42);
   position: relative;
 }
@@ -28,7 +32,7 @@ body[data-cgui-black-myth] [data-cgui="topbar"]::after {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: -2px;
+  bottom: 0;
   height: 2px;
   background: linear-gradient(90deg, transparent 0%, rgba(217, 164, 65, 0.25) 25%, #e8c476 50%, rgba(201, 59, 43, 0.6) 65%, transparent 100%);
   background-size: 220% 100%;

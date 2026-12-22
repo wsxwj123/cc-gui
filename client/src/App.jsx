@@ -663,28 +663,32 @@ function ThemeAppearanceBody() {
               <span className="ml-auto text-[9px] text-ink-faint font-body">当前 {toneKey === 'dark' ? '深色' : '浅色'}</span>
             </div>
             <div className="grid grid-cols-2 gap-1.5 max-h-[300px] overflow-y-auto pr-0.5">
-              {[...THEME_FAMILIES, ...extraThemeFamilies].map((fam) => {
-                const sw = fam[toneKey];
-                const active = themeFamily === fam.id;
-                return (
-                  <button key={fam.id} onClick={() => setTheme(fam.id, themeTone)}
-                    style={{
-                      backgroundColor: sw.bg, color: sw.fg,
-                      borderColor: active ? sw.accent : sw.bg2,
-                      borderWidth: active ? 2 : 1,
-                      boxShadow: active ? `0 0 0 3px ${sw.accent}22` : 'none',
-                    }}
-                    className="text-left px-2 py-2 rounded-lg border flex items-center gap-2 transition-all hover:brightness-110">
-                    <div className="flex gap-0.5 shrink-0 items-stretch">
-                      <div className="w-3 h-6 rounded-sm" style={{ background: sw.accent }} />
-                      <div className="w-1.5 h-6 rounded-sm" style={{ background: sw.bg2 }} />
-                      <div className="w-1.5 h-6 rounded-sm" style={{ background: sw.fg, opacity: 0.85 }} />
-                    </div>
-                    <span style={{ color: sw.fg }} className="text-[10px] font-body font-medium leading-tight flex-1 min-w-0 truncate">{fam.name}</span>
-                    {active && <Check size={12} style={{ color: sw.accent }} className="shrink-0" />}
-                  </button>
-                );
-              })}
+              {(() => {
+                const allFams = [...THEME_FAMILIES, ...extraThemeFamilies];
+                const effectiveId = allFams.some((f) => f.id === themeFamily) ? themeFamily : 'default';
+                return allFams.map((fam) => {
+                  const sw = fam[toneKey];
+                  const active = effectiveId === fam.id;
+                  return (
+                    <button key={fam.id} onClick={() => setTheme(fam.id, themeTone)}
+                      style={{
+                        backgroundColor: sw.bg, color: sw.fg,
+                        borderColor: active ? sw.accent : sw.bg2,
+                        borderWidth: active ? 2 : 1,
+                        boxShadow: active ? `0 0 0 3px ${sw.accent}22` : 'none',
+                      }}
+                      className="text-left px-2 py-2 rounded-lg border flex items-center gap-2 transition-all hover:brightness-110">
+                      <div className="flex gap-0.5 shrink-0 items-stretch">
+                        <div className="w-3 h-6 rounded-sm" style={{ background: sw.accent }} />
+                        <div className="w-1.5 h-6 rounded-sm" style={{ background: sw.bg2 }} />
+                        <div className="w-1.5 h-6 rounded-sm" style={{ background: sw.fg, opacity: 0.85 }} />
+                      </div>
+                      <span style={{ color: sw.fg }} className="text-[10px] font-body font-medium leading-tight flex-1 min-w-0 truncate">{fam.name}</span>
+                      {active && <Check size={12} style={{ color: sw.accent }} className="shrink-0" />}
+                    </button>
+                  );
+                });
+              })()}
             </div>
           </div>
           )}
@@ -13886,7 +13890,7 @@ function MobileAppearancePage({ push }) {
   const chatMode = useStore((s) => s.chatMode);
   const setChatMode = useStore((s) => s.setChatMode);
   const extraThemeFamilies = useStore((s) => s.extraThemeFamilies);
-  const famName = [...THEME_FAMILIES, ...extraThemeFamilies].find((f) => f.id === themeFamily)?.name || themeFamily;
+  const famName = [...THEME_FAMILIES, ...extraThemeFamilies].find((f) => f.id === themeFamily)?.name || '默认';
   const fontName = FONT_OPTIONS.find((f) => f.id === readingFont)?.name || readingFont;
   return (
     <div className="py-2">

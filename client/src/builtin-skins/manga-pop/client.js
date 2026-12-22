@@ -1,17 +1,30 @@
 // 热血漫画 · 黑墨网点 — T2 客户端特效脚本
-// 特效：点击发送或切换功能面板时，在按钮中心瞬间弹出纯矢量漫画爆发星芒（340ms 自动消散）。
+// 特效：点击发送按钮时，在按钮中心瞬间弹出纯矢量漫画爆发星芒（340ms 自动消散）。
 (function () {
+  var root = document.documentElement;
   var body = document.body;
-  if (!body) return;
+  if (!root || !body) return;
+  if (root.getAttribute('data-cgui-skin') !== 'builtin-manga-pop') return;
+  if (typeof window.__cguiSkinDispose === 'function') {
+    try { window.__cguiSkinDispose(); } catch (_) {}
+  }
   body.setAttribute('data-cgui-manga-pop', '');
 
-  var NS = 'http://www.w3.org/2000/svg';
   var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduced) {
+    window.__cguiSkinDispose = function () {
+      body.removeAttribute('data-cgui-manga-pop');
+    };
+    return;
+  }
+
+  var disposed = false;
+  var NS = 'http://www.w3.org/2000/svg';
   var activeNodes = [];
   var timers = [];
 
   var spawnBurst = function (x, y) {
-    if (reduced) return;
+    if (disposed) return;
     var svg = document.createElementNS(NS, 'svg');
     svg.setAttribute('viewBox', '0 0 120 120');
     svg.setAttribute('fill', 'none');
@@ -40,6 +53,7 @@
   };
 
   var onClick = function (e) {
+    if (disposed) return;
     var t = e.target && e.target.closest
       ? e.target.closest('[data-cgui="send-btn"], [data-testid="home-send"]')
       : null;
@@ -51,6 +65,8 @@
   document.addEventListener('click', onClick, true);
 
   window.__cguiSkinDispose = function () {
+    if (disposed) return;
+    disposed = true;
     document.removeEventListener('click', onClick, true);
     for (var i = 0; i < timers.length; i++) window.clearTimeout(timers[i]);
     timers.length = 0;

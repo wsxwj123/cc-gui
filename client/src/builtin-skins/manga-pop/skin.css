@@ -26,6 +26,10 @@ body[data-cgui-manga-pop] [data-cgui="topbar"],
 body[data-cgui-manga-pop] [data-cgui="topbar-mobile"] {
   background: #111111 !important;
   color: #ffe135;
+  --color-ink: #ffffff;
+  --color-ink-soft: #f0f0f0;
+  --color-ink-muted: #c8c8c8;
+  --color-ink-faint: #a6a6a6;
   border-bottom: 2.5px solid #111111;
 }
 :root[data-theme="dark"] body[data-cgui-manga-pop] [data-cgui="topbar"],

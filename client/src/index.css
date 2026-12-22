@@ -290,7 +290,7 @@
   --cgui-rail-bg: #EFEFF3;
   --cgui-surface-elevated: #FFFFFF;
 }
-:root[data-cgui-theme]:not([data-cgui-theme="glass-classic"]):not([data-cgui-theme="glass-classic-dark"]) {
+:where(:root[data-cgui-theme]:not([data-cgui-theme="glass-classic"]):not([data-cgui-theme="glass-classic-dark"])) {
   --cgui-brand: var(--color-accent);
   --cgui-brand-soft: var(--color-accent-subtle);
   --cgui-brand-border: color-mix(in srgb, var(--color-accent) 48%, transparent);
@@ -317,9 +317,9 @@
   --color-ink-faint: #71717E;
   --color-ink-ghost: #484854;
 
-  /* 深色默认强调色：低饱和暖陶土(配白字清晰克制，告别死沉灰) */
-  --color-accent: #D96E48;
-  --color-accent-hover: #E37E59;
+  /* 深色默认强调色：低饱和暖陶土(配白字对比度 ≥ 4.6:1 过 AA) */
+  --color-accent: #C0522E;
+  --color-accent-hover: #D4633E;
   --color-accent-subtle: rgba(217, 110, 72, 0.16);
   --color-accent-muted: rgba(217, 110, 72, 0.30);
   --color-on-accent: #FFFFFF;
@@ -1910,21 +1910,21 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   border-color: var(--color-canvas-deep);
   box-shadow: 0 20px 46px -10px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.09);
 }
-:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .chat-composer,
-:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .cgui-home-composer {
+:where(:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .chat-composer,
+:where(:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .cgui-home-composer {
   background: var(--cgui-surface-elevated);
   border: 1px solid var(--color-canvas-sunken);
   border-radius: 14px;
   box-shadow: 0 2px 10px -4px rgba(0, 0, 0, 0.07);
 }
-:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .chat-composer,
-:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .cgui-home-composer,
-:root[data-theme="auto"]:where([data-theme-system="dark"]):not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .chat-composer,
-:root[data-theme="auto"]:where([data-theme-system="dark"]):not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .cgui-home-composer {
+:where(:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .chat-composer,
+:where(:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .cgui-home-composer,
+:where(:root[data-theme="auto"]:where([data-theme-system="dark"]):not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .chat-composer,
+:where(:root[data-theme="auto"]:where([data-theme-system="dark"]):not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .cgui-home-composer {
   border-color: var(--color-canvas-deep);
   box-shadow: 0 4px 14px -6px rgba(0, 0, 0, 0.45);
 }
-:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .cgui-home-composer:focus-within {
+:where(:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .cgui-home-composer:focus-within {
   border-color: var(--cgui-brand-border);
 }
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) [data-cgui-pane-split]:not([data-pane-count="1"]) [data-testid="pane"][data-pane-focused="1"] {

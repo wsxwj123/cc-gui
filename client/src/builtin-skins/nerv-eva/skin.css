@@ -9,6 +9,7 @@ body[data-cgui-nerv-eva] {
 :root[data-theme="dark"] body[data-cgui-nerv-eva],
 :root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-nerv-eva] {
   --eva-grid: rgba(255, 107, 0, 0.08);
+  --color-on-accent: #120c08;
 }
 
 /* 战术微网格画布 */
@@ -26,6 +27,10 @@ body[data-cgui-nerv-eva] [data-cgui="topbar"],
 body[data-cgui-nerv-eva] [data-cgui="topbar-mobile"] {
   background: #161024 !important;
   color: #ff7a1a;
+  --color-ink: #f4eeff;
+  --color-ink-soft: #e2d8f5;
+  --color-ink-muted: #b8a5db;
+  --color-ink-faint: #9580be;
   border-bottom: 1px solid #483070;
   position: relative;
 }
@@ -34,8 +39,8 @@ body[data-cgui-nerv-eva] [data-cgui="topbar"]::after {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: -6px;
-  height: 5px;
+  bottom: 0;
+  height: 3px;
   background: repeating-linear-gradient(-45deg, #ff6b00 0 10px, #120d1c 10px 20px);
   background-size: 28px 28px;
   animation: cgui-eva-hazard 8s linear infinite;
@@ -58,6 +63,14 @@ body[data-cgui-nerv-eva] [data-cgui="topbar"] button:hover {
 body[data-cgui-nerv-eva] [data-cgui="sidebar"] {
   background: #1a122a !important;
   color: #f4eeff;
+  --color-ink: #f4eeff;
+  --color-ink-soft: #dfd4f5;
+  --color-ink-muted: #b8a5db;
+  --color-ink-faint: #9580be;
+  --color-ink-ghost: #5a4483;
+  --color-canvas-warm: rgba(255, 107, 0, 0.16);
+  --color-canvas-deep: rgba(124, 58, 237, 0.28);
+  --cgui-surface-elevated: #24193b;
   border-right: 1px solid #3f2b63;
 }
 body[data-cgui-nerv-eva] [data-cgui="sidebar"] [data-cgui="sidebar-search"] {

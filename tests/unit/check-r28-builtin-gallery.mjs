@@ -4,8 +4,8 @@
 // mock fetch 服务端列表为空,内置皮肤仍激活;未知 id 仍清)、t4 SkinPanel 区块源码哨兵。
 // 依赖:vite-raw-hooks(node 加载 ?raw)+ 最小 DOM/localStorage/fetch 假身(行为级跑通
 // reconcile → activateSkin → applySkinDom → loadT2 全链,不碰真浏览器)。
-// 前置:client/src/builtin-skins/{miku,xp,whale-song}/ 四件套已落地(移植代理产出);
-// 未落地时 t1 即红 —— 这正是「三套齐全」哨兵的职责。
+// 前置:client/src/builtin-skins/{grand-line,nerv-eva,black-myth,ghibli-sky,manga-pop}/ 四件套已落地；
+// 未落地时 t1 即红 —— 这正是「五套齐全」哨兵的职责。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';

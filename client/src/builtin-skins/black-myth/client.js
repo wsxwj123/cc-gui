@@ -1,11 +1,24 @@
 // 玄墨金漆 · 东方神话 — T2 客户端特效脚本
 // 特效：1) 缓慢上浮飘散的鎏金余烬灵韵粒子（篝火金灰感）；2) 发送时泛起水墨金环波纹。
 (function () {
+  var root = document.documentElement;
   var body = document.body;
-  if (!body) return;
+  if (!root || !body) return;
+  if (root.getAttribute('data-cgui-skin') !== 'builtin-black-myth') return;
+  if (typeof window.__cguiSkinDispose === 'function') {
+    try { window.__cguiSkinDispose(); } catch (_) {}
+  }
   body.setAttribute('data-cgui-black-myth', '');
 
   var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduced) {
+    window.__cguiSkinDispose = function () {
+      body.removeAttribute('data-cgui-black-myth');
+    };
+    return;
+  }
+
+  var disposed = false;
   var canvas = document.createElement('canvas');
   canvas.className = 'cgui-bm-fx-layer';
   canvas.setAttribute('aria-hidden', 'true');
@@ -20,6 +33,7 @@
   var rings = [];
 
   var resize = function () {
+    if (disposed) return;
     dpr = Math.min(window.devicePixelRatio || 1, 2);
     w = window.innerWidth || 1200;
     h = window.innerHeight || 800;
@@ -45,7 +59,7 @@
   }
 
   var onClick = function (e) {
-    if (reduced) return;
+    if (disposed) return;
     var t = e.target && e.target.closest ? e.target.closest('[data-cgui="send-btn"], [data-testid="home-send"]') : null;
     if (!t) return;
     var r = t.getBoundingClientRect();
@@ -54,7 +68,7 @@
 
   var tick = function () {
     rafId = 0;
-    if (!ctx || document.hidden) return;
+    if (disposed || !ctx || document.hidden) return;
     ctx.clearRect(0, 0, w, h);
     for (var i = 0; i < embers.length; i++) {
       var m = embers[i];
@@ -91,7 +105,7 @@
   };
 
   var onVis = function () {
-    if (!document.hidden && !reduced && !rafId && ctx) {
+    if (!disposed && !document.hidden && !rafId && ctx) {
       rafId = window.requestAnimationFrame(tick);
     }
   };
@@ -99,9 +113,11 @@
   window.addEventListener('resize', resize);
   document.addEventListener('click', onClick, true);
   document.addEventListener('visibilitychange', onVis);
-  if (!reduced && ctx) rafId = window.requestAnimationFrame(tick);
+  if (ctx) rafId = window.requestAnimationFrame(tick);
 
   window.__cguiSkinDispose = function () {
+    if (disposed) return;
+    disposed = true;
     if (rafId) window.cancelAnimationFrame(rafId);
     rafId = 0;
     window.removeEventListener('resize', resize);

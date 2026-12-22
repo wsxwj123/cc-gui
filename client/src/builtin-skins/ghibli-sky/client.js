@@ -1,11 +1,24 @@
 // 夏日云海 · 手绘绘本 — T2 客户端特效脚本
 // 特效：浅色模式柔和慢飘的夏日蒲公英绒毛；深色模式自动切换为油屋暖金萤火虫微光慢舞。
 (function () {
+  var root = document.documentElement;
   var body = document.body;
-  if (!body) return;
+  if (!root || !body) return;
+  if (root.getAttribute('data-cgui-skin') !== 'builtin-ghibli-sky') return;
+  if (typeof window.__cguiSkinDispose === 'function') {
+    try { window.__cguiSkinDispose(); } catch (_) {}
+  }
   body.setAttribute('data-cgui-ghibli-sky', '');
 
   var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduced) {
+    window.__cguiSkinDispose = function () {
+      body.removeAttribute('data-cgui-ghibli-sky');
+    };
+    return;
+  }
+
+  var disposed = false;
   var canvas = document.createElement('canvas');
   canvas.className = 'cgui-gh-fx-layer';
   canvas.setAttribute('aria-hidden', 'true');
@@ -19,13 +32,13 @@
   var bits = [];
 
   var isDark = function () {
-    var root = document.documentElement;
     var mode = root.getAttribute('data-theme');
     if (mode === 'dark') return true;
     return mode === 'auto' && root.getAttribute('data-theme-system') === 'dark';
   };
 
   var resize = function () {
+    if (disposed) return;
     dpr = Math.min(window.devicePixelRatio || 1, 2);
     w = window.innerWidth || 1200;
     h = window.innerHeight || 800;
@@ -51,7 +64,7 @@
 
   var tick = function () {
     rafId = 0;
-    if (!ctx || document.hidden) return;
+    if (disposed || !ctx || document.hidden) return;
     ctx.clearRect(0, 0, w, h);
     var dark = isDark();
     for (var i = 0; i < bits.length; i++) {
@@ -64,7 +77,6 @@
       if (b.y > h + 14) b.y = -14;
       var glow = b.a * (0.55 + 0.45 * Math.sin(b.p * 1.6));
       if (dark) {
-        // 暖金萤火虫微光
         ctx.beginPath();
         ctx.arc(b.x, b.y, b.r * 2.4, 0, Math.PI * 2);
         ctx.fillStyle = 'rgba(244, 184, 82, ' + (glow * 0.28).toFixed(3) + ')';
@@ -74,7 +86,6 @@
         ctx.fillStyle = 'rgba(255, 232, 160, ' + (glow * 0.95).toFixed(3) + ')';
         ctx.fill();
       } else {
-        // 夏日蒲公英微绒点
         ctx.beginPath();
         ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
         ctx.fillStyle = 'rgba(255, 255, 255, ' + (glow * 0.95).toFixed(3) + ')';
@@ -88,16 +99,18 @@
   };
 
   var onVis = function () {
-    if (!document.hidden && !reduced && !rafId && ctx) {
+    if (!disposed && !document.hidden && !rafId && ctx) {
       rafId = window.requestAnimationFrame(tick);
     }
   };
 
   window.addEventListener('resize', resize);
   document.addEventListener('visibilitychange', onVis);
-  if (!reduced && ctx) rafId = window.requestAnimationFrame(tick);
+  if (ctx) rafId = window.requestAnimationFrame(tick);
 
   window.__cguiSkinDispose = function () {
+    if (disposed) return;
+    disposed = true;
     if (rafId) window.cancelAnimationFrame(rafId);
     rafId = 0;
     window.removeEventListener('resize', resize);

@@ -1,12 +1,24 @@
 // 伟大航路 · 航海令 — T2 客户端特效脚本
 // 特效：1) 海风金尘轻粒子缓慢漂浮；2) 点击发送按钮时迸发金色/朱红星辉脉冲。零外部资源，卸载彻底清理。
 (function () {
+  var root = document.documentElement;
   var body = document.body;
-  if (!body) return;
+  if (!root || !body) return;
+  if (root.getAttribute('data-cgui-skin') !== 'builtin-grand-line') return;
+  if (typeof window.__cguiSkinDispose === 'function') {
+    try { window.__cguiSkinDispose(); } catch (_) {}
+  }
   body.setAttribute('data-cgui-grand-line', '');
 
-  // 轻量海风金尘 + 发送脉冲 Canvas 特效
   var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduced) {
+    window.__cguiSkinDispose = function () {
+      body.removeAttribute('data-cgui-grand-line');
+    };
+    return;
+  }
+
+  var disposed = false;
   var canvas = document.createElement('canvas');
   canvas.className = 'cgui-gl-fx-layer';
   canvas.setAttribute('aria-hidden', 'true');
@@ -21,6 +33,7 @@
   var sparks = [];
 
   var resize = function () {
+    if (disposed) return;
     dpr = Math.min(window.devicePixelRatio || 1, 2);
     w = window.innerWidth || 1200;
     h = window.innerHeight || 800;
@@ -45,7 +58,7 @@
   }
 
   var spawnBurst = function (x, y) {
-    if (reduced) return;
+    if (disposed) return;
     for (var j = 0; j < 14; j++) {
       var ang = (Math.PI * 2 * j) / 14 + (Math.random() - 0.5) * 0.25;
       var spd = 1.1 + Math.random() * 2.1;
@@ -62,6 +75,7 @@
   };
 
   var onClick = function (e) {
+    if (disposed) return;
     var t = e.target && e.target.closest ? e.target.closest('[data-cgui="send-btn"], [data-testid="home-send"]') : null;
     if (!t) return;
     var r = t.getBoundingClientRect();
@@ -70,7 +84,7 @@
 
   var tick = function () {
     rafId = 0;
-    if (!ctx || document.hidden) return;
+    if (disposed || !ctx || document.hidden) return;
     ctx.clearRect(0, 0, w, h);
     for (var i = 0; i < motes.length; i++) {
       var m = motes[i];
@@ -106,7 +120,7 @@
   };
 
   var onVis = function () {
-    if (!document.hidden && !reduced && !rafId && ctx) {
+    if (!disposed && !document.hidden && !rafId && ctx) {
       rafId = window.requestAnimationFrame(tick);
     }
   };
@@ -114,9 +128,11 @@
   window.addEventListener('resize', resize);
   document.addEventListener('click', onClick, true);
   document.addEventListener('visibilitychange', onVis);
-  if (!reduced && ctx) rafId = window.requestAnimationFrame(tick);
+  if (ctx) rafId = window.requestAnimationFrame(tick);
 
   window.__cguiSkinDispose = function () {
+    if (disposed) return;
+    disposed = true;
     if (rafId) window.cancelAnimationFrame(rafId);
     rafId = 0;
     window.removeEventListener('resize', resize);
