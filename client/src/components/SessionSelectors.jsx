@@ -94,7 +94,7 @@ export function fixedCalibration() {
 // 不传 = 既有行为逐字不变。
 // testId:可选可测锚,透传到浮层根元素(不传 = 不加属性,既有调用方零变化)。
 // 浮层是 portal,DOM 上不在触发按钮附近,只能由调用方在这里点名。
-export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down', align = 'left', gap: gapProp = 8, clampSelector = null, topAlignRef = null, ignoreOutsideSelector = null, className = '', 'data-testid': testId, children }) {
+export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down', align = 'left', gap: gapProp = 8, clampSelector = null, topAlignRef = null, ignoreOutsideSelector = null, role = 'dialog', className = '', 'data-testid': testId, children }) {
   const elRef = useRef(null);
   const [pos, setPos] = useState(null);
   const [bump, setBump] = useState(0);
@@ -175,7 +175,7 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
     ? `min(${pos.maxWidth}px, calc(var(--app-w, 100vw) - 16px))`
     : 'calc(var(--app-w, 100vw) - 16px)';
   return createPortal(
-    <div ref={elRef} data-testid={testId}
+    <div ref={elRef} role={role} data-testid={testId}
       style={{
         position: 'fixed',
         left: pos ? pos.left : 0,

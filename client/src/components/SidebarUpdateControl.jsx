@@ -247,16 +247,13 @@ export function SidebarUpdateControl({
 
   const handleRestartNow = async () => {
     setRestartBlockedReason('');
-    if (ccRunning) {
-      setRestartBlockedReason('Claude Code 正在更新中，请等更新完成后再重启，避免中断导致 claude 路径失效。');
-    }
-    const ok = await restartGuiApp();
+    // r275: 在更新浮层内使用 silentDialog=true 走 fail-closed 强阻断核查，
+    // 阻断原因直接内联展示在浮层内，避免全屏模态框盖死浮层交互。
+    const ok = await restartGuiApp({ silentDialog: true });
     if (!ok) {
-      if (useUpdateStore.getState().ccRunning) {
-        setRestartBlockedReason('Claude Code 正在更新中，已拦截重启，请等待 CLI 更新完成。');
-      } else {
-        setRestartBlockedReason('未执行重启（请查看提示原因后重试）。');
-      }
+      const reason = useUpdateStore.getState().lastRestartBlockReason;
+      setConfirmRestart(false);
+      setRestartBlockedReason(reason || '未执行重启（请查看提示原因后重试）。');
     }
   };
 
@@ -456,7 +453,11 @@ export function SidebarUpdateControl({
                     )}
 
                     {restartBlockedReason && (
-                      <div className="text-[11px] text-error bg-error/10 border border-error/25 rounded p-1.5">
+                      <div
+                        role="alert"
+                        data-testid="restart-blocked-reason"
+                        className="text-[11px] text-error bg-error/10 border border-error/25 rounded p-1.5 whitespace-pre-line"
+                      >
                         {restartBlockedReason}
                       </div>
                     )}

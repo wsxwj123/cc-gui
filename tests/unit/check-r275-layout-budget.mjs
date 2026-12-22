@@ -92,6 +92,8 @@ check('1. 13 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   assert.equal(formatPanelShortcut('settings', true), '⌘0');
   assert.equal(formatPanelShortcut('memory', true), '');
   assert.equal(PANEL_META.settings.shortLabel, '设置');
+  assert.equal(PANEL_META.term.label, '内置终端');
+  assert.equal(PANEL_META.term.shortLabel, '终端');
 });
 
 check('2. 扩大主区与窄窗浮动/折叠严格互斥，且仅 term/changes 允许扩大', () => {

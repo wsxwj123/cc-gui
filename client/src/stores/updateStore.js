@@ -87,6 +87,8 @@ let _ccStreamInFlight = false;
 let _reconcilePromise = null;
 const reconnectRef = { current: 0 };
 let _installPollTimer = null;
+let _guiCheckSeq = 0;
+let _ccCheckSeq = 0;
 
 function dispatchRecheckUpdates() {
   try {
@@ -122,6 +124,8 @@ const initialState = {
 
   // 角标已完成/失败提示手动关闭标记
   cornerDismissed: false,
+  // 最近一次重启被强阻断/失败的原因（供浮层内联展示，不依赖模态弹窗）
+  lastRestartBlockReason: '',
 };
 
 export const useUpdateStore = create((set, get) => {
@@ -300,10 +304,18 @@ export const useUpdateStore = create((set, get) => {
     },
 
     checkGuiUpdate: async () => {
+      const seq = ++_guiCheckSeq;
       set({ guiCheckStatus: 'checking', guiCheckError: null });
       try {
         const r = await _adapters.fetch('/api/version-check');
+        if (!r || ('ok' in r && !r.ok)) {
+          const d = await r?.json?.().catch(() => ({})) || {};
+          if (seq !== _guiCheckSeq) return;
+          set({ guiCheckStatus: 'err', guiCheckError: d.error || `HTTP ${r?.status || 'ERR'}` });
+          return;
+        }
         const d = await r.json();
+        if (seq !== _guiCheckSeq) return;
         if (d.error) {
           set((s) => ({
             guiCheckStatus: 'err',
@@ -314,6 +326,7 @@ export const useUpdateStore = create((set, get) => {
           set({ guiCheckStatus: 'ok', guiCheckError: null, guiInfo: d });
         }
       } catch (e) {
+        if (seq !== _guiCheckSeq) return;
         set({ guiCheckStatus: 'err', guiCheckError: e.message || '网络错误' });
       }
     },
@@ -409,21 +422,24 @@ export const useUpdateStore = create((set, get) => {
       }
     },
 
-    restartGuiApp: async () => {
+    restartGuiApp: async (opts = {}) => {
+      const silentDialog = opts?.silentDialog === true;
       const blockMsg = 'Claude Code 正在更新中，请等更新完成后再重启，避免中断导致 claude 路径失效。';
       const failCheckMsg = '无法确认 Claude Code 更新状态，为避免中断可能正在进行的 CLI 更新，暂未自动重启。请稍后重试。';
+      set({ lastRestartBlockReason: '' });
       if (get().ccRunning) {
-        await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
+        set({ lastRestartBlockReason: blockMsg });
+        if (!silentDialog) await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
         return false;
       }
       // r252:服务端兜底核查（fail-closed：HTTP 非 ok、超时/网络异常或响应结构无效均不得放行重启，避免误杀半截 CLI 更新）。
       let statusData = null;
       let checkFailed = false;
       try {
-        const opts = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        const fetchOpts = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
           ? { signal: AbortSignal.timeout(1500) }
           : undefined;
-        const res = await _adapters.fetch('/api/claude-update/status', opts);
+        const res = await _adapters.fetch('/api/claude-update/status', fetchOpts);
         if (!res || ('ok' in res && !res.ok)) {
           checkFailed = true;
         } else {
@@ -433,12 +449,14 @@ export const useUpdateStore = create((set, get) => {
         checkFailed = true;
       }
       if (checkFailed || !statusData || typeof statusData !== 'object' || typeof statusData.running !== 'boolean') {
-        await _adapters.confirmDialog(failCheckMsg, { confirmText: '知道了' });
+        set({ lastRestartBlockReason: failCheckMsg });
+        if (!silentDialog) await _adapters.confirmDialog(failCheckMsg, { confirmText: '知道了' });
         return false;
       }
       if (statusData.running === true) {
         get().reconcileCcUpdate();
-        await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
+        set({ lastRestartBlockReason: blockMsg });
+        if (!silentDialog) await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
         return false;
       }
       try {
@@ -448,10 +466,11 @@ export const useUpdateStore = create((set, get) => {
         const quitHint = get().guiInfo?.serverPlatform === 'win32'
           ? '请手动完全退出 CC-GUI 再重新打开即可完成更新。'
           : '请手动完全退出 App(Cmd+Q)再重新打开即可完成更新。';
-        await _adapters.confirmDialog(
-          '自动重启失败：' + String(e?.message || e) + `\n\n更新其实已下载安装，${quitHint}`,
-          { confirmText: '知道了' },
-        );
+        const errMsg = '自动重启失败：' + String(e?.message || e) + `\n\n更新其实已下载安装，${quitHint}`;
+        set({ lastRestartBlockReason: errMsg });
+        if (!silentDialog) {
+          await _adapters.confirmDialog(errMsg, { confirmText: '知道了' });
+        }
         return false;
       }
     },
@@ -472,21 +491,34 @@ export const useUpdateStore = create((set, get) => {
       }
     },
 
-    checkCcUpdate: async () => {
+    checkCcUpdate: async ({ withInstalls = true } = {}) => {
+      const seq = ++_ccCheckSeq;
       set({ ccCheckStatus: 'checking', ccLoadError: false });
       try {
-        const d = await (await _adapters.fetch('/api/claude-version-check')).json();
+        const r = await _adapters.fetch('/api/claude-version-check');
+        if (!r || ('ok' in r && !r.ok)) {
+          const d = await r?.json?.().catch(() => ({})) || {};
+          if (seq !== _ccCheckSeq) return;
+          set((s) => ({
+            ccCheckStatus: 'err',
+            ccInfo: { ...(s.ccInfo || {}), error: d.error || `HTTP ${r?.status || 'ERR'}` },
+          }));
+          return;
+        }
+        const d = await r.json();
+        if (seq !== _ccCheckSeq) return;
         set({
           ccInfo: d,
-          ccCheckStatus: d.error ? 'err' : 'ok',
+          ccCheckStatus: d.installed === false ? 'idle' : (d.error ? 'err' : 'ok'),
         });
       } catch (e) {
+        if (seq !== _ccCheckSeq) return;
         set((s) => ({
           ccCheckStatus: 'err',
           ccInfo: { ...(s.ccInfo || {}), error: e.message || '网络错误' },
         }));
       }
-      get().loadCcInstalls();
+      if (withInstalls) get().loadCcInstalls();
     },
 
     loadCcInstalls: async () => {
@@ -875,9 +907,11 @@ export function summarizeDualUpdateStatus(state = {}, currentVersion = '') {
 }
 
 // 顶层具名导出，便于组件、App.jsx 与单测直接调用。
+export const checkGuiUpdate = () => useUpdateStore.getState().checkGuiUpdate();
+export const checkCcUpdate = (opts) => useUpdateStore.getState().checkCcUpdate(opts);
 export const startGuiAutoUpdate = () => useUpdateStore.getState().startGuiAutoUpdate();
 export const startGuiDownload = (asset) => useUpdateStore.getState().startGuiDownload(asset);
-export const restartGuiApp = () => useUpdateStore.getState().restartGuiApp();
+export const restartGuiApp = (opts) => useUpdateStore.getState().restartGuiApp(opts);
 export const doUpdateStream = (opts) => useUpdateStore.getState().doUpdateStream(opts);
 export const startCcUpdate = () => useUpdateStore.getState().startCcUpdate();
 export const cancelCcUpdate = () => useUpdateStore.getState().cancelCcUpdate();

@@ -167,7 +167,7 @@ import {
   readPaneWeightsForCount,
   writePaneWeightsForCount,
 } from './utils/layoutBudget.js';
-import { syncPollResults, reconcileCcUpdate } from './stores/updateStore.js';
+import { useUpdateStore, checkGuiUpdate, checkCcUpdate, reconcileCcUpdate } from './stores/updateStore.js';
 import { FileExplorerPanel } from './components/FileExplorerPanel.jsx';
 import { SkillsPanel } from './components/SkillsPanel.jsx';
 import { MarketPanel } from './components/MarketPanel.jsx';
@@ -1800,7 +1800,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
               style={paneStyle}
               className={soloPane
                 ? 'flex-1 flex flex-col relative overflow-hidden min-w-0'
-                : `flex flex-col relative my-3 mx-1.5 rounded-panel overflow-hidden transition-shadow border-t-2 ${
+                : `flex flex-col relative my-3 rounded-panel overflow-hidden transition-shadow border-t-2 ${
                     focused
                       ? 'border-t-accent ring-1 ring-accent/35 shadow-popover'
                       : 'border-t-transparent ring-1 ring-canvas-deep/40'
@@ -14169,7 +14169,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
 function MobileTopBar({ onMenu, onNew, title }) {
   return (
     <header data-cgui="topbar-mobile" className="mobile-topbar glass-bar h-12 px-2 flex items-center gap-1 shrink-0 relative z-40">
-      <button onClick={onMenu} className="btn-glass p-2 shrink-0" title="会话">
+      <button type="button" onClick={onMenu} className="btn-glass p-2 shrink-0" aria-label="打开会话列表菜单" title="会话菜单">
         <Menu size={18} className="text-ink-muted" />
       </button>
       <div className="flex-1 min-w-0 flex items-center justify-center gap-1.5">
@@ -14839,23 +14839,16 @@ export default function App() {
       const now = Date.now();
       if (!force && now - lastRun < 5 * 60_000) return;
       lastRun = now;
+      // r275: 经由 updateStore.checkGuiUpdate / checkCcUpdate 并行发起，
+      // 请求在途期间立即置 checking，底栏版本号位实时显示「检查中」，返回后自动恢复最新状态。
+      await Promise.all([
+        checkGuiUpdate(),
+        checkCcUpdate({ withInstalls: false }),
+      ]);
+      const { guiInfo, ccInfo } = useUpdateStore.getState();
       const n = {};
-      let guiData = null;
-      let ccData = null;
-      // 本机 bot 版(localBuild)不提示 GUI 更新:app 内更新会覆盖丢 bot(SettingsPanel 也硬 gate
-      // 了下载入口),且本机版本号通常≥公开版,提示"有新版"是误导。version-check 响应已含 localBuild,
-      // 直接取用,不必多打 /api/health。Claude Code 更新与此无关,照常提示。
-      try {
-        const d = await (await fetch('/api/version-check')).json();
-        guiData = d;
-        if (d.hasUpdate && !d.localBuild) n.gui = d.latestVersion;
-      } catch {}
-      try {
-        const d = await (await fetch('/api/claude-version-check')).json();
-        ccData = d;
-        if (d.hasUpdate) n.cc = d.latestVersion;
-      } catch {}
-      syncPollResults({ guiData, ccData });
+      if (guiInfo?.hasUpdate && !guiInfo.localBuild) n.gui = guiInfo.latestVersion;
+      if (ccInfo?.hasUpdate) n.cc = ccInfo.latestVersion;
       setUpdateNotice((n.gui || n.cc) ? n : null);
     };
     // r148 P8:启动时的这一次延后到启动闸之后(两个接口都要问外网,不必和首屏请求挤在第一批)。

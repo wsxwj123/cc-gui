@@ -201,8 +201,13 @@ export function GuideTour({ open, onClose, hasProject, modal = true }) {
       {/* 点暗区跳过 —— 只在说明卡真实可见时才拦截整页点击;非模态(auto)不拦截 */}
       {modal && pos && <div className="absolute inset-0 pointer-events-auto" onClick={onClose} />}
       {/* 说明卡 */}
-      <div ref={tipRef} style={{ position: 'fixed', width: TIP_W, top: pos?.top ?? 0, left: pos?.left ?? 0, visibility: pos ? 'visible' : 'hidden', zIndex: 5 }}
-        className="bg-canvas border border-canvas-deep rounded-panel shadow-popover p-4 animate-glass-rise pointer-events-auto">
+      <div
+        ref={tipRef}
+        role="dialog"
+        aria-label="使用指引"
+        style={{ position: 'fixed', width: TIP_W, top: pos?.top ?? 0, left: pos?.left ?? 0, visibility: pos ? 'visible' : 'hidden', zIndex: 5 }}
+        className="bg-canvas border border-canvas-deep rounded-panel shadow-popover p-4 animate-glass-rise pointer-events-auto"
+      >
         {step.group && (
           <div className="mb-1">
             <span className="inline-block px-1.5 py-0.5 rounded bg-accent/10 text-accent text-[10px] font-mono">

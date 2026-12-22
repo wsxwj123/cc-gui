@@ -56,7 +56,7 @@ export const PANEL_META = Object.freeze({
     id: 'term',
     shortcutKey: '2',
     shortLabel: '终端',
-    label: '终端',
+    label: '内置终端',
     scope: 'project',
     defaultWidth: 410,
     expandable: true,
