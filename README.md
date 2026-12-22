@@ -288,6 +288,19 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.493">v0.2.493</a></b>(2026-12-22)· 优化 1 条</summary>
+
+**优化**
+
+<details><summary>移除压缩分隔线中的勾选图标（r281）</summary>
+
+- 去掉 `/compact` 压缩分隔线前的 `✅` 图标，保留干净的纯文字提示「上下文已压缩，可继续对话。」。
+
+</details>
+
+</details>
+
+<details>
 <summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.492">v0.2.492</a></b>(2026-12-22)· 修复 1 条</summary>
 
 **修复**
