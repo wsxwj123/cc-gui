@@ -79,13 +79,19 @@ async function locateBottomUpdateBtn(page) {
   return candidates.first();
 }
 
-/** 按 r275 新接口 §1.3：双链路更新浮层同时包含「CC-GUI 桌面端」与「Claude Code CLI」两张任务卡片 */
+/** 按 r275 新接口 §1.3：双链路更新浮层同时包含「CC-GUI 桌面端」与「Claude Code CLI」两张任务卡片（优先匹配 role="dialog" 根容器） */
 function locateUpdatePopover(page) {
   return page
-    .locator('[role="dialog"], [role="region"], .glass-popover, div')
+    .locator('[role="dialog"]')
     .filter({ hasText: 'CC-GUI 桌面端' })
     .filter({ hasText: 'Claude Code CLI' })
-    .last();
+    .or(
+      page
+        .locator('.glass-popover')
+        .filter({ hasText: 'CC-GUI 桌面端' })
+        .filter({ hasText: 'Claude Code CLI' }),
+    )
+    .first();
 }
 
 test.describe('R252 底栏版本号位与双链路就地后台更新（同步对齐 r275 §1.3）', () => {
@@ -321,10 +327,29 @@ test.describe('R252 底栏版本号位与双链路就地后台更新（同步对
     await expect(pop).toBeHidden();
     await expect(btn).toContainText(/下载\s*50%/);
 
-    // 打开再关闭右侧设置面板，确认设置面板也同步显示 50% 且没有复位
+    // 打开再关闭右侧设置面板，分别确认底栏版本号按钮与右侧设置面板进度区均同步显示 50% 且没有复位
     const settingsBtn = page.getByRole('button', { name: '设置' }).first();
     await settingsBtn.click();
-    await expect(page.getByText(/50%/)).toBeVisible();
+    await expect(btn, '打开设置面板时底栏版本号位应持续显示 50%').toContainText(/下载\s*50%/);
+    await expect
+      .poll(
+        async () => {
+          const matches = page.getByText(/50%/);
+          const count = await matches.count();
+          let rightVisibleCount = 0;
+          for (let i = 0; i < count; i += 1) {
+            const el = matches.nth(i);
+            if (!(await el.isVisible().catch(() => false))) continue;
+            const box = await el.boundingBox().catch(() => null);
+            if (box && box.x > 400 && box.width > 0 && box.height > 0) {
+              rightVisibleCount += 1;
+            }
+          }
+          return rightVisibleCount;
+        },
+        { message: '右侧设置面板内应同步显示 50% 下载进度', timeout: 10_000 },
+      )
+      .toBeGreaterThanOrEqual(1);
     await settingsBtn.click();
 
     // 放行完成帧

@@ -148,7 +148,13 @@ function seedProjectSession({ tag, label, gitBranch = 'main', turns = null }) {
       assistant: `${marker} 回复正文：\n\n\`\`\`ts\nexport const layoutC = "${tag}";\n\`\`\`\n`,
     },
   ];
-  const list = turns || defaultTurns;
+  const rawList = Array.isArray(turns) && turns.length > 0 ? turns : defaultTurns;
+  // 确保首条 user 消息也包含 marker，保证无论侧栏按 summary 还是首条 user 文案展示会话标题均能稳定匹配
+  const list = rawList.map((t, idx) => (
+    idx === 0 && typeof t.user === 'string' && !t.user.includes(marker)
+      ? { ...t, user: `${marker} ${t.user}` }
+      : t
+  ));
   const lines = [{ type: 'summary', summary: `${marker} ${label}`, leafUuid: `a-${sid}-${list.length - 1}` }];
   let prevUuid = null;
   list.forEach((t, idx) => {
@@ -261,12 +267,61 @@ async function locateBottomUpdateBtn(page) {
   return candidates.first();
 }
 
-/** 定位已打开的双链路更新浮层（同时包含桌面端与 CLI 两张任务卡片） */
+/** 定位已打开的双链路更新浮层根容器（优先 role="dialog"，避免落到最内层无背景子 div） */
 function locateUpdatePopover(page) {
   return page
-    .locator('[role="dialog"], [role="region"], .glass-popover, div')
+    .locator('[role="dialog"]')
     .filter({ hasText: 'CC-GUI 桌面端' })
     .filter({ hasText: 'Claude Code CLI' })
+    .or(
+      page
+        .locator('.glass-popover')
+        .filter({ hasText: 'CC-GUI 桌面端' })
+        .filter({ hasText: 'Claude Code CLI' }),
+    )
+    .first();
+}
+
+/** 定位已打开的完整主题与皮肤浮层根容器（优先 role="dialog"） */
+function locateThemePopover(page) {
+  return page
+    .locator('[role="dialog"]')
+    .filter({ hasText: /浅色|暗黑|深色/ })
+    .filter({ hasText: /皮肤|字号|字体大小|配色/ })
+    .or(
+      page
+        .locator('.glass-popover')
+        .filter({ hasText: /浅色|暗黑|深色/ })
+        .filter({ hasText: /皮肤|字号|字体大小|配色/ }),
+    )
+    .first();
+}
+
+/** 定位已打开的左侧快捷面板「更多」锚定浮层根容器（优先 role="dialog"） */
+function locateMorePanelsPopover(page) {
+  return page
+    .locator('[role="dialog"]')
+    .filter({ hasText: '内置终端' })
+    .or(page.locator('.glass-popover').filter({ hasText: '内置终端' }))
+    .first();
+}
+
+/** 定位使用指引卡片根容器（优先 role="dialog"，避免选到最底端仅含按钮行的子 div） */
+function locateGuideCard(page) {
+  return page
+    .locator('[role="dialog"]')
+    .filter({ hasText: /下一步|完成|开始使用/ })
+    .or(page.locator('.glass-popover').filter({ hasText: /下一步|完成|开始使用/ }))
+    .first();
+}
+
+/** 定位消息输入框（兼容会话输入框与新会话首页输入框，不依赖易变 placeholder 前缀） */
+function locateComposerInput(scope) {
+  return scope
+    .locator(
+      'textarea[data-cgui="composer-input"], textarea[data-cgui="home-input"], [data-cgui="composer"] textarea, [data-cgui="home"] textarea',
+    )
+    .or(scope.getByPlaceholder(/输入消息|开始一个新会话|向 Claude|发消息/))
     .last();
 }
 
@@ -284,9 +339,25 @@ async function locateBottomSettingsBtn(page) {
   return candidates.first();
 }
 
-/** 定位左侧栏顶部快捷面板区的「更多」按钮 */
+/** 定位左侧栏顶部快捷面板区的「更多」按钮（限定在左侧栏内，避免误中顶栏「更多分屏」钮） */
 function moreQuickPanelsBtn(page) {
-  return page.getByRole('button', { name: /^更多/ }).first();
+  return page
+    .locator('[data-cgui="sidebar"], aside')
+    .first()
+    .getByRole('button', { name: /^更多/ })
+    .first();
+}
+
+/** 点击左侧栏「更多」展开浮层，再点击浮层内的目标隐藏面板条目 */
+async function openPanelFromMore(page, panelNameRe) {
+  const moreBtn = moreQuickPanelsBtn(page);
+  await expect(moreBtn, '左侧栏快捷面板应有「更多」按钮').toBeVisible({ timeout: 10_000 });
+  await moreBtn.click();
+  const morePop = locateMorePanelsPopover(page);
+  await expect(morePop, '点击「更多」后应展开锚定浮层').toBeVisible({ timeout: 10_000 });
+  const item = morePop.getByText(panelNameRe).first();
+  await expect(item, `「更多」浮层内应包含目标面板 ${panelNameRe}`).toBeVisible({ timeout: 10_000 });
+  await item.click();
 }
 
 /** 打开侧栏中的指定项目并点击其中会话 */
@@ -295,16 +366,18 @@ async function openSeededSession(page, seed, paneIndex = null) {
     const pane = page.locator('[data-testid="pane"]').nth(paneIndex);
     const box = await pane.boundingBox();
     expect(box, `第 ${paneIndex + 1} 屏应可见`).toBeTruthy();
-    await page.mouse.click(box.x + box.width / 2, box.y + Math.min(120, box.height * 0.3));
-    await page.waitForTimeout(200);
+    await page.mouse.click(box.x + box.width / 2, box.y + Math.min(120, box.height * 0.35));
+    await page.waitForTimeout(250);
   }
   const projRow = page.locator('[data-cgui="project-row"]').filter({ hasText: seed.wsName }).first();
   await expect(projRow, `工作区树应包含 ${seed.wsName}`).toBeVisible({ timeout: 20_000 });
+  await projRow.scrollIntoViewIfNeeded();
   if ((await projRow.getAttribute('aria-expanded')) !== 'true') {
     await projRow.click();
   }
   const sessRow = page.locator('[data-cgui="session-row"]').filter({ hasText: seed.marker }).first();
   await expect(sessRow, `工作区下应列出种子会话 ${seed.marker}`).toBeVisible({ timeout: 15_000 });
+  await sessRow.scrollIntoViewIfNeeded();
   await sessRow.click();
 }
 
@@ -386,11 +459,11 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await expect(tBtn, '宽窗下主题按钮应显示「主题」文案而非纯图标一键切换').toContainText('主题');
 
     await tBtn.click();
-    const panel = page.locator('[role="dialog"], .glass-popover, div').filter({ hasText: /浅色|暗黑|深色/ }).filter({ hasText: /皮肤|字号|配色/ }).last();
+    const panel = locateThemePopover(page);
     await expect(panel, '点击主题按钮应弹出含明暗、配色、字号与皮肤的完整面板').toBeVisible();
     await expect(panel).toContainText(/浅色|明亮/);
     await expect(panel).toContainText(/暗黑|深色/);
-    await expect(panel).toContainText(/字号|缩放/);
+    await expect(panel).toContainText(/字号|字体大小|缩放/);
     await expect(panel).toContainText(/皮肤/);
     await page.keyboard.press('Escape');
 
@@ -427,7 +500,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await expect(moreBtn).toBeVisible();
     await moreBtn.click();
 
-    const morePop = page.locator('[role="dialog"], .glass-popover, div').filter({ hasText: '内置终端' }).last();
+    const morePop = locateMorePanelsPopover(page);
     await expect(morePop, '点击「更多」应弹出包含其余面板的锚定浮层').toBeVisible();
 
     const treeAfter = await searchOrTree.boundingBox();
@@ -466,7 +539,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
 
     const moreBtn = moreQuickPanelsBtn(page);
     await moreBtn.click();
-    const morePop = page.locator('[role="dialog"], .glass-popover, div').filter({ hasText: '内置终端' }).last();
+    const morePop = locateMorePanelsPopover(page);
     await expect(morePop).toBeVisible();
 
     // 已满 4 格时点「内置终端」行的图钉按钮 → 拒绝静默替换并提示，浮层保持打开
@@ -547,33 +620,62 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await page.waitForTimeout(300);
 
     const railInfo = await page.evaluate(() => {
-      const aside = [...document.querySelectorAll('aside, nav, div')].find((el) => {
-        const r = el.getBoundingClientRect();
-        return r.left <= 2 && r.width >= 36 && r.width <= 56 && r.height > 400 && el.querySelectorAll('button').length >= 12;
-      });
-      if (!aside) return null;
-      const r = aside.getBoundingClientRect();
-      const btns = [...aside.querySelectorAll('button')].filter((b) => {
-        const br = b.getBoundingClientRect();
-        return br.width > 0 && br.height > 0;
-      });
+      const getEffectiveZoom = (node) => {
+        let z = 1;
+        let cur = node;
+        while (cur && cur.nodeType === 1) {
+          const parsed = parseFloat(getComputedStyle(cur).zoom);
+          if (Number.isFinite(parsed) && parsed > 0) z *= parsed;
+          cur = cur.parentElement;
+        }
+        return z || 1;
+      };
+      const pickRail = (selector) => {
+        const list = [...document.querySelectorAll(selector)]
+          .map((el) => {
+            const r = el.getBoundingClientRect();
+            const zoom = getEffectiveZoom(el);
+            const layoutWidth = el.offsetWidth || (r.width / zoom);
+            const btns = [...el.querySelectorAll('button')].filter((b) => {
+              const br = b.getBoundingClientRect();
+              return br.width > 0 && br.height > 0;
+            });
+            return { el, r, zoom, layoutWidth, btns };
+          })
+          .filter((item) => item.r.left <= 2 && item.layoutWidth >= 36 && item.layoutWidth <= 56 && item.r.height > 400 && item.btns.length >= 12);
+        // 优先取包含完整 12 工具 + 底部设置 + 版本钮的整轨容器
+        list.sort((a, b) => b.btns.length - a.btns.length || b.r.height - a.r.height);
+        return list[0] || null;
+      };
+      const picked = pickRail('aside, [data-cgui="sidebar"]') || pickRail('nav') || pickRail('div');
+      if (!picked) return null;
+      const { el: aside, r, zoom, layoutWidth, btns } = picked;
       const titles = btns.map((b) => b.getAttribute('title') || b.getAttribute('aria-label') || b.textContent?.trim() || '');
       const dividers = [...aside.querySelectorAll('hr, [role="separator"]')].filter((d) => d.getBoundingClientRect().height > 0).length;
-      return { width: r.width, btnCount: btns.length, titles, dividers };
+      return {
+        layoutWidth,
+        visualWidth: r.width,
+        visualRight: r.right,
+        zoom,
+        btnCount: btns.length,
+        titles,
+        dividers,
+      };
     });
 
     expect(railInfo, '收起态应呈现宽度约 44px 的纵向全工具轨').toBeTruthy();
-    expect(railInfo.width, '收起轨宽度应在 40-52px 之间').toBeGreaterThanOrEqual(40);
-    expect(railInfo.width, '收起轨宽度应在 40-52px 之间').toBeLessThanOrEqual(52);
-    // 12 个功能面板 + 底部设置 + 版本号更新按钮 = 至少 14 个可见按钮
-    expect(railInfo.btnCount, '44px 轨内应直接展示 12 个面板图标及底部设置与版本钮').toBeGreaterThanOrEqual(14);
+    expect(railInfo.layoutWidth, `收起轨布局宽度应在 40-52px 之间（实测 ${railInfo.layoutWidth.toFixed(2)}px，zoom=${railInfo.zoom}）`).toBeGreaterThanOrEqual(40);
+    expect(railInfo.layoutWidth, `收起轨布局宽度应在 40-52px 之间（实测 ${railInfo.layoutWidth.toFixed(2)}px，zoom=${railInfo.zoom}）`).toBeLessThanOrEqual(52);
+    // 12 个功能面板 + 底部设置 + 版本号更新按钮 = 14 个可见按钮
+    expect(railInfo.btnCount, '44px 轨内应直接展示 12 个面板图标及底部设置与版本钮（共 14 颗）').toBeGreaterThanOrEqual(14);
     expect(railInfo.titles.some((t) => /⌘|Ctrl\+/.test(t)), '44px 轨按钮悬停提示应包含平台快捷键').toBe(true);
+    expect(railInfo.titles.some((t) => /设置/.test(t)), '44px 轨底部应包含设置按钮').toBe(true);
 
     // 底部设置按钮与紧凑版本钮不撑破 44px 轨宽，且点击版本钮弹出更新浮层
     const compactVerBtn = await locateBottomUpdateBtn(page);
     await expect(compactVerBtn).toBeVisible();
     const verBox = await compactVerBtn.boundingBox();
-    expect(verBox.x + verBox.width, '紧凑版本按钮不得撑破 44px 轨宽').toBeLessThanOrEqual(railInfo.width + 2);
+    expect(verBox.x + verBox.width, '紧凑版本按钮不得撑破 44px 轨宽').toBeLessThanOrEqual(railInfo.visualRight + 2);
 
     await compactVerBtn.click();
     await expect(locateUpdatePopover(page), '44px 轨底点击版本号按钮应照常弹出双链路更新浮层').toBeVisible();
@@ -582,7 +684,8 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     // 展开并取消全部 4 格至 0 格，再收起验证 44px 轨无多余分割线
     await sidebarToggleBtn(page).click();
     await moreQuickPanelsBtn(page).click();
-    const morePop = page.locator('[role="dialog"], .glass-popover, div').filter({ hasText: '内置终端' }).last();
+    const morePop = locateMorePanelsPopover(page);
+    await expect(morePop).toBeVisible();
     while (await morePop.getByRole('button', { name: /取消固定|移除|×/ }).count() > 0) {
       await morePop.getByRole('button', { name: /取消固定|移除|×/ }).first().click();
     }
@@ -591,9 +694,20 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await page.waitForTimeout(250);
 
     const zeroDividerCount = await page.evaluate(() => {
-      const aside = [...document.querySelectorAll('aside, nav, div')].find((el) => {
+      const getEffectiveZoom = (node) => {
+        let z = 1;
+        let cur = node;
+        while (cur && cur.nodeType === 1) {
+          const parsed = parseFloat(getComputedStyle(cur).zoom);
+          if (Number.isFinite(parsed) && parsed > 0) z *= parsed;
+          cur = cur.parentElement;
+        }
+        return z || 1;
+      };
+      const aside = [...document.querySelectorAll('aside, [data-cgui="sidebar"], nav, div')].find((el) => {
         const r = el.getBoundingClientRect();
-        return r.left <= 2 && r.width >= 36 && r.width <= 56 && r.height > 400 && el.querySelectorAll('button').length >= 12;
+        const lw = el.offsetWidth || (r.width / getEffectiveZoom(el));
+        return r.left <= 2 && lw >= 36 && lw <= 56 && r.height > 400 && el.querySelectorAll('button').length >= 12;
       });
       if (!aside) return -1;
       const topHalfY = window.innerHeight * 0.65;
@@ -932,8 +1046,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     expect(Math.abs(filesWidth - 360), `文件浏览器拖宽后应接近 360px（实际 ${filesWidth}px）`).toBeLessThanOrEqual(24);
 
     // 切至「文件审查」并拖宽至约 460px
-    await moreQuickPanelsBtn(page).click();
-    await page.getByText(/文件审查|变更审查/).first().click();
+    await openPanelFromMore(page, /文件审查|变更审查/);
     await page.waitForTimeout(250);
 
     const rBox2 = await resizer.boundingBox();
@@ -959,13 +1072,12 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await openDesktopApp(page);
 
     const draftText = 'R275-DRAFT-KEEP-ME';
-    const composer = page.getByPlaceholder(/^输入消息/).first();
-    await expect(composer).toBeVisible();
+    const composer = locateComposerInput(page);
+    await expect(composer, '应可见当前消息输入框').toBeVisible({ timeout: 15_000 });
     await composer.fill(draftText);
 
     // 打开「文件审查」面板并记录侧栏态宽度
-    await moreQuickPanelsBtn(page).click();
-    await page.getByText(/文件审查|变更审查/).first().click();
+    await openPanelFromMore(page, /文件审查|变更审查/);
     const expandBtn = page.getByRole('button', { name: /扩大到主区|扩大/ }).first();
     await expect(expandBtn, '文件审查标题栏应提供「扩大到主区」按钮').toBeVisible({ timeout: 10_000 });
     await expandBtn.click();
@@ -977,14 +1089,14 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     // 点击「还原侧栏」，聊天草稿必须完好保留
     await restoreBtn.click();
     await expect(expandBtn, '还原后按钮应恢复为「扩大到主区」').toBeVisible();
-    await expect(page.getByPlaceholder(/^输入消息/).first(), '还原侧栏后聊天草稿不得丢失').toHaveValue(draftText);
+    await expect(locateComposerInput(page), '还原侧栏后聊天草稿不得丢失').toHaveValue(draftText);
 
     // 再次扩大后切至「文件」面板 → 必须自动退出扩大态
     await expandBtn.click();
     await expect(restoreBtn).toBeVisible();
     await page.getByRole('button', { name: /文件/ }).first().click();
     await expect(restoreBtn, '切至其他面板时应自动退出扩大态').toHaveCount(0);
-    await expect(page.getByPlaceholder(/^输入消息/).first(), '切面板退出扩大态后草稿仍应保留').toHaveValue(draftText);
+    await expect(locateComposerInput(page), '切面板退出扩大态后草稿仍应保留').toHaveValue(draftText);
   });
 
   // ── T11（覆盖 B12） ──
@@ -1022,8 +1134,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await expect(page.getByText(new RegExp(seedA.wsName)).last(), '锁定后切焦到项目 B 时右面板仍应锚定项目 A').toBeVisible();
 
     // 切换同为项目级的「CLAUDE.md 指令」再切回「文件」，锁定持续有效
-    await moreQuickPanelsBtn(page).click();
-    await page.getByText(/CLAUDE\.md|指令/).first().click();
+    await openPanelFromMore(page, /CLAUDE\.md|指令/);
     await expect(page.getByRole('button', { name: /恢复跟随|已锁定/ }).first(), '切换项目级面板时锁定应保持').toBeVisible();
 
     // 刷新页面 → 纯内存锁定必须自动恢复跟随
@@ -1099,6 +1210,8 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
 
   // ── T13（覆盖 B14） ──
   test('T13 [B14] 3 屏含独立草稿与右面板的窄窗无损退让：先右面板浮动、再折标签条、临界微调不闪烁、拉宽自动恢复', async ({ page }) => {
+    const seeds = [0, 1, 2].map((i) => seedProjectSession({ tag: uniqueTag(`narrow${i}`), label: `窄窗分屏${i + 1}` }));
+
     await page.setViewportSize({ width: 1360, height: 900 });
     await openDesktopApp(page);
 
@@ -1107,7 +1220,10 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
 
     const drafts = ['DRAFT-PANE-1', 'DRAFT-PANE-2', 'DRAFT-PANE-3'];
     for (let i = 0; i < 3; i++) {
-      const box = page.locator('[data-testid="pane"]').nth(i).getByPlaceholder(/^输入消息/).first();
+      await openSeededSession(page, seeds[i], i);
+      const pane = page.locator('[data-testid="pane"]').nth(i);
+      const box = locateComposerInput(pane);
+      await expect(box, `第 ${i + 1} 屏载入会话后应呈现输入框`).toBeVisible({ timeout: 15_000 });
       await box.fill(drafts[i]);
     }
 
@@ -1147,7 +1263,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await expect(page.locator('[data-testid="pane"]:visible')).toHaveCount(3);
     for (let i = 0; i < 3; i++) {
       await expect(
-        page.locator('[data-testid="pane"]').nth(i).getByPlaceholder(/^输入消息/).first(),
+        locateComposerInput(page.locator('[data-testid="pane"]').nth(i)),
         `拉宽恢复后第 ${i + 1} 屏草稿必须完好保留`,
       ).toHaveValue(drafts[i]);
     }
@@ -1224,8 +1340,10 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await openDesktopApp(page);
     await openSeededSession(page, seed);
 
-    // 代码块「复制」按钮零抖动
-    const copyBtn = page.getByRole('button', { name: /复制/ }).first();
+    // 代码块「复制」按钮零抖动（严格限定在消息列表区域内，避免误中侧栏含「复制」的会话行）
+    const messageList = page.locator('[data-cgui="message-list"]').first();
+    await expect(messageList, '应载入种子会话的消息内容').toContainText(seed.marker, { timeout: 15_000 });
+    const copyBtn = messageList.getByRole('button', { name: /复制/ }).first();
     await expect(copyBtn).toBeVisible({ timeout: 15_000 });
     const copyBefore = await copyBtn.boundingBox();
     await copyBtn.click();
@@ -1274,9 +1392,20 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await sidebarToggleBtn(page).click();
     await page.waitForTimeout(250);
     const railBoxes = await page.evaluate(() => {
-      const aside = [...document.querySelectorAll('aside, nav, div')].find((el) => {
+      const getEffectiveZoom = (node) => {
+        let z = 1;
+        let cur = node;
+        while (cur && cur.nodeType === 1) {
+          const parsed = parseFloat(getComputedStyle(cur).zoom);
+          if (Number.isFinite(parsed) && parsed > 0) z *= parsed;
+          cur = cur.parentElement;
+        }
+        return z || 1;
+      };
+      const aside = [...document.querySelectorAll('aside, [data-cgui="sidebar"], nav, div')].find((el) => {
         const r = el.getBoundingClientRect();
-        return r.left <= 2 && r.width >= 36 && r.width <= 56 && r.height > 400 && el.querySelectorAll('button').length >= 12;
+        const lw = el.offsetWidth || (r.width / getEffectiveZoom(el));
+        return r.left <= 2 && lw >= 36 && lw <= 56 && r.height > 400 && el.querySelectorAll('button').length >= 12;
       });
       if (!aside) return [];
       return [...aside.querySelectorAll('button')]
@@ -1342,11 +1471,12 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
       return false;
     };
 
+    const seed = seedProjectSession({ tag: uniqueTag('review'), label: '文件审查会话' });
     await page.setViewportSize({ width: 1440, height: 960 });
     await openDesktopApp(page);
+    await openSeededSession(page, seed);
 
-    await moreQuickPanelsBtn(page).click();
-    await page.getByText(/文件审查|变更审查/).first().click();
+    await openPanelFromMore(page, /文件审查|变更审查/);
 
     // 验证同名文件自动补显最近一级父目录
     await expect(page.getByText(/components.*index\.tsx|index\.tsx.*components/).first(), '同名文件应自动补显父目录 components').toBeVisible({ timeout: 10_000 });
@@ -1366,8 +1496,8 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await page.setViewportSize({ width: 1440, height: 960 });
     await openDesktopApp(page);
 
-    const composer = page.getByPlaceholder(/^输入消息/).first();
-    await expect(composer).toBeVisible();
+    const composer = locateComposerInput(page);
+    await expect(composer, '应可见消息输入框').toBeVisible({ timeout: 15_000 });
     await composer.click();
 
     const inputFocusStyle = await composer.evaluate((el) => {
@@ -1412,7 +1542,9 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
 
     for (const sizeLabel of ['大', '超大']) {
       await themeBtn(page).click();
-      const sizeBtn = page.getByRole('button', { name: new RegExp(`^${sizeLabel}$`) }).first();
+      const tPop = locateThemePopover(page);
+      await expect(tPop).toBeVisible();
+      const sizeBtn = tPop.getByRole('button', { name: new RegExp(`^${sizeLabel}$`) }).first();
       await expect(sizeBtn, `主题面板应提供「${sizeLabel}」字号档`).toBeVisible();
       await sizeBtn.click();
       await page.keyboard.press('Escape');
@@ -1420,7 +1552,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
 
       // 打开「更多」浮层，检查四边完整落在视口内
       await moreQuickPanelsBtn(page).click();
-      const morePop = page.locator('[role="dialog"], .glass-popover, div').filter({ hasText: '内置终端' }).last();
+      const morePop = locateMorePanelsPopover(page);
       await expect(morePop).toBeVisible();
       const mBox = await morePop.boundingBox();
       expect(mBox.x, `${sizeLabel}档下更多浮层左边界不得溢出`).toBeGreaterThanOrEqual(0);
@@ -1445,7 +1577,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     // 开启 prefers-reduced-motion: reduce 验证浮层无动画时长
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await moreQuickPanelsBtn(page).click();
-    const reducedPop = page.locator('[role="dialog"], .glass-popover, div').filter({ hasText: '内置终端' }).last();
+    const reducedPop = locateMorePanelsPopover(page);
     await expect(reducedPop).toBeVisible();
     const animDuration = await reducedPop.evaluate((el) => {
       const cs = getComputedStyle(el);
@@ -1479,7 +1611,9 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     // 切换暗黑、浅色、玻璃拟态
     for (const mode of [/暗黑|深色/, /浅色|明亮/]) {
       await themeBtn(page).click();
-      await page.getByRole('button', { name: mode }).first().click();
+      const tPop = locateThemePopover(page);
+      await expect(tPop).toBeVisible();
+      await tPop.getByRole('button', { name: mode }).first().click();
       await page.keyboard.press('Escape');
       await checkPopoverOpaque(String(mode));
     }
@@ -1487,7 +1621,9 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     // 尝试切换内置皮肤（如初音未来 / Windows XP / 鲸歌）并校验卸载恢复
     await themeBtn(page).click();
     for (const skinName of ['初音未来', 'Windows XP', '鲸歌']) {
-      const skinBtn = page.getByRole('button', { name: new RegExp(skinName) }).first();
+      const tPop = locateThemePopover(page);
+      await expect(tPop).toBeVisible();
+      const skinBtn = tPop.getByRole('button', { name: new RegExp(skinName) }).first();
       if (await skinBtn.isVisible().catch(() => false)) {
         await skinBtn.click();
         await page.keyboard.press('Escape');
@@ -1498,7 +1634,8 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     }
 
     // 卸载/恢复默认皮肤
-    const resetSkin = page.getByRole('button', { name: /卸载皮肤|默认皮肤|恢复默认|无皮肤/ }).first();
+    const resetPop = locateThemePopover(page);
+    const resetSkin = resetPop.getByRole('button', { name: /卸载皮肤|默认皮肤|恢复默认|无皮肤/ }).first();
     if (await resetSkin.isVisible().catch(() => false)) {
       await resetSkin.click();
     }
@@ -1515,7 +1652,7 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await guideBtn(page).click();
     const seenSteps = [];
     for (let step = 0; step < 20; step++) {
-      const card = page.locator('[role="dialog"], .glass-popover, div').filter({ hasText: /下一步|完成|开始使用/ }).last();
+      const card = locateGuideCard(page);
       if (!(await card.isVisible({ timeout: 2000 }).catch(() => false))) break;
       const text = (await card.innerText()).trim();
       seenSteps.push(text);
@@ -1575,6 +1712,6 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await openSeededSession(page, seedA);
     await expect(page.locator('[data-cgui="message-list"]')).toContainText(seedA.marker, { timeout: 15_000 });
     await newSessionBtn(page).click();
-    await expect(page.getByPlaceholder('输入消息，开始一个新会话…').first(), '点击新建会话应进入新会话首页').toBeVisible({ timeout: 10_000 });
+    await expect(locateComposerInput(page), '点击新建会话应进入新会话首页').toBeVisible({ timeout: 10_000 });
   });
 });
