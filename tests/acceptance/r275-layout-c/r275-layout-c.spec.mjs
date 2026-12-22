@@ -301,8 +301,8 @@ function locateThemePopover(page) {
 function locateMorePanelsPopover(page) {
   return page
     .locator('[role="dialog"]')
-    .filter({ hasText: '内置终端' })
-    .or(page.locator('.glass-popover').filter({ hasText: '内置终端' }))
+    .filter({ hasText: /已固定|更多功能面板/ })
+    .or(page.locator('.glass-popover').filter({ hasText: /已固定|更多功能面板/ }))
     .first();
 }
 
@@ -575,9 +575,10 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     await page.keyboard.press('Escape');
     await expect(page.getByText(/固定常用面板|点.*更多.*固定|暂[无未]固定/).first(), '0 格时应展示单行引导占位').toBeVisible();
 
-    // 重新打开浮层固定「内置终端」「文件」「工具」「技能」并刷新验证顺序持久化
+    // 重新打开浮层固定「内置终端」「文件浏览器」「工具」「技能」并刷新验证顺序持久化
     await moreBtn.click();
-    for (const name of ['内置终端', '文件', '工具', '技能']) {
+    await expect(morePop).toBeVisible();
+    for (const name of ['内置终端', '文件浏览器', '工具', '技能']) {
       const row = morePop.locator('div, li').filter({ hasText: name }).last();
       await row.getByRole('button', { name: /固定|图钉|pin/i }).first().click();
     }
@@ -1088,11 +1089,11 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
 
     // 打开「文件审查」面板并记录侧栏态宽度
     await openPanelFromMore(page, /文件审查|变更审查/);
-    const expandBtn = page.getByRole('button', { name: /扩大到主区|扩大/ }).first();
+    const expandBtn = page.getByRole('button', { name: /^扩大到主区$/ }).first();
     await expect(expandBtn, '文件审查标题栏应提供「扩大到主区」按钮').toBeVisible({ timeout: 10_000 });
     await expandBtn.click();
 
-    const restoreBtn = page.getByRole('button', { name: /还原侧栏|还原/ }).first();
+    const restoreBtn = page.getByRole('button', { name: /^还原侧栏$/ }).first();
     await expect(restoreBtn, '扩大后标题栏按钮应切换为「还原侧栏」').toBeVisible();
     await expect(page.getByText('窄窗浮动'), '扩大到主区态与窄窗浮动覆盖层互斥').toHaveCount(0);
 
@@ -1476,10 +1477,10 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     ];
     const now = Date.now();
     const mockSessionFileChanges = [
-      { filePath: 'module-a/components/index.tsx', tool: 'Edit', oldStr: 'a', newStr: 'b', timestamp: now - 3000 },
-      { filePath: 'module-b/routes/index.tsx', tool: 'Edit', oldStr: 'a', newStr: 'b', timestamp: now - 2000 },
-      { filePath: 'packages/core/very-long-directory/layout-budget-helper.test.tsx', tool: 'Write', oldStr: '', newStr: 'export {}', timestamp: now - 1000 },
-      { filePath: 'src\\windows\\types\\panel-contract.d.ts', tool: 'Edit', oldStr: 'a', newStr: 'b', timestamp: now },
+      { file: 'module-a/components/index.tsx', type: 'edit', filePath: 'module-a/components/index.tsx', tool: 'Edit', oldStr: 'a', newStr: 'b', timestamp: now - 3000 },
+      { file: 'module-b/routes/index.tsx', type: 'edit', filePath: 'module-b/routes/index.tsx', tool: 'Edit', oldStr: 'a', newStr: 'b', timestamp: now - 2000 },
+      { file: 'packages/core/very-long-directory/layout-budget-helper.test.tsx', type: 'edit', filePath: 'packages/core/very-long-directory/layout-budget-helper.test.tsx', tool: 'Write', oldStr: '', newStr: 'export {}', timestamp: now - 1000 },
+      { file: 'src\\windows\\types\\panel-contract.d.ts', type: 'edit', filePath: 'src\\windows\\types\\panel-contract.d.ts', tool: 'Edit', oldStr: 'a', newStr: 'b', timestamp: now },
     ];
     routeHandler = (req, res) => {
       if (req.url && /\/api\/sessions\/[^/]+\/file-changes/.test(req.url)) {
