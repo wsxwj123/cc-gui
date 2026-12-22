@@ -97,7 +97,7 @@ import { homeView, pickHomeProject, buildHomeDraft, enqueueHomeDraft, homeGreeti
   assert.match(store, /if \(!RESTORE_LAST_ON_BOOT\) return \[null, null, null, null, null, null\]/, 't5: paneSessions 全窗格同一门控');
   const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
   assert.match(app, /homeView\(\{ hasSession: false, projectCount \}\) === 'home'/, 't5: 显隐走纯函数');
-  assert.match(app, /<HomeState tabIndex=\{tabIndex\} \/>/, 't5: Home 挂在无会话分支');
+  assert.match(app, /<HomeState tabIndex=\{tabIndex\}(?:\s+mobileChrome=\{mobileChrome\})? \/>/, 't5: Home 挂在无会话分支');
   assert.match(app, /<EmptyState tabIndex=\{tabIndex\} \/>/, 't5: 零项目 EmptyState 保留');
   assert.match(app, /seedNewSessionDefaults\(project\.hash, _did\)/, 't5: 与侧栏创建点同一 seed 链路;r31 起 seed 带 draftId(键落 draft-<hash>-<draftId>)');
   assert.match(app, /enqueueHomeDraft\(homeDraftArgs\)/, 't5: 普通 Home 发送经可白盒验证的队列编排入口');

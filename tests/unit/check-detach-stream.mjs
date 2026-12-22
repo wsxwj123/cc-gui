@@ -56,7 +56,7 @@ assert.ok(/useEffect\(\(\) => detachStream[,)]/.test(src),
 {
   const i = src.indexOf('function SplitMain(');
   assert.ok(i > 0, '找不到 SplitMain');
-  const seg = src.slice(i, i + 6000);
+  const seg = src.slice(i, i + 12000);
   assert.ok(/const paneKey = \(paneIds && paneIds\[i\]\)/.test(seg),
     'paneKey 必须由 paneIds[i] 推导(稳定 id),不能改成位置派生');
   assert.ok(/<React\.Fragment key=\{paneKey\}>/.test(seg), '窗格 Fragment 必须 key={paneKey}');

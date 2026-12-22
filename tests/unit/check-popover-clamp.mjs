@@ -40,7 +40,8 @@ import { clampPopoverX, popoverMaxWidth } from '../../client/src/utils/popover.j
   assert.match(sel, /document\.querySelector\(clampSelector\)\?\.getBoundingClientRect\(\) \|\| null/, 't2: 容器找不到回落 null=纯视口夹紧');
   assert.match(sel, /left = clampPopoverX\(\{ left, width: m\.width, pad, vw, container \}\);/, 't2: 水平夹紧走纯函数(单一改动点)');
   assert.match(sel, /popoverMaxWidth\(container\.width\)/, 't2: 窄栏宽度上限接线');
-  assert.match(sel, /maxWidth: pos\.maxWidth/, 't2: 上限落到弹层 style');
+  assert.match(sel, /pos\?\.maxWidth\s*!=\s*null[\s\S]{0,120}var\(--app-w,\s*100vw\)/, 't2: 上限结合 --app-w 缩放不变量计算');
+  assert.match(sel, /maxWidth:\s*(?:pos\.maxWidth|maxWidthStyle)/, 't2: 上限落到弹层 style');
   const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
   assert.match(app, /gap=\{4\} clampSelector="\.sidebar-flank"/, 't2: ⋯ 菜单=行下 4px+侧栏容器夹紧');
   // 既有消费点零行为变化:HomeState 项目选择器不传新参(默认路径)

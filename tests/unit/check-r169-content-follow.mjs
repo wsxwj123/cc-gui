@@ -37,7 +37,8 @@ assert.ok(!/el\.scrollTop\s*=/.test(follow) && !/node\.scrollTop\s*=[^=]/.test(f
 
 // setContainerRef:容器 RO 也走同一重算;内容盒 = 直接子元素逐个观察 + MutationObserver 跟上增删
 const sStart = app.indexOf('const setContainerRef = useCallback((node) => {');
-const setRef = app.slice(sStart, app.indexOf('}, [writeProgrammaticScroll, followLayoutChange]);', sStart));
+const setRefEnd = app.indexOf('}, [writeProgrammaticScroll, followLayoutChange', sStart);
+const setRef = app.slice(sStart, setRefEnd);
 assert.ok(setRef.length > 0 && sStart > fStart, 'setContainerRef 依赖 followLayoutChange,必须在它之后定义');
 const cleanupIdx = setRef.indexOf('scrollContentObsRef.current(); scrollContentObsRef.current = null;');
 assert.ok(cleanupIdx > 0 && cleanupIdx < setRef.indexOf("if (!node || typeof ResizeObserver === 'undefined') return;"),
@@ -49,7 +50,7 @@ assert.ok(/for \(const child of node\.children\) contentRo\.observe\(child\);/.t
 assert.ok(/new MutationObserver/.test(setRef) && /childMo\?\.observe\(node, \{ childList: true \}\)/.test(setRef),
   '子元素增删要跟上(只看直接子元素,不看子树)');
 assert.ok(/contentRo\.observe\(added\)/.test(setRef) && /contentRo\.unobserve\(removed\)/.test(setRef));
-assert.ok(/scrollContentObsRef\.current = \(\) => \{ contentRo\.disconnect\(\); childMo\?\.disconnect\(\); \};/.test(setRef),
+assert.ok(/scrollContentObsRef\.current = \(\) => \{[\s\S]*?contentRo\.disconnect\(\);[\s\S]*?childMo\?\.disconnect\(\);[\s\S]*?\};/.test(setRef),
   '拆除函数必须同时断开两个观察器');
 
 // handleScroll 与观察器同一按钮规则;按状态触发的吸底 effect 保留(同一目标,不互相拉扯)
