@@ -551,22 +551,23 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
     const morePop = locateMorePanelsPopover(page);
     await expect(morePop).toBeVisible();
 
-    // 默认 4 格时点「终端」行的图钉按钮 → 不再写死 4 格上限，直接追加为第 5 格，浮层保持打开
-    const termRow = morePop.locator('div, li').filter({ hasText: /^终端/ }).last();
-    const termPin = termRow.getByRole('button', { name: /固定|图钉|pin/i }).first();
-    await expect(termPin, '未固定项「终端」旁应有图钉按钮').toBeVisible();
-    await termPin.click();
-
-    await expect(morePop, '固定新面板后浮层应保持打开方便连续调整').toBeVisible();
+    // 默认 4 格时把剩余 8 项全部固定 → 验证可直达 12/12 全固定并展示「全部 12 项已固定」提示，再取消 1 项验证恢复可固定
+    const pinButtons = morePop.locator('[data-testid^="pin-panel-"]');
+    while ((await pinButtons.count()) > 0) {
+      await pinButtons.first().click();
+    }
+    await expect(morePop, '连续固定到 12 项后浮层应保持打开').toBeVisible();
+    await expect(morePop.locator('[data-testid="quick-panels-all-pinned"]'), '全部 12 项固定后应展示引导取消固定提示').toBeVisible();
     const unpinBtns = morePop.getByRole('button', { name: /取消固定|移除|×/ });
-    expect(await unpinBtns.count(), '固定「终端」后顶部已固定项应增至 5 项').toBe(5);
-    await expect(page.locator('[data-testid="quick-panels-grid"] [data-testid^="quick-panel-"]'), '快捷宫格应实时增至 5 格').toHaveCount(5);
+    expect(await unpinBtns.count(), '顶部已固定项应增至全部 12 项').toBe(12);
+    await expect(page.locator('[data-testid="quick-panels-grid"] [data-testid^="quick-panel-"]'), '快捷宫格应完整展示全部 12 格').toHaveCount(12);
 
-    // 取消 2 格至剩余 3 格，验证维持 4 列等宽（测量前 3 格宽度差 <= 0.5px）
-    await unpinBtns.last().click();
-    await unpinBtns.last().click();
+    // 取消 9 格至剩余 3 格（保留前 3 项「文件」「工具」「技能」），验证维持 4 列等宽（测量前 3 格宽度差 <= 0.5px）
+    for (let i = 0; i < 9; i++) {
+      await unpinBtns.last().click();
+    }
     await expect(morePop, '取消固定期间浮层应保持打开').toBeVisible();
-    expect(await unpinBtns.count(), '取消 2 项后应剩 3 项').toBe(3);
+    expect(await unpinBtns.count(), '取消 9 项后应剩 3 项').toBe(3);
 
     // 测量顶部快捷宫格 3 格宽度应相等且未拉宽占满 4 列
     const fileQuick = page.getByRole('button', { name: /文件/ }).first();

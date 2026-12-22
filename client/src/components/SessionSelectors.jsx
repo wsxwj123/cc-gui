@@ -470,6 +470,7 @@ const _modelCatalogState = { provider: '', curProv: null, hasSelection: false, l
 const _modelCatalogListeners = new Set();
 let _modelCatalogInflight = null;
 let _modelCatalogListening = false;
+let _modelCatalogSeq = 0;
 
 function _emitModelCatalog() {
   const snap = {
@@ -490,8 +491,17 @@ function _patchModelCatalog(partial) {
 export function loadModelCatalog(force = false) {
   if (!force && _modelCatalogInflight) return _modelCatalogInflight;
   if (!force && _modelCatalogState.loaded) return Promise.resolve(_modelCatalogState);
+  const seq = ++_modelCatalogSeq;
   const job = (async () => {
-    const pModel = fetch('/api/model').then((r) => r.json()).then((data) => {
+    let modelOk = false;
+    let provOk = false;
+
+    const pModel = fetch('/api/model').then((r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    }).then((data) => {
+      if (seq !== _modelCatalogSeq) return;
+      modelOk = true;
       const prov = data.provider || '';
       _modelCatalogState.provider = prov;
       useStore.setState({ providerName: prov });
@@ -504,16 +514,24 @@ export function loadModelCatalog(force = false) {
       _emitModelCatalog();
       if (prov && !useStore.getState().fetchedByProvider[prov]) {
         fetch('/api/provider/fetch-models', { method: 'POST' })
-          .then((r) => r.json())
-          .then((d) => { useStore.getState().setFetchedModels(prov, Array.isArray(d.models) ? d.models : []); })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (seq !== _modelCatalogSeq || !d) return;
+            useStore.getState().setFetchedModels(prov, Array.isArray(d.models) ? d.models : []);
+          })
           .catch(() => {});
       }
     }).catch(() => {});
 
     const pProv = Promise.all([
-      fetchProviderList().catch(() => ({})),
-      fetch('/api/provider-models').then((r) => r.json()).catch(() => ({})),
+      fetchProviderList(),
+      fetch('/api/provider-models').then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      }),
     ]).then(([d, pm]) => {
+      if (seq !== _modelCatalogSeq) return;
+      provOk = true;
       const cur = resolveCurrentProvider(d || {});
       const selections = (pm && typeof pm.selections === 'object' && pm.selections) || {};
       _modelCatalogState.curProv = cur;
@@ -522,7 +540,9 @@ export function loadModelCatalog(force = false) {
     }).catch(() => {});
 
     await Promise.all([pModel, pProv]);
-    _modelCatalogState.loaded = true;
+    if (seq === _modelCatalogSeq && modelOk && provOk) {
+      _modelCatalogState.loaded = true;
+    }
     return _modelCatalogState;
   })().finally(() => {
     if (_modelCatalogInflight === job) _modelCatalogInflight = null;
@@ -707,13 +727,17 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
     _ensureProviderChangeBridge();
     const onSnap = (snap) => setCatalog(snap);
     _modelCatalogListeners.add(onSnap);
-    if (_modelCatalogState.loaded) {
-      setCatalog({
-        provider: _modelCatalogState.provider,
-        curProv: _modelCatalogState.curProv,
-        hasSelection: _modelCatalogState.hasSelection,
-      });
-    }
+    setCatalog((prev) => (
+      prev.provider === _modelCatalogState.provider
+      && prev.curProv === _modelCatalogState.curProv
+      && prev.hasSelection === _modelCatalogState.hasSelection
+        ? prev
+        : {
+            provider: _modelCatalogState.provider,
+            curProv: _modelCatalogState.curProv,
+            hasSelection: _modelCatalogState.hasSelection,
+          }
+    ));
     loadModelCatalog(false);
     return () => {
       _modelCatalogListeners.delete(onSnap);
@@ -786,7 +810,11 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
 
   return (
     <div ref={wrapRef} className="relative min-w-0" data-cgui="model-selector" data-tour={tourAnchor ? 'model-selector' : undefined}>
-      <button type="button" onClick={() => setOpen(!open)}
+      <button type="button" onClick={() => {
+        const next = !open;
+        setOpen(next);
+        if (next && !_modelCatalogState.loaded) loadModelCatalog(false);
+      }}
         className={isComposer
           ? 'flex items-center gap-1 px-2 py-1 rounded-md hover:bg-black/5 transition-colors min-w-0 max-w-full'
           : `flex items-center gap-1 px-2 py-1 rounded-md hover:bg-canvas-deep transition-colors ${compact ? '' : 'px-2.5'}`}

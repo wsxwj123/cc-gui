@@ -81,13 +81,10 @@ export function usePinnedPanels() {
 
   const pinPanel = useCallback((id) => {
     const cur = pinnedRef.current;
-    if (cur.includes(id)) {
-      return { ok: true, full: false };
-    }
+    if (cur.includes(id)) return;
     const next = writePinnedPanels([...cur, id]);
     pinnedRef.current = next;
     setPinned(next);
-    return { ok: true, full: false };
   }, []);
 
   const unpinPanel = useCallback((id) => {

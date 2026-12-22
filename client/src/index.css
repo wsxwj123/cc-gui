@@ -2758,17 +2758,33 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   .cgui-perm-label, .cgui-effort-label { display: none; }
   .cgui-model-label { max-width: 72px; }
 }
+@container (max-width: 300px) {
+  .cgui-composer-tools .cgui-action-label { display: none; }
+}
 @container (max-width: 280px) {
   .cgui-model-label { display: none; }
 }
-/* 极窄(最小窗格 240px → 工具行约 174px):连下拉箭头一起藏掉并收紧按钮横向内边距,只留图标不溢出 */
+/* 极窄(最小窗格 240px → 工具行约 174px):连下拉箭头一起藏掉并收紧按钮横向内边距与间距,只留图标不溢出 */
 @container (max-width: 220px) {
+  .cgui-composer-tools { gap: 0; }
   .cgui-composer-tools .ctrl-caret { display: none; }
+  .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
   .cgui-composer-tools [data-cgui="model-selector"] > button,
   .cgui-composer-tools [data-cgui="mode-selector"] > button,
   .cgui-composer-tools [data-cgui="effort-selector"] > button {
     padding-left: 4px;
     padding-right: 4px;
+  }
+  .cgui-composer-tools [data-cgui="attach-btn"],
+  .cgui-composer-tools [data-cgui="aside-btn"],
+  .cgui-composer-tools [data-testid="home-attachment-add"] {
+    width: 26px;
+    height: 26px;
+  }
+  .cgui-composer-tools [data-testid="project-selector"] {
+    padding-left: 6px;
+    padding-right: 6px;
+    gap: 3px;
   }
 }
 

@@ -1486,7 +1486,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 )}
               </button>
             )}
-            <div className="flex-1 min-w-[8px]" />
+            <div className="cgui-composer-spacer flex-1 min-w-[8px]" />
             {/* 主流式中:入队(当前消息发送完后自动发出)+ 转后台。仅前台流有意义,故仍看 isStreaming。 */}
             {isStreaming && (
               <>
@@ -1497,7 +1497,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                   className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-full bg-accent/10 hover:bg-accent/20 text-accent flex items-center justify-center gap-1 transition-colors disabled:opacity-50 text-[11px] font-medium"
                   title="入队（当前消息发送完后自动发出）"
                 >
-                  <Send size={13} /><span className="max-md:hidden">入队</span>
+                  <Send size={13} /><span className="cgui-action-label max-md:hidden">入队</span>
                 </button>
                 {onBackground && (
                   <button
@@ -1522,7 +1522,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 title="停止本会话所有后台子代理与 teammate。run_in_background 启动的 Bash 长任务不在范围内，需在进程管理中单独停止。"
               >
                 <Square size={11} className="fill-current" />
-                <span className="max-md:hidden">停止后台 {bgSubagentCount}</span>
+                <span className="cgui-action-label max-md:hidden">停止后台 {bgSubagentCount}</span>
               </button>
             )}
             {/* 停止按钮按「工作中」显示(主流式 / 活跃子代理 / 后台任务 / 待处理授权卡),恒表明仍在
@@ -1538,7 +1538,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 {stopping
                   ? <Loader2 size={11} className="animate-spin" />
                   : <Square size={11} className="fill-current" />}
-                <span className="max-md:hidden">{stopping ? '停止中' : '停止'}</span>
+                <span className="cgui-action-label max-md:hidden">{stopping ? '停止中' : '停止'}</span>
               </button>
             ) : (
               <button

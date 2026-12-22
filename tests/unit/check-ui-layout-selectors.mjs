@@ -164,9 +164,9 @@ check('C1 顶栏模型组只剩 ProviderSwitcher 与 PaneCountPicker,且顶栏�
   assert.equal((app.match(/<PermissionModeSelector\b/g) || []).length, 1, 'App 里仅首页输入框保留一处 PermissionModeSelector');
 });
 
-check('C2 首页输入框:模型在权限模式左边(绑 HOME_DRAFT_KEY,drop="up"),紧跟权限与思考强度(不绑 permKey 写全局)', () => {
-  assert.match(app, /<ModelSelector[^>]*permKey=\{HOME_DRAFT_KEY\}[^>]*drop="up"[^>]*variant="composer"[^>]*\/>\s*<PermissionModeSelector\s*\/>\s*<EffortSelector\s+drop="up"\s*\/>/,
-    '首页输入框应依次渲染 ModelSelector(HOME_DRAFT_KEY, drop=up, composer)、PermissionModeSelector、EffortSelector(drop=up)');
+check('C2 首页输入框:桌面端模型在权限模式左边(绑 HOME_DRAFT_KEY,drop="up"),紧跟权限与思考强度(不绑 permKey 写全局)', () => {
+  assert.match(app, /\{!mobileChrome && <ModelSelector[^>]*permKey=\{HOME_DRAFT_KEY\}[^>]*drop="up"[^>]*variant="composer"[^>]*\/>\}\s*<PermissionModeSelector\s*\/>\s*<EffortSelector\s+drop="up"\s*\/>/,
+    '首页输入框应依次渲染桌面 ModelSelector(HOME_DRAFT_KEY, drop=up, composer)、PermissionModeSelector、EffortSelector(drop=up)');
   assert.ok(!/<EffortSelector[^>]*permKey=\{headerPermKey\}/.test(app), '不再有绑 headerPermKey 的顶栏力度选择器');
 });
 
