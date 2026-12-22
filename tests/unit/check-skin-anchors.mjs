@@ -30,16 +30,18 @@ const root = fileURLToPath(new URL('../..', import.meta.url));
   for (const f of globSync('client/src/**/*.jsx', { cwd: root })) {
     all += readFileSync(`${root}/${f}`, 'utf8');
   }
-  // settings-btn 走动态表达式(单引号),由下方专项断言钉;其余一律静态字面量
-  const missing = SKIN_ANCHOR_IDS.filter((id) => id !== 'settings-btn' && !all.includes(`data-cgui="${id}"`));
+  // r275: settings-btn 与其余锚点全部使用静态 data-cgui="…" 字面量，全量双向闭合
+  const missing = SKIN_ANCHOR_IDS.filter((id) => !all.includes(`data-cgui="${id}"`));
   assert.deepEqual(missing, [], `t2: 清单内锚点全部已挂,缺: ${missing.join(',')}`);
   // 源码中的 data-cgui="…" 字面量(排除 data-cgui-theme/data-cgui-skin 等其它属性)
   const used = [...all.matchAll(/data-cgui="([a-z0-9-]+)"/g)].map((m) => m[1]);
   const outside = [...new Set(used)].filter((id) => !SKIN_ANCHOR_IDS.includes(id));
   assert.deepEqual(outside, [], `t2: 挂点不越清单(新增锚点必须先进 skinAnchors.js),越界: ${outside.join(',')}`);
-  // 动态挂点(settings-btn 经条件表达式)单独钉
-  assert.match(all, /data-cgui=\{id === 'settings' \? 'settings-btn' : undefined\}/, 't2: settings-btn 动态挂点在位');
-  for (const key of ['send-btn', 'stop-btn', 'composer', 'sidebar', 'session-row', 'project-row', 'topbar', 'badge-context', 'home']) {
+  // r275 版式 C: settings-btn 与 panel-dock 在左栏展开态与收起态均静态挂载（双态恒可见）
+  const sidebarPanelsSrc = readFileSync(`${root}/client/src/components/SidebarQuickPanels.jsx`, 'utf8');
+  assert.ok((sidebarPanelsSrc.match(/data-cgui="settings-btn"/g) || []).length >= 2, 't2: settings-btn 在展开态底栏与 44px 收起轨均静态挂载');
+  assert.ok((sidebarPanelsSrc.match(/data-cgui="panel-dock"/g) || []).length >= 2, 't2: panel-dock 在展开态快捷面板与 44px 收起轨均静态挂载');
+  for (const key of ['send-btn', 'stop-btn', 'composer', 'sidebar', 'session-row', 'project-row', 'topbar', 'badge-context', 'home', 'settings-btn', 'panel-dock']) {
     assert.ok(used.includes(key), `t2: 核心锚点 ${key} 已挂(哨兵锚)`);
   }
 }

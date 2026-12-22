@@ -1448,9 +1448,13 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   align-items: center;
 }
 
-/* r13-p2-17 / Layout C:右侧面板通栏与最右侧 12 面板竖轨(单线分隔统一由 .cgui-resizer 承担,无双边框) */
-.panel-flank,
-.cgui-rail-flank {
+/* r275: macOS Overlay 标题栏非全屏态左安全区避让原生红黄绿灯（原生全屏时自动移除 data-cgui-mac-overlay） */
+:root[data-cgui-mac-overlay="1"] [data-cgui="topbar"] {
+  padding-left: calc(78px / var(--ui-zoom, 1));
+}
+
+/* r13-p2-17 / r275:右侧面板通栏(单线分隔统一由 .cgui-resizer 承担,无双边框) */
+.panel-flank {
   background: color-mix(in srgb, var(--glass-thick-bg) var(--surface-alpha), var(--glass-underlay));
   box-shadow: var(--shadow-bevel);
   -webkit-backdrop-filter: var(--backdrop-glass);
@@ -1522,11 +1526,6 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 .group-icon-only .cgui-atomic-btn {
   padding-left: 6px !important;
   padding-right: 6px !important;
-}
-.group-icon-only .cgui-rail-item {
-  justify-content: center !important;
-  padding-left: 0 !important;
-  padding-right: 0 !important;
 }
 
 /* Layout C 右侧功能舞台容器查询：220px 最小宽下 12 个功能面板自动降单列、零溢出、零压边 */

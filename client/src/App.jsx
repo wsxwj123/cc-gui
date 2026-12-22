@@ -151,6 +151,13 @@ import { HomeUsage } from './components/HomeUsage.jsx';
 import { ProcessPanel } from './components/ProcessPanel.jsx';
 import { SettingsPanel, ChatBackgroundCard } from './components/SettingsPanel.jsx';
 import { CornerUpdateWidget } from './components/CornerUpdateWidget.jsx';
+import { PaneCountPicker } from './components/PaneCountPicker.jsx';
+import {
+  usePinnedPanels,
+  SidebarQuickPanelsExpanded,
+  SidebarCollapsedRail,
+  SidebarFooter,
+} from './components/SidebarQuickPanels.jsx';
 import { syncPollResults, reconcileCcUpdate } from './stores/updateStore.js';
 import { FileExplorerPanel } from './components/FileExplorerPanel.jsx';
 import { SkillsPanel } from './components/SkillsPanel.jsx';
@@ -1124,55 +1131,20 @@ const Splitter = SplitterCmp;
 // are managed by a single useResizable on the left pane (right pane = 1fr).
 // Clicking inside a pane focuses it (sets activeTabIndex) which drives
 // sidebar clicks and right-panel data sources.
-// Top-bar split toggle. Same shape as the right-panel icon buttons so it
-// visually fits inline. Active state mirrors splitMode.
-function PaneCountPicker() {
-  const paneCount = useStore((s) => s.paneCount);
-  const setPaneCount = useStore((s) => s.setPaneCount);
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef(null);
+// r275 版式 C：顶栏侧栏开关图标（展开实心、收起空心），位置不随左栏开合跳动。
+function SidebarToggleIcon({ open }) {
   return (
-    <div ref={wrapRef} className="relative" data-tour="dock-pane">
-      <button
-        data-testid="pane-count"
-        onClick={() => setOpen((v) => !v)}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        title={`分屏数量（当前 ${paneCount}，可选 1–6）`}
-        className={`h-7 px-2 py-1 rounded-md transition-colors flex items-center gap-1 text-[11px] font-body ${
-          paneCount > 1 ? 'bg-accent-subtle text-accent' : 'text-ink-muted hover:text-ink hover:bg-black/5'
-        }`}
-      >
-        <Columns2 size={13} className="shrink-0" />
-        <span className="ctrl-label whitespace-nowrap">分屏{paneCount > 1 ? `:${paneCount}` : ''}</span>
-        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
-      </button>
-      <AnchoredPopover
-        anchorRef={wrapRef}
-        open={open}
-        onRequestClose={() => setOpen(false)}
-        drop="down"
-        align="right"
-        className="w-44 py-1"
-      >
-        <div className="px-3 py-1.5 text-[10px] text-ink-faint uppercase tracking-wider font-body">分屏数量</div>
-        <div className="grid grid-cols-3 gap-1 px-2 pb-2">
-          {[1, 2, 3, 4, 5, 6].map((n) => (
-            <button
-              key={n}
-              data-testid={`pane-count-${n}`}
-              onClick={() => { setPaneCount(n); setOpen(false); }}
-              className={`py-1.5 rounded text-[12px] font-mono transition-colors ${
-                paneCount === n ? 'bg-accent text-on-accent' : 'hover:bg-canvas-warm text-ink'
-              }`}
-            >{n}</button>
-          ))}
-        </div>
-        <div className="px-3 pb-2 text-[10px] text-ink-faint font-body leading-snug">
-          点格选数量，再点左侧会话填入当前高亮分屏。关闭分屏用每栏右上角 ✕（不结束会话/进程）。
-        </div>
-      </AnchoredPopover>
-    </div>
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true" className="shrink-0">
+      <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" strokeWidth="1.35" />
+      {open ? (
+        <path
+          d="M3.5 2.5H6V13.5H3.5C2.39543 13.5 1.5 12.6046 1.5 11.5V4.5C1.5 3.39543 2.39543 2.5 3.5 2.5Z"
+          fill="currentColor"
+        />
+      ) : (
+        <line x1="6" y1="2.5" x2="6" y2="13.5" stroke="currentColor" strokeWidth="1.35" />
+      )}
+    </svg>
   );
 }
 
@@ -1292,79 +1264,12 @@ function TopbarWorkspacePicker() {
   );
 }
 
-// Layout C 最右侧常驻 12 面板竖轨：完整保留 PANEL_MAP 键序（保 Cmd/Ctrl+1..9/0 快捷键）与
-// data-cgui="panel-dock" / settings-btn 皮肤锚点；processes 维持归并至 settings 内部。
+// r275 版式 C：全部 12 功能面板入口已迁入左侧栏 SidebarQuickPanels（展开态置顶 4 格 + 更多浮层，收起态 44px 全工具轨），
+// 保留 PANEL_SHORT 与 PANEL_MAP 原始键序（Cmd/Ctrl+1..9/0 快捷键与视觉顺序解耦、一字不变）。
 const PANEL_SHORT = {
   files: '文件', term: '终端', monitor: '监控', agents: 'Agent', usage: '用量', processes: '进程',
   changes: '审查', mcp: '工具', skills: '技能', memory: '指令', image: '生图', market: '市场', settings: '设置',
 };
-const RAIL_PANEL_IDS = [
-  'files', 'changes', 'monitor', 'term', 'agents', 'mcp',
-  'skills', 'memory', 'market', 'usage', 'image', 'settings',
-];
-function RightPanelRail({ width, rightPanel, setRightPanel, updateNotice, jumpToUpdate, attentionCount = 0 }) {
-  const railRef = useRef(null);
-  const railIconOnly = useAtomicIconGroup(railRef, [rightPanel, !!updateNotice], { minTextWidth: 82, hysteresis: 10 });
-  // 兼容 GuideTour 既有事件（竖轨常驻，监听保持无害 no-op）。
-  useEffect(() => {
-    const noop = () => {};
-    window.addEventListener('cgui:dock-rail-open', noop);
-    window.addEventListener('cgui:dock-rail-close', noop);
-    return () => {
-      window.removeEventListener('cgui:dock-rail-open', noop);
-      window.removeEventListener('cgui:dock-rail-close', noop);
-    };
-  }, []);
-
-  return (
-    <aside
-      ref={railRef}
-      data-cgui="panel-dock"
-      data-tour="panel-dock"
-      style={{ width }}
-      className={`cgui-rail-flank shrink-0 flex flex-col overflow-hidden${railIconOnly ? ' group-icon-only' : ''}`}
-    >
-      <div className="flex-1 min-h-0 overflow-y-auto p-1.5 flex flex-col gap-1">
-        {RAIL_PANEL_IDS.map((id) => {
-          const meta = PANEL_MAP[id];
-          if (!meta) return null;
-          const { icon: Icon, label } = meta;
-          const active = rightPanel === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              data-cgui={id === 'settings' ? 'settings-btn' : undefined}
-              data-tour={`panel-${id}`}
-              onClick={() => setRightPanel(active ? null : id)}
-              title={label}
-              aria-label={PANEL_SHORT[id] || label}
-              aria-pressed={active}
-              className={`cgui-rail-item relative w-full h-7 px-2 rounded-md transition-colors flex items-center gap-2 text-[11px] font-body shrink-0 ${
-                active ? 'bg-accent-subtle text-accent font-medium' : 'text-ink-muted hover:text-ink hover:bg-black/5'
-              }`}
-            >
-              <Icon size={14} className="shrink-0" />
-              <span className="ctrl-label truncate">{PANEL_SHORT[id] || label}</span>
-              {id === 'settings' && updateNotice && (
-                <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" title="有可用更新" />
-              )}
-              {id === 'monitor' && attentionCount > 0 && (
-                <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse"
-                  title={`${attentionCount} 项在等你处理（待处理授权 / 卡住的后台代理），见监控面板`} />
-              )}
-            </button>
-          );
-        })}
-      </div>
-      <CornerUpdateWidget
-        updateNotice={updateNotice}
-        jumpToUpdate={jumpToUpdate}
-        onPopoverOpen={() => window.dispatchEvent(new CustomEvent('cgui:dismiss-update-modal'))}
-      />
-    </aside>
-  );
-}
 
 // Tracks whether the viewport is phone-sized (≤767px). Drives the mobile
 // layout: sidebar/right-panel become full-height overlays instead of inline
@@ -1389,9 +1294,29 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
   const [rightPanelWidth, onRightDrag] = useResizable({
     initial: 328, min: 220, max: 600, axis: 'x', invert: true, storageKey: 'cgui-right-panel-width',
   });
-  const [railWidth, onRailDrag] = useResizable({
-    initial: 96, min: 44, max: 132, axis: 'x', invert: true, storageKey: 'cgui-panel-rail-width',
-  });
+  const { pinned: pinnedPanels, pinPanel, unpinPanel } = usePinnedPanels();
+  const runningCount = useStore((s) => s.runningSessionIds?.size || 0);
+  const toggleRightPanel = useCallback(
+    (id) => setRightPanel((cur) => (cur === id ? null : id)),
+    [setRightPanel],
+  );
+  const panelStatusMap = useMemo(() => {
+    const map = {};
+    if (attentionCount > 0) {
+      map.monitor = {
+        kind: 'attention',
+        title: `${attentionCount} 项在等你处理（待处理授权 / 卡住的后台代理），见监控面板`,
+      };
+    }
+    if (runningCount > 0) {
+      map.processes = {
+        kind: 'running',
+        title: `${runningCount} 个会话进程运行中`,
+      };
+    }
+    return map;
+  }, [attentionCount, runningCount]);
+  const appVersion = typeof __BUILD_VERSION__ === 'string' ? __BUILD_VERSION__ : '';
   const uiFontScale = useStore((s) => s.uiFontScale); // r144:字号档变了要重算内容区基准
   // r144:把「可见内容区」的位置与宽度暴露成 CSS 变量(挂 <html>,portal 出去的浮层也读得到),供更新提示 /
   // 更新说明这类浮层**在内容区里居中**(而不是按整个窗口居中 —— 有会话列表/右侧面板时会看着压一边)。
@@ -1450,7 +1375,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
       s.removeProperty('--content-left');
       s.removeProperty('--content-w');
     };
-  }, [isMobile, sidebarCollapsed, sidebarWidth, rightPanel, rightPanelWidth, railWidth, uiFontScale]);
+  }, [isMobile, sidebarCollapsed, sidebarWidth, rightPanel, rightPanelWidth, uiFontScale]);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
   const setActiveTabIndex = useStore((s) => s.setActiveTabIndex);
   const toggleSidebar = useStore((s) => s.toggleSidebar);
@@ -1497,25 +1422,68 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
     );
   }
 
-  // ── Desktop / tablet: resizable inline columns ──
+  // ── Desktop / tablet: resizable inline columns (r275 Layout C) ──
+  const onUpdatePopoverOpen = () => window.dispatchEvent(new CustomEvent('cgui:dismiss-update-modal'));
   return (
     <div className="flex-1 flex min-h-0 gap-0 p-0 overflow-hidden">
-      {!sidebarCollapsed && (
+      {!sidebarCollapsed ? (
         <>
-          {/* r11-p4-1 通栏侧栏(dsh 式):顶天立地贴左缘——m-3 悬浮圆角卡撤销,零外边距
-              零圆角零入场卡动画;观感走 .sidebar-flank(纯色面+右缘发丝分隔,玻璃家族
-              经 token 自动恢复磨砂,同样通栏)。侧栏位于全宽顶栏之下,红绿灯安全距由
-              既有 topbar 承担(沿用,不另留)。内部 px-4/px-2 padding 经核与通栏兼容。 */}
           <aside
             style={{ width: sidebarWidth }}
             className="sidebar-flank shrink-0 flex flex-col overflow-hidden"
           >
+            <SidebarQuickPanelsExpanded
+              pinned={pinnedPanels}
+              onPin={pinPanel}
+              onUnpin={unpinPanel}
+              rightPanel={rightPanel}
+              onTogglePanel={toggleRightPanel}
+              panelStatusMap={panelStatusMap}
+            />
             <div className="flex-1 min-h-0 overflow-hidden">
               <UnifiedSidebar />
             </div>
+            <CornerUpdateWidget
+              updateNotice={updateNotice}
+              jumpToUpdate={jumpToUpdate}
+              onPopoverOpen={onUpdatePopoverOpen}
+            />
+            <SidebarFooter
+              rightPanel={rightPanel}
+              onToggleSettings={() => toggleRightPanel('settings')}
+              updateNotice={updateNotice}
+              appVersion={appVersion}
+            />
           </aside>
           <Splitter onMouseDown={onSidebarDrag} axis="x" />
         </>
+      ) : (
+        <SidebarCollapsedRail
+          pinned={pinnedPanels}
+          rightPanel={rightPanel}
+          onTogglePanel={toggleRightPanel}
+          panelStatusMap={panelStatusMap}
+          updateNotice={updateNotice}
+          appVersion={appVersion}
+          renderFooterUpdateSlot={({ compact }) => (
+            <div className="group-icon-only w-full flex flex-col items-center">
+              <CornerUpdateWidget
+                updateNotice={updateNotice}
+                jumpToUpdate={jumpToUpdate}
+                onPopoverOpen={onUpdatePopoverOpen}
+              />
+              {appVersion ? (
+                <span
+                  data-testid="sidebar-version-placeholder"
+                  className="w-7 h-5 inline-flex items-center justify-center text-[9.5px] font-mono text-ink-faint tabular-nums select-none"
+                  title={`CC-GUI v${appVersion}`}
+                >
+                  {compact ? (appVersion.split('.').pop() || appVersion) : appVersion}
+                </span>
+              ) : null}
+            </div>
+          )}
+        />
       )}
       {/* 始终走 SplitMain(单屏=paneCount 1,内部渲成无分屏头的单栏)。这样切换
           1↔分屏不会在 SplitMain 与单独 <SessionDetail> 两套树之间 unmount/remount
@@ -1542,15 +1510,6 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
           <ErrorBoundary key={rightPanel} label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width={rightPanelWidth} /></ErrorBoundary>
         </>
       )}
-      <Splitter onMouseDown={onRailDrag} axis="x" title="拖动调节右侧 12 面板竖轨宽度" />
-      <RightPanelRail
-        width={railWidth}
-        rightPanel={rightPanel}
-        setRightPanel={setRightPanel}
-        updateNotice={updateNotice}
-        jumpToUpdate={jumpToUpdate}
-        attentionCount={attentionCount}
-      />
     </div>
   );
 }
@@ -15182,6 +15141,76 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // r275: macOS Tauri Overlay 标题栏原生全屏态感知（仅非全屏 macOS 桌面应用挂 data-cgui-mac-overlay="1"，
+  // 进入原生全屏红黄绿灯隐藏时自动摘除、退出全屏恢复；Windows 与浏览器不受影响）。
+  useEffect(() => {
+    const html = document.documentElement;
+    const isMacTauri = isTauri()
+      && typeof navigator !== 'undefined'
+      && /Mac/i.test(navigator.platform || navigator.userAgent || '');
+    if (!isMacTauri) {
+      html.removeAttribute('data-cgui-mac-overlay');
+      return undefined;
+    }
+
+    let cancelled = false;
+    let unlisten = null;
+    // 首帧先按非全屏预置，避免原生红黄绿灯与顶栏按钮重叠闪烁
+    html.setAttribute('data-cgui-mac-overlay', '1');
+
+    const applyFullscreenState = (fs) => {
+      if (cancelled) return;
+      if (fs) html.removeAttribute('data-cgui-mac-overlay');
+      else html.setAttribute('data-cgui-mac-overlay', '1');
+    };
+
+    let syncFullscreen = null;
+    import('@tauri-apps/api/window')
+      .then(async ({ getCurrentWindow }) => {
+        if (cancelled) return;
+        const win = getCurrentWindow();
+        syncFullscreen = async () => {
+          try {
+            const fs = await win.isFullscreen();
+            applyFullscreenState(fs);
+          } catch {
+            // 读取失败保持当前状态
+          }
+        };
+        await syncFullscreen();
+        if (cancelled) return;
+        try {
+          unlisten = await win.onResized(() => { void syncFullscreen(); });
+        } catch {}
+        window.addEventListener('resize', syncFullscreen);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (typeof unlisten === 'function') {
+        try { unlisten(); } catch {}
+      }
+      if (syncFullscreen) window.removeEventListener('resize', syncFullscreen);
+      html.removeAttribute('data-cgui-mac-overlay');
+    };
+  }, []);
+
+  // r275 贯通顶栏「新建会话」按钮：与 Cmd/Ctrl+N 保持同一口径（作用于当前聚焦窗格）。
+  const startDesktopNewChat = useCallback(() => {
+    const st = useStore.getState();
+    const idx = st.activeTabIndex || 0;
+    const sel = (st.paneSessions && st.paneSessions[idx]) || st.selectedSession;
+    const proj = st.selectedProject || (sel?.projectHash ? { hash: sel.projectHash, path: sel.projectPath } : null);
+    if (!proj) {
+      if (st.sidebarCollapsed) st.toggleSidebar();
+      return;
+    }
+    if (st.selectedProject?.hash !== proj.hash && proj.path) st.setSelectedProject(proj);
+    st.setPaneSession(idx, null);
+    st.setPaneMessages(idx, []);
+  }, []);
+
   // Layout C 顶栏三组协同原子退化（必须在 authLocked / isMobile 早返回之前无条件调用，遵循 React hooks 规则）
   const topbarRef = useRef(null);
   const topLeftRef = useRef(null);
@@ -15190,7 +15219,7 @@ export default function App() {
   const topbarAtomic = useAtomicTopbarGroups(
     topbarRef,
     { left: topLeftRef, model: topModelRef, sys: topSysRef },
-    [selectedProject?.hash, headerPane?.sessionId, headerModelKey, headerPermKey, paneCount, sidebarCollapsed, uiFontScale, isMobile, authLocked],
+    [selectedProject?.hash, headerPane?.sessionId, headerPaneTitle, headerModelKey, headerPermKey, paneCount, sidebarCollapsed, uiFontScale, isMobile, authLocked],
   );
 
   // All hooks above; safe to short-circuit to the login gate here.
@@ -15279,25 +15308,50 @@ export default function App() {
       {/* 排版规则(用户要求):所有内容放得下就一行;放不下时左簇(项目/标题)先截断
           让位(flex-1 min-w-0 + truncate),仍不够右簇整体换行且行内右对齐(justify-end)。
           原来左簇不收缩,默认窗宽+中字号就把右簇挤下去 → 打开必两行。 */}
-      {/* Layout C 顶栏：单行不折行、移除 CC-GUI 品牌文本，左 / 模型 / 系统三组编排，全部 8 项下拉统一 AnchoredPopover 视口钳制 */}
-      <header ref={topbarRef} data-cgui="topbar" className="glass-bar h-11 min-h-11 px-3 flex items-center justify-between gap-2 flex-nowrap overflow-hidden shrink-0 relative z-40">
-        <div ref={topLeftRef} data-cgui-group="topbar-left" className={`flex items-center gap-1.5 min-w-0 shrink-0${topbarAtomic.left ? ' group-icon-only' : ''}`}>
+      {/* r275 版式 C 贯通融合顶栏：横跨左栏 + 中央分屏 + 右面板上方；macOS 非全屏经 data-cgui-mac-overlay 避让红黄绿灯，左端开关与新建按钮永久不跳动 */}
+      <header ref={topbarRef} data-cgui="topbar" className="glass-bar h-11 min-h-11 px-3 flex items-center gap-2 flex-nowrap overflow-hidden shrink-0 relative z-40">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             data-tour="sidebar-toggle"
+            data-testid="sidebar-toggle"
             onClick={toggleSidebar}
-            className={`cgui-atomic-btn h-7 px-2 py-1 rounded-md transition-colors flex items-center gap-1 text-[11px] font-body shrink-0 ${
-              !sidebarCollapsed ? 'bg-accent-subtle text-accent' : 'btn-glass text-ink-muted hover:text-ink'
+            aria-pressed={!sidebarCollapsed}
+            className={`w-7 h-7 rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
+              !sidebarCollapsed ? 'text-ink hover:bg-black/5' : 'text-ink-muted hover:text-ink hover:bg-black/5'
             }`}
-            title={sidebarCollapsed ? '展开左侧会话栏' : '收起左侧会话栏'}
-            aria-label={sidebarCollapsed ? '展开左侧会话栏' : '收起左侧会话栏'}
+            title={sidebarCollapsed ? '展开左侧栏' : '收起左侧栏'}
+            aria-label={sidebarCollapsed ? '展开左侧栏' : '收起左侧栏'}
           >
-            {sidebarCollapsed ? <ChevronRight size={14} className="shrink-0" /> : <ChevronLeft size={14} className="shrink-0" />}
-            <span className="ctrl-label whitespace-nowrap">会话</span>
+            <SidebarToggleIcon open={!sidebarCollapsed} />
           </button>
+          <button
+            type="button"
+            data-testid="topbar-new-session"
+            onClick={startDesktopNewChat}
+            className="w-7 h-7 rounded-md transition-colors inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink hover:bg-black/5"
+            title="新建会话"
+            aria-label="新建会话"
+          >
+            <SquarePen size={14} className="shrink-0" />
+          </button>
+          <div className="h-4 w-px bg-canvas-deep mx-0.5 shrink-0" aria-hidden="true" />
+        </div>
+
+        <div ref={topLeftRef} data-cgui-group="topbar-left" className={`flex items-center gap-1.5 min-w-0 shrink-0${topbarAtomic.left ? ' group-icon-only' : ''}`}>
           <TopbarWorkspacePicker />
+          {headerPane && headerPaneTitle && (
+            <span
+              className="ctrl-label text-[11.5px] font-body text-ink-soft truncate max-w-[180px]"
+              title={headerPaneTitle}
+            >
+              {headerPaneTitle}
+            </span>
+          )}
           {headerPane?.sessionId && <TopbarHitRate sessionId={headerPane.sessionId} />}
         </div>
+
+        <div data-tauri-drag-region="" className="flex-1 min-w-6 self-stretch" />
 
         <div className="flex items-center gap-2 min-w-0 shrink-0">
           <div ref={topModelRef} data-cgui-group="topbar-model" className={`flex items-center gap-1 shrink-0${topbarAtomic.model ? ' group-icon-only' : ''}`}>

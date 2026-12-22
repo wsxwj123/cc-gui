@@ -156,5 +156,22 @@ check('5. computeAtomicTopbarState 多组宽阶梯退化（sys -> left -> model�
   );
 });
 
+check('6. r275 Phase 2: macOS Tauri 原生全屏态动态同步 data-cgui-mac-overlay 与 CSS 78px 安全区避让', () => {
+  const app = read('client/src/App.jsx');
+  const css = read('client/src/index.css');
+  assert.match(app, /@tauri-apps\/api\/window/, 'App.jsx 须动态导入 @tauri-apps/api/window 检测全屏');
+  assert.match(app, /getCurrentWindow\(\)/, 'App.jsx 须通过 getCurrentWindow() 获取当前窗口');
+  assert.match(app, /isFullscreen\(\)/, 'App.jsx 须调用 win.isFullscreen() 判定原生全屏态');
+  assert.match(app, /onResized\(/, 'App.jsx 须监听 win.onResized 响应全屏切换');
+  assert.match(app, /setAttribute\('data-cgui-mac-overlay',\s*'1'\)/, '非全屏 macOS Tauri 须挂 data-cgui-mac-overlay="1"');
+  assert.match(app, /removeAttribute\('data-cgui-mac-overlay'\)/, '进入原生全屏或非 macOS Tauri 须移除 data-cgui-mac-overlay');
+  assert.match(app, /<div\s+data-tauri-drag-region=""\s+className="flex-1 min-w-6 self-stretch"\s*\/>/, '贯通顶栏须包含明确可拖动空白区');
+  assert.match(
+    css,
+    /:root\[data-cgui-mac-overlay="1"\]\s+\[data-cgui="topbar"\]\s*\{[^}]*padding-left:\s*calc\(78px \/ var\(--ui-zoom,\s*1\)\);/s,
+    'index.css 须声明 :root[data-cgui-mac-overlay="1"] [data-cgui="topbar"] 左避让 calc(78px / var(--ui-zoom, 1))',
+  );
+});
+
 console.log(`\ncheck-r274-macos-overlay-titlebar: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
