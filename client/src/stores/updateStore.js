@@ -685,6 +685,195 @@ export const useUpdateStore = create((set, get) => {
   };
 });
 
+// r275: 双链路软件更新状态摘要纯函数（严格按方案 §4.2 8 级优先级真值表）。
+// 纯函数，无 DOM/React 依赖，Node 单测可直接导入验证。
+export function summarizeDualUpdateStatus(state = {}, currentVersion = '') {
+  const s = state && typeof state === 'object' ? state : {};
+  const guiInfo = s.guiInfo || null;
+  const guiCheckStatus = s.guiCheckStatus || 'idle';
+  const guiAu = s.guiAu || { status: 'idle' };
+  const guiDl = s.guiDl || { status: 'idle' };
+  const ccInfo = s.ccInfo || null;
+  const ccCheckStatus = s.ccCheckStatus || 'idle';
+  const ccRunning = Boolean(s.ccRunning);
+  const ccResult = s.ccResult ?? null;
+  const cornerDismissed = Boolean(s.cornerDismissed);
+  const updateNotice = s.updateNotice || null;
+
+  const isLocalBuild = guiInfo?.localBuild === true;
+
+  const guiDownloadingObj = guiAu.status === 'downloading'
+    ? guiAu
+    : (guiDl.status === 'downloading' ? guiDl : null);
+
+  let guiPercent = null;
+  let guiHasTotal = false;
+  if (!isLocalBuild && guiDownloadingObj) {
+    const total = Number(guiDownloadingObj.total);
+    const rawPct = Number(guiDownloadingObj.percent);
+    if (Number.isFinite(total) && total > 0) {
+      guiHasTotal = true;
+      guiPercent = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, Math.round(rawPct))) : 0;
+    } else if (guiDownloadingObj.total === undefined && Number.isFinite(rawPct) && rawPct > 0) {
+      guiHasTotal = true;
+      guiPercent = Math.max(0, Math.min(100, Math.round(rawPct)));
+    }
+  }
+
+  // localBuild === true 时 GUI 链路不对外报公开包更新或下载失败（点开浮层内展示本地构建提示）
+  const guiEffective = isLocalBuild
+    ? { activeDl: false, checking: false, ready: false, failed: false, available: false }
+    : {
+        activeDl: Boolean(guiDownloadingObj),
+        checking: guiAu.status === 'checking' || guiCheckStatus === 'checking',
+        ready: guiAu.status === 'ready',
+        failed: !cornerDismissed && (guiDl.status === 'err' || guiAu.status === 'fallback'),
+        available: Boolean(guiInfo?.hasUpdate) || Boolean(updateNotice?.gui),
+      };
+
+  const cliRunning = ccRunning;
+  const cliChecking = ccCheckStatus === 'checking';
+  const cliFailed = !cornerDismissed && ccResult != null && ccResult.ok === false;
+  const cliAvailable = Boolean(ccInfo?.hasUpdate) || Boolean(updateNotice?.cc);
+
+  const rawVer = String(currentVersion || guiInfo?.currentVersion || '').trim().replace(/^v/i, '');
+  const versionText = rawVer || '0.0.0';
+  const compactVersion = rawVer ? (rawVer.split('.').pop() || rawVer) : 'ver';
+
+  // 优先级 1：双链路同时下载/更新中（绝不编造合并百分比）
+  if (guiEffective.activeDl && cliRunning) {
+    return {
+      priority: 1,
+      kind: 'both-updating',
+      label: '更新中 · 2',
+      compactLabel: '·2',
+      tone: 'accent',
+      icon: 'spin',
+      percent: null,
+      guiActive: true,
+      cliActive: true,
+    };
+  }
+
+  // 优先级 2a：仅 GUI 下载中（无总量显「下载中」）
+  if (guiEffective.activeDl && !cliRunning) {
+    return {
+      priority: '2a',
+      kind: 'gui-downloading',
+      label: guiHasTotal && guiPercent !== null ? `下载 ${guiPercent}%` : '下载中',
+      compactLabel: guiHasTotal && guiPercent !== null ? `${guiPercent}%` : '',
+      tone: 'accent',
+      icon: 'spin',
+      percent: guiHasTotal ? guiPercent : null,
+      guiActive: true,
+      cliActive: false,
+    };
+  }
+
+  // 优先级 2b：仅 CLI 更新中
+  if (!guiEffective.activeDl && cliRunning) {
+    return {
+      priority: '2b',
+      kind: 'cli-updating',
+      label: '更新中',
+      compactLabel: '',
+      tone: 'accent',
+      icon: 'spin',
+      percent: null,
+      guiActive: false,
+      cliActive: true,
+    };
+  }
+
+  // 优先级 3：至少一链路检查中（双链同查亦显「检查中」）
+  if (guiEffective.checking || cliChecking) {
+    return {
+      priority: 3,
+      kind: 'checking',
+      label: '检查中',
+      compactLabel: '',
+      tone: 'accent',
+      icon: 'spin',
+      percent: null,
+      guiActive: guiEffective.checking,
+      cliActive: cliChecking,
+    };
+  }
+
+  // 优先级 4：GUI 待重启 + CLI 失败
+  if (guiEffective.ready && cliFailed) {
+    return {
+      priority: 4,
+      kind: 'attention-both',
+      label: '待处理 · 2',
+      compactLabel: '',
+      tone: 'error',
+      icon: 'alert',
+      percent: null,
+      guiActive: true,
+      cliActive: true,
+    };
+  }
+
+  // 优先级 5 / 5b：任一链路失败
+  if (guiEffective.failed || cliFailed) {
+    return {
+      priority: 5,
+      kind: 'error',
+      label: '更新异常',
+      compactLabel: '',
+      tone: 'error',
+      icon: 'alert',
+      percent: null,
+      guiActive: guiEffective.failed,
+      cliActive: cliFailed,
+    };
+  }
+
+  // 优先级 6：仅 GUI 待重启
+  if (guiEffective.ready) {
+    return {
+      priority: 6,
+      kind: 'ready',
+      label: '待重启',
+      compactLabel: '',
+      tone: 'success',
+      icon: 'restart',
+      percent: null,
+      guiActive: true,
+      cliActive: false,
+    };
+  }
+
+  // 优先级 7：至少一链有可用更新（localBuild 已在 guiEffective 排除）
+  if (guiEffective.available || cliAvailable) {
+    return {
+      priority: 7,
+      kind: 'available',
+      label: '有更新',
+      compactLabel: '',
+      tone: 'accent',
+      icon: 'download',
+      percent: null,
+      guiActive: guiEffective.available,
+      cliActive: cliAvailable,
+    };
+  }
+
+  // 优先级 8：空闲 / 已最新 / localBuild
+  return {
+    priority: 8,
+    kind: 'idle',
+    label: versionText,
+    compactLabel: compactVersion,
+    tone: 'muted',
+    icon: 'none',
+    percent: null,
+    guiActive: false,
+    cliActive: false,
+  };
+}
+
 // 顶层具名导出，便于组件、App.jsx 与单测直接调用。
 export const startGuiAutoUpdate = () => useUpdateStore.getState().startGuiAutoUpdate();
 export const startGuiDownload = (asset) => useUpdateStore.getState().startGuiDownload(asset);

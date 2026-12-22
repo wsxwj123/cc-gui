@@ -4,6 +4,7 @@ import { Save, RefreshCw, Check, Lock, Trash2, ChevronLeft, Brain, BookText, Spa
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { useMultiSelect, SelModeToggle, BatchBar, SelCheckbox } from './MultiSelect.jsx';
 import { copyText } from '../utils/clipboard.js';
+import { usePanelScope } from './PanelScopeContext.jsx';
 
 // CLAUDE.md 指令编辑器。注意:CLAUDE.md 是用户写的"指令",不是"记忆"——官方语境里
 // "记忆/memory"特指 Claude 自写的 auto memory(~/.claude/projects/<p>/memory/),二者
@@ -21,8 +22,11 @@ export function MemoryPanel() {
   const selectedSession = useStore((s) => s.selectedSession);
   const paneSessions = useStore((s) => s.paneSessions);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
+  const { isLocked, effectiveProject } = usePanelScope();
   const activeSession = paneSessions?.[activeTabIndex] || selectedSession;
-  const cwd = selectedProject?.path || activeSession?.projectPath || '';
+  const cwd = isLocked
+    ? (effectiveProject?.path || '')
+    : (selectedProject?.path || activeSession?.projectPath || '');
 
   // 二级 tab:指令(CLAUDE.md 四层级) / 自动记忆(CLI 自写 auto-memory)
   const [mode, setMode] = useState('claude-md');

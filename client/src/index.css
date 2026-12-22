@@ -2819,3 +2819,28 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 :root[data-cgui-theme="solarized-light"],
 :root[data-cgui-theme="tokyonight-day"],
 :root[data-cgui-theme="solarized-dark"] { --cg-fold-fg: var(--color-ink-soft); }
+
+/* r275: 局部状态按钮零抖动（grid-area: 1/1 叠放最长槽位 + 等宽数字 + 透明边框占位） */
+.cgui-stable-btn {
+  display: inline-grid;
+  align-items: center;
+  justify-items: center;
+  border: 1px solid transparent;
+  font-variant-numeric: tabular-nums;
+}
+.cgui-stable-slot {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.cgui-stable-slot[aria-hidden="true"] {
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+.cgui-stable-ghost-text::before {
+  content: attr(data-label);
+}

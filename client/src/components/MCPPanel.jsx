@@ -12,6 +12,7 @@ import { isImeKeydown } from '../utils/imeGuard.js';
 import { makeFetchGate } from '../utils/fetchGate.js';
 import { useStore } from '../stores/sessionStore.js';
 import { notifyMcpjsonChanged, MCPJSON_STATE_LABEL, MCPJSON_VIA_LABEL, MCPJSON_DECISION_LABEL, mcpjsonDecisions, mcpjsonCommandLine } from '../utils/mcpjsonApproval.js'; // r249b
+import { usePanelScope } from './PanelScopeContext.jsx';
 
 // /api/mcp/:name/ping 结果 → 展示文案(PingButton 与「添加后自动探测」共用)。
 // 失败时优先展示真实子进程 stderr(后端 spawn 抓的),这才是用户要看的"为什么连不上"。
@@ -378,14 +379,18 @@ export function MCPPanel() {
 
   // r230:工作区开关(接口文件第三节)。当前工作区 = 侧栏选中的工作区;当前会话属于它时带上会话编号
   // (判断与 McpForm.jsx 的 toolsSessionId 相同,改一处要同步另一处)。
-  const wsCwd = useStore((s) => s.selectedProject?.path) || '';
-  const wsSessionId = useStore((s) => {
+  // r275:若面板作用域已锁定项目，工作区与关联会话跟随锁定项目。
+  const { isLocked, effectiveProject, effectiveSession } = usePanelScope();
+  const selectedProjectPath = useStore((s) => s.selectedProject?.path) || '';
+  const storeWsSessionId = useStore((s) => {
     const ss = s.selectedSession;
     const sp = s.selectedProject;
     if (!ss?.sessionId || !sp) return '';
     const same = (ss.projectHash && sp.hash && ss.projectHash === sp.hash) || (ss.projectPath && sp.path && ss.projectPath === sp.path);
     return same ? ss.sessionId : '';
   });
+  const wsCwd = isLocked ? (effectiveProject?.path || '') : selectedProjectPath;
+  const wsSessionId = isLocked ? (effectiveSession?.sessionId || '') : storeWsSessionId;
   // 最近一次采纳的 GET /api/mcp-workspace:{ cwd(发请求时的当前工作区), disabled, servers, error(列表上方显示的原因) }。
   const [wsState, setWsState] = useState(null);
   const [wsBusy, setWsBusy] = useState({});       // 进行中的停用 / 启用:JSON [cwd, 名字] → 目标 enabled

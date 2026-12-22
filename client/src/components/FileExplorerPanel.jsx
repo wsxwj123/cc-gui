@@ -9,6 +9,7 @@ import { useResizable, Splitter } from '../hooks/useResizable.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, COPY_TEXT_MAX_BYTES } from '../utils/fileCopy.js';
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
+import { usePanelScope } from './PanelScopeContext.jsx';
 
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico']);
 const VIDEO_EXT = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv']);
@@ -125,10 +126,14 @@ export function FileExplorerPanel() {
   const paneSessions = useStore((s) => s.paneSessions);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
   const selectedProject = useStore((s) => s.selectedProject);
+  const { isLocked, effectiveProject } = usePanelScope();
   // r203:只取聚焦窗格的会话,不退回 selectedSession(最左一格的镜像)——分屏聚焦空窗格时退回会让
   // 「添加到上下文」塞进最左一格。聚焦窗格为空时根目录落到侧栏选中的工作区,与单栏首页一致。
+  // r275:若面板作用域已锁定当前项目，优先展示锁定项目目录。
   const activeSession = paneSessions?.[activeTabIndex || 0] || null;
-  const rootPath = activeSession?.projectPath || selectedProject?.path || '';
+  const rootPath = isLocked
+    ? (effectiveProject?.path || '')
+    : (activeSession?.projectPath || selectedProject?.path || '');
 
   // Map<absPath, { entries, loading, error }> — cached so re-expand is instant.
   const [dirs, setDirs] = useState({});

@@ -150,7 +150,7 @@ import { UsagePanel } from './components/UsagePanel.jsx';
 import { HomeUsage } from './components/HomeUsage.jsx';
 import { ProcessPanel } from './components/ProcessPanel.jsx';
 import { SettingsPanel, ChatBackgroundCard } from './components/SettingsPanel.jsx';
-import { CornerUpdateWidget } from './components/CornerUpdateWidget.jsx';
+import { SidebarUpdateControl } from './components/SidebarUpdateControl.jsx';
 import { PaneCountPicker } from './components/PaneCountPicker.jsx';
 import {
   usePinnedPanels,
@@ -158,6 +158,15 @@ import {
   SidebarCollapsedRail,
   SidebarFooter,
 } from './components/SidebarQuickPanels.jsx';
+import { useLayoutBudget } from './hooks/useLayoutBudget.js';
+import { PanelScopeProvider, RightPanelHeader } from './components/PanelScopeContext.jsx';
+import { NarrowPaneTabBar } from './components/NarrowPaneTabBar.jsx';
+import {
+  canExpandPanelToMain,
+  equalizeAdjacentPaneWeights,
+  readPaneWeightsForCount,
+  writePaneWeightsForCount,
+} from './utils/layoutBudget.js';
 import { syncPollResults, reconcileCcUpdate } from './stores/updateStore.js';
 import { FileExplorerPanel } from './components/FileExplorerPanel.jsx';
 import { SkillsPanel } from './components/SkillsPanel.jsx';
@@ -1291,11 +1300,83 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
   const [sidebarWidth, onSidebarDrag] = useResizable({
     initial: 248, min: 180, max: 420, axis: 'x', storageKey: 'cgui-sidebar-width',
   });
-  const [rightPanelWidth, onRightDrag] = useResizable({
-    initial: 328, min: 220, max: 600, axis: 'x', invert: true, storageKey: 'cgui-right-panel-width',
-  });
   const { pinned: pinnedPanels, pinPanel, unpinPanel } = usePinnedPanels();
   const runningCount = useStore((s) => s.runningSessionIds?.size || 0);
+  const paneCount = useStore((s) => s.paneCount);
+  const activeTabIndex = useStore((s) => s.activeTabIndex);
+  const setActiveTabIndex = useStore((s) => s.setActiveTabIndex);
+  const toggleSidebar = useStore((s) => s.toggleSidebar);
+  // BH-1b: dock 态。桌面端 dock 优先占右栏(rightPanel 让位);移动端不渲 dock(走全屏遮罩)。
+  const artifactDock = useStore((s) => s.artifactDock);
+  const closeArtifactDock = useStore((s) => s.closeArtifactDock);
+  const paneSessions = useStore((s) => s.paneSessions);
+  const selectedSession = useStore((s) => s.selectedSession);
+  const uiFontScale = useStore((s) => s.uiFontScale); // r144:字号档变了要重算内容区基准
+
+  // r275: 终端/审查扩大到主区状态与最近活跃分屏历史（全部 hooks 严格置于 isMobile 早返回之前）
+  const mainStageRef = useRef(null);
+  const [panelExpandedToMain, setPanelExpandedToMain] = useState(false);
+  const [recentPaneOrder, setRecentPaneOrder] = useState(() => [activeTabIndex]);
+
+  useEffect(() => {
+    setRecentPaneOrder((prev) => {
+      const filtered = prev.filter((idx) => idx !== activeTabIndex && idx >= 0 && idx < paneCount);
+      return [activeTabIndex, ...filtered];
+    });
+  }, [activeTabIndex, paneCount]);
+
+  // 扩大主区自动退出条件（F1）：切到非 term/changes 面板、关面板、开非共存 dock、切分屏数、新建会话
+  useEffect(() => {
+    if (!rightPanel || !canExpandPanelToMain(rightPanel)) {
+      setPanelExpandedToMain(false);
+    }
+  }, [rightPanel]);
+
+  useEffect(() => {
+    if (artifactDock && !artifactDock.coexist) {
+      setPanelExpandedToMain(false);
+    }
+  }, [artifactDock]);
+
+  const prevPaneCountRef = useRef(paneCount);
+  useEffect(() => {
+    if (prevPaneCountRef.current !== paneCount) {
+      prevPaneCountRef.current = paneCount;
+      setPanelExpandedToMain(false);
+    }
+  }, [paneCount]);
+
+  useEffect(() => {
+    const onExitExpand = () => setPanelExpandedToMain(false);
+    window.addEventListener('cgui:exit-panel-expand', onExitExpand);
+    return () => window.removeEventListener('cgui:exit-panel-expand', onExitExpand);
+  }, []);
+
+  const focusedSessionId = (paneSessions?.[activeTabIndex]?.sessionId) || selectedSession?.sessionId || null;
+  const prevFocusedSessionIdRef = useRef(focusedSessionId);
+  useEffect(() => {
+    if (prevFocusedSessionIdRef.current && !focusedSessionId) {
+      setPanelExpandedToMain(false);
+    }
+    prevFocusedSessionIdRef.current = focusedSessionId;
+  }, [focusedSessionId]);
+
+  const rightOpenForBudget = !isMobile && Boolean(rightPanel && (!artifactDock || artifactDock.coexist));
+  const {
+    budget,
+    rightWidth: rightPanelWidth,
+    onRightPanelDrag: onRightDrag,
+    resetRightPanelWidth,
+  } = useLayoutBudget({
+    stageRef: mainStageRef,
+    rightOpen: rightOpenForBudget,
+    rightPanelId: rightPanel,
+    panelExpandedToMain,
+    paneCount,
+    activeTabIndex,
+    recentPaneOrder,
+  });
+
   const toggleRightPanel = useCallback(
     (id) => setRightPanel((cur) => (cur === id ? null : id)),
     [setRightPanel],
@@ -1317,53 +1398,30 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
     return map;
   }, [attentionCount, runningCount]);
   const appVersion = typeof __BUILD_VERSION__ === 'string' ? __BUILD_VERSION__ : '';
-  const uiFontScale = useStore((s) => s.uiFontScale); // r144:字号档变了要重算内容区基准
   // r144:把「可见内容区」的位置与宽度暴露成 CSS 变量(挂 <html>,portal 出去的浮层也读得到),供更新提示 /
   // 更新说明这类浮层**在内容区里居中**(而不是按整个窗口居中 —— 有会话列表/右侧面板时会看着压一边)。
-  //
-  // 三条硬约束(来自独立盲审 M1–M3,别改回去):
-  // ① 基准元素必须是**内容区**(SplitMain 根节点 [data-cgui-pane-split]),不是侧栏内层 div ——
-  //    挂错会让 left/width 算成侧栏的量、浮层盒宽塌成 0;
-  // ② 依赖必须跟着布局变(isMobile/sidebarCollapsed/sidebarWidth/rightPanel/rightPanelWidth/panelWidth),
-  //    且元素可能不在首帧存在(空则等下一帧),否则"收起时挂载"会永远量不到、"开→收"会留脏值;
-  // ③ **只用 rect 自己的值**(left / width),绝不与 window.innerWidth/innerHeight 混算 ——
-  //    大字号档下两者坐标系不同,混算出来的右边距在真机会是错的(本机测不出)。
-  // 说明:直接量内容区容器,而不是把侧栏宽、面板宽、坞宽(ArtifactDock 的 state 在它自己内部)、
-  // Splitter 宽拼起来 —— 拼法必然漏块。
-  // 用 useLayoutEffect(绘制前跑)而不是 useEffect:字体档/面板/坞变化时变量要在**同一帧**内更新,
-  // 否则会有一帧旧值(裁判残余风险:开坞后首帧变量滞后 435.6px@0.9 / 701.6px@1.45,约 29–33ms 才追上)。
   useLayoutEffect(() => {
     let ro = null;
     let raf = 0;
     let el = null;
     const measure = () => {
-      if (!el) return;
-      // 只用**布局坐标**量基准:offsetLeft(沿 offsetParent 链累加到文档)+ offsetWidth。
-      //
-      // 为什么不用 getBoundingClientRect():它的返回值**随引擎而变** ——
-      //   系统 WebKit(= Tauri 的 WKWebView):rect = 布局 px(不含 html zoom);
-      //   Playwright 自带的 webkit 构建:rect = 视觉 px(含 zoom)。
-      // 上一版按 Playwright 的口径写了 `rect ÷ zoom`,在真机(系统 WebKit)上就除反了:
-      // 用户实测 0.9 / 1.2 / 1.45 档分别偏 +93.6 / −147.2 / −284.7px,只有 1.0 档正确。
-      // **offset* 两个引擎上的值都一致(误差 ≤0.09px)**,且不需要任何 zoom 换算 —— 零引擎假设。
-      // 累加值要减掉**包含块自身**在文档里的偏移:浮层的包含块是根容器,只有"根容器恰在文档原点"
-      // 时 base 才是 0 —— 今天成立,但那是隐式前提(裁判用 `#root{margin-left:40px}` 施压,会偏 +40px)。
-      // 减掉 base 后假设消失,行为与今天完全一致。
+      const target = el && el.offsetWidth > 0 ? el : mainStageRef.current;
+      if (!target) return;
       let sum = 0;
-      for (let node = el; node; node = node.offsetParent) sum += node.offsetLeft || 0;
+      for (let node = target; node; node = node.offsetParent) sum += node.offsetLeft || 0;
       let base = 0;
-      for (let node = el.offsetParent; node; node = node.offsetParent) base += node.offsetLeft || 0;
+      for (let node = target.offsetParent; node; node = node.offsetParent) base += node.offsetLeft || 0;
       const s = document.documentElement.style;
       s.setProperty('--content-left', Math.round(sum - base) + 'px');
-      s.setProperty('--content-w', Math.round(el.offsetWidth) + 'px');
+      s.setProperty('--content-w', Math.round(target.offsetWidth) + 'px');
     };
     const attach = () => {
-      // 挂专用属性而不是 data-testid:测试标记改名不该让浮层定位失效。
       el = document.querySelector('[data-cgui-pane-split]');
-      if (!el) { raf = requestAnimationFrame(attach); return; }   // 首帧可能还没挂上
+      if (!el && !mainStageRef.current) { raf = requestAnimationFrame(attach); return; }
       measure();
       ro = new ResizeObserver(measure);
-      ro.observe(el);
+      if (el) ro.observe(el);
+      if (mainStageRef.current && mainStageRef.current !== el) ro.observe(mainStageRef.current);
     };
     attach();
     window.addEventListener('resize', measure);
@@ -1375,142 +1433,184 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
       s.removeProperty('--content-left');
       s.removeProperty('--content-w');
     };
-  }, [isMobile, sidebarCollapsed, sidebarWidth, rightPanel, rightPanelWidth, uiFontScale]);
-  const activeTabIndex = useStore((s) => s.activeTabIndex);
-  const setActiveTabIndex = useStore((s) => s.setActiveTabIndex);
-  const toggleSidebar = useStore((s) => s.toggleSidebar);
-  // BH-1b: dock 态。桌面端 dock 优先占右栏(rightPanel 让位);移动端不渲 dock(走全屏遮罩)。
-  const artifactDock = useStore((s) => s.artifactDock);
-  const closeArtifactDock = useStore((s) => s.closeArtifactDock);
-  const paneSessions = useStore((s) => s.paneSessions);
-  const selectedSession = useStore((s) => s.selectedSession);
+  }, [isMobile, sidebarCollapsed, sidebarWidth, rightPanel, rightPanelWidth, budget.rightOverlay, budget.expanded, budget.rightRenderWidth, uiFontScale]);
+
   // 聚焦窗格的会话 id 变化 → 旧 artifact 不再相关,自动关 dock(首挂载也触发一次,无害)。
-  const focusedSessionId = (paneSessions?.[activeTabIndex]?.sessionId) || selectedSession?.sessionId || null;
   useEffect(() => { closeArtifactDock(); }, [focusedSessionId, closeArtifactDock]);
+
+  const onUpdatePopoverOpen = useCallback(() => {
+    window.dispatchEvent(new CustomEvent('cgui:dismiss-update-modal'));
+  }, []);
+
+  const renderFooterUpdateSlot = useCallback(
+    ({ compact }) => (
+      <SidebarUpdateControl
+        compact={compact}
+        updateNotice={updateNotice}
+        jumpToUpdate={jumpToUpdate}
+        appVersion={appVersion}
+        onPopoverOpen={onUpdatePopoverOpen}
+      />
+    ),
+    [updateNotice, jumpToUpdate, appVersion, onUpdatePopoverOpen],
+  );
 
   // ── Mobile: single column; sidebar + right panel are tap-away overlays ──
   if (isMobile) {
     return (
-      <div className="flex-1 flex min-h-0 overflow-hidden relative">
-        <main className="flex-1 flex flex-col relative overflow-hidden min-w-0">
-          {/* Split mode has no room on a phone — always show one pane. */}
-          <ErrorBoundary label="会话区"><SessionDetail tabIndex={0} mobileChrome /></ErrorBoundary>
-        </main>
+      <PanelScopeProvider rightPanel={rightPanel}>
+        <div className="flex-1 flex min-h-0 overflow-hidden relative">
+          <main className="flex-1 flex flex-col relative overflow-hidden min-w-0">
+            {/* Split mode has no room on a phone — always show one pane. */}
+            <ErrorBoundary label="会话区"><SessionDetail tabIndex={0} mobileChrome /></ErrorBoundary>
+          </main>
 
-        {/* Sidebar drawer — Claude-app style multi-level menu */}
-        {!sidebarCollapsed && (
-          <>
-            <div className="fixed inset-0 z-40 bg-black/40 animate-fade-in" onClick={toggleSidebar} />
-            {/* 审计批B3:几何(定位/宽高)统一由 .mobile-drawer CSS 负责(zoom 不变量+减 --kb),
-                删掉与之打架的 inset-y-0 / w-[86vw](vh/vw 不折算 zoom 的旧写法)。 */}
-            <aside className="mobile-drawer z-50 glass-thick flex flex-col overflow-hidden animate-glass-rise">
-              <MobileMenu setRightPanel={setRightPanel} onClose={toggleSidebar} updateNotice={updateNotice} />
-            </aside>
-          </>
-        )}
+          {/* Sidebar drawer — Claude-app style multi-level menu */}
+          {!sidebarCollapsed && (
+            <>
+              <div className="fixed inset-0 z-40 bg-black/40 animate-fade-in" onClick={toggleSidebar} />
+              <aside className="mobile-drawer z-50 glass-thick flex flex-col overflow-hidden animate-glass-rise">
+                <MobileMenu setRightPanel={setRightPanel} onClose={toggleSidebar} updateNotice={updateNotice} />
+              </aside>
+            </>
+          )}
 
-        {/* Right panel — full-screen overlay。外层必须 flex:普通块级下 RightPanel(高度 auto)
-            被内容撑开超出屏幕、其内部 flex-1 滚动区拿不到有限高度 → 面板内容溢出被裁、触摸
-            滚不动(#18 手机文件浏览器等页面无法上下滑动的根因;桌面父容器是 flex 行天然拉伸
-            无此问题)。flex 默认 stretch 把 RightPanel 高度钉成屏高,内部滚动恢复。 */}
-        {rightPanel && (
-          <div className="fixed inset-0 z-50 bg-canvas animate-glass-rise flex">
-            <ErrorBoundary key={rightPanel} label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width="100%" /></ErrorBoundary>
-          </div>
-        )}
-      </div>
+          {rightPanel && (
+            <div className="fixed inset-0 z-50 bg-canvas animate-glass-rise flex">
+              <ErrorBoundary key={rightPanel} label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width="100%" /></ErrorBoundary>
+            </div>
+          )}
+        </div>
+      </PanelScopeProvider>
     );
   }
 
   // ── Desktop / tablet: resizable inline columns (r275 Layout C) ──
-  const onUpdatePopoverOpen = () => window.dispatchEvent(new CustomEvent('cgui:dismiss-update-modal'));
+  const rightExpandToggle = canExpandPanelToMain(rightPanel)
+    ? () => setPanelExpandedToMain((v) => !v)
+    : null;
+
   return (
-    <div className="flex-1 flex min-h-0 gap-0 p-0 overflow-hidden">
-      {!sidebarCollapsed ? (
-        <>
-          <aside
-            style={{ width: sidebarWidth }}
-            className="sidebar-flank shrink-0 flex flex-col overflow-hidden"
-          >
-            <SidebarQuickPanelsExpanded
-              pinned={pinnedPanels}
-              onPin={pinPanel}
-              onUnpin={unpinPanel}
-              rightPanel={rightPanel}
-              onTogglePanel={toggleRightPanel}
-              panelStatusMap={panelStatusMap}
-            />
-            <div className="flex-1 min-h-0 overflow-hidden">
-              <UnifiedSidebar />
-            </div>
-            <CornerUpdateWidget
-              updateNotice={updateNotice}
-              jumpToUpdate={jumpToUpdate}
-              onPopoverOpen={onUpdatePopoverOpen}
-            />
-            <SidebarFooter
-              rightPanel={rightPanel}
-              onToggleSettings={() => toggleRightPanel('settings')}
-              updateNotice={updateNotice}
-              appVersion={appVersion}
-            />
-          </aside>
-          <Splitter onMouseDown={onSidebarDrag} axis="x" />
-        </>
-      ) : (
-        <SidebarCollapsedRail
-          pinned={pinnedPanels}
-          rightPanel={rightPanel}
-          onTogglePanel={toggleRightPanel}
-          panelStatusMap={panelStatusMap}
-          updateNotice={updateNotice}
-          appVersion={appVersion}
-          renderFooterUpdateSlot={({ compact }) => (
-            <div className="group-icon-only w-full flex flex-col items-center">
-              <CornerUpdateWidget
-                updateNotice={updateNotice}
-                jumpToUpdate={jumpToUpdate}
-                onPopoverOpen={onUpdatePopoverOpen}
+    <PanelScopeProvider rightPanel={rightPanel}>
+      <div className="flex-1 flex min-h-0 gap-0 p-0 overflow-hidden">
+        {!sidebarCollapsed ? (
+          <>
+            <aside
+              style={{ width: sidebarWidth }}
+              className="sidebar-flank shrink-0 flex flex-col overflow-hidden"
+            >
+              <SidebarQuickPanelsExpanded
+                pinned={pinnedPanels}
+                onPin={pinPanel}
+                onUnpin={unpinPanel}
+                rightPanel={rightPanel}
+                onTogglePanel={toggleRightPanel}
+                panelStatusMap={panelStatusMap}
               />
-              {appVersion ? (
-                <span
-                  data-testid="sidebar-version-placeholder"
-                  className="w-7 h-5 inline-flex items-center justify-center text-[9.5px] font-mono text-ink-faint tabular-nums select-none"
-                  title={`CC-GUI v${appVersion}`}
-                >
-                  {compact ? (appVersion.split('.').pop() || appVersion) : appVersion}
-                </span>
-              ) : null}
-            </div>
+              <div className="flex-1 min-h-0 overflow-hidden">
+                <UnifiedSidebar />
+              </div>
+              <SidebarFooter
+                rightPanel={rightPanel}
+                onToggleSettings={() => toggleRightPanel('settings')}
+                updateNotice={updateNotice}
+                appVersion={appVersion}
+                renderFooterUpdateSlot={renderFooterUpdateSlot}
+              />
+            </aside>
+            <Splitter onMouseDown={onSidebarDrag} axis="x" />
+          </>
+        ) : (
+          <SidebarCollapsedRail
+            pinned={pinnedPanels}
+            rightPanel={rightPanel}
+            onTogglePanel={toggleRightPanel}
+            panelStatusMap={panelStatusMap}
+            updateNotice={updateNotice}
+            appVersion={appVersion}
+            renderFooterUpdateSlot={renderFooterUpdateSlot}
+          />
+        )}
+
+        {/* r275: SplitMain 与 RightPanel 的共同父容器 mainStageRef（useLayoutBudget ResizeObserver 唯一宿主） */}
+        <div
+          ref={mainStageRef}
+          data-testid="main-stage"
+          className="flex-1 flex min-w-0 min-h-0 relative overflow-hidden"
+        >
+          {/* 始终保持 SplitMain 挂载（扩大主区时以 display:none 保活会话草稿、流状态与滚动位置） */}
+          <div
+            className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden"
+            style={budget.expanded ? { display: 'none' } : undefined}
+          >
+            {budget.foldedTabs && !budget.expanded && (
+              <NarrowPaneTabBar
+                paneCount={paneCount}
+                activeTabIndex={activeTabIndex}
+                visiblePaneIndices={budget.visiblePaneIndices}
+                onSelectTab={setActiveTabIndex}
+                sidebarCollapsed={sidebarCollapsed}
+                onCollapseSidebar={toggleSidebar}
+              />
+            )}
+            <SplitMain
+              activeTabIndex={activeTabIndex}
+              setActiveTabIndex={setActiveTabIndex}
+              visiblePaneIndices={budget.visiblePaneIndices}
+              foldedTabs={budget.foldedTabs}
+              allHidden={budget.expanded}
+            />
+          </div>
+
+          {/* 右侧面板：停靠 / 窄窗浮动 / 扩大主区三态保持同一 React 树位置与 ErrorBoundary key={rightPanel}，
+              切换形态绝不卸载重建 TerminalPanel（PTY/xterm）或 FileReviewPanel */}
+          {rightOpenForBudget && (
+            <>
+              {!budget.expanded && !budget.rightOverlay && (
+                <Splitter
+                  onMouseDown={onRightDrag}
+                  onDoubleClick={resetRightPanelWidth}
+                  axis="x"
+                  title="拖动调节功能面板宽度（双击恢复默认）"
+                />
+              )}
+              <div
+                data-testid="right-panel-shell"
+                data-panel-mode={budget.expanded ? 'expanded' : budget.rightOverlay ? 'overlay' : 'docked'}
+                style={
+                  budget.expanded
+                    ? { flex: '1 1 0%', minWidth: 0 }
+                    : budget.rightOverlay
+                      ? { position: 'absolute', top: 0, right: 0, bottom: 0, width: budget.rightRenderWidth, zIndex: 32 }
+                      : { width: budget.rightRenderWidth }
+                }
+                className={
+                  budget.expanded
+                    ? 'flex min-w-0 min-h-0 overflow-hidden'
+                    : budget.rightOverlay
+                      ? 'flex min-h-0 overflow-hidden shadow-popover border-l border-canvas-deep bg-canvas'
+                      : 'shrink-0 flex min-h-0 overflow-hidden'
+                }
+              >
+                <ErrorBoundary key={rightPanel} label="面板">
+                  <RightPanel
+                    panelId={rightPanel}
+                    onClose={() => setRightPanel(null)}
+                    width="100%"
+                    isOverlay={budget.rightOverlay}
+                    isExpanded={budget.expanded}
+                    onToggleExpand={rightExpandToggle}
+                  />
+                </ErrorBoundary>
+              </div>
+            </>
           )}
-        />
-      )}
-      {/* 始终走 SplitMain(单屏=paneCount 1,内部渲成无分屏头的单栏)。这样切换
-          1↔分屏不会在 SplitMain 与单独 <SessionDetail> 两套树之间 unmount/remount
-          那棵 2 万节点的会话树——配合 React.memo(SessionDetail),分屏切换不再卡。 */}
-      <SplitMain
-        activeTabIndex={activeTabIndex}
-        setActiveTabIndex={setActiveTabIndex}
-      />
-      {/* BH-1b: dock 打开时占右栏(优先于 RightPanel,后者状态保留只是暂时让位)。
-          ArtifactDock 自带左缘 Splitter,故此处不再额外包一个。
-          CK-5: coexist(从文件浏览器停靠 html/svg)时,文件浏览器右栏 + dock 并存为
-          两列,dock 在最右,不遮挡文件树。 */}
-      {artifactDock?.coexist && rightPanel ? (
-        <>
-          <Splitter onMouseDown={onRightDrag} axis="x" title="拖动调节功能面板宽度" />
-          <ErrorBoundary key={rightPanel} label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width={rightPanelWidth} /></ErrorBoundary>
-          <ArtifactDock />
-        </>
-      ) : artifactDock ? (
-        <ArtifactDock />
-      ) : rightPanel && (
-        <>
-          <Splitter onMouseDown={onRightDrag} axis="x" title="拖动调节功能面板宽度" />
-          <ErrorBoundary key={rightPanel} label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width={rightPanelWidth} /></ErrorBoundary>
-        </>
-      )}
-    </div>
+        </div>
+
+        {/* BH-1b / CK-5: ArtifactDock 独立占据最右侧（非 coexist 时 rightOpenForBudget 为 false，自动让位） */}
+        {artifactDock && <ArtifactDock />}
+      </div>
+    </PanelScopeProvider>
   );
 }
 
@@ -1547,7 +1647,7 @@ async function closePaneGuarded(i) {
   if (idx >= 0 && (solo || (st2.paneCount || 1) > 1)) st2.closePane(idx);
 }
 
-function SplitMain({ activeTabIndex, setActiveTabIndex }) {
+function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = null, foldedTabs = false, allHidden = false }) {
   const paneCount = useStore((s) => s.paneCount);
   const paneSessions = useStore((s) => s.paneSessions);
   const paneIds = useStore((s) => s.paneIds);
@@ -1555,103 +1655,160 @@ function SplitMain({ activeTabIndex, setActiveTabIndex }) {
   const artifactDock = useStore((s) => s.artifactDock);
   const rowRef = useRef(null);
   const MIN_PANE_PX = 240;
-  // Per-pane proportional weights (equal by default, reset on paneCount change).
-  // Each pane grows/shrinks by its weight with flexBasis 0 and min-width 240px;
-  // the row scrolls horizontally only when the total minimum width overflows.
-  const [weights, setWeights] = useState(() => equalPaneWeights(paneCount));
-  useEffect(() => { setWeights(equalPaneWeights(paneCount)); }, [paneCount]);
 
-  // Splitter drag: adjust only the two panes adjacent to the handle by
-  // redistributing their combined weight in proportion to their pixel widths.
-  const startResize = (idx) => (e) => {
+  // r275: 按 paneCount 经 readPaneWeightsForCount/writePaneWeightsForCount 记忆比例权重；
+  // 拖动期间仅更新实时状态，pointerup/mouseup 才落盘；双击分隔线调用 equalizeAdjacentPaneWeights 仅均分相邻两屏。
+  const [weights, setWeights] = useState(() => readPaneWeightsForCount(paneCount));
+  const weightsRef = useRef(weights);
+  weightsRef.current = weights;
+  useEffect(() => {
+    const next = readPaneWeightsForCount(paneCount);
+    weightsRef.current = next;
+    setWeights(next);
+  }, [paneCount]);
+
+  // 拖动相邻两可见分屏的分隔线：普通相邻走 dragAdjacentPaneWeights，折叠态跳号可见相邻仅重分配该两屏权重和、冻结其余隐藏分屏。
+  const startResize = (leftIdx, rightIdx) => (e) => {
     e.preventDefault();
     e.stopPropagation();
-    const nodes = rowRef.current
+    const paneEls = rowRef.current
       ? Array.from(rowRef.current.children).filter((el) => el.getAttribute('data-testid') === 'pane')
       : [];
-    const leftRect = nodes[idx]?.getBoundingClientRect();
-    const rightRect = nodes[idx + 1]?.getBoundingClientRect();
+    const leftNode = paneEls.find((el) => Number(el.getAttribute('data-pane-index')) === leftIdx);
+    const rightNode = paneEls.find((el) => Number(el.getAttribute('data-pane-index')) === rightIdx);
+    const leftRect = leftNode?.getBoundingClientRect();
+    const rightRect = rightNode?.getBoundingClientRect();
     if (!leftRect || !rightRect) return;
     const startLeft = leftRect.width;
     const pairTotal = leftRect.width + rightRect.width;
     const startX = e.clientX;
+    let latestWeights = weightsRef.current;
+
     const onMove = (ev) => {
       const dx = ev.clientX - startX;
-      setWeights((prev) => dragAdjacentPaneWeights({
-        weights: prev, paneCount, index: idx, startLeft, pairTotal, dx, minPx: MIN_PANE_PX,
-      }));
+      setWeights((prev) => {
+        let next;
+        if (rightIdx === leftIdx + 1) {
+          next = dragAdjacentPaneWeights({
+            weights: prev, paneCount, index: leftIdx, startLeft, pairTotal, dx, minPx: MIN_PANE_PX,
+          });
+        } else {
+          const base = Array.from({ length: paneCount }, (_, k) => (
+            Array.isArray(prev) && Number.isFinite(prev[k]) && prev[k] > 0 ? prev[k] : 1
+          ));
+          if (pairTotal > MIN_PANE_PX * 2 && startLeft > 0 && leftIdx >= 0 && rightIdx < paneCount) {
+            const leftPx = Math.max(MIN_PANE_PX, Math.min(pairTotal - MIN_PANE_PX, startLeft + dx));
+            const pairW = base[leftIdx] + base[rightIdx];
+            base[leftIdx] = pairW * (leftPx / pairTotal);
+            base[rightIdx] = pairW - base[leftIdx];
+          }
+          next = base;
+        }
+        latestWeights = next;
+        weightsRef.current = next;
+        return next;
+      });
     };
+
+    let finished = false;
     const onUp = () => {
+      if (finished) return;
+      finished = true;
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
+      document.removeEventListener('pointerup', onUp);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
+      const saved = writePaneWeightsForCount(paneCount, latestWeights);
+      weightsRef.current = saved;
+      setWeights(saved);
     };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
+    document.addEventListener('pointerup', onUp);
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
   };
 
+  const handleDoubleClickSplitter = (leftIdx, rightIdx) => {
+    setWeights((prev) => {
+      let next;
+      if (rightIdx === leftIdx + 1) {
+        next = equalizeAdjacentPaneWeights(prev, leftIdx);
+      } else {
+        const base = [...prev];
+        if (leftIdx >= 0 && rightIdx >= 0 && leftIdx < base.length && rightIdx < base.length) {
+          const lv = Number.isFinite(base[leftIdx]) && base[leftIdx] > 0 ? base[leftIdx] : 1;
+          const rv = Number.isFinite(base[rightIdx]) && base[rightIdx] > 0 ? base[rightIdx] : 1;
+          const half = (lv + rv) / 2;
+          base[leftIdx] = half;
+          base[rightIdx] = half;
+        }
+        next = base;
+      }
+      const saved = writePaneWeightsForCount(paneCount, next);
+      weightsRef.current = saved;
+      return saved;
+    });
+  };
+
   // BH-1b: dock 打开且分屏时,只渲染聚焦窗格(纯渲染层过滤,绝不改 paneCount/paneSessions)。
-  // 关闭 dock 后 panes 恢复全量。
-  // BK-4:门控必须用 dock 打开时锁定的窗格 artifactDock.tabIndex,而非实时 activeTabIndex。
-  // 否则开 dock 后切聚焦,单显窗格变了 → artifact 配错会话。tabIndex 可能越界(锁定
-  // 的窗格已被关闭),做 Math.min 兜底到末窗格。
   const dockPane = (artifactDock && Number.isInteger(artifactDock.tabIndex))
     ? Math.min(paneCount - 1, Math.max(0, artifactDock.tabIndex))
     : activeTabIndex;
-  // CK-5: coexist dock(文件浏览器侧停靠)是独立侧列,不替换焦点,故不折叠分屏。
-  const panes = (artifactDock && !artifactDock.coexist && paneCount > 1)
+  const dockSingleMode = Boolean(artifactDock && !artifactDock.coexist && paneCount > 1);
+  const panes = dockSingleMode
     ? [dockPane]
     : Array.from({ length: paneCount }, (_, i) => i);
+  const visibleList = (!dockSingleMode && foldedTabs && Array.isArray(visiblePaneIndices) && visiblePaneIndices.length > 0)
+    ? visiblePaneIndices.filter((idx) => idx >= 0 && idx < paneCount)
+    : panes;
+  const visibleSet = new Set(visibleList);
   // 唯一窗格时(单屏 或 dock 单显聚焦窗格)用单屏那套填满样式 + 不渲分屏头/手柄。
   const soloPane = panes.length === 1;
   return (
-    <div ref={rowRef} data-testid="pane-split" data-cgui-pane-split="" data-pane-count={panes.length} className="flex-1 flex min-w-0 overflow-x-auto">
+    <div ref={rowRef} data-testid="pane-split" data-cgui-pane-split="" data-pane-count={panes.length} className="flex-1 flex min-w-0 min-h-0 overflow-x-auto">
       {panes.map((i) => {
         const focused = activeTabIndex === i;
         const paneSession = paneSessions && paneSessions[i];
         const hasSession = !!paneSession;
-        // Key by the STABLE pane id (which splices alongside paneSessions in
-        // closePane), NOT position. A positional key would make React reuse the
-        // closed pane's SessionDetail instance (and its live streaming state)
-        // for whatever pane shifted into its slot. The pane id survives the
-        // draft→real sessionId transition (unlike keying by sessionId), so a
-        // brand-new session's in-progress stream isn't remounted away.
+        const isHiddenPane = Boolean(allHidden || !visibleSet.has(i));
+        const visPos = visibleList.indexOf(i);
+        const nextVisiblePaneIdx = (!isHiddenPane && visPos >= 0 && visPos < visibleList.length - 1)
+          ? visibleList[visPos + 1]
+          : null;
         const paneKey = (paneIds && paneIds[i]) ?? `pane-${i}`;
-        // R13 窗格身份(公开、非秘密,供黑盒/辅助功能观测):
-        //   data-pane-id   稳定窗格标识(关窗格时随 paneSessions 同步 splice,不错位)
-        //   data-owner-key draft 身份(queueKeyFor:draft-<hash>-<draftId>)或母 sessionId
-        //   data-generation 该 owner 的本轮绑定代际(draft→真 sid 升级保持不变)
         const paneOwnerKey = paneSession ? queueKeyFor(paneSession) : null;
         const paneGeneration = (paneGenerations && paneGenerations[i]) || null;
+        const baseStyle = soloPane
+          // 唯一窗格:填满,最低 320px(Layout C 规范)
+          ? { flexGrow: 1, flexShrink: 1, minWidth: '320px' }
+          // 多窗格:按比例权重伸缩(默认等权),每格最低 240px（隐藏分屏 display:none 保活且权重冻结）
+          : { flexGrow: weights[i] ?? 1, flexShrink: 1, flexBasis: 0, minWidth: 240 };
+        const paneStyle = isHiddenPane ? { ...baseStyle, display: 'none' } : baseStyle;
         return (
           <React.Fragment key={paneKey}>
             <div
               data-testid="pane"
+              data-pane-index={i}
               data-pane-id={paneKey}
+              data-pane-focused={focused ? '1' : '0'}
+              data-pane-hidden={isHiddenPane ? '1' : undefined}
               data-owner-key={paneOwnerKey || undefined}
               data-generation={paneGeneration || undefined}
               onMouseDown={!soloPane ? () => setActiveTabIndex(i) : undefined}
-              style={soloPane
-                // 唯一窗格:填满,最低 320px(Layout C 规范)
-                ? { flexGrow: 1, flexShrink: 1, minWidth: '320px' }
-                // 多窗格:按比例权重伸缩(默认等权),每格最低 240px
-                : { flexGrow: weights[i] ?? 1, flexShrink: 1, flexBasis: 0, minWidth: 240 }}
+              style={paneStyle}
               className={soloPane
-                // 唯一窗格:无分屏头/边框,样式同旧单栏(始终走 SplitMain 以避免 1↔分屏切换
-                // 时整棵会话树 unmount/remount 卡顿)。
-                // r98:单窗格不再做"内缩圆角卡片"(标题栏看起来像气泡),改成与左侧会话列表同款的
-                // 贴边平面容器;分屏(多窗格)仍保留卡片形态以区分各窗格。
                 ? 'flex-1 flex flex-col relative overflow-hidden min-w-0'
-                : `flex flex-col relative my-3 mx-1.5 rounded-panel overflow-hidden transition-shadow ${
-                    focused ? 'ring-2 ring-accent/40 shadow-popover' : 'ring-1 ring-canvas-deep/40'
+                : `flex flex-col relative my-3 mx-1.5 rounded-panel overflow-hidden transition-shadow border-t-2 ${
+                    focused
+                      ? 'border-t-accent ring-1 ring-accent/35 shadow-popover'
+                      : 'border-t-transparent ring-1 ring-canvas-deep/40'
                   }`}
             >
               {!soloPane && (
                 <div className="flex items-center justify-between px-2.5 py-1 bg-canvas-warm/70 border-b border-canvas-deep shrink-0 z-20">
-                  <span className={`text-[10px] font-mono ${focused ? 'text-accent' : 'text-ink-faint'}`}>
+                  <span className={`text-[10px] font-mono ${focused ? 'text-accent font-medium' : 'text-ink-faint'}`}>
                     分屏 {i + 1}{focused ? ' · 当前' : ''}
                   </span>
                   <button
@@ -1663,10 +1820,9 @@ function SplitMain({ activeTabIndex, setActiveTabIndex }) {
                   </button>
                 </div>
               )}
-              {/* r29:聚焦的空窗格也挂 SessionDetail(走 Home 新建流);未聚焦空窗格
-                  保留静态占位。判定纯函数在 utils/home.js(paneMountsSessionDetail)。 */}
+              {/* r29:聚焦的空窗格也挂 SessionDetail(走 Home 新建流);未聚焦空窗格保留静态占位。 */}
               {paneMountsSessionDetail({ soloPane, hasSession, focused }) ? (
-                <ErrorBoundary label="会话区"><SessionDetail tabIndex={i} /></ErrorBoundary>
+                <ErrorBoundary label="会话区"><SessionDetail tabIndex={i} isHidden={isHiddenPane} /></ErrorBoundary>
               ) : (
                 <div className="flex-1 flex items-center justify-center glass-base">
                   <div className="text-center px-4">
@@ -1679,9 +1835,15 @@ function SplitMain({ activeTabIndex, setActiveTabIndex }) {
                 </div>
               )}
             </div>
-            {/* 手柄只放在窗格【之间】(最后一个窗格右缘不放,否则会贴 GUI 右边界难抓)。
-                拖第 i 个手柄=只调第 i 与 i+1 两格的权重比例;双击恢复全员均分。 */}
-            {!soloPane && i < paneCount - 1 && <SplitterCmp onMouseDown={startResize(i)} onDoubleClick={() => setWeights(equalPaneWeights(paneCount))} axis="x" />}
+            {/* 手柄只放在相邻可见窗格之间；拖动调整相邻两屏比例，双击仅均分该相邻两屏 */}
+            {!soloPane && !isHiddenPane && nextVisiblePaneIdx !== null && (
+              <SplitterCmp
+                onMouseDown={startResize(i, nextVisiblePaneIdx)}
+                onDoubleClick={() => handleDoubleClickSplitter(i, nextVisiblePaneIdx)}
+                axis="x"
+                title="拖动调节相邻分屏比例（双击均分两屏）"
+              />
+            )}
           </React.Fragment>
         );
       })}
@@ -1689,32 +1851,21 @@ function SplitMain({ activeTabIndex, setActiveTabIndex }) {
   );
 }
 
-function RightPanel({ panelId, onClose, width }) {
-  const headRef = useRef(null);
-  const headIconOnly = useAtomicIconGroup(headRef, [panelId], { minTextWidth: 255, hysteresis: 10 });
+function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = false, onToggleExpand = null }) {
   if (!panelId || !PANEL_MAP[panelId]) return null;
-  const { label, icon: Icon, component: PanelComponent } = PANEL_MAP[panelId];
+  const { component: PanelComponent } = PANEL_MAP[panelId];
 
   // data-cgui-panel:面板容器标识。App 的 Esc 监听靠它判断「这一击落在面板里」
   // (面板内输入框的 Esc 不得外泄到会话级停止监听)。别删。
   return (
-    <div data-cgui-panel style={{ width }} className="panel-flank shrink-0 flex flex-col overflow-hidden">
-      <div ref={headRef} className={`flex items-center justify-between gap-2 px-3 py-2.5 border-b border-canvas-deep shrink-0 overflow-hidden${headIconOnly ? ' group-icon-only' : ''}`}>
-        <div className="flex items-center gap-2 min-w-0 flex-1">
-          <Icon size={14} className="text-accent shrink-0" />
-          <span className="text-xs font-medium text-ink font-body truncate">{label}</span>
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          title="收起面板"
-          aria-label="收起面板"
-          className="cgui-atomic-btn h-6 px-1.5 hover:bg-canvas-warm rounded transition-colors text-ink-faint hover:text-ink flex items-center gap-1 text-[10.5px] font-body shrink-0"
-        >
-          <X size={13} className="shrink-0" />
-          <span className="ctrl-label whitespace-nowrap">收起</span>
-        </button>
-      </div>
+    <div data-cgui-panel style={{ width }} className="panel-flank flex-1 min-w-0 flex flex-col overflow-hidden">
+      <RightPanelHeader
+        panelId={panelId}
+        onClose={onClose}
+        isOverlay={isOverlay}
+        isExpanded={isExpanded}
+        onToggleExpand={onToggleExpand}
+      />
       <div className="cgui-stage-body flex-1 min-h-0 overflow-hidden">
         <PanelComponent />
       </div>
@@ -3771,7 +3922,7 @@ function sumMessagesCostUsd(list, provider) {
 const reconcileLoops = new Set();
 const RECONCILE_LOOP_GAP_MS = 5000;
 
-const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileChrome = false }) {
+const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileChrome = false, isHidden = false }) {
   // Split-mode tab routing: when tabIndex===1 we render the SECOND pane and
   // read from secondary{Session,Messages} + write back via setSecondarySession
   // / setSecondaryMessages. tabIndex===0 keeps the legacy globals untouched
@@ -4875,6 +5026,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const transaction = beginScrollTransaction(kind, target);
     scrollTransactionRef.current = transaction;
     el.scrollTop = target;
+    lastScrollTopRef.current = target;
     requestAnimationFrame(() => {
       if (scrollTransactionRef.current === transaction) {
         scrollTransactionRef.current = null;
@@ -5188,9 +5340,63 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     try { localStorage.setItem(scrollPersistKey, value); } catch {}
   };
 
+  // r275: 分屏折叠或终端/审查扩大主区导致容器 display:none 时，记录隐藏前滚动位置；
+  // 恢复可见后在 rAF 经 writeProgrammaticScroll 还原，防止 WKWebView 将 scrollTop 归零。
+  const hiddenScrollSnapshotRef = useRef(null);
+  const prevHiddenRef = useRef(isHidden);
+  useLayoutEffect(() => {
+    const wasHidden = prevHiddenRef.current;
+    prevHiddenRef.current = isHidden;
+    const el = containerRef.current;
+    if (!wasHidden && isHidden) {
+      const top = el && el.clientHeight > 0 ? el.scrollTop : lastScrollTopRef.current;
+      hiddenScrollSnapshotRef.current = {
+        scrollTop: Number.isFinite(top) ? Math.max(0, top) : 0,
+        atBottom: !userScrolledAwayRef.current,
+      };
+      return undefined;
+    }
+    if (wasHidden && !isHidden) {
+      const snap = hiddenScrollSnapshotRef.current;
+      hiddenScrollSnapshotRef.current = null;
+      if (!snap) return undefined;
+      let raf1 = 0;
+      let raf2 = 0;
+      const restore = (allowRetry) => {
+        const node = containerRef.current;
+        if (!node || !node.isConnected) return;
+        if (node.clientHeight <= 0) {
+          if (allowRetry) raf2 = requestAnimationFrame(() => restore(false));
+          return;
+        }
+        const maxTop = Math.max(0, node.scrollHeight - node.clientHeight);
+        if (snap.atBottom) {
+          writeProgrammaticScroll(node, maxTop, 'restore');
+          userScrolledAwayRef.current = false;
+          setAutoScroll(true);
+        } else {
+          const target = Math.min(Math.max(0, snap.scrollTop), maxTop);
+          writeProgrammaticScroll(node, target, 'restore');
+          const away = node.scrollHeight - target - node.clientHeight >= 120;
+          userScrolledAwayRef.current = true;
+          setAutoScroll(!away);
+        }
+        scrollMaxRef.current = maxTop;
+      };
+      raf1 = requestAnimationFrame(() => restore(true));
+      return () => {
+        if (raf1) cancelAnimationFrame(raf1);
+        if (raf2) cancelAnimationFrame(raf2);
+      };
+    }
+    return undefined;
+  }, [isHidden, writeProgrammaticScroll]);
+
   const handleScroll = () => {
     if (!containerRef.current) return;
     const { scrollTop, scrollHeight, clientHeight } = containerRef.current;
+    // 容器隐藏（display:none 致 clientHeight === 0）触发的归零滚动事件一律忽略，保护记忆位置。
+    if (clientHeight <= 0) return;
     // 渐进挂载:滚到顶(留一屏余量)就补齐一批更早的行。判据不依赖滚动事件去抖 ——
     // 补齐是幂等的,重复触发只会把批次合并。放在最前面:后面的程序滚动早退分支会吞掉事件。
     if (mountWindowEnabled && mountFromResolved > 0
@@ -14176,6 +14382,7 @@ export default function App() {
         if (st.selectedProject?.hash !== proj.hash && proj.path) st.setSelectedProject(proj);
         st.setPaneSession(idx, null);
         st.setPaneMessages(idx, []);
+        window.dispatchEvent(new CustomEvent('cgui:exit-panel-expand'));
       }
     };
     window.addEventListener('keydown', onKey);
@@ -15209,6 +15416,7 @@ export default function App() {
     if (st.selectedProject?.hash !== proj.hash && proj.path) st.setSelectedProject(proj);
     st.setPaneSession(idx, null);
     st.setPaneMessages(idx, []);
+    window.dispatchEvent(new CustomEvent('cgui:exit-panel-expand'));
   }, []);
 
   // Layout C 顶栏三组协同原子退化（必须在 authLocked / isMobile 早返回之前无条件调用，遵循 React hooks 规则）

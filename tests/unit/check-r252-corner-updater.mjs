@@ -25,6 +25,7 @@ const {
   reconcileCcUpdate,
   syncPollResults,
   dismissCornerFinished,
+  summarizeDualUpdateStatus,
 } = await import('../../client/src/stores/updateStore.js');
 
 function makeControlledNdjsonResponse() {
@@ -546,6 +547,113 @@ async function probeBackend(mode) {
   assert.equal(idle.ver.updating, false, 'r252: 空闲返回 updating:false');
   assert.equal(idle.inst.updating, false, 'r252: 空闲 claude-installs 返回 updating:false');
   assert.equal(idle.inst.overrideDead, true, 'r252: 空闲失效 override 仍如实报 overrideDead:true');
+}
+
+// ── 10. r275: summarizeDualUpdateStatus 全 8 级真值表与 localBuild 拦截 ────
+{
+  assert.equal(typeof summarizeDualUpdateStatus, 'function', 'r275: 导出 summarizeDualUpdateStatus');
+
+  // 优先级 1：双链同时下载/更新中 -> 「更新中 · 2」（不编造合并百分比）
+  const p1 = summarizeDualUpdateStatus({
+    guiInfo: { currentVersion: '0.2.486', hasUpdate: true, localBuild: false },
+    guiAu: { status: 'downloading', percent: 60, total: 100 },
+    ccRunning: true,
+  }, '0.2.486');
+  assert.equal(p1.priority, 1);
+  assert.equal(p1.label, '更新中 · 2');
+  assert.equal(p1.compactLabel, '·2');
+  assert.equal(p1.percent, null, '双链同时更新不得编造合并百分比');
+
+  // 优先级 2a：仅 GUI 下载中（有总量显示百分比，无总量显示「下载中」）
+  const p2aWithTotal = summarizeDualUpdateStatus({
+    guiAu: { status: 'downloading', percent: 42, total: 1024 },
+  }, '0.2.486');
+  assert.equal(p2aWithTotal.priority, '2a');
+  assert.equal(p2aWithTotal.label, '下载 42%');
+  assert.equal(p2aWithTotal.compactLabel, '42%');
+
+  const p2aNoTotal = summarizeDualUpdateStatus({
+    guiDl: { status: 'downloading', percent: 0, total: 0 },
+  }, '0.2.486');
+  assert.equal(p2aNoTotal.priority, '2a');
+  assert.equal(p2aNoTotal.label, '下载中');
+
+  // 优先级 2b：仅 CLI 更新中
+  const p2b = summarizeDualUpdateStatus({ ccRunning: true }, '0.2.486');
+  assert.equal(p2b.priority, '2b');
+  assert.equal(p2b.label, '更新中');
+
+  // 优先级 3：单链或双链同查 -> 均显「检查中」
+  const p3Gui = summarizeDualUpdateStatus({ guiCheckStatus: 'checking' }, '0.2.486');
+  const p3Cli = summarizeDualUpdateStatus({ ccCheckStatus: 'checking' }, '0.2.486');
+  const p3Both = summarizeDualUpdateStatus({ guiCheckStatus: 'checking', ccCheckStatus: 'checking' }, '0.2.486');
+  assert.equal(p3Gui.priority, 3);
+  assert.equal(p3Gui.label, '检查中');
+  assert.equal(p3Cli.label, '检查中');
+  assert.equal(p3Both.label, '检查中');
+
+  // 优先级 4：GUI ready + CLI 失败（未 dismiss） -> 「待处理 · 2」
+  const p4 = summarizeDualUpdateStatus({
+    guiAu: { status: 'ready' },
+    ccResult: { ok: false, error: 'network error' },
+    cornerDismissed: false,
+  }, '0.2.486');
+  assert.equal(p4.priority, 4);
+  assert.equal(p4.label, '待处理 · 2');
+  assert.equal(p4.tone, 'error');
+
+  // 优先级 5 / 5b：任一链路失败 -> 「更新异常」；dismiss 后不再报异常
+  const p5Gui = summarizeDualUpdateStatus({ guiDl: { status: 'err', message: 'boom' } }, '0.2.486');
+  const p5Fallback = summarizeDualUpdateStatus({ guiAu: { status: 'fallback', message: 'sig' } }, '0.2.486');
+  const p5Cli = summarizeDualUpdateStatus({ ccResult: { ok: false, error: 'exit 1' } }, '0.2.486');
+  assert.equal(p5Gui.priority, 5);
+  assert.equal(p5Gui.label, '更新异常');
+  assert.equal(p5Fallback.label, '更新异常');
+  assert.equal(p5Cli.label, '更新异常');
+
+  const p5Dismissed = summarizeDualUpdateStatus({
+    guiDl: { status: 'err', message: 'boom' },
+    ccResult: { ok: false, error: 'exit 1' },
+    cornerDismissed: true,
+  }, '0.2.486');
+  assert.equal(p5Dismissed.priority, 8);
+  assert.equal(p5Dismissed.label, '0.2.486');
+
+  // 优先级 6：仅 GUI 待重启 -> 「待重启」
+  const p6 = summarizeDualUpdateStatus({ guiAu: { status: 'ready' } }, '0.2.486');
+  assert.equal(p6.priority, 6);
+  assert.equal(p6.label, '待重启');
+  assert.equal(p6.tone, 'success');
+
+  // 优先级 7：至少一链有更新 -> 「有更新」
+  const p7Gui = summarizeDualUpdateStatus({ guiInfo: { hasUpdate: true, localBuild: false } }, '0.2.486');
+  const p7Cli = summarizeDualUpdateStatus({ ccInfo: { hasUpdate: true } }, '0.2.486');
+  assert.equal(p7Gui.priority, 7);
+  assert.equal(p7Gui.label, '有更新');
+  assert.equal(p7Cli.label, '有更新');
+
+  // 优先级 8：空闲/最新 -> 当前版本号
+  const p8 = summarizeDualUpdateStatus({ guiInfo: { currentVersion: '0.2.486', hasUpdate: false } });
+  assert.equal(p8.priority, 8);
+  assert.equal(p8.label, '0.2.486');
+  assert.equal(p8.compactLabel, '486');
+
+  // localBuild === true：GUI 链路不对外报公开包更新或下载失败，但不阻断独立 CLI 链路
+  const localGuiOnly = summarizeDualUpdateStatus({
+    guiInfo: { currentVersion: '0.2.486', hasUpdate: true, localBuild: true },
+    guiDl: { status: 'err', message: 'ignored' },
+    guiAu: { status: 'ready' },
+    updateNotice: { gui: '9.9.9', cc: null },
+  }, '0.2.486');
+  assert.equal(localGuiOnly.priority, 8, 'localBuild 下 GUI 链路不对外报更新/失败/就绪');
+  assert.equal(localGuiOnly.label, '0.2.486');
+
+  const localWithCliUpdate = summarizeDualUpdateStatus({
+    guiInfo: { currentVersion: '0.2.486', hasUpdate: true, localBuild: true },
+    ccInfo: { hasUpdate: true },
+  }, '0.2.486');
+  assert.equal(localWithCliUpdate.priority, 7, 'localBuild 不影响独立 CLI 链路报告有更新');
+  assert.equal(localWithCliUpdate.label, '有更新');
 }
 
 setUpdateStoreAdapters(null);

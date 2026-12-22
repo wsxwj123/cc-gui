@@ -7,6 +7,7 @@ import { createLatestGate } from '../utils/latestRequest.js';
 import {
   FILE_RESTORE_NO_BACKUP, fileRestoreBlockedText, fileRestoreConfirmText, fileRestoreAfterGit, fileRestoreResult, fileRestoreFailedText,
 } from '../utils/historyOps.js';
+import { usePanelScope } from './PanelScopeContext.jsx';
 
 function formatTime(ts) {
   if (!ts) return '';
@@ -360,13 +361,16 @@ export function FileReviewPanel() {
   const selectedSession = useStore((s) => s.selectedSession);
   const paneSessions = useStore((s) => s.paneSessions);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
-  const activeSession = paneSessions?.[activeTabIndex] || selectedSession;
+  const { isLocked, effectiveSession } = usePanelScope();
+  const activeSession = isLocked
+    ? effectiveSession
+    : (paneSessions?.[activeTabIndex] || selectedSession);
 
   if (!activeSession?.sessionId || !activeSession?.projectHash) {
     return (
       <div className="h-full flex items-center justify-center px-6 text-center">
         <div className="text-xs text-ink-faint font-body">
-          当前没有可审查的会话
+          {isLocked ? '当前锁定项目没有可审查的会话' : '当前没有可审查的会话'}
         </div>
       </div>
     );

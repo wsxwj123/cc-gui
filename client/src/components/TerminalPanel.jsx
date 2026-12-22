@@ -8,6 +8,7 @@ import {
   readTerminalTheme, subscribeTerminalTheme, TERMINAL_FONT_FAMILY, TERMINAL_FONT_SIZE,
 } from '../utils/terminalTheme.js';
 import { Plus, X } from './Icon.jsx';
+import { usePanelScope } from './PanelScopeContext.jsx';
 
 // 内置终端面板:node-pty(服务端)↔ xterm.js(本组件)的 WS 桥,帧协议见
 // server/routes/terminal.js(v3)。复用主 /ws 通道(term-* 前缀分流),本面板自己
@@ -76,6 +77,10 @@ function initialTabs() {
 }
 
 export function TerminalPanel() {
+  const { effectiveProject } = usePanelScope();
+  const scopeCwdRef = useRef(effectiveProject?.path || '');
+  scopeCwdRef.current = effectiveProject?.path || '';
+  const stageRef = useRef(null);
   const hostRefs = useRef(new Map());   // tabId -> 挂载 div(每 tab 常驻 DOM,滚回不丢)
   const termsRef = useRef(new Map());   // tabId -> { term, fit }
   const wsRef = useRef(null);
@@ -202,7 +207,7 @@ export function TerminalPanel() {
       : exitedGen != null
         ? // 退出后重启:同一 id 开新 generation/新 pid(旧 token 已撤销,不能 resume)
           { type: 'term-restart', id, generation: exitedGen }
-        : { type: 'term-open', id, cols: term.cols, rows: term.rows };
+        : { type: 'term-open', id, cols: term.cols, rows: term.rows, ...(scopeCwdRef.current ? { cwd: scopeCwdRef.current } : {}) };
     sendOpen(id, frame);
   }, [activeId, state, tabs.length, send, sendOpen]);
 
@@ -396,13 +401,27 @@ export function TerminalPanel() {
       if (!credsRef.current.has(id)) credsRef.current.set(id, c);
     }
     connect();
-    const ro = new ResizeObserver(() => {
-      const t = termsRef.current.get(activeIdRef.current);
-      if (t) { try { t.fit.fit(); } catch {} }
+    let fitRaf = 0;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      const targetEl = stageRef.current || hostRefs.current.get(activeIdRef.current);
+      const w = entry?.contentRect?.width ?? targetEl?.clientWidth ?? 0;
+      const h = entry?.contentRect?.height ?? targetEl?.clientHeight ?? 0;
+      if (w <= 0 || h <= 0) return;
+      if (fitRaf) cancelAnimationFrame(fitRaf);
+      fitRaf = requestAnimationFrame(() => {
+        fitRaf = 0;
+        const host = hostRefs.current.get(activeIdRef.current);
+        if (!host || host.clientWidth <= 0 || host.clientHeight <= 0) return;
+        const t = termsRef.current.get(activeIdRef.current);
+        if (t) { try { t.fit.fit(); } catch {} }
+      });
     });
-    if (hostRefs.current.get(activeId)) ro.observe(hostRefs.current.get(activeId));
+    const observeTarget = stageRef.current || hostRefs.current.get(activeId);
+    if (observeTarget) ro.observe(observeTarget);
     return () => {
       mountedRef.current = false;
+      if (fitRaf) cancelAnimationFrame(fitRaf);
       ro.disconnect();
       // 收起面板/卸载 = detach:只分离显示,shell 与缓冲保留(R01);显式 ✕ 才 close。
       // 凭据清单留在 sessionStorage,重新打开面板凭 token 重连续看。
@@ -466,7 +485,7 @@ export function TerminalPanel() {
         </div>
       )}
       {/* 每个 tab 常驻 DOM(隐藏而非卸载,滚回/状态不丢);fit 只在显示时做 */}
-      <div className="flex-1 min-h-0 relative">
+      <div ref={stageRef} className="flex-1 min-h-0 relative">
         {tabs.map((t) => (
           <div
             key={t.id}
