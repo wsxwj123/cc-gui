@@ -714,7 +714,7 @@ function ThemeToggle() {
         data-tour="theme-toggle"
         aria-haspopup="dialog"
         aria-expanded={open}
-        className="px-2 py-1 rounded-md text-ink-muted hover:text-ink hover:bg-black/5 transition-colors flex items-center gap-1 text-[11px] font-body"
+        className="min-w-7 px-2 py-1 rounded-md text-ink-muted hover:text-ink hover:bg-black/5 transition-colors flex items-center justify-center gap-1 text-[11px] font-body"
         title="主题与外观">
         <ToneIcon size={13} className="shrink-0" />
         <span className="ctrl-label whitespace-nowrap">主题</span>
@@ -2703,7 +2703,7 @@ function HomeState({ tabIndex = 0 }) {
             ))}
           </div>
         )}
-        {/* r11-p3-1:聚焦零装饰(用户拍板)——无 focus-within 变色,聚焦与否外观一致。 */}
+        {/* r275: 首页 textarea 保持 focus:outline-none 零黑框，外框提供克制柔和的 focus-within 边框提亮。 */}
         <PendingAttachmentList
           attachments={attachments}
           onRemove={removeHomeAttachment}
@@ -2714,7 +2714,7 @@ function HomeState({ tabIndex = 0 }) {
             {attachmentError}
           </div>
         )}
-        <div className="w-full relative rounded-lg border border-canvas-deep/70 bg-canvas-warm/60">
+        <div className="w-full relative rounded-lg border border-canvas-deep/70 bg-canvas-warm/60 transition-colors focus-within:border-accent/45">
           <input
             ref={homeFileInputRef}
             type="file"
@@ -5340,6 +5340,48 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     try { localStorage.setItem(scrollPersistKey, value); } catch {}
   };
 
+  // r275: 跨引擎（WKWebView + Chromium）图片加载滚动锚点保护，不依赖 overflow-anchor。
+  // 记录用户在非贴底回看旧消息时的视口锚点元素与相对视口顶缘的布局偏移；
+  // 视口上方图片异步 load 完成导致排版增高时，经 writeProgrammaticScroll 按绝对目标自我收敛回补，
+  // 原生锚定已推进时 |target - scrollTop| < 1 自动早退，确保阅读位置偏移 <= 4px。
+  const readingAnchorRef = useRef(null);
+  const relativeOffsetTop = useCallback((el, ancestor) => {
+    if (!el || !ancestor) return 0;
+    let top = 0;
+    let cur = el;
+    let steps = 0;
+    while (cur && cur !== ancestor && steps < 64) {
+      top += cur.offsetTop || 0;
+      cur = cur.offsetParent;
+      steps += 1;
+    }
+    if (cur === ancestor) return top;
+    const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom')) || 1;
+    return (el.getBoundingClientRect().top - ancestor.getBoundingClientRect().top) / z + ancestor.scrollTop;
+  }, []);
+  const captureReadingAnchor = useCallback((node) => {
+    if (!node || !node.isConnected || node.clientHeight <= 0 || !userScrolledAwayRef.current) {
+      readingAnchorRef.current = null;
+      return;
+    }
+    const scrollTop = node.scrollTop;
+    const candidates = node.querySelectorAll('[data-message-id], [data-turn-uuid]');
+    const list = candidates.length > 0 ? candidates : node.children;
+    for (const el of list) {
+      if (!el || el.nodeType !== 1 || el.offsetHeight <= 0) continue;
+      const top = relativeOffsetTop(el, node);
+      if (top + el.offsetHeight > scrollTop + 2) {
+        readingAnchorRef.current = { el, viewOffset: top - scrollTop };
+        return;
+      }
+    }
+    readingAnchorRef.current = null;
+  }, [relativeOffsetTop]);
+
+  useEffect(() => {
+    readingAnchorRef.current = null;
+  }, [scrollOwnerKey]);
+
   // r275: 分屏折叠或终端/审查扩大主区导致容器 display:none 时，记录隐藏前滚动位置；
   // 恢复可见后在 rAF 经 writeProgrammaticScroll 还原，防止 WKWebView 将 scrollTop 归零。
   const hiddenScrollSnapshotRef = useRef(null);
@@ -5374,12 +5416,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           writeProgrammaticScroll(node, maxTop, 'restore');
           userScrolledAwayRef.current = false;
           setAutoScroll(true);
+          readingAnchorRef.current = null;
         } else {
           const target = Math.min(Math.max(0, snap.scrollTop), maxTop);
           writeProgrammaticScroll(node, target, 'restore');
           const away = node.scrollHeight - target - node.clientHeight >= 120;
           userScrolledAwayRef.current = true;
           setAutoScroll(!away);
+          captureReadingAnchor(node);
         }
         scrollMaxRef.current = maxTop;
       };
@@ -5390,7 +5434,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       };
     }
     return undefined;
-  }, [isHidden, writeProgrammaticScroll]);
+  }, [isHidden, writeProgrammaticScroll, captureReadingAnchor]);
 
   const handleScroll = () => {
     if (!containerRef.current) return;
@@ -5432,6 +5476,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!transactionResult.expired && !movedIntoReading && distFromBottom < 40) userScrolledAwayRef.current = false;
     // 仅驱动「回到底部」按钮显隐:在看历史且离底 ≥ 120 才显示(r169,与下方内容 / 容器高度观察同一规则)
     setAutoScroll(!shouldShowReturnToBottom({ reading: userScrolledAwayRef.current, distFromBottom }));
+    if (userScrolledAwayRef.current) captureReadingAnchor(containerRef.current);
+    else readingAnchorRef.current = null;
     persistScrollState(containerRef.current);
   };
   const handleScrollWheel = (event) => { if (event.deltaY < 0) markScrollReading(); };
@@ -5478,6 +5524,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             const away = el.scrollHeight - el.scrollTop - el.clientHeight >= 120;
             userScrolledAwayRef.current = away;  // AZ3:恢复的位置若不在底部则保持暂停吸底
             setAutoScroll(!away);
+            if (away) captureReadingAnchor(el);
+            else readingAnchorRef.current = null;
           }
         } finally {
           // 位置与跟随状态都已写回 → 解除待决。只解自己这一次的:期间换了会话、那个会话又进入待决的不动。
@@ -5487,7 +5535,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       });
     }
     scrollRestoredRef.current = scrollOwnerKey;
-  }, [messages.length, chatMessages.length, selectedSession?.sessionId, scrollOwnerKey, scrollPersistKey, writeProgrammaticScroll]);
+  }, [messages.length, chatMessages.length, selectedSession?.sessionId, scrollOwnerKey, scrollPersistKey, writeProgrammaticScroll, captureReadingAnchor]);
 
   // r169 修法 2:消息列表内容盒或容器的高度一变,按真实几何重算 —— 不在看历史就吸底;「回到底部」
   // 按钮按真实离底距离显隐。按消息状态触发的吸底 effect 看不到不伴随状态变化的增长(回合结束后才
@@ -5576,8 +5624,49 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       followLayoutChange(node);
     });
     childMo?.observe(node, { childList: true });
-    scrollContentObsRef.current = () => { contentRo.disconnect(); childMo?.disconnect(); };
-  }, [writeProgrammaticScroll, followLayoutChange]);
+    // r275: 捕获阶段监听消息容器内图片异步 load 完成，仅当用户非贴底回看旧消息且图片位于视口上方时，
+    // 按锚点绝对位置自我收敛回补未自动推进的高度增量（跨 WKWebView/Chromium，不依赖 overflow-anchor）。
+    let imgAnchorRaf = 0;
+    const compensateForAnchor = () => {
+      if (!node.isConnected || node.clientHeight <= 0 || !userScrolledAwayRef.current) return;
+      const anchor = readingAnchorRef.current;
+      if (!anchor || !anchor.el?.isConnected) return;
+      const anchorTop = relativeOffsetTop(anchor.el, node);
+      const target = clampScrollTop({
+        scrollTop: anchorTop - anchor.viewOffset,
+        scrollHeight: node.scrollHeight,
+        clientHeight: node.clientHeight,
+      });
+      if (Math.abs(target - node.scrollTop) >= 1) {
+        writeProgrammaticScroll(node, target, 'restore');
+      }
+      scrollMaxRef.current = Math.max(0, node.scrollHeight - node.clientHeight);
+    };
+    const onMediaLoad = (event) => {
+      const target = event?.target;
+      if (!target || target.tagName !== 'IMG') return;
+      if (!node.isConnected || node.clientHeight <= 0 || !userScrolledAwayRef.current) return;
+      const anchor = readingAnchorRef.current;
+      if (!anchor || !anchor.el?.isConnected) return;
+      const imgTop = relativeOffsetTop(target, node);
+      const anchorTop = relativeOffsetTop(anchor.el, node);
+      // 仅补偿位于视口上方（或当前阅读锚点之前）的图片高度增量
+      if (imgTop >= node.scrollTop + 4 && imgTop >= anchorTop) return;
+      compensateForAnchor();
+      if (imgAnchorRaf) cancelAnimationFrame(imgAnchorRaf);
+      imgAnchorRaf = requestAnimationFrame(() => {
+        imgAnchorRaf = 0;
+        compensateForAnchor();
+      });
+    };
+    node.addEventListener('load', onMediaLoad, true);
+    scrollContentObsRef.current = () => {
+      contentRo.disconnect();
+      childMo?.disconnect();
+      node.removeEventListener('load', onMediaLoad, true);
+      if (imgAnchorRaf) { cancelAnimationFrame(imgAnchorRaf); imgAnchorRaf = 0; }
+    };
+  }, [writeProgrammaticScroll, followLayoutChange, relativeOffsetTop]);
 
   // Message queue plumbing (#3) — when user types during streaming, the message
   // is queued and dispatched after the current chat finishes. “⚡ 并入”只请求 priority-now，
@@ -15535,6 +15624,7 @@ export default function App() {
           </button>
           <button
             type="button"
+            data-tour="topbar-new-session"
             data-testid="topbar-new-session"
             onClick={startDesktopNewChat}
             className="w-7 h-7 rounded-md transition-colors inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink hover:bg-black/5"
@@ -15579,7 +15669,7 @@ export default function App() {
               onClick={() => { setTourModal(true); setTourOpen(true); }}
               title="使用指引 — 逐个介绍界面功能"
               aria-label="使用指引"
-              className="cgui-atomic-btn h-7 px-2 py-1 rounded-md text-ink-muted hover:text-ink hover:bg-black/5 transition-colors flex items-center gap-1 text-[11px] font-body shrink-0"
+              className="cgui-atomic-btn min-w-7 h-7 px-2 py-1 rounded-md text-ink-muted hover:text-ink hover:bg-black/5 transition-colors flex items-center justify-center gap-1 text-[11px] font-body shrink-0"
             >
               <HelpCircle size={13} className="shrink-0" />
               <span className="ctrl-label whitespace-nowrap">指引</span>

@@ -174,6 +174,7 @@ export function SidebarQuickPanelsExpanded({
         <button
           ref={moreBtnRef}
           type="button"
+          data-tour="quick-panels-more"
           data-testid="quick-panels-more"
           onClick={() => {
             setMoreOpen((v) => {

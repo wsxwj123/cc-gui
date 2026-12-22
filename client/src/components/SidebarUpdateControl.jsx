@@ -271,6 +271,7 @@ export function SidebarUpdateControl({
         <button
           ref={btnRef}
           type="button"
+          data-tour="version-update"
           data-testid="version-update-btn"
           data-update-kind={summary.kind}
           onClick={toggleOpen}
@@ -290,6 +291,7 @@ export function SidebarUpdateControl({
         <button
           ref={btnRef}
           type="button"
+          data-tour="version-update"
           data-testid="version-update-btn"
           data-update-kind={summary.kind}
           onClick={toggleOpen}

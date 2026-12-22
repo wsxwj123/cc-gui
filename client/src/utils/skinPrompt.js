@@ -47,6 +47,11 @@ export function buildSkinPrompt() {
     '- 禁止在 CSS 用静态 calc(100dvh - Npx) 自算应用高度:大字体 zoom 档下 dvh 与布局像素不同倍率,必漂。',
     '- 禁止 --app-h: calc(var(--app-h) - N) 这类自引用覆盖:CSS 自定义属性循环引用会整体失效。',
     '',
+    '### macOS Overlay 顶栏安全区与拖动区边界',
+    '- macOS 桌面应用非全屏态会在根元素挂 :root[data-cgui-mac-overlay="1"]（进入原生全屏自动移除），顶栏左侧需按 calc(78px / var(--ui-zoom, 1)) 避让原生红黄绿灯。',
+    '- 若皮肤注入顶部固定装饰栏（悬浮窗形态），请在 :root[data-cgui-mac-overlay="1"] 下给装饰栏设置 padding-left: calc(78px / var(--ui-zoom, 1))，并将悬浮窗内部 [data-cgui="topbar"] 的 padding-left 复位为 12px 消除双重留白。',
+    '- data-tauri-drag-region="" 仅限挂在顶栏/装饰栏的非按钮空白区或纯标题文本上，严禁覆盖交互按钮以免劫持点击。',
+    '',
     '输出:T1 给出 skin.json 全文与资源清单;T2 给出三件套全文。',
   ].join('\n');
 }

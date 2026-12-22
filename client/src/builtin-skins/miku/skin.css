@@ -64,7 +64,13 @@ body[data-cgui-miku] #root {
     linear-gradient(90deg, rgba(30,111,217,.55) 0%, rgba(46,155,255,.45) 40%, rgba(155,93,255,.42) 68%, rgba(255,77,166,.42) 100%);
   box-shadow: inset 0 1px rgba(255,255,255,.35);
 }
-/* 桌面端给 mac 红绿灯让位 */
+/* r275: macOS Overlay 非全屏态顶部装饰栏避让原生红黄绿灯，同时复位内部顶栏左留白消除双重偏移 */
+:root[data-cgui-mac-overlay="1"] body[data-cgui-miku] .cgui-miku-titlebar {
+  padding-left: calc(78px / var(--ui-zoom, 1));
+}
+:root[data-cgui-mac-overlay="1"] body[data-cgui-miku] [data-cgui="topbar"] {
+  padding-left: 12px;
+}
 :root[data-theme="dark"] .cgui-miku-titlebar,
 :root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-miku-titlebar {
   background:

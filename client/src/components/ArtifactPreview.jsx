@@ -107,11 +107,23 @@ function DarkCopyButton({ text }) {
   useEffect(() => () => clearTimeout(timerRef.current), []);
   return (
     <button
+      type="button"
+      data-copied={copied ? 'true' : 'false'}
       onClick={async () => { if (await copyText(text)) { clearTimeout(timerRef.current); setCopied(true); timerRef.current = setTimeout(() => setCopied(false), 1500); } }}
-      className="flex items-center gap-1 text-[10px] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
+      className="cgui-stable-btn text-[10px] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
     >
-      {copied ? <Check size={10} /> : <Copy size={10} />}
-      {copied ? '已复制' : '复制'}
+      <span className="cgui-stable-slot" aria-hidden="true">
+        <span className="w-[10px] h-[10px] shrink-0" />
+        <span className="cgui-stable-ghost-text" data-label="复制" />
+      </span>
+      <span className="cgui-stable-slot" aria-hidden="true">
+        <span className="w-[10px] h-[10px] shrink-0" />
+        <span className="cgui-stable-ghost-text" data-label="已复制" />
+      </span>
+      <span className="cgui-stable-slot">
+        {copied ? <Check size={10} className="shrink-0" /> : <Copy size={10} className="shrink-0" />}
+        <span>{copied ? '已复制' : '复制'}</span>
+      </span>
     </button>
   );
 }

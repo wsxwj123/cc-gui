@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useMemo, useState, useRef } from 'react';
 import { FileText, Edit3, Terminal, RefreshCw, ChevronDown, ChevronRight, ExternalLink, RotateCcw, Check, Eye, EyeOff } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { DiffViewer } from './DiffViewer.jsx';
@@ -8,6 +8,7 @@ import {
   FILE_RESTORE_NO_BACKUP, fileRestoreBlockedText, fileRestoreConfirmText, fileRestoreAfterGit, fileRestoreResult, fileRestoreFailedText,
 } from '../utils/historyOps.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
+import { detectDuplicateBasenames, formatSmartFileParts } from '../utils/fileLabel.js';
 
 function formatTime(ts) {
   if (!ts) return '';
@@ -37,7 +38,7 @@ function groupByTurn(changes) {
   return [...byIndex.values()].sort((a, b) => b.turnIndex - a.turnIndex);
 }
 
-function ChangeItem({ change, sessionId, projectHash, reviewed, onToggleReviewed }) {
+function ChangeItem({ change, duplicateBasenames, sessionId, projectHash, reviewed, onToggleReviewed }) {
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState(null);
   const [reverted, setReverted] = useState(false);
@@ -108,12 +109,10 @@ function ChangeItem({ change, sessionId, projectHash, reviewed, onToggleReviewed
 
   const icon = change.type === 'edit' ? Edit3 : change.type === 'write' ? FileText : Terminal;
   const Icon = icon;
-  const label = change.type === 'bash'
-    ? change.command?.slice(0, 80)
-    : `${change.file?.split(/[/\\]/).pop()}${change.editIndex != null ? ` #${change.editIndex + 1}` : ''}`;
-  const detail = change.type === 'bash'
-    ? change.command
-    : change.file;
+  const isBash = change.type === 'bash';
+  const fileParts = !isBash ? formatSmartFileParts(change.file || '', duplicateBasenames) : null;
+  const bashLabel = isBash ? change.command?.slice(0, 80) : '';
+  const detail = isBash ? change.command : change.file;
 
   return (
     <div className={`group border rounded-lg overflow-hidden animate-fade-up ${reviewed ? 'border-success/25 bg-success/5' : 'border-canvas-deep'}`}>
@@ -128,8 +127,26 @@ function ChangeItem({ change, sessionId, projectHash, reviewed, onToggleReviewed
         ) : (
           <ChevronRight size={12} className="text-ink-faint shrink-0" />
         )}
-        <Icon size={12} className={`shrink-0 ${change.type === 'bash' ? 'text-warning/70' : 'text-accent/60'}`} />
-        <span className="text-xs text-ink-soft font-mono truncate flex-1">{label}</span>
+        <Icon size={12} className={`shrink-0 ${isBash ? 'text-warning/70' : 'text-accent/60'}`} />
+        {isBash ? (
+          <span className="text-xs text-ink-soft font-mono truncate flex-1" title={detail || ''}>
+            {bashLabel}
+          </span>
+        ) : (
+          <span
+            className="text-xs text-ink-soft font-mono flex items-baseline min-w-0 flex-1 overflow-hidden"
+            title={fileParts?.fullPath || detail || ''}
+          >
+            {fileParts?.parentDir && (
+              <span className="text-ink-faint shrink-0">{fileParts.parentDir}/</span>
+            )}
+            <span className="truncate min-w-0">{fileParts?.stem || change.file}</span>
+            {fileParts?.ext && <span className="shrink-0">{fileParts.ext}</span>}
+            {change.editIndex != null && (
+              <span className="shrink-0 text-ink-faint">{` #${change.editIndex + 1}`}</span>
+            )}
+          </span>
+        )}
         {change.subagent && (
           <span className="text-[9px] px-1 py-px rounded bg-canvas-deep text-ink-faint shrink-0" title={`来自子代理 ${change.subagent}`}>子代理</span>
         )}
@@ -281,6 +298,13 @@ export function FileChangesPanel({ sessionId, projectHash }) {
 
   useEffect(() => { fetchChanges(); }, [sessionId, projectHash]);
 
+  const duplicateBasenames = useMemo(
+    () => detectDuplicateBasenames(
+      changes.filter((c) => c && c.type !== 'bash' && c.file).map((c) => c.file),
+    ),
+    [changes],
+  );
+
   if (loading) {
     return (
       <div className="flex items-center justify-center py-8">
@@ -345,6 +369,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
             <ChangeItem
               key={reviewKey(change) || i}
               change={change}
+              duplicateBasenames={duplicateBasenames}
               sessionId={sessionId}
               projectHash={projectHash}
               reviewed={!!reviewedMap[reviewKey(change)]}

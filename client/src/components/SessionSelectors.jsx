@@ -171,15 +171,28 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
   }, [open, ignoreOutsideSelector]);
 
   if (!open) return null;
+  const maxWidthStyle = pos?.maxWidth != null
+    ? `min(${pos.maxWidth}px, calc(var(--app-w, 100vw) - 16px))`
+    : 'calc(var(--app-w, 100vw) - 16px)';
   return createPortal(
     <div ref={elRef} data-testid={testId}
-      style={{ position: 'fixed', left: pos ? pos.left : 0, top: pos ? pos.top : 0, zIndex: 9999, visibility: pos ? 'visible' : 'hidden', ...(pos?.maxWidth != null ? { maxWidth: pos.maxWidth } : {}) }}
-      className={`glass-popover animate-glass-rise ${className}`}>
+      style={{
+        position: 'fixed',
+        left: pos ? pos.left : 0,
+        top: pos ? pos.top : 0,
+        zIndex: 9999,
+        visibility: pos ? 'visible' : 'hidden',
+        maxWidth: maxWidthStyle,
+        maxHeight: 'calc(var(--app-h, 100dvh) - 16px)',
+      }}
+      className={`glass-popover cgui-pop-surface ${className}`}>
       {children}
     </div>,
     document.body,
   );
 }
+
+const REMOTE_STABLE_LABELS = Object.freeze(['远程', '连接中', '已激活']);
 
 // Header button that hands the active session off to phone control. Like
 // Claude Desktop, the server hosts `claude --remote-control --resume <id>` on a
@@ -240,8 +253,11 @@ export function RemoteControlButton({ session, stacked }) {
     setBusy(false);
   };
 
+  const statusLabel = busy ? '连接中' : (active ? '已激活' : '远程');
+
   return (
     <button
+      type="button"
       onClick={toggle}
       // 已激活时不受 provider 门控影响 —— 激活后切了 provider 仍需能点「收回控制」。
       disabled={!sid || busy || (!isOfficial && !active)}
@@ -252,20 +268,25 @@ export function RemoteControlButton({ session, stacked }) {
           : isOfficial
             ? '在手机上同账号控制此会话（用 Claude App 接管，需官方 Anthropic 端点 + claude.ai 订阅登录）'
             : '当前 provider 非官方 Anthropic，远程控制不可用。'}
-      className={`transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+      className={`border border-transparent transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
         stacked
           ? 'px-1.5 py-1 rounded-lg flex flex-col items-center gap-0.5'
-          : 'px-2 py-1 rounded-md flex items-center gap-1 text-[11px] font-body'
+          : 'min-w-7 px-2 py-1 rounded-md flex items-center justify-center gap-1 text-[11px] font-body'
       } ${active
         ? 'bg-success/15 text-success'
         : stacked ? 'text-ink-muted hover:text-ink hover:bg-black/5' : 'hover:bg-canvas-deep text-ink-muted'}`}
     >
       {busy
-        ? <Loader2 size={stacked ? 15 : 13} className="animate-spin" />
-        : <Smartphone size={stacked ? 15 : 13} />}
-      {stacked
-        ? <span className="ctrl-label text-[9px] leading-none font-body">{active ? '已激活' : '远程'}</span>
-        : <span className="ctrl-label whitespace-nowrap">{active ? '已激活' : '远程'}</span>}
+        ? <Loader2 size={stacked ? 15 : 13} className="shrink-0 animate-spin" />
+        : <Smartphone size={stacked ? 15 : 13} className="shrink-0" />}
+      <span className={`ctrl-label cgui-stable-btn border-0 ${stacked ? 'text-[9px] leading-none font-body' : 'whitespace-nowrap'}`}>
+        {REMOTE_STABLE_LABELS.map((slot) => (
+          <span key={slot} className="cgui-stable-slot" aria-hidden="true">
+            <span className="cgui-stable-ghost-text" data-label={slot} />
+          </span>
+        ))}
+        <span className="cgui-stable-slot">{statusLabel}</span>
+      </span>
     </button>
   );
 }

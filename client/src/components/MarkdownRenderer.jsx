@@ -198,7 +198,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({ content, 
     ...markdownComponents,
     // #3 注入 dockKeyPrefix,让可预览代码块拿到稳定停靠身份。
     code: (props) => renderCode({ ...props, dockKeyPrefix, isStreaming }),
-    img: ({ src, alt, title }) => {
+    img: ({ src, alt, title, width, height }) => {
       const resolved = resolveImageSrc(src, basePath);
       const oversized = oversizedImageDataNote(resolved);
       // 超限 data 图片只给占位:整个 base64 字符串不进 DOM(几 MB 的 src 属性同样拖垮渲染)。
@@ -209,13 +209,21 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({ content, 
           </div>
         );
       }
+      const nw = Number(width);
+      const nh = Number(height);
+      const ratioStyle = Number.isFinite(nw) && nw > 0 && Number.isFinite(nh) && nh > 0
+        ? { aspectRatio: `${nw} / ${nh}` }
+        : undefined;
       return (
         <img
           src={resolved}
           alt={alt || ''}
           title={title}
+          width={Number.isFinite(nw) && nw > 0 ? nw : undefined}
+          height={Number.isFinite(nh) && nh > 0 ? nh : undefined}
+          style={ratioStyle}
           loading="lazy"
-          className="max-w-full h-auto my-3 rounded border border-canvas-deep"
+          className="block max-w-full max-h-[360px] w-auto h-auto object-contain my-3 rounded border border-canvas-deep bg-canvas-warm/40"
         />
       );
     },
