@@ -288,7 +288,21 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.490">v0.2.490</a></b>(2026-12-22)· 修复 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.491">v0.2.491</a></b>(2026-12-22)· 修复 1 条</summary>
+
+**修复**
+
+<details><summary>内置皮肤用户气泡满宽横幅与浅色栏黑底黑字修复（r280）</summary>
+
+- 将 5 套内置皮肤的用户消息样式精确收窄至 `[data-cgui="message-user"] .chat-user-bubble`，不再对满宽外层消息行容器刷底色与大边框。
+  - 修复 `manga-pop` / `grand-line` / `black-myth` / `nerv-eva` 浅色模式下全局 `--glass-bar-bg`（及 `nerv-eva` `--glass-thick-bg`）误用深黑/深紫底导致会话标题栏等浅色区出现黑底黑字的问题，全套 5 皮肤 80 组明暗表面对比度全部锁定 ≥ 7:1。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.490</b>(2026-12-22)· 修复 1 条</summary>
 
 **修复**
 
