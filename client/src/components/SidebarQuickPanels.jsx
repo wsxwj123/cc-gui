@@ -183,7 +183,7 @@ export function SidebarQuickPanelsExpanded({
           暂未固定，点“更多”固定常用面板
         </div>
       ) : (
-        <div data-testid="quick-panels-grid" className="grid grid-cols-4 gap-1.5 max-h-[172px] overflow-y-auto">
+        <div data-testid="quick-panels-grid" className="grid grid-cols-4 gap-1.5 max-h-[178px] overflow-y-auto pt-0.5 pb-1.5 pl-0.5 pr-1">
           {pinned.map((id) => {
             const meta = PANEL_META[id];
             const Icon = PANEL_ICONS[id];

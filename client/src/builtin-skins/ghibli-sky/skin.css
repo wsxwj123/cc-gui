@@ -37,31 +37,46 @@ body[data-cgui-ghibli-sky] [data-cgui="topbar-mobile"] {
   background: #131929 !important;
 }
 body[data-cgui-ghibli-sky] [data-cgui="sidebar"] {
-  border-right: 2px solid var(--gh-outline);
+  background: #ebf4fa !important;
+  border-right: 1.5px solid var(--gh-outline);
+}
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] [data-cgui="sidebar"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] [data-cgui="sidebar"] {
+  background: #1c253b !important;
+  border-right: 1.5px solid #0e1422;
 }
 
-/* 绘本 Q 弹卡片按钮 */
-body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button {
-  border: 1.8px solid var(--gh-outline);
-  border-radius: 12px;
-  box-shadow: var(--gh-shadow);
+/* 绘本 Q 弹卡片按钮（仅作用于快捷面板瓷砖，不误伤「更多」轻按钮） */
+body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed] {
+  background: #ffffff;
+  border: 1.5px solid var(--gh-outline);
+  border-radius: 10px;
+  box-shadow: 1.5px 1.5px 0 var(--gh-outline);
   transition: transform 130ms ease, box-shadow 130ms ease;
 }
-body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button:hover {
-  transform: translate(-1px, -1px);
-  box-shadow: 3px 3px 0 var(--gh-outline);
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed] {
+  background: #25314d;
+  border-color: #0c101c;
+  color: #e6dec8;
 }
-body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button:active {
+body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed]:hover {
+  transform: translate(-1px, -1px);
+  box-shadow: 2.5px 2.5px 0 var(--gh-outline);
+}
+body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed]:active {
   transform: translate(1px, 1px);
   box-shadow: 0 0 0 var(--gh-outline);
 }
 body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"] {
   background: #357a4e;
+  border-color: #2e251f;
   color: #ffffff;
 }
 :root[data-theme="dark"] body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"],
 :root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"] {
   background: #f4a24a;
+  border-color: #0b0f1a;
   color: #1a140e;
 }
 
@@ -70,19 +85,30 @@ body[data-cgui-ghibli-sky] [data-cgui="message-list"] {
   background: transparent !important;
 }
 body[data-cgui-ghibli-sky] [data-cgui="message-user"] {
-  border: 1.8px solid var(--gh-outline);
-  box-shadow: var(--gh-shadow);
+  background: #f3f8ee;
+  border: 1.5px solid var(--gh-outline);
+  box-shadow: 1.5px 1.5px 0 var(--gh-outline);
+}
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] [data-cgui="message-user"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] [data-cgui="message-user"] {
+  background: #293654;
 }
 body[data-cgui-ghibli-sky] [data-cgui="composer"] {
-  border: 2px solid var(--gh-outline);
+  background: #ffffff;
+  border: 1.5px solid var(--gh-outline);
   border-radius: 14px;
-  box-shadow: 3px 3px 0 var(--gh-outline);
+  box-shadow: 2.5px 2.5px 0 var(--gh-outline);
+}
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] [data-cgui="composer"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] [data-cgui="composer"] {
+  background: #202a42;
+  border-color: #f4a24a;
 }
 body[data-cgui-ghibli-sky] [data-cgui="send-btn"] {
   background: #b85614;
   color: #ffffff;
-  border: 1.8px solid var(--gh-outline);
-  box-shadow: var(--gh-shadow);
+  border: 1.5px solid var(--gh-outline);
+  box-shadow: 1.5px 1.5px 0 var(--gh-outline);
 }
 
 .cgui-gh-fx-layer {
