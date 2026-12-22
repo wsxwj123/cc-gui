@@ -1284,19 +1284,29 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
   test('T14 [B15] 宽图（16:9）与竖图（3:4）按真实比例展示且视口上方图片延迟加载后阅读滚动偏移 <= 4px', async ({ page }) => {
     const widePng = makePng(320, 180, [80, 150, 220]);
     const tallPng = makePng(180, 240, [210, 120, 90]);
+    const widePath = '/api/image/preview/wide.png';
+    const tallPath = '/api/image/preview/tall.png';
     let releaseImages = null;
     const imgGate = new Promise((resolve) => { releaseImages = resolve; });
+    const pendingImages = new Set();
+    let imgReqCount = 0;
 
     routeHandler = (req, res) => {
-      if (req.url?.startsWith('/api/test-img/wide.png')) {
+      if (req.url?.startsWith(widePath)) {
+        imgReqCount += 1;
+        pendingImages.add('wide');
         imgGate.then(() => {
+          if (res.writableEnded || res.destroyed) return;
           res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
           res.end(widePng);
         });
         return true;
       }
-      if (req.url?.startsWith('/api/test-img/tall.png')) {
+      if (req.url?.startsWith(tallPath)) {
+        imgReqCount += 1;
+        pendingImages.add('tall');
         imgGate.then(() => {
+          if (res.writableEnded || res.destroyed) return;
           res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
           res.end(tallPng);
         });
@@ -1305,42 +1315,92 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
       return false;
     };
 
-    const turns = [];
-    for (let i = 0; i < 12; i++) {
-      turns.push({
-        user: `第 ${i + 1} 轮提问内容，用于撑起可滚动长对话。`,
-        assistant: i === 1
-          ? `上方宽图测试：\n\n![wide-test](/api/test-img/wide.png)\n\n上方竖图测试：\n\n![tall-test](/api/test-img/tall.png)`
-          : `第 ${i + 1} 轮长回复内容：${'重复段落用于形成足够的滚动高度。'.repeat(12)}`,
+    try {
+      const turns = [];
+      for (let i = 0; i < 12; i++) {
+        turns.push({
+          user: `第 ${i + 1} 轮提问内容，用于撑起可滚动长对话。`,
+          assistant: i === 1
+            ? `上方宽图测试：\n\n![wide-test](${widePath})\n\n上方竖图测试：\n\n![tall-test](${tallPath})`
+            : `第 ${i + 1} 轮长回复内容：${'重复段落用于形成足够的滚动高度。'.repeat(12)}`,
+        });
+      }
+      const seed = seedProjectSession({ tag: uniqueTag('img'), label: '图片长对话', turns });
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await openDesktopApp(page);
+      await openSeededSession(page, seed);
+
+      const anchorText = page.getByText('第 7 轮长回复内容').first();
+      const wideImg = page.locator('img[alt="wide-test"]').first();
+      const tallImg = page.locator('img[alt="tall-test"]').first();
+      await expect(anchorText).toBeVisible({ timeout: 15_000 });
+
+      // 生产代码保留 loading="lazy"：先将两张图片短暂滚入视口附近触发懒加载请求（此时代理正挂起响应，图片高度仍未展开）
+      await wideImg.scrollIntoViewIfNeeded();
+      await tallImg.scrollIntoViewIfNeeded();
+      await expect
+        .poll(() => pendingImages.size, {
+          timeout: 10_000,
+          message: '宽图与竖图请求均应到达代理并处于挂起状态',
+        })
+        .toBe(2);
+      expect(imgReqCount, '代理层应实际拦截到至少 2 次挂起的图片请求').toBeGreaterThanOrEqual(2);
+
+      // 确认挂起期间两张图片均尚未完成加载
+      const preLoaded = await page.evaluate(() => {
+        const w = document.querySelector('img[alt="wide-test"]');
+        const t = document.querySelector('img[alt="tall-test"]');
+        return Boolean((w && w.naturalWidth > 0) || (t && t.naturalWidth > 0));
       });
+      expect(preLoaded, '放行响应前挂起中的图片不应提前加载完成').toBe(false);
+
+      // 滚回下方阅读位置（第 7 轮），此时两张挂起中的图片位于视口上方
+      await anchorText.scrollIntoViewIfNeeded();
+      await page.waitForTimeout(250);
+      const messageList = page.locator('[data-cgui="message-list"]').first();
+      const listBox = await messageList.boundingBox();
+      const preWideBox = await wideImg.boundingBox();
+      const preTallBox = await tallImg.boundingBox();
+      expect(listBox && preWideBox && preTallBox, '应能获取消息列表与两张图片的几何位置').toBeTruthy();
+      expect(preWideBox.y + preWideBox.height, '放行前宽图应位于消息区视口上方').toBeLessThanOrEqual(listBox.y + 1);
+      expect(preTallBox.y + preTallBox.height, '放行前竖图应位于消息区视口上方').toBeLessThanOrEqual(listBox.y + 1);
+      const beforeTop = (await anchorText.boundingBox()).y;
+
+      // 放行视口上方两张挂起中的图片响应，并等待两张图片真正加载完成
+      releaseImages();
+      await expect
+        .poll(
+          () => page.evaluate(() => {
+            const w = document.querySelector('img[alt="wide-test"]');
+            const t = document.querySelector('img[alt="tall-test"]');
+            return Boolean(w?.complete && w.naturalWidth > 0 && t?.complete && t.naturalWidth > 0);
+          }),
+          {
+            timeout: 10_000,
+            message: '放行后视口上方宽图与竖图均应完成解码加载（complete && naturalWidth > 0）',
+          },
+        )
+        .toBe(true);
+      await page.waitForTimeout(250);
+
+      const afterTop = (await anchorText.boundingBox()).y;
+      expect(Math.abs(afterTop - beforeTop), `视口上方图片加载后阅读滚动位置偏移应 <= 4px（实际 ${Math.abs(afterTop - beforeTop).toFixed(2)}px）`).toBeLessThanOrEqual(4);
+
+      // 滚回顶部检查宽图与竖图渲染宽高比无拉伸变形
+      await wideImg.scrollIntoViewIfNeeded();
+      await expect(wideImg).toBeVisible();
+      await tallImg.scrollIntoViewIfNeeded();
+      await expect(tallImg).toBeVisible();
+      const wBox = await wideImg.boundingBox();
+      const tBox = await tallImg.boundingBox();
+      expect(wBox.height, '宽图加载后应展开为真实渲染高度').toBeGreaterThan(preWideBox.height + 50);
+      expect(tBox.height, '竖图加载后应展开为真实渲染高度').toBeGreaterThan(preTallBox.height + 50);
+      expect(Math.abs((wBox.width / wBox.height) - (16 / 9)), '16:9 宽图渲染比例不应被拉伸变形').toBeLessThanOrEqual(0.15);
+      expect(Math.abs((tBox.width / tBox.height) - (3 / 4)), '3:4 竖图渲染比例不应被拉伸变形').toBeLessThanOrEqual(0.15);
+    } finally {
+      releaseImages?.();
     }
-    const seed = seedProjectSession({ tag: uniqueTag('img'), label: '图片长对话', turns });
-
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await openDesktopApp(page);
-    await openSeededSession(page, seed);
-
-    const anchorText = page.getByText('第 7 轮长回复内容').first();
-    await expect(anchorText).toBeVisible({ timeout: 15_000 });
-    await anchorText.scrollIntoViewIfNeeded();
-    await page.waitForTimeout(250);
-    const beforeTop = (await anchorText.boundingBox()).y;
-
-    // 放行视口上方两张图片加载
-    releaseImages();
-    await page.waitForTimeout(700);
-    const afterTop = (await anchorText.boundingBox()).y;
-    expect(Math.abs(afterTop - beforeTop), `视口上方图片加载后阅读滚动位置偏移应 <= 4px（实际 ${Math.abs(afterTop - beforeTop).toFixed(2)}px）`).toBeLessThanOrEqual(4);
-
-    // 滚回顶部检查宽图与竖图渲染宽高比无拉伸变形
-    const wideImg = page.locator('img[alt="wide-test"]').first();
-    const tallImg = page.locator('img[alt="tall-test"]').first();
-    await wideImg.scrollIntoViewIfNeeded();
-    await expect(wideImg).toBeVisible();
-    const wBox = await wideImg.boundingBox();
-    const tBox = await tallImg.boundingBox();
-    expect(Math.abs((wBox.width / wBox.height) - (16 / 9)), '16:9 宽图渲染比例不应被拉伸变形').toBeLessThanOrEqual(0.15);
-    expect(Math.abs((tBox.width / tBox.height) - (3 / 4)), '3:4 竖图渲染比例不应被拉伸变形').toBeLessThanOrEqual(0.15);
   });
 
   // ── T15（覆盖 B16） ──
