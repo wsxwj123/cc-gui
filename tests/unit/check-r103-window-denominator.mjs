@@ -369,12 +369,22 @@ try {
       W({ linkedWindow: linkedOf('claude-sonnet-4-6'), cliWindow: K200, model: 'claude-sonnet-4-6' }), K200);
   });
 
-  check("B4 用户显式 autoCompactWindow=300000(explicit)+ CLI 自报 200K → 分母 200,000(钳位)", () => {
-    setup({ settings: { autoCompactWindow: 300_000, ...RELAY } });
-    assert.strictEqual(rcws('k3'), null, '显式设置时联动整个让位(既有行为,不该被本轮改动)');
-    // CLI 有效窗口 = min(模型窗口, autoCompactWindow),显式值抬不动 CLI 的窗口认知 → 分母跟着钳。
+  check("B4 用户显式 autoCompactWindow=300000:第三方 claude-* 仍让位钳 200K,非 claude- 注入物理窗保 300K(r282)", () => {
+    setup({ settings: { autoCompactWindow: 300_000, ...RELAY }, provider: { contextWindow: M1 } });
+    // CLI 对 claude-* 忽略 MAX_CONTEXT_TOKENS → 联动让位返回 null,分母走 explicit 钳到 200K。
+    assert.strictEqual(rcws('claude-sonnet-4-6'), null, '第三方 claude-* 显式设置时联动让位');
+    const claudeLinked = CHAT.resolveLinkedWindowInfo('claude-sonnet-4-6');
+    assert.deepEqual(claudeLinked, { window: 300_000, source: 'explicit', origin: 'explicit' });
     assert.strictEqual(
-      W({ linkedWindow: 300_000, linkedSource: 'explicit', cliWindow: K200, model: 'k3' }), K200);
+      W({ linkedWindow: claudeLinked.window, linkedSource: claudeLinked.source, cliWindow: K200, model: 'claude-sonnet-4-6' }),
+      K200);
+    // 第三方非 claude- 已知窗口模型(k3):仅注入 MAX_CONTEXT_TOKENS 校正物理窗,init 报 min(300K, 1M)=300K(linked),不被旧 CLI 200K 钳死。
+    assert.deepEqual(rcws('k3'), { env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(M1) } });
+    const k3Linked = CHAT.resolveLinkedWindowInfo('k3');
+    assert.deepEqual(k3Linked, { window: 300_000, source: 'linked', origin: 'explicit' });
+    assert.strictEqual(
+      W({ linkedWindow: k3Linked.window, linkedSource: k3Linked.source, cliWindow: K200, model: 'k3' }),
+      300_000);
   });
 
   check('B5 provider 未填窗口且规则表未命中 → 无联动值 → 采 CLI 自报(BRIEF 验收第 3 条)', () => {

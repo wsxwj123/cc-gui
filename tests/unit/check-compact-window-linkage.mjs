@@ -53,16 +53,37 @@ try {
   setup({ settings: { model: 'claude-sonnet-4-6' } });
   assert.equal(resolveCompactWindowSettings('k3'), null, '官方 OAuth(无 ANTHROPIC_BASE_URL)不干预');
 
+  // ── 显式压缩窗口(r282):不覆盖用户显式压缩窗,但对第三方非 claude- 已知窗口模型仍注入物理窗口 ──
   setup({ settings: { autoCompactWindow: 300_000, env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1' } } });
-  assert.equal(resolveCompactWindowSettings('k3'), null, '用户在设置页显式填了 autoCompactWindow → 联动整个让位');
+  assert.deepEqual(
+    resolveCompactWindowSettings('k3'),
+    { env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: '1048576' } },
+    '用户在设置页显式填了 autoCompactWindow → 不写 autoCompactWindow,但仍为第三方非 claude- 模型注入物理窗口',
+  );
+  setup({
+    settings: { autoCompactWindow: 300_000, env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1' } },
+    provider: { contextWindow: 1_000_000 },
+  });
+  assert.equal(resolveCompactWindowSettings('claude-sonnet-4-6'), null, '第三方 claude-* + 显式 autoCompactWindow → 仍返回 null');
 
   setup({ settings: { env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1', CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000' } } });
-  assert.equal(resolveCompactWindowSettings('k3'), null, 'env CLAUDE_CODE_AUTO_COMPACT_WINDOW 显式设置 → 联动整个让位');
+  assert.deepEqual(
+    resolveCompactWindowSettings('k3'),
+    { env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: '1048576' } },
+    'env CLAUDE_CODE_AUTO_COMPACT_WINDOW 显式设置 → 不写 autoCompactWindow,但仍为第三方非 claude- 模型注入物理窗口',
+  );
+  setup({
+    settings: { env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1', CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000' } },
+    provider: { contextWindow: 1_000_000 },
+  });
+  assert.equal(resolveCompactWindowSettings('claude-sonnet-4-6'), null, '第三方 claude-* + env CLAUDE_CODE_AUTO_COMPACT_WINDOW → 仍返回 null');
 
-  // 改两键联动后真正决定窗口的是 MAX_CONTEXT_TOKENS,它也必须算"用户显式设置"。
+  // 改两键联动后真正决定物理窗口的是 MAX_CONTEXT_TOKENS,它必须始终整块让位。
   // GUI 没有对应 UI,写在 settings.json 里的一定是用户为自家中转手写的,不能被联动改掉。
   setup({ settings: { env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1', CLAUDE_CODE_MAX_CONTEXT_TOKENS: '300000' } } });
   assert.equal(resolveCompactWindowSettings('k3'), null, 'env CLAUDE_CODE_MAX_CONTEXT_TOKENS 显式设置 → 联动整个让位');
+  setup({ settings: { autoCompactWindow: 500_000, env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1', CLAUDE_CODE_MAX_CONTEXT_TOKENS: '300000' } } });
+  assert.equal(resolveCompactWindowSettings('k3'), null, '同时设 autoCompactWindow 与 MAX_CONTEXT_TOKENS → 仍整块让位');
 
   // ── 小窗(<100K)照常保护 ────────────────────────────────────────
   // autoCompactWindow 钳到 schema 下限 100K 不会谎报窗口:有效窗口 = min(MAX_CONTEXT_TOKENS,

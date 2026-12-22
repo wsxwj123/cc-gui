@@ -114,10 +114,10 @@ for (const bad of [0, -1, NaN, Infinity, '1000000', null, undefined]) {
 {
   const chat = readFileSync(join(root, 'server', 'routes', 'chat.js'), 'utf8');
   assert.ok(/export function resolveLinkedWindowInfo/.test(chat), '服务端导出 resolveLinkedWindowInfo');
-  // 「用户显式设置」判据必须共用同一个谓词,不许两处各写一份
+  // 「用户显式设置」判据必须共用同一个谓词,不许各处各写一份
   assert.ok(/function explicitCompactWindow\(st\)/.test(chat), '抽出共用谓词 explicitCompactWindow');
-  assert.equal((chat.match(/explicitCompactWindow\(st\)/g) || []).length, 3,
-    'explicitCompactWindow 定义 1 处 + 两个消费者各调 1 次');
+  assert.equal((chat.match(/explicitCompactWindow\(st\)/g) || []).length, 4,
+    'explicitCompactWindow 定义 1 处 + 三个消费者(display/linked/compact)各调 1 次');
   assert.ok(!/typeof st\?\.autoCompactWindow === 'number'\) return null/.test(chat),
     'resolveCompactWindowSettings 不再自写一份显式判据');
   assert.ok(/subtype: 'context_window'/.test(chat), 'init 后随流下发 context_window');
