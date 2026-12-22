@@ -8444,7 +8444,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // 错误:/clear 清空会话、/compact 只发 compact_boundary。不误报
         // "provider 没有返回任何内容"(#4 / U8)。
         // /clear 追加一条本地完成提示;/compact 的完成提示并入压缩分隔线(CompactDivider 显示
-        // “✅ 上下文已压缩，可继续对话。”,就在压缩发生的那一行),不再作为助手消息追加到列表末尾——
+        // “上下文已压缩，可继续对话。”,就在压缩发生的那一行),不再作为助手消息追加到列表末尾——
         // 本地条目没有历史孪生、永远排在历史之后,压缩后继续对话会一直挡在最新消息下面。
         producedReply = true;
         setLiveContextUsage(null);
