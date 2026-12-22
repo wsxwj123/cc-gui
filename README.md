@@ -288,7 +288,20 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.494">v0.2.494</a></b>(2026-12-22)· 修复 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.495">v0.2.495</a></b>(2026-12-22)· 优化 1 条</summary>
+
+**优化**
+
+<details><summary>全新应用图标「曜石夜枭 × CC」（r283）</summary>
+
+- 全平台替换为深曜石哑光底 + 对称双 `C` 几何夜枭图腾与暖陶双瞳尖喙设计；macOS `.icns` 按 Apple HIG 824×824 安全区精修对齐 Dock 尺寸，同步更新 Windows `.ico`、Tauri 全尺寸图标、PWA 图标与浏览器标签页 favicon。
+
+</details>
+
+</details>
+
+<details>
+<summary><b>v0.2.494</b>(2026-12-22)· 修复 1 条</summary>
 
 **修复**
 
