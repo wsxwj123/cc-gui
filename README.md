@@ -288,6 +288,20 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.490">v0.2.490</a></b>(2026-12-22)· 修复 1 条</summary>
+
+**修复**
+
+<details><summary>5 套内置 T2 皮肤渲染与快捷面板阴影裁切精修（r279）</summary>
+
+- 将 5 套皮肤对快捷面板卡片的样式选择器全部收窄至 `button[aria-pressed]`，避免误伤右上角「更多 ▾」轻按钮；为快捷面板网格补充四周呼吸留白，消除硬投影与悬停弹跳被滚动容器切平的问题。
+  - 对齐 5 套皮肤在浅/深双态下的侧栏、输入框与消息气泡表面层次，收敛 `ghibli-sky` 与 `manga-pop` 小格描边与阴影比例，使实际应用效果与设计原型保持一致。
+
+</details>
+
+</details>
+
+<details>
 <summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.489">v0.2.489</a></b>(2026-12-22)· 修复 1 条 · 说明 1 条</summary>
 
 **修复**
