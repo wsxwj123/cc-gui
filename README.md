@@ -288,7 +288,22 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
-<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.487">v0.2.487</a></b>(2026-12-22)· 优化 1 条 · 修复 1 条</summary>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.488">v0.2.488</a></b>(2026-12-22)· 新增 2 条 · 优化 1 条</summary>
+
+**新增**
+
+- **15 套精选双态主题色板与新默认配色「曜石暖陶」（r277）**
+
+- **5 套原创带特效内置 T2 皮肤（r277）**
+
+**优化**
+
+- **顶栏减负、模型选择器迁入输入框与快捷面板解除 4 格上限（r277）**
+
+</details>
+
+<details>
+<summary><b>v0.2.487</b>(2026-12-22)· 优化 1 条 · 修复 1 条</summary>
 
 **优化**
 
