@@ -94,36 +94,43 @@ const smAt = app.indexOf('function SplitMain(');
 const smEnd = app.indexOf('\nfunction RightPanel(', smAt);
 const sm = smAt >= 0 && smEnd > smAt ? app.slice(smAt, smEnd) : '';
 
-check('B1 SplitMain 用比例权重:默认等权,paneCount 变化重置,不恢复旧像素缓存', () => {
+check('B1 SplitMain 用比例权重:按 paneCount 记忆权重、禁恢复旧像素缓存', () => {
   assert.ok(sm, '找不到 SplitMain 函数体');
   assert.ok(!sm.includes('cgui-pane-widths-'), '不得恢复旧的绝对像素宽度缓存 cgui-pane-widths-*');
-  assert.ok(!/localStorage/.test(sm), 'SplitMain 不再读写 localStorage 像素宽度');
-  assert.match(sm, /const \[weights, setWeights\] = useState\(\(\) => equalPaneWeights\(paneCount\)\);?/,
-    '初始权重全员等权');
-  assert.match(sm, /useEffect\(\(\) => \{\s*setWeights\(equalPaneWeights\(paneCount\)\);\s*\}, \[paneCount\]\)/,
-    '切换 paneCount 时重置全员等权');
+  assert.ok(!/localStorage/.test(sm), 'SplitMain 不直接读写裸 localStorage（经 layoutBudget 强校验读写）');
+  assert.match(sm, /const \[weights, setWeights\] = useState\(\(\) => readPaneWeightsForCount\(paneCount\)\);?/,
+    '初始权重按 paneCount 经强校验读回（默认等权）');
+  assert.match(sm, /readPaneWeightsForCount\(paneCount\)/, '切换 paneCount 时读取对应屏数记忆权重');
+  assert.match(sm, /writePaneWeightsForCount\(paneCount,/, '拖动结束与双击均分后落盘权重');
   const homeImport = (app.match(/import\s*\{[^}]*\}\s*from\s*'\.\/utils\/home\.js'/) || [''])[0];
   assert.ok(/\bequalPaneWeights\b/.test(homeImport), 'App 从 utils/home.js 引入 equalPaneWeights');
   assert.ok(/\bdragAdjacentPaneWeights\b/.test(homeImport), 'App 从 utils/home.js 引入 dragAdjacentPaneWeights');
+  const budgetImport = (app.match(/import\s*\{[^}]*\}\s*from\s*'\.\/utils\/layoutBudget\.js'/) || [''])[0];
+  assert.ok(/\bequalizeAdjacentPaneWeights\b/.test(budgetImport), 'App 从 utils/layoutBudget.js 引入 equalizeAdjacentPaneWeights');
+  assert.ok(/\breadPaneWeightsForCount\b/.test(budgetImport), 'App 从 utils/layoutBudget.js 引入 readPaneWeightsForCount');
+  assert.ok(/\bwritePaneWeightsForCount\b/.test(budgetImport), 'App 从 utils/layoutBudget.js 引入 writePaneWeightsForCount');
 });
 
-check('B2 多分屏统一按权重伸缩(最小宽 240),soloPane 单屏样式保留', () => {
+check('B2 多分屏统一按权重伸缩(最小宽 240),soloPane 单屏样式保留,窄窗折叠隐藏分屏 display:none 保活', () => {
   assert.match(sm, /\{ flexGrow: weights\[i\] \?\? 1, flexShrink: 1, flexBasis: 0, minWidth: 240 \}/,
     '非 solo 的每个窗格统一 flexGrow=权重、flexShrink=1、flexBasis=0、minWidth=240');
   assert.ok(sm.includes("{ flexGrow: 1, flexShrink: 1, minWidth: '320px' }"), '单屏 soloPane 原有样式保留');
+  assert.match(sm, /isHiddenPane \? \{ \.\.\.baseStyle, display: 'none' \} : baseStyle/, '窄窗折叠或扩大态以 display:none 隐藏保活非可见分屏');
+  assert.match(sm, /<SessionDetail tabIndex=\{i\} isHidden=\{isHiddenPane\} \/>/, 'SessionDetail 接收 isHidden 以保活并还原滚动位置');
   assert.ok(!sm.includes('26em'), '最后一格不再用 minWidth 26em 单独吸收余量');
   assert.ok(!sm.includes('flexShrink: 0'), '不再有固定像素宽不收缩的窗格');
   assert.ok(!sm.includes('widths[i] ?? 480'), '去掉旧的固定像素宽度数组');
   assert.ok(!sm.includes('i === paneCount - 1'), '窗格样式不再按是否最后一格分支');
 });
 
-check('B3 拖动只调相邻两格比例;双击分隔条恢复全员均分', () => {
+check('B3 拖动只调相邻两格比例;双击分隔条调用 equalizeAdjacentPaneWeights 仅均分相邻两屏', () => {
   assert.match(sm, /const MIN_PANE_PX = 240;/, '最小窗格宽常量为 240');
   assert.match(sm, /dragAdjacentPaneWeights\(\{/, '拖动走比例纯函数');
   assert.match(sm, /startLeft/, '拖动起点取相邻两格像素宽');
   assert.match(sm, /pairTotal/, '拖动按两格合计像素宽换算');
-  assert.match(sm, /onDoubleClick=\{\(\) => setWeights\(equalPaneWeights\(paneCount\)\)\}/,
-    '双击分隔条恢复全员均分');
+  assert.match(sm, /equalizeAdjacentPaneWeights\(prev, leftIdx\)/, '双击分隔条调用 equalizeAdjacentPaneWeights 仅均分相邻两屏');
+  assert.match(sm, /onDoubleClick=\{\(\) => handleDoubleClickSplitter\(i, nextVisiblePaneIdx\)\}/,
+    'Splitter 绑定相邻两屏双击均分处理函数');
   assert.match(splitterSrc, /export function Splitter\(\{[^}]*onDoubleClick[^}]*\}\)/, 'Splitter 接收 onDoubleClick');
   assert.match(splitterSrc, /onDoubleClick=\{onDoubleClick\}/, 'Splitter 把 onDoubleClick 透传到分隔条节点');
 });

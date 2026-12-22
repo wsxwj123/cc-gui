@@ -553,7 +553,7 @@ body{display:flex;align-items:center;justify-content:center;background:#faf9f5;c
 .box{text-align:center}
 .spin{width:28px;height:28px;margin:0 auto 14px;border:3px solid rgba(125,125,125,.25);border-top-color:#d97757;border-radius:50%;animation:r .9s linear infinite}
 @keyframes r{to{transform:rotate(360deg)}}
-</style></head><body><div class="box"><div class="spin"></div><div id="st">正在启动后台服务…</div></div></body></html>"##;
+</style></head><body><div data-tauri-drag-region style="position:fixed;inset:0 0 auto 0;height:38px"></div><div class="box"><div class="spin"></div><div id="st">正在启动后台服务…</div></div></body></html>"##;
     format!("data:text/html;charset=utf-8,{}", percent_encode(html))
 }
 
@@ -1428,6 +1428,13 @@ pub fn run() {
             // 交给前端 ChatInput 的 handleDrop(HTML5 drag-drop)处理。
             .disable_drag_drop_handler()
             .center();
+            // r274/r275:macOS 原生窗口采用 Overlay 一体化顶栏 + 隐藏标题文字,
+            // 消除独立系统标题栏与居中「cc-gui」字样,仅保留左上红黄绿灯悬浮于应用顶栏。
+            // Windows / Linux 与浏览器预览保持不变。
+            #[cfg(target_os = "macos")]
+            let window_builder = window_builder
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true);
             // r29 自愈②(Windows):GPU 进程崩溃后自动重启(去掉 Chromium 的崩溃次数
             // 上限),见 WEBVIEW2_BROWSER_ARGS 注释。非 Windows 平台该方法是 no-op,
             // 这里用 cfg 只在 Windows 上接线并把所用参数落日志(取证可查)。

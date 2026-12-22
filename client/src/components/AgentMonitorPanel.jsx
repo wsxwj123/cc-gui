@@ -11,6 +11,7 @@ import {
   locateParentPane, shouldApplyHistory, splitAgentReply, splitHistoryBlocks, agentModelLabel, historyModelFields,
 } from '../utils/agentView.js';
 import ErrorPlainText from './ErrorPlainText.jsx';
+import { usePanelScope } from './PanelScopeContext.jsx';
 
 function fmtElapsed(ms) {
   if (!ms || ms < 0) return '—';
@@ -81,7 +82,9 @@ function openBgAgentSession(a) {
 }
 
 function BackgroundAgentsSection({ stoppingPid, onStop }) {
-  const selectedProject = useStore((s) => s.selectedProject);
+  const storeSelectedProject = useStore((s) => s.selectedProject);
+  const { isLocked, effectiveProject } = usePanelScope();
+  const selectedProject = isLocked ? effectiveProject : storeSelectedProject;
   const [agents, setAgents] = useState([]);
   const [prompt, setPrompt] = useState('');
   // 后台代理的权限档。默认 acceptEdits(沿用既有行为);选 default 时服务端会给它挂上

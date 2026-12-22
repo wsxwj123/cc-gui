@@ -46,6 +46,7 @@
   icon.innerHTML = FLAG_SVG;
   var title = document.createElement('span');
   title.className = 'cgui-xp-titlebar-title';
+  title.setAttribute('data-tauri-drag-region', '');
   title.textContent = SKIN_TITLE;
   titlebar.appendChild(icon);
   titlebar.appendChild(title);

@@ -14,17 +14,27 @@ export function ToolResultImages({ images, name = '结果', className = '' }) {
   const srcOf = (i) => (/^data:/.test(i.data) ? i.data : `data:${i.mime || 'image/png'};base64,${i.data}`);
   return (
     <div className={`space-y-2 ${className}`} data-testid="tool-result-images">
-      {list.map((img, i) => (
-        <img
-          key={i}
-          data-testid="tool-result-image"
-          src={srcOf(img)}
-          alt={`${name} ${i + 1}`}
-          loading="lazy"
-          onClick={(e) => { e.stopPropagation(); setZoomIndex(i); }}
-          className="max-w-full h-auto rounded border border-canvas-deep cursor-zoom-in"
-        />
-      ))}
+      {list.map((img, i) => {
+        const nw = Number(img.width);
+        const nh = Number(img.height);
+        const ratioStyle = Number.isFinite(nw) && nw > 0 && Number.isFinite(nh) && nh > 0
+          ? { aspectRatio: `${nw} / ${nh}` }
+          : undefined;
+        return (
+          <img
+            key={i}
+            data-testid="tool-result-image"
+            src={srcOf(img)}
+            alt={`${name} ${i + 1}`}
+            width={Number.isFinite(nw) && nw > 0 ? nw : undefined}
+            height={Number.isFinite(nh) && nh > 0 ? nh : undefined}
+            style={ratioStyle}
+            loading="lazy"
+            onClick={(e) => { e.stopPropagation(); setZoomIndex(i); }}
+            className="block max-w-full max-h-[360px] w-auto h-auto object-contain rounded border border-canvas-deep bg-canvas-warm/40 cursor-zoom-in"
+          />
+        );
+      })}
       <ImageLightbox
         src={zoomIndex != null ? srcOf(list[zoomIndex]) : null}
         name={zoomIndex != null ? `${name} ${zoomIndex + 1}` : undefined}

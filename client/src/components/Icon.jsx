@@ -21,15 +21,15 @@ import {
   FormInput as L_FormInput, Gauge as L_Gauge, GitBranch as L_GitBranch, GitMerge as L_GitMerge, Globe as L_Globe, Hash as L_Hash,
   HelpCircle as L_HelpCircle, History as L_History, Image as L_Image, Layers as L_Layers, LayoutGrid as L_LayoutGrid, ListChecks as L_ListChecks,
   Loader2 as L_Loader2, Lock as L_Lock, LogIn as L_LogIn, LogOut as L_LogOut, MapPin as L_MapPin, Maximize2 as L_Maximize2,
-  Menu as L_Menu, MessageSquare as L_MessageSquare, MessageSquareWarning as L_MessageSquareWarning, MessagesSquare as L_MessagesSquare, Minus as L_Minus, Monitor as L_Monitor,
-  Moon as L_Moon, MoreHorizontal as L_MoreHorizontal, MoreVertical as L_MoreVertical, Package as L_Package, Palette as L_Palette, PanelRight as L_PanelRight,
-  Paperclip as L_Paperclip, Pencil as L_Pencil, Pin as L_Pin, Play as L_Play, PlayCircle as L_PlayCircle, Plug as L_Plug, Plus as L_Plus,
+  Menu as L_Menu, MessageSquare as L_MessageSquare, MessageSquareWarning as L_MessageSquareWarning, MessagesSquare as L_MessagesSquare, Minimize2 as L_Minimize2, Minus as L_Minus, Monitor as L_Monitor,
+  Moon as L_Moon, MoreHorizontal as L_MoreHorizontal, MoreVertical as L_MoreVertical, Package as L_Package, Palette as L_Palette, PanelLeft as L_PanelLeft, PanelRight as L_PanelRight,
+  Paperclip as L_Paperclip, Pencil as L_Pencil, Pin as L_Pin, PinOff as L_PinOff, Play as L_Play, PlayCircle as L_PlayCircle, Plug as L_Plug, Plus as L_Plus,
   Puzzle as L_Puzzle, Redo2 as L_Redo2, RefreshCw as L_RefreshCw, RotateCcw as L_RotateCcw, RotateCw as L_RotateCw, Save as L_Save, Scissors as L_Scissors,
   Search as L_Search, Send as L_Send, Server as L_Server, Settings as L_Settings, Shield as L_Shield, ShieldAlert as L_ShieldAlert,
   ShieldCheck as L_ShieldCheck, ShieldOff as L_ShieldOff, Smartphone as L_Smartphone, Sparkles as L_Sparkles, Square as L_Square, SquarePen as L_SquarePen,
   Star as L_Star, Sun as L_Sun, Target as L_Target, Terminal as L_Terminal, Trash2 as L_Trash2, Type as L_Type,
   SlidersHorizontal as L_SlidersHorizontal, GripVertical as L_GripVertical,
-  Undo2 as L_Undo2, User as L_User, Wrench as L_Wrench, X as L_X, XCircle as L_XCircle, Zap as L_Zap,
+  Undo2 as L_Undo2, Unlock as L_Unlock, User as L_User, Wrench as L_Wrench, X as L_X, XCircle as L_XCircle, Zap as L_Zap,
 } from 'lucide-react';
 
 // 注册表抽在 utils/iconOverrides.js(纯 js):皮肤引擎(skins.js,node 单测需可
@@ -136,6 +136,7 @@ export const Menu = wrap("menu", L_Menu);
 export const MessageSquare = wrap("new-session", L_MessageSquare);
 export const MessageSquareWarning = wrap(null, L_MessageSquareWarning);
 export const MessagesSquare = wrap(null, L_MessagesSquare);
+export const Minimize2 = wrap(null, L_Minimize2);
 export const Minus = wrap(null, L_Minus);
 export const Monitor = wrap(null, L_Monitor);
 export const Moon = wrap(null, L_Moon);
@@ -143,10 +144,12 @@ export const MoreHorizontal = wrap(null, L_MoreHorizontal);
 export const MoreVertical = wrap(null, L_MoreVertical);
 export const Package = wrap(null, L_Package);
 export const Palette = wrap(null, L_Palette);
+export const PanelLeft = wrap(null, L_PanelLeft);
 export const PanelRight = wrap(null, L_PanelRight);
 export const Paperclip = wrap(null, L_Paperclip);
 export const Pencil = wrap("edit", L_Pencil);
 export const Pin = wrap("pin", L_Pin);
+export const PinOff = wrap(null, L_PinOff);
 export const Play = wrap(null, L_Play);
 export const PlayCircle = wrap(null, L_PlayCircle);
 export const Plug = wrap(null, L_Plug);
@@ -177,6 +180,7 @@ export const Terminal = wrap("terminal", L_Terminal);
 export const Trash2 = wrap("delete", L_Trash2);
 export const Type = wrap(null, L_Type);
 export const Undo2 = wrap(null, L_Undo2);
+export const Unlock = wrap(null, L_Unlock);
 export const User = wrap("user", L_User);
 export const Wrench = wrap(null, L_Wrench);
 export const X = wrap("close", L_X);

@@ -61,6 +61,8 @@ export function Splitter({ onMouseDown, onDoubleClick, axis = 'x', title }) {
   }, [onMouseDown]);
   return (
     <div
+      role="separator"
+      aria-orientation={isVert ? 'vertical' : 'horizontal'}
       onMouseDown={handleDown}
       onDoubleClick={onDoubleClick}
       data-cgui-resizer={axis}

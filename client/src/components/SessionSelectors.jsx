@@ -94,7 +94,7 @@ export function fixedCalibration() {
 // 不传 = 既有行为逐字不变。
 // testId:可选可测锚,透传到浮层根元素(不传 = 不加属性,既有调用方零变化)。
 // 浮层是 portal,DOM 上不在触发按钮附近,只能由调用方在这里点名。
-export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down', align = 'left', gap: gapProp = 8, clampSelector = null, topAlignRef = null, ignoreOutsideSelector = null, className = '', 'data-testid': testId, children }) {
+export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down', align = 'left', gap: gapProp = 8, clampSelector = null, topAlignRef = null, ignoreOutsideSelector = null, role = 'dialog', className = '', 'data-testid': testId, children }) {
   const elRef = useRef(null);
   const [pos, setPos] = useState(null);
   const [bump, setBump] = useState(0);
@@ -171,15 +171,28 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
   }, [open, ignoreOutsideSelector]);
 
   if (!open) return null;
+  const maxWidthStyle = pos?.maxWidth != null
+    ? `min(${pos.maxWidth}px, calc(var(--app-w, 100vw) - 16px))`
+    : 'calc(var(--app-w, 100vw) - 16px)';
   return createPortal(
-    <div ref={elRef} data-testid={testId}
-      style={{ position: 'fixed', left: pos ? pos.left : 0, top: pos ? pos.top : 0, zIndex: 9999, visibility: pos ? 'visible' : 'hidden', ...(pos?.maxWidth != null ? { maxWidth: pos.maxWidth } : {}) }}
-      className={`glass-popover animate-glass-rise ${className}`}>
+    <div ref={elRef} role={role} data-testid={testId}
+      style={{
+        position: 'fixed',
+        left: pos ? pos.left : 0,
+        top: pos ? pos.top : 0,
+        zIndex: 9999,
+        visibility: pos ? 'visible' : 'hidden',
+        maxWidth: maxWidthStyle,
+        maxHeight: 'calc(var(--app-h, 100dvh) - 16px)',
+      }}
+      className={`glass-popover cgui-pop-surface ${className}`}>
       {children}
     </div>,
     document.body,
   );
 }
+
+const REMOTE_STABLE_LABELS = Object.freeze(['远程', '连接中', '已激活']);
 
 // Header button that hands the active session off to phone control. Like
 // Claude Desktop, the server hosts `claude --remote-control --resume <id>` on a
@@ -240,8 +253,11 @@ export function RemoteControlButton({ session, stacked }) {
     setBusy(false);
   };
 
+  const statusLabel = busy ? '连接中' : (active ? '已激活' : '远程');
+
   return (
     <button
+      type="button"
       onClick={toggle}
       // 已激活时不受 provider 门控影响 —— 激活后切了 provider 仍需能点「收回控制」。
       disabled={!sid || busy || (!isOfficial && !active)}
@@ -252,20 +268,25 @@ export function RemoteControlButton({ session, stacked }) {
           : isOfficial
             ? '在手机上同账号控制此会话（用 Claude App 接管，需官方 Anthropic 端点 + claude.ai 订阅登录）'
             : '当前 provider 非官方 Anthropic，远程控制不可用。'}
-      className={`transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+      className={`border border-transparent transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
         stacked
           ? 'px-1.5 py-1 rounded-lg flex flex-col items-center gap-0.5'
-          : 'px-2 py-1 rounded-md flex items-center gap-1 text-[11px] font-body'
+          : 'min-w-7 px-2 py-1 rounded-md flex items-center justify-center gap-1 text-[11px] font-body'
       } ${active
         ? 'bg-success/15 text-success'
         : stacked ? 'text-ink-muted hover:text-ink hover:bg-black/5' : 'hover:bg-canvas-deep text-ink-muted'}`}
     >
       {busy
-        ? <Loader2 size={stacked ? 15 : 13} className="animate-spin" />
-        : <Smartphone size={stacked ? 15 : 13} />}
-      {stacked
-        ? <span className="ctrl-label text-[9px] leading-none font-body">{active ? '已激活' : '远程'}</span>
-        : <span className="ctrl-label whitespace-nowrap">{active ? '已激活' : '远程'}</span>}
+        ? <Loader2 size={stacked ? 15 : 13} className="shrink-0 animate-spin" />
+        : <Smartphone size={stacked ? 15 : 13} className="shrink-0" />}
+      <span className={`ctrl-label cgui-stable-btn border-0 ${stacked ? 'text-[9px] leading-none font-body' : 'whitespace-nowrap'}`}>
+        {REMOTE_STABLE_LABELS.map((slot) => (
+          <span key={slot} className="cgui-stable-slot" aria-hidden="true">
+            <span className="cgui-stable-ghost-text" data-label={slot} />
+          </span>
+        ))}
+        <span className="cgui-stable-slot">{statusLabel}</span>
+      </span>
     </button>
   );
 }
@@ -718,7 +739,7 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
         className={`flex items-center gap-1 px-2 py-1 rounded-md hover:bg-canvas-deep transition-colors ${compact ? '' : 'px-2.5'}`}
         title={`模型: ${currentModel}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''}`}>
         <Cpu size={12} className="text-ink-muted shrink-0" />
-        <span className="ctrl-label inline-flex items-center gap-1">
+        <span className="ctrl-label inline-flex items-center gap-1 max-w-[120px] overflow-hidden">
           <ModelBadge model={currentModel} compact={compact} />
           {/* The vendor tag is redundant with the Claude model badge when on the
               official Anthropic endpoint — only show it for relays (DeepSeek/MiMo/

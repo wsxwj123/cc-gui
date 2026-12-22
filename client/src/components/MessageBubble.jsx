@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { User, Brain, Copy, Check, RotateCcw, Pencil, GitBranch, Archive, Scissors, AlertTriangle, FileDiff } from './Icon.jsx';
 import {
@@ -18,6 +18,7 @@ import { Linkify } from '../utils/linkify.jsx';
 import { imageAttachmentSrc, imageAttachmentSequence } from '../utils/attachments.js';
 import { useAttachmentImageSrc } from '../hooks/useAttachmentImageSrc.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
+import { detectDuplicateBasenames, formatSmartFileParts } from '../utils/fileLabel.js';
 
 function CollapsibleUserText({ text }) {
   const ref = useRef(null);
@@ -364,12 +365,15 @@ function CopyButton({ text }) {
 // 没有 preview 时退回受权原图字节入口)。加载失败(文件不存在/越界/读取失败/解码失败)必须
 // 明确说"图片不可用"并保留文件名,不画裂图、不造假缩略图;失败的状态要上报给消息体,灯箱
 // 序列据此把这张图排除(否则计数与卡片矛盾、还能翻到破图上)。
-function UserAttachmentCard({ attachment, onOpenImage, onImageState }) {
+function UserAttachmentCard({ attachment, duplicateBasenames, onOpenImage, onImageState }) {
   const isImage = attachment?.kind === 'image';
   const src = isImage ? imageAttachmentSrc(attachment) : null;
   const { src: displaySrc, failed: loadFailed } = useAttachmentImageSrc(src);
   const [decodeFailed, setDecodeFailed] = useState(false);
   const failed = loadFailed || decodeFailed;
+  const rawLabelPath = attachment?.path || attachment?.name || '';
+  const fileParts = formatSmartFileParts(rawLabelPath, duplicateBasenames);
+  const fullPathTitle = fileParts.fullPath || attachment?.path || attachment?.name || '';
 
   useEffect(() => {
     if (!isImage || !onImageState) return;
@@ -381,13 +385,17 @@ function UserAttachmentCard({ attachment, onOpenImage, onImageState }) {
       // 刻意不挂 data-cgui:锚点层承诺的是"跨版本稳定的 chrome 区域",这里是图片附件的
       // 失败回退态(可观测口径是文案「图片不可用」本身,证据脚本也按文案找),正常态卡片
       // 也没有锚点 —— 不该让失败分支单独占用锚点表。
-      <div title={attachment?.path || ''}
+      <div title={fullPathTitle}
         className="flex items-center gap-2 px-2 py-1 bg-canvas border border-canvas-deep rounded-lg max-w-[260px]">
         <div className="w-10 h-10 rounded bg-canvas-deep flex items-center justify-center shrink-0">
           <AlertTriangle size={15} className="text-ink-faint" />
         </div>
         <div className="min-w-0">
-          <div className="text-[12px] text-ink font-body truncate">{attachment?.name}</div>
+          <div className="text-[12px] text-ink font-body flex items-baseline min-w-0 overflow-hidden" title={fullPathTitle}>
+            {fileParts.parentDir && <span className="text-ink-faint shrink-0">{fileParts.parentDir}/</span>}
+            <span className="truncate min-w-0">{fileParts.stem || attachment?.name}</span>
+            {fileParts.ext && <span className="shrink-0">{fileParts.ext}</span>}
+          </div>
           <div className="text-[10px] text-ink-faint font-body">图片不可用</div>
         </div>
       </div>
@@ -399,14 +407,14 @@ function UserAttachmentCard({ attachment, onOpenImage, onImageState }) {
       // #7 决策:图片卡去双击(单击图片放大);非图片文件卡保持双击打开默认 App。
       onDoubleClick={isImage ? undefined : () => { fetch('/api/files/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: attachment.path }) }).catch(() => {}); }}
       className={`flex items-center gap-2 px-2 py-1 bg-canvas border border-canvas-deep rounded-lg max-w-[260px] hover:border-accent/40 transition-colors ${isImage ? '' : 'cursor-pointer'}`}
-      title={isImage ? attachment.path : `双击用默认应用打开\n${attachment.path}`}>
+      title={isImage ? fullPathTitle : `双击用默认应用打开\n${fullPathTitle}`}>
       {isImage ? (
         displaySrc ? (
-          <img src={displaySrc} alt={attachment.name}
+          <img src={displaySrc} alt={fileParts.displayName || attachment.name}
             // 200 空体/字节不完整等解码失败:与取字节失败同口径,明确"图片不可用"。
             onError={() => setDecodeFailed(true)}
             onClick={(e) => { e.stopPropagation(); onOpenImage({ src: displaySrc, name: attachment.name, path: attachment.path }); }}
-            className="w-10 h-10 rounded object-cover shrink-0 cursor-zoom-in" />
+            className="w-10 h-10 rounded object-contain bg-canvas-warm shrink-0 cursor-zoom-in" />
         ) : (
           // 取字节中(含 429 退避重试窗口):占位不画裂图,更不提前判"不可用"。
           // 刻意不挂 data-cgui:这是加载中/退避重试窗口里的临时占位(随状态出现又消失),
@@ -419,7 +427,11 @@ function UserAttachmentCard({ attachment, onOpenImage, onImageState }) {
         </div>
       )}
       <div className="min-w-0">
-        <div className="text-[12px] text-ink font-body truncate">{attachment.name}</div>
+        <div className="text-[12px] text-ink font-body flex items-baseline min-w-0 overflow-hidden" title={fullPathTitle}>
+          {fileParts.parentDir && <span className="text-ink-faint shrink-0">{fileParts.parentDir}/</span>}
+          <span className="truncate min-w-0">{fileParts.stem || attachment.name}</span>
+          {fileParts.ext && <span className="shrink-0">{fileParts.ext}</span>}
+        </div>
         {attachment.bytes ? <div className="text-[10px] text-ink-faint font-mono">{(attachment.bytes/1024).toFixed(1)} KB</div> : null}
       </div>
     </div>
@@ -542,6 +554,12 @@ export function MessageBubble({ message, onRollback, onFork }) {
       return next;
     });
   }, []);
+  const attachmentDuplicates = useMemo(
+    () => detectDuplicateBasenames(
+      Array.isArray(message.attachments) ? message.attachments.map((a) => a?.path || a?.name || '') : [],
+    ),
+    [message.attachments],
+  );
   const messageImages = (isUser ? imageAttachmentSequence(message.attachments) : [])
     .filter((attachment) => imageStates.get(attachment)?.state !== 'failed');
   const zoomImage = zoomIndex === null || !messageImages[zoomIndex]
@@ -601,6 +619,7 @@ export function MessageBubble({ message, onRollback, onFork }) {
                 <div className="mb-2 flex flex-wrap gap-2">
                   {message.attachments.map((a, i) => (
                     <UserAttachmentCard key={i} attachment={a}
+                      duplicateBasenames={attachmentDuplicates}
                       onImageState={reportImageState}
                       // 打开灯箱时按本消息图片序列定位(不可用/非图片/加载失败的都不在序列里 →
                       // 不打开)。

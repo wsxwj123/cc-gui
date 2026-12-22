@@ -11,7 +11,7 @@ export function ThemedCopyButton({ text, className = 'tc-copy', label = '复制'
   return (
     <button
       type="button"
-      className={className}
+      className={`cgui-stable-btn ${className}`}
       data-copied={copied ? 'true' : 'false'}
       onClick={async (e) => {
         e.stopPropagation();
@@ -22,7 +22,13 @@ export function ThemedCopyButton({ text, className = 'tc-copy', label = '复制'
         }
       }}
     >
-      {copied ? doneLabel : label}
+      <span className="cgui-stable-slot" aria-hidden="true">
+        <span className="cgui-stable-ghost-text" data-label={label} />
+      </span>
+      <span className="cgui-stable-slot" aria-hidden="true">
+        <span className="cgui-stable-ghost-text" data-label={doneLabel} />
+      </span>
+      <span className="cgui-stable-slot">{copied ? doneLabel : label}</span>
     </button>
   );
 }

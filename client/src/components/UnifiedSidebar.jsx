@@ -1282,7 +1282,7 @@ export function UnifiedSidebar() {
 
   // ── 渲染 ───────────────────────────────────────────────────────────────────
   return (
-    <div data-cgui="sidebar" data-tour="sidebar-list" className="relative flex flex-col h-full" onKeyDown={onSidebarKeyDown}>
+    <div data-tour="sidebar-list" className="relative flex flex-col h-full" onKeyDown={onSidebarKeyDown}>
       <div className="px-3 pt-3 pb-2.5">
         <div ref={sidebarHeaderRef} className="flex items-center justify-between gap-2 mb-2.5 overflow-hidden">
           <h2 className="text-[11px] font-medium uppercase tracking-widest text-ink-faint font-body truncate min-w-0">

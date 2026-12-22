@@ -96,6 +96,170 @@ export function useAtomicIconGroup(containerRef, deps = [], options = {}) {
   return iconOnly;
 }
 
+export const MIN_TOPBAR_DRAG_RESERVE_PX = 24;
+
+/**
+ * 纯函数：计算顶栏三组（left / model / sys）合计可用的净宽度。
+ * 精确扣除：
+ * 1. header 真实 paddingLeft + paddingRight；
+ * 2. header 真实 columnGap × max(0, visibleChildCount - 1) 以及直系包装容器内额外 gap/padding/装饰占位；
+ * 3. 非 {left, model, sys} 组直系可见子节点占位；
+ * 4. 拖动空白区保底宽度（至少 minDragReservePx，默认 24px；若拖动区声明更大 minWidth 则取较大值）。
+ */
+export function computeTopbarAvailableWidth({
+  headerClientWidth = 0,
+  paddingLeft = 0,
+  paddingRight = 0,
+  columnGap = 0,
+  visibleChildCount = 0,
+  nonGroupWidth = 0,
+  extraContainerOverhead = 0,
+  minDragReservePx = MIN_TOPBAR_DRAG_RESERVE_PX,
+  dragRegionMinWidth = 0,
+} = {}) {
+  const totalW = Number.isFinite(headerClientWidth) ? headerClientWidth : 0;
+  if (totalW <= 0) return 0;
+  const padL = Number.isFinite(paddingLeft) ? Math.max(0, paddingLeft) : 0;
+  const padR = Number.isFinite(paddingRight) ? Math.max(0, paddingRight) : 0;
+  const gap = Number.isFinite(columnGap) ? Math.max(0, columnGap) : 0;
+  const childCount = Number.isFinite(visibleChildCount) ? Math.max(0, Math.floor(visibleChildCount)) : 0;
+  const gapTotal = childCount > 1 ? gap * (childCount - 1) : 0;
+  const nonGroup = Number.isFinite(nonGroupWidth) ? Math.max(0, nonGroupWidth) : 0;
+  const extra = Number.isFinite(extraContainerOverhead) ? Math.max(0, extraContainerOverhead) : 0;
+  const minReserve = Number.isFinite(minDragReservePx) ? Math.max(0, minDragReservePx) : MIN_TOPBAR_DRAG_RESERVE_PX;
+  const dragMin = Number.isFinite(dragRegionMinWidth) ? Math.max(0, dragRegionMinWidth) : 0;
+  const dragReserve = Math.max(minReserve, dragMin);
+  return Math.max(0, Math.floor(totalW - padL - padR - gapTotal - nonGroup - extra - dragReserve));
+}
+
+/**
+ * 纯函数：根据三组缓存的展开自然宽/纯图标宽与当前净可用宽，按固定优先级
+ * （sys → left → model）及滞回带宽计算三组原子退化状态。
+ */
+export function computeAtomicTopbarState({
+  availWidth = 0,
+  widths,
+  prevState = { left: false, model: false, sys: false },
+  hysteresis = 12,
+} = {}) {
+  const cur = {
+    left: Boolean(prevState?.left),
+    model: Boolean(prevState?.model),
+    sys: Boolean(prevState?.sys),
+  };
+  if (!Number.isFinite(availWidth) || availWidth <= 0 || !widths?.text || !widths?.icon) {
+    return cur;
+  }
+  const h = Number.isFinite(hysteresis) && hysteresis >= 0 ? hysteresis : 12;
+  const { text, icon } = widths;
+  const tLeft = Number.isFinite(text.left) ? Math.max(0, text.left) : 0;
+  const tModel = Number.isFinite(text.model) ? Math.max(0, text.model) : 0;
+  const tSys = Number.isFinite(text.sys) ? Math.max(0, text.sys) : 0;
+  const iLeft = Number.isFinite(icon.left) ? Math.max(0, icon.left) : 0;
+  const iSys = Number.isFinite(icon.sys) ? Math.max(0, icon.sys) : 0;
+
+  // 阶梯 0: 全图文所需宽度
+  const needAllText = tLeft + tModel + tSys;
+  // 阶梯 1: 仅 sys 退化所需宽度
+  const needSysIcon = tLeft + tModel + iSys;
+  // 阶梯 2: sys + left 退化所需宽度
+  const needSysLeftIcon = iLeft + tModel + iSys;
+
+  const sys = cur.sys ? availWidth < needAllText + h : availWidth < needAllText;
+  const left = sys
+    ? (cur.left ? availWidth < needSysIcon + h : availWidth < needSysIcon)
+    : false;
+  const model = left
+    ? (cur.model ? availWidth < needSysLeftIcon + h : availWidth < needSysLeftIcon)
+    : false;
+
+  return { left, model, sys };
+}
+
+function isFlowVisibleElement(el, cs) {
+  if (!el || !cs) return false;
+  if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+  if (cs.position === 'absolute' || cs.position === 'fixed') return false;
+  return true;
+}
+
+function measureHeaderLayoutMetrics(header, groupElSet) {
+  const headerCs = getComputedStyle(header);
+  const paddingLeft = parseFloat(headerCs.paddingLeft) || 0;
+  const paddingRight = parseFloat(headerCs.paddingRight) || 0;
+  const columnGap = parseFloat(headerCs.columnGap || headerCs.gap) || 0;
+
+  let visibleChildCount = 0;
+  let nonGroupWidth = 0;
+  let extraContainerOverhead = 0;
+  let dragRegionMinWidth = 0;
+
+  const groupElList = [...groupElSet];
+  for (const child of header.children || []) {
+    const cs = getComputedStyle(child);
+    if (!isFlowVisibleElement(child, cs)) continue;
+
+    const isDirectGroup = groupElSet.has(child);
+    const containsAnyGroup = !isDirectGroup && groupElList.some((g) => child.contains(g));
+
+    if (isDirectGroup) {
+      visibleChildCount += 1;
+      continue;
+    }
+
+    if (containsAnyGroup) {
+      visibleChildCount += 1;
+      // 包装容器（如右簇外框）内部可能包含 model/sys 组及分隔线：仅累计容器自身内边距、内部真实 gap 与非组兄弟宽度
+      const subPadX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      const subGap = parseFloat(cs.columnGap || cs.gap) || 0;
+      let subVisible = 0;
+      let subNonGroup = 0;
+      for (const sub of child.children || []) {
+        const subCs = getComputedStyle(sub);
+        if (!isFlowVisibleElement(sub, subCs)) continue;
+        if (groupElSet.has(sub) || groupElList.some((g) => sub.contains(g))) {
+          subVisible += 1;
+        } else {
+          const w = Math.ceil(Math.max(sub.offsetWidth || 0, sub.scrollWidth || 0));
+          if (w > 0) {
+            subVisible += 1;
+            subNonGroup += w;
+          }
+        }
+      }
+      extraContainerOverhead += subPadX + subNonGroup + (subVisible > 1 ? subGap * (subVisible - 1) : 0);
+      continue;
+    }
+
+    // 非组直系可见子节点：区分弹性拖动空白区与固定占位控件
+    const flexGrow = parseFloat(cs.flexGrow) || 0;
+    const isDragSpacer = (typeof child.hasAttribute === 'function' && child.hasAttribute('data-tauri-drag-region') && flexGrow > 0)
+      || (flexGrow > 0 && child.childElementCount === 0 && !(child.textContent || '').trim());
+    if (isDragSpacer) {
+      visibleChildCount += 1;
+      const minW = parseFloat(cs.minWidth) || 0;
+      if (minW > dragRegionMinWidth) dragRegionMinWidth = minW;
+      continue;
+    }
+
+    const w = Math.ceil(Math.max(child.offsetWidth || 0, child.scrollWidth || 0));
+    if (w > 0) {
+      visibleChildCount += 1;
+      nonGroupWidth += w;
+    }
+  }
+
+  return {
+    paddingLeft,
+    paddingRight,
+    columnGap,
+    visibleChildCount,
+    nonGroupWidth,
+    extraContainerOverhead,
+    dragRegionMinWidth,
+  };
+}
+
 /**
  * 顶栏三组（左 / 模型 / 系统）协同原子退化 Hook。
  *
@@ -103,15 +267,26 @@ export function useAtomicIconGroup(containerRef, deps = [], options = {}) {
  *   1. 系统组 (`sys`) 优先退化；
  *   2. 仍放不下 → 左侧组 (`left`) 退化；
  *   3. 仍放不下 → 模型组 (`model`) 退化。
- * 每级切换均带滞回缓冲区，杜绝窗口拖拽边界闪烁。
+ *
+ * 性能与防震荡要点（r275）：
+ * - 三组的展开自然宽 / 纯图标宽与非组固定占位缓存在 `widthsRef`，仅首次挂载或 `deps` 变更时重测；
+ * - 纯 resize 回调经 `requestAnimationFrame` 合帧并直接读缓存评估，消除 resize 期同步回流与 WKWebView `1.45` zoom 震荡。
  */
 export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options = {}) {
-  const { hysteresis = 12, gapBudget = 44 } = options;
+  const { hysteresis = 12, minDragReservePx = MIN_TOPBAR_DRAG_RESERVE_PX } = options;
   const [state, setState] = useState({ left: false, model: false, sys: false });
   const stateRef = useRef(state);
   const widthsRef = useRef({
+    measured: false,
     text: { left: 0, model: 0, sys: 0 },
     icon: { left: 0, model: 0, sys: 0 },
+    layoutMetrics: {
+      columnGap: 0,
+      visibleChildCount: 0,
+      nonGroupWidth: 0,
+      extraContainerOverhead: 0,
+      dragRegionMinWidth: 0,
+    },
   });
   stateRef.current = state;
 
@@ -123,7 +298,9 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
     if (!header || !leftEl || !modelEl || !sysEl) return undefined;
 
     const els = { left: leftEl, model: modelEl, sys: sysEl };
+    const groupElSet = new Set([leftEl, modelEl, sysEl]);
     let measuring = false;
+    let rafId = 0;
 
     const measureAll = () => {
       measuring = true;
@@ -132,6 +309,13 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
         model: modelEl.classList.contains('group-icon-only'),
         sys: sysEl.classList.contains('group-icon-only'),
       };
+      const savedFlexShrink = {
+        left: leftEl.style.flexShrink,
+        model: modelEl.style.flexShrink,
+        sys: sysEl.style.flexShrink,
+      };
+      // 测量未压缩自然宽时临时禁止收缩，避免在窄窗挂载时量出被压扁的宽度导致少退化溢出
+      for (const k of ['left', 'model', 'sys']) els[k].style.flexShrink = '0';
       // 1) 图文态宽度
       for (const k of ['left', 'model', 'sys']) els[k].classList.remove('group-icon-only');
       const text = {
@@ -149,50 +333,81 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
       // 3) 同帧恢复，不触发中间绘制
       for (const k of ['left', 'model', 'sys']) {
         els[k].classList.toggle('group-icon-only', saved[k]);
+        els[k].style.flexShrink = savedFlexShrink[k];
       }
+      // 4) 测量非组直系可见子节点占位与真实 gap（基于 DOM 结构，deps 变时刷新）
+      const layoutMetrics = measureHeaderLayoutMetrics(header, groupElSet);
       measuring = false;
-      widthsRef.current = { text, icon };
+      widthsRef.current = { measured: true, text, icon, layoutMetrics };
     };
 
-    const evaluate = () => {
+    const evaluateFromCache = () => {
       if (measuring) return;
-      const avail = header.clientWidth - gapBudget;
-      if (avail <= 0) return;
-      measureAll();
-      const { text, icon } = widthsRef.current;
+      const clientW = header.clientWidth;
+      if (clientW <= 0) return;
+      if (!widthsRef.current.measured) {
+        measureAll();
+      } else {
+        const curState = stateRef.current;
+        const canDegradeFurther = !(curState.left && curState.model && curState.sys);
+        if (canDegradeFurther && header.scrollWidth > clientW + 1) {
+          // 异步子元素（如 ModelSelector / TopbarHitRate / 字体加载）撑宽导致真实溢出时，
+          // 仅刷新一次自然宽缓存并立刻触发更深一档退化，正常无溢出 resize 零重测。
+          measureAll();
+        }
+      }
+      const headerCs = getComputedStyle(header);
+      const paddingLeft = parseFloat(headerCs.paddingLeft) || 0;
+      const paddingRight = parseFloat(headerCs.paddingRight) || 0;
+      const columnGap = parseFloat(headerCs.columnGap || headerCs.gap) || widthsRef.current.layoutMetrics.columnGap;
+      const { visibleChildCount, nonGroupWidth, extraContainerOverhead, dragRegionMinWidth } = widthsRef.current.layoutMetrics;
+
+      const availWidth = computeTopbarAvailableWidth({
+        headerClientWidth: clientW,
+        paddingLeft,
+        paddingRight,
+        columnGap,
+        visibleChildCount,
+        nonGroupWidth,
+        extraContainerOverhead,
+        minDragReservePx,
+        dragRegionMinWidth,
+      });
+      if (availWidth <= 0) return;
+
       const cur = stateRef.current;
+      const next = computeAtomicTopbarState({
+        availWidth,
+        widths: widthsRef.current,
+        prevState: cur,
+        hysteresis,
+      });
 
-      // 阶梯 0: 全图文所需宽度
-      const needAllText = text.left + text.model + text.sys;
-      // 阶梯 1: 仅 sys 退化所需宽度
-      const needSysIcon = text.left + text.model + icon.sys;
-      // 阶梯 2: sys + left 退化所需宽度
-      const needSysLeftIcon = icon.left + text.model + icon.sys;
-
-      const sys = cur.sys ? avail < needAllText + hysteresis : avail < needAllText;
-      const left = sys
-        ? (cur.left ? avail < needSysIcon + hysteresis : avail < needSysIcon)
-        : false;
-      const model = left
-        ? (cur.model ? avail < needSysLeftIcon + hysteresis : avail < needSysLeftIcon)
-        : false;
-
-      if (sys !== cur.sys || left !== cur.left || model !== cur.model) {
-        const next = { left, model, sys };
+      if (next.sys !== cur.sys || next.left !== cur.left || next.model !== cur.model) {
         stateRef.current = next;
         setState(next);
       }
     };
 
-    evaluate();
-    const ro = new ResizeObserver(() => evaluate());
+    // 首次挂载与 deps（字号、会话/模型内容变化）变更时重测自然宽并立即评估
+    measureAll();
+    evaluateFromCache();
+
+    // 纯 resize 仅合帧读缓存评估，严禁在 resize 回调中切换 DOM 类重测导致回流震荡
+    const ro = new ResizeObserver(() => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        evaluateFromCache();
+      });
+    });
     ro.observe(header);
-    ro.observe(leftEl);
-    ro.observe(modelEl);
-    ro.observe(sysEl);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (rafId) cancelAnimationFrame(rafId);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hysteresis, gapBudget, ...deps]);
+  }, [hysteresis, minDragReservePx, ...deps]);
 
   return state;
 }
