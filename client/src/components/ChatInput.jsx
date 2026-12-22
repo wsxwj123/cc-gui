@@ -15,7 +15,7 @@ import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { GoalBar } from './GoalBar.jsx';
 import { SessionMonitorDrawer } from './SessionMonitorDrawer.jsx';
 import { ImageLightbox } from './ImageLightbox.jsx';
-import { AnchoredPopover } from './SessionSelectors.jsx';
+import { AnchoredPopover, ModelSelector } from './SessionSelectors.jsx';
 import { isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp } from '../utils/steerQueue.js';
 import { holdReasonText } from '../utils/backgroundDrain.js';
 import { QUEUE_NOTICE } from '../utils/nativeQueue.js';
@@ -1451,10 +1451,10 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             rows={1}
             className="w-full bg-transparent text-[14px] text-ink placeholder-ink-faint resize-none focus:outline-none font-body leading-relaxed py-1 min-h-[28px] max-h-[200px]"
           />
-          {/* r251:工具行从左到右 [权限模式][思考强度(仅桌面)][附件][旁问](Provider/模型/远程在顶栏,
-              ⋮ 删除)。cgui-composer-tools = container query 容器:窄了权限与思考强度按钮自动藏文字
-              只留图标(桌面窄分屏与手机同一套自适应,见 index.css)。 */}
+          {/* r251/r277:工具行从左到右 [模型(仅桌面)][权限模式][思考强度(仅桌面)][附件][旁问](Provider/分屏/远程在顶栏)。
+              cgui-composer-tools = container query 容器:窄了逐级收窄/隐藏文字只留图标(桌面窄分屏与手机同一套自适应,见 index.css)。 */}
           <div className="cgui-composer-tools flex items-center gap-0.5 mt-1">
+            {!mobileChrome && <ModelSelector compact permKey={permKey} tourAnchor={paneIsActive} drop="up" variant="composer" />}
             <PermissionModeSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />
             {!mobileChrome && <EffortSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />}
             <button

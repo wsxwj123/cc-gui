@@ -1500,7 +1500,6 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
    按语义锚点统一,零 JSX 改动;内部仍各自居中。 */
 :root { --topbar-control-h: 28px; }
 [data-cgui="topbar"] [data-cgui="provider-selector"] > button,
-[data-cgui="topbar"] [data-cgui="model-selector"] > button,
 [data-cgui="topbar"] [data-cgui="effort-selector"] > button,
 [data-cgui="topbar"] [data-cgui="mode-selector"] > button,
 [data-cgui="topbar"] [data-cgui="theme-btn"],
@@ -1877,20 +1876,9 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   }
 }
 
-/* Thinking pulse — 回复头像位 ✻ 的"活着"动效(呼吸,非旋转)。
- * 幅度刻意收小(scale ≤1.08):流式结束时 streaming 气泡会被固化气泡整体替换
- * (React key 变化 → 重挂,无法跨元素 transition),动画始终围绕静止姿态小幅
- * 摆动 + .provider-mark 上的 transition 兜底,任意相位切到静态都不产生跳变。 */
-@keyframes avatarThinkingPulse {
-  0%, 100% { transform: scale(1);    opacity: 1;    }
-  50%      { transform: scale(1.08); opacity: 0.72; }
-}
-.avatar-thinking-spin { animation: avatarThinkingPulse 2s ease-in-out infinite; transform-origin: center; }
-/* 动→静的平滑收尾:类被移除(或重挂为静态)时,残余的 transform/opacity 缓动归位 */
+/* r277: 等待回复时 Provider 头像保持静止，不做缩放呼吸动效。 */
+.avatar-thinking-spin { animation: none; }
 .provider-mark { transition: transform 0.35s ease-out, opacity 0.35s ease-out; }
-@media (prefers-reduced-motion: reduce) {
-  .avatar-thinking-spin { animation: none; }
-}
 /* Safari/WKWebView renders an inline <svg> that has only a viewBox (no width/height
    attrs) at 0×0 — Chrome auto-fills the sized parent, iOS does not. Force the
    provider mark to fill its parent so avatars actually show on mobile. */
@@ -2758,17 +2746,30 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   .mini-spin, .think-live .ti, .entry-live { animation: none; }
 }
 
-/* ── 修正批#1b:composer 工具行自适应(container query) ─────────────
+/* ── 修正批#1b / r277:composer 工具行自适应(container query) ─────────────
  * .cgui-composer-tools 是查询容器(inline-size 包含只影响宽度来源,高度仍由内容撑)。
- * 容器宽 < 400px(窄分屏格 / 手机 / 超大字号缩窄)时权限模式与思考强度两枚按钮
- * 都自动藏文字只留图标 —— 桌面与手机同一套"窄了自动缩"逻辑,无 JS。 */
+ * 窄分屏格 / 手机 / 超大字号缩窄时逐级收窄模型名 → 隐藏权限与思考强度文字 →
+ * 隐藏模型文字 → 隐藏下拉小箭头并紧缩内边距,保证 240px 最小窗格零溢出。 */
 .cgui-composer-tools { container-type: inline-size; }
+@container (max-width: 460px) {
+  .cgui-model-label { max-width: 82px; }
+}
 @container (max-width: 400px) {
   .cgui-perm-label, .cgui-effort-label { display: none; }
+  .cgui-model-label { max-width: 72px; }
 }
-/* 极窄(最小窗格 240px → 工具行约 174px):只藏文字时两枚选择器带箭头仍会溢出;连下拉箭头一起藏掉,只留图标 */
-@container (max-width: 200px) {
+@container (max-width: 280px) {
+  .cgui-model-label { display: none; }
+}
+/* 极窄(最小窗格 240px → 工具行约 174px):连下拉箭头一起藏掉并收紧按钮横向内边距,只留图标不溢出 */
+@container (max-width: 220px) {
   .cgui-composer-tools .ctrl-caret { display: none; }
+  .cgui-composer-tools [data-cgui="model-selector"] > button,
+  .cgui-composer-tools [data-cgui="mode-selector"] > button,
+  .cgui-composer-tools [data-cgui="effort-selector"] > button {
+    padding-left: 4px;
+    padding-right: 4px;
+  }
 }
 
 /* ═══ r158:工具卡统一骨架(ToolCardShell)═══

@@ -11,7 +11,7 @@ export const MIN_OVERLAY_W = 260;
 
 export const MIN_PANEL_WIDTH = 260;
 export const MAX_PANEL_WIDTH = 620;
-export const MAX_PINNED_PANELS = 4;
+export const MAX_PINNED_PANELS = 12;
 
 export const STORAGE_KEY_PINNED_PANELS = 'cgui-pinned-panels';
 export const STORAGE_KEY_PANEL_WIDTHS = 'cgui-panel-widths';
@@ -375,7 +375,7 @@ function isPlainObject(val) {
 
 /**
  * 强校验 cgui-pinned-panels：
- * 仅接受数组 → 按 12 个功能面板白名单 TOOL_PANEL_IDS 过滤（硬排除 settings/未知值）→ 去重 → 截断 ≤ 4。
+ * 仅接受数组 → 按 12 个功能面板白名单 TOOL_PANEL_IDS 过滤（硬排除 settings/未知值）→ 去重 → 最多保留全部 12 项。
  * 异常（非数组）回退 DEFAULT_PINNED_PANELS；合法空数组 [] 原样保留（0 格模式）。
  */
 export function sanitizePinnedPanels(raw) {

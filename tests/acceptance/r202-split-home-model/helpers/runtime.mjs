@@ -131,16 +131,19 @@ export async function sendIn(page, i, text) {
 export const HOME_PLACEHOLDER = '输入消息，开始一个新会话…';
 export const homeBoxIn = (page, i) => panes(page).nth(i).getByPlaceholder(HOME_PLACEHOLDER);
 
-// ───────────────────────── 顶栏模型与聚焦窗格思考强度观测与操作 ─────────────────────────
-const modelBtn = (page) => page.locator('header[data-cgui="topbar"] [data-cgui="model-selector"] button[title^="模型:"]').first();
-// r251 起思考强度选择器随输入框渲染在窗格内:会话输入框只在聚焦窗格带 data-tour="effort-selector";
+// ───────────────────────── 聚焦窗格模型与思考强度观测与操作 ─────────────────────────
+// r277 起模型与思考强度选择器均随输入框渲染在窗格内:会话输入框只在聚焦窗格带 data-tour;
 // 新会话首页只挂载在聚焦空窗格里(未聚焦空窗格是占位提示),其控件没有 data-tour,改按页内 data-cgui="home" 定位。
+const modelBtn = (page) => page.locator(
+  '[data-testid="pane"] [data-cgui="model-selector"][data-tour="model-selector"] button[title^="模型:"], '
+  + '[data-testid="pane"]:has([data-cgui="home"]) [data-cgui="model-selector"] button[title^="模型:"]',
+).first();
 const effortBtn = (page) => page.locator(
   '[data-testid="pane"] [data-cgui="effort-selector"][data-tour="effort-selector"] button[title^="Effort:"], '
   + '[data-testid="pane"]:has([data-cgui="home"]) [data-cgui="effort-selector"] button[title^="Effort:"]',
 ).first();
 
-/** 顶栏当前显示的模型 id(title「模型: <id>」,截掉全角括号「（」及之后)。 */
+/** 当前聚焦窗格输入框显示的模型 id(title「模型: <id>」,截掉全角括号「（」及之后)。 */
 export async function topModel(page) {
   const t = (await modelBtn(page).getAttribute('title')) || '';
   return t.replace(/^模型:\s*/, '').split('（')[0].trim();
@@ -153,13 +156,15 @@ export async function topEffort(page) {
 
 const ALIAS_LABEL = { sonnet: 'Sonnet (alias)', opus: 'Opus (alias)', haiku: 'Haiku (alias)', fable: 'Fable (alias)' };
 
-/** 在顶栏模型选择器里选别名行 alias(sonnet / opus / haiku / fable);选完等顶栏显示该 id。 */
+/** 在当前聚焦窗格输入框模型选择器里选别名行 alias(sonnet / opus / haiku / fable);选完等该窗格显示该 id。 */
 export async function selectModel(page, alias) {
   await modelBtn(page).click();
-  const row = page.getByRole('button').filter({ hasText: ALIAS_LABEL[alias] }).first();
+  const popover = page.locator('.glass-popover').filter({ hasText: '选择模型' }).last();
+  await expect(popover, '点击模型按钮后应弹出「选择模型」菜单').toBeVisible({ timeout: 10_000 });
+  const row = popover.getByRole('button').filter({ hasText: ALIAS_LABEL[alias] }).first();
   await expect(row, `模型列表里应有「${ALIAS_LABEL[alias]}」行`).toBeVisible({ timeout: 10_000 });
   await row.click();
-  await expect.poll(() => topModel(page), { message: `选了 ${alias} 之后顶栏应显示 ${alias}`, timeout: 10_000 }).toBe(alias);
+  await expect.poll(() => topModel(page), { message: `选了 ${alias} 之后聚焦窗格应显示 ${alias}`, timeout: 10_000 }).toBe(alias);
 }
 
 /** 在当前聚焦窗格输入框的思考强度选择器里选档位 name(默认/低/中/高/极高/极限,按开头匹配);选完等该窗格显示该档。 */

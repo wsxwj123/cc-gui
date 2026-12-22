@@ -277,7 +277,7 @@ check('7. equalizeAdjacentPaneWeights 仅均分相邻两屏，第 3+ 屏纹丝�
   assert.deepEqual(equalizeAdjacentPaneWeights([1, 2, 3], -1), [1, 2, 3]);
 });
 
-check('8. cgui-pinned-panels 强校验：排除 settings/未知项、去重、<=4、允许合法 []、异常回退默认 4 格', () => {
+check('8. cgui-pinned-panels 强校验：排除 settings/未知项、去重、支持 0–12 全部固定、允许合法 []、异常回退默认 4 格', () => {
   // 缺失与畸形 JSON/非数组 -> 回退默认 4 格
   assert.deepEqual(readPinnedPanels(makeMemoryStorage()), [...DEFAULT_PINNED_PANELS]);
   assert.deepEqual(readPinnedPanels(makeMemoryStorage({ [STORAGE_KEY_PINNED_PANELS]: '{bad' })), [...DEFAULT_PINNED_PANELS]);
@@ -286,15 +286,19 @@ check('8. cgui-pinned-panels 强校验：排除 settings/未知项、去重、<=
   // 合法 0 格 [] 不得被回退覆盖
   assert.deepEqual(readPinnedPanels(makeMemoryStorage({ [STORAGE_KEY_PINNED_PANELS]: '[]' })), []);
 
-  // 排除 settings / 未知 ID / 非字符串 + 去重 + 截断至 4
+  // 排除 settings / 未知 ID / 非字符串 + 去重，且不再写死 4 格上限（5 项及全部 12 项均完整保留）
   assert.deepEqual(
     sanitizePinnedPanels(['settings', 'files', 'unknown', 123, 'files', 'term', 'changes', 'usage', 'mcp']),
-    ['files', 'term', 'changes', 'usage'],
+    ['files', 'term', 'changes', 'usage', 'mcp'],
+  );
+  assert.deepEqual(
+    sanitizePinnedPanels([...TOOL_PANEL_IDS, 'settings', 'files']),
+    [...TOOL_PANEL_IDS],
   );
 
   const st = makeMemoryStorage();
-  writePinnedPanels(['term', 'settings', 'term', 'changes'], st);
-  assert.deepEqual(readPinnedPanels(st), ['term', 'changes']);
+  writePinnedPanels(['term', 'settings', 'term', 'changes', 'files', 'mcp', 'usage'], st);
+  assert.deepEqual(readPinnedPanels(st), ['term', 'changes', 'files', 'mcp', 'usage']);
 });
 
 check('9. cgui-panel-widths 强校验：防原型污染、白名单、clamp [260, 620] 与首次回落旧键', () => {

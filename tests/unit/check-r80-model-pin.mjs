@@ -19,6 +19,7 @@ import { resolveHistModel, resolveSelectorModel } from '../../client/src/utils/r
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const app = readFileSync(join(root, 'client/src/App.jsx'), 'utf8');
+const chatInput = readFileSync(join(root, 'client/src/components/ChatInput.jsx'), 'utf8');
 const steer = readFileSync(join(root, 'client/src/utils/steerQueue.js'), 'utf8');
 const sidebar = readFileSync(join(root, 'client/src/components/UnifiedSidebar.jsx'), 'utf8');
 
@@ -108,11 +109,11 @@ check('T2a 模型选择器不再绑 Home 恒 null 的那个键', () => {
   assert.ok(!/<ModelSelector[^>]*permKey=\{headerPermKey\}/.test(app),
     'ModelSelector 仍绑 headerPermKey → Home 时 setModelFor(null,…) 零落盘');
 });
-check('T2b 模型选择器 Home 分支指向待发草稿键 HOME_DRAFT_KEY', () => {
-  assert.match(app, /headerModelKey\s*=\s*headerPane\s*\?\s*headerPermKey\s*:\s*HOME_DRAFT_KEY/,
-    '缺 headerModelKey:Home 的模型选择没有落盘键');
-  assert.match(app, /<ModelSelector[^>]*permKey=\{headerModelKey\}/,
-    'ModelSelector 未绑 headerModelKey');
+check('T2b 首页输入框模型选择器指向待发草稿键 HOME_DRAFT_KEY,会话输入框绑定各自窗格 permKey', () => {
+  assert.match(app, /<ModelSelector[^>]*permKey=\{HOME_DRAFT_KEY\}/,
+    '首页输入框 ModelSelector 未绑 HOME_DRAFT_KEY');
+  assert.match(chatInput, /<ModelSelector[^>]*permKey=\{permKey\}/,
+    '会话输入框 ModelSelector 未绑窗格 permKey');
 });
 check('T2f 力度选择器随输入框迁回后,Home 那颗不绑会话键(Home 力度写全局,不许改成一次性 pin)', () => {
   // 版式调整:顶栏不再放力度/权限;Home 输入框并排渲染 PermissionModeSelector + EffortSelector(drop="up"),

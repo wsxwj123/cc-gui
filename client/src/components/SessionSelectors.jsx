@@ -462,11 +462,92 @@ export function ProviderSwitchList({ onSwitched }) {
   );
 }
 
+// r277: 共享模型目录与当前 Provider 选择状态加载器。
+// ModelSelector 迁入每个会话/首页输入框后，多屏会同时挂载多个实例，而空项目态也可能暂未挂载。
+// 由本共享加载器负责单飞去重 + 订阅广播，ProviderSwitcher 与所有 ModelSelector 共用同一份请求与缓存，
+// 既避免多屏重复刷 /api/model，又确保任何状态下顶栏 Provider 显示名与全局模型目录都第一时间就绪。
+const _modelCatalogState = { provider: '', curProv: null, hasSelection: false, loaded: false };
+const _modelCatalogListeners = new Set();
+let _modelCatalogInflight = null;
+let _modelCatalogListening = false;
+
+function _emitModelCatalog() {
+  const snap = {
+    provider: _modelCatalogState.provider,
+    curProv: _modelCatalogState.curProv,
+    hasSelection: _modelCatalogState.hasSelection,
+  };
+  for (const fn of _modelCatalogListeners) {
+    try { fn(snap); } catch {}
+  }
+}
+
+function _patchModelCatalog(partial) {
+  Object.assign(_modelCatalogState, partial);
+  _emitModelCatalog();
+}
+
+export function loadModelCatalog(force = false) {
+  if (!force && _modelCatalogInflight) return _modelCatalogInflight;
+  if (!force && _modelCatalogState.loaded) return Promise.resolve(_modelCatalogState);
+  const job = (async () => {
+    const pModel = fetch('/api/model').then((r) => r.json()).then((data) => {
+      const prov = data.provider || '';
+      _modelCatalogState.provider = prov;
+      useStore.setState({ providerName: prov });
+      if (data.model) useStore.setState({ currentModel: data.model });
+      if (Array.isArray(data.available)) useStore.setState({ availableModels: data.available });
+      try {
+        if (!localStorage.getItem('cgui-effort') && data.defaultEffort) useStore.setState({ effort: data.defaultEffort });
+        useStore.setState({ defaultEffort: data.defaultEffort || '' });
+      } catch {}
+      _emitModelCatalog();
+      if (prov && !useStore.getState().fetchedByProvider[prov]) {
+        fetch('/api/provider/fetch-models', { method: 'POST' })
+          .then((r) => r.json())
+          .then((d) => { useStore.getState().setFetchedModels(prov, Array.isArray(d.models) ? d.models : []); })
+          .catch(() => {});
+      }
+    }).catch(() => {});
+
+    const pProv = Promise.all([
+      fetchProviderList().catch(() => ({})),
+      fetch('/api/provider-models').then((r) => r.json()).catch(() => ({})),
+    ]).then(([d, pm]) => {
+      const cur = resolveCurrentProvider(d || {});
+      const selections = (pm && typeof pm.selections === 'object' && pm.selections) || {};
+      _modelCatalogState.curProv = cur;
+      _modelCatalogState.hasSelection = !!(cur?.selectionKey && Array.isArray(selections[cur.selectionKey]) && selections[cur.selectionKey].length);
+      _emitModelCatalog();
+    }).catch(() => {});
+
+    await Promise.all([pModel, pProv]);
+    _modelCatalogState.loaded = true;
+    return _modelCatalogState;
+  })().finally(() => {
+    if (_modelCatalogInflight === job) _modelCatalogInflight = null;
+  });
+  _modelCatalogInflight = job;
+  return job;
+}
+
+function _ensureProviderChangeBridge() {
+  if (_modelCatalogListening || typeof window === 'undefined') return;
+  _modelCatalogListening = true;
+  window.addEventListener('cgui:provider-change', () => {
+    loadModelCatalog(true);
+  });
+}
+
+function formatComposerModelLabel(model) {
+  if (!model) return '';
+  return (model.replace(/\[.*?\]/g, '').replace(/-\d{8}$/, '').trim()) || model;
+}
+
 // 修正批#1b:Provider 独立按钮(顶栏,与模型分开)。弹层复用 ProviderSwitchList
 // (切换真调 /api/provider/switch);`cgui:open-provider` 事件(错误回合"检查
 // Provider 设置"按钮)指向本弹层 —— 顶栏单实例,respondOpenProvider 恒开。
-// provider 显示名由 ModelSelector 的 /api/model 加载写进 store(providerName),
-// 这里只读,不重复请求。弹层走 AnchoredPopover(portal 顶层+夹紧)。
+// 挂载时触发共享 loadModelCatalog 确保无输入框空态下也能拉齐 providerName 与可用模型。
 export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respondOpenProvider = false, drop = 'down' }) {
   const providerHint = useStore((s) => s.currentProvider?.providerHint || 'anthropic');
   const provider = useStore((s) => s.providerName || '');
@@ -474,6 +555,11 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
   const wrapRef = useRef(null);
   const quotaLow = useProviderQuotaLow();
   const label = provider || (providerHint === 'anthropic' ? 'Anthropic' : providerHint);
+
+  useEffect(() => {
+    _ensureProviderChangeBridge();
+    loadModelCatalog(false);
+  }, []);
 
   useEffect(() => {
     if (!respondOpenProvider) return;
@@ -508,8 +594,8 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
   );
 }
 
-// 修正批#1b:模型 chip(顶栏,作用于活跃窗格的会话;Provider 为独立按钮,本弹层只管模型)。
-export function ModelSelector({ compact = false, permKey = null, tourAnchor = false, drop = 'down' }) {
+// 修正批#1b / r277: 模型选择器（桌面迁入每个会话与首页输入框工具行左侧，与权限/思考强度同款无框轻量样式）。
+export function ModelSelector({ compact = false, permKey = null, tourAnchor = false, drop = 'down', variant = 'default' }) {
   const availableModels = useStore((s) => s.availableModels);
   const customModels = useStore((s) => s.customModels);
   const providerHint = useStore((s) => s.currentProvider?.providerHint || 'anthropic');
@@ -521,7 +607,14 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
   const setModel = (id) => useStore.getState().setModelFor(permKey, id);
   const [open, setOpen] = useState(false);
   const [customInput, setCustomInput] = useState('');
-  const [provider, setProvider] = useState('');
+  const [catalog, setCatalog] = useState(() => ({
+    provider: _modelCatalogState.provider,
+    curProv: _modelCatalogState.curProv,
+    hasSelection: _modelCatalogState.hasSelection,
+  }));
+  const provider = catalog.provider;
+  const curProv = catalog.curProv;
+  const hasSelection = catalog.hasSelection;
   const [fetchNote, setFetchNote] = useState('');
   const [fetching, setFetching] = useState(false);
   const [query, setQuery] = useState('');
@@ -530,14 +623,6 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
   // survives closing/reopening the picker — instead of vanishing with this
   // component's local state every time it unmounts.
   const fetched = useStore((s) => s.fetchedByProvider[provider]) || EMPTY_ARRAY;
-  // r125:当前激活的 provider 是哪一类、勾选结果写回哪里。
-  //  kind='custom'  → custom-providers.json 里的那条(含 id/models 白名单),写回 PUT /api/custom-providers/:id;
-  //  kind='official' → 内置官方,写回 PUT /api/provider-models/builtin-official;
-  //  kind='claude'|'openai' → cc-switch 导入项,写回 PUT /api/provider-models/<其 id>。
-  // selectionKey = provider-models.json 里的键(自定义为 null);hasSelection = 该键下有选择
-  // (有 → 下拉只显示选择,不再并入实时目录;没有 → 与今天一致,全部显示)。
-  const [curProv, setCurProv] = useState(null);
-  const [hasSelection, setHasSelection] = useState(false);
   const [pickCandidates, setPickCandidates] = useState(null);
   // 打开弹窗时的初始勾选集(自定义 = 白名单全部含手填;官方 / 导入 = 打开前下拉正在显示的 ∩ 目录)。
   const [pickExisting, setPickExisting] = useState(EMPTY_ARRAY);
@@ -595,7 +680,7 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
         });
         const d = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(d.error || '保存失败');
-        setCurProv({ ...prov, models: nextModels });
+        _patchModelCatalog({ curProv: { ...prov, models: nextModels } });
         setFetchNote(`已更新模型列表：${nextModels.length} 个`);
         window.dispatchEvent(new CustomEvent('cgui:provider-change'));
       } catch (e) { setFetchNote('保存失败：' + e.message); }
@@ -612,63 +697,26 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || '保存失败');
-      setHasSelection(true);
+      _patchModelCatalog({ hasSelection: true });
       setFetchNote(`已更新模型列表：${selection.length} 个`);
       window.dispatchEvent(new CustomEvent('cgui:provider-change'));
     } catch (e) { setFetchNote('保存失败：' + e.message); }
   };
 
   useEffect(() => {
-    let cancelled = false;
-    const load = () => {
-      fetch('/api/model').then(r => r.json()).then(data => {
-        if (cancelled) return;
-        const prov = data.provider || '';
-        setProvider(prov);
-        // Provider 独立按钮(ProviderSwitcher)只读 store,不重复请求 /api/model。
-        useStore.setState({ providerName: prov });
-        // Seed the GLOBAL default only (never a per-session override) — this is
-        // the resolved settings.json default, used as fallback for sessions
-        // without an explicit pick.
-        if (data.model) useStore.setState({ currentModel: data.model });
-        if (Array.isArray(data.available)) useStore.setState({ availableModels: data.available });
-        // effort 显示:用户没在 GUI 显式选过(localStorage 空)时,用 settings.json 的默认
-        // 思考强度(CLAUDE_CODE_EFFORT_LEVEL)显示,免得"settings 设了 high 却显示默认"
-        // (实际对话已是 high:GUI 不传 --effort → CLI 读 settings;这里只让显示一致)。
-        try {
-          if (!localStorage.getItem('cgui-effort') && data.defaultEffort) useStore.setState({ effort: data.defaultEffort });
-          // 供 EffortSelector"默认"档显示真实落点(跟随全局 or 模型自适应),文案不再撒谎。
-          useStore.setState({ defaultEffort: data.defaultEffort || '' });
-        } catch {}
-        // Auto-load the live catalogue once per provider so the latest models
-        // (e.g. Opus 4.8) show up without a manual "拉取最新" click — and persist
-        // in the store so they don't disappear when the picker is reopened.
-        if (prov && !useStore.getState().fetchedByProvider[prov]) {
-          fetch('/api/provider/fetch-models', { method: 'POST' })
-            .then((r) => r.json())
-            .then((d) => { if (!cancelled) useStore.getState().setFetchedModels(prov, Array.isArray(d.models) ? d.models : []); })
-            .catch(() => {});
-        }
-      }).catch(() => {});
-      // r125:当前 provider 是哪一类(自定义 / 官方 / 导入)+ 它在模型选择存储里有没有选择。
-      // 自定义 → 列表只显白名单;官方 / 导入 → 有选择只显选择,没有则并入实时目录(与今天一致)。
-      Promise.all([
-        fetchProviderList().catch(() => ({})),
-        fetch('/api/provider-models').then((r) => r.json()).catch(() => ({})),
-      ]).then(([d, pm]) => {
-        if (cancelled) return;
-        const cur = resolveCurrentProvider(d || {});
-        const selections = (pm && typeof pm.selections === 'object' && pm.selections) || {};
-        setCurProv(cur);
-        setHasSelection(!!(cur?.selectionKey && Array.isArray(selections[cur.selectionKey]) && selections[cur.selectionKey].length));
-      }).catch(() => {});
-    };
-    load();
-    const onProviderChange = () => load();
-    window.addEventListener('cgui:provider-change', onProviderChange);
+    _ensureProviderChangeBridge();
+    const onSnap = (snap) => setCatalog(snap);
+    _modelCatalogListeners.add(onSnap);
+    if (_modelCatalogState.loaded) {
+      setCatalog({
+        provider: _modelCatalogState.provider,
+        curProv: _modelCatalogState.curProv,
+        hasSelection: _modelCatalogState.hasSelection,
+      });
+    }
+    loadModelCatalog(false);
     return () => {
-      cancelled = true;
-      window.removeEventListener('cgui:provider-change', onProviderChange);
+      _modelCatalogListeners.delete(onSnap);
     };
   }, []);
 
@@ -733,21 +781,37 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
 
   if (!currentModel) return null;
 
+  const isComposer = variant === 'composer';
+  const composerLabel = isComposer ? formatComposerModelLabel(currentModel) : '';
+
   return (
-    <div ref={wrapRef} className="relative" data-cgui="model-selector" data-tour={tourAnchor ? 'model-selector' : undefined}>
-      <button onClick={() => setOpen(!open)}
-        className={`flex items-center gap-1 px-2 py-1 rounded-md hover:bg-canvas-deep transition-colors ${compact ? '' : 'px-2.5'}`}
+    <div ref={wrapRef} className="relative min-w-0" data-cgui="model-selector" data-tour={tourAnchor ? 'model-selector' : undefined}>
+      <button type="button" onClick={() => setOpen(!open)}
+        className={isComposer
+          ? 'flex items-center gap-1 px-2 py-1 rounded-md hover:bg-black/5 transition-colors min-w-0 max-w-full'
+          : `flex items-center gap-1 px-2 py-1 rounded-md hover:bg-canvas-deep transition-colors ${compact ? '' : 'px-2.5'}`}
         title={`模型: ${currentModel}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''}`}>
         <Cpu size={12} className="text-ink-muted shrink-0" />
-        <span className="ctrl-label inline-flex items-center gap-1 max-w-[120px] overflow-hidden">
-          <ModelBadge model={currentModel} compact={compact} />
-          {/* The vendor tag is redundant with the Claude model badge when on the
-              official Anthropic endpoint — only show it for relays (DeepSeek/MiMo/
-              OpenRouter) where it warns that aliases may be redirected. */}
-          {provider && provider !== 'Anthropic' && !compact && (
-            <span className="text-[9px] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">{provider}</span>
-          )}
-        </span>
+        {isComposer ? (
+          <>
+            <span className="ctrl-label cgui-model-label text-[11px] font-body text-ink-soft whitespace-nowrap truncate max-w-[132px]">
+              {composerLabel}
+            </span>
+            {has1m && (
+              <span className="ctrl-label cgui-model-label text-[9.5px] font-mono text-accent/80 shrink-0">1M</span>
+            )}
+          </>
+        ) : (
+          <span className="ctrl-label inline-flex items-center gap-1 max-w-[120px] overflow-hidden">
+            <ModelBadge model={currentModel} compact={compact} />
+            {/* The vendor tag is redundant with the Claude model badge when on the
+                official Anthropic endpoint — only show it for relays (DeepSeek/MiMo/
+                OpenRouter) where it warns that aliases may be redirected. */}
+            {provider && provider !== 'Anthropic' && !compact && (
+              <span className="text-[9px] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">{provider}</span>
+            )}
+          </span>
+        )}
         <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {/* 审计批挂账:sticky 头改壳层 flex 列三段 —— AnchoredPopover 带 animate-glass-rise
