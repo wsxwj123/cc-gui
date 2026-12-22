@@ -1,0 +1,21 @@
+/* 夏日云海 · 手绘绘本 — 可访问性与实体底色守卫 */
+body[data-cgui-ghibli-sky] .glass-popover {
+  background: #ffffff !important;
+  color: #2e251f !important;
+  border: 2px solid #4a3b32 !important;
+}
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] .glass-popover,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] .glass-popover {
+  background: #202a42 !important;
+  color: #fdf4e3 !important;
+  border: 2px solid #f4a24a !important;
+}
+body[data-cgui-ghibli-sky] pre { background-color: #f0f6ec; }
+body[data-cgui-ghibli-sky] code { background-color: #e4efe0; }
+body[data-cgui-ghibli-sky] pre code { background-color: transparent; }
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] pre,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] pre { background-color: #131a2b; }
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] code,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] code { background-color: #1e2842; }
+:root[data-theme="dark"] body[data-cgui-ghibli-sky] pre code,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-ghibli-sky] pre code { background-color: transparent; }

@@ -1,0 +1,21 @@
+/* 玄墨金漆 — 可访问性与实体底色守卫 */
+body[data-cgui-black-myth] .glass-popover {
+  background: #fbf8f1 !important;
+  color: #1d1814 !important;
+  border: 1px solid #b58a34 !important;
+}
+:root[data-theme="dark"] body[data-cgui-black-myth] .glass-popover,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-black-myth] .glass-popover {
+  background: #181410 !important;
+  color: #f4ebd8 !important;
+  border: 1px solid #b58932 !important;
+}
+body[data-cgui-black-myth] pre { background-color: #ece4d4; }
+body[data-cgui-black-myth] code { background-color: #e4d9c4; }
+body[data-cgui-black-myth] pre code { background-color: transparent; }
+:root[data-theme="dark"] body[data-cgui-black-myth] pre,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-black-myth] pre { background-color: #14110e; }
+:root[data-theme="dark"] body[data-cgui-black-myth] code,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-black-myth] code { background-color: #1f1a15; }
+:root[data-theme="dark"] body[data-cgui-black-myth] pre code,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-black-myth] pre code { background-color: transparent; }

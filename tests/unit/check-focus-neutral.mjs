@@ -57,12 +57,14 @@ import { readFileSync } from 'node:fs';
     /@layer base\s*\{[\s\S]*?:focus-visible\s*\{[\s\S]*?outline:\s*2px solid var\(--color-accent\);[\s\S]*?\}[\s\S]*?\}/,
     't3: index.css 全局 :focus-visible 须包在 @layer base 内',
   );
-  const whale = readFileSync(new URL('../../client/src/builtin-skins/whale-song/skin.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-  assert.doesNotMatch(
-    whale,
-    /body\[data-cgui-whale-song\]\s+:focus-visible\s*\{/,
-    't3: whale-song 不得用裸 :focus-visible 覆盖 textarea/input',
-  );
+  for (const slug of ['grand-line', 'nerv-eva', 'black-myth', 'ghibli-sky', 'manga-pop']) {
+    const skinCss = readFileSync(new URL(`../../client/src/builtin-skins/${slug}/skin.css`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+    assert.doesNotMatch(
+      skinCss,
+      new RegExp(`body\\[data-cgui-${slug}\\]\\s+:focus-visible\\s*\\{`),
+      `t3: 内置皮肤 ${slug} 不得用裸 :focus-visible 覆盖 textarea/input`,
+    );
+  }
 }
 
 console.log('check-focus-neutral: all passed');

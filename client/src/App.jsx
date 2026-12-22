@@ -1221,7 +1221,7 @@ function TopbarWorkspacePicker() {
         aria-haspopup="listbox"
         aria-expanded={open}
         title={selectedProject ? `切换工作区：${formatPath(selectedProject.path)}` : '选择工作区'}
-        className="h-7 px-2 py-1 rounded-md border border-canvas-deep/70 bg-canvas/70 hover:bg-canvas-warm text-[11px] font-mono text-ink flex items-center gap-1.5 min-w-0 transition-colors"
+        className="h-7 px-2 py-1 rounded-md hover:bg-black/5 text-[11px] font-mono text-ink flex items-center gap-1.5 min-w-0 transition-colors"
       >
         <FolderOpen size={13} className="text-ink-muted shrink-0" />
         <span className="ctrl-label truncate max-w-[128px]">{label}</span>
@@ -2771,7 +2771,7 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
             {attachmentError}
           </div>
         )}
-        <div className="w-full relative rounded-lg border border-canvas-deep/70 bg-canvas-warm/60 transition-colors focus-within:border-accent/45">
+        <div className="cgui-home-composer w-full relative rounded-lg border border-canvas-deep/70 bg-canvas-warm/60 transition-colors focus-within:border-accent/45">
           <input
             ref={homeFileInputRef}
             type="file"

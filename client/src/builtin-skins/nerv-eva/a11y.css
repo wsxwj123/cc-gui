@@ -1,0 +1,21 @@
+/* 初号机 · MAGI 指挥台 — 可访问性与实体底色守卫 */
+body[data-cgui-nerv-eva] .glass-popover {
+  background: #ffffff !important;
+  color: #1a1326 !important;
+  border: 1.5px solid #6d28d9 !important;
+}
+:root[data-theme="dark"] body[data-cgui-nerv-eva] .glass-popover,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-nerv-eva] .glass-popover {
+  background: #171124 !important;
+  color: #f4eeff !important;
+  border: 1.5px solid #ff6b00 !important;
+}
+body[data-cgui-nerv-eva] pre { background-color: #ebe6f4; }
+body[data-cgui-nerv-eva] code { background-color: #dfd7ee; }
+body[data-cgui-nerv-eva] pre code { background-color: transparent; }
+:root[data-theme="dark"] body[data-cgui-nerv-eva] pre,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-nerv-eva] pre { background-color: #110d1b; }
+:root[data-theme="dark"] body[data-cgui-nerv-eva] code,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-nerv-eva] code { background-color: #1b142b; }
+:root[data-theme="dark"] body[data-cgui-nerv-eva] pre code,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-nerv-eva] pre code { background-color: transparent; }

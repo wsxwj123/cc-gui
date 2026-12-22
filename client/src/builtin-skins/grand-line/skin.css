@@ -1,0 +1,144 @@
+/* 伟大航路 · 航海令（T2 内置皮肤）
+ * 作用域：body[data-cgui-grand-line]；卸载删属性即 100% 恢复默认。 */
+body[data-cgui-grand-line] {
+  --gl-gold: #c88d22;
+  --gl-gold-bright: #e8af3c;
+  --gl-wood: #2e1e15;
+  --gl-wood-bar: #251710;
+  --gl-map-line: rgba(138, 100, 45, 0.13);
+  --gl-map-glow: rgba(212, 155, 42, 0.20);
+}
+:root[data-theme="dark"] body[data-cgui-grand-line],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-grand-line] {
+  --gl-gold: #e8af3c;
+  --gl-gold-bright: #f4c661;
+  --gl-wood: #1a1412;
+  --gl-wood-bar: #14100e;
+  --gl-map-line: rgba(212, 155, 42, 0.08);
+  --gl-map-glow: rgba(212, 155, 42, 0.11);
+}
+
+/* 航海羊皮经纬海图主背景 */
+body[data-cgui-grand-line] #root {
+  background-color: var(--color-canvas);
+  background-image:
+    linear-gradient(to right, var(--gl-map-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--gl-map-line) 1px, transparent 1px),
+    radial-gradient(ellipse at 25% 15%, var(--gl-map-glow), transparent 64%);
+  background-size: 52px 52px, 52px 52px, 100% 100%;
+}
+
+/* 深胡桃木船板顶栏 + 红金旗帜底边 */
+body[data-cgui-grand-line] [data-cgui="topbar"],
+body[data-cgui-grand-line] [data-cgui="topbar-mobile"] {
+  background: var(--gl-wood-bar) !important;
+  color: #f7ebd2;
+  border-bottom: 2px solid var(--gl-gold);
+  position: relative;
+}
+body[data-cgui-grand-line] [data-cgui="topbar"]::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -4px;
+  height: 2px;
+  background: repeating-linear-gradient(90deg, var(--gl-gold-bright) 0 18px, #b8291e 18px 36px, #251710 36px 40px);
+  pointer-events: none;
+}
+body[data-cgui-grand-line] [data-cgui="topbar"] button,
+body[data-cgui-grand-line] [data-cgui="topbar"] span {
+  color: #edd9b4;
+}
+body[data-cgui-grand-line] [data-cgui="topbar"] button:hover {
+  background: rgba(232, 175, 60, 0.16);
+  color: #fff8eb;
+}
+
+/* 胡桃木船舱侧栏 */
+body[data-cgui-grand-line] [data-cgui="sidebar"] {
+  background: var(--gl-wood) !important;
+  color: #f5e6c8;
+  border-right: 1px solid rgba(200, 141, 34, 0.35);
+}
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="sidebar-search"] {
+  background: rgba(18, 11, 8, 0.55);
+  border-color: rgba(200, 141, 34, 0.35);
+  color: #f7ebd2;
+}
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="panel-dock"] button {
+  background: rgba(60, 40, 28, 0.85);
+  border: 1px solid rgba(200, 141, 34, 0.32);
+  color: #edd9b4;
+  border-radius: 8px;
+  transition: transform 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="panel-dock"] button:hover {
+  transform: translateY(-1px);
+  border-color: var(--gl-gold-bright);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
+}
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"] {
+  background: #b8291e;
+  border-color: var(--gl-gold-bright);
+  color: #fff8eb;
+}
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="project-row"],
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="session-row"],
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="settings-btn"] {
+  color: #e6d2ae;
+}
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="session-row"]:hover {
+  background: rgba(232, 175, 60, 0.14);
+}
+body[data-cgui-grand-line] [data-cgui="sidebar"] [data-cgui="session-row"].active {
+  background: rgba(232, 175, 60, 0.22);
+  color: #fff7e6;
+}
+
+/* 消息与悬赏令双线输入框 */
+body[data-cgui-grand-line] [data-cgui="message-list"] {
+  background: transparent !important;
+}
+body[data-cgui-grand-line] [data-cgui="message-user"] {
+  background: #ead9b7;
+  border: 1.5px solid #b59560;
+  box-shadow: 0 2px 0 rgba(44, 29, 20, 0.14);
+}
+:root[data-theme="dark"] body[data-cgui-grand-line] [data-cgui="message-user"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-grand-line] [data-cgui="message-user"] {
+  background: #242d3e;
+  border: 1px solid #4d3e28;
+}
+body[data-cgui-grand-line] [data-cgui="composer"] {
+  background: #fcf5e8;
+  border: 2px solid #8e6b38;
+  border-radius: 10px;
+  outline: 1px dashed rgba(184, 41, 30, 0.42);
+  outline-offset: -5px;
+  box-shadow: 0 6px 20px -10px rgba(44, 29, 20, 0.32);
+}
+:root[data-theme="dark"] body[data-cgui-grand-line] [data-cgui="composer"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-grand-line] [data-cgui="composer"] {
+  background: #1a2230;
+  border: 1.5px solid #c88d22;
+  outline-color: rgba(232, 175, 60, 0.35);
+}
+body[data-cgui-grand-line] [data-cgui="send-btn"] {
+  background: #b8291e;
+  border: 1px solid var(--gl-gold-bright);
+  box-shadow: 0 2px 10px rgba(184, 41, 30, 0.36);
+}
+body[data-cgui-grand-line] [data-cgui="home-greeting"] {
+  font-family: Georgia, "Songti SC", serif;
+  letter-spacing: 0.03em;
+}
+
+/* 粒子特效层 */
+.cgui-gl-fx-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+  overflow: hidden;
+}

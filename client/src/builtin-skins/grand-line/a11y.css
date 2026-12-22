@@ -1,0 +1,33 @@
+/* 伟大航路 · 可访问性与代码块实体底色守卫 */
+body[data-cgui-grand-line] .glass-popover {
+  background: #fbf3e2 !important;
+  color: #2a1b12 !important;
+  border: 1px solid #8e6b38 !important;
+}
+:root[data-theme="dark"] body[data-cgui-grand-line] .glass-popover,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-grand-line] .glass-popover {
+  background: #1a2230 !important;
+  color: #f4e9d4 !important;
+  border: 1px solid #9e7328 !important;
+}
+body[data-cgui-grand-line] pre {
+  background-color: #efe2c6;
+}
+body[data-cgui-grand-line] code {
+  background-color: #e6d5b2;
+}
+body[data-cgui-grand-line] pre code {
+  background-color: transparent;
+}
+:root[data-theme="dark"] body[data-cgui-grand-line] pre,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-grand-line] pre {
+  background-color: #0e141e;
+}
+:root[data-theme="dark"] body[data-cgui-grand-line] code,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-grand-line] code {
+  background-color: #182132;
+}
+:root[data-theme="dark"] body[data-cgui-grand-line] pre code,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-grand-line] pre code {
+  background-color: transparent;
+}

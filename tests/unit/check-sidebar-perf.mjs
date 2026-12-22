@@ -75,8 +75,8 @@ const S = (over = {}) => ({ sessionId: 's1', firstPrompt: 'hi', archived: false,
   for (const brand of ["name: 'Claude'", "name: 'OpenCode'", "name: 'GitHub'", "name: '微信'"]) {
     assert.ok(!fam.includes(brand), `t4: 展示名不得用商标 ${brand}`);
   }
-  for (const id of ["id: 'claude'", "id: 'opencode'", "id: 'github'", "id: 'wechat'"]) {
-    assert.ok(fam.includes(id), `t4: id 必须保留 ${id}(持久化与皮肤 base 依赖)`);
+  for (const id of ["id: 'claude'", "id: 'opencode'", "id: 'wechat'"]) {
+    assert.ok(fam.includes(id), `t4: 保留主题家族的 id 必须稳定 ${id}(持久化与皮肤 base 依赖)`);
   }
 }
 

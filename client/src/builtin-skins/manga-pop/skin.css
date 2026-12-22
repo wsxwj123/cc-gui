@@ -1,0 +1,121 @@
+/* 热血漫画 · 黑墨网点（T2 内置皮肤）
+ * 作用域：body[data-cgui-manga-pop]；卸载删属性即 100% 恢复默认。 */
+body[data-cgui-manga-pop] {
+  --mg-ink: #111111;
+  --mg-pop: #ffe135;
+  --mg-dot: rgba(17, 17, 17, 0.12);
+  --mg-offset: #111111;
+}
+:root[data-theme="dark"] body[data-cgui-manga-pop],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-manga-pop] {
+  --mg-ink: #ffffff;
+  --mg-pop: #00f5d4;
+  --mg-dot: rgba(255, 255, 255, 0.11);
+  --mg-offset: #ff2e63;
+}
+
+/* 经典漫画网点底纹 */
+body[data-cgui-manga-pop] #root {
+  background-color: var(--color-canvas);
+  background-image: radial-gradient(var(--mg-dot) 1.2px, transparent 1.2px);
+  background-size: 11px 11px;
+}
+
+/* 纯黑粗框顶栏 */
+body[data-cgui-manga-pop] [data-cgui="topbar"],
+body[data-cgui-manga-pop] [data-cgui="topbar-mobile"] {
+  background: #111111 !important;
+  color: #ffe135;
+  border-bottom: 2.5px solid #111111;
+}
+:root[data-theme="dark"] body[data-cgui-manga-pop] [data-cgui="topbar"],
+:root[data-theme="dark"] body[data-cgui-manga-pop] [data-cgui="topbar-mobile"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-manga-pop] [data-cgui="topbar"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-manga-pop] [data-cgui="topbar-mobile"] {
+  background: #09090b !important;
+  border-bottom: 2px solid #ffffff;
+}
+body[data-cgui-manga-pop] [data-cgui="topbar"] button,
+body[data-cgui-manga-pop] [data-cgui="topbar"] span {
+  color: #ffffff;
+}
+body[data-cgui-manga-pop] [data-cgui="topbar"] button:hover {
+  background: rgba(255, 225, 53, 0.24);
+  color: #ffe135;
+}
+
+/* 分镜粗框侧栏与弹跳硬阴影按钮 */
+body[data-cgui-manga-pop] [data-cgui="sidebar"] {
+  border-right: 2.5px solid var(--mg-ink);
+}
+body[data-cgui-manga-pop] [data-cgui="sidebar"] [data-cgui="panel-dock"] button {
+  border: 2px solid var(--mg-ink);
+  border-radius: 4px;
+  box-shadow: 2.5px 2.5px 0 var(--mg-offset);
+  transition: transform 90ms ease, box-shadow 90ms ease;
+}
+body[data-cgui-manga-pop] [data-cgui="sidebar"] [data-cgui="panel-dock"] button:hover {
+  transform: translate(-1.5px, -1.5px);
+  box-shadow: 4px 4px 0 var(--mg-offset);
+}
+body[data-cgui-manga-pop] [data-cgui="sidebar"] [data-cgui="panel-dock"] button:active {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 var(--mg-offset);
+}
+body[data-cgui-manga-pop] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"] {
+  background: #e62e2d;
+  color: #ffffff;
+  font-weight: 800;
+}
+:root[data-theme="dark"] body[data-cgui-manga-pop] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"],
+:root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-manga-pop] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"] {
+  background: #00f5d4;
+  color: #101012;
+}
+
+/* 消息气泡与漫画分镜输入框 */
+body[data-cgui-manga-pop] [data-cgui="message-list"] {
+  background: transparent !important;
+}
+body[data-cgui-manga-pop] [data-cgui="message-user"] {
+  border: 2px solid var(--mg-ink);
+  border-radius: 4px;
+  box-shadow: 3px 3px 0 var(--mg-offset);
+}
+body[data-cgui-manga-pop] [data-cgui="composer"] {
+  border: 2.5px solid var(--mg-ink);
+  border-radius: 4px;
+  box-shadow: 4px 4px 0 var(--mg-offset);
+}
+body[data-cgui-manga-pop] [data-cgui="send-btn"] {
+  background: #e62e2d;
+  color: #ffffff;
+  border: 2px solid var(--mg-ink);
+  border-radius: 4px;
+  box-shadow: 2px 2px 0 var(--mg-offset);
+}
+
+/* 发送瞬间漫画爆发星芒特效 */
+.cgui-mg-burst {
+  position: fixed;
+  width: 92px;
+  height: 92px;
+  margin-left: -46px;
+  margin-top: -46px;
+  pointer-events: none;
+  z-index: 60;
+  color: #e62e2d;
+  animation: cgui-mg-pop 340ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+:root[data-theme="dark"] .cgui-mg-burst,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-mg-burst {
+  color: #00f5d4;
+}
+@keyframes cgui-mg-pop {
+  0% { opacity: 0.95; transform: scale(0.35) rotate(-14deg); }
+  55% { opacity: 0.9; transform: scale(1.12) rotate(6deg); }
+  100% { opacity: 0; transform: scale(1.38) rotate(16deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cgui-mg-burst { display: none; }
+}

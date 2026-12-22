@@ -1710,9 +1710,9 @@ test.describe('r275 版式 C 重构 · 浏览器黑盒验收套件', () => {
       await checkPopoverOpaque(String(mode));
     }
 
-    // 尝试切换内置皮肤（如初音未来 / Windows XP / 鲸歌）并校验卸载恢复
+    // 尝试切换内置皮肤（伟大航路 / 初号机 / 玄墨金漆 / 夏日云海 / 热血漫画）并校验卸载恢复
     await themeBtn(page).click();
-    for (const skinName of ['初音未来', 'Windows XP', '鲸歌']) {
+    for (const skinName of ['伟大航路', '初号机', '玄墨金漆', '夏日云海', '热血漫画']) {
       const tPop = locateThemePopover(page);
       await expect(tPop).toBeVisible();
       const skinBtn = tPop.getByRole('button', { name: new RegExp(skinName) }).first();
