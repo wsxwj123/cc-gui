@@ -84,6 +84,9 @@ export function setUpdateStoreAdapters(overrides = null) {
 
 // 模块级单飞状态：确保流式消费/重连/对账/安装轮询与任何组件挂载生命周期彻底解耦。
 let _ccStreamInFlight = false;
+// 仅标记前端主动发起 POST /api/claude-update/stream 尚在途、服务端还未返回响应的窗口，
+// 与被动 attach 续看退避解耦，避免服务端已空闲后仍被被动重连锁死重启。
+let _ccStartPending = false;
 let _restartInFlight = false;
 let _reconcilePromise = null;
 const reconnectRef = { current: 0 };
@@ -170,6 +173,8 @@ export const useUpdateStore = create((set, get) => {
   const doUpdateStream = async ({ attach = false, allowCrossChannel = false, _reconnecting = false } = {}) => {
     if (_ccStreamInFlight && !_reconnecting) return;
     _ccStreamInFlight = true;
+    const isStarting = !attach && !_reconnecting;
+    if (isStarting) _ccStartPending = true;
     set({ ccRunning: true, ccBusy: true, cornerDismissed: false });
     if (!attach) reconnectRef.current = 0; // 新一轮更新,重连额度归零
     let sawFinal = false; // 本条流是否给出了结论(done/error)
@@ -182,6 +187,8 @@ export const useUpdateStore = create((set, get) => {
           ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowCrossChannel: true }) }
           : { method: 'POST' },
       );
+      // 主动启动请求已到达服务端并拿到响应，后续运行态交由 /api/claude-update/status 权威对账。
+      if (isStarting) _ccStartPending = false;
       if (!r.ok || !r.body) throw new Error('HTTP ' + r.status);
       const reader = r.body.getReader();
       const dec = new TextDecoder();
@@ -257,6 +264,7 @@ export const useUpdateStore = create((set, get) => {
       }
       set({ ccResult: { ok: false, error: e.message || '请求失败' }, cornerDismissed: false });
     } finally {
+      if (isStarting) _ccStartPending = false;
       if (!handoffReconnect) {
         _ccStreamInFlight = false;
         set({ ccBusy: false, ccRunning: false });
@@ -431,14 +439,15 @@ export const useUpdateStore = create((set, get) => {
       const failCheckMsg = '无法确认 Claude Code 更新状态，为避免中断可能正在进行的 CLI 更新，暂未自动重启。请稍后重试。';
       try {
         set({ lastRestartBlockReason: '' });
-        // r275: 前置检查前端活跃 CLI 更新流，堵住点击更新后服务端尚未落盘 running 态的竞态窗口。
-        if (_ccStreamInFlight) {
+        // r275: 前置检查主动发起 CLI 更新的启动在途窗口（_ccStartPending），
+        // 堵住点击更新后服务端尚未落盘 running 态的竞态，同时避免被动 attach 续看退避锁死重启。
+        if (_ccStartPending) {
           set({ lastRestartBlockReason: blockMsg });
           if (!silentDialog) await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
           return false;
         }
         // r252/r275: 向服务端 /api/claude-update/status 实时对账（fail-closed：HTTP 非 ok、
-        // 超时/网络异常或响应结构无效均不得放行重启；仅在 !_ccStreamInFlight 且服务端明确非 running 时清理过期 ccRunning 放行）。
+        // 超时/网络异常或响应结构无效均不得放行重启；仅在 !_ccStartPending 且服务端明确非 running 时清理过期 ccRunning 放行）。
         let statusData = null;
         let checkFailed = false;
         try {
@@ -459,13 +468,13 @@ export const useUpdateStore = create((set, get) => {
           if (!silentDialog) await _adapters.confirmDialog(failCheckMsg, { confirmText: '知道了' });
           return false;
         }
-        if (_ccStreamInFlight || statusData.running === true || statusData.status === 'running') {
-          get().reconcileCcUpdate();
+        if (_ccStartPending || statusData.running === true || statusData.status === 'running') {
+          if (!_ccStartPending) get().reconcileCcUpdate();
           set({ lastRestartBlockReason: blockMsg });
           if (!silentDialog) await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
           return false;
         }
-        // 仅当 !_ccStreamInFlight 且服务端明确确认 CLI 未在运行时，同步清理过期残留的 ccRunning 标记。
+        // 服务端明确确认 CLI 未在运行且无主动启动在途：同步清理过期残留的 ccRunning 标记后放行重启。
         if (get().ccRunning) {
           set({ ccRunning: false, ccBusy: false });
         }
@@ -719,6 +728,7 @@ export const useUpdateStore = create((set, get) => {
 
     resetForTests: () => {
       _ccStreamInFlight = false;
+      _ccStartPending = false;
       _restartInFlight = false;
       _reconcilePromise = null;
       _guiCheckSeq = 0;
