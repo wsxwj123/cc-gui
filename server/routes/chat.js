@@ -348,26 +348,27 @@ function readActiveProviderEntry() {
 }
 
 // 供显示层(上下文徽章分母/压缩预警/明细底数)与压缩联动同源取窗口:第三方按
-// resolveModelWindow 解析;若用户手写 CLAUDE_CODE_MAX_CONTEXT_TOKENS 或填了非法显式值
-// (如 0/负数/非数字),联动已让位 → 返回 null 与 init/resolveLinkedWindowInfo 对齐;
+// resolveModelWindow 解析;若用户手写 CLAUDE_CODE_MAX_CONTEXT_TOKENS、填了非法显式值
+// (如 0/负数/非数字),或显式压缩窗下模型不允许注入物理窗口/无解析窗口,均返回 null 与
+// init/联动让位口径对齐,避免首帧拿被让位的 provider 窗口造成发消息后跳变;
 // 若用户显式设置了正数压缩窗口且模型允许注入物理窗口,则按 min(显式压缩窗, 模型真实物理窗)
-// 对齐,保证未发消息首帧与实际压缩窗口一致;官方(无 BASE_URL)返回 null —— 前端本地表对官方是准的,
-// 且避免显示层与 CLI 自身口径打架。
+// 对齐;官方(无 BASE_URL)返回 null —— 前端本地表对官方是准的,且避免显示层与 CLI 自身口径打架。
 export function resolveDisplayWindowInfo(model) {
   try {
     const st = JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8'));
     if (!st?.env?.ANTHROPIC_BASE_URL) return { window: null, origin: null };
     if (hasExplicitMaxContextTokens(st)) return { window: null, origin: null };
     const explicit = explicitCompactWindow(st);
-    if (explicit === null) return { window: null, origin: null };
-    const info = resolveModelWindowInfo(model, readActiveProviderEntry());
-    if (explicit && info.window > 0 && canInjectMaxContextTokens(model)) {
+    if (explicit !== undefined) {
+      if (!explicit || !canInjectMaxContextTokens(model)) return { window: null, origin: null };
+      const info = resolveModelWindowInfo(model, readActiveProviderEntry());
+      if (!(info.window > 0)) return { window: null, origin: null };
       return {
         window: Math.min(explicit, info.window),
         origin: explicit <= info.window ? 'explicit' : info.origin,
       };
     }
-    return info;
+    return resolveModelWindowInfo(model, readActiveProviderEntry());
   } catch { return { window: null, origin: null }; }
 }
 export function resolveDisplayWindow(model) {

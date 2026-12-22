@@ -89,30 +89,39 @@ try {
   setup({ settings: { autoCompactWindow: 500_000, env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1', CLAUDE_CODE_MAX_CONTEXT_TOKENS: '300000' } } });
   assert.equal(resolveCompactWindowSettings('k3'), null, '同时设 autoCompactWindow 与 MAX_CONTEXT_TOKENS → 仍整块让位');
 
-  // ── 边界:前导空白、空串、Claude 裸别名(opus/sonnet/haiku)均不得注入 MCT 且走 explicit ──
+  // ── 边界:前导空白、空串、Claude 裸别名(opus/sonnet/haiku)、claude-* 与 [1m] 均不得注入 MCT ──
   setup({
     settings: { autoCompactWindow: 500_000, env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1' } },
     provider: { contextWindow: 1_000_000 },
   });
-  for (const m of [' claude-sonnet-4-6', '', '   ', 'haiku', 'sonnet', 'opus', ' Opus ']) {
+  for (const m of ['claude-sonnet-4-6', ' claude-sonnet-4-6', '', '   ', 'haiku', 'sonnet', 'opus', ' Opus ', 'k3[1m]']) {
     assert.equal(resolveCompactWindowSettings(m), null, `模型 ${JSON.stringify(m)} 不得注入 MAX_CONTEXT_TOKENS`);
     assert.deepEqual(
       resolveLinkedWindowInfo(m),
       { window: 500_000, source: 'explicit', origin: 'explicit' },
       `模型 ${JSON.stringify(m)} 在显式 autoCompactWindow 下应走 explicit`,
     );
+    assert.deepEqual(
+      resolveDisplayWindowInfo(m),
+      { window: null, origin: null },
+      `模型 ${JSON.stringify(m)} 在显式 autoCompactWindow 下首帧展示窗口应返回 null 避免跳变`,
+    );
   }
 
-  // ── 边界:非法显式值(0)与手写 MAX_CONTEXT_TOKENS 下 resolveDisplayWindowInfo 与 init 对齐返 null ──
-  setup({
-    settings: { autoCompactWindow: 0, env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1' } },
-    provider: { contextWindow: 1_000_000, modelWindows: { 'deepseek-flash': 1_048_576 } },
-  });
-  assert.deepEqual(
-    resolveDisplayWindowInfo('deepseek-flash'),
-    { window: null, origin: null },
-    'autoCompactWindow=0(非法值)下首帧展示窗口应与 resolveLinkedWindowInfo 对齐返回 null',
-  );
+  // ── 边界:非法显式值(0 / 负数 / 非数字)与手写 MAX_CONTEXT_TOKENS 下三函数对齐让位 ──
+  for (const [label, settings] of [
+    ['autoCompactWindow=0', { autoCompactWindow: 0, env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1' } }],
+    ['autoCompactWindow=-100', { autoCompactWindow: -100, env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1' } }],
+    ['CLAUDE_CODE_AUTO_COMPACT_WINDOW=abc', { env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1', CLAUDE_CODE_AUTO_COMPACT_WINDOW: 'abc' } }],
+  ]) {
+    setup({
+      settings,
+      provider: { contextWindow: 1_000_000, modelWindows: { 'deepseek-flash': 1_048_576 } },
+    });
+    assert.equal(resolveCompactWindowSettings('deepseek-flash'), null, `${label} → resolveCompactWindowSettings 返 null`);
+    assert.deepEqual(resolveLinkedWindowInfo('deepseek-flash'), { window: null, source: null, origin: null }, `${label} → resolveLinkedWindowInfo 返 null`);
+    assert.deepEqual(resolveDisplayWindowInfo('deepseek-flash'), { window: null, origin: null }, `${label} → resolveDisplayWindowInfo 返 null`);
+  }
   setup({
     settings: { env: { ANTHROPIC_BASE_URL: 'https://relay.example/v1', CLAUDE_CODE_MAX_CONTEXT_TOKENS: '300000' } },
     provider: { contextWindow: 1_000_000, modelWindows: { 'deepseek-flash': 1_048_576 } },
