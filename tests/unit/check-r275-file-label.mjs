@@ -90,6 +90,19 @@ check('3. 兼容 Windows 反斜杠路径与大小写不敏感重名检测，同�
   assert.equal(rootFile.basename, 'index.tsx');
   assert.equal(rootFile.parentDir, '');
   assert.equal(rootFile.displayName, 'index.tsx');
+
+  // UNC 混合斜杠路径：同一共享文件不同斜杠写法不误报重名，不同子目录同名文件正常检出重名
+  const uncPaths = [
+    '\\\\server\\share\\a.ts',
+    '//server/share/a.ts',
+    '\\\\server\\share\\dir1\\dup.ts',
+    '//server/share/dir2/dup.ts',
+  ];
+  const uncDupes = detectDuplicateBasenames(uncPaths);
+  assert.ok(!uncDupes.has('a.ts'), 'UNC 路径反斜杠与双正斜杠写法应归一化为同一路径不误报重名');
+  assert.ok(uncDupes.has('dup.ts'), 'UNC 不同目录下的同名文件应正常识别为重名');
+  assert.equal(formatSmartFileParts(uncPaths[2], uncDupes).displayName, 'dir1/dup.ts');
+  assert.equal(formatSmartFileParts(uncPaths[3], uncDupes).displayName, 'dir2/dup.ts');
 });
 
 check('4. 不误切纯版本号点号、点文件与无扩展名文件；多点号代码文件正常保留真实扩展名', () => {

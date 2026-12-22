@@ -30,7 +30,81 @@ export function wrapSpacedImageUrls(md) {
   });
 }
 
-// 把 markdown 图片 src 解析成 webview 能加载的地址。http(s)/data/blob 原样保留;
+const SAFE_SKIN_ASSET_RE = /^\/api\/skins\/[^/]+\/asset\/.+/;
+
+function hasControlChars(str) {
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+// 严格白名单校验同源只读图片 API 端点，防 SSRF/任意 GET 端点触发与 %2e%2e / 反斜杠穿越。
+export function isSafeSameOriginImageApi(src) {
+  if (typeof src !== 'string') return false;
+  const s = src.trim();
+  if (!s.startsWith('/api/')) return false;
+  if (hasControlChars(s) || s.includes('\\')) return false;
+
+  let decodedFull;
+  try {
+    decodedFull = decodeURIComponent(s);
+  } catch {
+    return false;
+  }
+  if (hasControlChars(decodedFull) || decodedFull.includes('\\')) return false;
+
+  const qIdx = s.indexOf('?');
+  const hIdx = s.indexOf('#');
+  const pathEnd = Math.min(
+    qIdx >= 0 ? qIdx : s.length,
+    hIdx >= 0 ? hIdx : s.length,
+  );
+  const rawPathname = s.slice(0, pathEnd);
+
+  let decodedPathname;
+  try {
+    decodedPathname = decodeURIComponent(rawPathname);
+  } catch {
+    return false;
+  }
+  if (hasControlChars(decodedPathname) || decodedPathname.includes('\\')) return false;
+  if (decodedPathname.split('/').some((seg) => seg === '..')) return false;
+
+  // 防双重编码穿越（如 %252e%252e）
+  try {
+    const twiceDecoded = decodeURIComponent(decodedPathname);
+    if (hasControlChars(twiceDecoded) || twiceDecoded.includes('\\')) return false;
+    if (twiceDecoded.split('/').some((seg) => seg === '..')) return false;
+  } catch {
+    return false;
+  }
+
+  if (decodedPathname === '/api/files/read') {
+    const queryStr = qIdx >= 0 ? s.slice(qIdx + 1, hIdx >= 0 && hIdx > qIdx ? hIdx : s.length) : '';
+    const params = new URLSearchParams(queryStr);
+    if (params.get('raw') !== '1') return false;
+    const p = params.get('path') || '';
+    if (hasControlChars(p)) return false;
+    return true;
+  }
+  if (decodedPathname === '/api/image/preview' || decodedPathname.startsWith('/api/image/preview/')) {
+    return true;
+  }
+  if (decodedPathname.startsWith('/api/backgrounds/')) {
+    return decodedPathname.length > '/api/backgrounds/'.length;
+  }
+  if (decodedPathname.startsWith('/api/provider-avatars/')) {
+    return decodedPathname.length > '/api/provider-avatars/'.length;
+  }
+  if (SAFE_SKIN_ASSET_RE.test(decodedPathname)) {
+    return true;
+  }
+  return false;
+}
+
+// 把 markdown 图片 src 解析成 webview 能加载的地址。http(s)/data/blob 与白名单同源只读图片 API 原样保留;
 // 相对文件系统路径相对 md 文件自身目录(basePath)解析;绝对路径直接改写。
 // 聊天气泡没有 basePath:绝对路径仍要改写成 raw 端点(否则 <img src="/Users/...">
 // 相对页面 origin 解析 → 404 死图),相对路径无法定位则保持原样。
@@ -38,8 +112,7 @@ export function resolveImageSrc(src, basePath) {
   if (!src) return src;
   const s = String(src).trim();
   if (/^(https?:|data:|blob:)/i.test(s)) return s;
-  // 同源后端图片端点（/api/...）原样保留，不再二次套 /api/files/read?path=/api/... 导致 404
-  if (s.startsWith('/api/') && !s.includes('..')) return s;
+  if (isSafeSameOriginImageApi(s)) return s;
   const baseDir = basePath ? String(basePath).replace(/\\/g, '/').replace(/\/[^/]*$/, '') : '';
   // 解码必须**先于**反斜杠归一:react-markdown 会把 URL 里的空格编码成 %20、反斜杠编码成
   // %5C(AI 也常直接给编码后的路径)。顺序反了的话,%5C 解出来的 `\` 绕过归一 → 整条 Windows

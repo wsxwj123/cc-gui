@@ -512,7 +512,9 @@ export function sanitizePaneWeightsMap(raw) {
       sum += v;
     }
     if (!valid || !Number.isFinite(sum) || sum <= 0) continue;
-    out[key] = arr.map((v) => (v * expectedLen) / sum);
+    const normalized = arr.map((v) => (v * expectedLen) / sum);
+    if (normalized.some((w) => !Number.isFinite(w) || w < 0.05)) continue;
+    out[key] = normalized;
   }
   return out;
 }

@@ -222,6 +222,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({ content, 
           width={Number.isFinite(nw) && nw > 0 ? nw : undefined}
           height={Number.isFinite(nh) && nh > 0 ? nh : undefined}
           style={ratioStyle}
+          loading="lazy"
           className="block max-w-full max-h-[360px] w-auto h-auto object-contain my-3 rounded border border-canvas-deep bg-canvas-warm/40"
         />
       );

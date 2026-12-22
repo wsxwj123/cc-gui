@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   MIN_PANEL_WIDTH,
   MAX_PANEL_WIDTH,
@@ -39,6 +39,7 @@ function sameBudget(a, b) {
  */
 export function useLayoutBudget({
   stageRef,
+  enabled = true,
   rightOpen = false,
   rightPanelId = null,
   panelExpandedToMain = false,
@@ -60,6 +61,10 @@ export function useLayoutBudget({
   const [stageWidth, setStageWidth] = useState(0);
 
   useLayoutEffect(() => {
+    if (!enabled) {
+      setStageWidth((prev) => (prev === 0 ? prev : 0));
+      return undefined;
+    }
     const el = stageRef?.current;
     if (!el) return undefined;
 
@@ -105,7 +110,7 @@ export function useLayoutBudget({
       if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
     };
-  }, [stageRef]);
+  }, [stageRef, enabled]);
 
   const [budget, setBudget] = useState(() => computeLayoutBudget({
     stageWidth: 0,
@@ -146,10 +151,18 @@ export function useLayoutBudget({
     recentPaneOrder,
   ]);
 
+  const activeDragCleanupRef = useRef(null);
+
+  useEffect(() => () => {
+    activeDragCleanupRef.current?.();
+  }, []);
+
   const onRightPanelDrag = useCallback((e) => {
     const id = rightPanelIdRef.current;
     if (!id) return;
     e.preventDefault();
+    activeDragCleanupRef.current?.();
+
     const startX = e.clientX;
     const startW = clampPanelWidth(panelWidthsRef.current[id], getDefaultPanelWidth(id));
     let latestW = startW;
@@ -171,20 +184,28 @@ export function useLayoutBudget({
     };
 
     let finished = false;
-    const onUp = () => {
-      if (finished) return;
-      finished = true;
+    const cleanupListeners = () => {
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('pointerup', onUp);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
+      if (activeDragCleanupRef.current === cleanupListeners) {
+        activeDragCleanupRef.current = null;
+      }
+    };
+
+    const onUp = () => {
+      if (finished) return;
+      finished = true;
+      cleanupListeners();
       const toPersist = Object.assign(Object.create(null), panelWidthsRef.current, { [id]: latestW });
       const saved = writePanelWidths(toPersist);
       panelWidthsRef.current = saved;
       setPanelWidths(saved);
     };
 
+    activeDragCleanupRef.current = cleanupListeners;
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
     document.addEventListener('pointerup', onUp);

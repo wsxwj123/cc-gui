@@ -22,6 +22,7 @@ function splitPathSegments(rawPath) {
 function normalizePathForCompare(rawPath) {
   return normalizeRawPath(rawPath)
     .replace(/\\+/g, '/')
+    .replace(/\/+/g, '/')
     .replace(/\/+$/g, '')
     .toLowerCase();
 }

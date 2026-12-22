@@ -1369,6 +1369,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
     resetRightPanelWidth,
   } = useLayoutBudget({
     stageRef: mainStageRef,
+    enabled: !isMobile,
     rightOpen: rightOpenForBudget,
     rightPanelId: rightPanel,
     panelExpandedToMain,
@@ -5357,8 +5358,19 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       steps += 1;
     }
     if (cur === ancestor) return top;
-    const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom')) || 1;
-    return (el.getBoundingClientRect().top - ancestor.getBoundingClientRect().top) / z + ancestor.scrollTop;
+    // 回退分支：纯布局像素（沿 offsetParent 累加至文档根求差），避免 WKWebView/Chromium zoom 下的 getBoundingClientRect 口径偏差。
+    const offsetTopFromDoc = (node) => {
+      let acc = 0;
+      let p = node;
+      let guard = 0;
+      while (p && guard < 64) {
+        acc += p.offsetTop || 0;
+        p = p.offsetParent;
+        guard += 1;
+      }
+      return acc;
+    };
+    return offsetTopFromDoc(el) - offsetTopFromDoc(ancestor);
   }, []);
   const captureReadingAnchor = useCallback((node) => {
     if (!node || !node.isConnected || node.clientHeight <= 0 || !userScrolledAwayRef.current) {
@@ -15470,8 +15482,14 @@ export default function App() {
         await syncFullscreen();
         if (cancelled) return;
         try {
-          unlisten = await win.onResized(() => { void syncFullscreen(); });
+          const fn = await win.onResized(() => { void syncFullscreen(); });
+          if (cancelled) {
+            try { fn?.(); } catch {}
+            return;
+          }
+          unlisten = fn;
         } catch {}
+        if (cancelled) return;
         window.addEventListener('resize', syncFullscreen);
       })
       .catch(() => {});

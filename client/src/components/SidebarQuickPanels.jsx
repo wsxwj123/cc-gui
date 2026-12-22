@@ -77,30 +77,29 @@ function StatusDotBadge({ statusInfo, className = 'top-1 right-1' }) {
  */
 export function usePinnedPanels() {
   const [pinned, setPinned] = useState(() => readPinnedPanels());
+  const pinnedRef = useRef(pinned);
+  pinnedRef.current = pinned;
 
   const pinPanel = useCallback((id) => {
-    let result = { ok: false, full: false };
-    setPinned((prev) => {
-      if (prev.includes(id)) {
-        result = { ok: true, full: false };
-        return prev;
-      }
-      if (prev.length >= MAX_PINNED_PANELS) {
-        result = { ok: false, full: true };
-        return prev;
-      }
-      const next = writePinnedPanels([...prev, id]);
-      result = { ok: true, full: false };
-      return next;
-    });
-    return result;
+    const cur = pinnedRef.current;
+    if (cur.includes(id)) {
+      return { ok: true, full: false };
+    }
+    if (cur.length >= MAX_PINNED_PANELS) {
+      return { ok: false, full: true };
+    }
+    const next = writePinnedPanels([...cur, id]);
+    pinnedRef.current = next;
+    setPinned(next);
+    return { ok: true, full: false };
   }, []);
 
   const unpinPanel = useCallback((id) => {
-    setPinned((prev) => {
-      if (!prev.includes(id)) return prev;
-      return writePinnedPanels(prev.filter((item) => item !== id));
-    });
+    const cur = pinnedRef.current;
+    if (!cur.includes(id)) return;
+    const next = writePinnedPanels(cur.filter((item) => item !== id));
+    pinnedRef.current = next;
+    setPinned(next);
   }, []);
 
   return { pinned, pinPanel, unpinPanel };

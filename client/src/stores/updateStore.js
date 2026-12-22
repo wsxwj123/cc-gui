@@ -84,6 +84,7 @@ export function setUpdateStoreAdapters(overrides = null) {
 
 // 模块级单飞状态：确保流式消费/重连/对账/安装轮询与任何组件挂载生命周期彻底解耦。
 let _ccStreamInFlight = false;
+let _restartInFlight = false;
 let _reconcilePromise = null;
 const reconnectRef = { current: 0 };
 let _installPollTimer = null;
@@ -423,55 +424,67 @@ export const useUpdateStore = create((set, get) => {
     },
 
     restartGuiApp: async (opts = {}) => {
+      if (_restartInFlight) return false;
+      _restartInFlight = true;
       const silentDialog = opts?.silentDialog === true;
       const blockMsg = 'Claude Code 正在更新中，请等更新完成后再重启，避免中断导致 claude 路径失效。';
       const failCheckMsg = '无法确认 Claude Code 更新状态，为避免中断可能正在进行的 CLI 更新，暂未自动重启。请稍后重试。';
-      set({ lastRestartBlockReason: '' });
-      // r252/r275: 优先向服务端 /api/claude-update/status 实时对账（fail-closed：HTTP 非 ok、
-      // 超时/网络异常或响应结构无效均不得放行重启；服务端明确非 running 时同步清理过期 ccRunning 放行）。
-      let statusData = null;
-      let checkFailed = false;
       try {
-        const fetchOpts = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-          ? { signal: AbortSignal.timeout(1500) }
-          : undefined;
-        const res = await _adapters.fetch('/api/claude-update/status', fetchOpts);
-        if (!res || ('ok' in res && !res.ok)) {
+        set({ lastRestartBlockReason: '' });
+        // r275: 前置检查前端活跃 CLI 更新流，堵住点击更新后服务端尚未落盘 running 态的竞态窗口。
+        if (_ccStreamInFlight) {
+          set({ lastRestartBlockReason: blockMsg });
+          if (!silentDialog) await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
+          return false;
+        }
+        // r252/r275: 向服务端 /api/claude-update/status 实时对账（fail-closed：HTTP 非 ok、
+        // 超时/网络异常或响应结构无效均不得放行重启；仅在 !_ccStreamInFlight 且服务端明确非 running 时清理过期 ccRunning 放行）。
+        let statusData = null;
+        let checkFailed = false;
+        try {
+          const fetchOpts = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? { signal: AbortSignal.timeout(1500) }
+            : undefined;
+          const res = await _adapters.fetch('/api/claude-update/status', fetchOpts);
+          if (!res || ('ok' in res && !res.ok)) {
+            checkFailed = true;
+          } else {
+            statusData = await res.json();
+          }
+        } catch {
           checkFailed = true;
-        } else {
-          statusData = await res.json();
         }
-      } catch {
-        checkFailed = true;
-      }
-      if (checkFailed || !statusData || typeof statusData !== 'object' || typeof statusData.running !== 'boolean') {
-        set({ lastRestartBlockReason: failCheckMsg });
-        if (!silentDialog) await _adapters.confirmDialog(failCheckMsg, { confirmText: '知道了' });
-        return false;
-      }
-      if (statusData.running === true || statusData.status === 'running') {
-        get().reconcileCcUpdate();
-        set({ lastRestartBlockReason: blockMsg });
-        if (!silentDialog) await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
-        return false;
-      }
-      // 服务端明确确认 CLI 未在运行：若前端残留过期的 ccRunning 标记，同步归零以免永久卡死重启。
-      if (get().ccRunning) {
-        set({ ccRunning: false, ccBusy: false });
-      }
-      try {
-        await _adapters.invokeTauri('restart_app');
-        return true;
-      } catch (e) {
-        const quitHint = get().guiInfo?.serverPlatform === 'win32'
-          ? '请手动完全退出 CC-GUI 再重新打开即可完成更新。'
-          : '请手动完全退出 App(Cmd+Q)再重新打开即可完成更新。';
-        const errMsg = '自动重启失败：' + String(e?.message || e) + `\n\n更新其实已下载安装，${quitHint}`;
-        set({ lastRestartBlockReason: errMsg });
-        if (!silentDialog) {
-          await _adapters.confirmDialog(errMsg, { confirmText: '知道了' });
+        if (checkFailed || !statusData || typeof statusData !== 'object' || typeof statusData.running !== 'boolean') {
+          set({ lastRestartBlockReason: failCheckMsg });
+          if (!silentDialog) await _adapters.confirmDialog(failCheckMsg, { confirmText: '知道了' });
+          return false;
         }
-        return false;
+        if (_ccStreamInFlight || statusData.running === true || statusData.status === 'running') {
+          get().reconcileCcUpdate();
+          set({ lastRestartBlockReason: blockMsg });
+          if (!silentDialog) await _adapters.confirmDialog(blockMsg, { confirmText: '知道了' });
+          return false;
+        }
+        // 仅当 !_ccStreamInFlight 且服务端明确确认 CLI 未在运行时，同步清理过期残留的 ccRunning 标记。
+        if (get().ccRunning) {
+          set({ ccRunning: false, ccBusy: false });
+        }
+        try {
+          await _adapters.invokeTauri('restart_app');
+          return true;
+        } catch (e) {
+          const quitHint = get().guiInfo?.serverPlatform === 'win32'
+            ? '请手动完全退出 CC-GUI 再重新打开即可完成更新。'
+            : '请手动完全退出 App(Cmd+Q)再重新打开即可完成更新。';
+          const errMsg = '自动重启失败：' + String(e?.message || e) + `\n\n更新其实已下载安装，${quitHint}`;
+          set({ lastRestartBlockReason: errMsg });
+          if (!silentDialog) {
+            await _adapters.confirmDialog(errMsg, { confirmText: '知道了' });
+          }
+          return false;
+        }
+      } finally {
+        _restartInFlight = false;
       }
     },
 
@@ -706,7 +719,10 @@ export const useUpdateStore = create((set, get) => {
 
     resetForTests: () => {
       _ccStreamInFlight = false;
+      _restartInFlight = false;
       _reconcilePromise = null;
+      _guiCheckSeq = 0;
+      _ccCheckSeq = 0;
       reconnectRef.current = 0;
       if (_installPollTimer) {
         clearInterval(_installPollTimer);

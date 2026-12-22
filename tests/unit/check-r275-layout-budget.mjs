@@ -352,6 +352,11 @@ check('10. cgui-pane-weights 强校验：防原型污染、键白名单、长度
 
   // 写非法权重回退等分
   assert.deepEqual(writePaneWeightsForCount(3, [1, -1, 1], st), [1, 1, 1]);
+
+  // 畸形极端比例 [0.06, 1e100] 虽各项 > 0.05，但归一化后首项远低于 0.05，必须被拦截丢弃
+  const extremeClean = sanitizePaneWeightsMap({ 2: [0.06, 1e100] });
+  assert.equal('2' in extremeClean, false, '归一化后存在 < 0.05 项的极端比例必须丢弃');
+  assert.deepEqual(writePaneWeightsForCount(2, [0.06, 1e100], st), [1, 1], '极端畸形比例应回退等分');
 });
 
 console.log(`\ncheck-r275-layout-budget: ${pass} passed, ${fail} failed`);

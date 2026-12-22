@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import {
   IMAGE_DATA_MAX_CHARS, oversizedImageDataNote, wrapSpacedImageUrls, resolveImageSrc,
+  isSafeSameOriginImageApi,
   sniffImageMime, embedBareImagePaths, embedBareBase64Images, preprocessImages,
 } from '../../client/src/utils/markdownImages.js';
 
@@ -53,6 +54,43 @@ assert.match(
   '预览相对路径:编码空格解一次后按 md 目录拼',
 );
 assert.equal(resolveImageSrc('fb 100%.png', undefined), 'fb 100%.png', '气泡相对路径无法定位仍保持原样');
+
+// ── r275 安全白名单:仅允许已知只读同源图片 /api/ 端点直通,阻断任意 GET 端点与穿越绕过 ──
+const ALLOWED_API_IMAGES = [
+  '/api/files/read?path=%2FUsers%2Fa%2Fb.png&raw=1',
+  '/api/files/read?raw=1&path=%2Ftmp%2Fshot.webp',
+  '/api/image/preview?id=abc123',
+  '/api/image/preview/job-1/0.png',
+  '/api/backgrounds/wallpaper.jpg',
+  '/api/provider-avatars/anthropic.png',
+  '/api/skins/miku/asset/bg-light.webp',
+];
+for (const url of ALLOWED_API_IMAGES) {
+  assert.equal(isSafeSameOriginImageApi(url), true, `白名单只读图片端点应放行: ${url}`);
+  assert.equal(resolveImageSrc(url, undefined), url, `resolveImageSrc 对白名单端点应原样直通: ${url}`);
+  assert.equal(resolveImageSrc(url, '/tmp/doc.md'), url, `带 basePath 时白名单端点仍原样直通: ${url}`);
+}
+
+const REJECTED_API_URLS = [
+  '/api/mcp/foo/ping',
+  '/api/version-check',
+  '/api/files/read?path=%2FUsers%2Fa%2Fb.png', // 缺 raw=1
+  '/api/files/read?path=%2FUsers%2Fa%2Fb.png&raw=0',
+  '/api/image/preview/%2e%2e/secret',
+  '/api/image/preview/%2E%2E/secret',
+  '/api/image/preview/%252e%252e/secret',
+  '/api/backgrounds/../secret.png',
+  '/api/backgrounds/a\\b.png',
+  '/api/backgrounds/%5csecret.png',
+  '/api/provider-avatars/a%00b.png',
+  '/api/skins/miku/asset/', // 缺少资源名
+  '/api/backgrounds/', // 缺少文件名
+  '/api/image/preview/%ZZbad', // 非法百分号转义
+];
+for (const url of REJECTED_API_URLS) {
+  assert.equal(isSafeSameOriginImageApi(url), false, `非白名单或穿越/畸形 URL 必须拒绝直通: ${url}`);
+  assert.notEqual(resolveImageSrc(url, undefined), url, `resolveImageSrc 不得直通危险/非白名单端点: ${url}`);
+}
 
 // ── ③ 裸路径独立行 ──────────────────────────────────────────────────
 assert.equal(embedBareImagePaths('/Users/x/screenshot.png'), '![](/Users/x/screenshot.png)', '裸路径成图');

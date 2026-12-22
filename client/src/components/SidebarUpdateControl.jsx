@@ -24,11 +24,14 @@ const STABLE_RESERVE_LABELS = Object.freeze([
 
 function NpmUpgradeHint({ info }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef(null);
+  useEffect(() => () => clearTimeout(timerRef.current), []);
   if (info?.viaNpm !== true) return null;
   const copyCmd = async () => {
     if (await copyText(info.npmUpgradeCommand)) {
+      clearTimeout(timerRef.current);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      timerRef.current = setTimeout(() => setCopied(false), 2000);
     }
   };
   if (info.npmUpgradeCommand) {
