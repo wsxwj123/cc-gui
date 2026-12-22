@@ -1414,12 +1414,13 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
     const measure = () => {
       const target = el && el.offsetWidth > 0 ? el : mainStageRef.current;
       if (!target) return;
-      let sum = 0;
-      for (let node = target; node; node = node.offsetParent) sum += node.offsetLeft || 0;
-      let base = 0;
-      for (let node = target.offsetParent; node; node = node.offsetParent) base += node.offsetLeft || 0;
+      const appRoot = target.closest('[data-cgui-app-root]') || document.getElementById('root')?.firstElementChild || null;
+      let left = 0;
+      for (let node = target; node && node !== appRoot; node = node.offsetParent) {
+        left += node.offsetLeft || 0;
+      }
       const s = document.documentElement.style;
-      s.setProperty('--content-left', Math.round(sum - base) + 'px');
+      s.setProperty('--content-left', Math.round(left) + 'px');
       s.setProperty('--content-w', Math.round(target.offsetWidth) + 'px');
     };
     const attach = () => {
@@ -15547,7 +15548,7 @@ export default function App() {
   }
 
   return (
-    <div className="flex flex-col overflow-hidden relative isolate" style={{ width: 'var(--app-w, 100vw)', height: 'var(--app-h, 100dvh)' }}>
+    <div data-cgui-app-root className="flex flex-col overflow-hidden relative isolate" style={{ width: 'var(--app-w, 100vw)', height: 'var(--app-h, 100dvh)' }}>
       {/* r11-③ 皮肤背景层(-z-20 最底);既有全局背景(-z-10)与 pane 背景在其上共存。 */}
       <SkinBackgroundLayer />
       {/* ③ 全局自定义背景层:垫在所有面板之下(root relative+isolate 兜住 -z-10)。 */}
@@ -15710,7 +15711,7 @@ export default function App() {
         >
           <div className="glass-popover w-[420px] max-w-[calc(var(--app-w,100vw)-1.5rem)] rounded-panel shadow-popover animate-glass-rise overflow-hidden pointer-events-auto">
             <div className="px-5 py-4 flex items-start gap-3">
-              <div className="w-9 h-9 rounded-lg bg-amber-100 flex items-center justify-center shrink-0 text-[18px]">🎉</div>
+              <div className="w-9 h-9 rounded-lg bg-amber-100 flex items-center justify-center shrink-0 text-amber-600"><Sparkles size={18} /></div>
               <div className="flex-1 min-w-0">
                 <div className="text-[14px] font-medium text-ink font-body">发现新版本</div>
                 <div className="text-[12px] text-ink-soft font-body mt-1 space-y-0.5">
