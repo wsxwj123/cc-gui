@@ -143,10 +143,15 @@ const EXPECTED = {
   //   data-testid="permission-mode-selector")并在其右侧加挂 EffortSelector(data-cgui="effort-selector",仅桌面 !mobileChrome),
   //   故 input-idle / input-streaming 的 testid 与 cgui 集合各增两项,渲染长度 3111→5228、3877→5994,指纹按新渲染重录。
   // 总开关关时的原有守卫(不得出现 xs-* / xsession-* 测试标识)照旧生效。
-  'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'send-btn'], len: 5228, sha: 'f6a13a0e41b452a6' },
-  'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'queue-btn', 'stop-btn'], len: 5994, sha: '06727c2f5881f7de' },
-  sidebar: { testids: ['session-actions-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar', 'sidebar-search'], len: 9575, sha: '913c202a61c8af31' },
-  'sidebar-collapsed': { testids: [], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar', 'sidebar-search'], len: 7286, sha: '16a03a1b7cae640f' },
+  // r275/r277 重录(只读渲染,三个场景 turn-text / turn-tool / tool-group 的长度与指纹逐字不变):
+  //   ① r275 将 data-cgui="sidebar" 移至外层 <aside> 以统管左侧快捷面板与工作区树,故 UnifiedSidebar 独立渲染少
+  //      sidebar 挂点(20 字符:9575→9555、7286→7266);
+  //   ② r277 为桌面输入框工具行补充窄屏自适应类 cgui-composer-spacer / cgui-action-label 与模型选择槽位挂载,
+  //      input-idle 5228→5249、input-streaming 5994→6051;总开关关时不得出现 xs-* / xsession-* 守卫照旧生效。
+  'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'send-btn'], len: 5249, sha: '3ceec535d2903e18' },
+  'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'queue-btn', 'stop-btn'], len: 6051, sha: '320a06d780c82718' },
+  sidebar: { testids: ['session-actions-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 9555, sha: '2eb5d07a8a999ea1' },
+  'sidebar-collapsed': { testids: [], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 7266, sha: 'e0ad04e8fbdae611' },
 };
 
 const renderer = await loadRenderer();

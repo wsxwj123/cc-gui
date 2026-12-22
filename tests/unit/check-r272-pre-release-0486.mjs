@@ -44,14 +44,16 @@ check('1. [必修-1] src-tauri/src/lib.rs 统一使用 user_home_dir()，Windows
   assert.match(grantBody, /user_home_dir\(\)/, 'cu_grant_token 须走 user_home_dir()');
 });
 
-check('2. [必修-3] WorkspaceTrustDialog 与 CornerUpdateWidget 使用 --app-w/--app-h 缩放不变量，不用裸 vw/vh', () => {
+check('2. [必修-3] WorkspaceTrustDialog 与 SidebarUpdateControl 使用 --app-w/--app-h 缩放不变量，不用裸 vw/vh', () => {
   const trust = read('client/src/components/WorkspaceTrustDialog.jsx');
   assert.doesNotMatch(trust, /\b92vw\b/, 'WorkspaceTrustDialog 仍含裸 92vw');
   assert.match(trust, /var\(--app-w,\s*100vw\)/, 'WorkspaceTrustDialog 须使用 var(--app-w,100vw)');
 
-  const corner = read('client/src/components/CornerUpdateWidget.jsx');
-  assert.doesNotMatch(corner, /max-h-\[65vh\]/, 'CornerUpdateWidget 仍含裸 max-h-[65vh]');
-  assert.match(corner, /var\(--app-h,\s*100vh\)/, 'CornerUpdateWidget 须使用 var(--app-h,100vh)');
+  // r275 将 CornerUpdateWidget 迁入左侧底栏 SidebarUpdateControl，保持同等缩放不变量守卫
+  const upd = read('client/src/components/SidebarUpdateControl.jsx');
+  assert.doesNotMatch(upd, /max-h-\[65vh\]/, 'SidebarUpdateControl 仍含裸 max-h-[65vh]');
+  assert.match(upd, /var\(--app-w,\s*100vw\)/, 'SidebarUpdateControl 须使用 var(--app-w,100vw)');
+  assert.match(upd, /var\(--app-h,\s*100d?vh\)/, 'SidebarUpdateControl 须使用 var(--app-h,100dvh)');
 });
 
 check('3. [小修-1] bg-hook-settings.managedSettingsPath 在 Windows 上大小写无关读取 ProgramFiles', () => {

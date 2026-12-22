@@ -922,8 +922,8 @@ await check('§5.7 窗口重新聚焦刷新:window.addEventListener(\'focus\' �
   assert.ok(H.includes("removeEventListener('focus'"), 'effect cleanup 必须摘监听');
 });
 await check('§5.7/M22 首页输入框外壳类名逐字(relative 插在 rounded-lg 之前,check-focus-neutral 的锚点不变)', () => {
-  assert.match(H, /className="w-full relative rounded-lg border border-canvas-deep\/70 bg-canvas-warm\/60"/);
-  assert.match(H, /border border-canvas-deep\/70 bg-canvas-warm\/60"/, 'check-focus-neutral t2 的锚点必须原样保留');
+  assert.match(H, /className="(?:cgui-home-composer )?w-full relative rounded-lg border border-canvas-deep\/70 bg-canvas-warm\/60 transition-colors focus-within:border-accent\/45"/);
+  assert.match(H, /border border-canvas-deep\/70 bg-canvas-warm\/60 transition-colors focus-within:border-accent\/45"/, 'check-focus-neutral t2 的锚点必须原样保留');
 });
 await check('§5.7 textarea 四件套同在(ref / onChange / onKeyDown / data-cgui 在同一个标签里)', () => {
   const parts = ['ref={homeInputRef}', 'onChange={onHomeTextChange}', 'onKeyDown={onHomeKeyDown}', 'data-cgui="home-input"'];
