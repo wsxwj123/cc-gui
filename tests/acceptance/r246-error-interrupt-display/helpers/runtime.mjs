@@ -36,7 +36,7 @@ export const TXT = {
   doneResend: '已新建会话并发送这条消息。原会话保留在侧栏，内容不变。要回到原会话，在侧栏点开它。',
   doneCheckpoint: '已回到检查点：这是会话的第一条提问，已新建会话。原会话保留在侧栏，内容不变。要回到原会话，在侧栏点开它。',
   cleared: '✅ 会话已清空，请发送新的消息。',
-  compacted: '✅ 上下文已压缩，可继续对话。',
+  compacted: '上下文已压缩，可继续对话。',
   emptyNote: '没有返回任何内容',
   errNeedle: 'ede_diagnostic',
   fileDialogFixed: '命令行（Bash）和子代理改动的文件不会还原。',
