@@ -157,6 +157,16 @@ export function useLayoutBudget({
     recentPaneOrder,
   ]);
 
+  useLayoutEffect(() => {
+    const shellEl = rightShellRef?.current;
+    if (!shellEl || document.documentElement.hasAttribute('data-cgui-resizing')) return;
+    if (budget.expanded) {
+      shellEl.style.width = '';
+    } else if (Number.isFinite(budget.rightRenderWidth) && budget.rightRenderWidth > 0) {
+      shellEl.style.width = `${budget.rightRenderWidth}px`;
+    }
+  }, [rightShellRef, budget.expanded, budget.rightRenderWidth]);
+
   const activeDragCleanupRef = useRef(null);
 
   useEffect(() => () => {
@@ -207,7 +217,7 @@ export function useLayoutBudget({
     };
 
     let finished = false;
-    const cleanupListeners = () => {
+    const cleanupListeners = (restoreDom = false) => {
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -219,24 +229,31 @@ export function useLayoutBudget({
       document.documentElement.removeAttribute('data-cgui-resizing');
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      if (activeDragCleanupRef.current === cleanupListeners) {
+      if (restoreDom && shellEl) shellEl.style.width = `${startW}px`;
+      if (activeDragCleanupRef.current === abortCleanup) {
         activeDragCleanupRef.current = null;
       }
+      try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
+    };
+
+    const abortCleanup = () => {
+      if (finished) return;
+      finished = true;
+      cleanupListeners(true);
     };
 
     const onUp = () => {
       if (finished) return;
       finished = true;
-      cleanupListeners();
+      cleanupListeners(false);
       if (shellEl) shellEl.style.width = `${latestW}px`;
       const toPersist = Object.assign(Object.create(null), panelWidthsRef.current, { [id]: latestW });
       const saved = writePanelWidths(toPersist);
       panelWidthsRef.current = saved;
       setPanelWidths(saved);
-      try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
     };
 
-    activeDragCleanupRef.current = cleanupListeners;
+    activeDragCleanupRef.current = abortCleanup;
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
     document.addEventListener('pointerup', onUp);

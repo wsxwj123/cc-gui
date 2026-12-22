@@ -1438,6 +1438,10 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) [data-cgui="sidebar"].sidebar-flank {
   background: color-mix(in srgb, var(--color-canvas-warm) var(--surface-alpha), transparent);
 }
+:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) [data-cgui="sidebar"].sidebar-flank .sidebar-item:hover,
+:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) [data-cgui="sidebar"].sidebar-flank .hover\:bg-canvas-warm:hover {
+  background: color-mix(in srgb, var(--color-ink) 5.5%, transparent);
+}
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) [data-testid="sidebar-collapsed-rail"] {
   background: color-mix(in srgb, var(--color-canvas-warm) var(--surface-alpha), transparent);
 }
@@ -2949,11 +2953,11 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   content: attr(data-label);
 }
 
-/* r276: 浮层细腻多层次弥散阴影（不改 :root --shadow-popover 哨兵，兼顾浅色与暗黑层次感） */
-.cgui-pop-surface {
+/* r276: 非玻璃/非自导皮肤下浮层细腻多层次弥散阴影（不改 :root --shadow-popover 哨兵，保留玻璃拟态与第三方皮肤覆写） */
+:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .cgui-pop-surface {
   box-shadow: 0 14px 36px -10px rgba(0, 0, 0, 0.16), 0 0 0 1px color-mix(in srgb, var(--color-ink) 8%, transparent);
 }
-:root[data-theme="dark"] .cgui-pop-surface,
-:root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-pop-surface {
+:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .cgui-pop-surface,
+:root[data-theme="auto"]:where([data-theme-system="dark"]):not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .cgui-pop-surface {
   box-shadow: 0 18px 42px -10px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.10);
 }

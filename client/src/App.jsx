@@ -1663,12 +1663,20 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
   const rowRef = useRef(null);
   const MIN_PANE_PX = 240;
 
-  // r275: 按 paneCount 经 readPaneWeightsForCount/writePaneWeightsForCount 记忆比例权重；
-  // 拖动期间仅更新实时状态，pointerup/mouseup 才落盘；双击分隔线调用 equalizeAdjacentPaneWeights 仅均分相邻两屏。
+  // r275/r276: 按 paneCount 经 readPaneWeightsForCount/writePaneWeightsForCount 记忆比例权重；
+  // 拖动期间通过 rAF 直接写 DOM flexGrow（布局 px 空间折算 --ui-zoom），松手才提交状态落盘；
+  // 并在重入、paneCount 变更与卸载时兜底清理 data-cgui-resizing 与监听，防残留与泄漏。
   const [weights, setWeights] = useState(() => readPaneWeightsForCount(paneCount));
   const weightsRef = useRef(weights);
   weightsRef.current = weights;
+  const activeSplitDragCleanupRef = useRef(null);
+
+  useEffect(() => () => {
+    activeSplitDragCleanupRef.current?.();
+  }, []);
+
   useEffect(() => {
+    activeSplitDragCleanupRef.current?.();
     const next = readPaneWeightsForCount(paneCount);
     weightsRef.current = next;
     setWeights(next);
@@ -1678,34 +1686,45 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
   const startResize = (leftIdx, rightIdx) => (e) => {
     e.preventDefault();
     e.stopPropagation();
+    activeSplitDragCleanupRef.current?.();
     const paneEls = rowRef.current
       ? Array.from(rowRef.current.children).filter((el) => el.getAttribute('data-testid') === 'pane')
       : [];
     const leftNode = paneEls.find((el) => Number(el.getAttribute('data-pane-index')) === leftIdx);
     const rightNode = paneEls.find((el) => Number(el.getAttribute('data-pane-index')) === rightIdx);
-    const leftRect = leftNode?.getBoundingClientRect();
-    const rightRect = rightNode?.getBoundingClientRect();
-    if (!leftRect || !rightRect) return;
-    const startLeft = leftRect.width;
-    const pairTotal = leftRect.width + rightRect.width;
+    if (!leftNode || !rightNode) return;
+    // clientWidth 在 Chromium 与 macOS WKWebView 下均为布局 px，与 MIN_PANE_PX 及 dx/zoom 同空间。
+    const startLeft = leftNode.clientWidth;
+    const pairTotal = leftNode.clientWidth + rightNode.clientWidth;
+    if (startLeft <= 0 || pairTotal <= 0) return;
+    let zoom = 1;
+    try {
+      const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom'));
+      if (Number.isFinite(z) && z > 0.2) zoom = z;
+    } catch {}
     const startX = e.clientX;
-    let latestWeights = weightsRef.current;
+    const initialWeights = weightsRef.current;
+    let latestWeights = initialWeights;
     let rafId = 0;
 
     document.documentElement.setAttribute('data-cgui-resizing', '1');
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
 
-    const flushFrame = () => {
-      rafId = 0;
-      if (leftNode && rightNode && Array.isArray(latestWeights)) {
-        if (Number.isFinite(latestWeights[leftIdx])) leftNode.style.flexGrow = String(latestWeights[leftIdx]);
-        if (Number.isFinite(latestWeights[rightIdx])) rightNode.style.flexGrow = String(latestWeights[rightIdx]);
+    const applyFlexGrow = (arr) => {
+      if (leftNode && rightNode && Array.isArray(arr)) {
+        if (Number.isFinite(arr[leftIdx])) leftNode.style.flexGrow = String(arr[leftIdx]);
+        if (Number.isFinite(arr[rightIdx])) rightNode.style.flexGrow = String(arr[rightIdx]);
       }
     };
 
+    const flushFrame = () => {
+      rafId = 0;
+      applyFlexGrow(latestWeights);
+    };
+
     const onMove = (ev) => {
-      const dx = ev.clientX - startX;
+      const dx = (ev.clientX - startX) / zoom;
       const prev = weightsRef.current;
       let next;
       if (rightIdx === leftIdx + 1) {
@@ -1729,9 +1748,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     };
 
     let finished = false;
-    const onUp = () => {
-      if (finished) return;
-      finished = true;
+    const cleanup = (restoreDom = false) => {
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -1743,17 +1760,32 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
       document.documentElement.removeAttribute('data-cgui-resizing');
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
+      if (restoreDom) applyFlexGrow(initialWeights);
+      if (activeSplitDragCleanupRef.current === abortCleanup) activeSplitDragCleanupRef.current = null;
+      try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
+    };
+
+    const abortCleanup = () => {
+      if (finished) return;
+      finished = true;
+      cleanup(true);
+    };
+
+    const onUp = () => {
+      if (finished) return;
+      finished = true;
+      cleanup(false);
+      applyFlexGrow(latestWeights);
       const saved = writePaneWeightsForCount(paneCount, latestWeights);
       weightsRef.current = saved;
       setWeights(saved);
-      try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
     };
+
+    activeSplitDragCleanupRef.current = abortCleanup;
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
     document.addEventListener('pointerup', onUp);
     window.addEventListener('blur', onUp);
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
   };
 
   const handleDoubleClickSplitter = (leftIdx, rightIdx) => {

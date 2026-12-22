@@ -70,7 +70,7 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
       if (!rafId) rafId = requestAnimationFrame(flushFrame);
     };
 
-    const cleanup = () => {
+    const cleanup = (restoreDom = false) => {
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -82,23 +82,30 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
       document.documentElement.removeAttribute('data-cgui-resizing');
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      if (activeCleanupRef.current === cleanup) activeCleanupRef.current = null;
+      if (restoreDom && el) el.style[prop] = `${startSize}px`;
+      if (activeCleanupRef.current === abortCleanup) activeCleanupRef.current = null;
+      try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
+    };
+
+    const abortCleanup = () => {
+      if (finished) return;
+      finished = true;
+      cleanup(true);
     };
 
     const onUp = () => {
       if (finished) return;
       finished = true;
-      cleanup();
+      cleanup(false);
       if (el) el.style[prop] = `${latest}px`;
       sizeRef.current = latest;
       setSize(latest);
       if (storageKey) {
         try { localStorage.setItem(storageKey, String(latest)); } catch {}
       }
-      try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
     };
 
-    activeCleanupRef.current = cleanup;
+    activeCleanupRef.current = abortCleanup;
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
     document.addEventListener('pointerup', onUp);
@@ -111,14 +118,26 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
 export function Splitter({ onMouseDown, onDoubleClick, axis = 'x', title }) {
   const isVert = axis === 'x';
   const [dragging, setDragging] = useState(false);
+  const dragCleanupRef = useRef(null);
+
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+  }, []);
+
   const handleDown = useCallback((e) => {
+    dragCleanupRef.current?.();
     setDragging(true);
-    const onUp = () => {
-      setDragging(false);
+    const cleanup = () => {
       window.removeEventListener('mouseup', onUp);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('blur', onUp);
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
     };
+    const onUp = () => {
+      cleanup();
+      setDragging(false);
+    };
+    dragCleanupRef.current = cleanup;
     window.addEventListener('mouseup', onUp);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('blur', onUp);
