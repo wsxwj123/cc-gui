@@ -15,7 +15,8 @@ const test = base.extend({
     pageErrorGuards.set(page, guard);
     page.on('pageerror', (err) => {
       const msg = String((err && err.message) || err);
-      if (guard.ignoreOneSandboxProbeError && /Sandbox access violation: Blocked a frame/i.test(msg)) {
+      const errText = `${err?.name || ''} ${msg}`;
+      if (guard.ignoreOneSandboxProbeError && /Blocked a frame.*from accessing a frame at "null".*sandboxed/i.test(errText)) {
         guard.ignoreOneSandboxProbeError = false;
         return;
       }
@@ -417,7 +418,18 @@ test('U-03 [B-08(d)] 单代码块停靠互斥、Dock 跨跳、非会话文件隐
   await expect(dock, '从文件面板打开 HTML 预览后应出现 artifact-dock').toBeVisible({ timeout: 8_000 });
   await expect(page.getByTestId('artifact-dock-open-drawer'), '非本会话产出文件在停靠面板中应隐藏跨跳按钮').toHaveCount(0);
 
-  await openArtifactsDrawer(page);
+  const quickArtifactsBtn = page.getByTestId('quick-panel-artifacts');
+  if (await quickArtifactsBtn.isVisible().catch(() => false)) {
+    await quickArtifactsBtn.click();
+  } else {
+    const moreBtn = page.locator('[data-cgui="sidebar"], aside').first().getByRole('button', { name: /^更多/ }).first();
+    await expect(moreBtn, '左侧边栏应显示「更多」面板入口').toBeVisible({ timeout: 8_000 });
+    await moreBtn.click();
+    const moreArtifactsBtn = page.getByTestId('more-panel-artifacts');
+    await expect(moreArtifactsBtn, '更多浮层应显示 more-panel-artifacts').toBeVisible({ timeout: 5_000 });
+    await moreArtifactsBtn.click();
+  }
+  await expect(panel, '通过左侧边栏入口切换后应打开 artifacts-panel').toBeVisible({ timeout: 10_000 });
   await expect(dock, '打开 artifacts-panel 时须自动关闭包含文件面板开启的全部停靠面板').toHaveCount(0, { timeout: 8_000 });
 
   // 3) 右侧面板宽度记忆与扩大主区
