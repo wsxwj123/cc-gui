@@ -293,6 +293,27 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.500">v0.2.500</a></b>(2026-12-24)· 新增 1 条 · 优化 1 条</summary>
+
+**新增**
+
+<details><summary>公开版全量同步（v0.2.497–v0.2.499，r285–r306）</summary>
+
+- 随 `v0.2.500` 公开版同步发布本阶段全部核心能力：定时自动化任务与收件箱（`r300`）、会话专属「制品（Artifacts）」抽屉与离线 React 19 / JSX 安全沙箱（`r303` / `r306`，收敛为 3 类交付物并补齐 4 处区域拖拽）、跨平台系统媒体控制与滚动歌词桥接 `window.__cguiMedia`（`r298` / `r305`）、侧栏独立「置顶」栏目与多维筛选（`r302`）、简洁首页模式（`r291`）、左侧会话批量多选删除（`r295`）、单屏消息区边界拖拽调宽（`r293`）、1–6 分屏横向自由滑动（`r294`）、右侧功能面板统一宽度记忆至 840px（`r286`），以及桌面操控一键授权引导与「禁用桌面操控内置浏览器工具」开关（`r288` / `r297`）。
+
+</details>
+
+**优化**
+
+<details><summary>项目文档与发版说明同步</summary>
+
+- 同步更新中英文 `README`、`npm/README.md` 与 `docs/computer-use.md` / `docs/terminal.md`，对齐桌面操控开关与原生选程序、定时自动化、系统媒体桥及 Artifacts 抽屉最新行为，并完成 `0.2.500` 跨平台兼容审查。
+
+</details>
+
+</details>
+
+<details>
 <summary><b>v0.2.499</b>(2026-12-24)· 优化 1 条 · 修复 1 条</summary>
 
 **优化**
