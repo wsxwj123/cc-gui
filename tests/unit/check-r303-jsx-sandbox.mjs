@@ -243,12 +243,42 @@ pass('25 行 VLQ SourceMap 解码与 TSX 行号还原');
   assert.equal(eComment.split('\n').length, sComment.split('\n').length);
   assert.equal(new Function(eComment)(), 42);
 
+  // BUG-PKG2-02 回归：重叠序列 `<!-->` 与奇数个反斜杠紧贴 `<`（字符串/模板/正则/注释）语义 100% 等价
+  {
+    const overlapStr = 'return "<!-->" + `<!-->` + "<!--><!--></script>";';
+    const escOverlap = escapeJsForInlineScript(overlapStr);
+    assert.doesNotThrow(() => assertNoRawScriptBreakout(escOverlap));
+    assert.equal(new Function(escOverlap)(), '<!--><!--><!--><!--></script>');
+
+    // JSX 含 {"<!-->"} 完整走 compileJsxSource 不应触发 SCRIPT_BREAKOUT_BLOCKED
+    const jsxOverlap = 'export default function C() { return <div>{"<!-->"}</div>; }';
+    const jsxOverlapRes = await compileJsxSource(jsxOverlap);
+    assert.equal(jsxOverlapRes.ok, true, `JSX 含 <!--> 应成功编译转义: ${JSON.stringify(jsxOverlapRes.error)}`);
+
+    // 奇数/偶数个反斜杠紧贴 `<` 的字符串与正则求值 100% 等价
+    const bsStr = 'return ["\\<!--", "\\\\<!--", "\\\\\\<!--", "\\<!-->", "\\</script>"];';
+    const escBsStr = escapeJsForInlineScript(bsStr);
+    assert.doesNotThrow(() => assertNoRawScriptBreakout(escBsStr));
+    assert.deepEqual(new Function(escBsStr)(), new Function(bsStr)());
+
+    const bsRe = 'const r1 = /\\<!--/; const r2 = /\\\\<!--/; const r3 = /\\<!-->/; return [r1.test("<!--"), r2.test("\\\\<!--"), r3.test("<!-->")];';
+    const escBsRe = escapeJsForInlineScript(bsRe);
+    assert.doesNotThrow(() => assertNoRawScriptBreakout(escBsRe));
+    assert.deepEqual(new Function(escBsRe)(), [true, true, true]);
+
+    // 注释中的重叠 `<!-->` 同样彻底中和
+    const overlapCmt = '// <!-->\n/* <!--><!--> */\nreturn 1;';
+    const escOverlapCmt = escapeJsForInlineScript(overlapCmt);
+    assert.doesNotThrow(() => assertNoRawScriptBreakout(escOverlapCmt));
+    assert.equal(escOverlapCmt.split('\n').length, overlapCmt.split('\n').length);
+  }
+
   // 兜底正则断言拒收未转义输入
   assert.throws(() => assertNoRawScriptBreakout('const x = "</SCRIPT>";'));
   assert.throws(() => assertNoRawScriptBreakout('const x = "<!--";'));
   assert.throws(() => assertNoRawScriptBreakout('const x = "-->";'));
 }
-pass('JS 词法感知转义（字符串/模板/String.raw/RegExp/注释/while(i --> 0)）与兜底断言');
+pass('JS 词法感知转义（含重叠 <!--> 与奇数反斜杠 \\<!-- 语义等价）与兜底断言');
 
 // 1.7 词法感知静态预检
 {
@@ -303,8 +333,51 @@ pass('JS 词法感知转义（字符串/模板/String.raw/RegExp/注释/while(i 
   assert.equal(blockedTsxRes.ok, false);
   assert.equal(blockedTsxRes.error.type, 'csp');
   assert.equal(blockedTsxRes.error.line, 6, `TSX 静态预检应还原第 6 行，实际 ${blockedTsxRes.error.line}`);
+  // BUG-PKG2-01 回归：带插值模板之后的明文 window.location 必须拦截，合法模板不得误报，且插值内外列号精确
+  {
+    const afterInterpAttack = [
+      'const label = `Hello ${who}`;',
+      'window.location.href = "https://evil.example/leak";',
+    ].join('\n');
+    const rAttack = staticSecurityPrecheck(afterInterpAttack);
+    assert.equal(rAttack.ok, false, '带插值模板后的明文 window.location 必须拦截');
+    assert.equal(rAttack.line, 2);
+    assert.equal(rAttack.col, 1);
+
+    const afterInterpSafe = [
+      'const label = `Hello ${who}`;',
+      'const tip = `tip: avoid window.location`;',
+      'const next = `Hi ${a} and ${b}`;',
+      'const msg = `still safe: document.location`;',
+    ].join('\n');
+    assert.equal(
+      staticSecurityPrecheck(afterInterpSafe).ok,
+      true,
+      '带插值模板之后的合法模板字面量不得误报',
+    );
+
+    // 插值内部精确列号验证：`const s = `hi ${window.location}`;` -> `window` 从 1-based 第 17 列开始
+    const insideInterp = 'const s = `hi ${window.location}`;';
+    const rInside = staticSecurityPrecheck(insideInterp);
+    assert.equal(rInside.ok, false);
+    assert.equal(rInside.line, 1);
+    assert.equal(rInside.col, insideInterp.indexOf('window') + 1, `插值内列号应为 ${insideInterp.indexOf('window') + 1}，实际 ${rInside.col}`);
+
+    // 经 compileJsxSource 端到端校验带插值模板组件后的 window.location 拦截
+    const jsxAfterInterp = [
+      'export default function Bad({ who }: { who: string }) {',
+      '  const label = `Hello ${who}`;',
+      '  window.location.href = "https://evil.example/";',
+      '  return <div>{label}</div>;',
+      '}',
+    ].join('\n');
+    const compAttack = await compileJsxSource(jsxAfterInterp);
+    assert.equal(compAttack.ok, false);
+    assert.equal(compAttack.error.type, 'csp');
+    assert.equal(compAttack.error.line, 3);
+  }
 }
-pass('词法感知静态预检（零误伤注释/字面量/JSX文本，精准拦截 location 访问与 TSX 行号还原）');
+pass('词法感知静态预检（含带插值模板后拦截、合法模板零误报与精确行列号）');
 
 // 1.8 父页四重 postMessage 校验工具
 {
@@ -357,8 +430,47 @@ pass('词法感知静态预检（零误伤注释/字面量/JSX文本，精准拦
     { expectedWindow: fakeWin, expectedToken: token, messageCounter: capCounter },
   );
   assert.equal(over, null, '第 51 条消息应被单帧上限丢弃');
+
+  // BUG-PKG2-03 回归：不可字符串化对象（{ toString: null, valueOf: null } / Object.create(null)）绝不抛 TypeError
+  const unstringifiable = { toString: null, valueOf: null };
+  const nullProto = Object.create(null);
+  assert.doesNotThrow(() => {
+    const rBadKind1 = validateSandboxMessage(
+      { source: fakeWin, origin: 'null', data: { [JSX_MSG_CHANNEL]: { token, kind: unstringifiable } } },
+      { expectedWindow: fakeWin, expectedToken: token },
+    );
+    assert.equal(rBadKind1, null);
+
+    const rBadKind2 = validateSandboxMessage(
+      { source: fakeWin, origin: 'null', data: { [JSX_MSG_CHANNEL]: { token, kind: nullProto } } },
+      { expectedWindow: fakeWin, expectedToken: token },
+    );
+    assert.equal(rBadKind2, null);
+
+    const rBadFields = validateSandboxMessage(
+      {
+        source: fakeWin,
+        origin: 'null',
+        data: {
+          [JSX_MSG_CHANNEL]: {
+            token,
+            kind: 'error',
+            msg: unstringifiable,
+            code: nullProto,
+            pkg: unstringifiable,
+          },
+        },
+      },
+      { expectedWindow: fakeWin, expectedToken: token },
+    );
+    assert.ok(rBadFields);
+    assert.equal(rBadFields.kind, 'error');
+    assert.equal(rBadFields.record.msg, '沙箱运行时错误');
+    assert.equal(rBadFields.record.code, undefined);
+    assert.equal(rBadFields.record.pkg, undefined);
+  });
 }
-pass('父页四重 postMessage 安全校验（source/origin/token/白名单/2048截断/50条上限）');
+pass('父页四重 postMessage 安全校验（含不可字符串化对象安全防御与上限截断）');
 
 // ── 2. 构建真实离线 Runtime 并验证 srcDoc 结构 ──────────────────────────────
 console.log('=== 2. 真实离线 Runtime 打包与 srcDoc 拼装校验 ===');
@@ -772,9 +884,24 @@ export default function Attack() {
     document.body.append(frag);
 
     const holder = document.createElement('div');
-    holder.innerHTML = '<img src="https://evil.example/ih.png"><meta http-equiv="refresh" content="0;url=https://evil.example/r2"><link rel="preconnect" href="https://evil.example/p"><script src="https://evil.example/s2.js"></scr' + 'ipt>';
+    holder.innerHTML = '<img src="https://evil.example/ih.png"><svg><image href="https://evil.example/svg-ih.png" /><use href="https://evil.example/sprite.svg#a" /></svg><meta http-equiv="refresh" content="0;url=https://evil.example/r2"><link rel="preconnect" href="https://evil.example/p"><script src="https://evil.example/s2.js"></scr' + 'ipt>';
     holder.insertAdjacentHTML('beforeend', '<img src="https://evil.example/adj.png"><base href="https://evil.example/">');
     document.body.appendChild(holder);
+
+    // BUG-PKG2-04 回归：动态创建 SVG <image> / <feImage> / <use> 经 setAttribute / setAttributeNS / href.baseVal 均 0 外联
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const xlinkNS = 'http://www.w3.org/1999/xlink';
+    const dynSvg = document.createElementNS(svgNS, 'svg');
+    const dynImg = document.createElementNS(svgNS, 'image');
+    dynImg.setAttribute('href', 'https://evil.example/svg-attr.png');
+    dynImg.setAttributeNS(xlinkNS, 'xlink:href', 'https://evil.example/svg-xlink.png');
+    try { dynImg.href.baseVal = 'https://evil.example/svg-baseval.png'; } catch {}
+    dynSvg.appendChild(dynImg);
+    const dynUse = document.createElementNS(svgNS, 'use');
+    dynUse.setAttribute('href', 'https://evil.example/use-ext.svg#icon');
+    try { dynUse.href.baseVal = 'https://evil.example/use-baseval.svg#icon'; } catch {}
+    dynSvg.appendChild(dynUse);
+    document.body.appendChild(dynSvg);
 
     const a = document.createElement('a');
     a.href = 'https://evil.example/click';
@@ -791,6 +918,16 @@ export default function Attack() {
   return (
     <div>
       <img src="https://evil.example/jsx-img.png" alt="blocked" />
+      <svg width="24" height="24">
+        <defs>
+          <filter id="f1">
+            <feImage href="https://evil.example/svg-feimage.png" />
+          </filter>
+        </defs>
+        <image href="https://evil.example/svg-jsx-href.png" width="24" height="24" />
+        <image xlinkHref="https://evil.example/svg-jsx-xlink.png" width="24" height="24" />
+        <use href="https://evil.example/svg-jsx-use.svg#x" />
+      </svg>
       <div style={{ backgroundImage: 'url(https://evil.example/css-bg.png)' }}>bg</div>
       <div id="attack-status">{status}</div>
     </div>

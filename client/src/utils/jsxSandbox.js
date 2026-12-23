@@ -139,17 +139,50 @@ function canStartRegex(prevToken) {
   return false;
 }
 
+function countPrecedingBackslashes(str, idx) {
+  let n = 0;
+  for (let p = idx - 1; p >= 0 && str.charCodeAt(p) === 92; p--) n++;
+  return n;
+}
+
+// 循环转义字面量（字符串/模板/RegExp）内的危险边界序列：
+// - 循环执行以彻底消除重叠序列（如 `<!-->` 先消 `<!--` 再消 `-->`）；
+// - 检查 `<` 前紧邻的反斜杠数量：若为奇数个（如 `\<!--`、`\</script`），保留原 `\<`
+//   并将后续字符转义为 `\x21`/`\x2f`，绝不拼成 `\\x3c` 破坏原字面量求值语义。
 function escapeLiteralAngles(text) {
-  return text.replace(RAW_SCRIPT_BREAKOUT_G_RE, (m) =>
-    m.replace(/</g, '\\x3c').replace(/>/g, '\\x3e'),
-  );
+  let out = text;
+  let guard = 0;
+  while (RAW_SCRIPT_BREAKOUT_RE.test(out) && guard < 16) {
+    guard++;
+    const next = out.replace(RAW_SCRIPT_BREAKOUT_G_RE, (m, _g1, offset, str) => {
+      if (m[0] === '<') {
+        const bs = countPrecedingBackslashes(str, offset);
+        if (bs % 2 === 1) {
+          return '<' + (m[1] === '!' ? '\\x21' : '\\x2f') + m.slice(2);
+        }
+        return '\\x3c' + m.slice(1);
+      }
+      return m.slice(0, -1) + '\\x3e';
+    });
+    if (next === out) break;
+    out = next;
+  }
+  return out;
 }
 
 function neutralizeCommentBreakouts(text) {
-  return text
-    .replace(/<\/script/gi, '< /script')
-    .replace(/<!--/g, '< !--')
-    .replace(/-->/g, '-- >');
+  let out = text;
+  let guard = 0;
+  while (RAW_SCRIPT_BREAKOUT_RE.test(out) && guard < 16) {
+    guard++;
+    const next = out
+      .replace(/<\/script/gi, '< /script')
+      .replace(/<!--/g, '< !--')
+      .replace(/-->/g, '-- >');
+    if (next === out) break;
+    out = next;
+  }
+  return out;
 }
 
 function countNewlines(str) {
@@ -443,13 +476,21 @@ export function escapeJsForInlineScript(code) {
       continue;
     }
 
-    // 代码运算符语境：`<!--` 拆为 `< !--`
+    // 代码运算符语境：`<!--` 拆为 `< !--`（若紧随 `>`，下一字符也会与 `--` 隔开避免残留 `-->`）
     if (ch === '<' && code[i + 1] === '!' && code[i + 2] === '-' && code[i + 3] === '-') {
       out += '< !--';
       pushToken({ type: 'punct', value: '<' });
       pushToken({ type: 'punct', value: '!' });
       pushToken({ type: 'punct', value: '--' });
       i += 4;
+      continue;
+    }
+
+    // 防止代码语境前序 `--`（如刚拆开的 `< !--`）与紧随 `>` 拼出 `-->`
+    if (ch === '>' && out.endsWith('--')) {
+      out += ' >';
+      pushToken({ type: 'punct', value: '>' });
+      i++;
       continue;
     }
 
@@ -562,8 +603,8 @@ export function staticSecurityPrecheck(jsCode) {
           tokens.push(prev);
           advance(tpl.end - i);
         } else {
-          // 含插值模板：递归扫描每个 `${...}` 内部表达式
-          let cur = i + 1;
+          // 含插值模板：递归扫描每个 `${...}` 内部表达式（起始游标严格对齐起始反引号 `i`，维护 i === cur 不变量）
+          let cur = i;
           for (let e = 0; e < tpl.exprs.length; e++) {
             const expr = tpl.exprs[e];
             advance(expr.start - cur);
@@ -895,7 +936,8 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   var reportedErrs=typeof WeakSet==='function'?new WeakSet():null;
 
   function clampStr(v){
-    var s=v==null?'':String(v);
+    var s='';
+    try{s=v==null?'':String(v);}catch(_){s='[unserializable]';}
     return s.length>MAX_FIELD?strSlice.call(s,0,MAX_FIELD):s;
   }
 
@@ -1207,13 +1249,22 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   // URL 与 DOM 同步净化拦截器（杜绝 Chromium page.on('request') 提前发包）
   var FORBIDDEN_TAGS={META:1,BASE:1,LINK:1,SCRIPT:1,IFRAME:1,OBJECT:1,EMBED:1};
   var MEDIA_SRC_TAGS={IMG:1,AUDIO:1,VIDEO:1,SOURCE:1,TRACK:1};
+  var SVG_DATA_HREF_TAGS={IMAGE:1,FEIMAGE:1};
+  var SVG_FRAGMENT_HREF_TAGS={USE:1};
   var BLOCKED_URL_TAGS={SCRIPT:1,LINK:1,IFRAME:1,OBJECT:1,EMBED:1};
+  var XLINK_NS='http://www.w3.org/1999/xlink';
 
   function isSafeInlineDataUrl(val){
     if(val==null)return true;
     var s=String(val).trim();
     if(!s)return true;
     return /^(?:data:|blob:)/i.test(s);
+  }
+  function isSafeHashRef(val){
+    if(val==null)return true;
+    var s=String(val).trim();
+    if(!s)return true;
+    return s[0]==='#';
   }
   function isSafeSrcset(val){
     if(val==null)return true;
@@ -1283,14 +1334,54 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   guardUrlProp(typeof HTMLAnchorElement!=='undefined'&&HTMLAnchorElement.prototype,'ping','deny');
   guardUrlProp(typeof HTMLAreaElement!=='undefined'&&HTMLAreaElement.prototype,'ping','deny');
 
+  // 同步拦截 SVG <image>/<feImage>/<use> 的 href.baseVal（SVGAnimatedString）
+  function guardSvgHrefProp(proto,mode){
+    if(!proto)return;
+    var desc=objGetDesc(proto,'href');
+    if(!desc||!desc.get)return;
+    var cache=typeof WeakMap==='function'?new WeakMap():null;
+    try{
+      objDefine(proto,'href',{
+        get:function(){
+          var anim=desc.get.call(this);
+          if(!anim||typeof anim!=='object')return anim;
+          if(cache&&cache.has(anim))return cache.get(anim);
+          var proxy=objCreate(null);
+          objDefine(proxy,'baseVal',{
+            get:function(){return anim.baseVal;},
+            set:function(v){
+              var ok=mode==='hash'?isSafeHashRef(v):isSafeInlineDataUrl(v);
+              if(!ok){
+                reportCsp('离线沙箱禁止 SVG 外链 href.baseVal','MEDIA_BLOCKED');
+                return;
+              }
+              anim.baseVal=v;
+            },
+            enumerable:true,configurable:false
+          });
+          objDefine(proxy,'animVal',{get:function(){return anim.animVal;},enumerable:true,configurable:false});
+          if(cache)cache.set(anim,proxy);
+          return proxy;
+        },
+        configurable:false,
+        enumerable:desc.enumerable
+      });
+    }catch(_){}
+  }
+  guardSvgHrefProp(typeof SVGImageElement!=='undefined'&&SVGImageElement.prototype,'data');
+  guardSvgHrefProp(typeof SVGFEImageElement!=='undefined'&&SVGFEImageElement.prototype,'data');
+  guardSvgHrefProp(typeof SVGUseElement!=='undefined'&&SVGUseElement.prototype,'hash');
+
   // 同步拦截 Element.prototype.setAttribute / setAttributeNS
   var origSetAttr=Element.prototype.setAttribute;
   var origSetAttrNS=Element.prototype.setAttributeNS;
   var origRemoveAttr=Element.prototype.removeAttribute;
+  var origRemoveAttrNS=Element.prototype.removeAttributeNS;
   function checkAndFilterAttr(el,rawName,val){
     var tag=el&&el.tagName?String(el.tagName).toUpperCase():'';
     var attr=String(rawName||'').toLowerCase();
-    if(BLOCKED_URL_TAGS[tag]&&(attr==='src'||attr==='href'||attr==='srcset'||attr==='data'||attr==='srcdoc')){
+    var isHrefAttr=attr==='href'||attr==='xlink:href'||(attr.length>5&&attr.slice(-5)===':href');
+    if(BLOCKED_URL_TAGS[tag]&&(attr==='src'||isHrefAttr||attr==='srcset'||attr==='data'||attr==='srcdoc')){
       reportCsp('离线沙箱禁止 <'+tag.toLowerCase()+'> 设置 '+attr,'MEDIA_BLOCKED');
       return {block:true};
     }
@@ -1303,6 +1394,14 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
         reportCsp('离线沙箱禁止 <'+tag.toLowerCase()+'> 外链 srcset','MEDIA_BLOCKED');
         return {block:true};
       }
+    }
+    if(SVG_DATA_HREF_TAGS[tag]&&isHrefAttr&&!isSafeInlineDataUrl(val)){
+      reportCsp('离线沙箱禁止 SVG <'+tag.toLowerCase()+'> 非 data:/blob: 外链 '+attr,'MEDIA_BLOCKED');
+      return {block:true};
+    }
+    if(SVG_FRAGMENT_HREF_TAGS[tag]&&isHrefAttr&&!isSafeHashRef(val)){
+      reportCsp('离线沙箱禁止 SVG <use> 非内部 # 片段外链 '+attr,'MEDIA_BLOCKED');
+      return {block:true};
     }
     if((tag==='A'||tag==='AREA')&&attr==='ping'){
       reportCsp('离线沙箱禁止链接 ping 属性','MEDIA_BLOCKED');
@@ -1404,6 +1503,24 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
         });
         var sv=node.getAttribute&&node.getAttribute('srcset');
         if(sv&&!isSafeSrcset(sv)){origRemoveAttr.call(node,'srcset');reportCsp('离线沙箱已拦截 <'+tag.toLowerCase()+'> 外链 srcset','MEDIA_BLOCKED');}
+      }
+      if(SVG_DATA_HREF_TAGS[tag]||SVG_FRAGMENT_HREF_TAGS[tag]){
+        var isHashOnly=!!SVG_FRAGMENT_HREF_TAGS[tag];
+        var checkFn=isHashOnly?isSafeHashRef:isSafeInlineDataUrl;
+        ['href','xlink:href'].forEach(function(a){
+          var av=node.getAttribute&&node.getAttribute(a);
+          if(av&&!checkFn(av)){
+            origRemoveAttr.call(node,a);
+            reportCsp('离线沙箱已拦截 SVG <'+tag.toLowerCase()+'> 外链 '+a,'MEDIA_BLOCKED');
+          }
+        });
+        if(node.getAttributeNS){
+          var xav=node.getAttributeNS(XLINK_NS,'href');
+          if(xav&&!checkFn(xav)){
+            if(origRemoveAttrNS)origRemoveAttrNS.call(node,XLINK_NS,'href');
+            reportCsp('离线沙箱已拦截 SVG <'+tag.toLowerCase()+'> 外链 xlink:href','MEDIA_BLOCKED');
+          }
+        }
       }
       if(tag==='STYLE'&&hasDisallowedCssUrl(node.textContent||'')){
         node.textContent=stripDisallowedCssUrl(node.textContent||'');
@@ -1519,7 +1636,8 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
 
   // 同步拦截链接跳转与表单提交（捕获阶段 + 原型方法）
   function isDisallowedAnchorHref(el){
-    var href=el&&el.getAttribute?el.getAttribute('href'):'';
+    if(!el||!el.getAttribute)return false;
+    var href=el.getAttribute('href')||el.getAttribute('xlink:href')||(el.getAttributeNS?el.getAttributeNS(XLINK_NS,'href'):'');
     if(!href)return false;
     var trimmed=String(href).trim();
     if(!trimmed||trimmed[0]==='#')return false;
@@ -1588,7 +1706,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
           }
         }
       });
-      obs.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['src','srcset','href','poster','style']});
+      obs.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['src','srcset','href','xlink:href','poster','style']});
     }catch(_){}
   }
 
@@ -1920,24 +2038,27 @@ export function validateSandboxMessage(event, options = {}) {
     return null;
   }
 
-  // 4. 字段白名单 + 截断 + 单帧上限 + 行号还原
-  const kind = Object.prototype.hasOwnProperty.call(payload, 'kind') ? String(payload.kind) : '';
-  if (!ALLOWED_MSG_KINDS.has(kind)) return null;
+  // 4. 字段白名单 + 严格字符串类型校验（防不可字符串化对象抛 TypeError）+ 截断 + 单帧上限 + 行号还原
+  const rawKind = Object.prototype.hasOwnProperty.call(payload, 'kind') ? payload.kind : null;
+  if (typeof rawKind !== 'string' || !ALLOWED_MSG_KINDS.has(rawKind)) return null;
+  const kind = rawKind;
 
   if (kind === 'ready') {
     return { kind: 'ready' };
   }
 
   if (messageCounter && typeof messageCounter === 'object') {
-    const cur = Number(messageCounter.count) || 0;
+    const cur =
+      typeof messageCounter.count === 'number' && Number.isFinite(messageCounter.count)
+        ? messageCounter.count
+        : 0;
     if (cur >= maxMessages) return null;
     messageCounter.count = cur + 1;
   }
 
   const clampField = (val) => {
-    if (val == null) return undefined;
-    const s = String(val);
-    return s.length > JSX_MAX_MESSAGE_FIELD_LEN ? s.slice(0, JSX_MAX_MESSAGE_FIELD_LEN) : s;
+    if (typeof val !== 'string') return undefined;
+    return val.length > JSX_MAX_MESSAGE_FIELD_LEN ? val.slice(0, JSX_MAX_MESSAGE_FIELD_LEN) : val;
   };
 
   const compiledLine =
@@ -1955,7 +2076,7 @@ export function validateSandboxMessage(event, options = {}) {
       : undefined;
 
   const line = compiledLine != null ? mapSandboxLineToSource(compiledLine, lineMap) : undefined;
-  const msg = clampField(Object.prototype.hasOwnProperty.call(payload, 'msg') ? payload.msg : '');
+  const msg = clampField(Object.prototype.hasOwnProperty.call(payload, 'msg') ? payload.msg : undefined);
   const code = clampField(Object.prototype.hasOwnProperty.call(payload, 'code') ? payload.code : undefined);
   const pkg = clampField(Object.prototype.hasOwnProperty.call(payload, 'pkg') ? payload.pkg : undefined);
 
