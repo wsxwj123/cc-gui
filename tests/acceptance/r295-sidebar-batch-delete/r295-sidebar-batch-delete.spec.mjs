@@ -62,6 +62,8 @@ test('T1 【复现】左侧会话面板提供批量删除入口，可多选勾�
   await expect(projRow2).toBeVisible({ timeout: 20_000 });
   await page.waitForTimeout(300);
   await dismissOverlays(page);
-  await projRow2.click();
+  if ((await projRow2.getAttribute('aria-expanded')) !== 'true') {
+    await projRow2.click();
+  }
   await expect(page.locator('aside').getByRole('button', { name: /R295 批量删除测试会话/ }), '刷新后被批量删除的会话不应复活').toHaveCount(1, { timeout: 10_000 });
 });
