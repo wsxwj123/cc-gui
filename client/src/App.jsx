@@ -1205,7 +1205,10 @@ function TopbarWorkspacePicker() {
     if (!(await ensureWorkspaceTrusted(proj.path))) return;
     const st = useStore.getState();
     st.setSelectedProject(proj);
-    if (proj.hash) st.fetchSessions(proj.hash, { silent: true });
+    if (proj.hash) {
+      st.fetchSessions(proj.hash, { silent: true });
+      window.dispatchEvent(new CustomEvent('cgui:reveal-project', { detail: { hash: proj.hash } }));
+    }
   };
 
   const browseProject = async () => {
@@ -1238,6 +1241,9 @@ function TopbarWorkspacePicker() {
       if (proj) {
         st.setSelectedProject(proj);
         st.fetchSessions(proj.hash, { silent: true });
+        if (proj.hash) {
+          window.dispatchEvent(new CustomEvent('cgui:reveal-project', { detail: { hash: proj.hash } }));
+        }
       }
     } catch {}
   };

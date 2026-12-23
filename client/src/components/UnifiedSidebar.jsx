@@ -16,7 +16,7 @@ import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { resolveSessionTitle } from '../utils/sessionTitle.js';
 import { forkTitleFor, beginFork, endFork } from '../utils/forkTitle.js';
 import { queueKeyFor } from '../utils/steerQueue.js';
-import { composePanelProjects, composePanelSessions, sessionQueryMatchHashes, sortProjectRows, flattenSessionRows, singleModeVisibleProjects, sessionEmptyHint, showAccessSettingsButton, reorderManual, watcherRefreshTargets, clampPaneIndex, ACCESS_DENIED_HINT, setSidebarShownProjects } from '../utils/projectPanel.js';
+import { composePanelProjects, composePanelSessions, sessionQueryMatchHashes, sortProjectRows, flattenSessionRows, singleModeVisibleProjects, sessionEmptyHint, showAccessSettingsButton, reorderManual, watcherRefreshTargets, clampPaneIndex, ACCESS_DENIED_HINT, setSidebarShownProjects, computeOffsetTopInContainer, computeRevealScrollTop } from '../utils/projectPanel.js';
 import { pickDirectory, isTauri } from '../utils/pickDirectory.js';
 import { completionTracker } from '../utils/sessionDots.js';
 import { AnchoredPopover } from './SessionSelectors.jsx';
@@ -344,6 +344,62 @@ export function UnifiedSidebar() {
     useStore.getState().ensureProjectExpanded(hash);
     if (!useStore.getState().sessionsByProject[hash]) useStore.getState().fetchSessionsForPanel(hash);
   }, [selectedProject?.hash]);
+
+  // r285:顶栏选择工作区后,确保目标工作区展开并将侧栏滚动容器定位到该工作区顶部。
+  // 严禁使用 el.scrollIntoView()(WKWebView/WebView2 下会把外层容器连同顶栏拉偏出视口),
+  // 仅通过纯布局偏移计算目标 scrollTop 并直接写入 listScrollRef.current.scrollTop。
+  const listScrollRef = useRef(null);
+  useEffect(() => {
+    let raf1 = null;
+    let raf2 = null;
+    let seq = 0;
+    const cancelPending = () => {
+      if (raf1 !== null) { cancelAnimationFrame(raf1); raf1 = null; }
+      if (raf2 !== null) { cancelAnimationFrame(raf2); raf2 = null; }
+    };
+    const scrollToProject = (hash, token) => {
+      cancelPending();
+      raf1 = requestAnimationFrame(() => {
+        raf1 = null;
+        raf2 = requestAnimationFrame(() => {
+          raf2 = null;
+          if (token !== seq) return;
+          const container = listScrollRef.current;
+          const row = projRowRefs.current.get(hash)?.current;
+          if (!container || !row) return;
+          const rowTop = computeOffsetTopInContainer(row, container);
+          const targetTop = computeRevealScrollTop({
+            rowTop,
+            containerScrollHeight: container.scrollHeight,
+            containerClientHeight: container.clientHeight,
+          });
+          if (targetTop === null) return;
+          container.scrollTop = targetTop;
+        });
+      });
+    };
+    const onReveal = (e) => {
+      const hash = e?.detail?.hash;
+      if (!hash) return;
+      const token = ++seq;
+      const st = useStore.getState();
+      st.ensureProjectExpanded(hash);
+      const fetchPromise = !st.sessionsByProject[hash] ? st.fetchSessionsForPanel(hash) : null;
+      scrollToProject(hash, token);
+      if (fetchPromise && typeof fetchPromise.finally === 'function') {
+        fetchPromise.finally(() => {
+          if (token !== seq) return;
+          scrollToProject(hash, token);
+        });
+      }
+    };
+    window.addEventListener('cgui:reveal-project', onReveal);
+    return () => {
+      seq += 1;
+      cancelPending();
+      window.removeEventListener('cgui:reveal-project', onReveal);
+    };
+  }, []);
 
   // ── 刷新(watcher 多路,600ms 全局去抖):钻入组刷新 + 旧槽跟刷 + 未知项目冒出 ──
   useEffect(() => {
@@ -847,6 +903,9 @@ export function UnifiedSidebar() {
         useStore.getState().fetchSessions(proj.hash, { silent: true });
         useStore.getState().ensureProjectExpanded(proj.hash);
         useStore.getState().fetchSessionsForPanel(proj.hash);
+        if (proj.hash) {
+          window.dispatchEvent(new CustomEvent('cgui:reveal-project', { detail: { hash: proj.hash } }));
+        }
       }
       try {
         const parent = clean.replace(/\/[^/]+\/?$/, '') || '/';
@@ -1347,7 +1406,7 @@ export function UnifiedSidebar() {
           )}
         </div>
       </div>
-      <div className="flex-1 overflow-y-auto px-2 stagger">
+      <div ref={listScrollRef} className="relative flex-1 overflow-y-auto px-2 stagger">
         {searchQuery.length >= 2 && (
           <GlobalSearchResults q={searchQuery} onPick={handlePickHit} />
         )}
