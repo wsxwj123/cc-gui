@@ -91,11 +91,15 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+CUPRE_URL="$(node -e 'console.log(require("url").pathToFileURL(process.argv[1]).href)' "$WORKTREE/tests/unit/q8-helpers/cu-preload.mjs")"
+
 if [ "$USE_SANDBOX" = 1 ]; then
-  HOME="$ROOT/home" USERPROFILE="$ROOT/home" PORT="$BPORT" CGUI_DISABLE_FILE_WATCHER=1 \
+  HOME="$ROOT/home" USERPROFILE="$ROOT/home" CU_TEST_HOME="$ROOT/home" PORT="$BPORT" CGUI_DISABLE_FILE_WATCHER=1 \
+    NODE_OPTIONS="--import=$CUPRE_URL" \
     sandbox-exec -f "$SBPROFILE" node "$WORKTREE/server/index.js" > "$RUN_DIR/server.log" 2>&1 &
 else
-  HOME="$ROOT/home" USERPROFILE="$ROOT/home" PORT="$BPORT" CGUI_DISABLE_FILE_WATCHER=1 \
+  HOME="$ROOT/home" USERPROFILE="$ROOT/home" CU_TEST_HOME="$ROOT/home" PORT="$BPORT" CGUI_DISABLE_FILE_WATCHER=1 \
+    NODE_OPTIONS="--import=$CUPRE_URL" \
     node "$WORKTREE/server/index.js" > "$RUN_DIR/server.log" 2>&1 &
 fi
 echo "backend $!" >> "$PIDFILE"
