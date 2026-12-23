@@ -86,7 +86,8 @@ import { initialExpandedProjects, toggleExpanded } from '../../client/src/utils/
   assert.match(sb, /分组方式[\s\S]*?排序方式/, 't5: 弹层两段');
   assert.match(sb, /桌面端拖拽/, 't5: 手机置灰注文案');
   assert.match(sb, /view\.groupMode === 'single' && flatSessions\.map/, 't5: 单列表平铺分支');
-  assert.match(sb, /sortProjectRows\(rows, \{\s*sortMode: view\.sortMode, order: drag \? drag\.preview : view\.projectOrder, pinned: pinnedProjSet,/, 't5: 排序接线(拖拽预览优先)');
+  // r302 方案 A：顶部已有独立「置顶」栏目，下方主工作区保留图钉并按纯时间/手动序自然停留
+  assert.match(sb, /sortProjectRows\(rows, \{\s*sortMode: view\.sortMode, order: drag \? drag\.preview : view\.projectOrder,\s*\}\)/, 't5: 排序接线(拖拽预览优先，方案 A 自然留原位)');
   // r26-I1 二次换锚:并回下沉到 store 层(putSidebarView 唯一真相源),组件直传 preview。
   assert.match(sb, /putSidebarView\(\{ projectOrder: drag\.preview \}\)/, 't5: 松手才落 prefs(r26-I1:并回在 store 层)');
   assert.doesNotMatch(sb, /from 'lucide-react'/, 't5: 零裸 lucide(守卫)');

@@ -27,10 +27,10 @@ const mk = (sessionId, t) => ({ sessionId, lastActivity: `2026-01-0${t}T00:00:00
   assert.deepEqual(rows2.map((r) => r.sessionId), ['B', 'A'], 't3: 数组形态 pinned');
 }
 
-// t4 侧栏接线:平铺调用点传 pinnedSessSet
+// t4 侧栏接线:r302 方案 A 顶部独立「置顶」栏目后，单列表平铺保留图钉按纯时间自然停留并支持全局归档开关
 {
   const sb = readFileSync(new URL('../../client/src/components/UnifiedSidebar.jsx', import.meta.url), 'utf8');
-  assert.match(sb, /flattenSessionRows\(sessionsByProject, visibleHashes, pinnedSessSet\)/, 't4: 平铺传置顶集');
+  assert.match(sb, /flattenSessionRows\(sessionsByProject, singleCandidateHashes, null, \{ showArchived: sidebarFilters\.archivedOnly \}\)/, 't4: 平铺方案 A 接线');
 }
 
 console.log('check-r26-i8-flat-pinned-first: all passed');
