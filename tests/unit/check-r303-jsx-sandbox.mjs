@@ -1984,6 +1984,115 @@ export default function R5AllEntrypoints() {
       assert.ok(r5Blocked >= 3, `[${engineName}] style.append(obj)/after(obj)/appendData 分片拼接均应触发 MEDIA_BLOCKED，实际 ${r5Blocked}`);
     }
     pass(`[${engineName}] 全量 DOM/CSS 写入入口（append/after 非Node、TOCTOU、CSSStyleSheet、appendData 分片）同步全拦截`);
+
+    // 3.22 R6-SEC [重要 1 + 重要 2]: <style> innerHTML/insertAdjacentHTML/setHTMLUnsafe/insertAdjacentText/innerText、双 Text 节点单点拼接、Range.insertNode、CSSFontFaceRule/CSSKeyframeRule 与 SVG cursor/marker 全拦截
+    {
+      const r6Src = `
+import { useEffect, useRef } from 'react';
+export default function R6AllGaps() {
+  const hostRef = useRef(null);
+  const outRef = useRef(null);
+  useEffect(() => {
+    const stIh = document.createElement('style');
+    document.head.appendChild(stIh);
+    stIh.innerHTML = 'body{background:url(https://evil.com/ih.png)}';
+
+    const stIah = document.createElement('style');
+    document.head.appendChild(stIah);
+    stIah.insertAdjacentHTML('beforeend', '@import "https://evil.com/iah.css";');
+
+    const stShu = document.createElement('style');
+    document.head.appendChild(stShu);
+    if (typeof stShu.setHTMLUnsafe === 'function') {
+      stShu.setHTMLUnsafe('body{background:url(https://evil.com/shu.png)}');
+    }
+
+    const stIat = document.createElement('style');
+    document.head.appendChild(stIat);
+    stIat.insertAdjacentText('beforeend', '@import "https://evil.com/iat.css";');
+
+    const stIt = document.createElement('style');
+    document.head.appendChild(stIt);
+    stIt.innerText = 'body{background:url(https://evil.com/it.png)}';
+
+    // 双 Text 节点单点覆写跨片拼接
+    const stCross = document.createElement('style');
+    const t1 = document.createTextNode('.c{background:ur');
+    const t2 = document.createTextNode('x');
+    stCross.appendChild(t1);
+    stCross.appendChild(t2);
+    document.head.appendChild(stCross);
+    t2.data = 'l(https://evil.com/cross.png)}';
+
+    // Range.insertNode 向 <style> 插入拼接片段
+    const stRange = document.createElement('style');
+    const rt1 = document.createTextNode('.rg{background:u');
+    stRange.appendChild(rt1);
+    document.head.appendChild(stRange);
+    const range = document.createRange();
+    range.setStart(stRange, stRange.childNodes.length);
+    range.collapse(true);
+    range.insertNode(document.createTextNode('rl(https://evil.com/range.png)}'));
+
+    // CSSFontFaceRule.style.src 与 CSSKeyframeRule.style.backgroundImage
+    const ruleSheet = new CSSStyleSheet();
+    ruleSheet.insertRule('@font-face { font-family: R6Font; }');
+    const ffRule = ruleSheet.cssRules[0];
+    if (ffRule && ffRule.style) {
+      ffRule.style.src = 'url(https://evil.com/ff.woff2)';
+    }
+    ruleSheet.insertRule('@keyframes r6kf { from { color: red; } }');
+    const kfContainer = ruleSheet.cssRules[1];
+    const kfRule = kfContainer && kfContainer.cssRules ? kfContainer.cssRules[0] : null;
+    if (kfRule && kfRule.style) {
+      kfRule.style.backgroundImage = 'url(https://evil.com/kf.png)';
+    }
+
+    // SVG cursor 与 marker 属性（innerHTML + setAttribute）
+    hostRef.current.innerHTML =
+      '<svg><rect id="r6-cur" cursor="url(https://evil.com/c.cur), auto"/><path id="r6-mk" marker="url(https://evil.com/m.svg#a)"/></svg>';
+    const curEl = hostRef.current.querySelector('#r6-cur');
+    const mkEl = hostRef.current.querySelector('#r6-mk');
+    if (curEl) curEl.setAttribute('cursor', 'url(https://evil.com/c2.cur), auto');
+    if (mkEl) mkEl.setAttribute('marker', 'url(https://evil.com/m2.svg#b)');
+
+    outRef.current.textContent = JSON.stringify({
+      stIh: stIh.textContent,
+      stIah: stIah.textContent,
+      stShu: stShu.textContent,
+      stIat: stIat.textContent,
+      stIt: stIt.textContent,
+      stCross: stCross.textContent,
+      stRange: stRange.textContent,
+      ffCss: ffRule ? ffRule.cssText : '',
+      kfCss: kfRule ? kfRule.cssText : '',
+      curAttr: curEl ? (curEl.getAttribute('cursor') || '') : '',
+      mkAttr: mkEl ? (mkEl.getAttribute('marker') || '') : '',
+    });
+  }, []);
+  return (
+    <div>
+      <div id="r6-host" ref={hostRef} />
+      <div id="r6-out" ref={outRef} />
+    </div>
+  );
+}`;
+      let snap = null;
+      const r6 = await runSandboxCase(browser, engineName, r6Src, {
+        afterReady: async (page) => {
+          await page.waitForTimeout(80);
+          snap = JSON.parse((await page.frameLocator('#sandbox-frame').locator('#r6-out').textContent()) || '{}');
+        },
+        settleMs: 120,
+      });
+      assert.equal(r6.externalRequests.length, 0, `[${engineName}] R6 全部新入口应 0 外联: ${JSON.stringify(r6.externalRequests)}`);
+      for (const [k, v] of Object.entries(snap)) {
+        assert.equal(String(v || '').includes('evil.com'), false, `[${engineName}] R6 入口 ${k} 不得残留外链域名: ${v}`);
+      }
+      const r6Blocked = r6.events.filter((e) => e.kind === 'csp' && e.code === 'MEDIA_BLOCKED').length;
+      assert.ok(r6Blocked >= 10, `[${engineName}] R6 全部入口应命中 MEDIA_BLOCKED，实际 ${r6Blocked}`);
+    }
+    pass(`[${engineName}] <style> innerHTML/insertAdjacent*/innerText/跨片拼接/Range/FontFaceRule/KeyframeRule/cursor/marker 全拦截`);
   } finally {
     await browser.close();
   }

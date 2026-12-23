@@ -1748,7 +1748,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       reportCsp('离线沙箱禁止 style 外链 url()','MEDIA_BLOCKED');
       return {block:false,value:stripDisallowedCssUrl(sVal)};
     }
-    if((attr==='fill'||attr==='stroke'||attr==='filter'||attr==='mask'||attr==='clip-path'||attr==='marker-start'||attr==='marker-mid'||attr==='marker-end')&&hasDisallowedCssUrl(sVal)){
+    if((attr==='fill'||attr==='stroke'||attr==='filter'||attr==='mask'||attr==='clip-path'||attr==='cursor'||attr==='marker'||attr==='marker-start'||attr==='marker-mid'||attr==='marker-end')&&hasDisallowedCssUrl(sVal)){
       reportCsp('离线沙箱禁止 SVG 样式属性外链 url()','MEDIA_BLOCKED');
       return {block:true};
     }
@@ -1795,7 +1795,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       reportCsp('离线沙箱禁止外链 ping 属性节点','MEDIA_BLOCKED');
       return {block:true};
     }
-    if((lc==='fill'||lc==='stroke'||lc==='filter'||lc==='mask'||lc==='clip-path'||lc==='marker-start'||lc==='marker-mid'||lc==='marker-end')&&hasDisallowedCssUrl(String(val||''))){
+    if((lc==='fill'||lc==='stroke'||lc==='filter'||lc==='mask'||lc==='clip-path'||lc==='cursor'||lc==='marker'||lc==='marker-start'||lc==='marker-mid'||lc==='marker-end')&&hasDisallowedCssUrl(String(val||''))){
       reportCsp('离线沙箱禁止 SVG 样式属性节点外链 url()','MEDIA_BLOCKED');
       return {block:true};
     }
@@ -1927,7 +1927,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       },
       writable:false,configurable:false
     });
-    var guardedCssProps=['cssText','background','backgroundImage','listStyle','listStyleImage','content','cursor','mask','maskImage','webkitMask','webkitMaskImage','webkitMaskBoxImage','webkitMaskBoxImageSource','borderImage','borderImageSource','filter','clipPath','fill','stroke','shapeOutside','offsetPath','marker','markerStart','markerMid','markerEnd'];
+    var guardedCssProps=['cssText','src','background','backgroundImage','listStyle','listStyleImage','content','cursor','mask','maskImage','webkitMask','webkitMaskImage','webkitMaskBoxImage','webkitMaskBoxImageSource','borderImage','borderImageSource','webkitBorderImage','filter','webkitFilter','clipPath','webkitClipPath','fill','stroke','shapeOutside','webkitShapeOutside','offsetPath','marker','markerStart','markerMid','markerEnd'];
     cssProtos.forEach(function(proto){
       guardedCssProps.forEach(function(cp){
         var d=objGetDesc(proto,cp);
@@ -1949,14 +1949,14 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
         }
       });
     });
-    // Chromium 将 CSS 具体属性置于 CSSStyleDeclaration 实例 named-property 拦截器而非原型 accessor，
-    // 检测到原型无具体 CSS 属性 setter 时，对 Element/CSSStyleRule 的 style getter 套 WeakMap 缓存 Proxy 同步拦截。
+    // Chromium 将 CSS 具体属性置于 CSSStyleDeclaration 实例 named-property 拦截器而非原型 accessor；
+    // 全引擎统一对 ownerProto.style setter 固化并净化，Chromium 元素与全引擎 CSSRule（含 FontFace/Keyframe/Page）的 style getter 套 WeakMap 缓存 Proxy。
     var hasProtoCssAccessors=cssProtos.some(function(p){
       var d=objGetDesc(p,'backgroundImage');
       return !!(d&&d.set);
     });
-    var styleProxyMap=(!hasProtoCssAccessors&&typeof Proxy==='function'&&typeof WeakMap==='function')?new WeakMap():null;
-    var wrapStyleObj=(!hasProtoCssAccessors&&typeof Proxy==='function')?function(rawStyle){
+    var styleProxyMap=(typeof Proxy==='function'&&typeof WeakMap==='function')?new WeakMap():null;
+    var wrapStyleObj=typeof Proxy==='function'?function(rawStyle){
       if(!rawStyle||typeof rawStyle!=='object')return rawStyle;
       if(styleProxyMap&&styleProxyMap.has(rawStyle))return styleProxyMap.get(rawStyle);
       var px=new Proxy(rawStyle,{
@@ -1981,21 +1981,26 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       if(styleProxyMap)styleProxyMap.set(rawStyle,px);
       return px;
     }:null;
-    // 全引擎统一对 ownerProto.style setter 先固化字符串并净化（防 el.style = toctouObj 绕过），
-    // Chromium 无原型 CSS accessor 时同时在 getter 上套用 WeakMap 缓存 Proxy。
-    [
+    var elementStyleProtos=[
       typeof HTMLElement!=='undefined'&&HTMLElement.prototype,
       typeof SVGElement!=='undefined'&&SVGElement.prototype,
-      typeof MathMLElement!=='undefined'&&MathMLElement.prototype,
-      typeof CSSStyleRule!=='undefined'&&CSSStyleRule.prototype
-    ].forEach(function(ownerProto){
+      typeof MathMLElement!=='undefined'&&MathMLElement.prototype
+    ];
+    var cssRuleStyleProtos=[
+      typeof CSSStyleRule!=='undefined'&&CSSStyleRule.prototype,
+      typeof CSSFontFaceRule!=='undefined'&&CSSFontFaceRule.prototype,
+      typeof CSSKeyframeRule!=='undefined'&&CSSKeyframeRule.prototype,
+      typeof CSSPageRule!=='undefined'&&CSSPageRule.prototype
+    ];
+    var guardOwnerStyleProto=function(ownerProto,forceProxy){
       if(!ownerProto)return;
       var sd=objGetDesc(ownerProto,'style');
       if(!sd||(!sd.get&&!sd.set))return;
-      if(!wrapStyleObj&&!sd.set)return;
+      var useProxy=!!(wrapStyleObj&&(forceProxy||!hasProtoCssAccessors));
+      if(!useProxy&&!sd.set)return;
       try{
         var def={
-          get:wrapStyleObj&&sd.get?function(){return wrapStyleObj(sd.get.call(this));}:sd.get,
+          get:useProxy&&sd.get?function(){return wrapStyleObj(sd.get.call(this));}:sd.get,
           configurable:false,
           enumerable:sd.enumerable
         };
@@ -2011,7 +2016,9 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
         }
         objDefine(ownerProto,'style',def);
       }catch(_){}
-    });
+    };
+    elementStyleProtos.forEach(function(p){guardOwnerStyleProto(p,false);});
+    cssRuleStyleProtos.forEach(function(p){guardOwnerStyleProto(p,true);});
   }catch(_){}
 
   // 同步拦截 DOM 插入原型族 + 递归检查 DocumentFragment 与子树
@@ -2088,7 +2095,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
         origRemoveAttr.call(node,'ping');
         reportCsp('离线沙箱已拦截 <'+tag.toLowerCase()+'> 外链 ping','MEDIA_BLOCKED');
       }
-      ['fill','stroke','filter','mask','clip-path','marker-start','marker-mid','marker-end'].forEach(function(pa){
+      ['fill','stroke','filter','mask','clip-path','cursor','marker','marker-start','marker-mid','marker-end'].forEach(function(pa){
         var pav=node.getAttribute&&node.getAttribute(pa);
         if(pav&&hasDisallowedCssUrl(pav)){
           origSetAttr.call(node,pa,stripDisallowedCssUrl(pav));
@@ -2115,7 +2122,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     return true;
   }
 
-  var SUSPECT_HTML_RE=/(?:<\\s*(?:meta|base|link|script|iframe|object|embed|style|template|image|feimage|use)\\b|(?:src|srcset|href|poster|ping|data|style|background|fill|stroke|filter|mask|clip-path|marker-start|marker-mid|marker-end)\\s*=|url\\s*\\(|@import)/i;
+  var SUSPECT_HTML_RE=/(?:<\\s*(?:meta|base|link|script|iframe|object|embed|style|template|image|feimage|use)\\b|(?:src|srcset|href|poster|ping|data|style|background|fill|stroke|filter|mask|clip-path|cursor|marker|marker-start|marker-mid|marker-end)\\s*=|url\\s*\\(|@import)/i;
   function sanitizeHtmlString(html,inSvgContext){
     var s=String(html==null?'':html);
     if(!s||!SUSPECT_HTML_RE.test(s))return s;
@@ -2187,7 +2194,11 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
               sv=stripDisallowedCssUrl(sv);
             }
           }
-          return origTextContentDesc.set.call(this,sv);
+          var out=origTextContentDesc.set.call(this,sv);
+          if(this.parentElement&&getUpperTag(this.parentElement)==='STYLE'){
+            sanitizeStyleElementContent(this.parentElement);
+          }
+          return out;
         },
         configurable:false,enumerable:origTextContentDesc.enumerable
       });
@@ -2209,7 +2220,11 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
               sv=stripDisallowedCssUrl(sv);
             }
           }
-          return origNodeValueDesc.set.call(this,sv);
+          var out=origNodeValueDesc.set.call(this,sv);
+          if(this.parentElement&&getUpperTag(this.parentElement)==='STYLE'){
+            sanitizeStyleElementContent(this.parentElement);
+          }
+          return out;
         },
         configurable:false,enumerable:origNodeValueDesc.enumerable
       });
@@ -2227,7 +2242,11 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
               sv=stripDisallowedCssUrl(sv);
             }
           }
-          return origCharDataDesc.set.call(this,sv);
+          var out=origCharDataDesc.set.call(this,sv);
+          if(this.parentElement&&getUpperTag(this.parentElement)==='STYLE'){
+            sanitizeStyleElementContent(this.parentElement);
+          }
+          return out;
         },
         configurable:false,enumerable:origCharDataDesc.enumerable
       });
@@ -2438,14 +2457,73 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     }catch(_){}
   }
   var SVG_NS='http://www.w3.org/2000/svg';
+  var resolveAdjacentStyleHost=function(el,posLc){
+    if(posLc==='afterbegin'||posLc==='beforeend')return getUpperTag(el)==='STYLE'?el:null;
+    if((posLc==='beforebegin'||posLc==='afterend')&&el&&el.parentElement&&getUpperTag(el.parentElement)==='STYLE'){
+      return el.parentElement;
+    }
+    return null;
+  };
   if(typeof origInsertAdjHTML==='function'){
     try{
       objDefine(Element.prototype,'insertAdjacentHTML',{
         value:function(pos,html){
           var sPos=String(pos);
+          var posLc=sPos.toLowerCase();
+          var sHtml=html==null?'':String(html);
+          var hostStyle=resolveAdjacentStyleHost(this,posLc);
+          if(hostStyle){
+            if(hasDisallowedCssUrl(sHtml)){
+              reportCsp('离线沙箱已拦截 <style>.insertAdjacentHTML 外链规则','MEDIA_BLOCKED');
+              sHtml=stripDisallowedCssUrl(sHtml);
+            }
+            var outStyle=origInsertAdjHTML.call(this,sPos,sHtml);
+            sanitizeStyleElementContent(hostStyle);
+            return outStyle;
+          }
           var inSvg=!!(this&&this.namespaceURI===SVG_NS);
-          return origInsertAdjHTML.call(this,sPos,sanitizeHtmlString(html,inSvg));
+          return origInsertAdjHTML.call(this,sPos,sanitizeHtmlString(sHtml,inSvg));
         },writable:false,configurable:false
+      });
+    }catch(_){}
+  }
+  if(typeof Element.prototype.insertAdjacentText==='function'){
+    var origInsertAdjText=Element.prototype.insertAdjacentText;
+    try{
+      objDefine(Element.prototype,'insertAdjacentText',{
+        value:function(pos,data){
+          var sPos=String(pos);
+          var posLc=sPos.toLowerCase();
+          var sData=data==null?'':String(data);
+          var hostStyle=resolveAdjacentStyleHost(this,posLc);
+          if(hostStyle&&hasDisallowedCssUrl(sData)){
+            reportCsp('离线沙箱已拦截 <style>.insertAdjacentText 外链规则','MEDIA_BLOCKED');
+            sData=stripDisallowedCssUrl(sData);
+          }
+          var out=origInsertAdjText.call(this,sPos,sData);
+          if(hostStyle)sanitizeStyleElementContent(hostStyle);
+          return out;
+        },writable:false,configurable:false
+      });
+    }catch(_){}
+  }
+  var origInnerTextDesc=typeof HTMLElement!=='undefined'&&HTMLElement.prototype?objGetDesc(HTMLElement.prototype,'innerText'):null;
+  if(origInnerTextDesc&&origInnerTextDesc.set){
+    try{
+      objDefine(HTMLElement.prototype,'innerText',{
+        get:origInnerTextDesc.get,
+        set:function(v){
+          var sv=v==null?'':String(v);
+          var isStyle=getUpperTag(this)==='STYLE';
+          if(isStyle&&hasDisallowedCssUrl(sv)){
+            reportCsp('离线沙箱已拦截 <style>.innerText 外链规则','MEDIA_BLOCKED');
+            sv=stripDisallowedCssUrl(sv);
+          }
+          var out=origInnerTextDesc.set.call(this,sv);
+          if(isStyle)sanitizeStyleElementContent(this);
+          return out;
+        },
+        configurable:false,enumerable:origInnerTextDesc.enumerable
       });
     }catch(_){}
   }
@@ -2454,6 +2532,16 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       objDefine(Element.prototype,'innerHTML',{
         get:origInnerHTMLDesc.get,
         set:function(v){
+          if(getUpperTag(this)==='STYLE'){
+            var sv=v==null?'':String(v);
+            if(hasDisallowedCssUrl(sv)){
+              reportCsp('离线沙箱已拦截 <style>.innerHTML 外链规则','MEDIA_BLOCKED');
+              sv=stripDisallowedCssUrl(sv);
+            }
+            var outStyle=origInnerHTMLDesc.set.call(this,sv);
+            sanitizeStyleElementContent(this);
+            return outStyle;
+          }
           var inSvg=!!(this&&this.namespaceURI===SVG_NS);
           return origInnerHTMLDesc.set.call(this,sanitizeHtmlString(v,inSvg));
         },
@@ -2481,6 +2569,16 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     try{
       objDefine(Element.prototype,'setHTMLUnsafe',{
         value:function(html){
+          if(getUpperTag(this)==='STYLE'){
+            var sv=html==null?'':String(html);
+            if(hasDisallowedCssUrl(sv)){
+              reportCsp('离线沙箱已拦截 <style>.setHTMLUnsafe 外链规则','MEDIA_BLOCKED');
+              sv=stripDisallowedCssUrl(sv);
+            }
+            var outStyle=origElSetHTMLUnsafe.call(this,sv);
+            sanitizeStyleElementContent(this);
+            return outStyle;
+          }
           var inSvg=!!(this&&this.namespaceURI===SVG_NS);
           return origElSetHTMLUnsafe.call(this,sanitizeHtmlString(html,inSvg));
         },writable:false,configurable:false
@@ -2542,8 +2640,15 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
           value:function(node){
             if(!sanitizeNodeSubtree(node))return;
             var anc=this&&this.commonAncestorContainer;
-            if(anc)sanitizeStyleTextIfNeeded(anc.nodeType===1?anc:anc.parentElement,node);
-            return origRangeInsertNode.call(this,node);
+            var ancHost=anc?(anc.nodeType===1?anc:anc.parentElement):null;
+            if(ancHost)sanitizeStyleTextIfNeeded(ancHost,node);
+            var out=origRangeInsertNode.call(this,node);
+            if(node&&node.parentElement&&getUpperTag(node.parentElement)==='STYLE'){
+              sanitizeStyleElementContent(node.parentElement);
+            }else if(ancHost&&getUpperTag(ancHost)==='STYLE'){
+              sanitizeStyleElementContent(ancHost);
+            }
+            return out;
           },writable:false,configurable:false
         });
       }catch(_){}
@@ -2554,7 +2659,17 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
         objDefine(Range.prototype,'surroundContents',{
           value:function(newParent){
             if(!sanitizeNodeSubtree(newParent))return;
-            return origRangeSurround.call(this,newParent);
+            var anc=this&&this.commonAncestorContainer;
+            var ancHost=anc?(anc.nodeType===1?anc:anc.parentElement):null;
+            var out=origRangeSurround.call(this,newParent);
+            if(newParent&&getUpperTag(newParent)==='STYLE'){
+              sanitizeStyleElementContent(newParent);
+            }else if(newParent&&newParent.parentElement&&getUpperTag(newParent.parentElement)==='STYLE'){
+              sanitizeStyleElementContent(newParent.parentElement);
+            }else if(ancHost&&getUpperTag(ancHost)==='STYLE'){
+              sanitizeStyleElementContent(ancHost);
+            }
+            return out;
           },writable:false,configurable:false
         });
       }catch(_){}
@@ -2562,7 +2677,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   }
   var domObserverInstance=null;
   var pendingShadowRoots=[];
-  var OBS_OPTS={childList:true,subtree:true,attributes:true,attributeFilter:['src','srcset','href','xlink:href','poster','style','background','ping','fill','stroke','filter','mask','clip-path','marker-start','marker-mid','marker-end']};
+  var OBS_OPTS={childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['src','srcset','href','xlink:href','poster','style','background','ping','fill','stroke','filter','mask','clip-path','cursor','marker','marker-start','marker-mid','marker-end']};
   if(typeof Element.prototype.attachShadow==='function'){
     var origAttachShadow=Element.prototype.attachShadow;
     try{
@@ -2692,6 +2807,13 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
               if(!sanitizeNodeSubtree(n)){
                 try{if(n.parentNode)n.parentNode.removeChild(n);}catch(_){}
               }
+            }
+            if(m.target&&getUpperTag(m.target)==='STYLE'){
+              sanitizeStyleElementContent(m.target);
+            }
+          }else if(m.type==='characterData'&&m.target){
+            if(m.target.parentElement&&getUpperTag(m.target.parentElement)==='STYLE'){
+              sanitizeStyleElementContent(m.target.parentElement);
             }
           }else if(m.type==='attributes'&&m.target){
             sanitizeNodeSubtree(m.target);

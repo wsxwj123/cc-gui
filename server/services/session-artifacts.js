@@ -1002,7 +1002,7 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
               home,
               projectsDir,
             });
-            if (!parentGate.ok && (parentGate.status === 403 || parentGate.status === 504)) {
+            if (!parentGate.ok && (parentGate.status === 403 || parentGate.status === 504 || parentGate.code === 'UNRESOLVED')) {
               return { existsOnDisk: false, forbiddenNow: true, realPath: null };
             }
           }
@@ -1105,10 +1105,7 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
     }
   }
 
-  if (!lst.isFile()) {
-    return { existsOnDisk: false, forbiddenNow: false, realPath: null };
-  }
-  // 复核中间父目录符号链逃逸：末端条目为普通文件时，仍须验证完整真实路径未指向受保护、高危隐藏或越界目录
+  // 先于 lst.isFile() 复核中间父目录符号链逃逸：即使末端撞名目录/FIFO，只要真实路径落入受保护、高危隐藏或越界目录同样判 forbiddenNow
   const realRes = await realpathOutcome(cleanPath, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'gate' });
   if (realRes.timedOut) {
     return { existsOnDisk: false, forbiddenNow: true, realPath: null };
@@ -1136,6 +1133,9 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
     && (isProtectedArtifactPath(filePath, gate.real, { home })
       || isSymlinkEnteringHighRiskDir(cleanPath, gate.real))) {
     return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  if (!lst.isFile()) {
+    return { existsOnDisk: false, forbiddenNow: false, realPath: null };
   }
   return { existsOnDisk: true, forbiddenNow: false, realPath: realRes.real };
 }

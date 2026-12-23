@@ -1558,6 +1558,71 @@ await check('R5-SEC-01: 末端互环符号链（a.md -> b.md -> a.md）在 probe
   assert.ok(restored.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '恢复普通文件后应重新可见');
 });
 
+await check('R6-SEC-01: 中间目录软链指向受保护/越界目录且末端撞名目录时，仍按 forbiddenNow 隐藏并动态返 403', async () => {
+  clearArtifactsCache();
+  const sid = nextSid();
+  const parentDir = path.join(WS, 'dir-collide-sub');
+  const parentBackup = path.join(WS, 'dir-collide-sub-orig');
+  const docFile = path.join(parentDir, 'collide.md');
+  fs.mkdirSync(parentDir, { recursive: true });
+  fs.writeFileSync(docFile, '# collide v2\n');
+
+  // 在 OUTSIDE 与 ~/.ssh 下各自放置与制品同名的子目录 collide.md（非普通文件，lstat.isFile() === false）
+  const outsideCollideDir = path.join(OUTSIDE, 'collide.md');
+  const sshCollideDir = path.join(HOME, '.ssh', 'collide.md');
+  fs.mkdirSync(outsideCollideDir, { recursive: true });
+  fs.mkdirSync(sshCollideDir, { recursive: true });
+
+  writeJsonl(path.join(WS_PROJ_DIR, `${sid}.jsonl`), [
+    mkUser('u1', null, '写入撞名目录测试文档', '2026-12-23T09:00:00.000Z'),
+    mkAssistant('a1', 'u1', [
+      { type: 'tool_use', id: 'dc1', name: 'Write', input: { file_path: docFile, content: '# collide v1\n' } },
+    ], '2026-12-23T09:01:00.000Z'),
+    mkUser('u2', 'a1', '编辑文档', '2026-12-23T09:02:00.000Z'),
+    mkAssistant('a2', 'u2', [
+      { type: 'tool_use', id: 'dc2', name: 'Edit', input: { file_path: docFile, old_string: 'v1', new_string: 'v2' } },
+    ], '2026-12-23T09:03:00.000Z'),
+  ]);
+
+  const aid = fileArtifactId(docFile);
+  const baseList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+  assert.ok(baseList.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '基线状态应可见');
+
+  fs.renameSync(parentDir, parentBackup);
+  try {
+    for (const [label, target] of [['工作区外 OUTSIDE（末端撞名目录）', OUTSIDE], ['~/.ssh（末端撞名目录）', path.join(HOME, '.ssh')]]) {
+      fs.rmSync(parentDir, { force: true });
+      fs.symlinkSync(target, parentDir);
+
+      const swList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+      assert.equal(swList.artifacts.some((a) => a.id === aid), false, `${label} 后列表应隐藏该制品`);
+
+      await assert.rejects(
+        () => getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, version: 2, sdkRead: async () => null }),
+        (err) => err?.status === 403 && err?.code === 'ARTIFACT_FORBIDDEN',
+        `${label} 后详情应动态返 403 ARTIFACT_FORBIDDEN`,
+      );
+      await assert.rejects(
+        () => getSessionArtifactDiff({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, fromVersion: 1, toVersion: 2, sdkRead: async () => null }),
+        (err) => err?.status === 403 && err?.code === 'ARTIFACT_FORBIDDEN',
+        `${label} 后 diff 应动态返 403 ARTIFACT_FORBIDDEN`,
+      );
+      const rHttp = await call('GET', `/api/sessions/${sid}/artifacts/${aid}/versions/2?projectHash=${WS_HASH}`);
+      assert.equal(rHttp.status, 403, `${label} HTTP 详情应返 403`);
+      assert.equal(rHttp.body?.code, 'ARTIFACT_FORBIDDEN');
+      assert.equal(rHttp.text.includes(TMP), false, `HTTP 403 不得泄露路径: ${rHttp.text}`);
+    }
+  } finally {
+    fs.rmSync(parentDir, { force: true });
+    fs.renameSync(parentBackup, parentDir);
+    fs.rmSync(outsideCollideDir, { recursive: true, force: true });
+    fs.rmSync(sshCollideDir, { recursive: true, force: true });
+  }
+
+  const restored = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+  assert.ok(restored.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '恢复原目录后应重新可见');
+});
+
 await check('R2-SEC-03: 悬空中间父目录符号链动态 403 与局域网默认导出 ~/Downloads 软链逃逸 403', async () => {
   // Part A: 悬空中间父目录符号链（如 linkToSsh/missing/sub.md）动态隐藏 + 403，恢复后复原
   clearArtifactsCache();
