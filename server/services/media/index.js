@@ -147,7 +147,7 @@ export function createMediaService(deps = {}) {
       const myEpoch = cacheEpoch;
       const myPromise = (async () => {
         try {
-          const raw = await adapter.getStatus();
+          const raw = await adapter.getStatus({ refresh });
           consecutiveTimeouts = 0;
           const finishedAt = now();
           const normalized = normalizeMediaStatus(raw, platform, finishedAt);

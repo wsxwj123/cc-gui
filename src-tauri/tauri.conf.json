@@ -48,6 +48,11 @@
       "../package.json",
       "../vendor/cua-driver"
     ],
+    "macOS": {
+      "files": {
+        "Resources/darwin-media-key": "../vendor/darwin-media-key/darwin-media-key"
+      }
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper"

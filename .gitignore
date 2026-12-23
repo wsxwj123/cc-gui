@@ -42,3 +42,6 @@ __pycache__/
 
 # r250:取包脚本 scripts/fetch-cua-driver.mjs 下载的驱动二进制(不进库;版本与 SHA256 锁在 vendor/cua-driver.lock.json)
 vendor/cua-driver/
+
+# r305:scripts/build-darwin-media-key.mjs 编译的 macOS 原生媒体键 helper(不进库)
+vendor/darwin-media-key/
