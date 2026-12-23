@@ -115,7 +115,7 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
   return [size, onMouseDown];
 }
 
-export function Splitter({ onMouseDown, onDoubleClick, axis = 'x', title }) {
+export function Splitter({ onMouseDown, onDoubleClick, axis = 'x', title, className = '', style }) {
   const isVert = axis === 'x';
   const [dragging, setDragging] = useState(false);
   const dragCleanupRef = useRef(null);
@@ -150,7 +150,8 @@ export function Splitter({ onMouseDown, onDoubleClick, axis = 'x', title }) {
       onMouseDown={handleDown}
       onDoubleClick={onDoubleClick}
       data-cgui-resizer={axis}
-      className={`${isVert ? 'cgui-resizer' : 'cgui-resizer-y'}${dragging ? ' dragging' : ''}`}
+      style={style}
+      className={`${isVert ? 'cgui-resizer' : 'cgui-resizer-y'}${dragging ? ' dragging' : ''}${className ? ` ${className}` : ''}`}
       title={title || (isVert ? '拖动调节宽度' : '拖动调节高度')}
     />
   );

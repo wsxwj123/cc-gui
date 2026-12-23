@@ -1599,10 +1599,19 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                   budget.expanded
                     ? 'flex min-w-0 min-h-0 overflow-hidden'
                     : budget.rightOverlay
-                      ? 'flex min-h-0 overflow-hidden shadow-popover border-l border-canvas-deep bg-canvas'
+                      ? 'flex min-h-0 overflow-hidden shadow-popover bg-canvas'
                       : 'shrink-0 flex min-h-0 overflow-hidden'
                 }
               >
+                {budget.rightOverlay && !budget.expanded && (
+                  <Splitter
+                    onMouseDown={onRightDrag}
+                    onDoubleClick={resetRightPanelWidth}
+                    axis="x"
+                    className="cgui-resizer-overlay"
+                    title="拖动调节功能面板宽度（双击恢复默认）"
+                  />
+                )}
                 <ErrorBoundary key={rightPanel} label="面板">
                   <RightPanel
                     panelId={rightPanel}

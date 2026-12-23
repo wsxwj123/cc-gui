@@ -16,6 +16,7 @@ import {
   MIN_OVERLAY_W,
   MIN_PANEL_WIDTH,
   MAX_PANEL_WIDTH,
+  DEFAULT_RIGHT_PANEL_WIDTH,
   STORAGE_KEY_PINNED_PANELS,
   STORAGE_KEY_PANEL_WIDTHS,
   STORAGE_KEY_LEGACY_RIGHT_WIDTH,
@@ -33,6 +34,8 @@ import {
   sanitizePanelWidths,
   readPanelWidths,
   writePanelWidths,
+  readUnifiedRightPanelWidth,
+  writeUnifiedRightPanelWidth,
   sanitizePaneWeightsMap,
   readPaneWeightsForCount,
   writePaneWeightsForCount,
@@ -301,7 +304,10 @@ check('8. cgui-pinned-panels 强校验：排除 settings/未知项、去重、�
   assert.deepEqual(readPinnedPanels(st), ['term', 'changes', 'files', 'mcp', 'usage']);
 });
 
-check('9. cgui-panel-widths 强校验：防原型污染、白名单、clamp [260, 620] 与首次回落旧键', () => {
+check('9. cgui-panel-widths 强校验：防原型污染、白名单、clamp [260, 840] 与首次回落旧键', () => {
+  assert.equal(MIN_PANEL_WIDTH, 260);
+  assert.equal(MAX_PANEL_WIDTH, 840);
+  assert.equal(DEFAULT_RIGHT_PANEL_WIDTH, 360);
   const raw = JSON.parse('{"__proto__":{"polluted":1},"constructor":400,"prototype":400,"evil":350,"files":120,"term":999,"changes":430,"mcp":"400","usage":null}');
   const clean = sanitizePanelWidths(raw);
   assert.equal(Object.getPrototypeOf(clean), null, '必须返回 Object.create(null) 无原型对象');
@@ -361,6 +367,72 @@ check('10. cgui-pane-weights 强校验：防原型污染、键白名单、长度
   const extremeClean = sanitizePaneWeightsMap({ 2: [0.06, 1e100] });
   assert.equal('2' in extremeClean, false, '归一化后存在 < 0.05 项的极端比例必须丢弃');
   assert.deepEqual(writePaneWeightsForCount(2, [0.06, 1e100], st), [1, 1], '极端畸形比例应回退等分');
+});
+
+check('11. r286 统一右侧面板宽度读写与平滑迁移：放宽上限至 840、默认 360、兼容旧 cgui-panel-widths', () => {
+  // 空存储返回统一默认宽 360
+  assert.equal(readUnifiedRightPanelWidth(makeMemoryStorage()), DEFAULT_RIGHT_PANEL_WIDTH);
+
+  // cgui-right-panel-width 存在有效值直接使用并 clamp 至 [260, 840]
+  assert.equal(
+    readUnifiedRightPanelWidth(makeMemoryStorage({ [STORAGE_KEY_LEGACY_RIGHT_WIDTH]: '760' })),
+    760,
+  );
+  assert.equal(
+    readUnifiedRightPanelWidth(makeMemoryStorage({ [STORAGE_KEY_LEGACY_RIGHT_WIDTH]: '1200' })),
+    840,
+  );
+  assert.equal(
+    readUnifiedRightPanelWidth(makeMemoryStorage({ [STORAGE_KEY_LEGACY_RIGHT_WIDTH]: '100' })),
+    260,
+  );
+
+  // 单键无效时平滑迁移旧 cgui-panel-widths（单值、多值优先用户拖过值、越界 clamp）
+  assert.equal(
+    readUnifiedRightPanelWidth(makeMemoryStorage({
+      [STORAGE_KEY_LEGACY_RIGHT_WIDTH]: 'bad',
+      [STORAGE_KEY_PANEL_WIDTHS]: JSON.stringify({ changes: 560 }),
+    })),
+    560,
+  );
+  assert.equal(
+    readUnifiedRightPanelWidth(makeMemoryStorage({
+      [STORAGE_KEY_PANEL_WIDTHS]: JSON.stringify({ files: 280 }),
+    })),
+    280,
+  );
+  assert.equal(
+    readUnifiedRightPanelWidth(makeMemoryStorage({
+      [STORAGE_KEY_PANEL_WIDTHS]: JSON.stringify({ files: 300, term: 680 }),
+    })),
+    680,
+  );
+  assert.equal(
+    readUnifiedRightPanelWidth(makeMemoryStorage({
+      [STORAGE_KEY_PANEL_WIDTHS]: JSON.stringify({ term: 1000 }),
+    })),
+    840,
+  );
+  // 旧键损坏或为空对象回退 360
+  assert.equal(
+    readUnifiedRightPanelWidth(makeMemoryStorage({ [STORAGE_KEY_PANEL_WIDTHS]: '{broken' })),
+    360,
+  );
+  assert.equal(
+    readUnifiedRightPanelWidth(makeMemoryStorage({ [STORAGE_KEY_PANEL_WIDTHS]: '{}' })),
+    360,
+  );
+
+  // writeUnifiedRightPanelWidth 落盘至 cgui-right-panel-width 并优先于旧 cgui-panel-widths
+  const st = makeMemoryStorage({
+    [STORAGE_KEY_PANEL_WIDTHS]: JSON.stringify({ files: 300, changes: 500 }),
+  });
+  assert.equal(writeUnifiedRightPanelWidth(780, st), 780);
+  assert.equal(st.getItem(STORAGE_KEY_LEGACY_RIGHT_WIDTH), '780');
+  assert.equal(readUnifiedRightPanelWidth(st), 780);
+  assert.equal(writeUnifiedRightPanelWidth(999, st), 840);
+  assert.equal(writeUnifiedRightPanelWidth(120, st), 260);
+  assert.equal(writeUnifiedRightPanelWidth(Number.NaN, st), 360);
 });
 
 console.log(`\ncheck-r275-layout-budget: ${pass} passed, ${fail} failed`);

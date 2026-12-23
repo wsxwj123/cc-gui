@@ -10,7 +10,8 @@ export const OVERLAY_GUTTER_PX = 16;
 export const MIN_OVERLAY_W = 260;
 
 export const MIN_PANEL_WIDTH = 260;
-export const MAX_PANEL_WIDTH = 620;
+export const MAX_PANEL_WIDTH = 840;
+export const DEFAULT_RIGHT_PANEL_WIDTH = 360;
 export const MAX_PINNED_PANELS = 12;
 
 export const STORAGE_KEY_PINNED_PANELS = 'cgui-pinned-panels';
@@ -183,10 +184,10 @@ export function getDefaultPanelWidth(panelId) {
   return 340;
 }
 
-export function clampPanelWidth(width, fallback = 340) {
+export function clampPanelWidth(width, fallback = DEFAULT_RIGHT_PANEL_WIDTH) {
   const n = typeof width === 'number' ? width : Number(width);
   if (!Number.isFinite(n)) {
-    const fb = Number.isFinite(fallback) ? fallback : 340;
+    const fb = Number.isFinite(fallback) ? fallback : DEFAULT_RIGHT_PANEL_WIDTH;
     return Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(fb)));
   }
   return Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(n)));
@@ -421,7 +422,7 @@ export function writePinnedPanels(panels, storage) {
 /**
  * 强校验 cgui-panel-widths：
  * 写入 Object.create(null)，硬丢弃 __proto__/constructor/prototype；
- * 仅接受 PANEL_META 白名单键且值为有限数字，clamp 至 [260, 620]。
+ * 仅接受 PANEL_META 白名单键且值为有限数字，clamp 至 [260, 840]。
  */
 export function sanitizePanelWidths(raw) {
   const out = Object.create(null);
@@ -444,7 +445,7 @@ function parseLegacyRightWidth(rawStr) {
 
 /**
  * 读取各面板独立记忆宽度；首次为空（未存过 cgui-panel-widths）时读取旧单键 cgui-right-panel-width
- * 并 clamp 至 [260, 620] 作为兼容基线。
+ * 并 clamp 至 [260, 840] 作为兼容基线。
  */
 export function readPanelWidths(storage) {
   const store = resolveStorage(storage);
@@ -482,6 +483,56 @@ export function writePanelWidths(widths, storage) {
   if (store) {
     try {
       store.setItem(STORAGE_KEY_PANEL_WIDTHS, JSON.stringify(clean));
+    } catch {
+      // 忽略无痕/配额异常
+    }
+  }
+  return clean;
+}
+
+/**
+ * r286: 全局统一右侧面板宽度读取：
+ * 1. 优先读取 cgui-right-panel-width 并 clamp 至 [MIN_PANEL_WIDTH, MAX_PANEL_WIDTH]；
+ * 2. 若无有效单键，则从旧 cgui-panel-widths 平滑迁移（优先采纳偏离面板默认宽的用户定制值，取合理最大值）；
+ * 3. 均无有效值时返回 DEFAULT_RIGHT_PANEL_WIDTH (360)。
+ */
+export function readUnifiedRightPanelWidth(storage) {
+  const store = resolveStorage(storage);
+  if (!store) return DEFAULT_RIGHT_PANEL_WIDTH;
+
+  try {
+    const unified = parseLegacyRightWidth(store.getItem(STORAGE_KEY_LEGACY_RIGHT_WIDTH));
+    if (unified !== null) return unified;
+  } catch {
+    // 忽略读取异常
+  }
+
+  try {
+    const rawMapStr = store.getItem(STORAGE_KEY_PANEL_WIDTHS);
+    if (rawMapStr != null) {
+      const clean = sanitizePanelWidths(JSON.parse(rawMapStr));
+      const keys = Object.keys(clean);
+      if (keys.length > 0) {
+        const customVals = keys
+          .filter((k) => clean[k] !== PANEL_META[k].defaultWidth)
+          .map((k) => clean[k]);
+        const candidates = customVals.length > 0 ? customVals : keys.map((k) => clean[k]);
+        return clampPanelWidth(Math.max(...candidates), DEFAULT_RIGHT_PANEL_WIDTH);
+      }
+    }
+  } catch {
+    // 损坏 JSON 或读取异常，回退默认宽度
+  }
+
+  return DEFAULT_RIGHT_PANEL_WIDTH;
+}
+
+export function writeUnifiedRightPanelWidth(width, storage) {
+  const clean = clampPanelWidth(width, DEFAULT_RIGHT_PANEL_WIDTH);
+  const store = resolveStorage(storage);
+  if (store) {
+    try {
+      store.setItem(STORAGE_KEY_LEGACY_RIGHT_WIDTH, String(clean));
     } catch {
       // 忽略无痕/配额异常
     }
