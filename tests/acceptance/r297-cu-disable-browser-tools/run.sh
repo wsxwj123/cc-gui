@@ -27,7 +27,9 @@ pick_port() {
 CUPRE_URL="$(node -e 'console.log(require("url").pathToFileURL(process.argv[1]).href)' "$WORKTREE/tests/unit/q8-helpers/cu-preload.mjs")"
 
 # 第一段：后端工具表、清单、策略、API 与真实驱动 manifest 启动黑盒验证
-NODE_OPTIONS="--import=$CUPRE_URL" node "$SUITE/check-api.mjs"
+API_HOME="$RUN_DIR/api-home"
+mkdir -p "$API_HOME"
+CU_TEST_HOME="$API_HOME" HOME="$API_HOME" USERPROFILE="$API_HOME" NODE_OPTIONS="--import=$CUPRE_URL" node "$SUITE/check-api.mjs"
 
 # 第二段：前端 UI 开关、联动禁用与持久化黑盒验证
 BPORT="$(pick_port "" 6820)"

@@ -8,8 +8,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKTREE = path.resolve(__dirname, '../../..');
 
-// 通过 CU_TEST_HOME 隔离真实 ~/.claude-gui/
-const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r297-cu-api-'));
+// 通过 CU_TEST_HOME 隔离真实 ~/.claude-gui/（若由 run.sh 预注入则复用，否则建临时目录）
+const ownTmp = !process.env.CU_TEST_HOME;
+const tmpHome = process.env.CU_TEST_HOME || fs.mkdtempSync(path.join(os.tmpdir(), 'r297-cu-api-'));
 process.env.CU_TEST_HOME = tmpHome;
 
 const BROWSER_TOOLS = [
@@ -126,4 +127,4 @@ async function main() {
 
 main()
   .catch((e) => { console.error(e); process.exitCode = 1; })
-  .finally(() => { fs.rmSync(tmpHome, { recursive: true, force: true }); });
+  .finally(() => { if (ownTmp) fs.rmSync(tmpHome, { recursive: true, force: true }); });
