@@ -42,7 +42,10 @@ import { validateManifest, validateT2Script, ICON_SEMANTIC_NAMES } from '../../s
   // r301: 首页（新建会话页）布局适配与图标/元素一眼表意规范
   assert.ok(p.includes('首页（新建会话页）与图标表意规范'), 'r301: 包含首页与图标表意规范段落');
   assert.ok(p.includes('简洁首页') && p.includes('热力图'), 'r301: 注明兼顾标准首页热力图与简洁首页形态');
-  assert.ok(p.includes('一眼就能看出用途') && p.includes('严禁使用 emoji 充当 UI 图标'), 'r301: 注明每个图标与元素须一眼表意且禁 emoji');
+  assert.ok(p.includes('一眼就能看出用途') && p.includes('一律不使用 emoji 表达元素'), 'r301: 注明每个图标与元素须一眼表意且全皮肤禁用 emoji');
+  assert.ok(p.includes('迷你小游戏') && p.includes('document.hidden'), 'r301: 注明支持动画、小游戏等创意元素及省电/卸载护栏');
+  assert.ok(p.includes('≥ 7:1') && p.includes('严禁出现字色与底色相近'), 'r301: 强制要求所有文字区域高对比度清晰可读');
+  assert.ok(p.includes('全界面风格统一') && p.includes('[data-cgui="panel-dock"] button[aria-pressed]'), 'r301: 强制要求快捷面板瓷砖与周围面板风格统一并成对配背景与文字色');
 }
 
 // t2 内置示例:T1 两套 manifest 过服务端校验器(files 空集,纯变量);T2 示例过静态校验
