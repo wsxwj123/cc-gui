@@ -50,6 +50,7 @@ export function emptyGrants() {
     screenScope: { granted: false, grantedAt: null },
     clipboard: { granted: false, grantedAt: null },
     browserProfile: { granted: false, grantedAt: null },
+    disableBrowserTools: { granted: false, grantedAt: null },
     foreground: { granted: false, grantedAt: null, expiresAt: null },
     apps: {},
   };
@@ -57,7 +58,7 @@ export function emptyGrants() {
 
 /**
  * 规范化 v2 授权对象(读取与写入共用)。字段顺序固定:version, allApps, screenScope, clipboard, browserProfile,
- * foreground, apps。应用键按 normalizeAppIdForGrant 校验(保留名/逗号/控制符/平台字符集),丢弃非法键;
+ * disableBrowserTools, foreground, apps。应用键按 normalizeAppIdForGrant 校验(保留名/逗号/控制符/平台字符集),丢弃非法键;
  * 命中 forbiddenAppReason 的禁止项一律剔除(与 migrateV1Grants 同口径);应用条目只保留 { name, grantedAt }
  * (每应用 foreground 等旧字段丢弃);name 截到上限。不按时间清前台,到期判定交给
  * effectiveForeground / readGrants。
@@ -69,6 +70,7 @@ export function normalizeGrants(raw, platformName = process.platform) {
   out.screenScope = toggleField(raw.screenScope);
   out.clipboard = toggleField(raw.clipboard);
   out.browserProfile = toggleField(raw.browserProfile);
+  out.disableBrowserTools = toggleField(raw.disableBrowserTools);
   const rawFg = raw.foreground;
   if (rawFg && typeof rawFg === 'object' && !Array.isArray(rawFg) && rawFg.granted === true) {
     out.foreground = {
@@ -400,6 +402,10 @@ export function allAppsGranted(grants) {
 
 export function screenScopeGranted(grants) {
   return Boolean(grants && grants.screenScope && grants.screenScope.granted === true);
+}
+
+export function disableBrowserToolsGranted(grants) {
+  return Boolean(grants && grants.disableBrowserTools && grants.disableBrowserTools.granted === true);
 }
 
 /**

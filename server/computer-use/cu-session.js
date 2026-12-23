@@ -10,8 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { registerSessionRuntimeHooks } from '../routes/chat.js';
 import { CuRuntimeManager } from './cu-runtime.js';
 import { resolveDriver, buildMcpEnv } from './cu-driver.js';
-import { readState, readGrants, RUNTIME_DIR } from './cu-grants.js';
-import { ALLOWED_TOOLS, MCP_SERVER_NAME, ACCESS_MCP_SERVER_NAME, disallowedToolsFor } from './cu-tool-policy.js';
+import { readState, readGrants, disableBrowserToolsGranted, RUNTIME_DIR } from './cu-grants.js';
+import { MCP_SERVER_NAME, ACCESS_MCP_SERVER_NAME, allowedToolsFor, disallowedToolsFor } from './cu-tool-policy.js';
 import { lookupVisionCapability } from '../utils/vision-capability.js';
 
 export { MCP_SERVER_NAME, ACCESS_MCP_SERVER_NAME };
@@ -152,6 +152,15 @@ function getState(inst) {
     return null;
   }
 }
+function readDisableBrowserTools(inst) {
+  try {
+    const grants = typeof inst.deps.readGrants === 'function' ? inst.deps.readGrants() : readGrants();
+    return disableBrowserToolsGranted(grants);
+  } catch (e) {
+    logWarn(inst, `读取授权失败：${errText(e)}`);
+    return false;
+  }
+}
 // getGrantsForSession 回调:先读 v2 授权(磁盘,或 deps.readGrants),再问会话级授权提供者。
 function makeGrantsReader(inst) {
   const deps = inst.deps;
@@ -263,12 +272,14 @@ async function handlePrepareProcess(inst, view) {
     void maybeStopIdle(inst, sessionKey);
     return null;
   }
+  const disableBrowserTools = readDisableBrowserTools(inst);
   const prepareId = ++inst.prepareSeq;
   inst.preps.set(prepareId, { sessionId: sessionKey, provisional });
   return {
     computerUse: {
       inject: true, prepareId, sessionId: sessionKey, provisional,
       draftId: provisional ? draftId : null, driver, socket, generation,
+      disableBrowserTools,
     },
   };
 }
@@ -308,6 +319,9 @@ function handleSessionOptions(inst, view) {
   const accessUrl = `http://127.0.0.1:${inst.config.port}/api`;
   const accessCommand = inst.config.execPath;
   const accessScript = inst.config.accessServerPath;
+  const disableBrowserTools = typeof cu.disableBrowserTools === 'boolean'
+    ? cu.disableBrowserTools
+    : readDisableBrowserTools(inst);
   return {
     mcpServers: {
       [MCP_SERVER_NAME]: { type: 'stdio', command: driver.path, args, env: buildMcpEnv() },
@@ -316,8 +330,8 @@ function handleSessionOptions(inst, view) {
         env: { [ACCESS_URL_ENV]: accessUrl, [ACCESS_TOKEN_ENV]: token },
       },
     },
-    allowedTools: [...ALLOWED_TOOLS],
-    disallowedTools: disallowedToolsFor(),
+    allowedTools: allowedToolsFor(null, { disableBrowserTools }),
+    disallowedTools: disallowedToolsFor(null, { disableBrowserTools }),
   };
 }
 

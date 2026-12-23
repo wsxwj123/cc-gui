@@ -145,6 +145,7 @@ export function grantsView(grants, { sessionGrants = [] } = {}, now = Date.now()
     screenScope: Boolean(grants && grants.screenScope && grants.screenScope.granted === true),
     clipboard: Boolean(grants && grants.clipboard && grants.clipboard.granted === true),
     browserProfile: Boolean(grants && grants.browserProfile && grants.browserProfile.granted === true),
+    disableBrowserTools: Boolean(grants && grants.disableBrowserTools && grants.disableBrowserTools.granted === true),
     foreground: { granted: fg.granted === true, expiresAt: fg.granted === true ? fg.expiresAt : null },
     apps: effectiveAppEntries(grants).map(([bundleId, entry]) => ({
       bundleId,
@@ -577,7 +578,7 @@ export function createComputerUseControl(options = {}) {
     try { g = readGrants({ now: t, platformName: platform }); } catch { g = null; }
     return grantsView(g || {}, { sessionGrants: sessionGrantsSafe() }, t);
   }
-  async function getGrants() { return viewNow(); }
+  function getGrants() { return viewNow(); }
 
   /** 只读当前启用与第三方会话开关(GET /computer-use/state;补 status 字段集合之外的读取入口)。 */
   function getState() {
@@ -763,7 +764,7 @@ export function createComputerUseControl(options = {}) {
     if (b.granted !== undefined && typeof b.granted !== 'boolean') {
       throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'granted 必须是布尔值。');
     }
-    for (const k of ['allApps', 'screenScope', 'clipboard', 'browserProfile']) {
+    for (const k of ['allApps', 'screenScope', 'clipboard', 'browserProfile', 'disableBrowserTools']) {
       if (b[k] !== undefined && typeof b[k] !== 'boolean') {
         throw new CuControlError(400, 'CU_INVALID_ARGUMENT', `${k} 必须是布尔值。`);
       }
@@ -772,19 +773,21 @@ export function createComputerUseControl(options = {}) {
     const appGrant = hasApp && b.granted !== false;
     const appRevoke = hasApp && b.granted === false;
     const hasAny = hasApp || hasAppsBatch || b.allApps !== undefined || b.screenScope !== undefined
-      || b.clipboard !== undefined || b.browserProfile !== undefined || fg !== null;
+      || b.clipboard !== undefined || b.browserProfile !== undefined
+      || b.disableBrowserTools !== undefined || fg !== null;
     if (!hasAny) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', CU_ERROR_TEXT.NEEDS_FIELD);
 
     const positive = appGrant || hasAppsBatch || b.allApps === true || b.screenScope === true
       || b.clipboard === true || b.browserProfile === true || (fg !== null && fg.granted === true);
     const fgText = fg ? (fg.granted ? `yes:${fg.minutes}` : 'no') : '-';
-    const audit = (outcome, cred) => {
+    const audit = (outcome, cred, isPositive = positive) => {
       try {
         console.warn(
-          '[cu-grants] %s %s credential=%s bundleId=%s allApps=%s appsCount=%s screenScope=%s clipboard=%s browserProfile=%s foreground=%s',
-          positive ? 'grant' : 'revoke', outcome, cred ? 'yes' : 'no',
+          '[cu-grants] %s %s credential=%s bundleId=%s allApps=%s appsCount=%s screenScope=%s clipboard=%s browserProfile=%s foreground=%s disableBrowserTools=%s',
+          isPositive ? 'grant' : 'revoke', outcome, cred ? 'yes' : 'no',
           auditValue(b.bundleId), auditValue(b.allApps), auditValue(hasAppsBatch ? batchApps.length : 0),
           auditValue(b.screenScope), auditValue(b.clipboard), auditValue(b.browserProfile), fgText,
+          auditValue(b.disableBrowserTools),
         );
       } catch { /* 记日志失败不影响请求 */ }
     };
@@ -816,6 +819,14 @@ export function createComputerUseControl(options = {}) {
     const outcome = await enqueueMutation(async () => {
       const nowMs = now();
       const before = readGrants({ now: nowMs, platformName: platform });
+      // 安全凭证门对称规则:disableBrowserTools 从 true 改为 false 属于重新放开 8 个浏览器工具(放宽权限),必须校验面板凭证。
+      const reopeningBrowserTools = b.disableBrowserTools === false
+        && Boolean(before.disableBrowserTools && before.disableBrowserTools.granted === true);
+      const effectivePositive = positive || reopeningBrowserTools;
+      if (reopeningBrowserTools && !credOk) {
+        audit('rejected:CU_GRANT_FORBIDDEN', false, true);
+        throw new CuControlError(403, 'CU_GRANT_FORBIDDEN', GRANT_FORBIDDEN_MESSAGE);
+      }
       const next = {
         version: 2,
         allApps: {
@@ -833,6 +844,10 @@ export function createComputerUseControl(options = {}) {
         browserProfile: {
           granted: before.browserProfile && before.browserProfile.granted === true,
           grantedAt: before.browserProfile && before.browserProfile.granted === true ? (before.browserProfile.grantedAt ?? null) : null,
+        },
+        disableBrowserTools: {
+          granted: before.disableBrowserTools && before.disableBrowserTools.granted === true,
+          grantedAt: before.disableBrowserTools && before.disableBrowserTools.granted === true ? (before.disableBrowserTools.grantedAt ?? null) : null,
         },
         // 默认保留仍在有效期内的前台授权,避免改剪贴板/应用时静默关闭前台;已过期按关闭归一,不复活。
         foreground: (() => {
@@ -892,6 +907,7 @@ export function createComputerUseControl(options = {}) {
       applyToggle('screenScope', b.screenScope);
       applyToggle('clipboard', b.clipboard);
       applyToggle('browserProfile', b.browserProfile);
+      applyToggle('disableBrowserTools', b.disableBrowserTools);
       if (fg) {
         next.foreground = fg.granted
           ? { granted: true, grantedAt: isoOf(nowMs), expiresAt: isoOf(nowMs + fg.minutes * 60000) }
@@ -902,21 +918,22 @@ export function createComputerUseControl(options = {}) {
         s: g.screenScope && g.screenScope.granted === true,
         c: g.clipboard && g.clipboard.granted === true,
         b: g.browserProfile && g.browserProfile.granted === true,
+        dbt: g.disableBrowserTools && g.disableBrowserTools.granted === true,
         f: effectiveForeground(g, nowMs),
         a: effectiveAppEntries(g, platform).map(([id, e]) => [id, e && e.name ? e.name : id, e && e.grantedAt ? e.grantedAt : null]),
       });
       if (fingerprint(before) === fingerprint(next)) {
-        audit('ok', credOk);
+        audit('ok', credOk, effectivePositive);
         return { changed: false, reason: null };
       }
       try {
         writeGrants(next, { platformName: platform, now: nowMs });
       } catch (e) {
         logErr(`[cu-grants] 写授权文件失败: ${errText(e)}`);
-        audit('rejected:CU_WRITE_FAILED', credOk);
+        audit('rejected:CU_WRITE_FAILED', credOk, effectivePositive);
         throw new CuControlError(500, 'CU_WRITE_FAILED', CU_ERROR_TEXT.GRANTS_WRITE_FAILED);
       }
-      audit('ok', credOk);
+      audit('ok', credOk, effectivePositive);
       scheduleForegroundTimerFromDisk();
       return { changed: true, reason: fg && fg.granted === true ? 'foreground-on' : 'grant' };
     });

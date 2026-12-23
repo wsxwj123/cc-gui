@@ -120,6 +120,7 @@ export function buildManifest({
   screenScope = undefined,
   clipboard = undefined,
   browserProfile = undefined,
+  disableBrowserTools = undefined,
   sessionClipboard = false,
   sessionBrowserProfile = false,
   platformName = process.platform,
@@ -128,8 +129,11 @@ export function buildManifest({
   const g = grants && typeof grants === 'object' ? grants : {};
   const effectiveScreen = pickBoolean(screenScope, g.screenScope && g.screenScope.granted === true);
   const effectiveClipboard = pickBoolean(clipboard, g.clipboard && g.clipboard.granted === true) || sessionClipboard === true;
-  const effectiveBrowser = pickBoolean(browserProfile, g.browserProfile && g.browserProfile.granted === true)
-    || sessionBrowserProfile === true;
+  const effectiveDisableBrowser = pickBoolean(disableBrowserTools, g.disableBrowserTools && g.disableBrowserTools.granted === true);
+  const effectiveBrowser = effectiveDisableBrowser
+    ? false
+    : (pickBoolean(browserProfile, g.browserProfile && g.browserProfile.granted === true)
+      || sessionBrowserProfile === true);
   const apps = collectApps({ grants: g, sessionApps, allInstalledApps, platformName });
   const appEntries = apps.map((id) => (platformName === 'win32'
     ? { executable: id, launch: true, windows: 'all', terminate: 'driver_launched' }
@@ -137,12 +141,16 @@ export function buildManifest({
   const resources = {
     apps: appEntries,
     ...(effectiveClipboard ? { clipboard: { system_clipboard: { content_kind: ['text'] } } } : {}),
-    browser: { profiles: [{ kind: 'isolated' }, ...(effectiveBrowser ? [{ kind: 'existing_profile' }] : [])] },
+    browser: {
+      profiles: effectiveDisableBrowser
+        ? []
+        : [{ kind: 'isolated' }, ...(effectiveBrowser ? [{ kind: 'existing_profile' }] : [])],
+    },
     desktop: { display: effectiveScreen },
   };
   return {
     version: 3,
-    allow: { tools: openToolNamesFor(availableTools) },
+    allow: { tools: openToolNamesFor(availableTools, { disableBrowserTools: effectiveDisableBrowser }) },
     resources,
   };
 }
@@ -191,12 +199,18 @@ export function buildPolicy({
   foreground = false,
   inputSchemas = null,
   availableTools = null,
+  disableBrowserTools = false,
 } = {}) {
+  const disable = disableBrowserTools === true;
   if (foreground === true) {
-    const { allowTools } = foregroundOnPolicyParts({ availableTools });
+    const { allowTools } = foregroundOnPolicyParts({ availableTools, disableBrowserTools: disable });
     return { allow: { tools: allowTools } };
   }
-  const { allowTools, rules, denyTools } = foregroundOffPolicyParts({ inputSchemas, availableTools });
+  const { allowTools, rules, denyTools } = foregroundOffPolicyParts({
+    inputSchemas,
+    availableTools,
+    disableBrowserTools: disable,
+  });
   return {
     allow: { tools: allowTools, ...(rules.length ? { rules } : {}) },
     deny: { tools: denyTools },

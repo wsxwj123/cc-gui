@@ -298,11 +298,15 @@ export function createCuAccessService(provided = {}) {
     const sessionBrowser = Boolean(map && [...map.values()].some((it) => it.kind === 'browserProfile'));
     let fg = { granted: false, expiresAt: null };
     try { fg = effectiveForeground(eff, deps.now()); } catch { fg = { granted: false, expiresAt: null }; }
+    const disableBrowserTools = Boolean(eff.disableBrowserTools && eff.disableBrowserTools.granted === true);
     return {
       apps,
       allApps: Boolean(eff.allApps && eff.allApps.granted === true),
       clipboard: Boolean(eff.clipboard && eff.clipboard.granted === true) || sessionClipboard,
-      browserProfile: Boolean(eff.browserProfile && eff.browserProfile.granted === true) || sessionBrowser,
+      browserProfile: disableBrowserTools
+        ? false
+        : (Boolean(eff.browserProfile && eff.browserProfile.granted === true) || sessionBrowser),
+      disableBrowserTools,
       screenScope: Boolean(eff.screenScope && eff.screenScope.granted === true),
       foreground: { granted: fg.granted === true, expiresAt: fg.granted === true ? fg.expiresAt : null },
     };
@@ -445,15 +449,23 @@ export function createCuAccessService(provided = {}) {
         cardItems.push({ ...CLIPBOARD_ITEM, forbidden: null });
       }
     }
+    const browserDisabledEntries = [];
     if (input.browserProfile) {
       orderKeys.push(`browserProfile:${BROWSER_ITEM.id}`);
-      const always = Boolean(grants.browserProfile && grants.browserProfile.granted === true);
-      const sess = Boolean(map && [...map.values()].some((it) => it.kind === 'browserProfile'));
-      if (always) alreadyItems.push({ ...BROWSER_ITEM, scope: 'always' });
-      else if (sess) alreadyItems.push({ ...BROWSER_ITEM, scope: 'session' });
-      else {
-        pendingItems.push({ ...BROWSER_ITEM });
-        cardItems.push({ ...BROWSER_ITEM, forbidden: null });
+      if (grants.disableBrowserTools && grants.disableBrowserTools.granted === true) {
+        browserDisabledEntries.push({
+          denied: { kind: 'browserProfile', id: BROWSER_ITEM.id, name: BROWSER_ITEM.name, reason: 'disabled' },
+          text: '用户已开启「禁用内置浏览器工具」，当前无法申请使用已登录的浏览器。',
+        });
+      } else {
+        const always = Boolean(grants.browserProfile && grants.browserProfile.granted === true);
+        const sess = Boolean(map && [...map.values()].some((it) => it.kind === 'browserProfile'));
+        if (always) alreadyItems.push({ ...BROWSER_ITEM, scope: 'always' });
+        else if (sess) alreadyItems.push({ ...BROWSER_ITEM, scope: 'session' });
+        else {
+          pendingItems.push({ ...BROWSER_ITEM });
+          cardItems.push({ ...BROWSER_ITEM, forbidden: null });
+        }
       }
     }
     const notFoundEntries = notFound.map((nf) => {
@@ -468,7 +480,7 @@ export function createCuAccessService(provided = {}) {
     }));
     return {
       sessionId, reason: sanitizeDisplayText(input.reason, 500), pendingItems, forbiddenItems, alreadyItems, cardItems,
-      orderKeys, notFoundEntries, forbiddenEntries,
+      orderKeys, notFoundEntries, forbiddenEntries, browserDisabledEntries,
       cardKey: cardItems.length ? cardItems.map(itemKey).sort().join('|') : '',
     };
   }
@@ -492,12 +504,14 @@ export function createCuAccessService(provided = {}) {
     const denied = orderedItems([
       ...analysis.forbiddenEntries.map((e) => e.denied),
       ...analysis.notFoundEntries.map((e) => e.denied),
+      ...analysis.browserDisabledEntries.map((e) => e.denied),
       ...extraDenied,
     ], analysis.orderKeys).map(({ kind, id, name, reason }) => ({ kind, id, name, reason }));
     const segs = [];
     for (const e of analysis.forbiddenEntries) segs.push(e.text);
     for (const e of analysis.notFoundEntries.filter((x) => !x.ambiguous)) segs.push(e.text);
     for (const e of analysis.notFoundEntries.filter((x) => x.ambiguous)) segs.push(e.text);
+    for (const e of analysis.browserDisabledEntries) segs.push(e.text);
     for (const t of extraTexts) if (t) segs.push(t);
     if (analysis.alreadyItems.length) segs.push(alreadyLine(analysis.alreadyItems));
     return { ok: true, granted, denied, text: segs.join('\n') };
@@ -541,6 +555,7 @@ export function createCuAccessService(provided = {}) {
     const denied = orderedItems([
       ...req.forbiddenEntries.map((e) => e.denied),
       ...req.notFoundEntries.map((e) => e.denied),
+      ...(req.browserDisabledEntries || []).map((e) => e.denied),
       ...deniedPending,
     ], req.orderKeys).map(({ kind, id, name, reason }) => ({ kind, id, name, reason }));
     const segs = [];
@@ -552,13 +567,15 @@ export function createCuAccessService(provided = {}) {
     for (const e of req.forbiddenEntries) segs.push(e.text);
     for (const e of req.notFoundEntries.filter((x) => !x.ambiguous)) segs.push(e.text);
     for (const e of req.notFoundEntries.filter((x) => x.ambiguous)) segs.push(e.text);
+    for (const e of (req.browserDisabledEntries || [])) segs.push(e.text);
     if (outcome === 'timeout' || outcome === 'cancelled') segs.push(pendingText);
     if (req.alreadyItems.length) segs.push(alreadyLine(req.alreadyItems));
     if (extra.restartErr) {
       const failText = `授权已保存，但电脑操控运行时重启失败：${formatRestartReason(extra.restartErr)}。请告诉用户到电脑操控面板点「重新检测」。`;
       return { ok: true, granted, denied, text: failText, isError: true };
     }
-    if (outcome === 'cancelled' && !req.forbiddenEntries.length && !req.notFoundEntries.length && !req.alreadyItems.length) {
+    if (outcome === 'cancelled' && !req.forbiddenEntries.length && !req.notFoundEntries.length
+      && !(req.browserDisabledEntries && req.browserDisabledEntries.length) && !req.alreadyItems.length) {
       return { ok: true, granted, denied, text: pendingText };
     }
     return { ok: true, granted, denied, text: segs.join('\n') };
@@ -647,7 +664,11 @@ export function createCuAccessService(provided = {}) {
     try { installed = await deps.listInstalledApps(); } catch { installed = []; }
     const analysis = analyzeRequest(sessionId, body, Array.isArray(installed) ? installed : []);
     if (!analysis.pendingItems.length) {
-      const refused = [...analysis.forbiddenItems, ...analysis.notFoundEntries.map((e) => e.denied)];
+      const refused = [
+        ...analysis.forbiddenItems,
+        ...analysis.notFoundEntries.map((e) => e.denied),
+        ...analysis.browserDisabledEntries.map((e) => e.denied),
+      ];
       if (refused.length) logAccess('deny', sessionId, refused);
       return buildImmediateResult(analysis);
     }
@@ -675,6 +696,7 @@ export function createCuAccessService(provided = {}) {
       pendingItems: analysis.pendingItems, forbiddenItems: analysis.forbiddenItems,
       alreadyItems: analysis.alreadyItems, cardItems: analysis.cardItems, orderKeys: analysis.orderKeys,
       notFoundEntries: analysis.notFoundEntries, forbiddenEntries: analysis.forbiddenEntries,
+      browserDisabledEntries: analysis.browserDisabledEntries,
       cardKey: analysis.cardKey, state: 'waiting', timer: null, settled: false, resolve: null,
     };
     const waitPromise = new Promise((resolve) => { req.resolve = resolve; });

@@ -486,7 +486,7 @@ check('G03', 'v1 首次写回:grants.v1.bak.json 逐字节等于原 v1;写 v2 �
   assert.ok(out, diag());
   assert.equal(out.firstWrite.backupBytesExact, true);
   assert.equal(out.firstWrite.diskVersion, 2);
-  assert.deepEqual(out.firstWrite.keyOrder, ['version', 'allApps', 'screenScope', 'clipboard', 'browserProfile', 'foreground', 'apps']);
+  assert.deepEqual(out.firstWrite.keyOrder, ['version', 'allApps', 'screenScope', 'clipboard', 'browserProfile', 'disableBrowserTools', 'foreground', 'apps']);
   assert.deepEqual(out.firstWrite.clipboard, { granted: true, grantedAt: '2026-02-01T00:00:00.000Z' });
   assert.equal(out.firstWrite.screenScope.granted, true);
   assert.deepEqual(out.firstWrite.apps, ['com.apple.Notes', 'com.apple.TextEdit']);
@@ -519,7 +519,7 @@ check('G04', 'v2 读规范化:保留键安全、超长 name 截断、每应用 f
   assert.deepEqual(out.v2Read.effectiveExpired, { granted: false, expiresAt: null });
   assert.deepEqual(out.v2Read.expiredView, { granted: false, grantedAt: null, expiresAt: null });
   assert.equal(out.v2Read.diskUnchanged, true);
-  assert.deepEqual(out.writeNorm.keyOrder, ['version', 'allApps', 'screenScope', 'clipboard', 'browserProfile', 'foreground', 'apps']);
+  assert.deepEqual(out.writeNorm.keyOrder, ['version', 'allApps', 'screenScope', 'clipboard', 'browserProfile', 'disableBrowserTools', 'foreground', 'apps']);
   assert.deepEqual(out.writeNorm.foreground, { granted: false, grantedAt: null, expiresAt: null });
   assert.deepEqual(out.writeNorm.appKeys, ['com.apple.TextEdit']);
   assert.deepEqual(out.writeNorm.appEntry, { name: 'T', grantedAt: 't' });
