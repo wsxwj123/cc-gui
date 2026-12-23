@@ -5,8 +5,10 @@ import assert from 'node:assert/strict';
 import {
   SMART_FILE_EXT_RE,
   detectDuplicateBasenames,
+  estimateDisplayColumns,
   formatSmartFileParts,
   resolveAttachmentLabelSource,
+  shouldSplitFileExt,
 } from '../../client/src/utils/fileLabel.js';
 
 let pass = 0;
@@ -184,11 +186,51 @@ check('5. r284 resolveAttachmentLabelSource：优先保留上传原文件名，�
   // 4) 仅有 name（例如上传中尚无 path）
   assert.equal(resolveAttachmentLabelSource({ name: 'uploading.png' }), 'uploading.png');
 
-  // 5) 空输入 / 非法输入兜底
+  // 5) macOS APFS NFD 路径与浏览器 NFC File.name 视为一致，保留本地 path
+  const nfcName = 'caf\u00e9.pdf';
+  const nfdPath = '/Users/dev/docs/cafe\u0301.pdf';
+  assert.notEqual(nfcName, 'cafe\u0301.pdf', '确认测试用例本身区分 NFC 与 NFD 码点序列');
+  assert.equal(resolveAttachmentLabelSource({ name: nfcName, path: nfdPath }), nfdPath);
+
+  // 6) 纯分隔符畸形 name 不采信，回落 path；含路径分隔符的 name 保持规范化语义
+  assert.equal(resolveAttachmentLabelSource({ name: '/', path: '/tmp/a.pdf' }), '/tmp/a.pdf');
+  assert.equal(resolveAttachmentLabelSource({ name: '///', path: '/tmp/b.pdf' }), '/tmp/b.pdf');
+  assert.equal(resolveAttachmentLabelSource({ name: '\\\\', path: 'C:\\tmp\\c.pdf' }), 'C:\\tmp\\c.pdf');
+  assert.equal(resolveAttachmentLabelSource({ name: 'sub/report.pdf', path: '/tmp/cgui-attachments/uuid.pdf' }), 'sub/report.pdf');
+
+  // 7) 空输入 / 非法输入兜底
   assert.equal(resolveAttachmentLabelSource(null), '');
   assert.equal(resolveAttachmentLabelSource(undefined), '');
   assert.equal(resolveAttachmentLabelSource({}), '');
   assert.equal(resolveAttachmentLabelSource({ name: '', path: '' }), '');
+});
+
+check('6. r284 estimateDisplayColumns 与 shouldSplitFileExt：按显示列宽与容器宽度分档决定是否拆出固定扩展名', () => {
+  // CJK/全角按 2 列，ASCII 按 1 列
+  assert.equal(estimateDisplayColumns(''), 0);
+  assert.equal(estimateDisplayColumns(null), 0);
+  assert.equal(estimateDisplayColumns('r284-report.pdf'), 15);
+  assert.equal(estimateDisplayColumns('季度报告-v2.png'), 15);
+  assert.equal(estimateDisplayColumns('2026年度季度财务分析汇总.pdf'), 28);
+  assert.equal(estimateDisplayColumns('ＡＢ.txt'), 8);
+
+  // w-16 待发图片缩略图底条（maxCols = 14）
+  assert.equal(shouldSplitFileExt(formatSmartFileParts('r284-shot.png'), 14), false);
+  assert.equal(shouldSplitFileExt(formatSmartFileParts('季度报告-v2.png'), 14), true);
+  assert.equal(shouldSplitFileExt(formatSmartFileParts('r284-screenshot.png'), 14), true);
+
+  // w-40 待发文件卡片（默认 maxCols = 16）
+  assert.equal(shouldSplitFileExt(formatSmartFileParts('r284-report.pdf')), false);
+  assert.equal(shouldSplitFileExt(formatSmartFileParts('2026年度季度财务分析汇总.pdf')), true);
+  assert.equal(shouldSplitFileExt(formatSmartFileParts('budget-helper.stories.tsx')), true);
+
+  // max-w-[260px] 已发消息气泡附件卡（maxCols = 24）
+  assert.equal(shouldSplitFileExt(formatSmartFileParts('季度报告-v2.pdf'), 24), false);
+  assert.equal(shouldSplitFileExt(formatSmartFileParts('2026年度季度财务分析汇总.pdf'), 24), true);
+
+  // 无扩展名文件即使超长也不拆分
+  assert.equal(shouldSplitFileExt(formatSmartFileParts('Makefile-very-long-name-without-extension'), 14), false);
+  assert.equal(shouldSplitFileExt(null, 14), false);
 });
 
 console.log(`\ncheck-r275-file-label: ${pass} passed, ${fail} failed`);

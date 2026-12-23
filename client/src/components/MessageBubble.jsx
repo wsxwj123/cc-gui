@@ -18,7 +18,12 @@ import { Linkify } from '../utils/linkify.jsx';
 import { imageAttachmentSrc, imageAttachmentSequence } from '../utils/attachments.js';
 import { useAttachmentImageSrc } from '../hooks/useAttachmentImageSrc.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
-import { detectDuplicateBasenames, formatSmartFileParts, resolveAttachmentLabelSource } from '../utils/fileLabel.js';
+import {
+  detectDuplicateBasenames,
+  formatSmartFileParts,
+  resolveAttachmentLabelSource,
+  shouldSplitFileExt,
+} from '../utils/fileLabel.js';
 
 function CollapsibleUserText({ text }) {
   const ref = useRef(null);
@@ -374,7 +379,7 @@ function UserAttachmentCard({ attachment, duplicateBasenames, onOpenImage, onIma
   const rawLabelPath = resolveAttachmentLabelSource(attachment);
   const fileParts = formatSmartFileParts(rawLabelPath, duplicateBasenames);
   const fullPathTitle = attachment?.path || fileParts.fullPath || attachment?.name || '';
-  const splitExt = Boolean(fileParts.ext && fileParts.stem.length > 16);
+  const splitExt = shouldSplitFileExt(fileParts, 24);
   const labelNode = splitExt ? (
     <div className="text-[12px] text-ink font-body flex items-baseline min-w-0 overflow-hidden" title={fullPathTitle}>
       {fileParts.parentDir && <span className="text-ink-faint shrink-0">{fileParts.parentDir}/</span>}
