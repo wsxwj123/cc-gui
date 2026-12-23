@@ -18,7 +18,7 @@ import { Linkify } from '../utils/linkify.jsx';
 import { imageAttachmentSrc, imageAttachmentSequence } from '../utils/attachments.js';
 import { useAttachmentImageSrc } from '../hooks/useAttachmentImageSrc.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
-import { detectDuplicateBasenames, formatSmartFileParts } from '../utils/fileLabel.js';
+import { detectDuplicateBasenames, formatSmartFileParts, resolveAttachmentLabelSource } from '../utils/fileLabel.js';
 
 function CollapsibleUserText({ text }) {
   const ref = useRef(null);
@@ -371,9 +371,22 @@ function UserAttachmentCard({ attachment, duplicateBasenames, onOpenImage, onIma
   const { src: displaySrc, failed: loadFailed } = useAttachmentImageSrc(src);
   const [decodeFailed, setDecodeFailed] = useState(false);
   const failed = loadFailed || decodeFailed;
-  const rawLabelPath = attachment?.path || attachment?.name || '';
+  const rawLabelPath = resolveAttachmentLabelSource(attachment);
   const fileParts = formatSmartFileParts(rawLabelPath, duplicateBasenames);
-  const fullPathTitle = fileParts.fullPath || attachment?.path || attachment?.name || '';
+  const fullPathTitle = attachment?.path || fileParts.fullPath || attachment?.name || '';
+  const splitExt = Boolean(fileParts.ext && fileParts.stem.length > 16);
+  const labelNode = splitExt ? (
+    <div className="text-[12px] text-ink font-body flex items-baseline min-w-0 overflow-hidden" title={fullPathTitle}>
+      {fileParts.parentDir && <span className="text-ink-faint shrink-0">{fileParts.parentDir}/</span>}
+      <span className="truncate min-w-0">{fileParts.stem}</span>
+      <span className="shrink-0">{fileParts.ext}</span>
+    </div>
+  ) : (
+    <div className="text-[12px] text-ink font-body truncate" title={fullPathTitle}>
+      {fileParts.parentDir && <span className="text-ink-faint">{fileParts.parentDir}/</span>}
+      <span>{fileParts.basename || attachment?.name}</span>
+    </div>
+  );
 
   useEffect(() => {
     if (!isImage || !onImageState) return;
@@ -391,11 +404,7 @@ function UserAttachmentCard({ attachment, duplicateBasenames, onOpenImage, onIma
           <AlertTriangle size={15} className="text-ink-faint" />
         </div>
         <div className="min-w-0">
-          <div className="text-[12px] text-ink font-body flex items-baseline min-w-0 overflow-hidden" title={fullPathTitle}>
-            {fileParts.parentDir && <span className="text-ink-faint shrink-0">{fileParts.parentDir}/</span>}
-            <span className="truncate min-w-0">{fileParts.stem || attachment?.name}</span>
-            {fileParts.ext && <span className="shrink-0">{fileParts.ext}</span>}
-          </div>
+          {labelNode}
           <div className="text-[10px] text-ink-faint font-body">图片不可用</div>
         </div>
       </div>
@@ -427,11 +436,7 @@ function UserAttachmentCard({ attachment, duplicateBasenames, onOpenImage, onIma
         </div>
       )}
       <div className="min-w-0">
-        <div className="text-[12px] text-ink font-body flex items-baseline min-w-0 overflow-hidden" title={fullPathTitle}>
-          {fileParts.parentDir && <span className="text-ink-faint shrink-0">{fileParts.parentDir}/</span>}
-          <span className="truncate min-w-0">{fileParts.stem || attachment.name}</span>
-          {fileParts.ext && <span className="shrink-0">{fileParts.ext}</span>}
-        </div>
+        {labelNode}
         {attachment.bytes ? <div className="text-[10px] text-ink-faint font-mono">{(attachment.bytes/1024).toFixed(1)} KB</div> : null}
       </div>
     </div>
@@ -556,7 +561,7 @@ export function MessageBubble({ message, onRollback, onFork }) {
   }, []);
   const attachmentDuplicates = useMemo(
     () => detectDuplicateBasenames(
-      Array.isArray(message.attachments) ? message.attachments.map((a) => a?.path || a?.name || '') : [],
+      Array.isArray(message.attachments) ? message.attachments.map((a) => resolveAttachmentLabelSource(a)) : [],
     ),
     [message.attachments],
   );

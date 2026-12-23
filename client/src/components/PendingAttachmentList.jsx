@@ -2,7 +2,7 @@ import React, { useMemo } from 'react';
 import { FileText, Loader2, RefreshCw, X } from './Icon.jsx';
 import { imageAttachmentSrc } from '../utils/attachments.js';
 import { useAttachmentImageSrc } from '../hooks/useAttachmentImageSrc.js';
-import { detectDuplicateBasenames, formatSmartFileParts } from '../utils/fileLabel.js';
+import { detectDuplicateBasenames, formatSmartFileParts, resolveAttachmentLabelSource } from '../utils/fileLabel.js';
 
 // r192:单张卡片。图片来源用 imageAttachmentSrc(预览优先;没有预览——大图、从待发列表取出的图、
 // 编辑重发放回来的图——就按路径读原图),按路径读的来源经 useAttachmentImageSrc 加载(并发闸门 +
@@ -15,9 +15,10 @@ function PendingAttachmentCard({ attachment, duplicateBasenames, onRemove, onRet
     : imageAttachmentSrc(attachment);
   const { src: displaySrc } = useAttachmentImageSrc(imageSrc);
   const uploadedImage = isImage && !!displaySrc;
-  const rawLabelPath = attachment.path || attachment.name || '';
+  const rawLabelPath = resolveAttachmentLabelSource(attachment);
   const fileParts = formatSmartFileParts(rawLabelPath, duplicateBasenames);
-  const fullPathTitle = fileParts.fullPath || attachment.name || '';
+  const fullPathTitle = attachment.path || fileParts.fullPath || attachment.name || '';
+  const splitExt = Boolean(fileParts.ext && fileParts.stem.length > 16);
   return (
     <div data-testid="attachment-item" className="relative group/att">
       {uploadedImage ? (
@@ -38,13 +39,22 @@ function PendingAttachmentCard({ attachment, duplicateBasenames, onRemove, onRet
             ? <Loader2 size={18} className="text-accent shrink-0 animate-spin" />
             : <FileText size={18} className={attachment.status === 'failed' ? 'text-error shrink-0' : 'text-accent shrink-0'} />}
           <div className="min-w-0 flex-1">
-            <div className="text-[11px] text-ink font-body flex items-baseline min-w-0 overflow-hidden" title={fullPathTitle}>
-              {fileParts.parentDir && (
-                <span className="text-ink-faint shrink-0">{fileParts.parentDir}/</span>
-              )}
-              <span className="truncate min-w-0">{fileParts.stem || attachment.name}</span>
-              {fileParts.ext && <span className="shrink-0">{fileParts.ext}</span>}
-            </div>
+            {splitExt ? (
+              <div className="text-[11px] text-ink font-body flex items-baseline min-w-0 overflow-hidden" title={fullPathTitle}>
+                {fileParts.parentDir && (
+                  <span className="text-ink-faint shrink-0">{fileParts.parentDir}/</span>
+                )}
+                <span className="truncate min-w-0">{fileParts.stem}</span>
+                <span className="shrink-0">{fileParts.ext}</span>
+              </div>
+            ) : (
+              <div className="text-[11px] text-ink font-body truncate" title={fullPathTitle}>
+                {fileParts.parentDir && (
+                  <span className="text-ink-faint">{fileParts.parentDir}/</span>
+                )}
+                <span>{fileParts.basename || attachment.name}</span>
+              </div>
+            )}
             <div className={`text-[9px] font-body truncate ${attachment.status === 'failed' ? 'text-error' : 'text-ink-faint'}`}>
               {attachment.status === 'uploading' ? '上传中…'
                 : attachment.status === 'failed' ? (attachment.error || '上传失败')
@@ -70,14 +80,24 @@ function PendingAttachmentCard({ attachment, duplicateBasenames, onRemove, onRet
         <X size={11} />
       </button>
       {uploadedImage && (
-        <span
-          title={fullPathTitle}
-          className="absolute bottom-0 left-0 right-0 text-[9px] text-white bg-black/60 px-1 py-px rounded-b-lg flex items-baseline justify-center overflow-hidden pointer-events-none"
-        >
-          {fileParts.parentDir && <span className="opacity-80 shrink-0">{fileParts.parentDir}/</span>}
-          <span className="truncate min-w-0">{fileParts.stem || attachment.name}</span>
-          {fileParts.ext && <span className="shrink-0">{fileParts.ext}</span>}
-        </span>
+        splitExt ? (
+          <span
+            title={fullPathTitle}
+            className="absolute bottom-0 left-0 right-0 text-[9px] text-white bg-black/60 px-1 py-px rounded-b-lg flex items-baseline justify-center overflow-hidden pointer-events-none"
+          >
+            {fileParts.parentDir && <span className="opacity-80 shrink-0">{fileParts.parentDir}/</span>}
+            <span className="truncate min-w-0">{fileParts.stem}</span>
+            <span className="shrink-0">{fileParts.ext}</span>
+          </span>
+        ) : (
+          <span
+            title={fullPathTitle}
+            className="absolute bottom-0 left-0 right-0 text-[9px] text-white bg-black/60 px-1 py-px rounded-b-lg block text-center truncate pointer-events-none"
+          >
+            {fileParts.parentDir && <span className="opacity-80">{fileParts.parentDir}/</span>}
+            <span>{fileParts.basename || attachment.name}</span>
+          </span>
+        )
       )}
     </div>
   );
@@ -86,7 +106,7 @@ function PendingAttachmentCard({ attachment, duplicateBasenames, onRemove, onRet
 export function PendingAttachmentList({ attachments, onRemove, onRetry, onPreview }) {
   const duplicateBasenames = useMemo(
     () => detectDuplicateBasenames(
-      Array.isArray(attachments) ? attachments.map((a) => a?.path || a?.name || '') : [],
+      Array.isArray(attachments) ? attachments.map((a) => resolveAttachmentLabelSource(a)) : [],
     ),
     [attachments],
   );

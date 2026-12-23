@@ -6,6 +6,7 @@ import {
   SMART_FILE_EXT_RE,
   detectDuplicateBasenames,
   formatSmartFileParts,
+  resolveAttachmentLabelSource,
 } from '../../client/src/utils/fileLabel.js';
 
 let pass = 0;
@@ -139,6 +140,55 @@ check('4. 不误切纯版本号点号、点文件与无扩展名文件；多点�
   const empty = formatSmartFileParts('');
   assert.equal(empty.displayName, '');
   assert.equal(empty.ext, '');
+});
+
+check('5. r284 resolveAttachmentLabelSource：优先保留上传原文件名，真实本地路径同名仍可区分，支持无 name/空输入兜底', () => {
+  // 1) 上传附件：path 为临时 UUID 路径，name 为用户原文件名 -> 返回原文件名
+  assert.equal(
+    resolveAttachmentLabelSource({
+      name: 'r284-report.pdf',
+      path: '/var/folders/zx/T/cgui-attachments/82234130-f85b-4046-81d6-2de54147004f.pdf',
+    }),
+    'r284-report.pdf',
+  );
+  assert.equal(
+    resolveAttachmentLabelSource({
+      name: '季度报告-v2.pdf',
+      path: 'C:\\Users\\dev\\AppData\\Local\\Temp\\cgui-attachments\\99aa11bb.pdf',
+    }),
+    '季度报告-v2.pdf',
+  );
+
+  // 2) 真实本地路径：path basename 与 name 一致（含大小写与 Windows 反斜杠）-> 返回 path 保留父目录区分
+  const localAttachments = [
+    { name: 'index.ts', path: 'src/module-a/index.ts' },
+    { name: 'Index.ts', path: 'C:\\repo\\module-b\\index.ts' },
+  ];
+  const sources = localAttachments.map(resolveAttachmentLabelSource);
+  assert.deepEqual(sources, ['src/module-a/index.ts', 'C:\\repo\\module-b\\index.ts']);
+  const dupes = detectDuplicateBasenames(sources);
+  assert.ok(dupes.has('index.ts'));
+  assert.equal(formatSmartFileParts(sources[0], dupes).displayName, 'module-a/index.ts');
+  assert.equal(formatSmartFileParts(sources[1], dupes).displayName, 'module-b/index.ts');
+
+  // 3) 无 name 或空白 name 兜底回落 path
+  assert.equal(
+    resolveAttachmentLabelSource({ path: 'src/components/very-long-layout-budget-controller.test.tsx' }),
+    'src/components/very-long-layout-budget-controller.test.tsx',
+  );
+  assert.equal(
+    resolveAttachmentLabelSource({ name: '   ', path: 'docs/spec.md' }),
+    'docs/spec.md',
+  );
+
+  // 4) 仅有 name（例如上传中尚无 path）
+  assert.equal(resolveAttachmentLabelSource({ name: 'uploading.png' }), 'uploading.png');
+
+  // 5) 空输入 / 非法输入兜底
+  assert.equal(resolveAttachmentLabelSource(null), '');
+  assert.equal(resolveAttachmentLabelSource(undefined), '');
+  assert.equal(resolveAttachmentLabelSource({}), '');
+  assert.equal(resolveAttachmentLabelSource({ name: '', path: '' }), '');
 });
 
 console.log(`\ncheck-r275-file-label: ${pass} passed, ${fail} failed`);

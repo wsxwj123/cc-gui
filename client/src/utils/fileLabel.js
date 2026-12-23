@@ -138,3 +138,27 @@ export function formatSmartFileParts(rawPath, duplicateBasenames = null) {
     displayName,
   };
 }
+
+/**
+ * 解析附件用于展示标签与重名检测的路径来源：
+ * - 若 attachment.name 非空且与 attachment.path 的最后一段（basename）忽略大小写相等，
+ *   说明 path 是用户真实本地路径（而非临时上传 UUID 路径），返回 path 以保留同名文件的父目录区分能力；
+ * - 否则若 attachment.name 非空，优先返回 attachment.name（避免临时上传 UUID 覆盖原始文件名）；
+ * - 若 attachment.name 为空，回落返回 attachment.path 或空串。
+ */
+export function resolveAttachmentLabelSource(attachment) {
+  if (!attachment || typeof attachment !== 'object') return '';
+  const name = normalizeRawPath(attachment.name);
+  const rawPath = normalizeRawPath(attachment.path);
+  if (name) {
+    if (rawPath) {
+      const segments = splitPathSegments(rawPath);
+      const pathBasename = segments.length > 0 ? segments[segments.length - 1] : '';
+      if (pathBasename && pathBasename.toLowerCase() === name.toLowerCase()) {
+        return rawPath;
+      }
+    }
+    return name;
+  }
+  return rawPath;
+}
