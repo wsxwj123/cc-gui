@@ -9,8 +9,9 @@ import { createPortal } from 'react-dom';
 import {
   Plus, Search, FolderOpen, EyeOff, Trash2, Pin, X, GitBranch, GitMerge,
   ChevronDown, ChevronRight, RefreshCw, Archive, Loader2, MoreHorizontal,
-  Check, SlidersHorizontal, GripVertical, CornerLeftUp,
+  Check, CheckSquare, SlidersHorizontal, GripVertical, CornerLeftUp,
 } from './Icon.jsx';
+import { useMultiSelect, BatchBar } from './MultiSelect.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { resolveSessionTitle } from '../utils/sessionTitle.js';
@@ -708,12 +709,105 @@ export function UnifiedSidebar() {
   }, []);
   const pendingIds = useMemo(() => new Set(pendingDeletes.map((p) => p.session.sessionId)), [pendingDeletes]);
 
+  // ── r295:批量多选删除会话(跨工作区支持;复用 MultiSelect.jsx) ────────────────
+  const ms = useMultiSelect();
+  const sessionMetaRef = useRef(new Map());
+  const sessKey = (s) => `${s?.projectHash || ''}::${s?.sessionId || ''}`;
+  const parseSessKey = (key) => {
+    const idx = key.indexOf('::');
+    return idx >= 0
+      ? { projectHash: key.slice(0, idx), sessionId: key.slice(idx + 2) }
+      : { projectHash: '', sessionId: key };
+  };
+  const resolveSessionByKey = (key) => {
+    const { projectHash, sessionId } = parseSessKey(key);
+    const list = projectHash ? useStore.getState().sessionsByProject?.[projectHash] : null;
+    const fromStore = Array.isArray(list) ? list.find((s) => s.sessionId === sessionId) : null;
+    return fromStore || sessionMetaRef.current.get(key) || { sessionId, projectHash };
+  };
+  const toggleSessionSelect = (session) => {
+    if (!session?.sessionId || session.draft) return;
+    const key = sessKey(session);
+    sessionMetaRef.current.set(key, session);
+    ms.toggle(key);
+  };
+  const exitBatchSelect = useCallback(() => {
+    ms.exit();
+    sessionMetaRef.current.clear();
+  }, [ms.exit]);
+  const handleBatchDelete = async () => {
+    const touchedHashes = new Set();
+    const nameOf = (key) => {
+      const s = resolveSessionByKey(key);
+      return titleOf(s) || s.sessionId || key;
+    };
+    const deleteOne = async (key) => {
+      const { projectHash: keyHash, sessionId: sid } = parseSessKey(key);
+      const meta = resolveSessionByKey(key);
+      const projectHash = keyHash || meta.projectHash || '';
+      if (!sid) throw new Error('无效的会话 ID');
+      if (projectHash) touchedHashes.add(projectHash);
+      // 若该会话恰好在单删撤销倒计时中,摘掉旧计时器避免重复 DELETE
+      const pending = pendingDeletesRef.current.find((p) => p.session.sessionId === sid);
+      if (pending) {
+        clearInterval(pending.timer);
+        setPendingDeletes((arr) => arr.filter((p) => p.session.sessionId !== sid));
+      }
+      const st = useStore.getState();
+      st.markSessionDeleting?.(sid);
+      completionTracker.forget(sid);
+      (st.paneSessions || []).forEach((p, i) => {
+        if (p?.sessionId && p.sessionId === sid) {
+          st.setPaneSession(i, null);
+          st.setPaneMessages(i, []);
+        }
+      });
+      try {
+        await stopSessionProcs(sid);
+        const r = await fetch(
+          `/api/sessions/${sid}?projectHash=${encodeURIComponent(projectHash)}`,
+          { method: 'DELETE' },
+        );
+        if (!r.ok) {
+          const e = await r.json().catch(() => ({}));
+          throw new Error(e.error || `HTTP ${r.status}`);
+        }
+        const cur = useStore.getState();
+        cur.clearSessionStopped?.(sid);
+        cur.clearQueue?.(sid);
+        removeInputHistory(localStorage, sid);
+        cur.clearRoundAbnormal?.(sid);
+        dropRetained(sid);
+      } finally {
+        useStore.getState().unmarkSessionDeleting?.(sid);
+      }
+    };
+    const res = await ms.runDelete(deleteOne, { noun: '个会话', nameOf, sequential: true });
+    if (!res) return;
+    const failureDetail = res.failed.length > 0
+      ? res.failed
+        .slice(0, 8)
+        .map((f) => `${nameOf(f.id)}：${f.error}`)
+        .join('\n') + (res.failed.length > 8 ? `\n…等共 ${res.failed.length} 条失败` : '')
+      : '';
+    sessionMetaRef.current.clear();
+    for (const hash of touchedHashes) {
+      refreshProjectSessions(hash);
+    }
+    if (res.failed.length > 0) {
+      await confirmDialog(
+        `批量删除完成：成功 ${res.ok} 条，失败 ${res.failed.length} 条。`,
+        { confirmText: '知道了', detail: failureDetail },
+      );
+    }
+  };
+
   // ── r13-p2-1:SessionItem 的稳定回调(memo 前提)────────────────────────────
   // 直接写 onSelect={(s) => handleSelect(s, project)} 每次渲染都是新闭包,memo 恒失效。
   // 这里用 ref 锁最新实现 + 按项目 hash 缓存 bound 对象:props 身份跨渲染稳定,
   // 而项目数据经 projRef 每渲染刷新 → 回调拿到的永远是当前 project(不吃 stale 闭包)。
   const cbRef = useRef({});
-  cbRef.current = { handleSelect, handleFork, handleArchive, handleDelete, togglePinSession };
+  cbRef.current = { handleSelect, handleFork, handleArchive, handleDelete, togglePinSession, toggleSessionSelect };
   const projRef = useRef(new Map());
   const boundRef = useRef(new Map());
   // 项目行元素 ref(按 hash 缓存,身份稳定):⋯ 菜单顶对齐要读所在行矩形。
@@ -734,6 +828,7 @@ export function UnifiedSidebar() {
         onArchive: (sess) => cbRef.current.handleArchive(sess),
         onDelete: (sess) => cbRef.current.handleDelete(sess),
         onTogglePin: (sid) => cbRef.current.togglePinSession(sid),
+        onToggleSelect: (sess) => cbRef.current.toggleSessionSelect(sess),
       };
       boundRef.current.set(hash, b);
     }
@@ -743,6 +838,47 @@ export function UnifiedSidebar() {
     ? flattenSessionRows(sessionsByProject, visibleHashes, pinnedSessSet)
       .filter((s) => !pendingIds.has(s.sessionId) && (!q || String(titleOf(s) || '').toLowerCase().includes(q)))
     : EMPTY_ARRAY), [view.groupMode, sessionsByProject, visibleHashes, pinnedSessSet, pendingIds, q, titleOf]);
+  const groupSessionsByHash = useMemo(() => {
+    const map = new Map();
+    if (view.groupMode === 'single') return map;
+    for (const project of sortedRows) {
+      const hash = project.hash;
+      if (!expandedSet.has(hash)) continue;
+      const rawSessions = sessionsByProject[hash];
+      if (!Array.isArray(rawSessions)) continue;
+      const list = composePanelSessions({
+        sessions: rawSessions,
+        pinned: pinnedSessSet,
+        query: q,
+        titleOf,
+        showArchived: archivedOpen.has(hash),
+      }).filter((s) => !pendingIds.has(s.sessionId));
+      map.set(hash, list);
+    }
+    return map;
+  }, [view.groupMode, sortedRows, expandedSet, sessionsByProject, pinnedSessSet, q, titleOf, archivedOpen, pendingIds]);
+  const visibleSessions = useMemo(() => {
+    const out = [];
+    if (view.groupMode === 'single') {
+      for (const s of flatSessions) {
+        if (s?.sessionId && !s.draft) out.push(s);
+      }
+    } else {
+      for (const project of sortedRows) {
+        const list = groupSessionsByHash.get(project.hash);
+        if (!list) continue;
+        for (const s of list) {
+          if (s?.sessionId && !s.draft) out.push(s);
+        }
+      }
+    }
+    return out;
+  }, [view.groupMode, flatSessions, sortedRows, groupSessionsByHash]);
+  const visibleSessionKeys = useMemo(() => visibleSessions.map(sessKey), [visibleSessions]);
+  useEffect(() => {
+    if (!ms.selMode) return;
+    for (const s of visibleSessions) sessionMetaRef.current.set(sessKey(s), s);
+  }, [ms.selMode, visibleSessions]);
   // r23-③:空态文案两处共用(平铺此前硬编「暂无会话」,把「系统拒绝访问」伪装成没有会话)。
   // r24:拒访那一支补上真按钮 —— 原文案写着「点此查看处理办法」却是个纯 span,点了没反应。
   // 按钮只在真有面板可跳的平台出现(showAccessSettingsButton,目前只有 macOS);
@@ -984,7 +1120,7 @@ export function UnifiedSidebar() {
     // —— React 合成事件的 KeyboardEventInterface 不含 isComposing,写 e.isComposing 会恒为
     // undefined 变成死代码(同 ChatInput.jsx:801 / App.jsx:2173 的 e.nativeEvent?.isComposing 写法)。
     if (e.key !== 'Escape' || e.nativeEvent?.isComposing || e.keyCode === 229) return;
-    if (!searchQuery) return;                                   // 空击不吞:会话级 Esc 语义照旧
+    if (!searchQuery && !(ms.selMode && !ms.busy)) return;      // 空击不吞:会话级 Esc 语义照旧
     const t = e.target;
     // 别的可编辑控件(会话/项目内联重命名、worktree 命名等)自己管 Esc —— 一律不接管,
     // 否则在重命名框里按 Esc 会把搜索词一起清掉(React 根容器只有一份监听,行内那句
@@ -1001,7 +1137,8 @@ export function UnifiedSidebar() {
     if (yieldId) return;
     e.preventDefault();
     e.stopPropagation();                                        // 挡住 App.jsx 的会话级 Esc
-    setSearchQuery('');
+    if (searchQuery) setSearchQuery('');
+    else if (ms.selMode && !ms.busy) exitBatchSelect();
   };
 
   // r11-p3-4:「彻底清理项目」前端入口随项目头🗑按钮按用户指令整体移除
@@ -1270,7 +1407,7 @@ export function UnifiedSidebar() {
   const sidebarToolsRef = useRef(null);
   const sidebarToolsIconOnly = useAtomicIconGroup(
     sidebarToolsRef,
-    [view.groupMode, showWorktreeProjects],
+    [view.groupMode, showWorktreeProjects, ms.selMode],
     { availRef: sidebarHeaderRef, reservePx: 56, hysteresis: 10 },
   );
   const toggleWorktreeVisibility = () => {
@@ -1294,6 +1431,22 @@ export function UnifiedSidebar() {
             className={`flex items-center gap-1 shrink-0${sidebarToolsIconOnly ? ' group-icon-only' : ''}`}
           >
             <SidebarViewMenu />
+            <button
+              type="button"
+              data-testid="sidebar-batch-delete-toggle"
+              onClick={() => (ms.selMode ? exitBatchSelect() : ms.enter())}
+              aria-pressed={ms.selMode}
+              aria-label={ms.selMode ? '退出批量删除' : '批量删除会话'}
+              title={ms.selMode ? '退出批量删除' : '批量删除会话'}
+              className={`cgui-atomic-btn h-6 px-1.5 rounded border text-[10px] font-body flex items-center gap-1 transition-colors shrink-0 ${
+                ms.selMode
+                  ? 'border-accent/40 bg-accent-subtle text-accent'
+                  : 'border-canvas-deep/60 text-ink-muted hover:text-ink hover:bg-canvas-warm'
+              }`}
+            >
+              <CheckSquare size={11} className="shrink-0" />
+              <span className="ctrl-label whitespace-nowrap">多选</span>
+            </button>
             <button
               type="button"
               data-tour="sidebar-wt"
@@ -1347,6 +1500,18 @@ export function UnifiedSidebar() {
           )}
         </div>
       </div>
+      {ms.selMode && (
+        <BatchBar
+          count={ms.count}
+          busy={ms.busy}
+          onDelete={handleBatchDelete}
+          onExit={exitBatchSelect}
+          noun="个会话"
+          allIds={visibleSessionKeys}
+          onSetAll={ms.setAll}
+          selectedSet={ms.selected}
+        />
+      )}
       <div className="flex-1 overflow-y-auto px-2 stagger">
         {searchQuery.length >= 2 && (
           <GlobalSearchResults q={searchQuery} onPick={handlePickHit} />
@@ -1380,6 +1545,8 @@ export function UnifiedSidebar() {
               forking={forking === session.sessionId}
               running={runningSessionIds.has(session.sessionId)}
               pinned={pinnedSessSet.has(session.sessionId)}
+              selMode={ms.selMode}
+              checked={ms.selMode && ms.selected.has(sessKey(session))}
             />
           );
         })}
@@ -1398,10 +1565,7 @@ export function UnifiedSidebar() {
           const activeCount = Array.isArray(rawSessions) ? rawSessions.filter((s) => !s.archived).length : null;
           const archivedCount = Array.isArray(rawSessions) ? rawSessions.filter((s) => !!s.archived).length : null;
           const hasArchiveToggle = archivedCount != null && (activeCount > 0 || archivedCount > 0);
-          const groupSessions = (isOpen && Array.isArray(rawSessions))
-            ? composePanelSessions({ sessions: rawSessions, pinned: pinnedSessSet, query: q, titleOf, showArchived })
-              .filter((s) => !pendingIds.has(s.sessionId))
-            : EMPTY_ARRAY;
+          const groupSessions = groupSessionsByHash.get(hash) || EMPTY_ARRAY;
           return (
             <div key={hash} className="border-b border-canvas-deep/25">
               <div className="relative group">
@@ -1500,6 +1664,8 @@ export function UnifiedSidebar() {
                       forking={forking === session.sessionId}
                       running={runningSessionIds.has(session.sessionId)}
                       pinned={pinnedSessSet.has(session.sessionId)}
+                      selMode={ms.selMode}
+                      checked={ms.selMode && ms.selected.has(sessKey(session))}
                     />
                   ))}
                 </div>

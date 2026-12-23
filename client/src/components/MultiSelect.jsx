@@ -67,18 +67,18 @@ export function BatchBar({ count, busy, onDelete, onExit, noun = '项', allIds, 
   const allSelected = Array.isArray(allIds) && allIds.length > 0 &&
     (selectedSet ? allIds.every((id) => selectedSet.has(id)) : count >= allIds.length);
   return (
-    <div className="flex items-center gap-2 px-3 py-1.5 bg-canvas-warm border-b border-canvas-deep shrink-0">
-      <span className="text-[11px] font-body text-ink flex-1">已选 {count} {noun}(点条目勾选)</span>
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5 bg-canvas-warm border-b border-canvas-deep shrink-0">
+      <span className="text-[11px] font-body text-ink flex-1 min-w-0">已选 {count} {noun}(点条目勾选)</span>
       {Array.isArray(allIds) && allIds.length > 0 && onSetAll && (
-        <button onClick={() => onSetAll(allSelected ? [] : allIds)} disabled={busy}
-          className="text-[11px] px-2 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep disabled:opacity-40">
+        <button type="button" onClick={() => onSetAll(allSelected ? [] : allIds)} disabled={busy}
+          className="text-[11px] px-2 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep disabled:opacity-40 shrink-0 whitespace-nowrap">
           {allSelected ? '取消全选' : `全选(${allIds.length})`}
         </button>
       )}
-      <button onClick={onDelete} disabled={!count || busy}
-        className="text-[11px] px-2 py-0.5 rounded bg-red-600 text-white disabled:opacity-40 hover:bg-red-700">{busy ? '删除中…' : '删除所选'}</button>
-      <button onClick={onExit} disabled={busy}
-        className="text-[11px] px-2 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep disabled:opacity-40">取消</button>
+      <button type="button" onClick={onDelete} disabled={!count || busy}
+        className="text-[11px] px-2 py-0.5 rounded bg-red-600 text-white disabled:opacity-40 hover:bg-red-700 shrink-0 whitespace-nowrap">{busy ? '删除中…' : '删除所选'}</button>
+      <button type="button" onClick={onExit} disabled={busy}
+        className="text-[11px] px-2 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep disabled:opacity-40 shrink-0 whitespace-nowrap">取消</button>
     </div>
   );
 }
