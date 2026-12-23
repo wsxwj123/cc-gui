@@ -188,10 +188,10 @@ export function useLayoutBudget({
     const stageW = stageWidthRef.current > 0
       ? stageWidthRef.current
       : Math.round(stageRef?.current?.clientWidth || 0);
-    const overlayCap = stageW > 0
+    const stageCap = stageW > 0
       ? Math.max(MIN_OVERLAY_W, stageW - OVERLAY_GUTTER_PX)
       : MAX_PANEL_WIDTH;
-    const maxDragW = isOverlay ? Math.min(MAX_PANEL_WIDTH, overlayCap) : MAX_PANEL_WIDTH;
+    const maxDragW = Math.min(MAX_PANEL_WIDTH, stageCap);
 
     const overlayRenderedW = shellEl && shellEl.offsetWidth > 0
       ? Math.round(shellEl.offsetWidth)
@@ -266,7 +266,7 @@ export function useLayoutBudget({
       finished = true;
       cleanupListeners(false);
       if (!moved && latestW === startW) return;
-      const commitW = isOverlay ? Math.min(latestW, maxDragW) : latestW;
+      const commitW = Math.min(latestW, maxDragW);
       if (shellEl) shellEl.style.width = `${commitW}px`;
       const saved = writeUnifiedRightPanelWidth(commitW);
       rightWidthRef.current = saved;

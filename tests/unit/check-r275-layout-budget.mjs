@@ -24,6 +24,7 @@ import {
   isProjectScopedPanel,
   canExpandPanelToMain,
   getDefaultPanelWidth,
+  clampPanelWidth,
   formatPanelShortcut,
   selectVisiblePaneIndices,
   computeLayoutBudget,
@@ -369,11 +370,21 @@ check('10. cgui-pane-weights 强校验：防原型污染、键白名单、长度
   assert.deepEqual(writePaneWeightsForCount(2, [0.06, 1e100], st), [1, 1], '极端畸形比例应回退等分');
 });
 
-check('11. r286 统一右侧面板宽度读写与平滑迁移：放宽上限至 840、默认 360、兼容旧 cgui-panel-widths', () => {
+check('11. r286 统一右侧面板宽度读写与平滑迁移：放宽上限至 840、默认 360、双键一次性迁移与严格 clamp', () => {
+  // clampPanelWidth 严格排除 null / '' / 空白串 / boolean，避免被 Number() 误算成 0 后 clamp 为 260
+  assert.equal(clampPanelWidth(null), DEFAULT_RIGHT_PANEL_WIDTH);
+  assert.equal(clampPanelWidth(null, 420), 420);
+  assert.equal(clampPanelWidth(undefined), DEFAULT_RIGHT_PANEL_WIDTH);
+  assert.equal(clampPanelWidth(''), DEFAULT_RIGHT_PANEL_WIDTH);
+  assert.equal(clampPanelWidth('   ', 450), 450);
+  assert.equal(clampPanelWidth(true), DEFAULT_RIGHT_PANEL_WIDTH);
+  assert.equal(clampPanelWidth(false, 410), 410);
+  assert.equal(clampPanelWidth('520'), 520);
+
   // 空存储返回统一默认宽 360
   assert.equal(readUnifiedRightPanelWidth(makeMemoryStorage()), DEFAULT_RIGHT_PANEL_WIDTH);
 
-  // cgui-right-panel-width 存在有效值直接使用并 clamp 至 [260, 840]
+  // 仅 cgui-right-panel-width 存在有效值时直接使用并 clamp 至 [260, 840]
   assert.equal(
     readUnifiedRightPanelWidth(makeMemoryStorage({ [STORAGE_KEY_LEGACY_RIGHT_WIDTH]: '760' })),
     760,
@@ -387,7 +398,34 @@ check('11. r286 统一右侧面板宽度读写与平滑迁移：放宽上限至 
     260,
   );
 
-  // 单键无效时平滑迁移旧 cgui-panel-widths（单值、多值优先用户拖过值、越界 clamp）
+  // pre-r275 → r275 → r286 双键并存时：优先迁移 cgui-panel-widths，落盘单键并清除旧 map，后续写入不再受旧 map 干扰
+  const dualStore = makeMemoryStorage({
+    [STORAGE_KEY_LEGACY_RIGHT_WIDTH]: '340',
+    [STORAGE_KEY_PANEL_WIDTHS]: JSON.stringify({ files: 300, changes: 560 }),
+  });
+  assert.equal(readUnifiedRightPanelWidth(dualStore), 560);
+  assert.equal(dualStore.getItem(STORAGE_KEY_LEGACY_RIGHT_WIDTH), '560');
+  assert.equal(dualStore.getItem(STORAGE_KEY_PANEL_WIDTHS), null, '迁移后应清除旧 cgui-panel-widths');
+  assert.equal(readUnifiedRightPanelWidth(dualStore), 560);
+  assert.equal(writeUnifiedRightPanelWidth(480, dualStore), 480);
+  assert.equal(readUnifiedRightPanelWidth(dualStore), 480);
+
+  // 双键并存但旧 map 为空或损坏时：清理残留旧 map，回退读取有效 cgui-right-panel-width
+  const brokenMapWithLegacy = makeMemoryStorage({
+    [STORAGE_KEY_LEGACY_RIGHT_WIDTH]: '510',
+    [STORAGE_KEY_PANEL_WIDTHS]: '{broken',
+  });
+  assert.equal(readUnifiedRightPanelWidth(brokenMapWithLegacy), 510);
+  assert.equal(brokenMapWithLegacy.getItem(STORAGE_KEY_PANEL_WIDTHS), null);
+
+  const emptyMapWithLegacy = makeMemoryStorage({
+    [STORAGE_KEY_LEGACY_RIGHT_WIDTH]: '490',
+    [STORAGE_KEY_PANEL_WIDTHS]: '{}',
+  });
+  assert.equal(readUnifiedRightPanelWidth(emptyMapWithLegacy), 490);
+  assert.equal(emptyMapWithLegacy.getItem(STORAGE_KEY_PANEL_WIDTHS), null);
+
+  // 单键无效或缺失时迁移旧 cgui-panel-widths（单值、多值优先用户拖过值、越界 clamp）
   assert.equal(
     readUnifiedRightPanelWidth(makeMemoryStorage({
       [STORAGE_KEY_LEGACY_RIGHT_WIDTH]: 'bad',
@@ -413,7 +451,7 @@ check('11. r286 统一右侧面板宽度读写与平滑迁移：放宽上限至 
     })),
     840,
   );
-  // 旧键损坏或为空对象回退 360
+  // 旧键损坏或为空对象且无有效单键时回退 360
   assert.equal(
     readUnifiedRightPanelWidth(makeMemoryStorage({ [STORAGE_KEY_PANEL_WIDTHS]: '{broken' })),
     360,
@@ -423,16 +461,18 @@ check('11. r286 统一右侧面板宽度读写与平滑迁移：放宽上限至 
     360,
   );
 
-  // writeUnifiedRightPanelWidth 落盘至 cgui-right-panel-width 并优先于旧 cgui-panel-widths
+  // writeUnifiedRightPanelWidth 落盘至 cgui-right-panel-width 并同步清除残留旧 cgui-panel-widths
   const st = makeMemoryStorage({
     [STORAGE_KEY_PANEL_WIDTHS]: JSON.stringify({ files: 300, changes: 500 }),
   });
   assert.equal(writeUnifiedRightPanelWidth(780, st), 780);
   assert.equal(st.getItem(STORAGE_KEY_LEGACY_RIGHT_WIDTH), '780');
+  assert.equal(st.getItem(STORAGE_KEY_PANEL_WIDTHS), null, '写入统一宽时应清除残留旧 map');
   assert.equal(readUnifiedRightPanelWidth(st), 780);
   assert.equal(writeUnifiedRightPanelWidth(999, st), 840);
   assert.equal(writeUnifiedRightPanelWidth(120, st), 260);
   assert.equal(writeUnifiedRightPanelWidth(Number.NaN, st), 360);
+  assert.equal(writeUnifiedRightPanelWidth(null, st), 360);
 });
 
 console.log(`\ncheck-r275-layout-budget: ${pass} passed, ${fail} failed`);

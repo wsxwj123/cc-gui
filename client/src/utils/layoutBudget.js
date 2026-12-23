@@ -185,9 +185,14 @@ export function getDefaultPanelWidth(panelId) {
 }
 
 export function clampPanelWidth(width, fallback = DEFAULT_RIGHT_PANEL_WIDTH) {
-  const n = typeof width === 'number' ? width : Number(width);
+  const invalid = width == null
+    || typeof width === 'boolean'
+    || (typeof width === 'string' && width.trim() === '');
+  const n = invalid ? Number.NaN : (typeof width === 'number' ? width : Number(width));
   if (!Number.isFinite(n)) {
-    const fb = Number.isFinite(fallback) ? fallback : DEFAULT_RIGHT_PANEL_WIDTH;
+    const fb = typeof fallback === 'number' && Number.isFinite(fallback)
+      ? fallback
+      : DEFAULT_RIGHT_PANEL_WIDTH;
     return Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(fb)));
   }
   return Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(n)));
@@ -491,9 +496,11 @@ export function writePanelWidths(widths, storage) {
 }
 
 /**
- * r286: 全局统一右侧面板宽度读取：
- * 1. 优先读取 cgui-right-panel-width 并 clamp 至 [MIN_PANEL_WIDTH, MAX_PANEL_WIDTH]；
- * 2. 若无有效单键，则从旧 cgui-panel-widths 平滑迁移（优先采纳偏离面板默认宽的用户定制值，取合理最大值）；
+ * r286: 全局统一右侧面板宽度读取（一次性消费迁移）：
+ * 1. 先检查旧多键 map cgui-panel-widths（避免 pre-r275 → r275 → r286 双键并存时陈旧单键盖过 r275 新宽）：
+ *    若含有效值则优先采纳偏离面板默认宽的用户定制值，落盘至 cgui-right-panel-width 并移除旧 map 后返回；
+ *    若为空或损坏则移除残留旧 map 并继续回落；
+ * 2. 读取 cgui-right-panel-width 并 clamp 至 [MIN_PANEL_WIDTH, MAX_PANEL_WIDTH]；
  * 3. 均无有效值时返回 DEFAULT_RIGHT_PANEL_WIDTH (360)。
  */
 export function readUnifiedRightPanelWidth(storage) {
@@ -501,27 +508,45 @@ export function readUnifiedRightPanelWidth(storage) {
   if (!store) return DEFAULT_RIGHT_PANEL_WIDTH;
 
   try {
-    const unified = parseLegacyRightWidth(store.getItem(STORAGE_KEY_LEGACY_RIGHT_WIDTH));
-    if (unified !== null) return unified;
+    const rawMapStr = store.getItem(STORAGE_KEY_PANEL_WIDTHS);
+    if (rawMapStr != null) {
+      let migrated = null;
+      try {
+        const clean = sanitizePanelWidths(JSON.parse(rawMapStr));
+        const keys = Object.keys(clean);
+        if (keys.length > 0) {
+          const customVals = keys
+            .filter((k) => clean[k] !== PANEL_META[k].defaultWidth)
+            .map((k) => clean[k]);
+          const candidates = customVals.length > 0 ? customVals : keys.map((k) => clean[k]);
+          migrated = clampPanelWidth(Math.max(...candidates), DEFAULT_RIGHT_PANEL_WIDTH);
+        }
+      } catch {
+        // 损坏 JSON，视为不可迁移并清理残留键
+      }
+      try {
+        store.removeItem?.(STORAGE_KEY_PANEL_WIDTHS);
+      } catch {
+        // 忽略移除异常
+      }
+      if (migrated !== null) {
+        try {
+          store.setItem(STORAGE_KEY_LEGACY_RIGHT_WIDTH, String(migrated));
+        } catch {
+          // 忽略写入异常
+        }
+        return migrated;
+      }
+    }
   } catch {
     // 忽略读取异常
   }
 
   try {
-    const rawMapStr = store.getItem(STORAGE_KEY_PANEL_WIDTHS);
-    if (rawMapStr != null) {
-      const clean = sanitizePanelWidths(JSON.parse(rawMapStr));
-      const keys = Object.keys(clean);
-      if (keys.length > 0) {
-        const customVals = keys
-          .filter((k) => clean[k] !== PANEL_META[k].defaultWidth)
-          .map((k) => clean[k]);
-        const candidates = customVals.length > 0 ? customVals : keys.map((k) => clean[k]);
-        return clampPanelWidth(Math.max(...candidates), DEFAULT_RIGHT_PANEL_WIDTH);
-      }
-    }
+    const unified = parseLegacyRightWidth(store.getItem(STORAGE_KEY_LEGACY_RIGHT_WIDTH));
+    if (unified !== null) return unified;
   } catch {
-    // 损坏 JSON 或读取异常，回退默认宽度
+    // 忽略读取异常
   }
 
   return DEFAULT_RIGHT_PANEL_WIDTH;
@@ -535,6 +560,11 @@ export function writeUnifiedRightPanelWidth(width, storage) {
       store.setItem(STORAGE_KEY_LEGACY_RIGHT_WIDTH, String(clean));
     } catch {
       // 忽略无痕/配额异常
+    }
+    try {
+      store.removeItem?.(STORAGE_KEY_PANEL_WIDTHS);
+    } catch {
+      // 忽略移除异常
     }
   }
   return clean;
