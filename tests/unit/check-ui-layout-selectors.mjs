@@ -152,6 +152,12 @@ check('B4 既有锚点与身份保留:data-testid、data-cgui-pane-split、paneK
   }
 });
 
+check('B5 切换焦点分屏时横滚溢出自动将目标分屏滚入可视区，且禁调 scrollIntoView', () => {
+  assert.match(sm, /useEffect\(\(\)\s*=>\s*\{[\s\S]*?const row = rowRef\.current;[\s\S]*?row\.scrollWidth <= row\.clientWidth \+ 1[\s\S]*?getBoundingClientRect\(\)[\s\S]*?row\.scrollLeft = clamped;[\s\S]*?\},\s*\[activeTabIndex,\s*paneCount\]\);/,
+    'SplitMain 应在 activeTabIndex/paneCount 变化且横向溢出时计算边界并写入 rowRef.current.scrollLeft');
+  assert.ok(!sm.includes('scrollIntoView'), 'SplitMain 不得调用 scrollIntoView() 以免连带滚动外层容器或顶栏');
+});
+
 // ── C. 模型、权限模式与思考强度迁回输入框 ───────────────────────────────
 check('C1 顶栏模型组只剩 ProviderSwitcher 与 PaneCountPicker,且顶栏已移除重复 TopbarHitRate', () => {
   const topAt = app.indexOf('data-cgui-group="topbar-model"');

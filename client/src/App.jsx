@@ -1685,6 +1685,40 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     setWeights(next);
   }, [paneCount]);
 
+  // r294: 横向滚动溢出时，切换焦点分屏（Ctrl+Tab、通知跳转、侧栏切换等）自动将该分屏滚入可视区；
+  // 仅直接更新 rowRef.current.scrollLeft，避免连带滚动外层容器或顶栏。
+  useEffect(() => {
+    const row = rowRef.current;
+    if (!row || row.scrollWidth <= row.clientWidth + 1) return;
+    const pane = Array.from(row.children).find(
+      (el) => el.getAttribute('data-testid') === 'pane' && Number(el.getAttribute('data-pane-index')) === activeTabIndex,
+    );
+    if (!pane) return;
+    const rowRect = row.getBoundingClientRect();
+    const paneRect = pane.getBoundingClientRect();
+    if (rowRect.width <= 0 || paneRect.width <= 0 || row.clientWidth <= 0) return;
+    // 用 rowRect.width / row.clientWidth 将视觉 px 折回 scrollLeft 所在的布局 px 空间，兼容 --ui-zoom。
+    const scale = rowRect.width / row.clientWidth;
+    if (!Number.isFinite(scale) || scale <= 0) return;
+    const relLeft = (paneRect.left - rowRect.left) / scale;
+    const paneW = paneRect.width / scale;
+    const viewLeft = row.scrollLeft;
+    const viewRight = viewLeft + row.clientWidth;
+    const paneLeft = viewLeft + relLeft;
+    const paneRight = paneLeft + paneW;
+    let target = null;
+    if (paneLeft < viewLeft) {
+      target = paneLeft;
+    } else if (paneRight > viewRight) {
+      target = paneW <= row.clientWidth ? paneRight - row.clientWidth : paneLeft;
+    }
+    if (target === null) return;
+    const clamped = Math.max(0, Math.min(row.scrollWidth - row.clientWidth, Math.round(target)));
+    if (clamped !== row.scrollLeft) {
+      row.scrollLeft = clamped;
+    }
+  }, [activeTabIndex, paneCount]);
+
   // 拖动相邻两可见分屏的分隔线：普通相邻走 dragAdjacentPaneWeights，折叠态跳号可见相邻仅重分配该两屏权重和、冻结其余隐藏分屏。
   const startResize = (leftIdx, rightIdx) => (e) => {
     e.preventDefault();
