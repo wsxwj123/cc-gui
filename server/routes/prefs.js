@@ -871,39 +871,75 @@ router.put('/prefs/display-name', async (req, res) => {
   }
 });
 
-// r302: 置顶与侧栏视图偏好的安全校验常数、递归原型污染检测与 singleflight 版本计数
+// r302: 置顶与侧栏视图偏好的安全校验常数、显式栈迭代原型污染检测与 singleflight 版本计数
 export const MAX_PINNED_PROJECTS = 100;
 export const MAX_PINNED_SESSIONS = 100;
 export const MAX_PROJECT_HASH_LEN = 256;
+export const MAX_SIDEBAR_PROJECT_ORDER = 1000;
+export const MAX_POLLUTION_CHECK_DEPTH = 32;
+export const MAX_POLLUTION_CHECK_NODES = 10000;
 
 const PREFS_POISON_KEYS = Object.freeze(['__proto__', 'constructor', 'prototype']);
 const PREFS_POISON_KEY_SET = new Set(PREFS_POISON_KEYS);
 
-export function hasPrototypePollution(value, seen = new Set()) {
+function hasControlChar(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return false;
+}
+
+export function hasPrototypePollution(
+  value,
+  { maxDepth = MAX_POLLUTION_CHECK_DEPTH, maxNodes = MAX_POLLUTION_CHECK_NODES } = {},
+) {
   if (!value || typeof value !== 'object') return false;
-  if (seen.has(value)) return false;
-  seen.add(value);
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      const item = value[i];
-      if (typeof item === 'string' && PREFS_POISON_KEY_SET.has(item)) return true;
-      if (hasPrototypePollution(item, seen)) return true;
+  const seen = new Set();
+  const stack = [{ node: value, depth: 0 }];
+  let visited = 0;
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop();
+    if (depth > maxDepth) return true;
+    if (!node || typeof node !== 'object') continue;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    visited += 1;
+    if (visited > maxNodes) return true;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        visited += 1;
+        if (visited > maxNodes) return true;
+        const item = node[i];
+        if (typeof item === 'string' && PREFS_POISON_KEY_SET.has(item)) return true;
+        if (item && typeof item === 'object') {
+          if (depth + 1 > maxDepth) return true;
+          stack.push({ node: item, depth: depth + 1 });
+        }
+      }
+    } else {
+      for (const k of PREFS_POISON_KEYS) {
+        if (Object.hasOwn(node, k)) return true;
+      }
+      const keys = Object.keys(node);
+      for (let i = 0; i < keys.length; i += 1) {
+        visited += 1;
+        if (visited > maxNodes) return true;
+        const child = node[keys[i]];
+        if (child && typeof child === 'object') {
+          if (depth + 1 > maxDepth) return true;
+          stack.push({ node: child, depth: depth + 1 });
+        }
+      }
     }
-    return false;
-  }
-  for (const k of PREFS_POISON_KEYS) {
-    if (Object.hasOwn(value, k)) return true;
-  }
-  for (const k of Object.keys(value)) {
-    if (hasPrototypePollution(value[k], seen)) return true;
   }
   return false;
 }
 
 export function isValidProjectHash(val) {
   if (typeof val !== 'string' || val.length < 1 || val.length > MAX_PROJECT_HASH_LEN) return false;
-  if (PREFS_POISON_KEY_SET.has(val)) return false;
-  if (val.includes('/') || val.includes('\\') || val.includes('..') || val.includes('\0')) return false;
+  if (val === '.' || PREFS_POISON_KEY_SET.has(val)) return false;
+  if (val.includes('/') || val.includes('\\') || val.includes('..') || val.includes(':') || hasControlChar(val)) return false;
   return true;
 }
 
@@ -936,29 +972,43 @@ export function normalizeSidebarView(v) {
   return {
     groupMode: GROUP_MODES.includes(o.groupMode) ? o.groupMode : 'project',
     sortMode: SORT_MODES.includes(o.sortMode) ? o.sortMode : 'recent',
-    projectOrder: Array.isArray(o.projectOrder) ? o.projectOrder.filter((h) => typeof h === 'string' && h && !PREFS_POISON_KEY_SET.has(h)) : [],
+    projectOrder: Array.isArray(o.projectOrder)
+      ? o.projectOrder.filter((h) => isValidProjectHash(h)).slice(0, MAX_SIDEBAR_PROJECT_ORDER)
+      : [],
     showAutomationSessions: typeof o.showAutomationSessions === 'boolean' ? o.showAutomationSessions : true,
   };
 }
 router.get('/prefs/sidebar-view', async (_req, res) => {
-  const prefs = await loadPrefs();
-  res.json(normalizeSidebarView(prefs.sidebarView));
+  try {
+    const prefs = await loadPrefs();
+    res.json(normalizeSidebarView(prefs.sidebarView));
+  } catch (e) {
+    console.warn(`[prefs] 读取侧栏视图偏好失败(${String(e?.code || e?.name || 'ERR').slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '?')})`);
+    res.status(500).json({ error: '读取侧栏视图偏好失败，请重试' });
+  }
 });
 // PUT:部分字段合并(只传要改的键);幂等,广播全量。
 router.put('/prefs/sidebar-view', async (req, res) => {
-  const patch = req.body;
-  if (!patch || typeof patch !== 'object' || Array.isArray(patch) || hasPrototypePollution(patch)) {
-    return res.status(400).json({ error: '请求体必须为合法 JSON 对象' });
-  }
-  if (patch.groupMode != null && !GROUP_MODES.includes(patch.groupMode)) return res.status(400).json({ error: 'groupMode 必须是 project/single' });
-  if (patch.sortMode != null && !SORT_MODES.includes(patch.sortMode)) return res.status(400).json({ error: 'sortMode 必须是 recent/manual' });
-  if (patch.projectOrder != null && !(Array.isArray(patch.projectOrder) && patch.projectOrder.every((h) => typeof h === 'string' && !PREFS_POISON_KEY_SET.has(h)))) {
-    return res.status(400).json({ error: 'projectOrder 必须是字符串数组' });
-  }
-  if (Object.hasOwn(patch, 'showAutomationSessions') && patch.showAutomationSessions !== undefined && typeof patch.showAutomationSessions !== 'boolean') {
-    return res.status(400).json({ error: 'showAutomationSessions 必须是布尔值' });
-  }
   try {
+    const patch = req.body;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch) || hasPrototypePollution(patch)) {
+      return res.status(400).json({ error: '请求体必须为合法 JSON 对象' });
+    }
+    if (patch.groupMode != null && !GROUP_MODES.includes(patch.groupMode)) return res.status(400).json({ error: 'groupMode 必须是 project/single' });
+    if (patch.sortMode != null && !SORT_MODES.includes(patch.sortMode)) return res.status(400).json({ error: 'sortMode 必须是 recent/manual' });
+    if (
+      patch.projectOrder != null
+      && !(
+        Array.isArray(patch.projectOrder)
+        && patch.projectOrder.length <= MAX_SIDEBAR_PROJECT_ORDER
+        && patch.projectOrder.every((h) => isValidProjectHash(h))
+      )
+    ) {
+      return res.status(400).json({ error: `projectOrder 必须是合法项目标识数组且不超过 ${MAX_SIDEBAR_PROJECT_ORDER} 项` });
+    }
+    if (Object.hasOwn(patch, 'showAutomationSessions') && patch.showAutomationSessions !== undefined && typeof patch.showAutomationSessions !== 'boolean') {
+      return res.status(400).json({ error: 'showAutomationSessions 必须是布尔值' });
+    }
     const view = await withPrefsQueue(async () => {
       const prefs = await loadPrefsForWrite();
       const base = normalizeSidebarView(prefs.sidebarView);
@@ -983,46 +1033,46 @@ router.put('/prefs/sidebar-view', async (req, res) => {
 // 置顶(pin):项目 + 会话各一份 id 列表,服务端共享(同 hidden-projects 跨设备一致)。
 // 按 kind 单键合并,避免「置顶项目」的 PUT 覆盖掉「置顶会话」列表(反之亦然)。
 router.get('/prefs/pinned', async (req, res) => {
-  if (req.query?.includeMeta !== '1') {
-    const prefs = await loadPrefs();
-    const p = (prefs.pinned && typeof prefs.pinned === 'object' && !Array.isArray(prefs.pinned)) ? prefs.pinned : {};
-    return res.json({
-      projects: Array.isArray(p.projects) ? p.projects.filter((x) => typeof x === 'string') : [],
-      sessions: Array.isArray(p.sessions) ? p.sessions.filter((x) => typeof x === 'string') : [],
-    });
-  }
-
-  const rawProjectHash = req.query?.projectHash;
-  let targetHash = '';
-  if (rawProjectHash !== undefined && rawProjectHash !== '') {
-    if (typeof rawProjectHash !== 'string' || !isValidProjectHash(rawProjectHash)) {
-      return res.status(400).json({ error: 'projectHash 参数不合法' });
-    }
-    targetHash = rawProjectHash;
-  }
-
-  // r302: 在 loadPrefs() 之前同步读取 pinnedRevision 并占位 singleflight，确保写盘自增版本号后立即可见最新快照。
-  const rev = pinnedRevision;
-  const sfKey = `${rev}:${targetHash || '*'}`;
-  let inflight = pinnedMetaInFlight.get(sfKey);
-  if (!inflight) {
-    inflight = (async () => {
+  try {
+    if (req.query?.includeMeta !== '1') {
       const prefs = await loadPrefs();
       const p = (prefs.pinned && typeof prefs.pinned === 'object' && !Array.isArray(prefs.pinned)) ? prefs.pinned : {};
-      const projects = Array.isArray(p.projects) ? p.projects.filter((x) => typeof x === 'string') : [];
-      const sessions = Array.isArray(p.sessions) ? p.sessions.filter((x) => typeof x === 'string') : [];
-      const sessionProjects = normalizeSessionProjects(p.sessionProjects, new Set(sessions));
-      const sessionItems = await resolvePinnedSessionItems(sessions, sessionProjects, {
-        projectHash: targetHash,
-        limit: MAX_PINNED_SESSIONS,
+      return res.json({
+        projects: Array.isArray(p.projects) ? p.projects.filter((x) => typeof x === 'string') : [],
+        sessions: Array.isArray(p.sessions) ? p.sessions.filter((x) => typeof x === 'string') : [],
       });
-      return { projects, sessions, sessionItems };
-    })().finally(() => {
-      if (pinnedMetaInFlight.get(sfKey) === inflight) pinnedMetaInFlight.delete(sfKey);
-    });
-    pinnedMetaInFlight.set(sfKey, inflight);
-  }
-  try {
+    }
+
+    const rawProjectHash = req.query?.projectHash;
+    let targetHash = '';
+    if (rawProjectHash !== undefined && rawProjectHash !== '') {
+      if (typeof rawProjectHash !== 'string' || !isValidProjectHash(rawProjectHash)) {
+        return res.status(400).json({ error: 'projectHash 参数不合法' });
+      }
+      targetHash = rawProjectHash;
+    }
+
+    // r302: 在 loadPrefs() 之前同步读取 pinnedRevision 并占位 singleflight，确保写盘自增版本号后立即可见最新快照。
+    const rev = pinnedRevision;
+    const sfKey = `${rev}:${targetHash || '*'}`;
+    let inflight = pinnedMetaInFlight.get(sfKey);
+    if (!inflight) {
+      inflight = (async () => {
+        const prefs = await loadPrefs();
+        const p = (prefs.pinned && typeof prefs.pinned === 'object' && !Array.isArray(prefs.pinned)) ? prefs.pinned : {};
+        const projects = Array.isArray(p.projects) ? p.projects.filter((x) => typeof x === 'string') : [];
+        const sessions = Array.isArray(p.sessions) ? p.sessions.filter((x) => typeof x === 'string') : [];
+        const sessionProjects = normalizeSessionProjects(p.sessionProjects, new Set(sessions));
+        const sessionItems = await resolvePinnedSessionItems(sessions, sessionProjects, {
+          projectHash: targetHash,
+          limit: MAX_PINNED_SESSIONS,
+        });
+        return { projects, sessions, sessionItems };
+      })().finally(() => {
+        if (pinnedMetaInFlight.get(sfKey) === inflight) pinnedMetaInFlight.delete(sfKey);
+      });
+      pinnedMetaInFlight.set(sfKey, inflight);
+    }
     const payload = await inflight;
     return res.json(payload);
   } catch (e) {
@@ -1033,34 +1083,34 @@ router.get('/prefs/pinned', async (req, res) => {
 
 // PUT /api/prefs/pinned { kind:'project'|'session', id, pinned:bool, projectHash?:string }
 router.put('/prefs/pinned', async (req, res) => {
-  const body = req.body;
-  if (!body || typeof body !== 'object' || Array.isArray(body) || hasPrototypePollution(body)) {
-    return res.status(400).json({ error: '请求体必须为合法 JSON 对象' });
-  }
-  const { kind, id, pinned, projectHash } = body;
-  if (kind !== 'project' && kind !== 'session') {
-    return res.status(400).json({ error: 'kind 必须是 project 或 session' });
-  }
-  if (typeof pinned !== 'boolean') {
-    return res.status(400).json({ error: 'pinned 必须是布尔值' });
-  }
-  if (kind === 'project') {
-    if (!isValidProjectHash(id)) {
-      return res.status(400).json({ error: '项目 id 格式不合法' });
-    }
-    if (projectHash !== undefined) {
-      return res.status(400).json({ error: '置顶工作区不允许携带 projectHash 参数' });
-    }
-  } else {
-    if (typeof id !== 'string' || !isSessionIdShape(id)) {
-      return res.status(400).json({ error: '会话 id 必须为标准 UUID 格式' });
-    }
-    if (projectHash !== undefined && !isValidProjectHash(projectHash)) {
-      return res.status(400).json({ error: 'projectHash 参数不合法' });
-    }
-  }
-
   try {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || hasPrototypePollution(body)) {
+      return res.status(400).json({ error: '请求体必须为合法 JSON 对象' });
+    }
+    const { kind, id, pinned, projectHash } = body;
+    if (kind !== 'project' && kind !== 'session') {
+      return res.status(400).json({ error: 'kind 必须是 project 或 session' });
+    }
+    if (typeof pinned !== 'boolean') {
+      return res.status(400).json({ error: 'pinned 必须是布尔值' });
+    }
+    if (kind === 'project') {
+      if (!isValidProjectHash(id)) {
+        return res.status(400).json({ error: '项目 id 格式不合法' });
+      }
+      if (projectHash !== undefined) {
+        return res.status(400).json({ error: '置顶工作区不允许携带 projectHash 参数' });
+      }
+    } else {
+      if (typeof id !== 'string' || !isSessionIdShape(id)) {
+        return res.status(400).json({ error: '会话 id 必须为标准 UUID 格式' });
+      }
+      if (projectHash !== undefined && !isValidProjectHash(projectHash)) {
+        return res.status(400).json({ error: 'projectHash 参数不合法' });
+      }
+    }
+
     const result = await withPrefsQueue(async () => {
       const prefs = await loadPrefsForWrite();
       const rawCur = (prefs.pinned && typeof prefs.pinned === 'object' && !Array.isArray(prefs.pinned)) ? prefs.pinned : {};

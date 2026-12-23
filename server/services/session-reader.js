@@ -369,10 +369,18 @@ export function isPathInsideDir(targetPath, rootDir, { platform = process.platfo
   return true;
 }
 
-function isSafeProjectDirSegment(name) {
+function hasControlChar(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return false;
+}
+
+export function isSafeProjectDirSegment(name) {
   if (typeof name !== 'string' || !name || name.length > 256) return false;
-  if (PINNED_POISON_KEYS.has(name)) return false;
-  if (name.includes('/') || name.includes('\\') || name.includes('..') || name.includes('\0')) return false;
+  if (name === '.' || PINNED_POISON_KEYS.has(name)) return false;
+  if (name.includes('/') || name.includes('\\') || name.includes('..') || name.includes(':') || hasControlChar(name)) return false;
   return true;
 }
 
@@ -429,7 +437,8 @@ export async function locatePinnedSessionFile(
       const entries = await readdir(projectsDir, { withFileTypes: true });
       dirNames = entries
         .filter((e) => !e.isSymbolicLink() && e.isDirectory() && isSafeProjectDirSegment(e.name))
-        .map((e) => e.name);
+        .map((e) => e.name)
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       if (sharedDirs) {
         sharedDirs.loaded = true;
         sharedDirs.denied = false;
@@ -454,24 +463,29 @@ export async function locatePinnedSessionFile(
   }
 
   const candidates = hinted ? dirNames.filter((d) => d !== hinted) : dirNames;
-  let found = null;
-  let deniedHash = '';
+  let bestFound = null;
+  let bestFoundIdx = Infinity;
+  let anyDenied = false;
   let nextIdx = 0;
   const workerCount = Math.max(1, Math.min(SMALL_READ_LIMIT, candidates.length));
   await Promise.all(Array.from({ length: workerCount }, async () => {
-    while (!found) {
+    while (true) {
       const i = nextIdx++;
-      if (i >= candidates.length) return;
+      if (i >= candidates.length || i >= bestFoundIdx) return;
       const res = await probePinnedInDir(sessionId, candidates[i], projectsDir);
       if (res.status === 'found') {
-        if (!found) found = res;
-        return;
+        if (i < bestFoundIdx) {
+          bestFoundIdx = i;
+          bestFound = res;
+        }
+      } else if (res.status === 'denied') {
+        anyDenied = true;
       }
-      if (res.status === 'denied' && !deniedHash) deniedHash = res.projectHash || candidates[i];
     }
   }));
-  if (found) return found;
-  if (deniedHash) return { status: 'denied', projectHash: hinted || deniedHash };
+  if (bestFound) return bestFound;
+  // 回落扫盘仅确认存在拒访目录（防误清可能藏在其中的置顶项），严禁把无关目录名错挂给该会话
+  if (anyDenied) return { status: 'denied', projectHash: hinted || '' };
   return { status: 'missing' };
 }
 
@@ -569,7 +583,10 @@ export async function resolvePinnedSessionItems(sessionIds, sessionProjects, opt
         fileSt = await lstat(filePath);
       } catch (err) {
         if (ACCESS_DENIED_ERR_CODES.has(err?.code)) {
-          return { sessionId: sid, projectHash: targetHash, accessDenied: true };
+          const mapped = sessionProjects && Object.hasOwn(sessionProjects, sid) ? sessionProjects[sid] : '';
+          if (mapped === targetHash) {
+            return { sessionId: sid, projectHash: targetHash, accessDenied: true };
+          }
         }
         return null;
       }

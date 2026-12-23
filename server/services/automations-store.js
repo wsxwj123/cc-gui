@@ -510,11 +510,13 @@ export async function getKnownAutomationSessionIds() {
 export async function forgetDeletedAutomationSession(sessionId) {
   if (typeof sessionId !== 'string' || !sessionId) return;
   const needle = sessionId.toLowerCase();
-  const tExists = fs.existsSync(tasksFilePath());
-  const rExists = fs.existsSync(runsFilePath());
-  if (!tExists && !rExists) return;
+  const [tStat, rStat] = await Promise.all([
+    statRegularStoreFile(tasksFilePath()),
+    statRegularStoreFile(runsFilePath()),
+  ]);
+  if (!tStat && !rStat) return;
   let touched = false;
-  if (tExists) {
+  if (tStat) {
     await mutateTasksState((state) => {
       let changed = false;
       for (const t of state.tasks) {
@@ -527,7 +529,7 @@ export async function forgetDeletedAutomationSession(sessionId) {
       return { changed };
     });
   }
-  if (rExists) {
+  if (rStat) {
     await mutateRunsState((state) => {
       let changed = false;
       for (const r of state.runs) {

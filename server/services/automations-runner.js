@@ -13,7 +13,7 @@ import {
 } from '../routes/chat.js';
 import { checkWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
 import { workspaceTrustGate, isManagedWorktreeTrustedForInternal } from './workspace-trust.js';
-import { findSessionFile, AUTOMATION_MARKER_SUFFIX, isSessionIdShape, isPathInsideDir } from './session-reader.js';
+import { findSessionFile, AUTOMATION_MARKER_SUFFIX, isSessionIdShape, isPathInsideDir, isSafeProjectDirSegment } from './session-reader.js';
 import {
   findGitRoot,
   hasGitHead,
@@ -189,8 +189,6 @@ export function automationChatEntry({ body, internal } = {}) {
   };
 }
 
-const AUTO_MARKER_POISON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
 /**
  * r302: 为自动化产出的会话原子写入 0 字节 <sid>.jsonl.automation 侧车标记（幂等、双 lstat 非 symlink、O_CREAT|O_EXCL|O_WRONLY + POSIX O_NOFOLLOW）。
  */
@@ -206,15 +204,7 @@ export async function ensureAutomationMarker(ctx, sessionId) {
       if (typeof resolved?.name === 'string' && resolved.name) projectHash = resolved.name;
     } catch {}
   }
-  if (
-    !projectHash
-    || projectHash.length > 256
-    || AUTO_MARKER_POISON_KEYS.has(projectHash)
-    || projectHash.includes('/')
-    || projectHash.includes('\\')
-    || projectHash.includes('..')
-    || projectHash.includes('\0')
-  ) {
+  if (!isSafeProjectDirSegment(projectHash)) {
     return false;
   }
 

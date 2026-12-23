@@ -71,15 +71,24 @@ async function pickFreePort() {
 try {
   console.log('=== [r302-unit] 后端纯函数、安全防护与路由隔离测试 ===');
 
-  await check('1. isValidProjectHash 256/257 边界、路径字符与保留键校验', async () => {
+  await check('1. isValidProjectHash / isSafeProjectDirSegment 256/257 边界、点/冒号/控制字符与保留键校验', async () => {
     assert.equal(prefsMod.isValidProjectHash('a'.repeat(256)), true);
     assert.equal(prefsMod.isValidProjectHash('a'.repeat(257)), false);
-    for (const bad of ['', null, 123, '__proto__', 'constructor', 'prototype', '../etc', 'a/b', 'a\\b', 'a\0b']) {
-      assert.equal(prefsMod.isValidProjectHash(bad), false, `应拒绝 ${String(bad)}`);
+    assert.equal(prefsMod.isValidProjectHash('proj.1'), true, '含普通点号的非单点段允许');
+    for (const bad of [
+      '', null, 123, '.', '..', '__proto__', 'constructor', 'prototype',
+      '../etc', 'a/b', 'a\\b', 'a\0b', 'C:', 'C:foo', 'a:b', '\x07', 'a\nb', 'a\x1fb', 'a\x7fb',
+    ]) {
+      assert.equal(prefsMod.isValidProjectHash(bad), false, `isValidProjectHash 应拒绝 ${JSON.stringify(bad)}`);
+      assert.equal(readerMod.isSafeProjectDirSegment(bad), false, `isSafeProjectDirSegment 应拒绝 ${JSON.stringify(bad)}`);
+    }
+    const sidBad = crypto.randomUUID();
+    for (const badHash of ['.', 'C:', 'a\x07b']) {
+      assert.equal(await autoRunnerMod.ensureAutomationMarker({ run: { projectHash: badHash } }, sidBad), false, `ensureAutomationMarker 应拒绝 ${JSON.stringify(badHash)}`);
     }
   });
 
-  await check('2. hasPrototypePollution 覆盖普通对象、嵌套键、数组元素与循环引用', async () => {
+  await check('2. hasPrototypePollution 迭代防栈溢出（15,000 层嵌套/超节点上限）、嵌套键、数组元素与循环引用', async () => {
     assert.equal(prefsMod.hasPrototypePollution({ kind: 'project', id: 'p1', tags: ['ok'] }), false);
     assert.equal(prefsMod.hasPrototypePollution(JSON.parse('{"__proto__":{"x":1}}')), true);
     assert.equal(prefsMod.hasPrototypePollution({ a: { constructor: { prototype: {} } } }), true);
@@ -89,6 +98,21 @@ try {
     const cyc = { a: 1 };
     cyc.self = cyc;
     assert.equal(prefsMod.hasPrototypePollution(cyc), false);
+
+    // 15,000 层嵌套对象与数组不得触发 RangeError 栈溢出，必须返回 true
+    let deepObj = {};
+    let cursor = deepObj;
+    for (let i = 0; i < 15000; i += 1) {
+      cursor.a = {};
+      cursor = cursor.a;
+    }
+    assert.equal(prefsMod.hasPrototypePollution(deepObj), true, '15,000 层嵌套对象应迭代拦截返回 true');
+    const deepArr = JSON.parse('['.repeat(15000) + ']'.repeat(15000));
+    assert.equal(prefsMod.hasPrototypePollution(deepArr), true, '15,000 层嵌套数组应迭代拦截返回 true');
+
+    // 超过节点遍历上限返回 true
+    const wide = { list: Array.from({ length: prefsMod.MAX_POLLUTION_CHECK_NODES + 50 }, (_, i) => `p-${i}`) };
+    assert.equal(prefsMod.hasPrototypePollution(wide), true, '超节点上限应返回 true');
   });
 
   await check('3. normalizeSessionProjects 使用 Object.create(null) 并过滤危险/非法/孤立键', async () => {
@@ -167,6 +191,30 @@ try {
         projectHash: 'proj-b',
       });
       assert.deepEqual(scoped.map((x) => x.sessionId), [sidB]);
+
+      // R1-重要3: 回落遍历目录码点升序确定性择优 & 无关目录 EACCES 严禁错挂给幽灵会话
+      const dupSid = crypto.randomUUID();
+      seedJsonl(projB, dupSid, { cwd: '/ws/b', prompt: 'dup B' });
+      seedJsonl(projA, dupSid, { cwd: '/ws/a', prompt: 'dup A' });
+      for (let round = 0; round < 5; round += 1) {
+        const locDup = await readerMod.locatePinnedSessionFile(dupSid, '', PROJECTS_DIR);
+        assert.equal(locDup.status, 'found');
+        assert.equal(locDup.projectHash, 'proj-a', '并发回落必须按目录码点升序稳定选择最小项 proj-a');
+      }
+      const ghostSid = crypto.randomUUID();
+      const locGhost = await readerMod.locatePinnedSessionFile(ghostSid, '', PROJECTS_DIR);
+      assert.equal(locGhost.status, 'denied', '存在拒访目录时不能武断判为 missing');
+      assert.equal(locGhost.projectHash, '', '无关目录 EACCES 严禁把 proj-denied 错挂给无 hinted 幽灵会话');
+
+      const scopedDenied = await readerMod.resolvePinnedSessionItems([sidA, sidDenied], map, {
+        projectsDir: PROJECTS_DIR,
+        projectHash: 'proj-denied',
+      });
+      assert.deepEqual(
+        scopedDenied,
+        [{ sessionId: sidDenied, projectHash: 'proj-denied', accessDenied: true }],
+        '定向查询受限目录不得把属于 proj-a 的会话错标为 proj-denied 受限',
+      );
     } finally {
       fs.chmodSync(projDenied, 0o755);
     }
@@ -217,9 +265,22 @@ try {
     fs.writeFileSync(autoStoreMod.runsFilePath(), '{corrupt');
     const knownCorrupt = await autoStoreMod.getKnownAutomationSessionIds();
     assert.equal(knownCorrupt.has(autoSid1.toLowerCase()), true);
+
+    // 软链存储文件：forgetDeletedAutomationSession 跳过不跟随，绝不改写软链目标
+    const outsideRuns = path.join(TMP, 'outside-runs.json');
+    const outsidePayload = JSON.stringify({ version: 1, runs: [{ id: 'r-ext', sessionId: autoSid1 }] });
+    fs.writeFileSync(outsideRuns, outsidePayload);
+    fs.unlinkSync(autoStoreMod.runsFilePath());
+    fs.symlinkSync(outsideRuns, autoStoreMod.runsFilePath());
+    try {
+      await autoStoreMod.forgetDeletedAutomationSession(autoSid1);
+      assert.equal(fs.readFileSync(outsideRuns, 'utf8'), outsidePayload, '软链 automation-runs.json 目标不得被改写');
+    } finally {
+      fs.unlinkSync(autoStoreMod.runsFilePath());
+    }
   });
 
-  await check('8. Express 路由集成：100 上限幽灵清理、pinnedRevision 写后自增、重复 query 400', async () => {
+  await check('8. Express 路由集成：15,000 层嵌套 JSON 返 400、projectOrder 1000 上限/非法项 400、100 上限幽灵清理、pinnedRevision 自增、重复 query 400', async () => {
     const app = express();
     app.use(express.json());
     app.use('/api', prefsMod.default);
@@ -229,11 +290,29 @@ try {
       const r = await fetch(`http://127.0.0.1:${port}/api${p}`, {
         method,
         headers: body !== undefined ? { 'content-type': 'application/json' } : {},
-        body: body !== undefined ? JSON.stringify(body) : undefined,
+        body: body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
       });
       return { status: r.status, json: await r.json().catch(() => null) };
     };
     try {
+      // R1-重要1: 15,000 层嵌套 JSON 必须返 400，绝不栈溢出 500
+      const deepBodyPinned = `{"kind":"project","id":"p1","pinned":true,"deep":${'['.repeat(15000)}${']'.repeat(15000)}}`;
+      const deepRes1 = await req('PUT', '/prefs/pinned', deepBodyPinned);
+      assert.equal(deepRes1.status, 400, `15,000 层嵌套 PUT /prefs/pinned 应返回 400，实际 ${deepRes1.status}`);
+      const deepBodyView = `{"showAutomationSessions":true,"deep":${'['.repeat(15000)}${']'.repeat(15000)}}`;
+      const deepRes2 = await req('PUT', '/prefs/sidebar-view', deepBodyView);
+      assert.equal(deepRes2.status, 400, `15,000 层嵌套 PUT /prefs/sidebar-view 应返回 400，实际 ${deepRes2.status}`);
+
+      // R1-重要2: projectOrder 上限 1000 与非法元素校验
+      const order1000 = Array.from({ length: 1000 }, (_, i) => `proj-order-${i}`);
+      assert.equal((await req('PUT', '/prefs/sidebar-view', { projectOrder: order1000 })).status, 200, 'projectOrder 1000 项应 200');
+      const order1001 = [...order1000, 'proj-order-1000'];
+      assert.equal((await req('PUT', '/prefs/sidebar-view', { projectOrder: order1001 })).status, 400, 'projectOrder 1001 项应 400');
+      for (const badHash of ['.', 'C:', 'a\x07b', '../x']) {
+        assert.equal((await req('PUT', '/prefs/sidebar-view', { projectOrder: ['ok-1', badHash] })).status, 400, `projectOrder 含 ${JSON.stringify(badHash)} 应 400`);
+        assert.equal((await req('PUT', '/prefs/pinned', { kind: 'project', id: badHash, pinned: true })).status, 400, `pinned project id=${JSON.stringify(badHash)} 应 400`);
+      }
+
       const dupQ = await req('GET', '/prefs/pinned?includeMeta=1&projectHash=a&projectHash=b');
       assert.equal(dupQ.status, 400, '重复 projectHash 数组参数必须 400');
 
@@ -473,6 +552,135 @@ try {
         assert.equal(st.getState().pinnedSessionMeta.sa?.archived, true);
         st.getState().removePinnedSessionMeta(['sa']);
         assert.equal('sa' in st.getState().pinnedSessionMeta, false);
+
+        // 12c. R1-重要4: 快速连点（置顶 → 未返回即取消置顶）期间遇 WS/hydrate/PUT#1 返回均不得复活
+        const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
+        const dPut1 = deferred();
+        const dPut2 = deferred();
+        let putCount = 0;
+        globalThis.fetch = async (url, init = {}) => {
+          if (url === '/api/prefs/pinned' && init.method === 'PUT') {
+            putCount += 1;
+            if (putCount === 1) {
+              await dPut1.promise;
+              return { ok: true, status: 200, json: async () => ({ projects: [], sessions: ['s-rapid'] }) };
+            }
+            await dPut2.promise;
+            return { ok: true, status: 200, json: async () => ({ projects: [], sessions: [] }) };
+          }
+          if (url.startsWith('/api/prefs/pinned')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                projects: [],
+                sessions: ['s-rapid'],
+                sessionItems: [{ sessionId: 's-rapid', projectHash: 'p1', firstPrompt: 'rapid' }],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        };
+        st.setState({ pinnedProjects: [], pinnedSessions: [], pinnedSessionMeta: {} });
+        const pPin1 = st.getState().togglePinSession({ sessionId: 's-rapid', projectHash: 'p1', firstPrompt: 'rapid' });
+        assert.deepEqual(st.getState().pinnedSessions, ['s-rapid'], '第一次点击乐观置顶');
+        const pUnpin2 = st.getState().togglePinSession('s-rapid');
+        assert.deepEqual(st.getState().pinnedSessions, [], '第二次点击乐观取消置顶');
+        // 期间来了旧 WS 广播与旧 hydratePinned，均不得把 s-rapid 复活
+        st.getState().applyPinned({ projects: [], sessions: ['s-rapid'] });
+        assert.deepEqual(st.getState().pinnedSessions, [], 'WS 旧广播不得复活已取消项');
+        await st.getState().hydratePinned({ includeMeta: true });
+        assert.deepEqual(st.getState().pinnedSessions, [], 'hydratePinned 不得复活已取消项');
+        assert.equal('s-rapid' in st.getState().pinnedSessionMeta, false);
+        // PUT #1 先返回 { sessions: ['s-rapid'] } 也不得复活
+        dPut1.resolve();
+        await pPin1;
+        assert.deepEqual(st.getState().pinnedSessions, [], 'PUT #1 返回不得复活已取消项');
+        // PUT #2 返回完成
+        dPut2.resolve();
+        await pUnpin2;
+        assert.deepEqual(st.getState().pinnedSessions, [], '最终保持未置顶');
+
+        // 12d. R1-重要4: 并发置顶 A 成功、置顶 B 失败，B 回滚绝不抹掉 A（会话、项目与 sidebarView 同测）
+        const dFailB = deferred();
+        const dOkA = deferred();
+        globalThis.fetch = async (url, init = {}) => {
+          if (url === '/api/prefs/pinned' && init.method === 'PUT') {
+            const body = JSON.parse(init.body);
+            if (body.id === 's-b' || body.id === 'p-b') {
+              await dFailB.promise;
+              return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
+            }
+            await dOkA.promise;
+            return body.kind === 'session'
+              ? { ok: true, status: 200, json: async () => ({ projects: [], sessions: ['s-a'] }) }
+              : { ok: true, status: 200, json: async () => ({ projects: ['p-a'], sessions: ['s-a'] }) };
+          }
+          if (url === '/api/prefs/sidebar-view' && init.method === 'PUT') {
+            const body = JSON.parse(init.body);
+            if ('showAutomationSessions' in body) {
+              await dFailB.promise;
+              return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ groupMode: 'project', sortMode: 'manual', projectOrder: [], showAutomationSessions: true }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        };
+        st.setState({ pinnedProjects: [], pinnedSessions: [], pinnedSessionMeta: {}, pinnedExpandedProjects: [] });
+        const pSessB = st.getState().togglePinSession({ sessionId: 's-b', projectHash: 'p1', firstPrompt: 'B' });
+        const pSessA = st.getState().togglePinSession({ sessionId: 's-a', projectHash: 'p1', firstPrompt: 'A' });
+        dOkA.resolve();
+        await pSessA;
+        assert.deepEqual(st.getState().pinnedSessions, ['s-a', 's-b'], 'A 完成后仍保留在途 B');
+        dFailB.resolve();
+        const resB = await pSessB;
+        assert.equal(resB.ok, false);
+        assert.deepEqual(st.getState().pinnedSessions, ['s-a'], 'B 失败精准回滚绝不抹掉已成功的 A');
+        assert.equal(st.getState().pinnedSessionMeta['s-a']?.firstPrompt, 'A');
+        assert.equal('s-b' in st.getState().pinnedSessionMeta, false);
+
+        // 项目并发置顶回滚验证
+        const dProjFail = deferred();
+        const dProjOk = deferred();
+        globalThis.fetch = async (url, init = {}) => {
+          const body = JSON.parse(init.body);
+          if (body.id === 'p-b') {
+            await dProjFail.promise;
+            return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
+          }
+          await dProjOk.promise;
+          return { ok: true, status: 200, json: async () => ({ projects: ['p-a'], sessions: [] }) };
+        };
+        st.setState({ pinnedProjects: [], pinnedSessions: [], pinnedExpandedProjects: [] });
+        const pProjB = st.getState().togglePinProject('p-b');
+        const pProjA = st.getState().togglePinProject('p-a');
+        dProjOk.resolve();
+        await pProjA;
+        dProjFail.resolve();
+        await pProjB;
+        assert.deepEqual(st.getState().pinnedProjects, ['p-a'], '项目 B 失败精准回滚绝不抹掉已成功的项目 A');
+
+        // sidebarView 并发按字段精准回滚验证
+        const dViewFail = deferred();
+        globalThis.fetch = async (url, init = {}) => {
+          const body = JSON.parse(init.body);
+          if ('showAutomationSessions' in body) {
+            await dViewFail.promise;
+            return { ok: false, status: 500, json: async () => ({ error: 'boom' }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ groupMode: 'project', sortMode: 'manual', projectOrder: [], showAutomationSessions: true }) };
+        };
+        st.setState({ sidebarView: { groupMode: 'project', sortMode: 'recent', projectOrder: [], showAutomationSessions: true } });
+        const pViewFail = st.getState().putSidebarView({ showAutomationSessions: false });
+        const pViewOk = st.getState().putSidebarView({ sortMode: 'manual' });
+        await pViewOk;
+        assert.equal(st.getState().sidebarView.sortMode, 'manual');
+        assert.equal(st.getState().sidebarView.showAutomationSessions, false, 'sortMode 成功回包不得覆盖仍在途的 showAutomationSessions');
+        dViewFail.resolve();
+        const viewFailRes = await pViewFail;
+        assert.equal(viewFailRes.ok, false);
+        assert.equal(st.getState().sidebarView.showAutomationSessions, true, '失败字段精准回滚');
+        assert.equal(st.getState().sidebarView.sortMode, 'manual', '已成功的并发字段 sortMode 绝不被抹掉');
       } finally {
         globalThis.fetch = realFetch;
       }

@@ -478,7 +478,11 @@ export function UnifiedSidebar() {
       }
     }
     const next = new Set(baseSet);
-    if (next.has(hash)) next.delete(hash); else next.add(hash);
+    const willHide = !next.has(hash);
+    if (willHide) next.add(hash); else next.delete(hash);
+    if (willHide) {
+      flushOrphanedPendingDeletes({ hidden: next });
+    }
     st.applyHiddenProjects([...next]);
     setHidden(next);
     persistHidden(next);
@@ -1142,9 +1146,12 @@ export function UnifiedSidebar() {
       st.fetchMessages(p.session.sessionId, p.session.projectHash, { tab: idx, silent: true });
     });
   };
-  // r302: 四区删除撤销载体完整公式（单列表可见 ∨ 主工作区展开 ∨ 置顶工作区展开 ∨ 置顶单会话可见）
+  // r302: 四区删除撤销载体完整公式（单列表可见 ∨ 主工作区展开 ∨ 置顶工作区展开 ∨ 置顶单会话可见，且工作区未隐藏）
   const hasDeleteCarrier = (session, override = {}) => {
     const st = useStore.getState();
+    const hiddenSet = override.hidden ?? hiddenRef.current;
+    const h = session?.projectHash;
+    if (h && hiddenSet?.has(h)) return false;
     const gm = override.groupMode ?? st.sidebarView?.groupMode ?? 'project';
     const exp = override.expandedProjects ?? st.expandedProjects ?? EMPTY_ARRAY;
     const pinCollapsed = override.pinnedSectionCollapsed ?? st.pinnedSectionCollapsed;
@@ -1152,7 +1159,6 @@ export function UnifiedSidebar() {
     const pinExp = override.pinnedExpandedProjects ?? st.pinnedExpandedProjects ?? EMPTY_ARRAY;
     const pinSess = override.pinnedSessions ?? st.pinnedSessions ?? EMPTY_ARRAY;
     const singleHashes = override.singleVisibleHashes ?? visibleHashesRef.current;
-    const h = session?.projectHash;
     const sid = session?.sessionId;
     if (gm === 'single' && h && singleHashes.has(h)) return true;
     if (gm !== 'single' && h && exp.includes(h)) return true;
