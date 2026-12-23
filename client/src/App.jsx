@@ -170,9 +170,11 @@ import {
   writePaneWeightsForCount,
 } from './utils/layoutBudget.js';
 import { useUpdateStore, checkGuiUpdate, checkCcUpdate, reconcileCcUpdate } from './stores/updateStore.js';
+import { useAutomationStore } from './stores/automationStore.js';
 import { FileExplorerPanel } from './components/FileExplorerPanel.jsx';
 import { SkillsPanel } from './components/SkillsPanel.jsx';
 import { MarketPanel } from './components/MarketPanel.jsx';
+import { AutomationsPanel } from './components/AutomationsPanel.jsx';
 import { GuideTour } from './components/GuideTour.jsx';
 import { useResizable as useResizableHook, Splitter as SplitterCmp } from './hooks/useResizable.jsx';
 import { useAtomicIconGroup, useAtomicTopbarGroups } from './hooks/useAtomicIconGroup.js';
@@ -239,7 +241,7 @@ import {
   Archive, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Gauge, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
   Download, ClipboardCopy, LayoutGrid, MoreHorizontal, Star, Puzzle, Package,
-  Image as ImageIcon, Paperclip, Send, CornerLeftUp,
+  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock,
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
 import { copyText } from './utils/clipboard.js';
@@ -1153,6 +1155,8 @@ const PANEL_MAP = {
   // 这里只并"逛与装"这半边。位置排在 settings 之前:Cmd/Ctrl+1..9 按前 9 项取,
   // 插在此处不改动任何既有快捷键(image 本就在 9 之外,settings 恒为 0)。
   market: { label: '扩展市场（Skill · 插件 · MCP 浏览与安装）', icon: Package, component: MarketPanel },
+  // r300 定时自动化与收件箱：排在 market 后、settings 前，保持 Cmd/Ctrl+1..9/0 键序纹丝不动。
+  automations: { label: '定时自动化与收件箱', icon: Clock, component: AutomationsPanel },
   // 文案改名(用户指定,仅显示名,id/组件/事件不动):坞入口叫「设置」,本面板入口叫「通用」。
   settings: { label: '通用', icon: Settings, component: SettingsPanel },
 };
@@ -1314,7 +1318,7 @@ function TopbarWorkspacePicker() {
 // 保留 PANEL_SHORT 与 PANEL_MAP 原始键序（Cmd/Ctrl+1..9/0 快捷键与视觉顺序解耦、一字不变）。
 const PANEL_SHORT = {
   files: '文件', term: '终端', monitor: '监控', agents: 'Agent', usage: '用量', processes: '进程',
-  changes: '审查', mcp: '工具', skills: '技能', memory: '指令', image: '生图', market: '市场', settings: '设置',
+  changes: '审查', mcp: '工具', skills: '技能', memory: '指令', image: '生图', market: '市场', automations: '自动化', settings: '设置',
 };
 
 // Tracks whether the viewport is phone-sized (≤767px). Drives the mobile
@@ -1341,6 +1345,8 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
   });
   const { pinned: pinnedPanels, pinPanel, unpinPanel } = usePinnedPanels();
   const runningCount = useStore((s) => s.runningSessionIds?.size || 0);
+  const automationUnread = useAutomationStore((s) => s.summary.unreadCount);
+  const automationRunning = useAutomationStore((s) => s.summary.runningCount);
   const paneCount = useStore((s) => s.paneCount);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
   const setActiveTabIndex = useStore((s) => s.setActiveTabIndex);
@@ -1436,8 +1442,20 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
         title: `${runningCount} 个会话进程运行中`,
       };
     }
+    if (automationUnread > 0) {
+      map.automations = {
+        kind: 'attention',
+        badgeCount: automationUnread,
+        title: `${automationUnread} 条未读自动化运行结果${automationRunning > 0 ? ` · ${automationRunning} 个运行中` : ''}`,
+      };
+    } else if (automationRunning > 0) {
+      map.automations = {
+        kind: 'running',
+        title: `${automationRunning} 个自动化任务运行中`,
+      };
+    }
     return map;
-  }, [attentionCount, runningCount]);
+  }, [attentionCount, runningCount, automationUnread, automationRunning]);
   const appVersion = typeof __BUILD_VERSION__ === 'string' ? __BUILD_VERSION__ : '';
   // r144:把「可见内容区」的位置与宽度暴露成 CSS 变量(挂 <html>,portal 出去的浮层也读得到),供更新提示 /
   // 更新说明这类浮层**在内容区里居中**(而不是按整个窗口居中 —— 有会话列表/右侧面板时会看着压一边)。
@@ -1519,7 +1537,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
 
           {rightPanel && (
             <div className="fixed inset-0 z-50 bg-canvas animate-glass-rise flex">
-              <ErrorBoundary key={rightPanel} label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width="100%" /></ErrorBoundary>
+              <ErrorBoundary key={rightPanel} label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width="100%" isMobile /></ErrorBoundary>
             </div>
           )}
         </div>
@@ -1989,7 +2007,61 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
   );
 }
 
-function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = false, onToggleExpand = null }) {
+function openAutomationSession(run, { closePanelOnMobile = false, onClose = null } = {}) {
+  const sessionId = run?.sessionId;
+  if (!sessionId) return;
+  const st = useStore.getState();
+  const effectivePath = run.worktree?.path || run.effectiveCwd || run.cwd || '';
+  let projectHash = run.projectHash || null;
+  if (!projectHash && effectivePath) {
+    const norm = effectivePath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const hitProj = (st.projects || []).find(
+      (p) => p?.path && p.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === norm,
+    );
+    if (hitProj?.hash) projectHash = hitProj.hash;
+  }
+
+  // 会话已在某个窗格打开时直接聚焦并静默补拉最新历史
+  const openIdx = (st.paneSessions || []).slice(0, st.paneCount || 1).findIndex((p) => p?.sessionId === sessionId);
+  if (openIdx >= 0) {
+    st.setActiveTabIndex(openIdx);
+    const curHash = st.paneSessions[openIdx]?.projectHash || projectHash;
+    if (curHash) st.fetchMessages(sessionId, curHash, { tab: openIdx, silent: true });
+    if (closePanelOnMobile && typeof onClose === 'function') onClose();
+    return;
+  }
+
+  // 跨工作区或侧栏关闭 Worktree 显示时的隐藏 Worktree 会话：直达主窗格且不写入 st.projects
+  const loaded = findLoadedSession(st, sessionId, projectHash);
+  const targetSession = loaded
+    ? {
+        ...loaded,
+        projectHash: loaded.projectHash || projectHash,
+        projectPath: loaded.projectPath || effectivePath,
+        cwd: loaded.cwd || effectivePath,
+      }
+    : {
+        sessionId,
+        projectHash,
+        projectPath: effectivePath,
+        cwd: effectivePath,
+        firstPrompt: run.taskName || '自动化任务',
+        draft: false,
+      };
+
+  const tab = st.activeTabIndex || 0;
+  if (tab === 0) st.setSelectedSession(targetSession);
+  else st.setPaneSession(tab, targetSession);
+  if (targetSession.sessionId && targetSession.projectHash) {
+    st.fetchMessages(targetSession.sessionId, targetSession.projectHash, { tab });
+  }
+  if (projectHash && !loaded) {
+    void st.fetchSessionsForPanel(projectHash);
+  }
+  if (closePanelOnMobile && typeof onClose === 'function') onClose();
+}
+
+function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = false, onToggleExpand = null, isMobile = false }) {
   if (!panelId || !PANEL_MAP[panelId]) return null;
   const { component: PanelComponent } = PANEL_MAP[panelId];
 
@@ -2005,7 +2077,11 @@ function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = f
         onToggleExpand={onToggleExpand}
       />
       <div className="cgui-stage-body flex-1 min-h-0 overflow-hidden">
-        <PanelComponent />
+        {panelId === 'automations' ? (
+          <PanelComponent onOpenSession={(run) => openAutomationSession(run, { closePanelOnMobile: isMobile, onClose })} />
+        ) : (
+          <PanelComponent />
+        )}
       </div>
     </div>
   );
@@ -14721,8 +14797,16 @@ export default function App() {
       const id = e?.detail?.id;
       if (id && PANEL_MAP[id]) setRightPanel(id);
     };
+    const onOpenAutomationSession = (e) => {
+      const run = e?.detail?.run;
+      if (run) openAutomationSession(run);
+    };
     window.addEventListener('cgui:open-panel', onOpenPanel);
-    return () => window.removeEventListener('cgui:open-panel', onOpenPanel);
+    window.addEventListener('cgui:open-automation-session', onOpenAutomationSession);
+    return () => {
+      window.removeEventListener('cgui:open-panel', onOpenPanel);
+      window.removeEventListener('cgui:open-automation-session', onOpenAutomationSession);
+    };
   }, [setRightPanel]);
 
   // P1.4:任意组件经此事件打开设置面板并定位到指定设置组。与 jumpToUpdate 同一
@@ -15445,11 +15529,17 @@ export default function App() {
     // 本地存量实键回推。挂载 + ws-reconnected 触发;provider-change 不触发(切换
     // 链路里 clearModelOverrides 的 clear PUT 与 GET 会竞速,旧 pin 可能被拉回)。
     useStore.getState().hydrateSessionSync();
+    // r300: 挂载静默拉取自动化摘要与任务（无任务时服务端零写盘），驱动入口数字角标与运行绿点
+    void useAutomationStore.getState().fetchTasks({ silent: true });
     const onProvCh = () => { useStore.getState().fetchProvider(); useStore.getState().fetchModel(); };
     window.addEventListener('cgui:provider-change', onProvCh);
     // 审计批A1:断线期间 provider-change 广播已丢(半死连接常态)→ 重连成功即补拉
     // provider/model 对账,与权限卡 refetchPendingPermissions 同构。
-    const onReconn = () => { onProvCh(); useStore.getState().hydrateSessionSync(); };
+    const onReconn = () => {
+      onProvCh();
+      useStore.getState().hydrateSessionSync();
+      void useAutomationStore.getState().reconcileOnReconnect();
+    };
     window.addEventListener('cgui:ws-reconnected', onReconn);
     // 回前台补拉(手机切后台期间 WS 冻结,回来时广播早丢):节流 60s,频繁切 tab 不打。
     // 审计批收尾#4:session-sync 也补拉,与 ws-reconnected 路径对齐(后台期间对端改的
@@ -15461,6 +15551,7 @@ export default function App() {
       lastVisPull = Date.now();
       onProvCh();
       useStore.getState().hydrateSessionSync();
+      void useAutomationStore.getState().reconcileOnReconnect();
     };
     document.addEventListener('visibilitychange', onVis);
     // Warm the MCP cache so the first click on the MCP panel is instant

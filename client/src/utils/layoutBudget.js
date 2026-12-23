@@ -1,4 +1,4 @@
-// r275: 13 面板静态元数据、窄窗无损退让与扩大主区互斥引擎、相邻两屏均分与 3 个 localStorage 强校验读写器。
+// r275/r300: 14 面板静态元数据、窄窗无损退让与扩大主区互斥引擎、相邻两屏均分与 3 个 localStorage 强校验读写器。
 // 纯函数模块，零 React/DOM 强依赖，Node 单测可直接导入验证。
 import { equalPaneWeights, PANE_MIN_WIDTH_PX } from './home.js';
 
@@ -12,7 +12,7 @@ export const MIN_OVERLAY_W = 260;
 export const MIN_PANEL_WIDTH = 260;
 export const MAX_PANEL_WIDTH = 840;
 export const DEFAULT_RIGHT_PANEL_WIDTH = 360;
-export const MAX_PINNED_PANELS = 12;
+export const MAX_PINNED_PANELS = 13;
 
 export const STORAGE_KEY_PINNED_PANELS = 'cgui-pinned-panels';
 export const STORAGE_KEY_PANEL_WIDTHS = 'cgui-panel-widths';
@@ -33,10 +33,11 @@ export const PANEL_MAP_ORDER = Object.freeze([
   'memory',
   'image',
   'market',
+  'automations',
   'settings',
 ]);
 
-// 12 个功能面板白名单（硬排除独立底栏入口 settings）
+// 13 个功能面板白名单（硬排除独立底栏入口 settings）
 export const TOOL_PANEL_IDS = Object.freeze(PANEL_MAP_ORDER.filter((id) => id !== 'settings'));
 
 export const DEFAULT_PINNED_PANELS = Object.freeze(['files', 'mcp', 'skills', 'usage']);
@@ -148,6 +149,15 @@ export const PANEL_META = Object.freeze({
     shortcutKey: null,
     shortLabel: '市场',
     label: '扩展市场（Skill · 插件 · MCP 浏览与安装）',
+    scope: 'global',
+    defaultWidth: 380,
+    expandable: false,
+  }),
+  automations: Object.freeze({
+    id: 'automations',
+    shortcutKey: null,
+    shortLabel: '自动化',
+    label: '定时自动化与收件箱',
     scope: 'global',
     defaultWidth: 380,
     expandable: false,
@@ -366,7 +376,7 @@ function isPlainObject(val) {
 
 /**
  * 强校验 cgui-pinned-panels：
- * 仅接受数组 → 按 12 个功能面板白名单 TOOL_PANEL_IDS 过滤（硬排除 settings/未知值）→ 去重 → 最多保留全部 12 项。
+ * 仅接受数组 → 按 13 个功能面板白名单 TOOL_PANEL_IDS 过滤（硬排除 settings/未知值）→ 去重 → 最多保留全部 13 项。
  * 异常（非数组）回退 DEFAULT_PINNED_PANELS；合法空数组 [] 原样保留（0 格模式）。
  */
 export function sanitizePinnedPanels(raw) {

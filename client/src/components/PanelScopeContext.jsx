@@ -4,6 +4,7 @@ import {
   BarChart3,
   BookText,
   Bot,
+  Clock,
   Cpu,
   FileDiff,
   FolderTree,
@@ -41,6 +42,7 @@ const PANEL_ICONS = Object.freeze({
   memory: BookText,
   image: ImageIcon,
   market: Package,
+  automations: Clock,
   settings: Settings,
 });
 
