@@ -214,6 +214,8 @@ await check('2. 前端新增/改动源码零 emoji 图标、零原生 confirm/al
   for (const wsType of ['automation:task-changed', 'automation:run-updated', 'automation:summary']) {
     assert.ok(wsSrc.includes(wsType), `useWebSocket.js 必须订阅 ${wsType}`);
   }
+  assert.ok(panelSrc.includes('createPortal('), 'AutomationsPanel.jsx 须通过 createPortal 将 bypassModal 挂载到 document.body');
+  assert.ok(panelSrc.includes('document.body'), 'AutomationsPanel.jsx bypassModal Portal 目标应为 document.body');
   assert.ok(quickSrc.includes('panel-badge-'), 'SidebarQuickPanels.jsx 必须支持 panel-badge-<id>');
   assert.ok(/market:\s*Package,\s*\n\s*automations:\s*Clock,\s*\n\s*settings:\s*Settings,/.test(scopeSrc),
     'PanelScopeContext.jsx PANEL_ICONS 须在 market 后、settings 前注册 automations: Clock');
@@ -650,6 +652,119 @@ if (!bundle) {
       assert.ok(html.includes('data-testid="run-clean-worktree-run-wt"'));
       assert.ok(!html.includes('data-testid="run-cancel-run-wt"'), '终态卡片不得渲染中止按钮');
       assert.ok(html.includes('无人值守模式已自动拦截 2 次'));
+    });
+
+    // 7. 审查修复回归：代理对安全截断、跨平台路径归一、skip 省略隐藏宽限与 once 跨 IANA 时区换算
+    await check('7. 审查修复：代理对截断 <=120、Windows/POSIX 路径归一、skip 隐藏宽限隔离与 once 跨 IANA 时区互转', async () => {
+      const { truncateNotifyBody, normalizeWorktreePath, useAutomationStore, setAutomationStoreAdapters } = automationStore;
+      const {
+        normalizePathCompare,
+        zonedWallTimeToIso,
+        formatDateTimeInTimeZone,
+        buildAutomationSubmitPayload,
+        validateAutomationForm,
+      } = automationsPanel;
+
+      // 7.1 truncateNotifyBody 代理对安全 + UTF-16 length <= 120
+      const loneSurrogateRe = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+      const boundaryHit = `${'a'.repeat(118)}\u{1F680}tail`;
+      const cutBoundary = truncateNotifyBody(boundaryHit, 120);
+      assert.equal(cutBoundary.length, 119, '第 118..119 位命中非 BMP 字符时应退回码点边界加省略号');
+      assert.equal(cutBoundary.endsWith('…'), true);
+      assert.equal(loneSurrogateRe.test(cutBoundary), false, '不得产生孤立代理码元');
+
+      const exactFit = `${'a'.repeat(117)}\u{1F680}tail`;
+      const cutFit = truncateNotifyBody(exactFit, 120);
+      assert.equal(cutFit.length, 120);
+      assert.ok(cutFit.endsWith('\u{1F680}…'));
+      assert.equal(loneSurrogateRe.test(cutFit), false);
+
+      const allNonBmp = '\u{1F680}'.repeat(80);
+      const cutAllNonBmp = truncateNotifyBody(allNonBmp, 120);
+      assert.ok(cutAllNonBmp.length <= 120 && cutAllNonBmp.length > 0);
+      assert.equal(loneSurrogateRe.test(cutAllNonBmp), false);
+
+      // 7.2 跨平台路径比较：Windows 盘符大小写与尾斜杠归一，POSIX 保留大小写
+      assert.equal(normalizePathCompare('C:\\Proj\\Sub\\'), normalizePathCompare('c:/proj/sub'));
+      assert.equal(normalizePathCompare('C:\\'), normalizePathCompare('c:/'));
+      assert.notEqual(normalizePathCompare('/srv/Repo'), normalizePathCompare('/srv/repo'), 'Linux/POSIX 路径须区分大小写');
+      assert.equal(normalizePathCompare('/srv/Repo/'), '/srv/Repo');
+
+      assert.equal(normalizeWorktreePath('D:\\WT\\auto-1\\'), normalizeWorktreePath('d:/wt/auto-1'));
+      assert.notEqual(normalizeWorktreePath('/tmp/WT/auto-1'), normalizeWorktreePath('/tmp/wt/auto-1'));
+
+      // cleanWorktree 同路径联动不误伤 POSIX 大小写不同目录，但精准匹配 Windows 盘符大小写与尾斜杠
+      useAutomationStore.getState().reset();
+      useAutomationStore.setState({
+        runs: [
+          { id: 'r-win-1', status: 'succeeded', archived: false, read: true, worktree: { path: 'C:\\Work-worktrees\\auto-a\\', status: 'retained' } },
+          { id: 'r-win-2', status: 'succeeded', archived: false, read: true, worktree: { path: 'c:/work-worktrees/auto-a', status: 'retained' } },
+          { id: 'r-posix-upper', status: 'succeeded', archived: false, read: true, worktree: { path: '/srv/Work-worktrees/auto-b', status: 'retained' } },
+          { id: 'r-posix-lower', status: 'succeeded', archived: false, read: true, worktree: { path: '/srv/work-worktrees/auto-b', status: 'retained' } },
+        ],
+      });
+      setAutomationStoreAdapters({
+        fetch: async (url) => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            run: url.includes('r-win-1')
+              ? { id: 'r-win-1', status: 'succeeded', archived: false, read: true, worktree: { path: 'C:\\Work-worktrees\\auto-a', status: 'cleaned' } }
+              : { id: 'r-posix-upper', status: 'succeeded', archived: false, read: true, worktree: { path: '/srv/Work-worktrees/auto-b/', status: 'cleaned' } },
+          }),
+        }),
+      });
+      await useAutomationStore.getState().cleanWorktree('r-win-1');
+      assert.equal(useAutomationStore.getState().runs.find((r) => r.id === 'r-win-2').worktree.status, 'cleaned', 'Windows 大小写/尾斜杠同路径应同步置 cleaned');
+      await useAutomationStore.getState().cleanWorktree('r-posix-upper');
+      assert.equal(useAutomationStore.getState().runs.find((r) => r.id === 'r-posix-lower').worktree.status, 'retained', 'POSIX 不同大小写路径不得被误标 cleaned');
+      setAutomationStoreAdapters(null);
+
+      // 7.3 missedPolicy === 'skip' 不携带隐藏非法 graceWindowMinutes，且校验放行
+      const skipForm = {
+        name: '跳过宽限测试',
+        cwd: 'C:\\Proj',
+        prompt: '检查',
+        scheduleType: 'cron',
+        cronExpr: '0 9 * * *',
+        timezone: 'Asia/Shanghai',
+        permissionMode: 'default',
+        sessionMode: 'new',
+        executionEnv: 'local',
+        worktreeBaseRef: '',
+        missedPolicy: 'skip',
+        graceWindowMinutes: 1, // 在 catch_up_once 填过非法值后切到 skip
+        timeoutMinutes: 15,
+        model: '',
+      };
+      assert.equal(validateAutomationForm(skipForm), null);
+      const skipPayload = buildAutomationSubmitPayload(skipForm, { enabled: false });
+      assert.equal('graceWindowMinutes' in skipPayload, false, 'skip 模式下不应发送隐藏的 graceWindowMinutes');
+
+      const catchUpPayload = buildAutomationSubmitPayload({ ...skipForm, missedPolicy: 'catch_up_once', graceWindowMinutes: 60 }, { enabled: true });
+      assert.equal(catchUpPayload.graceWindowMinutes, 60);
+
+      // 7.4 once 跨 IANA 时区换算与回填（整小时、半小时、DST 夏令/冬令、秋季回拨取首次）
+      assert.equal(zonedWallTimeToIso('2027-01-15T09:00', 'Asia/Shanghai'), '2027-01-15T01:00:00.000Z');
+      assert.equal(zonedWallTimeToIso('2027-01-15T09:00', 'Asia/Kolkata'), '2027-01-15T03:30:00.000Z');
+      assert.equal(zonedWallTimeToIso('2027-01-15T09:00', 'America/New_York'), '2027-01-15T14:00:00.000Z'); // EST UTC-5
+      assert.equal(zonedWallTimeToIso('2027-07-15T09:00', 'America/New_York'), '2027-07-15T13:00:00.000Z'); // EDT UTC-4
+      // 秋季回拨 2026-11-01 01:30 America/New_York：首次为 EDT (05:30Z)，次为 EST (06:30Z)，应取首次
+      assert.equal(zonedWallTimeToIso('2026-11-01T01:30', 'America/New_York'), '2026-11-01T05:30:00.000Z');
+      // 互逆回填：UTC ISO 按目标 IANA 时区格式化回 datetime-local
+      assert.equal(formatDateTimeInTimeZone('2027-07-15T13:00:00.000Z', 'America/New_York'), '2027-07-15T09:00');
+      assert.equal(formatDateTimeInTimeZone('2027-01-15T03:30:00.000Z', 'Asia/Kolkata'), '2027-01-15T09:00');
+      // 非法时区安全回落不抛错
+      assert.ok(zonedWallTimeToIso('2027-01-15T09:00', 'Invalid/Zone'));
+      // submit payload 中 once 严格按表单选中时区换算
+      const oncePayload = buildAutomationSubmitPayload({
+        ...skipForm,
+        scheduleType: 'once',
+        runAtLocal: '2027-07-15T09:00',
+        timezone: 'America/New_York',
+      }, { enabled: true });
+      assert.equal(oncePayload.runAt, '2027-07-15T13:00:00.000Z');
     });
   } finally {
     bundle.cleanup();
