@@ -215,8 +215,8 @@ export function homeGreeting(hour, custom, name) {
   return homeGreetingParts(hour, custom, name).map((p) => p.text).join('');
 }
 
-// r251:分屏窗格按比例权重伸缩(flexGrow = 权重, flexBasis = 0),总最小宽超出视图区时横向滚动。
-export const PANE_MIN_WIDTH_PX = 240;
+// r251/r294:分屏窗格按比例权重伸缩(flexGrow = 权重, flexBasis = 0),单屏与多屏及布局预算共用单一最小宽常量(288px),总最小宽超出视图区时横向滚动。
+export const PANE_MIN_WIDTH_PX = 288;
 export function equalPaneWeights(paneCount) {
   const n = Math.max(1, Math.floor(Number(paneCount) || 1));
   return Array.from({ length: n }, () => 1);

@@ -40,9 +40,10 @@ check('A1 等权默认:任意 paneCount 全员 1,每次新数组', () => {
 });
 
 check('A2 拖动分隔条只改相邻两格:按两格合计像素宽分配,其余不动', () => {
+  assert.equal(home.PANE_MIN_WIDTH_PX, 288, 'PANE_MIN_WIDTH_PX 统一为 288px');
   assert.equal(typeof home.dragAdjacentPaneWeights, 'function', '缺 dragAdjacentPaneWeights');
   const base = [1, 1, 1, 1];
-  // 两格合计 800(起始 400+400),向右拖 100 → 500+300,两格都高于最小宽 240
+  // 两格合计 800(起始 400+400),向右拖 100 → 500+300,两格都高于最小宽 288
   const r = home.dragAdjacentPaneWeights({ weights: base, paneCount: 4, index: 1, startLeft: 400, pairTotal: 800, dx: 100 });
   assert.equal(r.length, 4);
   assert.equal(r[0], 1, '第 0 格不动');
@@ -53,21 +54,22 @@ check('A2 拖动分隔条只改相邻两格:按两格合计像素宽分配,其�
   assert.deepEqual(base, [1, 1, 1, 1], '不得原地改动传入数组');
 });
 
-check('A3 拖动保底:两格都不低于 240px,其余分屏比例不动', () => {
-  // 起始两格 300+300=600,往左猛拖 → 左格停在 240,右格 360
+check('A3 拖动保底:两格都不低于 PANE_MIN_WIDTH_PX(288px),其余分屏比例不动', () => {
+  const minW = home.PANE_MIN_WIDTH_PX;
+  // 起始两格 300+300=600,往左猛拖 → 左格停在 288,右格 312
   const rl = home.dragAdjacentPaneWeights({ weights: [2, 1, 1, 3], paneCount: 4, index: 1, startLeft: 300, pairTotal: 600, dx: -500 });
   assert.equal(rl[0], 2, '其余分屏权重不变(左外)');
   assert.equal(rl[3], 3, '其余分屏权重不变(右外)');
-  near(rl[1], 2 * (240 / 600), '左格权重按 240px 比例');
-  near(rl[2], 2 * (360 / 600), '右格权重按 360px 比例');
-  // 中等右拖但会把右格压到 240 以下 → 左格须停在 360,右格保底 240(不能被拖成 390+210)
+  near(rl[1], 2 * (minW / 600), '左格权重按 288px 比例');
+  near(rl[2], 2 * ((600 - minW) / 600), '右格权重按 312px 比例');
+  // 中等右拖但会把右格压到 288 以下 → 左格须停在 312,右格保底 288(不能被拖成 390+210)
   const rmid = home.dragAdjacentPaneWeights({ weights: [2, 1, 1, 3], paneCount: 4, index: 1, startLeft: 300, pairTotal: 600, dx: 90 });
-  near(rmid[1], 2 * (360 / 600), '左格停在 360px(总宽 600 时右格不得低于 240)');
-  near(rmid[2], 2 * (240 / 600), '右格保底 240px');
-  // 往右猛拖 → 右格停在 240,左格 360
+  near(rmid[1], 2 * ((600 - minW) / 600), '左格停在 312px(总宽 600 时右格不得低于 288)');
+  near(rmid[2], 2 * (minW / 600), '右格保底 288px');
+  // 往右猛拖 → 右格停在 288,左格 312
   const rr = home.dragAdjacentPaneWeights({ weights: [2, 1, 1, 3], paneCount: 4, index: 1, startLeft: 300, pairTotal: 600, dx: 500 });
-  near(rr[1], 2 * (360 / 600), '左格权重按 360px 比例');
-  near(rr[2], 2 * (240 / 600), '右格权重按 240px 比例');
+  near(rr[1], 2 * ((600 - minW) / 600), '左格权重按 312px 比例');
+  near(rr[2], 2 * (minW / 600), '右格权重按 288px 比例');
   eqPair(rr, 2);
   // 第 0 条分隔条(0 与 1)权重不等时也按比例分:合计 800(400+400),右拖 50 → 450+350
   const r0 = home.dragAdjacentPaneWeights({ weights: [2, 1, 3], paneCount: 3, index: 0, startLeft: 400, pairTotal: 800, dx: 50 });
@@ -79,8 +81,9 @@ check('A3 拖动保底:两格都不低于 240px,其余分屏比例不动', () =>
 
 check('A4 边界:两格合计已到最小宽或非法入参时不产生 NaN/不改变权重', () => {
   const base = [1, 1, 1];
-  const tight = home.dragAdjacentPaneWeights({ weights: base, paneCount: 3, index: 0, startLeft: 240, pairTotal: 480, dx: 50 });
-  assert.deepEqual(tight, base, '合计恰为 2×240 时拖不动,原样返回');
+  const minW = home.PANE_MIN_WIDTH_PX;
+  const tight = home.dragAdjacentPaneWeights({ weights: base, paneCount: 3, index: 0, startLeft: minW, pairTotal: minW * 2, dx: 50 });
+  assert.deepEqual(tight, base, '合计恰为 2×288 时拖不动,原样返回');
   assert.notEqual(tight, base, '返回副本');
   const bad = home.dragAdjacentPaneWeights({ weights: base, paneCount: 3, index: 5, startLeft: 300, pairTotal: 600, dx: 10 });
   assert.deepEqual(bad, base, '越界分隔条原样返回');
@@ -105,17 +108,19 @@ check('B1 SplitMain 用比例权重:按 paneCount 记忆权重、禁恢复旧像
   const homeImport = (app.match(/import\s*\{[^}]*\}\s*from\s*'\.\/utils\/home\.js'/) || [''])[0];
   assert.ok(/\bequalPaneWeights\b/.test(homeImport), 'App 从 utils/home.js 引入 equalPaneWeights');
   assert.ok(/\bdragAdjacentPaneWeights\b/.test(homeImport), 'App 从 utils/home.js 引入 dragAdjacentPaneWeights');
+  assert.ok(/\bPANE_MIN_WIDTH_PX\b/.test(homeImport), 'App 从 utils/home.js 引入 PANE_MIN_WIDTH_PX');
   const budgetImport = (app.match(/import\s*\{[^}]*\}\s*from\s*'\.\/utils\/layoutBudget\.js'/) || [''])[0];
   assert.ok(/\bequalizeAdjacentPaneWeights\b/.test(budgetImport), 'App 从 utils/layoutBudget.js 引入 equalizeAdjacentPaneWeights');
   assert.ok(/\breadPaneWeightsForCount\b/.test(budgetImport), 'App 从 utils/layoutBudget.js 引入 readPaneWeightsForCount');
   assert.ok(/\bwritePaneWeightsForCount\b/.test(budgetImport), 'App 从 utils/layoutBudget.js 引入 writePaneWeightsForCount');
 });
 
-check('B2 多分屏统一按权重伸缩(最小宽 240),soloPane 单屏样式保留,窄窗折叠隐藏分屏 display:none 保活', () => {
-  assert.match(sm, /\{ flexGrow: weights\[i\] \?\? 1, flexShrink: 1, flexBasis: 0, minWidth: 240 \}/,
-    '非 solo 的每个窗格统一 flexGrow=权重、flexShrink=1、flexBasis=0、minWidth=240');
-  assert.ok(sm.includes("{ flexGrow: 1, flexShrink: 1, minWidth: '320px' }"), '单屏 soloPane 原有样式保留');
-  assert.match(sm, /isHiddenPane \? \{ \.\.\.baseStyle, display: 'none' \} : baseStyle/, '窄窗折叠或扩大态以 display:none 隐藏保活非可见分屏');
+check('B2 单屏与多分屏共用单一最小宽常量 PANE_MIN_WIDTH_PX(288),扩大态隐藏分屏 display:none 保活', () => {
+  assert.match(sm, /\{ flexGrow: weights\[i\] \?\? 1, flexShrink: 1, flexBasis: 0, minWidth: PANE_MIN_WIDTH_PX \}/,
+    '非 solo 的每个窗格统一 flexGrow=权重、flexShrink=1、flexBasis=0、minWidth=PANE_MIN_WIDTH_PX');
+  assert.ok(sm.includes('{ flexGrow: 1, flexShrink: 1, minWidth: PANE_MIN_WIDTH_PX }'),
+    '单屏 soloPane 与多屏共用单一常量 PANE_MIN_WIDTH_PX');
+  assert.match(sm, /isHiddenPane \? \{ \.\.\.baseStyle, display: 'none' \} : baseStyle/, '扩大态以 display:none 隐藏保活非可见分屏');
   assert.match(sm, /<SessionDetail tabIndex=\{i\} isHidden=\{isHiddenPane\} \/>/, 'SessionDetail 接收 isHidden 以保活并还原滚动位置');
   assert.ok(!sm.includes('26em'), '最后一格不再用 minWidth 26em 单独吸收余量');
   assert.ok(!sm.includes('flexShrink: 0'), '不再有固定像素宽不收缩的窗格');
@@ -123,8 +128,9 @@ check('B2 多分屏统一按权重伸缩(最小宽 240),soloPane 单屏样式保
   assert.ok(!sm.includes('i === paneCount - 1'), '窗格样式不再按是否最后一格分支');
 });
 
-check('B3 拖动只调相邻两格比例;双击分隔条调用 equalizeAdjacentPaneWeights 仅均分相邻两屏', () => {
-  assert.match(sm, /const MIN_PANE_PX = 240;/, '最小窗格宽常量为 240');
+check('B3 拖动只调相邻两格比例(共用 PANE_MIN_WIDTH_PX);双击分隔条调用 equalizeAdjacentPaneWeights 仅均分相邻两屏', () => {
+  assert.ok(!/const MIN_PANE_PX\b/.test(sm), 'SplitMain 不再本地重复硬编码 MIN_PANE_PX');
+  assert.match(sm, /minPx:\s*PANE_MIN_WIDTH_PX/, '拖动传入单一常量 PANE_MIN_WIDTH_PX');
   assert.match(sm, /dragAdjacentPaneWeights\(\{/, '拖动走比例纯函数');
   assert.match(sm, /startLeft/, '拖动起点取相邻两格像素宽');
   assert.match(sm, /pairTotal/, '拖动按两格合计像素宽换算');
@@ -144,6 +150,12 @@ check('B4 既有锚点与身份保留:data-testid、data-cgui-pane-split、paneK
   ]) {
     assert.ok(sm.includes(token), 'SplitMain 缺少既有锚点/逻辑: ' + token);
   }
+});
+
+check('B5 切换焦点分屏时横滚溢出自动将目标分屏滚入可视区，且禁调 scrollIntoView', () => {
+  assert.match(sm, /useEffect\(\(\)\s*=>\s*\{[\s\S]*?const row = rowRef\.current;[\s\S]*?row\.scrollWidth <= row\.clientWidth \+ 1[\s\S]*?getBoundingClientRect\(\)[\s\S]*?row\.scrollLeft = clamped;[\s\S]*?\},\s*\[activeTabIndex,\s*paneCount\]\);/,
+    'SplitMain 应在 activeTabIndex/paneCount 变化且横向溢出时计算边界并写入 rowRef.current.scrollLeft');
+  assert.ok(!sm.includes('scrollIntoView'), 'SplitMain 不得调用 scrollIntoView() 以免连带滚动外层容器或顶栏');
 });
 
 // ── C. 模型、权限模式与思考强度迁回输入框 ───────────────────────────────

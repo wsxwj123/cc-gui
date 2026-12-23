@@ -223,7 +223,7 @@ import { createMcpNoticeLedger, formatMcpServerNotice } from './utils/mcpStatus.
 import { classifyRepairOutcome, classifyCheckOutcome, upsertRepairHint, removeRepairHint, loadRepairHints, persistRepairHints } from './utils/repairFlow.js';
 import { autoCompactTransition } from './utils/compactStatus.js';
 import { THEME_TABS, readThemeTab, writeThemeTab } from './utils/themeTabs.js';
-import { homeView, pickHomeProject, buildHomeDraft, enqueueHomeDraft, enqueueRestoredHomeDraft, homeDraftFromOrphan, homeGreetingParts, readHomeCustom, readHiddenHashes, visibleHomeProjects, paneMountsSessionDetail, shouldSendHomeFirstNow, equalPaneWeights, dragAdjacentPaneWeights } from './utils/home.js';
+import { homeView, pickHomeProject, buildHomeDraft, enqueueHomeDraft, enqueueRestoredHomeDraft, homeDraftFromOrphan, homeGreetingParts, readHomeCustom, readHiddenHashes, visibleHomeProjects, paneMountsSessionDetail, shouldSendHomeFirstNow, equalPaneWeights, dragAdjacentPaneWeights, PANE_MIN_WIDTH_PX } from './utils/home.js';
 import { subscribeSkin, getSkinVersion, getSkinState, reconcileSkinOnBoot, watchThemeForSkin } from './utils/skins.js';
 import { resolveSessionDot, completionTracker, subscribeDots, getDotsVersion, RUN_MATRIX_CELLS, runCellDelayMs } from './utils/sessionDots.js';
 import { seedNewSessionDefaults } from './components/UnifiedSidebar.jsx';
@@ -1671,9 +1671,9 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
 // pane carries a slim chrome bar (pane # + close ✕). Closing only removes the
 // pane from view (closePane) — it never kills the CLI process or the session.
 //
-// r251: panes share the row by proportional weights (flexGrow = weight,
-// flexBasis = 0); each pane keeps min-width 240px and the row scrolls
-// horizontally only when the total minimum width exceeds the viewport.
+// r251/r294: panes share the row by proportional weights (flexGrow = weight,
+// flexBasis = 0); each pane keeps min-width PANE_MIN_WIDTH_PX (288px) and the row
+// scrolls horizontally when the total minimum width exceeds the viewport.
 // Dragging a splitter redistributes only its two adjacent panes; double-click
 // resets all panes to equal weights.
 // 关窗格前的守卫:被关窗格的会话正在运行(runningCwds)或有待处理授权(pendingPermissions)时先确认。
@@ -1706,7 +1706,6 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
   const paneGenerations = useStore((s) => s.paneGenerations);
   const artifactDock = useStore((s) => s.artifactDock);
   const rowRef = useRef(null);
-  const MIN_PANE_PX = 240;
 
   // r275/r276: 按 paneCount 经 readPaneWeightsForCount/writePaneWeightsForCount 记忆比例权重；
   // 拖动期间通过 rAF 直接写 DOM flexGrow（布局 px 空间折算 --ui-zoom），松手才提交状态落盘；
@@ -1727,6 +1726,40 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     setWeights(next);
   }, [paneCount]);
 
+  // r294: 横向滚动溢出时，切换焦点分屏（Ctrl+Tab、通知跳转、侧栏切换等）自动将该分屏滚入可视区；
+  // 仅直接更新 rowRef.current.scrollLeft，避免连带滚动外层容器或顶栏。
+  useEffect(() => {
+    const row = rowRef.current;
+    if (!row || row.scrollWidth <= row.clientWidth + 1) return;
+    const pane = Array.from(row.children).find(
+      (el) => el.getAttribute('data-testid') === 'pane' && Number(el.getAttribute('data-pane-index')) === activeTabIndex,
+    );
+    if (!pane) return;
+    const rowRect = row.getBoundingClientRect();
+    const paneRect = pane.getBoundingClientRect();
+    if (rowRect.width <= 0 || paneRect.width <= 0 || row.clientWidth <= 0) return;
+    // 用 rowRect.width / row.clientWidth 将视觉 px 折回 scrollLeft 所在的布局 px 空间，兼容 --ui-zoom。
+    const scale = rowRect.width / row.clientWidth;
+    if (!Number.isFinite(scale) || scale <= 0) return;
+    const relLeft = (paneRect.left - rowRect.left) / scale;
+    const paneW = paneRect.width / scale;
+    const viewLeft = row.scrollLeft;
+    const viewRight = viewLeft + row.clientWidth;
+    const paneLeft = viewLeft + relLeft;
+    const paneRight = paneLeft + paneW;
+    let target = null;
+    if (paneLeft < viewLeft) {
+      target = paneLeft;
+    } else if (paneRight > viewRight) {
+      target = paneW <= row.clientWidth ? paneRight - row.clientWidth : paneLeft;
+    }
+    if (target === null) return;
+    const clamped = Math.max(0, Math.min(row.scrollWidth - row.clientWidth, Math.round(target)));
+    if (clamped !== row.scrollLeft) {
+      row.scrollLeft = clamped;
+    }
+  }, [activeTabIndex, paneCount]);
+
   // 拖动相邻两可见分屏的分隔线：普通相邻走 dragAdjacentPaneWeights，折叠态跳号可见相邻仅重分配该两屏权重和、冻结其余隐藏分屏。
   const startResize = (leftIdx, rightIdx) => (e) => {
     e.preventDefault();
@@ -1738,7 +1771,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     const leftNode = paneEls.find((el) => Number(el.getAttribute('data-pane-index')) === leftIdx);
     const rightNode = paneEls.find((el) => Number(el.getAttribute('data-pane-index')) === rightIdx);
     if (!leftNode || !rightNode) return;
-    // clientWidth 在 Chromium 与 macOS WKWebView 下均为布局 px，与 MIN_PANE_PX 及 dx/zoom 同空间。
+    // clientWidth 在 Chromium 与 macOS WKWebView 下均为布局 px，与 PANE_MIN_WIDTH_PX 及 dx/zoom 同空间。
     const startLeft = leftNode.clientWidth;
     const pairTotal = leftNode.clientWidth + rightNode.clientWidth;
     if (startLeft <= 0 || pairTotal <= 0) return;
@@ -1774,14 +1807,14 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
       let next;
       if (rightIdx === leftIdx + 1) {
         next = dragAdjacentPaneWeights({
-          weights: prev, paneCount, index: leftIdx, startLeft, pairTotal, dx, minPx: MIN_PANE_PX,
+          weights: prev, paneCount, index: leftIdx, startLeft, pairTotal, dx, minPx: PANE_MIN_WIDTH_PX,
         });
       } else {
         const base = Array.from({ length: paneCount }, (_, k) => (
           Array.isArray(prev) && Number.isFinite(prev[k]) && prev[k] > 0 ? prev[k] : 1
         ));
-        if (pairTotal > MIN_PANE_PX * 2 && startLeft > 0 && leftIdx >= 0 && rightIdx < paneCount) {
-          const leftPx = Math.max(MIN_PANE_PX, Math.min(pairTotal - MIN_PANE_PX, startLeft + dx));
+        if (pairTotal > PANE_MIN_WIDTH_PX * 2 && startLeft > 0 && leftIdx >= 0 && rightIdx < paneCount) {
+          const leftPx = Math.max(PANE_MIN_WIDTH_PX, Math.min(pairTotal - PANE_MIN_WIDTH_PX, startLeft + dx));
           const pairW = base[leftIdx] + base[rightIdx];
           base[leftIdx] = pairW * (leftPx / pairTotal);
           base[rightIdx] = pairW - base[leftIdx];
@@ -1884,10 +1917,10 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
         const paneOwnerKey = paneSession ? queueKeyFor(paneSession) : null;
         const paneGeneration = (paneGenerations && paneGenerations[i]) || null;
         const baseStyle = soloPane
-          // 唯一窗格:填满,最低 320px(Layout C 规范)
-          ? { flexGrow: 1, flexShrink: 1, minWidth: '320px' }
-          // 多窗格:按比例权重伸缩(默认等权),每格最低 240px（隐藏分屏 display:none 保活且权重冻结）
-          : { flexGrow: weights[i] ?? 1, flexShrink: 1, flexBasis: 0, minWidth: 240 };
+          // 唯一窗格:填满,与停靠预算共用最低宽 PANE_MIN_WIDTH_PX (288px)
+          ? { flexGrow: 1, flexShrink: 1, minWidth: PANE_MIN_WIDTH_PX }
+          // 多窗格:按比例权重伸缩(默认等权),每格最低 PANE_MIN_WIDTH_PX (288px),超出中间容器宽时横向滚动浏览
+          : { flexGrow: weights[i] ?? 1, flexShrink: 1, flexBasis: 0, minWidth: PANE_MIN_WIDTH_PX };
         const paneStyle = isHiddenPane ? { ...baseStyle, display: 'none' } : baseStyle;
         return (
           <React.Fragment key={paneKey}>

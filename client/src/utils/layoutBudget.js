@@ -1,10 +1,10 @@
 // r275: 13 面板静态元数据、窄窗无损退让与扩大主区互斥引擎、相邻两屏均分与 3 个 localStorage 强校验读写器。
 // 纯函数模块，零 React/DOM 强依赖，Node 单测可直接导入验证。
-import { equalPaneWeights } from './home.js';
+import { equalPaneWeights, PANE_MIN_WIDTH_PX } from './home.js';
 
-export { equalPaneWeights };
+export { equalPaneWeights, PANE_MIN_WIDTH_PX };
 
-export const MIN_COMFORTABLE_PANE_PX = 288;
+export const MIN_COMFORTABLE_PANE_PX = PANE_MIN_WIDTH_PX;
 export const HYSTERESIS_PX = 20;
 export const OVERLAY_GUTTER_PX = 16;
 export const MIN_OVERLAY_W = 260;
@@ -271,7 +271,6 @@ export function computeLayoutBudget({
 } = {}) {
   const stageW = Number.isFinite(stageWidth) && stageWidth > 0 ? stageWidth : 0;
   const nPanes = Math.max(1, Math.min(6, Math.floor(Number(paneCount) || 1)));
-  const activeIdx = Math.max(0, Math.min(nPanes - 1, Math.floor(Number(activeTabIndex) || 0)));
   const fallbackPanelW = getDefaultPanelWidth(rightPanelId);
   const panelW = clampPanelWidth(rightWidth, fallbackPanelW);
 
@@ -299,8 +298,8 @@ export function computeLayoutBudget({
     };
   }
 
-  // 规则 2：停靠 ↔ 浮动覆盖层（20px 滞回带宽 + 浮动层宽上限钳制）
-  const need = nPanes * MIN_COMFORTABLE_PANE_PX;
+  // 规则 2：停靠 ↔ 浮动覆盖层（r294：按至少保留 1 个舒适窗格宽判定，20px 滞回带宽 + 浮动层宽上限钳制）
+  const need = MIN_COMFORTABLE_PANE_PX;
   let rightOverlay = false;
   let rightRenderWidth = panelW;
   if (rightOpen) {
@@ -313,24 +312,10 @@ export function computeLayoutBudget({
     }
   }
 
-  // 规则 3：聊天区并发分屏数（20px 滞回防抖 + 确定性选窗）
-  const chatAvail = stageW - (rightOpen && !rightOverlay ? (panelW + 1) : 0);
-  const rawMax = Math.max(1, Math.floor(Math.max(0, chatAvail) / MIN_COMFORTABLE_PANE_PX));
-  let maxVisiblePanes = rawMax;
-  const prevMax = Number.isInteger(prevMaxVisiblePanes) && prevMaxVisiblePanes >= 1
-    ? prevMaxVisiblePanes
-    : null;
-  if (prevFoldedTabs && prevMax !== null && rawMax > prevMax) {
-    let allowed = prevMax;
-    while (allowed < rawMax && chatAvail >= (allowed + 1) * MIN_COMFORTABLE_PANE_PX + HYSTERESIS_PX) {
-      allowed += 1;
-    }
-    maxVisiblePanes = allowed;
-  }
-  maxVisiblePanes = Math.min(nPanes, Math.max(1, maxVisiblePanes));
-
-  const foldedTabs = nPanes > maxVisiblePanes;
-  const visiblePaneIndices = selectVisiblePaneIndices(nPanes, maxVisiblePanes, activeIdx, recentPaneOrder);
+  // 规则 3：r294 取消分屏折叠，全部窗格并排渲染并在中间区域横向滚动浏览
+  const maxVisiblePanes = nPanes;
+  const foldedTabs = false;
+  const visiblePaneIndices = Array.from({ length: nPanes }, (_, i) => i);
 
   return {
     expanded: false,
