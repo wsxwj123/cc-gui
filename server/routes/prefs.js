@@ -41,6 +41,21 @@ export function readImageInlineSync() {
   catch { return true; }
 }
 
+// r298:「允许联网获取同步歌词（lrclib.net）」开关 mediaLyricsEnabled(默认开)的同步读取。
+// 只有盘上明确写着布尔 false 才算关;文件不存在、损坏、键缺失或其它值 → true(默认开)。只读,不改写文件。
+export function readMediaLyricsEnabledSync() {
+  try { return parsePrefsJson(readFileSync(PREFS_PATH, 'utf-8'))?.mediaLyricsEnabled !== false; }
+  catch { return true; }
+}
+
+// r298: 联网歌词开关关闭时的进程内通知钩子（供 lyricsService 立即清 LRU 并 abort 在途上游请求，避免循环依赖）。
+const mediaLyricsDisabledHooks = new Set();
+export function registerMediaLyricsDisabledHook(fn) {
+  if (typeof fn !== 'function') return () => {};
+  mediaLyricsDisabledHooks.add(fn);
+  return () => { mediaLyricsDisabledHooks.delete(fn); };
+}
+
 // r151b:跨会话消息总开关 xsEnabled(默认关,接口 X.3.5)的同步读取,同 readThirdPartyAutoSync 的口径:
 // 文件不存在、损坏、键缺失或值不是布尔 true(含手写的 "true"、1)→ false;只读,不报错、不改写文件。
 // 同步是因为 /api/xsession/* 的开关闸门与 /chat 入口钩子都在请求路径上直接判。
@@ -457,6 +472,35 @@ router.put('/prefs/image-inline', async (req, res) => {
     return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '保存失败，请重试' });
   }
   broadcast({ type: 'image-inline', enabled });
+  res.json({ ok: true, enabled });
+});
+
+// r298:「允许联网获取同步歌词（lrclib.net）」偏好开关（默认开）。
+// 独立挂载时同样显式携带 no-store 防缓存头；成功持久化后广播 WS { type: 'media-lyrics', enabled }。
+router.get('/prefs/media-lyrics', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.json({ enabled: readMediaLyricsEnabledSync() });
+});
+router.put('/prefs/media-lyrics', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.enabled !== 'boolean') {
+    return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: 'enabled 必须是布尔值' });
+  }
+  const { enabled } = body;
+  try {
+    await updatePrefs((prefs) => { prefs.mediaLyricsEnabled = enabled; });
+  } catch {
+    return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '保存失败，请重试' });
+  }
+  if (enabled === false) {
+    for (const hook of [...mediaLyricsDisabledHooks]) {
+      try { hook(); } catch {}
+    }
+  }
+  broadcast({ type: 'media-lyrics', enabled });
   res.json({ ok: true, enabled });
 });
 

@@ -4,6 +4,7 @@
 // 明暗联动重跑、失效静默回默认。
 import { setIconOverrides } from './iconOverrides.js';
 import { useStore } from '../stores/sessionStore.js';
+import { disposeSkinMediaSubscribers } from './mediaBridge.js';
 
 // 与 server/utils/skin-validate.js 的 SKIN_TOKENS/SKIN_TOKENS_REJECTED_V1 逐字一致
 // (单测跨文件钉死;客户端复制而非 import server 文件,避免打包边界纠缠)。
@@ -468,6 +469,8 @@ export function disposeT2() {
     }
   }
   state.t2 = null;
+  // r298: 防止漏写 unsubscribe() 的开发者皮肤在停用/切换后残留媒体轮询与延迟刷新定时器。
+  try { disposeSkinMediaSubscribers(); } catch {}
 }
 
 // ── 激活/停用(持久化 + FOUC 缓存)──────────────────────────────
