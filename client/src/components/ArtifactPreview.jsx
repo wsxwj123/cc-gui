@@ -431,6 +431,8 @@ export function JsxSandboxView({
   const msgCounterRef = useRef({ count: 0 });
   const loadCountRef = useRef(0);
   const watchdogRef = useRef(null);
+  const mountStartedAtRef = useRef(0);
+  const watchdogMsRef = useRef(JSX_WATCHDOG_DEFAULT_MS);
   const errorSigsRef = useRef(new Set());
   const mountSeqRef = useRef(0);
 
@@ -531,6 +533,7 @@ export function JsxSandboxView({
     lineMapRef.current = null;
     msgCounterRef.current = { count: 0 };
     loadCountRef.current = 0;
+    mountStartedAtRef.current = 0;
     errorSigsRef.current = new Set();
     setErrors([]);
     setFatalError(null);
@@ -592,6 +595,8 @@ export function JsxSandboxView({
         });
 
         const watchdogMs = mod.JSX_WATCHDOG_TIMEOUT_MS || JSX_WATCHDOG_DEFAULT_MS;
+        watchdogMsRef.current = watchdogMs;
+        mountStartedAtRef.current = Date.now();
         watchdogRef.current = setTimeout(() => {
           if (cancelled) return;
           setTimedOut(true);
@@ -633,7 +638,18 @@ export function JsxSandboxView({
       if (!res) return;
       if (res.kind === 'ready') {
         clearWatchdog();
-        setTimedOut(false);
+        const elapsed = mountStartedAtRef.current > 0
+          ? Date.now() - mountStartedAtRef.current
+          : 0;
+        if (elapsed >= watchdogMsRef.current) {
+          setTimedOut(true);
+          appendError(normalizePreviewErr({
+            type: 'timeout',
+            msg: 'JSX 沙箱超过 3000ms 未完成初始化，可能存在死循环或阻塞计算',
+          }));
+        } else {
+          setTimedOut(false);
+        }
         return;
       }
       if (res.normalized) {
@@ -684,6 +700,7 @@ export function JsxSandboxView({
   const handleAbortPreview = useCallback(() => {
     clearWatchdog();
     activeTokenRef.current = null;
+    mountStartedAtRef.current = 0;
     setSandboxDoc(null);
     setTimedOut(false);
     setAbortedSig(codeSig);
@@ -940,7 +957,7 @@ export function PreviewBody({
   return <PreviewIframe srcDoc={withShim(effectiveCode)} source={effectiveCode} fullscreen={fullscreen} iframeKey={iframeKey} />;
 }
 
-export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath = null, sessionId = null, isStreaming = false }) {
+export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath = null, sessionId = null, projectHash = null, isStreaming = false }) {
   const language = normLang(lang);
   // #3 稳定身份:标识"这个内联块"是否正被停靠(dock 单例带回同一 artifactId)。
   // 优先用调用链透传的 dockKey(消息/turn 稳定前缀 + 代码块偏移):流式全程不变、组件重挂载
@@ -987,7 +1004,7 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
       coexist,
       artifactId,
       sessionId: sessionId || activeSess?.sessionId || null,
-      projectHash: activeSess?.projectHash || null,
+      projectHash: projectHash || activeSess?.projectHash || null,
       contentHash: contentHashOf(code),
       langFamily: normalizeFenceLangFamily(language) || language,
       filePath: filePath || null,

@@ -1,4 +1,4 @@
-// r275/r300: 14 面板静态元数据、窄窗无损退让与扩大主区互斥引擎、相邻两屏均分与 3 个 localStorage 强校验读写器。
+// r275/r300/r303: 15 面板静态元数据、窄窗无损退让与扩大主区互斥引擎、相邻两屏均分与 3 个 localStorage 强校验读写器。
 // 纯函数模块，零 React/DOM 强依赖，Node 单测可直接导入验证。
 import { equalPaneWeights, PANE_MIN_WIDTH_PX } from './home.js';
 
@@ -12,7 +12,7 @@ export const MIN_OVERLAY_W = 260;
 export const MIN_PANEL_WIDTH = 260;
 export const MAX_PANEL_WIDTH = 840;
 export const DEFAULT_RIGHT_PANEL_WIDTH = 360;
-export const MAX_PINNED_PANELS = 13;
+export const MAX_PINNED_PANELS = 14;
 
 export const STORAGE_KEY_PINNED_PANELS = 'cgui-pinned-panels';
 export const STORAGE_KEY_PANEL_WIDTHS = 'cgui-panel-widths';
@@ -34,15 +34,16 @@ export const PANEL_MAP_ORDER = Object.freeze([
   'image',
   'market',
   'automations',
+  'artifacts',
   'settings',
 ]);
 
-// 13 个功能面板白名单（硬排除独立底栏入口 settings）
+// 14 个功能面板白名单（硬排除独立底栏入口 settings）
 export const TOOL_PANEL_IDS = Object.freeze(PANEL_MAP_ORDER.filter((id) => id !== 'settings'));
 
 export const DEFAULT_PINNED_PANELS = Object.freeze(['files', 'mcp', 'skills', 'usage']);
 
-export const EXPANDABLE_PANEL_IDS = Object.freeze(['term', 'changes']);
+export const EXPANDABLE_PANEL_IDS = Object.freeze(['term', 'changes', 'artifacts']);
 
 export const PANEL_META = Object.freeze({
   files: Object.freeze({
@@ -161,6 +162,15 @@ export const PANEL_META = Object.freeze({
     scope: 'global',
     defaultWidth: 380,
     expandable: false,
+  }),
+  artifacts: Object.freeze({
+    id: 'artifacts',
+    shortcutKey: null,
+    shortLabel: '制品',
+    label: '会话制品（Artifacts）',
+    scope: 'project',
+    defaultWidth: 460,
+    expandable: true,
   }),
   settings: Object.freeze({
     id: 'settings',
@@ -284,7 +294,7 @@ export function computeLayoutBudget({
   const fallbackPanelW = getDefaultPanelWidth(rightPanelId);
   const panelW = clampPanelWidth(rightWidth, fallbackPanelW);
 
-  // 规则 1：扩大主区与窄窗浮动/折叠严格互斥（仅支持 term / changes）
+  // 规则 1：扩大主区与窄窗浮动/折叠严格互斥（仅支持 term / changes / artifacts）
   if (rightOpen && panelExpandedToMain && canExpandPanelToMain(rightPanelId)) {
     return {
       expanded: true,
@@ -376,7 +386,7 @@ function isPlainObject(val) {
 
 /**
  * 强校验 cgui-pinned-panels：
- * 仅接受数组 → 按 13 个功能面板白名单 TOOL_PANEL_IDS 过滤（硬排除 settings/未知值）→ 去重 → 最多保留全部 13 项。
+ * 仅接受数组 → 按 14 个功能面板白名单 TOOL_PANEL_IDS 过滤（硬排除 settings/未知值）→ 去重 → 最多保留全部 14 项。
  * 异常（非数组）回退 DEFAULT_PINNED_PANELS；合法空数组 [] 原样保留（0 格模式）。
  */
 export function sanitizePinnedPanels(raw) {
