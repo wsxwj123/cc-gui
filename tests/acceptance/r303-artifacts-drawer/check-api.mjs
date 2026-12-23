@@ -99,13 +99,13 @@ await runCase('A-01 [B-01(a)] 落盘文件多版本串联、失败过滤、紧�
   writeDiskFile(specPath, v4Text);
   const s = b.flush();
 
-  const listRes = await api('GET', `/api/sessions/${s.sid}/artifacts?projectHash=${encodeURIComponent(s.hash)}&includeCode=0`);
+  const listRes = await api('GET', `/api/sessions/${s.sid}/artifacts?projectHash=${encodeURIComponent(s.hash)}`);
   assert.equal(listRes.status, 200, listRes.text);
   assert.equal(listRes.json.ok, true);
   assert.equal(listRes.json.sessionId, s.sid);
   assert.equal(listRes.json.projectHash, s.hash);
   assert.equal(listRes.json.totalCount, 1);
-  assert.equal(listRes.json.codeArtifactCount, 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(listRes.json, 'codeArtifactCount'), false, '新契约不再返回 codeArtifactCount');
   assert.equal(listRes.json.truncated, false);
   assert.equal(listRes.json.artifacts.length, 1);
 
@@ -177,14 +177,14 @@ await runCase('A-01 [B-01(a)] 落盘文件多版本串联、失败过滤、紧�
 });
 
 // ---------------------------------------------------------------------------
-// A-02 [B-01(b)] 200 条上限核心优先配额 + 单制品 >100 版保留最新 100 版
+// A-02 [B-01(b)] 普通源码不挤出核心制品、200 条上限截断与单制品 >100 版保留最新 100 版（按 r306 契约同步）
 // ---------------------------------------------------------------------------
-await runCase('A-02 [B-01(b)] 210 个代码文件不挤出核心制品、200 条截断配额与单制品 100 版截断', async () => {
+await runCase('A-02 [B-01(b)] 210 个源码文件不入抽屉不挤出核心制品、200 条截断上限与单制品 100 版截断', async () => {
   const b = createSessionBuilder({ homeDir: HOME_DIR, wsPath: wsFor('a02'), label: 'A02 配额与版本上限' });
   const rpt1 = path.join(b.ws.wsPath, 'docs', 'report-1.md');
   const rpt2 = path.join(b.ws.wsPath, 'docs', 'report-2.md');
 
-  // 核心制品故意放在更早时间戳，验证核心优先而非被较新的 210 个 code 文件挤出
+  // 核心制品故意放在更早时间戳，验证核心制品完整收录且源码文件被排除不挤出
   b.addUser('生成计划与两份报告');
   b.addPlan('# 核心计划书\n\n- 阶段 1');
   for (let v = 1; v <= 105; v += 1) {
@@ -205,10 +205,11 @@ await runCase('A-02 [B-01(b)] 210 个代码文件不挤出核心制品、200 条
   b.addAssistantText('210 个代码文件已写入');
   const s = b.flush();
 
-  const coreOnly = await api('GET', `/api/sessions/${s.sid}/artifacts?projectHash=${encodeURIComponent(s.hash)}&includeCode=0`);
+  const coreOnly = await api('GET', `/api/sessions/${s.sid}/artifacts?projectHash=${encodeURIComponent(s.hash)}`);
   assert.equal(coreOnly.status, 200, coreOnly.text);
-  assert.equal(coreOnly.json.totalCount, 3, 'includeCode=0 应完整返回 3 条核心制品');
-  assert.equal(coreOnly.json.codeArtifactCount, 210, 'codeArtifactCount 应如实返回 210');
+  assert.equal(coreOnly.json.totalCount, 3, '普通源码排除后应完整返回 3 条核心制品');
+  assert.equal(Object.prototype.hasOwnProperty.call(coreOnly.json, 'codeArtifactCount'), false, '不再返回 codeArtifactCount');
+  assert.equal(coreOnly.json.artifacts.some((a) => a.category === 'code'), false, '绝不出现 category=code');
   assert.equal(coreOnly.json.truncated, false);
   const coreTitles = coreOnly.json.artifacts.map((a) => a.title);
   assert.ok(coreOnly.json.artifacts.some((a) => a.id === 'plan:session'), '应包含 plan:session');
@@ -221,46 +222,56 @@ await runCase('A-02 [B-01(b)] 210 个代码文件不挤出核心制品、200 条
   assert.equal(r1.versions[0].version, 6, '保留的最早版本应为 v6');
   assert.equal(r1.versions[99].version, 105, '保留的最新版本应为 v105');
 
-  const withCode = await api('GET', `/api/sessions/${s.sid}/artifacts?projectHash=${encodeURIComponent(s.hash)}&includeCode=1`);
-  assert.equal(withCode.status, 200, withCode.text);
-  assert.equal(withCode.json.totalCount, 200, 'includeCode=1 应截断至 200 条');
-  assert.equal(withCode.json.artifacts.length, 200);
-  assert.equal(withCode.json.codeArtifactCount, 210);
-  assert.equal(withCode.json.truncated, true);
-  assert.ok(withCode.json.artifacts.some((a) => a.id === 'plan:session'), '200 条上限下核心计划书不得被挤出');
-  assert.ok(withCode.json.artifacts.some((a) => a.title === 'report-1.md'), '200 条上限下 report-1.md 不得被挤出');
-  assert.ok(withCode.json.artifacts.some((a) => a.title === 'report-2.md'), '200 条上限下 report-2.md 不得被挤出');
-  assert.equal(withCode.json.artifacts.filter((a) => a.category === 'code').length, 197, '剩余 197 配额分配给 code 类');
+  // 验证 205 个合法新建文档触及 200 条上限按 updatedAt 倒序截断
+  const bCap = createSessionBuilder({ homeDir: HOME_DIR, wsPath: wsFor('a02-cap'), label: 'A02 200上限' });
+  bCap.addUser('批量新建 205 份文档');
+  for (let i = 1; i <= 205; i += 1) {
+    const f = path.join(bCap.ws.wsPath, 'docs', `batch-${String(i).padStart(3, '0')}.md`);
+    const content = `# Batch ${i}\n`;
+    bCap.addWrite(f, content);
+    writeDiskFile(f, content);
+  }
+  bCap.addAssistantText('205 份文档写入完成');
+  const sCap = bCap.flush();
+  const capRes = await api('GET', `/api/sessions/${sCap.sid}/artifacts?projectHash=${encodeURIComponent(sCap.hash)}`);
+  assert.equal(capRes.status, 200, capRes.text);
+  assert.equal(capRes.json.totalCount, 200, '超出 200 条应截断至 200 条');
+  assert.equal(capRes.json.artifacts.length, 200);
+  assert.equal(capRes.json.truncated, true);
+  assert.equal(capRes.json.artifacts[0].title, 'batch-205.md', '应按 updatedAt 倒序保留最新 200 条');
 });
 
 // ---------------------------------------------------------------------------
-// A-03 [B-02(a)] 三层快照重建：原生 file-history 备份重建与同回合断链禁误用初备份
+// A-03 [B-02(a)] 三层快照重建：原生 file-history 备份重建与同回合断链禁误用初备份（按 r306 新建收录契约同步）
 // ---------------------------------------------------------------------------
-await runCase('A-03 [B-02(a)] 首版 Edit/新回合首改断链原生备份还原 full，同回合先改后断链不误用初备份', async () => {
+await runCase('A-03 [B-02(a)] 跨回合断链原生备份还原 full，同回合先改后断链不误用初备份', async () => {
   const b = createSessionBuilder({ homeDir: HOME_DIR, wsPath: wsFor('a03'), label: 'A03 原生备份重建' });
   const fFirst = path.join(b.ws.wsPath, 'docs', 'backup-first.md');
   const fNext = path.join(b.ws.wsPath, 'docs', 'backup-next-turn.md');
   const fSame = path.join(b.ws.wsPath, 'docs', 'same-turn-break.md');
 
-  // 回合 1：
-  // 1) fFirst：首版直接 Edit，但回合初有原生备份（故意不写盘，证明重建来自原生备份而非磁盘）
-  // 2) fNext：回合 1 删除编辑且无备份无盘（断链为 patch-only）
-  // 3) fSame：回合初有原生备份 alpha\nbeta\ngamma\n，同回合第 1 次 Edit 成功，第 2 次 Edit 失配断链，第 3 次 Edit 不得误用回合初备份
-  const u1 = b.addUser('第一轮编辑三份文档');
-  b.addFileHistoryBackup(u1, 'docs/backup-first.md', '# Backup First\nline-old\nline-keep\n');
-  b.addFileHistoryBackup(u1, 'docs/same-turn-break.md', 'alpha\nbeta\ngamma\n');
+  // 回合 1：先以成功 Write 建立三份交付文档，满足 r306 首次新建收录契约；其中 fNext 紧接着发生断链删除编辑（patch-only）
+  b.addUser('第一轮：新建三份文档');
+  b.addWrite(fFirst, '# Backup First Init\ninit-line\n');
+  b.addWrite(fNext, '# Next Turn Init\ninit-next\n');
+  b.addEdit(fNext, 'delete-me', '');
+  b.addWrite(fSame, '# Same Turn Init\ninit-same\n');
+  b.addAssistantText('第一轮完成');
+
+  // 回合 2：故意不写盘（证明重建完全来自原生 file-history 备份而非磁盘）
+  // 1) fFirst：跨回合断链 Edit，但回合 2 初存在原生备份 -> 还原 full
+  // 2) fNext：前版已断链 patch-only，新回合首改借回合 2 原生备份 -> 恢复 full
+  // 3) fSame：回合 2 初有原生备份 alpha\nbeta\ngamma\n，第 1 次 Edit 借初备份成功恢复 full，第 2 次 Edit 失配断链，第 3 次 Edit 不得误用回合初备份
+  const u2 = b.addUser('第二轮跨回合断链编辑三份文档');
+  b.addFileHistoryBackup(u2, 'docs/backup-first.md', '# Backup First\nline-old\nline-keep\n');
+  b.addFileHistoryBackup(u2, 'docs/backup-next-turn.md', '# Turn2 Base\nold-t2\nkeep-t2\n');
+  b.addFileHistoryBackup(u2, 'docs/same-turn-break.md', 'alpha\nbeta\ngamma\n');
 
   b.addEdit(fFirst, 'line-old', 'line-new');
-  b.addEdit(fNext, 'delete-me', '');
+  b.addEdit(fNext, 'old-t2', 'new-t2');
   b.addEdit(fSame, 'alpha', 'ALPHA');
   b.addEdit(fSame, 'NEVER_EXISTED_TOKEN', 'BROKEN');
   b.addEdit(fSame, 'beta', 'BETA');
-  b.addAssistantText('第一轮完成');
-
-  // 回合 2：fNext 新回合首改断链但回合 2 存在原生备份（故意不写盘）
-  const u2 = b.addUser('第二轮继续编辑 backup-next-turn.md');
-  b.addFileHistoryBackup(u2, 'docs/backup-next-turn.md', '# Turn2 Base\nold-t2\nkeep-t2\n');
-  b.addEdit(fNext, 'old-t2', 'new-t2');
   b.addAssistantText('第二轮完成');
 
   const s = b.flush();
@@ -273,31 +284,31 @@ await runCase('A-03 [B-02(a)] 首版 Edit/新回合首改断链原生备份还�
   const aSame = byTitle('same-turn-break.md');
   assert.ok(aFirst && aNext && aSame, `三份文档均应出现: ${JSON.stringify(listRes.json.artifacts.map((a) => a.title))}`);
 
-  // 1) fFirst v1: full
-  assert.equal(aFirst.versions[0].snapshotQuality, 'full');
-  const dFirst = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(aFirst.id)}/versions/1?projectHash=${encodeURIComponent(s.hash)}`);
+  // 1) fFirst v2: 跨回合断链借原生备份还原 full
+  assert.equal(aFirst.versions[1].snapshotQuality, 'full');
+  const dFirst = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(aFirst.id)}/versions/2?projectHash=${encodeURIComponent(s.hash)}`);
   assert.equal(dFirst.status, 200, dFirst.text);
   assert.equal(dFirst.json.snapshotQuality, 'full');
   assert.equal(dFirst.json.content, '# Backup First\nline-new\nline-keep\n');
 
-  // 2) fNext v1: patch-only, v2: full（借回合 2 原生备份恢复）
-  assert.equal(aNext.versions[0].snapshotQuality, 'patch-only');
-  assert.equal(aNext.versions[1].snapshotQuality, 'full');
-  const dNext2 = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(aNext.id)}/versions/2?projectHash=${encodeURIComponent(s.hash)}`);
-  assert.equal(dNext2.status, 200, dNext2.text);
-  assert.equal(dNext2.json.snapshotQuality, 'full');
-  assert.equal(dNext2.json.content, '# Turn2 Base\nnew-t2\nkeep-t2\n');
+  // 2) fNext v2: patch-only, v3: full（借回合 2 原生备份恢复）
+  assert.equal(aNext.versions[1].snapshotQuality, 'patch-only');
+  assert.equal(aNext.versions[2].snapshotQuality, 'full');
+  const dNext3 = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(aNext.id)}/versions/3?projectHash=${encodeURIComponent(s.hash)}`);
+  assert.equal(dNext3.status, 200, dNext3.text);
+  assert.equal(dNext3.json.snapshotQuality, 'full');
+  assert.equal(dNext3.json.content, '# Turn2 Base\nnew-t2\nkeep-t2\n');
 
-  // 3) fSame: v1=full, v2/v3 均为 patch-only，绝不误用回合初备份拼出含旧 alpha 的文本
-  assert.equal(aSame.versions[0].snapshotQuality, 'full');
-  assert.equal(aSame.versions[1].snapshotQuality, 'patch-only');
+  // 3) fSame: v2=full（借回合 2 初备份）, v3/v4 均为 patch-only，绝不误用回合初备份拼出含旧 alpha 的文本
+  assert.equal(aSame.versions[1].snapshotQuality, 'full');
   assert.equal(aSame.versions[2].snapshotQuality, 'patch-only');
-  const dSame1 = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(aSame.id)}/versions/1?projectHash=${encodeURIComponent(s.hash)}`);
-  const dSame3 = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(aSame.id)}/versions/3?projectHash=${encodeURIComponent(s.hash)}`);
-  assert.equal(dSame1.json.content, 'alpha\nbeta\ngamma\n'.replace('alpha', 'ALPHA'));
-  assert.equal(dSame3.status, 200, dSame3.text);
-  assert.equal(dSame3.json.snapshotQuality, 'patch-only');
-  assert.equal(dSame3.json.content, null, '同回合先改后断链的后续 Edit 不得误用回合初备份');
+  assert.equal(aSame.versions[3].snapshotQuality, 'patch-only');
+  const dSame2 = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(aSame.id)}/versions/2?projectHash=${encodeURIComponent(s.hash)}`);
+  const dSame4 = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(aSame.id)}/versions/4?projectHash=${encodeURIComponent(s.hash)}`);
+  assert.equal(dSame2.json.content, 'alpha\nbeta\ngamma\n'.replace('alpha', 'ALPHA'));
+  assert.equal(dSame4.status, 200, dSame4.text);
+  assert.equal(dSame4.json.snapshotQuality, 'patch-only');
+  assert.equal(dSame4.json.content, null, '同回合先改后断链的后续 Edit 不得误用回合初备份');
 });
 
 // ---------------------------------------------------------------------------
@@ -321,20 +332,26 @@ await runCase('A-04 [B-02(b)(c)] 盘面逆推 reconstructed（不污染前 full�
   b.addEdit(fMix, 'Row2-v1', 'Row2-v3');
   writeDiskFile(fMix, 'Header\nRow1-v2\nRow2-v3\n');
 
-  // 2) 5 类静态不可逆（列表必须直接收敛为 patch-only）
+  // 2) 5 类静态不可逆（先 Write 满足新建收录契约，再经前向断链触发静态不可逆，列表必须直接收敛为 patch-only）
+  b.addWrite(fEmptyOld, 'init-v1\n');
+  b.addEdit(fEmptyOld, 'break-chain', 'broken');
   b.addEdit(fEmptyOld, '', 'appended-line\n');
   writeDiskFile(fEmptyOld, 'base\nappended-line\n');
 
+  b.addWrite(fDelete, 'init-del\n');
   b.addEdit(fDelete, 'gone-v1', '');
   b.addEdit(fDelete, 'gone-v2', '');
   b.addEdit(fDelete, 'gone-v3', '');
   writeDiskFile(fDelete, 'remaining\n');
 
+  b.addWrite(fRepAll, 'init-rep\n');
   b.addEdit(fRepAll, 'foo', 'bar', { replaceAll: true });
   writeDiskFile(fRepAll, 'bar bar\n');
 
+  b.addWrite(fMissing, 'init-miss\n');
   b.addEdit(fMissing, 'old-line', 'new-line'); // 故意不落盘
 
+  b.addWrite(fFollowW, 'init-fw\n');
   b.addEdit(fFollowW, 'before-w', 'after-edit');
   b.addWrite(fFollowW, '# Overwritten by Write\n');
   writeDiskFile(fFollowW, '# Overwritten by Write\n');
@@ -381,11 +398,11 @@ await runCase('A-04 [B-02(b)(c)] 盘面逆推 reconstructed（不污染前 full�
 
   // 验证 5 类静态不可逆：列表直接收敛 patch-only，详情 content===null 且有非空 diffFromPrev
   for (const [title, verIdx] of [
-    ['irrev-empty-old.md', 0],
-    ['irrev-delete.md', 2],
-    ['irrev-replace-all.md', 0],
-    ['irrev-missing-disk.md', 0],
-    ['irrev-followed-write.md', 0],
+    ['irrev-empty-old.md', 2],
+    ['irrev-delete.md', 3],
+    ['irrev-replace-all.md', 1],
+    ['irrev-missing-disk.md', 1],
+    ['irrev-followed-write.md', 1],
   ]) {
     const a = byTitle(title);
     assert.ok(a, `应包含 ${title}`);
@@ -413,7 +430,7 @@ await runCase('A-04 [B-02(b)(c)] 盘面逆推 reconstructed（不污染前 full�
 
   // 验证跨非相邻 patch-only 版本 diff 返回 422 ARTIFACT_DIFF_UNAVAILABLE
   const delArt = byTitle('irrev-delete.md');
-  const diff422 = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(delArt.id)}/diff?projectHash=${encodeURIComponent(s.hash)}&from=1&to=3`);
+  const diff422 = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(delArt.id)}/diff?projectHash=${encodeURIComponent(s.hash)}&from=2&to=4`);
   assertErrorShape(diff422, 422, 'ARTIFACT_DIFF_UNAVAILABLE', '跨非相邻 patch-only diff');
 });
 
@@ -491,8 +508,11 @@ await runCase('A-05 [B-03 API] 计划书多版/回滚/标题、同名 JSX 归并
   assert.equal(mmdArts.length, 1, 'mermaid 应独立为 1 条');
   assert.equal(mmdArts[0].versionCount, 1);
 
-  const badInc = await api('GET', `/api/sessions/${s.sid}/artifacts?projectHash=${encodeURIComponent(s.hash)}&includeCode=2`);
-  assertErrorShape(badInc, 400, 'ARTIFACT_INVALID_PARAM', 'includeCode=2');
+  // 按 r306 契约：不再使用 includeCode 参数，传入多余未识别查询参数不影响返回结果
+  const extraParamRes = await api('GET', `/api/sessions/${s.sid}/artifacts?projectHash=${encodeURIComponent(s.hash)}&includeCode=2`);
+  assert.equal(extraParamRes.status, 200, `传入多余查询参数应不影响返回结果，实际 ${extraParamRes.status}: ${extraParamRes.text}`);
+  assert.equal(extraParamRes.json.totalCount, list3.json.totalCount);
+  assert.equal(Object.prototype.hasOwnProperty.call(extraParamRes.json, 'codeArtifactCount'), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -577,9 +597,10 @@ await runCase('A-07 [B-05] Windows 三形态路径归一、先 Write 后 Edit �
   b.addEdit('C:\\Proj\\Docs\\Spec.md', 'Alpha line\nBeta line', 'Alpha v2\nBeta line');
   b.addEdit('c:/proj/docs/spec.md', 'Beta line', 'Beta v3');
 
-  // 2) 首版即 Edit，磁盘文件为 CRLF 而 Edit 参数为 LF（测试盘面逆推 CRLF 兼容）
+  // 2) 先 Write 新建后断链 Edit，磁盘文件为 CRLF 而 Edit 参数为 LF（测试盘面逆推 CRLF 兼容，按 r306 新建收录契约同步）
   const crlfDiskFile = path.join(b.ws.wsPath, 'docs', 'crlf-disk.md');
   writeDiskFile(crlfDiskFile, '# CRLF Doc\r\nRowA-v2\r\nRowB-v2\r\n');
+  b.addWrite(crlfDiskFile, '# CRLF Doc\r\nInitLine\r\n');
   b.addEdit(crlfDiskFile, 'RowA-v1\nRowB-v1', 'RowA-v2\nRowB-v2');
   b.addAssistantText('完成 Windows 与 CRLF 测试');
 
@@ -599,8 +620,8 @@ await runCase('A-07 [B-05] Windows 三形态路径归一、先 Write 后 Edit �
 
   const crlfArt = listRes.json.artifacts.find((a) => a.title === 'crlf-disk.md');
   assert.ok(crlfArt, '应包含 crlf-disk.md');
-  assert.equal(crlfArt.versions[0].snapshotQuality, 'reconstructable', 'CRLF 盘面 + LF Edit 首版应可反推');
-  const crlfDet = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(crlfArt.id)}/versions/1?projectHash=${encodeURIComponent(s.hash)}`);
+  assert.equal(crlfArt.versions[1].snapshotQuality, 'reconstructable', 'CRLF 盘面 + LF Edit 断链版应可反推');
+  const crlfDet = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(crlfArt.id)}/versions/2?projectHash=${encodeURIComponent(s.hash)}`);
   assert.equal(crlfDet.status, 200, crlfDet.text);
   assert.equal(crlfDet.json.snapshotQuality, 'reconstructed');
   assert.ok(crlfDet.json.content.includes('RowA-v2') && crlfDet.json.content.includes('RowB-v2'));
@@ -657,8 +678,8 @@ await runCase('A-08 [B-06(a)(c)] 非法参数 400、会话/制品缺失 404、�
   assertErrorShape(await api('GET', `/api/sessions/${ghostSid}/artifacts/file:0000000000000000/versions/1?projectHash=${encodeURIComponent(s.hash)}`), 404, 'ARTIFACT_SESSION_NOT_FOUND', '不存在会话详情');
   assertErrorShape(await api('GET', `/api/sessions/${s.sid}/artifacts/file:0000000000000000/versions/1?projectHash=${encodeURIComponent(s.hash)}`), 404, 'ARTIFACT_NOT_FOUND', '不存在制品详情');
 
-  // (c) 敏感凭据文件在列表中全部隐藏（includeCode=0 与 1 均隐藏）
-  const list1 = await api('GET', `/api/sessions/${s.sid}/artifacts?projectHash=${encodeURIComponent(s.hash)}&includeCode=1`);
+  // (c) 敏感凭据文件在列表中全部隐藏
+  const list1 = await api('GET', `/api/sessions/${s.sid}/artifacts?projectHash=${encodeURIComponent(s.hash)}`);
   assert.equal(list1.status, 200, list1.text);
   const titles1 = list1.json.artifacts.map((a) => a.title);
   for (const forbidden of ['.env', '.env.local', 'cert.pem', 'private.key', '.git-credentials', 'config', 'settings.json']) {
@@ -675,7 +696,7 @@ await runCase('A-08 [B-06(a)(c)] 非法参数 400、会话/制品缺失 404、�
   fs.unlinkSync(swapOutFile);
   fs.symlinkSync(outsideFile, swapOutFile);
 
-  const list2 = await api('GET', `/api/sessions/${s.sid}/artifacts?projectHash=${encodeURIComponent(s.hash)}&includeCode=1`);
+  const list2 = await api('GET', `/api/sessions/${s.sid}/artifacts?projectHash=${encodeURIComponent(s.hash)}`);
   assert.equal(list2.status, 200, list2.text);
   assert.equal(list2.json.artifacts.some((a) => a.id === aSwapCred.id), false, '掉包为凭据符号链后列表须隐藏');
   assert.equal(list2.json.artifacts.some((a) => a.id === aSwapOut.id), false, '掉包为越界符号链后列表须隐藏');
@@ -790,8 +811,12 @@ await runCase('A-10 [B-07(a)(b)] 超 512 KiB 有界截断、FIFO 与二进制 NU
 
   b.addUser('生成大文件与非文本特殊文件记录');
   b.addWrite(hugeFile, hugeText);
+  b.addWrite(binFile, '# init bin\n');
   b.addEdit(binFile, 'old-bin', 'new-bin');
-  if (hasFifo) b.addEdit(fifoFile, 'old-fifo', 'new-fifo');
+  if (hasFifo) {
+    b.addWrite(fifoFile, '# init fifo\n');
+    b.addEdit(fifoFile, 'old-fifo', 'new-fifo');
+  }
   b.addAssistantText('完成');
   const s = b.flush();
 
@@ -812,20 +837,19 @@ await runCase('A-10 [B-07(a)(b)] 超 512 KiB 有界截断、FIFO 与二进制 NU
   assert.ok(Buffer.byteLength(hugeDet.json.content, 'utf8') <= 524_288 + 4096, '超大正文必须有界截断');
 
   const binArt = listRes.json.artifacts.find((a) => a.title === 'binary.md');
-  if (binArt) {
-    const binDet = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(binArt.id)}/versions/1?projectHash=${encodeURIComponent(s.hash)}`, undefined, { timeoutMs: 4_000 });
-    assert.equal(binDet.status, 200, binDet.text);
-    if (binDet.json.content !== null) {
-      assert.equal(binDet.json.content.includes('\0'), false, '二进制文件不得吐出含原始 NUL 字节的乱码');
-    } else {
-      assert.equal(binDet.json.snapshotQuality, 'patch-only');
-    }
+  assert.ok(binArt, '应包含 binary.md 以验证二进制盘面反推保护');
+  const binDet = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(binArt.id)}/versions/2?projectHash=${encodeURIComponent(s.hash)}`, undefined, { timeoutMs: 4_000 });
+  assert.equal(binDet.status, 200, binDet.text);
+  if (binDet.json.content !== null) {
+    assert.equal(binDet.json.content.includes('\0'), false, '二进制文件不得吐出含原始 NUL 字节的乱码');
+  } else {
+    assert.equal(binDet.json.snapshotQuality, 'patch-only');
   }
 
   if (hasFifo) {
     const fifoArt = listRes.json.artifacts.find((a) => a.title === 'pipe.md');
     if (fifoArt) {
-      const fifoDet = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(fifoArt.id)}/versions/1?projectHash=${encodeURIComponent(s.hash)}`, undefined, { timeoutMs: 4_000 });
+      const fifoDet = await api('GET', `/api/sessions/${s.sid}/artifacts/${encodeURIComponent(fifoArt.id)}/versions/2?projectHash=${encodeURIComponent(s.hash)}`, undefined, { timeoutMs: 4_000 });
       assert.ok([200, 403].includes(fifoDet.status), `FIFO 不应 500 或挂起，实际 ${fifoDet.status}`);
       if (fifoDet.status === 200) {
         assert.equal(fifoDet.json.content, null, 'FIFO 不可按盘面普通文件反推正文');
