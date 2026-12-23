@@ -1,10 +1,11 @@
-import { readdir, stat, readFile, realpath, open as openFile } from 'fs/promises';
+import { readdir, stat, lstat, readFile, realpath, open as openFile } from 'fs/promises';
 import { accumulateUsage } from '../utils/usage-normalize.js';
 import { attachUsageIssues } from './usage-issue-log.js';
 import { existsSync } from 'fs';
-import { join, basename, dirname } from 'path';
+import { join, basename, dirname, posix as posixPath, win32 as win32Path } from 'path';
 import { homedir } from 'os';
 import { createHash } from 'crypto';
+import { getKnownAutomationSessionIds } from './automations-store.js';
 import {
   isApprovedPlanToolCall,
   mergeEquivalentPlanToolCall,
@@ -341,6 +342,262 @@ const CLAUDE_DIR = join(homedir(), '.claude');
 const PROJECTS_DIR = join(CLAUDE_DIR, 'projects');
 const SESSIONS_DIR = join(CLAUDE_DIR, 'sessions');
 
+// r302: 自动化会话 0 字节侧车标记后缀与统一侧车清理列表（供 runner 写入、reader 识别与 sessions DELETE 清理共用）
+export const AUTOMATION_MARKER_SUFFIX = '.automation';
+export const SESSION_SIDECAR_SUFFIXES = Object.freeze(['.archived', AUTOMATION_MARKER_SUFFIX]);
+
+const ACCESS_DENIED_ERR_CODES = new Set(['EACCES', 'EPERM']);
+const PINNED_POISON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * r302: 跨平台路径边界判定（目标必须严格位于 rootDir 内部；Windows 统一小写）。
+ */
+export function isPathInsideDir(targetPath, rootDir, { platform = process.platform } = {}) {
+  if (typeof targetPath !== 'string' || typeof rootDir !== 'string' || !targetPath || !rootDir) return false;
+  if (targetPath.includes('\0') || rootDir.includes('\0')) return false;
+  const pathMod = platform === 'win32' ? win32Path : posixPath;
+  let base = pathMod.resolve(rootDir);
+  let target = pathMod.resolve(targetPath);
+  if (platform === 'win32') {
+    base = base.toLowerCase();
+    target = target.toLowerCase();
+  }
+  const rel = pathMod.relative(base, target);
+  if (!rel || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || pathMod.isAbsolute(rel)) {
+    return false;
+  }
+  return true;
+}
+
+function isSafeProjectDirSegment(name) {
+  if (typeof name !== 'string' || !name || name.length > 256) return false;
+  if (PINNED_POISON_KEYS.has(name)) return false;
+  if (name.includes('/') || name.includes('\\') || name.includes('..') || name.includes('\0')) return false;
+  return true;
+}
+
+async function probePinnedInDir(sessionId, dirName, projectsDir) {
+  if (!isSafeProjectDirSegment(dirName)) return { status: 'missing' };
+  const projectDir = join(projectsDir, dirName);
+  if (!isPathInsideDir(projectDir, projectsDir)) return { status: 'missing' };
+  let dirSt;
+  try {
+    dirSt = await lstat(projectDir);
+  } catch (err) {
+    if (ACCESS_DENIED_ERR_CODES.has(err?.code)) return { status: 'denied', projectHash: dirName };
+    return { status: 'missing' };
+  }
+  if (dirSt.isSymbolicLink()) return { status: 'symlink' };
+  if (!dirSt.isDirectory()) return { status: 'missing' };
+  const filePath = join(projectDir, `${sessionId}.jsonl`);
+  if (!isPathInsideDir(filePath, projectDir)) return { status: 'missing' };
+  let fileSt;
+  try {
+    fileSt = await lstat(filePath);
+  } catch (err) {
+    if (ACCESS_DENIED_ERR_CODES.has(err?.code)) return { status: 'denied', projectHash: dirName };
+    return { status: 'missing' };
+  }
+  if (fileSt.isSymbolicLink()) return { status: 'symlink' };
+  if (!fileSt.isFile()) return { status: 'missing' };
+  return { status: 'found', projectHash: dirName, projectDir, filePath, stat: fileSt };
+}
+
+/**
+ * r302: 异步定位置顶会话的真实非软链 .jsonl 文件（双层 lstat 防护 + 失效索引回落 + 精确区分 ENOENT vs EACCES/EPERM）。
+ */
+export async function locatePinnedSessionFile(
+  sessionId,
+  hintedHash = '',
+  projectsDir = join(homedir(), '.claude', 'projects'),
+  sharedDirs = null,
+) {
+  if (!isSessionIdShape(sessionId)) return { status: 'invalid' };
+  const hinted = typeof hintedHash === 'string' && isSafeProjectDirSegment(hintedHash) ? hintedHash : '';
+  if (hinted) {
+    const first = await probePinnedInDir(sessionId, hinted, projectsDir);
+    if (first.status === 'found' || first.status === 'denied') return first;
+    if (first.status === 'symlink') return { status: 'missing' };
+  }
+
+  let dirNames = [];
+  if (sharedDirs && sharedDirs.loaded) {
+    if (sharedDirs.denied) return { status: 'denied', projectHash: hinted };
+    dirNames = sharedDirs.dirs;
+  } else {
+    try {
+      const entries = await readdir(projectsDir, { withFileTypes: true });
+      dirNames = entries
+        .filter((e) => !e.isSymbolicLink() && e.isDirectory() && isSafeProjectDirSegment(e.name))
+        .map((e) => e.name);
+      if (sharedDirs) {
+        sharedDirs.loaded = true;
+        sharedDirs.denied = false;
+        sharedDirs.dirs = dirNames;
+      }
+    } catch (err) {
+      if (ACCESS_DENIED_ERR_CODES.has(err?.code)) {
+        if (sharedDirs) {
+          sharedDirs.loaded = true;
+          sharedDirs.denied = true;
+          sharedDirs.dirs = [];
+        }
+        return { status: 'denied', projectHash: hinted };
+      }
+      if (sharedDirs) {
+        sharedDirs.loaded = true;
+        sharedDirs.denied = false;
+        sharedDirs.dirs = [];
+      }
+      return { status: 'missing' };
+    }
+  }
+
+  const candidates = hinted ? dirNames.filter((d) => d !== hinted) : dirNames;
+  let found = null;
+  let deniedHash = '';
+  let nextIdx = 0;
+  const workerCount = Math.max(1, Math.min(SMALL_READ_LIMIT, candidates.length));
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (!found) {
+      const i = nextIdx++;
+      if (i >= candidates.length) return;
+      const res = await probePinnedInDir(sessionId, candidates[i], projectsDir);
+      if (res.status === 'found') {
+        if (!found) found = res;
+        return;
+      }
+      if (res.status === 'denied' && !deniedHash) deniedHash = res.projectHash || candidates[i];
+    }
+  }));
+  if (found) return found;
+  if (deniedHash) return { status: 'denied', projectHash: hinted || deniedHash };
+  return { status: 'missing' };
+}
+
+async function hasRegularSidecar(pathStr) {
+  try {
+    const st = await lstat(pathStr);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function buildPinnedSessionItem(sid, loc, { projectsDir, knownAutoIds }) {
+  const idxHash = projectsDir === PROJECTS_DIR ? loc.projectHash : null;
+  let prof;
+  try {
+    prof = await loadProfile(loc.filePath, loc.stat, 'full', idxHash);
+  } catch (err) {
+    if (ACCESS_DENIED_ERR_CODES.has(err?.code)) {
+      return { sessionId: sid, projectHash: loc.projectHash, accessDenied: true };
+    }
+    return null;
+  }
+  const [archived, hasAutoMarker, sidecarCwd] = await Promise.all([
+    hasRegularSidecar(`${loc.filePath}.archived`),
+    hasRegularSidecar(`${loc.filePath}${AUTOMATION_MARKER_SUFFIX}`),
+    prof.cwd40 ? Promise.resolve(null) : readSidecarCwd(loc.projectDir),
+  ]);
+  const projectPath = prof.cwd40 || sidecarCwd || decodeProjectHash(loc.projectHash);
+  const isAutomation = hasAutoMarker || knownAutoIds.has(sid.toLowerCase());
+  return {
+    sessionId: sid,
+    projectHash: loc.projectHash,
+    projectPath,
+    firstPrompt: prof.firstUserText200 || '',
+    customTitle: prof.customTitle || '',
+    aiTitle: prof.aiTitle || '',
+    messageCount: prof.totalLines,
+    startTime: prof.firstUserTs || new Date(loc.stat.birthtimeMs).toISOString(),
+    lastActivity: prof.lastTs || new Date(loc.stat.mtimeMs).toISOString(),
+    model: prof.tailAssistantModel || prof.headAssistantModel || null,
+    archived,
+    isAutomation,
+  };
+}
+
+/**
+ * r302: 异步速查置顶会话元数据（全量或按 projectHash 定向刷新；双层 lstat 防软链；零 filePath 泄露）。
+ */
+export async function resolvePinnedSessionItems(sessionIds, sessionProjects, opts = {}) {
+  const limit = Number.isInteger(opts.limit) && opts.limit > 0 ? opts.limit : 100;
+  const projectsDir = typeof opts.projectsDir === 'string' && opts.projectsDir
+    ? opts.projectsDir
+    : join(homedir(), '.claude', 'projects');
+  const targetHash = typeof opts.projectHash === 'string' ? opts.projectHash : '';
+  const validIds = [];
+  const seen = new Set();
+  for (const id of Array.isArray(sessionIds) ? sessionIds : []) {
+    if (typeof id !== 'string' || !isSessionIdShape(id) || seen.has(id)) continue;
+    seen.add(id);
+    validIds.push(id);
+    if (validIds.length >= limit) break;
+  }
+  if (validIds.length === 0) return [];
+
+  const knownAutoIds = await getKnownAutomationSessionIds();
+
+  if (targetHash) {
+    if (!isSafeProjectDirSegment(targetHash)) return [];
+    const targetDir = join(projectsDir, targetHash);
+    if (!isPathInsideDir(targetDir, projectsDir)) return [];
+    let dirSt;
+    try {
+      dirSt = await lstat(targetDir);
+    } catch (err) {
+      if (ACCESS_DENIED_ERR_CODES.has(err?.code)) {
+        const deniedOut = [];
+        for (const sid of validIds) {
+          const mapped = sessionProjects && Object.hasOwn(sessionProjects, sid) ? sessionProjects[sid] : '';
+          if (mapped === targetHash) {
+            deniedOut.push({ sessionId: sid, projectHash: targetHash, accessDenied: true });
+          }
+        }
+        return deniedOut;
+      }
+      return [];
+    }
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return [];
+
+    const items = await mapLimit(validIds, SMALL_READ_LIMIT, async (sid) => {
+      const filePath = join(targetDir, `${sid}.jsonl`);
+      if (!isPathInsideDir(filePath, targetDir)) return null;
+      let fileSt;
+      try {
+        fileSt = await lstat(filePath);
+      } catch (err) {
+        if (ACCESS_DENIED_ERR_CODES.has(err?.code)) {
+          return { sessionId: sid, projectHash: targetHash, accessDenied: true };
+        }
+        return null;
+      }
+      if (fileSt.isSymbolicLink() || !fileSt.isFile()) return null;
+      return buildPinnedSessionItem(
+        sid,
+        { projectHash: targetHash, projectDir: targetDir, filePath, stat: fileSt },
+        { projectsDir, knownAutoIds },
+      );
+    });
+    return items.filter(Boolean);
+  }
+
+  const sharedDirs = { loaded: false, dirs: [], denied: false };
+  const items = await mapLimit(validIds, SMALL_READ_LIMIT, async (sid) => {
+    const hinted = sessionProjects && Object.hasOwn(sessionProjects, sid) && typeof sessionProjects[sid] === 'string'
+      ? sessionProjects[sid]
+      : '';
+    const loc = await locatePinnedSessionFile(sid, hinted, projectsDir, sharedDirs);
+    if (loc.status === 'denied') {
+      return { sessionId: sid, projectHash: loc.projectHash || '', accessDenied: true };
+    }
+    if (loc.status !== 'found') return null;
+    return buildPinnedSessionItem(sid, loc, { projectsDir, knownAutoIds });
+  });
+  return items.filter(Boolean);
+}
+
 // ── 会话 jsonl 里的标题行 ────────────────────────────────────────────────────
 // CLI/SDK 把标题作为独立记录追加进会话 jsonl(无 uuid/timestamp,同一文件可有多行,
 // 后写胜出):
@@ -470,6 +727,7 @@ export async function listProjects(projectsDir = PROJECTS_DIR) {
     const idxHash = projectsDir === PROJECTS_DIR ? entry.name : null;
     try {
       const files = await readdir(projectPath);
+      const fileSet = new Set(files);
       const jsonlFiles = files.filter((f) => f.endsWith('.jsonl'));
 
       // Empty dirs are usually projects that were just registered via
@@ -523,14 +781,27 @@ export async function listProjects(projectsDir = PROJECTS_DIR) {
       // 读的是画像,并给冷读封上限 3 的并发
       // (libuv 默认只有 4 个线程池槽,不封顶会把用户正在等的请求堵在后面)。
       let sessionCount = jsonlFiles.length;
+      let archivedCount = 0;
       if (sidecarCwd && jsonlFiles.length > 0) {
         const cwds = await mapLimit(jsonlFiles, SMALL_READ_LIMIT, async (f) => {
           const st = stats.get(f) || await stat(join(projectPath, f));
           try { return (await loadProfile(join(projectPath, f), st, 'head10', idxHash)).cwd10; } catch { return null; }
         });
         let matched = 0;
-        for (const c of cwds) if (!c || await sameDirectoryPath(c, sidecarCwd, { cache: cwdCache })) matched += 1;
+        let matchedArchived = 0;
+        for (let i = 0; i < jsonlFiles.length; i += 1) {
+          const c = cwds[i];
+          if (!c || await sameDirectoryPath(c, sidecarCwd, { cache: cwdCache })) {
+            matched += 1;
+            if (fileSet.has(`${jsonlFiles[i]}.archived`)) matchedArchived += 1;
+          }
+        }
         sessionCount = matched;
+        archivedCount = matchedArchived;
+      } else {
+        for (const f of jsonlFiles) {
+          if (fileSet.has(`${f}.archived`)) archivedCount += 1;
+        }
       }
 
       // isWorktree 循环后统一打:r31 的判据要对照【全部已列项目路径】(见 isInternalWorktreePath)。
@@ -538,6 +809,7 @@ export async function listProjects(projectsDir = PROJECTS_DIR) {
         hash: entry.name,
         path: realPath,
         sessionCount,
+        archivedCount,
         lastActivity: new Date(lastModified).toISOString(),
       });
     } catch {
@@ -840,7 +1112,9 @@ async function loadProfile(filePath, st, need, hash) {
 export async function listSessions(projectHash) {
   const projectPath = join(PROJECTS_DIR, projectHash);
   const files = await readdir(projectPath);
+  const fileSet = new Set(files);
   const jsonlFiles = files.filter((f) => f.endsWith('.jsonl'));
+  const knownAutoIds = await getKnownAutomationSessionIds();
 
   // If this project was GUI-registered, its sidecar holds the real path. The
   // CLI hash is lossy and can collapse several DIFFERENT real paths into one
@@ -931,12 +1205,9 @@ export async function listSessions(projectHash) {
 
       const s = st0; // r13-p2-6:复用缓存判据用的 stat,免第二次系统调用
 
-      // Archive marker — sibling `<sid>.jsonl.archived` flips visibility.
-      let archived = false;
-      try {
-        await stat(filePath + '.archived');
-        archived = true;
-      } catch {}
+      // Archive & automation markers — reuse readdir fileSet with zero extra stat I/O.
+      const archived = fileSet.has(`${file}.archived`);
+      const isAutomation = fileSet.has(`${file}${AUTOMATION_MARKER_SUFFIX}`) || knownAutoIds.has(sessionId.toLowerCase());
 
       // Check for subagent sessions
       const subagents = [];
@@ -1039,6 +1310,7 @@ export async function listSessions(projectHash) {
         fileSize: s.size,
         subagents: subagents.length > 0 ? subagents : undefined,
         archived,
+        isAutomation,
       });
     } catch {
       // skip unreadable files
@@ -1127,6 +1399,7 @@ function collapseCompactChains(sessions, chainMeta) {
       leaf.customTitle = leaf.customTitle || root.customTitle;
       leaf.aiTitle = leaf.aiTitle || root.aiTitle;
     }
+    if (members.some((m) => m.isAutomation === true)) leaf.isAutomation = true;
     visible.push(leaf);
   }
   return visible;

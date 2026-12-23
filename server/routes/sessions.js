@@ -35,7 +35,9 @@ import {
   getActiveSessions,
   attachmentTextHash,
   isSessionIdShape,
+  SESSION_SIDECAR_SUFFIXES,
 } from '../services/session-reader.js';
+import { forgetDeletedAutomationSession } from '../services/automations-store.js';
 import { claudeSpawn, cleanChildEnv, getActiveChatProcesses } from './chat.js';
 import { repairOfficialCompat } from '../utils/session-repair.js';
 import { sessionTitleLinesAfter } from '../utils/session-title-carry.js';
@@ -725,9 +727,20 @@ router.delete('/sessions/:sessionId', async (req, res) => {
       try { await deleteTurnMetrics(sid); } catch (e) {
         console.warn(`[turn-metrics] 删除会话时未能删测速旁路:${String(e?.code || e?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '?')}`);
       }
-      // Best-effort: remove the .archived marker and the registry sidecar if present.
-      try { await unlink(file + '.archived'); } catch {}
+      // Best-effort: remove sibling sidecars (.archived, .automation) and the registry sidecar if present.
+      for (const suffix of SESSION_SIDECAR_SUFFIXES) {
+        try {
+          await unlink(file + suffix);
+        } catch (e) {
+          if (e?.code !== 'ENOENT') {
+            console.warn(`[session-delete] 清理侧车标记(${suffix})失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+          }
+        }
+      }
       try { await unlink(join(homedir(), '.claude', 'sessions', `${sid}.json`)); } catch {}
+      try { await forgetDeletedAutomationSession(sid); } catch (e) {
+        console.warn(`[session-delete] 清理自动化会话关联失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+      }
       // Best-effort prefs GC(1M 标记/双份标题/置顶),失败不阻断删除响应。
       try { await removeSessionFromPrefs(sid); } catch {}
       // r151b:以它为目标、还没结束的跨会话消息连同正文一并删除并广播(否则 Dock 角标留下没处可清的数字)。
