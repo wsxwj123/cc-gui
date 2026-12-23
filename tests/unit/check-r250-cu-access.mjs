@@ -629,7 +629,7 @@ await check('A09-access-server', 'access-server 握手/工具描述/参数校验
       const json = (status, obj) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
       if (req.url === '/api/computer-use/access/grants') {
         if (req.headers['x-cgui-cu-access'] === 'tok-disabled') return json(409, { ok: false, code: 'CU_ACCESS_DISABLED', error: '电脑操控已停用。' });
-        return json(200, { apps: [{ kind: 'app', id: 'com.apple.TextEdit', name: 'TextEdit', scope: 'always' }], clipboard: true, browserProfile: false, screenScope: true, foreground: { granted: false, expiresAt: null } });
+        return json(200, { apps: [{ kind: 'app', id: 'com.apple.TextEdit', name: 'TextEdit', scope: 'always' }], allApps: true, clipboard: true, browserProfile: false, screenScope: true, foreground: { granted: false, expiresAt: null } });
       }
       const reason = body && body.reason;
       if (reason === 'http401') return json(401, { ok: false, code: 'CU_ACCESS_TOKEN_INVALID', error: '访问令牌无效。' });
@@ -682,7 +682,7 @@ await check('A09-access-server', 'access-server 握手/工具描述/参数校验
     assert.ok(rf.content[0].text.startsWith('授权已保存，但电脑操控运行时重启失败：'));
     assert.ok(rf.structuredContent);
     const lg = await client.callTool('list_granted', {});
-    const view = { apps: [{ kind: 'app', id: 'com.apple.TextEdit', name: 'TextEdit', scope: 'always' }], clipboard: true, browserProfile: false, screenScope: true, foreground: { granted: false, expiresAt: null } };
+    const view = { apps: [{ kind: 'app', id: 'com.apple.TextEdit', name: 'TextEdit', scope: 'always' }], allApps: true, clipboard: true, browserProfile: false, screenScope: true, foreground: { granted: false, expiresAt: null } };
     assert.equal(lg.content[0].text, JSON.stringify(view));
     assert.deepEqual(lg.structuredContent, view);
     await disabledClient.initialize();
@@ -743,6 +743,55 @@ await check('A10-security', '确认卡清洗(理由/应用名)、pending 按会�
   const wres = await winEnv.svc.handleRequest({ token: wtok, body: { apps: ['C:\\PROGRA~1\\x\\cmd.exe'], reason: '终端' } });
   assert.equal(wres.denied[0].reason, 'forbidden', '8.3 短名解析为真实路径后命中禁止类');
   assert.ok(wres.text.includes('禁止操控'));
+});
+
+await check('A11-allapps-portable', 'allApps=true 仅短路已扫描清单应用,便携软件完整路径走正常申请不死锁,dontAsk 文案体现全部普通桌面应用', async () => {
+  const winEnv = makeEnv({
+    apps: [{ id: 'C:\\Apps\\Installed.exe', name: 'Installed' }],
+    deps: {
+      platform: 'win32',
+      fileExists: () => true,
+      realpath: (p) => p,
+    },
+  });
+  winEnv.setGrants({
+    ...emptyGrantsStore(),
+    allApps: { granted: true, grantedAt: '2026-06-01T00:00:00.000Z' },
+  });
+  const tok = winEnv.issue('w-all');
+
+  // 已在 installedApps 中的普通应用 → 直接短路为已获准
+  const rInstalled = await winEnv.svc.handleRequest({
+    token: tok,
+    body: { apps: ['C:\\Apps\\Installed.exe'], reason: '已安装应用' },
+  });
+  assert.equal(rInstalled.granted.length, 1);
+  assert.equal(rInstalled.granted[0].id, 'C:\\Apps\\Installed.exe');
+  assert.equal(winEnv.requestEvents().length, 0, '已扫描普通应用不应弹确认卡');
+
+  // 不在 installedApps 中的绿色便携软件 → 不短路,走正常确认卡并写入 grants.apps
+  const pPortable = winEnv.svc.handleRequest({
+    token: tok,
+    body: { apps: ['D:\\Portable\\tool.exe'], reason: '绿色便携工具' },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const ev = winEnv.requestEvents()[0];
+  assert.ok(ev, '清单外便携软件必须走确认卡,不能误短路');
+  assert.equal(ev.payload.items[0].id, 'D:\\Portable\\tool.exe');
+  await winEnv.svc.respond(ev.payload.id, 'always', { grantToken: 'good-panel-token' });
+  const rPortable = await pPortable;
+  assert.equal(rPortable.granted[0].id, 'D:\\Portable\\tool.exe');
+  assert.ok(winEnv.grants().apps['D:\\Portable\\tool.exe'], '批准后写入 grants.apps');
+
+  // dontAsk 模式文案体现「全部普通桌面应用」
+  winEnv.modes.set('w-dont', 'dontAsk');
+  const tokDont = winEnv.issue('w-dont');
+  const rDont = await winEnv.svc.handleRequest({
+    token: tokDont,
+    body: { apps: ['D:\\Portable\\other.exe'], reason: '另一便携软件' },
+  });
+  assert.equal(rDont.denied[0].reason, 'mode');
+  assert.ok(rDont.text.includes('全部普通桌面应用'), `dontAsk 应含全部普通桌面应用: ${rDont.text}`);
 });
 
 console.log(`${passed} passed, ${failed} failed`);

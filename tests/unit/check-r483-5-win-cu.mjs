@@ -256,7 +256,7 @@ await check('W05', 'cu-apps PS 枚举脚本静态安全 + 两阶段预筛/超长
   assert.equal(captured[0].file, 'E:\\SysWin\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
   assert.deepEqual(captured[0].args.slice(0, 5), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command']);
   assert.equal(captured[0].opts.windowsHide, true);
-  assert.equal(captured[0].opts.timeout, 6000);
+  assert.equal(captured[0].opts.timeout, 15000);
   const psScript = captured[0].args[5];
   assert.ok(!psScript.includes('"'), '枚举 PS 脚本不得含字面双引号 (W-A7)');
   assert.ok(psScript.includes('UTF8Encoding($false)'), '必须设无 BOM UTF-8');

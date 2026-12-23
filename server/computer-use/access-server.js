@@ -120,6 +120,7 @@ async function listGranted() {
   const fg = b.foreground && typeof b.foreground === 'object' ? b.foreground : {};
   const view = {
     apps: Array.isArray(b.apps) ? b.apps : [],
+    allApps: b.allApps === true,
     clipboard: b.clipboard === true,
     browserProfile: b.browserProfile === true,
     screenScope: b.screenScope === true,

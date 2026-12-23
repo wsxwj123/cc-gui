@@ -300,6 +300,7 @@ export function createCuAccessService(provided = {}) {
     try { fg = effectiveForeground(eff, deps.now()); } catch { fg = { granted: false, expiresAt: null }; }
     return {
       apps,
+      allApps: Boolean(eff.allApps && eff.allApps.granted === true),
       clipboard: Boolean(eff.clipboard && eff.clipboard.granted === true) || sessionClipboard,
       browserProfile: Boolean(eff.browserProfile && eff.browserProfile.granted === true) || sessionBrowser,
       screenScope: Boolean(eff.screenScope && eff.screenScope.granted === true),
@@ -399,6 +400,13 @@ export function createCuAccessService(provided = {}) {
     const grants = readGrantsSafe();
     const map = mapForSession(sessionId);
     const { resolved, notFound } = resolveRequestApps(input.apps, installedApps);
+    const installedKeySet = new Set();
+    for (const entry of Array.isArray(installedApps) ? installedApps : []) {
+      if (!entry || typeof entry !== 'object') continue;
+      const eid = typeof entry.id === 'string' ? entry.id : (typeof entry.bundleId === 'string' ? entry.bundleId : '');
+      const k = normalizeAppId(eid, deps.platform);
+      if (k) installedKeySet.add(k);
+    }
     const pendingItems = [];
     const forbiddenItems = [];
     const alreadyItems = [];
@@ -417,6 +425,12 @@ export function createCuAccessService(provided = {}) {
       if (always) { alreadyItems.push({ kind: 'app', id: app.id, name: always.name || app.name, scope: 'always' }); continue; }
       const sessIt = sessionAppItem(sessionId, app.id);
       if (sessIt) { alreadyItems.push({ kind: 'app', id: app.id, name: sessIt.name || app.name, scope: 'session' }); continue; }
+      // 仅当目标应用确实落在当前已安装扫描清单中(运行时 manifest 已覆盖)时才短路;
+      // 清单外的绿色便携软件完整路径继续走正常授权写入 grants.apps 并重启运行时,避免死锁。
+      if (grants.allApps && grants.allApps.granted === true && installedKeySet.has(normalizeAppId(app.id, deps.platform))) {
+        alreadyItems.push({ kind: 'app', id: app.id, name: app.name, scope: 'always' });
+        continue;
+      }
       pendingItems.push({ kind: 'app', id: app.id, name: app.name });
       cardItems.push({ kind: 'app', id: app.id, name: app.name, forbidden: null });
     }
@@ -495,6 +509,7 @@ export function createCuAccessService(provided = {}) {
       try { view = getEffectiveGrants(sessionId); } catch { view = null; }
       const list = [];
       if (view) {
+        if (view.allApps) list.push('全部普通桌面应用');
         for (const a of view.apps || []) list.push(a.name || a.id);
         if (view.clipboard) list.push(CLIPBOARD_ITEM.name);
         if (view.browserProfile) list.push(BROWSER_ITEM.name);

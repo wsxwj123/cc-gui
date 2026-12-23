@@ -804,6 +804,85 @@ async function main() {
     await mgr.stopSession('sess-r14-other');
     mgr.releaseLock();
   });
+
+  await check('R15', 'allApps 扫描超时日志降级、停机竞态中断与 restartAll 多会话单次预扫复用', async () => {
+    const allAppsGrants = () => ({
+      grants: {
+        version: 2,
+        allApps: { granted: true, grantedAt: '2026-06-01T00:00:00.000Z' },
+        apps: {},
+      },
+    });
+    // 1) 扫描超时:记警告日志并降级为空列表正常启动
+    const timeoutLogs = [];
+    const { mgr: mgrTimeout } = makeManager({
+      getGrantsForSession: allAppsGrants,
+      scanAppsTimeoutMs: 40,
+      logger: (line) => timeoutLogs.push(line),
+      listInstalledApps: () => new Promise(() => {}),
+    });
+    const d1 = await mgrTimeout.ensureRuntime('sess-r15-timeout');
+    assert.ok(d1.pid, '扫描超时应降级为 [] 继续启动');
+    assert.ok(timeoutLogs.some((l) => l.includes('listInstalledApps failed')), `超时应记警告日志: ${timeoutLogs.join('; ')}`);
+    await mgrTimeout.stopSession('sess-r15-timeout');
+    mgrTimeout.releaseLock();
+
+    // 2) 扫描挂起期间触发 stopSession:返回后立即中止,不写盘不派生子进程
+    let releaseScan;
+    const scanStarted = new Promise((res) => { releaseScan = res; });
+    let scanResolve;
+    const { mgr: mgrRace } = makeManager({
+      getGrantsForSession: allAppsGrants,
+      listInstalledApps: () => new Promise((resolve) => {
+        releaseScan();
+        scanResolve = resolve;
+      }),
+    });
+    const beforeStarts = readEvents({ event: 'start' }).length;
+    const ensurePromise = mgrRace.ensureRuntime('sess-r15-race').catch((e) => e);
+    await scanStarted;
+    const stopPromise = mgrRace.stopSession('sess-r15-race');
+    scanResolve([{ id: 'com.apple.TextEdit', name: 'TextEdit' }]);
+    const ensureOutcome = await ensurePromise;
+    await stopPromise;
+    assert.ok(ensureOutcome instanceof Error, '停机竞态应中止启动');
+    assert.equal(readEvents({ event: 'start' }).length, beforeStarts, '停机竞态不得派生守护进程');
+    assert.equal(mgrRace.getRuntime('sess-r15-race'), null);
+    mgrRace.releaseLock();
+
+    // 3) restartAll 多会话批内单次预扫复用
+    let scanCalls = 0;
+    let currentAllApps = false;
+    const { mgr: mgrBatch } = makeManager({
+      getGrantsForSession: () => ({
+        grants: {
+          version: 2,
+          allApps: { granted: currentAllApps, grantedAt: currentAllApps ? '2026-06-01T00:00:00.000Z' : null },
+          apps: {},
+        },
+      }),
+      listInstalledApps: async () => {
+        scanCalls += 1;
+        return [
+          { id: 'com.apple.TextEdit', name: 'TextEdit' },
+          { id: 'com.apple.Terminal', name: 'Terminal' },
+        ];
+      },
+    });
+    const sa = await mgrBatch.ensureRuntime('sess-r15-a');
+    const sb = await mgrBatch.ensureRuntime('sess-r15-b');
+    assert.equal(scanCalls, 0);
+    currentAllApps = true;
+    const res = await mgrBatch.restartAll({ reason: 'grant' });
+    assert.equal(res.restarted, 2);
+    assert.equal(scanCalls, 1, `restartAll 两个会话应共享同一次预扫, 实际 ${scanCalls} 次`);
+    const ma = readFileSync(sa.manifestPath, 'utf8');
+    const mb = readFileSync(sb.manifestPath, 'utf8');
+    assert.ok(ma.includes('bundle_id: com.apple.TextEdit') && !ma.includes('com.apple.Terminal'));
+    assert.ok(mb.includes('bundle_id: com.apple.TextEdit') && !mb.includes('com.apple.Terminal'));
+    await mgrBatch.stopAll();
+    mgrBatch.releaseLock();
+  });
 }
 
 try {

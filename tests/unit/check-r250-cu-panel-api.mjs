@@ -471,7 +471,7 @@ await check('G1', 'GET /grants 形状:布尔开关、前台按当前时间实算
   const sg = [{ sessionId: 'sid-1', sessionTitle: '会话一', items: [{ itemId: 'com.apple.TextEdit', kind: 'app', id: 'com.apple.TextEdit', name: 'TextEdit' }] }];
   const { ctl, st } = makeCtl({ sessionGrants: sg });
   const v = await ctl.getGrants();
-  assert.deepEqual(Object.keys(v).sort(), ['apps', 'browserProfile', 'clipboard', 'foreground', 'grantsPath', 'screenScope', 'sessionGrants']);
+  assert.deepEqual(Object.keys(v).sort(), ['allApps', 'apps', 'browserProfile', 'clipboard', 'foreground', 'grantsPath', 'screenScope', 'sessionGrants']);
   assert.equal(v.screenScope, true);
   assert.equal(v.clipboard, false);
   assert.equal(v.browserProfile, true);
@@ -565,7 +565,7 @@ await check('G6', 'POST /grants 写入 v2:字段与顺序、0600/0700、expiresA
   assert.equal(r3.foreground.granted, true);
   assert.equal(r3.foreground.expiresAt, '2026-12-19T12:05:00.000Z');
   const disk = readJsonSafe(join(CU_DIR, 'grants.json'));
-  assert.deepEqual(Object.keys(disk).sort(), ['apps', 'browserProfile', 'clipboard', 'foreground', 'screenScope', 'version']);
+  assert.deepEqual(Object.keys(disk).sort(), ['allApps', 'apps', 'browserProfile', 'clipboard', 'foreground', 'screenScope', 'version']);
   assert.equal(disk.version, 2);
   assert.equal(disk.clipboard.granted, true);
   assert.equal(disk.browserProfile.granted, true);
@@ -616,7 +616,7 @@ await check('G7', 'v1 首次写回前逐字节备份 grants.v1.bak.json;v2 写�
   assert.equal(disk.version, 2);
   assert.deepEqual(Object.keys(disk.apps), ['com.apple.TextEdit']);
   assert.equal(disk.clipboard.granted, true);
-  assert.deepEqual(Object.keys(disk).sort(), ['apps', 'browserProfile', 'clipboard', 'foreground', 'screenScope', 'version']);
+  assert.deepEqual(Object.keys(disk).sort(), ['allApps', 'apps', 'browserProfile', 'clipboard', 'foreground', 'screenScope', 'version']);
   const bak = readFileSync(join(CU_DIR, 'grants.v1.bak.json'));
   assert.equal(Buffer.compare(bak, original), 0, '备份应与原 v1 逐字节一致');
   assert.equal(fileMode(join(CU_DIR, 'grants.v1.bak.json')), 0o600);
@@ -1088,6 +1088,52 @@ await check('H1', 'HTTP:错误形状 {ok:false,code,error}、状态码、凭证�
     try { srv.closeAllConnections?.(); } catch { /* ignore */ }
     await new Promise((resolve) => { try { srv.close(() => resolve()); } catch { resolve(); } });
     controlMod.setComputerUseControlForTests(null);
+  }
+});
+
+await check('P1', 'Windows pickApp:拒非 .exe / 目录 / 空目标 .lnk / 禁止应用;单飞 409;脚本零双引号;审计日志含完整字段', async () => {
+  let seenScript = '';
+  const mkWinPickCtl = (stdoutValue, { isFile = true, delayMs = 0 } = {}) => controlMod.createComputerUseControl({
+    platform: 'win32',
+    fileExists: () => true,
+    realpath: (p) => p,
+    statSync: () => ({ isFile: () => isFile }),
+    execFile: async (_file, args) => {
+      seenScript = args[args.length - 1];
+      if (delayMs > 0) await sleep(delayMs);
+      return { stdout: stdoutValue, stderr: '' };
+    },
+  });
+
+  // 合法 .exe 普通文件
+  const okRes = await mkWinPickCtl('C:\\Apps\\Demo\\demo.exe\r\n').pickApp();
+  assert.deepEqual(okRes, { ok: true, cancelled: false, bundleId: 'C:\\Apps\\Demo\\demo.exe', name: 'demo', path: 'C:\\Apps\\Demo\\demo.exe' });
+  assert.ok(!seenScript.includes('"'), 'pickApp PS 脚本不得含双引号');
+  assert.ok(seenScript.includes('ReleaseComObject($sc)') && seenScript.includes('ReleaseComObject($sh)'), 'pickApp COM 对象须在 finally 释放');
+
+  // 非 .exe (.txt / .lnk) 拒绝
+  for (const bad of ['C:\\Apps\\readme.txt', 'C:\\Apps\\shortcut.lnk', '__CCGUI_PICK_INVALID_LNK__']) {
+    await assert.rejects(() => mkWinPickCtl(bad).pickApp(), (e) => e.status === 400 && e.code === 'CU_INVALID_ARGUMENT', `应拒 ${bad}`);
+  }
+  // 指向目录 (即使叫 foo.exe) 拒绝
+  await assert.rejects(() => mkWinPickCtl('C:\\Apps\\dir.exe', { isFile: false }).pickApp(),
+    (e) => e.status === 400 && e.code === 'CU_INVALID_ARGUMENT', '目录必须拒绝');
+  // 禁止名单拒绝
+  await assert.rejects(() => mkWinPickCtl('C:\\Windows\\System32\\cmd.exe').pickApp(),
+    (e) => e.status === 403 && e.code === 'CU_APP_FORBIDDEN');
+  // 单飞并发保护 → 409 CU_PICKER_BUSY
+  const busyCtl = mkWinPickCtl('C:\\Apps\\Demo\\demo.exe', { delayMs: 80 });
+  const p1 = busyCtl.pickApp();
+  await assert.rejects(() => busyCtl.pickApp(), (e) => e.status === 409 && e.code === 'CU_PICKER_BUSY');
+  await p1;
+
+  // 审计日志包含 allApps / appsCount / clipboard / browserProfile
+  const beforeLen = auditWarns.length;
+  const { ctl } = makeCtl();
+  await ctl.updateGrants({ allApps: true, clipboard: true, browserProfile: true, apps: [{ bundleId: 'com.apple.TextEdit', name: 'TextEdit' }] }, { credential: TOKEN });
+  const lastLog = auditWarns.slice(beforeLen).find((l) => l.includes('[cu-grants]')) || '';
+  for (const field of ['allApps=%s', 'appsCount=%s', 'clipboard=%s', 'browserProfile=%s', 'grant ok yes - true 1 - true true -']) {
+    assert.ok(lastLog.includes(field), `审计日志缺少 ${field}: ${lastLog}`);
   }
 });
 

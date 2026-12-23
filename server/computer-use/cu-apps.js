@@ -15,7 +15,7 @@ const execFileAsync = promisify(execFile);
 const MAC_APP_MAX = 3000;
 const WIN_APP_MAX = 3000;
 const WIN_APPS_CACHE_TTL_MS = 30_000;
-const WIN_APPS_TIMEOUT_MS = 6000;
+const WIN_APPS_TIMEOUT_MS = 15000;
 const WIN_APPS_MAX_BUFFER = 4 * 1024 * 1024;
 const MAC_SCAN_DEPTH = 4;
 const SKIP_DIRS = new Set(['Contents', 'Resources', 'Frameworks', 'PlugIns', 'Helpers', 'XPCServices', 'MacOS']);
@@ -26,6 +26,7 @@ const MAC_ROOTS = [
 ];
 
 const WIN_SOURCE_PRIORITY = Object.freeze({
+  running: 5,
   startmenu: 4,
   uninstall: 3,
   apppaths: 2,
@@ -60,6 +61,17 @@ const WIN_APPS_PS_SCRIPT = [
   '  $p = Clean-ExePath $rawPath;',
   '  if ($p) { [void]$list.Add([pscustomobject]@{ source = $src; name = $name; path = $p }) }',
   '}',
+  'try {',
+  '  foreach ($proc in (Get-Process | Where-Object { $_.MainWindowHandle -ne 0 })) {',
+  '    if ($list.Count -ge $max) { break }',
+  '    $exe = $null; $dn = $null;',
+  '    try { $exe = $proc.MainModule.FileName } catch {}',
+  '    if (-not $exe) { continue }',
+  '    try { $dn = $proc.MainModule.FileVersionInfo.FileDescription } catch {}',
+  '    if ([string]::IsNullOrWhiteSpace($dn)) { $dn = $proc.ProcessName }',
+  "    Add-Item 'running' ([string]$dn) ([string]$exe);",
+  '  }',
+  '} catch {}',
   'try {',
   '  $roots = @();',
   "  if ($env:ProgramData) { $roots += (Join-Path $env:ProgramData 'Microsoft\\Windows\\Start Menu\\Programs') }",

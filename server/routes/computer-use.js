@@ -101,7 +101,13 @@ router.post('/computer-use/grants', wrap(async (req, res) => {
 }));
 
 router.get('/computer-use/apps', wrap(async (req, res) => {
-  res.json(await getComputerUseControl().listApps());
+  const refresh = req.query.refresh === '1' || req.query.noCache === '1';
+  res.json(await getComputerUseControl().listApps({ refresh }));
+}));
+
+router.post('/computer-use/pick-app', wrap(async (req, res) => {
+  if (tauriGrantDenied(req, res)) return;
+  res.json(await getComputerUseControl().pickApp());
 }));
 
 router.get('/computer-use/app-info', wrap(async (req, res) => {
