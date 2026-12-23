@@ -61,7 +61,7 @@ assert.equal(st().hiddenProjects, null, 't1: 初始必须为 null(水合前=未�
 {
   const sb = readFileSync(new URL('../../client/src/components/UnifiedSidebar.jsx', import.meta.url), 'utf8');
   const hits = sb.match(/st\.hiddenProjects \?\? hiddenRef\.current/g) || [];
-  assert.equal(hits.length, 2, 't4: 侧栏两处(watcher + r27 启动补拉)都必须用 ?? 兜底');
+  assert.equal(hits.length, 3, 't4: 侧栏三处(watcher 主树 + watcher 置顶组 + r27/r302 启动补拉)都必须用 ?? 兜底');
   assert.doesNotMatch(sb, /st\.hiddenProjects \|\| hiddenRef\.current/, 't4: 不得残留 ||(死兜底 bug 形态)');
   const store = readFileSync(new URL('../../client/src/stores/sessionStore.js', import.meta.url), 'utf8');
   assert.match(store, /hiddenProjects: null,/, 't4: store 初始值必须为 null');

@@ -124,7 +124,7 @@ const at = (hay, needle, what) => {
 
 // ── 8. 流式信号是 props 透传,不是 DOM 探测(PLAN §1.4)────────────────────────────
 {
-  assert.ok(/MarkdownRenderer\(\{ content, basePath, dockKeyPrefix, isStreaming = false \}\)/.test(md),
+  assert.ok(/MarkdownRenderer\(\{\s*content, basePath, dockKeyPrefix, isStreaming = false(?:, headingIdPrefix = '')?,?\s*\}\)/.test(md),
     'isStreaming 是 prop,默认 false = 已定稿');
   assert.ok(md.includes('renderCode({ ...props, dockKeyPrefix, isStreaming })'), 'useMemo 覆盖版要把它传下去');
   assert.ok(/\}\), \[basePath, dockKeyPrefix, isStreaming\]\)/.test(md),

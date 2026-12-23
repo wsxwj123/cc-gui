@@ -157,10 +157,14 @@ const EXPECTED = {
   //   ② r299 修复 288px 窄分屏下输入框选择器按钮 SVG 溢出边框,为 PermissionModeSelector(+69 字节)与 EffortSelector(+60 字节)
   //      补齐 min-w-0 / max-w-full / overflow-hidden / shrink-0 / truncate 纯样式类(共 +129 字节):
   //      input-idle 5249→5378、input-streaming 6051→6180;testid / cgui 集合不变,总开关关时不得出现 xs-* / xsession-* 守卫照旧生效。
+  // r302 同步(只读渲染,五个场景 turn-text / turn-tool / tool-group / input-idle / input-streaming 的长度与指纹逐字不变):
+  //   侧栏视图按钮补充 data-testid="sidebar-view-menu-btn" 与筛选状态徽标容器(+648 字节,sidebar 10355→11003、
+  //   sidebar-collapsed 8066→8714,差值完全相等且非置顶态下会话行 0 字节变动;seed 补齐 hiddenProjects:[] 对齐水合后挂载态);
+  //   总开关关时不得出现 xs-* / xsession-* 守卫照旧生效。
   'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'send-btn'], len: 5378, sha: 'fa81beb91774aed4' },
   'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'queue-btn', 'stop-btn'], len: 6180, sha: 'd1cd78944ea447ff' },
-  sidebar: { testids: ['session-actions-btn', 'sidebar-batch-delete-toggle'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 10355, sha: '773ff41bf35ca9e1' },
-  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8066, sha: 'e2fa5ac7427acd12' },
+  sidebar: { testids: ['session-actions-btn', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 11003, sha: 'c46548b16b52fd66' },
+  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8714, sha: '63673b5061292e6e' },
 };
 
 const renderer = await loadRenderer();
@@ -213,6 +217,7 @@ try {
   record('input-streaming', renderInput({ sessionId: SID1, permKey: SID1, isStreaming: true }));
   // ③ 侧栏(待处理条数的宿主):P1 展开、P2 折叠
   seed({
+    hiddenProjects: [],
     projects: [P1, P2],
     sessionsByProject: { [P1.hash]: [sess(SID1, P1.hash, 'R151B 会话一', OLD), sess(SID2, P1.hash, 'R151B 会话二', OLD - 500)], [P2.hash]: [sess(SID3, P2.hash, 'R151B 会话三', OLD - 1000)] },
     expandedProjects: [P1.hash],

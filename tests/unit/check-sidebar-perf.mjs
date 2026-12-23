@@ -33,7 +33,7 @@ const S = (over = {}) => ({ sessionId: 's1', firstPrompt: 'hi', archived: false,
 {
   const store = readFileSync(new URL('../../client/src/stores/sessionStore.js', import.meta.url), 'utf8');
   assert.match(store, /mergeSessionList\(prev, list\)/, 't2: store 用合并函数');
-  assert.match(store, /if \(merged === prev\) return s;/, 't2: 零变化跳过 set(哨兵锚)');
+  assert.match(store, /if \(merged === prev && nextPinnedMeta === s\.pinnedSessionMeta && nextProjects === s\.projects\) return s;/, 't2: 零变化跳过 set(哨兵锚)');
   const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
   assert.match(app, /export const SessionItem = React\.memo\(function SessionItem/, 't2: SessionItem memo 化');
   const sb = readFileSync(new URL('../../client/src/components/UnifiedSidebar.jsx', import.meta.url), 'utf8');

@@ -149,15 +149,15 @@ const stripComments = (t) => t.replace(/^\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*
   // 不再是全局单值 sessionsAccessCanOpenSettings(已随旧字段一并退役)。
   assert.ok(!/st\.sessionsAccessCanOpenSettings/.test(src),
     '接线:旧全局平台位 sessionsAccessCanOpenSettings 的引用必须清零');
-  assert.match(src, /errByProject\[hash\]\)/,
+  assert.match(src, /errByProject\[hash\](?:,|\))/,
     '接线:分组空态按当前渲染组 hash 读错误态(A 的错误不染红 B)');
   assert.match(src, /flatAccessEntry/,
     '接线:平铺空态取可见项目里第一条拒访错误(无单一项目语境)');
   const btnAt = src.indexOf('showAccessSettingsButton({');
   assert.match(src.slice(btnAt, btnAt + 600), /fetch\('\/api\/system\/open-fda-settings', \{ method: 'POST' \}\)/,
     '接线:按钮点了要真调既有的一键打开端点(App.jsx/SettingsPanel 三处同一个)');
-  const uses = [...src.matchAll(/\{emptyHint\(/g)].length;
-  assert.equal(uses, 2, `空态共用一处判定:平铺与分组两处都要调 emptyHint(现有 ${uses} 处)`);
+  const uses = [...src.matchAll(/emptyHint\(/g)].length;
+  assert.ok(uses >= 3, `空态共用一处判定:平铺、分组与置顶工作区都要调 emptyHint(现有 ${uses} 处)`);
   assert.ok(!/\{q \? '没有匹配的会话' : '暂无会话'\}/.test(src),
     '平铺空态不许再自己硬编三元(那条路径读不到 accessError)');
 }

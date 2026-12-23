@@ -281,7 +281,7 @@ routes['GET /api/xsession/messages'] = (u) => ({ status: 200, body: { messages: 
   const pp = await import('../../client/src/utils/projectPanel.js');
   const { readFileSync } = await import('node:fs');
   const SB = readFileSync(new URL('../../client/src/components/UnifiedSidebar.jsx', import.meta.url), 'utf8');
-  assert.ok(SB.includes("composePanelProjects({ projects, hidden, showWorktrees: showWorktreeProjects, query: '', panes, pinned: pinnedProjSet })"), '分组模式:登记的集合与项目行同一套函数');
+  assert.ok(SB.includes("composePanelProjects({ projects, hidden, showWorktrees: showWorktreeProjects, query: '', panes, pinned: EMPTY_SET })"), '分组模式:登记的集合与项目行同一套函数');
   assert.ok(SB.includes('setSidebarShownProjects(shownProjectHashes)') && SB.includes('return () => setSidebarShownProjects(null)'), '侧栏卸载时撤回登记(= 不标注)');
   const DLG = readFileSync(new URL('../../client/src/components/XsForwardDialog.jsx', import.meta.url), 'utf8');
   const hm = /const projHidden = (.+);\n/.exec(DLG);

@@ -21,7 +21,7 @@ const prefs = readFileSync(new URL('../../server/routes/prefs.js', import.meta.u
 // ① 双轨合一:本地 hidden 经 effect 镜像 store.hiddenProjects(store 为准)
 assert.match(sidebar, /const storeHiddenProjects = useStore\(\(s\) => s\.hiddenProjects\);?/,
   '侧栏必须订阅 store.hiddenProjects');
-assert.match(sidebar, /if \(storeHiddenProjects != null\) setHidden\(new Set\(storeHiddenProjects\)\);?/,
+assert.match(sidebar, /if \(storeHiddenProjects != null\)\s*\{?\s*\n?\s*setHidden\(new Set\(storeHiddenProjects\)\);?/,
   '本地 hidden 必须跟随 store.hiddenProjects(水合后),否则对端隐藏不达视图');
 
 // ② toggleHidden 以 store 为基 + 反写 store

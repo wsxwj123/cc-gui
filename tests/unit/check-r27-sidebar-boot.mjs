@@ -13,7 +13,7 @@ const src = readFileSync(new URL('../../client/src/components/UnifiedSidebar.jsx
 // t1 启动补拉接线:projects 就绪后对所有已展开未拉取的可见组补一脚(与 toggleProject 同一动作)
 {
   assert.match(src, /启动补拉/, 't1: 启动补拉 effect 存在(注释锚)');
-  assert.match(src, /if \(!projects\.length\) return;\s*\n\s*const st = useStore\.getState\(\);\s*\n\s*for \(const h of watcherRefreshTargets\(st\.expandedProjects/, 't1: 遍历 expandedProjects 经 watcherRefreshTargets(与 watcher 同口径跳过 hidden)');
+  assert.match(src, /if \(!projects\.length\) return;\s*\n\s*const st = useStore\.getState\(\);\s*\n\s*const curHidden = st\.hiddenProjects \?\? hiddenRef\.current;\s*\n\s*const toFetch = new Set\(\[\s*\n\s*\.\.\.watcherRefreshTargets\(st\.expandedProjects, curHidden\)/, 't1: 遍历 expandedProjects 经 watcherRefreshTargets(与 watcher 同口径跳过 hidden)');
   assert.match(src, /if \(!st\.sessionsByProject\[h\]\) st\.fetchSessionsForPanel\(h\);\s*\n\s*}\s*\n\s*}, \[projects\]\)/, 't1: 幂等补拉且 deps=[projects]');
   // 与 toggleProject 同动作对照。r29 起 toggleProject 是【展开即 stale 刷新】
   // (不再只未缓存才拉 —— 打包版无 watcher,缓存可能是新会话诞生前的旧列表,
@@ -25,7 +25,7 @@ const src = readFileSync(new URL('../../client/src/components/UnifiedSidebar.jsx
 // t2 isSelected 恒真加固:先判 sessionId 非空再比对(封死 undefined===undefined 路径)
 {
   const n = (src.match(/isSelected=\{!!session\.sessionId && focusSession\?\.sessionId === session\.sessionId\}/g) || []).length;
-  assert.equal(n, 2, 't2: 两处 isSelected 都带非空守卫(分组+平铺)');
+  assert.equal(n, 4, 't2: 四处 isSelected 都带非空守卫(分组+平铺+置顶会话+置顶工作区子会话)');
   assert.doesNotMatch(src, /isSelected=\{focusSession\?\.sessionId/, 't2: 裸等式清零');
 }
 
