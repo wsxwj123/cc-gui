@@ -1945,3 +1945,52 @@ test('17. 代码重要-4: Windows \\\\?\\ 长路径前缀三处统一剥离（no
     await pretrustInProcess(WORK_DIR);
   }
 });
+
+test('18. Windows 网络共享路径（UNC / //host / \\\\?\\UNC）绝不调用 realpathFn', async () => {
+  const realpathCalls = [];
+  const spyRealpath = async (p) => {
+    realpathCalls.push(String(p));
+    return String(p);
+  };
+
+  // 1. sameWorktreePath 命中任一侧 Windows 网络共享形态时必须 0 次调用 realpathFn 并返 false
+  assert.equal(
+    await wtOps.sameWorktreePath('D:\\Repo\\wt', '//attacker/share/x', { platform: 'win32', realpathFn: spyRealpath }),
+    false,
+  );
+  assert.equal(
+    await wtOps.sameWorktreePath('\\\\?\\UNC\\attacker\\share\\x', 'D:\\Repo\\wt', { platform: 'win32', realpathFn: spyRealpath }),
+    false,
+  );
+  assert.equal(
+    await wtOps.sameWorktreePath('\\\\attacker\\share\\a', 'D:\\Repo\\wt', { platform: 'win32', realpathFn: spyRealpath }),
+    false,
+  );
+  assert.equal(realpathCalls.length, 0, `sameWorktreePath 对网络路径调用了 realpathFn: ${JSON.stringify(realpathCalls)}`);
+
+  // 2. isManagedWorktreeTrustedForInternal 条件 3 遍历 trees 时，遇到网络共享路径必须跳过，0 次调用 realpathFn
+  const netRealpathHits = [];
+  const res = await trust.isManagedWorktreeTrustedForInternal({
+    mainCwd: 'D:\\WinRepo',
+    wtPath: 'D:\\WinRepo-worktrees\\auto-win2',
+    platform: 'win32',
+    home: 'C:\\Users\\Alice',
+    findGitRootFn: async () => 'D:\\WinRepo',
+    realpathFn: async (p) => {
+      const s = String(p);
+      if (/attacker|unc/i.test(s)) netRealpathHits.push(s);
+      return s;
+    },
+    statFn: async () => ({ isDirectory: () => true }),
+    checkPathFn: async () => ({ ok: false, code: 'OUTSIDE' }),
+    listWorktreesFn: async () => [
+      { path: 'D:\\WinRepo', isMain: true, prunable: false },
+      { path: '//attacker/share/x', isMain: false, prunable: false },
+      { path: '\\\\?\\UNC\\attacker\\share\\x', isMain: false, prunable: false },
+      { path: 'D:\\WinRepo-worktrees\\auto-win2', isMain: false, prunable: false },
+    ],
+    trustGateFn: async () => null,
+  });
+  assert.equal(res.trusted, true);
+  assert.equal(netRealpathHits.length, 0, `isManagedWorktreeTrustedForInternal 对网络路径调用了 realpathFn: ${JSON.stringify(netRealpathHits)}`);
+});

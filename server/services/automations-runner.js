@@ -763,6 +763,19 @@ async function runPipeline(ctx) {
         wtBranch = created.branch;
         baseHead = created.baseHead;
         projectHash = created.projectHash;
+        if (task.sessionMode === 'reuse' && !isTaskDeleted(ctx.taskId)) {
+          try {
+            await deps.mutateTasksState((state) => {
+              if (isTaskDeleted(ctx.taskId)) return { changed: false };
+              const t = state.tasks.find((item) => item.id === ctx.taskId);
+              if (!t || t.sessionMode !== 'reuse' || t.executionEnv !== 'worktree') return { changed: false };
+              t.managedWorktreePath = wtPath;
+              t.managedWorktreeBranch = wtBranch;
+              t.managedWorktreeBaseHead = isValidCommitSha(baseHead) ? baseHead : null;
+              return { changed: true };
+            });
+          } catch {}
+        }
       }
 
       ctx.effectiveCwd = wtPath;

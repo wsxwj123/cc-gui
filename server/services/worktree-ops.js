@@ -3,7 +3,7 @@
 import path, { join, dirname, basename, resolve as pathResolve } from 'node:path';
 import { mkdir, stat, lstat, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isPathInside, resolveProjectDirName, stripWin32LongPrefix } from '../utils/safe-path.js';
+import { isPathInside, resolveProjectDirName, stripWin32LongPrefix, isWindowsNetworkPath } from '../utils/safe-path.js';
 import { gitIn } from './launch-gate.js';
 
 export const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
@@ -21,14 +21,23 @@ export function normPath(p, platform = process.platform) {
   return path.posix.resolve(raw.replace(/\\/g, '/'));
 }
 
+function isUnsafeWinNetworkPath(p, platform) {
+  if (platform !== 'win32' || typeof p !== 'string') return false;
+  const stripped = stripWin32LongPrefix(p);
+  if (isWindowsNetworkPath(stripped, platform)) return true;
+  return /^\\\\\?\\/i.test(p) && !/^[A-Za-z]:[\\/]/.test(stripped);
+}
+
 /**
  * 跨平台工作树路径等价判定：先比词法 normPath，不等时对双方做 realpath 后二次比对。
+ * Windows 网络共享/设备形态绝不调用 realpathFn（防止触发外连与凭据泄露），直接返回 false。
  */
 export async function sameWorktreePath(a, b, { platform = process.platform, realpathFn = realpath } = {}) {
   const na = normPath(a, platform);
   const nb = normPath(b, platform);
   if (!na || !nb) return false;
   if (na === nb) return true;
+  if (isUnsafeWinNetworkPath(a, platform) || isUnsafeWinNetworkPath(b, platform)) return false;
   let ra = a;
   let rb = b;
   try { ra = await realpathFn(a); } catch {}

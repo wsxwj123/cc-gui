@@ -329,6 +329,12 @@ export async function isManagedWorktreeTrustedForInternal({
   let registered = false;
   for (const t of Array.isArray(trees) ? trees : []) {
     if (!t || t.prunable || typeof t.path !== 'string') continue;
+    if (platform === 'win32') {
+      const strippedEntry = stripWin32LongPrefix(t.path);
+      if (isWindowsNetworkPath(strippedEntry, platform) || (/^\\\\\?\\/i.test(t.path) && !/^[A-Za-z]:[\\/]/.test(strippedEntry))) {
+        continue;
+      }
+    }
     let entryNorm = norm(t.path);
     if (entryNorm !== normWtReal) {
       try { entryNorm = norm(cleanReal(await realpathFn(t.path))); } catch {}
