@@ -1647,6 +1647,8 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
             <>
               {!budget.expanded && !budget.rightOverlay && (
                 <Splitter
+                  testId="right-panel-resizer"
+                  ariaLabel="调节功能面板宽度"
                   onMouseDown={onRightDrag}
                   onDoubleClick={resetRightPanelWidth}
                   axis="x"
@@ -1668,12 +1670,14 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                   budget.expanded
                     ? 'flex min-w-0 min-h-0 overflow-hidden'
                     : budget.rightOverlay
-                      ? 'flex min-h-0 overflow-hidden shadow-popover bg-canvas'
+                      ? 'flex min-h-0 shadow-popover bg-canvas'
                       : 'shrink-0 flex min-h-0 overflow-hidden'
                 }
               >
                 {budget.rightOverlay && !budget.expanded && (
                   <Splitter
+                    testId="right-panel-resizer"
+                    ariaLabel="调节功能面板宽度"
                     onMouseDown={onRightDrag}
                     onDoubleClick={resetRightPanelWidth}
                     axis="x"
@@ -3996,9 +4000,9 @@ function SessionHeaderMore({ children, forceOpenSignal = 0 }) {
   );
 }
 
-// ─── r303 会话头「制品」入口按钮与核心制品数角标 ─────────────────────────
+// ─── r303 / r306 会话头「制品」入口按钮与制品数角标 ───────────────────────
 // 独立组件隔离角标刷新重渲染，避免牵动 SessionDetail；仅按会话切换及完成事件
-// 轻量拉取 includeCode=0 核心制品总数，零高频轮询。
+// 轻量拉取会话制品总数，零高频轮询。
 const SessionArtifactsButton = React.memo(function SessionArtifactsButton({
   sessionId,
   projectHash,
@@ -4051,7 +4055,7 @@ const SessionArtifactsButton = React.memo(function SessionArtifactsButton({
     }
     const ctrl = new AbortController();
     fetch(
-      `/api/sessions/${encodeURIComponent(sessionId)}/artifacts?projectHash=${encodeURIComponent(projectHash)}&includeCode=0`,
+      `/api/sessions/${encodeURIComponent(sessionId)}/artifacts?projectHash=${encodeURIComponent(projectHash)}`,
       { signal: ctrl.signal },
     )
       .then((r) => (r.ok ? r.json() : null))
@@ -16648,7 +16652,7 @@ export default function App() {
           className="absolute top-0 bottom-0 z-[200] flex items-center justify-center pointer-events-none"
           style={{ left: 'var(--content-left, 0px)', width: 'var(--content-w, 100%)' }}
         >
-          <div className="glass-popover w-[420px] max-w-[calc(var(--app-w,100vw)-1.5rem)] rounded-panel shadow-popover animate-glass-rise overflow-hidden pointer-events-auto">
+          <div className="glass-popover w-[420px] max-w-[calc(100%-1.5rem)] rounded-panel shadow-popover animate-glass-rise overflow-hidden pointer-events-auto">
             <div className="px-5 py-4 flex items-start gap-3">
               <div className="w-9 h-9 rounded-lg bg-amber-100 flex items-center justify-center shrink-0 text-amber-600"><Sparkles size={18} /></div>
               <div className="flex-1 min-w-0">

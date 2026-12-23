@@ -2045,23 +2045,23 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   width: 2px;
   left: 2.5px;
 }
-/* r286: 浮动覆盖态左侧边缘调宽分隔条（位于 right-panel-shell 内部左缘，承担唯一 1px 视觉线，不叠双线） */
+/* r286 / r306: 浮动覆盖态左侧边缘调宽分隔条（位于 right-panel-shell 左缘骑跨内外各 4px 共 8px 热区，居中 1px 视觉线不叠双线） */
 .cgui-resizer.cgui-resizer-overlay {
   position: absolute;
-  left: 0;
+  left: -4px;
   top: 0;
   bottom: 0;
-  width: 7px;
+  width: 8px;
   margin-left: 0;
   margin-right: 0;
   z-index: 35;
 }
 .cgui-resizer.cgui-resizer-overlay::after {
-  left: 0;
+  left: 3.5px;
 }
 .cgui-resizer.cgui-resizer-overlay:hover::after,
 .cgui-resizer.cgui-resizer-overlay.dragging::after {
-  left: 0;
+  left: 3px;
   width: 2px;
 }
 .cgui-resizer-y {

@@ -17,7 +17,9 @@ import {
   getSessionArtifactVersion,
   hasHighRiskHiddenDirSegment,
   isProtectedArtifactPath,
+  isUnderConfigDir,
   listSessionArtifacts,
+  resolveEffConfigDir,
 } from '../services/session-artifacts.js';
 import {
   hasUnsafeDotSegments,
@@ -110,29 +112,36 @@ export function createArtifactsRouter({
   realpathOf = realpathPromise,
   realpathTimeoutMs = PATH_GATE_TIMEOUT_MS,
   getHome = homedir,
+  getConfigDir = null,
 } = {}) {
   const router = Router();
+  const resolveConfigDir = (home) => {
+    if (typeof getConfigDir === 'function') {
+      const injected = getConfigDir(home);
+      if (typeof injected === 'string' && injected.trim()) return injected.trim();
+    }
+    return resolveEffConfigDir(home, null, getHome === homedir ? undefined : home);
+  };
 
-  // 1.1 GET /api/sessions/:sessionId/artifacts?projectHash=...&includeCode=0|1
+  // 1.1 GET /api/sessions/:sessionId/artifacts?projectHash=...
   router.get('/sessions/:sessionId/artifacts', async (req, res) => {
-    const { projectHash, includeCode } = req.query;
+    const { projectHash } = req.query;
     if (typeof projectHash !== 'string' || !projectHash) {
       return res.status(400).json({ ok: false, code: 'ARTIFACT_INVALID_PARAM', error: '缺少必填参数 projectHash' });
-    }
-    if (includeCode !== undefined && includeCode !== '0' && includeCode !== '1') {
-      return res.status(400).json({ ok: false, code: 'ARTIFACT_INVALID_PARAM', error: 'includeCode 仅允许 0 或 1' });
     }
 
     const ac = new AbortController();
     const onClose = () => { if (!res.writableEnded) ac.abort(); };
     res.on('close', onClose);
     try {
+      const home = getHome();
+      const configDir = resolveConfigDir(home);
       const data = await listSessionArtifacts({
         sessionId: req.params.sessionId,
         projectHash,
-        includeCode: includeCode === '1',
         signal: ac.signal,
-        home: getHome(),
+        home,
+        configDir,
       });
       res.json(data);
     } catch (err) {
@@ -157,13 +166,16 @@ export function createArtifactsRouter({
     const onClose = () => { if (!res.writableEnded) ac.abort(); };
     res.on('close', onClose);
     try {
+      const home = getHome();
+      const configDir = resolveConfigDir(home);
       const data = await getSessionArtifactVersion({
         sessionId: req.params.sessionId,
         projectHash,
         artifactId: req.params.artifactId,
         version,
         signal: ac.signal,
-        home: getHome(),
+        home,
+        configDir,
       });
       res.json(data);
     } catch (err) {
@@ -189,6 +201,8 @@ export function createArtifactsRouter({
     const onClose = () => { if (!res.writableEnded) ac.abort(); };
     res.on('close', onClose);
     try {
+      const home = getHome();
+      const configDir = resolveConfigDir(home);
       const data = await getSessionArtifactDiff({
         sessionId: req.params.sessionId,
         projectHash,
@@ -196,7 +210,8 @@ export function createArtifactsRouter({
         fromVersion,
         toVersion,
         signal: ac.signal,
-        home: getHome(),
+        home,
+        configDir,
       });
       res.json(data);
     } catch (err) {
@@ -231,7 +246,12 @@ export function createArtifactsRouter({
     }
 
     const home = getHome();
-    await ensureHomeRealCached(home);
+    const configDir = resolveConfigDir(home);
+    await ensureHomeRealCached(home, configDir);
+    const liveCfgOutcome = configDir && isAbsolute(configDir)
+      ? await realpathOutcome(configDir, { timeoutMs: PATH_GATE_TIMEOUT_MS, realpathOf: realpathPromise, stuckKind: 'probe' })
+      : { real: null };
+    const extraConfigDirReal = liveCfgOutcome?.real || null;
     const hasTargetPath = typeof targetPath === 'string' && targetPath.length > 0;
     let finalTarget;
     let finalRealTarget;
@@ -275,8 +295,12 @@ export function createArtifactsRouter({
         }
         finalTarget = join(rawParentDir, finalBase);
 
-        // 对字面路径先拦截高危隐藏目录子树与受保护凭据
-        if (hasHighRiskHiddenDirSegment(finalTarget) || isProtectedArtifactPath(finalTarget, null, { home })) {
+        // 对字面路径先拦截高危隐藏目录子树、自定义配置目录与受保护凭据
+        if (
+          hasHighRiskHiddenDirSegment(finalTarget)
+          || isUnderConfigDir(finalTarget, { home, configDir, extraConfigDirReal })
+          || isProtectedArtifactPath(finalTarget, null, { home })
+        ) {
           return res.status(403).json({ ok: false, code: 'ARTIFACT_EXPORT_FORBIDDEN', error: '禁止导出到受保护或高危配置目录' });
         }
 
@@ -361,10 +385,12 @@ export function createArtifactsRouter({
         }
       }
 
-      // 全来源对最终字面路径与真实路径同时复核高危隐藏目录子树与受保护凭据
+      // 全来源对最终字面路径与真实路径同时复核高危隐藏目录子树、自定义配置目录与受保护凭据
       if (
         hasHighRiskHiddenDirSegment(finalTarget)
         || hasHighRiskHiddenDirSegment(finalRealTarget)
+        || isUnderConfigDir(finalTarget, { home, configDir, extraConfigDirReal })
+        || isUnderConfigDir(finalRealTarget, { home, configDir, extraConfigDirReal })
         || isProtectedArtifactPath(finalTarget, finalRealTarget, { home })
       ) {
         return res.status(403).json({ ok: false, code: 'ARTIFACT_EXPORT_FORBIDDEN', error: '目标路径受安全策略保护，禁止导出覆盖' });

@@ -1,7 +1,7 @@
 // r303: 会话专属 Artifacts 聚合引擎（后端权威聚合 + 三层确定性快照重建 + 安全 403 闭环 + 双约束 UTF-16 LRU）。
 // 设计依据：.devflow/r303-artifacts-drawer-PLAN.md §2、§8 与 .devflow/r303-artifacts-drawer-INTERFACE.md §1。
 import { constants as fsConstants } from 'node:fs';
-import { lstat, readdir, readlink, stat } from 'node:fs/promises';
+import { lstat, open, readdir, readlink, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { RUNTIME_DIR } from '../computer-use/cu-common.js';
@@ -10,6 +10,7 @@ import {
   contentHashOf,
   extractPreviewFences,
   fileArtifactId,
+  hasUnsafeDotSegments,
   hasWindowsReservedOrAds,
   isValidArtifactId,
   normalizeArtifactPathKey,
@@ -98,126 +99,50 @@ const SENSITIVE_BASENAMES = new Set([
 ]);
 const SENSITIVE_EXTS = new Set(['.pem', '.key', '.p12', '.pfx']);
 
-// 锁文件与二进制扩展名（不纳入制品）
-const LOCK_FILES = new Set([
-  'package-lock.json',
-  'yarn.lock',
-  'pnpm-lock.yaml',
-  'cargo.lock',
-  'composer.lock',
-  'poetry.lock',
-  'gemfile.lock',
-  'uv.lock',
-  'bun.lockb',
-]);
-
-const BINARY_EXTS = new Set([
-  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.icns', '.tif', '.tiff', '.avif', '.heic',
-  '.mp3', '.wav', '.ogg', '.m4a', '.flac',
-  '.mp4', '.webm', '.mov', '.avi', '.mkv',
-  '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
-  '.zip', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.7z', '.rar',
-  '.wasm', '.exe', '.dll', '.so', '.dylib', '.bin', '.dat', '.db', '.sqlite', '.sqlite3',
-  '.ttf', '.otf', '.woff', '.woff2', '.eot',
-  '.pyc', '.class', '.o', '.a', '.obj', '.dmg', '.pkg', '.iso',
-]);
-
-// 受支持的文本制品扩展名映射
-const ARTIFACT_FILE_KINDS = new Map([
+// r306: 本会话首次成功 Write 新建的 8 种交付文件扩展名白名单
+export const DELIVERABLE_FILE_KINDS = new Map([
   // document
   ['.md', { category: 'document', renderKind: 'markdown', language: 'markdown' }],
   ['.mdx', { category: 'document', renderKind: 'markdown', language: 'markdown' }],
   ['.markdown', { category: 'document', renderKind: 'markdown', language: 'markdown' }],
-  ['.txt', { category: 'document', renderKind: 'text', language: 'text' }],
   // preview
   ['.html', { category: 'preview', renderKind: 'html', language: 'html' }],
   ['.htm', { category: 'preview', renderKind: 'html', language: 'html' }],
   ['.svg', { category: 'preview', renderKind: 'svg', language: 'svg' }],
   ['.mmd', { category: 'preview', renderKind: 'mermaid', language: 'mermaid' }],
   ['.mermaid', { category: 'preview', renderKind: 'mermaid', language: 'mermaid' }],
-  ['.jsx', { category: 'preview', renderKind: 'jsx', language: 'jsx' }],
-  ['.tsx', { category: 'preview', renderKind: 'tsx', language: 'tsx' }],
-  // code
-  ['.js', { category: 'code', renderKind: 'code', language: 'javascript' }],
-  ['.mjs', { category: 'code', renderKind: 'code', language: 'javascript' }],
-  ['.cjs', { category: 'code', renderKind: 'code', language: 'javascript' }],
-  ['.ts', { category: 'code', renderKind: 'code', language: 'typescript' }],
-  ['.mts', { category: 'code', renderKind: 'code', language: 'typescript' }],
-  ['.cts', { category: 'code', renderKind: 'code', language: 'typescript' }],
-  ['.css', { category: 'code', renderKind: 'code', language: 'css' }],
-  ['.scss', { category: 'code', renderKind: 'code', language: 'scss' }],
-  ['.less', { category: 'code', renderKind: 'code', language: 'less' }],
-  ['.json', { category: 'code', renderKind: 'code', language: 'json' }],
-  ['.jsonc', { category: 'code', renderKind: 'code', language: 'json' }],
-  ['.jsonl', { category: 'code', renderKind: 'code', language: 'json' }],
-  ['.yaml', { category: 'code', renderKind: 'code', language: 'yaml' }],
-  ['.yml', { category: 'code', renderKind: 'code', language: 'yaml' }],
-  ['.toml', { category: 'code', renderKind: 'code', language: 'toml' }],
-  ['.xml', { category: 'code', renderKind: 'code', language: 'xml' }],
-  ['.ini', { category: 'code', renderKind: 'code', language: 'ini' }],
-  ['.conf', { category: 'code', renderKind: 'code', language: 'text' }],
-  ['.cfg', { category: 'code', renderKind: 'code', language: 'text' }],
-  ['.sql', { category: 'code', renderKind: 'code', language: 'sql' }],
-  ['.graphql', { category: 'code', renderKind: 'code', language: 'graphql' }],
-  ['.gql', { category: 'code', renderKind: 'code', language: 'graphql' }],
-  ['.sh', { category: 'code', renderKind: 'code', language: 'bash' }],
-  ['.bash', { category: 'code', renderKind: 'code', language: 'bash' }],
-  ['.zsh', { category: 'code', renderKind: 'code', language: 'bash' }],
-  ['.fish', { category: 'code', renderKind: 'code', language: 'bash' }],
-  ['.ps1', { category: 'code', renderKind: 'code', language: 'powershell' }],
-  ['.bat', { category: 'code', renderKind: 'code', language: 'batch' }],
-  ['.cmd', { category: 'code', renderKind: 'code', language: 'batch' }],
-  ['.py', { category: 'code', renderKind: 'code', language: 'python' }],
-  ['.pyi', { category: 'code', renderKind: 'code', language: 'python' }],
-  ['.rb', { category: 'code', renderKind: 'code', language: 'ruby' }],
-  ['.php', { category: 'code', renderKind: 'code', language: 'php' }],
-  ['.go', { category: 'code', renderKind: 'code', language: 'go' }],
-  ['.rs', { category: 'code', renderKind: 'code', language: 'rust' }],
-  ['.java', { category: 'code', renderKind: 'code', language: 'java' }],
-  ['.kt', { category: 'code', renderKind: 'code', language: 'kotlin' }],
-  ['.kts', { category: 'code', renderKind: 'code', language: 'kotlin' }],
-  ['.scala', { category: 'code', renderKind: 'code', language: 'scala' }],
-  ['.swift', { category: 'code', renderKind: 'code', language: 'swift' }],
-  ['.c', { category: 'code', renderKind: 'code', language: 'c' }],
-  ['.h', { category: 'code', renderKind: 'code', language: 'c' }],
-  ['.cpp', { category: 'code', renderKind: 'code', language: 'cpp' }],
-  ['.cc', { category: 'code', renderKind: 'code', language: 'cpp' }],
-  ['.cxx', { category: 'code', renderKind: 'code', language: 'cpp' }],
-  ['.hpp', { category: 'code', renderKind: 'code', language: 'cpp' }],
-  ['.cs', { category: 'code', renderKind: 'code', language: 'csharp' }],
-  ['.vue', { category: 'code', renderKind: 'code', language: 'vue' }],
-  ['.svelte', { category: 'code', renderKind: 'code', language: 'svelte' }],
-  ['.astro', { category: 'code', renderKind: 'code', language: 'astro' }],
-  ['.r', { category: 'code', renderKind: 'code', language: 'r' }],
-  ['.lua', { category: 'code', renderKind: 'code', language: 'lua' }],
-  ['.dart', { category: 'code', renderKind: 'code', language: 'dart' }],
-  ['.ex', { category: 'code', renderKind: 'code', language: 'elixir' }],
-  ['.exs', { category: 'code', renderKind: 'code', language: 'elixir' }],
-  ['.erl', { category: 'code', renderKind: 'code', language: 'erlang' }],
-  ['.hs', { category: 'code', renderKind: 'code', language: 'haskell' }],
-  ['.zig', { category: 'code', renderKind: 'code', language: 'zig' }],
-  ['.proto', { category: 'code', renderKind: 'code', language: 'protobuf' }],
-  ['.tf', { category: 'code', renderKind: 'code', language: 'hcl' }],
-  ['.hcl', { category: 'code', renderKind: 'code', language: 'hcl' }],
-  ['.cmake', { category: 'code', renderKind: 'code', language: 'cmake' }],
-  ['.dockerfile', { category: 'code', renderKind: 'code', language: 'dockerfile' }],
-  ['.makefile', { category: 'code', renderKind: 'code', language: 'makefile' }],
-  ['.csv', { category: 'code', renderKind: 'code', language: 'csv' }],
-  ['.tsv', { category: 'code', renderKind: 'code', language: 'tsv' }],
-  ['.diff', { category: 'code', renderKind: 'code', language: 'diff' }],
-  ['.patch', { category: 'code', renderKind: 'code', language: 'diff' }],
-  ['.log', { category: 'code', renderKind: 'code', language: 'text' }],
 ]);
 
-const SPECIAL_CODE_FILENAMES = new Map([
-  ['makefile', { category: 'code', renderKind: 'code', language: 'makefile' }],
-  ['dockerfile', { category: 'code', renderKind: 'code', language: 'dockerfile' }],
-  ['jenkinsfile', { category: 'code', renderKind: 'code', language: 'groovy' }],
-  ['gemfile', { category: 'code', renderKind: 'code', language: 'ruby' }],
-  ['rakefile', { category: 'code', renderKind: 'code', language: 'ruby' }],
-  ['justfile', { category: 'code', renderKind: 'code', language: 'makefile' }],
-  ['procfile', { category: 'code', renderKind: 'code', language: 'text' }],
-]);
+const MARKDOWN_EXTS = Object.freeze(new Set(['.md', '.mdx', '.markdown']));
+
+// 分层项目元文件黑名单（大小写不敏感，仅针对 .md/.mdx/.markdown 剥离末后缀的 stem）
+// 全目录排除（任意层级均不收录）
+const ANYWHERE_META_STEMS = Object.freeze(new Set([
+  'readme',
+  'changelog',
+  'claude',
+  'claude.local',
+  'learnings',
+  'skill',
+]));
+
+// 仅工作区根目录排除（子目录如 docs/security.md、reports/project.md 正常收录）
+const ROOT_ONLY_META_STEMS = Object.freeze(new Set([
+  'project',
+  'security',
+  'memory',
+  'agents',
+  'contributing',
+  'code_of_conduct',
+  'license',
+]));
+
+// 工程维护目录与高危隐藏目录黑名单（小写比对）
+const EXCLUDED_MAINTENANCE_DIRS = Object.freeze(new Set([
+  '.devflow', '.github', '.gitlab', '.git', '.vscode', '.idea', '.cursor', '.codex',
+  'node_modules', 'dist', 'build', 'coverage', 'tests', 'test', '__tests__', 'vendor', 'target',
+  '.claude', '.claude-gui', '.ssh', '.gnupg', '.aws', '.config',
+]));
 
 const FENCE_SUBTITLE_MAP = Object.freeze({
   html: 'HTML 预览',
@@ -236,61 +161,146 @@ export class ArtifactServiceError extends Error {
   }
 }
 
-// ── 安全判定函数 ──────────────────────────────────────────────────────────────────
+// ── 统一跨平台路径归一化与安全判定函数 ──────────────────────────────────────────────
+
+function normalizePlatformPath(rawPath, { caseInsensitive = false } = {}) {
+  const key = normalizeArtifactPathKey(rawPath);
+  if (!key) return null;
+  return caseInsensitive ? key.toLowerCase() : key;
+}
 
 function normalizeLowerSlash(raw) {
-  const key = normalizeArtifactPathKey(raw);
-  return key ? key.toLowerCase() : null;
+  return normalizePlatformPath(raw, { caseInsensitive: true });
+}
+
+function expandMacAliases(normPath) {
+  if (!normPath) return [];
+  const out = [normPath];
+  const add = (p) => { if (p && !out.includes(p)) out.push(p); };
+  const low = normPath.toLowerCase();
+  if (low.startsWith('/private/var/') || low === '/private/var') {
+    add(normPath.slice('/private'.length));
+  } else if (low.startsWith('/var/') || low === '/var') {
+    add(`/private${normPath}`);
+  } else if (low.startsWith('/private/tmp/') || low === '/private/tmp') {
+    add(normPath.slice('/private'.length));
+  } else if (low.startsWith('/tmp/') || low === '/tmp') {
+    add(`/private${normPath}`);
+  }
+  return out;
+}
+
+function isUnderDirWithBoundary(targetNorm, dirNorm) {
+  if (!targetNorm || !dirNorm) return false;
+  if (targetNorm === dirNorm) return true;
+  const prefix = dirNorm.endsWith('/') ? dirNorm : `${dirNorm}/`;
+  return targetNorm.startsWith(prefix);
+}
+
+function sameAnchorPath(a, b, { platform = process.platform } = {}) {
+  const ci = platform !== 'linux';
+  const na = normalizePlatformPath(a, { caseInsensitive: ci });
+  const nb = normalizePlatformPath(b, { caseInsensitive: ci });
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  if (platform === 'darwin') {
+    return expandMacAliases(na).includes(nb);
+  }
+  return false;
+}
+
+function extractRelativeSegments(targetPath, baseDir, { caseInsensitive = true } = {}) {
+  const tNorm = normalizePlatformPath(targetPath, { caseInsensitive });
+  const bNorm = normalizePlatformPath(baseDir, { caseInsensitive });
+  if (!tNorm || !bNorm) return null;
+  const tList = expandMacAliases(tNorm);
+  const bList = expandMacAliases(bNorm);
+  for (const tc of tList) {
+    for (const bc of bList) {
+      if (isUnderDirWithBoundary(tc, bc)) {
+        if (tc === bc) return [];
+        const prefix = bc.endsWith('/') ? bc : `${bc}/`;
+        return tc.slice(prefix.length).split('/').filter(Boolean);
+      }
+    }
+  }
+  return null;
 }
 
 const homeRealCache = new Map();
+const configDirRealCache = new Map();
 const runtimeRealCache = new Map();
 const MAX_HOME_REAL_CACHE = 32;
 
-function pushMacSystemAliases(out, raw) {
-  const baseNorm = normalizeLowerSlash(raw);
+function pushMacSystemAliases(out, raw, { caseInsensitive = true } = {}) {
+  const baseNorm = normalizePlatformPath(raw, { caseInsensitive });
   if (!baseNorm) return;
-  const pushNorm = (p) => {
-    const n = normalizeLowerSlash(p);
-    if (n && !out.includes(n)) out.push(n);
-  };
-  pushNorm(baseNorm);
-  if (baseNorm.startsWith('/private/var/')) pushNorm(baseNorm.slice('/private'.length));
-  else if (baseNorm.startsWith('/var/')) pushNorm(`/private${baseNorm}`);
-  else if (baseNorm.startsWith('/private/tmp/')) pushNorm(baseNorm.slice('/private'.length));
-  else if (baseNorm.startsWith('/tmp/')) pushNorm(`/private${baseNorm}`);
+  for (const cand of expandMacAliases(baseNorm)) {
+    if (cand && !out.includes(cand)) out.push(cand);
+  }
 }
 
-export async function ensureHomeRealCached(homeOverride) {
+export function resolveEffConfigDir(effHome, configDirOverride = null, explicitHome = undefined) {
+  if (typeof configDirOverride === 'string' && configDirOverride.trim()) {
+    return configDirOverride.trim();
+  }
+  // 仅当未显式传入隔离 home（即使用当前进程默认 homedir）时，遵循环境变量 CLAUDE_CONFIG_DIR
+  const usingDefaultHome = explicitHome === undefined || explicitHome === null || explicitHome === '';
+  if (usingDefaultHome) {
+    const envDir = process.env.CLAUDE_CONFIG_DIR;
+    if (typeof envDir === 'string' && envDir.trim() && isAbsolute(envDir.trim())) {
+      return envDir.trim();
+    }
+  }
+  return join(effHome, '.claude');
+}
+
+function cacheBoundedSet(map, key, val) {
+  if (map.size >= MAX_HOME_REAL_CACHE && !map.has(key)) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+  map.set(key, val);
+}
+
+export async function ensureHomeRealCached(homeOverride, configDirOverride = null) {
   const home = typeof homeOverride === 'string' && homeOverride ? homeOverride : homedir();
+  const effConfigDir = resolveEffConfigDir(home, configDirOverride, homeOverride);
   if (home && !homeRealCache.has(home) && isNativeOsAbsolute(home)) {
     const r = await realpathOutcome(home, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
-    if (r.real) {
-      if (homeRealCache.size >= MAX_HOME_REAL_CACHE) {
-        const oldest = homeRealCache.keys().next().value;
-        homeRealCache.delete(oldest);
-      }
-      homeRealCache.set(home, r.real);
-    }
+    if (r.real) cacheBoundedSet(homeRealCache, home, r.real);
+  }
+  if (effConfigDir && !configDirRealCache.has(effConfigDir) && isNativeOsAbsolute(effConfigDir)) {
+    const cr = await realpathOutcome(effConfigDir, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
+    if (cr.real) cacheBoundedSet(configDirRealCache, effConfigDir, cr.real);
   }
   if (typeof RUNTIME_DIR === 'string' && RUNTIME_DIR && !runtimeRealCache.has(RUNTIME_DIR) && isNativeOsAbsolute(RUNTIME_DIR)) {
     const rt = await realpathOutcome(RUNTIME_DIR, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
-    if (rt.real) {
-      if (runtimeRealCache.size >= MAX_HOME_REAL_CACHE) {
-        const oldest = runtimeRealCache.keys().next().value;
-        runtimeRealCache.delete(oldest);
-      }
-      runtimeRealCache.set(RUNTIME_DIR, rt.real);
-    }
+    if (rt.real) cacheBoundedSet(runtimeRealCache, RUNTIME_DIR, rt.real);
   }
 }
 
-function resolveHomeCandidates(homeOverride) {
+function resolveHomeCandidates(homeOverride, { caseInsensitive = true } = {}) {
   const home = typeof homeOverride === 'string' && homeOverride ? homeOverride : homedir();
   const out = [];
-  pushMacSystemAliases(out, home);
+  pushMacSystemAliases(out, home, { caseInsensitive });
   const cachedReal = homeRealCache.get(home);
-  if (cachedReal) pushMacSystemAliases(out, cachedReal);
+  if (cachedReal) pushMacSystemAliases(out, cachedReal, { caseInsensitive });
+  return out;
+}
+
+function resolveConfigDirCandidates(homeOverride, configDirOverride = null, { caseInsensitive = true } = {}) {
+  const effHome = typeof homeOverride === 'string' && homeOverride ? homeOverride : homedir();
+  const effConfigDir = resolveEffConfigDir(effHome, configDirOverride, homeOverride);
+  const out = [];
+  pushMacSystemAliases(out, effConfigDir, { caseInsensitive });
+  const cachedReal = configDirRealCache.get(effConfigDir);
+  if (cachedReal) pushMacSystemAliases(out, cachedReal, { caseInsensitive });
+  // 默认配置目录同时纳入 homeReal/.claude 形态
+  if (sameAnchorPath(effConfigDir, join(effHome, '.claude'))) {
+    const homeReal = homeRealCache.get(effHome);
+    if (homeReal) pushMacSystemAliases(out, join(homeReal, '.claude'), { caseInsensitive });
+  }
   return out;
 }
 
@@ -302,6 +312,26 @@ function resolveRuntimeDirCandidates() {
     if (cachedReal) pushMacSystemAliases(out, cachedReal);
   }
   return out;
+}
+
+/**
+ * 判断路径是否落入配置目录（含默认 ~/.claude 与外部自定义 CLAUDE_CONFIG_DIR 及其 realpath）内（带目录分隔符边界）。
+ */
+export function isUnderConfigDir(rawPath, { home, configDir, extraConfigDirReal = null } = {}) {
+  if (typeof rawPath !== 'string' || !rawPath) return false;
+  const targetNorm = normalizeLowerSlash(rawPath);
+  if (!targetNorm) return false;
+  const targetAliases = expandMacAliases(targetNorm);
+  const cfgCandidates = resolveConfigDirCandidates(home, configDir, { caseInsensitive: true });
+  if (typeof extraConfigDirReal === 'string' && extraConfigDirReal) {
+    pushMacSystemAliases(cfgCandidates, extraConfigDirReal, { caseInsensitive: true });
+  }
+  for (const ta of targetAliases) {
+    for (const cfg of cfgCandidates) {
+      if (isUnderDirWithBoundary(ta, cfg)) return true;
+    }
+  }
+  return false;
 }
 
 function isSensitiveBasename(baseLower) {
@@ -384,20 +414,150 @@ export function hasHighRiskHiddenDirSegment(rawPath) {
   return false;
 }
 
-function classifyArtifactFile(rawPath) {
-  const base = artifactBasename(rawPath);
-  if (!base) return null;
-  const baseLower = base.toLowerCase();
-  if (LOCK_FILES.has(baseLower)) return null;
-  const dotIdx = baseLower.lastIndexOf('.');
-  if (dotIdx > 0) {
-    const ext = baseLower.slice(dotIdx);
-    if (BINARY_EXTS.has(ext)) return null;
-    const hit = ARTIFACT_FILE_KINDS.get(ext);
-    if (hit) return hit;
-    return null;
+/**
+ * r306: Claude 原生计划文件单层直属词法白名单识别：
+ * - 仅匹配 <effConfigDir>/plans/ 单层直属非隐藏 .md / .mdx 文件；
+ * - 拒绝 UNC / 设备 / ADS / DOS 保留名 / 含 `.` 或 `..` 段 / 子目录 / 点开头隐藏文件；
+ * - Linux 下目录前缀严格大小写敏感，macOS / Windows 大小写不敏感；后缀名始终大小写不敏感。
+ */
+export function isClaudePlanFilePath(rawPath, { home, configDir, platform = process.platform } = {}) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
+  const trimmed = rawPath.trim();
+  const { path: stripped, isUnsafeNetworkOrDevice } = stripLocalWinLongPrefix(trimmed);
+  if (isUnsafeNetworkOrDevice || !stripped) return false;
+  if (hasUnsafeDotSegments(stripped) || hasWindowsReservedOrAds(stripped)) return false;
+
+  const ci = platform !== 'linux';
+  const targetNorm = normalizePlatformPath(stripped, { caseInsensitive: ci });
+  if (!targetNorm) return false;
+
+  const effHome = typeof home === 'string' && home ? home : homedir();
+  const effConfigDir = resolveEffConfigDir(effHome, configDir, home);
+  const cfgBases = [];
+  const pushCfg = (p) => {
+    if (!p) return;
+    const n = normalizePlatformPath(p, { caseInsensitive: ci });
+    if (!n) return;
+    const list = platform === 'darwin' ? expandMacAliases(n) : [n];
+    for (const item of list) {
+      if (!cfgBases.includes(item)) cfgBases.push(item);
+    }
+  };
+  pushCfg(effConfigDir);
+  const cachedCfgReal = configDirRealCache.get(effConfigDir);
+  if (cachedCfgReal) pushCfg(cachedCfgReal);
+  if (sameAnchorPath(effConfigDir, join(effHome, '.claude'), { platform })) {
+    const cachedHomeReal = homeRealCache.get(effHome);
+    if (cachedHomeReal) pushCfg(join(cachedHomeReal, '.claude'));
   }
-  return SPECIAL_CODE_FILENAMES.get(baseLower) || null;
+
+  const targetList = platform === 'darwin' ? expandMacAliases(targetNorm) : [targetNorm];
+  for (const cfgNorm of cfgBases) {
+    const plansDirNorm = cfgNorm.endsWith('/') ? `${cfgNorm}plans` : `${cfgNorm}/plans`;
+    const prefix = `${plansDirNorm}/`;
+    for (const tc of targetList) {
+      if (!tc.startsWith(prefix)) continue;
+      const rel = tc.slice(prefix.length);
+      if (!rel || rel.includes('/') || rel.includes('\\')) return false;
+      if (rel.startsWith('.')) return false;
+      const relLower = rel.toLowerCase();
+      return relLower.endsWith('.md') || relLower.endsWith('.mdx');
+    }
+  }
+  return false;
+}
+
+/**
+ * r306: 本会话新建落盘交付文件分类与分层项目元文件黑名单过滤。
+ */
+export function classifyDeliverableFile(repPath, { workspaceCwd } = {}) {
+  const base = artifactBasename(repPath);
+  // 全部 8 种后缀统一排除点开头隐藏文件名
+  if (!base || base.startsWith('.')) return null;
+  const baseLower = base.toLowerCase();
+  const dotIdx = baseLower.lastIndexOf('.');
+  if (dotIdx <= 0) return null;
+  const ext = baseLower.slice(dotIdx);
+  const hit = DELIVERABLE_FILE_KINDS.get(ext);
+  if (!hit) return null;
+
+  if (MARKDOWN_EXTS.has(ext)) {
+    const stemLower = baseLower.slice(0, dotIdx);
+    if (ANYWHERE_META_STEMS.has(stemLower)) return null;
+    if (ROOT_ONLY_META_STEMS.has(stemLower) && workspaceCwd) {
+      const relSegs = extractRelativeSegments(repPath, workspaceCwd, { caseInsensitive: true });
+      if (relSegs && relSegs.length === 1) return null;
+    }
+  }
+  return hit;
+}
+
+/**
+ * r306: 工程维护目录与配置高危目录判定（结合 workspaceCwd 相对父目录段，避免误杀 .claude/worktrees/ 内合法交付文档）。
+ */
+export function isInExcludedMaintenanceDir(repPath, { workspaceCwd, home, configDir } = {}) {
+  if (typeof repPath !== 'string' || !repPath) return true;
+  const effHome = typeof home === 'string' && home ? home : homedir();
+  const effConfigDir = resolveEffConfigDir(effHome, configDir, home);
+  const targetNorm = normalizeLowerSlash(repPath);
+  if (!targetNorm) return true;
+  const targetAliases = expandMacAliases(targetNorm);
+
+  // 1. 命中 <effConfigDir>/、<home>/.claude/、<home>/.claude-gui/、.ssh/.gnupg/.aws/.config 高危配置根（带目录边界）
+  const configRoots = [];
+  const addRoot = (raw) => {
+    const n = normalizeLowerSlash(raw);
+    if (!n) return;
+    for (const a of expandMacAliases(n)) {
+      if (!configRoots.includes(a)) configRoots.push(a);
+    }
+  };
+  for (const cfg of resolveConfigDirCandidates(effHome, effConfigDir, { caseInsensitive: true })) {
+    addRoot(cfg);
+  }
+  for (const h of resolveHomeCandidates(effHome, { caseInsensitive: true })) {
+    const base = h.endsWith('/') ? h.slice(0, -1) : h;
+    addRoot(`${base}/.claude`);
+    addRoot(`${base}/.claude-gui`);
+    addRoot(`${base}/.ssh`);
+    addRoot(`${base}/.gnupg`);
+    addRoot(`${base}/.aws`);
+    addRoot(`${base}/.config`);
+  }
+  for (const ta of targetAliases) {
+    for (const root of configRoots) {
+      if (isUnderDirWithBoundary(ta, root)) return true;
+    }
+  }
+
+  // 2. 相对工作区父目录段检查
+  if (typeof workspaceCwd === 'string' && workspaceCwd) {
+    const relSegs = extractRelativeSegments(repPath, workspaceCwd, { caseInsensitive: true });
+    if (relSegs !== null) {
+      const parentSegs = relSegs.slice(0, -1);
+      return parentSegs.some((seg) => EXCLUDED_MAINTENANCE_DIRS.has(seg.toLowerCase()));
+    }
+  }
+
+  // 3. 相对 $HOME 父目录段检查
+  for (const h of resolveHomeCandidates(effHome, { caseInsensitive: true })) {
+    const relSegs = extractRelativeSegments(repPath, h, { caseInsensitive: true });
+    if (relSegs !== null) {
+      const parentSegs = relSegs.slice(0, -1);
+      return parentSegs.some((seg) => EXCLUDED_MAINTENANCE_DIRS.has(seg.toLowerCase()));
+    }
+  }
+
+  // 4. 兜底：拆解全路径父目录段（跳过盘符根）
+  const { path: stripped } = stripLocalWinLongPrefix(repPath);
+  const allSegs = stripped.split(/[/\\]+/).filter(Boolean);
+  const parentSegs = allSegs.slice(0, -1);
+  for (let i = 0; i < parentSegs.length; i++) {
+    const seg = parentSegs[i];
+    if (i === 0 && /^[A-Za-z]:$/.test(seg)) continue;
+    if (EXCLUDED_MAINTENANCE_DIRS.has(seg.toLowerCase())) return true;
+  }
+  return false;
 }
 
 // ── CRLF/LF 兼容确定性编辑原语（层 0 与层 2 共同复用）──────────────────────────────
@@ -699,6 +859,7 @@ export function clearArtifactsCache() {
   sessionCache.clear();
   tier2Cache.clear();
   inflightBuilds.clear();
+  configDirRealCache.clear();
   globalMainPayloadBytes = 0;
   globalTier2Bytes = 0;
 }
@@ -953,20 +1114,277 @@ async function computeSessionSig(mainFilePath, subDir, sessionId) {
 
 // ── 实时盘面 lstat + 符号链安全复核（绝不污染静态缓存）────────────────────────────
 
-function isSymlinkEnteringHighRiskDir(cleanPath, realTarget) {
+/**
+ * r306: 非计划制品真实路径高危根拦截（堵死 worktree 软链指向 ~/.claude/ 或逃出 headCwd 的穿透）。
+ */
+function isForbiddenRealTargetForNonPlan(cleanPath, realTarget, { home, configDir, headCwd, headCwdReal } = {}) {
   if (!realTarget) return false;
-  return !hasHighRiskHiddenDirSegment(cleanPath) && hasHighRiskHiddenDirSegment(realTarget);
+  const effHome = typeof home === 'string' && home ? home : homedir();
+  const effConfigDir = resolveEffConfigDir(effHome, configDir, home);
+  const targetNorm = normalizeLowerSlash(realTarget);
+  if (!targetNorm) return true;
+  const targetAliases = expandMacAliases(targetNorm);
+
+  // 1. 家目录与配置高危根拦截（全平台大小写不敏感，带目录分隔符边界防 ~/.claude-other 误匹配）
+  const forbiddenRoots = [];
+  const addRoot = (raw) => {
+    const n = normalizeLowerSlash(raw);
+    if (!n) return;
+    for (const a of expandMacAliases(n)) {
+      if (!forbiddenRoots.includes(a)) forbiddenRoots.push(a);
+    }
+  };
+  for (const h of resolveHomeCandidates(effHome, { caseInsensitive: true })) {
+    const base = h.endsWith('/') ? h.slice(0, -1) : h;
+    addRoot(`${base}/.claude`);
+    addRoot(`${base}/.claude-gui`);
+    addRoot(`${base}/.ssh`);
+    addRoot(`${base}/.gnupg`);
+    addRoot(`${base}/.aws`);
+    addRoot(`${base}/.config`);
+  }
+  for (const cfg of resolveConfigDirCandidates(effHome, effConfigDir, { caseInsensitive: true })) {
+    addRoot(cfg);
+  }
+  for (const ta of targetAliases) {
+    for (const root of forbiddenRoots) {
+      if (isUnderDirWithBoundary(ta, root)) return true;
+    }
+  }
+
+  // 2. 工作区内/外高危隐藏目录拦截（位于 headCwd 内剥离工作区前缀后查相对段；逃出 headCwd 则查全路径段）
+  const cwdBases = [];
+  if (typeof headCwd === 'string' && headCwd) cwdBases.push(headCwd);
+  if (typeof headCwdReal === 'string' && headCwdReal && headCwdReal !== headCwd) cwdBases.push(headCwdReal);
+
+  let relSegsInCwd = null;
+  for (const base of cwdBases) {
+    const segs = extractRelativeSegments(realTarget, base, { caseInsensitive: true });
+    if (segs !== null) {
+      relSegsInCwd = segs;
+      break;
+    }
+  }
+
+  if (relSegsInCwd !== null) {
+    for (const seg of relSegsInCwd) {
+      if (HIGH_RISK_HIDDEN_DIRS.has(seg.toLowerCase())) return true;
+    }
+    return false;
+  }
+
+  return hasHighRiskHiddenDirSegment(realTarget);
 }
 
-async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
-  await ensureHomeRealCached(home);
-  const { path: cleanPath, isUnsafeNetworkOrDevice } = stripLocalWinLongPrefix(filePath);
-  if (isUnsafeNetworkOrDevice || isProtectedArtifactPath(filePath, cleanPath, { home })) {
+/**
+ * r306: ~/.claude/plans/ 两级目录非符号链锚定 + 单层直属目标校验（兼容外部自定义 CLAUDE_CONFIG_DIR 与 Linux 大小写敏感）。
+ */
+async function verifyClaudePlanAnchor(filePath, cleanPath, { home, projectsDir, configDir, platform = process.platform } = {}) {
+  const effHome = typeof home === 'string' && home ? home : homedir();
+  const effConfigDir = resolveEffConfigDir(effHome, configDir, home);
+  await ensureHomeRealCached(effHome, effConfigDir);
+
+  if (!isNativeOsAbsolute(cleanPath)) {
+    return { existsOnDisk: false, forbiddenNow: false, realPath: null };
+  }
+
+  const isDefaultConfigDir = sameAnchorPath(effConfigDir, join(effHome, '.claude'), { platform });
+
+  // 第 1 级：<effConfigDir> 必须为非符号链真实目录
+  let cfgLst;
+  try {
+    cfgLst = await lstat(effConfigDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { existsOnDisk: false, forbiddenNow: false, realPath: null };
+    }
     return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  if (cfgLst.isSymbolicLink() || !cfgLst.isDirectory()) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  const cfgRealRes = await realpathOutcome(effConfigDir, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'gate' });
+  if (cfgRealRes.timedOut || !cfgRealRes.real) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  const configDirReal = cfgRealRes.real;
+  if (isDefaultConfigDir) {
+    let homeReal = homeRealCache.get(effHome) || null;
+    if (!homeReal && isNativeOsAbsolute(effHome)) {
+      const hr = await realpathOutcome(effHome, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'gate' });
+      if (hr.timedOut || !hr.real) {
+        return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+      }
+      homeReal = hr.real;
+      cacheBoundedSet(homeRealCache, effHome, homeReal);
+    }
+    if (!homeReal || !sameAnchorPath(configDirReal, join(homeReal, '.claude'), { platform })) {
+      return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+    }
+  }
+
+  // 第 2 级：<effConfigDir>/plans 必须为非符号链真实目录且 realpath === join(configDirReal, 'plans')
+  const plansDir = join(effConfigDir, 'plans');
+  let plansLst;
+  try {
+    plansLst = await lstat(plansDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { existsOnDisk: false, forbiddenNow: false, realPath: null };
+    }
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  if (plansLst.isSymbolicLink() || !plansLst.isDirectory()) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  const plansRealRes = await realpathOutcome(plansDir, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'gate' });
+  if (plansRealRes.timedOut || !plansRealRes.real) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  const plansReal = plansRealRes.real;
+  if (!sameAnchorPath(plansReal, join(configDirReal, 'plans'), { platform })) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+
+  // 第 3 级：目标计划文件字面父目录与已验证 plansDir/plansReal 精确一致，且目标非符号链
+  const literalParent = dirname(cleanPath);
+  if (!sameAnchorPath(literalParent, plansDir, { platform })
+    && !sameAnchorPath(literalParent, plansReal, { platform })) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  let targetLst;
+  try {
+    targetLst = await lstat(cleanPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { existsOnDisk: false, forbiddenNow: false, realPath: null };
+    }
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  if (targetLst.isSymbolicLink()) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  if (!targetLst.isFile()) {
+    return { existsOnDisk: false, forbiddenNow: false, realPath: null };
+  }
+  const targetRealRes = await realpathOutcome(cleanPath, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'gate' });
+  if (targetRealRes.timedOut || !targetRealRes.real) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  const realTarget = targetRealRes.real;
+  if (!sameAnchorPath(dirname(realTarget), plansReal, { platform })) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  if (isProtectedArtifactPath(filePath, realTarget, { home: effHome })) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  if (isDefaultConfigDir) {
+    const gate = await checkWorkspacePath(cleanPath, {
+      mustExist: true,
+      allowUploadDir: false,
+      home: effHome,
+      projectsDir,
+    });
+    if (!gate.ok && (gate.status === 403 || gate.status === 504 || gate.code === 'UNRESOLVED')) {
+      return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+    }
+  }
+  return { existsOnDisk: true, forbiddenNow: false, realPath: realTarget };
+}
+
+/**
+ * r306: 单句柄 O_NOFOLLOW + fstat().isFile() + 字节上限读盘，消除校验与读盘间隙 TOCTOU。
+ */
+async function readArtifactFileNoFollowCapped(realPath, maxBytes = MAX_ARTIFACT_READ_BYTES) {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK || 0) | (fsConstants.O_NOFOLLOW || 0);
+  let fh = null;
+  try {
+    fh = await open(realPath, flags);
+    const st = await fh.stat();
+    if (!st.isFile()) return null;
+    if (st.size > maxBytes) return null;
+    const chunks = [];
+    let total = 0;
+    const chunkBuf = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1));
+    while (total <= maxBytes) {
+      const toRead = Math.min(chunkBuf.length, (maxBytes + 1) - total);
+      const { bytesRead } = await fh.read(chunkBuf, 0, toRead, null);
+      if (bytesRead <= 0) break;
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+      total += bytesRead;
+      if (total > maxBytes) return null;
+    }
+    return Buffer.concat(chunks, total);
+  } catch (err) {
+    if (err?.code === 'ELOOP' || err?.code === 'EMLINK') {
+      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '检测到符号链接目标，已拒绝读取');
+    }
+    return null;
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
+async function resolveCwdRealCached(cwd, cacheMap) {
+  if (typeof cwd !== 'string' || !cwd) return null;
+  if (cacheMap && cacheMap.has(cwd)) return cacheMap.get(cwd);
+  let real = cwd;
+  if (isNativeOsAbsolute(cwd)) {
+    const r = await realpathOutcome(cwd, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
+    if (r.real) real = r.real;
+  }
+  if (cacheMap) cacheMap.set(cwd, real);
+  return real;
+}
+
+function pickWorkspaceCwd(repPath, events, headCwd) {
+  let bestCwd = null;
+  let bestLen = -1;
+  let firstWriteCwd = null;
+  for (const ev of events) {
+    const cwd = typeof ev.cwd === 'string' && ev.cwd ? ev.cwd : null;
+    if (!cwd) continue;
+    if (ev.kind === 'write' && !firstWriteCwd) firstWriteCwd = cwd;
+    if (extractRelativeSegments(repPath, cwd, { caseInsensitive: true }) !== null) {
+      const norm = normalizeLowerSlash(cwd);
+      const len = norm ? norm.length : 0;
+      if (len > bestLen) {
+        bestLen = len;
+        bestCwd = cwd;
+      }
+    }
+  }
+  if (bestCwd) return bestCwd;
+  if (firstWriteCwd) return firstWriteCwd;
+  return headCwd || null;
+}
+
+async function probeDiskFileStatus(filePath, {
+  home,
+  projectsDir,
+  configDir,
+  isPlanFile = false,
+  headCwd = null,
+  headCwdReal = null,
+} = {}) {
+  const effHome = typeof home === 'string' && home ? home : homedir();
+  const effConfigDir = resolveEffConfigDir(effHome, configDir, home);
+  await ensureHomeRealCached(effHome, effConfigDir);
+  const { path: cleanPath, isUnsafeNetworkOrDevice } = stripLocalWinLongPrefix(filePath);
+  if (isUnsafeNetworkOrDevice || isProtectedArtifactPath(filePath, cleanPath, { home: effHome })) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  if (isPlanFile) {
+    return verifyClaudePlanAnchor(filePath, cleanPath, {
+      home: effHome,
+      projectsDir,
+      configDir: effConfigDir,
+    });
   }
   if (!isNativeOsAbsolute(cleanPath)) {
     return { existsOnDisk: false, forbiddenNow: false, realPath: null };
   }
+  const nonPlanCtx = { home: effHome, configDir: effConfigDir, headCwd, headCwdReal };
   let lst;
   try {
     lst = await lstat(cleanPath);
@@ -985,8 +1403,8 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
         }
         if (pr.real) {
           const virtualTarget = join(pr.real, ...tailSegs);
-          if (isProtectedArtifactPath(filePath, virtualTarget, { home })
-            || isSymlinkEnteringHighRiskDir(cleanPath, virtualTarget)) {
+          if (isProtectedArtifactPath(filePath, virtualTarget, { home: effHome })
+            || isForbiddenRealTargetForNonPlan(cleanPath, virtualTarget, nonPlanCtx)) {
             return { existsOnDisk: false, forbiddenNow: true, realPath: null };
           }
           const curKey = normalizeArtifactPathKey(curDir);
@@ -999,7 +1417,7 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
             const parentGate = await checkWorkspacePath(curDir, {
               mustExist: true,
               allowUploadDir: false,
-              home,
+              home: effHome,
               projectsDir,
             });
             if (!parentGate.ok && (parentGate.status === 403 || parentGate.status === 504 || parentGate.code === 'UNRESOLVED')) {
@@ -1024,14 +1442,14 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
           }
           const resolvedDir = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(curDir), linkTarget);
           const virtualTarget = join(resolvedDir, ...tailSegs);
-          if (isProtectedArtifactPath(filePath, virtualTarget, { home })
-            || isSymlinkEnteringHighRiskDir(cleanPath, virtualTarget)) {
+          if (isProtectedArtifactPath(filePath, virtualTarget, { home: effHome })
+            || isForbiddenRealTargetForNonPlan(cleanPath, virtualTarget, nonPlanCtx)) {
             return { existsOnDisk: false, forbiddenNow: true, realPath: null };
           }
           const danglingGate = await checkWorkspacePath(resolvedDir, {
             mustExist: false,
             allowUploadDir: false,
-            home,
+            home: effHome,
             projectsDir,
           });
           // 两跳及以上悬空软链返回 400 UNRESOLVED 时一并按 fail-closed 判受限
@@ -1069,14 +1487,14 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
         return { existsOnDisk: false, forbiddenNow: true, realPath: null };
       }
       const resolvedTarget = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(cleanPath), linkTarget);
-      if (isProtectedArtifactPath(filePath, resolvedTarget, { home })
-        || isSymlinkEnteringHighRiskDir(cleanPath, resolvedTarget)) {
+      if (isProtectedArtifactPath(filePath, resolvedTarget, { home: effHome })
+        || isForbiddenRealTargetForNonPlan(cleanPath, resolvedTarget, nonPlanCtx)) {
         return { existsOnDisk: false, forbiddenNow: true, realPath: null };
       }
       const gate = await checkWorkspacePath(resolvedTarget, {
         mustExist: false,
         allowUploadDir: false,
-        home,
+        home: effHome,
         projectsDir,
       });
       if (!gate.ok && (gate.status === 403 || gate.status === 504 || gate.code === 'UNRESOLVED')) {
@@ -1084,14 +1502,14 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
       }
       return { existsOnDisk: false, forbiddenNow: false, realPath: null };
     }
-    if (isProtectedArtifactPath(filePath, r.real, { home })
-      || isSymlinkEnteringHighRiskDir(cleanPath, r.real)) {
+    if (isProtectedArtifactPath(filePath, r.real, { home: effHome })
+      || isForbiddenRealTargetForNonPlan(cleanPath, r.real, nonPlanCtx)) {
       return { existsOnDisk: false, forbiddenNow: true, realPath: null };
     }
     const gate = await checkWorkspacePath(cleanPath, {
       mustExist: true,
       allowUploadDir: false,
-      home,
+      home: effHome,
       projectsDir,
     });
     if (!gate.ok && (gate.status === 403 || gate.status === 504 || gate.code === 'UNRESOLVED')) {
@@ -1116,22 +1534,22 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
     }
     return { existsOnDisk: false, forbiddenNow: false, realPath: null };
   }
-  if (isProtectedArtifactPath(filePath, realRes.real, { home })
-    || isSymlinkEnteringHighRiskDir(cleanPath, realRes.real)) {
+  if (isProtectedArtifactPath(filePath, realRes.real, { home: effHome })
+    || isForbiddenRealTargetForNonPlan(cleanPath, realRes.real, nonPlanCtx)) {
     return { existsOnDisk: false, forbiddenNow: true, realPath: null };
   }
   const gate = await checkWorkspacePath(cleanPath, {
     mustExist: true,
     allowUploadDir: false,
-    home,
+    home: effHome,
     projectsDir,
   });
   if (!gate.ok && (gate.status === 403 || gate.status === 504 || gate.code === 'UNRESOLVED')) {
     return { existsOnDisk: false, forbiddenNow: true, realPath: null };
   }
   if (gate.ok && gate.real
-    && (isProtectedArtifactPath(filePath, gate.real, { home })
-      || isSymlinkEnteringHighRiskDir(cleanPath, gate.real))) {
+    && (isProtectedArtifactPath(filePath, gate.real, { home: effHome })
+      || isForbiddenRealTargetForNonPlan(cleanPath, gate.real, nonPlanCtx))) {
     return { existsOnDisk: false, forbiddenNow: true, realPath: null };
   }
   if (!lst.isFile()) {
@@ -1364,6 +1782,7 @@ async function buildSessionIndex({
     const blocks = normalizeRecordContent(record.message?.content);
     const snapshotIds = [snapshotMessageId, turnUuid].filter(Boolean);
     const turnKey = turnUuid || `turn-${turnIndex}`;
+    const recCwd = (typeof record.cwd === 'string' && record.cwd) ? record.cwd : headCwd;
 
     for (const block of blocks) {
       if (!block || typeof block !== 'object') continue;
@@ -1392,6 +1811,7 @@ async function buildSessionIndex({
             kind: 'write',
             rawPath: input.file_path,
             content: typeof input.content === 'string' ? input.content : '',
+            cwd: recCwd,
             tuple,
             turnIndex,
             turnUuid,
@@ -1408,6 +1828,7 @@ async function buildSessionIndex({
             oldString: typeof input.old_string === 'string' ? input.old_string : '',
             newString: typeof input.new_string === 'string' ? input.new_string : '',
             replaceAll: input.replace_all === true,
+            cwd: recCwd,
             tuple,
             turnIndex,
             turnUuid,
@@ -1426,6 +1847,7 @@ async function buildSessionIndex({
               new_string: typeof e?.new_string === 'string' ? e.new_string : '',
               replace_all: e?.replace_all === true,
             })),
+            cwd: recCwd,
             tuple,
             turnIndex,
             turnUuid,
@@ -1548,11 +1970,13 @@ async function buildSessionIndex({
     }
 
     const subagentName = basename(file.filePath).replace(/^agent-|\.jsonl$/g, '');
+    const subHeadCwd = cwdFromHead(subRecords) || headCwd;
     let opOrderInSubagent = 0;
     let subFenceOrder = 0;
 
     for (const r of subRecords) {
       if (r?.type !== 'assistant') continue;
+      const subCwd = (typeof r.cwd === 'string' && r.cwd) ? r.cwd : subHeadCwd;
       for (const block of normalizeRecordContent(r.message?.content)) {
         if (!block || typeof block !== 'object') continue;
         if (block.type === 'tool_use') {
@@ -1566,6 +1990,7 @@ async function buildSessionIndex({
               kind: 'write',
               rawPath: input.file_path,
               content: typeof input.content === 'string' ? input.content : '',
+              cwd: subCwd,
               tuple: [owner.turnIndex, owner.callOrder, fileOrder, opOrderInSubagent],
               turnIndex: owner.turnIndex,
               turnUuid: owner.turnUuid,
@@ -1582,6 +2007,7 @@ async function buildSessionIndex({
               oldString: typeof input.old_string === 'string' ? input.old_string : '',
               newString: typeof input.new_string === 'string' ? input.new_string : '',
               replaceAll: input.replace_all === true,
+              cwd: subCwd,
               tuple: [owner.turnIndex, owner.callOrder, fileOrder, opOrderInSubagent],
               turnIndex: owner.turnIndex,
               turnUuid: owner.turnUuid,
@@ -1600,6 +2026,7 @@ async function buildSessionIndex({
                 new_string: typeof e?.new_string === 'string' ? e.new_string : '',
                 replace_all: e?.replace_all === true,
               })),
+              cwd: subCwd,
               tuple: [owner.turnIndex, owner.callOrder, fileOrder, opOrderInSubagent],
               turnIndex: owner.turnIndex,
               turnUuid: owner.turnUuid,
@@ -1634,6 +2061,8 @@ async function buildSessionIndex({
   }
 
   // 7. 组装三类制品与不可变 forbiddenArtifactIds
+  await ensureHomeRealCached(home, configDir);
+  const cwdRealCache = new Map();
   const forbiddenSet = new Set();
   const artifactsById = new Map();
 
@@ -1642,7 +2071,9 @@ async function buildSessionIndex({
     || (a.tuple[2] - b.tuple[2])
     || (a.tuple[3] - b.tuple[3]);
 
-  // 7A. 落盘文件制品（先判定受保护敏感路径/符号链，再做类型映射，防止 .env / cert.pem 被扩展名漏出 forbiddenSet）
+  // 7A. 落盘文件制品四步顺序：
+  //     ① 纯内存受保护凭据预检（恒 403）→ ② 纯内存收录资格过滤（零磁盘 I/O）→
+  //     ③ 候选交付物磁盘安全预检（403）→ ④ 三层快照重建
   for (const [canonicalKey, events] of fileEventsByKey) {
     events.sort(cmpTuple);
     // 选代表展示路径：优先最新不含 \\?\ 前缀的路径，否则剥离 \\?\ 后的路径
@@ -1657,22 +2088,41 @@ async function buildSessionIndex({
     const artifactId = fileArtifactId(repPath);
     if (!artifactId) continue;
 
-    // 任意历史原始路径命中受保护清单 → 记入 forbiddenArtifactIds，绝不入普通列表与缓存正文
+    // 第 1 步（纯内存安全预检，最高优先级）：受保护凭据直接记入 forbiddenArtifactIds
     if (events.some((e) => isProtectedArtifactPath(e.rawPath, null, { home }))
       || isProtectedArtifactPath(repPath, null, { home })) {
       forbiddenSet.add(artifactId);
       continue;
     }
 
-    // 符号链静态预检（若目标此刻已是越界/敏感符号链或解析超时 → 记入静态 forbiddenArtifactIds）
-    const diskProbe = await probeDiskFileStatus(repPath, { home, projectsDir });
+    // 第 2 步（纯内存收录资格判定，零磁盘 I/O）
+    const workspaceCwd = pickWorkspaceCwd(repPath, events, headCwd);
+    const isPlanFile = isClaudePlanFilePath(repPath, { home, configDir });
+    let kindMeta;
+    if (isPlanFile) {
+      kindMeta = { category: 'plan', renderKind: 'markdown', language: 'markdown' };
+    } else {
+      kindMeta = classifyDeliverableFile(repPath, { workspaceCwd });
+      if (!kindMeta) continue;
+      if (isInExcludedMaintenanceDir(repPath, { workspaceCwd, home, configDir })) continue;
+      // 仅本会话首次成功操作为 Write 新建的交付文件收录
+      if (events[0].kind !== 'write') continue;
+    }
+
+    // 第 3 步（候选交付文件磁盘安全预检）
+    const headCwdReal = await resolveCwdRealCached(workspaceCwd, cwdRealCache);
+    const diskProbe = await probeDiskFileStatus(repPath, {
+      home,
+      projectsDir,
+      configDir,
+      isPlanFile,
+      headCwd: workspaceCwd,
+      headCwdReal,
+    });
     if (diskProbe.forbiddenNow) {
       forbiddenSet.add(artifactId);
       continue;
     }
-
-    const kindMeta = classifyArtifactFile(repPath);
-    if (!kindMeta) continue;
 
     // 三层确定性重建（构建期执行层 0 + 层 1；层 2 留待按需详情/diff 触发）
     const builtVersions = [];
@@ -1868,7 +2318,7 @@ async function buildSessionIndex({
       category: kindMeta.category,
       renderKind: kindMeta.renderKind,
       title: artifactBasename(repPath),
-      subtitle: computeFileSubtitle(repPath, headCwd, home),
+      subtitle: computeFileSubtitle(repPath, workspaceCwd, home),
       filePath: repPath,
       language: kindMeta.language,
       latestVersion: totalVersionCount,
@@ -1876,6 +2326,8 @@ async function buildSessionIndex({
       versionsTruncated,
       updatedAt,
       versions: finalVersions,
+      _isPlanFile: isPlanFile,
+      _workspaceCwd: workspaceCwd,
       _tailSegStart: adjustedTailStart,
       _staticReconstructableFrom: adjustedRevFrom,
     });
@@ -2114,8 +2566,8 @@ async function resolveSessionIndex({
   validateSessionParams(sessionId, projectHash);
   if (signal?.aborted) throw createAbortError();
   const effHome = typeof home === 'string' && home ? home : homedir();
-  await ensureHomeRealCached(effHome);
-  const effConfigDir = typeof configDir === 'string' && configDir ? configDir : join(effHome, '.claude');
+  const effConfigDir = resolveEffConfigDir(effHome, configDir, home);
+  await ensureHomeRealCached(effHome, effConfigDir);
   const effProjectsDir = typeof projectsDir === 'string' && projectsDir ? projectsDir : join(effConfigDir, 'projects');
   const mainFilePath = join(effProjectsDir, projectHash, `${sessionId}.jsonl`);
   const subDir = join(effProjectsDir, projectHash, sessionId, 'subagents');
@@ -2129,7 +2581,7 @@ async function resolveSessionIndex({
     // 刷新 LRU 位置
     sessionCache.delete(sessionKey);
     sessionCache.set(sessionKey, hit);
-    return { index: hit.index, sessionKey, effHome, effProjectsDir };
+    return { index: hit.index, sessionKey, effHome, effProjectsDir, effConfigDir };
   }
 
   const inflightKey = `${sessionKey}\0${sig}\0${needPayload ? 'full' : 'meta'}`;
@@ -2176,46 +2628,70 @@ async function resolveSessionIndex({
   }
 
   const index = await awaitInflightBuild(inflightKey, record, signal);
-  return { index, sessionKey, effHome, effProjectsDir };
+  return { index, sessionKey, effHome, effProjectsDir, effConfigDir };
 }
 
 // ── 层 2 盘面按需无歧义逆推 + 正向逐字节严格校验 ──────────────────────────────────
 
-async function resolveTier2ForArtifact(artifact, { sessionKey, home, projectsDir }) {
+async function resolveTier2ForArtifact(artifact, { sessionKey, home, projectsDir, configDir }) {
   if (artifact.sourceType !== 'file') return new Map();
-  await ensureHomeRealCached(home);
+  const effHome = typeof home === 'string' && home ? home : homedir();
+  const effConfigDir = resolveEffConfigDir(effHome, configDir, home);
+  await ensureHomeRealCached(effHome, effConfigDir);
   const revFrom = artifact._staticReconstructableFrom;
   const versions = artifact.versions;
   if (revFrom < 0 || revFrom >= versions.length) return new Map();
 
   const { path: cleanPath, isUnsafeNetworkOrDevice } = stripLocalWinLongPrefix(artifact.filePath);
-  if (isUnsafeNetworkOrDevice || isProtectedArtifactPath(artifact.filePath, cleanPath, { home })) {
+  if (isUnsafeNetworkOrDevice || isProtectedArtifactPath(artifact.filePath, cleanPath, { home: effHome })) {
     throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品路径受安全策略保护，禁止访问');
   }
   if (!isNativeOsAbsolute(cleanPath)) return new Map();
 
-  // 安全读盘门禁（checkWorkspacePath + !isProtectedArtifactPath）
-  const gate = await checkWorkspacePath(cleanPath, {
-    mustExist: true,
-    requireCanonical: true,
-    allowUploadDir: false,
-    home,
-    projectsDir,
-  });
-  if (!gate.ok) {
-    if (gate.status === 403 || gate.status === 504) {
-      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品路径越界或受安全策略保护，禁止访问');
+  let targetReal = null;
+  if (artifact._isPlanFile === true) {
+    const anchor = await verifyClaudePlanAnchor(artifact.filePath, cleanPath, {
+      home: effHome,
+      projectsDir,
+      configDir: effConfigDir,
+    });
+    if (anchor.forbiddenNow) {
+      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该计划文件路径受安全策略保护，禁止访问');
     }
-    return new Map();
-  }
-  if (isProtectedArtifactPath(artifact.filePath, gate.real, { home })
-    || isSymlinkEnteringHighRiskDir(cleanPath, gate.real)) {
-    throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品路径受安全策略保护，禁止访问');
+    if (!anchor.existsOnDisk || !anchor.realPath) return new Map();
+    targetReal = anchor.realPath;
+  } else {
+    const headCwd = artifact._workspaceCwd || null;
+    const headCwdReal = await resolveCwdRealCached(headCwd, null);
+    // 安全读盘门禁（checkWorkspacePath + !isProtectedArtifactPath + 非计划高危根反穿透）
+    const gate = await checkWorkspacePath(cleanPath, {
+      mustExist: true,
+      requireCanonical: true,
+      allowUploadDir: false,
+      home: effHome,
+      projectsDir,
+    });
+    if (!gate.ok) {
+      if (gate.status === 403 || gate.status === 504) {
+        throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品路径越界或受安全策略保护，禁止访问');
+      }
+      return new Map();
+    }
+    if (isProtectedArtifactPath(artifact.filePath, gate.real, { home: effHome })
+      || isForbiddenRealTargetForNonPlan(cleanPath, gate.real, {
+        home: effHome,
+        configDir: effConfigDir,
+        headCwd,
+        headCwdReal,
+      })) {
+      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品路径受安全策略保护，禁止访问');
+    }
+    targetReal = gate.real;
   }
 
   let st;
   try {
-    st = await stat(gate.real);
+    st = await stat(targetReal);
   } catch {
     return new Map();
   }
@@ -2230,12 +2706,9 @@ async function resolveTier2ForArtifact(artifact, { sessionKey, home, projectsDir
     return cached.byVersion;
   }
 
-  let buf;
-  try {
-    buf = await readRegularFileCappedBuffer(gate.real, MAX_ARTIFACT_READ_BYTES);
-  } catch {
-    return new Map();
-  }
+  // r306: 单句柄 O_NOFOLLOW + fstat().isFile() + 1 MiB 限量读盘防 TOCTOU
+  const buf = await readArtifactFileNoFollowCapped(targetReal, MAX_ARTIFACT_READ_BYTES);
+  if (!buf) return new Map();
   if (buf.subarray(0, Math.min(buf.length, BINARY_SNIFF_BYTES)).includes(0)) {
     return new Map();
   }
@@ -2317,14 +2790,13 @@ function sortArtifactsDesc(list) {
 export async function listSessionArtifacts({
   sessionId,
   projectHash,
-  includeCode = false,
   signal,
   home,
   projectsDir,
   configDir,
   sdkRead,
 }) {
-  const { index, effHome, effProjectsDir } = await resolveSessionIndex({
+  const { index, effHome, effProjectsDir, effConfigDir } = await resolveSessionIndex({
     sessionId,
     projectHash,
     needPayload: false,
@@ -2338,19 +2810,30 @@ export async function listSessionArtifacts({
   const allArtifacts = [...index.artifactsById.values()];
   const fileArtifacts = allArtifacts.filter((a) => a.sourceType === 'file');
 
+  // 对本轮去重 workspaceCwd 单次异步限时解析复用 headCwdReal
+  const cwdRealCache = new Map();
   // 8 并发实时 lstat 与动态符号链复核（动态受限仅在当次响应隐藏，绝不污染静态缓存）
   const probeResults = await mapLimit(
     fileArtifacts,
     LIST_LSTAT_CONCURRENCY,
-    (a) => probeDiskFileStatus(a.filePath, { home: effHome, projectsDir: effProjectsDir }),
+    async (a) => {
+      const headCwdReal = await resolveCwdRealCached(a._workspaceCwd, cwdRealCache);
+      return probeDiskFileStatus(a.filePath, {
+        home: effHome,
+        projectsDir: effProjectsDir,
+        configDir: effConfigDir,
+        isPlanFile: a._isPlanFile === true,
+        headCwd: a._workspaceCwd || null,
+        headCwdReal,
+      });
+    },
   );
   const probeById = new Map();
   fileArtifacts.forEach((a, i) => {
     probeById.set(a.id, probeResults[i]);
   });
 
-  const coreList = [];
-  const codeList = [];
+  const items = [];
 
   for (const a of allArtifacts) {
     let existsOnDisk = false;
@@ -2388,7 +2871,7 @@ export async function listSessionArtifacts({
       };
     });
 
-    const dto = {
+    items.push({
       id: a.id,
       sourceType: a.sourceType,
       category: a.category,
@@ -2403,36 +2886,20 @@ export async function listSessionArtifacts({
       updatedAt: a.updatedAt,
       existsOnDisk,
       versions: dtoVersions,
-    };
-
-    if (a.category === 'code') codeList.push(dto);
-    else coreList.push(dto);
+    });
   }
 
-  sortArtifactsDesc(coreList);
-  sortArtifactsDesc(codeList);
+  sortArtifactsDesc(items);
 
-  const codeArtifactCount = codeList.length;
-  let selected;
   let truncated = index.scanTruncated;
-
-  if (!includeCode) {
-    if (coreList.length > MAX_ARTIFACTS_RETURN) truncated = true;
-    selected = coreList.slice(0, MAX_ARTIFACTS_RETURN);
-  } else {
-    const selectedCore = coreList.slice(0, MAX_ARTIFACTS_RETURN);
-    const rem = Math.max(0, MAX_ARTIFACTS_RETURN - selectedCore.length);
-    const selectedCode = codeList.slice(0, rem);
-    if (coreList.length + codeList.length > MAX_ARTIFACTS_RETURN) truncated = true;
-    selected = sortArtifactsDesc([...selectedCore, ...selectedCode]);
-  }
+  if (items.length > MAX_ARTIFACTS_RETURN) truncated = true;
+  const selected = items.slice(0, MAX_ARTIFACTS_RETURN);
 
   return {
     ok: true,
     sessionId,
     projectHash,
     totalCount: selected.length,
-    codeArtifactCount,
     truncated,
     artifacts: selected,
   };
@@ -2459,7 +2926,7 @@ export async function getSessionArtifactVersion({
     throw new ArtifactServiceError(400, 'ARTIFACT_INVALID_PARAM', '版本号必须为正整数');
   }
 
-  const { index, sessionKey, effHome, effProjectsDir } = await resolveSessionIndex({
+  const { index, sessionKey, effHome, effProjectsDir, effConfigDir } = await resolveSessionIndex({
     sessionId,
     projectHash,
     needPayload: true,
@@ -2483,7 +2950,15 @@ export async function getSessionArtifactVersion({
   // 对落盘文件实时 lstat + 动态符号链复核（绝不改写静态缓存）
   let existsOnDisk = false;
   if (artifact.sourceType === 'file') {
-    const probe = await probeDiskFileStatus(artifact.filePath, { home: effHome, projectsDir: effProjectsDir });
+    const headCwdReal = await resolveCwdRealCached(artifact._workspaceCwd, null);
+    const probe = await probeDiskFileStatus(artifact.filePath, {
+      home: effHome,
+      projectsDir: effProjectsDir,
+      configDir: effConfigDir,
+      isPlanFile: artifact._isPlanFile === true,
+      headCwd: artifact._workspaceCwd || null,
+      headCwdReal,
+    });
     if (probe.forbiddenNow) {
       throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品当前指向受保护或越界路径，禁止访问');
     }
@@ -2507,6 +2982,7 @@ export async function getSessionArtifactVersion({
         sessionKey,
         home: effHome,
         projectsDir: effProjectsDir,
+        configDir: effConfigDir,
       });
       const rec = tier2Map.get(version);
       if (rec) {
@@ -2587,7 +3063,7 @@ export async function getSessionArtifactDiff({
     throw new ArtifactServiceError(400, 'ARTIFACT_INVALID_PARAM', '版本号必须为正整数');
   }
 
-  const { index, sessionKey, effHome, effProjectsDir } = await resolveSessionIndex({
+  const { index, sessionKey, effHome, effProjectsDir, effConfigDir } = await resolveSessionIndex({
     sessionId,
     projectHash,
     needPayload: true,
@@ -2610,7 +3086,15 @@ export async function getSessionArtifactDiff({
 
   let existsOnDisk = false;
   if (artifact.sourceType === 'file') {
-    const probe = await probeDiskFileStatus(artifact.filePath, { home: effHome, projectsDir: effProjectsDir });
+    const headCwdReal = await resolveCwdRealCached(artifact._workspaceCwd, null);
+    const probe = await probeDiskFileStatus(artifact.filePath, {
+      home: effHome,
+      projectsDir: effProjectsDir,
+      configDir: effConfigDir,
+      isPlanFile: artifact._isPlanFile === true,
+      headCwd: artifact._workspaceCwd || null,
+      headCwdReal,
+    });
     if (probe.forbiddenNow) {
       throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品当前指向受保护或越界路径，禁止访问');
     }
@@ -2645,6 +3129,7 @@ export async function getSessionArtifactDiff({
       sessionKey,
       home: effHome,
       projectsDir: effProjectsDir,
+      configDir: effConfigDir,
     });
     if (fromContent === null && tier2Map.has(fromVersion)) {
       fromContent = tier2Map.get(fromVersion).content;
