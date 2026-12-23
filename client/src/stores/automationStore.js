@@ -85,10 +85,28 @@ export function resetAutomationStoreInternalState() {
 
 export function truncateNotifyBody(text, maxLen = MAX_NOTIFY_BODY_LEN) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
-  if (!clean) return '';
+  if (!clean || maxLen <= 0) return '';
   if (clean.length <= maxLen) return clean;
-  if (maxLen <= 1) return clean.slice(0, Math.max(0, maxLen));
-  return `${clean.slice(0, maxLen - 1)}…`;
+  if (maxLen === 1) {
+    const first = Array.from(clean)[0] || '';
+    return first.length <= 1 ? first : '…';
+  }
+  const budget = maxLen - 1; // 预留 1 个 UTF-16 单元给省略号 '…'
+  let out = '';
+  for (const cp of clean) {
+    if (out.length + cp.length > budget) break;
+    out += cp;
+  }
+  return `${out}…`;
+}
+
+export function normalizeWorktreePath(p) {
+  if (!p || typeof p !== 'string') return null;
+  let norm = p.trim().replace(/\\/g, '/');
+  if (!norm) return null;
+  if (/^[a-zA-Z]:\/+$/.test(norm)) return `${norm[0].toLowerCase()}:/`;
+  if (norm !== '/') norm = norm.replace(/\/+$/, '');
+  return /^[a-zA-Z]:\//.test(norm) ? norm.toLowerCase() : norm;
 }
 
 export function buildAutomationNotification(run) {
@@ -543,9 +561,7 @@ export const useAutomationStore = create((set, get) => ({
     });
     if (r.ok && r.data?.run) {
       const updatedRun = r.data.run;
-      const cleanedPathNorm = updatedRun.worktree?.path
-        ? updatedRun.worktree.path.replace(/\\/g, '/').toLowerCase()
-        : null;
+      const cleanedPathNorm = normalizeWorktreePath(updatedRun.worktree?.path);
       set((st) => {
         const nextRuns = st.runs.map((run) => {
           if (!run) return run;
@@ -553,8 +569,7 @@ export const useAutomationStore = create((set, get) => ({
           if (
             cleanedPathNorm
             && run.worktree?.status === 'retained'
-            && run.worktree?.path
-            && run.worktree.path.replace(/\\/g, '/').toLowerCase() === cleanedPathNorm
+            && normalizeWorktreePath(run.worktree?.path) === cleanedPathNorm
           ) {
             return { ...run, worktree: { ...run.worktree, status: 'cleaned' } };
           }

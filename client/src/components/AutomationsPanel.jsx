@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Archive,
@@ -91,8 +92,11 @@ function basenameOfPath(p) {
   return parts[parts.length - 1] || cleaned;
 }
 
-function normalizePathCompare(p) {
-  return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+export function normalizePathCompare(p) {
+  let norm = String(p || '').trim().replace(/\\/g, '/');
+  if (/^[a-zA-Z]:\/+$/.test(norm)) return `${norm[0].toLowerCase()}:/`;
+  if (norm !== '/') norm = norm.replace(/\/+$/, '');
+  return /^[a-zA-Z]:\//.test(norm) ? norm.toLowerCase() : norm;
 }
 
 export function formatDurationMs(ms) {
@@ -133,11 +137,131 @@ export function formatPreviewTime(iso, timeZone) {
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function toLocalDateTimeInputValue(iso) {
+function getWallPartsInTimeZone(ms, timeZone) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(new Date(ms));
+  const map = {};
+  for (const p of parts) map[p.type] = p.value;
+  return {
+    year: Number(map.year),
+    month: Number(map.month),
+    day: Number(map.day),
+    hour: Number(map.hour) % 24,
+    minute: Number(map.minute),
+    second: Number(map.second),
+  };
+}
+
+function tzOffsetMsAt(ms, timeZone) {
+  const p = getWallPartsInTimeZone(ms, timeZone);
+  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  return asUtc - Math.floor(ms / 1000) * 1000;
+}
+
+export function formatDateTimeInTimeZone(iso, timeZone) {
   const date = iso ? new Date(iso) : new Date(Date.now() + 30 * 60_000);
   if (Number.isNaN(date.getTime())) return '';
   const pad = (n) => String(n).padStart(2, '0');
+  if (timeZone) {
+    try {
+      const p = getWallPartsInTimeZone(date.getTime(), timeZone);
+      if (Number.isFinite(p.year) && Number.isFinite(p.month) && Number.isFinite(p.day)) {
+        return `${String(p.year).padStart(4, '0')}-${pad(p.month)}-${pad(p.day)}T${pad(p.hour)}:${pad(p.minute)}`;
+      }
+    } catch {
+      // 非法时区安全回落宿主本地时间
+    }
+  }
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function zonedWallTimeToIso(localDateTimeStr, timeZone) {
+  const raw = String(localDateTimeStr || '').trim();
+  if (!raw) return null;
+  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) {
+    const fallback = new Date(raw);
+    return Number.isNaN(fallback.getTime()) ? null : fallback.toISOString();
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = m[6] ? Number(m[6]) : 0;
+
+  const fallbackLocal = () => {
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  };
+  if (!timeZone) return fallbackLocal();
+
+  try {
+    const wallUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+    let guess = wallUtcMs - tzOffsetMsAt(wallUtcMs, timeZone);
+    guess = wallUtcMs - tzOffsetMsAt(guess, timeZone);
+
+    // 围绕初估两阶段探测（兼容半小时/45分钟偏移、DST 春季跳时与秋季回拨取首次）
+    const hits = new Set();
+    for (const delta of [-7200_000, -3600_000, -1800_000, 0, 1800_000, 3600_000, 7200_000]) {
+      const cand = wallUtcMs - tzOffsetMsAt(guess + delta, timeZone);
+      const p = getWallPartsInTimeZone(cand, timeZone);
+      if (
+        p.year === year
+        && p.month === month
+        && p.day === day
+        && p.hour === hour
+        && p.minute === minute
+        && p.second === second
+      ) {
+        hits.add(cand);
+      }
+    }
+    if (hits.size > 0) {
+      const earliest = Math.min(...hits);
+      return new Date(earliest).toISOString();
+    }
+    return new Date(guess).toISOString();
+  } catch {
+    return fallbackLocal();
+  }
+}
+
+export function buildAutomationSubmitPayload(formValues, { enabled = false, confirmBypass = false } = {}) {
+  const timezone = formValues.timezone || detectDefaultTimezone();
+  const payload = {
+    name: String(formValues.name || '').trim(),
+    cwd: String(formValues.cwd || '').trim(),
+    prompt: String(formValues.prompt || '').trim(),
+    scheduleType: formValues.scheduleType,
+    cronExpr: formValues.scheduleType === 'cron' ? String(formValues.cronExpr || '').trim() : null,
+    runAt: formValues.scheduleType === 'once' ? zonedWallTimeToIso(formValues.runAtLocal, timezone) : null,
+    timezone,
+    permissionMode: formValues.permissionMode,
+    sessionMode: formValues.sessionMode,
+    executionEnv: formValues.executionEnv,
+    worktreeBaseRef: formValues.executionEnv === 'worktree' && String(formValues.worktreeBaseRef || '').trim()
+      ? String(formValues.worktreeBaseRef).trim()
+      : null,
+    missedPolicy: formValues.missedPolicy,
+    timeoutMinutes: Number(formValues.timeoutMinutes) || 15,
+    model: String(formValues.model || '').trim() || null,
+    enabled,
+  };
+  // missedPolicy === 'skip' 时宽限字段在 UI 中隐藏，省略该字段避免带入先前遗留的非法值
+  if (formValues.missedPolicy !== 'skip') {
+    payload.graceWindowMinutes = Number(formValues.graceWindowMinutes) || 1440;
+  }
+  if (confirmBypass) payload.confirmBypass = true;
+  return payload;
 }
 
 function inferPresetFromTask(task) {
@@ -171,7 +295,8 @@ export function validateAutomationForm(form) {
     if (!expr) return '请填写 5 段 Cron 表达式';
   } else if (form?.scheduleType === 'once') {
     if (!form?.runAtLocal) return '请选择一次性执行时间';
-    const ts = Date.parse(form.runAtLocal);
+    const iso = zonedWallTimeToIso(form.runAtLocal, form.timezone || detectDefaultTimezone());
+    const ts = iso ? Date.parse(iso) : Number.NaN;
     if (!Number.isFinite(ts) || ts <= Date.now()) return '一次性任务时间必须晚于当前时间';
   }
   const timeout = Number(form?.timeoutMinutes);
@@ -199,7 +324,7 @@ function buildInitialForm(task, defaultCwd) {
       preset: 'weekday_9',
       scheduleType: 'cron',
       cronExpr: '0 9 * * 1-5',
-      runAtLocal: toLocalDateTimeInputValue(null),
+      runAtLocal: formatDateTimeInTimeZone(null, defaultTz),
       timezone: defaultTz,
       permissionMode: 'default',
       sessionMode: 'new',
@@ -212,6 +337,7 @@ function buildInitialForm(task, defaultCwd) {
     };
   }
   const preset = inferPresetFromTask(task);
+  const taskTz = task.timezone || defaultTz;
   return {
     name: task.name || '',
     cwd: task.cwd || defaultCwd || '',
@@ -219,8 +345,8 @@ function buildInitialForm(task, defaultCwd) {
     preset,
     scheduleType: task.scheduleType === 'once' ? 'once' : 'cron',
     cronExpr: task.cronExpr || '0 9 * * 1-5',
-    runAtLocal: toLocalDateTimeInputValue(task.runAt),
-    timezone: task.timezone || defaultTz,
+    runAtLocal: formatDateTimeInTimeZone(task.runAt, taskTz),
+    timezone: taskTz,
     permissionMode: task.permissionMode || 'default',
     sessionMode: task.sessionMode || 'new',
     executionEnv: task.executionEnv || 'local',
@@ -376,12 +502,12 @@ export function AutomationsPanel({ onOpenSession = null }) {
         setPreviewState({ loading: false, data: null, error: '请选择执行时间' });
         return undefined;
       }
-      const d = new Date(formValues.runAtLocal);
-      if (Number.isNaN(d.getTime())) {
+      const runAtIso = zonedWallTimeToIso(formValues.runAtLocal, payload.timezone);
+      if (!runAtIso) {
         setPreviewState({ loading: false, data: null, error: '时间格式无效' });
         return undefined;
       }
-      payload.runAt = d.toISOString();
+      payload.runAt = runAtIso;
     }
 
     const ctrl = new AbortController();
@@ -474,7 +600,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
           ...prev,
           preset: 'once',
           scheduleType: 'once',
-          runAtLocal: prev.runAtLocal || toLocalDateTimeInputValue(null),
+          runAtLocal: prev.runAtLocal || formatDateTimeInTimeZone(null, prev.timezone || detectDefaultTimezone()),
         };
       }
       return {
@@ -517,27 +643,10 @@ export function AutomationsPanel({ onOpenSession = null }) {
       return;
     }
 
-    const payload = {
-      name: formValues.name.trim(),
-      cwd: formValues.cwd.trim(),
-      prompt: formValues.prompt.trim(),
-      scheduleType: formValues.scheduleType,
-      cronExpr: formValues.scheduleType === 'cron' ? formValues.cronExpr.trim() : null,
-      runAt: formValues.scheduleType === 'once' ? new Date(formValues.runAtLocal).toISOString() : null,
-      timezone: formValues.timezone || detectDefaultTimezone(),
-      permissionMode: formValues.permissionMode,
-      sessionMode: formValues.sessionMode,
-      executionEnv: formValues.executionEnv,
-      worktreeBaseRef: formValues.executionEnv === 'worktree' && formValues.worktreeBaseRef.trim()
-        ? formValues.worktreeBaseRef.trim()
-        : null,
-      missedPolicy: formValues.missedPolicy,
-      graceWindowMinutes: Number(formValues.graceWindowMinutes) || 1440,
-      timeoutMinutes: Number(formValues.timeoutMinutes) || 15,
-      model: formValues.model.trim() || null,
+    const payload = buildAutomationSubmitPayload(formValues, {
       enabled: targetEnabled,
-    };
-    if (confirmBypass) payload.confirmBypass = true;
+      confirmBypass,
+    });
 
     setSubmitting(true);
     setNotice(null);
@@ -1166,57 +1275,63 @@ export function AutomationsPanel({ onOpenSession = null }) {
             )}
           </div>
 
-          {/* bypassPermissions 高危显式二次确认弹窗 */}
-          {bypassModal && (
-            <div
-              data-cgui-confirm="1"
-              className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/45 px-4"
-              onClick={() => !submitting && setBypassModal(null)}
-            >
+          {/* bypassPermissions 高危显式二次确认弹窗（Portal 到 body，避免移动端 transform 面板困住 fixed 遮罩） */}
+          {(() => {
+            if (!bypassModal) return null;
+            const modal = (
               <div
-                role="dialog"
-                aria-modal="true"
-                aria-label="全放行权限模式二次确认"
-                className="w-[min(400px,calc(var(--app-w,100vw)-2rem))] rounded-panel bg-canvas border border-canvas-deep shadow-popover p-4 space-y-3"
-                onClick={(e) => e.stopPropagation()}
+                data-cgui-confirm="1"
+                className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/45 px-4"
+                onClick={() => !submitting && setBypassModal(null)}
               >
-                <div className="flex items-start gap-2.5">
-                  <ShieldAlert size={18} className="text-error shrink-0 mt-0.5" />
-                  <div className="space-y-1 min-w-0">
-                    <div className="text-[13px] font-medium text-ink">
-                      确认启用全放行模式（bypassPermissions）
-                    </div>
-                    <p className="text-xs text-ink-soft leading-relaxed">
-                      后台无人值守执行时将自动放行工作区内的文件修改与命令执行，请确认任务提示词与目标工作区可控。
-                    </p>
-                    <div className="text-[11px] font-mono text-ink-muted bg-canvas-warm border border-canvas-deep rounded px-2 py-1 truncate">
-                      {formValues.cwd}
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="全放行权限模式二次确认"
+                  className="w-[min(400px,calc(var(--app-w,100vw)-2rem))] rounded-panel bg-canvas border border-canvas-deep shadow-popover p-4 space-y-3"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <ShieldAlert size={18} className="text-error shrink-0 mt-0.5" />
+                    <div className="space-y-1 min-w-0">
+                      <div className="text-[13px] font-medium text-ink">
+                        确认启用全放行模式（bypassPermissions）
+                      </div>
+                      <p className="text-xs text-ink-soft leading-relaxed">
+                        后台无人值守执行时将自动放行工作区内的文件修改与命令执行，请确认任务提示词与目标工作区可控。
+                      </p>
+                      <div className="text-[11px] font-mono text-ink-muted bg-canvas-warm border border-canvas-deep rounded px-2 py-1 truncate">
+                        {formValues.cwd}
+                      </div>
                     </div>
                   </div>
-                </div>
-                <div className="flex items-center justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => setBypassModal(null)}
-                    className="px-3 py-1.5 rounded-md text-xs text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="automation-bypass-confirm"
-                    disabled={submitting}
-                    onClick={() => submitForm(bypassModal.targetEnabled, true)}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md text-xs bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-50"
-                  >
-                    {submitting ? <Loader2 size={12} className="animate-spin" /> : <ShieldAlert size={12} />}
-                    确认风险并保存
-                  </button>
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => setBypassModal(null)}
+                      className="px-3 py-1.5 rounded-md text-xs text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="automation-bypass-confirm"
+                      disabled={submitting}
+                      onClick={() => submitForm(bypassModal.targetEnabled, true)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md text-xs bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-50"
+                    >
+                      {submitting ? <Loader2 size={12} className="animate-spin" /> : <ShieldAlert size={12} />}
+                      确认风险并保存
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
+            );
+            return typeof document !== 'undefined' && document.body
+              ? createPortal(modal, document.body)
+              : modal;
+          })()}
         </div>
       </div>
     );
