@@ -8,6 +8,7 @@ import { isDangerousCommand as isDangerousToolCommand } from '../../../server/ut
 import { getSkinState, deactivateSkin } from '../utils/skins.js';
 import { syncMediaLyricsEnabled, getMediaLyricsPrefSeq } from '../utils/mediaBridge.js';
 import { handleXsWsEvent } from '../utils/xsession.js';
+import { useAutomationStore } from '../stores/automationStore.js';
 import { setCuGrantToken, loadCuGrantTokenFromTauri, refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
 
 // r194:回合完成浮条。会话名与侧栏同一口径:会话对象按编号到已加载的会话列表里找(所在工作区那一组优先,
@@ -281,6 +282,7 @@ export function useWebSocket() {
         // 即广播一次对账事件,SessionDetail/侧栏各自 silent refetch,与权限卡同构。
         if (hadConnected) {
           window.dispatchEvent(new CustomEvent('cgui:ws-reconnected'));
+          void useAutomationStore.getState().reconcileOnReconnect();
         }
         hadConnected = true;
       };
@@ -300,6 +302,11 @@ export function useWebSocket() {
             case 'xs:turn':
             case 'xs:inbound':
               handleXsWsEvent(data);
+              break;
+            case 'automation:task-changed':
+            case 'automation:run-updated':
+            case 'automation:summary':
+              useAutomationStore.getState().handleWsEvent(data);
               break;
             // r151a:审核状态(切换 provider / 改审核模型后服务端推)与第三方 auto 总开关变化。
             case 'auto-audit':

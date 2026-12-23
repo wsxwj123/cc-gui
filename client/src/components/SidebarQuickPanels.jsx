@@ -6,6 +6,7 @@ import {
   BookText,
   Bot,
   ChevronDown,
+  Clock,
   Cpu,
   FileDiff,
   FolderTree,
@@ -41,6 +42,7 @@ const PANEL_ICONS = Object.freeze({
   memory: BookText,
   image: ImageIcon,
   market: Package,
+  automations: Clock,
   settings: Settings,
 });
 
@@ -57,13 +59,43 @@ function panelTooltip(id, isMac, statusInfo) {
   return statusInfo?.title ? `${base} — ${statusInfo.title}` : base;
 }
 
-function StatusDotBadge({ statusInfo, className = 'top-1 right-1' }) {
+export function formatBadgeCount(count) {
+  if (typeof count !== 'number' || !Number.isFinite(count) || count <= 0) return '';
+  const n = Math.floor(count);
+  return n > 99 ? '99+' : String(n);
+}
+
+function StatusDotBadge({
+  statusInfo,
+  panelId = null,
+  className = 'top-1 right-1',
+  badgeClassName = '',
+  dotOnly = false,
+  inlineBadge = false,
+}) {
   if (!statusInfo) return null;
+  const badgeText = !dotOnly ? formatBadgeCount(statusInfo.badgeCount) : '';
+  if (badgeText) {
+    const posClass = inlineBadge
+      ? 'shrink-0'
+      : `absolute ${badgeClassName || className}`;
+    return (
+      <span
+        data-testid={panelId ? `panel-badge-${panelId}` : undefined}
+        data-status={statusInfo.kind || 'attention'}
+        className={`${posClass} min-w-[14px] h-[14px] px-1 rounded-full bg-red-500 text-white text-[9px] font-semibold font-mono leading-none inline-flex items-center justify-center tabular-nums pointer-events-none select-none`}
+        title={statusInfo.title || ''}
+      >
+        {badgeText}
+      </span>
+    );
+  }
   const tone = statusInfo.kind === 'attention'
     ? 'bg-red-500 animate-pulse'
     : 'bg-emerald-500';
   return (
     <span
+      data-status={statusInfo.kind || 'running'}
       className={`absolute ${className} w-1.5 h-1.5 rounded-full ${tone} pointer-events-none`}
       title={statusInfo.title || ''}
       aria-hidden="true"
@@ -171,7 +203,7 @@ export function SidebarQuickPanelsExpanded({
         >
           <span>更多</span>
           <ChevronDown size={11} className="shrink-0" />
-          <StatusDotBadge statusInfo={hiddenStatus} className="top-0.5 right-0.5" />
+          <StatusDotBadge statusInfo={hiddenStatus} dotOnly className="top-0.5 right-0.5" />
         </button>
       </div>
 
@@ -206,7 +238,12 @@ export function SidebarQuickPanelsExpanded({
               >
                 <Icon size={15} className="shrink-0" />
                 <span className="text-[10.5px] leading-none truncate max-w-full">{meta.shortLabel}</span>
-                <StatusDotBadge statusInfo={statusInfo} className="top-1 right-1" />
+                <StatusDotBadge
+                  statusInfo={statusInfo}
+                  panelId={id}
+                  className="top-1 right-1"
+                  badgeClassName="top-0.5 right-0.5"
+                />
               </button>
             );
           })}
@@ -304,9 +341,14 @@ export function SidebarQuickPanelsExpanded({
                   >
                     <span className="relative shrink-0 inline-flex items-center justify-center">
                       <Icon size={14} className={active ? 'text-accent' : 'text-ink-muted'} />
-                      <StatusDotBadge statusInfo={statusInfo} className="-top-0.5 -right-0.5" />
+                      {!formatBadgeCount(statusInfo?.badgeCount) && (
+                        <StatusDotBadge statusInfo={statusInfo} dotOnly className="-top-0.5 -right-0.5" />
+                      )}
                     </span>
                     <span className="min-w-0 flex-1 truncate text-[12px]">{meta.shortLabel}</span>
+                    {formatBadgeCount(statusInfo?.badgeCount) && (
+                      <StatusDotBadge statusInfo={statusInfo} panelId={id} inlineBadge />
+                    )}
                     {shortcut && (
                       <span className="shrink-0 text-[10px] font-mono text-ink-faint">
                         {shortcut}
@@ -444,7 +486,12 @@ export function SidebarCollapsedRail({
         }`}
       >
         <Icon size={15} className="shrink-0" />
-        <StatusDotBadge statusInfo={statusInfo} className="top-0.5 right-0.5" />
+        <StatusDotBadge
+          statusInfo={statusInfo}
+          panelId={id}
+          className="top-0.5 right-0.5"
+          badgeClassName="-top-1 -right-1.5 !min-w-[13px] !h-[13px] !px-[3px] !text-[8.5px]"
+        />
       </button>
     );
   };
@@ -457,7 +504,7 @@ export function SidebarCollapsedRail({
       data-testid="sidebar-collapsed-rail"
       className="sidebar-flank w-[44px] shrink-0 flex flex-col items-center overflow-hidden border-r border-canvas-deep/60"
     >
-      <div className="flex-1 min-h-0 w-full overflow-y-auto py-1.5 flex flex-col items-center gap-1">
+      <div className="flex-1 min-h-0 w-full overflow-y-auto overflow-x-hidden py-1.5 flex flex-col items-center gap-1">
         {pinned.map(renderRailButton)}
         {showDivider && (
           <div

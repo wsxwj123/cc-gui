@@ -12,7 +12,7 @@ import { cliQuery, cliSpawnOptions } from '../services/launch-gate.js';
 import { mcpjsonLaunch } from '../services/mcpjson-approval.js'; // r249b
 // r249a:开发包会话经 cliQuery 把关(未信任工作区不起进程);保留本文件对开发包的导入,单测的开发包替身照常生效。
 const query = (p) => cliQuery(p, sdkQuery);
-import { workspaceTrustGate, isWorkspaceTrusted } from '../services/workspace-trust.js';
+import { workspaceTrustGate, isWorkspaceTrusted, isManagedWorktreeTrustedForInternal } from '../services/workspace-trust.js';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, readFirstRealUserText, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence } from '../services/session-reader.js';
 import { dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
@@ -66,6 +66,11 @@ function isManualCompactPrompt(prompt) {
 // (export 仅为可单测。)
 export function maybeBroadcastTurnComplete(slot, line) {
   if (slot.completeNotified) return;
+  // r300 (A22): 无人值守自动化回合由 automation:run-updated 经全量脱敏统一广播，不发未脱敏的 turn-complete 聊天气泡提醒
+  if (slot.headless === true || slot.runtimeTurn?.tag?.automationRunId) {
+    slot.completeNotified = true;
+    return;
+  }
   let obj;
   try { obj = JSON.parse(line); } catch { return; }
   if (obj.type !== 'result') return;
@@ -1426,6 +1431,8 @@ function finishSlot(slot, procId) {
   // R13:进程收尾 = 这一回合彻底结束(不等 60s 删除窗口)。finalize 通常已结算;这里兜
   // 异常路径(直接 abort / 进程崩),让等停的调用方拿到终态而不是等到 15s 超时。
   settleSlotTurn(slot, slot.lastResultError ? 'failed' : 'completed');
+  slot.headless = false;
+  slot.headlessDenyCount = 0;
   setTimeout(() => activeProcesses.delete(procId), 60_000).unref();
 }
 
@@ -1453,6 +1460,9 @@ function mcpAutoApproved(toolName) {
 // 「不打扰」档拒绝的中文原因:canUseTool 时代的自动拒绝、切档重裁、界面拒绝行(App.jsx 对命令行原生拒绝显示同一句)共用。
 export const DONT_ASK_DENY_REASON = DONT_ASK_DENY_TEXT; // 文案与界面拒绝行共用 server/utils/cli-strings.js
 const EXIT_PLAN_DENY_REASON = '用户已切出规划模式。请勿继续规划或再次调用 ExitPlanMode，直接简要总结并结束本回合；用户将以新模式重新发起请求。';
+const HEADLESS_DENY_REASON = '当前处于无人值守自动化模式，无法弹窗等待人工确认；请勿重复尝试该受限操作，直接改用只读方式或总结已完成内容并立即结束本回合。';
+const HEADLESS_DENY_STOP_PREFIX = '本回合受限操作已多次被自动拒绝，请立即停止工具调用并输出最终总结。';
+const HEADLESS_DENY_LIMIT = 8;
 export function autoDecide(mode, toolName, input, boundary, { thirdParty = false } = {}) {
   // 提问卡永远等人;计划确认卡只在 plan 档等人 —— 已切出 plan 直接 deny(U5 上收服务端)。
   if (toolName === 'AskUserQuestion') return null;
@@ -1694,6 +1704,7 @@ export function applySessionOptions(slot, options) { // export 仅为可单测
     get model() { return slot.model || null; },
     get thirdPartyProvider() { return slot.thirdPartyProvider === true; },
     get prepared() { return slot.preparedSession || null; },
+    get headless() { return slot.headless === true; },
   });
   let mergedMcp = null;
   let mergedAuto = null;
@@ -1785,14 +1796,17 @@ function notifyTurnEnd(slot, pid) {
   if (!rt || rt.ended || rt.epoch !== (slot.turnEpoch | 0)) return;
   rt.ended = true;
   const outcome = rt.stopRequested ? 'stopped' : (slot.lastResultAt == null || slot.lastResultError) ? 'failed' : 'completed';
-  // 摘要只给入口钩子改写过的回合(带 tag = 跨会话兑换回合)算:其它回合没人用它,不必对外部错误文本跑脱敏(审计 I2)
-  const errorSummary = outcome === 'failed' && rt.tag !== undefined ? runtimeTurnErrorSummary(slot, rt.startSeq | 0) : null;
-  callRuntimeHook('turnEnd', { ...runtimeTurnInfo(slot, pid), outcome, errorSummary });
+  // 摘要只给入口钩子改写过的回合(带 tag = 跨会话兑换 / 自动化回合)算:其它回合没人用它,不必对外部错误文本跑脱敏(审计 I2)
+  const summaryMax = rt.tag?.automationRunId ? 400 : TURN_ERROR_SUMMARY_MAX;
+  const errorSummary = outcome === 'failed' && rt.tag !== undefined ? runtimeTurnErrorSummary(slot, rt.startSeq | 0, summaryMax) : null;
+  const resultSummary = rt.tag !== undefined ? runtimeTurnResultSummary(slot, rt.startSeq | 0, 400) : null;
+  const headlessDenyCount = slot.headlessDenyCount | 0;
+  callRuntimeHook('turnEnd', { ...runtimeTurnInfo(slot, pid), outcome, errorSummary, resultSummary, headlessDenyCount });
 }
 
 // turnEnd 的 errorSummary:本回合投递过的事件里最后一条错误(错误终态的 result、或 error 行),脱敏、压成一行、截短;
 // 找不到为 null。从已盖章的事件环形窗里倒着找(只看本回合的序号),不碰消息泵;只在挂接了回合钩子、回合带 tag 且失败时才算。
-function runtimeTurnErrorSummary(slot, startSeq) {
+function runtimeTurnErrorSummary(slot, startSeq, maxLen = TURN_ERROR_SUMMARY_MAX) {
   const log = Array.isArray(slot.eventLog) ? slot.eventLog : [];
   for (let i = log.length - 1; i >= 0 && log[i].seq > startSeq; i--) {
     const text = log[i].line;
@@ -1801,8 +1815,39 @@ function runtimeTurnErrorSummary(slot, startSeq) {
     try { ev = JSON.parse(text); } catch { continue; }
     const errors = Array.isArray(ev.errors) ? ev.errors.filter((e) => typeof e === 'string' && e.trim()).join('; ') : '';
     const raw = ev.type === 'error' ? ev.error : (errors || ev.result || ev.subtype);
-    const summary = summarizeTurnError(raw);
+    const summary = summarizeTurnError(raw, maxLen);
     if (summary) return summary;
+  }
+  return null;
+}
+
+// r300: 提取带 tag 回合的最后结果文本（优先最后一条 result.result，否则最后一条 assistant 文本），经 summarizeTurnError 先脱敏再截断。
+function runtimeTurnResultSummary(slot, startSeq, maxLen = 400) {
+  const log = Array.isArray(slot.eventLog) ? slot.eventLog : [];
+  for (let i = log.length - 1; i >= 0 && log[i].seq > startSeq; i--) {
+    const text = log[i].line;
+    if (!text.startsWith('{"type":"result"')) continue;
+    let ev;
+    try { ev = JSON.parse(text); } catch { continue; }
+    if (typeof ev.result === 'string' && ev.result.trim()) {
+      const summary = summarizeTurnError(ev.result, maxLen);
+      if (summary) return summary;
+    }
+  }
+  for (let i = log.length - 1; i >= 0 && log[i].seq > startSeq; i--) {
+    const text = log[i].line;
+    if (!text.startsWith('{"type":"assistant"')) continue;
+    let ev;
+    try { ev = JSON.parse(text); } catch { continue; }
+    const blocks = Array.isArray(ev.message?.content) ? ev.message.content : [];
+    const joined = blocks
+      .filter((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.trim())
+      .map((b) => b.text)
+      .join('\n');
+    if (joined) {
+      const summary = summarizeTurnError(joined, maxLen);
+      if (summary) return summary;
+    }
   }
   return null;
 }
@@ -1813,22 +1858,24 @@ const TURN_ERROR_SUMMARY_MAX = 200;
 const TURN_ERROR_INPUT_MAX = 2000;
 const cutBeforeSurrogateSplit = (s, max) => s.slice(0, /[\uD800-\uDBFF]/.test(s[max - 1]) ? max - 1 : max);
 /**
- * 错误文本 → 给人看的一行摘要:先截到 2000 字(截断时连带丢掉被截开的最后一段非空白,免得半截凭据躲过下面的规则),
- * 再抹掉像密钥 / 令牌的片段,把空白压成单个空格,超过 200 个字符截短加"…"(不切开代理对)。
- * 不是字符串或抹完为空 → null。(export 仅为可单测。)
+ * 错误/结果文本 → 给人看的一行摘要:强制先全量执行正则脱敏再截断至 maxLen（默认 200 保持兼容，自动化摘要传 400）。
+ * 超过 maxLen 时截短加"…"(不切开代理对，总长度不超过 maxLen)。
+ * 不是字符串或抹完为空 → null。
  */
-export function summarizeTurnError(text) {
+export function summarizeTurnError(text, maxLen = TURN_ERROR_SUMMARY_MAX) {
   if (typeof text !== 'string') return null;
+  const limit = Number.isInteger(maxLen) && maxLen >= 1 ? maxLen : TURN_ERROR_SUMMARY_MAX;
+  const inputCap = Math.max(TURN_ERROR_INPUT_MAX, limit * 8);
   let s = text;
-  if (s.length > TURN_ERROR_INPUT_MAX) {
-    s = cutBeforeSurrogateSplit(s, TURN_ERROR_INPUT_MAX);
+  if (s.length > inputCap) {
+    s = cutBeforeSurrogateSplit(s, inputCap);
     let end = s.length;
     while (end > 0 && !/\s/.test(s[end - 1])) end -= 1;
-    s = s.slice(0, end);
+    if (end > 0) s = s.slice(0, end);
   }
   s = s
-    // URL 里的"用户名:密码@"(scheme://user:pass@host)
-    .replace(/\b([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s:/?#@]{1,256}:[^\s/?#@]{1,256}@/gi, '$1***@')
+    // URL 里的"用户名:密码@"(scheme://user:pass@host)，不要求前导词边界以防紧贴前文时绕过脱敏
+    .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s:/?#@]{1,256}:[^\s/?#@]{1,256}@/gi, '$1***@')
     .replace(/\bsk-[A-Za-z0-9_-]{8,2000}/g, '***') // sk- 开头的 API key
     .replace(/\b(Bearer|Basic)\s{1,16}[A-Za-z0-9._~+/=-]{1,2000}/gi, '$1 ***') // Authorization 头的值
     // key=value、"key": "value" 这类写法里名字像凭据的值
@@ -1838,7 +1885,10 @@ export function summarizeTurnError(text) {
     .replace(/\s{1,4000}/g, ' ')
     .trim();
   if (!s) return null;
-  if (s.length > TURN_ERROR_SUMMARY_MAX) s = `${cutBeforeSurrogateSplit(s, TURN_ERROR_SUMMARY_MAX).trimEnd()}…`;
+  if (s.length > limit) {
+    const cutCap = limit > 1 ? limit - 1 : 1;
+    s = `${cutBeforeSurrogateSplit(s, cutCap).trimEnd()}…`;
+  }
   return s;
 }
 // 入口钩子改写过的回合(现只有跨会话兑换)在进程预览(promptPreview,进程列表等处显示)里用这句固定文字:
@@ -2164,13 +2214,34 @@ export function makeCanUseTool(slot) {
     const alwaysUpdates = buildAlwaysAllowUpdates(toolName, input, opts.suggestions, { cwd: slot.cwd });
     const alwaysRules = alwaysUpdates.flatMap((u) => u.rules.map(formatPermissionRule)).filter(Boolean);
     const withAlways = (noAlways) => (noAlways || !alwaysRules.length ? { noAlways: true } : { alwaysRules });
-    const ask = (extra = {}) => requestPermission({
-      toolName, toolInput: input, sessionId: slot.sessionId, cwd: slot.cwd,
-      blockedPath: boundary, insideWorkspace, decisionReason: opts.decisionReason || null, toolUseID: opts.toolUseID || null,
-      decisionReasonType, ...(dirAuth ? { authDirs: dirAuth.dirs, authDirRefused: dirAuth.refused } : {}), ...extra,
-      // r151a 审查 M1:第三方 auto 档上交的调用(含审核连拦后上交)必须弹卡,前端白名单不得代为放行。按发请求时的档位判。
-      mustPrompt: thirdPartyAutoMustPrompt({ thirdParty: slot.thirdPartyProvider === true, mode: slot.guiMode }),
-    });
+    const headlessDeny = (baseMessage) => {
+      slot.headlessDenyCount = (slot.headlessDenyCount | 0) + 1;
+      const reason = slot.headlessDenyCount >= HEADLESS_DENY_LIMIT
+        ? `${HEADLESS_DENY_STOP_PREFIX}${baseMessage}`
+        : baseMessage;
+      deliverLine(slot, JSON.stringify({
+        type: 'system',
+        subtype: 'permission_denied',
+        tool_name: toolName,
+        tool_use_id: opts.toolUseID || '',
+        decision_reason_type: 'headless',
+        message: reason,
+        session_id: slot.sessionId || '',
+        uuid: randomUUID(),
+      }));
+      return { decision: 'deny', reason };
+    };
+    const ask = (extra = {}) => {
+      // r300: 无人值守自动化模式绝不弹人工确认卡，立即确定性拒绝并引导停止重试
+      if (slot.headless === true) return Promise.resolve(headlessDeny(HEADLESS_DENY_REASON));
+      return requestPermission({
+        toolName, toolInput: input, sessionId: slot.sessionId, cwd: slot.cwd,
+        blockedPath: boundary, insideWorkspace, decisionReason: opts.decisionReason || null, toolUseID: opts.toolUseID || null,
+        decisionReasonType, ...(dirAuth ? { authDirs: dirAuth.dirs, authDirRefused: dirAuth.refused } : {}), ...extra,
+        // r151a 审查 M1:第三方 auto 档上交的调用(含审核连拦后上交)必须弹卡,前端白名单不得代为放行。按发请求时的档位判。
+        mustPrompt: thirdPartyAutoMustPrompt({ thirdParty: slot.thirdPartyProvider === true, mode: slot.guiMode }),
+      });
+    };
     // 统一 allow 构造:updatedInput 沿用旧语义;r.always=用户点"始终允许"→ 经
     // updatedPermissions 写 settings.json 的 permissions.allow(CLI 落盘,终端同享);
     // r.authorizeDir=越界卡"授权此目录"→ addDirectories(session 或永久)。
@@ -2210,7 +2281,13 @@ export function makeCanUseTool(slot) {
       // U5 上收服务端:已切出 plan 收到 ExitPlanMode → 直接 deny,不再弹卡等人
       // (原客户端按本地 mode 抢答的分支已删,这里是唯一裁决点)。
       const preVerdict = autoDecide(slot.guiMode, toolName, input, boundary);
-      if (preVerdict) return { behavior: 'deny', message: preVerdict.reason };
+      if (preVerdict) {
+        if (slot.headless === true) {
+          const denied = headlessDeny(preVerdict.reason || HEADLESS_DENY_REASON);
+          return { behavior: 'deny', message: denied.reason };
+        }
+        return { behavior: 'deny', message: preVerdict.reason };
+      }
       const r = await ask();
       if (r.decision === 'allow') {
         // 批准计划 → 切到执行档(写仍弹窗)。SDK 模式切换由前端额外 POST /chat/permission-mode
@@ -2219,8 +2296,8 @@ export function makeCanUseTool(slot) {
         return { behavior: 'allow', updatedInput: input };
       }
       // 切档重裁(resolvePendingForSession)送来的 U5 deny:用户已切出规划,不能再附
-      // "修订后重新提交 ExitPlanMode"指引(自相矛盾),原样返回。
-      if (r.reason === EXIT_PLAN_DENY_REASON) return { behavior: 'deny', message: r.reason };
+      // "修订后重新提交 ExitPlanMode"指引(自相矛盾),原样返回。无人值守自动化同样原样返回引导停步文案。
+      if (slot.headless === true || r.reason === EXIT_PLAN_DENY_REASON) return { behavior: 'deny', message: r.reason };
       // CQ-6:用户点"修改"= deny。强化回写文案,明确要求模型【修订后再次调用 ExitPlanMode
       // 重新提交计划】,不要直接开始执行——否则模型常把 deny 当"放行去做"而在规划模式下直接动手。
       const refineReason = r.reason || '用户要求修改计划';
@@ -2251,6 +2328,10 @@ export function makeCanUseTool(slot) {
       // GUI 模拟的档位拒绝(不打扰档、规划模式写拦)在界面上就只剩一条 is_error 的
       // tool_result,拒绝原因等于没有。形状与 SDK 那条事件一致,客户端按 tool_use_id 去重
       // (将来 CLI 补发同一次调用也不会出现两行)。
+      if (slot.headless === true) {
+        const denied = headlessDeny(verdict.reason || HEADLESS_DENY_REASON);
+        return { behavior: 'deny', message: denied.reason };
+      }
       deliverLine(slot, JSON.stringify({
         type: 'system',
         subtype: 'permission_denied',
@@ -2435,7 +2516,7 @@ function resolveCuDisableBrowserTools(explicit) {
   return readCuDisableBrowserToolsFromDisk();
 }
 
-export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone, cuDisableBrowserTools }) { // export 仅为可单测
+export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone, cuDisableBrowserTools, headless }) { // export 仅为可单测
   const { nonPerm, perm } = readSettingsSplit();
   if (lastPermFp === null) lastPermFp = perm;              // 首次调用建基线,不推进代数
   else if (perm !== lastPermFp) {
@@ -2503,6 +2584,8 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
     ...(Array.isArray(mjOff) && mjOff.length ? { mjOff } : {}),
     // r249b:名单读不全时整个工作区不起任何 MCP 服务器;这个状态变了也要另起进程。为 false 时不出现。
     ...(mjNone ? { mjNone: 1 } : {}),
+    // r300: 无人值守自动化回合不与用户普通常驻进程互串（仅 headless=true 时出现，普通回合键逐字不变）。
+    ...(headless ? { headless: 1 } : {}),
     // r230:这个工作区的 MCP 代数(按工作区停用 / 启用 MCP 服务器后加一);必须排在最后,为 0 时不出现(见 withMcpWsEpoch)。
     ...(mcpWs ? { mcpWs } : {}),
   });
@@ -2845,7 +2928,13 @@ function settleSlotTurn(slot, fallback = 'completed') {
     // 不看是否空闲 —— 不保活(keepAlive=false)时收尾只关输入、槽不转空闲,续跑走不到复活分支。
     slot.turnSettled = true;
     if (renewUserWaiting) noteUserWaiting(slot.sessionId);
-    notifyTurnEnd(slot, slot.runId); // r151b:回合结束通知(没挂接 = 跳过;回合收尾与进程收尾都经过这里)
+    try {
+      notifyTurnEnd(slot, slot.runId); // r151b:回合结束通知(没挂接 = 跳过;回合收尾与进程收尾都经过这里)
+    } finally {
+      // r300: 无论正常收尾还是异常路径，回合结束后立即复位 headless，防止人工接管同一会话时被污染
+      slot.headless = false;
+      slot.headlessDenyCount = 0;
+    }
   }
   const rec = slot?.turnRecord;
   if (!rec || rec.settledAt) return;
@@ -3227,8 +3316,16 @@ async function handleChatPost(req, res) {
   }
 
   // r249a:工作区未信任 → 403(在回合登记、建会话、写 .cgui-meta.json、起进程之前;被拒的 clientTurnId 没有登记,信任后可原样重发)。
+  // r300 (F5): 仅当私有 Symbol INTERNAL_TURN 且 kind==='automation' && managedWorktree 时，若直接门禁未命中，再走 4 条件托管 Worktree 核验；外部 HTTP 请求门槛零放宽。
   {
-    const deny = await workspaceTrustGate(workingDir);
+    let deny = await workspaceTrustGate(workingDir);
+    if (deny && req[INTERNAL_TURN]?.kind === 'automation' && req[INTERNAL_TURN]?.managedWorktree) {
+      const ok = await isManagedWorktreeTrustedForInternal({
+        mainCwd: req[INTERNAL_TURN].managedWorktree.mainCwd,
+        wtPath: workingDir,
+      });
+      if (ok?.trusted === true) deny = null;
+    }
     if (deny) return res.status(deny.status).json(deny.body);
   }
 
@@ -3337,7 +3434,7 @@ async function handleChatPost(req, res) {
   }
   const turnPrompt = entry ? entry.prompt : prompt;
   const turnTag = entry ? entry.tag : undefined;
-  const turnPreview = entry ? REWRITTEN_TURN_PREVIEW : String(prompt).slice(0, 80);
+  const turnPreview = entry ? (entry.tag?.automationRunId ? String(prompt).slice(0, 80) : REWRITTEN_TURN_PREVIEW) : String(prompt).slice(0, 80);
   // r193:改写只影响写进命令行标准输入的内容;校验、指纹、预览、日志仍用原字符串。读文件是异步的,
   // 放在入口钩子之后、下面那道占位复查之前(复查兜住这段 await 期间新出现的占位),之后的复用 / 冷启同步段不再等它。
   // 不读图(绝大多数消息)时不 await:执行顺序与改动前相同,不多一个让出点。
@@ -3442,6 +3539,7 @@ async function handleChatPost(req, res) {
     ams: childEnv.CLAUDE_CODE_AUTO_MODE_SERVER ?? null,
     amm: childEnv.CLAUDE_CODE_AUTO_MODE_MODEL ?? null,
     genui,
+    headless: internal?.headless === true,
   });
   // r199:复用块包成闭包(块体原样不动,只此一份),由冷启前等待段之后的主流程调用,最多调两遍。返回 'handled' = 已回过应答
   // (复用成功回 200,或入口复核拒绝回了钩子给的应答);'stale' = 选中的进程这次用不成(已放锁、清占位);'none' = 没有可复用的空闲进程。
@@ -3643,7 +3741,12 @@ async function handleChatPost(req, res) {
           // 常驻开 → 按空闲回收时长留着;常驻关 → 只在手上还有新鲜活后台任务时留着,都结束、收尾宽限过后就关。不同步的话,常驻开时起的进程被
           // 常驻关的消息沿用('defer')后,后台任务结束了仍会按空闲回收时长(可能是几小时或"从不")留着。
           // 选进程时的判定(reuseModeWithoutDeferral)读的是这里同步之前的值,即上一回合的常驻开关。
-          s.keepAlive = wantKeepAlive;
+          // r300: 无人值守自动化沿用（如 defer 有活后台任务）时保护原 keepAlive 不被自动化 keepAlive:false 覆写
+          if (internal?.headless !== true) {
+            s.keepAlive = wantKeepAlive;
+          }
+          s.headless = internal?.headless === true;
+          s.headlessDenyCount = 0;
           // r151a:服务端门控降级 —— 复用的进程不会再发 init,降级信号在本回合开头直接补发。
           if (autoGate.downgraded) deliverModeMismatch(s, autoGate.downgraded);
           // r151q 第 9 项 (a)/(c):本回合是不是内部回合(跨会话自动处理)记在槽上;起的是用户回合就清掉"用户在等"。
@@ -3660,6 +3763,8 @@ async function handleChatPost(req, res) {
           try {
             s.input.push(userTurnMessage(turnContent, messageUuid));
           } catch (err) {
+            s.headless = false;
+            s.headlessDenyCount = 0;
             if (messageUuid) abortHandoff(messageUuid);
             throw err;
           }
@@ -3842,6 +3947,7 @@ async function handleChatPost(req, res) {
     const draftId = (!sessionId && typeof req.body?.draftId === 'string' && req.body.draftId) ? req.body.draftId : null;
     preparedSession = await runPrepareSessionHooks(Object.freeze({
       sessionId: sessionId || null, draftId, cwd: workingDir, model, thirdPartyProvider, guiMode: chosenMode,
+      headless: internal?.headless === true,
     }));
   }
   // prepare 之后被放弃的冷启:通知钩子撤掉它准备的资源(没走到建槽/起进程)。
@@ -4001,6 +4107,8 @@ async function handleChatPost(req, res) {
     turnStopRequested: false,
     // 跨会话回合里有没有用户消息被 409 过(收尾时据此给"用户在等"续期,见 settleSlotTurn);冷启占位期被拒的,开回合时标记还没到期。
     userWaitedDuringTurn: !!internal && userWaitingOnSession(sessionId),
+    headless: internal?.headless === true,
+    headlessDenyCount: 0,
     metricsTracker: new TurnMetricsTracker(),
   };
   slot.metricsTracker.startTurn(Date.now(), { isCompact: isManualCompactPrompt(turnPrompt) });
@@ -4079,17 +4187,23 @@ async function handleChatPost(req, res) {
     // MCP 服务器要用户填表(elicitation)。走与授权卡同一张挂起表 → 停止/进程退出的清卡
     // 对它天然生效。不自设超时:撤单权在 MCP 服务器(默认 60s),到点经 opts.signal 撤卡。
     // 只有外部 stdio/http server 会发,SDK 进程内 server 不支持该能力。
-    onElicitation: (request, opts = {}) => requestElicitation({
-      ...request, sessionId: slot.sessionId, cwd: slot.cwd, signal: opts.signal,
-    }),
+    onElicitation: (request, opts = {}) => (
+      slot.headless === true
+        ? Promise.resolve({ action: 'cancel' })
+        : requestElicitation({
+          ...request, sessionId: slot.sessionId, cwd: slot.cwd, signal: opts.signal,
+        })
+    ),
     // CLI 要宿主渲染阻塞对话框。onUserDialog 与 supportedDialogKinds 必须成对给:
     // 只给 kinds 不给回调 SDK 在选项入口就抛;只给回调不声明 kind 则 CLI 一条都不发
     // (失败闭合:未声明的 kind 退回无对话框行为,拒答就是经典报错结束回合)。
     onUserDialog: (request, opts = {}) => (
-      request?.dialogKind === 'refusal_fallback_prompt'
-        ? requestUserDialog({ ...request, sessionId: slot.sessionId, cwd: slot.cwd, signal: opts.signal })
-        // 协议要求:认不出的 kind 必须回 cancelled,CLI 据此走该对话框的默认行为。
-        : Promise.resolve({ behavior: 'cancelled' })
+      slot.headless === true
+        ? Promise.resolve({ behavior: 'cancelled' })
+        : request?.dialogKind === 'refusal_fallback_prompt'
+          ? requestUserDialog({ ...request, sessionId: slot.sessionId, cwd: slot.cwd, signal: opts.signal })
+          // 协议要求:认不出的 kind 必须回 cancelled,CLI 据此走该对话框的默认行为。
+          : Promise.resolve({ behavior: 'cancelled' })
     ),
     supportedDialogKinds: ['refusal_fallback_prompt'],
     // 返回 {continue:true} 的 no-op PreToolUse hook。注:曾以为它修 "Stream closed",经 opus
@@ -4197,6 +4311,8 @@ async function handleChatPost(req, res) {
     q = startQuery();
     slot.query = q;
   } catch (err) {
+    slot.headless = false;
+    slot.headlessDenyCount = 0;
     activeProcesses.delete(procId);
     if (hasRuntimeHook('processEnded')) {
       callRuntimeHook('processEnded', { procId, sessionId: slot.sessionId || null, query: slot.query || null, reason: 'start_failed', prepared: slot.preparedSession || null });
@@ -6255,6 +6371,21 @@ function stopTimeoutResult(pid, owner) {
       pid, owner, status: 'stopping', stopped: false,
     },
   };
+}
+
+/**
+ * r300: 服务端内部停止某个运行中会话进程的薄封装（复用 applyStop）。
+ */
+export function stopInternalTurn(pid, { hard = true, allTasks = true } = {}) {
+  const slot = activeProcesses.get(pid);
+  if (!slot) return false;
+  applyStop(slot, pid, { hard: hard === true, allTasks: allTasks === true });
+  // 若进程尚在冷启尚未建出 query 对象，同步拉响 abortController 与关输入，避免等满 2s 兜底窗
+  if (hard === true && !slot.query) {
+    try { slot.abort?.abort(); } catch {}
+    try { slot.input?.close(); } catch {}
+  }
+  return true;
 }
 
 // 停止的实际动作(硬/选择性两条路径的时序与改动前逐字节一致)。flags = {hard, allTasks},

@@ -218,6 +218,7 @@ async function maybeStopIdle(inst, sessionId) {
 // 资格:enabled===true、第三方默认开关(官方不受影响)、驱动有效、本后端未被单实例锁挡住、有正式会话编号。
 // 符合条件时 await ensureRuntime 并把结果挂在返回对象 computerUse 键下交给 sessionOptions(经 view.prepared)。
 async function handlePrepareProcess(inst, view) {
+  if (view?.headless === true) return null;
   if (current !== inst) return null;
   const state = getState(inst);
   if (!state || state.enabled !== true) return null;
@@ -287,6 +288,7 @@ async function handlePrepareProcess(inst, view) {
 // ── 钩子:sessionOptions(同步)──────────────────────────────────────────────
 // 只对本次冷启 prepare 成功且仍有效的槽注入两个 stdio MCP、43 个允许工具与 22 个禁用工具;令牌按进程登记。
 function handleSessionOptions(inst, view) {
+  if (view?.headless === true) return null;
   if (current !== inst) return null;
   const cu = view?.prepared?.computerUse;
   if (!cu || cu.inject !== true) return null;

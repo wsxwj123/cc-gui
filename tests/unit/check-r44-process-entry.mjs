@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// R44 / r275 版式 C: 12 功能面板清单（含 processes）统一迁入左栏 SidebarQuickPanels + 底栏独立设置入口，
+// R44 / r275 / r300 版式 C: 13 功能面板清单（含 processes、automations）统一迁入左栏 SidebarQuickPanels + 底栏独立设置入口，
 // 同时完整保留 PANEL_MAP 键序（Cmd/Ctrl+7 直达进程面板）、PANEL_SHORT 短名、设置页内嵌 ProcessPanel 与索引。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -14,14 +14,15 @@ const sidebarPanels = read('client/src/components/SidebarQuickPanels.jsx');
 const settings = read('client/src/components/SettingsPanel.jsx');
 const procPanel = read('client/src/components/ProcessPanel.jsx');
 
-// ① r275 版式 C：旧右侧常驻竖轨 RAIL_PANEL_IDS / RightPanelRail 已删除；
-//    12 功能面板清单 TOOL_PANEL_IDS 含 processes 且硬排除 settings（settings 为底栏独立入口），
+// ① r275/r300 版式 C：旧右侧常驻竖轨 RAIL_PANEL_IDS / RightPanelRail 已删除；
+//    13 功能面板清单 TOOL_PANEL_IDS 含 processes 与 automations 且硬排除 settings（settings 为底栏独立入口），
 //    每项在 App.jsx PANEL_MAP 中均有定义。
 assert.ok(!/const RAIL_PANEL_IDS\b/.test(app), '旧右侧竖轨 RAIL_PANEL_IDS 已删除');
 assert.ok(!/function RightPanelRail\b/.test(app), '旧右侧竖轨 RightPanelRail 已删除');
-assert.equal(TOOL_PANEL_IDS.length, 12, `12 功能面板清单长度须为 12(实际 ${TOOL_PANEL_IDS.length})`);
-assert.ok(TOOL_PANEL_IDS.includes('processes'), '12 功能面板清单须包含 processes');
-assert.ok(!TOOL_PANEL_IDS.includes('settings'), '12 功能面板清单不得包含底栏独立入口 settings');
+assert.equal(TOOL_PANEL_IDS.length, 13, `13 功能面板清单长度须为 13(实际 ${TOOL_PANEL_IDS.length})`);
+assert.ok(TOOL_PANEL_IDS.includes('processes'), '13 功能面板清单须包含 processes');
+assert.ok(TOOL_PANEL_IDS.includes('automations'), '13 功能面板清单须包含 automations');
+assert.ok(!TOOL_PANEL_IDS.includes('settings'), '13 功能面板清单不得包含底栏独立入口 settings');
 assert.ok(sidebarPanels.includes('TOOL_PANEL_IDS'), 'SidebarQuickPanels 消费 TOOL_PANEL_IDS');
 assert.ok(sidebarPanels.includes('data-cgui="settings-btn"'), 'SidebarQuickPanels 独立渲染底栏 settings-btn');
 for (const id of PANEL_MAP_ORDER) {
@@ -48,4 +49,4 @@ assert.ok(/export function ProcessPanel\(\{ embedded = false \}\)/.test(procPane
 assert.ok(/\{ id: 'set-processes', tab: 'advanced', title: '进程管理 \/ 停止'/.test(settings),
   '进程管理必须登记进 SETTINGS_INDEX(否则设置搜索框搜不到)');
 
-console.log('R44/r275 进程入口与 12 功能面板清单审计通过(12 功能面板含 processes + 底栏独立设置 + PANEL_MAP/Cmd+7/设置内嵌保留)');
+console.log('R44/r275/r300 进程入口与 13 功能面板清单审计通过(13 功能面板含 processes + automations + 底栏独立设置 + PANEL_MAP/Cmd+7/设置内嵌保留)');
