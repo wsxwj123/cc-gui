@@ -15436,6 +15436,56 @@ export default function App() {
     };
   }, []);
 
+  // r296: 自定义皮肤在窗口顶部注入独立标题栏（如 QQ2007）时，[data-cgui="topbar"] 会被推到第二行，
+  // 此时左端已无 macOS 红黄绿灯，自动标记 data-cgui-topbar-displaced="1" 消除多余的 78px 留白。
+  useEffect(() => {
+    const html = document.documentElement;
+    let raf1 = 0;
+    let raf2 = 0;
+    const syncDisplaced = () => {
+      const bar = document.querySelector('[data-cgui="topbar"]');
+      if (!bar) return;
+      if (html.getAttribute('data-cgui-mac-overlay') !== '1') {
+        bar.removeAttribute('data-cgui-topbar-displaced');
+        return;
+      }
+      const top = bar.getBoundingClientRect().top;
+      if (Number.isFinite(top) && top >= 18) {
+        bar.setAttribute('data-cgui-topbar-displaced', '1');
+      } else {
+        bar.removeAttribute('data-cgui-topbar-displaced');
+      }
+    };
+    const schedule = () => {
+      if (raf1) cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      raf1 = requestAnimationFrame(() => {
+        raf1 = 0;
+        syncDisplaced();
+        raf2 = requestAnimationFrame(() => {
+          raf2 = 0;
+          syncDisplaced();
+        });
+      });
+    };
+    schedule();
+    const mo = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(schedule)
+      : null;
+    if (mo) {
+      mo.observe(html, { attributes: true, attributeFilter: ['data-cgui-mac-overlay', 'data-cgui-skin', 'style'] });
+    }
+    window.addEventListener('resize', schedule);
+    return () => {
+      if (raf1) cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      if (mo) mo.disconnect();
+      window.removeEventListener('resize', schedule);
+      const bar = document.querySelector('[data-cgui="topbar"]');
+      if (bar) bar.removeAttribute('data-cgui-topbar-displaced');
+    };
+  }, []);
+
   // r275 贯通顶栏「新建会话」按钮：与 Cmd/Ctrl+N 保持同一口径（作用于当前聚焦窗格）。
   const startDesktopNewChat = useCallback(() => {
     const st = useStore.getState();
