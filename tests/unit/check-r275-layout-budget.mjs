@@ -121,7 +121,7 @@ check('2. 扩大主区与窄窗浮动/折叠严格互斥，且仅 term/changes �
   }
 
   // 非支持面板（如 files）即使传 panelExpandedToMain=true 也不得进入扩大态
-  const nonExpandable = computeLayoutBudget({
+  const nonExpandableDocked = computeLayoutBudget({
     stageWidth: 720,
     rightOpen: true,
     rightPanelId: 'files',
@@ -130,8 +130,20 @@ check('2. 扩大主区与窄窗浮动/折叠严格互斥，且仅 term/changes �
     paneCount: 2,
     activeTabIndex: 0,
   });
-  assert.equal(nonExpandable.expanded, false);
-  assert.equal(nonExpandable.rightOverlay, true);
+  assert.equal(nonExpandableDocked.expanded, false);
+  assert.equal(nonExpandableDocked.rightOverlay, false, '单屏基准 720 - 341 = 379 >= 288 应保持停靠');
+
+  const nonExpandableNarrow = computeLayoutBudget({
+    stageWidth: 600,
+    rightOpen: true,
+    rightPanelId: 'files',
+    rightWidth: 340,
+    panelExpandedToMain: true,
+    paneCount: 2,
+    activeTabIndex: 0,
+  });
+  assert.equal(nonExpandableNarrow.expanded, false);
+  assert.equal(nonExpandableNarrow.rightOverlay, true, '极端窄窗 600 - 341 = 259 < 288 应回落浮动');
 });
 
 check('3. 浮动层宽上限遵循 min(rightWidth, max(260, stageWidth - 16))', () => {
@@ -169,85 +181,89 @@ check('3. 浮动层宽上限遵循 min(rightWidth, max(260, stageWidth - 16))', 
   assert.equal(mid.rightRenderWidth, 430);
 });
 
-check('4. 停靠 ↔ 浮动覆盖层 20px 滞回防抖边界准确', () => {
-  assert.equal(MIN_COMFORTABLE_PANE_PX, 288, '舒适分屏最小宽应为 288px（1440px@zoom1.2 稳稳 3 屏并排）');
-  // 2 屏需求 need = 2 * 288 = 576; rightWidth = 340 -> 停靠需 stageWidth >= 576 + 341 = 917
+check('4. 停靠 ↔ 浮动覆盖层按单屏基准 20px 滞回防抖准确（多分屏不被迫浮起遮挡）', () => {
+  assert.equal(MIN_COMFORTABLE_PANE_PX, 288, '舒适分屏最小宽应为 288px');
+  // r294：按至少保留 1 个舒适窗格宽判定停靠，need = 288; rightWidth = 340 -> 停靠需 stageWidth >= 288 + 341 = 629
   const rightWidth = 340;
-  const dockThreshold = 2 * MIN_COMFORTABLE_PANE_PX + rightWidth + 1; // 917
+  const dockThreshold = MIN_COMFORTABLE_PANE_PX + rightWidth + 1; // 629
 
-  // 从停靠态缩到 916 (< 917) -> 立刻切浮动
+  // 6 屏在常规宽度下（如 900px）打开右侧面板依然稳稳停靠，不浮起遮挡分屏
+  const sixPanesDocked = computeLayoutBudget({
+    stageWidth: 900,
+    rightOpen: true,
+    rightPanelId: 'files',
+    rightWidth,
+    paneCount: 6,
+    prevRightOverlay: false,
+  });
+  assert.equal(sixPanesDocked.rightOverlay, false);
+  assert.equal(sixPanesDocked.rightRenderWidth, rightWidth);
+
+  // 从停靠态缩到 628 (< 629) -> 立刻切浮动
   const enterOverlay = computeLayoutBudget({
     stageWidth: dockThreshold - 1,
     rightOpen: true,
     rightPanelId: 'files',
     rightWidth,
-    paneCount: 2,
+    paneCount: 6,
     prevRightOverlay: false,
   });
   assert.equal(enterOverlay.rightOverlay, true);
 
-  // 在滞回带内（965 .. 984）保持浮动不回弹闪烁
+  // 在滞回带内（629 .. 648）保持浮动不回弹闪烁
   const inHysteresis = computeLayoutBudget({
     stageWidth: dockThreshold + HYSTERESIS_PX - 1,
     rightOpen: true,
     rightPanelId: 'files',
     rightWidth,
-    paneCount: 2,
+    paneCount: 6,
     prevRightOverlay: true,
   });
   assert.equal(inHysteresis.rightOverlay, true);
 
-  // 超过 +20px（985）恢复停靠
+  // 超过 +20px（649）恢复停靠
   const exitOverlay = computeLayoutBudget({
     stageWidth: dockThreshold + HYSTERESIS_PX,
     rightOpen: true,
     rightPanelId: 'files',
     rightWidth,
-    paneCount: 2,
+    paneCount: 6,
     prevRightOverlay: true,
   });
   assert.equal(exitOverlay.rightOverlay, false);
   assert.equal(exitOverlay.rightRenderWidth, rightWidth);
 });
 
-check('5. 聊天区并发分屏折叠 20px 滞回防抖准确', () => {
-  // 无右侧面板，3 屏：2 屏门槛 576，3 屏门槛 864
-  // 降到 863 -> 立即折为 2 屏
-  const foldTo2 = computeLayoutBudget({
-    stageWidth: 3 * MIN_COMFORTABLE_PANE_PX - 1, // 863
-    rightOpen: false,
-    paneCount: 3,
-    activeTabIndex: 0,
-    prevFoldedTabs: false,
-    prevMaxVisiblePanes: 3,
-  });
-  assert.equal(foldTo2.foldedTabs, true);
-  assert.equal(foldTo2.maxVisiblePanes, 2);
+check('5. r294 分屏永不折叠隐藏，1..6 屏均全部可见供中间区横向滚动', () => {
+  for (let paneCount = 1; paneCount <= 6; paneCount += 1) {
+    const res = computeLayoutBudget({
+      stageWidth: 320,
+      rightOpen: true,
+      rightPanelId: 'files',
+      rightWidth: 300,
+      paneCount,
+      activeTabIndex: paneCount - 1,
+      prevFoldedTabs: true,
+      prevMaxVisiblePanes: 1,
+    });
+    assert.equal(res.foldedTabs, false, `${paneCount} 屏下不应折叠成标题栏标签`);
+    assert.equal(res.maxVisiblePanes, paneCount);
+    assert.deepEqual(res.visiblePaneIndices, Array.from({ length: paneCount }, (_, i) => i));
+  }
 
-  // 拉宽到 883（< 864 + 20 = 884）仍保持 2 屏不闪烁
-  const stay2 = computeLayoutBudget({
-    stageWidth: 3 * MIN_COMFORTABLE_PANE_PX + HYSTERESIS_PX - 1, // 883
-    rightOpen: false,
-    paneCount: 3,
+  // 常规宽度 6 屏 + 右侧停靠，同样保持全部 6 屏可见且不折叠
+  const desktopSix = computeLayoutBudget({
+    stageWidth: 1000,
+    rightOpen: true,
+    rightPanelId: 'files',
+    rightWidth: 300,
+    paneCount: 6,
     activeTabIndex: 0,
-    prevFoldedTabs: true,
-    prevMaxVisiblePanes: 2,
   });
-  assert.equal(stay2.foldedTabs, true);
-  assert.equal(stay2.maxVisiblePanes, 2);
-
-  // 拉宽到 884 恢复 3 屏并排
-  const unfoldTo3 = computeLayoutBudget({
-    stageWidth: 3 * MIN_COMFORTABLE_PANE_PX + HYSTERESIS_PX, // 884
-    rightOpen: false,
-    paneCount: 3,
-    activeTabIndex: 0,
-    prevFoldedTabs: true,
-    prevMaxVisiblePanes: 2,
-  });
-  assert.equal(unfoldTo3.foldedTabs, false);
-  assert.equal(unfoldTo3.maxVisiblePanes, 3);
-  assert.deepEqual(unfoldTo3.visiblePaneIndices, [0, 1, 2]);
+  assert.equal(desktopSix.rightOverlay, false);
+  assert.equal(desktopSix.foldedTabs, false);
+  assert.equal(desktopSix.maxVisiblePanes, 6);
+  assert.deepEqual(desktopSix.visiblePaneIndices, [0, 1, 2, 3, 4, 5]);
 });
 
 check('6. 确定性选窗：activeTabIndex 必留 + recentPaneOrder 优先 + 同距优先右侧 + 原索引升序', () => {

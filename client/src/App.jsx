@@ -1665,7 +1665,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
   const paneGenerations = useStore((s) => s.paneGenerations);
   const artifactDock = useStore((s) => s.artifactDock);
   const rowRef = useRef(null);
-  const MIN_PANE_PX = 240;
+  const MIN_PANE_PX = 320;
 
   // r275/r276: 按 paneCount 经 readPaneWeightsForCount/writePaneWeightsForCount 记忆比例权重；
   // 拖动期间通过 rAF 直接写 DOM flexGrow（布局 px 空间折算 --ui-zoom），松手才提交状态落盘；
@@ -1845,8 +1845,8 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
         const baseStyle = soloPane
           // 唯一窗格:填满,最低 320px(Layout C 规范)
           ? { flexGrow: 1, flexShrink: 1, minWidth: '320px' }
-          // 多窗格:按比例权重伸缩(默认等权),每格最低 240px（隐藏分屏 display:none 保活且权重冻结）
-          : { flexGrow: weights[i] ?? 1, flexShrink: 1, flexBasis: 0, minWidth: 240 };
+          // 多窗格:按比例权重伸缩(默认等权),每格最低 320px,超出中间容器宽时横向滚动浏览
+          : { flexGrow: weights[i] ?? 1, flexShrink: 1, flexBasis: 0, minWidth: MIN_PANE_PX };
         const paneStyle = isHiddenPane ? { ...baseStyle, display: 'none' } : baseStyle;
         return (
           <React.Fragment key={paneKey}>
