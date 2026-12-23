@@ -146,7 +146,10 @@ import { SlashCommandMenu } from './components/SlashCommandMenu.jsx';
 import { useAtRef } from './hooks/useAtRef.js';
 import { AtRefPanel } from './components/AtRefPanel.jsx';
 import { ModelBadge, ProviderAvatar, ProviderMark } from './components/ModelBadge.jsx';
-import { RemoteControlButton, ProviderSwitcher, ModelSelector, ProviderSourceBadge, AnchoredPopover } from './components/SessionSelectors.jsx';
+import {
+  RemoteControlButton, ProviderSwitcher, ModelSelector, ProviderSourceBadge, AnchoredPopover,
+  useModelCatalog, fetchProviderModelCandidates, savePickedProviderModels,
+} from './components/SessionSelectors.jsx';
 import { mergeProviderLists, rowIsCurrent, parseAvatar, searchMarks } from './utils/providerList.js';
 import { UsagePanel } from './components/UsagePanel.jsx';
 import { HomeUsage } from './components/HomeUsage.jsx';
@@ -12931,15 +12934,23 @@ function MobileSegmented({ options, onChange }) {
 function MobileModelPage({ permKey }) {
   const availableModels = useStore((s) => s.availableModels);
   const customModels = useStore((s) => s.customModels);
+  const storeProvider = useStore((s) => s.providerName || '');
   // 与桌面 ModelSelector / 徽章 / 发送同一条解析链(pin → 历史 → 全局 + context1m),
   // 见 utils/routing.js:旧的 `pin || global` 会让无 pin 的会话点 1M 开关时静默换模型,
   // 且手机页原先没叠 context1m,开关状态与徽章反向。
   const currentModel = useStore((s) => resolveSelectorModel(s, permKey));
+  const catalog = useModelCatalog();
+  const provider = catalog.provider || storeProvider;
+  const curProv = catalog.curProv;
+  const hasSelection = catalog.hasSelection;
+  const fetched = useStore((s) => s.fetchedByProvider[provider]) || EMPTY_ARRAY;
   const [customInput, setCustomInput] = useState('');
-  const [fetched, setFetched] = useState([]);
   const [fetchNote, setFetchNote] = useState('');
   const [fetching, setFetching] = useState(false);
   const [query, setQuery] = useState('');
+  const [pickCandidates, setPickCandidates] = useState(null);
+  const [pickExisting, setPickExisting] = useState(EMPTY_ARRAY);
+  const isCustomProvider = curProv?.kind === 'custom';
   // The desktop ModelSelector normally fetches the model catalogue; it isn't
   // mounted on phones. 手机批#3:改用 store.fetchModel(同一份 /api/model 落库逻辑,
   // 含 providerName/defaultEffort),不再内联重复一份。
@@ -12958,23 +12969,37 @@ function MobileModelPage({ permKey }) {
     useStore.getState().setModelFor(permKey, has1m ? base : `${base}[1m]`);
   };
   const addCustom = (v) => { useStore.getState().addCustomModel(v); pick(v); };
+  // r304: 手机端「拉取最新」复用桌面同一条候选拉取 + ModelPickModal 勾选写回链路。
   const doFetch = async () => {
     setFetching(true); setFetchNote('');
     try {
-      const r = await fetch('/api/provider/fetch-models', { method: 'POST' });
-      const d = await r.json();
-      if (!r.ok) throw new Error(d.error || '拉取失败');
-      setFetched(Array.isArray(d.models) ? d.models : []);
-      setFetchNote(d.note || (d.models?.length ? `已拉取 ${d.models.length} 个` : '未返回模型'));
+      const { candidates, existing, note } = await fetchProviderModelCandidates({
+        curProv, provider, availableModels, customModels, fetched, hasSelection,
+      });
+      if (!candidates.length) {
+        setFetchNote(note);
+      } else {
+        setPickExisting(existing);
+        setPickCandidates(candidates);
+        setFetchNote('');
+      }
     } catch (e) { setFetchNote('拉取失败：' + e.message); }
     setFetching(false);
+  };
+  const applyPick = async (ids) => {
+    const candidates = pickCandidates || [];
+    setPickCandidates(null);
+    try {
+      const res = await savePickedProviderModels({ curProv, candidates, ids });
+      if (res.note) setFetchNote(res.note);
+    } catch (e) { setFetchNote('保存失败：' + e.message); }
   };
   const q = query.trim().toLowerCase();
   const match = (id, name) => !q || id.toLowerCase().includes(q) || (name || '').toLowerCase().includes(q);
   const customRows = customModels
     .filter((id) => !availableModels.some((m) => m.id === id))
     .map((id) => ({ id, name: id.replace(/\[1m\]/i, ''), context1m: /\[1m\]/i.test(id) }));
-  const fetchedRows = fetched
+  const fetchedRows = ((isCustomProvider || hasSelection) ? EMPTY_ARRAY : fetched)
     .filter((id) => !availableModels.some((m) => m.id === id) && !customModels.includes(id))
     .filter((id) => match(id, id))
     .map((id) => ({ id, name: id }));
@@ -13062,6 +13087,15 @@ function MobileModelPage({ permKey }) {
         );
       })}
       {/* 修正批#5:原底部「自定义模型 ID」块已上移到页顶。 */}
+      {pickCandidates && (
+        <ModelPickModal
+          candidates={pickCandidates}
+          existing={pickExisting}
+          title={curProv?.name || provider ? `选择模型（${curProv?.name || provider}）` : '选择模型'}
+          onClose={() => setPickCandidates(null)}
+          onConfirm={applyPick}
+        />
+      )}
     </div>
   );
 }
@@ -14004,7 +14038,12 @@ function MobileProviderPage({ permKey, onPicked, onManage }) {
       .then((d) => setHiddenProviders(new Set(Array.isArray(d.hidden) ? d.hidden : [])))
       .catch(() => {});
   };
-  useEffect(load, []);
+  useEffect(() => {
+    load();
+    const onCh = () => load();
+    window.addEventListener('cgui:provider-change', onCh);
+    return () => window.removeEventListener('cgui:provider-change', onCh);
+  }, []);
   const isCur = (p) => rowIsCurrent(p, activeId); // 审计批挂账:兼配 dupOf
   // 既有切换链路原样保留(/api/provider/switch + clearModelOverrides + 双 fetch +
   // provider-change 广播),只加了成功返回值供 pickModel 判断。
