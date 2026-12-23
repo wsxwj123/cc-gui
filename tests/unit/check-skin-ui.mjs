@@ -39,6 +39,10 @@ import { validateManifest, validateT2Script, ICON_SEMANTIC_NAMES } from '../../s
   assert.ok(p.includes('"tier": 2'), 'r287: 附带扩展文件时须声明 "tier": 2');
   assert.ok(p.includes('开发者皮肤(本机)'), 'r287: 提示词指向界面准确开关名');
   assert.match(p, /手动导入|导入皮肤/, 'r287: 提示词包含普通用户手动导入指引');
+  // r301: 首页（新建会话页）布局适配与图标/元素一眼表意规范
+  assert.ok(p.includes('首页（新建会话页）与图标表意规范'), 'r301: 包含首页与图标表意规范段落');
+  assert.ok(p.includes('简洁首页') && p.includes('热力图'), 'r301: 注明兼顾标准首页热力图与简洁首页形态');
+  assert.ok(p.includes('一眼就能看出用途') && p.includes('严禁使用 emoji 充当 UI 图标'), 'r301: 注明每个图标与元素须一眼表意且禁 emoji');
 }
 
 // t2 内置示例:T1 两套 manifest 过服务端校验器(files 空集,纯变量);T2 示例过静态校验
