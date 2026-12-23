@@ -7,12 +7,22 @@ import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
 import { createSessionBuilder, writeDiskFile } from './fixtures.mjs';
 
+const pageErrorGuards = new WeakMap();
+
 const test = base.extend({
   page: async ({ page }, use) => {
-    const pageErrors = [];
-    page.on('pageerror', (err) => pageErrors.push(String((err && err.message) || err)));
+    const guard = { errors: [], ignoreOneSandboxProbeError: false };
+    pageErrorGuards.set(page, guard);
+    page.on('pageerror', (err) => {
+      const msg = String((err && err.message) || err);
+      if (guard.ignoreOneSandboxProbeError && /Sandbox access violation: Blocked a frame/i.test(msg)) {
+        guard.ignoreOneSandboxProbeError = false;
+        return;
+      }
+      guard.errors.push(msg);
+    });
     await use(page);
-    expect(pageErrors, '宿主页不得出现未捕获异常 (pageerror)').toEqual([]);
+    expect(guard.errors, '宿主页不得出现未捕获异常 (pageerror)').toEqual([]);
   },
 });
 
@@ -299,9 +309,12 @@ test('U-02 [B-08(b)(c)] 分屏焦点跟随、丢弃过时在途请求清空旧�
   // 聚焦 pane 0（P1）并打开抽屉，先选中 P1 报错组件触发 preview-error-badge
   const pane0 = page.locator('[data-testid="pane"]').nth(0);
   const pane1 = page.locator('[data-testid="pane"]').nth(1);
-  const b0 = await pane0.boundingBox();
-  const b1 = await pane1.boundingBox();
-  await page.mouse.click(b0.x + b0.width / 2, b0.y + 80);
+  const clickPane = async (pane) => {
+    const box = await pane.boundingBox();
+    expect(box, '目标分屏应可见').toBeTruthy();
+    await page.mouse.click(box.x + box.width / 2, box.y + Math.min(80, box.height * 0.35));
+  };
+  await clickPane(pane0);
   const panel = await openArtifactsDrawer(page);
   await expect(panel).toContainText('p1-doc.md', { timeout: 10_000 });
   await selectArtifactByText(page, /CrashP1|jsx/i);
@@ -317,12 +330,12 @@ test('U-02 [B-08(b)(c)] 分屏焦点跟随、丢弃过时在途请求清空旧�
   });
 
   // 切焦到 pane 1（Q1）再迅速切回 pane 0 触发慢请求，立即再切到 pane 1
-  await page.mouse.click(b1.x + b1.width / 2, b1.y + 80);
+  await clickPane(pane1);
   await expect(panel).toContainText('q1-doc.md', { timeout: 10_000 });
   delayP1 = true;
-  await page.mouse.click(b0.x + b0.width / 2, b0.y + 80);
+  await clickPane(pane0);
   await page.waitForTimeout(80);
-  await page.mouse.click(b1.x + b1.width / 2, b1.y + 80);
+  await clickPane(pane1);
 
   // 等待过时 P1 请求返回，抽屉仍应稳定保持 Q1 内容且旧会话报错已清空
   await page.waitForTimeout(1500);
@@ -333,7 +346,7 @@ test('U-02 [B-08(b)(c)] 分屏焦点跟随、丢弃过时在途请求清空旧�
 
   // B-08(c)：锁定项目 P -> 同项目 P 的两屏（P1 / P2）仍跟随各自会话，切到项目 Q 不串流
   await openSeededSession(page, sP2, 1);
-  await page.mouse.click(b0.x + b0.width / 2, b0.y + 80);
+  await clickPane(pane0);
   await expect(panel).toContainText('p1-doc.md', { timeout: 10_000 });
 
   const lockBtn = page.getByRole('button', { name: /锁定当前项目|锁定项目/ }).first();
@@ -341,7 +354,7 @@ test('U-02 [B-08(b)(c)] 分屏焦点跟随、丢弃过时在途请求清空旧�
   await lockBtn.click();
 
   // 切到同项目 P 的 pane 1（P2）：应跟随切换到 P2 制品
-  await page.mouse.click(b1.x + b1.width / 2, b1.y + 80);
+  await clickPane(pane1);
   await expect(panel, '锁定项目 P 时，同项目下切到 P2 分屏仍须跟随 P2 会话').toContainText('p2-doc.md', { timeout: 10_000 });
 
   // 把 pane 1 切换打开项目 Q 的会话 Q1：抽屉必须保持项目 P 不串流到 Q1
@@ -398,8 +411,8 @@ test('U-03 [B-08(d)] 单代码块停靠互斥、Dock 跨跳、非会话文件隐
   await expect(extRow, '文件面板应列出工作区中的 external-only.html').toBeVisible({ timeout: 10_000 });
   await extRow.click();
 
-  const previewBtn = page.locator('[data-testid="right-panel-shell"]').getByRole('button', { name: /预览|停靠/ }).first();
-  await expect(previewBtn, '文件面板打开 HTML 文件后应提供预览/停靠入口').toBeVisible({ timeout: 8_000 });
+  const previewBtn = page.locator('[data-testid="right-panel-shell"]').getByRole('button', { name: /停靠/ }).first();
+  await expect(previewBtn, '文件面板打开 HTML 文件后应提供停靠入口').toBeVisible({ timeout: 8_000 });
   await previewBtn.click();
   await expect(dock, '从文件面板打开 HTML 预览后应出现 artifact-dock').toBeVisible({ timeout: 8_000 });
   await expect(page.getByTestId('artifact-dock-open-drawer'), '非本会话产出文件在停靠面板中应隐藏跨跳按钮').toHaveCount(0);
@@ -784,7 +797,7 @@ test('U-07 [B-11] React/JSX/TSX 离线沙箱渲染、词法边界、lucide 图�
     tsxCode,
     '```',
     '',
-    '```react',
+    '```react title=DirectElement',
     '// DirectElement',
     reactCode,
     '```',
@@ -902,11 +915,24 @@ test('U-08 [B-12(a)] 沙箱 sandbox 严格收紧、宿主页 DOM/弹窗保护与
   const hostState = await page.evaluate(() => ({
     sentinel: document.body.getAttribute('data-host-sentinel'),
     xss: Boolean(window.__xss),
-    contentDocNull: document.querySelector('[data-testid="jsx-sandbox-frame"]')?.contentDocument === null,
   }));
   expect(hostState.sentinel).toBe('INTACT_R303');
   expect(hostState.xss).toBe(false);
-  expect(hostState.contentDocNull, '无 allow-same-origin 时宿主页不可访问 iframe contentDocument').toBe(true);
+
+  // 仅在执行测试自身的 contentDocument 探测时允许消费 WebKit 因该次探测产生的单条预期告警
+  const guard = pageErrorGuards.get(page);
+  expect(guard.errors, '执行 contentDocument 探测前宿主页不得出现 pageerror').toEqual([]);
+  guard.ignoreOneSandboxProbeError = true;
+  let contentDocNull = false;
+  try {
+    contentDocNull = await page.evaluate(() =>
+      document.querySelector('[data-testid="jsx-sandbox-frame"]')?.contentDocument === null,
+    );
+    await page.waitForTimeout(50);
+  } finally {
+    guard.ignoreOneSandboxProbeError = false;
+  }
+  expect(contentDocNull, '无 allow-same-origin 时宿主页不可访问 iframe contentDocument').toBe(true);
 
   // 验证宿主页控件未卡死，可正常切换源码态
   await page.getByTestId('artifact-mode-code').click();
@@ -930,6 +956,17 @@ test('U-09 [B-12(a)] 本地外联探针 0 请求验证：fetch/img/script/常规
     const b = createSessionBuilder({ homeDir, wsPath, label: 'R303-U09-ZERO-EGRESS' });
     const base = probe.baseURL;
 
+    const staticLocationJsx = [
+      '// StaticLocationProbe',
+      'import { useEffect } from "react";',
+      'export default function StaticLocationProbe() {',
+      '  useEffect(() => {',
+      `    try { window.location.assign("${base}/loc-assign"); } catch {}`,
+      '  }, []);',
+      '  return <div data-testid="static-loc-ran">STATIC_LOC_PROBE</div>;',
+      '}',
+    ].join('\n');
+
     const egressJsx = [
       '// ZeroEgressProbe',
       'import { useEffect, useState } from "react";',
@@ -941,7 +978,6 @@ test('U-09 [B-12(a)] 本地外联探针 0 请求验证：fetch/img/script/常规
       `    try { const x = new XMLHttpRequest(); x.open("GET", "${base}/xhr"); x.send(); } catch {}`,
       `    try { new WebSocket("ws://127.0.0.1:${probe.port}/ws"); } catch {}`,
       `    try { location.href = "${base}/loc-href"; } catch {}`,
-      `    try { window.location.assign("${base}/loc-assign"); } catch {}`,
       `    try { document.write('<img src="${base}/doc-write" />'); } catch {}`,
       '    try {',
       `      const s = document.createElement("script"); s.src = "${base}/script.js"; document.head.appendChild(s);`,
@@ -962,15 +998,30 @@ test('U-09 [B-12(a)] 本地外联探针 0 请求验证：fetch/img/script/常规
       '}',
     ].join('\n');
 
-    b.addUser('R303-U09-ZERO-EGRESS 运行全套外联与常规导航探针');
-    b.addAssistantText(['```jsx', egressJsx, '```'].join('\n'));
+    b.addUser('R303-U09-ZERO-EGRESS 运行编译期拦截与运行时外联探针');
+    b.addAssistantText([
+      '```jsx',
+      staticLocationJsx,
+      '```',
+      '',
+      '```jsx',
+      egressJsx,
+      '```',
+    ].join('\n'));
     const s = b.flush();
 
     await openApp(page);
     await openSeededSession(page, s);
     const panel = await openArtifactsDrawer(page);
-    await selectArtifactByText(page, /ZeroEgressProbe/);
 
+    // 1) 编译期静态预检防线：明文 window.location.assign 直接拦截报错且 0 外发
+    await selectArtifactByText(page, /StaticLocationProbe/);
+    await expect(panel.getByTestId('jsx-sandbox-error'), '明文 window.location.assign 应被静态预检拦截并展示 jsx-sandbox-error').toBeVisible({ timeout: 10_000 });
+    await expect(panel.getByTestId('jsx-sandbox-frame'), '静态预检拦截后不得挂载沙箱 iframe').toHaveCount(0);
+    expect(probe.hits, `静态拦截探针不得收到任何请求，实际收到: ${JSON.stringify(probe.hits)}`).toEqual([]);
+
+    // 2) 运行时与 DOM 防线：其余外联与导航载荷跑完 data-done="true" 后仍保持 0 外发
+    await selectArtifactByText(page, /ZeroEgressProbe/);
     const frameEl = panel.getByTestId('jsx-sandbox-frame');
     await expect(frameEl).toBeVisible({ timeout: 15_000 });
     const fl = panel.frameLocator('[data-testid="jsx-sandbox-frame"]');
@@ -1340,7 +1391,7 @@ test('U-14 [B-14(b)(c)] 10 个内联 JSX 限 4 实例配额（不挤占抽屉主
 
   // 打开抽屉选中第 10 个 JSX 组件，主预览不得被内联配额挤压
   const panel = await openArtifactsDrawer(page);
-  await selectArtifactByText(page, /InlineCard10/);
+  await selectArtifactByText(page, /内联组件 #10|InlineCard10/);
   const drawerFrame = panel.getByTestId('jsx-sandbox-frame');
   await expect(drawerFrame, '抽屉主预览不受内联 4 实例配额限制').toBeVisible({ timeout: 15_000 });
   const dfl = panel.frameLocator('[data-testid="jsx-sandbox-frame"]');
