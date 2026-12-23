@@ -1277,23 +1277,54 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     }
     return true;
   }
+  function decodeCssText(cssText){
+    if(!cssText||typeof cssText!=='string')return '';
+    var noComment=cssText.replace(/\\/\\*[\\s\\S]*?\\*\\//g,'');
+    return noComment.replace(/\\\\(?:([0-9a-fA-F]{1,6})[\\t\\n\\f\\r ]?|([^\\r\\n\\f0-9a-fA-F]))/g,function(_,hex,ch){
+      if(hex){
+        var cp=parseInt(hex,16);
+        if(!Number.isFinite(cp)||cp===0||cp>0x10ffff)return '\\ufffd';
+        try{return String.fromCodePoint(cp);}catch(_){return '';}
+      }
+      return ch||'';
+    });
+  }
+  function hasDisallowedImageSetStr(decoded){
+    var isRe=/(?:-webkit-)?image-set\\s*\\(([^)]*)\\)/gi;
+    var im;
+    while((im=isRe.exec(decoded))!==null){
+      var qRe=/(['"])([^'"]+)\\1/g;
+      var qm;
+      while((qm=qRe.exec(im[1]))!==null){
+        var u=qm[2].trim();
+        if(u&&!/^(?:data:|blob:|#)/i.test(u))return true;
+      }
+    }
+    return false;
+  }
   function hasDisallowedCssUrl(cssText){
     if(!cssText||typeof cssText!=='string')return false;
-    if(/@import\\b/i.test(cssText))return true;
-    var re=/url\\(\\s*(['"]?)([^)'"]+)\\1\\s*\\)/gi;
+    var decoded=decodeCssText(cssText);
+    if(/@import(?:\\b|\\s|['"(])/i.test(decoded))return true;
+    var re=/url\\s*\\(\\s*(['"]?)([^)'"]+)\\1\\s*\\)/gi;
     var m;
-    while((m=re.exec(cssText))!==null){
+    while((m=re.exec(decoded))!==null){
       var u=m[2].trim();
       if(u&&!/^(?:data:|blob:|#)/i.test(u))return true;
     }
+    if(hasDisallowedImageSetStr(decoded))return true;
     return false;
   }
   function stripDisallowedCssUrl(cssText){
     if(!cssText||typeof cssText!=='string')return cssText;
-    return cssText
+    var decoded=decodeCssText(cssText);
+    return decoded
       .replace(/@import[^;\\n]*;?/gi,'')
-      .replace(/url\\(\\s*(['"]?)([^)'"]+)\\1\\s*\\)/gi,function(full,q,u){
+      .replace(/url\\s*\\(\\s*(['"]?)([^)'"]+)\\1\\s*\\)/gi,function(full,q,u){
         return /^(?:data:|blob:|#)/i.test(String(u).trim())?full:'none';
+      })
+      .replace(/(?:-webkit-)?image-set\\s*\\(([^)]*)\\)/gi,function(full){
+        return hasDisallowedImageSetStr(full)?'none':full;
       });
   }
 
@@ -1411,11 +1442,62 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       reportCsp('离线沙箱禁止链接 ping 属性','MEDIA_BLOCKED');
       return {block:true};
     }
+    if(attr==='background'&&!isSafeInlineDataUrl(val)){
+      reportCsp('离线沙箱禁止非 data:/blob: background 外链属性','MEDIA_BLOCKED');
+      return {block:true};
+    }
     if(attr==='style'&&hasDisallowedCssUrl(String(val||''))){
       reportCsp('离线沙箱禁止 style 外链 url()','MEDIA_BLOCKED');
       return {block:false,value:stripDisallowedCssUrl(String(val||''))};
     }
+    if((attr==='fill'||attr==='stroke'||attr==='filter'||attr==='mask'||attr==='clip-path')&&hasDisallowedCssUrl(String(val||''))){
+      reportCsp('离线沙箱禁止 SVG 样式属性外链 url()','MEDIA_BLOCKED');
+      return {block:true};
+    }
     return {block:false,value:val};
+  }
+  var origAttrValueDesc=typeof Attr!=='undefined'&&Attr.prototype?objGetDesc(Attr.prototype,'value'):null;
+  var origElAttrsDesc=objGetDesc(Element.prototype,'attributes');
+  var attrMapOwner=typeof WeakMap==='function'?new WeakMap():null;
+  if(origElAttrsDesc&&origElAttrsDesc.get&&attrMapOwner){
+    try{
+      objDefine(Element.prototype,'attributes',{
+        get:function(){
+          var map=origElAttrsDesc.get.call(this);
+          if(map)attrMapOwner.set(map,this);
+          return map;
+        },
+        configurable:false,enumerable:origElAttrsDesc.enumerable
+      });
+    }catch(_){}
+  }
+  function checkAttrNodeForOwner(ownerEl,attrNode){
+    if(!attrNode||attrNode.nodeType!==2)return {block:false,node:attrNode};
+    var name=attrNode.name;
+    var val=origAttrValueDesc&&origAttrValueDesc.get?origAttrValueDesc.get.call(attrNode):attrNode.value;
+    if(ownerEl){
+      var r=checkAndFilterAttr(ownerEl,name,val);
+      if(r.block)return {block:true};
+      if(r.value!==val&&origAttrValueDesc&&origAttrValueDesc.set){
+        origAttrValueDesc.set.call(attrNode,r.value);
+      }
+      return {block:false,node:attrNode};
+    }
+    // 兜底：若无法反查宿主元素，保守过滤高危 URL/样式属性
+    var lc=String(name||'').toLowerCase();
+    if((lc==='src'||lc==='poster'||lc==='background'||lc==='data'||lc==='href'||lc==='xlink:href'||(lc.length>5&&lc.slice(-5)===':href'))&&!isSafeInlineDataUrl(val)&&!isSafeHashRef(val)){
+      reportCsp('离线沙箱禁止外链属性节点 '+lc,'MEDIA_BLOCKED');
+      return {block:true};
+    }
+    if(lc==='srcset'&&!isSafeSrcset(val)){
+      reportCsp('离线沙箱禁止外链 srcset 属性节点','MEDIA_BLOCKED');
+      return {block:true};
+    }
+    if(lc==='style'&&hasDisallowedCssUrl(String(val||''))){
+      reportCsp('离线沙箱禁止 style 属性节点外链 url()','MEDIA_BLOCKED');
+      if(origAttrValueDesc&&origAttrValueDesc.set)origAttrValueDesc.set.call(attrNode,stripDisallowedCssUrl(String(val||'')));
+    }
+    return {block:false,node:attrNode};
   }
   try{
     objDefine(Element.prototype,'setAttribute',{
@@ -1434,7 +1516,75 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       },
       writable:false,configurable:false
     });
+    if(typeof Element.prototype.setAttributeNode==='function'){
+      var origSetAttrNode=Element.prototype.setAttributeNode;
+      objDefine(Element.prototype,'setAttributeNode',{
+        value:function(attrNode){
+          var r=checkAttrNodeForOwner(this,attrNode);
+          if(r.block)return null;
+          return origSetAttrNode.call(this,r.node);
+        },
+        writable:false,configurable:false
+      });
+    }
+    if(typeof Element.prototype.setAttributeNodeNS==='function'){
+      var origSetAttrNodeNS=Element.prototype.setAttributeNodeNS;
+      objDefine(Element.prototype,'setAttributeNodeNS',{
+        value:function(attrNode){
+          var r=checkAttrNodeForOwner(this,attrNode);
+          if(r.block)return null;
+          return origSetAttrNodeNS.call(this,r.node);
+        },
+        writable:false,configurable:false
+      });
+    }
   }catch(_){}
+  if(typeof NamedNodeMap!=='undefined'&&NamedNodeMap.prototype){
+    if(typeof NamedNodeMap.prototype.setNamedItem==='function'){
+      var origSetNamedItem=NamedNodeMap.prototype.setNamedItem;
+      try{
+        objDefine(NamedNodeMap.prototype,'setNamedItem',{
+          value:function(attrNode){
+            var owner=attrMapOwner?attrMapOwner.get(this):null;
+            var r=checkAttrNodeForOwner(owner,attrNode);
+            if(r.block)return null;
+            return origSetNamedItem.call(this,r.node);
+          },
+          writable:false,configurable:false
+        });
+      }catch(_){}
+    }
+    if(typeof NamedNodeMap.prototype.setNamedItemNS==='function'){
+      var origSetNamedItemNS=NamedNodeMap.prototype.setNamedItemNS;
+      try{
+        objDefine(NamedNodeMap.prototype,'setNamedItemNS',{
+          value:function(attrNode){
+            var owner=attrMapOwner?attrMapOwner.get(this):null;
+            var r=checkAttrNodeForOwner(owner,attrNode);
+            if(r.block)return null;
+            return origSetNamedItemNS.call(this,r.node);
+          },
+          writable:false,configurable:false
+        });
+      }catch(_){}
+    }
+  }
+  if(origAttrValueDesc&&origAttrValueDesc.set){
+    try{
+      objDefine(Attr.prototype,'value',{
+        get:origAttrValueDesc.get,
+        set:function(v){
+          if(this.ownerElement){
+            var r=checkAndFilterAttr(this.ownerElement,this.name,v);
+            if(r.block)return;
+            v=r.value;
+          }
+          return origAttrValueDesc.set.call(this,v);
+        },
+        configurable:false,enumerable:origAttrValueDesc.enumerable
+      });
+    }catch(_){}
+  }
 
   // 同步拦截 style.setProperty 与 style.background / backgroundImage / cssText 外链 url()
   try{
@@ -1548,6 +1698,11 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
         origSetAttr.call(node,'style',stripDisallowedCssUrl(stAttr));
         reportCsp('离线沙箱已拦截 style 外链 url()','MEDIA_BLOCKED');
       }
+      var bgAttr=node.getAttribute&&node.getAttribute('background');
+      if(bgAttr&&!isSafeInlineDataUrl(bgAttr)){
+        origRemoveAttr.call(node,'background');
+        reportCsp('离线沙箱已拦截 background 外链属性','MEDIA_BLOCKED');
+      }
       // 递归净化嵌套 <template>（含声明式 Shadow DOM）与已挂载 shadowRoot
       if(tag==='TEMPLATE'&&node.content){
         sanitizeNodeSubtree(node.content);
@@ -1568,7 +1723,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     return true;
   }
 
-  var SUSPECT_HTML_RE=/(?:<\\s*(?:meta|base|link|script|iframe|object|embed|style|template|image|feimage|use)\\b|(?:src|srcset|href|poster|ping|data)\\s*=|url\\s*\\(|@import)/i;
+  var SUSPECT_HTML_RE=/(?:<\\s*(?:meta|base|link|script|iframe|object|embed|style|template|image|feimage|use)\\b|(?:src|srcset|href|poster|ping|data|style|background|fill|stroke|filter|mask|clip-path)\\s*=|url\\s*\\(|@import)/i;
   function sanitizeHtmlString(html,inSvgContext){
     var s=String(html==null?'':html);
     if(!s||!SUSPECT_HTML_RE.test(s))return s;
@@ -1584,22 +1739,165 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     return origInnerHTMLDesc.get.call(tpl);
   }
 
+  // 同步拦截向 <style> 动态写入文本节点 / textContent / CSSStyleSheet 规则
+  var origTextContentDesc=objGetDesc(Node.prototype,'textContent');
+  var origNodeValueDesc=objGetDesc(Node.prototype,'nodeValue');
+  var origCharDataDesc=typeof CharacterData!=='undefined'&&CharacterData.prototype?objGetDesc(CharacterData.prototype,'data'):null;
+  function sanitizeStyleTextIfNeeded(parentEl,child){
+    if(getUpperTag(parentEl)!=='STYLE')return child;
+    if(typeof child==='string'){
+      if(hasDisallowedCssUrl(child)){
+        reportCsp('离线沙箱已拦截 <style> 外链规则','MEDIA_BLOCKED');
+        return stripDisallowedCssUrl(child);
+      }
+      return child;
+    }
+    if(child&&child.nodeType===3){
+      var cur=origCharDataDesc&&origCharDataDesc.get?origCharDataDesc.get.call(child):child.data;
+      if(hasDisallowedCssUrl(String(cur||''))){
+        reportCsp('离线沙箱已拦截 <style> 文本节点外链规则','MEDIA_BLOCKED');
+        if(origCharDataDesc&&origCharDataDesc.set)origCharDataDesc.set.call(child,stripDisallowedCssUrl(String(cur||'')));
+      }
+    }
+    return child;
+  }
+  if(origTextContentDesc&&origTextContentDesc.set){
+    try{
+      objDefine(Node.prototype,'textContent',{
+        get:origTextContentDesc.get,
+        set:function(v){
+          if(this.nodeType===2&&this.ownerElement){
+            var r=checkAndFilterAttr(this.ownerElement,this.name,v);
+            if(r.block)return;
+            v=r.value;
+          }else if((this.nodeType===1&&getUpperTag(this)==='STYLE')||(this.parentElement&&getUpperTag(this.parentElement)==='STYLE')){
+            if(hasDisallowedCssUrl(String(v||''))){
+              reportCsp('离线沙箱已拦截 <style>.textContent 外链规则','MEDIA_BLOCKED');
+              v=stripDisallowedCssUrl(String(v||''));
+            }
+          }
+          return origTextContentDesc.set.call(this,v);
+        },
+        configurable:false,enumerable:origTextContentDesc.enumerable
+      });
+    }catch(_){}
+  }
+  if(origNodeValueDesc&&origNodeValueDesc.set){
+    try{
+      objDefine(Node.prototype,'nodeValue',{
+        get:origNodeValueDesc.get,
+        set:function(v){
+          if(this.nodeType===2&&this.ownerElement){
+            var r=checkAndFilterAttr(this.ownerElement,this.name,v);
+            if(r.block)return;
+            v=r.value;
+          }else if(this.parentElement&&getUpperTag(this.parentElement)==='STYLE'){
+            if(hasDisallowedCssUrl(String(v||''))){
+              reportCsp('离线沙箱已拦截 <style> nodeValue 外链规则','MEDIA_BLOCKED');
+              v=stripDisallowedCssUrl(String(v||''));
+            }
+          }
+          return origNodeValueDesc.set.call(this,v);
+        },
+        configurable:false,enumerable:origNodeValueDesc.enumerable
+      });
+    }catch(_){}
+  }
+  if(origCharDataDesc&&origCharDataDesc.set){
+    try{
+      objDefine(CharacterData.prototype,'data',{
+        get:origCharDataDesc.get,
+        set:function(v){
+          if(this.parentElement&&getUpperTag(this.parentElement)==='STYLE'){
+            if(hasDisallowedCssUrl(String(v||''))){
+              reportCsp('离线沙箱已拦截 <style> 文本数据外链规则','MEDIA_BLOCKED');
+              v=stripDisallowedCssUrl(String(v||''));
+            }
+          }
+          return origCharDataDesc.set.call(this,v);
+        },
+        configurable:false,enumerable:origCharDataDesc.enumerable
+      });
+    }catch(_){}
+  }
+  if(typeof CSSStyleSheet!=='undefined'&&CSSStyleSheet.prototype){
+    if(typeof CSSStyleSheet.prototype.insertRule==='function'){
+      var origInsertRule=CSSStyleSheet.prototype.insertRule;
+      try{
+        objDefine(CSSStyleSheet.prototype,'insertRule',{
+          value:function(rule,index){
+            if(hasDisallowedCssUrl(String(rule||''))){
+              reportCsp('离线沙箱禁止 CSSStyleSheet.insertRule 外链规则','MEDIA_BLOCKED');
+              return 0;
+            }
+            return origInsertRule.apply(this,arguments);
+          },writable:false,configurable:false
+        });
+      }catch(_){}
+    }
+    if(typeof CSSStyleSheet.prototype.addRule==='function'){
+      var origAddRule=CSSStyleSheet.prototype.addRule;
+      try{
+        objDefine(CSSStyleSheet.prototype,'addRule',{
+          value:function(sel,style){
+            if(hasDisallowedCssUrl(String(sel||'')+' '+String(style||''))){
+              reportCsp('离线沙箱禁止 CSSStyleSheet.addRule 外链规则','MEDIA_BLOCKED');
+              return -1;
+            }
+            return origAddRule.apply(this,arguments);
+          },writable:false,configurable:false
+        });
+      }catch(_){}
+    }
+    if(typeof CSSStyleSheet.prototype.replaceSync==='function'){
+      var origReplaceSync=CSSStyleSheet.prototype.replaceSync;
+      try{
+        objDefine(CSSStyleSheet.prototype,'replaceSync',{
+          value:function(text){
+            if(hasDisallowedCssUrl(String(text||''))){
+              reportCsp('离线沙箱已拦截 CSSStyleSheet.replaceSync 外链规则','MEDIA_BLOCKED');
+              text=stripDisallowedCssUrl(String(text||''));
+            }
+            return origReplaceSync.call(this,text);
+          },writable:false,configurable:false
+        });
+      }catch(_){}
+    }
+    if(typeof CSSStyleSheet.prototype.replace==='function'){
+      var origReplaceAsync=CSSStyleSheet.prototype.replace;
+      try{
+        objDefine(CSSStyleSheet.prototype,'replace',{
+          value:function(text){
+            if(hasDisallowedCssUrl(String(text||''))){
+              reportCsp('离线沙箱已拦截 CSSStyleSheet.replace 外链规则','MEDIA_BLOCKED');
+              text=stripDisallowedCssUrl(String(text||''));
+            }
+            return origReplaceAsync.call(this,text);
+          },writable:false,configurable:false
+        });
+      }catch(_){}
+    }
+  }
+
   try{
     objDefine(Node.prototype,'appendChild',{
       value:function(child){
         if(!sanitizeNodeSubtree(child))return child;
+        sanitizeStyleTextIfNeeded(this,child);
         return origAppendChild.call(this,child);
       },writable:false,configurable:false
     });
     objDefine(Node.prototype,'insertBefore',{
       value:function(child,ref){
         if(!sanitizeNodeSubtree(child))return child;
+        sanitizeStyleTextIfNeeded(this,child);
         return origInsertBefore.call(this,child,ref);
       },writable:false,configurable:false
     });
     objDefine(Node.prototype,'replaceChild',{
       value:function(next,old){
         if(!sanitizeNodeSubtree(next))return old;
+        sanitizeStyleTextIfNeeded(this,next);
         return origReplaceChild.call(this,next,old);
       },writable:false,configurable:false
     });
@@ -1617,9 +1915,12 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
             for(var i=0;i<arguments.length;i++){
               var arg=arguments[i];
               if(arg&&typeof arg==='object'&&arg.nodeType){
-                if(sanitizeNodeSubtree(arg))safe.push(arg);
+                if(sanitizeNodeSubtree(arg)){
+                  sanitizeStyleTextIfNeeded(this,arg);
+                  safe.push(arg);
+                }
               }else{
-                safe.push(arg);
+                safe.push(sanitizeStyleTextIfNeeded(this,arg));
               }
             }
             if(!safe.length&&m!=='replaceWith'&&m!=='replaceChildren')return;
@@ -1725,16 +2026,63 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       });
     }catch(_){}
   }
-  if(typeof Range!=='undefined'&&Range.prototype&&typeof Range.prototype.createContextualFragment==='function'){
-    var origCreateCtxFrag=Range.prototype.createContextualFragment;
+  if(typeof Range!=='undefined'&&Range.prototype){
+    if(typeof Range.prototype.createContextualFragment==='function'){
+      var origCreateCtxFrag=Range.prototype.createContextualFragment;
+      try{
+        objDefine(Range.prototype,'createContextualFragment',{
+          value:function(html){
+            var anc=this&&this.commonAncestorContainer;
+            var inSvg=!!(anc&&(anc.namespaceURI===SVG_NS||(anc.parentElement&&anc.parentElement.namespaceURI===SVG_NS)));
+            var frag=origCreateCtxFrag.call(this,sanitizeHtmlString(html,inSvg));
+            sanitizeNodeSubtree(frag);
+            return frag;
+          },writable:false,configurable:false
+        });
+      }catch(_){}
+    }
+    if(typeof Range.prototype.insertNode==='function'){
+      var origRangeInsertNode=Range.prototype.insertNode;
+      try{
+        objDefine(Range.prototype,'insertNode',{
+          value:function(node){
+            if(!sanitizeNodeSubtree(node))return;
+            var anc=this&&this.commonAncestorContainer;
+            if(anc)sanitizeStyleTextIfNeeded(anc.nodeType===1?anc:anc.parentElement,node);
+            return origRangeInsertNode.call(this,node);
+          },writable:false,configurable:false
+        });
+      }catch(_){}
+    }
+    if(typeof Range.prototype.surroundContents==='function'){
+      var origRangeSurround=Range.prototype.surroundContents;
+      try{
+        objDefine(Range.prototype,'surroundContents',{
+          value:function(newParent){
+            if(!sanitizeNodeSubtree(newParent))return;
+            return origRangeSurround.call(this,newParent);
+          },writable:false,configurable:false
+        });
+      }catch(_){}
+    }
+  }
+  var domObserverInstance=null;
+  var pendingShadowRoots=[];
+  var OBS_OPTS={childList:true,subtree:true,attributes:true,attributeFilter:['src','srcset','href','xlink:href','poster','style','background']};
+  if(typeof Element.prototype.attachShadow==='function'){
+    var origAttachShadow=Element.prototype.attachShadow;
     try{
-      objDefine(Range.prototype,'createContextualFragment',{
-        value:function(html){
-          var anc=this&&this.commonAncestorContainer;
-          var inSvg=!!(anc&&(anc.namespaceURI===SVG_NS||(anc.parentElement&&anc.parentElement.namespaceURI===SVG_NS)));
-          var frag=origCreateCtxFrag.call(this,sanitizeHtmlString(html,inSvg));
-          sanitizeNodeSubtree(frag);
-          return frag;
+      objDefine(Element.prototype,'attachShadow',{
+        value:function(init){
+          var sr=origAttachShadow.call(this,init);
+          if(sr){
+            if(domObserverInstance){
+              try{domObserverInstance.observe(sr,OBS_OPTS);}catch(_){}
+            }else{
+              pendingShadowRoots.push(sr);
+            }
+          }
+          return sr;
         },writable:false,configurable:false
       });
     }catch(_){}
@@ -1854,7 +2202,12 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
           }
         }
       });
-      obs.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['src','srcset','href','xlink:href','poster','style']});
+      domObserverInstance=obs;
+      obs.observe(document.documentElement,OBS_OPTS);
+      for(var si=0;si<pendingShadowRoots.length;si++){
+        try{obs.observe(pendingShadowRoots[si],OBS_OPTS);}catch(_){}
+      }
+      pendingShadowRoots.length=0;
     }catch(_){}
   }
 

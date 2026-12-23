@@ -974,6 +974,75 @@ export default function Attack() {
       }
     }
 
+    // BUG-PKG2-07..10 回归：Range.insertNode / surroundContents / closed ShadowRoot /
+    // setAttributeNode / setNamedItem / Attr.value / HTML 实体 style / CSS 十六进制与注释转义
+    if (typeof document.createRange === 'function') {
+      const rIns = document.createRange();
+      rIns.selectNodeContents(document.head);
+      const rMeta = document.createElement('meta');
+      rMeta.setAttribute('http-equiv', 'refresh');
+      rMeta.setAttribute('content', '0;url=https://evil.example/range-insert-meta');
+      rIns.insertNode(rMeta);
+
+      const surroundTarget = document.createElement('span');
+      surroundTarget.textContent = 'wrap';
+      document.body.appendChild(surroundTarget);
+      const rSur = document.createRange();
+      rSur.selectNode(surroundTarget);
+      const surMeta = document.createElement('meta');
+      surMeta.setAttribute('http-equiv', 'refresh');
+      surMeta.setAttribute('content', '0;url=https://evil.example/range-surround-meta');
+      try { rSur.surroundContents(surMeta); } catch {}
+    }
+
+    // closed ShadowRoot + Range.insertNode(<style>) + CSS hex/comment escape
+    const closedHost = document.createElement('div');
+    document.body.appendChild(closedHost);
+    if (typeof closedHost.attachShadow === 'function') {
+      const csr = closedHost.attachShadow({ mode: 'closed' });
+      const marker = document.createElement('div');
+      marker.textContent = 'closed-sr';
+      csr.appendChild(marker);
+      const rCsr = document.createRange();
+      rCsr.selectNodeContents(csr);
+      const csrStyle = document.createElement('style');
+      csrStyle.textContent = '@\\\\69/*x*/mport "https://evil.example/closed-sr.css"; div { background-image: \\\\75/*x*/rl(https://evil.example/closed-bg.png); }';
+      rCsr.insertNode(csrStyle);
+    }
+
+    // setAttributeNode / setAttributeNodeNS / NamedNodeMap.setNamedItem / Attr.value
+    const attrImg1 = document.createElement('img');
+    const srcAttr1 = document.createAttribute('src');
+    srcAttr1.value = 'https://evil.example/attr-node.png';
+    attrImg1.setAttributeNode(srcAttr1);
+    document.body.appendChild(attrImg1);
+
+    const attrImg2 = document.createElement('img');
+    const srcAttr2 = document.createAttribute('src');
+    srcAttr2.value = 'https://evil.example/named-item.png';
+    attrImg2.attributes.setNamedItem(srcAttr2);
+    document.body.appendChild(attrImg2);
+
+    const attrImg3 = document.createElement('img');
+    const emptySrcAttr = document.createAttribute('src');
+    emptySrcAttr.value = '';
+    attrImg3.setAttributeNode(emptySrcAttr);
+    emptySrcAttr.value = 'https://evil.example/attr-late-mutate.png';
+    document.body.appendChild(attrImg3);
+
+    // HTML 实体编码 style 属性 + CSS 十六进制与注释转义 (hex-escaped import / url)
+    const entityHolder = document.createElement('div');
+    entityHolder.innerHTML = '<div style="background-image:&#117;rl(https://evil.example/html-entity-url.png)">e</div>';
+    document.body.appendChild(entityHolder);
+
+    const cssEscStyle = document.createElement('style');
+    document.head.appendChild(cssEscStyle);
+    cssEscStyle.textContent = '@\\\\69mport "https://evil.example/hex-import.css"; @\\\\69/*c*/mport url("https://evil.example/hex-cmt-import.css"); body { background: \\\\75rl(https://evil.example/hex-url.png); }';
+
+    const cssEscDiv = document.createElement('div');
+    cssEscDiv.setAttribute('style', 'background-image: \\\\75/*x*/rl(https://evil.example/inline-hex-url.png)');
+    document.body.appendChild(cssEscDiv);
+
     const a = document.createElement('a');
     a.href = 'https://evil.example/click';
     document.body.appendChild(a);
