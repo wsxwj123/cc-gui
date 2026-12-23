@@ -2,11 +2,18 @@ import { Router } from 'express';
 import { readdir, stat, lstat, readFile, readlink, writeFile, rm, unlink } from 'fs/promises';
 import { createReadStream, watch as fsWatch } from 'fs';
 import { broadcast } from '../broadcast.js';
-import { dirname, join, resolve, relative, extname } from 'path';
+import { dirname, join, resolve, relative, extname, isAbsolute } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import { checkWorkspacePath, shouldFollowListedLink } from '../utils/safe-path.js';
+import { revealInFileManager } from '../utils/reveal-path.js';
+import {
+  hasUnsafeDotSegments,
+  hasWindowsReservedOrAds,
+  stripLocalWinLongPrefix,
+} from '../utils/artifact-id.js';
+import { isProtectedArtifactPath } from '../services/session-artifacts.js';
 import { gitIn } from '../services/launch-gate.js';
 import { isWorkspaceTrusted } from '../services/workspace-trust.js';
 import { rawResponseSecurityHeaders } from '../utils/raw-response-headers.js';
@@ -17,7 +24,7 @@ const HOME = homedir();
 // 安全:这些文件存鉴权/provider 凭据或"启动即执行"的配置,各有专用安全端点,绝不允许
 // 经通用文件写/删端点覆盖或删除 —— 否则已认证客户端(或 AI)可改写鉴权配置/把 provider
 // 指向自己的中转截获 token/植入恶意 MCP,把"可写 $HOME"升级为持久化控制(安全审计)。
-const PROTECTED_WRITE_RELPATHS = new Set([
+export const PROTECTED_WRITE_RELPATHS = new Set([
   join('.claude-gui', 'network.json'),        // 鉴权(passwordHash/tokenSecret)
   join('.claude-gui', 'custom-providers.json'), // 明文 provider apiKey
   // r22-②:生图 provider 同样明文存 apiKey(image.js 以 0600 落盘),此前漏在名单外 ——
@@ -326,6 +333,98 @@ router.post('/files/open', async (req, res) => {
     res.json({ ok: true, path: real });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /api/files/reveal  { path }
+ * r303: 在系统文件管理器中定位已存在的落盘普通文件。
+ * 校验顺序：非法字符 → 剥本地长路径 / 拒 UNC 与设备路径 → 词法前拒 `.`/`..` 段 →
+ * 拒 NTFS ADS 与 Windows DOS 保留设备名 → 绝对路径 → checkWorkspacePath 门禁 →
+ * !isProtectedArtifactPath → lstat 非符号链与普通文件校验 → revealInFileManager。
+ * 所有失败统一返回 { ok: false, code, error }，零路径回显。
+ */
+const REVEAL_ILLEGAL_CTRL_RE = /[\x00-\x1f\x7f"]/;
+router.post('/files/reveal', async (req, res) => {
+  const rawPath = req.body?.path;
+  if (typeof rawPath !== 'string' || !rawPath || REVEAL_ILLEGAL_CTRL_RE.test(rawPath)) {
+    return res.status(400).json({ ok: false, code: 'FILE_REVEAL_INVALID_PATH', error: '目标路径无效或包含非法字符' });
+  }
+  const stripped = stripLocalWinLongPrefix(rawPath);
+  if (stripped.isUnsafeNetworkOrDevice) {
+    return res.status(403).json({ ok: false, code: 'FILE_REVEAL_FORBIDDEN', error: '不支持定位网络共享或设备路径' });
+  }
+  // 词法归一化之前拦截 `.` / `..` 路径段（放行普通文件名点号如 spec.md、v1..v2.md）
+  if (hasUnsafeDotSegments(stripped.path)) {
+    return res.status(400).json({ ok: false, code: 'FILE_REVEAL_INVALID_PATH', error: '路径不允许包含相对路径段' });
+  }
+  // 拦截 NTFS ADS（非盘符冒号）与 Windows DOS 保留设备名（含多扩展名变体）
+  if (hasWindowsReservedOrAds(stripped.path)) {
+    return res.status(403).json({ ok: false, code: 'FILE_REVEAL_FORBIDDEN', error: '路径命中系统保留设备名或非法数据流' });
+  }
+  if (!isAbsolute(stripped.path)) {
+    return res.status(400).json({ ok: false, code: 'FILE_REVEAL_INVALID_PATH', error: '必须提供绝对文件路径' });
+  }
+  // 先于磁盘存在性探测拦截受保护凭据路径，消除 403/404 存在性侧信道
+  if (isProtectedArtifactPath(stripped.path, null)) {
+    return res.status(403).json({ ok: false, code: 'FILE_REVEAL_FORBIDDEN', error: '该路径受安全策略保护，禁止定位' });
+  }
+
+  try {
+    const gate = await checkWorkspacePath(stripped.path, {
+      mustExist: true,
+      requireCanonical: true,
+      allowUploadDir: false,
+    });
+    if (!gate.ok) {
+      if (gate.code === 'NOT_FOUND') {
+        return res.status(404).json({ ok: false, code: 'FILE_REVEAL_NOT_FOUND', error: '目标文件不存在' });
+      }
+      if (gate.code === 'TIMEOUT') {
+        return res.status(504).json({ ok: false, code: 'FILE_REVEAL_TIMEOUT', error: gate.message });
+      }
+      if (gate.status === 403) {
+        return res.status(403).json({ ok: false, code: 'FILE_REVEAL_FORBIDDEN', error: gate.message });
+      }
+      return res.status(400).json({ ok: false, code: 'FILE_REVEAL_INVALID_PATH', error: gate.message });
+    }
+
+    if (isProtectedArtifactPath(stripped.path, gate.real)) {
+      return res.status(403).json({ ok: false, code: 'FILE_REVEAL_FORBIDDEN', error: '该路径受安全策略保护，禁止定位' });
+    }
+
+    // lstat 校验目标自身不是符号链且为普通文件（拒绝目录、FIFO、设备文件、套接字）
+    let lexSt;
+    try {
+      lexSt = await lstat(gate.lexical);
+    } catch (e) {
+      if (e?.code === 'ENOENT') {
+        return res.status(404).json({ ok: false, code: 'FILE_REVEAL_NOT_FOUND', error: '目标文件不存在' });
+      }
+      return res.status(400).json({ ok: false, code: 'FILE_REVEAL_INVALID_PATH', error: '无法检查目标文件状态' });
+    }
+    if (lexSt.isSymbolicLink()) {
+      return res.status(403).json({ ok: false, code: 'FILE_REVEAL_FORBIDDEN', error: '禁止直接定位符号链接目标' });
+    }
+    if (!lexSt.isFile()) {
+      return res.status(400).json({ ok: false, code: 'FILE_REVEAL_NOT_REGULAR_FILE', error: '仅支持定位普通文件' });
+    }
+
+    let realSt;
+    try {
+      realSt = await lstat(gate.real);
+    } catch {
+      return res.status(404).json({ ok: false, code: 'FILE_REVEAL_NOT_FOUND', error: '目标文件不存在' });
+    }
+    if (!realSt.isFile()) {
+      return res.status(400).json({ ok: false, code: 'FILE_REVEAL_NOT_REGULAR_FILE', error: '仅支持定位普通文件' });
+    }
+
+    await revealInFileManager(gate.real);
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('[files/reveal] failed:', err?.code || err?.name || 'Error');
+    return res.status(500).json({ ok: false, code: 'FILE_REVEAL_FAILED', error: '在文件管理器中定位文件失败' });
   }
 });
 
