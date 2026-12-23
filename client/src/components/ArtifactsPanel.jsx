@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { save as tauriSaveDialog } from '@tauri-apps/plugin-dialog';
 import {
   AlertTriangle,
@@ -26,6 +26,7 @@ import { usePanelScope } from './PanelScopeContext.jsx';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { DiffViewer } from './DiffViewer.jsx';
 import { PreviewBody } from './ArtifactPreview.jsx';
+import { Splitter, useResizable } from '../hooks/useResizable.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { isTauri } from '../utils/pickDirectory.js';
@@ -43,18 +44,39 @@ import {
 } from '../../../server/utils/artifact-id.js';
 
 const EMPTY_ARRAY = Object.freeze([]);
-const SIDE_TOC_MIN_CONTAINER_WIDTH = 680;
-const SIDE_TOC_WIDTH = 200;
-const SIDE_TOC_MIN_BODY_WIDTH = 460;
+const SPLITTER_LAYOUT_PX = 1;
+const WIDE_LAYOUT_BREAKPOINT = 680;
+
+// ① 宽屏制品列表栏（左 ↔ 右）
+const DEFAULT_LIST_WIDTH = 210;
+const MIN_LIST_WIDTH = 148;
+const MAX_LIST_WIDTH = 380;
+const MIN_VIEWER_WIDTH = 340;
+const LIST_WIDTH_STORAGE_KEY = 'cgui-artifacts-list-width';
+
+// ② 宽屏 Markdown 侧栏目录大纲（TOC ↔ 正文）
+const SIDE_TOC_MIN_CONTAINER_WIDTH = 496;
+const SIDE_TOC_MIN_BODY_WIDTH = 340;
+const DEFAULT_TOC_WIDTH = 188;
+const MIN_TOC_WIDTH = 136;
+const MAX_TOC_WIDTH = 320;
+const TOC_WIDTH_STORAGE_KEY = 'cgui-artifacts-toc-width';
+
+// ③ 窄屏顶部制品列表（上 ↕ 下）
+const DEFAULT_LIST_HEIGHT = 156;
+const MIN_LIST_HEIGHT = 76;
+const MAX_LIST_HEIGHT = 360;
+const MIN_VIEWER_HEIGHT = 180;
+const LIST_HEIGHT_STORAGE_KEY = 'cgui-artifacts-list-height';
+
 const DRAFT_DEBOUNCE_MS = 300;
 const TOC_SCROLL_TOP_BREATHING = 12;
 const TOC_ACTIVATION_OFFSET = 24;
 
 const FILTER_TABS = Object.freeze([
-  { id: 'all', label: '核心', testId: 'artifacts-filter-all' },
-  { id: 'document', label: '文档', testId: 'artifacts-filter-document' },
-  { id: 'preview', label: '预览', testId: 'artifacts-filter-preview' },
-  { id: 'code', label: '代码', testId: 'artifacts-filter-code' },
+  { id: 'all', label: '全部', testId: 'artifacts-filter-all' },
+  { id: 'document', label: '文档与计划', testId: 'artifacts-filter-document' },
+  { id: 'preview', label: '交互预览', testId: 'artifacts-filter-preview' },
 ]);
 
 const OP_LABELS = Object.freeze(Object.assign(Object.create(null), {
@@ -212,7 +234,6 @@ function defaultViewModeFor(artifact, versionMeta) {
   if (!artifact) return 'preview';
   if (artifact.streaming) return 'code';
   if (versionMeta?.snapshotQuality === 'patch-only') return 'diff';
-  if (artifact.category === 'code' || artifact.renderKind === 'code') return 'code';
   if (canPreviewRenderKind(artifact.renderKind)) return 'preview';
   return 'code';
 }
@@ -228,9 +249,6 @@ function matchesFilter(artifact, filterId) {
   if (filterId === 'preview') {
     return artifact.category === 'preview';
   }
-  if (filterId === 'code') {
-    return artifact.category === 'code';
-  }
   return true;
 }
 
@@ -238,7 +256,6 @@ function categoryIcon(artifact) {
   if (!artifact) return FileText;
   if (artifact.category === 'plan' || artifact.sourceType === 'plan') return ClipboardList;
   if (artifact.category === 'preview') return Eye;
-  if (artifact.category === 'code') return Code2;
   return FileText;
 }
 
@@ -480,9 +497,8 @@ export function ArtifactsPanel() {
   useEffect(() => () => abortAllRequests(), [abortAllRequests]);
 
   // ── 列表、筛选、选中与详情状态 ─────────────────────────────────────────
-  const [activeFilter, setActiveFilter] = useState('all'); // 'all' | 'document' | 'preview' | 'code'
+  const [activeFilter, setActiveFilter] = useState('all'); // 'all' | 'document' | 'preview'
   const [serverArtifacts, setServerArtifacts] = useState([]);
-  const [codeArtifactCount, setCodeArtifactCount] = useState(0);
   const [listTruncated, setListTruncated] = useState(false);
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState(null);
@@ -515,13 +531,13 @@ export function ArtifactsPanel() {
   const [liveStreamRaw, setLiveStreamRaw] = useState(null);
   const [streamDrafts, setStreamDrafts] = useState([]);
   const draftSlotToArtifactIdRef = useRef(new Map()); // slotKey -> { id, langFamily, turnKey, turnUuid, wasStreaming }
-  const pendingSelectRef = useRef(null); // { sessionId?, artifactId, version?, triedIncludeCode?: boolean }
+  const pendingSelectRef = useRef(null); // { sessionId?, artifactId, version? }
 
   // 读取可能由外部事件在面板挂载前写入的待定位目标与实时流快照
   useEffect(() => {
     const pending = window.__cguiPendingArtifactSelect;
     if (pending && pending.artifactId) {
-      pendingSelectRef.current = { ...pending, triedIncludeCode: false };
+      pendingSelectRef.current = { ...pending };
       delete window.__cguiPendingArtifactSelect;
     }
     const liveSnap = window.__cguiArtifactsLiveStream;
@@ -582,7 +598,6 @@ export function ArtifactsPanel() {
     userPickedViewModeRef.current = false;
 
     setServerArtifacts([]);
-    setCodeArtifactCount(0);
     setListTruncated(false);
     setListLoading(false);
     setListError(null);
@@ -614,7 +629,6 @@ export function ArtifactsPanel() {
         sessionId: d.sessionId || null,
         artifactId: d.artifactId,
         version: Number.isInteger(d.version) && d.version >= 1 ? d.version : null,
-        triedIncludeCode: false,
       };
       delete window.__cguiPendingArtifactSelect;
       // 触发重定位检查
@@ -663,8 +677,6 @@ export function ArtifactsPanel() {
   }, [effectiveSid, effectiveProjectHash]);
 
   // ── 拉取后端权威列表 ───────────────────────────────────────────────────
-  const includeCodeParam = activeFilter === 'code' ? '1' : '0';
-
   useEffect(() => {
     if (!effectiveSid || !effectiveProjectHash) return undefined;
     const epoch = sessionEpochRef.current;
@@ -672,7 +684,7 @@ export function ArtifactsPanel() {
     setListLoading(true);
     setListError(null);
 
-    const url = `/api/sessions/${encodeURIComponent(effectiveSid)}/artifacts?projectHash=${encodeURIComponent(effectiveProjectHash)}&includeCode=${includeCodeParam}`;
+    const url = `/api/sessions/${encodeURIComponent(effectiveSid)}/artifacts?projectHash=${encodeURIComponent(effectiveProjectHash)}`;
     fetch(url, { signal: ctrl.signal })
       .then(async (res) => {
         const body = await res.json().catch(() => ({}));
@@ -681,7 +693,6 @@ export function ArtifactsPanel() {
           // 新建草稿/未落盘会话返 404 时静默为空，不砸错误页
           if (res.status === 404 && body?.code === 'ARTIFACT_SESSION_NOT_FOUND') {
             setServerArtifacts([]);
-            setCodeArtifactCount(0);
             setListTruncated(false);
             setListError(null);
             return;
@@ -691,7 +702,6 @@ export function ArtifactsPanel() {
         }
         const nextList = Array.isArray(body?.artifacts) ? body.artifacts : [];
         setServerArtifacts(nextList);
-        setCodeArtifactCount(typeof body?.codeArtifactCount === 'number' ? body.codeArtifactCount : 0);
         setListTruncated(Boolean(body?.truncated));
         setListError(null);
 
@@ -739,7 +749,7 @@ export function ArtifactsPanel() {
         releaseTrackedController(ctrl);
         if (epoch === sessionEpochRef.current && !ctrl.signal.aborted) {
           setListLoading(false);
-          setListLoadedTag(`${sessionKey}::${includeCodeParam}`);
+          setListLoadedTag(sessionKey);
         }
       });
 
@@ -747,7 +757,7 @@ export function ArtifactsPanel() {
       ctrl.abort();
       releaseTrackedController(ctrl);
     };
-  }, [effectiveSid, effectiveProjectHash, includeCodeParam, refreshNonce, createTrackedController, releaseTrackedController]);
+  }, [effectiveSid, effectiveProjectHash, sessionKey, refreshNonce, createTrackedController, releaseTrackedController]);
 
   // ── 合并后端权威列表 + 未被接管的流式草稿 ───────────────────────────────
   const mergedArtifacts = useMemo(() => {
@@ -778,9 +788,7 @@ export function ArtifactsPanel() {
     const hit = mergedArtifacts.find((a) => a.id === pending.artifactId);
     if (hit) {
       pendingSelectRef.current = null;
-      if (hit.category === 'code' && activeFilter !== 'code') {
-        setActiveFilter('code');
-      } else if (hit.category !== 'code' && !matchesFilter(hit, activeFilter)) {
+      if (!matchesFilter(hit, activeFilter)) {
         setActiveFilter('all');
       }
       userPickedViewModeRef.current = false;
@@ -796,17 +804,10 @@ export function ArtifactsPanel() {
       return;
     }
 
-    // 仅在当前过滤参数对应的列表已拉回完成后，决定是否切到 code 重试或放弃不存在的定位目标
-    const expectedTag = `${sessionKey}::${includeCodeParam}`;
-    if (!listLoading && listLoadedTag === expectedTag) {
-      if (activeFilter !== 'code' && !pending.triedIncludeCode && codeArtifactCount > 0) {
-        pendingSelectRef.current = { ...pending, triedIncludeCode: true };
-        setActiveFilter('code');
-      } else {
-        pendingSelectRef.current = null;
-      }
+    if (!listLoading && listLoadedTag === sessionKey) {
+      pendingSelectRef.current = null;
     }
-  }, [mergedArtifacts, effectiveSid, activeFilter, listLoading, listLoadedTag, sessionKey, includeCodeParam, codeArtifactCount]);
+  }, [mergedArtifacts, effectiveSid, activeFilter, listLoading, listLoadedTag, sessionKey]);
 
   // 当前筛选下可见列表
   const filteredArtifacts = useMemo(
@@ -1059,34 +1060,137 @@ export function ArtifactsPanel() {
     releaseTrackedController,
   ]);
 
-  // ── 响应式容器宽度测量（制品列表布局 + Markdown TOC 侧栏/顶部断点） ─────
-  const [panelWidth, setPanelWidth] = useState(420);
+  // ── 响应式容器尺寸测量 + 3 处可记忆/可双击复位区域拖拽协同（r306） ────────
+  const hasActiveSession = Boolean(effectiveSid && effectiveProjectHash);
+  const hasListError = Boolean(listError);
+  const hasArtifacts = filteredArtifacts.length > 0;
+  const hasActiveArtifact = Boolean(activeArtifact);
+
+  const contentSplitRef = useRef(null);
   const readingAreaRef = useRef(null);
-  const [readingWidth, setReadingWidth] = useState(420);
+  const listPaneRef = useRef(null);
+  const tocPaneRef = useRef(null);
 
-  useEffect(() => {
+  const [panelWidth, setPanelWidth] = useState(0);
+  const [contentHeight, setContentHeight] = useState(0);
+  const [readingWidth, setReadingWidth] = useState(0);
+
+  // 容器测量均走 rAF 合帧 + 整数去重，不在全局 data-cgui-resizing="1" 期间暂停，确保拖外框/兄弟分隔条时其余子栏实时夹紧
+  useLayoutEffect(() => {
     const el = rootRef.current;
-    if (!el || typeof ResizeObserver !== 'function') return undefined;
-    const update = () => setPanelWidth(el.clientWidth || 0);
-    update();
-    const ro = new ResizeObserver(() => update());
+    if (!el) return undefined;
+    let raf = 0;
+    const measure = () => {
+      const w = Math.round(el.clientWidth || 0);
+      if (w > 0) setPanelWidth((prev) => (prev === w ? prev : w));
+    };
+    measure();
+    if (typeof ResizeObserver !== 'function') return undefined;
+    const ro = new ResizeObserver(() => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        measure();
+      });
+    });
     ro.observe(el);
-    return () => ro.disconnect();
-  }, [Boolean(effectiveSid && effectiveProjectHash)]);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [hasActiveSession]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const el = contentSplitRef.current;
+    if (!el) return undefined;
+    let raf = 0;
+    const measure = () => {
+      const h = Math.round(el.clientHeight || 0);
+      if (h > 0) setContentHeight((prev) => (prev === h ? prev : h));
+    };
+    measure();
+    if (typeof ResizeObserver !== 'function') return undefined;
+    const ro = new ResizeObserver(() => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        measure();
+      });
+    });
+    ro.observe(el);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [hasActiveSession, hasListError, hasArtifacts]);
+
+  const wideLayout = panelWidth >= WIDE_LAYOUT_BREAKPOINT;
+
+  useLayoutEffect(() => {
     const el = readingAreaRef.current;
-    if (!el || typeof ResizeObserver !== 'function') return undefined;
-    const update = () => setReadingWidth(el.clientWidth || 0);
-    update();
-    const ro = new ResizeObserver(() => update());
+    if (!el) return undefined;
+    let raf = 0;
+    const measure = () => {
+      const w = Math.round(el.clientWidth || 0);
+      if (w > 0) setReadingWidth((prev) => (prev === w ? prev : w));
+    };
+    measure();
+    if (typeof ResizeObserver !== 'function') return undefined;
+    const ro = new ResizeObserver(() => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        measure();
+      });
+    });
     ro.observe(el);
-    return () => ro.disconnect();
-  }, [Boolean(activeArtifact), viewMode]);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [hasActiveSession, hasListError, hasArtifacts, hasActiveArtifact, wideLayout, viewMode]);
 
-  const wideLayout = panelWidth >= 680;
+  const dynamicMaxListWidth = panelWidth > 0
+    ? Math.max(MIN_LIST_WIDTH, Math.min(MAX_LIST_WIDTH, Math.floor(panelWidth - MIN_VIEWER_WIDTH - SPLITTER_LAYOUT_PX)))
+    : MAX_LIST_WIDTH;
+  const dynamicMaxTocWidth = readingWidth > 0
+    ? Math.max(MIN_TOC_WIDTH, Math.min(MAX_TOC_WIDTH, Math.floor(readingWidth - SIDE_TOC_MIN_BODY_WIDTH - SPLITTER_LAYOUT_PX)))
+    : MAX_TOC_WIDTH;
+  const dynamicMaxListHeight = contentHeight > 0
+    ? Math.max(MIN_LIST_HEIGHT, Math.min(MAX_LIST_HEIGHT, Math.floor(contentHeight - MIN_VIEWER_HEIGHT - SPLITTER_LAYOUT_PX)))
+    : MAX_LIST_HEIGHT;
+
+  const [listWidth, onListWidthDrag, resetListWidth, isListWidthDragging] = useResizable({
+    initial: DEFAULT_LIST_WIDTH,
+    min: MIN_LIST_WIDTH,
+    max: dynamicMaxListWidth,
+    axis: 'x',
+    storageKey: LIST_WIDTH_STORAGE_KEY,
+    targetRef: listPaneRef,
+  });
+  const [tocWidth, onTocWidthDrag, resetTocWidth, isTocWidthDragging] = useResizable({
+    initial: DEFAULT_TOC_WIDTH,
+    min: MIN_TOC_WIDTH,
+    max: dynamicMaxTocWidth,
+    axis: 'x',
+    storageKey: TOC_WIDTH_STORAGE_KEY,
+    targetRef: tocPaneRef,
+  });
+  const [listHeight, onListHeightDrag, resetListHeight, isListHeightDragging] = useResizable({
+    initial: DEFAULT_LIST_HEIGHT,
+    min: MIN_LIST_HEIGHT,
+    max: dynamicMaxListHeight,
+    axis: 'y',
+    storageKey: LIST_HEIGHT_STORAGE_KEY,
+    targetRef: listPaneRef,
+  });
+
+  const effectiveListWidth = Math.max(MIN_LIST_WIDTH, Math.min(dynamicMaxListWidth, listWidth));
+  const effectiveTocWidth = Math.max(MIN_TOC_WIDTH, Math.min(dynamicMaxTocWidth, tocWidth));
+  const effectiveListHeight = Math.max(MIN_LIST_HEIGHT, Math.min(dynamicMaxListHeight, listHeight));
+
   const canSideToc = readingWidth >= SIDE_TOC_MIN_CONTAINER_WIDTH
-    && (readingWidth - SIDE_TOC_WIDTH) >= SIDE_TOC_MIN_BODY_WIDTH;
+    && (readingWidth - MIN_TOC_WIDTH - SPLITTER_LAYOUT_PX) >= SIDE_TOC_MIN_BODY_WIDTH;
 
   // ── Markdown 目录大纲 TOC + 双节点 ResizeObserver + 二分 ScrollSpy ────────
   const effectiveSnapshotQuality = versionDetail?.snapshotQuality || activeVersionMeta?.snapshotQuality || 'full';
@@ -1107,6 +1211,53 @@ export function ArtifactsPanel() {
     [isMarkdownPreview, displayContent],
   );
   const [tocOpen, setTocOpen] = useState(true);
+  const showSideToc = isMarkdownPreview && tocItems.length > 0 && canSideToc;
+
+  // 列表栏宽/高同步：仅在自身拖拽时跳过；跨 680px 切换时清空另一轴 inline style 避免残留
+  useLayoutEffect(() => {
+    const el = listPaneRef.current;
+    if (!el) return;
+    if ((wideLayout && isListWidthDragging) || (!wideLayout && isListHeightDragging)) return;
+    if (wideLayout) {
+      el.style.width = `${effectiveListWidth}px`;
+      el.style.height = '';
+    } else {
+      el.style.width = '';
+      el.style.height = `${effectiveListHeight}px`;
+    }
+  }, [
+    hasActiveSession,
+    hasListError,
+    hasArtifacts,
+    wideLayout,
+    effectiveListWidth,
+    effectiveListHeight,
+    isListWidthDragging,
+    isListHeightDragging,
+  ]);
+
+  // 侧栏 TOC 宽同步：仅在自身拖拽时跳过，拖外框/列表栏时实时夹紧
+  useLayoutEffect(() => {
+    const el = tocPaneRef.current;
+    if (!el) return;
+    if (isTocWidthDragging) return;
+    if (tocOpen) {
+      el.style.width = `${effectiveTocWidth}px`;
+    } else {
+      el.style.width = '';
+    }
+  }, [
+    hasActiveSession,
+    hasListError,
+    hasArtifacts,
+    hasActiveArtifact,
+    showSideToc,
+    tocOpen,
+    effectiveTocWidth,
+    isTocWidthDragging,
+    viewMode,
+  ]);
+
   const [activeTocId, setActiveTocId] = useState(null);
   const activeTocIdRef = useRef(null);
   const tocOffsetsRef = useRef([]);
@@ -1156,7 +1307,8 @@ export function ArtifactsPanel() {
     });
   }, [recomputeTocOffsets]);
 
-  // 双节点 ResizeObserver：同时观察 artifact-body-scroll 与内部 Markdown 内容包裹节点
+  // 双节点 ResizeObserver：同时观察 artifact-body-scroll 与内部 Markdown 内容包裹节点；
+  // r306: 拖拽期（data-cgui-resizing="1"）暂停每帧重算避免回流抖动，松手/双击复位后经 cgui:resize-end 单次重算。
   useEffect(() => {
     if (!isMarkdownPreview || tocItems.length === 0) {
       tocOffsetsRef.current = [];
@@ -1167,16 +1319,23 @@ export function ArtifactsPanel() {
     scheduleRecomputeOffsets();
     const scrollEl = bodyScrollRef.current;
     const wrapEl = markdownWrapRef.current;
+    const onResizeEnd = () => scheduleRecomputeOffsets();
+    window.addEventListener('cgui:resize-end', onResizeEnd);
     if (!scrollEl || !wrapEl || typeof ResizeObserver !== 'function') {
       return () => {
+        window.removeEventListener('cgui:resize-end', onResizeEnd);
         if (offsetRafRef.current != null) cancelAnimationFrame(offsetRafRef.current);
       };
     }
-    const ro = new ResizeObserver(() => scheduleRecomputeOffsets());
+    const ro = new ResizeObserver(() => {
+      if (document.documentElement.hasAttribute('data-cgui-resizing')) return;
+      scheduleRecomputeOffsets();
+    });
     ro.observe(scrollEl);
     ro.observe(wrapEl);
     return () => {
       ro.disconnect();
+      window.removeEventListener('cgui:resize-end', onResizeEnd);
       if (offsetRafRef.current != null) cancelAnimationFrame(offsetRafRef.current);
     };
   }, [isMarkdownPreview, tocItems, displayContent, tocOpen, canSideToc, scheduleRecomputeOffsets]);
@@ -1267,14 +1426,15 @@ export function ArtifactsPanel() {
     }
   }, [isPatchOnly, versionDetail?.diffFromPrev, diffResult?.diff, displayContent]);
 
-  // 跨平台安全双通道导出：浏览器 Blob 清洗文件名下载；Tauri 经 save() + POST /api/artifacts/export 按服务端实际 path 提示
+  // 跨平台安全双通道导出：始终仅以清洗后的纯文件名作为建议名（严禁传原计划文件路径），
+  // 浏览器态 Blob 下载，Tauri 态经 save() + POST /api/artifacts/export 按服务端实际 path 提示。
   const handleExport = useCallback(async () => {
     if (!activeArtifact || exporting) return;
     const contentToExport = isPatchOnly
       ? (versionDetail?.diffFromPrev || '')
       : displayContent;
     if (typeof contentToExport !== 'string') return;
-    const suggestedName = buildSuggestedExportName(activeArtifact, effectiveVersionNum);
+    const suggestedName = sanitizeExportFileName(buildSuggestedExportName(activeArtifact, effectiveVersionNum));
 
     if (!isTauri()) {
       const cleanName = sanitizeExportFileName(suggestedName);
@@ -1354,6 +1514,8 @@ export function ArtifactsPanel() {
     && activeArtifact.filePath
     ? activeArtifact.filePath
     : null;
+  // 盘面计划文件（~/.claude/plans/*.md|*.mdx）不开放「文件树」跳转，避免误编辑/删除原生计划文件
+  const canOpenInFiles = Boolean(filePathOnDisk && activeArtifact?.category !== 'plan');
 
   const handleRevealFile = useCallback(async () => {
     if (!filePathOnDisk) return;
@@ -1507,7 +1669,7 @@ export function ArtifactsPanel() {
       data-cgui="artifacts-drawer"
       className="h-full flex flex-col min-h-0 min-w-0 bg-canvas text-ink overflow-hidden"
     >
-      {/* 顶栏：4 选 1 互斥筛选标签 + 手动刷新 */}
+      {/* 顶栏：3 选 1 互斥筛选标签 + 手动刷新 */}
       <div className="shrink-0 flex items-center justify-between gap-2 px-2.5 py-1.5 border-b border-canvas-deep bg-canvas-warm/40">
         <div className="flex items-center gap-1 min-w-0 flex-wrap" role="tablist" aria-label="制品类别筛选">
           {FILTER_TABS.map((tab) => {
@@ -1527,11 +1689,6 @@ export function ArtifactsPanel() {
                 }`}
               >
                 <span>{tab.label}</span>
-                {tab.id === 'code' && (
-                  <span className="text-[10px] font-mono opacity-80">
-                    {codeArtifactCount}
-                  </span>
-                )}
               </button>
             );
           })}
@@ -1549,7 +1706,7 @@ export function ArtifactsPanel() {
 
       {listTruncated && (
         <div className="shrink-0 px-3 py-1 text-[10.5px] font-body text-warning bg-warning/10 border-b border-canvas-deep">
-          当前会话制品数量较多，已按最近更新时间优先展示核心制品（最多 200 条）。
+          当前会话制品数量较多，已按最近更新时间优先展示（最多 200 条）。
         </div>
       )}
 
@@ -1579,34 +1736,25 @@ export function ArtifactsPanel() {
             <>
               <Layers size={18} className="text-ink-faint" />
               <div className="text-xs text-ink-muted font-body">
-                {activeFilter === 'code'
-                  ? '本会话暂无修改过的代码文件'
-                  : activeFilter === 'document'
-                    ? '本会话暂无文档或实施计划'
-                    : activeFilter === 'preview'
-                      ? '本会话暂无 HTML / SVG / Mermaid / React 交互预览'
-                      : '本会话暂无文档、计划或交互预览制品'}
+                {activeFilter === 'document'
+                  ? '本会话暂无文档或实施计划'
+                  : activeFilter === 'preview'
+                    ? '本会话暂无 HTML / SVG / Mermaid / React 交互预览'
+                    : '本会话暂无文档、计划或交互预览制品'}
               </div>
-              {activeFilter !== 'code' && codeArtifactCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setActiveFilter('code')}
-                  className="mt-1 px-2.5 py-1 rounded text-[11px] font-body text-accent bg-accent-subtle hover:bg-accent/15 transition-colors"
-                >
-                  查看 {codeArtifactCount} 个代码文件
-                </button>
-              )}
             </>
           )}
         </div>
       ) : (
-        <div className={`flex-1 min-h-0 flex ${wideLayout ? 'flex-row' : 'flex-col'} overflow-hidden`}>
-          {/* 制品列表区：宽屏左侧固定 210px 栏，窄屏顶部紧凑列表 */}
+        <div
+          ref={contentSplitRef}
+          className={`flex-1 min-h-0 flex ${wideLayout ? 'flex-row' : 'flex-col'} overflow-hidden`}
+        >
+          {/* 制品列表区：宽屏可拖宽（默认 210px，148–380px），窄屏可拖高（默认 156px，76–360px）；宽/高唯一由 useLayoutEffect 与 rAF 写入 */}
           <div
+            ref={listPaneRef}
             data-testid="artifact-list"
-            className={wideLayout
-              ? 'w-[210px] shrink-0 border-r border-canvas-deep overflow-y-auto p-1.5 space-y-1 bg-canvas-warm/25'
-              : 'shrink-0 max-h-[156px] border-b border-canvas-deep overflow-y-auto p-1.5 space-y-1 bg-canvas-warm/25'}
+            className="shrink-0 overflow-y-auto p-1.5 space-y-1 bg-canvas-warm/25"
           >
             {filteredArtifacts.map((item, idx) => {
               const selected = item.id === activeArtifact?.id;
@@ -1649,6 +1797,26 @@ export function ArtifactsPanel() {
               );
             })}
           </div>
+
+          {wideLayout ? (
+            <Splitter
+              axis="x"
+              testId="artifact-list-resizer"
+              ariaLabel="调节制品列表宽度"
+              onMouseDown={onListWidthDrag}
+              onDoubleClick={resetListWidth}
+              title="拖动调节制品列表宽度（双击恢复默认）"
+            />
+          ) : (
+            <Splitter
+              axis="y"
+              testId="artifact-list-height-resizer"
+              ariaLabel="调节制品列表高度"
+              onMouseDown={onListHeightDrag}
+              onDoubleClick={resetListHeight}
+              title="拖动调节制品列表高度（双击恢复默认）"
+            />
+          )}
 
           {/* 右侧/下方主查看区 */}
           {activeArtifact && (
@@ -1788,16 +1956,18 @@ export function ArtifactsPanel() {
                           <ExternalLink size={11} />
                           <span>外部打开</span>
                         </button>
-                        <button
-                          type="button"
-                          data-testid="artifact-action-open-files"
-                          onClick={handleOpenInFiles}
-                          title="在文件树面板中查看"
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
-                        >
-                          <FolderTree size={11} />
-                          <span>文件树</span>
-                        </button>
+                        {canOpenInFiles && (
+                          <button
+                            type="button"
+                            data-testid="artifact-action-open-files"
+                            onClick={handleOpenInFiles}
+                            title="在文件树面板中查看"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
+                          >
+                            <FolderTree size={11} />
+                            <span>文件树</span>
+                          </button>
+                        )}
                       </>
                     )}
 
@@ -1920,32 +2090,44 @@ export function ArtifactsPanel() {
                 )}
 
                 <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden">
-                  {/* Markdown 宽屏侧栏 TOC（>=680px 且正文剩余 >=460px） */}
-                  {isMarkdownPreview && tocItems.length > 0 && canSideToc && (
-                    <div
-                      style={tocOpen ? { width: SIDE_TOC_WIDTH } : undefined}
-                      className="shrink-0 border-r border-canvas-deep bg-canvas-warm/30 flex flex-col min-h-0"
-                    >
-                      <div className="shrink-0 flex items-center justify-between gap-1 px-2 py-1.5 border-b border-canvas-deep/60">
-                        {tocOpen && (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-medium font-body text-ink-soft truncate">
-                            <BookOpen size={11} className="text-accent shrink-0" />
-                            <span>目录大纲</span>
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          data-testid="artifact-toc-toggle"
-                          aria-expanded={tocOpen}
-                          onClick={() => setTocOpen((v) => !v)}
-                          title={tocOpen ? '收起目录大纲' : '展开目录大纲'}
-                          className="w-6 h-6 rounded inline-flex items-center justify-center text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors shrink-0"
-                        >
-                          {tocOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                        </button>
+                  {/* Markdown 宽屏侧栏 TOC（>=496px 且正文剩余 >=340px）；宽度唯一由 useLayoutEffect 与 rAF 写入 */}
+                  {showSideToc && (
+                    <>
+                      <div
+                        ref={tocPaneRef}
+                        className={`shrink-0 ${tocOpen ? '' : 'border-r border-canvas-deep '}bg-canvas-warm/30 flex flex-col min-h-0`}
+                      >
+                        <div className="shrink-0 flex items-center justify-between gap-1 px-2 py-1.5 border-b border-canvas-deep/60">
+                          {tocOpen && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium font-body text-ink-soft truncate">
+                              <BookOpen size={11} className="text-accent shrink-0" />
+                              <span>目录大纲</span>
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            data-testid="artifact-toc-toggle"
+                            aria-expanded={tocOpen}
+                            onClick={() => setTocOpen((v) => !v)}
+                            title={tocOpen ? '收起目录大纲' : '展开目录大纲'}
+                            className="w-6 h-6 rounded inline-flex items-center justify-center text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors shrink-0"
+                          >
+                            {tocOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          </button>
+                        </div>
+                        {tocOpen && renderTocList(false)}
                       </div>
-                      {tocOpen && renderTocList(false)}
-                    </div>
+                      {tocOpen && (
+                        <Splitter
+                          axis="x"
+                          testId="artifact-toc-resizer"
+                          ariaLabel="调节目录大纲宽度"
+                          onMouseDown={onTocWidthDrag}
+                          onDoubleClick={resetTocWidth}
+                          title="拖动调节目录大纲宽度（双击恢复默认）"
+                        />
+                      )}
+                    </>
                   )}
 
                   {/* 正文/预览滚动容器：加 relative 使内部标题的 offsetParent 链稳定命中本容器 */}

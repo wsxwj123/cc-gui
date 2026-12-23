@@ -1312,7 +1312,7 @@ export function ArtifactDock() {
     const cacheKey = `${dockProjectHash}::${dockSessionId}`;
     const ctrl = new AbortController();
     fetch(
-      `/api/sessions/${encodeURIComponent(dockSessionId)}/artifacts?projectHash=${encodeURIComponent(dockProjectHash)}&includeCode=1`,
+      `/api/sessions/${encodeURIComponent(dockSessionId)}/artifacts?projectHash=${encodeURIComponent(dockProjectHash)}`,
       { signal: ctrl.signal },
     )
       .then((r) => (r.ok ? r.json() : null))

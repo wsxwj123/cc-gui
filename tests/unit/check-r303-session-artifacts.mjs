@@ -434,12 +434,15 @@ await check('E4-2/E4-3: MultiEdit 成功原子重放 + 部分失配回滚 + 空 
   assert.match(adj.diff, /@@ edit #1 @@/);
 });
 
-await check('E4-4 (B-02a): 层 1 原生备份（首版 Edit / 跨回合首改断链续链 / 同回合先改后断链不误用 / 符号链备份拒绝）', async () => {
+await check('E4-4 (B-02a): 层 1 原生备份（计划文件首版 Edit / 跨回合首改断链续链 / 同回合先改后断链不误用 / 符号链备份拒绝 / 工作区首版 Edit 过滤）', async () => {
   clearArtifactsCache();
   const sid = nextSid();
-  const f1 = path.join(WS, 'tier1-first-edit.md');
+  const plansDir = path.join(CLAUDE_DIR, 'plans');
+  fs.mkdirSync(plansDir, { recursive: true });
+  const f1 = path.join(plansDir, 'tier1-first-edit.md');
   const f2 = path.join(WS, 'tier1-same-turn.md');
-  const f3 = path.join(WS, 'tier1-symlink-backup.md');
+  const f3 = path.join(plansDir, 'tier1-symlink-backup.md');
+  const fWsFirstEdit = path.join(WS, 'ws-first-edit.md');
   const b1 = '1111111111111111@v1';
   const b2 = '2222222222222222@v1';
   const b3 = '3333333333333333@v1';
@@ -459,21 +462,23 @@ await check('E4-4 (B-02a): 层 1 原生备份（首版 Edit / 跨回合首改断
       snapshot: {
         messageId: 'u1',
         trackedFileBackups: {
-          'tier1-first-edit.md': { backupFileName: b1, version: 1, realParentDir: WS },
+          [f1]: { backupFileName: b1, version: 1, realParentDir: plansDir },
           'tier1-same-turn.md': { backupFileName: b3, version: 1, realParentDir: WS },
-          'tier1-symlink-backup.md': { backupFileName: b4, version: 1, realParentDir: WS },
+          [f3]: { backupFileName: b4, version: 1, realParentDir: plansDir },
         },
       },
     },
     mkUser('u1', null, '回合 1', '2026-12-23T09:00:00.000Z'),
     mkAssistant('a1', 'u1', [
-      // 首版即 Edit → 走层 1 备份 b1 → full
+      // 原生计划文件首版即 Edit → 走层 1 备份 b1 → full
       { type: 'tool_use', id: 'e1', name: 'Edit', input: { file_path: f1, old_string: 'old', new_string: 'new' } },
       // 同回合先 Write，再因中途外部改动导致 Edit 匹配了回合初备份内容 → 绝不可误用回合初备份 b3！
       { type: 'tool_use', id: 'w2', name: 'Write', input: { file_path: f2, content: 'mid-turn-written\n' } },
       { type: 'tool_use', id: 'e2', name: 'Edit', input: { file_path: f2, old_string: 'turn-start-content', new_string: 'SHOULD_NOT_USE_B3' } },
-      // 备份是符号链 → 层 1 必须拒绝 → patch-only
+      // 计划文件备份是符号链 → 层 1 必须拒绝 → patch-only
       { type: 'tool_use', id: 'e3', name: 'Edit', input: { file_path: f3, old_string: 'secret-do-not-touch', new_string: 'hacked' } },
+      // 工作区已有文件首版 Edit → r306 收录门禁直接过滤
+      { type: 'tool_use', id: 'e_ws', name: 'Edit', input: { file_path: fWsFirstEdit, old_string: 'a', new_string: 'b' } },
     ], '2026-12-23T09:01:00.000Z'),
     // 回合 2：f1 跨回合被外部改盘，新回合首改 Edit 匹配新备份 b2 → 层 1 续链成功
     {
@@ -482,7 +487,7 @@ await check('E4-4 (B-02a): 层 1 原生备份（首版 Edit / 跨回合首改断
       snapshot: {
         messageId: 'u2',
         trackedFileBackups: {
-          'tier1-first-edit.md': { backupFileName: b2, version: 2, realParentDir: WS },
+          [f1]: { backupFileName: b2, version: 2, realParentDir: plansDir },
         },
       },
     },
@@ -492,6 +497,9 @@ await check('E4-4 (B-02a): 层 1 原生备份（首版 Edit / 跨回合首改断
     ], '2026-12-23T09:06:00.000Z'),
   ];
   writeJsonl(path.join(WS_PROJ_DIR, `${sid}.jsonl`), records);
+
+  const list = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+  assert.equal(list.artifacts.some((a) => a.id === fileArtifactId(fWsFirstEdit)), false, '工作区首版 Edit 应被过滤');
 
   const f1v1 = await getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: fileArtifactId(f1), version: 1, sdkRead: async () => null });
   assert.equal(f1v1.snapshotQuality, 'full');
@@ -510,20 +518,24 @@ await check('E4-4 (B-02a): 层 1 原生备份（首版 Edit / 跨回合首改断
   assert.equal(f3v1.content, null);
 });
 
-await check('E4-5 (B-02b/c): 层 2 末尾断链后缀逆推 + 正向逐字节核验 + 禁越 Write + 删除/replace_all/缺失盘面列表收敛 patch-only', async () => {
+await check('E4-5 (B-02b/c): 层 2 末尾断链后缀逆推 + 正向逐字节核验 + 禁越 Write + 删除/replace_all/缺失盘面收敛 patch-only + 工作区首版 Edit/失败 Write 过滤', async () => {
   clearArtifactsCache();
   const sid = nextSid();
+  const plansDir = path.join(CLAUDE_DIR, 'plans');
+  fs.mkdirSync(plansDir, { recursive: true });
   const fPartial = path.join(WS, 'tier2-partial.md');
-  const fAfterWrite = path.join(WS, 'tier2-before-write.md');
-  const fDelTail = path.join(WS, 'tier2-del-tail.md');
-  const fMissing = path.join(WS, 'tier2-missing.md');
+  const fAfterWrite = path.join(plansDir, 'tier2-before-write.md');
+  const fDelTail = path.join(plansDir, 'tier2-del-tail.md');
+  const fMissing = path.join(plansDir, 'tier2-missing.md');
+  const fWsEditThenWrite = path.join(WS, 'ws-edit-then-write.md');
+  const fWsFailedWriteEdit = path.join(WS, 'ws-failed-write-edit.md');
 
   // fPartial 盘面：v1 Write(full) → v2 删除编辑(new_string='') → v3 Edit(a→b) → v4 Edit(b→c)
   // 预期：v1 full 不受污染，v2 列表/详情均为 patch-only，v3/v4 列表 reconstructable、详情 reconstructed
   fs.writeFileSync(fPartial, 'HEAD\nbody c\n');
-  // fAfterWrite：v1 断链 Edit → v2 Write(full)，绝不越过 Write 逆推 v1
+  // fAfterWrite（计划文件）：v1 断链 Edit → v2 Write(full)，绝不越过 Write 逆推 v1
   fs.writeFileSync(fAfterWrite, 'fresh write\n');
-  // fDelTail：末版为删除编辑 new_string === '' → 列表直接收敛 patch-only，严禁把盘面当末版！
+  // fDelTail（计划文件）：末版为删除编辑 new_string === '' → 列表直接收敛 patch-only，严禁把盘面当末版！
   fs.writeFileSync(fDelTail, 'remain\n');
 
   const records = [
@@ -542,12 +554,21 @@ await check('E4-5 (B-02b/c): 层 2 末尾断链后缀逆推 + 正向逐字节核
       { type: 'tool_use', id: 'dt2', name: 'Edit', input: { file_path: fDelTail, old_string: 'gone', new_string: '' } },
       // fMissing（磁盘不存在）
       { type: 'tool_use', id: 'ms1', name: 'Edit', input: { file_path: fMissing, old_string: 'foo', new_string: 'bar' } },
+      // 工作区先 Edit 再 Write → 首条成功操作不是 Write，不收录
+      { type: 'tool_use', id: 'ew1', name: 'Edit', input: { file_path: fWsEditThenWrite, old_string: 'a', new_string: 'b' } },
+      { type: 'tool_use', id: 'ew2', name: 'Write', input: { file_path: fWsEditThenWrite, content: '# overwritten\n' } },
+      // 工作区首次 Write 失败，后续 Edit → 不收录
+      { type: 'tool_use', id: 'fw1', name: 'Write', input: { file_path: fWsFailedWriteEdit, content: '# fail\n' } },
+      { type: 'tool_use', id: 'fw2', name: 'Edit', input: { file_path: fWsFailedWriteEdit, old_string: 'a', new_string: 'b' } },
     ], '2026-12-23T09:01:00.000Z'),
+    mkToolResult('tr_fw1', 'a1', 'fw1', 'user rejected', '2026-12-23T09:01:01.000Z', { isError: true }),
   ];
   writeJsonl(path.join(WS_PROJ_DIR, `${sid}.jsonl`), records);
 
   const list = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
   const byId = new Map(list.artifacts.map((a) => [a.id, a]));
+  assert.equal(byId.has(fileArtifactId(fWsEditThenWrite)), false, '工作区先 Edit 再 Write 不应收录');
+  assert.equal(byId.has(fileArtifactId(fWsFailedWriteEdit)), false, '工作区失败 Write 后 Edit 不应收录');
 
   const partialDto = byId.get(fileArtifactId(fPartial));
   assert.deepEqual(
@@ -589,12 +610,17 @@ await check('E4-5 (B-02b/c): 层 2 末尾断链后缀逆推 + 正向逐字节核
   const msDto = byId.get(fileArtifactId(fMissing));
   assert.equal(msDto.existsOnDisk, false);
   assert.equal(msDto.versions[0].snapshotQuality, 'patch-only');
+
+  fs.rmSync(fAfterWrite, { force: true });
+  fs.rmSync(fDelTail, { force: true });
 });
 
 await check('E4-6 (B-05): Windows 长路径/大小写混写聚合 + CRLF 盘面/LF 入参（层 0 与层 2 均通过）', async () => {
   clearArtifactsCache();
   const sid = nextSid();
-  const crlfDiskFile = path.join(WS, 'crlf-tier2.md');
+  const plansDir = path.join(CLAUDE_DIR, 'plans');
+  fs.mkdirSync(plansDir, { recursive: true });
+  const crlfDiskFile = path.join(plansDir, 'crlf-tier2.md');
   fs.writeFileSync(crlfDiskFile, 'title\r\nline two\r\nline three\r\n');
 
   const records = [
@@ -604,7 +630,7 @@ await check('E4-6 (B-05): Windows 长路径/大小写混写聚合 + CRLF 盘面/
       { type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: '\\\\?\\C:\\Proj\\Docs\\Spec.md', content: 'A\r\nB\r\nC\r\n' } },
       { type: 'tool_use', id: 'w2', name: 'Edit', input: { file_path: 'C:\\Proj\\Docs\\Spec.md', old_string: 'A\nB', new_string: 'A1\nB1' } },
       { type: 'tool_use', id: 'w3', name: 'Edit', input: { file_path: 'c:/proj/docs/spec.md', old_string: 'B1\nC', new_string: 'B1\nC2' } },
-      // 首版即 Edit（LF 入参），盘面为 CRLF 文件 → 层 2 逆推 + 正向逐字节核验
+      // 计划文件首版即 Edit（LF 入参），盘面为 CRLF 文件 → 层 2 逆推 + 正向逐字节核验
       { type: 'tool_use', id: 'c1', name: 'Edit', input: { file_path: crlfDiskFile, old_string: 'title\nline 2', new_string: 'title\nline two' } },
     ], '2026-12-23T09:01:00.000Z'),
   ];
@@ -620,6 +646,7 @@ await check('E4-6 (B-05): Windows 长路径/大小写混写聚合 + CRLF 盘面/
   const crlfV1 = await getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: fileArtifactId(crlfDiskFile), version: 1, sdkRead: async () => null });
   assert.equal(crlfV1.snapshotQuality, 'reconstructed');
   assert.equal(crlfV1.content, 'title\r\nline two\r\nline three\r\n');
+  fs.rmSync(crlfDiskFile, { force: true });
 });
 
 await check('E4-7 (B-03): 计划书紧邻折叠保留回滚版 + 最新版首行标题 + 跨回合同名围栏聚合', async () => {
@@ -773,7 +800,7 @@ await check('E4-9 (B-06c): 敏感凭据不可变 forbiddenArtifactIds 恒 403 + 
     mkAssistant('a1', 'u1', blocks, '2026-12-23T09:01:00.000Z'),
   ]);
 
-  const list1 = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, includeCode: true, sdkRead: async () => null });
+  const list1 = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
   assert.equal(list1.artifacts.length, 1);
   assert.equal(list1.artifacts[0].id, fileArtifactId(normalFile));
 
@@ -816,55 +843,67 @@ await check('E4-9 (B-06c): 敏感凭据不可变 forbiddenArtifactIds 恒 403 + 
   assert.equal(detRestored.ok, true);
 });
 
-await check('E4-10 (B-01b / B-07a/b): 200 条核心优先配额 + 100 版截断 + 512 KiB oversized 截断 + 二进制/FIFO 不挂起', async () => {
+await check('E4-10 (B-01b / B-07a/b): 源码全过滤无 codeArtifactCount + 200 条配额截断 + 100 版截断 + 512 KiB oversized 截断 + 二进制/FIFO 不挂起', async () => {
   clearArtifactsCache();
   const sid = nextSid();
-  const blocks = [];
-  // 210 个 .js 代码文件
+  const plansDir = path.join(CLAUDE_DIR, 'plans');
+  fs.mkdirSync(plansDir, { recursive: true });
+  const earlyBlocks = [];
+  // 210 个 .js 代码文件（全部被收敛规则过滤）
   for (let i = 0; i < 210; i++) {
-    blocks.push({
+    earlyBlocks.push({
       type: 'tool_use',
       id: `js-${i}`,
       name: 'Write',
       input: { file_path: path.join(WS, 'src', `mod-${i}.js`), content: `export const x = ${i};\n` },
     });
   }
-  // 2 份 .md 文档 + 1 份计划书（时间略早于部分代码文件，仍须优先保留）
-  const bigMdPath = path.join(WS, 'docs', 'big.md');
-  const bigText = '汉'.repeat(200_000); // ~600 KB UTF-8 (> 512 KiB)
-  blocks.push({ type: 'tool_use', id: 'md-1', name: 'Write', input: { file_path: bigMdPath, content: bigText } });
-  blocks.push({ type: 'tool_use', id: 'md-2', name: 'Write', input: { file_path: path.join(WS, 'docs', 'small.md'), content: '# Small\n' } });
-  blocks.push({ type: 'tool_use', id: 'pl-1', name: 'ExitPlanMode', input: { plan: '# 核心计划\n内容' } });
-
-  // 105 个版本的单文件 → versionsTruncated = true 且仅留最新 100 版
-  const manyVerFile = path.join(WS, 'docs', 'many.txt');
-  for (let v = 1; v <= 105; v++) {
-    blocks.push({ type: 'tool_use', id: `mv-${v}`, name: 'Write', input: { file_path: manyVerFile, content: `v=${v}\n` } });
+  // 205 个新建 .md 交付文档（早期时间戳，用于触发 200 条截断）
+  for (let i = 0; i < 205; i++) {
+    earlyBlocks.push({
+      type: 'tool_use',
+      id: `bulk-md-${i}`,
+      name: 'Write',
+      input: { file_path: path.join(WS, 'docs', `note-${String(i).padStart(3, '0')}.md`), content: `# Note ${i}\n` },
+    });
   }
 
-  // 指向含 NUL 二进制盘面的断链 Edit → 降级 patch-only 不吐乱码
-  const binTextPath = path.join(WS, 'fake-text.txt');
-  fs.writeFileSync(binTextPath, Buffer.from([0x61, 0x00, 0x62, 0x63]));
-  blocks.push({ type: 'tool_use', id: 'bin-e1', name: 'Edit', input: { file_path: binTextPath, old_string: 'x', new_string: 'y' } });
+  const latestBlocks = [];
+  // 2 份 .md 文档 + 1 份计划书（较晚时间戳，确保位居前 200 条）
+  const bigMdPath = path.join(WS, 'docs', 'big.md');
+  const bigText = '汉'.repeat(200_000); // ~600 KB UTF-8 (> 512 KiB)
+  latestBlocks.push({ type: 'tool_use', id: 'md-1', name: 'Write', input: { file_path: bigMdPath, content: bigText } });
+  latestBlocks.push({ type: 'tool_use', id: 'md-2', name: 'Write', input: { file_path: path.join(WS, 'docs', 'small.md'), content: '# Small\n' } });
+  latestBlocks.push({ type: 'tool_use', id: 'pl-1', name: 'ExitPlanMode', input: { plan: '# 核心计划\n内容' } });
+
+  // 105 个版本的单文件 → versionsTruncated = true 且仅留最新 100 版
+  const manyVerFile = path.join(WS, 'docs', 'many.md');
+  for (let v = 1; v <= 105; v++) {
+    latestBlocks.push({ type: 'tool_use', id: `mv-${v}`, name: 'Write', input: { file_path: manyVerFile, content: `v=${v}\n` } });
+  }
+
+  // 指向含 NUL 二进制盘面的断链 Edit（置于 plans 目录验证层 2 NUL 保护）→ 降级 patch-only 不吐乱码
+  const binMdPath = path.join(plansDir, 'fake-bin.md');
+  fs.writeFileSync(binMdPath, Buffer.from([0x61, 0x00, 0x62, 0x63]));
+  latestBlocks.push({ type: 'tool_use', id: 'bin-e1', name: 'Edit', input: { file_path: binMdPath, old_string: 'x', new_string: 'y' } });
 
   writeJsonl(path.join(WS_PROJ_DIR, `${sid}.jsonl`), [
     mkUser('u1', null, '大批量写入', '2026-12-23T09:00:00.000Z'),
-    mkAssistant('a1', 'u1', blocks, '2026-12-23T09:01:00.000Z'),
+    mkAssistant('a1', 'u1', earlyBlocks, '2026-12-23T09:01:00.000Z'),
+    mkUser('u2', 'a1', '写入最新交付物', '2026-12-23T09:05:00.000Z'),
+    mkAssistant('a2', 'u2', latestBlocks, '2026-12-23T09:06:00.000Z'),
   ]);
 
-  const coreOnly = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, includeCode: false, sdkRead: async () => null });
-  assert.equal(coreOnly.codeArtifactCount, 210);
-  assert.equal(coreOnly.totalCount, 5, 'big.md + small.md + plan + many.txt + fake-text.txt');
-  assert.equal(coreOnly.truncated, false);
+  const list = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+  assert.equal('codeArtifactCount' in list, false, '响应不得再包含 codeArtifactCount 字段');
+  assert.equal(list.artifacts.some((a) => a.category === 'code'), false, '列表不得包含任何 code 分类制品');
+  assert.equal(list.totalCount, 200);
+  assert.equal(list.truncated, true);
+  assert.ok(list.artifacts.some((a) => a.id === PLAN_ARTIFACT_ID), '最新计划书应保留在前 200 条');
+  assert.ok(list.artifacts.some((a) => a.id === fileArtifactId(bigMdPath)), '最新大文档应保留在前 200 条');
 
-  const withCode = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, includeCode: true, sdkRead: async () => null });
-  assert.equal(withCode.totalCount, 200);
-  assert.equal(withCode.codeArtifactCount, 210);
-  assert.equal(withCode.truncated, true);
-  assert.ok(withCode.artifacts.some((a) => a.id === PLAN_ARTIFACT_ID), '核心计划书不被代码文件挤出');
-  assert.ok(withCode.artifacts.some((a) => a.id === fileArtifactId(bigMdPath)), '核心文档不被代码文件挤出');
-
-  const manyDto = coreOnly.artifacts.find((a) => a.id === fileArtifactId(manyVerFile));
+  const manyDto = list.artifacts.find((a) => a.id === fileArtifactId(manyVerFile));
+  assert.ok(manyDto);
   assert.equal(manyDto.versionsTruncated, true);
   assert.equal(manyDto.versionCount, 100);
   assert.equal(manyDto.latestVersion, 105);
@@ -877,9 +916,10 @@ await check('E4-10 (B-01b / B-07a/b): 200 条核心优先配额 + 100 版截断 
   assert.ok(Buffer.byteLength(bigDet.content, 'utf-8') <= MAX_DETAIL_CONTENT_BYTES);
   assert.equal(bigDet.content.includes('\uFFFD'), false, 'UTF-8 安全截断不产生替换乱码字符');
 
-  const binDet = await getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: fileArtifactId(binTextPath), version: 1, sdkRead: async () => null });
+  const binDet = await getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: fileArtifactId(binMdPath), version: 1, sdkRead: async () => null });
   assert.equal(binDet.snapshotQuality, 'patch-only');
   assert.equal(binDet.content, null);
+  fs.rmSync(binMdPath, { force: true });
 
   // 缓存统计检查（全局 <= 32 MiB）
   const stats = getArtifactsCacheStats();
@@ -899,9 +939,10 @@ await check('REST 参数校验与错误契约（400 / 404 / 422 / 零路径泄�
   assert.equal(rNoHash.status, 400);
   assert.equal(rNoHash.body.code, 'ARTIFACT_INVALID_PARAM');
 
-  const rBadInc = await call('GET', `/api/sessions/${missingSid}/artifacts?projectHash=${WS_HASH}&includeCode=2`);
-  assert.equal(rBadInc.status, 400);
-  assert.equal(rBadInc.body.code, 'ARTIFACT_INVALID_PARAM');
+  // r306: includeCode 参数已移除，传入多余未识别查询参数无害忽略（不会因此返 400）
+  const rExtraParam = await call('GET', `/api/sessions/${missingSid}/artifacts?projectHash=${WS_HASH}&includeCode=2`);
+  assert.equal(rExtraParam.status, 404);
+  assert.equal(rExtraParam.body.code, 'ARTIFACT_SESSION_NOT_FOUND');
 
   const r404List = await call('GET', `/api/sessions/${missingSid}/artifacts?projectHash=${WS_HASH}`);
   assert.equal(r404List.status, 404);
@@ -1199,25 +1240,26 @@ await check('R1-SEC-01: 中间父目录偷换为指向 ~/.ssh / ~/.claude / 工�
   const sid = nextSid();
   const subDir = path.join(WS, 'sub-parent-swap');
   const subBackup = path.join(WS, 'sub-parent-swap-orig');
-  const targetFile = path.join(subDir, 'settings.json');
+  const targetFile = path.join(subDir, 'report.md');
   fs.mkdirSync(subDir, { recursive: true });
-  fs.writeFileSync(targetFile, '{"v":2}\n');
-  // 也在 OUTSIDE 放置同名文件，验证 lst.isFile() 走 realpath + checkWorkspacePath 拦截工作区外目录
-  fs.writeFileSync(path.join(OUTSIDE, 'settings.json'), '{"outside":true}\n');
-  // 也在 ~/.ssh 放置普通同名 .md 与缺失 settings.json，分别覆盖 lst.isFile() 与 ENOENT 双分支
+  fs.writeFileSync(targetFile, '# v2\n');
+  // 也在 OUTSIDE 与 CLAUDE_DIR 放置同名文件，验证 lst.isFile() 走 realpath + checkWorkspacePath / 高危根拦截
+  fs.writeFileSync(path.join(OUTSIDE, 'report.md'), '# outside\n');
+  fs.writeFileSync(path.join(CLAUDE_DIR, 'report.md'), '# claude internal\n');
+  // 也在 ~/.ssh 放置普通同名 .md 与缺失 report.md，分别覆盖 lst.isFile() 与 ENOENT 双分支
   const sshDocTarget = path.join(subDir, 'notes.md');
   fs.writeFileSync(sshDocTarget, '# ok v1\n');
   fs.writeFileSync(path.join(HOME, '.ssh', 'notes.md'), '# ssh secret\n');
 
   writeJsonl(path.join(WS_PROJ_DIR, `${sid}.jsonl`), [
-    mkUser('u1', null, '写入 sub-parent-swap/settings.json 与 notes.md', '2026-12-23T09:00:00.000Z'),
+    mkUser('u1', null, '写入 sub-parent-swap/report.md 与 notes.md', '2026-12-23T09:00:00.000Z'),
     mkAssistant('a1', 'u1', [
-      { type: 'tool_use', id: 'p1', name: 'Write', input: { file_path: targetFile, content: '{"v":1}\n' } },
+      { type: 'tool_use', id: 'p1', name: 'Write', input: { file_path: targetFile, content: '# v1\n' } },
       { type: 'tool_use', id: 'p1b', name: 'Write', input: { file_path: sshDocTarget, content: '# ok v1\n' } },
     ], '2026-12-23T09:01:00.000Z'),
-    mkUser('u2', 'a1', '修改 settings.json', '2026-12-23T09:02:00.000Z'),
+    mkUser('u2', 'a1', '修改 report.md', '2026-12-23T09:02:00.000Z'),
     mkAssistant('a2', 'u2', [
-      { type: 'tool_use', id: 'p2', name: 'Edit', input: { file_path: targetFile, old_string: '{"v":1}', new_string: '{"v":2}' } },
+      { type: 'tool_use', id: 'p2', name: 'Edit', input: { file_path: targetFile, old_string: '# v1', new_string: '# v2' } },
     ], '2026-12-23T09:03:00.000Z'),
   ]);
 
@@ -1225,19 +1267,19 @@ await check('R1-SEC-01: 中间父目录偷换为指向 ~/.ssh / ~/.claude / 工�
   const aidDoc = fileArtifactId(sshDocTarget);
 
   // 基线：真实目录时列表可见，详情与 diff 均可访问
-  const baseList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, includeCode: true, sdkRead: async () => null });
-  assert.ok(baseList.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '基线 settings.json 应可见且 existsOnDisk=true');
+  const baseList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+  assert.ok(baseList.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '基线 report.md 应可见且 existsOnDisk=true');
   assert.ok(baseList.artifacts.some((a) => a.id === aidDoc && a.existsOnDisk === true), '基线 notes.md 应可见且 existsOnDisk=true');
   const baseDet = await getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, version: 2, sdkRead: async () => null });
   assert.equal(baseDet.ok, true);
-  assert.equal(baseDet.content, '{"v":2}\n');
+  assert.equal(baseDet.content, '# v2\n');
   const baseDiff = await getSessionArtifactDiff({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, fromVersion: 1, toVersion: 2, sdkRead: async () => null });
   assert.equal(baseDiff.ok, true);
 
   const swapTargets = [
-    { label: '~/.claude（存在同名 settings.json，命中 lst.isFile()+realpath）', target: CLAUDE_DIR },
-    { label: '~/.ssh（存在 notes.md 命中 lst.isFile()、无 settings.json 命中父目录 ENOENT 复核）', target: path.join(HOME, '.ssh') },
-    { label: '工作区外目录 OUTSIDE（存在同名 settings.json，命中 checkWorkspacePath 403）', target: OUTSIDE },
+    { label: '~/.claude（存在同名 report.md，命中 lst.isFile()+realpath）', target: CLAUDE_DIR },
+    { label: '~/.ssh（存在 notes.md 命中 lst.isFile()、无 report.md 命中父目录 ENOENT 复核）', target: path.join(HOME, '.ssh') },
+    { label: '工作区外目录 OUTSIDE（存在同名 report.md，命中 checkWorkspacePath 403）', target: OUTSIDE },
   ];
 
   fs.renameSync(subDir, subBackup);
@@ -1247,14 +1289,14 @@ await check('R1-SEC-01: 中间父目录偷换为指向 ~/.ssh / ~/.claude / 工�
       fs.symlinkSync(target, subDir);
 
       // 服务层：列表动态隐藏，详情与 diff 均返 403 ARTIFACT_FORBIDDEN
-      const swList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, includeCode: true, sdkRead: async () => null });
-      assert.equal(swList.artifacts.some((a) => a.id === aid), false, `偷换父目录为 ${label} 后列表应隐藏 settings.json`);
+      const swList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+      assert.equal(swList.artifacts.some((a) => a.id === aid), false, `偷换父目录为 ${label} 后列表应隐藏 report.md`);
       assert.equal(swList.artifacts.some((a) => a.id === aidDoc), false, `偷换父目录为 ${label} 后列表应隐藏 notes.md`);
 
       await assert.rejects(
         () => getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, version: 2, sdkRead: async () => null }),
         (err) => err?.status === 403 && err?.code === 'ARTIFACT_FORBIDDEN',
-        `偷换父目录为 ${label} 后 settings.json 详情应返 403 ARTIFACT_FORBIDDEN`,
+        `偷换父目录为 ${label} 后 report.md 详情应返 403 ARTIFACT_FORBIDDEN`,
       );
       await assert.rejects(
         () => getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aidDoc, version: 1, sdkRead: async () => null }),
@@ -1276,17 +1318,18 @@ await check('R1-SEC-01: 中间父目录偷换为指向 ~/.ssh / ~/.claude / 工�
   } finally {
     fs.rmSync(subDir, { force: true });
     fs.renameSync(subBackup, subDir);
+    fs.rmSync(path.join(CLAUDE_DIR, 'report.md'), { force: true });
   }
 
   // 恢复真实目录后：静态缓存未被污染，列表/详情/diff 立即可正常访问
-  const restoredList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, includeCode: true, sdkRead: async () => null });
+  const restoredList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
   assert.ok(restoredList.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '恢复真实目录后列表应立即重新可见');
   assert.ok(restoredList.artifacts.some((a) => a.id === aidDoc && a.existsOnDisk === true), '恢复真实目录后 notes.md 应立即重新可见');
   const restoredDet = await getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, version: 2, sdkRead: async () => null });
-  assert.equal(restoredDet.content, '{"v":2}\n');
+  assert.equal(restoredDet.content, '# v2\n');
   const restoredDiff = await getSessionArtifactDiff({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, fromVersion: 1, toVersion: 2, sdkRead: async () => null });
   assert.equal(restoredDiff.ok, true);
-  assert.match(restoredDiff.diff, /\+\{"v":2\}/);
+  assert.match(restoredDiff.diff, /\+# v2/);
 });
 
 await check('R1-SEC-02: server/services/session-artifacts.js 零同步 realpathSync 调用', async () => {

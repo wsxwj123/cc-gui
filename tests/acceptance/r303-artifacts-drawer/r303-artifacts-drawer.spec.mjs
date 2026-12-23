@@ -164,9 +164,9 @@ function composerInput(scope) {
 }
 
 // ===========================================================================
-// U-01 [B-08(a), B-03(UI)] 抽屉三入口、皮肤锚点、无 Emoji 约束、空态与 4 选 1 互斥筛选
+// U-01 [B-08(a), B-03(UI)] 抽屉三入口、皮肤锚点、无 Emoji 约束、空态与 3 选 1 互斥筛选（按 r306 契约同步）
 // ===========================================================================
-test('U-01 [B-08(a)/B-03] 抽屉入口、皮肤锚点、无 Emoji、空态与 4 选 1 互斥筛选', async ({ page }) => {
+test('U-01 [B-08(a)/B-03] 抽屉入口、皮肤锚点、无 Emoji、空态与 3 选 1 互斥筛选', async ({ page }) => {
   const { homeDir } = envPaths();
   const wsPath = uniqueWs('u01');
 
@@ -237,7 +237,7 @@ test('U-01 [B-08(a)/B-03] 抽屉入口、皮肤锚点、无 Emoji、空态与 4 
   });
   expect(chromeEmojiCount, '抽屉控件区禁止使用 emoji 图标').toBe(0);
 
-  // 4) 互斥 4 选 1 筛选校验
+  // 4) 互斥 3 选 1 筛选校验（按 r306 契约：移除代码筛选标签，普通 .js 不入抽屉）
   const items = page.getByTestId('artifact-list').locator('[data-testid^="artifact-item-"]');
 
   await page.getByTestId('artifacts-filter-all').click();
@@ -260,14 +260,7 @@ test('U-01 [B-08(a)/B-03] 抽屉入口、皮肤锚点、无 Emoji、空态与 4 
   const prevCats = await items.evaluateAll((els) => els.map((e) => e.getAttribute('data-category')));
   expect(prevCats.every((c) => c === 'preview')).toBe(true);
 
-  const codeFilterBtn = page.getByTestId('artifacts-filter-code');
-  await expect(codeFilterBtn, '代码筛选按钮应带 codeArtifactCount=2 计数').toContainText('2');
-  const codeReq = page.waitForRequest((req) => req.url().includes('/artifacts') && req.url().includes('includeCode=1'));
-  await codeFilterBtn.click();
-  await codeReq;
-  await expect(items, '代码筛选应仅展示 2 条 category=code 文件').toHaveCount(2, { timeout: 10_000 });
-  const codeCats = await items.evaluateAll((els) => els.map((e) => e.getAttribute('data-category')));
-  expect(codeCats.every((c) => c === 'code')).toBe(true);
+  await expect(page.getByTestId('artifacts-filter-code'), 'r306 契约下顶栏不得再存在 artifacts-filter-code').toHaveCount(0);
 });
 
 // ===========================================================================
@@ -437,7 +430,7 @@ test('U-03 [B-08(d)] 单代码块停靠互斥、Dock 跨跳、非会话文件隐
   await expect(shell).toBeVisible();
   const readW = () => shell.evaluate((el) => Math.round(parseFloat(getComputedStyle(el).width) || 0));
   const initW = await readW();
-  const resizer = page.locator('[data-cgui-resizer="x"], [role="separator"][aria-orientation="vertical"]').last();
+  const resizer = page.getByTestId('right-panel-resizer');
   await expect(resizer).toBeVisible();
   const rbox = await resizer.boundingBox();
   await page.mouse.move(rbox.x + rbox.width / 2, rbox.y + Math.min(200, rbox.height / 2));
