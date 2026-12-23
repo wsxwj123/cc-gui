@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// r275 Phase 1: 13 面板元数据、窄窗无损退让、扩大主区互斥、相邻两屏均分与 3 个 localStorage 键强校验单测
+// r275/r300 Phase 1: 14 面板元数据、窄窗无损退让、扩大主区互斥、相邻两屏均分与 3 个 localStorage 键强校验单测
 // node tests/unit/check-r275-layout-budget.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -67,10 +67,11 @@ function makeMemoryStorage(initial = {}) {
   };
 }
 
-check('1. 13 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及快捷键完全一致', () => {
-  assert.equal(PANEL_MAP_ORDER.length, 13);
-  assert.equal(TOOL_PANEL_IDS.length, 12);
+check('1. 14 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及快捷键完全一致', () => {
+  assert.equal(PANEL_MAP_ORDER.length, 14);
+  assert.equal(TOOL_PANEL_IDS.length, 13);
   assert.ok(!TOOL_PANEL_IDS.includes('settings'), 'TOOL_PANEL_IDS 不得包含 settings');
+  assert.ok(TOOL_PANEL_IDS.includes('automations'), 'TOOL_PANEL_IDS 须包含 automations');
   assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'mcp', 'skills', 'usage']);
 
   const appSrc = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
@@ -82,20 +83,25 @@ check('1. 13 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   const projectPanels = PANEL_MAP_ORDER.filter((id) => isProjectScopedPanel(id));
   const globalPanels = PANEL_MAP_ORDER.filter((id) => !isProjectScopedPanel(id));
   assert.deepEqual(projectPanels, ['files', 'term', 'changes', 'monitor', 'mcp', 'memory']);
-  assert.deepEqual(globalPanels, ['agents', 'usage', 'processes', 'skills', 'image', 'market', 'settings']);
+  assert.deepEqual(globalPanels, ['agents', 'usage', 'processes', 'skills', 'image', 'market', 'automations', 'settings']);
 
   assert.equal(getDefaultPanelWidth('files'), 300);
   assert.equal(getDefaultPanelWidth('term'), 410);
   assert.equal(getDefaultPanelWidth('changes'), 430);
+  assert.equal(getDefaultPanelWidth('automations'), 380);
   assert.equal(getDefaultPanelWidth('settings'), 350);
   assert.equal(canExpandPanelToMain('term'), true);
   assert.equal(canExpandPanelToMain('changes'), true);
   assert.equal(canExpandPanelToMain('files'), false);
+  assert.equal(canExpandPanelToMain('automations'), false);
 
   assert.equal(formatPanelShortcut('files', true), '⌘1');
   assert.equal(formatPanelShortcut('files', false), 'Ctrl+1');
   assert.equal(formatPanelShortcut('settings', true), '⌘0');
   assert.equal(formatPanelShortcut('memory', true), '');
+  assert.equal(formatPanelShortcut('automations', true), '');
+  assert.equal(PANEL_META.automations.shortLabel, '自动化');
+  assert.equal(PANEL_META.automations.label, '定时自动化与收件箱');
   assert.equal(PANEL_META.settings.shortLabel, '设置');
   assert.equal(PANEL_META.term.label, '内置终端');
   assert.equal(PANEL_META.term.shortLabel, '终端');
@@ -299,7 +305,7 @@ check('7. equalizeAdjacentPaneWeights 仅均分相邻两屏，第 3+ 屏纹丝�
   assert.deepEqual(equalizeAdjacentPaneWeights([1, 2, 3], -1), [1, 2, 3]);
 });
 
-check('8. cgui-pinned-panels 强校验：排除 settings/未知项、去重、支持 0–12 全部固定、允许合法 []、异常回退默认 4 格', () => {
+check('8. cgui-pinned-panels 强校验：排除 settings/未知项、去重、支持 0–13 全部固定、允许合法 []、异常回退默认 4 格', () => {
   // 缺失与畸形 JSON/非数组 -> 回退默认 4 格
   assert.deepEqual(readPinnedPanels(makeMemoryStorage()), [...DEFAULT_PINNED_PANELS]);
   assert.deepEqual(readPinnedPanels(makeMemoryStorage({ [STORAGE_KEY_PINNED_PANELS]: '{bad' })), [...DEFAULT_PINNED_PANELS]);

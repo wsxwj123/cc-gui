@@ -1,0 +1,1737 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Archive,
+  ArchiveRestore,
+  Calendar,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  CircleSlash,
+  Clock,
+  ExternalLink,
+  Folder,
+  FolderOpen,
+  GitBranch,
+  Globe,
+  History,
+  ListChecks,
+  Loader2,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Square,
+  Trash2,
+  X,
+  XCircle,
+} from './Icon.jsx';
+import { useAutomationStore } from '../stores/automationStore.js';
+import { useStore } from '../stores/sessionStore.js';
+import { confirmDialog } from '../utils/confirmDialog.jsx';
+import { isTauri, pickDirectory } from '../utils/pickDirectory.js';
+
+const EMPTY_ARRAY = Object.freeze([]);
+
+export const SCHEDULE_PRESETS = Object.freeze([
+  { id: 'weekday_9', label: '工作日 09:00', scheduleType: 'cron', cronExpr: '0 9 * * 1-5' },
+  { id: 'daily_9', label: '每天 09:00', scheduleType: 'cron', cronExpr: '0 9 * * *' },
+  { id: 'hourly', label: '每小时整点', scheduleType: 'cron', cronExpr: '0 * * * *' },
+  { id: 'weekly_mon_9', label: '每周一 09:00', scheduleType: 'cron', cronExpr: '0 9 * * 1' },
+  { id: 'custom_cron', label: '自定义 Cron', scheduleType: 'cron', cronExpr: '0 9 * * 1-5' },
+  { id: 'once', label: '一次性定时', scheduleType: 'once', cronExpr: null },
+]);
+
+const COMMON_TIMEZONES = Object.freeze([
+  'Asia/Shanghai',
+  'Asia/Tokyo',
+  'Asia/Singapore',
+  'Asia/Kolkata',
+  'UTC',
+  'Europe/London',
+  'America/New_York',
+  'America/Los_Angeles',
+  'Australia/Sydney',
+]);
+
+const PERMISSION_OPTIONS = Object.freeze([
+  { value: 'default', label: 'default（默认安全）' },
+  { value: 'plan', label: 'plan（只读规划）' },
+  { value: 'acceptEdits', label: 'acceptEdits（自动接受编辑）' },
+  { value: 'dontAsk', label: 'dontAsk（不打扰自动拒）' },
+  { value: 'auto', label: 'auto（自动审批）' },
+  { value: 'bypassPermissions', label: 'bypassPermissions（全放行 · 高危）' },
+]);
+
+const TRIGGER_LABELS = Object.freeze({
+  scheduled: '定时',
+  catch_up: '补跑',
+  manual: '试跑',
+  retry: '重试',
+});
+
+export function detectDefaultTimezone() {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz && typeof tz === 'string') return tz;
+  } catch {
+    // 忽略宿主不支持情况
+  }
+  return 'Asia/Shanghai';
+}
+
+function basenameOfPath(p) {
+  if (!p || typeof p !== 'string') return '';
+  const cleaned = p.replace(/[/\\]+$/, '');
+  if (!cleaned) return p;
+  const parts = cleaned.split(/[/\\]/);
+  return parts[parts.length - 1] || cleaned;
+}
+
+function normalizePathCompare(p) {
+  return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+export function formatDurationMs(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (min < 60) return remSec ? `${min}m ${remSec}s` : `${min}m`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin ? `${hr}h ${remMin}m` : `${hr}h`;
+}
+
+export function formatPreviewTime(iso, timeZone) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return String(iso);
+  try {
+    const parts = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: timeZone || undefined,
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    if (map.month && map.day && map.hour && map.minute) {
+      return `${map.month}-${map.day} ${map.hour}:${map.minute}`;
+    }
+  } catch {
+    // 回退本地格式
+  }
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function toLocalDateTimeInputValue(iso) {
+  const date = iso ? new Date(iso) : new Date(Date.now() + 30 * 60_000);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function inferPresetFromTask(task) {
+  if (!task) return 'weekday_9';
+  if (task.scheduleType === 'once') return 'once';
+  const expr = String(task.cronExpr || '').trim();
+  const matched = SCHEDULE_PRESETS.find((p) => p.id !== 'custom_cron' && p.scheduleType === 'cron' && p.cronExpr === expr);
+  return matched ? matched.id : 'custom_cron';
+}
+
+export function needsBypassConfirmation({ permissionMode, isEdit, initialTask, cwd, prompt }) {
+  if (permissionMode !== 'bypassPermissions') return false;
+  if (!isEdit || !initialTask) return true;
+  if (initialTask.permissionMode !== 'bypassPermissions') return true;
+  const cwdChanged = normalizePathCompare(cwd) !== normalizePathCompare(initialTask.cwd);
+  const promptChanged = String(prompt || '').trim() !== String(initialTask.prompt || '').trim();
+  return cwdChanged || promptChanged;
+}
+
+export function validateAutomationForm(form) {
+  const name = String(form?.name || '').trim();
+  if (!name) return '请填写任务名称';
+  if ([...name].length > 120) return '任务名称不能超过 120 个字符';
+  const cwd = String(form?.cwd || '').trim();
+  if (!cwd) return '请选择或填写工作区路径';
+  const prompt = String(form?.prompt || '').trim();
+  if (!prompt) return '请填写任务提示词';
+  if ([...prompt].length > 32768) return '提示词不能超过 32768 个字符';
+  if (form?.scheduleType === 'cron') {
+    const expr = String(form?.cronExpr || '').trim();
+    if (!expr) return '请填写 5 段 Cron 表达式';
+  } else if (form?.scheduleType === 'once') {
+    if (!form?.runAtLocal) return '请选择一次性执行时间';
+    const ts = Date.parse(form.runAtLocal);
+    if (!Number.isFinite(ts) || ts <= Date.now()) return '一次性任务时间必须晚于当前时间';
+  }
+  const timeout = Number(form?.timeoutMinutes);
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 60) {
+    return '超时时长必须为 1 到 60 之间的整数分钟';
+  }
+  const grace = Number(form?.graceWindowMinutes);
+  if (form?.missedPolicy === 'catch_up_once' && (!Number.isInteger(grace) || grace < 5 || grace > 10080)) {
+    return '补跑宽限窗必须为 5 到 10080 之间的整数分钟';
+  }
+  const model = String(form?.model || '').trim();
+  if (model && model.startsWith('-')) return '模型标识不能以连字符开头';
+  const baseRef = String(form?.worktreeBaseRef || '').trim();
+  if (baseRef && baseRef.startsWith('-')) return '基线分支不能以连字符开头';
+  return null;
+}
+
+function buildInitialForm(task, defaultCwd) {
+  const defaultTz = detectDefaultTimezone();
+  if (!task) {
+    return {
+      name: '',
+      cwd: defaultCwd || '',
+      prompt: '',
+      preset: 'weekday_9',
+      scheduleType: 'cron',
+      cronExpr: '0 9 * * 1-5',
+      runAtLocal: toLocalDateTimeInputValue(null),
+      timezone: defaultTz,
+      permissionMode: 'default',
+      sessionMode: 'new',
+      executionEnv: 'local',
+      worktreeBaseRef: '',
+      missedPolicy: 'catch_up_once',
+      graceWindowMinutes: 1440,
+      timeoutMinutes: 15,
+      model: '',
+    };
+  }
+  const preset = inferPresetFromTask(task);
+  return {
+    name: task.name || '',
+    cwd: task.cwd || defaultCwd || '',
+    prompt: task.prompt || '',
+    preset,
+    scheduleType: task.scheduleType === 'once' ? 'once' : 'cron',
+    cronExpr: task.cronExpr || '0 9 * * 1-5',
+    runAtLocal: toLocalDateTimeInputValue(task.runAt),
+    timezone: task.timezone || defaultTz,
+    permissionMode: task.permissionMode || 'default',
+    sessionMode: task.sessionMode || 'new',
+    executionEnv: task.executionEnv || 'local',
+    worktreeBaseRef: task.worktreeBaseRef || '',
+    missedPolicy: task.missedPolicy || 'catch_up_once',
+    graceWindowMinutes: Number.isInteger(task.graceWindowMinutes) ? task.graceWindowMinutes : 1440,
+    timeoutMinutes: Number.isInteger(task.timeoutMinutes) ? task.timeoutMinutes : 15,
+    model: task.model || '',
+  };
+}
+
+function RunStatusPill({ status, phase }) {
+  if (status === 'running') {
+    if (phase === 'queued') {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body bg-warning/15 text-warning shrink-0">
+          <Clock size={10} />
+          排队中
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body bg-success/15 text-success shrink-0">
+        <Loader2 size={10} className="animate-spin" />
+        执行中
+      </span>
+    );
+  }
+  if (status === 'succeeded') {
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body bg-success/15 text-success shrink-0">
+        <CheckCircle2 size={10} />
+        已完成
+      </span>
+    );
+  }
+  if (status === 'failed') {
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body bg-error-subtle text-error shrink-0">
+        <XCircle size={10} />
+        失败
+      </span>
+    );
+  }
+  if (status === 'timed_out') {
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body bg-warning/15 text-warning shrink-0">
+        <AlertTriangle size={10} />
+        超时
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body bg-canvas-deep/70 text-ink-muted shrink-0">
+      <CircleSlash size={10} />
+      已中止
+    </span>
+  );
+}
+
+export function AutomationsPanel({ onOpenSession = null }) {
+  const tasks = useAutomationStore((s) => s.tasks);
+  const runs = useAutomationStore((s) => s.runs);
+  const runsFilter = useAutomationStore((s) => s.runsFilter);
+  const summary = useAutomationStore((s) => s.summary);
+  const maxConcurrentRuns = useAutomationStore((s) => s.settings.maxConcurrentRuns);
+  const loadingTasks = useAutomationStore((s) => s.loadingTasks);
+  const loadingRuns = useAutomationStore((s) => s.loadingRuns);
+
+  const projects = useStore((s) => s.projects) || EMPTY_ARRAY;
+  const selectedProject = useStore((s) => s.selectedProject);
+
+  const [activeTab, setActiveTab] = useState('inbox'); // 'inbox' | 'tasks'
+  const [formState, setFormState] = useState(null); // null | { mode: 'create'|'edit', taskId?: string, initialTask?: object }
+  const [formValues, setFormValues] = useState(null);
+  const [customCwdInput, setCustomCwdInput] = useState(false);
+  const [previewState, setPreviewState] = useState({ loading: false, data: null, error: null });
+  const [bypassModal, setBypassModal] = useState(null); // null | { targetEnabled: boolean }
+  const [submitting, setSubmitting] = useState(false);
+  const [loadingEditId, setLoadingEditId] = useState(null);
+  const [busyIds, setBusyIds] = useState({});
+  const [notice, setNotice] = useState(null); // { kind: 'error'|'info', text: string }
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const workspaceProjects = useMemo(
+    () => projects.filter((p) => p && p.path && !p.isWorktree),
+    [projects],
+  );
+
+  const defaultCwd = useMemo(() => {
+    if (selectedProject?.path && !selectedProject.isWorktree) return selectedProject.path;
+    return workspaceProjects[0]?.path || '';
+  }, [selectedProject, workspaceProjects]);
+
+  const timezoneOptions = useMemo(() => {
+    const set = new Set(COMMON_TIMEZONES);
+    const localTz = detectDefaultTimezone();
+    if (localTz) set.add(localTz);
+    if (formValues?.timezone) set.add(formValues.timezone);
+    return [...set];
+  }, [formValues?.timezone]);
+
+  const setBusy = useCallback((key, val) => {
+    setBusyIds((prev) => {
+      if (val) return { ...prev, [key]: true };
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
+  // bypassModal 打开时拦截 Escape 只关弹窗、不关闭底下面板
+  useEffect(() => {
+    if (!bypassModal) return undefined;
+    const onKey = (e) => {
+      if (e.key !== 'Escape' || submitting) return;
+      e.stopPropagation();
+      e.preventDefault();
+      setBypassModal(null);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [bypassModal, submitting]);
+
+  // 面板挂载拉取任务与当前筛选收件箱
+  useEffect(() => {
+    const store = useAutomationStore.getState();
+    void store.fetchTasks();
+    void store.fetchRuns(store.runsFilter);
+  }, []);
+
+  // 表单日程实时预览（防抖调用后端单一真源 POST /api/automations/preview-schedule）
+  useEffect(() => {
+    if (!formState || !formValues) return undefined;
+    const payload = {
+      scheduleType: formValues.scheduleType,
+      timezone: formValues.timezone || detectDefaultTimezone(),
+    };
+    if (formValues.scheduleType === 'cron') {
+      const expr = String(formValues.cronExpr || '').trim();
+      if (!expr) {
+        setPreviewState({ loading: false, data: null, error: '请输入 5 段 Cron 表达式' });
+        return undefined;
+      }
+      payload.cronExpr = expr;
+    } else {
+      if (!formValues.runAtLocal) {
+        setPreviewState({ loading: false, data: null, error: '请选择执行时间' });
+        return undefined;
+      }
+      const d = new Date(formValues.runAtLocal);
+      if (Number.isNaN(d.getTime())) {
+        setPreviewState({ loading: false, data: null, error: '时间格式无效' });
+        return undefined;
+      }
+      payload.runAt = d.toISOString();
+    }
+
+    const ctrl = new AbortController();
+    setPreviewState((prev) => ({ ...prev, loading: true, error: null }));
+    const timer = setTimeout(async () => {
+      const r = await useAutomationStore.getState().previewSchedule(payload, ctrl.signal);
+      if (ctrl.signal.aborted || !mountedRef.current) return;
+      if (r.ok && r.data) {
+        setPreviewState({ loading: false, data: r.data, error: null });
+      } else if (!r.aborted) {
+        setPreviewState({ loading: false, data: null, error: r.error || '日程规则无效' });
+      }
+    }, 180);
+
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [
+    formState,
+    formValues?.scheduleType,
+    formValues?.cronExpr,
+    formValues?.runAtLocal,
+    formValues?.timezone,
+  ]);
+
+  const handleFilterChange = (nextFilter) => {
+    setNotice(null);
+    void useAutomationStore.getState().fetchRuns(nextFilter);
+  };
+
+  const handleRefresh = () => {
+    setNotice(null);
+    const store = useAutomationStore.getState();
+    void store.fetchTasks();
+    void store.fetchRuns(store.runsFilter);
+  };
+
+  const handleConcurrencyChange = async (e) => {
+    const val = Number(e.target.value);
+    if (!Number.isInteger(val) || val < 1 || val > 5) return;
+    setNotice(null);
+    const r = await useAutomationStore.getState().updateSettings(val);
+    if (!r.ok && mountedRef.current) {
+      setNotice({ kind: 'error', text: r.error || '更新并发上限失败' });
+    }
+  };
+
+  const handleOpenCreate = () => {
+    setNotice(null);
+    setBypassModal(null);
+    setPreviewState({ loading: false, data: null, error: null });
+    setCustomCwdInput(workspaceProjects.length === 0);
+    setFormValues(buildInitialForm(null, defaultCwd));
+    setFormState({ mode: 'create', taskId: null, initialTask: null });
+  };
+
+  const handleOpenEdit = async (task) => {
+    if (!task?.id) return;
+    setNotice(null);
+    setBypassModal(null);
+    setLoadingEditId(task.id);
+    const detail = await useAutomationStore.getState().fetchTaskDetail(task.id);
+    if (!mountedRef.current) return;
+    setLoadingEditId(null);
+    const fullTask = detail.ok && detail.data?.task ? detail.data.task : task;
+    const inWorkspaceList = workspaceProjects.some(
+      (p) => normalizePathCompare(p.path) === normalizePathCompare(fullTask.cwd),
+    );
+    setCustomCwdInput(workspaceProjects.length === 0 && !inWorkspaceList);
+    setPreviewState({ loading: false, data: null, error: null });
+    setFormValues(buildInitialForm(fullTask, defaultCwd));
+    setFormState({ mode: 'edit', taskId: fullTask.id, initialTask: fullTask });
+  };
+
+  const handleCloseForm = () => {
+    setBypassModal(null);
+    setFormState(null);
+    setFormValues(null);
+    setPreviewState({ loading: false, data: null, error: null });
+  };
+
+  const handlePresetChange = (presetId) => {
+    const preset = SCHEDULE_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    setFormValues((prev) => {
+      if (!prev) return prev;
+      if (preset.scheduleType === 'once') {
+        return {
+          ...prev,
+          preset: 'once',
+          scheduleType: 'once',
+          runAtLocal: prev.runAtLocal || toLocalDateTimeInputValue(null),
+        };
+      }
+      return {
+        ...prev,
+        preset: preset.id,
+        scheduleType: 'cron',
+        cronExpr: preset.id === 'custom_cron' ? (prev.cronExpr || '0 9 * * 1-5') : preset.cronExpr,
+      };
+    });
+  };
+
+  const handlePickCwd = async () => {
+    const picked = await pickDirectory();
+    if (!picked || !mountedRef.current) return;
+    setFormValues((prev) => (prev ? { ...prev, cwd: picked } : prev));
+    const matchesSelect = workspaceProjects.some(
+      (p) => normalizePathCompare(p.path) === normalizePathCompare(picked),
+    );
+    if (!matchesSelect) setCustomCwdInput(true);
+  };
+
+  const submitForm = async (targetEnabled, confirmBypass = false) => {
+    if (!formState || !formValues) return;
+    const errText = validateAutomationForm(formValues);
+    if (errText) {
+      setNotice({ kind: 'error', text: errText });
+      return;
+    }
+
+    const isEdit = formState.mode === 'edit';
+    const requireBypass = needsBypassConfirmation({
+      permissionMode: formValues.permissionMode,
+      isEdit,
+      initialTask: formState.initialTask,
+      cwd: formValues.cwd,
+      prompt: formValues.prompt,
+    });
+    if (requireBypass && !confirmBypass) {
+      setBypassModal({ targetEnabled });
+      return;
+    }
+
+    const payload = {
+      name: formValues.name.trim(),
+      cwd: formValues.cwd.trim(),
+      prompt: formValues.prompt.trim(),
+      scheduleType: formValues.scheduleType,
+      cronExpr: formValues.scheduleType === 'cron' ? formValues.cronExpr.trim() : null,
+      runAt: formValues.scheduleType === 'once' ? new Date(formValues.runAtLocal).toISOString() : null,
+      timezone: formValues.timezone || detectDefaultTimezone(),
+      permissionMode: formValues.permissionMode,
+      sessionMode: formValues.sessionMode,
+      executionEnv: formValues.executionEnv,
+      worktreeBaseRef: formValues.executionEnv === 'worktree' && formValues.worktreeBaseRef.trim()
+        ? formValues.worktreeBaseRef.trim()
+        : null,
+      missedPolicy: formValues.missedPolicy,
+      graceWindowMinutes: Number(formValues.graceWindowMinutes) || 1440,
+      timeoutMinutes: Number(formValues.timeoutMinutes) || 15,
+      model: formValues.model.trim() || null,
+      enabled: targetEnabled,
+    };
+    if (confirmBypass) payload.confirmBypass = true;
+
+    setSubmitting(true);
+    setNotice(null);
+    const store = useAutomationStore.getState();
+    const res = isEdit
+      ? await store.updateTask(formState.taskId, payload)
+      : await store.createTask(payload);
+    if (!mountedRef.current) return;
+    setSubmitting(false);
+
+    if (!res.ok) {
+      if (res.code === 'AUTO_BYPASS_CONFIRM_REQUIRED') {
+        setBypassModal({ targetEnabled });
+        return;
+      }
+      setNotice({ kind: 'error', text: res.error || '保存自动化任务失败' });
+      return;
+    }
+
+    setBypassModal(null);
+    setFormState(null);
+    setFormValues(null);
+    setActiveTab('tasks');
+    if (res.data?.retainedWorktreePath) {
+      setNotice({
+        kind: 'info',
+        text: `任务已更新；旧托管工作树含未提交改动已保留：${basenameOfPath(res.data.retainedWorktreePath)}`,
+      });
+    }
+  };
+
+  const handleToggleTask = async (task) => {
+    if (!task?.id) return;
+    const key = `toggle:${task.id}`;
+    setBusy(key, true);
+    setNotice(null);
+    const r = await useAutomationStore.getState().updateTask(task.id, { enabled: !task.enabled });
+    if (!mountedRef.current) return;
+    setBusy(key, false);
+    if (!r.ok) {
+      setNotice({ kind: 'error', text: r.error || '切换任务启停失败' });
+    }
+  };
+
+  const handleRunTaskNow = async (task) => {
+    if (!task?.id) return;
+    const key = `run:${task.id}`;
+    setBusy(key, true);
+    setNotice(null);
+    const r = await useAutomationStore.getState().runTaskNow(task.id);
+    if (!mountedRef.current) return;
+    setBusy(key, false);
+    if (!r.ok) {
+      setNotice({ kind: 'error', text: r.error || '立即试跑失败' });
+      return;
+    }
+    setNotice({
+      kind: 'info',
+      text: r.data?.queued ? `「${task.name}」已加入并发排队` : `「${task.name}」已开始试跑`,
+    });
+  };
+
+  const handleDeleteTask = async (task) => {
+    if (!task?.id) return;
+    const ok = await confirmDialog(
+      `确定删除自动化任务「${task.name}」？`,
+      {
+        detail: '历史运行记录将保留在收件箱，无改动的旧托管工作树会自动清理。',
+        danger: true,
+        confirmText: '删除任务',
+      },
+    );
+    if (!ok || !mountedRef.current) return;
+
+    const key = `del:${task.id}`;
+    setBusy(key, true);
+    setNotice(null);
+    let r = await useAutomationStore.getState().deleteTask(task.id, { force: false });
+    if (!mountedRef.current) return;
+    if (!r.ok && r.code === 'AUTO_TASK_RUNNING') {
+      const forceOk = await confirmDialog(
+        `任务「${task.name}」正在运行中，是否强制中止当前运行并删除该任务？`,
+        { danger: true, confirmText: '强制中止并删除' },
+      );
+      if (forceOk && mountedRef.current) {
+        r = await useAutomationStore.getState().deleteTask(task.id, { force: true });
+      } else {
+        setBusy(key, false);
+        return;
+      }
+    }
+    if (!mountedRef.current) return;
+    setBusy(key, false);
+    if (!r.ok) {
+      setNotice({ kind: 'error', text: r.error || '删除任务失败' });
+    } else if (r.data?.retainedWorktreePath) {
+      setNotice({
+        kind: 'info',
+        text: `已删除任务；旧工作树有改动已保留：${basenameOfPath(r.data.retainedWorktreePath)}`,
+      });
+    }
+  };
+
+  const handleOpenRunSession = async (run) => {
+    if (!run?.sessionId) return;
+    setNotice(null);
+    if (run.status !== 'running' && !run.read && !run.archived) {
+      void useAutomationStore.getState().patchRun(run.id, { read: true });
+    }
+    if (typeof onOpenSession === 'function') {
+      onOpenSession(run);
+    } else if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cgui:open-automation-session', { detail: { run } }));
+    }
+  };
+
+  const handleToggleRunRead = async (run) => {
+    if (!run?.id || run.status === 'running') return;
+    const key = `read:${run.id}`;
+    setBusy(key, true);
+    setNotice(null);
+    // 已归档记录标未读需同时取消归档（遵守 INTERFACE §2.2 #11）
+    const patch = run.archived
+      ? { archived: false, read: false }
+      : { read: !run.read };
+    const r = await useAutomationStore.getState().patchRun(run.id, patch);
+    if (!mountedRef.current) return;
+    setBusy(key, false);
+    if (!r.ok) setNotice({ kind: 'error', text: r.error || '更新已读状态失败' });
+  };
+
+  const handleToggleRunArchive = async (run) => {
+    if (!run?.id || run.status === 'running') return;
+    const key = `arch:${run.id}`;
+    setBusy(key, true);
+    setNotice(null);
+    const r = await useAutomationStore.getState().patchRun(run.id, { archived: !run.archived });
+    if (!mountedRef.current) return;
+    setBusy(key, false);
+    if (!r.ok) setNotice({ kind: 'error', text: r.error || '归档操作失败' });
+  };
+
+  const handleCancelRun = async (run) => {
+    if (!run?.id || run.status !== 'running') return;
+    const key = `cancel:${run.id}`;
+    setBusy(key, true);
+    setNotice(null);
+    const r = await useAutomationStore.getState().cancelRun(run.id);
+    if (!mountedRef.current) return;
+    setBusy(key, false);
+    if (!r.ok) setNotice({ kind: 'error', text: r.error || '中止运行失败' });
+  };
+
+  const handleRetryRun = async (run) => {
+    if (!run?.id) return;
+    const key = `retry:${run.id}`;
+    setBusy(key, true);
+    setNotice(null);
+    const r = await useAutomationStore.getState().retryRun(run.id);
+    if (!mountedRef.current) return;
+    setBusy(key, false);
+    if (!r.ok) {
+      setNotice({ kind: 'error', text: r.error || '重试运行失败' });
+    } else {
+      setNotice({ kind: 'info', text: r.data?.queued ? '重试已入队等待空闲槽位' : '已重新发起运行' });
+    }
+  };
+
+  const handleCleanWorktree = async (run) => {
+    if (!run?.id) return;
+    const key = `wt:${run.id}`;
+    setBusy(key, true);
+    setNotice(null);
+    let r = await useAutomationStore.getState().cleanWorktree(run.id, { force: false });
+    if (!mountedRef.current) return;
+    if (!r.ok && r.code === 'AUTO_WORKTREE_DIRTY') {
+      const dirtyCount = r.data?.dirtyFileCount ?? run.worktree?.dirtyFileCount ?? 0;
+      const forceOk = await confirmDialog(
+        `工作树包含 ${dirtyCount} 处未提交改动，强制清理将永久丢弃这些改动，确认继续？`,
+        { danger: true, confirmText: '强制清理' },
+      );
+      if (forceOk && mountedRef.current) {
+        r = await useAutomationStore.getState().cleanWorktree(run.id, { force: true });
+      } else {
+        setBusy(key, false);
+        return;
+      }
+    }
+    if (!mountedRef.current) return;
+    setBusy(key, false);
+    if (!r.ok) {
+      setNotice({ kind: 'error', text: r.error || '清理工作树失败' });
+    } else {
+      setNotice({ kind: 'info', text: '托管工作树已清理' });
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    if (summary.unreadCount <= 0) return;
+    setBusy('markAll', true);
+    setNotice(null);
+    const r = await useAutomationStore.getState().markAllRead();
+    if (!mountedRef.current) return;
+    setBusy('markAll', false);
+    if (!r.ok) setNotice({ kind: 'error', text: r.error || '全部标已读失败' });
+  };
+
+  // ── 表单子视图（新建 / 编辑） ──
+  if (formState && formValues) {
+    const isEdit = formState.mode === 'edit';
+    const selectCwdOptions = (() => {
+      const opts = workspaceProjects.map((p) => ({ value: p.path, label: p.name || basenameOfPath(p.path) || p.path }));
+      if (
+        formValues.cwd
+        && !opts.some((o) => normalizePathCompare(o.value) === normalizePathCompare(formValues.cwd))
+      ) {
+        opts.unshift({ value: formValues.cwd, label: `${basenameOfPath(formValues.cwd)} (${formValues.cwd})` });
+      }
+      return opts;
+    })();
+
+    return (
+      <div
+        data-testid="automations-panel"
+        className="h-full flex flex-col overflow-hidden bg-canvas text-ink font-body"
+      >
+        <div
+          data-testid="automation-form"
+          className="h-full flex flex-col overflow-hidden"
+        >
+          {/* 顶部栏（固定不随正文滚动） */}
+          <div className="shrink-0 px-3 py-2 border-b border-canvas-deep flex items-center justify-between gap-2 bg-canvas-warm/40">
+            <button
+              type="button"
+              onClick={handleCloseForm}
+              className="inline-flex items-center gap-1 text-xs text-ink-muted hover:text-ink transition-colors"
+            >
+              <ChevronLeft size={14} />
+              返回
+            </button>
+            <span className="text-xs font-medium text-ink truncate">
+              {isEdit ? '编辑自动化任务' : '新建自动化任务'}
+            </span>
+            <span className="w-8" aria-hidden="true" />
+          </div>
+
+          {/* 表单滚动正文 */}
+          <div className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3">
+            {notice && (
+              <div
+                className={`px-2.5 py-2 rounded-md text-xs flex items-start justify-between gap-2 border ${
+                  notice.kind === 'error'
+                    ? 'bg-error-subtle text-error border-error/25'
+                    : 'bg-canvas-warm text-ink-soft border-canvas-deep'
+                }`}
+              >
+                <span className="leading-snug">{notice.text}</span>
+                <button type="button" onClick={() => setNotice(null)} aria-label="关闭提示" className="shrink-0 opacity-70 hover:opacity-100">
+                  <X size={12} />
+                </button>
+              </div>
+            )}
+
+            {/* 任务名称 */}
+            <label className="block space-y-1">
+              <span className="text-[11px] font-medium text-ink-soft">任务名称</span>
+              <input
+                type="text"
+                data-testid="automation-input-name"
+                value={formValues.name}
+                onChange={(e) => setFormValues((v) => ({ ...v, name: e.target.value }))}
+                maxLength={120}
+                placeholder="例如：工作日依赖与安全巡检"
+                className="w-full px-2.5 py-1.5 rounded-md text-xs bg-canvas-warm border border-canvas-deep text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent"
+              />
+            </label>
+
+            {/* 目标工作区 */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-ink-soft">目标工作区（须已信任）</span>
+                <div className="flex items-center gap-1.5">
+                  {isTauri() && (
+                    <button
+                      type="button"
+                      onClick={handlePickCwd}
+                      className="text-[10.5px] text-ink-muted hover:text-ink inline-flex items-center gap-0.5"
+                    >
+                      <FolderOpen size={11} />
+                      选择目录
+                    </button>
+                  )}
+                  {workspaceProjects.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setCustomCwdInput((v) => !v)}
+                      className="text-[10.5px] text-ink-muted hover:text-ink"
+                    >
+                      {customCwdInput ? '从列表选' : '手填路径'}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {customCwdInput || selectCwdOptions.length === 0 ? (
+                <input
+                  type="text"
+                  data-testid="automation-select-cwd"
+                  value={formValues.cwd}
+                  onChange={(e) => setFormValues((v) => ({ ...v, cwd: e.target.value }))}
+                  placeholder="/path/to/workspace"
+                  className="w-full px-2.5 py-1.5 rounded-md text-xs font-mono bg-canvas-warm border border-canvas-deep text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent"
+                />
+              ) : (
+                <select
+                  data-testid="automation-select-cwd"
+                  value={formValues.cwd}
+                  onChange={(e) => setFormValues((v) => ({ ...v, cwd: e.target.value }))}
+                  className="w-full px-2 py-1.5 rounded-md text-xs bg-canvas-warm border border-canvas-deep text-ink focus:outline-none focus:border-accent"
+                >
+                  {selectCwdOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
+                </select>
+              )}
+              {formValues.cwd && (
+                <div className="text-[10.5px] text-ink-faint font-mono truncate" title={formValues.cwd}>
+                  {formValues.cwd}
+                </div>
+              )}
+            </div>
+
+            {/* 提示词 */}
+            <label className="block space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-ink-soft">任务提示词（Prompt）</span>
+                <span className="text-[10px] font-mono text-ink-faint tabular-nums">
+                  {[...formValues.prompt].length} / 32768
+                </span>
+              </div>
+              <textarea
+                data-testid="automation-input-prompt"
+                rows={4}
+                value={formValues.prompt}
+                onChange={(e) => setFormValues((v) => ({ ...v, prompt: e.target.value }))}
+                placeholder="描述要自动执行的检查、汇总或代码整理步骤..."
+                className="w-full px-2.5 py-1.5 rounded-md text-xs bg-canvas-warm border border-canvas-deep text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent resize-y leading-relaxed"
+              />
+            </label>
+
+            {/* 调度计划 */}
+            <div className="rounded-lg border border-canvas-deep bg-canvas-warm/50 p-2.5 space-y-2.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-soft">
+                <Calendar size={12} className="text-ink-muted" />
+                日程与时区
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[10.5px] text-ink-muted">执行频率</span>
+                  <select
+                    data-testid="automation-schedule-preset"
+                    value={formValues.preset}
+                    onChange={(e) => handlePresetChange(e.target.value)}
+                    className="w-full px-2 py-1.5 rounded-md text-xs bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
+                  >
+                    {SCHEDULE_PRESETS.map((p) => (
+                      <option key={p.id} value={p.id}>{p.label}</option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[10.5px] text-ink-muted">时区（IANA）</span>
+                  <select
+                    data-testid="automation-select-tz"
+                    value={formValues.timezone}
+                    onChange={(e) => setFormValues((v) => ({ ...v, timezone: e.target.value }))}
+                    className="w-full px-2 py-1.5 rounded-md text-xs bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
+                  >
+                    {timezoneOptions.map((tz) => (
+                      <option key={tz} value={tz}>{tz}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              {formValues.scheduleType === 'cron' ? (
+                <label className="block space-y-1">
+                  <span className="text-[10.5px] text-ink-muted">5 段 Cron 表达式（分 时 日 月 周）</span>
+                  <input
+                    type="text"
+                    value={formValues.cronExpr}
+                    onChange={(e) => setFormValues((v) => ({ ...v, cronExpr: e.target.value, preset: 'custom_cron' }))}
+                    placeholder="0 9 * * 1-5"
+                    className="w-full px-2.5 py-1.5 rounded-md text-xs font-mono bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
+                  />
+                </label>
+              ) : (
+                <label className="block space-y-1">
+                  <span className="text-[10.5px] text-ink-muted">触发日期时间</span>
+                  <input
+                    type="datetime-local"
+                    value={formValues.runAtLocal}
+                    onChange={(e) => setFormValues((v) => ({ ...v, runAtLocal: e.target.value }))}
+                    className="w-full px-2.5 py-1.5 rounded-md text-xs font-mono bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
+                  />
+                </label>
+              )}
+
+              {/* 实时日程预览 */}
+              <div
+                data-testid="automation-schedule-preview"
+                className="rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-2 text-[11px] space-y-1"
+              >
+                {previewState.loading ? (
+                  <div className="flex items-center gap-1.5 text-ink-faint">
+                    <Loader2 size={11} className="animate-spin" />
+                    正在校验日程…
+                  </div>
+                ) : previewState.error ? (
+                  <div className="text-error flex items-start gap-1.5">
+                    <AlertTriangle size={12} className="shrink-0 mt-0.5" />
+                    <span>{previewState.error}</span>
+                  </div>
+                ) : previewState.data ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2 text-ink font-medium">
+                      <span className="truncate">{previewState.data.scheduleText}</span>
+                      <span className="text-[10px] font-mono text-ink-faint shrink-0">{previewState.data.timezone}</span>
+                    </div>
+                    {Array.isArray(previewState.data.nextRuns) && previewState.data.nextRuns.length > 0 && (
+                      <div className="text-[10.5px] text-ink-muted space-y-0.5">
+                        <div className="text-ink-faint">未来触发时间：</div>
+                        <div className="flex flex-wrap gap-1.5 font-mono tabular-nums">
+                          {previewState.data.nextRuns.slice(0, 3).map((iso) => (
+                            <span
+                              key={iso}
+                              className="px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep/70 text-ink-soft"
+                            >
+                              {formatPreviewTime(iso, previewState.data.timezone)}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="text-ink-faint">配置日程后将在此预览中文摘要与未来 3 次触发时间</div>
+                )}
+              </div>
+            </div>
+
+            {/* 权限与执行环境 */}
+            <div className="rounded-lg border border-canvas-deep bg-canvas-warm/50 p-2.5 space-y-2.5">
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[10.5px] text-ink-muted">权限模式</span>
+                  <select
+                    data-testid="automation-select-perm"
+                    value={formValues.permissionMode}
+                    onChange={(e) => setFormValues((v) => ({ ...v, permissionMode: e.target.value }))}
+                    className="w-full px-2 py-1.5 rounded-md text-xs bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
+                  >
+                    {PERMISSION_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[10.5px] text-ink-muted">会话模式</span>
+                  <select
+                    data-testid="automation-select-session-mode"
+                    value={formValues.sessionMode}
+                    onChange={(e) => setFormValues((v) => ({ ...v, sessionMode: e.target.value }))}
+                    className="w-full px-2 py-1.5 rounded-md text-xs bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
+                  >
+                    <option value="new">每次新开独立会话</option>
+                    <option value="reuse">复用上次会话</option>
+                  </select>
+                </label>
+              </div>
+
+              {formValues.permissionMode === 'bypassPermissions' && (
+                <div className="rounded-md border border-error/30 bg-error-subtle px-2.5 py-2 text-[11px] text-error flex items-start gap-1.5 leading-snug">
+                  <ShieldAlert size={13} className="shrink-0 mt-0.5" />
+                  <span>全放行模式会在后台无人值守时跳过命令与文件写入审批，保存前须完成显式二次确认。</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[10.5px] text-ink-muted">执行环境</span>
+                  <select
+                    data-testid="automation-select-env"
+                    value={formValues.executionEnv}
+                    onChange={(e) => setFormValues((v) => ({ ...v, executionEnv: e.target.value }))}
+                    className="w-full px-2 py-1.5 rounded-md text-xs bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
+                  >
+                    <option value="local">本地工作区</option>
+                    <option value="worktree">Git Worktree 隔离</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[10.5px] text-ink-muted">错过窗口策略</span>
+                  <select
+                    data-testid="automation-select-missed-policy"
+                    value={formValues.missedPolicy}
+                    onChange={(e) => setFormValues((v) => ({ ...v, missedPolicy: e.target.value }))}
+                    className="w-full px-2 py-1.5 rounded-md text-xs bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
+                  >
+                    <option value="catch_up_once">宽限内至多补跑 1 次</option>
+                    <option value="skip">直接跳过</option>
+                  </select>
+                </label>
+              </div>
+
+              {formValues.executionEnv === 'worktree' && (
+                <label className="block space-y-1">
+                  <span className="text-[10.5px] text-ink-muted">Worktree 基线分支/提交（可选，默认 HEAD）</span>
+                  <input
+                    type="text"
+                    value={formValues.worktreeBaseRef}
+                    onChange={(e) => setFormValues((v) => ({ ...v, worktreeBaseRef: e.target.value }))}
+                    placeholder="例如：main（留空使用当前 HEAD）"
+                    className="w-full px-2.5 py-1.5 rounded-md text-xs font-mono bg-canvas border border-canvas-deep text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent"
+                  />
+                </label>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[10.5px] text-ink-muted">超时熔断（1–60 分钟）</span>
+                  <input
+                    type="number"
+                    data-testid="automation-input-timeout"
+                    min={1}
+                    max={60}
+                    step={1}
+                    value={formValues.timeoutMinutes}
+                    onChange={(e) => setFormValues((v) => ({ ...v, timeoutMinutes: e.target.value === '' ? '' : Number(e.target.value) }))}
+                    className="w-full px-2.5 py-1.5 rounded-md text-xs font-mono tabular-nums bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
+                  />
+                </label>
+
+                {formValues.missedPolicy === 'catch_up_once' ? (
+                  <label className="space-y-1">
+                    <span className="text-[10.5px] text-ink-muted">补跑宽限（分钟）</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={10080}
+                      step={5}
+                      value={formValues.graceWindowMinutes}
+                      onChange={(e) => setFormValues((v) => ({ ...v, graceWindowMinutes: e.target.value === '' ? '' : Number(e.target.value) }))}
+                      className="w-full px-2.5 py-1.5 rounded-md text-xs font-mono tabular-nums bg-canvas border border-canvas-deep text-ink focus:outline-none focus:border-accent"
+                    />
+                  </label>
+                ) : (
+                  <label className="space-y-1">
+                    <span className="text-[10.5px] text-ink-muted">指定模型（可选）</span>
+                    <input
+                      type="text"
+                      value={formValues.model}
+                      onChange={(e) => setFormValues((v) => ({ ...v, model: e.target.value }))}
+                      placeholder="留空跟随全局"
+                      className="w-full px-2.5 py-1.5 rounded-md text-xs font-mono bg-canvas border border-canvas-deep text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent"
+                    />
+                  </label>
+                )}
+              </div>
+
+              {formValues.missedPolicy === 'catch_up_once' && (
+                <label className="block space-y-1">
+                  <span className="text-[10.5px] text-ink-muted">指定模型（可选，留空跟随全局当前模型）</span>
+                  <input
+                    type="text"
+                    value={formValues.model}
+                    onChange={(e) => setFormValues((v) => ({ ...v, model: e.target.value }))}
+                    placeholder="留空跟随全局"
+                    className="w-full px-2.5 py-1.5 rounded-md text-xs font-mono bg-canvas border border-canvas-deep text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent"
+                  />
+                </label>
+              )}
+            </div>
+
+            {!isEdit && (
+              <div className="text-[11px] text-ink-faint leading-snug px-0.5">
+                新建任务默认保存为暂停状态，建议先点「立即试跑」确认效果，再开启定时调度。
+              </div>
+            )}
+          </div>
+
+          {/* 底部提交栏（固定） */}
+          <div className="shrink-0 px-3 py-2 border-t border-canvas-deep bg-canvas-warm/40 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={handleCloseForm}
+              disabled={submitting}
+              className="px-2.5 py-1.5 rounded-md text-xs text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              data-testid="automation-save-paused"
+              disabled={submitting}
+              onClick={() => submitForm(isEdit ? Boolean(formState.initialTask?.enabled) : false, false)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink transition-colors disabled:opacity-50"
+            >
+              {submitting ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}
+              {isEdit ? '保存修改' : '保存（暂停）'}
+            </button>
+            {(!isEdit || !formState.initialTask?.enabled) && (
+              <button
+                type="button"
+                data-testid="automation-save-enable"
+                disabled={submitting}
+                onClick={() => submitForm(true, false)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs bg-accent hover:bg-accent-hover text-on-accent transition-colors disabled:opacity-50"
+              >
+                {submitting ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
+                保存并启用
+              </button>
+            )}
+          </div>
+
+          {/* bypassPermissions 高危显式二次确认弹窗 */}
+          {bypassModal && (
+            <div
+              data-cgui-confirm="1"
+              className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/45 px-4"
+              onClick={() => !submitting && setBypassModal(null)}
+            >
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="全放行权限模式二次确认"
+                className="w-[min(400px,calc(var(--app-w,100vw)-2rem))] rounded-panel bg-canvas border border-canvas-deep shadow-popover p-4 space-y-3"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert size={18} className="text-error shrink-0 mt-0.5" />
+                  <div className="space-y-1 min-w-0">
+                    <div className="text-[13px] font-medium text-ink">
+                      确认启用全放行模式（bypassPermissions）
+                    </div>
+                    <p className="text-xs text-ink-soft leading-relaxed">
+                      后台无人值守执行时将自动放行工作区内的文件修改与命令执行，请确认任务提示词与目标工作区可控。
+                    </p>
+                    <div className="text-[11px] font-mono text-ink-muted bg-canvas-warm border border-canvas-deep rounded px-2 py-1 truncate">
+                      {formValues.cwd}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => setBypassModal(null)}
+                    className="px-3 py-1.5 rounded-md text-xs text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="automation-bypass-confirm"
+                    disabled={submitting}
+                    onClick={() => submitForm(bypassModal.targetEnabled, true)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md text-xs bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-50"
+                  >
+                    {submitting ? <Loader2 size={12} className="animate-spin" /> : <ShieldAlert size={12} />}
+                    确认风险并保存
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // ── 主面板双视图（收件箱 / 任务列表） ──
+  return (
+    <div
+      data-testid="automations-panel"
+      className="h-full flex flex-col overflow-hidden bg-canvas text-ink font-body"
+    >
+      {/* 顶部工具栏：双视图切换 + 并发设置 + 新建按钮 */}
+      <div className="shrink-0 px-3 py-2 border-b border-canvas-deep flex items-center justify-between gap-2 bg-canvas-warm/40">
+        <div className="inline-flex items-center rounded-md bg-canvas-warm border border-canvas-deep/80 p-0.5 shrink-0">
+          <button
+            type="button"
+            data-testid="automations-tab-inbox"
+            onClick={() => setActiveTab('inbox')}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] transition-colors ${
+              activeTab === 'inbox'
+                ? 'bg-canvas text-ink font-medium shadow-xs'
+                : 'text-ink-muted hover:text-ink'
+            }`}
+          >
+            <History size={12} />
+            <span>收件箱</span>
+            {summary.unreadCount > 0 && (
+              <span className="px-1 min-w-[16px] h-[15px] rounded-full bg-red-500 text-white text-[9.5px] font-mono inline-flex items-center justify-center tabular-nums">
+                {summary.unreadCount > 99 ? '99+' : summary.unreadCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            data-testid="automations-tab-tasks"
+            onClick={() => setActiveTab('tasks')}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] transition-colors ${
+              activeTab === 'tasks'
+                ? 'bg-canvas text-ink font-medium shadow-xs'
+                : 'text-ink-muted hover:text-ink'
+            }`}
+          >
+            <ListChecks size={12} />
+            <span>任务</span>
+            <span className="text-[10px] font-mono text-ink-faint tabular-nums">{summary.totalTasks}</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <label className="inline-flex items-center gap-1 text-[10.5px] text-ink-muted" title="全局最大并发运行数（1–5）">
+            <span>并发</span>
+            <select
+              data-testid="automations-concurrency-select"
+              aria-label="全局最大并发运行数"
+              value={maxConcurrentRuns}
+              onChange={handleConcurrencyChange}
+              className="h-6 px-1 rounded border border-canvas-deep bg-canvas text-[11px] font-mono tabular-nums text-ink focus:outline-none focus:border-accent"
+            >
+              {[1, 2, 3, 4, 5].map((n) => (
+                <option key={n} value={n}>{n}</option>
+              ))}
+            </select>
+          </label>
+
+          <button
+            type="button"
+            data-testid="automations-new-btn"
+            onClick={handleOpenCreate}
+            className="h-6 px-2 rounded-md text-[11.5px] inline-flex items-center gap-1 bg-accent hover:bg-accent-hover text-on-accent transition-colors"
+          >
+            <Plus size={12} />
+            <span>新建</span>
+          </button>
+        </div>
+      </div>
+
+      {/* 通知/错误横幅 */}
+      {notice && (
+        <div
+          className={`shrink-0 mx-3 mt-2 px-2.5 py-1.5 rounded-md text-[11.5px] flex items-start justify-between gap-2 border ${
+            notice.kind === 'error'
+              ? 'bg-error-subtle text-error border-error/25'
+              : 'bg-canvas-warm text-ink-soft border-canvas-deep'
+          }`}
+        >
+          <span className="leading-snug">{notice.text}</span>
+          <button type="button" onClick={() => setNotice(null)} aria-label="关闭提示" className="shrink-0 opacity-70 hover:opacity-100">
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
+      {/* 收件箱视图 */}
+      {activeTab === 'inbox' ? (
+        <>
+          <div className="shrink-0 px-3 py-2 border-b border-canvas-deep/60 flex items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-1">
+              {[
+                { id: 'unread', label: '未读', testId: 'inbox-filter-unread' },
+                { id: 'all', label: '全部', testId: 'inbox-filter-all' },
+                { id: 'archived', label: '已归档', testId: 'inbox-filter-archived' },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  data-testid={f.testId}
+                  onClick={() => handleFilterChange(f.id)}
+                  className={`px-2 py-0.5 rounded text-[11px] transition-colors ${
+                    runsFilter === f.id
+                      ? 'bg-accent-subtle text-accent font-medium'
+                      : 'text-ink-muted hover:text-ink hover:bg-canvas-warm'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="inbox-mark-all-read"
+                disabled={summary.unreadCount <= 0 || Boolean(busyIds.markAll)}
+                onClick={handleMarkAllRead}
+                className="px-2 py-0.5 rounded text-[11px] text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors disabled:opacity-40 disabled:pointer-events-none"
+              >
+                全部已读
+              </button>
+              <button
+                type="button"
+                onClick={handleRefresh}
+                aria-label="刷新自动化列表"
+                title="刷新"
+                className="w-6 h-6 rounded inline-flex items-center justify-center text-ink-faint hover:text-ink hover:bg-canvas-warm transition-colors"
+              >
+                <RefreshCw size={11} className={loadingRuns || loadingTasks ? 'animate-spin' : ''} />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-2">
+            {loadingRuns && runs.length === 0 ? (
+              <div className="py-10 flex items-center justify-center text-ink-faint">
+                <Loader2 size={15} className="animate-spin" />
+              </div>
+            ) : runs.length === 0 ? (
+              <div className="py-10 text-center space-y-1.5">
+                <Clock size={20} className="mx-auto text-ink-ghost" />
+                <div className="text-xs text-ink-muted">
+                  {runsFilter === 'unread'
+                    ? '暂无未读运行结果'
+                    : runsFilter === 'archived'
+                    ? '暂无已归档记录'
+                    : '暂无自动化运行记录'}
+                </div>
+                {summary.totalTasks === 0 && (
+                  <button
+                    type="button"
+                    onClick={handleOpenCreate}
+                    className="mt-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] bg-canvas-warm border border-canvas-deep text-ink-soft hover:text-ink"
+                  >
+                    <Plus size={11} />
+                    创建首个定时任务
+                  </button>
+                )}
+              </div>
+            ) : (
+              runs.map((run) => {
+                const isRunning = run.status === 'running';
+                const isUnread = !isRunning && !run.read && !run.archived;
+                const canRetry = run.status === 'failed' || run.status === 'timed_out' || run.status === 'cancelled';
+                const hasRetainedWt = !isRunning && run.worktree?.status === 'retained';
+                const durationText = formatDurationMs(run.durationMs);
+
+                return (
+                  <article
+                    key={run.id}
+                    data-testid={`automation-run-item-${run.id}`}
+                    className={`rounded-lg border p-2.5 space-y-2 transition-colors ${
+                      isUnread
+                        ? 'bg-canvas border-accent/35'
+                        : 'bg-canvas-warm/50 border-canvas-deep'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {isUnread && (
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-red-500 shrink-0"
+                            title="未读"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="text-xs font-medium text-ink truncate" title={run.taskName}>
+                          {run.taskName || '自动化任务'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className="px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep/70 text-[10px] text-ink-faint">
+                          {TRIGGER_LABELS[run.trigger] || run.trigger}
+                        </span>
+                        <RunStatusPill status={run.status} phase={run.phase} />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-ink-faint font-mono">
+                      <span>{formatPreviewTime(run.startedAt)}</span>
+                      {durationText && <span>耗时 {durationText}</span>}
+                      {run.cwd && (
+                        <span className="inline-flex items-center gap-0.5 truncate max-w-[160px]" title={run.effectiveCwd || run.cwd}>
+                          <Folder size={10} className="shrink-0" />
+                          <span className="truncate">{basenameOfPath(run.cwd)}</span>
+                        </span>
+                      )}
+                      {run.permissionMode && run.permissionMode !== 'default' && (
+                        <span className={run.permissionMode === 'bypassPermissions' ? 'text-error' : 'text-warning'}>
+                          {run.permissionMode}
+                        </span>
+                      )}
+                    </div>
+
+                    {run.executionEnv === 'worktree' && run.worktree && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-ink-muted bg-canvas border border-canvas-deep/70 rounded px-2 py-1">
+                        <GitBranch size={11} className="shrink-0 text-ink-faint" />
+                        <span className="font-mono truncate max-w-[160px]" title={run.worktree.branch || run.worktree.path}>
+                          {run.worktree.branch || basenameOfPath(run.worktree.path)}
+                        </span>
+                        {run.worktree.status === 'retained' && (
+                          <span className="text-warning font-mono tabular-nums">
+                            保留 · {run.worktree.dirtyFileCount || 0} 未提交 / {run.worktree.aheadCommitCount || 0} 提交
+                          </span>
+                        )}
+                        {run.worktree.status === 'auto_cleaned' && (
+                          <span className="text-ink-faint">无改动已自动清理</span>
+                        )}
+                        {run.worktree.status === 'cleaned' && (
+                          <span className="text-ink-faint">已清理</span>
+                        )}
+                        {run.worktree.status === 'active' && (
+                          <span className="text-success">隔离工作树运行中</span>
+                        )}
+                      </div>
+                    )}
+
+                    {run.headlessDenyCount > 0 && (
+                      <div className="flex items-center gap-1 text-[10.5px] text-warning">
+                        <ShieldAlert size={11} className="shrink-0" />
+                        <span>无人值守模式已自动拦截 {run.headlessDenyCount} 次需人工确认的操作</span>
+                      </div>
+                    )}
+
+                    {run.sessionFallback && (
+                      <div className="text-[10.5px] text-ink-muted">
+                        {run.sessionFallback === 'worktree_recreated'
+                          ? '原工作树丢失，已重建工作树并新开会话'
+                          : '上次会话已删除，已自动新开会话'}
+                      </div>
+                    )}
+
+                    {run.summary && (
+                      <div className="text-[11.5px] text-ink-soft leading-relaxed whitespace-pre-wrap break-words bg-canvas border border-canvas-deep/70 rounded px-2 py-1.5">
+                        {run.summary}
+                      </div>
+                    )}
+
+                    {run.error && (
+                      <div className="text-[11px] text-error bg-error-subtle border border-error/20 rounded px-2 py-1.5 break-words leading-snug">
+                        {run.error}
+                        {run.errorCode ? <span className="ml-1 font-mono text-[10px] opacity-80">({run.errorCode})</span> : null}
+                      </div>
+                    )}
+
+                    {/* 操作按钮行 */}
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {run.sessionId && (
+                        <button
+                          type="button"
+                          data-testid={`run-open-session-${run.id}`}
+                          onClick={() => handleOpenRunSession(run)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-accent-subtle text-accent hover:bg-accent/15 transition-colors"
+                        >
+                          <ExternalLink size={11} />
+                          打开会话
+                        </button>
+                      )}
+
+                      {isRunning ? (
+                        <button
+                          type="button"
+                          data-testid={`run-cancel-${run.id}`}
+                          disabled={Boolean(busyIds[`cancel:${run.id}`])}
+                          onClick={() => handleCancelRun(run)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-error-subtle text-error hover:opacity-90 border border-error/25 transition-opacity disabled:opacity-50"
+                        >
+                          {busyIds[`cancel:${run.id}`] ? <Loader2 size={11} className="animate-spin" /> : <Square size={10} />}
+                          中止
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            data-testid={`run-toggle-read-${run.id}`}
+                            disabled={Boolean(busyIds[`read:${run.id}`])}
+                            onClick={() => handleToggleRunRead(run)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft transition-colors disabled:opacity-50"
+                          >
+                            <Check size={11} />
+                            {run.archived || run.read ? '标未读' : '标已读'}
+                          </button>
+
+                          <button
+                            type="button"
+                            data-testid={`run-archive-${run.id}`}
+                            disabled={Boolean(busyIds[`arch:${run.id}`])}
+                            onClick={() => handleToggleRunArchive(run)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft transition-colors disabled:opacity-50"
+                          >
+                            {run.archived ? <ArchiveRestore size={11} /> : <Archive size={11} />}
+                            {run.archived ? '取消归档' : '归档'}
+                          </button>
+
+                          {canRetry && (
+                            <button
+                              type="button"
+                              data-testid={`run-retry-${run.id}`}
+                              disabled={Boolean(busyIds[`retry:${run.id}`])}
+                              onClick={() => handleRetryRun(run)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft transition-colors disabled:opacity-50"
+                            >
+                              {busyIds[`retry:${run.id}`] ? <Loader2 size={11} className="animate-spin" /> : <RotateCcw size={11} />}
+                              重试
+                            </button>
+                          )}
+
+                          {hasRetainedWt && (
+                            <button
+                              type="button"
+                              data-testid={`run-clean-worktree-${run.id}`}
+                              disabled={Boolean(busyIds[`wt:${run.id}`])}
+                              onClick={() => handleCleanWorktree(run)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border border-warning/35 bg-warning/10 text-warning hover:bg-warning/15 transition-colors disabled:opacity-50"
+                            >
+                              {busyIds[`wt:${run.id}`] ? <Loader2 size={11} className="animate-spin" /> : <Trash2 size={11} />}
+                              清理工作树
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </article>
+                );
+              })
+            )}
+          </div>
+        </>
+      ) : (
+        /* 任务列表视图 */
+        <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-2">
+          {summary.retainedWorktreeCount > 0 && (
+            <div className="px-2.5 py-1.5 rounded-md bg-canvas-warm border border-canvas-deep text-[11px] text-ink-muted flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5">
+                <GitBranch size={11} />
+                当前保留托管工作树：{summary.retainedWorktreeCount} / 20
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveTab('inbox')}
+                className="text-accent hover:underline"
+              >
+                去收件箱管理
+              </button>
+            </div>
+          )}
+
+          {loadingTasks && tasks.length === 0 ? (
+            <div className="py-10 flex items-center justify-center text-ink-faint">
+              <Loader2 size={15} className="animate-spin" />
+            </div>
+          ) : tasks.length === 0 ? (
+            <div className="py-10 text-center space-y-2">
+              <ListChecks size={20} className="mx-auto text-ink-ghost" />
+              <div className="text-xs text-ink-muted">尚未创建任何自动化任务</div>
+              <p className="text-[11px] text-ink-faint max-w-[240px] mx-auto leading-relaxed">
+                配置定时或一次性后台任务，结果自动汇总至收件箱，无启用任务时零后台占用。
+              </p>
+              <button
+                type="button"
+                onClick={handleOpenCreate}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md text-xs bg-accent hover:bg-accent-hover text-on-accent transition-colors"
+              >
+                <Plus size={12} />
+                新建自动化任务
+              </button>
+            </div>
+          ) : (
+            tasks.map((task) => {
+              const toggleBusy = Boolean(busyIds[`toggle:${task.id}`]);
+              const runBusy = Boolean(busyIds[`run:${task.id}`]);
+              const delBusy = Boolean(busyIds[`del:${task.id}`]);
+              const editBusy = loadingEditId === task.id;
+              const previewText = task.promptPreview || (task.prompt ? task.prompt.replace(/\s+/g, ' ').slice(0, 120) : '');
+
+              return (
+                <article
+                  key={task.id}
+                  data-testid={`automation-task-item-${task.id}`}
+                  className="rounded-lg border border-canvas-deep bg-canvas-warm/50 p-2.5 space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-medium text-ink truncate" title={task.name}>
+                        {task.name}
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[11px] text-ink-muted mt-0.5">
+                        <Clock size={11} className="shrink-0 text-ink-faint" />
+                        <span className="truncate">{task.scheduleText || task.cronExpr || '一次性任务'}</span>
+                        <span className="text-[10px] font-mono text-ink-faint shrink-0 flex items-center gap-0.5">
+                          <Globe size={9} />
+                          {task.timezone}
+                        </span>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(task.enabled)}
+                      aria-label={task.enabled ? `暂停任务 ${task.name}` : `启用任务 ${task.name}`}
+                      data-testid={`task-toggle-${task.id}`}
+                      disabled={toggleBusy}
+                      onClick={() => handleToggleTask(task)}
+                      className={`shrink-0 px-2 py-0.5 rounded-full text-[10.5px] border transition-colors disabled:opacity-50 ${
+                        task.enabled
+                          ? 'bg-success/15 text-success border-success/30'
+                          : 'bg-canvas text-ink-muted border-canvas-deep hover:text-ink'
+                      }`}
+                    >
+                      {task.enabled ? '已启用' : '已暂停'}
+                    </button>
+                  </div>
+
+                  {previewText && (
+                    <div className="text-[11px] text-ink-soft line-clamp-2 bg-canvas border border-canvas-deep/60 rounded px-2 py-1 leading-snug">
+                      {previewText}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px] text-ink-faint font-mono">
+                    <span className="inline-flex items-center gap-0.5 truncate max-w-[160px]" title={task.cwd}>
+                      <Folder size={10} className="shrink-0" />
+                      <span className="truncate">{basenameOfPath(task.cwd)}</span>
+                    </span>
+                    <span>{task.executionEnv === 'worktree' ? 'Worktree' : '本地'}</span>
+                    <span>{task.sessionMode === 'reuse' ? '复用会话' : '新会话'}</span>
+                    <span>{task.timeoutMinutes}m 超时</span>
+                    {task.permissionMode && task.permissionMode !== 'default' && (
+                      <span className={task.permissionMode === 'bypassPermissions' ? 'text-error' : 'text-warning'}>
+                        {task.permissionMode}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="text-[10.5px] text-ink-muted flex flex-wrap items-center justify-between gap-1">
+                    <span>
+                      {task.enabled && task.nextRunAt
+                        ? `下次触发：${formatPreviewTime(task.nextRunAt, task.timezone)}`
+                        : '定时调度已暂停'}
+                    </span>
+                    {task.lastRunAt && (
+                      <span className="font-mono text-ink-faint">
+                        上次：{formatPreviewTime(task.lastRunAt, task.timezone)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      data-testid={`task-run-now-${task.id}`}
+                      disabled={runBusy}
+                      onClick={() => handleRunTaskNow(task)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-accent-subtle text-accent hover:bg-accent/15 transition-colors disabled:opacity-50"
+                    >
+                      {runBusy ? <Loader2 size={11} className="animate-spin" /> : <Play size={10} />}
+                      立即试跑
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid={`task-edit-${task.id}`}
+                      disabled={editBusy}
+                      onClick={() => handleOpenEdit(task)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft transition-colors disabled:opacity-50"
+                    >
+                      {editBusy ? <Loader2 size={11} className="animate-spin" /> : <Pencil size={10} />}
+                      编辑
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid={`task-delete-${task.id}`}
+                      disabled={delBusy}
+                      onClick={() => handleDeleteTask(task)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border border-canvas-deep bg-canvas hover:bg-error-subtle hover:text-error hover:border-error/25 text-ink-muted transition-colors disabled:opacity-50 ml-auto"
+                    >
+                      {delBusy ? <Loader2 size={11} className="animate-spin" /> : <Trash2 size={10} />}
+                      删除
+                    </button>
+                  </div>
+                </article>
+              );
+            })
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
