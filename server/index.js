@@ -44,6 +44,7 @@ import remoteControlRoutes from './routes/remote-control.js';
 import workspaceTrustRoutes from './routes/workspace-trust.js';
 import { ensureTrustInit } from './services/workspace-trust.js';
 import prefsRoutes, { readXsEnabledSync } from './routes/prefs.js';
+import mediaRoutes, { mediaBodyErrorHandler } from './routes/media.js';
 import cliCheckRoutes from './routes/cli-check.js';
 import permissionCheckRoutes from './routes/permission-check.js';
 import versionCheckRoutes from './routes/version-check.js';
@@ -522,6 +523,7 @@ app.use('/api', filesRoutes);
 app.use('/api', remoteControlRoutes);
 app.use('/api', workspaceTrustRoutes); // r249a 信任此工作区
 app.use('/api', prefsRoutes);
+app.use('/api', mediaRoutes);
 app.use('/api', cliCheckRoutes);
 app.use('/api', permissionCheckRoutes);
 app.use('/api', versionCheckRoutes);
@@ -536,6 +538,7 @@ app.use('/api', imageRoutes); // r16-3 生图(/api/image-providers、/api/image/
 app.use('/api', clientLogRoutes); // r29 取证:前端错误上报落 client.log(挂在 authMiddleware 之后自动带鉴权)
 app.use('/api', xsessionRoutes); // r151b 跨会话消息(总开关关时除 config 外一律 409,见 routes/xsession.js)
 app.use('/api', xsessionBodyErrorHandler); // 必须在下方通用错误处理之前:把 /api/xsession/* 的请求体解析错误改回本节错误体
+app.use('/api', mediaBodyErrorHandler); // r298:把 /api/media/* 与 /api/prefs/media-lyrics 的 JSON 解析错误(含 null)补齐 no-store 与契约错误码
 // r151b:向 chat.js 挂跨会话钩子 —— /chat 入口钩子常驻(请求没带两个新字段时立即放行),回合开始 / 结束钩子只在总开关开着时挂。
 // 在 server.listen 之前做,保证第一个 /chat 请求到来时入口钩子已在位。
 installXsessionRuntime();

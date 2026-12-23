@@ -267,7 +267,18 @@ export function useWebSocket() {
         refetchPendingPermissions();
         // 断线期间的 file-change 等广播已永久丢失(Tailscale 半死连接常态)→ 重连
         // 即广播一次对账事件,SessionDetail/侧栏各自 silent refetch,与权限卡同构。
-        if (hadConnected) window.dispatchEvent(new CustomEvent('cgui:ws-reconnected'));
+        if (hadConnected) {
+          window.dispatchEvent(new CustomEvent('cgui:ws-reconnected'));
+          // r298: 重连后异步校对一次联网歌词开关状态，避免断线期间错过 media-lyrics 广播。
+          fetch('/api/prefs/media-lyrics', { cache: 'no-store' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((body) => {
+              if (typeof body?.enabled === 'boolean') {
+                window.dispatchEvent(new CustomEvent('cgui:media-lyrics', { detail: { enabled: body.enabled } }));
+              }
+            })
+            .catch(() => {});
+        }
         hadConnected = true;
       };
 
@@ -297,6 +308,10 @@ export function useWebSocket() {
             // r193:「发送时直接带上图片」开关被改了(可能是别的窗口)。设置页打开着就跟着变;没打开没人听,不做事。
             case 'image-inline':
               if (typeof data.enabled === 'boolean') window.dispatchEvent(new CustomEvent('cgui:image-inline', { detail: { enabled: data.enabled } }));
+              break;
+            // r298:「允许联网获取同步歌词（lrclib.net）」开关跨窗口实时同步。
+            case 'media-lyrics':
+              if (typeof data.enabled === 'boolean') window.dispatchEvent(new CustomEvent('cgui:media-lyrics', { detail: { enabled: data.enabled } }));
               break;
             case 'provider-change':
               // ~/.claude/settings.json changed (e.g. `cc switch`). Tell any

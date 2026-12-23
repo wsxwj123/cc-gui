@@ -6,6 +6,7 @@ import { watchBrandOptical } from './utils/brandMetrics.js';
 import { ErrorBoundary } from './components/ErrorBoundary.jsx';
 import { THEME_FAMILIES, resolveTheme, applyReadingFont } from './stores/sessionStore.js';
 import { bootReplaySkin } from './utils/skins.js';
+import { installMediaBridge } from './utils/mediaBridge.js';
 import { initInputUndo } from './utils/inputUndo.js';
 import { readChatContentWidth, applyChatContentWidth } from './utils/chatWidth.js';
 import './index.css';
@@ -65,6 +66,9 @@ import './genui/genui-responsive.css';
     const savedChatW = readChatContentWidth();
     if (savedChatW !== null) applyChatContentWidth(savedChatW, root);
   } catch {}
+
+  // r298: 在应用与皮肤启动前挂载只读冻结宿主媒体桥 window.__cguiMedia（零订阅零开销）。
+  installMediaBridge();
 
   // r11-③:皮肤 FOUC 防护——激活皮肤的展开值缓存同步重放(vars+背景+图标,不等网络);
   // App 挂载后 reconcileSkinOnBoot 拉列表校对(失效清/有变重应用)。

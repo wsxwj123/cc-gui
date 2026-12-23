@@ -58,6 +58,7 @@ const SETTINGS_INDEX = [
   // 要点一下才跳 tab,而"只加锚不改既有控件行为"是硬规矩(§9.3),所以让区块本来就在
   // 默认 tab 里,这条路径才无条件成立。
   { id: 'set-genui', tab: 'general', title: '生成式界面（cgui-ui）', keys: 'genui cgui-ui dsh-ui 生成式 界面 组件 渲染 图表 表单 技能 skill' },
+  { id: 'set-media-lyrics', tab: 'general', title: '允许联网获取同步歌词（lrclib.net）', keys: '歌词 lrclib 音乐 媒体 滚动歌词 同步歌词 lyrics media music' },
   { id: 'set-persistent-chat', tab: 'session', title: '会话常驻进程', keys: '常驻 复用 冷启动 进程 persistent 缓存 空闲 回收 idle keepalive' },
   { id: 'set-stall-timeout', tab: 'session', title: '静默超时', keys: '静默 超时 看门狗 stall timeout watchdog 上游 无输出 卡住 子代理 结束 回合 提示' },
   { id: 'set-prompt-suggestions', tab: 'session', title: '输入预测', keys: '预测 建议 suggestion 输入 自动 第三方 费用' },
@@ -2668,6 +2669,7 @@ function GeneralTab({ settings }) {
       <div id="set-desktop-notify"><DesktopNotifyToggle /></div>
       <div id="set-screenshot-hotkey"><ScreenshotHotkeyPicker /></div>
       <div id="set-genui"><GenuiSection /></div>
+      <div id="set-media-lyrics"><MediaLyricsSection /></div>
       {/* 回滚点占用落在默认 tab(不是「高级 → 存储清理」):它是会吃几十 G 的空间问题,
           用户找它时不该先猜在哪个 tab;与 .bak 清理同形(见 StorageTab)。 */}
       <div id="set-checkpoints" className="border-t border-canvas-deep pt-4">
@@ -2848,6 +2850,92 @@ const PERMISSION_GROUPS = [
   ['ask', '询问', '命中规则时必弹窗确认（优先于允许规则）'],
   ['deny', '拒绝', '命中规则的调用直接拒绝（最高优先级，任何允许规则无法覆盖）'],
 ];
+
+// r298:「允许联网获取同步歌词（lrclib.net）」开关（默认开）。落点在默认首页 tab「更新」（general）。
+// 保存成功时本窗口立即派发 cgui:media-lyrics 同步前端媒体桥（无需等 WS 往返），并同时监听 cgui:media-lyrics 响应跨窗口变更。
+function MediaLyricsSection() {
+  const [enabled, setEnabled] = useState(true);
+  const [pending, setPending] = useState(false);
+  const [err, setErr] = useState('');
+  const touchedRef = useRef(false);
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const r = await fetch('/api/prefs/media-lyrics', { cache: 'no-store' });
+        const body = await r.json().catch(() => null);
+        if (alive && !touchedRef.current && r.ok && typeof body?.enabled === 'boolean') setEnabled(body.enabled);
+      } catch {}
+    })();
+    const onChange = (e) => {
+      const v = e?.detail?.enabled;
+      if (typeof v !== 'boolean') return;
+      touchedRef.current = true;
+      setEnabled(v);
+    };
+    window.addEventListener('cgui:media-lyrics', onChange);
+    return () => { alive = false; window.removeEventListener('cgui:media-lyrics', onChange); };
+  }, []);
+  const toggle = async () => {
+    if (pending) return;
+    const prev = enabled;
+    const next = !prev;
+    touchedRef.current = true;
+    setErr('');
+    setEnabled(next);
+    setPending(true);
+    try {
+      const r = await fetch('/api/prefs/media-lyrics', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+      });
+      const body = await r.json().catch(() => null);
+      if (!r.ok || !body?.ok) throw new Error(body?.error || '保存失败，请重试');
+      const finalEnabled = body.enabled === true;
+      setEnabled(finalEnabled);
+      window.dispatchEvent(new CustomEvent('cgui:media-lyrics', { detail: { enabled: finalEnabled } }));
+    } catch (e) {
+      setEnabled(prev);
+      setErr(`未能保存，开关已恢复原状：${e?.message || '保存失败，请重试'}`);
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <div data-testid="media-lyrics-section" className="bg-canvas-warm border border-canvas-deep rounded-lg">
+      <div className="px-3 py-2.5 flex items-center gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">
+            <span>允许联网获取同步歌词（lrclib.net）</span>
+            <EffectBadge level="immediate" />
+          </div>
+          <div className="text-[10.5px] text-ink-faint font-body">
+            仅向开源歌词库 lrclib.net 发送当前曲目的歌名、歌手、专辑名与时长，不上传任何账号、Cookie 或聊天内容，歌词仅内存缓存不落盘。
+          </div>
+        </div>
+        <button
+          type="button"
+          data-testid="media-lyrics-toggle"
+          role="switch"
+          aria-checked={enabled}
+          onClick={toggle}
+          aria-label="允许联网获取同步歌词（lrclib.net）"
+          className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${enabled ? 'bg-accent' : 'bg-ink-faint/30'}`}
+          title={enabled ? '已开启' : '已关闭'}
+        >
+          <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${enabled ? 'left-[18px]' : 'left-0.5'}`} />
+        </button>
+      </div>
+      <div className="px-3 pb-3 space-y-2">
+        <div data-testid="media-lyrics-notice" className="text-[10.5px] text-ink-muted font-body leading-relaxed space-y-0.5">
+          <div>关闭后立即生效，不向外部歌词服务发起任何网络请求，同时清空当前页面的歌词内存缓存；本机系统媒体状态与播放控制不受影响。</div>
+        </div>
+        {err && <div data-testid="media-lyrics-error" className="text-[11px] text-error font-body">{err}</div>}
+      </div>
+    </div>
+  );
+}
 
 // r193:「发送时直接带上图片」(默认开)。真相在服务端偏好文件:GET /api/prefs/image-inline 读,
 // PUT 写(写入后服务端广播 image-inline,经 useWebSocket 转成 cgui:image-inline 窗口事件,别的窗口改了这里跟着变)。
