@@ -94,7 +94,7 @@ test.beforeAll(async () => {
     apiKey: FAKE_KEY,
     models: ['r304-old-a', 'r304-old-b'],
     contextWindow: 1_000_000,
-    modelPrices: { 'r304-old-b': { input: 2, output: 8 } },
+    modelPrices: { 'r304-old-b': { in: 2, out: 8 } },
   });
   if (created.status !== 200) throw new Error(`创建自定义 provider 失败: ${created.text}`);
   providerId = created.json?.id || created.json?.provider?.id;
@@ -151,7 +151,7 @@ test('T4 桌面端：经本机代理的自定义 provider 点击「拉取最新�
 
   const saved = await getCustomProvider(providerId);
   expect(saved?.contextWindow).toBe(1_000_000);
-  expect(saved?.modelPrices?.['r304-old-b']).toEqual({ input: 2, output: 8 });
+  expect(saved?.modelPrices?.['r304-old-b']).toEqual({ in: 2, out: 8 });
 
   // 重开模型选择器确认下拉已更新
   await modelBtn.click();
