@@ -247,7 +247,7 @@ const CMDS = [
   // `showUsage ? undefined : "…absolute top-full…"` 这个三元 —— 钉住"单屏不强制向下、分屏仍向下"。
   assert.equal(cnt(H, 'absolute top-full'), 2, 't10: 向下弹字面量恰 2 处(分屏分支,斜杠 + @)');
   assert.equal(cnt(H, 'absolute bottom-full'), 0, 't10: 单屏向上弹走组件默认,HomeState 内不手写 bottom-full');
-  assert.match(H, /const showUsage = paneCount === 1;/, 't10: 单屏门控 showUsage 必须存在(面板方向与用量图共用它)');
+  assert.match(H, /const showUsage = paneCount === 1( && !hideHomeUsage)?;/, 't10: 单屏门控 showUsage 必须存在(面板方向与用量图共用它)');
   const homeMenuTag = H.slice(H.indexOf('<SlashCommandMenu'), H.indexOf('/>', H.indexOf('<SlashCommandMenu')));
   const homePanelTag = H.slice(H.indexOf('<AtRefPanel'), H.indexOf('/>', H.indexOf('<AtRefPanel')));
   const DOWN_ONLY_IN_SPLIT = 'className={showUsage ? undefined : "glass-popover absolute top-full left-0 right-0 mt-2 max-h-80 overflow-y-auto z-30 animate-glass-rise"}';
