@@ -317,3 +317,45 @@ export function mergeSessionList(prev, next) {
   if (merged.length === prev.length && merged.every((s, i) => s === prev[i])) return prev;
   return merged;
 }
+
+// ── r285:侧栏工作区滚动定位纯函数 ────────────────────────────────────
+/**
+ * 计算元素 el 相对滚动容器 container 的纯布局垂直偏移(px)。
+ * 沿 offsetParent 链向上累加 offsetTop,不混用 getBoundingClientRect
+ * (避免 WebKit/Chromium 页面缩放或 transform 下的坐标系差异)。
+ * 找不到 container(未挂载、跨容器或 container 非定位祖先)时返回 null。
+ */
+export function computeOffsetTopInContainer(el, container) {
+  if (!el || !container) return null;
+  if (el === container) return 0;
+  let top = 0;
+  let cur = el;
+  let guard = 0;
+  while (cur && cur !== container && guard < 256) {
+    const t = Number(cur.offsetTop);
+    if (!Number.isFinite(t)) return null;
+    top += t;
+    cur = cur.offsetParent;
+    guard += 1;
+  }
+  return cur === container ? top : null;
+}
+
+/**
+ * 计算将目标行滚动到容器顶部附近的目标 scrollTop(px),
+ * 留出 paddingTop 间隙并钳制到 [0, Math.max(0, scrollHeight - clientHeight)]。
+ * rowTop 非有限数时返回 null。
+ */
+export function computeRevealScrollTop({
+  rowTop,
+  containerScrollHeight,
+  containerClientHeight,
+  paddingTop = 6,
+} = {}) {
+  if (typeof rowTop !== 'number' || !Number.isFinite(rowTop)) return null;
+  const scrollH = Number.isFinite(containerScrollHeight) ? containerScrollHeight : 0;
+  const clientH = Number.isFinite(containerClientHeight) ? containerClientHeight : 0;
+  const pad = Number.isFinite(paddingTop) ? paddingTop : 6;
+  const maxScroll = Math.max(0, scrollH - clientH);
+  return Math.max(0, Math.min(maxScroll, rowTop - pad));
+}
