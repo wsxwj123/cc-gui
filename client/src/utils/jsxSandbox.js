@@ -1377,8 +1377,12 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   var origSetAttrNS=Element.prototype.setAttributeNS;
   var origRemoveAttr=Element.prototype.removeAttribute;
   var origRemoveAttrNS=Element.prototype.removeAttributeNS;
+  function getUpperTag(el){
+    if(!el)return '';
+    return String(el.localName||el.tagName||'').toUpperCase();
+  }
   function checkAndFilterAttr(el,rawName,val){
-    var tag=el&&el.tagName?String(el.tagName).toUpperCase():'';
+    var tag=getUpperTag(el);
     var attr=String(rawName||'').toLowerCase();
     var isHrefAttr=attr==='href'||attr==='xlink:href'||(attr.length>5&&attr.slice(-5)===':href');
     if(BLOCKED_URL_TAGS[tag]&&(attr==='src'||isHrefAttr||attr==='srcset'||attr==='data'||attr==='srcdoc')){
@@ -1491,7 +1495,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   function sanitizeNodeSubtree(node){
     if(!node)return true;
     if(node.nodeType===1){
-      var tag=String(node.tagName||'').toUpperCase();
+      var tag=getUpperTag(node);
       if(FORBIDDEN_TAGS[tag]){
         reportCsp('离线沙箱禁止插入 <'+tag.toLowerCase()+'> 元素','DOM_BLOCKED');
         return false;
@@ -1521,6 +1525,19 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
             reportCsp('离线沙箱已拦截 SVG <'+tag.toLowerCase()+'> 外链 xlink:href','MEDIA_BLOCKED');
           }
         }
+        // 遍历全部命名空间属性（覆盖 image/svg+xml 下任意前缀 *:href）
+        if(node.attributes&&node.attributes.length){
+          var attrs=arrSlice.call(node.attributes);
+          for(var ai=0;ai<attrs.length;ai++){
+            var at=attrs[ai];
+            var an=String(at.name||'').toLowerCase();
+            var al=String(at.localName||'').toLowerCase();
+            if((al==='href'||an==='href'||(an.length>5&&an.slice(-5)===':href'))&&at.value&&!checkFn(at.value)){
+              try{node.removeAttributeNode(at);}catch(_){}
+              reportCsp('离线沙箱已拦截 SVG <'+tag.toLowerCase()+'> 外链 '+an,'MEDIA_BLOCKED');
+            }
+          }
+        }
       }
       if(tag==='STYLE'&&hasDisallowedCssUrl(node.textContent||'')){
         node.textContent=stripDisallowedCssUrl(node.textContent||'');
@@ -1531,9 +1548,16 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
         origSetAttr.call(node,'style',stripDisallowedCssUrl(stAttr));
         reportCsp('离线沙箱已拦截 style 外链 url()','MEDIA_BLOCKED');
       }
+      // 递归净化嵌套 <template>（含声明式 Shadow DOM）与已挂载 shadowRoot
+      if(tag==='TEMPLATE'&&node.content){
+        sanitizeNodeSubtree(node.content);
+      }
+      if(node.shadowRoot){
+        sanitizeNodeSubtree(node.shadowRoot);
+      }
     }
     if(node.childNodes&&node.childNodes.length){
-      var children=Array.prototype.slice.call(node.childNodes);
+      var children=arrSlice.call(node.childNodes);
       for(var i=0;i<children.length;i++){
         var c=children[i];
         if(!sanitizeNodeSubtree(c)){
@@ -1544,11 +1568,17 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     return true;
   }
 
-  var SUSPECT_HTML_RE=/(?:<\\s*(?:meta|base|link|script|iframe|object|embed|style)\\b|(?:src|srcset|href|poster|ping|data)\\s*=|url\\s*\\(|@import)/i;
-  function sanitizeHtmlString(html){
+  var SUSPECT_HTML_RE=/(?:<\\s*(?:meta|base|link|script|iframe|object|embed|style|template|image|feimage|use)\\b|(?:src|srcset|href|poster|ping|data)\\s*=|url\\s*\\(|@import)/i;
+  function sanitizeHtmlString(html,inSvgContext){
     var s=String(html==null?'':html);
     if(!s||!SUSPECT_HTML_RE.test(s))return s;
     var tpl=document.createElement('template');
+    if(inSvgContext&&!/<\\s*svg\\b/i.test(s)){
+      origInnerHTMLDesc.set.call(tpl,'<svg>'+s+'</svg>');
+      sanitizeNodeSubtree(tpl.content);
+      var svgWrap=tpl.content.firstChild;
+      return svgWrap?origInnerHTMLDesc.get.call(svgWrap):'';
+    }
     origInnerHTMLDesc.set.call(tpl,s);
     sanitizeNodeSubtree(tpl.content);
     return origInnerHTMLDesc.get.call(tpl);
@@ -1575,27 +1605,33 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     });
   }catch(_){}
 
-  ['append','prepend','before','after','replaceWith'].forEach(function(m){
-    var orig=Element.prototype[m];
-    if(typeof orig!=='function')return;
-    try{
-      objDefine(Element.prototype,m,{
-        value:function(){
-          var safe=[];
-          for(var i=0;i<arguments.length;i++){
-            var arg=arguments[i];
-            if(arg&&typeof arg==='object'&&arg.nodeType){
-              if(sanitizeNodeSubtree(arg))safe.push(arg);
-            }else{
-              safe.push(arg);
+  function guardContainerMethods(proto,methods){
+    if(!proto)return;
+    methods.forEach(function(m){
+      var orig=proto[m];
+      if(typeof orig!=='function')return;
+      try{
+        objDefine(proto,m,{
+          value:function(){
+            var safe=[];
+            for(var i=0;i<arguments.length;i++){
+              var arg=arguments[i];
+              if(arg&&typeof arg==='object'&&arg.nodeType){
+                if(sanitizeNodeSubtree(arg))safe.push(arg);
+              }else{
+                safe.push(arg);
+              }
             }
-          }
-          if(!safe.length&&m!=='replaceWith')return;
-          return orig.apply(this,safe);
-        },writable:false,configurable:false
-      });
-    }catch(_){}
-  });
+            if(!safe.length&&m!=='replaceWith'&&m!=='replaceChildren')return;
+            return orig.apply(this,safe);
+          },writable:false,configurable:false
+        });
+      }catch(_){}
+    });
+  }
+  guardContainerMethods(Element.prototype,['append','prepend','before','after','replaceWith','replaceChildren']);
+  guardContainerMethods(typeof DocumentFragment!=='undefined'&&DocumentFragment.prototype,['append','prepend','replaceChildren']);
+  guardContainerMethods(typeof Document!=='undefined'&&Document.prototype,['append','prepend','replaceChildren']);
 
   if(typeof origInsertAdjEl==='function'){
     try{
@@ -1607,11 +1643,14 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       });
     }catch(_){}
   }
+  var SVG_NS='http://www.w3.org/2000/svg';
   if(typeof origInsertAdjHTML==='function'){
     try{
       objDefine(Element.prototype,'insertAdjacentHTML',{
-        value:function(pos,html){return origInsertAdjHTML.call(this,pos,sanitizeHtmlString(html));},
-        writable:false,configurable:false
+        value:function(pos,html){
+          var inSvg=!!(this&&this.namespaceURI===SVG_NS);
+          return origInsertAdjHTML.call(this,pos,sanitizeHtmlString(html,inSvg));
+        },writable:false,configurable:false
       });
     }catch(_){}
   }
@@ -1619,7 +1658,10 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     try{
       objDefine(Element.prototype,'innerHTML',{
         get:origInnerHTMLDesc.get,
-        set:function(v){return origInnerHTMLDesc.set.call(this,sanitizeHtmlString(v));},
+        set:function(v){
+          var inSvg=!!(this&&this.namespaceURI===SVG_NS);
+          return origInnerHTMLDesc.set.call(this,sanitizeHtmlString(v,inSvg));
+        },
         configurable:false,enumerable:origInnerHTMLDesc.enumerable
       });
     }catch(_){}
@@ -1628,10 +1670,116 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     try{
       objDefine(Element.prototype,'outerHTML',{
         get:origOuterHTMLDesc.get,
-        set:function(v){return origOuterHTMLDesc.set.call(this,sanitizeHtmlString(v));},
+        set:function(v){
+          var inSvg=!!(this&&this.namespaceURI===SVG_NS);
+          return origOuterHTMLDesc.set.call(this,sanitizeHtmlString(v,inSvg));
+        },
         configurable:false,enumerable:origOuterHTMLDesc.enumerable
       });
     }catch(_){}
+  }
+
+  // 同步拦截现代 DOM 解析与注入入口：setHTMLUnsafe / ShadowRoot / Document.parseHTMLUnsafe /
+  // Range.createContextualFragment / DOMParser.parseFromString / Document.importNode & adoptNode
+  if(typeof Element.prototype.setHTMLUnsafe==='function'){
+    var origElSetHTMLUnsafe=Element.prototype.setHTMLUnsafe;
+    try{
+      objDefine(Element.prototype,'setHTMLUnsafe',{
+        value:function(html){
+          var inSvg=!!(this&&this.namespaceURI===SVG_NS);
+          return origElSetHTMLUnsafe.call(this,sanitizeHtmlString(html,inSvg));
+        },writable:false,configurable:false
+      });
+    }catch(_){}
+  }
+  if(typeof ShadowRoot!=='undefined'&&ShadowRoot.prototype){
+    var origSrInnerDesc=objGetDesc(ShadowRoot.prototype,'innerHTML');
+    if(origSrInnerDesc&&origSrInnerDesc.set){
+      try{
+        objDefine(ShadowRoot.prototype,'innerHTML',{
+          get:origSrInnerDesc.get,
+          set:function(v){return origSrInnerDesc.set.call(this,sanitizeHtmlString(v,false));},
+          configurable:false,enumerable:origSrInnerDesc.enumerable
+        });
+      }catch(_){}
+    }
+    if(typeof ShadowRoot.prototype.setHTMLUnsafe==='function'){
+      var origSrSetHTMLUnsafe=ShadowRoot.prototype.setHTMLUnsafe;
+      try{
+        objDefine(ShadowRoot.prototype,'setHTMLUnsafe',{
+          value:function(html){return origSrSetHTMLUnsafe.call(this,sanitizeHtmlString(html,false));},
+          writable:false,configurable:false
+        });
+      }catch(_){}
+    }
+  }
+  if(typeof Document!=='undefined'&&typeof Document.parseHTMLUnsafe==='function'){
+    var origParseHTMLUnsafe=Document.parseHTMLUnsafe;
+    try{
+      objDefine(Document,'parseHTMLUnsafe',{
+        value:function(html){
+          var doc=origParseHTMLUnsafe.call(this,sanitizeHtmlString(html,false));
+          if(doc&&doc.documentElement)sanitizeNodeSubtree(doc.documentElement);
+          return doc;
+        },writable:false,configurable:false
+      });
+    }catch(_){}
+  }
+  if(typeof Range!=='undefined'&&Range.prototype&&typeof Range.prototype.createContextualFragment==='function'){
+    var origCreateCtxFrag=Range.prototype.createContextualFragment;
+    try{
+      objDefine(Range.prototype,'createContextualFragment',{
+        value:function(html){
+          var anc=this&&this.commonAncestorContainer;
+          var inSvg=!!(anc&&(anc.namespaceURI===SVG_NS||(anc.parentElement&&anc.parentElement.namespaceURI===SVG_NS)));
+          var frag=origCreateCtxFrag.call(this,sanitizeHtmlString(html,inSvg));
+          sanitizeNodeSubtree(frag);
+          return frag;
+        },writable:false,configurable:false
+      });
+    }catch(_){}
+  }
+  if(typeof DOMParser!=='undefined'&&DOMParser.prototype&&typeof DOMParser.prototype.parseFromString==='function'){
+    var origParseFromString=DOMParser.prototype.parseFromString;
+    try{
+      objDefine(DOMParser.prototype,'parseFromString',{
+        value:function(str,type){
+          var mime=String(type||'').toLowerCase();
+          var input=mime==='text/html'?sanitizeHtmlString(str,false):str;
+          var doc=origParseFromString.call(this,input,type);
+          if(doc&&doc.documentElement)sanitizeNodeSubtree(doc.documentElement);
+          return doc;
+        },writable:false,configurable:false
+      });
+    }catch(_){}
+  }
+  if(typeof Document!=='undefined'&&Document.prototype){
+    if(typeof Document.prototype.importNode==='function'){
+      var origImportNode=Document.prototype.importNode;
+      try{
+        objDefine(Document.prototype,'importNode',{
+          value:function(node,deep){
+            if(!sanitizeNodeSubtree(node))return document.createDocumentFragment();
+            var imported=origImportNode.call(this,node,deep);
+            if(!sanitizeNodeSubtree(imported))return document.createDocumentFragment();
+            return imported;
+          },writable:false,configurable:false
+        });
+      }catch(_){}
+    }
+    if(typeof Document.prototype.adoptNode==='function'){
+      var origAdoptNode=Document.prototype.adoptNode;
+      try{
+        objDefine(Document.prototype,'adoptNode',{
+          value:function(node){
+            if(!sanitizeNodeSubtree(node))return document.createDocumentFragment();
+            var adopted=origAdoptNode.call(this,node);
+            if(!sanitizeNodeSubtree(adopted))return document.createDocumentFragment();
+            return adopted;
+          },writable:false,configurable:false
+        });
+      }catch(_){}
+    }
   }
 
   // 同步拦截链接跳转与表单提交（捕获阶段 + 原型方法）

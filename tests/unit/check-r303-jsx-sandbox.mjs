@@ -903,6 +903,77 @@ export default function Attack() {
     dynSvg.appendChild(dynUse);
     document.body.appendChild(dynSvg);
 
+    // BUG-PKG2-05 & BUG-PKG2-06 回归：现代 DOM 解析/注入入口全路径 0 外联、0 二次 load
+    const unsafeHost = document.createElement('div');
+    document.body.appendChild(unsafeHost);
+    if (typeof unsafeHost.setHTMLUnsafe === 'function') {
+      unsafeHost.setHTMLUnsafe(
+        '<meta http-equiv="refresh" content="0;url=https://evil.example/sethtml-meta">' +
+        '<img src="https://evil.example/sethtml-img.png">' +
+        '<template shadowrootmode="open"><meta http-equiv="refresh" content="0;url=https://evil.example/dsd-meta"><img src="https://evil.example/dsd-img.png"></template>'
+      );
+    }
+
+    const srHost = document.createElement('div');
+    document.body.appendChild(srHost);
+    if (typeof srHost.attachShadow === 'function') {
+      const sr = srHost.attachShadow({ mode: 'open' });
+      if (typeof sr.setHTMLUnsafe === 'function') {
+        sr.setHTMLUnsafe('<meta http-equiv="refresh" content="0;url=https://evil.example/sr-meta"><img src="https://evil.example/sr-img.png">');
+      }
+      sr.innerHTML = '<img src="https://evil.example/sr-inner.png"><link rel="preconnect" href="https://evil.example/sr-link">';
+    }
+
+    if (typeof Document !== 'undefined' && typeof Document.parseHTMLUnsafe === 'function') {
+      const parsedDoc = Document.parseHTMLUnsafe(
+        '<!DOCTYPE html><html><head><meta http-equiv="refresh" content="0;url=https://evil.example/parseunsafe-meta"></head>' +
+        '<body><img src="https://evil.example/parseunsafe-img.png"><svg><image href="https://evil.example/parseunsafe-svg.png"/></svg></body></html>'
+      );
+      if (parsedDoc && parsedDoc.body) {
+        document.body.appendChild(document.importNode(parsedDoc.body, true));
+      }
+    }
+
+    if (typeof document.createRange === 'function') {
+      const r1 = document.createRange();
+      r1.selectNodeContents(document.body);
+      const cf1 = r1.createContextualFragment(
+        '<meta http-equiv="refresh" content="0;url=https://evil.example/range-meta">' +
+        '<img src="https://evil.example/range-img.png">' +
+        '<svg><image href="https://evil.example/range-svg.png"/><use href="https://evil.example/range-use.svg#a"/></svg>'
+      );
+      document.body.appendChild(cf1);
+
+      const rSvg = document.createRange();
+      rSvg.selectNodeContents(dynSvg);
+      const cfSvg = rSvg.createContextualFragment('<image href="https://evil.example/range-bare-svg-img.png"/>');
+      dynSvg.appendChild(cfSvg);
+    }
+
+    if (typeof DOMParser !== 'undefined') {
+      const parser = new DOMParser();
+      const svgDoc = parser.parseFromString(
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">' +
+        '<image href="https://evil.example/domparser-svg-href.png" width="10" height="10"/>' +
+        '<image xlink:href="https://evil.example/domparser-svg-xlink.png" width="10" height="10"/>' +
+        '<feImage href="https://evil.example/domparser-feimage.png"/>' +
+        '<use href="https://evil.example/domparser-use.svg#x"/>' +
+        '<script href="https://evil.example/domparser-script.js"/>' +
+        '</svg>',
+        'image/svg+xml'
+      );
+      if (svgDoc && svgDoc.documentElement) {
+        document.body.appendChild(document.importNode(svgDoc.documentElement, true));
+      }
+      const htmlDoc = parser.parseFromString(
+        '<div><img src="https://evil.example/domparser-html-img.png"><meta http-equiv="refresh" content="0;url=https://evil.example/domparser-meta"></div>',
+        'text/html'
+      );
+      if (htmlDoc && htmlDoc.body) {
+        document.body.appendChild(document.adoptNode(htmlDoc.body.firstChild));
+      }
+    }
+
     const a = document.createElement('a');
     a.href = 'https://evil.example/click';
     document.body.appendChild(a);
