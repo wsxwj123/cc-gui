@@ -1410,6 +1410,192 @@ export default function CssParenBypass() {
       assert.equal(styleAttr.includes('a.test'), false, `[${engineName}] 剥离后 style 属性不得残留外链域名: ${styleAttr}`);
     }
     pass(`[${engineName}] CSS 引号内含 ) 的外链 url() 与 maskImage/borderImageSource/listStyle/filter 全拦截`);
+
+    // 3.11 R2-SEC #1: 合成 dispatchEvent(new Event('load')) 无法伪造 loaded 握手，混淆导航仍触发首载缺握手熔断卸载
+    {
+      const forgedHandshakeNavSrc = `
+window.dispatchEvent(new Event('load'));
+window['loc' + 'ation'].replace('data:text/html,<div>hijacked</div>');
+export default function ForgedNav() {
+  return <div>forged</div>;
+}`;
+      const rForged = await runSandboxCase(browser, engineName, forgedHandshakeNavSrc, { settleMs: 260 });
+      assert.equal(rForged.loaded, false, `[${engineName}] 合成 new Event('load') 因 isTrusted=false 绝不得触发 loaded 握手`);
+      assert.equal(rForged.frameAttached, false, `[${engineName}] 合成 load + location.replace 后 iframe 必须立即卸载`);
+      assert.equal(
+        rForged.unmountedOnFirstLoadNoHandshake,
+        true,
+        `[${engineName}] 合成 load + location.replace 应命中首载缺握手 80ms 熔断卸载，实际 loadCount=${rForged.loadCount}, loaded=${rForged.loaded}`,
+      );
+      assert.ok(
+        rForged.events.some((e) => e.kind === 'csp'),
+        `[${engineName}] 首载缺握手熔断应上报 csp 事件: ${JSON.stringify(rForged.events)}`,
+      );
+
+      // 同时校验正常组件内主动 dispatchEvent(new Event('load')) 仅在真实 load 后发出恰好 1 次 loaded
+      const dupLoadSrc = `
+window.dispatchEvent(new Event('load'));
+export default function SafeAfterSynthLoad() {
+  return <div id="ok-synth">ok</div>;
+}`;
+      const rSafe = await runSandboxCase(browser, engineName, dupLoadSrc, { settleMs: 120 });
+      const loadedEvents = rSafe.events.filter((e) => e.kind === 'loaded');
+      assert.equal(loadedEvents.length, 1, `[${engineName}] 正常组件应仅由真实 isTrusted load 发出 1 次 loaded，实际 ${loadedEvents.length}`);
+    }
+    pass(`[${engineName}] 合成 load 事件因 isTrusted 校验无法伪造握手，混淆导航仍触发首载熔断`);
+
+    // 3.12 R2-SEC #2(1): innerHTML 注入 <a ping> 与 SVG fill/stroke/filter/mask/clip-path url() 同步净化并告警
+    {
+      const innerHtmlBypassSrc = `
+import { useEffect, useRef } from 'react';
+export default function InnerHtmlBypass() {
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!ref.current) return;
+    ref.current.innerHTML =
+      '<a id="bad-a" href="#ok" ping="https://evil.example/ping">ok</a>' +
+      '<svg><rect id="bad-rect" fill="url(https://evil.example/a.svg#g)" stroke="url(https://evil.example/b.svg#s)" filter="url(https://evil.example/c.svg#f)" mask="url(https://evil.example/d.svg#m)" clip-path="url(https://evil.example/e.svg#cp)" /></svg>';
+  }, []);
+  return <div id="ih-host" ref={ref} />;
+}`;
+      let domSnap = null;
+      const rIh = await runSandboxCase(browser, engineName, innerHtmlBypassSrc, {
+        afterReady: async (page) => {
+          await page.waitForTimeout(80);
+          domSnap = await page.frameLocator('#sandbox-frame').locator('#ih-host').evaluate((el) => {
+            const a = el.querySelector('#bad-a');
+            const rect = el.querySelector('#bad-rect');
+            return {
+              ping: a ? a.getAttribute('ping') : 'MISSING_A',
+              fill: rect ? rect.getAttribute('fill') : 'MISSING_RECT',
+              stroke: rect ? rect.getAttribute('stroke') : '',
+              filter: rect ? rect.getAttribute('filter') : '',
+              mask: rect ? rect.getAttribute('mask') : '',
+              clipPath: rect ? rect.getAttribute('clip-path') : '',
+            };
+          });
+        },
+        settleMs: 120,
+      });
+      assert.equal(rIh.externalRequests.length, 0, `[${engineName}] innerHTML 注入外链应 0 外发`);
+      assert.equal(domSnap?.ping, null, `[${engineName}] <a ping> 应被同步移除，实际 ${domSnap?.ping}`);
+      for (const k of ['fill', 'stroke', 'filter', 'mask', 'clipPath']) {
+        assert.equal(String(domSnap?.[k] || '').includes('evil.example'), false, `[${engineName}] SVG ${k} 不得残留外链: ${domSnap?.[k]}`);
+      }
+      const blockedCount = rIh.events.filter((e) => e.kind === 'csp' && e.code === 'MEDIA_BLOCKED').length;
+      assert.ok(blockedCount >= 6, `[${engineName}] ping 与 5 项 SVG 外链属性均应触发 MEDIA_BLOCKED，实际 ${blockedCount}`);
+    }
+    pass(`[${engineName}] innerHTML <a ping> 与 SVG fill/stroke/filter/mask/clip-path 同步净化并告警`);
+
+    // 3.13 R2-SEC #2(2): 嵌套括号 image-set(...) 栈式平衡括号扫描拦截（并保留合法 data: image-set）
+    {
+      const nestedImageSetSrc = `
+import { useEffect, useRef } from 'react';
+export default function NestedImageSet() {
+  const bad1 = useRef(null);
+  const bad2 = useRef(null);
+  const good = useRef(null);
+  useEffect(() => {
+    if (bad1.current) {
+      bad1.current.style.setProperty(
+        'background-image',
+        'image-set(url("data:image/gif;base64,R0lGODlhAQABAAAAACw=") 1x, "https://evil.example/a.png" 2x)',
+      );
+    }
+    if (bad2.current) {
+      bad2.current.style.backgroundImage =
+        'image-set(linear-gradient(red,blue) 1x, "https://evil.example/b.png" 2x)';
+    }
+    if (good.current) {
+      good.current.style.setProperty(
+        'background-image',
+        'image-set(url("data:image/gif;base64,R0lGODlhAQABAAAAACw=") 1x, "data:image/gif;base64,R0lGODlhAQABAAAAACw=" 2x)',
+      );
+    }
+  }, []);
+  return (
+    <div>
+      <div id="is-bad1" ref={bad1}>b1</div>
+      <div id="is-bad2" ref={bad2}>b2</div>
+      <div id="is-good" ref={good}>ok</div>
+    </div>
+  );
+}`;
+      let styles = null;
+      const rIs = await runSandboxCase(browser, engineName, nestedImageSetSrc, {
+        afterReady: async (page) => {
+          await page.waitForTimeout(80);
+          const f = page.frameLocator('#sandbox-frame');
+          styles = {
+            bad1: (await f.locator('#is-bad1').getAttribute('style')) || '',
+            bad2: (await f.locator('#is-bad2').getAttribute('style')) || '',
+            good: (await f.locator('#is-good').getAttribute('style')) || '',
+          };
+        },
+        settleMs: 120,
+      });
+      assert.equal(rIs.externalRequests.length, 0, `[${engineName}] 嵌套 image-set 外链应 0 外发`);
+      assert.equal(styles.bad1.includes('evil.example'), false, `[${engineName}] 嵌套 url()+外链 image-set 应被剥离: ${styles.bad1}`);
+      assert.equal(styles.bad2.includes('evil.example'), false, `[${engineName}] 嵌套 linear-gradient()+外链 image-set 应被剥离: ${styles.bad2}`);
+      const isBlocked = rIs.events.filter((e) => e.kind === 'csp' && e.code === 'MEDIA_BLOCKED').length;
+      assert.equal(isBlocked, 2, `[${engineName}] 仅 2 条恶意嵌套 image-set 命中 MEDIA_BLOCKED（合法 data: 不误报），实际 ${isBlocked}`);
+    }
+    pass(`[${engineName}] 嵌套括号 image-set(...) 栈式扫描精准拦截且合法 data: 零误报`);
+
+    // 3.14 R2-SEC #2(3): <input type="image" src> 与 style.clipPath / fill / stroke / shapeOutside / offsetPath 拦截
+    {
+      const inputAndCssSrc = `
+import { useEffect, useRef } from 'react';
+export default function InputAndCss() {
+  const hostRef = useRef(null);
+  const boxRef = useRef(null);
+  useEffect(() => {
+    if (hostRef.current) {
+      hostRef.current.innerHTML = '<input id="bad-inp-ih" type="image" src="https://evil.example/ih.png" />';
+      const inp = document.createElement('input');
+      inp.id = 'bad-inp-prop';
+      inp.type = 'image';
+      inp.src = 'https://evil.example/prop.png';
+      inp.setAttribute('src', 'https://evil.example/attr.png');
+      hostRef.current.appendChild(inp);
+    }
+    if (boxRef.current) {
+      const s = boxRef.current.style;
+      s.clipPath = 'url("https://evil.example/a.svg#c")';
+      s.fill = 'url("https://evil.example/b.svg#f")';
+      s.stroke = 'url("https://evil.example/c.svg#s")';
+      s.shapeOutside = 'url("https://evil.example/d.png")';
+      s.offsetPath = 'url("https://evil.example/e.svg#o")';
+    }
+  }, []);
+  return (
+    <div>
+      <div id="inp-host" ref={hostRef} />
+      <div id="clip-box" ref={boxRef}>clip</div>
+    </div>
+  );
+}`;
+      let snap = null;
+      const rIc = await runSandboxCase(browser, engineName, inputAndCssSrc, {
+        afterReady: async (page) => {
+          await page.waitForTimeout(80);
+          const f = page.frameLocator('#sandbox-frame');
+          snap = {
+            inpIhSrc: await f.locator('#bad-inp-ih').getAttribute('src'),
+            inpPropSrc: await f.locator('#bad-inp-prop').getAttribute('src'),
+            boxStyle: (await f.locator('#clip-box').getAttribute('style')) || '',
+          };
+        },
+        settleMs: 120,
+      });
+      assert.equal(rIc.externalRequests.length, 0, `[${engineName}] <input type=image> 与 clipPath 等外链应 0 外发`);
+      assert.equal(snap.inpIhSrc, null, `[${engineName}] innerHTML <input type=image src> 应被移除，实际 ${snap.inpIhSrc}`);
+      assert.equal(snap.inpPropSrc, null, `[${engineName}] prop/setAttribute <input type=image src> 应被阻断，实际 ${snap.inpPropSrc}`);
+      assert.equal(snap.boxStyle.includes('evil.example'), false, `[${engineName}] style.clipPath 等外链应被剥离: ${snap.boxStyle}`);
+      const icBlocked = rIc.events.filter((e) => e.kind === 'csp' && e.code === 'MEDIA_BLOCKED').length;
+      assert.ok(icBlocked >= 6, `[${engineName}] <input type=image> 与 clipPath/fill/stroke/shapeOutside/offsetPath 应命中 MEDIA_BLOCKED，实际 ${icBlocked}`);
+    }
+    pass(`[${engineName}] <input type="image" src> 与 style.clipPath/fill/stroke/shapeOutside/offsetPath 全拦截`);
   } finally {
     await browser.close();
   }

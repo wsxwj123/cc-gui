@@ -936,8 +936,14 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   var reportedErrs=typeof WeakSet==='function'?new WeakSet():null;
 
   // 首载令牌握手：用户代码执行前通过顶层原生 addWinListener 绑定 load，
+  // 强制校验 ev.isTrusted === true + 单次发送标志，杜绝 window.dispatchEvent(new Event('load')) 伪造握手；
   // 若首载前发生动态混淆导航逃逸，新文档缺失该监听与私有 FRAME_TOKEN，宿主超时即熔断卸载
-  addWinListener('load',function(){sendMsg('loaded',{});});
+  var loadedSent=false;
+  addWinListener('load',function(ev){
+    if(loadedSent||!ev||ev.isTrusted!==true)return;
+    loadedSent=true;
+    sendMsg('loaded',{});
+  });
 
   function clampStr(v){
     var s='';
@@ -1252,7 +1258,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
 
   // URL 与 DOM 同步净化拦截器（杜绝 Chromium page.on('request') 提前发包）
   var FORBIDDEN_TAGS={META:1,BASE:1,LINK:1,SCRIPT:1,IFRAME:1,OBJECT:1,EMBED:1};
-  var MEDIA_SRC_TAGS={IMG:1,AUDIO:1,VIDEO:1,SOURCE:1,TRACK:1};
+  var MEDIA_SRC_TAGS={IMG:1,AUDIO:1,VIDEO:1,SOURCE:1,TRACK:1,INPUT:1};
   var SVG_DATA_HREF_TAGS={IMAGE:1,FEIMAGE:1};
   var SVG_FRAGMENT_HREF_TAGS={USE:1};
   var BLOCKED_URL_TAGS={SCRIPT:1,LINK:1,IFRAME:1,OBJECT:1,EMBED:1};
@@ -1293,44 +1299,93 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       return ch||'';
     });
   }
-  function hasDisallowedImageSetStr(decoded){
-    var isRe=/(?:-webkit-)?image-set\\s*\\(((?:"(?:\\\\.|[^"])*"|'(?:\\\\.|[^'])*'|[^)])*)\\)/gi;
-    var im;
-    while((im=isRe.exec(decoded))!==null){
-      var qRe=/"((?:\\\\.|[^"])*)"|'((?:\\\\.|[^'])*)'/g;
-      var qm;
-      while((qm=qRe.exec(im[1]))!==null){
-        var u=(qm[1]!=null?qm[1]:qm[2]||'').trim();
-        if(u&&!/^(?:data:|blob:|#)/i.test(u))return true;
-      }
-    }
-    return false;
-  }
-  function hasDisallowedCssUrl(cssText){
-    if(!cssText||typeof cssText!=='string')return false;
-    var decoded=decodeCssText(cssText);
-    if(/@import(?:\\b|\\s|['"(])/i.test(decoded))return true;
+  function hasDisallowedUrlToken(decoded){
     var re=/url\\s*\\(\\s*(?:"((?:\\\\.|[^"])*)"|'((?:\\\\.|[^'])*)'|([^)\\s'"]+))(?:\\s+[^)]*)?\\s*\\)/gi;
     var m;
     while((m=re.exec(decoded))!==null){
       var u=(m[1]!=null?m[1]:m[2]!=null?m[2]:m[3]||'').trim();
       if(u&&!/^(?:data:|blob:|#)/i.test(u))return true;
     }
+    return false;
+  }
+  // 栈式平衡括号扫描 (?:-webkit-)?image-set(...)，准确跨越内层 url(...)/linear-gradient(...) 与引号/转义
+  function findBalancedImageSetCalls(decoded){
+    var calls=[];
+    var headRe=/(?:-webkit-)?image-set\\s*\\(/gi;
+    var m;
+    var len=decoded.length;
+    while((m=headRe.exec(decoded))!==null){
+      var start=m.index;
+      var openIdx=start+m[0].length-1;
+      var depth=1;
+      var quote='';
+      var i=openIdx+1;
+      while(i<len&&depth>0){
+        var ch=decoded[i];
+        if(quote){
+          if(ch==='\\\\'){i+=2;continue;}
+          if(ch===quote)quote='';
+        }else{
+          if(ch==='"'||ch==="'"){quote=ch;}
+          else if(ch==='('){depth++;}
+          else if(ch===')'){depth--;}
+        }
+        i++;
+      }
+      var end=depth===0?i:len;
+      var inner=decoded.slice(openIdx+1,depth===0?end-1:end);
+      calls.push({start:start,end:end,inner:inner});
+      headRe.lastIndex=end;
+    }
+    return calls;
+  }
+  function hasDisallowedImageSetInner(inner){
+    if(hasDisallowedUrlToken(inner))return true;
+    var qRe=/"((?:\\\\.|[^"])*)"|'((?:\\\\.|[^'])*)'/g;
+    var qm;
+    while((qm=qRe.exec(inner))!==null){
+      var u=(qm[1]!=null?qm[1]:qm[2]||'').trim();
+      if(u&&!/^(?:data:|blob:|#)/i.test(u))return true;
+    }
+    return false;
+  }
+  function hasDisallowedImageSetStr(decoded){
+    var calls=findBalancedImageSetCalls(decoded);
+    for(var ci=0;ci<calls.length;ci++){
+      if(hasDisallowedImageSetInner(calls[ci].inner))return true;
+    }
+    return false;
+  }
+  function stripDisallowedImageSetCalls(decoded){
+    var calls=findBalancedImageSetCalls(decoded);
+    if(!calls.length)return decoded;
+    var out='';
+    var cursor=0;
+    for(var ci=0;ci<calls.length;ci++){
+      var c=calls[ci];
+      out+=decoded.slice(cursor,c.start);
+      out+=hasDisallowedImageSetInner(c.inner)?'none':decoded.slice(c.start,c.end);
+      cursor=c.end;
+    }
+    out+=decoded.slice(cursor);
+    return out;
+  }
+  function hasDisallowedCssUrl(cssText){
+    if(!cssText||typeof cssText!=='string')return false;
+    var decoded=decodeCssText(cssText);
+    if(/@import(?:\\b|\\s|['"(])/i.test(decoded))return true;
+    if(hasDisallowedUrlToken(decoded))return true;
     if(hasDisallowedImageSetStr(decoded))return true;
     return false;
   }
   function stripDisallowedCssUrl(cssText){
     if(!cssText||typeof cssText!=='string')return cssText;
-    var decoded=decodeCssText(cssText);
-    return decoded
-      .replace(/@import[^;\\n]*;?/gi,'')
-      .replace(/url\\s*\\(\\s*(?:"((?:\\\\.|[^"])*)"|'((?:\\\\.|[^'])*)'|([^)\\s'"]+))(?:\\s+[^)]*)?\\s*\\)/gi,function(full,q1,q2,bare){
-        var u=String(q1!=null?q1:q2!=null?q2:bare||'').trim();
-        return /^(?:data:|blob:|#)/i.test(u)?full:'none';
-      })
-      .replace(/(?:-webkit-)?image-set\\s*\\(((?:"(?:\\\\.|[^"])*"|'(?:\\\\.|[^'])*'|[^)])*)\\)/gi,function(full){
-        return hasDisallowedImageSetStr(full)?'none':full;
-      });
+    var decoded=decodeCssText(cssText).replace(/@import[^;\\n]*;?/gi,'');
+    decoded=stripDisallowedImageSetCalls(decoded);
+    return decoded.replace(/url\\s*\\(\\s*(?:"((?:\\\\.|[^"])*)"|'((?:\\\\.|[^'])*)'|([^)\\s'"]+))(?:\\s+[^)]*)?\\s*\\)/gi,function(full,q1,q2,bare){
+      var u=String(q1!=null?q1:q2!=null?q2:bare||'').trim();
+      return /^(?:data:|blob:|#)/i.test(u)?full:'none';
+    });
   }
 
   function guardUrlProp(proto,prop,mode){
@@ -1357,6 +1412,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
 
   guardUrlProp(typeof HTMLImageElement!=='undefined'&&HTMLImageElement.prototype,'src','data');
   guardUrlProp(typeof HTMLImageElement!=='undefined'&&HTMLImageElement.prototype,'srcset','srcset');
+  guardUrlProp(typeof HTMLInputElement!=='undefined'&&HTMLInputElement.prototype,'src','data');
   guardUrlProp(typeof HTMLMediaElement!=='undefined'&&HTMLMediaElement.prototype,'src','data');
   guardUrlProp(typeof HTMLVideoElement!=='undefined'&&HTMLVideoElement.prototype,'poster','data');
   guardUrlProp(typeof HTMLSourceElement!=='undefined'&&HTMLSourceElement.prototype,'src','data');
@@ -1498,6 +1554,14 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       reportCsp('离线沙箱禁止外链 srcset 属性节点','MEDIA_BLOCKED');
       return {block:true};
     }
+    if(lc==='ping'){
+      reportCsp('离线沙箱禁止外链 ping 属性节点','MEDIA_BLOCKED');
+      return {block:true};
+    }
+    if((lc==='fill'||lc==='stroke'||lc==='filter'||lc==='mask'||lc==='clip-path')&&hasDisallowedCssUrl(String(val||''))){
+      reportCsp('离线沙箱禁止 SVG 样式属性节点外链 url()','MEDIA_BLOCKED');
+      return {block:true};
+    }
     if(lc==='style'&&hasDisallowedCssUrl(String(val||''))){
       reportCsp('离线沙箱禁止 style 属性节点外链 url()','MEDIA_BLOCKED');
       if(origAttrValueDesc&&origAttrValueDesc.set)origAttrValueDesc.set.call(attrNode,stripDisallowedCssUrl(String(val||'')));
@@ -1617,7 +1681,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       },
       writable:false,configurable:false
     });
-    var guardedCssProps=['cssText','background','backgroundImage','listStyle','listStyleImage','content','cursor','mask','maskImage','webkitMask','webkitMaskImage','borderImage','borderImageSource','filter'];
+    var guardedCssProps=['cssText','background','backgroundImage','listStyle','listStyleImage','content','cursor','mask','maskImage','webkitMask','webkitMaskImage','webkitMaskBoxImage','webkitMaskBoxImageSource','borderImage','borderImageSource','filter','clipPath','fill','stroke','shapeOutside','offsetPath'];
     cssProtos.forEach(function(proto){
       guardedCssProps.forEach(function(cp){
         var d=objGetDesc(proto,cp);
@@ -1766,6 +1830,17 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
         origRemoveAttr.call(node,'background');
         reportCsp('离线沙箱已拦截 background 外链属性','MEDIA_BLOCKED');
       }
+      if((tag==='A'||tag==='AREA')&&node.getAttribute&&node.getAttribute('ping')!==null){
+        origRemoveAttr.call(node,'ping');
+        reportCsp('离线沙箱已拦截 <'+tag.toLowerCase()+'> 外链 ping','MEDIA_BLOCKED');
+      }
+      ['fill','stroke','filter','mask','clip-path'].forEach(function(pa){
+        var pav=node.getAttribute&&node.getAttribute(pa);
+        if(pav&&hasDisallowedCssUrl(pav)){
+          origSetAttr.call(node,pa,stripDisallowedCssUrl(pav));
+          reportCsp('离线沙箱已拦截 '+pa+' 外链 url()','MEDIA_BLOCKED');
+        }
+      });
       // 递归净化嵌套 <template>（含声明式 Shadow DOM）与已挂载 shadowRoot
       if(tag==='TEMPLATE'&&node.content){
         sanitizeNodeSubtree(node.content);
@@ -2131,7 +2206,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   }
   var domObserverInstance=null;
   var pendingShadowRoots=[];
-  var OBS_OPTS={childList:true,subtree:true,attributes:true,attributeFilter:['src','srcset','href','xlink:href','poster','style','background']};
+  var OBS_OPTS={childList:true,subtree:true,attributes:true,attributeFilter:['src','srcset','href','xlink:href','poster','style','background','ping','fill','stroke','filter','mask','clip-path']};
   if(typeof Element.prototype.attachShadow==='function'){
     var origAttachShadow=Element.prototype.attachShadow;
     try{

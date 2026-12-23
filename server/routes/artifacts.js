@@ -322,23 +322,6 @@ export function createArtifactsRouter({
             }
           }
         }
-
-        // 局域网请求另行强制锁定在 $HOME 真实路径内
-        if (!isLocalReq(req)) {
-          const homeOutcome = await realpathOutcome(home, {
-            timeoutMs: realpathTimeoutMs,
-            realpathOf,
-            stuckKind: 'gate',
-          });
-          if (homeOutcome.timedOut) {
-            return res.status(504).json({ ok: false, code: 'ARTIFACT_EXPORT_TIMEOUT', error: '解析家目录超时，请稍后重试' });
-          }
-          const inHome = isPathInside(finalRealTarget, home)
-            || (!!homeOutcome.real && isPathInside(finalRealTarget, homeOutcome.real));
-          if (!inHome) {
-            return res.status(403).json({ ok: false, code: 'ARTIFACT_EXPORT_FORBIDDEN', error: '远程请求仅允许导出到家目录内' });
-          }
-        }
       } else {
         // 未传 targetPath：清洗 fileName 并落盘 ~/Downloads（目录不存在则自动创建）
         const finalBase = sanitizeDefaultExportFileName(fileName);
@@ -357,6 +340,23 @@ export function createArtifactsRouter({
         }
         finalTarget = join(downloadsDir, finalBase);
         finalRealTarget = join(dirOutcome.real, finalBase);
+      }
+
+      // 局域网请求统一强制锁定在 $HOME 真实路径内（同时覆盖显式 targetPath 与 ~/Downloads 本身为软链逃逸）
+      if (!isLocalReq(req)) {
+        const homeOutcome = await realpathOutcome(home, {
+          timeoutMs: realpathTimeoutMs,
+          realpathOf,
+          stuckKind: 'gate',
+        });
+        if (homeOutcome.timedOut) {
+          return res.status(504).json({ ok: false, code: 'ARTIFACT_EXPORT_TIMEOUT', error: '解析家目录超时，请稍后重试' });
+        }
+        const inHome = isPathInside(finalRealTarget, home)
+          || (!!homeOutcome.real && isPathInside(finalRealTarget, homeOutcome.real));
+        if (!inHome) {
+          return res.status(403).json({ ok: false, code: 'ARTIFACT_EXPORT_FORBIDDEN', error: '远程请求仅允许导出到家目录内' });
+        }
       }
 
       // 全来源对最终字面路径与真实路径同时复核高危隐藏目录子树与受保护凭据

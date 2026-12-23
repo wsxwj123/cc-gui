@@ -55,6 +55,7 @@ const {
   normalizeArtifactPathKey,
   artifactBasename,
   fileArtifactId,
+  normalizeFenceLangFamily,
   extractPreviewFences,
   PLAN_ARTIFACT_ID,
 } = await import('../../server/utils/artifact-id.js');
@@ -1297,6 +1298,144 @@ await check('R1-SEC-02: server/services/session-artifacts.js 零同步 realpathS
     false,
     'server/services/session-artifacts.js 严禁存在同步 realpathSync 导入或调用',
   );
+});
+
+await check('R2-SEC-01: FileExplorerPanel 与 artifact-id 查表防原型属性命中（constructor/__proto__/toString）', async () => {
+  for (const protoKey of ['constructor', '__proto__', 'toString', 'valueOf', 'hasOwnProperty']) {
+    assert.equal(normalizeFenceLangFamily(protoKey), null, `FENCE_LANG_MAP 不得命中原型键 ${protoKey}`);
+    const fences = extractPreviewFences(`\`\`\`${protoKey}\n<script>alert(1)</script>\n\`\`\``, { turnKey: 'proto' });
+    assert.equal(fences.length, 0, `围栏语言 ${protoKey} 不得被识别为可预览围栏`);
+  }
+
+  const fePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../client/src/components/FileExplorerPanel.jsx');
+  const feSrc = fs.readFileSync(fePath, 'utf-8');
+  assert.match(
+    feSrc,
+    /const\s+ARTIFACT_PREVIEW_LANG\s*=\s*Object\.freeze\(\s*Object\.assign\(\s*Object\.create\(\s*null\s*\)/,
+    'FileExplorerPanel ARTIFACT_PREVIEW_LANG 必须采用 null 原型冻结对象',
+  );
+  assert.match(
+    feSrc,
+    /Object\.hasOwn\(\s*ARTIFACT_PREVIEW_LANG\s*,\s*e\s*\)/,
+    'FileExplorerPanel 扩展名查表必须使用 Object.hasOwn',
+  );
+  // 还原运行态对象字典并显式测试原型后缀名
+  const m = feSrc.match(/const\s+ARTIFACT_PREVIEW_LANG\s*=\s*Object\.freeze\(\s*Object\.assign\(\s*Object\.create\(\s*null\s*\)\s*,\s*(\{[\s\S]*?\})\s*\)\s*\)/);
+  assert.ok(m, '能提取 FileExplorerPanel ARTIFACT_PREVIEW_LANG 字面量');
+  const langMap = new Function(`return Object.freeze(Object.assign(Object.create(null), ${m[1]}));`)();
+  for (const badExt of ['constructor', '__proto__', 'toString', 'valueOf', 'svg']) {
+    const resolved = Object.hasOwn(langMap, badExt) ? langMap[badExt] : null;
+    assert.equal(resolved, null, `FileExplorerPanel 后缀 .${badExt} 不得命中 ARTIFACT_PREVIEW_LANG`);
+  }
+  assert.equal(langMap.jsx, 'jsx');
+  assert.equal(langMap.html, 'html');
+});
+
+await check('R2-SEC-02: ArtifactsPanel 抽屉 .svg 走无脚本静态 <img>（image/svg+xml Blob），html 走 strictDrawerSandbox', async () => {
+  const baseDir = path.dirname(fileURLToPath(import.meta.url));
+  const panelSrc = fs.readFileSync(path.resolve(baseDir, '../../client/src/components/ArtifactsPanel.jsx'), 'utf-8');
+  const previewSrc = fs.readFileSync(path.resolve(baseDir, '../../client/src/components/ArtifactPreview.jsx'), 'utf-8');
+
+  assert.match(panelSrc, /function\s+StaticSvgPreview\b/, 'ArtifactsPanel 必须定义 StaticSvgPreview 组件');
+  assert.match(panelSrc, /image\/svg\+xml/, 'StaticSvgPreview 必须使用 image/svg+xml Blob');
+  assert.match(panelSrc, /URL\.createObjectURL\(/, 'StaticSvgPreview 必须创建 Blob URL');
+  assert.match(panelSrc, /URL\.revokeObjectURL\(/, 'StaticSvgPreview 必须在卸载/变更时释放 Blob URL');
+  assert.match(panelSrc, /data-testid="artifact-static-svg-preview"/, 'StaticSvgPreview 必须渲染静态 <img>');
+  assert.match(
+    panelSrc,
+    /activeArtifact\.renderKind\s*===\s*'svg'\s*\?\s*\([\s\S]*?<StaticSvgPreview\b/,
+    '抽屉 renderKind === svg 必须分支走 StaticSvgPreview 而非 PreviewIframe',
+  );
+  assert.match(panelSrc, /strictDrawerSandbox=\{true\}/, '抽屉交互式预览必须启用 strictDrawerSandbox={true}');
+  assert.match(previewSrc, /DRAWER_STRICT_SANDBOX_FLAGS\s*=\s*'allow-scripts allow-forms'/, '抽屉 HTML 严格沙箱必须剥离 modals/popups');
+  assert.match(previewSrc, /DRAWER_STRICT_CSP\s*=/, '抽屉 HTML 严格沙箱必须注入离线 CSP');
+});
+
+await check('R2-SEC-03: 悬空中间父目录符号链动态 403 与局域网默认导出 ~/Downloads 软链逃逸 403', async () => {
+  // Part A: 悬空中间父目录符号链（如 linkToSsh/missing/sub.md）动态隐藏 + 403，恢复后复原
+  clearArtifactsCache();
+  const sid = nextSid();
+  const subParent = path.join(WS, 'dangling-parent');
+  const subParentBackup = path.join(WS, 'dangling-parent-orig');
+  const nestedDir = path.join(subParent, 'missing');
+  const nestedFile = path.join(nestedDir, 'sub.md');
+  fs.mkdirSync(nestedDir, { recursive: true });
+  fs.writeFileSync(nestedFile, '# v2\n');
+
+  writeJsonl(path.join(WS_PROJ_DIR, `${sid}.jsonl`), [
+    mkUser('u1', null, '写入悬空测试文件', '2026-12-23T09:00:00.000Z'),
+    mkAssistant('a1', 'u1', [
+      { type: 'tool_use', id: 'dp1', name: 'Write', input: { file_path: nestedFile, content: '# v1\n' } },
+    ], '2026-12-23T09:01:00.000Z'),
+    mkUser('u2', 'a1', '编辑悬空测试文件', '2026-12-23T09:02:00.000Z'),
+    mkAssistant('a2', 'u2', [
+      { type: 'tool_use', id: 'dp2', name: 'Edit', input: { file_path: nestedFile, old_string: '# v1', new_string: '# v2' } },
+    ], '2026-12-23T09:03:00.000Z'),
+  ]);
+
+  const aid = fileArtifactId(nestedFile);
+  const baseList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+  assert.ok(baseList.artifacts.some((a) => a.id === aid), '基线状态 nestedFile 应可见');
+
+  const danglingTargets = [
+    { label: '悬空指向 ~/.ssh/nonexistent-dir', target: path.join(HOME, '.ssh', 'nonexistent-dir') },
+    { label: '悬空指向工作区外 OUTSIDE/nonexistent-dir', target: path.join(OUTSIDE, 'nonexistent-dir') },
+  ];
+
+  fs.renameSync(subParent, subParentBackup);
+  try {
+    for (const { label, target } of danglingTargets) {
+      assert.equal(fs.existsSync(target), false, `前置断言：${target} 应不存在以构造悬空符号链`);
+      fs.rmSync(subParent, { force: true });
+      fs.symlinkSync(target, subParent);
+
+      const swList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+      assert.equal(swList.artifacts.some((a) => a.id === aid), false, `${label} 后列表应隐藏该制品`);
+
+      await assert.rejects(
+        () => getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, version: 2, sdkRead: async () => null }),
+        (err) => err?.status === 403 && err?.code === 'ARTIFACT_FORBIDDEN',
+        `${label} 后详情应返 403 ARTIFACT_FORBIDDEN`,
+      );
+      await assert.rejects(
+        () => getSessionArtifactDiff({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, fromVersion: 1, toVersion: 2, sdkRead: async () => null }),
+        (err) => err?.status === 403 && err?.code === 'ARTIFACT_FORBIDDEN',
+        `${label} 后 diff 应返 403 ARTIFACT_FORBIDDEN`,
+      );
+      const rHttp = await call('GET', `/api/sessions/${sid}/artifacts/${aid}/versions/2?projectHash=${WS_HASH}`);
+      assert.equal(rHttp.status, 403, `${label} HTTP 详情应返 403`);
+      assert.equal(rHttp.body?.code, 'ARTIFACT_FORBIDDEN');
+      assert.equal(rHttp.text.includes(TMP), false, `HTTP 403 不得泄露路径: ${rHttp.text}`);
+    }
+  } finally {
+    fs.rmSync(subParent, { force: true });
+    fs.renameSync(subParentBackup, subParent);
+  }
+
+  const restored = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+  assert.ok(restored.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '恢复原目录后应重新可见');
+
+  // Part B: 局域网默认导出（不传 targetPath）且 ~/Downloads 为指向 $HOME 外目录的软链 → 403
+  const downloadsPath = path.join(HOME, 'Downloads');
+  const escapedDlTarget = path.join(OUTSIDE, 'lan-escaped-downloads');
+  fs.mkdirSync(escapedDlTarget, { recursive: true });
+  fs.rmSync(downloadsPath, { recursive: true, force: true });
+  fs.symlinkSync(escapedDlTarget, downloadsPath);
+  try {
+    const rLanDef = await call(
+      'POST',
+      '/api/artifacts/export',
+      { content: '# escaped', fileName: 'report.md' },
+      { host: '192.168.1.9:6677' },
+    );
+    assert.equal(rLanDef.status, 403, `局域网默认 ~/Downloads 软链逃出 $HOME 应返 403，实际 ${rLanDef.status} ${rLanDef.text}`);
+    assert.equal(rLanDef.body?.code, 'ARTIFACT_EXPORT_FORBIDDEN');
+    assert.equal(rLanDef.text.includes(TMP), false, `403 不得泄露路径: ${rLanDef.text}`);
+    assert.equal(fs.existsSync(path.join(escapedDlTarget, 'report.md')), false, '逃逸目录中绝不得写入导出文件');
+  } finally {
+    fs.rmSync(downloadsPath, { recursive: true, force: true });
+    fs.mkdirSync(downloadsPath, { recursive: true });
+  }
 });
 
 await new Promise((r) => server.close(r));

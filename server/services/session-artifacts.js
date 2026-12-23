@@ -980,6 +980,29 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
           }
           break;
         }
+        // 中间父目录悬空符号链对称复核：realpath 无结果时，检查 curDir 本身是否为悬空符号链
+        const curLst = await lstat(curDir).catch(() => null);
+        if (curLst?.isSymbolicLink?.()) {
+          const linkTarget = await readlink(curDir).catch(() => null);
+          if (linkTarget) {
+            const resolvedDir = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(curDir), linkTarget);
+            const virtualTarget = join(resolvedDir, ...tailSegs);
+            if (isProtectedArtifactPath(filePath, virtualTarget, { home })
+              || isSymlinkEnteringHighRiskDir(cleanPath, virtualTarget)) {
+              return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+            }
+            const danglingGate = await checkWorkspacePath(resolvedDir, {
+              mustExist: false,
+              allowUploadDir: false,
+              home,
+              projectsDir,
+            });
+            if (!danglingGate.ok && (danglingGate.status === 403 || danglingGate.status === 504)) {
+              return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+            }
+          }
+          break;
+        }
         tailSegs.unshift(artifactBasename(curDir));
         curDir = dirname(curDir);
       }
@@ -2136,7 +2159,8 @@ async function resolveTier2ForArtifact(artifact, { sessionKey, home, projectsDir
     }
     return new Map();
   }
-  if (isProtectedArtifactPath(artifact.filePath, gate.real, { home })) {
+  if (isProtectedArtifactPath(artifact.filePath, gate.real, { home })
+    || isSymlinkEnteringHighRiskDir(cleanPath, gate.real)) {
     throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品路径受安全策略保护，禁止访问');
   }
 

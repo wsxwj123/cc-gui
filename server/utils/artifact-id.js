@@ -293,7 +293,7 @@ export function fenceArtifactId(langFamily, mergeKey) {
 
 // ── 可预览围栏语言族与 4 级标题 / mergeKey 提取 ──────────────────────────────────────
 
-const FENCE_LANG_MAP = Object.freeze({
+const FENCE_LANG_MAP = Object.freeze(Object.assign(Object.create(null), {
   html: { langFamily: 'html', renderKind: 'html', defaultTitle: 'HTML 预览' },
   htm: { langFamily: 'html', renderKind: 'html', defaultTitle: 'HTML 预览' },
   svg: { langFamily: 'svg', renderKind: 'svg', defaultTitle: 'SVG 图形' },
@@ -302,14 +302,14 @@ const FENCE_LANG_MAP = Object.freeze({
   jsx: { langFamily: 'jsx', renderKind: 'jsx', defaultTitle: 'React 组件' },
   tsx: { langFamily: 'jsx', renderKind: 'tsx', defaultTitle: 'React 组件' },
   react: { langFamily: 'jsx', renderKind: 'jsx', defaultTitle: 'React 组件' },
-});
+}));
 
 /**
  * 将围栏语言标识归一化到受支持的预览语言族（tsx/react 统一归一到 jsx）。
  */
 export function normalizeFenceLangFamily(lang) {
   const token = String(lang || '').trim().split(/[\s{(:;,]+/)[0].toLowerCase();
-  return FENCE_LANG_MAP[token]?.langFamily ?? null;
+  return Object.hasOwn(FENCE_LANG_MAP, token) ? FENCE_LANG_MAP[token].langFamily : null;
 }
 
 function parseFenceInfo(infoString) {
@@ -322,7 +322,7 @@ function parseFenceInfo(infoString) {
   }
   const lang = firstTokenMatch[1].toLowerCase();
   const rest = firstTokenMatch[2] || '';
-  const meta = FENCE_LANG_MAP[lang];
+  const meta = Object.hasOwn(FENCE_LANG_MAP, lang) ? FENCE_LANG_MAP[lang] : null;
   if (!meta) {
     return { lang, langFamily: null, renderKind: null, defaultTitle: '', infoTitle: '' };
   }

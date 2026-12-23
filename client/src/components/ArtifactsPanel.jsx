@@ -56,15 +56,15 @@ const FILTER_TABS = Object.freeze([
   { id: 'code', label: '代码', testId: 'artifacts-filter-code' },
 ]);
 
-const OP_LABELS = Object.freeze({
+const OP_LABELS = Object.freeze(Object.assign(Object.create(null), {
   write: '写入',
   edit: '编辑',
   multiedit: '多处编辑',
   plan: '计划',
   fence: '代码块',
-});
+}));
 
-const RENDER_KIND_EXT = Object.freeze({
+const RENDER_KIND_EXT = Object.freeze(Object.assign(Object.create(null), {
   markdown: '.md',
   html: '.html',
   svg: '.svg',
@@ -72,14 +72,75 @@ const RENDER_KIND_EXT = Object.freeze({
   jsx: '.jsx',
   tsx: '.tsx',
   text: '.txt',
-});
+}));
 
-const FENCE_SUBTITLE_MAP = Object.freeze({
+const FENCE_SUBTITLE_MAP = Object.freeze(Object.assign(Object.create(null), {
   html: 'HTML 预览',
   svg: 'SVG 图形',
   mermaid: 'Mermaid 图表',
   jsx: 'React 组件',
-});
+}));
+
+// 为 <img> 静态 SVG 预览确保根 <svg> 具备 XML 命名空间（避免浏览器以 <img> 加载时白屏）
+function normalizeSvgForImg(raw) {
+  const src = typeof raw === 'string' ? raw.trim() : '';
+  if (!src) return '';
+  return src.replace(/<svg\b([^>]*)>/i, (full, attrs) => (
+    /\bxmlns\s*=/i.test(attrs)
+      ? full
+      : `<svg xmlns="http://www.w3.org/2000/svg"${attrs}>`
+  ));
+}
+
+// r303 R2: 抽屉内落盘/围栏 .svg 制品走无脚本静态 <img>（image/svg+xml Blob），
+// 严格阻断脚本、事件处理器、外联与弹窗，与文件浏览器安全边界一致。
+function StaticSvgPreview({ code, title }) {
+  const [blobUrl, setBlobUrl] = useState(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+
+  useEffect(() => {
+    setLoadFailed(false);
+    const markup = normalizeSvgForImg(code);
+    if (!markup) {
+      setBlobUrl(null);
+      return undefined;
+    }
+    const blob = new Blob([markup], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    setBlobUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [code]);
+
+  if (!blobUrl) {
+    return (
+      <div className="flex-1 min-h-0 flex items-center justify-center p-4 text-xs text-ink-faint font-body">
+        SVG 内容为空
+      </div>
+    );
+  }
+
+  if (loadFailed) {
+    return (
+      <div className="flex-1 min-h-0 flex items-center justify-center p-4 text-xs text-ink-muted font-body">
+        无法以静态图像解析该 SVG 内容，请切换至源码视图查看。
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex-1 min-h-0 w-full overflow-auto flex items-center justify-center p-4 bg-canvas">
+      <img
+        data-testid="artifact-static-svg-preview"
+        src={blobUrl}
+        alt={title || 'SVG 预览'}
+        onError={() => setLoadFailed(true)}
+        className="max-w-full max-h-full object-contain block"
+      />
+    </div>
+  );
+}
 
 function normalizePathCompare(p) {
   if (typeof p !== 'string' || !p) return '';
@@ -1995,6 +2056,10 @@ export function ArtifactsPanel() {
                       <pre className="whitespace-pre-wrap break-words font-body text-[13px] leading-relaxed text-ink m-0">
                         {displayContent}
                       </pre>
+                    ) : activeArtifact.renderKind === 'svg' ? (
+                      <div className="flex-1 min-h-0 w-full flex flex-col">
+                        <StaticSvgPreview code={displayContent} title={activeArtifact.title} />
+                      </div>
                     ) : isInteractivePreviewKind(activeArtifact.renderKind) ? (
                       <div className="flex-1 min-h-0 w-full flex flex-col">
                         <PreviewBody
@@ -2005,6 +2070,7 @@ export function ArtifactsPanel() {
                           fullscreen={true}
                           iframeKey={previewRefreshKey}
                           quotaExempt={true}
+                          strictDrawerSandbox={true}
                           isStreaming={Boolean(activeArtifact.streaming)}
                           onRequestCodeMode={() => handleSwitchMode('code')}
                         />

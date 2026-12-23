@@ -12,14 +12,14 @@ import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
 
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico']);
-const ARTIFACT_PREVIEW_LANG = Object.freeze({
+const ARTIFACT_PREVIEW_LANG = Object.freeze(Object.assign(Object.create(null), {
   html: 'html',
   htm: 'html',
   mmd: 'mermaid',
   mermaid: 'mermaid',
   jsx: 'jsx',
   tsx: 'tsx',
-});
+}));
 const VIDEO_EXT = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv']);
 const AUDIO_EXT = new Set(['mp3', 'wav', 'm4a', 'ogg', 'flac']);
 
@@ -788,7 +788,7 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
   const isMarkdown = e === 'md' || e === 'markdown';
   // r303: html/mermaid/jsx/tsx 统一走 ArtifactPreview（支持预览/代码切换及 ArtifactDock 并列停靠）；
   // 本地 .svg 保持走静态 <img> 渲染，阻断不可信仓库 SVG 的脚本与外联执行。
-  const artifactLang = ARTIFACT_PREVIEW_LANG[e] || null;
+  const artifactLang = Object.hasOwn(ARTIFACT_PREVIEW_LANG, e) ? ARTIFACT_PREVIEW_LANG[e] : null;
 
   const [editing, setEditing] = useState(false);
   // Undo/redo history of the textarea value. Bursts within 400ms collapse into

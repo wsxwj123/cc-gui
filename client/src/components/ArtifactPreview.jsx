@@ -35,6 +35,10 @@ const PREVIEWABLE = new Set(['html', 'htm', 'svg', 'mermaid', 'mmd', 'jsx', 'tsx
 // 真 storage 不可用时回退到内存对象,让 demo 跑起来而不破坏隔离。allow-forms/modals/
 // popups 让表单提交、alert/confirm、window.open 这些常见交互生效(均不破坏 origin 隔离)。
 const SANDBOX_FLAGS = 'allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox';
+// r303 R2: 抽屉内 HTML 预览剥离 modals/popups 并注入严格离线 CSP（不改既有会话内联默认行为）
+const DRAWER_STRICT_SANDBOX_FLAGS = 'allow-scripts allow-forms';
+const DRAWER_STRICT_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 const STORAGE_SHIM = `<script>
 (function(){
   function makeMem(){
@@ -57,6 +61,12 @@ const STORAGE_SHIM = `<script>
 function withShim(code) {
   if (!code || !code.trim()) return code;
   return STORAGE_SHIM + ERROR_COLLECTOR + code;
+}
+
+// 抽屉严格模式：单行 <meta CSP> 前置（不增加换行，SHIM_LINE_OFFSET 行号还原零偏差）
+function withStrictDrawerShim(code) {
+  if (!code || !code.trim()) return code;
+  return `<meta http-equiv="Content-Security-Policy" content="${DRAWER_STRICT_CSP}">` + STORAGE_SHIM + ERROR_COLLECTOR + code;
 }
 
 // iframe onerror 的 lineno 相对 srcDoc 全文,而 srcDoc = 前缀(STORAGE_SHIM+ERROR_COLLECTOR)+ 用户代码。
@@ -303,7 +313,7 @@ export function CollapsibleCode({ code, className = '', collapseAt = 5, header =
 // 采集脚本由 withShim() 注入进 srcDoc,经 postMessage 穿透 sandbox。父页只收自己 iframe
 // (event.source 比对)的消息。srcDoc/iframeKey 变(流式新内容或手动刷新)即清空 buffer 重计
 // —— 规避流式半截 HTML 产生的伪错误(只有渲染稳定态的报错会留存)。
-export function PreviewIframe({ srcDoc, source, fullscreen, iframeKey }) {
+export function PreviewIframe({ srcDoc, source, fullscreen, iframeKey, strictSandbox = false }) {
   const frameRef = useRef(null);
   const [errors, setErrors] = useState([]);
   const sigs = useRef(new Set());
@@ -336,7 +346,7 @@ export function PreviewIframe({ srcDoc, source, fullscreen, iframeKey }) {
         // iframeKey 自增 → 重新挂载 iframe 实现 dock 的"刷新"。
         key={iframeKey}
         title="预览"
-        sandbox={SANDBOX_FLAGS}
+        sandbox={strictSandbox ? DRAWER_STRICT_SANDBOX_FLAGS : SANDBOX_FLAGS}
         srcDoc={srcDoc}
         className="w-full h-full bg-white border-0 block"
       />
@@ -966,6 +976,7 @@ export function PreviewBody({
   fullscreen,
   iframeKey,
   quotaExempt = false,
+  strictDrawerSandbox = false,
   isStreaming = false,
   onRequestCodeMode = null,
 }) {
@@ -1002,7 +1013,15 @@ export function PreviewBody({
       />
     );
   }
-  return <PreviewIframe srcDoc={withShim(effectiveCode)} source={effectiveCode} fullscreen={fullscreen} iframeKey={iframeKey} />;
+  return (
+    <PreviewIframe
+      srcDoc={strictDrawerSandbox ? withStrictDrawerShim(effectiveCode) : withShim(effectiveCode)}
+      source={effectiveCode}
+      fullscreen={fullscreen}
+      iframeKey={iframeKey}
+      strictSandbox={strictDrawerSandbox}
+    />
+  );
 }
 
 export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath = null, sessionId = null, projectHash = null, isStreaming = false }) {
