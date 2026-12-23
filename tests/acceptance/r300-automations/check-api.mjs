@@ -128,8 +128,8 @@ function untrustWorkspaceFiles(home, dirPath) {
   } catch { /* 忽略 */ }
 }
 
-function createGitRepo(name, { withCommit = true, extraBranch = null } = {}) {
-  const dir = realDir(path.join(WS_ROOT, `${name}-${crypto.randomBytes(3).toString('hex')}`));
+function createGitRepo(name, { withCommit = true, extraBranch = null, parentDir = WS_ROOT } = {}) {
+  const dir = realDir(path.join(parentDir, `${name}-${crypto.randomBytes(3).toString('hex')}`));
   const gitEnv = {
     PATH: process.env.PATH || '',
     HOME: '/nonexistent',
@@ -166,8 +166,16 @@ function createGitRepo(name, { withCommit = true, extraBranch = null } = {}) {
 function rawHttp({ port, method = 'GET', pathname = '/', headers = {}, rawBody = undefined, timeoutMs = 15_000 }) {
   return new Promise((resolve, reject) => {
     const reqHeaders = { Connection: 'close', ...headers };
-    if (rawBody !== undefined && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-type')) {
-      reqHeaders['Content-Type'] = 'application/json';
+    const hasHeader = (name) => Object.keys(reqHeaders).some((k) => k.toLowerCase() === name);
+    let bodyBuf = null;
+    if (rawBody !== undefined) {
+      bodyBuf = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(String(rawBody), 'utf8');
+      if (!hasHeader('content-type')) {
+        reqHeaders['Content-Type'] = 'application/json';
+      }
+      if (!hasHeader('content-length') && !hasHeader('transfer-encoding')) {
+        reqHeaders['Content-Length'] = String(bodyBuf.length);
+      }
     }
     const req = http.request(
       { host: '127.0.0.1', port, path: pathname, method, headers: reqHeaders, timeout: timeoutMs },
@@ -183,8 +191,11 @@ function rawHttp({ port, method = 'GET', pathname = '/', headers = {}, rawBody =
     );
     req.on('timeout', () => req.destroy(new Error(`HTTP ${method} ${pathname} 超时`)));
     req.on('error', reject);
-    if (rawBody !== undefined) req.write(rawBody);
-    req.end();
+    if (bodyBuf !== null) {
+      req.end(bodyBuf);
+    } else {
+      req.end();
+    }
   });
 }
 
@@ -1315,17 +1326,24 @@ async function main() {
 
       // ③b 低版本 CLI (< 2.1.341) 经主仓信任校验正常启动 worktree
       const oldSrv = new IsolatedServer('t16-oldcli', { fakeCliVersion: '2.1.318 (Claude Code)' });
+      const oldRepo = createGitRepo('t16-oldcli-repo', { withCommit: true, parentDir: path.join(oldSrv.home, 'workspaces') });
       await oldSrv.start();
       try {
-        const gTrust = await oldSrv.req('GET', `/api/workspace-trust?cwd=${encodeURIComponent(mainRepo.dir)}`);
-        assert.equal(gTrust.status, 200);
-        const pTrust = await oldSrv.req('POST', '/api/workspace-trust', { cwd: mainRepo.dir, expectRoot: gTrust.json.root });
-        assert.equal(pTrust.status, 200);
-        const oldTask = (await oldSrv.req('POST', '/api/automations', makeTaskPayload(mainRepo.dir, {
+        const gTrust = await oldSrv.req('GET', `/api/workspace-trust?cwd=${encodeURIComponent(oldRepo.dir)}`);
+        assert.equal(gTrust.status, 200, `GET /api/workspace-trust 应 200，实际 ${gTrust.status} ${gTrust.text.slice(0, 160)}`);
+        assert.equal(gTrust.json?.trusted, false, '新建仓库在授予信任前应为未信任状态');
+        const pTrust = await oldSrv.req('POST', '/api/workspace-trust', { cwd: oldRepo.dir, expectRoot: gTrust.json.root });
+        assert.equal(pTrust.status, 200, `POST /api/workspace-trust 应 200，实际 ${pTrust.status} ${pTrust.text.slice(0, 160)}`);
+        const oldCreate = await oldSrv.req('POST', '/api/automations', makeTaskPayload(oldRepo.dir, {
           name: '低版本WT', prompt: '[[r300:wt-clean:old]]', executionEnv: 'worktree',
-        }))).json.task;
-        const oldRun = await waitRunTerminal(oldSrv, (await oldSrv.req('POST', `/api/automations/${oldTask.id}/run`)).json.run.id);
+        }));
+        assert.equal(oldCreate.status, 201, `低版本环境创建 worktree 任务应 201，实际 ${oldCreate.status} ${oldCreate.text.slice(0, 160)}`);
+        const oldTask = oldCreate.json.task;
+        const oldTrig = await oldSrv.req('POST', `/api/automations/${oldTask.id}/run`);
+        assert.equal(oldTrig.status, 202, `低版本环境试跑 worktree 任务应 202，实际 ${oldTrig.status} ${oldTrig.text.slice(0, 160)}`);
+        const oldRun = await waitRunTerminal(oldSrv, oldTrig.json.run.id);
         assert.equal(oldRun.status, 'succeeded', '低版本环境下经主仓信任校验应成功启动 worktree 任务');
+        assert.notEqual(oldRun.effectiveCwd, oldRepo.dir, '低版本 worktree 实际执行目录应独立于主仓库');
       } finally {
         await oldSrv.stop();
       }

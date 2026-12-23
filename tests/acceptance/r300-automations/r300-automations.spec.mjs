@@ -367,7 +367,25 @@ test.describe('r300-automations 前端 WebKit 黑盒验收', () => {
     const railAside = page.locator('[data-cgui="sidebar"], aside').first();
     const asideBox = await railAside.boundingBox();
     const rBadgeBox = await railBadge.boundingBox();
-    expect(asideBox.width, `44px 收起轨不应被 99+ 角标撑破，实际宽 ${asideBox.width}px`).toBeLessThanOrEqual(52);
+    expect(asideBox && rBadgeBox, '44px 收起轨与 99+ 角标均应具可见尺寸').toBeTruthy();
+    const railMetric = await railAside.evaluate((el) => {
+      let zoom = 1;
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        const raw = String(getComputedStyle(cur).zoom || '').trim();
+        const parsed = raw.endsWith('%') ? parseFloat(raw) / 100 : parseFloat(raw);
+        if (Number.isFinite(parsed) && parsed > 0) zoom *= parsed;
+        cur = cur.parentElement;
+      }
+      zoom = zoom || 1;
+      const r = el.getBoundingClientRect();
+      return { zoom, layoutWidth: el.offsetWidth || (r.width / zoom), visualWidth: r.width };
+    });
+    const asideLayoutWidth = asideBox.width / railMetric.zoom;
+    expect(
+      asideLayoutWidth,
+      `44px 收起轨不应被 99+ 角标撑破，实际布局宽 ${asideLayoutWidth.toFixed(2)}px（offsetWidth=${railMetric.layoutWidth.toFixed(2)}px，视觉宽 ${asideBox.width.toFixed(2)}px，zoom=${railMetric.zoom}）`,
+    ).toBeLessThanOrEqual(52);
     expect(rBadgeBox.x, '收起轨 99+ 角标左缘不得溢出轨边界').toBeGreaterThanOrEqual(asideBox.x - 1);
     expect(rBadgeBox.x + rBadgeBox.width, '收起轨 99+ 角标右缘不得溢出轨边界').toBeLessThanOrEqual(asideBox.x + asideBox.width + 1);
 
