@@ -43,6 +43,7 @@ import { validateManifest, validateT2Script, ICON_SEMANTIC_NAMES } from '../../s
   assert.ok(p.includes('首页（新建会话页）与图标表意规范'), 'r301: 包含首页与图标表意规范段落');
   assert.ok(p.includes('简洁首页') && p.includes('热力图'), 'r301: 注明兼顾标准首页热力图与简洁首页形态');
   assert.ok(p.includes('一眼就能看出用途') && p.includes('严禁使用 emoji 充当 UI 图标'), 'r301: 注明每个图标与元素须一眼表意且禁 emoji');
+  assert.ok(p.includes('迷你小游戏') && p.includes('document.hidden'), 'r301: 注明支持动画、小游戏等创意元素及省电/卸载护栏');
 }
 
 // t2 内置示例:T1 两套 manifest 过服务端校验器(files 空集,纯变量);T2 示例过静态校验
