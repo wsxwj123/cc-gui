@@ -2,11 +2,13 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import {
   MIN_PANEL_WIDTH,
   MAX_PANEL_WIDTH,
+  DEFAULT_RIGHT_PANEL_WIDTH,
+  MIN_OVERLAY_W,
+  OVERLAY_GUTTER_PX,
   computeLayoutBudget,
-  getDefaultPanelWidth,
   clampPanelWidth,
-  readPanelWidths,
-  writePanelWidths,
+  readUnifiedRightPanelWidth,
+  writeUnifiedRightPanelWidth,
 } from '../utils/layoutBudget.js';
 
 function sameBudget(a, b) {
@@ -31,11 +33,11 @@ function sameBudget(a, b) {
 }
 
 /**
- * r275: 窄窗无损退让、扩大主区互斥与按面板 ID 记忆宽 Hook。
+ * r275 / r286: 窄窗无损退让、扩大主区互斥与全局统一右侧面板宽 Hook。
  * - ResizeObserver 严格挂载在 SplitMain 与 RightPanel 的共同父容器 stageRef 上，
  *   切断停靠/浮动切换反向影响观察宽的震荡闭环；
  * - 回调内执行 width<=0 || height<=0 早退 + requestAnimationFrame 合帧 + 输出浅比较防无谓 setState；
- * - 拖动右面板仅在拖动期间更新实时宽状态，pointerup/mouseup 才落盘 localStorage。
+ * - 13 个右侧面板共用单一 rightWidth，拖动期间直写 DOM，pointerup/mouseup 才落盘 localStorage。
  */
 export function useLayoutBudget({
   stageRef,
@@ -48,18 +50,16 @@ export function useLayoutBudget({
   activeTabIndex = 0,
   recentPaneOrder = [],
 }) {
-  const [panelWidths, setPanelWidths] = useState(() => readPanelWidths());
-  const panelWidthsRef = useRef(panelWidths);
-  panelWidthsRef.current = panelWidths;
+  const [rightWidth, setRightWidth] = useState(() => readUnifiedRightPanelWidth());
+  const rightWidthRef = useRef(rightWidth);
+  rightWidthRef.current = rightWidth;
 
   const rightPanelIdRef = useRef(rightPanelId);
   rightPanelIdRef.current = rightPanelId;
 
-  const rightWidth = rightPanelId
-    ? clampPanelWidth(panelWidths[rightPanelId], getDefaultPanelWidth(rightPanelId))
-    : getDefaultPanelWidth(null);
-
   const [stageWidth, setStageWidth] = useState(0);
+  const stageWidthRef = useRef(stageWidth);
+  stageWidthRef.current = stageWidth;
 
   useLayoutEffect(() => {
     if (!enabled) {
@@ -128,6 +128,8 @@ export function useLayoutBudget({
     activeTabIndex,
     recentPaneOrder,
   }));
+  const budgetRef = useRef(budget);
+  budgetRef.current = budget;
 
   useLayoutEffect(() => {
     setBudget((prev) => {
@@ -180,14 +182,31 @@ export function useLayoutBudget({
     activeDragCleanupRef.current?.();
 
     const startX = e.clientX;
-    const startW = clampPanelWidth(panelWidthsRef.current[id], getDefaultPanelWidth(id));
+    const shellEl = rightShellRef?.current || null;
+    const curBudget = budgetRef.current;
+    const isOverlay = Boolean(curBudget?.rightOverlay);
+    const stageW = stageWidthRef.current > 0
+      ? stageWidthRef.current
+      : Math.round(stageRef?.current?.clientWidth || 0);
+    const stageCap = stageW > 0
+      ? Math.max(MIN_OVERLAY_W, stageW - OVERLAY_GUTTER_PX)
+      : MAX_PANEL_WIDTH;
+    const maxDragW = Math.min(MAX_PANEL_WIDTH, stageCap);
+
+    const overlayRenderedW = shellEl && shellEl.offsetWidth > 0
+      ? Math.round(shellEl.offsetWidth)
+      : curBudget?.rightRenderWidth;
+    const startW = isOverlay
+      ? Math.max(MIN_PANEL_WIDTH, Math.min(maxDragW, clampPanelWidth(overlayRenderedW, rightWidthRef.current)))
+      : clampPanelWidth(rightWidthRef.current, DEFAULT_RIGHT_PANEL_WIDTH);
+
     let zoom = 1;
     try {
       const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom'));
       if (Number.isFinite(z) && z > 0.2) zoom = z;
     } catch {}
-    const shellEl = rightShellRef?.current || null;
     let latestW = startW;
+    let moved = false;
     let rafId = 0;
 
     document.documentElement.setAttribute('data-cgui-resizing', '1');
@@ -199,19 +218,19 @@ export function useLayoutBudget({
       if (shellEl) {
         shellEl.style.width = `${latestW}px`;
       } else {
-        setPanelWidths((prev) => {
-          if (prev[id] === latestW) return prev;
-          const next = Object.assign(Object.create(null), prev, { [id]: latestW });
-          panelWidthsRef.current = next;
-          return next;
+        setRightWidth((prev) => {
+          if (prev === latestW) return prev;
+          rightWidthRef.current = latestW;
+          return latestW;
         });
       }
     };
 
     const onMove = (ev) => {
       const delta = (ev.clientX - startX) / zoom;
-      const nextW = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(startW - delta)));
+      const nextW = Math.max(MIN_PANEL_WIDTH, Math.min(maxDragW, Math.round(startW - delta)));
       if (nextW === latestW) return;
+      moved = true;
       latestW = nextW;
       if (!rafId) rafId = requestAnimationFrame(flushFrame);
     };
@@ -246,11 +265,12 @@ export function useLayoutBudget({
       if (finished) return;
       finished = true;
       cleanupListeners(false);
-      if (shellEl) shellEl.style.width = `${latestW}px`;
-      const toPersist = Object.assign(Object.create(null), panelWidthsRef.current, { [id]: latestW });
-      const saved = writePanelWidths(toPersist);
-      panelWidthsRef.current = saved;
-      setPanelWidths(saved);
+      if (!moved && latestW === startW) return;
+      const commitW = Math.min(latestW, maxDragW);
+      if (shellEl) shellEl.style.width = `${commitW}px`;
+      const saved = writeUnifiedRightPanelWidth(commitW);
+      rightWidthRef.current = saved;
+      setRightWidth(saved);
     };
 
     activeDragCleanupRef.current = abortCleanup;
@@ -258,16 +278,14 @@ export function useLayoutBudget({
     document.addEventListener('mouseup', onUp);
     document.addEventListener('pointerup', onUp);
     window.addEventListener('blur', onUp);
-  }, [rightShellRef]);
+  }, [rightShellRef, stageRef]);
 
   const resetRightPanelWidth = useCallback(() => {
     const id = rightPanelIdRef.current;
     if (!id) return;
-    const defW = getDefaultPanelWidth(id);
-    const next = Object.assign(Object.create(null), panelWidthsRef.current, { [id]: defW });
-    const saved = writePanelWidths(next);
-    panelWidthsRef.current = saved;
-    setPanelWidths(saved);
+    const saved = writeUnifiedRightPanelWidth(DEFAULT_RIGHT_PANEL_WIDTH);
+    rightWidthRef.current = saved;
+    setRightWidth(saved);
   }, []);
 
   return {

@@ -2034,6 +2034,25 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   width: 2px;
   left: 2.5px;
 }
+/* r286: 浮动覆盖态左侧边缘调宽分隔条（位于 right-panel-shell 内部左缘，承担唯一 1px 视觉线，不叠双线） */
+.cgui-resizer.cgui-resizer-overlay {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  margin-left: 0;
+  margin-right: 0;
+  z-index: 35;
+}
+.cgui-resizer.cgui-resizer-overlay::after {
+  left: 0;
+}
+.cgui-resizer.cgui-resizer-overlay:hover::after,
+.cgui-resizer.cgui-resizer-overlay.dragging::after {
+  left: 0;
+  width: 2px;
+}
 .cgui-resizer-y {
   height: 7px;
   margin-top: -3px;
