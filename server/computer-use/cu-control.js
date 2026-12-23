@@ -16,7 +16,9 @@ import { GRANT_FORBIDDEN_MESSAGE, normalizeAppId, normalizeAppIdForGrant, sameAp
 import { forbiddenAppReason, forbiddenGrantMessage } from './forbidden-apps.js';
 import { grantTokenMatches } from './grant-token.js';
 import { getCuAccessService } from './cu-access.js';
-import { listInstalledApps, listInstalledAppsAsync, resolveWindowsApp } from './cu-apps.js';
+import {
+  appFromBundleDir, clearWindowsAppsCache, listInstalledApps, listInstalledAppsAsync, resolveWindowsApp,
+} from './cu-apps.js';
 import { parseValidPid } from './cu-runtime.js';
 import { probePermissions, fallbackHostApp, hostAppFromSource } from './cu-doctor.js';
 import { hasLegacyRegistration, migrateLegacyRegistration } from './cu-legacy-migration.js';
@@ -138,6 +140,7 @@ function restartFailureMessage(e) {
 export function grantsView(grants, { sessionGrants = [] } = {}, now = Date.now()) {
   const fg = effectiveForeground(grants, now);
   return {
+    allApps: Boolean(grants && grants.allApps && grants.allApps.granted === true),
     screenScope: Boolean(grants && grants.screenScope && grants.screenScope.granted === true),
     clipboard: Boolean(grants && grants.clipboard && grants.clipboard.granted === true),
     browserProfile: Boolean(grants && grants.browserProfile && grants.browserProfile.granted === true),
@@ -152,6 +155,43 @@ export function grantsView(grants, { sessionGrants = [] } = {}, now = Date.now()
     grantsPath: GRANTS_FILE,
   };
 }
+
+// Windows 原生选择程序对话框脚本(无用户输入拼接、零双引号、无 BOM UTF-8、TopMost 隐藏 owner 防沉底、.lnk 自动解析并释放 COM)。
+const WIN_PICK_APP_PS_SCRIPT = [
+  '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false);',
+  "$ErrorActionPreference = 'Stop';",
+  'Add-Type -AssemblyName System.Windows.Forms;',
+  '$owner = New-Object System.Windows.Forms.Form;',
+  '$owner.TopMost = $true;',
+  '$owner.ShowInTaskbar = $false;',
+  '$owner.Opacity = 0;',
+  '[void]$owner.Show(); [void]$owner.Activate();',
+  '$dlg = New-Object System.Windows.Forms.OpenFileDialog;',
+  "$dlg.Title = '选择要授权的桌面应用程序';",
+  "$dlg.Filter = '应用程序与快捷方式 (*.exe;*.lnk)|*.exe;*.lnk|所有文件 (*.*)|*.*';",
+  '$dlg.DereferenceLinks = $false;',
+  '$dlg.CheckFileExists = $true;',
+  '$dlg.Multiselect = $false;',
+  'try {',
+  '  $r = $dlg.ShowDialog($owner);',
+  '} finally {',
+  '  $owner.Close(); $owner.Dispose();',
+  '}',
+  "if ($r -ne [System.Windows.Forms.DialogResult]::OK) { exit 0 }",
+  '$sel = $dlg.FileName;',
+  "if ($sel -match '\\.lnk$') {",
+  '  $sh = $null; $sc = $null;',
+  '  try {',
+  '    $sh = New-Object -ComObject WScript.Shell;',
+  '    $sc = $sh.CreateShortcut($sel);',
+  '    if ($sc.TargetPath) { $sel = $sc.TargetPath }',
+  '  } finally {',
+  '    if ($sc) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sc) }',
+  '    if ($sh) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sh) }',
+  '  }',
+  '}',
+  'Write-Output $sel',
+].join(' ');
 
 /** 控制层工厂。options 均可省略;单测可注入 manager/probe/时钟/定时器/会话授权等。 */
 export function createComputerUseControl(options = {}) {
@@ -597,6 +637,11 @@ export function createComputerUseControl(options = {}) {
           if (pendingRestart === batch) pendingRestart = null;
           (async () => {
             try {
+              if (typeof opts.onRestart === 'function') {
+                await opts.onRestart({ reason: batch.reason });
+                settleRestart(batch, null, { ok: true, restarted: 1 });
+                return;
+              }
               const { manager: m, lockedByOther } = await lockInfo();
               if (lockedByOther) { settleRestart(batch, lockedError(lockedByOther)); return; }
               if (!m || typeof m.restartAll !== 'function') { settleRestart(batch, null, { ok: true, restarted: 0 }); return; }
@@ -644,6 +689,28 @@ export function createComputerUseControl(options = {}) {
     return { granted: false };
   }
 
+  function validateAppForGrant(rawId) {
+    const checked = normalizeAppIdForGrant(rawId, platform);
+    if (!checked.ok) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', checked.error);
+    let finalId = checked.id;
+    let winResolvedName = '';
+    // r250 安全修复(第 2 轮):Windows 应用授权(新增或更新)与申请链路同一解析:只接受存在且可解析的
+    // 盘符绝对路径,UNC/设备路径、`..`、控制符、不存在一律按参数错误拒绝;解析结果用于授权 id 与显示名。
+    if (platform === 'win32') {
+      const r = resolveWindowsApp(finalId, { fileExists: opts.fileExists, realpath: opts.realpath });
+      if (!r.ok) {
+        throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'Windows 应用只接受存在且可解析的盘符绝对路径。');
+      }
+      const postChecked = normalizeAppIdForGrant(r.app.id, 'win32');
+      if (!postChecked.ok) {
+        throw new CuControlError(400, 'CU_INVALID_ARGUMENT', postChecked.error);
+      }
+      finalId = postChecked.id;
+      winResolvedName = r.app.name;
+    }
+    return { id: finalId, winResolvedName };
+  }
+
   /** POST /computer-use/grants:参数校验(400)→ 凭证(403)→ 禁止名单(403)→ 串行写入 → 等重启完成。 */
   async function updateGrants(body, { credential = '' } = {}) {
     const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
@@ -651,22 +718,38 @@ export function createComputerUseControl(options = {}) {
     let appId = null;
     let winResolvedName = '';
     if (hasApp) {
-      const checked = normalizeAppIdForGrant(b.bundleId, platform);
-      if (!checked.ok) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', checked.error);
-      appId = checked.id;
-      // r250 安全修复(第 2 轮):Windows 应用授权(新增或更新)与申请链路同一解析:只接受存在且可解析的
-      // 盘符绝对路径,UNC/设备路径、`..`、控制符、不存在一律按参数错误拒绝;解析结果用于授权 id 与显示名。
-      if (platform === 'win32' && b.granted !== false) {
-        const r = resolveWindowsApp(appId, { fileExists: opts.fileExists, realpath: opts.realpath });
-        if (!r.ok) {
-          throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'Windows 应用只接受存在且可解析的盘符绝对路径。');
+      if (b.granted === false) {
+        const checked = normalizeAppIdForGrant(b.bundleId, platform);
+        if (!checked.ok) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', checked.error);
+        appId = checked.id;
+      } else {
+        const validated = validateAppForGrant(b.bundleId);
+        appId = validated.id;
+        winResolvedName = validated.winResolvedName;
+      }
+    }
+    const hasAppsBatch = b.apps !== undefined;
+    const batchApps = [];
+    if (hasAppsBatch) {
+      if (!Array.isArray(b.apps) || b.apps.length < 1 || b.apps.length > 200) {
+        throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'apps 必须是 1 到 200 项的数组。');
+      }
+      for (const item of b.apps) {
+        let rawId;
+        let rawName = '';
+        if (typeof item === 'string') {
+          rawId = item;
+        } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+          rawId = item.bundleId !== undefined ? item.bundleId : item.id;
+          if (typeof item.name === 'string') rawName = item.name;
+        } else {
+          throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'apps 中的每一项都必须是字符串或包含 bundleId 的对象。');
         }
-        const postChecked = normalizeAppIdForGrant(r.app.id, 'win32');
-        if (!postChecked.ok) {
-          throw new CuControlError(400, 'CU_INVALID_ARGUMENT', postChecked.error);
+        if (typeof rawId !== 'string') {
+          throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'apps 中的每一项都必须包含有效的 bundleId。');
         }
-        appId = postChecked.id;
-        winResolvedName = r.app.name;
+        const validated = validateAppForGrant(rawId);
+        batchApps.push({ id: validated.id, rawName, winResolvedName: validated.winResolvedName });
       }
     }
     if (hasApp && b.foreground !== undefined) {
@@ -675,7 +758,7 @@ export function createComputerUseControl(options = {}) {
     if (b.granted !== undefined && typeof b.granted !== 'boolean') {
       throw new CuControlError(400, 'CU_INVALID_ARGUMENT', 'granted 必须是布尔值。');
     }
-    for (const k of ['screenScope', 'clipboard', 'browserProfile']) {
+    for (const k of ['allApps', 'screenScope', 'clipboard', 'browserProfile']) {
       if (b[k] !== undefined && typeof b[k] !== 'boolean') {
         throw new CuControlError(400, 'CU_INVALID_ARGUMENT', `${k} 必须是布尔值。`);
       }
@@ -683,17 +766,18 @@ export function createComputerUseControl(options = {}) {
     const fg = parseForegroundField(b.foreground);
     const appGrant = hasApp && b.granted !== false;
     const appRevoke = hasApp && b.granted === false;
-    const hasAny = hasApp || b.screenScope !== undefined || b.clipboard !== undefined || b.browserProfile !== undefined || fg !== null;
+    const hasAny = hasApp || hasAppsBatch || b.allApps !== undefined || b.screenScope !== undefined
+      || b.clipboard !== undefined || b.browserProfile !== undefined || fg !== null;
     if (!hasAny) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', CU_ERROR_TEXT.NEEDS_FIELD);
 
-    const positive = appGrant || b.screenScope === true || b.clipboard === true || b.browserProfile === true
-      || (fg !== null && fg.granted === true);
+    const positive = appGrant || hasAppsBatch || b.allApps === true || b.screenScope === true
+      || b.clipboard === true || b.browserProfile === true || (fg !== null && fg.granted === true);
     const fgText = fg ? (fg.granted ? `yes:${fg.minutes}` : 'no') : '-';
     const audit = (outcome, cred) => {
       try {
-        console.warn('[cu-grants] %s %s credential=%s bundleId=%s screenScope=%s foreground=%s',
+        console.warn('[cu-grants] %s %s credential=%s bundleId=%s allApps=%s screenScope=%s foreground=%s',
           positive ? 'grant' : 'revoke', outcome, cred ? 'yes' : 'no',
-          auditValue(b.bundleId), auditValue(b.screenScope), fgText);
+          auditValue(b.bundleId), auditValue(b.allApps), auditValue(b.screenScope), fgText);
       } catch { /* 记日志失败不影响请求 */ }
     };
     let credOk = false;
@@ -711,12 +795,25 @@ export function createComputerUseControl(options = {}) {
         throw new CuControlError(403, 'CU_APP_FORBIDDEN', forbiddenGrantMessage(reason));
       }
     }
+    if (batchApps.length > 0) {
+      for (const item of batchApps) {
+        const reason = forbiddenAppReason(item.id, platform);
+        if (reason) {
+          audit('rejected:CU_APP_FORBIDDEN', credOk);
+          throw new CuControlError(403, 'CU_APP_FORBIDDEN', forbiddenGrantMessage(reason));
+        }
+      }
+    }
 
     const outcome = await enqueueMutation(async () => {
       const nowMs = now();
       const before = readGrants({ now: nowMs, platformName: platform });
       const next = {
         version: 2,
+        allApps: {
+          granted: before.allApps && before.allApps.granted === true,
+          grantedAt: before.allApps && before.allApps.granted === true ? (before.allApps.grantedAt ?? null) : null,
+        },
         screenScope: {
           granted: before.screenScope && before.screenScope.granted === true,
           grantedAt: before.screenScope && before.screenScope.granted === true ? (before.screenScope.grantedAt ?? null) : null,
@@ -745,20 +842,25 @@ export function createComputerUseControl(options = {}) {
       for (const [id, entry] of effectiveAppEntries(before, platform)) {
         next.apps[id] = { name: entry && entry.name ? entry.name : id, grantedAt: entry && entry.grantedAt ? entry.grantedAt : null };
       }
-      if (appGrant) {
-        let existingKey = Object.prototype.hasOwnProperty.call(next.apps, appId) ? appId : null;
+      const upsertGrantedApp = (id, rawNameInput, resolvedWinName) => {
+        let existingKey = Object.prototype.hasOwnProperty.call(next.apps, id) ? id : null;
         if (!existingKey) {
-          const want = normalizeAppId(appId, platform);
+          const want = normalizeAppId(id, platform);
           for (const [k] of effectiveAppEntries(next, platform)) {
             if (normalizeAppId(k, platform) === want) { existingKey = k; break; }
           }
         }
         const prevName = existingKey && next.apps[existingKey] ? next.apps[existingKey].name : '';
-        const rawName = typeof b.name === 'string' && b.name.trim() ? b.name.trim() : (prevName || winResolvedName || appId);
+        const rawName = typeof rawNameInput === 'string' && rawNameInput.trim()
+          ? rawNameInput.trim()
+          : (prevName || resolvedWinName || id);
         // r250 安全修复(第 3 轮复审建议):写入前与读取归一同一口径清洗(去控制/格式字符、折叠空白、200 字截断)。
-        const nameIn = sanitizeDisplayText(rawName) || appId;
-        if (existingKey && existingKey !== appId) delete next.apps[existingKey];
-        next.apps[appId] = { name: nameIn, grantedAt: isoOf(nowMs) };
+        const nameIn = sanitizeDisplayText(rawName) || id;
+        if (existingKey && existingKey !== id) delete next.apps[existingKey];
+        next.apps[id] = { name: nameIn, grantedAt: isoOf(nowMs) };
+      };
+      if (appGrant) {
+        upsertGrantedApp(appId, b.name, winResolvedName);
       } else if (appRevoke) {
         let hit = Object.prototype.hasOwnProperty.call(next.apps, appId) ? appId : null;
         if (!hit) {
@@ -769,12 +871,16 @@ export function createComputerUseControl(options = {}) {
         }
         if (hit) delete next.apps[hit];
       }
+      for (const item of batchApps) {
+        upsertGrantedApp(item.id, item.rawName, item.winResolvedName);
+      }
       const applyToggle = (key, val) => {
         if (val === undefined) return;
         const cur = next[key];
         if ((cur.granted === true) === (val === true)) return;
         next[key] = val === true ? { granted: true, grantedAt: isoOf(nowMs) } : { granted: false, grantedAt: null };
       };
+      applyToggle('allApps', b.allApps);
       applyToggle('screenScope', b.screenScope);
       applyToggle('clipboard', b.clipboard);
       applyToggle('browserProfile', b.browserProfile);
@@ -784,6 +890,7 @@ export function createComputerUseControl(options = {}) {
           : { granted: false, grantedAt: null, expiresAt: null };
       }
       const fingerprint = (g) => JSON.stringify({
+        all: g.allApps && g.allApps.granted === true,
         s: g.screenScope && g.screenScope.granted === true,
         c: g.clipboard && g.clipboard.granted === true,
         b: g.browserProfile && g.browserProfile.granted === true,
@@ -815,24 +922,26 @@ export function createComputerUseControl(options = {}) {
     return { ok: true, ...viewNow() };
   }
 
-  // ── 应用枚举、app-info、打开系统设置(旧接口行为不变)────────────────────
-  async function installedApps() {
+  // ── 应用枚举、原生选程序、app-info、打开系统设置────────────────────────
+  async function installedApps({ refresh = false } = {}) {
     try {
-      if (typeof opts.listApps === 'function') return await opts.listApps();
+      if (refresh === true && platform === 'win32') clearWindowsAppsCache();
+      if (typeof opts.listApps === 'function') return await opts.listApps({ refresh });
       return await listInstalledAppsAsync({
         platform,
         homedir: getHome,
         includePath: true,
+        noCache: refresh === true,
         fileExists: opts.fileExists,
         realpath: opts.realpath,
         execFile: opts.execFile,
       });
     } catch { return []; }
   }
-  async function listApps() {
+  async function listApps({ refresh = false } = {}) {
     const grants = readGrants({ now: now(), platformName: platform });
     const grantedIds = new Set(effectiveAppEntries(grants, platform).map(([id]) => normalizeAppId(id, platform)));
-    const installed = await installedApps();
+    const installed = await installedApps({ refresh });
     const byId = new Map();
     for (const entry of Array.isArray(installed) ? installed : []) {
       const id = entry && typeof entry.id === 'string' ? entry.id
@@ -848,6 +957,69 @@ export function createComputerUseControl(options = {}) {
     }
     const apps = [...byId.values()].sort((a, b) => (a.bundleId < b.bundleId ? -1 : a.bundleId > b.bundleId ? 1 : 0));
     return { ok: true, apps };
+  }
+
+  /** 原生选择程序对话框(Windows OpenFileDialog / macOS osascript),解析身份并经禁止名单校验。 */
+  async function pickApp() {
+    const runExec = typeof opts.execFile === 'function' ? opts.execFile : execFileAsync;
+    if (platform === 'win32') {
+      let rawOut = '';
+      try {
+        const res = await runExec(
+          powershellExePath(opts.env || process.env),
+          ['-NoProfile', '-Sta', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', WIN_PICK_APP_PS_SCRIPT],
+          { timeout: 120_000, encoding: 'utf8', windowsHide: true, maxBuffer: 1024 * 1024 },
+        );
+        rawOut = typeof res === 'string' ? res : (res && typeof res.stdout === 'string' ? res.stdout : '');
+      } catch (e) {
+        throw new CuControlError(500, 'CU_PICK_FAILED', `打开程序选择器失败：${errText(e)}`);
+      }
+      const selected = rawOut.replace(/^\uFEFF/, '').trim();
+      if (!selected) return { ok: true, cancelled: true };
+      const resolved = resolveWindowsApp(selected, { fileExists: opts.fileExists, realpath: opts.realpath });
+      if (!resolved.ok) {
+        throw new CuControlError(400, 'CU_INVALID_ARGUMENT', '所选文件不是有效的 Windows 应用程序（请选择 .exe 或指向 .exe 的快捷方式）。');
+      }
+      const checked = normalizeAppIdForGrant(resolved.app.id, 'win32');
+      if (!checked.ok) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', checked.error);
+      const reason = forbiddenAppReason(checked.id, 'win32');
+      if (reason) throw new CuControlError(403, 'CU_APP_FORBIDDEN', forbiddenGrantMessage(reason));
+      const cleanName = sanitizeDisplayText(resolved.app.name) || checked.id;
+      return { ok: true, cancelled: false, bundleId: checked.id, name: cleanName, path: checked.id };
+    }
+    if (platform === 'darwin') {
+      let rawOut = '';
+      try {
+        const res = await runExec(
+          'osascript',
+          [
+            '-e', 'tell me to activate',
+            '-e', 'POSIX path of (choose file of type {"com.apple.application-bundle"} with prompt "选择要授权的应用程序" default location POSIX file "/Applications")',
+          ],
+          { timeout: 120_000, encoding: 'utf8', maxBuffer: 1024 * 1024 },
+        );
+        rawOut = typeof res === 'string' ? res : (res && typeof res.stdout === 'string' ? res.stdout : '');
+      } catch (e) {
+        const msg = String((e && e.stderr) || (e && e.message) || e || '');
+        if (/(?:User canceled|cancelled|user gave up|-128)/i.test(msg)) {
+          return { ok: true, cancelled: true };
+        }
+        throw new CuControlError(500, 'CU_PICK_FAILED', `打开程序选择器失败：${msg}`);
+      }
+      const appPath = rawOut.trim().replace(/\/+$/, '');
+      if (!appPath) return { ok: true, cancelled: true };
+      const parsed = appFromBundleDir(appPath, { platform: 'darwin' });
+      if (!parsed || !parsed.id) {
+        throw new CuControlError(400, 'CU_INVALID_ARGUMENT', '无法从所选应用中读取应用标识（Info.plist）。');
+      }
+      const checked = normalizeAppIdForGrant(parsed.id, 'darwin');
+      if (!checked.ok) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', checked.error);
+      const reason = forbiddenAppReason(checked.id, 'darwin');
+      if (reason) throw new CuControlError(403, 'CU_APP_FORBIDDEN', forbiddenGrantMessage(reason));
+      const cleanName = sanitizeDisplayText(parsed.name) || checked.id;
+      return { ok: true, cancelled: false, bundleId: checked.id, name: cleanName, path: appPath };
+    }
+    throw new CuControlError(501, 'CU_UNSUPPORTED_PLATFORM', '当前系统不支持原生程序选择器，请手动填写应用标识。');
   }
   async function appInfo(bundleId) {
     // r250 安全修复(第 2 轮):Windows 分支先经 resolveWindowsApp 校验与解析(拒绝 UNC/设备/相对/`..`/控制符/不存在),
@@ -960,7 +1132,7 @@ export function createComputerUseControl(options = {}) {
 
   return {
     start, status, enable, doctor, restartAll, runtime,
-    getGrants, getState, updateGrants, listApps, appInfo, openSettings,
+    getGrants, getState, updateGrants, listApps, pickApp, appInfo, openSettings,
     refreshPermissions, scheduleForegroundTimerFromDisk, onForegroundTimer, clearForegroundTimer,
     getManager, ensureDriver,
   };

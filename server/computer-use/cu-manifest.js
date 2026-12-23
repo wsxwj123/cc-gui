@@ -60,19 +60,25 @@ function renderBlockList(lines, indent, key, items, itemMapper = (v) => yamlScal
   }
 }
 
-function collectApps({ grants, sessionApps, platformName }) {
+function collectApps({ grants, sessionApps, allInstalledApps, platformName }) {
   const candidates = [];
   const grantsApps = grants && typeof grants === 'object' && grants.apps && typeof grants.apps === 'object'
     ? grants.apps : {};
   for (const [id, entry] of Object.entries(grantsApps)) {
     candidates.push(typeof entry?.name === 'string' ? { id, name: entry.name } : { id });
   }
-  for (const item of Array.isArray(sessionApps) ? sessionApps : []) {
-    if (typeof item === 'string') candidates.push({ id: item });
-    else if (item && typeof item === 'object') {
-      const id = item.id ?? item.bundleId ?? item.appId;
-      if (typeof id === 'string') candidates.push({ id, name: item.name });
+  const pushList = (list) => {
+    for (const item of Array.isArray(list) ? list : []) {
+      if (typeof item === 'string') candidates.push({ id: item });
+      else if (item && typeof item === 'object') {
+        const id = item.id ?? item.bundleId ?? item.appId;
+        if (typeof id === 'string') candidates.push({ id, name: item.name });
+      }
     }
+  };
+  pushList(sessionApps);
+  if (grants && typeof grants === 'object' && grants.allApps && grants.allApps.granted === true) {
+    pushList(allInstalledApps);
   }
   const seen = new Set();
   const apps = [];
@@ -110,6 +116,7 @@ function pickBoolean(explicit, fallback) {
 export function buildManifest({
   grants = null,
   sessionApps = [],
+  allInstalledApps = [],
   screenScope = undefined,
   clipboard = undefined,
   browserProfile = undefined,
@@ -123,7 +130,7 @@ export function buildManifest({
   const effectiveClipboard = pickBoolean(clipboard, g.clipboard && g.clipboard.granted === true) || sessionClipboard === true;
   const effectiveBrowser = pickBoolean(browserProfile, g.browserProfile && g.browserProfile.granted === true)
     || sessionBrowserProfile === true;
-  const apps = collectApps({ grants: g, sessionApps, platformName });
+  const apps = collectApps({ grants: g, sessionApps, allInstalledApps, platformName });
   const appEntries = apps.map((id) => (platformName === 'win32'
     ? { executable: id, launch: true, windows: 'all', terminate: 'driver_launched' }
     : { bundle_id: id, launch: true, windows: 'all', terminate: 'driver_launched' }));

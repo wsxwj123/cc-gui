@@ -300,6 +300,7 @@ export function createCuAccessService(provided = {}) {
     try { fg = effectiveForeground(eff, deps.now()); } catch { fg = { granted: false, expiresAt: null }; }
     return {
       apps,
+      allApps: Boolean(eff.allApps && eff.allApps.granted === true),
       clipboard: Boolean(eff.clipboard && eff.clipboard.granted === true) || sessionClipboard,
       browserProfile: Boolean(eff.browserProfile && eff.browserProfile.granted === true) || sessionBrowser,
       screenScope: Boolean(eff.screenScope && eff.screenScope.granted === true),
@@ -417,6 +418,10 @@ export function createCuAccessService(provided = {}) {
       if (always) { alreadyItems.push({ kind: 'app', id: app.id, name: always.name || app.name, scope: 'always' }); continue; }
       const sessIt = sessionAppItem(sessionId, app.id);
       if (sessIt) { alreadyItems.push({ kind: 'app', id: app.id, name: sessIt.name || app.name, scope: 'session' }); continue; }
+      if (grants.allApps && grants.allApps.granted === true) {
+        alreadyItems.push({ kind: 'app', id: app.id, name: app.name, scope: 'always' });
+        continue;
+      }
       pendingItems.push({ kind: 'app', id: app.id, name: app.name });
       cardItems.push({ kind: 'app', id: app.id, name: app.name, forbidden: null });
     }

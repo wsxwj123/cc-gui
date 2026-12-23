@@ -46,6 +46,7 @@ function toggleField(raw) {
 export function emptyGrants() {
   return {
     version: 2,
+    allApps: { granted: false, grantedAt: null },
     screenScope: { granted: false, grantedAt: null },
     clipboard: { granted: false, grantedAt: null },
     browserProfile: { granted: false, grantedAt: null },
@@ -55,7 +56,7 @@ export function emptyGrants() {
 }
 
 /**
- * 规范化 v2 授权对象(读取与写入共用)。字段顺序固定:version, screenScope, clipboard, browserProfile,
+ * 规范化 v2 授权对象(读取与写入共用)。字段顺序固定:version, allApps, screenScope, clipboard, browserProfile,
  * foreground, apps。应用键按 normalizeAppIdForGrant 校验(保留名/逗号/控制符/平台字符集),丢弃非法键;
  * 命中 forbiddenAppReason 的禁止项一律剔除(与 migrateV1Grants 同口径);应用条目只保留 { name, grantedAt }
  * (每应用 foreground 等旧字段丢弃);name 截到上限。不按时间清前台,到期判定交给
@@ -64,6 +65,7 @@ export function emptyGrants() {
 export function normalizeGrants(raw, platformName = process.platform) {
   const out = emptyGrants();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  out.allApps = toggleField(raw.allApps);
   out.screenScope = toggleField(raw.screenScope);
   out.clipboard = toggleField(raw.clipboard);
   out.browserProfile = toggleField(raw.browserProfile);
@@ -390,6 +392,10 @@ export function effectiveGrants(grants, platformName = process.platform) {
 export function effectiveAppEntries(grants, platformName = process.platform) {
   const apps = effectiveGrants(grants, platformName).apps;
   return Object.entries(apps);
+}
+
+export function allAppsGranted(grants) {
+  return Boolean(grants && grants.allApps && grants.allApps.granted === true);
 }
 
 export function screenScopeGranted(grants) {

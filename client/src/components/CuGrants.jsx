@@ -46,6 +46,13 @@ const CLIP_LABEL = '允许读写剪贴板';
 const CLIP_CONFIRM = '开启后，AI 可在所有会话里读取和改写剪贴板，剪贴板里可能有密码等敏感内容。';
 const BROWSER_LABEL = '允许使用已登录的浏览器';
 const BROWSER_CONFIRM = '开启后，AI 可接管你已登录的 Chrome、Edge 等浏览器，并带着其中的登录状态访问任意网站。';
+const BROWSER_WIN_HINT = 'Windows 上接管已登录浏览器时，浏览器自身窗口仍可能弹出前台；如不想被打断，关闭此项改用独立隔离浏览器。';
+const ALL_APPS_LABEL = '允许全部普通桌面应用';
+const ALL_APPS_HINT = '开启后无需逐个添加常见桌面应用；终端、CC-GUI、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护。';
+const ALL_APPS_CONFIRM = '开启后，AI 可直接操控电脑上所有普通桌面应用，无需逐个添加授权。终端、CC-GUI 自身、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护，永不可被操控。随时可关闭。';
+const QUICK_SETUP_BTN = '一键配置';
+const QUICK_SETUP_APPLY = '一键开启所选权限';
+const PICK_APP_BTN = '从电脑选择程序…';
 const SESSION_BADGE_PREFIX = '只这个会话 · ';
 
 // ── 文案按"应用身份"切:macOS 是 bundleId,Windows 是 exe 绝对路径 ──────────
@@ -72,6 +79,7 @@ const byBundleId = (a, b) => (a.bundleId < b.bundleId ? -1 : a.bundleId > b.bund
 function normView(d) {
   const fg = d.foreground && typeof d.foreground === 'object' ? d.foreground : {};
   return {
+    allApps: d.allApps === true,
     screenScope: d.screenScope === true,
     clipboard: d.clipboard === true,
     browserProfile: d.browserProfile === true,
@@ -84,15 +92,28 @@ function normView(d) {
   };
 }
 
+const EMPTY_QUICK_OPTS = {
+  allApps: false,
+  screenScope: false,
+  foreground: false,
+  clipboard: false,
+  browserProfile: false,
+};
+
 export function CuGrants({ appIdKind = 'bundleId' }) {
   const W = WORDS[appIdKind] || WORDS.bundleId;
   const [grants, setGrants] = useState(null);   // 服务端真值(normView)
   const [grantErr, setGrantErr] = useState('');
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [quickOpts, setQuickOpts] = useState(EMPTY_QUICK_OPTS);
   const [open, setOpen] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
   const [apps, setApps] = useState(null);
   const [phase, setPhase] = useState('idle');   // idle | loading | ok | unavailable | error
   const [appsErr, setAppsErr] = useState('');
   const [filter, setFilter] = useState('');
+  const [selectedApps, setSelectedApps] = useState({});
+  const [picking, setPicking] = useState(false);
   const [writing, setWriting] = useState('');
   const [rowErr, setRowErr] = useState(null);   // { scope, message }
   const [manualId, setManualId] = useState('');
@@ -121,10 +142,11 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   };
   useEffect(() => { loadGrants(); }, []);
 
-  const loadApps = async () => {
+  const loadApps = async ({ refresh = false } = {}) => {
     setPhase('loading'); setAppsErr('');
     try {
-      const r = await fetch('/api/computer-use/apps');
+      const url = refresh ? '/api/computer-use/apps?refresh=1' : '/api/computer-use/apps';
+      const r = await fetch(url);
       const d = await r.json().catch(() => null);
       if (!d) throw new Error(`HTTP ${r.status}`);
       if (d.code === 'CU_RUNTIME_UNAVAILABLE') { setApps(null); setPhase('unavailable'); return; }
@@ -138,10 +160,12 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
 
   const postGrant = async (payload, scope) => {
     if (writing) return false;
-    // 扩权(授权应用 / 开启主屏范围 / 剪贴板 / 浏览器 / 前台开关)需要 WS 下发的面板凭证;撤销不需要。
-    const positive = payload.screenScope === true || payload.clipboard === true || payload.browserProfile === true
+    // 扩权(允许全部普通应用 / 批量应用 / 授权应用 / 开启主屏范围 / 剪贴板 / 浏览器 / 前台开关)需要 WS 下发的面板凭证;撤销不需要。
+    const positive = payload.allApps === true || payload.screenScope === true || payload.clipboard === true
+      || payload.browserProfile === true
       || (payload.foreground && payload.foreground.granted === true)
-      || (payload.bundleId && payload.granted !== false);
+      || (payload.bundleId && payload.granted !== false)
+      || (Array.isArray(payload.apps) && payload.apps.length > 0);
     const token = getCuGrantToken();
     if (positive && !token) {
       setRowErr({ scope, message: NOT_CONNECTED }); setHint('');
@@ -209,6 +233,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
       .filter((a) => !q || a.name.toLowerCase().includes(q) || a.bundleId.toLowerCase().includes(q))
       .sort(byBundleId)
     : [];
+  const allAppsOn = grants?.allApps === true;
   const scopeOn = grants?.screenScope === true;
   const clipboardOn = grants?.clipboard === true;
   const browserOn = grants?.browserProfile === true;
@@ -216,11 +241,106 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   const fgOn = grants?.foreground?.granted === true && Number.isFinite(fgExpiresMs) && fgExpiresMs > nowTick;
   const fgMins = fgOn ? Math.max(1, Math.round((fgExpiresMs - nowTick) / 60_000)) : 0;
   const fgLabel = fgOn ? FG_REMAIN(fgMins) : FG_LABEL;
+  const selectedPending = Object.entries(selectedApps).filter(([id]) => !grantedIds.has(id));
+  const quickSelectedCount = Object.values(quickOpts).filter(Boolean).length;
 
   const toggleAdd = () => {
     const next = !open;
     setOpen(next);
-    if (next && phase === 'idle') loadApps();
+    if (next && phase === 'idle') loadApps({ refresh: false });
+  };
+
+  const toggleQuickSetup = () => {
+    const next = !quickOpen;
+    setQuickOpen(next);
+    if (next) setQuickOpts(EMPTY_QUICK_OPTS);
+  };
+
+  const applyQuickSetup = async () => {
+    if (writing || quickSelectedCount === 0) return;
+    const payload = {};
+    const labels = [];
+    if (quickOpts.allApps) {
+      payload.allApps = true;
+      labels.push('允许全部普通桌面应用（终端、CC-GUI、系统设置、脚本自动化与密码管理器仍受禁止名单硬保护）');
+    }
+    if (quickOpts.screenScope) {
+      payload.screenScope = true;
+      labels.push(SCOPE_TITLE);
+    }
+    if (quickOpts.foreground) {
+      payload.foreground = { granted: true, minutes: FG_MINUTES };
+      labels.push(`${FG_LABEL}（${FG_MINUTES} 分钟后自动关闭）`);
+    }
+    if (quickOpts.clipboard) {
+      payload.clipboard = true;
+      labels.push(CLIP_LABEL);
+    }
+    if (quickOpts.browserProfile) {
+      payload.browserProfile = true;
+      labels.push(BROWSER_LABEL);
+    }
+    const msg = `即将一次性开启以下权限：\n· ${labels.join('\n· ')}\n\n终端、CC-GUI 自身、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护，永不可被操控。随时可逐项关闭。`;
+    const ok = await confirmDialog(msg, { danger: true, confirmText: '确认开启', testId: 'cu-quick-setup-confirm' });
+    if (!ok) return;
+    const saved = await postGrant(payload, 'quick');
+    if (saved) {
+      setQuickOpen(false);
+      setQuickOpts(EMPTY_QUICK_OPTS);
+    }
+  };
+
+  // 允许全部普通桌面应用:开启前弹确认框;关闭直接撤销,不加摩擦。
+  const toggleAllApps = async () => {
+    if (writing) return;
+    if (allAppsOn) { await postGrant({ allApps: false }, 'allApps'); return; }
+    const ok = await confirmDialog(ALL_APPS_CONFIRM, { danger: true, confirmText: '开启', testId: 'cu-all-apps-confirm' });
+    if (!ok) return;
+    await postGrant({ allApps: true }, 'allApps');
+  };
+
+  const pickAppFromOs = async () => {
+    if (writing || picking) return;
+    const token = getCuGrantToken();
+    if (!token) {
+      setRowErr({ scope: 'apps', message: NOT_CONNECTED });
+      setHint('');
+      return;
+    }
+    setPicking(true);
+    setRowErr(null);
+    setHint('');
+    try {
+      const headers = { 'Content-Type': 'application/json', 'X-CGUI-Grant-Token': token };
+      const r = await fetch('/api/computer-use/pick-app', { method: 'POST', headers });
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d || d.ok === false) {
+        const msg = d?.error || `HTTP ${r.status}`;
+        throw new Error(d?.code === 'CU_GRANT_FORBIDDEN' ? `${msg}${HINT_TOKEN_STALE}` : msg);
+      }
+      if (d.cancelled || !d.bundleId) return;
+      await postGrant({ bundleId: d.bundleId, name: d.name || d.bundleId, granted: true }, 'apps');
+    } catch (e) {
+      setRowErr({ scope: 'apps', message: `选择程序失败：${e.message}` });
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const toggleSelectApp = (app, checked) => {
+    setSelectedApps((prev) => {
+      const next = { ...prev };
+      if (checked) next[app.bundleId] = app.name || app.bundleId;
+      else delete next[app.bundleId];
+      return next;
+    });
+  };
+
+  const batchGrantApps = async () => {
+    if (writing || selectedPending.length === 0) return;
+    const payload = { apps: selectedPending.map(([bundleId, name]) => ({ bundleId, name })) };
+    const ok = await postGrant(payload, 'apps');
+    if (ok) setSelectedApps({});
   };
 
   // 前台整体开关:开启需确认框(默认 60 分钟);关闭直接撤销,不加摩擦。
@@ -280,18 +400,87 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
 
   return (
     <div data-testid="cu-grants" className="mt-2 pt-2 border-t border-canvas-deep">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-1.5">
         <div data-testid="cu-grants-title" className="text-[11.5px] text-ink font-body font-medium">{TITLE}</div>
-        <button type="button" data-testid="cu-grant-add" aria-expanded={open} onClick={toggleAdd} disabled={!!writing}
-          className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50">
-          {ADD}
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button type="button" data-testid="cu-quick-setup-btn" aria-expanded={quickOpen} onClick={toggleQuickSetup}
+            disabled={!!writing || !grants}
+            className="px-2 py-1 rounded-md text-[10px] bg-accent/10 text-accent hover:bg-accent/20 border border-accent/30 font-body font-medium transition-colors disabled:opacity-50">
+            {QUICK_SETUP_BTN}
+          </button>
+          <button type="button" data-testid="cu-grant-add" aria-expanded={open} onClick={toggleAdd} disabled={!!writing}
+            className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50">
+            {ADD}
+          </button>
+        </div>
       </div>
       <div data-testid="cu-grants-desc" className="text-[10.5px] text-ink-faint font-body leading-snug mt-0.5">{W.desc}</div>
 
+      {quickOpen && (
+        <div data-testid="cu-quick-setup-panel" className="mt-2 p-2.5 rounded-lg bg-canvas border border-canvas-deep space-y-1.5">
+          <div className="text-[11px] text-ink font-body font-medium">勾选需要的常用权限，一次确认即可生效</div>
+          <label className="flex items-start gap-2 text-[10.5px] text-ink font-body cursor-pointer">
+            <input type="checkbox" data-testid="cu-quick-opt-allApps" checked={quickOpts.allApps}
+              onChange={(e) => setQuickOpts((prev) => ({ ...prev, allApps: e.target.checked }))}
+              className="mt-0.5 shrink-0 accent-accent" />
+            <span>{ALL_APPS_LABEL}（终端、CC-GUI、系统设置与密码管理器仍受禁止名单硬保护）</span>
+          </label>
+          <label className="flex items-start gap-2 text-[10.5px] text-ink font-body cursor-pointer">
+            <input type="checkbox" data-testid="cu-quick-opt-screenScope" checked={quickOpts.screenScope}
+              onChange={(e) => setQuickOpts((prev) => ({ ...prev, screenScope: e.target.checked }))}
+              className="mt-0.5 shrink-0 accent-accent" />
+            <span>{SCOPE_TITLE}</span>
+          </label>
+          <label className="flex items-start gap-2 text-[10.5px] text-ink font-body cursor-pointer">
+            <input type="checkbox" data-testid="cu-quick-opt-foreground" checked={quickOpts.foreground}
+              onChange={(e) => setQuickOpts((prev) => ({ ...prev, foreground: e.target.checked }))}
+              className="mt-0.5 shrink-0 accent-accent" />
+            <span>{FG_LABEL}（{FG_MINUTES} 分钟自动关闭）</span>
+          </label>
+          <label className="flex items-start gap-2 text-[10.5px] text-ink font-body cursor-pointer">
+            <input type="checkbox" data-testid="cu-quick-opt-clipboard" checked={quickOpts.clipboard}
+              onChange={(e) => setQuickOpts((prev) => ({ ...prev, clipboard: e.target.checked }))}
+              className="mt-0.5 shrink-0 accent-accent" />
+            <span>{CLIP_LABEL}</span>
+          </label>
+          <label className="flex items-start gap-2 text-[10.5px] text-ink font-body cursor-pointer">
+            <input type="checkbox" data-testid="cu-quick-opt-browserProfile" checked={quickOpts.browserProfile}
+              onChange={(e) => setQuickOpts((prev) => ({ ...prev, browserProfile: e.target.checked }))}
+              className="mt-0.5 shrink-0 accent-accent" />
+            <span>{BROWSER_LABEL}</span>
+          </label>
+          <div className="flex items-center gap-2 pt-1">
+            <button type="button" data-testid="cu-quick-setup-apply" onClick={applyQuickSetup}
+              disabled={!!writing || quickSelectedCount === 0}
+              className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[10.5px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50">
+              {QUICK_SETUP_APPLY}
+            </button>
+            <button type="button" onClick={() => setQuickOpen(false)} disabled={!!writing}
+              className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas-deep/40 font-body transition-colors disabled:opacity-50">
+              取消
+            </button>
+          </div>
+          {rowError('quick')}
+        </div>
+      )}
+
       {grantErr && <div data-testid="cu-grants-error" className="text-[10.5px] text-error font-body leading-snug mt-1.5">{grantErr}</div>}
 
-      {/* 顶部整体开关:前台操控(限时,按 expiresAt 实算还剩 N 分钟)、剪贴板、浏览器 */}
+      {/* 顶部整体开关:允许全部普通桌面应用、前台操控(限时,按 expiresAt 实算还剩 N 分钟)、剪贴板、浏览器 */}
+      <div className="mt-2">
+        <div className="flex items-start gap-2">
+          <button type="button" data-testid="cu-all-apps-toggle" role="switch" aria-checked={allAppsOn}
+            onClick={toggleAllApps} disabled={!!writing || !grants} className={switchCls(allAppsOn)}>
+            <span className={knobCls(allAppsOn)} />
+          </button>
+          <div className="min-w-0">
+            <div data-testid="cu-all-apps-title" className="text-[11px] text-ink font-body font-medium">{ALL_APPS_LABEL}</div>
+            <div className="text-[10px] text-ink-faint font-body leading-snug">{ALL_APPS_HINT}</div>
+          </div>
+        </div>
+        {rowError('allApps')}
+      </div>
+
       <div className="mt-2">
         <div className="flex items-start gap-2">
           <button type="button" data-testid="cu-foreground-toggle" role="switch" aria-checked={fgOn}
@@ -327,6 +516,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
           </button>
           <div className="min-w-0">
             <div data-testid="cu-browser-profile-title" className="text-[11px] text-ink font-body font-medium">{BROWSER_LABEL}</div>
+            <div className="text-[10px] text-ink-faint font-body leading-snug">{BROWSER_WIN_HINT}</div>
           </div>
         </div>
         {rowError('browser')}
@@ -371,6 +561,13 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
 
       {open && (
         <div className="mt-2 pt-2 border-t border-canvas-deep">
+          <div className="flex items-center gap-2 mb-1.5">
+            <button type="button" data-testid="cu-pick-app" onClick={pickAppFromOs} disabled={!!writing || picking}
+              className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[10.5px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50 shrink-0">
+              {picking ? '正在打开程序选择器…' : PICK_APP_BTN}
+            </button>
+            <span className="text-[10px] text-ink-faint font-body leading-snug">直接点选桌面程序或快捷方式，无需手输路径</span>
+          </div>
           <div data-testid="cu-apps-note" className="text-[10.5px] text-ink-faint font-body leading-snug">{W.appsNote}</div>
           {phase === 'loading' && (
             <div data-testid="cu-apps-loading" className="text-[10.5px] text-ink-faint font-body leading-snug mt-1">{APPS_LOADING}</div>
@@ -385,11 +582,26 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             <input data-testid="cu-app-search" value={filter} onChange={(e) => setFilter(e.target.value)}
               placeholder={W.searchPlaceholder}
               className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-md px-2 py-1 text-[10.5px] text-ink font-body placeholder:text-ink-faint outline-none focus:border-accent" />
-            <button type="button" data-testid="cu-apps-refresh" onClick={loadApps} disabled={phase === 'loading'}
+            <button type="button" data-testid="cu-apps-refresh" onClick={() => loadApps({ refresh: true })} disabled={phase === 'loading'}
               className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50 shrink-0">
               {REFRESH}
             </button>
           </div>
+          {selectedPending.length > 0 && (
+            <div className="flex items-center justify-between gap-2 mt-1.5 px-2 py-1 rounded-md bg-accent/10 border border-accent/20">
+              <span className="text-[10px] text-ink font-body">已选 {selectedPending.length} 个应用</span>
+              <div className="flex items-center gap-1.5">
+                <button type="button" data-testid="cu-batch-grant" onClick={batchGrantApps} disabled={!!writing}
+                  className="px-2 py-0.5 rounded-md bg-accent text-on-accent text-[10px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50">
+                  一键授权选中 ({selectedPending.length})
+                </button>
+                <button type="button" onClick={() => setSelectedApps({})} disabled={!!writing}
+                  className="px-1.5 py-0.5 rounded-md text-[10px] text-ink-muted hover:bg-canvas font-body transition-colors disabled:opacity-50">
+                  清空
+                </button>
+              </div>
+            </div>
+          )}
           <div className="mt-1">
             {phase === 'ok' && (apps || []).length === 0 && (
               <div data-testid="cu-apps-empty" className="text-[10.5px] text-ink-faint font-body leading-snug">{W.appsEmpty}</div>
@@ -399,9 +611,15 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             )}
             {visible.map((a) => {
               const granted = grants ? grantedIds.has(a.bundleId) : a.granted === true;
+              const checked = !granted && Object.prototype.hasOwnProperty.call(selectedApps, a.bundleId);
               return (
                 <div key={a.bundleId} data-testid="cu-app-option" data-bundle-id={a.bundleId} data-granted={granted ? 'true' : 'false'}
                   className="flex items-center gap-2 py-1 text-[10.5px] font-body">
+                  {!granted && (
+                    <input type="checkbox" checked={checked} disabled={!!writing}
+                      onChange={(e) => toggleSelectApp(a, e.target.checked)}
+                      className="shrink-0 accent-accent" />
+                  )}
                   <span className="text-ink truncate">{a.name}</span>
                   <span className="text-ink-faint font-mono truncate">{a.bundleId}</span>
                   {granted ? (
@@ -420,36 +638,45 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
           </div>
 
           <div className="mt-2 pt-2 border-t border-canvas-deep">
-            <div data-testid="cu-manual-title" className="text-[10.5px] text-ink-muted font-body">{W.manualTitle}</div>
-            <div className="flex items-center gap-1.5 mt-1">
-              <input data-testid="cu-manual-input" value={manualId}
-                onChange={(e) => { setManualId(e.target.value); setCheck(null); setCheckErr(''); }}
-                placeholder={W.manualPlaceholder}
-                className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-md px-2 py-1 text-[10.5px] text-ink font-mono outline-none focus:border-accent" />
-              <button type="button" data-testid="cu-manual-check" onClick={checkManual} disabled={checking || !manualId.trim()}
-                className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50 shrink-0">
-                {CHECK}
-              </button>
-              <button type="button" data-testid="cu-manual-grant" disabled={!manualId.trim() || !!writing}
-                onClick={() => { const id = manualId.trim(); postGrant({ bundleId: id, ...(check?.state === 'ok' && check.name ? { name: check.name } : {}), granted: true }, 'manual'); }}
-                className="px-2 py-1 rounded-md bg-accent text-on-accent text-[10px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50 shrink-0">
-                {GRANT}
-              </button>
-            </div>
-            {manualId.trim() && (
-              <div data-testid="cu-manual-result" data-state={manualState}
-                className={`text-[10.5px] font-body leading-snug mt-1 ${manualState === 'ok' ? 'text-ink-muted' : 'text-ink-faint'}`}>
-                {manualState === 'ok'
-                  ? (check.path ? `已安装：${check.name}（${check.path}）` : `已安装：${check.name}`)
-                  : manualState === 'missing' ? W.resultMissing : W.resultUnverified}
+            <button type="button" data-testid="cu-manual-toggle" aria-expanded={manualOpen}
+              onClick={() => setManualOpen((v) => !v)}
+              className="text-[10.5px] text-ink-faint hover:text-ink font-body transition-colors">
+              {manualOpen ? '▾' : '▸'} 高级：{W.manualTitle}
+            </button>
+            {manualOpen && (
+              <div className="mt-1.5">
+                <div data-testid="cu-manual-title" className="text-[10.5px] text-ink-muted font-body">{W.manualTitle}</div>
+                <div className="flex items-center gap-1.5 mt-1">
+                  <input data-testid="cu-manual-input" value={manualId}
+                    onChange={(e) => { setManualId(e.target.value); setCheck(null); setCheckErr(''); }}
+                    placeholder={W.manualPlaceholder}
+                    className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-md px-2 py-1 text-[10.5px] text-ink font-mono outline-none focus:border-accent" />
+                  <button type="button" data-testid="cu-manual-check" onClick={checkManual} disabled={checking || !manualId.trim()}
+                    className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50 shrink-0">
+                    {CHECK}
+                  </button>
+                  <button type="button" data-testid="cu-manual-grant" disabled={!manualId.trim() || !!writing}
+                    onClick={() => { const id = manualId.trim(); postGrant({ bundleId: id, ...(check?.state === 'ok' && check.name ? { name: check.name } : {}), granted: true }, 'manual'); }}
+                    className="px-2 py-1 rounded-md bg-accent text-on-accent text-[10px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50 shrink-0">
+                    {GRANT}
+                  </button>
+                </div>
+                {manualId.trim() && (
+                  <div data-testid="cu-manual-result" data-state={manualState}
+                    className={`text-[10.5px] font-body leading-snug mt-1 ${manualState === 'ok' ? 'text-ink-muted' : 'text-ink-faint'}`}>
+                    {manualState === 'ok'
+                      ? (check.path ? `已安装：${check.name}（${check.path}）` : `已安装：${check.name}`)
+                      : manualState === 'missing' ? W.resultMissing : W.resultUnverified}
+                  </div>
+                )}
+                {checkErr && (
+                  <div data-testid="cu-manual-error" className="text-[10.5px] text-error font-body leading-snug mt-0.5">
+                    校验不可用:{checkErr}
+                  </div>
+                )}
+                {rowError('manual')}
               </div>
             )}
-            {checkErr && (
-              <div data-testid="cu-manual-error" className="text-[10.5px] text-error font-body leading-snug mt-0.5">
-                校验不可用:{checkErr}
-              </div>
-            )}
-            {rowError('manual')}
           </div>
         </div>
       )}

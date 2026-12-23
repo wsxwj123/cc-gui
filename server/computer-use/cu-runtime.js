@@ -20,7 +20,8 @@ import { join, resolve as resolvePath, win32 as pathWin32 } from 'node:path';
 import { promisify } from 'node:util';
 import { emitLog, ensureSafeDir, normalizeAppId } from './cu-common.js';
 import { powershellExePath, taskkillExePath } from '../utils/win-cmd.js';
-import { RUNTIME_DIR, effectiveForeground, effectiveGrants, screenScopeGranted } from './cu-grants.js';
+import { RUNTIME_DIR, allAppsGranted, effectiveForeground, effectiveGrants, screenScopeGranted } from './cu-grants.js';
+import { listInstalledAppsAsync } from './cu-apps.js';
 import { generateManifestYaml, generatePolicyYaml } from './cu-manifest.js';
 import { buildServeEnv } from './cu-driver.js';
 import { MCP_SERVER_NAME } from './cu-tool-policy.js';
@@ -793,6 +794,8 @@ export class CuRuntimeManager {
     this.driver = normalizeDriver(options.driver);
     this.getGrantsForSession = typeof options.getGrantsForSession === 'function'
       ? options.getGrantsForSession : (() => ({ grants: null }));
+    this.listInstalledApps = typeof options.listInstalledApps === 'function'
+      ? options.listInstalledApps : (() => listInstalledAppsAsync({ platform: this.platform }));
     this.logger = typeof options.logger === 'function' ? options.logger : (line) => console.log(line);
     this.debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
     this.killTimeoutMs = options.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS;
@@ -1045,7 +1048,7 @@ export class CuRuntimeManager {
     Object.assign(state, paths);
   }
 
-  _computePlan(sessionId) {
+  _computePlan(sessionId, { allInstalledApps: injectedInstalled = null } = {}) {
     let raw;
     try {
       raw = this.getGrantsForSession(sessionId);
@@ -1056,14 +1059,16 @@ export class CuRuntimeManager {
     let sessionApps = [];
     let sessionClipboard = false;
     let sessionBrowserProfile = false;
+    let allInstalledApps = Array.isArray(injectedInstalled) ? injectedInstalled : null;
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       const isWrapper = (raw.grants !== undefined && (raw.grants === null || typeof raw.grants === 'object'))
-        || 'sessionApps' in raw || 'sessionClipboard' in raw || 'sessionBrowserProfile' in raw;
+        || 'sessionApps' in raw || 'sessionClipboard' in raw || 'sessionBrowserProfile' in raw || 'allInstalledApps' in raw;
       if (isWrapper) {
         grantsInput = raw.grants && typeof raw.grants === 'object' ? raw.grants : null;
         sessionApps = Array.isArray(raw.sessionApps) ? raw.sessionApps : [];
         sessionClipboard = raw.sessionClipboard === true;
         sessionBrowserProfile = raw.sessionBrowserProfile === true;
+        if (allInstalledApps === null && Array.isArray(raw.allInstalledApps)) allInstalledApps = raw.allInstalledApps;
       } else {
         grantsInput = raw;
       }
@@ -1072,16 +1077,18 @@ export class CuRuntimeManager {
     const screenScope = screenScopeGranted(eff);
     const browserProfile = (eff.browserProfile && eff.browserProfile.granted === true) || sessionBrowserProfile;
     const foreground = effectiveForeground(eff, this.now()).granted;
+    const needsInstalledApps = allAppsGranted(eff) && allInstalledApps === null;
     const manifestYaml = generateManifestYaml({
       grants: eff,
       sessionApps,
+      allInstalledApps: allInstalledApps || [],
       sessionClipboard,
       sessionBrowserProfile,
       screenScope,
       platformName: this.platform,
     });
     const policyYaml = generatePolicyYaml({ foreground });
-    return { manifestYaml, policyYaml, browserProfile, foreground, screenScope };
+    return { manifestYaml, policyYaml, browserProfile, foreground, screenScope, needsInstalledApps };
   }
 
   _removeRuntimeFiles(state) {
@@ -1213,7 +1220,17 @@ export class CuRuntimeManager {
     if (!state.base) this._ensureEndpoint(state);
     // 残留套接字与旧记录先删(E2/E4/E9:残留套接字会使 serve 拒绝启动)
     this._removeRuntimeFiles(state);
-    const plan = this._computePlan(state.sessionId);
+    let plan = this._computePlan(state.sessionId);
+    if (plan.needsInstalledApps) {
+      let scanned = [];
+      try {
+        const res = await this.listInstalledApps();
+        scanned = Array.isArray(res) ? res : [];
+      } catch {
+        scanned = [];
+      }
+      plan = this._computePlan(state.sessionId, { allInstalledApps: scanned });
+    }
     try {
       ensureDirMode(this.runtimeDir, 0o700);
       ensureDirMode(join(this.runtimeDir, RUNTIME_SUBDIR), 0o700);
