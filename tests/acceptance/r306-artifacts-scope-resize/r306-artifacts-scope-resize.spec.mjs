@@ -720,7 +720,9 @@ test('U-08 [行为 16] --ui-zoom=1.25 与 1.45 下拖拽 100 物理像素精确�
   }
   const panel = await openArtifactsDrawer(page);
 
-  for (const zoom of [1.25, 1.45]) {
+  const zooms = [1.25, 1.45];
+  for (let idx = 0; idx < zooms.length; idx += 1) {
+    const zoom = zooms[idx];
     const expectedDelta = 100 / zoom;
 
     // 1) 宽屏：重置到安全中间值后，在指定 zoom 下拖动 artifact-list-resizer 向右 100 物理像素
@@ -779,23 +781,26 @@ test('U-08 [行为 16] --ui-zoom=1.25 与 1.45 下拖拽 100 物理像素精确�
       `zoom=${zoom} list-height-resizer 100px 物理拖动，逻辑增量应约 ${expectedDelta.toFixed(1)}px，实际 ${hDelta}px`,
     ).toBeLessThanOrEqual(4);
 
-    // 恢复外框至 740px 供下一轮 zoom 迭代
-    await page.evaluate(() => {
-      document.documentElement.style.setProperty('--ui-zoom', '1');
-      localStorage.setItem('cgui-right-panel-width', '740');
-    });
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await expect(page.locator('[data-cgui="project-row"]').first()).toBeVisible({ timeout: 20_000 });
-    await openSeededSession(page, s);
-    const st = page.locator('header').first().getByRole('button', { name: /左侧栏|侧栏|边栏/ }).first();
-    if (await st.isVisible().catch(() => false)) {
-      const expanded = await page.locator('[data-cgui="project-row"]').first().isVisible().catch(() => false);
-      if (expanded) {
-        await st.click();
-        await page.waitForTimeout(150);
+    if (idx < zooms.length - 1) {
+      // 恢复侧栏可见与外框至 740px 供下一轮 zoom 迭代
+      await page.evaluate(() => {
+        document.documentElement.style.setProperty('--ui-zoom', '1');
+        localStorage.setItem('cgui-right-panel-width', '740');
+        localStorage.removeItem('cgui-sidebar-collapsed');
+      });
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(page.locator('[data-cgui="project-row"]').first()).toBeVisible({ timeout: 20_000 });
+      await openSeededSession(page, s);
+      const st = page.locator('header').first().getByRole('button', { name: /左侧栏|侧栏|边栏/ }).first();
+      if (await st.isVisible().catch(() => false)) {
+        const expanded = await page.locator('[data-cgui="project-row"]').first().isVisible().catch(() => false);
+        if (expanded) {
+          await st.click();
+          await page.waitForTimeout(150);
+        }
       }
+      await openArtifactsDrawer(page);
     }
-    await openArtifactsDrawer(page);
   }
 });
 
@@ -1041,6 +1046,10 @@ test('U-10 [行为 7 UI / 行为 18] 盘面计划文件安全动作栏与导出 
   await fileDockBtn.click();
   await expect(dock).toBeVisible({ timeout: 8_000 });
   await expect(page.getByTestId('artifact-dock-open-drawer'), '未收录文件在停靠面板中必须隐藏 artifact-dock-open-drawer').toHaveCount(0);
+
+  // 先关闭处于 overlay 浮层的文件面板，避免其遮挡主舞台顶栏右侧的 session-artifacts-btn
+  await page.locator('aside').getByRole('button', { name: '文件', exact: true }).first().click();
+  await expect(page.getByTestId('right-panel-shell')).toBeHidden({ timeout: 5_000 });
 
   // 切回抽屉（关闭停靠），通过 right-panel-resizer 调整宽度并验证切至「用量」面板统一记忆且主区宽度受保护
   await openArtifactsDrawer(page);
