@@ -45,7 +45,7 @@ function fileToB64(file) {
 async function ensureDevSkins() {
   if (devSkinsEnabled()) return true;
   const ok = await confirmDialog(
-    '启用「开发者皮肤(本机)」:皮肤代码(skin.css / client.js)拥有页面全部权限,可读取界面上的一切内容。只导入你自己编写或完全信任的代码。仅本机生效。',
+    '启用「开发者皮肤(本机)」：允许自定义皮肤的扩展样式与脚本（skin.css / client.js）运行。脚本拥有页面全部权限，可读取界面上的一切内容，请只导入你自己编写或完全信任的皮肤。仅本机生效。',
     { danger: true, confirmText: '我明白,启用' },
   );
   if (ok) setDevSkinsEnabled(true);
@@ -57,10 +57,10 @@ async function ensureDevSkins() {
 // null = 不提示:成功不提示,superseded(已被用户随后的另一次激活取代)不提示。
 function t2FailureText(t2) {
   if (!t2 || t2.loaded) return null;
-  if (t2.reason === 'disabled') return '皮肤的代码层未载入:需先开启下方「开发者皮肤(本机)」开关。颜色变量部分已应用。';
-  if (t2.reason === 'script_rejected') return `皮肤的 client.js 未通过安全校验,代码层未载入(命中:${(t2.hits || []).join('、')})。样式与颜色部分已应用。`;
+  if (t2.reason === 'disabled') return '皮肤的样式与脚本未载入：需先开启下方「开发者皮肤(本机)」开关。配色变量部分已应用。';
+  if (t2.reason === 'script_rejected') return `皮肤的 client.js 未通过安全校验，脚本未载入（命中：${(t2.hits || []).join('、')}）。样式与配色部分已应用。`;
   if (t2.reason === 'superseded') return null;
-  return `皮肤的代码层未载入(${t2.reason || '未知原因'})。样式与颜色部分已应用。`;
+  return `皮肤的样式与脚本未载入（${t2.reason || '未知原因'}）。样式与配色部分已应用。`;
 }
 // 提示形态照抄本仓既有通知式用法:confirmDialog(文案, { confirmText: '知道了' })。
 async function reportT2Failure(t2) {
@@ -94,7 +94,7 @@ function SkinCard({ row, active, onChanged }) {
         {active && <Check size={12} className="text-accent shrink-0" />}
       </div>
       <div className="flex items-center gap-1 text-[10.5px] font-body">
-        <span className="text-ink-faint mr-auto">{row.manifest?.tier === 2 ? 'T2 代码' : 'T1 声明'}</span>
+        <span className="text-ink-faint mr-auto">{row.manifest?.tier === 2 ? '特效皮肤' : '配色皮肤'}</span>
         <button type="button" onClick={() => apply(true)} className="px-1.5 py-0.5 rounded hover:bg-canvas-deep/60 text-ink-soft" title="试穿(不保存,刷新即回)">试穿</button>
         <button type="button" onClick={() => apply(false)} className="px-1.5 py-0.5 rounded hover:bg-canvas-deep/60 text-accent" title="应用并记住">应用</button>
         <button type="button" onClick={remove} className="p-0.5 rounded hover:bg-canvas-deep/60" title="删除">
@@ -131,7 +131,7 @@ function BuiltinSkinCard({ row, active, devOn }) {
       </div>
       {tagline && <div className="text-[10.5px] text-ink-faint font-body leading-snug line-clamp-2" title={tagline}>{tagline}</div>}
       <div className="flex items-center gap-1 text-[10.5px] font-body">
-        <span className="text-ink-faint mr-auto">T2 内置</span>
+        <span className="text-ink-faint mr-auto">内置</span>
         {devOn ? (
           <>
             <button type="button" onClick={() => apply(true)} className="px-1.5 py-0.5 rounded hover:bg-canvas-deep/60 text-ink-soft" title="试穿(不保存,刷新即回)">试穿</button>
@@ -171,7 +171,7 @@ function SkinManagerDialog({ onClose, onChanged }) {
     window.addEventListener('keydown', onEsc, true);
     return () => window.removeEventListener('keydown', onEsc, true);
   }, [onClose]);
-  const [tab, setTab] = useState('trio'); // trio | dsw | prompt
+  const [tab, setTab] = useState('prompt'); // prompt | dsw | trio
   const [name, setName] = useState('');
   const [css, setCss] = useState('');
   const [js, setJs] = useState('');
@@ -268,11 +268,11 @@ function SkinManagerDialog({ onClose, onChanged }) {
   const promptText = useMemo(() => buildSkinPrompt(), []);
   const copyPrompt = async () => {
     await copyText(promptText);
-    setNotice({ ok: true, text: '提示词已复制。粘贴给任意 AI,产出 skin.json/三件套后回来导入。' });
+    setNotice({ ok: true, text: '提示词已复制。粘贴给任意 AI，产出 .cguiskin / .zip 皮肤包或文件夹后回来导入即可。' });
   };
 
   return createPortal(
-    <div data-cgui-skin-dialog className="fixed inset-0 z-[220] flex items-center justify-center bg-black/40 backdrop-blur-soft animate-fade-in" onClick={onClose}>
+    <div data-cgui-skin-dialog className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/40 backdrop-blur-soft animate-fade-in" onClick={onClose}>
       <div
         className="glass-popover rounded-panel w-[560px] max-w-[calc(var(--app-w,100vw)-2rem)] max-h-[calc(var(--app-h,100dvh)-6rem)] flex flex-col animate-glass-rise"
         onClick={(e) => e.stopPropagation()}
@@ -280,13 +280,13 @@ function SkinManagerDialog({ onClose, onChanged }) {
         {/* 头(shrink-0) */}
         <div className="shrink-0 px-4 py-3 border-b border-canvas-deep/60 flex items-center gap-2">
           <Palette size={14} className="text-accent" />
-          <span className="text-[13px] font-medium text-ink font-body flex-1">导入皮肤 / 生成器</span>
+          <span className="text-[13px] font-medium text-ink font-body flex-1">导入皮肤 / AI 生成</span>
           <button type="button" onClick={onClose} className="p-1 rounded hover:bg-canvas-deep/60"><X size={13} className="text-ink-faint" /></button>
         </div>
         {/* 正文(flex-1 滚动) */}
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">
           <div className="flex items-center gap-1 p-0.5 rounded-panel bg-canvas-warm text-[11px] font-body">
-            {[['trio', '三件套粘贴(T2)'], ['dsw', 'dsh 主题 JSON'], ['prompt', 'AI 提示词生成器']].map(([id, label]) => (
+            {[['prompt', 'AI 皮肤提示词'], ['dsw', '粘贴皮肤配置'], ['trio', '粘贴样式与脚本']].map(([id, label]) => (
               <button type="button" key={id} onClick={() => { setTab(id); setNotice(null); }}
                 className={`flex-1 py-1.5 rounded-md transition-colors ${tab === id ? 'bg-accent text-on-accent' : 'text-ink-muted hover:text-ink'}`}>
                 {label}
@@ -306,7 +306,7 @@ function SkinManagerDialog({ onClose, onChanged }) {
                   onChange={(e) => { importDir(e.target.files); e.target.value = ''; }} />
               </>
             )}
-            <span className="text-[10.5px] text-ink-faint font-body">T1/T2 皮肤包(zip/.cguiskin/文件夹,≤30MB)。导入素材版权由使用者自行负责,仅限个人使用。</span>
+            <span className="text-[10.5px] text-ink-faint font-body">支持皮肤包（.zip / .cguiskin / 文件夹，≤30MB）。导入素材版权由使用者自行负责,仅限个人使用。</span>
           </div>
           {tab !== 'prompt' && (
             <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40}
@@ -315,7 +315,7 @@ function SkinManagerDialog({ onClose, onChanged }) {
           {tab === 'trio' && (
             <>
               <div className="text-[10.5px] text-ink-faint font-body">
-                开发者皮肤三件套。样式请只用 [data-cgui=…] 锚点选择器;client.js 禁网络/eval 类调用(静态校验),须注册 window.__cguiSkinDispose 卸载器。
+                高级扩展：直接粘贴自定义样式与脚本。样式请只用 [data-cgui=…] 锚点选择器；client.js 禁网络/eval 类调用（静态校验），须注册 window.__cguiSkinDispose 卸载器。
               </div>
               <textarea value={css} onChange={(e) => setCss(e.target.value)} placeholder="skin.css" className={taCls} />
               <textarea value={js} onChange={(e) => setJs(e.target.value)} placeholder="client.js" className={taCls} />
@@ -325,14 +325,14 @@ function SkinManagerDialog({ onClose, onChanged }) {
           {tab === 'dsw' && (
             <>
               <div className="text-[10.5px] text-ink-faint font-body">
-                粘贴 dsh theme-gallery 导出的 JSON(--dsw-* 变量)或 cgui-skin/1 skin.json(纯文本 T1 皮肤,自动识别)。dsh 变量可确证的尽力映射为 cgui token,不可映射项在导入结果中列出。dsh skin-gallery 的 JS bundle 绑定 dsh 页面结构,不可直用——请按锚点清单改写为三件套。
+                粘贴 cgui-skin/1 skin.json（纯配色配置，自动识别）或兼容的 dsh theme-gallery JSON（--dsw-* 变量，可确证项自动映射为 cgui token，不可映射项在导入结果中列出）。dsh skin-gallery 的 JS bundle 绑定 dsh 页面结构，不可直用——请按锚点清单改写为样式与脚本。
               </div>
               <textarea value={dsw} onChange={(e) => setDsw(e.target.value)} placeholder='粘贴 dsh 主题 JSON 或 cgui-skin/1 skin.json' className={`${taCls} min-h-[140px]`} />
             </>
           )}
           {tab === 'prompt' && (
             <div className="text-[11px] text-ink-soft font-body leading-relaxed space-y-2">
-              <p>一键组装完整提示词(变量白名单 {SKIN_TOKENS_CLIENT.length - SKIN_TOKENS_REJECTED_CLIENT.length} 项、图标语义名 {Object.keys(ICON_SEMANTICS).length} 项、锚点 {SKIN_ANCHORS.length} 项、skin.json schema、T1/T2 骨架、明暗规范与 {'{name}'} 说明),复制给任意 AI 直接产出皮肤。</p>
+              <p>一键生成完整提示词（内置变量白名单 {SKIN_TOKENS_CLIENT.length - SKIN_TOKENS_REJECTED_CLIENT.length} 项、图标语义名 {Object.keys(ICON_SEMANTICS).length} 项、页面锚点 {SKIN_ANCHORS.length} 项、skin.json 骨架、明暗规范与 {'{name}'} 说明），复制给任意 AI 即可产出可手动导入的 .cguiskin / .zip 皮肤包。</p>
               <button type="button" onClick={copyPrompt} className="btn-accent px-3 py-1.5 text-[12px] font-body flex items-center gap-1.5">
                 <Copy size={12} /> 复制完整提示词
               </button>
@@ -403,15 +403,15 @@ export function SkinSection() {
         {activeId && (
           <button type="button" onClick={() => deactivateSkin()} className="text-[10.5px] text-ink-faint hover:text-ink font-body">停用</button>
         )}
-        <button type="button" onClick={() => setManagerOpen(true)} className="text-[10.5px] text-accent font-body">导入 / 生成器…</button>
+        <button type="button" onClick={() => setManagerOpen(true)} className="text-[10.5px] text-accent font-body">导入 / AI 生成…</button>
       </div>
       {/* r28:内置 gallery 区(服务端列表之外,与导入的用户皮肤同屏共存)。
           r42:内置与导入合并进同一个网格 —— 两个独立网格会各自留奇数孤行
           (3 张内置=2+1、1 张导入=1,视觉上两行只有单卡),卡片自带
-          「T2 内置 / T2 代码」徽标足以区分来源。 */}
+          「内置 / 配色皮肤 / 特效皮肤」徽标足以区分来源。 */}
       <div className="space-y-1.5" data-cgui-builtin-gallery>
         {BUILTIN_GALLERY.length > 0 && (
-          <div className="text-[10.5px] text-ink-faint font-body">内置皮肤 —— 移植自 dsh gallery 的 T2 代码皮肤</div>
+          <div className="text-[10.5px] text-ink-faint font-body">内置皮肤</div>
         )}
         <div className="grid grid-cols-2 gap-1.5">
           {BUILTIN_GALLERY.map((row) => (
@@ -425,7 +425,7 @@ export function SkinSection() {
       </div>
       <label className="flex items-center gap-2 pt-0.5 cursor-pointer select-none">
         <input type="checkbox" checked={devOn} onChange={toggleDev} className="accent-[var(--color-accent)]" />
-        <span className="text-[10.5px] text-ink-faint font-body">开发者皮肤(本机)——允许 T2 代码皮肤执行。皮肤代码拥有页面全部权限,只导入自己写的。</span>
+        <span className="text-[10.5px] text-ink-faint font-body">开发者皮肤(本机)——允许带扩展样式与脚本的皮肤运行。脚本拥有页面全部权限，请只导入自己编写或完全信任的皮肤。</span>
       </label>
       {managerOpen && <SkinManagerDialog onClose={() => setManagerOpen(false)} onChanged={refresh} />}
     </div>
