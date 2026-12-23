@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// r303 PKG-3 单测：Markdown 目录提取、稳定去重 slug、offsetParent 累加偏移、O(log N) 二分 ScrollSpy，
-// 以及 MarkdownRenderer 真实组件（esbuild + react-dom/server）锚点挂点与零回归一致验证。
+// r303 PKG-3 单测：Markdown 目录提取、稳定去重 slug、rehype 锚点插件、offsetParent 累加偏移、
+// O(log N) 二分 ScrollSpy，以及 MarkdownRenderer 真实组件（esbuild + react-dom/server + React 19 createRoot）
+// 零回归一致与 R1 全部 5 项缺陷回归测试。
 // node tests/unit/check-r303-markdown-toc.mjs
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
@@ -15,6 +16,7 @@ import {
   slugifyHeading,
   stripInlineMarkdown,
   extractHeadingText,
+  createRehypeTocPlugin,
   relativeOffsetTop,
   findActiveTocId,
 } from '../../client/src/utils/markdownToc.js';
@@ -70,8 +72,8 @@ test('createSlugger: 重复标题依次追加 -2/-3 且与既有后缀标题零�
   assert.deepEqual(['!!!', '???'].map((t) => s4(t)), ['section', 'section-2']);
 });
 
-// ── 2. stripInlineMarkdown ──────────────────────────────────────────────────────────
-test('stripInlineMarkdown: 剥离加粗/斜体/删除线/代码/链接/图片/数学/转义/实体并保护词中下划线', () => {
+// ── 2. stripInlineMarkdown（含 BUG-PKG3-03 未定义引用链接保护） ───────────────────────
+test('stripInlineMarkdown: 剥离行内格式、保护词中下划线与仅剥离已定义引用链接', () => {
   assert.equal(
     stripInlineMarkdown('**Bold** *Italic* ***Both*** ~~Strike~~ ~Single~'),
     'Bold Italic Both Strike Single',
@@ -84,9 +86,19 @@ test('stripInlineMarkdown: 剥离加粗/斜体/删除线/代码/链接/图片/�
     stripInlineMarkdown('See [**Docs** `a_b*c*` ![Logo](logo.png)](https://example.com/a(b) "t")'),
     'See Docs a_b*c* Logo',
   );
+  // BUG-PKG3-03：未传 refLabels 时未定义引用 [a][b] 必须原样保留
+  assert.equal(stripInlineMarkdown('比较 matrix[0][1] 性能'), '比较 matrix[0][1] 性能');
+  assert.equal(stripInlineMarkdown('标签 [WIP][RFC] 提案'), '标签 [WIP][RFC] 提案');
+  assert.equal(stripInlineMarkdown('图 ![Unknown][nope] 说明'), '图 ![Unknown][nope] 说明');
+
+  // 仅命中 refLabels 集合时才按引用链接/图片剥离（且 [0] 已定义 [1] 未定义时 [0][1] 不误回退 shortcut）
+  const defined = new Set(['arch', 'ic', '0']);
   assert.equal(
-    stripInlineMarkdown('Ref [架构][arch] and ![图标][ic] and <https://a.com> and <hi@a.com>'),
-    'Ref 架构 and 图标 and https://a.com and hi@a.com',
+    stripInlineMarkdown(
+      'Ref [架构][arch] and [arch][] and [arch] and ![图标][ic] and ![ic][] and matrix[0][1] and <https://a.com> and <hi@a.com>',
+      { refLabels: defined },
+    ),
+    'Ref 架构 and arch and arch and 图标 and ic and matrix[0][1] and https://a.com and hi@a.com',
   );
   assert.equal(
     stripInlineMarkdown('snake get_user_name_by_id and _italic_ and __bold__'),
@@ -102,8 +114,8 @@ test('stripInlineMarkdown: 剥离加粗/斜体/删除线/代码/链接/图片/�
   );
 });
 
-// ── 3. extractMarkdownToc：围栏代码块屏蔽、ATX H1-H4、Setext H1-H2、防误判 ─────────
-test('extractMarkdownToc: 完整跳过反引号与波浪线围栏代码块、缩进代码块与多行注释', () => {
+// ── 3. extractMarkdownToc：围栏代码块、块级数学 $$、块级 HTML、ATX、Setext、引用定义 ──
+test('extractMarkdownToc: 完整跳过反引号/波浪线围栏代码块、缩进代码块与多行注释', () => {
   const md = [
     '# 真实 H1',
     '```python',
@@ -143,6 +155,138 @@ test('extractMarkdownToc: 完整跳过反引号与波浪线围栏代码块、缩
     [
       { id: '真实-h1', level: 1, text: '真实 H1' },
       { id: '真实-h2', level: 2, text: '真实 H2' },
+    ],
+  );
+});
+
+test('BUG-PKG3-01: extractMarkdownToc 跳过块级数学 $$ ... $$ 内所有 # 与 Setext 下划线，放行单行 $$', () => {
+  const md = [
+    '# 真实前置',
+    '',
+    '$$',
+    '# macro',
+    '$$',
+    '',
+    '  $$',
+    'a + b',
+    '===',
+    '  $$',
+    '',
+    '$$ meta',
+    'c + d',
+    '---',
+    '$$',
+    '',
+    '$$$',
+    '# triple dollar math',
+    '$$$',
+    '',
+    '$$E = mc^2$$',
+    '# 单行公式后标题',
+    '',
+    '$$a + b$$',
+    '---',
+    '',
+    '# macro',
+  ].join('\n');
+
+  const toc = extractMarkdownToc(md);
+  assert.deepEqual(
+    toc.map(({ id, level, text }) => ({ id, level, text })),
+    [
+      { id: '真实前置', level: 1, text: '真实前置' },
+      { id: '单行公式后标题', level: 1, text: '单行公式后标题' },
+      { id: 'a-b', level: 2, text: 'a + b' },
+      { id: 'macro', level: 1, text: 'macro' }, // 绝不可漂移成 macro-2
+    ],
+  );
+});
+
+test('BUG-PKG3-05: extractMarkdownToc 跳过 CommonMark Type 1 与 Type 6 块级 HTML 内的 #', () => {
+  const md = [
+    '<div>',
+    '# inside div',
+    '</div>',
+    '# immediately after div no blank',
+    '',
+    '# outside div',
+    '',
+    '<pre>',
+    '',
+    '# inside pre after blank',
+    '',
+    '</pre>',
+    '# real after pre',
+    '',
+    '<details>',
+    '<summary>折叠</summary>',
+    '## inside details',
+    '</details>',
+    '',
+    '<section>',
+    '### inside section',
+    '</section>',
+    '',
+    '<article>',
+    '#### inside article',
+    '</article>',
+    '',
+    '<aside>',
+    '## inside aside',
+    '</aside>',
+    '',
+    '<table>',
+    '<tr><td>',
+    '## inside table',
+    '</td></tr>',
+    '</table>',
+    '',
+    '<script>',
+    '# inside script',
+    '</script>',
+    '<style>',
+    '# inside style',
+    '</style>',
+    '## 最终可见标题',
+  ].join('\n');
+
+  const toc = extractMarkdownToc(md);
+  assert.deepEqual(
+    toc.map(({ id, level, text }) => ({ id, level, text })),
+    [
+      { id: 'outside-div', level: 1, text: 'outside div' },
+      { id: 'real-after-pre', level: 1, text: 'real after pre' },
+      { id: '最终可见标题', level: 2, text: '最终可见标题' },
+    ],
+  );
+});
+
+test('BUG-PKG3-03: extractMarkdownToc 预扫描引用定义，保留未定义 [a][b]，忽略代码块内伪定义', () => {
+  const md = [
+    '# 比较 matrix[0][1] 性能',
+    '## 标签 [WIP][RFC] 提案',
+    '### 已定义 [架构文档][Arch Ref] 与 [Short][] 和 ![图标][IC]',
+    '#### 伪定义 [Fake][fake-ref]',
+    '',
+    '[arch   ref]: https://example.com/arch',
+    '[short]:',
+    '  https://example.com/short',
+    '[ic]: https://example.com/icon.png',
+    '[0]: https://example.com/zero',
+    '',
+    '```md',
+    '[fake-ref]: https://example.com/fake',
+    '```',
+  ].join('\n');
+
+  const toc = extractMarkdownToc(md);
+  assert.deepEqual(
+    toc.map(({ id, level, text }) => ({ id, level, text })),
+    [
+      { id: '比较-matrix-0-1-性能', level: 1, text: '比较 matrix[0][1] 性能' },
+      { id: '标签-wip-rfc-提案', level: 2, text: '标签 [WIP][RFC] 提案' },
+      { id: '已定义-架构文档-与-short-和-图标', level: 3, text: '已定义 架构文档 与 Short 和 图标' },
+      { id: '伪定义-fake-fake-ref', level: 4, text: '伪定义 [Fake][fake-ref]' },
     ],
   );
 });
@@ -307,7 +451,6 @@ test('relativeOffsetTop: 脱离 scrollContainer 定位链时优雅回落 getBoun
     },
   });
 
-  // 场景 A：scrollContainer.contains(outsideAnchor) === false，zoom = 1
   const container1 = {
     scrollTop: 120,
     clientTop: 2,
@@ -320,10 +463,8 @@ test('relativeOffsetTop: 脱离 scrollContainer 定位链时优雅回落 getBoun
     offsetParent: outsideAnchor,
     getBoundingClientRect: () => ({ top: 350 }),
   };
-  // (350 - 100) / 1 + 120 - 2 = 368
   assert.equal(relativeOffsetTop(el1, container1), 368);
 
-  // 场景 B：zoom = 1.25（视觉差 250px => 布局差 200px）
   const containerZoom = {
     scrollTop: 100,
     clientTop: 0,
@@ -336,10 +477,8 @@ test('relativeOffsetTop: 脱离 scrollContainer 定位链时优雅回落 getBoun
     offsetParent: outsideAnchor,
     getBoundingClientRect: () => ({ top: 330 }),
   };
-  // (330 - 80) / 1.25 + 100 = 300
   assert.equal(relativeOffsetTop(elZoom, containerZoom), 300);
 
-  // 场景 C：无 contains 方法且链条走到底未到达 scrollContainer，以及防循环引用守卫
   const a = { offsetTop: 10, getBoundingClientRect: () => ({ top: 260 }) };
   const b = { offsetTop: 20, offsetParent: a };
   a.offsetParent = b;
@@ -351,37 +490,50 @@ test('relativeOffsetTop: 脱离 scrollContainer 定位链时优雅回落 getBoun
   assert.equal(relativeOffsetTop(a, containerCycle), 240);
 });
 
-// ── 6. findActiveTocId O(log N) 二分查找边界 ────────────────────────────────────────
-test('findActiveTocId: 空表、单元素、临界点、overscroll、同坐标与大规模一致性', () => {
+// ── 6. findActiveTocId O(log N) 二分查找边界（含 BUG-PKG3-04 ±Infinity） ─────────────
+test('findActiveTocId & BUG-PKG3-04: 空表、单元素、±Infinity、NaN、临界点、同坐标与大规模一致性', () => {
   assert.equal(findActiveTocId([], 0), null);
+  assert.equal(findActiveTocId([], -Infinity), null);
+  assert.equal(findActiveTocId([], Infinity), null);
   assert.equal(findActiveTocId(null, 100), null);
 
+  assert.equal(findActiveTocId([{ id: 'only', top: 100 }], -Infinity), 'only');
+  assert.equal(findActiveTocId([{ id: 'only', top: 100 }], Infinity), 'only');
   assert.equal(findActiveTocId([{ id: 'only', top: 100 }], -50), 'only');
   assert.equal(findActiveTocId([{ id: 'only', top: 100 }], 0), 'only');
   assert.equal(findActiveTocId([{ id: 'only', top: 100 }], 500), 'only');
 
+  // BUG-PKG3-04 精确复现用例：-Infinity 返回首项，+Infinity 返回末项，仅 NaN/非数字回落 0
+  const infOffsets = [
+    { id: 'h1', top: 0 },
+    { id: 'h2', top: 10 },
+    { id: 'h3', top: 100 },
+  ];
+  assert.equal(findActiveTocId(infOffsets, -Infinity), 'h1');
+  assert.equal(findActiveTocId(infOffsets, Infinity), 'h3');
+  assert.equal(findActiveTocId(infOffsets, Number.NaN), 'h2');
+  assert.equal(findActiveTocId(infOffsets, undefined), 'h2');
+  assert.equal(findActiveTocId(infOffsets, 'bad'), 'h2');
+
   const offsets = [
     { id: 'h1', top: 40 },
     { id: 'h2', top: 200 },
-    { id: 'h3', top: 200 }, // 重复 top 坐标
+    { id: 'h3', top: 200 },
     { id: 'h4', top: 520 },
   ];
 
-  // 默认 activationOffset = 24
-  assert.equal(findActiveTocId(offsets, -30), 'h1');  // 橡皮筋负滚
-  assert.equal(findActiveTocId(offsets, 0), 'h1');    // threshold 24 < 40 -> 首项
-  assert.equal(findActiveTocId(offsets, 175), 'h1');  // threshold 199 < 200 -> 留 h1
-  assert.equal(findActiveTocId(offsets, 176), 'h3');  // threshold 200 === 200 -> 同坐标最后一项 h3
-  assert.equal(findActiveTocId(offsets, 495), 'h3');  // threshold 519 < 520 -> 留 h3
-  assert.equal(findActiveTocId(offsets, 496), 'h4');  // threshold 520 === 520 -> 切 h4
-  assert.equal(findActiveTocId(offsets, 9999), 'h4'); // 滚到底部
+  assert.equal(findActiveTocId(offsets, -30), 'h1');
+  assert.equal(findActiveTocId(offsets, 0), 'h1');
+  assert.equal(findActiveTocId(offsets, 175), 'h1');
+  assert.equal(findActiveTocId(offsets, 176), 'h3');
+  assert.equal(findActiveTocId(offsets, 495), 'h3');
+  assert.equal(findActiveTocId(offsets, 496), 'h4');
+  assert.equal(findActiveTocId(offsets, 9999), 'h4');
 
-  // 自定义 activationOffset
   assert.equal(findActiveTocId(offsets, 200, 0), 'h3');
   assert.equal(findActiveTocId(offsets, 199, 0), 'h1');
   assert.equal(findActiveTocId(offsets, 472, 48), 'h4');
 
-  // 大规模随机探测对比线性扫描（10,000 项）
   const big = Array.from({ length: 10000 }, (_, idx) => ({ id: `sec-${idx}`, top: idx * 37 }));
   for (let probe = -100; probe <= 375000; probe += 713) {
     const got = findActiveTocId(big, probe, 24);
@@ -395,7 +547,188 @@ test('findActiveTocId: 空表、单元素、临界点、overscroll、同坐标�
   }
 });
 
-// ── 7. 真 MarkdownRenderer 组件渲染：向后兼容 0 字节 + 100% 逐项 slug 一致 + StrictMode ──
+// ── 7. createRehypeTocPlugin 无状态幂等直测 ─────────────────────────────────────────
+test('createRehypeTocPlugin: 单一插件实例跨多次调用无可变状态漂移', () => {
+  const plugin = createRehypeTocPlugin('doc');
+  const transformer = plugin();
+  const makeTree = () => ({
+    type: 'root',
+    children: [
+      { type: 'element', tagName: 'h1', properties: {}, children: [{ type: 'text', value: '概述' }] },
+      {
+        type: 'element',
+        tagName: 'blockquote',
+        properties: {},
+        children: [{ type: 'element', tagName: 'h2', properties: {}, children: [{ type: 'text', value: '细节' }] }],
+      },
+      { type: 'element', tagName: 'h2', properties: {}, children: [{ type: 'text', value: '细节' }] },
+      { type: 'element', tagName: 'h2', properties: {}, children: [{ type: 'text', value: '细节' }] },
+    ],
+  });
+
+  for (let round = 0; round < 5; round += 1) {
+    const tree = makeTree();
+    transformer(tree);
+    assert.equal(tree.children[0].properties.id, 'doc-概述');
+    assert.equal(tree.children[0].properties['data-toc-id'], '概述');
+    assert.equal(tree.children[1].children[0].properties.id, undefined);
+    assert.equal(tree.children[2].properties.id, 'doc-细节');
+    assert.equal(tree.children[2].properties['data-toc-id'], '细节');
+    assert.equal(tree.children[3].properties.id, 'doc-细节-2');
+    assert.equal(tree.children[3].properties['data-toc-id'], '细节-2');
+  }
+});
+
+// ── 8. 极简纯 JS DOM 替身：供真实 React 19 createRoot + flushSync 重渲染验证 ─────────
+function createMiniDom() {
+  const noop = () => {};
+  const EVENT_LIST = () => ({ addEventListener: noop, removeEventListener: noop });
+  function linkSiblings(parent) {
+    const kids = parent.childNodes;
+    for (let i = 0; i < kids.length; i += 1) {
+      kids[i].previousSibling = i > 0 ? kids[i - 1] : null;
+      kids[i].nextSibling = i + 1 < kids.length ? kids[i + 1] : null;
+    }
+    parent.firstChild = kids[0] || null;
+    parent.lastChild = kids[kids.length - 1] || null;
+  }
+  function makeNode(nodeType, nodeName, doc) {
+    const attrs = new Map();
+    const node = {
+      nodeType,
+      nodeName,
+      tagName: nodeType === 1 ? nodeName : undefined,
+      ownerDocument: doc,
+      parentNode: null,
+      childNodes: [],
+      firstChild: null,
+      lastChild: null,
+      previousSibling: null,
+      nextSibling: null,
+      style: {},
+      className: '',
+      _attrs: attrs,
+      ...EVENT_LIST(),
+      setAttribute(k, v) {
+        const key = String(k).toLowerCase();
+        attrs.set(key, String(v));
+        if (key === 'id') this.id = String(v);
+        if (key === 'class') this.className = String(v);
+      },
+      removeAttribute(k) {
+        const key = String(k).toLowerCase();
+        attrs.delete(key);
+        if (key === 'id') this.id = '';
+      },
+      getAttribute(k) {
+        const key = String(k).toLowerCase();
+        return attrs.has(key) ? attrs.get(key) : null;
+      },
+      appendChild(child) {
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = this;
+        this.childNodes.push(child);
+        linkSiblings(this);
+        return child;
+      },
+      insertBefore(child, ref) {
+        if (!ref) return this.appendChild(child);
+        if (child.parentNode) child.parentNode.removeChild(child);
+        const idx = this.childNodes.indexOf(ref);
+        child.parentNode = this;
+        if (idx >= 0) this.childNodes.splice(idx, 0, child);
+        else this.childNodes.push(child);
+        linkSiblings(this);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.childNodes.indexOf(child);
+        if (idx >= 0) {
+          this.childNodes.splice(idx, 1);
+          child.parentNode = null;
+          child.previousSibling = null;
+          child.nextSibling = null;
+          linkSiblings(this);
+        }
+        return child;
+      },
+    };
+    Object.defineProperty(node, 'textContent', {
+      get() {
+        if (nodeType === 3 || nodeType === 8) return this.nodeValue || '';
+        return this.childNodes.map((c) => c.textContent).join('');
+      },
+      set(v) {
+        if (nodeType === 3 || nodeType === 8) {
+          this.nodeValue = String(v ?? '');
+          return;
+        }
+        this.childNodes = [];
+        linkSiblings(this);
+        if (v !== '' && v != null) {
+          const t = doc.createTextNode(String(v));
+          this.appendChild(t);
+        }
+      },
+    });
+    return node;
+  }
+
+  const doc = {
+    nodeType: 9,
+    nodeName: '#document',
+    ...EVENT_LIST(),
+    createElement(tag) { return makeNode(1, String(tag).toUpperCase(), doc); },
+    createElementNS(_ns, tag) { return makeNode(1, String(tag).toUpperCase(), doc); },
+    createTextNode(text) {
+      const n = makeNode(3, '#text', doc);
+      n.nodeValue = String(text ?? '');
+      return n;
+    },
+    createComment(text) {
+      const n = makeNode(8, '#comment', doc);
+      n.nodeValue = String(text ?? '');
+      return n;
+    },
+    getElementsByTagName() { return []; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+  };
+  const win = {
+    document: doc,
+    HTMLIFrameElement: function HTMLIFrameElement() {},
+    HTMLElement: function HTMLElement() {},
+    Node: function Node() {},
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+  doc.defaultView = win;
+  doc.documentElement = doc.createElement('html');
+  doc.head = doc.createElement('head');
+  doc.body = doc.createElement('body');
+  doc.documentElement.appendChild(doc.head);
+  doc.documentElement.appendChild(doc.body);
+
+  function collectTocHeadings(rootNode, out = []) {
+    if (!rootNode) return out;
+    if (rootNode.nodeType === 1 && /^H[1-6]$/.test(rootNode.tagName)) {
+      const tocId = rootNode.getAttribute('data-toc-id');
+      if (tocId != null) {
+        out.push({
+          level: Number(rootNode.tagName[1]),
+          domId: rootNode.getAttribute('id'),
+          tocId,
+        });
+      }
+    }
+    for (const c of rootNode.childNodes || []) collectTocHeadings(c, out);
+    return out;
+  }
+
+  return { doc, win, collectTocHeadings };
+}
+
+// ── 9. 真 MarkdownRenderer 组件渲染：向后兼容 0 字节 + 100% 一致 + StrictMode + React 19 createRoot 重渲染 ──
 async function loadMarkdownRenderer() {
   let esbuild;
   try {
@@ -410,9 +743,22 @@ async function loadMarkdownRenderer() {
   writeFileSync(entry, [
     "import React from 'react';",
     "import { renderToStaticMarkup } from 'react-dom/server';",
+    "import { flushSync } from 'react-dom';",
+    "import { createRoot } from 'react-dom/client';",
     `import { MarkdownRenderer } from ${src('components/MarkdownRenderer.jsx')};`,
     'export const renderMd = (props) => renderToStaticMarkup(React.createElement(MarkdownRenderer, props));',
     'export const renderMdStrict = (props) => renderToStaticMarkup(React.createElement(React.StrictMode, null, React.createElement(MarkdownRenderer, props)));',
+    'export function mountAndRerender(container, propsSequence, onEachRender) {',
+    '  const root = createRoot(container);',
+    '  try {',
+    '    for (let i = 0; i < propsSequence.length; i += 1) {',
+    '      flushSync(() => { root.render(React.createElement(MarkdownRenderer, propsSequence[i])); });',
+    '      if (onEachRender) onEachRender(i, propsSequence[i]);',
+    '    }',
+    '  } finally {',
+    '    flushSync(() => { root.unmount(); });',
+    '  }',
+    '}',
   ].join('\n'));
   const rawPlugin = {
     name: 'r303-raw',
@@ -437,7 +783,7 @@ async function loadMarkdownRenderer() {
   return { ...mod, cleanup: () => rmSync(work, { recursive: true, force: true }) };
 }
 
-await testAsync('MarkdownRenderer: 默认无前缀 0 字节变化 + 有前缀 100% 逐项与 extractMarkdownToc 一致 + StrictMode 幂等', async () => {
+await testAsync('MarkdownRenderer: 默认 0 字节变化 + 全场景 100% 一致（含 $$/HTML/未定义引用）+ StrictMode 幂等', async () => {
   const renderer = await loadMarkdownRenderer();
   if (!renderer) {
     console.log('! 跳过 MarkdownRenderer 真渲染断言：未找到 client/node_modules/esbuild 或 react-dom');
@@ -453,7 +799,30 @@ await testAsync('MarkdownRenderer: 默认无前缀 0 字节变化 + 有前缀 10
       'Setext 二级 `code_a*b*` 标题',
       '---',
       '',
-      '## 调用 [`markdownToc.js`](/path/to/file) 与 ![图标](./logo.png)',
+      '$$',
+      '# 块级数学内注释',
+      'a + b',
+      '===',
+      'c + d',
+      '---',
+      '$$',
+      '',
+      '<div>',
+      '# HTML div 内注释',
+      '</div>',
+      '# 紧跟 div 无空行',
+      '',
+      '<pre>',
+      '# HTML pre 内注释',
+      '</pre>',
+      '# 紧跟 pre 之后可见标题',
+      '',
+      '## 比较 matrix[0][1] 性能与 [WIP][RFC] 提案',
+      '',
+      '## 调用 [`markdownToc.js`](/path/to/file) 与 [已定义][ref1] 与 ![图标](./logo.png)',
+      '',
+      '[ref1]: https://example.com/ref1',
+      '[0]: https://example.com/zero',
       '',
       '### **加粗** *斜体* ~~删除~~ `get_user_name` 与 get_user_name_by_id',
       '',
@@ -496,7 +865,7 @@ await testAsync('MarkdownRenderer: 默认无前缀 0 字节变化 + 有前缀 10
     const prefix = 'art-doc';
     const htmlPrefixed = renderer.renderMd({ content: complexDoc, headingIdPrefix: prefix });
     const toc = extractMarkdownToc(complexDoc);
-    assert.ok(toc.length >= 10, `预期至少提取 10 个标题，实际 ${toc.length}`);
+    assert.ok(toc.length >= 12, `预期至少提取 12 个标题，实际 ${toc.length}`);
 
     const renderedHeadings = [
       ...htmlPrefixed.matchAll(/<(h[1-6])\s+id="([^"]+)"\s+data-toc-id="([^"]+)"/g),
@@ -523,10 +892,57 @@ await testAsync('MarkdownRenderer: 默认无前缀 0 字节变化 + 有前缀 10
     const liMatch = htmlPrefixed.match(/<li[\s\S]*?<\/li>/);
     assert.ok(liMatch && !liMatch[0].includes('data-toc-id='), 'li 内标题不得挂锚点');
 
-    // 4. React.StrictMode 渲染逐字节一致（防双调重复递增 slug 后缀）
+    // 4. React.StrictMode 渲染逐字节一致
     const htmlStrict = renderer.renderMdStrict({ content: complexDoc, headingIdPrefix: prefix });
     assert.equal(htmlStrict, htmlPrefixed, 'React.StrictMode 渲染结果必须与普通渲染逐字节一致');
   } finally {
+    renderer.cleanup();
+  }
+});
+
+await testAsync('BUG-PKG3-02: React 19 createRoot 多次重渲染（含 headingIdPrefix="doc" -> " doc " 及 props 变更）零 slug 漂移', async () => {
+  const renderer = await loadMarkdownRenderer();
+  if (!renderer) {
+    console.log('! 跳过 React 19 createRoot 重渲染测试：未找到 client/node_modules/esbuild 或 react-dom');
+    return;
+  }
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const { doc, win, collectTocHeadings } = createMiniDom();
+  const container = doc.createElement('div');
+  doc.body.appendChild(container);
+  globalThis.document = doc;
+  globalThis.window = win;
+
+  try {
+    const md = '# 概述\n\n## 细节\n\n## 细节\n';
+    const want = [
+      { level: 1, domId: 'doc-概述', tocId: '概述' },
+      { level: 2, domId: 'doc-细节', tocId: '细节' },
+      { level: 2, domId: 'doc-细节-2', tocId: '细节-2' },
+    ];
+
+    // 同一个 createRoot 实例连续 5 轮不同 props 重渲染（含 headingIdPrefix="doc" -> " doc " 精确复现 R1）
+    renderer.mountAndRerender(
+      container,
+      [
+        { content: md, headingIdPrefix: 'doc' },
+        { content: md, headingIdPrefix: ' doc ' },
+        { content: md, headingIdPrefix: 'doc', basePath: '/tmp/v1' },
+        { content: md, headingIdPrefix: '  doc  ', basePath: '/tmp/v2', dockKeyPrefix: 'd2' },
+        { content: md, headingIdPrefix: 'doc', basePath: '/tmp/v2', isStreaming: true },
+      ],
+      (stepIdx) => {
+        assert.deepEqual(
+          collectTocHeadings(container),
+          want,
+          `第 ${stepIdx + 1} 轮重渲染后 slug 必须保持 ["概述", "细节", "细节-2"]，绝不漂移`,
+        );
+      },
+    );
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
     renderer.cleanup();
   }
 });

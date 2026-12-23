@@ -1,4 +1,4 @@
-// Markdown 目录大纲提取、稳定去重 slug、offsetParent 累加偏移与 O(log N) 二分 ScrollSpy。
+// Markdown 目录大纲提取、稳定去重 slug、rehype 锚点插件、offsetParent 累加偏移与 O(log N) 二分 ScrollSpy。
 // 纯 JS 工具集，零 React / 零强制 DOM 依赖，Node 单测与浏览器端共用。
 
 const ASCII_PUNCT = new Set(Array.from('!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~'));
@@ -49,6 +49,11 @@ function decodeHtmlEntityAt(src, start) {
     return { char: NAMED_ENTITIES[lower], end: semi + 1 };
   }
   return null;
+}
+
+// CommonMark 链接引用标签归一化：去首尾空白、折叠连续空白为单空格、小写化。
+function normalizeRefLabel(label) {
+  return String(label ?? '').trim().replace(/[ \t\r\n]+/g, ' ').toLowerCase();
 }
 
 // 从 openIdx 之后扫描恰好连续 ticks 个反引号的位置（前后字符均不为反引号）。
@@ -213,9 +218,14 @@ function findClosingEmphasis(src, fromIdx, ch, markerLen) {
 /**
  * 剥离行内 Markdown 语法（加粗/斜体/删除线/行内代码/行内数学/链接/图片 alt/自动链接/反斜杠转义/HTML 实体），
  * 返回与 react-markdown (+ remark-gfm + remark-math + rehype-katex) 渲染文本一致的干净展示文本。
+ * 引用式链接/图片仅当 refLabels 集合中存在对应归一化标签时才剥离，未定义的 [a][b] 原样保留。
  */
-export function stripInlineMarkdown(raw) {
+export function stripInlineMarkdown(raw, options = {}) {
   if (typeof raw !== 'string' || !raw) return '';
+  const refLabels = options?.refLabels instanceof Set && options.refLabels.size > 0
+    ? options.refLabels
+    : null;
+
   let out = '';
   const len = raw.length;
   let i = 0;
@@ -249,7 +259,7 @@ export function stripInlineMarkdown(raw) {
       continue;
     }
 
-    // 3. 行内数学（对应 remark-math + rehype-katex 的 annotation 源码）
+    // 3. 行内数学（对应 remark-math + rehype-katex 的原始 LaTeX 源码）
     if (ch === '$') {
       let markerLen = 0;
       while (i + markerLen < len && raw[i + markerLen] === '$') markerLen += 1;
@@ -266,46 +276,71 @@ export function stripInlineMarkdown(raw) {
       continue;
     }
 
-    // 4. 图片 ![alt](url) / ![alt][ref]
+    // 4. 图片 ![alt](url) / ![alt][ref] / ![alt][] / ![alt]（引用式须命中 refLabels）
     if (ch === '!' && raw[i + 1] === '[') {
       const closeBracket = findMatchingBracket(raw, i + 1);
       if (closeBracket >= 0) {
+        const altRaw = raw.slice(i + 2, closeBracket);
         const nextChar = raw[closeBracket + 1];
         if (nextChar === '(') {
           const closeParen = findClosingLinkParen(raw, closeBracket + 1);
           if (closeParen >= 0) {
-            out += stripInlineMarkdown(raw.slice(i + 2, closeBracket));
+            out += stripInlineMarkdown(altRaw, options);
             i = closeParen + 1;
             continue;
           }
         } else if (nextChar === '[') {
           const closeRef = findMatchingBracket(raw, closeBracket + 1);
-          if (closeRef >= 0) {
-            out += stripInlineMarkdown(raw.slice(i + 2, closeBracket));
-            i = closeRef + 1;
+          if (closeRef >= 0 && refLabels) {
+            const refRaw = raw.slice(closeBracket + 2, closeRef);
+            const lookupKey = normalizeRefLabel(refRaw === '' ? altRaw : refRaw);
+            if (lookupKey && refLabels.has(lookupKey)) {
+              out += stripInlineMarkdown(altRaw, options);
+              i = closeRef + 1;
+              continue;
+            }
+          }
+        } else if (refLabels) {
+          const lookupKey = normalizeRefLabel(altRaw);
+          if (lookupKey && refLabels.has(lookupKey)) {
+            out += stripInlineMarkdown(altRaw, options);
+            i = closeBracket + 1;
             continue;
           }
         }
       }
     }
 
-    // 5. 链接 [label](url) / [label][ref]
+    // 5. 链接 [label](url) / [label][ref] / [label][] / [label]（引用式须命中 refLabels）
     if (ch === '[') {
       const closeBracket = findMatchingBracket(raw, i);
       if (closeBracket >= 0) {
+        const labelRaw = raw.slice(i + 1, closeBracket);
         const nextChar = raw[closeBracket + 1];
         if (nextChar === '(') {
           const closeParen = findClosingLinkParen(raw, closeBracket + 1);
           if (closeParen >= 0) {
-            out += stripInlineMarkdown(raw.slice(i + 1, closeBracket));
+            out += stripInlineMarkdown(labelRaw, options);
             i = closeParen + 1;
             continue;
           }
         } else if (nextChar === '[') {
+          // CommonMark §6.5：若紧跟 '['，仅按 full/collapsed 匹配，未命中时不回退为 shortcut。
           const closeRef = findMatchingBracket(raw, closeBracket + 1);
-          if (closeRef >= 0) {
-            out += stripInlineMarkdown(raw.slice(i + 1, closeBracket));
-            i = closeRef + 1;
+          if (closeRef >= 0 && refLabels) {
+            const refRaw = raw.slice(closeBracket + 2, closeRef);
+            const lookupKey = normalizeRefLabel(refRaw === '' ? labelRaw : refRaw);
+            if (lookupKey && refLabels.has(lookupKey)) {
+              out += stripInlineMarkdown(labelRaw, options);
+              i = closeRef + 1;
+              continue;
+            }
+          }
+        } else if (refLabels) {
+          const lookupKey = normalizeRefLabel(labelRaw);
+          if (lookupKey && refLabels.has(lookupKey)) {
+            out += stripInlineMarkdown(labelRaw, options);
+            i = closeBracket + 1;
             continue;
           }
         }
@@ -338,7 +373,7 @@ export function stripInlineMarkdown(raw) {
         if (afterOpen && !/\s/.test(afterOpen)) {
           const closeIdx = findClosingEmphasis(raw, i + run, '~', run);
           if (closeIdx > i + run) {
-            out += stripInlineMarkdown(raw.slice(i + run, closeIdx));
+            out += stripInlineMarkdown(raw.slice(i + run, closeIdx), options);
             i = closeIdx + run;
             continue;
           }
@@ -362,7 +397,7 @@ export function stripInlineMarkdown(raw) {
           if (!afterOpen || /\s/.test(afterOpen)) continue;
           const closeIdx = findClosingEmphasis(raw, i + tryLen, ch, tryLen);
           if (closeIdx > i + tryLen) {
-            out += stripInlineMarkdown(raw.slice(i + tryLen, closeIdx));
+            out += stripInlineMarkdown(raw.slice(i + tryLen, closeIdx), options);
             i = closeIdx + tryLen;
             matched = true;
             break;
@@ -483,20 +518,208 @@ export function createSlugger() {
   };
 }
 
+// ── HAST 侧纯函数 rehype 插件：单次遍历确定性挂载顶层 h1–h4 id / data-toc-id ─────────
+const TOC_HEADING_TAGS = new Set(['h1', 'h2', 'h3', 'h4']);
+const SKIP_TOC_CONTAINERS = new Set(['blockquote', 'li']);
+
+function findHastKatexAnnotation(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (
+    node.type === 'element'
+    && node.tagName === 'annotation'
+    && node.properties?.encoding === 'application/x-tex'
+  ) {
+    return extractHastHeadingText(node);
+  }
+  if (!Array.isArray(node.children)) return null;
+  for (const child of node.children) {
+    const found = findHastKatexAnnotation(child);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+function extractHastHeadingText(node) {
+  if (!node || typeof node !== 'object') return '';
+  if (node.type === 'text' || node.type === 'raw') {
+    return typeof node.value === 'string' ? node.value : '';
+  }
+  if (node.type === 'element') {
+    if (node.tagName === 'img') {
+      return typeof node.properties?.alt === 'string' ? node.properties.alt : '';
+    }
+    const cls = node.properties?.className;
+    const isKatex = Array.isArray(cls)
+      ? cls.includes('katex')
+      : (typeof cls === 'string' && /\bkatex\b/.test(cls));
+    if (isKatex) {
+      const tex = findHastKatexAnnotation(node);
+      if (tex !== null) return tex;
+    }
+    const isMathml = Array.isArray(cls)
+      ? cls.includes('katex-mathml')
+      : (typeof cls === 'string' && /\bkatex-mathml\b/.test(cls));
+    if (isMathml) {
+      const tex = findHastKatexAnnotation(node);
+      return tex !== null ? tex : '';
+    }
+  }
+  if (!Array.isArray(node.children)) return '';
+  let out = '';
+  for (const child of node.children) out += extractHastHeadingText(child);
+  return out;
+}
+
+/**
+ * 创建轻量无状态 rehype 插件（建议放在 rehypeKatex 之前，也兼容放在其之后）。
+ * 每次 HAST 变换内部新建局部 createSlugger()，天然免疫 React 重渲染、StrictMode 与并发渲染漂移。
+ */
+export function createRehypeTocPlugin(headingIdPrefix) {
+  const prefix = typeof headingIdPrefix === 'string' ? headingIdPrefix.trim() : '';
+  return function rehypeTocAnchors() {
+    return function transform(tree) {
+      if (!prefix || !tree) return;
+      const nextSlug = createSlugger();
+      const visit = (node) => {
+        if (!node || typeof node !== 'object') return;
+        if (node.type === 'element') {
+          if (SKIP_TOC_CONTAINERS.has(node.tagName)) return;
+          if (TOC_HEADING_TAGS.has(node.tagName)) {
+            const plain = extractHastHeadingText(node).trim();
+            if (plain) {
+              const slug = nextSlug(plain);
+              if (!node.properties || typeof node.properties !== 'object') {
+                node.properties = {};
+              }
+              node.properties.id = `${prefix}-${slug}`;
+              node.properties['data-toc-id'] = slug;
+            }
+            return;
+          }
+        }
+        if (Array.isArray(node.children)) {
+          for (const child of node.children) visit(child);
+        }
+      };
+      visit(tree);
+    };
+  };
+}
+
+// ── 块级跳过状态机（围栏代码 / 块级数学 $$ / CommonMark HTML 块 Type 1–6） ──────────
+const BLANK_LINE_RE = /^[ \t]*$/;
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
+const MATH_OPEN_RE = /^[ ]{0,3}(\${2,})(.*)$/;
+const MATH_CLOSE_RE = /^[ ]{0,3}(\${2,})[ \t]*$/;
+const HTML_TYPE1_OPEN_RE = /^[ ]{0,3}<(pre|script|style|textarea)(?:[\s>]|$)/i;
+const HTML_TYPE1_CLOSE_RE = /<\/(?:pre|script|style|textarea)>/i;
+const HTML_TYPE6_OPEN_RE = /^[ ]{0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)/i;
+
+// 统一块跳过器，供引用定义收集与目录提取两遍扫描共用，确保跳过边界 100% 一致。
+function createBlockSkipper() {
+  let fenceChar = '';
+  let fenceLen = 0;
+  let mathLen = 0;
+  let htmlMode = null; // 'type1' | 'type2' | 'type3' | 'type4' | 'type5' | 'type6'
+
+  return function consume(line) {
+    // 1. 已在围栏代码块内
+    if (fenceLen > 0) {
+      const closeMatch = line.match(FENCE_CLOSE_RE);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      return true;
+    }
+
+    // 2. 已在块级数学 $$ ... $$ 内
+    if (mathLen > 0) {
+      const closeMatch = line.match(MATH_CLOSE_RE);
+      if (closeMatch && closeMatch[1].length >= mathLen) {
+        mathLen = 0;
+      }
+      return true;
+    }
+
+    // 3. 已在 HTML 块内
+    if (htmlMode) {
+      if (htmlMode === 'type6') {
+        // CommonMark Type 6：遇空行结束（空行本身交由调用方重置段落状态）
+        if (BLANK_LINE_RE.test(line)) {
+          htmlMode = null;
+          return false;
+        }
+        return true;
+      }
+      if (htmlMode === 'type1' && HTML_TYPE1_CLOSE_RE.test(line)) htmlMode = null;
+      else if (htmlMode === 'type2' && line.includes('-->')) htmlMode = null;
+      else if (htmlMode === 'type3' && line.includes('?>')) htmlMode = null;
+      else if (htmlMode === 'type4' && line.includes('>')) htmlMode = null;
+      else if (htmlMode === 'type5' && line.includes(']]>')) htmlMode = null;
+      return true;
+    }
+
+    // 4. 开启围栏代码块（反引号 info string 不得含反引号）
+    const fenceOpen = line.match(FENCE_OPEN_RE);
+    if (fenceOpen) {
+      const marker = fenceOpen[1];
+      const info = fenceOpen[2] || '';
+      if (marker[0] === '~' || !info.includes('`')) {
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        return true;
+      }
+    }
+
+    // 5. 开启块级数学围栏（行首 0–3 空格 + 2+ 个 $，同行剩余部分不含 $；单行 $$x$$ 不视为多行围栏）
+    const mathOpen = line.match(MATH_OPEN_RE);
+    if (mathOpen && !(mathOpen[2] || '').includes('$')) {
+      mathLen = mathOpen[1].length;
+      return true;
+    }
+
+    // 6. 开启 CommonMark HTML 块（Type 1–6 均可中断段落）
+    if (HTML_TYPE1_OPEN_RE.test(line)) {
+      if (!HTML_TYPE1_CLOSE_RE.test(line)) htmlMode = 'type1';
+      return true;
+    }
+    if (/^[ ]{0,3}<!--/.test(line)) {
+      if (!line.includes('-->')) htmlMode = 'type2';
+      return true;
+    }
+    if (/^[ ]{0,3}<\?/.test(line)) {
+      if (!line.includes('?>')) htmlMode = 'type3';
+      return true;
+    }
+    if (/^[ ]{0,3}<![A-Za-z]/.test(line)) {
+      if (!line.includes('>')) htmlMode = 'type4';
+      return true;
+    }
+    if (/^[ ]{0,3}<!\[CDATA\[/.test(line)) {
+      if (!line.includes(']]>')) htmlMode = 'type5';
+      return true;
+    }
+    if (HTML_TYPE6_OPEN_RE.test(line)) {
+      htmlMode = 'type6';
+      return true;
+    }
+
+    return false;
+  };
+}
+
 // 按 CommonMark 规范剥离 ATX 标题末尾可选的 closing `#` 序列（仅当 `#` 序列前为空白或行首且未被转义）。
 function stripAtxClosingHashes(rawContent) {
   const trimmedRight = rawContent.replace(/[ \t]+$/, '');
   const match = trimmedRight.match(/^(.*?)(?:^|[ \t]+)(#+)$/);
   if (!match) return trimmedRight;
-  // 若整个内容仅为 `#+`（无前导文本），CommonMark 视为空标题。
   const prefix = match[1];
   if (prefix === '' && /^#+$/.test(trimmedRight)) return '';
-  // 确保 `#` 前没有紧邻奇数个反斜杠（如 `## foo \#` 保留 `#`）。
   return prefix.replace(/[ \t]+$/, '');
 }
 
-const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
-const FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
 const ATX_HEADING_RE = /^[ ]{0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$/;
 const SETEXT_UNDERLINE_RE = /^[ ]{0,3}(=+|-+)[ \t]*$/;
 const THEMATIC_BREAK_RE = /^[ ]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
@@ -504,24 +727,83 @@ const BLOCKQUOTE_RE = /^[ ]{0,3}>/;
 const LIST_ITEM_RE = /^[ ]{0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/;
 const INDENTED_CODE_RE = /^(?: {4}|\t)/;
 const GFM_TABLE_SEP_RE = /^[ ]{0,3}\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[ \t]*)+\|?[ \t]*$/;
-const LINK_REF_DEF_RE = /^[ ]{0,3}\[[^\]\r\n]+\]:[ \t]*\S/;
+const LINK_REF_DEF_LINE_RE = /^[ ]{0,3}\[((?:\\[\s\S]|[^\\\[\]\r\n])+)\]:[ \t]*(.*)$/;
+
+// 判断是否为合法 CommonMark 链接引用定义，返回归一化标签（含支持 URL 写在下一行的形式）。
+function matchLinkRefDefinition(lines, idx) {
+  const match = lines[idx].match(LINK_REF_DEF_LINE_RE);
+  if (!match) return null;
+  const label = normalizeRefLabel(match[1]);
+  if (!label) return null;
+  const rest = match[2].trim();
+  if (rest) return { label, consumedNextLine: false };
+  // 允许 URL 目标位于紧随其后的下一非空行
+  if (idx + 1 < lines.length && !BLANK_LINE_RE.test(lines[idx + 1])) {
+    const nextTrimmed = lines[idx + 1].trim();
+    if (nextTrimmed && !SETEXT_UNDERLINE_RE.test(lines[idx + 1]) && !ATX_HEADING_RE.test(lines[idx + 1])) {
+      return { label, consumedNextLine: true };
+    }
+  }
+  return null;
+}
+
+// 预扫描文档中的链接引用定义 `[label]: url`，跳过围栏/数学块/HTML 块/缩进代码块与段落内部行。
+function collectLinkRefDefinitions(lines) {
+  const refLabels = new Set();
+  const skipBlock = createBlockSkipper();
+  let inParagraph = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (skipBlock(line)) {
+      inParagraph = false;
+      continue;
+    }
+    if (BLANK_LINE_RE.test(line)) {
+      inParagraph = false;
+      continue;
+    }
+    if (ATX_HEADING_RE.test(line) || THEMATIC_BREAK_RE.test(line)) {
+      inParagraph = false;
+      continue;
+    }
+    if (!inParagraph) {
+      if (INDENTED_CODE_RE.test(line)) continue;
+      // 去掉行首引用/列表前缀后仍可识别顶层定义（此处主路径覆盖文档级顶层定义）
+      const def = matchLinkRefDefinition(lines, i);
+      if (def) {
+        refLabels.add(def.label);
+        if (def.consumedNextLine) i += 1;
+        continue;
+      }
+      if (BLOCKQUOTE_RE.test(line) || LIST_ITEM_RE.test(line)) {
+        continue;
+      }
+      inParagraph = true;
+    } else if (SETEXT_UNDERLINE_RE.test(line)) {
+      inParagraph = false;
+    }
+  }
+
+  return refLabels;
+}
 
 /**
  * 提取 Markdown 顶层目录大纲（ATX H1–H4 与 Setext H1–H2，忽略 H5–H6）。
- * 完整跳过反引号（```+）与波浪线（~~~+）围栏代码块、缩进代码块及多行 HTML 注释。
+ * 完整跳过反引号/波浪线围栏代码块、块级数学 $$...$$、CommonMark HTML 块（Type 1–6）与缩进代码块。
+ * 仅对文档中已定义的引用链接标签执行引用剥离，未定义的 [a][b] 原样保留。
  * 返回 [{ id, level, text, rawLine, line }]。
  */
 export function extractMarkdownToc(markdownText) {
   if (typeof markdownText !== 'string' || !markdownText) return [];
 
   const lines = markdownText.split(/\r\n|\n|\r/);
+  const refLabels = collectLinkRefDefinitions(lines);
+  const inlineOpts = refLabels.size > 0 ? { refLabels } : {};
+  const skipBlock = createBlockSkipper();
   const nextSlug = createSlugger();
   const items = [];
 
-  let inFence = false;
-  let fenceChar = '';
-  let fenceLen = 0;
-  let inHtmlComment = false;
   let inNonParaBlock = false;
   let paraLines = [];
   let paraStartLine = 0;
@@ -530,58 +812,27 @@ export function extractMarkdownToc(markdownText) {
     const line = lines[i];
     const lineNo = i + 1;
 
-    // 1. 围栏代码块内：只检测严格匹配的闭合围栏
-    if (inFence) {
-      const closeMatch = line.match(FENCE_CLOSE_RE);
-      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
-        inFence = false;
-        fenceChar = '';
-        fenceLen = 0;
-      }
-      continue;
-    }
-
-    // 2. 多行 HTML 注释内
-    if (inHtmlComment) {
-      if (line.includes('-->')) inHtmlComment = false;
-      continue;
-    }
-
-    // 3. 空行：结束段落与列表/引用/表格上下文
-    if (/^[ \t]*$/.test(line)) {
+    // 1. 围栏代码块 / 块级数学 $$ / HTML 块（Type 1–6）统一跳过
+    if (skipBlock(line)) {
       paraLines = [];
       inNonParaBlock = false;
       continue;
     }
 
-    // 4. 围栏代码块开启（反引号围栏 info string 不得含反引号）
-    const openMatch = line.match(FENCE_OPEN_RE);
-    if (openMatch) {
-      const marker = openMatch[1];
-      const info = openMatch[2] || '';
-      if (marker[0] === '~' || !info.includes('`')) {
-        inFence = true;
-        fenceChar = marker[0];
-        fenceLen = marker.length;
-        paraLines = [];
-        inNonParaBlock = false;
-        continue;
-      }
-    }
-
-    // 5. 多行 HTML 注释开始（仅块级起始）
-    if (paraLines.length === 0 && !inNonParaBlock && /^[ ]{0,3}<!--/.test(line)) {
-      if (!line.includes('-->')) inHtmlComment = true;
+    // 2. 空行：结束段落与列表/引用/表格上下文
+    if (BLANK_LINE_RE.test(line)) {
+      paraLines = [];
+      inNonParaBlock = false;
       continue;
     }
 
-    // 6. Setext 下划线（=== 为 H1，--- 为 H2；要求前面紧接非空普通段落）
+    // 3. Setext 下划线（=== 为 H1，--- 为 H2；要求前面紧接非空普通段落）
     if (paraLines.length > 0) {
       const setextMatch = line.match(SETEXT_UNDERLINE_RE);
       if (setextMatch) {
         const level = setextMatch[1][0] === '=' ? 1 : 2;
         const rawContent = paraLines.map((l) => l.trim()).join(' ');
-        const text = stripInlineMarkdown(rawContent);
+        const text = stripInlineMarkdown(rawContent, inlineOpts);
         if (text) {
           items.push({
             id: nextSlug(text),
@@ -597,7 +848,7 @@ export function extractMarkdownToc(markdownText) {
       }
     }
 
-    // 7. ATX 标题（H1–H4 录入；H5–H6 忽略；按 CommonMark 规范中断列表/引用/表格与段落）
+    // 4. ATX 标题（H1–H4 录入；H5–H6 忽略；按 CommonMark 规范中断列表/引用/表格与段落）
     const atxMatch = line.match(ATX_HEADING_RE);
     if (atxMatch) {
       paraLines = [];
@@ -605,7 +856,7 @@ export function extractMarkdownToc(markdownText) {
       const level = atxMatch[1].length;
       if (level <= 4) {
         const rawContent = stripAtxClosingHashes((atxMatch[2] || '').trim());
-        const text = stripInlineMarkdown(rawContent);
+        const text = stripInlineMarkdown(rawContent, inlineOpts);
         if (text) {
           items.push({
             id: nextSlug(text),
@@ -619,14 +870,14 @@ export function extractMarkdownToc(markdownText) {
       continue;
     }
 
-    // 8. 水平线：中断任何上下文
+    // 5. 水平线：中断任何上下文
     if (THEMATIC_BREAK_RE.test(line)) {
       paraLines = [];
       inNonParaBlock = false;
       continue;
     }
 
-    // 9. 引用块 / 列表项 / GFM 表格体：进入非普通段落上下文，避免其续行后接 `---` 被误判为 Setext
+    // 6. 引用块 / 列表项 / GFM 表格体：进入非普通段落上下文，避免其续行后接 `---` 被误判为 Setext
     if (BLOCKQUOTE_RE.test(line)) {
       paraLines = [];
       inNonParaBlock = true;
@@ -650,12 +901,17 @@ export function extractMarkdownToc(markdownText) {
       continue;
     }
 
-    // 10. 缩进代码块与链接引用定义（非段落续行时，不可作为 Setext 标题段落）
-    if (paraLines.length === 0 && (INDENTED_CODE_RE.test(line) || LINK_REF_DEF_RE.test(line))) {
-      continue;
+    // 7. 缩进代码块与链接引用定义（非段落续行时，不可作为 Setext 标题段落）
+    if (paraLines.length === 0) {
+      if (INDENTED_CODE_RE.test(line)) continue;
+      const def = matchLinkRefDefinition(lines, i);
+      if (def) {
+        if (def.consumedNextLine) i += 1;
+        continue;
+      }
     }
 
-    // 11. 普通段落行（累积以便识别后续 Setext 下划线）
+    // 8. 普通段落行（累积以便识别后续 Setext 下划线）
     if (paraLines.length === 0) paraStartLine = lineNo;
     paraLines.push(line);
   }
@@ -730,17 +986,21 @@ export function relativeOffsetTop(el, scrollContainer) {
 /**
  * O(log N) 二分查找当前滚动位置应高亮的目录标题 id（零 DOM 访问）。
  * offsets 须按 top 升序排列：[{ id, top }]。
- * 返回最后一个满足 item.top <= scrollTop + activationOffset 的 id；
- * 尚未滚至首标题时返回首项 id；空列表返回 null。
+ * - scrollTop === -Infinity 返回首项 id；+Infinity 返回末项 id；仅 NaN/非数字回落 0；
+ * - 常规值返回最后一个满足 item.top <= scrollTop + activationOffset 的 id；
+ * - 尚未滚至首标题时返回首项 id；空列表返回 null。
  */
 export function findActiveTocId(offsets, scrollTop, activationOffset = 24) {
   if (!Array.isArray(offsets) || offsets.length === 0) return null;
-  const st = Number.isFinite(scrollTop) ? scrollTop : 0;
+  if (scrollTop === -Infinity) return offsets[0]?.id ?? null;
+  if (scrollTop === Infinity) return offsets[offsets.length - 1]?.id ?? null;
+
+  const st = typeof scrollTop === 'number' && !Number.isNaN(scrollTop) ? scrollTop : 0;
   const offset = Number.isFinite(activationOffset) ? activationOffset : 24;
   const threshold = st + offset;
 
   if (threshold < offsets[0].top) {
-    return offsets[0].id ?? null;
+    return offsets[0]?.id ?? null;
   }
 
   let lo = 0;

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useMemo } from 'react';
+import React, { useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -8,7 +8,7 @@ import { openExternalUrl } from '../utils/openExternal.js';
 import {
   resolveImageSrc, preprocessImages, oversizedImageDataNote,
 } from '../utils/markdownImages.js';
-import { createSlugger, extractHeadingText } from '../utils/markdownToc.js';
+import { createRehypeTocPlugin } from '../utils/markdownToc.js';
 import { ArtifactPreview, isPreviewable } from './ArtifactPreview.jsx';
 import { CodeBlock } from './CodeBlock.jsx';
 import { isGenuiLang } from './GenuiFence.jsx';
@@ -54,55 +54,29 @@ function renderCode({ children, className, node, dockKeyPrefix, isStreaming, ...
   );
 }
 
-const HEADING_CLASSES = {
-  h1: 'text-[1.5em] font-display font-semibold text-ink mt-6 mb-3 pb-2 border-b border-canvas-deep',
-  h2: 'text-[1.3em] font-display font-semibold text-ink mt-5 mb-2.5 pb-1.5 border-b border-canvas-deep/60',
-  h3: 'text-[1.12em] font-display font-medium text-ink-soft mt-4 mb-2',
-  h4: 'text-[1em] font-display font-medium text-ink-soft mt-3 mb-1.5',
-};
-
-// 仅在启用 headingIdPrefix 时用于屏蔽引用块/列表内部标题，与 extractMarkdownToc 保持 100% 一致。
-const TocHeadingScopeContext = createContext(true);
-
-function TocHeading({ tag: Tag, className, headingIdPrefix, resolveSlug, node, children }) {
-  const inTopLevel = useContext(TocHeadingScopeContext);
-  if (!inTopLevel) {
-    return <Tag className={className}>{children}</Tag>;
-  }
-  const slug = resolveSlug(node, children);
-  if (!slug) {
-    return <Tag className={className}>{children}</Tag>;
-  }
-  return (
-    <Tag
-      id={`${headingIdPrefix}-${slug}`}
-      data-toc-id={slug}
-      className={className}
-    >
-      {children}
-    </Tag>
-  );
-}
+const DEFAULT_REHYPE_PLUGINS = [rehypeKatex];
 
 const markdownComponents = {
   // ── Headings ──────────────────────────────────────────────────
-  h1: ({ children }) => (
-    <h1 className={HEADING_CLASSES.h1}>
+  // 未启用 headingIdPrefix 时 rehypeTocAnchors 不挂载，id / data-toc-id 均为 undefined，
+  // React 不输出空属性，保证聊天区既有渲染 0 字节变化。
+  h1: ({ children, id, 'data-toc-id': tocId }) => (
+    <h1 id={id} data-toc-id={tocId} className="text-[1.5em] font-display font-semibold text-ink mt-6 mb-3 pb-2 border-b border-canvas-deep">
       {children}
     </h1>
   ),
-  h2: ({ children }) => (
-    <h2 className={HEADING_CLASSES.h2}>
+  h2: ({ children, id, 'data-toc-id': tocId }) => (
+    <h2 id={id} data-toc-id={tocId} className="text-[1.3em] font-display font-semibold text-ink mt-5 mb-2.5 pb-1.5 border-b border-canvas-deep/60">
       {children}
     </h2>
   ),
-  h3: ({ children }) => (
-    <h3 className={HEADING_CLASSES.h3}>
+  h3: ({ children, id, 'data-toc-id': tocId }) => (
+    <h3 id={id} data-toc-id={tocId} className="text-[1.12em] font-display font-medium text-ink-soft mt-4 mb-2">
       {children}
     </h3>
   ),
-  h4: ({ children }) => (
-    <h4 className={HEADING_CLASSES.h4}>
+  h4: ({ children, id, 'data-toc-id': tocId }) => (
+    <h4 id={id} data-toc-id={tocId} className="text-[1em] font-display font-medium text-ink-soft mt-3 mb-1.5">
       {children}
     </h4>
   ),
@@ -225,9 +199,9 @@ const markdownComponents = {
 export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   content, basePath, dockKeyPrefix, isStreaming = false, headingIdPrefix = '',
 }) {
-  // basePath/dockKeyPrefix 变化时才重建 baseComponents,避免每次渲染都生成新组件。
+  // basePath/dockKeyPrefix 变化时才重建 components,避免每次渲染都生成新组件。
   // dockKeyPrefix 在流式全程稳定(turn.uuid 恒为 'streaming' 哨兵 + 块序号),故不会抖动。
-  const baseComponents = useMemo(() => ({
+  const components = useMemo(() => ({
     ...markdownComponents,
     // #3 注入 dockKeyPrefix,让可预览代码块拿到稳定停靠身份。
     code: (props) => renderCode({ ...props, dockKeyPrefix, isStreaming }),
@@ -268,86 +242,13 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
 
   const normalizedHeadingPrefix = typeof headingIdPrefix === 'string' ? headingIdPrefix.trim() : '';
 
-  // 仅当显式传入非空 headingIdPrefix 时挂载 h1-h4 锚点；未传/空串时直接复用 baseComponents，
-  // 保持聊天区既有渲染输出与 DOM 属性 0 字节变化。
-  const components = useMemo(() => {
-    if (!normalizedHeadingPrefix) return baseComponents;
-    const nextSlug = createSlugger();
-    // 以 HAST node 对象为键缓存 slug，保证 React StrictMode 双调组件时完全幂等，绝不重复递增后缀。
-    const nodeSlugs = new WeakMap();
-    const resolveSlug = (node, children) => {
-      if (node && typeof node === 'object' && nodeSlugs.has(node)) {
-        return nodeSlugs.get(node);
-      }
-      const plain = extractHeadingText(children).trim();
-      const slug = plain ? nextSlug(plain) : '';
-      if (node && typeof node === 'object') {
-        nodeSlugs.set(node, slug);
-      }
-      return slug;
-    };
-    return {
-      ...baseComponents,
-      h1: ({ children, node }) => (
-        <TocHeading
-          tag="h1"
-          className={HEADING_CLASSES.h1}
-          headingIdPrefix={normalizedHeadingPrefix}
-          resolveSlug={resolveSlug}
-          node={node}
-        >
-          {children}
-        </TocHeading>
-      ),
-      h2: ({ children, node }) => (
-        <TocHeading
-          tag="h2"
-          className={HEADING_CLASSES.h2}
-          headingIdPrefix={normalizedHeadingPrefix}
-          resolveSlug={resolveSlug}
-          node={node}
-        >
-          {children}
-        </TocHeading>
-      ),
-      h3: ({ children, node }) => (
-        <TocHeading
-          tag="h3"
-          className={HEADING_CLASSES.h3}
-          headingIdPrefix={normalizedHeadingPrefix}
-          resolveSlug={resolveSlug}
-          node={node}
-        >
-          {children}
-        </TocHeading>
-      ),
-      h4: ({ children, node }) => (
-        <TocHeading
-          tag="h4"
-          className={HEADING_CLASSES.h4}
-          headingIdPrefix={normalizedHeadingPrefix}
-          resolveSlug={resolveSlug}
-          node={node}
-        >
-          {children}
-        </TocHeading>
-      ),
-      blockquote: ({ children }) => (
-        <blockquote className="md-quote">
-          <TocHeadingScopeContext.Provider value={false}>
-            {children}
-          </TocHeadingScopeContext.Provider>
-        </blockquote>
-      ),
-      li: ({ children }) => (
-        <li className="leading-relaxed">
-          <TocHeadingScopeContext.Provider value={false}>
-            {children}
-          </TocHeadingScopeContext.Provider>
-        </li>
-      ),
-    };
-  }, [baseComponents, normalizedHeadingPrefix, content, text]);
+  // 仅当显式传入非空 headingIdPrefix 时在 rehypeKatex 之前挂入无状态 rehypeTocAnchors 插件：
+  // 每次 HAST 变换内部新建 createSlugger()，天然免疫 React 重渲染/StrictMode 漂移，
+  // 且未传或空串时仍使用 DEFAULT_REHYPE_PLUGINS（0 字节变化）。
+  const rehypePlugins = useMemo(
+    () => (normalizedHeadingPrefix ? [createRehypeTocPlugin(normalizedHeadingPrefix), rehypeKatex] : DEFAULT_REHYPE_PLUGINS),
+    [normalizedHeadingPrefix],
+  );
 
   return (
     <div className="markdown-content text-[15px] font-reading leading-relaxed">
@@ -363,7 +264,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
           如需可后续加预处理转换。 */}
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex]}
+        rehypePlugins={rehypePlugins}
         components={components}
         urlTransform={(u) => u}
       >
