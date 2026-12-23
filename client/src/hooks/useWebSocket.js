@@ -6,6 +6,7 @@ import { dropStreamSnapshot } from '../utils/reattach.js';
 import { sessionWhitelistAllows } from '../utils/sessionAllow.js';
 import { isDangerousCommand as isDangerousToolCommand } from '../../../server/utils/perm-shared.js';
 import { getSkinState, deactivateSkin } from '../utils/skins.js';
+import { syncMediaLyricsEnabled, getMediaLyricsPrefSeq } from '../utils/mediaBridge.js';
 import { handleXsWsEvent } from '../utils/xsession.js';
 import { setCuGrantToken, loadCuGrantTokenFromTauri, refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
 
@@ -265,19 +266,21 @@ export function useWebSocket() {
         void loadCuGrantTokenFromTauri();
         // 重连成功即补拉断线期间错过的权限卡(首连时列表通常为空,幂等无害)。
         refetchPendingPermissions();
+        // r298: 首连与断线重连均异步水合联网歌词开关态至宿主模块私有通道，实现首载/刷新即同步双端短路。
+        // 携带调用前 seq 防止晚回来的初始 GET 覆盖期间发生的本地切换或 WS 广播。
+        const prefSeq = getMediaLyricsPrefSeq();
+        fetch('/api/prefs/media-lyrics', { cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((body) => {
+            if (prefSeq === getMediaLyricsPrefSeq() && typeof body?.enabled === 'boolean') {
+              syncMediaLyricsEnabled(body.enabled);
+            }
+          })
+          .catch(() => {});
         // 断线期间的 file-change 等广播已永久丢失(Tailscale 半死连接常态)→ 重连
         // 即广播一次对账事件,SessionDetail/侧栏各自 silent refetch,与权限卡同构。
         if (hadConnected) {
           window.dispatchEvent(new CustomEvent('cgui:ws-reconnected'));
-          // r298: 重连后异步校对一次联网歌词开关状态，避免断线期间错过 media-lyrics 广播。
-          fetch('/api/prefs/media-lyrics', { cache: 'no-store' })
-            .then((r) => (r.ok ? r.json() : null))
-            .then((body) => {
-              if (typeof body?.enabled === 'boolean') {
-                window.dispatchEvent(new CustomEvent('cgui:media-lyrics', { detail: { enabled: body.enabled } }));
-              }
-            })
-            .catch(() => {});
         }
         hadConnected = true;
       };
@@ -309,9 +312,9 @@ export function useWebSocket() {
             case 'image-inline':
               if (typeof data.enabled === 'boolean') window.dispatchEvent(new CustomEvent('cgui:image-inline', { detail: { enabled: data.enabled } }));
               break;
-            // r298:「允许联网获取同步歌词（lrclib.net）」开关跨窗口实时同步。
+            // r298:「允许联网获取同步歌词（lrclib.net）」开关经模块私有通道跨窗口实时同步（防皮肤伪造全局事件）。
             case 'media-lyrics':
-              if (typeof data.enabled === 'boolean') window.dispatchEvent(new CustomEvent('cgui:media-lyrics', { detail: { enabled: data.enabled } }));
+              if (typeof data.enabled === 'boolean') syncMediaLyricsEnabled(data.enabled);
               break;
             case 'provider-change':
               // ~/.claude/settings.json changed (e.g. `cc switch`). Tell any

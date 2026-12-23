@@ -117,6 +117,7 @@ export function createMediaService(deps = {}) {
   let inFlightControl = false;
 
   let lastOpenAt = 0;
+  let inFlightOpen = false;
 
   function makeFallbackEmpty(ts) {
     return normalizeMediaStatus({ available: false, canControl: false }, platform, ts);
@@ -265,6 +266,17 @@ export function createMediaService(deps = {}) {
       }
 
       const t = now();
+      if (inFlightOpen) {
+        return {
+          status: 429,
+          body: {
+            ok: false,
+            code: 'RATE_LIMITED',
+            error: '操作过于频繁，请稍后再试',
+            retryAfterMs: OPEN_THROTTLE_MS,
+          },
+        };
+      }
       if (lastOpenAt > 0 && t - lastOpenAt < OPEN_THROTTLE_MS) {
         return {
           status: 429,
@@ -278,6 +290,7 @@ export function createMediaService(deps = {}) {
       }
 
       lastOpenAt = t;
+      inFlightOpen = true;
       try {
         const result = await adapter.openApp(app);
         if (result?.opened === true) {
@@ -307,6 +320,8 @@ export function createMediaService(deps = {}) {
             error: '打开音乐应用失败',
           },
         };
+      } finally {
+        inFlightOpen = false;
       }
     },
   };

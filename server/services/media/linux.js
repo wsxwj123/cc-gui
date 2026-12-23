@@ -12,7 +12,7 @@ const CMD_MAX_BUFFER = 128 * 1024;
 const MISSING_PLAYERCTL_TTL_MS = 60_000;
 const SPAWN_ERROR_WINDOW_MS = 150;
 
-const SAFE_PLAYER_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_PLAYER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const METADATA_FORMAT = '{{status}}\x1f{{playerName}}\x1f{{xesam:title}}\x1f{{xesam:artist}}\x1f{{xesam:album}}\x1f{{position}}\x1f{{mpris:length}}\x1e';
 
 const LINUX_CONTROL_CMD = Object.freeze({
@@ -194,7 +194,9 @@ export function createLinuxAdapter(deps = {}) {
     },
 
     async control(action) {
-      const cmd = LINUX_CONTROL_CMD[action];
+      const cmd = typeof action === 'string' && Object.hasOwn(LINUX_CONTROL_CMD, action)
+        ? LINUX_CONTROL_CMD[action]
+        : null;
       if (!cmd) return { executed: false, reason: 'UNAVAILABLE' };
       const available = await ensurePlayerctl();
       if (!available) return { executed: false, reason: 'UNAVAILABLE' };
@@ -226,7 +228,9 @@ export function createLinuxAdapter(deps = {}) {
       if (!env.DISPLAY && !env.WAYLAND_DISPLAY) {
         return { opened: false, reason: 'APP_NOT_FOUND' };
       }
-      const candidates = app === 'auto' ? APP_LIST : (SUPPORTED_APPS[app] ? [SUPPORTED_APPS[app]] : []);
+      const candidates = app === 'auto'
+        ? APP_LIST
+        : (typeof app === 'string' && Object.hasOwn(SUPPORTED_APPS, app) ? [SUPPORTED_APPS[app]] : []);
       if (candidates.length === 0) return { opened: false, reason: 'APP_NOT_FOUND' };
 
       let pickedApp = null;

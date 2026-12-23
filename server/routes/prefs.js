@@ -48,6 +48,14 @@ export function readMediaLyricsEnabledSync() {
   catch { return true; }
 }
 
+// r298: 联网歌词开关关闭时的进程内通知钩子（供 lyricsService 立即清 LRU 并 abort 在途上游请求，避免循环依赖）。
+const mediaLyricsDisabledHooks = new Set();
+export function registerMediaLyricsDisabledHook(fn) {
+  if (typeof fn !== 'function') return () => {};
+  mediaLyricsDisabledHooks.add(fn);
+  return () => { mediaLyricsDisabledHooks.delete(fn); };
+}
+
 // r151b:跨会话消息总开关 xsEnabled(默认关,接口 X.3.5)的同步读取,同 readThirdPartyAutoSync 的口径:
 // 文件不存在、损坏、键缺失或值不是布尔 true(含手写的 "true"、1)→ false;只读,不报错、不改写文件。
 // 同步是因为 /api/xsession/* 的开关闸门与 /chat 入口钩子都在请求路径上直接判。
@@ -486,6 +494,11 @@ router.put('/prefs/media-lyrics', async (req, res) => {
     await updatePrefs((prefs) => { prefs.mediaLyricsEnabled = enabled; });
   } catch {
     return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '保存失败，请重试' });
+  }
+  if (enabled === false) {
+    for (const hook of [...mediaLyricsDisabledHooks]) {
+      try { hook(); } catch {}
+    }
   }
   broadcast({ type: 'media-lyrics', enabled });
   res.json({ ok: true, enabled });

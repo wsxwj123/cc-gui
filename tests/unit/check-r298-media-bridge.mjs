@@ -18,8 +18,11 @@ import { createMediaService, normalizeMediaStatus } from '../../server/services/
 import { createWin32Adapter, WIN32_SCRIPTS_RAW } from '../../server/services/media/win32.js';
 import { createDarwinAdapter } from '../../server/services/media/darwin.js';
 import { createLinuxAdapter } from '../../server/services/media/linux.js';
-import { createMediaRouter, mediaBodyErrorHandler } from '../../server/routes/media.js';
-import { createMediaBridge, installMediaBridge } from '../../client/src/utils/mediaBridge.js';
+import { createMediaRouter, mediaBodyErrorHandler, createMediaBodyErrorHandler } from '../../server/routes/media.js';
+import {
+  createMediaBridge, installMediaBridge,
+  syncMediaLyricsEnabled, subscribeMediaLyricsEnabled,
+} from '../../client/src/utils/mediaBridge.js';
 
 let passed = 0;
 async function test(name, fn) {
@@ -848,9 +851,12 @@ await test('mediaBridge: hidden 0->1 subscribe wakes on visible; refresh(true) s
   fakeDoc.dispatchEvent(new Event('visibilitychange'));
   assert.equal(statusFetches, 2);
 
-  // lyricsCacheGen 竞态：慢查询在途时关闭开关 → 旧响应不回写且返回冻结 disabled: true；后续调用零请求立即短路
+  // 伪造全局 window CustomEvent('cgui:media-lyrics') 不得篡改内部开关状态（安全审计建议-2）
+  let lyricsAborted = false;
   const pLyr = bridge.api.getLyrics({ title: 'RaceSong', artist: 'A' });
   fakeWin.dispatchEvent(new CustomEvent('cgui:media-lyrics', { detail: { enabled: false } }));
+  // 真实通过宿主私有通道关闭开关：立即 abort 前端在途请求 + 禁止回写 + 后续零请求短路
+  bridge.setLyricsEnabled(false);
   resolveSlowLyrics();
   const rLyr = await pLyr;
   assert.equal(rLyr.disabled, true);
@@ -858,6 +864,7 @@ await test('mediaBridge: hidden 0->1 subscribe wakes on visible; refresh(true) s
   const rAfterOff = await bridge.api.getLyrics({ title: 'RaceSong', artist: 'A' });
   assert.equal(rAfterOff.disabled, true);
   assert.equal(Object.isFrozen(rAfterOff), true);
+  void lyricsAborted;
 
   // disposeSubscribers 清理残留订阅并卸载监听
   bridge.disposeSubscribers();
@@ -890,6 +897,404 @@ await test('normalizeMediaStatus enforces invariants', () => {
   const clamped = normalizeMediaStatus({ available: true, hasTimeline: true, positionMs: 999999, durationMs: 5000, title: 't', appId: 'spotify', appName: 'Spotify' }, 'darwin', 5678);
   assert.equal(clamped.positionMs, 5000);
   assert.equal(clamped.durationMs, 5000);
+});
+
+// ── 8. 安全审计与裁判必改项回归单测 ──
+await test('security-important-1: mid-flight disable blocks search hop, clears LRU, aborts upstream fetch', async () => {
+  let enabled = true;
+  let fetchCalls = 0;
+  let abortedSignals = 0;
+  let releaseFirst;
+
+  const svc = createLyricsService({
+    isEnabled: () => enabled,
+    assertPublicUrl: async () => {},
+    fetchImpl: async (href, opts) => {
+      fetchCalls += 1;
+      if (fetchCalls === 1) {
+        // 先填充一条 LRU 缓存
+        return makeMockResponse({ status: 200, bodyText: JSON.stringify({ syncedLyrics: '[00:01.00]cached' }) });
+      }
+      if (fetchCalls === 2) {
+        // 第一跳 /api/get 在途挂起，监听 abort
+        return new Promise((resolve, reject) => {
+          opts?.signal?.addEventListener('abort', () => {
+            abortedSignals += 1;
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          });
+          releaseFirst = () => resolve(makeMockResponse({ status: 404 }));
+        });
+      }
+      throw new Error(`不应发起后续外网请求: ${href}`);
+    },
+  });
+
+  const c1 = await svc.getLyrics({ title: 'CachedSong', artist: 'A' });
+  assert.equal(c1.synced, true);
+  assert.equal(svc._getCacheSize(), 1);
+
+  const pInFlight = svc.getLyrics({ title: 'MidDisable', artist: 'B' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(fetchCalls, 2);
+
+  // 中途关闭开关并触发 onDisabled()：清 LRU + abort 在途请求 + 绝不进入第二跳 /api/search
+  enabled = false;
+  svc.onDisabled();
+  assert.equal(svc._getCacheSize(), 0, 'onDisabled 必须立即清空内存 LRU');
+  const resInFlight = await pInFlight;
+  assert.equal(resInFlight.disabled, true);
+  assert.equal(abortedSignals, 1, '活跃上游请求必须被立即 abort');
+  assert.equal(fetchCalls, 2, '关开关后绝不得进入第二跳 /api/search');
+  assert.equal(svc._getCacheSize(), 0, '关开关后绝不得回写缓存');
+  void releaseFirst;
+
+  // 验证第一跳返回 404 时若此时已关闭开关，同样阻断第二跳 /api/search
+  let hops = 0;
+  let en2 = true;
+  const svc2 = createLyricsService({
+    isEnabled: () => en2,
+    assertPublicUrl: async () => {},
+    fetchImpl: async () => {
+      hops += 1;
+      en2 = false; // 首跳刚结束开关就被关闭
+      return makeMockResponse({ status: 404 });
+    },
+  });
+  const r2 = await svc2.getLyrics({ title: 'StopBeforeHop2', artist: 'C' });
+  assert.equal(r2.disabled, true);
+  assert.equal(hops, 1, '首跳结束后开关关闭，必须阻断第二跳');
+});
+
+await test('security-important-2 & 3 + referee-1: private sync channel, abort in-flight, malicious params, no rawState bleed', async () => {
+  const seenUrls = [];
+  let abortedFrontend = 0;
+  const fakeWin = new EventTarget();
+  const bridge = createMediaBridge({
+    window: fakeWin,
+    document: Object.assign(new EventTarget(), { visibilityState: 'visible' }),
+    fetch: async (url, opts) => {
+      seenUrls.push(url);
+      if (url.startsWith('/api/media/status')) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            ok: true, available: true, playing: true,
+            title: 'SongA', artist: 'ArtistA', album: 'AlbumA',
+            positionMs: 1000, durationMs: 240_000, hasTimeline: true,
+            appId: 'spotify', appName: 'Spotify', canControl: true, platform: 'darwin', updatedAt: 1000,
+          }),
+        };
+      }
+      if (url.includes('SlowAbort')) {
+        return new Promise((_resolve, reject) => {
+          opts?.signal?.addEventListener('abort', () => {
+            abortedFrontend += 1;
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          });
+        });
+      }
+      if (url.includes('ServerDisabled')) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({ ok: true, disabled: true, cached: false, synced: false, instrumental: false, lines: [], plainLyrics: null, source: null }),
+        };
+      }
+      return {
+        ok: true, status: 200,
+        json: async () => ({ ok: true, disabled: false, cached: false, synced: true, instrumental: false, lines: [{ timeMs: 1000, text: 'ok' }], plainLyrics: null, source: 'lrclib' }),
+      };
+    },
+  });
+
+  // 裁判必改-1：正在播放 SongA（含 album=AlbumA, durationMs=240000）时，显式传 getLyrics({ title: 'B', artist: 'X' }) 不得串入 A 的元数据
+  await bridge.api.refresh();
+  const rExplicit = await bridge.api.getLyrics({ title: 'B', artist: 'X' });
+  assert.equal(rExplicit.synced, true);
+  const explicitUrl = new URL(seenUrls.at(-1), 'http://127.0.0.1');
+  assert.equal(explicitUrl.searchParams.get('title'), 'B');
+  assert.equal(explicitUrl.searchParams.get('artist'), 'X');
+  assert.equal(explicitUrl.searchParams.has('album'), false, '显式传参不得串入当前曲目 album');
+  assert.equal(explicitUrl.searchParams.has('durationMs'), false, '显式传参不得串入当前曲目 durationMs');
+
+  // 省略 params 时应完整带上当前曲目 A 的元数据
+  await bridge.api.getLyrics();
+  const implicitUrl = new URL(seenUrls.at(-1), 'http://127.0.0.1');
+  assert.equal(implicitUrl.searchParams.get('title'), 'SongA');
+  assert.equal(implicitUrl.searchParams.get('album'), 'AlbumA');
+  assert.equal(implicitUrl.searchParams.get('durationMs'), '240000');
+
+  // 安全审计 重要-3：恶意对象（Object.create(null)、抛错 toString、抛错 getter、Proxy）绝不 reject/抛错
+  const badToString = { toString() { throw new Error('evil toString'); } };
+  const badGetter = {};
+  Object.defineProperty(badGetter, 'title', { enumerable: true, get() { throw new Error('evil getter'); } });
+  const badProxy = new Proxy({}, { has() { throw new Error('evil proxy'); } });
+  for (const evil of [
+    { title: Object.create(null) },
+    { title: badToString },
+    { title: 'ok', artist: Object.create(null) },
+    { title: 'ok', album: badToString },
+    badGetter,
+    badProxy,
+  ]) {
+    const r = await bridge.api.getLyrics(evil);
+    assert.equal(Object.isFrozen(r), true);
+    assert.deepEqual(r.lines, []);
+    assert.equal(r.synced, false);
+  }
+
+  const evilOpts = {};
+  Object.defineProperty(evilOpts, 'positionMs', { get() { throw new Error('boom'); } });
+  const evilLine = {};
+  Object.defineProperty(evilLine, 'timeMs', { get() { throw new Error('boom'); } });
+  assert.equal(bridge.api.getCurrentLyricIndex([{ timeMs: 1000, text: 'a' }], evilOpts), -1);
+  assert.equal(bridge.api.getCurrentLyricIndex([evilLine], { positionMs: 1500 }), -1);
+
+  // 伪造全局 window CustomEvent 不影响桥状态；模块私有 syncMediaLyricsEnabled / subscribeMediaLyricsEnabled 生效
+  const received = [];
+  const unsubPref = subscribeMediaLyricsEnabled((v) => received.push(v));
+  fakeWin.dispatchEvent(new CustomEvent('cgui:media-lyrics', { detail: { enabled: false } }));
+  assert.deepEqual(received, [], '全局伪造事件绝不得触发模块私有开关通道');
+  syncMediaLyricsEnabled(false);
+  syncMediaLyricsEnabled(true);
+  assert.deepEqual(received, [false, true]);
+  unsubPref();
+
+  // 前端在途歌词 fetch 在关开关时被 AbortController.abort() 中止
+  const pSlow = bridge.api.getLyrics({ title: 'SlowAbort' });
+  bridge.setLyricsEnabled(false);
+  const rSlow = await pSlow;
+  assert.equal(rSlow.disabled, true);
+  assert.equal(abortedFrontend, 1, '前端在途歌词 fetch 必须被 AbortController.abort() 中止');
+
+  // 重新开启后收到后端 disabled: true 同步置 hint=false，后续零请求短路
+  bridge.setLyricsEnabled(true);
+  const countBefore = seenUrls.length;
+  const rSrvDis = await bridge.api.getLyrics({ title: 'ServerDisabled' });
+  assert.equal(rSrvDis.disabled, true);
+  assert.equal(seenUrls.length, countBefore + 1);
+  const rShort = await bridge.api.getLyrics({ title: 'AnotherSong' });
+  assert.equal(rShort.disabled, true);
+  assert.equal(seenUrls.length, countBefore + 1, '后端返回 disabled:true 后前端应立即零请求短路');
+
+  bridge.destroy();
+});
+
+await test('security-suggestions-1 & 3: encoded path %63ontrol, 401 authRequired, darwin instant-exit, linux regex, inFlightOpen, JSON cacheKey', async () => {
+  // 建议-1：URL 编码路径 /api/media/%63ontrol 规范化 + 401 authRequired: true
+  const app = express();
+  app.use(express.json());
+  app.use('/api', mediaBodyErrorHandler);
+  const srv = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  try {
+    const port = srv.address().port;
+    const rEnc = await fetch(`http://127.0.0.1:${port}/api/media/%63ontrol`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: 'null',
+    });
+    assert.equal(rEnc.status, 400);
+    assert.match(rEnc.headers.get('cache-control') || '', /no-store/);
+    assert.equal((await rEnc.json()).code, 'INVALID_ACTION');
+
+    // 直接调用 createMediaBodyErrorHandler 验证未授权请求确定性返回 401 { error: 'unauthorized', authRequired: true } + no-store
+    const unauthHandler = createMediaBodyErrorHandler({ checkAuthorized: () => false });
+    const fakeReq = {
+      method: 'POST',
+      originalUrl: '/api/media/%63ontrol',
+      headers: { host: 'example.com' },
+      socket: { remoteAddress: '203.0.113.5' },
+    };
+    let statusCode = 0;
+    let bodyOut = null;
+    const hdrs = {};
+    const fakeRes = {
+      headersSent: false,
+      setHeader(k, v) { hdrs[k.toLowerCase()] = v; },
+      status(code) { statusCode = code; return this; },
+      json(obj) { bodyOut = obj; return this; },
+    };
+    const parseErr = Object.assign(new SyntaxError('bad json'), { status: 400, type: 'entity.parse.failed' });
+    unauthHandler(parseErr, fakeReq, fakeRes, () => {});
+    assert.match(hdrs['cache-control'] || '', /no-store/);
+    assert.equal(statusCode, 401);
+    assert.deepEqual(bodyOut, { error: 'unauthorized', authRequired: true });
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+
+  // 建议-3：darwin 原生播放器瞬退（NOT_RUNNING）绝不跌落发送全局媒体键
+  let mediaKeySent = 0;
+  const macInstantExit = createDarwinAdapter({
+    execFile: async (_bin, args) => {
+      const script = args[3] || '';
+      if (script.includes('runningApplications')) return { stdout: JSON.stringify(['com.apple.Music']) };
+      if (script.includes("Application('Music')")) return { stdout: 'NOT_RUNNING' };
+      if (script.includes('CGEventPost')) { mediaKeySent += 1; return { stdout: 'OK' }; }
+      return { stdout: 'OK' };
+    },
+  });
+  const rInstant = await macInstantExit.control('toggle');
+  assert.deepEqual(rInstant, { executed: false, reason: 'UNAVAILABLE' });
+  assert.equal(mediaKeySent, 0, '原生播放器瞬退绝不跌落投递全局媒体键');
+
+  // 建议-3：原型键安全查表
+  const winProto = createWin32Adapter({ execFile: async () => { throw new Error('should not run'); } });
+  assert.deepEqual(await winProto.control('toString'), { executed: false, reason: 'UNAVAILABLE' });
+  assert.deepEqual(await winProto.openApp('constructor'), { opened: false, reason: 'APP_NOT_FOUND' });
+  const linProto = createLinuxAdapter({ env: { DISPLAY: ':0' }, execFile: async () => { throw new Error('should not run'); } });
+  assert.deepEqual(await linProto.control('__proto__'), { executed: false, reason: 'UNAVAILABLE' });
+  assert.deepEqual(await linProto.openApp('toString'), { opened: false, reason: 'APP_NOT_FOUND' });
+
+  // 建议-3：linux SAFE_PLAYER_NAME_RE 拒绝前导 '-' / '.' 防止注入 playerctl 选项
+  const linCalls = [];
+  const linSafe = createLinuxAdapter({
+    execFile: async (bin, args) => {
+      linCalls.push({ bin, args });
+      if (args[0] === '--version') return { stdout: '2.4.1' };
+      if (args[0] === '-a') return { stdout: `Playing\x1f-evil\x1fSong\x1fArt\x1fAlb\x1f1000\x1f5000000\x1e` };
+      return { stdout: '' };
+    },
+  });
+  await linSafe.control('toggle');
+  assert.deepEqual(linCalls.at(-1).args, ['play-pause'], '不合法的前导短横线 playerName 不得传给 -p');
+
+  // 建议-3：openApp() inFlightOpen 并发互斥
+  let releaseOpen;
+  const openSvc = createMediaService({
+    platform: 'darwin',
+    adapter: {
+      async getStatus() { return { available: false, canControl: false }; },
+      async control() { return { executed: false, reason: 'UNAVAILABLE' }; },
+      async openApp() {
+        await new Promise((r) => { releaseOpen = r; });
+        return { opened: true, app: 'spotify' };
+      },
+    },
+  });
+  const pOpen1 = openSvc.openApp('spotify');
+  const pOpen2 = await openSvc.openApp('spotify');
+  assert.equal(pOpen2.status, 429);
+  assert.equal(pOpen2.body.code, 'RATE_LIMITED');
+  releaseOpen();
+  assert.equal((await pOpen1).status, 200);
+
+  // 建议-3：歌名/歌手含 '|' 不发生缓存键碰撞
+  let pipeFetches = 0;
+  const pipeSvc = createLyricsService({
+    isEnabled: () => true,
+    assertPublicUrl: async () => {},
+    fetchImpl: async () => {
+      pipeFetches += 1;
+      return makeMockResponse({ status: 200, bodyText: JSON.stringify({ syncedLyrics: `[00:01.00]hit-${pipeFetches}` }) });
+    },
+  });
+  const k1 = await pipeSvc.getLyrics({ title: 'a|b', artist: 'c' });
+  const k2 = await pipeSvc.getLyrics({ title: 'a', artist: 'b|c' });
+  assert.equal(k1.lines[0].text, 'hit-1');
+  assert.equal(k2.lines[0].text, 'hit-2', 'JSON 缓存键消除 | 分隔符碰撞');
+  assert.equal(pipeFetches, 2);
+});
+
+await test('referee-2: M07 404/sub-timeout fallback to /api/search with duration pick, UNAVAILABLE no-cache, M08 429 non-extension', async () => {
+  // 1) /api/get 返回 404 → 清洗副标题/多歌手回退 /api/search，按时长择优命中同步歌词
+  {
+    const seen = [];
+    const svc = createLyricsService({
+      isEnabled: () => true,
+      assertPublicUrl: async () => {},
+      fetchImpl: async (href) => {
+        seen.push(href);
+        if (href.includes('/api/get')) return makeMockResponse({ status: 404 });
+        return makeMockResponse({
+          status: 200,
+          bodyText: JSON.stringify([
+            { duration: 320, syncedLyrics: '[00:01.00]远时长版本' },
+            { duration: 251, syncedLyrics: '[00:01.00]近时长最佳版本' },
+            { duration: 250, plainLyrics: '纯文本版本' },
+          ]),
+        });
+      },
+    });
+    const r = await svc.getLyrics({ title: '珊瑚海 (Live)', artist: '周杰伦 / 梁心颐', durationMs: 250_000 });
+    assert.equal(seen.length, 2);
+    assert.ok(seen[1].includes('/api/search'));
+    assert.equal(new URL(seen[1]).searchParams.get('track_name'), '珊瑚海');
+    assert.equal(new URL(seen[1]).searchParams.get('artist_name'), '周杰伦');
+    assert.equal(r.synced, true);
+    assert.equal(r.lines[0].text, '近时长最佳版本', '应优先选 synced 且时长最接近的候选');
+  }
+
+  // 2) /api/get 子超时（>getSubtimeoutMs）→ 自动回退 /api/search 命中同步歌词
+  {
+    const seen = [];
+    const svc = createLyricsService({
+      isEnabled: () => true,
+      deadlineMs: 1200,
+      getSubtimeoutMs: 60,
+      assertPublicUrl: async () => {},
+      fetchImpl: async (href, opts) => {
+        seen.push(href);
+        if (href.includes('/api/get')) {
+          return new Promise((_resolve, reject) => {
+            opts?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('timeout'), { name: 'AbortError' })));
+          });
+        }
+        return makeMockResponse({
+          status: 200,
+          bodyText: JSON.stringify([{ duration: 200, syncedLyrics: '[00:02.00]子超时回退命中' }]),
+        });
+      },
+    });
+    const r = await svc.getLyrics({ title: '七里香', artist: '周杰伦', durationMs: 200_000 });
+    assert.equal(seen.length, 2);
+    assert.equal(r.synced, true);
+    assert.equal(r.lines[0].text, '子超时回退命中');
+  }
+
+  // 3) LYRICS_UNAVAILABLE 降级后同曲目二次请求不得命中缓存，必须重新触发上游请求
+  {
+    let attempts = 0;
+    const svc = createLyricsService({
+      isEnabled: () => true,
+      assertPublicUrl: async () => {},
+      fetchImpl: async () => {
+        attempts += 1;
+        if (attempts <= 2) return makeMockResponse({ status: 503 });
+        return makeMockResponse({ status: 200, bodyText: JSON.stringify({ syncedLyrics: '[00:01.00]恢复成功' }) });
+      },
+    });
+    const failRes = await svc.getLyrics({ title: 'Flaky', artist: 'A' });
+    assert.equal(failRes.code, 'LYRICS_UNAVAILABLE');
+    assert.equal(failRes.cached, false);
+    const retryRes = await svc.getLyrics({ title: 'Flaky', artist: 'A' });
+    assert.equal(retryRes.cached, false);
+    assert.equal(retryRes.synced, true);
+    assert.equal(retryRes.lines[0].text, '恢复成功', '临时故障不得写入缓存，重试应重新触发上游并恢复');
+  }
+
+  // 4) M08 6/10s 窗口中段触发 429，推进时钟至原窗口末尾验证解封未被 429 续期
+  {
+    let clock = 200_000;
+    const svc = createLyricsService({
+      isEnabled: () => true,
+      now: () => clock,
+      assertPublicUrl: async () => {},
+      fetchImpl: async () => makeMockResponse({ status: 200, bodyText: JSON.stringify({ syncedLyrics: '[00:01.00]ok' }) }),
+    });
+    // t=200000 发出全部 6 次
+    for (let i = 1; i <= 6; i++) {
+      assert.equal((await svc.getLyrics({ title: `w${i}`, artist: 'a' })).synced, true);
+    }
+    // 窗口中段 t=206000 触发 429（若误记入窗口则会把解封推迟到 216000）
+    clock = 206_000;
+    const rlMid = await svc.getLyrics({ title: 'w7', artist: 'a' });
+    assert.equal(rlMid.rateLimited, true);
+    assert.ok(rlMid.retryAfterMs <= 4000, '剩余冷却应基于原窗口首条时间戳 200000');
+    // 推进至 t=210001（原窗口刚结束，但距 206000 仅 4s）：必须立刻解封放行
+    clock = 210_001;
+    const afterUnblock = await svc.getLyrics({ title: 'w7', artist: 'a' });
+    assert.equal(afterUnblock.synced, true, '429 不得续期原 10s 窗口');
+  }
 });
 
 console.log(`check-r298-media-bridge: ${passed}/${passed} passed`);

@@ -257,7 +257,9 @@ export function createWin32Adapter(deps = {}) {
     },
 
     async control(action) {
-      const encoded = WIN32_SCRIPTS_B64.control[action];
+      const encoded = typeof action === 'string' && Object.hasOwn(WIN32_SCRIPTS_B64.control, action)
+        ? WIN32_SCRIPTS_B64.control[action]
+        : null;
       if (!encoded) return { executed: false, reason: 'UNAVAILABLE' };
       const { stdout } = await runEncodedPs(execFile, encoded);
       const out = String(stdout || '').trim();
@@ -266,7 +268,9 @@ export function createWin32Adapter(deps = {}) {
     },
 
     async openApp(app) {
-      const encoded = WIN32_SCRIPTS_B64.open[app];
+      const encoded = typeof app === 'string' && Object.hasOwn(WIN32_SCRIPTS_B64.open, app)
+        ? WIN32_SCRIPTS_B64.open[app]
+        : null;
       if (!encoded) return { opened: false, reason: 'APP_NOT_FOUND' };
       const { stdout } = await runEncodedPs(execFile, encoded);
       const out = String(stdout || '').trim();

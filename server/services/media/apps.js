@@ -234,7 +234,7 @@ export function sanitizeAppName(raw) {
 export function parseWindowTitle(rawTitle, appId) {
   const cleaned = normalizeMediaText(rawTitle, 300);
   if (!cleaned) return { title: '', artist: '' };
-  const app = SUPPORTED_APPS[appId] || null;
+  const app = typeof appId === 'string' && Object.hasOwn(SUPPORTED_APPS, appId) ? SUPPORTED_APPS[appId] : null;
   const suffixes = app ? app.titleSuffixes : [];
   const lowCleaned = cleaned.toLowerCase();
 

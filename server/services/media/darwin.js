@@ -323,7 +323,7 @@ export function createDarwinAdapter(deps = {}) {
     },
 
     async control(action) {
-      if (!VALID_ACTIONS.includes(action)) return { executed: false, reason: 'UNAVAILABLE' };
+      if (typeof action !== 'string' || !VALID_ACTIONS.includes(action)) return { executed: false, reason: 'UNAVAILABLE' };
 
       // 硬红线 R4：无任何白名单播放器运行时严禁发送全局媒体键（防误拉起 Apple Music）
       const running = await listRunningBundles();
@@ -336,19 +336,44 @@ export function createDarwinAdapter(deps = {}) {
       if (running.includes('com.spotify.client')) nativeTargets.push({ target: 'Spotify', bid: 'com.spotify.client' });
       if (running.includes('com.apple.Music')) nativeTargets.push({ target: 'Music', bid: 'com.apple.Music' });
 
+      const hasThirdParty = running.some((b) => b !== 'com.apple.Music' && b !== 'com.spotify.client');
+      let allNativeNotRunning = nativeTargets.length > 0 && !hasThirdParty;
+      let anyNativeCoolingOrDenied = false;
+
       for (const nt of nativeTargets) {
-        if (isTargetCooling(nt.target)) continue;
-        const { stdout } = await runJxa(NATIVE_CONTROL_SCRIPTS[nt.target][action]);
+        if (isTargetCooling(nt.target)) {
+          anyNativeCoolingOrDenied = true;
+          allNativeNotRunning = false;
+          continue;
+        }
+        const scriptMap = Object.hasOwn(NATIVE_CONTROL_SCRIPTS, nt.target) ? NATIVE_CONTROL_SCRIPTS[nt.target] : null;
+        const script = scriptMap && Object.hasOwn(scriptMap, action) ? scriptMap[action] : null;
+        if (!script) {
+          allNativeNotRunning = false;
+          continue;
+        }
+        const { stdout } = await runJxa(script);
         const out = String(stdout || '').trim();
         if (out === 'OK') return { executed: true };
         if (out === 'DENIED') {
           markTargetDenied(nt.target);
+          anyNativeCoolingOrDenied = true;
+          allNativeNotRunning = false;
           // 当前目标被拒后回退硬件媒体键（不误伤另一目标冷却）
           break;
         }
+        if (out !== 'NOT_RUNNING') {
+          allNativeNotRunning = false;
+        }
+      }
+
+      // 瞬退 TOCTOU 防护：检测到的运行列表全部为原生播放器且全部返回 NOT_RUNNING，严禁跌落发送全局媒体键
+      if (allNativeNotRunning && !anyNativeCoolingOrDenied) {
+        return { executed: false, reason: 'UNAVAILABLE' };
       }
 
       // 第三方白名单播放器或处于 -1743 冷却期的原生播放器：成对投递后台媒体键
+      if (!Object.hasOwn(MEDIA_KEY_SCRIPTS, action)) return { executed: false, reason: 'UNAVAILABLE' };
       await runJxa(MEDIA_KEY_SCRIPTS[action]);
       return { executed: true };
     },
@@ -373,7 +398,7 @@ export function createDarwinAdapter(deps = {}) {
         }
         if (!targetApp) return { opened: false, reason: 'APP_NOT_FOUND' };
       } else {
-        targetApp = SUPPORTED_APPS[app] || null;
+        targetApp = typeof app === 'string' && Object.hasOwn(SUPPORTED_APPS, app) ? SUPPORTED_APPS[app] : null;
         if (!targetApp) return { opened: false, reason: 'APP_NOT_FOUND' };
       }
 

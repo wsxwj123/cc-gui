@@ -145,11 +145,12 @@ export function createMediaBridge(env = {}) {
   let statusReqSeq = 0;
   let latestAppliedSeq = 0;
 
-  // 单曲 1 首深冻结歌词缓存 + 同键单飞 Map + 开关变更代际号
+  // 单曲 1 首深冻结歌词缓存 + 同键单飞 Map + 开关变更代际号 + 前端在途请求 AbortController 集合
   let cachedLyrics = null; // { key, result }
   const inFlightLyrics = new Map(); // key -> Promise
+  const activeLyricsAbortControllers = new Set();
   let lyricsCacheGen = 0;
-  let lyricsEnabledHint = true;
+  let lyricsEnabledHint = typeof env.initialLyricsEnabled === 'boolean' ? env.initialLyricsEnabled : true;
 
   function isVisible() {
     if (!doc || typeof doc.visibilityState !== 'string') return true;
@@ -428,43 +429,61 @@ export function createMediaBridge(env = {}) {
     }
   }
 
-  function onMediaLyricsPrefChange(e) {
-    const enabled = e?.detail?.enabled;
+  function setLyricsEnabled(enabled) {
     if (typeof enabled !== 'boolean') return;
     lyricsCacheGen += 1;
     cachedLyrics = null;
     inFlightLyrics.clear();
     lyricsEnabledHint = enabled;
-  }
-
-  if (win && typeof win.addEventListener === 'function') {
-    win.addEventListener('cgui:media-lyrics', onMediaLyricsPrefChange);
+    if (enabled === false) {
+      for (const ac of [...activeLyricsAbortControllers]) {
+        try { ac.abort(); } catch {}
+      }
+      activeLyricsAbortControllers.clear();
+    }
   }
 
   async function getLyrics(params) {
-    // 开关已明确关闭（本窗口保存 / WS 广播 / 重连校对同步）：直接短路返回深冻结 disabled 态，零请求
+    // 开关已明确关闭（首载水合 / 本窗口保存 / WS 广播 / 重连校对同步）：直接短路返回深冻结 disabled 态，零请求
     if (lyricsEnabledHint === false) {
       return FROZEN_DISABLED_LYRICS;
     }
 
-    const useParams = params && typeof params === 'object';
-    const title = String(useParams && 'title' in params ? (params.title ?? '') : rawState.title).trim();
+    let title = '';
+    let artist = '';
+    let album = '';
+    let numDur = 0;
+    try {
+      const hasParamsObj = params !== null && params !== undefined && typeof params === 'object';
+      const hasExplicitTitle = hasParamsObj && 'title' in params && params.title !== undefined;
+      if (hasExplicitTitle) {
+        // 显式传入 title 时仅使用本次参数，绝不串用当前播放曲目 rawState 的 artist/album/durationMs
+        const rawTitle = params.title;
+        title = (rawTitle === null ? '' : (typeof rawTitle === 'string' ? rawTitle : String(rawTitle))).trim();
+        const rawArtist = 'artist' in params ? params.artist : '';
+        artist = (rawArtist === null || rawArtist === undefined ? '' : (typeof rawArtist === 'string' ? rawArtist : String(rawArtist))).trim();
+        const rawAlbum = 'album' in params ? params.album : '';
+        album = (rawAlbum === null || rawAlbum === undefined ? '' : (typeof rawAlbum === 'string' ? rawAlbum : String(rawAlbum))).trim();
+        const rawDur = 'durationMs' in params ? params.durationMs : 0;
+        numDur = typeof rawDur === 'number' && Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : 0;
+      } else {
+        title = rawState.title.trim();
+        artist = rawState.artist.trim();
+        album = rawState.album.trim();
+        numDur = rawState.hasTimeline && rawState.durationMs > 0 ? Math.round(rawState.durationMs) : 0;
+      }
+    } catch {
+      return FROZEN_EMPTY_LYRICS;
+    }
     if (!title) return FROZEN_EMPTY_LYRICS;
 
-    const artist = String(useParams && 'artist' in params ? (params.artist ?? '') : rawState.artist).trim();
-    const album = String(useParams && 'album' in params ? (params.album ?? '') : rawState.album).trim();
-    const rawDur = useParams && 'durationMs' in params
-      ? params.durationMs
-      : (rawState.hasTimeline ? rawState.durationMs : 0);
-    const numDur = typeof rawDur === 'number' && Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : 0;
-
     const durationSec = numDur > 0 ? Math.round(numDur / 1000) : 0;
-    const key = [
+    const key = JSON.stringify([
       title.toLowerCase(),
       artist.toLowerCase(),
       album.toLowerCase(),
-      durationSec > 0 ? String(Math.round(durationSec / 2)) : '',
-    ].join('|');
+      durationSec > 0 ? Math.round(durationSec / 2) : null,
+    ]);
 
     if (cachedLyrics && cachedLyrics.key === key) {
       return deepFreezeLyrics({ ...cachedLyrics.result, cached: true });
@@ -483,9 +502,13 @@ export function createMediaBridge(env = {}) {
     if (album) qs.set('album', album);
     if (numDur > 0) qs.set('durationMs', String(numDur));
 
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+    if (ac) activeLyricsAbortControllers.add(ac);
+
     const reqPromise = (async () => {
       try {
-        const resp = await fetchImpl(`/api/media/lyrics?${qs.toString()}`, { cache: 'no-store' });
+        const fetchOpts = ac ? { cache: 'no-store', signal: ac.signal } : { cache: 'no-store' };
+        const resp = await fetchImpl(`/api/media/lyrics?${qs.toString()}`, fetchOpts);
         if (!resp || !resp.ok) {
           if (myGen !== lyricsCacheGen && lyricsEnabledHint === false) {
             return FROZEN_DISABLED_LYRICS;
@@ -507,8 +530,12 @@ export function createMediaBridge(env = {}) {
         }
 
         const frozen = deepFreezeLyrics(data);
+        if (frozen.disabled) {
+          lyricsEnabledHint = false;
+          return FROZEN_DISABLED_LYRICS;
+        }
         // 绝不缓存停用态或失败降级结果
-        if (!frozen.disabled && frozen.code !== 'LYRICS_UNAVAILABLE') {
+        if (frozen.code !== 'LYRICS_UNAVAILABLE') {
           cachedLyrics = { key, result: frozen };
         }
         return frozen;
@@ -518,6 +545,7 @@ export function createMediaBridge(env = {}) {
         }
         return FROZEN_UNAVAILABLE_LYRICS;
       } finally {
+        if (ac) activeLyricsAbortControllers.delete(ac);
         if (inFlightLyrics.get(key) === reqPromise) {
           inFlightLyrics.delete(key);
         }
@@ -565,30 +593,34 @@ export function createMediaBridge(env = {}) {
   }
 
   function getCurrentLyricIndex(lines, options) {
-    if (!Array.isArray(lines) || lines.length === 0) return -1;
-    const pos = options && typeof options.positionMs === 'number' && Number.isFinite(options.positionMs)
-      ? options.positionMs
-      : computeSnapshot().estimatedPositionMs;
-    const off = options && typeof options.offsetMs === 'number' && Number.isFinite(options.offsetMs)
-      ? options.offsetMs
-      : lyricOffsetMs;
-    const effectivePos = pos + off;
+    try {
+      if (!Array.isArray(lines) || lines.length === 0) return -1;
+      const pos = options && typeof options.positionMs === 'number' && Number.isFinite(options.positionMs)
+        ? options.positionMs
+        : computeSnapshot().estimatedPositionMs;
+      const off = options && typeof options.offsetMs === 'number' && Number.isFinite(options.offsetMs)
+        ? options.offsetMs
+        : lyricOffsetMs;
+      const effectivePos = pos + off;
 
-    let lo = 0;
-    let hi = lines.length - 1;
-    let ans = -1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1;
-      const item = lines[mid];
-      const tMs = item && typeof item.timeMs === 'number' && Number.isFinite(item.timeMs) ? item.timeMs : Infinity;
-      if (tMs <= effectivePos) {
-        ans = mid;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
+      let lo = 0;
+      let hi = lines.length - 1;
+      let ans = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const item = lines[mid];
+        const tMs = item && typeof item.timeMs === 'number' && Number.isFinite(item.timeMs) ? item.timeMs : Infinity;
+        if (tMs <= effectivePos) {
+          ans = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
       }
+      return ans;
+    } catch {
+      return -1;
     }
-    return ans;
   }
 
   function disposeSubscribers() {
@@ -599,9 +631,10 @@ export function createMediaBridge(env = {}) {
 
   function destroy() {
     disposeSubscribers();
-    if (win && typeof win.removeEventListener === 'function') {
-      win.removeEventListener('cgui:media-lyrics', onMediaLyricsPrefChange);
+    for (const ac of [...activeLyricsAbortControllers]) {
+      try { ac.abort(); } catch {}
     }
+    activeLyricsAbortControllers.clear();
   }
 
   const api = Object.freeze({
@@ -624,19 +657,60 @@ export function createMediaBridge(env = {}) {
 
   return {
     api,
+    setLyricsEnabled,
     disposeSubscribers,
     destroy,
   };
 }
 
 let defaultBridge = null;
+let globalMediaLyricsEnabled = true;
+let mediaLyricsPrefSeq = 0;
+const mediaLyricsPrefListeners = new Set();
+
+/**
+ * 宿主模块私有通道：读取联网歌词开关同步序号（供异步水合防乱序回写）。
+ */
+export function getMediaLyricsPrefSeq() {
+  return mediaLyricsPrefSeq;
+}
+
+/**
+ * 宿主模块私有通道：同步联网歌词开关态至媒体桥与设置页组件。
+ * 不经由全局 window CustomEvent，杜绝 T2 皮肤脚本伪造事件篡改开关或清空缓存。
+ */
+export function syncMediaLyricsEnabled(enabled) {
+  if (typeof enabled !== 'boolean') return;
+  mediaLyricsPrefSeq += 1;
+  globalMediaLyricsEnabled = enabled;
+  if (defaultBridge) {
+    defaultBridge.setLyricsEnabled(enabled);
+  }
+  for (const fn of [...mediaLyricsPrefListeners]) {
+    try { fn(enabled); } catch {}
+  }
+}
+
+/**
+ * 宿主模块私有通道：供 SettingsPanel 订阅联网歌词开关变更。
+ */
+export function subscribeMediaLyricsEnabled(fn) {
+  if (typeof fn !== 'function') return () => {};
+  mediaLyricsPrefListeners.add(fn);
+  return () => {
+    mediaLyricsPrefListeners.delete(fn);
+  };
+}
 
 /**
  * 宿主启动挂载（在 React 挂载与皮肤脚本注入前调用）：不可写、不可配置、深冻结公开对象。
  */
 export function installMediaBridge(targetWindow = (typeof window !== 'undefined' ? window : null)) {
   if (!defaultBridge) {
-    defaultBridge = createMediaBridge({ window: targetWindow });
+    defaultBridge = createMediaBridge({
+      window: targetWindow,
+      initialLyricsEnabled: globalMediaLyricsEnabled,
+    });
   }
   if (targetWindow && !Object.prototype.hasOwnProperty.call(targetWindow, '__cguiMedia')) {
     Object.defineProperty(targetWindow, '__cguiMedia', {

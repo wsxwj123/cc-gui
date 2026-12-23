@@ -225,7 +225,7 @@ function pickBestSearchCandidate(list, durationSec) {
   return scored[0].entry;
 }
 
-async function readResponseTextCapped(resp, maxBytes) {
+async function readResponseTextCapped(resp, maxBytes, isEnabled) {
   // 无压缩编码且 content-length 已声明超限时提前拦截
   const encoding = resp.headers?.get?.('content-encoding');
   const cl = Number(resp.headers?.get?.('content-length'));
@@ -238,22 +238,30 @@ async function readResponseTextCapped(resp, maxBytes) {
     const reader = resp.body.getReader();
     const parts = [];
     let total = 0;
-    let overflow = false;
+    let shouldCancel = false;
     try {
       for (;;) {
+        if (typeof isEnabled === 'function' && !isEnabled()) {
+          shouldCancel = true;
+          throw Object.assign(new Error('LYRICS_DISABLED'), { code: 'DISABLED', disabled: true });
+        }
         const { done, value } = await reader.read();
         if (done) break;
+        if (typeof isEnabled === 'function' && !isEnabled()) {
+          shouldCancel = true;
+          throw Object.assign(new Error('LYRICS_DISABLED'), { code: 'DISABLED', disabled: true });
+        }
         const buf = Buffer.from(value);
         total += buf.length;
         if (total > maxBytes) {
-          overflow = true;
+          shouldCancel = true;
           throw Object.assign(new Error('BODY_TOO_LARGE'), { code: 'BODY_TOO_LARGE', fatal: true });
         }
         parts.push(buf);
       }
       return Buffer.concat(parts).toString('utf8');
     } finally {
-      if (overflow) {
+      if (shouldCancel) {
         try { await Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
       }
       try { reader.releaseLock(); } catch {}
@@ -263,20 +271,24 @@ async function readResponseTextCapped(resp, maxBytes) {
   if (resp.body && typeof resp.body[Symbol.asyncIterator] === 'function') {
     const parts = [];
     let total = 0;
-    let overflow = false;
+    let shouldCancel = false;
     try {
       for await (const chunk of resp.body) {
+        if (typeof isEnabled === 'function' && !isEnabled()) {
+          shouldCancel = true;
+          throw Object.assign(new Error('LYRICS_DISABLED'), { code: 'DISABLED', disabled: true });
+        }
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.length;
         if (total > maxBytes) {
-          overflow = true;
+          shouldCancel = true;
           throw Object.assign(new Error('BODY_TOO_LARGE'), { code: 'BODY_TOO_LARGE', fatal: true });
         }
         parts.push(buf);
       }
       return Buffer.concat(parts).toString('utf8');
     } finally {
-      if (overflow) {
+      if (shouldCancel) {
         try { await Promise.resolve(resp.body?.cancel?.()).catch(() => {}); } catch {}
       }
     }
@@ -284,6 +296,9 @@ async function readResponseTextCapped(resp, maxBytes) {
 
   if (typeof resp.text === 'function') {
     const text = await resp.text();
+    if (typeof isEnabled === 'function' && !isEnabled()) {
+      throw Object.assign(new Error('LYRICS_DISABLED'), { code: 'DISABLED', disabled: true });
+    }
     if (Buffer.byteLength(text, 'utf8') > maxBytes) {
       throw Object.assign(new Error('BODY_TOO_LARGE'), { code: 'BODY_TOO_LARGE', fatal: true });
     }
@@ -323,13 +338,26 @@ export function createLyricsService(deps = {}) {
   const deadlineBudgetMs = typeof deps.deadlineMs === 'number' ? deps.deadlineMs : LYRICS_DEADLINE_MS;
   const getSubtimeoutMs = typeof deps.getSubtimeoutMs === 'number' ? deps.getSubtimeoutMs : LYRICS_GET_SUBTIMEOUT_MS;
 
-  // 纯内存 LRU 缓存（容量 100，永不落盘）
+  // 纯内存 LRU 缓存（容量 100，永不落盘）与活跃外网请求 AbortController 集合
   const cache = new Map(); // key -> { data, expiresAt }
   const inFlightByKey = new Map(); // key -> Promise
+  const activeAbortControllers = new Set();
   let inFlightUpstream = 0;
   const requestTimestamps = [];
 
+  function onDisabled() {
+    cache.clear();
+    inFlightByKey.clear();
+    for (const ac of [...activeAbortControllers]) {
+      try {
+        ac.abort(Object.assign(new Error('LYRICS_DISABLED'), { code: 'DISABLED', disabled: true }));
+      } catch {}
+    }
+    activeAbortControllers.clear();
+  }
+
   function getCached(key) {
+    if (!isEnabled()) return null;
     const entry = cache.get(key);
     if (!entry) return null;
     if (now() >= entry.expiresAt) {
@@ -343,6 +371,7 @@ export function createLyricsService(deps = {}) {
   }
 
   function setCached(key, data, ttlMs) {
+    if (!isEnabled()) return;
     cache.delete(key);
     if (cache.size >= LYRICS_CACHE_CAPACITY) {
       const oldest = cache.keys().next().value;
@@ -396,18 +425,25 @@ export function createLyricsService(deps = {}) {
   async function fetchLrclibJson(initialUrl, hopCapMs, deadline) {
     let currentUrl = new URL(initialUrl.href);
     for (let hop = 0; hop <= 1; hop++) {
+      if (!isEnabled()) {
+        throw Object.assign(new Error('LYRICS_DISABLED'), { code: 'DISABLED', disabled: true });
+      }
       const remainingBeforeDns = Math.min(hopCapMs, deadline - now());
       if (remainingBeforeDns <= 0) {
         throw Object.assign(new Error('TIMEOUT'), { code: 'TIMEOUT' });
       }
       await assertPublicWithinBudget(currentUrl.href, remainingBeforeDns);
 
+      if (!isEnabled()) {
+        throw Object.assign(new Error('LYRICS_DISABLED'), { code: 'DISABLED', disabled: true });
+      }
       const remaining = Math.min(hopCapMs, deadline - now());
       if (remaining <= 0) {
         throw Object.assign(new Error('TIMEOUT'), { code: 'TIMEOUT' });
       }
 
       const ac = new AbortController();
+      activeAbortControllers.add(ac);
       const timer = setTimeout(() => ac.abort(Object.assign(new Error('TIMEOUT'), { code: 'TIMEOUT' })), remaining);
       let resp;
       try {
@@ -422,6 +458,10 @@ export function createLyricsService(deps = {}) {
         });
       } catch (err) {
         clearTimeout(timer);
+        activeAbortControllers.delete(ac);
+        if (!isEnabled() || ac.signal.reason?.disabled || err?.disabled) {
+          throw Object.assign(new Error('LYRICS_DISABLED'), { code: 'DISABLED', disabled: true });
+        }
         if (ac.signal.aborted || err?.name === 'AbortError' || err?.code === 'TIMEOUT') {
           throw Object.assign(new Error('TIMEOUT'), { code: 'TIMEOUT' });
         }
@@ -429,6 +469,10 @@ export function createLyricsService(deps = {}) {
       }
 
       try {
+        if (!isEnabled()) {
+          try { await Promise.resolve(resp.body?.cancel?.()).catch(() => {}); } catch {}
+          throw Object.assign(new Error('LYRICS_DISABLED'), { code: 'DISABLED', disabled: true });
+        }
         if (resp.status === 301 || resp.status === 302 || resp.status === 307 || resp.status === 308) {
           try { await Promise.resolve(resp.body?.cancel?.()).catch(() => {}); } catch {}
           if (hop >= 1) {
@@ -461,7 +505,10 @@ export function createLyricsService(deps = {}) {
           throw Object.assign(new Error(`UPSTREAM_${resp.status}`), { code: 'UPSTREAM_ERROR' });
         }
 
-        const text = await readResponseTextCapped(resp, MAX_LYRICS_BYTES);
+        const text = await readResponseTextCapped(resp, MAX_LYRICS_BYTES, isEnabled);
+        if (!isEnabled()) {
+          throw Object.assign(new Error('LYRICS_DISABLED'), { code: 'DISABLED', disabled: true });
+        }
         let json;
         try {
           json = JSON.parse(text);
@@ -471,12 +518,16 @@ export function createLyricsService(deps = {}) {
         return { notFound: false, data: json };
       } finally {
         clearTimeout(timer);
+        activeAbortControllers.delete(ac);
       }
     }
     throw Object.assign(new Error('TOO_MANY_REDIRECTS'), { code: 'BAD_REDIRECT', fatal: true });
   }
 
   return {
+    onDisabled,
+    _getCacheSize() { return cache.size; },
+
     async getLyrics({ title = '', artist = '', album = '', durationMs = 0 } = {}) {
       if (!isEnabled()) {
         return cloneResult(DISABLED_LYRICS_RESPONSE, false);
@@ -487,12 +538,13 @@ export function createLyricsService(deps = {}) {
       const normAlbum = String(album || '').trim();
       const durationSec = Number(durationMs) > 0 ? Math.round(Number(durationMs) / 1000) : 0;
 
-      const cacheKey = [
+      // JSON.stringify 键结构消除歌名/歌手含 '|' 时的理论碰撞
+      const cacheKey = JSON.stringify([
         normTitle.toLowerCase(),
         normArtist.toLowerCase(),
         normAlbum.toLowerCase(),
-        durationSec > 0 ? String(Math.round(durationSec / 2)) : '',
-      ].join('|');
+        durationSec > 0 ? Math.round(durationSec / 2) : null,
+      ]);
 
       const cached = getCached(cacheKey);
       if (cached) return cached;
@@ -516,6 +568,7 @@ export function createLyricsService(deps = {}) {
         try {
           // 第一跳：精确查询 /api/get（仅当 artist 非空）
           if (normArtist) {
+            if (!isEnabled()) return cloneResult(DISABLED_LYRICS_RESPONSE, false);
             const getUrl = new URL('/api/get', LRCLIB_ORIGIN);
             getUrl.searchParams.set('track_name', normTitle);
             getUrl.searchParams.set('artist_name', normArtist);
@@ -525,14 +578,19 @@ export function createLyricsService(deps = {}) {
             try {
               const subCap = Math.min(getSubtimeoutMs, Math.max(1, deadline - now()));
               const r1 = await fetchLrclibJson(getUrl, subCap, deadline);
+              if (!isEnabled()) return cloneResult(DISABLED_LYRICS_RESPONSE, false);
               if (!r1.notFound && r1.data) {
                 const entry = buildEntryFromLrclibRecord(r1.data);
                 if (entry) {
+                  if (!isEnabled()) return cloneResult(DISABLED_LYRICS_RESPONSE, false);
                   setCached(cacheKey, entry, LYRICS_HIT_TTL_MS);
                   return entry;
                 }
               }
             } catch (err) {
+              if (err?.disabled || !isEnabled()) {
+                return cloneResult(DISABLED_LYRICS_RESPONSE, false);
+              }
               lastError = err;
               if (err?.fatal || err?.status === 400) {
                 fatalSecurityError = true;
@@ -540,11 +598,15 @@ export function createLyricsService(deps = {}) {
             }
           }
 
+          if (!isEnabled()) {
+            return cloneResult(DISABLED_LYRICS_RESPONSE, false);
+          }
+
           if (fatalSecurityError) {
             return makeUnavailableLyricsResponse();
           }
 
-          // 第二跳：清洗后回退 /api/search（要求至少剩 500ms 预算）
+          // 第二跳：清洗后回退 /api/search（要求开关仍开启且至少剩 500ms 预算）
           const remainingForSearch = deadline - now();
           if (remainingForSearch < 500) {
             if (lastError) return makeUnavailableLyricsResponse();
@@ -562,17 +624,23 @@ export function createLyricsService(deps = {}) {
           }
 
           const r2 = await fetchLrclibJson(searchUrl, remainingForSearch, deadline);
+          if (!isEnabled()) return cloneResult(DISABLED_LYRICS_RESPONSE, false);
           if (!r2.notFound && Array.isArray(r2.data)) {
             const picked = pickBestSearchCandidate(r2.data, durationSec);
             if (picked) {
+              if (!isEnabled()) return cloneResult(DISABLED_LYRICS_RESPONSE, false);
               setCached(cacheKey, picked, LYRICS_HIT_TTL_MS);
               return picked;
             }
           }
+          if (!isEnabled()) return cloneResult(DISABLED_LYRICS_RESPONSE, false);
           const miss = makeNotFoundEntry();
           setCached(cacheKey, miss, LYRICS_MISS_TTL_MS);
           return miss;
-        } catch {
+        } catch (err) {
+          if (err?.disabled || !isEnabled()) {
+            return cloneResult(DISABLED_LYRICS_RESPONSE, false);
+          }
           return makeUnavailableLyricsResponse();
         }
       })();

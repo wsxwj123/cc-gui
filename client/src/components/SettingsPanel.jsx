@@ -16,6 +16,7 @@ import { findLoadedSession, resolveLatestSessionTitle } from '../utils/sessionTi
 import { useXsEnabled, useXsGuardFailureAt, useXsStoredUnfinished, useXsAutoPaused, useXsAutoUsed, useXsAutoLimit, loadXsConfig, setXsEnabled, clearXsStored, resumeXsAuto } from '../utils/xsession.js';
 import EnvCheckPanel from './EnvCheckPanel.jsx';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
+import { syncMediaLyricsEnabled, subscribeMediaLyricsEnabled } from '../utils/mediaBridge.js';
 // R44:进程管理入口自坞 rail 收进本面板(高级 tab 内嵌),复用同一组件、不复制。
 import { ProcessPanel } from './ProcessPanel.jsx';
 
@@ -2852,7 +2853,8 @@ const PERMISSION_GROUPS = [
 ];
 
 // r298:「允许联网获取同步歌词（lrclib.net）」开关（默认开）。落点在默认首页 tab「更新」（general）。
-// 保存成功时本窗口立即派发 cgui:media-lyrics 同步前端媒体桥（无需等 WS 往返），并同时监听 cgui:media-lyrics 响应跨窗口变更。
+// 通过 mediaBridge 模块私有通道（syncMediaLyricsEnabled / subscribeMediaLyricsEnabled）实时同步，
+// 避免经全局 window 事件被第三方皮肤脚本伪造。
 function MediaLyricsSection() {
   const [enabled, setEnabled] = useState(true);
   const [pending, setPending] = useState(false);
@@ -2864,17 +2866,17 @@ function MediaLyricsSection() {
       try {
         const r = await fetch('/api/prefs/media-lyrics', { cache: 'no-store' });
         const body = await r.json().catch(() => null);
-        if (alive && !touchedRef.current && r.ok && typeof body?.enabled === 'boolean') setEnabled(body.enabled);
+        if (alive && !touchedRef.current && r.ok && typeof body?.enabled === 'boolean') {
+          setEnabled(body.enabled);
+          syncMediaLyricsEnabled(body.enabled);
+        }
       } catch {}
     })();
-    const onChange = (e) => {
-      const v = e?.detail?.enabled;
-      if (typeof v !== 'boolean') return;
+    const unsub = subscribeMediaLyricsEnabled((v) => {
       touchedRef.current = true;
       setEnabled(v);
-    };
-    window.addEventListener('cgui:media-lyrics', onChange);
-    return () => { alive = false; window.removeEventListener('cgui:media-lyrics', onChange); };
+    });
+    return () => { alive = false; unsub(); };
   }, []);
   const toggle = async () => {
     if (pending) return;
@@ -2894,7 +2896,7 @@ function MediaLyricsSection() {
       if (!r.ok || !body?.ok) throw new Error(body?.error || '保存失败，请重试');
       const finalEnabled = body.enabled === true;
       setEnabled(finalEnabled);
-      window.dispatchEvent(new CustomEvent('cgui:media-lyrics', { detail: { enabled: finalEnabled } }));
+      syncMediaLyricsEnabled(finalEnabled);
     } catch (e) {
       setEnabled(prev);
       setErr(`未能保存，开关已恢复原状：${e?.message || '保存失败，请重试'}`);

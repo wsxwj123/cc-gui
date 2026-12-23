@@ -4,7 +4,7 @@
 import { Router } from 'express';
 import { createMediaService } from '../services/media/index.js';
 import { createLyricsService, DISABLED_LYRICS_RESPONSE } from '../services/media/lyrics.js';
-import { readMediaLyricsEnabledSync } from './prefs.js';
+import { readMediaLyricsEnabledSync, registerMediaLyricsDisabledHook } from './prefs.js';
 import { isAuthorized } from '../services/auth.js';
 
 const MAX_TITLE_RAW_LEN = 400;
@@ -26,6 +26,9 @@ export function createMediaRouter(deps = {}) {
   const mediaService = deps.mediaService || createMediaService();
   const isLyricsEnabled = deps.isLyricsEnabled || readMediaLyricsEnabledSync;
   const lyricsService = deps.lyricsService || createLyricsService({ isEnabled: isLyricsEnabled });
+  if (typeof deps.registerDisableHook === 'function' && typeof lyricsService.onDisabled === 'function') {
+    deps.registerDisableHook(() => lyricsService.onDisabled());
+  }
 
   // 路由级防缓存中间件（与 server/index.js 全局中间件双重保险，独立挂载单测也满足契约）
   router.use('/media', (_req, res, next) => {
@@ -167,50 +170,61 @@ export function createMediaRouter(deps = {}) {
   return router;
 }
 
-const MEDIA_CONTROL_RE = /^\/api\/media\/control\/?(?:\?.*)?$/i;
-const MEDIA_OPEN_RE = /^\/api\/media\/open\/?(?:\?.*)?$/i;
-const MEDIA_LYRICS_PREF_RE = /^\/api\/prefs\/media-lyrics\/?(?:\?.*)?$/i;
+const MEDIA_CONTROL_RE = /^\/api\/media\/control\/?$/i;
+const MEDIA_OPEN_RE = /^\/api\/media\/open\/?$/i;
+const MEDIA_LYRICS_PREF_RE = /^\/api\/prefs\/media-lyrics\/?$/i;
 
 /**
  * 接管 express.json() 对 null / 原始 JSON 字面量 / 畸形 JSON 抛出的 400 解析异常：
  * 因 express.json() 挂载早于 /api 的 no-store 中间件与路由，必须在此统一补齐防缓存头与
- * 契约错误码（且仍先校验鉴权，避免未授权远程请求绕过 401）。
+ * 契约错误码（且仍先校验鉴权，避免未授权远程请求绕过 401；路径先经 decodeURIComponent 规范化防编码绕过）。
  */
-export function mediaBodyErrorHandler(err, req, res, next) {
-  const isParseError = err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err?.status === 400);
-  if (!isParseError || res.headersSent) return next(err);
+export function createMediaBodyErrorHandler({ checkAuthorized = isAuthorized } = {}) {
+  return function mediaBodyErrorHandlerImpl(err, req, res, next) {
+    const isParseError = err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err?.status === 400);
+    if (!isParseError || res.headersSent) return next(err);
 
-  const url = req.originalUrl || '';
-  const isControl = req.method === 'POST' && MEDIA_CONTROL_RE.test(url);
-  const isOpen = req.method === 'POST' && MEDIA_OPEN_RE.test(url);
-  const isLyricsPref = req.method === 'PUT' && MEDIA_LYRICS_PREF_RE.test(url);
-  if (!isControl && !isOpen && !isLyricsPref) return next(err);
+    const rawPath = String(req.originalUrl || req.url || '').split('?')[0];
+    let decodedPath = rawPath;
+    try {
+      decodedPath = decodeURIComponent(rawPath);
+    } catch {
+      decodedPath = rawPath;
+    }
 
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
+    const isControl = req.method === 'POST' && MEDIA_CONTROL_RE.test(decodedPath);
+    const isOpen = req.method === 'POST' && MEDIA_OPEN_RE.test(decodedPath);
+    const isLyricsPref = req.method === 'PUT' && MEDIA_LYRICS_PREF_RE.test(decodedPath);
+    if (!isControl && !isOpen && !isLyricsPref) return next(err);
 
-  if (!isAuthorized(req)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-  if (isControl) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+
+    if (!checkAuthorized(req)) {
+      return res.status(401).json({ error: 'unauthorized', authRequired: true });
+    }
+    if (isControl) {
+      return res.status(400).json({
+        ok: false,
+        code: 'INVALID_ACTION',
+        error: 'action 必须是 toggle / play / pause / next / prev 之一',
+      });
+    }
+    if (isOpen) {
+      return res.status(400).json({
+        ok: false,
+        code: 'INVALID_APP',
+        error: 'app 必须是 auto / netease / qqmusic / kugou / kuwo / spotify / apple-music / soda 之一',
+      });
+    }
     return res.status(400).json({
       ok: false,
-      code: 'INVALID_ACTION',
-      error: 'action 必须是 toggle / play / pause / next / prev 之一',
+      code: 'INVALID_INPUT',
+      error: 'enabled 必须是布尔值',
     });
-  }
-  if (isOpen) {
-    return res.status(400).json({
-      ok: false,
-      code: 'INVALID_APP',
-      error: 'app 必须是 auto / netease / qqmusic / kugou / kuwo / spotify / apple-music / soda 之一',
-    });
-  }
-  return res.status(400).json({
-    ok: false,
-    code: 'INVALID_INPUT',
-    error: 'enabled 必须是布尔值',
-  });
+  };
 }
 
-export default createMediaRouter();
+export const mediaBodyErrorHandler = createMediaBodyErrorHandler();
+
+export default createMediaRouter({ registerDisableHook: registerMediaLyricsDisabledHook });
