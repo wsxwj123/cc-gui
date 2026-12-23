@@ -2112,7 +2112,7 @@ export function DeleteButton({ onConfirm, onArmedChange }) {
 // r13-p2-1:memo 化 —— 侧栏一次刷新会重渲全部会话行(展开多组时上百个),流式期间
 // 持续发生 = 按钮迟滞与点击丢失。props 全是 primitive + 身份稳定的 session/回调
 // (回调由 UnifiedSidebar 经 ref 绑定成跨渲染稳定身份,否则 memo 恒失效)。
-export const SessionItem = React.memo(function SessionItem({ session, isSelected, onSelect, onFork, onArchive, onDelete, forking, running, pinned, onTogglePin }) {
+export const SessionItem = React.memo(function SessionItem({ session, isSelected, onSelect, onFork, onArchive, onDelete, forking, running, pinned, onTogglePin, selMode = false, checked = false, onToggleSelect = null }) {
   const [expanded, setExpanded] = useState(false);
   const customTitle = useStore((s) => s.customTitles[session.sessionId]);
   const autoTitle = useStore((s) => s.autoTitles[session.sessionId]);
@@ -2126,6 +2126,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState('');
   const [menuOpen, setMenuOpen] = useState(false); // r11-p3-3:⋯ 菜单(开着时操作钮保持可见)
+  useEffect(() => { if (selMode) setRenaming(false); }, [selMode]);
   const menuBtnRef = useRef(null);
   const rowRef = useRef(null); // r13-p2-2:⋯ 菜单顶对齐用(菜单顶缘与本行顶缘齐平)
   const hasSubagents = session.subagents?.length > 0;
@@ -2142,7 +2143,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
 
   return (
     <div className="relative group">
-      {renaming ? (
+      {renaming && !selMode ? (
         <div className="px-3 py-3 mb-0.5">
           <input
             autoFocus
@@ -2165,8 +2166,9 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
           role="button"
           tabIndex={0}
           data-cgui="session-row"
-          onClick={() => onSelect(session)}
-          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect(session); } }}
+          aria-pressed={selMode ? checked : undefined}
+          onClick={() => (selMode ? onToggleSelect?.(session) : onSelect(session))}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (selMode) onToggleSelect?.(session); else onSelect(session); } }}
           title={sessionRowTooltip({
             model: pinModel || session.model,
             messageCount: session.messageCount,
@@ -2174,14 +2176,16 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
             timeText: formatDate(session.lastActivity),
           })}
           className={`sidebar-item relative w-full text-left pl-3 pr-8 md:pr-6 py-2 rounded-md mb-0.5 transition-colors cursor-pointer flex items-center gap-1.5 min-w-0 ${
-            isSelected ? 'active bg-canvas-warm' : 'hover:bg-canvas-warm/60'
+            selMode
+              ? (checked ? 'bg-accent/10' : 'hover:bg-canvas-warm/60')
+              : (isSelected ? 'active bg-canvas-warm' : 'hover:bg-canvas-warm/60')
           }`}
         >
           {/* r11-⑪:单行化——模型/消息数/子任务数/时间收进原生 title tooltip。
               r11-p3-2b(dsh 实拍对齐):行首=单一窄固定槽(10px 点位 + gap-1.5 = 16px 列),
               有无标记全部标题同一左缘对齐;子代理三角为 absolute 覆盖在槽位上
               (触屏常显/桌面 hover 现身/展开态常显,带底色,运行点被覆盖仅在三角可见时)。 */}
-          {hasSubagents && (
+          {!selMode && hasSubagents && (
             <button
               onClick={(e) => { e.stopPropagation(); setExpanded(!expanded); }}
               className={`absolute left-2 top-1/2 -translate-y-1/2 z-10 p-0.5 rounded bg-canvas-warm flex items-center justify-center transition-opacity ${expanded ? '' : 'md:opacity-0 md:group-hover:opacity-100'}`}
@@ -2190,7 +2194,11 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
               <ChevronRight size={12} className={`text-ink-faint transition-transform ${expanded ? 'rotate-90' : ''}`} />
             </button>
           )}
-          <SessionRowStatus sessionId={session.sessionId} running={running} isSelected={isSelected} />
+          {selMode ? (
+            <SelCheckbox checked={checked} size={13} decorative />
+          ) : (
+            <SessionRowStatus sessionId={session.sessionId} running={running} isSelected={isSelected} />
+          )}
           <span className="text-[13px] text-ink-soft truncate font-body min-w-0">
             {resolveSessionTitle(session, customTitle, autoTitle) || '(空会话)'}
           </span>
@@ -2209,7 +2217,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
           触屏常显),全部操作收进 AnchoredPopover 菜单。菜单是 portal 自管外点/Esc 的
           既有组件;会话行不在任何自关弹层内,无 p2-2 型误关面(SkinManagerDialog 那类
           让位机制不需要)。删除项走既有 confirmDialog。 */}
-      {!renaming && (
+      {!renaming && !selMode && (
       <div data-cgui="session-actions" className={`absolute top-1.5 right-1 flex items-center transition-opacity ${(menuOpen || isSelected) ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100'}`}>
         <button
           ref={menuBtnRef}
@@ -2258,7 +2266,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
         </AnchoredPopover>
       </div>
       )}
-      {expanded && hasSubagents && (
+      {!selMode && expanded && hasSubagents && (
         <div className="ml-5 pl-2 border-l border-canvas-deep space-y-0.5 mb-1">
           {session.subagents.map((sub) => (
             <button

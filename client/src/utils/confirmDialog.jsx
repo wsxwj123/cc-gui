@@ -95,7 +95,9 @@ function showConfirmDialog(message, { detail = null, danger = false, confirmText
     const host = document.createElement('div');
     // 标记供别处避让:确认框的 Esc 监听在 document 冒泡阶段,更早相位的监听(如面板页
     // 的 document 捕获 Esc)必须先查这个标记再动手,否则会「底下的面板关了、确认框还在」。
+    // 宿主自身铺满视口(与内层 fixed 遮罩同尺寸),避免脱离文档流的 0px 高度宿主被可视性检查误判为 hidden。
     host.dataset.cguiConfirm = '1';
+    host.className = 'fixed inset-0 z-[10000]';
     document.body.appendChild(host);
     const root = createRoot(host);
     let done = false;

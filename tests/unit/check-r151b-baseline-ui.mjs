@@ -148,10 +148,14 @@ const EXPECTED = {
   //      sidebar 挂点(20 字符:9575→9555、7286→7266);
   //   ② r277 为桌面输入框工具行补充窄屏自适应类 cgui-composer-spacer / cgui-action-label 与模型选择槽位挂载,
   //      input-idle 5228→5249、input-streaming 5994→6051;总开关关时不得出现 xs-* / xsession-* 守卫照旧生效。
+  // r295 重录(只读渲染,五个场景 turn-text / turn-tool / tool-group / input-idle / input-streaming 的长度与指纹逐字不变):
+  //   左侧栏顶部工具栏新增「多选」批量删除会话切换按钮(data-testid="sidebar-batch-delete-toggle",含 disabled 态样式,共 +791 字符),
+  //   sidebar 9555→10346、sidebar-collapsed 7266→8057(差值均为 +791,非多选态下会话行 0 字节变动);
+  //   总开关关时不得出现 xs-* / xsession-* 守卫照旧生效。
   'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'send-btn'], len: 5249, sha: '3ceec535d2903e18' },
   'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'queue-btn', 'stop-btn'], len: 6051, sha: '320a06d780c82718' },
-  sidebar: { testids: ['session-actions-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 9555, sha: '2eb5d07a8a999ea1' },
-  'sidebar-collapsed': { testids: [], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 7266, sha: 'e0ad04e8fbdae611' },
+  sidebar: { testids: ['session-actions-btn', 'sidebar-batch-delete-toggle'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 10346, sha: '30a606c75ef991f1' },
+  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8057, sha: 'b6430f2bf378c072' },
 };
 
 const renderer = await loadRenderer();
