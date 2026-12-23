@@ -47,6 +47,9 @@ const CLIP_CONFIRM = '开启后，AI 可在所有会话里读取和改写剪贴�
 const BROWSER_LABEL = '允许使用已登录的浏览器';
 const BROWSER_CONFIRM = '开启后，AI 可接管你已登录的 Chrome、Edge 等浏览器，并带着其中的登录状态访问任意网站。';
 const BROWSER_WIN_HINT = 'Windows 上接管已登录浏览器时，浏览器自身窗口仍可能弹出前台；如不想被打断，关闭此项改用独立隔离浏览器。';
+const BROWSER_DISABLED_HINT = '已开启「禁用内置浏览器工具」，已登录浏览器授权已同步暂停。';
+const DISABLE_BROWSER_LABEL = '禁用内置浏览器工具';
+const DISABLE_BROWSER_HINT = '开启后不再自动拉起 Edge / Chrome 浏览器窗口，仅操作普通桌面应用（已登录浏览器授权将同步暂停）';
 const ALL_APPS_LABEL = '允许全部普通桌面应用';
 const ALL_APPS_HINT = '开启后无需逐个添加常见桌面应用；终端、CC-GUI、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护。';
 const ALL_APPS_CONFIRM = '开启后，AI 可直接操控电脑上所有普通桌面应用，无需逐个添加授权。终端、CC-GUI 自身、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护，永不可被操控。随时可关闭。';
@@ -83,6 +86,7 @@ function normView(d) {
     screenScope: d.screenScope === true,
     clipboard: d.clipboard === true,
     browserProfile: d.browserProfile === true,
+    disableBrowserTools: d.disableBrowserTools === true,
     foreground: {
       granted: fg.granted === true,
       expiresAt: typeof fg.expiresAt === 'string' && fg.expiresAt ? fg.expiresAt : null,
@@ -165,9 +169,10 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
 
   const postGrant = async (payload, scope) => {
     if (writing) return false;
-    // 扩权(允许全部普通应用 / 批量应用 / 授权应用 / 开启主屏范围 / 剪贴板 / 浏览器 / 前台开关)需要 WS 下发的面板凭证;撤销不需要。
+    // 扩权(允许全部普通应用 / 批量应用 / 授权应用 / 开启主屏范围 / 剪贴板 / 浏览器 / 恢复浏览器工具 / 前台开关)需要 WS 下发的面板凭证;收窄或撤销不需要。
     const positive = payload.allApps === true || payload.screenScope === true || payload.clipboard === true
       || payload.browserProfile === true
+      || payload.disableBrowserTools === false
       || (payload.foreground && payload.foreground.granted === true)
       || (payload.bundleId && payload.granted !== false)
       || (Array.isArray(payload.apps) && payload.apps.length > 0);
@@ -253,6 +258,11 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   const scopeOn = grants?.screenScope === true;
   const clipboardOn = grants?.clipboard === true;
   const browserOn = grants?.browserProfile === true;
+  const disableBrowserOn = grants?.disableBrowserTools === true;
+  useEffect(() => {
+    if (!disableBrowserOn) return;
+    setQuickOpts((prev) => (prev.browserProfile ? { ...prev, browserProfile: false } : prev));
+  }, [disableBrowserOn]);
   const fgExpiresMs = grants?.foreground?.expiresAt ? Date.parse(grants.foreground.expiresAt) : NaN;
   const fgOn = grants?.foreground?.granted === true && Number.isFinite(fgExpiresMs) && fgExpiresMs > nowTick;
   const fgMins = fgOn ? Math.max(1, Math.round((fgExpiresMs - nowTick) / 60_000)) : 0;
@@ -260,7 +270,9 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   const selectedPending = Object.entries(selectedApps)
     .filter(([k]) => !grantedIds.has(k))
     .map(([, item]) => item);
-  const quickSelectedCount = Object.values(quickOpts).filter(Boolean).length;
+  const quickSelectedCount = Object.entries(quickOpts)
+    .filter(([k, v]) => Boolean(v) && !(disableBrowserOn && k === 'browserProfile'))
+    .length;
 
   const toggleAdd = () => {
     const next = !open;
@@ -294,10 +306,11 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
       payload.clipboard = true;
       labels.push(CLIP_LABEL);
     }
-    if (quickOpts.browserProfile) {
+    if (quickOpts.browserProfile && !disableBrowserOn) {
       payload.browserProfile = true;
       labels.push(BROWSER_LABEL);
     }
+    if (labels.length === 0 || Object.keys(payload).length === 0) return;
     const msg = `即将一次性开启以下权限：\n· ${labels.join('\n· ')}\n\n终端、CC-GUI 自身、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护，永不可被操控。随时可逐项关闭。`;
     const ok = await confirmDialog(msg, { danger: true, confirmText: '确认开启', testId: 'cu-quick-setup-confirm' });
     if (!ok) return;
@@ -385,11 +398,16 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   };
 
   const toggleBrowserProfile = async () => {
-    if (busy) return;
+    if (busy || disableBrowserOn) return;
     if (browserOn) { await postGrant({ browserProfile: false }, 'browser'); return; }
     const ok = await confirmDialog(BROWSER_CONFIRM, { danger: true, confirmText: '开启', testId: 'cu-browser-profile-confirm' });
     if (!ok) return;
     await postGrant({ browserProfile: true }, 'browser');
+  };
+
+  const toggleDisableBrowserTools = async () => {
+    if (busy) return;
+    await postGrant({ disableBrowserTools: !disableBrowserOn }, 'disableBrowserTools');
   };
 
   const toggleScope = async () => {
@@ -467,8 +485,10 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
               className="mt-0.5 shrink-0 accent-accent" />
             <span>{CLIP_LABEL}</span>
           </label>
-          <label className="flex items-start gap-2 text-[10.5px] text-ink font-body cursor-pointer">
-            <input type="checkbox" data-testid="cu-quick-opt-browserProfile" checked={quickOpts.browserProfile}
+          <label className={`flex items-start gap-2 text-[10.5px] text-ink font-body ${disableBrowserOn ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
+            <input type="checkbox" data-testid="cu-quick-opt-browserProfile"
+              checked={disableBrowserOn ? false : quickOpts.browserProfile}
+              disabled={disableBrowserOn}
               onChange={(e) => setQuickOpts((prev) => ({ ...prev, browserProfile: e.target.checked }))}
               className="mt-0.5 shrink-0 accent-accent" />
             <span>{BROWSER_LABEL}</span>
@@ -533,17 +553,33 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
       </div>
 
       <div className="mt-2">
-        <div className="flex items-start gap-2">
+        <div className={`flex items-start gap-2 ${disableBrowserOn ? 'opacity-50' : ''}`}>
           <button type="button" data-testid="cu-browser-profile-toggle" role="switch" aria-checked={browserOn}
-            onClick={toggleBrowserProfile} disabled={busy || !grants} className={switchCls(browserOn)}>
+            onClick={toggleBrowserProfile} disabled={busy || !grants || disableBrowserOn} className={switchCls(browserOn)}>
             <span className={knobCls(browserOn)} />
           </button>
           <div className="min-w-0">
             <div data-testid="cu-browser-profile-title" className="text-[11px] text-ink font-body font-medium">{BROWSER_LABEL}</div>
-            <div className="text-[10px] text-ink-faint font-body leading-snug">{BROWSER_WIN_HINT}</div>
+            <div className="text-[10px] text-ink-faint font-body leading-snug">
+              {disableBrowserOn ? BROWSER_DISABLED_HINT : BROWSER_WIN_HINT}
+            </div>
           </div>
         </div>
         {rowError('browser')}
+      </div>
+
+      <div className="mt-2">
+        <div className="flex items-start gap-2">
+          <button type="button" data-testid="cu-disable-browser-tools-toggle" role="switch" aria-checked={disableBrowserOn}
+            onClick={toggleDisableBrowserTools} disabled={busy || !grants} className={switchCls(disableBrowserOn)}>
+            <span className={knobCls(disableBrowserOn)} />
+          </button>
+          <div className="min-w-0">
+            <div data-testid="cu-disable-browser-tools-title" className="text-[11px] text-ink font-body font-medium">{DISABLE_BROWSER_LABEL}</div>
+            <div className="text-[10px] text-ink-faint font-body leading-snug">{DISABLE_BROWSER_HINT}</div>
+          </div>
+        </div>
+        {rowError('disableBrowserTools')}
       </div>
 
       <div data-testid="cu-grants-list" className="mt-1.5">

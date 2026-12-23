@@ -471,7 +471,7 @@ await check('G1', 'GET /grants 形状:布尔开关、前台按当前时间实算
   const sg = [{ sessionId: 'sid-1', sessionTitle: '会话一', items: [{ itemId: 'com.apple.TextEdit', kind: 'app', id: 'com.apple.TextEdit', name: 'TextEdit' }] }];
   const { ctl, st } = makeCtl({ sessionGrants: sg });
   const v = await ctl.getGrants();
-  assert.deepEqual(Object.keys(v).sort(), ['allApps', 'apps', 'browserProfile', 'clipboard', 'foreground', 'grantsPath', 'screenScope', 'sessionGrants']);
+  assert.deepEqual(Object.keys(v).sort(), ['allApps', 'apps', 'browserProfile', 'clipboard', 'disableBrowserTools', 'foreground', 'grantsPath', 'screenScope', 'sessionGrants']);
   assert.equal(v.screenScope, true);
   assert.equal(v.clipboard, false);
   assert.equal(v.browserProfile, true);
@@ -565,7 +565,7 @@ await check('G6', 'POST /grants 写入 v2:字段与顺序、0600/0700、expiresA
   assert.equal(r3.foreground.granted, true);
   assert.equal(r3.foreground.expiresAt, '2026-12-19T12:05:00.000Z');
   const disk = readJsonSafe(join(CU_DIR, 'grants.json'));
-  assert.deepEqual(Object.keys(disk).sort(), ['allApps', 'apps', 'browserProfile', 'clipboard', 'foreground', 'screenScope', 'version']);
+  assert.deepEqual(Object.keys(disk).sort(), ['allApps', 'apps', 'browserProfile', 'clipboard', 'disableBrowserTools', 'foreground', 'screenScope', 'version']);
   assert.equal(disk.version, 2);
   assert.equal(disk.clipboard.granted, true);
   assert.equal(disk.browserProfile.granted, true);
@@ -616,7 +616,7 @@ await check('G7', 'v1 首次写回前逐字节备份 grants.v1.bak.json;v2 写�
   assert.equal(disk.version, 2);
   assert.deepEqual(Object.keys(disk.apps), ['com.apple.TextEdit']);
   assert.equal(disk.clipboard.granted, true);
-  assert.deepEqual(Object.keys(disk).sort(), ['allApps', 'apps', 'browserProfile', 'clipboard', 'foreground', 'screenScope', 'version']);
+  assert.deepEqual(Object.keys(disk).sort(), ['allApps', 'apps', 'browserProfile', 'clipboard', 'disableBrowserTools', 'foreground', 'screenScope', 'version']);
   const bak = readFileSync(join(CU_DIR, 'grants.v1.bak.json'));
   assert.equal(Buffer.compare(bak, original), 0, '备份应与原 v1 逐字节一致');
   assert.equal(fileMode(join(CU_DIR, 'grants.v1.bak.json')), 0o600);

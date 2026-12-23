@@ -11,7 +11,7 @@ const REQUEST_TIMEOUT_MS = 630_000;
 const QUICK_TIMEOUT_MS = 30_000;
 
 const REQUEST_ACCESS_DESC = '向用户申请电脑操控授权：可申请应用（apps，字符串数组，填应用名按大小写不敏感精确匹配，或 bundle id（macOS）/可执行文件完整路径（Windows），精确匹配）、剪贴板（clipboard）与已登录的浏览器（browserProfile），并必须给出理由 reason（1–500 字）。整屏截图工具 get_desktop_state 只能由用户在电脑操控面板开启「允许读取主屏」后使用，模型不能通过本工具申请整屏，只能请用户到电脑操控面板开启。可用 list_granted 查看当前生效的授权与 screenScope 状态。';
-const LIST_GRANTED_DESC = '返回当前会话生效的电脑操控授权（「以后都允许」与「只这个会话」的并集，不含禁止项）：apps（应用）、clipboard（剪贴板）、browserProfile（已登录的浏览器）、screenScope（整屏读取是否已开启）与 foreground（前台操控是否开启及到期时间）。整屏截图 get_desktop_state 只能在用户于电脑操控面板开启后可用，模型不能申请；这里的 screenScope 反映当前状态。';
+const LIST_GRANTED_DESC = '返回当前会话生效的电脑操控授权（「以后都允许」与「只这个会话」的并集，不含禁止项）：apps（应用）、clipboard（剪贴板）、browserProfile（已登录的浏览器）、disableBrowserTools（是否已禁用内置浏览器工具）、screenScope（整屏读取是否已开启）与 foreground（前台操控是否开启及到期时间）。整屏截图 get_desktop_state 只能在用户于电脑操控面板开启后可用，模型不能申请；这里的 screenScope 反映当前状态。';
 
 const TOOLS = [
   {
@@ -123,6 +123,7 @@ async function listGranted() {
     allApps: b.allApps === true,
     clipboard: b.clipboard === true,
     browserProfile: b.browserProfile === true,
+    disableBrowserTools: b.disableBrowserTools === true,
     screenScope: b.screenScope === true,
     foreground: { granted: fg.granted === true, expiresAt: typeof fg.expiresAt === 'string' ? fg.expiresAt : null },
   };

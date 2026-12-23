@@ -1513,7 +1513,7 @@ export function autoDecide(mode, toolName, input, boundary, { thirdParty = false
 // r250:每个钩子位按注册顺序存多个注册点(每处注册一个独立对象,同名多次注册互不影响;注销只撤本次).
 const RUNTIME_HOOK_SITES = Object.freeze([
   'chatEntry', 'turnStart', 'turnEnd', 'preToolUse', 'sessionOptions', 'modeChange', 'sessionBound',
-  'prepareProcess', 'processStarted', 'processEnded',
+  'prepareProcess', 'processStarted', 'processEnded', 'compatKey',
 ]);
 const runtimeHooks = Object.fromEntries(RUNTIME_HOOK_SITES.map((name) => [name, []]));
 const hasRuntimeHook = (name) => (runtimeHooks[name]?.length || 0) > 0;
@@ -2389,7 +2389,53 @@ function readSettingsSplit() {
   return settingsSplitCache;
 }
 
-export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone }) { // export 仅为可单测
+let cuGrantsCompatCache = { file: '', ino: -1, mtimeMs: -1, size: -1, disableBrowserTools: false };
+function readCuDisableBrowserToolsFromDisk() {
+  const file = pathJoin(homedir(), '.claude-gui', 'cu-runtime', 'grants.json');
+  let st;
+  try { st = statSync(file); } catch {
+    cuGrantsCompatCache = { file, ino: -1, mtimeMs: -1, size: -1, disableBrowserTools: false };
+    return false;
+  }
+  if (
+    cuGrantsCompatCache.file === file
+    && cuGrantsCompatCache.ino === st.ino
+    && cuGrantsCompatCache.mtimeMs === st.mtimeMs
+    && cuGrantsCompatCache.size === st.size
+  ) {
+    return cuGrantsCompatCache.disableBrowserTools;
+  }
+  let disabled = false;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    disabled = Boolean(parsed && typeof parsed === 'object' && parsed.version === 2
+      && parsed.disableBrowserTools && parsed.disableBrowserTools.granted === true);
+  } catch { disabled = false; }
+  cuGrantsCompatCache = { file, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size, disableBrowserTools: disabled };
+  return disabled;
+}
+
+function resolveCuDisableBrowserTools(explicit) {
+  if (typeof explicit === 'boolean') return explicit;
+  const list = runtimeHooks.compatKey;
+  if (list && list.length) {
+    let sawValue = false;
+    let disabled = false;
+    for (const reg of list.slice()) {
+      try {
+        const out = reg.fn();
+        if (out && typeof out === 'object' && typeof out.cuDisableBrowserTools === 'boolean') {
+          sawValue = true;
+          if (out.cuDisableBrowserTools) disabled = true;
+        }
+      } catch { /* 只读指纹出错按未命中处理 */ }
+    }
+    if (sawValue) return disabled;
+  }
+  return readCuDisableBrowserToolsFromDisk();
+}
+
+export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone, cuDisableBrowserTools }) { // export 仅为可单测
   const { nonPerm, perm } = readSettingsSplit();
   if (lastPermFp === null) lastPermFp = perm;              // 首次调用建基线,不推进代数
   else if (perm !== lastPermFp) {
@@ -2425,6 +2471,7 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
   try { projSettingsMtime += statSync(pathJoin(workingDir, '.claude', 'settings.json')).mtimeMs; } catch {}
   try { projSettingsMtime += statSync(pathJoin(workingDir, '.claude', 'settings.local.json')).mtimeMs; } catch {}
   const mcpWs = mcpWorkspaceEpoch(workingDir);
+  const cuNoBrowser = resolveCuDisableBrowserTools(cuDisableBrowserTools);
   return JSON.stringify({
     // r237:思考强度不进键 —— 复用常驻进程时与 slot.currentEffort 对账,不同就经原生 applyFlagSettings 热切(见 tryReuseIdleSlot)。
     cwd: workingDir,
@@ -2448,6 +2495,9 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
     // r151c:挂着 sessionOptions(跨会话总开关开)时冷启的进程带会话工具 —— 只在挂着时出现,关时键与改动前逐字相同;
     // 开关翻转后该会话下一条消息换新进程(带不带工具在 spawn 时定死)。
     ...(hasRuntimeHook('sessionOptions') ? { xs: 1 } : {}),
+    // r297:电脑操控「禁用内置浏览器工具」决定冷启 query 的 allowedTools/disallowedTools(起时定死)。
+    // 为 false 时不出现(键与改动前逐字相同);切换开关后下一条消息换新进程,不复用旧空闲常驻进程。
+    ...(cuNoBrowser ? { cuDisableBrowserTools: 1 } : {}),
     // r249b:工作区 .mcp.json 里未批准、已拒绝的服务器名(排序后),冷启时放进命令行层 disabledMcpjsonServers(进程起时定死)。
     // 批准状态变了,下一条消息算出的键不同:空闲的常驻进程关掉、按新名单另起。名单为空时不出现(键与改动前逐字相同)。
     ...(Array.isArray(mjOff) && mjOff.length ? { mjOff } : {}),

@@ -20,7 +20,9 @@ import { join, resolve as resolvePath, win32 as pathWin32 } from 'node:path';
 import { promisify } from 'node:util';
 import { emitLog, ensureSafeDir, normalizeAppId } from './cu-common.js';
 import { powershellExePath, taskkillExePath } from '../utils/win-cmd.js';
-import { RUNTIME_DIR, allAppsGranted, effectiveForeground, effectiveGrants, screenScopeGranted } from './cu-grants.js';
+import {
+  RUNTIME_DIR, allAppsGranted, disableBrowserToolsGranted, effectiveForeground, effectiveGrants, screenScopeGranted,
+} from './cu-grants.js';
 import { listInstalledAppsAsync } from './cu-apps.js';
 import { generateManifestYaml, generatePolicyYaml } from './cu-manifest.js';
 import { buildServeEnv } from './cu-driver.js';
@@ -1077,7 +1079,10 @@ export class CuRuntimeManager {
     }
     const eff = effectiveGrants(grantsInput, this.platform);
     const screenScope = screenScopeGranted(eff);
-    const browserProfile = (eff.browserProfile && eff.browserProfile.granted === true) || sessionBrowserProfile;
+    const disableBrowserTools = disableBrowserToolsGranted(eff);
+    const browserProfile = disableBrowserTools
+      ? false
+      : ((eff.browserProfile && eff.browserProfile.granted === true) || sessionBrowserProfile);
     const foreground = effectiveForeground(eff, this.now()).granted;
     const needsInstalledApps = allAppsGranted(eff) && allInstalledApps === null;
     const manifestYaml = generateManifestYaml({
@@ -1085,12 +1090,13 @@ export class CuRuntimeManager {
       sessionApps,
       allInstalledApps: allInstalledApps || [],
       sessionClipboard,
-      sessionBrowserProfile,
+      sessionBrowserProfile: disableBrowserTools ? false : sessionBrowserProfile,
       screenScope,
+      disableBrowserTools,
       platformName: this.platform,
     });
-    const policyYaml = generatePolicyYaml({ foreground });
-    return { manifestYaml, policyYaml, browserProfile, foreground, screenScope, needsInstalledApps };
+    const policyYaml = generatePolicyYaml({ foreground, disableBrowserTools });
+    return { manifestYaml, policyYaml, browserProfile, disableBrowserTools, foreground, screenScope, needsInstalledApps };
   }
 
   _removeRuntimeFiles(state) {

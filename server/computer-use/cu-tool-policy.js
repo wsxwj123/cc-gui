@@ -57,6 +57,13 @@ export const TOOL_TABLE = Object.freeze([
   })),
 ]);
 
+/** 开放清单中的 8 个内置浏览器工具;开启 disableBrowserTools 时统一从此单源排除并并入禁用名单。 */
+export const BROWSER_OPEN_TOOL_NAMES = Object.freeze([
+  'get_browser_state', 'browser_prepare', 'browser_navigate', 'browser_click',
+  'browser_type', 'browser_select', 'browser_dialog', 'browser_pointer',
+]);
+const BROWSER_OPEN_TOOL_SET = new Set(BROWSER_OPEN_TOOL_NAMES);
+
 /** 开放工具名(41 个,INTERFACE §4 顺序);清单 allow.tools 与允许名单都取它。 */
 export const OPEN_TOOL_NAMES = Object.freeze(OPEN_NAMES);
 /** 不开放工具名(22 个);SDK disallowedTools 取它。 */
@@ -116,21 +123,37 @@ function toNameSet(names) {
 /**
  * 当前驱动实际提供的工具名里,表内开放的那部分(保持表顺序)。不传 availableTools 时视为锁定版本,返回全部 41。
  * 自备驱动缺少某工具时清单/策略不再列它;表中不开放与未知的新工具永远不会出现在这里。
+ * 开启 disableBrowserTools 时排除 8 个内置浏览器工具。
  */
-export function openToolNamesFor(availableTools = null) {
+export function openToolNamesFor(availableTools = null, { disableBrowserTools = false } = {}) {
   const set = toNameSet(availableTools);
-  if (!set) return [...OPEN_TOOL_NAMES];
-  return OPEN_NAMES.filter((n) => set.has(n));
+  const base = set ? OPEN_NAMES.filter((n) => set.has(n)) : [...OPEN_TOOL_NAMES];
+  if (disableBrowserTools === true) return base.filter((n) => !BROWSER_OPEN_TOOL_SET.has(n));
+  return base;
+}
+
+/**
+ * SDK allowedTools(带前缀的开放工具 + ccgui-cu-access 的两个工具)。
+ * 开启 disableBrowserTools 时排除 8 个内置浏览器工具。
+ */
+export function allowedToolsFor(availableTools = null, { disableBrowserTools = false } = {}) {
+  return [
+    ...openToolNamesFor(availableTools, { disableBrowserTools }).map((n) => `${MCP_TOOL_PREFIX}${n}`),
+    ...ACCESS_MCP_TOOL_NAMES,
+  ];
 }
 
 /**
  * SDK disallowedTools(带 mcp__ccgui-computer-use__ 前缀)。
- * 不传 availableTools:返回表中 22 个不开放工具。
+ * 不传 availableTools:返回表中 22 个不开放工具(开启 disableBrowserTools 时再并入 8 个内置浏览器工具)。
  * 传驱动 tools/list 的名字集合:表中不开放的仍全部列入(即便当前版本没有),未知新工具也一并列入(不开放)。
  */
-export function disallowedToolsFor(availableTools = null) {
+export function disallowedToolsFor(availableTools = null, { disableBrowserTools = false } = {}) {
   const set = toNameSet(availableTools);
   const names = [...CLOSED_NAMES];
+  if (disableBrowserTools === true) {
+    for (const n of BROWSER_OPEN_TOOL_NAMES) if (!names.includes(n)) names.push(n);
+  }
   if (set) {
     const unknown = [...set].filter((n) => !TABLE_BY_NAME.has(n)).sort();
     for (const n of unknown) if (!names.includes(n)) names.push(n);
@@ -190,8 +213,8 @@ export function toolConstraintFlags(name, { inputSchemas = null } = {}) {
  * 前台关闭策略的 allow.rules:对每个需要约束的开放工具给出 {tool, constraints}。
  * 约束键与 0.76.7 实测格式一致(E5):delivery_mode:[background]、scope:[window]、foreground_fallback:[]。
  */
-export function policyRulesFor({ inputSchemas = null, availableTools = null } = {}) {
-  const open = openToolNamesFor(availableTools);
+export function policyRulesFor({ inputSchemas = null, availableTools = null, disableBrowserTools = false } = {}) {
+  const open = openToolNamesFor(availableTools, { disableBrowserTools });
   const rules = [];
   for (const tool of open) {
     const flags = toolConstraintFlags(tool, { inputSchemas });
@@ -205,13 +228,37 @@ export function policyRulesFor({ inputSchemas = null, availableTools = null } = 
   return rules;
 }
 
+// 兼容对象形态({ availableTools, inputSchemas, disableBrowserTools })与位置形态(availableTools, { disableBrowserTools, inputSchemas })。
+function parsePolicyPartsArgs(first, second) {
+  if (second !== undefined) {
+    const opts = second && typeof second === 'object' ? second : {};
+    return {
+      availableTools: first ?? null,
+      inputSchemas: opts.inputSchemas ?? null,
+      disableBrowserTools: opts.disableBrowserTools === true,
+    };
+  }
+  if (first === undefined || first === null) {
+    return { availableTools: null, inputSchemas: null, disableBrowserTools: false };
+  }
+  if (typeof first === 'object' && !Array.isArray(first) && !(first instanceof Set) && !(first instanceof Map)) {
+    return {
+      availableTools: first.availableTools ?? null,
+      inputSchemas: first.inputSchemas ?? null,
+      disableBrowserTools: first.disableBrowserTools === true,
+    };
+  }
+  return { availableTools: first, inputSchemas: null, disableBrowserTools: false };
+}
+
 /**
  * 前台关闭策略的全部组成:allow.tools(非输入开放工具,去掉 bring_to_front)、allow.rules、
  * deny.tools(run_script 与 bring_to_front)。
  */
-export function foregroundOffPolicyParts({ inputSchemas = null, availableTools = null } = {}) {
-  const open = openToolNamesFor(availableTools);
-  const rules = policyRulesFor({ inputSchemas, availableTools });
+export function foregroundOffPolicyParts(first = null, second = undefined) {
+  const { inputSchemas, availableTools, disableBrowserTools } = parsePolicyPartsArgs(first, second);
+  const open = openToolNamesFor(availableTools, { disableBrowserTools });
+  const rules = policyRulesFor({ inputSchemas, availableTools, disableBrowserTools });
   const ruleNames = new Set(rules.map((r) => r.tool));
   const allowTools = open.filter((n) => !ruleNames.has(n) && n !== 'bring_to_front');
   return {
@@ -222,6 +269,7 @@ export function foregroundOffPolicyParts({ inputSchemas = null, availableTools =
 }
 
 /** 前台开启策略:全部开放工具直接进 allow.tools,不带约束、不 deny bring_to_front。 */
-export function foregroundOnPolicyParts({ availableTools = null } = {}) {
-  return { allowTools: openToolNamesFor(availableTools) };
+export function foregroundOnPolicyParts(first = null, second = undefined) {
+  const { availableTools, disableBrowserTools } = parsePolicyPartsArgs(first, second);
+  return { allowTools: openToolNamesFor(availableTools, { disableBrowserTools }) };
 }
