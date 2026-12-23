@@ -323,9 +323,9 @@ export function SidebarUpdateControl({
         gap={8}
         ignoreOutsideSelector="[data-cgui-confirm]"
         data-testid="version-update-popover"
-        className="w-[336px] max-w-[calc(var(--app-w,100vw)-1.5rem)] rounded-panel overflow-hidden"
+        className="w-[336px] max-w-[calc(var(--app-w,100vw)-1.5rem)] rounded-panel flex flex-col overflow-hidden"
       >
-        <div className="px-3 py-2 border-b border-canvas-deep flex items-center justify-between bg-canvas-warm/60">
+        <div className="shrink-0 px-3 py-2 border-b border-canvas-deep flex items-center justify-between bg-canvas-warm/60">
           <div className="text-[12.5px] font-medium text-ink font-body">软件更新</div>
           <button
             type="button"
@@ -338,7 +338,7 @@ export function SidebarUpdateControl({
           </button>
         </div>
 
-        <div className="p-3 space-y-2.5 max-h-[calc(var(--app-h,100dvh)*0.65)] overflow-y-auto text-[12px] font-body">
+        <div className="flex-1 min-h-0 p-3 space-y-2.5 max-h-[calc(var(--app-h,100dvh)*0.65)] overflow-y-auto text-[12px] font-body">
           {/* 卡片 1：CC-GUI 桌面端 */}
           <div data-testid="update-card-gui" className="bg-canvas-warm border border-canvas-deep rounded-lg p-2.5 space-y-2">
             <div className="flex items-center justify-between gap-2">

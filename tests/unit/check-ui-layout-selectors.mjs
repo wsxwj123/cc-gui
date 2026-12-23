@@ -116,8 +116,35 @@ check('A5 溢出横滚态:权重↔最小宽精确可逆,右拖放大突破 288p
   const mapped = home.computeOverflowPaneMinWidths(rightDrag.weights, vis6, minW);
   assert.equal(mapped[0], 388, '映射回像素宽应精准为 388px');
   assert.equal(mapped[1], 288, '其余屏严格保底 288px');
-  // 从 [388, 288, ...] 左拖 -150px → 左屏回落保底 288px, 恢复全等权
+  // 从 [388, 288, ...] 左拖 -100px → 左屏回落保底 288px, 恢复全等权
   const leftDrag = home.dragOverflowPaneWeights({
+    weights: rightDrag.weights,
+    paneWidths: rightDrag.widths,
+    paneCount: 6,
+    leftIdx: 0,
+    rightIdx: 1,
+    dx: -100,
+    minPx: minW,
+    maxPx: 1200,
+  });
+  assert.deepEqual(leftDrag.widths, [288, 288, 288, 288, 288, 288]);
+  for (const w of leftDrag.weights) near(w, 1, '缩回底限后恢复等权 1');
+  // 贴底时向左拖最后一条分隔条(4|5) -100px → 对称拉宽末屏(第 5 屏)至 388px
+  const lastPaneDrag = home.dragOverflowPaneWeights({
+    weights: [1, 1, 1, 1, 1, 1],
+    paneWidths: [minW, minW, minW, minW, minW, minW],
+    paneCount: 6,
+    leftIdx: 4,
+    rightIdx: 5,
+    dx: -100,
+    minPx: minW,
+    maxPx: 1200,
+  });
+  assert.deepEqual(lastPaneDrag.widths, [288, 288, 288, 288, 288, 388]);
+  const lastMapped = home.computeOverflowPaneMinWidths(lastPaneDrag.weights, vis6, minW);
+  assert.equal(lastMapped[5], 388, '末屏对称拉宽后往返映射精准为 388px');
+  // 跨越底限：从 [388, 288] 左拖 -150px → 左屏缩回 288px 并余量 50px 对称拉宽右屏至 338px
+  const crossFloorDrag = home.dragOverflowPaneWeights({
     weights: rightDrag.weights,
     paneWidths: rightDrag.widths,
     paneCount: 6,
@@ -127,8 +154,7 @@ check('A5 溢出横滚态:权重↔最小宽精确可逆,右拖放大突破 288p
     minPx: minW,
     maxPx: 1200,
   });
-  assert.deepEqual(leftDrag.widths, [288, 288, 288, 288, 288, 288]);
-  for (const w of leftDrag.weights) near(w, 1, '缩回底限后恢复等权 1');
+  assert.deepEqual(crossFloorDrag.widths, [288, 338, 288, 288, 288, 288]);
 });
 
 // ── B. SplitMain 源码锚 ───────────────────────────────────────────

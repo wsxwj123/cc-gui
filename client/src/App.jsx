@@ -1817,12 +1817,9 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     let latestWeights = initialWeights;
     const rowEl = rowRef.current;
     const visiblePaneEls = paneEls.filter((el) => el.getAttribute('data-pane-hidden') !== '1');
+    // r299: 拖拽溢出态判定与渲染态 isOverflowing 100% 同源，禁止因 pairTotal 贴底误写行内 minWidth 造成脏残留。
     const isOverflowDrag = Boolean(
-      rowEl
-      && (
-        visiblePaneEls.length * PANE_MIN_WIDTH_PX > rowEl.clientWidth + 1
-        || pairTotal <= PANE_MIN_WIDTH_PX * 2 + 1
-      ),
+      rowEl && visiblePaneEls.length * PANE_MIN_WIDTH_PX > rowEl.clientWidth + 1,
     );
     const startPaneWidths = Array.from({ length: paneCount }, () => PANE_MIN_WIDTH_PX);
     for (const el of paneEls) {
@@ -1973,6 +1970,21 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
   const overflowMinWidths = isOverflowing
     ? computeOverflowPaneMinWidths(weights, visibleList, PANE_MIN_WIDTH_PX)
     : null;
+
+  // r299: 每次渲染态切换（如退出溢出态或拖拽回落同值）同步清理/对齐直接写过的 DOM 行内 minWidth，杜绝脏残留。
+  useLayoutEffect(() => {
+    const row = rowRef.current;
+    if (!row || document.documentElement.hasAttribute('data-cgui-resizing')) return;
+    for (const el of Array.from(row.children)) {
+      if (el.getAttribute('data-testid') !== 'pane') continue;
+      const idx = Number(el.getAttribute('data-pane-index'));
+      const targetMinW = (!soloPane && overflowMinWidths && Number.isFinite(overflowMinWidths[idx]))
+        ? Math.max(PANE_MIN_WIDTH_PX, overflowMinWidths[idx])
+        : PANE_MIN_WIDTH_PX;
+      const expected = `${targetMinW}px`;
+      if (el.style.minWidth !== expected) el.style.minWidth = expected;
+    }
+  }, [soloPane, isOverflowing, overflowMinWidths, weights, paneCount]);
   return (
     <div ref={rowRef} data-testid="pane-split" data-cgui-pane-split="" data-pane-count={panes.length} className="flex-1 flex min-w-0 min-h-0 overflow-x-auto">
       {panes.map((i) => {
@@ -2040,7 +2052,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
                     <div className="w-12 h-12 rounded-panel glass-thin flex items-center justify-center mx-auto mb-3">
                       <Layers size={20} className="text-accent" />
                     </div>
-                    <p className="text-[12px] text-ink-muted font-body">点此栏选中后再从左侧点任一会话填入</p>
+                    <p className="text-[12px] text-ink-muted font-body">点左侧任一会话填入本分屏（先点此栏选中）</p>
                   </div>
                 </div>
               )}
@@ -15611,21 +15623,44 @@ export default function App() {
 
   // r296 / r299: 自定义皮肤在窗口顶部注入独立标题栏（如 QQ2007，含异步 DOM 注入）时，[data-cgui="topbar"] 会被推到第二行，
   // 此时左端已无 macOS 红黄绿灯，自动标记 data-cgui-topbar-displaced="1" 消除多余的 78px 留白。
+  // 仅在 data-cgui-mac-overlay="1" 生效期间动态挂载 DOM/Resize 观察器与 resize 监听，平时零常驻开销与抖动。
   useEffect(() => {
     const html = document.documentElement;
     let raf1 = 0;
     let raf2 = 0;
+    let overlayActive = false;
     let observedRoot = null;
     let observedBar = null;
     let observedPrev = null;
     const rootMo = typeof MutationObserver !== 'undefined'
       ? new MutationObserver(() => schedule())
       : null;
+    const bodyMo = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => schedule())
+      : null;
     const ro = typeof ResizeObserver !== 'undefined'
       ? new ResizeObserver(() => schedule())
       : null;
 
-    const bindDomObservers = () => {
+    const teardownOverlayObservers = () => {
+      if (rootMo) rootMo.disconnect();
+      if (bodyMo) bodyMo.disconnect();
+      if (ro) ro.disconnect();
+      if (overlayActive) {
+        window.removeEventListener('resize', schedule);
+        overlayActive = false;
+      }
+      observedRoot = null;
+      observedBar = null;
+      observedPrev = null;
+    };
+
+    const bindOverlayObservers = () => {
+      if (!overlayActive) {
+        overlayActive = true;
+        if (bodyMo && document.body) bodyMo.observe(document.body, { childList: true });
+        window.addEventListener('resize', schedule);
+      }
       const appRoot = document.querySelector('[data-cgui-app-root]');
       const bar = document.querySelector('[data-cgui="topbar"]');
       const prev = bar?.previousElementSibling || null;
@@ -15647,13 +15682,14 @@ export default function App() {
     };
 
     const syncDisplaced = () => {
-      bindDomObservers();
       const bar = document.querySelector('[data-cgui="topbar"]');
-      if (!bar) return;
       if (html.getAttribute('data-cgui-mac-overlay') !== '1') {
-        bar.removeAttribute('data-cgui-topbar-displaced');
+        teardownOverlayObservers();
+        if (bar) bar.removeAttribute('data-cgui-topbar-displaced');
         return;
       }
+      bindOverlayObservers();
+      if (!bar) return;
       const top = bar.getBoundingClientRect().top;
       if (Number.isFinite(top) && top >= 18) {
         bar.setAttribute('data-cgui-topbar-displaced', '1');
@@ -15680,21 +15716,11 @@ export default function App() {
     if (mo) {
       mo.observe(html, { attributes: true, attributeFilter: ['data-cgui-mac-overlay', 'data-cgui-skin', 'style'] });
     }
-    const bodyMo = typeof MutationObserver !== 'undefined' && document.body
-      ? new MutationObserver(schedule)
-      : null;
-    if (bodyMo) {
-      bodyMo.observe(document.body, { childList: true });
-    }
-    window.addEventListener('resize', schedule);
     return () => {
       if (raf1) cancelAnimationFrame(raf1);
       if (raf2) cancelAnimationFrame(raf2);
       if (mo) mo.disconnect();
-      if (rootMo) rootMo.disconnect();
-      if (bodyMo) bodyMo.disconnect();
-      if (ro) ro.disconnect();
-      window.removeEventListener('resize', schedule);
+      teardownOverlayObservers();
       const bar = document.querySelector('[data-cgui="topbar"]');
       if (bar) bar.removeAttribute('data-cgui-topbar-displaced');
     };

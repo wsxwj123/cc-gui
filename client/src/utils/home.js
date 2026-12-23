@@ -290,11 +290,24 @@ export function dragOverflowPaneWeights({
   const upper = Math.max(minPx, Math.round(Number.isFinite(maxPx) ? maxPx : 1600));
   const startLeft = widths[leftIdx];
   const startRight = widths[rightIdx];
-  const nextLeft = Math.max(minPx, Math.min(upper, Math.round(startLeft + dx)));
-  const appliedDelta = nextLeft - startLeft;
-  const nextRight = appliedDelta > 0
-    ? Math.max(minPx, Math.round(startRight - appliedDelta))
-    : startRight;
+  let nextLeft = startLeft;
+  let nextRight = startRight;
+  if (dx >= 0) {
+    // 向右拖：左屏拉宽；右屏若高于 minPx 先让渡，贴底 minPx 后由总滚动宽度承接。
+    nextLeft = Math.max(minPx, Math.min(upper, Math.round(startLeft + dx)));
+    const appliedDelta = nextLeft - startLeft;
+    nextRight = Math.max(minPx, Math.round(startRight - appliedDelta));
+  } else {
+    // 向左拖：左屏高于 minPx 时先缩回 minPx（回吐滚动总宽）；
+    // 左屏已贴底 minPx（或缩至 minPx 后仍有余量）时对称拉宽右屏，确保最后一屏亦可调宽。
+    const absDx = Math.abs(dx);
+    const leftShrink = Math.min(startLeft - minPx, absDx);
+    nextLeft = Math.round(startLeft - leftShrink);
+    const rightGrow = absDx - leftShrink;
+    nextRight = rightGrow > 0
+      ? Math.max(minPx, Math.min(upper, Math.round(startRight + rightGrow)))
+      : startRight;
+  }
   widths[leftIdx] = nextLeft;
   widths[rightIdx] = nextRight;
 

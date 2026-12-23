@@ -106,11 +106,15 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
     const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom')) || 1;
     // rect 空间 → style 空间:用实测标定换算(见 fixedCalibration 注释),不再按 z 硬除。
     const cal = fixedCalibration();
+    const scaleX = cal.sx || z;
     const scaleY = cal.sy || z;
     const pad = 8 * scaleY, gap = gapProp * scaleY;
     const r = a.getBoundingClientRect();
     const m = el.getBoundingClientRect();
-    const vw = window.innerWidth, vh = window.innerHeight;
+    // r299: macOS WKWebView 下 --ui-zoom !== 1 时 window.innerWidth/Height 与 getBoundingClientRect()
+    // 坐标空间按 (cal.sx / z) 与 (scaleY / z) 对齐，避免跨空间混用导致翻转阈值偏差或溢出视口底边。
+    const vw = window.innerWidth * (scaleX / z);
+    const vh = window.innerHeight * (scaleY / z);
     const container = clampSelector ? document.querySelector(clampSelector)?.getBoundingClientRect() || null : null;
     let left = align === 'right' ? r.right - m.width : r.left;
     const availBelow = Math.max(0, vh - r.bottom - gap - pad);
@@ -120,14 +124,9 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
 
     let top;
     let maxHeightRect = null;
-    // r13-p2-2 顶对齐:与所在行顶缘齐平(优先于上下展开/翻转结果)。
-    const rowEl = topAlignRef?.current;
-    if (rowEl) {
-      maxHeightRect = Math.max(minClampH, vh - 2 * pad);
-      const effH = Math.min(m.height, maxHeightRect);
-      top = Math.min(Math.max(rowEl.getBoundingClientRect().top, pad), Math.max(pad, vh - pad - effH));
-    } else if (drop === 'up') {
-      const flipDown = availAbove < minFlipH && availBelow > availAbove;
+    if (drop === 'up') {
+      // 仅当首选上方装不下（m.height > availAbove）且空间不足 220、下方更大时才翻转，避免矮弹层误翻。
+      const flipDown = m.height > availAbove && availAbove < minFlipH && availBelow > availAbove;
       if (flipDown) {
         top = r.bottom + gap;
         maxHeightRect = Math.max(minClampH, availBelow);
@@ -138,8 +137,9 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
       }
     } else {
       // r299: 向下弹出时优先保留锚点下方区域不盖住触发按钮；
-      // 仅当下方可用高度 < 220 且上方空间更大时翻转向上，否则坚持向下弹出并钳制 maxHeight，绝不向上越界覆盖锚点按钮。
-      const flipUp = availBelow < minFlipH && availAbove > availBelow;
+      // 仅当下方装不下（m.height > availBelow）且可用高度 < 220、上方空间更大时才翻转向上，
+      // 否则坚持向下弹出并钳制 maxHeight，绝不向上越界覆盖锚点按钮。
+      const flipUp = m.height > availBelow && availBelow < minFlipH && availAbove > availBelow;
       if (flipUp) {
         maxHeightRect = Math.max(minClampH, availAbove);
         const effH = Math.min(m.height, maxHeightRect);
@@ -148,6 +148,14 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
         top = r.bottom + gap;
         maxHeightRect = Math.max(minClampH, availBelow);
       }
+    }
+    // r13-p2-2 顶对齐:与所在行顶缘齐平(优先于上面的上下展开/翻转结果)。
+    const rowEl = topAlignRef?.current;
+    if (rowEl) top = rowEl.getBoundingClientRect().top;
+    if (rowEl) {
+      maxHeightRect = Math.max(minClampH, vh - 2 * pad);
+      const effH = Math.min(m.height, maxHeightRect);
+      top = Math.min(Math.max(top, pad), Math.max(pad, vh - pad - effH));
     }
     // 水平:容器边界夹紧(p5-2)→ 视口夹紧兜底。
     left = clampPopoverX({ left, width: m.width, pad, vw, container });
@@ -214,7 +222,7 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
     ? `min(${pos.maxWidth}px, calc(var(--app-w, 100vw) - 16px))`
     : 'calc(var(--app-w, 100vw) - 16px)';
   const maxHeightStyle = pos?.maxHeight != null
-    ? `${pos.maxHeight}px`
+    ? `min(${pos.maxHeight}px, calc(var(--app-h, 100dvh) - 16px))`
     : 'calc(var(--app-h, 100dvh) - 16px)';
   const hasInternalScrollShell = /\boverflow-hidden\b/.test(className);
   return createPortal(
