@@ -35,6 +35,7 @@ export const DEFAULT_DEBOUNCE_MS = 100;
 export const DEFAULT_KILL_TIMEOUT_MS = 3000;
 export const DEFAULT_READY_TIMEOUT_MS = 5000;
 export const DEFAULT_READY_POLL_MS = 20;
+export const DEFAULT_SCAN_APPS_TIMEOUT_MS = 16_000;
 export const START_TIME_TOLERANCE_MS = 2000;
 
 export const RESTART_REASONS = Object.freeze(['grant', 'session-grant', 'foreground-on', 'foreground-expire', 'recheck']);
@@ -801,6 +802,7 @@ export class CuRuntimeManager {
     this.killTimeoutMs = options.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS;
     this.readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
     this.readyPollMs = options.readyPollMs ?? DEFAULT_READY_POLL_MS;
+    this.scanAppsTimeoutMs = options.scanAppsTimeoutMs ?? DEFAULT_SCAN_APPS_TIMEOUT_MS;
     this.exitPollMs = options.exitPollMs ?? 15;
     this.probeTimeoutMs = options.probeTimeoutMs ?? 300;
     this.backendPid = options.backendPid ?? process.pid;
@@ -1213,21 +1215,48 @@ export class CuRuntimeManager {
     state.startedAt = null;
   }
 
+  /** 带超时兜底与告警日志的已安装应用异步扫描(allApps 开启时使用,绝不静默吞错或无限挂起)。 */
+  async _scanInstalledAppsSafe() {
+    const timeoutMs = Number.isFinite(this.scanAppsTimeoutMs) && this.scanAppsTimeoutMs > 0
+      ? this.scanAppsTimeoutMs : DEFAULT_SCAN_APPS_TIMEOUT_MS;
+    let timer = null;
+    try {
+      const scanPromise = Promise.resolve().then(() => this.listInstalledApps());
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`扫描已安装应用超时（${timeoutMs}ms）`)), timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      });
+      const res = await Promise.race([scanPromise, timeoutPromise]);
+      return Array.isArray(res) ? res : [];
+    } catch (e) {
+      this.logger(`[cu-runtime] allApps listInstalledApps failed, degrading to []: ${e && e.message ? e.message : e}`);
+      return [];
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    }
+  }
+
   /** 按最新授权生成清单/策略并派生守护进程(调用方须持有进程锁与目录锁)。 */
-  async _startProcessLocked(state) {
+  async _startProcessLocked(state, { preScannedInstalledApps = null } = {}) {
+    if (state.stopping || this._unloading) {
+      throw runtimeStartError('会话运行时已停止。');
+    }
     const driverPath = this._driverPath();
     await this.ensureLock();
+    if (state.stopping || this._unloading) {
+      throw runtimeStartError('会话运行时已停止。');
+    }
     if (!state.base) this._ensureEndpoint(state);
     // 残留套接字与旧记录先删(E2/E4/E9:残留套接字会使 serve 拒绝启动)
     this._removeRuntimeFiles(state);
-    let plan = this._computePlan(state.sessionId);
+    let plan = this._computePlan(state.sessionId, { allInstalledApps: preScannedInstalledApps });
     if (plan.needsInstalledApps) {
-      let scanned = [];
-      try {
-        const res = await this.listInstalledApps();
-        scanned = Array.isArray(res) ? res : [];
-      } catch {
-        scanned = [];
+      const scanned = await this._scanInstalledAppsSafe();
+      if (state.stopping || this._unloading) {
+        throw runtimeStartError('会话运行时已停止。');
       }
       plan = this._computePlan(state.sessionId, { allInstalledApps: scanned });
     }
@@ -1450,11 +1479,14 @@ export class CuRuntimeManager {
   }
 
   /** 完整重启序列: SIGTERM→等退出(3s)→SIGKILL→删残留→按最新授权重写清单/策略→派生→等就绪→逐个重连。 */
-  async _restartProcess(state, reason) {
+  async _restartProcess(state, reason, { preScannedInstalledApps = null } = {}) {
     return this._withProcessLock(state, async () => {
       await this.ensureLock();
       await this._stopProcessLocked(state);
-      await this._startProcessLocked(state);
+      if (state.stopping || this._unloading) {
+        throw runtimeStartError('会话运行时已停止。');
+      }
+      await this._startProcessLocked(state, { preScannedInstalledApps });
       await this._reconnectClients(state);
       return this._describe(state);
     });
@@ -1573,7 +1605,7 @@ export class CuRuntimeManager {
   }
 
   // ── 全局重启队列(逐个会话执行,不并发 SIGTERM/删套接字) ──────────────
-  async _globalCycle(state, cycle) {
+  async _globalCycle(state, cycle, { preScannedInstalledApps = null } = {}) {
     if (!state.hasRuntime) {
       this._settleCycle(cycle, null, { restarted: false });
       return false;
@@ -1584,7 +1616,7 @@ export class CuRuntimeManager {
     this.logger(`[cu-runtime] restart session=${state.shortId} reason=${cycle.reason}`);
     const run = (async () => {
       try {
-        const desc = await this._restartProcess(state, cycle.reason);
+        const desc = await this._restartProcess(state, cycle.reason, { preScannedInstalledApps });
         this._settleCycle(cycle, null, { restarted: true, ...desc });
         return true;
       } catch (e) {
@@ -1599,7 +1631,7 @@ export class CuRuntimeManager {
     return run;
   }
 
-  async _restartInGlobal(state, reason) {
+  async _restartInGlobal(state, reason, { preScannedInstalledApps = null } = {}) {
     if (state.timer) { clearTimeout(state.timer); state.timer = null; }
     const pending = state.pending;
     state.pending = null;
@@ -1612,7 +1644,7 @@ export class CuRuntimeManager {
       pending.waiters = [];
       pending.settled = true;
     }
-    return this._globalCycle(state, cycle);
+    return this._globalCycle(state, cycle, { preScannedInstalledApps });
   }
 
   async _runGlobalRestart(reason) {
@@ -1621,11 +1653,23 @@ export class CuRuntimeManager {
     let firstError = null;
     try {
       const states = [...this.sessions.values()];
+      // allApps 开启时,在停掉任何旧进程之前统一预扫一次已安装应用并批内复用,
+      // 避免多会话串行重启触发 N 次扫描或拉长服务中断窗口。
+      let preScannedInstalledApps = null;
+      if (!this._unloading) {
+        const needsScan = states.some((st) => {
+          if (!st || st.stopping || !st.hasRuntime) return false;
+          try { return this._computePlan(st.sessionId).needsInstalledApps === true; } catch { return false; }
+        });
+        if (needsScan) {
+          preScannedInstalledApps = await this._scanInstalledAppsSafe();
+        }
+      }
       for (const state of states) {
         if (this._unloading) break;
         if (!state || state.stopping) continue;
         try {
-          const did = await this._restartInGlobal(state, reason);
+          const did = await this._restartInGlobal(state, reason, { preScannedInstalledApps });
           if (did) restarted += 1;
         } catch (e) {
           if (!firstError) firstError = e;
@@ -1638,7 +1682,7 @@ export class CuRuntimeManager {
         const def = state.deferred;
         state.deferred = null;
         try {
-          await this._globalCycle(state, def);
+          await this._globalCycle(state, def, { preScannedInstalledApps });
         } catch (e) {
           if (!firstError) firstError = e;
         }

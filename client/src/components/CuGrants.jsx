@@ -158,6 +158,11 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
     }
   };
 
+  const normKey = (id) => (appIdKind === 'exePath'
+    ? String(id || '').replace(/\//g, '\\').toLowerCase()
+    : String(id || ''));
+  const busy = !!writing || picking;
+
   const postGrant = async (payload, scope) => {
     if (writing) return false;
     // 扩权(允许全部普通应用 / 批量应用 / 授权应用 / 开启主屏范围 / 剪贴板 / 浏览器 / 前台开关)需要 WS 下发的面板凭证;撤销不需要。
@@ -181,8 +186,19 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
         const msg = d?.error || `HTTP ${r.status}`;
         throw new Error(d?.code === 'CU_GRANT_FORBIDDEN' ? `${msg}${HINT_TOKEN_STALE}` : msg);
       }
-      setGrants(normView(d));
+      const nextView = normView(d);
+      setGrants(nextView);
       setNowTick(Date.now());
+      // 单行/批量授权生效后同步清理 selectedApps 中已获准项,避免 Windows 大小写差异导致残留。
+      const nextGrantedKeys = new Set(nextView.apps.map((a) => normKey(a.bundleId)));
+      setSelectedApps((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const k of Object.keys(next)) {
+          if (nextGrantedKeys.has(k)) { delete next[k]; changed = true; }
+        }
+        return changed ? next : prev;
+      });
       if (positive) setHint(HINT_RETRY);
       return true;
     } catch (e) {
@@ -195,7 +211,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   };
 
   const revokeSession = async (it) => {
-    if (writing) return;
+    if (busy) return;
     setWriting('list'); setRowErr(null); setHint('');
     try {
       const r = await fetch(
@@ -218,7 +234,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
     : null);
 
   const rows = [...(grants?.apps || [])].sort(byBundleId);
-  const grantedIds = new Set(rows.map((a) => a.bundleId));
+  const grantedIds = new Set(rows.map((a) => normKey(a.bundleId)));
   const sessionRows = [];
   for (const s of (grants?.sessionGrants || [])) {
     const sid = s && s.sessionId ? s.sessionId : '';
@@ -241,7 +257,9 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   const fgOn = grants?.foreground?.granted === true && Number.isFinite(fgExpiresMs) && fgExpiresMs > nowTick;
   const fgMins = fgOn ? Math.max(1, Math.round((fgExpiresMs - nowTick) / 60_000)) : 0;
   const fgLabel = fgOn ? FG_REMAIN(fgMins) : FG_LABEL;
-  const selectedPending = Object.entries(selectedApps).filter(([id]) => !grantedIds.has(id));
+  const selectedPending = Object.entries(selectedApps)
+    .filter(([k]) => !grantedIds.has(k))
+    .map(([, item]) => item);
   const quickSelectedCount = Object.values(quickOpts).filter(Boolean).length;
 
   const toggleAdd = () => {
@@ -257,7 +275,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   };
 
   const applyQuickSetup = async () => {
-    if (writing || quickSelectedCount === 0) return;
+    if (busy || quickSelectedCount === 0) return;
     const payload = {};
     const labels = [];
     if (quickOpts.allApps) {
@@ -292,7 +310,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
 
   // 允许全部普通桌面应用:开启前弹确认框;关闭直接撤销,不加摩擦。
   const toggleAllApps = async () => {
-    if (writing) return;
+    if (busy) return;
     if (allAppsOn) { await postGrant({ allApps: false }, 'allApps'); return; }
     const ok = await confirmDialog(ALL_APPS_CONFIRM, { danger: true, confirmText: '开启', testId: 'cu-all-apps-confirm' });
     if (!ok) return;
@@ -300,7 +318,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   };
 
   const pickAppFromOs = async () => {
-    if (writing || picking) return;
+    if (busy) return;
     const token = getCuGrantToken();
     if (!token) {
       setRowErr({ scope: 'apps', message: NOT_CONNECTED });
@@ -310,6 +328,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
     setPicking(true);
     setRowErr(null);
     setHint('');
+    let picked = null;
     try {
       const headers = { 'Content-Type': 'application/json', 'X-CGUI-Grant-Token': token };
       const r = await fetch('/api/computer-use/pick-app', { method: 'POST', headers });
@@ -318,34 +337,39 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
         const msg = d?.error || `HTTP ${r.status}`;
         throw new Error(d?.code === 'CU_GRANT_FORBIDDEN' ? `${msg}${HINT_TOKEN_STALE}` : msg);
       }
-      if (d.cancelled || !d.bundleId) return;
-      await postGrant({ bundleId: d.bundleId, name: d.name || d.bundleId, granted: true }, 'apps');
+      if (!d.cancelled && d.bundleId) {
+        picked = { bundleId: d.bundleId, name: d.name || d.bundleId };
+      }
     } catch (e) {
       setRowErr({ scope: 'apps', message: `选择程序失败：${e.message}` });
     } finally {
       setPicking(false);
     }
+    if (picked) {
+      await postGrant({ bundleId: picked.bundleId, name: picked.name, granted: true }, 'apps');
+    }
   };
 
   const toggleSelectApp = (app, checked) => {
+    const key = normKey(app.bundleId);
     setSelectedApps((prev) => {
       const next = { ...prev };
-      if (checked) next[app.bundleId] = app.name || app.bundleId;
-      else delete next[app.bundleId];
+      if (checked) next[key] = { bundleId: app.bundleId, name: app.name || app.bundleId };
+      else delete next[key];
       return next;
     });
   };
 
   const batchGrantApps = async () => {
-    if (writing || selectedPending.length === 0) return;
-    const payload = { apps: selectedPending.map(([bundleId, name]) => ({ bundleId, name })) };
+    if (busy || selectedPending.length === 0) return;
+    const payload = { apps: selectedPending.map(({ bundleId, name }) => ({ bundleId, name })) };
     const ok = await postGrant(payload, 'apps');
     if (ok) setSelectedApps({});
   };
 
   // 前台整体开关:开启需确认框(默认 60 分钟);关闭直接撤销,不加摩擦。
   const toggleForeground = async () => {
-    if (writing) return;
+    if (busy) return;
     if (fgOn) { await postGrant({ foreground: { granted: false } }, 'foreground'); return; }
     const ok = await confirmDialog(FG_CONFIRM(FG_MINUTES), { danger: true, confirmText: '开启', testId: 'cu-foreground-confirm' });
     if (!ok) return;
@@ -353,7 +377,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   };
 
   const toggleClipboard = async () => {
-    if (writing) return;
+    if (busy) return;
     if (clipboardOn) { await postGrant({ clipboard: false }, 'clipboard'); return; }
     const ok = await confirmDialog(CLIP_CONFIRM, { danger: true, confirmText: '开启', testId: 'cu-clipboard-confirm' });
     if (!ok) return;
@@ -361,7 +385,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   };
 
   const toggleBrowserProfile = async () => {
-    if (writing) return;
+    if (busy) return;
     if (browserOn) { await postGrant({ browserProfile: false }, 'browser'); return; }
     const ok = await confirmDialog(BROWSER_CONFIRM, { danger: true, confirmText: '开启', testId: 'cu-browser-profile-confirm' });
     if (!ok) return;
@@ -369,7 +393,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   };
 
   const toggleScope = async () => {
-    if (writing) return;
+    if (busy) return;
     if (!scopeOn) {
       const ok = await confirmDialog(SCOPE_CONFIRM, { danger: true, confirmText: '允许', testId: 'cu-screen-scope-confirm' });
       if (!ok) return;
@@ -404,11 +428,11 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
         <div data-testid="cu-grants-title" className="text-[11.5px] text-ink font-body font-medium">{TITLE}</div>
         <div className="flex items-center gap-1.5 shrink-0">
           <button type="button" data-testid="cu-quick-setup-btn" aria-expanded={quickOpen} onClick={toggleQuickSetup}
-            disabled={!!writing || !grants}
+            disabled={busy || !grants}
             className="px-2 py-1 rounded-md text-[10px] bg-accent/10 text-accent hover:bg-accent/20 border border-accent/30 font-body font-medium transition-colors disabled:opacity-50">
             {QUICK_SETUP_BTN}
           </button>
-          <button type="button" data-testid="cu-grant-add" aria-expanded={open} onClick={toggleAdd} disabled={!!writing}
+          <button type="button" data-testid="cu-grant-add" aria-expanded={open} onClick={toggleAdd} disabled={busy}
             className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50">
             {ADD}
           </button>
@@ -451,11 +475,11 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
           </label>
           <div className="flex items-center gap-2 pt-1">
             <button type="button" data-testid="cu-quick-setup-apply" onClick={applyQuickSetup}
-              disabled={!!writing || quickSelectedCount === 0}
+              disabled={busy || quickSelectedCount === 0}
               className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[10.5px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50">
               {QUICK_SETUP_APPLY}
             </button>
-            <button type="button" onClick={() => setQuickOpen(false)} disabled={!!writing}
+            <button type="button" onClick={() => setQuickOpen(false)} disabled={busy}
               className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas-deep/40 font-body transition-colors disabled:opacity-50">
               取消
             </button>
@@ -470,7 +494,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
       <div className="mt-2">
         <div className="flex items-start gap-2">
           <button type="button" data-testid="cu-all-apps-toggle" role="switch" aria-checked={allAppsOn}
-            onClick={toggleAllApps} disabled={!!writing || !grants} className={switchCls(allAppsOn)}>
+            onClick={toggleAllApps} disabled={busy || !grants} className={switchCls(allAppsOn)}>
             <span className={knobCls(allAppsOn)} />
           </button>
           <div className="min-w-0">
@@ -484,7 +508,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
       <div className="mt-2">
         <div className="flex items-start gap-2">
           <button type="button" data-testid="cu-foreground-toggle" role="switch" aria-checked={fgOn}
-            onClick={toggleForeground} disabled={!!writing || !grants} className={switchCls(fgOn)}>
+            onClick={toggleForeground} disabled={busy || !grants} className={switchCls(fgOn)}>
             <span className={knobCls(fgOn)} />
           </button>
           <div className="min-w-0">
@@ -498,7 +522,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
       <div className="mt-2">
         <div className="flex items-start gap-2">
           <button type="button" data-testid="cu-clipboard-toggle" role="switch" aria-checked={clipboardOn}
-            onClick={toggleClipboard} disabled={!!writing || !grants} className={switchCls(clipboardOn)}>
+            onClick={toggleClipboard} disabled={busy || !grants} className={switchCls(clipboardOn)}>
             <span className={knobCls(clipboardOn)} />
           </button>
           <div className="min-w-0">
@@ -511,7 +535,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
       <div className="mt-2">
         <div className="flex items-start gap-2">
           <button type="button" data-testid="cu-browser-profile-toggle" role="switch" aria-checked={browserOn}
-            onClick={toggleBrowserProfile} disabled={!!writing || !grants} className={switchCls(browserOn)}>
+            onClick={toggleBrowserProfile} disabled={busy || !grants} className={switchCls(browserOn)}>
             <span className={knobCls(browserOn)} />
           </button>
           <div className="min-w-0">
@@ -532,7 +556,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             <span className="text-ink truncate">{a.name}</span>
             <span className="text-ink-faint font-mono truncate">{a.bundleId}</span>
             {a.grantedAt && <span className="text-ink-faint shrink-0">{new Date(a.grantedAt).toLocaleString()}</span>}
-            <button type="button" data-testid="cu-grant-revoke" data-bundle-id={a.bundleId} disabled={!!writing}
+            <button type="button" data-testid="cu-grant-revoke" data-bundle-id={a.bundleId} disabled={busy}
               onClick={() => postGrant({ bundleId: a.bundleId, granted: false }, 'list')}
               className="ml-auto px-2 py-0.5 rounded-md text-[10px] text-error hover:bg-error/10 font-body transition-colors disabled:opacity-50 shrink-0">
               {REVOKE}
@@ -548,7 +572,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             <span data-testid="cu-grant-session-badge" className="text-ink-faint border border-canvas-deep rounded px-1 shrink-0">
               {SESSION_BADGE_PREFIX}{it.sessionTitle}
             </span>
-            <button type="button" data-testid="cu-grant-revoke" disabled={!!writing}
+            <button type="button" data-testid="cu-grant-revoke" disabled={busy}
               onClick={() => revokeSession(it)}
               className="ml-auto px-2 py-0.5 rounded-md text-[10px] text-error hover:bg-error/10 font-body transition-colors disabled:opacity-50 shrink-0">
               {REVOKE}
@@ -562,7 +586,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
       {open && (
         <div className="mt-2 pt-2 border-t border-canvas-deep">
           <div className="flex items-center gap-2 mb-1.5">
-            <button type="button" data-testid="cu-pick-app" onClick={pickAppFromOs} disabled={!!writing || picking}
+            <button type="button" data-testid="cu-pick-app" onClick={pickAppFromOs} disabled={busy}
               className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[10.5px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50 shrink-0">
               {picking ? '正在打开程序选择器…' : PICK_APP_BTN}
             </button>
@@ -591,11 +615,11 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             <div className="flex items-center justify-between gap-2 mt-1.5 px-2 py-1 rounded-md bg-accent/10 border border-accent/20">
               <span className="text-[10px] text-ink font-body">已选 {selectedPending.length} 个应用</span>
               <div className="flex items-center gap-1.5">
-                <button type="button" data-testid="cu-batch-grant" onClick={batchGrantApps} disabled={!!writing}
+                <button type="button" data-testid="cu-batch-grant" onClick={batchGrantApps} disabled={busy}
                   className="px-2 py-0.5 rounded-md bg-accent text-on-accent text-[10px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50">
                   一键授权选中 ({selectedPending.length})
                 </button>
-                <button type="button" onClick={() => setSelectedApps({})} disabled={!!writing}
+                <button type="button" onClick={() => setSelectedApps({})} disabled={busy}
                   className="px-1.5 py-0.5 rounded-md text-[10px] text-ink-muted hover:bg-canvas font-body transition-colors disabled:opacity-50">
                   清空
                 </button>
@@ -610,13 +634,14 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
               <div className="text-[10.5px] text-ink-faint font-body leading-snug">没有匹配「{filter}」的应用。</div>
             )}
             {visible.map((a) => {
-              const granted = grants ? grantedIds.has(a.bundleId) : a.granted === true;
-              const checked = !granted && Object.prototype.hasOwnProperty.call(selectedApps, a.bundleId);
+              const key = normKey(a.bundleId);
+              const granted = grants ? grantedIds.has(key) : a.granted === true;
+              const checked = !granted && Object.prototype.hasOwnProperty.call(selectedApps, key);
               return (
                 <div key={a.bundleId} data-testid="cu-app-option" data-bundle-id={a.bundleId} data-granted={granted ? 'true' : 'false'}
                   className="flex items-center gap-2 py-1 text-[10.5px] font-body">
                   {!granted && (
-                    <input type="checkbox" checked={checked} disabled={!!writing}
+                    <input type="checkbox" checked={checked} disabled={busy}
                       onChange={(e) => toggleSelectApp(a, e.target.checked)}
                       className="shrink-0 accent-accent" />
                   )}
@@ -625,7 +650,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
                   {granted ? (
                     <span data-testid="cu-app-granted-mark" className="ml-auto text-[10px] text-success shrink-0">{GRANTED_MARK}</span>
                   ) : (
-                    <button type="button" data-testid="cu-app-grant" data-bundle-id={a.bundleId} disabled={!!writing}
+                    <button type="button" data-testid="cu-app-grant" data-bundle-id={a.bundleId} disabled={busy}
                       onClick={() => postGrant({ bundleId: a.bundleId, name: a.name, granted: true }, 'apps')}
                       className="ml-auto px-2 py-0.5 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50 shrink-0">
                       {GRANT}
@@ -655,7 +680,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
                     className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50 shrink-0">
                     {CHECK}
                   </button>
-                  <button type="button" data-testid="cu-manual-grant" disabled={!manualId.trim() || !!writing}
+                  <button type="button" data-testid="cu-manual-grant" disabled={!manualId.trim() || busy}
                     onClick={() => { const id = manualId.trim(); postGrant({ bundleId: id, ...(check?.state === 'ok' && check.name ? { name: check.name } : {}), granted: true }, 'manual'); }}
                     className="px-2 py-1 rounded-md bg-accent text-on-accent text-[10px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50 shrink-0">
                     {GRANT}
@@ -685,7 +710,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
         <div className="flex items-start gap-2">
           {/* role=switch 而不是 input[type=checkbox]:面板的 Esc 逻辑会截住落在 INPUT 上的按键。 */}
           <button type="button" data-testid="cu-screen-scope-toggle" role="switch" aria-checked={scopeOn}
-            onClick={toggleScope} disabled={!!writing || !grants}
+            onClick={toggleScope} disabled={busy || !grants}
             className={switchCls(scopeOn)}>
             <span className={knobCls(scopeOn)} />
           </button>

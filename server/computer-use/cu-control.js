@@ -3,6 +3,7 @@
 // 路由(server/routes/computer-use.js)只做 HTTP 封装;启动接线(server/index.js)调 startComputerUseControl()。
 // 所有可注入依赖都能经 createComputerUseControl(options) 替换,便于单测(假 manager / 假探测 / 假时钟与定时器)。
 import { execFile, spawn } from 'node:child_process';
+import { statSync } from 'node:fs';
 import os from 'node:os';
 import { promisify } from 'node:util';
 import { registerShutdownTask } from '../utils/shutdown.js';
@@ -156,6 +157,8 @@ export function grantsView(grants, { sessionGrants = [] } = {}, now = Date.now()
   };
 }
 
+const WIN_PICK_INVALID_LNK_MARKER = '__CCGUI_PICK_INVALID_LNK__';
+
 // Windows 原生选择程序对话框脚本(无用户输入拼接、零双引号、无 BOM UTF-8、TopMost 隐藏 owner 防沉底、.lnk 自动解析并释放 COM)。
 const WIN_PICK_APP_PS_SCRIPT = [
   '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false);',
@@ -180,15 +183,17 @@ const WIN_PICK_APP_PS_SCRIPT = [
   "if ($r -ne [System.Windows.Forms.DialogResult]::OK) { exit 0 }",
   '$sel = $dlg.FileName;',
   "if ($sel -match '\\.lnk$') {",
-  '  $sh = $null; $sc = $null;',
+  "  $sh = $null; $sc = $null; $target = '';",
   '  try {',
   '    $sh = New-Object -ComObject WScript.Shell;',
   '    $sc = $sh.CreateShortcut($sel);',
-  '    if ($sc.TargetPath) { $sel = $sc.TargetPath }',
+  '    if ($sc -and $sc.TargetPath) { $target = [string]$sc.TargetPath }',
   '  } finally {',
   '    if ($sc) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sc) }',
   '    if ($sh) { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sh) }',
   '  }',
+  "  if ([string]::IsNullOrWhiteSpace($target)) { Write-Output '__CCGUI_PICK_INVALID_LNK__'; exit 0 }",
+  '  $sel = $target;',
   '}',
   'Write-Output $sel',
 ].join(' ');
@@ -775,9 +780,12 @@ export function createComputerUseControl(options = {}) {
     const fgText = fg ? (fg.granted ? `yes:${fg.minutes}` : 'no') : '-';
     const audit = (outcome, cred) => {
       try {
-        console.warn('[cu-grants] %s %s credential=%s bundleId=%s allApps=%s screenScope=%s foreground=%s',
+        console.warn(
+          '[cu-grants] %s %s credential=%s bundleId=%s allApps=%s appsCount=%s screenScope=%s clipboard=%s browserProfile=%s foreground=%s',
           positive ? 'grant' : 'revoke', outcome, cred ? 'yes' : 'no',
-          auditValue(b.bundleId), auditValue(b.allApps), auditValue(b.screenScope), fgText);
+          auditValue(b.bundleId), auditValue(b.allApps), auditValue(hasAppsBatch ? batchApps.length : 0),
+          auditValue(b.screenScope), auditValue(b.clipboard), auditValue(b.browserProfile), fgText,
+        );
       } catch { /* 记日志失败不影响请求 */ }
     };
     let credOk = false;
@@ -959,67 +967,98 @@ export function createComputerUseControl(options = {}) {
     return { ok: true, apps };
   }
 
-  /** 原生选择程序对话框(Windows OpenFileDialog / macOS osascript),解析身份并经禁止名单校验。 */
+  let pickInFlight = false;
+
+  /** 原生选择程序对话框(Windows OpenFileDialog / macOS osascript),单飞互斥、解析身份并经禁止名单校验。 */
   async function pickApp() {
-    const runExec = typeof opts.execFile === 'function' ? opts.execFile : execFileAsync;
-    if (platform === 'win32') {
-      let rawOut = '';
-      try {
-        const res = await runExec(
-          powershellExePath(opts.env || process.env),
-          ['-NoProfile', '-Sta', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', WIN_PICK_APP_PS_SCRIPT],
-          { timeout: 120_000, encoding: 'utf8', windowsHide: true, maxBuffer: 1024 * 1024 },
-        );
-        rawOut = typeof res === 'string' ? res : (res && typeof res.stdout === 'string' ? res.stdout : '');
-      } catch (e) {
-        throw new CuControlError(500, 'CU_PICK_FAILED', `打开程序选择器失败：${errText(e)}`);
-      }
-      const selected = rawOut.replace(/^\uFEFF/, '').trim();
-      if (!selected) return { ok: true, cancelled: true };
-      const resolved = resolveWindowsApp(selected, { fileExists: opts.fileExists, realpath: opts.realpath });
-      if (!resolved.ok) {
-        throw new CuControlError(400, 'CU_INVALID_ARGUMENT', '所选文件不是有效的 Windows 应用程序（请选择 .exe 或指向 .exe 的快捷方式）。');
-      }
-      const checked = normalizeAppIdForGrant(resolved.app.id, 'win32');
-      if (!checked.ok) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', checked.error);
-      const reason = forbiddenAppReason(checked.id, 'win32');
-      if (reason) throw new CuControlError(403, 'CU_APP_FORBIDDEN', forbiddenGrantMessage(reason));
-      const cleanName = sanitizeDisplayText(resolved.app.name) || checked.id;
-      return { ok: true, cancelled: false, bundleId: checked.id, name: cleanName, path: checked.id };
+    if (pickInFlight) {
+      throw new CuControlError(409, 'CU_PICKER_BUSY', '已有选择程序对话框正在打开，请先完成或取消。');
     }
-    if (platform === 'darwin') {
-      let rawOut = '';
-      try {
-        const res = await runExec(
-          'osascript',
-          [
-            '-e', 'tell me to activate',
-            '-e', 'POSIX path of (choose file of type {"com.apple.application-bundle"} with prompt "选择要授权的应用程序" default location POSIX file "/Applications")',
-          ],
-          { timeout: 120_000, encoding: 'utf8', maxBuffer: 1024 * 1024 },
-        );
-        rawOut = typeof res === 'string' ? res : (res && typeof res.stdout === 'string' ? res.stdout : '');
-      } catch (e) {
-        const msg = String((e && e.stderr) || (e && e.message) || e || '');
-        if (/(?:User canceled|cancelled|user gave up|-128)/i.test(msg)) {
-          return { ok: true, cancelled: true };
+    pickInFlight = true;
+    try {
+      const runExec = typeof opts.execFile === 'function' ? opts.execFile : execFileAsync;
+      if (platform === 'win32') {
+        let rawOut = '';
+        try {
+          const res = await runExec(
+            powershellExePath(opts.env || process.env),
+            ['-NoProfile', '-Sta', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', WIN_PICK_APP_PS_SCRIPT],
+            { timeout: 120_000, encoding: 'utf8', windowsHide: true, maxBuffer: 1024 * 1024 },
+          );
+          rawOut = typeof res === 'string' ? res : (res && typeof res.stdout === 'string' ? res.stdout : '');
+        } catch (e) {
+          throw new CuControlError(500, 'CU_PICK_FAILED', `打开程序选择器失败：${errText(e)}`);
         }
-        throw new CuControlError(500, 'CU_PICK_FAILED', `打开程序选择器失败：${msg}`);
+        const selected = rawOut.replace(/^\uFEFF/, '').trim();
+        if (!selected) return { ok: true, cancelled: true };
+        if (selected === WIN_PICK_INVALID_LNK_MARKER) {
+          throw new CuControlError(400, 'CU_INVALID_ARGUMENT', '请选择 .exe 程序或指向 .exe 的快捷方式。');
+        }
+        const resolved = resolveWindowsApp(selected, { fileExists: opts.fileExists, realpath: opts.realpath });
+        if (!resolved.ok) {
+          throw new CuControlError(400, 'CU_INVALID_ARGUMENT', '请选择 .exe 程序或指向 .exe 的快捷方式。');
+        }
+        const checked = normalizeAppIdForGrant(resolved.app.id, 'win32');
+        if (!checked.ok) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', checked.error);
+        if (!/\.exe$/i.test(checked.id)) {
+          throw new CuControlError(400, 'CU_INVALID_ARGUMENT', '请选择 .exe 程序或指向 .exe 的快捷方式。');
+        }
+        const statFn = typeof opts.statSync === 'function'
+          ? opts.statSync
+          : ((typeof opts.fileExists === 'function' || typeof opts.realpath === 'function') ? null : statSync);
+        if (statFn) {
+          let isRegFile = false;
+          try {
+            const st = statFn(checked.id);
+            isRegFile = Boolean(st && typeof st.isFile === 'function' && st.isFile() === true);
+          } catch {
+            isRegFile = false;
+          }
+          if (!isRegFile) {
+            throw new CuControlError(400, 'CU_INVALID_ARGUMENT', '请选择 .exe 程序或指向 .exe 的快捷方式。');
+          }
+        }
+        const reason = forbiddenAppReason(checked.id, 'win32');
+        if (reason) throw new CuControlError(403, 'CU_APP_FORBIDDEN', forbiddenGrantMessage(reason));
+        const cleanName = sanitizeDisplayText(resolved.app.name) || checked.id;
+        return { ok: true, cancelled: false, bundleId: checked.id, name: cleanName, path: checked.id };
       }
-      const appPath = rawOut.trim().replace(/\/+$/, '');
-      if (!appPath) return { ok: true, cancelled: true };
-      const parsed = appFromBundleDir(appPath, { platform: 'darwin' });
-      if (!parsed || !parsed.id) {
-        throw new CuControlError(400, 'CU_INVALID_ARGUMENT', '无法从所选应用中读取应用标识（Info.plist）。');
+      if (platform === 'darwin') {
+        let rawOut = '';
+        try {
+          const res = await runExec(
+            'osascript',
+            [
+              '-e', 'tell me to activate',
+              '-e', 'POSIX path of (choose file of type {"com.apple.application-bundle"} with prompt "选择要授权的应用程序" default location POSIX file "/Applications")',
+            ],
+            { timeout: 120_000, encoding: 'utf8', maxBuffer: 1024 * 1024 },
+          );
+          rawOut = typeof res === 'string' ? res : (res && typeof res.stdout === 'string' ? res.stdout : '');
+        } catch (e) {
+          const msg = String((e && e.stderr) || (e && e.message) || e || '');
+          if (/(?:User canceled|cancelled|user gave up|-128)/i.test(msg)) {
+            return { ok: true, cancelled: true };
+          }
+          throw new CuControlError(500, 'CU_PICK_FAILED', `打开程序选择器失败：${msg}`);
+        }
+        const appPath = rawOut.trim().replace(/\/+$/, '');
+        if (!appPath) return { ok: true, cancelled: true };
+        const parsed = appFromBundleDir(appPath, { platform: 'darwin' });
+        if (!parsed || !parsed.id) {
+          throw new CuControlError(400, 'CU_INVALID_ARGUMENT', '无法从所选应用中读取应用标识（Info.plist）。');
+        }
+        const checked = normalizeAppIdForGrant(parsed.id, 'darwin');
+        if (!checked.ok) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', checked.error);
+        const reason = forbiddenAppReason(checked.id, 'darwin');
+        if (reason) throw new CuControlError(403, 'CU_APP_FORBIDDEN', forbiddenGrantMessage(reason));
+        const cleanName = sanitizeDisplayText(parsed.name) || checked.id;
+        return { ok: true, cancelled: false, bundleId: checked.id, name: cleanName, path: appPath };
       }
-      const checked = normalizeAppIdForGrant(parsed.id, 'darwin');
-      if (!checked.ok) throw new CuControlError(400, 'CU_INVALID_ARGUMENT', checked.error);
-      const reason = forbiddenAppReason(checked.id, 'darwin');
-      if (reason) throw new CuControlError(403, 'CU_APP_FORBIDDEN', forbiddenGrantMessage(reason));
-      const cleanName = sanitizeDisplayText(parsed.name) || checked.id;
-      return { ok: true, cancelled: false, bundleId: checked.id, name: cleanName, path: appPath };
+      throw new CuControlError(501, 'CU_UNSUPPORTED_PLATFORM', '当前系统不支持原生程序选择器，请手动填写应用标识。');
+    } finally {
+      pickInFlight = false;
     }
-    throw new CuControlError(501, 'CU_UNSUPPORTED_PLATFORM', '当前系统不支持原生程序选择器，请手动填写应用标识。');
   }
   async function appInfo(bundleId) {
     // r250 安全修复(第 2 轮):Windows 分支先经 resolveWindowsApp 校验与解析(拒绝 UNC/设备/相对/`..`/控制符/不存在),
