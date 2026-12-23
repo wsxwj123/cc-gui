@@ -732,9 +732,10 @@ export function UnifiedSidebar() {
     ms.toggle(key);
   };
   const exitBatchSelect = useCallback(() => {
+    if (ms.busy) return;
     ms.exit();
     sessionMetaRef.current.clear();
-  }, [ms.exit]);
+  }, [ms.busy, ms.exit]);
   const handleBatchDelete = async () => {
     const touchedHashes = new Set();
     const nameOf = (key) => {
@@ -755,17 +756,17 @@ export function UnifiedSidebar() {
       }
       const st = useStore.getState();
       st.markSessionDeleting?.(sid);
-      completionTracker.forget(sid);
-      (st.paneSessions || []).forEach((p, i) => {
-        if (p?.sessionId && p.sessionId === sid) {
-          st.setPaneSession(i, null);
-          st.setPaneMessages(i, []);
-        }
-      });
       try {
+        completionTracker.forget(sid);
+        (st.paneSessions || []).forEach((p, i) => {
+          if (p?.sessionId && p.sessionId === sid) {
+            st.setPaneSession(i, null);
+            st.setPaneMessages(i, []);
+          }
+        });
         await stopSessionProcs(sid);
         const r = await fetch(
-          `/api/sessions/${sid}?projectHash=${encodeURIComponent(projectHash)}`,
+          `/api/sessions/${encodeURIComponent(sid)}?projectHash=${encodeURIComponent(projectHash)}`,
           { method: 'DELETE' },
         );
         if (!r.ok) {
@@ -1434,11 +1435,12 @@ export function UnifiedSidebar() {
             <button
               type="button"
               data-testid="sidebar-batch-delete-toggle"
+              disabled={ms.busy}
               onClick={() => (ms.selMode ? exitBatchSelect() : ms.enter())}
               aria-pressed={ms.selMode}
               aria-label={ms.selMode ? '退出批量删除' : '批量删除会话'}
               title={ms.selMode ? '退出批量删除' : '批量删除会话'}
-              className={`cgui-atomic-btn h-6 px-1.5 rounded border text-[10px] font-body flex items-center gap-1 transition-colors shrink-0 ${
+              className={`cgui-atomic-btn h-6 px-1.5 rounded border text-[10px] font-body flex items-center gap-1 transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
                 ms.selMode
                   ? 'border-accent/40 bg-accent-subtle text-accent'
                   : 'border-canvas-deep/60 text-ink-muted hover:text-ink hover:bg-canvas-warm'

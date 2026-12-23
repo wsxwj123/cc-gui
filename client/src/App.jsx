@@ -2094,6 +2094,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState('');
   const [menuOpen, setMenuOpen] = useState(false); // r11-p3-3:⋯ 菜单(开着时操作钮保持可见)
+  useEffect(() => { if (selMode) setRenaming(false); }, [selMode]);
   const menuBtnRef = useRef(null);
   const rowRef = useRef(null); // r13-p2-2:⋯ 菜单顶对齐用(菜单顶缘与本行顶缘齐平)
   const hasSubagents = session.subagents?.length > 0;
@@ -2162,7 +2163,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
             </button>
           )}
           {selMode ? (
-            <SelCheckbox checked={checked} onClick={() => onToggleSelect?.(session)} size={13} />
+            <SelCheckbox checked={checked} size={13} decorative />
           ) : (
             <SessionRowStatus sessionId={session.sessionId} running={running} isSelected={isSelected} />
           )}
