@@ -7,13 +7,21 @@
 export const PREVIEW_ERR_KEY = '__cguiPreviewErr';
 
 // 摘要里各类型的中文标签(客观陈述)。
+// 保留旧 5 类（error/reject/console/net/blank）零改动，扩展 JSX 离线沙箱分类。
 export const PREVIEW_ERR_LABEL = {
   error: '运行时错误',
   reject: '未处理拒绝',
   console: 'console.error',
   net: '网络请求',
   blank: '空白提示',
+  compile: '编译错误',
+  import: '不支持的导入',
+  csp: '安全拦截',
+  timeout: '渲染超时',
+  size: '体积超限',
 };
+
+const LINE_AWARE_EXTRA_TYPES = new Set(['compile', 'import', 'csp']);
 
 // blank 探测的固定文案(客观陈述,信息级,不带行号/源码片段)。
 const BLANK_TEXT = '预览为空:页面渲染后无可见内容,HTML 可能存在结构问题';
@@ -88,6 +96,20 @@ export function normalizePreviewErr(rec) {
     }
     if (line != null) text += ` (行 ${line}${rec.col != null ? ':' + rec.col : ''})`;
     return { type, text, sig: type + '|' + text, line };
+  } else if (LINE_AWARE_EXTRA_TYPES.has(type)) {
+    const fallbackMsg = type === 'compile'
+      ? 'JSX 编译失败'
+      : type === 'import'
+        ? '不支持的模块导入'
+        : '触发离线沙箱安全拦截';
+    text = clamp(rec.msg || fallbackMsg, MAX_MSG);
+    const line = Number.isFinite(rec.line) && rec.line >= 1 ? Math.trunc(rec.line) : null;
+    if (line != null) text += ` (行 ${line}${rec.col != null ? ':' + rec.col : ''})`;
+    return { type, text, sig: type + '|' + text, line };
+  } else if (type === 'timeout') {
+    text = clamp(rec.msg || '预览渲染超时，请检查是否存在死循环或阻塞计算', MAX_MSG);
+  } else if (type === 'size') {
+    text = clamp(rec.msg || '源码体积超出离线沙箱预览上限', MAX_MSG);
   } else {
     text = clamp(rec.msg, MAX_MSG);
   }
