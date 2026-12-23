@@ -75,8 +75,10 @@ test('T1 【复现】单窗格拖动隐形消息左右边界实时收窄与拉�
   await expect(projRow).toBeVisible({ timeout: 20_000 });
   await page.waitForTimeout(300);
   await dismissOverlays(page);
-  await projRow.click();
   const sessItem2 = page.locator('aside').getByRole('button', { name: /请帮我验证单窗格消息流宽度拖拽调整功能/ }).first();
+  if ((await projRow.getAttribute('aria-expanded')) !== 'true' && !(await sessItem2.isVisible().catch(() => false))) {
+    await projRow.click();
+  }
   await expect(sessItem2).toBeVisible({ timeout: 10_000 });
   await sessItem2.click();
   await expect(page.locator('.chat-user-bubble').first()).toBeVisible({ timeout: 15_000 });
