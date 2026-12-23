@@ -285,7 +285,7 @@ const TEXT = GENUI_SECTION_TEXT;
   assert.equal(chatCompatKey({ ...base, genui: undefined }), chatCompatKey({ ...base, genui: true }),
     't3: undefined 同缺省');
   // 调用点真的把 genui 传进去了(单测能构造参数,但线上路径漏传照样不红)
-  assert.match(read('server', 'routes', 'chat.js'), /const reuseKey = chatCompatKey\(\{[\s\S]{0,400}?\n\s*genui,\n\s*\}\);/,
+  assert.match(read('server', 'routes', 'chat.js'), /const reuseKey = chatCompatKey\(\{[\s\S]{0,400}?\n\s*genui,[\s\S]{0,160}?\n\s*\}\);/,
     't3: POST /chat 的 reuseKey 计算必须把 genui 传进去');
 }
 

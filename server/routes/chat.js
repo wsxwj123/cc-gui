@@ -6373,21 +6373,6 @@ function stopTimeoutResult(pid, owner) {
   };
 }
 
-/**
- * r300: 服务端内部停止某个运行中会话进程的薄封装（复用 applyStop）。
- */
-export function stopInternalTurn(pid, { hard = true, allTasks = true } = {}) {
-  const slot = activeProcesses.get(pid);
-  if (!slot) return false;
-  applyStop(slot, pid, { hard: hard === true, allTasks: allTasks === true });
-  // 若进程尚在冷启尚未建出 query 对象，同步拉响 abortController 与关输入，避免等满 2s 兜底窗
-  if (hard === true && !slot.query) {
-    try { slot.abort?.abort(); } catch {}
-    try { slot.input?.close(); } catch {}
-  }
-  return true;
-}
-
 // 停止的实际动作(硬/选择性两条路径的时序与改动前逐字节一致)。flags = {hard, allTasks},
 // 只认显式 true(路由层已归一)。返回值 = 该请求的 JSON 响应体。
 export function applyStop(slot, pid, flags) { // export 仅为可单测(check-stop-timing-behavior.mjs)
@@ -6695,6 +6680,22 @@ router.post('/chat/:pid/stop-task', async (req, res) => {
   }
   return res.json({ ok: true, stopped: true, parentSessionId, toolUseId });
 });
+
+/**
+ * r300: 服务端内部停止某个运行中会话进程的薄封装（复用 applyStop）。
+ * 放在上面 /stop 至 /stop-task 的锁定区之外（遵循 r114 E1-8 停止区间锚点约束）。
+ */
+export function stopInternalTurn(pid, { hard = true, allTasks = true } = {}) {
+  const slot = activeProcesses.get(pid);
+  if (!slot) return false;
+  applyStop(slot, pid, { hard: hard === true, allTasks: allTasks === true });
+  // 若进程尚在冷启尚未建出 query 对象，同步拉响 abortController 与关输入，避免等满 2s 兜底窗
+  if (hard === true && !slot.query) {
+    try { slot.abort?.abort(); } catch {}
+    try { slot.input?.close(); } catch {}
+  }
+  return true;
+}
 
 // ── r231:后台命令卡片的「停止」先交给命令行(stop_task 控制请求)────────────────────
 // 调用方只有 agents.js 的 POST /bgtask/kill:这里确认停止,它就不再按系统进程结束;没确认(找不到、找到多个、
