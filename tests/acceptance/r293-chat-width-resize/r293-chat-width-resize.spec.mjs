@@ -69,12 +69,17 @@ test('T1 【复现】单窗格拖动隐形消息左右边界实时收窄与拉�
   const narrowedW = await readContentMaxWidthPx(page);
   expect(initialW - narrowedW, '向左拖动右边界应明显收窄消息内容列宽度').toBeGreaterThanOrEqual(100);
 
-  // 刷新后应记住该自定义宽度
+  // 刷新后重新打开该会话，应记住该自定义宽度
   await page.reload();
   const projRow = page.locator('[data-cgui="project-row"]').first();
   await expect(projRow).toBeVisible({ timeout: 20_000 });
   await page.waitForTimeout(300);
   await dismissOverlays(page);
+  await projRow.click();
+  const sessItem2 = page.locator('aside').getByRole('button', { name: /请帮我验证单窗格消息流宽度拖拽调整功能/ }).first();
+  await expect(sessItem2).toBeVisible({ timeout: 10_000 });
+  await sessItem2.click();
+  await expect(page.locator('.chat-user-bubble').first()).toBeVisible({ timeout: 15_000 });
   const reloadedW = await readContentMaxWidthPx(page);
   expect(Math.abs(reloadedW - narrowedW), '刷新后应保持用户拖定的消息宽度').toBeLessThanOrEqual(4);
 
