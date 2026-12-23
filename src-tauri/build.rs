@@ -18,6 +18,9 @@ fn main() {
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     println!("cargo:rustc-env=APP_VERSION={version}");
     println!("cargo:rerun-if-changed=../package.json");
+    // r289: 图标替换时强制 Cargo 重跑 build.rs 重新嵌入 Windows PE 图标资源与 macOS icns。
+    println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-changed=icons/icon.icns");
     // app 自定义命令须在 manifest 声明,否则生产包(webview 加载 http://127.0.0.1:<port>
     // = remote 上下文)里 ACL resolve_access 为空被驳回;仅 dev(devUrl 同源 local)放行。
     // 配套 capabilities/app-hotkey.json 的 remote.urls 授权这两条命令。

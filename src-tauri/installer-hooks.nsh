@@ -76,5 +76,8 @@
       ExecShell "open" "https://nodejs.org/en/download"
 
   cgui_node_ok:
+  ; r289: 通知 Windows Explorer 刷新图标缓存(SHCNE_ASSOCCHANGED=0x08000000, SHCNF_IDLIST=0)，
+  ; 解决覆盖安装替换 icon.ico 后任务栏/桌面快捷方式仍缓存旧图标的问题；不阻塞、静默安装同效。
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
   Pop $0
 !macroend
