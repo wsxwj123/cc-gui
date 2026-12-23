@@ -48,7 +48,7 @@ test('T1 【复现】6 分屏全部并排渲染可横向滚动查看，不折叠
   const panes = page.locator('[data-testid="pane"]');
   await expect(panes).toHaveCount(6, { timeout: 10_000 });
   await expect(page.locator('[data-testid="pane"][data-pane-hidden="1"]'), '分屏不应被隐藏折叠').toHaveCount(0);
-  await expect(page.locator('[data-testid="folded-pane-tabbar"]'), '不应出现折叠标签栏').toHaveCount(0);
+  await expect(page.locator('[data-testid="narrow-pane-tab-bar"]'), '不应出现窄窗折叠标签栏').toHaveCount(0);
 
   // 打开右侧快捷面板「文件」，验证右侧面板保持停靠态不覆盖分屏，且 pane-split 在左右面板之间独立横滚
   const filesBtn = page.locator('aside').getByRole('button', { name: '文件', exact: true }).first();
