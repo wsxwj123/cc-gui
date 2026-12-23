@@ -259,7 +259,7 @@ export function SidebarQuickPanelsExpanded({
                 }`}
               >
                 <Icon size={15} className="shrink-0" />
-                <span className="text-[10.5px] leading-none truncate max-w-full">{meta.shortLabel}</span>
+                <span className="text-[10.5px] leading-tight truncate max-w-full">{meta.shortLabel}</span>
                 <StatusDotBadge
                   statusInfo={statusInfo}
                   panelId={id}
