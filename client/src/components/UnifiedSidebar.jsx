@@ -470,6 +470,7 @@ export function UnifiedSidebar() {
     const base = (st.hiddenProjects != null ? st.hiddenProjects : [...hiddenRef.current]);
     const baseSet = new Set(base);
     if (!baseSet.has(hash)) {
+      // r27:有会话正在窗格中打开的项目不可隐藏——隐藏后窗口还开着、数据路径全断
       const openHere = [...(st.paneSessions || []), st.selectedSession]
         .some((s) => s && s.projectHash === hash);
       if (openHere) {
@@ -2641,7 +2642,7 @@ export function UnifiedSidebar() {
         })}
         {hiddenLoaded && view.groupMode !== 'single' && rows.length === 0 && (
           <div className="px-4 py-8 text-center">
-            {projectsAccessError ? (
+            {!q && !hiddenOnly && projectsAccessError ? (
               <p className="text-xs text-amber-700 font-body" title={projectsAccessError.hint}>
                 {projectsAccessError.hint || ACCESS_DENIED_HINT}
                 {projectsAccessError.canOpenSettings && (
