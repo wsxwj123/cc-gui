@@ -12,10 +12,11 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PRELOAD = pathToFileURL(join(HERE, 'q8-helpers', 'cu-preload.mjs')).href;
@@ -48,10 +49,11 @@ const {
 } = await import('../../server/computer-use/cu-grants.js');
 const { buildManifest, manifestToYaml, buildPolicy } = await import('../../server/computer-use/cu-manifest.js');
 const { CuRuntimeManager } = await import('../../server/computer-use/cu-runtime.js');
-const { installComputerUseSession } = await import('../../server/computer-use/cu-session.js');
+const { installComputerUseSession, getComputerUseCompatFingerprint } = await import('../../server/computer-use/cu-session.js');
 const { createCuAccessService, ACCESS_EVENT_REQUEST } = await import('../../server/computer-use/cu-access.js');
 const { createComputerUseControl } = await import('../../server/computer-use/cu-control.js');
 const { getGrantToken } = await import('../../server/computer-use/grant-token.js');
+const { chatCompatKey, decideIdleSlotReuse, withMcpWsEpoch } = await import('../../server/routes/chat.js');
 
 const EXPECTED_BROWSER_TOOLS = [
   'get_browser_state', 'browser_prepare', 'browser_navigate', 'browser_click',
@@ -408,6 +410,205 @@ await check('T07', 'cu-control 校验 400、对称凭证门(收窄免凭/放开�
   assert.equal(off.disableBrowserTools, false);
   assert.equal(ctl.getGrants().disableBrowserTools, false);
   assert.equal(restarts.length, 2);
+});
+
+await check('T08', 'chatCompatKey 与 cu-session 只读指纹随 disableBrowserTools 切换变化且强制重建旧常驻进程', () => {
+  const baseKeyInput = {
+    workingDir: '/tmp/r297-compat-ws',
+    appendSystemPrompt: '',
+    promptSuggestions: false,
+    globalRead: false,
+    dirs: [],
+    maxBudgetUsd: null,
+    acw: null,
+    genui: true,
+  };
+
+  // 1) 未安装 cu-session 钩子时直接感知磁盘 grants.json 切换
+  writeGrants({ ...emptyGrants(), disableBrowserTools: { granted: false, grantedAt: null } });
+  assert.deepEqual(getComputerUseCompatFingerprint(), { disableBrowserTools: false });
+  const kOff = chatCompatKey(baseKeyInput);
+  assert.equal('cuDisableBrowserTools' in JSON.parse(kOff), false, '关闭时键中不出现 cuDisableBrowserTools');
+
+  writeGrants({ ...emptyGrants(), disableBrowserTools: { granted: true, grantedAt: '2026-12-23T00:00:00.000Z' } });
+  assert.deepEqual(getComputerUseCompatFingerprint(), { disableBrowserTools: true });
+  const kOn = chatCompatKey(baseKeyInput);
+  assert.equal(JSON.parse(kOn).cuDisableBrowserTools, 1);
+  assert.notEqual(kOn, kOff, '开启 disableBrowserTools 后 chatCompatKey 必须变化');
+
+  // 含新鲜活后台任务时也必须返回 close(不得命中 defer),确保不复用旧工具名单常驻进程
+  const now = Date.now();
+  const freshTasks = new Map([['t1', { kind: 'shell', createdAt: now }]]);
+  assert.equal(decideIdleSlotReuse({ slotCompatKey: kOff, reuseKey: kOn, wantKeepAlive: true, liveTasks: freshTasks, now }), 'close');
+  assert.equal(decideIdleSlotReuse({ slotCompatKey: kOn, reuseKey: kOff, wantKeepAlive: true, liveTasks: freshTasks, now }), 'close');
+
+  // 字段顺序:mjOff/mjNone/mcpWs 仍保持在尾部
+  const kTail = withMcpWsEpoch(chatCompatKey({ ...baseKeyInput, mjOff: ['a'], mjNone: true }), 2);
+  assert.deepEqual(Object.keys(JSON.parse(kTail)).slice(-3), ['mjOff', 'mjNone', 'mcpWs']);
+
+  // 切回 false 后键与初始逐字相等
+  writeGrants({ ...emptyGrants(), disableBrowserTools: { granted: false, grantedAt: null } });
+  assert.equal(chatCompatKey(baseKeyInput), kOff, '切回 false 后键应恢复一致');
+
+  // 2) 安装 cu-session 钩子后优先走 compatKey 钩子感知注入的 readGrants
+  let mockedDisable = false;
+  const fakeMgr = {
+    setDriver() {},
+    lockStatus() { return { held: true, lockedByOther: null }; },
+    async ensureRuntime(sid) { return { sessionId: sid, socket: '/tmp/r297.sock' }; },
+    getSocket() { return '/tmp/r297.sock'; },
+    registerClient() { return { unregister: async () => {} }; },
+    clientCount() { return 0; },
+    getRuntime() { return null; },
+    async stopAll() { return { ok: true, stopped: 0 }; },
+  };
+  const handle = installComputerUseSession({
+    manager: fakeMgr,
+    driver: { path: '/fake/cua-driver', source: 'override', invalidReason: null },
+    readState: () => ({ enabled: true, thirdPartyLoad: true }),
+    readGrants: () => ({
+      ...emptyGrants(),
+      disableBrowserTools: { granted: mockedDisable, grantedAt: mockedDisable ? '2026-12-23T00:00:00.000Z' : null },
+    }),
+    logger: () => {},
+  });
+  try {
+    const kh0 = chatCompatKey(baseKeyInput);
+    assert.deepEqual(getComputerUseCompatFingerprint(), { disableBrowserTools: false });
+    assert.equal('cuDisableBrowserTools' in JSON.parse(kh0), false);
+    mockedDisable = true;
+    const kh1 = chatCompatKey(baseKeyInput);
+    assert.deepEqual(getComputerUseCompatFingerprint(), { disableBrowserTools: true });
+    assert.equal(JSON.parse(kh1).cuDisableBrowserTools, 1);
+    assert.notEqual(kh1, kh0);
+    mockedDisable = false;
+    assert.equal(chatCompatKey(baseKeyInput), kh0);
+  } finally {
+    handle.uninstall();
+  }
+});
+
+await check('T09', 'cu-access respond() 竞态防护:挂起确认卡期间开启禁用开关后批准绝不写入 browserProfile', async () => {
+  const events = [];
+  const logs = [];
+  let writeCount = 0;
+  let restartCount = 0;
+  let grantsStore = {
+    ...emptyGrants(),
+    browserProfile: { granted: false, grantedAt: null },
+    disableBrowserTools: { granted: false, grantedAt: null },
+  };
+  const svc = createCuAccessService({
+    platform: 'darwin',
+    broadcast: (ev) => events.push(ev),
+    readState: () => ({ enabled: true }),
+    readGrants: () => JSON.parse(JSON.stringify(grantsStore)),
+    writeGrants: (next) => {
+      writeCount += 1;
+      grantsStore = normalizeGrants(next, 'darwin');
+      return grantsStore;
+    },
+    listInstalledApps: async () => [{ id: 'com.apple.TextEdit', name: 'TextEdit' }],
+    verifyToken: (tok) => (tok === 'tok-race' ? { sessionId: 'sess-race-1' } : null),
+    grantTokenMatches: (t) => t === 'cred-ok',
+    triggerRestart: async () => { restartCount += 1; return { restarted: true }; },
+    restartAll: async () => { restartCount += 1; return { ok: true, restarted: 1 }; },
+    log: (line) => logs.push(line),
+  });
+
+  // 1) 纯 browserProfile 申请挂起 → 用户开启 disableBrowserTools → 点击「以后都允许」
+  const p1 = svc.handleRequest({ token: 'tok-race', body: { browserProfile: true, reason: '查网页' } });
+  await new Promise((r) => setTimeout(r, 10));
+  const ev1 = events.filter((e) => e.type === ACCESS_EVENT_REQUEST).at(-1);
+  assert.ok(ev1, '禁用前应正常弹出确认卡');
+  grantsStore.disableBrowserTools = { granted: true, grantedAt: '2026-12-23T00:00:00.000Z' };
+  await svc.respond(ev1.payload.id, 'always', { grantToken: 'cred-ok' });
+  const r1 = await p1;
+  assert.equal(writeCount, 0, '纯 browserProfile 被拦截时不得落盘写 grants.json');
+  assert.equal(restartCount, 0, '无批准项时不得重启');
+  assert.equal(grantsStore.browserProfile.granted, false, 'grants.browserProfile 不得被置为 true');
+  assert.deepEqual(r1.granted, []);
+  assert.equal(r1.denied.length, 1);
+  assert.equal(r1.denied[0].kind, 'browserProfile');
+  assert.equal(r1.denied[0].reason, 'disabled');
+  assert.ok(r1.text.includes('内置浏览器工具已被禁用，无法授予已登录浏览器权限'), `返回文本应明确说明:${r1.text}`);
+  assert.ok(logs.at(-1).includes('browserProfile:browser-profile'), `审计日志应记录被拒 browserProfile:${logs.at(-1)}`);
+
+  // 2) 混合申请(TextEdit + browserProfile)挂起 → 用户开启 disableBrowserTools → 点击「只这个会话」
+  grantsStore.disableBrowserTools = { granted: false, grantedAt: null };
+  const p2 = svc.handleRequest({ token: 'tok-race', body: { apps: ['TextEdit'], browserProfile: true, reason: '写文档并开网页' } });
+  await new Promise((r) => setTimeout(r, 10));
+  const ev2 = events.filter((e) => e.type === ACCESS_EVENT_REQUEST).at(-1);
+  assert.equal(ev2.payload.items.length, 2);
+  grantsStore.disableBrowserTools = { granted: true, grantedAt: '2026-12-23T00:00:00.000Z' };
+  await svc.respond(ev2.payload.id, 'session', { grantToken: 'cred-ok' });
+  const r2 = await p2;
+  assert.equal(restartCount, 1, 'TextEdit 获准应触发会话重启');
+  assert.deepEqual(svc.getSessionGrantSummary('sess-race-1'), {
+    apps: [{ id: 'com.apple.TextEdit', name: 'TextEdit' }],
+    clipboard: false,
+    browserProfile: false,
+  });
+  assert.deepEqual(r2.granted.map((g) => g.kind), ['app']);
+  assert.ok(r2.denied.some((d) => d.kind === 'browserProfile' && d.reason === 'disabled'));
+  assert.ok(r2.text.includes('内置浏览器工具已被禁用，无法授予已登录浏览器权限'));
+  assert.ok(logs.at(-1).includes('browserProfile:browser-profile'), `混合申请审计日志应包含 browserProfile:${logs.at(-1)}`);
+});
+
+await check('T10', 'access-server list_granted 透传 disableBrowserTools 布尔值', async () => {
+  let flag = true;
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      apps: [],
+      allApps: false,
+      clipboard: false,
+      browserProfile: false,
+      disableBrowserTools: flag,
+      screenScope: false,
+      foreground: { granted: false, expiresAt: null },
+    }));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const serverPath = join(HERE, '..', '..', 'server', 'computer-use', 'access-server.js');
+  const child = spawn(process.execPath, [serverPath], {
+    stdio: ['pipe', 'pipe', 'ignore'],
+    env: { ...process.env, CCGUI_CU_ACCESS_URL: `http://127.0.0.1:${port}/api`, CCGUI_CU_ACCESS_TOKEN: 'tok-ok' },
+  });
+  let seq = 0;
+  let buf = '';
+  const pending = new Map();
+  child.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const w = pending.get(msg.id);
+      if (w) { pending.delete(msg.id); w(msg); }
+    }
+  });
+  const rpc = (method, params) => new Promise((resolve) => {
+    const id = ++seq;
+    pending.set(id, resolve);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  });
+  try {
+    await rpc('initialize', { protocolVersion: '2024-11-05' });
+    const rTrue = await rpc('tools/call', { name: 'list_granted', arguments: {} });
+    assert.equal(rTrue.result.structuredContent.disableBrowserTools, true);
+    assert.equal(JSON.parse(rTrue.result.content[0].text).disableBrowserTools, true);
+    flag = false;
+    const rFalse = await rpc('tools/call', { name: 'list_granted', arguments: {} });
+    assert.equal(rFalse.result.structuredContent.disableBrowserTools, false);
+    assert.equal(JSON.parse(rFalse.result.content[0].text).disableBrowserTools, false);
+  } finally {
+    child.kill();
+    await new Promise((r) => srv.close(r));
+  }
 });
 
 console.log(`\ncheck-r297-cu-disable-browser-tools: ${passed} passed, ${failed} failed`);

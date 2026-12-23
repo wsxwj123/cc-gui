@@ -682,7 +682,7 @@ await check('A09-access-server', 'access-server 握手/工具描述/参数校验
     assert.ok(rf.content[0].text.startsWith('授权已保存，但电脑操控运行时重启失败：'));
     assert.ok(rf.structuredContent);
     const lg = await client.callTool('list_granted', {});
-    const view = { apps: [{ kind: 'app', id: 'com.apple.TextEdit', name: 'TextEdit', scope: 'always' }], allApps: true, clipboard: true, browserProfile: false, screenScope: true, foreground: { granted: false, expiresAt: null } };
+    const view = { apps: [{ kind: 'app', id: 'com.apple.TextEdit', name: 'TextEdit', scope: 'always' }], allApps: true, clipboard: true, browserProfile: false, disableBrowserTools: false, screenScope: true, foreground: { granted: false, expiresAt: null } };
     assert.equal(lg.content[0].text, JSON.stringify(view));
     assert.deepEqual(lg.structuredContent, view);
     await disabledClient.initialize();

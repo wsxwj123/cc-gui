@@ -434,6 +434,16 @@ function handleProcessEnded(inst, info) {
 // ── 单例装配与导出 API ───────────────────────────────────────────────────
 let current = null; // { manager, deps, config, generation, prepareSeq, preps, procs, untrackedTokens, handle }
 
+/** 轻量只读指纹:供 chatCompatKey 感知影响 SDK allowedTools/disallowedTools 的开关状态。 */
+export function getComputerUseCompatFingerprint() {
+  if (current) return { disableBrowserTools: readDisableBrowserTools(current) };
+  try {
+    return { disableBrowserTools: disableBrowserToolsGranted(readGrants()) };
+  } catch {
+    return { disableBrowserTools: false };
+  }
+}
+
 /** 启停后同步(T6 在 enable/disable 写状态后调用):卸载时停止全部运行时、吊销令牌,后续冷启不再注入;启用则恢复注入。 */
 export async function syncComputerUseSession(options = {}) {
   const inst = current;
@@ -494,6 +504,7 @@ export function installComputerUseSession(deps = {}) {
     processStarted: (info) => handleProcessStarted(inst, info),
     processEnded: (info) => handleProcessEnded(inst, info),
     sessionBound: (info) => handleSessionBound(inst, info),
+    compatKey: () => ({ cuDisableBrowserTools: readDisableBrowserTools(inst) }),
   };
   const unhook = registerSessionRuntimeHooks(hooks);
   const handle = {

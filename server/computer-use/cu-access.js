@@ -623,7 +623,12 @@ export function createCuAccessService(provided = {}) {
     if (outcome === 'deny' || outcome === 'timeout') {
       if (req.cardKey) setCooldown(req.sessionId, req.cardKey, deps.now());
     }
-    const logSource = [...req.pendingItems, ...req.forbiddenItems, ...req.notFoundEntries.map((e) => e.denied)];
+    const logSource = [
+      ...req.pendingItems,
+      ...req.forbiddenItems,
+      ...req.notFoundEntries.map((e) => e.denied),
+      ...(req.browserDisabledEntries || []).map((e) => e.denied),
+    ];
     try { deps.broadcast({ type: ACCESS_EVENT_RESOLVED, payload: { id: req.id, decision: outcome } }); } catch { /* ignore */ }
     logAccess(outcome, req.sessionId, logSource);
     req.state = 'done';
@@ -677,13 +682,23 @@ export function createCuAccessService(provided = {}) {
     const modeText = modeDenial(mode, sessionId);
     if (modeText) {
       const extraDenied = analysis.pendingItems.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'mode' }));
-      logAccess('deny', sessionId, [...analysis.pendingItems, ...analysis.forbiddenItems, ...analysis.notFoundEntries.map((e) => e.denied)]);
+      logAccess('deny', sessionId, [
+        ...analysis.pendingItems,
+        ...analysis.forbiddenItems,
+        ...analysis.notFoundEntries.map((e) => e.denied),
+        ...analysis.browserDisabledEntries.map((e) => e.denied),
+      ]);
       return buildImmediateResult(analysis, { extraDenied, extraTexts: [modeText] });
     }
     const nowMs = deps.now();
     if (analysis.cardKey && isCooling(sessionId, analysis.cardKey, nowMs)) {
       const extraDenied = analysis.pendingItems.map((p) => ({ kind: p.kind, id: p.id, name: p.name, reason: 'user' }));
-      logAccess('deny', sessionId, [...analysis.pendingItems, ...analysis.forbiddenItems, ...analysis.notFoundEntries.map((e) => e.denied)]);
+      logAccess('deny', sessionId, [
+        ...analysis.pendingItems,
+        ...analysis.forbiddenItems,
+        ...analysis.notFoundEntries.map((e) => e.denied),
+        ...analysis.browserDisabledEntries.map((e) => e.denied),
+      ]);
       return buildImmediateResult(analysis, { extraDenied, extraTexts: ['刚刚已拒绝过相同申请，请勿在 30 秒内重复申请。'] });
     }
     const q = getQueue(sessionId);
@@ -751,34 +766,56 @@ export function createCuAccessService(provided = {}) {
     req.state = 'resolving';
     clearReqTimer(req);
     activeRequests.delete(req.id);
+    // 批准前实时复核 disableBrowserTools:防止挂起确认卡期间用户已开启禁用开关,仍将 browserProfile 写入会话或磁盘授权。
+    const latestGrants = readGrantsSafe();
+    const browserDisabledNow = Boolean(latestGrants.disableBrowserTools && latestGrants.disableBrowserTools.granted === true);
+    const approvedItems = browserDisabledNow
+      ? req.pendingItems.filter((p) => p.kind !== 'browserProfile')
+      : req.pendingItems;
+    const blockedBrowserItems = browserDisabledNow
+      ? req.pendingItems.filter((p) => p.kind === 'browserProfile')
+      : [];
     try {
-      if (decision === 'session') {
-        addSessionGrant(req.sessionId, req.pendingItems.map((p) => ({ kind: p.kind, id: p.id, name: p.name })));
-      } else {
-        const grants = readGrantsSafe();
-        const next = {
-          ...grants,
-          apps: { ...(grants.apps || {}) },
-          clipboard: { ...(grants.clipboard || {}) },
-          browserProfile: { ...(grants.browserProfile || {}) },
-        };
-        const nowIso = new Date(deps.now()).toISOString();
-        for (const p of req.pendingItems) {
-          if (p.kind === 'app') next.apps[p.id] = { name: p.name, grantedAt: nowIso };
-          else if (p.kind === 'clipboard') next.clipboard = { granted: true, grantedAt: nowIso };
-          else if (p.kind === 'browserProfile') next.browserProfile = { granted: true, grantedAt: nowIso };
+      if (approvedItems.length > 0) {
+        if (decision === 'session') {
+          addSessionGrant(req.sessionId, approvedItems.map((p) => ({ kind: p.kind, id: p.id, name: p.name })));
+        } else {
+          const next = {
+            ...latestGrants,
+            apps: { ...(latestGrants.apps || {}) },
+            clipboard: { ...(latestGrants.clipboard || {}) },
+            browserProfile: { ...(latestGrants.browserProfile || {}) },
+          };
+          const nowIso = new Date(deps.now()).toISOString();
+          for (const p of approvedItems) {
+            if (p.kind === 'app') next.apps[p.id] = { name: p.name, grantedAt: nowIso };
+            else if (p.kind === 'clipboard') next.clipboard = { granted: true, grantedAt: nowIso };
+            else if (p.kind === 'browserProfile') next.browserProfile = { granted: true, grantedAt: nowIso };
+          }
+          deps.writeGrants(next);
         }
-        deps.writeGrants(next);
       }
     } catch {
       restoreActive();
       throw new CuAccessError(500, 'CU_WRITE_FAILED', '写授权文件失败。');
     }
+    if (blockedBrowserItems.length > 0) {
+      req.pendingItems = approvedItems;
+      req.browserDisabledEntries = [
+        ...(req.browserDisabledEntries || []),
+        ...blockedBrowserItems.map((p) => ({
+          denied: { kind: p.kind, id: p.id, name: p.name, reason: 'disabled' },
+          text: '内置浏览器工具已被禁用，无法授予已登录浏览器权限。',
+        })),
+      ];
+    }
     let restartErr = null;
-    try {
-      if (decision === 'session') await deps.triggerRestart(req.sessionId, { reason: 'session-grant' });
-      else await deps.restartAll({ reason: 'grant' });
-    } catch (e) { restartErr = e; }
+    if (approvedItems.length > 0) {
+      try {
+        if (decision === 'session') await deps.triggerRestart(req.sessionId, { reason: 'session-grant' });
+        else await deps.restartAll({ reason: 'grant' });
+      } catch (e) { restartErr = e; }
+    }
     if (!req.settled) {
       req.state = 'active';
       settleRequest(req, decision, { restartErr });

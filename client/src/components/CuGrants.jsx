@@ -259,6 +259,10 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   const clipboardOn = grants?.clipboard === true;
   const browserOn = grants?.browserProfile === true;
   const disableBrowserOn = grants?.disableBrowserTools === true;
+  useEffect(() => {
+    if (!disableBrowserOn) return;
+    setQuickOpts((prev) => (prev.browserProfile ? { ...prev, browserProfile: false } : prev));
+  }, [disableBrowserOn]);
   const fgExpiresMs = grants?.foreground?.expiresAt ? Date.parse(grants.foreground.expiresAt) : NaN;
   const fgOn = grants?.foreground?.granted === true && Number.isFinite(fgExpiresMs) && fgExpiresMs > nowTick;
   const fgMins = fgOn ? Math.max(1, Math.round((fgExpiresMs - nowTick) / 60_000)) : 0;
@@ -266,7 +270,9 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   const selectedPending = Object.entries(selectedApps)
     .filter(([k]) => !grantedIds.has(k))
     .map(([, item]) => item);
-  const quickSelectedCount = Object.values(quickOpts).filter(Boolean).length;
+  const quickSelectedCount = Object.entries(quickOpts)
+    .filter(([k, v]) => Boolean(v) && !(disableBrowserOn && k === 'browserProfile'))
+    .length;
 
   const toggleAdd = () => {
     const next = !open;
@@ -304,6 +310,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
       payload.browserProfile = true;
       labels.push(BROWSER_LABEL);
     }
+    if (labels.length === 0 || Object.keys(payload).length === 0) return;
     const msg = `即将一次性开启以下权限：\n· ${labels.join('\n· ')}\n\n终端、CC-GUI 自身、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护，永不可被操控。随时可逐项关闭。`;
     const ok = await confirmDialog(msg, { danger: true, confirmText: '确认开启', testId: 'cu-quick-setup-confirm' });
     if (!ok) return;
