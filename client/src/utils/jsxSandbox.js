@@ -1475,9 +1475,12 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
               var ts=readCssString(s,ti,argEnd);
               if(!ts.closed)return true;
             }
-          }else{
+          }else if(name==='linear-gradient'||name==='radial-gradient'||name==='conic-gradient'||name==='repeating-linear-gradient'||name==='repeating-radial-gradient'||name==='repeating-conic-gradient'){
             if(!p.closed)return true;
             if(scanCssRange(s,argStart,argEnd,false,depthGuard+1).disallowed)return true;
+          }else{
+            // 非白名单动态求值函数（如 var()/env()/attr() 等）一律 fail-closed 拦截
+            return true;
           }
           i=p.end;
           continue;
@@ -1520,7 +1523,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
         if(atId.decoded.toLowerCase()==='import'){
           disallowed=true;
           if(!doStrip)return {disallowed:true,text:''};
-          out+=s.slice(segStart,i);
+          out+=s.slice(segStart,i)+' ';
           i=skipAtImportStmt(s,atId.end,limit);
           segStart=i;
           continue;
@@ -1568,8 +1571,14 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   }
   function stripDisallowedCssUrl(cssText){
     if(!cssText||typeof cssText!=='string')return cssText;
-    var clean=stripCssCommentsLinear(cssText);
-    return scanCssRange(clean,0,clean.length,true,0).text;
+    var cur=cssText;
+    for(var pass=0;pass<8;pass++){
+      var clean=stripCssCommentsLinear(cur);
+      var res=scanCssRange(clean,0,clean.length,true,0);
+      cur=res.text;
+      if(!hasDisallowedCssUrl(cur))return cur;
+    }
+    return '';
   }
 
   function guardUrlProp(proto,prop,mode){
@@ -1581,12 +1590,13 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
         get:desc.get,
         set:function(v){
           if(mode==='deny'){reportCsp('离线沙箱禁止外链资源属性 '+prop,'MEDIA_BLOCKED');return;}
+          var sv=v==null?'':String(v);
           if(mode==='srcset'){
-            if(!isSafeSrcset(v)){reportCsp('离线沙箱禁止非 data:/blob: 外链 srcset','MEDIA_BLOCKED');return;}
+            if(!isSafeSrcset(sv)){reportCsp('离线沙箱禁止非 data:/blob: 外链 srcset','MEDIA_BLOCKED');return;}
           }else{
-            if(!isSafeInlineDataUrl(v)){reportCsp('离线沙箱禁止非 data:/blob: 外链 '+prop,'MEDIA_BLOCKED');return;}
+            if(!isSafeInlineDataUrl(sv)){reportCsp('离线沙箱禁止非 data:/blob: 外链 '+prop,'MEDIA_BLOCKED');return;}
           }
-          return desc.set.call(this,v);
+          return desc.set.call(this,sv);
         },
         configurable:false,
         enumerable:desc.enumerable
@@ -1610,16 +1620,20 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   guardUrlProp(typeof HTMLAnchorElement!=='undefined'&&HTMLAnchorElement.prototype,'ping','deny');
   guardUrlProp(typeof HTMLAreaElement!=='undefined'&&HTMLAreaElement.prototype,'ping','deny');
 
-  // 同步拦截 new Audio(url) 与 new FontFace(family, source) 外链构造器
+  // 同步拦截 new Audio(url) 与 new FontFace(family, source) 外链构造器（先固化字符串防 toString TOCTOU）
   try{
     if(typeof window.Audio==='function'){
       var OrigAudio=window.Audio;
       var SafeAudio=function Audio(src){
-        if(src!==undefined&&!isSafeInlineDataUrl(src)){
-          reportCsp('离线沙箱禁止 new Audio 加载外链音频','MEDIA_BLOCKED');
-          return new OrigAudio();
+        if(src!==undefined){
+          var srcStr=src==null?'':String(src);
+          if(!isSafeInlineDataUrl(srcStr)){
+            reportCsp('离线沙箱禁止 new Audio 加载外链音频','MEDIA_BLOCKED');
+            return new OrigAudio();
+          }
+          return new OrigAudio(srcStr);
         }
-        return src===undefined?new OrigAudio():new OrigAudio(src);
+        return new OrigAudio();
       };
       SafeAudio.prototype=OrigAudio.prototype;
       objDefine(window,'Audio',{value:SafeAudio,writable:false,configurable:false});
@@ -1629,11 +1643,18 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     if(typeof window.FontFace==='function'){
       var OrigFontFace=window.FontFace;
       var SafeFontFace=function FontFace(family,source,descriptors){
-        if(typeof source==='string'&&hasDisallowedCssUrl(source)){
-          reportCsp('离线沙箱禁止 FontFace 加载外链字体','MEDIA_BLOCKED');
-          throw new TypeError('离线沙箱禁止 FontFace 加载外链字体');
+        var famStr=String(family);
+        var isBinary=(typeof ArrayBuffer!=='undefined'&&source instanceof ArrayBuffer)||(typeof ArrayBuffer!=='undefined'&&ArrayBuffer.isView&&ArrayBuffer.isView(source));
+        var finalSource=source;
+        if(!isBinary){
+          var srcStr=source==null?'':String(source);
+          if(hasDisallowedCssUrl(srcStr)){
+            reportCsp('离线沙箱禁止 FontFace 加载外链字体','MEDIA_BLOCKED');
+            throw new TypeError('离线沙箱禁止 FontFace 加载外链字体');
+          }
+          finalSource=srcStr;
         }
-        return descriptors!==undefined?new OrigFontFace(family,source,descriptors):new OrigFontFace(family,source);
+        return descriptors!==undefined?new OrigFontFace(famStr,finalSource,descriptors):new OrigFontFace(famStr,finalSource);
       };
       SafeFontFace.prototype=OrigFontFace.prototype;
       objDefine(window,'FontFace',{value:SafeFontFace,writable:false,configurable:false});
@@ -1656,12 +1677,13 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
           objDefine(proxy,'baseVal',{
             get:function(){return anim.baseVal;},
             set:function(v){
-              var ok=mode==='hash'?isSafeHashRef(v):isSafeInlineDataUrl(v);
+              var sv=v==null?'':String(v);
+              var ok=mode==='hash'?isSafeHashRef(sv):isSafeInlineDataUrl(sv);
               if(!ok){
                 reportCsp('离线沙箱禁止 SVG 外链 href.baseVal','MEDIA_BLOCKED');
                 return;
               }
-              anim.baseVal=v;
+              anim.baseVal=sv;
             },
             enumerable:true,configurable:false
           });
@@ -1785,17 +1807,22 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   try{
     objDefine(Element.prototype,'setAttribute',{
       value:function(name,val){
-        var r=checkAndFilterAttr(this,name,val);
+        var sName=String(name);
+        var sVal=String(val);
+        var r=checkAndFilterAttr(this,sName,sVal);
         if(r.block)return;
-        return origSetAttr.call(this,name,r.value);
+        return origSetAttr.call(this,sName,r.value);
       },
       writable:false,configurable:false
     });
     objDefine(Element.prototype,'setAttributeNS',{
       value:function(ns,name,val){
-        var r=checkAndFilterAttr(this,name,val);
+        var sNs=ns==null?null:String(ns);
+        var sName=String(name);
+        var sVal=String(val);
+        var r=checkAndFilterAttr(this,sName,sVal);
         if(r.block)return;
-        return origSetAttrNS.call(this,ns,name,r.value);
+        return origSetAttrNS.call(this,sNs,sName,r.value);
       },
       writable:false,configurable:false
     });
@@ -1857,12 +1884,13 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       objDefine(Attr.prototype,'value',{
         get:origAttrValueDesc.get,
         set:function(v){
+          var sv=String(v);
           if(this.ownerElement){
-            var r=checkAndFilterAttr(this.ownerElement,this.name,v);
+            var r=checkAndFilterAttr(this.ownerElement,this.name,sv);
             if(r.block)return;
-            v=r.value;
+            sv=r.value;
           }
-          return origAttrValueDesc.set.call(this,v);
+          return origAttrValueDesc.set.call(this,sv);
         },
         configurable:false,enumerable:origAttrValueDesc.enumerable
       });
@@ -1887,11 +1915,14 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     var origCssSetProp=CSSStyleDeclaration.prototype.setProperty;
     objDefine(CSSStyleDeclaration.prototype,'setProperty',{
       value:function(prop,val,prio){
-        if(hasDisallowedCssUrl(String(val||''))){
+        var sProp=String(prop);
+        var sVal=val==null?'':String(val);
+        var sPrio=prio==null?undefined:String(prio);
+        if(hasDisallowedCssUrl(sVal)){
           reportCsp('离线沙箱禁止 CSS 外链 url()','MEDIA_BLOCKED');
-          return origCssSetProp.call(this,prop,stripDisallowedCssUrl(String(val||'')),prio);
+          return origCssSetProp.call(this,sProp,stripDisallowedCssUrl(sVal),sPrio);
         }
-        return origCssSetProp.call(this,prop,val,prio);
+        return origCssSetProp.call(this,sProp,sVal,sPrio);
       },
       writable:false,configurable:false
     });
@@ -1904,11 +1935,12 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
             objDefine(proto,cp,{
               get:d.get,
               set:function(v){
-                if(hasDisallowedCssUrl(String(v||''))){
+                var sv=v==null?'':String(v);
+                if(hasDisallowedCssUrl(sv)){
                   reportCsp('离线沙箱禁止 CSS 外链 url()','MEDIA_BLOCKED');
-                  v=stripDisallowedCssUrl(String(v||''));
+                  sv=stripDisallowedCssUrl(sv);
                 }
-                return d.set.call(this,v);
+                return d.set.call(this,sv);
               },
               configurable:false,enumerable:d.enumerable
             });
@@ -1933,9 +1965,14 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
             return typeof v==='function'?v.bind(target):v;
           },
           set:function(target,prop,val){
-            if(typeof prop==='string'&&hasDisallowedCssUrl(String(val||''))){
-              reportCsp('离线沙箱禁止 CSS 外链 url()','MEDIA_BLOCKED');
-              val=stripDisallowedCssUrl(String(val||''));
+            if(typeof prop==='string'){
+              var sv=val==null?'':String(val);
+              if(hasDisallowedCssUrl(sv)){
+                reportCsp('离线沙箱禁止 CSS 外链 url()','MEDIA_BLOCKED');
+                sv=stripDisallowedCssUrl(sv);
+              }
+              target[prop]=sv;
+              return true;
             }
             target[prop]=val;
             return true;

@@ -1446,6 +1446,63 @@ await check('R3-SEC-03: 两跳悬空父目录软链（a -> b -> /outside/missing
   assert.ok(restored.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '恢复真实目录后应重新可见');
 });
 
+await check('R4-SEC-01: 循环符号链（ELOOP）按 fail-closed 隐藏并动态返 403，恢复后复原', async () => {
+  clearArtifactsCache();
+  const sid = nextSid();
+  const loopDir = path.join(WS, 'eloop-dir');
+  const loopDirBackup = path.join(WS, 'eloop-dir-orig');
+  const loopPeer = path.join(WS, 'eloop-peer');
+  const docInLoop = path.join(loopDir, 'note.md');
+  fs.mkdirSync(loopDir, { recursive: true });
+  fs.writeFileSync(docInLoop, '# loop v2\n');
+
+  writeJsonl(path.join(WS_PROJ_DIR, `${sid}.jsonl`), [
+    mkUser('u1', null, '写入循环符号链测试文档', '2026-12-23T09:00:00.000Z'),
+    mkAssistant('a1', 'u1', [
+      { type: 'tool_use', id: 'el1', name: 'Write', input: { file_path: docInLoop, content: '# loop v1\n' } },
+    ], '2026-12-23T09:01:00.000Z'),
+    mkUser('u2', 'a1', '修改文档', '2026-12-23T09:02:00.000Z'),
+    mkAssistant('a2', 'u2', [
+      { type: 'tool_use', id: 'el2', name: 'Edit', input: { file_path: docInLoop, old_string: 'v1', new_string: 'v2' } },
+    ], '2026-12-23T09:03:00.000Z'),
+  ]);
+
+  const aid = fileArtifactId(docInLoop);
+  const baseList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+  assert.ok(baseList.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '基线状态应可见');
+
+  // 构造父目录循环软链：loopDir -> loopPeer -> loopDir（对 loopDir/note.md 执行 lstat 触发 ELOOP）
+  fs.renameSync(loopDir, loopDirBackup);
+  fs.symlinkSync(loopPeer, loopDir);
+  fs.symlinkSync(loopDir, loopPeer);
+  try {
+    const swList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+    assert.equal(swList.artifacts.some((a) => a.id === aid), false, '循环符号链 ELOOP 后列表应 fail-closed 隐藏');
+
+    await assert.rejects(
+      () => getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, version: 2, sdkRead: async () => null }),
+      (err) => err?.status === 403 && err?.code === 'ARTIFACT_FORBIDDEN',
+      '循环符号链 ELOOP 后详情应动态返 403 ARTIFACT_FORBIDDEN',
+    );
+    await assert.rejects(
+      () => getSessionArtifactDiff({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, fromVersion: 1, toVersion: 2, sdkRead: async () => null }),
+      (err) => err?.status === 403 && err?.code === 'ARTIFACT_FORBIDDEN',
+      '循环符号链 ELOOP 后 diff 应动态返 403 ARTIFACT_FORBIDDEN',
+    );
+    const rHttp = await call('GET', `/api/sessions/${sid}/artifacts/${aid}/versions/2?projectHash=${WS_HASH}`);
+    assert.equal(rHttp.status, 403);
+    assert.equal(rHttp.body?.code, 'ARTIFACT_FORBIDDEN');
+    assert.equal(rHttp.text.includes(TMP), false, `HTTP 403 不得泄露路径: ${rHttp.text}`);
+  } finally {
+    fs.rmSync(loopDir, { force: true });
+    fs.rmSync(loopPeer, { force: true });
+    fs.renameSync(loopDirBackup, loopDir);
+  }
+
+  const restored = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+  assert.ok(restored.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '恢复原目录后应重新可见');
+});
+
 await check('R2-SEC-03: 悬空中间父目录符号链动态 403 与局域网默认导出 ~/Downloads 软链逃逸 403', async () => {
   // Part A: 悬空中间父目录符号链（如 linkToSsh/missing/sub.md）动态隐藏 + 403，恢复后复原
   clearArtifactsCache();

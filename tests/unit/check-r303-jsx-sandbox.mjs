@@ -1756,7 +1756,7 @@ export default function DepthDefense() {
         const out = await page.evaluate((codeStr) => {
           const fn = new Function(`${codeStr}; return { sanitizeSvgMarkup, buildStaticSvgDataUrl };`);
           const { sanitizeSvgMarkup, buildStaticSvgDataUrl } = fn();
-          const malicious = '<svg onload="alert(1)"><script>fetch("https://evil.com")</script><foreignObject><iframe src="https://evil.com"></iframe></foreignObject><a href="javascript:alert(2)"><rect width="20" height="20" onclick="alert(3)" fill="url(https://evil.com/x.svg#g)"/></a><image href="https://evil.com/p.png"/><set attributeName="href" to="javascript:alert(4)"/><circle cx="10" cy="10" r="8" fill="#4f46e5"/></svg>';
+          const malicious = '<svg onload="alert(1)"><style>@\\69mport "https://evil.com/a.css"; .a{fill:\\75rl(https://evil.com/a.svg#x);background:im\\61ge-set("https://evil.com/a.png" 1x)}</style><script>fetch("https://evil.com")</script><foreignObject><iframe src="https://evil.com"></iframe></foreignObject><a href="javascript:alert(2)"><rect width="20" height="20" onclick="alert(3)" style="background:im\\61ge-set(\'https://evil.com/b.png\' 1x)" fill="\\75rl(https://evil.com/x.svg#g)"/></a><image href="https://evil.com/p.png"/><set attributeName="href" to="javascript:alert(4)"/><set attributeName="fill" to="url(https://evil.com/leak.svg#p)" begin="0s"/><set attributeName="style" to="background:url(https://evil.com/leak.png)"/><animate attributeName="fill" values="url(https://evil.com/anim.svg#p)"/><circle cx="10" cy="10" r="8" fill="#4f46e5"/></svg>';
           const clean = sanitizeSvgMarkup(malicious);
           const dataUrl = buildStaticSvgDataUrl(malicious);
           const broken = buildStaticSvgDataUrl('<svg><script>alert(1)</svg>');
@@ -1766,7 +1766,7 @@ export default function DepthDefense() {
         assert.equal(out.clean.ok, true, `[${engineName}] 含恶意节点的合法 XML SVG 应被清洗后保留安全图形`);
         assert.equal(out.dataUrl.startsWith('data:image/svg+xml;charset=utf-8,'), true, `[${engineName}] 必须输出非同源 data:image/svg+xml URL`);
         assert.equal(out.dataUrl.includes('blob:'), false);
-        assert.equal(/<script|onload|onclick|foreignObject|javascript:|evil\.com|<set\b/i.test(out.clean.svg), false, `[${engineName}] 清洗后 SVG 不得残留恶意标签/事件/外链: ${out.clean.svg}`);
+        assert.equal(/<script|onload|onclick|foreignObject|javascript:|evil\.com|<set\b|<animate\b/i.test(out.clean.svg), false, `[${engineName}] 清洗后 SVG 不得残留恶意标签/SMIL动画/CSS转义外链: ${out.clean.svg}`);
         assert.ok(out.clean.svg.includes('<circle'), `[${engineName}] 合法图形节点应保留`);
         assert.equal(out.broken, null, `[${engineName}] 畸形 XML <parsererror> 必须 fail-closed 返回 null`);
         assert.ok(out.simpleNoXmlns && out.simpleNoXmlns.includes(encodeURIComponent('http://www.w3.org/2000/svg')), `[${engineName}] 缺 xmlns 的合法 SVG 应自动补齐 xmlns`);
@@ -1774,7 +1774,118 @@ export default function DepthDefense() {
         await context.close();
       }
     }
-    pass(`[${engineName}] buildStaticSvgDataUrl 真 DOMParser 清洗 XSS 与非同源 data: URL 输出`);
+    pass(`[${engineName}] buildStaticSvgDataUrl 真 DOMParser 清洗 XSS、CSS 转义与 SMIL 动画并输出非同源 data: URL`);
+
+    // 3.19 R4-SEC [重要-2]: @import 空格替代 + 固定点多轮净化，消除 @imp@import;ort 与 u@import;rl(...) 拼接复活
+    {
+      const resurfaceSrc = `
+import { useEffect, useRef } from 'react';
+export default function CssResurfaceGuard() {
+  const b1 = useRef(null);
+  const b2 = useRef(null);
+  const infoRef = useRef(null);
+  useEffect(() => {
+    const st = document.createElement('style');
+    st.textContent = '@imp@import;ort "https://evil.com/x.css";';
+    document.head.appendChild(st);
+    b1.current.style.backgroundImage = 'u@import;rl("https://evil.com/x.png")';
+    b2.current.style.setProperty('background-image', 'url@import;("https://evil.com/x2.png")');
+    infoRef.current.textContent = JSON.stringify({
+      styleText: st.textContent,
+      b1Style: b1.current.getAttribute('style') || '',
+      b2Style: b2.current.getAttribute('style') || '',
+    });
+  }, []);
+  return (
+    <div>
+      <div id="rs-b1" ref={b1}>1</div>
+      <div id="rs-b2" ref={b2}>2</div>
+      <div id="rs-info" ref={infoRef} />
+    </div>
+  );
+}`;
+      let snap = null;
+      const rRs = await runSandboxCase(browser, engineName, resurfaceSrc, {
+        afterReady: async (page) => {
+          await page.waitForTimeout(80);
+          snap = JSON.parse((await page.frameLocator('#sandbox-frame').locator('#rs-info').textContent()) || '{}');
+        },
+        settleMs: 120,
+      });
+      assert.equal(rRs.externalRequests.length, 0, `[${engineName}] @import 拼接复活样本应 0 外联`);
+      assert.equal(/@import/i.test(snap.styleText || ''), false, `[${engineName}] 净化后 <style> 不得复活 @import: ${snap.styleText}`);
+      assert.equal(/url\s*\(/i.test(snap.b1Style || ''), false, `[${engineName}] u@import;rl 净化后不得复活 url(): ${snap.b1Style}`);
+      assert.equal(String(snap.b2Style || '').includes('evil.com'), false, `[${engineName}] url@import;(...) 经固定点清理不得残留外链: ${snap.b2Style}`);
+      const rsBlocked = rRs.events.filter((e) => e.kind === 'csp' && e.code === 'MEDIA_BLOCKED').length;
+      assert.ok(rsBlocked >= 3, `[${engineName}] 3 条 @import 拼接复活样本均应触发 MEDIA_BLOCKED，实际 ${rsBlocked}`);
+    }
+    pass(`[${engineName}] @imp@import;ort 与 u@import;rl(...) 固定点多轮净化幂等且无复活外链`);
+
+    // 3.20 R4-SEC [建议-1]: FontFace 非字符串对象、带状态 toString() TOCTOU 与 image-set(var(--u)) 拦截
+    {
+      const toctouSrc = `
+import { useEffect, useRef } from 'react';
+export default function ToctouAndVarGuard() {
+  const hostRef = useRef(null);
+  const outRef = useRef(null);
+  useEffect(() => {
+    let fontObjBlocked = false;
+    try {
+      new FontFace('ObjFont', { toString() { return 'url(https://evil.com/f.woff2)'; } });
+    } catch {
+      fontObjBlocked = true;
+    }
+
+    const makeToctou = (safeVal, evilVal) => {
+      let n = 0;
+      return { toString() { n += 1; return n === 1 ? safeVal : evilVal; } };
+    };
+    const img1 = document.createElement('img');
+    img1.setAttribute('src', makeToctou('data:image/gif;base64,R0lGODlhAQABAAAAACw=', 'https://evil.com/attr-toctou.png'));
+    const img2 = document.createElement('img');
+    img2.src = makeToctou('data:image/gif;base64,R0lGODlhAQABAAAAACw=', 'https://evil.com/prop-toctou.png');
+    const aud = new Audio(makeToctou('data:audio/wav;base64,UklGRg==', 'https://evil.com/audio-toctou.mp3'));
+    hostRef.current.appendChild(img1);
+    hostRef.current.appendChild(img2);
+
+    const varBox = document.createElement('div');
+    varBox.style.setProperty('--u', '"https://evil.com/var-leak.png"');
+    varBox.style.setProperty('background-image', 'image-set(var(--u) 1x)');
+    hostRef.current.appendChild(varBox);
+
+    outRef.current.textContent = JSON.stringify({
+      fontObjBlocked,
+      img1Src: img1.getAttribute('src') || '',
+      img2Src: img2.getAttribute('src') || '',
+      audSrc: aud.getAttribute('src') || '',
+      varStyle: varBox.getAttribute('style') || '',
+    });
+  }, []);
+  return (
+    <div>
+      <div id="toctou-host" ref={hostRef} />
+      <div id="toctou-out" ref={outRef} />
+    </div>
+  );
+}`;
+      let out = null;
+      const rTc = await runSandboxCase(browser, engineName, toctouSrc, {
+        afterReady: async (page) => {
+          await page.waitForTimeout(80);
+          out = JSON.parse((await page.frameLocator('#sandbox-frame').locator('#toctou-out').textContent()) || '{}');
+        },
+        settleMs: 120,
+      });
+      assert.equal(rTc.externalRequests.length, 0, `[${engineName}] FontFace对象/toString TOCTOU/image-set(var) 应 0 外联`);
+      assert.equal(out.fontObjBlocked, true, `[${engineName}] FontFace 传入 { toString() } 对象必须被拦截`);
+      assert.equal(out.img1Src.includes('evil.com'), false, `[${engineName}] setAttribute 须传固化字符串防 TOCTOU: ${out.img1Src}`);
+      assert.equal(out.img2Src.includes('evil.com'), false, `[${engineName}] img.src 须传固化字符串防 TOCTOU: ${out.img2Src}`);
+      assert.equal(out.audSrc.includes('evil.com'), false, `[${engineName}] new Audio 须传固化字符串防 TOCTOU: ${out.audSrc}`);
+      assert.equal(out.varStyle.includes('image-set'), false, `[${engineName}] image-set(var(--u)) 应被剥离: ${out.varStyle}`);
+      const tcBlocked = rTc.events.filter((e) => e.kind === 'csp' && e.code === 'MEDIA_BLOCKED').length;
+      assert.ok(tcBlocked >= 2, `[${engineName}] FontFace 对象与 image-set(var(--u)) 均应触发 MEDIA_BLOCKED，实际 ${tcBlocked}`);
+    }
+    pass(`[${engineName}] FontFace 对象、带状态 toString() TOCTOU 与 image-set(var(--u)) 同步全拦截`);
   } finally {
     await browser.close();
   }

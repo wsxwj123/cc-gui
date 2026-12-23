@@ -1005,28 +1005,36 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
           }
           break;
         }
-        // 中间父目录悬空符号链对称复核：realpath 无结果时，检查 curDir 本身是否为悬空符号链
-        const curLst = await lstat(curDir).catch(() => null);
+        // 中间父目录悬空符号链对称复核：realpath 无结果时，检查 curDir 本身是否为悬空符号链或符号链环
+        let curLst = null;
+        try {
+          curLst = await lstat(curDir);
+        } catch (curErr) {
+          if (curErr?.code === 'ELOOP' || curErr?.code === 'EACCES' || curErr?.code === 'EPERM') {
+            return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+          }
+        }
         if (curLst?.isSymbolicLink?.()) {
           const linkTarget = await readlink(curDir).catch(() => null);
-          if (linkTarget) {
-            const resolvedDir = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(curDir), linkTarget);
-            const virtualTarget = join(resolvedDir, ...tailSegs);
-            if (isProtectedArtifactPath(filePath, virtualTarget, { home })
-              || isSymlinkEnteringHighRiskDir(cleanPath, virtualTarget)) {
-              return { existsOnDisk: false, forbiddenNow: true, realPath: null };
-            }
-            const danglingGate = await checkWorkspacePath(resolvedDir, {
-              mustExist: false,
-              allowUploadDir: false,
-              home,
-              projectsDir,
-            });
-            // 两跳及以上悬空软链返回 400 UNRESOLVED 时一并按 fail-closed 判受限
-            if (!danglingGate.ok
-              && (danglingGate.status === 403 || danglingGate.status === 504 || danglingGate.code === 'UNRESOLVED')) {
-              return { existsOnDisk: false, forbiddenNow: true, realPath: null };
-            }
+          if (!linkTarget) {
+            return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+          }
+          const resolvedDir = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(curDir), linkTarget);
+          const virtualTarget = join(resolvedDir, ...tailSegs);
+          if (isProtectedArtifactPath(filePath, virtualTarget, { home })
+            || isSymlinkEnteringHighRiskDir(cleanPath, virtualTarget)) {
+            return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+          }
+          const danglingGate = await checkWorkspacePath(resolvedDir, {
+            mustExist: false,
+            allowUploadDir: false,
+            home,
+            projectsDir,
+          });
+          // 两跳及以上悬空软链返回 400 UNRESOLVED 时一并按 fail-closed 判受限
+          if (!danglingGate.ok
+            && (danglingGate.status === 403 || danglingGate.status === 504 || danglingGate.code === 'UNRESOLVED')) {
+            return { existsOnDisk: false, forbiddenNow: true, realPath: null };
           }
           break;
         }
@@ -1034,6 +1042,9 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
         curDir = dirname(curDir);
       }
       return { existsOnDisk: false, forbiddenNow: false, realPath: null };
+    }
+    if (err?.code === 'ELOOP' || err?.code === 'EACCES' || err?.code === 'EPERM') {
+      return { existsOnDisk: false, forbiddenNow: true, realPath: null };
     }
     return { existsOnDisk: false, forbiddenNow: false, realPath: null };
   }
@@ -1045,23 +1056,24 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
       return { existsOnDisk: false, forbiddenNow: true, realPath: null };
     }
     if (!r.real) {
-      // 悬空符号链或无法解析：读链接目标并复核是否指向敏感凭据、高危隐藏目录或工作区外
+      // 悬空符号链或无法解析：读链接目标失败按 fail-closed 判受限，否则复核目标是否受保护或越界
       const linkTarget = await readlink(cleanPath).catch(() => null);
-      if (linkTarget) {
-        const resolvedTarget = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(cleanPath), linkTarget);
-        if (isProtectedArtifactPath(filePath, resolvedTarget, { home })
-          || isSymlinkEnteringHighRiskDir(cleanPath, resolvedTarget)) {
-          return { existsOnDisk: false, forbiddenNow: true, realPath: null };
-        }
-        const gate = await checkWorkspacePath(resolvedTarget, {
-          mustExist: false,
-          allowUploadDir: false,
-          home,
-          projectsDir,
-        });
-        if (!gate.ok && (gate.status === 403 || gate.status === 504 || gate.code === 'UNRESOLVED')) {
-          return { existsOnDisk: false, forbiddenNow: true, realPath: null };
-        }
+      if (!linkTarget) {
+        return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+      }
+      const resolvedTarget = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(cleanPath), linkTarget);
+      if (isProtectedArtifactPath(filePath, resolvedTarget, { home })
+        || isSymlinkEnteringHighRiskDir(cleanPath, resolvedTarget)) {
+        return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+      }
+      const gate = await checkWorkspacePath(resolvedTarget, {
+        mustExist: false,
+        allowUploadDir: false,
+        home,
+        projectsDir,
+      });
+      if (!gate.ok && (gate.status === 403 || gate.status === 504 || gate.code === 'UNRESOLVED')) {
+        return { existsOnDisk: false, forbiddenNow: true, realPath: null };
       }
       return { existsOnDisk: false, forbiddenNow: false, realPath: null };
     }

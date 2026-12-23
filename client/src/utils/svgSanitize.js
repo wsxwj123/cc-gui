@@ -17,13 +17,12 @@ const FORBIDDEN_SVG_TAGS = Object.freeze(new Set([
   'meta',
   'base',
   'link',
-]));
-
-const ANIMATION_SVG_TAGS = Object.freeze(new Set([
   'animate',
   'animatemotion',
   'animatetransform',
+  'animatecolor',
   'set',
+  'mpath',
   'discard',
 ]));
 
@@ -47,27 +46,32 @@ function isSafeSvgHref(val) {
   return SAFE_DATA_IMAGE_RE.test(s);
 }
 
-// 严格线性 O(N) 检查/清洗 SVG 内联 style 中的 @import 与非 # 片段外链 url() / image-set()
+// 严格线性 O(N) 检查 SVG 内联 style 中的 CSS 转义、@import、image-set 与非 # 片段外链 url()/src()
 function hasUnsafeSvgCss(raw) {
   const s = String(raw ?? '');
   if (!s) return false;
-  // 线性扫描避免回溯正则：检测任意 @import、image-set、以及非 # 开头的 url(...)
+  // 静态 SVG 预览不需要 CSS 反斜杠转义，任何反斜杠一律 fail-closed（阻断 @\69mport / \75rl / im\61ge-set 等）
+  if (s.includes('\\')) return true;
   const lower = s.replace(/\/\*[\s\S]*?\*\//g, ' ').toLowerCase();
   if (lower.includes('@import') || lower.includes('image-set')) return true;
-  let idx = 0;
-  while (idx < lower.length) {
-    const uIdx = lower.indexOf('url', idx);
-    if (uIdx === -1) break;
-    let j = uIdx + 3;
-    while (j < lower.length && /\s/.test(lower[j])) j++;
-    if (lower[j] === '(') {
-      j++;
+  for (const fn of ['url', 'src']) {
+    let idx = 0;
+    while (idx < lower.length) {
+      const uIdx = lower.indexOf(fn, idx);
+      if (uIdx === -1) break;
+      const prev = uIdx > 0 ? lower[uIdx - 1] : '';
+      const isBoundary = !prev || !/[a-z0-9_-]/.test(prev);
+      let j = uIdx + fn.length;
       while (j < lower.length && /\s/.test(lower[j])) j++;
-      if (lower[j] === '"' || lower[j] === "'") j++;
-      while (j < lower.length && /\s/.test(lower[j])) j++;
-      if (lower[j] !== '#') return true;
+      if (isBoundary && lower[j] === '(') {
+        j++;
+        while (j < lower.length && /\s/.test(lower[j])) j++;
+        if (lower[j] === '"' || lower[j] === "'") j++;
+        while (j < lower.length && /\s/.test(lower[j])) j++;
+        if (lower[j] !== '#') return true;
+      }
+      idx = uIdx + fn.length;
     }
-    idx = uIdx + 3;
   }
   return false;
 }
@@ -87,13 +91,6 @@ function sanitizeSvgNode(el) {
   const tag = String(el.localName || el.tagName || '').toLowerCase();
   if (FORBIDDEN_SVG_TAGS.has(tag)) return false;
 
-  if (ANIMATION_SVG_TAGS.has(tag)) {
-    const attrName = String(el.getAttribute?.('attributeName') || '').trim().toLowerCase();
-    if (attrName === 'href' || attrName === 'xlink:href' || attrName.endsWith(':href') || attrName.startsWith('on')) {
-      return false;
-    }
-  }
-
   const attrs = el.attributes ? Array.from(el.attributes) : [];
   for (const attr of attrs) {
     const name = String(attr.name || '').toLowerCase();
@@ -106,10 +103,9 @@ function sanitizeSvgNode(el) {
       continue;
     }
 
-    // 动画元素的 href / xlink:href 或指向目标一律移除
     const isHref = local === 'href' || name === 'href' || name === 'xlink:href' || name.endsWith(':href');
     if (isHref) {
-      if (ANIMATION_SVG_TAGS.has(tag) || !isSafeSvgHref(val)) {
+      if (!isSafeSvgHref(val)) {
         el.removeAttributeNode(attr);
       }
       continue;
