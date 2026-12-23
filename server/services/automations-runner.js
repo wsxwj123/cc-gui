@@ -1,7 +1,10 @@
 // r300: 自动化任务后台执行引擎（零重造复用 chat.js、worktree-ops.js、workspace-trust.js）。
 // 严格单向分层：不导入 automations-scheduler.js，通过 onSettled 回调通知调度层释放并发槽。
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {
   startInternalTurn,
   stopInternalTurn,
@@ -10,7 +13,7 @@ import {
 } from '../routes/chat.js';
 import { checkWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
 import { workspaceTrustGate, isManagedWorktreeTrustedForInternal } from './workspace-trust.js';
-import { findSessionFile } from './session-reader.js';
+import { findSessionFile, AUTOMATION_MARKER_SUFFIX, isSessionIdShape, isPathInsideDir, isSafeProjectDirSegment } from './session-reader.js';
 import {
   findGitRoot,
   hasGitHead,
@@ -186,6 +189,75 @@ export function automationChatEntry({ body, internal } = {}) {
   };
 }
 
+/**
+ * r302: 为自动化产出的会话原子写入 0 字节 <sid>.jsonl.automation 侧车标记（幂等、双 lstat 非 symlink、O_CREAT|O_EXCL|O_WRONLY + POSIX O_NOFOLLOW）。
+ */
+export async function ensureAutomationMarker(ctx, sessionId) {
+  const sid = typeof sessionId === 'string' ? sessionId.trim().toLowerCase() : '';
+  if (!isSessionIdShape(sid)) return false;
+  if (ctx?._markedSessions?.has(sid)) return true;
+
+  let projectHash = typeof ctx?.run?.projectHash === 'string' ? ctx.run.projectHash : '';
+  if (!projectHash && typeof ctx?.effectiveCwd === 'string' && ctx.effectiveCwd) {
+    try {
+      const resolved = await deps.resolveProjectDirName(ctx.effectiveCwd);
+      if (typeof resolved?.name === 'string' && resolved.name) projectHash = resolved.name;
+    } catch {}
+  }
+  if (!isSafeProjectDirSegment(projectHash)) {
+    return false;
+  }
+
+  const projectsDir = path.join(os.homedir(), '.claude', 'projects');
+  const projectDir = path.join(projectsDir, projectHash);
+  if (!isPathInsideDir(projectDir, projectsDir)) return false;
+
+  try {
+    const dirSt = await fsp.lstat(projectDir);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return false;
+  } catch {
+    return false;
+  }
+
+  const jsonlPath = path.join(projectDir, `${sid}.jsonl`);
+  if (!isPathInsideDir(jsonlPath, projectDir)) return false;
+  try {
+    const jsonlSt = await fsp.lstat(jsonlPath);
+    if (jsonlSt.isSymbolicLink() || !jsonlSt.isFile()) return false;
+  } catch {
+    return false;
+  }
+
+  const markerPath = `${jsonlPath}${AUTOMATION_MARKER_SUFFIX}`;
+  if (!isPathInsideDir(markerPath, projectDir)) return false;
+
+  const markOk = () => {
+    if (ctx) {
+      if (!ctx._markedSessions) ctx._markedSessions = new Set();
+      ctx._markedSessions.add(sid);
+    }
+    return true;
+  };
+
+  const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW || 0);
+  try {
+    const fh = await fsp.open(markerPath, flags, 0o600);
+    await fh.close();
+    return markOk();
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      try {
+        const mSt = await fsp.lstat(markerPath);
+        if (!mSt.isSymbolicLink() && mSt.isFile()) return markOk();
+      } catch {}
+      return false;
+    }
+    const code = String(err?.code || err?.name || 'ERR').slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '?');
+    console.warn(`[automations-runner] 写入自动化会话标记失败 (${sid.slice(0, 8)}:${code})`);
+    return false;
+  }
+}
+
 function onAutomationTurnStart(info) {
   const runId = info?.tag?.automationRunId;
   if (!runId) return;
@@ -195,6 +267,9 @@ function onAutomationTurnStart(info) {
   if (!ctx.settled && info.sessionId && !ctx.run.sessionId) {
     ctx.run.sessionId = info.sessionId;
     void persistRunPatch(ctx.runId, { sessionId: info.sessionId }, { broadcastUpdate: true });
+    void ensureAutomationMarker(ctx, info.sessionId);
+  } else if (info.sessionId) {
+    void ensureAutomationMarker(ctx, info.sessionId);
   }
   // N2 竞态补停：若在 pid 回填前已触发中止/超时/收敛，立即补发硬停
   if (ctx.cancelReason || ctx.abortController.signal.aborted || ctx.settled) {
@@ -211,6 +286,7 @@ function onAutomationSessionBound(info) {
     ctx.run.sessionId = info.sessionId;
     void persistRunPatch(ctx.runId, { sessionId: info.sessionId }, { broadcastUpdate: true });
   }
+  if (info.sessionId) void ensureAutomationMarker(ctx, info.sessionId);
 }
 
 function onAutomationTurnEnd(info) {
@@ -221,6 +297,7 @@ function onAutomationTurnEnd(info) {
   if (info.sessionId && !ctx.run.sessionId) {
     ctx.run.sessionId = info.sessionId;
   }
+  if (ctx.run.sessionId) void ensureAutomationMarker(ctx, ctx.run.sessionId);
   const denyCount = Number.isInteger(info.headlessDenyCount) ? info.headlessDenyCount : 0;
   void settleRun(ctx, {
     outcome: info.outcome,
@@ -404,6 +481,10 @@ async function settleRun(
       read: false, // 落终态自动变为未读
     };
 
+    if (ctx.run.sessionId) {
+      await ensureAutomationMarker(ctx, ctx.run.sessionId);
+    }
+
     // 1. 先回写任务表元数据（防复活已删任务）；若此步后崩溃，重启恢复会自动收敛遗留 running 记录
     let taskPatchDto = null;
     if (!isTaskDeleted(ctx.taskId)) {
@@ -417,6 +498,7 @@ async function settleRun(
           t.lastRunStatus = status;
           if (patch.sessionId && t.cwd === ctx.task.cwd && t.executionEnv === ctx.task.executionEnv && t.sessionMode === ctx.task.sessionMode) {
             t.lastSessionId = patch.sessionId;
+            delete t.lastSessionDeleted;
           }
           if (finalWorktree && t.sessionMode === 'reuse' && t.executionEnv === 'worktree') {
             if (finalWorktree.status === 'retained') {
@@ -820,6 +902,7 @@ async function runPipeline(ctx) {
         resumeSessionId = task.lastSessionId;
         ctx.run.sessionId = resumeSessionId;
         await persistRunPatch(ctx.runId, { sessionId: resumeSessionId });
+        await ensureAutomationMarker(ctx, resumeSessionId);
       } else {
         sessionFallback = 'deleted_recreated';
         ctx.run.sessionFallback = sessionFallback;

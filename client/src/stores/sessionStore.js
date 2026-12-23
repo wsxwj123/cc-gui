@@ -6,7 +6,7 @@ import { resolveLoadingStyle, readLoadingSpeed, normalizeLoadingSpeed } from '..
 import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, stripSteerState, queueKeyFor, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields, isDelivered, firstDeliverableIndex, firstSteerableIndex, orderQueue, placeLocal, DELIVERY_UNCONFIRMED } from '../utils/steerQueue.js';
 import { newDeliveryUuid, deliveryUuids, requestDeliver, requestSteer, requestWithdraw, requestPromote, requestStatus, withdrawResultOf, decideAfterDeliver, decideAfterSteer, decideAfterPromote, decideAfterWithdraw, decideAfterStatus, decideRecheck, RECONCILE_RETRY_MS, RECONCILE_HOLD_LIMIT, RECONCILE_MAX_WAIT_MS, QUEUE_UUIDS_MAX } from '../utils/nativeQueue.js';
 import { isValidContextResponse, shouldReplaceContextCache } from '../utils/contextCache.js';
-import { reducePinned, initialExpandedProjects, toggleExpanded, mergeSessionList, mergeHiddenOrder } from '../utils/projectPanel.js';
+import { reducePinned, initialExpandedProjects, toggleExpanded, mergeSessionList, mergeHiddenOrder, DEFAULT_SIDEBAR_FILTERS } from '../utils/projectPanel.js';
 import { mergeProviderLists } from '../utils/providerList.js';
 import { appendAgentModel, isRealModelName, agentStreamMark } from '../utils/agentView.js';
 import { fetchProviderList } from '../utils/providerListFetch.js';
@@ -173,16 +173,140 @@ const INITIAL_ACTIVE_TAB = (() => {
   return Number.isFinite(n) && n >= 0 ? Math.min(n, INITIAL_PANE_COUNT - 1) : 0;
 })();
 
-// Push one session-title change to the shared server store (fire-and-forget).
-// Server merges per-key and broadcasts the full map back over ws so the other
-// device updates live. Empty title clears the override.
-const putCustomTitle = (sessionId, title) => {
+// r302: 置顶与侧栏视图偏好串行发送队列、单调写代际及按 ID/字段追踪已确认基线与最新意向
+let pinnedFullSeq = 0;
+const pinnedProjectSeq = new Map();
+let pinOpSeq = 0;
+let pinnedWriteGen = 0;
+let pinnedWriteChain = Promise.resolve();
+function enqueuePinnedWrite(task) {
+  const run = pinnedWriteChain.then(task, task);
+  pinnedWriteChain = run.then(() => {}, () => {});
+  return run;
+}
+const inFlightSessionPinOps = new Map(); // sid -> { seq: number, desired: boolean, basePinned: boolean, baseMeta: object | null }
+const inFlightProjectPinOps = new Map(); // hash -> { seq: number, desired: boolean, basePinned: boolean, baseExpanded: boolean }
+
+let sidebarViewOpSeq = 0;
+let sidebarViewWriteGen = 0;
+let sidebarViewWriteChain = Promise.resolve();
+function enqueueSidebarViewWrite(task) {
+  const run = sidebarViewWriteChain.then(task, task);
+  sidebarViewWriteChain = run.then(() => {}, () => {});
+  return run;
+}
+const inFlightSidebarViewFields = new Map(); // field -> { seq: number, desired: any, base: any }
+const SIDEBAR_VIEW_FIELDS = ['groupMode', 'sortMode', 'projectOrder', 'showAutomationSessions'];
+let limitedPanelsGen = 0;
+
+function reconcilePinnedWithInFlight(serverProjects, serverSessions) {
+  const projSet = new Set(serverProjects);
+  for (const [hash, op] of inFlightProjectPinOps.entries()) {
+    if (op.desired) projSet.add(hash);
+    else projSet.delete(hash);
+  }
+  const sessSet = new Set(serverSessions);
+  for (const [sid, op] of inFlightSessionPinOps.entries()) {
+    if (op.desired) sessSet.add(sid);
+    else sessSet.delete(sid);
+  }
+  return {
+    pinnedProjects: [...projSet],
+    pinnedSessions: [...sessSet],
+  };
+}
+
+function reconcileSidebarViewWithInFlight(view) {
+  if (inFlightSidebarViewFields.size === 0) return view;
+  const merged = { ...view };
+  for (const [field, op] of inFlightSidebarViewFields.entries()) {
+    merged[field] = op.desired;
+  }
+  return merged;
+}
+
+function normalizeSidebarViewClient(v, fallbackShowAuto = true) {
+  const o = v && typeof v === 'object' ? v : {};
+  return {
+    groupMode: o.groupMode === 'single' ? 'single' : 'project',
+    sortMode: o.sortMode === 'manual' ? 'manual' : 'recent',
+    projectOrder: Array.isArray(o.projectOrder) ? o.projectOrder.filter((h) => typeof h === 'string' && h) : [],
+    showAutomationSessions: typeof o.showAutomationSessions === 'boolean' ? o.showAutomationSessions : fallbackShowAuto,
+  };
+}
+
+function toPinnedMetaEntry(s) {
+  if (!s || typeof s !== 'object' || !s.sessionId) return null;
+  if (s.accessDenied === true) {
+    return {
+      sessionId: s.sessionId,
+      projectHash: typeof s.projectHash === 'string' ? s.projectHash : '',
+      accessDenied: true,
+    };
+  }
+  return {
+    sessionId: s.sessionId,
+    projectHash: s.projectHash || '',
+    projectPath: s.projectPath || '',
+    firstPrompt: s.firstPrompt || '',
+    customTitle: s.customTitle || '',
+    aiTitle: s.aiTitle || '',
+    messageCount: s.messageCount,
+    startTime: s.startTime || null,
+    lastActivity: s.lastActivity || null,
+    model: s.model ?? null,
+    archived: !!s.archived,
+    isAutomation: !!s.isAutomation,
+  };
+}
+
+function samePinnedMetaEntry(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.sessionId === b.sessionId
+    && a.projectHash === b.projectHash
+    && a.projectPath === b.projectPath
+    && a.firstPrompt === b.firstPrompt
+    && a.customTitle === b.customTitle
+    && a.aiTitle === b.aiTitle
+    && a.messageCount === b.messageCount
+    && a.startTime === b.startTime
+    && a.lastActivity === b.lastActivity
+    && a.model === b.model
+    && !!a.archived === !!b.archived
+    && !!a.isAutomation === !!b.isAutomation
+    && !!a.accessDenied === !!b.accessDenied
+  );
+}
+
+function projectPinnedMetaFromList(prevMeta, pinnedSessions, list) {
+  if (!Array.isArray(pinnedSessions) || pinnedSessions.length === 0 || !Array.isArray(list) || list.length === 0) {
+    return prevMeta;
+  }
+  const pinSet = new Set(pinnedSessions);
+  let next = null;
+  for (const s of list) {
+    if (!s?.sessionId || !pinSet.has(s.sessionId)) continue;
+    const entry = toPinnedMetaEntry(s);
+    if (!entry) continue;
+    const cur = prevMeta?.[s.sessionId];
+    if (cur && samePinnedMetaEntry(cur, entry)) continue;
+    if (!next) next = { ...(prevMeta || {}) };
+    next[s.sessionId] = entry;
+  }
+  return next || prevMeta;
+}
+
+// Push one session-title change to the shared server store.
+// Returns Promise<boolean> so callers can roll back optimistic metadata on failure.
+const putCustomTitle = (sessionId, title) => (
   fetch('/api/prefs/custom-titles', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId, title: title || '' }),
-  }).catch(() => {});
-};
+  }).then((r) => r.ok).catch(() => false)
+);
 
 // 审计批A2:会话级偏好(权限档/模型 pin/力度 pin)同步提交器。fire-and-forget,
 // 失败静默不崩 UI —— 挂载/重连的 GET 收敛是兜底。in-flight 记账(收尾#3 计数化,
@@ -1848,13 +1972,50 @@ export const useStore = create((set, get) => ({
   // then pushed to the shared server store so the phone/Mac stay in sync.
   setCustomTitle: (sessionId, title) => {
     if (!sessionId) return;
-    const next = { ...get().customTitles };
+    const prevTitles = get().customTitles;
+    const prevTitle = prevTitles[sessionId];
+    const prevPinnedEntry = get().pinnedSessionMeta?.[sessionId];
+    const next = { ...prevTitles };
     const trimmed = (title || '').trim();
     if (trimmed) next[sessionId] = trimmed;
     else delete next[sessionId];
     writeLs('cgui-custom-titles', next);
-    set({ customTitles: next });
-    putCustomTitle(sessionId, trimmed);
+    set((s) => {
+      const curMeta = s.pinnedSessionMeta?.[sessionId];
+      if (!curMeta || curMeta.accessDenied || curMeta.customTitle === trimmed) {
+        return { customTitles: next };
+      }
+      return {
+        customTitles: next,
+        pinnedSessionMeta: {
+          ...s.pinnedSessionMeta,
+          [sessionId]: { ...curMeta, customTitle: trimmed },
+        },
+      };
+    });
+    void putCustomTitle(sessionId, trimmed).then((ok) => {
+      if (ok) return;
+      const cur = get();
+      const curNow = cur.customTitles?.[sessionId] || '';
+      if (curNow !== trimmed) return;
+      const rolled = { ...cur.customTitles };
+      if (prevTitle !== undefined) rolled[sessionId] = prevTitle;
+      else delete rolled[sessionId];
+      writeLs('cgui-custom-titles', rolled);
+      set((s) => {
+        const curMeta = s.pinnedSessionMeta?.[sessionId];
+        if (!prevPinnedEntry || !curMeta || curMeta.accessDenied) {
+          return { customTitles: rolled };
+        }
+        return {
+          customTitles: rolled,
+          pinnedSessionMeta: {
+            ...s.pinnedSessionMeta,
+            [sessionId]: { ...curMeta, customTitle: prevPinnedEntry.customTitle ?? '' },
+          },
+        };
+      });
+    });
   },
 
   // 写入 AI 自动标题。仅当该会话还没有自定义标题时生效(自定义优先)。
@@ -1927,16 +2088,28 @@ export const useStore = create((set, get) => ({
     set({ customTitles: next });
   },
 
-  // r13-②:侧栏分组/排序视图(prefs.sidebarView,多端共享;展开态留 localStorage)。
-  sidebarView: { groupMode: 'project', sortMode: 'recent', projectOrder: [] },
+  // r13-②/r302:侧栏分组/排序与自动化显示偏好(prefs.sidebarView,多端共享;展开态留 localStorage)。
+  sidebarView: { groupMode: 'project', sortMode: 'recent', projectOrder: [], showAutomationSessions: true },
   hydrateSidebarView: async () => {
+    const startWriteGen = sidebarViewWriteGen;
     try {
-      const d = await (await fetch('/api/prefs/sidebar-view')).json();
-      if (d && typeof d === 'object') set({ sidebarView: { groupMode: d.groupMode || 'project', sortMode: d.sortMode || 'recent', projectOrder: Array.isArray(d.projectOrder) ? d.projectOrder : [] } });
+      const r = await fetch('/api/prefs/sidebar-view');
+      if (!r.ok) return;
+      const d = await r.json();
+      if (sidebarViewWriteGen !== startWriteGen) return;
+      if (d && typeof d === 'object') {
+        set({ sidebarView: reconcileSidebarViewWithInFlight(normalizeSidebarViewClient(d)) });
+      }
     } catch {}
   },
   applyRemoteSidebarView: (v) => {
-    if (v && typeof v === 'object') set({ sidebarView: { groupMode: v.groupMode || 'project', sortMode: v.sortMode || 'recent', projectOrder: Array.isArray(v.projectOrder) ? v.projectOrder : [] } });
+    if (v && typeof v === 'object') {
+      set({
+        sidebarView: reconcileSidebarViewWithInFlight(
+          normalizeSidebarViewClient(v, get().sidebarView?.showAutomationSessions ?? true),
+        ),
+      });
+    }
   },
   putSidebarView: async (patch) => {
     // r26-I1:含 projectOrder 的写入先并回再落库 —— 调用方(拖拽松手)给的 preview 只含
@@ -1945,19 +2118,75 @@ export const useStore = create((set, get) => ({
     // 任何未来的 projectOrder 写入点也自动受益。mergeHiddenOrder 纯函数按旧 order 的
     // 原相对位次插回 missing(不读 hiddenProjects——旧 order 里缺谁补谁,与
     // sortProjectRows「已删项目读时自然出列」的存量语义一致)。其它字段写入不受影响。
+    const curView = get().sidebarView;
     let out = patch;
     if (Array.isArray(patch?.projectOrder)) {
       out = { ...patch, projectOrder: mergeHiddenOrder(patch.projectOrder, get().sidebarView?.projectOrder) };
     }
-    set((s) => ({ sidebarView: { ...s.sidebarView, ...out } })); // 乐观,回包/广播校准
-    try {
-      const r = await fetch('/api/prefs/sidebar-view', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(out),
+    const touchedKeys = SIDEBAR_VIEW_FIELDS.filter(
+      (k) => out && Object.prototype.hasOwnProperty.call(out, k) && out[k] !== undefined,
+    );
+    const seq = ++sidebarViewOpSeq;
+    sidebarViewWriteGen += 1;
+    for (const k of touchedKeys) {
+      const existing = inFlightSidebarViewFields.get(k);
+      const base = existing ? existing.base : curView?.[k];
+      inFlightSidebarViewFields.set(k, { seq, desired: out[k], base });
+    }
+    set((s) => ({ sidebarView: { ...s.sidebarView, ...out } })); // 乐观,串行写回包校准
+    const rollbackFields = () => {
+      const restoreEntries = [];
+      for (const k of touchedKeys) {
+        const curOp = inFlightSidebarViewFields.get(k);
+        if (curOp?.seq === seq) {
+          inFlightSidebarViewFields.delete(k);
+          restoreEntries.push([k, curOp.base]);
+        }
+      }
+      if (restoreEntries.length === 0) return;
+      set((s) => {
+        const nextView = { ...s.sidebarView };
+        for (const [k, baseVal] of restoreEntries) nextView[k] = baseVal;
+        return { sidebarView: nextView };
       });
-      const d = await r.json();
-      if (r.ok) set({ sidebarView: { groupMode: d.groupMode, sortMode: d.sortMode, projectOrder: d.projectOrder } });
-    } catch {}
+    };
+    return enqueueSidebarViewWrite(async () => {
+      try {
+        const r = await fetch('/api/prefs/sidebar-view', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(out),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (r.ok) {
+          const confirmedView = normalizeSidebarViewClient(d, get().sidebarView?.showAutomationSessions ?? true);
+          for (const k of touchedKeys) {
+            const curOp = inFlightSidebarViewFields.get(k);
+            if (!curOp) continue;
+            if (curOp.seq === seq) {
+              inFlightSidebarViewFields.delete(k);
+            } else {
+              // 前序请求已获服务端确认，推进同字段后续在途操作的确认基线
+              curOp.base = confirmedView[k];
+            }
+          }
+          const nextView = reconcileSidebarViewWithInFlight(confirmedView);
+          set({ sidebarView: nextView });
+          return { ok: true, view: nextView };
+        }
+        rollbackFields();
+        return { ok: false, error: d?.error || '写入侧栏视图偏好失败，请重试' };
+      } catch {
+        rollbackFields();
+        return { ok: false, error: '写入侧栏视图偏好失败，请重试' };
+      }
+    });
   },
+
+  // r302: 3 项临时会话态精选筛选（纯内存不落盘，刷新自动归位防“空列表恐慌”）
+  sidebarFilters: { ...DEFAULT_SIDEBAR_FILTERS },
+  setSidebarFilters: (patch) => set((s) => ({
+    sidebarFilters: { ...s.sidebarFilters, ...(patch && typeof patch === 'object' ? patch : {}) },
+  })),
+  resetSidebarFilters: () => set({ sidebarFilters: { ...DEFAULT_SIDEBAR_FILTERS } }),
 
   // r11-⑫:称呼(prefs.displayName,服务端多端共享)。启动/重连水合 + WS 广播收敛;
   // 写走 PUT(服务端截 20 去空白),本地乐观更新以服务端回包为准。
@@ -3464,14 +3693,70 @@ export const useStore = create((set, get) => ({
       });
       // r13-p2-1:内容不变则复用旧身份并跳过 set —— watcher 每 600ms 刷全部展开组,
       // 无条件换身份会让侧栏整树随流式持续重渲(按钮卡顿/点击丢失根因)。
+      // r302: 同步校准项目 archivedCount 并向 pinnedSessionMeta 纯内存投影最新置顶会话元数据。
       set((s) => {
         const prev = s.sessionsByProject[projectHash];
         const merged = mergeSessionList(prev, list);
-        if (merged === prev) return s;
-        return { sessionsByProject: { ...s.sessionsByProject, [projectHash]: merged } };
+        const nextPinnedMeta = projectPinnedMetaFromList(s.pinnedSessionMeta, s.pinnedSessions, merged);
+        const archivedCount = merged.filter((x) => x && x.archived === true).length;
+        let nextProjects = s.projects;
+        const projIdx = Array.isArray(s.projects) ? s.projects.findIndex((p) => p?.hash === projectHash) : -1;
+        if (projIdx >= 0 && (s.projects[projIdx].archivedCount ?? 0) !== archivedCount) {
+          nextProjects = s.projects.slice();
+          nextProjects[projIdx] = { ...s.projects[projIdx], archivedCount };
+        }
+        if (merged === prev && nextPinnedMeta === s.pinnedSessionMeta && nextProjects === s.projects) return s;
+        return {
+          ...(merged !== prev ? { sessionsByProject: { ...s.sessionsByProject, [projectHash]: merged } } : null),
+          ...(nextPinnedMeta !== s.pinnedSessionMeta ? { pinnedSessionMeta: nextPinnedMeta } : null),
+          ...(nextProjects !== s.projects ? { projects: nextProjects } : null),
+        };
       });
     } catch { /* 面板刷新失败保留旧缓存,下次去抖刷新兜底 */ }
   },
+
+  // r302: 幂等校准某已加载项目的 archivedCount；以及未加载项目请求前单次乐观增减（钳位 >= 0）。
+  syncProjectArchivedCount: (projectHash, list) => set((s) => {
+    if (!projectHash || !Array.isArray(list) || !Array.isArray(s.projects)) return s;
+    const idx = s.projects.findIndex((p) => p?.hash === projectHash);
+    if (idx < 0) return s;
+    const nextCount = list.filter((x) => x && x.archived === true).length;
+    if ((s.projects[idx].archivedCount ?? 0) === nextCount) return s;
+    const nextProjects = s.projects.slice();
+    nextProjects[idx] = { ...s.projects[idx], archivedCount: nextCount };
+    return { projects: nextProjects };
+  }),
+  adjustProjectArchivedCount: (projectHash, delta) => set((s) => {
+    if (!projectHash || !Number.isFinite(delta) || delta === 0 || !Array.isArray(s.projects)) return s;
+    const idx = s.projects.findIndex((p) => p?.hash === projectHash);
+    if (idx < 0) return s;
+    const cur = Number.isFinite(s.projects[idx].archivedCount) ? s.projects[idx].archivedCount : 0;
+    const nextCount = Math.max(0, cur + delta);
+    if (nextCount === cur) return s;
+    const nextProjects = s.projects.slice();
+    nextProjects[idx] = { ...s.projects[idx], archivedCount: nextCount };
+    return { projects: nextProjects };
+  }),
+
+  // r302: 可取消的受控并发懒拉（单列表预裁与筛选补拉使用；内置代际号 + AbortSignal 中止过期队列）。
+  fetchSessionsForPanelsLimited: async (hashes, { concurrency = 3, signal = null } = {}) => {
+    const unique = [...new Set((Array.isArray(hashes) ? hashes : []).filter((h) => typeof h === 'string' && h))];
+    if (unique.length === 0 || signal?.aborted) return;
+    const gen = ++limitedPanelsGen;
+    const limit = Math.max(1, Math.min(concurrency | 0 || 3, unique.length));
+    let cursor = 0;
+    const worker = async () => {
+      for (;;) {
+        if (signal?.aborted || gen !== limitedPanelsGen) return;
+        const i = cursor++;
+        if (i >= unique.length) return;
+        const hash = unique[i];
+        await get().fetchSessionsForPanel(hash);
+      }
+    };
+    await Promise.all(Array.from({ length: limit }, worker));
+  },
+
   // 置顶(项目/会话,服务端共享):挂载 GET 与 WS 广播都经同一 reducer 入位。
   // r26-E2:会话目录不可读(403 no-disk-access)的错误态【按 projectHash 隔离】——
   // { [hash]: { hint, canOpenSettings } },缺省 undefined = 正常。侧栏按渲染组 hash 读。
@@ -3479,7 +3764,344 @@ export const useStore = create((set, get) => ({
   sessionsAccessErrorByProject: {},
   pinnedProjects: [],
   pinnedSessions: [],
-  applyPinned: (data) => set(reducePinned(data)),
+  pinnedSessionMeta: {},
+  pinnedSectionCollapsed: readLs('cgui-pinned-section-collapsed', false) === true,
+  pinnedExpandedProjects: readLsArr('cgui-pinned-expanded-projects', []).filter((x) => typeof x === 'string' && x),
+  togglePinnedSectionCollapsed: () => set((s) => {
+    const next = !s.pinnedSectionCollapsed;
+    writeLs('cgui-pinned-section-collapsed', next);
+    return { pinnedSectionCollapsed: next };
+  }),
+  togglePinnedProjectExpanded: (hash) => set((s) => {
+    const next = toggleExpanded(s.pinnedExpandedProjects, hash);
+    if (next === s.pinnedExpandedProjects) return s;
+    writeLs('cgui-pinned-expanded-projects', next);
+    return { pinnedExpandedProjects: next };
+  }),
+  ensurePinnedProjectExpanded: (hash) => set((s) => {
+    if (!hash || s.pinnedExpandedProjects.includes(hash)) return s;
+    const next = [...s.pinnedExpandedProjects, hash];
+    writeLs('cgui-pinned-expanded-projects', next);
+    return { pinnedExpandedProjects: next };
+  }),
+  applyPinned: (data) => set((s) => {
+    const raw = reducePinned(data);
+    const { pinnedProjects, pinnedSessions } = reconcilePinnedWithInFlight(raw.pinnedProjects, raw.pinnedSessions);
+    const keepSessions = new Set(pinnedSessions);
+    const prevMeta = s.pinnedSessionMeta || {};
+    let nextMeta = prevMeta;
+    for (const sid of Object.keys(prevMeta)) {
+      if (!keepSessions.has(sid)) {
+        if (nextMeta === prevMeta) nextMeta = { ...prevMeta };
+        delete nextMeta[sid];
+      }
+    }
+    const projSet = new Set(pinnedProjects);
+    const nextPinnedExp = (s.pinnedExpandedProjects || []).filter((h) => projSet.has(h));
+    const pinnedExpChanged = nextPinnedExp.length !== (s.pinnedExpandedProjects || []).length;
+    if (pinnedExpChanged) writeLs('cgui-pinned-expanded-projects', nextPinnedExp);
+    return {
+      pinnedProjects,
+      pinnedSessions,
+      ...(nextMeta !== prevMeta ? { pinnedSessionMeta: nextMeta } : null),
+      ...(pinnedExpChanged ? { pinnedExpandedProjects: nextPinnedExp } : null),
+    };
+  }),
+  patchPinnedSessionMeta: (sid, patch) => set((s) => {
+    if (!sid || !patch || typeof patch !== 'object') return s;
+    const cur = s.pinnedSessionMeta?.[sid];
+    if (!cur) return s;
+    const next = { ...cur, ...patch };
+    if (samePinnedMetaEntry(cur, next)) return s;
+    return { pinnedSessionMeta: { ...s.pinnedSessionMeta, [sid]: next } };
+  }),
+  removePinnedSessionMeta: (sids) => set((s) => {
+    const arr = Array.isArray(sids) ? sids : (sids instanceof Set ? [...sids] : []);
+    if (arr.length === 0 || !s.pinnedSessionMeta) return s;
+    let next = null;
+    for (const sid of arr) {
+      if (sid && Object.prototype.hasOwnProperty.call(s.pinnedSessionMeta, sid)) {
+        if (!next) next = { ...s.pinnedSessionMeta };
+        delete next[sid];
+      }
+    }
+    return next ? { pinnedSessionMeta: next } : s;
+  }),
+  hydratePinned: async ({ includeMeta = true, projectHash = '' } = {}) => {
+    const targetHash = typeof projectHash === 'string' ? projectHash : '';
+    const qs = includeMeta
+      ? `?includeMeta=1${targetHash ? `&projectHash=${encodeURIComponent(targetHash)}` : ''}`
+      : '';
+    const startWriteGen = pinnedWriteGen;
+    if (!targetHash) {
+      const seq = ++pinnedFullSeq;
+      try {
+        const r = await fetch(`/api/prefs/pinned${qs}`);
+        if (!r.ok) return;
+        const d = await r.json();
+        if (seq !== pinnedFullSeq || pinnedWriteGen !== startWriteGen) return;
+        const raw = reducePinned(d);
+        set((s) => {
+          const { pinnedProjects, pinnedSessions } = reconcilePinnedWithInFlight(raw.pinnedProjects, raw.pinnedSessions);
+          const keepSet = new Set(pinnedSessions);
+          let nextMeta = s.pinnedSessionMeta || {};
+          if (includeMeta && Array.isArray(d?.sessionItems)) {
+            const rebuilt = {};
+            for (const item of d.sessionItems) {
+              const entry = toPinnedMetaEntry(item);
+              if (entry && keepSet.has(entry.sessionId)) rebuilt[entry.sessionId] = entry;
+            }
+            for (const [sid, op] of inFlightSessionPinOps.entries()) {
+              if (op.desired && !rebuilt[sid] && s.pinnedSessionMeta?.[sid]) {
+                rebuilt[sid] = s.pinnedSessionMeta[sid];
+              }
+            }
+            nextMeta = rebuilt;
+          } else {
+            const trimmed = {};
+            for (const [k, v] of Object.entries(nextMeta)) {
+              if (keepSet.has(k)) trimmed[k] = v;
+            }
+            nextMeta = trimmed;
+          }
+          const projSet = new Set(pinnedProjects);
+          const nextPinnedExp = (s.pinnedExpandedProjects || []).filter((h) => projSet.has(h));
+          if (nextPinnedExp.length !== (s.pinnedExpandedProjects || []).length) {
+            writeLs('cgui-pinned-expanded-projects', nextPinnedExp);
+          }
+          return {
+            pinnedProjects,
+            pinnedSessions,
+            pinnedSessionMeta: nextMeta,
+            pinnedExpandedProjects: nextPinnedExp,
+          };
+        });
+      } catch {}
+      return;
+    }
+
+    const startedFullSeq = pinnedFullSeq;
+    const pSeq = (pinnedProjectSeq.get(targetHash) || 0) + 1;
+    pinnedProjectSeq.set(targetHash, pSeq);
+    try {
+      const r = await fetch(`/api/prefs/pinned${qs}`);
+      if (!r.ok) return;
+      const d = await r.json();
+      if (pSeq !== pinnedProjectSeq.get(targetHash) || pinnedFullSeq > startedFullSeq || pinnedWriteGen !== startWriteGen) return;
+      const raw = reducePinned(d);
+      set((s) => {
+        const { pinnedProjects, pinnedSessions } = reconcilePinnedWithInFlight(raw.pinnedProjects, raw.pinnedSessions);
+        const keepSet = new Set(pinnedSessions);
+        const nextMeta = {};
+        for (const [sid, entry] of Object.entries(s.pinnedSessionMeta || {})) {
+          if (!keepSet.has(sid)) continue;
+          const inFlightAdd = inFlightSessionPinOps.get(sid)?.desired === true;
+          if (entry?.projectHash === targetHash && !inFlightAdd) continue;
+          nextMeta[sid] = entry;
+        }
+        if (Array.isArray(d?.sessionItems)) {
+          for (const item of d.sessionItems) {
+            const entry = toPinnedMetaEntry(item);
+            if (entry && keepSet.has(entry.sessionId)) nextMeta[entry.sessionId] = entry;
+          }
+        }
+        const projSet = new Set(pinnedProjects);
+        const nextPinnedExp = (s.pinnedExpandedProjects || []).filter((h) => projSet.has(h));
+        if (nextPinnedExp.length !== (s.pinnedExpandedProjects || []).length) {
+          writeLs('cgui-pinned-expanded-projects', nextPinnedExp);
+        }
+        return {
+          pinnedProjects,
+          pinnedSessions,
+          pinnedSessionMeta: nextMeta,
+          pinnedExpandedProjects: nextPinnedExp,
+        };
+      });
+    } catch {}
+  },
+  togglePinProject: async (hash) => {
+    if (!hash) return { ok: false, error: '无效的工作区标识' };
+    const snap = get();
+    const curPinned = (snap.pinnedProjects || []).includes(hash);
+    const curExpanded = (snap.pinnedExpandedProjects || []).includes(hash);
+    const existing = inFlightProjectPinOps.get(hash);
+    const basePinned = existing ? existing.basePinned : curPinned;
+    const baseExpanded = existing ? existing.baseExpanded : curExpanded;
+    const willPin = !curPinned;
+    const seq = ++pinOpSeq;
+    pinnedWriteGen += 1;
+    inFlightProjectPinOps.set(hash, { seq, desired: willPin, basePinned, baseExpanded });
+
+    set((s) => {
+      const curProjs = s.pinnedProjects || [];
+      const nextProjs = willPin
+        ? (curProjs.includes(hash) ? curProjs : [...curProjs, hash])
+        : curProjs.filter((h) => h !== hash);
+      const curExp = s.pinnedExpandedProjects || [];
+      const nextExp = willPin ? curExp : curExp.filter((h) => h !== hash);
+      if (!willPin && nextExp.length !== curExp.length) {
+        writeLs('cgui-pinned-expanded-projects', nextExp);
+      }
+      return {
+        pinnedProjects: nextProjs,
+        pinnedExpandedProjects: nextExp,
+      };
+    });
+
+    const rollbackProject = () => {
+      const curOp = inFlightProjectPinOps.get(hash);
+      if (curOp?.seq !== seq) return;
+      inFlightProjectPinOps.delete(hash);
+      const restorePinned = curOp.basePinned;
+      const restoreExpanded = curOp.baseExpanded;
+      set((s) => {
+        const curProjs = s.pinnedProjects || [];
+        const nextProjs = restorePinned
+          ? (curProjs.includes(hash) ? curProjs : [...curProjs, hash])
+          : curProjs.filter((h) => h !== hash);
+        const curExp = s.pinnedExpandedProjects || [];
+        const nextExp = restorePinned
+          ? (restoreExpanded && !curExp.includes(hash) ? [...curExp, hash] : curExp)
+          : curExp.filter((h) => h !== hash);
+        if (nextExp !== curExp) writeLs('cgui-pinned-expanded-projects', nextExp);
+        return {
+          pinnedProjects: nextProjs,
+          pinnedExpandedProjects: nextExp,
+        };
+      });
+    };
+
+    return enqueuePinnedWrite(async () => {
+      try {
+        const r = await fetch('/api/prefs/pinned', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind: 'project', id: hash, pinned: willPin }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          rollbackProject();
+          return { ok: false, error: d?.error || '置顶工作区失败，请重试', code: d?.code || null };
+        }
+        const curOp = inFlightProjectPinOps.get(hash);
+        if (curOp?.seq === seq) {
+          inFlightProjectPinOps.delete(hash);
+        } else if (curOp) {
+          curOp.basePinned = willPin;
+          if (!willPin) curOp.baseExpanded = false;
+        }
+        get().applyPinned(d);
+        return { ok: true };
+      } catch {
+        rollbackProject();
+        return { ok: false, error: '置顶工作区失败，请重试', code: null };
+      }
+    });
+  },
+  togglePinSession: async (sessionOrSid) => {
+    const snap = get();
+    let sessionObj = typeof sessionOrSid === 'object' && sessionOrSid ? sessionOrSid : null;
+    const sid = sessionObj ? sessionObj.sessionId : (typeof sessionOrSid === 'string' ? sessionOrSid : '');
+    if (!sid) return { ok: false, error: '无效的会话标识' };
+    if (!sessionObj) {
+      sessionObj = (snap.pinnedSessionMeta && Object.prototype.hasOwnProperty.call(snap.pinnedSessionMeta, sid))
+        ? snap.pinnedSessionMeta[sid]
+        : null;
+      if (!sessionObj) {
+        for (const [h, list] of Object.entries(snap.sessionsByProject || {})) {
+          const hit = Array.isArray(list) ? list.find((x) => x?.sessionId === sid) : null;
+          if (hit) { sessionObj = hit.projectHash ? hit : { ...hit, projectHash: h }; break; }
+        }
+      }
+      if (!sessionObj && Array.isArray(snap.sessions)) {
+        sessionObj = snap.sessions.find((x) => x?.sessionId === sid) || null;
+      }
+    }
+    const projectHash = sessionObj?.projectHash || '';
+    const curPinned = (snap.pinnedSessions || []).includes(sid);
+    const curMetaEntry = (snap.pinnedSessionMeta && Object.prototype.hasOwnProperty.call(snap.pinnedSessionMeta, sid))
+      ? snap.pinnedSessionMeta[sid]
+      : null;
+    const existing = inFlightSessionPinOps.get(sid);
+    const basePinned = existing ? existing.basePinned : curPinned;
+    const baseMeta = existing ? existing.baseMeta : curMetaEntry;
+    const willPin = !curPinned;
+    const optimisticEntry = willPin ? toPinnedMetaEntry(sessionObj) : null;
+    const seq = ++pinOpSeq;
+    pinnedWriteGen += 1;
+    inFlightSessionPinOps.set(sid, { seq, desired: willPin, basePinned, baseMeta });
+
+    set((s) => {
+      const curSessions = s.pinnedSessions || [];
+      const nextSessions = willPin
+        ? (curSessions.includes(sid) ? curSessions : [...curSessions, sid])
+        : curSessions.filter((x) => x !== sid);
+      const nextMeta = { ...(s.pinnedSessionMeta || {}) };
+      if (willPin) {
+        if (optimisticEntry) nextMeta[sid] = optimisticEntry;
+      } else {
+        delete nextMeta[sid];
+      }
+      return { pinnedSessions: nextSessions, pinnedSessionMeta: nextMeta };
+    });
+
+    const rollbackSession = () => {
+      const curOp = inFlightSessionPinOps.get(sid);
+      if (curOp?.seq !== seq) return;
+      inFlightSessionPinOps.delete(sid);
+      const restorePinned = curOp.basePinned;
+      const restoreMeta = curOp.baseMeta;
+      set((s) => {
+        const curSessions = s.pinnedSessions || [];
+        const nextSessions = restorePinned
+          ? (curSessions.includes(sid) ? curSessions : [...curSessions, sid])
+          : curSessions.filter((x) => x !== sid);
+        const nextMeta = { ...(s.pinnedSessionMeta || {}) };
+        if (restorePinned) {
+          if (restoreMeta && !nextMeta[sid]) nextMeta[sid] = restoreMeta;
+        } else {
+          delete nextMeta[sid];
+        }
+        return { pinnedSessions: nextSessions, pinnedSessionMeta: nextMeta };
+      });
+      if (restorePinned && !get().pinnedSessionMeta?.[sid]) {
+        void get().hydratePinned({ includeMeta: true, projectHash });
+      }
+    };
+
+    return enqueuePinnedWrite(async () => {
+      try {
+        const payload = { kind: 'session', id: sid, pinned: willPin };
+        if (willPin && projectHash) payload.projectHash = projectHash;
+        const r = await fetch('/api/prefs/pinned', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          rollbackSession();
+          return { ok: false, error: d?.error || '置顶会话失败，请重试', code: d?.code || null };
+        }
+        const curOp = inFlightSessionPinOps.get(sid);
+        const isLatest = curOp?.seq === seq;
+        if (isLatest) {
+          inFlightSessionPinOps.delete(sid);
+        } else if (curOp) {
+          curOp.basePinned = willPin;
+          curOp.baseMeta = willPin ? (optimisticEntry || curOp.baseMeta) : null;
+        }
+        get().applyPinned(d);
+        if (isLatest && willPin && !get().pinnedSessionMeta?.[sid]) {
+          void get().hydratePinned({ includeMeta: true, projectHash });
+        }
+        return { ok: true };
+      } catch {
+        rollbackSession();
+        return { ok: false, error: '置顶会话失败，请重试', code: null };
+      }
+    });
+  },
 
   // r26-I2(契约 C-I2):隐藏项目列表入 store —— 服务端 PUT hidden-projects 后
   // broadcast { type:'hidden-projects', hidden },WS reducer 经 applyHiddenProjects
@@ -3530,7 +4152,22 @@ export const useStore = create((set, get) => ({
       // below guarantees the list is reset for every project switch.
       const sessions = Array.isArray(data) ? data : [];
       void recoverDraftSidecarsFromSessions(sessions, projectHash).then(get().reportAttachmentRecovery);
-      set(silent ? { sessions } : { sessions, listLoading: false });
+      set((s) => {
+        const nextPinnedMeta = projectPinnedMetaFromList(s.pinnedSessionMeta, s.pinnedSessions, sessions);
+        const archivedCount = sessions.filter((x) => x && x.archived === true).length;
+        let nextProjects = s.projects;
+        const projIdx = Array.isArray(s.projects) ? s.projects.findIndex((p) => p?.hash === projectHash) : -1;
+        if (projIdx >= 0 && (s.projects[projIdx].archivedCount ?? 0) !== archivedCount) {
+          nextProjects = s.projects.slice();
+          nextProjects[projIdx] = { ...s.projects[projIdx], archivedCount };
+        }
+        return {
+          sessions,
+          ...(silent ? null : { listLoading: false }),
+          ...(nextPinnedMeta !== s.pinnedSessionMeta ? { pinnedSessionMeta: nextPinnedMeta } : null),
+          ...(nextProjects !== s.projects ? { projects: nextProjects } : null),
+        };
+      });
     } catch (err) {
       set(silent ? { sessions: [] } : { sessions: [], error: err.message, listLoading: false });
     }

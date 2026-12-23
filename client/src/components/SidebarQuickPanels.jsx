@@ -65,6 +65,32 @@ export function formatBadgeCount(count) {
   return n > 99 ? '99+' : String(n);
 }
 
+/**
+ * r302: 「更多 ▾」按钮仅聚合未固定面板中的 attention 项（不响应 processes / running 绿点）。
+ * 多项 attention 同时存在时用 ' · ' 拼接全部非空 title，全部为空时兜底 '有待处理提醒'。
+ */
+export function resolveHiddenAttentionStatus(hiddenIds, panelStatusMap) {
+  if (!Array.isArray(hiddenIds) || !panelStatusMap || typeof panelStatusMap !== 'object') return null;
+  const hits = [];
+  for (const id of hiddenIds) {
+    const info = panelStatusMap[id];
+    if (info && info.kind === 'attention') hits.push(info);
+  }
+  if (hits.length === 0) return null;
+  if (hits.length === 1) {
+    const only = hits[0];
+    const t = typeof only.title === 'string' ? only.title.trim() : '';
+    return { ...only, kind: 'attention', title: t || '有待处理提醒' };
+  }
+  const titles = hits
+    .map((h) => (typeof h.title === 'string' ? h.title.trim() : ''))
+    .filter(Boolean);
+  return {
+    kind: 'attention',
+    title: titles.length > 0 ? titles.join(' · ') : '有待处理提醒',
+  };
+}
+
 function StatusDotBadge({
   statusInfo,
   panelId = null,
@@ -151,16 +177,10 @@ export function SidebarQuickPanelsExpanded({
     [pinned],
   );
 
-  const hiddenStatus = useMemo(() => {
-    let fallback = null;
-    for (const id of hiddenIds) {
-      const info = panelStatusMap[id];
-      if (!info) continue;
-      if (info.kind === 'attention') return info;
-      if (!fallback) fallback = info;
-    }
-    return fallback;
-  }, [hiddenIds, panelStatusMap]);
+  const hiddenStatus = useMemo(
+    () => resolveHiddenAttentionStatus(hiddenIds, panelStatusMap),
+    [hiddenIds, panelStatusMap],
+  );
 
   const closeMore = useCallback(() => {
     setMoreOpen(false);
@@ -194,7 +214,7 @@ export function SidebarQuickPanelsExpanded({
           onClick={() => setMoreOpen((v) => !v)}
           aria-haspopup="dialog"
           aria-expanded={moreOpen}
-          title={hiddenStatus ? `更多功能面板（${hiddenStatus.title || '有进行中状态'}）` : '查看与自定义更多功能面板'}
+          title={hiddenStatus ? `更多功能面板（${hiddenStatus.title}）` : '查看与自定义更多功能面板'}
           className={`relative h-6 px-1.5 rounded-md text-[11px] font-body inline-flex items-center gap-0.5 transition-colors shrink-0 ${
             moreOpen
               ? 'bg-accent-subtle text-accent'

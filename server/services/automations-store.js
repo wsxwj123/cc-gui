@@ -428,6 +428,123 @@ export async function getSummarySnapshot() {
   return computeSummary(tasksState, runsState);
 }
 
+// r302: 只读提取自动化任务/运行记录里已知的自动化会话 ID 集合（零建文件、8 MiB 护栏、按 mtime+size 缓存）。
+let knownAutoSessionsCache = null; // { key, ids }
+
+async function statRegularStoreFile(filePath) {
+  try {
+    const st = await fsp.lstat(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      console.warn(`[automations-store] 跳过非常规自动化存储文件 (${path.basename(filePath)})`);
+      return null;
+    }
+    if (st.size > MAX_STORE_BYTES) {
+      console.warn(`[automations-store] 自动化存储文件超过体积上限 (${path.basename(filePath)})`);
+      return null;
+    }
+    return st;
+  } catch (e) {
+    if (e?.code !== 'ENOENT') {
+      const code = String(e?.code || e?.name || 'ERR').slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '?');
+      console.warn(`[automations-store] 检测自动化存储文件失败 (${path.basename(filePath)}:${code})`);
+    }
+    return null;
+  }
+}
+
+async function readJsonQuietlyCapped(filePath) {
+  try {
+    const text = await readRegularFileCapped(filePath, MAX_STORE_BYTES);
+    const clean = text.replace(/^\uFEFF/, '').trim();
+    if (!clean) return null;
+    const parsed = JSON.parse(clean);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch (e) {
+    if (e?.code !== 'ENOENT') {
+      const code = String(e?.code || e?.name || 'ERR').slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '?');
+      console.warn(`[automations-store] 只读解析自动化存储失败 (${path.basename(filePath)}:${code})`);
+    }
+    return null;
+  }
+}
+
+export async function getKnownAutomationSessionIds() {
+  const tPath = tasksFilePath();
+  const rPath = runsFilePath();
+  const [tStat, rStat] = await Promise.all([statRegularStoreFile(tPath), statRegularStoreFile(rPath)]);
+  if (!tStat && !rStat) {
+    knownAutoSessionsCache = null;
+    return new Set();
+  }
+  const cacheKey = `${tPath}|${tStat ? `${tStat.mtimeMs}:${tStat.size}` : 'none'}|${rPath}|${rStat ? `${rStat.mtimeMs}:${rStat.size}` : 'none'}`;
+  if (knownAutoSessionsCache && knownAutoSessionsCache.key === cacheKey) {
+    return knownAutoSessionsCache.ids;
+  }
+  const [tObj, rObj] = await Promise.all([
+    tStat ? readJsonQuietlyCapped(tPath) : Promise.resolve(null),
+    rStat ? readJsonQuietlyCapped(rPath) : Promise.resolve(null),
+  ]);
+  const ids = new Set();
+  if (Array.isArray(tObj?.tasks)) {
+    for (const t of tObj.tasks) {
+      if (t && typeof t === 'object' && typeof t.lastSessionId === 'string' && t.lastSessionId && t.lastSessionDeleted !== true) {
+        ids.add(t.lastSessionId.toLowerCase());
+      }
+    }
+  }
+  if (Array.isArray(rObj?.runs)) {
+    for (const r of rObj.runs) {
+      if (r && typeof r === 'object' && typeof r.sessionId === 'string' && r.sessionId && r.sessionDeleted !== true) {
+        ids.add(r.sessionId.toLowerCase());
+      }
+    }
+  }
+  knownAutoSessionsCache = { key: cacheKey, ids };
+  return ids;
+}
+
+/**
+ * r302: 会话被用户永久删除时，同步在已存在的自动化存储中标记该会话已删（零建文件、不破坏 reuse 的 deleted_recreated 语义），
+ * 防止同 UUID 后续被普通人工会话复用时误判为 isAutomation=true。
+ */
+export async function forgetDeletedAutomationSession(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return;
+  const needle = sessionId.toLowerCase();
+  const [tStat, rStat] = await Promise.all([
+    statRegularStoreFile(tasksFilePath()),
+    statRegularStoreFile(runsFilePath()),
+  ]);
+  if (!tStat && !rStat) return;
+  let touched = false;
+  if (tStat) {
+    await mutateTasksState((state) => {
+      let changed = false;
+      for (const t of state.tasks) {
+        if (t && typeof t.lastSessionId === 'string' && t.lastSessionId.toLowerCase() === needle && t.lastSessionDeleted !== true) {
+          t.lastSessionDeleted = true;
+          changed = true;
+        }
+      }
+      if (changed) touched = true;
+      return { changed };
+    });
+  }
+  if (rStat) {
+    await mutateRunsState((state) => {
+      let changed = false;
+      for (const r of state.runs) {
+        if (r && typeof r.sessionId === 'string' && r.sessionId.toLowerCase() === needle && r.sessionDeleted !== true) {
+          r.sessionDeleted = true;
+          changed = true;
+        }
+      }
+      if (changed) touched = true;
+      return { changed };
+    });
+  }
+  if (touched) knownAutoSessionsCache = null;
+}
+
 export function makePromptPreview(prompt) {
   const single = String(prompt ?? '').replace(/\s+/g, ' ').trim();
   const chars = [...single];

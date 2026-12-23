@@ -5,7 +5,12 @@ import { join, dirname, basename } from 'path';
 import { homedir } from 'os';
 import { renameSession } from '@anthropic-ai/claude-agent-sdk';
 import { broadcast, broadcastSessionFileChange } from '../broadcast.js';
-import { findSessionFile, isSessionIdShape } from '../services/session-reader.js';
+import {
+  findSessionFile,
+  isSessionIdShape,
+  locatePinnedSessionFile,
+  resolvePinnedSessionItems,
+} from '../services/session-reader.js';
 import { applySessionSyncPut, normalizeSessionSync, SYNC_KINDS } from '../session-sync.js';
 import { ensureBackup } from '../utils/guarded-json.js';
 import { parsePrefsJson } from '../utils/prefs-json.js';
@@ -354,9 +359,24 @@ export async function removeSessionFromPrefs(sessionId) {
     }
     let pinnedChanged = false;
     const p = prefs.pinned;
-    if (p && Array.isArray(p.sessions) && p.sessions.includes(sessionId)) {
-      p.sessions = p.sessions.filter((id) => id !== sessionId);
-      pinnedChanged = true;
+    if (p && typeof p === 'object' && !Array.isArray(p)) {
+      const needle = sessionId.toLowerCase();
+      if (Array.isArray(p.sessions)) {
+        const filtered = p.sessions.filter((id) => typeof id !== 'string' || id.toLowerCase() !== needle);
+        if (filtered.length !== p.sessions.length) {
+          p.sessions = filtered;
+          pinnedChanged = true;
+        }
+      }
+      if (p.sessionProjects && typeof p.sessionProjects === 'object' && !Array.isArray(p.sessionProjects)) {
+        const matchedKeys = Object.keys(p.sessionProjects).filter((k) => k.toLowerCase() === needle);
+        if (matchedKeys.length > 0) {
+          const cleanMap = normalizeSessionProjects(p.sessionProjects, new Set(Array.isArray(p.sessions) ? p.sessions : []));
+          for (const k of matchedKeys) delete cleanMap[k];
+          p.sessionProjects = cleanMap;
+          pinnedChanged = true;
+        }
+      }
     }
     // 审计批A2:会话级同步偏好(权限档/模型 pin/力度 pin)随会话删除一并 GC。
     let syncChanged = false;
@@ -379,6 +399,7 @@ export async function removeSessionFromPrefs(sessionId) {
     }
     if (!changed.context1m && !changed.autoTitles && !changed.customTitles && !pinnedChanged && !syncChanged && !xsInboundChanged) return;
     await savePrefs(prefs);
+    if (pinnedChanged) pinnedRevision += 1;
     // r10-11:pinned 也有广播类型了,GC 掉被删会话的置顶时同步各端。
     if (pinnedChanged) {
       broadcast({
@@ -857,34 +878,153 @@ router.put('/prefs/display-name', async (req, res) => {
   }
 });
 
+// r302: 置顶与侧栏视图偏好的安全校验常数、显式栈迭代原型污染检测与 singleflight 版本计数
+export const MAX_PINNED_PROJECTS = 100;
+export const MAX_PINNED_SESSIONS = 100;
+export const MAX_PROJECT_HASH_LEN = 256;
+export const MAX_SIDEBAR_PROJECT_ORDER = 1000;
+export const MAX_POLLUTION_CHECK_DEPTH = 32;
+export const MAX_POLLUTION_CHECK_NODES = 10000;
+
+const PREFS_POISON_KEYS = Object.freeze(['__proto__', 'constructor', 'prototype']);
+const PREFS_POISON_KEY_SET = new Set(PREFS_POISON_KEYS);
+
+function hasControlChar(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return false;
+}
+
+export function hasPrototypePollution(
+  value,
+  { maxDepth = MAX_POLLUTION_CHECK_DEPTH, maxNodes = MAX_POLLUTION_CHECK_NODES } = {},
+) {
+  if (!value || typeof value !== 'object') return false;
+  const seen = new Set();
+  const stack = [{ node: value, depth: 0 }];
+  let visited = 0;
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop();
+    if (depth > maxDepth) return true;
+    if (!node || typeof node !== 'object') continue;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    visited += 1;
+    if (visited > maxNodes) return true;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        visited += 1;
+        if (visited > maxNodes) return true;
+        const item = node[i];
+        if (typeof item === 'string' && PREFS_POISON_KEY_SET.has(item)) return true;
+        if (item && typeof item === 'object') {
+          if (depth + 1 > maxDepth) return true;
+          stack.push({ node: item, depth: depth + 1 });
+        }
+      }
+    } else {
+      for (const k of PREFS_POISON_KEYS) {
+        if (Object.hasOwn(node, k)) return true;
+      }
+      const keys = Object.keys(node);
+      for (let i = 0; i < keys.length; i += 1) {
+        visited += 1;
+        if (visited > maxNodes) return true;
+        const child = node[keys[i]];
+        if (child && typeof child === 'object') {
+          if (depth + 1 > maxDepth) return true;
+          stack.push({ node: child, depth: depth + 1 });
+        }
+      }
+    }
+  }
+  return false;
+}
+
+export function isValidProjectHash(val) {
+  if (typeof val !== 'string' || val.length < 1 || val.length > MAX_PROJECT_HASH_LEN) return false;
+  if (val === '.' || PREFS_POISON_KEY_SET.has(val)) return false;
+  if (val.includes('/') || val.includes('\\') || val.includes('..') || val.includes(':') || hasControlChar(val)) return false;
+  return true;
+}
+
+export function normalizeSessionProjects(raw, validSessionsSet = null) {
+  const out = Object.create(null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const sid of Object.keys(raw)) {
+    if (!Object.hasOwn(raw, sid)) continue;
+    if (PREFS_POISON_KEY_SET.has(sid) || !isSessionIdShape(sid)) continue;
+    if (validSessionsSet && !validSessionsSet.has(sid)) continue;
+    const hash = raw[sid];
+    if (!isValidProjectHash(hash)) continue;
+    out[sid] = hash;
+  }
+  return out;
+}
+
+let pinnedRevision = 0;
+const pinnedMetaInFlight = new Map();
+export function getPinnedRevision() {
+  return pinnedRevision;
+}
+
 // r13-②:侧栏分组/排序视图偏好(多端共享;展开态刻意留 localStorage per-device)。
-// { groupMode:'project'|'single', sortMode:'recent'|'manual', projectOrder:string[] }
+// { groupMode:'project'|'single', sortMode:'recent'|'manual', projectOrder:string[], showAutomationSessions:boolean }
 const GROUP_MODES = ['project', 'single'];
 const SORT_MODES = ['recent', 'manual'];
-function normalizeSidebarView(v) {
-  const o = (v && typeof v === 'object') ? v : {};
+export function normalizeSidebarView(v) {
+  const o = (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
   return {
     groupMode: GROUP_MODES.includes(o.groupMode) ? o.groupMode : 'project',
     sortMode: SORT_MODES.includes(o.sortMode) ? o.sortMode : 'recent',
-    projectOrder: Array.isArray(o.projectOrder) ? o.projectOrder.filter((h) => typeof h === 'string' && h) : [],
+    projectOrder: Array.isArray(o.projectOrder)
+      ? o.projectOrder.filter((h) => isValidProjectHash(h)).slice(0, MAX_SIDEBAR_PROJECT_ORDER)
+      : [],
+    showAutomationSessions: typeof o.showAutomationSessions === 'boolean' ? o.showAutomationSessions : true,
   };
 }
 router.get('/prefs/sidebar-view', async (_req, res) => {
-  const prefs = await loadPrefs();
-  res.json(normalizeSidebarView(prefs.sidebarView));
+  try {
+    const prefs = await loadPrefs();
+    res.json(normalizeSidebarView(prefs.sidebarView));
+  } catch (e) {
+    console.warn(`[prefs] 读取侧栏视图偏好失败(${String(e?.code || e?.name || 'ERR').slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '?')})`);
+    res.status(500).json({ error: '读取侧栏视图偏好失败，请重试' });
+  }
 });
 // PUT:部分字段合并(只传要改的键);幂等,广播全量。
 router.put('/prefs/sidebar-view', async (req, res) => {
-  const patch = req.body || {};
-  if (patch.groupMode != null && !GROUP_MODES.includes(patch.groupMode)) return res.status(400).json({ error: 'groupMode 必须是 project/single' });
-  if (patch.sortMode != null && !SORT_MODES.includes(patch.sortMode)) return res.status(400).json({ error: 'sortMode 必须是 recent/manual' });
-  if (patch.projectOrder != null && !(Array.isArray(patch.projectOrder) && patch.projectOrder.every((h) => typeof h === 'string'))) {
-    return res.status(400).json({ error: 'projectOrder 必须是字符串数组' });
-  }
   try {
+    const patch = req.body;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch) || hasPrototypePollution(patch)) {
+      return res.status(400).json({ error: '请求体必须为合法 JSON 对象' });
+    }
+    if (patch.groupMode != null && !GROUP_MODES.includes(patch.groupMode)) return res.status(400).json({ error: 'groupMode 必须是 project/single' });
+    if (patch.sortMode != null && !SORT_MODES.includes(patch.sortMode)) return res.status(400).json({ error: 'sortMode 必须是 recent/manual' });
+    if (
+      patch.projectOrder != null
+      && !(
+        Array.isArray(patch.projectOrder)
+        && patch.projectOrder.length <= MAX_SIDEBAR_PROJECT_ORDER
+        && patch.projectOrder.every((h) => isValidProjectHash(h))
+      )
+    ) {
+      return res.status(400).json({ error: `projectOrder 必须是合法项目标识数组且不超过 ${MAX_SIDEBAR_PROJECT_ORDER} 项` });
+    }
+    if (Object.hasOwn(patch, 'showAutomationSessions') && patch.showAutomationSessions !== undefined && typeof patch.showAutomationSessions !== 'boolean') {
+      return res.status(400).json({ error: 'showAutomationSessions 必须是布尔值' });
+    }
     const view = await withPrefsQueue(async () => {
       const prefs = await loadPrefsForWrite();
-      const next = normalizeSidebarView({ ...normalizeSidebarView(prefs.sidebarView), ...patch });
+      const base = normalizeSidebarView(prefs.sidebarView);
+      const merged = { ...base };
+      if (patch.groupMode != null) merged.groupMode = patch.groupMode;
+      if (patch.sortMode != null) merged.sortMode = patch.sortMode;
+      if (patch.projectOrder != null) merged.projectOrder = patch.projectOrder;
+      if (typeof patch.showAutomationSessions === 'boolean') merged.showAutomationSessions = patch.showAutomationSessions;
+      const next = normalizeSidebarView(merged);
       prefs.sidebarView = next;
       await savePrefs(prefs);
       return next;
@@ -892,55 +1032,175 @@ router.put('/prefs/sidebar-view', async (req, res) => {
     broadcast({ type: 'sidebar-view', ...view });
     res.json({ ok: true, ...view });
   } catch (e) {
-    res.status(500).json({ error: '写入侧栏视图偏好失败：' + e.message });
+    console.warn(`[prefs] 写入侧栏视图偏好失败(${String(e?.code || e?.name || 'ERR').slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '?')})`);
+    res.status(500).json({ error: '写入侧栏视图偏好失败，请重试' });
   }
 });
 
 // 置顶(pin):项目 + 会话各一份 id 列表,服务端共享(同 hidden-projects 跨设备一致)。
 // 按 kind 单键合并,避免「置顶项目」的 PUT 覆盖掉「置顶会话」列表(反之亦然)。
-router.get('/prefs/pinned', async (_req, res) => {
-  const prefs = await loadPrefs();
-  const p = (prefs.pinned && typeof prefs.pinned === 'object') ? prefs.pinned : {};
-  res.json({
-    projects: Array.isArray(p.projects) ? p.projects : [],
-    sessions: Array.isArray(p.sessions) ? p.sessions : [],
-  });
+router.get('/prefs/pinned', async (req, res) => {
+  try {
+    if (req.query?.includeMeta !== '1') {
+      const prefs = await loadPrefs();
+      const p = (prefs.pinned && typeof prefs.pinned === 'object' && !Array.isArray(prefs.pinned)) ? prefs.pinned : {};
+      return res.json({
+        projects: Array.isArray(p.projects) ? p.projects.filter((x) => isValidProjectHash(x)) : [],
+        sessions: Array.isArray(p.sessions) ? p.sessions.filter((x) => typeof x === 'string' && isSessionIdShape(x)) : [],
+      });
+    }
+
+    const rawProjectHash = req.query?.projectHash;
+    let targetHash = '';
+    if (rawProjectHash !== undefined && rawProjectHash !== '') {
+      if (typeof rawProjectHash !== 'string' || !isValidProjectHash(rawProjectHash)) {
+        return res.status(400).json({ error: 'projectHash 参数不合法' });
+      }
+      targetHash = rawProjectHash;
+    }
+
+    // r302: 在 loadPrefs() 之前同步读取 pinnedRevision 并占位 singleflight，确保写盘自增版本号后立即可见最新快照。
+    const rev = pinnedRevision;
+    const sfKey = `${rev}:${targetHash || '*'}`;
+    let inflight = pinnedMetaInFlight.get(sfKey);
+    if (!inflight) {
+      inflight = (async () => {
+        const prefs = await loadPrefs();
+        const p = (prefs.pinned && typeof prefs.pinned === 'object' && !Array.isArray(prefs.pinned)) ? prefs.pinned : {};
+        const projects = Array.isArray(p.projects) ? p.projects.filter((x) => isValidProjectHash(x)) : [];
+        const sessions = Array.isArray(p.sessions) ? p.sessions.filter((x) => typeof x === 'string' && isSessionIdShape(x)) : [];
+        const sessionProjects = normalizeSessionProjects(p.sessionProjects, new Set(sessions));
+        const sessionItems = await resolvePinnedSessionItems(sessions, sessionProjects, {
+          projectHash: targetHash,
+          limit: MAX_PINNED_SESSIONS,
+        });
+        return { projects, sessions, sessionItems };
+      })().finally(() => {
+        if (pinnedMetaInFlight.get(sfKey) === inflight) pinnedMetaInFlight.delete(sfKey);
+      });
+      pinnedMetaInFlight.set(sfKey, inflight);
+    }
+    const payload = await inflight;
+    return res.json(payload);
+  } catch (e) {
+    console.warn(`[prefs] 读取置顶会话信息失败(${String(e?.code || e?.name || 'ERR').slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '?')})`);
+    return res.status(500).json({ error: '读取置顶会话信息失败' });
+  }
 });
 
-// PUT /api/prefs/pinned { kind:'project'|'session', id, pinned:bool }
+// PUT /api/prefs/pinned { kind:'project'|'session', id, pinned:bool, projectHash?:string }
 router.put('/prefs/pinned', async (req, res) => {
-  const { kind, id, pinned } = req.body || {};
-  if (!['project', 'session'].includes(kind) || typeof id !== 'string' || !id) {
-    return res.status(400).json({ error: 'kind 必须是 project/session,id 必须非空字符串' });
-  }
   try {
-    const p = await withPrefsQueue(async () => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || hasPrototypePollution(body)) {
+      return res.status(400).json({ error: '请求体必须为合法 JSON 对象' });
+    }
+    const { kind, id, pinned, projectHash } = body;
+    if (kind !== 'project' && kind !== 'session') {
+      return res.status(400).json({ error: 'kind 必须是 project 或 session' });
+    }
+    if (typeof pinned !== 'boolean') {
+      return res.status(400).json({ error: 'pinned 必须是布尔值' });
+    }
+    if (kind === 'project') {
+      if (!isValidProjectHash(id)) {
+        return res.status(400).json({ error: '项目 id 格式不合法' });
+      }
+      if (projectHash !== undefined) {
+        return res.status(400).json({ error: '置顶工作区不允许携带 projectHash 参数' });
+      }
+    } else {
+      if (typeof id !== 'string' || !isSessionIdShape(id)) {
+        return res.status(400).json({ error: '会话 id 必须为标准 UUID 格式' });
+      }
+      if (projectHash !== undefined && !isValidProjectHash(projectHash)) {
+        return res.status(400).json({ error: 'projectHash 参数不合法' });
+      }
+    }
+
+    const result = await withPrefsQueue(async () => {
       const prefs = await loadPrefsForWrite();
-      const cur = (prefs.pinned && typeof prefs.pinned === 'object') ? prefs.pinned : {};
-      const key = kind === 'project' ? 'projects' : 'sessions';
-      const list = new Set(Array.isArray(cur[key]) ? cur[key] : []);
-      if (pinned) list.add(id); else list.delete(id);
-      cur[key] = [...list];
-      prefs.pinned = cur;
+      const rawCur = (prefs.pinned && typeof prefs.pinned === 'object' && !Array.isArray(prefs.pinned)) ? prefs.pinned : {};
+      const curProjects = Array.isArray(rawCur.projects) ? rawCur.projects.filter((x) => isValidProjectHash(x)) : [];
+      const curSessions = Array.isArray(rawCur.sessions) ? rawCur.sessions.filter((x) => typeof x === 'string' && isSessionIdShape(x)) : [];
+      const sessionProjects = normalizeSessionProjects(rawCur.sessionProjects, new Set(curSessions));
+
+      if (kind === 'project') {
+        const set = new Set(curProjects);
+        if (pinned && !set.has(id) && set.size >= MAX_PINNED_PROJECTS) {
+          return { limitExceeded: true };
+        }
+        if (pinned) set.add(id); else set.delete(id);
+        prefs.pinned = {
+          projects: [...set],
+          sessions: curSessions,
+          sessionProjects,
+        };
+      } else {
+        const set = new Set(curSessions);
+        const projectsDir = join(homedir(), '.claude', 'projects');
+        if (pinned && !set.has(id) && set.size >= MAX_PINNED_SESSIONS) {
+          const sharedDirs = { loaded: false, dirs: [], denied: false };
+          for (const existingSid of [...set]) {
+            const hinted = Object.hasOwn(sessionProjects, existingSid) ? sessionProjects[existingSid] : '';
+            const loc = await locatePinnedSessionFile(existingSid, hinted, projectsDir, sharedDirs);
+            if (loc.status === 'missing') {
+              set.delete(existingSid);
+              delete sessionProjects[existingSid];
+            }
+          }
+          if (set.size >= MAX_PINNED_SESSIONS) {
+            return { limitExceeded: true };
+          }
+        }
+        if (pinned) {
+          set.add(id);
+          if (projectHash !== undefined) {
+            sessionProjects[id] = projectHash;
+          } else if (!Object.hasOwn(sessionProjects, id)) {
+            const loc = await locatePinnedSessionFile(id, '', projectsDir);
+            if (loc.status === 'found' && isValidProjectHash(loc.projectHash)) {
+              sessionProjects[id] = loc.projectHash;
+            }
+          }
+        } else {
+          set.delete(id);
+          delete sessionProjects[id];
+        }
+        prefs.pinned = {
+          projects: curProjects,
+          sessions: [...set],
+          sessionProjects: normalizeSessionProjects(sessionProjects, set),
+        };
+      }
+
       await savePrefs(prefs);
-      return cur;
+      pinnedRevision += 1;
+      return {
+        limitExceeded: false,
+        projects: prefs.pinned.projects,
+        sessions: prefs.pinned.sessions,
+      };
     });
-    // r10-11:补 pinned 广播(挂账清理)——常驻折叠面板不再靠重挂载拉取,
-    // 手机/桌面任一端置顶后另一端即时收敛(applyPinned 同一 reducer 入位)。
+
+    if (result.limitExceeded) {
+      return res.status(400).json({ error: '置顶数量已达上限（最多 100 项）', code: 'PINNED_LIMIT_EXCEEDED' });
+    }
     try {
       broadcast({
         type: 'pinned',
-        projects: Array.isArray(p.projects) ? p.projects : [],
-        sessions: Array.isArray(p.sessions) ? p.sessions : [],
+        projects: result.projects,
+        sessions: result.sessions,
       });
     } catch {}
     res.json({
       ok: true,
-      projects: Array.isArray(p.projects) ? p.projects : [],
-      sessions: Array.isArray(p.sessions) ? p.sessions : [],
+      projects: result.projects,
+      sessions: result.sessions,
     });
   } catch (e) {
-    res.status(500).json({ error: '写入置顶失败：' + e.message });
+    console.warn(`[prefs] 写入置顶失败(${String(e?.code || e?.name || 'ERR').slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '?')})`);
+    res.status(500).json({ error: '写入置顶失败，请重试' });
   }
 });
 
