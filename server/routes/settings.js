@@ -2762,6 +2762,27 @@ async function officialCatalogEnvelope() {
   });
 }
 
+/** 判断 URL 是否指向本机回环地址（不按端口号硬编码）。 */
+function isLoopbackBaseURL(baseURL) {
+  if (typeof baseURL !== 'string' || !baseURL.trim()) return false;
+  try {
+    const host = new URL(baseURL.trim()).hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return /127\.0\.0\.1|localhost/i.test(baseURL);
+  }
+}
+
+/** 安全读取 *-active.json 里的 providerId（文件不存在或损坏时返回 null）。 */
+async function readActiveMarkerProviderId(filePath) {
+  try {
+    const data = JSON.parse(await readFile(filePath, 'utf-8'));
+    return typeof data?.providerId === 'string' && data.providerId.trim() ? data.providerId.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 /** 按 id 找 provider 的读取目标:官方 / 某协议的上游 / 找不到。 */
 async function resolveModelCatalogTarget(id) {
   const imported = await isCCSwitchImported();
@@ -2777,7 +2798,7 @@ async function resolveModelCatalogTarget(id) {
       const apiKey = env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || '';
       // 直连官方的配置(category 不是 official 但 base 指官方)也走官方分支。
       if (!baseURL || /api\.anthropic\.com/.test(baseURL)) return { kind: 'official' };
-      if (/127\.0\.0\.1|localhost/.test(baseURL)) return { kind: 'proxy' };
+      if (isLoopbackBaseURL(baseURL)) return { kind: 'proxy' };
       return { kind: 'upstream', protocol: 'anthropic', baseURL, apiKey };
     } catch { return { kind: 'proxy' }; }
   }
@@ -2795,6 +2816,31 @@ async function resolveModelCatalogTarget(id) {
   return null;
 }
 
+/**
+ * r304: settings.json 的 ANTHROPIC_BASE_URL 指向本机回环代理时，反查当前活跃 provider
+ * 的真实上游（先 active-provider.json，再兜底 openai-active.json / anthropic-active.json）。
+ * 只有反查到真实上游（kind === 'upstream'）才放行，孤立未知回环地址仍回落 proxy。
+ */
+async function resolveLoopbackActiveTarget() {
+  const candidates = [];
+  const activeId = await readActiveProviderId();
+  if (activeId) candidates.push(activeId);
+  for (const markerPath of [OPENAI_ACTIVE_PATH, ANTHROPIC_ACTIVE_PATH]) {
+    const pid = await readActiveMarkerProviderId(markerPath);
+    if (pid) candidates.push(pid);
+  }
+  const tried = new Set();
+  for (const candidateId of candidates) {
+    if (tried.has(candidateId)) continue;
+    tried.add(candidateId);
+    const resolved = await resolveModelCatalogTarget(candidateId);
+    if (resolved && resolved.kind === 'upstream') {
+      return { target: resolved, activeId: candidateId };
+    }
+  }
+  return { target: { kind: 'proxy' }, activeId: null };
+}
+
 router.post('/provider/fetch-models', async (req, res) => {
   try {
     const body = req.body || {};
@@ -2807,6 +2853,7 @@ router.post('/provider/fetch-models', async (req, res) => {
     }
 
     let target = null;
+    let resolvedActiveId = id;
     let env = {};
     if (id) {
       target = await resolveModelCatalogTarget(id);
@@ -2815,8 +2862,13 @@ router.post('/provider/fetch-models', async (req, res) => {
       try { env = (JSON.parse(await readFile(SETTINGS_PATH, 'utf-8')).env) || {}; } catch {}
       const base = env.ANTHROPIC_BASE_URL || '';
       if (!base) target = { kind: 'official' };
-      else if (base.includes('127.0.0.1')) target = { kind: 'proxy' };
-      else target = { kind: 'upstream', protocol: 'anthropic', baseURL: base, apiKey: env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || '' };
+      else if (isLoopbackBaseURL(base)) {
+        const resolved = await resolveLoopbackActiveTarget();
+        target = resolved.target;
+        resolvedActiveId = resolved.activeId || '';
+      } else {
+        target = { kind: 'upstream', protocol: 'anthropic', baseURL: base, apiKey: env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || '' };
+      }
     }
 
     if (target.kind === 'official') return res.json(await officialCatalogEnvelope());
@@ -2844,7 +2896,7 @@ router.post('/provider/fetch-models', async (req, res) => {
       }));
     }
     if (probed.windows) {
-      if (id) persistModelWindows(id, probed.windows);
+      if (resolvedActiveId) persistModelWindows(resolvedActiveId, probed.windows);
       else {
         // 当前激活 provider(env base 直连)也持久化窗口:id 从 active-provider.json 反查。
         try {

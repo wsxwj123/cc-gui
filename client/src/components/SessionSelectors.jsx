@@ -564,15 +564,6 @@ export function loadModelCatalog(force = false) {
         useStore.setState({ defaultEffort: data.defaultEffort || '' });
       } catch {}
       _emitModelCatalog();
-      if (prov && !useStore.getState().fetchedByProvider[prov]) {
-        fetch('/api/provider/fetch-models', { method: 'POST' })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((d) => {
-            if (seq !== _modelCatalogSeq || !d) return;
-            useStore.getState().setFetchedModels(prov, Array.isArray(d.models) ? d.models : []);
-          })
-          .catch(() => {});
-      }
     }).catch(() => {});
 
     const pProv = Promise.all([
@@ -595,6 +586,23 @@ export function loadModelCatalog(force = false) {
     if (seq === _modelCatalogSeq && modelOk && provOk) {
       _modelCatalogState.loaded = true;
     }
+    if (seq === _modelCatalogSeq && modelOk) {
+      const prov = _modelCatalogState.provider;
+      if (prov && !useStore.getState().fetchedByProvider[prov]) {
+        const curId = _modelCatalogState.curProv?.id;
+        fetch('/api/provider/fetch-models', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(curId ? { id: curId } : {}),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (seq !== _modelCatalogSeq || !d) return;
+            useStore.getState().setFetchedModels(prov, Array.isArray(d.models) ? d.models : []);
+          })
+          .catch(() => {});
+      }
+    }
     return _modelCatalogState;
   })().finally(() => {
     if (_modelCatalogInflight === job) _modelCatalogInflight = null;
@@ -609,6 +617,130 @@ function _ensureProviderChangeBridge() {
   window.addEventListener('cgui:provider-change', () => {
     loadModelCatalog(true);
   });
+}
+
+// r304: 桌面 ModelSelector 与手机 MobileModelPage 共用同一份模型目录订阅与拉取/写回逻辑，
+// 避免桌面/手机出现平行实现。
+export function useModelCatalog() {
+  const [catalog, setCatalog] = useState(() => ({
+    provider: _modelCatalogState.provider,
+    curProv: _modelCatalogState.curProv,
+    hasSelection: _modelCatalogState.hasSelection,
+  }));
+  useEffect(() => {
+    _ensureProviderChangeBridge();
+    const onSnap = (snap) => setCatalog(snap);
+    _modelCatalogListeners.add(onSnap);
+    setCatalog((prev) => (
+      prev.provider === _modelCatalogState.provider
+      && prev.curProv === _modelCatalogState.curProv
+      && prev.hasSelection === _modelCatalogState.hasSelection
+        ? prev
+        : {
+            provider: _modelCatalogState.provider,
+            curProv: _modelCatalogState.curProv,
+            hasSelection: _modelCatalogState.hasSelection,
+          }
+    ));
+    loadModelCatalog(false);
+    return () => {
+      _modelCatalogListeners.delete(onSnap);
+    };
+  }, []);
+  return catalog;
+}
+
+export async function fetchProviderModelCandidates({
+  curProv,
+  provider,
+  availableModels = EMPTY_ARRAY,
+  customModels = EMPTY_ARRAY,
+  fetched = EMPTY_ARRAY,
+  hasSelection = false,
+}) {
+  let prov = curProv || _modelCatalogState.curProv;
+  if (!prov) {
+    try { await loadModelCatalog(false); } catch {}
+    prov = _modelCatalogState.curProv;
+  }
+  if (!prov) {
+    try {
+      prov = resolveCurrentProvider(await fetchProviderList());
+      if (prov) _patchModelCatalog({ curProv: prov });
+    } catch {}
+  }
+  const isCustom = prov?.kind === 'custom';
+  // 预勾集必须在写入实时目录之前取:官方 / 导入项没有选择时,下拉里并入的就是上一次的实时目录,
+  // 拉完再算会把本次目录里的新模型也当成"正在显示"全部预勾。
+  const shownBefore = isCustom
+    ? (prov.models || [])
+    : [...availableModels.map((m) => m.id), ...(hasSelection ? [] : fetched), ...customModels];
+  const reqBody = prov?.id ? { id: prov.id } : {};
+  const r = await fetch('/api/provider/fetch-models', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(reqBody),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+  const models = Array.isArray(d.models) ? d.models : [];
+  // 实时目录进 store(官方 / 导入项无选择时下拉照旧并入全部);失败 / 空目录不覆盖上一次的目录。
+  const provKey = provider || _modelCatalogState.provider;
+  if (models.length && provKey) useStore.getState().setFetchedModels(provKey, models);
+  // r125:三类 provider 都走勾选弹窗(P2-1)——目录只作候选,确认的才写回。
+  const candidates = stripJunkModels(models);
+  if (!candidates.length) {
+    // P2-4 / C4:失败或空目录不弹窗,给一句含「失败」或「未返回」的原因(上游 note 原样附后)。
+    return {
+      prov,
+      candidates: [],
+      existing: [],
+      note: d.ok === false
+        ? `拉取失败：${d.note || d.error || '上游未返回模型目录'}`
+        : `未返回可用模型${d.note ? `：${d.note}` : ''}`,
+    };
+  }
+  const candidateSet = new Set(candidates);
+  const existing = isCustom ? shownBefore : [...new Set(shownBefore.filter((id) => candidateSet.has(id)))];
+  return { prov, candidates, existing, note: '' };
+}
+
+// 勾选确认(r125 以勾选为准):该 provider 的 models = 弹窗最终勾选集(勾掉的移除、新勾的
+// 加入;不在本次目录里的既有 id 原样保留,见 replaceModelLines),PUT 持久化。PUT 会同步
+// 激活 provider 的模型快照,故 provider-change 事件后重读 /api/model 即见新列表。
+// 官方 / 导入项(P2-2):选择 = 弹窗最终勾选 ∩ 本次目录,写进每 provider 模型选择存储
+// (PUT /api/provider-models/<键>);服务端 /api/model 随即只给选择 + 当前模型 + 别名。
+export async function savePickedProviderModels({ curProv, candidates = EMPTY_ARRAY, ids = EMPTY_ARRAY }) {
+  const prov = curProv || _modelCatalogState.curProv;
+  if (!prov || !ids.length) return { ok: false, skipped: true, note: '' };
+  if (prov.kind === 'custom') {
+    const nextModels = replaceModelLines(prov.models || [], candidates, ids);
+    const r = await fetch(`/api/custom-providers/${prov.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: prov.name, type: prov.type, baseURL: prov.baseURL, models: nextModels }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || '保存失败');
+    _patchModelCatalog({ curProv: { ...prov, models: nextModels } });
+    await useStore.getState().fetchModel?.();
+    window.dispatchEvent(new CustomEvent('cgui:provider-change'));
+    return { ok: true, count: nextModels.length, note: `已更新模型列表：${nextModels.length} 个` };
+  }
+  const candidateSet = new Set(candidates);
+  const selection = ids.filter((id) => candidateSet.has(id));
+  if (!selection.length) return { ok: false, skipped: true, note: '未勾选任何模型，未做修改' };
+  const r = await fetch(`/api/provider-models/${encodeURIComponent(prov.selectionKey)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ models: selection }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || '保存失败');
+  _patchModelCatalog({ hasSelection: true });
+  await useStore.getState().fetchModel?.();
+  window.dispatchEvent(new CustomEvent('cgui:provider-change'));
+  return { ok: true, count: selection.length, note: `已更新模型列表：${selection.length} 个` };
 }
 
 function formatComposerModelLabel(model) {
@@ -679,11 +811,7 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
   const setModel = (id) => useStore.getState().setModelFor(permKey, id);
   const [open, setOpen] = useState(false);
   const [customInput, setCustomInput] = useState('');
-  const [catalog, setCatalog] = useState(() => ({
-    provider: _modelCatalogState.provider,
-    curProv: _modelCatalogState.curProv,
-    hasSelection: _modelCatalogState.hasSelection,
-  }));
+  const catalog = useModelCatalog();
   const provider = catalog.provider;
   const curProv = catalog.curProv;
   const hasSelection = catalog.hasSelection;
@@ -699,31 +827,15 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
   // 打开弹窗时的初始勾选集(自定义 = 白名单全部含手填;官方 / 导入 = 打开前下拉正在显示的 ∩ 目录)。
   const [pickExisting, setPickExisting] = useState(EMPTY_ARRAY);
   const isCustomProvider = curProv?.kind === 'custom';
-  const customProv = isCustomProvider ? curProv : null;
   const doFetch = async () => {
     setFetching(true); setFetchNote('');
-    // 预勾集必须在写入实时目录之前取:官方 / 导入项没有选择时,下拉里并入的就是上一次的实时目录,
-    // 拉完再算会把本次目录里的新模型也当成"正在显示"全部预勾。
-    const shownBefore = isCustomProvider
-      ? (curProv.models || [])
-      : [...availableModels.map((m) => m.id), ...(hasSelection ? [] : fetched), ...customModels];
     try {
-      const r = await fetch('/api/provider/fetch-models', { method: 'POST' });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
-      const models = Array.isArray(d.models) ? d.models : [];
-      // 实时目录进 store(官方 / 导入项无选择时下拉照旧并入全部);失败 / 空目录不覆盖上一次的目录。
-      if (models.length) useStore.getState().setFetchedModels(provider, models);
-      // r125:三类 provider 都走勾选弹窗(P2-1)——目录只作候选,确认的才写回。
-      const candidates = stripJunkModels(models);
+      const { candidates, existing, note } = await fetchProviderModelCandidates({
+        curProv, provider, availableModels, customModels, fetched, hasSelection,
+      });
       if (!candidates.length) {
-        // P2-4 / C4:失败或空目录不弹窗,给一句含「失败」或「未返回」的原因(上游 note 原样附后)。
-        setFetchNote(d.ok === false
-          ? `拉取失败：${d.note || d.error || '上游未返回模型目录'}`
-          : `未返回可用模型${d.note ? `：${d.note}` : ''}`);
+        setFetchNote(note);
       } else {
-        const candidateSet = new Set(candidates);
-        const existing = isCustomProvider ? shownBefore : [...new Set(shownBefore.filter((id) => candidateSet.has(id)))];
         setPickExisting(existing);
         // 先关掉下层弹层再开勾选弹窗:AnchoredPopover 的内联 zIndex:9999 会压盖勾选弹窗,
         // 且它的 window 捕获 Esc 注册更早会抢跑(第一击关错层)。关掉它两个问题一起消失。
@@ -732,69 +844,14 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
     } catch (e) { setFetchNote('拉取失败：' + e.message); }
     setFetching(false);
   };
-  // 勾选确认(r125 以勾选为准):该 provider 的 models = 弹窗最终勾选集(勾掉的移除、新勾的
-  // 加入;不在本次目录里的既有 id 原样保留,见 replaceModelLines),PUT 持久化。PUT 会同步
-  // 激活 provider 的模型快照,故 provider-change 事件后本组件重读 /api/model 即见新列表。
-  // 官方 / 导入项(P2-2):选择 = 弹窗最终勾选 ∩ 本次目录,写进每 provider 模型选择存储
-  // (PUT /api/provider-models/<键>);服务端 /api/model 随即只给选择 + 当前模型 + 别名。
   const applyPick = async (ids) => {
-    const prov = curProv;
     const candidates = pickCandidates || [];
     setPickCandidates(null);
-    if (!prov || !ids.length) return;
-    if (prov.kind === 'custom') {
-      const nextModels = replaceModelLines(prov.models || [], candidates, ids);
-      try {
-        const r = await fetch(`/api/custom-providers/${prov.id}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: prov.name, type: prov.type, baseURL: prov.baseURL, models: nextModels }),
-        });
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(d.error || '保存失败');
-        _patchModelCatalog({ curProv: { ...prov, models: nextModels } });
-        setFetchNote(`已更新模型列表：${nextModels.length} 个`);
-        window.dispatchEvent(new CustomEvent('cgui:provider-change'));
-      } catch (e) { setFetchNote('保存失败：' + e.message); }
-      return;
-    }
-    const candidateSet = new Set(candidates);
-    const selection = ids.filter((id) => candidateSet.has(id));
-    if (!selection.length) { setFetchNote('未勾选任何模型，未做修改'); return; }
     try {
-      const r = await fetch(`/api/provider-models/${encodeURIComponent(prov.selectionKey)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ models: selection }),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d.error || '保存失败');
-      _patchModelCatalog({ hasSelection: true });
-      setFetchNote(`已更新模型列表：${selection.length} 个`);
-      window.dispatchEvent(new CustomEvent('cgui:provider-change'));
+      const res = await savePickedProviderModels({ curProv, candidates, ids });
+      if (res.note) setFetchNote(res.note);
     } catch (e) { setFetchNote('保存失败：' + e.message); }
   };
-
-  useEffect(() => {
-    _ensureProviderChangeBridge();
-    const onSnap = (snap) => setCatalog(snap);
-    _modelCatalogListeners.add(onSnap);
-    setCatalog((prev) => (
-      prev.provider === _modelCatalogState.provider
-      && prev.curProv === _modelCatalogState.curProv
-      && prev.hasSelection === _modelCatalogState.hasSelection
-        ? prev
-        : {
-            provider: _modelCatalogState.provider,
-            curProv: _modelCatalogState.curProv,
-            hasSelection: _modelCatalogState.hasSelection,
-          }
-    ));
-    loadModelCatalog(false);
-    return () => {
-      _modelCatalogListeners.delete(onSnap);
-    };
-  }, []);
 
   const handleCustomSubmit = () => {
     const id = customInput.trim();
