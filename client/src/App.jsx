@@ -118,7 +118,7 @@ import { ReleaseNotesModal } from './components/ReleaseNotesModal.jsx';
 import { shouldShow as shouldShowReleaseNotes, hasReleaseNotes, loadVersionNotes, fetchLastSeen, markSeen } from './utils/releaseNotes.js';
 import TurnScrubber from './components/TurnScrubber.jsx';
 import ChatWidthResizeHandles from './components/ChatWidthResizeHandles.jsx';
-import { readChatContentWidth, applyChatContentWidth } from './utils/chatWidth.js';
+import { STORAGE_KEY_CHAT_CONTENT_WIDTH, readChatContentWidth, applyChatContentWidth } from './utils/chatWidth.js';
 import { LoadingMark } from './components/LoadingBits.jsx';
 import { LiveStatusLine } from './components/LiveStatusLine.jsx';
 import { liveStatusLabel, isLiveLineHostedByGroup } from './utils/liveStatus.js';
@@ -11220,7 +11220,10 @@ ${statsScopeLabel}`;
   };
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 glass-base relative">
+    <div
+      data-cgui-single-chat={paneCount === 1 && !mobileChrome && !showAgentView ? '1' : undefined}
+      className="flex-1 flex flex-col min-h-0 glass-base relative"
+    >
       {/* ③ 背景层已升级为全局(见 App 根节点的 GlobalBackgroundLayer),此处不再各 pane
           单独渲染;pane 的 glass-base 半透明即透出全局背景。 */}
       {/* #9 子代理对话视图:覆盖在本 pane 之上,顶部面包屑可返回母会话。 */}
@@ -15216,9 +15219,15 @@ export default function App() {
     : 'Claude Code';
 
   const uiFontScale = useStore((s) => s.uiFontScale);
+  // r293: 启动恢复已由 main.jsx 首帧前完成；此处监听跨标签页 storage 变更保持同步。
   useEffect(() => {
-    const savedChatW = readChatContentWidth();
-    if (savedChatW !== null) applyChatContentWidth(savedChatW);
+    const onStorage = (e) => {
+      if (e.key !== null && e.key !== STORAGE_KEY_CHAT_CONTENT_WIDTH) return;
+      applyChatContentWidth(readChatContentWidth());
+      try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
   }, []);
   useEffect(() => {
     const z = uiFontScale || 1;

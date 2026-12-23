@@ -1761,6 +1761,10 @@ body {
    Below ~1100px it pins to 768px (the old fixed width → no change on laptops);
    past that it scales to a 1120px ceiling (long lines hurt readability). */
 html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
+/* r293: 单窗格用户自定义列宽仅作用于单窗格非移动/非子代理聊天容器，不污染多窗格、SubagentView 与移动端。 */
+[data-cgui-single-chat="1"] {
+  --content-max: var(--cgui-single-pane-content-max, clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px));
+}
 
 /* ── Scrollbars — barely there, glass-friendly ─────────────────
    Track follows --scrollbar-thumb / --scrollbar-thumb-hover so every
@@ -2070,7 +2074,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   position: absolute;
   top: 12px;
   bottom: 12px;
-  left: 6px;
+  left: 5px;
   width: 2px;
   border-radius: 9999px;
   background: color-mix(in srgb, var(--color-accent) 45%, transparent);

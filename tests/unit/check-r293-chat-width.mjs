@@ -1,16 +1,27 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   STORAGE_KEY_CHAT_CONTENT_WIDTH,
+  CSS_VAR_SINGLE_PANE_CONTENT_MAX,
   MIN_CHAT_CONTENT_WIDTH,
   MAX_CHAT_CONTENT_WIDTH,
+  DEFAULT_PANE_PAD_PX,
+  CHAT_WIDTH_HANDLE_OUTSET_PX,
+  TURN_SCRUBBER_SAFE_PX,
+  CHAT_WIDTH_DRAG_THRESHOLD_PX,
   clampChatContentWidth,
+  getMaxAllowedChatWidth,
   readChatContentWidth,
   writeChatContentWidth,
   clearChatContentWidth,
   applyChatContentWidth,
   computeResizedChatWidth,
 } from '../../client/src/utils/chatWidth.js';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 function createMemoryStorage(initial = {}) {
   const map = new Map(Object.entries(initial));
@@ -48,8 +59,13 @@ function createMockRoot() {
 
 // 1. 常量约定
 assert.equal(STORAGE_KEY_CHAT_CONTENT_WIDTH, 'cgui-chat-content-width');
+assert.equal(CSS_VAR_SINGLE_PANE_CONTENT_MAX, '--cgui-single-pane-content-max');
 assert.equal(MIN_CHAT_CONTENT_WIDTH, 480);
 assert.equal(MAX_CHAT_CONTENT_WIDTH, 1600);
+assert.equal(DEFAULT_PANE_PAD_PX, 48);
+assert.equal(CHAT_WIDTH_HANDLE_OUTSET_PX, 12);
+assert.equal(TURN_SCRUBBER_SAFE_PX, 24);
+assert.equal(CHAT_WIDTH_DRAG_THRESHOLD_PX, 3);
 
 // 2. clampChatContentWidth 边界与非法值容错
 assert.equal(clampChatContentWidth(720), 720);
@@ -127,29 +143,45 @@ assert.equal(clampChatContentWidth(true), null);
   assert.doesNotThrow(() => clearChatContentWidth(brokenStorage));
 }
 
-// 5. applyChatContentWidth 设置与清除恢复默认
+// 5. applyChatContentWidth：只操作独立变量 --cgui-single-pane-content-max，绝不直接覆写根级 --content-max
 {
   const root = createMockRoot();
   assert.equal(applyChatContentWidth(760, root), 760);
-  assert.equal(root.style.getPropertyValue('--content-max'), '760px');
+  assert.equal(root.style.getPropertyValue(CSS_VAR_SINGLE_PANE_CONTENT_MAX), '760px');
+  assert.equal(root.style.getPropertyValue('--content-max'), '', '不得污染根级 --content-max（避免波及多窗格/子代理/移动端）');
 
   assert.equal(applyChatContentWidth(300, root), MIN_CHAT_CONTENT_WIDTH);
-  assert.equal(root.style.getPropertyValue('--content-max'), '480px');
+  assert.equal(root.style.getPropertyValue(CSS_VAR_SINGLE_PANE_CONTENT_MAX), '480px');
 
   assert.equal(applyChatContentWidth(2000, root), MAX_CHAT_CONTENT_WIDTH);
-  assert.equal(root.style.getPropertyValue('--content-max'), '1600px');
+  assert.equal(root.style.getPropertyValue(CSS_VAR_SINGLE_PANE_CONTENT_MAX), '1600px');
 
   // 非法值不污染已有 CSS 变量
   assert.equal(applyChatContentWidth('invalid', root), null);
-  assert.equal(root.style.getPropertyValue('--content-max'), '1600px');
+  assert.equal(root.style.getPropertyValue(CSS_VAR_SINGLE_PANE_CONTENT_MAX), '1600px');
 
-  // 传 null 移除 inline --content-max，恢复 index.css clamp(...)
+  // 传 null 移除独立变量，恢复单窗格默认 clamp(...)
   assert.equal(applyChatContentWidth(null, root), null);
-  assert.equal(root.style.getPropertyValue('--content-max'), '');
+  assert.equal(root.style.getPropertyValue(CSS_VAR_SINGLE_PANE_CONTENT_MAX), '');
 }
 
-// 6. computeResizedChatWidth 对称拖拽与动态上下界
+// 6. getMaxAllowedChatWidth & computeResizedChatWidth：对齐 px-6(48px)、对称计算与极窄视口保护
 {
+  // 默认 panePadPx = 48（与 px-6 两侧合计一致）
+  assert.equal(getMaxAllowedChatWidth(1000), 952);
+  assert.equal(getMaxAllowedChatWidth(1000, 72), 928);
+  assert.equal(getMaxAllowedChatWidth(2400), MAX_CHAT_CONTENT_WIDTH);
+
+  // 极窄视口（可用宽度 < 480）返回 null，禁止拖拽改写覆盖大屏持久化值
+  assert.equal(getMaxAllowedChatWidth(500), null, '500 - 48 = 452 < 480 时必须禁止拖拽');
+  assert.equal(getMaxAllowedChatWidth(527), null, '527 - 48 = 479 < 480 时必须禁止拖拽');
+  assert.equal(getMaxAllowedChatWidth(528), 480, '528 - 48 = 480 刚好满足最小宽度');
+  assert.equal(
+    computeResizedChatWidth({ side: 'right', startWidth: 460, deltaPx: -20, paneWidth: 500 }),
+    null,
+    '极窄视口下 computeResizedChatWidth 必须返回 null',
+  );
+
   // 右边界向左拖 100px -> 收窄 200px
   assert.equal(
     computeResizedChatWidth({ side: 'right', startWidth: 900, deltaPx: -100, paneWidth: 1200 }),
@@ -175,10 +207,10 @@ assert.equal(clampChatContentWidth(true), null);
     computeResizedChatWidth({ side: 'right', startWidth: 600, deltaPx: -200, paneWidth: 1200 }),
     480,
   );
-  // 触及动态上限 paneWidth - 32
+  // 触及动态上限 paneWidth - 48（无 16px 死区）
   assert.equal(
     computeResizedChatWidth({ side: 'right', startWidth: 900, deltaPx: 200, paneWidth: 1000 }),
-    968,
+    952,
   );
   // 触及静态上限 1600（即便 paneWidth 极大）
   assert.equal(
@@ -190,6 +222,39 @@ assert.equal(clampChatContentWidth(true), null);
     computeResizedChatWidth({ side: 'right', startWidth: 0, deltaPx: 10, paneWidth: 1200 }),
     null,
   );
+}
+
+// 7. 源码架构守卫：独立作用域隔离、外侧定位 0px 内侵、Pointer Events + data-cgui-resizing + Escape/pointercancel + storage 同步
+{
+  const css = readFileSync(join(ROOT, 'client/src/index.css'), 'utf8');
+  const app = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
+  const handles = readFileSync(join(ROOT, 'client/src/components/ChatWidthResizeHandles.jsx'), 'utf8');
+
+  // 作用域隔离：独立 CSS 变量只在单窗格非移动非子代理聊天容器映射为 --content-max
+  assert.match(css, /\[data-cgui-single-chat="1"\]\s*\{[^}]*--content-max:\s*var\(--cgui-single-pane-content-max,/s);
+  assert.match(app, /data-cgui-single-chat=\{paneCount === 1 && !mobileChrome && !showAgentView \? '1' : undefined\}/);
+
+  // 外侧定位（0px 内侵）+ 滚动条补偿 + TurnScrubber 避让
+  assert.match(handles, /-left-\[12px\]\s+w-\[12px\]/);
+  assert.match(handles, /-right-\[12px\]\s+w-\[12px\]/);
+  assert.match(handles, /scrollEl\.offsetWidth - scrollEl\.clientWidth/);
+  assert.match(handles, /data-cgui="turn-scrubber"/);
+
+  // Pointer Events + data-cgui-resizing + pointercancel + Escape 取消 + cgui:resize-end + 还原 body 原值
+  assert.match(handles, /onPointerDown=/);
+  assert.doesNotMatch(handles, /onMouseDown=/);
+  assert.match(handles, /setAttribute\('data-cgui-resizing', '1'\)/);
+  assert.match(handles, /removeAttribute\('data-cgui-resizing'\)/);
+  assert.match(handles, /'pointercancel'/);
+  assert.match(handles, /ev\.key !== 'Escape'/);
+  assert.match(handles, /prevBodyCursor/);
+  assert.match(handles, /prevBodyUserSelect/);
+  assert.match(handles, /new Event\('cgui:resize-end'\)/);
+  assert.doesNotMatch(handles, /setProperty\('--content-max'/);
+
+  // App.jsx 跨标签页 storage 同步（不再重复启动恢复）
+  assert.match(app, /addEventListener\('storage'/);
+  assert.match(app, /STORAGE_KEY_CHAT_CONTENT_WIDTH/);
 }
 
 console.log('PASS check-r293-chat-width (all assertions ok)');

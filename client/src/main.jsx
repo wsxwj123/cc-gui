@@ -60,7 +60,7 @@ import './genui/genui-responsive.css';
     }
   } catch {}
 
-  // r293: 单窗格消息列宽首帧前同步恢复 --content-max，刷新后立即生效不闪烁。
+  // r293: 单窗格消息列宽首帧前同步恢复 --cgui-single-pane-content-max，刷新后立即生效不闪烁。
   try {
     const savedChatW = readChatContentWidth();
     if (savedChatW !== null) applyChatContentWidth(savedChatW, root);
