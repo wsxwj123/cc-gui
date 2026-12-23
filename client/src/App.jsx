@@ -724,14 +724,14 @@ function ThemeToggle() {
         <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {/* Layout C:统一走 AnchoredPopover(portal 顶层 + 视口边界钳制),不再受顶栏 overflow-hidden 裁切;
-          ignoreOutsideSelector 保住皮肤导入弹窗(createPortal 到 body)内点击与 Esc 不误关主题弹层。 */}
+          ignoreOutsideSelector 保住皮肤导入弹窗与确认弹窗(createPortal 到 body)内点击与 Esc 不误关主题弹层。 */}
       <AnchoredPopover
         anchorRef={wrapRef}
         open={open}
         onRequestClose={() => setOpen(false)}
         drop="down"
         align="right"
-        ignoreOutsideSelector="[data-cgui-skin-dialog]"
+        ignoreOutsideSelector="[data-cgui-skin-dialog], [data-cgui-confirm]"
         className="w-[300px] max-w-[calc(var(--app-w,100vw)-1.5rem)] rounded-panel border border-canvas-deep shadow-popover p-3 space-y-3 max-h-[calc(var(--app-h,100dvh)-6rem)] overflow-y-auto"
       >
         <ThemeAppearanceBody />
