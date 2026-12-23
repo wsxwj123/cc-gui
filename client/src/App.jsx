@@ -693,8 +693,9 @@ function ThemeAppearanceBody() {
           </div>
           )}
 
-      {/* 界面页:聊天模式 / 加载动画 / 对话区背景 */}
+      {/* 界面页:聊天模式 / 简洁首页 / 加载动画 / 对话区背景 */}
       {tab === 'ui' && <ChatModeToggle />}
+      {tab === 'ui' && <HomeMinimalToggle />}
       {tab === 'ui' && <LoadingStylePicker />}
       {tab === 'ui' && <ChatBackgroundCard />}
 
@@ -754,6 +755,31 @@ function ChatModeToggle() {
       </div>
       <span className={`shrink-0 w-8 h-[18px] rounded-full transition-colors relative ${chatMode ? 'bg-accent' : 'bg-canvas-sunken'}`}>
         <span className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white shadow transition-all ${chatMode ? 'left-[16px]' : 'left-[2px]'}`} />
+      </span>
+    </button>
+  );
+}
+
+// 简洁首页开关:隐藏单屏首页热力图与用量概览,仅保留问候语与输入框,避免遮挡皮肤背景形象。
+function HomeMinimalToggle() {
+  const hideHomeUsage = useStore((s) => s.hideHomeUsage);
+  const setHideHomeUsage = useStore((s) => s.setHideHomeUsage);
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={hideHomeUsage}
+      data-testid="home-minimal-toggle"
+      onClick={() => setHideHomeUsage(!hideHomeUsage)}
+      className="w-full flex items-center gap-2 py-1 text-left"
+    >
+      <EyeOff size={12} className="text-ink-muted shrink-0" />
+      <div className="min-w-0 flex-1">
+        <div className="text-[11px] text-ink font-body font-medium">简洁首页</div>
+        <div className="text-[9px] text-ink-faint font-body leading-tight">隐藏首页热力图与用量概览，只保留问候语与输入框，避免遮挡皮肤背景形象</div>
+      </div>
+      <span className={`shrink-0 w-8 h-[18px] rounded-full transition-colors relative ${hideHomeUsage ? 'bg-accent' : 'bg-canvas-sunken'}`}>
+        <span className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white shadow transition-all ${hideHomeUsage ? 'left-[16px]' : 'left-[2px]'}`} />
       </span>
     </button>
   );
@@ -2369,7 +2395,8 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
   // r130:单屏才显示用量总览(BRIEF 决定 4;分屏首页逐字维持现状)。原始值选择器,引用稳定;store 变更即重渲,
   // 切分屏 ↔ 单屏时 HomeUsage 卸载 / 挂载,不需刷新。dock 单显(panes 1 但 paneCount>1)按 paneCount 算分屏。
   const paneCount = useStore((s) => s.paneCount);
-  const showUsage = paneCount === 1;
+  const hideHomeUsage = useStore((s) => s.hideHomeUsage);
+  const showUsage = paneCount === 1 && !hideHomeUsage;
   // r11-③:皮肤切换(home.icon/greeting 接管)时重渲——readHomeCustom 每次渲染重读,
   // 这里只负责触发渲染;无皮肤时 version 恒定零开销。
   useSyncExternalStore(subscribeSkin, getSkinVersion, getSkinVersion);

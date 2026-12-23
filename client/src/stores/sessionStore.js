@@ -1385,6 +1385,12 @@ export const useStore = create((set, get) => ({
     try { return localStorage.getItem('cgui-chat-mode') === '1'; } catch { return false; }
   })(),
 
+  // 简洁首页(全局,localStorage):开启后单屏首页也隐藏热力图与用量概览,仅保留
+  // 问候语与输入框,避免遮挡人物/主题皮肤背景。默认关。
+  hideHomeUsage: (() => {
+    try { return localStorage.getItem('cgui-home-hide-usage') === '1'; } catch { return false; }
+  })(),
+
   // 条带折叠 · 异常收尾记录(每会话恒 1 条时间窗,**不落盘**、不进 localStorage):
   //   roundStrip: { [sessionId]: { end: 'aborted'|'error', since: ms, until: ms } }
   // 只记"没正常收尾"的两态 —— 正常完成什么都不写(默认收起就是正常完成的表达)。
@@ -2278,6 +2284,11 @@ export const useStore = create((set, get) => ({
   setChatMode: (on) => {
     set({ chatMode: !!on });
     try { localStorage.setItem('cgui-chat-mode', on ? '1' : '0'); } catch {}
+  },
+
+  setHideHomeUsage: (on) => {
+    set({ hideHomeUsage: !!on });
+    try { localStorage.setItem('cgui-home-hide-usage', on ? '1' : '0'); } catch {}
   },
 
   // 对话区自定义背景。传 null 恢复默认;对象整体替换(引用变更触发订阅组件重渲)。
