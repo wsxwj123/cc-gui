@@ -735,3 +735,108 @@ test('PKG-4/5: Worktree 单任务 5 上限、reuse+worktree 复用不误拦、�
     httpSrv.close();
   }
 });
+
+test('8. settleRun 时序回归：先回写 tasks.json 再写 runs.json 终态并同步释放单任务锁', async () => {
+  scheduler._resetSchedulerStateForTest();
+  runner._resetRunnerStateForTest();
+  runner.installAutomationsRuntime();
+  scheduler._setSchedulerDepsForTest(null);
+
+  const raceTask = {
+    id: crypto.randomUUID(),
+    name: 'SettleRaceGuard',
+    prompt: 'race check',
+    cwd: WORK_DIR,
+    executionEnv: 'local',
+    worktreeBaseRef: null,
+    scheduleType: 'manual',
+    cronExpr: null,
+    timezone: 'UTC',
+    nextRunAt: null,
+    permissionMode: 'default',
+    model: 'r300-unit-model',
+    sessionMode: 'reuse',
+    lastSessionId: null,
+    managedWorktreePath: null,
+    managedWorktreeBranch: null,
+    timeoutMinutes: 5,
+    enabled: false,
+    lastRunAt: null,
+    lastRunId: null,
+    lastRunStatus: null,
+    lastOverlapSkippedAt: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  await store.mutateTasksState((s) => { s.tasks.push(raceTask); });
+
+  const order = [];
+  let tasksCompletedBeforeTerminalRun = null;
+
+  runner._setRunnerDepsForTest({
+    mutateTasksState: async (fn) => {
+      order.push('tasks:start');
+      await new Promise((r) => setTimeout(r, 80));
+      const res = await store.mutateTasksState(fn);
+      order.push('tasks:done');
+      return res;
+    },
+    mutateRunsState: async (fn) => {
+      const taskAlreadyWritten = order.includes('tasks:done');
+      const res = await store.mutateRunsState(fn);
+      if (res && res.status && res.status !== 'running') {
+        order.push('runs:terminal:done');
+        tasksCompletedBeforeTerminalRun = taskAlreadyWritten;
+      }
+      return res;
+    },
+  });
+
+  sdkCtl.reply = async () => 'race ok';
+
+  try {
+    const { run } = await scheduler.submitRun(raceTask, { trigger: 'manual' });
+    assert.equal(scheduler.isTaskRunning(raceTask.id), true);
+
+    // 模拟外部高频率轮询 runs.json，捕获首次观测到终态的瞬间
+    let firstObservedTerminal = null;
+    let runningAtFirstTerminal = null;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const state = await store.readRunsState();
+      const found = state.runs.find((r) => r.id === run.id);
+      if (found && found.status !== 'running') {
+        firstObservedTerminal = found;
+        runningAtFirstTerminal = scheduler.isTaskRunning(raceTask.id);
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 2));
+    }
+
+    assert.ok(firstObservedTerminal, '应观测到终态 Run');
+    assert.equal(firstObservedTerminal.status, 'succeeded');
+    assert.equal(
+      runningAtFirstTerminal,
+      false,
+      '外部首次读到终态 Run 时 isTaskRunning(taskId) 必须已为 false，不得误报 AUTO_TASK_RUNNING',
+    );
+    assert.equal(
+      tasksCompletedBeforeTerminalRun,
+      true,
+      '终态写入 runs.json 前必须已完成 tasks.json 回写',
+    );
+    const tDoneIdx = order.indexOf('tasks:done');
+    const rDoneIdx = order.indexOf('runs:terminal:done');
+    assert.ok(tDoneIdx !== -1 && rDoneIdx !== -1 && tDoneIdx < rDoneIdx, `预期 tasks:done 早于 runs:terminal:done，实际=${JSON.stringify(order)}`);
+
+    const latestTask = (await store.readTasksState()).tasks.find((t) => t.id === raceTask.id);
+    assert.equal(latestTask.lastRunId, run.id);
+    assert.equal(latestTask.lastRunStatus, 'succeeded');
+    assert.ok(latestTask.lastSessionId && latestTask.lastSessionId === firstObservedTerminal.sessionId);
+  } finally {
+    sdkCtl.reply = null;
+    runner._setRunnerDepsForTest(null);
+    scheduler._resetSchedulerStateForTest();
+    runner._resetRunnerStateForTest();
+  }
+});

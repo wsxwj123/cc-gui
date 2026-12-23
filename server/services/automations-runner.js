@@ -59,6 +59,8 @@ const defaultDeps = {
   createManagedWorktree,
   inspectWorktreeChanges,
   removeManagedWorktree,
+  mutateTasksState,
+  mutateRunsState,
   broadcast,
   now: () => Date.now(),
   hardStopFallbackMs: HARD_STOP_FALLBACK_MS,
@@ -383,32 +385,19 @@ async function settleRun(
     read: false, // 落终态自动变为未读
   };
 
-  let finalRunDto = toRunDto({ ...ctx.run, ...patch });
-  try {
-    const saved = await mutateRunsState((state) => {
-      const idx = state.runs.findIndex((r) => r.id === ctx.runId);
-      if (idx === -1) return { changed: false, result: null };
-      state.runs[idx] = { ...state.runs[idx], ...patch };
-      return { changed: true, result: toRunDto(state.runs[idx]) };
-    });
-    if (saved) finalRunDto = saved;
-  } catch (e) {
-    console.warn(`[automations-runner] 终态写入 Run 失败 (${ctx.runId}): ${e?.message || e}`);
-  }
-
-  // 防复活已删任务：仅任务未被删除时回写任务表
+  // 1. 先回写任务表元数据（防复活已删任务）；若此步后崩溃，重启恢复会自动收敛遗留 running 记录
   let taskPatchDto = null;
   if (!isTaskDeleted(ctx.taskId)) {
     try {
-      taskPatchDto = await mutateTasksState((state) => {
+      taskPatchDto = await deps.mutateTasksState((state) => {
         if (isTaskDeleted(ctx.taskId)) return { changed: false, result: null };
         const t = state.tasks.find((item) => item.id === ctx.taskId);
         if (!t) return { changed: false, result: null };
         t.lastRunAt = ctx.run.startedAt;
         t.lastRunId = ctx.runId;
         t.lastRunStatus = status;
-        if (finalRunDto.sessionId && t.cwd === ctx.task.cwd && t.executionEnv === ctx.task.executionEnv && t.sessionMode === ctx.task.sessionMode) {
-          t.lastSessionId = finalRunDto.sessionId;
+        if (patch.sessionId && t.cwd === ctx.task.cwd && t.executionEnv === ctx.task.executionEnv && t.sessionMode === ctx.task.sessionMode) {
+          t.lastSessionId = patch.sessionId;
         }
         if (finalWorktree && t.sessionMode === 'reuse' && t.executionEnv === 'worktree') {
           if (finalWorktree.status === 'retained') {
@@ -431,8 +420,23 @@ async function settleRun(
     }
   }
 
-  // 通知调度器释放并发槽与单任务锁
-  try { ctx.onSettled?.(ctx.runId, ctx.taskId, finalRunDto); } catch {}
+  // 2. 再落盘 Run 终态，并在落盘返回后的紧邻同步行（无任何 await 间隔）立即释放并发槽与单任务锁
+  let finalRunDto = toRunDto({ ...ctx.run, ...patch });
+  try {
+    const saved = await deps.mutateRunsState((state) => {
+      const idx = state.runs.findIndex((r) => r.id === ctx.runId);
+      if (idx === -1) return { changed: false, result: null };
+      state.runs[idx] = { ...state.runs[idx], ...patch };
+      return { changed: true, result: toRunDto(state.runs[idx]) };
+    });
+    if (saved) finalRunDto = saved;
+  } catch (e) {
+    console.warn(`[automations-runner] 终态写入 Run 失败 (${ctx.runId}): ${e?.message || e}`);
+  } finally {
+    try { ctx.onSettled?.(ctx.runId, ctx.taskId, finalRunDto); } catch {}
+  }
+
+  // 3. 最后异步读盘广播 WS 并通知等待者
 
   try {
     const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
