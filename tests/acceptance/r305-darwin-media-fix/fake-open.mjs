@@ -18,14 +18,23 @@ function appendAudit(entry) {
 
 function readState() {
   if (!STATE_FILE || !fs.existsSync(STATE_FILE)) {
-    return { installedApps: ['NeteaseMusic', 'com.netease.163music', 'QQMusic', 'Spotify', 'Music'] };
+    return {
+      installedApps: [
+        'NeteaseMusic', 'com.netease.163music',
+        'QQMusic', 'com.tencent.QQMusicMac',
+        'Spotify', 'com.spotify.client',
+        'Music', 'com.apple.Music',
+      ],
+    };
   }
   return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
 }
 
 const args = process.argv.slice(2);
 const state = readState();
-const installed = new Set((state.installedApps || []).map((s) => String(s).toLowerCase()));
+const installed = new Set(
+  (state.installedApps || []).map((s) => String(s).replace(/\.app$/i, '').toLowerCase()),
+);
 
 let target = '';
 for (let i = 0; i < args.length; i += 1) {
@@ -36,7 +45,7 @@ for (let i = 0; i < args.length; i += 1) {
 if (!target && args.length > 0) target = args[args.length - 1];
 
 const normTarget = target.replace(/\.app$/i, '').toLowerCase();
-const found = installed.has(normTarget) || [...installed].some((x) => normTarget.includes(x) || x.includes(normTarget));
+const found = installed.has(normTarget);
 
 appendAudit({ type: 'open_call', args, target, found });
 

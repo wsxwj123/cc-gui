@@ -226,7 +226,12 @@ async function startServer({
     hasPostEventAccess: true,
     postEventFailCode: 0,
     selfTestFail: false,
-    installedApps: ['NeteaseMusic', 'com.netease.163music', 'QQMusic', 'Spotify', 'Music'],
+    installedApps: [
+      'NeteaseMusic', 'com.netease.163music',
+      'QQMusic', 'com.tencent.QQMusicMac',
+      'Spotify', 'com.spotify.client',
+      'Music', 'com.apple.Music',
+    ],
     apps: [],
   };
   fs.writeFileSync(stateFile, JSON.stringify(baseState, null, 2));
@@ -281,7 +286,12 @@ async function startServer({
         hasPostEventAccess: true,
         postEventFailCode: 0,
         selfTestFail: false,
-        installedApps: ['NeteaseMusic', 'com.netease.163music', 'QQMusic', 'Spotify', 'Music'],
+        installedApps: [
+          'NeteaseMusic', 'com.netease.163music',
+          'QQMusic', 'com.tencent.QQMusicMac',
+          'Spotify', 'com.spotify.client',
+          'Music', 'com.apple.Music',
+        ],
         apps: [],
         ...next,
       };
@@ -358,7 +368,7 @@ function makeThirdPartyApp(id, opts = {}) {
     qqmusic: { name: 'QQMusic', displayedName: 'QQ音乐', bundleId: 'com.tencent.QQMusicMac', pid: 42002 },
     kugou: { name: 'KugouMusic', displayedName: '酷狗音乐', bundleId: 'com.kugou.mac', pid: 42003 },
     kuwo: { name: 'KuwoMusic', displayedName: '酷我音乐', bundleId: 'cn.kuwo.KuwoMusic', pid: 42004 },
-    soda: { name: 'SodaMusic', displayedName: '汽水音乐', bundleId: 'com.luna.music', pid: 42005 },
+    soda: { name: 'SodaMusic', displayedName: '汽水音乐', bundleId: 'com.soda.music', pid: 42005 },
   };
   const d = defs[id];
   const playing = Boolean(opts.playing);
