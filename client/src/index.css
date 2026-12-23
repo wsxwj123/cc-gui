@@ -2060,6 +2060,53 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   top: 2.5px;
 }
 
+/* r293: 单窗格消息流隐形左右边界拖柄，平时完全透明零噪音，悬停/拖动时浮现 2px 细竖线 */
+.cgui-chat-width-handle {
+  background: transparent;
+  touch-action: none;
+}
+.cgui-chat-width-handle::after {
+  content: '';
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: 6px;
+  width: 2px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--color-accent) 45%, transparent);
+  opacity: 0;
+  transition: opacity 140ms ease, background 140ms ease;
+  pointer-events: none;
+}
+.cgui-chat-width-handle:hover::after {
+  opacity: 1;
+}
+.cgui-chat-width-handle.dragging::after {
+  opacity: 1;
+  background: color-mix(in srgb, var(--color-accent) 72%, transparent);
+}
+.cgui-chat-width-badge {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--color-ink);
+  background: color-mix(in srgb, var(--color-canvas-warm) 90%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-accent) 35%, var(--color-canvas-deep));
+  box-shadow: var(--shadow-panel);
+  opacity: 0;
+  transition: opacity 120ms ease;
+  white-space: nowrap;
+}
+.cgui-chat-width-badge.visible {
+  opacity: 1;
+}
+
 /* r275: 留白区域独立关闭按钮安全外扩热区（放 @layer components 以不覆盖 Tailwind .absolute/.fixed） */
 @layer components {
   .cgui-hit-safe {

@@ -117,6 +117,8 @@ import { HISTORY_COST_ESTIMATE_NOTE, hasFullHistoryStats, historyStatsScopeLabel
 import { ReleaseNotesModal } from './components/ReleaseNotesModal.jsx';
 import { shouldShow as shouldShowReleaseNotes, hasReleaseNotes, loadVersionNotes, fetchLastSeen, markSeen } from './utils/releaseNotes.js';
 import TurnScrubber from './components/TurnScrubber.jsx';
+import ChatWidthResizeHandles from './components/ChatWidthResizeHandles.jsx';
+import { readChatContentWidth, applyChatContentWidth } from './utils/chatWidth.js';
 import { LoadingMark } from './components/LoadingBits.jsx';
 import { LiveStatusLine } from './components/LiveStatusLine.jsx';
 import { liveStatusLabel, isLiveLineHostedByGroup } from './utils/liveStatus.js';
@@ -11545,6 +11547,9 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
           拿不到能力 = 按钮全只读且"点了没反应、无报错"。Provider 不产生 DOM 节点。 */}
       <GenuiActionProvider value={genuiAction}>
       <div className="flex-1 min-h-0 relative">
+      {paneCount === 1 && !mobileChrome && !showAgentView && (
+        <ChatWidthResizeHandles scrollContainerRef={containerRef} />
+      )}
       {/* data-chat-scroll:气泡用 closest() 找到"自己所在窗格的滚动容器"(分屏时每个窗格
           一个,不能拿 window),据其可视高度决定长回复要不要补底部复制按钮。 */}
       <div
@@ -15211,6 +15216,10 @@ export default function App() {
     : 'Claude Code';
 
   const uiFontScale = useStore((s) => s.uiFontScale);
+  useEffect(() => {
+    const savedChatW = readChatContentWidth();
+    if (savedChatW !== null) applyChatContentWidth(savedChatW);
+  }, []);
   useEffect(() => {
     const z = uiFontScale || 1;
     const html = document.documentElement;
