@@ -360,15 +360,22 @@ export async function removeSessionFromPrefs(sessionId) {
     let pinnedChanged = false;
     const p = prefs.pinned;
     if (p && typeof p === 'object' && !Array.isArray(p)) {
-      if (Array.isArray(p.sessions) && p.sessions.includes(sessionId)) {
-        p.sessions = p.sessions.filter((id) => id !== sessionId);
-        pinnedChanged = true;
+      const needle = sessionId.toLowerCase();
+      if (Array.isArray(p.sessions)) {
+        const filtered = p.sessions.filter((id) => typeof id !== 'string' || id.toLowerCase() !== needle);
+        if (filtered.length !== p.sessions.length) {
+          p.sessions = filtered;
+          pinnedChanged = true;
+        }
       }
-      if (p.sessionProjects && typeof p.sessionProjects === 'object' && !Array.isArray(p.sessionProjects) && Object.hasOwn(p.sessionProjects, sessionId)) {
-        const cleanMap = normalizeSessionProjects(p.sessionProjects, new Set(Array.isArray(p.sessions) ? p.sessions : []));
-        delete cleanMap[sessionId];
-        p.sessionProjects = cleanMap;
-        pinnedChanged = true;
+      if (p.sessionProjects && typeof p.sessionProjects === 'object' && !Array.isArray(p.sessionProjects)) {
+        const matchedKeys = Object.keys(p.sessionProjects).filter((k) => k.toLowerCase() === needle);
+        if (matchedKeys.length > 0) {
+          const cleanMap = normalizeSessionProjects(p.sessionProjects, new Set(Array.isArray(p.sessions) ? p.sessions : []));
+          for (const k of matchedKeys) delete cleanMap[k];
+          p.sessionProjects = cleanMap;
+          pinnedChanged = true;
+        }
       }
     }
     // 审计批A2:会话级同步偏好(权限档/模型 pin/力度 pin)随会话删除一并 GC。
@@ -1038,8 +1045,8 @@ router.get('/prefs/pinned', async (req, res) => {
       const prefs = await loadPrefs();
       const p = (prefs.pinned && typeof prefs.pinned === 'object' && !Array.isArray(prefs.pinned)) ? prefs.pinned : {};
       return res.json({
-        projects: Array.isArray(p.projects) ? p.projects.filter((x) => typeof x === 'string') : [],
-        sessions: Array.isArray(p.sessions) ? p.sessions.filter((x) => typeof x === 'string') : [],
+        projects: Array.isArray(p.projects) ? p.projects.filter((x) => isValidProjectHash(x)) : [],
+        sessions: Array.isArray(p.sessions) ? p.sessions.filter((x) => typeof x === 'string' && isSessionIdShape(x)) : [],
       });
     }
 
@@ -1060,8 +1067,8 @@ router.get('/prefs/pinned', async (req, res) => {
       inflight = (async () => {
         const prefs = await loadPrefs();
         const p = (prefs.pinned && typeof prefs.pinned === 'object' && !Array.isArray(prefs.pinned)) ? prefs.pinned : {};
-        const projects = Array.isArray(p.projects) ? p.projects.filter((x) => typeof x === 'string') : [];
-        const sessions = Array.isArray(p.sessions) ? p.sessions.filter((x) => typeof x === 'string') : [];
+        const projects = Array.isArray(p.projects) ? p.projects.filter((x) => isValidProjectHash(x)) : [];
+        const sessions = Array.isArray(p.sessions) ? p.sessions.filter((x) => typeof x === 'string' && isSessionIdShape(x)) : [];
         const sessionProjects = normalizeSessionProjects(p.sessionProjects, new Set(sessions));
         const sessionItems = await resolvePinnedSessionItems(sessions, sessionProjects, {
           projectHash: targetHash,

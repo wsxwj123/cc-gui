@@ -405,13 +405,14 @@ export function useWebSocket() {
               useStore.getState().applyRemoteSessionSync(data);
               break;
             case 'pinned': {
-              // r10-11/r302:置顶(项目/会话)变更广播——先裁剪冗余键，对缺失元数据的新置顶会话触发轻量水合。
+              // r10-11/r302:置顶(项目/会话)变更广播——先收敛再基于收敛后的 pinnedSessions 判定是否缺失元数据。
               const st = useStore.getState();
               st.applyPinned(data);
-              const meta = useStore.getState().pinnedSessionMeta || {};
-              const needMeta = Array.isArray(data?.sessions)
-                && data.sessions.some((sid) => typeof sid === 'string' && !meta[sid]);
-              if (needMeta) void useStore.getState().hydratePinned?.({ includeMeta: true });
+              const nextSt = useStore.getState();
+              const meta = nextSt.pinnedSessionMeta || {};
+              const needMeta = Array.isArray(nextSt.pinnedSessions)
+                && nextSt.pinnedSessions.some((sid) => typeof sid === 'string' && !Object.hasOwn(meta, sid));
+              if (needMeta) void nextSt.hydratePinned?.({ includeMeta: true });
               break;
             }
             case 'skins-changed':

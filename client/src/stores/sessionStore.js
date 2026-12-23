@@ -173,14 +173,29 @@ const INITIAL_ACTIVE_TAB = (() => {
   return Number.isFinite(n) && n >= 0 ? Math.min(n, INITIAL_PANE_COUNT - 1) : 0;
 })();
 
-// r302: 置顶元数据并发水合序号（全量与按项目独立，防跨项目并发定向刷新互相吞噬）与按 ID/字段追踪的在途意向代际表
+// r302: 置顶与侧栏视图偏好串行发送队列、单调写代际及按 ID/字段追踪已确认基线与最新意向
 let pinnedFullSeq = 0;
 const pinnedProjectSeq = new Map();
 let pinOpSeq = 0;
-const inFlightSessionPinOps = new Map(); // sid -> { seq: number, desired: boolean }
-const inFlightProjectPinOps = new Map(); // hash -> { seq: number, desired: boolean }
+let pinnedWriteGen = 0;
+let pinnedWriteChain = Promise.resolve();
+function enqueuePinnedWrite(task) {
+  const run = pinnedWriteChain.then(task, task);
+  pinnedWriteChain = run.then(() => {}, () => {});
+  return run;
+}
+const inFlightSessionPinOps = new Map(); // sid -> { seq: number, desired: boolean, basePinned: boolean, baseMeta: object | null }
+const inFlightProjectPinOps = new Map(); // hash -> { seq: number, desired: boolean, basePinned: boolean, baseExpanded: boolean }
+
 let sidebarViewOpSeq = 0;
-const inFlightSidebarViewFields = new Map(); // field -> { seq: number, desired: any }
+let sidebarViewWriteGen = 0;
+let sidebarViewWriteChain = Promise.resolve();
+function enqueueSidebarViewWrite(task) {
+  const run = sidebarViewWriteChain.then(task, task);
+  sidebarViewWriteChain = run.then(() => {}, () => {});
+  return run;
+}
+const inFlightSidebarViewFields = new Map(); // field -> { seq: number, desired: any, base: any }
 const SIDEBAR_VIEW_FIELDS = ['groupMode', 'sortMode', 'projectOrder', 'showAutomationSessions'];
 let limitedPanelsGen = 0;
 
@@ -2076,10 +2091,12 @@ export const useStore = create((set, get) => ({
   // r13-②/r302:侧栏分组/排序与自动化显示偏好(prefs.sidebarView,多端共享;展开态留 localStorage)。
   sidebarView: { groupMode: 'project', sortMode: 'recent', projectOrder: [], showAutomationSessions: true },
   hydrateSidebarView: async () => {
+    const startWriteGen = sidebarViewWriteGen;
     try {
       const r = await fetch('/api/prefs/sidebar-view');
       if (!r.ok) return;
       const d = await r.json();
+      if (sidebarViewWriteGen !== startWriteGen) return;
       if (d && typeof d === 'object') {
         set({ sidebarView: reconcileSidebarViewWithInFlight(normalizeSidebarViewClient(d)) });
       }
@@ -2109,49 +2126,59 @@ export const useStore = create((set, get) => ({
     const touchedKeys = SIDEBAR_VIEW_FIELDS.filter(
       (k) => out && Object.prototype.hasOwnProperty.call(out, k) && out[k] !== undefined,
     );
-    const prevFieldValues = {};
     const seq = ++sidebarViewOpSeq;
+    sidebarViewWriteGen += 1;
     for (const k of touchedKeys) {
-      prevFieldValues[k] = curView?.[k];
-      inFlightSidebarViewFields.set(k, { seq, desired: out[k] });
+      const existing = inFlightSidebarViewFields.get(k);
+      const base = existing ? existing.base : curView?.[k];
+      inFlightSidebarViewFields.set(k, { seq, desired: out[k], base });
     }
-    set((s) => ({ sidebarView: { ...s.sidebarView, ...out } })); // 乐观,回包/广播校准
+    set((s) => ({ sidebarView: { ...s.sidebarView, ...out } })); // 乐观,串行写回包校准
     const rollbackFields = () => {
-      const toRestore = [];
+      const restoreEntries = [];
       for (const k of touchedKeys) {
-        if (inFlightSidebarViewFields.get(k)?.seq === seq) {
+        const curOp = inFlightSidebarViewFields.get(k);
+        if (curOp?.seq === seq) {
           inFlightSidebarViewFields.delete(k);
-          toRestore.push(k);
+          restoreEntries.push([k, curOp.base]);
         }
       }
-      if (toRestore.length === 0) return;
+      if (restoreEntries.length === 0) return;
       set((s) => {
         const nextView = { ...s.sidebarView };
-        for (const k of toRestore) nextView[k] = prevFieldValues[k];
+        for (const [k, baseVal] of restoreEntries) nextView[k] = baseVal;
         return { sidebarView: nextView };
       });
     };
-    try {
-      const r = await fetch('/api/prefs/sidebar-view', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(out),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (r.ok) {
-        for (const k of touchedKeys) {
-          if (inFlightSidebarViewFields.get(k)?.seq === seq) inFlightSidebarViewFields.delete(k);
+    return enqueueSidebarViewWrite(async () => {
+      try {
+        const r = await fetch('/api/prefs/sidebar-view', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(out),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (r.ok) {
+          const confirmedView = normalizeSidebarViewClient(d, get().sidebarView?.showAutomationSessions ?? true);
+          for (const k of touchedKeys) {
+            const curOp = inFlightSidebarViewFields.get(k);
+            if (!curOp) continue;
+            if (curOp.seq === seq) {
+              inFlightSidebarViewFields.delete(k);
+            } else {
+              // 前序请求已获服务端确认，推进同字段后续在途操作的确认基线
+              curOp.base = confirmedView[k];
+            }
+          }
+          const nextView = reconcileSidebarViewWithInFlight(confirmedView);
+          set({ sidebarView: nextView });
+          return { ok: true, view: nextView };
         }
-        const nextView = reconcileSidebarViewWithInFlight(
-          normalizeSidebarViewClient(d, get().sidebarView?.showAutomationSessions ?? true),
-        );
-        set({ sidebarView: nextView });
-        return { ok: true, view: nextView };
+        rollbackFields();
+        return { ok: false, error: d?.error || '写入侧栏视图偏好失败，请重试' };
+      } catch {
+        rollbackFields();
+        return { ok: false, error: '写入侧栏视图偏好失败，请重试' };
       }
-      rollbackFields();
-      return { ok: false, error: d?.error || '写入侧栏视图偏好失败，请重试' };
-    } catch {
-      rollbackFields();
-      return { ok: false, error: '写入侧栏视图偏好失败，请重试' };
-    }
+    });
   },
 
   // r302: 3 项临时会话态精选筛选（纯内存不落盘，刷新自动归位防“空列表恐慌”）
@@ -3805,13 +3832,14 @@ export const useStore = create((set, get) => ({
     const qs = includeMeta
       ? `?includeMeta=1${targetHash ? `&projectHash=${encodeURIComponent(targetHash)}` : ''}`
       : '';
+    const startWriteGen = pinnedWriteGen;
     if (!targetHash) {
       const seq = ++pinnedFullSeq;
       try {
         const r = await fetch(`/api/prefs/pinned${qs}`);
         if (!r.ok) return;
         const d = await r.json();
-        if (seq !== pinnedFullSeq) return;
+        if (seq !== pinnedFullSeq || pinnedWriteGen !== startWriteGen) return;
         const raw = reducePinned(d);
         set((s) => {
           const { pinnedProjects, pinnedSessions } = reconcilePinnedWithInFlight(raw.pinnedProjects, raw.pinnedSessions);
@@ -3859,7 +3887,7 @@ export const useStore = create((set, get) => ({
       const r = await fetch(`/api/prefs/pinned${qs}`);
       if (!r.ok) return;
       const d = await r.json();
-      if (pSeq !== pinnedProjectSeq.get(targetHash) || pinnedFullSeq > startedFullSeq) return;
+      if (pSeq !== pinnedProjectSeq.get(targetHash) || pinnedFullSeq > startedFullSeq || pinnedWriteGen !== startWriteGen) return;
       const raw = reducePinned(d);
       set((s) => {
         const { pinnedProjects, pinnedSessions } = reconcilePinnedWithInFlight(raw.pinnedProjects, raw.pinnedSessions);
@@ -3894,11 +3922,15 @@ export const useStore = create((set, get) => ({
   togglePinProject: async (hash) => {
     if (!hash) return { ok: false, error: '无效的工作区标识' };
     const snap = get();
-    const wasPinned = (snap.pinnedProjects || []).includes(hash);
-    const wasExpanded = (snap.pinnedExpandedProjects || []).includes(hash);
-    const willPin = !wasPinned;
+    const curPinned = (snap.pinnedProjects || []).includes(hash);
+    const curExpanded = (snap.pinnedExpandedProjects || []).includes(hash);
+    const existing = inFlightProjectPinOps.get(hash);
+    const basePinned = existing ? existing.basePinned : curPinned;
+    const baseExpanded = existing ? existing.baseExpanded : curExpanded;
+    const willPin = !curPinned;
     const seq = ++pinOpSeq;
-    inFlightProjectPinOps.set(hash, { seq, desired: willPin });
+    pinnedWriteGen += 1;
+    inFlightProjectPinOps.set(hash, { seq, desired: willPin, basePinned, baseExpanded });
 
     set((s) => {
       const curProjs = s.pinnedProjects || [];
@@ -3917,16 +3949,19 @@ export const useStore = create((set, get) => ({
     });
 
     const rollbackProject = () => {
-      if (inFlightProjectPinOps.get(hash)?.seq !== seq) return;
+      const curOp = inFlightProjectPinOps.get(hash);
+      if (curOp?.seq !== seq) return;
       inFlightProjectPinOps.delete(hash);
+      const restorePinned = curOp.basePinned;
+      const restoreExpanded = curOp.baseExpanded;
       set((s) => {
         const curProjs = s.pinnedProjects || [];
-        const nextProjs = wasPinned
+        const nextProjs = restorePinned
           ? (curProjs.includes(hash) ? curProjs : [...curProjs, hash])
           : curProjs.filter((h) => h !== hash);
         const curExp = s.pinnedExpandedProjects || [];
-        const nextExp = wasPinned
-          ? (wasExpanded && !curExp.includes(hash) ? [...curExp, hash] : curExp)
+        const nextExp = restorePinned
+          ? (restoreExpanded && !curExp.includes(hash) ? [...curExp, hash] : curExp)
           : curExp.filter((h) => h !== hash);
         if (nextExp !== curExp) writeLs('cgui-pinned-expanded-projects', nextExp);
         return {
@@ -3936,24 +3971,32 @@ export const useStore = create((set, get) => ({
       });
     };
 
-    try {
-      const r = await fetch('/api/prefs/pinned', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ kind: 'project', id: hash, pinned: willPin }),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) {
+    return enqueuePinnedWrite(async () => {
+      try {
+        const r = await fetch('/api/prefs/pinned', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind: 'project', id: hash, pinned: willPin }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          rollbackProject();
+          return { ok: false, error: d?.error || '置顶工作区失败，请重试', code: d?.code || null };
+        }
+        const curOp = inFlightProjectPinOps.get(hash);
+        if (curOp?.seq === seq) {
+          inFlightProjectPinOps.delete(hash);
+        } else if (curOp) {
+          curOp.basePinned = willPin;
+          if (!willPin) curOp.baseExpanded = false;
+        }
+        get().applyPinned(d);
+        return { ok: true };
+      } catch {
         rollbackProject();
-        return { ok: false, error: d?.error || '置顶工作区失败，请重试', code: d?.code || null };
+        return { ok: false, error: '置顶工作区失败，请重试', code: null };
       }
-      if (inFlightProjectPinOps.get(hash)?.seq === seq) inFlightProjectPinOps.delete(hash);
-      get().applyPinned(d);
-      return { ok: true };
-    } catch {
-      rollbackProject();
-      return { ok: false, error: '置顶工作区失败，请重试', code: null };
-    }
+    });
   },
   togglePinSession: async (sessionOrSid) => {
     const snap = get();
@@ -3961,7 +4004,9 @@ export const useStore = create((set, get) => ({
     const sid = sessionObj ? sessionObj.sessionId : (typeof sessionOrSid === 'string' ? sessionOrSid : '');
     if (!sid) return { ok: false, error: '无效的会话标识' };
     if (!sessionObj) {
-      sessionObj = snap.pinnedSessionMeta?.[sid] || null;
+      sessionObj = (snap.pinnedSessionMeta && Object.prototype.hasOwnProperty.call(snap.pinnedSessionMeta, sid))
+        ? snap.pinnedSessionMeta[sid]
+        : null;
       if (!sessionObj) {
         for (const [h, list] of Object.entries(snap.sessionsByProject || {})) {
           const hit = Array.isArray(list) ? list.find((x) => x?.sessionId === sid) : null;
@@ -3973,11 +4018,18 @@ export const useStore = create((set, get) => ({
       }
     }
     const projectHash = sessionObj?.projectHash || '';
-    const wasPinned = (snap.pinnedSessions || []).includes(sid);
-    const prevMetaEntry = snap.pinnedSessionMeta?.[sid] || null;
-    const willPin = !wasPinned;
+    const curPinned = (snap.pinnedSessions || []).includes(sid);
+    const curMetaEntry = (snap.pinnedSessionMeta && Object.prototype.hasOwnProperty.call(snap.pinnedSessionMeta, sid))
+      ? snap.pinnedSessionMeta[sid]
+      : null;
+    const existing = inFlightSessionPinOps.get(sid);
+    const basePinned = existing ? existing.basePinned : curPinned;
+    const baseMeta = existing ? existing.baseMeta : curMetaEntry;
+    const willPin = !curPinned;
+    const optimisticEntry = willPin ? toPinnedMetaEntry(sessionObj) : null;
     const seq = ++pinOpSeq;
-    inFlightSessionPinOps.set(sid, { seq, desired: willPin });
+    pinnedWriteGen += 1;
+    inFlightSessionPinOps.set(sid, { seq, desired: willPin, basePinned, baseMeta });
 
     set((s) => {
       const curSessions = s.pinnedSessions || [];
@@ -3986,8 +4038,7 @@ export const useStore = create((set, get) => ({
         : curSessions.filter((x) => x !== sid);
       const nextMeta = { ...(s.pinnedSessionMeta || {}) };
       if (willPin) {
-        const entry = toPinnedMetaEntry(sessionObj);
-        if (entry) nextMeta[sid] = entry;
+        if (optimisticEntry) nextMeta[sid] = optimisticEntry;
       } else {
         delete nextMeta[sid];
       }
@@ -3995,47 +4046,61 @@ export const useStore = create((set, get) => ({
     });
 
     const rollbackSession = () => {
-      if (inFlightSessionPinOps.get(sid)?.seq !== seq) return;
+      const curOp = inFlightSessionPinOps.get(sid);
+      if (curOp?.seq !== seq) return;
       inFlightSessionPinOps.delete(sid);
+      const restorePinned = curOp.basePinned;
+      const restoreMeta = curOp.baseMeta;
       set((s) => {
         const curSessions = s.pinnedSessions || [];
-        const nextSessions = wasPinned
+        const nextSessions = restorePinned
           ? (curSessions.includes(sid) ? curSessions : [...curSessions, sid])
           : curSessions.filter((x) => x !== sid);
         const nextMeta = { ...(s.pinnedSessionMeta || {}) };
-        if (wasPinned) {
-          if (prevMetaEntry && !nextMeta[sid]) nextMeta[sid] = prevMetaEntry;
+        if (restorePinned) {
+          if (restoreMeta && !nextMeta[sid]) nextMeta[sid] = restoreMeta;
         } else {
           delete nextMeta[sid];
         }
         return { pinnedSessions: nextSessions, pinnedSessionMeta: nextMeta };
       });
-    };
-
-    try {
-      const payload = { kind: 'session', id: sid, pinned: willPin };
-      if (willPin && projectHash) payload.projectHash = projectHash;
-      const r = await fetch('/api/prefs/pinned', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        rollbackSession();
-        return { ok: false, error: d?.error || '置顶会话失败，请重试', code: d?.code || null };
-      }
-      const isLatest = inFlightSessionPinOps.get(sid)?.seq === seq;
-      if (isLatest) inFlightSessionPinOps.delete(sid);
-      get().applyPinned(d);
-      if (isLatest && willPin && !get().pinnedSessionMeta?.[sid]) {
+      if (restorePinned && !get().pinnedSessionMeta?.[sid]) {
         void get().hydratePinned({ includeMeta: true, projectHash });
       }
-      return { ok: true };
-    } catch {
-      rollbackSession();
-      return { ok: false, error: '置顶会话失败，请重试', code: null };
-    }
+    };
+
+    return enqueuePinnedWrite(async () => {
+      try {
+        const payload = { kind: 'session', id: sid, pinned: willPin };
+        if (willPin && projectHash) payload.projectHash = projectHash;
+        const r = await fetch('/api/prefs/pinned', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          rollbackSession();
+          return { ok: false, error: d?.error || '置顶会话失败，请重试', code: d?.code || null };
+        }
+        const curOp = inFlightSessionPinOps.get(sid);
+        const isLatest = curOp?.seq === seq;
+        if (isLatest) {
+          inFlightSessionPinOps.delete(sid);
+        } else if (curOp) {
+          curOp.basePinned = willPin;
+          curOp.baseMeta = willPin ? (optimisticEntry || curOp.baseMeta) : null;
+        }
+        get().applyPinned(d);
+        if (isLatest && willPin && !get().pinnedSessionMeta?.[sid]) {
+          void get().hydratePinned({ includeMeta: true, projectHash });
+        }
+        return { ok: true };
+      } catch {
+        rollbackSession();
+        return { ok: false, error: '置顶会话失败，请重试', code: null };
+      }
+    });
   },
 
   // r26-I2(契约 C-I2):隐藏项目列表入 store —— 服务端 PUT hidden-projects 后

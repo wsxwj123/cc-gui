@@ -442,7 +442,9 @@ export function isSessionAttention(session, {
 
 function resolveSessionProjectHash(sid, { sessionsByProject = {}, pinnedSessionMeta = {}, paneSessions = [] } = {}) {
   if (!sid) return null;
-  if (pinnedSessionMeta && pinnedSessionMeta[sid]?.projectHash) return pinnedSessionMeta[sid].projectHash;
+  if (pinnedSessionMeta && Object.hasOwn(pinnedSessionMeta, sid) && pinnedSessionMeta[sid]?.projectHash) {
+    return pinnedSessionMeta[sid].projectHash;
+  }
   for (const p of paneSessions || []) {
     if (p?.sessionId === sid && p.projectHash) return p.projectHash;
   }
@@ -678,7 +680,8 @@ export function composePinnedEntries({
   const baseSessions = [];
   for (const sid of Array.isArray(pinnedSessions) ? pinnedSessions : []) {
     if (!sid) continue;
-    const item = pinnedSessionMeta?.[sid] || loadedById.get(sid);
+    const item = (pinnedSessionMeta && Object.hasOwn(pinnedSessionMeta, sid) ? pinnedSessionMeta[sid] : null)
+      || loadedById.get(sid);
     if (!item) continue;
     if (item.projectHash && hiddenSet.has(item.projectHash)) continue;
     if (!item.accessDenied) {
