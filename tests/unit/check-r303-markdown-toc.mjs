@@ -850,6 +850,44 @@ await testAsync('MarkdownRenderer: 默认 0 字节变化 + 全场景 100% 一致
       '~~~',
       '',
       '## <span>保留字面标签</span> 与 <https://example.com>',
+      '',
+      '# [Foo][Note]',
+      '',
+      '[Note]: this is plain text not a link',
+      '',
+      '[Note]: multi word heading',
+      '---',
+      '',
+      '## 合法引用 [A][ok1] [B][ok2] [C][ok3] 非法引用 [D][bad1] [E][bad2]',
+      '',
+      '[ok1]: https://a.com "my title"',
+      '[ok2]: <https://a.com/x y> (paren title)',
+      '[ok3]:',
+      '  https://a.com/next',
+      '[bad1]: https://a.com extra text',
+      '[bad2]: https://a.com/unbalanced(paren',
+      '',
+      '<span>',
+      '# in span type7',
+      '</span>',
+      '',
+      '# after span type7',
+      '',
+      '<custom-el data-x="1">',
+      '# in custom type7',
+      '</custom-el>',
+      '',
+      '# after custom type7',
+      '',
+      '普通段落',
+      '<span>',
+      '# heading after para span',
+      '',
+      '<span>inline</span> text',
+      '---',
+      '',
+      '<https://example.com>',
+      '# after autolink',
     ].join('\n');
 
     // 1. 向后兼容红线：headingIdPrefix 未传 / '' / '   ' 三者逐字节一致且无任何 id / data-toc-id
@@ -945,6 +983,76 @@ await testAsync('BUG-PKG3-02: React 19 createRoot 多次重渲染（含 headingI
     globalThis.window = prevWindow;
     renderer.cleanup();
   }
+});
+
+test('BUG-PKG3-03-R2: CommonMark §4.7 destination/title 严格校验，纯文本 [Note]: ... 不误入 refLabels 且不丢 Setext', () => {
+  const md = [
+    '# [Foo][Note]',
+    '',
+    '[Note]: this is plain text not a link',
+    '',
+    '[Note]: multi word heading',
+    '---',
+    '',
+    '## [A][ok1] [B][ok2] [C][ok3] [D][bad1] [E][bad2] [F][bad3]',
+    '',
+    '[ok1]: https://a.com "my title"',
+    "[ok2]: <https://a.com/x y> 'single title'",
+    '[ok3]:',
+    '  https://a.com/next (paren title)',
+    '[bad1]: https://a.com extra text',
+    '[bad2]: https://a.com/unbalanced(paren',
+    '[bad3]:',
+    '  not a single url',
+  ].join('\n');
+
+  const toc = extractMarkdownToc(md);
+  assert.deepEqual(
+    toc.map(({ id, level, text }) => ({ id, level, text })),
+    [
+      { id: 'foo-note', level: 1, text: '[Foo][Note]' },
+      { id: 'note-multi-word-heading', level: 2, text: '[Note]: multi word heading' },
+      { id: 'a-b-c-d-bad1-e-bad2-f-bad3', level: 2, text: 'A B C [D][bad1] [E][bad2] [F][bad3]' },
+    ],
+  );
+});
+
+test('BUG-PKG3-05-R2: CommonMark §4.6 HTML Type 7 仅在非段落上下文跳过，不中断普通段落且不误伤自动链接', () => {
+  const md = [
+    '<span>',
+    '# in span',
+    '</span>',
+    '',
+    '# after span',
+    '',
+    '<custom-el data-x="1" disabled>',
+    '## in custom',
+    '</custom-el>',
+    '',
+    '## after custom',
+    '',
+    '普通段落',
+    '<span>',
+    '# heading after para span',
+    '',
+    '<span>inline</span> text',
+    '---',
+    '',
+    '<https://example.com>',
+    '# after autolink',
+  ].join('\n');
+
+  const toc = extractMarkdownToc(md);
+  assert.deepEqual(
+    toc.map(({ id, level, text }) => ({ id, level, text })),
+    [
+      { id: 'after-span', level: 1, text: 'after span' },
+      { id: 'after-custom', level: 2, text: 'after custom' },
+      { id: 'heading-after-para-span', level: 1, text: 'heading after para span' },
+      { id: 'span-inline-span-text', level: 2, text: '<span>inline</span> text' },
+      { id: 'after-autolink', level: 1, text: 'after autolink' },
+    ],
+  );
 });
 
 console.log(`PASS check-r303-markdown-toc (${passed} cases)`);

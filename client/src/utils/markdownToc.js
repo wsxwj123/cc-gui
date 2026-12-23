@@ -615,6 +615,9 @@ const MATH_CLOSE_RE = /^[ ]{0,3}(\${2,})[ \t]*$/;
 const HTML_TYPE1_OPEN_RE = /^[ ]{0,3}<(pre|script|style|textarea)(?:[\s>]|$)/i;
 const HTML_TYPE1_CLOSE_RE = /<\/(?:pre|script|style|textarea)>/i;
 const HTML_TYPE6_OPEN_RE = /^[ ]{0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)/i;
+// CommonMark §4.6 Type 7：单行完整 open tag 或 closing tag（仅可跟行尾空白），不能中断普通段落。
+const HTML_TYPE7_OPEN_TAG_RE = /^[ ]{0,3}<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*[ \t]*\/?>[ \t]*$/;
+const HTML_TYPE7_CLOSE_TAG_RE = /^[ ]{0,3}<\/[A-Za-z][A-Za-z0-9-]*[ \t]*>[ \t]*$/;
 
 // 统一块跳过器，供引用定义收集与目录提取两遍扫描共用，确保跳过边界 100% 一致。
 function createBlockSkipper() {
@@ -623,7 +626,7 @@ function createBlockSkipper() {
   let mathLen = 0;
   let htmlMode = null; // 'type1' | 'type2' | 'type3' | 'type4' | 'type5' | 'type6'
 
-  return function consume(line) {
+  return function consume(line, inParagraph = false) {
     // 1. 已在围栏代码块内
     if (fenceLen > 0) {
       const closeMatch = line.match(FENCE_CLOSE_RE);
@@ -646,7 +649,7 @@ function createBlockSkipper() {
     // 3. 已在 HTML 块内
     if (htmlMode) {
       if (htmlMode === 'type6') {
-        // CommonMark Type 6：遇空行结束（空行本身交由调用方重置段落状态）
+        // CommonMark Type 6 / Type 7：遇空行结束（空行本身交由调用方重置段落状态）
         if (BLANK_LINE_RE.test(line)) {
           htmlMode = null;
           return false;
@@ -680,7 +683,7 @@ function createBlockSkipper() {
       return true;
     }
 
-    // 6. 开启 CommonMark HTML 块（Type 1–6 均可中断段落）
+    // 6. 开启 CommonMark HTML 块（Type 1–6 可中断段落；Type 7 仅允许在非段落上下文开启）
     if (HTML_TYPE1_OPEN_RE.test(line)) {
       if (!HTML_TYPE1_CLOSE_RE.test(line)) htmlMode = 'type1';
       return true;
@@ -702,6 +705,10 @@ function createBlockSkipper() {
       return true;
     }
     if (HTML_TYPE6_OPEN_RE.test(line)) {
+      htmlMode = 'type6';
+      return true;
+    }
+    if (!inParagraph && (HTML_TYPE7_OPEN_TAG_RE.test(line) || HTML_TYPE7_CLOSE_TAG_RE.test(line))) {
       htmlMode = 'type6';
       return true;
     }
@@ -729,18 +736,114 @@ const INDENTED_CODE_RE = /^(?: {4}|\t)/;
 const GFM_TABLE_SEP_RE = /^[ ]{0,3}\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[ \t]*)+\|?[ \t]*$/;
 const LINK_REF_DEF_LINE_RE = /^[ ]{0,3}\[((?:\\[\s\S]|[^\\\[\]\r\n])+)\]:[ \t]*(.*)$/;
 
-// 判断是否为合法 CommonMark 链接引用定义，返回归一化标签（含支持 URL 写在下一行的形式）。
+// 校验 CommonMark §4.7 link destination + 可选单个 title（"..." / '...' / (...)）+ 行尾空白。
+function isValidLinkDestinationAndTitle(raw) {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return false;
+
+  const len = s.length;
+  let i = 0;
+
+  // 1. 解析 destination：<...> 尖括号形式，或无空白/控制字符且括号平衡的单 token
+  if (s[i] === '<') {
+    i += 1;
+    let closed = false;
+    while (i < len) {
+      const ch = s[i];
+      if (ch === '\\' && i + 1 < len && ASCII_PUNCT.has(s[i + 1])) {
+        i += 2;
+        continue;
+      }
+      if (ch === '<' || ch === '\r' || ch === '\n') return false;
+      if (ch === '>') {
+        i += 1;
+        closed = true;
+        break;
+      }
+      i += 1;
+    }
+    if (!closed) return false;
+  } else {
+    let parenDepth = 0;
+    const start = i;
+    while (i < len) {
+      const ch = s[i];
+      const code = ch.charCodeAt(0);
+      if (ch === ' ' || ch === '\t') break;
+      if (code <= 0x1f || code === 0x7f) return false;
+      if (ch === '\\' && i + 1 < len && ASCII_PUNCT.has(s[i + 1])) {
+        i += 2;
+        continue;
+      }
+      if (ch === '(') {
+        parenDepth += 1;
+        if (parenDepth > 32) return false;
+      } else if (ch === ')') {
+        parenDepth -= 1;
+        if (parenDepth < 0) return false;
+      }
+      i += 1;
+    }
+    if (i === start || parenDepth !== 0) return false;
+  }
+
+  // 2. destination 后若已到行尾则直接合法
+  if (i >= len) return true;
+
+  // 3. 若有后续内容，destination 与 title 之间必须存在至少 1 个空白字符
+  if (s[i] !== ' ' && s[i] !== '\t') return false;
+  while (i < len && (s[i] === ' ' || s[i] === '\t')) i += 1;
+  if (i >= len) return true;
+
+  // 4. 校验可选单个 title（"..." / '...' / (...)），之后只允许行尾空白
+  const openDelim = s[i];
+  let closeDelim = '';
+  if (openDelim === '"' || openDelim === "'") closeDelim = openDelim;
+  else if (openDelim === '(') closeDelim = ')';
+  else return false;
+
+  i += 1;
+  let titleClosed = false;
+  while (i < len) {
+    const ch = s[i];
+    if (ch === '\\' && i + 1 < len && ASCII_PUNCT.has(s[i + 1])) {
+      i += 2;
+      continue;
+    }
+    if (openDelim === '(' && ch === '(') return false;
+    if (ch === closeDelim) {
+      i += 1;
+      titleClosed = true;
+      break;
+    }
+    i += 1;
+  }
+  if (!titleClosed) return false;
+
+  while (i < len && (s[i] === ' ' || s[i] === '\t')) i += 1;
+  return i === len;
+}
+
+// 判断是否为合法 CommonMark §4.7 链接引用定义，返回归一化标签（支持同行及下一行 destination）。
 function matchLinkRefDefinition(lines, idx) {
   const match = lines[idx].match(LINK_REF_DEF_LINE_RE);
   if (!match) return null;
   const label = normalizeRefLabel(match[1]);
   if (!label) return null;
   const rest = match[2].trim();
-  if (rest) return { label, consumedNextLine: false };
-  // 允许 URL 目标位于紧随其后的下一非空行
+  if (rest) {
+    return isValidLinkDestinationAndTitle(rest)
+      ? { label, consumedNextLine: false }
+      : null;
+  }
+  // 允许 destination 位于紧随其后的下一非空行，同样执行完整 CommonMark §4.7 校验
   if (idx + 1 < lines.length && !BLANK_LINE_RE.test(lines[idx + 1])) {
-    const nextTrimmed = lines[idx + 1].trim();
-    if (nextTrimmed && !SETEXT_UNDERLINE_RE.test(lines[idx + 1]) && !ATX_HEADING_RE.test(lines[idx + 1])) {
+    const nextLine = lines[idx + 1];
+    if (
+      !SETEXT_UNDERLINE_RE.test(nextLine)
+      && !ATX_HEADING_RE.test(nextLine)
+      && isValidLinkDestinationAndTitle(nextLine)
+    ) {
       return { label, consumedNextLine: true };
     }
   }
@@ -755,7 +858,7 @@ function collectLinkRefDefinitions(lines) {
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    if (skipBlock(line)) {
+    if (skipBlock(line, inParagraph)) {
       inParagraph = false;
       continue;
     }
@@ -790,8 +893,8 @@ function collectLinkRefDefinitions(lines) {
 
 /**
  * 提取 Markdown 顶层目录大纲（ATX H1–H4 与 Setext H1–H2，忽略 H5–H6）。
- * 完整跳过反引号/波浪线围栏代码块、块级数学 $$...$$、CommonMark HTML 块（Type 1–6）与缩进代码块。
- * 仅对文档中已定义的引用链接标签执行引用剥离，未定义的 [a][b] 原样保留。
+ * 完整跳过反引号/波浪线围栏代码块、块级数学 $$...$$、CommonMark HTML 块（Type 1–7）与缩进代码块。
+ * 仅对文档中已定义的合法链接引用标签执行引用剥离，未定义的 [a][b] 原样保留。
  * 返回 [{ id, level, text, rawLine, line }]。
  */
 export function extractMarkdownToc(markdownText) {
@@ -812,8 +915,8 @@ export function extractMarkdownToc(markdownText) {
     const line = lines[i];
     const lineNo = i + 1;
 
-    // 1. 围栏代码块 / 块级数学 $$ / HTML 块（Type 1–6）统一跳过
-    if (skipBlock(line)) {
+    // 1. 围栏代码块 / 块级数学 $$ / HTML 块（Type 1–7）统一跳过
+    if (skipBlock(line, paraLines.length > 0)) {
       paraLines = [];
       inNonParaBlock = false;
       continue;
