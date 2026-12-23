@@ -140,6 +140,13 @@ body[data-cgui-grand-line] [data-cgui="send-btn"] {
   border: 1px solid var(--gl-gold-bright);
   box-shadow: 0 2px 10px rgba(184, 41, 30, 0.36);
 }
+body[data-cgui-grand-line] [data-cgui="send-btn"]:disabled {
+  opacity: 0.42;
+  background: #8c3a32;
+  border-color: rgba(200, 141, 34, 0.45);
+  box-shadow: none;
+  cursor: not-allowed;
+}
 body[data-cgui-grand-line] [data-cgui="home-greeting"] {
   font-family: Georgia, "Songti SC", serif;
   letter-spacing: 0.03em;

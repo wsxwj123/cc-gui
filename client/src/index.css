@@ -1935,7 +1935,13 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   border-top-color: var(--cgui-brand);
 }
 
-/* r276/r277: 左侧快捷面板微悬浮卡片质感（对齐原型：10px 圆角、抬升卡片、柔边轻影与高反差激活态） */
+/* r276/r277/r299: 左侧快捷面板微悬浮卡片质感 + 祖先容器查询在极窄侧栏自动 3 列防英文标签截断 */
+[data-cgui="panel-dock"] { container-type: inline-size; }
+@container (max-width: 196px) {
+  .cgui-quick-panels-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
 .cgui-quick-tile {
   background: var(--cgui-surface-elevated);
   color: var(--color-ink-soft);
@@ -2094,7 +2100,8 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   position: absolute;
   top: 12px;
   bottom: 12px;
-  left: 5px;
+  left: 50%;
+  transform: translateX(-50%);
   width: 2px;
   border-radius: 9999px;
   background: color-mix(in srgb, var(--color-accent) 45%, transparent);
@@ -3310,6 +3317,10 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
  * .cgui-composer-tools 是查询容器(inline-size 包含只影响宽度来源,高度仍由内容撑)。
  * 窄分屏格 / 手机 / 超大字号缩窄时逐级收窄模型名 → 隐藏权限与思考强度文字 →
  * 隐藏模型文字 → 隐藏下拉小箭头并紧缩内边距,保证 240px 最小窗格零溢出。 */
+[data-cgui="composer"],
+.cgui-home-composer {
+  container: cgui-composer-shell / inline-size;
+}
 .cgui-composer-tools { container-type: inline-size; }
 @container (max-width: 460px) {
   .cgui-model-label { max-width: 82px; }
@@ -3321,12 +3332,41 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 @container (max-width: 300px) {
   .cgui-composer-tools .cgui-action-label { display: none; }
 }
+@container cgui-composer-shell (max-width: 280px) {
+  .cgui-composer-tools { gap: 2px; }
+}
 @container (max-width: 280px) {
   .cgui-model-label { display: none; }
+  .cgui-composer-tools .ctrl-caret { display: none; }
+  .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
+  .cgui-composer-tools [data-cgui="model-selector"],
+  .cgui-composer-tools [data-cgui="mode-selector"],
+  .cgui-composer-tools [data-cgui="effort-selector"] {
+    flex-shrink: 0;
+  }
+  .cgui-composer-tools [data-cgui="model-selector"] > button,
+  .cgui-composer-tools [data-cgui="mode-selector"] > button,
+  .cgui-composer-tools [data-cgui="effort-selector"] > button {
+    padding-left: 5px;
+    padding-right: 5px;
+  }
+  .cgui-composer-tools [data-cgui="attach-btn"],
+  .cgui-composer-tools [data-cgui="aside-btn"],
+  .cgui-composer-tools [data-testid="home-attachment-add"] {
+    width: 26px;
+    height: 26px;
+  }
+  .cgui-composer-tools [data-testid="project-selector"] {
+    padding-left: 6px;
+    padding-right: 6px;
+    gap: 3px;
+  }
+}
+@container cgui-composer-shell (max-width: 220px) {
+  .cgui-composer-tools { gap: 0; }
 }
 /* 极窄(最小窗格 240px → 工具行约 174px):连下拉箭头一起藏掉并收紧按钮横向内边距与间距,只留图标不溢出 */
 @container (max-width: 220px) {
-  .cgui-composer-tools { gap: 0; }
   .cgui-composer-tools .ctrl-caret { display: none; }
   .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
   .cgui-composer-tools [data-cgui="model-selector"] > button,
@@ -3342,8 +3382,8 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
     height: 26px;
   }
   .cgui-composer-tools [data-testid="project-selector"] {
-    padding-left: 6px;
-    padding-right: 6px;
+    padding-left: 5px;
+    padding-right: 5px;
     gap: 3px;
   }
 }

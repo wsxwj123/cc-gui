@@ -152,10 +152,15 @@ const EXPECTED = {
   //   左侧栏顶部工具栏新增「多选」批量删除会话切换按钮(data-testid="sidebar-batch-delete-toggle",含 disabled 态样式,共 +791 字符),
   //   sidebar 9555→10346、sidebar-collapsed 7266→8057(差值均为 +791,非多选态下会话行 0 字节变动);
   //   总开关关时不得出现 xs-* / xsession-* 守卫照旧生效。
-  'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'send-btn'], len: 5249, sha: '3ceec535d2903e18' },
-  'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'queue-btn', 'stop-btn'], len: 6051, sha: '320a06d780c82718' },
-  sidebar: { testids: ['session-actions-btn', 'sidebar-batch-delete-toggle'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 10346, sha: '30a606c75ef991f1' },
-  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8057, sha: 'b6430f2bf378c072' },
+  // r299 同步(只读渲染,三个场景 turn-text / turn-tool / tool-group 的长度与指纹逐字不变):
+  //   ① 合并 r285 侧栏滚动容器新增 `relative `(+9 字节):sidebar 10346→10355、sidebar-collapsed 8057→8066;
+  //   ② r299 修复 288px 窄分屏下输入框选择器按钮 SVG 溢出边框,为 PermissionModeSelector(+69 字节)与 EffortSelector(+60 字节)
+  //      补齐 min-w-0 / max-w-full / overflow-hidden / shrink-0 / truncate 纯样式类(共 +129 字节):
+  //      input-idle 5249→5378、input-streaming 6051→6180;testid / cgui 集合不变,总开关关时不得出现 xs-* / xsession-* 守卫照旧生效。
+  'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'send-btn'], len: 5378, sha: 'fa81beb91774aed4' },
+  'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'queue-btn', 'stop-btn'], len: 6180, sha: 'd1cd78944ea447ff' },
+  sidebar: { testids: ['session-actions-btn', 'sidebar-batch-delete-toggle'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 10355, sha: '773ff41bf35ca9e1' },
+  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8066, sha: 'e2fa5ac7427acd12' },
 };
 
 const renderer = await loadRenderer();

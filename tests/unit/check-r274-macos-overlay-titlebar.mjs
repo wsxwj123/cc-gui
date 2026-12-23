@@ -168,8 +168,8 @@ check('6. r275 Phase 2: macOS Tauri 原生全屏态动态同步 data-cgui-mac-ov
   assert.match(app, /<div\s+data-tauri-drag-region=""\s+className="flex-1 min-w-6 self-stretch"\s*\/>/, '贯通顶栏须包含明确可拖动空白区');
   assert.match(
     css,
-    /:root\[data-cgui-mac-overlay="1"\]\s+\[data-cgui="topbar"\]\s*\{[^}]*padding-left:\s*calc\(78px \/ var\(--ui-zoom,\s*1\)\);/s,
-    'index.css 须声明 :root[data-cgui-mac-overlay="1"] [data-cgui="topbar"] 左避让 calc(78px / var(--ui-zoom, 1))',
+    /:root\[data-cgui-mac-overlay="1"\]\s+\[data-cgui="topbar"\](?::not\(\[data-cgui-topbar-displaced="1"\]\))?\s*\{[^}]*padding-left:\s*calc\(78px \/ var\(--ui-zoom,\s*1\)\);/s,
+    'index.css 须声明 :root[data-cgui-mac-overlay="1"] [data-cgui="topbar"]（含 r296 非 displaced 态）左避让 calc(78px / var(--ui-zoom, 1))',
   );
 });
 
