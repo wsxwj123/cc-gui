@@ -1946,30 +1946,41 @@ test('17. 代码重要-4: Windows \\\\?\\ 长路径前缀三处统一剥离（no
   }
 });
 
-test('18. Windows 网络共享路径（UNC / //host / \\\\?\\UNC）绝不调用 realpathFn', async () => {
+test('18. Windows 网络/非盘符设备路径拦截、合法长路径正向放行与 reuse 建树即持久化', async () => {
+  const volPath = '\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\wt';
+  const globalRootPath = '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\wt';
+  const uncSlash = '//attacker/share/x';
+  const uncBack = '\\\\attacker\\share\\a';
+  const uncLong = '\\\\?\\UNC\\attacker\\share\\x';
+  const forbiddenSet = new Set([volPath, globalRootPath, uncSlash, uncBack, uncLong]);
+
   const realpathCalls = [];
   const spyRealpath = async (p) => {
-    realpathCalls.push(String(p));
-    return String(p);
+    const s = String(p);
+    realpathCalls.push(s);
+    if (s === 'D:\\WinLink\\auto-win2') return '\\\\?\\D:\\WinRepo-worktrees\\auto-win2';
+    return s;
   };
 
-  // 1. sameWorktreePath 命中任一侧 Windows 网络共享形态时必须 0 次调用 realpathFn 并返 false
-  assert.equal(
-    await wtOps.sameWorktreePath('D:\\Repo\\wt', '//attacker/share/x', { platform: 'win32', realpathFn: spyRealpath }),
-    false,
-  );
-  assert.equal(
-    await wtOps.sameWorktreePath('\\\\?\\UNC\\attacker\\share\\x', 'D:\\Repo\\wt', { platform: 'win32', realpathFn: spyRealpath }),
-    false,
-  );
-  assert.equal(
-    await wtOps.sameWorktreePath('\\\\attacker\\share\\a', 'D:\\Repo\\wt', { platform: 'win32', realpathFn: spyRealpath }),
-    false,
-  );
-  assert.equal(realpathCalls.length, 0, `sameWorktreePath 对网络路径调用了 realpathFn: ${JSON.stringify(realpathCalls)}`);
+  // 1. sameWorktreePath 对单侧/双侧 UNC、\\?\Volume、\\?\GLOBALROOT 均直接返 false 且 0 次调用 realpathFn
+  assert.equal(await wtOps.sameWorktreePath('D:\\Repo\\wt', uncSlash, { platform: 'win32', realpathFn: spyRealpath }), false);
+  assert.equal(await wtOps.sameWorktreePath(uncLong, 'D:\\Repo\\wt', { platform: 'win32', realpathFn: spyRealpath }), false);
+  assert.equal(await wtOps.sameWorktreePath(uncBack, 'D:\\Repo\\wt', { platform: 'win32', realpathFn: spyRealpath }), false);
+  assert.equal(await wtOps.sameWorktreePath(uncSlash, uncSlash, { platform: 'win32', realpathFn: spyRealpath }), false);
+  assert.equal(await wtOps.sameWorktreePath(volPath, path.win32.resolve('Volume{01234567-89ab-cdef-0123-456789abcdef}\\wt'), { platform: 'win32', realpathFn: spyRealpath }), false);
+  assert.equal(await wtOps.sameWorktreePath(globalRootPath, 'D:\\Repo\\wt', { platform: 'win32', realpathFn: spyRealpath }), false);
+  assert.equal(realpathCalls.filter((p) => forbiddenSet.has(p)).length, 0, `sameWorktreePath 对禁止路径调用了 realpathFn: ${JSON.stringify(realpathCalls)}`);
 
-  // 2. isManagedWorktreeTrustedForInternal 条件 3 遍历 trees 时，遇到网络共享路径必须跳过，0 次调用 realpathFn
-  const netRealpathHits = [];
+  // 正向断言：合法 Windows 盘符长路径 \\?\D:\... 正常放行且允许走 realpathFn
+  const okLong = await wtOps.sameWorktreePath('D:\\WinLink\\auto-win2', '\\\\?\\D:\\WinRepo-worktrees\\auto-win2', {
+    platform: 'win32',
+    realpathFn: spyRealpath,
+  });
+  assert.equal(okLong, true, '合法 \\\\?\\D:\\... 盘符长路径应正常放行并经 realpathFn 匹配');
+  assert.ok(realpathCalls.includes('\\\\?\\D:\\WinRepo-worktrees\\auto-win2'));
+
+  // 2. isManagedWorktreeTrustedForInternal 条件 3：拦截全部禁止路径（0 次 realpathFn），合法 \\?\D:\... 条目放行且允许 realpathFn
+  const cond3Calls = [];
   const res = await trust.isManagedWorktreeTrustedForInternal({
     mainCwd: 'D:\\WinRepo',
     wtPath: 'D:\\WinRepo-worktrees\\auto-win2',
@@ -1978,19 +1989,133 @@ test('18. Windows 网络共享路径（UNC / //host / \\\\?\\UNC）绝不调用 
     findGitRootFn: async () => 'D:\\WinRepo',
     realpathFn: async (p) => {
       const s = String(p);
-      if (/attacker|unc/i.test(s)) netRealpathHits.push(s);
+      cond3Calls.push(s);
+      if (s === '\\\\?\\D:\\WinLink\\auto-win2') return '\\\\?\\D:\\WinRepo-worktrees\\auto-win2';
       return s;
     },
     statFn: async () => ({ isDirectory: () => true }),
     checkPathFn: async () => ({ ok: false, code: 'OUTSIDE' }),
     listWorktreesFn: async () => [
       { path: 'D:\\WinRepo', isMain: true, prunable: false },
-      { path: '//attacker/share/x', isMain: false, prunable: false },
-      { path: '\\\\?\\UNC\\attacker\\share\\x', isMain: false, prunable: false },
-      { path: 'D:\\WinRepo-worktrees\\auto-win2', isMain: false, prunable: false },
+      { path: uncSlash, isMain: false, prunable: false },
+      { path: uncBack, isMain: false, prunable: false },
+      { path: uncLong, isMain: false, prunable: false },
+      { path: volPath, isMain: false, prunable: false },
+      { path: globalRootPath, isMain: false, prunable: false },
+      { path: '\\\\?\\D:\\WinLink\\auto-win2', isMain: false, prunable: false },
     ],
     trustGateFn: async () => null,
   });
   assert.equal(res.trusted, true);
-  assert.equal(netRealpathHits.length, 0, `isManagedWorktreeTrustedForInternal 对网络路径调用了 realpathFn: ${JSON.stringify(netRealpathHits)}`);
+  assert.equal(cond3Calls.filter((p) => forbiddenSet.has(p)).length, 0, `条件 3 对禁止路径调用了 realpathFn: ${JSON.stringify(cond3Calls)}`);
+  assert.ok(cond3Calls.includes('\\\\?\\D:\\WinLink\\auto-win2'), '合法盘符长路径应允许进入 realpathFn 二次比对');
+
+  // 3. reuse + worktree 建树后回合未结束前即持久化 managedWorktreePath/Branch/BaseHead，且已删任务不回写
+  runner._resetRunnerStateForTest();
+  runner.installAutomationsRuntime();
+  const repo = path.join(HOME_DIR, 'r4-early-persist-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+  fs.writeFileSync(path.join(repo, 'a.txt'), '1\n');
+  execFileSync('git', ['add', '.'], { cwd: repo });
+  execFileSync('git', ['commit', '-m', 'c1'], { cwd: repo });
+  const repoHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  await pretrustInProcess(repo);
+
+  const earlyTask = {
+    id: crypto.randomUUID(),
+    name: 'EarlyPersistReuse',
+    prompt: 'check mid-turn',
+    cwd: repo,
+    executionEnv: 'worktree',
+    worktreeBaseRef: null,
+    scheduleType: 'manual',
+    cronExpr: null,
+    timezone: 'UTC',
+    nextRunAt: null,
+    permissionMode: 'default',
+    model: 'r300-unit-model',
+    sessionMode: 'reuse',
+    lastSessionId: null,
+    managedWorktreePath: null,
+    managedWorktreeBranch: null,
+    managedWorktreeBaseHead: null,
+    timeoutMinutes: 5,
+    enabled: false,
+    lastRunAt: null,
+    lastRunId: null,
+    lastRunStatus: null,
+    lastOverlapSkippedAt: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  const earlyRun = {
+    id: crypto.randomUUID(),
+    taskId: earlyTask.id,
+    taskName: earlyTask.name,
+    cwd: repo,
+    effectiveCwd: repo,
+    projectHash: null,
+    trigger: 'manual',
+    scheduledFor: null,
+    status: 'running',
+    phase: 'executing',
+    sessionId: null,
+    sessionMode: 'reuse',
+    sessionFallback: null,
+    executionEnv: 'worktree',
+    permissionMode: 'default',
+    model: 'r300-unit-model',
+    worktree: null,
+    headlessDenyCount: 0,
+    summary: null,
+    errorCode: null,
+    error: null,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    durationMs: null,
+    read: true,
+    archived: false,
+  };
+  await store.mutateTasksState((s) => { s.tasks.push(earlyTask); });
+  await store.mutateRunsState((s) => { s.runs.push(earlyRun); });
+
+  let midTurnSnapshot = null;
+  sdkCtl.reply = async () => {
+    // 回合尚未结束（未进 settleRun）时直接查 tasks.json，三个指针字段必须已落盘
+    midTurnSnapshot = (await store.readTasksState()).tasks.find((t) => t.id === earlyTask.id);
+    return 'ok';
+  };
+  try {
+    const fin = await new Promise((r) => runner.executeRun(earlyTask, earlyRun, { onSettled: (_a, _b, dto) => r(dto) }));
+    assert.equal(fin.status, 'succeeded');
+    assert.ok(midTurnSnapshot?.managedWorktreePath, '建树后回合未结束前 managedWorktreePath 必须已落盘');
+    assert.ok(midTurnSnapshot?.managedWorktreeBranch?.startsWith('gui/auto-'));
+    assert.equal(midTurnSnapshot?.managedWorktreeBaseHead, repoHead);
+
+    // isTaskDeleted 为真时建树后不得回写任务表
+    const delTask = { ...earlyTask, id: crypto.randomUUID(), name: 'DeletedSkipPersist' };
+    const delRun = { ...earlyRun, id: crypto.randomUUID(), taskId: delTask.id, taskName: delTask.name };
+    await store.mutateTasksState((s) => { s.tasks.push(delTask); });
+    await store.mutateRunsState((s) => { s.runs.push(delRun); });
+
+    runner._setRunnerDepsForTest({
+      createManagedWorktree: async (opts) => {
+        const created = await wtOps.createManagedWorktree(opts);
+        runner.markTaskDeleted(delTask.id);
+        return created;
+      },
+    });
+    const finDel = await new Promise((r) => runner.executeRun(delTask, delRun, { onSettled: (_a, _b, dto) => r(dto) }));
+    assert.equal(finDel.status, 'succeeded');
+    const persistedDel = (await store.readTasksState()).tasks.find((t) => t.id === delTask.id);
+    assert.equal(persistedDel.managedWorktreePath, null, 'isTaskDeleted 为真时建树后绝不得回写托管工作树指针');
+    assert.equal(persistedDel.managedWorktreeBaseHead, null);
+  } finally {
+    sdkCtl.reply = null;
+    runner._setRunnerDepsForTest(null);
+    runner._resetRunnerStateForTest();
+  }
 });

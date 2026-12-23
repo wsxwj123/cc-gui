@@ -21,7 +21,7 @@ export function normPath(p, platform = process.platform) {
   return path.posix.resolve(raw.replace(/\\/g, '/'));
 }
 
-function isUnsafeWinNetworkPath(p, platform) {
+export function isUnsafeWinNetworkPath(p, platform = process.platform) {
   if (platform !== 'win32' || typeof p !== 'string') return false;
   const stripped = stripWin32LongPrefix(p);
   if (isWindowsNetworkPath(stripped, platform)) return true;
@@ -29,15 +29,15 @@ function isUnsafeWinNetworkPath(p, platform) {
 }
 
 /**
- * 跨平台工作树路径等价判定：先比词法 normPath，不等时对双方做 realpath 后二次比对。
- * Windows 网络共享/设备形态绝不调用 realpathFn（防止触发外连与凭据泄露），直接返回 false。
+ * 跨平台工作树路径等价判定：先拦截 Windows 网络共享/非盘符设备形态，再比词法 normPath，不等时对双方做 realpath 后二次比对。
+ * Windows 网络共享/非盘符设备形态绝不进入词法比对或调用 realpathFn（防词法误碰撞、防外连与凭据泄露），直接返回 false。
  */
 export async function sameWorktreePath(a, b, { platform = process.platform, realpathFn = realpath } = {}) {
+  if (isUnsafeWinNetworkPath(a, platform) || isUnsafeWinNetworkPath(b, platform)) return false;
   const na = normPath(a, platform);
   const nb = normPath(b, platform);
   if (!na || !nb) return false;
   if (na === nb) return true;
-  if (isUnsafeWinNetworkPath(a, platform) || isUnsafeWinNetworkPath(b, platform)) return false;
   let ra = a;
   let rb = b;
   try { ra = await realpathFn(a); } catch {}

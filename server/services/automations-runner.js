@@ -774,7 +774,9 @@ async function runPipeline(ctx) {
               t.managedWorktreeBaseHead = isValidCommitSha(baseHead) ? baseHead : null;
               return { changed: true };
             });
-          } catch {}
+          } catch (e) {
+            console.warn(`[automations-runner] 建树后立即持久化托管指针失败 (${ctx.taskId}): ${e?.code || e?.message || 'unknown'}`);
+          }
         }
       }
 

@@ -163,16 +163,9 @@ async function hasReusableManagedWorktree(task, rootReal) {
   if (!existsOnDisk) return false;
   try {
     const trees = await listWorktrees(rootReal, { timeoutMs: 10_000 });
-    const targetNorm = normPath(task.managedWorktreePath);
-    let wtRealNorm = targetNorm;
-    try { wtRealNorm = normPath(await fsp.realpath(task.managedWorktreePath)); } catch {}
     for (const t of trees) {
       if (t.prunable) continue;
-      let pNorm = normPath(t.path);
-      if (pNorm !== targetNorm && pNorm !== wtRealNorm) {
-        try { pNorm = normPath(await fsp.realpath(t.path)); } catch {}
-      }
-      if (pNorm === targetNorm || pNorm === wtRealNorm) return true;
+      if (await sameWorktreePath(t.path, task.managedWorktreePath)) return true;
     }
   } catch {}
   return false;

@@ -326,15 +326,11 @@ export async function isManagedWorktreeTrustedForInternal({
   } catch {
     return reject('worktree_list_failed');
   }
+  const isUnsafeWinNet = platform === 'win32' ? (await ensureOps()).isUnsafeWinNetworkPath : null;
   let registered = false;
   for (const t of Array.isArray(trees) ? trees : []) {
     if (!t || t.prunable || typeof t.path !== 'string') continue;
-    if (platform === 'win32') {
-      const strippedEntry = stripWin32LongPrefix(t.path);
-      if (isWindowsNetworkPath(strippedEntry, platform) || (/^\\\\\?\\/i.test(t.path) && !/^[A-Za-z]:[\\/]/.test(strippedEntry))) {
-        continue;
-      }
-    }
+    if (isUnsafeWinNet?.(t.path, platform)) continue;
     let entryNorm = norm(t.path);
     if (entryNorm !== normWtReal) {
       try { entryNorm = norm(cleanReal(await realpathFn(t.path))); } catch {}
