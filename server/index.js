@@ -57,6 +57,8 @@ import screenshotRoutes from './routes/screenshot.js';
 import imageRoutes from './routes/image.js';
 import clientLogRoutes, { rotateLogIfBig, writeCrashLog } from './routes/client-log.js';
 import xsessionRoutes, { xsessionBodyErrorHandler } from './routes/xsession.js'; // r151b 跨会话消息
+import automationsRoutes, { automationsBodyErrorHandler } from './routes/automations.js'; // r300 定时自动化任务
+import { bootAutomations, stopAutomationsScheduler } from './services/automations-scheduler.js';
 import { loadXsInbox, sweepXsLeftovers } from './services/xsession-store.js';
 import { installXsessionRuntime } from './services/xsession.js';
 import { installComputerUseSession } from './computer-use/cu-session.js';
@@ -232,6 +234,12 @@ if (HOST === '0.0.0.0' && !hasPassword()) {
 let lanMode = HOST === '0.0.0.0';
 
 const app = express();
+// r300 (A02): 确保 /api/automations* 的全部响应（含 Host/CORS/K3 403、鉴权 401 及 JSON 解析错 400）均携带 no-store 头。
+app.use('/api/automations', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  next();
+});
 // ── DNS-rebinding 防护:Host 头白名单(必须在所有中间件/路由最前)──────────────
 // 根因:isLocalReq 只看 socket 是不是回环、CORS 用"Origin==自身 Host"自指判定,
 // 都不校验 Host 头本身。攻击者把 evil.com 短 TTL 重绑到 127.0.0.1,受害者浏览器
@@ -536,6 +544,8 @@ app.use('/api', imageRoutes); // r16-3 生图(/api/image-providers、/api/image/
 app.use('/api', clientLogRoutes); // r29 取证:前端错误上报落 client.log(挂在 authMiddleware 之后自动带鉴权)
 app.use('/api', xsessionRoutes); // r151b 跨会话消息(总开关关时除 config 外一律 409,见 routes/xsession.js)
 app.use('/api', xsessionBodyErrorHandler); // 必须在下方通用错误处理之前:把 /api/xsession/* 的请求体解析错误改回本节错误体
+app.use('/api', automationsRoutes); // r300 定时自动化任务与收件箱
+app.use('/api', automationsBodyErrorHandler); // 把 /api/automations* 已鉴权的 JSON 解析错误统一映射为 AUTO_INVALID_INPUT
 // r151b:向 chat.js 挂跨会话钩子 —— /chat 入口钩子常驻(请求没带两个新字段时立即放行),回合开始 / 结束钩子只在总开关开着时挂。
 // 在 server.listen 之前做,保证第一个 /chat 请求到来时入口钩子已在位。
 installXsessionRuntime();
@@ -888,6 +898,8 @@ if (existsSync(clientDist)) {
 // r249a:信任记录与快照在开始接请求之前就绪(快照只拍「这次启动之前」侧栏已有的工作区)。快照与落盘只在这里做:
 // 判定路径只读记录文件,文件不在按空表(载入服务端模块做判定的单测、脚本不在数据目录里写记录文件)。
 await ensureTrustInit();
+// r300: 自动化系统启动恢复（零任务零写盘零定时器；存在历史文件时收敛遗留 running 记录、自愈损坏文件并挂接运行时钩子）。
+try { await bootAutomations(); } catch (e) { console.error('[automations] 启动恢复失败:', e?.message || e); }
 const server = createServer(app);
 // Gate the WS handshake with the same rule as the HTTP API: local + no-password
 // pass; external clients need a valid cookie token. Without this an
@@ -1068,6 +1080,7 @@ process.on('unhandledRejection', (reason) => {
 // 摘掉开发包结束命令行子进程的那个 exit 监听,命令行成为孤儿、把手上这一轮跑完;SIGINT(开发时 Ctrl+C、外壳替换旧版后端)不摘,
 // 命令行随后端一起结束(第二批第 23 条)。撤回的等待比总时限少 100 毫秒,到点没有结论的也能在总时限内写出计数日志。
 registerShutdownTask('queued-release', () => releaseQueuedForShutdown(queueShutdownDeps, { deadlineMs: RELEASE_DEADLINE_MS - 100 }), { phase: 'release' });
+registerShutdownTask('automations-scheduler', stopAutomationsScheduler, { phase: 'kill' });
 installShutdownSignals();
 
 // 运行时切换监听地址(局域网开关),不重启进程。Tauri 双击启动没有 watchdog,靠它

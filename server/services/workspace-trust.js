@@ -15,9 +15,10 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { resolveClaude, claudeExecSpec } from '../utils/claude-resolver.js';
 import { cleanChildEnv } from '../utils/child-env.js';
-import { registeredCwdOnDisk, isWindowsNetworkPath } from '../utils/safe-path.js';
+import { registeredCwdOnDisk, isWindowsNetworkPath, checkWorkspacePath, isPathInside } from '../utils/safe-path.js';
 import { ownEmptyDir } from '../utils/own-empty-dir.js';
 import { readRegularFileCapped } from '../utils/read-capped.js';
+import { atomicWriteText } from '../utils/atomic-json.js';
 
 export const TRUST_MIN_CLI = [2, 1, 341];
 const PROBE_TIMEOUT_MS = 2000;
@@ -67,6 +68,7 @@ export function versionAtLeast(v, min = TRUST_MIN_CLI) {
 
 // ── 运行期状态 ───────────────────────────────────────────────────────────────────────────────
 const trustedCache = new Map(); // trustKey(directory) → 已信任的判定结果(缓存到本次运行结束)
+const managedWorktreeInternal = new Map(); // trustKey(wtReal) → trustKey(mainRootReal)，仅限内部自动化受控 4 条件核验写入，绝不给外部 HTTP 放行
 const inflight = new Map();
 const sessionRun = new Set(); // 本次运行里点过信任的家目录
 let records = { legacy: new Set(), ccGui: new Set(), snapshotAt: null };
@@ -179,7 +181,13 @@ export async function trustOf(cwd, { fresh = false, platform = process.platform 
   if (!fresh && trustedCache.has(k)) return trustedCache.get(k);
   if (!fresh && inflight.has(k)) return inflight.get(k);
   const p = compute(directory).then((info) => {
-    if (info.trusted) trustedCache.set(k, info); else trustedCache.delete(k);
+    if (info.trusted) trustedCache.set(k, info);
+    else {
+      trustedCache.delete(k);
+      for (const [wtK, mainK] of managedWorktreeInternal.entries()) {
+        if (mainK === k) managedWorktreeInternal.delete(wtK);
+      }
+    }
     return info;
   }).finally(() => { if (inflight.get(k) === p) inflight.delete(k); });
   if (!fresh) inflight.set(k, p);
@@ -197,8 +205,144 @@ export function isTrustedSync(cwd, { platform = process.platform } = {}) {
   if (skipJudgment(cwd, platform)) return false; // 网络共享形态与非绝对路径:不取真实路径
   let directory;
   try { directory = fs.realpathSync.native(String(cwd)); } catch { return false; }
-  const k = trustKey(directory);
-  return trustedCache.has(k) || records.legacy.has(k) || sessionRun.has(k);
+  const k = trustKey(directory, platform);
+  if (trustedCache.has(k) || records.legacy.has(k) || sessionRun.has(k)) return true;
+  const mainKey = managedWorktreeInternal.get(k);
+  return !!mainKey && (trustedCache.has(mainKey) || records.legacy.has(mainKey) || sessionRun.has(mainKey));
+}
+
+/**
+ * r300 (F5): 内部受控 4 条件托管 Worktree 信任核验（仅限 chat.js INTERNAL_TURN 自动化上下文及内部 Worktree 状态读取调用）。
+ * 外部 HTTP 路由不可触发此放行（trustOf / workspaceTrustGate / isWorkspaceTrusted 绝不读 managedWorktreeInternal）。
+ * 4 条件全部同时满足才放行：
+ *   1. 真实路径前缀封闭：wtReal 严格位于 `<mainRootReal父>/<mainRootReal名>-worktrees/auto-*` 直接子目录下（防仓外软链逃逸）；
+ *   2. 标准路径门禁：checkWorkspacePath(wtPath, { requireCanonical: true, legacy: true, mustExist: true }) 通过
+ *      （若主仓位于 $HOME 之外且已登记，$HOME 外兄弟容器目录且无链接重定向时按同口径校验 mainRootReal）；
+ *   3. Git 注册清单命中：wtReal 位于 mainRootReal 的 `worktree list --porcelain` 非 prunable 条目中；
+ *   4. 主仓已信任：mainRootReal 通过 workspaceTrustGate(mainRootReal)。
+ */
+export async function isManagedWorktreeTrustedForInternal({
+  mainCwd,
+  wtPath,
+  platform = process.platform,
+  findGitRootFn,
+  listWorktreesFn,
+  trustGateFn = workspaceTrustGate,
+  checkPathFn = checkWorkspacePath,
+  realpathFn = realpathNative,
+  statFn = fsp.stat,
+  home = os.homedir(),
+} = {}) {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const norm = (p) => {
+    const s = String(p ?? '');
+    if (!s) return '';
+    return platform === 'win32'
+      ? path.win32.resolve(s.replace(/\//g, '\\')).toLowerCase()
+      : path.posix.resolve(s.replace(/\\/g, '/'));
+  };
+  if (skipJudgment(mainCwd, platform) || skipJudgment(wtPath, platform)) {
+    return { trusted: false, reason: 'invalid_path' };
+  }
+
+  let ops = null;
+  const ensureOps = async () => {
+    if (!ops) ops = await import('./worktree-ops.js');
+    return ops;
+  };
+
+  let mainRoot;
+  try {
+    const finder = findGitRootFn || (await ensureOps()).findGitRoot;
+    mainRoot = await finder(mainCwd);
+  } catch {
+    return { trusted: false, reason: 'git_root_error' };
+  }
+  if (!mainRoot) return { trusted: false, reason: 'not_git_repo' };
+
+  let mainRootReal;
+  let wtReal;
+  try {
+    mainRootReal = await realpathFn(mainRoot);
+    wtReal = await realpathFn(wtPath);
+    if (!(await statFn(mainRootReal)).isDirectory()) return { trusted: false, reason: 'main_not_dir' };
+    if (!(await statFn(wtReal)).isDirectory()) return { trusted: false, reason: 'wt_not_dir' };
+  } catch {
+    return { trusted: false, reason: 'realpath_failed' };
+  }
+
+  const wtKey = trustKey(wtReal, platform);
+  const reject = (reason) => {
+    managedWorktreeInternal.delete(wtKey);
+    return { trusted: false, reason };
+  };
+
+  // 条件 1：真实路径前缀封闭（防软链逃逸 & 防多层目录穿越）
+  const container = pathMod.resolve(mainRootReal, '..', `${pathMod.basename(mainRootReal)}-worktrees`);
+  const expectedPrefix = pathMod.join(container, 'auto-');
+  const normWtReal = norm(wtReal);
+  const normContainer = norm(container);
+  const normPrefix = norm(expectedPrefix);
+  const normWtParent = norm(pathMod.dirname(wtReal));
+  if (!normWtReal.startsWith(normPrefix) || normWtParent !== normContainer) {
+    return reject('prefix_mismatch');
+  }
+
+  // 条件 2：标准路径门禁（必须先过形态、网络路径、存在性与无符号链接越界）
+  const pathCheck = await checkPathFn(wtPath, {
+    requireCanonical: true,
+    legacy: true,
+    mustExist: true,
+    platform,
+    home,
+  });
+  if (!pathCheck?.ok) {
+    // 若仓库本身位于 $HOME 之外（例如 Windows 其他盘 D:\proj 或外置盘，经条件 4 主仓已显式信任），
+    // 其兄弟 `<repo>-worktrees/auto-*` 在尚未建会话记录时 checkWorkspacePath 返回 OUTSIDE
+    // （绝非 LINK_OUTSIDE / INVALID / NETWORK / NOT_FOUND / UNRESOLVED）：
+    // 仅当 wtPath 无链接重定向且主仓根不在 $HOME 内时继续进入条件 3/4 严格校验。
+    const lexicalSameAsReal = norm(wtPath) === normWtReal;
+    let homeReal = home;
+    try { homeReal = await realpathFn(home); } catch {}
+    const mainInsideHome = isPathInside(mainRootReal, home) || isPathInside(mainRootReal, homeReal);
+    if (pathCheck?.code !== 'OUTSIDE' || !lexicalSameAsReal || mainInsideHome) {
+      return reject(`path_gate:${pathCheck?.code || 'failed'}`);
+    }
+  }
+
+  // 条件 3：Git 注册清单命中
+  let trees;
+  try {
+    const lister = listWorktreesFn || (await ensureOps()).listWorktrees;
+    trees = await lister(mainRootReal, { platform });
+  } catch {
+    return reject('worktree_list_failed');
+  }
+  let registered = false;
+  for (const t of Array.isArray(trees) ? trees : []) {
+    if (!t || t.prunable || typeof t.path !== 'string') continue;
+    let entryNorm = norm(t.path);
+    if (entryNorm !== normWtReal) {
+      try { entryNorm = norm(await realpathFn(t.path)); } catch {}
+    }
+    if (entryNorm === normWtReal) {
+      registered = true;
+      break;
+    }
+  }
+  if (!registered) return reject('not_registered_worktree');
+
+  // 条件 4：主仓已信任（实时 fresh 校验防 TOCTOU）
+  let deny = null;
+  try {
+    deny = await trustGateFn(mainRootReal, { fresh: true });
+  } catch {
+    return reject('trust_gate_error');
+  }
+  if (deny) return reject('main_not_trusted');
+
+  managedWorktreeInternal.set(wtKey, trustKey(mainRootReal, platform));
+  return { trusted: true, mainRootReal, wtReal };
 }
 
 /** 未信任时的统一 403 返回体。 */
@@ -210,35 +354,16 @@ export function notTrustedBody(info, { nativeRequired = false, directory = null 
   };
 }
 /** 路由用的门禁:已信任 → null;否则 { status:403, body }。nativeRequired:只认命令行里的记录(远程控制)。 */
-export async function workspaceTrustGate(cwd, { nativeRequired = false } = {}) {
+export async function workspaceTrustGate(cwd, { nativeRequired = false, fresh = false } = {}) {
   let info = null;
-  try { info = await trustOf(cwd, { fresh: nativeRequired }); } catch { /* 按未信任 */ }
+  try { info = await trustOf(cwd, { fresh: nativeRequired || fresh }); } catch { /* 按未信任 */ }
   if (info && info.trusted && (!nativeRequired || info.source === 'native')) return null;
   return { status: 403, body: notTrustedBody(info, { nativeRequired, directory: typeof cwd === 'string' ? cwd : null }) };
 }
 
 // ── CC-GUI 自己的记录与快照 ─────────────────────────────────────────────────────────────────
 async function atomicWrite(target, text, mode) {
-  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.cgui-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`);
-  let fh;
-  try {
-    fh = await fsp.open(tmp, 'wx', mode);
-    await fh.writeFile(text, 'utf8');
-    await fh.sync();
-    await fh.close();
-    fh = null;
-    for (let i = 0; ; i += 1) {
-      try { await fsp.rename(tmp, target); break; } catch (e) {
-        // Windows:目标被占用时 rename 报 EPERM / EBUSY / EACCES,稍后重试 3 次
-        if (process.platform !== 'win32' || i >= 3 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e;
-        await sleep(50);
-      }
-    }
-  } catch (e) {
-    try { await fh?.close(); } catch { /* 已关 */ }
-    try { await fsp.unlink(tmp); } catch { /* 没建成 */ }
-    throw e;
-  }
+  await atomicWriteText(target, text, { mode });
 }
 async function persistRecords() {
   const file = recordPath();
@@ -459,7 +584,7 @@ export async function trustWorkspace(cwd, expectRoot, { configPath = claudeConfi
 
 /** 仅供单测:清空运行期状态。 */
 export function _resetTrustStateForTest() {
-  trustedCache.clear(); inflight.clear(); sessionRun.clear();
+  trustedCache.clear(); managedWorktreeInternal.clear(); inflight.clear(); sessionRun.clear();
   records = { legacy: new Set(), ccGui: new Set(), snapshotAt: null };
   initPromise = null; loadPromise = null; versionCache = { bin: null, at: 0, value: null };
 }

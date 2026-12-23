@@ -358,7 +358,7 @@ function tokenMatches(stored, given) {
  * 通过 → { prompt: 信封, tag }。自己兜住所有错误(抛出去会变成 500 CHAT_ENTRY_HOOK_FAILED)。
  */
 export async function xsChatEntry({ body, sessionId, internal } = {}) {
-  if (internal) return xsInternalEntry(internal, sessionId, body); // r151c:服务端自己起的自动处理回合(HTTP 请求恒为 null)
+  if (internal) return internal.kind === 'xs-auto' ? xsInternalEntry(internal, sessionId, body) : null; // r151c / r300:仅认 xs-auto,其他内部回合(如自动化)放行给对应钩子
   const hasId = body?.xsMessageId !== undefined;
   const hasToken = body?.xsToken !== undefined;
   if (!hasId && !hasToken) return null;
@@ -421,6 +421,7 @@ function inflightFor(tag) {
 
 // 回合开始:补 xs_message(同步投递 → 排在本回合任何 CLI 输出之前),记下承载它的进程号与回合代数。
 function onTurnStart(info) {
+  if (info?.tag?.automationRunId) return; // r300:自动化回合不写入跨会话档案/连锁状态
   noteTurnStartProfile(info);
   const hit = inflightFor(info?.tag);
   noteTurnStartChain(info, hit);
@@ -438,6 +439,7 @@ function onTurnStart(info) {
 }
 
 function onTurnEnd(info) {
+  if (info?.tag?.automationRunId) return; // r300:自动化回合不写入跨会话档案、不触发跨会话排队投递
   noteTurnEndProfile(info);
   noteTurnEndChain(info);
   const hit = inflightFor(info?.tag);
@@ -813,6 +815,7 @@ function noteTurnStartProfile(info) {
 
 // chat.js 的 sessionBound 通知:新会话的回合拿到会话 id。回合记录与连锁记录补上会话 id,立即记档案(不等回合结束)。
 function onSessionBound(info) {
+  if (info?.tag?.automationRunId) return; // r300:自动化回合不写入跨会话档案
   if (!info?.runId || !isIdString(info.sessionId)) return;
   const key = `${info.runId}:${info.turnEpoch | 0}`;
   const rec = turnRecords.get(key);
@@ -1592,6 +1595,7 @@ export function shadowingXsServerScopes(cwd, { managedPath = XS_MANAGED_MCP_PATH
  * 用户 / 本地 / 项目配置里有同名服务时照样挂,但不给免确认,记一行日志(见 shadowingXsServerScopes)。
  */
 export function xsSessionOptions(view) {
+  if (view?.headless === true) return null; // r300:无人值守自动化会话不注入 ccgui-sessions 进程内 MCP
   let shadowed = null;
   try { shadowed = shadowingXsServerScopes(view.cwd); } catch (e) {
     console.warn(`[xsession] 检查同名 MCP 服务出错,本会话进程里 ${XS_LIST_SESSIONS_TOOL} 按当前档位确认:${e?.message || e}`);

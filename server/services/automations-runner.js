@@ -1,0 +1,852 @@
+// r300: 自动化任务后台执行引擎（零重造复用 chat.js、worktree-ops.js、workspace-trust.js）。
+// 严格单向分层：不导入 automations-scheduler.js，通过 onSettled 回调通知调度层释放并发槽。
+import crypto from 'node:crypto';
+import fsp from 'node:fs/promises';
+import {
+  startInternalTurn,
+  stopInternalTurn,
+  registerSessionRuntimeHooks,
+  summarizeTurnError,
+} from '../routes/chat.js';
+import { checkWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
+import { workspaceTrustGate, isManagedWorktreeTrustedForInternal } from './workspace-trust.js';
+import { findSessionFile } from './session-reader.js';
+import {
+  findGitRoot,
+  hasGitHead,
+  listWorktrees,
+  createManagedWorktree,
+  inspectWorktreeChanges,
+  removeManagedWorktree,
+  normPath,
+  isValidCommitSha,
+} from './worktree-ops.js';
+import {
+  mutateTasksState,
+  mutateRunsState,
+  readRunsState,
+  countRetainedWorktrees,
+  computeSummary,
+  readTasksState,
+  toRunDto,
+  toTaskSchedulePatch,
+  MAX_RETAINED_WORKTREES_PER_TASK,
+  MAX_RETAINED_WORKTREES_GLOBAL,
+} from './automations-store.js';
+import { broadcast } from '../broadcast.js';
+
+const HARD_STOP_FALLBACK_MS = 3000;
+const SESSION_BUSY_RETRY_DELAY_MS = 10_000;
+const SESSION_BUSY_MAX_RETRIES = 3;
+const DELETED_TASK_IDS_MAX = 512;
+
+const activeRuns = new Map(); // runId -> ctx（含运行期内存 pid，绝不落盘、绝不对外返回）
+const deletedTaskIds = new Set(); // 已删除任务防复活（FIFO 上限 512）
+let unhookRuntime = null;
+
+// 依赖注入点（默认全部为真实模块实现，仅白盒单测可替换部分时钟/依赖）
+const defaultDeps = {
+  startInternalTurn,
+  stopInternalTurn,
+  checkWorkspacePath,
+  resolveProjectDirName,
+  workspaceTrustGate,
+  isManagedWorktreeTrustedForInternal,
+  findSessionFile,
+  findGitRoot,
+  hasGitHead,
+  listWorktrees,
+  createManagedWorktree,
+  inspectWorktreeChanges,
+  removeManagedWorktree,
+  broadcast,
+  now: () => Date.now(),
+  hardStopFallbackMs: HARD_STOP_FALLBACK_MS,
+  sessionBusyRetryDelayMs: SESSION_BUSY_RETRY_DELAY_MS,
+  sessionBusyMaxRetries: SESSION_BUSY_MAX_RETRIES,
+  timeoutMsOf: (task) => Math.max(1000, (Number.isInteger(task?.timeoutMinutes) ? task.timeoutMinutes : 15) * 60_000),
+};
+let deps = { ...defaultDeps };
+
+export function _setRunnerDepsForTest(overrides = null) {
+  deps = overrides ? { ...defaultDeps, ...overrides } : { ...defaultDeps };
+}
+
+export function _resetRunnerStateForTest() {
+  for (const ctx of activeRuns.values()) {
+    if (ctx.timeoutTimer) clearTimeout(ctx.timeoutTimer);
+    if (ctx.hardStopTimer) clearTimeout(ctx.hardStopTimer);
+    try { ctx.abortController.abort(); } catch {}
+  }
+  activeRuns.clear();
+  deletedTaskIds.clear();
+}
+
+export function markTaskDeleted(taskId) {
+  if (!taskId) return;
+  if (deletedTaskIds.has(taskId)) deletedTaskIds.delete(taskId);
+  deletedTaskIds.add(taskId);
+  while (deletedTaskIds.size > DELETED_TASK_IDS_MAX) {
+    const oldest = deletedTaskIds.values().next().value;
+    if (oldest === undefined) break;
+    deletedTaskIds.delete(oldest);
+  }
+}
+
+export function isTaskDeleted(taskId) {
+  return deletedTaskIds.has(taskId);
+}
+
+export function getActiveRunContext(runId) {
+  return activeRuns.get(runId) || null;
+}
+
+export function getActiveRunForTask(taskId) {
+  for (const ctx of activeRuns.values()) {
+    if (ctx.taskId === taskId && !ctx.settled) return ctx;
+  }
+  return null;
+}
+
+function keyMatches(expected, given) {
+  if (typeof expected !== 'string' || typeof given !== 'string') return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(given, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function short6(id) {
+  return String(id || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 6) || '000000';
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve('aborted');
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve('aborted');
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve('elapsed');
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function makeSummaryBroadcastPayload(tasksState, runsState) {
+  return computeSummary(tasksState, runsState);
+}
+
+async function emitRunUpdated(runDto) {
+  try {
+    const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
+    const summary = makeSummaryBroadcastPayload(tasksState, runsState);
+    deps.broadcast({ type: 'automation:run-updated', run: runDto, summary });
+  } catch {}
+}
+
+/**
+ * 自动化 chatEntry 钩子：严格 fail-closed（PLAN §4.3 I5）。
+ * 仅接管 internal?.kind === 'automation'；凭证无效/已收敛/已中止一律明确 403 拒绝，绝不返回 null 放行。
+ */
+export function automationChatEntry({ body, internal } = {}) {
+  if (!internal || internal.kind !== 'automation') return null;
+  const deny = () => ({
+    reject: {
+      status: 403,
+      body: { ok: false, code: 'AUTO_INTERNAL_DENIED', error: '自动化内部回合凭证无效' },
+    },
+  });
+  if (typeof internal.runId !== 'string' || typeof internal.key !== 'string') return deny();
+  const ctx = activeRuns.get(internal.runId);
+  if (!ctx || ctx.settled || ctx.abortController.signal.aborted || ctx.cancelReason) return deny();
+  if (!keyMatches(ctx.key, internal.key)) return deny();
+  return {
+    prompt: body.prompt,
+    tag: { automationRunId: ctx.runId, key: ctx.key },
+  };
+}
+
+function onAutomationTurnStart(info) {
+  const runId = info?.tag?.automationRunId;
+  if (!runId) return;
+  const ctx = activeRuns.get(runId);
+  if (!ctx || !keyMatches(ctx.key, info.tag?.key)) return;
+  ctx.pid = info.pid;
+  if (info.sessionId && !ctx.run.sessionId) {
+    ctx.run.sessionId = info.sessionId;
+    void persistRunPatch(ctx.runId, { sessionId: info.sessionId }, { broadcastUpdate: true });
+  }
+  // N2 竞态补停：若在 pid 回填前已触发中止/超时/收敛，立即补发硬停
+  if (ctx.cancelReason || ctx.abortController.signal.aborted || ctx.settled) {
+    try { deps.stopInternalTurn(info.pid, { hard: true, allTasks: true }); } catch {}
+  }
+}
+
+function onAutomationSessionBound(info) {
+  const runId = info?.tag?.automationRunId;
+  if (!runId) return;
+  const ctx = activeRuns.get(runId);
+  if (!ctx || ctx.settled || !keyMatches(ctx.key, info.tag?.key)) return;
+  if (info.sessionId && ctx.run.sessionId !== info.sessionId) {
+    ctx.run.sessionId = info.sessionId;
+    void persistRunPatch(ctx.runId, { sessionId: info.sessionId }, { broadcastUpdate: true });
+  }
+}
+
+function onAutomationTurnEnd(info) {
+  const runId = info?.tag?.automationRunId;
+  if (!runId) return;
+  const ctx = activeRuns.get(runId);
+  if (!ctx || !keyMatches(ctx.key, info.tag?.key)) return;
+  if (info.sessionId && !ctx.run.sessionId) {
+    ctx.run.sessionId = info.sessionId;
+  }
+  const denyCount = Number.isInteger(info.headlessDenyCount) ? info.headlessDenyCount : 0;
+  void settleRun(ctx, {
+    outcome: info.outcome,
+    resultSummary: info.resultSummary ?? null,
+    errorSummary: info.errorSummary ?? null,
+    headlessDenyCount: denyCount,
+  });
+}
+
+/**
+ * 向 chat.js 注册自动化运行时钩子（幂等；进程启动时调用一次）。
+ */
+export function installAutomationsRuntime() {
+  if (unhookRuntime) return unhookRuntime;
+  unhookRuntime = registerSessionRuntimeHooks({
+    chatEntry: automationChatEntry,
+    turnStart: onAutomationTurnStart,
+    sessionBound: onAutomationSessionBound,
+    turnEnd: onAutomationTurnEnd,
+  });
+  return unhookRuntime;
+}
+
+async function persistRunPatch(runId, patch, { broadcastUpdate = false } = {}) {
+  try {
+    const updated = await mutateRunsState((state) => {
+      const idx = state.runs.findIndex((r) => r.id === runId);
+      if (idx === -1) return { changed: false, result: null };
+      state.runs[idx] = { ...state.runs[idx], ...patch };
+      return { changed: true, result: toRunDto(state.runs[idx]) };
+    });
+    if (updated && broadcastUpdate) {
+      await emitRunUpdated(updated);
+    }
+    return updated;
+  } catch (e) {
+    console.warn(`[automations-runner] 更新运行记录失败 (${runId}): ${e?.message || e}`);
+    return null;
+  }
+}
+
+/**
+ * 幂等收敛函数（PLAN §4.2 F2 / N2）：
+ *   1. 首行幂等闩锁，确保仅落盘一次、仅释放槽位一次；
+ *   2. 严格按「先 cancelReason 后 outcome」映射最终状态，杜绝超时/取消被强杀退出码覆写为 failed；
+ *   3. hardFallback=true 时跳过阻塞式删目录，优先完成落盘与解锁；
+ *   4. deletedTaskIds 防复活：任务已删时跳过回写任务表。
+ */
+async function settleRun(
+  ctx,
+  {
+    outcome = 'failed',
+    resultSummary = null,
+    errorSummary = null,
+    errorCode = null,
+    error = null,
+    headlessDenyCount = null,
+    hardFallback = false,
+  } = {},
+) {
+  if (ctx.settled) return ctx.settlePromise;
+  ctx.settled = true;
+
+  if (ctx.timeoutTimer) { clearTimeout(ctx.timeoutTimer); ctx.timeoutTimer = null; }
+  if (ctx.hardStopTimer) { clearTimeout(ctx.hardStopTimer); ctx.hardStopTimer = null; }
+  activeRuns.delete(ctx.runId);
+
+  let status;
+  let finalErrorCode = null;
+  let finalError = null;
+
+  if (ctx.cancelReason === 'timeout') {
+    status = 'timed_out';
+    finalErrorCode = 'AUTO_TIMEOUT';
+    finalError = '任务执行超过超时上限，已自动中止';
+  } else if (ctx.cancelReason === 'user') {
+    status = 'cancelled';
+    finalErrorCode = 'AUTO_CANCELLED_BY_USER';
+    finalError = '运行已被用户中止';
+  } else if (outcome === 'completed') {
+    status = 'succeeded';
+  } else if (outcome === 'stopped') {
+    status = 'cancelled';
+    finalErrorCode = 'AUTO_CANCELLED_BY_USER';
+    finalError = '运行已被中止';
+  } else {
+    status = 'failed';
+    finalErrorCode = errorCode || 'AUTO_TURN_FAILED';
+    const rawErr = error || errorSummary || '自动化任务执行失败';
+    finalError = summarizeTurnError(String(rawErr), 400) || '自动化任务执行失败';
+  }
+
+  const finalSummary = typeof resultSummary === 'string' && resultSummary.trim()
+    ? summarizeTurnError(resultSummary, 400)
+    : null;
+
+  // Worktree 后置处置
+  let finalWorktree = ctx.run.worktree ? { ...ctx.run.worktree } : null;
+  if (ctx.managedWorktree && finalWorktree) {
+    if (hardFallback) {
+      // 硬收敛兜底：子进程可能仍占目录句柄，跳过阻塞删目录，记 retained 留待后续/重启清理
+      finalWorktree.status = 'retained';
+    } else {
+      let dirtyFileCount = finalWorktree.dirtyFileCount || 0;
+      let aheadCommitCount = finalWorktree.aheadCommitCount || 0;
+      let inspected = false;
+      if (isValidCommitSha(ctx.managedWorktree.baseHead)) {
+        try {
+          // 确认内部信任以便 gitIn 在低版本 CLI 下可对工作树跑 status
+          try {
+            await deps.isManagedWorktreeTrustedForInternal({
+              mainCwd: ctx.managedWorktree.root,
+              wtPath: ctx.managedWorktree.path,
+            });
+          } catch {}
+          const diff = await deps.inspectWorktreeChanges(
+            ctx.managedWorktree.root,
+            ctx.managedWorktree.path,
+            ctx.managedWorktree.baseHead,
+            { timeoutMs: 10_000 },
+          );
+          dirtyFileCount = diff.dirtyFileCount;
+          aheadCommitCount = diff.aheadCommitCount;
+          inspected = true;
+        } catch {}
+      }
+      finalWorktree.dirtyFileCount = dirtyFileCount;
+      finalWorktree.aheadCommitCount = aheadCommitCount;
+
+      if (
+        ctx.task.sessionMode === 'new'
+        && inspected
+        && dirtyFileCount === 0
+        && aheadCommitCount === 0
+      ) {
+        try {
+          await deps.removeManagedWorktree({
+            cwd: ctx.managedWorktree.root,
+            root: ctx.managedWorktree.root,
+            wtPath: ctx.managedWorktree.path,
+            force: false,
+            deleteBranch: true,
+            timeoutMs: 15_000,
+          });
+          finalWorktree.status = 'auto_cleaned';
+        } catch {
+          finalWorktree.status = 'retained';
+        }
+      } else {
+        finalWorktree.status = 'retained';
+      }
+    }
+  }
+
+  const finishedMs = deps.now();
+  const startedMs = Date.parse(ctx.run.startedAt) || finishedMs;
+  const durationMs = Math.max(0, finishedMs - startedMs);
+  const finishedAt = new Date(finishedMs).toISOString();
+  const finalDenyCount = Number.isInteger(headlessDenyCount)
+    ? headlessDenyCount
+    : (ctx.run.headlessDenyCount | 0);
+
+  const patch = {
+    effectiveCwd: ctx.effectiveCwd || ctx.run.effectiveCwd,
+    projectHash: ctx.run.projectHash ?? null,
+    status,
+    phase: 'done',
+    sessionId: ctx.run.sessionId ?? null,
+    sessionFallback: ctx.run.sessionFallback ?? null,
+    worktree: finalWorktree,
+    headlessDenyCount: finalDenyCount,
+    summary: finalSummary,
+    errorCode: finalErrorCode,
+    error: finalError,
+    finishedAt,
+    durationMs,
+    read: false, // 落终态自动变为未读
+  };
+
+  let finalRunDto = toRunDto({ ...ctx.run, ...patch });
+  try {
+    const saved = await mutateRunsState((state) => {
+      const idx = state.runs.findIndex((r) => r.id === ctx.runId);
+      if (idx === -1) return { changed: false, result: null };
+      state.runs[idx] = { ...state.runs[idx], ...patch };
+      return { changed: true, result: toRunDto(state.runs[idx]) };
+    });
+    if (saved) finalRunDto = saved;
+  } catch (e) {
+    console.warn(`[automations-runner] 终态写入 Run 失败 (${ctx.runId}): ${e?.message || e}`);
+  }
+
+  // 防复活已删任务：仅任务未被删除时回写任务表
+  let taskPatchDto = null;
+  if (!isTaskDeleted(ctx.taskId)) {
+    try {
+      taskPatchDto = await mutateTasksState((state) => {
+        if (isTaskDeleted(ctx.taskId)) return { changed: false, result: null };
+        const t = state.tasks.find((item) => item.id === ctx.taskId);
+        if (!t) return { changed: false, result: null };
+        t.lastRunAt = ctx.run.startedAt;
+        t.lastRunId = ctx.runId;
+        t.lastRunStatus = status;
+        if (finalRunDto.sessionId && t.cwd === ctx.task.cwd && t.executionEnv === ctx.task.executionEnv && t.sessionMode === ctx.task.sessionMode) {
+          t.lastSessionId = finalRunDto.sessionId;
+        }
+        if (finalWorktree && t.sessionMode === 'reuse' && t.executionEnv === 'worktree') {
+          if (finalWorktree.status === 'retained') {
+            t.managedWorktreePath = finalWorktree.path;
+            t.managedWorktreeBranch = finalWorktree.branch;
+          } else if (
+            (finalWorktree.status === 'auto_cleaned' || finalWorktree.status === 'cleaned')
+            && t.managedWorktreePath
+            && normPath(t.managedWorktreePath) === normPath(finalWorktree.path)
+          ) {
+            t.managedWorktreePath = null;
+            t.managedWorktreeBranch = null;
+          }
+        }
+        t.updatedAt = finishedAt;
+        return { changed: true, result: toTaskSchedulePatch(t) };
+      });
+    } catch (e) {
+      console.warn(`[automations-runner] 终态回写任务失败 (${ctx.taskId}): ${e?.message || e}`);
+    }
+  }
+
+  // 通知调度器释放并发槽与单任务锁
+  try { ctx.onSettled?.(ctx.runId, ctx.taskId, finalRunDto); } catch {}
+
+  try {
+    const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
+    const summary = makeSummaryBroadcastPayload(tasksState, runsState);
+    deps.broadcast({ type: 'automation:run-updated', run: finalRunDto, summary });
+    if (taskPatchDto) {
+      deps.broadcast({
+        type: 'automation:task-changed',
+        action: 'scheduled',
+        taskId: ctx.taskId,
+        patch: taskPatchDto,
+        summary,
+      });
+    }
+    deps.broadcast({ type: 'automation:summary', summary });
+  } catch {}
+
+  ctx.resolveSettle(finalRunDto);
+  return finalRunDto;
+}
+
+/**
+ * 发起中止（用户手动中止、超时熔断或强制删除任务）。
+ * 挂 3000 ms 硬收敛兜底定时器，确保子进程卡死时也必落盘、必释放槽位。
+ */
+export function requestStop(runId, reason = 'user') {
+  const ctx = activeRuns.get(runId);
+  if (!ctx) return null;
+  if (ctx.settled) return ctx.settlePromise;
+  if (!ctx.cancelReason) ctx.cancelReason = reason;
+  try { ctx.abortController.abort(); } catch {}
+  if (ctx.pid) {
+    try { deps.stopInternalTurn(ctx.pid, { hard: true, allTasks: true }); } catch {}
+  }
+  if (!ctx.hardStopTimer) {
+    ctx.hardStopTimer = setTimeout(() => {
+      ctx.hardStopTimer = null;
+      void settleRun(ctx, { outcome: 'stopped', hardFallback: true });
+    }, deps.hardStopFallbackMs);
+    ctx.hardStopTimer.unref?.();
+  }
+  return ctx.settlePromise;
+}
+
+/**
+ * 停机时同步中止全部活跃运行的定时器与 AbortController。
+ */
+export function abortAllActiveRunsForShutdown() {
+  for (const ctx of activeRuns.values()) {
+    if (ctx.timeoutTimer) { clearTimeout(ctx.timeoutTimer); ctx.timeoutTimer = null; }
+    if (ctx.hardStopTimer) { clearTimeout(ctx.hardStopTimer); ctx.hardStopTimer = null; }
+    try { ctx.abortController.abort(); } catch {}
+    if (ctx.pid) {
+      try { deps.stopInternalTurn(ctx.pid, { hard: true, allTasks: true }); } catch {}
+    }
+  }
+  activeRuns.clear();
+}
+
+async function runPipeline(ctx) {
+  const { task } = ctx;
+  const signal = ctx.abortController.signal;
+
+  const checkAborted = () => {
+    if (ctx.settled) return true;
+    if (signal.aborted || ctx.cancelReason) {
+      void settleRun(ctx, { outcome: 'stopped' });
+      return true;
+    }
+    return false;
+  };
+
+  try {
+    if (checkAborted()) return;
+
+    // 1. 复检工作区路径与存在性
+    const pathGate = await deps.checkWorkspacePath(task.cwd, {
+      requireCanonical: true,
+      legacy: true,
+      mustExist: true,
+    });
+    if (!pathGate?.ok && pathGate?.code !== 'OUTSIDE' && pathGate?.code !== 'LINK_OUTSIDE') {
+      await settleRun(ctx, {
+        outcome: 'failed',
+        errorCode: 'AUTO_CWD_UNAVAILABLE',
+        error: '工作区目录不存在或不可访问',
+      });
+      return;
+    }
+    let isDir = false;
+    try { isDir = (await fsp.stat(task.cwd)).isDirectory(); } catch {}
+    if (!isDir) {
+      await settleRun(ctx, {
+        outcome: 'failed',
+        errorCode: 'AUTO_CWD_UNAVAILABLE',
+        error: '工作区路径不是有效目录',
+      });
+      return;
+    }
+
+    if (checkAborted()) return;
+
+    // 2. 复检工作区信任（实时 fresh 校验防 TOCTOU）
+    const cwdDeny = await deps.workspaceTrustGate(task.cwd, { fresh: true });
+    if (cwdDeny) {
+      await settleRun(ctx, {
+        outcome: 'failed',
+        errorCode: 'AUTO_WORKSPACE_NOT_TRUSTED',
+        error: '目标工作区尚未获得信任',
+      });
+      return;
+    }
+
+    if (checkAborted()) return;
+
+    // 3. Worktree 隔离环境准备（绝不降级至 local）
+    let sessionFallback = null;
+    if (task.executionEnv === 'worktree') {
+      const mainRoot = await deps.findGitRoot(task.cwd, { signal, timeoutMs: 5000 });
+      if (checkAborted()) return;
+      if (!mainRoot || !(await deps.hasGitHead(mainRoot, { signal, timeoutMs: 5000 }))) {
+        if (checkAborted()) return;
+        await settleRun(ctx, {
+          outcome: 'failed',
+          errorCode: 'AUTO_WORKTREE_CREATE_FAILED',
+          error: '创建隔离工作树失败：目标目录不是有提交的 Git 仓库',
+        });
+        return;
+      }
+
+      let rootReal = mainRoot;
+      try { rootReal = await fsp.realpath(mainRoot); } catch {}
+      const rootDeny = await deps.workspaceTrustGate(rootReal, { fresh: true });
+      if (rootDeny) {
+        await settleRun(ctx, {
+          outcome: 'failed',
+          errorCode: 'AUTO_WORKSPACE_NOT_TRUSTED',
+          error: 'Git 仓库根目录尚未获得信任',
+        });
+        return;
+      }
+
+      if (checkAborted()) return;
+
+      let reusedExisting = false;
+      let wtPath = null;
+      let wtBranch = null;
+      let baseHead = null;
+      let projectHash = null;
+
+      if (task.sessionMode === 'reuse' && task.managedWorktreePath) {
+        let existsOnDisk = false;
+        try { existsOnDisk = (await fsp.stat(task.managedWorktreePath)).isDirectory(); } catch {}
+        let listedEntry = null;
+        if (existsOnDisk) {
+          try {
+            const trees = await deps.listWorktrees(rootReal, { signal, timeoutMs: 10_000 });
+            const targetNorm = normPath(task.managedWorktreePath);
+            for (const t of trees) {
+              if (t.prunable) continue;
+              let pNorm = normPath(t.path);
+              if (pNorm !== targetNorm) {
+                try { pNorm = normPath(await fsp.realpath(t.path)); } catch {}
+              }
+              let wtRealNorm = targetNorm;
+              try { wtRealNorm = normPath(await fsp.realpath(task.managedWorktreePath)); } catch {}
+              if (pNorm === targetNorm || pNorm === wtRealNorm) {
+                listedEntry = t;
+                break;
+              }
+            }
+          } catch {}
+        }
+
+        if (existsOnDisk && listedEntry) {
+          reusedExisting = true;
+          wtPath = task.managedWorktreePath;
+          wtBranch = listedEntry.branch || task.managedWorktreeBranch || null;
+          baseHead = isValidCommitSha(listedEntry.head) ? listedEntry.head : null;
+          projectHash = (await deps.resolveProjectDirName(wtPath)).name;
+        } else {
+          // 原托管工作树丢失，按当前 HEAD 重建并强制新开会话
+          sessionFallback = 'worktree_recreated';
+        }
+      }
+
+      if (!reusedExisting) {
+        // 新建工作树前复查保留上限（单任务 5 / 全局 20，按规范化路径去重）
+        const runsState = await readRunsState();
+        const counts = countRetainedWorktrees(runsState.runs, task.id);
+        if (counts.taskCount >= MAX_RETAINED_WORKTREES_PER_TASK || counts.globalCount >= MAX_RETAINED_WORKTREES_GLOBAL) {
+          await settleRun(ctx, {
+            outcome: 'failed',
+            errorCode: 'AUTO_WORKTREE_LIMIT_REACHED',
+            error: '保留的隔离工作树数量已达上限，请先清理旧工作树',
+          });
+          return;
+        }
+
+        const wtName = task.sessionMode === 'reuse'
+          ? `auto-${short6(task.id)}-reuse`
+          : `auto-${short6(task.id)}-${short6(ctx.runId)}`;
+        const baseArg = sessionFallback === 'worktree_recreated' ? null : (task.worktreeBaseRef || null);
+
+        let created;
+        try {
+          created = await deps.createManagedWorktree({
+            cwd: task.cwd,
+            root: rootReal,
+            name: wtName,
+            base: baseArg,
+            signal,
+            timeoutMs: 30_000,
+            requireHead: true,
+          });
+        } catch (err) {
+          if (checkAborted()) return;
+          await settleRun(ctx, {
+            outcome: 'failed',
+            errorCode: 'AUTO_WORKTREE_CREATE_FAILED',
+            error: summarizeTurnError(`创建隔离工作树失败：${err?.message || '未知错误'}`, 400) || '创建隔离工作树失败',
+          });
+          return;
+        }
+        if (checkAborted()) {
+          // 刚建完但正好中止：尽力回收空新树
+          try {
+            await deps.removeManagedWorktree({
+              cwd: rootReal,
+              root: rootReal,
+              wtPath: created.path,
+              force: true,
+              deleteBranch: true,
+              timeoutMs: 10_000,
+            });
+          } catch {}
+          return;
+        }
+        wtPath = created.path;
+        wtBranch = created.branch;
+        baseHead = created.baseHead;
+        projectHash = created.projectHash;
+      }
+
+      ctx.effectiveCwd = wtPath;
+      ctx.managedWorktree = { mainCwd: rootReal, root: rootReal, path: wtPath, branch: wtBranch, baseHead };
+      ctx.run.effectiveCwd = wtPath;
+      ctx.run.projectHash = projectHash;
+      ctx.run.sessionFallback = sessionFallback;
+      ctx.run.worktree = {
+        path: wtPath,
+        branch: wtBranch,
+        baseHead,
+        status: 'active',
+        dirtyFileCount: 0,
+        aheadCommitCount: 0,
+      };
+      await persistRunPatch(ctx.runId, {
+        effectiveCwd: wtPath,
+        projectHash,
+        sessionFallback,
+        worktree: ctx.run.worktree,
+      }, { broadcastUpdate: true });
+    } else {
+      ctx.effectiveCwd = task.cwd;
+      try {
+        const proj = await deps.resolveProjectDirName(ctx.effectiveCwd);
+        ctx.run.projectHash = proj?.name ?? null;
+      } catch {
+        ctx.run.projectHash = null;
+      }
+      await persistRunPatch(ctx.runId, { projectHash: ctx.run.projectHash });
+    }
+
+    if (checkAborted()) return;
+
+    // 4. 解析 reuse 会话续接（上次会话已删 → deleted_recreated）
+    let resumeSessionId = null;
+    if (task.sessionMode === 'reuse' && !sessionFallback && task.lastSessionId) {
+      const existsFile = await deps.findSessionFile(task.lastSessionId);
+      if (existsFile) {
+        resumeSessionId = task.lastSessionId;
+        ctx.run.sessionId = resumeSessionId;
+        await persistRunPatch(ctx.runId, { sessionId: resumeSessionId });
+      } else {
+        sessionFallback = 'deleted_recreated';
+        ctx.run.sessionFallback = sessionFallback;
+        await persistRunPatch(ctx.runId, { sessionFallback });
+      }
+    }
+
+    if (checkAborted()) return;
+
+    // 5. 调用 startInternalTurn（reuse 遇 409 CHAT_SESSION_BUSY 退避等待最多 3 次 × 10s = 30s，不打断人工对话）
+    const chatBody = {
+      prompt: task.prompt,
+      cwd: ctx.effectiveCwd,
+      permissionMode: task.permissionMode,
+      keepAlive: false,
+      promptSuggestions: false,
+      ...(task.model ? { model: task.model } : {}),
+      ...(resumeSessionId ? { sessionId: resumeSessionId } : {}),
+    };
+    const internal = {
+      kind: 'automation',
+      runId: ctx.runId,
+      key: ctx.key,
+      headless: true,
+      ...(ctx.managedWorktree ? { managedWorktree: { mainCwd: ctx.managedWorktree.mainCwd } } : {}),
+    };
+
+    let res = null;
+    for (let attempt = 0; ; attempt += 1) {
+      if (checkAborted()) return;
+      res = await deps.startInternalTurn(chatBody, internal);
+      if (checkAborted()) {
+        if (res?.body?.pid) {
+          ctx.pid = res.body.pid;
+          try { deps.stopInternalTurn(res.body.pid, { hard: true, allTasks: true }); } catch {}
+        }
+        return;
+      }
+      const isBusy = res?.status === 409 && res?.body?.code === 'CHAT_SESSION_BUSY';
+      if (isBusy && resumeSessionId) {
+        if (attempt >= deps.sessionBusyMaxRetries) {
+          await settleRun(ctx, {
+            outcome: 'failed',
+            errorCode: 'AUTO_SESSION_BUSY',
+            error: '目标复用会话正被人工对话占用，等待 30 秒仍未空闲',
+          });
+          return;
+        }
+        const waitRes = await sleepAbortable(deps.sessionBusyRetryDelayMs, signal);
+        if (waitRes === 'aborted' || checkAborted()) return;
+        continue;
+      }
+      break;
+    }
+
+    if (res?.status !== 200 || !res?.body?.ok) {
+      const code = res?.body?.code;
+      if (res?.status === 403 && code === 'WORKSPACE_NOT_TRUSTED') {
+        await settleRun(ctx, {
+          outcome: 'failed',
+          errorCode: 'AUTO_WORKSPACE_NOT_TRUSTED',
+          error: '目标工作区尚未获得信任',
+        });
+        return;
+      }
+      await settleRun(ctx, {
+        outcome: 'failed',
+        errorCode: code === 'CHAT_SESSION_BUSY' ? 'AUTO_SESSION_BUSY' : 'AUTO_START_FAILED',
+        error: summarizeTurnError(res?.body?.error || '会话进程启动失败', 400) || '会话进程启动失败',
+      });
+      return;
+    }
+
+    if (res.body.pid && !ctx.pid) ctx.pid = res.body.pid;
+    if (ctx.cancelReason || signal.aborted) {
+      if (ctx.pid) {
+        try { deps.stopInternalTurn(ctx.pid, { hard: true, allTasks: true }); } catch {}
+      }
+      return;
+    }
+    // 进程已启动，等待 turnEnd 钩子回调 settleRun
+  } catch (err) {
+    if (checkAborted()) return;
+    await settleRun(ctx, {
+      outcome: 'failed',
+      errorCode: 'AUTO_START_FAILED',
+      error: summarizeTurnError(err?.message || '自动化执行异常', 400) || '自动化执行异常',
+    });
+  }
+}
+
+/**
+ * 执行一次已进入 executing 状态的 Run，返回可等待收敛的 ctx 对象。
+ */
+export function executeRun(taskSnapshot, runSnapshot, { onSettled } = {}) {
+  installAutomationsRuntime();
+  const key = crypto.randomBytes(24).toString('hex');
+  const abortController = new AbortController();
+  let resolveSettle;
+  const settlePromise = new Promise((r) => { resolveSettle = r; });
+
+  const ctx = {
+    runId: runSnapshot.id,
+    taskId: taskSnapshot.id,
+    key,
+    task: { ...taskSnapshot },
+    run: { ...runSnapshot },
+    effectiveCwd: runSnapshot.effectiveCwd || taskSnapshot.cwd,
+    managedWorktree: null,
+    abortController,
+    pid: null,
+    cancelReason: null,
+    settled: false,
+    settlePromise,
+    resolveSettle,
+    timeoutTimer: null,
+    hardStopTimer: null,
+    onSettled,
+  };
+
+  activeRuns.set(ctx.runId, ctx);
+
+  // 一进入 executing 立即武装总超时定时器（贯穿建树 / 30s 退避 / 执行全阶段）
+  const timeoutMs = deps.timeoutMsOf(ctx.task);
+  ctx.timeoutTimer = setTimeout(() => {
+    ctx.timeoutTimer = null;
+    requestStop(ctx.runId, 'timeout');
+  }, timeoutMs);
+  ctx.timeoutTimer.unref?.();
+
+  void runPipeline(ctx);
+  return ctx;
+}
