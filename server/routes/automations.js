@@ -14,6 +14,8 @@ import {
   dirtyFiles,
   inspectWorktreeChanges,
   removeManagedWorktree,
+  isLexicalAutoWorktreePath,
+  sameWorktreePath,
   normPath,
   isValidCommitSha,
 } from '../services/worktree-ops.js';
@@ -53,7 +55,7 @@ import {
   updateMaxConcurrentRuns,
   syncSchedulerTimers,
 } from '../services/automations-scheduler.js';
-import { markTaskDeleted } from '../services/automations-runner.js';
+import { markTaskDeleted, isWorktreePathInActiveRun } from '../services/automations-runner.js';
 import { broadcast } from '../broadcast.js';
 
 const router = Router();
@@ -63,6 +65,13 @@ const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?
 
 function sendError(res, err) {
   if (err instanceof AutomationError) {
+    if (err.status >= 500) {
+      return res.status(err.status).json({
+        ok: false,
+        code: err.code,
+        error: err.message,
+      });
+    }
     return res.status(err.status).json({
       ok: false,
       code: err.code,
@@ -185,6 +194,14 @@ async function preflightSyncRun(task) {
   if (task.executionEnv === 'worktree') {
     const reusing = await hasReusableManagedWorktree(task, rootReal);
     if (!reusing) {
+      // 代码致命 #3: reuse 托管目录已被外部删除时，先释放该已丢失路径占用的旧 retained 配额，避免误拦重建
+      if (task.sessionMode === 'reuse' && task.managedWorktreePath) {
+        let oldDirExists = false;
+        try { oldDirExists = (await fsp.stat(task.managedWorktreePath)).isDirectory(); } catch {}
+        if (!oldDirExists) {
+          await markWorktreeRunsStatus(task.managedWorktreePath, 'auto_cleaned');
+        }
+      }
       const runsState = await readRunsState();
       const counts = countRetainedWorktrees(runsState.runs, task.id);
       if (
@@ -205,13 +222,12 @@ async function preflightSyncRun(task) {
  * 将 automation-runs.json 中指向同一规范化工作树路径的所有 retained 记录批量更新为目标状态（auto_cleaned / cleaned）。
  */
 async function markWorktreeRunsStatus(wtPath, newStatus) {
-  const targetNorm = normPath(wtPath);
-  if (!targetNorm) return [];
+  if (typeof wtPath !== 'string' || !wtPath) return [];
   const updatedDtos = [];
-  await mutateRunsState((state) => {
+  await mutateRunsState(async (state) => {
     let changed = false;
     for (const r of state.runs) {
-      if (r.worktree?.status === 'retained' && r.worktree.path && normPath(r.worktree.path) === targetNorm) {
+      if (r.worktree?.status === 'retained' && r.worktree.path && await sameWorktreePath(r.worktree.path, wtPath)) {
         r.worktree = { ...r.worktree, status: newStatus };
         updatedDtos.push(toRunDto(r));
         changed = true;
@@ -243,16 +259,18 @@ async function disposeManagedWorktreeOnChange(task) {
     if (!root) return { retainedWorktreePath: wtPath };
     let rootReal = root;
     try { rootReal = await fsp.realpath(root); } catch {}
-    // 确保内部信任以便在低版本 CLI 下对托管树执行 status / inspect
-    try { await isManagedWorktreeTrustedForInternal({ mainCwd: rootReal, wtPath }); } catch {}
+    // I1: 强制核验受管范围返回 trusted === true，绝不忽略返回值
+    const tr = await isManagedWorktreeTrustedForInternal({ mainCwd: rootReal, wtPath });
+    if (tr?.trusted !== true) {
+      return { retainedWorktreePath: wtPath };
+    }
 
     // 定位最初基线 baseHead（该路径在 runs 中最早记录的合法 40hex baseHead，缺省回落主仓当前 HEAD）
     const runsState = await readRunsState();
-    const targetNorm = normPath(wtPath);
     let baseHead = null;
     for (let i = runsState.runs.length - 1; i >= 0; i -= 1) {
       const r = runsState.runs[i];
-      if (r.worktree?.path && normPath(r.worktree.path) === targetNorm && isValidCommitSha(r.worktree.baseHead)) {
+      if (r.worktree?.path && await sameWorktreePath(r.worktree.path, wtPath) && isValidCommitSha(r.worktree.baseHead)) {
         baseHead = r.worktree.baseHead;
         break;
       }
@@ -280,6 +298,7 @@ async function disposeManagedWorktreeOnChange(task) {
         wtPath,
         force: false,
         deleteBranch: true,
+        allowedBranchPrefix: 'gui/auto-',
         timeoutMs: 15_000,
       });
       await markWorktreeRunsStatus(wtPath, 'auto_cleaned');
@@ -575,9 +594,6 @@ router.patch('/automations/runs/:runId', async (req, res) => {
       }
 
       const nextArchived = hasArchived ? body.archived : hit.archived;
-      if (hit.archived === true && nextArchived === true && hasRead && body.read === false) {
-        throw new AutomationError(409, 'AUTO_RUN_ARCHIVED', '已归档记录需先取消归档再标为未读');
-      }
       if (nextArchived === true && hasRead && body.read === false) {
         throw new AutomationError(409, 'AUTO_RUN_ARCHIVED', '已归档记录需先取消归档再标为未读');
       }
@@ -667,17 +683,20 @@ router.delete('/automations/runs/:runId/worktree', async (req, res) => {
     }
 
     if (existsOnDisk) {
-      if (rootReal) {
-        const rootDeny = await workspaceTrustGate(rootReal);
-        if (rootDeny) throwTrustDeny(rootDeny);
-        try { await isManagedWorktreeTrustedForInternal({ mainCwd: rootReal, wtPath }); } catch {}
+      if (!rootReal) {
+        throw new AutomationError(400, 'AUTO_WORKTREE_UNAVAILABLE', '无法定位目标工作树所属 Git 仓库根');
+      }
+      const rootDeny = await workspaceTrustGate(rootReal, { fresh: true });
+      if (rootDeny) throwTrustDeny(rootDeny);
+      // I1: 强制 4 条件受管范围核验，必须 trusted === true 才允许清理
+      const tr = await isManagedWorktreeTrustedForInternal({ mainCwd: rootReal, wtPath });
+      if (tr?.trusted !== true) {
+        throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树不在自动化受管范围内，已拒绝清理');
       }
       if (!force) {
-        let dirtyCount = hit.worktree.dirtyFileCount || 0;
-        try {
-          const files = await dirtyFiles(wtPath, { timeoutMs: 10_000 });
-          dirtyCount = files.filter((f) => !f.origin).length;
-        } catch {}
+        // I1: force=false 时 dirtyFiles 失败必须直接上抛，绝不静默回退旧快照导致误删脏树
+        const files = await dirtyFiles(wtPath, { timeoutMs: 10_000 });
+        const dirtyCount = files.filter((f) => !f.origin).length;
         if (dirtyCount > 0) {
           throw new AutomationError(
             409,
@@ -687,18 +706,27 @@ router.delete('/automations/runs/:runId/worktree', async (req, res) => {
           );
         }
       }
-      if (rootReal) {
-        await removeManagedWorktree({
-          cwd: rootReal,
-          root: rootReal,
-          wtPath,
-          force,
-          deleteBranch,
-          timeoutMs: 15_000,
-        });
+      // I1 防 TOCTOU：真正删树前二次复核任务运行态与活跃运行工作树路径占用
+      if (isTaskRunning(hit.taskId) || await isWorktreePathInActiveRun(wtPath)) {
+        throw new AutomationError(409, 'AUTO_TASK_RUNNING', '该自动化任务正在运行中');
       }
+      await removeManagedWorktree({
+        cwd: rootReal,
+        root: rootReal,
+        wtPath,
+        force,
+        deleteBranch,
+        allowedBranchPrefix: 'gui/auto-',
+        timeoutMs: 15_000,
+      });
     } else if (rootReal) {
-      // 目录已被外部删掉，仍清理残留 git worktree 元数据与分支
+      // 目录已被外部删掉：校验词法受管路径后再清理残留 git worktree 元数据与受管分支
+      if (!isLexicalAutoWorktreePath(rootReal, wtPath)) {
+        throw new AutomationError(403, 'AUTO_WORKTREE_UNTRUSTED', '目标工作树路径不在自动化受管范围内，已拒绝清理');
+      }
+      if (isTaskRunning(hit.taskId) || await isWorktreePathInActiveRun(wtPath)) {
+        throw new AutomationError(409, 'AUTO_TASK_RUNNING', '该自动化任务正在运行中');
+      }
       try {
         await removeManagedWorktree({
           cwd: rootReal,
@@ -706,6 +734,7 @@ router.delete('/automations/runs/:runId/worktree', async (req, res) => {
           wtPath,
           force: true,
           deleteBranch,
+          allowedBranchPrefix: 'gui/auto-',
           timeoutMs: 15_000,
         });
       } catch {}
@@ -713,11 +742,10 @@ router.delete('/automations/runs/:runId/worktree', async (req, res) => {
 
     // ④ 清理成功后，同步将所有指向同一规范化路径的 retained Run 置为 cleaned，并清空对应任务指针
     const updatedDtos = await markWorktreeRunsStatus(wtPath, 'cleaned');
-    const targetNorm = normPath(wtPath);
-    await mutateTasksState((state) => {
+    await mutateTasksState(async (state) => {
       let changed = false;
       for (const t of state.tasks) {
-        if (t.managedWorktreePath && normPath(t.managedWorktreePath) === targetNorm) {
+        if (t.managedWorktreePath && await sameWorktreePath(t.managedWorktreePath, wtPath)) {
           t.managedWorktreePath = null;
           t.managedWorktreeBranch = null;
           changed = true;
@@ -782,25 +810,24 @@ router.patch('/automations/:id', async (req, res) => {
       });
     }
 
-    let retainedWorktreePath = null;
-    if (envChanged && existing.managedWorktreePath) {
-      const disposed = await disposeManagedWorktreeOnChange(existing);
-      retainedWorktreePath = disposed.retainedWorktreePath;
-    }
-
     const scheduleChanged = fields.scheduleType !== existing.scheduleType
       || (fields.cronExpr ?? null) !== (existing.cronExpr ?? null)
       || (fields.runAt ?? null) !== (existing.runAt ?? null)
       || fields.timezone !== existing.timezone;
 
+    // 代码重要 #3: 先在 mutateTasksState 内原子校验 !isTaskRunning(id) 并清空指针落盘，随后再清理旧托管工作树
     const nowIso = new Date(nowMs).toISOString();
     let updatedTask = null;
+    let oldSnapshotForWorktree = null;
     const tasksState = await mutateTasksState((state) => {
       const idx = state.tasks.findIndex((t) => t.id === id);
       if (idx === -1) throw new AutomationError(404, 'AUTO_TASK_NOT_FOUND', '自动化任务不存在');
       const cur = state.tasks[idx];
       if (envChanged && isTaskRunning(id)) {
         throw new AutomationError(409, 'AUTO_TASK_RUNNING', '该自动化任务正在运行中');
+      }
+      if (envChanged && cur.managedWorktreePath) {
+        oldSnapshotForWorktree = { ...cur };
       }
 
       let nextRunAt = cur.nextRunAt;
@@ -821,6 +848,12 @@ router.patch('/automations/:id', async (req, res) => {
       updatedTask = nextTask;
       return { changed: true, result: structuredClone(state) };
     });
+
+    let retainedWorktreePath = null;
+    if (oldSnapshotForWorktree) {
+      const disposed = await disposeManagedWorktreeOnChange(oldSnapshotForWorktree);
+      retainedWorktreePath = disposed.retainedWorktreePath;
+    }
 
     await syncSchedulerTimers();
 

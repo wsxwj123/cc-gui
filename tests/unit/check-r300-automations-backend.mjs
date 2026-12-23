@@ -840,3 +840,634 @@ test('8. settleRun 时序回归：先回写 tasks.json 再写 runs.json 终态�
     runner._resetRunnerStateForTest();
   }
 });
+
+test('9. 安全致命 F1 & 重要 #1: 重名绝不删旧目录、listWorktrees 失败不吞错、inspectWorktreeChanges 不吞错', async () => {
+  const repo = path.join(HOME_DIR, 'f1-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+  fs.writeFileSync(path.join(repo, 'README.md'), 'init\n');
+  execFileSync('git', ['add', '.'], { cwd: repo });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo });
+  await pretrustInProcess(repo);
+
+  // 1. 重名建树直接 409，绝不删除已存在目录及其内容
+  const created = await wtOps.createManagedWorktree({ cwd: repo, root: repo, name: 'auto-f1dup', requireHead: true });
+  const sentinel = path.join(created.path, 'keep-me.txt');
+  fs.writeFileSync(sentinel, 'do-not-delete');
+
+  await assert.rejects(
+    () => wtOps.createManagedWorktree({ cwd: repo, root: repo, name: 'auto-f1dup', requireHead: true }),
+    (err) => err?.status === 409 && err?.code === 'AUTO_WORKTREE_ALREADY_EXISTS',
+  );
+  assert.equal(fs.existsSync(sentinel), true, '重名建树失败绝不能删除已存在目录');
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'do-not-delete');
+
+  // 2. reuse + existsOnDisk=true 但 listWorktrees 抛错：直接终止失败，绝不触发重建
+  runner._resetRunnerStateForTest();
+  runner.installAutomationsRuntime();
+  let createCalled = 0;
+  runner._setRunnerDepsForTest({
+    listWorktrees: async () => { throw new Error('simulated git worktree list failure'); },
+    createManagedWorktree: async () => { createCalled += 1; throw new Error('must not recreate'); },
+  });
+  const f1Task = {
+    id: crypto.randomUUID(),
+    name: 'F1ListFail',
+    prompt: 'check',
+    cwd: repo,
+    executionEnv: 'worktree',
+    worktreeBaseRef: null,
+    scheduleType: 'manual',
+    cronExpr: null,
+    timezone: 'UTC',
+    nextRunAt: null,
+    permissionMode: 'default',
+    model: 'r300-unit-model',
+    sessionMode: 'reuse',
+    lastSessionId: null,
+    managedWorktreePath: created.path,
+    managedWorktreeBranch: created.branch,
+    timeoutMinutes: 5,
+    enabled: false,
+    lastRunAt: null,
+    lastRunId: null,
+    lastRunStatus: null,
+    lastOverlapSkippedAt: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  const f1Run = {
+    id: crypto.randomUUID(),
+    taskId: f1Task.id,
+    taskName: f1Task.name,
+    cwd: repo,
+    effectiveCwd: repo,
+    projectHash: null,
+    trigger: 'manual',
+    scheduledFor: null,
+    status: 'running',
+    phase: 'executing',
+    sessionId: null,
+    sessionMode: 'reuse',
+    sessionFallback: null,
+    executionEnv: 'worktree',
+    permissionMode: 'default',
+    model: 'r300-unit-model',
+    worktree: null,
+    headlessDenyCount: 0,
+    summary: null,
+    errorCode: null,
+    error: null,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    durationMs: null,
+    read: true,
+    archived: false,
+  };
+  await store.mutateTasksState((s) => { s.tasks.push(f1Task); });
+  await store.mutateRunsState((s) => { s.runs.push(f1Run); });
+  try {
+    const fin = await new Promise((r) => runner.executeRun(f1Task, f1Run, { onSettled: (_a, _b, dto) => r(dto) }));
+    assert.equal(fin.status, 'failed');
+    assert.equal(fin.errorCode, 'AUTO_WORKTREE_CREATE_FAILED');
+    assert.equal(createCalled, 0, 'listWorktrees 抛错不得吞错触发 createManagedWorktree 重建');
+  } finally {
+    runner._setRunnerDepsForTest(null);
+  }
+
+  // 3. inspectWorktreeChanges 不静默吞 rev-list 异常（不存在的 baseHead SHA 须上抛，不能误报 ahead=0）
+  await assert.rejects(
+    () => wtOps.inspectWorktreeChanges(repo, created.path, 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'),
+    /./,
+  );
+});
+
+test('10. 安全致命 F2: computer-use 会话钩子与授权钩子彻底隔离 headless 自动化回合', async () => {
+  const cuSession = await import('../../server/computer-use/cu-session.js');
+  const cuAccessRoute = await import('../../server/routes/computer-use-access.js');
+  const cuAccessSvcMod = await import('../../server/computer-use/cu-access.js');
+
+  let ensureRuntimeCalls = 0;
+  const fakeManager = {
+    async ensureRuntime() {
+      ensureRuntimeCalls += 1;
+      return { socket: '/tmp/fake-cu.sock' };
+    },
+    getSocket() { return '/tmp/fake-cu.sock'; },
+    registerClient() {},
+    unregisterClient() {},
+    clientCount() { return 0; },
+    async stopAll() { return { stopped: 0 }; },
+  };
+  const cuHandle = cuSession.installComputerUseSession({
+    manager: fakeManager,
+    driver: { path: '/usr/bin/true' },
+    readState: () => ({ enabled: true, thirdPartyLoad: true }),
+    readGrants: () => ({ version: 2, grants: [] }),
+  });
+  cuAccessRoute.installComputerUseAccess();
+
+  const cuSvc = cuAccessSvcMod.getCuAccessService();
+  const origHandleTurnStopped = cuSvc.handleTurnStopped.bind(cuSvc);
+  let turnStoppedCalls = 0;
+  cuSvc.handleTurnStopped = (...args) => {
+    turnStoppedCalls += 1;
+    return origHandleTurnStopped(...args);
+  };
+
+  runner._resetRunnerStateForTest();
+  runner.installAutomationsRuntime();
+  const f2Task = {
+    id: crypto.randomUUID(),
+    name: 'F2HeadlessIsolation',
+    prompt: 'no cu',
+    cwd: WORK_DIR,
+    executionEnv: 'local',
+    worktreeBaseRef: null,
+    scheduleType: 'manual',
+    cronExpr: null,
+    timezone: 'UTC',
+    nextRunAt: null,
+    permissionMode: 'default',
+    model: 'r300-unit-model',
+    sessionMode: 'new',
+    lastSessionId: null,
+    managedWorktreePath: null,
+    managedWorktreeBranch: null,
+    timeoutMinutes: 5,
+    enabled: false,
+    lastRunAt: null,
+    lastRunId: null,
+    lastRunStatus: null,
+    lastOverlapSkippedAt: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  const f2Run = {
+    id: crypto.randomUUID(),
+    taskId: f2Task.id,
+    taskName: f2Task.name,
+    cwd: WORK_DIR,
+    effectiveCwd: WORK_DIR,
+    projectHash: null,
+    trigger: 'manual',
+    scheduledFor: null,
+    status: 'running',
+    phase: 'executing',
+    sessionId: null,
+    sessionMode: 'new',
+    sessionFallback: null,
+    executionEnv: 'local',
+    permissionMode: 'default',
+    model: 'r300-unit-model',
+    worktree: null,
+    headlessDenyCount: 0,
+    summary: null,
+    errorCode: null,
+    error: null,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    durationMs: null,
+    read: true,
+    archived: false,
+  };
+  await store.mutateTasksState((s) => { s.tasks.push(f2Task); });
+  await store.mutateRunsState((s) => { s.runs.push(f2Run); });
+
+  let observedMcpKeys = [];
+  sdkCtl.reply = async () => {
+    const opts = sdkCalls[sdkCalls.length - 1].options;
+    observedMcpKeys = Object.keys(opts.mcpServers || {});
+    return 'isolated';
+  };
+
+  try {
+    const fin = await new Promise((r) => runner.executeRun(f2Task, f2Run, { onSettled: (_a, _b, dto) => r(dto) }));
+    assert.equal(fin.status, 'succeeded');
+    assert.equal(ensureRuntimeCalls, 0, 'headless 回合绝不得触发 cu-session ensureRuntime');
+    assert.equal(observedMcpKeys.includes(cuSession.MCP_SERVER_NAME), false, 'headless 不得注入 computer-use MCP');
+    assert.equal(observedMcpKeys.includes(cuSession.ACCESS_MCP_SERVER_NAME), false, 'headless 不得注入 computer-use access MCP');
+    assert.equal(turnStoppedCalls, 0, '自动化回合不得触发 cu-access handleTurnStopped');
+  } finally {
+    sdkCtl.reply = null;
+    cuSvc.handleTurnStopped = origHandleTurnStopped;
+    cuHandle.uninstall();
+    runner._resetRunnerStateForTest();
+  }
+});
+
+test('11. 安全重要 I1 & I2: 拒删非受管工作树/非 gui/auto- 分支，500 响应剥离 cause 与绝对路径', async () => {
+  // I2-a: AutomationError 剥离 extra.cause 到 Error.cause
+  const rawCause = Object.assign(new Error('EACCES: /private/secret/automations.json'), { path: '/private/secret/automations.json' });
+  const aErr = new store.AutomationError(500, 'AUTO_STORAGE_FAILED', '保存自动化数据失败，请重试', {
+    cause: rawCause,
+    internalPath: '/private/secret/automations.json',
+  });
+  assert.equal(aErr.cause, rawCause);
+  assert.equal(Object.hasOwn(aErr.extra, 'cause'), false);
+
+  // I1: 构造真实仓库 + 用户非受管 worktree（非 auto-* 且分支为 feature/user-branch）
+  const repo = path.join(HOME_DIR, 'i1-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'hi\n');
+  execFileSync('git', ['add', '.'], { cwd: repo });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo });
+  await pretrustInProcess(repo);
+
+  const userWt = path.join(HOME_DIR, 'i1-repo-worktrees', 'manual-user-wt');
+  fs.mkdirSync(path.dirname(userWt), { recursive: true });
+  execFileSync('git', ['worktree', 'add', '-b', 'feature/user-branch', '--', userWt, 'HEAD'], { cwd: repo });
+
+  // removeManagedWorktree 带 allowedBranchPrefix: 'gui/auto-' 拒绝删除非受管分支
+  const autoWt = await wtOps.createManagedWorktree({ cwd: repo, root: repo, name: 'auto-branchguard', requireHead: true });
+  execFileSync('git', ['checkout', '-b', 'feature/custom-non-auto'], { cwd: autoWt.path });
+  const rmRes = await wtOps.removeManagedWorktree({
+    cwd: repo,
+    root: repo,
+    wtPath: autoWt.path,
+    force: true,
+    deleteBranch: true,
+    allowedBranchPrefix: 'gui/auto-',
+  });
+  assert.equal(rmRes.branchDeleted, false);
+  assert.ok(rmRes.branchError && rmRes.branchError.includes('feature/custom-non-auto'));
+  const branchList = execFileSync('git', ['branch', '--list', 'feature/custom-non-auto'], { cwd: repo, encoding: 'utf8' });
+  assert.ok(branchList.includes('feature/custom-non-auto'), '非 gui/auto- 分支必须保留');
+
+  // DELETE /api/automations/runs/:id/worktree 对非 auto-*（存在与不存在两种情况）均返 403 AUTO_WORKTREE_UNTRUSTED
+  const fakeTaskId = crypto.randomUUID();
+  const runExistNonAuto = crypto.randomUUID();
+  const runMissingNonAuto = crypto.randomUUID();
+  await store.mutateRunsState((s) => {
+    s.runs.unshift(
+      {
+        id: runExistNonAuto,
+        taskId: fakeTaskId,
+        taskName: 'I1Exist',
+        cwd: repo,
+        effectiveCwd: userWt,
+        projectHash: null,
+        trigger: 'manual',
+        scheduledFor: null,
+        status: 'succeeded',
+        phase: 'done',
+        sessionId: null,
+        sessionMode: 'new',
+        sessionFallback: null,
+        executionEnv: 'worktree',
+        permissionMode: 'default',
+        model: null,
+        worktree: { path: userWt, branch: 'feature/user-branch', baseHead: null, status: 'retained', dirtyFileCount: 0, aheadCommitCount: 0 },
+        headlessDenyCount: 0,
+        summary: null,
+        errorCode: null,
+        error: null,
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        durationMs: 1,
+        read: false,
+        archived: false,
+      },
+      {
+        id: runMissingNonAuto,
+        taskId: fakeTaskId,
+        taskName: 'I1Missing',
+        cwd: repo,
+        effectiveCwd: path.join(HOME_DIR, 'i1-repo-worktrees', 'manual-deleted'),
+        projectHash: null,
+        trigger: 'manual',
+        scheduledFor: null,
+        status: 'succeeded',
+        phase: 'done',
+        sessionId: null,
+        sessionMode: 'new',
+        sessionFallback: null,
+        executionEnv: 'worktree',
+        permissionMode: 'default',
+        model: null,
+        worktree: { path: path.join(HOME_DIR, 'i1-repo-worktrees', 'manual-deleted'), branch: 'main', baseHead: null, status: 'retained', dirtyFileCount: 0, aheadCommitCount: 0 },
+        headlessDenyCount: 0,
+        summary: null,
+        errorCode: null,
+        error: null,
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        durationMs: 1,
+        read: false,
+        archived: false,
+      },
+    );
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api', autoRoutes);
+  const httpSrv = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  try {
+    const port = httpSrv.address().port;
+    const r1 = await fetch(`http://127.0.0.1:${port}/api/automations/runs/${runExistNonAuto}/worktree?force=1`, { method: 'DELETE' });
+    assert.equal(r1.status, 403);
+    const b1 = await r1.json();
+    assert.equal(b1.code, 'AUTO_WORKTREE_UNTRUSTED');
+    assert.equal(fs.existsSync(userWt), true, '非受管用户 worktree 目录绝不得被删除');
+
+    const r2 = await fetch(`http://127.0.0.1:${port}/api/automations/runs/${runMissingNonAuto}/worktree?force=1`, { method: 'DELETE' });
+    assert.equal(r2.status, 403);
+    const b2 = await r2.json();
+    assert.equal(b2.code, 'AUTO_WORKTREE_UNTRUSTED');
+
+    // I2-b: 制造写入 500 AUTO_STORAGE_FAILED（将 automations.json 临时换为目录触发 EISDIR），断言响应不含 cause 与路径
+    const tasksFile = store.tasksFilePath();
+    const bakBuf = fs.existsSync(tasksFile) ? fs.readFileSync(tasksFile) : null;
+    try {
+      fs.rmSync(tasksFile, { force: true });
+      fs.mkdirSync(tasksFile);
+      const r500 = await fetch(`http://127.0.0.1:${port}/api/automations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Trigger500',
+          prompt: 'hello',
+          cwd: WORK_DIR,
+          scheduleType: 'cron',
+          cronExpr: '0 9 * * *',
+          timezone: 'UTC',
+        }),
+      });
+      assert.equal(r500.status, 500);
+      const rawText = await r500.text();
+      const j500 = JSON.parse(rawText);
+      assert.deepEqual(Object.keys(j500).sort(), ['code', 'error', 'ok']);
+      assert.equal(j500.code, 'AUTO_STORAGE_FAILED');
+      assert.equal(rawText.includes('cause'), false);
+      assert.equal(rawText.includes(HOME_DIR), false);
+    } finally {
+      fs.rmSync(tasksFile, { recursive: true, force: true });
+      if (bakBuf !== null) fs.writeFileSync(tasksFile, bakBuf, { mode: 0o600 });
+    }
+  } finally {
+    httpSrv.close();
+  }
+});
+
+test('12. 代码致命 #1 & #2: 排队防饥饿、launching 取消防复活与 settleRun 收尾期取消等待', async () => {
+  scheduler._resetSchedulerStateForTest();
+  runner._resetRunnerStateForTest();
+  runner.installAutomationsRuntime();
+  await store.mutateTasksState((s) => { s.settings.maxConcurrentRuns = 1; });
+
+  const makeLocalTask = (name) => ({
+    id: crypto.randomUUID(),
+    name,
+    prompt: 'sched check',
+    cwd: WORK_DIR,
+    executionEnv: 'local',
+    worktreeBaseRef: null,
+    scheduleType: 'manual',
+    cronExpr: null,
+    timezone: 'UTC',
+    nextRunAt: null,
+    permissionMode: 'default',
+    model: 'r300-unit-model',
+    sessionMode: 'new',
+    lastSessionId: null,
+    managedWorktreePath: null,
+    managedWorktreeBranch: null,
+    timeoutMinutes: 5,
+    enabled: false,
+    lastRunAt: null,
+    lastRunId: null,
+    lastRunStatus: null,
+    lastOverlapSkippedAt: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+
+  // 1. 致命 #1: 任务 A 占满 1 槽位；提交任务 B 时在 hasSlot=false 已锁定且仍在 launchingRuns 的瞬间释放 A 槽位，
+  //    断言 B 入队后立刻被 drainQueue 拉起执行，绝不永久停在 queued 饥饿
+  const taskA = makeLocalTask('StarveA');
+  const taskB = makeLocalTask('StarveB');
+  await store.mutateTasksState((s) => { s.tasks.push(taskA, taskB); });
+
+  const executedIds = [];
+  let releaseA = null;
+  let resolveBExecuted = null;
+  const bExecutedPromise = new Promise((r) => { resolveBExecuted = r; });
+  let releasedDuringBLaunch = false;
+  scheduler._setSchedulerDepsForTest({
+    executeRun: (t, r, { onSettled }) => {
+      executedIds.push(t.id);
+      if (t.id === taskA.id) {
+        releaseA = () => onSettled(r.id, t.id, { ...r, status: 'succeeded', phase: 'done' });
+      } else if (t.id === taskB.id) {
+        onSettled(r.id, t.id, { ...r, status: 'succeeded', phase: 'done' });
+        resolveBExecuted();
+      }
+    },
+    broadcast: (evt) => {
+      if (!releasedDuringBLaunch && evt?.type === 'automation:run-updated' && evt.run?.taskId === taskB.id && evt.run?.phase === 'queued') {
+        releasedDuringBLaunch = true;
+        // 此时 submitRun(taskB) 已锁定 hasSlot=false 且仍在 launchingRuns 中尚未 fifoQueue.push
+        releaseA();
+      }
+    },
+  });
+
+  try {
+    const subA = await scheduler.submitRun(taskA, { trigger: 'manual' });
+    assert.equal(subA.queued, false);
+    assert.ok(releaseA);
+
+    const subB = await scheduler.submitRun(taskB, { trigger: 'manual' });
+    assert.equal(releasedDuringBLaunch, true, '应在 taskB launching 窗口内释放 A');
+    assert.equal(subB.queued, true);
+
+    await Promise.race([
+      bExecutedPromise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('taskB 排队饥饿未拉起')), 2000)),
+    ]);
+    assert.deepEqual(executedIds, [taskA.id, taskB.id]);
+    assert.equal(scheduler.isTaskRunning(taskB.id), false);
+
+    // 2. 致命 #1: submitRun 占位期间 cancelRun 精准命中 launchingRuns，绝不启动 executeRun 复活
+    const taskC = makeLocalTask('CancelDuringLaunch');
+    await store.mutateTasksState((s) => { s.tasks.push(taskC); });
+    let cExecCount = 0;
+    let cancelCPromise = null;
+    scheduler._setSchedulerDepsForTest({
+      executeRun: (t, r, { onSettled }) => {
+        if (t.id === taskC.id) cExecCount += 1;
+        onSettled(r.id, t.id, { ...r, status: 'succeeded', phase: 'done' });
+      },
+      broadcast: (evt) => {
+        if (!cancelCPromise && evt?.type === 'automation:run-updated' && evt.run?.taskId === taskC.id && evt.run?.status === 'running') {
+          // 此时 taskC 仍在 launchingRuns 中，尚未移交 executeRun
+          assert.equal(scheduler.getRunningRunIdForTask(taskC.id), evt.run.id);
+          cancelCPromise = scheduler.cancelRun(evt.run.id);
+        }
+      },
+    });
+    const subC = await scheduler.submitRun(taskC, { trigger: 'manual' });
+    assert.ok(cancelCPromise, '应在 launchingRuns 窗口内触发 cancelRun');
+    const cancelRes = await cancelCPromise;
+    assert.equal(subC.run.status, 'cancelled');
+    assert.equal(cancelRes.run?.status, 'cancelled');
+    assert.equal(cExecCount, 0, 'launching 期被取消的 Run 绝不得再调用 executeRun 复活');
+    assert.equal(scheduler.isTaskRunning(taskC.id), false);
+  } finally {
+    scheduler._setSchedulerDepsForTest(null);
+  }
+
+  // 3. 致命 #2: settleRun 收尾期（ctx.settled=true 但尚未落盘完毕）activeRuns 仍在位，cancelRun 应等待停稳而非掉入孤儿分支覆写终态
+  scheduler._resetSchedulerStateForTest();
+  runner._resetRunnerStateForTest();
+  runner.installAutomationsRuntime();
+  const taskD = makeLocalTask('SettleWindowCancel');
+  await store.mutateTasksState((s) => { s.tasks.push(taskD); });
+
+  let inSettleResolve;
+  const inSettlePromise = new Promise((r) => { inSettleResolve = r; });
+  runner._setRunnerDepsForTest({
+    mutateTasksState: async (fn) => {
+      inSettleResolve();
+      await new Promise((r) => setTimeout(r, 120));
+      return store.mutateTasksState(fn);
+    },
+  });
+  sdkCtl.reply = async () => 'done-before-cancel';
+  try {
+    const { run } = await scheduler.submitRun(taskD, { trigger: 'manual' });
+    await inSettlePromise;
+    // 此时 ctx.settled 已为 true，但 settleRun 仍在 120ms 回写中：activeRuns 必仍在位
+    assert.equal(scheduler.getRunningRunIdForTask(taskD.id), run.id);
+    assert.ok(runner.getActiveRunContext(run.id), 'settleRun 未完成前 activeRuns 必须保留');
+
+    const cancelRes = await scheduler.cancelRun(run.id);
+    assert.equal(cancelRes.run?.status, 'succeeded', 'cancelRun 应等待已进入收尾的 settlePromise 完成，不得落入孤儿分支覆写为 cancelled');
+    assert.equal(runner.getActiveRunContext(run.id), null, 'settleRun 完成后应从 activeRuns 清理');
+    assert.equal(scheduler.isTaskRunning(taskD.id), false);
+  } finally {
+    sdkCtl.reply = null;
+    runner._setRunnerDepsForTest(null);
+    scheduler._resetSchedulerStateForTest();
+    runner._resetRunnerStateForTest();
+  }
+});
+
+test('13. 代码致命 #3: 未手动 prune 直接删 reuse 目录且满 5/5 配额时，自动释配额并按最新 HEAD 重建', async () => {
+  scheduler._resetSchedulerStateForTest();
+  runner._resetRunnerStateForTest();
+  runner.installAutomationsRuntime();
+  await store.mutateTasksState((s) => { s.settings.maxConcurrentRuns = 2; });
+
+  const repo = path.join(HOME_DIR, 'f3-recreate-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+  fs.writeFileSync(path.join(repo, 'v.txt'), 'v1\n');
+  execFileSync('git', ['add', '.'], { cwd: repo });
+  execFileSync('git', ['commit', '-m', 'c1'], { cwd: repo });
+  const head1 = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  await pretrustInProcess(repo);
+
+  const reuseTask = {
+    id: crypto.randomUUID(),
+    name: 'ReuseHeadRecreate',
+    prompt: 'check head',
+    cwd: repo,
+    executionEnv: 'worktree',
+    worktreeBaseRef: null,
+    scheduleType: 'manual',
+    cronExpr: null,
+    timezone: 'UTC',
+    nextRunAt: null,
+    permissionMode: 'default',
+    model: 'r300-unit-model',
+    sessionMode: 'reuse',
+    lastSessionId: null,
+    managedWorktreePath: null,
+    managedWorktreeBranch: null,
+    timeoutMinutes: 5,
+    enabled: false,
+    lastRunAt: null,
+    lastRunId: null,
+    lastRunStatus: null,
+    lastOverlapSkippedAt: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  await store.mutateTasksState((s) => { s.tasks.push(reuseTask); });
+
+  sdkCtl.reply = async () => 'ok';
+  const app = express();
+  app.use(express.json());
+  app.use('/api', autoRoutes);
+  const httpSrv = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  try {
+    const port = httpSrv.address().port;
+    const waitTerminal = async (runId) => {
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        const st = await store.readRunsState();
+        const hit = st.runs.find((r) => r.id === runId);
+        if (hit && hit.status !== 'running') return hit;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error(`timeout waiting run ${runId}`);
+    };
+
+    // Run 1 建立 reuse 工作树（停在 head1）
+    const r1Res = await fetch(`http://127.0.0.1:${port}/api/automations/${reuseTask.id}/run`, { method: 'POST' });
+    assert.equal(r1Res.status, 202);
+    const r1Body = await r1Res.json();
+    const run1 = await waitTerminal(r1Body.run.id);
+    assert.equal(run1.status, 'succeeded');
+    assert.equal(run1.worktree?.baseHead, head1);
+    const oldWtPath = run1.worktree.path;
+
+    // 推进主仓 HEAD 到 head2
+    fs.writeFileSync(path.join(repo, 'v.txt'), 'v2\n');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'c2'], { cwd: repo });
+    const head2 = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    assert.notEqual(head1, head2);
+
+    // 额外塞 4 条不同路径 retained 使该任务总 retained 恰好达到单任务上限 5/5
+    await store.mutateRunsState((s) => {
+      for (let i = 0; i < 4; i += 1) {
+        s.runs.unshift({
+          ...run1,
+          id: crypto.randomUUID(),
+          worktree: { ...run1.worktree, path: path.join(HOME_DIR, `other-wt-${i}`), branch: `gui/auto-other-${i}`, status: 'retained' },
+        });
+      }
+    });
+
+    // 直接删目录，故意不跑 git worktree prune，也不删 gui/auto-*-reuse 分支
+    fs.rmSync(oldWtPath, { recursive: true, force: true });
+
+    // Run 2 通过真实 API 触发：应释放已丢失旧目录配额不被 409 拦，且从最新 head2 重建
+    const r2Res = await fetch(`http://127.0.0.1:${port}/api/automations/${reuseTask.id}/run`, { method: 'POST' });
+    assert.equal(r2Res.status, 202, `满配额但自身旧 reuse 目录已删时不得误拦 409`);
+    const r2Body = await r2Res.json();
+    const run2 = await waitTerminal(r2Body.run.id);
+    assert.equal(run2.status, 'succeeded');
+    assert.equal(run2.sessionFallback, 'worktree_recreated');
+    assert.equal(run2.worktree?.baseHead, head2, '重建的 reuse 工作树必须基于最新主仓 HEAD，而非旧分支旧 commit');
+    assert.equal(fs.existsSync(run2.worktree.path), true);
+
+    const run1After = (await store.readRunsState()).runs.find((r) => r.id === run1.id);
+    assert.equal(run1After.worktree?.status, 'auto_cleaned', '原已丢失目录的历史 retained 应同步置为 auto_cleaned');
+  } finally {
+    sdkCtl.reply = null;
+    httpSrv.close();
+    scheduler._resetSchedulerStateForTest();
+    runner._resetRunnerStateForTest();
+  }
+});

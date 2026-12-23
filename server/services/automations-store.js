@@ -45,11 +45,19 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class AutomationError extends Error {
   constructor(status, code, message, extra = {}) {
-    super(message);
+    const hasExtra = extra && typeof extra === 'object';
+    const cause = hasExtra && Object.hasOwn(extra, 'cause') ? extra.cause : undefined;
+    super(message, cause !== undefined ? { cause } : undefined);
     this.name = 'AutomationError';
     this.status = status;
     this.code = code;
-    this.extra = extra;
+    if (hasExtra) {
+      const rest = { ...extra };
+      delete rest.cause;
+      this.extra = rest;
+    } else {
+      this.extra = {};
+    }
   }
 }
 
@@ -185,8 +193,13 @@ async function readStoreFile(filePath, defaultFactory, normalizeFn) {
 
   let backup = null;
   try {
-    const rawBuf = await fsp.readFile(filePath);
-    backup = await ensureBackup(filePath, rawBuf);
+    const st = await fsp.lstat(filePath);
+    if (st.isFile() && st.size <= MAX_STORE_BYTES) {
+      const rawBuf = await fsp.readFile(filePath);
+      backup = await ensureBackup(filePath, rawBuf);
+    } else {
+      console.warn(`[automations-store] 跳过非常规或超限损坏文件备份 (${path.basename(filePath)})`);
+    }
   } catch (e) {
     console.warn(`[automations-store] 备份损坏文件失败 (${path.basename(filePath)}): ${e?.code || e?.message || e}`);
   }
@@ -565,8 +578,9 @@ export function validateTaskInput(rawBody, { isCreate = true, existingTask = nul
       throw new AutomationError(400, 'AUTO_INVALID_INPUT', '提示词必须为非空字符串（1..32768 字符，≤ 64 KiB）');
     }
     const trimmed = body.prompt.trim();
-    const len = [...trimmed].length;
-    if (len < 1 || len > 32768 || Buffer.byteLength(body.prompt, 'utf8') > 65536) {
+    const trimmedLen = [...trimmed].length;
+    const rawLen = [...body.prompt].length;
+    if (trimmedLen < 1 || rawLen > 32768 || Buffer.byteLength(body.prompt, 'utf8') > 65536) {
       throw new AutomationError(400, 'AUTO_INVALID_INPUT', '提示词长度须为 1..32768 字符且 UTF-8 体积不超过 64 KiB');
     }
     prompt = body.prompt;

@@ -18,6 +18,8 @@ import {
   createManagedWorktree,
   inspectWorktreeChanges,
   removeManagedWorktree,
+  pruneWorktrees,
+  sameWorktreePath,
   normPath,
   isValidCommitSha,
 } from './worktree-ops.js';
@@ -59,6 +61,7 @@ const defaultDeps = {
   createManagedWorktree,
   inspectWorktreeChanges,
   removeManagedWorktree,
+  pruneWorktrees,
   mutateTasksState,
   mutateRunsState,
   broadcast,
@@ -105,9 +108,21 @@ export function getActiveRunContext(runId) {
 
 export function getActiveRunForTask(taskId) {
   for (const ctx of activeRuns.values()) {
-    if (ctx.taskId === taskId && !ctx.settled) return ctx;
+    if (ctx.taskId === taskId) return ctx;
   }
   return null;
+}
+
+/**
+ * 检查给定工作树路径是否被任意活跃（含收尾中）自动化运行占用，供 DELETE /worktree 防 TOCTOU 二次复核。
+ */
+export async function isWorktreePathInActiveRun(wtPath) {
+  if (typeof wtPath !== 'string' || !wtPath) return false;
+  for (const ctx of activeRuns.values()) {
+    const cand = ctx.managedWorktree?.path || ctx.effectiveCwd || ctx.run?.effectiveCwd;
+    if (cand && await sameWorktreePath(cand, wtPath)) return true;
+  }
+  return false;
 }
 
 function keyMatches(expected, given) {
@@ -177,7 +192,7 @@ function onAutomationTurnStart(info) {
   const ctx = activeRuns.get(runId);
   if (!ctx || !keyMatches(ctx.key, info.tag?.key)) return;
   ctx.pid = info.pid;
-  if (info.sessionId && !ctx.run.sessionId) {
+  if (!ctx.settled && info.sessionId && !ctx.run.sessionId) {
     ctx.run.sessionId = info.sessionId;
     void persistRunPatch(ctx.runId, { sessionId: info.sessionId }, { broadcastUpdate: true });
   }
@@ -271,191 +286,197 @@ async function settleRun(
 
   if (ctx.timeoutTimer) { clearTimeout(ctx.timeoutTimer); ctx.timeoutTimer = null; }
   if (ctx.hardStopTimer) { clearTimeout(ctx.hardStopTimer); ctx.hardStopTimer = null; }
-  activeRuns.delete(ctx.runId);
 
-  let status;
-  let finalErrorCode = null;
-  let finalError = null;
+  try {
+    let status;
+    let finalErrorCode = null;
+    let finalError = null;
 
-  if (ctx.cancelReason === 'timeout') {
-    status = 'timed_out';
-    finalErrorCode = 'AUTO_TIMEOUT';
-    finalError = '任务执行超过超时上限，已自动中止';
-  } else if (ctx.cancelReason === 'user') {
-    status = 'cancelled';
-    finalErrorCode = 'AUTO_CANCELLED_BY_USER';
-    finalError = '运行已被用户中止';
-  } else if (outcome === 'completed') {
-    status = 'succeeded';
-  } else if (outcome === 'stopped') {
-    status = 'cancelled';
-    finalErrorCode = 'AUTO_CANCELLED_BY_USER';
-    finalError = '运行已被中止';
-  } else {
-    status = 'failed';
-    finalErrorCode = errorCode || 'AUTO_TURN_FAILED';
-    const rawErr = error || errorSummary || '自动化任务执行失败';
-    finalError = summarizeTurnError(String(rawErr), 400) || '自动化任务执行失败';
-  }
-
-  const finalSummary = typeof resultSummary === 'string' && resultSummary.trim()
-    ? summarizeTurnError(resultSummary, 400)
-    : null;
-
-  // Worktree 后置处置
-  let finalWorktree = ctx.run.worktree ? { ...ctx.run.worktree } : null;
-  if (ctx.managedWorktree && finalWorktree) {
-    if (hardFallback) {
-      // 硬收敛兜底：子进程可能仍占目录句柄，跳过阻塞删目录，记 retained 留待后续/重启清理
-      finalWorktree.status = 'retained';
+    if (ctx.cancelReason === 'timeout') {
+      status = 'timed_out';
+      finalErrorCode = 'AUTO_TIMEOUT';
+      finalError = '任务执行超过超时上限，已自动中止';
+    } else if (ctx.cancelReason === 'user') {
+      status = 'cancelled';
+      finalErrorCode = 'AUTO_CANCELLED_BY_USER';
+      finalError = '运行已被用户中止';
+    } else if (outcome === 'completed') {
+      status = 'succeeded';
+    } else if (outcome === 'stopped') {
+      status = 'cancelled';
+      finalErrorCode = 'AUTO_CANCELLED_BY_USER';
+      finalError = '运行已被中止';
     } else {
-      let dirtyFileCount = finalWorktree.dirtyFileCount || 0;
-      let aheadCommitCount = finalWorktree.aheadCommitCount || 0;
-      let inspected = false;
-      if (isValidCommitSha(ctx.managedWorktree.baseHead)) {
-        try {
-          // 确认内部信任以便 gitIn 在低版本 CLI 下可对工作树跑 status
+      status = 'failed';
+      finalErrorCode = errorCode || 'AUTO_TURN_FAILED';
+      const rawErr = error || errorSummary || '自动化任务执行失败';
+      finalError = summarizeTurnError(String(rawErr), 400) || '自动化任务执行失败';
+    }
+
+    const finalSummary = typeof resultSummary === 'string' && resultSummary.trim()
+      ? summarizeTurnError(resultSummary, 400)
+      : null;
+
+    // Worktree 后置处置
+    let finalWorktree = ctx.run.worktree ? { ...ctx.run.worktree } : null;
+    if (ctx.managedWorktree && finalWorktree) {
+      if (hardFallback) {
+        // 硬收敛兜底：子进程可能仍占目录句柄，跳过阻塞删目录，记 retained 留待后续/重启清理
+        finalWorktree.status = 'retained';
+      } else {
+        let dirtyFileCount = finalWorktree.dirtyFileCount || 0;
+        let aheadCommitCount = finalWorktree.aheadCommitCount || 0;
+        let inspected = false;
+        let wtTrusted = false;
+        if (isValidCommitSha(ctx.managedWorktree.baseHead)) {
           try {
-            await deps.isManagedWorktreeTrustedForInternal({
+            // I1: 强制核验受管范围返回 trusted === true 后才允许 inspect 与自动清理
+            const tr = await deps.isManagedWorktreeTrustedForInternal({
               mainCwd: ctx.managedWorktree.root,
               wtPath: ctx.managedWorktree.path,
             });
+            wtTrusted = tr?.trusted === true;
+            if (wtTrusted) {
+              const diff = await deps.inspectWorktreeChanges(
+                ctx.managedWorktree.root,
+                ctx.managedWorktree.path,
+                ctx.managedWorktree.baseHead,
+                { timeoutMs: 10_000 },
+              );
+              dirtyFileCount = diff.dirtyFileCount;
+              aheadCommitCount = diff.aheadCommitCount;
+              inspected = true;
+            }
           } catch {}
-          const diff = await deps.inspectWorktreeChanges(
-            ctx.managedWorktree.root,
-            ctx.managedWorktree.path,
-            ctx.managedWorktree.baseHead,
-            { timeoutMs: 10_000 },
-          );
-          dirtyFileCount = diff.dirtyFileCount;
-          aheadCommitCount = diff.aheadCommitCount;
-          inspected = true;
-        } catch {}
-      }
-      finalWorktree.dirtyFileCount = dirtyFileCount;
-      finalWorktree.aheadCommitCount = aheadCommitCount;
+        }
+        finalWorktree.dirtyFileCount = dirtyFileCount;
+        finalWorktree.aheadCommitCount = aheadCommitCount;
 
-      if (
-        ctx.task.sessionMode === 'new'
-        && inspected
-        && dirtyFileCount === 0
-        && aheadCommitCount === 0
-      ) {
-        try {
-          await deps.removeManagedWorktree({
-            cwd: ctx.managedWorktree.root,
-            root: ctx.managedWorktree.root,
-            wtPath: ctx.managedWorktree.path,
-            force: false,
-            deleteBranch: true,
-            timeoutMs: 15_000,
-          });
-          finalWorktree.status = 'auto_cleaned';
-        } catch {
+        if (
+          ctx.task.sessionMode === 'new'
+          && wtTrusted
+          && inspected
+          && dirtyFileCount === 0
+          && aheadCommitCount === 0
+        ) {
+          try {
+            await deps.removeManagedWorktree({
+              cwd: ctx.managedWorktree.root,
+              root: ctx.managedWorktree.root,
+              wtPath: ctx.managedWorktree.path,
+              force: false,
+              deleteBranch: true,
+              allowedBranchPrefix: 'gui/auto-',
+              timeoutMs: 15_000,
+            });
+            finalWorktree.status = 'auto_cleaned';
+          } catch {
+            finalWorktree.status = 'retained';
+          }
+        } else {
           finalWorktree.status = 'retained';
         }
-      } else {
-        finalWorktree.status = 'retained';
       }
     }
-  }
 
-  const finishedMs = deps.now();
-  const startedMs = Date.parse(ctx.run.startedAt) || finishedMs;
-  const durationMs = Math.max(0, finishedMs - startedMs);
-  const finishedAt = new Date(finishedMs).toISOString();
-  const finalDenyCount = Number.isInteger(headlessDenyCount)
-    ? headlessDenyCount
-    : (ctx.run.headlessDenyCount | 0);
+    const finishedMs = deps.now();
+    const startedMs = Date.parse(ctx.run.startedAt) || finishedMs;
+    const durationMs = Math.max(0, finishedMs - startedMs);
+    const finishedAt = new Date(finishedMs).toISOString();
+    const finalDenyCount = Number.isInteger(headlessDenyCount)
+      ? headlessDenyCount
+      : (ctx.run.headlessDenyCount | 0);
 
-  const patch = {
-    effectiveCwd: ctx.effectiveCwd || ctx.run.effectiveCwd,
-    projectHash: ctx.run.projectHash ?? null,
-    status,
-    phase: 'done',
-    sessionId: ctx.run.sessionId ?? null,
-    sessionFallback: ctx.run.sessionFallback ?? null,
-    worktree: finalWorktree,
-    headlessDenyCount: finalDenyCount,
-    summary: finalSummary,
-    errorCode: finalErrorCode,
-    error: finalError,
-    finishedAt,
-    durationMs,
-    read: false, // 落终态自动变为未读
-  };
+    const patch = {
+      effectiveCwd: ctx.effectiveCwd || ctx.run.effectiveCwd,
+      projectHash: ctx.run.projectHash ?? null,
+      status,
+      phase: 'done',
+      sessionId: ctx.run.sessionId ?? null,
+      sessionFallback: ctx.run.sessionFallback ?? null,
+      worktree: finalWorktree,
+      headlessDenyCount: finalDenyCount,
+      summary: finalSummary,
+      errorCode: finalErrorCode,
+      error: finalError,
+      finishedAt,
+      durationMs,
+      read: false, // 落终态自动变为未读
+    };
 
-  // 1. 先回写任务表元数据（防复活已删任务）；若此步后崩溃，重启恢复会自动收敛遗留 running 记录
-  let taskPatchDto = null;
-  if (!isTaskDeleted(ctx.taskId)) {
-    try {
-      taskPatchDto = await deps.mutateTasksState((state) => {
-        if (isTaskDeleted(ctx.taskId)) return { changed: false, result: null };
-        const t = state.tasks.find((item) => item.id === ctx.taskId);
-        if (!t) return { changed: false, result: null };
-        t.lastRunAt = ctx.run.startedAt;
-        t.lastRunId = ctx.runId;
-        t.lastRunStatus = status;
-        if (patch.sessionId && t.cwd === ctx.task.cwd && t.executionEnv === ctx.task.executionEnv && t.sessionMode === ctx.task.sessionMode) {
-          t.lastSessionId = patch.sessionId;
-        }
-        if (finalWorktree && t.sessionMode === 'reuse' && t.executionEnv === 'worktree') {
-          if (finalWorktree.status === 'retained') {
-            t.managedWorktreePath = finalWorktree.path;
-            t.managedWorktreeBranch = finalWorktree.branch;
-          } else if (
-            (finalWorktree.status === 'auto_cleaned' || finalWorktree.status === 'cleaned')
-            && t.managedWorktreePath
-            && normPath(t.managedWorktreePath) === normPath(finalWorktree.path)
-          ) {
-            t.managedWorktreePath = null;
-            t.managedWorktreeBranch = null;
+    // 1. 先回写任务表元数据（防复活已删任务）；若此步后崩溃，重启恢复会自动收敛遗留 running 记录
+    let taskPatchDto = null;
+    if (!isTaskDeleted(ctx.taskId)) {
+      try {
+        taskPatchDto = await deps.mutateTasksState((state) => {
+          if (isTaskDeleted(ctx.taskId)) return { changed: false, result: null };
+          const t = state.tasks.find((item) => item.id === ctx.taskId);
+          if (!t) return { changed: false, result: null };
+          t.lastRunAt = ctx.run.startedAt;
+          t.lastRunId = ctx.runId;
+          t.lastRunStatus = status;
+          if (patch.sessionId && t.cwd === ctx.task.cwd && t.executionEnv === ctx.task.executionEnv && t.sessionMode === ctx.task.sessionMode) {
+            t.lastSessionId = patch.sessionId;
           }
-        }
-        t.updatedAt = finishedAt;
-        return { changed: true, result: toTaskSchedulePatch(t) };
+          if (finalWorktree && t.sessionMode === 'reuse' && t.executionEnv === 'worktree') {
+            if (finalWorktree.status === 'retained') {
+              t.managedWorktreePath = finalWorktree.path;
+              t.managedWorktreeBranch = finalWorktree.branch;
+            } else if (
+              (finalWorktree.status === 'auto_cleaned' || finalWorktree.status === 'cleaned')
+              && t.managedWorktreePath
+              && normPath(t.managedWorktreePath) === normPath(finalWorktree.path)
+            ) {
+              t.managedWorktreePath = null;
+              t.managedWorktreeBranch = null;
+            }
+          }
+          t.updatedAt = finishedAt;
+          return { changed: true, result: toTaskSchedulePatch(t) };
+        });
+      } catch (e) {
+        console.warn(`[automations-runner] 终态回写任务失败 (${ctx.taskId}): ${e?.message || e}`);
+      }
+    }
+
+    // 2. 再落盘 Run 终态，并在落盘返回后的紧邻同步行（无任何 await 间隔）立即释放并发槽与单任务锁
+    let finalRunDto = toRunDto({ ...ctx.run, ...patch });
+    try {
+      const saved = await deps.mutateRunsState((state) => {
+        const idx = state.runs.findIndex((r) => r.id === ctx.runId);
+        if (idx === -1) return { changed: false, result: null };
+        state.runs[idx] = { ...state.runs[idx], ...patch };
+        return { changed: true, result: toRunDto(state.runs[idx]) };
       });
+      if (saved) finalRunDto = saved;
     } catch (e) {
-      console.warn(`[automations-runner] 终态回写任务失败 (${ctx.taskId}): ${e?.message || e}`);
+      console.warn(`[automations-runner] 终态写入 Run 失败 (${ctx.runId}): ${e?.message || e}`);
+    } finally {
+      try { ctx.onSettled?.(ctx.runId, ctx.taskId, finalRunDto); } catch {}
     }
-  }
 
-  // 2. 再落盘 Run 终态，并在落盘返回后的紧邻同步行（无任何 await 间隔）立即释放并发槽与单任务锁
-  let finalRunDto = toRunDto({ ...ctx.run, ...patch });
-  try {
-    const saved = await deps.mutateRunsState((state) => {
-      const idx = state.runs.findIndex((r) => r.id === ctx.runId);
-      if (idx === -1) return { changed: false, result: null };
-      state.runs[idx] = { ...state.runs[idx], ...patch };
-      return { changed: true, result: toRunDto(state.runs[idx]) };
-    });
-    if (saved) finalRunDto = saved;
-  } catch (e) {
-    console.warn(`[automations-runner] 终态写入 Run 失败 (${ctx.runId}): ${e?.message || e}`);
+    // 3. 最后异步读盘广播 WS 并通知等待者
+    try {
+      const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
+      const summary = makeSummaryBroadcastPayload(tasksState, runsState);
+      deps.broadcast({ type: 'automation:run-updated', run: finalRunDto, summary });
+      if (taskPatchDto) {
+        deps.broadcast({
+          type: 'automation:task-changed',
+          action: 'scheduled',
+          taskId: ctx.taskId,
+          patch: taskPatchDto,
+          summary,
+        });
+      }
+      deps.broadcast({ type: 'automation:summary', summary });
+    } catch {}
+
+    ctx.resolveSettle(finalRunDto);
+    return finalRunDto;
   } finally {
-    try { ctx.onSettled?.(ctx.runId, ctx.taskId, finalRunDto); } catch {}
+    activeRuns.delete(ctx.runId);
   }
-
-  // 3. 最后异步读盘广播 WS 并通知等待者
-
-  try {
-    const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
-    const summary = makeSummaryBroadcastPayload(tasksState, runsState);
-    deps.broadcast({ type: 'automation:run-updated', run: finalRunDto, summary });
-    if (taskPatchDto) {
-      deps.broadcast({
-        type: 'automation:task-changed',
-        action: 'scheduled',
-        taskId: ctx.taskId,
-        patch: taskPatchDto,
-        summary,
-      });
-    }
-    deps.broadcast({ type: 'automation:summary', summary });
-  } catch {}
-
-  ctx.resolveSettle(finalRunDto);
-  return finalRunDto;
 }
 
 /**
@@ -592,34 +613,53 @@ async function runPipeline(ctx) {
         try { existsOnDisk = (await fsp.stat(task.managedWorktreePath)).isDirectory(); } catch {}
         let listedEntry = null;
         if (existsOnDisk) {
+          // F1: 目录存在时 listWorktrees 失败绝不静默吞错触发重建，直接终止本轮
+          let trees;
           try {
-            const trees = await deps.listWorktrees(rootReal, { signal, timeoutMs: 10_000 });
-            const targetNorm = normPath(task.managedWorktreePath);
-            for (const t of trees) {
-              if (t.prunable) continue;
-              let pNorm = normPath(t.path);
-              if (pNorm !== targetNorm) {
-                try { pNorm = normPath(await fsp.realpath(t.path)); } catch {}
-              }
-              let wtRealNorm = targetNorm;
-              try { wtRealNorm = normPath(await fsp.realpath(task.managedWorktreePath)); } catch {}
-              if (pNorm === targetNorm || pNorm === wtRealNorm) {
-                listedEntry = t;
-                break;
-              }
+            trees = await deps.listWorktrees(rootReal, { signal, timeoutMs: 10_000 });
+          } catch (err) {
+            if (checkAborted()) return;
+            await settleRun(ctx, {
+              outcome: 'failed',
+              errorCode: 'AUTO_WORKTREE_CREATE_FAILED',
+              error: summarizeTurnError(`检查已有隔离工作树失败：${err?.message || '未知错误'}`, 400) || '检查已有隔离工作树失败',
+            });
+            return;
+          }
+          for (const t of trees) {
+            if (t.prunable) continue;
+            if (await sameWorktreePath(t.path, task.managedWorktreePath)) {
+              listedEntry = t;
+              break;
             }
-          } catch {}
+          }
         }
 
         if (existsOnDisk && listedEntry) {
           reusedExisting = true;
-          wtPath = task.managedWorktreePath;
+          let resolvedWtPath = task.managedWorktreePath;
+          try { resolvedWtPath = await fsp.realpath(task.managedWorktreePath); } catch {}
+          wtPath = resolvedWtPath;
           wtBranch = listedEntry.branch || task.managedWorktreeBranch || null;
           baseHead = isValidCommitSha(listedEntry.head) ? listedEntry.head : null;
           projectHash = (await deps.resolveProjectDirName(wtPath)).name;
         } else {
-          // 原托管工作树丢失，按当前 HEAD 重建并强制新开会话
+          // 代码致命 #3: 原托管目录已丢失（或已被 prune/prunable），清理元数据并释放该丢失路径的 retained 配额，按当前 HEAD 重建
           sessionFallback = 'worktree_recreated';
+          try { await deps.pruneWorktrees(rootReal, { signal, timeoutMs: 10_000 }); } catch {}
+          const lostPath = task.managedWorktreePath;
+          try {
+            await deps.mutateRunsState(async (state) => {
+              let changed = false;
+              for (const r of state.runs) {
+                if (r.worktree?.status === 'retained' && r.worktree.path && await sameWorktreePath(r.worktree.path, lostPath)) {
+                  r.worktree = { ...r.worktree, status: 'auto_cleaned' };
+                  changed = true;
+                }
+              }
+              return { changed };
+            });
+          } catch {}
         }
       }
 
@@ -639,7 +679,8 @@ async function runPipeline(ctx) {
         const wtName = task.sessionMode === 'reuse'
           ? `auto-${short6(task.id)}-reuse`
           : `auto-${short6(task.id)}-${short6(ctx.runId)}`;
-        const baseArg = sessionFallback === 'worktree_recreated' ? null : (task.worktreeBaseRef || null);
+        const isRecreatingReuse = sessionFallback === 'worktree_recreated';
+        const baseArg = isRecreatingReuse ? null : (task.worktreeBaseRef || null);
 
         let created;
         try {
@@ -648,6 +689,7 @@ async function runPipeline(ctx) {
             root: rootReal,
             name: wtName,
             base: baseArg,
+            recreateFromHead: isRecreatingReuse,
             signal,
             timeoutMs: 30_000,
             requireHead: true,
@@ -661,21 +703,33 @@ async function runPipeline(ctx) {
           });
           return;
         }
-        if (checkAborted()) {
-          // 刚建完但正好中止：尽力回收空新树
+        if (ctx.settled || signal.aborted || ctx.cancelReason) {
+          // 刚建完但正好中止：先清理空新树再调 settleRun 收敛，避免并发抢占目录
           try {
-            await deps.removeManagedWorktree({
-              cwd: rootReal,
-              root: rootReal,
+            const tr = await deps.isManagedWorktreeTrustedForInternal({
+              mainCwd: rootReal,
               wtPath: created.path,
-              force: true,
-              deleteBranch: true,
-              timeoutMs: 10_000,
             });
+            if (tr?.trusted === true) {
+              await deps.removeManagedWorktree({
+                cwd: rootReal,
+                root: rootReal,
+                wtPath: created.path,
+                force: true,
+                deleteBranch: true,
+                allowedBranchPrefix: 'gui/auto-',
+                timeoutMs: 10_000,
+              });
+            }
           } catch {}
+          if (!ctx.settled) {
+            await settleRun(ctx, { outcome: 'stopped' });
+          }
           return;
         }
-        wtPath = created.path;
+        let createdReal = created.path;
+        try { createdReal = await fsp.realpath(created.path); } catch {}
+        wtPath = createdReal;
         wtBranch = created.branch;
         baseHead = created.baseHead;
         projectHash = created.projectHash;

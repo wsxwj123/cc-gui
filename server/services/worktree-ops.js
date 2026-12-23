@@ -1,7 +1,7 @@
 // r300: 共享 Git Worktree 服务层（从 routes/worktree.js 抽取，供 worktree 路由与自动化引擎共同复用）。
 // 全部仓库命令经 services/launch-gate.js 的 gitIn 执行，参数统一使用 '--' 隔断，严禁拼接 shell。
 import path, { join, dirname, basename, resolve as pathResolve } from 'node:path';
-import { mkdir, stat, rm } from 'node:fs/promises';
+import { mkdir, stat, lstat, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isPathInside, resolveProjectDirName } from '../utils/safe-path.js';
 import { gitIn } from './launch-gate.js';
@@ -18,6 +18,51 @@ export function normPath(p, platform = process.platform) {
     return path.win32.resolve(raw.replace(/\//g, '\\')).toLowerCase();
   }
   return path.posix.resolve(raw.replace(/\\/g, '/'));
+}
+
+/**
+ * 跨平台工作树路径等价判定：先比词法 normPath，不等时对双方做 realpath 后二次比对。
+ */
+export async function sameWorktreePath(a, b, { platform = process.platform, realpathFn = realpath } = {}) {
+  const na = normPath(a, platform);
+  const nb = normPath(b, platform);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  let ra = a;
+  let rb = b;
+  try { ra = await realpathFn(a); } catch {}
+  try { rb = await realpathFn(b); } catch {}
+  return normPath(ra, platform) === normPath(rb, platform);
+}
+
+/**
+ * 词法校验路径是否严格位于 `<mainRoot父>/<mainRoot名>-worktrees/auto-*` 直接子目录下（目录已不存在时使用）。
+ */
+export function isLexicalAutoWorktreePath(mainRoot, wtPath, platform = process.platform) {
+  if (typeof mainRoot !== 'string' || !mainRoot || typeof wtPath !== 'string' || !wtPath) return false;
+  if (wtPath.includes('\0')) return false;
+  if (wtPath.split(/[\\/]+/).some((seg) => seg === '.' || seg === '..')) return false;
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const container = worktreeContainerFor(mainRoot, platform);
+  const normTarget = normPath(wtPath, platform);
+  const normParent = normPath(pathMod.dirname(wtPath), platform);
+  const normContainer = normPath(container, platform);
+  const normPrefix = normPath(pathMod.join(container, 'auto-'), platform);
+  const base = pathMod.basename(wtPath);
+  return Boolean(
+    normTarget
+    && normParent === normContainer
+    && normTarget.startsWith(normPrefix)
+    && base.length > 5
+    && /^auto-[a-zA-Z0-9_-]+$/i.test(base),
+  );
+}
+
+/**
+ * 清理主仓已丢失目录的 prunable 工作树元数据记录。
+ */
+export async function pruneWorktrees(root, { signal, timeoutMs = 10_000 } = {}) {
+  await gitIn(root, ['worktree', 'prune'], { timeout: timeoutMs, signal });
 }
 
 /**
@@ -106,8 +151,7 @@ export async function listWorktrees(root, { signal, timeoutMs = 10_000, platform
     }
   }
   if (cur) trees.push(cur);
-  const normRoot = normPath(root, platform);
-  for (const t of trees) t.isMain = normPath(t.path, platform) === normRoot;
+  for (const t of trees) t.isMain = await sameWorktreePath(t.path, root, { platform });
   return trees;
 }
 
@@ -157,6 +201,7 @@ export async function createManagedWorktree({
   root: givenRoot = null,
   name,
   base = null,
+  recreateFromHead = false,
   signal,
   timeoutMs = 30_000,
   requireHead = false,
@@ -196,6 +241,22 @@ export async function createManagedWorktree({
   const target = join(container, safeName);
   const branch = `gui/${safeName}`;
 
+  // F1: 建树前先用 lstat 检查目标是否已存在；已存在直接 409 拒返，绝不进入回滚删目录。
+  let targetExistedBefore = false;
+  try {
+    await lstat(target);
+    targetExistedBefore = true;
+  } catch (e) {
+    if (e && e.code !== 'ENOENT') {
+      throw makeOpError('AUTO_WORKTREE_CREATE_FAILED', 500, 'failed to inspect worktree target', { reason: 'lstat_failed' });
+    }
+  }
+  if (targetExistedBefore) {
+    throw makeOpError('AUTO_WORKTREE_ALREADY_EXISTS', 409, `worktree target already exists: ${safeName}`, {
+      reason: 'target_exists',
+    });
+  }
+
   let branchExists = false;
   try {
     await gitIn(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], {
@@ -205,19 +266,54 @@ export async function createManagedWorktree({
     branchExists = true;
   } catch {}
 
-  const addArgs = branchExists
-    ? ['worktree', 'add', '--', target, branch]
-    : ['worktree', 'add', '-b', branch, '--', target, ...(validatedBase ? [validatedBase] : [])];
+  // 代码致命 #3: reuse 目录丢失重建时，先清理残留 prunable 并删除未被活跃工作树占用的受管旧分支，确保严格从当前 HEAD 重建。
+  if (recreateFromHead && branchExists) {
+    if (!branch.startsWith('gui/auto-')) {
+      throw makeOpError('AUTO_WORKTREE_CREATE_FAILED', 409, `refusing to recreate non-managed branch: ${branch}`, {
+        reason: 'unmanaged_branch',
+      });
+    }
+    try { await gitIn(root, ['worktree', 'prune'], { timeout: 5000, signal }); } catch {}
+    const trees = await listWorktrees(root, { signal, timeoutMs: Math.min(timeoutMs, 10_000) });
+    const inUse = trees.some((t) => !t.prunable && t.branch === branch);
+    if (inUse) {
+      throw makeOpError('AUTO_WORKTREE_CREATE_FAILED', 409, `managed branch still checked out: ${branch}`, {
+        reason: 'branch_in_use',
+      });
+    }
+    await gitIn(root, ['branch', '-D', '--', branch], { timeout: Math.min(timeoutMs, 10_000), signal });
+    branchExists = false;
+  }
+
+  const addArgs = recreateFromHead
+    ? ['worktree', 'add', '-b', branch, '--', target, 'HEAD']
+    : (branchExists
+      ? ['worktree', 'add', '--', target, branch]
+      : ['worktree', 'add', '-b', branch, '--', target, ...(validatedBase ? [validatedBase] : [])]);
 
   try {
     await gitIn(root, addArgs, { timeout: timeoutMs, signal });
   } catch (err) {
-    // 若在建树期间中止或失败，尽力清理半成品目录与工作树元数据
-    try { await gitIn(root, ['worktree', 'remove', '--force', '--', target], { timeout: 5000 }); } catch {}
-    try { await rm(target, { recursive: true, force: true }); } catch {}
-    try { await gitIn(root, ['worktree', 'prune'], { timeout: 5000 }); } catch {}
-    if (!branchExists) {
-      try { await gitIn(root, ['branch', '-D', '--', branch], { timeout: 5000 }); } catch {}
+    // 仅在新建前目标不存在、且目标严格位于 container 直接子目录且非符号链接时清理本次半成品
+    if (!targetExistedBefore) {
+      const isDirectChild = normPath(dirname(target)) === normPath(container);
+      let isSymlink = false;
+      let existsNow = false;
+      try {
+        const st = await lstat(target);
+        existsNow = true;
+        isSymlink = st.isSymbolicLink();
+      } catch {}
+      if (isDirectChild && !isSymlink) {
+        if (existsNow) {
+          try { await gitIn(root, ['worktree', 'remove', '--force', '--', target], { timeout: 5000 }); } catch {}
+          try { await rm(target, { recursive: true, force: true }); } catch {}
+        }
+        try { await gitIn(root, ['worktree', 'prune'], { timeout: 5000 }); } catch {}
+      }
+      if (!branchExists) {
+        try { await gitIn(root, ['branch', '-D', '--', branch], { timeout: 5000 }); } catch {}
+      }
     }
     throw err;
   }
@@ -253,18 +349,21 @@ export async function inspectWorktreeChanges(root, wtPath, baseHead, { signal, t
   const dirtyFileCount = files.filter((f) => !f.origin).length;
 
   let aheadCommitCount = 0;
-  try {
-    const headRes = await gitIn(wtPath, ['rev-parse', 'HEAD'], { timeout: Math.min(timeoutMs, 5000), signal });
-    const curHead = headRes.stdout.trim();
-    if (isValidCommitSha(curHead) && curHead.toLowerCase() !== baseHead.toLowerCase()) {
-      const cnt = await gitIn(root, ['rev-list', '--count', `${baseHead}..${curHead}`], {
-        timeout: timeoutMs,
-        signal,
-      });
-      aheadCommitCount = Number.parseInt(cnt.stdout.trim(), 10) || 0;
+  const headRes = await gitIn(wtPath, ['rev-parse', 'HEAD'], { timeout: Math.min(timeoutMs, 5000), signal });
+  const curHead = headRes.stdout.trim();
+  if (!isValidCommitSha(curHead)) {
+    throw makeOpError('AUTO_WORKTREE_INSPECT_FAILED', 500, 'invalid worktree HEAD sha');
+  }
+  if (curHead.toLowerCase() !== baseHead.toLowerCase()) {
+    const cnt = await gitIn(root, ['rev-list', '--count', `${baseHead}..${curHead}`], {
+      timeout: timeoutMs,
+      signal,
+    });
+    const parsed = Number.parseInt(cnt.stdout.trim(), 10);
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      throw makeOpError('AUTO_WORKTREE_INSPECT_FAILED', 500, 'invalid ahead commit count');
     }
-  } catch {
-    aheadCommitCount = 0;
+    aheadCommitCount = parsed;
   }
 
   return { dirtyFileCount, aheadCommitCount, dirtyFiles: files };
@@ -279,6 +378,7 @@ export async function removeManagedWorktree({
   wtPath,
   force = false,
   deleteBranch = false,
+  allowedBranchPrefix = null,
   signal,
   timeoutMs = 15_000,
 } = {}) {
@@ -286,7 +386,7 @@ export async function removeManagedWorktree({
   if (!root) {
     throw makeOpError('AUTO_WORKTREE_UNAVAILABLE', 400, 'not inside a git repo');
   }
-  if (normPath(wtPath) === normPath(root)) {
+  if (await sameWorktreePath(wtPath, root)) {
     throw makeOpError('AUTO_INVALID_INPUT', 400, 'refusing to remove main worktree');
   }
 
@@ -294,8 +394,12 @@ export async function removeManagedWorktree({
   let listed = null;
   try {
     const trees = await listWorktrees(root, { signal, timeoutMs: 10_000 });
-    const targetNorm = normPath(wtPath);
-    listed = trees.find((t) => normPath(t.path) === targetNorm) || null;
+    for (const t of trees) {
+      if (await sameWorktreePath(t.path, wtPath)) {
+        listed = t;
+        break;
+      }
+    }
     if (deleteBranch && listed?.branch) branch = listed.branch;
   } catch {}
 
@@ -315,11 +419,15 @@ export async function removeManagedWorktree({
   let branchDeleted = false;
   let branchError = null;
   if (deleteBranch && branch) {
-    try {
-      await gitIn(root, ['branch', '-D', '--', branch], { timeout: 10_000, signal });
-      branchDeleted = true;
-    } catch (e) {
-      branchError = e.stderr || e.message;
+    if (typeof allowedBranchPrefix === 'string' && allowedBranchPrefix && !branch.startsWith(allowedBranchPrefix)) {
+      branchError = `refusing to delete branch outside allowed prefix: ${branch}`;
+    } else {
+      try {
+        await gitIn(root, ['branch', '-D', '--', branch], { timeout: 10_000, signal });
+        branchDeleted = true;
+      } catch (e) {
+        branchError = e.stderr || e.message;
+      }
     }
   }
 
@@ -341,7 +449,13 @@ export const gitIdentityEnv = () => ({
 export async function mergeWorktreeIntoMain(root, wtPath) {
   const fail = (msg, statusCode) => { const e = new Error(msg); e.statusCode = statusCode; return e; };
   const trees = await listWorktrees(root, { timeoutMs: 10_000 });
-  const hit = trees.find((t) => normPath(t.path) === normPath(wtPath));
+  let hit = null;
+  for (const t of trees) {
+    if (await sameWorktreePath(t.path, wtPath)) {
+      hit = t;
+      break;
+    }
+  }
   const branch = hit?.branch || null;
   if (!branch) throw fail('该工作树处于 detached HEAD,没有可合并的分支', 400);
 

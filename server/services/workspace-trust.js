@@ -15,7 +15,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { resolveClaude, claudeExecSpec } from '../utils/claude-resolver.js';
 import { cleanChildEnv } from '../utils/child-env.js';
-import { registeredCwdOnDisk, isWindowsNetworkPath, checkWorkspacePath, isPathInside } from '../utils/safe-path.js';
+import { registeredCwdOnDisk, isWindowsNetworkPath, checkWorkspacePath, isPathInsideWith, stripWin32LongPrefix } from '../utils/safe-path.js';
 import { ownEmptyDir } from '../utils/own-empty-dir.js';
 import { readRegularFileCapped } from '../utils/read-capped.js';
 import { atomicWriteText } from '../utils/atomic-json.js';
@@ -260,11 +260,12 @@ export async function isManagedWorktreeTrustedForInternal({
   }
   if (!mainRoot) return { trusted: false, reason: 'not_git_repo' };
 
+  const cleanReal = (r) => (platform === 'win32' ? stripWin32LongPrefix(r) : r);
   let mainRootReal;
   let wtReal;
   try {
-    mainRootReal = await realpathFn(mainRoot);
-    wtReal = await realpathFn(wtPath);
+    mainRootReal = cleanReal(await realpathFn(mainRoot));
+    wtReal = cleanReal(await realpathFn(wtPath));
     if (!(await statFn(mainRootReal)).isDirectory()) return { trusted: false, reason: 'main_not_dir' };
     if (!(await statFn(wtReal)).isDirectory()) return { trusted: false, reason: 'wt_not_dir' };
   } catch {
@@ -302,9 +303,10 @@ export async function isManagedWorktreeTrustedForInternal({
     // （绝非 LINK_OUTSIDE / INVALID / NETWORK / NOT_FOUND / UNRESOLVED）：
     // 仅当 wtPath 无链接重定向且主仓根不在 $HOME 内时继续进入条件 3/4 严格校验。
     const lexicalSameAsReal = norm(wtPath) === normWtReal;
-    let homeReal = home;
-    try { homeReal = await realpathFn(home); } catch {}
-    const mainInsideHome = isPathInside(mainRootReal, home) || isPathInside(mainRootReal, homeReal);
+    let homeReal = cleanReal(home);
+    try { homeReal = cleanReal(await realpathFn(home)); } catch {}
+    const mainInsideHome = isPathInsideWith(pathMod, mainRootReal, cleanReal(home))
+      || isPathInsideWith(pathMod, mainRootReal, homeReal);
     if (pathCheck?.code !== 'OUTSIDE' || !lexicalSameAsReal || mainInsideHome) {
       return reject(`path_gate:${pathCheck?.code || 'failed'}`);
     }

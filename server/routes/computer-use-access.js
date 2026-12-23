@@ -49,6 +49,7 @@ export function installComputerUseAccess() {
   hooksInstalled = true;
   registerSessionRuntimeHooks({
     turnStart(info) {
+      if (info?.tag?.automationRunId) return;
       if (info && typeof info.sessionId === 'string' && info.sessionId && typeof info.params?.guiMode === 'string' && info.params.guiMode) {
         recentModes.set(info.sessionId, info.params.guiMode);
       }
@@ -57,6 +58,7 @@ export function installComputerUseAccess() {
       if (typeof sessionId === 'string' && sessionId && typeof mode === 'string' && mode) recentModes.set(sessionId, mode);
     },
     turnEnd(info) {
+      if (info?.tag?.automationRunId) return;
       if (info && info.outcome === 'stopped' && typeof info.sessionId === 'string' && info.sessionId) {
         try { getCuAccessService().handleTurnStopped(info.sessionId); } catch { /* ignore */ }
       }

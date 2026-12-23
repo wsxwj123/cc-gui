@@ -40,7 +40,18 @@ const DRIFT_PROBE_INTERVAL_MS = 5_000;
 const DRIFT_JUMP_THRESHOLD_MS = 45_000;
 const CANCEL_WAIT_MS = 4500;
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function raceWithTimeout(promise, ms) {
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([promise, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 let stopped = false;
 let reconciling = false;
@@ -52,9 +63,10 @@ let lastTickWallMs = 0;
 let earliestArmedMs = Infinity;
 
 let maxConcurrentRuns = DEFAULT_MAX_CONCURRENT_RUNS;
-const runningTaskIds = new Set(); // 单任务并发上限 1（含 queued + executing）
+const runningTaskIds = new Set(); // 单任务并发上限 1（含 launching + queued + executing）
 const executingRunIds = new Set(); // 当前 executing 槽位（上限 maxConcurrentRuns）
 const fifoQueue = []; // [{ runId, taskId, taskSnapshot, runSnapshot }]
+const launchingRuns = new Map(); // runId -> { runId, taskId, runSnapshot, hasSlot, cancelled, settledCancelled, finalDto, launchDone, resolveLaunch }
 
 const defaultDeps = {
   now: () => Date.now(),
@@ -106,7 +118,7 @@ function clearAllTimers() {
 }
 
 /**
- * 依据当前启用任务重装单主定时器与 30s 漂移探针。
+ * 依据当前启用任务重装单主定时器与 5s 漂移探针。
  * - 停机后首行早退，绝不重挂；
  * - 0 条启用任务立即销毁全部定时器（0 CPU、0 写盘）。
  */
@@ -334,7 +346,7 @@ async function runReconcileOnce() {
 }
 
 /**
- * 单飞互斥调度入口（F3）：任意触发源（主定时、30s 漂移探针、启动恢复、CRUD）一律经此串行收敛。
+ * 单飞互斥调度入口（F3）：任意触发源（主定时、5s 漂移探针、启动恢复、CRUD）一律经此串行收敛。
  */
 export function requestReconcile() {
   if (stopped) return Promise.resolve();
@@ -352,10 +364,15 @@ export function requestReconcile() {
     } catch (e) {
       console.warn(`[automations-scheduler] reconcile 异常: ${e?.message || e}`);
     } finally {
+      try {
+        if (!stopped) {
+          await armNextTimerFromStore();
+        }
+      } catch {}
       reconciling = false;
       reconcilePromise = null;
-      if (!stopped) {
-        await armNextTimerFromStore();
+      if (pendingReconcile && !stopped) {
+        void requestReconcile();
       }
     }
   })();
@@ -367,13 +384,85 @@ export function isTaskRunning(taskId) {
 }
 
 export function getRunningRunIdForTask(taskId) {
+  for (const entry of launchingRuns.values()) {
+    if (entry.taskId === taskId) return entry.runId;
+  }
   const qHit = fifoQueue.find((item) => item.taskId === taskId);
   if (qHit) return qHit.runId;
   for (const rid of executingRunIds) {
     const ctx = getActiveRunContext(rid);
-    if (ctx && ctx.taskId === taskId && !ctx.settled) return rid;
+    if (ctx && ctx.taskId === taskId) return rid;
   }
   return null;
+}
+
+function createLaunchEntry({ runId, taskId, runSnapshot, hasSlot }) {
+  let resolveLaunch;
+  const launchDone = new Promise((resolve) => { resolveLaunch = resolve; });
+  return {
+    runId,
+    taskId,
+    runSnapshot,
+    hasSlot,
+    cancelled: false,
+    settledCancelled: false,
+    finalDto: null,
+    launchDone,
+    resolveLaunch,
+  };
+}
+
+async function finalizeCancelledBeforeExecute(entry, reasonMsg = '运行已被用户中止') {
+  const finishedMs = deps.now();
+  const startedMs = Date.parse(entry.runSnapshot.startedAt) || finishedMs;
+  const finishedAt = new Date(finishedMs).toISOString();
+  let finalDto = null;
+  try {
+    if (!isTaskDeleted(entry.taskId)) {
+      await mutateTasksState((state) => {
+        if (isTaskDeleted(entry.taskId)) return { changed: false };
+        const t = state.tasks.find((x) => x.id === entry.taskId);
+        if (!t) return { changed: false };
+        t.lastRunAt = entry.runSnapshot.startedAt;
+        t.lastRunId = entry.runId;
+        t.lastRunStatus = 'cancelled';
+        t.updatedAt = finishedAt;
+        return { changed: true };
+      }).catch(() => {});
+    }
+    finalDto = await mutateRunsState((state) => {
+      const idx = state.runs.findIndex((r) => r.id === entry.runId);
+      if (idx === -1) return { changed: false, result: null };
+      state.runs[idx] = {
+        ...state.runs[idx],
+        status: 'cancelled',
+        phase: 'done',
+        errorCode: 'AUTO_CANCELLED_BY_USER',
+        error: reasonMsg,
+        finishedAt,
+        durationMs: Math.max(0, finishedMs - startedMs),
+        read: false,
+      };
+      return { changed: true, result: toRunDto(state.runs[idx]) };
+    });
+  } finally {
+    launchingRuns.delete(entry.runId);
+    if (entry.hasSlot) executingRunIds.delete(entry.runId);
+    runningTaskIds.delete(entry.taskId);
+    entry.settledCancelled = true;
+    entry.finalDto = finalDto;
+    entry.resolveLaunch(finalDto);
+    if (entry.hasSlot && !stopped) void drainQueue();
+  }
+  try {
+    const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
+    const summary = computeSummary(tasksState, runsState);
+    if (finalDto) {
+      deps.broadcast({ type: 'automation:run-updated', run: finalDto, summary });
+      deps.broadcast({ type: 'automation:summary', summary });
+    }
+  } catch {}
+  return finalDto;
 }
 
 function handleRunSettled(runId, taskId) {
@@ -387,37 +476,57 @@ async function drainQueue() {
     const item = fifoQueue.shift();
     if (!item) break;
     if (isTaskDeleted(item.taskId)) {
-      runningTaskIds.delete(item.taskId);
       const finishedMs = deps.now();
       const startedMs = Date.parse(item.runSnapshot.startedAt) || finishedMs;
-      await mutateRunsState((state) => {
-        const idx = state.runs.findIndex((r) => r.id === item.runId);
-        if (idx === -1) return { changed: false };
-        state.runs[idx] = {
-          ...state.runs[idx],
-          status: 'cancelled',
-          phase: 'done',
-          errorCode: 'AUTO_CANCELLED_BY_USER',
-          error: '所属任务已删除，排队运行已取消',
-          finishedAt: new Date(finishedMs).toISOString(),
-          durationMs: Math.max(0, finishedMs - startedMs),
-          read: false,
-        };
-        return { changed: true };
-      }).catch(() => {});
+      let finalDto = null;
+      try {
+        finalDto = await mutateRunsState((state) => {
+          const idx = state.runs.findIndex((r) => r.id === item.runId);
+          if (idx === -1) return { changed: false, result: null };
+          state.runs[idx] = {
+            ...state.runs[idx],
+            status: 'cancelled',
+            phase: 'done',
+            errorCode: 'AUTO_CANCELLED_BY_USER',
+            error: '所属任务已删除，排队运行已取消',
+            finishedAt: new Date(finishedMs).toISOString(),
+            durationMs: Math.max(0, finishedMs - startedMs),
+            read: false,
+          };
+          return { changed: true, result: toRunDto(state.runs[idx]) };
+        }).catch(() => null);
+      } finally {
+        runningTaskIds.delete(item.taskId);
+      }
+      try {
+        const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
+        const summary = computeSummary(tasksState, runsState);
+        if (finalDto) {
+          deps.broadcast({ type: 'automation:run-updated', run: finalDto, summary });
+          deps.broadcast({ type: 'automation:summary', summary });
+        }
+      } catch {}
       continue;
     }
 
     executingRunIds.add(item.runId);
     const updatedRun = { ...item.runSnapshot, phase: 'executing' };
+    const entry = createLaunchEntry({
+      runId: item.runId,
+      taskId: item.taskId,
+      runSnapshot: updatedRun,
+      hasSlot: true,
+    });
+    launchingRuns.set(item.runId, entry);
+
     try {
       const saved = await mutateRunsState((state) => {
         const idx = state.runs.findIndex((r) => r.id === item.runId);
-        if (idx === -1) return { changed: false, result: null };
+        if (idx === -1 || state.runs[idx].status !== 'running') return { changed: false, result: null };
         state.runs[idx] = { ...state.runs[idx], phase: 'executing' };
         return { changed: true, result: toRunDto(state.runs[idx]) };
       });
-      if (saved) {
+      if (saved && !stopped && !entry.cancelled && !isTaskDeleted(item.taskId)) {
         const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
         deps.broadcast({
           type: 'automation:run-updated',
@@ -427,16 +536,38 @@ async function drainQueue() {
       }
     } catch {}
 
+    if (stopped) {
+      launchingRuns.delete(item.runId);
+      executingRunIds.delete(item.runId);
+      runningTaskIds.delete(item.taskId);
+      entry.resolveLaunch();
+      break;
+    }
+    if (entry.cancelled || isTaskDeleted(item.taskId)) {
+      await finalizeCancelledBeforeExecute(
+        entry,
+        isTaskDeleted(item.taskId) ? '所属任务已删除，排队运行已取消' : '运行已被用户中止',
+      );
+      continue;
+    }
+
+    launchingRuns.delete(item.runId);
     deps.executeRun(item.taskSnapshot, updatedRun, { onSettled: handleRunSettled });
+    entry.resolveLaunch();
   }
 }
 
 /**
  * 提交一次运行（定时、补跑、试跑、重试）：
  * - 单任务防重入；
- * - 全局有空闲槽立即 executing，否则 queued 进 FIFO 队列。
+ * - 全局有空闲槽立即 executing，否则 queued 进 FIFO 队列；
+ * - 跨 await 期间通过 launchingRuns 占位，确保 cancelRun / getRunningRunIdForTask 全程可见且不饥饿。
  */
 export async function submitRun(taskSnapshot, { trigger = 'manual', scheduledFor = null, allowOverlapSkip = false } = {}) {
+  if (stopped) {
+    if (allowOverlapSkip) return null;
+    throw new AutomationError(503, 'AUTO_SCHEDULER_STOPPED', '自动化调度器已停止');
+  }
   if (runningTaskIds.has(taskSnapshot.id)) {
     if (allowOverlapSkip) return null;
     throw new AutomationError(409, 'AUTO_TASK_RUNNING', '该自动化任务正在运行中');
@@ -448,6 +579,10 @@ export async function submitRun(taskSnapshot, { trigger = 'manual', scheduledFor
     maxConcurrentRuns = tState.settings.maxConcurrentRuns;
   } catch {}
 
+  if (stopped || isTaskDeleted(taskSnapshot.id)) {
+    if (allowOverlapSkip) return null;
+    throw new AutomationError(404, 'AUTO_TASK_NOT_FOUND', '自动化任务不存在');
+  }
   if (runningTaskIds.has(taskSnapshot.id)) {
     if (allowOverlapSkip) return null;
     throw new AutomationError(409, 'AUTO_TASK_RUNNING', '该自动化任务正在运行中');
@@ -488,6 +623,8 @@ export async function submitRun(taskSnapshot, { trigger = 'manual', scheduledFor
   };
 
   if (hasSlot) executingRunIds.add(runId);
+  const entry = createLaunchEntry({ runId, taskId: taskSnapshot.id, runSnapshot: runObj, hasSlot });
+  launchingRuns.set(runId, entry);
 
   try {
     await mutateRunsState((state) => {
@@ -495,23 +632,44 @@ export async function submitRun(taskSnapshot, { trigger = 'manual', scheduledFor
       return { changed: true };
     });
   } catch (err) {
+    launchingRuns.delete(runId);
     runningTaskIds.delete(taskSnapshot.id);
     if (hasSlot) executingRunIds.delete(runId);
+    entry.resolveLaunch();
     throw err;
   }
 
   const runDto = toRunDto(runObj);
-  let summary;
-  try {
-    const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
-    summary = computeSummary(tasksState, runsState);
-    deps.broadcast({ type: 'automation:run-updated', run: runDto, summary });
-  } catch {
-    summary = null;
+  let summary = null;
+  if (!stopped && !entry.cancelled && !isTaskDeleted(taskSnapshot.id)) {
+    try {
+      const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
+      summary = computeSummary(tasksState, runsState);
+      deps.broadcast({ type: 'automation:run-updated', run: runDto, summary });
+    } catch {
+      summary = null;
+    }
   }
 
+  if (stopped) {
+    launchingRuns.delete(runId);
+    runningTaskIds.delete(taskSnapshot.id);
+    if (hasSlot) executingRunIds.delete(runId);
+    entry.resolveLaunch();
+    return { run: runDto, queued: !hasSlot, summary };
+  }
+  if (entry.cancelled || isTaskDeleted(taskSnapshot.id)) {
+    const finalDto = await finalizeCancelledBeforeExecute(
+      entry,
+      isTaskDeleted(taskSnapshot.id) ? '所属任务已删除，运行已取消' : '运行已被用户中止',
+    );
+    return { run: finalDto || runDto, queued: false, summary };
+  }
+
+  launchingRuns.delete(runId);
   if (hasSlot) {
     deps.executeRun(taskSnapshot, runObj, { onSettled: handleRunSettled });
+    entry.resolveLaunch();
   } else {
     fifoQueue.push({
       runId,
@@ -519,15 +677,34 @@ export async function submitRun(taskSnapshot, { trigger = 'manual', scheduledFor
       taskSnapshot: structuredClone(taskSnapshot),
       runSnapshot: runObj,
     });
+    entry.resolveLaunch();
+    // 防止在 submitRun 跨 await 期间并发槽已释放导致队列永久饥饿
+    if (!stopped && executingRunIds.size < maxConcurrentRuns) {
+      void drainQueue();
+    }
   }
 
   return { run: runDto, queued: !hasSlot, summary };
 }
 
 /**
- * 取消一次运行中记录（支持 queued 立即出队或 executing 中止并等待停稳上限 4.5s）。
+ * 取消一次运行中记录（支持 launching 占位、queued 立即出队或 executing 中止并等待停稳上限 4.5s）。
  */
 export async function cancelRun(runId) {
+  // 0. 若正处于 submitRun / drainQueue 跨 await 占位期：标记取消并等待交接/收敛完成
+  const launching = launchingRuns.get(runId);
+  if (launching) {
+    launching.cancelled = true;
+    await raceWithTimeout(launching.launchDone, CANCEL_WAIT_MS);
+    if (launching.settledCancelled) {
+      const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
+      const found = runsState.runs.find((r) => r.id === runId);
+      const summary = computeSummary(tasksState, runsState);
+      return { run: found ? toRunDto(found) : launching.finalDto, summary };
+    }
+    // 若在标记取消前刚好完成交接（进入 fifoQueue 或 activeRuns），继续走后续分支衔接中止
+  }
+
   // 1. 若在 FIFO 排队中：先出队防被拉起，先回写任务表、再落盘 Run 终态，紧接同步释放单任务锁
   const qIdx = fifoQueue.findIndex((item) => item.runId === runId);
   if (qIdx !== -1) {
@@ -579,10 +756,10 @@ export async function cancelRun(runId) {
     return { run: finalDto, summary };
   }
 
-  // 2. 若在执行中：发中止并等待最多 4500ms（3000ms 硬收敛 + 1500ms 落盘余量）
+  // 2. 若在执行中（含 settleRun 收尾期）：发中止并等待最多 4500ms（3000ms 硬收敛 + 1500ms 落盘余量）
   const settlePromise = deps.requestStop(runId, 'user');
   if (settlePromise) {
-    await Promise.race([settlePromise, sleep(CANCEL_WAIT_MS)]);
+    await raceWithTimeout(settlePromise, CANCEL_WAIT_MS);
     const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
     const found = runsState.runs.find((r) => r.id === runId);
     const summary = computeSummary(tasksState, runsState);
@@ -735,10 +912,18 @@ export async function bootAutomations() {
         }
         const root = await findGitRoot(item.cwd, { timeoutMs: 5000 });
         if (root && isValidCommitSha(item.baseHead)) {
-          try { await isManagedWorktreeTrustedForInternal({ mainCwd: root, wtPath: item.wtPath }); } catch {}
+          const tr = await isManagedWorktreeTrustedForInternal({ mainCwd: root, wtPath: item.wtPath });
+          if (tr?.trusted !== true) continue;
           const diff = await inspectWorktreeChanges(root, item.wtPath, item.baseHead, { timeoutMs: 5000 });
           if (diff.dirtyFileCount === 0 && diff.aheadCommitCount === 0) {
-            await removeManagedWorktree({ cwd: root, root, wtPath: item.wtPath, force: false, deleteBranch: true });
+            await removeManagedWorktree({
+              cwd: root,
+              root,
+              wtPath: item.wtPath,
+              force: false,
+              deleteBranch: true,
+              allowedBranchPrefix: 'gui/auto-',
+            });
             await mutateRunsState((state) => {
               const hit = state.runs.find((r) => r.id === item.runId);
               if (hit?.worktree) {
@@ -787,6 +972,11 @@ export function stopAutomationsScheduler() {
   stopped = true;
   clearAllTimers();
   fifoQueue.length = 0;
+  for (const entry of launchingRuns.values()) {
+    entry.cancelled = true;
+    try { entry.resolveLaunch(); } catch {}
+  }
+  launchingRuns.clear();
   runningTaskIds.clear();
   executingRunIds.clear();
   abortAllActiveRunsForShutdown();

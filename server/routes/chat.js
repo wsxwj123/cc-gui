@@ -3947,6 +3947,7 @@ async function handleChatPost(req, res) {
     const draftId = (!sessionId && typeof req.body?.draftId === 'string' && req.body.draftId) ? req.body.draftId : null;
     preparedSession = await runPrepareSessionHooks(Object.freeze({
       sessionId: sessionId || null, draftId, cwd: workingDir, model, thirdPartyProvider, guiMode: chosenMode,
+      headless: internal?.headless === true,
     }));
   }
   // prepare 之后被放弃的冷启:通知钩子撤掉它准备的资源(没走到建槽/起进程)。
