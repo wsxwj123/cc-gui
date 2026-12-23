@@ -154,6 +154,7 @@ await check('1. 14 面板顺序：automations 位于 market 后、settings 前�
 await check('2. 前端新增/改动源码零 emoji 图标、零原生 confirm/alert/prompt，且完整包含 INTERFACE §6.2 全部必需 data-testid', () => {
   const panelSrc = readFileSync(join(ROOT, 'client/src/components/AutomationsPanel.jsx'), 'utf8');
   const quickSrc = readFileSync(join(ROOT, 'client/src/components/SidebarQuickPanels.jsx'), 'utf8');
+  const scopeSrc = readFileSync(join(ROOT, 'client/src/components/PanelScopeContext.jsx'), 'utf8');
   const storeSrc = readFileSync(join(ROOT, 'client/src/stores/automationStore.js'), 'utf8');
   const wsSrc = readFileSync(join(ROOT, 'client/src/hooks/useWebSocket.js'), 'utf8');
   const appSrc = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
@@ -161,6 +162,7 @@ await check('2. 前端新增/改动源码零 emoji 图标、零原生 confirm/al
   const emojiRe = /\p{Extended_Pictographic}/u;
   assert.equal(emojiRe.test(panelSrc), false, 'AutomationsPanel.jsx 不得包含任何 emoji 字符');
   assert.equal(emojiRe.test(quickSrc), false, 'SidebarQuickPanels.jsx 不得包含任何 emoji 字符');
+  assert.equal(emojiRe.test(scopeSrc), false, 'PanelScopeContext.jsx 不得包含任何 emoji 字符');
   assert.equal(emojiRe.test(storeSrc), false, 'automationStore.js 不得包含任何 emoji 字符');
 
   const nativeDialogRe = /\b(?:window\.|globalThis\.|self\.)?(?:confirm|alert|prompt)\s*\(/;
@@ -213,6 +215,8 @@ await check('2. 前端新增/改动源码零 emoji 图标、零原生 confirm/al
     assert.ok(wsSrc.includes(wsType), `useWebSocket.js 必须订阅 ${wsType}`);
   }
   assert.ok(quickSrc.includes('panel-badge-'), 'SidebarQuickPanels.jsx 必须支持 panel-badge-<id>');
+  assert.ok(/market:\s*Package,\s*\n\s*automations:\s*Clock,\s*\n\s*settings:\s*Settings,/.test(scopeSrc),
+    'PanelScopeContext.jsx PANEL_ICONS 须在 market 后、settings 前注册 automations: Clock');
   assert.ok(appSrc.includes('openAutomationSession'), 'App.jsx 必须实现跨工作区/隐藏 Worktree 跳转函数');
 });
 
