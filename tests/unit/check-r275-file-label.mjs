@@ -6,6 +6,7 @@ import {
   SMART_FILE_EXT_RE,
   detectDuplicateBasenames,
   estimateDisplayColumns,
+  formatAttachmentTitle,
   formatSmartFileParts,
   resolveAttachmentLabelSource,
   shouldSplitFileExt,
@@ -231,6 +232,60 @@ check('6. r284 estimateDisplayColumns 与 shouldSplitFileExt：按显示列宽�
   // 无扩展名文件即使超长也不拆分
   assert.equal(shouldSplitFileExt(formatSmartFileParts('Makefile-very-long-name-without-extension'), 14), false);
   assert.equal(shouldSplitFileExt(null, 14), false);
+
+  // NFD 组合音标先 NFC 归一化再估算列宽，与 NFC 等宽
+  assert.equal(estimateDisplayColumns('cafe\u0301.pdf'), 8);
+  assert.equal(estimateDisplayColumns('caf\u00e9.pdf'), 8);
+});
+
+check('7. r284 formatAttachmentTitle 与 NFD/NFC 混合重名检测', () => {
+  // 1) 上传 UUID 路径：同时保留完整原文件名与路径，避免超长原名截断后悬停无法看全
+  const uploadedAtt = {
+    name: '2026年度季度财务分析汇总报告-终版.pdf',
+    path: '/var/folders/zx/T/cgui-attachments/82234130-f85b-4046-81d6-2de54147004f.pdf',
+  };
+  const uploadedParts = formatSmartFileParts(resolveAttachmentLabelSource(uploadedAtt));
+  assert.equal(
+    formatAttachmentTitle(uploadedAtt, uploadedParts),
+    '2026年度季度财务分析汇总报告-终版.pdf\n/var/folders/zx/T/cgui-attachments/82234130-f85b-4046-81d6-2de54147004f.pdf',
+  );
+
+  // 2) 真实本地路径与无 name 仅 path：原样返回路径不重复拼接
+  const localAtt = { name: 'index.ts', path: 'src/module-a/index.ts' };
+  const localParts = formatSmartFileParts(resolveAttachmentLabelSource(localAtt));
+  assert.equal(formatAttachmentTitle(localAtt, localParts), 'src/module-a/index.ts');
+
+  const pathOnlyAtt = { path: 'src/components/very-long-layout-budget-controller.test.tsx' };
+  const pathOnlyParts = formatSmartFileParts(resolveAttachmentLabelSource(pathOnlyAtt));
+  assert.equal(formatAttachmentTitle(pathOnlyAtt, pathOnlyParts), 'src/components/very-long-layout-budget-controller.test.tsx');
+
+  // 3) 空白 path 不短路覆盖 name；仅 name 与空输入兜底
+  const blankPathAtt = { name: 'doc.pdf', path: '   ' };
+  const blankPathParts = formatSmartFileParts(resolveAttachmentLabelSource(blankPathAtt));
+  assert.equal(formatAttachmentTitle(blankPathAtt, blankPathParts), 'doc.pdf');
+  assert.equal(formatAttachmentTitle({ name: 'only-name.png' }, formatSmartFileParts('only-name.png')), 'only-name.png');
+  assert.equal(formatAttachmentTitle(null, null), '');
+
+  // 4) NFD/NFC 混合重名检测：同路径不误报，不同目录同名正确检出并双向命中父目录
+  const samePathMixed = [
+    '/Users/dev/docs/cafe\u0301.pdf',
+    '/Users/dev/docs/caf\u00e9.pdf',
+  ];
+  const sameDupes = detectDuplicateBasenames(samePathMixed);
+  assert.equal(sameDupes.size, 0, '同路径 NFD 与 NFC 写法不应误报为重名');
+
+  const diffDirMixed = [
+    '/Users/dev/dir-a/cafe\u0301.pdf',
+    '/Users/dev/dir-b/caf\u00e9.pdf',
+  ];
+  const diffDupes = detectDuplicateBasenames(diffDirMixed);
+  assert.ok(diffDupes.has('caf\u00e9.pdf'), '不同目录 NFD/NFC 同名文件应检出重名');
+  const pA = formatSmartFileParts(diffDirMixed[0], diffDupes);
+  const pB = formatSmartFileParts(diffDirMixed[1], diffDupes);
+  assert.equal(pA.isDuplicate, true);
+  assert.equal(pA.parentDir, 'dir-a');
+  assert.equal(pB.isDuplicate, true);
+  assert.equal(pB.parentDir, 'dir-b');
 });
 
 console.log(`\ncheck-r275-file-label: ${pass} passed, ${fail} failed`);

@@ -12,6 +12,11 @@ function normalizeRawPath(rawPath) {
   return rawPath.trim();
 }
 
+function normalizeUnicodeForCompare(value) {
+  if (typeof value !== 'string') return '';
+  return value.normalize('NFC').toLowerCase();
+}
+
 function splitPathSegments(rawPath) {
   const clean = normalizeRawPath(rawPath);
   if (!clean) return [];
@@ -20,11 +25,12 @@ function splitPathSegments(rawPath) {
 }
 
 function normalizePathForCompare(rawPath) {
-  return normalizeRawPath(rawPath)
-    .replace(/\\+/g, '/')
-    .replace(/\/+/g, '/')
-    .replace(/\/+$/g, '')
-    .toLowerCase();
+  return normalizeUnicodeForCompare(
+    normalizeRawPath(rawPath)
+      .replace(/\\+/g, '/')
+      .replace(/\/+/g, '/')
+      .replace(/\/+$/g, ''),
+  );
 }
 
 function extractParentDir(segments) {
@@ -47,7 +53,7 @@ export function detectDuplicateBasenames(paths) {
   for (const raw of paths) {
     const segments = splitPathSegments(raw);
     if (segments.length === 0) continue;
-    const baseLower = segments[segments.length - 1].toLowerCase();
+    const baseLower = normalizeUnicodeForCompare(segments[segments.length - 1]);
     const normPath = normalizePathForCompare(raw);
     let pathSet = byBasename.get(baseLower);
     if (!pathSet) {
@@ -83,12 +89,16 @@ function splitStemAndExt(basename) {
 
 function isBasenameDuplicate(basename, duplicateBasenames) {
   if (!basename || !duplicateBasenames) return false;
-  const lower = basename.toLowerCase();
+  const lower = normalizeUnicodeForCompare(basename);
   if (duplicateBasenames instanceof Set) {
-    return duplicateBasenames.has(lower) || duplicateBasenames.has(basename);
+    if (duplicateBasenames.has(lower) || duplicateBasenames.has(basename)) return true;
+    for (const item of duplicateBasenames) {
+      if (typeof item === 'string' && normalizeUnicodeForCompare(item) === lower) return true;
+    }
+    return false;
   }
   if (Array.isArray(duplicateBasenames)) {
-    return duplicateBasenames.some((item) => typeof item === 'string' && item.toLowerCase() === lower);
+    return duplicateBasenames.some((item) => typeof item === 'string' && normalizeUnicodeForCompare(item) === lower);
   }
   return false;
 }
@@ -139,11 +149,6 @@ export function formatSmartFileParts(rawPath, duplicateBasenames = null) {
   };
 }
 
-function normalizeUnicodeForCompare(value) {
-  if (typeof value !== 'string') return '';
-  return value.normalize('NFC').toLowerCase();
-}
-
 function isWideDisplayCodePoint(code) {
   return (
     (code >= 0x1100 && code <= 0x115f) ||
@@ -159,12 +164,12 @@ function isWideDisplayCodePoint(code) {
 }
 
 /**
- * 估算字符串的等宽视觉列宽：CJK / 全角字符按 2 列计，其余按 1 列计。
+ * 估算字符串的等宽视觉列宽：先 NFC 归一化避免 NFD 组合音标被重复计列，CJK / 全角字符按 2 列计，其余按 1 列计。
  */
 export function estimateDisplayColumns(str) {
   if (typeof str !== 'string' || !str) return 0;
   let cols = 0;
-  for (const ch of str) {
+  for (const ch of str.normalize('NFC')) {
     const code = ch.codePointAt(0);
     cols += code !== undefined && isWideDisplayCodePoint(code) ? 2 : 1;
   }
@@ -207,4 +212,19 @@ export function resolveAttachmentLabelSource(attachment) {
     return effectiveName;
   }
   return rawPath;
+}
+
+/**
+ * 生成附件卡片悬停 title：
+ * - 若附件同时存在非空 path 与不同的有效原文件名（如上传后的临时 UUID 路径），
+ *   返回 `${label}\n${trimmedPath}`，确保超长原文件名截断后悬停仍可完整查看原名与路径；
+ * - 若两者一致（真实本地路径）或仅有一侧非空，原样返回该非空值，避免纯空白 path 短路覆盖 name。
+ */
+export function formatAttachmentTitle(attachment, fileParts) {
+  const trimmedPath = normalizeRawPath(attachment?.path);
+  const label = normalizeRawPath(fileParts?.fullPath) || normalizeRawPath(attachment?.name);
+  if (trimmedPath && label && trimmedPath !== label) {
+    return `${label}\n${trimmedPath}`;
+  }
+  return trimmedPath || label || '';
 }

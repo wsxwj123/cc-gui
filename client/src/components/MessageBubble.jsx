@@ -20,6 +20,7 @@ import { useAttachmentImageSrc } from '../hooks/useAttachmentImageSrc.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
 import {
   detectDuplicateBasenames,
+  formatAttachmentTitle,
   formatSmartFileParts,
   resolveAttachmentLabelSource,
   shouldSplitFileExt,
@@ -378,7 +379,7 @@ function UserAttachmentCard({ attachment, duplicateBasenames, onOpenImage, onIma
   const failed = loadFailed || decodeFailed;
   const rawLabelPath = resolveAttachmentLabelSource(attachment);
   const fileParts = formatSmartFileParts(rawLabelPath, duplicateBasenames);
-  const fullPathTitle = attachment?.path || fileParts.fullPath || attachment?.name || '';
+  const fullPathTitle = formatAttachmentTitle(attachment, fileParts);
   const splitExt = shouldSplitFileExt(fileParts, 24);
   const labelNode = splitExt ? (
     <div className="text-[12px] text-ink font-body flex items-baseline min-w-0 overflow-hidden" title={fullPathTitle}>
@@ -397,6 +398,8 @@ function UserAttachmentCard({ attachment, duplicateBasenames, onOpenImage, onIma
     if (!isImage || !onImageState) return;
     onImageState(attachment, failed ? 'failed' : (displaySrc ? 'ok' : 'loading'), displaySrc || null);
   }, [isImage, attachment, failed, displaySrc, onImageState]);
+
+  if (!attachment) return null;
 
   if (isImage && (!src || failed)) {
     return (
@@ -419,15 +422,15 @@ function UserAttachmentCard({ attachment, duplicateBasenames, onOpenImage, onIma
   return (
     <div
       // #7 决策:图片卡去双击(单击图片放大);非图片文件卡保持双击打开默认 App。
-      onDoubleClick={isImage ? undefined : () => { fetch('/api/files/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: attachment.path }) }).catch(() => {}); }}
+      onDoubleClick={isImage ? undefined : () => { fetch('/api/files/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: attachment?.path }) }).catch(() => {}); }}
       className={`flex items-center gap-2 px-2 py-1 bg-canvas border border-canvas-deep rounded-lg max-w-[260px] hover:border-accent/40 transition-colors ${isImage ? '' : 'cursor-pointer'}`}
       title={isImage ? fullPathTitle : `双击用默认应用打开\n${fullPathTitle}`}>
       {isImage ? (
         displaySrc ? (
-          <img src={displaySrc} alt={fileParts.displayName || attachment.name}
+          <img src={displaySrc} alt={fileParts.displayName || attachment?.name}
             // 200 空体/字节不完整等解码失败:与取字节失败同口径,明确"图片不可用"。
             onError={() => setDecodeFailed(true)}
-            onClick={(e) => { e.stopPropagation(); onOpenImage({ src: displaySrc, name: attachment.name, path: attachment.path }); }}
+            onClick={(e) => { e.stopPropagation(); onOpenImage({ src: displaySrc, name: attachment?.name, path: attachment?.path }); }}
             className="w-10 h-10 rounded object-contain bg-canvas-warm shrink-0 cursor-zoom-in" />
         ) : (
           // 取字节中(含 429 退避重试窗口):占位不画裂图,更不提前判"不可用"。
@@ -442,7 +445,7 @@ function UserAttachmentCard({ attachment, duplicateBasenames, onOpenImage, onIma
       )}
       <div className="min-w-0">
         {labelNode}
-        {attachment.bytes ? <div className="text-[10px] text-ink-faint font-mono">{(attachment.bytes/1024).toFixed(1)} KB</div> : null}
+        {attachment?.bytes ? <div className="text-[10px] text-ink-faint font-mono">{(attachment.bytes/1024).toFixed(1)} KB</div> : null}
       </div>
     </div>
   );

@@ -4,6 +4,7 @@ import { imageAttachmentSrc } from '../utils/attachments.js';
 import { useAttachmentImageSrc } from '../hooks/useAttachmentImageSrc.js';
 import {
   detectDuplicateBasenames,
+  formatAttachmentTitle,
   formatSmartFileParts,
   resolveAttachmentLabelSource,
   shouldSplitFileExt,
@@ -42,16 +43,17 @@ function AttachmentFileLabel({
 // 编辑重发放回来的图——就按路径读原图),按路径读的来源经 useAttachmentImageSrc 加载(并发闸门 +
 // 429 退避)。加载中 / 加载失败画成文件名卡片,不画破图;上传中、上传失败不读图,画法不变。
 function PendingAttachmentCard({ attachment, duplicateBasenames, onRemove, onRetry, onPreview }) {
-  const isImage = attachment.kind === 'image' && attachment.status !== 'failed';
+  const isImage = attachment?.kind === 'image' && attachment?.status !== 'failed';
   // 上传中只认现成预览(与原画法一致),不按路径读图;上传完成后才退回按路径读原图。
   const imageSrc = !isImage ? null
-    : attachment.status === 'uploading' ? (attachment.preview || null)
+    : attachment?.status === 'uploading' ? (attachment?.preview || null)
     : imageAttachmentSrc(attachment);
   const { src: displaySrc } = useAttachmentImageSrc(imageSrc);
+  if (!attachment) return null;
   const uploadedImage = isImage && !!displaySrc;
   const rawLabelPath = resolveAttachmentLabelSource(attachment);
   const fileParts = formatSmartFileParts(rawLabelPath, duplicateBasenames);
-  const fullPathTitle = attachment?.path || fileParts.fullPath || attachment?.name || '';
+  const fullPathTitle = formatAttachmentTitle(attachment, fileParts);
   return (
     <div data-testid="attachment-item" className="relative group/att">
       {uploadedImage ? (
@@ -67,10 +69,10 @@ function PendingAttachmentCard({ attachment, duplicateBasenames, onRemove, onRet
           />
         </div>
       ) : (
-        <div className={`h-16 w-40 rounded-lg border px-2 py-2 flex items-center gap-2 ${attachment.status === 'failed' ? 'border-error/40 bg-error-subtle/40' : 'border-canvas-deep bg-canvas-warm shadow-panel'}`}>
-          {attachment.status === 'uploading'
+        <div className={`h-16 w-40 rounded-lg border px-2 py-2 flex items-center gap-2 ${attachment?.status === 'failed' ? 'border-error/40 bg-error-subtle/40' : 'border-canvas-deep bg-canvas-warm shadow-panel'}`}>
+          {attachment?.status === 'uploading'
             ? <Loader2 size={18} className="text-accent shrink-0 animate-spin" />
-            : <FileText size={18} className={attachment.status === 'failed' ? 'text-error shrink-0' : 'text-accent shrink-0'} />}
+            : <FileText size={18} className={attachment?.status === 'failed' ? 'text-error shrink-0' : 'text-accent shrink-0'} />}
           <div className="min-w-0 flex-1">
             <AttachmentFileLabel
               fileParts={fileParts}
@@ -83,13 +85,13 @@ function PendingAttachmentCard({ attachment, duplicateBasenames, onRemove, onRet
               plainClassName="truncate"
               parentClassName="text-ink-faint"
             />
-            <div className={`text-[9px] font-body truncate ${attachment.status === 'failed' ? 'text-error' : 'text-ink-faint'}`}>
-              {attachment.status === 'uploading' ? '上传中…'
-                : attachment.status === 'failed' ? (attachment.error || '上传失败')
-                : `${Math.ceil((attachment.bytes || 0) / 1024)} KB`}
+            <div className={`text-[9px] font-body truncate ${attachment?.status === 'failed' ? 'text-error' : 'text-ink-faint'}`}>
+              {attachment?.status === 'uploading' ? '上传中…'
+                : attachment?.status === 'failed' ? (attachment?.error || '上传失败')
+                : `${Math.ceil((attachment?.bytes || 0) / 1024)} KB`}
             </div>
           </div>
-          {attachment.status === 'failed' && onRetry && (
+          {attachment?.status === 'failed' && onRetry && (
             <button type="button" onClick={() => onRetry(attachment)} title="重试上传"
               className="p-1 rounded text-error hover:bg-error/10 shrink-0">
               <RefreshCw size={12} />
@@ -132,9 +134,11 @@ export function PendingAttachmentList({ attachments, onRemove, onRetry, onPrevie
     [attachments],
   );
   if (!Array.isArray(attachments) || attachments.length === 0) return null;
+  const validAttachments = attachments.filter(Boolean);
+  if (validAttachments.length === 0) return null;
   return (
     <div className="flex flex-wrap gap-2 mb-2 px-2">
-      {attachments.map((attachment) => (
+      {validAttachments.map((attachment) => (
         <PendingAttachmentCard
           key={attachment?.id || attachment?.path || attachment?.name}
           attachment={attachment}
