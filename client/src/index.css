@@ -1999,8 +1999,9 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   align-items: center;
 }
 
-/* r275: macOS Overlay 标题栏非全屏态左安全区避让原生红黄绿灯（原生全屏时自动移除 data-cgui-mac-overlay） */
-:root[data-cgui-mac-overlay="1"] [data-cgui="topbar"] {
+/* r275/r296: macOS Overlay 标题栏非全屏态左安全区避让原生红黄绿灯（原生全屏时自动移除 data-cgui-mac-overlay；
+   当自定义皮肤在窗口顶部注入独立标题栏并将 [data-cgui="topbar"] 推至第二行时，自动挂 data-cgui-topbar-displaced="1" 消除多余 78px 空白） */
+:root[data-cgui-mac-overlay="1"] [data-cgui="topbar"]:not([data-cgui-topbar-displaced="1"]) {
   padding-left: calc(78px / var(--ui-zoom, 1));
 }
 
