@@ -198,6 +198,12 @@ export function SettingsPanel() {
       // 全空、"settings 未加载拒写"守卫被 truthy 的 {error} 绕过,后续保存=真丢数据(审计#4)。
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       setSettings(data); setRawJson(JSON.stringify(data, null, 2));
+      // r290: 打包应用可能关闭 file-watcher，修改自动压缩窗口/环境变量/整份配置后主动通知刷新窗口分母缓存。
+      if (body && (Object.prototype.hasOwnProperty.call(body, 'autoCompactWindow')
+        || Object.prototype.hasOwnProperty.call(body, 'env')
+        || body._replace === true)) {
+        try { window.dispatchEvent(new CustomEvent('cgui:provider-change')); } catch {}
+      }
       setSaved(true); clearTimeout(savedTimerRef.current); savedTimerRef.current = setTimeout(() => setSaved(false), 1800);
     } catch (err) { setError(err.message); }
     setSaving(false);
@@ -215,6 +221,14 @@ export function SettingsPanel() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       setSettings(data); setRawJson(JSON.stringify(data, null, 2));
+      if (patch && typeof patch === 'object' && (
+        Object.prototype.hasOwnProperty.call(patch, 'CLAUDE_CODE_AUTO_COMPACT_WINDOW')
+        || Object.prototype.hasOwnProperty.call(patch, 'CLAUDE_CODE_MAX_CONTEXT_TOKENS')
+        || Object.prototype.hasOwnProperty.call(patch, 'ANTHROPIC_BASE_URL')
+        || Object.prototype.hasOwnProperty.call(patch, 'ANTHROPIC_MODEL')
+      )) {
+        try { window.dispatchEvent(new CustomEvent('cgui:provider-change')); } catch {}
+      }
       setSaved(true); clearTimeout(savedTimerRef.current); savedTimerRef.current = setTimeout(() => setSaved(false), 1800);
     } catch (err) { setError(err.message); }
     setSaving(false);
