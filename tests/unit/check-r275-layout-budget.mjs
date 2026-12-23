@@ -10,6 +10,7 @@ import {
   TOOL_PANEL_IDS,
   DEFAULT_PINNED_PANELS,
   PANEL_META,
+  PANE_MIN_WIDTH_PX,
   MIN_COMFORTABLE_PANE_PX,
   HYSTERESIS_PX,
   OVERLAY_GUTTER_PX,
@@ -183,6 +184,7 @@ check('3. 浮动层宽上限遵循 min(rightWidth, max(260, stageWidth - 16))', 
 
 check('4. 停靠 ↔ 浮动覆盖层按单屏基准 20px 滞回防抖准确（多分屏不被迫浮起遮挡）', () => {
   assert.equal(MIN_COMFORTABLE_PANE_PX, 288, '舒适分屏最小宽应为 288px');
+  assert.equal(MIN_COMFORTABLE_PANE_PX, PANE_MIN_WIDTH_PX, 'MIN_COMFORTABLE_PANE_PX 与 PANE_MIN_WIDTH_PX 必须同源零裂口');
   // r294：按至少保留 1 个舒适窗格宽判定停靠，need = 288; rightWidth = 340 -> 停靠需 stageWidth >= 288 + 341 = 629
   const rightWidth = 340;
   const dockThreshold = MIN_COMFORTABLE_PANE_PX + rightWidth + 1; // 629

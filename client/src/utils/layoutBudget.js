@@ -1,10 +1,10 @@
 // r275: 13 面板静态元数据、窄窗无损退让与扩大主区互斥引擎、相邻两屏均分与 3 个 localStorage 强校验读写器。
 // 纯函数模块，零 React/DOM 强依赖，Node 单测可直接导入验证。
-import { equalPaneWeights } from './home.js';
+import { equalPaneWeights, PANE_MIN_WIDTH_PX } from './home.js';
 
-export { equalPaneWeights };
+export { equalPaneWeights, PANE_MIN_WIDTH_PX };
 
-export const MIN_COMFORTABLE_PANE_PX = 288;
+export const MIN_COMFORTABLE_PANE_PX = PANE_MIN_WIDTH_PX;
 export const HYSTERESIS_PX = 20;
 export const OVERLAY_GUTTER_PX = 16;
 export const MIN_OVERLAY_W = 260;
