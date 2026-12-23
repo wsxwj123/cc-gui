@@ -92,6 +92,45 @@ check('A4 边界:两格合计已到最小宽或非法入参时不产生 NaN/不�
   for (const v of sparse) assert.ok(Number.isFinite(v) && v > 0, '权重均为有限正数');
 });
 
+check('A5 溢出横滚态:权重↔最小宽精确可逆,右拖放大突破 288px 且右屏保底,左拖缩回 288px', () => {
+  const minW = home.PANE_MIN_WIDTH_PX;
+  assert.equal(typeof home.computeOverflowPaneMinWidths, 'function', '缺 computeOverflowPaneMinWidths');
+  assert.equal(typeof home.dragOverflowPaneWeights, 'function', '缺 dragOverflowPaneWeights');
+  const vis6 = [0, 1, 2, 3, 4, 5];
+  // 默认等权全为 288px
+  const eqMap = home.computeOverflowPaneMinWidths([1, 1, 1, 1, 1, 1], vis6, minW);
+  for (const i of vis6) assert.equal(eqMap[i], minW, `等权时第 ${i} 屏应为 288px`);
+  // 6 屏全 288px 时右拖 100px → 左屏 388px, 右屏保底 288px, 权重和仍为 6 且往返还原精准
+  const rightDrag = home.dragOverflowPaneWeights({
+    weights: [1, 1, 1, 1, 1, 1],
+    paneWidths: [minW, minW, minW, minW, minW, minW],
+    paneCount: 6,
+    leftIdx: 0,
+    rightIdx: 1,
+    dx: 100,
+    minPx: minW,
+    maxPx: 1200,
+  });
+  assert.deepEqual(rightDrag.widths, [388, 288, 288, 288, 288, 288]);
+  near(rightDrag.weights.reduce((a, b) => a + b, 0), 6, '归一化后总权重仍等于屏数 6');
+  const mapped = home.computeOverflowPaneMinWidths(rightDrag.weights, vis6, minW);
+  assert.equal(mapped[0], 388, '映射回像素宽应精准为 388px');
+  assert.equal(mapped[1], 288, '其余屏严格保底 288px');
+  // 从 [388, 288, ...] 左拖 -150px → 左屏回落保底 288px, 恢复全等权
+  const leftDrag = home.dragOverflowPaneWeights({
+    weights: rightDrag.weights,
+    paneWidths: rightDrag.widths,
+    paneCount: 6,
+    leftIdx: 0,
+    rightIdx: 1,
+    dx: -150,
+    minPx: minW,
+    maxPx: 1200,
+  });
+  assert.deepEqual(leftDrag.widths, [288, 288, 288, 288, 288, 288]);
+  for (const w of leftDrag.weights) near(w, 1, '缩回底限后恢复等权 1');
+});
+
 // ── B. SplitMain 源码锚 ───────────────────────────────────────────
 const smAt = app.indexOf('function SplitMain(');
 const smEnd = app.indexOf('\nfunction RightPanel(', smAt);
