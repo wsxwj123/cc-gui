@@ -1064,6 +1064,132 @@ await check('POST /api/files/reveal (B-06b): 403 / 400 / 404 / FIFO 非普通文
   assert.equal(hasHighRiskHiddenDirSegment(v1v2), false);
 });
 
+// ── 4. R1 检出缺陷回归测试（BUG-PKG1-01 / 02 / 03）────────────────────────────────
+console.log('[4. R1 缺陷回归：超 16 MiB 缓存标记 / 单飞 AbortSignal 隔离 / reveal 403 侧信道]');
+
+await check('BUG-PKG1-01: >16 MiB 大会话连续多次详情与 diff 均返回完整正文与差异，不污染缓存为 content: null / 422', async () => {
+  clearArtifactsCache();
+  const sid = nextSid();
+  // 20 份各 ~450 KiB ASCII 文档：每份 content + diffFromPrev UTF-16 约 1.8 MiB，合计 > 36 MiB（远超 16 MiB 单会话上限）
+  const chunkBase = 'L'.repeat(450_000);
+  const blocks = [];
+  const targetDoc = path.join(WS, 'docs', 'huge-target.md');
+  blocks.push({ type: 'tool_use', id: 'ht-v1', name: 'Write', input: { file_path: targetDoc, content: '# Target v1\nalpha\n' } });
+  blocks.push({ type: 'tool_use', id: 'ht-v2', name: 'Edit', input: { file_path: targetDoc, old_string: 'alpha', new_string: 'beta' } });
+  for (let i = 0; i < 20; i++) {
+    blocks.push({
+      type: 'tool_use',
+      id: `bulk-${i}`,
+      name: 'Write',
+      input: { file_path: path.join(WS, 'docs', `bulk-${i}.md`), content: `# Bulk ${i}\n${chunkBase}\n` },
+    });
+  }
+  writeJsonl(path.join(WS_PROJ_DIR, `${sid}.jsonl`), [
+    mkUser('u1', null, '写入超 16 MiB 大会话', '2026-12-23T09:00:00.000Z'),
+    mkAssistant('a1', 'u1', blocks, '2026-12-23T09:01:00.000Z'),
+  ]);
+
+  const aid = fileArtifactId(targetDoc);
+  // 第 1 次详情请求（触发 >16 MiB 剥离写 metaCopy 进缓存）
+  const det1 = await getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, version: 2, sdkRead: async () => null });
+  assert.equal(det1.snapshotQuality, 'full');
+  assert.equal(det1.content, '# Target v1\nbeta\n');
+  // 验证缓存内主池字节为 0（未超 16 MiB 缓存红线）
+  assert.equal(getArtifactsCacheStats().mainPayloadBytes, 0, '超 16 MiB 单会话不应驻留正文与 diff');
+
+  // 第 2 次详情请求（回归点：必须识别 payloadEvicted=true 按需重算，绝不返回 content: null）
+  const det2 = await getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, version: 2, sdkRead: async () => null });
+  assert.equal(det2.snapshotQuality, 'full');
+  assert.equal(det2.content, '# Target v1\nbeta\n');
+
+  // 第 3 次跨版本 diff（回归点：绝不因 metaCopy 全 null 误报 422 ARTIFACT_DIFF_UNAVAILABLE）
+  const diffRes = await getSessionArtifactDiff({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, fromVersion: 1, toVersion: 2, sdkRead: async () => null });
+  assert.equal(diffRes.ok, true);
+  assert.match(diffRes.diff, /-alpha/);
+  assert.match(diffRes.diff, /\+beta/);
+});
+
+await check('BUG-PKG1-02: 单飞并发请求 A 中途 abort 仅取消 A，同行请求 B 仍正常完成（以及全员取消才中止共享构建）', async () => {
+  clearArtifactsCache();
+  const sid = nextSid();
+  const docPath = path.join(WS, 'docs', 'singleflight.md');
+  writeJsonl(path.join(WS_PROJ_DIR, `${sid}.jsonl`), [
+    mkUser('u1', null, '并发单飞测试', '2026-12-23T09:00:00.000Z'),
+    mkAssistant('a1', 'u1', [
+      { type: 'tool_use', id: 'sf1', name: 'Write', input: { file_path: docPath, content: '# Singleflight OK\n' } },
+    ], '2026-12-23T09:01:00.000Z'),
+  ]);
+
+  let sdkCalls = 0;
+  let releaseSdk = null;
+  const slowSdkRead = () => new Promise((resolve) => {
+    sdkCalls += 1;
+    releaseSdk = () => resolve([{ type: 'user', uuid: 'u1' }, { type: 'assistant', uuid: 'a1' }]);
+  });
+
+  const acA = new AbortController();
+  const acB = new AbortController();
+  const pA = listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, signal: acA.signal, sdkRead: slowSdkRead });
+  const pB = listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, signal: acB.signal, sdkRead: slowSdkRead });
+
+  // 等两者都进入单飞等待（slowSdkRead 只被调用 1 次）
+  for (let i = 0; i < 50 && !releaseSdk; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sdkCalls, 1, '并发请求应单飞合并为 1 次构建');
+
+  // 取消首个请求 A
+  acA.abort();
+  await assert.rejects(() => pA, (e) => e?.name === 'AbortError' || e?.code === 'ABORT_ERR');
+
+  // 放行共享构建：请求 B 必须正常完成，不受 A 取消波及
+  releaseSdk();
+  const resB = await pB;
+  assert.equal(resB.ok, true);
+  assert.equal(resB.artifacts.length, 1);
+  assert.equal(resB.artifacts[0].id, fileArtifactId(docPath));
+  assert.equal(getArtifactsCacheStats().inflightCount, 0);
+
+  // HTTP 路由层同样验证：真实并发两请求，首个中途断开 destroy，同行请求仍正常 200 返回不挂死
+  clearArtifactsCache();
+  const httpReqA = http.request({
+    host: '127.0.0.1',
+    port,
+    path: `/api/sessions/${sid}/artifacts?projectHash=${WS_HASH}`,
+    method: 'GET',
+  });
+  httpReqA.on('error', () => {});
+  httpReqA.end();
+  const httpResBPromise = call('GET', `/api/sessions/${sid}/artifacts?projectHash=${WS_HASH}`);
+  httpReqA.destroy();
+  const httpResB = await httpResBPromise;
+  assert.equal(httpResB.status, 200, httpResB.text);
+  assert.equal(httpResB.body?.ok, true);
+  assert.equal(httpResB.body?.artifacts?.length, 1);
+});
+
+await check('BUG-PKG1-03: POST /api/files/reveal 对不存在的受保护凭据恒返 403 FILE_REVEAL_FORBIDDEN（消除 403/404 存在性侧信道）', async () => {
+  // 清理前一用例创建的 $WS/.env，精确覆盖不存在的 $WS/.env 场景
+  fs.rmSync(path.join(WS, '.env'), { force: true });
+  const missingCredentials = [
+    path.join(HOME, '.ssh', 'id_rsa'),
+    path.join(WS, '.env'),
+    path.join(WS, '.env.never-created'),
+    path.join(CLAUDE_DIR, '.credentials.json'),
+    path.join(HOME, '.aws', 'credentials'),
+    path.join(WS, 'nonexistent-key.pem'),
+  ];
+  for (const fp of missingCredentials) {
+    assert.equal(fs.existsSync(fp), false, `前置断言：${fp} 不应存在`);
+    const r = await call('POST', '/api/files/reveal', { path: fp });
+    assert.equal(r.status, 403, `不存在的凭据路径 ${fp} 应恒返 403 而非 404，实际 ${r.status} ${r.text}`);
+    assert.equal(r.body?.code, 'FILE_REVEAL_FORBIDDEN');
+    assert.equal(r.text.includes(TMP), false, `403 响应不得泄露路径: ${r.text}`);
+  }
+  // 同时确保不存在的普通文件仍正常返回 404 FILE_REVEAL_NOT_FOUND
+  const rNormalMissing = await call('POST', '/api/files/reveal', { path: path.join(WS, 'ordinary-missing.md') });
+  assert.equal(rNormalMissing.status, 404);
+  assert.equal(rNormalMissing.body?.code, 'FILE_REVEAL_NOT_FOUND');
+});
+
 await new Promise((r) => server.close(r));
 fs.rmSync(TMP, { recursive: true, force: true });
 

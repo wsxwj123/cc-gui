@@ -44,10 +44,12 @@ function parsePositiveInt(val) {
   return Number.isSafeInteger(n) && n >= 1 ? n : null;
 }
 
-function sendArtifactError(res, err, fallbackCode, fallbackMsg) {
-  if (res.headersSent) return;
+function sendArtifactError(req, res, err, fallbackCode, fallbackMsg, reqSignal = null) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   if (err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
-    return;
+    // 仅当客户端确实已断开或本请求自身 AbortController 已触发中止时静默退出；
+    // 若客户端连接仍存活却收到意外 AbortError，仍返回脱敏 500 响应，绝不挂死连接。
+    if (req?.aborted || reqSignal?.aborted) return;
   }
   if (err instanceof ArtifactServiceError) {
     return res.status(err.status).json({
@@ -133,7 +135,7 @@ export function createArtifactsRouter({
       });
       res.json(data);
     } catch (err) {
-      sendArtifactError(res, err, 'ARTIFACT_LOAD_FAILED', '读取会话制品列表失败，请稍后重试');
+      sendArtifactError(req, res, err, 'ARTIFACT_LOAD_FAILED', '读取会话制品列表失败，请稍后重试', ac.signal);
     } finally {
       res.off('close', onClose);
     }
@@ -164,7 +166,7 @@ export function createArtifactsRouter({
       });
       res.json(data);
     } catch (err) {
-      sendArtifactError(res, err, 'ARTIFACT_LOAD_FAILED', '读取制品版本详情失败，请稍后重试');
+      sendArtifactError(req, res, err, 'ARTIFACT_LOAD_FAILED', '读取制品版本详情失败，请稍后重试', ac.signal);
     } finally {
       res.off('close', onClose);
     }
@@ -197,7 +199,7 @@ export function createArtifactsRouter({
       });
       res.json(data);
     } catch (err) {
-      sendArtifactError(res, err, 'ARTIFACT_LOAD_FAILED', '计算制品版本差异失败，请稍后重试');
+      sendArtifactError(req, res, err, 'ARTIFACT_LOAD_FAILED', '计算制品版本差异失败，请稍后重试', ac.signal);
     } finally {
       res.off('close', onClose);
     }
@@ -405,7 +407,7 @@ export function createArtifactsRouter({
 
       return res.json({ ok: true, path: finalRealTarget });
     } catch (err) {
-      return sendArtifactError(res, err, 'ARTIFACT_EXPORT_FAILED', '导出制品失败，请稍后重试');
+      return sendArtifactError(req, res, err, 'ARTIFACT_EXPORT_FAILED', '导出制品失败，请稍后重试');
     }
   });
 

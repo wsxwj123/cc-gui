@@ -583,19 +583,22 @@ function enforceGlobalBudget(protectSessionKey = null) {
   }
 }
 
-function putSessionCache(sessionKey, sig, index) {
+function putSessionCache(sessionKey, sig, index, { forcePayloadEvicted = false } = {}) {
   const prev = sessionCache.get(sessionKey);
   if (prev) {
     globalMainPayloadBytes = Math.max(0, globalMainPayloadBytes - (prev.payloadBytes || 0));
     sessionCache.delete(sessionKey);
   }
   let payloadBytes = calcSessionPayloadBytes(index.artifactsById);
-  let payloadEvicted = false;
+  let payloadEvicted = forcePayloadEvicted === true;
   if (payloadBytes > MAX_SESSION_CACHE_BYTES) {
     // 单会话正文+diff 超 16 MiB：仅缓存轻量元数据索引与不可变 forbiddenArtifactIds
     stripSessionPayloads(index.artifactsById);
     payloadBytes = 0;
     payloadEvicted = true;
+  } else if (payloadEvicted && payloadBytes > 0) {
+    stripSessionPayloads(index.artifactsById);
+    payloadBytes = 0;
   }
   const entry = { sig, index, payloadBytes, payloadEvicted };
   sessionCache.set(sessionKey, entry);
@@ -1874,6 +1877,49 @@ function validateSessionParams(sessionId, projectHash) {
   }
 }
 
+function createAbortError() {
+  return Object.assign(new Error('artifact operation aborted'), { name: 'AbortError', code: 'ABORT_ERR' });
+}
+
+function awaitInflightBuild(inflightKey, record, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  record.waiters += 1;
+  let settled = false;
+  return new Promise((resolvePromise, rejectPromise) => {
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener?.('abort', onAbort);
+      record.waiters -= 1;
+      // 仅当全部等待者均已取消时才中止共享构建，绝不因单个请求断开连带打断同行并发请求
+      if (record.waiters <= 0 && !record.done) {
+        if (inflightBuilds.get(inflightKey) === record) inflightBuilds.delete(inflightKey);
+        record.sharedAc.abort();
+      }
+      rejectPromise(createAbortError());
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    record.promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener?.('abort', onAbort);
+        record.waiters -= 1;
+        resolvePromise(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener?.('abort', onAbort);
+        record.waiters -= 1;
+        rejectPromise(err);
+      },
+    );
+  });
+}
+
 async function resolveSessionIndex({
   sessionId,
   projectHash,
@@ -1885,6 +1931,7 @@ async function resolveSessionIndex({
   sdkRead,
 }) {
   validateSessionParams(sessionId, projectHash);
+  if (signal?.aborted) throw createAbortError();
   const effHome = typeof home === 'string' && home ? home : homedir();
   const effConfigDir = typeof configDir === 'string' && configDir ? configDir : join(effHome, '.claude');
   const effProjectsDir = typeof projectsDir === 'string' && projectsDir ? projectsDir : join(effConfigDir, 'projects');
@@ -1892,6 +1939,7 @@ async function resolveSessionIndex({
   const subDir = join(effProjectsDir, projectHash, sessionId, 'subagents');
 
   const { sig } = await computeSessionSig(mainFilePath, subDir, sessionId);
+  if (signal?.aborted) throw createAbortError();
   const sessionKey = mainFilePath;
 
   const hit = sessionCache.get(sessionKey);
@@ -1903,9 +1951,11 @@ async function resolveSessionIndex({
   }
 
   const inflightKey = `${sessionKey}\0${sig}\0${needPayload ? 'full' : 'meta'}`;
-  let pending = inflightBuilds.get(inflightKey);
-  if (!pending) {
-    pending = (async () => {
+  let record = inflightBuilds.get(inflightKey);
+  if (!record || record.sharedAc.signal.aborted) {
+    const sharedAc = new AbortController();
+    record = { sharedAc, waiters: 0, done: false, promise: null };
+    const promise = (async () => {
       const built = await buildSessionIndex({
         sessionId,
         projectHash,
@@ -1914,10 +1964,11 @@ async function resolveSessionIndex({
         home: effHome,
         projectsDir: effProjectsDir,
         configDir: effConfigDir,
-        signal,
+        signal: sharedAc.signal,
         sdkRead,
       });
-      // 若本次请求需要正文且单会话自身超过 16 MiB，保留一份局部引用返回给当前请求，同时只向缓存放入剥离后的元数据副本
+      // 若本次请求需要正文且单会话自身超过 16 MiB，保留一份局部引用返回给当前请求，
+      // 同时以 forcePayloadEvicted: true 仅缓存剥离后的轻量元数据副本，确保后续详情/diff 按需重算完整正文
       const rawBytes = calcSessionPayloadBytes(built.artifactsById);
       if (needPayload && rawBytes > MAX_SESSION_CACHE_BYTES) {
         const metaCopy = new Map();
@@ -1927,18 +1978,22 @@ async function resolveSessionIndex({
             versions: a.versions.map((v) => ({ ...v, content: null, diffFromPrev: null })),
           });
         }
-        putSessionCache(sessionKey, sig, { ...built, artifactsById: metaCopy });
+        putSessionCache(sessionKey, sig, { ...built, artifactsById: metaCopy }, { forcePayloadEvicted: true });
         return built;
       }
       putSessionCache(sessionKey, sig, built);
       return built;
     })().finally(() => {
-      if (inflightBuilds.get(inflightKey) === pending) inflightBuilds.delete(inflightKey);
+      record.done = true;
+      if (inflightBuilds.get(inflightKey) === record) inflightBuilds.delete(inflightKey);
     });
-    inflightBuilds.set(inflightKey, pending);
+    // 防止全部等待者提前取消后共享构建 reject 产生未捕获拒绝
+    promise.catch(() => {});
+    record.promise = promise;
+    inflightBuilds.set(inflightKey, record);
   }
 
-  const index = await pending;
+  const index = await awaitInflightBuild(inflightKey, record, signal);
   return { index, sessionKey, effHome, effProjectsDir };
 }
 
