@@ -11,10 +11,12 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
   - `ccgui-cu-access`：stdio，提供 `request_access` 与 `list_granted` 两个确认卡工具。
 - **清单按会话限制**：每次派生都生成与该会话当前授权一致的清单（v3）与策略（YAML）。不在清单里的工具调用返回 `Permission denied: tool '<名>' is outside the capability manifest`；资源越界返回 `structuredContent.refusal.code="bounded_resource_outside_manifest"`。清单在启动时固定，不缩减 `tools/list`。
 - **默认后台 + 整体前台限时开关**：未开启前台开关时，输入类工具只允许 `delivery_mode: "background"`，`bring_to_front` 被策略拒绝；开启后全部开放工具放行。前台开关只能从面板打开，详见下文。
-- **开放给模型的 41 个工具**（`mcp__ccgui-computer-use__<名>`）：
+- **开放给模型的 41 个工具**（`mcp__ccgui-computer-use__<名>`，默认全部开放；开启「禁用内置浏览器工具」后排除其中 8 个浏览器工具，剩余 33 个）：
   `list_apps`、`list_windows`、`get_window_state`、`verify_state`、`launch_app`、`kill_app`、`bring_to_front`、`set_window_frame`、`invoke_menu`、`click`、`double_click`、`right_click`、`drag`、`type_text`、`press_key`、`hotkey`、`set_value`、`scroll`、`clipboard_read`、`clipboard_write`、`get_screen_size`、`get_desktop_state`、`get_cursor_position`、`move_cursor`、`check_permissions`、`get_accessibility_tree`、`zoom`、`page`、`get_browser_state`、`browser_prepare`、`browser_navigate`、`browser_click`、`browser_type`、`browser_select`、`browser_dialog`、`browser_pointer`、`start_session`、`get_session`、`end_session`、`get_guide`、`run_steps`。
-- **不开放的 22 个工具**（经 SDK `disallowedTools` 从模型请求里移除）：`agent_display`、`set_agent_cursor_enabled`、`set_agent_cursor_motion`、`set_agent_cursor_theme`、`set_agent_cursor_badge`、`get_agent_cursor_state`、`health_report`、`get_config`、`set_config`、`browser_motion_policy`、`browser_set_input_files`、`browser_download`、`start_recording`、`stop_recording`、`get_recording_state`、`replay_trajectory`、`install_ffmpeg`、`list_sessions`、`run_script`、`check_for_update`、`install_extension`、`parse_visual_regions`。
-- 开放/不开放两张名单同源，由 `server/computer-use/cu-tool-policy.js` 的锁定版本表派生（0.76.7 共 63 个工具，开放 41 + 不开放 22，无交集）。`run_script` 另由 `CUA_DRIVER_DISABLE_RUN_SCRIPT=1` 从 `tools/list` 移除。
+- **不开放的 22 个工具**（经 SDK `disallowedTools` 从模型请求里移除；开启「禁用内置浏览器工具」时另并入 8 个浏览器工具，共 30 个）：`agent_display`、`set_agent_cursor_enabled`、`set_agent_cursor_motion`、`set_agent_cursor_theme`、`set_agent_cursor_badge`、`get_agent_cursor_state`、`health_report`、`get_config`、`set_config`、`browser_motion_policy`、`browser_set_input_files`、`browser_download`、`start_recording`、`stop_recording`、`get_recording_state`、`replay_trajectory`、`install_ffmpeg`、`list_sessions`、`run_script`、`check_for_update`、`install_extension`、`parse_visual_regions`。
+- **禁用内置浏览器工具（`r297`）**：在授权面板开启「禁用内置浏览器工具」（`cu-disable-browser-tools-toggle`，写入 `grants.json` 的 `disableBrowserTools`）后，从开放清单、策略与 SDK `allowedTools` 排除 8 个浏览器工具（`get_browser_state`、`browser_prepare`、`browser_navigate`、`browser_click`、`browser_type`、`browser_select`、`browser_dialog`、`browser_pointer`）并并入 `disallowedTools`，清单 `resources.browser.profiles` 清空，同时暂停「允许使用已登录的浏览器」授权；模型经 `request_access` 申请浏览器时直接拒绝（`reason: "disabled"`），待决确认卡内的浏览器项也会在竞态下被剥离。开启属收窄权限无需面板凭证，关闭（重新放开 8 个浏览器工具）属扩权需 `x-cgui-grant-token`。开关状态接入会话复用键（`chatCompatKey` 的 `cuDisableBrowserTools`），切换后常驻会话进程下次发消息自动冷启重注入工具名单，即时生效。
+- **自动化无头任务强制隔离（`r300`）**：定时自动化任务以 `headless: true` 运行，`cu-session.js` 的 `prepareProcess` / `sessionOptions` 钩子见 `headless === true` 直接跳过，不派生驱动守护进程、不向自动化会话注入两个电脑操控 MCP；`routes/computer-use-access.js` 同步跳过带 `automationRunId` 的回合生命周期事件。
+- 开放/不开放两张名单同源，由 `server/computer-use/cu-tool-policy.js` 的锁定版本表派生（0.76.7 共 63 个工具，开放 41 + 不开放 22，无交集；开启 `disableBrowserTools` 时为 33 + 30）。`run_script` 另由 `CUA_DRIVER_DISABLE_RUN_SCRIPT=1` 从 `tools/list` 移除。
 
 ## 驱动来源与版本
 
@@ -55,8 +57,12 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
   - 批准后运行时按新授权重启，旧的 `snapshotId` 与 `element_token` 失效，模型需重新读取窗口状态。
 - 不弹卡直接返回文本的情形：申请中的项目已全部获准、全部为禁止项、应用名找不到或匹配到多个同名应用（应用名大小写不敏感精确匹配，歧义时请用 bundle id 或可执行文件完整路径）。
 - 超时与冷却：卡片 10 分钟无人作答按拒绝处理（排队时间也计入）；用户拒绝或超时后 30 秒内，同一会话对同一批项目的再次申请直接返回冷却文本；同一会话同时只显示一张卡，第二个申请排队。
-- 授权面板（`CuGrants`，已安装时显示）可管理：按应用「以后都允许」、只这个会话的行（带会话标题徽标与撤销按钮）、「允许读写剪贴板」、「允许使用已登录的浏览器」、整屏读取开关与整体前台开关。扩权请求需带面板凭证头 `x-cgui-grant-token`（扩容前确认框与凭证都由面板提供）；撤销不需要凭证。
-- API 速查（接口前缀 `/api`）：`GET /computer-use/status`、`POST /computer-use/grants`、`GET /computer-use/grants`、`GET /computer-use/apps`、`GET /computer-use/app-info`、`POST /computer-use/doctor`、`POST /computer-use/runtime/restart-all`、`GET /computer-use/runtime`、`GET /computer-use/access/pending`、`POST /computer-use/access/respond/:id`、`DELETE /computer-use/session-grants/:sessionId/:itemId`。
+- 授权面板（`CuGrants`，已安装时显示）提供以下能力与引导（含 `r288` 简化流程与 `r297` 浏览器隔离开关）：
+  - **一键配置引导（`cu-quick-setup-btn`）**：展开勾选「允许全部普通桌面应用」「允许读取主屏」「前台操控」「读写剪贴板」「已登录浏览器」（开启「禁用内置浏览器工具」时浏览器项自动禁用取消），经一次确认批量生效；
+  - **允许全部普通桌面应用（`cu-all-apps-toggle`）**：整体开关（写入 `grants.json` 的 `allApps`），开启后把系统已安装普通应用列表并入能力清单，无需逐个添加授权；四类禁止操控名单仍硬保护，清单外的绿色便携软件完整路径在 `request_access` 时仍走正常确认卡写入 `grants.apps` 避免死锁；
+  - **从电脑选择程序…（`POST /api/computer-use/pick-app`）**：调用系统原生文件选择器添加应用（macOS 经 `osascript` 选 `.app` 自动读 `Info.plist` 取 `bundleId`；Windows 经 PowerShell STA 文件框选 `.exe` 或指向 `.exe` 的 `.lnk` 快捷方式并做真实文件与禁止名单校验；并发选择回 409 `CU_PICKER_BUSY`）；
+  - 逐应用「以后都允许」、只这个会话的行（带会话标题徽标与撤销按钮）、「允许读写剪贴板」、「允许使用已登录的浏览器」、「禁用内置浏览器工具」、整屏读取开关与整体前台开关。扩权请求（含 `allApps: true`、`apps` 批量添加、关闭 `disableBrowserTools` 重新放开浏览器工具等）需带面板凭证头 `x-cgui-grant-token`（确认框与凭证均由面板提供）；撤销与收窄（开启 `disableBrowserTools`）不需要凭证。
+- API 速查（接口前缀 `/api`）：`GET /computer-use/status`、`GET /computer-use/state`、`POST /computer-use/enable`、`POST /computer-use/grants`、`GET /computer-use/grants`、`GET /computer-use/apps`、`POST /computer-use/pick-app`、`GET /computer-use/app-info`、`POST /computer-use/doctor`、`POST /computer-use/open-settings`、`POST /computer-use/runtime/restart-all`、`GET /computer-use/runtime`、`GET /computer-use/access/pending`、`POST /computer-use/access/respond/:id`、`DELETE /computer-use/session-grants/:sessionId/:itemId`。
 
 ### 禁止操控名单
 
@@ -82,12 +88,12 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
 目录 `~/.claude-gui/cu-runtime/`（目录权限 0700，文件权限 0600；目录按登录用户家目录解析，不受 `$HOME` 影响）：
 
 - `grants.json`（v2）：
-  `{"version":2,"screenScope":{"granted":false,"grantedAt":null},"clipboard":{"granted":false,"grantedAt":null},"browserProfile":{"granted":false,"grantedAt":null},"foreground":{"granted":false,"grantedAt":null,"expiresAt":null},"apps":{"<bundleId 或 exe 绝对路径>":{"name":"<名>","grantedAt":"<ISO>"}}}`
+  `{"version":2,"allApps":{"granted":false,"grantedAt":null},"screenScope":{"granted":false,"grantedAt":null},"clipboard":{"granted":false,"grantedAt":null},"browserProfile":{"granted":false,"grantedAt":null},"disableBrowserTools":{"granted":false,"grantedAt":null},"foreground":{"granted":false,"grantedAt":null,"expiresAt":null},"apps":{"<bundleId 或 exe 绝对路径>":{"name":"<名>","grantedAt":"<ISO>"}}}`
   - 读到旧版 v1 时只在内存迁移：应用与 `screenScope` 保留，各应用的 `foreground` 丢弃，禁止项剔除；**仅读取不写盘**。首次写回前把原文件逐字节备份为 `grants.v1.bak.json`（已存在不覆盖），备份失败则中止写回。
 - `state.json`：`{"enabled":false,"thirdPartyLoad":true,"migratedFrom":null}`；`migratedFrom` 取 `null` 或 `"mcp-user-registration"`。
 - `lock`：`{"pid":n,"port":<后端端口>,"startedAt":"<ISO>"}`，单实例目录锁；先在同目录临时文件写满并 fsync，再硬链接原子发布（不支持硬链接的文件系统回退 O_EXCL 直写），持有后端退出时删除。无法解析的损坏锁不立即删除：只有 mtime 年龄达到 2 秒才可删除；年龄不足时等待重读（总等待不超过约 2 秒），仍不足且未变为有效锁按被占用处理（`CU_RUNTIME_LOCKED`），不删除锁文件。
 - `panel-token`：仅原生桌面应用宿主（由 Tauri 外壳启动后端）写入，内容为面板凭证加换行，权限 0600；外壳经原生 IPC 交给页面。后端收到结束信号正常退出时删除该文件；强杀或崩溃残留的旧文件在下次启动先被清除再写入本次新凭证，旧凭证随旧进程失效。
-- `grants.bak.json`：前台到期清理写回前的最近一次备份（不碰 `grants.v1.bak.json`）。
+- `grants.bak.json`：前台到期清理写回前的上一次备份（不碰 `grants.v1.bak.json`）。
 - 每个运行时的文件在 `s/` 下，按会话短号命名（完整会话编号的 SHA-256 前 12 位十六进制；被另一存活运行时占用时追加 `-<4 位随机十六进制>`）：
   - macOS 端点为 `s/<base>.sock`（路径须短于约 104 字节）；Windows 端点为命名管道 `\\.\pipe\ccgui-cu-<base>`，没有 `.sock` 文件；
   - `s/<base>.pid`：`{"pid":n,"exe":"<路径>","startedAt":"<ISO>","sessionId":"<完整会话编号>","backendPid":n,"backendStartedAt":"<ISO>"}`；
@@ -134,6 +140,7 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
 - `CU_ACCESS_NOT_FOUND`：这条申请已结束或不存在。
 - `CU_SESSION_GONE`：会话已结束。
 - `CU_ACCESS_DISABLED`：电脑操控已停用。
+- `CU_PICKER_BUSY` / `CU_PICK_FAILED` / `CU_UNSUPPORTED_PLATFORM`：原生程序选择器已有打开实例、拉起失败或当前平台不支持。
 - `CU_INVALID_ARGUMENT`、`CU_APP_FORBIDDEN`、`CU_GRANT_FORBIDDEN`、`CU_WRITE_FAILED`、`CU_PERMISSION_REQUIRED` 沿用原有含义与文案。
 - 模型侧不再出现旧引擎的 `CU_APP_NOT_ALLOWED`、`CU_FOREGROUND_CONSENT_REQUIRED` 等错误码；工具不在清单或资源越界时收到驱动原生拒绝（文本与 `refusal.code` 见上文）。
 
@@ -157,7 +164,7 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
 - **安全机制与边界（r250 安全修复）**：
   - 面板凭证只给原生桌面应用窗口持有：Tauri 外壳启动后端时写入 `panel-token`，页面经原生命令读取；非桌面宿主（开发、测试、旧验收自起后端）才经 WebSocket 连接下发凭证帧。普通浏览器页面（包括模型自带浏览器工具打开的页面）拿不到凭证，无法批准确认卡或修改授权。
   - 桌面宿主下的窗口凭证门：由原生桌面应用拉起的后端（环境变量 `CGUI_TAURI=1`）对本机回环地址发出的所有 `/api` 请求与 WebSocket 握手要求窗口凭证（与面板凭证同一枚，经仅同源路径 Cookie `cgui_wt` 或请求头传递，查询参数 `wt` 仅作测试与诊断备用、原生窗口不把凭证放进 URL；原生窗口取得凭证后自动写入 Cookie 并给同源接口请求补请求头；每次建立 WebSocket 连接（含断线重连）前重新经原生命令读取凭证并覆盖 Cookie，后端重启更换凭证后自动跟上）。模型自带浏览器工具或本机普通浏览器页面因此除登录页与健康检查所需端点外访问不到任何业务 API，也无法建立 WebSocket（内置终端同样不可用）；静态页面外壳可加载但拿不到数据。登录页所需的 `/api/login`、`/api/auth-status`、健康检查 `/api/health` 与桌面外壳探测本机构建用的 `/api/bots/available`（只返回几个布尔值）放行；已设访问密码时，经密码登录的本机浏览器凭有效登录 Cookie 照常放行；远程访问继续走既有密码闸。非 Tauri 宿主（从源码直接运行 `node server/index.js`、浏览器打开开发地址或旧验收自起后端）不设此门。Tauri 外壳在端口上已有健康且版本相符的后端时会复用：若那是手动从源码起的非 Tauri 后端，仍保留非 Tauri 行为（无窗口凭证门）；只有外壳自己拉起的后端才有该防线。
-  - 桌面宿主下，管理端点 `POST /computer-use/enable`、`POST /computer-use/doctor`、`POST /computer-use/runtime/restart-all` 与 `GET /computer-use/access/pending` 要求 `x-cgui-grant-token` 请求头（不通过返回 403 `CU_GRANT_FORBIDDEN`）；确认卡批准与授权写入同样要求凭证。拒绝与撤销类操作不需要凭证。待决列表支持可选 `sessionId` 查询参数只返回该会话的条目。
+  - 桌面宿主下，管理端点 `POST /computer-use/enable`、`POST /computer-use/doctor`、`POST /computer-use/runtime/restart-all`、`POST /computer-use/pick-app` 与 `GET /computer-use/access/pending` 要求 `x-cgui-grant-token` 请求头（不通过返回 403 `CU_GRANT_FORBIDDEN`）；确认卡批准与授权扩权（含关闭 `disableBrowserTools`）同样要求凭证。拒绝、撤销与收窄（开启 `disableBrowserTools`）类操作不需要凭证。待决列表支持可选 `sessionId` 查询参数只返回该会话的条目。
   - 驱动子进程只继承基础系统键白名单（`PATH`、`HOME`/`USERPROFILE`、`TMPDIR`/`TEMP`、系统根与区域设置等）与 `CUA_FAKE_` 前缀（锁定验收夹具的假驱动使用这一命名空间）；其它 `CUA_` 键一律不从启动环境继承，包括驱动自身的配置键（`CUA_DRIVER_POLICY_FILE`、`CUA_DRIVER_CAPABILITY_MANIFEST_FILE`、`CUA_DRIVER_*`，以及 `CUA_HOME`、`CUA_LOG`、`CUA_TELEMETRY*`、`CUA_VNC_*` 等），serve 所需的 `CUA_DRIVER_*` 键由后端显式写入；其它变量（`ANTHROPIC_*`、SSH 代理、云凭证、代理口令、`CCGUI_*` 等）一律不继承；三个遥测/更新开关始终强制关闭。启动环境里预先设置的 `CUA_DRIVER_*` 等键因此不会影响驱动（残余：同用户进程直接改授权文件或替换驱动二进制不在本防线范围，见上文同用户进程边界）。
   - 运行目录与父目录校验为真实目录、非符号链接、属主为当前用户，权限 0700；文件 0600；写盘用同目录临时文件原子替换。
   - 通用文件接口（`/api/files/*`）拒绝整个 `~/.claude-gui/cu-runtime` 子树（含 `panel-token`、授权文件、锁与运行时描述；按真实路径比较，大小写不敏感平台归一化，HOME 为符号链接时也按真实路径判定），否则同源页面可经文件读接口读出 `panel-token`；`/api/file/open`、`/api/file/revert` 与文件恢复接口也复用同一目录判定并拒绝运行目录。后端收到结束信号正常退出时删除 `panel-token`；强杀或崩溃残留的旧文件在下次启动先被清除再写入本次新凭证，旧凭证已随旧进程失效。同用户进程（例如用户自己开的终端）仍能读该目录，这属于既有的同用户进程边界（同用户进程也能直接改授权文件），`panel-token` 文件仅作为原生外壳经 IPC 取凭证的传输媒介。

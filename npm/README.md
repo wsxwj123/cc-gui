@@ -5,7 +5,11 @@ Claude Code 桌面客户端（[项目主页](https://github.com/wsxwj123/claude-
 ## 安装
 
 ```sh
+# macOS / Linux
 npx @wsxwj123/cc-gui
+
+# Windows（PowerShell 默认策略禁止 npx.ps1，请使用 npx.cmd；cmd.exe 两种均可）
+npx.cmd @wsxwj123/cc-gui
 ```
 
 一条命令完成下载、安装并打开应用。`cc-gui` 是安装器而非日常命令，只在装应用与升级时运行，推荐用 npx：无需全局安装，也不受 npm 全局目录权限影响。备选：全局安装（适合用 Homebrew / nvm 装 node 的人，其全局目录归当前用户）——
@@ -25,7 +29,7 @@ cc-gui
 ## 升级
 
 ```sh
-npx @wsxwj123/cc-gui@latest
+npx @wsxwj123/cc-gui@latest        # Windows PowerShell 用 npx.cmd @wsxwj123/cc-gui@latest
 ```
 
 先完全退出 CC-GUI（macOS 按 Cmd+Q，注意关闭窗口只是最小化到托盘）再执行，即自动换到新版并打开。启动器只升不降：若应用内自动更新已装到更高版本，该命令只会打开应用，不会降级。全局安装方式对应执行 `npm i -g @wsxwj123/cc-gui@latest` 后再跑一次 `cc-gui`。

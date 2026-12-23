@@ -19,7 +19,7 @@ Everything the `claude` CLI can do, made visual — plus shell-only conveniences
 
 **Chat & sessions**
 - Browse, resume, and start sessions with rich rendering (Markdown, LaTeX, syntax highlighting)
-- **Split-screen** — run multiple sessions side by side, each with its own model / permission mode / thinking effort
+- **Split-screen & single-pane width resize** — run 1–6 sessions side by side, each with its own model / permission mode / thinking effort; panes scroll horizontally when overflowing without collapsing inactive panes and smoothly scroll to the focused pane; in single-pane view, drag the hidden left/right edges of the message stream to resize reading width with persistence
 - Collapsible tool-call cards (Bash, Read, Edit, Web, Task, Skill…) with diffs; subagent runs visualized
 - **Plan-review & question cards** — approve plans or pick options graphically (`ExitPlanMode` / `AskUserQuestion`)
 - `@` reference picker (insert a file, or pull another session's summary in), slash-command completion (built-in + project-level), input prediction, message queue / stop / recall, WeChat-style compact chat mode
@@ -52,7 +52,7 @@ Everything the `claude` CLI can do, made visual — plus shell-only conveniences
 **MCP & plugins**
 - Manage MCP servers (add, ping, OAuth login, enable/disable, edit) with **per-tool enable/disable + tool listing**
 - One-click official plugin install (enable/disable/update/remove), auto-synced to your agents
-- **Computer use** — a bundled MCP that gives sessions screenshots, mouse, keyboard and window info (macOS / Windows), with per-app grants (the foreground mode, which moves the real mouse, needs a separate time-limited opt-in per app); see [docs/computer-use.md](docs/computer-use.md)
+- **Computer use** — bundled `cua-driver` running one scoped embedded daemon per session for window inspection, clicking, typing, clipboard access and browser automation (macOS / Windows); includes one-click setup guidance, an "allow all regular desktop apps" toggle and a native OS app picker; runs in the background by default, with a global time-limited foreground toggle when real mouse movement is needed; supports a standalone "disable built-in browser tools" toggle (automatically invalidating session reuse keys) and is forcibly excluded from headless scheduled automations; see [docs/computer-use.md](docs/computer-use.md)
 
 **Skills**
 - Skills marketplace (multiple sources) and import from any GitHub / Gitee repo; local add / archive / delete
@@ -64,20 +64,23 @@ Everything the `claude` CLI can do, made visual — plus shell-only conveniences
 - Images are saved to that folder and previewed in the app; reveal the file in the system file manager
 - **Midjourney layer** — stylize / chaos / seed / raw / draft / reference weights compile into `--flag`s at the end of the prompt, shown per selected version; supports the apimart and midjourney-proxy protocols; image prompts, character references and style references are sent with the request; ←/→ switch between finished images in the upscale view; HD option on 8.x
 
-**Skins**
-- Import a zip / `.cguiskin` pack, or paste `skin.json` text; delete any time
+**Skins & media bridge**
+- Ships with 5 original interactive T2 skins and 15 curated light/dark themes; import a zip / `.cguiskin` pack or paste `skin.json` text, delete any time
 - Two tiers: **T1 declarative** — only `skin.json` and image assets (41 variables such as colors, radii, shadows, plus light/dark backgrounds); **T2** may include scripts, statically checked before loading
 - Skins target UI elements through `data-cgui` semantic anchors (the list ships with the panel's AI prompt; promised stable across versions, not tied to refactor-prone class names)
-- **Copy an AI prompt** from the panel: it lists the variables, icon names and anchors, so an AI can produce a skin pack directly
+- **Copy an AI prompt** from the panel: generates a unified specification with variables, icon names and anchors so an AI can produce an importable skin pack directly
+- **Cross-platform system media control & lyrics bridge** — built-in zero-config playback state, transport controls (play/pause/skip and app launch) and synced scrolling lyrics; on macOS, prioritizes third-party player Controls menus plus a bundled native `darwin-media-key` helper with 8-tier active-player priority (no focus stealing, no idle `Music.app` hijacking); exposes a read-only frozen `window.__cguiMedia` object to T2 skins with zero polling when unsubscribed and automatic cleanup on skin unload
 - Safety limits: symlinks, hard links and path traversal are refused before unpacking; entry count and size are capped; SVGs are cleaned by allow-list (no `script`, no external links); script skins load only after a deny-list static check
 
-**Files & code**
+**Files, artifacts & code**
+- **Session Artifacts drawer** — separate from the file-review panel, scoped to 3 deliverable categories: plan documents (`ExitPlanMode` and read-only allowlisted `~/.claude/plans/` files), 5 standalone previewable code-block languages (`html` / `svg` / `mermaid` / `jsx` / `tsx`), and 8 deliverable document types newly created via `Write` in the session (`.md` / `.mdx` / `.markdown` / `.html` / `.htm` / `.svg` / `.mmd` / `.mermaid`); includes Markdown H1–H4 TOC with ScrollSpy, an offline zero-CDN React 19 / JSX / TSX sandbox, version diffs, jump-to-turn, and 4 independently resizable zones with persistence
 - File browser (browse / edit / delete-with-undo / open-with-default-app; **PDF & HTML preview**)
 - Rollback & review (return to a checkpoint per prompt; files are restored from the CLI's own backups, and you can restore files only or a single file), diff viewer, uploads, Git integration, worktrees
 
-**Sessions**
-- Pinned / titled / archived session list, auto titles, session fork, targeted compaction & trim, per-turn spend cap
-- Custom titles are written into the session record, so the `claude --resume` picker in a terminal shows them too
+**Sessions & automations**
+- **Pinned sidebar section, filters & batch delete** — dedicated top "Pinned" section supporting both individual sessions and workspace folders; view menu filters (by activity time, running/attention-needed only, archived only, plus a persistent "Show automation sessions" toggle); multi-select batch deletion across workspaces with delete locks and active-turn protection
+- **Scheduled automations & inbox** — run unattended tasks on weekly, interval, or one-shot schedules (IANA timezone wall-clock) in a target workspace or isolated worktree (new or reused); paused by default with one-click run-now and cancel; includes an Automations Inbox for run summaries and safe worktree cleanup, with computer-use tools forcibly disabled
+- Custom titles, archiving, auto titles, session fork, targeted compaction & trim, per-turn spend cap; custom titles are written into the session record so the `claude --resume` picker in a terminal shows them too
 - **Goal (`/goal`) status** — the session header shows "goal in progress"; auto-continue and goal completion leave marks in the message stream
 - Scheduled tasks (`/loop`) are in the command list; sessions that created one keep their process alive instead of being reclaimed when idle
 - **Persistent session process** — the CLI process stays after a turn, so the next message in that session reuses it (saves about 5 s of cold start); idle reclaim is configurable (15 min to 4 h, or never)
@@ -103,19 +106,21 @@ Everything the `claude` CLI can do, made visual — plus shell-only conveniences
 - When an MCP command is not on PATH, common install folders are searched (`%USERPROFILE%\.local\bin`, `%APPDATA%\npm`, Python `Scripts`, …); if it still isn't found, the command name is reported with a hint to enter an absolute path
 
 **Look & feel**
-- Guided tour, custom backgrounds & themes (light / dark and more), font scaling, prompt templates
+- **Sidebar quick panel & unified panel width memory** — pin 0–14 tool panels in the expanded sidebar quick panel (plus a "More" popover) or collapse to a 44px left tool rail; all right-hand tool panels share one remembered drag width up to 840px
+- **Minimal home mode** — hide the top usage overview cards and activity heatmap from the home page or settings, leaving only the centered greeting and composer to showcase custom skins
+- Guided tour, custom backgrounds & 15 curated themes (light / dark), font scaling, prompt templates
 - **Display name** — the name used in the home-page greeting ("Good afternoon, Alex"). Up to 20 characters; empty shows the default text; stored on the server and shared by all devices
 
 ---
 
 ## 1. Prerequisites (read first)
 
-The GUI is only a shell around the `claude` CLI, so **install and sign into Claude Code first**:
+The GUI is only a shell around the `claude` CLI, so **the only hard requirement is the Claude Code CLI**:
 
-1. Install the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code/setup) so the `claude` command works in your terminal.
-2. Run `claude` once and confirm it can chat (signed into a subscription, or with an API key configured).
-
-Without this the GUI opens but cannot send messages.
+1. Install the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code/setup) so the `claude` command works in your terminal (without it, the GUI opens but cannot send messages).
+2. Choose either authentication method:
+   - **Official subscription / API**: run `claude` once in your terminal to sign in; or
+   - **Third-party provider without signing into Anthropic**: open GUI → Settings → Provider, configure any third-party endpoint and API key, and start chatting directly (**no Anthropic sign-in and no manual `~/.claude` setup required** — created automatically on first run on both macOS and Windows).
 
 ---
 
@@ -179,7 +184,6 @@ Grab your platform from the [Releases page](https://github.com/wsxwj123/claude-g
 | Platform | File |
 |---|---|
 | Windows (installer) | `CC-GUI_*_x64-setup.exe` |
-| Windows (MSI) | `CC-GUI_*_x64_en-US.msi` |
 | macOS (Apple Silicon) | `CC-GUI_*_aarch64.dmg` |
 
 > Packages are unsigned / un-notarized:
@@ -237,7 +241,7 @@ Then open **http://localhost:6677**.
 npm run tauri:build
 ```
 
-Output lands in `src-tauri/target/release/bundle/` (`.dmg` on macOS, `.exe` / `.msi` on Windows). For interactive desktop development use `npm run tauri:dev`.
+Output lands in `src-tauri/target/release/bundle/` (`.dmg` on macOS, `.exe` on Windows). For interactive desktop development use `npm run tauri:dev`.
 
 ---
 
