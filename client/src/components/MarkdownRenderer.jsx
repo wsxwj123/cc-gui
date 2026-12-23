@@ -8,6 +8,7 @@ import { openExternalUrl } from '../utils/openExternal.js';
 import {
   resolveImageSrc, preprocessImages, oversizedImageDataNote,
 } from '../utils/markdownImages.js';
+import { createRehypeTocPlugin } from '../utils/markdownToc.js';
 import { ArtifactPreview, isPreviewable } from './ArtifactPreview.jsx';
 import { CodeBlock } from './CodeBlock.jsx';
 import { isGenuiLang } from './GenuiFence.jsx';
@@ -53,25 +54,29 @@ function renderCode({ children, className, node, dockKeyPrefix, isStreaming, ...
   );
 }
 
+const DEFAULT_REHYPE_PLUGINS = [rehypeKatex];
+
 const markdownComponents = {
   // ── Headings ──────────────────────────────────────────────────
-  h1: ({ children }) => (
-    <h1 className="text-[1.5em] font-display font-semibold text-ink mt-6 mb-3 pb-2 border-b border-canvas-deep">
+  // 未启用 headingIdPrefix 时 rehypeTocAnchors 不挂载，id / data-toc-id 均为 undefined，
+  // React 不输出空属性，保证聊天区既有渲染 0 字节变化。
+  h1: ({ children, id, 'data-toc-id': tocId }) => (
+    <h1 id={id} data-toc-id={tocId} className="text-[1.5em] font-display font-semibold text-ink mt-6 mb-3 pb-2 border-b border-canvas-deep">
       {children}
     </h1>
   ),
-  h2: ({ children }) => (
-    <h2 className="text-[1.3em] font-display font-semibold text-ink mt-5 mb-2.5 pb-1.5 border-b border-canvas-deep/60">
+  h2: ({ children, id, 'data-toc-id': tocId }) => (
+    <h2 id={id} data-toc-id={tocId} className="text-[1.3em] font-display font-semibold text-ink mt-5 mb-2.5 pb-1.5 border-b border-canvas-deep/60">
       {children}
     </h2>
   ),
-  h3: ({ children }) => (
-    <h3 className="text-[1.12em] font-display font-medium text-ink-soft mt-4 mb-2">
+  h3: ({ children, id, 'data-toc-id': tocId }) => (
+    <h3 id={id} data-toc-id={tocId} className="text-[1.12em] font-display font-medium text-ink-soft mt-4 mb-2">
       {children}
     </h3>
   ),
-  h4: ({ children }) => (
-    <h4 className="text-[1em] font-display font-medium text-ink-soft mt-3 mb-1.5">
+  h4: ({ children, id, 'data-toc-id': tocId }) => (
+    <h4 id={id} data-toc-id={tocId} className="text-[1em] font-display font-medium text-ink-soft mt-3 mb-1.5">
       {children}
     </h4>
   ),
@@ -191,7 +196,9 @@ const markdownComponents = {
 // 直接跳过(React 对 memo 命中的子树不会进入)。
 // 注意:isStreaming 由 true 变 false 时会各重解析一次(定稿格式与流式格式不同),这是有意的。
 // 写法用 React.memo(<具名函数表达式>):组件名仍是 MarkdownRenderer(调试/单测的源码守卫都认它)。
-export const MarkdownRenderer = React.memo(function MarkdownRenderer({ content, basePath, dockKeyPrefix, isStreaming = false }) {
+export const MarkdownRenderer = React.memo(function MarkdownRenderer({
+  content, basePath, dockKeyPrefix, isStreaming = false, headingIdPrefix = '',
+}) {
   // basePath/dockKeyPrefix 变化时才重建 components,避免每次渲染都生成新组件。
   // dockKeyPrefix 在流式全程稳定(turn.uuid 恒为 'streaming' 哨兵 + 块序号),故不会抖动。
   const components = useMemo(() => ({
@@ -228,9 +235,21 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({ content, 
       );
     },
   }), [basePath, dockKeyPrefix, isStreaming]);
+
   // 聊天气泡与文件预览统一做图片正文预处理(修复前聊天气泡保持原文,用户只看到路径)。
   // isStreaming 透传:流式中末行不转换,防半截 base64 的 img src 逐 chunk 增长反复重解码。
   const text = useMemo(() => preprocessImages(content, isStreaming), [content, isStreaming]);
+
+  const normalizedHeadingPrefix = typeof headingIdPrefix === 'string' ? headingIdPrefix.trim() : '';
+
+  // 仅当显式传入非空 headingIdPrefix 时在 rehypeKatex 之前挂入无状态 rehypeTocAnchors 插件：
+  // 每次 HAST 变换内部新建 createSlugger()，天然免疫 React 重渲染/StrictMode 漂移，
+  // 且未传或空串时仍使用 DEFAULT_REHYPE_PLUGINS（0 字节变化）。
+  const rehypePlugins = useMemo(
+    () => (normalizedHeadingPrefix ? [createRehypeTocPlugin(normalizedHeadingPrefix), rehypeKatex] : DEFAULT_REHYPE_PLUGINS),
+    [normalizedHeadingPrefix],
+  );
+
   return (
     <div className="markdown-content text-[15px] font-reading leading-relaxed">
       {/* remarkGfm: GitHub-flavored markdown — tables, strikethrough, task
@@ -245,7 +264,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({ content, 
           如需可后续加预处理转换。 */}
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex]}
+        rehypePlugins={rehypePlugins}
         components={components}
         urlTransform={(u) => u}
       >
