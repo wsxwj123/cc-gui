@@ -13,7 +13,7 @@ import {
   hasWindowsReservedOrAds,
   stripLocalWinLongPrefix,
 } from '../utils/artifact-id.js';
-import { isProtectedArtifactPath } from '../services/session-artifacts.js';
+import { ensureHomeRealCached, isProtectedArtifactPath } from '../services/session-artifacts.js';
 import { gitIn } from '../services/launch-gate.js';
 import { isWorkspaceTrusted } from '../services/workspace-trust.js';
 import { rawResponseSecurityHeaders } from '../utils/raw-response-headers.js';
@@ -365,6 +365,8 @@ router.post('/files/reveal', async (req, res) => {
   if (!isAbsolute(stripped.path)) {
     return res.status(400).json({ ok: false, code: 'FILE_REVEAL_INVALID_PATH', error: '必须提供绝对文件路径' });
   }
+  // 冷启预热 $HOME / RUNTIME_DIR 真实路径缓存（异步限时），避免自定义软链 $HOME 首调漏预检
+  await ensureHomeRealCached();
   // 先于磁盘存在性探测拦截受保护凭据路径，消除 403/404 存在性侧信道
   if (isProtectedArtifactPath(stripped.path, null)) {
     return res.status(403).json({ ok: false, code: 'FILE_REVEAL_FORBIDDEN', error: '该路径受安全策略保护，禁止定位' });

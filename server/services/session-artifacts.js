@@ -4,7 +4,7 @@ import { constants as fsConstants } from 'node:fs';
 import { lstat, readdir, readlink, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
-import { isCuaRuntimePath } from '../computer-use/cu-common.js';
+import { RUNTIME_DIR } from '../computer-use/cu-common.js';
 import {
   artifactBasename,
   contentHashOf,
@@ -244,38 +244,62 @@ function normalizeLowerSlash(raw) {
 }
 
 const homeRealCache = new Map();
+const runtimeRealCache = new Map();
 const MAX_HOME_REAL_CACHE = 32;
 
-async function ensureHomeRealCached(homeOverride) {
+function pushMacSystemAliases(out, raw) {
+  const baseNorm = normalizeLowerSlash(raw);
+  if (!baseNorm) return;
+  const pushNorm = (p) => {
+    const n = normalizeLowerSlash(p);
+    if (n && !out.includes(n)) out.push(n);
+  };
+  pushNorm(baseNorm);
+  if (baseNorm.startsWith('/private/var/')) pushNorm(baseNorm.slice('/private'.length));
+  else if (baseNorm.startsWith('/var/')) pushNorm(`/private${baseNorm}`);
+  else if (baseNorm.startsWith('/private/tmp/')) pushNorm(baseNorm.slice('/private'.length));
+  else if (baseNorm.startsWith('/tmp/')) pushNorm(`/private${baseNorm}`);
+}
+
+export async function ensureHomeRealCached(homeOverride) {
   const home = typeof homeOverride === 'string' && homeOverride ? homeOverride : homedir();
-  if (!home || homeRealCache.has(home) || !isNativeOsAbsolute(home)) return;
-  const r = await realpathOutcome(home, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
-  if (r.real) {
-    if (homeRealCache.size >= MAX_HOME_REAL_CACHE) {
-      const oldest = homeRealCache.keys().next().value;
-      homeRealCache.delete(oldest);
+  if (home && !homeRealCache.has(home) && isNativeOsAbsolute(home)) {
+    const r = await realpathOutcome(home, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
+    if (r.real) {
+      if (homeRealCache.size >= MAX_HOME_REAL_CACHE) {
+        const oldest = homeRealCache.keys().next().value;
+        homeRealCache.delete(oldest);
+      }
+      homeRealCache.set(home, r.real);
     }
-    homeRealCache.set(home, r.real);
+  }
+  if (typeof RUNTIME_DIR === 'string' && RUNTIME_DIR && !runtimeRealCache.has(RUNTIME_DIR) && isNativeOsAbsolute(RUNTIME_DIR)) {
+    const rt = await realpathOutcome(RUNTIME_DIR, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
+    if (rt.real) {
+      if (runtimeRealCache.size >= MAX_HOME_REAL_CACHE) {
+        const oldest = runtimeRealCache.keys().next().value;
+        runtimeRealCache.delete(oldest);
+      }
+      runtimeRealCache.set(RUNTIME_DIR, rt.real);
+    }
   }
 }
 
 function resolveHomeCandidates(homeOverride) {
   const home = typeof homeOverride === 'string' && homeOverride ? homeOverride : homedir();
   const out = [];
-  const pushNorm = (p) => {
-    const n = normalizeLowerSlash(p);
-    if (n && !out.includes(n)) out.push(n);
-  };
-  pushNorm(home);
+  pushMacSystemAliases(out, home);
   const cachedReal = homeRealCache.get(home);
-  if (cachedReal) pushNorm(cachedReal);
-  // macOS /var <-> /private/var 与 /tmp <-> /private/tmp 静态路径别名（零同步 I/O）
-  const baseNorm = normalizeLowerSlash(home);
-  if (baseNorm) {
-    if (baseNorm.startsWith('/private/var/')) pushNorm(baseNorm.slice('/private'.length));
-    else if (baseNorm.startsWith('/var/')) pushNorm(`/private${baseNorm}`);
-    else if (baseNorm.startsWith('/private/tmp/')) pushNorm(baseNorm.slice('/private'.length));
-    else if (baseNorm.startsWith('/tmp/')) pushNorm(`/private${baseNorm}`);
+  if (cachedReal) pushMacSystemAliases(out, cachedReal);
+  return out;
+}
+
+function resolveRuntimeDirCandidates() {
+  const out = [];
+  if (typeof RUNTIME_DIR === 'string' && RUNTIME_DIR) {
+    pushMacSystemAliases(out, RUNTIME_DIR);
+    const cachedReal = runtimeRealCache.get(RUNTIME_DIR);
+    if (cachedReal) pushMacSystemAliases(out, cachedReal);
   }
   return out;
 }
@@ -299,12 +323,12 @@ function isNativeOsAbsolute(p) {
 }
 
 /**
- * 全链路统一受保护路径判定（会话聚合 / 实时复核 / reveal / export 共用）：
+ * 全链路统一受保护路径判定（纯内存/词法判定，绝对零同步 FS 调用；会话聚合 / 实时复核 / reveal / export 共用）：
  * 命中以下任一项返回 true：
  * 1. UNC / 网络共享 / 设备路径；
  * 2. Windows NTFS ADS（非盘符冒号）或 DOS 保留设备名（含多扩展名变体）；
- * 3. 电脑操控运行目录（isCuaRuntimePath 子树）；
- * 4. $HOME 下 7 份核心凭据文件（PROTECTED_HOME_RELPATHS）或 $HOME/.ssh / .gnupg / .aws 整棵子树；
+ * 3. 电脑操控运行目录（$HOME/.claude-gui/cu-runtime 与纯内存 RUNTIME_DIR 及其异步预热真实路径子树）；
+ * 4. $HOME 下 7 份核心凭据文件（PROTECTED_HOME_RELPATHS）或 $HOME/.ssh / .gnupg / .aws / .claude-gui/cu-runtime 整棵子树；
  * 5. 任意工作区敏感凭据文件名（.env / .env.* / *.pem / *.key / *.p12 / *.pfx / id_rsa* / id_ed25519* /
  *    .npmrc / .netrc / .pypirc / .git-credentials / credentials.json / secrets.json|yaml|yml）。
  */
@@ -315,6 +339,7 @@ export function isProtectedArtifactPath(rawPath, realPath = null, { home } = {})
   if (candidates.length === 0) return false;
 
   const homeNorms = resolveHomeCandidates(home);
+  const runtimeNorms = resolveRuntimeDirCandidates();
 
   for (const cand of candidates) {
     const { path: stripped, isUnsafeNetworkOrDevice } = stripLocalWinLongPrefix(cand);
@@ -336,10 +361,10 @@ export function isProtectedArtifactPath(rawPath, realPath = null, { home } = {})
           }
         }
       }
-    }
-
-    if (isNativeOsAbsolute(stripped)) {
-      if (isCuaRuntimePath(stripped)) return true;
+      for (const rt of runtimeNorms) {
+        const rtPref = rt.endsWith('/') ? rt : `${rt}/`;
+        if (norm === rt || norm.startsWith(rtPref)) return true;
+      }
     }
   }
 
@@ -997,7 +1022,9 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
               home,
               projectsDir,
             });
-            if (!danglingGate.ok && (danglingGate.status === 403 || danglingGate.status === 504)) {
+            // 两跳及以上悬空软链返回 400 UNRESOLVED 时一并按 fail-closed 判受限
+            if (!danglingGate.ok
+              && (danglingGate.status === 403 || danglingGate.status === 504 || danglingGate.code === 'UNRESOLVED')) {
               return { existsOnDisk: false, forbiddenNow: true, realPath: null };
             }
           }
@@ -1032,7 +1059,7 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
           home,
           projectsDir,
         });
-        if (!gate.ok && (gate.status === 403 || gate.status === 504)) {
+        if (!gate.ok && (gate.status === 403 || gate.status === 504 || gate.code === 'UNRESOLVED')) {
           return { existsOnDisk: false, forbiddenNow: true, realPath: null };
         }
       }

@@ -73,6 +73,8 @@ const {
 } = await import('../../server/services/session-artifacts.js');
 
 const { projectDirNameOf } = await import('../../server/utils/safe-path.js');
+const { RUNTIME_DIR } = await import('../../server/computer-use/cu-common.js');
+const { buildRevealSpec } = await import('../../server/utils/reveal-path.js');
 const { default: express } = await import('express');
 const { createArtifactsRouter, artifactsBodyErrorHandler } = await import('../../server/routes/artifacts.js');
 const { default: filesRouter } = await import('../../server/routes/files.js');
@@ -1331,15 +1333,22 @@ await check('R2-SEC-01: FileExplorerPanel 与 artifact-id 查表防原型属性�
   assert.equal(langMap.html, 'html');
 });
 
-await check('R2-SEC-02: ArtifactsPanel 抽屉 .svg 走无脚本静态 <img>（image/svg+xml Blob），html 走 strictDrawerSandbox', async () => {
+await check('R2-SEC-02 / R3-SEC-02: ArtifactsPanel 抽屉 .svg 禁用同源 blob: 改用非同源 data:image/svg+xml + DOMParser 清洗，html 走 strictDrawerSandbox', async () => {
   const baseDir = path.dirname(fileURLToPath(import.meta.url));
   const panelSrc = fs.readFileSync(path.resolve(baseDir, '../../client/src/components/ArtifactsPanel.jsx'), 'utf-8');
   const previewSrc = fs.readFileSync(path.resolve(baseDir, '../../client/src/components/ArtifactPreview.jsx'), 'utf-8');
+  const sanitizeSrc = fs.readFileSync(path.resolve(baseDir, '../../client/src/utils/svgSanitize.js'), 'utf-8');
 
-  assert.match(panelSrc, /function\s+StaticSvgPreview\b/, 'ArtifactsPanel 必须定义 StaticSvgPreview 组件');
-  assert.match(panelSrc, /image\/svg\+xml/, 'StaticSvgPreview 必须使用 image/svg+xml Blob');
-  assert.match(panelSrc, /URL\.createObjectURL\(/, 'StaticSvgPreview 必须创建 Blob URL');
-  assert.match(panelSrc, /URL\.revokeObjectURL\(/, 'StaticSvgPreview 必须在卸载/变更时释放 Blob URL');
+  const svgPreviewMatch = panelSrc.match(/function\s+StaticSvgPreview\b[\s\S]*?\n\}/);
+  assert.ok(svgPreviewMatch, 'ArtifactsPanel 必须定义 StaticSvgPreview 组件');
+  assert.match(svgPreviewMatch[0], /buildStaticSvgDataUrl/, 'StaticSvgPreview 必须调用 buildStaticSvgDataUrl');
+  assert.equal(/\bcreateObjectURL\b|\bBlob\b/.test(svgPreviewMatch[0]), false, 'StaticSvgPreview 严禁使用同源 URL.createObjectURL / Blob 渲染 SVG');
+  const panelNoComments = panelSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+  assert.equal(/image\/svg\+xml/.test(panelNoComments), false, 'ArtifactsPanel 代码中不得自行构造 image/svg+xml Blob');
+  const sanitizeNoComments = sanitizeSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+  assert.equal(/\bcreateObjectURL\b/.test(sanitizeNoComments), false, 'svgSanitize 代码中严禁使用同源 blob: URL');
+  assert.match(sanitizeSrc, /data:image\/svg\+xml;charset=utf-8,/, 'svgSanitize 必须输出非同源 data:image/svg+xml URL');
+  assert.match(sanitizeSrc, /parseFromString\([^)]*'image\/svg\+xml'\)/, 'svgSanitize 必须使用 DOMParser(image/svg+xml) 清洗 DOM');
   assert.match(panelSrc, /data-testid="artifact-static-svg-preview"/, 'StaticSvgPreview 必须渲染静态 <img>');
   assert.match(
     panelSrc,
@@ -1349,6 +1358,92 @@ await check('R2-SEC-02: ArtifactsPanel 抽屉 .svg 走无脚本静态 <img>（im
   assert.match(panelSrc, /strictDrawerSandbox=\{true\}/, '抽屉交互式预览必须启用 strictDrawerSandbox={true}');
   assert.match(previewSrc, /DRAWER_STRICT_SANDBOX_FLAGS\s*=\s*'allow-scripts allow-forms'/, '抽屉 HTML 严格沙箱必须剥离 modals/popups');
   assert.match(previewSrc, /DRAWER_STRICT_CSP\s*=/, '抽屉 HTML 严格沙箱必须注入离线 CSP');
+
+  // 直接导入纯函数校验无 DOM 环境 fail-closed 与 ensureSvgXmlns 语义
+  const { ensureSvgXmlns, buildStaticSvgDataUrl } = await import('../../client/src/utils/svgSanitize.js');
+  assert.match(ensureSvgXmlns('<svg width="10"><rect/></svg>'), /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+  assert.equal(buildStaticSvgDataUrl('<svg><script>x</script></svg>'), null, '无 DOMParser 时 fail-closed 不透传原始 SVG');
+});
+
+await check('R3-SEC-01: isProtectedArtifactPath 彻底零同步 FS 调用（不导入/调用 isCuaRuntimePath 及任何 *Sync）', async () => {
+  const baseDir = path.dirname(fileURLToPath(import.meta.url));
+  const saSrc = fs.readFileSync(path.resolve(baseDir, '../../server/services/session-artifacts.js'), 'utf-8');
+  const stripped = saSrc
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+  assert.equal(/\bisCuaRuntimePath\b/.test(stripped), false, 'session-artifacts.js 不得导入或调用同步 isCuaRuntimePath');
+  assert.equal(/\b(?:realpath|stat|lstat|readdir|readlink|access|exists|open|readFile)Sync\b/.test(stripped), false, 'session-artifacts.js 不得存在任何同步 FS 调用');
+
+  // 纯内存前缀判定验证：即使文件/目录不存在于磁盘，~/.claude-gui/cu-runtime 与 RUNTIME_DIR 下路径均恒返 true
+  assert.equal(isProtectedArtifactPath(path.join(HOME, '.claude-gui', 'cu-runtime', 'panel-token'), null, { home: HOME }), true);
+  assert.equal(isProtectedArtifactPath(path.join(RUNTIME_DIR, 'panel-token'), null, { home: HOME }), true);
+  assert.equal(isProtectedArtifactPath(path.join(RUNTIME_DIR, 'grants.json'), null, { home: HOME }), true);
+
+  // buildRevealSpec 非 Windows 拦截 - 开头路径防选项注入
+  assert.throws(() => buildRevealSpec('-R', { platform: 'darwin' }), /非法路径/);
+  assert.throws(() => buildRevealSpec('--help', { platform: 'linux' }), /非法路径/);
+});
+
+await check('R3-SEC-03: 两跳悬空父目录软链（a -> b -> /outside/missing）fail-closed 隐藏并动态返 403', async () => {
+  clearArtifactsCache();
+  const sid = nextSid();
+  const hopA = path.join(WS, 'twohop-parent');
+  const hopABackup = path.join(WS, 'twohop-parent-orig');
+  const hopB = path.join(WS, 'twohop-mid-link');
+  const subDir = path.join(hopA, 'sub');
+  const targetDoc = path.join(subDir, 'doc.md');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.writeFileSync(targetDoc, '# twohop v2\n');
+
+  writeJsonl(path.join(WS_PROJ_DIR, `${sid}.jsonl`), [
+    mkUser('u1', null, '写入两跳测试文档', '2026-12-23T09:00:00.000Z'),
+    mkAssistant('a1', 'u1', [
+      { type: 'tool_use', id: 'th1', name: 'Write', input: { file_path: targetDoc, content: '# twohop v1\n' } },
+    ], '2026-12-23T09:01:00.000Z'),
+    mkUser('u2', 'a1', '更新两跳测试文档', '2026-12-23T09:02:00.000Z'),
+    mkAssistant('a2', 'u2', [
+      { type: 'tool_use', id: 'th2', name: 'Edit', input: { file_path: targetDoc, old_string: 'v1', new_string: 'v2' } },
+    ], '2026-12-23T09:03:00.000Z'),
+  ]);
+
+  const aid = fileArtifactId(targetDoc);
+  const baseList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+  assert.ok(baseList.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '基线状态应可见');
+
+  // 构造两跳悬空软链：hopA -> hopB -> $OUTSIDE/nonexistent-twohop-target
+  const missingOutside = path.join(OUTSIDE, 'nonexistent-twohop-target');
+  assert.equal(fs.existsSync(missingOutside), false);
+  fs.renameSync(hopA, hopABackup);
+  fs.symlinkSync(missingOutside, hopB);
+  fs.symlinkSync(hopB, hopA);
+
+  try {
+    const swList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+    assert.equal(swList.artifacts.some((a) => a.id === aid), false, '两跳悬空软链后列表应 fail-closed 隐藏');
+
+    await assert.rejects(
+      () => getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, version: 2, sdkRead: async () => null }),
+      (err) => err?.status === 403 && err?.code === 'ARTIFACT_FORBIDDEN',
+      '两跳悬空软链后详情应动态返 403 ARTIFACT_FORBIDDEN',
+    );
+    await assert.rejects(
+      () => getSessionArtifactDiff({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, fromVersion: 1, toVersion: 2, sdkRead: async () => null }),
+      (err) => err?.status === 403 && err?.code === 'ARTIFACT_FORBIDDEN',
+      '两跳悬空软链后 diff 应动态返 403 ARTIFACT_FORBIDDEN',
+    );
+    const rHttp = await call('GET', `/api/sessions/${sid}/artifacts/${aid}/versions/2?projectHash=${WS_HASH}`);
+    assert.equal(rHttp.status, 403);
+    assert.equal(rHttp.body?.code, 'ARTIFACT_FORBIDDEN');
+    assert.equal(rHttp.text.includes(TMP), false, `HTTP 403 不得泄露路径: ${rHttp.text}`);
+  } finally {
+    fs.rmSync(hopA, { force: true });
+    fs.rmSync(hopB, { force: true });
+    fs.renameSync(hopABackup, hopA);
+  }
+
+  // 恢复真实目录后立即可访问
+  const restored = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, sdkRead: async () => null });
+  assert.ok(restored.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '恢复真实目录后应重新可见');
 });
 
 await check('R2-SEC-03: 悬空中间父目录符号链动态 403 与局域网默认导出 ~/Downloads 软链逃逸 403', async () => {

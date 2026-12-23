@@ -1596,6 +1596,185 @@ export default function InputAndCss() {
       assert.ok(icBlocked >= 6, `[${engineName}] <input type=image> 与 clipPath/fill/stroke/shapeOutside/offsetPath 应命中 MEDIA_BLOCKED，实际 ${icBlocked}`);
     }
     pass(`[${engineName}] <input type="image" src> 与 style.clipPath/fill/stroke/shapeOutside/offsetPath 全拦截`);
+
+    // 3.15 R3-SEC [重要-1]: 线性 CSS 词法扫描零 ReDoS（200 个 \\ 未闭合 url("/image-set(" 严格 < 100ms）
+    {
+      const redosSrc = `
+import { useEffect, useRef } from 'react';
+export default function CssRedosGuard() {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const bs = '\\\\'.repeat(200);
+    const t0 = performance.now();
+    el.style.setProperty('background-image', 'url("' + bs + 'x');
+    el.style.backgroundImage = 'image-set("' + bs + 'x';
+    const st = document.createElement('style');
+    st.textContent = '.a{background:url("' + bs + 'x)} .b{background:image-set("' + bs + 'x)}';
+    document.head.appendChild(st);
+    const dt = performance.now() - t0;
+    el.setAttribute('data-elapsed', String(dt));
+  }, []);
+  return <div id="redos-box" ref={ref}>redos</div>;
+}`;
+      let elapsedMs = Infinity;
+      const rRedos = await runSandboxCase(browser, engineName, redosSrc, {
+        afterReady: async (page) => {
+          await page.waitForTimeout(80);
+          elapsedMs = Number(await page.frameLocator('#sandbox-frame').locator('#redos-box').getAttribute('data-elapsed'));
+        },
+        settleMs: 120,
+      });
+      assert.ok(Number.isFinite(elapsedMs) && elapsedMs < 100, `[${engineName}] 200 个连续反斜杠未闭合 url/image-set 耗时必须 < 100ms，实际 ${elapsedMs}ms`);
+      assert.equal(rRedos.externalRequests.length, 0, `[${engineName}] ReDoS 用例应 0 外联`);
+      const redosBlocked = rRedos.events.filter((e) => e.kind === 'csp' && e.code === 'MEDIA_BLOCKED').length;
+      assert.ok(redosBlocked >= 3, `[${engineName}] 未闭合畸形 url/image-set 应 fail-closed 拦截并上报 MEDIA_BLOCKED，实际 ${redosBlocked}`);
+    }
+    pass(`[${engineName}] 200 个 \\ 未闭合 url("/image-set(" 线性扫描零 ReDoS（< 100ms）且 fail-closed 拦截`);
+
+    // 3.16 R3-SEC [重要-2]: 4 组转义边界 image-set(...) 绕过样本 + 函数名 hex 转义全拦截，合法 data:+type() 零误报
+    {
+      const escapeBypassSrc = `
+import { useEffect, useRef } from 'react';
+export default function ImageSetEscapeBypass() {
+  const b1 = useRef(null);
+  const b2 = useRef(null);
+  const b3 = useRef(null);
+  const b4 = useRef(null);
+  const b5 = useRef(null);
+  const okRef = useRef(null);
+  useEffect(() => {
+    b1.current.style.setProperty('background-image', 'image-set("data:x\\\\" )" 1x, "https://evil.com/leak" 2x)');
+    b2.current.style.setProperty('background-image', 'image-set("data:x\\\\22 )" 1x, "https://evil.com/leak" 2x)');
+    b3.current.style.setProperty('background-image', "image-set('data:x\\\\' )' 1x, 'https://evil.com/leak' 2x)");
+    b4.current.style.setProperty('background-image', 'image-set(url(data:x\\\\29 ) 1x, "https://evil.com/leak" 2x)');
+    b5.current.style.setProperty('background-image', '\\\\75 rl("https://evil.com/hex")');
+    okRef.current.style.setProperty('background-image', 'image-set(url("data:image/gif;base64,R0lGODlhAQABAAAAACw=") 1x, type("image/gif"))');
+  }, []);
+  return (
+    <div>
+      <div id="es-b1" ref={b1}>1</div>
+      <div id="es-b2" ref={b2}>2</div>
+      <div id="es-b3" ref={b3}>3</div>
+      <div id="es-b4" ref={b4}>4</div>
+      <div id="es-b5" ref={b5}>5</div>
+      <div id="es-ok" ref={okRef}>ok</div>
+    </div>
+  );
+}`;
+      let snaps = null;
+      const rEsc = await runSandboxCase(browser, engineName, escapeBypassSrc, {
+        afterReady: async (page) => {
+          await page.waitForTimeout(80);
+          const f = page.frameLocator('#sandbox-frame');
+          snaps = {
+            b1: (await f.locator('#es-b1').getAttribute('style')) || '',
+            b2: (await f.locator('#es-b2').getAttribute('style')) || '',
+            b3: (await f.locator('#es-b3').getAttribute('style')) || '',
+            b4: (await f.locator('#es-b4').getAttribute('style')) || '',
+            b5: (await f.locator('#es-b5').getAttribute('style')) || '',
+          };
+        },
+        settleMs: 120,
+      });
+      assert.equal(rEsc.externalRequests.length, 0, `[${engineName}] 4 组转义绕过样本应 0 外联`);
+      for (const [k, v] of Object.entries(snaps)) {
+        assert.equal(v.includes('evil.com'), false, `[${engineName}] 样本 ${k} 不得残留外链域名: ${v}`);
+      }
+      const escBlocked = rEsc.events.filter((e) => e.kind === 'csp' && e.code === 'MEDIA_BLOCKED').length;
+      assert.equal(escBlocked, 5, `[${engineName}] 4 组 image-set 绕过 + 1 组 hex url 均应命中 MEDIA_BLOCKED（合法 type() 不误报），实际 ${escBlocked}`);
+    }
+    pass(`[${engineName}] 4 组 image-set 转义绕过样本 + hex 函数名全拦截，合法 data:+type() 零误报`);
+
+    // 3.17 R3-SEC [建议-1]: new Audio / new FontFace / SVG marker-start|mid|end 同步拦截
+    {
+      const depthSrc = `
+import { useEffect, useRef } from 'react';
+export default function DepthDefense() {
+  const hostRef = useRef(null);
+  const infoRef = useRef(null);
+  useEffect(() => {
+    const a = new Audio('https://evil.example/a.mp3');
+    let fontBlocked = false;
+    try {
+      new FontFace('EvilFont', 'url(https://evil.example/f.woff2)');
+    } catch {
+      fontBlocked = true;
+    }
+    if (hostRef.current) {
+      hostRef.current.innerHTML =
+        '<svg><path id="bad-mk" marker-start="url(https://evil.example/ms.svg#a)" marker-mid="url(https://evil.example/mm.svg#b)" marker-end="url(https://evil.example/me.svg#c)" /></svg>';
+      const p = hostRef.current.querySelector('#bad-mk');
+      if (p) {
+        p.setAttribute('marker-end', 'url(https://evil.example/me2.svg#d)');
+        p.style.markerEnd = 'url("https://evil.example/me3.svg#e")';
+      }
+    }
+    if (infoRef.current) {
+      infoRef.current.textContent = (a.getAttribute('src') || '') + '|' + String(fontBlocked);
+    }
+  }, []);
+  return (
+    <div>
+      <div id="depth-host" ref={hostRef} />
+      <div id="depth-info" ref={infoRef} />
+    </div>
+  );
+}`;
+      let depthSnap = null;
+      const rDepth = await runSandboxCase(browser, engineName, depthSrc, {
+        afterReady: async (page) => {
+          await page.waitForTimeout(80);
+          const f = page.frameLocator('#sandbox-frame');
+          depthSnap = {
+            info: await f.locator('#depth-info').textContent(),
+            mkEnd: await f.locator('#bad-mk').getAttribute('marker-end'),
+            mkStyle: (await f.locator('#bad-mk').getAttribute('style')) || '',
+          };
+        },
+        settleMs: 120,
+      });
+      assert.equal(rDepth.externalRequests.length, 0, `[${engineName}] Audio/FontFace/marker-* 应 0 外联`);
+      assert.equal(depthSnap.info, '|true', `[${engineName}] new Audio 应清空外链 src 且 new FontFace 应同步阻断: ${depthSnap.info}`);
+      assert.equal(String(depthSnap.mkEnd || '').includes('evil.example'), false, `[${engineName}] SVG marker-end 不得残留外链: ${depthSnap.mkEnd}`);
+      assert.equal(depthSnap.mkStyle.includes('evil.example'), false, `[${engineName}] style.markerEnd 不得残留外链: ${depthSnap.mkStyle}`);
+      const dBlocked = rDepth.events.filter((e) => e.kind === 'csp' && e.code === 'MEDIA_BLOCKED').length;
+      assert.ok(dBlocked >= 6, `[${engineName}] Audio/FontFace/marker-* 应命中 MEDIA_BLOCKED，实际 ${dBlocked}`);
+    }
+    pass(`[${engineName}] new Audio / new FontFace / SVG marker-start|mid|end 同步全拦截`);
+
+    // 3.18 R3-SEC [重要-4]: 真实浏览器 DOMParser 实测 buildStaticSvgDataUrl 清洗 XSS 与非同源 data: 输出
+    {
+      const svgSanitizePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../client/src/utils/svgSanitize.js');
+      const svgSanitizeSrc = fs.readFileSync(svgSanitizePath, 'utf8')
+        .replace(/export\s+function\s+/g, 'function ');
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      try {
+        await page.setContent('<!DOCTYPE html><html><body></body></html>');
+        const out = await page.evaluate((codeStr) => {
+          const fn = new Function(`${codeStr}; return { sanitizeSvgMarkup, buildStaticSvgDataUrl };`);
+          const { sanitizeSvgMarkup, buildStaticSvgDataUrl } = fn();
+          const malicious = '<svg onload="alert(1)"><script>fetch("https://evil.com")</script><foreignObject><iframe src="https://evil.com"></iframe></foreignObject><a href="javascript:alert(2)"><rect width="20" height="20" onclick="alert(3)" fill="url(https://evil.com/x.svg#g)"/></a><image href="https://evil.com/p.png"/><set attributeName="href" to="javascript:alert(4)"/><circle cx="10" cy="10" r="8" fill="#4f46e5"/></svg>';
+          const clean = sanitizeSvgMarkup(malicious);
+          const dataUrl = buildStaticSvgDataUrl(malicious);
+          const broken = buildStaticSvgDataUrl('<svg><script>alert(1)</svg>');
+          const simpleNoXmlns = buildStaticSvgDataUrl('<svg width="24" height="24"><circle cx="12" cy="12" r="10"/></svg>');
+          return { clean, dataUrl, broken, simpleNoXmlns };
+        }, svgSanitizeSrc);
+        assert.equal(out.clean.ok, true, `[${engineName}] 含恶意节点的合法 XML SVG 应被清洗后保留安全图形`);
+        assert.equal(out.dataUrl.startsWith('data:image/svg+xml;charset=utf-8,'), true, `[${engineName}] 必须输出非同源 data:image/svg+xml URL`);
+        assert.equal(out.dataUrl.includes('blob:'), false);
+        assert.equal(/<script|onload|onclick|foreignObject|javascript:|evil\.com|<set\b/i.test(out.clean.svg), false, `[${engineName}] 清洗后 SVG 不得残留恶意标签/事件/外链: ${out.clean.svg}`);
+        assert.ok(out.clean.svg.includes('<circle'), `[${engineName}] 合法图形节点应保留`);
+        assert.equal(out.broken, null, `[${engineName}] 畸形 XML <parsererror> 必须 fail-closed 返回 null`);
+        assert.ok(out.simpleNoXmlns && out.simpleNoXmlns.includes(encodeURIComponent('http://www.w3.org/2000/svg')), `[${engineName}] 缺 xmlns 的合法 SVG 应自动补齐 xmlns`);
+      } finally {
+        await context.close();
+      }
+    }
+    pass(`[${engineName}] buildStaticSvgDataUrl 真 DOMParser 清洗 XSS 与非同源 data: URL 输出`);
   } finally {
     await browser.close();
   }

@@ -12,6 +12,7 @@ import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { isAuthorized, isLocalReq } from '../services/auth.js';
 import {
   ArtifactServiceError,
+  ensureHomeRealCached,
   getSessionArtifactDiff,
   getSessionArtifactVersion,
   hasHighRiskHiddenDirSegment,
@@ -230,6 +231,7 @@ export function createArtifactsRouter({
     }
 
     const home = getHome();
+    await ensureHomeRealCached(home);
     const hasTargetPath = typeof targetPath === 'string' && targetPath.length > 0;
     let finalTarget;
     let finalRealTarget;

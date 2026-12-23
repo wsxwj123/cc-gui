@@ -22,6 +22,9 @@ export function buildRevealSpec(
   if (typeof targetPath !== 'string' || targetPath.length === 0 || ILLEGAL_PATH_RE.test(targetPath)) {
     throw new Error('非法路径：目标路径为空或包含控制字符/双引号');
   }
+  if (platform !== 'win32' && targetPath.startsWith('-')) {
+    throw new Error('非法路径：非 Windows 目标路径不得以 - 开头');
+  }
 
   if (platform === 'win32') {
     const resolved = path.win32.resolve(targetPath);

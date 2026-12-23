@@ -1287,105 +1287,289 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     }
     return true;
   }
-  function decodeCssText(cssText){
-    if(!cssText||typeof cssText!=='string')return '';
-    var noComment=cssText.replace(/\\/\\*[\\s\\S]*?\\*\\//g,'');
-    return noComment.replace(/\\\\(?:([0-9a-fA-F]{1,6})[\\t\\n\\f\\r ]?|([^\\r\\n\\f0-9a-fA-F]))/g,function(_,hex,ch){
-      if(hex){
-        var cp=parseInt(hex,16);
-        if(!Number.isFinite(cp)||cp===0||cp>0x10ffff)return '\\ufffd';
-        try{return String.fromCodePoint(cp);}catch(_){return '';}
+  // 严格线性 O(N) CSS Syntax Level 3 词法扫描与同步净化器（零指数/二次回溯正则，不提前破坏引号与括号边界）
+  function isCssWs(c){return c===' '||c==='\\t'||c==='\\n'||c==='\\r'||c==='\\f';}
+  function isCssHex(c){return (c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F');}
+  function isCssIdentChar(c){
+    return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c==='-'||c==='_'||c.charCodeAt(0)>=128;
+  }
+  function readCssEscape(s,pos,limit){
+    var end=limit==null?s.length:limit;
+    if(pos+1>=end)return {next:end,ch:'\\ufffd',isNewline:false};
+    var c1=s[pos+1];
+    if(c1==='\\n'||c1==='\\f')return {next:pos+2,ch:'',isNewline:true};
+    if(c1==='\\r')return {next:(pos+2<end&&s[pos+2]==='\\n')?pos+3:pos+2,ch:'',isNewline:true};
+    if(isCssHex(c1)){
+      var j=pos+1;
+      var maxJ=Math.min(end,pos+7);
+      while(j<maxJ&&isCssHex(s[j]))j++;
+      var cp=parseInt(s.slice(pos+1,j),16);
+      if(j<end){
+        if(s[j]==='\\r'&&j+1<end&&s[j+1]==='\\n')j+=2;
+        else if(isCssWs(s[j]))j+=1;
       }
-      return ch||'';
-    });
-  }
-  function hasDisallowedUrlToken(decoded){
-    var re=/url\\s*\\(\\s*(?:"((?:\\\\.|[^"])*)"|'((?:\\\\.|[^'])*)'|([^)\\s'"]+))(?:\\s+[^)]*)?\\s*\\)/gi;
-    var m;
-    while((m=re.exec(decoded))!==null){
-      var u=(m[1]!=null?m[1]:m[2]!=null?m[2]:m[3]||'').trim();
-      if(u&&!/^(?:data:|blob:|#)/i.test(u))return true;
-    }
-    return false;
-  }
-  // 栈式平衡括号扫描 (?:-webkit-)?image-set(...)，准确跨越内层 url(...)/linear-gradient(...) 与引号/转义
-  function findBalancedImageSetCalls(decoded){
-    var calls=[];
-    var headRe=/(?:-webkit-)?image-set\\s*\\(/gi;
-    var m;
-    var len=decoded.length;
-    while((m=headRe.exec(decoded))!==null){
-      var start=m.index;
-      var openIdx=start+m[0].length-1;
-      var depth=1;
-      var quote='';
-      var i=openIdx+1;
-      while(i<len&&depth>0){
-        var ch=decoded[i];
-        if(quote){
-          if(ch==='\\\\'){i+=2;continue;}
-          if(ch===quote)quote='';
-        }else{
-          if(ch==='"'||ch==="'"){quote=ch;}
-          else if(ch==='('){depth++;}
-          else if(ch===')'){depth--;}
-        }
-        i++;
+      var ch='\\ufffd';
+      if(Number.isFinite(cp)&&cp>0&&cp<=0x10ffff){
+        try{ch=String.fromCodePoint(cp);}catch(_){ch='';}
       }
-      var end=depth===0?i:len;
-      var inner=decoded.slice(openIdx+1,depth===0?end-1:end);
-      calls.push({start:start,end:end,inner:inner});
-      headRe.lastIndex=end;
+      return {next:j,ch:ch,isNewline:false};
     }
-    return calls;
+    return {next:pos+2,ch:c1,isNewline:false};
   }
-  function hasDisallowedImageSetInner(inner){
-    if(hasDisallowedUrlToken(inner))return true;
-    var qRe=/"((?:\\\\.|[^"])*)"|'((?:\\\\.|[^'])*)'/g;
-    var qm;
-    while((qm=qRe.exec(inner))!==null){
-      var u=(qm[1]!=null?qm[1]:qm[2]||'').trim();
-      if(u&&!/^(?:data:|blob:|#)/i.test(u))return true;
-    }
-    return false;
-  }
-  function hasDisallowedImageSetStr(decoded){
-    var calls=findBalancedImageSetCalls(decoded);
-    for(var ci=0;ci<calls.length;ci++){
-      if(hasDisallowedImageSetInner(calls[ci].inner))return true;
-    }
-    return false;
-  }
-  function stripDisallowedImageSetCalls(decoded){
-    var calls=findBalancedImageSetCalls(decoded);
-    if(!calls.length)return decoded;
+  function stripCssCommentsLinear(cssText){
+    var len=cssText.length;
     var out='';
-    var cursor=0;
-    for(var ci=0;ci<calls.length;ci++){
-      var c=calls[ci];
-      out+=decoded.slice(cursor,c.start);
-      out+=hasDisallowedImageSetInner(c.inner)?'none':decoded.slice(c.start,c.end);
-      cursor=c.end;
+    var segStart=0;
+    var quote='';
+    var i=0;
+    while(i<len){
+      var c=cssText[i];
+      if(quote){
+        if(c==='\\\\'){i=readCssEscape(cssText,i,len).next;continue;}
+        if(c===quote||c==='\\n'||c==='\\r'||c==='\\f'){quote='';}
+        i++;
+        continue;
+      }
+      if(c==='\\\\'){i=readCssEscape(cssText,i,len).next;continue;}
+      if(c==='"'||c==="'"){quote=c;i++;continue;}
+      if(c==='/'&&i+1<len&&cssText[i+1]==='*'){
+        out+=cssText.slice(segStart,i)+' ';
+        var close=cssText.indexOf('*/',i+2);
+        i=close===-1?len:close+2;
+        segStart=i;
+        continue;
+      }
+      i++;
     }
-    out+=decoded.slice(cursor);
+    if(segStart<len)out+=cssText.slice(segStart);
     return out;
+  }
+  function readCssString(s,quotePos,limit){
+    var q=s[quotePos];
+    var i=quotePos+1;
+    var decoded='';
+    var closed=false;
+    while(i<limit){
+      var c=s[i];
+      if(c==='\\\\'){
+        var esc=readCssEscape(s,i,limit);
+        decoded+=esc.ch;
+        i=esc.next;
+        continue;
+      }
+      if(c===q){closed=true;i++;break;}
+      if(c==='\\n'||c==='\\r'||c==='\\f')break;
+      decoded+=c;
+      i++;
+    }
+    return {end:i,closed:closed,decoded:decoded};
+  }
+  function readCssIdent(s,pos,limit){
+    var i=pos;
+    var decoded='';
+    while(i<limit){
+      var c=s[i];
+      if(c==='\\\\'){
+        if(i+1<limit&&s[i+1]!=='\\n'&&s[i+1]!=='\\r'&&s[i+1]!=='\\f'){
+          var esc=readCssEscape(s,i,limit);
+          decoded+=esc.ch;
+          i=esc.next;
+          continue;
+        }
+        break;
+      }
+      if(isCssIdentChar(c)){decoded+=c;i++;continue;}
+      break;
+    }
+    return {end:i,decoded:decoded};
+  }
+  function findMatchingParen(s,openPos,limit){
+    var depth=1;
+    var i=openPos+1;
+    while(i<limit&&depth>0){
+      var c=s[i];
+      if(c==='"'||c==="'"){i=readCssString(s,i,limit).end;continue;}
+      if(c==='\\\\'){i=readCssEscape(s,i,limit).next;continue;}
+      if(c==='('){depth++;i++;continue;}
+      if(c===')'){depth--;i++;continue;}
+      i++;
+    }
+    return {end:i,closed:depth===0};
+  }
+  function isAllowedCssUrlValue(u){
+    var t=String(u||'').trim();
+    return !t||/^(?:data:|blob:|#)/i.test(t);
+  }
+  function inspectUrlArgs(s,innerStart,innerEnd,closed){
+    if(!closed)return true;
+    var i=innerStart;
+    while(i<innerEnd&&isCssWs(s[i]))i++;
+    if(i>=innerEnd)return false;
+    if(s[i]==='"'||s[i]==="'"){
+      var st=readCssString(s,i,innerEnd);
+      if(!st.closed||!isAllowedCssUrlValue(st.decoded))return true;
+      var k=st.end;
+      while(k<innerEnd){
+        var ck=s[k];
+        if(isCssWs(ck)){k++;continue;}
+        if(ck==='"'||ck==="'"){
+          var extraSt=readCssString(s,k,innerEnd);
+          if(!extraSt.closed||!isAllowedCssUrlValue(extraSt.decoded))return true;
+          k=extraSt.end;
+          continue;
+        }
+        if(ck==='\\\\'){k=readCssEscape(s,k,innerEnd).next;continue;}
+        k++;
+      }
+      return false;
+    }
+    var decoded='';
+    while(i<innerEnd&&!isCssWs(s[i])){
+      var c=s[i];
+      if(c==='\\\\'){
+        var esc=readCssEscape(s,i,innerEnd);
+        if(esc.isNewline)return true;
+        decoded+=esc.ch;
+        i=esc.next;
+        continue;
+      }
+      if(c==='"'||c==="'"||c==='(')return true;
+      decoded+=c;
+      i++;
+    }
+    if(!isAllowedCssUrlValue(decoded))return true;
+    while(i<innerEnd&&isCssWs(s[i]))i++;
+    if(i<innerEnd)return true;
+    return false;
+  }
+  function inspectImageSetArgs(s,innerStart,innerEnd,closed,depthGuard){
+    if(!closed||depthGuard>16)return true;
+    var i=innerStart;
+    while(i<innerEnd){
+      var c=s[i];
+      if(isCssWs(c)||c===','){i++;continue;}
+      if(c==='"'||c==="'"){
+        var st=readCssString(s,i,innerEnd);
+        if(!st.closed||!isAllowedCssUrlValue(st.decoded))return true;
+        i=st.end;
+        continue;
+      }
+      if(c==='\\\\'||isCssIdentChar(c)){
+        var id=readCssIdent(s,i,innerEnd);
+        var name=id.decoded.toLowerCase();
+        var j=id.end;
+        while(j<innerEnd&&isCssWs(s[j]))j++;
+        if(j<innerEnd&&s[j]==='('){
+          var p=findMatchingParen(s,j,innerEnd);
+          var argStart=j+1;
+          var argEnd=p.closed?p.end-1:p.end;
+          if(name==='url'||name==='src'){
+            if(inspectUrlArgs(s,argStart,argEnd,p.closed))return true;
+          }else if(name==='image-set'||name==='-webkit-image-set'){
+            if(inspectImageSetArgs(s,argStart,argEnd,p.closed,depthGuard+1))return true;
+          }else if(name==='type'){
+            if(!p.closed)return true;
+            var ti=argStart;
+            while(ti<argEnd&&isCssWs(s[ti]))ti++;
+            if(ti<argEnd&&(s[ti]==='"'||s[ti]==="'")){
+              var ts=readCssString(s,ti,argEnd);
+              if(!ts.closed)return true;
+            }
+          }else{
+            if(!p.closed)return true;
+            if(scanCssRange(s,argStart,argEnd,false,depthGuard+1).disallowed)return true;
+          }
+          i=p.end;
+          continue;
+        }
+        i=id.end>i?id.end:i+1;
+        continue;
+      }
+      i++;
+    }
+    return false;
+  }
+  function skipAtImportStmt(s,startPos,limit){
+    var i=startPos;
+    var depth=0;
+    while(i<limit){
+      var c=s[i];
+      if(c==='"'||c==="'"){i=readCssString(s,i,limit).end;continue;}
+      if(c==='\\\\'){i=readCssEscape(s,i,limit).next;continue;}
+      if(c==='('||c==='['||c==='{'){depth++;i++;continue;}
+      if(c===')'||c===']'||c==='}'){if(depth>0)depth--;i++;continue;}
+      if(depth===0&&(c===';'||c==='\\n')){return i+1;}
+      i++;
+    }
+    return limit;
+  }
+  function scanCssRange(s,start,limit,doStrip,depthGuard){
+    if(depthGuard>16)return {disallowed:true,text:doStrip?'none':''};
+    var disallowed=false;
+    var out='';
+    var segStart=start;
+    var i=start;
+    while(i<limit){
+      var c=s[i];
+      if(c==='"'||c==="'"){
+        i=readCssString(s,i,limit).end;
+        continue;
+      }
+      if(c==='@'){
+        var atId=readCssIdent(s,i+1,limit);
+        if(atId.decoded.toLowerCase()==='import'){
+          disallowed=true;
+          if(!doStrip)return {disallowed:true,text:''};
+          out+=s.slice(segStart,i);
+          i=skipAtImportStmt(s,atId.end,limit);
+          segStart=i;
+          continue;
+        }
+        i=atId.end>i+1?atId.end:i+1;
+        continue;
+      }
+      if(c==='\\\\'||isCssIdentChar(c)){
+        var id=readCssIdent(s,i,limit);
+        var name=id.decoded.toLowerCase();
+        if(name==='url'||name==='src'||name==='image-set'||name==='-webkit-image-set'){
+          var j=id.end;
+          while(j<limit&&isCssWs(s[j]))j++;
+          if(j<limit&&s[j]==='('){
+            var p=findMatchingParen(s,j,limit);
+            var argStart=j+1;
+            var argEnd=p.closed?p.end-1:p.end;
+            var bad=(name==='url'||name==='src')
+              ?inspectUrlArgs(s,argStart,argEnd,p.closed)
+              :inspectImageSetArgs(s,argStart,argEnd,p.closed,depthGuard+1);
+            if(bad){
+              disallowed=true;
+              if(!doStrip)return {disallowed:true,text:''};
+              out+=s.slice(segStart,i)+'none';
+              i=p.end;
+              segStart=i;
+              continue;
+            }
+            i=p.end;
+            continue;
+          }
+        }
+        i=id.end>i?id.end:i+1;
+        continue;
+      }
+      i++;
+    }
+    if(doStrip&&segStart<limit)out+=s.slice(segStart,limit);
+    return {disallowed:disallowed,text:out};
   }
   function hasDisallowedCssUrl(cssText){
     if(!cssText||typeof cssText!=='string')return false;
-    var decoded=decodeCssText(cssText);
-    if(/@import(?:\\b|\\s|['"(])/i.test(decoded))return true;
-    if(hasDisallowedUrlToken(decoded))return true;
-    if(hasDisallowedImageSetStr(decoded))return true;
-    return false;
+    var clean=stripCssCommentsLinear(cssText);
+    return scanCssRange(clean,0,clean.length,false,0).disallowed;
   }
   function stripDisallowedCssUrl(cssText){
     if(!cssText||typeof cssText!=='string')return cssText;
-    var decoded=decodeCssText(cssText).replace(/@import[^;\\n]*;?/gi,'');
-    decoded=stripDisallowedImageSetCalls(decoded);
-    return decoded.replace(/url\\s*\\(\\s*(?:"((?:\\\\.|[^"])*)"|'((?:\\\\.|[^'])*)'|([^)\\s'"]+))(?:\\s+[^)]*)?\\s*\\)/gi,function(full,q1,q2,bare){
-      var u=String(q1!=null?q1:q2!=null?q2:bare||'').trim();
-      return /^(?:data:|blob:|#)/i.test(u)?full:'none';
-    });
+    var clean=stripCssCommentsLinear(cssText);
+    return scanCssRange(clean,0,clean.length,true,0).text;
   }
 
   function guardUrlProp(proto,prop,mode){
@@ -1425,6 +1609,36 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   guardUrlProp(typeof HTMLEmbedElement!=='undefined'&&HTMLEmbedElement.prototype,'src','deny');
   guardUrlProp(typeof HTMLAnchorElement!=='undefined'&&HTMLAnchorElement.prototype,'ping','deny');
   guardUrlProp(typeof HTMLAreaElement!=='undefined'&&HTMLAreaElement.prototype,'ping','deny');
+
+  // 同步拦截 new Audio(url) 与 new FontFace(family, source) 外链构造器
+  try{
+    if(typeof window.Audio==='function'){
+      var OrigAudio=window.Audio;
+      var SafeAudio=function Audio(src){
+        if(src!==undefined&&!isSafeInlineDataUrl(src)){
+          reportCsp('离线沙箱禁止 new Audio 加载外链音频','MEDIA_BLOCKED');
+          return new OrigAudio();
+        }
+        return src===undefined?new OrigAudio():new OrigAudio(src);
+      };
+      SafeAudio.prototype=OrigAudio.prototype;
+      objDefine(window,'Audio',{value:SafeAudio,writable:false,configurable:false});
+    }
+  }catch(_){}
+  try{
+    if(typeof window.FontFace==='function'){
+      var OrigFontFace=window.FontFace;
+      var SafeFontFace=function FontFace(family,source,descriptors){
+        if(typeof source==='string'&&hasDisallowedCssUrl(source)){
+          reportCsp('离线沙箱禁止 FontFace 加载外链字体','MEDIA_BLOCKED');
+          throw new TypeError('离线沙箱禁止 FontFace 加载外链字体');
+        }
+        return descriptors!==undefined?new OrigFontFace(family,source,descriptors):new OrigFontFace(family,source);
+      };
+      SafeFontFace.prototype=OrigFontFace.prototype;
+      objDefine(window,'FontFace',{value:SafeFontFace,writable:false,configurable:false});
+    }
+  }catch(_){}
 
   // 同步拦截 SVG <image>/<feImage>/<use> 的 href.baseVal（SVGAnimatedString）
   function guardSvgHrefProp(proto,mode){
@@ -1511,7 +1725,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       reportCsp('离线沙箱禁止 style 外链 url()','MEDIA_BLOCKED');
       return {block:false,value:stripDisallowedCssUrl(String(val||''))};
     }
-    if((attr==='fill'||attr==='stroke'||attr==='filter'||attr==='mask'||attr==='clip-path')&&hasDisallowedCssUrl(String(val||''))){
+    if((attr==='fill'||attr==='stroke'||attr==='filter'||attr==='mask'||attr==='clip-path'||attr==='marker-start'||attr==='marker-mid'||attr==='marker-end')&&hasDisallowedCssUrl(String(val||''))){
       reportCsp('离线沙箱禁止 SVG 样式属性外链 url()','MEDIA_BLOCKED');
       return {block:true};
     }
@@ -1558,7 +1772,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       reportCsp('离线沙箱禁止外链 ping 属性节点','MEDIA_BLOCKED');
       return {block:true};
     }
-    if((lc==='fill'||lc==='stroke'||lc==='filter'||lc==='mask'||lc==='clip-path')&&hasDisallowedCssUrl(String(val||''))){
+    if((lc==='fill'||lc==='stroke'||lc==='filter'||lc==='mask'||lc==='clip-path'||lc==='marker-start'||lc==='marker-mid'||lc==='marker-end')&&hasDisallowedCssUrl(String(val||''))){
       reportCsp('离线沙箱禁止 SVG 样式属性节点外链 url()','MEDIA_BLOCKED');
       return {block:true};
     }
@@ -1681,7 +1895,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       },
       writable:false,configurable:false
     });
-    var guardedCssProps=['cssText','background','backgroundImage','listStyle','listStyleImage','content','cursor','mask','maskImage','webkitMask','webkitMaskImage','webkitMaskBoxImage','webkitMaskBoxImageSource','borderImage','borderImageSource','filter','clipPath','fill','stroke','shapeOutside','offsetPath'];
+    var guardedCssProps=['cssText','background','backgroundImage','listStyle','listStyleImage','content','cursor','mask','maskImage','webkitMask','webkitMaskImage','webkitMaskBoxImage','webkitMaskBoxImageSource','borderImage','borderImageSource','filter','clipPath','fill','stroke','shapeOutside','offsetPath','marker','markerStart','markerMid','markerEnd'];
     cssProtos.forEach(function(proto){
       guardedCssProps.forEach(function(cp){
         var d=objGetDesc(proto,cp);
@@ -1834,7 +2048,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
         origRemoveAttr.call(node,'ping');
         reportCsp('离线沙箱已拦截 <'+tag.toLowerCase()+'> 外链 ping','MEDIA_BLOCKED');
       }
-      ['fill','stroke','filter','mask','clip-path'].forEach(function(pa){
+      ['fill','stroke','filter','mask','clip-path','marker-start','marker-mid','marker-end'].forEach(function(pa){
         var pav=node.getAttribute&&node.getAttribute(pa);
         if(pav&&hasDisallowedCssUrl(pav)){
           origSetAttr.call(node,pa,stripDisallowedCssUrl(pav));
@@ -1861,7 +2075,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     return true;
   }
 
-  var SUSPECT_HTML_RE=/(?:<\\s*(?:meta|base|link|script|iframe|object|embed|style|template|image|feimage|use)\\b|(?:src|srcset|href|poster|ping|data|style|background|fill|stroke|filter|mask|clip-path)\\s*=|url\\s*\\(|@import)/i;
+  var SUSPECT_HTML_RE=/(?:<\\s*(?:meta|base|link|script|iframe|object|embed|style|template|image|feimage|use)\\b|(?:src|srcset|href|poster|ping|data|style|background|fill|stroke|filter|mask|clip-path|marker-start|marker-mid|marker-end)\\s*=|url\\s*\\(|@import)/i;
   function sanitizeHtmlString(html,inSvgContext){
     var s=String(html==null?'':html);
     if(!s||!SUSPECT_HTML_RE.test(s))return s;
@@ -2206,7 +2420,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   }
   var domObserverInstance=null;
   var pendingShadowRoots=[];
-  var OBS_OPTS={childList:true,subtree:true,attributes:true,attributeFilter:['src','srcset','href','xlink:href','poster','style','background','ping','fill','stroke','filter','mask','clip-path']};
+  var OBS_OPTS={childList:true,subtree:true,attributes:true,attributeFilter:['src','srcset','href','xlink:href','poster','style','background','ping','fill','stroke','filter','mask','clip-path','marker-start','marker-mid','marker-end']};
   if(typeof Element.prototype.attachShadow==='function'){
     var origAttachShadow=Element.prototype.attachShadow;
     try{

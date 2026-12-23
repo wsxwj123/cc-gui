@@ -34,6 +34,7 @@ import {
   findActiveTocId,
   relativeOffsetTop,
 } from '../utils/markdownToc.js';
+import { buildStaticSvgDataUrl } from '../utils/svgSanitize.js';
 import {
   artifactBasename,
   extractPreviewFences,
@@ -81,39 +82,18 @@ const FENCE_SUBTITLE_MAP = Object.freeze(Object.assign(Object.create(null), {
   jsx: 'React 组件',
 }));
 
-// 为 <img> 静态 SVG 预览确保根 <svg> 具备 XML 命名空间（避免浏览器以 <img> 加载时白屏）
-function normalizeSvgForImg(raw) {
-  const src = typeof raw === 'string' ? raw.trim() : '';
-  if (!src) return '';
-  return src.replace(/<svg\b([^>]*)>/i, (full, attrs) => (
-    /\bxmlns\s*=/i.test(attrs)
-      ? full
-      : `<svg xmlns="http://www.w3.org/2000/svg"${attrs}>`
-  ));
-}
-
-// r303 R2: 抽屉内落盘/围栏 .svg 制品走无脚本静态 <img>（image/svg+xml Blob），
-// 严格阻断脚本、事件处理器、外联与弹窗，与文件浏览器安全边界一致。
+// r303 R3: 抽屉内落盘/围栏 .svg 制品经 DOMParser 清洗后以非同源 data:image/svg+xml 渲染静态 <img>，
+// 杜绝同源 blob: URL 右键「在新标签页中打开图像」导致的交互式同源 XSS。
 function StaticSvgPreview({ code, title }) {
-  const [blobUrl, setBlobUrl] = useState(null);
   const [loadFailed, setLoadFailed] = useState(false);
+
+  const dataUrl = useMemo(() => buildStaticSvgDataUrl(code), [code]);
 
   useEffect(() => {
     setLoadFailed(false);
-    const markup = normalizeSvgForImg(code);
-    if (!markup) {
-      setBlobUrl(null);
-      return undefined;
-    }
-    const blob = new Blob([markup], { type: 'image/svg+xml;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    setBlobUrl(url);
-    return () => {
-      URL.revokeObjectURL(url);
-    };
-  }, [code]);
+  }, [dataUrl]);
 
-  if (!blobUrl) {
+  if (!code || !String(code).trim()) {
     return (
       <div className="flex-1 min-h-0 flex items-center justify-center p-4 text-xs text-ink-faint font-body">
         SVG 内容为空
@@ -121,7 +101,7 @@ function StaticSvgPreview({ code, title }) {
     );
   }
 
-  if (loadFailed) {
+  if (!dataUrl || loadFailed) {
     return (
       <div className="flex-1 min-h-0 flex items-center justify-center p-4 text-xs text-ink-muted font-body">
         无法以静态图像解析该 SVG 内容，请切换至源码视图查看。
@@ -133,7 +113,7 @@ function StaticSvgPreview({ code, title }) {
     <div className="flex-1 min-h-0 w-full overflow-auto flex items-center justify-center p-4 bg-canvas">
       <img
         data-testid="artifact-static-svg-preview"
-        src={blobUrl}
+        src={dataUrl}
         alt={title || 'SVG 预览'}
         onError={() => setLoadFailed(true)}
         className="max-w-full max-h-full object-contain block"
