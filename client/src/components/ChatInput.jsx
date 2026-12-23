@@ -151,7 +151,7 @@ export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up
   };
 
   return (
-    <div ref={wrapRef} className="relative" data-cgui="mode-selector" data-tour={tourAnchor ? 'mode-selector' : undefined}>
+    <div ref={wrapRef} className="relative min-w-0" data-cgui="mode-selector" data-tour={tourAnchor ? 'mode-selector' : undefined}>
       <button ref={triggerRef}
         onClick={() => (open ? closeListbox() : openListbox())}
         onKeyDown={(event) => {
@@ -162,10 +162,10 @@ export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up
         }}
         data-testid="permission-mode-selector"
         aria-haspopup="listbox" aria-expanded={open}
-        className="flex items-center gap-1 px-2 py-1 rounded-md hover:bg-black/5 transition-colors"
+        className="flex items-center gap-1 px-2 py-1 rounded-md hover:bg-black/5 transition-colors min-w-0 max-w-full overflow-hidden"
         title={`权限模式: ${current.label} — ${descOf(permissionMode)}`}>
-        <Icon size={12} className={current.tone} />
-        <span className={`ctrl-label cgui-perm-label text-[11px] font-body whitespace-nowrap ${current.tone}`}>{current.label}</span>
+        <Icon size={12} className={`${current.tone} shrink-0`} />
+        <span className={`ctrl-label cgui-perm-label text-[11px] font-body whitespace-nowrap min-w-0 truncate ${current.tone}`}>{current.label}</span>
         <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {myNotice && (
@@ -289,16 +289,16 @@ export function EffortSelector({ permKey = null, hideLabel = false, tourAnchor =
   const capsNote = effortSourceNote(modelEffortMeta, selModel);
 
   return (
-    <div ref={wrapRef} className="relative" data-cgui="effort-selector" data-tour={tourAnchor ? 'effort-selector' : undefined}>
+    <div ref={wrapRef} className="relative min-w-0" data-cgui="effort-selector" data-tour={tourAnchor ? 'effort-selector' : undefined}>
       <button onClick={() => setOpen(!open)}
-        className={`flex items-center gap-1 px-2 py-1 rounded-md transition-colors ${locked ? 'opacity-45 cursor-default' : 'hover:bg-black/5'}`}
+        className={`flex items-center gap-1 px-2 py-1 rounded-md transition-colors min-w-0 max-w-full overflow-hidden ${locked ? 'opacity-45 cursor-default' : 'hover:bg-black/5'}`}
         title={locked
           ? '该模型不支持思考'
           : openAIProtocol
           ? `Effort: ${current.label}（OpenAI 兼容模式会映射为 reasoning_effort；不支持的端点自动降级）`
           : `Effort: ${current.label}`}>
         <Gauge size={12} className="text-ink-muted shrink-0" />
-        {!hideLabel && <span className={`ctrl-label cgui-effort-label text-[11px] font-body text-ink-muted whitespace-nowrap`}>{locked ? '不支持' : current.label}</span>}
+        {!hideLabel && <span className={`ctrl-label cgui-effort-label text-[11px] font-body text-ink-muted whitespace-nowrap min-w-0 truncate`}>{locked ? '不支持' : current.label}</span>}
         <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {fellNotice && (

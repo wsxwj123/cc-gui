@@ -225,7 +225,7 @@ import { createMcpNoticeLedger, formatMcpServerNotice } from './utils/mcpStatus.
 import { classifyRepairOutcome, classifyCheckOutcome, upsertRepairHint, removeRepairHint, loadRepairHints, persistRepairHints } from './utils/repairFlow.js';
 import { autoCompactTransition } from './utils/compactStatus.js';
 import { THEME_TABS, readThemeTab, writeThemeTab } from './utils/themeTabs.js';
-import { homeView, pickHomeProject, buildHomeDraft, enqueueHomeDraft, enqueueRestoredHomeDraft, homeDraftFromOrphan, homeGreetingParts, readHomeCustom, readHiddenHashes, visibleHomeProjects, paneMountsSessionDetail, shouldSendHomeFirstNow, equalPaneWeights, dragAdjacentPaneWeights, PANE_MIN_WIDTH_PX } from './utils/home.js';
+import { homeView, pickHomeProject, buildHomeDraft, enqueueHomeDraft, enqueueRestoredHomeDraft, homeDraftFromOrphan, homeGreetingParts, readHomeCustom, readHiddenHashes, visibleHomeProjects, paneMountsSessionDetail, shouldSendHomeFirstNow, equalPaneWeights, dragAdjacentPaneWeights, computeOverflowPaneMinWidths, dragOverflowPaneWeights, PANE_MIN_WIDTH_PX } from './utils/home.js';
 import { subscribeSkin, getSkinVersion, getSkinState, reconcileSkinOnBoot, watchThemeForSkin } from './utils/skins.js';
 import { resolveSessionDot, completionTracker, subscribeDots, getDotsVersion, RUN_MATRIX_CELLS, runCellDelayMs } from './utils/sessionDots.js';
 import { seedNewSessionDefaults } from './components/UnifiedSidebar.jsx';
@@ -1716,6 +1716,36 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
   const weightsRef = useRef(weights);
   weightsRef.current = weights;
   const activeSplitDragCleanupRef = useRef(null);
+  const [rowWidth, setRowWidth] = useState(0);
+
+  useLayoutEffect(() => {
+    const row = rowRef.current;
+    if (!row) return undefined;
+    let raf = 0;
+    const syncRowWidth = () => {
+      const w = Math.round(row.clientWidth || 0);
+      if (w > 0) setRowWidth((prev) => (prev === w ? prev : w));
+    };
+    syncRowWidth();
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        if (document.documentElement.hasAttribute('data-cgui-resizing')) return;
+        if (raf) cancelAnimationFrame(raf);
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          if (!document.documentElement.hasAttribute('data-cgui-resizing')) syncRowWidth();
+        });
+      });
+      ro.observe(row);
+    }
+    window.addEventListener('cgui:resize-end', syncRowWidth);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro?.disconnect();
+      window.removeEventListener('cgui:resize-end', syncRowWidth);
+    };
+  }, []);
 
   useEffect(() => () => {
     activeSplitDragCleanupRef.current?.();
@@ -1785,29 +1815,64 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     const startX = e.clientX;
     const initialWeights = weightsRef.current;
     let latestWeights = initialWeights;
+    const rowEl = rowRef.current;
+    const visiblePaneEls = paneEls.filter((el) => el.getAttribute('data-pane-hidden') !== '1');
+    const isOverflowDrag = Boolean(
+      rowEl
+      && (
+        visiblePaneEls.length * PANE_MIN_WIDTH_PX > rowEl.clientWidth + 1
+        || pairTotal <= PANE_MIN_WIDTH_PX * 2 + 1
+      ),
+    );
+    const startPaneWidths = Array.from({ length: paneCount }, () => PANE_MIN_WIDTH_PX);
+    for (const el of paneEls) {
+      const idx = Number(el.getAttribute('data-pane-index'));
+      if (Number.isInteger(idx) && idx >= 0 && idx < paneCount && el.clientWidth > 0) {
+        startPaneWidths[idx] = Math.max(PANE_MIN_WIDTH_PX, Math.round(el.clientWidth));
+      }
+    }
+    let latestWidths = startPaneWidths;
+    const maxOverflowPanePx = Math.max(1200, Math.round(rowEl?.clientWidth || 1200));
     let rafId = 0;
 
     document.documentElement.setAttribute('data-cgui-resizing', '1');
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
 
-    const applyFlexGrow = (arr) => {
+    const applyFlexGrow = (arr, widthsArr = null) => {
       if (leftNode && rightNode && Array.isArray(arr)) {
         if (Number.isFinite(arr[leftIdx])) leftNode.style.flexGrow = String(arr[leftIdx]);
         if (Number.isFinite(arr[rightIdx])) rightNode.style.flexGrow = String(arr[rightIdx]);
+        if (isOverflowDrag && Array.isArray(widthsArr)) {
+          if (Number.isFinite(widthsArr[leftIdx])) leftNode.style.minWidth = `${widthsArr[leftIdx]}px`;
+          if (Number.isFinite(widthsArr[rightIdx])) rightNode.style.minWidth = `${widthsArr[rightIdx]}px`;
+        }
       }
     };
 
     const flushFrame = () => {
       rafId = 0;
-      applyFlexGrow(latestWeights);
+      applyFlexGrow(latestWeights, latestWidths);
     };
 
     const onMove = (ev) => {
       const dx = (ev.clientX - startX) / zoom;
       const prev = weightsRef.current;
       let next;
-      if (rightIdx === leftIdx + 1) {
+      if (isOverflowDrag) {
+        const res = dragOverflowPaneWeights({
+          weights: initialWeights,
+          paneWidths: startPaneWidths,
+          paneCount,
+          leftIdx,
+          rightIdx,
+          dx,
+          minPx: PANE_MIN_WIDTH_PX,
+          maxPx: maxOverflowPanePx,
+        });
+        next = res.weights;
+        latestWidths = res.widths;
+      } else if (rightIdx === leftIdx + 1) {
         next = dragAdjacentPaneWeights({
           weights: prev, paneCount, index: leftIdx, startLeft, pairTotal, dx, minPx: PANE_MIN_WIDTH_PX,
         });
@@ -1840,7 +1905,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
       document.documentElement.removeAttribute('data-cgui-resizing');
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      if (restoreDom) applyFlexGrow(initialWeights);
+      if (restoreDom) applyFlexGrow(initialWeights, startPaneWidths);
       if (activeSplitDragCleanupRef.current === abortCleanup) activeSplitDragCleanupRef.current = null;
       try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
     };
@@ -1855,7 +1920,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
       if (finished) return;
       finished = true;
       cleanup(false);
-      applyFlexGrow(latestWeights);
+      applyFlexGrow(latestWeights, latestWidths);
       const saved = writePaneWeightsForCount(paneCount, latestWeights);
       weightsRef.current = saved;
       setWeights(saved);
@@ -1904,6 +1969,10 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
   const visibleSet = new Set(visibleList);
   // 唯一窗格时(单屏 或 dock 单显聚焦窗格)用单屏那套填满样式 + 不渲分屏头/手柄。
   const soloPane = panes.length === 1;
+  const isOverflowing = !soloPane && rowWidth > 0 && visibleList.length * PANE_MIN_WIDTH_PX > rowWidth + 1;
+  const overflowMinWidths = isOverflowing
+    ? computeOverflowPaneMinWidths(weights, visibleList, PANE_MIN_WIDTH_PX)
+    : null;
   return (
     <div ref={rowRef} data-testid="pane-split" data-cgui-pane-split="" data-pane-count={panes.length} className="flex-1 flex min-w-0 min-h-0 overflow-x-auto">
       {panes.map((i) => {
@@ -1924,6 +1993,10 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
           // 多窗格:按比例权重伸缩(默认等权),每格最低 PANE_MIN_WIDTH_PX (288px),超出中间容器宽时横向滚动浏览
           : { flexGrow: weights[i] ?? 1, flexShrink: 1, flexBasis: 0, minWidth: PANE_MIN_WIDTH_PX };
         const paneStyle = isHiddenPane ? { ...baseStyle, display: 'none' } : baseStyle;
+        const overflowMinW = overflowMinWidths ? overflowMinWidths[i] : null;
+        const finalPaneStyle = (!isHiddenPane && overflowMinW != null && overflowMinW > PANE_MIN_WIDTH_PX)
+          ? { ...paneStyle, minWidth: overflowMinW }
+          : paneStyle;
         return (
           <React.Fragment key={paneKey}>
             <div
@@ -1935,7 +2008,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
               data-owner-key={paneOwnerKey || undefined}
               data-generation={paneGeneration || undefined}
               onMouseDown={!soloPane ? () => setActiveTabIndex(i) : undefined}
-              style={paneStyle}
+              style={finalPaneStyle}
               className={soloPane
                 ? 'flex-1 flex flex-col relative overflow-hidden min-w-0'
                 : `flex flex-col relative my-3 rounded-panel overflow-hidden transition-shadow border-t-2 ${
@@ -1967,8 +2040,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
                     <div className="w-12 h-12 rounded-panel glass-thin flex items-center justify-center mx-auto mb-3">
                       <Layers size={20} className="text-accent" />
                     </div>
-                    <p className="text-[12px] text-ink-muted font-body">点左侧任一会话填入本分屏</p>
-                    <p className="text-[10px] text-ink-faint font-body mt-1">（此栏已高亮为当前）</p>
+                    <p className="text-[12px] text-ink-muted font-body">点此栏选中后再从左侧点任一会话填入</p>
                   </div>
                 </div>
               )}
@@ -2926,7 +2998,7 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
               title="添加附件（可多选）"
               aria-label="添加附件"
             >
-              <Paperclip size={13} />
+              <Paperclip size={13} className="shrink-0" />
             </button>
             <div ref={projBtnRef} className="relative min-w-0">
               <button
@@ -2941,7 +3013,7 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
                     openProjectListbox(event.key);
                   }
                 }}
-                className="flex w-full items-center gap-1.5 px-2 py-1 rounded-md border border-canvas-deep/70 hover:bg-canvas-warm text-[12px] text-ink-soft font-body min-w-0 transition-colors"
+                className="flex w-full items-center gap-1.5 px-2 py-1 rounded-md border border-canvas-deep/70 hover:bg-canvas-warm text-[12px] text-ink-soft font-body min-w-0 max-w-full overflow-hidden transition-colors"
                 title={project ? formatPath(project.path) : '选择工作区'}
               >
                 <FolderOpen size={12} className="text-ink-faint shrink-0" />
@@ -2949,7 +3021,7 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
                     max-w-[220px] 上限,手机上 220px 仍然超过剩余空间 → 名字整条画出去、
                     盖住发送键。min-w-0 让它在 flex 里真的能被压缩,truncate 才会生效。 */}
                 <span className="truncate min-w-0 max-w-[220px]">{project ? formatPathShort(project.path) : '选择工作区'}</span>
-                <ChevronDown size={11} className="text-ink-faint shrink-0" />
+                <ChevronDown size={11} className="ctrl-caret text-ink-faint shrink-0" />
               </button>
               <AnchoredPopover anchorRef={projBtnRef} open={projOpen}
                 onRequestClose={(reason) => closeProjectListbox(reason === 'escape')}
@@ -11634,7 +11706,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
       <GenuiActionProvider value={genuiAction}>
       <div className="flex-1 min-h-0 relative">
       {paneCount === 1 && !mobileChrome && !showAgentView && (
-        <ChatWidthResizeHandles scrollContainerRef={containerRef} />
+        <ChatWidthResizeHandles scrollContainerRef={containerRef} hasTurnScrubber={userTurns.length >= 2} />
       )}
       {/* data-chat-scroll:气泡用 closest() 找到"自己所在窗格的滚动容器"(分屏时每个窗格
           一个,不能拿 window),据其可视高度决定长回复要不要补底部复制按钮。 */}
@@ -15537,13 +15609,45 @@ export default function App() {
     };
   }, []);
 
-  // r296: 自定义皮肤在窗口顶部注入独立标题栏（如 QQ2007）时，[data-cgui="topbar"] 会被推到第二行，
+  // r296 / r299: 自定义皮肤在窗口顶部注入独立标题栏（如 QQ2007，含异步 DOM 注入）时，[data-cgui="topbar"] 会被推到第二行，
   // 此时左端已无 macOS 红黄绿灯，自动标记 data-cgui-topbar-displaced="1" 消除多余的 78px 留白。
   useEffect(() => {
     const html = document.documentElement;
     let raf1 = 0;
     let raf2 = 0;
+    let observedRoot = null;
+    let observedBar = null;
+    let observedPrev = null;
+    const rootMo = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => schedule())
+      : null;
+    const ro = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => schedule())
+      : null;
+
+    const bindDomObservers = () => {
+      const appRoot = document.querySelector('[data-cgui-app-root]');
+      const bar = document.querySelector('[data-cgui="topbar"]');
+      const prev = bar?.previousElementSibling || null;
+      const rootChanged = appRoot !== observedRoot;
+      if (rootMo && rootChanged) {
+        rootMo.disconnect();
+        observedRoot = appRoot;
+        if (appRoot) rootMo.observe(appRoot, { childList: true });
+      }
+      if (ro && (rootChanged || bar !== observedBar || prev !== observedPrev)) {
+        ro.disconnect();
+        observedRoot = appRoot;
+        observedBar = bar;
+        observedPrev = prev;
+        if (appRoot) ro.observe(appRoot);
+        if (bar) ro.observe(bar);
+        if (prev) ro.observe(prev);
+      }
+    };
+
     const syncDisplaced = () => {
+      bindDomObservers();
       const bar = document.querySelector('[data-cgui="topbar"]');
       if (!bar) return;
       if (html.getAttribute('data-cgui-mac-overlay') !== '1') {
@@ -15576,11 +15680,20 @@ export default function App() {
     if (mo) {
       mo.observe(html, { attributes: true, attributeFilter: ['data-cgui-mac-overlay', 'data-cgui-skin', 'style'] });
     }
+    const bodyMo = typeof MutationObserver !== 'undefined' && document.body
+      ? new MutationObserver(schedule)
+      : null;
+    if (bodyMo) {
+      bodyMo.observe(document.body, { childList: true });
+    }
     window.addEventListener('resize', schedule);
     return () => {
       if (raf1) cancelAnimationFrame(raf1);
       if (raf2) cancelAnimationFrame(raf2);
       if (mo) mo.disconnect();
+      if (rootMo) rootMo.disconnect();
+      if (bodyMo) bodyMo.disconnect();
+      if (ro) ro.disconnect();
       window.removeEventListener('resize', schedule);
       const bar = document.querySelector('[data-cgui="topbar"]');
       if (bar) bar.removeAttribute('data-cgui-topbar-displaced');

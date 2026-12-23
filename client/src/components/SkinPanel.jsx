@@ -131,7 +131,7 @@ function BuiltinSkinCard({ row, active, devOn }) {
       </div>
       {tagline && <div className="text-[10.5px] text-ink-faint font-body leading-snug line-clamp-2" title={tagline}>{tagline}</div>}
       <div className="flex items-center gap-1 text-[10.5px] font-body">
-        <span className="text-ink-faint mr-auto">内置</span>
+        <span className="text-ink-faint mr-auto shrink-0 whitespace-nowrap">内置</span>
         {devOn ? (
           <>
             <button type="button" onClick={() => apply(true)} className="px-1.5 py-0.5 rounded hover:bg-canvas-deep/60 text-ink-soft" title="试穿(不保存,刷新即回)">试穿</button>

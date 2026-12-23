@@ -104,30 +104,69 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
     const a = anchorRef?.current, el = elRef.current;
     if (!a || !el) return;
     const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom')) || 1;
-    const pad = 8 * z, gap = gapProp * z;
+    // rect 空间 → style 空间:用实测标定换算(见 fixedCalibration 注释),不再按 z 硬除。
+    const cal = fixedCalibration();
+    const scaleY = cal.sy || z;
+    const pad = 8 * scaleY, gap = gapProp * scaleY;
     const r = a.getBoundingClientRect();
     const m = el.getBoundingClientRect();
     const vw = window.innerWidth, vh = window.innerHeight;
     const container = clampSelector ? document.querySelector(clampSelector)?.getBoundingClientRect() || null : null;
     let left = align === 'right' ? r.right - m.width : r.left;
-    let top = drop === 'up' ? r.top - gap - m.height : r.bottom + gap;
-    // 越界翻转:首选方向放不下且另一侧放得下 → 翻。
-    if (drop === 'up' && top < pad && r.bottom + gap + m.height <= vh - pad) top = r.bottom + gap;
-    if (drop === 'down' && top + m.height > vh - pad && r.top - gap - m.height >= pad) top = r.top - gap - m.height;
-    // r13-p2-2 顶对齐:与所在行顶缘齐平(优先于上面的上下展开/翻转结果)。
+    const availBelow = Math.max(0, vh - r.bottom - gap - pad);
+    const availAbove = Math.max(0, r.top - gap - pad);
+    const minFlipH = 220 * scaleY;
+    const minClampH = 120 * scaleY;
+
+    let top;
+    let maxHeightRect = null;
+    // r13-p2-2 顶对齐:与所在行顶缘齐平(优先于上下展开/翻转结果)。
     const rowEl = topAlignRef?.current;
-    if (rowEl) top = rowEl.getBoundingClientRect().top;
-    // 水平:容器边界夹紧(p5-2)→ 视口夹紧兜底;纵向视口夹紧兜底(翻转后仍可能越界)。
+    if (rowEl) {
+      maxHeightRect = Math.max(minClampH, vh - 2 * pad);
+      const effH = Math.min(m.height, maxHeightRect);
+      top = Math.min(Math.max(rowEl.getBoundingClientRect().top, pad), Math.max(pad, vh - pad - effH));
+    } else if (drop === 'up') {
+      const flipDown = availAbove < minFlipH && availBelow > availAbove;
+      if (flipDown) {
+        top = r.bottom + gap;
+        maxHeightRect = Math.max(minClampH, availBelow);
+      } else {
+        maxHeightRect = Math.max(minClampH, availAbove);
+        const effH = Math.min(m.height, maxHeightRect);
+        top = Math.max(pad, r.top - gap - effH);
+      }
+    } else {
+      // r299: 向下弹出时优先保留锚点下方区域不盖住触发按钮；
+      // 仅当下方可用高度 < 220 且上方空间更大时翻转向上，否则坚持向下弹出并钳制 maxHeight，绝不向上越界覆盖锚点按钮。
+      const flipUp = availBelow < minFlipH && availAbove > availBelow;
+      if (flipUp) {
+        maxHeightRect = Math.max(minClampH, availAbove);
+        const effH = Math.min(m.height, maxHeightRect);
+        top = Math.max(pad, r.top - gap - effH);
+      } else {
+        top = r.bottom + gap;
+        maxHeightRect = Math.max(minClampH, availBelow);
+      }
+    }
+    // 水平:容器边界夹紧(p5-2)→ 视口夹紧兜底。
     left = clampPopoverX({ left, width: m.width, pad, vw, container });
-    top = Math.min(Math.max(top, pad), Math.max(pad, vh - pad - m.height));
     const mw = container ? popoverMaxWidth(container.width) : null;
-    // rect 空间 → style 空间:用实测标定换算(见 fixedCalibration 注释),不再按 z 硬除。
-    const cal = fixedCalibration();
-    setPos({
+    const nextPos = {
       left: (left - cal.ox) / cal.sx,
       top: (top - cal.oy) / cal.sy,
       maxWidth: mw != null ? mw / cal.sx : null,
-    });
+      maxHeight: maxHeightRect != null ? Math.floor(maxHeightRect / scaleY) : null,
+    };
+    setPos((prev) => (
+      prev
+      && Math.abs(prev.left - nextPos.left) < 0.5
+      && Math.abs(prev.top - nextPos.top) < 0.5
+      && prev.maxWidth === nextPos.maxWidth
+      && prev.maxHeight === nextPos.maxHeight
+        ? prev
+        : nextPos
+    ));
   }, [open, drop, align, gapProp, clampSelector, topAlignRef, bump]);
 
   // 内容尺寸变化(异步列表加载)→ 重新定位。
@@ -174,6 +213,10 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
   const maxWidthStyle = pos?.maxWidth != null
     ? `min(${pos.maxWidth}px, calc(var(--app-w, 100vw) - 16px))`
     : 'calc(var(--app-w, 100vw) - 16px)';
+  const maxHeightStyle = pos?.maxHeight != null
+    ? `${pos.maxHeight}px`
+    : 'calc(var(--app-h, 100dvh) - 16px)';
+  const hasInternalScrollShell = /\boverflow-hidden\b/.test(className);
   return createPortal(
     <div ref={elRef} role={role} data-testid={testId}
       style={{
@@ -183,7 +226,8 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
         zIndex: 9999,
         visibility: pos ? 'visible' : 'hidden',
         maxWidth: maxWidthStyle,
-        maxHeight: 'calc(var(--app-h, 100dvh) - 16px)',
+        maxHeight: maxHeightStyle,
+        overflowY: hasInternalScrollShell ? undefined : 'auto',
       }}
       className={`glass-popover cgui-pop-surface ${className}`}>
       {children}
@@ -816,13 +860,13 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
         if (next && !_modelCatalogState.loaded) loadModelCatalog(false);
       }}
         className={isComposer
-          ? 'flex items-center gap-1 px-2 py-1 rounded-md hover:bg-black/5 transition-colors min-w-0 max-w-full'
-          : `flex items-center gap-1 px-2 py-1 rounded-md hover:bg-canvas-deep transition-colors ${compact ? '' : 'px-2.5'}`}
+          ? 'flex items-center gap-1 px-2 py-1 rounded-md hover:bg-black/5 transition-colors min-w-0 max-w-full overflow-hidden'
+          : `flex items-center gap-1 px-2 py-1 rounded-md hover:bg-canvas-deep transition-colors overflow-hidden ${compact ? '' : 'px-2.5'}`}
         title={`模型: ${currentModel}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''}`}>
         <Cpu size={12} className="text-ink-muted shrink-0" />
         {isComposer ? (
           <>
-            <span className="ctrl-label cgui-model-label text-[11px] font-body text-ink-soft whitespace-nowrap truncate max-w-[132px]">
+            <span className="ctrl-label cgui-model-label text-[11px] font-body text-ink-soft whitespace-nowrap min-w-0 truncate max-w-[132px]">
               {composerLabel}
             </span>
             {has1m && (

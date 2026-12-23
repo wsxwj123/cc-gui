@@ -234,3 +234,72 @@ export function dragAdjacentPaneWeights({ weights, paneCount, index, startLeft, 
   base[index + 1] = pairWeight - base[index];
   return base;
 }
+
+// r299: 横向溢出滚动态下（总最小宽 > 容器可视宽，flex 剩余空间为 0），按归一化权重映射各屏最小像素宽：
+// 最小权重屏严格保底 minPx(288px)，其余屏按权重比例放大，确保等权全为 288px 且拖拽前后精确可逆。
+export function computeOverflowPaneMinWidths(weights, visibleIndices, minPx = PANE_MIN_WIDTH_PX) {
+  const list = Array.isArray(visibleIndices) ? visibleIndices : [];
+  if (list.length < 2) return null;
+  let minWeight = Infinity;
+  for (const idx of list) {
+    const w = Array.isArray(weights) && Number.isFinite(weights[idx]) && weights[idx] > 0 ? weights[idx] : 1;
+    if (w < minWeight) minWeight = w;
+  }
+  if (!Number.isFinite(minWeight) || minWeight <= 0) return null;
+  const out = {};
+  for (const idx of list) {
+    const w = Array.isArray(weights) && Number.isFinite(weights[idx]) && weights[idx] > 0 ? weights[idx] : 1;
+    out[idx] = Math.max(minPx, Math.round(minPx * (w / minWeight)));
+  }
+  return out;
+}
+
+// r299: 横向溢出滚动态拖动相邻分隔条：
+// 右拖 dx > 0 时左侧分屏拉宽突破 minPx，右侧若高于 minPx 则优先让渡、贴底 minPx 后由总滚动宽度承接；
+// 左拖 dx < 0 时左侧缩回至 minPx（并同步回吐总滚动宽度），返回归一化后的新权重与每屏实时像素宽。
+export function dragOverflowPaneWeights({
+  weights,
+  paneWidths,
+  paneCount,
+  leftIdx,
+  rightIdx,
+  dx,
+  minPx = PANE_MIN_WIDTH_PX,
+  maxPx = 1600,
+}) {
+  const n = Math.max(1, Math.floor(Number(paneCount) || 1));
+  const baseWeights = Array.from({ length: n }, (_, i) => (
+    Array.isArray(weights) && Number.isFinite(weights[i]) && weights[i] > 0 ? weights[i] : 1
+  ));
+  const widths = Array.from({ length: n }, (_, i) => {
+    const raw = Array.isArray(paneWidths) ? paneWidths[i] : NaN;
+    return Number.isFinite(raw) && raw >= minPx ? raw : minPx;
+  });
+  if (
+    !Number.isInteger(leftIdx)
+    || !Number.isInteger(rightIdx)
+    || leftIdx < 0
+    || rightIdx < 0
+    || leftIdx >= n
+    || rightIdx >= n
+    || leftIdx === rightIdx
+    || !Number.isFinite(dx)
+  ) {
+    return { weights: baseWeights, widths };
+  }
+  const upper = Math.max(minPx, Math.round(Number.isFinite(maxPx) ? maxPx : 1600));
+  const startLeft = widths[leftIdx];
+  const startRight = widths[rightIdx];
+  const nextLeft = Math.max(minPx, Math.min(upper, Math.round(startLeft + dx)));
+  const appliedDelta = nextLeft - startLeft;
+  const nextRight = appliedDelta > 0
+    ? Math.max(minPx, Math.round(startRight - appliedDelta))
+    : startRight;
+  widths[leftIdx] = nextLeft;
+  widths[rightIdx] = nextRight;
+
+  const totalPx = widths.reduce((sum, w) => sum + w, 0);
+  if (!(totalPx > 0)) return { weights: baseWeights, widths };
+  const nextWeights = widths.map((w) => (w * n) / totalPx);
+  return { weights: nextWeights, widths };
+}

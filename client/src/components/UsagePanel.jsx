@@ -589,13 +589,13 @@ function PricingCard() {
               })}
             </div>
             {providers.map((p) => (
-              <div key={p.presetId} className="text-[10px] font-body leading-snug">
+              <div key={p.presetId} className="text-[10px] font-body leading-snug min-w-0 break-words">
                 <span className="text-ink-muted">{p.presetId}</span>
                 <span className="text-ink-faint"> · {PRICE_STATUS_TEXT[p.status] || p.status}</span>
                 {p.errorCode && <span className="text-ink-ghost"> · {p.errorCode}</span>}
                 {p.fetchedAt && <span className="text-ink-ghost"> · 抓取于 {shortTime(p.fetchedAt)}</span>}
                 {p.sourceUrl && (
-                  <a className="text-accent underline decoration-dotted ml-1" href={p.sourceUrl} target="_blank" rel="noreferrer">
+                  <a className="text-accent underline decoration-dotted ml-1 break-all" href={p.sourceUrl} target="_blank" rel="noreferrer">
                     {hostOf(p.sourceUrl)}
                   </a>
                 )}

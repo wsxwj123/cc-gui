@@ -3,6 +3,7 @@ import {
   MIN_PANEL_WIDTH,
   MAX_PANEL_WIDTH,
   DEFAULT_RIGHT_PANEL_WIDTH,
+  MIN_COMFORTABLE_PANE_PX,
   MIN_OVERLAY_W,
   OVERLAY_GUTTER_PX,
   computeLayoutBudget,
@@ -188,17 +189,22 @@ export function useLayoutBudget({
     const stageW = stageWidthRef.current > 0
       ? stageWidthRef.current
       : Math.round(stageRef?.current?.clientWidth || 0);
-    const stageCap = stageW > 0
-      ? Math.max(MIN_OVERLAY_W, stageW - OVERLAY_GUTTER_PX)
+    // r299: 停靠态向左拉宽须预留中间主区至少 MIN_COMFORTABLE_PANE_PX(288px) + 1px 边框，
+    // 防止拖动期压爆主区及松手突跳浮层；已处于浮层态时仍允许拖宽至 stageW - OVERLAY_GUTTER_PX 并向右拖回停靠态。
+    const maxOverlayW = stageW > 0
+      ? Math.min(MAX_PANEL_WIDTH, Math.max(MIN_OVERLAY_W, stageW - OVERLAY_GUTTER_PX))
       : MAX_PANEL_WIDTH;
-    const maxDragW = Math.min(MAX_PANEL_WIDTH, stageCap);
+    const maxDockedW = stageW > 0
+      ? Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.floor(stageW - MIN_COMFORTABLE_PANE_PX - 1)))
+      : MAX_PANEL_WIDTH;
+    const maxDragW = isOverlay ? maxOverlayW : maxDockedW;
 
     const overlayRenderedW = shellEl && shellEl.offsetWidth > 0
       ? Math.round(shellEl.offsetWidth)
       : curBudget?.rightRenderWidth;
     const startW = isOverlay
       ? Math.max(MIN_PANEL_WIDTH, Math.min(maxDragW, clampPanelWidth(overlayRenderedW, rightWidthRef.current)))
-      : clampPanelWidth(rightWidthRef.current, DEFAULT_RIGHT_PANEL_WIDTH);
+      : Math.max(MIN_PANEL_WIDTH, Math.min(maxDragW, clampPanelWidth(rightWidthRef.current, DEFAULT_RIGHT_PANEL_WIDTH)));
 
     let zoom = 1;
     try {

@@ -19,7 +19,7 @@ import {
 //    并避让右侧 TurnScrubber（约 24px）与顶栏/底部输入框；
 // 3) 拖拽采用 Pointer Events + 3px 激活阈值 + data-cgui-resizing="1"（防 GenUI iframe 吞事件）
 //    + rAF 零重渲染写独立 CSS 变量 --cgui-single-pane-content-max + Escape/pointercancel 取消恢复。
-const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scrollContainerRef }) {
+const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scrollContainerRef, hasTurnScrubber = false }) {
   const overlayRef = useRef(null);
   const colRef = useRef(null);
   const leftHandleRef = useRef(null);
@@ -45,17 +45,29 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       overlayEl.style.right = scrollbarW > 0 ? `${scrollbarW}px` : '';
 
       if (colEl && rightHandleEl) {
-        const hasScrubber = Boolean(
+        const hasScrubber = Boolean(hasTurnScrubber) || Boolean(
           overlayEl.closest?.('[data-cgui-single-chat="1"]')?.querySelector?.('[data-cgui="turn-scrubber"]'),
         );
-        const rightGap = Math.max(0, (overlayEl.clientWidth - colEl.offsetWidth) / 2);
-        const neededRight = TURN_SCRUBBER_SAFE_PX + CHAT_WIDTH_HANDLE_OUTSET_PX;
-        if (hasScrubber && rightGap < neededRight) {
-          // 极端窄屏/满宽且右侧存在 TurnScrubber 时，将右拖柄贴在 TurnScrubber 左侧安全边界外，避免被 z-45 遮死。
-          const shiftIn = Math.min(CHAT_WIDTH_HANDLE_OUTSET_PX, neededRight - rightGap);
-          rightHandleEl.style.right = `${-CHAT_WIDTH_HANDLE_OUTSET_PX + shiftIn}px`;
+        // r299: 右侧可用间隙须计入被 overlayEl.style.right 扣掉的垂直滚动条宽；
+        // 严禁把右拖柄向内推入内容列（0px 内侵），外侧间隙放不下 12px 时只在外侧缩窄或隐藏右拖柄，
+        // 绝不遮挡消息右侧按钮（如「重做这条回复」「分叉」），也不盖住 TurnScrubber。
+        const rightGap = Math.max(0, (overlayEl.clientWidth - colEl.offsetWidth) / 2) + scrollbarW;
+        const availableOuterGap = rightGap - TURN_SCRUBBER_SAFE_PX;
+        if (hasScrubber && availableOuterGap < CHAT_WIDTH_HANDLE_OUTSET_PX) {
+          const outerW = Math.max(0, Math.floor(availableOuterGap));
+          if (outerW <= 0) {
+            rightHandleEl.style.right = '0px';
+            rightHandleEl.style.width = '0px';
+            rightHandleEl.style.pointerEvents = 'none';
+          } else {
+            rightHandleEl.style.right = `${-outerW}px`;
+            rightHandleEl.style.width = `${outerW}px`;
+            rightHandleEl.style.pointerEvents = '';
+          }
         } else {
           rightHandleEl.style.right = '';
+          rightHandleEl.style.width = '';
+          rightHandleEl.style.pointerEvents = '';
         }
       }
     };
@@ -76,7 +88,7 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       window.removeEventListener('resize', syncOverlayGeometry);
       window.removeEventListener('cgui:resize-end', syncOverlayGeometry);
     };
-  }, [scrollContainerRef]);
+  }, [scrollContainerRef, hasTurnScrubber]);
 
   const startDrag = (side) => (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -93,7 +105,7 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
 
     const scrollEl = scrollContainerRef?.current;
     const paneContainerWidth = scrollEl?.clientWidth || overlayEl?.clientWidth || 0;
-    const hasScrubber = Boolean(
+    const hasScrubber = Boolean(hasTurnScrubber) || Boolean(
       overlayEl?.closest?.('[data-cgui-single-chat="1"]')?.querySelector?.('[data-cgui="turn-scrubber"]'),
     );
     // 有 TurnScrubber 时对称预留 TurnScrubber（24px）+ 外挂右拖柄（12px）的槽位，防止拉满后重叠；
