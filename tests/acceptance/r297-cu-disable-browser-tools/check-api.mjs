@@ -25,13 +25,16 @@ const BROWSER_TOOLS = [
 ];
 
 async function main() {
-  const { readGrants, writeGrants, defaultGrants } = await import(pathToFileURL(path.join(WORKTREE, 'server/computer-use/cu-grants.js')).href);
+  const { emptyGrants } = await import(pathToFileURL(path.join(WORKTREE, 'server/computer-use/cu-grants.js')).href);
   const toolPolicy = await import(pathToFileURL(path.join(WORKTREE, 'server/computer-use/cu-tool-policy.js')).href);
   const { buildManifest, manifestToYaml, buildPolicy } = await import(pathToFileURL(path.join(WORKTREE, 'server/computer-use/cu-manifest.js')).href);
-  const { createControl } = await import(pathToFileURL(path.join(WORKTREE, 'server/computer-use/cu-control.js')).href);
+  const { createComputerUseControl } = await import(pathToFileURL(path.join(WORKTREE, 'server/computer-use/cu-control.js')).href);
+  const { getGrantToken } = await import(pathToFileURL(path.join(WORKTREE, 'server/computer-use/grant-token.js')).href);
+
+  const token = getGrantToken();
 
   // 1. 默认 grants.disableBrowserTools 为 false
-  const def = defaultGrants();
+  const def = emptyGrants();
   assert.equal(def.disableBrowserTools?.granted, false, '默认 disableBrowserTools 应为 false');
 
   // 2. cu-tool-policy 单源表：关闭时包含 8 个浏览器工具，开启时完全移除并加入 disallowedTools
@@ -48,14 +51,13 @@ async function main() {
     assert.ok(!allowedDisabled.includes(`mcp__ccgui-computer-use__${t}`), `禁用后 allowedToolsFor 不应含 ${t}`);
     assert.ok(disallowedDisabled.includes(`mcp__ccgui-computer-use__${t}`), `禁用后 disallowedToolsFor 应包含 ${t}`);
   }
-  // 普通桌面工具仍保留
   assert.ok(openDisabled.includes('click') && openDisabled.includes('get_accessibility_tree'), '禁用浏览器工具不应影响普通桌面操控工具');
 
   // 3. manifest 与 policy：即使 browserProfile=true，禁用开关开启时也硬性收窄为 profiles=[] 且不含 8 个浏览器工具
   const gOn = {
-    ...defaultGrants(),
-    browserProfile: { granted: true, grantedAt: '2026-12-23T00:00:00Z' },
-    disableBrowserTools: { granted: true, grantedAt: '2026-12-23T00:00:00Z' },
+    ...emptyGrants(),
+    browserProfile: { granted: true, grantedAt: '2026-12-23T00:00:00.000Z' },
+    disableBrowserTools: { granted: true, grantedAt: '2026-12-23T00:00:00.000Z' },
   };
   const m = buildManifest({ grants: gOn, sessionBrowserProfile: true });
   assert.deepEqual(m.resources.browser.profiles, [], 'disableBrowserTools=true 时 resources.browser.profiles 必须为空数组');
@@ -72,28 +74,26 @@ async function main() {
     }
   }
 
-  // 4. 控制面 API：GET/PUT disableBrowserTools 持久化与往返
-  const ctrl = createControl({
-    readGrants,
-    writeGrants,
-    readState: () => ({ enabled: true, thirdPartyLoad: true }),
-    updateState: () => {},
-    syncRuntime: async () => ({ ok: true }),
-    syncSession: async () => ({ ok: true }),
+  // 4. 控制面 API：GET/PUT disableBrowserTools 持久化与往返（收窄无需高危凭证，放开需要凭证）
+  const ctl = createComputerUseControl({
+    platform: 'darwin',
     listApps: async () => [],
+    onRestart: async () => {},
   });
-  const g0 = await ctrl.getGrants();
+  const g0 = ctl.getGrants();
   assert.equal(g0.disableBrowserTools, false, 'GET /grants 初始 disableBrowserTools 应为 false');
 
-  const put1 = await ctrl.putGrants({ disableBrowserTools: true }, { hasCredential: true });
-  assert.equal(put1.ok, true);
-  assert.equal(put1.disableBrowserTools, true);
-  assert.equal((await ctrl.getGrants()).disableBrowserTools, true, 'disableBrowserTools=true 应持久化');
+  const put1 = await ctl.updateGrants({ disableBrowserTools: true }, { credential: '' });
+  assert.equal(put1.disableBrowserTools, true, '开启 disableBrowserTools（收窄权限）应无需凭证即生效');
+  assert.equal(ctl.getGrants().disableBrowserTools, true, 'disableBrowserTools=true 应持久化');
 
-  const put2 = await ctrl.putGrants({ disableBrowserTools: false }, { hasCredential: true });
-  assert.equal(put2.ok, true);
-  assert.equal(put2.disableBrowserTools, false);
-  assert.equal((await ctrl.getGrants()).disableBrowserTools, false, 'disableBrowserTools=false 应持久化');
+  let denied = null;
+  try { await ctl.updateGrants({ disableBrowserTools: false }, { credential: '' }); } catch (e) { denied = e; }
+  assert.equal(denied?.status, 403, '无凭证关闭 disableBrowserTools（重新放开浏览器工具）必须 403');
+
+  const put2 = await ctl.updateGrants({ disableBrowserTools: false }, { credential: token });
+  assert.equal(put2.disableBrowserTools, false, '凭有效凭证应可关闭 disableBrowserTools');
+  assert.equal(ctl.getGrants().disableBrowserTools, false, 'disableBrowserTools=false 应持久化');
 
   // 5. 若存在本地 vendor/cua-driver，验证禁用浏览器工具生成的 manifest 可被真实驱动接受启动
   const bin = path.join(WORKTREE, 'vendor/cua-driver/CuaDriver.app/Contents/MacOS/cua-driver');
