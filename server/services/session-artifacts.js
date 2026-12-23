@@ -980,6 +980,9 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
         if (pr.timedOut) {
           return { existsOnDisk: false, forbiddenNow: true, realPath: null };
         }
+        if (!pr.real && (pr.error?.code === 'ELOOP' || pr.error?.code === 'EACCES' || pr.error?.code === 'EPERM')) {
+          return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+        }
         if (pr.real) {
           const virtualTarget = join(pr.real, ...tailSegs);
           if (isProtectedArtifactPath(filePath, virtualTarget, { home })
@@ -1056,6 +1059,10 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
       return { existsOnDisk: false, forbiddenNow: true, realPath: null };
     }
     if (!r.real) {
+      // 末端互环软链 / 权限受限显式按 fail-closed 判受限
+      if (r.error?.code === 'ELOOP' || r.error?.code === 'EACCES' || r.error?.code === 'EPERM') {
+        return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+      }
       // 悬空符号链或无法解析：读链接目标失败按 fail-closed 判受限，否则复核目标是否受保护或越界
       const linkTarget = await readlink(cleanPath).catch(() => null);
       if (!linkTarget) {
@@ -1087,7 +1094,7 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
       home,
       projectsDir,
     });
-    if (!gate.ok && (gate.status === 403 || gate.status === 504)) {
+    if (!gate.ok && (gate.status === 403 || gate.status === 504 || gate.code === 'UNRESOLVED')) {
       return { existsOnDisk: false, forbiddenNow: true, realPath: null };
     }
     try {
@@ -1107,6 +1114,9 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
     return { existsOnDisk: false, forbiddenNow: true, realPath: null };
   }
   if (!realRes.real) {
+    if (realRes.error?.code === 'ELOOP' || realRes.error?.code === 'EACCES' || realRes.error?.code === 'EPERM') {
+      return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+    }
     return { existsOnDisk: false, forbiddenNow: false, realPath: null };
   }
   if (isProtectedArtifactPath(filePath, realRes.real, { home })
@@ -1119,7 +1129,7 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
     home,
     projectsDir,
   });
-  if (!gate.ok && (gate.status === 403 || gate.status === 504)) {
+  if (!gate.ok && (gate.status === 403 || gate.status === 504 || gate.code === 'UNRESOLVED')) {
     return { existsOnDisk: false, forbiddenNow: true, realPath: null };
   }
   if (gate.ok && gate.real

@@ -26,15 +26,19 @@ const FORBIDDEN_SVG_TAGS = Object.freeze(new Set([
   'discard',
 ]));
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
 const PAINT_URL_ATTRS = Object.freeze(new Set([
   'fill',
   'stroke',
   'filter',
   'mask',
   'clip-path',
+  'marker',
   'marker-start',
   'marker-mid',
   'marker-end',
+  'cursor',
 ]));
 
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=\s]+$/i;
@@ -46,13 +50,14 @@ function isSafeSvgHref(val) {
   return SAFE_DATA_IMAGE_RE.test(s);
 }
 
-// 严格线性 O(N) 检查 SVG 内联 style 中的 CSS 转义、@import、image-set 与非 # 片段外链 url()/src()
+// 严格线性 O(N) 检查 SVG 内联 style 中的 CSS 转义、注释、@import、image-set 与非 # 片段外链 url()/src()
 function hasUnsafeSvgCss(raw) {
   const s = String(raw ?? '');
   if (!s) return false;
-  // 静态 SVG 预览不需要 CSS 反斜杠转义，任何反斜杠一律 fail-closed（阻断 @\69mport / \75rl / im\61ge-set 等）
-  if (s.includes('\\')) return true;
-  const lower = s.replace(/\/\*[\s\S]*?\*\//g, ' ').toLowerCase();
+  // 静态 SVG 预览不需要 CSS 反斜杠转义或块注释：任何 \ 或 /* 一律 fail-closed，
+  // 彻底杜绝 @\69mport / \75rl / im\61ge-set 以及字符串内 "/*"..."*/" 注释吞噬绕过
+  if (s.includes('\\') || s.includes('/*')) return true;
+  const lower = s.toLowerCase();
   if (lower.includes('@import') || lower.includes('image-set')) return true;
   for (const fn of ['url', 'src']) {
     let idx = 0;
@@ -88,6 +93,8 @@ export function ensureSvgXmlns(raw) {
 
 function sanitizeSvgNode(el) {
   if (!el || el.nodeType !== 1) return false;
+  // 强制仅允许真实 SVG 命名空间元素，彻底剔除 <img xmlns="http://www.w3.org/1999/xhtml"> 等异命名空间节点
+  if (el.namespaceURI !== SVG_NS) return false;
   const tag = String(el.localName || el.tagName || '').toLowerCase();
   if (FORBIDDEN_SVG_TAGS.has(tag)) return false;
 
@@ -159,8 +166,11 @@ export function sanitizeSvgMarkup(raw, { DOMParserCtor, XMLSerializerCtor } = {}
 
   const root = doc.documentElement;
   const rootTag = String(root.localName || root.tagName || '').toLowerCase();
-  if (rootTag !== 'svg') return { ok: false, svg: '' };
-  if (doc.getElementsByTagName && doc.getElementsByTagName('parsererror').length > 0) {
+  if (rootTag !== 'svg' || root.namespaceURI !== SVG_NS) return { ok: false, svg: '' };
+  if (
+    (doc.getElementsByTagName && doc.getElementsByTagName('parsererror').length > 0)
+    || (doc.getElementsByTagNameNS && doc.getElementsByTagNameNS('*', 'parsererror').length > 0)
+  ) {
     return { ok: false, svg: '' };
   }
 

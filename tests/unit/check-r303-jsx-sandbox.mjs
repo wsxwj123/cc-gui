@@ -1756,25 +1756,27 @@ export default function DepthDefense() {
         const out = await page.evaluate((codeStr) => {
           const fn = new Function(`${codeStr}; return { sanitizeSvgMarkup, buildStaticSvgDataUrl };`);
           const { sanitizeSvgMarkup, buildStaticSvgDataUrl } = fn();
-          const malicious = '<svg onload="alert(1)"><style>@\\69mport "https://evil.com/a.css"; .a{fill:\\75rl(https://evil.com/a.svg#x);background:im\\61ge-set("https://evil.com/a.png" 1x)}</style><script>fetch("https://evil.com")</script><foreignObject><iframe src="https://evil.com"></iframe></foreignObject><a href="javascript:alert(2)"><rect width="20" height="20" onclick="alert(3)" style="background:im\\61ge-set(\'https://evil.com/b.png\' 1x)" fill="\\75rl(https://evil.com/x.svg#g)"/></a><image href="https://evil.com/p.png"/><set attributeName="href" to="javascript:alert(4)"/><set attributeName="fill" to="url(https://evil.com/leak.svg#p)" begin="0s"/><set attributeName="style" to="background:url(https://evil.com/leak.png)"/><animate attributeName="fill" values="url(https://evil.com/anim.svg#p)"/><circle cx="10" cy="10" r="8" fill="#4f46e5"/></svg>';
+          const malicious = '<svg onload="alert(1)"><style>@\\69mport "https://evil.com/a.css"; .a{fill:\\75rl(https://evil.com/a.svg#x);background:im\\61ge-set("https://evil.com/a.png" 1x)}</style><style>:root{--a:"/*";background-image:url(https://evil.com/comment-swallow.png);--b:"*/"}</style><img xmlns="http://www.w3.org/1999/xhtml" src="https://evil.com/xhtml.png"/><script>fetch("https://evil.com")</script><foreignObject><iframe src="https://evil.com"></iframe></foreignObject><a href="javascript:alert(2)"><rect width="20" height="20" onclick="alert(3)" cursor="url(https://evil.com/c.cur), auto" marker="url(https://evil.com/m.svg#a)" style="background:im\\61ge-set(\'https://evil.com/b.png\' 1x)" fill="\\75rl(https://evil.com/x.svg#g)"/></a><image href="https://evil.com/p.png"/><set attributeName="href" to="javascript:alert(4)"/><set attributeName="fill" to="url(https://evil.com/leak.svg#p)" begin="0s"/><set attributeName="style" to="background:url(https://evil.com/leak.png)"/><animate attributeName="fill" values="url(https://evil.com/anim.svg#p)"/><circle cx="10" cy="10" r="8" fill="#4f46e5"/></svg>';
           const clean = sanitizeSvgMarkup(malicious);
           const dataUrl = buildStaticSvgDataUrl(malicious);
           const broken = buildStaticSvgDataUrl('<svg><script>alert(1)</svg>');
+          const xhtmlRoot = buildStaticSvgDataUrl('<svg xmlns="http://www.w3.org/1999/xhtml"><input type="image" src="https://evil.com/x.png"/></svg>');
           const simpleNoXmlns = buildStaticSvgDataUrl('<svg width="24" height="24"><circle cx="12" cy="12" r="10"/></svg>');
-          return { clean, dataUrl, broken, simpleNoXmlns };
+          return { clean, dataUrl, broken, xhtmlRoot, simpleNoXmlns };
         }, svgSanitizeSrc);
         assert.equal(out.clean.ok, true, `[${engineName}] 含恶意节点的合法 XML SVG 应被清洗后保留安全图形`);
         assert.equal(out.dataUrl.startsWith('data:image/svg+xml;charset=utf-8,'), true, `[${engineName}] 必须输出非同源 data:image/svg+xml URL`);
         assert.equal(out.dataUrl.includes('blob:'), false);
-        assert.equal(/<script|onload|onclick|foreignObject|javascript:|evil\.com|<set\b|<animate\b/i.test(out.clean.svg), false, `[${engineName}] 清洗后 SVG 不得残留恶意标签/SMIL动画/CSS转义外链: ${out.clean.svg}`);
+        assert.equal(/<script|<img\b|onload|onclick|foreignObject|javascript:|evil\.com|<set\b|<animate\b/i.test(out.clean.svg), false, `[${engineName}] 清洗后 SVG 不得残留恶意标签/XHTML/注释吞噬外链/SMIL动画: ${out.clean.svg}`);
         assert.ok(out.clean.svg.includes('<circle'), `[${engineName}] 合法图形节点应保留`);
         assert.equal(out.broken, null, `[${engineName}] 畸形 XML <parsererror> 必须 fail-closed 返回 null`);
+        assert.equal(out.xhtmlRoot, null, `[${engineName}] 非 SVG 命名空间根 <svg xmlns="http://www.w3.org/1999/xhtml"> 必须 fail-closed 返回 null`);
         assert.ok(out.simpleNoXmlns && out.simpleNoXmlns.includes(encodeURIComponent('http://www.w3.org/2000/svg')), `[${engineName}] 缺 xmlns 的合法 SVG 应自动补齐 xmlns`);
       } finally {
         await context.close();
       }
     }
-    pass(`[${engineName}] buildStaticSvgDataUrl 真 DOMParser 清洗 XSS、CSS 转义与 SMIL 动画并输出非同源 data: URL`);
+    pass(`[${engineName}] buildStaticSvgDataUrl 清洗注释吞噬、XHTML 命名空间、cursor/marker 与 SMIL 动画`);
 
     // 3.19 R4-SEC [重要-2]: @import 空格替代 + 固定点多轮净化，消除 @imp@import;ort 与 u@import;rl(...) 拼接复活
     {
@@ -1886,6 +1888,102 @@ export default function ToctouAndVarGuard() {
       assert.ok(tcBlocked >= 2, `[${engineName}] FontFace 对象与 image-set(var(--u)) 均应触发 MEDIA_BLOCKED，实际 ${tcBlocked}`);
     }
     pass(`[${engineName}] FontFace 对象、带状态 toString() TOCTOU 与 image-set(var(--u)) 同步全拦截`);
+
+    // 3.21 R5-SEC [重要-2 + 建议-3]: 全量 DOM/CSS 写入点字符串固化（style.append(obj)/after(obj)/textContent/nodeValue/data/Attr.textContent/el.style/CSSStyleSheet/appendData）
+    {
+      const r5DomCssSrc = `
+import { useEffect, useRef } from 'react';
+export default function R5AllEntrypoints() {
+  const hostRef = useRef(null);
+  const outRef = useRef(null);
+  useEffect(() => {
+    const makeToctou = (safeVal, evilVal) => {
+      let n = 0;
+      return { toString() { n += 1; return n === 1 ? safeVal : evilVal; } };
+    };
+
+    // 1. style.append(nonNodeObj) 与 style 子节点 after(nonNodeObj)
+    const st1 = document.createElement('style');
+    document.head.appendChild(st1);
+    st1.append({ toString: () => 'body{background:url(https://evil.com/append-obj.png)}' });
+    const seedTxt = document.createTextNode('.seed{color:red}');
+    st1.appendChild(seedTxt);
+    seedTxt.after({ toString: () => '.aft{background:url(https://evil.com/after-obj.png)}' });
+
+    // 2. style.textContent / textNode.nodeValue / textNode.data 带状态 TOCTOU
+    const st2 = document.createElement('style');
+    document.head.appendChild(st2);
+    st2.textContent = makeToctou('.ok1{color:red}', '@import "https://evil.com/tc.css";');
+    const st3 = document.createElement('style');
+    const tn3 = document.createTextNode('.init{}');
+    st3.appendChild(tn3);
+    document.head.appendChild(st3);
+    tn3.nodeValue = makeToctou('.ok2{color:blue}', '.bad2{background:url(https://evil.com/nv.png)}');
+    tn3.data = makeToctou('.ok3{color:green}', '.bad3{background:url(https://evil.com/data.png)}');
+
+    // 3. Attr.textContent 带状态 TOCTOU 与 el.style = toctouObj
+    const img = document.createElement('img');
+    img.setAttribute('src', 'data:image/gif;base64,R0lGODlhAQABAAAAACw=');
+    const srcAttr = img.getAttributeNode('src');
+    if (srcAttr) {
+      srcAttr.textContent = makeToctou('data:image/gif;base64,R0lGODlhAQABAAAAACw=', 'https://evil.com/attr-tc.png');
+    }
+    const styledDiv = document.createElement('div');
+    styledDiv.style = makeToctou('color: red;', 'background-image: url(https://evil.com/el-style.png);');
+    hostRef.current.appendChild(img);
+    hostRef.current.appendChild(styledDiv);
+
+    // 4. CSSStyleSheet.insertRule / replaceSync / replace 带状态 TOCTOU
+    const sheet = new CSSStyleSheet();
+    sheet.insertRule(makeToctou('.ir{color:red}', '.ir{background:url(https://evil.com/ir.png)}'));
+    sheet.replaceSync(makeToctou('.rs{color:blue}', '.rs{background:url(https://evil.com/rs.png)}'));
+    const sheet2 = new CSSStyleSheet();
+    Promise.resolve(sheet2.replace(makeToctou('.rp{color:green}', '.rp{background:url(https://evil.com/rp.png)}'))).catch(() => {});
+
+    // 5. CharacterData.appendData 分片拼接注入
+    const stSplit = document.createElement('style');
+    const tnSplit = document.createTextNode('.sp{background:u');
+    stSplit.appendChild(tnSplit);
+    document.head.appendChild(stSplit);
+    tnSplit.appendData('rl("https://evil.com/split.png")}');
+
+    const dumpSheet = (sh) => Array.from(sh.cssRules || []).map((r) => r.cssText).join(' ');
+    setTimeout(() => {
+      outRef.current.textContent = JSON.stringify({
+        st1: st1.textContent,
+        st2: st2.textContent,
+        st3: st3.textContent,
+        stSplit: stSplit.textContent,
+        imgSrc: img.getAttribute('src') || '',
+        divStyle: styledDiv.getAttribute('style') || '',
+        sheet1: dumpSheet(sheet),
+        sheet2: dumpSheet(sheet2),
+      });
+    }, 30);
+  }, []);
+  return (
+    <div>
+      <div id="r5-host" ref={hostRef} />
+      <div id="r5-out" ref={outRef} />
+    </div>
+  );
+}`;
+      let snap = null;
+      const r5 = await runSandboxCase(browser, engineName, r5DomCssSrc, {
+        afterReady: async (page) => {
+          await page.waitForTimeout(100);
+          snap = JSON.parse((await page.frameLocator('#sandbox-frame').locator('#r5-out').textContent()) || '{}');
+        },
+        settleMs: 120,
+      });
+      assert.equal(r5.externalRequests.length, 0, `[${engineName}] R5 全入口 TOCTOU/非Node/分片拼接应 0 外联`);
+      for (const [k, v] of Object.entries(snap)) {
+        assert.equal(String(v || '').includes('evil.com'), false, `[${engineName}] 入口 ${k} 不得残留外链域名: ${v}`);
+      }
+      const r5Blocked = r5.events.filter((e) => e.kind === 'csp' && e.code === 'MEDIA_BLOCKED').length;
+      assert.ok(r5Blocked >= 3, `[${engineName}] style.append(obj)/after(obj)/appendData 分片拼接均应触发 MEDIA_BLOCKED，实际 ${r5Blocked}`);
+    }
+    pass(`[${engineName}] 全量 DOM/CSS 写入入口（append/after 非Node、TOCTOU、CSSStyleSheet、appendData 分片）同步全拦截`);
   } finally {
     await browser.close();
   }
