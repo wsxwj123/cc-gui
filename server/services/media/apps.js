@@ -154,6 +154,26 @@ export const SUPPORTED_APPS = Object.freeze({
 
 export const APP_LIST = Object.freeze(KNOWN_APP_IDS.map((id) => SUPPORTED_APPS[id]));
 
+/**
+ * macOS 菜单栏标签归一化：将全角斜杠 ／ 统一为 /，折叠连续空白并转为小写。
+ */
+export function normalizeMacMenuLabel(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\uFF0F/g, '/').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+// macOS 第三方播放器声明式标准控制菜单词表（精确全等匹配，杜绝「循环播放 / 随机播放」误中）
+export const MACOS_CONTROL_MENU_SPEC = Object.freeze({
+  menuNames: Object.freeze(['控制', '播放控制', '播放', 'controls', 'control', 'playback', 'play']),
+  items: Object.freeze({
+    pause: Object.freeze(['暂停', '暂停播放', 'pause']),
+    play: Object.freeze(['播放', '继续播放', 'play', 'resume']),
+    toggle: Object.freeze(['播放/暂停', '播放 / 暂停', '暂停/播放', '暂停 / 播放', 'play/pause', 'play / pause']),
+    next: Object.freeze(['下一个', '下一首', '下一曲', 'next', 'next track', 'skip forward']),
+    prev: Object.freeze(['上一个', '上一首', '上一曲', 'previous', 'previous track', 'skip back']),
+  }),
+});
+
 // 精确 Bundle ID 反查表（macOS 杜绝宽泛正则误中 com.netease.uuremote 等无关应用）
 const MACOS_BUNDLE_MAP = new Map();
 for (const app of APP_LIST) {

@@ -523,6 +523,9 @@ await test('darwin adapter: -1743 per-target isolation, no-player forbids media 
   let jxaCalls = [];
   const mac = createDarwinAdapter({
     now: () => clock,
+    helperPath: '/mock/darwin-media-key',
+    canExecHelper: () => true,
+    checkHelperAccess: async () => true,
     execFile: async (bin, args) => {
       jxaCalls.push({ bin, args });
       const script = args[3] || '';
@@ -533,24 +536,33 @@ await test('darwin adapter: -1743 per-target isolation, no-player forbids media 
             stdout: JSON.stringify({
               running: ['com.apple.Music', 'com.spotify.client', 'com.netease.uuremote'],
               native: {
-                'com.spotify.client': { playing: true, title: 'Halo', artist: 'Beyonce', album: 'IASF', positionMs: 12_000, durationMs: 261_000, hasTimeline: true },
+                'com.spotify.client': { state: 'playing', playing: true, title: 'Halo', artist: 'Beyonce', album: 'IASF', positionMs: 12_000, durationMs: 261_000, hasTimeline: true },
               },
+              thirdParty: {},
               denied: ['Music'],
             }),
           };
         }
         // 第 2 次：验证脚本跳过了 Music 但仍查 Spotify
+        if (jxaCalls.length === 2) {
+          return {
+            stdout: JSON.stringify({
+              running: ['com.apple.Music'],
+              native: {},
+              thirdParty: {},
+              denied: [],
+            }),
+          };
+        }
+        // 第 3 次：control 无运行播放器探测
         return {
           stdout: JSON.stringify({
-            running: ['com.apple.Music'],
+            running: [],
             native: {},
+            thirdParty: {},
             denied: [],
           }),
         };
-      }
-      // control 无运行播放器探测
-      if (bin === 'osascript' && script.includes('runningApplications') && !script.includes('readNative')) {
-        return { stdout: '[]' };
       }
       return { stdout: 'OK' };
     },
@@ -1125,11 +1137,23 @@ await test('security-suggestions-1 & 3: encoded path %63ontrol, 401 authRequired
   // 建议-3：darwin 原生播放器瞬退（NOT_RUNNING）绝不跌落发送全局媒体键
   let mediaKeySent = 0;
   const macInstantExit = createDarwinAdapter({
-    execFile: async (_bin, args) => {
+    helperPath: '/mock/darwin-media-key',
+    canExecHelper: () => true,
+    checkHelperAccess: async () => true,
+    execFile: async (bin, args) => {
+      if (bin === '/mock/darwin-media-key') { mediaKeySent += 1; return { stdout: 'OK\n' }; }
       const script = args[3] || '';
-      if (script.includes('runningApplications')) return { stdout: JSON.stringify(['com.apple.Music']) };
+      if (script.includes('readNative')) {
+        return {
+          stdout: JSON.stringify({
+            running: ['com.apple.Music'],
+            native: { 'com.apple.Music': { state: 'playing', playing: true, title: 'S' } },
+            thirdParty: {},
+            denied: [],
+          }),
+        };
+      }
       if (script.includes("Application('Music')")) return { stdout: 'NOT_RUNNING' };
-      if (script.includes('CGEventPost')) { mediaKeySent += 1; return { stdout: 'OK' }; }
       return { stdout: 'OK' };
     },
   });
