@@ -194,12 +194,13 @@ async function preflightSyncRun(task) {
   if (task.executionEnv === 'worktree') {
     const reusing = await hasReusableManagedWorktree(task, rootReal);
     if (!reusing) {
-      // 代码致命 #3: reuse 托管目录已被外部删除时，先释放该已丢失路径占用的旧 retained 配额，避免误拦重建
+      // 代码致命 #3 + 重要-3: reuse 托管目录已被外部删除时，先释放该已丢失路径占用的旧 retained 配额并广播 WS，避免误拦重建
       if (task.sessionMode === 'reuse' && task.managedWorktreePath) {
         let oldDirExists = false;
         try { oldDirExists = (await fsp.stat(task.managedWorktreePath)).isDirectory(); } catch {}
         if (!oldDirExists) {
-          await markWorktreeRunsStatus(task.managedWorktreePath, 'auto_cleaned');
+          const updatedDtos = await markWorktreeRunsStatus(task.managedWorktreePath, 'auto_cleaned');
+          await broadcastUpdatedRuns(updatedDtos);
         }
       }
       const runsState = await readRunsState();
@@ -238,10 +239,22 @@ async function markWorktreeRunsStatus(wtPath, newStatus) {
   return updatedDtos;
 }
 
+async function broadcastUpdatedRuns(updatedDtos) {
+  if (!Array.isArray(updatedDtos) || updatedDtos.length === 0) return;
+  try {
+    const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
+    const summary = computeSummary(tasksState, runsState);
+    for (const dto of updatedDtos) {
+      broadcast({ type: 'automation:run-updated', run: dto, summary });
+    }
+    broadcast({ type: 'automation:summary', summary });
+  } catch {}
+}
+
 /**
  * PATCH 环境变更或 DELETE 任务时处置旧托管工作树（PLAN §5.2 N3 / A22）：
- * - 无改动（dirty === 0 && ahead === 0）：自动移除并将历史记录同路径 retained 全部标为 auto_cleaned；
- * - 有改动：保留目录并返回 retainedWorktreePath。
+ * - 无改动（dirty === 0 && ahead === 0）：自动移除并将历史记录同路径 retained 全部标为 auto_cleaned 且广播 WS；
+ * - 有改动或基线不可核验：严格保守保留目录并返回 retainedWorktreePath。
  */
 async function disposeManagedWorktreeOnChange(task) {
   const wtPath = task?.managedWorktreePath;
@@ -250,7 +263,8 @@ async function disposeManagedWorktreeOnChange(task) {
   let existsOnDisk = false;
   try { existsOnDisk = (await fsp.stat(wtPath)).isDirectory(); } catch {}
   if (!existsOnDisk) {
-    await markWorktreeRunsStatus(wtPath, 'auto_cleaned');
+    const updatedDtos = await markWorktreeRunsStatus(wtPath, 'auto_cleaned');
+    await broadcastUpdatedRuns(updatedDtos);
     return { retainedWorktreePath: null };
   }
 
@@ -265,33 +279,29 @@ async function disposeManagedWorktreeOnChange(task) {
       return { retainedWorktreePath: wtPath };
     }
 
-    // 定位最初基线 baseHead（该路径在 runs 中最早记录的合法 40hex baseHead，缺省回落主仓当前 HEAD）
-    const runsState = await readRunsState();
-    let baseHead = null;
-    for (let i = runsState.runs.length - 1; i >= 0; i -= 1) {
-      const r = runsState.runs[i];
-      if (r.worktree?.path && await sameWorktreePath(r.worktree.path, wtPath) && isValidCommitSha(r.worktree.baseHead)) {
-        baseHead = r.worktree.baseHead;
-        break;
+    // 重要-1: 定位最初基线 baseHead（优先任务自身持久化基线 → 历史最早同路径合法 baseHead → 主仓 HEAD）；
+    // 三者均无效时无法核验领先提交，严格保守保留，绝不回退 dirtyFiles 自动删目录。
+    let baseHead = isValidCommitSha(task.managedWorktreeBaseHead) ? task.managedWorktreeBaseHead : null;
+    if (!baseHead) {
+      const runsState = await readRunsState();
+      for (let i = runsState.runs.length - 1; i >= 0; i -= 1) {
+        const r = runsState.runs[i];
+        if (r.worktree?.path && await sameWorktreePath(r.worktree.path, wtPath) && isValidCommitSha(r.worktree.baseHead)) {
+          baseHead = r.worktree.baseHead;
+          break;
+        }
       }
     }
     if (!baseHead) {
       const ref = await verifyBaseRef(rootReal, 'HEAD', { timeoutMs: 5000 });
       if (ref.ok) baseHead = ref.sha;
     }
-
-    let dirtyCount = 0;
-    let aheadCount = 0;
-    if (isValidCommitSha(baseHead)) {
-      const diff = await inspectWorktreeChanges(rootReal, wtPath, baseHead, { timeoutMs: 10_000 });
-      dirtyCount = diff.dirtyFileCount;
-      aheadCount = diff.aheadCommitCount;
-    } else {
-      const files = await dirtyFiles(wtPath, { timeoutMs: 10_000 });
-      dirtyCount = files.filter((f) => !f.origin).length;
+    if (!isValidCommitSha(baseHead)) {
+      return { retainedWorktreePath: wtPath };
     }
 
-    if (dirtyCount === 0 && aheadCount === 0) {
+    const diff = await inspectWorktreeChanges(rootReal, wtPath, baseHead, { timeoutMs: 10_000 });
+    if (diff.dirtyFileCount === 0 && diff.aheadCommitCount === 0) {
       await removeManagedWorktree({
         cwd: rootReal,
         root: rootReal,
@@ -301,7 +311,8 @@ async function disposeManagedWorktreeOnChange(task) {
         allowedBranchPrefix: 'gui/auto-',
         timeoutMs: 15_000,
       });
-      await markWorktreeRunsStatus(wtPath, 'auto_cleaned');
+      const updatedDtos = await markWorktreeRunsStatus(wtPath, 'auto_cleaned');
+      await broadcastUpdatedRuns(updatedDtos);
       return { retainedWorktreePath: null };
     }
     return { retainedWorktreePath: wtPath };
@@ -360,6 +371,7 @@ router.post('/automations', async (req, res) => {
       lastSessionId: null,
       managedWorktreePath: null,
       managedWorktreeBranch: null,
+      managedWorktreeBaseHead: null,
       lastMissedSkippedAt: null,
       lastOverlapSkippedAt: null,
       createdAt: nowIso,
@@ -748,6 +760,7 @@ router.delete('/automations/runs/:runId/worktree', async (req, res) => {
         if (t.managedWorktreePath && await sameWorktreePath(t.managedWorktreePath, wtPath)) {
           t.managedWorktreePath = null;
           t.managedWorktreeBranch = null;
+          t.managedWorktreeBaseHead = null;
           changed = true;
         }
       }
@@ -841,7 +854,12 @@ router.patch('/automations/:id', async (req, res) => {
         ...cur,
         ...fields,
         nextRunAt,
-        ...(envChanged ? { lastSessionId: null, managedWorktreePath: null, managedWorktreeBranch: null } : {}),
+        ...(envChanged ? {
+          lastSessionId: null,
+          managedWorktreePath: null,
+          managedWorktreeBranch: null,
+          managedWorktreeBaseHead: null,
+        } : {}),
         updatedAt: nowIso,
       };
       state.tasks[idx] = nextTask;
@@ -902,22 +920,21 @@ router.delete('/automations/:id', async (req, res) => {
       markTaskDeleted(id);
     }
 
-    // 重新读取一次最新的 task 快照（防止运行刚刚写入 managedWorktreePath）
-    const latestState = await readTasksState();
-    const latestTask = latestState.tasks.find((t) => t.id === id) || existing;
-
-    let retainedWorktreePath = null;
-    if (latestTask.managedWorktreePath) {
-      const disposed = await disposeManagedWorktreeOnChange(latestTask);
-      retainedWorktreePath = disposed.retainedWorktreePath;
-    }
-
+    // 加固-5: 先在 mutateTasksState 内原子移除任务落盘，再处置旧托管工作树
+    let removedTask = null;
     const tasksState = await mutateTasksState((state) => {
       const idx = state.tasks.findIndex((t) => t.id === id);
       if (idx === -1) return { changed: false, result: structuredClone(state) };
+      removedTask = state.tasks[idx];
       state.tasks.splice(idx, 1);
       return { changed: true, result: structuredClone(state) };
     });
+
+    let retainedWorktreePath = null;
+    if (removedTask?.managedWorktreePath) {
+      const disposed = await disposeManagedWorktreeOnChange(removedTask);
+      retainedWorktreePath = disposed.retainedWorktreePath;
+    }
 
     await syncSchedulerTimers();
 

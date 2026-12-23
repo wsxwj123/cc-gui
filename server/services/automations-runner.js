@@ -422,6 +422,9 @@ async function settleRun(
             if (finalWorktree.status === 'retained') {
               t.managedWorktreePath = finalWorktree.path;
               t.managedWorktreeBranch = finalWorktree.branch;
+              if (isValidCommitSha(finalWorktree.baseHead)) {
+                t.managedWorktreeBaseHead = finalWorktree.baseHead;
+              }
             } else if (
               (finalWorktree.status === 'auto_cleaned' || finalWorktree.status === 'cleaned')
               && t.managedWorktreePath
@@ -429,6 +432,7 @@ async function settleRun(
             ) {
               t.managedWorktreePath = null;
               t.managedWorktreeBranch = null;
+              t.managedWorktreeBaseHead = null;
             }
           }
           t.updatedAt = finishedAt;
@@ -504,11 +508,14 @@ export function requestStop(runId, reason = 'user') {
 
 /**
  * 停机时同步中止全部活跃运行的定时器与 AbortController。
+ * 先置 settled=true 并 resolveSettle(null) 再 abort，阻断 runPipeline 微任务在退出前脏写 AUTO_CANCELLED_BY_USER。
  */
 export function abortAllActiveRunsForShutdown() {
   for (const ctx of activeRuns.values()) {
     if (ctx.timeoutTimer) { clearTimeout(ctx.timeoutTimer); ctx.timeoutTimer = null; }
     if (ctx.hardStopTimer) { clearTimeout(ctx.hardStopTimer); ctx.hardStopTimer = null; }
+    ctx.settled = true;
+    try { ctx.resolveSettle(null); } catch {}
     try { ctx.abortController.abort(); } catch {}
     if (ctx.pid) {
       try { deps.stopInternalTurn(ctx.pid, { hard: true, allTasks: true }); } catch {}
@@ -641,24 +648,47 @@ async function runPipeline(ctx) {
           try { resolvedWtPath = await fsp.realpath(task.managedWorktreePath); } catch {}
           wtPath = resolvedWtPath;
           wtBranch = listedEntry.branch || task.managedWorktreeBranch || null;
-          baseHead = isValidCommitSha(listedEntry.head) ? listedEntry.head : null;
+          // 重要-1: reuse 复用优先保持初始 baseHead（绝不用 listedEntry.head 覆盖导致领先提交归零）
+          baseHead = isValidCommitSha(task.managedWorktreeBaseHead) ? task.managedWorktreeBaseHead : null;
+          if (!baseHead) {
+            try {
+              const hist = await readRunsState();
+              for (let i = hist.runs.length - 1; i >= 0; i -= 1) {
+                const r = hist.runs[i];
+                if (r.worktree?.path && await sameWorktreePath(r.worktree.path, wtPath) && isValidCommitSha(r.worktree.baseHead)) {
+                  baseHead = r.worktree.baseHead;
+                  break;
+                }
+              }
+            } catch {}
+          }
           projectHash = (await deps.resolveProjectDirName(wtPath)).name;
         } else {
-          // 代码致命 #3: 原托管目录已丢失（或已被 prune/prunable），清理元数据并释放该丢失路径的 retained 配额，按当前 HEAD 重建
+          // 代码致命 #3 + 重要-3: 原托管目录已丢失，清理元数据、释放该丢失路径的 retained 配额并广播 WS，按当前 HEAD 重建
           sessionFallback = 'worktree_recreated';
           try { await deps.pruneWorktrees(rootReal, { signal, timeoutMs: 10_000 }); } catch {}
           const lostPath = task.managedWorktreePath;
+          const autoCleanedDtos = [];
           try {
             await deps.mutateRunsState(async (state) => {
               let changed = false;
               for (const r of state.runs) {
                 if (r.worktree?.status === 'retained' && r.worktree.path && await sameWorktreePath(r.worktree.path, lostPath)) {
                   r.worktree = { ...r.worktree, status: 'auto_cleaned' };
+                  autoCleanedDtos.push(toRunDto(r));
                   changed = true;
                 }
               }
               return { changed };
             });
+            if (autoCleanedDtos.length > 0) {
+              const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
+              const summary = makeSummaryBroadcastPayload(tasksState, runsState);
+              for (const dto of autoCleanedDtos) {
+                deps.broadcast({ type: 'automation:run-updated', run: dto, summary });
+              }
+              deps.broadcast({ type: 'automation:summary', summary });
+            }
           } catch {}
         }
       }

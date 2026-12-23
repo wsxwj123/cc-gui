@@ -636,6 +636,7 @@ export async function submitRun(taskSnapshot, { trigger = 'manual', scheduledFor
     runningTaskIds.delete(taskSnapshot.id);
     if (hasSlot) executingRunIds.delete(runId);
     entry.resolveLaunch();
+    if (hasSlot && !stopped) void drainQueue();
     throw err;
   }
 
@@ -663,6 +664,10 @@ export async function submitRun(taskSnapshot, { trigger = 'manual', scheduledFor
       entry,
       isTaskDeleted(taskSnapshot.id) ? '所属任务已删除，运行已取消' : '运行已被用户中止',
     );
+    try {
+      const [tasksState, runsState] = await Promise.all([readTasksState(), readRunsState()]);
+      summary = computeSummary(tasksState, runsState);
+    } catch {}
     return { run: finalDto || runDto, queued: false, summary };
   }
 
@@ -776,13 +781,37 @@ export async function cancelRun(runId) {
     throw new AutomationError(409, 'AUTO_RUN_NOT_RUNNING', '该运行已结束');
   }
 
-  // 孤儿 running 记录兜底收敛：先回写任务表、再落盘 Run 终态，紧接同步释放锁
+  // 孤儿 running 记录兜底收敛：在 mutateRunsState 内二次核验仍为 running 才落盘，仅无活跃同任务运行时才释放锁
   const finishedMs = deps.now();
   const startedMs = Date.parse(existing.startedAt) || finishedMs;
   const finishedAt = new Date(finishedMs).toISOString();
   let finalDto = null;
+  let alreadyTerminal = false;
+  let missingInStore = false;
   try {
-    if (!isTaskDeleted(existing.taskId)) {
+    const res = await mutateRunsState((state) => {
+      const idx = state.runs.findIndex((r) => r.id === runId);
+      if (idx === -1) return { changed: false, result: { missing: true } };
+      if (state.runs[idx].status !== 'running') {
+        return { changed: false, result: { alreadyTerminal: true } };
+      }
+      state.runs[idx] = {
+        ...state.runs[idx],
+        status: 'cancelled',
+        phase: 'done',
+        errorCode: 'AUTO_CANCELLED_BY_USER',
+        error: '运行已被用户中止',
+        finishedAt,
+        durationMs: Math.max(0, finishedMs - startedMs),
+        read: false,
+      };
+      return { changed: true, result: { dto: toRunDto(state.runs[idx]) } };
+    });
+    if (res?.missing) missingInStore = true;
+    else if (res?.alreadyTerminal) alreadyTerminal = true;
+    else finalDto = res?.dto || null;
+
+    if (finalDto && !isTaskDeleted(existing.taskId)) {
       await mutateTasksState((state) => {
         if (isTaskDeleted(existing.taskId)) return { changed: false };
         const t = state.tasks.find((x) => x.id === existing.taskId);
@@ -797,24 +826,17 @@ export async function cancelRun(runId) {
         return { changed: false };
       }).catch(() => {});
     }
-    finalDto = await mutateRunsState((state) => {
-      const idx = state.runs.findIndex((r) => r.id === runId);
-      if (idx === -1) return { changed: false, result: null };
-      state.runs[idx] = {
-        ...state.runs[idx],
-        status: 'cancelled',
-        phase: 'done',
-        errorCode: 'AUTO_CANCELLED_BY_USER',
-        error: '运行已被用户中止',
-        finishedAt,
-        durationMs: Math.max(0, finishedMs - startedMs),
-        read: false,
-      };
-      return { changed: true, result: toRunDto(state.runs[idx]) };
-    });
   } finally {
-    runningTaskIds.delete(existing.taskId);
     executingRunIds.delete(runId);
+    if (getRunningRunIdForTask(existing.taskId) === null) {
+      runningTaskIds.delete(existing.taskId);
+    }
+  }
+  if (missingInStore) {
+    throw new AutomationError(404, 'AUTO_RUN_NOT_FOUND', '运行记录不存在');
+  }
+  if (alreadyTerminal) {
+    throw new AutomationError(409, 'AUTO_RUN_NOT_RUNNING', '该运行已结束');
   }
   const [tasksState, runsAfter] = await Promise.all([readTasksState(), readRunsState()]);
   const summary = computeSummary(tasksState, runsAfter);

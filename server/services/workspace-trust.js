@@ -46,8 +46,11 @@ const MESSAGES = {
   NOT_TRUSTED: '此工作区未信任，需先确认信任后再使用。',
 };
 
-/** 路径比较键:macOS / Linux 原样,Windows 转小写(盘符、大小写不敏感)。 */
-export function trustKey(p, platform = process.platform) { return platform === 'win32' ? String(p).toLowerCase() : String(p); }
+/** 路径比较键:macOS / Linux 原样,Windows 剥离 \\?\ 长路径前缀并转小写(盘符、大小写不敏感)。 */
+export function trustKey(p, platform = process.platform) {
+  const s = String(p);
+  return platform === 'win32' ? stripWin32LongPrefix(s).toLowerCase() : s;
+}
 /** 命令行配置文件:$CLAUDE_CONFIG_DIR/.claude.json,没设时 ~/.claude.json。 */
 export function claudeConfigPath(env = process.env, home = os.homedir()) {
   const dir = env.CLAUDE_CONFIG_DIR;
@@ -201,10 +204,13 @@ export async function isWorkspaceTrusted(cwd, { platform = process.platform } = 
 }
 
 /** 同步版(只看本次运行已知的结果:缓存、快照、家目录本次运行),给起进程的统一入口兜底用;不起子命令。 */
-export function isTrustedSync(cwd, { platform = process.platform } = {}) {
+export function isTrustedSync(cwd, { platform = process.platform, realpathSyncFn = fs.realpathSync.native } = {}) {
   if (skipJudgment(cwd, platform)) return false; // 网络共享形态与非绝对路径:不取真实路径
   let directory;
-  try { directory = fs.realpathSync.native(String(cwd)); } catch { return false; }
+  try {
+    const raw = realpathSyncFn(String(cwd));
+    directory = platform === 'win32' ? stripWin32LongPrefix(raw) : raw;
+  } catch { return false; }
   const k = trustKey(directory, platform);
   if (trustedCache.has(k) || records.legacy.has(k) || sessionRun.has(k)) return true;
   const mainKey = managedWorktreeInternal.get(k);
@@ -238,7 +244,7 @@ export async function isManagedWorktreeTrustedForInternal({
     const s = String(p ?? '');
     if (!s) return '';
     return platform === 'win32'
-      ? path.win32.resolve(s.replace(/\//g, '\\')).toLowerCase()
+      ? path.win32.resolve(stripWin32LongPrefix(s).replace(/\//g, '\\')).toLowerCase()
       : path.posix.resolve(s.replace(/\\/g, '/'));
   };
   if (skipJudgment(mainCwd, platform) || skipJudgment(wtPath, platform)) {
@@ -325,7 +331,7 @@ export async function isManagedWorktreeTrustedForInternal({
     if (!t || t.prunable || typeof t.path !== 'string') continue;
     let entryNorm = norm(t.path);
     if (entryNorm !== normWtReal) {
-      try { entryNorm = norm(await realpathFn(t.path)); } catch {}
+      try { entryNorm = norm(cleanReal(await realpathFn(t.path))); } catch {}
     }
     if (entryNorm === normWtReal) {
       registered = true;

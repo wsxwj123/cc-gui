@@ -435,7 +435,7 @@ export function makePromptPreview(prompt) {
 }
 
 /**
- * Task 显式白名单 DTO 序列化：剥离 managedWorktreePath / managedWorktreeBranch，附加 scheduleText。
+ * Task 显式白名单 DTO 序列化：剥离 managedWorktreePath / managedWorktreeBranch / managedWorktreeBaseHead，附加 scheduleText。
  * includePrompt=false 用于 WS automation:task-changed 推送，仅携带 <= 120 字符 promptPreview。
  */
 export function toTaskDto(task, { includePrompt = true } = {}) {
