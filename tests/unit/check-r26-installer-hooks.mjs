@@ -90,4 +90,17 @@ const codeOf = (text) => text.split('\n').filter((l) => !l.trim().startsWith(';'
     `手工验证注释不该查 Get-Process '${conf.productName}'(该进程不存在,照做只会误判"已清干净")`);
 }
 
+// ⑥r289: 装后钩子必须刷新 Windows Explorer 图标缓存，且 build.rs 监听图标变更防 PE 资源缓存。
+{
+  const start = src.indexOf('!macro NSIS_HOOK_POSTINSTALL');
+  const end = src.indexOf('!macroend', start);
+  assert.ok(start > 0 && end > start, 'POSTINSTALL 宏定位失败');
+  const post = codeOf(src.slice(start, end));
+  assert.match(post, /System::Call\s+'shell32::SHChangeNotify\(i\s+0x08000000,\s*i\s+0,\s*i\s+0,\s*i\s+0\)'/,
+    '装后钩子应调用 SHChangeNotify(SHCNE_ASSOCCHANGED) 刷新 Windows 图标缓存');
+  const buildRs = readFileSync(new URL('../../src-tauri/build.rs', import.meta.url), 'utf8');
+  assert.ok(buildRs.includes('cargo:rerun-if-changed=icons/icon.ico'), 'build.rs 应监听 icons/icon.ico');
+  assert.ok(buildRs.includes('cargo:rerun-if-changed=icons/icon.icns'), 'build.rs 应监听 icons/icon.icns');
+}
+
 console.log('PASS check-r26-installer-hooks');
