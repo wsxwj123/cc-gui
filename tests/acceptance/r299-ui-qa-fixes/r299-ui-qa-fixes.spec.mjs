@@ -21,7 +21,7 @@ async function dismissOverlays(page) {
         clicked = true;
       }
     }
-    for (const label of ['已知晓', '关闭指引', '跳过']) {
+    for (const label of ['已知晓', '关闭指引', '跳过', '稍后']) {
       const btn = page.getByRole('button', { name: label }).first();
       if (await btn.isVisible().catch(() => false)) {
         await btn.click().catch(() => {});
@@ -199,6 +199,7 @@ test('T4 【复现-重要】6 分屏 288px 窄窗格下，输入框工具栏按�
   expect(overflowIcons, `288px 窄分屏输入框按钮内部 SVG 不得溢出按钮边框: ${JSON.stringify(overflowIcons)}`).toEqual([]);
 
   // 3) 横滚态下向右拖动第 1 条分屏分隔条 100px，第 1 屏宽度应确实增大
+  await dismissOverlays(page);
   const readPane0W = () => page.evaluate(() => {
     const p = document.querySelector('[data-testid="pane"][data-pane-index="0"]');
     return p ? Math.round(p.getBoundingClientRect().width) : 0;
