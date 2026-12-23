@@ -173,8 +173,9 @@ function normalizeLowerSlash(raw) {
   return normalizePlatformPath(raw, { caseInsensitive: true });
 }
 
-function expandMacAliases(normPath) {
+function expandMacAliases(normPath, platform = process.platform) {
   if (!normPath) return [];
+  if (platform !== 'darwin') return [normPath];
   const out = [normPath];
   const add = (p) => { if (p && !out.includes(p)) out.push(p); };
   const low = normPath.toLowerCase();
@@ -204,17 +205,17 @@ function sameAnchorPath(a, b, { platform = process.platform } = {}) {
   if (!na || !nb) return false;
   if (na === nb) return true;
   if (platform === 'darwin') {
-    return expandMacAliases(na).includes(nb);
+    return expandMacAliases(na, platform).includes(nb);
   }
   return false;
 }
 
-function extractRelativeSegments(targetPath, baseDir, { caseInsensitive = true } = {}) {
+function extractRelativeSegments(targetPath, baseDir, { caseInsensitive = true, platform = process.platform } = {}) {
   const tNorm = normalizePlatformPath(targetPath, { caseInsensitive });
   const bNorm = normalizePlatformPath(baseDir, { caseInsensitive });
   if (!tNorm || !bNorm) return null;
-  const tList = expandMacAliases(tNorm);
-  const bList = expandMacAliases(bNorm);
+  const tList = expandMacAliases(tNorm, platform);
+  const bList = expandMacAliases(bNorm, platform);
   for (const tc of tList) {
     for (const bc of bList) {
       if (isUnderDirWithBoundary(tc, bc)) {
@@ -232,10 +233,10 @@ const configDirRealCache = new Map();
 const runtimeRealCache = new Map();
 const MAX_HOME_REAL_CACHE = 32;
 
-function pushMacSystemAliases(out, raw, { caseInsensitive = true } = {}) {
+function pushMacSystemAliases(out, raw, { caseInsensitive = true, platform = process.platform } = {}) {
   const baseNorm = normalizePlatformPath(raw, { caseInsensitive });
   if (!baseNorm) return;
-  for (const cand of expandMacAliases(baseNorm)) {
+  for (const cand of expandMacAliases(baseNorm, platform)) {
     if (cand && !out.includes(cand)) out.push(cand);
   }
 }
@@ -280,36 +281,36 @@ export async function ensureHomeRealCached(homeOverride, configDirOverride = nul
   }
 }
 
-function resolveHomeCandidates(homeOverride, { caseInsensitive = true } = {}) {
+function resolveHomeCandidates(homeOverride, { caseInsensitive = true, platform = process.platform } = {}) {
   const home = typeof homeOverride === 'string' && homeOverride ? homeOverride : homedir();
   const out = [];
-  pushMacSystemAliases(out, home, { caseInsensitive });
+  pushMacSystemAliases(out, home, { caseInsensitive, platform });
   const cachedReal = homeRealCache.get(home);
-  if (cachedReal) pushMacSystemAliases(out, cachedReal, { caseInsensitive });
+  if (cachedReal) pushMacSystemAliases(out, cachedReal, { caseInsensitive, platform });
   return out;
 }
 
-function resolveConfigDirCandidates(homeOverride, configDirOverride = null, { caseInsensitive = true } = {}) {
+function resolveConfigDirCandidates(homeOverride, configDirOverride = null, { caseInsensitive = true, platform = process.platform } = {}) {
   const effHome = typeof homeOverride === 'string' && homeOverride ? homeOverride : homedir();
   const effConfigDir = resolveEffConfigDir(effHome, configDirOverride, homeOverride);
   const out = [];
-  pushMacSystemAliases(out, effConfigDir, { caseInsensitive });
+  pushMacSystemAliases(out, effConfigDir, { caseInsensitive, platform });
   const cachedReal = configDirRealCache.get(effConfigDir);
-  if (cachedReal) pushMacSystemAliases(out, cachedReal, { caseInsensitive });
+  if (cachedReal) pushMacSystemAliases(out, cachedReal, { caseInsensitive, platform });
   // 默认配置目录同时纳入 homeReal/.claude 形态
-  if (sameAnchorPath(effConfigDir, join(effHome, '.claude'))) {
+  if (sameAnchorPath(effConfigDir, join(effHome, '.claude'), { platform })) {
     const homeReal = homeRealCache.get(effHome);
-    if (homeReal) pushMacSystemAliases(out, join(homeReal, '.claude'), { caseInsensitive });
+    if (homeReal) pushMacSystemAliases(out, join(homeReal, '.claude'), { caseInsensitive, platform });
   }
   return out;
 }
 
-function resolveRuntimeDirCandidates() {
+function resolveRuntimeDirCandidates({ platform = process.platform } = {}) {
   const out = [];
   if (typeof RUNTIME_DIR === 'string' && RUNTIME_DIR) {
-    pushMacSystemAliases(out, RUNTIME_DIR);
+    pushMacSystemAliases(out, RUNTIME_DIR, { caseInsensitive: true, platform });
     const cachedReal = runtimeRealCache.get(RUNTIME_DIR);
-    if (cachedReal) pushMacSystemAliases(out, cachedReal);
+    if (cachedReal) pushMacSystemAliases(out, cachedReal, { caseInsensitive: true, platform });
   }
   return out;
 }
@@ -317,14 +318,14 @@ function resolveRuntimeDirCandidates() {
 /**
  * 判断路径是否落入配置目录（含默认 ~/.claude 与外部自定义 CLAUDE_CONFIG_DIR 及其 realpath）内（带目录分隔符边界）。
  */
-export function isUnderConfigDir(rawPath, { home, configDir, extraConfigDirReal = null } = {}) {
+export function isUnderConfigDir(rawPath, { home, configDir, extraConfigDirReal = null, platform = process.platform } = {}) {
   if (typeof rawPath !== 'string' || !rawPath) return false;
   const targetNorm = normalizeLowerSlash(rawPath);
   if (!targetNorm) return false;
-  const targetAliases = expandMacAliases(targetNorm);
-  const cfgCandidates = resolveConfigDirCandidates(home, configDir, { caseInsensitive: true });
+  const targetAliases = expandMacAliases(targetNorm, platform);
+  const cfgCandidates = resolveConfigDirCandidates(home, configDir, { caseInsensitive: true, platform });
   if (typeof extraConfigDirReal === 'string' && extraConfigDirReal) {
-    pushMacSystemAliases(cfgCandidates, extraConfigDirReal, { caseInsensitive: true });
+    pushMacSystemAliases(cfgCandidates, extraConfigDirReal, { caseInsensitive: true, platform });
   }
   for (const ta of targetAliases) {
     for (const cfg of cfgCandidates) {
@@ -425,6 +426,8 @@ export function isClaudePlanFilePath(rawPath, { home, configDir, platform = proc
   const trimmed = rawPath.trim();
   const { path: stripped, isUnsafeNetworkOrDevice } = stripLocalWinLongPrefix(trimmed);
   if (isUnsafeNetworkOrDevice || !stripped) return false;
+  // 非 Windows 平台禁止含反斜杠路径走 Win 风格归一化误识别（如 Linux 下 PLANS\a.md 或 a.md\）
+  if (platform !== 'win32' && stripped.includes('\\')) return false;
   if (hasUnsafeDotSegments(stripped) || hasWindowsReservedOrAds(stripped)) return false;
 
   const ci = platform !== 'linux';
@@ -438,7 +441,7 @@ export function isClaudePlanFilePath(rawPath, { home, configDir, platform = proc
     if (!p) return;
     const n = normalizePlatformPath(p, { caseInsensitive: ci });
     if (!n) return;
-    const list = platform === 'darwin' ? expandMacAliases(n) : [n];
+    const list = expandMacAliases(n, platform);
     for (const item of list) {
       if (!cfgBases.includes(item)) cfgBases.push(item);
     }
@@ -451,7 +454,7 @@ export function isClaudePlanFilePath(rawPath, { home, configDir, platform = proc
     if (cachedHomeReal) pushCfg(join(cachedHomeReal, '.claude'));
   }
 
-  const targetList = platform === 'darwin' ? expandMacAliases(targetNorm) : [targetNorm];
+  const targetList = expandMacAliases(targetNorm, platform);
   for (const cfgNorm of cfgBases) {
     const plansDirNorm = cfgNorm.endsWith('/') ? `${cfgNorm}plans` : `${cfgNorm}/plans`;
     const prefix = `${plansDirNorm}/`;
@@ -470,7 +473,7 @@ export function isClaudePlanFilePath(rawPath, { home, configDir, platform = proc
 /**
  * r306: 本会话新建落盘交付文件分类与分层项目元文件黑名单过滤。
  */
-export function classifyDeliverableFile(repPath, { workspaceCwd } = {}) {
+export function classifyDeliverableFile(repPath, { workspaceCwd, platform = process.platform } = {}) {
   const base = artifactBasename(repPath);
   // 全部 8 种后缀统一排除点开头隐藏文件名
   if (!base || base.startsWith('.')) return null;
@@ -485,7 +488,10 @@ export function classifyDeliverableFile(repPath, { workspaceCwd } = {}) {
     const stemLower = baseLower.slice(0, dotIdx);
     if (ANYWHERE_META_STEMS.has(stemLower)) return null;
     if (ROOT_ONLY_META_STEMS.has(stemLower) && workspaceCwd) {
-      const relSegs = extractRelativeSegments(repPath, workspaceCwd, { caseInsensitive: true });
+      const relSegs = extractRelativeSegments(repPath, workspaceCwd, {
+        caseInsensitive: platform !== 'linux',
+        platform,
+      });
       if (relSegs && relSegs.length === 1) return null;
     }
   }
@@ -495,27 +501,27 @@ export function classifyDeliverableFile(repPath, { workspaceCwd } = {}) {
 /**
  * r306: 工程维护目录与配置高危目录判定（结合 workspaceCwd 相对父目录段，避免误杀 .claude/worktrees/ 内合法交付文档）。
  */
-export function isInExcludedMaintenanceDir(repPath, { workspaceCwd, home, configDir } = {}) {
+export function isInExcludedMaintenanceDir(repPath, { workspaceCwd, home, configDir, platform = process.platform } = {}) {
   if (typeof repPath !== 'string' || !repPath) return true;
   const effHome = typeof home === 'string' && home ? home : homedir();
   const effConfigDir = resolveEffConfigDir(effHome, configDir, home);
   const targetNorm = normalizeLowerSlash(repPath);
   if (!targetNorm) return true;
-  const targetAliases = expandMacAliases(targetNorm);
+  const targetAliases = expandMacAliases(targetNorm, platform);
 
-  // 1. 命中 <effConfigDir>/、<home>/.claude/、<home>/.claude-gui/、.ssh/.gnupg/.aws/.config 高危配置根（带目录边界）
+  // 1. 黑名单根目录拦截：命中 <effConfigDir>/、<home>/.claude/、<home>/.claude-gui/、.ssh/.gnupg/.aws/.config 高危配置根（全平台大小写不敏感，带目录边界）
   const configRoots = [];
   const addRoot = (raw) => {
     const n = normalizeLowerSlash(raw);
     if (!n) return;
-    for (const a of expandMacAliases(n)) {
+    for (const a of expandMacAliases(n, platform)) {
       if (!configRoots.includes(a)) configRoots.push(a);
     }
   };
-  for (const cfg of resolveConfigDirCandidates(effHome, effConfigDir, { caseInsensitive: true })) {
+  for (const cfg of resolveConfigDirCandidates(effHome, effConfigDir, { caseInsensitive: true, platform })) {
     addRoot(cfg);
   }
-  for (const h of resolveHomeCandidates(effHome, { caseInsensitive: true })) {
+  for (const h of resolveHomeCandidates(effHome, { caseInsensitive: true, platform })) {
     const base = h.endsWith('/') ? h.slice(0, -1) : h;
     addRoot(`${base}/.claude`);
     addRoot(`${base}/.claude-gui`);
@@ -530,18 +536,19 @@ export function isInExcludedMaintenanceDir(repPath, { workspaceCwd, home, config
     }
   }
 
-  // 2. 相对工作区父目录段检查
+  // 2. 白名单前缀剥离（相对工作区父目录段检查：Linux 严格大小写敏感且不展开 /private 别名）
+  const allowCi = platform !== 'linux';
   if (typeof workspaceCwd === 'string' && workspaceCwd) {
-    const relSegs = extractRelativeSegments(repPath, workspaceCwd, { caseInsensitive: true });
+    const relSegs = extractRelativeSegments(repPath, workspaceCwd, { caseInsensitive: allowCi, platform });
     if (relSegs !== null) {
       const parentSegs = relSegs.slice(0, -1);
       return parentSegs.some((seg) => EXCLUDED_MAINTENANCE_DIRS.has(seg.toLowerCase()));
     }
   }
 
-  // 3. 相对 $HOME 父目录段检查
-  for (const h of resolveHomeCandidates(effHome, { caseInsensitive: true })) {
-    const relSegs = extractRelativeSegments(repPath, h, { caseInsensitive: true });
+  // 3. 白名单前缀剥离（相对 $HOME 父目录段检查：Linux 严格大小写敏感且不展开 /private 别名）
+  for (const h of resolveHomeCandidates(effHome, { caseInsensitive: allowCi, platform })) {
+    const relSegs = extractRelativeSegments(repPath, h, { caseInsensitive: allowCi, platform });
     if (relSegs !== null) {
       const parentSegs = relSegs.slice(0, -1);
       return parentSegs.some((seg) => EXCLUDED_MAINTENANCE_DIRS.has(seg.toLowerCase()));
@@ -1116,25 +1123,33 @@ async function computeSessionSig(mainFilePath, subDir, sessionId) {
 
 /**
  * r306: 非计划制品真实路径高危根拦截（堵死 worktree 软链指向 ~/.claude/ 或逃出 headCwd 的穿透）。
+ * - 黑名单根目录拦截：全平台大小写不敏感（带目录分隔符边界），非 darwin 不展开 /private 别名；
+ * - 白名单 headCwd 前缀剥离：Linux 严格大小写敏感且不展开 /private 别名。
  */
-function isForbiddenRealTargetForNonPlan(cleanPath, realTarget, { home, configDir, headCwd, headCwdReal } = {}) {
+export function isForbiddenRealTargetForNonPlan(cleanPath, realTarget, {
+  home,
+  configDir,
+  headCwd,
+  headCwdReal,
+  platform = process.platform,
+} = {}) {
   if (!realTarget) return false;
   const effHome = typeof home === 'string' && home ? home : homedir();
   const effConfigDir = resolveEffConfigDir(effHome, configDir, home);
   const targetNorm = normalizeLowerSlash(realTarget);
   if (!targetNorm) return true;
-  const targetAliases = expandMacAliases(targetNorm);
+  const targetAliases = expandMacAliases(targetNorm, platform);
 
   // 1. 家目录与配置高危根拦截（全平台大小写不敏感，带目录分隔符边界防 ~/.claude-other 误匹配）
   const forbiddenRoots = [];
   const addRoot = (raw) => {
     const n = normalizeLowerSlash(raw);
     if (!n) return;
-    for (const a of expandMacAliases(n)) {
+    for (const a of expandMacAliases(n, platform)) {
       if (!forbiddenRoots.includes(a)) forbiddenRoots.push(a);
     }
   };
-  for (const h of resolveHomeCandidates(effHome, { caseInsensitive: true })) {
+  for (const h of resolveHomeCandidates(effHome, { caseInsensitive: true, platform })) {
     const base = h.endsWith('/') ? h.slice(0, -1) : h;
     addRoot(`${base}/.claude`);
     addRoot(`${base}/.claude-gui`);
@@ -1143,7 +1158,7 @@ function isForbiddenRealTargetForNonPlan(cleanPath, realTarget, { home, configDi
     addRoot(`${base}/.aws`);
     addRoot(`${base}/.config`);
   }
-  for (const cfg of resolveConfigDirCandidates(effHome, effConfigDir, { caseInsensitive: true })) {
+  for (const cfg of resolveConfigDirCandidates(effHome, effConfigDir, { caseInsensitive: true, platform })) {
     addRoot(cfg);
   }
   for (const ta of targetAliases) {
@@ -1157,9 +1172,10 @@ function isForbiddenRealTargetForNonPlan(cleanPath, realTarget, { home, configDi
   if (typeof headCwd === 'string' && headCwd) cwdBases.push(headCwd);
   if (typeof headCwdReal === 'string' && headCwdReal && headCwdReal !== headCwd) cwdBases.push(headCwdReal);
 
+  const allowCi = platform !== 'linux';
   let relSegsInCwd = null;
   for (const base of cwdBases) {
-    const segs = extractRelativeSegments(realTarget, base, { caseInsensitive: true });
+    const segs = extractRelativeSegments(realTarget, base, { caseInsensitive: allowCi, platform });
     if (segs !== null) {
       relSegsInCwd = segs;
       break;
@@ -1337,7 +1353,8 @@ async function resolveCwdRealCached(cwd, cacheMap) {
   return real;
 }
 
-function pickWorkspaceCwd(repPath, events, headCwd) {
+function pickWorkspaceCwd(repPath, events, headCwd, { platform = process.platform } = {}) {
+  const allowCi = platform !== 'linux';
   let bestCwd = null;
   let bestLen = -1;
   let firstWriteCwd = null;
@@ -1345,8 +1362,8 @@ function pickWorkspaceCwd(repPath, events, headCwd) {
     const cwd = typeof ev.cwd === 'string' && ev.cwd ? ev.cwd : null;
     if (!cwd) continue;
     if (ev.kind === 'write' && !firstWriteCwd) firstWriteCwd = cwd;
-    if (extractRelativeSegments(repPath, cwd, { caseInsensitive: true }) !== null) {
-      const norm = normalizeLowerSlash(cwd);
+    if (extractRelativeSegments(repPath, cwd, { caseInsensitive: allowCi, platform }) !== null) {
+      const norm = normalizePlatformPath(cwd, { caseInsensitive: allowCi });
       const len = norm ? norm.length : 0;
       if (len > bestLen) {
         bestLen = len;
@@ -2691,9 +2708,15 @@ async function resolveTier2ForArtifact(artifact, { sessionKey, home, projectsDir
 
   let st;
   try {
-    st = await stat(targetReal);
-  } catch {
+    st = await lstat(targetReal);
+  } catch (err) {
+    if (err?.code === 'ELOOP' || err?.code === 'EACCES' || err?.code === 'EPERM') {
+      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品路径受安全策略保护，禁止访问');
+    }
     return new Map();
+  }
+  if (st.isSymbolicLink()) {
+    throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '检测到符号链接目标，已拒绝读取');
   }
   if (!st.isFile()) return new Map();
   const diskSig = `${st.mtimeMs}:${st.size}`;

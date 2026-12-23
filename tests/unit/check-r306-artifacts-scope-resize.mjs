@@ -62,6 +62,7 @@ const {
   getSessionArtifactDiff,
   getSessionArtifactVersion,
   isClaudePlanFilePath,
+  isForbiddenRealTargetForNonPlan,
   isInExcludedMaintenanceDir,
   isUnderConfigDir,
   listSessionArtifacts,
@@ -85,11 +86,37 @@ const EXT_WT_PROJ_DIR = path.join(CUSTOM_CFG, 'projects', WT_HASH);
 fs.mkdirSync(EXT_WT_PROJ_DIR, { recursive: true });
 fs.writeFileSync(path.join(EXT_WT_PROJ_DIR, '.cgui-meta.json'), JSON.stringify({ cwd: WORKTREE, addedAt: Date.now() }));
 
-// 隔离 HTTP 服务（默认 configDir 与自定义 configDir 双路由）
+// 隔离 HTTP 服务（默认 configDir、自定义 configDir 与实时 realpath 故障注入路由）
+const makeRealpathFault = (code) => async (p) => {
+  if (p === CUSTOM_CFG) {
+    throw Object.assign(new Error(`injected ${code}`), { code });
+  }
+  return fs.promises.realpath(p);
+};
 const app = express();
 app.use(express.json({ limit: '5mb' }));
 app.use('/api', createArtifactsRouter({ getHome: () => HOME }));
 app.use('/api-custom', createArtifactsRouter({ getHome: () => HOME, getConfigDir: () => CUSTOM_CFG }));
+app.use('/api-cfg-timeout', createArtifactsRouter({
+  getHome: () => HOME,
+  getConfigDir: () => CUSTOM_CFG,
+  realpathOf: () => new Promise(() => {}),
+  realpathTimeoutMs: 50,
+}));
+app.use('/api-cfg-eacces', createArtifactsRouter({
+  getHome: () => HOME,
+  getConfigDir: () => CUSTOM_CFG,
+  realpathOf: makeRealpathFault('EACCES'),
+}));
+app.use('/api-cfg-eloop', createArtifactsRouter({
+  getHome: () => HOME,
+  getConfigDir: () => CUSTOM_CFG,
+  realpathOf: makeRealpathFault('ELOOP'),
+}));
+app.use('/api-cfg-missing', createArtifactsRouter({
+  getHome: () => HOME,
+  getConfigDir: () => path.join(TMP, 'nonexistent-custom-cfg'),
+}));
 app.use('/api', artifactsBodyErrorHandler);
 app.use('/api-custom', artifactsBodyErrorHandler);
 
@@ -385,7 +412,7 @@ await check('外部 CLAUDE_CONFIG_DIR：放行 <customCfg>/plans/*.md，拦截�
   }
 });
 
-await check('Linux 大小写敏感边界 vs macOS/Windows 跨平台规则（isClaudePlanFilePath）', async () => {
+await check('Linux 大小写敏感边界 vs macOS/Windows 跨平台规则（isClaudePlanFilePath + 非 Win 拒反斜杠）', async () => {
   const linuxOpts = { home: '/home/alice', configDir: '/home/alice/.claude', platform: 'linux' };
   assert.equal(isClaudePlanFilePath('/home/alice/.claude/plans/impl.md', linuxOpts), true);
   assert.equal(isClaudePlanFilePath('/home/alice/.claude/plans/Impl.MDX', linuxOpts), true, '后缀大小写不敏感');
@@ -396,10 +423,89 @@ await check('Linux 大小写敏感边界 vs macOS/Windows 跨平台规则（isCl
   assert.equal(isClaudePlanFilePath('/home/alice/.claude/plans/.hidden.md', linuxOpts), false, '排除隐藏点文件');
   assert.equal(isClaudePlanFilePath('/home/alice/.claude/plans/../CLAUDE.md', linuxOpts), false, '拒绝 .. 段');
   assert.equal(isClaudePlanFilePath('/home/alice/.claude/plans/note.txt', linuxOpts), false, '仅 .md / .mdx');
+  // 审计建议 #1：非 Windows 平台禁止含反斜杠路径走 Win 风格归一化误识别
+  assert.equal(isClaudePlanFilePath('/home/alice/.claude/PLANS\\impl.md', linuxOpts), false, 'Linux 拒绝反斜杠路径');
+  assert.equal(isClaudePlanFilePath('/home/alice/.claude/plans\\impl.md', linuxOpts), false, 'Linux 拒绝反斜杠路径');
+  assert.equal(isClaudePlanFilePath('/home/alice/.claude/plans/impl.md\\', linuxOpts), false, 'Linux 拒绝尾部反斜杠');
+  assert.equal(isClaudePlanFilePath('/Users/alice/.claude/plans\\impl.md', { home: '/Users/alice', configDir: '/Users/alice/.claude', platform: 'darwin' }), false, 'macOS 同样拒绝反斜杠');
 
   const winOpts = { home: 'C:\\Users\\Alice', configDir: 'C:\\Users\\Alice\\.claude', platform: 'win32' };
   assert.equal(isClaudePlanFilePath('\\\\?\\C:\\Users\\Alice\\.claude\\PLANS\\plan.md', winOpts), true);
   assert.equal(isClaudePlanFilePath('c:/users/alice/.claude/plans/sub/plan.md', winOpts), false);
+});
+
+await check('安全审计 R1 #1: Linux 平台 headCwd 白名单剥离严格大小写敏感且禁 /private 别名展开', async () => {
+  const linuxWt = '/home/u/repo/.claude/worktrees/feat-a';
+  // Linux 下同大小写 worktree 合法交付文件放行
+  assert.equal(
+    isForbiddenRealTargetForNonPlan(
+      `${linuxWt}/docs/ok.md`,
+      `${linuxWt}/docs/ok.md`,
+      { home: '/home/u', configDir: '/home/u/.claude', headCwd: linuxWt, headCwdReal: linuxWt, platform: 'linux' },
+    ),
+    false,
+    'Linux 同大小写 worktree 内正常文档应放行',
+  );
+  // Linux 下大小写不同目录 /home/u/REPO/.claude/worktrees/feat-a/secret.md 不得被白名单剥离，必须判 403
+  assert.equal(
+    isForbiddenRealTargetForNonPlan(
+      `${linuxWt}/docs/leak.md`,
+      '/home/u/REPO/.claude/worktrees/feat-a/secret.md',
+      { home: '/home/u', configDir: '/home/u/.claude', headCwd: linuxWt, headCwdReal: linuxWt, platform: 'linux' },
+    ),
+    true,
+    'Linux 大小写错位 worktree 软链目标必须拦截为 forbidden',
+  );
+  // Linux 下 /private/tmp/... 不得被当作 /tmp/... 的 macOS 别名白名单剥离，必须判 403
+  const tmpWt = '/tmp/repo/.claude/worktrees/feat-a';
+  assert.equal(
+    isForbiddenRealTargetForNonPlan(
+      `${tmpWt}/docs/leak.md`,
+      '/private/tmp/repo/.claude/worktrees/feat-a/secret.md',
+      { home: '/home/u', configDir: '/home/u/.claude', headCwd: tmpWt, headCwdReal: tmpWt, platform: 'linux' },
+    ),
+    true,
+    'Linux 严禁将 /private/tmp 当作 /tmp 别名放行',
+  );
+  // 对比 macOS (darwin) 下 /private/tmp 与 /tmp 合法别名放行
+  assert.equal(
+    isForbiddenRealTargetForNonPlan(
+      `${tmpWt}/docs/ok.md`,
+      '/private/tmp/repo/.claude/worktrees/feat-a/docs/ok.md',
+      { home: '/Users/u', configDir: '/Users/u/.claude', headCwd: tmpWt, headCwdReal: tmpWt, platform: 'darwin' },
+    ),
+    false,
+    'macOS /tmp 与 /private/tmp 合法别名仍放行',
+  );
+  // 黑名单高危根拦截在 Linux 下仍保持大小写不敏感
+  assert.equal(
+    isForbiddenRealTargetForNonPlan(
+      `${linuxWt}/docs/leak2.md`,
+      '/home/u/.CLAUDE/secret.md',
+      { home: '/home/u', configDir: '/home/u/.claude', headCwd: linuxWt, headCwdReal: linuxWt, platform: 'linux' },
+    ),
+    true,
+    '黑名单高危根全平台大小写不敏感拦截',
+  );
+  // 维护目录白名单剥离在 Linux 下同样拒绝大小写错位与 /private 别名
+  assert.equal(
+    isInExcludedMaintenanceDir('/home/u/REPO/.claude/worktrees/feat-a/docs/a.md', {
+      workspaceCwd: linuxWt,
+      home: '/home/u',
+      configDir: '/home/u/.claude',
+      platform: 'linux',
+    }),
+    true,
+  );
+  assert.equal(
+    isInExcludedMaintenanceDir('/private/tmp/repo/.claude/worktrees/feat-a/docs/a.md', {
+      workspaceCwd: tmpWt,
+      home: '/home/u',
+      configDir: '/home/u/.claude',
+      platform: 'linux',
+    }),
+    true,
+  );
 });
 
 // ── 3. 元文件分层规则、维护目录（含 Windows）与导出禁覆写自定义 configDir ───────
@@ -483,6 +589,30 @@ await check('POST /api/artifacts/export 禁覆写 ~/.claude/plans/ 与外部自�
   assert.equal(fs.readFileSync(path.join(CUSTOM_CFG_SIBLING, 'ok.md'), 'utf8'), '# Sibling OK');
 });
 
+await check('安全审计 R1 #2: POST /api/artifacts/export 自定义 configDir 实时 realpath 超时 504 与 EACCES/ELOOP fail-closed 403', async () => {
+  const safeTarget = path.join(CUSTOM_CFG_SIBLING, 'audit-export.md');
+
+  const rTimeout = await call('POST', '/api-cfg-timeout/artifacts/export', { content: '# hi', targetPath: safeTarget });
+  assert.equal(rTimeout.status, 504, rTimeout.text);
+  assert.equal(rTimeout.body?.code, 'ARTIFACT_EXPORT_TIMEOUT');
+  assert.equal(rTimeout.text.includes(TMP), false, '504 响应不得泄露路径');
+
+  const rEacces = await call('POST', '/api-cfg-eacces/artifacts/export', { content: '# hi', targetPath: safeTarget });
+  assert.equal(rEacces.status, 403, rEacces.text);
+  assert.equal(rEacces.body?.code, 'ARTIFACT_EXPORT_FORBIDDEN');
+  assert.equal(rEacces.text.includes(TMP), false, 'EACCES 403 不得泄露路径');
+
+  const rEloop = await call('POST', '/api-cfg-eloop/artifacts/export', { content: '# hi', targetPath: safeTarget });
+  assert.equal(rEloop.status, 403, rEloop.text);
+  assert.equal(rEloop.body?.code, 'ARTIFACT_EXPORT_FORBIDDEN');
+  assert.equal(rEloop.text.includes(TMP), false, 'ELOOP 403 不得泄露路径');
+
+  // 仅当自定义 configDir 真实不存在（ENOENT）时放行其他合法目录导出
+  const rMissingCfg = await call('POST', '/api-cfg-missing/artifacts/export', { content: '# ok', targetPath: safeTarget });
+  assert.equal(rMissingCfg.status, 200, rMissingCfg.text);
+  assert.equal(fs.readFileSync(safeTarget, 'utf8'), '# ok');
+});
+
 // ── 4. 零同步 FS 与前端 4 处拖拽契约静态审计 ─────────────────────────────────────
 console.log('[4. 零同步 FS + 前端 4 处拖拽与 useResizable 契约审计]');
 
@@ -501,6 +631,7 @@ await check('后端 session-artifacts.js 与 routes/artifacts.js 零同步 *Sync
   assert.match(saSrc, /async function readArtifactFileNoFollowCapped\(/);
   assert.match(saSrc, /fsConstants\.O_NOFOLLOW/);
   assert.match(saSrc, /await fh\.stat\(\)/);
+  assert.match(saSrc, /st = await lstat\(targetReal\);[\s\S]*if \(st\.isSymbolicLink\(\)\)/, '层 2 diskSig 必须使用 lstat 并拦截符号链');
   assert.equal(/\bincludeCode\b/.test(saSrc), false, 'session-artifacts.js 已彻底移除 includeCode');
   assert.equal(/\bcodeArtifactCount\b/.test(saSrc), false, 'session-artifacts.js 已彻底移除 codeArtifactCount');
 });
@@ -550,9 +681,10 @@ await check('前端 3 项筛选、计划文件隐藏文件树、4 处分隔条�
   assert.match(panelSrc, /data-cgui-resizing[\s\S]*scheduleRecomputeOffsets/);
   assert.match(panelSrc, /addEventListener\('cgui:resize-end',\s*onResizeEnd\)/);
 
-  // useResizable 四元组、零位移保护、resetSize、testId/ariaLabel
+  // useResizable 四元组、零位移保护、先写最终 DOM 再派发 cgui:resize-end、resetSize、testId/ariaLabel
   assert.match(resizableSrc, /return \[size, onMouseDown, resetSize, isDragging\]/);
-  assert.match(resizableSrc, /if \(!moved && latest === startSize\) return;/);
+  assert.match(resizableSrc, /if \(!moved && latest === startSize\)/);
+  assert.match(resizableSrc, /if \(el\) el\.style\[prop\] = `\$\{latest\}px`;\s*\n\s*cleanup\(false\);/);
   assert.match(resizableSrc, /data-testid=\{testId\}/);
   assert.match(resizableSrc, /aria-label=\{ariaLabel\}/);
 

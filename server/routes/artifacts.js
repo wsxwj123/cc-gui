@@ -248,10 +248,26 @@ export function createArtifactsRouter({
     const home = getHome();
     const configDir = resolveConfigDir(home);
     await ensureHomeRealCached(home, configDir);
-    const liveCfgOutcome = configDir && isAbsolute(configDir)
-      ? await realpathOutcome(configDir, { timeoutMs: PATH_GATE_TIMEOUT_MS, realpathOf: realpathPromise, stuckKind: 'probe' })
-      : { real: null };
-    const extraConfigDirReal = liveCfgOutcome?.real || null;
+    let extraConfigDirReal = null;
+    if (configDir && isAbsolute(configDir)) {
+      const liveCfgOutcome = await realpathOutcome(configDir, {
+        timeoutMs: realpathTimeoutMs,
+        realpathOf,
+        stuckKind: 'gate',
+      });
+      if (liveCfgOutcome.timedOut) {
+        return res.status(504).json({ ok: false, code: 'ARTIFACT_EXPORT_TIMEOUT', error: '解析配置目录超时，请稍后重试' });
+      }
+      if (liveCfgOutcome.real) {
+        extraConfigDirReal = liveCfgOutcome.real;
+      } else if (
+        liveCfgOutcome.error
+        && liveCfgOutcome.error.code !== 'ENOENT'
+        && liveCfgOutcome.error.code !== 'ENOTDIR'
+      ) {
+        return res.status(403).json({ ok: false, code: 'ARTIFACT_EXPORT_FORBIDDEN', error: '配置目录状态异常，已拒绝导出' });
+      }
+    }
     const hasTargetPath = typeof targetPath === 'string' && targetPath.length > 0;
     let finalTarget;
     let finalRealTarget;

@@ -128,10 +128,14 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
     const onUp = () => {
       if (finished) return;
       finished = true;
-      cleanup(false);
-      // 零位移松手（误单击 / 双击首击）：不覆盖已有持久化偏好
-      if (!moved && latest === startSize) return;
+      // 零位移松手（误单击 / 双击首击）：不覆盖已有持久化偏好，仅清理并派发 resize-end
+      if (!moved && latest === startSize) {
+        cleanup(false);
+        return;
+      }
+      // 先同步写回最终 DOM 尺寸，再清理并派发 cgui:resize-end，确保同步监听器读到最新布局
       if (el) el.style[prop] = `${latest}px`;
+      cleanup(false);
       sizeRef.current = latest;
       setSize(latest);
       if (storageKey) {
