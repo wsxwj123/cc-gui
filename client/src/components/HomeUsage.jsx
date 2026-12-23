@@ -27,7 +27,7 @@ let lastStatsCache = null;   // { data, at } —— 带时间戳;太旧时静默
 const SNAKE_LEN = 8;              // 蛇身段数(头 + 7 节尾)
 const SNAKE_PITCH = CELL + CELL_GAP;
 const LEVEL_CLASS = ['bg-canvas-deep', 'bg-accent/25', 'bg-accent/45', 'bg-accent/70', 'bg-accent'];   // 随主题 accent 走
-const ROW_LABELS = ['一', '', '三', '', '五', '', ''];
+const ROW_LABELS = ['一', '', '三', '', '五', '', '七'];
 const GRID_STYLE = { display: 'grid', gridTemplateRows: `repeat(7, ${CELL}px)`, gridAutoFlow: 'column', gridAutoColumns: `${CELL}px`, gap: `${CELL_GAP}px` };
 const LABEL_STYLE = { display: 'grid', gridTemplateRows: `repeat(7, ${CELL}px)`, gap: `${CELL_GAP}px`, width: 18 };
 
