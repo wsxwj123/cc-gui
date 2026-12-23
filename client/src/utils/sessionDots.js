@@ -22,10 +22,14 @@ export function resolveSessionDot({ waiting, running, completedUnread } = {}) {
 export function createCompletionTracker(onChange) {
   const prevRunning = new Map();
   const unread = new Set();
+  const projectBySession = new Map();
   const emit = () => { try { onChange?.(); } catch {} };
   return {
-    observe(sessionId, running, isSelected) {
+    observe(sessionId, running, isSelected, projectHash) {
       if (!sessionId) return;
+      if (typeof projectHash === 'string' && projectHash) {
+        projectBySession.set(sessionId, projectHash);
+      }
       const prev = prevRunning.get(sessionId);
       prevRunning.set(sessionId, !!running);
       if (running || isSelected) {
@@ -38,11 +42,34 @@ export function createCompletionTracker(onChange) {
         emit();
       }
     },
+    rememberProject(sessionId, projectHash) {
+      if (!sessionId || typeof projectHash !== 'string' || !projectHash) return;
+      const prev = projectBySession.get(sessionId);
+      projectBySession.set(sessionId, projectHash);
+      if (prev !== projectHash && unread.has(sessionId)) emit();
+    },
+    markCompletedUnread(sessionId, projectHash) {
+      if (!sessionId) return;
+      if (typeof projectHash === 'string' && projectHash) {
+        projectBySession.set(sessionId, projectHash);
+      }
+      prevRunning.set(sessionId, false);
+      if (!unread.has(sessionId)) {
+        unread.add(sessionId);
+        emit();
+      }
+    },
     has: (sessionId) => unread.has(sessionId),
+    getProjectHash: (sessionId) => projectBySession.get(sessionId) || null,
+    getUnreadSessionEntries: () => [...unread].map((sessionId) => ({
+      sessionId,
+      projectHash: projectBySession.get(sessionId) || null,
+    })),
     /** 会话从库中移除(删除/清理)时的清理钩。 */
     forget(sessionId) {
       const had = unread.delete(sessionId);
       prevRunning.delete(sessionId);
+      projectBySession.delete(sessionId);
       if (had) emit();
     },
     _size: () => unread.size,

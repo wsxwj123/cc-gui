@@ -2226,13 +2226,22 @@ const RUNNING_DONE_WINDOW_MS = 30 * 60 * 1000;
 // 等待用户(琥珀) > 运行中(accent 点阵追逐) > 完成未读(绿,边沿触发) > 空闲(无点);
 // 槽恒定宽占位,标题起点全列对齐。状态语义由 sessionDots.js 数据层仲裁;
 // aria 用 sr-only 文本补给屏幕阅读器。项目行 StatusDot 本次不动(待统一)。
-export function SessionRowStatus({ sessionId, running, isSelected }) {
+export function SessionRowStatus({ sessionId, running, isSelected, projectHash }) {
   // 等待用户 = 本会话存在 pendingPermissions 卡(权限/计划审查/AskUserQuestion 同池)
   const waiting = useStore((s) => s.pendingPermissions.some((p) => p.sessionId === sessionId));
   useSyncExternalStore(subscribeDots, getDotsVersion, getDotsVersion);
   useEffect(() => {
+    if (!sessionId) return;
+    let hash = projectHash;
+    if (!hash) {
+      const st = useStore.getState();
+      hash = st.pinnedSessionMeta?.[sessionId]?.projectHash
+        || findLoadedSession(st, sessionId)?.projectHash
+        || (st.paneSessions || []).find((p) => p?.sessionId === sessionId)?.projectHash;
+    }
+    if (hash) completionTracker.rememberProject(sessionId, hash);
     completionTracker.observe(sessionId, !!running, !!isSelected);
-  }, [sessionId, running, isSelected]);
+  }, [sessionId, running, isSelected, projectHash]);
   const kind = resolveSessionDot({ waiting, running: !!running, completedUnread: !!sessionId && completionTracker.has(sessionId) });
   // r11-p3-2b(dsh 实拍):单一窄固定槽恒渲染(10px + row gap-1.5 = 16px 列),
   // 有无标记全部行标题同一左缘;无标记时槽内为空。
@@ -2319,7 +2328,7 @@ export function DeleteButton({ onConfirm, onArmedChange }) {
 // r13-p2-1:memo 化 —— 侧栏一次刷新会重渲全部会话行(展开多组时上百个),流式期间
 // 持续发生 = 按钮迟滞与点击丢失。props 全是 primitive + 身份稳定的 session/回调
 // (回调由 UnifiedSidebar 经 ref 绑定成跨渲染稳定身份,否则 memo 恒失效)。
-export const SessionItem = React.memo(function SessionItem({ session, isSelected, onSelect, onFork, onArchive, onDelete, forking, running, pinned, onTogglePin, selMode = false, checked = false, onToggleSelect = null }) {
+export const SessionItem = React.memo(function SessionItem({ session, isSelected, onSelect, onFork, onArchive, onDelete, forking, running, pinned, onTogglePin, selMode = false, checked = false, onToggleSelect = null, projectLabel = '' }) {
   const [expanded, setExpanded] = useState(false);
   const customTitle = useStore((s) => s.customTitles[session.sessionId]);
   const autoTitle = useStore((s) => s.autoTitles[session.sessionId]);
@@ -2334,6 +2343,11 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
   const [draft, setDraft] = useState('');
   const [menuOpen, setMenuOpen] = useState(false); // r11-p3-3:⋯ 菜单(开着时操作钮保持可见)
   useEffect(() => { if (selMode) setRenaming(false); }, [selMode]);
+  useEffect(() => {
+    if (session.sessionId && session.projectHash) {
+      completionTracker.rememberProject?.(session.sessionId, session.projectHash);
+    }
+  }, [session.sessionId, session.projectHash]);
   const menuBtnRef = useRef(null);
   const rowRef = useRef(null); // r13-p2-2:⋯ 菜单顶对齐用(菜单顶缘与本行顶缘齐平)
   const hasSubagents = session.subagents?.length > 0;
@@ -2374,9 +2388,11 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
           tabIndex={0}
           data-cgui="session-row"
           aria-pressed={selMode ? checked : undefined}
+          aria-checked={selMode ? checked : undefined}
           onClick={() => (selMode ? onToggleSelect?.(session) : onSelect(session))}
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (selMode) onToggleSelect?.(session); else onSelect(session); } }}
           title={sessionRowTooltip({
+            projectName: projectLabel,
             model: pinModel || session.model,
             messageCount: session.messageCount,
             subagentCount: session.subagents?.length,
@@ -2409,6 +2425,11 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
           <span className="text-[13px] text-ink-soft truncate font-body min-w-0">
             {resolveSessionTitle(session, customTitle, autoTitle) || '(空会话)'}
           </span>
+          {projectLabel && (
+            <span className="text-[10.5px] text-ink-faint truncate max-w-[38%] shrink-0 font-body" title={projectLabel}>
+              {projectLabel}
+            </span>
+          )}
           {pinned && <Pin size={9} className="text-accent fill-accent shrink-0" />}
           {xsUnread > 0 && (
             <span className="ml-auto shrink-0 flex items-center" title={`${xsUnread} 条跨会话消息待处理`}>
@@ -2442,13 +2463,14 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
           {/* act:可测锚用的功能名(INTERFACE §9.3)。label 会随状态翻转(置顶↔取消置顶、
               归档↔取消归档),照文字定位必红,故按功能命名。 */}
           {[
-            { act: 'pin', icon: <Pin size={12} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />, label: pinned ? '取消置顶' : '置顶到列表最前', disabled: isDraft, run: () => onTogglePin?.(session.sessionId) },
+            { act: 'pin', icon: <Pin size={12} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />, label: pinned ? '取消置顶' : '置顶到列表最前', disabled: isDraft, run: () => onTogglePin?.(session) },
             { act: 'rename', icon: <Pencil size={12} className="text-ink-faint" />, label: '重命名', disabled: isDraft, run: () => startRename() },
             { act: 'fork', icon: <GitBranch size={12} className={forking ? 'text-accent animate-spin' : 'text-ink-faint'} />, label: '分支会话', disabled: forking, run: () => onFork(session) },
             { act: 'archive', icon: isArchived ? <ArchiveRestore size={12} className="text-accent" /> : <Archive size={12} className="text-ink-faint" />, label: isArchived ? '取消归档' : '收纳到归档页', run: () => onArchive(session) },
           ].map((it) => (
             <button
               key={it.label}
+              role="menuitem"
               data-testid={`session-actions-${it.act}`}
               disabled={it.disabled}
               onClick={(e) => { e.stopPropagation(); setMenuOpen(false); it.run(); }}
@@ -2458,6 +2480,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
             </button>
           ))}
           <button
+            role="menuitem"
             data-testid="session-actions-delete"
             onClick={async (e) => {
               e.stopPropagation();

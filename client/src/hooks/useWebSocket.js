@@ -10,6 +10,7 @@ import { syncMediaLyricsEnabled, getMediaLyricsPrefSeq } from '../utils/mediaBri
 import { handleXsWsEvent } from '../utils/xsession.js';
 import { useAutomationStore } from '../stores/automationStore.js';
 import { setCuGrantToken, loadCuGrantTokenFromTauri, refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
+import { completionTracker } from '../utils/sessionDots.js';
 
 // r194:回合完成浮条。会话名与侧栏同一口径:会话对象按编号到已加载的会话列表里找(所在工作区那一组优先,
 // 见 utils/sessionTitle.js 的 findLoadedSession)。原来只在当前选中工作区的旧槽 st.sessions 里找,
@@ -283,6 +284,8 @@ export function useWebSocket() {
         if (hadConnected) {
           window.dispatchEvent(new CustomEvent('cgui:ws-reconnected'));
           void useAutomationStore.getState().reconcileOnReconnect();
+          void useStore.getState().hydratePinned?.({ includeMeta: true });
+          void useStore.getState().hydrateSidebarView?.();
         }
         hadConnected = true;
       };
@@ -401,10 +404,16 @@ export function useWebSocket() {
               // 提交中的键不被覆盖(store 内 in-flight 记账),不打断用户手上操作。
               useStore.getState().applyRemoteSessionSync(data);
               break;
-            case 'pinned':
-              // r10-11:置顶(项目/会话)变更广播——折叠面板常驻不重挂载,靠它跨端收敛。
-              useStore.getState().applyPinned(data);
+            case 'pinned': {
+              // r10-11/r302:置顶(项目/会话)变更广播——先裁剪冗余键，对缺失元数据的新置顶会话触发轻量水合。
+              const st = useStore.getState();
+              st.applyPinned(data);
+              const meta = useStore.getState().pinnedSessionMeta || {};
+              const needMeta = Array.isArray(data?.sessions)
+                && data.sessions.some((sid) => typeof sid === 'string' && !meta[sid]);
+              if (needMeta) void useStore.getState().hydratePinned?.({ includeMeta: true });
               break;
+            }
             case 'skins-changed':
               // r26-D7(契约 C-D7):皮肤在他端被删 → 若当前正用着它,静默回默认
               // (否则图标 mask 404 变实心方块,要到下次 reconcile 才自愈)。
@@ -481,6 +490,8 @@ export function useWebSocket() {
               window.dispatchEvent(new CustomEvent('cgui:sessions-changed', { detail: { projectHash: data.projectHash || null } }));
               const focused = st.paneSessions[st.activeTabIndex]?.sessionId;
               if (sid === focused) break; // 正在看的会话,回复就在眼前,不打扰
+              // r302: 非聚焦会话完成时同步记录完成未读与 projectHash，保证折叠工作区也能被「待处理 / 未读」精准反查。
+              completionTracker.markCompletedUnread(sid, data.projectHash || null);
               // r194:会话对象按编号到已加载的会话列表里找,找不到先拉所在工作区的列表再找(见文件顶部)。
               void pushTurnCompleteToast(sid, data);
               break;

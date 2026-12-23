@@ -4,12 +4,12 @@ import { ensureWorkspaceTrusted } from '../utils/workspaceTrust'; // r249a
 // (fetchSessionsForPanel→sessionsByProject);点会话才走既有 setSelectedProject+选会话
 // 链路(store.sessions 单值槽/selectedProject 语义一字不动,权限卡门禁/@面板/监控照旧)。
 // 功能全保留:添加/搜索/置顶/隐藏/清理/新建/worktree/归档/重命名/分叉/删除撤销。
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Plus, Search, FolderOpen, EyeOff, Trash2, Pin, X, GitBranch, GitMerge,
+  Plus, Search, FolderOpen, EyeOff, Trash2, Pin, PinOff, X, GitBranch, GitMerge,
   ChevronDown, ChevronRight, RefreshCw, Archive, Loader2, MoreHorizontal,
-  Check, CheckSquare, SlidersHorizontal, GripVertical, CornerLeftUp,
+  Check, CheckSquare, SlidersHorizontal, GripVertical, CornerLeftUp, AlertTriangle, RotateCcw,
 } from './Icon.jsx';
 import { useMultiSelect, BatchBar } from './MultiSelect.jsx';
 import { useStore } from '../stores/sessionStore.js';
@@ -17,9 +17,31 @@ import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { resolveSessionTitle } from '../utils/sessionTitle.js';
 import { forkTitleFor, beginFork, endFork } from '../utils/forkTitle.js';
 import { queueKeyFor } from '../utils/steerQueue.js';
-import { composePanelProjects, composePanelSessions, sessionQueryMatchHashes, sortProjectRows, flattenSessionRows, singleModeVisibleProjects, sessionEmptyHint, showAccessSettingsButton, reorderManual, watcherRefreshTargets, clampPaneIndex, ACCESS_DENIED_HINT, setSidebarShownProjects, computeOffsetTopInContainer, computeRevealScrollTop } from '../utils/projectPanel.js';
+import {
+  composePanelProjects,
+  composePanelSessions,
+  sessionQueryMatchHashes,
+  sortProjectRows,
+  flattenSessionRows,
+  singleModeVisibleProjects,
+  sessionEmptyHint,
+  showAccessSettingsButton,
+  reorderManual,
+  watcherRefreshTargets,
+  clampPaneIndex,
+  ACCESS_DENIED_HINT,
+  setSidebarShownProjects,
+  computeOffsetTopInContainer,
+  computeRevealScrollTop,
+  DEFAULT_SIDEBAR_FILTERS,
+  getActiveFilterTags,
+  filterSessionsByCriteria,
+  filterProjectsByCriteria,
+  composePinnedEntries,
+  collectVisibleSessionKeys,
+} from '../utils/projectPanel.js';
 import { pickDirectory, isTauri } from '../utils/pickDirectory.js';
-import { completionTracker } from '../utils/sessionDots.js';
+import { completionTracker, subscribeDots, getDotsVersion } from '../utils/sessionDots.js';
 import { AnchoredPopover } from './SessionSelectors.jsx';
 import { escYieldCardId, isEditableTarget } from '../utils/escAction.js';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
@@ -32,11 +54,19 @@ import {
 } from '../App.jsx';
 import { removeInputHistory } from '../utils/inputHistory.js';
 import { dropRetained } from '../utils/retainedCopies.js';
-import { useXsProjectPendingMap, xsProjectPending } from '../utils/xsession.js';
+import { useXsProjectPendingMap, useXsStore, xsProjectPending } from '../utils/xsession.js';
 import { useAtomicIconGroup } from '../hooks/useAtomicIconGroup.js';
 
 const EMPTY_ARRAY = Object.freeze([]);
 const EMPTY_OBJECT = Object.freeze({});
+const EMPTY_SET = new Set();
+
+function notifySidebarError(message) {
+  const msg = String(message || '操作失败，请重试');
+  try {
+    window.dispatchEvent(new CustomEvent('cgui:sidebar-notice', { detail: { message: msg } }));
+  } catch {}
+}
 
 // 新建会话继承「上一个活跃会话」的思考强度(权限恒 default)——原 SessionList 逻辑。
 // r11-②:提为模块级导出,Home(App.jsx)与本面板的 6 处创建点共用同一 seed 链路;
@@ -66,17 +96,31 @@ export const seedNewSessionDefaults = (draftProjectHash, draftId) => {
 // r13-①:项目行「⋯」菜单——hover 三枚(文件夹/置顶/隐藏)与原钻入头图标(worktree/归档)
 // 全部收纳于此,能力一个不丢。弹层沿 p5-2 口径(gap=4 + 侧栏容器夹紧);
 // 虚拟(未落盘)项目不显示「在文件夹中显示」(客户端+服务端双关既有语义)。
-function ProjectRowMenu({ project, pinned, showArchived, hasArchiveToggle, archivedCount, rowRef = null, onReveal, onTogglePin, onHide, onWorktree, onToggleArchived }) {
+function ProjectRowMenu({
+  project,
+  pinned,
+  showArchived,
+  hasArchiveToggle,
+  archivedCount,
+  globalArchivedOnly = false,
+  onExitGlobalArchived = null,
+  rowRef = null,
+  onReveal,
+  onTogglePin,
+  onHide,
+  onWorktree,
+  onToggleArchived,
+}) {
   const [open, setOpen] = useState(false);
   const btnRef = useRef(null);
   const item = 'w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[12px] text-ink-soft font-body hover:bg-canvas-warm transition-colors';
-  const run = (fn) => (e) => { e.stopPropagation(); setOpen(false); fn(e); };
+  const run = (fn) => (e) => { e.stopPropagation(); setOpen(false); fn?.(e); };
   return (
     <>
       <button
         ref={btnRef}
         onClick={(e) => { e.stopPropagation(); setOpen((v) => !v); }}
-        className={`transition-opacity p-1 hover:bg-canvas-deep/60 rounded-md ${open ? 'opacity-100 bg-canvas-deep/60' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100'}`}
+        className={`transition-opacity p-1 hover:bg-canvas-deep/60 rounded-md ${open ? 'opacity-100 bg-canvas-deep/60' : 'opacity-100 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:opacity-100'}`}
         aria-label="工作区操作"
         title="工作区操作"
       >
@@ -84,15 +128,16 @@ function ProjectRowMenu({ project, pinned, showArchived, hasArchiveToggle, archi
       </button>
       <AnchoredPopover anchorRef={btnRef} open={open} onRequestClose={() => setOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} className="w-48 py-1">
         {!project.virtual && (
-          <button onClick={run(onReveal)} className={item}>
+          <button role="menuitem" onClick={run(onReveal)} className={item}>
             <FolderOpen size={12} className="text-ink-faint" />在文件夹中显示
           </button>
         )}
-        <button onClick={run(onTogglePin)} className={item}>
+        <button role="menuitem" onClick={run(onTogglePin)} className={item}>
           <Pin size={12} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />
           {pinned ? '取消置顶' : '置顶到列表最前'}
         </button>
         <button
+          role="menuitem"
           data-cgui="new-worktree-btn"
           data-tour="new-worktree"
           onClick={run(onWorktree)}
@@ -101,13 +146,18 @@ function ProjectRowMenu({ project, pinned, showArchived, hasArchiveToggle, archi
         >
           <GitBranch size={12} className="text-ink-faint" />新建 worktree 会话
         </button>
-        {hasArchiveToggle && (
-          <button onClick={run(onToggleArchived)} className={item}>
+        {globalArchivedOnly ? (
+          <button role="menuitem" onClick={run(onExitGlobalArchived)} className={item}>
+            <Archive size={12} className="text-accent" />
+            退出全局归档视图
+          </button>
+        ) : hasArchiveToggle && (
+          <button role="menuitem" onClick={run(onToggleArchived)} className={item}>
             <Archive size={12} className={showArchived ? 'text-accent' : 'text-ink-faint'} />
             {showArchived ? '回到活跃会话' : `查看已归档会话(${archivedCount})`}
           </button>
         )}
-        <button onClick={run(onHide)} className={`${item} border-t border-canvas-deep/40 mt-1 pt-1.5`}
+        <button role="menuitem" onClick={run(onHide)} className={`${item} border-t border-canvas-deep/40 mt-1 pt-1.5`}
           title="从侧栏隐藏（不删除本地文件，下次按 + 重新添加同路径即可恢复）">
           <EyeOff size={12} className="text-ink-faint" />从侧栏隐藏
         </button>
@@ -116,50 +166,159 @@ function ProjectRowMenu({ project, pinned, showArchived, hasArchiveToggle, archi
   );
 }
 
-// r13-②:排序/分组弹层(dsh 图3 同构)。选择存 prefs.sidebarView(多端共享);
-// 手动排序在手机端置灰(拖拽为桌面 pointer 交互)。
+// r13-②/r302: 排序/分组 + 3 项临时会话态筛选 + 解耦的持久化「显示自动化会话」视图偏好。
+// 菜单内切换选项默认保持打开以支持组合筛选，点外部或按 Esc 关闭。
 function SidebarViewMenu() {
   const view = useStore((s) => s.sidebarView);
   const putSidebarView = useStore((s) => s.putSidebarView);
+  const sidebarFilters = useStore((s) => s.sidebarFilters);
+  const setSidebarFilters = useStore((s) => s.setSidebarFilters);
+  const resetSidebarFilters = useStore((s) => s.resetSidebarFilters);
   const [open, setOpen] = useState(false);
   const btnRef = useRef(null);
   const desktop = typeof window !== 'undefined' && !!window.matchMedia?.('(min-width: 768px)')?.matches;
+  const activeTags = useMemo(() => getActiveFilterTags(sidebarFilters), [sidebarFilters]);
+  const activeCount = activeTags.length;
+
   const head = 'px-2.5 pt-1.5 pb-0.5 text-[10px] uppercase tracking-widest text-ink-faint font-body';
   const item = (on, disabled) => `w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[12px] font-body transition-colors ${disabled ? 'opacity-40 cursor-default' : 'hover:bg-canvas-warm'} ${on ? 'text-accent' : 'text-ink-soft'}`;
-  const pick = (patch) => { putSidebarView(patch); setOpen(false); };
+
+  const pickView = async (patch) => {
+    const res = await putSidebarView(patch);
+    if (res && res.ok === false) {
+      notifySidebarError(res.error || '写入侧栏视图偏好失败，请重试');
+    }
+  };
+  const showAuto = view.showAutomationSessions !== false;
+
   return (
     <>
-      <button ref={btnRef} data-tour="sidebar-view" onClick={() => setOpen((v) => !v)} aria-label="排序与分组" title="排序与分组"
-        className={`cgui-atomic-btn h-6 px-1.5 rounded border border-canvas-deep/60 text-[10px] font-body text-ink-muted hover:text-ink flex items-center gap-1 transition-colors shrink-0 ${open ? 'bg-canvas-warm' : 'hover:bg-canvas-warm'}`}>
+      <button
+        ref={btnRef}
+        type="button"
+        data-tour="sidebar-view"
+        data-testid="sidebar-view-menu-btn"
+        onClick={() => setOpen((v) => !v)}
+        aria-label="排序与分组及筛选"
+        title="排序、分组与筛选"
+        className={`cgui-atomic-btn h-6 px-1.5 rounded border text-[10px] font-body flex items-center gap-1 transition-colors shrink-0 ${
+          activeCount > 0
+            ? 'border-accent/40 bg-accent-subtle text-accent'
+            : (open ? 'border-canvas-deep/60 bg-canvas-warm text-ink' : 'border-canvas-deep/60 text-ink-muted hover:text-ink hover:bg-canvas-warm')
+        }`}
+      >
         <SlidersHorizontal size={11} className="shrink-0" />
         <span className="ctrl-label whitespace-nowrap">{view.groupMode === 'single' ? '平铺' : '分组'}</span>
+        {activeCount > 0 && (
+          <span
+            data-testid="sidebar-filter-count"
+            className="px-1 rounded-full bg-accent text-on-accent text-[9px] font-mono leading-[14px] tabular-nums shrink-0"
+          >
+            {activeCount}
+          </span>
+        )}
       </button>
-      <AnchoredPopover anchorRef={btnRef} open={open} onRequestClose={() => setOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" className="w-52 py-1">
+      <AnchoredPopover
+        anchorRef={btnRef}
+        open={open}
+        onRequestClose={() => setOpen(false)}
+        drop="down"
+        align="right"
+        gap={4}
+        clampSelector=".sidebar-flank"
+        className="w-56 py-1 max-h-[calc(var(--app-h,100dvh)-6rem)] overflow-y-auto"
+      >
         <div className={head}>分组方式</div>
-        <button onClick={() => pick({ groupMode: 'project' })} className={item(view.groupMode === 'project')}>
+        <button type="button" onClick={() => void pickView({ groupMode: 'project' })} className={item(view.groupMode === 'project')}>
           {view.groupMode === 'project' ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}按工作区
         </button>
-        <button onClick={() => pick({ groupMode: 'single' })} className={item(view.groupMode === 'single')}>
+        <button type="button" onClick={() => void pickView({ groupMode: 'single' })} className={item(view.groupMode === 'single')}>
           {view.groupMode === 'single' ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}单列表(全部会话按时间)
         </button>
-        {/* 单列表模式无项目可排 → 排序段隐藏 */}
         {view.groupMode === 'project' && (
           <>
             <div className={`${head} border-t border-canvas-deep/40 mt-1`}>排序方式</div>
-            <button onClick={() => pick({ sortMode: 'recent' })} className={item(view.sortMode === 'recent')}>
+            <button type="button" onClick={() => void pickView({ sortMode: 'recent' })} className={item(view.sortMode === 'recent')}>
               {view.sortMode === 'recent' ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}最近更新
             </button>
             <button
+              type="button"
               disabled={!desktop}
-              onClick={() => { if (desktop) pick({ sortMode: 'manual' }); }}
+              onClick={() => { if (desktop) void pickView({ sortMode: 'manual' }); }}
               className={item(view.sortMode === 'manual', !desktop)}
-              title={desktop ? '工作区行出现拖拽柄,可拖动重排(置顶恒最前)' : '手动排序需在桌面端拖拽'}
+              title={desktop ? '工作区行出现拖拽柄,可拖动重排' : '手动排序需在桌面端拖拽'}
             >
               {view.sortMode === 'manual' ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}手动排序
               {!desktop && <span className="ml-auto text-[10px] text-ink-faint">桌面端拖拽</span>}
             </button>
           </>
         )}
+
+        <div className={`${head} border-t border-canvas-deep/40 mt-1 flex items-center justify-between`}>
+          <span>活跃时间</span>
+          {activeCount > 0 && (
+            <button
+              type="button"
+              onClick={() => resetSidebarFilters()}
+              className="text-[10px] normal-case tracking-normal text-accent hover:underline"
+            >
+              重置筛选
+            </button>
+          )}
+        </div>
+        {[
+          { value: 'all', label: '全部时间' },
+          { value: 'today', label: '今天' },
+          { value: '7d', label: '最近 7 天' },
+          { value: '30d', label: '最近 30 天' },
+        ].map((opt) => (
+          <button
+            key={opt.value}
+            type="button"
+            onClick={() => setSidebarFilters({ timeRange: opt.value })}
+            className={item(sidebarFilters.timeRange === opt.value)}
+          >
+            {sidebarFilters.timeRange === opt.value ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
+            {opt.label}
+          </button>
+        ))}
+
+        <div className={`${head} border-t border-canvas-deep/40 mt-1`}>会话状态</div>
+        {[
+          { value: 'all', label: '全部' },
+          { value: 'running', label: '运行中' },
+          { value: 'attention', label: '待处理 / 未读' },
+        ].map((opt) => (
+          <button
+            key={opt.value}
+            type="button"
+            onClick={() => setSidebarFilters({ statusFilter: opt.value })}
+            className={item(sidebarFilters.statusFilter === opt.value)}
+          >
+            {sidebarFilters.statusFilter === opt.value ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
+            {opt.label}
+          </button>
+        ))}
+
+        <div className={`${head} border-t border-canvas-deep/40 mt-1`}>归档范围</div>
+        <button
+          type="button"
+          onClick={() => setSidebarFilters({ archivedOnly: !sidebarFilters.archivedOnly })}
+          className={item(!!sidebarFilters.archivedOnly)}
+        >
+          {sidebarFilters.archivedOnly ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
+          仅看已归档
+        </button>
+
+        <div className={`${head} border-t border-canvas-deep/40 mt-1`}>视图偏好</div>
+        <button
+          type="button"
+          onClick={() => void pickView({ showAutomationSessions: !showAuto })}
+          className={item(showAuto)}
+        >
+          {showAuto ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
+          显示自动化会话
+        </button>
       </AnchoredPopover>
     </>
   );
@@ -168,6 +327,18 @@ function SidebarViewMenu() {
 export function UnifiedSidebar() {
   // r151b:各项目的跨会话待处理条数(含侧栏没列出的会话;总开关关时为空表)。项目折叠时显示在项目行上。
   const xsProjectMap = useXsProjectPendingMap();
+  const xsPendingBySession = useXsStore((s) => s.pendingBySession) || EMPTY_OBJECT;
+  const dotsVersion = useSyncExternalStore(subscribeDots, getDotsVersion, getDotsVersion);
+  const unreadEntries = useMemo(() => {
+    void dotsVersion;
+    return completionTracker.getUnreadSessionEntries();
+  }, [dotsVersion]);
+  const unreadSessionIds = useMemo(() => new Set(unreadEntries.map((e) => e.sessionId)), [unreadEntries]);
+  const pendingPermissions = useStore((s) => s.pendingPermissions) || EMPTY_ARRAY;
+  const pendingPermissionSessionIds = useMemo(
+    () => new Set(pendingPermissions.map((p) => p?.sessionId).filter(Boolean)),
+    [pendingPermissions],
+  );
   // r17-4:磁盘访问被系统拒绝时,空列表要说实话 —— 静默的「暂无会话」和真的没有
   // 会话长得一模一样,用户实测的第一反应是「数据被删了」。
   // r26-E2(C-E2 契约,PKG-2 产出):错误态按 projectHash 存 ——
@@ -196,69 +367,97 @@ export function UnifiedSidebar() {
   const expandedSet = useMemo(() => new Set(expandedProjects), [expandedProjects]);
   const pinnedProjects = useStore((s) => s.pinnedProjects);
   const pinnedSessions = useStore((s) => s.pinnedSessions);
+  const pinnedSessionMeta = useStore((s) => s.pinnedSessionMeta) || EMPTY_OBJECT;
+  const pinnedSectionCollapsed = useStore((s) => s.pinnedSectionCollapsed);
+  const pinnedExpandedProjects = useStore((s) => s.pinnedExpandedProjects) || EMPTY_ARRAY;
+  const pinnedExpandedSet = useMemo(() => new Set(pinnedExpandedProjects), [pinnedExpandedProjects]);
+  const sidebarFilters = useStore((s) => s.sidebarFilters) || DEFAULT_SIDEBAR_FILTERS;
+  const setSidebarFilters = useStore((s) => s.setSidebarFilters);
+  const resetSidebarFilters = useStore((s) => s.resetSidebarFilters);
   const customTitles = useStore((s) => s.customTitles);
   const autoTitles = useStore((s) => s.autoTitles);
   const focusSession = (paneSessions && paneSessions[activeTabIndex]) || null;
 
   const pinnedProjSet = useMemo(() => new Set(pinnedProjects || EMPTY_ARRAY), [pinnedProjects]);
   const pinnedSessSet = useMemo(() => new Set(pinnedSessions || EMPTY_ARRAY), [pinnedSessions]);
+  const activeFilterTags = useMemo(() => getActiveFilterTags(sidebarFilters), [sidebarFilters]);
+  const [sidebarNotice, setSidebarNotice] = useState('');
+  const [expandedDeniedSid, setExpandedDeniedSid] = useState(null);
+  useEffect(() => {
+    let timer = null;
+    const onNotice = (e) => {
+      const msg = e?.detail?.message;
+      if (!msg) return;
+      setSidebarNotice(msg);
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => setSidebarNotice(''), 5000);
+    };
+    window.addEventListener('cgui:sidebar-notice', onNotice);
+    return () => {
+      window.removeEventListener('cgui:sidebar-notice', onNotice);
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
+
   const titleOf = useCallback(
     (s) => resolveSessionTitle(s, customTitles[s.sessionId], autoTitles[s.sessionId]),
     [customTitles, autoTitles],
   );
 
-  // ── 挂载拉取:项目列表 / 置顶(reducer 入位,WS 广播后续收敛)/ 隐藏列表 ─────
-  const [hidden, setHidden] = useState(() => new Set());
-  // r26-I7②:watcher(下方 effect,[] 依赖)要读最新 hidden —— ref 镜像组件本地集;
-  // 契约 C-I2 落地后(store.hiddenProjects,PKG-2 产出)以 store 为准,本地集兜底。
-  // r27-review2:store 水合前为 null(未知,非空集),必须用 `??` —— `||` 会被
-  // 水合前的 [] 骗成永不兜底(冷启动直进会话页、HomeState 不挂载时 store 恒空,
-  // hidden 过滤整轮失效)。
+  // ── 挂载拉取:项目列表 / 置顶(含元数据速查)/ 隐藏列表 ───────────────────────
+  const storeHiddenProjects = useStore((s) => s.hiddenProjects);
+  const [hidden, setHidden] = useState(() => new Set(storeHiddenProjects || EMPTY_ARRAY));
+  const [hiddenLoaded, setHiddenLoaded] = useState(() => storeHiddenProjects !== null);
   const hiddenRef = useRef(hidden);
   hiddenRef.current = hidden;
   const pickSeqRef = useRef(0);
-  // r31:本地 `hidden` 集以 store.hiddenProjects 为准(契约 C-I2/WS 'hidden-projects'
-  // 广播经 applyHiddenProjects 收敛)——手机端隐藏后 WS 广播 → store 变 → 本地集跟随,
-  // 桌面侧栏才即时隐藏该项目的子项(此前侧栏渲染用本地集、watcher 用 store,双轨分割,
-  // 对端改动只进了 store,侧栏视图不变)。store 为 null(水合前)时为「未知」,退回本地集。
-  const storeHiddenProjects = useStore((s) => s.hiddenProjects);
   useEffect(() => {
-    if (storeHiddenProjects != null) setHidden(new Set(storeHiddenProjects));
+    if (storeHiddenProjects != null) {
+      setHidden(new Set(storeHiddenProjects));
+      setHiddenLoaded(true);
+    }
   }, [storeHiddenProjects]);
   useEffect(() => { fetchProjects(); }, []);
-  // r27:启动补拉——水合恢复的展开组在启动路径上没有任何一脚拉取(诊断实证:只有
-  // selectedProject 组被拉;watcher 只在 sessions-changed/ws-reconnected 后跑,而首连
-  // 不发 ws-reconnected → 冷启动下非选中展开组永远转圈,只能手动折叠再展开)。
-  // projects 就绪即对全部已展开且未拉取的可见组补一脚(与 toggleProject 同一动作;
-  // !sessionsByProject[h] 幂等,projects 变化重跑也无害)。
+  // r27/r302: 启动补拉已展开的主工作区组与顶部置顶工作区组
   useEffect(() => {
     if (!projects.length) return;
     const st = useStore.getState();
-    for (const h of watcherRefreshTargets(st.expandedProjects, st.hiddenProjects ?? hiddenRef.current)) {
+    const curHidden = st.hiddenProjects ?? hiddenRef.current;
+    const toFetch = new Set([
+      ...watcherRefreshTargets(st.expandedProjects, curHidden),
+      ...watcherRefreshTargets(st.pinnedExpandedProjects, curHidden),
+    ]);
+    for (const h of toFetch) {
       if (!st.sessionsByProject[h]) st.fetchSessionsForPanel(h);
     }
   }, [projects]);
   useEffect(() => {
-    fetch('/api/prefs/pinned').then((r) => r.json())
-      .then((d) => useStore.getState().applyPinned(d))
-      .catch(() => {});
+    void useStore.getState().hydratePinned({ includeMeta: true });
   }, []);
   useEffect(() => {
+    let active = true;
     fetch('/api/prefs/hidden-projects')
-      .then((r) => r.json())
+      .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
+        if (!active || !d) return;
         const serverSet = new Set(Array.isArray(d.hidden) ? d.hidden : []);
         let legacy = [];
         try { legacy = JSON.parse(localStorage.getItem('cgui-hidden-projects') || '[]'); } catch {}
         if (serverSet.size === 0 && legacy.length > 0) {
           const merged = new Set(legacy);
           setHidden(merged);
+          useStore.getState().applyHiddenProjects([...merged]);
           persistHidden(merged);
         } else {
           setHidden(serverSet);
+          useStore.getState().applyHiddenProjects([...serverSet]);
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (active) setHiddenLoaded(true);
+      });
+    return () => { active = false; };
   }, []);
   const persistHidden = (set) => {
     fetch('/api/prefs/hidden-projects', {
@@ -267,12 +466,7 @@ export function UnifiedSidebar() {
     }).catch(() => {});
   };
   const toggleHidden = (hash) => {
-    // r27:有会话正在窗格中打开的项目不可隐藏——隐藏后窗口还开着、数据路径全断,
-    // 用户看到的就是"会话还在但项目消失了"的灵异状态。弹窗说明,不静默执行。
     const st = useStore.getState();
-    // r31:以 store.hiddenProjects 为基(WS 已收敛,含对端刚隐藏的),不再用可能陈旧的
-    // 本地集 —— 否则桌面再隐藏/恢复一个会把对端刚隐藏的项目覆盖掉(PUT 全量覆盖,base
-    // 必须是全端收敛后的列表)。
     const base = (st.hiddenProjects != null ? st.hiddenProjects : [...hiddenRef.current]);
     const baseSet = new Set(base);
     if (!baseSet.has(hash)) {
@@ -285,34 +479,38 @@ export function UnifiedSidebar() {
     }
     const next = new Set(baseSet);
     if (next.has(hash)) next.delete(hash); else next.add(hash);
-    st.applyHiddenProjects([...next]); // 更新 store(驱动本端视图 + 后续 WS 广播)
-    setHidden(next);                   // 本地兜底集同步(水合前 store null 时仍可渲染)
-    persistHidden(next);               // PUT 全量(store 派生,含对端隐藏,不覆盖)
+    st.applyHiddenProjects([...next]);
+    setHidden(next);
+    persistHidden(next);
   };
-  const togglePinProject = (hash) => {
+  const togglePinProject = async (hash) => {
     const st = useStore.getState();
-    const willPin = !pinnedProjSet.has(hash);
-    st.applyPinned({
-      projects: willPin ? [...(st.pinnedProjects || []), hash] : (st.pinnedProjects || []).filter((h) => h !== hash),
-      sessions: st.pinnedSessions || [],
-    });
-    fetch('/api/prefs/pinned', {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'project', id: hash, pinned: willPin }),
-    }).catch(() => {});
+    const willUnpin = (st.pinnedProjects || []).includes(hash);
+    if (willUnpin) {
+      flushOrphanedPendingDeletes({
+        pinnedProjects: (st.pinnedProjects || []).filter((h) => h !== hash),
+        pinnedExpandedProjects: (st.pinnedExpandedProjects || []).filter((h) => h !== hash),
+      });
+    }
+    const res = await st.togglePinProject(hash);
+    if (res && res.ok === false) {
+      notifySidebarError(res.error || '置顶工作区失败，请重试');
+    }
   };
-  const togglePinSession = (sid) => {
+  const togglePinSession = async (sessionOrSid) => {
+    const sid = typeof sessionOrSid === 'object' && sessionOrSid ? sessionOrSid.sessionId : sessionOrSid;
     if (!sid) return;
     const st = useStore.getState();
-    const willPin = !pinnedSessSet.has(sid);
-    st.applyPinned({
-      projects: st.pinnedProjects || [],
-      sessions: willPin ? [...(st.pinnedSessions || []), sid] : (st.pinnedSessions || []).filter((x) => x !== sid),
-    });
-    fetch('/api/prefs/pinned', {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'session', id: sid, pinned: willPin }),
-    }).catch(() => {});
+    const willUnpin = (st.pinnedSessions || []).includes(sid);
+    if (willUnpin) {
+      flushOrphanedPendingDeletes({
+        pinnedSessions: (st.pinnedSessions || []).filter((x) => x !== sid),
+      });
+    }
+    const res = await st.togglePinSession(sessionOrSid);
+    if (res && res.ok === false) {
+      notifySidebarError(res.error || '置顶会话失败，请重试');
+    }
   };
 
   // ── worktree 项目显示开关(设置里控制,localStorage+事件同步,原 ProjectList 逻辑)──
@@ -326,16 +524,32 @@ export function UnifiedSidebar() {
   }, []);
 
   // ── r13-①:折叠树切换(dsh 式,项目/会话二合一;钻入两页退役)。收起组时落实
-  //    该组待删(撤销条随组收起消失,不落实=看着删了其实没删);展开时懒拉会话。
+  //    失去全部载体的待删(撤销条随组收起消失,不落实=看着删了其实没删);展开时懒拉会话。
   const toggleProject = (hash) => {
     const st = useStore.getState();
     const isOpen = st.expandedProjects.includes(hash);
     if (isOpen) flushPendingForProject(hash);
     st.toggleProjectExpanded(hash);
-    // r29:展开已缓存组也要 stale 刷新(不只未拉取才拉)——打包版无文件 watcher,
-    // 缓存可能是新会话诞生前的旧列表。fetchSessionsForPanel 内容不变时复用旧身份
-    // 不触发重渲,展开多打一脚无副作用。
     if (!isOpen) st.fetchSessionsForPanel(hash);
+  };
+  const togglePinnedProject = (hash) => {
+    const st = useStore.getState();
+    const isOpen = (st.pinnedExpandedProjects || []).includes(hash);
+    if (isOpen) {
+      flushOrphanedPendingDeletes({
+        pinnedExpandedProjects: (st.pinnedExpandedProjects || []).filter((h) => h !== hash),
+      });
+    }
+    st.togglePinnedProjectExpanded(hash);
+    if (!isOpen) st.fetchSessionsForPanel(hash);
+  };
+  const handleTogglePinnedSection = () => {
+    const st = useStore.getState();
+    const willCollapse = !st.pinnedSectionCollapsed;
+    if (willCollapse) {
+      flushOrphanedPendingDeletes({ pinnedSectionCollapsed: true });
+    }
+    st.togglePinnedSectionCollapsed();
   };
   // 选中项目自动展开(点会话/分屏跟随切过来时组跟随可见);用户手动折叠后不强制
   // 重展,直到 selectedProject 变化(effect deps 语义与旧版一致)。
@@ -402,24 +616,98 @@ export function UnifiedSidebar() {
     };
   }, []);
 
-  // ── 刷新(watcher 多路,600ms 全局去抖):钻入组刷新 + 旧槽跟刷 + 未知项目冒出 ──
+  // ── 刷新(watcher 多路,600ms 全局去抖):主展开组 + 置顶展开组 + 未展开置顶单会话低频聚合 + maxWait fetchProjects ──
+  const pendingPinnedHashesRef = useRef(new Set());
+  const pendingPinnedAllRef = useRef(false);
   useEffect(() => {
     let timer = null;
+    let pinnedTimer = null;
     let projTimer = null;
+    let projFirstQueuedAt = 0;
+
+    const flushPinnedRefresh = () => {
+      if (pinnedTimer) { clearTimeout(pinnedTimer); pinnedTimer = null; }
+      const doAll = pendingPinnedAllRef.current || pendingPinnedHashesRef.current.size >= 3;
+      const hashes = [...pendingPinnedHashesRef.current];
+      pendingPinnedHashesRef.current.clear();
+      pendingPinnedAllRef.current = false;
+      const st = useStore.getState();
+      if (!(st.pinnedSessions || []).length) return;
+      if (doAll) {
+        void st.hydratePinned({ includeMeta: true });
+      } else {
+        for (const h of hashes) void st.hydratePinned({ includeMeta: true, projectHash: h });
+      }
+    };
+
+    const scheduleProjectsRefresh = () => {
+      const now = Date.now();
+      if (!projFirstQueuedAt) projFirstQueuedAt = now;
+      const elapsed = now - projFirstQueuedAt;
+      const wait = elapsed >= 4000 ? 0 : Math.min(800, 4000 - elapsed);
+      if (projTimer) clearTimeout(projTimer);
+      projTimer = setTimeout(() => {
+        projTimer = null;
+        projFirstQueuedAt = 0;
+        void useStore.getState().fetchProjects();
+      }, wait);
+    };
+
+    const extractHashFromDetail = (detail) => {
+      if (detail?.projectHash) return detail.projectHash;
+      const p = detail?.path;
+      if (typeof p === 'string') {
+        const m = /[\\/]projects[\\/]([^\\/]+)[\\/][^\\/]+\.jsonl$/i.exec(p);
+        if (m) return m[1];
+      }
+      return null;
+    };
+
     const onChange = (e) => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         const st = useStore.getState();
-        // r13-①:全部展开组保鲜(原为单一钻入组)。
-        // r26-I7②:隐藏项目的展开组跳过(不白发请求、其错误不污染按项目错误态)。
+        // r13-①/r26-I7②:全部展开组保鲜(跳过 hidden 展开组)
         for (const h of watcherRefreshTargets(st.expandedProjects, st.hiddenProjects ?? hiddenRef.current)) st.fetchSessionsForPanel(h);
+        // r302: 置顶区独立展开组同步保鲜（跳过已由主展开组刚拉过的 hash）
+        const mainExp = new Set(st.expandedProjects);
+        for (const h of watcherRefreshTargets(st.pinnedExpandedProjects, st.hiddenProjects ?? hiddenRef.current)) {
+          if (!mainExp.has(h)) st.fetchSessionsForPanel(h);
+        }
         // 旧槽保鲜:selectedProject 的 sessions 单值槽仍被权限卡门禁/@面板消费。
         if (st.selectedProject?.hash) st.fetchSessions(st.selectedProject.hash, { silent: true });
       }, 600);
-      const ph = e?.detail?.projectHash;
-      if (ph && !useStore.getState().projects.some((p) => p.hash === ph)) {
-        if (projTimer) clearTimeout(projTimer);
-        projTimer = setTimeout(() => useStore.getState().fetchProjects(), 800);
+
+      const st = useStore.getState();
+      const ph = extractHashFromDetail(e?.detail);
+      if (ph && !st.projects.some((p) => p.hash === ph)) {
+        scheduleProjectsRefresh();
+      } else if (ph && !st.expandedProjects.includes(ph) && !(st.pinnedExpandedProjects || []).includes(ph)) {
+        // 未展开项目外部文件变动时，用带 maxWait=4000ms 的节流刷新项目 archivedCount/lastActivity
+        scheduleProjectsRefresh();
+      }
+
+      // 未展开置顶项目的单会话低频聚合保鲜（Set 收集，缺失 hash 或 >=3 合并全量）
+      const pinnedSess = st.pinnedSessions || [];
+      if (pinnedSess.length > 0) {
+        const loadedExp = new Set([...st.expandedProjects, ...(st.pinnedExpandedProjects || [])]);
+        if (!ph) {
+          pendingPinnedAllRef.current = true;
+        } else if (!loadedExp.has(ph)) {
+          const hasPinnedInHash = pinnedSess.some((sid) => {
+            const m = st.pinnedSessionMeta?.[sid];
+            return !m || m.projectHash === ph;
+          });
+          if (hasPinnedInHash) pendingPinnedHashesRef.current.add(ph);
+        }
+        if (pendingPinnedAllRef.current || pendingPinnedHashesRef.current.size > 0) {
+          const allRunning = st.runningSessionIds?.size > 0
+            && pinnedSess.every((sid) => st.runningSessionIds.has(sid));
+          const delay = allRunning ? 5000 : 3000;
+          if (!pinnedTimer) {
+            pinnedTimer = setTimeout(flushPinnedRefresh, delay);
+          }
+        }
       }
     };
     window.addEventListener('cgui:sessions-changed', onChange);
@@ -428,6 +716,7 @@ export function UnifiedSidebar() {
       window.removeEventListener('cgui:sessions-changed', onChange);
       window.removeEventListener('cgui:ws-reconnected', onChange);
       if (timer) clearTimeout(timer);
+      if (pinnedTimer) clearTimeout(pinnedTimer);
       if (projTimer) clearTimeout(projTimer);
     };
   }, []);
@@ -445,8 +734,6 @@ export function UnifiedSidebar() {
     () => sessionQueryMatchHashes({ sessionsByProject, query: q, titleOf }),
     [sessionsByProject, q, titleOf],
   );
-  // r143:过滤态说明用的条数 —— 与 composePanelSessions 同一判据(标题含词),
-  // 只统计「已加载项目」里未归档的会话(未加载的项目不在 sessionsByProject,所以措辞不写成全库总数)。
   const queryMatchCount = useMemo(() => {
     if (!q) return 0;
     let n = 0;
@@ -455,57 +742,138 @@ export function UnifiedSidebar() {
     }
     return n;
   }, [sessionsByProject, q, titleOf]);
-  const rows = useMemo(() => composePanelProjects({
-    projects, hidden, showWorktrees: showWorktreeProjects, query: q,
-    panes, pinned: pinnedProjSet, queryMatchHashes,
-  }), [projects, hidden, showWorktreeProjects, q, panes, pinnedProjSet, queryMatchHashes]);
-  const hiddenOnly = projects.length > 0 && rows.length === 0 && q === '' && hidden.size > 0;
-  // ── r13-②:排序(置顶恒前;manual 按 projectOrder 对账)与手动拖拽预览 ──
   const view = useStore((s) => s.sidebarView);
+  const showAutomationSessions = view.showAutomationSessions !== false;
+
+  const baseRows = useMemo(() => composePanelProjects({
+    projects, hidden, showWorktrees: showWorktreeProjects, query: q,
+    panes, pinned: EMPTY_SET, queryMatchHashes,
+  }), [projects, hidden, showWorktreeProjects, q, panes, queryMatchHashes]);
+
+  const rows = useMemo(() => filterProjectsByCriteria(baseRows, {
+    filters: sidebarFilters,
+    sessionsByProject,
+    showAutomationSessions,
+    runningCwds,
+    runningSessionIds,
+    pendingPermissions,
+    unreadEntries,
+    xsProjectPendingMap: xsProjectMap,
+    xsPendingBySession,
+    pinnedSessionMeta,
+    paneSessions,
+    expandedHashes: expandedSet,
+  }), [
+    baseRows, sidebarFilters, sessionsByProject, showAutomationSessions,
+    runningCwds, runningSessionIds, pendingPermissions, unreadEntries,
+    xsProjectMap, xsPendingBySession, pinnedSessionMeta, paneSessions, expandedSet,
+  ]);
+
+  const hiddenOnly = projects.length > 0 && baseRows.length === 0 && q === '' && activeFilterTags.length === 0 && hidden.size > 0;
+  // ── r13-②/r302 方案 A: 下方主列表按纯时间/手动序自然停留（保留图钉标记，不再把置顶项目再次提拔到最前）──
   const [drag, setDrag] = useState(null); // { hash, preview: string[] } | null(拖拽中本地预览,松手才 PUT)
   useEffect(() => {
     if (!drag) return;
-    // r26-I1:preview 只含可见非置顶 hash —— 隐藏项目的排位并回已下沉到 store 层
-    // (putSidebarView 收到 projectOrder 写入时统一过 mergeHiddenOrder,唯一真相源),
-    // 组件层直传 preview,不自行并回(防双重并回)。
     const up = () => { useStore.getState().putSidebarView({ projectOrder: drag.preview }); setDrag(null); };
     window.addEventListener('pointerup', up);
     return () => window.removeEventListener('pointerup', up);
   }, [drag]);
+  const dragEnabled = view.sortMode === 'manual' && activeFilterTags.length === 0 && !q;
   const sortedRows = useMemo(() => sortProjectRows(rows, {
-    sortMode: view.sortMode, order: drag ? drag.preview : view.projectOrder, pinned: pinnedProjSet,
-  }), [rows, view.sortMode, view.projectOrder, drag, pinnedProjSet]);
-  const nonPinnedHashes = useMemo(() => sortedRows.filter((p) => !pinnedProjSet.has(p.hash)).map((p) => p.hash), [sortedRows, pinnedProjSet]);
-  // 单列表模式:可见项目的会话平铺 → 需要各组都已加载(懒拉;数据层零改动)。
-  // r21:原来遍历 st.projects 全量 —— 本机 39 个里 35 个是隐藏的,白发 35 次请求,
-  // 且 flattenSessionRows 平铺的是「已加载的组」,隐藏项目的会话会一并冒进列表。
-  // r23-②:这里刻意**不受** showWorktreeProjects 管(singleModeVisibleProjects 恒
-  // showWorktrees:true)—— 那是「侧栏要不要显示 worktree 项目行」的显示开关,默认关;
-  // 拿它裁平铺,worktree 会话就没有任何入口了(分组模式本来也不显示 worktree 行)。
-  // 别顺手「统一」成 showWorktreeProjects。query 恒空的理由见该函数注释(成环)。
+    sortMode: view.sortMode, order: drag ? drag.preview : view.projectOrder,
+  }), [rows, view.sortMode, view.projectOrder, drag]);
+  const manualOrderHashes = useMemo(() => sortedRows.map((p) => p.hash), [sortedRows]);
+
+  // 顶部独立「置顶」栏目条目合成（基于全量 projects，豁免 WT 关闭；服从 hidden/筛选/自动化偏好与搜索）
+  const pinnedView = useMemo(() => composePinnedEntries({
+    projects,
+    pinnedProjects,
+    pinnedSessions,
+    pinnedSessionMeta,
+    sessionsByProject,
+    hidden,
+    query: q,
+    queryMatchHashes,
+    filters: sidebarFilters,
+    showAutomationSessions,
+    titleOf,
+    formatProjectName: formatPathShort,
+    runningCwds,
+    runningSessionIds,
+    pendingPermissions,
+    unreadEntries,
+    xsProjectPendingMap: xsProjectMap,
+    xsPendingBySession,
+    paneSessions,
+    pinnedExpandedHashes: pinnedExpandedSet,
+  }), [
+    projects, pinnedProjects, pinnedSessions, pinnedSessionMeta, sessionsByProject,
+    hidden, q, queryMatchHashes, sidebarFilters, showAutomationSessions, titleOf,
+    runningCwds, runningSessionIds, pendingPermissions, unreadEntries,
+    xsProjectMap, xsPendingBySession, paneSessions, pinnedExpandedSet,
+  ]);
+
   const singleModeRows = useMemo(
-    () => singleModeVisibleProjects({ projects, hidden, panes, pinned: pinnedProjSet }),
-    [projects, hidden, panes, pinnedProjSet],
+    () => singleModeVisibleProjects({ projects, hidden, panes, pinned: EMPTY_SET }),
+    [projects, hidden, panes],
   );
-  // r23-①:懒拉与渲染共用同一个可见集 —— 上一轮只改了拉取,渲染仍平铺「所有已加载的
-  // 组」,而 toggleHidden 不清 sessionsByProject → 先展开再隐藏,平铺里照样全在。
+  const singleCandidateRows = useMemo(() => filterProjectsByCriteria(singleModeRows, {
+    filters: sidebarFilters,
+    sessionsByProject,
+    showAutomationSessions,
+    runningCwds,
+    runningSessionIds,
+    pendingPermissions,
+    unreadEntries,
+    xsProjectPendingMap: xsProjectMap,
+    xsPendingBySession,
+    pinnedSessionMeta,
+    paneSessions,
+  }), [
+    singleModeRows, sidebarFilters, sessionsByProject, showAutomationSessions,
+    runningCwds, runningSessionIds, pendingPermissions, unreadEntries,
+    xsProjectMap, xsPendingBySession, pinnedSessionMeta, paneSessions,
+  ]);
   const visibleHashes = useMemo(() => new Set(singleModeRows.map((p) => p.hash)), [singleModeRows]);
-  // r151b 第 27 条:把"侧栏此刻显示的项目"(不含搜索框过滤)登记出去,转发对话框据此标注目标"所在项目已隐藏"。
-  // 按项目分组时与项目行同一判据(composePanelProjects:隐藏集 + worktree 显示开关 + 窗格豁免);单列表模式就是 visibleHashes。
+  const visibleHashesRef = useRef(visibleHashes);
+  visibleHashesRef.current = visibleHashes;
+  const singleCandidateHashes = useMemo(() => new Set(singleCandidateRows.map((p) => p.hash)), [singleCandidateRows]);
+
   const shownProjectHashes = useMemo(() => (view.groupMode === 'single'
     ? visibleHashes
-    : new Set(composePanelProjects({ projects, hidden, showWorktrees: showWorktreeProjects, query: '', panes, pinned: pinnedProjSet }).map((p) => p.hash))),
-  [view.groupMode, visibleHashes, projects, hidden, showWorktreeProjects, panes, pinnedProjSet]);
+    : new Set(composePanelProjects({ projects, hidden, showWorktrees: showWorktreeProjects, query: '', panes, pinned: EMPTY_SET }).map((p) => p.hash))),
+  [view.groupMode, visibleHashes, projects, hidden, showWorktreeProjects, panes]);
   useEffect(() => {
     setSidebarShownProjects(shownProjectHashes);
     return () => setSidebarShownProjects(null);
   }, [shownProjectHashes]);
+
+  // 单列表模式：先按筛选条件预裁候选工作区，再走可取消的受控并发懒拉（并发 3）
+  const [singleLoading, setSingleLoading] = useState(false);
+  const singleFetchHashesKey = useMemo(
+    () => singleCandidateRows.filter((p) => !p.virtual).map((p) => p.hash).join(','),
+    [singleCandidateRows],
+  );
   useEffect(() => {
-    if (view.groupMode !== 'single') return;
+    if (view.groupMode !== 'single') {
+      setSingleLoading(false);
+      return undefined;
+    }
     const st = useStore.getState();
-    // virtual = 未落盘的窗格 draft(worktree 新建),没有服务端会话可拉,跳过。
-    for (const p of singleModeRows) if (!p.virtual && !st.sessionsByProject[p.hash]) st.fetchSessionsForPanel(p.hash);
-  }, [view.groupMode, singleModeRows]);
+    const toFetch = singleCandidateRows
+      .filter((p) => !p.virtual && !st.sessionsByProject[p.hash])
+      .map((p) => p.hash);
+    if (toFetch.length === 0) {
+      setSingleLoading(false);
+      return undefined;
+    }
+    const ac = new AbortController();
+    setSingleLoading(true);
+    void st.fetchSessionsForPanelsLimited(toFetch, { concurrency: 3, signal: ac.signal })
+      .finally(() => { if (!ac.signal.aborted) setSingleLoading(false); });
+    return () => { ac.abort(); };
+  }, [view.groupMode, singleFetchHashesKey]);
+
   const projByHash = useMemo(() => new Map((projects || []).map((p) => [p.hash, p])), [projects]);
   // flatSessions 依赖 pendingIds(声明在删除挂起区,下方)——useMemo 回调与 deps 数组
   // 都在渲染时同步求值,放这里会在 const 初始化前读取(TDZ 崩渲染),故声明移至
@@ -573,14 +941,53 @@ export function UnifiedSidebar() {
     return next;
   });
   const handleArchive = async (session) => {
+    const hash = session?.projectHash;
+    const sid = session?.sessionId;
+    if (!hash || !sid) return;
+    const nextArchived = !session.archived;
+    const st = useStore.getState();
+    const prevList = st.sessionsByProject?.[hash];
+    const isLoaded = Array.isArray(prevList);
+    const prevPinnedMeta = st.pinnedSessionMeta?.[sid];
+
+    if (isLoaded) {
+      const updated = prevList.map((s) => (s?.sessionId === sid ? { ...s, archived: nextArchived } : s));
+      useStore.setState((cur) => ({
+        sessionsByProject: { ...cur.sessionsByProject, [hash]: updated },
+      }));
+      useStore.getState().syncProjectArchivedCount(hash, updated);
+    } else {
+      st.adjustProjectArchivedCount(hash, nextArchived ? 1 : -1);
+    }
+    st.patchPinnedSessionMeta(sid, { archived: nextArchived });
+
     try {
-      await fetch(`/api/sessions/${session.sessionId}/archive`, {
+      const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/archive`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectHash: session.projectHash, archived: !session.archived }),
+        body: JSON.stringify({ projectHash: hash, archived: nextArchived }),
       });
-      refreshProjectSessions(session.projectHash);
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        throw new Error(d?.error || `HTTP ${r.status}`);
+      }
+      if (isLoaded) {
+        refreshProjectSessions(hash);
+      } else if ((useStore.getState().pinnedSessions || []).includes(sid)) {
+        void useStore.getState().hydratePinned({ includeMeta: true, projectHash: hash });
+      }
     } catch (err) {
-      confirmDialog('归档失败：' + err.message);
+      if (isLoaded) {
+        useStore.setState((cur) => ({
+          sessionsByProject: { ...cur.sessionsByProject, [hash]: prevList },
+        }));
+        useStore.getState().syncProjectArchivedCount(hash, prevList);
+      } else {
+        useStore.getState().adjustProjectArchivedCount(hash, nextArchived ? -1 : 1);
+      }
+      if (prevPinnedMeta) {
+        useStore.getState().patchPinnedSessionMeta(sid, { archived: !!prevPinnedMeta.archived });
+      }
+      notifySidebarError('归档失败：' + (err?.message || '请重试'));
     }
   };
   const handleFork = async (session, project) => {
@@ -671,7 +1078,19 @@ export function UnifiedSidebar() {
       useStore.getState().clearRoundAbnormal?.(session.sessionId);
       // r182:会话删了,它的留存副本一并删(放在 DELETE 成功之后:撤销窗口里会话还活着,副本要留着)。
       dropRetained(session.sessionId);
-      refreshProjectSessions(session.projectHash);
+      const curSt = useStore.getState();
+      curSt.removePinnedSessionMeta?.([session.sessionId]);
+      const loadedList = curSt.sessionsByProject?.[session.projectHash];
+      if (Array.isArray(loadedList)) {
+        const updated = loadedList.filter((s) => s?.sessionId !== session.sessionId);
+        useStore.setState((s) => ({
+          sessionsByProject: { ...s.sessionsByProject, [session.projectHash]: updated },
+        }));
+        useStore.getState().syncProjectArchivedCount(session.projectHash, updated);
+        refreshProjectSessions(session.projectHash);
+      } else if (session.archived === true) {
+        curSt.adjustProjectArchivedCount?.(session.projectHash, -1);
+      }
     } catch (err) {
       confirmDialog('删除失败：' + err.message);
     }
@@ -723,13 +1142,47 @@ export function UnifiedSidebar() {
       st.fetchMessages(p.session.sessionId, p.session.projectHash, { tab: idx, silent: true });
     });
   };
-  // 收起项目组时立即落实该组的待删(撤销条随组收起消失,不落实=看着删了其实没删)。
-  const flushPendingForProject = (projectHash) => {
-    const mine = pendingDeletesRef.current.filter((p) => p.session.projectHash === projectHash);
-    if (!mine.length) return;
-    setPendingDeletes((arr) => arr.filter((p) => p.session.projectHash !== projectHash));
-    mine.forEach((p) => { clearInterval(p.timer); reallyDelete(p.session); });
+  // r302: 四区删除撤销载体完整公式（单列表可见 ∨ 主工作区展开 ∨ 置顶工作区展开 ∨ 置顶单会话可见）
+  const hasDeleteCarrier = (session, override = {}) => {
+    const st = useStore.getState();
+    const gm = override.groupMode ?? st.sidebarView?.groupMode ?? 'project';
+    const exp = override.expandedProjects ?? st.expandedProjects ?? EMPTY_ARRAY;
+    const pinCollapsed = override.pinnedSectionCollapsed ?? st.pinnedSectionCollapsed;
+    const pinProjs = override.pinnedProjects ?? st.pinnedProjects ?? EMPTY_ARRAY;
+    const pinExp = override.pinnedExpandedProjects ?? st.pinnedExpandedProjects ?? EMPTY_ARRAY;
+    const pinSess = override.pinnedSessions ?? st.pinnedSessions ?? EMPTY_ARRAY;
+    const singleHashes = override.singleVisibleHashes ?? visibleHashesRef.current;
+    const h = session?.projectHash;
+    const sid = session?.sessionId;
+    if (gm === 'single' && h && singleHashes.has(h)) return true;
+    if (gm !== 'single' && h && exp.includes(h)) return true;
+    if (!pinCollapsed && h && pinProjs.includes(h) && pinExp.includes(h)) return true;
+    if (!pinCollapsed && sid && pinSess.includes(sid)) return true;
+    return false;
   };
+  const flushOrphanedPendingDeletes = (override = {}) => {
+    const orphaned = pendingDeletesRef.current.filter((p) => !hasDeleteCarrier(p.session, override));
+    if (!orphaned.length) return;
+    const orphanIds = new Set(orphaned.map((p) => p.session.sessionId));
+    setPendingDeletes((arr) => arr.filter((p) => !orphanIds.has(p.session.sessionId)));
+    orphaned.forEach((p) => { clearInterval(p.timer); reallyDelete(p.session); });
+  };
+  // 收起项目组时立即落实失去全部载体的待删（撤销条随载体全部消失而无法恢复）。
+  const flushPendingForProject = (projectHash) => {
+    const st = useStore.getState();
+    flushOrphanedPendingDeletes({
+      expandedProjects: (st.expandedProjects || []).filter((h) => h !== projectHash),
+    });
+  };
+  // 单列表切回按工作区模式时，检查并落实失去全部载体的待删项
+  const prevGroupModeRef = useRef(view.groupMode);
+  useEffect(() => {
+    const prev = prevGroupModeRef.current;
+    prevGroupModeRef.current = view.groupMode;
+    if (prev === 'single' && view.groupMode !== 'single') {
+      flushOrphanedPendingDeletes({ groupMode: view.groupMode });
+    }
+  }, [view.groupMode]);
   // beforeunload / 卸载兜底:剩余 pending 全部落实(keepalive fetch)。两处共用同一
   // flush,先摘列表保证幂等。
   // r26-I5:原来 DELETE 排在 stopSessionProcs(...).then 之后 —— 没有 keepalive 的
@@ -777,12 +1230,13 @@ export function UnifiedSidebar() {
   };
   const resolveSessionByKey = (key) => {
     const { projectHash, sessionId } = parseSessKey(key);
-    const list = projectHash ? useStore.getState().sessionsByProject?.[projectHash] : null;
+    const st = useStore.getState();
+    const list = projectHash ? st.sessionsByProject?.[projectHash] : null;
     const fromStore = Array.isArray(list) ? list.find((s) => s.sessionId === sessionId) : null;
-    return fromStore || sessionMetaRef.current.get(key) || { sessionId, projectHash };
+    return fromStore || st.pinnedSessionMeta?.[sessionId] || sessionMetaRef.current.get(key) || { sessionId, projectHash };
   };
   const toggleSessionSelect = (session) => {
-    if (!session?.sessionId || session.draft) return;
+    if (!session?.sessionId || session.draft || session.accessDenied) return;
     const key = sessKey(session);
     sessionMetaRef.current.set(key, session);
     ms.toggle(key);
@@ -794,6 +1248,7 @@ export function UnifiedSidebar() {
   }, [ms.busy, ms.exit]);
   const handleBatchDelete = async () => {
     const touchedHashes = new Set();
+    const deletedEntries = [];
     const nameOf = (key) => {
       const s = resolveSessionByKey(key);
       return titleOf(s) || s.sessionId || key;
@@ -802,6 +1257,7 @@ export function UnifiedSidebar() {
       const { projectHash: keyHash, sessionId: sid } = parseSessKey(key);
       const meta = resolveSessionByKey(key);
       const projectHash = keyHash || meta.projectHash || '';
+      const wasArchived = meta?.archived === true;
       if (!sid) throw new Error('无效的会话 ID');
       if (projectHash) touchedHashes.add(projectHash);
       // 若该会话恰好在单删撤销倒计时中,摘掉旧计时器避免重复 DELETE
@@ -835,6 +1291,7 @@ export function UnifiedSidebar() {
         removeInputHistory(localStorage, sid);
         cur.clearRoundAbnormal?.(sid);
         dropRetained(sid);
+        deletedEntries.push({ sid, projectHash, archived: wasArchived });
       } finally {
         useStore.getState().unmarkSessionDeleting?.(sid);
       }
@@ -848,8 +1305,36 @@ export function UnifiedSidebar() {
         .join('\n') + (res.failed.length > 8 ? `\n…等共 ${res.failed.length} 条失败` : '')
       : '';
     sessionMetaRef.current.clear();
+
+    if (deletedEntries.length > 0) {
+      const st = useStore.getState();
+      const delIds = deletedEntries.map((x) => x.sid);
+      const delSet = new Set(delIds);
+      st.removePinnedSessionMeta?.(delIds);
+      const byHash = new Map();
+      for (const item of deletedEntries) {
+        if (!item.projectHash) continue;
+        if (!byHash.has(item.projectHash)) byHash.set(item.projectHash, []);
+        byHash.get(item.projectHash).push(item);
+      }
+      for (const [hash, items] of byHash.entries()) {
+        const curList = useStore.getState().sessionsByProject?.[hash];
+        if (Array.isArray(curList)) {
+          const updated = curList.filter((s) => !delSet.has(s?.sessionId));
+          useStore.setState((s) => ({
+            sessionsByProject: { ...s.sessionsByProject, [hash]: updated },
+          }));
+          useStore.getState().syncProjectArchivedCount(hash, updated);
+        } else {
+          const archDelta = items.filter((x) => x.archived).length;
+          if (archDelta > 0) useStore.getState().adjustProjectArchivedCount(hash, -archDelta);
+        }
+      }
+    }
     for (const hash of touchedHashes) {
-      refreshProjectSessions(hash);
+      if (Array.isArray(useStore.getState().sessionsByProject?.[hash])) {
+        refreshProjectSessions(hash);
+      }
     }
     if (res.failed.length > 0) {
       await confirmDialog(
@@ -860,18 +1345,22 @@ export function UnifiedSidebar() {
   };
 
   // ── r13-p2-1:SessionItem 的稳定回调(memo 前提)────────────────────────────
-  // 直接写 onSelect={(s) => handleSelect(s, project)} 每次渲染都是新闭包,memo 恒失效。
-  // 这里用 ref 锁最新实现 + 按项目 hash 缓存 bound 对象:props 身份跨渲染稳定,
-  // 而项目数据经 projRef 每渲染刷新 → 回调拿到的永远是当前 project(不吃 stale 闭包)。
   const cbRef = useRef({});
   cbRef.current = { handleSelect, handleFork, handleArchive, handleDelete, togglePinSession, toggleSessionSelect };
   const projRef = useRef(new Map());
   const boundRef = useRef(new Map());
-  // 项目行元素 ref(按 hash 缓存,身份稳定):⋯ 菜单顶对齐要读所在行矩形。
+  // 项目行元素 ref(按 hash 缓存,身份稳定):⋯ 菜单顶对齐 + r285 定位滚动只绑主工作区行。
   const projRowRefs = useRef(new Map());
   const projectRowRef = useCallback((hash) => {
     let r = projRowRefs.current.get(hash);
     if (!r) { r = { current: null }; projRowRefs.current.set(hash, r); }
+    return r;
+  }, []);
+  // r302: 顶部置顶项目行独立 ref Map，绝不污染主列表 projRowRefs（守护 r285 顶栏工作区定位）。
+  const pinnedProjRowRefs = useRef(new Map());
+  const pinnedProjectRowRef = useCallback((hash) => {
+    let r = pinnedProjRowRefs.current.get(hash);
+    if (!r) { r = { current: null }; pinnedProjRowRefs.current.set(hash, r); }
     return r;
   }, []);
   const bindRow = useCallback((project) => {
@@ -884,66 +1373,125 @@ export function UnifiedSidebar() {
         onFork: (sess) => cbRef.current.handleFork(sess, projRef.current.get(hash)),
         onArchive: (sess) => cbRef.current.handleArchive(sess),
         onDelete: (sess) => cbRef.current.handleDelete(sess),
-        onTogglePin: (sid) => cbRef.current.togglePinSession(sid),
+        onTogglePin: (sessOrSid) => cbRef.current.togglePinSession(sessOrSid),
         onToggleSelect: (sess) => cbRef.current.toggleSessionSelect(sess),
       };
       boundRef.current.set(hash, b);
     }
     return b;
   }, []);
-  const flatSessions = useMemo(() => (view.groupMode === 'single'
-    ? flattenSessionRows(sessionsByProject, visibleHashes, pinnedSessSet)
+
+  const flatRawSessions = useMemo(() => (view.groupMode === 'single'
+    ? flattenSessionRows(sessionsByProject, singleCandidateHashes, null, { showArchived: sidebarFilters.archivedOnly })
       .filter((s) => !pendingIds.has(s.sessionId) && (!q || String(titleOf(s) || '').toLowerCase().includes(q)))
-    : EMPTY_ARRAY), [view.groupMode, sessionsByProject, visibleHashes, pinnedSessSet, pendingIds, q, titleOf]);
-  const groupSessionsByHash = useMemo(() => {
+    : EMPTY_ARRAY), [view.groupMode, sessionsByProject, singleCandidateHashes, sidebarFilters.archivedOnly, pendingIds, q, titleOf]);
+  const flatHiddenAutoCount = useMemo(() => {
+    if (view.groupMode !== 'single' || showAutomationSessions) return 0;
+    return flatRawSessions.filter((s) => s.isAutomation === true).length;
+  }, [view.groupMode, showAutomationSessions, flatRawSessions]);
+  const flatSessions = useMemo(() => (view.groupMode === 'single'
+    ? filterSessionsByCriteria(flatRawSessions, {
+      filters: sidebarFilters,
+      showAutomationSessions,
+      runningSessionIds,
+      pendingPermissionSessionIds,
+      unreadSessionIds,
+      xsPendingBySession,
+      skipArchivedFilter: true,
+    })
+    : EMPTY_ARRAY), [
+    view.groupMode, flatRawSessions, sidebarFilters, showAutomationSessions,
+    runningSessionIds, pendingPermissionSessionIds, unreadSessionIds, xsPendingBySession,
+  ]);
+
+  const computeGroupSessions = useCallback((projectList, openSet) => {
     const map = new Map();
-    if (view.groupMode === 'single') return map;
-    for (const project of sortedRows) {
+    const hiddenAutoMap = new Map();
+    for (const project of projectList) {
       const hash = project.hash;
-      if (!expandedSet.has(hash)) continue;
+      if (!openSet.has(hash)) continue;
       const rawSessions = sessionsByProject[hash];
       if (!Array.isArray(rawSessions)) continue;
-      const list = composePanelSessions({
+      const effectiveArchived = sidebarFilters.archivedOnly || archivedOpen.has(hash);
+      const baseList = composePanelSessions({
         sessions: rawSessions,
-        pinned: pinnedSessSet,
+        pinned: EMPTY_SET,
         query: q,
         titleOf,
-        showArchived: archivedOpen.has(hash),
+        showArchived: effectiveArchived,
       }).filter((s) => !pendingIds.has(s.sessionId));
-      map.set(hash, list);
+      const hiddenAuto = !showAutomationSessions
+        ? baseList.filter((s) => s.isAutomation === true).length
+        : 0;
+      const filtered = filterSessionsByCriteria(baseList, {
+        filters: sidebarFilters,
+        showAutomationSessions,
+        runningSessionIds,
+        pendingPermissionSessionIds,
+        unreadSessionIds,
+        xsPendingBySession,
+        skipArchivedFilter: true,
+      });
+      map.set(hash, filtered);
+      hiddenAutoMap.set(hash, hiddenAuto);
     }
-    return map;
-  }, [view.groupMode, sortedRows, expandedSet, sessionsByProject, pinnedSessSet, q, titleOf, archivedOpen, pendingIds]);
-  const visibleSessions = useMemo(() => {
-    const out = [];
-    if (view.groupMode === 'single') {
-      for (const s of flatSessions) {
-        if (s?.sessionId && !s.draft) out.push(s);
+    return { map, hiddenAutoMap };
+  }, [
+    sessionsByProject, sidebarFilters, archivedOpen, q, titleOf, pendingIds,
+    showAutomationSessions, runningSessionIds, pendingPermissionSessionIds,
+    unreadSessionIds, xsPendingBySession,
+  ]);
+
+  const { map: groupSessionsByHash, hiddenAutoMap: groupHiddenAutoByHash } = useMemo(
+    () => (view.groupMode === 'single'
+      ? { map: new Map(), hiddenAutoMap: new Map() }
+      : computeGroupSessions(sortedRows, expandedSet)),
+    [view.groupMode, computeGroupSessions, sortedRows, expandedSet],
+  );
+  const { map: pinnedGroupSessionsByHash, hiddenAutoMap: pinnedGroupHiddenAutoByHash } = useMemo(
+    () => (pinnedSectionCollapsed
+      ? { map: new Map(), hiddenAutoMap: new Map() }
+      : computeGroupSessions(pinnedView.projects, pinnedExpandedSet)),
+    [pinnedSectionCollapsed, computeGroupSessions, pinnedView.projects, pinnedExpandedSet],
+  );
+
+  // 三区可见会话采集与去重（置顶项目子列表 + 置顶单会话区 + 主列表/单列表），排除 draft / accessDenied / pendingIds
+  const { keys: visibleSessionKeys, sessions: visibleSessions } = useMemo(() => {
+    const pinnedProjectSessions = [];
+    if (!pinnedSectionCollapsed) {
+      for (const project of pinnedView.projects) {
+        const list = pinnedGroupSessionsByHash.get(project.hash);
+        if (list) pinnedProjectSessions.push(...list);
       }
+    }
+    const pinnedSingleSessions = !pinnedSectionCollapsed
+      ? pinnedView.sessions.filter((s) => s && !s.accessDenied && !pendingIds.has(s.sessionId))
+      : EMPTY_ARRAY;
+    const mainSessions = [];
+    if (view.groupMode === 'single') {
+      mainSessions.push(...flatSessions);
     } else {
       for (const project of sortedRows) {
         const list = groupSessionsByHash.get(project.hash);
-        if (!list) continue;
-        for (const s of list) {
-          if (s?.sessionId && !s.draft) out.push(s);
-        }
+        if (list) mainSessions.push(...list);
       }
     }
-    return out;
-  }, [view.groupMode, flatSessions, sortedRows, groupSessionsByHash]);
-  const visibleSessionKeys = useMemo(() => visibleSessions.map(sessKey), [visibleSessions]);
+    return collectVisibleSessionKeys({
+      pinnedProjectSessions,
+      pinnedSessions: pinnedSingleSessions,
+      mainSessions,
+      pendingIds,
+      keyOf: sessKey,
+    });
+  }, [
+    pinnedSectionCollapsed, pinnedView.projects, pinnedView.sessions, pinnedGroupSessionsByHash,
+    view.groupMode, flatSessions, sortedRows, groupSessionsByHash, pendingIds,
+  ]);
   useEffect(() => {
     if (!ms.selMode) return;
     for (const s of visibleSessions) sessionMetaRef.current.set(sessKey(s), s);
   }, [ms.selMode, visibleSessions]);
-  // r23-③:空态文案两处共用(平铺此前硬编「暂无会话」,把「系统拒绝访问」伪装成没有会话)。
-  // r24:拒访那一支补上真按钮 —— 原文案写着「点此查看处理办法」却是个纯 span,点了没反应。
-  // 按钮只在真有面板可跳的平台出现(showAccessSettingsButton,目前只有 macOS);
-  // 样式沿用 App.jsx git 横幅 tcc 分支那两枚小按钮,不另起一套。
-  // r26-E2:entry 按「当前渲染组的 projectHash」从 sessionsAccessErrorByProject 取
-  // ({hint, canOpenSettings} | undefined)—— A 项目的拒访不再染红 B 项目的空态。
-  // 平铺空态没有单一项目语境:取可见项目里第一条拒访错误(存在即说明「暂无会话」
-  // 可能是假象,与 r23-③「绝不能伪装成没有会话」同根因)。
+
   const flatAccessEntry = useMemo(() => {
     for (const p of singleModeRows) {
       const e = errByProject[p.hash];
@@ -951,21 +1499,57 @@ export function UnifiedSidebar() {
     }
     return undefined;
   }, [singleModeRows, errByProject]);
-  const emptyHint = (fallback, entry) => {
-    const text = sessionEmptyHint({ accessError: entry?.hint, query: q, fallback });
-    if (!entry) return text;
-    return (
-      <span className="text-amber-700" title={entry.hint}>
-        {text}
-        {showAccessSettingsButton({ accessError: entry.hint, canOpenSettings: entry.canOpenSettings }) && (
+  const enableShowAutomation = async () => {
+    const res = await useStore.getState().putSidebarView({ showAutomationSessions: true });
+    if (res && res.ok === false) notifySidebarError(res.error || '写入侧栏视图偏好失败，请重试');
+  };
+  const emptyHint = (fallback, entry, { hiddenAutoCount = 0 } = {}) => {
+    if (entry) {
+      const text = sessionEmptyHint({ accessError: entry?.hint, query: q, fallback });
+      return (
+        <span className="text-amber-700" title={entry.hint}>
+          {text}
+          {showAccessSettingsButton({ accessError: entry.hint, canOpenSettings: entry.canOpenSettings }) && (
+            <button
+              type="button"
+              onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
+              className="ml-1.5 px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium align-middle"
+              title="打开「系统设置 → 隐私与安全性 → 完全磁盘访问」；已勾选的先取消再重新勾选"
+            >打开系统设置</button>
+          )}
+        </span>
+      );
+    }
+    if (q) return '没有匹配的会话';
+    if (!showAutomationSessions && hiddenAutoCount > 0) {
+      return (
+        <span className="inline-flex flex-wrap items-center gap-1.5">
+          <span>已隐藏 {hiddenAutoCount} 条自动化会话</span>
           <button
-            onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-            className="ml-1.5 px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium align-middle"
-            title="打开「系统设置 → 隐私与安全性 → 完全磁盘访问」；已勾选的先取消再重新勾选"
-          >打开系统设置</button>
-        )}
-      </span>
-    );
+            type="button"
+            onClick={() => void enableShowAutomation()}
+            className="text-accent hover:underline font-medium"
+          >
+            显示自动化
+          </button>
+        </span>
+      );
+    }
+    if (activeFilterTags.length > 0) {
+      return (
+        <span className="inline-flex flex-wrap items-center gap-1.5">
+          <span>没有符合当前筛选条件的会话</span>
+          <button
+            type="button"
+            onClick={() => resetSidebarFilters()}
+            className="text-accent hover:underline font-medium"
+          >
+            重置筛选
+          </button>
+        </span>
+      );
+    }
+    return fallback;
   };
 
   // ── 添加项目(系统选择器/路径弹窗/cgui:add-project,原 ProjectList 逻辑原样)────
@@ -1561,6 +2145,55 @@ export function UnifiedSidebar() {
           )}
         </div>
       </div>
+      {sidebarNotice && (
+        <div
+          role="status"
+          data-testid="sidebar-error-banner"
+          className="mx-2.5 mb-2 px-2.5 py-1.5 rounded-md border border-amber-300/70 bg-amber-50/90 text-[11px] text-amber-900 font-body flex items-center justify-between gap-2"
+        >
+          <span className="min-w-0 break-words">{sidebarNotice}</span>
+          <button
+            type="button"
+            onClick={() => setSidebarNotice('')}
+            aria-label="关闭提示"
+            className="shrink-0 p-0.5 rounded hover:bg-amber-200/60 text-amber-800"
+          >
+            <X size={11} />
+          </button>
+        </div>
+      )}
+      {activeFilterTags.length > 0 && (
+        <div
+          data-testid="sidebar-filter-bar"
+          className="mx-2.5 mb-2 px-2 py-1.5 rounded-md bg-accent-subtle/50 border border-accent/20 flex flex-wrap items-center gap-1 text-[10.5px] font-body"
+        >
+          {activeFilterTags.map((tag) => (
+            <span
+              key={tag.key}
+              className="inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 rounded bg-canvas border border-canvas-deep/60 text-ink-soft"
+            >
+              <span>{tag.label}</span>
+              <button
+                type="button"
+                aria-label={`移除筛选 ${tag.label}`}
+                onClick={() => setSidebarFilters({ [tag.key]: DEFAULT_SIDEBAR_FILTERS[tag.key] })}
+                className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-ink"
+              >
+                <X size={9} />
+              </button>
+            </span>
+          ))}
+          <button
+            type="button"
+            data-testid="sidebar-reset-filters"
+            onClick={() => resetSidebarFilters()}
+            className="ml-auto inline-flex items-center gap-0.5 text-accent hover:underline shrink-0 font-medium"
+          >
+            <RotateCcw size={10} />
+            <span>重置筛选</span>
+          </button>
+        </div>
+      )}
       {ms.selMode && (
         <BatchBar
           count={ms.count}
@@ -1573,13 +2206,30 @@ export function UnifiedSidebar() {
           selectedSet={ms.selected}
         />
       )}
+      {/* 删除撤销条(多条叠加,每条独立倒计时;DOM 序置前避免标题含「撤销」字的会话行抢占焦点/辅助定位) */}
+      {pendingDeletes.length > 0 && (
+        <div className="absolute bottom-3 left-3 right-3 z-20 flex flex-col gap-1.5 max-h-[45%] overflow-y-auto">
+          {pendingDeletes.map((p) => (
+            <div key={p.session.sessionId} className="glass-popover px-3 py-2 flex items-center gap-2 animate-fade-in min-w-0">
+              <Trash2 size={13} className="text-red-400 shrink-0" />
+              <span className="text-[11.5px] text-ink-soft font-body truncate flex-1 min-w-0">
+                已删除「{titleOf(p.session).slice(0, 18) || '(空会话)'}」
+              </span>
+              <span className="text-[11px] text-ink-faint font-mono shrink-0">{p.secondsLeft}s</span>
+              <button
+                type="button"
+                onClick={() => undoDelete(p.session.sessionId)}
+                className="shrink-0 px-2 py-0.5 text-[11px] rounded font-body bg-accent/15 text-accent hover:bg-accent/25 transition-colors"
+              >撤销</button>
+            </div>
+          ))}
+        </div>
+      )}
       <div ref={listScrollRef} className="relative flex-1 overflow-y-auto px-2 stagger">
         {searchQuery.length >= 2 && (
           <GlobalSearchResults q={searchQuery} onPick={handlePickHit} />
         )}
         {q && (
-          // r143:死状态的受害者是鼠标用户 —— 可见的「为什么只剩几条」和可见的出口才是根治
-          // (位置与措辞参考本文件 :1187 的空态提示 emptyHint)。
           <div data-cgui="sidebar-search-filter-hint"
             className="px-3 py-2 flex items-center justify-between gap-2 text-[11px] text-ink-faint font-body">
             <span>已按搜索词过滤 · 匹配 {queryMatchCount} 条会话</span>
@@ -1587,15 +2237,257 @@ export function UnifiedSidebar() {
               className="shrink-0 text-accent hover:underline">清空</button>
           </div>
         )}
-        {/* ── r13-① dsh 折叠树:项目行(chevron+名称)点击折叠/展开,展开时行下直接列
-            该项目会话(两页合一,「返回项目列表」退役)。hover 操作收敛为「+」新建与
-            「⋯」菜单(在文件夹中显示/置顶/隐藏/worktree/归档,p5-2 弹层口径),现有能力
-            一个不丢。会话行组件原样复用(16px 槽/点体系/⋯菜单/title-only 零回退)。
-            WKWebView 禁 button 嵌 button:行是 div role=button,操作键是 absolute
-            兄弟按钮组(沿用既有规避)。r10 数据层(sessionsByProject 懒拉/置顶广播/
-            虚拟节点)零改动。 ── */}
+
+        {/* ── r302: 顶部独立「置顶」栏目（支持置顶工作区文件夹与单个会话；等待 hiddenLoaded 防止隐藏项首帧闪烁） ── */}
+        {hiddenLoaded && pinnedView.visibleCount > 0 && (
+          <section
+            data-testid="pinned-section"
+            className="mb-2 pb-1.5 border-b border-canvas-deep/55"
+          >
+            <button
+              type="button"
+              data-testid="pinned-section-toggle"
+              aria-label={pinnedSectionCollapsed ? '展开置顶栏目' : '折叠置顶栏目'}
+              aria-expanded={!pinnedSectionCollapsed}
+              onClick={handleTogglePinnedSection}
+              className="w-full px-2 py-1 rounded-md flex items-center gap-1.5 text-left text-[11px] font-medium text-ink-faint hover:text-ink hover:bg-canvas-warm/50 transition-colors font-body"
+            >
+              <ChevronRight size={11} className={`shrink-0 transition-transform ${pinnedSectionCollapsed ? '' : 'rotate-90'}`} />
+              <Pin size={10} className="text-accent fill-accent shrink-0" />
+              <span>置顶</span>
+              <span className="ml-auto text-[10px] font-mono tabular-nums text-ink-faint">
+                {pinnedView.visibleCount < pinnedView.baseCount
+                  ? `${pinnedView.visibleCount}/${pinnedView.baseCount}`
+                  : String(pinnedView.baseCount)}
+              </span>
+            </button>
+            {!pinnedSectionCollapsed && (
+              <div className="mt-0.5 space-y-0.5">
+                {pinnedView.projects.map((project) => {
+                  const hash = project.hash;
+                  const isSelProj = selectedProject?.hash === hash;
+                  const isPinOpen = pinnedExpandedSet.has(hash);
+                  const xsProjectCount = isPinOpen ? 0 : xsProjectPending(xsProjectMap, project.path);
+                  const rawSessions = sessionsByProject[hash];
+                  const showArchived = sidebarFilters.archivedOnly || archivedOpen.has(hash);
+                  const activeCount = Array.isArray(rawSessions) ? rawSessions.filter((s) => !s.archived).length : null;
+                  const archivedCount = Array.isArray(rawSessions) ? rawSessions.filter((s) => !!s.archived).length : null;
+                  const hasArchiveToggle = archivedCount != null && (activeCount > 0 || archivedCount > 0);
+                  const groupSessions = pinnedGroupSessionsByHash.get(hash) || EMPTY_ARRAY;
+                  const hiddenAutoCount = pinnedGroupHiddenAutoByHash.get(hash) || 0;
+                  return (
+                    <div key={`pin-proj:${hash}`}>
+                      <div className="relative group">
+                        <div
+                          ref={pinnedProjectRowRef(hash)}
+                          role="button"
+                          tabIndex={0}
+                          data-cgui="project-row"
+                          data-pinned="true"
+                          aria-expanded={isPinOpen}
+                          onClick={() => togglePinnedProject(hash)}
+                          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); togglePinnedProject(hash); } }}
+                          title={`${formatPath(project.path)}${project.virtual ? '（未落盘）' : ''}`}
+                          className={`w-full text-left pl-2 pr-[76px] py-1.5 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 ${
+                            isSelProj ? 'bg-canvas-warm/50' : 'hover:bg-canvas-warm/35'
+                          }`}
+                        >
+                          <ChevronRight size={12} className={`text-ink-faint shrink-0 transition-transform ${isPinOpen ? 'rotate-90' : ''}`} />
+                          <StatusDot running={runningCwds.has(project.path)} lastActivity={project.lastActivity} />
+                          <span className="text-[13px] text-ink-soft truncate font-body min-w-0">
+                            {formatPathShort(project.path)}
+                          </span>
+                          {project.isWorktree && (
+                            <span className="text-[9px] px-1 py-0.5 bg-canvas-deep/60 text-ink-faint rounded font-mono shrink-0" title="Git worktree(独立工作树,非主仓目录)">⎇</span>
+                          )}
+                          <Pin size={9} className="text-accent fill-accent shrink-0" />
+                          {xsProjectCount > 0 && (
+                            <span className="ml-auto shrink-0 flex items-center" title={`${xsProjectCount} 条跨会话消息待处理`}>
+                              <span className="inline-flex items-center gap-0.5 px-1 rounded-full bg-accent/12 text-accent text-[10px] leading-4 font-body">
+                                <CornerLeftUp size={9} className="shrink-0" />
+                                <span data-testid="xs-unread-project" className="tabular-nums">{xsProjectCount}</span>
+                              </span>
+                            </span>
+                          )}
+                        </div>
+                        <div className="absolute top-1/2 -translate-y-1/2 right-1 flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={(e) => { e.stopPropagation(); void togglePinProject(hash); }}
+                            className="opacity-100 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:opacity-100 transition-opacity p-1 hover:bg-canvas-deep/60 rounded-md"
+                            aria-label="取消置顶"
+                            title="取消置顶"
+                          >
+                            <PinOff size={12} className="text-ink-muted hover:text-accent" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => { e.stopPropagation(); handleNew(project); }}
+                            className="opacity-100 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:opacity-100 transition-opacity p-1 hover:bg-canvas-deep/60 rounded-md"
+                            aria-label="新建会话"
+                            title="新建会话"
+                          >
+                            <Plus size={13} className="text-ink-muted" />
+                          </button>
+                          <ProjectRowMenu
+                            project={project}
+                            rowRef={pinnedProjectRowRef(hash)}
+                            pinned
+                            showArchived={showArchived}
+                            hasArchiveToggle={hasArchiveToggle}
+                            archivedCount={archivedCount}
+                            globalArchivedOnly={!!sidebarFilters.archivedOnly}
+                            onExitGlobalArchived={() => setSidebarFilters({ archivedOnly: false })}
+                            onReveal={(e) => revealProject(project, e)}
+                            onTogglePin={() => void togglePinProject(hash)}
+                            onHide={() => toggleHidden(hash)}
+                            onWorktree={() => openWorktreePicker(project)}
+                            onToggleArchived={() => { if (!pinnedExpandedSet.has(hash)) togglePinnedProject(hash); toggleArchivedView(hash); }}
+                          />
+                        </div>
+                      </div>
+                      {isPinOpen && (
+                        <div className="pb-1">
+                          <GitInitBanner cwd={project.path} />
+                          {rawSessions === undefined ? (
+                            <div className="px-3 py-3 text-[11px] text-ink-faint font-body flex items-center gap-1.5">
+                              <Loader2 size={11} className="animate-spin" />加载会话…
+                            </div>
+                          ) : groupSessions.length === 0 ? (
+                            <div className="px-3 py-2.5 text-[11px] text-ink-faint font-body">
+                              {emptyHint(showArchived ? '没有已归档的会话' : '暂无会话,点行尾「+」新建', errByProject[hash], { hiddenAutoCount })}
+                            </div>
+                          ) : groupSessions.map((session) => (
+                            <SessionItem
+                              key={`pin-proj-${hash}:${session.sessionId}`}
+                              session={session}
+                              isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
+                              {...bindRow(project)}
+                              forking={forking === session.sessionId}
+                              running={runningSessionIds.has(session.sessionId)}
+                              pinned={pinnedSessSet.has(session.sessionId)}
+                              selMode={ms.selMode}
+                              checked={ms.selMode && ms.selected.has(sessKey(session))}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {pinnedView.sessions.filter((s) => !pendingIds.has(s.sessionId)).map((session) => {
+                  const proj = projByHash.get(session.projectHash) || {
+                    hash: session.projectHash || '',
+                    path: session.projectPath || '',
+                  };
+                  const projLabel = formatPathShort(session.projectPath || proj.path || '');
+                  if (session.accessDenied === true) {
+                    const isGuideOpen = expandedDeniedSid === session.sessionId;
+                    const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '');
+                    return (
+                      <div key={`pin-sess:${session.sessionId}`} data-testid="pinned-session-restricted" className="rounded-md">
+                        <div className="flex items-center gap-1 min-w-0">
+                          {ms.selMode && (
+                            <input
+                              type="checkbox"
+                              disabled
+                              checked={false}
+                              readOnly
+                              aria-label="权限受限会话不可勾选"
+                              className="ml-2 shrink-0 opacity-40 cursor-not-allowed"
+                            />
+                          )}
+                          <div
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => setExpandedDeniedSid((cur) => (cur === session.sessionId ? null : session.sessionId))}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                setExpandedDeniedSid((cur) => (cur === session.sessionId ? null : session.sessionId));
+                              }
+                            }}
+                            title="系统拒绝访问该会话目录，点击查看权限指引"
+                            className="flex-1 min-w-0 text-left px-2.5 py-1.5 rounded-md cursor-pointer hover:bg-amber-50/70 transition-colors flex items-center gap-1.5"
+                          >
+                            <AlertTriangle size={12} className="text-amber-600 shrink-0" />
+                            <span className="text-[12px] text-amber-800 truncate font-body min-w-0">
+                              无法读取（权限受限 · {session.sessionId.slice(0, 8)}）
+                            </span>
+                            {projLabel && (
+                              <span className="text-[10px] text-ink-faint truncate max-w-[32%] shrink-0 font-body">
+                                {projLabel}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="pinned-unpin-session"
+                            aria-label="取消置顶"
+                            title="取消置顶"
+                            onClick={(e) => { e.stopPropagation(); void togglePinSession(session); }}
+                            className="shrink-0 h-6 w-6 rounded-md inline-flex items-center justify-center text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"
+                          >
+                            <PinOff size={12} />
+                          </button>
+                        </div>
+                        {isGuideOpen && (
+                          <div className="mx-2 mb-1 px-2.5 py-1.5 rounded-md bg-amber-50/80 border border-amber-200/80 text-[10.5px] text-amber-900 font-body space-y-1">
+                            <div>系统拒绝访问该置顶会话目录，本地会话文件未丢失。请在系统设置授予完全磁盘访问权限后重试。</div>
+                            {isMac && (
+                              <button
+                                type="button"
+                                onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
+                                className="px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium"
+                              >
+                                打开系统设置
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+                  return (
+                    <div
+                      key={`pin-sess:${session.sessionId}`}
+                      className="flex items-center gap-0.5 min-w-0 group/pin"
+                    >
+                      <div className="flex-1 min-w-0">
+                        <SessionItem
+                          session={session}
+                          projectLabel={projLabel}
+                          isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
+                          {...bindRow(proj)}
+                          forking={forking === session.sessionId}
+                          running={runningSessionIds.has(session.sessionId)}
+                          pinned={pinnedSessSet.has(session.sessionId)}
+                          selMode={ms.selMode}
+                          checked={ms.selMode && ms.selected.has(sessKey(session))}
+                        />
+                      </div>
+                      {!ms.selMode && (
+                        <button
+                          type="button"
+                          data-testid="pinned-unpin-session"
+                          aria-label="取消置顶"
+                          title="取消置顶"
+                          onClick={(e) => { e.stopPropagation(); void togglePinSession(session); }}
+                          className="shrink-0 h-6 w-6 rounded-md inline-flex items-center justify-center text-ink-faint hover:text-accent hover:bg-canvas-warm transition-all [@media(hover:hover)_and_(pointer:fine)]:w-0 [@media(hover:hover)_and_(pointer:fine)]:p-0 [@media(hover:hover)_and_(pointer:fine)]:border-0 [@media(hover:hover)_and_(pointer:fine)]:overflow-hidden [@media(hover:hover)_and_(pointer:fine)]:pointer-events-none [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/pin:w-6 [@media(hover:hover)_and_(pointer:fine)]:group-hover/pin:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-hover/pin:pointer-events-auto [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/pin:w-6 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/pin:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/pin:pointer-events-auto"
+                        >
+                          <PinOff size={12} />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
         {/* r13-② 单列表模式:项目行隐藏,全部会话跨项目平铺按时间(会话行样式不变)。 */}
-        {view.groupMode === 'single' && flatSessions.map((session) => {
+        {hiddenLoaded && view.groupMode === 'single' && flatSessions.map((session) => {
           const proj = projByHash.get(session.projectHash) || { hash: session.projectHash, path: session.projectPath || '' };
           return (
             <SessionItem
@@ -1611,22 +2503,27 @@ export function UnifiedSidebar() {
             />
           );
         })}
-        {view.groupMode === 'single' && flatSessions.length === 0 && (
-          // r24:平铺模式下"全部项目都被隐藏"是过滤生效后**新出现**的空态。兜底若还写
-          // 「暂无会话」,又是一次"空列表骗人"(分组模式那边早有专门措辞,见下方 hiddenOnly)。
-          <div className="px-3 py-2.5 text-[11px] text-ink-faint font-body">{emptyHint(hiddenOnly ? '所有工作区都已隐藏' : '暂无会话', flatAccessEntry)}</div>
+        {hiddenLoaded && view.groupMode === 'single' && flatSessions.length === 0 && (
+          <div className="px-3 py-2.5 text-[11px] text-ink-faint font-body">
+            {singleLoading ? (
+              <span className="inline-flex items-center gap-1.5">
+                <Loader2 size={11} className="animate-spin" />正在加载会话…
+              </span>
+            ) : emptyHint(hiddenOnly ? '所有工作区都已隐藏' : '暂无会话', flatAccessEntry, { hiddenAutoCount: flatHiddenAutoCount })}
+          </div>
         )}
-        {view.groupMode !== 'single' && sortedRows.map((project) => {
+        {hiddenLoaded && view.groupMode !== 'single' && sortedRows.map((project) => {
           const hash = project.hash;
           const isSelProj = selectedProject?.hash === hash;
           const isOpen = expandedSet.has(hash);
           const xsProjectCount = isOpen ? 0 : xsProjectPending(xsProjectMap, project.path);
           const rawSessions = sessionsByProject[hash];
-          const showArchived = archivedOpen.has(hash);
+          const showArchived = sidebarFilters.archivedOnly || archivedOpen.has(hash);
           const activeCount = Array.isArray(rawSessions) ? rawSessions.filter((s) => !s.archived).length : null;
           const archivedCount = Array.isArray(rawSessions) ? rawSessions.filter((s) => !!s.archived).length : null;
           const hasArchiveToggle = archivedCount != null && (activeCount > 0 || archivedCount > 0);
           const groupSessions = groupSessionsByHash.get(hash) || EMPTY_ARRAY;
+          const hiddenAutoCount = groupHiddenAutoByHash.get(hash) || 0;
           return (
             <div key={hash} className="border-b border-canvas-deep/25">
               <div className="relative group">
@@ -1635,12 +2532,12 @@ export function UnifiedSidebar() {
                   role="button"
                   tabIndex={0}
                   data-cgui="project-row"
+                  data-pinned={pinnedProjSet.has(hash) ? 'true' : undefined}
                   aria-expanded={isOpen}
                   onClick={() => toggleProject(hash)}
                   onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleProject(hash); } }}
                   onPointerEnter={() => {
-                    // r13-②:拖拽中滑过其他非置顶行 → 本地预览重排(松手才落 prefs)
-                    if (drag && drag.hash !== hash && !pinnedProjSet.has(hash)) {
+                    if (drag && drag.hash !== hash) {
                       setDrag((d) => d && ({ ...d, preview: reorderManual(d.preview, d.hash, d.preview.indexOf(hash)) }));
                     }
                   }}
@@ -1658,7 +2555,6 @@ export function UnifiedSidebar() {
                     <span className="text-[9px] px-1 py-0.5 bg-canvas-deep/60 text-ink-faint rounded font-mono shrink-0" title="Git worktree(独立工作树,非主仓目录)">⎇</span>
                   )}
                   {pinnedProjSet.has(hash) && <Pin size={9} className="text-accent fill-accent shrink-0" />}
-                  {/* r151b:项目折叠时汇总该项目下所有会话的待处理条数;展开时由各会话行显示 */}
                   {xsProjectCount > 0 && (
                     <span className="ml-auto shrink-0 flex items-center" title={`${xsProjectCount} 条跨会话消息待处理`}>
                       <span className="inline-flex items-center gap-0.5 px-1 rounded-full bg-accent/12 text-accent text-[10px] leading-4 font-body">
@@ -1669,13 +2565,14 @@ export function UnifiedSidebar() {
                   )}
                 </div>
                 <div className="absolute top-1/2 -translate-y-1/2 right-1 flex items-center gap-0.5">
-                  {view.sortMode === 'manual' && !pinnedProjSet.has(hash) && (
+                  {dragEnabled && (
                     <button
-                      onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); setDrag({ hash, preview: nonPinnedHashes }); }}
+                      type="button"
+                      onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); setDrag({ hash, preview: manualOrderHashes }); }}
                       onClick={(e) => e.stopPropagation()}
                       className="hidden md:flex opacity-0 group-hover:opacity-100 transition-opacity p-1 rounded-md cursor-grab active:cursor-grabbing"
                       aria-label="拖拽排序"
-                      title="拖拽重排(置顶工作区恒在最前)"
+                      title="拖拽重排"
                     >
                       <GripVertical size={12} className="text-ink-faint" />
                     </button>
@@ -1684,7 +2581,7 @@ export function UnifiedSidebar() {
                     data-cgui="new-session-btn"
                     data-tour="new-session"
                     onClick={(e) => { e.stopPropagation(); handleNew(project); }}
-                    className="opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity p-1 hover:bg-canvas-deep/60 rounded-md"
+                    className="opacity-100 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:opacity-100 transition-opacity p-1 hover:bg-canvas-deep/60 rounded-md"
                     aria-label="新建会话"
                     title="新建会话"
                   >
@@ -1697,8 +2594,10 @@ export function UnifiedSidebar() {
                     showArchived={showArchived}
                     hasArchiveToggle={hasArchiveToggle}
                     archivedCount={archivedCount}
+                    globalArchivedOnly={!!sidebarFilters.archivedOnly}
+                    onExitGlobalArchived={() => setSidebarFilters({ archivedOnly: false })}
                     onReveal={(e) => revealProject(project, e)}
-                    onTogglePin={() => togglePinProject(hash)}
+                    onTogglePin={() => void togglePinProject(hash)}
                     onHide={() => toggleHidden(hash)}
                     onWorktree={() => openWorktreePicker(project)}
                     onToggleArchived={() => { if (!expandedSet.has(hash)) toggleProject(hash); toggleArchivedView(hash); }}
@@ -1714,7 +2613,7 @@ export function UnifiedSidebar() {
                     </div>
                   ) : groupSessions.length === 0 ? (
                     <div className="px-3 py-2.5 text-[11px] text-ink-faint font-body">
-                      {emptyHint(showArchived ? '没有已归档的会话' : '暂无会话,点行尾「+」新建', errByProject[hash])}
+                      {emptyHint(showArchived ? '没有已归档的会话' : '暂无会话,点行尾「+」新建', errByProject[hash], { hiddenAutoCount })}
                     </div>
                   ) : groupSessions.map((session) => (
                     <SessionItem
@@ -1734,65 +2633,61 @@ export function UnifiedSidebar() {
             </div>
           );
         })}
-        {view.groupMode !== 'single' && rows.length === 0 && (
+        {hiddenLoaded && view.groupMode !== 'single' && rows.length === 0 && (
           <div className="px-4 py-8 text-center">
-            {/* r26-E3(C-E3 延伸契约):顶层 projects 目录整体被拒访(EACCES/EPERM)时,
-                「没有找到项目」同样是伪装 —— 显示真实原因,与组内会话空态同一套提示
-                (琥珀色 hint + macOS「打开系统设置」按钮)。store.projectsAccessError
-                由 PKG-2 的 fetchProjects 403 分支产出,这里只读不自拉;undefined=正常。 */}
-            {!q && !hiddenOnly && projectsAccessError ? (
+            {projectsAccessError ? (
               <p className="text-xs text-amber-700 font-body" title={projectsAccessError.hint}>
                 {projectsAccessError.hint || ACCESS_DENIED_HINT}
                 {projectsAccessError.canOpenSettings && (
                   <button
+                    type="button"
                     onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
                     className="ml-1.5 px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium align-middle"
                     title="打开「系统设置 → 隐私与安全性 → 完全磁盘访问」；已勾选的先取消再重新勾选"
                   >打开系统设置</button>
                 )}
               </p>
+            ) : q ? (
+              <p className="text-xs text-ink-faint font-body">没有匹配的工作区</p>
+            ) : activeFilterTags.length > 0 ? (
+              <div className="space-y-2.5">
+                <p className="text-xs text-ink-faint font-body">没有符合当前筛选条件的工作区</p>
+                <button
+                  type="button"
+                  onClick={() => resetSidebarFilters()}
+                  className="px-3 py-1.5 rounded-full bg-accent text-on-accent text-[12px] font-body"
+                >
+                  重置筛选
+                </button>
+              </div>
             ) : (
-              <p className="text-xs text-ink-faint font-body">
-                {q ? '没有匹配的工作区' : hiddenOnly ? '所有工作区都已隐藏' : '没有找到工作区'}
-              </p>
-            )}
-            {!q && !hiddenOnly && (
-              <button
-                onClick={openAddProject}
-                className="mt-3 px-3 py-1.5 rounded-full bg-accent text-on-accent text-[12px] font-body"
-              >
-                添加工作区文件夹
-              </button>
-            )}
-            {hiddenOnly && (
-              <button
-                onClick={() => { const next = new Set(); setHidden(next); persistHidden(next); }}
-                className="mt-3 px-3 py-1.5 rounded-full bg-accent text-on-accent text-[12px] font-body"
-              >
-                显示全部工作区
-              </button>
+              <>
+                <p className="text-xs text-ink-faint font-body">
+                  {hiddenOnly ? '所有工作区都已隐藏' : '没有找到工作区'}
+                </p>
+                {!hiddenOnly && (
+                  <button
+                    type="button"
+                    onClick={openAddProject}
+                    className="mt-3 px-3 py-1.5 rounded-full bg-accent text-on-accent text-[12px] font-body"
+                  >
+                    添加工作区文件夹
+                  </button>
+                )}
+                {hiddenOnly && (
+                  <button
+                    type="button"
+                    onClick={() => { const next = new Set(); setHidden(next); useStore.getState().applyHiddenProjects([]); persistHidden(next); }}
+                    className="mt-3 px-3 py-1.5 rounded-full bg-accent text-on-accent text-[12px] font-body"
+                  >
+                    显示全部工作区
+                  </button>
+                )}
+              </>
             )}
           </div>
         )}
       </div>
-      {/* 删除撤销条(多条叠加,每条独立倒计时;原 SessionList 逻辑) */}
-      {pendingDeletes.length > 0 && (
-        <div className="absolute bottom-3 left-3 right-3 z-20 flex flex-col gap-1.5 max-h-[45%] overflow-y-auto">
-          {pendingDeletes.map((p) => (
-            <div key={p.session.sessionId} className="glass-popover px-3 py-2 flex items-center gap-2 animate-fade-in min-w-0">
-              <Trash2 size={13} className="text-red-400 shrink-0" />
-              <span className="text-[11.5px] text-ink-soft font-body truncate flex-1 min-w-0">
-                已删除「{titleOf(p.session).slice(0, 18) || '(空会话)'}」
-              </span>
-              <span className="text-[11px] text-ink-faint font-mono shrink-0">{p.secondsLeft}s</span>
-              <button
-                onClick={() => undoDelete(p.session.sessionId)}
-                className="shrink-0 px-2 py-0.5 text-[11px] rounded font-body bg-accent/15 text-accent hover:bg-accent/25 transition-colors"
-              >撤销</button>
-            </div>
-          ))}
-        </div>
-      )}
       {addDialogOpen && createPortal(
         <div className="fixed inset-0 z-[80] bg-black/25 flex items-end md:items-center justify-center p-3">
           <div className="w-full max-w-md rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden">

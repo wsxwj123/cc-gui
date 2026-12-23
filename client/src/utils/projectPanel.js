@@ -182,15 +182,16 @@ const wrapFlatRow = (s, projectHash) => {
  * r26-I8:pinned(可选,Set/数组 sessionId)给定时置顶会话前置 —— 与分组模式
  * composePanelSessions 同语义;pinned 间仍按时间降序。不传 = 纯时间序(旧语义不变)。
  */
-export function flattenSessionRows(sessionsByProject, visibleHashes, pinned) {
+export function flattenSessionRows(sessionsByProject, visibleHashes, pinned, opts = {}) {
   const visible = visibleHashes instanceof Set ? visibleHashes
     : (Array.isArray(visibleHashes) ? new Set(visibleHashes) : null); // 不传 = 不过滤(旧调用方语义不变)
   const pinnedSet = pinned == null ? null : (pinned instanceof Set ? pinned : new Set(pinned));
+  const showArchived = !!opts?.showArchived;
   const out = [];
   for (const [projectHash, sessions] of Object.entries(sessionsByProject || {})) {
     if (visible && !visible.has(projectHash)) continue;
     for (const s of sessions || []) {
-      if (s && !s.archived) out.push(wrapFlatRow(s, projectHash));
+      if (s && !!s.archived === showArchived) out.push(wrapFlatRow(s, projectHash));
     }
   }
   const tsOfRow = (r) => (r.lastActivity ? new Date(r.lastActivity).getTime() : -1);
@@ -296,7 +297,7 @@ export function clampPaneIndex(i, paneCount) {
 // (调用方据此跳过 set,订阅零通知)。
 // r26-I9:字段清单补 customTitle/aiTitle —— 标题改了但其它字段全同时,旧清单判「行相等」
 // 复用旧对象身份,新标题永远渲染不出来(改标题不重渲)。
-const SESSION_ROW_FIELDS = ['sessionId', 'firstPrompt', 'archived', 'messageCount', 'model', 'lastActivity', 'projectPath', 'projectHash', 'customTitle', 'aiTitle'];
+const SESSION_ROW_FIELDS = ['sessionId', 'firstPrompt', 'archived', 'messageCount', 'model', 'lastActivity', 'projectPath', 'projectHash', 'customTitle', 'aiTitle', 'isAutomation'];
 
 export function sameSessionRow(a, b) {
   if (a === b) return true;
@@ -358,4 +359,419 @@ export function computeRevealScrollTop({
   const pad = Number.isFinite(paddingTop) ? paddingTop : 6;
   const maxScroll = Math.max(0, scrollH - clientH);
   return Math.max(0, Math.min(maxScroll, rowTop - pad));
+}
+
+// ── r302: 侧栏临时筛选（单一数据源）、项目预裁、置顶合成与三区多选去重 ───────────
+const DAY_MS = 86_400_000;
+
+export const DEFAULT_SIDEBAR_FILTERS = Object.freeze({
+  timeRange: 'all',
+  statusFilter: 'all',
+  archivedOnly: false,
+});
+
+export const SIDEBAR_FILTER_DEFS = Object.freeze([
+  {
+    key: 'timeRange',
+    defaultValue: 'all',
+    labels: Object.freeze({
+      today: '今天',
+      '7d': '最近 7 天',
+      '30d': '最近 30 天',
+    }),
+  },
+  {
+    key: 'statusFilter',
+    defaultValue: 'all',
+    labels: Object.freeze({
+      running: '运行中',
+      attention: '待处理 / 未读',
+    }),
+  },
+  {
+    key: 'archivedOnly',
+    defaultValue: false,
+    labels: Object.freeze({
+      true: '仅看已归档',
+    }),
+  },
+]);
+
+export function getActiveFilterTags(filters = DEFAULT_SIDEBAR_FILTERS) {
+  const f = filters || DEFAULT_SIDEBAR_FILTERS;
+  const tags = [];
+  for (const def of SIDEBAR_FILTER_DEFS) {
+    const val = f[def.key];
+    if (val === undefined || val === def.defaultValue) continue;
+    const label = def.labels[String(val)];
+    if (label) tags.push({ key: def.key, value: val, label });
+  }
+  return tags;
+}
+
+export function normalizeComparePath(p) {
+  if (typeof p !== 'string' || !p) return '';
+  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+export function timeRangeCutoffMs(timeRange, nowMs = Date.now()) {
+  if (timeRange === 'today') return nowMs - DAY_MS;
+  if (timeRange === '7d') return nowMs - 7 * DAY_MS;
+  if (timeRange === '30d') return nowMs - 30 * DAY_MS;
+  return -Infinity;
+}
+
+function toSet(v) {
+  if (v instanceof Set) return v;
+  if (Array.isArray(v)) return new Set(v);
+  return new Set();
+}
+
+export function isSessionAttention(session, {
+  pendingPermissionSessionIds = null,
+  unreadSessionIds = null,
+  xsPendingBySession = null,
+} = {}) {
+  const sid = session?.sessionId;
+  if (!sid) return false;
+  if (pendingPermissionSessionIds && pendingPermissionSessionIds.has(sid)) return true;
+  if (unreadSessionIds && unreadSessionIds.has(sid)) return true;
+  if (xsPendingBySession && (xsPendingBySession[sid] || 0) > 0) return true;
+  return false;
+}
+
+function resolveSessionProjectHash(sid, { sessionsByProject = {}, pinnedSessionMeta = {}, paneSessions = [] } = {}) {
+  if (!sid) return null;
+  if (pinnedSessionMeta && pinnedSessionMeta[sid]?.projectHash) return pinnedSessionMeta[sid].projectHash;
+  for (const p of paneSessions || []) {
+    if (p?.sessionId === sid && p.projectHash) return p.projectHash;
+  }
+  for (const [hash, list] of Object.entries(sessionsByProject || {})) {
+    if (Array.isArray(list) && list.some((s) => s?.sessionId === sid)) return hash;
+  }
+  return null;
+}
+
+/**
+ * 按当前 3 项临时筛选 + 持久化 showAutomationSessions 过滤会话列表。
+ * accessDenied 条目豁免临时筛选与自动化过滤（由调用方单独决定搜索与隐藏）。
+ */
+export function filterSessionsByCriteria(sessions = [], {
+  filters = DEFAULT_SIDEBAR_FILTERS,
+  showAutomationSessions = true,
+  runningSessionIds = null,
+  pendingPermissionSessionIds = null,
+  unreadSessionIds = null,
+  xsPendingBySession = null,
+  nowMs = Date.now(),
+  skipArchivedFilter = false,
+} = {}) {
+  const f = filters || DEFAULT_SIDEBAR_FILTERS;
+  const runSet = toSet(runningSessionIds);
+  const permSet = toSet(pendingPermissionSessionIds);
+  const unreadSet = toSet(unreadSessionIds);
+  const cutoff = timeRangeCutoffMs(f.timeRange, nowMs);
+
+  return (Array.isArray(sessions) ? sessions : []).filter((s) => {
+    if (!s) return false;
+    if (s.accessDenied === true) return true;
+    if (!showAutomationSessions && s.isAutomation === true) return false;
+    if (!skipArchivedFilter && !!s.archived !== !!f.archivedOnly) return false;
+    if (f.timeRange && f.timeRange !== 'all') {
+      const ts = activityTs(s);
+      if (ts < cutoff) return false;
+    }
+    if (f.statusFilter === 'running') {
+      if (!runSet.has(s.sessionId)) return false;
+    } else if (f.statusFilter === 'attention') {
+      if (!isSessionAttention(s, {
+        pendingPermissionSessionIds: permSet,
+        unreadSessionIds: unreadSet,
+        xsPendingBySession,
+      })) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * 按当前临时筛选条件预裁项目列表：
+ * - 未加载项目使用 project.archivedCount / project.lastActivity / runningCwds / attention 精确反查预裁；
+ * - 已展开项目（expandedHashes）在加载后即使 0 命中仍保留行，防止组合筛选下“点开即蒸发”。
+ */
+export function filterProjectsByCriteria(projects = [], {
+  filters = DEFAULT_SIDEBAR_FILTERS,
+  sessionsByProject = {},
+  showAutomationSessions = true,
+  runningCwds = null,
+  runningSessionIds = null,
+  pendingPermissions = [],
+  unreadEntries = [],
+  xsProjectPendingMap = null,
+  xsPendingBySession = null,
+  pinnedSessionMeta = {},
+  paneSessions = [],
+  expandedHashes = null,
+  nowMs = Date.now(),
+} = {}) {
+  const list = Array.isArray(projects) ? projects : [];
+  const f = filters || DEFAULT_SIDEBAR_FILTERS;
+  const hasTime = Boolean(f.timeRange && f.timeRange !== 'all');
+  const hasStatus = Boolean(f.statusFilter && f.statusFilter !== 'all');
+  const hasArchived = !!f.archivedOnly;
+  if (!hasTime && !hasStatus && !hasArchived) return list;
+
+  const cutoff = timeRangeCutoffMs(f.timeRange, nowMs);
+  const runSet = toSet(runningSessionIds);
+  const expandedSet = toSet(expandedHashes);
+  const permSidSet = new Set();
+  const unreadSidSet = new Set();
+
+  const runningPaths = new Set();
+  const runningHashes = new Set();
+  if (f.statusFilter === 'running') {
+    for (const cwd of runningCwds || []) {
+      const n = normalizeComparePath(cwd);
+      if (n) runningPaths.add(n);
+    }
+    for (const sid of runSet) {
+      const h = resolveSessionProjectHash(sid, { sessionsByProject, pinnedSessionMeta, paneSessions });
+      if (h) runningHashes.add(h);
+    }
+  }
+
+  const attentionPaths = new Set();
+  const attentionHashes = new Set();
+  if (f.statusFilter === 'attention') {
+    for (const p of Array.isArray(pendingPermissions) ? pendingPermissions : []) {
+      if (p?.sessionId) {
+        permSidSet.add(p.sessionId);
+        const h = resolveSessionProjectHash(p.sessionId, { sessionsByProject, pinnedSessionMeta, paneSessions });
+        if (h) attentionHashes.add(h);
+      }
+      if (p?.cwd) {
+        const n = normalizeComparePath(p.cwd);
+        if (n) attentionPaths.add(n);
+      }
+    }
+    for (const entry of Array.isArray(unreadEntries) ? unreadEntries : []) {
+      if (!entry?.sessionId) continue;
+      unreadSidSet.add(entry.sessionId);
+      if (entry.projectHash) attentionHashes.add(entry.projectHash);
+      const h = resolveSessionProjectHash(entry.sessionId, { sessionsByProject, pinnedSessionMeta, paneSessions });
+      if (h) attentionHashes.add(h);
+    }
+    if (xsProjectPendingMap && typeof xsProjectPendingMap === 'object') {
+      for (const [pPath, count] of Object.entries(xsProjectPendingMap)) {
+        if ((count || 0) > 0) {
+          const n = normalizeComparePath(pPath);
+          if (n) attentionPaths.add(n);
+        }
+      }
+    }
+    if (xsPendingBySession && typeof xsPendingBySession === 'object') {
+      for (const [sid, count] of Object.entries(xsPendingBySession)) {
+        if ((count || 0) > 0) {
+          const h = resolveSessionProjectHash(sid, { sessionsByProject, pinnedSessionMeta, paneSessions });
+          if (h) attentionHashes.add(h);
+        }
+      }
+    }
+  }
+
+  const matchesRunningProject = (project) => (
+    runningHashes.has(project.hash) || runningPaths.has(normalizeComparePath(project.path))
+  );
+  const matchesAttentionProject = (project) => (
+    attentionHashes.has(project.hash) || attentionPaths.has(normalizeComparePath(project.path))
+  );
+
+  return list.filter((project) => {
+    if (!project || !project.hash) return false;
+    const loaded = Array.isArray(sessionsByProject?.[project.hash]);
+    if (loaded) {
+      if (expandedSet.has(project.hash)) return true;
+      const hits = filterSessionsByCriteria(sessionsByProject[project.hash], {
+        filters: f,
+        showAutomationSessions,
+        runningSessionIds: runSet,
+        pendingPermissionSessionIds: permSidSet,
+        unreadSessionIds: unreadSidSet,
+        xsPendingBySession,
+        nowMs,
+      });
+      if (hits.length > 0) return true;
+      // 刚触发运行中/待处理时，折叠项目的旧缓存可能尚未拉到最新会话，以实时运行/待处理信号兜底保留
+      if (!hasArchived && !hasTime) {
+        if (f.statusFilter === 'running' && matchesRunningProject(project)) return true;
+        if (f.statusFilter === 'attention' && matchesAttentionProject(project)) return true;
+      }
+      return false;
+    }
+
+    if (expandedSet.has(project.hash)) return true;
+    if (hasArchived && !((project.archivedCount || 0) > 0)) return false;
+    if (hasTime && activityTs(project) < cutoff) return false;
+    if (f.statusFilter === 'running' && !matchesRunningProject(project)) return false;
+    if (f.statusFilter === 'attention' && !matchesAttentionProject(project)) return false;
+    return true;
+  });
+}
+
+/**
+ * 顶部独立「置顶」栏目条目合成：
+ * - 置顶项目基于全量 projects（豁免 WT 按钮关闭），仅剔除 hidden 集；
+ * - 精确计算 baseCount（基数分母）与 visibleCount（经 3 项临时筛选与搜索过滤后的可见分子）；
+ * - 受限条目服从 hidden 隐藏与关键词搜索，豁免 3 项临时筛选与自动化开关。
+ */
+export function composePinnedEntries({
+  projects = [],
+  pinnedProjects = [],
+  pinnedSessions = [],
+  pinnedSessionMeta = {},
+  sessionsByProject = {},
+  hidden,
+  query = '',
+  queryMatchHashes = null,
+  filters = DEFAULT_SIDEBAR_FILTERS,
+  showAutomationSessions = true,
+  titleOf = () => '',
+  formatProjectName = (p) => String(p || ''),
+  runningCwds = null,
+  runningSessionIds = null,
+  pendingPermissions = [],
+  unreadEntries = [],
+  xsProjectPendingMap = null,
+  xsPendingBySession = null,
+  paneSessions = [],
+  pinnedExpandedHashes = null,
+  nowMs = Date.now(),
+} = {}) {
+  const hiddenSet = toSet(hidden);
+  const matchSet = toSet(queryMatchHashes);
+  const f = filters || DEFAULT_SIDEBAR_FILTERS;
+  const q = String(query || '').trim().toLowerCase();
+
+  const projByHash = new Map();
+  for (const p of Array.isArray(projects) ? projects : []) {
+    if (p?.hash && !projByHash.has(p.hash)) projByHash.set(p.hash, p);
+  }
+
+  const baseProjects = [];
+  for (const hash of Array.isArray(pinnedProjects) ? pinnedProjects : []) {
+    if (!hash || hiddenSet.has(hash)) continue;
+    const proj = projByHash.get(hash);
+    if (proj) baseProjects.push(proj);
+  }
+
+  // 从已加载 sessionsByProject 建立回退查找表
+  const loadedById = new Map();
+  for (const [hash, list] of Object.entries(sessionsByProject || {})) {
+    if (!Array.isArray(list)) continue;
+    for (const s of list) {
+      if (s?.sessionId && !loadedById.has(s.sessionId)) {
+        loadedById.set(s.sessionId, s.projectHash ? s : { ...s, projectHash: hash });
+      }
+    }
+  }
+
+  const baseSessions = [];
+  for (const sid of Array.isArray(pinnedSessions) ? pinnedSessions : []) {
+    if (!sid) continue;
+    const item = pinnedSessionMeta?.[sid] || loadedById.get(sid);
+    if (!item) continue;
+    if (item.projectHash && hiddenSet.has(item.projectHash)) continue;
+    if (!item.accessDenied) {
+      if (!showAutomationSessions && item.isAutomation === true) continue;
+      // 非归档模式下，已归档会话退出默认置顶基数；开启「仅看已归档」时全部纳入基数并由筛选项挑出已归档项
+      if (!f.archivedOnly && item.archived === true) continue;
+    }
+    baseSessions.push(item);
+  }
+
+  const permSidSet = new Set(
+    (Array.isArray(pendingPermissions) ? pendingPermissions : [])
+      .map((p) => p?.sessionId)
+      .filter(Boolean),
+  );
+  const unreadSidSet = new Set(
+    (Array.isArray(unreadEntries) ? unreadEntries : [])
+      .map((e) => e?.sessionId)
+      .filter(Boolean),
+  );
+
+  const filteredProjects = filterProjectsByCriteria(baseProjects, {
+    filters: f,
+    sessionsByProject,
+    showAutomationSessions,
+    runningCwds,
+    runningSessionIds,
+    pendingPermissions,
+    unreadEntries,
+    xsProjectPendingMap,
+    xsPendingBySession,
+    pinnedSessionMeta,
+    paneSessions,
+    expandedHashes: pinnedExpandedHashes,
+    nowMs,
+  }).filter((p) => !q || String(p.path || '').toLowerCase().includes(q) || matchSet.has(p.hash));
+
+  const filteredSessions = filterSessionsByCriteria(baseSessions, {
+    filters: f,
+    showAutomationSessions,
+    runningSessionIds,
+    pendingPermissionSessionIds: permSidSet,
+    unreadSessionIds: unreadSidSet,
+    xsPendingBySession,
+    nowMs,
+  }).filter((s) => {
+    if (!q) return true;
+    const proj = s.projectHash ? projByHash.get(s.projectHash) : null;
+    const projPath = s.projectPath || proj?.path || '';
+    const projShort = formatProjectName(projPath);
+    if (s.accessDenied === true) {
+      const hay = `${s.sessionId || ''} ${projShort} ${projPath} 无法读取 权限受限 无权限 拒绝访问`.toLowerCase();
+      return hay.includes(q);
+    }
+    const t = String(titleOf(s) || '').toLowerCase();
+    return t.includes(q) || projShort.toLowerCase().includes(q);
+  });
+
+  return {
+    projects: filteredProjects,
+    sessions: filteredSessions,
+    baseCount: baseProjects.length + baseSessions.length,
+    visibleCount: filteredProjects.length + filteredSessions.length,
+  };
+}
+
+/**
+ * 三区（置顶项目子列表 / 置顶单会话区 / 下方主列表或单列表）批量多选会话采集与去重：
+ * 排除 draft、accessDenied 与 pendingIds，确保全选与计数对同一会话仅计一次。
+ */
+export function collectVisibleSessionKeys({
+  pinnedProjectSessions = [],
+  pinnedSessions = [],
+  mainSessions = [],
+  pendingIds = null,
+  keyOf = (s) => `${s?.projectHash || ''}::${s?.sessionId || ''}`,
+} = {}) {
+  const pend = toSet(pendingIds);
+  const seen = new Set();
+  const keys = [];
+  const sessions = [];
+  const push = (list) => {
+    for (const s of Array.isArray(list) ? list : []) {
+      if (!s?.sessionId || s.draft || s.accessDenied === true || pend.has(s.sessionId)) continue;
+      const k = keyOf(s);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      keys.push(k);
+      sessions.push(s);
+    }
+  };
+  push(pinnedProjectSessions);
+  push(pinnedSessions);
+  push(mainSessions);
+  return { keys, sessions };
 }
