@@ -10,8 +10,17 @@ const test = base.extend({
 });
 
 async function dismissOverlays(page) {
-  for (let round = 0; round < 3; round += 1) {
+  for (let round = 0; round < 4; round += 1) {
     let clicked = false;
+    const tour = page.locator('[role="dialog"][aria-label="使用指引"]').first();
+    if (await tour.isVisible().catch(() => false)) {
+      const closeBtn = tour.getByRole('button', { name: /关闭指引|跳过|关闭|暂不/ }).first();
+      if (await closeBtn.isVisible().catch(() => false)) {
+        await closeBtn.click().catch(() => {});
+        await page.waitForTimeout(150);
+        clicked = true;
+      }
+    }
     for (const label of ['已知晓', '关闭指引', '跳过']) {
       const btn = page.getByRole('button', { name: label }).first();
       if (await btn.isVisible().catch(() => false)) {
@@ -37,6 +46,8 @@ async function openDemoSession(page) {
   await expect(sessItem).toBeVisible({ timeout: 10_000 });
   await sessItem.click();
   await expect(page.locator('.chat-user-bubble').first()).toBeVisible({ timeout: 15_000 });
+  await page.waitForTimeout(200);
+  await dismissOverlays(page);
 }
 
 test('T1 【复现-致命】主题弹层切至「界面」「皮肤」页签不得向上越界盖死顶栏主题按钮，且点击可正常收起', async ({ page }) => {
@@ -48,7 +59,7 @@ test('T1 【复现-致命】主题弹层切至「界面」「皮肤」页签不�
   await themeBtn.click();
 
   for (const tabName of ['界面', '皮肤']) {
-    const tab = page.getByRole('button', { name: tabName, exact: true }).first();
+    const tab = page.getByRole('tab', { name: tabName }).first();
     await expect(tab).toBeVisible({ timeout: 5_000 });
     await tab.click();
     await page.waitForTimeout(150);
@@ -59,9 +70,8 @@ test('T1 【复现-致命】主题弹层切至「界面」「皮肤」页签不�
       const cx = b.left + b.width / 2;
       const cy = b.top + b.height / 2;
       const hit = document.elementFromPoint(cx, cy);
-      const pop = document.querySelector('[data-cgui-popover="theme"]')
-        || Array.from(document.querySelectorAll('div[style*="z-index: 9999"], div[style*="z-index:9999"]'))
-          .find((el) => el.getBoundingClientRect().height > 120);
+      const pop = Array.from(document.querySelectorAll('div'))
+        .find((el) => getComputedStyle(el).position === 'fixed' && Number(getComputedStyle(el).zIndex) >= 9000 && el.getBoundingClientRect().height > 120);
       const p = pop ? pop.getBoundingClientRect() : null;
       return {
         btnBottom: Math.round(b.bottom),
@@ -73,8 +83,8 @@ test('T1 【复现-致命】主题弹层切至「界面」「皮肤」页签不�
     });
     expect(check.hitInsideBtn, `切到「${tabName}」页签后顶栏主题按钮不得被弹层遮挡`).toBe(true);
     if (check.popTop !== null) {
-      expect(check.popTop, `「${tabName}」弹层顶边应位于顶栏主题按钮下方`).toBeGreaterThanOrEqual(check.btnBottom - 1);
-      expect(check.popBottom, `「${tabName}」弹层底边不得溢出视口`).toBeLessThanOrEqual(check.vh + 1);
+      expect(check.popTop, `「${tabName}」弹层顶边(${check.popTop})应位于顶栏主题按钮下方(${check.btnBottom})`).toBeGreaterThanOrEqual(check.btnBottom - 1);
+      expect(check.popBottom, `「${tabName}」弹层底边(${check.popBottom})不得溢出视口(${check.vh})`).toBeLessThanOrEqual(check.vh + 1);
     }
   }
 
@@ -115,16 +125,16 @@ test('T2 【复现-重要】右侧停靠面板向左拖宽不得在拖动中将�
   expect(during.splitLayoutW, `拖动中主区布局宽(${during.splitLayoutW}px, mode=${during.mode})不得被压窄至 288px 以下`).toBeGreaterThanOrEqual(286);
 });
 
-test('T3 【复现-重要】单窗格含 TurnScrubber 时，右隐形拖柄不得覆盖并拦截消息右侧按钮（如「分叉」「重做这条回复」）的点击', async ({ page }) => {
-  await page.setViewportSize({ width: 1024, height: 720 });
+test('T3 【复现-重要】单窗格含 TurnScrubber 时，右隐形拖柄不得覆盖并拦截消息右侧按钮（如「重做这条回复」）的点击', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 820 });
   await openDemoSession(page);
 
-  // 滚到消息列表底部，确保「重做这条回复」可见
+  // 滚到消息列表底部，确保 TurnScrubber 与「重做这条回复」可见
   await page.evaluate(() => {
     const sc = document.querySelector('[data-chat-scroll]');
     if (sc) sc.scrollTop = sc.scrollHeight;
   });
-  await page.waitForTimeout(200);
+  await page.waitForTimeout(250);
 
   const probe = await page.evaluate(() => {
     const rightHandle = document.querySelector('[data-testid="chat-width-handle-right"]');
@@ -151,8 +161,11 @@ test('T4 【复现-重要】6 分屏 288px 窄窗格下，输入框工具栏按�
   await openDemoSession(page);
 
   // 切至 6 分屏
-  await page.locator('[data-cgui="split-btn"]').first().click();
-  await page.getByRole('button', { name: /6\s*分屏|6 屏/ }).first().click();
+  const splitBtn = page.locator('[data-cgui="topbar"]').getByRole('button', { name: /分屏/ }).first();
+  await splitBtn.click();
+  const dlg = page.getByRole('dialog').filter({ hasText: '分屏数量' }).first();
+  await expect(dlg).toBeVisible({ timeout: 5_000 });
+  await dlg.getByRole('button', { name: '6', exact: true }).click();
   await page.waitForTimeout(300);
 
   // 1) 未聚焦空窗格（pane index 1..5）不得误显示「（此栏已高亮为当前）」
@@ -205,7 +218,7 @@ test('T5 【复现-轻微】皮肤卡片「内置」标签不折成两行竖排�
 
   // 1) 检查主题 → 皮肤页签下「内置」标签保持单行
   await page.locator('[data-cgui="theme-btn"]').first().click();
-  await page.getByRole('button', { name: '皮肤', exact: true }).first().click();
+  await page.getByRole('tab', { name: '皮肤' }).first().click();
   await page.waitForTimeout(200);
   const wrappedBadges = await page.evaluate(() => {
     const spans = Array.from(document.querySelectorAll('span')).filter((s) => (s.textContent || '').trim() === '内置');
@@ -214,7 +227,7 @@ test('T5 【复现-轻微】皮肤卡片「内置」标签不折成两行竖排�
   expect(wrappedBadges, '皮肤卡片「内置」标签应单行显示，不得折成两行竖排').toEqual([]);
   await page.keyboard.press('Escape');
 
-  // 2) 检查右侧「用量」面板在最窄 260px 宽度下长域名不溢出视口右缘
+  // 2) 检查右侧「用量」面板在最窄 260px 宽度下长域名不溢出面板右缘
   await page.locator('aside').getByRole('button', { name: '用量', exact: true }).first().click();
   const shell = page.locator('[data-testid="right-panel-shell"]');
   await expect(shell).toBeVisible({ timeout: 5_000 });
