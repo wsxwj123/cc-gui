@@ -111,6 +111,11 @@ function seedJsonlSession(proj, { sid = crypto.randomUUID(), prompt = '测试首
   const lines = [
     ...(aiTitle ? [{ type: 'summary', summary: aiTitle, leafUuid: `${sid}-a1` }] : []),
     {
+      type: 'system', subtype: 'init',
+      cwd: proj.wsPath, sessionId: sid, version: '2.1.345',
+      uuid: `${sid}-sys0`, timestamp: tsUser,
+    },
+    {
       isSidechain: false, userType: 'external', entrypoint: 'cli',
       cwd: proj.wsPath, sessionId: sid, version: '2.1.345', gitBranch: '',
       type: 'user', uuid: `${sid}-u0`, parentUuid: null, timestamp: tsUser,

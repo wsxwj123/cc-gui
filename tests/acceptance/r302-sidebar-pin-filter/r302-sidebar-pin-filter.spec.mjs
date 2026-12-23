@@ -94,10 +94,67 @@ async function waitRunTerminal(runId, timeoutMs = 20_000) {
   throw new Error(`等待自动化 Run ${runId} 落终态超时`);
 }
 
-/** 每条用例前后通过公开 API 重置偏好与目录权限，保持用例间完全隔离。 */
+/** 通过公开 HTTP 接口清理所有挂起待审批授权与残留运行中进程，确保跨用例无污染。 */
+async function cleanupPendingAndProcesses() {
+  releaseAllGates();
+
+  const denyAllPending = async () => {
+    const res = await api('GET', '/api/permissions/pending').catch(() => null);
+    const items = Array.isArray(res?.json?.items) ? res.json.items : [];
+    for (const item of items) {
+      if (!item?.id) continue;
+      await api('POST', `/api/permissions/respond/${encodeURIComponent(item.id)}`, {
+        decision: 'deny',
+        nonce: item.nonce,
+        userConfirmed: true,
+      }).catch(() => {});
+    }
+    return items.length;
+  };
+
+  const listRunningAgents = async () => {
+    const res = await api('GET', '/api/agents/active').catch(() => null);
+    const agents = Array.isArray(res?.json?.agents) ? res.json.agents : [];
+    return agents.filter((a) => {
+      if (a.kind === 'chat-process') return a.status === 'streaming' || a.status === 'starting';
+      if (a.kind === 'cli-session') return a.stoppable === true;
+      return false;
+    });
+  };
+
+  const waitClean = async (timeoutMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const pendingLeft = await denyAllPending();
+      const running = await listRunningAgents();
+      if (pendingLeft === 0 && running.length === 0) return true;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    return false;
+  };
+
+  // 先放行门控并拒绝挂起审批，给进程短窗口自然收尾；仍有滞留运行态时通过公开停止接口兜底
+  const settled = await waitClean(2_000);
+  if (!settled) {
+    const running = await listRunningAgents();
+    for (const a of running) {
+      if (a.kind === 'chat-process' && a.pid !== undefined && a.pid !== null) {
+        await api('POST', `/api/chat/${encodeURIComponent(String(a.pid))}/stop`, {
+          hard: true,
+          allTasks: true,
+        }).catch(() => {});
+      } else if (a.kind === 'cli-session' && a.pid) {
+        await api('POST', `/api/processes/${encodeURIComponent(String(a.pid))}/kill`).catch(() => {});
+      }
+    }
+    await waitClean(5_000);
+  }
+}
+
+/** 每条用例前后通过公开 API 重置偏好、目录权限、挂起授权与运行态，保持用例间完全隔离。 */
 async function resetServerState() {
   const M = getM();
-  releaseAllGates();
+  await cleanupPendingAndProcesses();
   try { fs.chmodSync(M.denied.pDir, 0o755); } catch { /* 忽略 */ }
 
   // 清除所有置顶项
@@ -918,10 +975,23 @@ test.describe('r302-sidebar-pin-filter 前端 WebKit 黑盒验收', () => {
     await expandMainProject(page, M.gamma.name);
     await expect(sidebar(page), '展开 Gamma 后应可见待审批授权或未读会话').toContainText(/R302-GAMMA-PERM|R302-GAMMA-UNREAD/, { timeout: 8_000 });
 
-    // 清理：放行所有门控并拒绝挂起的授权卡
+    // 清理：放行运行中门控，切回 R302-GAMMA-PERM 拒绝挂起的授权卡并等待授权清理完成
     releaseGate('t19run');
+    const permRow = sidebar(page).locator('[data-cgui="session-row"]').filter({ hasText: 'R302-GAMMA-PERM' }).first();
+    if (!(await permRow.isVisible().catch(() => false))) {
+      const resetBtn = sidebar(page).getByRole('button', { name: /重置筛选/ }).first();
+      if (await resetBtn.isVisible().catch(() => false)) await resetBtn.click();
+      await expandMainProject(page, M.gamma.name);
+    }
+    await expect(permRow, '清理阶段应可见待审批会话 R302-GAMMA-PERM').toBeVisible({ timeout: 8_000 });
+    await permRow.click();
     const deny = page.getByRole('button', { name: '拒绝', exact: true }).first();
-    if (await deny.isVisible().catch(() => false)) await deny.click();
+    await expect(deny, '切回 R302-GAMMA-PERM 后授权卡「拒绝」按钮应可见').toBeVisible({ timeout: 10_000 });
+    await deny.click();
+    await expect.poll(async () => {
+      const p = await api('GET', '/api/permissions/pending');
+      return Array.isArray(p.json?.items) ? p.json.items.length : -1;
+    }, { timeout: 10_000, message: '点击拒绝后挂起待审批授权应清零' }).toBe(0);
   });
 
   // ── T20 [类别 5 · B18-UI] ──
