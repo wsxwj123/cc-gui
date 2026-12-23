@@ -31,6 +31,14 @@ import { validateManifest, validateT2Script, ICON_SEMANTIC_NAMES } from '../../s
   assert.ok(p.includes('resize') && p.includes('卸载器中清理'), 't4: client.js 同口径+跟踪+清理');
   assert.ok(p.includes('禁止在 CSS 用静态 calc(100dvh'), 't4: 禁静态 dvh 自算(哨兵锚)');
   assert.ok(p.includes('禁止 --app-h: calc(var(--app-h)'), 't4: 禁自引用 calc');
+  // r287:单套手动导入 .cguiskin / .zip 皮肤包提示词,不含内部双分层术语
+  for (const banned of ['T1 声明层', 'T2 代码层', '两种层级任选', '显示层', '代码层']) {
+    assert.ok(!p.includes(banned), `r287: 提示词不含「${banned}」`);
+  }
+  assert.ok(p.includes('.cguiskin') && p.includes('.zip'), 'r287: 提示词明确产出 .cguiskin / .zip 皮肤包');
+  assert.ok(p.includes('"tier": 2'), 'r287: 附带扩展文件时须声明 "tier": 2');
+  assert.ok(p.includes('开发者皮肤(本机)'), 'r287: 提示词指向界面准确开关名');
+  assert.match(p, /手动导入|导入皮肤/, 'r287: 提示词包含普通用户手动导入指引');
 }
 
 // t2 内置示例:T1 两套 manifest 过服务端校验器(files 空集,纯变量);T2 示例过静态校验
@@ -67,6 +75,14 @@ import { validateManifest, validateT2Script, ICON_SEMANTIC_NAMES } from '../../s
   // p2-2 根因守卫:portal 对话框在主题弹层 wrapRef 之外——对话框存在期间弹层的
   // 外点/Esc 判定必须让位(否则点「AI 提示词」等任意对话框内容=关弹层连带卸载对话框)
   assert.match(src, /<div data-cgui-skin-dialog /, 't3-p2: 对话框根节点带让位标记(哨兵锚)');
+  // r287:SkinManagerDialog z-index 须不低于 AnchoredPopover(9999),且清理面板内部术语
+  assert.match(src, /data-cgui-skin-dialog className="[^"]*\bz-\[9999\](?=\s|")/, 'r287: 皮肤对话框层级覆于主题弹层之上(不低于 9999)');
+  for (const banned of ['T1 声明', 'T2 代码', 'T2 内置', '移植自 dsh gallery', '三件套粘贴(T2)']) {
+    assert.ok(!src.includes(banned), `r287: SkinPanel 不含内部术语「${banned}」`);
+  }
+  for (const label of ['导入皮肤 / AI 生成', 'AI 皮肤提示词', '粘贴皮肤配置', '粘贴样式与脚本']) {
+    assert.ok(src.includes(label), `r287: SkinPanel 包含通俗标签「${label}」`);
+  }
   // 版式 C(0.2.479):主题弹层改用通用 AnchoredPopover(portal + 视口钳制),让位改由它的 ignoreOutsideSelector 承担:
   // 外点与 Esc 判定前都先看该选择器是否命中,App.jsx 的主题弹层传入皮肤对话框标记;皮肤对话框自管 Esc 不变。
   const sel = readFileSync(new URL('../../client/src/components/SessionSelectors.jsx', import.meta.url), 'utf8');
@@ -76,6 +92,7 @@ import { validateManifest, validateT2Script, ICON_SEMANTIC_NAMES } from '../../s
   assert.match(sel, /const onDown = \(e\) => \{\s*if \(isIgnoredOpen\(\)\) return;/, 't3-p2: 外点判定让位');
   assert.match(sel, /if \(e\.key === 'Escape' && !isImeKeydown\(e\)\) \{ if \(isIgnoredOpen\(\)\) return;/, 't3-p2: Esc 判定让位');
   assert.match(src, /window\.addEventListener\('keydown', onEsc, true\)/, 't3-p2: 对话框自管 Esc(capture+stopPropagation)');
+  assert.match(src, /document\.querySelector\('\[data-cgui-confirm\]'\)/, 'r287: 确认框打开时 Esc 让位不误关皮肤对话框');
   // 皮肤区按钮 type 清一色(防 form 隐式 submit,同面板既有口径)
   const btnCount = (src.match(/<button/g) || []).length;
   const typedCount = (src.match(/<button\s+type="button"|<button type="button"/g) || []).length;

@@ -160,7 +160,7 @@ const rejects = (files, code, label, opts = {}) =>
   assert.match(src, /webkitdirectory="" directory="" multiple/, 'p2②: 目录选择 input');
   assert.match(src, /fetch\('\/api\/skins\/import-dir'/, 'p2②: 走新端点');
   assert.match(src, /webkitRelativePath\.split\('\/'\)\.slice\(1\)\.join\('\/'\)/, 'p2②: 剥掉顶层目录名');
-  assert.ok(src.includes('T1/T2 皮肤包(zip/.cguiskin/文件夹,≤30MB)'), 'p2②: 说明文字含文件夹通道');
+  assert.ok(src.includes('皮肤包（.zip / .cguiskin / 文件夹，≤30MB）'), 'p2②: 说明文字含文件夹通道');
   // 客户端下限与服务端 DIR_LIMITS 同口径(改一边不改另一边 → 这里红)
   const num = (re, mul = 1) => Number(src.match(re)[1]) * mul;
   assert.equal(num(/const DIR_MAX_FILES = (\d+);/), DIR_LIMITS.maxFiles, 'p3②: 文件数上限双端一致');
