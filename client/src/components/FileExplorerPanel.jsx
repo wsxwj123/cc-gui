@@ -12,8 +12,39 @@ import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
 
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico']);
+const ARTIFACT_PREVIEW_LANG = Object.freeze(Object.assign(Object.create(null), {
+  html: 'html',
+  htm: 'html',
+  mmd: 'mermaid',
+  mermaid: 'mermaid',
+  jsx: 'jsx',
+  tsx: 'tsx',
+}));
 const VIDEO_EXT = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv']);
 const AUDIO_EXT = new Set(['mp3', 'wav', 'm4a', 'ogg', 'flac']);
+
+function normalizeFsPathCompare(p) {
+  if (typeof p !== 'string' || !p) return '';
+  const unified = p.replace(/\\/g, '/').replace(/\/+$/, '');
+  const isWin = /^[A-Za-z]:/.test(unified) || p.includes('\\');
+  const key = isWin ? unified.toLowerCase() : unified;
+  if (/^[a-z]:$/.test(key)) return `${key}/`;
+  return key || '/';
+}
+
+function splitRelativeSegments(targetPath, rootPath) {
+  if (!targetPath || !rootPath) return null;
+  const normRoot = normalizeFsPathCompare(rootPath);
+  const normTarget = normalizeFsPathCompare(targetPath);
+  if (!normRoot || !normTarget) return null;
+  if (normTarget === normRoot) return [];
+  const prefix = normRoot.endsWith('/') ? normRoot : `${normRoot}/`;
+  if (!normTarget.startsWith(prefix)) return null;
+  const targetClean = targetPath.replace(/[/\\]+$/, '');
+  const rootClean = rootPath.replace(/[/\\]+$/, '');
+  const rawRel = targetClean.slice(rootClean.length).replace(/^[/\\]+/, '');
+  return rawRel ? rawRel.split(/[/\\]+/).filter(Boolean) : [];
+}
 
 function rawUrl(path) {
   return `/api/files/read?path=${encodeURIComponent(path)}&raw=1`;
@@ -126,11 +157,16 @@ export function FileExplorerPanel() {
   const paneSessions = useStore((s) => s.paneSessions);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
   const selectedProject = useStore((s) => s.selectedProject);
-  const { isLocked, effectiveProject } = usePanelScope();
+  const { isLocked, effectiveProject, effectiveSession } = usePanelScope();
   // r203:只取聚焦窗格的会话,不退回 selectedSession(最左一格的镜像)——分屏聚焦空窗格时退回会让
   // 「添加到上下文」塞进最左一格。聚焦窗格为空时根目录落到侧栏选中的工作区,与单栏首页一致。
   // r275:若面板作用域已锁定当前项目，优先展示锁定项目目录。
   const activeSession = paneSessions?.[activeTabIndex || 0] || null;
+  const previewSession = isLocked ? (effectiveSession || activeSession) : activeSession;
+  const previewSessionId = previewSession?.sessionId || null;
+  const previewProjectHash = previewSession?.projectHash
+    || (isLocked ? effectiveProject?.hash : selectedProject?.hash)
+    || null;
   const rootPath = isLocked
     ? (effectiveProject?.path || '')
     : (activeSession?.projectPath || selectedProject?.path || '');
@@ -157,9 +193,12 @@ export function FileExplorerPanel() {
       const r = await fetch(`/api/files/list?path=${encodeURIComponent(path)}${showHiddenRef.current ? '&all=1' : ''}`);
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || `${r.status}`);
-      setDirs((prev) => ({ ...prev, [path]: { entries: d.entries || [], loading: false, error: null } }));
+      const entries = d.entries || [];
+      setDirs((prev) => ({ ...prev, [path]: { entries, loading: false, error: null } }));
+      return entries;
     } catch (e) {
       setDirs((prev) => ({ ...prev, [path]: { entries: [], loading: false, error: e.message } }));
+      return [];
     }
   }, []);
 
@@ -258,6 +297,92 @@ export function FileExplorerPanel() {
       setPreview({ path: entry.path, name: entry.name, loading: false, error: e.message });
     }
   }, []);
+
+  // r303: 跨面板文件树定位（消费 window.__cguiPendingFileSelect 与 cgui:files-select）
+  const selectSeqRef = useRef(0);
+  const selectFileInTree = useCallback(async (targetPath) => {
+    if (typeof targetPath !== 'string' || !targetPath.trim()) return;
+    const seq = ++selectSeqRef.current;
+    const cleanTarget = targetPath.trim();
+    const fallbackName = cleanTarget.split(/[/\\]+/).filter(Boolean).pop() || cleanTarget;
+
+    if (!rootPath) {
+      await openFile({ path: cleanTarget, name: fallbackName, size: 0 });
+      return;
+    }
+
+    const segments = splitRelativeSegments(cleanTarget, rootPath);
+    if (!segments || segments.length === 0) {
+      await openFile({ path: cleanTarget, name: fallbackName, size: 0 });
+      return;
+    }
+
+    const sep = rootPath.includes('\\') ? '\\' : '/';
+    let curDir = rootPath;
+    const toExpand = [rootPath];
+    let resolvedEntry = null;
+
+    for (let i = 0; i < segments.length; i += 1) {
+      if (seq !== selectSeqRef.current) return;
+      const seg = segments[i];
+      const isLast = i === segments.length - 1;
+      const cached = dirsRef.current[curDir];
+      const entries = cached && !cached.loading && Array.isArray(cached.entries)
+        ? cached.entries
+        : await fetchDir(curDir);
+      if (seq !== selectSeqRef.current) return;
+
+      const segLower = seg.toLowerCase();
+      const matched = entries.find((item) => item && item.name === seg)
+        || entries.find((item) => item && typeof item.name === 'string' && item.name.toLowerCase() === segLower);
+
+      if (isLast) {
+        if (matched && !matched.isDir) {
+          resolvedEntry = matched;
+        }
+        break;
+      }
+
+      if (matched && matched.isDir) {
+        curDir = matched.path;
+        toExpand.push(curDir);
+      } else {
+        curDir = `${curDir.replace(/[/\\]+$/, '')}${sep}${seg}`;
+        toExpand.push(curDir);
+      }
+    }
+
+    if (seq !== selectSeqRef.current) return;
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      for (const p of toExpand) next.add(p);
+      return next;
+    });
+
+    if (resolvedEntry) {
+      await openFile(resolvedEntry);
+    } else {
+      await openFile({ path: cleanTarget, name: fallbackName, size: 0 });
+    }
+  }, [rootPath, fetchDir, openFile]);
+
+  useEffect(() => {
+    const onSelect = (e) => {
+      const p = e?.detail?.path;
+      if (!p) return;
+      if (window.__cguiPendingFileSelect?.path === p) {
+        delete window.__cguiPendingFileSelect;
+      }
+      void selectFileInTree(p);
+    };
+    window.addEventListener('cgui:files-select', onSelect);
+    const pending = window.__cguiPendingFileSelect;
+    if (pending && pending.path) {
+      delete window.__cguiPendingFileSelect;
+      void selectFileInTree(pending.path);
+    }
+    return () => window.removeEventListener('cgui:files-select', onSelect);
+  }, [selectFileInTree]);
 
   // ── 右键菜单 + 删除(10s 可撤销) ──────────────────────────────
   // 删除 = 前端延迟提交:点删除后条目立即从树里隐藏、出可撤销横条倒计时,10 秒后才真调
@@ -548,7 +673,14 @@ export function FileExplorerPanel() {
         <>
           <Splitter onMouseDown={onSplitDrag} axis="y" />
           <div className="flex-1 min-h-[80px] flex flex-col bg-canvas-sunken/40">
-            <PreviewBody preview={preview} onAddToContext={addPathToContext} onDelete={deletePath} onClose={() => setPreview(null)} />
+            <PreviewBody
+              preview={preview}
+              sessionId={previewSessionId}
+              projectHash={previewProjectHash}
+              onAddToContext={addPathToContext}
+              onDelete={deletePath}
+              onClose={() => setPreview(null)}
+            />
           </div>
         </>
       )}
@@ -643,7 +775,7 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
   );
 }
 
-function PreviewBody({ preview, onAddToContext, onDelete, onClose }) {
+function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToContext, onDelete, onClose }) {
   const e = ext(preview.name || '');
   const isImage = IMAGE_EXT.has(e);
   const isVideo = VIDEO_EXT.has(e);
@@ -654,8 +786,9 @@ function PreviewBody({ preview, onAddToContext, onDelete, onClose }) {
   // 256KB and silently destroy the tail.
   const editable = !isMedia && !preview.binary && !preview.truncated && !preview.loading && !preview.error;
   const isMarkdown = e === 'md' || e === 'markdown';
-  // html 默认渲染预览(带 预览/代码 切换,沙箱 iframe)。svg 已走 isImage 当图片渲染。
-  const isHtml = e === 'html' || e === 'htm';
+  // r303: html/mermaid/jsx/tsx 统一走 ArtifactPreview（支持预览/代码切换及 ArtifactDock 并列停靠）；
+  // 本地 .svg 保持走静态 <img> 渲染，阻断不可信仓库 SVG 的脚本与外联执行。
+  const artifactLang = Object.hasOwn(ARTIFACT_PREVIEW_LANG, e) ? ARTIFACT_PREVIEW_LANG[e] : null;
 
   const [editing, setEditing] = useState(false);
   // Undo/redo history of the textarea value. Bursts within 400ms collapse into
@@ -924,9 +1057,16 @@ function PreviewBody({ preview, onAddToContext, onDelete, onClose }) {
               <MarkdownRenderer content={preview.content || ''} basePath={preview.path} />
             </GenuiActionProvider>
           </div>
-        ) : isHtml ? (
+        ) : artifactLang ? (
           <div className="px-3 py-2">
-            <ArtifactPreview lang="html" code={preview.content || ''} coexist />
+            <ArtifactPreview
+              lang={artifactLang}
+              code={preview.content || ''}
+              coexist
+              filePath={preview.path}
+              sessionId={sessionId}
+              projectHash={projectHash}
+            />
           </div>
         ) : (
           (() => {

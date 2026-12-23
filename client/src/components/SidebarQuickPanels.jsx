@@ -11,6 +11,7 @@ import {
   FileDiff,
   FolderTree,
   Image as ImageIcon,
+  Layers,
   Package,
   Pin,
   Settings,
@@ -43,6 +44,7 @@ const PANEL_ICONS = Object.freeze({
   image: ImageIcon,
   market: Package,
   automations: Clock,
+  artifacts: Layers,
   settings: Settings,
 });
 

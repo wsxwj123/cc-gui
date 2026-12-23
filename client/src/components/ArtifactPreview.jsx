@@ -1,6 +1,9 @@
-import React, { useState, useEffect, useId, useRef } from 'react';
+import React, { useState, useEffect, useId, useRef, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { Copy, Check, Code2, Eye, AlertTriangle, Maximize2, X, PanelRight, RefreshCw } from './Icon.jsx';
+import {
+  Copy, Check, Code2, Eye, AlertTriangle, Maximize2, X, PanelRight,
+  RefreshCw, Layers, Play, Loader2, ShieldAlert, Square,
+} from './Icon.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { ThemedCopyButton } from './ThemedCopyButton.jsx';
 import { useStore } from '../stores/sessionStore.js';
@@ -10,6 +13,9 @@ import {
   ERROR_COLLECTOR, PREVIEW_ERR_KEY, PREVIEW_ERR_LABEL, MAX_PREVIEW_ERRORS,
   normalizePreviewErr, formatPreviewErrors, resolvePreviewErrLine,
 } from '../utils/previewErrors.js';
+import {
+  contentHashOf, fileArtifactId, normalizeFenceLangFamily,
+} from '../../../server/utils/artifact-id.js';
 import { makeModePersist } from '../utils/previewMode.js';
 import { createOffscreenHost } from '../genui/host/host-zoom.ts';
 
@@ -19,9 +25,9 @@ function isMobileViewport() {
   catch { return typeof window !== 'undefined' && window.innerWidth < 768; }
 }
 
-// 可内联预览的围栏代码语言。html/svg 走沙箱 iframe(原始内容、可能含脚本,必须隔离);
-// mermaid 走库渲染成已净化的 svg。其余语言仍走普通代码块。
-const PREVIEWABLE = new Set(['html', 'svg', 'mermaid']);
+// 可内联预览的围栏代码语言。html/htm/svg 走沙箱 iframe(原始内容、可能含脚本,必须隔离);
+// mermaid/mmd 走库渲染成已净化的 svg; jsx/tsx/react 走 React 19 离线安全沙箱。其余语言仍走普通代码块。
+const PREVIEWABLE = new Set(['html', 'htm', 'svg', 'mermaid', 'mmd', 'jsx', 'tsx', 'react']);
 
 // BH-2: sandbox 不含 allow-same-origin → iframe 拿不到父页 DOM/cookie/localStorage,
 // AI 生成的 HTML 即使含恶意脚本也跨域隔离在沙箱内。但 opaque origin 下 localStorage/
@@ -29,6 +35,10 @@ const PREVIEWABLE = new Set(['html', 'svg', 'mermaid']);
 // 真 storage 不可用时回退到内存对象,让 demo 跑起来而不破坏隔离。allow-forms/modals/
 // popups 让表单提交、alert/confirm、window.open 这些常见交互生效(均不破坏 origin 隔离)。
 const SANDBOX_FLAGS = 'allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox';
+// r303 R2: 抽屉内 HTML 预览剥离 modals/popups 并注入严格离线 CSP（不改既有会话内联默认行为）
+const DRAWER_STRICT_SANDBOX_FLAGS = 'allow-scripts allow-forms';
+const DRAWER_STRICT_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 const STORAGE_SHIM = `<script>
 (function(){
   function makeMem(){
@@ -51,6 +61,12 @@ const STORAGE_SHIM = `<script>
 function withShim(code) {
   if (!code || !code.trim()) return code;
   return STORAGE_SHIM + ERROR_COLLECTOR + code;
+}
+
+// 抽屉严格模式：单行 <meta CSP> 前置（不增加换行，SHIM_LINE_OFFSET 行号还原零偏差）
+function withStrictDrawerShim(code) {
+  if (!code || !code.trim()) return code;
+  return `<meta http-equiv="Content-Security-Policy" content="${DRAWER_STRICT_CSP}">` + STORAGE_SHIM + ERROR_COLLECTOR + code;
 }
 
 // iframe onerror 的 lineno 相对 srcDoc 全文,而 srcDoc = 前缀(STORAGE_SHIM+ERROR_COLLECTOR)+ 用户代码。
@@ -175,6 +191,8 @@ export function PreviewErrorBadge({ errors, source }) {
         </div>
       )}
       <button
+        type="button"
+        data-testid="preview-error-badge"
         onClick={() => setOpen((o) => !o)}
         title="预览运行时报错"
         className="pointer-events-auto flex items-center gap-1 px-2 py-1 rounded-md bg-[#2b2722]/95 border border-amber-500/40 text-[10px] font-mono text-amber-300 shadow-popover hover:bg-[#3a342b] transition-colors"
@@ -295,7 +313,7 @@ export function CollapsibleCode({ code, className = '', collapseAt = 5, header =
 // 采集脚本由 withShim() 注入进 srcDoc,经 postMessage 穿透 sandbox。父页只收自己 iframe
 // (event.source 比对)的消息。srcDoc/iframeKey 变(流式新内容或手动刷新)即清空 buffer 重计
 // —— 规避流式半截 HTML 产生的伪错误(只有渲染稳定态的报错会留存)。
-export function PreviewIframe({ srcDoc, source, fullscreen, iframeKey }) {
+export function PreviewIframe({ srcDoc, source, fullscreen, iframeKey, strictSandbox = false }) {
   const frameRef = useRef(null);
   const [errors, setErrors] = useState([]);
   const sigs = useRef(new Set());
@@ -328,7 +346,7 @@ export function PreviewIframe({ srcDoc, source, fullscreen, iframeKey }) {
         // iframeKey 自增 → 重新挂载 iframe 实现 dock 的"刷新"。
         key={iframeKey}
         title="预览"
-        sandbox={SANDBOX_FLAGS}
+        sandbox={strictSandbox ? DRAWER_STRICT_SANDBOX_FLAGS : SANDBOX_FLAGS}
         srcDoc={srcDoc}
         className="w-full h-full bg-white border-0 block"
       />
@@ -337,8 +355,634 @@ export function PreviewIframe({ srcDoc, source, fullscreen, iframeKey }) {
   );
 }
 
-// 渲染预览主体(代码/mermaid/html-iframe)。fullscreen 时 iframe 撑满高度,内联时固定 400px。
-export function PreviewBody({ language, mode, code, debounced, fullscreen, iframeKey }) {
+// ── JSX 离线沙箱懒加载与内联并发配额池 ────────────────────────────────────
+// 使用 Vite 一等公民 import.meta.glob 懒加载 jsxSandbox.js（及内部的 sucrase 与
+// virtual:cgui-jsx-sandbox-runtime）：
+// 1. Vite 构建期将其整体编译为独立异步 chunk，首屏主包 0 增量；
+// 2. 避免裸 esbuild 单测（如 check-r303-markdown-toc / check-r151b-baseline-ui）在无 Vite 插件时
+//    静态追踪到 virtual:cgui-jsx-sandbox-runtime 导致打包报错。
+const JSX_SANDBOX_FLAGS_DEFAULT = 'allow-scripts allow-forms';
+const JSX_WATCHDOG_DEFAULT_MS = 3000;
+
+function isJsxLang(lang) {
+  const norm = normLang(lang);
+  return norm === 'jsx' || norm === 'tsx' || norm === 'react';
+}
+
+let jsxSandboxModPromise = null;
+function loadJsxSandboxModule() {
+  if (!jsxSandboxModPromise) {
+    const loaders = import.meta.glob('../utils/jsxSandbox.js');
+    const loader = loaders && Object.values(loaders)[0];
+    jsxSandboxModPromise = loader
+      ? loader()
+      : Promise.reject(new Error('JSX 离线沙箱在当前运行环境不可用'));
+  }
+  return jsxSandboxModPromise;
+}
+
+// 最多 4 个并发活跃内联实例；抽屉与停靠主预览 quotaExempt 独立隔离
+const MAX_INLINE_JSX_INSTANCES = 4;
+const inlineJsxActiveSlots = new Set();
+const inlineJsxListeners = new Set();
+
+function notifyInlineJsxSlots() {
+  for (const fn of [...inlineJsxListeners]) {
+    try { fn(); } catch {}
+  }
+}
+
+function acquireInlineJsxSlot(id, force = false) {
+  if (inlineJsxActiveSlots.has(id)) return true;
+  if (inlineJsxActiveSlots.size < MAX_INLINE_JSX_INSTANCES) {
+    inlineJsxActiveSlots.add(id);
+    notifyInlineJsxSlots();
+    return true;
+  }
+  if (force) {
+    const oldest = inlineJsxActiveSlots.values().next().value;
+    if (oldest !== undefined) inlineJsxActiveSlots.delete(oldest);
+    inlineJsxActiveSlots.add(id);
+    notifyInlineJsxSlots();
+    return true;
+  }
+  return false;
+}
+
+function releaseInlineJsxSlot(id) {
+  if (inlineJsxActiveSlots.delete(id)) {
+    notifyInlineJsxSlots();
+  }
+}
+
+// React / JSX / TSX 离线安全沙箱预览组件（PKG-4）
+// - 懒加载 sucrase + virtual:cgui-jsx-sandbox-runtime（首屏 0 KB 增量）
+// - 固定 sandbox="allow-scripts allow-forms"，data-testid="jsx-sandbox-frame"
+// - 严格四重 validateSandboxMessage 校验，错误汇总到 PreviewErrorBadge
+// - 3000ms 看门狗超时提示与一键「中止预览」(jsx-sandbox-abort-btn)，中止后记录代码签名防自动重跑
+// - iframe onLoad 计数：第 2 次 load（动态混淆导航逃逸）立即卸载 iframe 并报 csp 拦截错误
+// - 内联态采用 IntersectionObserver(rootMargin: 200px) 视口懒挂载 + 全局 4 槽并发配额；
+//   抽屉 / 停靠 / 全屏模式通过 quotaExempt=true 独立运行不占内联配额。
+export function JsxSandboxView({
+  code,
+  lang = 'jsx',
+  fullscreen = false,
+  iframeKey = 0,
+  quotaExempt = false,
+  isStreaming = false,
+  onRequestCodeMode = null,
+}) {
+  const slotId = useId();
+  const containerRef = useRef(null);
+  const frameRef = useRef(null);
+  const sandboxModRef = useRef(null);
+  const activeTokenRef = useRef(null);
+  const lineMapRef = useRef(null);
+  const msgCounterRef = useRef({ count: 0 });
+  const loadCountRef = useRef(0);
+  const loadedHandshakeRef = useRef(false);
+  const handshakeTimerRef = useRef(null);
+  const watchdogRef = useRef(null);
+  const mountStartedAtRef = useRef(0);
+  const watchdogMsRef = useRef(JSX_WATCHDOG_DEFAULT_MS);
+  const errorSigsRef = useRef(new Set());
+  const mountSeqRef = useRef(0);
+
+  const [inView, setInView] = useState(quotaExempt);
+  const [slotGranted, setSlotGranted] = useState(quotaExempt);
+  const [manualPinned, setManualPinned] = useState(false);
+
+  const [loading, setLoading] = useState(false);
+  const [sandboxDoc, setSandboxDoc] = useState(null); // { srcDoc, token, lineMap, mountId }
+  const [fatalError, setFatalError] = useState(null); // { type, title, detail }
+  const [bannerError, setBannerError] = useState(null); // { type, title, detail } (import/csp 提示条)
+  const [timedOut, setTimedOut] = useState(false);
+  const [navBlocked, setNavBlocked] = useState(false);
+  const [abortedSig, setAbortedSig] = useState(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [errors, setErrors] = useState([]);
+
+  const normLanguage = normLang(lang) || 'jsx';
+  const codeSig = useMemo(() => `${normLanguage}:${contentHashOf(code || '')}`, [normLanguage, code]);
+
+  const appendError = useCallback((normalized) => {
+    if (!normalized) return;
+    if (errorSigsRef.current.has(normalized.sig)) return;
+    if (errorSigsRef.current.size >= MAX_PREVIEW_ERRORS) return;
+    errorSigsRef.current.add(normalized.sig);
+    setErrors((prev) => (prev.length >= MAX_PREVIEW_ERRORS ? prev : [...prev, normalized]));
+  }, []);
+
+  const clearWatchdog = useCallback(() => {
+    if (watchdogRef.current) {
+      clearTimeout(watchdogRef.current);
+      watchdogRef.current = null;
+    }
+  }, []);
+
+  const clearHandshakeTimer = useCallback(() => {
+    if (handshakeTimerRef.current) {
+      clearTimeout(handshakeTimerRef.current);
+      handshakeTimerRef.current = null;
+    }
+  }, []);
+
+  const triggerNavEscapeBlock = useCallback((shortMsg, detailMsg) => {
+    clearWatchdog();
+    clearHandshakeTimer();
+    activeTokenRef.current = null;
+    mountStartedAtRef.current = 0;
+    loadedHandshakeRef.current = false;
+    setSandboxDoc(null);
+    setTimedOut(false);
+    setNavBlocked(true);
+    const navErr = normalizePreviewErr({
+      type: 'csp',
+      msg: shortMsg,
+    });
+    if (navErr) appendError(navErr);
+    setFatalError({
+      type: 'csp',
+      title: '已拦截导航逃逸',
+      detail: detailMsg,
+    });
+  }, [appendError, clearWatchdog, clearHandshakeTimer]);
+
+  // 视口懒挂载（仅非 quotaExempt 内联实例）
+  useEffect(() => {
+    if (quotaExempt) {
+      setInView(true);
+      setSlotGranted(true);
+      return undefined;
+    }
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver !== 'function') {
+      setInView(true);
+      return undefined;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        const hit = entries.some((entry) => entry.isIntersecting);
+        setInView(hit);
+      },
+      { rootMargin: '200px' },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [quotaExempt]);
+
+  // 全局 4 槽并发配额申请/释放与自动补位
+  useEffect(() => {
+    if (quotaExempt) {
+      setSlotGranted(true);
+      return undefined;
+    }
+    const syncSlot = () => {
+      if (isStreaming) {
+        releaseInlineJsxSlot(slotId);
+        setSlotGranted(false);
+        return;
+      }
+      if (inView || manualPinned) {
+        const ok = acquireInlineJsxSlot(slotId, false);
+        setSlotGranted(ok);
+      } else {
+        releaseInlineJsxSlot(slotId);
+        setSlotGranted(false);
+      }
+    };
+    inlineJsxListeners.add(syncSlot);
+    syncSlot();
+    return () => {
+      inlineJsxListeners.delete(syncSlot);
+      releaseInlineJsxSlot(slotId);
+    };
+  }, [quotaExempt, inView, manualPinned, isStreaming, slotId]);
+
+  // iframeKey 手动刷新时清除同签名的中止态
+  useEffect(() => {
+    if (iframeKey > 0) setAbortedSig(null);
+  }, [iframeKey]);
+
+  const shouldMountSandbox = !isStreaming && (quotaExempt || slotGranted) && abortedSig !== codeSig;
+
+  // 异步转译并拼装离线沙箱 srcDoc
+  useEffect(() => {
+    clearWatchdog();
+    clearHandshakeTimer();
+    activeTokenRef.current = null;
+    lineMapRef.current = null;
+    msgCounterRef.current = { count: 0 };
+    loadCountRef.current = 0;
+    loadedHandshakeRef.current = false;
+    mountStartedAtRef.current = 0;
+    errorSigsRef.current = new Set();
+    setErrors([]);
+    setFatalError(null);
+    setBannerError(null);
+    setTimedOut(false);
+    setNavBlocked(false);
+
+    if (!shouldMountSandbox) {
+      setSandboxDoc(null);
+      setLoading(false);
+      return undefined;
+    }
+
+    const trimmed = String(code || '').trim();
+    if (!trimmed) {
+      setSandboxDoc(null);
+      setLoading(false);
+      return undefined;
+    }
+
+    let cancelled = false;
+    setLoading(true);
+    setSandboxDoc(null);
+
+    loadJsxSandboxModule()
+      .then((mod) => {
+        if (cancelled) return null;
+        sandboxModRef.current = mod;
+        return mod.prepareJsxSandbox(code, { lang: normLanguage }).then((res) => ({ mod, res }));
+      })
+      .then((packed) => {
+        if (cancelled || !packed) return;
+        const { mod, res } = packed;
+        setLoading(false);
+        if (!res.ok) {
+          const err = res.error || {};
+          const title = err.type === 'size'
+            ? '源码体积超出预览上限'
+            : err.type === 'csp'
+              ? '离线沙箱安全拦截'
+              : 'JSX 编译错误';
+          const detail = res.normalizedError?.text || err.msg || 'JSX 语法编译失败';
+          setFatalError({ type: err.type || 'compile', title, detail });
+          if (res.normalizedError) appendError(res.normalizedError);
+          return;
+        }
+        mountSeqRef.current += 1;
+        const mountId = `${iframeKey}-${retryNonce}-${mountSeqRef.current}`;
+        const mountToken = res.token;
+        activeTokenRef.current = mountToken;
+        lineMapRef.current = res.lineMap;
+        msgCounterRef.current = { count: 0 };
+        loadCountRef.current = 0;
+        loadedHandshakeRef.current = false;
+        clearHandshakeTimer();
+        setSandboxDoc({
+          srcDoc: res.srcDoc,
+          token: mountToken,
+          lineMap: res.lineMap,
+          mountId,
+          sandboxFlags: mod.JSX_SANDBOX_FLAGS || JSX_SANDBOX_FLAGS_DEFAULT,
+        });
+
+        const watchdogMs = mod.JSX_WATCHDOG_TIMEOUT_MS || JSX_WATCHDOG_DEFAULT_MS;
+        watchdogMsRef.current = watchdogMs;
+        mountStartedAtRef.current = Date.now();
+        watchdogRef.current = setTimeout(() => {
+          watchdogRef.current = null;
+          if (cancelled || activeTokenRef.current !== mountToken) return;
+          setTimedOut(true);
+          appendError(normalizePreviewErr({
+            type: 'timeout',
+            msg: 'JSX 沙箱超过 3000ms 未完成初始化，可能存在死循环或阻塞计算',
+          }));
+        }, watchdogMs);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setLoading(false);
+        const msg = err?.message || '初始化 JSX 离线沙箱失败';
+        const norm = normalizePreviewErr({ type: 'compile', msg });
+        setFatalError({ type: 'compile', title: 'JSX 沙箱初始化失败', detail: norm?.text || msg });
+        if (norm) appendError(norm);
+      });
+
+    return () => {
+      cancelled = true;
+      clearWatchdog();
+      clearHandshakeTimer();
+      activeTokenRef.current = null;
+      loadedHandshakeRef.current = false;
+    };
+  }, [code, normLanguage, shouldMountSandbox, iframeKey, retryNonce, appendError, clearWatchdog, clearHandshakeTimer]);
+
+  // 严格四重 postMessage 校验与报错汇总
+  useEffect(() => {
+    const onMsg = (e) => {
+      const expectedWindow = frameRef.current?.contentWindow;
+      const expectedToken = activeTokenRef.current;
+      const validate = sandboxModRef.current?.validateSandboxMessage;
+      if (!expectedWindow || !expectedToken || typeof validate !== 'function') return;
+      const res = validate(e, {
+        expectedWindow,
+        expectedToken,
+        lineMap: lineMapRef.current,
+        messageCounter: msgCounterRef.current,
+      });
+      if (!res) return;
+      if (res.kind === 'loaded') {
+        loadedHandshakeRef.current = true;
+        clearHandshakeTimer();
+        return;
+      }
+      if (res.kind === 'ready') {
+        clearWatchdog();
+        const elapsed = mountStartedAtRef.current > 0
+          ? Date.now() - mountStartedAtRef.current
+          : 0;
+        if (elapsed >= watchdogMsRef.current) {
+          setTimedOut(true);
+          appendError(normalizePreviewErr({
+            type: 'timeout',
+            msg: 'JSX 沙箱超过 3000ms 未完成初始化，可能存在死循环或阻塞计算',
+          }));
+        } else {
+          setTimedOut(false);
+        }
+        return;
+      }
+      if (res.normalized) {
+        appendError(res.normalized);
+      }
+      if (res.kind === 'import') {
+        const pkg = res.record?.pkg;
+        setBannerError({
+          type: 'import',
+          title: pkg ? `不支持的外部包：${pkg}` : '不支持的模块导入',
+          detail: res.record?.msg || '离线沙箱仅内置 react / react-dom / lucide-react',
+        });
+      } else if (res.kind === 'csp') {
+        setBannerError({
+          type: 'csp',
+          title: '离线沙箱安全拦截',
+          detail: res.normalized?.text || res.record?.msg || '已拦截不安全操作',
+        });
+      }
+    };
+    window.addEventListener('message', onMsg);
+    return () => window.removeEventListener('message', onMsg);
+  }, [appendError, clearWatchdog, clearHandshakeTimer]);
+
+  // iframe onLoad 计数：第 2 次 load 立即卸载，首载若 80ms 内缺失私有令牌 loaded 握手同样判定首载前导航劫持并立即卸载
+  const handleIframeLoad = useCallback(() => {
+    loadCountRef.current += 1;
+    if (loadCountRef.current >= 2) {
+      triggerNavEscapeBlock(
+        '检测到沙箱尝试动态导航逃逸（异常二次加载），已立即卸载并阻断预览',
+        '检测到沙箱内尝试执行页面跳转（触发异常二次加载），已立即卸载预览实例阻断后续渲染与交互。',
+      );
+      return;
+    }
+    if (loadCountRef.current === 1 && !loadedHandshakeRef.current) {
+      const expectedToken = activeTokenRef.current;
+      clearHandshakeTimer();
+      handshakeTimerRef.current = setTimeout(() => {
+        handshakeTimerRef.current = null;
+        if (!expectedToken || activeTokenRef.current !== expectedToken) return;
+        if (loadedHandshakeRef.current) return;
+        triggerNavEscapeBlock(
+          '检测到沙箱首载前动态混淆导航劫持（缺失有效加载握手），已立即卸载并阻断预览',
+          '检测到沙箱在首次加载完成前发生异常页面跳转（未收到有效令牌握手），已立即卸载预览实例阻断后续渲染与交互。',
+        );
+      }, 80);
+    }
+  }, [clearHandshakeTimer, triggerNavEscapeBlock]);
+
+  // 看门狗超时后点击一键中止预览
+  const handleAbortPreview = useCallback(() => {
+    clearWatchdog();
+    clearHandshakeTimer();
+    activeTokenRef.current = null;
+    mountStartedAtRef.current = 0;
+    loadedHandshakeRef.current = false;
+    setSandboxDoc(null);
+    setTimedOut(false);
+    setAbortedSig(codeSig);
+    if (typeof onRequestCodeMode === 'function') {
+      onRequestCodeMode();
+    }
+  }, [clearWatchdog, clearHandshakeTimer, codeSig, onRequestCodeMode]);
+
+  const handleRetryPreview = useCallback(() => {
+    setAbortedSig(null);
+    setNavBlocked(false);
+    setFatalError(null);
+    setBannerError(null);
+    setRetryNonce((n) => n + 1);
+  }, []);
+
+  const handleManualActivateSlot = useCallback(() => {
+    setManualPinned(true);
+    const ok = acquireInlineJsxSlot(slotId, true);
+    setSlotGranted(ok);
+  }, [slotId]);
+
+  const heightCls = fullscreen ? 'h-full min-h-[200px]' : 'h-[400px]';
+
+  // 流式未闭合草稿：仅呈现提示，绝不挂载沙箱或刷语法错
+  if (isStreaming) {
+    return (
+      <div ref={containerRef} className={`relative w-full ${heightCls} flex flex-col bg-[#1a1714]`}>
+        <div className="px-3.5 py-2 text-[11px] font-mono text-[#cabba0] bg-[#2b2722] border-b border-[#3a342b] flex items-center gap-2 shrink-0">
+          <Loader2 size={12} className="animate-spin shrink-0 text-amber-400" />
+          <span>内容流式输出中，代码块闭合后将自动启用离线预览</span>
+        </div>
+        <pre className="cgui-dark-select flex-1 min-h-0 p-4 overflow-auto text-[12px] leading-relaxed font-mono text-[#e8e2d6]">
+          <code>{code}</code>
+        </pre>
+      </div>
+    );
+  }
+
+  // 非 quotaExempt 内联实例：未进视口或超出 4 槽并发配额时渲染占位卡
+  if (!quotaExempt && !slotGranted) {
+    return (
+      <div
+        ref={containerRef}
+        className="relative w-full min-h-[160px] flex flex-col items-center justify-center gap-2.5 px-4 py-8 bg-[#1a1714] text-center"
+      >
+        <div className="text-[12px] font-body text-[#cabba0]">
+          {inView
+            ? `已达内联 JSX 并发预览上限（${MAX_INLINE_JSX_INSTANCES} 个），点击按需启动当前预览`
+            : '滚动至视口内自动加载离线 JSX 预览'}
+        </div>
+        <button
+          type="button"
+          onClick={handleManualActivateSlot}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#3a342b] hover:bg-[#4a4237] text-[11px] font-mono text-[#e8e2d6] transition-colors"
+        >
+          <Play size={11} />
+          点击启动预览
+        </button>
+      </div>
+    );
+  }
+
+  // 用户主动中止预览后（当前代码未变）防自动重跑占位态
+  if (abortedSig === codeSig) {
+    return (
+      <div ref={containerRef} className={`relative w-full ${heightCls} flex flex-col items-center justify-center gap-3 px-6 bg-[#1a1714] text-center`}>
+        <div
+          data-testid="jsx-sandbox-error"
+          className="max-w-md rounded-lg border border-amber-500/40 bg-[#2b2722] px-4 py-3 text-left space-y-1.5"
+        >
+          <div className="flex items-center gap-1.5 text-[12px] font-medium text-amber-300">
+            <Square size={12} className="shrink-0" />
+            <span>已中止该 JSX 预览</span>
+          </div>
+          <p className="text-[11px] font-mono text-[#cabba0] leading-relaxed">
+            已卸载沙箱并暂停当前代码的自动重跑。检查并修改代码或点击下方按钮手动重试。
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleRetryPreview}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#3a342b] hover:bg-[#4a4237] text-[11px] font-mono text-[#e8e2d6] transition-colors"
+          >
+            <RefreshCw size={11} />
+            重新尝试
+          </button>
+          {typeof onRequestCodeMode === 'function' && (
+            <button
+              type="button"
+              onClick={onRequestCodeMode}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#3a342b] text-[11px] font-mono text-[#cabba0] hover:bg-[#2b2722] transition-colors"
+            >
+              <Code2 size={11} />
+              查看源码
+            </button>
+          )}
+        </div>
+        <PreviewErrorBadge errors={errors} source={code} />
+      </div>
+    );
+  }
+
+  // 编译失败 / 体积超限 / 静态安全拦截 / 二次加载导航熔断
+  if (fatalError) {
+    const isSecurity = fatalError.type === 'csp' || navBlocked;
+    return (
+      <div ref={containerRef} className={`relative w-full ${heightCls} flex flex-col items-center justify-center gap-3 px-6 bg-[#1a1714]`}>
+        <div
+          data-testid="jsx-sandbox-error"
+          className="w-full max-w-lg rounded-lg border border-amber-500/40 bg-[#2b2722] px-4 py-3 space-y-1.5"
+        >
+          <div className="flex items-center gap-1.5 text-[12px] font-medium text-amber-300">
+            {isSecurity ? <ShieldAlert size={13} className="shrink-0" /> : <AlertTriangle size={13} className="shrink-0" />}
+            <span>{fatalError.title}</span>
+          </div>
+          <div className="text-[11px] font-mono text-[#e8e2d6] break-all whitespace-pre-wrap leading-relaxed">
+            {fatalError.detail}
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          {navBlocked && (
+            <button
+              type="button"
+              onClick={handleRetryPreview}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#3a342b] hover:bg-[#4a4237] text-[11px] font-mono text-[#e8e2d6] transition-colors"
+            >
+              <RefreshCw size={11} />
+              重新加载
+            </button>
+          )}
+          {typeof onRequestCodeMode === 'function' && (
+            <button
+              type="button"
+              onClick={onRequestCodeMode}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#3a342b] text-[11px] font-mono text-[#cabba0] hover:bg-[#2b2722] transition-colors"
+            >
+              <Code2 size={11} />
+              切换源码视图
+            </button>
+          )}
+        </div>
+        <PreviewErrorBadge errors={errors} source={code} />
+      </div>
+    );
+  }
+
+  return (
+    <div ref={containerRef} className={`relative w-full ${heightCls} flex flex-col bg-white overflow-hidden`}>
+      {timedOut && (
+        <div
+          data-testid="jsx-sandbox-error"
+          className="shrink-0 flex items-center justify-between gap-2 px-3 py-2 bg-[#2b2722] border-b border-amber-500/40 text-[11px] font-body text-amber-300"
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            <AlertTriangle size={12} className="shrink-0" />
+            <span className="truncate">沙箱渲染超过 3000ms 未响应，可能存在死循环或阻塞计算</span>
+          </div>
+          <button
+            type="button"
+            data-testid="jsx-sandbox-abort-btn"
+            onClick={handleAbortPreview}
+            className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white text-[10.5px] font-mono transition-colors"
+          >
+            <Square size={10} />
+            中止预览
+          </button>
+        </div>
+      )}
+      {!timedOut && bannerError && (
+        <div
+          data-testid="jsx-sandbox-error"
+          className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 bg-[#2b2722] border-b border-amber-500/35 text-[11px] font-mono text-amber-300"
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            {bannerError.type === 'csp' ? <ShieldAlert size={12} className="shrink-0" /> : <AlertTriangle size={12} className="shrink-0" />}
+            <span className="truncate" title={bannerError.detail}>
+              {bannerError.title} — {bannerError.detail}
+            </span>
+          </div>
+        </div>
+      )}
+      <div className="relative flex-1 min-h-0 w-full">
+        {loading && !sandboxDoc && (
+          <div className="w-full h-full flex items-center justify-center gap-2 bg-[#1a1714] text-[12px] font-mono text-[#9a8e78]">
+            <Loader2 size={13} className="animate-spin" />
+            <span>正在准备离线 React 沙箱…</span>
+          </div>
+        )}
+        {sandboxDoc && (
+          <iframe
+            ref={frameRef}
+            key={sandboxDoc.mountId}
+            data-testid="jsx-sandbox-frame"
+            title="JSX 离线预览"
+            sandbox={sandboxDoc.sandboxFlags || JSX_SANDBOX_FLAGS_DEFAULT}
+            srcDoc={sandboxDoc.srcDoc}
+            onLoad={handleIframeLoad}
+            className="w-full h-full bg-white border-0 block"
+          />
+        )}
+        <PreviewErrorBadge errors={errors} source={code} />
+      </div>
+    </div>
+  );
+}
+
+// 渲染预览主体(代码/mermaid/jsx-sandbox/html-iframe)。fullscreen 时 iframe 撑满高度,内联时固定 400px。
+export function PreviewBody({
+  language,
+  mode,
+  code,
+  debounced,
+  fullscreen,
+  iframeKey,
+  quotaExempt = false,
+  strictDrawerSandbox = false,
+  isStreaming = false,
+  onRequestCodeMode = null,
+}) {
+  const norm = normLang(language);
+  const effectiveCode = debounced !== undefined ? debounced : code;
+
   if (mode === 'code') {
     // 全屏有纵向空间,保持 h-full 滚动;内联(会话内)长代码折叠首 5 行,复用 CollapsibleCode。
     if (fullscreen) {
@@ -355,11 +999,32 @@ export function PreviewBody({ language, mode, code, debounced, fullscreen, ifram
       />
     );
   }
-  if (language === 'mermaid') return <MermaidView code={debounced} />;
-  return <PreviewIframe srcDoc={withShim(debounced)} source={debounced} fullscreen={fullscreen} iframeKey={iframeKey} />;
+  if (norm === 'mermaid' || norm === 'mmd') return <MermaidView code={effectiveCode} />;
+  if (isJsxLang(norm)) {
+    return (
+      <JsxSandboxView
+        code={effectiveCode}
+        lang={norm}
+        fullscreen={fullscreen}
+        iframeKey={iframeKey}
+        quotaExempt={quotaExempt}
+        isStreaming={isStreaming}
+        onRequestCodeMode={onRequestCodeMode}
+      />
+    );
+  }
+  return (
+    <PreviewIframe
+      srcDoc={strictDrawerSandbox ? withStrictDrawerShim(effectiveCode) : withShim(effectiveCode)}
+      source={effectiveCode}
+      fullscreen={fullscreen}
+      iframeKey={iframeKey}
+      strictSandbox={strictDrawerSandbox}
+    />
+  );
 }
 
-export function ArtifactPreview({ lang, code, coexist = false, dockKey }) {
+export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath = null, sessionId = null, projectHash = null, isStreaming = false }) {
   const language = normLang(lang);
   // #3 稳定身份:标识"这个内联块"是否正被停靠(dock 单例带回同一 artifactId)。
   // 优先用调用链透传的 dockKey(消息/turn 稳定前缀 + 代码块偏移):流式全程不变、组件重挂载
@@ -367,9 +1032,27 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey }) {
   // 路径)时回退 useId,那些路径不流式,不受此 bug 影响。useId 恒调用(不违反 hooks 规则)。
   const autoId = useId();
   const artifactId = dockKey || autoId;
+  const streamingJsxDefaultCode = isJsxLang(language) && (isStreaming || String(dockKey || '').startsWith('streaming:'));
   // 问题1:mode 惰性初始化从 modePersist 恢复(按 artifactId),setMode 写回 → 重挂不丢用户选的档。
-  const [mode, setModeState] = useState(() => modePersist.get(artifactId));
-  const setMode = (m) => { modePersist.set(artifactId, m); setModeState(m); };
+  // 流式 JSX 默认进入源码态，不刷半截语法报错；回合落盘换新持久化 dockKey 后自动进入预览态。
+  const [mode, setModeState] = useState(() => {
+    const saved = modePersist.get(artifactId);
+    if (streamingJsxDefaultCode && saved === 'preview') return 'code';
+    return saved;
+  });
+  const userToggledModeRef = useRef(false);
+  const setMode = useCallback((m) => {
+    userToggledModeRef.current = true;
+    modePersist.set(artifactId, m);
+    setModeState(m);
+  }, [artifactId]);
+  const prevStreamingJsxRef = useRef(streamingJsxDefaultCode);
+  useEffect(() => {
+    if (prevStreamingJsxRef.current && !streamingJsxDefaultCode && !userToggledModeRef.current) {
+      setModeState('preview');
+    }
+    prevStreamingJsxRef.current = streamingJsxDefaultCode;
+  }, [streamingJsxDefaultCode]);
   const [fullscreen, setFullscreen] = useState(false);
   const debounced = useDebounced(code, 300);
   const isDocked = useStore((s) => s.artifactDock?.artifactId === artifactId);
@@ -377,10 +1060,22 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey }) {
 
   // BH-1b: 桌面端点"停靠"开右侧 dock(全局单 dock);移动端无横向空间走全屏遮罩。
   // CK-5: coexist=true(从文件浏览器停靠)时,dock 作为独立最右列与文件浏览器并存,
-  // 不替换右栏 —— 让用户一边看文件树一边大图预览 html/svg。
+  // 不替换右栏 —— 让用户一边看文件树一边大图预览 html/svg/jsx。
   const openDock = () => {
     const st = useStore.getState();
-    st.openArtifactDock({ lang: language, code, tabIndex: st.activeTabIndex, coexist, artifactId });
+    const activeSess = st.paneSessions?.[st.activeTabIndex] || st.selectedSession || null;
+    st.openArtifactDock({
+      lang: language,
+      code,
+      tabIndex: st.activeTabIndex,
+      coexist,
+      artifactId,
+      sessionId: sessionId || activeSess?.sessionId || null,
+      projectHash: projectHash || activeSess?.projectHash || null,
+      contentHash: contentHashOf(code),
+      langFamily: normalizeFenceLangFamily(language) || language,
+      filePath: filePath || null,
+    });
   };
 
   // #3 流式回写:被停靠时,内联块每拿到新 code 就同步进 dock,右侧面板随流式实时刷新
@@ -472,7 +1167,16 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey }) {
             </div>
           </div>
         ) : (
-          <PreviewBody language={language} mode={mode} code={code} debounced={debounced} fullscreen={false} />
+          <PreviewBody
+            language={language}
+            mode={mode}
+            code={code}
+            debounced={debounced}
+            fullscreen={false}
+            quotaExempt={false}
+            isStreaming={isStreaming}
+            onRequestCodeMode={() => setMode('code')}
+          />
         )}
       </div>
 
@@ -496,7 +1200,16 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey }) {
           >
             {toolbar(true)}
             <div className="flex-1 min-h-0 bg-[#1a1714]">
-              <PreviewBody language={language} mode={mode} code={code} debounced={debounced} fullscreen={true} />
+              <PreviewBody
+                language={language}
+                mode={mode}
+                code={code}
+                debounced={debounced}
+                fullscreen={true}
+                quotaExempt={true}
+                isStreaming={isStreaming}
+                onRequestCodeMode={() => setMode('code')}
+              />
             </div>
           </div>
         </div>,
@@ -506,20 +1219,143 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey }) {
   );
 }
 
+// 根据停靠 payload 在当前会话制品列表中无侵入反查对应条目与版本号：
+// 1. 显式传入 filePath 时优先按 fileArtifactId(filePath) 精准命中（未命中则说明非本会话产出，返回 null）；
+// 2. 否则按 (langFamily, contentHash) 倒序匹配各版本 contentHash。
+function matchDockToSessionArtifact(artifacts, { filePath, langFamily, contentHash }) {
+  if (!Array.isArray(artifacts) || artifacts.length === 0) return null;
+  if (filePath) {
+    const fid = fileArtifactId(filePath);
+    if (!fid) return null;
+    const hit = artifacts.find((a) => a && a.id === fid);
+    if (!hit) return null;
+    const versions = Array.isArray(hit.versions) ? hit.versions : [];
+    for (let i = versions.length - 1; i >= 0; i -= 1) {
+      if (contentHash && versions[i]?.contentHash === contentHash) {
+        return { artifactId: hit.id, version: versions[i].version };
+      }
+    }
+    return { artifactId: hit.id, version: hit.latestVersion || versions[versions.length - 1]?.version || 1 };
+  }
+  if (!contentHash) return null;
+  for (const a of artifacts) {
+    if (!a || !Array.isArray(a.versions)) continue;
+    const artFamily = normalizeFenceLangFamily(a.language) || normalizeFenceLangFamily(a.renderKind);
+    if (langFamily && artFamily && artFamily !== langFamily) continue;
+    for (let i = a.versions.length - 1; i >= 0; i -= 1) {
+      if (a.versions[i]?.contentHash === contentHash) {
+        return { artifactId: a.id, version: a.versions[i].version };
+      }
+    }
+  }
+  return null;
+}
+
 // BH-1b: ChatWise 式右侧停靠面板。读 store 的 artifactDock,占右栏(优先于 RightPanel)。
-// 自身宽度可拖拽,左缘放 Splitter。复用 PreviewBody/withShim/沙箱逻辑。
+// 自身宽度可拖拽,左缘放 Splitter。复用 PreviewBody/withShim/沙箱逻辑，且主预览 quotaExempt=true 独立运行。
 export function ArtifactDock() {
   const artifactDock = useStore((s) => s.artifactDock);
   const closeArtifactDock = useStore((s) => s.closeArtifactDock);
+  const paneSessions = useStore((s) => s.paneSessions);
+  const activeTabIndex = useStore((s) => s.activeTabIndex);
+  const selectedSession = useStore((s) => s.selectedSession);
   const [mode, setMode] = useState('preview');
   const [fullscreen, setFullscreen] = useState(false);
   const [iframeKey, setIframeKey] = useState(0);
+  const [sessionArtifactsCache, setSessionArtifactsCache] = useState({ key: '', list: null });
   const [width, onDrag] = useResizable({
     initial: 300, min: 220, max: 900, axis: 'x', invert: true, storageKey: 'cgui-artifact-dock-width',
   });
   const code = artifactDock?.code || '';
   const language = normLang(artifactDock?.lang);
   const debounced = useDebounced(code, 300);
+
+  const focusedSession = (paneSessions && paneSessions[activeTabIndex || 0]) || selectedSession || null;
+  const dockSessionId = artifactDock?.sessionId || focusedSession?.sessionId || null;
+  const dockProjectHash = artifactDock?.projectHash
+    || (focusedSession?.sessionId === dockSessionId ? focusedSession?.projectHash : null)
+    || focusedSession?.projectHash
+    || null;
+  const dockFilePath = artifactDock?.filePath || null;
+  const dockLangFamily = artifactDock?.langFamily || normalizeFenceLangFamily(language) || null;
+  const dockContentHash = useMemo(
+    () => (artifactDock && artifactDock.code === debounced && artifactDock.contentHash
+      ? artifactDock.contentHash
+      : contentHashOf(debounced)),
+    [artifactDock, debounced],
+  );
+
+  // 拉取当前会话聚合制品索引供顶栏「在制品抽屉中查看」按钮跨跳匹配；
+  // 仅在打开/切换会话或会话落盘事件触发时拉取，避免流式回写每 300ms 重复请求。
+  const [dockFetchRev, setDockFetchRev] = useState(0);
+  useEffect(() => {
+    if (!artifactDock || !dockSessionId || !dockProjectHash) return undefined;
+    let timer = null;
+    const scheduleRefresh = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => setDockFetchRev((r) => r + 1), 350);
+    };
+    window.addEventListener('cgui:sessions-changed', scheduleRefresh);
+    window.addEventListener('cgui:chat-done', scheduleRefresh);
+    return () => {
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('cgui:sessions-changed', scheduleRefresh);
+      window.removeEventListener('cgui:chat-done', scheduleRefresh);
+    };
+  }, [Boolean(artifactDock), dockSessionId, dockProjectHash]);
+
+  useEffect(() => {
+    if (!artifactDock || !dockSessionId || !dockProjectHash) {
+      setSessionArtifactsCache({ key: '', list: null });
+      return undefined;
+    }
+    const cacheKey = `${dockProjectHash}::${dockSessionId}`;
+    const ctrl = new AbortController();
+    fetch(
+      `/api/sessions/${encodeURIComponent(dockSessionId)}/artifacts?projectHash=${encodeURIComponent(dockProjectHash)}&includeCode=1`,
+      { signal: ctrl.signal },
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (ctrl.signal.aborted) return;
+        setSessionArtifactsCache({
+          key: cacheKey,
+          list: Array.isArray(data?.artifacts) ? data.artifacts : [],
+        });
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setSessionArtifactsCache({ key: cacheKey, list: [] });
+      });
+    return () => ctrl.abort();
+  }, [Boolean(artifactDock), dockSessionId, dockProjectHash, artifactDock?.artifactId, dockFilePath, dockFetchRev]);
+
+  const matchedArtifact = useMemo(() => {
+    if (!artifactDock || !dockSessionId || !dockProjectHash) return null;
+    const expectedKey = `${dockProjectHash}::${dockSessionId}`;
+    if (sessionArtifactsCache.key !== expectedKey || !Array.isArray(sessionArtifactsCache.list)) {
+      return null;
+    }
+    const hit = matchDockToSessionArtifact(sessionArtifactsCache.list, {
+      filePath: dockFilePath,
+      langFamily: dockLangFamily,
+      contentHash: dockContentHash,
+    });
+    if (!hit) return null;
+    return { sessionId: dockSessionId, artifactId: hit.artifactId, version: hit.version };
+  }, [artifactDock, dockSessionId, dockProjectHash, sessionArtifactsCache, dockFilePath, dockLangFamily, dockContentHash]);
+
+  const openInArtifactsDrawer = useCallback(() => {
+    if (!matchedArtifact) return;
+    const detail = {
+      sessionId: matchedArtifact.sessionId,
+      artifactId: matchedArtifact.artifactId,
+      version: matchedArtifact.version,
+    };
+    window.__cguiPendingArtifactSelect = detail;
+    closeArtifactDock();
+    window.dispatchEvent(new CustomEvent('cgui:open-panel', { detail: { id: 'artifacts', panel: 'artifacts' } }));
+    window.dispatchEvent(new CustomEvent('cgui:artifacts-select', { detail }));
+  }, [matchedArtifact, closeArtifactDock]);
 
   // 全屏时按 Esc 关闭 + 锁 body 滚动(与 ArtifactPreview 全屏一致,capture 阶段)。
   useEffect(() => {
@@ -539,9 +1375,9 @@ export function ArtifactDock() {
     }`;
 
   const toolbar = (inModal) => (
-    <div className="flex items-center justify-between px-3.5 py-1.5 bg-[#2b2722] border-b border-[#3a342b] shrink-0">
-      <span className="text-[11px] font-mono text-[#9a8e78]">{language}</span>
-      <div className="flex items-center gap-2">
+    <div className="flex items-center justify-between gap-2 px-3.5 py-1.5 bg-[#2b2722] border-b border-[#3a342b] shrink-0 min-w-0">
+      <span className="text-[11px] font-mono text-[#9a8e78] shrink-0">{language}</span>
+      <div className="flex items-center gap-2 min-w-0 flex-wrap justify-end">
         <div className="flex items-center gap-0.5 rounded-md bg-[#211e19] border border-[#3a342b] p-0.5">
           <button onClick={() => setMode('preview')} className={tabBtn(mode === 'preview')}>
             <Eye size={10} /> 预览
@@ -550,6 +1386,18 @@ export function ArtifactDock() {
             <Code2 size={10} /> 代码
           </button>
         </div>
+        {matchedArtifact && !inModal && (
+          <button
+            type="button"
+            data-testid="artifact-dock-open-drawer"
+            onClick={openInArtifactsDrawer}
+            title="在制品抽屉中查看"
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-body text-[#cabba0] hover:text-[#e8e2d6] hover:bg-[#3a342b] transition-colors whitespace-nowrap"
+          >
+            <Layers size={11} className="shrink-0" />
+            <span>在制品抽屉中查看</span>
+          </button>
+        )}
         <CopyButton text={code} />
         <button
           onClick={() => setIframeKey((k) => k + 1)}
@@ -589,7 +1437,16 @@ export function ArtifactDock() {
       >
         {toolbar(false)}
         <div className="flex-1 min-h-0 bg-[#1a1714]">
-          <PreviewBody language={language} mode={mode} code={code} debounced={debounced} fullscreen iframeKey={iframeKey} />
+          <PreviewBody
+            language={language}
+            mode={mode}
+            code={code}
+            debounced={debounced}
+            fullscreen
+            iframeKey={iframeKey}
+            quotaExempt={true}
+            onRequestCodeMode={() => setMode('code')}
+          />
         </div>
       </div>
 
@@ -612,7 +1469,16 @@ export function ArtifactDock() {
           >
             {toolbar(true)}
             <div className="flex-1 min-h-0 bg-[#1a1714]">
-              <PreviewBody language={language} mode={mode} code={code} debounced={debounced} fullscreen iframeKey={iframeKey} />
+              <PreviewBody
+                language={language}
+                mode={mode}
+                code={code}
+                debounced={debounced}
+                fullscreen
+                iframeKey={iframeKey}
+                quotaExempt={true}
+                onRequestCodeMode={() => setMode('code')}
+              />
             </div>
           </div>
         </div>,

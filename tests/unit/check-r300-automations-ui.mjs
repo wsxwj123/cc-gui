@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // r300-automations PKG-6 前端白盒单测：
-// 覆盖 14 面板顺序与快捷键 1..9/0 不错位、automationStore 精简 WS 合并/重连收敛/桌面通知 <=120 字、
+// 覆盖 15 面板顺序与快捷键 1..9/0 不错位、automationStore 精简 WS 合并/重连收敛/桌面通知 <=120 字、
 // badgeCount 99+ 格式化与 SidebarQuickPanels 真实渲染、AutomationsPanel 全部必需 data-testid、
 // 零 emoji 与表单校验 / bypassPermissions 二次确认契约。
 // node tests/unit/check-r300-automations-ui.mjs
@@ -120,17 +120,18 @@ async function loadFrontendBundle() {
 }
 
 // 1. 面板顺序与快捷键 1..9/0 零错位
-await check('1. 14 面板顺序：automations 位于 market 后、settings 前，Cmd/Ctrl+1..9/0 映射与默认 4 格不变', () => {
-  assert.equal(PANEL_MAP_ORDER.length, 14);
-  assert.equal(TOOL_PANEL_IDS.length, 13);
-  assert.equal(MAX_PINNED_PANELS, 13);
+await check('1. 15 面板顺序：automations → artifacts → settings，Cmd/Ctrl+1..9/0 映射与默认 4 格不变', () => {
+  assert.equal(PANEL_MAP_ORDER.length, 15);
+  assert.equal(TOOL_PANEL_IDS.length, 14);
+  assert.equal(MAX_PINNED_PANELS, 14);
   assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'mcp', 'skills', 'usage']);
 
   const first9 = PANEL_MAP_ORDER.slice(0, 9);
   assert.deepEqual(first9, ['files', 'term', 'changes', 'monitor', 'agents', 'usage', 'processes', 'mcp', 'skills']);
   assert.equal(PANEL_MAP_ORDER[11], 'market');
   assert.equal(PANEL_MAP_ORDER[12], 'automations');
-  assert.equal(PANEL_MAP_ORDER[13], 'settings');
+  assert.equal(PANEL_MAP_ORDER[13], 'artifacts');
+  assert.equal(PANEL_MAP_ORDER[14], 'settings');
 
   for (let i = 0; i < 9; i += 1) {
     assert.equal(formatPanelShortcut(first9[i], true), `⌘${i + 1}`);
@@ -217,8 +218,8 @@ await check('2. 前端新增/改动源码零 emoji 图标、零原生 confirm/al
   assert.ok(panelSrc.includes('createPortal('), 'AutomationsPanel.jsx 须通过 createPortal 将 bypassModal 挂载到 document.body');
   assert.ok(panelSrc.includes('document.body'), 'AutomationsPanel.jsx bypassModal Portal 目标应为 document.body');
   assert.ok(quickSrc.includes('panel-badge-'), 'SidebarQuickPanels.jsx 必须支持 panel-badge-<id>');
-  assert.ok(/market:\s*Package,\s*\n\s*automations:\s*Clock,\s*\n\s*settings:\s*Settings,/.test(scopeSrc),
-    'PanelScopeContext.jsx PANEL_ICONS 须在 market 后、settings 前注册 automations: Clock');
+  assert.ok(/market:\s*Package,\s*\n\s*automations:\s*Clock,\s*\n\s*artifacts:\s*Layers,\s*\n\s*settings:\s*Settings,/.test(scopeSrc),
+    'PanelScopeContext.jsx PANEL_ICONS 须按 market → automations → artifacts → settings 顺序注册');
   assert.ok(appSrc.includes('openAutomationSession'), 'App.jsx 必须实现跨工作区/隐藏 Worktree 跳转函数');
 });
 

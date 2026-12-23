@@ -59,6 +59,7 @@ import imageRoutes from './routes/image.js';
 import clientLogRoutes, { rotateLogIfBig, writeCrashLog } from './routes/client-log.js';
 import xsessionRoutes, { xsessionBodyErrorHandler } from './routes/xsession.js'; // r151b 跨会话消息
 import automationsRoutes, { automationsBodyErrorHandler } from './routes/automations.js'; // r300 定时自动化任务
+import artifactsRoutes, { artifactsBodyErrorHandler } from './routes/artifacts.js'; // r303 会话专属 Artifacts 抽屉与安全导出
 import { bootAutomations, stopAutomationsScheduler } from './services/automations-scheduler.js';
 import { loadXsInbox, sweepXsLeftovers } from './services/xsession-store.js';
 import { installXsessionRuntime } from './services/xsession.js';
@@ -549,6 +550,8 @@ app.use('/api', xsessionBodyErrorHandler); // 必须在下方通用错误处理�
 app.use('/api', mediaBodyErrorHandler); // r298:把 /api/media/* 与 /api/prefs/media-lyrics 的 JSON 解析错误(含 null)补齐 no-store 与契约错误码
 app.use('/api', automationsRoutes); // r300 定时自动化任务与收件箱
 app.use('/api', automationsBodyErrorHandler); // 把 /api/automations* 已鉴权的 JSON 解析错误统一映射为 AUTO_INVALID_INPUT
+app.use('/api', artifactsRoutes); // r303 会话专属 Artifacts 聚合与安全导出
+app.use('/api', artifactsBodyErrorHandler); // 把 /api/artifacts/export 与 /api/files/reveal 的请求体错误映射到契约错误码
 // r151b:向 chat.js 挂跨会话钩子 —— /chat 入口钩子常驻(请求没带两个新字段时立即放行),回合开始 / 结束钩子只在总开关开着时挂。
 // 在 server.listen 之前做,保证第一个 /chat 请求到来时入口钩子已在位。
 installXsessionRuntime();

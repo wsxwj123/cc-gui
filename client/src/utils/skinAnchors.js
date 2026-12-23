@@ -17,6 +17,7 @@ export const SKIN_ANCHORS = [
   { id: 'search-hit', desc: '全局搜索结果行(侧栏搜索结果列表里的命中项,原生 button)' },
   { id: 'panel-dock', desc: '左侧快捷面板与收起态 44px 全工具轨（功能面板入口）' },
   { id: 'artifact-dock', desc: '代码/预览停靠面板根' },
+  { id: 'artifacts-drawer', desc: '会话制品（Artifacts）抽屉根' },
   // ── 项目/会话列表 ──
   { id: 'project-row', desc: '工作区行(工作区页)' },
   { id: 'session-row', desc: '会话行' },

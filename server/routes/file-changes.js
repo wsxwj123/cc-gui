@@ -10,6 +10,7 @@ import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import { gitIn } from '../services/launch-gate.js';
 import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { listSubagentTranscripts } from '../services/subagent-usage.js';
+import { lineDiff, unifiedDiff, diffStats } from '../utils/line-diff.js';
 
 const execFileP = promisify(execFile);
 
@@ -28,59 +29,8 @@ function safeId(s) {
  * Extract file changes from a session's tool calls.
  * Looks for Edit, Write, and Bash commands that modify files.
  */
-// 行级 diff(LCS):只标真正变化的行,相同行作为上下文(' '前缀) —— 对齐 claude code /
-// codex 的 diff 语义。旧实现把 old 整段标删、new 整段标增(哪怕只改一行也全红全绿),
-// 既不准也没法看清改了啥。
-function lineDiff(oldStr, newStr) {
-  const a = oldStr == null ? [] : String(oldStr).split('\n');
-  const b = newStr == null ? [] : String(newStr).split('\n');
-  const m = a.length, n = b.length;
-  // 大文件保护:LCS dp 表 O(m×n) 内存(2000×2000≈32MB)。超阈值降级为整段删+整段
-  // 增,避免会话里多个大文件 Edit 把 server 撑爆 OOM。
-  if (m * n > 4_000_000) return [...a.map((l) => ['-', l]), ...b.map((l) => ['+', l])];
-  // LCS 长度表(自底向上)。Edit 的 old/new 通常是文件片段(几十行),m*n 很小;
-  // Write 新文件 old 为空 → 直接全部当新增,不构建大表。
-  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
-  for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-    }
-  }
-  const ops = [];
-  let i = 0, j = 0;
-  while (i < m && j < n) {
-    if (a[i] === b[j]) { ops.push([' ', a[i]]); i++; j++; }
-    else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push(['-', a[i]]); i++; }
-    else { ops.push(['+', b[j]]); j++; }
-  }
-  while (i < m) { ops.push(['-', a[i]]); i++; }
-  while (j < n) { ops.push(['+', b[j]]); j++; }
-  return ops;
-}
-
-function unifiedDiff(filePath, oldStr, newStr, label = 'change') {
-  const file = String(filePath || label).replace(/^[/\\]+/, '');
-  const ops = lineDiff(oldStr, newStr);
-  return [
-    `--- a/${file}`,
-    `+++ b/${file}`,
-    '@@',
-    ...ops.map(([sign, line]) => `${sign}${line}`),
-  ].join('\n');
-}
-
-function diffStats(diff) {
-  // 只有前两行是 ---/+++ 文件头;正文里以 `--`/`++` 开头的内容行(SQL 注释等)拼上
-  // diff 符号后也会变成 ---/+++ 前缀,按前缀全局排除会少计。
-  const lines = String(diff || '').split('\n');
-  let additions = 0, deletions = 0;
-  lines.forEach((line, i) => {
-    if (i < 2 && (line.startsWith('+++') || line.startsWith('---'))) return;
-    if (line.startsWith('+')) additions += 1;
-    else if (line.startsWith('-')) deletions += 1;
-  });
-  return { additions, deletions };
-}
+// 行级 diff / unifiedDiff / diffStats 已抽离至 ../utils/line-diff.js 共用。
+export { lineDiff, unifiedDiff, diffStats };
 
 // 取一条 user 记录里真正的"用户输入文本"。CLI 会把工具结果也写成 type:'user' 记录
 // (content 里是 tool_result),那不是新回合的开始,返回空串以便跳过。

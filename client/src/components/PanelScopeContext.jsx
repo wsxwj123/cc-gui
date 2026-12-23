@@ -11,6 +11,7 @@ import {
   GitBranch,
   Globe,
   Image as ImageIcon,
+  Layers,
   Lock,
   Maximize2,
   Minimize2,
@@ -43,6 +44,7 @@ const PANEL_ICONS = Object.freeze({
   image: ImageIcon,
   market: Package,
   automations: Clock,
+  artifacts: Layers,
   settings: Settings,
 });
 

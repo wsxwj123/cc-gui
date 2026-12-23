@@ -178,6 +178,12 @@ import { FileExplorerPanel } from './components/FileExplorerPanel.jsx';
 import { SkillsPanel } from './components/SkillsPanel.jsx';
 import { MarketPanel } from './components/MarketPanel.jsx';
 import { AutomationsPanel } from './components/AutomationsPanel.jsx';
+import { relativeOffsetTop } from './utils/markdownToc.js';
+
+// r303: 懒加载会话制品抽屉，保证首屏主 chunk 不引入额外预览/沙箱代码。
+const ArtifactsPanel = React.lazy(() =>
+  import('./components/ArtifactsPanel.jsx').then((m) => ({ default: m.ArtifactsPanel })),
+);
 import { GuideTour } from './components/GuideTour.jsx';
 import { useResizable as useResizableHook, Splitter as SplitterCmp } from './hooks/useResizable.jsx';
 import { useAtomicIconGroup, useAtomicTopbarGroups } from './hooks/useAtomicIconGroup.js';
@@ -1160,6 +1166,8 @@ const PANEL_MAP = {
   market: { label: '扩展市场（Skill · 插件 · MCP 浏览与安装）', icon: Package, component: MarketPanel },
   // r300 定时自动化与收件箱：排在 market 后、settings 前，保持 Cmd/Ctrl+1..9/0 键序纹丝不动。
   automations: { label: '定时自动化与收件箱', icon: Clock, component: AutomationsPanel },
+  // r303 会话制品抽屉：排在 automations 后、settings 前，保持 Cmd/Ctrl+1..9/0 键序纹丝不动。
+  artifacts: { label: '会话制品（Artifacts）', icon: Layers, component: ArtifactsPanel },
   // 文案改名(用户指定,仅显示名,id/组件/事件不动):坞入口叫「设置」,本面板入口叫「通用」。
   settings: { label: '通用', icon: Settings, component: SettingsPanel },
 };
@@ -1500,6 +1508,12 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
 
   // 聚焦窗格的会话 id 变化 → 旧 artifact 不再相关,自动关 dock(首挂载也触发一次,无害)。
   useEffect(() => { closeArtifactDock(); }, [focusedSessionId, closeArtifactDock]);
+  // r303: 双保险防双预览并排 —— 处于 artifacts 面板时绝不允许 coexist ArtifactDock 并存。
+  useEffect(() => {
+    if (rightPanel === 'artifacts' && artifactDock?.coexist) {
+      closeArtifactDock();
+    }
+  }, [rightPanel, artifactDock, closeArtifactDock]);
 
   const onUpdatePopoverOpen = useCallback(() => {
     window.dispatchEvent(new CustomEvent('cgui:dismiss-update-modal'));
@@ -2149,7 +2163,7 @@ function openAutomationSession(run, { closePanelOnMobile = false, onClose = null
 }
 
 function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = false, onToggleExpand = null, isMobile = false }) {
-  if (!panelId || !PANEL_MAP[panelId]) return null;
+  if (!panelId || !Object.hasOwn(PANEL_MAP, panelId)) return null;
   const { component: PanelComponent } = PANEL_MAP[panelId];
 
   // data-cgui-panel:面板容器标识。App 的 Esc 监听靠它判断「这一击落在面板里」
@@ -2164,11 +2178,20 @@ function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = f
         onToggleExpand={onToggleExpand}
       />
       <div className="cgui-stage-body flex-1 min-h-0 overflow-hidden">
-        {panelId === 'automations' ? (
-          <PanelComponent onOpenSession={(run) => openAutomationSession(run, { closePanelOnMobile: isMobile, onClose })} />
-        ) : (
-          <PanelComponent />
-        )}
+        <React.Suspense
+          fallback={(
+            <div className="h-full flex items-center justify-center gap-1.5 text-xs text-ink-faint font-body">
+              <Loader2 size={14} className="animate-spin" />
+              <span>加载面板中…</span>
+            </div>
+          )}
+        >
+          {panelId === 'automations' ? (
+            <PanelComponent onOpenSession={(run) => openAutomationSession(run, { closePanelOnMobile: isMobile, onClose })} />
+          ) : (
+            <PanelComponent />
+          )}
+        </React.Suspense>
       </div>
     </div>
   );
@@ -3973,6 +3996,114 @@ function SessionHeaderMore({ children, forceOpenSignal = 0 }) {
   );
 }
 
+// ─── r303 会话头「制品」入口按钮与核心制品数角标 ─────────────────────────
+// 独立组件隔离角标刷新重渲染，避免牵动 SessionDetail；仅按会话切换及完成事件
+// 轻量拉取 includeCode=0 核心制品总数，零高频轮询。
+const SessionArtifactsButton = React.memo(function SessionArtifactsButton({
+  sessionId,
+  projectHash,
+  tabIndex = 0,
+  isStreaming = false,
+  compact = false,
+}) {
+  const [coreCount, setCoreCount] = useState(0);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const prevStreamingRef = useRef(isStreaming);
+
+  useEffect(() => {
+    if (prevStreamingRef.current && !isStreaming && sessionId && projectHash) {
+      setRefreshTick((n) => n + 1);
+    }
+    prevStreamingRef.current = isStreaming;
+  }, [isStreaming, sessionId, projectHash]);
+
+  useEffect(() => {
+    if (!sessionId || !projectHash || !isSessionUuid(sessionId)) return undefined;
+    let timer = null;
+    const schedule = (delay = 400) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => setRefreshTick((n) => n + 1), delay);
+    };
+    const onSessionsChanged = (e) => {
+      const p = e?.detail?.path;
+      const ph = e?.detail?.projectHash;
+      if (typeof p === 'string' && p && !p.includes(sessionId)) return;
+      if (ph && ph !== projectHash) return;
+      schedule(350);
+    };
+    const onChatDone = () => schedule(300);
+    const onWsReconnected = () => schedule(200);
+    window.addEventListener('cgui:sessions-changed', onSessionsChanged);
+    window.addEventListener('cgui:chat-done', onChatDone);
+    window.addEventListener('cgui:ws-reconnected', onWsReconnected);
+    return () => {
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('cgui:sessions-changed', onSessionsChanged);
+      window.removeEventListener('cgui:chat-done', onChatDone);
+      window.removeEventListener('cgui:ws-reconnected', onWsReconnected);
+    };
+  }, [sessionId, projectHash]);
+
+  useEffect(() => {
+    if (!sessionId || !projectHash || !isSessionUuid(sessionId)) {
+      setCoreCount(0);
+      return undefined;
+    }
+    const ctrl = new AbortController();
+    fetch(
+      `/api/sessions/${encodeURIComponent(sessionId)}/artifacts?projectHash=${encodeURIComponent(projectHash)}&includeCode=0`,
+      { signal: ctrl.signal },
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (ctrl.signal.aborted) return;
+        const n = typeof data?.totalCount === 'number'
+          ? data.totalCount
+          : (Array.isArray(data?.artifacts) ? data.artifacts.length : 0);
+        setCoreCount(Math.max(0, n));
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [sessionId, projectHash, refreshTick]);
+
+  const handleClick = useCallback(() => {
+    const st = useStore.getState();
+    const wasFocused = (st.activeTabIndex || 0) === tabIndex;
+    if (!wasFocused) {
+      st.setActiveTabIndex(tabIndex);
+    }
+    window.dispatchEvent(new CustomEvent('cgui:open-panel', {
+      detail: wasFocused
+        ? { id: 'artifacts', panel: 'artifacts', toggle: true }
+        : { id: 'artifacts', panel: 'artifacts', forceOpen: true },
+    }));
+  }, [tabIndex]);
+
+  const badgeText = coreCount > 99 ? '99+' : (coreCount > 0 ? String(coreCount) : '');
+
+  return (
+    <button
+      type="button"
+      data-testid="session-artifacts-btn"
+      data-artifact-count={String(coreCount)}
+      onClick={handleClick}
+      title={coreCount > 0 ? `会话制品（${coreCount} 项核心制品）` : '打开会话制品抽屉（Artifacts）'}
+      aria-label={coreCount > 0 ? `会话制品，共 ${coreCount} 项核心制品` : '会话制品'}
+      className={compact
+        ? 'ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors shrink-0'
+        : 'inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors shrink-0'}
+    >
+      <Layers size={compact ? 11 : 13} className="shrink-0" />
+      <span>制品</span>
+      {badgeText && (
+        <span className="min-w-[16px] h-[15px] px-1 rounded-full bg-accent-subtle text-accent text-[9.5px] font-mono font-medium leading-none inline-flex items-center justify-center tabular-nums">
+          {badgeText}
+        </span>
+      )}
+    </button>
+  );
+});
+
 // ─── r11-⑤ 官方兼容体检与清理(居中模态卡)─────────────────────────
 // 三态反馈全显式(⑤主诉根治,不再静默):
 //   · 会话运行中(POST 409)→ 明确提示「先停止再清理」;
@@ -5621,7 +5752,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
 
   // r275: 分屏折叠或终端/审查扩大主区导致容器 display:none 时，记录隐藏前滚动位置；
   // 恢复可见后在 rAF 经 writeProgrammaticScroll 还原，防止 WKWebView 将 scrollTop 归零。
+  // r303: 若正在执行 cgui:jump-to-turn（退出扩大态跳回合），跳过旧位置还原，防止把刚滚到的目标回合拉回底部。
   const hiddenScrollSnapshotRef = useRef(null);
+  const suppressHiddenRestoreRef = useRef(false);
+  const pendingJumpExecutorRef = useRef(null);
   const prevHiddenRef = useRef(isHidden);
   useLayoutEffect(() => {
     const wasHidden = prevHiddenRef.current;
@@ -5636,6 +5770,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       return undefined;
     }
     if (wasHidden && !isHidden) {
+      if (suppressHiddenRestoreRef.current) {
+        suppressHiddenRestoreRef.current = false;
+        hiddenScrollSnapshotRef.current = null;
+        if (typeof pendingJumpExecutorRef.current === 'function' && el && el.offsetParent !== null) {
+          const runNow = pendingJumpExecutorRef.current;
+          pendingJumpExecutorRef.current = null;
+          runNow();
+        }
+        return undefined;
+      }
       const snap = hiddenScrollSnapshotRef.current;
       hiddenScrollSnapshotRef.current = null;
       if (!snap) return undefined;
@@ -11258,6 +11402,327 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   }, [messageQueue, sessionQueueKey, showQueueNotice]);
   const openBtw = useCallback(() => setBtwToggleSignal((n) => n + 1), []);
 
+  // r303: 向 ArtifactsPanel 实时同步本会话流式文本块（写 window.__cguiArtifactsLiveStream 并派发 cgui:artifacts-stream-sync）
+  // 会话切换、流结束被历史吸收或卸载时及时清理，避免跨会话脏草稿残留。
+  const artifactsStreamSidRef = useRef(null);
+  useEffect(() => {
+    const sid = selectedSession?.sessionId || null;
+    const prevSid = artifactsStreamSidRef.current;
+
+    const clearLiveStream = (targetSid) => {
+      if (!targetSid) return;
+      if (window.__cguiArtifactsLiveStream?.sessionId === targetSid) {
+        delete window.__cguiArtifactsLiveStream;
+      }
+      window.dispatchEvent(new CustomEvent('cgui:artifacts-stream-sync', {
+        detail: { sessionId: targetSid, isStreaming: false, cleared: true },
+      }));
+      if (artifactsStreamSidRef.current === targetSid) {
+        artifactsStreamSidRef.current = null;
+      }
+    };
+
+    if (prevSid && prevSid !== sid) {
+      clearLiveStream(prevSid);
+    }
+
+    if (!sid) return undefined;
+
+    const findLastUserTurn = () => {
+      let count = 0;
+      let lastUser = null;
+      for (const m of finalizedMessages) {
+        if (m?.type === 'user' && m.uuid) { count += 1; lastUser = m; }
+      }
+      for (const m of renderChat) {
+        if (m?.type === 'user' && m.uuid) { count += 1; lastUser = m; }
+      }
+      return { count, lastUser };
+    };
+
+    if (liveVisible && isStreaming) {
+      const textBlocks = Array.isArray(streamingBlocks)
+        ? streamingBlocks
+            .filter((b) => b && b.type === 'text' && typeof b.content === 'string' && b.content)
+            .map((b) => ({ type: 'text', content: b.content }))
+        : [];
+      const fallbackText = textBlocks.length === 0 && typeof streamingText === 'string' ? streamingText : '';
+      if (textBlocks.length > 0 || fallbackText) {
+        const { count, lastUser } = findLastUserTurn();
+        const payload = {
+          sessionId: sid,
+          isStreaming: true,
+          turnKey: lastUser?.uuid || `turn-${count || 'live'}`,
+          turnIndex: count,
+          turnUuid: lastUser?.uuid || null,
+          turnPrompt: String(lastUser?.displayText || lastUser?.text || '').slice(0, 120),
+          timestamp: new Date().toISOString(),
+          blocks: textBlocks,
+          text: fallbackText,
+        };
+        window.__cguiArtifactsLiveStream = payload;
+        artifactsStreamSidRef.current = sid;
+        window.dispatchEvent(new CustomEvent('cgui:artifacts-stream-sync', { detail: payload }));
+      }
+      return undefined;
+    }
+
+    // 流刚结束但本地未落盘助手消息仍停留在 renderChat 的过渡窗口：保留已闭合文本供无缝接管，待历史吸收后即清理
+    if (prevSid === sid && Array.isArray(renderChat) && renderChat.length > 0) {
+      const localAssistantBlocks = [];
+      for (let i = renderChat.length - 1; i >= 0; i -= 1) {
+        const m = renderChat[i];
+        if (!m || m.type === 'user' || m.type === 'btw') continue;
+        if (Array.isArray(m.blocks)) {
+          for (const b of m.blocks) {
+            const c = typeof b?.content === 'string' ? b.content : (typeof b?.text === 'string' ? b.text : '');
+            if (b && b.type === 'text' && c) localAssistantBlocks.push({ type: 'text', content: c });
+          }
+        } else if (typeof m.text === 'string' && m.text) {
+          localAssistantBlocks.push({ type: 'text', content: m.text });
+        }
+        if (localAssistantBlocks.length > 0) break;
+      }
+      if (localAssistantBlocks.length > 0) {
+        const { count, lastUser } = findLastUserTurn();
+        const payload = {
+          sessionId: sid,
+          isStreaming: true,
+          turnKey: lastUser?.uuid || `turn-${count || 'live'}`,
+          turnIndex: count,
+          turnUuid: lastUser?.uuid || null,
+          turnPrompt: String(lastUser?.displayText || lastUser?.text || '').slice(0, 120),
+          timestamp: new Date().toISOString(),
+          blocks: localAssistantBlocks,
+          text: '',
+        };
+        window.__cguiArtifactsLiveStream = payload;
+        window.dispatchEvent(new CustomEvent('cgui:artifacts-stream-sync', { detail: payload }));
+        return undefined;
+      }
+    }
+
+    if (artifactsStreamSidRef.current === sid) {
+      clearLiveStream(sid);
+    }
+    return undefined;
+  }, [selectedSession?.sessionId, liveVisible, isStreaming, streamingBlocks, streamingText, renderChat, finalizedMessages]);
+
+  useEffect(() => () => {
+    const sid = artifactsStreamSidRef.current;
+    if (!sid) return;
+    if (window.__cguiArtifactsLiveStream?.sessionId === sid) {
+      delete window.__cguiArtifactsLiveStream;
+    }
+    window.dispatchEvent(new CustomEvent('cgui:artifacts-stream-sync', {
+      detail: { sessionId: sid, isStreaming: false, cleared: true },
+    }));
+    artifactsStreamSidRef.current = null;
+  }, []);
+
+  // r303: 监听 cgui:jump-to-turn（退出扩大主区 → rAF 帧守卫等待脱离 display:none → 扩窗 + relativeOffsetTop 滚动高亮 1.8s）
+  const jumpTurnCtxRef = useRef(null);
+  jumpTurnCtxRef.current = {
+    sessionId: selectedSession?.sessionId || null,
+    paneIsActive,
+    finalizedMessages,
+    renderChat,
+    mountWindowEnabled,
+    canLoadOlder,
+    historyCapped,
+    handleLoadOlder,
+    markScrollReading,
+  };
+  useEffect(() => {
+    let waitVisibleRaf = 0;
+    let waitMountRaf = 0;
+    let highlightTimer = 0;
+    let highlightCleanup = null;
+
+    const clearHighlight = () => {
+      if (highlightTimer) {
+        clearTimeout(highlightTimer);
+        highlightTimer = 0;
+      }
+      if (highlightCleanup) {
+        try { highlightCleanup(); } catch {}
+        highlightCleanup = null;
+      }
+    };
+
+    const cancelPending = () => {
+      if (waitVisibleRaf) { cancelAnimationFrame(waitVisibleRaf); waitVisibleRaf = 0; }
+      if (waitMountRaf) { cancelAnimationFrame(waitMountRaf); waitMountRaf = 0; }
+    };
+
+    const applyHighlight = (node) => {
+      clearHighlight();
+      if (!node || !node.style) return;
+      const prev = {
+        outline: node.style.outline,
+        outlineOffset: node.style.outlineOffset,
+        borderRadius: node.style.borderRadius,
+        backgroundColor: node.style.backgroundColor,
+        transition: node.style.transition,
+      };
+      node.setAttribute('data-turn-highlighted', 'true');
+      node.style.transition = 'background-color 0.25s ease, outline-color 0.25s ease';
+      node.style.outline = '2px solid var(--color-accent)';
+      node.style.outlineOffset = '2px';
+      node.style.borderRadius = 'var(--radius-panel, 8px)';
+      node.style.backgroundColor = 'color-mix(in srgb, var(--color-accent) 10%, transparent)';
+      highlightCleanup = () => {
+        node.removeAttribute('data-turn-highlighted');
+        node.style.outline = prev.outline;
+        node.style.outlineOffset = prev.outlineOffset;
+        node.style.borderRadius = prev.borderRadius;
+        node.style.backgroundColor = prev.backgroundColor;
+        node.style.transition = prev.transition;
+      };
+      highlightTimer = setTimeout(() => {
+        highlightTimer = 0;
+        if (highlightCleanup) {
+          try { highlightCleanup(); } catch {}
+          highlightCleanup = null;
+        }
+      }, 1800);
+    };
+
+    const onJumpToTurn = (e) => {
+      const detail = e?.detail || {};
+      const ctx = jumpTurnCtxRef.current;
+      if (!ctx?.sessionId) return;
+      if (detail.sessionId && detail.sessionId !== ctx.sessionId) return;
+      const st = useStore.getState();
+      const focusedSid = (st.paneSessions && st.paneSessions[st.activeTabIndex || 0])?.sessionId || null;
+      if (!ctx.paneIsActive && focusedSid === ctx.sessionId) return;
+
+      cancelPending();
+      const expectedSid = ctx.sessionId;
+      // 清空隐藏前滚动快照并抑制 isHidden 恢复，防止退出扩大主区时把目标回合拉回底部
+      hiddenScrollSnapshotRef.current = null;
+      suppressHiddenRestoreRef.current = true;
+      const expandedShell = document.querySelector('[data-testid="right-panel-shell"][data-panel-mode="expanded"]');
+      const wasHiddenBeforeExit = Boolean(expandedShell || (containerRef.current && containerRef.current.offsetParent === null));
+      if (wasHiddenBeforeExit) {
+        window.dispatchEvent(new CustomEvent('cgui:exit-panel-expand'));
+      }
+
+      let executed = false;
+      const runLocateOnce = () => {
+        if (executed) return;
+        executed = true;
+        pendingJumpExecutorRef.current = null;
+        suppressHiddenRestoreRef.current = false;
+        locateAndScroll();
+      };
+
+      const locateAndScroll = () => {
+        const cur = jumpTurnCtxRef.current;
+        if (!cur || cur.sessionId !== expectedSid) return;
+        const all = [...cur.finalizedMessages, ...cur.renderChat];
+        let targetUuid = null;
+        if (detail.turnUuid && all.some((m) => m && m.uuid === detail.turnUuid)) {
+          targetUuid = detail.turnUuid;
+        } else if (
+          (!detail.turnUuid || (!cur.canLoadOlder && !cur.historyCapped))
+          && Number.isInteger(detail.turnIndex)
+          && detail.turnIndex >= 1
+        ) {
+          const users = all.filter((m) => m?.type === 'user' && m.uuid);
+          if (!cur.canLoadOlder && !cur.historyCapped && users[detail.turnIndex - 1]) {
+            targetUuid = users[detail.turnIndex - 1].uuid;
+          }
+        }
+
+        if (!targetUuid) {
+          if (cur.canLoadOlder) {
+            void confirmDialog(
+              '该制品对应的对话回合位于尚未加载的更早历史分页中，是否立即加载更早消息？',
+              { confirmText: '加载更早消息', cancelText: '取消' },
+            ).then((ok) => {
+              if (ok) void jumpTurnCtxRef.current?.handleLoadOlder?.();
+            });
+          } else {
+            void confirmDialog(
+              '当前已加载的对话历史中未找到该制品对应的回合（可能位于更早未加载分页或已被裁剪）。',
+              { confirmText: '知道了', cancelText: '关闭' },
+            );
+          }
+          return;
+        }
+
+        if (cur.mountWindowEnabled) {
+          const rowIdx = cur.finalizedMessages.findIndex((m) => m && m.uuid === targetUuid);
+          if (rowIdx >= 0) {
+            mountCompRef.current = null;
+            setMountFrom((prev) => {
+              const base = prev == null ? initialSpan(cur.finalizedMessages.length, MOUNT_WINDOW_K).from : prev;
+              return Math.min(base, rowIdx);
+            });
+          }
+        }
+
+        const escapedUuid = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(targetUuid)
+          : String(targetUuid).replace(/["\\]/g, '\\$&');
+        let mountTries = 0;
+        const tryScrollToNode = () => {
+          waitMountRaf = 0;
+          const liveCtx = jumpTurnCtxRef.current;
+          if (!liveCtx || liveCtx.sessionId !== expectedSid) return;
+          const scrollEl = containerRef.current;
+          const node = scrollEl?.querySelector(`[data-turn-uuid="${escapedUuid}"]`);
+          if (scrollEl && node) {
+            liveCtx.markScrollReading?.();
+            const top = Math.max(0, relativeOffsetTop(node, scrollEl) - 16);
+            scrollEl.scrollTop = top;
+            applyHighlight(node);
+            return;
+          }
+          if (mountTries < 12) {
+            mountTries += 1;
+            waitMountRaf = requestAnimationFrame(tryScrollToNode);
+          }
+        };
+        tryScrollToNode();
+      };
+
+      // 若从扩大主区退出，同时登记供 isHidden useLayoutEffect 恢复可见后首帧立即执行，消除 paint 前竞态
+      if (wasHiddenBeforeExit) {
+        pendingJumpExecutorRef.current = runLocateOnce;
+      }
+
+      // 帧守卫：退出扩大主区后最多等待 3 帧直至滚动容器脱离 display: none（offsetParent !== null）
+      let waitFrames = 0;
+      const waitForVisibleContainer = () => {
+        waitVisibleRaf = 0;
+        if (executed) return;
+        const scrollEl = containerRef.current;
+        if (scrollEl && scrollEl.offsetParent !== null) {
+          runLocateOnce();
+          return;
+        }
+        if (waitFrames < 3) {
+          waitFrames += 1;
+          waitVisibleRaf = requestAnimationFrame(waitForVisibleContainer);
+          return;
+        }
+        runLocateOnce();
+      };
+      waitVisibleRaf = requestAnimationFrame(waitForVisibleContainer);
+    };
+
+    window.addEventListener('cgui:jump-to-turn', onJumpToTurn);
+    return () => {
+      window.removeEventListener('cgui:jump-to-turn', onJumpToTurn);
+      pendingJumpExecutorRef.current = null;
+      suppressHiddenRestoreRef.current = false;
+      cancelPending();
+      clearHighlight();
+    };
+  }, []);
+
   // In split mode, tab 0's `loading` would otherwise blank out tab 1 too.
   // We only let the loading screen short-circuit the primary tab — tab 1
   // fetches with silent:true so it never sets the global flag, and tab 0
@@ -11606,6 +12071,13 @@ ${statsScopeLabel}`;
                 <X size={14} />
               </button>
             )}
+            {/* r303: 会话头常驻「制品」入口按钮（位于 session-menu 之前），展示当前会话核心制品数角标。 */}
+            <SessionArtifactsButton
+              sessionId={selectedSession?.sessionId || null}
+              projectHash={selectedSession?.projectHash || null}
+              tabIndex={tabIndex}
+              isStreaming={liveVisible && isStreaming}
+            />
             {/* P1.2:导出 / Checkpoint 收进 ⋮(点击展开,组件原样复用)。 */}
             <SessionHeaderMore forceOpenSignal={rewindSignal}>
               <ExportSessionButton
@@ -11639,7 +12111,7 @@ ${statsScopeLabel}`;
       {/* Mobile: compact stats strip (model · context · cost). The desktop title
           block above is skipped on phones (!mobileChrome), so surface the key
           numbers here — same data the desktop header shows beside the title. */}
-      {mobileChrome && (headerModel || contextTokens > 0 || totalCostUsd > 0) && (
+      {mobileChrome && (headerModel || contextTokens > 0 || totalCostUsd > 0 || selectedSession?.sessionId) && (
         <>
           <div className="glass-bar shrink-0 px-3 py-1.5 flex items-center gap-x-2 gap-y-1 flex-wrap text-[10px] font-mono border-b border-canvas-deep/40 relative z-30">
             {headerModel && <ModelBadge model={headerModel} compact />}
@@ -11664,6 +12136,13 @@ ${statsScopeLabel}`;
               <span className="text-accent/80" title={costByMessage ? statsScopeLabel : `${statsScopeLabel}
 ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
             )}
+            <SessionArtifactsButton
+              sessionId={selectedSession?.sessionId || null}
+              projectHash={selectedSession?.projectHash || null}
+              tabIndex={tabIndex}
+              isStreaming={liveVisible && isStreaming}
+              compact
+            />
           </div>
           {/* r151l 窄复审②:手机上 title 提示看不到 → 费用口径必须有一行可见文字:
               估算依据(当前价目表)+ 已知偏差来源(跨生效日/分档/TTL 分项)+ 子代理口径差异。 */}
@@ -14685,6 +15164,10 @@ export default function App() {
   const setRightPanel = useCallback((next) => {
     const target = typeof next === 'function' ? next(rightPanelRef.current) : next;
     rightPanelRef.current = target;
+    // r303: 任何路径切至 artifacts 面板时一律关闭任何已打开的 ArtifactDock（含 coexist=true），杜绝双预览并排。
+    if (target === 'artifacts') {
+      useStore.getState().closeArtifactDock();
+    }
     setRightPanelRaw(target);
   }, []);
   const [tourOpen, setTourOpen] = useState(false); // CK-3 使用指引浮层
@@ -14936,12 +15419,25 @@ export default function App() {
     return () => window.removeEventListener('cgui:open-provider-manager', onOpenMgr);
   }, []);
 
-  // r16-2:任意组件经此事件打开右侧面板(低额度红点 → 用量面板)。id 必须是 PANEL_MAP
-  // 里的键,别的一律忽略。
+  // r16-2 / r303: 任意组件经此事件打开/切换/关闭右侧面板，兼容 detail.id 与 detail.panel，支持 forceOpen / toggle / close。
   useEffect(() => {
     const onOpenPanel = (e) => {
-      const id = e?.detail?.id;
-      if (id && PANEL_MAP[id]) setRightPanel(id);
+      const detail = e?.detail || {};
+      const id = detail.id !== undefined ? detail.id : detail.panel;
+      if (id === null || detail.close === true) {
+        setRightPanel(null);
+        return;
+      }
+      if (!id || !Object.hasOwn(PANEL_MAP, id)) return;
+      if (detail.toggle && !detail.forceOpen) {
+        setRightPanel((cur) => {
+          const hasDock = Boolean(useStore.getState().artifactDock);
+          if (cur === id && !hasDock) return null;
+          return id;
+        });
+        return;
+      }
+      setRightPanel(id);
     };
     const onOpenAutomationSession = (e) => {
       const run = e?.detail?.run;
