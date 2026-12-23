@@ -99,7 +99,7 @@ test('T2 【复现-重要】右侧停靠面板向左拖宽不得在拖动中将�
   await page.locator('aside').getByRole('button', { name: '文件', exact: true }).first().click();
   const shell = page.locator('[data-testid="right-panel-shell"]');
   await expect(shell).toBeVisible({ timeout: 5_000 });
-  const resizer = page.locator('[data-testid="right-panel-resizer"]').first();
+  const resizer = page.locator('[title*="拖动调节功能面板宽度"]').first();
   await expect(resizer).toBeVisible({ timeout: 5_000 });
 
   const box = await resizer.boundingBox();
@@ -125,9 +125,13 @@ test('T2 【复现-重要】右侧停靠面板向左拖宽不得在拖动中将�
   expect(during.splitLayoutW, `拖动中主区布局宽(${during.splitLayoutW}px, mode=${during.mode})不得被压窄至 288px 以下`).toBeGreaterThanOrEqual(286);
 });
 
-test('T3 【复现-重要】单窗格含 TurnScrubber 时，右隐形拖柄不得覆盖并拦截消息右侧按钮（如「重做这条回复」）的点击', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 820 });
+test('T3 【复现-重要】单窗格含 TurnScrubber 且右侧留白较窄时，右隐形拖柄不得覆盖并拦截消息右侧按钮（如「重做这条回复」）的点击', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 720 });
   await openDemoSession(page);
+
+  // 打开「文件」右侧面板或收窄留白，模拟常见宽内容列与 TurnScrubber 共存场景
+  await page.locator('aside').getByRole('button', { name: '文件', exact: true }).first().click();
+  await expect(page.locator('[data-testid="right-panel-shell"]')).toBeVisible({ timeout: 5_000 });
 
   // 滚到消息列表底部，确保 TurnScrubber 与「重做这条回复」可见
   await page.evaluate(() => {
@@ -231,7 +235,7 @@ test('T5 【复现-轻微】皮肤卡片「内置」标签不折成两行竖排�
   await page.locator('aside').getByRole('button', { name: '用量', exact: true }).first().click();
   const shell = page.locator('[data-testid="right-panel-shell"]');
   await expect(shell).toBeVisible({ timeout: 5_000 });
-  const resizer = page.locator('[data-testid="right-panel-resizer"]').first();
+  const resizer = page.locator('[title*="拖动调节功能面板宽度"]').first();
   const rbox = await resizer.boundingBox();
   await page.mouse.move(rbox.x + rbox.width / 2, rbox.y + rbox.height / 2);
   await page.mouse.down();
