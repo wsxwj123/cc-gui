@@ -4,7 +4,7 @@ set -euo pipefail
 SUITE="$(cd "$(dirname "$0")" && pwd)"
 WORKTREE="$(cd "$SUITE/../../.." && pwd)"
 OUT_BASE="${R297_OUTPUT_DIR:-/private/var/tmp/pw-results-r297-cu-disable-browser-tools}"
-RUN_DIR="$OUT_BASE/runtime-$$"
+RUN_DIR="/private/var/tmp/cgui-r297-runtime-$$"
 ROOT="$RUN_DIR/runtime-data"
 WS_ROOT="/private/var/tmp/cgui-r297-ws-$$"
 PIDFILE="$RUN_DIR/pids"
@@ -89,7 +89,7 @@ cleanup() {
       [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
     done < "$PIDFILE"
   fi
-  node -e 'try { require("fs").rmSync(process.argv[1], { recursive: true, force: true }); } catch {}' "$WS_ROOT" 2>/dev/null || true
+  node -e 'for (const p of process.argv.slice(1)) { try { require("fs").rmSync(p, { recursive: true, force: true }); } catch {} }' "$WS_ROOT" "$RUN_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT
