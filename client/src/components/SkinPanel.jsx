@@ -167,7 +167,12 @@ function SkinManagerDialog({ onClose, onChanged }) {
   const fileRef = useRef(null);
   const dirRef = useRef(null);
   useEffect(() => {
-    const onEsc = (e) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
+    const onEsc = (e) => {
+      if (e.key !== 'Escape') return;
+      if (document.querySelector('[data-cgui-confirm]')) return;
+      e.stopPropagation();
+      onClose();
+    };
     window.addEventListener('keydown', onEsc, true);
     return () => window.removeEventListener('keydown', onEsc, true);
   }, [onClose]);

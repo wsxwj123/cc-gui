@@ -36,6 +36,8 @@ import { validateManifest, validateT2Script, ICON_SEMANTIC_NAMES } from '../../s
     assert.ok(!p.includes(banned), `r287: 提示词不含「${banned}」`);
   }
   assert.ok(p.includes('.cguiskin') && p.includes('.zip'), 'r287: 提示词明确产出 .cguiskin / .zip 皮肤包');
+  assert.ok(p.includes('"tier": 2'), 'r287: 附带扩展文件时须声明 "tier": 2');
+  assert.ok(p.includes('开发者皮肤(本机)'), 'r287: 提示词指向界面准确开关名');
   assert.match(p, /手动导入|导入皮肤/, 'r287: 提示词包含普通用户手动导入指引');
 }
 
@@ -90,6 +92,7 @@ import { validateManifest, validateT2Script, ICON_SEMANTIC_NAMES } from '../../s
   assert.match(sel, /const onDown = \(e\) => \{\s*if \(isIgnoredOpen\(\)\) return;/, 't3-p2: 外点判定让位');
   assert.match(sel, /if \(e\.key === 'Escape' && !isImeKeydown\(e\)\) \{ if \(isIgnoredOpen\(\)\) return;/, 't3-p2: Esc 判定让位');
   assert.match(src, /window\.addEventListener\('keydown', onEsc, true\)/, 't3-p2: 对话框自管 Esc(capture+stopPropagation)');
+  assert.match(src, /document\.querySelector\('\[data-cgui-confirm\]'\)/, 'r287: 确认框打开时 Esc 让位不误关皮肤对话框');
   // 皮肤区按钮 type 清一色(防 form 隐式 submit,同面板既有口径)
   const btnCount = (src.match(/<button/g) || []).length;
   const typedCount = (src.match(/<button\s+type="button"|<button type="button"/g) || []).length;
