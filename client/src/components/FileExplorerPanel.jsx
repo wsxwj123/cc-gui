@@ -11,11 +11,10 @@ import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, CO
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
 
-const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico']);
+const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico']);
 const ARTIFACT_PREVIEW_LANG = Object.freeze({
   html: 'html',
   htm: 'html',
-  svg: 'svg',
   mmd: 'mermaid',
   mermaid: 'mermaid',
   jsx: 'jsx',
@@ -787,7 +786,8 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
   // 256KB and silently destroy the tail.
   const editable = !isMedia && !preview.binary && !preview.truncated && !preview.loading && !preview.error;
   const isMarkdown = e === 'md' || e === 'markdown';
-  // r303: html/svg/mermaid/jsx/tsx 统一走 ArtifactPreview（支持预览/代码切换及 ArtifactDock 并列停靠）。
+  // r303: html/mermaid/jsx/tsx 统一走 ArtifactPreview（支持预览/代码切换及 ArtifactDock 并列停靠）；
+  // 本地 .svg 保持走静态 <img> 渲染，阻断不可信仓库 SVG 的脚本与外联执行。
   const artifactLang = ARTIFACT_PREVIEW_LANG[e] || null;
 
   const [editing, setEditing] = useState(false);

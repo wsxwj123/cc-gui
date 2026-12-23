@@ -2163,7 +2163,7 @@ function openAutomationSession(run, { closePanelOnMobile = false, onClose = null
 }
 
 function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = false, onToggleExpand = null, isMobile = false }) {
-  if (!panelId || !PANEL_MAP[panelId]) return null;
+  if (!panelId || !Object.hasOwn(PANEL_MAP, panelId)) return null;
   const { component: PanelComponent } = PANEL_MAP[panelId];
 
   // data-cgui-panel:面板容器标识。App 的 Esc 监听靠它判断「这一击落在面板里」
@@ -15405,7 +15405,7 @@ export default function App() {
         setRightPanel(null);
         return;
       }
-      if (!id || !PANEL_MAP[id]) return;
+      if (!id || !Object.hasOwn(PANEL_MAP, id)) return;
       if (detail.toggle && !detail.forceOpen) {
         setRightPanel((cur) => {
           const hasDock = Boolean(useStore.getState().artifactDock);

@@ -1,6 +1,6 @@
 // r303: 会话专属 Artifacts 聚合引擎（后端权威聚合 + 三层确定性快照重建 + 安全 403 闭环 + 双约束 UTF-16 LRU）。
 // 设计依据：.devflow/r303-artifacts-drawer-PLAN.md §2、§8 与 .devflow/r303-artifacts-drawer-INTERFACE.md §1。
-import { constants as fsConstants, realpathSync } from 'node:fs';
+import { constants as fsConstants } from 'node:fs';
 import { lstat, readdir, readlink, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
@@ -243,6 +243,22 @@ function normalizeLowerSlash(raw) {
   return key ? key.toLowerCase() : null;
 }
 
+const homeRealCache = new Map();
+const MAX_HOME_REAL_CACHE = 32;
+
+async function ensureHomeRealCached(homeOverride) {
+  const home = typeof homeOverride === 'string' && homeOverride ? homeOverride : homedir();
+  if (!home || homeRealCache.has(home) || !isNativeOsAbsolute(home)) return;
+  const r = await realpathOutcome(home, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
+  if (r.real) {
+    if (homeRealCache.size >= MAX_HOME_REAL_CACHE) {
+      const oldest = homeRealCache.keys().next().value;
+      homeRealCache.delete(oldest);
+    }
+    homeRealCache.set(home, r.real);
+  }
+}
+
 function resolveHomeCandidates(homeOverride) {
   const home = typeof homeOverride === 'string' && homeOverride ? homeOverride : homedir();
   const out = [];
@@ -251,10 +267,16 @@ function resolveHomeCandidates(homeOverride) {
     if (n && !out.includes(n)) out.push(n);
   };
   pushNorm(home);
-  try {
-    const real = realpathSync(home);
-    pushNorm(real);
-  } catch { /* home 不存在或不可读时仅保留字面形态 */ }
+  const cachedReal = homeRealCache.get(home);
+  if (cachedReal) pushNorm(cachedReal);
+  // macOS /var <-> /private/var 与 /tmp <-> /private/tmp 静态路径别名（零同步 I/O）
+  const baseNorm = normalizeLowerSlash(home);
+  if (baseNorm) {
+    if (baseNorm.startsWith('/private/var/')) pushNorm(baseNorm.slice('/private'.length));
+    else if (baseNorm.startsWith('/var/')) pushNorm(`/private${baseNorm}`);
+    else if (baseNorm.startsWith('/private/tmp/')) pushNorm(baseNorm.slice('/private'.length));
+    else if (baseNorm.startsWith('/tmp/')) pushNorm(`/private${baseNorm}`);
+  }
   return out;
 }
 
@@ -501,10 +523,23 @@ function utf16Bytes(str) {
   return typeof str === 'string' ? str.length * 2 : 0;
 }
 
+function calcRawEditBytes(rawEdit) {
+  if (!rawEdit || typeof rawEdit !== 'object') return 0;
+  if (rawEdit.kind === 'multiedit' && Array.isArray(rawEdit.edits)) {
+    let total = 0;
+    for (const e of rawEdit.edits) {
+      if (!e || typeof e !== 'object') continue;
+      total += utf16Bytes(e.old_string) + utf16Bytes(e.new_string);
+    }
+    return total;
+  }
+  return utf16Bytes(rawEdit.oldString) + utf16Bytes(rawEdit.newString);
+}
+
 function calcArtifactPayloadBytes(artifact) {
   let bytes = 0;
   for (const v of artifact.versions) {
-    bytes += utf16Bytes(v.content) + utf16Bytes(v.diffFromPrev);
+    bytes += utf16Bytes(v.content) + utf16Bytes(v.diffFromPrev) + calcRawEditBytes(v._rawEdit);
   }
   return bytes;
 }
@@ -522,6 +557,7 @@ function stripSessionPayloads(artifactsById) {
     for (const v of a.versions) {
       v.content = null;
       v.diffFromPrev = null;
+      v._rawEdit = null;
     }
   }
 }
@@ -892,7 +928,13 @@ async function computeSessionSig(mainFilePath, subDir, sessionId) {
 
 // ── 实时盘面 lstat + 符号链安全复核（绝不污染静态缓存）────────────────────────────
 
+function isSymlinkEnteringHighRiskDir(cleanPath, realTarget) {
+  if (!realTarget) return false;
+  return !hasHighRiskHiddenDirSegment(cleanPath) && hasHighRiskHiddenDirSegment(realTarget);
+}
+
 async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
+  await ensureHomeRealCached(home);
   const { path: cleanPath, isUnsafeNetworkOrDevice } = stripLocalWinLongPrefix(filePath);
   if (isUnsafeNetworkOrDevice || isProtectedArtifactPath(filePath, cleanPath, { home })) {
     return { existsOnDisk: false, forbiddenNow: true, realPath: null };
@@ -905,6 +947,42 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
     lst = await lstat(cleanPath);
   } catch (err) {
     if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      // 复核中间父目录是否已被偷换为指向受保护、高危隐藏目录或工作区外目录的符号链（即使目标目录无同名文件也应动态拦截）
+      let curDir = dirname(cleanPath);
+      const tailSegs = [artifactBasename(cleanPath)];
+      for (let depth = 0; depth < 32 && curDir && curDir !== dirname(curDir); depth++) {
+        const pr = await realpathOutcome(curDir, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'gate' });
+        if (pr.timedOut) {
+          return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+        }
+        if (pr.real) {
+          const virtualTarget = join(pr.real, ...tailSegs);
+          if (isProtectedArtifactPath(filePath, virtualTarget, { home })
+            || isSymlinkEnteringHighRiskDir(cleanPath, virtualTarget)) {
+            return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+          }
+          const curKey = normalizeArtifactPathKey(curDir);
+          const realKey = normalizeArtifactPathKey(pr.real);
+          const isMacSystemAlias = process.platform === 'darwin'
+            && curKey
+            && realKey
+            && (realKey === `/private${curKey}` || curKey === `/private${realKey}`);
+          if (curKey && realKey && curKey !== realKey && !isMacSystemAlias) {
+            const parentGate = await checkWorkspacePath(curDir, {
+              mustExist: true,
+              allowUploadDir: false,
+              home,
+              projectsDir,
+            });
+            if (!parentGate.ok && (parentGate.status === 403 || parentGate.status === 504)) {
+              return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+            }
+          }
+          break;
+        }
+        tailSegs.unshift(artifactBasename(curDir));
+        curDir = dirname(curDir);
+      }
       return { existsOnDisk: false, forbiddenNow: false, realPath: null };
     }
     return { existsOnDisk: false, forbiddenNow: false, realPath: null };
@@ -917,11 +995,12 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
       return { existsOnDisk: false, forbiddenNow: true, realPath: null };
     }
     if (!r.real) {
-      // 悬空符号链或无法解析：读链接目标并复核是否指向敏感凭据或工作区外
+      // 悬空符号链或无法解析：读链接目标并复核是否指向敏感凭据、高危隐藏目录或工作区外
       const linkTarget = await readlink(cleanPath).catch(() => null);
       if (linkTarget) {
         const resolvedTarget = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(cleanPath), linkTarget);
-        if (isProtectedArtifactPath(filePath, resolvedTarget, { home })) {
+        if (isProtectedArtifactPath(filePath, resolvedTarget, { home })
+          || isSymlinkEnteringHighRiskDir(cleanPath, resolvedTarget)) {
           return { existsOnDisk: false, forbiddenNow: true, realPath: null };
         }
         const gate = await checkWorkspacePath(resolvedTarget, {
@@ -936,7 +1015,8 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
       }
       return { existsOnDisk: false, forbiddenNow: false, realPath: null };
     }
-    if (isProtectedArtifactPath(filePath, r.real, { home })) {
+    if (isProtectedArtifactPath(filePath, r.real, { home })
+      || isSymlinkEnteringHighRiskDir(cleanPath, r.real)) {
       return { existsOnDisk: false, forbiddenNow: true, realPath: null };
     }
     const gate = await checkWorkspacePath(cleanPath, {
@@ -959,7 +1039,33 @@ async function probeDiskFileStatus(filePath, { home, projectsDir } = {}) {
   if (!lst.isFile()) {
     return { existsOnDisk: false, forbiddenNow: false, realPath: null };
   }
-  return { existsOnDisk: true, forbiddenNow: false, realPath: cleanPath };
+  // 复核中间父目录符号链逃逸：末端条目为普通文件时，仍须验证完整真实路径未指向受保护、高危隐藏或越界目录
+  const realRes = await realpathOutcome(cleanPath, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'gate' });
+  if (realRes.timedOut) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  if (!realRes.real) {
+    return { existsOnDisk: false, forbiddenNow: false, realPath: null };
+  }
+  if (isProtectedArtifactPath(filePath, realRes.real, { home })
+    || isSymlinkEnteringHighRiskDir(cleanPath, realRes.real)) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  const gate = await checkWorkspacePath(cleanPath, {
+    mustExist: true,
+    allowUploadDir: false,
+    home,
+    projectsDir,
+  });
+  if (!gate.ok && (gate.status === 403 || gate.status === 504)) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  if (gate.ok && gate.real
+    && (isProtectedArtifactPath(filePath, gate.real, { home })
+      || isSymlinkEnteringHighRiskDir(cleanPath, gate.real))) {
+    return { existsOnDisk: false, forbiddenNow: true, realPath: null };
+  }
+  return { existsOnDisk: true, forbiddenNow: false, realPath: realRes.real };
 }
 
 // ── 层 1 原生备份查找与安全读取 ──────────────────────────────────────────────────
@@ -992,16 +1098,16 @@ async function loadTier1BackupText({
         matchedEntry = entry;
         break;
       }
-      // macOS /var → /private/var 别名兜底（仅本机合法绝对路径）
+      // macOS /var → /private/var 别名兜底（限时异步 realpath，避免挂载盘卡死阻塞事件循环）
       if (isNativeOsAbsolute(cand)) {
-        try {
-          const realCand = realpathSync(dirname(cand));
-          const realKey = normalizeArtifactPathKey(join(realCand, artifactBasename(cand)));
+        const r = await realpathOutcome(dirname(cand), { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
+        if (r.real) {
+          const realKey = normalizeArtifactPathKey(join(r.real, artifactBasename(cand)));
           if (realKey && realKey === canonicalFileKey) {
             matchedEntry = entry;
             break;
           }
-        } catch { /* ignore */ }
+        }
       }
     }
     if (matchedEntry) break;
@@ -1343,7 +1449,10 @@ async function buildSessionIndex({
     let subScan;
     try {
       subScan = await scanJsonlBudgeted(file.filePath, remaining, signal);
-    } catch {
+    } catch (err) {
+      if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+        throw err;
+      }
       continue;
     }
     scannedBytes += subScan.bytesRead;
@@ -1933,6 +2042,7 @@ async function resolveSessionIndex({
   validateSessionParams(sessionId, projectHash);
   if (signal?.aborted) throw createAbortError();
   const effHome = typeof home === 'string' && home ? home : homedir();
+  await ensureHomeRealCached(effHome);
   const effConfigDir = typeof configDir === 'string' && configDir ? configDir : join(effHome, '.claude');
   const effProjectsDir = typeof projectsDir === 'string' && projectsDir ? projectsDir : join(effConfigDir, 'projects');
   const mainFilePath = join(effProjectsDir, projectHash, `${sessionId}.jsonl`);
@@ -1975,7 +2085,7 @@ async function resolveSessionIndex({
         for (const [k, a] of built.artifactsById) {
           metaCopy.set(k, {
             ...a,
-            versions: a.versions.map((v) => ({ ...v, content: null, diffFromPrev: null })),
+            versions: a.versions.map((v) => ({ ...v, content: null, diffFromPrev: null, _rawEdit: null })),
           });
         }
         putSessionCache(sessionKey, sig, { ...built, artifactsById: metaCopy }, { forcePayloadEvicted: true });
@@ -2001,6 +2111,7 @@ async function resolveSessionIndex({
 
 async function resolveTier2ForArtifact(artifact, { sessionKey, home, projectsDir }) {
   if (artifact.sourceType !== 'file') return new Map();
+  await ensureHomeRealCached(home);
   const revFrom = artifact._staticReconstructableFrom;
   const versions = artifact.versions;
   if (revFrom < 0 || revFrom >= versions.length) return new Map();

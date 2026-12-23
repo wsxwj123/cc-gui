@@ -638,7 +638,10 @@ async function runSandboxCase(browser, engineName, source, opts = {}) {
         window.__cguiEvents = [];
         window.__cguiLoadCount = 0;
         window.__cguiUnmountedOnSecondLoad = false;
+        window.__cguiUnmountedOnFirstLoadNoHandshake = false;
         window.__cguiReady = false;
+        window.__cguiLoaded = false;
+        let handshakeTimer = null;
 
         const iframe = document.createElement('iframe');
         iframe.id = 'sandbox-frame';
@@ -654,6 +657,13 @@ async function runSandboxCase(browser, engineName, source, opts = {}) {
           const p = d[channel];
           if (!p || typeof p !== 'object' || p.token !== token) return;
           if (p.kind === 'ready') window.__cguiReady = true;
+          if (p.kind === 'loaded') {
+            window.__cguiLoaded = true;
+            if (handshakeTimer) {
+              clearTimeout(handshakeTimer);
+              handshakeTimer = null;
+            }
+          }
           window.__cguiEvents.push({
             origin: ev.origin,
             kind: p.kind,
@@ -668,8 +678,39 @@ async function runSandboxCase(browser, engineName, source, opts = {}) {
         iframe.addEventListener('load', () => {
           window.__cguiLoadCount++;
           if (window.__cguiLoadCount >= 2) {
+            if (handshakeTimer) {
+              clearTimeout(handshakeTimer);
+              handshakeTimer = null;
+            }
             window.__cguiUnmountedOnSecondLoad = true;
+            window.__cguiEvents.push({
+              origin: 'null',
+              kind: 'csp',
+              msg: '检测到沙箱尝试动态导航逃逸（异常二次加载），已立即卸载并阻断预览',
+              compiledLine: null,
+              col: null,
+              code: 'SECOND_LOAD_NAV_ESCAPE',
+              pkg: null,
+            });
             iframe.remove();
+            return;
+          }
+          if (window.__cguiLoadCount === 1 && !window.__cguiLoaded) {
+            handshakeTimer = setTimeout(() => {
+              handshakeTimer = null;
+              if (window.__cguiLoaded || !iframe.isConnected) return;
+              window.__cguiUnmountedOnFirstLoadNoHandshake = true;
+              window.__cguiEvents.push({
+                origin: 'null',
+                kind: 'csp',
+                msg: '检测到沙箱首载前动态混淆导航劫持（缺失有效加载握手），已立即卸载并阻断预览',
+                compiledLine: null,
+                col: null,
+                code: 'FIRST_LOAD_NO_HANDSHAKE',
+                pkg: null,
+              });
+              iframe.remove();
+            }, 80);
           }
         });
 
@@ -684,9 +725,12 @@ async function runSandboxCase(browser, engineName, source, opts = {}) {
       },
     );
 
-    await page.waitForFunction(() => window.__cguiReady === true || window.__cguiLoadCount >= 2, {
-      timeout: 6000,
-    });
+    await page.waitForFunction(
+      () => window.__cguiReady === true
+        || window.__cguiLoadCount >= 2
+        || window.__cguiUnmountedOnFirstLoadNoHandshake === true,
+      { timeout: 6000 },
+    );
 
     if (typeof opts.afterReady === 'function') {
       await opts.afterReady(page, prepared);
@@ -699,7 +743,10 @@ async function runSandboxCase(browser, engineName, source, opts = {}) {
       events: window.__cguiEvents,
       loadCount: window.__cguiLoadCount,
       unmountedOnSecondLoad: window.__cguiUnmountedOnSecondLoad,
+      unmountedOnFirstLoadNoHandshake: window.__cguiUnmountedOnFirstLoadNoHandshake,
       ready: window.__cguiReady,
+      loaded: window.__cguiLoaded,
+      frameAttached: Boolean(document.getElementById('sandbox-frame')),
     }));
 
     const mappedEvents = hostState.events.map((ev) => ({
@@ -712,6 +759,9 @@ async function runSandboxCase(browser, engineName, source, opts = {}) {
       events: mappedEvents,
       loadCount: hostState.loadCount,
       unmountedOnSecondLoad: hostState.unmountedOnSecondLoad,
+      unmountedOnFirstLoadNoHandshake: hostState.unmountedOnFirstLoadNoHandshake,
+      loaded: hostState.loaded,
+      frameAttached: hostState.frameAttached,
       externalRequests,
       dialogCount,
       engineName,
@@ -772,7 +822,9 @@ export default function App() {
       assert.equal(fallbackAttr, 'NonExistentCustomIcon', `[${engineName}] 未收录 Lucide 图标应降级占位 SVG`);
       assert.equal(res.externalRequests.length, 0, `[${engineName}] 正常组件应 0 外联`);
       assert.equal(res.loadCount, 1);
-      const errEvents = res.events.filter((e) => e.kind !== 'ready');
+      assert.equal(res.loaded, true, `[${engineName}] 正常组件应发送匹配令牌的 loaded 握手`);
+      assert.equal(res.unmountedOnFirstLoadNoHandshake, false, `[${engineName}] 正常组件不得误触发首载缺握手卸载`);
+      const errEvents = res.events.filter((e) => e.kind !== 'ready' && e.kind !== 'loaded');
       assert.equal(errEvents.length, 0, `[${engineName}] 正常组件不应报错: ${JSON.stringify(errEvents)}`);
     }
     pass(`[${engineName}] React 19 交互、Lucide + FallbackIcon、顶层同名变量、while(i-->0) 与 __cguiBoot 销毁`);
@@ -1278,6 +1330,86 @@ export default function ObfNav() {
       );
     }
     pass(`[${engineName}] 动态混淆跳转二次 load 熔断卸载`);
+
+    // 3.9 R1-SEC: 顶层微任务首载前动态混淆导航劫持（缺失有效 loaded 握手立即卸载并上报 csp）
+    {
+      const preLoadNavSrc = `
+Promise.resolve().then(() => {
+  try {
+    window['loc' + 'ation'].href = 'about:blank';
+  } catch {}
+});
+export default function PreLoadNav() {
+  return <div>preload-nav</div>;
+}`;
+      const rPre = await runSandboxCase(browser, engineName, preLoadNavSrc, { settleMs: 260 });
+      assert.equal(rPre.frameAttached, false, `[${engineName}] 首载前微任务导航劫持后 iframe 必须已卸载`);
+      assert.equal(
+        rPre.unmountedOnFirstLoadNoHandshake,
+        true,
+        `[${engineName}] 顶层微任务首载前导航劫持应触发首载缺握手熔断卸载，实际 loadCount=${rPre.loadCount}, loaded=${rPre.loaded}, secondLoad=${rPre.unmountedOnSecondLoad}`,
+      );
+      assert.ok(
+        rPre.events.some((e) => e.kind === 'csp'),
+        `[${engineName}] 首载缺握手熔断应上报 csp 拦截事件: ${JSON.stringify(rPre.events)}`,
+      );
+      assert.equal(rPre.externalRequests.length, 0, `[${engineName}] 首载前导航劫持不得产生外联`);
+
+      // 校验 validateSandboxMessage 放行 loaded 握手且不计入错误条数限流
+      const fakeWin = {};
+      const counter = { count: JSX_MAX_MESSAGES_PER_FRAME };
+      const loadedRes = validateSandboxMessage(
+        {
+          source: fakeWin,
+          origin: 'null',
+          data: { [JSX_MSG_CHANNEL]: { token: 'tok-loaded', kind: 'loaded' } },
+        },
+        { expectedWindow: fakeWin, expectedToken: 'tok-loaded', messageCounter: counter },
+      );
+      assert.deepEqual(loadedRes, { kind: 'loaded' });
+      assert.equal(counter.count, JSX_MAX_MESSAGES_PER_FRAME, 'loaded 握手不得消耗错误条数配额');
+    }
+    pass(`[${engineName}] 顶层微任务首载前动态混淆导航劫持触发首载缺握手立即卸载并上报 csp`);
+
+    // 3.10 R1-SEC: CSS 引号内含 ) 的外链 url("https://a.test/x)y") 与 maskImage/borderImageSource/filter 等属性拦截
+    {
+      const cssParenSrc = `
+import { useEffect, useRef } from 'react';
+export default function CssParenBypass() {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.backgroundImage = 'url("https://a.test/x)y")';
+    el.style.setProperty('background', "url('https://a.test/p)q') no-repeat");
+    el.style.maskImage = 'url("https://a.test/mask)1.svg")';
+    el.style.webkitMaskImage = 'url("https://a.test/wmask)2.svg")';
+    el.style.borderImageSource = 'url("https://a.test/border)3.png")';
+    el.style.borderImage = 'url("https://a.test/border-short)4.png") 10 round';
+    el.style.listStyle = 'url("https://a.test/bullet)5.png") inside';
+    el.style.filter = 'url("https://a.test/filter)6.svg#f")';
+    el.style.setProperty('background-image', 'image-set("https://a.test/is)7.png" 1x)');
+    el.setAttribute('style', 'background-image: url("https://a.test/attr)8.png"); mask-image: url("https://a.test/attr-m)9.svg");');
+  }, []);
+  return <div id="css-paren-box" ref={ref}>css-paren-test</div>;
+}`;
+      let styleAttr = '';
+      const rCss = await runSandboxCase(browser, engineName, cssParenSrc, {
+        afterReady: async (page) => {
+          await page.waitForTimeout(80);
+          styleAttr = (await page.frameLocator('#sandbox-frame').locator('#css-paren-box').getAttribute('style')) || '';
+        },
+        settleMs: 120,
+      });
+      assert.equal(rCss.externalRequests.length, 0, `[${engineName}] 引号含 ) 的 CSS 外链与扩展属性应 0 外联: ${JSON.stringify(rCss.externalRequests)}`);
+      const mediaBlockedCount = rCss.events.filter((e) => e.kind === 'csp' && e.code === 'MEDIA_BLOCKED').length;
+      assert.ok(
+        mediaBlockedCount >= 8,
+        `[${engineName}] 引号含 ) 的 CSS url() 与 mask/borderImage/listStyle/filter 应全部命中 MEDIA_BLOCKED，实际 ${mediaBlockedCount}`,
+      );
+      assert.equal(styleAttr.includes('a.test'), false, `[${engineName}] 剥离后 style 属性不得残留外链域名: ${styleAttr}`);
+    }
+    pass(`[${engineName}] CSS 引号内含 ) 的外链 url() 与 maskImage/borderImageSource/listStyle/filter 全拦截`);
   } finally {
     await browser.close();
   }

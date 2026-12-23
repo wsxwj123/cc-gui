@@ -430,6 +430,8 @@ export function JsxSandboxView({
   const lineMapRef = useRef(null);
   const msgCounterRef = useRef({ count: 0 });
   const loadCountRef = useRef(0);
+  const loadedHandshakeRef = useRef(false);
+  const handshakeTimerRef = useRef(null);
   const watchdogRef = useRef(null);
   const mountStartedAtRef = useRef(0);
   const watchdogMsRef = useRef(JSX_WATCHDOG_DEFAULT_MS);
@@ -467,6 +469,34 @@ export function JsxSandboxView({
       watchdogRef.current = null;
     }
   }, []);
+
+  const clearHandshakeTimer = useCallback(() => {
+    if (handshakeTimerRef.current) {
+      clearTimeout(handshakeTimerRef.current);
+      handshakeTimerRef.current = null;
+    }
+  }, []);
+
+  const triggerNavEscapeBlock = useCallback((shortMsg, detailMsg) => {
+    clearWatchdog();
+    clearHandshakeTimer();
+    activeTokenRef.current = null;
+    mountStartedAtRef.current = 0;
+    loadedHandshakeRef.current = false;
+    setSandboxDoc(null);
+    setTimedOut(false);
+    setNavBlocked(true);
+    const navErr = normalizePreviewErr({
+      type: 'csp',
+      msg: shortMsg,
+    });
+    if (navErr) appendError(navErr);
+    setFatalError({
+      type: 'csp',
+      title: '已拦截导航逃逸',
+      detail: detailMsg,
+    });
+  }, [appendError, clearWatchdog, clearHandshakeTimer]);
 
   // 视口懒挂载（仅非 quotaExempt 内联实例）
   useEffect(() => {
@@ -529,10 +559,12 @@ export function JsxSandboxView({
   // 异步转译并拼装离线沙箱 srcDoc
   useEffect(() => {
     clearWatchdog();
+    clearHandshakeTimer();
     activeTokenRef.current = null;
     lineMapRef.current = null;
     msgCounterRef.current = { count: 0 };
     loadCountRef.current = 0;
+    loadedHandshakeRef.current = false;
     mountStartedAtRef.current = 0;
     errorSigsRef.current = new Set();
     setErrors([]);
@@ -582,13 +614,16 @@ export function JsxSandboxView({
         }
         mountSeqRef.current += 1;
         const mountId = `${iframeKey}-${retryNonce}-${mountSeqRef.current}`;
-        activeTokenRef.current = res.token;
+        const mountToken = res.token;
+        activeTokenRef.current = mountToken;
         lineMapRef.current = res.lineMap;
         msgCounterRef.current = { count: 0 };
         loadCountRef.current = 0;
+        loadedHandshakeRef.current = false;
+        clearHandshakeTimer();
         setSandboxDoc({
           srcDoc: res.srcDoc,
-          token: res.token,
+          token: mountToken,
           lineMap: res.lineMap,
           mountId,
           sandboxFlags: mod.JSX_SANDBOX_FLAGS || JSX_SANDBOX_FLAGS_DEFAULT,
@@ -598,7 +633,8 @@ export function JsxSandboxView({
         watchdogMsRef.current = watchdogMs;
         mountStartedAtRef.current = Date.now();
         watchdogRef.current = setTimeout(() => {
-          if (cancelled) return;
+          watchdogRef.current = null;
+          if (cancelled || activeTokenRef.current !== mountToken) return;
           setTimedOut(true);
           appendError(normalizePreviewErr({
             type: 'timeout',
@@ -618,9 +654,11 @@ export function JsxSandboxView({
     return () => {
       cancelled = true;
       clearWatchdog();
+      clearHandshakeTimer();
       activeTokenRef.current = null;
+      loadedHandshakeRef.current = false;
     };
-  }, [code, normLanguage, shouldMountSandbox, iframeKey, retryNonce, appendError, clearWatchdog]);
+  }, [code, normLanguage, shouldMountSandbox, iframeKey, retryNonce, appendError, clearWatchdog, clearHandshakeTimer]);
 
   // 严格四重 postMessage 校验与报错汇总
   useEffect(() => {
@@ -636,6 +674,11 @@ export function JsxSandboxView({
         messageCounter: msgCounterRef.current,
       });
       if (!res) return;
+      if (res.kind === 'loaded') {
+        loadedHandshakeRef.current = true;
+        clearHandshakeTimer();
+        return;
+      }
       if (res.kind === 'ready') {
         clearWatchdog();
         const elapsed = mountStartedAtRef.current > 0
@@ -672,42 +715,47 @@ export function JsxSandboxView({
     };
     window.addEventListener('message', onMsg);
     return () => window.removeEventListener('message', onMsg);
-  }, [appendError, clearWatchdog]);
+  }, [appendError, clearWatchdog, clearHandshakeTimer]);
 
-  // iframe onLoad 计数：第 2 次 load 立即卸载阻断动态混淆导航逃逸
+  // iframe onLoad 计数：第 2 次 load 立即卸载，首载若 80ms 内缺失私有令牌 loaded 握手同样判定首载前导航劫持并立即卸载
   const handleIframeLoad = useCallback(() => {
     loadCountRef.current += 1;
     if (loadCountRef.current >= 2) {
-      clearWatchdog();
-      activeTokenRef.current = null;
-      setSandboxDoc(null);
-      setTimedOut(false);
-      setNavBlocked(true);
-      const navErr = normalizePreviewErr({
-        type: 'csp',
-        msg: '检测到沙箱尝试动态导航逃逸（异常二次加载），已立即卸载并阻断预览',
-      });
-      if (navErr) appendError(navErr);
-      setFatalError({
-        type: 'csp',
-        title: '已拦截导航逃逸',
-        detail: '检测到沙箱内尝试执行页面跳转（触发异常二次加载），已立即卸载预览实例阻断后续渲染与交互。',
-      });
+      triggerNavEscapeBlock(
+        '检测到沙箱尝试动态导航逃逸（异常二次加载），已立即卸载并阻断预览',
+        '检测到沙箱内尝试执行页面跳转（触发异常二次加载），已立即卸载预览实例阻断后续渲染与交互。',
+      );
+      return;
     }
-  }, [appendError, clearWatchdog]);
+    if (loadCountRef.current === 1 && !loadedHandshakeRef.current) {
+      const expectedToken = activeTokenRef.current;
+      clearHandshakeTimer();
+      handshakeTimerRef.current = setTimeout(() => {
+        handshakeTimerRef.current = null;
+        if (!expectedToken || activeTokenRef.current !== expectedToken) return;
+        if (loadedHandshakeRef.current) return;
+        triggerNavEscapeBlock(
+          '检测到沙箱首载前动态混淆导航劫持（缺失有效加载握手），已立即卸载并阻断预览',
+          '检测到沙箱在首次加载完成前发生异常页面跳转（未收到有效令牌握手），已立即卸载预览实例阻断后续渲染与交互。',
+        );
+      }, 80);
+    }
+  }, [clearHandshakeTimer, triggerNavEscapeBlock]);
 
   // 看门狗超时后点击一键中止预览
   const handleAbortPreview = useCallback(() => {
     clearWatchdog();
+    clearHandshakeTimer();
     activeTokenRef.current = null;
     mountStartedAtRef.current = 0;
+    loadedHandshakeRef.current = false;
     setSandboxDoc(null);
     setTimedOut(false);
     setAbortedSig(codeSig);
     if (typeof onRequestCodeMode === 'function') {
       onRequestCodeMode();
     }
-  }, [clearWatchdog, codeSig, onRequestCodeMode]);
+  }, [clearWatchdog, clearHandshakeTimer, codeSig, onRequestCodeMode]);
 
   const handleRetryPreview = useCallback(() => {
     setAbortedSig(null);

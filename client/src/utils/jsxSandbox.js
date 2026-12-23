@@ -23,7 +23,7 @@ export const RAW_SCRIPT_BREAKOUT_RE = /(?:<\/script|<!--|-->)/i;
 const RAW_SCRIPT_BREAKOUT_G_RE = /(<\/script|<!--|-->)/gi;
 const RAW_STYLE_BREAKOUT_RE = /<\/style/i;
 
-const ALLOWED_MSG_KINDS = new Set(['ready', 'error', 'console', 'csp', 'import', 'reject']);
+const ALLOWED_MSG_KINDS = new Set(['ready', 'loaded', 'error', 'console', 'csp', 'import', 'reject']);
 const PRECHECK_FORBIDDEN_ROOTS = new Set(['window', 'globalThis', 'self', 'document']);
 
 // 判断 `/` 开启 RegExp 字面量还是除法运算符的关键字表
@@ -935,6 +935,10 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
   var userEndLine=0;
   var reportedErrs=typeof WeakSet==='function'?new WeakSet():null;
 
+  // 首载令牌握手：用户代码执行前通过顶层原生 addWinListener 绑定 load，
+  // 若首载前发生动态混淆导航逃逸，新文档缺失该监听与私有 FRAME_TOKEN，宿主超时即熔断卸载
+  addWinListener('load',function(){sendMsg('loaded',{});});
+
   function clampStr(v){
     var s='';
     try{s=v==null?'':String(v);}catch(_){s='[unserializable]';}
@@ -943,7 +947,7 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
 
   // 无原型载荷免疫 Object.prototype setter 窃取 FRAME_TOKEN
   function sendMsg(kind,data){
-    if(kind!=='ready'){
+    if(kind!=='ready'&&kind!=='loaded'){
       if(sentCount>=MAX_MSGS)return;
       sentCount++;
     }
@@ -1290,13 +1294,13 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     });
   }
   function hasDisallowedImageSetStr(decoded){
-    var isRe=/(?:-webkit-)?image-set\\s*\\(([^)]*)\\)/gi;
+    var isRe=/(?:-webkit-)?image-set\\s*\\(((?:"(?:\\\\.|[^"])*"|'(?:\\\\.|[^'])*'|[^)])*)\\)/gi;
     var im;
     while((im=isRe.exec(decoded))!==null){
-      var qRe=/(['"])([^'"]+)\\1/g;
+      var qRe=/"((?:\\\\.|[^"])*)"|'((?:\\\\.|[^'])*)'/g;
       var qm;
       while((qm=qRe.exec(im[1]))!==null){
-        var u=qm[2].trim();
+        var u=(qm[1]!=null?qm[1]:qm[2]||'').trim();
         if(u&&!/^(?:data:|blob:|#)/i.test(u))return true;
       }
     }
@@ -1306,10 +1310,10 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     if(!cssText||typeof cssText!=='string')return false;
     var decoded=decodeCssText(cssText);
     if(/@import(?:\\b|\\s|['"(])/i.test(decoded))return true;
-    var re=/url\\s*\\(\\s*(['"]?)([^)'"]+)\\1\\s*\\)/gi;
+    var re=/url\\s*\\(\\s*(?:"((?:\\\\.|[^"])*)"|'((?:\\\\.|[^'])*)'|([^)\\s'"]+))(?:\\s+[^)]*)?\\s*\\)/gi;
     var m;
     while((m=re.exec(decoded))!==null){
-      var u=m[2].trim();
+      var u=(m[1]!=null?m[1]:m[2]!=null?m[2]:m[3]||'').trim();
       if(u&&!/^(?:data:|blob:|#)/i.test(u))return true;
     }
     if(hasDisallowedImageSetStr(decoded))return true;
@@ -1320,10 +1324,11 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     var decoded=decodeCssText(cssText);
     return decoded
       .replace(/@import[^;\\n]*;?/gi,'')
-      .replace(/url\\s*\\(\\s*(['"]?)([^)'"]+)\\1\\s*\\)/gi,function(full,q,u){
-        return /^(?:data:|blob:|#)/i.test(String(u).trim())?full:'none';
+      .replace(/url\\s*\\(\\s*(?:"((?:\\\\.|[^"])*)"|'((?:\\\\.|[^'])*)'|([^)\\s'"]+))(?:\\s+[^)]*)?\\s*\\)/gi,function(full,q1,q2,bare){
+        var u=String(q1!=null?q1:q2!=null?q2:bare||'').trim();
+        return /^(?:data:|blob:|#)/i.test(u)?full:'none';
       })
-      .replace(/(?:-webkit-)?image-set\\s*\\(([^)]*)\\)/gi,function(full){
+      .replace(/(?:-webkit-)?image-set\\s*\\(((?:"(?:\\\\.|[^"])*"|'(?:\\\\.|[^'])*'|[^)])*)\\)/gi,function(full){
         return hasDisallowedImageSetStr(full)?'none':full;
       });
   }
@@ -1586,8 +1591,21 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
     }catch(_){}
   }
 
-  // 同步拦截 style.setProperty 与 style.background / backgroundImage / cssText 外链 url()
+  // 同步拦截 style.setProperty 与 style.background / backgroundImage / maskImage / borderImageSource / listStyle / filter / cssText 外链 url()
+  // 现代 Chromium 将具体 CSS 属性 accessor 置于 CSSStyleProperties.prototype（Firefox 为 CSS2Properties.prototype），
+  // 沿真实 div.style 原型链收集全部样式原型，确保 Chromium / WebKit / Firefox 全引擎精准命中。
   try{
+    var cssProtos=[];
+    if(typeof CSSStyleDeclaration!=='undefined'&&CSSStyleDeclaration.prototype)cssProtos.push(CSSStyleDeclaration.prototype);
+    if(typeof CSSStyleProperties!=='undefined'&&CSSStyleProperties.prototype&&cssProtos.indexOf(CSSStyleProperties.prototype)<0)cssProtos.push(CSSStyleProperties.prototype);
+    try{
+      var sampleProto=Object.getPrototypeOf(document.createElement('div').style);
+      while(sampleProto&&sampleProto!==Object.prototype){
+        if(cssProtos.indexOf(sampleProto)<0)cssProtos.push(sampleProto);
+        sampleProto=Object.getPrototypeOf(sampleProto);
+      }
+    }catch(_){}
+
     var origCssSetProp=CSSStyleDeclaration.prototype.setProperty;
     objDefine(CSSStyleDeclaration.prototype,'setProperty',{
       value:function(prop,val,prio){
@@ -1599,38 +1617,83 @@ function buildBootstrapScript({ runtimeJs, token, compiledLineCount }) {
       },
       writable:false,configurable:false
     });
-    var cssTextDesc=objGetDesc(CSSStyleDeclaration.prototype,'cssText');
-    if(cssTextDesc&&cssTextDesc.set){
-      objDefine(CSSStyleDeclaration.prototype,'cssText',{
-        get:cssTextDesc.get,
-        set:function(v){
-          if(hasDisallowedCssUrl(String(v||''))){
-            reportCsp('离线沙箱禁止 CSS 外链 url()','MEDIA_BLOCKED');
-            v=stripDisallowedCssUrl(String(v||''));
-          }
-          return cssTextDesc.set.call(this,v);
-        },
-        configurable:false,enumerable:cssTextDesc.enumerable
+    var guardedCssProps=['cssText','background','backgroundImage','listStyle','listStyleImage','content','cursor','mask','maskImage','webkitMask','webkitMaskImage','borderImage','borderImageSource','filter'];
+    cssProtos.forEach(function(proto){
+      guardedCssProps.forEach(function(cp){
+        var d=objGetDesc(proto,cp);
+        if(d&&d.set){
+          try{
+            objDefine(proto,cp,{
+              get:d.get,
+              set:function(v){
+                if(hasDisallowedCssUrl(String(v||''))){
+                  reportCsp('离线沙箱禁止 CSS 外链 url()','MEDIA_BLOCKED');
+                  v=stripDisallowedCssUrl(String(v||''));
+                }
+                return d.set.call(this,v);
+              },
+              configurable:false,enumerable:d.enumerable
+            });
+          }catch(_){}
+        }
       });
-    }
-    ['background','backgroundImage','listStyleImage','content','cursor'].forEach(function(cp){
-      var d=objGetDesc(CSSStyleDeclaration.prototype,cp);
-      if(d&&d.set){
+    });
+    // Chromium 将 CSS 具体属性置于 CSSStyleDeclaration 实例 named-property 拦截器而非原型 accessor，
+    // 检测到原型无具体 CSS 属性 setter 时，对 Element/CSSStyleRule 的 style getter 套 WeakMap 缓存 Proxy 同步拦截。
+    var hasProtoCssAccessors=cssProtos.some(function(p){
+      var d=objGetDesc(p,'backgroundImage');
+      return !!(d&&d.set);
+    });
+    if(!hasProtoCssAccessors&&typeof Proxy==='function'){
+      var styleProxyMap=typeof WeakMap==='function'?new WeakMap():null;
+      var wrapStyleObj=function(rawStyle){
+        if(!rawStyle||typeof rawStyle!=='object')return rawStyle;
+        if(styleProxyMap&&styleProxyMap.has(rawStyle))return styleProxyMap.get(rawStyle);
+        var px=new Proxy(rawStyle,{
+          get:function(target,prop){
+            var v=target[prop];
+            return typeof v==='function'?v.bind(target):v;
+          },
+          set:function(target,prop,val){
+            if(typeof prop==='string'&&hasDisallowedCssUrl(String(val||''))){
+              reportCsp('离线沙箱禁止 CSS 外链 url()','MEDIA_BLOCKED');
+              val=stripDisallowedCssUrl(String(val||''));
+            }
+            target[prop]=val;
+            return true;
+          }
+        });
+        if(styleProxyMap)styleProxyMap.set(rawStyle,px);
+        return px;
+      };
+      [
+        typeof HTMLElement!=='undefined'&&HTMLElement.prototype,
+        typeof SVGElement!=='undefined'&&SVGElement.prototype,
+        typeof MathMLElement!=='undefined'&&MathMLElement.prototype,
+        typeof CSSStyleRule!=='undefined'&&CSSStyleRule.prototype
+      ].forEach(function(ownerProto){
+        if(!ownerProto)return;
+        var sd=objGetDesc(ownerProto,'style');
+        if(!sd||!sd.get)return;
         try{
-          objDefine(CSSStyleDeclaration.prototype,cp,{
-            get:d.get,
-            set:function(v){
+          var def={
+            get:function(){return wrapStyleObj(sd.get.call(this));},
+            configurable:false,
+            enumerable:sd.enumerable
+          };
+          if(sd.set){
+            def.set=function(v){
               if(hasDisallowedCssUrl(String(v||''))){
                 reportCsp('离线沙箱禁止 CSS 外链 url()','MEDIA_BLOCKED');
                 v=stripDisallowedCssUrl(String(v||''));
               }
-              return d.set.call(this,v);
-            },
-            configurable:false,enumerable:d.enumerable
-          });
+              return sd.set.call(this,v);
+            };
+          }
+          objDefine(ownerProto,'style',def);
         }catch(_){}
-      }
-    });
+      });
+    }
   }catch(_){}
 
   // 同步拦截 DOM 插入原型族 + 递归检查 DocumentFragment 与子树
@@ -2544,8 +2607,8 @@ export function validateSandboxMessage(event, options = {}) {
   if (typeof rawKind !== 'string' || !ALLOWED_MSG_KINDS.has(rawKind)) return null;
   const kind = rawKind;
 
-  if (kind === 'ready') {
-    return { kind: 'ready' };
+  if (kind === 'ready' || kind === 'loaded') {
+    return { kind };
   }
 
   if (messageCounter && typeof messageCounter === 'object') {

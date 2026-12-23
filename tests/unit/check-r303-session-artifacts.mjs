@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // 隔离临时 HOME（先于导入服务端模块设置，保证所有路径门禁与会话定位均落在隔离目录）
 const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r303-pkg1-')));
@@ -1188,6 +1189,114 @@ await check('BUG-PKG1-03: POST /api/files/reveal 对不存在的受保护凭据�
   const rNormalMissing = await call('POST', '/api/files/reveal', { path: path.join(WS, 'ordinary-missing.md') });
   assert.equal(rNormalMissing.status, 404);
   assert.equal(rNormalMissing.body?.code, 'FILE_REVEAL_NOT_FOUND');
+});
+
+await check('R1-SEC-01: 中间父目录偷换为指向 ~/.ssh / ~/.claude / 工作区外的符号链实时隐藏并返 403，恢复后复原', async () => {
+  clearArtifactsCache();
+  const sid = nextSid();
+  const subDir = path.join(WS, 'sub-parent-swap');
+  const subBackup = path.join(WS, 'sub-parent-swap-orig');
+  const targetFile = path.join(subDir, 'settings.json');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.writeFileSync(targetFile, '{"v":2}\n');
+  // 也在 OUTSIDE 放置同名文件，验证 lst.isFile() 走 realpath + checkWorkspacePath 拦截工作区外目录
+  fs.writeFileSync(path.join(OUTSIDE, 'settings.json'), '{"outside":true}\n');
+  // 也在 ~/.ssh 放置普通同名 .md 与缺失 settings.json，分别覆盖 lst.isFile() 与 ENOENT 双分支
+  const sshDocTarget = path.join(subDir, 'notes.md');
+  fs.writeFileSync(sshDocTarget, '# ok v1\n');
+  fs.writeFileSync(path.join(HOME, '.ssh', 'notes.md'), '# ssh secret\n');
+
+  writeJsonl(path.join(WS_PROJ_DIR, `${sid}.jsonl`), [
+    mkUser('u1', null, '写入 sub-parent-swap/settings.json 与 notes.md', '2026-12-23T09:00:00.000Z'),
+    mkAssistant('a1', 'u1', [
+      { type: 'tool_use', id: 'p1', name: 'Write', input: { file_path: targetFile, content: '{"v":1}\n' } },
+      { type: 'tool_use', id: 'p1b', name: 'Write', input: { file_path: sshDocTarget, content: '# ok v1\n' } },
+    ], '2026-12-23T09:01:00.000Z'),
+    mkUser('u2', 'a1', '修改 settings.json', '2026-12-23T09:02:00.000Z'),
+    mkAssistant('a2', 'u2', [
+      { type: 'tool_use', id: 'p2', name: 'Edit', input: { file_path: targetFile, old_string: '{"v":1}', new_string: '{"v":2}' } },
+    ], '2026-12-23T09:03:00.000Z'),
+  ]);
+
+  const aid = fileArtifactId(targetFile);
+  const aidDoc = fileArtifactId(sshDocTarget);
+
+  // 基线：真实目录时列表可见，详情与 diff 均可访问
+  const baseList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, includeCode: true, sdkRead: async () => null });
+  assert.ok(baseList.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '基线 settings.json 应可见且 existsOnDisk=true');
+  assert.ok(baseList.artifacts.some((a) => a.id === aidDoc && a.existsOnDisk === true), '基线 notes.md 应可见且 existsOnDisk=true');
+  const baseDet = await getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, version: 2, sdkRead: async () => null });
+  assert.equal(baseDet.ok, true);
+  assert.equal(baseDet.content, '{"v":2}\n');
+  const baseDiff = await getSessionArtifactDiff({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, fromVersion: 1, toVersion: 2, sdkRead: async () => null });
+  assert.equal(baseDiff.ok, true);
+
+  const swapTargets = [
+    { label: '~/.claude（存在同名 settings.json，命中 lst.isFile()+realpath）', target: CLAUDE_DIR },
+    { label: '~/.ssh（存在 notes.md 命中 lst.isFile()、无 settings.json 命中父目录 ENOENT 复核）', target: path.join(HOME, '.ssh') },
+    { label: '工作区外目录 OUTSIDE（存在同名 settings.json，命中 checkWorkspacePath 403）', target: OUTSIDE },
+  ];
+
+  fs.renameSync(subDir, subBackup);
+  try {
+    for (const { label, target } of swapTargets) {
+      fs.rmSync(subDir, { force: true });
+      fs.symlinkSync(target, subDir);
+
+      // 服务层：列表动态隐藏，详情与 diff 均返 403 ARTIFACT_FORBIDDEN
+      const swList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, includeCode: true, sdkRead: async () => null });
+      assert.equal(swList.artifacts.some((a) => a.id === aid), false, `偷换父目录为 ${label} 后列表应隐藏 settings.json`);
+      assert.equal(swList.artifacts.some((a) => a.id === aidDoc), false, `偷换父目录为 ${label} 后列表应隐藏 notes.md`);
+
+      await assert.rejects(
+        () => getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, version: 2, sdkRead: async () => null }),
+        (err) => err?.status === 403 && err?.code === 'ARTIFACT_FORBIDDEN',
+        `偷换父目录为 ${label} 后 settings.json 详情应返 403 ARTIFACT_FORBIDDEN`,
+      );
+      await assert.rejects(
+        () => getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aidDoc, version: 1, sdkRead: async () => null }),
+        (err) => err?.status === 403 && err?.code === 'ARTIFACT_FORBIDDEN',
+        `偷换父目录为 ${label} 后 notes.md 详情应返 403 ARTIFACT_FORBIDDEN`,
+      );
+      await assert.rejects(
+        () => getSessionArtifactDiff({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, fromVersion: 1, toVersion: 2, sdkRead: async () => null }),
+        (err) => err?.status === 403 && err?.code === 'ARTIFACT_FORBIDDEN',
+        `偷换父目录为 ${label} 后 diff 应返 403 ARTIFACT_FORBIDDEN`,
+      );
+
+      // HTTP 路由层同步校验 403 且零泄露真实路径
+      const rHttp = await call('GET', `/api/sessions/${sid}/artifacts/${aid}/versions/2?projectHash=${WS_HASH}`);
+      assert.equal(rHttp.status, 403, `HTTP 详情在 ${label} 时应返 403`);
+      assert.equal(rHttp.body?.code, 'ARTIFACT_FORBIDDEN');
+      assert.equal(rHttp.text.includes(TMP), false, `HTTP 403 不得泄露路径: ${rHttp.text}`);
+    }
+  } finally {
+    fs.rmSync(subDir, { force: true });
+    fs.renameSync(subBackup, subDir);
+  }
+
+  // 恢复真实目录后：静态缓存未被污染，列表/详情/diff 立即可正常访问
+  const restoredList = await listSessionArtifacts({ sessionId: sid, projectHash: WS_HASH, includeCode: true, sdkRead: async () => null });
+  assert.ok(restoredList.artifacts.some((a) => a.id === aid && a.existsOnDisk === true), '恢复真实目录后列表应立即重新可见');
+  assert.ok(restoredList.artifacts.some((a) => a.id === aidDoc && a.existsOnDisk === true), '恢复真实目录后 notes.md 应立即重新可见');
+  const restoredDet = await getSessionArtifactVersion({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, version: 2, sdkRead: async () => null });
+  assert.equal(restoredDet.content, '{"v":2}\n');
+  const restoredDiff = await getSessionArtifactDiff({ sessionId: sid, projectHash: WS_HASH, artifactId: aid, fromVersion: 1, toVersion: 2, sdkRead: async () => null });
+  assert.equal(restoredDiff.ok, true);
+  assert.match(restoredDiff.diff, /\+\{"v":2\}/);
+});
+
+await check('R1-SEC-02: server/services/session-artifacts.js 零同步 realpathSync 调用', async () => {
+  const srcPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../server/services/session-artifacts.js');
+  const raw = fs.readFileSync(srcPath, 'utf-8');
+  const stripped = raw
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+  assert.equal(
+    /\brealpathSync\b/.test(stripped),
+    false,
+    'server/services/session-artifacts.js 严禁存在同步 realpathSync 导入或调用',
+  );
 });
 
 await new Promise((r) => server.close(r));
