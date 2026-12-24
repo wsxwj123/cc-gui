@@ -8,7 +8,7 @@
 //   R7 守卫:停止中 / 压缩中 / 聊天模式 → null;前面看不见这一轮起点 → null
 //   R8 守卫:流里没见过工具 id 时,回合必须还有没返回的工具调用;都已返回(已结束的上一轮)→ null
 import assert from 'node:assert/strict';
-import { pickReattachHostTurn as pick } from '../../client/src/utils/reattachLiveHost.js';
+import { pickReattachHostTurn as pick, pickReattachActiveTurn as pickActive, REATTACH_TAIL_ENTRY_TYPE } from '../../client/src/utils/reattachLiveHost.js';
 
 const tool = (id, title, result) => ({ type: 'tool_use', toolCall: { id, name: 'Bash', input: { description: title, command: 'x' }, ...(result ? { result } : {}) } });
 const text = (s) => ({ type: 'text', content: s });
@@ -60,5 +60,26 @@ ok(pick([user('u1'), running], { chatMode: true }) === null, '聊天模式 → n
 ok(pick([running]) === null, '前面看不见这一轮的起点 → null');
 ok(pick([user('u1'), { ...running, interrupted: true }]) === null, '已被打断的回合 → null');
 ok(pick([user('u1'), running, { type: 'denial', uuid: 'x' }]) === 't-run', '回合后面只有拒绝提示 → 仍承载');
+
+console.log('R9 pickReattachActiveTurn');
+const tail = { type: REATTACH_TAIL_ENTRY_TYPE, uuid: 'reattach-tail' };
+const textRunning = turn('t-txt-run', [tool('c1', 'X', 'ok'), text('正在写')]);
+ok(pickActive([user('u0'), seed, user('u1'), running]) === 't-run', 'active: 正常工具组(有未返回工具) → uuid');
+ok(pickActive([user('u1'), textRunning], { streamToolIds: ['c1'] }) === 't-txt-run', 'active: 末段正文(流里见过工具 id) → uuid');
+ok(pickActive([user('u1'), turn('t-txt-pend', [tool('c2', 'X'), text('中间文字')])]) === 't-txt-pend', 'active: 末段正文(仍有未返回工具) → uuid');
+ok(pickActive([user('u1'), textRunning]) === null, 'active: 末段正文且工具均已返回、流里无工具 id → null');
+ok(pickActive([user('u1'), running, tail]) === 't-run', 'active: 末尾含 reattach-tail 跳过尾巴命中运行回合');
+ok(pick([user('u1'), running, tail]) === null, 'host: 末尾含 reattach-tail 仍返回 null(行为不变)');
+ok(pickActive([user('u1'), doneTools, tail], { streamToolIds: ['e2'] }) === 't-done', 'active: 末尾含 reattach-tail 且 streamToolIds 命中已返回工具 → uuid');
+ok(pickActive([user('u1'), running, user('steer-1'), tail]) === null, 'active: 尾巴前存在兜底用户气泡(新起点) → null');
+ok(pickActive([user('u0'), seed, user('u1')]) === null, 'active: 不误伤上一轮已完成回合(其后有新用户消息) → null');
+ok(pickActive([user('u1'), seed]) === null, 'active: 已完成回合(工具全返回且无 streamToolIds) → null');
+ok(pickActive([user('u1'), doneTools]) === null, 'active: 全返回工具组且无 streamToolIds → null');
+ok(pickActive([user('u1'), running, notice]) === null, 'active: 后台任务通知前的旧回合 → null');
+ok(pickActive([user('u1'), seed, notice, cont]) === 't-cont', 'active: 后台任务通知后的续跑回合 → uuid');
+ok(pickActive([user('u1'), doneTools], { streamToolIds: ['e2'] }) === 't-done', 'active: streamToolIds 命中已返回工具的 id(工具刚返回思考空窗) → uuid');
+ok(pickActive([user('u1'), running], { streamToolIds: ['zz'] }) === null, 'active: streamToolIds 全不命中 → null');
+ok(pickActive([running]) === null, 'active: 前面看不见起点 → null');
+ok(pickActive([user('u1'), { ...running, interrupted: true }]) === null, 'active: 已被打断的回合 → null');
 
 console.log(`check-r186-reattach-host-turn: ${n} passed, 0 failed`);

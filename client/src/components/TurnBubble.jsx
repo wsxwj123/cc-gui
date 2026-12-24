@@ -960,7 +960,7 @@ function UsageDisplay({ message, hideCost = false }) {
 // making the whole UI (provider & model menus included) feel laggy. `turn` comes
 // from the persisted `messages` array which is referentially stable while a NEW
 // turn streams into separate state, so memo lets the old turns skip re-render.
-function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hiddenSendNotices = null, hideCost = false }) {
+function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hiddenSendNotices = null, isLiveTurn = false, hideCost = false }) {
   const [showThinking, setShowThinking] = useState(false);
   const chatMode = useStore((s) => s.chatMode);
   const [chatExpanded, setChatExpanded] = useState(false);
@@ -972,6 +972,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
   const stateSessionId = useContext(TurnStateSessionContext) || turn.sessionId;
   const roundStripRec = useStore((s) => (stateSessionId ? s.roundStrip?.[stateSessionId] : null));
   const round = useContext(StripRoundContext);
+  const liveHost = useContext(LiveHostContext);
 
   // 长回复(气泡高过所在窗格可视区)在气泡末尾补一个复制按钮 —— 看到末尾时顶部那个
   // 已经滚出视野。判据只比高度不追滚动位置(shouldShowBottomCopy 单测)。
@@ -1054,6 +1055,10 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
   // turn.uuid === 'streaming' is App.jsx's signal that this turn is still being
   // produced — spin the avatar mark to mirror the CLI's rotating progress glyph.
   const isLiveStream = turn.uuid === 'streaming';
+  // r307:reattach 期间由历史回合承载未完成回复时,turn.uuid 是真实 uuid 而非 'streaming',
+  // 需综合流式态、App 传入的 isLiveTurn 及 LiveHostContext 统一判定回合是否仍在运行,
+  // 避免提前显示中间态用量与重做按钮。
+  const isTurnActive = isLiveStream || isLiveTurn || Boolean(liveHost);
   // 条带默认态(真值表见 INTERFACE §E):四项输入缺一不可 —— 流式中 / 本地停止副本
   // (`chat-stopped-*` 的 interrupted,哨兵 uuid 不查表,靠数据里现成字段兜)/
   // 本地报错副本的 errorAction / 落盘后的异常窗口记录。**没有**"空闲态"这类触发点:
@@ -1115,7 +1120,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
             {turn.model && <ModelBadge model={turn.model} compact />}
             <span className="text-[11px] text-ink-faint font-mono">{formatTime(turn.timestamp)}</span>
             <div className="flex-1" />
-            {onRetry && !isLiveStream && turn.uuid !== 'streaming' && (
+            {onRetry && !isTurnActive && (
               // Bug #6:重做这一轮回复。AI 模型本身随机,重做不保证调同一组工具 —
               // 这是"让 AI 基于同一 prompt 重新生成,可能重选工具/重选实现"的功能。
               // 一键 = trim 到这条 turn 之前的 user message + resend 它(复用 handleRollback)。
@@ -1257,13 +1262,13 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
               claude-code 原生 tool 名/动词 + 前置 spinner),避免同屏两行语义重复。 */}
 
           {/* Usage */}
-          <UsageDisplay message={turn} hideCost={hideCost} />
+          {!isTurnActive && <UsageDisplay message={turn} hideCost={hideCost} />}
           {/* 末尾右下操作行:长回复补的复制按钮(与顶部同一个 CopyButton)+ 重做这条回复。
               两者共用一行,免得各占一行叠在正文下面。 */}
-          {(showBottomCopy || (onRetry && !isLiveStream && turn.uuid !== 'streaming')) && (
+          {(showBottomCopy || (onRetry && !isTurnActive)) && (
             <div className="flex justify-end items-center gap-1 mt-2">
               {showBottomCopy && <CopyButton text={fullText} />}
-              {onRetry && !isLiveStream && turn.uuid !== 'streaming' && (
+              {onRetry && !isTurnActive && (
                 <button
                   onClick={() => onRetry(turn)}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"
