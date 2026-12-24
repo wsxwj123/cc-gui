@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 // r308:直播期间(streamHistCutoff 生效)本回合已落盘的 steered(queued_command)消息不得穿透进
 // 上方历史列表 visibleMessages,而应由下方 liveSteerSegments 按切口渲染 —— 同时承接 r223
-// 命令行吸收(queue-lifecycle started/absorbed)后条目已从 messageQueue 移出的空窗,确保并入
-// 消息既不倒挂到正在直播的 AI 回复上方,也不在吸收后或切走切回时消失;回合结束清空 cutoff 后
-// 再由 session-reader 落盘切段历史无缝接管。
+// 命令行吸收(queue-lifecycle started/absorbed)后条目已从 messageQueue 移出的空窗,并在流闭包内
+// 独占维护 streamAbsorbedSteers 与末段 roundLanded 校验,确保直播中/切走切回/回退/收尾全链路一致。
 //
 // 直接从 client/src/App.jsx 提取真实 msgTextOf 与 visibleMessages 的 useMemo 函数体执行,
 // 并直接 import client/src/utils/reattach.js 与 client/src/utils/steerQueue.js 的真实实现。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { extractCutoffSteeredItems, mergeLiveSteerItems } from '../../client/src/utils/reattach.js';
+import {
+  computeRoundTailCheck,
+  extractCutoffSteeredItems,
+  isRoundTailLanded,
+  mergeLiveSteerItems,
+} from '../../client/src/utils/reattach.js';
 import { persistedSteerKeys } from '../../client/src/utils/steerQueue.js';
 
 const appSrc = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
@@ -38,7 +42,7 @@ function compileVisibleMessagesFromApp(src) {
 
 const { evalVisibleMessages, memoBody } = compileVisibleMessagesFromApp(appSrc);
 
-// ── ① 源码契约(兼顾既有哨兵兼容) ────────────────────────────────────────
+// ── ① 源码契约(兼顾既有哨兵与审查修复守卫) ────────────────────────────────
 {
   assert.match(
     memoBody,
@@ -47,34 +51,94 @@ const { evalVisibleMessages, memoBody } = compileVisibleMessagesFromApp(appSrc);
   );
   assert.match(
     memoBody,
-    /!m\.steered && m\.type === 'user' && !localUserTexts\.has\(msgTextOf\(m\)\)/,
-    'sinceTs 分支必须在原主提问放行子串之前排除 !m.steered',
+    /!Number\.isFinite\(ts\) \|\| ts < cut\.sinceTs[\s\S]*?!m\.steered && m\.type === 'user' && !localUserTexts\.has\(msgTextOf\(m\)\)/,
+    'sinceTs 分支必须按 Number.isFinite(ts) 处理非法时间戳,并在原主提问放行子串之前排除 !m.steered',
+  );
+  // [致命-1]:快照必须只读流闭包 streamAbsorbedSteers,绝不读窗格级 ref;收尾清 state 须在 teardownMine() 守卫内
+  assert.doesNotMatch(appSrc, /\babsorbedSteersRef\b/, '不得存在易被切会话清空/串扰的窗格级 absorbedSteersRef');
+  assert.match(
+    appSrc,
+    /const streamAbsorbedSteers = Array\.isArray\(seed\?\.absorbedSteers\) \? \[\.\.\.seed\.absorbedSteers\] : \[\];/,
+    'handleSend 流闭包内必须初始化专属 streamAbsorbedSteers',
   );
   assert.match(
     appSrc,
-    /ev\.state !== 'started' \|\| ev\.kind !== 'absorbed'/,
-    'App.jsx 监听 queue-lifecycle 仅把 started+absorbed 接力到 absorbedSteers',
+    /absorbedSteers: streamAbsorbedSteers\.length \? \[\.\.\.streamAbsorbedSteers\] : \[\],/,
+    'putStreamSnapshot 必须只读闭包内 streamAbsorbedSteers',
   );
   assert.match(
     appSrc,
-    /absorbedSteers: absorbedSteersRef\.current\.length \? \[\.\.\.absorbedSteersRef\.current\] : \[\],/,
-    '切走写快照时必须带上本回合已吸收的 absorbedSteers',
+    /window\.addEventListener\('cgui:queue-lifecycle', onStreamSteerAbsorbed\);[\s\S]*?finally \{[\s\S]{0,400}window\.removeEventListener\('cgui:queue-lifecycle', onStreamSteerAbsorbed\);/,
+    'queue-lifecycle 吸收监听必须绑定在 handleSend 活跃流生命周期内并在 finally 开头卸载',
   );
   assert.match(
     appSrc,
-    /setAbsorbedSteers\(Array\.isArray\(seed\?\.absorbedSteers\) && seed\.absorbedSteers\.length \? seed\.absorbedSteers : EMPTY_ARRAY\);/,
-    '切回种回时必须恢复快照里的 absorbedSteers',
+    /if \(!evSid \|\| ev\.state !== 'started' \|\| ev\.kind !== 'absorbed'/,
+    'onStreamSteerAbsorbed 必须防御空 sessionId 且只处理 started+absorbed',
   );
   assert.match(
     appSrc,
-    /liveSteerItemsRef\.current = liveSteerItems;/,
-    '回退用的 liveSteerItemsRef 必须继续只追踪 messageQueue 里未开始处理的 liveSteerItems',
+    /setAbsorbedSteers\(\(prev\) => \(teardownMine\(\) \? EMPTY_ARRAY : prev\)\);/,
+    'finally 清 absorbedSteers 必须位于 teardownMine() 守卫内',
   );
-  // r308 收尾落盘 tail 必须取末段非空正文块,不跨并入切段拼接整轮 accumulatedText
+  assert.doesNotMatch(
+    appSrc,
+    /if \(isCurrentTurn\(\)\) setAbsorbedSteers\(/,
+    '严禁在 finally 里裸用 if (isCurrentTurn()) 清 absorbedSteers',
+  );
+  // [重要-1]:非流窗格不纳入 absorbedSteers;conversation_reset / handleRollback / restoreCheckpoint / 切会话均清理
   assert.match(
     appSrc,
-    /const lastTextBlock = accumulatedText[\s\S]{0,160}?\.find\(\(b\) => b\?\.type === 'text' && typeof b\.content === 'string' && b\.content\.trim\(\)\)/,
-    'roundLanded 的 tail 必须从 orderedBlocks 的末段非空正文块提取,防并入切段或短多块回合假阴性空等 1.8s',
+    /absorbedSteers: \(isStreaming && streamOwnerKey === sessionQueueKey\) \? absorbedSteers : EMPTY_ARRAY,/,
+    'renderLiveSteerItems 仅在本窗格活跃流期间纳入 absorbedSteers',
+  );
+  assert.match(
+    appSrc,
+    /return merged\.length \? merged : EMPTY_ARRAY;/,
+    'renderLiveSteerItems 空结果必须返回稳定常量 EMPTY_ARRAY',
+  );
+  assert.match(
+    appSrc,
+    /if \(event\.type === 'conversation_reset'\) \{[\s\S]{0,160}streamAbsorbedSteers\.length = 0;\s*setAbsorbedSteers\(EMPTY_ARRAY\);/,
+    'conversation_reset(/clear) 必须同步清空 streamAbsorbedSteers 与 absorbedSteers',
+  );
+  assert.match(
+    appSrc,
+    /setStreamingBlocks\(\[\]\);\s*setAbsorbedSteers\(EMPTY_ARRAY\);\s*steerItemCacheRef\.current\.clear\(\);/,
+    '切会话清理必须清空 absorbedSteers 与 steerItemCacheRef',
+  );
+  // [重要-2]:三处 seenUuidsFrom 均传 renderLiveSteerItemsRef.current,三处 withdrawUuidsFrom 仍传 liveSteerItemsRef.current
+  assert.equal(
+    (appSrc.match(/seenUuidsFrom\([^\n]+renderLiveSteerItemsRef\.current\)/g) || []).length,
+    3,
+    '三处回退入口的 seenUuidsFrom 必须传入 renderLiveSteerItemsRef.current',
+  );
+  assert.equal(
+    (appSrc.match(/withdrawUuidsFrom\([^\n]+liveSteerItemsRef\.current\)/g) || []).length,
+    3,
+    '三处回退入口的 withdrawUuidsFrom 必须继续只传入 liveSteerItemsRef.current',
+  );
+  // [重要-3]:roundLanded 走 computeRoundTailCheck + isRoundTailLanded
+  assert.match(
+    appSrc,
+    /const \{ tail, tailBlocksCount \} = computeRoundTailCheck\(\{/,
+    'roundLanded 必须经 computeRoundTailCheck 按末段切口计算校验指纹',
+  );
+  assert.match(
+    appSrc,
+    /return isRoundTailLanded\(\{ persisted, tail, tailBlocksCount, attempt \}\);/,
+    'roundLanded 必须经 isRoundTailLanded 校验末段落盘',
+  );
+  // [重要-4]:渲染期同步缓存已交付队列条目(含 delivery.prev)且有容量上限
+  assert.match(
+    appSrc,
+    /const ids = \[m\.delivery\.uuid, \.\.\.\(Array\.isArray\(m\.delivery\.prev\) \? m\.delivery\.prev : \[\]\)\];/,
+    '渲染期必须同步缓存已交付条目及其 delivery.prev 中的旧 uuid',
+  );
+  assert.match(
+    appSrc,
+    /while \(map\.size > 64\) map\.delete\(map\.keys\(\)\.next\(\)\.value\);/,
+    'steerItemCacheRef 必须有容量上限淘汰最旧条目',
   );
 }
 
@@ -126,7 +190,6 @@ const baseCtx = {
   assert.equal(persisted.has('src-cur-steer-1'), false, '本轮并入1不得进入 persistedSteerKeys');
   assert.equal(persisted.has('src-cur-steer-2'), false, '本轮并入2不得进入 persistedSteerKeys');
 
-  // 与 visibleMessages 严格互补:被截断的本轮 steered 全部抽出交给下方切流(含附件与 displayText)
   const cutoffSteered = extractCutoffSteeredItems(messages, baseCtx.streamHistCutoff);
   assert.deepEqual(
     cutoffSteered.map((it) => it.steerId),
@@ -137,7 +200,6 @@ const baseCtx = {
     '抽出条目必须透传附件与 displayText 元数据(R35)');
   assert.equal(cutoffSteered[1].opts, undefined, '无附件/displayText 时不生成空 opts');
 
-  // 合并到 renderLiveSteerItems:即便 messageQueue 已因 started/absorbed 为空,两条并入仍按切口渲染
   const merged = mergeLiveSteerItems({
     cutoffSteered,
     absorbedSteers: [{ steerId: 'SRC-CUR-STEER-1', text: '中途改口1' }],
@@ -173,25 +235,26 @@ const baseCtx = {
   );
 }
 
-// ── ④ 边界时间戳(=== sinceTs)与无时间戳条目 ────────────────────────────────
+// ── ④ 边界时间戳(=== sinceTs)、无时间戳与非法时间戳严格互补 ───────────────
 {
   const noTsUser = { uuid: 'u-nots', type: 'user', text: '无时间戳普通消息' };
   const noTsSteer = { uuid: 'u-nots-steer', type: 'user', text: '无时间戳并入', steered: true, steerUuid: 's-nots' };
-  const noTsTurn = { uuid: 't-nots', type: 'turn', text: ['无时间戳回复'] };
+  const badTsSteer = { uuid: 'u-badts-steer', type: 'user', text: '非法时间戳并入', steered: true, steerUuid: 's-badts', timestamp: 'not-a-valid-date' };
+  const badTsTurn = { uuid: 't-badts', type: 'turn', text: ['非法时间戳回复'], timestamp: 'invalid' };
   const eqTsUser = { uuid: 'u-eq', type: 'user', text: '恰好等于截断时刻的主提问', timestamp: iso(T_CUT) };
   const eqTsSteer = { uuid: 'u-eq-steer', type: 'user', text: '恰好等于截断时刻的并入', steered: true, steerUuid: 's-eq', timestamp: iso(T_CUT) };
 
-  const all = [noTsUser, noTsSteer, noTsTurn, eqTsUser, eqTsSteer];
+  const all = [noTsUser, noTsSteer, badTsSteer, badTsTurn, eqTsUser, eqTsSteer];
   const visible = evalVisibleMessages({ ...baseCtx, messages: all, visibleChat: [] });
   assert.deepEqual(
     visible.map((m) => m.uuid),
-    ['u-nots', 'u-nots-steer', 't-nots', 'u-eq'],
-    '无时间戳条目一律保留;ts === sinceTs 视为本回合,steered 被截断而无孪生主提问保留',
+    ['u-nots', 'u-nots-steer', 'u-badts-steer', 't-badts', 'u-eq'],
+    '无时间戳与非法时间戳条目一律留在上方历史;ts === sinceTs 视为本回合,steered 被截断而无孪生主提问保留',
   );
   assert.deepEqual(
     extractCutoffSteeredItems(all, baseCtx.streamHistCutoff).map((it) => it.steerId),
     ['s-eq'],
-    'extractCutoffSteeredItems 仅抽出 ts >= sinceTs 的 steered,无时间戳留在上方历史不重复抽出',
+    'extractCutoffSteeredItems 严格按 Number.isFinite(ts) && ts >= sinceTs 与 visibleMessages 互补',
   );
 }
 
@@ -230,20 +293,26 @@ const baseCtx = {
   assert.equal(otherSession, messages, '活跃流不属于当前会话时原样返回同一数组引用');
 }
 
-// ── ⑥ mergeLiveSteerItems 补全异步 sidecar opts + 保留未落盘的 absorbed/queue ──
+// ── ⑥ mergeLiveSteerItems 补全 opts.meta(含已有空 opts 对象) + 三路去重 ──
 {
   const merged = mergeLiveSteerItems({
-    cutoffSteered: [{ steerId: 'u-1', text: '已落盘但 sidecar 尚未就绪' }],
+    cutoffSteered: [
+      { steerId: 'u-1', text: '缺 opts' },
+      { steerId: 'u-1b', text: '有空 opts 但缺 meta', opts: {} },
+    ],
     absorbedSteers: [
-      { steerId: 'U-1', text: '已落盘但 sidecar 尚未就绪', opts: { meta: { attachments: [{ name: 'x.png' }], displayText: '图' } } },
+      { steerId: 'U-1', text: '缺 opts', opts: { meta: { attachments: [{ name: 'x.png' }], displayText: '图1' } } },
+      { steerId: 'U-1B', text: '有空 opts 但缺 meta', opts: { meta: { attachments: [{ name: 'y.png' }], displayText: '图2' } } },
       { steerId: 'u-2', text: '刚吸收尚未重拉历史' },
     ],
     queueSteers: [{ steerId: 'u-3', text: '仍在队列等待吸收' }],
     persistedSteerIds: new Set(['old-1']),
   });
-  assert.deepEqual(merged.map((m) => m.steerId), ['u-1', 'u-2', 'u-3'], '三路按顺序合并去重');
-  assert.deepEqual(merged[0].opts, { meta: { attachments: [{ name: 'x.png' }], displayText: '图' } },
-    'cutoffSteered 缺 opts 时自动从本地缓存 absorbedSteers 补齐附件元数据');
+  assert.deepEqual(merged.map((m) => m.steerId), ['u-1', 'u-1b', 'u-2', 'u-3'], '三路按顺序合并去重');
+  assert.deepEqual(merged[0].opts?.meta, { attachments: [{ name: 'x.png' }], displayText: '图1' },
+    'cutoffSteered 无 opts 时从缓存补齐 opts.meta');
+  assert.deepEqual(merged[1].opts?.meta, { attachments: [{ name: 'y.png' }], displayText: '图2' },
+    'cutoffSteered 仅有空 opts({})缺 meta 时同样从缓存补齐 opts.meta');
 }
 
 // ── ⑦ afterLastUser 分支:跳过 steered,并与 extractCutoffSteeredItems 互补 ──
@@ -268,16 +337,8 @@ const baseCtx = {
   );
 
   const m2 = [oldUser, oldTurn1, curUser, curSteer1];
-  assert.deepEqual(
-    evalVisibleMessages({ ...afterCtx, messages: m2 }).map((m) => m.uuid),
-    ['u-old', 't-old-1', 'u-cur'],
-    'afterLastUser 在主提问后紧跟 steered 时截掉 steered',
-  );
-  assert.deepEqual(
-    extractCutoffSteeredItems(m2, afterCtx.streamHistCutoff).map((it) => it.steerId),
-    ['src-cur-steer-1'],
-    'afterLastUser 主提问后紧跟 steered 时同样抽出',
-  );
+  assert.deepEqual(evalVisibleMessages({ ...afterCtx, messages: m2 }).map((m) => m.uuid), ['u-old', 't-old-1', 'u-cur']);
+  assert.deepEqual(extractCutoffSteeredItems(m2, afterCtx.streamHistCutoff).map((it) => it.steerId), ['src-cur-steer-1']);
 
   const m3 = [oldUser, oldSteer, oldTurn2, curUser];
   assert.equal(evalVisibleMessages({ ...afterCtx, messages: m3 }), m3, '非 steered 主提问已在末尾时返回原引用');
@@ -288,4 +349,111 @@ const baseCtx = {
   assert.deepEqual(extractCutoffSteeredItems(m4, afterCtx.streamHistCutoff), [], '未截断时不抽出');
 }
 
-console.log('✅ check-r308-steer-cutoff-order: visibleMessages 截断 + extractCutoffSteeredItems 互补 + mergeLiveSteerItems 三路接力 全部通过');
+// ── ⑧ roundLanded 末段切口 / 纯工具 / 极短正文 / 跨 steered 误匹配防御 ──
+{
+  const txt = (content) => ({ type: 'text', content });
+  const tool = (id) => ({ type: 'tool_use', toolCall: { id, name: 'Bash', input: {} } });
+
+  // 8a. 多次并入切段:取最大合法切口之后的正文,不跨切口也不受块间空格影响
+  {
+    const blocks = [
+      txt('第一段回复正文。'), tool('t1'),
+      txt('第二段收到并入1后的正文。'), tool('t2'),
+      txt('第三段收到并入2后的正文。'), tool('t3'),
+      txt('最终收尾回复正文长度超过十五字。'),
+    ];
+    const check = computeRoundTailCheck({
+      orderedBlocks: blocks,
+      accumulatedText: blocks.filter((b) => b.type === 'text').map((b) => b.content).join(''),
+      steerIds: ['st-1', 'st-2', 'st-missing'],
+      steerAnchors: { 'st-1': 2, 'st-2': 4 },
+    });
+    assert.equal(check.tailBlocksCount, 3, '从最大切口 4 起算,末段共有 3 个块');
+    assert.equal(check.tail, '最终收尾回复正文长度超过十五字。', '末块 >= 15 字直接取末块规整结尾');
+
+    // 段 3 turn 尚未落盘(persisted 停在 steered 2)→ 必须判 false,不能拿段 2 匹配
+    const beforeSeg3 = [
+      curUser,
+      { type: 'turn', text: ['第一段回复正文。'] },
+      { type: 'user', steered: true, steerUuid: 'st-1' },
+      { type: 'turn', text: ['第二段收到并入1后的正文。'] },
+      { type: 'user', steered: true, steerUuid: 'st-2' },
+    ];
+    assert.equal(isRoundTailLanded({ persisted: beforeSeg3, ...check, attempt: 0 }), false,
+      'persisted 末条是 steered 且末段已有产块 → 不得越过 steered 误命中前段');
+    assert.equal(isRoundTailLanded({ persisted: beforeSeg3, ...check, attempt: 9 }), true,
+      'attempt >= 9 超时兜底仍放行防死等');
+
+    // 段 3 turn 已落盘(多正文块以单空格连接)→ attempt 0 即刻命中 true
+    const afterSeg3 = [
+      ...beforeSeg3,
+      { type: 'turn', text: ['第三段收到并入2后的正文。', '最终收尾回复正文长度超过十五字。'] },
+    ];
+    assert.equal(isRoundTailLanded({ persisted: afterSeg3, ...check, attempt: 0 }), true,
+      '末段 turn 落盘后 attempt 0 即刻命中');
+  }
+
+  // 8b. 段 2 纯工具无正文:tail 必须为空(不拿段 1 正文假阴性空等),且须等段 2 turn 落盘在 steered 之后
+  {
+    const blocks = [txt('段1很长的正文说明接下来要干嘛。'), tool('t1'), tool('t2')];
+    const check = computeRoundTailCheck({
+      orderedBlocks: blocks,
+      accumulatedText: '段1很长的正文说明接下来要干嘛。',
+      steerIds: ['st-1'],
+      steerAnchors: { 'st-1': 2 },
+    });
+    assert.equal(check.tail, '', '段 2 纯工具无正文 → tail 为空串,不拿段 1 正文');
+    assert.equal(check.tailBlocksCount, 1, '段 2 有 1 个工具块');
+
+    const onlySteer = [curUser, { type: 'turn', text: ['段1很长的正文说明接下来要干嘛。'] }, { type: 'user', steered: true, steerUuid: 'st-1' }];
+    assert.equal(isRoundTailLanded({ persisted: onlySteer, ...check, attempt: 0 }), false,
+      '段 2 工具 turn 尚未落盘(末条还是 steered)→ 返回 false');
+    const withSeg2Tool = [...onlySteer, { type: 'turn', text: [], toolCalls: [{ id: 't2' }] }];
+    assert.equal(isRoundTailLanded({ persisted: withSeg2Tool, ...check, attempt: 0 }), true,
+      '段 2 纯工具 turn 落盘后 attempt 0 立即返回 true(无假阴性空等)');
+  }
+
+  // 8c. 末段极短正文("< 15 字",如 "OK"):拼接末段全部非空正文块以单空格连接,防 "OK" 误命中前段或块间缺空格
+  {
+    const blocks = [
+      txt('前段先说 OK 然后继续执行任务。'), tool('t1'),
+      txt('已按并入调整方案完成步骤A。'), tool('t2'),
+      txt('OK'),
+    ];
+    const check = computeRoundTailCheck({
+      orderedBlocks: blocks,
+      accumulatedText: blocks.filter((b) => b.type === 'text').map((b) => b.content).join(''),
+      steerIds: ['st-1'],
+      steerAnchors: { 'st-1': 2 },
+    });
+    assert.equal(check.tail, '已按并入调整方案完成步骤A。 OK',
+      '末块 < 15 字时以单空格拼接末段全部非空正文块,对齐 lastTurn.text.join(" ")');
+
+    const halfPersisted = [
+      curUser,
+      { type: 'turn', text: ['前段先说 OK 然后继续执行任务。'] },
+      { type: 'user', steered: true, steerUuid: 'st-1' },
+      { type: 'turn', text: ['已按并入调整方案完成步骤A。'] }, // 末块 "OK" 尚未落盘
+    ];
+    assert.equal(isRoundTailLanded({ persisted: halfPersisted, ...check, attempt: 0 }), false,
+      '末段尾部 "OK" 尚未落盘时返回 false');
+    const fullPersisted = [
+      ...halfPersisted.slice(0, -1),
+      { type: 'turn', text: ['已按并入调整方案完成步骤A。', 'OK'] },
+    ];
+    assert.equal(isRoundTailLanded({ persisted: fullPersisted, ...check, attempt: 0 }), true,
+      '末段完整落盘后单空格拼接精确命中');
+  }
+
+  // 8d. legacy 无 orderedBlocks 回落 accumulatedText;accumulatedText 为空(/clear)返回空 tail
+  {
+    const legacy = computeRoundTailCheck({ orderedBlocks: [], accumulatedText: '普通非流式回复内容' });
+    assert.equal(legacy.tail, '普通非流式回复内容');
+    assert.equal(legacy.tailBlocksCount, 0);
+
+    const cleared = computeRoundTailCheck({ orderedBlocks: [txt('(no content)')], accumulatedText: '' });
+    assert.equal(cleared.tail, '');
+  }
+}
+
+console.log('✅ check-r308-steer-cutoff-order: 全部 8 组行为与契约断言通过');

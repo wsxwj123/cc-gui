@@ -338,8 +338,8 @@ export const BG_BANNER_DELAY_MS = 2000;
  * 「本回合已落盘并入消息(m.steered)」,供下方 liveSteerSegments 按切口渲染。
  * 与 visibleMessages 的两条截断分支严格互补:
  *   · afterLastUser:最后一个非 steered 的 user 之后的 steered 消息;
- *   · sinceTs:带时间戳且 Date.parse(timestamp) >= cut.sinceTs 的 steered 消息。
- * 历史旧轮次(ts < cut.sinceTs)或无时间戳条目留在上方历史里,绝不进这里(防双显)。
+ *   · sinceTs:带有效时间戳(Number.isFinite(ts))且 ts >= cut.sinceTs 的 steered 消息。
+ * 历史旧轮次(ts < cut.sinceTs)或无时间戳/非法时间戳条目留在上方历史里,绝不进这里(防双显)。
  */
 export function extractCutoffSteeredItems(messages, cut) {
   if (!cut || !Array.isArray(messages) || messages.length === 0) return [];
@@ -352,8 +352,11 @@ export function extractCutoffSteeredItems(messages, cut) {
     if (lastUserIdx === -1 || lastUserIdx === messages.length - 1) return [];
     slice = messages.slice(lastUserIdx + 1).filter((m) => m?.type === 'user' && m?.steered);
   } else {
-    slice = messages.filter((m) => m?.type === 'user' && m?.steered
-      && !!m?.timestamp && Date.parse(m.timestamp) >= cut.sinceTs);
+    slice = messages.filter((m) => {
+      if (m?.type !== 'user' || !m?.steered || !m?.timestamp) return false;
+      const ts = Date.parse(m.timestamp);
+      return Number.isFinite(ts) && ts >= cut.sinceTs;
+    });
   }
   return slice.map((m) => {
     const ts = m.timestamp ? Date.parse(m.timestamp) : NaN;
@@ -384,7 +387,7 @@ export function mergeLiveSteerItems({ cutoffSteered = [], absorbedSteers = [], q
     if (persistedSteerIds && persistedSteerIds.has(key)) return;
     if (seen.has(key)) {
       const idx = seen.get(key);
-      if (!out[idx].opts && item.opts) out[idx] = { ...out[idx], opts: item.opts };
+      if (!out[idx].opts?.meta && item.opts?.meta) out[idx] = { ...out[idx], opts: item.opts };
       return;
     }
     seen.set(key, out.length);
@@ -394,4 +397,70 @@ export function mergeLiveSteerItems({ cutoffSteered = [], absorbedSteers = [], q
   for (const item of absorbedSteers) push(item);
   for (const item of queueSteers) push(item);
   return out;
+}
+
+/**
+ * r308:为 roundLanded 计算本轮末段(最后一个合法并入切口 lastCutAt 之后)的落盘校验指纹:
+ *   - 仅看 orderedBlocks.slice(lastCutAt),绝不跨并入切段拼接前段正文;
+ *   - 末段纯工具无正文时 tail = ''(避免段 2 纯工具拿段 1 正文假阴性空等);
+ *   - 末块规整正文长度 < 15 时将末段所有非空正文块以单空格拼接(对齐 lastTurn.text.join(' '))
+ *     再取末 50 字符,避开跨块缺空格与极短正文("OK")误命中前段;
+ *   - 无 orderedBlocks 的 legacy 流回落 accumulatedText。
+ */
+export function computeRoundTailCheck({ orderedBlocks = [], accumulatedText = '', steerIds = [], steerAnchors = null } = {}) {
+  const blocks = Array.isArray(orderedBlocks) ? orderedBlocks : [];
+  const anchors = steerAnchors && typeof steerAnchors === 'object' ? steerAnchors : null;
+  let lastCutAt = 0;
+  if (anchors && Array.isArray(steerIds)) {
+    for (const rawId of steerIds) {
+      if (typeof rawId !== 'string' || !rawId) continue;
+      const a = anchors[rawId] ?? anchors[rawId.toLowerCase()];
+      if (Number.isInteger(a) && a >= 0) {
+        const clamped = Math.min(a, blocks.length);
+        if (clamped > lastCutAt) lastCutAt = clamped;
+      }
+    }
+  }
+  const tailBlocks = blocks.slice(lastCutAt);
+  const tailBlocksCount = tailBlocks.length;
+  if (!accumulatedText) return { tail: '', tailBlocksCount };
+  if (blocks.length === 0) {
+    return { tail: String(accumulatedText).replace(/\s+/g, ' ').trim().slice(-50), tailBlocksCount: 0 };
+  }
+  const tailTexts = tailBlocks
+    .filter((b) => b?.type === 'text' && typeof b.content === 'string' && b.content.trim())
+    .map((b) => b.content.replace(/\s+/g, ' ').trim());
+  if (tailTexts.length === 0) return { tail: '', tailBlocksCount };
+  const lastNorm = tailTexts[tailTexts.length - 1];
+  const tail = lastNorm.length < 15
+    ? tailTexts.join(' ').slice(-50)
+    : lastNorm.slice(-50);
+  return { tail, tailBlocksCount };
+}
+
+/**
+ * r308:校验持久化列表 persisted 是否已落盘到本轮末段:
+ *   - 若 persisted 末条 steered 消息的下标大于末条 turn 下标且末段确实产出了块(tailBlocksCount > 0),
+ *     说明并入后的新段 turn 尚未落盘,在 attempt < 9 时直接返回 false(阻止 lastTurn 越过 steered 误命中段 1);
+ *   - 其余情况在 attempt < 9 且有 tail 时要求末条 turn 文本包含 tail。
+ */
+export function isRoundTailLanded({ persisted = [], tail = '', tailBlocksCount = 0, attempt = 0 } = {}) {
+  const list = Array.isArray(persisted) ? persisted : [];
+  if (attempt < 9 && tailBlocksCount > 0) {
+    let lastSteerIdx = -1;
+    let lastTurnIdx = -1;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const m = list[i];
+      if (lastSteerIdx === -1 && m?.type === 'user' && m?.steered) lastSteerIdx = i;
+      if (lastTurnIdx === -1 && m?.type === 'turn') lastTurnIdx = i;
+      if (lastSteerIdx !== -1 && lastTurnIdx !== -1) break;
+    }
+    if (lastSteerIdx > lastTurnIdx) return false;
+  }
+  if (!tail || attempt >= 9) return true;
+  const lastTurn = [...list].reverse().find((m) => m?.type === 'turn');
+  const ptext = lastTurn
+    ? (Array.isArray(lastTurn.text) ? lastTurn.text.join(' ') : (lastTurn.text || '')).replace(/\s+/g, ' ')
+    : '';
+  return ptext.includes(tail);
 }
