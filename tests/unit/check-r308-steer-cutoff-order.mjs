@@ -104,8 +104,18 @@ const { evalVisibleMessages, memoBody } = compileVisibleMessagesFromApp(appSrc);
   );
   assert.match(
     appSrc,
+    /const steerCacheKeyRef = useRef\(sessionQueueKey\);\s*if \(steerCacheKeyRef\.current !== sessionQueueKey\) \{\s*steerCacheKeyRef\.current = sessionQueueKey;\s*steerItemCacheRef\.current\.clear\(\);\s*\}\s*for \(const m of messageQueue\)/,
+    '切会话清 steerItemCacheRef 必须在渲染期写入 messageQueue 缓存之前同步执行,避免 Render-before-Effect 倒挂',
+  );
+  assert.doesNotMatch(
+    appSrc,
     /setStreamingBlocks\(\[\]\);\s*setAbsorbedSteers\(EMPTY_ARRAY\);\s*steerItemCacheRef\.current\.clear\(\);/,
-    '切会话清理必须清空 absorbedSteers 与 steerItemCacheRef',
+    'useEffect([selectedSession]) 不得再重复清空 steerItemCacheRef',
+  );
+  assert.match(
+    appSrc,
+    /if \(paneStillOn\(rbKey\)\) setAbsorbedSteers\(EMPTY_ARRAY\);/,
+    'restoreCheckpoint 清空 absorbedSteers 必须带 paneStillOn(rbKey) 守卫',
   );
   // [重要-2]:三处 seenUuidsFrom 均传 renderLiveSteerItemsRef.current,三处 withdrawUuidsFrom 仍传 liveSteerItemsRef.current
   assert.equal(
@@ -453,6 +463,38 @@ const baseCtx = {
 
     const cleared = computeRoundTailCheck({ orderedBlocks: [txt('(no content)')], accumulatedText: '' });
     assert.equal(cleared.tail, '');
+  }
+
+  // 8e. 末段正文流式期点未吸收并入(anchor === blocks.length 或越界)与原型链键防御
+  {
+    const blocks = [
+      txt('第一段正文。'), tool('t1'),
+      txt('末段正在流式输出的最终回复正文超过十五字。'),
+    ];
+    const check = computeRoundTailCheck({
+      orderedBlocks: blocks,
+      accumulatedText: '第一段正文。末段正在流式输出的最终回复正文超过十五字。',
+      steerIds: ['st-absorbed', 'st-pending-at-end', 'st-beyond', 'toString', 'constructor'],
+      steerAnchors: { 'st-absorbed': 2, 'st-pending-at-end': blocks.length, 'st-beyond': blocks.length + 5 },
+    });
+    assert.equal(check.tailBlocksCount, 1, '忽略末尾切口 a >= blocks.length,仅采纳前面确有后续块的切口 2');
+    assert.equal(check.tail, '末段正在流式输出的最终回复正文超过十五字。',
+      '末段未吸收并入不得把 tailBlocks 切空,须保留末段正文 tail 校验');
+
+    // 无已吸收并入、仅有末尾未吸收并入(anchor === blocks.length)时同样不切空
+    const onlyEndSteer = computeRoundTailCheck({
+      orderedBlocks: [txt('整轮单段正文回复超过十五个字符。')],
+      accumulatedText: '整轮单段正文回复超过十五个字符。',
+      steerIds: ['ST-END'],
+      steerAnchors: { 'st-end': 1 },
+    });
+    assert.equal(onlyEndSteer.tailBlocksCount, 1, '单段正文末尾未吸收并入(a===1)不得切空');
+    assert.equal(onlyEndSteer.tail, '整轮单段正文回复超过十五个字符。', '保留单段正文 tail 校验,防假阳性提前清本地副本');
+    assert.equal(
+      isRoundTailLanded({ persisted: [curUser, { type: 'turn', text: ['旧的半成品'] }], ...onlyEndSteer, attempt: 0 }),
+      false,
+      '末段正文尚未落盘时必须返回 false',
+    );
   }
 }
 

@@ -6230,7 +6230,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const uuid = promote ? r.body?.uuid : r.item?.delivery?.uuid;
       onQueueDelivered(queueKey, item, { uuid, body: r.body });
       if (uuid && paneStillOn(queueKey)) {
-        steerAnchorRef.current[uuid] = streamingBlocksRef.current.length;
+        steerAnchorRef.current[uuid.toLowerCase()] = streamingBlocksRef.current.length;
         rememberSteerCache(uuid, {
           steerId: uuid,
           text: item.text,
@@ -6245,7 +6245,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     else if (r.outcome === 'local' && !promote) showQueueNotice(queueKey, QUEUE_NOTICE.steerNoTurn);
     else if (r.outcome === 'started') showQueueNotice(queueKey, QUEUE_NOTICE.started);
     else if (r.outcome === 'restore') showQueueNotice(queueKey, QUEUE_NOTICE.promoteRejected);
-  }, [paneStillOn, getLocalSession, onQueueDelivered, showQueueNotice, autoMoveToBackground]);
+  }, [paneStillOn, getLocalSession, onQueueDelivered, rememberSteerCache, showQueueNotice, autoMoveToBackground]);
   // r223(接口 3.9.2):交付器的窗格侧上下文。页面认为有在跑的回合 = 本窗格还在这个会话上,且流已拿到进程号(连接中的窗口服务端
   // 还没有在跑的回合)或后台进程在跑;状态库另认「排队回合在跑」。交付被回 no-active-turn / internal-turn → 条目已转回本地待发,
   // 这一轮(同一条流、同一个后台进程)里不再交付,免得反复请求;no-active-turn 另清掉回合标记并立即按现有排空检查一次。
@@ -9257,6 +9257,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           steerIds: [
             ...streamAbsorbedSteers.map((it) => it?.steerId),
             ...liveSteerItemsRef.current.map((it) => it?.steerId),
+            ...(paneStillOn(sessionQueueKey, streamSid) ? renderLiveSteerItemsRef.current.map((it) => it?.steerId) : []),
           ],
           steerAnchors: steerAnchorRef.current,
         });
@@ -9962,8 +9963,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (matched) useStore.getState().removeFromQueueById(sessionQueueKey, queueId);
     return { matched, current, refreshed };
   }, [fetchMessagesForTab, getLocalSession, getLocalMessages, sessionQueueKey, tabIndex]);
-  // r308:渲染期同步缓存当前会话队列中全部已交付条目(含 sending/withdrawing/queued/steering 及其 delivery.prev),
+  // r308:渲染期先按会话键变化同步清旧会话缓存(避免切会话后 Render 先写新会话、Commit 后 useEffect 再清空的倒挂),
+  // 再同步缓存当前会话队列中全部已交付条目(含 sending/withdrawing/queued/steering 及其 delivery.prev),
   // 确保 WS queue-lifecycle(started, absorbed) 快于 HTTP 返回或 useEffect 到达时仍能 100% 命中原文与附件。
+  const steerCacheKeyRef = useRef(sessionQueueKey);
+  if (steerCacheKeyRef.current !== sessionQueueKey) {
+    steerCacheKeyRef.current = sessionQueueKey;
+    steerItemCacheRef.current.clear();
+  }
   for (const m of messageQueue) {
     if (!isDelivered(m)) continue;
     const ids = [m.delivery.uuid, ...(Array.isArray(m.delivery.prev) ? m.delivery.prev : [])];
@@ -10010,10 +10017,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 渲染走原来的单气泡路径(零结构变化)。
   const liveSteerSegments = useMemo(() => {
     if (!renderLiveSteerItems.length) return null;
+    const anchors = steerAnchorRef.current;
     const cuts = renderLiveSteerItems
       .map((item) => {
-        const anchor = steerAnchorRef.current[item.steerId]
-          ?? steerAnchorRef.current[String(item.steerId || '').toLowerCase()];
+        const sid = typeof item.steerId === 'string' ? item.steerId : '';
+        const lower = sid.toLowerCase();
+        const anchor = sid
+          ? (Object.hasOwn(anchors, sid) ? anchors[sid] : (Object.hasOwn(anchors, lower) ? anchors[lower] : undefined))
+          : undefined;
         return { item, at: Math.min(Number.isInteger(anchor) ? anchor : streamingBlocks.length, streamingBlocks.length) };
       })
       .sort((a, b) => a.at - b.at);
@@ -10153,7 +10164,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamToolResultIds(EMPTY_ARRAY);
         setStreamingBlocks([]);
         setAbsorbedSteers(EMPTY_ARRAY);
-        steerItemCacheRef.current.clear();
         // R13:上一条流的连接状态/运行身份都属于刚切走的那个 owner,不能挂在新会话上。
         setStreamConnNotice(null);
         setStreamRunId(null);
@@ -10913,7 +10923,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 本地暂存气泡,做法同回退菜单(truncateUi)。只按 messageUuid 相等定位,没有相等的就不动。
       dropUserStash(rbKey);
       dropStashedLocalNotices(rbKey); // r246:同上,暂存的本地提示一并作废
-      setAbsorbedSteers(EMPTY_ARRAY);
+      if (paneStillOn(rbKey)) setAbsorbedSteers(EMPTY_ARRAY);
       setChatMessages((prev) => {
         const at = prev.findIndex((m) => m.messageUuid === messageUuid);
         return at === -1 ? prev : prev.filter((m, i) => i < at || m.type === 'btw');
@@ -11129,7 +11139,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamToolResultIds(EMPTY_ARRAY);
         setStreamingBlocks([]);
         setAbsorbedSteers(EMPTY_ARRAY);
-        steerItemCacheRef.current.clear();
         setStreamHistCutoff(null); // BF-1:同上,截断随中止的流作废
         try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
 

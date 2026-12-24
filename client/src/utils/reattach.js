@@ -414,11 +414,13 @@ export function computeRoundTailCheck({ orderedBlocks = [], accumulatedText = ''
   if (anchors && Array.isArray(steerIds)) {
     for (const rawId of steerIds) {
       if (typeof rawId !== 'string' || !rawId) continue;
-      const a = anchors[rawId] ?? anchors[rawId.toLowerCase()];
-      if (Number.isInteger(a) && a >= 0) {
-        const clamped = Math.min(a, blocks.length);
-        if (clamped > lastCutAt) lastCutAt = clamped;
-      }
+      const lower = rawId.toLowerCase();
+      const a = Object.hasOwn(anchors, rawId)
+        ? anchors[rawId]
+        : (Object.hasOwn(anchors, lower) ? anchors[lower] : undefined);
+      // 仅采纳后面确有后续产出块的合法切口:末段流式期点未吸收并入时 a === blocks.length,
+      // 绝不能把它当成切口把 tailBlocks 切空(否则 roundLanded 会提前假阳性丢掉未落盘末段正文)。
+      if (Number.isInteger(a) && a > lastCutAt && a < blocks.length) lastCutAt = a;
     }
   }
   const tailBlocks = blocks.slice(lastCutAt);
