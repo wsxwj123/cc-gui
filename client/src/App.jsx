@@ -272,7 +272,7 @@ import { modelFallbackNoticeOf } from './utils/modelFallback.js';
 import { ModelFallbackNotice } from './components/ModelFallbackNotice.jsx';
 import { isChatStartTimeoutResponse, isChatStartTimeoutEvent, makeChatStartTimeoutNotice, appendChatStartTimeoutNotice } from './utils/chatStartTimeout.js';
 import { notifyWaiting } from './utils/desktopNotify.js';
-import { BG_BANNER_DELAY_MS, backgroundTurnKey, dropStreamSnapshot, hasOtherActivePaneStream, histSig, isCurrentStreamTurn, isStoppedSegment, nextAttachTry, nextReattachGuard, putStreamSnapshot, registerActivePaneStream, resolveStreamHistCutoff, shouldRefreshHist, shouldUpgradeReattachOnReplayComplete, shouldYieldOrphanSend, subscribeActivePaneStreams, takeStreamSnapshot } from './utils/reattach.js';
+import { BG_BANNER_DELAY_MS, backgroundTurnKey, dropStreamSnapshot, extractCutoffSteeredItems, hasOtherActivePaneStream, histSig, isCurrentStreamTurn, isStoppedSegment, mergeLiveSteerItems, nextAttachTry, nextReattachGuard, putStreamSnapshot, registerActivePaneStream, resolveStreamHistCutoff, shouldRefreshHist, shouldUpgradeReattachOnReplayComplete, shouldYieldOrphanSend, subscribeActivePaneStreams, takeStreamSnapshot } from './utils/reattach.js';
 import { dropStashedUserBubble, dropUserStash, migrateUserStash, pickStashableUserBubbles, stashUserBubbles, takePendingUserBubbles } from './utils/localUserStash.js';
 import { addRetained, applyRetained, cutTsOf, dropRetained, dropRetainedSince, listRetainedFor, makeRetainedEntry, migrateRetained, removeRetained, retainKindOf, retainedVersion, subscribeRetained } from './utils/retainedCopies.js';
 import { dropStaleUserEchoes } from './utils/userEcho.js';
@@ -4842,6 +4842,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const [rollbackBusyRef] = useState(createRollbackBusyRef); // r196:写 .current 时同步后台排空读的回退令牌
   // 引导消息的流式切口必须在所有发送入口之前声明：队列按钮与 Cmd/Ctrl+Enter 共用。
   const steerAnchorRef = useRef({});
+  // r308:本回合已被命令行在工具边界吸收(queue-lifecycle started/absorbed)出队、
+  // 但回合仍在直播中的并入消息;随直播快照存/取,切会话与回合收尾清空。
+  // steerItemCacheRef 按小写 steerId 缓存条目原文与附件,供 WS 推送到达时即时接力。
+  const [absorbedSteers, setAbsorbedSteers] = useState(EMPTY_ARRAY);
+  const absorbedSteersRef = useRef(EMPTY_ARRAY);
+  absorbedSteersRef.current = absorbedSteers;
+  const steerItemCacheRef = useRef(new Map());
   const streamingBlocksRef = useRef(EMPTY_ARRAY);
   useEffect(() => { streamingBlocksRef.current = streamingBlocks; }, [streamingBlocks]);
   // H 转后台:用户主动把前台回合转后台(只断本端 SSE,进程照跑)。被 abort 的
@@ -5080,7 +5087,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (cut.afterLastUser) {
       let lastUserIdx = -1;
       for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i]?.type === 'user') { lastUserIdx = i; break; }
+        if (messages[i]?.type === 'user' && !messages[i]?.steered) { lastUserIdx = i; break; }
       }
       // 没有用户消息 / 用户消息就是末条(回合内容还没落盘)→ 无需截断。
       if (lastUserIdx === -1 || lastUserIdx === messages.length - 1) return messages;
@@ -5096,11 +5103,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     //   · R37 真断线:对账把本地气泡清掉(它已被历史接管),此后历史必须顶上 —— 原来的
     //     无条件截断让它跟着一起消失(实测缺席 17.6s,直到回合结束才以真实 uuid 回来)。
     // 有本地孪生就维持隐藏,不双显(否则种回时本地气泡+历史回显画成两条)。
-    // 只对 type==='user' 开:turn 的流式正文根本不是本地气泡画的(streamingBlocks 独立渲染),
-    // 放开会把 jsonl 里的半成品 turn 放出来和流式气泡双画(BF-1 修的正是这个)。
+    // 只对非并入的主提问(type==='user' && !m.steered)开:
+    //   · turn 的流式正文根本不是本地气泡画的(streamingBlocks 独立渲染),放开会把 jsonl 里的
+    //     半成品 turn 放出来和流式气泡双画(BF-1 修的正是这个);
+    //   · r308:回合中途并入消息(m.steered)存在 messageQueue 而非 visibleChat,localUserTexts
+    //     查不到它;若放行穿透进上方历史,persistedSteerIds 会立刻命中它并把它从下方
+    //     liveSteerSegments 切流里移除,导致已并入气泡倒挂堆在正在直播的回复上方。排除
+    //     !m.steered 后,本回合并入消息直播期间由下方 liveSteerSegments 按切口渲染,回合结束
+    //     streamHistCutoff 清空后再由 session-reader 落盘切段历史统一接管;历史旧轮次
+    //     (timestamp < cut.sinceTs)的并入消息走前一条保留,不受影响。
     const localUserTexts = new Set(visibleChat.filter((m) => m?.type === 'user').map(msgTextOf));
     const next = messages.filter((m) => !m?.timestamp || Date.parse(m.timestamp) < cut.sinceTs
-      || (m.type === 'user' && !localUserTexts.has(msgTextOf(m))));
+      || (!m.steered && m.type === 'user' && !localUserTexts.has(msgTextOf(m))));
     return next.length === messages.length ? messages : next;
   }, [messages, streamHistCutoff, streamOwnerKey, sessionQueueKey, visibleChat]);
 
@@ -6206,7 +6220,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (r.outcome === 'steering') {
       const uuid = promote ? r.body?.uuid : r.item?.delivery?.uuid;
       onQueueDelivered(queueKey, item, { uuid, body: r.body });
-      if (uuid && paneStillOn(queueKey)) steerAnchorRef.current[uuid] = streamingBlocksRef.current.length;
+      if (uuid && paneStillOn(queueKey)) {
+        steerAnchorRef.current[uuid] = streamingBlocksRef.current.length;
+        steerItemCacheRef.current.set(uuid.toLowerCase(), {
+          steerId: uuid,
+          text: item.text,
+          steeredAt: Date.now(),
+          ...(item.opts ? { opts: item.opts } : {}),
+        });
+      }
       void autoMoveToBackground(queueKey);
       return;
     }
@@ -6523,6 +6545,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // ⚡引导的流式切口(锚点表)也随快照回来:关窗格会卸载组件、锚点丢,不带就只能回落
     // "切在末尾",引导气泡位置偏(内容不丢)。合并而不是覆盖:别动本会话其他回合的锚点。
     if (seed?.steerAnchors) steerAnchorRef.current = { ...steerAnchorRef.current, ...seed.steerAnchors };
+    setAbsorbedSteers(Array.isArray(seed?.absorbedSteers) && seed.absorbedSteers.length ? seed.absorbedSteers : EMPTY_ARRAY);
     setLiveStatus(null);
     setAuditChecking([]); // r151a:新回合开始,上一回合残留的「正在审核」作废
     // 输入预测(A):新回合开始,上一回合的建议作废(reattach 是同一回合的续播,不清)。
@@ -9190,8 +9213,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // 所以除了 count,还要求持久化末轮文本包含我们流式输出的结尾(tail),确认整轮
         // (含尾部)落盘后再清。等待足够久后(尾部可能因 provider 文本规整化对不上)回退
         // 到纯 count 判定,避免极端情况下本地副本永不清除导致重复渲染。
-        // 重复 prompt 仍安全:count 必须先增长,tail 取本轮流式文本结尾,不会误匹配旧轮。
-        const tail = (accumulatedText || '').replace(/\s+/g, ' ').trim().slice(-50);
+        // 重复 prompt 仍安全:count 必须先增长,tail 取本轮末段非空正文块结尾(而非跨块拼接的
+        // accumulatedText:跨块拼接少了 lastTurn.text.join(' ') 的块间空格,且回合中途并入
+        // 折叠切段后还会跨过前一段回合,导致 ptext.includes(tail) 假阴性空等 9 次 ~1.8s)。
+        const lastTextBlock = accumulatedText
+          ? [...orderedBlocks].reverse().find((b) => b?.type === 'text' && typeof b.content === 'string' && b.content.trim())
+          : null;
+        const tail = (lastTextBlock ? lastTextBlock.content : (accumulatedText || '')).replace(/\s+/g, ' ').trim().slice(-50);
         const roundLanded = (persisted, attempt) => {
           // reattach 豁免计数检查(调研根因①):reattach 的 turnsBefore 基准会被污染——
           // 切回时历史重拉已把在途回合计入(或残留上一会话的列表),持久化计数永远
@@ -9347,6 +9375,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           orderedBlocks,
           blockIndexMap: blocksMirror ? { ...blocksMirror } : null,
           steerAnchors: { ...steerAnchorRef.current },
+          absorbedSteers: absorbedSteersRef.current.length ? [...absorbedSteersRef.current] : [],
           // 本流用的历史截断口径(普通发送=本次起流时刻;种回=一路继承的原始起流时刻)。
           // 它必须跟着快照走:种回时用 afterLastUser 之类的替代口径会切错位置(⚡引导折叠)。
           cutoff: seed?.cutoff || { sinceTs: turnStreamStart, keepUser: true },
@@ -9360,6 +9389,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamHistCutoff(null);
         setReattachStream(false);
       }
+      if (isCurrentTurn()) setAbsorbedSteers(EMPTY_ARRAY);
       // Background refresh of sidebar session list. `silent:true` means the
       // global loading flag is NOT toggled, so SessionDetail doesn't swap to
       // a loading screen and wipe out the user's scroll position.
@@ -9907,14 +9937,54 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     [messageQueue, persistedSteerIds]);
   // r217(接口 3.2):停回合的 withdrawUuids 要带上这类并入气泡的并入编号;回退各入口在调用时读最新的一份。
   const liveSteerItemsRef = useRef([]);
-  useEffect(() => { liveSteerItemsRef.current = liveSteerItems; }, [liveSteerItems]);
+  useEffect(() => {
+    liveSteerItemsRef.current = liveSteerItems;
+    for (const item of liveSteerItems) {
+      if (typeof item?.steerId === 'string' && item.steerId) {
+        steerItemCacheRef.current.set(item.steerId.toLowerCase(), item);
+      }
+    }
+  }, [liveSteerItems]);
+  // r308:命令行在工具边界吸收并入消息时,store 按 r223 契约立即将其从 messageQueue 移除;
+  // 本回合仍在直播期间,把已吸收条目接力到 absorbedSteers,防未重拉历史或切回重拉未返回前消失。
+  useEffect(() => {
+    const onLifecycle = (e) => {
+      const ev = e?.detail || {};
+      if (ev.sessionId !== sessionQueueKey || ev.state !== 'started' || ev.kind !== 'absorbed' || typeof ev.uuid !== 'string' || !ev.uuid) return;
+      const key = ev.uuid.toLowerCase();
+      const cached = steerItemCacheRef.current.get(key)
+        || liveSteerItemsRef.current.find((it) => String(it?.steerId || '').toLowerCase() === key);
+      if (!cached) return;
+      setAbsorbedSteers((prev) => (prev.some((it) => String(it?.steerId || '').toLowerCase() === key) ? prev : [...prev, cached]));
+    };
+    window.addEventListener('cgui:queue-lifecycle', onLifecycle);
+    return () => window.removeEventListener('cgui:queue-lifecycle', onLifecycle);
+  }, [sessionQueueKey]);
+  // r308:直播截断期间从 messages 抽出被 visibleMessages 截断的本回合已落盘 steered 消息,
+  // 与本回合已吸收记忆(absorbedSteers)及待吸收队列(liveSteerItems)去重合并后交给下方切流渲染;
+  // 回退用的 liveSteerItemsRef 保持只含队列中未开始处理的条目,不把已吸收条目误放进 withdrawUuids。
+  const cutoffSteeredItems = useMemo(() => {
+    if (!streamHistCutoff || streamOwnerKey !== sessionQueueKey) return EMPTY_ARRAY;
+    const items = extractCutoffSteeredItems(messages, streamHistCutoff);
+    return items.length ? items : EMPTY_ARRAY;
+  }, [messages, streamHistCutoff, streamOwnerKey, sessionQueueKey]);
+  const renderLiveSteerItems = useMemo(
+    () => mergeLiveSteerItems({
+      cutoffSteered: cutoffSteeredItems,
+      absorbedSteers: streamOwnerKey === sessionQueueKey ? absorbedSteers : EMPTY_ARRAY,
+      queueSteers: liveSteerItems,
+      persistedSteerIds,
+    }),
+    [cutoffSteeredItems, absorbedSteers, streamOwnerKey, sessionQueueKey, liveSteerItems, persistedSteerIds],
+  );
   // 把流式块按切口切段:[段1, 引导气泡, 段2, …]。没有待画的引导条目时返回 null,
   // 渲染走原来的单气泡路径(零结构变化)。
   const liveSteerSegments = useMemo(() => {
-    if (!liveSteerItems.length) return null;
-    const cuts = liveSteerItems
+    if (!renderLiveSteerItems.length) return null;
+    const cuts = renderLiveSteerItems
       .map((item) => {
-        const anchor = steerAnchorRef.current[item.steerId];
+        const anchor = steerAnchorRef.current[item.steerId]
+          ?? steerAnchorRef.current[String(item.steerId || '').toLowerCase()];
         return { item, at: Math.min(Number.isInteger(anchor) ? anchor : streamingBlocks.length, streamingBlocks.length) };
       })
       .sort((a, b) => a.at - b.at);
@@ -9927,7 +9997,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     }
     segs.push({ blocks: streamingBlocks.slice(from), steer: null });
     return segs;
-  }, [liveSteerItems, streamingBlocks]);
+  }, [renderLiveSteerItems, streamingBlocks]);
   // 条带:⚡并入切段时整轮被渲成 N 个 TurnBubble,头行只画在首段 —— 而摘要的 M/尾句
   // 若只按首段自己的 blocks 算,切口在途时这张摘要是残的(少算后面几段的过程块)。
   // 所以按**整轮**算好,经 StripRoundContext 注入首段(见下面 .map 里的 Provider)。
@@ -10053,6 +10123,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamingToolCalls([]);
         setStreamToolResultIds(EMPTY_ARRAY);
         setStreamingBlocks([]);
+        setAbsorbedSteers(EMPTY_ARRAY);
         // R13:上一条流的连接状态/运行身份都属于刚切走的那个 owner,不能挂在新会话上。
         setStreamConnNotice(null);
         setStreamRunId(null);
@@ -11025,6 +11096,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamingToolCalls([]);
         setStreamToolResultIds(EMPTY_ARRAY);
         setStreamingBlocks([]);
+        setAbsorbedSteers(EMPTY_ARRAY);
         setStreamHistCutoff(null); // BF-1:同上,截断随中止的流作废
         try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
 
@@ -11301,10 +11373,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const reattachEntries = useMemo(() => {
     if (!(liveVisible && isStreaming && reattachStream)) return null;
     const shownLocal = renderChat.filter((m) => m.type !== 'btw' && !peerPlacement.placed.has(m.uuid) && !peerMerge.taken?.has(m.uuid));
-    const shownSteer = liveTurnVisible ? [] : liveSteerItems.map((item) => ({ type: 'user', uuid: item.steerId }));
+    const shownSteer = liveTurnVisible ? [] : renderLiveSteerItems.map((item) => ({ type: 'user', uuid: item.steerId }));
     const shownTail = reattachTailShown ? [{ type: REATTACH_TAIL_ENTRY_TYPE, uuid: 'reattach-tail' }] : [];
     return [...peerPlacement.list, ...shownLocal, ...shownSteer, ...shownTail];
-  }, [liveVisible, isStreaming, reattachStream, renderChat, peerPlacement, peerMerge, liveTurnVisible, liveSteerItems, reattachTailShown]);
+  }, [liveVisible, isStreaming, reattachStream, renderChat, peerPlacement, peerMerge, liveTurnVisible, renderLiveSteerItems, reattachTailShown]);
   const reattachHostUuid = useMemo(() => (
     reattachEntries
       ? pickReattachHostTurn(reattachEntries, {
@@ -12492,7 +12564,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               {/* 兜底:流式气泡此刻没在画(后台态 / 切回重放 / 首字还没到)时,并入的消息
                   也必须看得见 —— chip 区已经不再显示它,这里不画就等于用户说的话凭空消失。
                   画在流末;回合收尾后由 jsonl 给出真实位置(persisted 去重接管)。 */}
-              {!liveTurnVisible && liveSteerItems.map(renderSteerBubble)}
+              {!liveTurnVisible && renderLiveSteerItems.map(renderSteerBubble)}
               {/* r191:无快照重接的尾巴 —— 正在跑的那一轮接着往下写的正文 / 思考,画在底部状态行之上 */}
               {!liveTurnVisible && reattachTailView}
               {/* Connecting 占位:仅在「没有任何可见内容」时显示(空占位 block 不算)。
