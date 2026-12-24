@@ -960,7 +960,7 @@ function UsageDisplay({ message, hideCost = false }) {
 // making the whole UI (provider & model menus included) feel laggy. `turn` comes
 // from the persisted `messages` array which is referentially stable while a NEW
 // turn streams into separate state, so memo lets the old turns skip re-render.
-function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hiddenSendNotices = null, hideCost = false, isLiveTurn = false }) {
+function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hiddenSendNotices = null, isLiveTurn = false, hideCost = false }) {
   const [showThinking, setShowThinking] = useState(false);
   const chatMode = useStore((s) => s.chatMode);
   const [chatExpanded, setChatExpanded] = useState(false);

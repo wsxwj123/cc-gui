@@ -150,7 +150,7 @@ function InterruptNotice() {
 // r244d:hideCost —— 子代理页面传 true,回合用量行只显示 token 与命中率、不显示金额(金额只在任务卡上);主会话不传,页面不变。
 // r307:liveActiveUuid —— 重接时当前正在运行的助手回合 uuid(含聊天模式/末段正文/停止中/压缩中/带尾巴场景),
 // 透传给对应 TurnBubble 的 isLiveTurn,用于隐藏未完成回合的中间态用量与重做按钮。
-export const MessageList = React.memo(function MessageList({ messages, onRetryTurn, onRetryTool, onRollback, onFork, retryActiveUuid, hiddenSendIds = null, liveHostUuid = null, liveHostValue = null, liveActiveUuid = null, hideCost = false }) {
+export const MessageList = React.memo(function MessageList({ messages, onRetryTurn, onRetryTool, onRollback, onFork, retryActiveUuid, hiddenSendIds = null, liveActiveUuid = null, liveHostUuid = null, liveHostValue = null, hideCost = false }) {
   // BK-6:此前每行内联 `(toolCall) => onRetryTool(msg, toolCall)` 每次渲染新建箭头
   // 函数 → TurnBubble(自身 React.memo)的 onRetryTool prop 身份每次变 → memo 失效,
   // retryActiveUuid 一变(进/出"重做"态)就整表 2万节点重渲。改为按 msg.uuid 记忆化:
