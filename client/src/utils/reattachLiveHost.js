@@ -35,26 +35,21 @@ function hasPendingToolCall(turn) {
   return false;
 }
 
-/**
- * @param {Array<object>} entries 页面上按显示顺序排好的条目(历史 + 本地 + 画在它们之后的兜底并入气泡与尾巴),
- *   每条有 type / uuid
- * @param {{streamToolIds?: string[], stopping?: boolean, compacting?: boolean, chatMode?: boolean}} o
- *   streamToolIds:重新接上的流里已经见过的工具调用 id。
- *     有:回合至少要含其中一个才算这条流的那一轮;
- *     没有:回合里必须还有没返回的工具调用才算(已正常结束的回合不会留下没返回的工具调用),否则 null
- * @returns {string|null} 承载实时状态行的历史回合 uuid;null = 不承载
- */
-export function pickReattachHostTurn(entries, { streamToolIds = [], stopping = false, compacting = false, chatMode = false } = {}) {
+function findReattachTurn(entries, { streamToolIds = [], allowTail = false } = {}) {
   const list = Array.isArray(entries) ? entries : [];
   // ① 最后一个助手回合;它之后若出现了一轮的起点 = 这一轮还没有助手内容写进会话文件
-  //   (兜底画出的「已并入」气泡是用户消息条目,也落在这一条);它之后若出现尾巴条目 = 这一轮还有一段画在它下面,
-  //   实时行要画在那一段之后(底部独立状态行),不能由它的头行承载。
+  //   (兜底画出的「已并入」气泡是用户消息条目,也落在这一条);它之后若出现尾巴条目:
+  //   allowTail=false 时实时行要画在尾巴之后(底部独立状态行),不能由它的头行承载,返回 null;
+  //   allowTail=true 时(r307)跳过挂在它下面的尾巴条目,继续定位它上面正在跑的那个历史回合。
   let at = -1;
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const type = list[i]?.type;
     if (type === 'turn') { at = i; break; }
     if (ROUND_START_TYPES.has(type)) return null;
-    if (type === REATTACH_TAIL_ENTRY_TYPE) return null;
+    if (type === REATTACH_TAIL_ENTRY_TYPE) {
+      if (allowTail) continue;
+      return null;
+    }
   }
   if (at < 0) return null;
   const turn = list[at];
@@ -76,7 +71,36 @@ export function pickReattachHostTurn(entries, { streamToolIds = [], stopping = f
   } else if (!hasPendingToolCall(turn)) {
     return null;
   }
+  return turn;
+}
+
+/**
+ * @param {Array<object>} entries 页面上按显示顺序排好的条目(历史 + 本地 + 画在它们之后的兜底并入气泡与尾巴),
+ *   每条有 type / uuid
+ * @param {{streamToolIds?: string[], stopping?: boolean, compacting?: boolean, chatMode?: boolean}} o
+ *   streamToolIds:重新接上的流里已经见过的工具调用 id。
+ *     有:回合至少要含其中一个才算这条流的那一轮;
+ *     没有:回合里必须还有没返回的工具调用才算(已正常结束的回合不会留下没返回的工具调用),否则 null
+ * @returns {string|null} 承载实时状态行的历史回合 uuid;null = 不承载
+ */
+export function pickReattachHostTurn(entries, { streamToolIds = [], stopping = false, compacting = false, chatMode = false } = {}) {
+  const turn = findReattachTurn(entries, { streamToolIds, allowTail: false });
+  if (!turn) return null;
   // ④ 最后一段是工具组、阶段是工具或思考:与正常对话同一个判定
   if (!isLiveLineHostedByGroup({ blocks: turn.blocks || [], stopping, compacting, chatMode })) return null;
   return turn.uuid;
+}
+
+/**
+ * r307:重接时定位当前正在运行的历史/本地助手回合 uuid(用于隐藏未完成回合的中间态用量与重做按钮)。
+ * 与 pickReattachHostTurn 共用 ①②③ 步归属与边界守卫,但跳过末尾 REATTACH_TAIL_ENTRY_TYPE 尾巴条目,
+ * 且不做第 ④ 步 isLiveLineHostedByGroup 判定,以覆盖聊天模式、末段正文、停止中、压缩中及带尾巴的运行态。
+ *
+ * @param {Array<object>} entries 页面上按显示顺序排好的条目
+ * @param {{streamToolIds?: string[]}} o
+ * @returns {string|null} 当前正在运行的历史回合 uuid;null = 无法确认或不在运行态
+ */
+export function pickReattachActiveTurn(entries, { streamToolIds = [] } = {}) {
+  const turn = findReattachTurn(entries, { streamToolIds, allowTail: true });
+  return turn ? turn.uuid : null;
 }

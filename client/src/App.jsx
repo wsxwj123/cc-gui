@@ -122,7 +122,7 @@ import { STORAGE_KEY_CHAT_CONTENT_WIDTH, readChatContentWidth, applyChatContentW
 import { LoadingMark } from './components/LoadingBits.jsx';
 import { LiveStatusLine } from './components/LiveStatusLine.jsx';
 import { liveStatusLabel, isLiveLineHostedByGroup } from './utils/liveStatus.js';
-import { pickReattachHostTurn, REATTACH_TAIL_ENTRY_TYPE } from './utils/reattachLiveHost.js';
+import { pickReattachHostTurn, pickReattachActiveTurn, REATTACH_TAIL_ENTRY_TYPE } from './utils/reattachLiveHost.js';
 import { DEFAULT_LOADING_STYLE, DEFAULT_LOADING_SPEED } from './utils/loadingPrefs.js';
 import { ORBIT_VARIANTS, RANDOM_POOL } from './utils/orbitVariants.js';
 import { ErrorBoundary } from './components/ErrorBoundary.jsx';
@@ -4677,6 +4677,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 或后台进程那条分支的停止请求回话(无本地流可等)。
   const [stopping, setStopping] = useState(false);
   const [streamingToolCalls, setStreamingToolCalls] = useState([]);
+  // r307:本流期间见过的 tool_result 的 tool_use_id 列表(仅在新增未见过的 id 时更新)。
+  // 刚重连时若某个工具恰好返回 tool_result、模型进入思考空窗,streamingToolCalls 尚未包含该工具 id,
+  // 靠此列表维持归属核对不丢失,避免未完成回合闪现中间态用量与重做按钮。
+  const [streamToolResultIds, setStreamToolResultIds] = useState(EMPTY_ARRAY);
   // 直播补齐(2026-09-13):子代理完成时服务端随事件推来的金额条目(SSE 的 subagent_usage
   // 分支与 WS 兜底各自 push 进 store)。拼成本回合的 subUsage 形状喂给直播回合字面量 —— 直播
   // 回合是本地副本,'uuid' 以 streaming/chat- 开头,历史上永远拿不到 subUsage,于是卡片
@@ -6510,6 +6514,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     setStreamingText(seed?.text || '');
     setStreamingThinking(seed?.thinking || '');
     setStreamingToolCalls(seed?.toolCalls || []);
+    setStreamToolResultIds(EMPTY_ARRAY);
     setStreamingBlocks(seed?.orderedBlocks || []);
     // r65:本流产出信号复位(reattach 与首发都从"尚未见产出"起算)。
     // r68:有快照 = 已有产出,直接置位(防"种回后又被接管/三振退回无快照 reattach"时状态位不一致)。
@@ -6717,6 +6722,17 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       scDirty |= flags; commitStream.schedule();
     };
     const resetStreamCommit = () => { scDirty = 0; commitStream.cancel(); };
+    // r307:追踪本流期间见过的 tool_result 的 tool_use_id,仅新增时低频同步到 state。
+    const seenToolResultIds = new Set();
+    const recordToolResultId = (id) => {
+      if (!id || seenToolResultIds.has(id) || !isCurrentTurn()) return;
+      seenToolResultIds.add(id);
+      setStreamToolResultIds(Array.from(seenToolResultIds));
+    };
+    const clearSeenToolResultIds = () => {
+      if (seenToolResultIds.size > 0) seenToolResultIds.clear();
+      if (isCurrentTurn()) setStreamToolResultIds(EMPTY_ARRAY);
+    };
     // 供 handleStop(点击即时反馈)与 detachStream(卸载/切会话)按 ref 调用(不进闭包依赖)。
     streamCommitFlushRef.current = () => commitStream.flush();
     streamCommitCancelRef.current = resetStreamCommit;
@@ -7318,6 +7334,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               setStreamHistCutoff(null);
               histFreshRef.current = { at: Date.now(), sig: null }; // 状态行的"上次更新"基准
             }
+            clearSeenToolResultIds();
             // r191:回放不完整 —— 累积到的正文可能中段少字、甚至把后一段的增量接到前一段上,不画尾巴(有没有快照都关)
             tailLive = false;
             setReattachTail((t) => (t && t.tok === tailToken ? null : t));
@@ -8296,6 +8313,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 }]);
               }
               if (block.type === 'tool_result') {
+                if (block.tool_use_id) recordToolResultId(block.tool_use_id);
                 // r151a:该工具的结果到了,「正在审核」随之收起(没等到 done 的情形)。
                 if (block.tool_use_id) setAuditChecking((prev) => (prev.some((x) => x.id === block.tool_use_id) ? prev.filter((x) => x.id !== block.tool_use_id) : prev));
                 // CG-2 兜底:本回合先委派了子代理 → SDK 的 canUseTool 通道被打穿 → 之后的
@@ -8725,6 +8743,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             accumulatedText = ''; accumulatedThinking = ''; currentToolCalls = []; orderedBlocks = [];
             for (const k of Object.keys(blocks)) delete blocks[k];
             setStreamingText(''); setStreamingThinking(''); setStreamingToolCalls([]); setStreamingBlocks([]);
+            clearSeenToolResultIds();
             resetStreamCommit();       // 同上:截断后不允许挂起帧把旧内容提交回来
             setReattachStream(true);   // 直播气泡退役:内容一律由历史(唯一来源)画
             setStreamHistCutoff(null); // 截断口径作废:历史是唯一展示来源
@@ -9121,6 +9140,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamingText((prev) => (teardownMine() ? '' : prev));
         setStreamingThinking((prev) => (teardownMine() ? '' : prev));
         setStreamingToolCalls((prev) => (teardownMine() ? [] : prev));
+        setStreamToolResultIds((prev) => (teardownMine() ? EMPTY_ARRAY : prev));
         setStreamingBlocks((prev) => (teardownMine() ? [] : prev));
       });
       // r119:流式状态已清空 → 丢掉挂起的那一帧,否则它会把刚清掉的内容(或旧回合的残影)
@@ -10031,6 +10051,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamingText('');
         setStreamingThinking('');
         setStreamingToolCalls([]);
+        setStreamToolResultIds(EMPTY_ARRAY);
         setStreamingBlocks([]);
         // R13:上一条流的连接状态/运行身份都属于刚切走的那个 owner,不能挂在新会话上。
         setStreamConnNotice(null);
@@ -10579,6 +10600,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     setStreamingText('');
     setStreamingThinking('');
     setStreamingToolCalls([]);
+    setStreamToolResultIds(EMPTY_ARRAY);
     setStreamingBlocks([]);
     setStreamHistCutoff(null); // BF-1:流已中止,截断随之作废(重发会设新的)
 
@@ -11001,6 +11023,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setStreamingText('');
         setStreamingThinking('');
         setStreamingToolCalls([]);
+        setStreamToolResultIds(EMPTY_ARRAY);
         setStreamingBlocks([]);
         setStreamHistCutoff(null); // BF-1:同上,截断随中止的流作废
         try { await fetchMessagesForTab(sel.sessionId, projectHash, { silent: true }); } catch {}
@@ -11268,16 +11291,35 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 判定遇到它们返回 null,实时行退回底部独立状态行(画在两者之后),不再挂在它们上面那个历史回合的头行上、落到页面中间。
   // 尾巴元素每个流式片段都换身份,依赖里只放「尾巴画没画」的布尔值,免得这个记忆化每帧重算。
   const reattachTailShown = !liveTurnVisible && reattachTailView != null;
-  const reattachHostUuid = useMemo(() => {
+  const reattachStreamToolIds = useMemo(() => {
+    if (!(liveVisible && isStreaming && reattachStream)) return EMPTY_ARRAY;
+    if (!streamingToolCalls.length) return streamToolResultIds;
+    const callIds = streamingToolCalls.map((tc) => tc?.id).filter(Boolean);
+    if (!streamToolResultIds.length) return callIds;
+    return [...callIds, ...streamToolResultIds];
+  }, [liveVisible, isStreaming, reattachStream, streamingToolCalls, streamToolResultIds]);
+  const reattachEntries = useMemo(() => {
     if (!(liveVisible && isStreaming && reattachStream)) return null;
     const shownLocal = renderChat.filter((m) => m.type !== 'btw' && !peerPlacement.placed.has(m.uuid) && !peerMerge.taken?.has(m.uuid));
     const shownSteer = liveTurnVisible ? [] : liveSteerItems.map((item) => ({ type: 'user', uuid: item.steerId }));
     const shownTail = reattachTailShown ? [{ type: REATTACH_TAIL_ENTRY_TYPE, uuid: 'reattach-tail' }] : [];
-    return pickReattachHostTurn([...peerPlacement.list, ...shownLocal, ...shownSteer, ...shownTail], {
-      streamToolIds: streamingToolCalls.map((tc) => tc?.id),
-      stopping, compacting: liveCompacting, chatMode: liveChatMode,
-    });
-  }, [liveVisible, isStreaming, reattachStream, renderChat, peerPlacement, peerMerge, liveTurnVisible, liveSteerItems, reattachTailShown, streamingToolCalls, stopping, liveCompacting, liveChatMode]);
+    return [...peerPlacement.list, ...shownLocal, ...shownSteer, ...shownTail];
+  }, [liveVisible, isStreaming, reattachStream, renderChat, peerPlacement, peerMerge, liveTurnVisible, liveSteerItems, reattachTailShown]);
+  const reattachHostUuid = useMemo(() => (
+    reattachEntries
+      ? pickReattachHostTurn(reattachEntries, {
+          streamToolIds: reattachStreamToolIds,
+          stopping, compacting: liveCompacting, chatMode: liveChatMode,
+        })
+      : null
+  ), [reattachEntries, reattachStreamToolIds, stopping, liveCompacting, liveChatMode]);
+  // r307:定位当前运行中的重接回合(不限折叠头承载,含聊天模式/末段正文/停止中/压缩中/带尾巴),
+  // 供 TurnBubble 隐藏未完成回合的中间态用量与重做按钮。
+  const reattachActiveUuid = useMemo(() => (
+    reattachEntries
+      ? pickReattachActiveTurn(reattachEntries, { streamToolIds: reattachStreamToolIds })
+      : null
+  ), [reattachEntries, reattachStreamToolIds]);
   // 词取自重新接上的流(与原来底部那行同源同函数);流里还什么都没有(「连接中」)时不给词,
   // 由头行按历史里这一组的 blocks 取词 —— 历史已经证明这一轮有产出,头行写「连接中」不对。
   const reattachLabel = reattachHostUuid ? streamingLineLabel({
@@ -12378,6 +12420,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 hiddenSendIds={sendNoticeSeen.perTurn}
                 liveHostUuid={reattachHostUuid}
                 liveHostValue={reattachHostValue}
+                liveActiveUuid={reattachActiveUuid}
               />
               {historyApiErrorUi && (
                 <div key={`api-error-actions-${historyApiErrorUi.uuid || ''}`}>
@@ -12406,7 +12449,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                         {/* r186:同 MessageList —— Provider 恒在,只有重接时那一轮的回合拿到宿主值 */}
                         <LiveHostContext.Provider value={reattachHostUuid && msg.uuid === reattachHostUuid ? reattachHostValue : null}>
                           <TurnBubble turn={msg} onRetry={handleRetryTurn} onRetryTool={(toolCall) => handleRetryTool(msg, toolCall)} retryActive={retryActiveUuid === msg.uuid}
-                            hiddenSendNotices={liveSendHidden.get(msg.uuid) || null} />
+                            hiddenSendNotices={liveSendHidden.get(msg.uuid) || null} isLiveTurn={Boolean(reattachActiveUuid && msg.uuid === reattachActiveUuid)} />
                         </LiveHostContext.Provider>
                         {/* r176:动作区与历史回合共用 ApiErrorActions(三种动作的处理函数不变)。 */}
                         {(msg.errorAction || msg.errorHints) && (
