@@ -332,3 +332,137 @@ export function backgroundTurnKey(entry) {
  * 禁止直发、走入队」的职责,延迟它会开出双写窗口。
  */
 export const BG_BANNER_DELAY_MS = 2000;
+
+/**
+ * r308:直播期间(streamHistCutoff 生效)从 messages 中提取被 visibleMessages 截断掉的
+ * 「本回合已落盘并入消息(m.steered)」,供下方 liveSteerSegments 按切口渲染。
+ * 与 visibleMessages 的两条截断分支严格互补:
+ *   · afterLastUser:最后一个非 steered 的 user 之后的 steered 消息;
+ *   · sinceTs:带有效时间戳(Number.isFinite(ts))且 ts >= cut.sinceTs 的 steered 消息。
+ * 历史旧轮次(ts < cut.sinceTs)或无时间戳/非法时间戳条目留在上方历史里,绝不进这里(防双显)。
+ */
+export function extractCutoffSteeredItems(messages, cut) {
+  if (!cut || !Array.isArray(messages) || messages.length === 0) return [];
+  let slice;
+  if (cut.afterLastUser) {
+    let lastUserIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.type === 'user' && !messages[i]?.steered) { lastUserIdx = i; break; }
+    }
+    if (lastUserIdx === -1 || lastUserIdx === messages.length - 1) return [];
+    slice = messages.slice(lastUserIdx + 1).filter((m) => m?.type === 'user' && m?.steered);
+  } else {
+    slice = messages.filter((m) => {
+      if (m?.type !== 'user' || !m?.steered || !m?.timestamp) return false;
+      const ts = Date.parse(m.timestamp);
+      return Number.isFinite(ts) && ts >= cut.sinceTs;
+    });
+  }
+  return slice.map((m) => {
+    const ts = m.timestamp ? Date.parse(m.timestamp) : NaN;
+    const hasMeta = (Array.isArray(m.attachments) && m.attachments.length > 0) || m.displayText !== undefined;
+    return {
+      steerId: m.steerUuid || m.uuid,
+      text: m.text,
+      steeredAt: Number.isFinite(ts) ? ts : undefined,
+      ...(hasMeta ? { opts: { meta: { attachments: m.attachments, displayText: m.displayText } } } : {}),
+    };
+  });
+}
+
+/**
+ * r308:合并直播期间下方切流要渲染的并入消息(按 steerId 不区分大小写去重):
+ *   1. cutoffSteered:本回合已被 streamHistCutoff 从上方历史截断的已落盘 steered 消息(权威源);
+ *   2. absorbedSteers:本回合内刚收到 queue-lifecycle(started, kind:'absorbed') 出队、历史尚未重拉的本地记录;
+ *   3. queueSteers:messageQueue 中仍在等待模型吸收的 state==='steering' 条目(与回退用的 liveSteerItems 同源)。
+ * 已出现在上方可见历史(persistedSteerIds)中的条目一律跳过(绝不与历史双显)。
+ */
+export function mergeLiveSteerItems({ cutoffSteered = [], absorbedSteers = [], queueSteers = [], persistedSteerIds = null } = {}) {
+  const seen = new Map();
+  const out = [];
+  const push = (item) => {
+    const id = typeof item?.steerId === 'string' ? item.steerId : '';
+    if (!id) return;
+    const key = id.toLowerCase();
+    if (persistedSteerIds && persistedSteerIds.has(key)) return;
+    if (seen.has(key)) {
+      const idx = seen.get(key);
+      if (!out[idx].opts?.meta && item.opts?.meta) out[idx] = { ...out[idx], opts: item.opts };
+      return;
+    }
+    seen.set(key, out.length);
+    out.push(item);
+  };
+  for (const item of cutoffSteered) push(item);
+  for (const item of absorbedSteers) push(item);
+  for (const item of queueSteers) push(item);
+  return out;
+}
+
+/**
+ * r308:为 roundLanded 计算本轮末段(最后一个合法并入切口 lastCutAt 之后)的落盘校验指纹:
+ *   - 仅看 orderedBlocks.slice(lastCutAt),绝不跨并入切段拼接前段正文;
+ *   - 末段纯工具无正文时 tail = ''(避免段 2 纯工具拿段 1 正文假阴性空等);
+ *   - 末块规整正文长度 < 15 时将末段所有非空正文块以单空格拼接(对齐 lastTurn.text.join(' '))
+ *     再取末 50 字符,避开跨块缺空格与极短正文("OK")误命中前段;
+ *   - 无 orderedBlocks 的 legacy 流回落 accumulatedText。
+ */
+export function computeRoundTailCheck({ orderedBlocks = [], accumulatedText = '', steerIds = [], steerAnchors = null } = {}) {
+  const blocks = Array.isArray(orderedBlocks) ? orderedBlocks : [];
+  const anchors = steerAnchors && typeof steerAnchors === 'object' ? steerAnchors : null;
+  let lastCutAt = 0;
+  if (anchors && Array.isArray(steerIds)) {
+    for (const rawId of steerIds) {
+      if (typeof rawId !== 'string' || !rawId) continue;
+      const lower = rawId.toLowerCase();
+      const a = Object.hasOwn(anchors, rawId)
+        ? anchors[rawId]
+        : (Object.hasOwn(anchors, lower) ? anchors[lower] : undefined);
+      // 仅采纳后面确有后续产出块的合法切口:末段流式期点未吸收并入时 a === blocks.length,
+      // 绝不能把它当成切口把 tailBlocks 切空(否则 roundLanded 会提前假阳性丢掉未落盘末段正文)。
+      if (Number.isInteger(a) && a > lastCutAt && a < blocks.length) lastCutAt = a;
+    }
+  }
+  const tailBlocks = blocks.slice(lastCutAt);
+  const tailBlocksCount = tailBlocks.length;
+  if (!accumulatedText) return { tail: '', tailBlocksCount };
+  if (blocks.length === 0) {
+    return { tail: String(accumulatedText).replace(/\s+/g, ' ').trim().slice(-50), tailBlocksCount: 0 };
+  }
+  const tailTexts = tailBlocks
+    .filter((b) => b?.type === 'text' && typeof b.content === 'string' && b.content.trim())
+    .map((b) => b.content.replace(/\s+/g, ' ').trim());
+  if (tailTexts.length === 0) return { tail: '', tailBlocksCount };
+  const lastNorm = tailTexts[tailTexts.length - 1];
+  const tail = lastNorm.length < 15
+    ? tailTexts.join(' ').slice(-50)
+    : lastNorm.slice(-50);
+  return { tail, tailBlocksCount };
+}
+
+/**
+ * r308:校验持久化列表 persisted 是否已落盘到本轮末段:
+ *   - 若 persisted 末条 steered 消息的下标大于末条 turn 下标且末段确实产出了块(tailBlocksCount > 0),
+ *     说明并入后的新段 turn 尚未落盘,在 attempt < 9 时直接返回 false(阻止 lastTurn 越过 steered 误命中段 1);
+ *   - 其余情况在 attempt < 9 且有 tail 时要求末条 turn 文本包含 tail。
+ */
+export function isRoundTailLanded({ persisted = [], tail = '', tailBlocksCount = 0, attempt = 0 } = {}) {
+  const list = Array.isArray(persisted) ? persisted : [];
+  if (attempt < 9 && tailBlocksCount > 0) {
+    let lastSteerIdx = -1;
+    let lastTurnIdx = -1;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const m = list[i];
+      if (lastSteerIdx === -1 && m?.type === 'user' && m?.steered) lastSteerIdx = i;
+      if (lastTurnIdx === -1 && m?.type === 'turn') lastTurnIdx = i;
+      if (lastSteerIdx !== -1 && lastTurnIdx !== -1) break;
+    }
+    if (lastSteerIdx > lastTurnIdx) return false;
+  }
+  if (!tail || attempt >= 9) return true;
+  const lastTurn = [...list].reverse().find((m) => m?.type === 'turn');
+  const ptext = lastTurn
+    ? (Array.isArray(lastTurn.text) ? lastTurn.text.join(' ') : (lastTurn.text || '')).replace(/\s+/g, ' ')
+    : '';
+  return ptext.includes(tail);
+}

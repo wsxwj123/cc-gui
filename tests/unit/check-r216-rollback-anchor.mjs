@@ -46,7 +46,7 @@ ok(!names.has('checkpointResolveParams') && !A.includes('checkpointResolveParams
   ok(!code(RB).includes('fromTimestamp'), '回滚不再发 fromTimestamp');
   const iAnchor = at('const trimAnchor = trimAnchorForMessage(msg);');
   ok(iAnchor > 0 && at('const body = trimAnchor ? { projectHash, ...trimAnchor, ...(rbSeenUuids ? { seenUuids: rbSeenUuids } : {}) } : null;') > iAnchor, 'r217:请求体 = projectHash + 锚点 + seenUuids(有才带)');
-  ok(at('const rbSeenUuids = seenUuidsFrom(msg, chatMessages, messages, liveSteerItemsRef.current);') > 0 && at('const rbWithdrawUuids = withdrawUuidsFrom(msg, chatMessages, liveSteerItemsRef.current);') > 0, 'r217:seenUuids / withdrawUuids 由 messageAnchor 的两个函数给');
+  ok(at('const rbSeenUuids = seenUuidsFrom(msg, chatMessages, messages, renderLiveSteerItemsRef.current);') > 0 && at('const rbWithdrawUuids = withdrawUuidsFrom(msg, chatMessages, liveSteerItemsRef.current);') > 0, 'r217/r308:seenUuids 含已显示并入(renderLiveSteerItemsRef),withdrawUuids 只含队列未开始项(liveSteerItemsRef)');
   ok(at("await previewHistoryOp(sel.sessionId, 'trim', body)") > at('} else {', at('if (!body) {')), 'r217:有锚点才预览');
   const nullBranch = RB.slice(at('if (!body) {'), at('} else {', at('if (!body) {')));
   ok(nullBranch.includes('trimFailed = true;') && nullBranch.includes("trimFailure = { code: 'SESSION_NOT_FOUND' };") && !nullBranch.includes('runHistoryOpSettled'),
@@ -101,7 +101,7 @@ ok(!names.has('checkpointResolveParams') && !A.includes('checkpointResolveParams
   const CP_AT = A.indexOf('const restoreCheckpoint = useCallback');
   const CP = A.slice(CP_AT, A.indexOf('// r211:手机抽屉里的时间线', CP_AT));
   ok(CP.length > 1000, '取到 restoreCheckpoint');
-  ok(CP.includes('const cpSeenUuids = cpTarget ? seenUuidsFrom(cpTarget, chatMessagesRef.current, getLocalMessages(), liveSteerItemsRef.current) : null;') && CP.includes('const cpTarget = paneStillOn(rbKey) ? { messageUuid } : null;'), 'r217:seenUuids 从条目对应的消息起算');
+  ok(CP.includes('const cpSeenUuids = cpTarget ? seenUuidsFrom(cpTarget, chatMessagesRef.current, getLocalMessages(), renderLiveSteerItemsRef.current) : null;') && CP.includes('const cpWithdrawUuids = cpTarget ? withdrawUuidsFrom(cpTarget, chatMessagesRef.current, liveSteerItemsRef.current) : null;') && CP.includes('const cpTarget = paneStillOn(rbKey) ? { messageUuid } : null;'), 'r217/r308:seenUuids 从条目对应的消息起算并含已显示并入,withdrawUuids 只含队列未开始项');
   const at = (s, from = 0) => CP.indexOf(s, from);
   ok(CP.includes('const trimAnchor = trimAnchorForCheckpoint(entry);') && CP.includes('const trimByUuid = !!trimAnchor?.uuid;'), '锚点由 trimAnchorForCheckpoint 给');
   ok(!code(CP).includes('fromTimestamp'), '时间锚点只在 trimAnchorForCheckpoint 里(旧条目)');
