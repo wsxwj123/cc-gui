@@ -79,6 +79,21 @@ export function resolveConfiguredOpenAIProxyPort() {
 let upstream = null;
 let server = null;
 let boundPort = 0;
+let startPromise = null;
+let closingPromise = null;
+let cancelStart = null;
+let lifecycleGen = 0;
+
+function closeServerSafe(s) {
+  return new Promise((resolve) => {
+    try { s.closeAllConnections?.(); } catch {}
+    try {
+      s.close(() => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
 
 export function setOpenAIUpstream(next) {
   if (!next || !next.baseURL) {
@@ -1355,6 +1370,7 @@ async function handle(req, clientRes) {
         }
         txt = (await readCapped(upstreamResp.body)).buf.toString('utf8');
       } catch {}
+      if (clientGone) return;
     }
     // r240:原因按格式表取(JSON 取字段,网页与纯文本取摘要),状态与别重试按归类表;
     // 400/413 的上下文超限改写保留(只收这两个状态:某些中转 429 限流文案含 "too many tokens")。
@@ -1440,34 +1456,128 @@ export function streamFromWeb(webStream) { // export 仅为可单测
 }
 
 export function startOpenAIProxy(port = resolveConfiguredOpenAIProxyPort() ?? PROXY_PORT) {
-  if (server) return boundPort;
-  server = http.createServer((req, res) => { handle(req, res).catch(() => { try { res.end(); } catch {} }); });
-  return new Promise((resolve) => {
+  if (server && boundPort > 0) return boundPort;
+  if (startPromise) return startPromise;
+
+  const gen = ++lifecycleGen;
+  let cancelled = false;
+  let settled = false;
+  let resolveStart = null;
+  let p = null;
+
+  const cancelCurrent = () => {
+    cancelled = true;
+    settle(0);
+  };
+
+  const settle = (result) => {
+    if (settled) return;
+    settled = true;
+    if (cancelStart === cancelCurrent) cancelStart = null;
+    if (startPromise === p) startPromise = null;
+    resolveStart(result);
+  };
+
+  p = new Promise((resolve) => {
+    resolveStart = resolve;
+  });
+  cancelStart = cancelCurrent;
+  startPromise = p;
+
+  (async () => {
+    if (closingPromise) {
+      await closingPromise;
+    }
+    if (cancelled || gen !== lifecycleGen) {
+      settle(0);
+      return;
+    }
+
+    const s = http.createServer((req, res) => { handle(req, res).catch(() => { try { res.end(); } catch {} }); });
+    server = s;
+    boundPort = 0;
+    let retriedEphemeral = false;
+
+    const cleanupCancelledServer = () => {
+      s.removeListener('error', onErr);
+      s.removeListener('listening', onListening);
+      // 吞掉取消后迟到的异步绑定错误（如 EADDRINUSE），防止未捕获 error 事件。
+      s.on('error', () => {});
+      if (server === s) {
+        server = null;
+        boundPort = 0;
+      }
+      closeServerSafe(s);
+    };
+
+    const onListening = () => {
+      if (cancelled || gen !== lifecycleGen || server !== s) {
+        cleanupCancelledServer();
+        settle(0);
+        return;
+      }
+      s.removeListener('error', onErr);
+      const addr = s.address();
+      boundPort = addr && typeof addr === 'object' ? addr.port : 0;
+      settle(boundPort);
+    };
+
     const onErr = (err) => {
+      if (cancelled || gen !== lifecycleGen || server !== s) {
+        cleanupCancelledServer();
+        settle(0);
+        return;
+      }
       // Preferred port busy → fall back to ephemeral so the proxy still works
       // this session (restart-robustness is lost only in this rare case).
-      if (err && err.code === 'EADDRINUSE' && port !== 0) {
-        server.removeListener('error', onErr);
-        server.listen(0, '127.0.0.1', () => { boundPort = server.address().port; resolve(boundPort); });
-      } else {
-        server = null; boundPort = 0; resolve(0);
+      if (err && err.code === 'EADDRINUSE' && port !== 0 && !retriedEphemeral) {
+        retriedEphemeral = true;
+        try {
+          s.listen(0, '127.0.0.1');
+        } catch {
+          cleanupCancelledServer();
+          settle(0);
+        }
+        return;
       }
+      cleanupCancelledServer();
+      settle(0);
     };
-    server.once('error', onErr);
-    server.listen(port, '127.0.0.1', () => {
-      boundPort = server.address().port;
-      resolve(boundPort);
-    });
-  });
+
+    s.on('error', onErr);
+    s.on('listening', onListening);
+
+    try {
+      s.listen(port, '127.0.0.1');
+    } catch {
+      cleanupCancelledServer();
+      settle(0);
+    }
+  })();
+
+  return p;
 }
 
-export async function stopOpenAIProxy() {
+export function stopOpenAIProxy() {
+  lifecycleGen++;
+  const cancel = cancelStart;
+  if (cancel) {
+    cancelStart = null;
+    cancel();
+  }
   const s = server;
-  if (!s) return;
+  if (!s) {
+    return closingPromise || Promise.resolve();
+  }
   server = null;
   boundPort = 0;
-  try { s.closeAllConnections?.(); } catch {}
-  await new Promise((resolve) => {
-    try { s.close(() => resolve()); } catch { resolve(); }
+  if (!s.listening) {
+    s.on('error', () => {});
+    s.once('listening', () => { closeServerSafe(s); });
+  }
+  const p = closeServerSafe(s).finally(() => {
+    if (closingPromise === p) closingPromise = null;
   });
+  closingPromise = p;
+  return p;
 }

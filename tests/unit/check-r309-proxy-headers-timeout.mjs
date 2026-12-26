@@ -32,9 +32,12 @@ function createFakeUpstream() {
     const rec = { method: req.method, url: req.url, receivedAt: Date.now(), closedAt: null, body: '' };
     requests.push(rec);
     const onClose = () => { if (rec.closedAt === null) rec.closedAt = Date.now(); };
-    // 注意：不监听 req.on('close')——Node >=16 读完请求体即触发 req 'close'，会造成假阳性。
+    // 注意：不监听 req.on('close')——Node >=16 读完请求体即触发 req 'close'，会造成假阳性；
+    // 响应正常结束（finish）后卸载 socket close 监听，避免 keep-alive 连接复用时后续关闭误记。
+    const sock = req.socket;
     res.on('close', () => { if (!res.writableEnded) onClose(); });
-    req.socket?.on('close', onClose);
+    sock?.on('close', onClose);
+    res.once('finish', () => { sock?.off('close', onClose); });
     req.on('data', (c) => { rec.body += c; });
     req.on('end', () => handler(req, res, rec));
   });
@@ -492,6 +495,125 @@ try {
     const rAn = await postMessages(anPort, {}, { waitMs: 2500 });
     assert.equal(rAn.status, 200);
     assert.deepEqual(rAn.json?.content, [{ type: 'text', text: 'an重启正常' }]);
+  });
+
+  await runCase('10. 两路代理启停并发边界（绑定中停止、EADDRINUSE 回退中停止、并发 start/stop、停机中排队 start）', async () => {
+    // 准备一个长期占用的临时端口，用于触发 EADDRINUSE 回退路径
+    const blocker = http.createServer();
+    await new Promise((resolve, reject) => {
+      blocker.once('error', reject);
+      blocker.listen(0, '127.0.0.1', resolve);
+    });
+    const busyPort = blocker.address().port;
+
+    const proxies = [
+      {
+        name: 'openai-proxy',
+        start: (p) => oaMod.startOpenAIProxy(p),
+        stop: () => oaMod.stopOpenAIProxy(),
+        getPort: () => oaMod.getProxyPort(),
+        setOk: () => oaUp.set((_req, res) => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            id: 'cmpl_r2_conc',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'oa并发ok' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          }));
+        }),
+        expectText: 'oa并发ok',
+      },
+      {
+        name: 'anthropic-proxy',
+        start: (p) => anMod.startAnthropicProxy(p),
+        stop: () => anMod.stopAnthropicProxy(),
+        getPort: () => anMod.getAnthropicProxyPort(),
+        setOk: () => anUp.set((_req, res) => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            id: 'msg_r2_conc', type: 'message', role: 'assistant', model: MODEL,
+            content: [{ type: 'text', text: 'an并发ok' }], stop_reason: 'end_turn', stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }));
+        }),
+        expectText: 'an并发ok',
+      },
+    ];
+
+    try {
+      for (const px of proxies) {
+        await px.stop();
+        assert.equal(px.getPort(), 0, `${px.name}: 初始停止后端口归零`);
+
+        // 1) start(0) 未 await 立即 stop()：明确 settle、无异常、端口归零，随后可再次 start 恢复转发
+        const pStart1 = px.start(0);
+        const pStop1 = px.stop();
+        const [res1] = await Promise.all([pStart1, pStop1]);
+        assert.ok(typeof res1 === 'number' && res1 >= 0, `${px.name}: 绑定中停止 start Promise 应明确 settle`);
+        assert.equal(px.getPort(), 0, `${px.name}: 绑定中停止后端口应归零`);
+
+        const recovered = Number(await px.start(0));
+        assert.ok(recovered > 0, `${px.name}: 取消后应可再次 start`);
+        px.setOk();
+        const okResp = await postMessages(recovered, {}, { waitMs: 2500 });
+        assert.equal(okResp.status, 200, `${px.name}: 再次 start 后应可正常转发`);
+        assert.ok(okResp.text.includes(px.expectText));
+        await px.stop();
+
+        // 2) 占用端口触发 EADDRINUSE 回退路径时立即 stop()（同步取消 + nextTick 取消），无未捕获异常与残留监听
+        const pBusyStart1 = px.start(busyPort);
+        const pBusyStop1 = px.stop();
+        const [busyRes1] = await Promise.all([pBusyStart1, pBusyStop1]);
+        assert.equal(busyRes1, 0, `${px.name}: EADDRINUSE 同步取消应 settle 为 0`);
+        assert.equal(px.getPort(), 0, `${px.name}: EADDRINUSE 同步取消后端口应归零`);
+
+        const pBusyStart2 = px.start(busyPort);
+        await new Promise((r) => process.nextTick(r));
+        const pBusyStop2 = px.stop();
+        const [busyRes2] = await Promise.all([pBusyStart2, pBusyStop2]);
+        assert.ok(typeof busyRes2 === 'number' && busyRes2 >= 0, `${px.name}: EADDRINUSE nextTick 取消应明确 settle`);
+        assert.equal(px.getPort(), 0, `${px.name}: EADDRINUSE nextTick 取消后端口应归零`);
+
+        // 正常 EADDRINUSE 回退仍能绑定非 busyPort 的临时端口
+        const fallbackPort = Number(await px.start(busyPort));
+        assert.ok(fallbackPort > 0 && fallbackPort !== busyPort, `${px.name}: EADDRINUSE 正常应回退至临时端口`);
+        await px.stop();
+        assert.equal(px.getPort(), 0);
+
+        // 3) 并发 start 返回同一非零端口
+        const [concA, concB] = await Promise.all([px.start(0), px.start(0)]);
+        assert.ok(Number(concA) > 0 && Number(concA) === Number(concB), `${px.name}: 并发 start 应返回同一非零端口，实际 ${concA}/${concB}`);
+
+        // 4) 并发 stop 均在关闭完成后 resolve
+        await Promise.all([px.stop(), px.stop()]);
+        assert.equal(px.getPort(), 0, `${px.name}: 并发 stop 后端口归零`);
+
+        // 5) 停机中立即 start 可安全排队并启动成功
+        const livePort = Number(await px.start(0));
+        assert.ok(livePort > 0);
+        const stopP = px.stop();
+        const queuedStartP = px.start(0);
+        const [, queuedPort] = await Promise.all([stopP, queuedStartP]);
+        assert.ok(Number(queuedPort) > 0, `${px.name}: 停机中排队 start 应启动成功`);
+        assert.equal(px.getPort(), Number(queuedPort));
+        px.setOk();
+        const queuedResp = await postMessages(Number(queuedPort), {}, { waitMs: 2500 });
+        assert.equal(queuedResp.status, 200, `${px.name}: 停机中排队 start 后应正常转发`);
+        assert.ok(queuedResp.text.includes(px.expectText));
+
+        // 停机排队中再被 stop 取消，start 立即返回 0，不污染后续
+        const sP1 = px.stop();
+        const stP = px.start(0);
+        const sP2 = px.stop();
+        const [, cancelledInQueue] = await Promise.all([sP1, stP, sP2]);
+        assert.equal(cancelledInQueue, 0, `${px.name}: 排队期间再被 stop 应返回 0`);
+        assert.equal(px.getPort(), 0);
+      }
+      // 给可能迟到的事件一个 tick 检查未捕获异常
+      await sleep(30);
+      assert.equal(uncaught.length, 0, `启停并发边界不应产生任何未捕获异常，实际 ${uncaught.length}`);
+    } finally {
+      await new Promise((r) => blocker.close(() => r()));
+    }
   });
 } finally {
   process.removeListener('unhandledRejection', onUncaught);

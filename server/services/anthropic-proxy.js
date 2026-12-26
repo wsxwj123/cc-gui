@@ -40,6 +40,21 @@ export const ANTHROPIC_PROXY_PORT = 8789;
 let upstream = null;
 let server = null;
 let boundPort = 0;
+let startPromise = null;
+let closingPromise = null;
+let cancelStart = null;
+let lifecycleGen = 0;
+
+function closeServerSafe(s) {
+  return new Promise((resolve) => {
+    try { s.closeAllConnections?.(); } catch {}
+    try {
+      s.close(() => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
 
 export function setAnthropicUpstream(next) {
   if (!(next && next.baseURL && next.authToken)) {
@@ -1641,32 +1656,126 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
 }
 
 export function startAnthropicProxy(port = ANTHROPIC_PROXY_PORT) {
-  if (server) return Promise.resolve(boundPort);
-  server = http.createServer((req, res) => { handle(req, res).catch(() => { try { res.end(); } catch {} }); });
-  return new Promise((resolve) => {
-    const onErr = (err) => {
-      if (err && err.code === 'EADDRINUSE' && port !== 0) {
-        server.removeListener('error', onErr);
-        server.listen(0, '127.0.0.1', () => { boundPort = server.address().port; resolve(boundPort); });
-      } else {
-        server = null; boundPort = 0; resolve(0);
-      }
-    };
-    server.once('error', onErr);
-    server.listen(port, '127.0.0.1', () => {
-      boundPort = server.address().port;
-      resolve(boundPort);
-    });
+  if (server && boundPort > 0) return Promise.resolve(boundPort);
+  if (startPromise) return startPromise;
+
+  const gen = ++lifecycleGen;
+  let cancelled = false;
+  let settled = false;
+  let resolveStart = null;
+  let p = null;
+
+  const cancelCurrent = () => {
+    cancelled = true;
+    settle(0);
+  };
+
+  const settle = (result) => {
+    if (settled) return;
+    settled = true;
+    if (cancelStart === cancelCurrent) cancelStart = null;
+    if (startPromise === p) startPromise = null;
+    resolveStart(result);
+  };
+
+  p = new Promise((resolve) => {
+    resolveStart = resolve;
   });
+  cancelStart = cancelCurrent;
+  startPromise = p;
+
+  (async () => {
+    if (closingPromise) {
+      await closingPromise;
+    }
+    if (cancelled || gen !== lifecycleGen) {
+      settle(0);
+      return;
+    }
+
+    const s = http.createServer((req, res) => { handle(req, res).catch(() => { try { res.end(); } catch {} }); });
+    server = s;
+    boundPort = 0;
+    let retriedEphemeral = false;
+
+    const cleanupCancelledServer = () => {
+      s.removeListener('error', onErr);
+      s.removeListener('listening', onListening);
+      // 吞掉取消后迟到的异步绑定错误（如 EADDRINUSE），防止未捕获 error 事件。
+      s.on('error', () => {});
+      if (server === s) {
+        server = null;
+        boundPort = 0;
+      }
+      closeServerSafe(s);
+    };
+
+    const onListening = () => {
+      if (cancelled || gen !== lifecycleGen || server !== s) {
+        cleanupCancelledServer();
+        settle(0);
+        return;
+      }
+      s.removeListener('error', onErr);
+      const addr = s.address();
+      boundPort = addr && typeof addr === 'object' ? addr.port : 0;
+      settle(boundPort);
+    };
+
+    const onErr = (err) => {
+      if (cancelled || gen !== lifecycleGen || server !== s) {
+        cleanupCancelledServer();
+        settle(0);
+        return;
+      }
+      if (err && err.code === 'EADDRINUSE' && port !== 0 && !retriedEphemeral) {
+        retriedEphemeral = true;
+        try {
+          s.listen(0, '127.0.0.1');
+        } catch {
+          cleanupCancelledServer();
+          settle(0);
+        }
+        return;
+      }
+      cleanupCancelledServer();
+      settle(0);
+    };
+
+    s.on('error', onErr);
+    s.on('listening', onListening);
+
+    try {
+      s.listen(port, '127.0.0.1');
+    } catch {
+      cleanupCancelledServer();
+      settle(0);
+    }
+  })();
+
+  return p;
 }
 
-export async function stopAnthropicProxy() {
+export function stopAnthropicProxy() {
+  lifecycleGen++;
+  const cancel = cancelStart;
+  if (cancel) {
+    cancelStart = null;
+    cancel();
+  }
   const s = server;
-  if (!s) return;
+  if (!s) {
+    return closingPromise || Promise.resolve();
+  }
   server = null;
   boundPort = 0;
-  try { s.closeAllConnections?.(); } catch {}
-  await new Promise((resolve) => {
-    try { s.close(() => resolve()); } catch { resolve(); }
+  if (!s.listening) {
+    s.on('error', () => {});
+    s.once('listening', () => { closeServerSafe(s); });
+  }
+  const p = closeServerSafe(s).finally(() => {
+    if (closingPromise === p) closingPromise = null;
   });
+  closingPromise = p;
+  return p;
 }
