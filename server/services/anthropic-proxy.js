@@ -22,7 +22,9 @@ import {
   statusForErrorType, parseJsonRedacted, finalizeMessage, sendUpstreamError, sendNotReplyError, sendOkBodyError,
   fetchFailureKind, fetchFailureNoRetry, readCapped, redactSecrets, compileSecretMatcher, hasSecretInText, normalizeVisibleForScan, findNormalizedTailSplit, stripAnsi,
   UNREC_MAX_UNITS, PARSE_FAIL_MAX,
+  DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs, formatUpstreamHeadersTimeoutMessage,
 } from '../utils/upstream-errors.js';
+export { DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs };
 import { isCountTokensRequest, estimateInputTokens, parseUpstreamCountTokens, COUNT_TOKENS_UPSTREAM_TIMEOUT_MS, recordCountTokensOutcome } from '../utils/context-tokens.js';
 import { collectRealToolResultIds } from '../utils/tool-result-reconcile.js';
 import { normalizeUserIdInBody } from '../utils/user-id-normalize.js';
@@ -379,7 +381,7 @@ async function handle(req, clientRes) {
   // r240/r255:打码用的凭证 = 本次实际发出的 x-api-key 与 Authorization(去掉 Bearer)的值,再并入配置里的 Key;
   // 请求级预编译匹配器,避免透传逐块重复建窗。
   const matcher = compileSecretMatcher([up.authToken]);
-  let clientGone = false;
+  let clientGone = Boolean(clientRes.destroyed && !clientRes.writableEnded);
   let onClientClose = null;
   const ctx = {
     secrets: [up.authToken],
@@ -396,9 +398,11 @@ async function handle(req, clientRes) {
 
   let upstreamResp;
   // 连接超时:上游 TCP 连上却迟迟不吐响应头(错 baseURL/geo 卡/上游挂)时,无超时的 fetch
-  // 会无限挂 → CLI 永久 "connecting" 无反馈(用户实报)。90s 到点 abort → 转 502。收到响应头
+  // 会无限挂 → CLI 永久 "connecting" 无反馈(用户实报)。超时到点 abort → 转 502。收到响应头
   // (fetch settle)即 clearTimeout,故正文流式不受影响(长回复不被切断)。
   const ac = new AbortController();
+  const timeoutMs = resolveUpstreamHeadersTimeoutMs();
+  let timedOut = false;
   // r240/r255:调用方断开(用户点停止、命令行退出)而响应还没结束时,中止对上游的请求与读取(含等首个事件、整体缓冲与透传)。
   clientRes.on('close', () => {
     if (clientRes.writableEnded) return;
@@ -406,15 +410,35 @@ async function handle(req, clientRes) {
     ac.abort();
     if (onClientClose) { try { onClientClose(); } catch {} }
   });
-  const timer = setTimeout(() => ac.abort(), 90000);
+  let timer = null;
+  if (clientGone) {
+    ac.abort();
+  } else {
+    timer = setTimeout(() => {
+      if (clientGone || ac.signal.aborted) return;
+      timedOut = true;
+      ac.abort();
+    }, timeoutMs);
+  }
   try {
     // 不跟随重定向:上游 3xx 会把带 authToken 的请求引到任意主机(密钥外泄/SSRF)。
-    upstreamResp = await fetch(url, { method: req.method, headers, body, signal: ac.signal, redirect: 'manual' });
+    upstreamResp = await fetch(url, { method: req.method, headers, body, signal: ac.signal, redirect: 'manual' })
+      .finally(() => { if (timer !== null) clearTimeout(timer); });
   } catch (err) {
+    if (clientGone) return;
+    if (timedOut) {
+      sendUpstreamError(clientRes, {
+        status: 502,
+        message: formatUpstreamHeadersTimeoutMessage(timeoutMs),
+        noRetry: true,
+        secrets: ctx.secrets,
+      });
+      return;
+    }
     const kind = fetchFailureKind(err);
     // auth-probe:仅 POST /v1/messages,收发途中连接被重置(如 DeepSeek 对错 Key 大请求直接重置连接)才用同一把 Key
-    // 向固定路径发一次最小探测;连接没建立(域名、证书、连接被拒或超时)、自身 90s 超时或调用方断开、
-    // 服务商读完请求后关连接(other side closed)都不探测。finally 照旧清 90s 计时器。
+    // 向固定路径发一次最小探测;连接没建立(域名、证书、连接被拒或超时)、自身响应头超时或调用方断开、
+    // 服务商读完请求后关连接(other side closed)都不探测。
     if (isMessagesPost && kind === 'reset' && !clientGone) {
       // model 取最终发给上游的 body(已过模型兜底映射与规范化)。
       let model;
@@ -433,7 +457,7 @@ async function handle(req, clientRes) {
     sendUpstreamError(clientRes, { status: 502, message: 'upstream fetch failed: ' + (err?.message || ''), noRetry, secrets: ctx.secrets });
     return;
   } finally {
-    clearTimeout(timer);
+    if (timer !== null) clearTimeout(timer);
   }
 
   // Mirror upstream content-type. Deliberately DON'T copy content-encoding:

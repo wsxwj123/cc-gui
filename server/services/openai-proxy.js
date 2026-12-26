@@ -21,7 +21,9 @@ import { resolveUpstreamModel, noteModelFallback } from '../utils/model-fallback
 import {
   SUMMARY_NO_DATA_LINES, isPlainObject, pickUpstreamMsg, reasonFromBodyText, classifyUpstreamError, sendUpstreamError,
   sendNotReplyError, sendOkBodyError, fetchFailureKind, fetchFailureNoRetry, readCapped, UNREC_MAX_UNITS, PARSE_FAIL_MAX, MESSAGE_UNPROCESSABLE,
+  DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs, formatUpstreamHeadersTimeoutMessage,
 } from '../utils/upstream-errors.js';
+export { DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs };
 import { recordUsageIssue } from './usage-issue-log.js';
 import {
   recordProxyTimingStart, updateProxyTimingFirstContent, finishProxyTiming, abortProxyTiming,
@@ -1236,7 +1238,7 @@ async function handle(req, clientRes) {
   let inflight = null;
   let activeStream = null;
   let onClientClose = null;
-  let clientGone = false;
+  let clientGone = Boolean(clientRes.destroyed && !clientRes.writableEnded);
   const ctx = {
     secrets: [up.apiKey],
     startedAt,
@@ -1259,14 +1261,24 @@ async function handle(req, clientRes) {
   });
 
   // 连接超时:上游 TCP 连上却迟迟不吐响应头(错 baseURL/geo 卡/上游挂)时,无超时的
-  // fetch 会无限挂 → CLI 永久 "connecting" 无反馈(用户实报)。90s 到点 abort → 转 502 报错。
+  // fetch 会无限挂 → CLI 永久 "connecting" 无反馈(用户实报)。超时到点 abort → 转 502 报错。
   // 收到响应头(fetch settle)即 clearTimeout,故正文流式不受影响(长回复不会被切断)。
   const postUpstream = (payload) => {
     ctx.attemptStartedAt = Date.now();
     const ac = new AbortController();
     inflight = ac;
-    if (clientGone) ac.abort();
-    const t = setTimeout(() => ac.abort(), 90000);
+    const timeoutMs = resolveUpstreamHeadersTimeoutMs();
+    let timedOut = false;
+    let t = null;
+    if (clientGone) {
+      ac.abort();
+    } else {
+      t = setTimeout(() => {
+        if (clientGone || ac.signal.aborted) return;
+        timedOut = true;
+        ac.abort();
+      }, timeoutMs);
+    }
     return fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` },
@@ -1275,16 +1287,36 @@ async function handle(req, clientRes) {
       // 不跟随重定向:上游 3xx 会把带 apiKey 的请求引到任意主机(密钥外泄/SSRF)。
       // 3xx 落到下方 !ok 分支按原逻辑解析错误体上报。
       redirect: 'manual',
-    }).finally(() => clearTimeout(t));
+    })
+      .finally(() => { if (t !== null) clearTimeout(t); })
+      .catch((err) => {
+        if (timedOut && !clientGone) {
+          const timeoutErr = new Error(formatUpstreamHeadersTimeoutMessage(timeoutMs), { cause: err });
+          timeoutErr.name = 'TimeoutError';
+          timeoutErr.upstreamHeadersTimeoutMs = timeoutMs;
+          throw timeoutErr;
+        }
+        throw err;
+      });
   };
 
   let upstreamResp;
   try {
     upstreamResp = await postUpstream(oaReq);
   } catch (err) {
+    if (clientGone) return;
+    if (typeof err?.upstreamHeadersTimeoutMs === 'number') {
+      sendUpstreamError(clientRes, {
+        status: 502,
+        message: formatUpstreamHeadersTimeoutMessage(err.upstreamHeadersTimeoutMs),
+        noRetry: true,
+        secrets: ctx.secrets,
+      });
+      return;
+    }
     const kind = fetchFailureKind(err);
     // auth-probe:收发途中连接被重置(如 DeepSeek 对错 Key 的大请求直接重置连接)才用同一把 Key 发一次最小探测,
-    // 探测得 401/403 才改回鉴权错误。连接没建立(域名、证书、连接被拒或超时)、自身 90s 超时或调用方断开、
+    // 探测得 401/403 才改回鉴权错误。连接没建立(域名、证书、连接被拒或超时)、自身响应头超时或调用方断开、
     // 服务商读完请求后关连接(other side closed)都不探测。
     if (kind === 'reset' && !clientGone) {
       const probe = await probeUpstreamAuth(url, { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` }, oaReq.model);
