@@ -3,7 +3,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+
+const PROXY_ENV_KEYS = [
+  'http_proxy',
+  'https_proxy',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'all_proxy',
+  'NODE_USE_ENV_PROXY',
+];
+for (const key of PROXY_ENV_KEYS) delete process.env[key];
+
+const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'cc-gui-r309-'));
+process.env.HOME = tmpHome;
+process.env.USERPROFILE = tmpHome;
 
 const oaMod = await import(new URL('../../../server/services/openai-proxy.js', import.meta.url).href);
 const anMod = await import(new URL('../../../server/services/anthropic-proxy.js', import.meta.url).href);
@@ -22,8 +40,7 @@ function createFakeUpstream() {
     const rec = { method: req.method, url: req.url, receivedAt: Date.now(), closedAt: null };
     requests.push(rec);
     const onClose = () => { if (rec.closedAt === null) rec.closedAt = Date.now(); };
-    req.on('close', onClose);
-    res.on('close', onClose);
+    res.on('close', () => { if (!res.writableEnded) onClose(); });
     req.socket?.on('close', onClose);
     let body = '';
     req.on('data', (c) => { body += c; });
@@ -135,8 +152,14 @@ const useAnUp = (baseURL = `http://127.0.0.1:${anUp.port}`) => anMod.setAnthropi
 });
 
 test.after(async () => {
-  await oaUp.close();
-  await anUp.close();
+  try {
+    await oaMod.stopOpenAIProxy?.();
+    await anMod.stopAnthropicProxy?.();
+    await oaUp.close();
+    await anUp.close();
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
 });
 
 test('T1 [复现] openai-proxy 响应头超时返回 502 + x-should-retry:false + 清晰超时文案并断开上游', async () => {
@@ -144,6 +167,7 @@ test('T1 [复现] openai-proxy 响应头超时返回 502 + x-should-retry:false 
   await withTimeoutEnv('250', async () => {
     for (const stream of [true, false]) {
       oaUp.set(() => { /* 挂起不吐响应头 */ });
+      const reqStart = Date.now();
       const r = await postMessages(oaPort, { stream, waitMs: 2500 });
       assert.equal(
         r.timedOutByClient,
@@ -164,6 +188,11 @@ test('T1 [复现] openai-proxy 响应头超时返回 502 + x-should-retry:false 
       assert.equal(oaUp.requests.length, 1, `stream=${stream}: 响应头超时不应触发二次 auth-probe 探测`);
       const closedAt = await waitClosed(oaUp.requests[0], 1500);
       assert.ok(closedAt !== null, `stream=${stream}: 超时后发往上游的连接应被关闭`);
+      const closeDelayMs = closedAt - reqStart;
+      assert.ok(
+        closedAt >= reqStart && closeDelayMs >= 200 && closeDelayMs <= 2000,
+        `stream=${stream}: 上游连接应在响应头超时（250ms）附近关闭，实际 ${closeDelayMs}ms`,
+      );
       oaUp.closeAllSockets();
     }
   });
@@ -174,6 +203,7 @@ test('T2 [复现] anthropic-proxy 响应头超时返回 502 + x-should-retry:fal
   await withTimeoutEnv('250', async () => {
     for (const stream of [true, false]) {
       anUp.set(() => { /* 挂起不吐响应头 */ });
+      const reqStart = Date.now();
       const r = await postMessages(anPort, { stream, waitMs: 2500 });
       assert.equal(
         r.timedOutByClient,
@@ -194,10 +224,16 @@ test('T2 [复现] anthropic-proxy 响应头超时返回 502 + x-should-retry:fal
       assert.equal(anUp.requests.length, 1, `stream=${stream}: 响应头超时不应触发二次 auth-probe 探测`);
       const closedAt = await waitClosed(anUp.requests[0], 1500);
       assert.ok(closedAt !== null, `stream=${stream}: 超时后发往上游的连接应被关闭`);
+      const closeDelayMs = closedAt - reqStart;
+      assert.ok(
+        closedAt >= reqStart && closeDelayMs >= 200 && closeDelayMs <= 2000,
+        `stream=${stream}: 上游连接应在响应头超时（250ms）附近关闭，实际 ${closeDelayMs}ms`,
+      );
       anUp.closeAllSockets();
     }
     // 非 /v1/messages 端点（如 GET /v1/models）同样遵循该响应头超时契约
     anUp.set(() => { /* 挂起不吐响应头 */ });
+    const getStart = Date.now();
     const resp = await fetch(`http://127.0.0.1:${anPort}/v1/models`, {
       method: 'GET',
       headers: { 'x-api-key': 'sk-r309-client', 'anthropic-version': '2023-06-01' },
@@ -207,6 +243,14 @@ test('T2 [复现] anthropic-proxy 响应头超时返回 502 + x-should-retry:fal
     assert.equal(resp.status, 502, 'GET /v1/models 超时应回 502');
     assert.equal(resp.headers.get('x-should-retry'), 'false', 'GET /v1/models 超时应带 x-should-retry:false');
     assert.equal(j?.error?.message, 'upstream fetch failed: upstream headers timeout (250ms)');
+    assert.equal(anUp.requests.length, 1, 'GET /v1/models 响应头超时不应触发二次探测');
+    const getClosedAt = await waitClosed(anUp.requests[0], 1500);
+    assert.ok(getClosedAt !== null, 'GET /v1/models 超时后发往上游的连接应被关闭');
+    const getCloseDelayMs = getClosedAt - getStart;
+    assert.ok(
+      getClosedAt >= getStart && getCloseDelayMs >= 200 && getCloseDelayMs <= 2000,
+      `GET /v1/models 上游连接应在响应头超时（250ms）附近关闭，实际 ${getCloseDelayMs}ms`,
+    );
     anUp.closeAllSockets();
   });
 });
@@ -350,15 +394,17 @@ test('R2 [相邻回归] 客户端主动断开时，两路代理在 1 秒内关�
       }),
       signal: ac.signal,
     }).catch(() => null);
-    for (let i = 0; i < 40 && up.requests.length === 0; i++) await sleep(25);
+    for (let i = 0; i < 40 && (up.requests.length === 0 || up.requests[0].body === undefined); i++) await sleep(25);
     assert.equal(up.requests.length, 1, `${name}: 上游应收到请求`);
     const rec = up.requests[0];
+    await sleep(30);
+    assert.equal(rec.closedAt, null, `${name}: 客户端取消前上游连接不应提前关闭`);
     const t0 = Date.now();
     ac.abort();
     await pending;
     const closedAt = await waitClosed(rec, 1200);
     assert.ok(
-      closedAt !== null && closedAt - t0 <= 1000,
+      closedAt !== null && closedAt >= t0 && closedAt - t0 <= 1000,
       `${name}: 客户端断开后 1 秒内上游连接应被关闭，实际 ${closedAt === null ? '未关闭' : `${closedAt - t0}ms`}`,
     );
     up.closeAllSockets();
