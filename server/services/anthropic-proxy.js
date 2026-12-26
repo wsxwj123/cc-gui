@@ -22,7 +22,7 @@ import {
   statusForErrorType, parseJsonRedacted, finalizeMessage, sendUpstreamError, sendNotReplyError, sendOkBodyError,
   fetchFailureKind, fetchFailureNoRetry, readCapped, redactSecrets, compileSecretMatcher, hasSecretInText, normalizeVisibleForScan, findNormalizedTailSplit, stripAnsi,
   UNREC_MAX_UNITS, PARSE_FAIL_MAX,
-  DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs, formatUpstreamHeadersTimeoutMessage,
+  DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs, formatUpstreamHeadersTimeoutMessage, isUpstreamHeadersTimeoutError,
 } from '../utils/upstream-errors.js';
 export { DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs };
 import { isCountTokensRequest, estimateInputTokens, parseUpstreamCountTokens, COUNT_TOKENS_UPSTREAM_TIMEOUT_MS, recordCountTokensOutcome } from '../utils/context-tokens.js';
@@ -411,22 +411,19 @@ async function handle(req, clientRes) {
     if (onClientClose) { try { onClientClose(); } catch {} }
   });
   let timer = null;
-  if (clientGone) {
+  if (clientGone) return;
+  timer = setTimeout(() => {
+    if (clientGone || ac.signal.aborted) return;
+    timedOut = true;
     ac.abort();
-  } else {
-    timer = setTimeout(() => {
-      if (clientGone || ac.signal.aborted) return;
-      timedOut = true;
-      ac.abort();
-    }, timeoutMs);
-  }
+  }, timeoutMs);
   try {
     // 不跟随重定向:上游 3xx 会把带 authToken 的请求引到任意主机(密钥外泄/SSRF)。
     upstreamResp = await fetch(url, { method: req.method, headers, body, signal: ac.signal, redirect: 'manual' })
       .finally(() => { if (timer !== null) clearTimeout(timer); });
   } catch (err) {
     if (clientGone) return;
-    if (timedOut) {
+    if (timedOut || isUpstreamHeadersTimeoutError(err)) {
       sendUpstreamError(clientRes, {
         status: 502,
         message: formatUpstreamHeadersTimeoutMessage(timeoutMs),
@@ -1660,5 +1657,16 @@ export function startAnthropicProxy(port = ANTHROPIC_PROXY_PORT) {
       boundPort = server.address().port;
       resolve(boundPort);
     });
+  });
+}
+
+export async function stopAnthropicProxy() {
+  const s = server;
+  if (!s) return;
+  server = null;
+  boundPort = 0;
+  try { s.closeAllConnections?.(); } catch {}
+  await new Promise((resolve) => {
+    try { s.close(() => resolve()); } catch { resolve(); }
   });
 }

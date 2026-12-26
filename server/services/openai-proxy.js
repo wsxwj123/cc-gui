@@ -21,7 +21,7 @@ import { resolveUpstreamModel, noteModelFallback } from '../utils/model-fallback
 import {
   SUMMARY_NO_DATA_LINES, isPlainObject, pickUpstreamMsg, reasonFromBodyText, classifyUpstreamError, sendUpstreamError,
   sendNotReplyError, sendOkBodyError, fetchFailureKind, fetchFailureNoRetry, readCapped, UNREC_MAX_UNITS, PARSE_FAIL_MAX, MESSAGE_UNPROCESSABLE,
-  DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs, formatUpstreamHeadersTimeoutMessage,
+  DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs, formatUpstreamHeadersTimeoutMessage, isUpstreamHeadersTimeoutError,
 } from '../utils/upstream-errors.js';
 export { DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs };
 import { recordUsageIssue } from './usage-issue-log.js';
@@ -1265,6 +1265,7 @@ async function handle(req, clientRes) {
   // 收到响应头(fetch settle)即 clearTimeout,故正文流式不受影响(长回复不会被切断)。
   const postUpstream = (payload) => {
     ctx.attemptStartedAt = Date.now();
+    const serialized = JSON.stringify(payload);
     const ac = new AbortController();
     inflight = ac;
     const timeoutMs = resolveUpstreamHeadersTimeoutMs();
@@ -1279,27 +1280,33 @@ async function handle(req, clientRes) {
         ac.abort();
       }, timeoutMs);
     }
-    return fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` },
-      body: JSON.stringify(payload),
-      signal: ac.signal,
-      // 不跟随重定向:上游 3xx 会把带 apiKey 的请求引到任意主机(密钥外泄/SSRF)。
-      // 3xx 落到下方 !ok 分支按原逻辑解析错误体上报。
-      redirect: 'manual',
-    })
-      .finally(() => { if (t !== null) clearTimeout(t); })
-      .catch((err) => {
-        if (timedOut && !clientGone) {
-          const timeoutErr = new Error(formatUpstreamHeadersTimeoutMessage(timeoutMs), { cause: err });
-          timeoutErr.name = 'TimeoutError';
-          timeoutErr.upstreamHeadersTimeoutMs = timeoutMs;
-          throw timeoutErr;
-        }
-        throw err;
-      });
+    try {
+      return fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` },
+        body: serialized,
+        signal: ac.signal,
+        // 不跟随重定向:上游 3xx 会把带 apiKey 的请求引到任意主机(密钥外泄/SSRF)。
+        // 3xx 落到下方 !ok 分支按原逻辑解析错误体上报。
+        redirect: 'manual',
+      })
+        .finally(() => { if (t !== null) clearTimeout(t); })
+        .catch((err) => {
+          if ((timedOut || isUpstreamHeadersTimeoutError(err)) && !clientGone) {
+            const timeoutErr = new Error(formatUpstreamHeadersTimeoutMessage(timeoutMs), { cause: err });
+            timeoutErr.name = 'TimeoutError';
+            timeoutErr.upstreamHeadersTimeoutMs = timeoutMs;
+            throw timeoutErr;
+          }
+          throw err;
+        });
+    } catch (err) {
+      if (t !== null) clearTimeout(t);
+      throw err;
+    }
   };
 
+  if (clientGone) return;
   let upstreamResp;
   try {
     upstreamResp = await postUpstream(oaReq);
@@ -1337,6 +1344,7 @@ async function handle(req, clientRes) {
   if (!upstreamResp.ok) {
     // 错误体最多读 256KB(超出的部分不读、不转发)。
     let txt = (await readCapped(upstreamResp.body)).buf.toString('utf8');
+    if (clientGone) return;
     if (oaReq.reasoning_effort && /reasoning_effort|unsupported parameter|unknown parameter/i.test(txt)) {
       const retryReq = { ...oaReq };
       delete retryReq.reasoning_effort;
@@ -1450,5 +1458,16 @@ export function startOpenAIProxy(port = resolveConfiguredOpenAIProxyPort() ?? PR
       boundPort = server.address().port;
       resolve(boundPort);
     });
+  });
+}
+
+export async function stopOpenAIProxy() {
+  const s = server;
+  if (!s) return;
+  server = null;
+  boundPort = 0;
+  try { s.closeAllConnections?.(); } catch {}
+  await new Promise((resolve) => {
+    try { s.close(() => resolve()); } catch { resolve(); }
   });
 }

@@ -1352,9 +1352,13 @@ function errorCodes(err) {
   }
   return codes;
 }
+export function isUpstreamHeadersTimeoutError(err) {
+  return errorCodes(err).includes('UND_ERR_HEADERS_TIMEOUT');
+}
 export function fetchFailureKind(err) {
   if (err?.name === 'AbortError' || err?.name === 'TimeoutError') return 'abort';
   const codes = errorCodes(err);
+  if (codes.includes('UND_ERR_HEADERS_TIMEOUT')) return 'abort';
   if (codes.includes('ENOTFOUND')) return 'dns';
   if (codes.some((c) => CERT_CODE_RE.test(c))) return 'cert';
   if (codes.some((c) => CONNECT_CODES.has(c) || c === 'CONNECT_ETIMEDOUT')) return 'connect';
