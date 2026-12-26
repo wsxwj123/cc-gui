@@ -293,6 +293,21 @@ npm run tauri:build
 <!-- CHANGELOG:START -->
 
 <details>
+<summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.502">v0.2.502</a></b>(2026-12-26)· 修复 1 条</summary>
+
+**修复**
+
+<details><summary>第三方 Provider 本地代理 90 秒响应头硬超时误杀修复（r309）</summary>
+
+- 将内置 OpenAI 兼容转换代理（`127.0.0.1:8788`）与 Anthropic 兼容透传代理（`127.0.0.1:8789`）的上游响应头超时从硬编码 `90s` 放宽至 `300s`（对齐 Node `undici` 默认 `headersTimeout`），并支持通过 `CGUI_UPSTREAM_HEADERS_TIMEOUT_MS` 环境变量在 `100..300000ms` 区间内安全覆写，解决大上下文 prefill、深度思考、非流式子请求及上游高峰排队超过 90 秒被本地代理提前掐断报 `502 upstream fetch failed: This operation was aborted` 的问题。
+  - 响应头超时报错统一输出明确文案 `upstream fetch failed: upstream headers timeout (300s)` 并保持 `x-should-retry: false` 防止重复扣费；同步识别底层 `UND_ERR_HEADERS_TIMEOUT` 竞态错误避免被误判为连接重置而误发 `probeUpstreamAuth` 二次探测。
+  - 为两路本地代理补齐幂等且并发安全的 `stopOpenAIProxy` / `stopAnthropicProxy` 启停状态机与客户端断开提前返回保护，收到响应头即清除定时器，不切断长流式正文。
+
+</details>
+
+</details>
+
+<details>
 <summary><b><a href="https://github.com/wsxwj123/claude-gui/releases/tag/v0.2.501">v0.2.501</a></b>(2026-12-24)· 修复 2 条</summary>
 
 **修复**
