@@ -7,8 +7,8 @@ set -u
 SUITE="$(cd "$(dirname "$0")" && pwd)"
 NODE="${NODE:-$(command -v node)}"
 cd "$SUITE/../../.." || exit 1
-exec env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy \
-  "$NODE" --test --test-force-exit --test-concurrency=1 \
+exec env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy -u NODE_USE_ENV_PROXY \
+  "$NODE" --test --test-concurrency=1 \
   --test-reporter=spec --test-reporter-destination=stdout \
   "$@" \
   "$SUITE/headers-timeout.test.mjs"

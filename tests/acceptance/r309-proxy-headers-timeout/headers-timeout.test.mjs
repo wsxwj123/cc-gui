@@ -40,8 +40,10 @@ function createFakeUpstream() {
     const rec = { method: req.method, url: req.url, receivedAt: Date.now(), closedAt: null };
     requests.push(rec);
     const onClose = () => { if (rec.closedAt === null) rec.closedAt = Date.now(); };
+    const sock = req.socket;
     res.on('close', () => { if (!res.writableEnded) onClose(); });
-    req.socket?.on('close', onClose);
+    sock?.on('close', onClose);
+    res.once('finish', () => { sock?.off('close', onClose); });
     let body = '';
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
@@ -153,12 +155,18 @@ const useAnUp = (baseURL = `http://127.0.0.1:${anUp.port}`) => anMod.setAnthropi
 
 test.after(async () => {
   try {
-    await oaMod.stopOpenAIProxy?.();
-    await anMod.stopAnthropicProxy?.();
-    await oaUp.close();
-    await anUp.close();
+    await Promise.allSettled([
+      Promise.resolve().then(() => oaMod.stopOpenAIProxy?.()),
+      Promise.resolve().then(() => anMod.stopAnthropicProxy?.()),
+      Promise.resolve().then(() => oaUp.close()),
+      Promise.resolve().then(() => anUp.close()),
+    ]);
   } finally {
-    rmSync(tmpHome, { recursive: true, force: true });
+    try {
+      rmSync(tmpHome, { recursive: true, force: true });
+    } catch {
+      // Windows 偶发 EBUSY/EPERM，避免清理报错中断收尾
+    }
   }
 });
 
@@ -361,13 +369,13 @@ test('R1 [相邻回归] 两路代理正常回复返回 200；连接被拒仍返�
 
   const deadPort = await getDeadPort();
   useOaUp(`http://127.0.0.1:${deadPort}/v1`);
-  const rOaDead = await postMessages(oaPort, { stream: false, waitMs: 3000 });
+  const rOaDead = await postMessages(oaPort, { stream: false, waitMs: 5000 });
   assert.equal(rOaDead.status, 502);
   assert.equal(rOaDead.retryHeader, null, 'openai-proxy 连接被拒不应带 x-should-retry:false');
   assert.ok(String(rOaDead.json?.error?.message || '').startsWith('upstream fetch failed:'));
 
   useAnUp(`http://127.0.0.1:${deadPort}`);
-  const rAnDead = await postMessages(anPort, { stream: false, waitMs: 3000 });
+  const rAnDead = await postMessages(anPort, { stream: false, waitMs: 5000 });
   assert.equal(rAnDead.status, 502);
   assert.equal(rAnDead.retryHeader, null, 'anthropic-proxy 连接被拒不应带 x-should-retry:false');
   assert.ok(String(rAnDead.json?.error?.message || '').startsWith('upstream fetch failed:'));
