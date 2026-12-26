@@ -1352,9 +1352,13 @@ function errorCodes(err) {
   }
   return codes;
 }
+export function isUpstreamHeadersTimeoutError(err) {
+  return errorCodes(err).includes('UND_ERR_HEADERS_TIMEOUT');
+}
 export function fetchFailureKind(err) {
   if (err?.name === 'AbortError' || err?.name === 'TimeoutError') return 'abort';
   const codes = errorCodes(err);
+  if (codes.includes('UND_ERR_HEADERS_TIMEOUT')) return 'abort';
   if (codes.includes('ENOTFOUND')) return 'dns';
   if (codes.some((c) => CERT_CODE_RE.test(c))) return 'cert';
   if (codes.some((c) => CONNECT_CODES.has(c) || c === 'CONNECT_ETIMEDOUT')) return 'connect';
@@ -1363,6 +1367,38 @@ export function fetchFailureKind(err) {
 }
 export function fetchFailureNoRetry(kind) {
   return kind === 'dns' || kind === 'cert' || kind === 'closed' || kind === 'reset';
+}
+
+// ── 上游响应头超时(两路本地代理共用) ───────────────────────────────────────────
+// 默认 300s 对齐 Node undici 全局 dispatcher 的 headersTimeout 上限;
+// 合法覆盖范围 [100, 300_000] ms,既保证测试与调优可控,又防 32 位 setTimeout 溢出或超出底层能力。
+export const DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS = 300_000;
+const MIN_UPSTREAM_HEADERS_TIMEOUT_MS = 100;
+const MAX_UPSTREAM_HEADERS_TIMEOUT_MS = DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS;
+
+export function resolveUpstreamHeadersTimeoutMs(raw) {
+  const value = arguments.length === 0 ? process.env.CGUI_UPSTREAM_HEADERS_TIMEOUT_MS : raw;
+  let ms;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) return DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS;
+    ms = value;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS;
+    ms = Number(trimmed);
+    if (!Number.isSafeInteger(ms)) return DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS;
+  } else {
+    return DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS;
+  }
+  if (ms < MIN_UPSTREAM_HEADERS_TIMEOUT_MS || ms > MAX_UPSTREAM_HEADERS_TIMEOUT_MS) {
+    return DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS;
+  }
+  return ms;
+}
+
+export function formatUpstreamHeadersTimeoutMessage(ms) {
+  const label = ms >= 1000 && ms % 1000 === 0 ? `${ms / 1000}s` : `${ms}ms`;
+  return `upstream fetch failed: upstream headers timeout (${label})`;
 }
 
 // ── 读服务商的错误响应体(有上限;超出停读并取消其余,不把未打码的剩余部分发给调用方)──────

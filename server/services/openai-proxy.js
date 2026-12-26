@@ -21,7 +21,9 @@ import { resolveUpstreamModel, noteModelFallback } from '../utils/model-fallback
 import {
   SUMMARY_NO_DATA_LINES, isPlainObject, pickUpstreamMsg, reasonFromBodyText, classifyUpstreamError, sendUpstreamError,
   sendNotReplyError, sendOkBodyError, fetchFailureKind, fetchFailureNoRetry, readCapped, UNREC_MAX_UNITS, PARSE_FAIL_MAX, MESSAGE_UNPROCESSABLE,
+  DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs, formatUpstreamHeadersTimeoutMessage, isUpstreamHeadersTimeoutError,
 } from '../utils/upstream-errors.js';
+export { DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs };
 import { recordUsageIssue } from './usage-issue-log.js';
 import {
   recordProxyTimingStart, updateProxyTimingFirstContent, finishProxyTiming, abortProxyTiming,
@@ -77,6 +79,21 @@ export function resolveConfiguredOpenAIProxyPort() {
 let upstream = null;
 let server = null;
 let boundPort = 0;
+let startPromise = null;
+let closingPromise = null;
+let cancelStart = null;
+let lifecycleGen = 0;
+
+function closeServerSafe(s) {
+  return new Promise((resolve) => {
+    try { s.closeAllConnections?.(); } catch {}
+    try {
+      s.close(() => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
 
 export function setOpenAIUpstream(next) {
   if (!next || !next.baseURL) {
@@ -1236,7 +1253,7 @@ async function handle(req, clientRes) {
   let inflight = null;
   let activeStream = null;
   let onClientClose = null;
-  let clientGone = false;
+  let clientGone = Boolean(clientRes.destroyed && !clientRes.writableEnded);
   const ctx = {
     secrets: [up.apiKey],
     startedAt,
@@ -1259,32 +1276,69 @@ async function handle(req, clientRes) {
   });
 
   // 连接超时:上游 TCP 连上却迟迟不吐响应头(错 baseURL/geo 卡/上游挂)时,无超时的
-  // fetch 会无限挂 → CLI 永久 "connecting" 无反馈(用户实报)。90s 到点 abort → 转 502 报错。
+  // fetch 会无限挂 → CLI 永久 "connecting" 无反馈(用户实报)。超时到点 abort → 转 502 报错。
   // 收到响应头(fetch settle)即 clearTimeout,故正文流式不受影响(长回复不会被切断)。
   const postUpstream = (payload) => {
     ctx.attemptStartedAt = Date.now();
+    const serialized = JSON.stringify(payload);
     const ac = new AbortController();
     inflight = ac;
-    if (clientGone) ac.abort();
-    const t = setTimeout(() => ac.abort(), 90000);
-    return fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` },
-      body: JSON.stringify(payload),
-      signal: ac.signal,
-      // 不跟随重定向:上游 3xx 会把带 apiKey 的请求引到任意主机(密钥外泄/SSRF)。
-      // 3xx 落到下方 !ok 分支按原逻辑解析错误体上报。
-      redirect: 'manual',
-    }).finally(() => clearTimeout(t));
+    const timeoutMs = resolveUpstreamHeadersTimeoutMs();
+    let timedOut = false;
+    let t = null;
+    if (clientGone) {
+      ac.abort();
+    } else {
+      t = setTimeout(() => {
+        if (clientGone || ac.signal.aborted) return;
+        timedOut = true;
+        ac.abort();
+      }, timeoutMs);
+    }
+    try {
+      return fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` },
+        body: serialized,
+        signal: ac.signal,
+        // 不跟随重定向:上游 3xx 会把带 apiKey 的请求引到任意主机(密钥外泄/SSRF)。
+        // 3xx 落到下方 !ok 分支按原逻辑解析错误体上报。
+        redirect: 'manual',
+      })
+        .finally(() => { if (t !== null) clearTimeout(t); })
+        .catch((err) => {
+          if ((timedOut || isUpstreamHeadersTimeoutError(err)) && !clientGone) {
+            const timeoutErr = new Error(formatUpstreamHeadersTimeoutMessage(timeoutMs), { cause: err });
+            timeoutErr.name = 'TimeoutError';
+            timeoutErr.upstreamHeadersTimeoutMs = timeoutMs;
+            throw timeoutErr;
+          }
+          throw err;
+        });
+    } catch (err) {
+      if (t !== null) clearTimeout(t);
+      throw err;
+    }
   };
 
+  if (clientGone) return;
   let upstreamResp;
   try {
     upstreamResp = await postUpstream(oaReq);
   } catch (err) {
+    if (clientGone) return;
+    if (typeof err?.upstreamHeadersTimeoutMs === 'number') {
+      sendUpstreamError(clientRes, {
+        status: 502,
+        message: formatUpstreamHeadersTimeoutMessage(err.upstreamHeadersTimeoutMs),
+        noRetry: true,
+        secrets: ctx.secrets,
+      });
+      return;
+    }
     const kind = fetchFailureKind(err);
     // auth-probe:收发途中连接被重置(如 DeepSeek 对错 Key 的大请求直接重置连接)才用同一把 Key 发一次最小探测,
-    // 探测得 401/403 才改回鉴权错误。连接没建立(域名、证书、连接被拒或超时)、自身 90s 超时或调用方断开、
+    // 探测得 401/403 才改回鉴权错误。连接没建立(域名、证书、连接被拒或超时)、自身响应头超时或调用方断开、
     // 服务商读完请求后关连接(other side closed)都不探测。
     if (kind === 'reset' && !clientGone) {
       const probe = await probeUpstreamAuth(url, { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` }, oaReq.model);
@@ -1305,6 +1359,7 @@ async function handle(req, clientRes) {
   if (!upstreamResp.ok) {
     // 错误体最多读 256KB(超出的部分不读、不转发)。
     let txt = (await readCapped(upstreamResp.body)).buf.toString('utf8');
+    if (clientGone) return;
     if (oaReq.reasoning_effort && /reasoning_effort|unsupported parameter|unknown parameter/i.test(txt)) {
       const retryReq = { ...oaReq };
       delete retryReq.reasoning_effort;
@@ -1315,6 +1370,7 @@ async function handle(req, clientRes) {
         }
         txt = (await readCapped(upstreamResp.body)).buf.toString('utf8');
       } catch {}
+      if (clientGone) return;
     }
     // r240:原因按格式表取(JSON 取字段,网页与纯文本取摘要),状态与别重试按归类表;
     // 400/413 的上下文超限改写保留(只收这两个状态:某些中转 429 限流文案含 "too many tokens")。
@@ -1400,23 +1456,128 @@ export function streamFromWeb(webStream) { // export 仅为可单测
 }
 
 export function startOpenAIProxy(port = resolveConfiguredOpenAIProxyPort() ?? PROXY_PORT) {
-  if (server) return boundPort;
-  server = http.createServer((req, res) => { handle(req, res).catch(() => { try { res.end(); } catch {} }); });
-  return new Promise((resolve) => {
+  if (server && boundPort > 0) return boundPort;
+  if (startPromise) return startPromise;
+
+  const gen = ++lifecycleGen;
+  let cancelled = false;
+  let settled = false;
+  let resolveStart = null;
+  let p = null;
+
+  const cancelCurrent = () => {
+    cancelled = true;
+    settle(0);
+  };
+
+  const settle = (result) => {
+    if (settled) return;
+    settled = true;
+    if (cancelStart === cancelCurrent) cancelStart = null;
+    if (startPromise === p) startPromise = null;
+    resolveStart(result);
+  };
+
+  p = new Promise((resolve) => {
+    resolveStart = resolve;
+  });
+  cancelStart = cancelCurrent;
+  startPromise = p;
+
+  (async () => {
+    if (closingPromise) {
+      await closingPromise;
+    }
+    if (cancelled || gen !== lifecycleGen) {
+      settle(0);
+      return;
+    }
+
+    const s = http.createServer((req, res) => { handle(req, res).catch(() => { try { res.end(); } catch {} }); });
+    server = s;
+    boundPort = 0;
+    let retriedEphemeral = false;
+
+    const cleanupCancelledServer = () => {
+      s.removeListener('error', onErr);
+      s.removeListener('listening', onListening);
+      // 吞掉取消后迟到的异步绑定错误（如 EADDRINUSE），防止未捕获 error 事件。
+      s.on('error', () => {});
+      if (server === s) {
+        server = null;
+        boundPort = 0;
+      }
+      closeServerSafe(s);
+    };
+
+    const onListening = () => {
+      if (cancelled || gen !== lifecycleGen || server !== s) {
+        cleanupCancelledServer();
+        settle(0);
+        return;
+      }
+      s.removeListener('error', onErr);
+      const addr = s.address();
+      boundPort = addr && typeof addr === 'object' ? addr.port : 0;
+      settle(boundPort);
+    };
+
     const onErr = (err) => {
+      if (cancelled || gen !== lifecycleGen || server !== s) {
+        cleanupCancelledServer();
+        settle(0);
+        return;
+      }
       // Preferred port busy → fall back to ephemeral so the proxy still works
       // this session (restart-robustness is lost only in this rare case).
-      if (err && err.code === 'EADDRINUSE' && port !== 0) {
-        server.removeListener('error', onErr);
-        server.listen(0, '127.0.0.1', () => { boundPort = server.address().port; resolve(boundPort); });
-      } else {
-        server = null; boundPort = 0; resolve(0);
+      if (err && err.code === 'EADDRINUSE' && port !== 0 && !retriedEphemeral) {
+        retriedEphemeral = true;
+        try {
+          s.listen(0, '127.0.0.1');
+        } catch {
+          cleanupCancelledServer();
+          settle(0);
+        }
+        return;
       }
+      cleanupCancelledServer();
+      settle(0);
     };
-    server.once('error', onErr);
-    server.listen(port, '127.0.0.1', () => {
-      boundPort = server.address().port;
-      resolve(boundPort);
-    });
+
+    s.on('error', onErr);
+    s.on('listening', onListening);
+
+    try {
+      s.listen(port, '127.0.0.1');
+    } catch {
+      cleanupCancelledServer();
+      settle(0);
+    }
+  })();
+
+  return p;
+}
+
+export function stopOpenAIProxy() {
+  lifecycleGen++;
+  const cancel = cancelStart;
+  if (cancel) {
+    cancelStart = null;
+    cancel();
+  }
+  const s = server;
+  if (!s) {
+    return closingPromise || Promise.resolve();
+  }
+  server = null;
+  boundPort = 0;
+  if (!s.listening) {
+    s.on('error', () => {});
+    s.once('listening', () => { closeServerSafe(s); });
+  }
+  const p = closeServerSafe(s).finally(() => {
+    if (closingPromise === p) closingPromise = null;
   });
+  closingPromise = p;
+  return p;
 }
