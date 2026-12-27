@@ -28,6 +28,7 @@ import { recordUsageIssue } from './usage-issue-log.js';
 import {
   recordProxyTimingStart, updateProxyTimingFirstContent, finishProxyTiming, abortProxyTiming,
 } from '../utils/proxy-timing.js';
+import { readDisableResponseCompressionSync } from '../routes/prefs.js';
 
 // R22/R24:上游 usage 无效/自相矛盾时,把结论(含原始数字)记进服务端自有存储。
 // CLI 落盘只留官方字段,自定义键会被丢掉,所以不能让说明只挂在 usage 上;这里用
@@ -1296,9 +1297,13 @@ async function handle(req, clientRes) {
       }, timeoutMs);
     }
     try {
+      const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` };
+      if (readDisableResponseCompressionSync()) {
+        headers['accept-encoding'] = 'identity';
+      }
       return fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` },
+        headers,
         body: serialized,
         signal: ac.signal,
         // 不跟随重定向:上游 3xx 会把带 apiKey 的请求引到任意主机(密钥外泄/SSRF)。

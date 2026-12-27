@@ -231,17 +231,40 @@ const settingsWriteError = (e, what = '带 MCP 拦截名单的临时设置文件
   new Error(`${what}写入失败(${e?.code || 'Error'}),未启动命令行`), { code: 'CLI_SETTINGS_WRITE_FAILED' });
 
 /**
- * r249b(接口 3.3):冷启动的命令行层设置(压缩联动 + .mcp.json 拦截名单,合成一个 --settings)落成临时文件 → { file, error }。
- * 两样都没有 → 不写。写不出时:带拦截名单 → error(调用方不起命令行,走起进程失败的报错与清理,兼容键随进程一起不留);
+ * r249b(接口 3.3) / r312:冷启动的命令行层设置(压缩联动 + .mcp.json 拦截名单 + 权限策略层,合成一个 --settings)落成临时文件 → { file, error }。
+ * 三样都没有 → 不写。若存在 permissions 字段则安全合并,防止不同层互相覆盖。
+ * 写不出时:带拦截名单或权限策略层 → 失败闭合返回 error(调用方不起命令行,走起进程失败的报错与清理,兼容键随进程一起不留);
  * 只有压缩联动 → error 为 null,照旧不带这份设置起。opts.dir、opts.write 只供单测注入。
  */
-export function writeSessionSettingsLayer({ acw = null, mcpjsonLayer = null } = {}, { dir = tmpdir(), write } = {}) {
-  const cliLayer = (acw || mcpjsonLayer) ? { ...acw, ...mcpjsonLayer } : null;
-  if (!cliLayer) return { file: null, error: null };
+export function writeSessionSettingsLayer({ acw = null, mcpjsonLayer = null, permissionsLayer = null } = {}, { dir = tmpdir(), write } = {}) {
+  const isObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+  const hasAcw = isObj(acw);
+  const hasMcp = isObj(mcpjsonLayer);
+  const hasPerm = isObj(permissionsLayer);
+  if (!hasAcw && !hasMcp && !hasPerm) return { file: null, error: null };
+  const cliLayer = {
+    ...(hasAcw ? acw : null),
+    ...(hasMcp ? mcpjsonLayer : null),
+    ...(hasPerm ? permissionsLayer : null),
+  };
+  const hasAnyPerms = (hasAcw && isObj(acw.permissions))
+    || (hasMcp && isObj(mcpjsonLayer.permissions))
+    || (hasPerm && isObj(permissionsLayer.permissions));
+  if (hasAnyPerms) {
+    cliLayer.permissions = {
+      ...(hasAcw && isObj(acw.permissions) ? acw.permissions : null),
+      ...(hasMcp && isObj(mcpjsonLayer.permissions) ? mcpjsonLayer.permissions : null),
+      ...(hasPerm && isObj(permissionsLayer.permissions) ? permissionsLayer.permissions : null),
+    };
+  }
   try {
     return { file: writePrivateFileSync(pathJoin(dir, tempSettingsName('acw')), JSON.stringify(cliLayer), write), error: null };
   } catch (e) {
-    return { file: null, error: mcpjsonLayer ? settingsWriteError(e) : null };
+    if (!hasMcp && !hasPerm) return { file: null, error: null };
+    const what = hasMcp && hasPerm
+      ? '带 MCP 拦截名单与权限策略的临时设置文件'
+      : (hasPerm ? '带权限策略的临时设置文件' : '带 MCP 拦截名单的临时设置文件');
+    return { file: null, error: settingsWriteError(e, what) };
   }
 }
 
@@ -2516,7 +2539,7 @@ function resolveCuDisableBrowserTools(explicit) {
   return readCuDisableBrowserToolsFromDisk();
 }
 
-export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone, cuDisableBrowserTools, headless }) { // export 仅为可单测
+export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone, cuDisableBrowserTools, headless, denyInsteadOfPrompting, disableResponseCompression }) { // export 仅为可单测
   const { nonPerm, perm } = readSettingsSplit();
   if (lastPermFp === null) lastPermFp = perm;              // 首次调用建基线,不推进代数
   else if (perm !== lastPermFp) {
@@ -2586,6 +2609,10 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
     ...(mjNone ? { mjNone: 1 } : {}),
     // r300: 无人值守自动化回合不与用户普通常驻进程互串（仅 headless=true 时出现，普通回合键逐字不变）。
     ...(headless ? { headless: 1 } : {}),
+    // r312: 自动化静默拒绝权限策略（--settings 临时层，起时定死）；仅开启时出现，关闭时键与改动前逐字相同。
+    ...(denyInsteadOfPrompting ? { denyInsteadOfPrompting: 1 } : {}),
+    // r312: 禁用响应压缩环境变量（spawn 时定死）；仅开启时出现，关闭时键与改动前逐字相同。
+    ...(disableResponseCompression ? { disableResponseCompression: 1 } : {}),
     // r230:这个工作区的 MCP 代数(按工作区停用 / 启用 MCP 服务器后加一);必须排在最后,为 0 时不出现(见 withMcpWsEpoch)。
     ...(mcpWs ? { mcpWs } : {}),
   });
@@ -3530,6 +3557,10 @@ async function handleChatPost(req, res) {
   const { off: mcpjsonOff, noMcp: mcpjsonNoMcp } = await mcpjsonLaunch(workingDir);
   const mcpjsonLayer = mcpjsonOff.length ? { disabledMcpjsonServers: mcpjsonOff } : null;
   const mcpjsonStrict = mcpjsonNoMcp ? { mcpServers: {}, strictMcpConfig: true } : null;
+  // r312: 仅定时自动化内部回合且显式开启时经 --settings 临时层注入 permissions.denyInsteadOfPrompting=true；普通会话恒 null。
+  const denyInsteadOfPrompting = internal?.kind === 'automation' && internal?.denyInsteadOfPrompting === true;
+  const permissionsLayer = denyInsteadOfPrompting ? { permissions: { denyInsteadOfPrompting: true } } : null;
+  const disableResponseCompression = childEnv.CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION === '1';
   const reuseKey = chatCompatKey({
     workingDir, appendSystemPrompt, promptSuggestions,
     mjOff: mcpjsonOff, mjNone: mcpjsonNoMcp,
@@ -3540,6 +3571,8 @@ async function handleChatPost(req, res) {
     amm: childEnv.CLAUDE_CODE_AUTO_MODE_MODEL ?? null,
     genui,
     headless: internal?.headless === true,
+    denyInsteadOfPrompting,
+    disableResponseCompression,
   });
   // r199:复用块包成闭包(块体原样不动,只此一份),由冷启前等待段之后的主流程调用,最多调两遍。返回 'handled' = 已回过应答
   // (复用成功回 200,或入口复核拒绝回了钩子给的应答);'stale' = 选中的进程这次用不成(已放锁、清占位);'none' = 没有可复用的空闲进程。
@@ -4236,9 +4269,9 @@ async function handleChatPost(req, res) {
   // 自动压缩窗口联动(1M 开关/provider contextWindow):per-spawn --settings 覆盖文件。
   // extraArgs 经 SDK 透传为 CLI --settings <path>;进程随流结束,文件在 finally 清理。
   const acw = acwSettings; // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)
-  // r249b(接口 3.3):文件带 .mcp.json 拦截名单却写不出时 sessionSettings.error 不为空,下面起进程处抛出:
+  // r249b(接口 3.3) / r312:文件带 .mcp.json 拦截名单或权限策略层却写不出时 sessionSettings.error 不为空,下面起进程处抛出:
   // 不起命令行,走起进程失败的报错与清理。
-  const sessionSettings = writeSessionSettingsLayer({ acw, mcpjsonLayer });
+  const sessionSettings = writeSessionSettingsLayer({ acw, mcpjsonLayer, permissionsLayer });
   const acwTmpFile = sessionSettings.file;
   if (acwTmpFile) options.extraArgs = { ...(options.extraArgs || {}), settings: acwTmpFile };
   // 手动禁用的 MCP 工具:模型这一回合看不到它们(解决 paper-search crossref 噪音等)。

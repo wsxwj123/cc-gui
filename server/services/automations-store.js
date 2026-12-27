@@ -576,6 +576,7 @@ export function toTaskDto(task, { includePrompt = true } = {}) {
     graceWindowMinutes: task.graceWindowMinutes,
     model: task.model ?? null,
     permissionMode: task.permissionMode,
+    denyInsteadOfPrompting: task.denyInsteadOfPrompting !== false,
     timeoutMinutes: task.timeoutMinutes,
     sessionMode: task.sessionMode,
     executionEnv: task.executionEnv,
@@ -846,6 +847,19 @@ export function validateTaskInput(rawBody, { isCreate = true, existingTask = nul
     throw new AutomationError(400, 'AUTO_BYPASS_CONFIRM_REQUIRED', '全放行模式需要显式二次确认');
   }
 
+  // denyInsteadOfPrompting（默认开；编辑缺省沿用现有值，兼容存量无此键旧任务默认 true）
+  let denyInsteadOfPrompting;
+  if (has('denyInsteadOfPrompting') && body.denyInsteadOfPrompting !== undefined) {
+    if (typeof body.denyInsteadOfPrompting !== 'boolean') {
+      throw new AutomationError(400, 'AUTO_INVALID_INPUT', 'denyInsteadOfPrompting 必须为布尔值');
+    }
+    denyInsteadOfPrompting = body.denyInsteadOfPrompting;
+  } else if (isCreate) {
+    denyInsteadOfPrompting = true;
+  } else {
+    denyInsteadOfPrompting = existingTask.denyInsteadOfPrompting !== false;
+  }
+
   // timeoutMinutes
   let timeoutMinutes;
   if (has('timeoutMinutes') && body.timeoutMinutes !== undefined) {
@@ -905,6 +919,7 @@ export function validateTaskInput(rawBody, { isCreate = true, existingTask = nul
     graceWindowMinutes,
     model,
     permissionMode,
+    denyInsteadOfPrompting,
     timeoutMinutes,
     sessionMode,
     executionEnv,

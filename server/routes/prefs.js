@@ -53,6 +53,14 @@ export function readMediaLyricsEnabledSync() {
   catch { return true; }
 }
 
+// r312:「禁用模型响应压缩」开关 disableResponseCompression(默认关)的同步读取。
+// 供 cleanChildEnv、openai-proxy、anthropic-proxy 即时读取。
+// 文件不存在、损坏、键缺失或值不是布尔 true → false;只读,不改写文件。
+export function readDisableResponseCompressionSync() {
+  try { return parsePrefsJson(readFileSync(PREFS_PATH, 'utf-8'))?.disableResponseCompression === true; }
+  catch { return false; }
+}
+
 // r298: 联网歌词开关关闭时的进程内通知钩子（供 lyricsService 立即清 LRU 并 abort 在途上游请求，避免循环依赖）。
 const mediaLyricsDisabledHooks = new Set();
 export function registerMediaLyricsDisabledHook(fn) {
@@ -522,6 +530,30 @@ router.put('/prefs/media-lyrics', async (req, res) => {
     }
   }
   broadcast({ type: 'media-lyrics', enabled });
+  res.json({ ok: true, enabled });
+});
+
+// r312:「禁用模型响应压缩」偏好开关（默认关）。
+// 开启后同时作用于 CLI 环境变量（CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION=1）与两路本地代理上游请求头（Accept-Encoding: identity）。
+router.get('/prefs/disable-response-compression', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.json({ enabled: readDisableResponseCompressionSync() });
+});
+router.put('/prefs/disable-response-compression', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.enabled !== 'boolean') {
+    return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: 'enabled 必须是布尔值' });
+  }
+  const { enabled } = body;
+  try {
+    await updatePrefs((prefs) => { prefs.disableResponseCompression = enabled; });
+  } catch {
+    return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '保存失败，请重试' });
+  }
+  broadcast({ type: 'disable-response-compression', enabled });
   res.json({ ok: true, enabled });
 });
 

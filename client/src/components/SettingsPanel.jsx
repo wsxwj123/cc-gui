@@ -68,6 +68,7 @@ const SETTINGS_INDEX = [
   { id: 'set-restore-last', tab: 'session', title: '启动时恢复上次会话', keys: '启动 恢复 上次 会话 Home 首页 restore' },
   { id: 'set-max-budget', tab: 'session', title: '对话花费上限', keys: '花费 预算 budget 成本 上限 美元' },
   { id: 'set-prompt-snapshot', tab: 'session', title: '缓存优化', keys: '缓存 cache 前缀 动态 快照 snapshot 系统提示 carved slate toolsearch 工具搜索 mcp 阻塞 连接 nonblocking' },
+  { id: 'set-disable-response-compression', tab: 'session', title: '禁用模型响应压缩', keys: '压缩 compression gzip 代理 截断 中转 CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION' },
   { id: 'set-auto-compact', tab: 'session', title: '自动压缩窗口', keys: '压缩 compact token 上下文 窗口' },
   { id: 'set-small-fast-model', tab: 'session', title: '轻量快速模型', keys: '模型 标题 haiku 快速 small fast' },
   { id: 'set-xsession', tab: 'session', title: '跨会话消息', keys: '跨会话 消息 转发 卡片 其它会话 sendmessage 原生 引导 xsession' },
@@ -2815,6 +2816,7 @@ function SessionTab({ settings, onSave, onEnvPatch, saving }) {
       <div id="set-restore-last"><RestoreLastSessionToggle /></div>
       <div id="set-max-budget"><MaxBudgetInput /></div>
       <div id="set-prompt-snapshot"><PromptCacheSnapshotToggle /></div>
+      <div id="set-disable-response-compression"><DisableResponseCompressionToggle /></div>
       <div id="set-auto-compact"><AutoCompactWindowSelect settings={settings} onSave={onSave} saving={saving} /></div>
       <div id="set-small-fast-model"><SmallFastModelInput env={env} onEnvPatch={onEnvPatch} saving={saving} /></div>
       <div id="set-xsession"><XsessionSettingsSection /></div>
@@ -2935,6 +2937,84 @@ function MediaLyricsSection() {
         </div>
         {err && <div data-testid="media-lyrics-error" className="text-[11px] text-error font-body">{err}</div>}
       </div>
+    </div>
+  );
+}
+
+// r312:「禁用模型响应压缩」开关（默认关）。
+// 遇到代理或中转站截断压缩响应流时开启，同时作用于 CLI 环境变量与两路本地代理上游请求头。
+function DisableResponseCompressionToggle() {
+  const [enabled, setEnabled] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [err, setErr] = useState('');
+  const touchedRef = useRef(false);
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const r = await fetch('/api/prefs/disable-response-compression', { cache: 'no-store' });
+        const body = await r.json().catch(() => null);
+        if (alive && !touchedRef.current && r.ok && typeof body?.enabled === 'boolean') {
+          setEnabled(body.enabled);
+        }
+      } catch {}
+    })();
+    return () => { alive = false; };
+  }, []);
+  const toggle = async () => {
+    if (pending) return;
+    const prev = enabled;
+    const next = !prev;
+    touchedRef.current = true;
+    setErr('');
+    setEnabled(next);
+    setPending(true);
+    try {
+      const r = await fetch('/api/prefs/disable-response-compression', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+      });
+      const body = await r.json().catch(() => null);
+      if (!r.ok || !body?.ok) throw new Error(body?.error || '保存失败，请重试');
+      setEnabled(body.enabled === true);
+    } catch (e) {
+      setEnabled(prev);
+      setErr(`未能保存，开关已恢复原状：${e?.message || '保存失败，请重试'}`);
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <div data-testid="disable-response-compression-section" className="bg-canvas-warm border border-canvas-deep rounded-lg">
+      <div className="px-3 py-2.5 flex items-center gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">
+            <span>禁用模型响应压缩</span>
+            <EffectBadge level="immediate" />
+          </div>
+          <div className="text-[10.5px] text-ink-faint font-body">
+            遇到代理或中转站截断压缩响应流时开启，同时作用于 CLI 环境变量（CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION=1）与本地代理上游请求头（Accept-Encoding: identity）。默认关闭。
+          </div>
+        </div>
+        <button
+          type="button"
+          data-testid="toggle-disable-response-compression"
+          role="switch"
+          aria-checked={enabled}
+          onClick={toggle}
+          aria-label="禁用模型响应压缩"
+          className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${enabled ? 'bg-accent' : 'bg-ink-faint/30'}`}
+          title={enabled ? '已开启' : '已关闭'}
+        >
+          <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${enabled ? 'left-[18px]' : 'left-0.5'}`} />
+        </button>
+      </div>
+      {err && (
+        <div className="px-3 pb-2.5">
+          <div data-testid="disable-response-compression-error" className="text-[11px] text-error font-body">{err}</div>
+        </div>
+      )}
     </div>
   );
 }

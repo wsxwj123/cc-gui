@@ -30,6 +30,7 @@ import { collectRealToolResultIds } from '../utils/tool-result-reconcile.js';
 import { normalizeUserIdInBody } from '../utils/user-id-normalize.js';
 import { resolveUpstreamModel, noteModelFallback } from '../utils/model-fallback.js';
 import { recordProxyTimingStart, abortProxyTiming } from '../utils/proxy-timing.js';
+import { readDisableResponseCompressionSync } from '../routes/prefs.js';
 
 // Fixed loopback port (distinct from openai-proxy's 8788) so the URL written into
 // settings.json survives watchdog restarts. Ephemeral fallback if it's taken.
@@ -348,6 +349,12 @@ async function handle(req, clientRes) {
         'anthropic-version': req.headers['anthropic-version'] || '2023-06-01',
       };
       if (req.headers['anthropic-beta']) ctHeaders['anthropic-beta'] = req.headers['anthropic-beta'];
+      const ctIncomingAe = typeof req.headers['accept-encoding'] === 'string'
+        ? req.headers['accept-encoding'].trim().toLowerCase()
+        : '';
+      if (readDisableResponseCompressionSync() || ctIncomingAe === 'identity') {
+        ctHeaders['accept-encoding'] = 'identity';
+      }
       const r = await fetch(up.baseURL + req.url, {
         method: 'POST', headers: ctHeaders, body, signal: ac2.signal, redirect: 'manual',
       }).finally(() => clearTimeout(t2));
@@ -391,6 +398,12 @@ async function handle(req, clientRes) {
   };
   if (req.headers['anthropic-beta']) headers['anthropic-beta'] = req.headers['anthropic-beta'];
   if (req.headers['accept']) headers['accept'] = req.headers['accept'];
+  const incomingAe = typeof req.headers['accept-encoding'] === 'string'
+    ? req.headers['accept-encoding'].trim().toLowerCase()
+    : '';
+  if (readDisableResponseCompressionSync() || incomingAe === 'identity') {
+    headers['accept-encoding'] = 'identity';
+  }
 
   const url = up.baseURL + req.url;
   // r240/r255:打码用的凭证 = 本次实际发出的 x-api-key 与 Authorization(去掉 Bearer)的值,再并入配置里的 Key;
