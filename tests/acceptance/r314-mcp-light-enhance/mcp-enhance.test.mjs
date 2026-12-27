@@ -97,8 +97,13 @@ describe('r314 MCP Server message 透出与 MCP Skills 补全', () => {
     const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r314-mcp-')));
     const home = path.join(tmp, 'home');
     const binDir = path.join(tmp, 'bin');
+    const appDataDir = path.join(tmp, 'appdata');
+    const localAppDataDir = path.join(tmp, 'localappdata');
     fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.claude-gui'), { recursive: true });
     fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(appDataDir, { recursive: true });
+    fs.mkdirSync(localAppDataDir, { recursive: true });
 
     // 跨平台假 claude：模拟 2.1.358 `claude mcp get <name>` 四种响应
     const fakeCliJs = path.join(binDir, 'fake-claude.mjs');
@@ -151,22 +156,34 @@ process.exit(1);
     } else {
       fs.writeFileSync(shimPath, `#!/bin/sh\nexec "${process.execPath}" "${fakeCliJs}" "$@"\n`, { mode: 0o755 });
     }
+    fs.writeFileSync(
+      path.join(home, '.claude-gui', 'claude-bin.json'),
+      JSON.stringify({ path: shimPath }),
+      'utf8',
+    );
 
     const port = await findFreePort(6741, 6769);
     const baseUrl = `http://127.0.0.1:${port}`;
+    const childEnv = { ...process.env };
+    for (const k of Object.keys(childEnv)) {
+      if (k.toLowerCase() === 'path') delete childEnv[k];
+    }
+    const existingPath = process.env.PATH || process.env.Path || '';
+    Object.assign(childEnv, {
+      HOME: home,
+      USERPROFILE: home,
+      APPDATA: appDataDir,
+      LOCALAPPDATA: localAppDataDir,
+      CLAUDE_CONFIG_DIR: '',
+      PORT: String(port),
+      CGUI_NO_OPEN: '1',
+      CGUI_DISABLE_FILE_WATCHER: '1',
+      PATH: `${binDir}${path.delimiter}${existingPath}`,
+    });
     const child = spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], {
       cwd: ROOT,
-      env: {
-        ...process.env,
-        HOME: home,
-        USERPROFILE: home,
-        CLAUDE_CONFIG_DIR: '',
-        PORT: String(port),
-        CGUI_NO_OPEN: '1',
-        CGUI_DISABLE_FILE_WATCHER: '1',
-        PATH: `${binDir}${path.delimiter}${process.env.PATH || ''}`,
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      env: childEnv,
+      stdio: ['ignore', 'ignore', 'pipe'],
     });
     let stderrLog = '';
     child.stderr.on('data', (d) => { stderrLog += String(d); });
@@ -178,7 +195,7 @@ process.exit(1);
           child.once('exit', () => { clearTimeout(t); r(); });
         });
       }
-      fs.rmSync(tmp, { recursive: true, force: true });
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     });
 
     await waitHealth(baseUrl);
@@ -293,7 +310,7 @@ process.exit(1);
     const home = path.join(tmp, 'home');
     const ws = path.join(home, 'ws');
     fs.mkdirSync(ws, { recursive: true });
-    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     const baseCommands = [
       { name: 'compact', description: 'Compact', builtin: true },
