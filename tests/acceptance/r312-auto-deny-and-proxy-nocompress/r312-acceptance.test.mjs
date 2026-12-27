@@ -217,19 +217,20 @@ test('新行为2: permissions.denyInsteadOfPrompting 仅通过自动化回合注
 });
 
 test('新行为3: CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION 开关读写、cleanChildEnv 注入与本地代理 Accept-Encoding: identity', async () => {
-  // 1) 默认关闭
+  // 1) 默认关闭（与既有 /prefs/image-inline、/prefs/media-lyrics 同口径 { enabled }）
   let r = await api('GET', '/prefs/disable-response-compression');
   assert.equal(r.status, 200);
-  assert.equal(r.body?.disableResponseCompression, false);
+  assert.equal(r.body?.enabled, false);
 
   // 非布尔值拒 400
-  const bad = await api('PUT', '/prefs/disable-response-compression', { disableResponseCompression: '1' });
+  const bad = await api('PUT', '/prefs/disable-response-compression', { enabled: '1' });
   assert.equal(bad.status, 400);
 
   // 2) 开启并持久化
-  r = await api('PUT', '/prefs/disable-response-compression', { disableResponseCompression: true });
+  r = await api('PUT', '/prefs/disable-response-compression', { enabled: true });
   assert.equal(r.status, 200);
-  assert.equal(r.body?.disableResponseCompression, true);
+  assert.equal(r.body?.ok, true);
+  assert.equal(r.body?.enabled, true);
 
   // 3) cleanChildEnv 校验（开启注入 =1、settings.json 显式 ='0' 时尊重用户值、关闭时不注入）
   const { out: envOut } = await runIsolatedNode(`
@@ -315,9 +316,10 @@ test('新行为3: CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION 开关读写、cleanC
   assert.match(proxyOut, /PROXY_OK/);
 
   // 5) 关闭开关后 cleanChildEnv 不再注入
-  r = await api('PUT', '/prefs/disable-response-compression', { disableResponseCompression: false });
+  r = await api('PUT', '/prefs/disable-response-compression', { enabled: false });
   assert.equal(r.status, 200);
-  assert.equal(r.body?.disableResponseCompression, false);
+  assert.equal(r.body?.ok, true);
+  assert.equal(r.body?.enabled, false);
   const { out: offOut } = await runIsolatedNode(`
     import assert from 'node:assert/strict';
     import { cleanChildEnv } from './server/utils/child-env.js';
@@ -342,5 +344,5 @@ test('回归: bypassPermissions 二次确认与既有偏好接口读写不受影
 
   const imgInline = await api('GET', '/prefs/image-inline');
   assert.equal(imgInline.status, 200);
-  assert.equal(imgInline.body?.imageInline, true);
+  assert.equal(imgInline.body?.enabled, true);
 });
