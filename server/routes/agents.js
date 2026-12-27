@@ -523,7 +523,7 @@ function bgHookRunner() {
 // 只在用户确实有 ANTHROPIC_* 环境变量时才判(否则 providerEnv 本就该是空的);只 log。
 async function checkSettingsMergeSentinel(sinceMs) {
   try {
-    const userEnv = JSON.parse(await readFile(join(homedir(), '.claude', 'settings.json'), 'utf-8'))?.env || {};
+    const userEnv = JSON.parse((await readFile(join(homedir(), '.claude', 'settings.json'), 'utf-8')).replace(/^\uFEFF/, ''))?.env || {};
     if (!Object.keys(userEnv).some((k) => k.startsWith('ANTHROPIC_'))) return;
     const jobsDir = join(homedir(), '.claude', 'jobs');
     let newest = null;

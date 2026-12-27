@@ -432,9 +432,15 @@ router.post('/permissions/respond/:id', async (req, res) => {
     } finally {
       if (decision === 'allow' && sidKey) resolvingAutoDenialSessions.delete(sidKey);
     }
-    // 异步窗口内卡片已被并发撤除或会话已清场：中止结算，幂等返回不续跑。
+    // 异步窗口内卡片已被并发撤除或会话已清场：中止结算，若卡片仍滞留 pending 表则立刻清理并广播终态，幂等返回不续跑。
     if (outcome?.stale === true || !isStillActive()) {
       slot.resolving = false;
+      if (pending.get(id) === slot) {
+        pending.delete(id);
+        if (settle(slot, { decision: 'deny', reason: '状态已变更' })) {
+          broadcast({ type: 'permission:resolved', id, decision: 'deny' });
+        }
+      }
       return res.json({ ok: true, alreadyResolved: true, autoContinue: false });
     }
     pending.delete(id);

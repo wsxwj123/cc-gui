@@ -45,6 +45,28 @@ const COMMAND_RULE_TOOLS = new Set(['Bash', 'PowerShell']);
 const CONTENT_REQUIRED_TOOLS = new Set([...FILE_RULE_TOOLS, ...COMMAND_RULE_TOOLS, 'WebFetch']);
 const SAFE_TOOL_NAME_RE = /^[A-Za-z0-9_.:-]+$/;
 const PROTECTED_SETTINGS_BASENAME_RE = /^settings(\..+)?\.json$/i;
+const GLOB_META_RE = /[*?[\]{}]/;
+// Runner / Shell / 解释器 / 任意命令执行器：作为 Bash/PowerShell `:*` 前缀规则首词时一律拒绝（即使带参数，防止前缀放行任意子命令或代码执行；精确命令不受影响）。
+const RUNNER_OR_SHELL_PREFIX_WORDS = new Set([
+  'env', 'nohup', 'exec', 'command', 'builtin', 'nice', 'renice', 'time', 'timeout',
+  'setsid', 'busybox', 'stdbuf', 'coproc', 'noglob', 'caffeinate',
+  'sudo', 'su', 'doas',
+  'sh', 'bash', 'zsh', 'dash', 'ash', 'ksh', 'fish', 'csh', 'tcsh',
+  'cmd', 'powershell', 'pwsh',
+  'python', 'python3', 'node', 'deno', 'bun', 'perl', 'ruby', 'php', 'lua',
+  'awk', 'gawk', 'mawk', 'sed', 'find', 'xargs',
+  'eval', 'source',
+]);
+// 高危裸前缀词头：仅单词形态 `Bash(<cmd>:*)` 时一律拒绝（避免覆盖全部子命令/包管理/网络下载/文件破坏）。
+const UNSAFE_BARE_PREFIX_WORDS = new Set([
+  ...RUNNER_OR_SHELL_PREFIX_WORDS,
+  'git', 'npm', 'pnpm', 'yarn', 'npx', 'pip', 'pip3', 'uv', 'brew',
+  'curl', 'wget',
+  'chmod', 'chown', 'chgrp', 'dd', 'mv', 'cp', 'rm', 'rmdir', 'del', 'erase', 'rd', 'tee', 'ln',
+  'tar', 'rsync', 'ssh', 'scp', 'docker', 'kubectl', 'make',
+]);
+const SHELL_PREFIX_META_RE = /[;|&`<>]|\$\(/;
+const ENV_ASSIGN_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 // 路径规则按 gitignore 写法匹配:* ? [ ] \ { } 会被当通配或转义,结尾空白会被去掉 —— 含这些的路径不写规则(不给「始终允许」)。
 const UNSAFE_RULE_PATH_CHARS = /[*?[\]\\{}]|\s$/;
 function hasControlChar(s) {
@@ -103,43 +125,184 @@ function parsePermissionRuleSpec(rule) {
   return null;
 }
 
+function globSegmentToRegExp(seg) {
+  let out = '^';
+  for (let i = 0; i < seg.length; i += 1) {
+    const ch = seg[i];
+    if (ch === '*') {
+      out += '.*';
+    } else if (ch === '?') {
+      out += '.';
+    } else if (ch === '[') {
+      const close = seg.indexOf(']', i + 1);
+      if (close === -1) return null;
+      let inner = seg.slice(i + 1, close);
+      if (inner.startsWith('!')) inner = `^${inner.slice(1)}`;
+      out += `[${inner.replace(/\\/g, '\\\\')}]`;
+      i = close;
+    } else if (ch === '{') {
+      const close = seg.indexOf('}', i + 1);
+      if (close === -1) return null;
+      const body = seg.slice(i + 1, close);
+      if (body.includes('{')) return null;
+      const alts = body.split(',').map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      out += `(?:${alts.join('|')})`;
+      i = close;
+    } else {
+      out += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  out += '$';
+  try {
+    return new RegExp(out, 'i');
+  } catch {
+    return null;
+  }
+}
+
+/** 单段 glob 是否可能匹配目标字面量（无法安全解析的畸形 glob 保守视为匹配）。 */
+function globSegmentMayMatch(seg, literal) {
+  if (!seg) return false;
+  if (!GLOB_META_RE.test(seg)) return seg.toLowerCase() === literal.toLowerCase();
+  const re = globSegmentToRegExp(seg);
+  return re ? re.test(literal) : true;
+}
+
+function isPureWildcardSeg(seg) {
+  return /^\*+$/.test(seg);
+}
+
+function extractCommandFirstWord(prefix) {
+  const tokens = prefix.trim().split(/\s+/).filter(Boolean);
+  let idx = 0;
+  while (idx < tokens.length && ENV_ASSIGN_TOKEN_RE.test(tokens[idx])) idx += 1;
+  const cmdTokens = tokens.slice(idx);
+  if (!cmdTokens.length) return { word: '', cmdTokens: [] };
+  const rawFirst = cmdTokens[0].replace(/^['"]+|['"]+$/g, '');
+  const base = rawFirst.split(/[/\\]/).pop() || '';
+  const word = base.replace(/\.(?:exe|cmd|bat|com|ps1)$/i, '').toLowerCase();
+  return { word, cmdTokens };
+}
+
 function ruleTargetsProtectedPath(spec, { cwd, home, pathApi, fsApi, platform }) {
   const norm = spec.replace(/\\/g, '/').trim();
   if (!norm) return true;
-  // 去掉末尾递归/单层通配，保留前缀路径以识别受保护配置目录/文件及根目录/家目录
+  const hasAnyGlob = GLOB_META_RE.test(norm);
+  const ci = pathApi.sep === '\\' || platform === 'win32' || platform === 'darwin';
+  const fold = (s) => (ci ? String(s).toLowerCase() : String(s));
+
+  // 1) 字符串段级通配/字面兜底检查：拦截任意可能触及 .claude/settings*.json 或 .claude.json 的规则
+  const rawSegs = norm.split('/').filter(Boolean);
+  for (let i = 0; i < rawSegs.length; i += 1) {
+    const seg = rawSegs[i];
+    const segFold = fold(seg);
+    // 命中 .claude 或可匹配 .claude 的非纯星号通配段（如 .claud?、.cl*、.*、[.c]laude）
+    if (!isPureWildcardSeg(seg) && globSegmentMayMatch(seg, '.claude')) {
+      const next = rawSegs[i + 1];
+      if (!next || GLOB_META_RE.test(next) || PROTECTED_SETTINGS_BASENAME_RE.test(next)) return true;
+    }
+    // 命中 .claude.json 或可覆盖 .claude.json / settings.json 的非纯星号通配段（如 .claude.js*、*.json、**/*.json）
+    if (!isPureWildcardSeg(seg) && globSegmentMayMatch(seg, '.claude.json')) return true;
+    // 无目录锚点且仅剩匹配 settings*.json 的通配（如 **/settings*.json、settings*.json）
+    if (i === rawSegs.length - 1 && !isPureWildcardSeg(seg)
+      && (globSegmentMayMatch(seg, 'settings.json') || globSegmentMayMatch(seg, 'settings.local.json'))) {
+      const prev = rawSegs[i - 1];
+      if (!prev || prev === '**' || prev === '*' || globSegmentMayMatch(prev, '.claude')) return true;
+    }
+    // 显式字面 .claude / .claude.json
+    if (segFold === '.claude.json') return true;
+  }
+
+  // 去掉末尾递归/单层通配，保留前缀路径以识别盘根/根目录/家目录及逃逸路径
   const withoutGlob = norm.replace(/\/+(?:\*\*|\*|\?)+$/, '');
   const candidateRaw = withoutGlob || norm;
-  // Claude 路径规则以 `//abs/path` 表达文件系统绝对路径（对应单 `/` 绝对路径）
+
+  // 2) 显式识别并规范化 Windows 盘符形态（跨平台生效，封堵 Edit(C:/**)、Edit(//C:/**)、Edit(C:/foo/../../**) 等绕过）
+  const winDriveMatch = candidateRaw.match(/^\/+([A-Za-z]:(?:\/.*)?)$/) || candidateRaw.match(/^([A-Za-z]:(?:\/.*)?)$/);
+  if (winDriveMatch) {
+    const winRaw = winDriveMatch[1].replace(/\//g, '\\');
+    const winNormalizedInput = /^[A-Za-z]:$/.test(winRaw) ? `${winRaw}\\` : winRaw;
+    const winStaticPart = winNormalizedInput.split(/[*?[\]{}]/)[0].replace(/\\+$/, '') || winNormalizedInput;
+    const winCheckInput = /^[A-Za-z]:$/.test(winStaticPart) ? `${winStaticPart}\\` : winStaticPart;
+    const winResolved = path.win32.resolve(winCheckInput);
+    const winRoot = path.win32.parse(winResolved).root;
+    if (winResolved.toLowerCase() === winRoot.toLowerCase()) return true;
+    if (hasAnyGlob && (platform === 'win32' || pathApi.sep === '\\')) {
+      if (dirAuthRefused(winResolved, home, path.win32, fsApi || DEFAULT_FS, 'win32')) return true;
+    }
+    // 若盘符路径前缀含通配符且静态段落在盘根（如 Edit(C:/*/.claude/settings.json)）
+    if (GLOB_META_RE.test(winNormalizedInput)) {
+      const prefixResolved = path.win32.resolve(winCheckInput);
+      if (prefixResolved.toLowerCase() === path.win32.parse(prefixResolved).root.toLowerCase()) return true;
+    }
+    // 检查非盘根的 Windows 路径是否指向 .claude 配置或 home 根
+    const winBn = path.win32.basename(winResolved).toLowerCase();
+    const winPn = path.win32.basename(path.win32.dirname(winResolved)).toLowerCase();
+    if (winBn === '.claude' || winBn === '.claude.json') return true;
+    if (winPn === '.claude' && PROTECTED_SETTINGS_BASENAME_RE.test(winBn)) return true;
+    if (typeof home === 'string' && /^[A-Za-z]:[\\/]/.test(home)) {
+      if (dirAuthRefused(winResolved, home, path.win32, fsApi || DEFAULT_FS, 'win32')) return true;
+    }
+    return false;
+  }
+
+  // 3) POSIX / 相对路径检查：Claude 路径规则以 `//abs/path` 表达文件系统绝对路径（对应单 `/` 绝对路径）
   let fsPath = candidateRaw;
   if (fsPath.startsWith('//')) fsPath = fsPath.slice(1);
   if (/^~(?:$|\/)/.test(fsPath)) {
     if (!home) return true;
     fsPath = fsPath === '~' ? home : pathApi.join(home, fsPath.slice(2));
   }
-  const hasGlobInPrefix = /[*?[\]{}]/.test(fsPath);
-  const ci = pathApi.sep === '\\' || platform === 'win32' || platform === 'darwin';
-  const fold = (s) => (ci ? String(s).toLowerCase() : String(s));
-
-  // 字符串级兜底检查受保护 .claude 片段（含通配规则如 **/.claude/settings.json）
-  const segs = norm.split('/').filter(Boolean).map((s) => fold(s));
-  for (let i = 0; i < segs.length; i += 1) {
-    if (segs[i] === '.claude') {
-      const next = segs[i + 1];
-      if (!next || next === '*' || next === '**' || PROTECTED_SETTINGS_BASENAME_RE.test(next)) return true;
-    }
-    if (segs[i] === '.claude.json') return true;
-  }
-
-  if (hasGlobInPrefix) return false;
 
   const base = typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : null;
-  const resolvedInput = pathApi.isAbsolute(fsPath)
-    ? pathApi.resolve(fsPath)
-    : (base ? pathApi.resolve(base, fsPath) : null);
-  if (!resolvedInput) return false;
+  const hasGlobInPrefix = GLOB_META_RE.test(fsPath);
 
+  if (hasGlobInPrefix) {
+    // 取第一个含通配符段之前的静态目录锚点；无有效静态锚点或相对路径缺 cwd 时 fail-closed 拒绝
+    const fsSegs = fsPath.split('/');
+    const staticSegs = [];
+    for (const s of fsSegs) {
+      if (GLOB_META_RE.test(s)) break;
+      staticSegs.push(s);
+    }
+    const staticAnchor = staticSegs.join('/');
+    if (!staticAnchor || staticAnchor === '/') return true;
+    if (!pathApi.isAbsolute(staticAnchor) && !base) return true;
+    const anchorResolved = pathApi.isAbsolute(staticAnchor)
+      ? pathApi.resolve(staticAnchor)
+      : pathApi.resolve(base, staticAnchor);
+    const realFn = fsApi?.realpathSync || DEFAULT_FS.realpathSync;
+    const anchorReal = realpathNearest(anchorResolved, pathApi, realFn);
+    if (dirAuthRefused(anchorResolved, home, pathApi, fsApi || DEFAULT_FS, platform)
+      || dirAuthRefused(anchorReal, home, pathApi, fsApi || DEFAULT_FS, platform)) {
+      return true;
+    }
+    if (!pathApi.isAbsolute(staticAnchor) && base
+      && !isPathInsideDirs(anchorResolved, [base], { cwd: base, pathApi, fsApi: fsApi || DEFAULT_FS, platform })) {
+      return true;
+    }
+    return false;
+  }
+
+  // 非绝对路径：含通配符或含 `..` 逃逸且缺 cwd 时 fail-closed 拒绝
+  const isAbsFsPath = pathApi.isAbsolute(fsPath);
+  if (!isAbsFsPath && !base) {
+    if (hasAnyGlob || rawSegs.includes('..')) return true;
+    return false;
+  }
+
+  const resolvedInput = isAbsFsPath
+    ? pathApi.resolve(fsPath)
+    : pathApi.resolve(base, fsPath);
   const realFn = fsApi?.realpathSync || DEFAULT_FS.realpathSync;
   const resolvedReal = realpathNearest(resolvedInput, pathApi, realFn);
+
+  // 相对路径（尤其含 `..`）不得逃逸出 cwd 工作区
+  if (!isAbsFsPath && base
+    && !isPathInsideDirs(resolvedInput, [base], { cwd: base, pathApi, fsApi: fsApi || DEFAULT_FS, platform })) {
+    return true;
+  }
+
   const homeTargets = [];
   if (typeof home === 'string' && home) {
     const hAbs = pathApi.resolve(home);
@@ -154,7 +317,7 @@ function ruleTargetsProtectedPath(spec, { cwd, home, pathApi, fsApi, platform })
     if (homeTargets.includes(fold(cand))) return true;
   }
   // 含通配（如 Edit(//Users/**) 或 Edit(//home/alice/**)）且锚定根目录、家目录或其上级 → 拒绝
-  if (withoutGlob !== norm && (dirAuthRefused(resolvedInput, home, pathApi, fsApi || DEFAULT_FS, platform)
+  if (hasAnyGlob && (dirAuthRefused(resolvedInput, home, pathApi, fsApi || DEFAULT_FS, platform)
     || dirAuthRefused(resolvedReal, home, pathApi, fsApi || DEFAULT_FS, platform))) {
     return true;
   }
@@ -165,7 +328,8 @@ function ruleTargetsProtectedPath(spec, { cwd, home, pathApi, fsApi, platform })
  * 永久权限规则安全底线校验（前后端规则构造、守卫与 settings.json 写盘全链路共用）：
  * - 拒绝控制字符（含 \r/\n）、不配对括号、空规则体 `Tool()` / `Tool(   )`
  * - 拒绝宽泛规则（Bash(*)/Bash(:*)/Edit(*)/Edit(**)/Edit(/**)/Write(*)/裸命令或裸文件工具等）
- * - 拒绝危险命令规则与指向受保护 Claude 配置文件/目录（.claude/settings*.json、.claude.json）的规则
+ * - 拒绝 runner/shell 包装词及高危裸词头 `:*` 前缀通配规则（如 Bash(env:*)/Bash(git:*)/Bash(find:*)）
+ * - 拒绝危险命令规则与指向受保护 Claude 配置文件/目录（.claude/settings*.json、.claude.json）及盘根/逃逸路径的规则
  */
 export function isSafeAlwaysAllowRule(rule, { cwd = null, home = homedir(), pathApi = path, fsApi = DEFAULT_FS, platform = process.platform } = {}) {
   const parsed = parsePermissionRuleSpec(rule);
@@ -178,9 +342,17 @@ export function isSafeAlwaysAllowRule(rule, { cwd = null, home = homedir(), path
   if (COMMAND_RULE_TOOLS.has(toolName)) {
     if (/^[*\s:?]+$/.test(spec)) return false;
     if (/^[*?:]/.test(spec)) return false;
-    const prefix = spec.endsWith(':*') ? spec.slice(0, -2).trim() : spec;
+    const isPrefixRule = spec.endsWith(':*');
+    const prefix = isPrefixRule ? spec.slice(0, -2).trim() : spec;
     if (!prefix || /[*?]/.test(prefix)) return false;
     if (!/[A-Za-z0-9_/\\.-]/.test(prefix)) return false;
+    if (isPrefixRule) {
+      if (SHELL_PREFIX_META_RE.test(prefix)) return false;
+      const { word, cmdTokens } = extractCommandFirstWord(prefix);
+      if (!word) return false;
+      if (RUNNER_OR_SHELL_PREFIX_WORDS.has(word)) return false;
+      if (cmdTokens.length === 1 && UNSAFE_BARE_PREFIX_WORDS.has(word)) return false;
+    }
     if (isDangerousCommand(toolName, { command: prefix }) || isNarrowConfirmCommand(toolName, { command: prefix })) {
       return false;
     }

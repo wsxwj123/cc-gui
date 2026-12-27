@@ -80,6 +80,7 @@ function renderInput(toolName, input) {
 const ESC_CHAR = String.fromCharCode(27);
 const BEL_CHAR = String.fromCharCode(7);
 const ANSI_OSC_RE = new RegExp(`${ESC_CHAR}\\][^${BEL_CHAR}${ESC_CHAR}]*(?:${BEL_CHAR}|${ESC_CHAR}\\\\)`, 'g');
+const ANSI_OSC_UNTERMINATED_RE = new RegExp(`${ESC_CHAR}\\][^${BEL_CHAR}${ESC_CHAR}]*$`, 'g');
 const ANSI_CSI_RE = new RegExp(`${ESC_CHAR}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
 const ANSI_OTHER_ESC_RE = new RegExp(`${ESC_CHAR}[@-Z\\\\-_]`, 'g');
 const INVISIBLE_CTRL_RE = new RegExp(
@@ -89,6 +90,7 @@ const INVISIBLE_CTRL_RE = new RegExp(
 function stripAnsiText(text) {
   return String(text || '')
     .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_OSC_UNTERMINATED_RE, '')
     .replace(ANSI_CSI_RE, '')
     .replace(ANSI_OTHER_ESC_RE, '')
     .replace(INVISIBLE_CTRL_RE, '');

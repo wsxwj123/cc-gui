@@ -973,3 +973,202 @@ test('R1 受控续跑：peek 不焚票、非 auto 模式拒绝、appendSystemPro
     fs.rmSync(ws, { recursive: true, force: true });
   }
 });
+
+test('R2 安全审计封堵：受保护配置通配绕过、Windows 盘根与无 cwd 相对通配、Runner/高危前缀通配全拒绝', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r316-unit-r2-rules-'));
+  try {
+    const home = path.join(tmp, 'home');
+    const ws = path.join(home, 'ws');
+    fs.mkdirSync(path.join(ws, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+
+    // 1) 受保护配置路径通配绕过全拦截
+    const protectedBypassRules = [
+      'Edit(.claude/*.json)',
+      'Edit(.claude/settings*.json)',
+      'Edit(.claude/set*)',
+      'Edit(.claude/[s]ettings.json)',
+      'Edit(.claud?/settings.json)',
+      'Edit(.cl*/settings.json)',
+      'Edit(.claude.js*)',
+      'Edit(.claude.j?on)',
+      'Edit(**/*.json)',
+      'Edit(*.json)',
+      'Edit(**/*.claude*)',
+      `Edit(/${path.join(ws, '.claude', '*.json')})`,
+      `Edit(/${path.join(ws, '.claude', 'settings*.json')})`,
+      `Edit(/${path.join(ws, '.claud?', 'settings.json')})`,
+      `Edit(/${path.join(home, '.claude.js*')})`,
+      'Write(**/*.json)',
+    ];
+    for (const r of protectedBypassRules) {
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), false, `必须拦截受保护配置通配绕过: ${r}`);
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: null, home }), false, `无 cwd 时同样必须拦截: ${r}`);
+    }
+
+    // 2) Windows 盘符根通配与无 cwd 相对通配/逃逸 Fail-Closed 拒绝
+    const winAndEscapeRules = [
+      'Edit(C:/**)',
+      'Edit(//C:/**)',
+      'Edit(/C:/*)',
+      'Edit(C:\\**)',
+      'Edit(C:)',
+      'Edit(C:/)',
+      'Edit(C:/*.txt)',
+      'Edit(C:/foo/../../**)',
+      'Edit(src/../../**)',
+      'Edit(../**)',
+      'Edit(src/../../outside.txt)',
+    ];
+    for (const r of winAndEscapeRules) {
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: null, home }), false, `无 cwd 必须拒绝: ${r}`);
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), false, `有 cwd 同样必须拒绝盘根或逃逸: ${r}`);
+    }
+    // 无 cwd 时相对通配 Fail-Closed；有 cwd 且严格留在工作区内时放行
+    assert.equal(isSafeAlwaysAllowRule('Edit(src/*.js)', { cwd: null, home }), false, '无 cwd 相对通配必须 fail-closed');
+    assert.equal(isSafeAlwaysAllowRule('Edit(src/*.js)', { cwd: ws, home }), true, '有 cwd 且在工作区内的合法通配可放行');
+    assert.equal(isSafeAlwaysAllowRule('Edit(//x/**)', { cwd: ws, home }), true, '特定非受保护子目录通配保持兼容');
+
+    // 3) Runner 包装词、Shell/解释器与高危裸前缀 `:*` 绕过全拦截
+    const unsafePrefixRules = [
+      'Bash(env:*)',
+      'Bash(/usr/bin/env:*)',
+      'Bash(env FOO=1:*)',
+      'Bash(FOO=1 env:*)',
+      'Bash(FOO=1:*)',
+      'Bash(nohup:*)',
+      'Bash(nohup echo:*)',
+      'Bash(timeout 5:*)',
+      'Bash(sudo:*)',
+      'Bash(bash:*)',
+      'Bash(bash -c:*)',
+      'Bash(sh:*)',
+      'Bash(powershell.exe:*)',
+      'Bash(cmd.exe:*)',
+      'Bash(git:*)',
+      'Bash(find:*)',
+      'Bash(find .:*)',
+      'Bash(xargs:*)',
+      'Bash(python3:*)',
+      'Bash(python3 -c:*)',
+      'Bash(node:*)',
+      'Bash(node -e:*)',
+      'Bash(npm:*)',
+      'Bash(pnpm:*)',
+      'Bash(curl:*)',
+      'Bash(rm:*)',
+      'Bash(chmod:*)',
+      'Bash(echo ok; rm:*)',
+      'PowerShell(pwsh.exe:*)',
+    ];
+    for (const r of unsafePrefixRules) {
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), false, `必须拒绝高危前缀规则: ${r}`);
+    }
+
+    // 精确安全命令与安全具体子命令前缀保持放行
+    const safeCmdRules = [
+      'Bash(echo hello)',
+      'Bash(git status)',
+      'Bash(git status:*)',
+      'Bash(npm run test:*)',
+      'Bash(npm test:*)',
+      'Bash(node scripts/check.mjs)',
+    ];
+    for (const r of safeCmdRules) {
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), true, `合法安全命令不应误杀: ${r}`);
+    }
+
+    // appendUserAllowRules 写盘前同样拒绝以上全部 R2 绕过规则
+    const settingsFile = path.join(tmp, 'r2-settings.json');
+    for (const r of ['Edit(.claude/*.json)', 'Edit(C:/**)', 'Edit(src/../../**)', 'Bash(env:*)', 'Bash(git:*)']) {
+      await assert.rejects(
+        () => appendUserAllowRules([r], { settingsPath: settingsFile, home }),
+        (err) => err?.status === 409 && err?.code === 'ALWAYS_ALLOW_SUPPRESSED',
+      );
+    }
+    assert.equal(fs.existsSync(settingsFile), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R2 permissions.js stale 分支清理滞留 pending 卡并广播终态、pricing BOM 解析与 chat.js init 降级同步 sdkMode', async () => {
+  // 1) permissions.js stale 分支必须删除滞留 pending 卡片并广播 permission:resolved，避免 25s 周期对账拉回僵尸卡
+  const { clients } = await import('../../server/broadcast.js');
+  const app = express();
+  app.use(express.json());
+  app.use('/api', permRouter);
+  const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  const base = `http://127.0.0.1:${server.address().port}/api`;
+  const broadcasted = [];
+  const fakeClient = { readyState: 1, send: (raw) => { try { broadcasted.push(JSON.parse(raw)); } catch {} } };
+  clients.add(fakeClient);
+  try {
+    const card = requestAutoDenialCard({
+      sessionId: 'sid-r2-stale-cleanup',
+      cwd: '/tmp',
+      toolName: 'Bash',
+      toolInput: { command: 'echo stale' },
+      toolUseID: 'tu-r2-stale',
+      decisionReason: 'blocked',
+      noAlways: false,
+      alwaysRules: ['Bash(echo stale)'],
+    }, {
+      // 模拟异步响应期间发现会话已不再是 auto 模式（卡片尚在 pending 表内，未由外部清场删除）
+      onRespond: async () => ({ stale: true }),
+    });
+
+    const pendBefore = (await (await fetch(`${base}/permissions/pending`)).json()).items;
+    const item = pendBefore.find((x) => x.id === card.id);
+    assert.ok(item, '响应前卡片应在 pending 表中');
+
+    const resp = await fetch(`${base}/permissions/respond/${card.id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'X-CGUI-Nonce': item.nonce },
+      body: JSON.stringify({ decision: 'allow', userConfirmed: true }),
+    });
+    assert.equal(resp.status, 200);
+    const body = await resp.json();
+    assert.deepEqual(body, { ok: true, alreadyResolved: true, autoContinue: false });
+
+    const pendAfter = (await (await fetch(`${base}/permissions/pending`)).json()).items;
+    assert.equal(pendAfter.some((x) => x.id === card.id), false, 'stale 返回后卡片必须立即从 pending 表移除');
+    assert.equal(
+      broadcasted.some((m) => m?.type === 'permission:resolved' && m.id === card.id && m.decision === 'deny'),
+      true,
+      'stale 清理滞留卡片时必须广播 permission:resolved 通知前端摘除',
+    );
+  } finally {
+    clients.delete(fakeClient);
+    dropAllAutoDenials();
+    await new Promise((r) => server.close(r));
+  }
+
+  // 2) pricing.js 正确剥离 settings.json 的 UTF-8 BOM
+  const bomSettingsPath = path.join(fakeHome, '.claude', 'settings.json');
+  fs.writeFileSync(
+    bomSettingsPath,
+    `\uFEFF${JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic' } })}`,
+    'utf8',
+  );
+  const { resolveCurrentPriceScope } = await import('../../server/routes/pricing.js');
+  const scope = await resolveCurrentPriceScope();
+  assert.equal(scope.resolved, true, '带 UTF-8 BOM 的 settings.json 必须正确解析出当前 provider 价目范围');
+  assert.ok(scope.presetIds.some((id) => id.includes('deepseek')), `应识别 deepseek 预设，实际: ${JSON.stringify(scope)}`);
+
+  // 3) 验证 chat.js 关键不变量源码锚（init 降级同步 sdkMode、finalize 仅非 closing 置 normalFinishClose、pumpFailed 清零、拒票关闭空闲槽）
+  const chatSrc = fs.readFileSync(path.join(process.cwd(), 'server/routes/chat.js'), 'utf8');
+  assert.ok(
+    chatSrc.includes('if (typeof m.permissionMode === \'string\' && VALID_PERMISSION_MODES.has(m.permissionMode) && m.permissionMode !== slot.sdkMode)')
+      && chatSrc.includes('slot.sdkMode = m.permissionMode;'),
+    'system/init 降级回报有效模式时必须同步更新 slot.sdkMode',
+  );
+  assert.ok(
+    chatSrc.includes('if (!slot.closing && !slot.pumpEnded && !slot.abort?.signal?.aborted)'),
+    'finalize() 仅在非 closing/非 aborted 时允许标记 normalFinishClose',
+  );
+  assert.ok(
+    chatSrc.includes('slot.pumpFailed = true;') && chatSrc.includes('&& !slot.abort?.signal?.aborted\n    && !slot.pumpFailed'),
+    '消息泵异常退出必须标记 pumpFailed 并在 finishSlot 中禁用 preserveAutoDenial',
+  );
+});

@@ -686,7 +686,7 @@ app.get('/api/model', async (req, res) => {
     // 时显示,让显示与实际一致。
     let defaultEffort = '';
     try {
-      const s = JSON.parse(readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf-8'));
+      const s = JSON.parse(readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf-8').replace(/^\uFEFF/, ''));
       defaultEffort = s.env?.CLAUDE_CODE_EFFORT_LEVEL || '';
     } catch {}
     // r10-9:当前激活 provider 的每模型思考能力声明(null = 无声明,全档可用)。

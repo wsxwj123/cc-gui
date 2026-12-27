@@ -1648,7 +1648,9 @@ function finishSlot(slot, procId) {
   slot.finishedAt = Date.now();
   try { slot.nulWatcher?.close(); } catch {}
   sweepWinNulFiles(slot.cwd);
-  const preserveAutoDenial = slot.normalFinishClose === true || slot.replacingForRebuild === true;
+  const preserveAutoDenial = (slot.normalFinishClose === true || slot.replacingForRebuild === true)
+    && !slot.abort?.signal?.aborted
+    && !slot.pumpFailed;
   try { dropPendingForSlot(slot, procId, { reason: 'CLI 进程已退出', skipAutoDenial: preserveAutoDenial }); } catch {}
   if (!preserveAutoDenial && slot.sessionId) {
     const sidKey = normalizeSessionKey(slot.sessionId);
@@ -2295,10 +2297,17 @@ function watchHookTimeout(slot, signal, toolName, toolUseID) {
   }
 }
 
-// 调用里的绝对文件路径(Write / Edit / MultiEdit / Read 用 file_path,NotebookEdit 用 notebook_path);认不出返回 null。
+// 调用里的绝对文件路径(Write / Edit / MultiEdit / Read 用 file_path,NotebookEdit 用 notebook_path);遍历非空路径避免 file_path: "" 短路。
 function inputFilePath(input) {
-  const p = input && typeof input === 'object' ? (input.file_path ?? input.notebook_path ?? input.path) : null;
-  return typeof p === 'string' && p && isAbsolute(p) ? p : null;
+  if (!input || typeof input !== 'object') return null;
+  for (const key of ['file_path', 'notebook_path', 'path']) {
+    const p = input[key];
+    if (typeof p === 'string' && p.trim()) {
+      const trimmed = p.trim();
+      if (isAbsolute(trimmed)) return trimmed;
+    }
+  }
+  return null;
 }
 // 档位读出错(取值器抛错)按「认不出档位」处理:不算原生档,由 makePreToolUseHook 外层兜底按读不出档位答复(r227)。
 function readGuiMode(slot) {
@@ -2478,8 +2487,9 @@ export function makeCanUseTool(slot) {
     // r225 安全修复三:「授权此目录」实际授权的目录(命令行建议优先,否则规范化推出);根目录、家目录及其上级不允许整体授权。放进挂起记录给卡片显示。
     // r241:只有工作区外路径卡有「授权此目录」,工作区内的路径询问不算。
     const dirAuth = boundary && !insideWorkspace ? resolveDirAuthTarget({ blockedPath: boundary, toolName, cwd: slot.cwd, suggestions: opts.suggestions, home: homedir() }) : null;
-    // r316: 接入统一禁持久化安全守卫（7 级优先级），同时覆盖未检查回退、suppressAlwaysAllowRule、危险命令、受保护配置、越界与 classifyAllShell。
-    const guardWorkspaceDirs = (slot.guiMode === 'auto' || decisionReasonType === 'classifier')
+    // r316: 接入统一禁持久化安全守卫（7 级优先级），统一采用 effectiveSlotMode(slot) 判定当前生效模式。
+    const activeMode = effectiveSlotMode(slot);
+    const guardWorkspaceDirs = (activeMode === 'auto' || decisionReasonType === 'classifier')
       ? slotWorkspaceDirs(slot)
       : null;
     const guards = evaluateNoAlwaysGuards({
@@ -2492,7 +2502,7 @@ export function makeCanUseTool(slot) {
       protectedFile,
       suppressAlwaysAllowRule,
       autoModeUnchecked,
-      mode: slot.guiMode,
+      mode: activeMode,
       suggestions: opts.suggestions,
     });
     const alwaysUpdates = guards.alwaysUpdates;
@@ -4095,7 +4105,6 @@ async function handleChatPostInner(req, res, contCtx) {
               const receipt = parsePermissionModeReceipt(sdkPermMode, rawReceipt, { expectReceipt: slotExpectsPermissionReceipt(s) });
               if (receipt.status === 'invalid') {
                 console.warn(`[chat] 复用热切收到非法或缺失权限模式回执(${receipt.reason || receipt.rawMode})，中止空闲进程转冷启`);
-                s.replacingForRebuild = true;
                 abortUnswitchedSlot(s);
                 return 'stale';
               }
@@ -4108,9 +4117,10 @@ async function handleChatPostInner(req, res, contCtx) {
               s.sdkMode = sdkPermMode;
             } catch (e) {
               // 放弃复用,关旧开新(超时后晚到的结果不改 sdkMode:赋值只在按时兑现时才跑)
-              s.replacingForRebuild = true;
-              if (e?.controlTimeout) abortUnswitchedSlot(s);
-              else {
+              if (e?.controlTimeout) {
+                abortUnswitchedSlot(s);
+              } else {
+                s.replacingForRebuild = true;
                 s.closing = true;
                 try { s.input.close(); } catch {}
               }
@@ -4136,12 +4146,10 @@ async function handleChatPostInner(req, res, contCtx) {
             try { s.input.close(); } catch {}
             return rejectWithdrawn();
           }
-          // r316: 复用提交点核销续跑票据并强锁定 chosenMode === 'auto'（拒绝时关闭已动过的空闲进程并返 409）。
+          // r316: 复用提交点核销续跑票据并强锁定 chosenMode === 'auto'（拒绝时无条件关闭已清 idleTimer 的空闲进程防泄漏，并返 409）。
           if (!commitContinuationTicketOrReject()) {
-            if (reuseModeMismatch || chosenMode !== 'auto') {
-              s.closing = true;
-              try { s.input.close(); } catch {}
-            }
+            s.closing = true;
+            try { s.input.close(); } catch {}
             return 'handled';
           }
           // 重置回合级状态(新回合从干净缓冲开始;上一回合内容客户端已消费或以 jsonl 为准)
@@ -4182,6 +4190,7 @@ async function handleChatPostInner(req, res, contCtx) {
           resetTurnAutoDenialTracking(s);
           s.normalFinishClose = false;
           s.replacingForRebuild = false;
+          s.pumpFailed = false;
           s.activeContinuation = contCtx.state ? { denialId: contCtx.state.denialId, fp: contCtx.state.fp } : null;
           // r214:会话常驻开关按这条消息走(它是页面本地设置、每条消息带上来;不进兼容键)。这一回合收尾时 finalize 据它决定去留:
           // 常驻开 → 按空闲回收时长留着;常驻关 → 只在手上还有新鲜活后台任务时留着,都结束、收尾宽限过后就关。不同步的话,常驻开时起的进程被
@@ -4584,6 +4593,7 @@ async function handleChatPostInner(req, res, contCtx) {
     activeContinuation: contCtx.state ? { denialId: contCtx.state.denialId, fp: contCtx.state.fp } : null,
     normalFinishClose: false,
     replacingForRebuild: false,
+    pumpFailed: false,
     metricsTracker: new TurnMetricsTracker(),
   };
   slot.metricsTracker.startTurn(Date.now(), { isCompact: isManualCompactPrompt(turnPrompt) });
@@ -5003,7 +5013,9 @@ async function handleChatPostInner(req, res, contCtx) {
       if (idleMs !== null) slot.idleTimer = setTimeout(idleReclaim, idleMs);
       else slot.idleTimer = null;
     } else {
-      slot.normalFinishClose = true;
+      if (!slot.closing && !slot.pumpEnded && !slot.abort?.signal?.aborted) {
+        slot.normalFinishClose = true;
+      }
       try { input.close(); } catch {}
     }
   };
@@ -5342,6 +5354,9 @@ async function handleChatPostInner(req, res, contCtx) {
         // 用户以为在跑自动档、实际是逐步确认。只读 + 发一行,不碰任何时序与 slot 生命周期。
         if (m.type === 'system' && m.subtype === 'init') {
           slot.effectiveMode = m.permissionMode;
+          if (typeof m.permissionMode === 'string' && VALID_PERMISSION_MODES.has(m.permissionMode) && m.permissionMode !== slot.sdkMode) {
+            slot.sdkMode = m.permissionMode;
+          }
           // r103:GUI 侧认定的窗口随 init 下发(徽章分母据此不被 CLI 自报值顶掉)。
           // 只发一行系统消息,不碰任何时序;无解析(官方 OAuth / 规则未命中)不发,
           // 前端保持"采 CLI 自报"的旧行为。
@@ -5648,6 +5663,9 @@ async function handleChatPostInner(req, res, contCtx) {
         }
       }
     } catch (e) {
+      slot.pumpFailed = true;
+      slot.normalFinishClose = false;
+      slot.replacingForRebuild = false;
       if (!isSelfAbortError(e, abort.signal)) {
         await clearRewindOnStartFailure(e?.message || String(e)); // r217(接口 3.3):启动阶段报错退出 → 删回退点、先发 cgui_rewind_cleared
         // r225:命令行拒收执行前检查的设置时会话起不来,日志带上这份配置便于对照。第 20e 条:只在起进程阶段(吐出 init 之前)写;

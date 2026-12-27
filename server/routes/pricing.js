@@ -25,7 +25,7 @@ const ANTHROPIC_ACTIVE_PATH = join(homedir(), '.claude-gui', 'anthropic-active.j
 const LOOPBACK_RE = /^https?:\/\/(127(\.\d+){3}|localhost|\[::1\])(:|\/|$)/i;
 
 async function readJsonFile(path) {
-  try { return JSON.parse(await readFile(path, 'utf-8')); } catch { return null; }
+  try { return JSON.parse((await readFile(path, 'utf-8')).replace(/^\uFEFF/, '')); } catch { return null; }
 }
 
 function hostOf(url) {
