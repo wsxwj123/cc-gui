@@ -236,6 +236,7 @@ router.get('/agents/active', async (req, res) => {
       // r198:活动段编号与被用户停止的那一段(chat.js activitySegment)。页面的停止闩锁据此判断"被停的那一段过去了没有"。
       ...(typeof p.segment === 'string' ? { segment: p.segment } : {}),
       ...(p.stoppedSegment ? { stoppedSegment: p.stoppedSegment } : {}),
+      ...(Array.isArray(p.liveSubagents) && p.liveSubagents.length ? { liveSubagents: p.liveSubagents } : {}),
     });
     seenPids.add(Number(p.pid));
     if (p.sessionId) seenSessionIds.add(p.sessionId);
@@ -474,7 +475,36 @@ router.post('/workflow-run/resume', async (req, res) => {
     return res.status(400).json({ ok: false, code: 'WORKFLOW_INVALID_INPUT', error: '缺少必填参数或工作流标识格式非法' });
   }
 
-  // 2) 解析并门禁校验 cwd（缺失时从母会话记录真实 cwd 回填）
+  // 2) 读任何磁盘文件之前，先 realpath(projectsRoot) + 逐段 lstat 校验项目目录与母转写文件（阻断软链穿越）
+  const projectsRoot = join(homedir(), '.claude', 'projects');
+  let projectsRealRoot = null;
+  try {
+    projectsRealRoot = await realpath(projectsRoot);
+  } catch (e) {
+    if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') {
+      return res.status(500).json({ ok: false, code: 'WORKFLOW_RESUME_FAILED', error: '读取工作流快照目录失败' });
+    }
+  }
+  if (projectsRealRoot) {
+    const mainSegs = [
+      join(projectsRealRoot, projectHash),
+      join(projectsRealRoot, projectHash, `${sid}.jsonl`),
+    ];
+    for (const seg of mainSegs) {
+      let ms;
+      try {
+        ms = await lstat(seg);
+      } catch (e) {
+        if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') break;
+        return res.status(500).json({ ok: false, code: 'WORKFLOW_RESUME_FAILED', error: '读取会话元数据失败' });
+      }
+      if (ms.isSymbolicLink()) {
+        return res.status(400).json({ ok: false, code: 'WORKFLOW_INVALID_INPUT', error: '会话记录路径包含非法符号链接' });
+      }
+    }
+  }
+
+  // 3) 解析并门禁校验 cwd（缺失时从母会话记录真实 cwd 回填）
   const recorded = await readSessionRecordedCwdAndMode(sid, { projectHash });
   const rawCwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : (recorded.cwd || '');
   if (!rawCwd) {
@@ -485,24 +515,22 @@ router.post('/workflow-run/resume', async (req, res) => {
     return res.status(400).json({ ok: false, code: 'WORKFLOW_INVALID_INPUT', error: '工作目录无效或未通过安全校验' });
   }
 
-  // 3) plan 只读规划模式硬拒（不越权切档）
-  const reqMode = typeof body.permissionMode === 'string' ? body.permissionMode : null;
+  // 4) plan 只读规划模式硬拒（不越权切活进程档；无存活进程且用户显式传入合法非 plan 档时按用户所选放行）
+  const reqMode = typeof body.permissionMode === 'string' && body.permissionMode ? body.permissionMode : null;
   const liveMode = getLiveSessionPermissionMode(sid);
-  const effectiveMode = liveMode || recorded.permissionMode || 'default';
-  if (reqMode === 'plan' || effectiveMode === 'plan') {
+  const hasExplicitNonPlanMode = Boolean(reqMode && reqMode !== 'plan' && RESUME_ALLOWED_MODES.has(reqMode));
+  if (
+    reqMode === 'plan'
+    || liveMode === 'plan'
+    || (!liveMode && !hasExplicitNonPlanMode && recorded.permissionMode === 'plan')
+  ) {
     return res.status(409).json({ ok: false, code: 'WORKFLOW_PLAN_MODE_FORBIDDEN', error: '当前会话处于只读规划模式，无法执行工作流断点续跑' });
   }
+  const effectiveMode = liveMode || (hasExplicitNonPlanMode ? reqMode : (recorded.permissionMode || 'default'));
 
-  // 4) 快照读取：realpath(projectsRoot) → 4 段逐段 lstat 软链门（软链 400）→ 404 → 413 → 422
-  const projectsRoot = join(homedir(), '.claude', 'projects');
-  let projectsRealRoot;
-  try {
-    projectsRealRoot = await realpath(projectsRoot);
-  } catch (e) {
-    if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') {
-      return res.status(404).json({ ok: false, code: 'WORKFLOW_NOT_FOUND', error: '找不到指定工作流快照' });
-    }
-    return res.status(500).json({ ok: false, code: 'WORKFLOW_RESUME_FAILED', error: '读取工作流快照目录失败' });
+  // 5) 快照读取：4 段逐段 lstat 软链门（软链 400）→ 404 → 413 → 422
+  if (!projectsRealRoot) {
+    return res.status(404).json({ ok: false, code: 'WORKFLOW_NOT_FOUND', error: '找不到指定工作流快照' });
   }
   const target = workflowSnapshotPath(projectHash, sid, runId, { projectsRealRoot, join });
   if (!target) {

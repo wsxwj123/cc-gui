@@ -32,7 +32,16 @@ import {
 import {
   workflowAgentStopVerdict,
   resolveLiveTaskForStop,
+  makePreToolUseHook,
+  makeCanUseTool,
 } from '../../server/routes/chat.js';
+import {
+  readSessionRecordedCwdAndMode,
+  verifySubagentOwnership,
+} from '../../server/services/session-reader.js';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import os from 'node:os';
 import {
   sanitizeUserFollowupText as clientSanitizeUserFollowupText,
   subagentDraftKey,
@@ -159,6 +168,77 @@ test('2. evaluateInternalTurnGuard：白名单精确校验、allowedToolUseId �
   const wfNoArgs = { kind: 'workflow-resume', expectedRunId: RUN, expectedScriptPath: '/real/wf.mjs', expectedArgs: undefined, allowedToolUseId: null };
   assert.equal(evaluateInternalTurnGuard(wfNoArgs, 'Workflow', { scriptPath: '/real/wf.mjs', resumeFromRunId: RUN, args: {} }, 'tun1').allow, false);
   assert.equal(evaluateInternalTurnGuard(wfNoArgs, 'Workflow', { scriptPath: '/real/wf.mjs', resumeFromRunId: RUN }, 'tun2').allow, true);
+
+  // 2c. 致命-3：深嵌套对象（6000 层）与深嵌套数组（10500 层）非递归比对零栈溢出
+  let deepObjA = { leaf: 42 };
+  let deepObjB = { leaf: 42 };
+  let deepObjC = { leaf: 99 };
+  for (let i = 0; i < 6000; i += 1) {
+    deepObjA = { a: deepObjA };
+    deepObjB = { a: deepObjB };
+    deepObjC = { a: deepObjC };
+  }
+  assert.equal(isJsonDeepEqual(deepObjA, deepObjB), true, '6000 层相同嵌套对象应返回 true 且不抛 RangeError');
+  assert.equal(isJsonDeepEqual(deepObjA, deepObjC), false, '6000 层不同叶值对象应返回 false 且不抛 RangeError');
+
+  let deepArrA = [1];
+  let deepArrB = [1];
+  let deepArrC = [2];
+  for (let i = 0; i < 10500; i += 1) {
+    deepArrA = [deepArrA];
+    deepArrB = [deepArrB];
+    deepArrC = [deepArrC];
+  }
+  assert.equal(isJsonDeepEqual(deepArrA, deepArrB), true, '10500 层相同嵌套数组应返回 true 且不抛 RangeError');
+  assert.equal(isJsonDeepEqual(deepArrA, deepArrC), false, '10500 层不同叶值数组应返回 false 且不抛 RangeError');
+
+  const wfDeepGuard = {
+    kind: 'workflow-resume',
+    expectedRunId: RUN,
+    expectedScriptPath: '/real/wf.mjs',
+    expectedArgs: deepObjA,
+    allowedToolUseId: null,
+  };
+  assert.equal(
+    evaluateInternalTurnGuard(wfDeepGuard, 'Workflow', { scriptPath: '/real/wf.mjs', resumeFromRunId: RUN, args: deepObjB }, 'tuw_deep_ok').allow,
+    true,
+  );
+  assert.equal(
+    evaluateInternalTurnGuard(wfDeepGuard, 'Workflow', { scriptPath: '/real/wf.mjs', resumeFromRunId: RUN, args: deepObjC }, 'tuw_deep_bad').allow,
+    false,
+  );
+});
+
+test('2b. makePreToolUseHook 与 makeCanUseTool：internalGuard 遭遇异常一律 fail-closed 拒绝', async () => {
+  const throwingGuard = {
+    kind: 'workflow-resume',
+    get expectedRunId() { throw new Error('boom-guard'); },
+    expectedScriptPath: '/real/wf.mjs',
+    expectedArgs: undefined,
+    allowedToolUseId: null,
+  };
+  const slot = {
+    runId: 'sdk-guard-err',
+    sessionId: SID,
+    guiMode: 'default',
+    thirdPartyProvider: false,
+    listeners: new Set(),
+    earlyLines: [],
+    eventLog: [],
+    seq: 0,
+    internalGuard: throwingGuard,
+  };
+  const preHook = makePreToolUseHook(slot);
+  const preOut = await preHook({
+    tool_name: 'Workflow',
+    tool_input: { scriptPath: '/real/wf.mjs', resumeFromRunId: RUN },
+    tool_use_id: 'tu_boom_1',
+  }, 'tu_boom_1');
+  assert.equal(preOut?.hookSpecificOutput?.permissionDecision, 'deny', 'PreToolUse internalGuard 异常必须 fail-closed deny');
+
+  const canUse = makeCanUseTool(slot);
+  const canOut = await canUse('Workflow', { scriptPath: '/real/wf.mjs', resumeFromRunId: RUN }, { toolUseID: 'tu_boom_2' });
+  assert.equal(canOut?.behavior, 'deny', 'canUseTool internalGuard 异常必须 fail-closed deny');
 });
 
 test('3. workflow-progress：validateWorkflowScriptPath（含 path.win32 注入）、workflowJournalPath 6 段与 classifyWorkflowResumability 4 级优先级', () => {
@@ -359,9 +439,15 @@ test('5. 前端纯函数：双键归位、turnEpoch 防死锁回滚、baseHistor
   assert.equal(rbs[0].patch.status, 'done');
   assert.equal(rbs[0].patch.terminalAuthoritative, true);
   assert.equal(rbs[0].patch.followupError, FOLLOWUP_DEADLOCK_ERROR_TEXT);
-  // 流关闭兜底同时回滚 tu_future_epoch，仍不动 tu_started
-  const rbsClose = collectFollowupDeadlockRollbacks({ activeAgents: agentsForRb, pid: 'sdk-9', streamClosed: true });
-  assert.deepEqual(rbsClose.map((r) => r.origKey).sort(), ['tu_future_epoch', 'tu_stuck']);
+  // 进程退出兜底（procExited: true）才同时回滚 tu_future_epoch，仍不动 tu_started；单回合 streamClosed 带精确 epoch=2 不误伤 epoch=3
+  const rbsSingleTurnClose = collectFollowupDeadlockRollbacks({
+    activeAgents: agentsForRb, pid: 'sdk-9', settledTurnEpoch: 2, streamClosed: true, procExited: false,
+  });
+  assert.deepEqual(rbsSingleTurnClose.map((r) => r.origKey), ['tu_stuck'], '单回合流关闭带精确 epoch=2 不得误回滚 epoch=3');
+  const rbsProcExit = collectFollowupDeadlockRollbacks({
+    activeAgents: agentsForRb, pid: 'sdk-9', settledTurnEpoch: 2, streamClosed: true, procExited: true,
+  });
+  assert.deepEqual(rbsProcExit.map((r) => r.origKey).sort(), ['tu_future_epoch', 'tu_stuck']);
 
   // 5c. baseHistoryLen 乐观追问气泡去重：旧历史含相同短语「继续」时，新追问气泡绝不被误消；
   // 只有新增历史区间 history.slice(baseHistoryLen) 落盘同文案 coordinator 气泡后才去重
@@ -418,8 +504,14 @@ test('6. sessionStore 行为：stopSingleTask 键分离与两参兜底、resumin
   };
   try {
     const storeMod = await import('../../client/src/stores/sessionStore.js');
-    const { useStore, recordSettledTurnEpoch, resetTurnTrackingForTest } = storeMod;
-    resetTurnTrackingForTest();
+    const {
+      useStore,
+      createTurnTracker,
+      recordSettledTurnEpoch,
+      markTurnStreamDetached,
+      getLastSettledTurnEpoch,
+      hasSettledTurnEpoch,
+    } = storeMod;
 
     // 6a. stopSingleTask 两参调用自动使用 activeRunToolUseId 与 agentTaskId，且乐观态恒改原 origKey
     useStore.getState().upsertAgent('tu_orig_sub', {
@@ -477,17 +569,16 @@ test('6. sessionStore 行为：stopSingleTask 键分离与两参兜底、resumin
     releaseResumeFetch();
     const r1 = await p1;
     assert.equal(r1.ok, true);
-    useStore.getState().settleTurnEpoch('sdk-88', 1, { streamClosed: false });
+    useStore.getState().settleTurnEpoch('sdk-88', 1, { streamClosed: false, procExited: false });
     assert.equal(useStore.getState().resumingWorkflowRuns[RUN], undefined, '回合结算后释放续跑禁用标记');
 
-    // 6c. sendSubagentFollowup：早到 SSE 置 followupStarted: true 不被 HTTP 响应覆写；以及 lastSettledTurnEpoch 早于 HTTP 响应时当场回滚
-    resetTurnTrackingForTest();
+    // 6c. sendSubagentFollowup：result 早于 HTTP 响应到达且未唤醒时当场回滚防死锁
     useStore.getState().upsertAgent('tu_fast', {
       sessionId: SID, status: 'done', agentTaskId: 'ag_fast01', historyMessages: [],
     });
     useStore.getState().setSubagentDraft(SID, 'ag_fast01', '快发测试');
     // 模拟常驻进程极快结束，result 在 HTTP 200 返回前已登记 settledTurnEpoch=2
-    recordSettledTurnEpoch('sdk-fast', 2, { streamClosed: false });
+    recordSettledTurnEpoch('sdk-fast', 2, { procExited: false });
     globalThis.fetch = async (url) => {
       if (String(url) === '/api/subagents/followup') {
         return {
@@ -507,7 +598,6 @@ test('6. sessionStore 行为：stopSingleTask 键分离与两参兜底、resumin
     assert.equal(useStore.getState().subagentDrafts[`${SID}:ag_fast01`], '快发测试', '防死锁回滚必须恢复保留原草稿');
 
     // 验证早到 SSE 已写 followupStarted: true 时，HTTP 200 不得将其覆写回 false
-    resetTurnTrackingForTest();
     useStore.getState().upsertAgent('tu_early_sse', {
       sessionId: SID, status: 'done', agentTaskId: 'ag_early01', historyMessages: [],
     });
@@ -527,8 +617,206 @@ test('6. sessionStore 行为：stopSingleTask 键分离与两参兜底、resumin
       parentSessionId: SID, projectHash: HASH, toolUseId: 'tu_early_sse', agentId: 'ag_early01', text: '早到事件',
     });
     assert.equal(useStore.getState().activeAgents.tu_early_sse.followupStarted, true, 'HTTP 响应绝不得把早到 SSE 的 followupStarted:true 覆写回 false');
+
+    // 6d. 致命-2 + 重要-2：同一常驻保活 pid 第 1 回合 done(procExited:false) 结束后，
+    // 复用该 pid 发起第 2 回合子代理追问与第 3 回合工作流续跑：不写 Infinity 毒化、不误回滚、正常挂流并消费 task_started
+    const tracker = createTurnTracker();
+    tracker.markTurnStreamAttached('sdk-ka');
+    tracker.recordSettledTurnEpoch('sdk-ka', 1, { procExited: false });
+    tracker.markTurnStreamDetached('sdk-ka', { procExited: false });
+    assert.equal(tracker.getLastSettledTurnEpoch('sdk-ka'), 1, '保活单回合 done 后仅记录精确整数 1，绝不写 Infinity');
+    assert.equal(tracker.hasSettledTurnEpoch('sdk-ka', 2), false, '复用第 2 回合不应被第 1 回合误判已结算');
+
+    // 用生产 store 验证完整端到端：sdk-reuse-ka 先经历第 1 回合保活 done(procExited:false)
+    useStore.getState().settleTurnEpoch('sdk-reuse-ka', 1, { streamClosed: true, procExited: false });
+    markTurnStreamDetached('sdk-reuse-ka', { procExited: false });
+    assert.equal(getLastSettledTurnEpoch('sdk-reuse-ka'), 1);
+    assert.equal(hasSettledTurnEpoch('sdk-reuse-ka', 2), false);
+
+    // 第 2 回合复用 sdk-reuse-ka 发起历史子代理追问，且无窗格走 consumeBackgroundTurnStream
+    useStore.getState().upsertAgent('tu_ka_sub', {
+      sessionId: SID, status: 'done', agentTaskId: 'ag_ka001', taskId: 'ag_ka001', historyMessages: [],
+    });
+    const streamCalls = [];
+    const encoder = new TextEncoder();
+    let releaseStream2;
+    const stream2Hold = new Promise((r) => { releaseStream2 = r; });
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u === '/api/subagents/followup') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true, pid: 'sdk-reuse-ka', turnRunId: 'sdk-reuse-ka',
+            sessionId: SID, agentId: 'ag_ka001', toolUseId: 'tu_ka_sub', turnEpoch: 2,
+          }),
+        };
+      }
+      if (u === '/api/chat/sdk-reuse-ka/stream') {
+        streamCalls.push(u);
+        const chunks = [
+          encoder.encode(`data: ${JSON.stringify({
+            type: 'system', subtype: 'task_started', task_id: 'ag_ka001',
+            tool_use_id: 'tu_send_ka2', task_type: 'local_agent', session_id: SID,
+          })}\n\n`),
+          encoder.encode(`data: ${JSON.stringify({ type: 'result', turnEpoch: 2 })}\n\n`),
+          encoder.encode(`data: ${JSON.stringify({ type: 'done', exitCode: 0, keepAlive: true, procExited: false, turnEpoch: 2 })}\n\n`),
+        ];
+        let idx = 0;
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  if (idx === 0) await stream2Hold;
+                  if (idx >= chunks.length) return { value: undefined, done: true };
+                  return { value: chunks[idx++], done: false };
+                },
+              };
+            },
+          },
+        };
+      }
+      if (u === '/api/workflow-run/resume') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true, pid: 'sdk-reuse-ka', turnRunId: 'sdk-reuse-ka',
+            workflowRunId: 'wf_reuse003', workflowName: 'ka-wf', sessionId: SID, turnEpoch: 3,
+          }),
+        };
+      }
+      return { ok: false, status: 404, body: null, json: async () => null };
+    };
+    const kaSubRes = await useStore.getState().sendSubagentFollowup({
+      parentSessionId: SID, projectHash: HASH, toolUseId: 'tu_ka_sub', agentId: 'ag_ka001', text: '第2回合追问',
+    });
+    assert.equal(kaSubRes.ok, true);
+    assert.equal(useStore.getState().activeAgents.tu_ka_sub.status, 'working', '第 2 回合复用保活进程时绝不得瞬间误判回滚');
+    assert.equal(useStore.getState().activeAgents.tu_ka_sub.followupError, null);
+    assert.equal(streamCalls.length, 1, '第 2 回合必须正常挂载后台 SSE 流');
+    // 放行后台 SSE：先收 task_started 置 followupStarted=true，再收 result & done(procExited:false)
+    releaseStream2();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(useStore.getState().activeAgents.tu_ka_sub.followupStarted, true, '后台流消费 task_started 必须置 followupStarted=true');
+    assert.equal(useStore.getState().activeAgents.tu_ka_sub.activeRunToolUseId, 'tu_send_ka2');
+    assert.equal(useStore.getState().activeAgents.tu_ka_sub.status, 'working', '已唤醒追问在主回合 result 后不得误回滚');
+    assert.equal(getLastSettledTurnEpoch('sdk-reuse-ka'), 2, '第 2 回合保活 done 后仅记录精确整数 2');
+
+    // 第 3 回合继续复用同一常驻 pid 发起工作流续跑：不提前释放防重禁用态
+    globalThis.fetch = async (url) => {
+      if (String(url) === '/api/workflow-run/resume') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true, pid: 'sdk-reuse-ka', turnRunId: 'sdk-reuse-ka',
+            workflowRunId: 'wf_reuse003', workflowName: 'ka-wf', sessionId: SID, turnEpoch: 3,
+          }),
+        };
+      }
+      // 模拟流仍保持挂起，不立即结束
+      return new Promise(() => {});
+    };
+    const kaWfRes = await useStore.getState().resumeWorkflowRun({ projectHash: HASH, sid: SID, runId: 'wf_reuse003' });
+    assert.equal(kaWfRes.ok, true);
+    assert.equal(useStore.getState().resumingWorkflowRuns.wf_reuse003, true, '第 3 回合复用保活进程时必须保持防重禁用态');
+    useStore.getState().settleTurnEpoch('sdk-reuse-ka', 3, { streamClosed: false, procExited: false });
+    assert.equal(useStore.getState().resumingWorkflowRuns.wf_reuse003, undefined, '第 3 回合结算后正常释放防重禁用态');
   } finally {
     globalThis.localStorage = prevLs;
     globalThis.fetch = prevFetch;
+  }
+});
+
+test('7. session-reader 加固：verifySubagentOwnership 隔离非 Agent 工具与多块 tool_result，readSessionRecordedCwdAndMode 穿透 >20 行尾部', async () => {
+  // 在临时隔离 ~/.claude/projects 下写入模拟母会话 JSONL 验证，测试完清理临时目录
+  const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'r317-reader-unit-'));
+  const prevHome = process.env.HOME;
+  try {
+    // session-reader 在模块加载时已读取 CLAUDE_PROJECTS_DIR（基于启动时 homedir），
+    // 故把临时 projectHash 放进当前真实 ~/.claude/projects 不可取 —— 直接测试纯行为需隔离在子进程或检查现有目录？
+    // 改用子进程以 HOME=tmpHome 加载 session-reader.js，完全零污染宿主目录！
+    const { execFileSync } = await import('node:child_process');
+    const ph = '-tmp-dot.proj_v1'; // 含 `.` 与 `_`，同步验证 PROJECT_DIR_NAME_RE 扩展！
+    const sid = '11111111-2222-4333-8444-555555555555';
+    const projDir = path.join(tmpHome, '.claude', 'projects', ph);
+    mkdirSync(projDir, { recursive: true });
+    const lines = [
+      JSON.stringify({ type: 'user', cwd: '/work/proj', permissionMode: 'default', message: { role: 'user', content: 'start' } }),
+      // 合法 Agent 派发 tu_agent_1 -> ag_real01
+      JSON.stringify({
+        type: 'assistant',
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_agent_1', name: 'Agent', input: {} }] },
+      }),
+      JSON.stringify({
+        type: 'user',
+        toolUseResult: { agentId: 'ag_real01' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_agent_1', content: 'launched' }] },
+      }),
+      // 普通 Bash 工具输出伪造 "agentId: ag_real01" 且含多块 tool_result（含 toolUseResult.agentId）—— 绝不得污染归属
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'tu_bash_1', name: 'Bash', input: { command: 'echo agentId: ag_real01' } },
+            { type: 'tool_use', id: 'tu_send_1', name: 'SendMessage', input: { to: 'ag_real01', message: 'hi' } },
+            { type: 'tool_use', id: 'tu_agent_2', name: 'Task', input: {} },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        toolUseResult: { agentId: 'ag_real01' },
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'tu_bash_1', content: 'agentId: ag_real01' },
+            { type: 'tool_result', tool_use_id: 'tu_agent_2', content: 'ok' },
+          ],
+        },
+      }),
+      // 切到 plan 档后再追加 30 条无 permissionMode 的记录，验证 readSessionRecordedCwdAndMode 不被尾部 20 行窗口遮挡
+      JSON.stringify({ type: 'user', permissionMode: 'plan', message: { role: 'user', content: 'enter plan' } }),
+      ...Array.from({ length: 30 }, (_, i) => JSON.stringify({
+        type: 'assistant',
+        message: { role: 'assistant', content: [{ type: 'text', text: `tail-${i}` }] },
+      })),
+    ];
+    writeFileSync(path.join(projDir, `${sid}.jsonl`), `${lines.join('\n')}\n`, 'utf8');
+
+    const script = `
+      import assert from 'node:assert/strict';
+      import { readSessionRecordedCwdAndMode, verifySubagentOwnership } from './server/services/session-reader.js';
+      const ph = ${JSON.stringify(ph)};
+      const sid = ${JSON.stringify(sid)};
+      const rec = await readSessionRecordedCwdAndMode(sid, { projectHash: ph });
+      assert.equal(rec.found, true);
+      assert.equal(rec.cwd, '/work/proj');
+      assert.equal(rec.permissionMode, 'plan', '超过 20 行尾部非用户记录后仍必须读到最后一条 permissionMode=plan');
+      assert.equal(await verifySubagentOwnership(sid, 'tu_agent_1', 'ag_real01', { projectHash: ph }), true);
+      assert.equal(await verifySubagentOwnership(sid, 'tu_bash_1', 'ag_real01', { projectHash: ph }), false, '非 Agent/Task 工具绝不得通过归属校验');
+      assert.equal(await verifySubagentOwnership(sid, 'tu_send_1', 'ag_real01', { projectHash: ph }), false, 'SendMessage 绝不得通过归属校验');
+      assert.equal(await verifySubagentOwnership(sid, 'tu_agent_2', 'ag_real01', { projectHash: ph }), false, '多块 tool_result 不得把 ag_real01 误绑给 tu_agent_2');
+      assert.equal(await verifySubagentOwnership(sid, 'tu_agent_2', 'ag_other02', { projectHash: ph }), true, 'tu_agent_2 未被污染时可匹配自身未绑定的 ag_other02');
+      console.log('READER_OK');
+    `;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'),
+      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome },
+      encoding: 'utf8',
+    });
+    assert.match(out, /READER_OK/);
+    // 验证静态导出的函数确实被本文件引用
+    assert.equal(typeof readSessionRecordedCwdAndMode, 'function');
+    assert.equal(typeof verifySubagentOwnership, 'function');
+  } finally {
+    if (prevHome !== undefined) process.env.HOME = prevHome;
+    rmSync(tmpHome, { recursive: true, force: true });
   }
 });

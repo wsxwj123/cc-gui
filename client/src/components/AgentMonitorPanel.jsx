@@ -401,6 +401,7 @@ function AgentBucket({ id, title, titleColor, defaultOpen, agents, readyFor = nu
 // Single agent card — click to expand and see thinking / tool calls / final result.
 function AgentCard({ agent }) {
   const [expanded, setExpanded] = useState(false);
+  const [stopping, setStopping] = useState(false);
   // 终态(done/error/stopped)冻结时长:显示 finishedAt−startedAt 并停 tick。
   // 原注释"卡片在 agent 结束时卸载"是错的——done 桶照样渲染,无门控则完成后的
   // "已运行时长"永远往上跳(显示撒谎)。
@@ -469,26 +470,40 @@ function AgentCard({ agent }) {
             {!terminal && !agent.workflow && agent.id && agent.sessionId && (
               <span
                 role="button"
-                tabIndex={0}
+                tabIndex={stopping ? -1 : 0}
+                aria-disabled={stopping ? 'true' : undefined}
                 onClick={async (e) => {
                   e.stopPropagation();
-                  const r = await useStore.getState().stopSingleTask(agent.sessionId, agent.id);
-                  if (r?.noOwner) confirmDialog(stopNoOwnerNotice(r.procAlive), { confirmText: '知道了' });
-                  else if (r?.error) confirmDialog(r.error, { confirmText: '知道了' });
+                  if (stopping) return;
+                  setStopping(true);
+                  try {
+                    const r = await useStore.getState().stopSingleTask(agent.sessionId, agent.id);
+                    if (r?.noOwner) confirmDialog(stopNoOwnerNotice(r.procAlive), { confirmText: '知道了' });
+                    else if (r?.error) confirmDialog(r.error, { confirmText: '知道了' });
+                  } finally {
+                    setStopping(false);
+                  }
                 }}
                 onKeyDown={async (e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     e.stopPropagation();
-                    const r = await useStore.getState().stopSingleTask(agent.sessionId, agent.id);
-                    if (r?.noOwner) confirmDialog(stopNoOwnerNotice(r.procAlive), { confirmText: '知道了' });
-                    else if (r?.error) confirmDialog(r.error, { confirmText: '知道了' });
+                    if (stopping) return;
+                    setStopping(true);
+                    try {
+                      const r = await useStore.getState().stopSingleTask(agent.sessionId, agent.id);
+                      if (r?.noOwner) confirmDialog(stopNoOwnerNotice(r.procAlive), { confirmText: '知道了' });
+                      else if (r?.error) confirmDialog(r.error, { confirmText: '知道了' });
+                    } finally {
+                      setStopping(false);
+                    }
                   }
                 }}
-                className="px-1.5 py-px rounded bg-canvas-deep text-ink-muted hover:text-error hover:bg-error/10 cursor-pointer flex items-center gap-0.5 text-[10px] font-body"
-                title="单停该运行中子代理"
+                className={`px-1.5 py-px rounded bg-canvas-deep text-ink-muted flex items-center gap-0.5 text-[10px] font-body ${stopping ? 'opacity-50 cursor-not-allowed' : 'hover:text-error hover:bg-error/10 cursor-pointer'}`}
+                title={stopping ? '正在停止该子代理…' : '单停该运行中子代理'}
               >
-                <Square size={8} className="fill-current" />停止
+                {stopping ? <Loader2 size={8} className="animate-spin" /> : <Square size={8} className="fill-current" />}
+                {stopping ? '停止中' : '停止'}
               </span>
             )}
             <StatusBadge status={agent.status} />

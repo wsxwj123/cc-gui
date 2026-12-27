@@ -1083,6 +1083,15 @@ export function getActiveChatProcesses() {
       usable: slotUsable(slot),
       turnEpoch: slot.turnEpoch | 0,
       liveTasks: slot.liveTasks instanceof Map ? slot.liveTasks.size : 0,
+      ...(slot.liveTasks instanceof Map
+        ? (() => {
+            const subs = [];
+            for (const [taskId, t] of slot.liveTasks.entries()) {
+              if (t && t.kind === 'subagent') subs.push({ taskId, toolUseId: t.toolUseId || null });
+            }
+            return subs.length ? { liveSubagents: subs } : {};
+          })()
+        : {}),
       // r198:fgTasks / xsTurn / movedTasks,只在有值时出现(见 liveTurnSnapshot)
       ...liveTurnSnapshot(slot),
       // r198:活动段编号与被用户停止的那一段(见 activitySegment)。页面停止闩锁:编号越过被停的那一段才重新接流。
@@ -1379,9 +1388,20 @@ function deliverLine(slot, line, opts = {}) {
   // R13:同一口子再统一盖章 runId + 单调 seq(见 stampRunEvent)。盖章后的行交给下面真正
   // 的投递:实时写出、earlyLines 缓冲、环形窗三处拿到的是同一条已编号的行,重连回放不会
   // 掉出裸事件。进度行不进环形窗(只盖章),与它不进 earlyLines 同一口径。
+  // r317:顶层 result 事件补充本回合 1-based turnEpoch（仅作尾部注入，不触碰原消息泵 line 变量）。
+  let payloadText = wfProgressMsg ? JSON.stringify(wfProgressMsg) : line;
+  if (
+    !wfProgressMsg
+    && payloadText.startsWith('{"type":"result"')
+    && payloadText.endsWith('}')
+    && !payloadText.includes('"parent_tool_use_id":"')
+    && !payloadText.includes('"turnEpoch":')
+  ) {
+    payloadText = `${payloadText.slice(0, -1)},"turnEpoch":${(slot.turnEpoch | 0) + 1}}`;
+  }
   const out = writeStampedLine(
     slot,
-    stampRunEvent(slot, wfProgressMsg ? JSON.stringify(wfProgressMsg) : line, !wfProgressMsg),
+    stampRunEvent(slot, payloadText, !wfProgressMsg),
     wfProgressMsg,
   );
   // 直播补齐(2026-09-13):子代理完成即补发一条伴随事件,把【它那一条】转写的金额带给
@@ -1569,6 +1589,12 @@ function broadcastLiveTasks(slot, liveIds, settled, added) {
       // 白名单,而 shell 从不建子代理卡片,多带无害。若将来给 shell 也建卡,这里必须按
       // kind 拆开,否则两类卡会共用同一份存活集互相干扰。
       toolUseIds: [...(slot.liveTasks?.values() ?? [])].map((t) => t?.toolUseId).filter(Boolean),
+      // r317:向后兼容附带逐任务 kind，供前端仅对 kind==='subagent' 做复开归位（不误归位 shell/workflow）。
+      tasks: [...(slot.liveTasks?.entries() ?? [])].map(([taskId, t]) => ({
+        taskId,
+        toolUseId: t?.toolUseId || null,
+        kind: t?.kind || 'unknown',
+      })),
       settled: settled.map((s) => s.toolUseId).filter(Boolean),
       ts: Date.now(),
     });
@@ -1656,7 +1682,7 @@ function finishSlot(slot, procId) {
     for (const w of ws) { try { w(); } catch {} }
   }
   // done:client 据此结束 SSE 读取。attach 中直接发;否则缓冲,等 attach 回放后收尾。
-  deliverLine(slot, JSON.stringify({ type: 'done', exitCode: slot.exitCode }));
+  deliverLine(slot, JSON.stringify({ type: 'done', exitCode: slot.exitCode, procExited: true, turnEpoch: (slot.turnEpoch | 0) + 1 }));
   // R13:进程收尾 = 这一回合彻底结束(不等 60s 删除窗口)。finalize 通常已结算;这里兜
   // 异常路径(直接 abort / 进程崩),让等停的调用方拿到终态而不是等到 15s 超时。
   settleSlotTurn(slot, slot.lastResultError ? 'failed' : 'completed');
@@ -1738,10 +1764,6 @@ export function autoDecide(mode, toolName, input, boundary, { thirdParty = false
   }
   // 危险 Bash 强制弹卡,放在 acceptEdits 自动放行【之前】(bypass 除外,上面已放行)。
   if (isDangerousCommand(toolName, input)) return null;
-  // default 档工作区内只读探索类工具自动放行(越界路径仍弹卡)。
-  if (mode === 'default' && READ_CLASS.has(toolName) && !boundary) {
-    return { decision: 'allow' };
-  }
   // 接受编辑:读类 + 文件写入/编辑类自动放行;越界例外,一律弹越界卡。
   if (mode === 'acceptEdits' && (READ_CLASS.has(toolName) || WRITE_CLASS.has(toolName)) && !boundary) {
     return { decision: 'allow' };
@@ -2341,16 +2363,26 @@ export function makePreToolUseHook(slot) {
     let unwatch = null;
     try {
       // r317:系统受控代发回合主线程硬性工具白名单守卫(仅拦截主线程 !input?.agent_id,不误杀子代理内部工具)。
+      // 独立 try/catch 保障任意异常一律 fail-closed 拒绝，绝不落入外层放行兜底。
       if (slot?.internalGuard && !input?.agent_id) {
-        const guardVerdict = evaluateInternalTurnGuard(
-          slot.internalGuard,
-          input?.tool_name,
-          input?.tool_input,
-          input?.tool_use_id || toolUseID,
-        );
-        if (!guardVerdict.allow) {
-          deliverHookDenial(slot, input?.tool_name, input?.tool_use_id || toolUseID, guardVerdict.reason);
-          return hookOutput('deny', guardVerdict.reason);
+        let guardVerdict;
+        try {
+          guardVerdict = evaluateInternalTurnGuard(
+            slot.internalGuard,
+            input?.tool_name,
+            input?.tool_input,
+            input?.tool_use_id || toolUseID,
+          );
+        } catch (guardErr) {
+          const denyReason = '系统代发回合工具白名单校验异常，已按安全策略拒绝';
+          safeWarn(() => `[r317] internalGuard PreToolUse threw: ${String(guardErr?.message || guardErr).slice(0, 200)}`);
+          try { deliverHookDenial(slot, input?.tool_name, input?.tool_use_id || toolUseID, denyReason); } catch {}
+          return hookOutput('deny', denyReason);
+        }
+        if (!guardVerdict?.allow) {
+          const denyReason = guardVerdict?.reason || '系统代发回合拒绝执行非白名单工具';
+          deliverHookDenial(slot, input?.tool_name, input?.tool_use_id || toolUseID, denyReason);
+          return hookOutput('deny', denyReason);
         }
         return { continue: true };
       }
@@ -2443,20 +2475,41 @@ export function makeCanUseTool(slot) {
   // decisionReason/toolUseID 透传给前端展示/去重。
   return async (toolName, input, opts = {}) => {
     // r317:系统受控代发回合主线程第二道硬性工具白名单守卫(!opts?.agentID);与 PreToolUse 共享 allowedToolUseId 幂等放行。
+    // 独立 try/catch 保障任意异常一律 fail-closed 拒绝。
     if (slot?.internalGuard && !opts?.agentID) {
-      const guardVerdict = evaluateInternalTurnGuard(slot.internalGuard, toolName, input, opts?.toolUseID);
-      if (!guardVerdict.allow) {
+      let guardVerdict;
+      try {
+        guardVerdict = evaluateInternalTurnGuard(slot.internalGuard, toolName, input, opts?.toolUseID);
+      } catch (guardErr) {
+        const denyReason = '系统代发回合工具白名单校验异常，已按安全策略拒绝';
+        safeWarn(() => `[r317] internalGuard canUseTool threw: ${String(guardErr?.message || guardErr).slice(0, 200)}`);
+        try {
+          deliverLine(slot, JSON.stringify({
+            type: 'system',
+            subtype: 'permission_denied',
+            tool_name: toolName,
+            tool_use_id: opts?.toolUseID || '',
+            decision_reason_type: 'hook',
+            message: denyReason,
+            session_id: slot.sessionId || '',
+            uuid: randomUUID(),
+          }));
+        } catch {}
+        return { behavior: 'deny', message: denyReason };
+      }
+      if (!guardVerdict?.allow) {
+        const denyReason = guardVerdict?.reason || '系统代发回合拒绝执行非白名单工具';
         deliverLine(slot, JSON.stringify({
           type: 'system',
           subtype: 'permission_denied',
           tool_name: toolName,
           tool_use_id: opts?.toolUseID || '',
           decision_reason_type: 'hook',
-          message: guardVerdict.reason || '',
+          message: denyReason,
           session_id: slot.sessionId || '',
           uuid: randomUUID(),
         }));
-        return { behavior: 'deny', message: guardVerdict.reason };
+        return { behavior: 'deny', message: denyReason };
       }
       return { behavior: 'allow', updatedInput: input };
     }
@@ -4069,6 +4122,7 @@ async function handleChatPost(req, res) {
           } catch (err) {
             s.headless = false;
             s.headlessDenyCount = 0;
+            s.internalGuard = null;
             if (messageUuid) abortHandoff(messageUuid);
             throw err;
           }
@@ -4809,7 +4863,7 @@ async function handleChatPost(req, res) {
     if ((slot.keepAlive || holdForBgTasks || holdForQueued) && slot.sessionId && !slot.closing && !slot.pumpEnded) {
       slot.idle = true;
       slot.finishedAt = Date.now();
-      deliverLine(slot, JSON.stringify({ type: 'done', exitCode: 0 }));
+      deliverLine(slot, JSON.stringify({ type: 'done', exitCode: 0, keepAlive: true, procExited: false, turnEpoch: (slot.turnEpoch | 0) + 1 }));
       if (slot.idleTimer) clearTimeout(slot.idleTimer);
       // r214:常驻关时不按空闲回收时长回收,只等手上的后台任务结束(或过新鲜窗)
       if (!slot.keepAlive) {
@@ -5079,7 +5133,7 @@ async function handleChatPost(req, res) {
             // provider 缺字段时停止失效)。bgBashToolIds 是 task_type 缺失时的双保险。
             const kind = (m.task_type === 'local_bash' || slot.bgBashToolIds.has(m.tool_use_id)) ? 'shell'
               : (m.task_type === 'local_workflow' ? 'workflow'
-                : (m.subagent_type ? 'subagent' : 'unknown'));
+                : ((m.task_type === 'local_agent' || m.subagent_type) ? 'subagent' : 'unknown'));
             // epoch=创建时回合世代:优雅判据只数本回合任务,跨回合保留的活条目由 stopTask
             // 全量扇出+notification 收尾负责,陈旧(通知丢失)条目不致毒化 abort 判据(判官 R)。
             // createdAt:看门狗 busyLive(非 shell 新鲜度 + shell 2h 窗口)与 idleReclaim
@@ -6670,7 +6724,7 @@ export function openBlockPrefixLines(slot, afterSeq, replayNotice, openBlockPara
 
 // 泵已收尾但那次 done 没进缓冲(竞态窗口):补一条终态;盖章同样交给 onLine 的唯一写出口。
 function emitPumpEndedDone(slot, onLine) {
-  onLine(JSON.stringify({ type: 'done', exitCode: slot.exitCode ?? 0 }));
+  onLine(JSON.stringify({ type: 'done', exitCode: slot.exitCode ?? 0, procExited: true, turnEpoch: (slot.turnEpoch | 0) + 1 }));
 }
 
 // R13:一个 SSE 帧 = id 行(runId:seq)+ data 行。id 直接取自已盖章行尾部,不重新解析整行。
@@ -7494,38 +7548,47 @@ router.post('/chat/:pid/stop-workflow-agent', async (req, res) => {
     console.warn(`[chat] stop-workflow-agent(${req.params.pid}/${agentId}) threw:`, String(e?.message || e).slice(0, 200));
   }
 
-  const deadline = Date.now() + AGENT_STOP_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    const cur = slot.wfInnerAgents?.get(agentId) || null;
-    if (cur && cur.wfToolUseId === workflowToolUseId) {
-      if (cur.skipped === true) {
-        return res.json({ ok: true, stopped: true, parentSessionId, workflowToolUseId, agentId, status: 'skipped' });
-      }
-      if (cur.cached === true || cur.state === 'cached' || cur.state === 'done') {
-        return res.json({ ok: true, stopped: false, parentSessionId, workflowToolUseId, agentId, status: 'done' });
-      }
-      if (cur.state === 'error' || cur.state === 'stopped') {
-        return res.json({ ok: true, stopped: true, parentSessionId, workflowToolUseId, agentId, status: cur.state });
-      }
-    }
-    if (stopErr) {
-      return res.status(500).json({ ok: false, code: 'AGENT_STOP_FAILED', error: '底层停止工作流子代理失败' });
-    }
-    if (slot.pumpEnded || slot.exitCode !== null || !hasLiveWorkflowToolUse(slot, workflowToolUseId)) {
-      const fin = slot.finishedWfAgents?.get(agentId) || null;
-      if (fin && fin.wfToolUseId === workflowToolUseId) {
-        if (fin.status === 'skipped' || fin.status === 'stopped' || fin.status === 'error') {
-          return res.json({ ok: true, stopped: true, parentSessionId, workflowToolUseId, agentId, status: fin.status });
+  let clientClosed = false;
+  const onClientClose = () => { clientClosed = true; };
+  res.on('close', onClientClose);
+  try {
+    const deadline = Date.now() + AGENT_STOP_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if (clientClosed || res.writableEnded) return;
+      const cur = slot.wfInnerAgents?.get(agentId) || null;
+      if (cur && cur.wfToolUseId === workflowToolUseId) {
+        if (cur.skipped === true) {
+          return res.json({ ok: true, stopped: true, parentSessionId, workflowToolUseId, agentId, status: 'skipped' });
         }
-        if (fin.status === 'done') {
+        if (cur.cached === true || cur.state === 'cached' || cur.state === 'done') {
           return res.json({ ok: true, stopped: false, parentSessionId, workflowToolUseId, agentId, status: 'done' });
         }
+        if (cur.state === 'error' || cur.state === 'stopped') {
+          return res.json({ ok: true, stopped: true, parentSessionId, workflowToolUseId, agentId, status: cur.state });
+        }
       }
-      return res.status(409).json({ ok: false, code: 'AGENT_NOT_RUNNING', error: '对应运行进程已退出或父工作流已结束' });
+      if (stopErr) {
+        return res.status(500).json({ ok: false, code: 'AGENT_STOP_FAILED', error: '底层停止工作流子代理失败' });
+      }
+      if (slot.pumpEnded || slot.exitCode !== null || !hasLiveWorkflowToolUse(slot, workflowToolUseId)) {
+        const fin = slot.finishedWfAgents?.get(agentId) || null;
+        if (fin && fin.wfToolUseId === workflowToolUseId) {
+          if (fin.status === 'skipped' || fin.status === 'stopped' || fin.status === 'error') {
+            return res.json({ ok: true, stopped: true, parentSessionId, workflowToolUseId, agentId, status: fin.status });
+          }
+          if (fin.status === 'done') {
+            return res.json({ ok: true, stopped: false, parentSessionId, workflowToolUseId, agentId, status: 'done' });
+          }
+        }
+        return res.status(409).json({ ok: false, code: 'AGENT_NOT_RUNNING', error: '对应运行进程已退出或父工作流已结束' });
+      }
+      await new Promise((r) => setTimeout(r, 100));
     }
-    await new Promise((r) => setTimeout(r, 100));
+    if (clientClosed || res.writableEnded) return;
+    return res.status(504).json({ ok: false, code: 'AGENT_STOP_TIMEOUT', error: '停止确认超时，未能确认该工作流子代理已停止' });
+  } finally {
+    res.off('close', onClientClose);
   }
-  return res.status(504).json({ ok: false, code: 'AGENT_STOP_TIMEOUT', error: '停止确认超时，未能确认该工作流子代理已停止' });
 });
 
 async function probeWorkflowInnerTranscript(projectsRealRoot, projectHash, parentSessionId, agentId) {
@@ -7581,7 +7644,36 @@ router.post('/subagents/followup', async (req, res) => {
     return res.status(400).json({ ok: false, code: 'SUBAGENT_INVALID_INPUT', error: '参数缺失、标识非法或追问内容为空/超长' });
   }
 
-  // 2) 解析并门禁校验 cwd（缺失时从母会话记录真实 cwd 回填，不伪造）
+  // 2) 读任何磁盘文件之前，先 realpath(projectsRoot) + 逐段 lstat 校验项目目录与母转写文件（阻断软链穿越）
+  const projectsRoot = pathJoin(homedir(), '.claude', 'projects');
+  let projectsRealRoot = null;
+  try {
+    projectsRealRoot = await realpath(projectsRoot);
+  } catch (e) {
+    if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') {
+      return res.status(500).json({ ok: false, code: 'SUBAGENT_FOLLOWUP_FAILED', error: '读取子代理历史记录目录失败' });
+    }
+  }
+  if (projectsRealRoot) {
+    const mainSegs = [
+      pathJoin(projectsRealRoot, projectHash),
+      pathJoin(projectsRealRoot, projectHash, `${parentSessionId}.jsonl`),
+    ];
+    for (const seg of mainSegs) {
+      let ms;
+      try {
+        ms = await lstat(seg);
+      } catch (e) {
+        if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') break;
+        return res.status(500).json({ ok: false, code: 'SUBAGENT_FOLLOWUP_FAILED', error: '检查母会话记录失败' });
+      }
+      if (ms.isSymbolicLink()) {
+        return res.status(400).json({ ok: false, code: 'SUBAGENT_INVALID_INPUT', error: '会话记录路径包含非法符号链接' });
+      }
+    }
+  }
+
+  // 3) 解析并门禁校验 cwd（缺失时从母会话记录真实 cwd 回填，不伪造）
   const recorded = await readSessionRecordedCwdAndMode(parentSessionId, { projectHash });
   const rawCwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : (recorded.cwd || '');
   if (!rawCwd) {
@@ -7592,29 +7684,27 @@ router.post('/subagents/followup', async (req, res) => {
     return res.status(400).json({ ok: false, code: 'SUBAGENT_INVALID_INPUT', error: '工作目录无效或未通过安全校验' });
   }
 
-  // 3) plan 只读规划模式硬拒（不越权切档）
-  const reqMode = typeof body.permissionMode === 'string' ? body.permissionMode : null;
+  // 4) plan 只读规划模式硬拒（不越权切活进程档；无存活进程且用户显式传入合法非 plan 档时按用户所选放行）
+  const reqMode = typeof body.permissionMode === 'string' && body.permissionMode ? body.permissionMode : null;
   const liveMode = getLiveSessionPermissionMode(parentSessionId);
-  const effectiveMode = liveMode || recorded.permissionMode || 'default';
-  if (reqMode === 'plan' || effectiveMode === 'plan') {
+  const hasExplicitNonPlanMode = Boolean(reqMode && reqMode !== 'plan' && VALID_PERMISSION_MODES.has(reqMode));
+  if (
+    reqMode === 'plan'
+    || liveMode === 'plan'
+    || (!liveMode && !hasExplicitNonPlanMode && recorded.permissionMode === 'plan')
+  ) {
     return res.status(409).json({ ok: false, code: 'SUBAGENT_PLAN_MODE_FORBIDDEN', error: '当前会话处于只读规划模式，无法复开子代理追问' });
   }
+  const effectiveMode = liveMode || (hasExplicitNonPlanMode ? reqMode : (recorded.permissionMode || 'default'));
 
-  // 4) 工作流内子代理拦截（前端 key 形态）
+  // 5) 工作流内子代理拦截（前端 key 形态）
   if (toolUseId.startsWith('agent-')) {
     return res.status(409).json({ ok: false, code: 'SUBAGENT_NOT_RESUMABLE', error: '工作流内的子代理不支持复开追问' });
   }
 
-  // 5) 逐段 lstat 核验普通子代理转写路径
-  const projectsRoot = pathJoin(homedir(), '.claude', 'projects');
-  let projectsRealRoot = null;
-  try {
-    projectsRealRoot = await realpath(projectsRoot);
-  } catch (e) {
-    if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') {
-      return res.status(404).json({ ok: false, code: 'SUBAGENT_TRANSCRIPT_NOT_FOUND', error: '找不到该子代理的独立历史记录' });
-    }
-    return res.status(500).json({ ok: false, code: 'SUBAGENT_FOLLOWUP_FAILED', error: '读取子代理历史记录目录失败' });
+  // 6) 逐段 lstat 核验普通子代理转写路径
+  if (!projectsRealRoot) {
+    return res.status(404).json({ ok: false, code: 'SUBAGENT_TRANSCRIPT_NOT_FOUND', error: '找不到该子代理的独立历史记录' });
   }
 
   const subSegs = [

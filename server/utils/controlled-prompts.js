@@ -1,12 +1,13 @@
-// r317:系统代发受控回合的指令构造器、严格解析器与主线程工具白名单守卫(零 fs 纯模块)。
-// 由 routes/agents.js、routes/chat.js 与 services/session-reader.js 共用，杜绝双份协议漂移。
-import crypto from 'node:crypto';
-import { WF_AGENT_ID, WF_RUN_ID } from './workflow-progress.js';
+// r317:系统代发受控回合的指令构造器、严格解析器与主线程工具白名单守卫(零 fs、零 Node 内置依赖纯模块)。
+// 由 routes/agents.js、routes/chat.js、services/session-reader.js 与前端组件共同引用，杜绝双份协议漂移。
+export const WF_RUN_ID = /^wf_[A-Za-z0-9-]{4,64}$/;
+export const WF_AGENT_ID = /^[A-Za-z0-9_-]{4,64}$/;
 
 export const CONTROLLED_PROMPT_MAX_CHARS = 32000;
 const NONCE_RE = /^[0-9a-f]{16}$/;
 const HEADER_LINE_RE = /^\[cgui:action (\{[^\r\n]*\})\]$/;
 const SEND_MESSAGE_SEARCH_RE = /^(?:select:)?SendMessage$/i;
+const MAX_JSON_COMPARE_STEPS = 200_000;
 
 // 剥离 NUL、Unicode 双向覆盖/隔离控制字符与其他非法 C0/DEL 控制字符（仅保留 \t 与 \n）。
 // eslint-disable-next-line no-control-regex
@@ -21,7 +22,13 @@ export const WF_RESUME_GUARD_DENY_REASON = '系统代发工作流续跑回合仅
 export const SUBAGENT_FOLLOWUP_GUARD_DENY_REASON = '系统代发子代理追问回合仅允许调用 SendMessage 向指定子代理原文转发';
 
 export function generateControlledNonce() {
-  return crypto.randomBytes(8).toString('hex');
+  const bytes = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(bytes);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
 }
 
 /**
@@ -181,27 +188,36 @@ export function parseControlledPrompt(text) {
 }
 
 /**
- * 纯布尔 JSON 深度相等比较（绝不抛 AssertionError，区分数组与对象，忽略对象属性定义序）。
+ * 纯布尔 JSON 深度相等比较（非递归显式栈实现：支持任意合法 64 KiB JSON 深度，绝不栈溢出；
+ * 含步数上限保护超限返回 false；区分数组与对象，忽略对象属性定义序）。
  */
 export function isJsonDeepEqual(a, b) {
-  if (Object.is(a, b)) return true;
-  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
-  const aArr = Array.isArray(a);
-  const bArr = Array.isArray(b);
-  if (aArr !== bArr) return false;
-  if (aArr) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (!isJsonDeepEqual(a[i], b[i])) return false;
+  const stack = [[a, b]];
+  let steps = 0;
+  while (stack.length > 0) {
+    steps += 1;
+    if (steps > MAX_JSON_COMPARE_STEPS) return false;
+    const [x, y] = stack.pop();
+    if (Object.is(x, y)) continue;
+    if (x === null || y === null || typeof x !== 'object' || typeof y !== 'object') return false;
+    const xArr = Array.isArray(x);
+    const yArr = Array.isArray(y);
+    if (xArr !== yArr) return false;
+    if (xArr) {
+      if (x.length !== y.length) return false;
+      for (let i = x.length - 1; i >= 0; i -= 1) {
+        stack.push([x[i], y[i]]);
+      }
+      continue;
     }
-    return true;
-  }
-  const aKeys = Object.keys(a).filter((k) => a[k] !== undefined);
-  const bKeys = Object.keys(b).filter((k) => b[k] !== undefined);
-  if (aKeys.length !== bKeys.length) return false;
-  for (const k of aKeys) {
-    if (!Object.prototype.hasOwnProperty.call(b, k) || b[k] === undefined) return false;
-    if (!isJsonDeepEqual(a[k], b[k])) return false;
+    const xKeys = Object.keys(x).filter((k) => x[k] !== undefined);
+    const yKeys = Object.keys(y).filter((k) => y[k] !== undefined);
+    if (xKeys.length !== yKeys.length) return false;
+    for (let i = xKeys.length - 1; i >= 0; i -= 1) {
+      const k = xKeys[i];
+      if (!Object.prototype.hasOwnProperty.call(y, k) || y[k] === undefined) return false;
+      stack.push([x[k], y[k]]);
+    }
   }
   return true;
 }

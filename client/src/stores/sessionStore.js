@@ -11,7 +11,7 @@ import { mergeProviderLists } from '../utils/providerList.js';
 import {
   appendAgentModel, isRealModelName, agentStreamMark,
   CONTROLLED_PROMPT_MAX_CHARS, sanitizeUserFollowupText, subagentDraftKey,
-  collectFollowupDeadlockRollbacks,
+  resolveReopenedAgentOrigKey, collectFollowupDeadlockRollbacks,
 } from '../utils/agentView.js';
 import { invalidateWorkflowSnapshotCache } from '../utils/workflowView.js';
 import { fetchProviderList } from '../utils/providerListFetch.js';
@@ -1031,73 +1031,177 @@ export async function requestMoveToBackground(sessionId, toolUseId = null) {
 }
 
 // r317:store 层按 pid 去重挂载 SSE 流、回合结算代数守卫与复开子代理别名表。
-const attachedTurnPids = new Set();
-const lastSettledTurnEpoch = new Map(); // pid -> number (进程退出断流推至 Infinity)
-const sendAliasToOrigToolUse = new Map(); // SendMessage tool_use_id -> orig Agent tool_use_id
-const resumingRunBindings = new Map(); // runId -> { pid, sid }
+// 使用工厂封装状态对象：单回合保活 done 仅记录精确有限正整数 turnEpoch，绝不写 Infinity 毒化同 pid 复用回合；
+// 仅在进程确认已退出（procExited === true）时记入 exitedTurnPids，新回合重新挂流时清理。
+export function createTurnTracker() {
+  const attachedTurnPids = new Set();
+  const lastSettledTurnEpoch = new Map(); // pid -> 精确有限正整数（绝不写 Infinity）
+  const exitedTurnPids = new Set(); // 进程确认永久退出时记录
+  const sendAliasToOrigToolUse = new Map(); // SendMessage tool_use_id -> orig Agent tool_use_id
+  const resumingRunBindings = new Map(); // runId -> { pid, sid, turnEpoch }
+
+  return {
+    registerSendAlias(sendToolUseId, origToolUseId) {
+      if (!sendToolUseId || !origToolUseId) return;
+      sendAliasToOrigToolUse.set(String(sendToolUseId), String(origToolUseId));
+    },
+    resolveSendAlias(toolUseId) {
+      if (!toolUseId) return null;
+      return sendAliasToOrigToolUse.get(String(toolUseId)) || null;
+    },
+    clearSendAliasesForOrig(origToolUseId) {
+      if (!origToolUseId) return;
+      const target = String(origToolUseId);
+      for (const [k, v] of [...sendAliasToOrigToolUse.entries()]) {
+        if (v === target) sendAliasToOrigToolUse.delete(k);
+      }
+    },
+    markTurnStreamAttached(pid) {
+      if (!pid) return;
+      const key = String(pid);
+      attachedTurnPids.add(key);
+      exitedTurnPids.delete(key);
+    },
+    markTurnStreamDetached(pid, { procExited = false } = {}) {
+      if (!pid) return;
+      const key = String(pid);
+      attachedTurnPids.delete(key);
+      if (procExited === true) exitedTurnPids.add(key);
+    },
+    isTurnStreamAttached(pid) {
+      return !!pid && attachedTurnPids.has(String(pid));
+    },
+    getLastSettledTurnEpoch(pid) {
+      if (!pid) return 0;
+      return lastSettledTurnEpoch.get(String(pid)) || 0;
+    },
+    isTurnPidExited(pid) {
+      return !!pid && exitedTurnPids.has(String(pid));
+    },
+    hasSettledTurnEpoch(pid, expectedTurnEpoch) {
+      if (!pid) return false;
+      const key = String(pid);
+      if (exitedTurnPids.has(key)) return true;
+      if (!Number.isFinite(expectedTurnEpoch) || expectedTurnEpoch <= 0) return false;
+      return (lastSettledTurnEpoch.get(key) || 0) >= expectedTurnEpoch;
+    },
+    recordSettledTurnEpoch(pid, turnEpoch, { procExited = false } = {}) {
+      if (!pid) return 0;
+      const key = String(pid);
+      const prev = lastSettledTurnEpoch.get(key) || 0;
+      const next = Number.isFinite(turnEpoch) && turnEpoch > 0 ? Math.max(prev, turnEpoch) : prev;
+      if (next > 0) lastSettledTurnEpoch.set(key, next);
+      if (procExited === true) exitedTurnPids.add(key);
+      return next;
+    },
+    clearPid(pid) {
+      if (!pid) return;
+      const key = String(pid);
+      attachedTurnPids.delete(key);
+      lastSettledTurnEpoch.delete(key);
+      exitedTurnPids.delete(key);
+    },
+    bindResumingRun(runId, { pid, sid, turnEpoch }) {
+      if (!runId || !pid) return;
+      resumingRunBindings.set(String(runId), {
+        pid: String(pid),
+        sid: sid || null,
+        turnEpoch: Number.isFinite(turnEpoch) && turnEpoch > 0 ? turnEpoch : null,
+      });
+    },
+    unbindResumingRun(runId) {
+      if (!runId) return;
+      resumingRunBindings.delete(String(runId));
+    },
+    releaseResumingRunsForSession(sessionId) {
+      if (!sessionId) return [];
+      const released = [];
+      for (const [rid, info] of [...resumingRunBindings.entries()]) {
+        if (info?.sid === sessionId) {
+          released.push(rid);
+          resumingRunBindings.delete(rid);
+        }
+      }
+      return released;
+    },
+    releaseResumingRunsForPid(pid, { settledTurnEpoch = null, streamClosed = false, procExited = false } = {}) {
+      const key = String(pid || '');
+      if (!key) return [];
+      const released = [];
+      for (const [rid, info] of [...resumingRunBindings.entries()]) {
+        if (String(info?.pid || '') !== key) continue;
+        const matched = procExited === true
+          || (Number.isFinite(settledTurnEpoch) && (!Number.isFinite(info.turnEpoch) || info.turnEpoch <= settledTurnEpoch))
+          || (streamClosed === true && !Number.isFinite(settledTurnEpoch) && !Number.isFinite(info.turnEpoch));
+        if (!matched) continue;
+        released.push(rid);
+        resumingRunBindings.delete(rid);
+      }
+      return released;
+    },
+    getPendingResumingEpochForPid(pid) {
+      const key = String(pid || '');
+      if (!key) return null;
+      let maxEpoch = null;
+      for (const info of resumingRunBindings.values()) {
+        if (String(info?.pid || '') === key && Number.isFinite(info.turnEpoch)) {
+          maxEpoch = maxEpoch === null ? info.turnEpoch : Math.max(maxEpoch, info.turnEpoch);
+        }
+      }
+      return maxEpoch;
+    },
+  };
+}
+
+const defaultTurnTracker = createTurnTracker();
 
 export function registerSendAlias(sendToolUseId, origToolUseId) {
-  if (!sendToolUseId || !origToolUseId) return;
-  sendAliasToOrigToolUse.set(String(sendToolUseId), String(origToolUseId));
+  return defaultTurnTracker.registerSendAlias(sendToolUseId, origToolUseId);
 }
 
 export function resolveSendAlias(toolUseId) {
-  if (!toolUseId) return null;
-  return sendAliasToOrigToolUse.get(String(toolUseId)) || null;
+  return defaultTurnTracker.resolveSendAlias(toolUseId);
 }
 
 export function clearSendAliasesForOrig(origToolUseId) {
-  if (!origToolUseId) return;
-  const target = String(origToolUseId);
-  for (const [k, v] of [...sendAliasToOrigToolUse.entries()]) {
-    if (v === target) sendAliasToOrigToolUse.delete(k);
-  }
+  return defaultTurnTracker.clearSendAliasesForOrig(origToolUseId);
 }
 
 export function markTurnStreamAttached(pid) {
-  if (!pid) return;
-  attachedTurnPids.add(String(pid));
+  return defaultTurnTracker.markTurnStreamAttached(pid);
 }
 
-export function markTurnStreamDetached(pid, { procEnded = false } = {}) {
-  if (!pid) return;
-  const key = String(pid);
-  attachedTurnPids.delete(key);
-  if (procEnded) lastSettledTurnEpoch.set(key, Infinity);
+export function markTurnStreamDetached(pid, opts = {}) {
+  return defaultTurnTracker.markTurnStreamDetached(pid, opts);
 }
 
 export function isTurnStreamAttached(pid) {
-  return !!pid && attachedTurnPids.has(String(pid));
+  return defaultTurnTracker.isTurnStreamAttached(pid);
 }
 
 export function getLastSettledTurnEpoch(pid) {
-  if (!pid) return 0;
-  return lastSettledTurnEpoch.get(String(pid)) || 0;
+  return defaultTurnTracker.getLastSettledTurnEpoch(pid);
 }
 
-export function recordSettledTurnEpoch(pid, turnEpoch, { streamClosed = false } = {}) {
-  if (!pid) return 0;
+export function hasSettledTurnEpoch(pid, expectedTurnEpoch) {
+  return defaultTurnTracker.hasSettledTurnEpoch(pid, expectedTurnEpoch);
+}
+
+export function recordSettledTurnEpoch(pid, turnEpoch, opts = {}) {
+  return defaultTurnTracker.recordSettledTurnEpoch(pid, turnEpoch, opts);
+}
+
+async function consumeBackgroundTurnStream(pid, sessionId, turnEpoch, getState) {
   const key = String(pid);
-  const prev = lastSettledTurnEpoch.get(key) || 0;
-  const next = streamClosed
-    ? Math.max(prev, Number.isFinite(turnEpoch) ? turnEpoch : prev, Infinity)
-    : (Number.isFinite(turnEpoch) ? Math.max(prev, turnEpoch) : prev);
-  lastSettledTurnEpoch.set(key, next);
-  return next;
-}
-
-export function resetTurnTrackingForTest() {
-  attachedTurnPids.clear();
-  lastSettledTurnEpoch.clear();
-  sendAliasToOrigToolUse.clear();
-  resumingRunBindings.clear();
-}
-
-async function consumeBackgroundTurnStream(pid, turnEpoch, getState) {
-  const key = String(pid);
+  let lastEpoch = Number.isFinite(turnEpoch) && turnEpoch > 0 ? turnEpoch : null;
+  let sawDone = false;
+  let procExited = false;
   try {
     const res = await fetch(`/api/chat/${encodeURIComponent(key)}/stream`);
-    if (!res.ok || !res.body) return;
+    if (!res.ok || !res.body) {
+      procExited = res.status === 404;
+      return;
+    }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -1113,17 +1217,50 @@ async function consumeBackgroundTurnStream(pid, turnEpoch, getState) {
           if (!line.startsWith('data: ')) continue;
           let ev;
           try { ev = JSON.parse(line.slice(6)); } catch { continue; }
-          if (ev?.type === 'result' && !ev.parent_tool_use_id) {
-            getState().settleTurnEpoch(key, turnEpoch, { streamClosed: false });
+          if (ev?.type === 'system' && ev.subtype === 'task_started' && ev.task_id && ev.tool_use_id && ev.task_type === 'local_agent') {
+            const st = getState();
+            const ownerSid = ev.session_id || sessionId || null;
+            const origKey = resolveReopenedAgentOrigKey({
+              activeAgents: st.activeAgents,
+              sessions: st.sessions,
+              sessionId: ownerSid,
+              taskId: ev.task_id,
+            });
+            if (origKey) {
+              if (ev.tool_use_id !== origKey) registerSendAlias(ev.tool_use_id, origKey);
+              const prevOrig = st.activeAgents?.[origKey];
+              st.upsertAgent(origKey, {
+                status: 'working',
+                taskManaged: true,
+                taskId: ev.task_id,
+                agentTaskId: ev.task_id,
+                activeRunToolUseId: ev.tool_use_id,
+                followupStarted: true,
+                followupError: null,
+                optimisticStop: false,
+                terminalAuthoritative: false,
+                historyFinal: true,
+                sessionId: prevOrig?.sessionId || ownerSid,
+              });
+            }
+          } else if (ev?.type === 'result' && !ev.parent_tool_use_id) {
+            const ep = Number.isFinite(ev.turnEpoch) && ev.turnEpoch > 0 ? ev.turnEpoch : lastEpoch;
+            if (Number.isFinite(ep)) lastEpoch = ep;
+            getState().settleTurnEpoch(key, ep, { streamClosed: false, procExited: false });
           } else if (ev?.type === 'done') {
-            getState().settleTurnEpoch(key, turnEpoch, { streamClosed: true });
+            sawDone = true;
+            if (Number.isFinite(ev.turnEpoch) && ev.turnEpoch > 0) lastEpoch = ev.turnEpoch;
+            if (ev.procExited === true) procExited = true;
           }
         }
       }
     }
-  } catch { /* ignore */ } finally {
-    markTurnStreamDetached(key, { procEnded: true });
-    getState().settleTurnEpoch(key, turnEpoch, { streamClosed: true });
+  } catch {
+    procExited = true;
+  } finally {
+    const finalExited = procExited || !sawDone;
+    markTurnStreamDetached(key, { procExited: finalExited });
+    getState().settleTurnEpoch(key, lastEpoch, { streamClosed: true, procExited: finalExited });
   }
 }
 
@@ -3039,11 +3176,8 @@ export const useStore = create((set, get) => ({
       }
       let resumingChanged = false;
       const nextResuming = { ...(s.resumingWorkflowRuns || {}) };
-      for (const [rid, info] of [...resumingRunBindings.entries()]) {
-        if (info?.sid === sessionId) {
-          resumingRunBindings.delete(rid);
-          if (rid in nextResuming) { delete nextResuming[rid]; resumingChanged = true; }
-        }
+      for (const rid of defaultTurnTracker.releaseResumingRunsForSession(sessionId)) {
+        if (rid in nextResuming) { delete nextResuming[rid]; resumingChanged = true; }
       }
       if (!draftsChanged && !resumingChanged) return s;
       return {
@@ -3055,16 +3189,31 @@ export const useStore = create((set, get) => ({
     for (const [origKey, a] of Object.entries(agents)) {
       if (a?.sessionId === sessionId) {
         clearSendAliasesForOrig(origKey);
-        if (a.followupPid) lastSettledTurnEpoch.delete(String(a.followupPid));
+        if (a.followupPid) defaultTurnTracker.clearPid(a.followupPid);
       }
     }
+  },
+  // r317:查询指定 pid 当前尚未结算的期望 turnEpoch（用于自动重接流抢先挂载时精确对齐防死锁回滚）。
+  getPendingTurnEpochForPid: (pid) => {
+    if (!pid) return null;
+    const key = String(pid);
+    let maxEpoch = defaultTurnTracker.getPendingResumingEpochForPid(key);
+    const agents = get().activeAgents || {};
+    for (const a of Object.values(agents)) {
+      if (!a || a.followupStarted !== false) continue;
+      if (String(a.followupPid || '') !== key) continue;
+      if (Number.isFinite(a.followupTurnEpoch)) {
+        maxEpoch = maxEpoch === null ? a.followupTurnEpoch : Math.max(maxEpoch, a.followupTurnEpoch);
+      }
+    }
+    return maxEpoch;
   },
   // r317:按 pid 去重协调挂载 SSE 流（有窗格则直接交由窗格接流，无窗格则后台轻量消费确保结算回滚不漏）。
   ensureTurnStreamAttached: (sessionId, pid, turnEpoch = null) => {
     if (!pid) return false;
     const key = String(pid);
-    if (attachedTurnPids.has(key)) return false;
-    attachedTurnPids.add(key);
+    if (defaultTurnTracker.isTurnStreamAttached(key)) return false;
+    defaultTurnTracker.markTurnStreamAttached(key);
     let claimed = false;
     if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
       const detail = { sessionId, pid: key, turnEpoch, claimed: false };
@@ -3072,23 +3221,21 @@ export const useStore = create((set, get) => ({
       claimed = detail.claimed === true;
     }
     if (!claimed && typeof fetch === 'function') {
-      void consumeBackgroundTurnStream(key, turnEpoch, get);
+      void consumeBackgroundTurnStream(key, sessionId, turnEpoch, get);
     }
     return true;
   },
-  // r317:主回合 result 或流结束时按 turnEpoch 结算并触发未唤醒子代理追问的防死锁回滚，同步释放同 pid 的续跑禁用态。
-  settleTurnEpoch: (pid, settledTurnEpoch = null, { streamClosed = false } = {}) => {
+  // r317:主回合 result 或流结束时按 turnEpoch 结算并触发未唤醒子代理追问的防死锁回滚，同步按 turnEpoch 释放同 pid 的续跑禁用态。
+  settleTurnEpoch: (pid, settledTurnEpoch = null, { streamClosed = false, procExited = false } = {}) => {
     if (!pid) return [];
     const key = String(pid);
-    recordSettledTurnEpoch(key, settledTurnEpoch, { streamClosed });
-    // 释放绑定到该 pid 的工作流续跑禁用态
-    const releaseRunIds = [];
-    for (const [rid, info] of [...resumingRunBindings.entries()]) {
-      if (String(info?.pid || '') === key) {
-        releaseRunIds.push(rid);
-        resumingRunBindings.delete(rid);
-      }
-    }
+    defaultTurnTracker.recordSettledTurnEpoch(key, settledTurnEpoch, { procExited });
+    // 释放绑定到该 pid 且代数匹配的的工作流续跑禁用态
+    const releaseRunIds = defaultTurnTracker.releaseResumingRunsForPid(key, {
+      settledTurnEpoch,
+      streamClosed,
+      procExited,
+    });
     if (releaseRunIds.length) {
       set((s) => {
         const next = { ...(s.resumingWorkflowRuns || {}) };
@@ -3105,6 +3252,7 @@ export const useStore = create((set, get) => ({
       pid: key,
       settledTurnEpoch,
       streamClosed,
+      procExited,
     });
     for (const rb of rollbacks) {
       get().upsertAgent(rb.origKey, rb.patch);
@@ -3195,7 +3343,7 @@ export const useStore = create((set, get) => ({
     }
     set((s) => ({ resumingWorkflowRuns: { ...(s.resumingWorkflowRuns || {}), [runId]: true } }));
     const releaseNow = () => {
-      resumingRunBindings.delete(runId);
+      defaultTurnTracker.unbindResumingRun(runId);
       set((s) => {
         if (!s.resumingWorkflowRuns || !(runId in s.resumingWorkflowRuns)) return s;
         const next = { ...s.resumingWorkflowRuns };
@@ -3231,11 +3379,12 @@ export const useStore = create((set, get) => ({
         };
       }
       invalidateWorkflowSnapshotCache(runId);
-      resumingRunBindings.set(runId, { pid: String(data.pid), sid });
-      if (getLastSettledTurnEpoch(data.pid) >= (data.turnEpoch || 1)) {
+      const turnEpoch = Number.isFinite(data.turnEpoch) && data.turnEpoch >= 1 ? data.turnEpoch : 1;
+      defaultTurnTracker.bindResumingRun(runId, { pid: String(data.pid), sid, turnEpoch });
+      if (hasSettledTurnEpoch(data.pid, turnEpoch)) {
         releaseNow();
       } else {
-        get().ensureTurnStreamAttached(sid, data.pid, data.turnEpoch);
+        get().ensureTurnStreamAttached(sid, data.pid, turnEpoch);
       }
       return { ok: true, ...data };
     } catch {
@@ -3321,8 +3470,8 @@ export const useStore = create((set, get) => ({
         followupTurnEpoch: turnEpoch,
       });
       // 常驻进程极快结束竞态守卫：若 result 已早于 HTTP 响应到达且仍未唤醒，当场触发回滚防死锁！
-      if (!alreadyStarted && getLastSettledTurnEpoch(data.pid) >= turnEpoch) {
-        get().settleTurnEpoch(data.pid, turnEpoch, { streamClosed: false });
+      if (!alreadyStarted && hasSettledTurnEpoch(data.pid, turnEpoch)) {
+        get().settleTurnEpoch(data.pid, turnEpoch, { streamClosed: false, procExited: defaultTurnTracker.isTurnPidExited(data.pid) });
       } else {
         get().ensureTurnStreamAttached(parentSessionId, data.pid, turnEpoch);
       }

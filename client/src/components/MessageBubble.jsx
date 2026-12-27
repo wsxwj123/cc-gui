@@ -10,6 +10,7 @@ import { formatTokenRate, resolveTurnRateInfo, formatRateTooltip, formatUsageLin
 import { copyText } from '../utils/clipboard.js';
 import { useStore } from '../stores/sessionStore.js';
 import { isActionMessage, parseActionMessage } from '../genui/host/action-fold.js';
+import { parseControlledPrompt } from '../../../server/utils/controlled-prompts.js';
 
 // User messages can be huge (pasted logs, long prompts). Collapse to ~10 lines
 // by default with a fade + "展开全部" toggle so the chat stays scannable.
@@ -107,31 +108,7 @@ function GenuiActionFold({ text, messageId = null }) {
 }
 
 // r317:系统代发受控动作消息（工作流断点续跑 / 历史子代理复开追问）单行紧凑折叠条，点击可展开原始受控指令。
-function parseSyntheticActionClient(text) {
-  if (typeof text !== 'string' || !text.startsWith('[cgui:action {')) return null;
-  const nl = text.indexOf('\n');
-  if (nl <= 0) return null;
-  const m = /^\[cgui:action (\{[^\r\n]*\})\]$/.exec(text.slice(0, nl).replace(/\r$/, ''));
-  if (!m) return null;
-  try {
-    const h = JSON.parse(m[1]);
-    if (!h || h.v !== 1 || !/^[0-9a-f]{16}$/.test(String(h.nonce || ''))) return null;
-    if (h.kind === 'workflow-resume' && typeof h.runId === 'string') {
-      return { kind: 'workflow-resume', runId: h.runId, workflowName: String(h.workflowName || 'workflow') };
-    }
-    if (h.kind === 'subagent-followup' && typeof h.agentId === 'string') {
-      const sTag = `\n<<<CGUI_DATA_${h.nonce}>>>\n`;
-      const eTag = `\n<<<END_CGUI_DATA_${h.nonce}>>>`;
-      const body = text.slice(nl + 1).replace(/\r\n?/g, '\n');
-      const si = body.indexOf(sTag);
-      const ei = body.lastIndexOf(eTag);
-      if (si < 0 || ei < si + sTag.length || ei + eTag.length !== body.length) return null;
-      return { kind: 'subagent-followup', agentId: h.agentId, displayText: body.slice(si + sTag.length, ei) };
-    }
-  } catch { /* ignore */ }
-  return null;
-}
-
+// 直接复用服务端零 fs / 零 Node 依赖的 parseControlledPrompt，杜绝双份协议解析漂移与人工消息误折叠。
 function SyntheticActionFold({ action, text, messageId = null }) {
   const [open, setOpen] = useState(false);
   const isWf = action?.kind === 'workflow-resume';
@@ -647,7 +624,7 @@ export function MessageBubble({ message, onRollback, onFork }) {
 
   if (isUser) {
     // r317:系统代发受控动作消息（工作流续跑 / 子代理追问）默认折叠为单行紧凑条，点击展开原文。
-    const syntheticAction = message.syntheticAction || parseSyntheticActionClient(message.text);
+    const syntheticAction = message.syntheticAction || parseControlledPrompt(message.text);
     if (syntheticAction) {
       return <SyntheticActionFold action={syntheticAction} text={message.text} messageId={message.uuid} />;
     }

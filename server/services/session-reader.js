@@ -674,9 +674,8 @@ export async function findSessionFile(sessionId, { projectHash } = {}) {
   return null;
 }
 
-// 项目目录名(projectHash)的格式:命令行按工作目录换算,只含字母、数字与 -(utils/safe-path.js 的 projectDirNameOf;超长时
-// 截断后接 - 与 36 进制哈希,仍在这个字符集里)。不含路径分隔符、点与空字符,拼进路径不会离开 projects 目录。
-const PROJECT_DIR_NAME_RE = /^[A-Za-z0-9-]+$/;
+// 项目目录名(projectHash)的格式:与 WF_SAFE_ID 保持同一白名单字符集(排除纯点名防上跳,兼容含 `.` / `_` 的项目目录名)。
+const PROJECT_DIR_NAME_RE = /^(?!\.+$)[A-Za-z0-9._-]+$/;
 
 /**
  * Decode project hash back to a readable path.
@@ -2814,30 +2813,29 @@ export async function findAgentRunEvidence(parentSessionId, toolUseId) {
 }
 
 /**
- * r317:只读读取母会话转写记录中真实落盘的 cwd 与最近一条 permissionMode（绝不 decodeProjectHash 伪造 cwd）。
+ * r317:只读读取母会话转写记录中真实落盘的 cwd 与最后一条 permissionMode（绝不 decodeProjectHash 伪造 cwd）。
+ * 全文件轻量流式扫描：不因尾部超过 20 条非用户记录而回退 head 漏检最近的 permissionMode。
  */
 export async function readSessionRecordedCwdAndMode(sessionId, { projectHash } = {}) {
   if (!isSessionIdShape(sessionId)) return { found: false, cwd: null, permissionMode: null };
   const filePath = await findSessionFile(sessionId, { projectHash });
   if (!filePath) return { found: false, cwd: null, permissionMode: null };
+  let cwd = null;
+  let permissionMode = null;
   try {
-    const { head, tail } = await readJsonlEdges(filePath, 20);
-    const cwd = cwdFromHead(head) || cwdFromHead(tail) || null;
-    let permissionMode = null;
-    for (let i = tail.length - 1; i >= 0; i -= 1) {
-      if (typeof tail[i]?.permissionMode === 'string' && tail[i].permissionMode) {
-        permissionMode = tail[i].permissionMode;
-        break;
+    await readJsonlEdges(filePath, 0, (raw) => {
+      const wantCwd = !cwd && raw.includes('"cwd"');
+      const wantMode = raw.includes('"permissionMode"');
+      if (!wantCwd && !wantMode) return;
+      let rec;
+      try { rec = JSON.parse(raw); } catch { return; }
+      if (wantCwd && typeof rec?.cwd === 'string' && rec.cwd) {
+        cwd = rec.cwd;
       }
-    }
-    if (!permissionMode) {
-      for (let i = head.length - 1; i >= 0; i -= 1) {
-        if (typeof head[i]?.permissionMode === 'string' && head[i].permissionMode) {
-          permissionMode = head[i].permissionMode;
-          break;
-        }
+      if (wantMode && typeof rec?.permissionMode === 'string' && rec.permissionMode) {
+        permissionMode = rec.permissionMode;
       }
-    }
+    });
     return { found: true, cwd, permissionMode };
   } catch {
     return { found: false, cwd: null, permissionMode: null };
@@ -2849,9 +2847,11 @@ const LAUNCH_AGENT_ID_RE = /agentId:\s*([A-Za-z0-9_-]{4,64})/;
 /**
  * r317:核验母会话主转写中 toolUseId 与 agentId 的归属一致性（阻断同会话跨子代理 (T1, A2) 拼凑）。
  * 规则：
- *   1) toolUseId 明确绑定到目标 agentId → true；
- *   2) 任一侧存在不同的明确绑定（T1→A1 或 A2←T2）→ false；
- *   3) 仅当 toolUseId 确有派发记录但尚未写回绑定且该 agentId 未被他处绑定时允许降级通过 → true。
+ *   0) toolUseId 必须是母会话主转写中真实由 Agent/Task 工具派发的调用（防止普通 Bash/Read/SendMessage 污染）；
+ *   1) 仅对 Agent/Task 派发建立归属绑定；单条 user 记录仅在恰有 1 个 tool_result 块时才读取 rec.toolUseResult?.agentId；
+ *   2) toolUseId 明确绑定到目标 agentId → true；
+ *   3) 任一侧存在不同的明确绑定（T1→A1 或 A2←T2）→ false；
+ *   4) 仅当 toolUseId 确有 Agent/Task 派发记录且双方均无冲突绑定时降级通过 → true。
  */
 export async function verifySubagentOwnership(parentSessionId, toolUseId, agentId, { projectHash } = {}) {
   if (!isSessionIdShape(parentSessionId)) return false;
@@ -2861,15 +2861,7 @@ export async function verifySubagentOwnership(parentSessionId, toolUseId, agentI
   if (!filePath) return false;
 
   const dispatchedTools = new Set();
-  const toolToAgents = new Map();
-  const agentToTools = new Map();
-  const bind = (tuid, aid) => {
-    if (!tuid || !aid || !WF_AGENT_ID.test(aid)) return;
-    if (!toolToAgents.has(tuid)) toolToAgents.set(tuid, new Set());
-    toolToAgents.get(tuid).add(aid);
-    if (!agentToTools.has(aid)) agentToTools.set(aid, new Set());
-    agentToTools.get(aid).add(tuid);
-  };
+  const candidateBindings = [];
 
   try {
     await readJsonlEdges(filePath, 0, (raw) => {
@@ -2878,18 +2870,28 @@ export async function verifySubagentOwnership(parentSessionId, toolUseId, agentI
       try { rec = JSON.parse(raw); } catch { return; }
       const content = rec?.message?.content;
       if (!Array.isArray(content)) return;
+      let trCount = 0;
+      for (const b of content) {
+        if (b && typeof b === 'object' && b.type === 'tool_result') trCount += 1;
+      }
+      const singleTurAid = trCount === 1 && typeof rec.toolUseResult?.agentId === 'string'
+        ? rec.toolUseResult.agentId
+        : null;
       for (const b of content) {
         if (!b || typeof b !== 'object') continue;
         if (b.type === 'tool_use' && (b.name === 'Agent' || b.name === 'Task') && typeof b.id === 'string') {
           dispatchedTools.add(b.id);
         } else if (b.type === 'tool_result' && typeof b.tool_use_id === 'string') {
-          const turAid = typeof rec.toolUseResult?.agentId === 'string' ? rec.toolUseResult.agentId : null;
-          if (turAid) bind(b.tool_use_id, turAid);
+          if (singleTurAid && WF_AGENT_ID.test(singleTurAid)) {
+            candidateBindings.push([b.tool_use_id, singleTurAid]);
+          }
           const bodyStr = typeof b.content === 'string'
             ? b.content
             : (Array.isArray(b.content) ? b.content.map((c) => (typeof c?.text === 'string' ? c.text : '')).join('\n') : '');
           const m = bodyStr ? LAUNCH_AGENT_ID_RE.exec(bodyStr) : null;
-          if (m?.[1]) bind(b.tool_use_id, m[1]);
+          if (m?.[1] && WF_AGENT_ID.test(m[1])) {
+            candidateBindings.push([b.tool_use_id, m[1]]);
+          }
         }
       }
     });
@@ -2897,12 +2899,24 @@ export async function verifySubagentOwnership(parentSessionId, toolUseId, agentI
     return false;
   }
 
+  if (!dispatchedTools.has(toolUseId)) return false;
+
+  const toolToAgents = new Map();
+  const agentToTools = new Map();
+  for (const [tuid, aid] of candidateBindings) {
+    if (!dispatchedTools.has(tuid)) continue;
+    if (!toolToAgents.has(tuid)) toolToAgents.set(tuid, new Set());
+    toolToAgents.get(tuid).add(aid);
+    if (!agentToTools.has(aid)) agentToTools.set(aid, new Set());
+    agentToTools.get(aid).add(tuid);
+  }
+
   const boundForTool = toolToAgents.get(toolUseId);
   const boundForAgent = agentToTools.get(agentId);
   if (boundForTool && boundForTool.has(agentId)) return true;
   if (boundForTool && boundForTool.size > 0) return false;
   if (boundForAgent && boundForAgent.size > 0) return false;
-  return dispatchedTools.has(toolUseId);
+  return true;
 }
 
 /**

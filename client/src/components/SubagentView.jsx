@@ -519,7 +519,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
                   }
                 }}
                 placeholder="向该历史子代理继续追问（保留原对话上下文，Enter 发送 / Shift+Enter 换行）…"
-                className="flex-1 min-w-0 resize-none rounded-lg border border-canvas-deep bg-canvas-warm px-3 py-2 text-[13px] font-body text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent disabled:opacity-50"
+                className="flex-1 min-w-0 resize-none rounded-lg border border-canvas-deep bg-canvas-warm px-3 py-2 text-[16px] sm:text-[13px] font-body text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent disabled:opacity-50"
               />
               <button
                 type="button"

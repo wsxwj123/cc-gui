@@ -8,20 +8,15 @@
 // 同一份判据只写一遍,三处才可能长期一致。
 
 import { finalizePendingToolCalls, applyFinalizedToBlocks } from './toolResult.js';
+import {
+  CONTROLLED_PROMPT_MAX_CHARS as SERVER_CONTROLLED_PROMPT_MAX_CHARS,
+  sanitizeUserFollowupText as serverSanitizeUserFollowupText,
+} from '../../../server/utils/controlled-prompts.js';
 
 export const TASK_TOOL_NAMES = new Set(['Task', 'Agent']);
-export const CONTROLLED_PROMPT_MAX_CHARS = 32000;
-// r317:与服务端 server/utils/controlled-prompts.js 逐字同源的纯文本清洗，保证前后端比对与去重逐字全等。
-// eslint-disable-next-line no-control-regex
-const UNSAFE_FOLLOWUP_CTRL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200E\u200F\u061C\u202A-\u202E\u2066-\u2069]/g;
-
-export function sanitizeUserFollowupText(raw) {
-  if (typeof raw !== 'string') return '';
-  return raw
-    .replace(/\r\n?/g, '\n')
-    .replace(UNSAFE_FOLLOWUP_CTRL_RE, '')
-    .trim();
-}
+export const CONTROLLED_PROMPT_MAX_CHARS = SERVER_CONTROLLED_PROMPT_MAX_CHARS;
+// r317:直接复用零 fs / 零 Node 依赖的 server/utils/controlled-prompts.js 同源清洗函数，彻底消除双份漂移。
+export const sanitizeUserFollowupText = serverSanitizeUserFollowupText;
 
 export function subagentDraftKey(parentSessionId, agentId) {
   if (!parentSessionId || !agentId) return null;
@@ -53,21 +48,25 @@ export function resolveReopenedAgentOrigKey({ activeAgents = {}, sessions = [], 
 export const FOLLOWUP_DEADLOCK_ERROR_TEXT = '主会话未能触发子代理复开，已恢复原状态，可重试或返回主会话查看回复。';
 
 /**
- * r317:防死锁回滚纯函数（严格按 turnEpoch 比对，或在流关闭时兜底）。
+ * r317:防死锁回滚纯函数（严格按 turnEpoch 比对；仅当进程确认已退出 procExited===true 或缺省 epoch 流关闭时兜底）。
  * 找出所有归属该 pid 且 followupStarted === false 的未唤醒追问条目，返回需要回滚的补丁清单。
  */
-export function collectFollowupDeadlockRollbacks({ activeAgents = {}, pid = null, settledTurnEpoch = null, streamClosed = false } = {}) {
+export function collectFollowupDeadlockRollbacks({
+  activeAgents = {},
+  pid = null,
+  settledTurnEpoch = null,
+  streamClosed = false,
+  procExited = false,
+} = {}) {
   if (!pid) return [];
   const pidStr = String(pid);
   const out = [];
   for (const [origKey, a] of Object.entries(activeAgents || {})) {
     if (!a || a.followupStarted !== false) continue;
     if (String(a.followupPid || '') !== pidStr) continue;
-    const epochMatched = streamClosed || (
-      Number.isFinite(settledTurnEpoch)
-      && Number.isFinite(a.followupTurnEpoch)
-      && a.followupTurnEpoch <= settledTurnEpoch
-    );
+    const epochMatched = procExited === true
+      || (Number.isFinite(settledTurnEpoch) && Number.isFinite(a.followupTurnEpoch) && a.followupTurnEpoch <= settledTurnEpoch)
+      || (streamClosed === true && !Number.isFinite(settledTurnEpoch) && !Number.isFinite(a.followupTurnEpoch));
     if (!epochMatched) continue;
     const prevStatus = a.prevStatusBeforeFollowup || 'done';
     const draftKey = subagentDraftKey(a.sessionId, a.agentTaskId || a.taskId);

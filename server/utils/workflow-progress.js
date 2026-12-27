@@ -8,15 +8,16 @@
 // promptPreview(写给助手的整段提示词原文)往前端和日志里搬。
 import { homedir } from 'os';
 import nodePath, { join as pathJoin } from 'path';
+import { WF_RUN_ID as CANON_WF_RUN_ID, WF_AGENT_ID as CANON_WF_AGENT_ID } from './controlled-prompts.js';
 
 // runId 闸门:连 `.` `/` `\` 都不允许 —— 快照文件名由它拼出来,放宽一格就是路径穿透。
 // 失败方向 = 拒绝(读不到快照 → 界面降级),不会穿透。
-export const WF_RUN_ID = /^wf_[A-Za-z0-9-]{4,64}$/;
+export const WF_RUN_ID = CANON_WF_RUN_ID;
 // projectHash / sid 闸门:排除纯点名(`.` `..`)防上跳。routes/agents.js 的
 // /workflow-agents 复用同一个对象(那边 re-export),不许各写一份正则(会漂)。
 export const WF_SAFE_ID = /^(?!\.+$)[A-Za-z0-9._-]+$/;
 // r317:工作流内/普通子代理标识与工具调用标识统一闸门(零 fs 前置校验)。
-export const WF_AGENT_ID = /^[A-Za-z0-9_-]{4,64}$/;
+export const WF_AGENT_ID = CANON_WF_AGENT_ID;
 export const WF_TOOL_USE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 // 快照读取上限。1000 助手(官方上限)的快照实测量级 ≈800KB,32MB 是"这文件不对劲"的判据,
 // 不是正常容量线;超限直接 413,绝不先读进内存再判(单进程后端,读 33MB = 全局卡顿)。
@@ -57,6 +58,13 @@ export function projectWorkflowProgress(entries) {
   return out;
 }
 
+function isWithinDirBoundary(filePath, dir, joinFn) {
+  if (!filePath || !dir) return false;
+  const probe = joinFn(dir, 'x');
+  const prefix = probe.slice(0, -1);
+  return filePath.startsWith(prefix);
+}
+
 /**
  * 快照路径拼装 + 三参闸门。任一参数不过校验 → null,**不拼路径**
  * (拼出来再判 = 把穿透路径交给了调用方)。
@@ -70,7 +78,7 @@ export function workflowSnapshotPath(projectHash, sid, runId, { home = homedir()
   const projects = projectsRealRoot || join(home, '.claude', 'projects');
   const root = join(projects, projectHash, sid, 'workflows');
   const path = join(root, runId + '.json');
-  if (!path.startsWith(root)) return null;   // join 归一化后仍越界 = 不该发生,发生了就拒
+  if (!isWithinDirBoundary(path, root, join)) return null;   // join 归一化后仍越界 = 不该发生,发生了就拒
   return {
     path,
     root,
@@ -93,7 +101,7 @@ export function workflowJournalPath(projectHash, sid, runId, { home = homedir(),
   const seg4 = join(seg3, 'workflows');
   const seg5 = join(seg4, runId);
   const filePath = join(seg5, 'journal.jsonl');
-  if (!filePath.startsWith(seg5)) return null;
+  if (!isWithinDirBoundary(filePath, seg5, join)) return null;
   return {
     path: filePath,
     root: seg5,
