@@ -1184,6 +1184,7 @@ test('12. R3 修复：consumeBackgroundTurnStream 同源消费并转发 task_not
         session_id: SID,
       },
       { type: 'system', subtype: 'task_notification', task_id: 'twf_bg_1', tool_use_id: 'tu_wf_bg_1', status: 'completed', session_id: SID },
+      { type: 'system', subtype: 'task_updated', task_id: 'tag_killed_1', tool_use_id: 'tu_killed_1', patch: { status: 'killed' }, session_id: SID },
       { type: 'subagent_usage', tool_use_id: 'tu_wf_bg_1', subagentUsage: { toolUseId: 'tu_wf_bg_1', totalUsd: 0.12 }, session_id: SID },
       { type: 'result', turnEpoch: 1 },
       { type: 'done', exitCode: 0, keepAlive: true, procExited: false, turnEpoch: 1 },
@@ -1227,12 +1228,18 @@ test('12. R3 修复：consumeBackgroundTurnStream 同源消费并转发 task_not
     assert.equal(wfProgEv.detail.sessionId, SID);
     assert.deepEqual(wfProgEv.detail.workflow_progress, [{ type: 'workflow_phase', index: 0, title: 'P1' }]);
 
-    const notifEv = dispatched.find((e) => e.type === 'cgui:task-notification-bg');
+    const notifEv = dispatched.find((e) => e.type === 'cgui:task-notification-bg' && e.detail.tool_use_id === 'tu_wf_bg_1');
     assert.ok(notifEv, '应转发 cgui:task-notification-bg');
     assert.equal(notifEv.detail.tool_use_id, 'tu_wf_bg_1');
     assert.equal(notifEv.detail.task_id, 'twf_bg_1');
     assert.equal(notifEv.detail.status, 'completed');
     assert.equal(notifEv.detail.sessionId, SID);
+
+    const killedEv = dispatched.find((e) => e.type === 'cgui:task-notification-bg' && e.detail.tool_use_id === 'tu_killed_1');
+    assert.ok(killedEv, '应转发 task_updated(killed) 的 cgui:task-notification-bg');
+    assert.equal(killedEv.detail.task_id, 'tag_killed_1');
+    assert.equal(killedEv.detail.status, 'stopped', 'killed 状态必须映射为 stopped，防误标权威 done');
+    assert.equal(killedEv.detail.sessionId, SID);
 
     const usageEv = dispatched.find((e) => e.type === 'cgui:subagent-usage-bg');
     assert.ok(usageEv, '应转发 cgui:subagent-usage-bg');

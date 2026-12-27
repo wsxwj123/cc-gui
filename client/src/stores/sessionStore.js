@@ -1340,7 +1340,7 @@ async function consumeBackgroundTurnStream(pid, sessionId, turnEpoch, myToken, g
                 sessionId: ev.session_id || sessionId || null,
                 tool_use_id: ev.tool_use_id || null,
                 task_id: ev.task_id || null,
-                status: stStatus,
+                status: stStatus === 'killed' ? 'stopped' : stStatus,
               });
             }
           } else if (ev?.type === 'subagent_usage' && ev.subagentUsage) {
@@ -3334,7 +3334,7 @@ export const useStore = create((set, get) => ({
     if (defaultTurnTracker.isTurnStreamAttached(key)) return false;
     const myToken = defaultTurnTracker.markTurnStreamAttached(key);
     let claimed = false;
-    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
       const detail = { sessionId, pid: key, turnEpoch, claimed: false };
       window.dispatchEvent(new CustomEvent('cgui:attach-turn-stream', { detail }));
       claimed = detail.claimed === true;
