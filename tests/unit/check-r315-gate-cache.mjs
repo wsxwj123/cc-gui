@@ -5,7 +5,10 @@
 //   3. 冷/热缓存下的高并发读取一致性;
 //   4. 符号链接门禁(linkRootVerdict)与 registeredCwdOnDisk 之间的缓存复用、目录删除失效;
 //   5. 缺少 addedAt / 坏 JSON / 空目录等不可缓存结果绝不入表且清理旧缓存;
-//   6. 统计快照隔离、clearRegisteredRecordCache 重置、自定义 lstatOf 零副作用。
+//   6. 统计快照隔离、clearRegisteredRecordCache 重置、自定义 lstatOf 零副作用;
+//   7. 多 .jsonl 目录下原地覆写其他既有 .jsonl(较新无 cwd 文件 / 较旧文件跃迁最新)立即失效;
+//   8. 大目录(>16 个 .jsonl)缓存命中与前导无 cwd 文件原地覆写即时失效;
+//   9. registeredRecordCacheKey 在 win32 下对大小写、尾斜杠与 \\?\ 长路径前缀统一归一。
 // 运行: node tests/unit/check-r315-gate-cache.mjs
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,6 +22,7 @@ const {
   checkWorkspacePath,
   projectDirNameOf,
   registeredCwdOnDisk,
+  registeredRecordCacheKey,
   clearRegisteredRecordCache,
   getRegisteredRecordCacheStats,
 } = safePath;
@@ -28,10 +32,10 @@ const jsonlLine = (obj) => `${JSON.stringify(obj)}\n`;
 
 describe('R243-5 registeredRecordOnDisk 白盒缓存边界测试', () => {
   const tmpDirs = [];
-  after(() => {
+  after(async () => {
     clearRegisteredRecordCache();
     for (const d of tmpDirs) {
-      try { fs.rmSync(d, { recursive: true, force: true }); } catch {}
+      try { await fsp.rm(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
     }
   });
 
@@ -130,7 +134,7 @@ describe('R243-5 registeredRecordOnDisk 白盒缓存边界测试', () => {
     assert.equal(s2.misses, 1);
 
     // 2a. 原地覆写 hit.jsonl 为不匹配的 cwd(不增删目录项,父目录 mtime 不变)
-    await sleep(25);
+    await sleep(50);
     fs.writeFileSync(hitFile, jsonlLine({ type: 'user', cwd: path.join(tmp, 'other-dir-mismatch'), sessionId: 'hit' }));
     const deniedOverwrite = await checkWorkspacePath(sub, { home, projectsDir });
     assert.equal(deniedOverwrite.ok, false, '原地覆写命中的 .jsonl 后必须立即失效并拒绝');
@@ -138,14 +142,14 @@ describe('R243-5 registeredRecordOnDisk 白盒缓存边界测试', () => {
     assert.equal(getRegisteredRecordCacheStats().misses, 2);
 
     // 2b. 恢复 hit.jsonl 为合法 cwd 并再次入缓存,再写入一个更新的 override.jsonl 改为不匹配 cwd
-    await sleep(25);
+    await sleep(50);
     fs.writeFileSync(hitFile, jsonlLine({ type: 'user', cwd: ws, sessionId: 'hit' }));
     assert.equal((await checkWorkspacePath(sub, { home, projectsDir })).ok, true);
     const sBeforeAdd = getRegisteredRecordCacheStats();
     assert.equal((await checkWorkspacePath(sub, { home, projectsDir })).ok, true);
     assert.equal(getRegisteredRecordCacheStats().hits, sBeforeAdd.hits + 1);
 
-    await sleep(25);
+    await sleep(50);
     const overrideFile = path.join(regDir, 'override.jsonl');
     fs.writeFileSync(overrideFile, jsonlLine({ type: 'user', cwd: path.join(tmp, 'hijacked-ws'), sessionId: 'ovr' }));
     const deniedAfterNewJsonl = await checkWorkspacePath(sub, { home, projectsDir });
@@ -205,8 +209,8 @@ describe('R243-5 registeredRecordOnDisk 白盒缓存边界测试', () => {
     fs.mkdirSync(targetSub, { recursive: true });
 
     const linkRoot = path.join(tmp, 'symlink-ws');
-    fs.symlinkSync(target, linkRoot);
-    await sleep(30); // 确保链接创建时间早于登记目录/sidecar
+    fs.symlinkSync(target, linkRoot, process.platform === 'win32' ? 'junction' : 'dir');
+    await sleep(50); // 确保链接创建时间早于登记目录/sidecar
 
     const regDir = path.join(projectsDir, projectDirNameOf(linkRoot));
     fs.mkdirSync(regDir, { recursive: true });
@@ -254,13 +258,13 @@ describe('R243-5 registeredRecordOnDisk 白盒缓存边界测试', () => {
     assert.equal(getRegisteredRecordCacheStats().size, 1);
 
     // 原地覆写为不含 addedAt 的合法 cwd -> registeredRealVerdict 仍放行,但因 registeredAtMs=null 不得入缓存且须删旧缓存
-    await sleep(25);
+    await sleep(50);
     fs.writeFileSync(metaPath, JSON.stringify({ cwd: ws }));
     assert.equal((await checkWorkspacePath(ws, { home, projectsDir })).ok, true);
     assert.equal(getRegisteredRecordCacheStats().size, 0, 'registeredAtMs 为 null 时不得缓存且应删除旧条目');
 
     // 覆写为损坏 JSON -> 拒绝 403 且缓存保持空
-    await sleep(25);
+    await sleep(50);
     fs.writeFileSync(metaPath, '{broken json');
     const brokenRes = await checkWorkspacePath(ws, { home, projectsDir });
     assert.equal(brokenRes.ok, false);
@@ -311,5 +315,115 @@ describe('R243-5 registeredRecordOnDisk 白盒缓存边界测试', () => {
     // clearRegisteredRecordCache 清空缓存并归零 hits / misses
     clearRegisteredRecordCache();
     assert.deepEqual(getRegisteredRecordCacheStats(), { hits: 0, misses: 0, size: 0, maxSize: 512 });
+  });
+
+  it('7. 多 .jsonl 目录下原地覆写其他既有 .jsonl(较新无 cwd 文件 / 较旧文件跃迁最新)立即失效', async () => {
+    clearRegisteredRecordCache();
+    const { tmp, home, projectsDir } = mkEnv('r315-multi-jsonl-');
+    const ws = path.join(tmp, 'multi-ws');
+    fs.mkdirSync(ws, { recursive: true });
+    const regDir = path.join(projectsDir, projectDirNameOf(ws));
+    fs.mkdirSync(regDir, { recursive: true });
+
+    const olderFile = path.join(regDir, 'older.jsonl');
+    const hitFile = path.join(regDir, 'hit.jsonl');
+    const newestFile = path.join(regDir, 'newest.jsonl');
+
+    // 构造三档 mtime: newest(最新但无 cwd) > hit(次新带 ws) > older(最旧带 ws)
+    const tOlder = new Date(Date.now() - 20_000);
+    const tHit = new Date(Date.now() - 10_000);
+    fs.writeFileSync(olderFile, jsonlLine({ type: 'user', cwd: ws, sessionId: 'older' }));
+    fs.utimesSync(olderFile, tOlder, tOlder);
+    fs.writeFileSync(hitFile, jsonlLine({ type: 'user', cwd: ws, sessionId: 'hit' }));
+    fs.utimesSync(hitFile, tHit, tHit);
+    fs.writeFileSync(newestFile, jsonlLine({ type: 'summary', summary: 'no cwd yet' }));
+
+    // 首次读取命中 hit.jsonl 入缓存,二次读取命中缓存
+    assert.equal(await registeredCwdOnDisk(regDir), ws);
+    assert.equal((await checkWorkspacePath(ws, { home, projectsDir })).ok, true);
+    const s1 = getRegisteredRecordCacheStats();
+    assert.equal(s1.hits, 1);
+    assert.equal(s1.misses, 1);
+
+    // 7a. 原地覆写较新但原本无 cwd 的 newest.jsonl 写入不同 cwd(父目录 mtime 不变): 必须立即失效并返回新 cwd
+    const altCwdA = path.join(tmp, 'alt-cwd-newest');
+    await sleep(50);
+    fs.writeFileSync(newestFile, jsonlLine({ type: 'user', cwd: altCwdA, sessionId: 'newest' }));
+    assert.equal(await registeredCwdOnDisk(regDir), altCwdA, '原地覆写前导无 cwd 的 newest.jsonl 必须立即失效');
+    const s2 = getRegisteredRecordCacheStats();
+    assert.equal(s2.misses, s1.misses + 1);
+    const denyA = await checkWorkspacePath(ws, { home, projectsDir });
+    assert.equal(denyA.ok, false);
+    assert.equal(denyA.status, 403);
+
+    // 恢复 newest.jsonl 为无 cwd 并重新缓存 ws
+    await sleep(50);
+    fs.writeFileSync(newestFile, jsonlLine({ type: 'summary', summary: 'no cwd again' }));
+    assert.equal(await registeredCwdOnDisk(regDir), ws);
+    const s3 = getRegisteredRecordCacheStats();
+    assert.equal(await registeredCwdOnDisk(regDir), ws);
+    assert.equal(getRegisteredRecordCacheStats().hits, s3.hits + 1);
+
+    // 7b. 原地覆写原本最旧的 older.jsonl(使其 mtime 跃居最新并带不同 cwd,父目录 mtime 不变): 必须立即失效并返回新 cwd
+    const altCwdB = path.join(tmp, 'alt-cwd-older-promoted');
+    await sleep(50);
+    fs.writeFileSync(olderFile, jsonlLine({ type: 'user', cwd: altCwdB, sessionId: 'older' }));
+    assert.equal(await registeredCwdOnDisk(regDir), altCwdB, '原地覆写较旧 older.jsonl 跃居最新后必须立即失效');
+    const denyB = await checkWorkspacePath(ws, { home, projectsDir });
+    assert.equal(denyB.ok, false);
+    assert.equal(denyB.status, 403);
+  });
+
+  it('8. 大目录(>16 个 .jsonl)缓存正常命中且前导无 cwd 文件原地改写 0ms 立即失效', async () => {
+    clearRegisteredRecordCache();
+    const { tmp, home, projectsDir } = mkEnv('r315-large-jsonl-');
+    const ws = path.join(tmp, 'large-ws');
+    fs.mkdirSync(ws, { recursive: true });
+    const regDir = path.join(projectsDir, projectDirNameOf(ws));
+    fs.mkdirSync(regDir, { recursive: true });
+
+    const base = Date.now() - 60_000;
+    for (let i = 0; i < 18; i++) {
+      const p = path.join(regDir, `old-${i}.jsonl`);
+      fs.writeFileSync(p, jsonlLine({ type: 'user', cwd: ws, sessionId: `old-${i}` }));
+      const t = new Date(base + i * 1000);
+      fs.utimesSync(p, t, t);
+    }
+    const hitFile = path.join(regDir, 'hit-19.jsonl');
+    fs.writeFileSync(hitFile, jsonlLine({ type: 'user', cwd: ws, sessionId: 'hit-19' }));
+    const tHit = new Date(base + 30_000);
+    fs.utimesSync(hitFile, tHit, tHit);
+
+    const newestFile = path.join(regDir, 'lead-20.jsonl');
+    fs.writeFileSync(newestFile, jsonlLine({ type: 'summary', summary: 'lead no cwd' }));
+
+    assert.equal((await checkWorkspacePath(ws, { home, projectsDir })).ok, true);
+    const s1 = getRegisteredRecordCacheStats();
+    assert.equal(s1.size, 1);
+    assert.equal((await checkWorkspacePath(ws, { home, projectsDir })).ok, true);
+    assert.equal(getRegisteredRecordCacheStats().hits, s1.hits + 1, '大目录在 TTL 内应命中缓存');
+
+    // 原地改写前导无 cwd 的 lead-20.jsonl: 即使仍在 2s TTL 内也必须 0ms 立即失效
+    const newCwd = path.join(tmp, 'lead-override-cwd');
+    await sleep(50);
+    fs.writeFileSync(newestFile, jsonlLine({ type: 'user', cwd: newCwd, sessionId: 'lead-20' }));
+    assert.equal(await registeredCwdOnDisk(regDir), newCwd, '大目录前导文件原地改写必须立即失效');
+  });
+
+  it('9. registeredRecordCacheKey 在 win32 下对大小写、尾斜杠与 \\\\?\\ 长路径前缀统一归一', () => {
+    const k1 = registeredRecordCacheKey('C:\\Users\\A', 'win32');
+    const k2 = registeredRecordCacheKey('c:\\users\\a', 'win32');
+    const k3 = registeredRecordCacheKey('\\\\?\\C:\\Users\\A', 'win32');
+    const k4 = registeredRecordCacheKey('C:\\Users\\A\\', 'win32');
+    assert.equal(k1, 'c:\\users\\a');
+    assert.equal(k2, k1);
+    assert.equal(k3, k1);
+    assert.equal(k4, k1);
+
+    // 非 win32 保留大小写并做词法 resolve 归一
+    if (process.platform !== 'win32') {
+      assert.equal(registeredRecordCacheKey('/tmp/Proj/', 'darwin'), '/tmp/Proj');
+      assert.notEqual(registeredRecordCacheKey('/tmp/Proj', 'linux'), registeredRecordCacheKey('/tmp/proj', 'linux'));
+    }
   });
 });

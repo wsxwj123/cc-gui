@@ -538,12 +538,24 @@ async function registeredDirCreatedAtMs(projectDir, lstatOf) {
 
 // R243-5: registeredRecordOnDisk 进程内有界 LRU 缓存。
 // 无 .cgui-meta.json 的历史登记目录每次校验都要 readdir + 串行 stat + 读 jsonl 文件头,会话多或慢盘时显著拖慢门禁。
-// 命中前核对目录 + sidecar(或命中 .jsonl)的 stat 指纹,确保原地覆写、增删文件立即失效;仅在默认 lstatPromise 下启用,
+// 命中前核对目录 + sidecar(或追踪的 .jsonl 集合)的纳秒级 BigInt stat 指纹,确保原地覆写、增删文件立即失效;
+// jsonl 两档分层:常规 .jsonl <= 16 时追踪全部常规文件(任意既有文件原地改写 0ms 失效);> 16 时追踪探查链上全部前导文件
+// 与命中文件并附带 2s 绝对 TTL(兼顾大目录性能与旧文件原地跃迁的陈旧窗口上限)。仅在默认 lstatPromise 下启用,
 // 保留单测注入自定义 lstatOf 的零副作用行为;空/无效结果绝不缓存。
 const REGISTERED_RECORD_CACHE_MAX = 512;
+const REGISTERED_RECORD_TRACK_ALL_JSONL_MAX = 16;
+const REGISTERED_RECORD_LARGE_JSONL_TTL_MS = 2000;
 const registeredRecordCache = new Map();
 let registeredRecordCacheHits = 0;
 let registeredRecordCacheMisses = 0;
+
+/** 归一化登记目录缓存键:win32 去 \\?\ 长路径前缀、词法 resolve 并小写;其余平台按 path.resolve。 */
+export function registeredRecordCacheKey(projectDir, platform = process.platform) {
+  if (platform === 'win32') {
+    return nodePath.win32.resolve(stripWin32LongPrefix(projectDir)).toLowerCase();
+  }
+  return nodePath.resolve(projectDir);
+}
 
 /** 清空路径门禁的登记记录进程内缓存并重置统计计数。 */
 export function clearRegisteredRecordCache() {
@@ -562,18 +574,18 @@ export function getRegisteredRecordCacheStats() {
   };
 }
 
-// 统一 stat 指纹(使用 { bigint: false } 标准 Stats;跨平台兼容 dev/ino 为 0 或 undefined 时仍靠 mode/mtimeMs/ctimeMs/size 区分)。
+// 统一 BigInt stat 指纹:与同文件 entryIdOf 统一用 { bigint: true },避免 Windows NTFS 64 位 ino 丢精度并达到纳秒级防碰撞。
 function statFingerprint(st) {
-  return `${st.dev ?? 0}:${st.ino ?? 0}:${st.mode ?? 0}:${st.mtimeMs}:${st.ctimeMs}:${st.birthtimeMs ?? 0}:${st.size}`;
+  return `${st.dev ?? 0n}:${st.ino ?? 0n}:${st.mode ?? 0n}:${st.mtimeNs}:${st.ctimeNs}:${st.birthtimeNs ?? 0n}:${st.size}`;
 }
 
 // 登记目录指纹:真实目录一次 lstat 即拿到目录元数据;若目录本身是符号链接再跟一层 stat 同时感知链接替换与目标变更。
 async function dirFingerprintOf(projectDir) {
   try {
-    const lst = await lstatPromise(projectDir, { bigint: false });
+    const lst = await lstatPromise(projectDir, { bigint: true });
     if (lst.isDirectory()) return `D:${statFingerprint(lst)}`;
     if (lst.isSymbolicLink()) {
-      const tst = await statPromise(projectDir, { bigint: false });
+      const tst = await statPromise(projectDir, { bigint: true });
       return tst.isDirectory() ? `L:${statFingerprint(lst)}|D:${statFingerprint(tst)}` : null;
     }
     return null;
@@ -582,10 +594,10 @@ async function dirFingerprintOf(projectDir) {
   }
 }
 
-// 普通文件指纹(.cgui-meta.json 或提供 cwd 的 .jsonl):缺失/不可 stat 记 'ENOENT',普通文件记 'F:<sig>',非普通文件记 'N:<sig>'。
+// 普通文件指纹(.cgui-meta.json 或追踪的 .jsonl):缺失/不可 stat 记 'ENOENT',普通文件记 'F:<sig>',非普通文件记 'N:<sig>'。
 async function fileFingerprintOf(filePath) {
   try {
-    const st = await statPromise(filePath, { bigint: false });
+    const st = await statPromise(filePath, { bigint: true });
     return st.isFile() ? `F:${statFingerprint(st)}` : `N:${statFingerprint(st)}`;
   } catch {
     return 'ENOENT';
@@ -607,6 +619,8 @@ function isCacheableRegisteredRecord(rec) {
 
 async function readRegisteredRecordOnDiskRaw(projectDir, lstatOf) {
   const sessionFileSigs = new Map();
+  let orderedSessionFiles = [];
+  const probedSessionFiles = [];
   let hitSessionFile = null;
   const { cwd, sidecarCwd, addedAt } = await registeredCwdOf(projectDir, {
     newestSessionFiles: async () => {
@@ -615,16 +629,18 @@ async function readRegisteredRecordOnDiskRaw(projectDir, lstatOf) {
       const timed = [];
       for (const f of names) {
         try {
-          const st = await statPromise(join(projectDir, f), { bigint: false });
+          const st = await statPromise(join(projectDir, f), { bigint: true });
           if (st.isFile()) {
             sessionFileSigs.set(f, `F:${statFingerprint(st)}`);
-            timed.push({ f, t: st.mtimeMs });
+            timed.push({ f, t: st.mtimeNs });
           }
         } catch { /* 跳过 */ }
       }
-      return timed.sort((a, b) => b.t - a.t).map((x) => x.f);
+      orderedSessionFiles = timed.sort((a, b) => (b.t > a.t ? 1 : b.t < a.t ? -1 : 0)).map((x) => x.f);
+      return orderedSessionFiles;
     },
     cwdOfSession: async (f) => {
+      probedSessionFiles.push(f);
       const found = (await parseJsonl(join(projectDir, f), { limit: 10, regularOnly: true }))
         .find((r) => typeof r?.cwd === 'string' && r.cwd)?.cwd || null;
       if (typeof found === 'string' && found) hitSessionFile = f;
@@ -632,15 +648,20 @@ async function readRegisteredRecordOnDiskRaw(projectDir, lstatOf) {
     },
   });
   if (sidecarCwd) {
-    return { cwd, registeredAtMs: addedAt, source: 'sidecar', sourceFile: null, sourceFileSig: null };
+    return { cwd, registeredAtMs: addedAt, source: 'sidecar', jsonlCount: 0, trackedFiles: [] };
   }
   const registeredAtMs = cwd ? await registeredDirCreatedAtMs(projectDir, lstatOf) : null;
+  const jsonlCount = orderedSessionFiles.length;
+  const trackedNames = hitSessionFile
+    ? (jsonlCount <= REGISTERED_RECORD_TRACK_ALL_JSONL_MAX ? orderedSessionFiles : probedSessionFiles)
+    : [];
+  const trackedFiles = trackedNames.map((f) => [f, sessionFileSigs.get(f) ?? '']);
   return {
     cwd,
     registeredAtMs,
     source: hitSessionFile ? 'jsonl' : null,
-    sourceFile: hitSessionFile,
-    sourceFileSig: hitSessionFile ? (sessionFileSigs.get(hitSessionFile) ?? null) : null,
+    jsonlCount,
+    trackedFiles,
   };
 }
 
@@ -657,7 +678,7 @@ async function registeredRecordOnDisk(projectDir, lstatOf) {
     return { cwd: raw.cwd, registeredAtMs: raw.registeredAtMs };
   }
 
-  const cacheKey = nodePath.resolve(projectDir);
+  const cacheKey = registeredRecordCacheKey(projectDir);
   const metaPath = join(projectDir, '.cgui-meta.json');
   const [dirSigBefore, metaSigBefore] = await Promise.all([
     dirFingerprintOf(projectDir),
@@ -672,9 +693,17 @@ async function registeredRecordOnDisk(projectDir, lstatOf) {
         touchRegisteredRecordCache(cacheKey, cached);
         return { cwd: cached.cwd, registeredAtMs: cached.registeredAtMs };
       }
-    } else if (cached.source === 'jsonl' && metaSigBefore === 'ENOENT') {
-      const curFileSig = await fileFingerprintOf(join(projectDir, cached.sourceFile));
-      if (curFileSig !== 'ENOENT' && curFileSig === cached.fileSig) {
+    } else if (
+      cached.source === 'jsonl'
+      && metaSigBefore === 'ENOENT'
+      && (cached.expiresAt === null || Date.now() < cached.expiresAt)
+      && Array.isArray(cached.trackedFiles)
+      && cached.trackedFiles.length > 0
+    ) {
+      const curSigs = await Promise.all(
+        cached.trackedFiles.map(([f]) => fileFingerprintOf(join(projectDir, f))),
+      );
+      if (curSigs.every((sig, i) => sig !== 'ENOENT' && sig === cached.trackedFiles[i][1])) {
         registeredRecordCacheHits += 1;
         touchRegisteredRecordCache(cacheKey, cached);
         return { cwd: cached.cwd, registeredAtMs: cached.registeredAtMs };
@@ -698,7 +727,7 @@ async function registeredRecordOnDisk(projectDir, lstatOf) {
     return result;
   }
 
-  // 写入缓存前复核指纹:若读盘瞬间目录/sidecar/源文件被替换,跳过写入避免脏条目。
+  // 写入缓存前复核指纹:若读盘瞬间目录/sidecar/追踪源文件集合被替换,跳过写入避免脏条目。
   const [dirSigAfter, metaSigAfter] = await Promise.all([
     dirFingerprintOf(projectDir),
     fileFingerprintOf(metaPath),
@@ -711,22 +740,27 @@ async function registeredRecordOnDisk(projectDir, lstatOf) {
         source: 'sidecar',
         dirSig: dirSigAfter,
         metaSig: metaSigAfter,
-        sourceFile: null,
-        fileSig: null,
+        trackedFiles: null,
+        expiresAt: null,
         cwd: result.cwd,
         registeredAtMs: result.registeredAtMs,
       });
     }
-  } else if (raw.source === 'jsonl' && raw.sourceFile && raw.sourceFileSig) {
+  } else if (raw.source === 'jsonl' && raw.trackedFiles.length > 0) {
     if (metaSigBefore === 'ENOENT' && metaSigAfter === 'ENOENT') {
-      const fileSigAfter = await fileFingerprintOf(join(projectDir, raw.sourceFile));
-      if (fileSigAfter.startsWith('F:') && fileSigAfter === raw.sourceFileSig) {
+      const afterSigs = await Promise.all(
+        raw.trackedFiles.map(([f]) => fileFingerprintOf(join(projectDir, f))),
+      );
+      const allStable = afterSigs.every((sig, i) => sig.startsWith('F:') && sig === raw.trackedFiles[i][1]);
+      if (allStable) {
         touchRegisteredRecordCache(cacheKey, {
           source: 'jsonl',
           dirSig: dirSigAfter,
           metaSig: 'ENOENT',
-          sourceFile: raw.sourceFile,
-          fileSig: fileSigAfter,
+          trackedFiles: raw.trackedFiles,
+          expiresAt: raw.jsonlCount > REGISTERED_RECORD_TRACK_ALL_JSONL_MAX
+            ? Date.now() + REGISTERED_RECORD_LARGE_JSONL_TTL_MS
+            : null,
           cwd: result.cwd,
           registeredAtMs: result.registeredAtMs,
         });
