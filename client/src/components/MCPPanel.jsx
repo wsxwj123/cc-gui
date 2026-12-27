@@ -519,22 +519,33 @@ export function MCPPanel() {
   // 可能是改之前的状态,而且其中若有强制读取,它落地后会把这次重读(读缓存)的结果压掉。
   const pluginRefreshTimerRef = useRef(null);
   const pluginRefreshInFlightRef = useRef(null);
-  const lastPluginRefreshStartRef = useRef(0);
+  const pluginRefreshPendingRef = useRef(false);
 
   const reloadAfterChange = (silent = false, force = false) => {
     fetchGate.current.invalidate();
     return fetchData(silent, force);
   };
 
-  // r318: 插件变更与 cgui:plugins-changed 合并刷新（250ms 尾沿防抖 + in-flight 合并，并清旧内容缓存与重读工作区 MCP）。
-  const reloadPluginsMerged = ({ silent = false, force = true } = {}) => {
+  // r318: 插件变更与 cgui:plugins-changed 合并刷新（250ms 尾沿防抖 + in-flight 合并与在途补拉，并清旧内容缓存与重读工作区 MCP）。
+  // supersede=true 用于主动写操作后：先作废变更前发出的旧在途读取，再发起最新刷新并覆写 in-flight 引用；
+  // supersede=false 用于外部广播防抖合并：若已有在途请求则置位 pending，在当前请求收尾后自动静默补拉一次。
+  const reloadPluginsMerged = ({ silent = false, force = true, supersede = false } = {}) => {
     setPluginContents({});
     if (wsCwdRef.current) readWsState(wsCwdRef.current);
-    if (pluginRefreshInFlightRef.current) return pluginRefreshInFlightRef.current;
-    lastPluginRefreshStartRef.current = Date.now();
+    if (!supersede && pluginRefreshInFlightRef.current) {
+      pluginRefreshPendingRef.current = true;
+      return pluginRefreshInFlightRef.current;
+    }
+    if (supersede) pluginRefreshPendingRef.current = false;
     let tracked = null;
     tracked = reloadAfterChange(silent, force).finally(() => {
-      if (pluginRefreshInFlightRef.current === tracked) pluginRefreshInFlightRef.current = null;
+      if (pluginRefreshInFlightRef.current === tracked) {
+        pluginRefreshInFlightRef.current = null;
+        if (mounted.current && pluginRefreshPendingRef.current) {
+          pluginRefreshPendingRef.current = false;
+          void reloadPluginsMergedRef.current({ silent: true, force: true, supersede: true });
+        }
+      }
     });
     pluginRefreshInFlightRef.current = tracked;
     return tracked;
@@ -553,17 +564,14 @@ export function MCPPanel() {
       pluginRefreshTimerRef.current = setTimeout(() => {
         pluginRefreshTimerRef.current = null;
         if (!mounted.current) return;
-        setPluginContents({});
-        if (wsCwdRef.current) readWsState(wsCwdRef.current);
-        // 若刚刚由本面板主动操作发起了合并刷新（400ms 内）或仍在飞，不再重复拉取 /api/mcp
-        if (pluginRefreshInFlightRef.current || Date.now() - lastPluginRefreshStartRef.current < 400) return;
-        void reloadPluginsMergedRef.current({ silent: true, force: true });
+        void reloadPluginsMergedRef.current({ silent: true, force: true, supersede: false });
       }, 250);
     };
     window.addEventListener('cgui:plugins-changed', onPluginsChanged);
     return () => {
       mounted.current = false;
       clearTimeout(t);
+      pluginRefreshPendingRef.current = false;
       if (pluginRefreshTimerRef.current) clearTimeout(pluginRefreshTimerRef.current);
       window.removeEventListener('cgui:plugins-changed', onPluginsChanged);
     };
@@ -618,11 +626,17 @@ export function MCPPanel() {
       .then(() => {
         setPluginContents({});
         if (wsCwdRef.current) readWsState(wsCwdRef.current);
-        lastPluginRefreshStartRef.current = Date.now();
+        pluginRefreshPendingRef.current = false;
         fetchGate.current.invalidate();
         let tracked = null;
         tracked = fetchData(true, true).finally(() => {
-          if (pluginRefreshInFlightRef.current === tracked) pluginRefreshInFlightRef.current = null;
+          if (pluginRefreshInFlightRef.current === tracked) {
+            pluginRefreshInFlightRef.current = null;
+            if (mounted.current && pluginRefreshPendingRef.current) {
+              pluginRefreshPendingRef.current = false;
+              void reloadPluginsMergedRef.current({ silent: true, force: true, supersede: true });
+            }
+          }
         });
         pluginRefreshInFlightRef.current = tracked;
       })
@@ -860,7 +874,7 @@ export function MCPPanel() {
       if (!mounted.current) return;
       if (!r.ok) throw new Error((typeof d.error === 'string' && d.error) || `HTTP ${r.status}`);
       setReloadStatus({ ok: true, text: formatPluginReloadNotice(d.reload) });
-      void reloadPluginsMerged({ silent: true, force: true });
+      void reloadPluginsMerged({ silent: true, force: true, supersede: true });
     } catch (e) {
       if (mounted.current) setReloadStatus({ ok: false, text: `热重载失败：${e.message || e}` });
     } finally {
@@ -918,7 +932,7 @@ export function MCPPanel() {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(pluginInstallErrorMessage(d.error));
-      await reloadPluginsMerged({ silent: false, force: true }); // 刷新已安装列表
+      await reloadPluginsMerged({ silent: false, force: true, supersede: true }); // 刷新已安装列表
       setInstallingPlugin(null); // 先停 spinner 再弹窗
       // 按热重载结果动态展示，全部会话热重载成功时不再误提示必须重启新会话；有 usage 的追加用法说明。
       const reloadLine = d.reload ? `\n${formatPluginReloadNotice(d.reload)}` : (d.needsRestart === false ? '' : '(新会话生效)');
@@ -944,7 +958,7 @@ export function MCPPanel() {
         && !(Array.isArray(d.reload.sessions) && d.reload.sessions.some((s) => (Number(s?.errorCount) || 0) > 0)),
       );
       if (d.changed !== false && !allHotReloaded) setRestartHint(true);
-      await reloadPluginsMerged({ silent: false, force: true });
+      await reloadPluginsMerged({ silent: false, force: true, supersede: true });
       setPluginActioning(null); // 更新已完成,先停 spinner 再弹窗
       // 版本号更新前后没变 → 明确显示"无更新",不再误报"已更新为 vX"。
       const pn = plugin.name.split('@')[0];
@@ -989,7 +1003,7 @@ export function MCPPanel() {
       const r = await fetch(`/api/plugins/${encodeURIComponent(plugin.name)}`, { method: 'DELETE' });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || '卸载失败');
-      await reloadPluginsMerged({ silent: false, force: true });
+      await reloadPluginsMerged({ silent: false, force: true, supersede: true });
       setPluginActioning(null); // 先停 spinner 再弹窗
       const reloadLine = d.reload ? `\n${formatPluginReloadNotice(d.reload)}` : '';
       await confirmDialog(`插件「${plugin.name.split('@')[0]}」已卸载${reloadLine}`, { confirmText: '知道了' });
@@ -1528,8 +1542,8 @@ export function MCPPanel() {
             </div>
             <div className="flex-1 overflow-y-auto min-h-0 px-5 py-4 space-y-3">
               <GitPluginInstallSection
-                onInstalled={() => reloadPluginsMerged({ silent: false, force: true })}
-                onReconcile={() => reloadPluginsMerged({ silent: true, force: true })}
+                onInstalled={() => reloadPluginsMerged({ silent: false, force: true, supersede: true })}
+                onReconcile={() => reloadPluginsMerged({ silent: true, force: true, supersede: true })}
               />
               {/* 折叠式全市场搜索(高级):默认收起,不占密度。展开后从已配置 marketplace
                   动态搜索全部可装插件。精选清单外的插件可能需 key/Docker/LSP,装了未必即用。 */}

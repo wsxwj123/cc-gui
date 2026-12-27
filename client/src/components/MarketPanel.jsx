@@ -50,14 +50,12 @@ export function MarketPanel() {
   const plInFlightRef = useRef(false);
   const plPendingRefreshRef = useRef(false);
   const plChangedTimerRef = useRef(null);
-  const lastPlFetchAtRef = useRef(0);
   useEffect(() => {
     if (tab !== 'plugins') return;
     let alive = true;
     const t = setTimeout(async () => {
       const seq = ++plReqSeqRef.current;
       plInFlightRef.current = true;
-      lastPlFetchAtRef.current = Date.now();
       setPlLoading(true); setPlErr('');
       try {
         const r = await fetch(`/api/plugins/available?q=${encodeURIComponent(q.trim())}${plFresh ? '&fresh=1' : ''}`);
@@ -94,7 +92,6 @@ export function MarketPanel() {
         plPendingRefreshRef.current = true;
         return;
       }
-      if (Date.now() - lastPlFetchAtRef.current < 400) return;
       setJustInstalled(new Set());
       setPlFresh((v) => v + 1);
     }, 250);
