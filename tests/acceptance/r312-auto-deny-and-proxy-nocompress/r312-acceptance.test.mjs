@@ -10,7 +10,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r312-acc-')));
@@ -35,8 +35,8 @@ let baseUrl = '';
 async function startHarness() {
   const script = `
     import express from 'express';
-    import automationsRoutes from ${JSON.stringify(path.join(repoRoot, 'server/routes/automations.js'))};
-    import prefsRoutes from ${JSON.stringify(path.join(repoRoot, 'server/routes/prefs.js'))};
+    import automationsRoutes from ${JSON.stringify(pathToFileURL(path.join(repoRoot, 'server/routes/automations.js')).href)};
+    import prefsRoutes from ${JSON.stringify(pathToFileURL(path.join(repoRoot, 'server/routes/prefs.js')).href)};
     const app = express();
     app.use(express.json());
     app.use('/api', automationsRoutes);
@@ -110,8 +110,19 @@ test.before(async () => {
   await startHarness();
 });
 
-test.after(() => {
-  if (srvProc && !srvProc.killed) srvProc.kill('SIGTERM');
+test.after(async () => {
+  if (srvProc && srvProc.exitCode === null && srvProc.signalCode === null) {
+    const exitPromise = new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        try { srvProc.kill('SIGKILL'); } catch {}
+        resolve();
+      }, 2000);
+      timer.unref?.();
+      srvProc.once('exit', () => { clearTimeout(timer); resolve(); });
+    });
+    if (!srvProc.killed) srvProc.kill('SIGTERM');
+    await exitPromise;
+  }
   fs.rmSync(TMP, { recursive: true, force: true });
 });
 
@@ -236,6 +247,7 @@ test('新行为3: CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION 开关读写、cleanC
   const { out: envOut } = await runIsolatedNode(`
     import assert from 'node:assert/strict';
     import fs from 'node:fs';
+    import os from 'node:os';
     import path from 'node:path';
     import { cleanChildEnv } from './server/utils/child-env.js';
 
@@ -243,7 +255,7 @@ test('新行为3: CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION 开关读写、cleanC
     assert.equal(envOn.CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION, '1', '开关开启时 cleanChildEnv 应注入 =1');
 
     // 用户在 settings.json 显式配置为 '0' 时尊重用户配置
-    const stPath = path.join(process.env.HOME, '.claude', 'settings.json');
+    const stPath = path.join(os.homedir(), '.claude', 'settings.json');
     fs.writeFileSync(stPath, JSON.stringify({ env: { CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION: '0' } }));
     const envOverride = cleanChildEnv();
     assert.equal(envOverride.CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION, undefined, 'settings.json 显式配置时 cleanChildEnv 不覆写');
