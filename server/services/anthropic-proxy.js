@@ -30,7 +30,7 @@ import { collectRealToolResultIds } from '../utils/tool-result-reconcile.js';
 import { normalizeUserIdInBody } from '../utils/user-id-normalize.js';
 import { resolveUpstreamModel, noteModelFallback } from '../utils/model-fallback.js';
 import { recordProxyTimingStart, abortProxyTiming } from '../utils/proxy-timing.js';
-import { readDisableResponseCompressionSync } from '../routes/prefs.js';
+import { readDisableResponseCompressionSync } from '../utils/prefs-json.js';
 
 // Fixed loopback port (distinct from openai-proxy's 8788) so the URL written into
 // settings.json survives watchdog restarts. Ephemeral fallback if it's taken.
@@ -401,7 +401,8 @@ async function handle(req, clientRes) {
   const incomingAe = typeof req.headers['accept-encoding'] === 'string'
     ? req.headers['accept-encoding'].trim().toLowerCase()
     : '';
-  if (readDisableResponseCompressionSync() || incomingAe === 'identity') {
+  const disableCompression = readDisableResponseCompressionSync() || incomingAe === 'identity';
+  if (disableCompression) {
     headers['accept-encoding'] = 'identity';
   }
 
@@ -474,6 +475,9 @@ async function handle(req, clientRes) {
         'authorization': `Bearer ${up.authToken}`,
         'anthropic-version': req.headers['anthropic-version'] || '2023-06-01',
       };
+      if (disableCompression) {
+        probeHeaders['accept-encoding'] = 'identity';
+      }
       const probe = await probeUpstreamAuth(up.baseURL + '/v1/messages', probeHeaders, model);
       if (probe) { respondErrorBody(clientRes, probe.status, probe.contentType || 'application/json', probe.body, false, ctx); return; }
     }

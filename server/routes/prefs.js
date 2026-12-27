@@ -13,7 +13,7 @@ import {
 } from '../services/session-reader.js';
 import { applySessionSyncPut, normalizeSessionSync, SYNC_KINDS } from '../session-sync.js';
 import { ensureBackup } from '../utils/guarded-json.js';
-import { parsePrefsJson } from '../utils/prefs-json.js';
+import { parsePrefsJson, readDisableResponseCompressionSync } from '../utils/prefs-json.js';
 
 // Server-side preferences that must be SHARED across devices (phone + Mac).
 // Today this is just the hidden-projects list: it used to live in each
@@ -53,13 +53,8 @@ export function readMediaLyricsEnabledSync() {
   catch { return true; }
 }
 
-// r312:「禁用模型响应压缩」开关 disableResponseCompression(默认关)的同步读取。
-// 供 cleanChildEnv、openai-proxy、anthropic-proxy 即时读取。
-// 文件不存在、损坏、键缺失或值不是布尔 true → false;只读,不改写文件。
-export function readDisableResponseCompressionSync() {
-  try { return parsePrefsJson(readFileSync(PREFS_PATH, 'utf-8'))?.disableResponseCompression === true; }
-  catch { return false; }
-}
+// r312:「禁用模型响应压缩」开关的同步读取实现位于零外部依赖的 utils/prefs-json.js，此处继续 re-export 保持既有导出面。
+export { readDisableResponseCompressionSync };
 
 // r298: 联网歌词开关关闭时的进程内通知钩子（供 lyricsService 立即清 LRU 并 abort 在途上游请求，避免循环依赖）。
 const mediaLyricsDisabledHooks = new Set();

@@ -2959,7 +2959,14 @@ function DisableResponseCompressionToggle() {
         }
       } catch {}
     })();
-    return () => { alive = false; };
+    const onChange = (e) => {
+      const v = e?.detail?.enabled;
+      if (typeof v !== 'boolean') return;
+      touchedRef.current = true;
+      setEnabled(v);
+    };
+    window.addEventListener('cgui:disable-response-compression', onChange);
+    return () => { alive = false; window.removeEventListener('cgui:disable-response-compression', onChange); };
   }, []);
   const toggle = async () => {
     if (pending) return;

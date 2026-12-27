@@ -19,6 +19,7 @@ fs.mkdirSync(path.join(HOME, '.claude'), { recursive: true });
 fs.mkdirSync(path.join(HOME, '.claude-gui'), { recursive: true });
 
 const { chatCompatKey, withMcpWsEpoch, writeSessionSettingsLayer } = await import('../../server/routes/chat.js');
+const { cleanChildEnv } = await import('../../server/utils/child-env.js');
 const { startOpenAIProxy, stopOpenAIProxy, setOpenAIUpstream } = await import('../../server/services/openai-proxy.js');
 const { startAnthropicProxy, stopAnthropicProxy, setAnthropicUpstream } = await import('../../server/services/anthropic-proxy.js');
 
@@ -134,7 +135,15 @@ test('proxy: 开关关闭时不强制加 identity；anthropic-proxy 入站显式
       body: JSON.stringify({ model: 'gpt-test', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }),
     });
     assert.equal(oaRes.status, 200);
-    assert.notEqual(seen[0].ae, 'identity', '关闭开关时 openai-proxy 不应强制发送 identity');
+    assert.notEqual(seen[0].ae, 'identity', '关闭开关且无入站 identity 时 openai-proxy 不应强制发送 identity');
+
+    const oaIdRes = await fetch(`http://127.0.0.1:${oaPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'accept-encoding': 'identity' },
+      body: JSON.stringify({ model: 'gpt-test', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(oaIdRes.status, 200);
+    assert.equal(seen[1].ae, 'identity', '开关关闭但入站显式 accept-encoding: identity 时 openai-proxy 应透传 identity');
 
     const anPort = await startAnthropicProxy(0);
     setAnthropicUpstream({ baseURL: `http://127.0.0.1:${upPort}`, authToken: 'k' });
@@ -144,7 +153,7 @@ test('proxy: 开关关闭时不强制加 identity；anthropic-proxy 入站显式
       body: JSON.stringify({ model: 'claude-test', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }),
     });
     assert.equal(anDefaultRes.status, 200);
-    assert.notEqual(seen[1].ae, 'identity', '关闭开关且无入站 identity 时 anthropic-proxy 不应强制发送 identity');
+    assert.notEqual(seen[2].ae, 'identity', '关闭开关且无入站 identity 时 anthropic-proxy 不应强制发送 identity');
 
     const anIdRes = await fetch(`http://127.0.0.1:${anPort}/v1/messages`, {
       method: 'POST',
@@ -152,7 +161,7 @@ test('proxy: 开关关闭时不强制加 identity；anthropic-proxy 入站显式
       body: JSON.stringify({ model: 'claude-test', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }),
     });
     assert.equal(anIdRes.status, 200);
-    assert.equal(seen[2].ae, 'identity', 'anthropic-proxy 应透传入站显式 accept-encoding: identity');
+    assert.equal(seen[3].ae, 'identity', 'anthropic-proxy 应透传入站显式 accept-encoding: identity');
 
     const anCtRes = await fetch(`http://127.0.0.1:${anPort}/v1/messages/count_tokens`, {
       method: 'POST',
@@ -160,10 +169,49 @@ test('proxy: 开关关闭时不强制加 identity；anthropic-proxy 入站显式
       body: JSON.stringify({ model: 'claude-test', messages: [{ role: 'user', content: 'hi' }] }),
     });
     assert.equal(anCtRes.status, 200);
-    assert.equal(seen[3].ae, 'identity', 'anthropic-proxy count_tokens 应透传入站显式 accept-encoding: identity');
+    assert.equal(seen[4].ae, 'identity', 'anthropic-proxy count_tokens 应透传入站显式 accept-encoding: identity');
   } finally {
     await stopOpenAIProxy();
     await stopAnthropicProxy();
     await new Promise((r) => upstream.close(r));
+  }
+});
+
+test('proxy 依赖闭包守卫: openai-proxy.js 与 anthropic-proxy.js 不得导入 ../routes/', () => {
+  for (const rel of ['../../server/services/openai-proxy.js', '../../server/services/anthropic-proxy.js']) {
+    const src = fs.readFileSync(new URL(rel, import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /from\s+['"]\.\.\/routes\//, `${rel} 不应反向导入 ../routes/`);
+    assert.doesNotMatch(src, /import\s*\(\s*['"]\.\.\/routes\//, `${rel} 不应动态导入 ../routes/`);
+  }
+});
+
+test('cleanChildEnv: 带 UTF-8 BOM 的 settings.json 显式设 "0" 时不覆写，无显式配置时正常注入 "1"', () => {
+  const prefsFile = path.join(HOME, '.claude-gui', 'prefs.json');
+  const settingsFile = path.join(HOME, '.claude', 'settings.json');
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  fs.writeFileSync(prefsFile, JSON.stringify({ disableResponseCompression: true }), 'utf8');
+  try {
+    fs.writeFileSync(
+      settingsFile,
+      Buffer.concat([bom, Buffer.from(JSON.stringify({ env: { CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION: '0' } }), 'utf8')]),
+    );
+    assert.equal(
+      cleanChildEnv().CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION,
+      undefined,
+      '带 UTF-8 BOM 的 settings.json 显式设为 "0" 时不应被覆写为 "1"',
+    );
+
+    fs.writeFileSync(
+      settingsFile,
+      Buffer.concat([bom, Buffer.from(JSON.stringify({ env: {} }), 'utf8')]),
+    );
+    assert.equal(
+      cleanChildEnv().CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION,
+      '1',
+      '带 UTF-8 BOM 的 settings.json 未显式配置时，开关开启应注入 "1"',
+    );
+  } finally {
+    try { fs.unlinkSync(prefsFile); } catch {}
+    try { fs.unlinkSync(settingsFile); } catch {}
   }
 });

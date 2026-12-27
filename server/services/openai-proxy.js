@@ -28,7 +28,7 @@ import { recordUsageIssue } from './usage-issue-log.js';
 import {
   recordProxyTimingStart, updateProxyTimingFirstContent, finishProxyTiming, abortProxyTiming,
 } from '../utils/proxy-timing.js';
-import { readDisableResponseCompressionSync } from '../routes/prefs.js';
+import { readDisableResponseCompressionSync } from '../utils/prefs-json.js';
 
 // R22/R24:上游 usage 无效/自相矛盾时,把结论(含原始数字)记进服务端自有存储。
 // CLI 落盘只留官方字段,自定义键会被丢掉,所以不能让说明只挂在 usage 上;这里用
@@ -1249,6 +1249,10 @@ async function handle(req, clientRes) {
   const oaReq = buildOpenAIRequest(upstreamBody);
   const wantStream = oaReq.stream;
   const url = up.baseURL + '/chat/completions';
+  const incomingAe = typeof req.headers['accept-encoding'] === 'string'
+    ? req.headers['accept-encoding'].trim().toLowerCase()
+    : '';
+  const shouldDisableCompression = () => readDisableResponseCompressionSync() || incomingAe === 'identity';
 
   // r240/r255:打码用的凭证 = 本次实际发往上游的 Authorization(去掉 Bearer)与配置里的 Key,这里是同一个值。
   let inflight = null;
@@ -1298,7 +1302,7 @@ async function handle(req, clientRes) {
     }
     try {
       const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` };
-      if (readDisableResponseCompressionSync()) {
+      if (shouldDisableCompression()) {
         headers['accept-encoding'] = 'identity';
       }
       return fetch(url, {
@@ -1346,7 +1350,11 @@ async function handle(req, clientRes) {
     // 探测得 401/403 才改回鉴权错误。连接没建立(域名、证书、连接被拒或超时)、自身响应头超时或调用方断开、
     // 服务商读完请求后关连接(other side closed)都不探测。
     if (kind === 'reset' && !clientGone) {
-      const probe = await probeUpstreamAuth(url, { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` }, oaReq.model);
+      const probeHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` };
+      if (shouldDisableCompression()) {
+        probeHeaders['accept-encoding'] = 'identity';
+      }
+      const probe = await probeUpstreamAuth(url, probeHeaders, oaReq.model);
       if (probe) {
         const raw = probe.body.toString('utf8');
         const reason = raw.trim() ? reasonFromBodyText(raw, ctx.secrets) : { message: `upstream authentication failed (HTTP ${probe.status})`, codes: [] };

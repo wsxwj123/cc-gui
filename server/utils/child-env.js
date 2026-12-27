@@ -5,7 +5,8 @@ import { join as pathJoin } from 'node:path';
 import { homedir } from 'node:os';
 import { stripInheritedProviderEnv } from './provider-env.js';
 import { autoModeServerInjection, autoModeModelInjection } from '../services/auto-audit.js';
-import { readThirdPartyAutoSync, readDisableResponseCompressionSync } from '../routes/prefs.js';
+import { readThirdPartyAutoSync } from '../routes/prefs.js';
+import { readDisableResponseCompressionSync } from './prefs-json.js';
 
 // X2(深层):剥离【宿主 Claude Code 会话】的标识变量。当 GUI app 从一个正在运行的
 // claude 会话里被启动(macOS `open -a` 会透传调用方环境)时,server 继承了
@@ -39,7 +40,8 @@ export function cleanChildEnv() {
   let se = {};
   let hasSettings = false;
   try {
-    se = JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8'))?.env || {};
+    const rawSettings = readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8').replace(/^\uFEFF/, '');
+    se = JSON.parse(rawSettings)?.env || {};
     hasSettings = true;
   } catch {}
   if (hasSettings) {
