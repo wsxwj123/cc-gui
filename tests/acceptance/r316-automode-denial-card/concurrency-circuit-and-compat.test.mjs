@@ -440,7 +440,8 @@ test('T16 [行为16·全场景状态清理与票据吊销] 常规消息、切出
     const psw = await inst.api('POST', '/api/provider/switch', { id: cp.body.id });
     assert.equal(psw.status, 200, psw.text);
     assert.ok(await ws.waitMsg((m) => m && m.type === 'permission:resolved' && m.id === s3.card.id, 6_000), '切换 provider 应撤除挂起事后卡');
-    await inst.api('POST', '/api/provider/switch', { id: 'official' });
+    const pswBack = await inst.api('POST', '/api/provider/switch', { id: 'builtin-official' });
+    assert.equal(pswBack.status, 200, pswBack.text);
 
     // 4a) 停止续跑回合 → 未消费的单次放行授权立即吊销，后续重发同一命令不得再放行
     const s4 = await triggerDenial('stop-turn');
