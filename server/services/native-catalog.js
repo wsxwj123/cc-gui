@@ -23,9 +23,9 @@ import { promises as fsp, statSync } from 'node:fs';
 import { prepareOwnEmptyDir } from '../utils/own-empty-dir.js';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { cleanChildEnv } from '../utils/child-env.js';
-import { resolveCatalogCli } from '../utils/claude-resolver.js';
+import { resolveCatalogCli, getSdkCliVersion, resolveDeliveryModes } from '../utils/claude-resolver.js';
 import { checkWorkspacePath, canonicalCwdWithin, isWindowsNetworkPath, realpathOutcome, REALPATH_TIMEOUT_MS } from '../utils/safe-path.js';
 import { killTreeByPid } from '../utils/process-tree.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
@@ -371,6 +371,7 @@ export function createNativeCatalog(overrides = {}) {
     mcpjsonLaunch, // r249b:工作区 .mcp.json 的拦截名单与「名单读不全」(工具清单进程用;单测注入替身,免得起信任探测)
     execFile: nodeExecFile,
     resolveCli: resolveCatalogCli,
+    getCliVersion: getSdkCliVersion,
     resolveWorkspace: (raw) => checkWorkspacePath(raw, { label: 'cwd' }), // 返回门禁对象(r243)
     env: cleanChildEnv,
     home: homedir,
@@ -534,8 +535,93 @@ export function createNativeCatalog(overrides = {}) {
     setTimeout(tick, 200).unref?.();
   }
 
-  function launch({ cli, cwd, settingSources, settings, noMcp }) {
-    const run = { q: null, pid: null, pidToken: null, spawnedAt: null, pidReused: false, ended: false, closing: false, endInput: () => {}, exited: null };
+  const PROBE_SETTINGS_MAX_FILES = 16;
+  const PROBE_SETTINGS_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  const PROBE_SETTINGS_FILE_RE = /^catalog-settings-[0-9a-f]+\.json$/;
+
+  /** r313:轻量有界裁剪同目录过期(>24h)或超量(>16)的 catalog-settings-*.json,静默容错不影响主链路。 */
+  async function pruneOldProbeSettingsFiles(dir, keepName) {
+    try {
+      const names = (await fsp.readdir(dir)).filter((n) => PROBE_SETTINGS_FILE_RE.test(n) && n !== keepName);
+      if (!names.length) return;
+      const nowMs = d.now();
+      const entries = [];
+      for (const n of names) {
+        const full = path.join(dir, n);
+        try {
+          const st = await fsp.stat(full);
+          if (nowMs - st.mtimeMs > PROBE_SETTINGS_MAX_AGE_MS) {
+            await fsp.unlink(full).catch(() => {});
+          } else {
+            entries.push({ full, mtimeMs: st.mtimeMs });
+          }
+        } catch { /* 已被清理或不可访问:忽略 */ }
+      }
+      const maxRemaining = Math.max(0, PROBE_SETTINGS_MAX_FILES - 1);
+      if (entries.length > maxRemaining) {
+        entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        const dropCount = entries.length - maxRemaining;
+        for (let i = 0; i < dropCount; i += 1) {
+          await fsp.unlink(entries[i].full).catch(() => {});
+        }
+      }
+    } catch { /* 静默容错 */ }
+  }
+
+  /** r313:低版本外置 CLI(<2.1.327)回退优先写自有空目录 0600 原子路径文件(避免内联 JSON 进 argv 与废弃警告)。 */
+  async function writeProbeSettingsFile(settings) {
+    const text = JSON.stringify(settings);
+    const hash = createHash('sha1').update(text).digest('hex').slice(0, 12);
+    let dir;
+    try { dir = d.neutralDir(); } catch { return null; }
+    const baseName = `catalog-settings-${hash}.json`;
+    const file = path.join(dir, baseName);
+    try {
+      const existing = await fsp.readFile(file, 'utf8');
+      if (existing === text) {
+        await fsp.chmod(file, 0o600).catch(() => {});
+        const nowSec = d.now() / 1000;
+        await fsp.utimes(file, nowSec, nowSec).catch(() => {});
+        return file;
+      }
+    } catch { /* 不存在或不可读:重写 */ }
+    const tmp = `${file}.${process.pid}-${randomUUID()}.tmp`;
+    try {
+      await fsp.writeFile(tmp, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      await fsp.chmod(tmp, 0o600).catch(() => {});
+      await fsp.rename(tmp, file);
+      void pruneOldProbeSettingsFiles(dir, baseName);
+      return file;
+    } catch (e) {
+      if (e?.code !== 'EEXIST') await fsp.unlink(tmp).catch(() => {});
+      try {
+        if ((await fsp.readFile(file, 'utf8')) === text) return file;
+      } catch { /* 写盘确实失败 */ }
+      return null;
+    }
+  }
+
+  /** r313:按 CLI 版本决定 native-catalog 探测进程的 settings 投递方式,消除 CLAUDE_SDK_SETTINGS_ARGV_DEPRECATED。 */
+  async function resolveCatalogSettingsDelivery(cli, settings, deadline) {
+    let ver = null;
+    try {
+      const left = deadline - d.now();
+      const versionBudget = d.platform === 'win32' ? 6500 : 2500;
+      if (left > 0) {
+        const v = await raceTimeout(Promise.resolve().then(() => d.getCliVersion(cli)), Math.min(left, versionBudget));
+        if (v !== TIMEOUT && Array.isArray(v)) ver = v;
+      }
+    } catch { ver = null; }
+    if (ver && resolveDeliveryModes(ver).settingsDelivery === 'initialize') {
+      return { settingsOpt: { ...settings }, settingsDelivery: 'initialize', requireSettingsApplied: true };
+    }
+    const file = await writeProbeSettingsFile(settings).catch(() => null);
+    if (file) return { settingsOpt: file, settingsDelivery: undefined, requireSettingsApplied: false };
+    return { settingsOpt: { ...settings }, settingsDelivery: 'argv', requireSettingsApplied: false };
+  }
+
+  function launch({ cli, cwd, settingSources, settings, settingsDelivery, requireSettingsApplied = false, noMcp }) {
+    const run = { q: null, pid: null, pidToken: null, spawnedAt: null, pidReused: false, ended: false, closing: false, requireSettingsApplied: Boolean(requireSettingsApplied), endInput: () => {}, exited: null };
     let markExited;
     run.exited = new Promise((resolve) => { markExited = resolve; });
     const inputEnded = new Promise((resolve) => { run.endInput = resolve; });
@@ -544,7 +630,8 @@ export function createNativeCatalog(overrides = {}) {
     const options = {
       cwd,
       settingSources: [...settingSources],
-      settings: { ...settings },
+      settings: typeof settings === 'string' ? settings : { ...settings },
+      ...(settingsDelivery ? { settingsDelivery } : {}),
       persistSession: false,
       env: d.env(),
       pathToClaudeCodeExecutable: cli,
@@ -636,6 +723,8 @@ export function createNativeCatalog(overrides = {}) {
     ]), deadline - d.now());
     if (r === TIMEOUT) throw timeoutError(timeoutMs);
     if (r.exited || r.e) throw new CatalogError('CLI_UNAVAILABLE');
+    // r313:走 initialize 投递安全探测设置时必须确认生效(fail-closed),未确认按不可用中止。
+    if (run.requireSettingsApplied && r.v?.settings_applied !== true) throw new CatalogError('CLI_UNAVAILABLE');
     return r.v;
   }
 
@@ -742,11 +831,13 @@ export function createNativeCatalog(overrides = {}) {
       const pluginNames = await readInstalledPluginNames();
       const settings = await raceTimeout(probeSettings(), deadline - d.now());
       if (settings === TIMEOUT || d.now() >= deadline) throw timeoutError(d.catalogTimeoutMs);
+      const delivery = await resolveCatalogSettingsDelivery(cli, settings, deadline);
+      if (d.now() >= deadline) throw timeoutError(d.catalogTimeoutMs);
       // 有工作区:三层设置都读(只给 ['user'] 时工作区的命令、技能、代理全部消失,E15)。
       // 没有工作区:中立目录只读个人这一层;中立目录自己的工作区、本地两层设置不属于任何工作区,不读(AUTO-SECURITY-1 第 2 条)。
       const run = cwd
-        ? launch({ cli, cwd, settingSources: ['user', 'project', 'local'], settings, noMcp: true })
-        : launch({ cli, cwd: d.neutralDir(), settingSources: ['user'], settings, noMcp: true });
+        ? launch({ cli, cwd, settingSources: ['user', 'project', 'local'], settings: delivery.settingsOpt, settingsDelivery: delivery.settingsDelivery, requireSettingsApplied: delivery.requireSettingsApplied, noMcp: true })
+        : launch({ cli, cwd: d.neutralDir(), settingSources: ['user'], settings: delivery.settingsOpt, settingsDelivery: delivery.settingsDelivery, requireSettingsApplied: delivery.requireSettingsApplied, noMcp: true });
       try {
         const init = await awaitHandshake(run, deadline, d.catalogTimeoutMs);
         return {
@@ -1122,7 +1213,9 @@ export function createNativeCatalog(overrides = {}) {
         deadline - d.now(),
       );
       if (settings === TIMEOUT || d.now() >= deadline) throw timeoutError(d.toolsTimeoutMs);
-      const run = launch({ cli, cwd: ws, settingSources: ['user', 'project', 'local'], settings, noMcp: false });
+      const delivery = await resolveCatalogSettingsDelivery(cli, settings, deadline);
+      if (d.now() >= deadline) throw timeoutError(d.toolsTimeoutMs);
+      const run = launch({ cli, cwd: ws, settingSources: ['user', 'project', 'local'], settings: delivery.settingsOpt, settingsDelivery: delivery.settingsDelivery, requireSettingsApplied: delivery.requireSettingsApplied, noMcp: false });
       try {
         await awaitHandshake(run, deadline, d.toolsTimeoutMs);
         return await pollServer(run.q, name, deadline, { exited: run.exited });
@@ -1445,7 +1538,9 @@ export function createNativeCatalog(overrides = {}) {
     if (!cli) throw new CatalogError('CLI_UNAVAILABLE');
     const settings = await raceTimeout(probeSettings(), job.deadline - d.now());
     if (settings === TIMEOUT || d.now() >= job.deadline) throw toggleTimeoutError();
-    const run = launch({ cli, cwd: job.ws, settingSources: ['user', 'project', 'local'], settings, noMcp: true });
+    const delivery = await resolveCatalogSettingsDelivery(cli, settings, job.deadline);
+    if (d.now() >= job.deadline) throw toggleTimeoutError();
+    const run = launch({ cli, cwd: job.ws, settingSources: ['user', 'project', 'local'], settings: delivery.settingsOpt, settingsDelivery: delivery.settingsDelivery, requireSettingsApplied: delivery.requireSettingsApplied, noMcp: true });
     after.push(() => closeAndWait(run));
     let r;
     try {

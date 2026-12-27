@@ -11,7 +11,12 @@ Scope: **R25**（思考签名与历史处理兼容：历史变换 dry-run/提交
 ## 跑法
 
 ```bash
-# 只列用例（不连服务）
+# 一键断网沙箱隔离运行（推荐，自动起隔离后端 + 本机假上游 + 生成临时夹具清单，退出自动清理）
+bash tests/acceptance/r2528-batch6-20260911/run.sh --collect
+bash tests/acceptance/r2528-batch6-20260911/run.sh -g 'R25-05|R25-10|R25-11|R25-25|R28-02'
+bash tests/acceptance/r2528-batch6-20260911/run.sh
+
+# 手动跑法（只列用例，不连服务）
 npx playwright test -c tests/acceptance/r2528-batch6-20260911/playwright.config.mjs --list
 
 # 全量（隔离实例；BASE_URL 必填）
@@ -27,10 +32,12 @@ BASE_URL=http://127.0.0.1:57280 WORKTREE="$PWD" \
 `POST /api/chat` 现建（会起一次本地 CLI 回合，隔离实例上 provider 是自建代理/桩，不产生模型输出）。
 不设它时这些用例报 `ENVIRONMENT_BLOCKED`，不算通过。
 
-**本套件没有一条命令的运行脚本**（需要人工备好夹具，没法全自动起）。启动前三件事：
+**默认推荐直接使用 `bash tests/acceptance/r2528-batch6-20260911/run.sh` 一键断网沙箱运行**（自动分配隔离端口、起本机假上游与 `/usr/bin/sandbox-exec` 断网后端、生成临时夹具清单并在退出时清理；非 macOS 或缺少 `/usr/bin/sandbox-exec` 时默认拒绝启动，需显式设置 `R2528_ALLOW_UNSANDBOXED=1` 才放行）。
+
+如需对接自定义隔离实例，可将以下手动启动步骤作为高级备选：
 1. 把 `fixture-manifest.example.json` 复制成同目录的 `fixture-manifest.local.json`（被 `.gitignore` 忽略，新开的工作树里没有）并按「夹具」一节填值；
 2. 起一个隔离实例并记下端口（起法参照 `tests/acceptance/pricing-accuracy-20260911/run-isolated.sh` 的后端段：HOME / USERPROFILE / `CU_TEST_HOME` 指向临时目录，`--import tests/unit/q8-helpers/cu-preload.mjs`，`DISABLE_AUTOUPDATER=1`，端口避开 6677 / 6689 / 6710 / 8788 / 8789 / 8798 / 8799）；
-3. 用上面「全量」命令跑，`BASE_URL` 填第 2 步的端口。本套件未在新开的工作树里实跑过，上述步骤是按现有 helper 与配置整理的，首次使用以实际报错为准。
+3. 用上面「全量」命令跑，`BASE_URL` 填第 2 步的端口。
 
 ## 环境守卫
 

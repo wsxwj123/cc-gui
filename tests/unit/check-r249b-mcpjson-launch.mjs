@@ -87,15 +87,20 @@ test('writeSessionSettingsLayer:独占创建、0600;带名单写不出 → CLI_S
   assert.deepEqual(fs.readdirSync(half), []);
 });
 
-test('起会话:名单文件写不出时在同一个 try 里、紧挨起进程之前抛出,走起进程失败的报错与清理(源码守卫)', () => {
+test('起会话:名单文件写不出(回退分支)与 initialize 握手未确认(新分支)均失败闭合并具互斥不变量断言(源码守卫)', () => {
   const src = fs.readFileSync(new URL('../../server/routes/chat.js', import.meta.url), 'utf8');
-  const i = src.indexOf('const sessionSettings = writeSessionSettingsLayer({ acw, mcpjsonLayer, permissionsLayer });');
+  const i = src.indexOf('sessionSettings = writeSessionSettingsLayer({ acw, mcpjsonLayer, permissionsLayer });');
   const j = src.indexOf('if (sessionSettings.error) throw sessionSettings.error;');
   const k = src.indexOf('q = startQuery();', j);
-  assert.ok(i > 0 && j > i && k > j, '先写文件,再在起进程前抛出');
+  assert.ok(i > 0 && j > i && k > j, '回退分支先写文件,再在起进程前抛出');
   assert.equal(src.slice(j, k).split('\n').length, 2, '抛出与起进程之间没有别的语句');
   assert.match(src.slice(src.lastIndexOf('try {', j), j), /^try \{\s*$/);
   assert.match(src.slice(k, k + 1500), /code: 'CHAT_START_FAILED'/);
+  // r313:initialize 投递分支的 fail-closed 与互斥不变量守卫同样必须存在
+  assert.match(src, /options\.settings !== undefined && options\.extraArgs\?\.settings !== undefined/);
+  assert.match(src, /requireSettingsApplied && r\?\.settings_applied !== true/);
+  assert.match(src, /requireMcpApplied && r\?\.mcp_servers_applied !== true/);
+  assert.match(src, /abortInitVerifyFailure/);
 });
 
 test('writeBgHookSettings:临时文件独占创建、0600、名字带随机数(同内容并发写不撞名);目录不可写时抛错,不留临时文件', async () => {

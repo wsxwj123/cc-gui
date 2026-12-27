@@ -415,6 +415,9 @@ export const PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dont
 // r49b①:prevMode = 本次 flight 发起【前】该会话的档位(undefined = 原本没有会话级档位)。
 // 服务端回 409(全部 slot 被 CLI guard 拒)时按它回滚,免得界面停在没生效的档上。
 const modePostFlights = new Map(); // sessionId → { latestMode, prevMode }
+export function hasInflightPermissionModeSwitch(sessionId) {
+  return Boolean(sessionId && modePostFlights.has(sessionId));
+}
 async function postPermissionMode(sessionId, mode, prevMode) {
   const inflight = modePostFlights.get(sessionId);
   if (inflight) { inflight.latestMode = mode; return; } // 在途循环 settle 后补发最新档
@@ -451,8 +454,16 @@ async function postPermissionMode(sessionId, mode, prevMode) {
             body?.error || body?.failed?.[0]?.error || '权限档位切换被拒绝');
           return;
         }
-        // 部分成功(有 slot 收下了):不回滚,但失败原文照报。
-        if (r.ok && body?.failed?.length) {
+        // r313:200 且 CLI 回执生效档位与请求目标不同 → 仅在无更新用户选择时静默校正选择器,绝不触发二次 POST。
+        if (r.ok && typeof body?.effectiveMode === 'string' && PERMISSION_MODES.includes(body.effectiveMode) && body.effectiveMode !== target) {
+          if (flight.latestMode === target) {
+            const notice = body?.failed?.length
+              ? body.failed[0].error
+              : `权限档位已调整为 ${body.effectiveMode}（原请求 ${target}）`;
+            useStore.getState().syncEffectivePermissionMode(sessionId, body.effectiveMode, notice);
+          }
+        } else if (r.ok && body?.failed?.length) {
+          // 部分成功(有 slot 收下了):不回滚,但失败原文照报。
           useStore.getState().setPermissionModeNotice(sessionId, body.failed[0].error);
         }
         // 收敛判据【不能】要求 delivered>0:会话闲置时 attempted:0、本就无进程可送达,
@@ -1592,6 +1603,18 @@ export const useStore = create((set, get) => ({
     writeLs('cgui-perm-mode-by-session', map);
     set({ permissionModeBySession: map, permissionModeNotice: text ? { key, text } : null });
     if (syncableKey(key)) putSessionSync('permissionMode', key, prev || get().permissionMode || 'default');
+  },
+  // r313:纯静默同步 CLI 实际生效档位(不触发二次 postPermissionMode,防回执校对死循环)。
+  syncEffectivePermissionMode: (key, effectiveMode, noticeText) => {
+    if (!key || !PERMISSION_MODES.includes(effectiveMode)) return;
+    const map = { ...get().permissionModeBySession, [key]: effectiveMode };
+    writeLs('cgui-perm-mode-by-session', map);
+    const patch = { permissionModeBySession: map };
+    if (typeof noticeText === 'string' && noticeText) {
+      patch.permissionModeNotice = { key, text: noticeText };
+    }
+    set(patch);
+    if (syncableKey(key)) putSessionSync('permissionMode', key, effectiveMode);
   },
   setPermissionModeNotice: (key, text) => set({ permissionModeNotice: text ? { key, text } : null }),
   clearPermissionModeNotice: () => set({ permissionModeNotice: null }),

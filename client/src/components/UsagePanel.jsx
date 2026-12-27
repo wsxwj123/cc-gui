@@ -130,6 +130,23 @@ export function resolveSubscriptionCardMode(provider, subscription) {
   return 'subscription';
 }
 
+/**
+ * r313:计算官方订阅额度单行的展示文案、进度条宽度、满额标记与分色。
+ * - 存在有限数值 percentPrecise 时固定展示 1 位小数,否则回退整数 percent;
+ * - 颜色分档阈值(<70 / 70-89 / >=90)与满额判据(>=100)严格以整数 percent 为准;
+ * - 进度条宽度在数值为 0 时精确为 0%,仅在 > 0 时保留最小可见宽度 1%。
+ */
+export function formatSubscriptionRowMetrics(seg) {
+  const pct = typeof seg?.percent === 'number' && Number.isFinite(seg.percent) ? seg.percent : 0;
+  const hasPrecise = typeof seg?.percentPrecise === 'number' && Number.isFinite(seg.percentPrecise);
+  const displayText = hasPrecise ? `${seg.percentPrecise.toFixed(1)}%` : `${pct}%`;
+  const fillVal = hasPrecise ? seg.percentPrecise : pct;
+  const barWidth = fillVal > 0 ? Math.min(100, Math.max(fillVal, 1)) : 0;
+  const isFull = pct >= 100;
+  const toneColor = pct >= 90 ? 'var(--color-error,#dc2626)' : pct >= 70 ? '#d97706' : 'var(--color-accent)';
+  return { displayText, barWidth, isFull, toneColor };
+}
+
 function SubscriptionUsageCard() {
   const [data, setData] = useState(null);
   const [copied, setCopied] = useState(false);
@@ -166,7 +183,6 @@ function SubscriptionUsageCard() {
     // 第三档的模型由服务端定,标签跟随接口回传的 label,不写死。
     { label: `本周 · ${data?.weekScoped?.label || '当前模型'}`, seg: data?.weekScoped },
   ].filter((r) => r.seg);
-  const tone = (p) => (p >= 90 ? 'var(--color-error,#dc2626)' : p >= 70 ? '#d97706' : 'var(--color-accent)');
   const unavailableText = (() => {
     if (!data) return '额度查询中…';
     if (data.status === 'available' || data.status === 'stale') return data.error || '';
@@ -194,21 +210,24 @@ function SubscriptionUsageCard() {
           <div className="text-[11px] text-ink-faint font-body leading-snug">{API_KEY_NOTE_TEXT}</div>
         ) : (
           <>
-            {rows.map((r) => (
-              <div key={r.label}>
+            {rows.map((r) => {
+              const m = formatSubscriptionRowMetrics(r.seg);
+              return (
+              <div key={r.label} data-full={m.isFull ? 'true' : undefined}>
                 <div className="flex items-baseline justify-between mb-1">
                   <span className="text-xs text-ink-muted font-body">{r.label}</span>
-                  <span className="text-xs font-mono text-ink">{r.seg.percent}%</span>
+                  <span className="text-xs font-mono text-ink">{m.displayText}</span>
                 </div>
                 <div className="h-2 w-full rounded-full bg-canvas-deep overflow-hidden">
                   <div className="h-full rounded-full transition-all duration-500"
-                    style={{ width: `${Math.min(100, Math.max(r.seg.percent, 1))}%`, background: tone(r.seg.percent) }} />
+                    style={{ width: `${m.barWidth}%`, background: m.toneColor }} />
                 </div>
                 <div className="text-[10px] text-ink-faint font-body mt-0.5">
                   重置：{r.seg.resetText || '—'}{data?.fetchedAt && data.status === 'stale' ? ` · 数据更新于 ${shortTime(data.fetchedAt)}` : ''}
                 </div>
               </div>
-            ))}
+              );
+            })}
             {!rows.length && (
               <div className="text-[11px] text-ink-faint font-body leading-snug">{unavailableText}</div>
             )}

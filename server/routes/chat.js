@@ -15,10 +15,10 @@ const query = (p) => cliQuery(p, sdkQuery);
 import { workspaceTrustGate, isWorkspaceTrusted, isManagedWorktreeTrustedForInternal } from '../services/workspace-trust.js';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, readFirstRealUserText, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence } from '../services/session-reader.js';
-import { dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
+import { dropPendingForProc, dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
 import { buildAlwaysAllowUpdates, formatPermissionRule, isPathInsideDirs, resolveDirAuthTarget } from '../utils/permission-rules.js';
 import { stripInheritedProviderEnv } from '../utils/provider-env.js';
-import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce } from '../utils/claude-resolver.js';
+import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce, getSdkCliVersion, resolveDeliveryModes, parseCliVersion, versionAtLeast } from '../utils/claude-resolver.js';
 import { winCmdSpawnSpec, spawnViaCmdExe } from '../utils/win-cmd.js';
 import { repairOfficialCompat } from '../utils/session-repair.js';
 import { contextTimeoutBudget, latestCountTokensOutcome } from '../utils/context-tokens.js';
@@ -45,7 +45,7 @@ import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWith
 import { liveRegistration } from '../services/cli-session-registry.js';
 import { setLiveQueryLookup, pickLiveQueries } from '../services/native-catalog.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
-import { NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, isDangerousCommand, isNarrowConfirmCommand, modeBreadth, nativeModeHookDecision } from '../utils/perm-shared.js';
+import { NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, isDangerousCommand, isNarrowConfirmCommand, modeBreadth, nativeModeHookDecision, strictestPermissionMode } from '../utils/perm-shared.js';
 import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 import { normalizeRewindResult, outcomeOfRejection, rewindFailure } from '../services/native-file-rewind.js';
@@ -134,8 +134,9 @@ export function isMainAgentTurnActivity(m) {
     case 'assistant':
     case 'user':
     case 'stream_event':
-    case 'tool_progress':
       return true;
+    case 'tool_progress':
+      return m.heartbeat !== true;
     case 'command_lifecycle':
       return m.state === 'started';
     default:
@@ -145,7 +146,7 @@ export function isMainAgentTurnActivity(m) {
 
 // r223(接口 3.6):每个进程一个标记 mark,判命令行开始处理一条排队消息(command_lifecycle started)时是另起了新一轮('turn')
 // 还是并入当前这一轮('absorbed')。进程启动时与每次 result 后为 'idle';主 agent 顶层的 assistant / user / stream_event /
-// tool_progress 置 'activity';其余消息不改。started:idle → turn 且置 'turnStarted'(同时出队合成一轮的几条都是 turn);
+// 非心跳 tool_progress 置 'activity';其余消息不改。started:idle → turn 且置 'turnStarted'(同时出队合成一轮的几条都是 turn);
 // turnStarted → turn;activity → absorbed(工具边界并入)、mark 不变。纯函数,返回 { mark, kind },不是 started 时 kind 为 null。
 export function queueStartKind(mark, event) {
   const current = mark === 'turnStarted' || mark === 'activity' ? mark : 'idle';
@@ -155,7 +156,10 @@ export function queueStartKind(mark, event) {
     if (event.state !== 'started') return { mark: current, kind: null };
     return current === 'activity' ? { mark: current, kind: 'absorbed' } : { mark: 'turnStarted', kind: 'turn' };
   }
-  if (!event.parent_tool_use_id && ['assistant', 'user', 'stream_event', 'tool_progress'].includes(event.type)) return { mark: 'activity', kind: null };
+  if (!event.parent_tool_use_id && (
+    ['assistant', 'user', 'stream_event'].includes(event.type)
+    || (event.type === 'tool_progress' && event.heartbeat !== true)
+  )) return { mark: 'activity', kind: null };
   return { mark: current, kind: null };
 }
 
@@ -231,17 +235,14 @@ const settingsWriteError = (e, what = '带 MCP 拦截名单的临时设置文件
   new Error(`${what}写入失败(${e?.code || 'Error'}),未启动命令行`), { code: 'CLI_SETTINGS_WRITE_FAILED' });
 
 /**
- * r249b(接口 3.3) / r312:冷启动的命令行层设置(压缩联动 + .mcp.json 拦截名单 + 权限策略层,合成一个 --settings)落成临时文件 → { file, error }。
- * 三样都没有 → 不写。若存在 permissions 字段则安全合并,防止不同层互相覆盖。
- * 写不出时:带拦截名单或权限策略层 → 失败闭合返回 error(调用方不起命令行,走起进程失败的报错与清理,兼容键随进程一起不留);
- * 只有压缩联动 → error 为 null,照旧不带这份设置起。opts.dir、opts.write 只供单测注入。
+ * r313:合并三层会话设置(压缩联动 + .mcp.json 拦截名单 + 权限策略层),安全合并 permissions 字段;三样均无时返回 null。
  */
-export function writeSessionSettingsLayer({ acw = null, mcpjsonLayer = null, permissionsLayer = null } = {}, { dir = tmpdir(), write } = {}) {
+export function composeSessionSettingsLayer({ acw = null, mcpjsonLayer = null, permissionsLayer = null } = {}) {
   const isObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
   const hasAcw = isObj(acw);
   const hasMcp = isObj(mcpjsonLayer);
   const hasPerm = isObj(permissionsLayer);
-  if (!hasAcw && !hasMcp && !hasPerm) return { file: null, error: null };
+  if (!hasAcw && !hasMcp && !hasPerm) return null;
   const cliLayer = {
     ...(hasAcw ? acw : null),
     ...(hasMcp ? mcpjsonLayer : null),
@@ -257,6 +258,19 @@ export function writeSessionSettingsLayer({ acw = null, mcpjsonLayer = null, per
       ...(hasPerm && isObj(permissionsLayer.permissions) ? permissionsLayer.permissions : null),
     };
   }
+  return cliLayer;
+}
+
+/**
+ * r249b(接口 3.3) / r312 / r313:冷启动的命令行层设置(压缩联动 + .mcp.json 拦截名单 + 权限策略层,合成一个 --settings)落成临时文件 → { file, error }。
+ * 达标 CLI(>=2.1.327)走 settingsDelivery:'initialize' 不落盘;低版本外置 CLI 回退此处保持 0600+wx 与失败闭合。
+ */
+export function writeSessionSettingsLayer({ acw = null, mcpjsonLayer = null, permissionsLayer = null } = {}, { dir = tmpdir(), write } = {}) {
+  const isObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+  const hasMcp = isObj(mcpjsonLayer);
+  const hasPerm = isObj(permissionsLayer);
+  const cliLayer = composeSessionSettingsLayer({ acw, mcpjsonLayer, permissionsLayer });
+  if (!cliLayer) return { file: null, error: null };
   try {
     return { file: writePrivateFileSync(pathJoin(dir, tempSettingsName('acw')), JSON.stringify(cliLayer), write), error: null };
   } catch (e) {
@@ -875,11 +889,25 @@ export function stallWatchdogBusy(slot, now = Date.now()) {
   return busyNonShell || hasFreshShellTask(slot.liveTasks, now);
 }
 
+// r313:api_retry 等待窗上限(6 小时)与双源合并纯函数(retry_delay_ms 与未来 usage_limit.resets_at 取最大值)。
+export const MAX_API_RETRY_WAIT_MS = 6 * 60 * 60 * 1000;
+export function computeRetryWaitMs(m, now = Date.now()) {
+  if (!m || typeof m !== 'object') return 0;
+  const rawDelay = Number(m.retry_delay_ms);
+  const retryDelayMs = Number.isFinite(rawDelay) && rawDelay > 0 ? rawDelay : 0;
+  const resetsAtSec = Number(m.usage_limit?.resets_at);
+  const resetsWaitMs = Number.isFinite(resetsAtSec) && resetsAtSec * 1000 > now
+    ? resetsAtSec * 1000 - now
+    : 0;
+  return Math.min(Math.max(retryDelayMs, resetsWaitMs, 0), MAX_API_RETRY_WAIT_MS);
+}
+
 // 静默看门狗到点时该不该收尾(纯函数,export 仅为可单测):还没空闲 + 本回合起过子代理或经复活守卫
-// 续跑 + 没有任何新鲜活任务。判据含 revived:无子代理回合的续跑(auto-compact 后续写等)经复活守卫
+// 续跑 + 没有任何新鲜活任务 + 未处于 api_retry 等待保护窗内。判据含 revived:无子代理回合的续跑(auto-compact 后续写等)经复活守卫
 // 翻回活跃,turnSubagentSeen 仍是 false,不设 revived 分支这类续跑卡死永无看门狗兜底(判官 S2)。
 // "还有卡在等用户回答""已在 4s 去抖收尾"两种让路情况依赖模块状态,由调用方另判。
 export function shouldStallWatchdogFire(slot, now = Date.now()) {
+  if ((slot.retryWaitUntil || 0) > now) return false;
   return !slot.idle && !!(slot.turnSubagentSeen || slot.revived) && !stallWatchdogBusy(slot, now);
 }
 
@@ -1188,7 +1216,19 @@ export function stampRunEvent(slot, line, keep) {
 
 // 把一行消息送给 SSE:有活跃监听(已 attach)→ 实时写;否则回落 earlyLines 缓冲,
 // 供下次 /stream 重连回放(detach-don't-abort)。
-function deliverLine(slot, line) {
+// r313:长 Hook 心跳(opts.isHeartbeat)仅实时直通在线 SSE 监听器,注入 runId 但省略 seq 与 SSE id: 行,
+// 不递增 slot.seq、不进 eventLog/earlyLines,无监听器时直接丢弃。
+function deliverLine(slot, line, opts = {}) {
+  if (opts && opts.isHeartbeat === true) {
+    if (!slot.listeners.size) return null;
+    const out = (line.startsWith('{') && line.endsWith('}'))
+      ? `${line.slice(0, -1)},"runId":${JSON.stringify(slot.runId || null)}}`
+      : line;
+    for (const fn of slot.listeners) {
+      try { if (typeof fn.ephemeral === 'function') fn.ephemeral(out); } catch {}
+    }
+    return out;
+  }
   // r114:工作流进度行(system/task_progress 带 workflow_progress)在【投递前】整表投影,
   // 砍掉 promptPreview(写给助手的整段提示词原文)等白名单外的键。放在这里而不是调用处:
   // 所有投递路径都从这一个口子出去,写在口子上才没有漏网的分支。只换 workflow_progress
@@ -1421,11 +1461,38 @@ export function registerLedgerSlot(procId, slot) {
   });
 }
 
+// r313:单槽位退出/停止时精准清理本槽挂起权限卡;同一 sessionId 下仍有其他存活槽位时,
+// 只清本槽 procId 与无主卡(procId 缺失),绝不误杀其他存活槽位仍在等待用户的挂起卡。
+export function dropPendingForSlot(slot, procId, { procs = activeProcesses, reason = 'CLI 进程已退出' } = {}) {
+  const pid = procId || slot?.runId || null;
+  let dropped = 0;
+  if (pid) {
+    try { dropped += dropPendingForProc(pid, reason); } catch {}
+  }
+  const sessionId = slot?.sessionId;
+  if (!sessionId) return dropped;
+  let hasOtherLive = false;
+  if (procs && typeof procs[Symbol.iterator] === 'function') {
+    for (const [otherPid, other] of procs) {
+      if (!other || other === slot || (pid && otherPid === pid)) continue;
+      if (other.sessionId === sessionId && !other.pumpEnded && other.exitCode === null) {
+        hasOtherLive = true;
+        break;
+      }
+    }
+  }
+  try {
+    dropPendingForSession(sessionId, { onlyUnowned: hasOtherLive, reason });
+  } catch {}
+  return dropped;
+}
+
 // 消息泵结束(result 后 generator 自然结束 / 出错 / 中断)收尾一次。
 function finishSlot(slot, procId) {
   if (slot.pumpEnded) return;
   slot.pumpEnded = true;
   slot.idle = false;
+  slot.retryWaitUntil = 0;
   if (hasRuntimeHook('processEnded')) {
     callRuntimeHook('processEnded', { procId, sessionId: slot.sessionId || null, query: slot.query || null, reason: 'exit', prepared: slot.preparedSession || null });
   }
@@ -1442,7 +1509,7 @@ function finishSlot(slot, procId) {
   slot.finishedAt = Date.now();
   try { slot.nulWatcher?.close(); } catch {}
   sweepWinNulFiles(slot.cwd);
-  if (slot.sessionId) { try { dropPendingForSession(slot.sessionId); } catch {} }
+  try { dropPendingForSlot(slot, procId, { reason: 'CLI 进程已退出' }); } catch {}
   // closePersistentForSession 的等待方:进程收尾完成,可以安全读写 jsonl 了。
   if (slot.closeWaiters?.length) {
     const ws = slot.closeWaiters;
@@ -2260,6 +2327,7 @@ export function makeCanUseTool(slot) {
       return requestPermission({
         toolName, toolInput: input, sessionId: slot.sessionId, cwd: slot.cwd,
         blockedPath: boundary, insideWorkspace, decisionReason: opts.decisionReason || null, toolUseID: opts.toolUseID || null,
+        procId: slot.runId || null,
         decisionReasonType, ...(dirAuth ? { authDirs: dirAuth.dirs, authDirRefused: dirAuth.refused } : {}), ...extra,
         // r151a 审查 M1:第三方 auto 档上交的调用(含审核连拦后上交)必须弹卡,前端白名单不得代为放行。按发请求时的档位判。
         mustPrompt: thirdPartyAutoMustPrompt({ thirdParty: slot.thirdPartyProvider === true, mode: slot.guiMode }),
@@ -3033,13 +3101,16 @@ function wakeTurnStarters(slot, ok) {
 export function waitTurnStartup(slot, timeoutMs = CHAT_START_TIMEOUT_MS) {
   if (slot.turnSawLine) return Promise.resolve(true);
   if (slot.startTimedOut) return Promise.resolve(false);
+  const effectiveMs = typeof slot.startupRemainingMs === 'number'
+    ? slot.startupRemainingMs
+    : (typeof slot.startupDeadline === 'number' ? Math.max(100, slot.startupDeadline - Date.now()) : timeoutMs);
   return new Promise((resolve) => {
     const waiter = (ok) => { clearTimeout(timer); resolve(ok !== false); };
     const timer = setTimeout(() => {
       const i = slot.startWaiters.indexOf(waiter);
       if (i >= 0) slot.startWaiters.splice(i, 1);
       resolve(false);
-    }, timeoutMs + 1000);
+    }, effectiveMs + 1000);
     slot.startWaiters.push(waiter);
   });
 }
@@ -3708,9 +3779,22 @@ async function handleChatPost(req, res) {
           // 没回应(r151e ④:之前没有超时,进程活着却不回应时用户发的这条消息一直挂着)→ 放弃复用关旧开新。
           // r151f 修法 3/5:与 POST /chat/permission-mode 共用按会话的锁(按发起顺序逐个执行);5 秒没回应 → 中止旧进程(它被后台命令
           // 保活时不再带着旧档位一直留着);明确失败照旧置关闭中、关输入(回合间空闲,手上没有回合)。中止 / 关闭在锁内做完才放下一个。
+          let reuseModeMismatch = null;
           if (sdkPermMode !== s.sdkMode) {
             try {
-              await withControlTimeout(s.query.setPermissionMode(sdkPermMode), REUSE_HOT_SWITCH_TIMEOUT_MS, '切档请求');
+              const rawReceipt = await withControlTimeout(s.query.setPermissionMode(sdkPermMode), REUSE_HOT_SWITCH_TIMEOUT_MS, '切档请求');
+              const receipt = parsePermissionModeReceipt(sdkPermMode, rawReceipt, { expectReceipt: slotExpectsPermissionReceipt(s) });
+              if (receipt.status === 'invalid') {
+                console.warn(`[chat] 复用热切收到非法或缺失权限模式回执(${receipt.reason || receipt.rawMode})，中止空闲进程转冷启`);
+                abortUnswitchedSlot(s);
+                return 'stale';
+              }
+              if (receipt.mode !== sdkPermMode) {
+                const requestedForMismatch = chosenMode;
+                chosenMode = receipt.mode;
+                sdkPermMode = receipt.mode;
+                reuseModeMismatch = { requested: requestedForMismatch, effective: chosenMode };
+              }
               s.sdkMode = sdkPermMode;
             } catch (e) {
               // 放弃复用,关旧开新(超时后晚到的结果不改 sdkMode:赋值只在按时兑现时才跑)
@@ -3767,9 +3851,12 @@ async function handleChatPost(req, res) {
           if (s.startupTimer) { clearTimeout(s.startupTimer); s.startupTimer = null; }
           s.turnSawLine = true;
           s.startTimedOut = false;
+          s.retryWaitUntil = 0;
           s.promptPreview = turnPreview;
           s.guiMode = chosenMode;
           s.permissionMode = chosenMode;
+          s.sdkMode = sdkPermMode;
+          s.effectiveMode = chosenMode;
           // r214:会话常驻开关按这条消息走(它是页面本地设置、每条消息带上来;不进兼容键)。这一回合收尾时 finalize 据它决定去留:
           // 常驻开 → 按空闲回收时长留着;常驻关 → 只在手上还有新鲜活后台任务时留着,都结束、收尾宽限过后就关。不同步的话,常驻开时起的进程被
           // 常驻关的消息沿用('defer')后,后台任务结束了仍会按空闲回收时长(可能是几小时或"从不")留着。
@@ -3780,7 +3867,8 @@ async function handleChatPost(req, res) {
           }
           s.headless = internal?.headless === true;
           s.headlessDenyCount = 0;
-          // r151a:服务端门控降级 —— 复用的进程不会再发 init,降级信号在本回合开头直接补发。
+          // r151a / r313:服务端门控降级或复用热切偏移 —— 复用的进程不会再发 init,在本回合开头补发 mode_mismatch。
+          if (reuseModeMismatch) deliverModeMismatch(s, reuseModeMismatch);
           if (autoGate.downgraded) deliverModeMismatch(s, autoGate.downgraded);
           // r151q 第 9 项 (a)/(c):本回合是不是内部回合(跨会话自动处理)记在槽上;起的是用户回合就清掉"用户在等"。
           s.internalTurn = !!internal;
@@ -3807,7 +3895,13 @@ async function handleChatPost(req, res) {
           // 在它自己的收尾点结算,pid→record 的映射换成这一回合,停止才不会停错回合)。
           if (turnRecord) bindTurnRecord(turnRecord, alivePid, s);
           if (turnRecord && autoGate.downgraded) turnRecord.permissionModeDowngraded = autoGate.downgraded;
-          res.json({ ok: true, pid: alivePid, model: s.model, reused: true, runId: alivePid, delivered: true, status: 'running', ...downgradeFields, ...(configDeferred ? { configDeferred: true } : {}), ...imageAttachFields });
+          res.json({
+            ok: true, pid: alivePid, model: s.model, reused: true, runId: alivePid, delivered: true, status: 'running',
+            ...downgradeFields,
+            ...(reuseModeMismatch ? { effectivePermissionMode: reuseModeMismatch.effective } : {}),
+            ...(configDeferred ? { configDeferred: true } : {}),
+            ...imageAttachFields,
+          });
           return 'handled';
         });
       } finally {
@@ -4091,6 +4185,8 @@ async function handleChatPost(req, res) {
     keepAlive: wantKeepAlive,
     turnSubagentSeen: false, // 本回合是否起过子代理(关流去抖判据,回合级重置)
     revived: false,          // 本回合是否经复活守卫从 idle 翻回活跃(看门狗判据,回合级重置)
+    retryWaitUntil: 0,       // r313:api_retry 限流等待保护窗截止时间戳(毫秒)
+    cliVersion: null,        // r313:本进程实际 CLI 版本三元组(用于区分 >=2.1.358 必回执与旧 CLI 缺省)
     idleTimer: null,
     bgGraceTimer: null,      // r214:常驻关的空闲进程处在关输入前的收尾宽限里时,与 idleTimer 是同一个句柄(见 inBgTaskCloseGrace)
     // 停止兜底定时器(/stop 的 abort 兜底 setTimeout 句柄)+ 回合世代计数。回合级:复用一个
@@ -4152,7 +4248,6 @@ async function handleChatPost(req, res) {
   if (!internal) clearUserWaiting(sessionId);
   slot.nulWatcher = startWinNulWatcher(workingDir);
   if (turnRecord) bindTurnRecord(turnRecord, procId, slot); // R13:本回合的权威身份就此落位
-  armTurnStartup(slot); // R13:冷启路径才等初始化(复用路径上面已置 turnSawLine=true)
   notifyTurnStart(slot, procId, false, turnTag, req, turnParams); // r151b:回合开始(没挂接 = 跳过)
 
   // 首条用户消息(streaming-input);保持 input 打开作 control 通道。
@@ -4184,6 +4279,14 @@ async function handleChatPost(req, res) {
     if (!hasRuntimeHook('processStarted')) return;
     callRuntimeHook('processStarted', { procId, query: qq, sessionId: slot.sessionId || null, prepared: slot.preparedSession || null });
   };
+  const claudePath = resolveUserClaude();
+  const cliVer = await getSdkCliVersion(claudePath);
+  slot.cliVersion = Array.isArray(cliVer) ? cliVer : null;
+  const delivery = resolveDeliveryModes(cliVer);
+  // R13 / r313:前置路径/版本探测完成后、临近起子进程前统一武装 15s 启动超时，与 initTimer 共用同一截止时刻。
+  const startupDeadline = Date.now() + CHAT_START_TIMEOUT_MS;
+  slot.startupDeadline = startupDeadline;
+  armTurnStartup(slot, Math.max(100, startupDeadline - Date.now()));
   const options = {
     model,
     ...mcpjsonStrict,
@@ -4224,7 +4327,7 @@ async function handleChatPost(req, res) {
       slot.headless === true
         ? Promise.resolve({ action: 'cancel' })
         : requestElicitation({
-          ...request, sessionId: slot.sessionId, cwd: slot.cwd, signal: opts.signal,
+          ...request, sessionId: slot.sessionId, cwd: slot.cwd, procId: slot.runId, signal: opts.signal,
         })
     ),
     // CLI 要宿主渲染阻塞对话框。onUserDialog 与 supportedDialogKinds 必须成对给:
@@ -4234,7 +4337,7 @@ async function handleChatPost(req, res) {
       slot.headless === true
         ? Promise.resolve({ behavior: 'cancelled' })
         : request?.dialogKind === 'refusal_fallback_prompt'
-          ? requestUserDialog({ ...request, sessionId: slot.sessionId, cwd: slot.cwd, signal: opts.signal })
+          ? requestUserDialog({ ...request, sessionId: slot.sessionId, cwd: slot.cwd, procId: slot.runId, signal: opts.signal })
           // 协议要求:认不出的 kind 必须回 cancelled,CLI 据此走该对话框的默认行为。
           : Promise.resolve({ behavior: 'cancelled' })
     ),
@@ -4266,14 +4369,23 @@ async function handleChatPost(req, res) {
   };
   if (wantEffort) options.effort = wantEffort;
   if (budget) options.maxBudgetUsd = budget;
-  // 自动压缩窗口联动(1M 开关/provider contextWindow):per-spawn --settings 覆盖文件。
-  // extraArgs 经 SDK 透传为 CLI --settings <path>;进程随流结束,文件在 finally 清理。
-  const acw = acwSettings; // compatKey 指纹与写入值取自同一次计算(见 reuseKey 处注释)
-  // r249b(接口 3.3) / r312:文件带 .mcp.json 拦截名单或权限策略层却写不出时 sessionSettings.error 不为空,下面起进程处抛出:
-  // 不起命令行,走起进程失败的报错与清理。
-  const sessionSettings = writeSessionSettingsLayer({ acw, mcpjsonLayer, permissionsLayer });
+  // r249b(接口 3.3) / r312 / r313:达标 CLI(>=2.1.327)走 settingsDelivery:'initialize' 免写临时文件;
+  // 低版本外置 CLI 自动回退 writeSessionSettingsLayer(保持 0600+wx 与失败闭合)。
+  const acw = acwSettings;
+  const cliLayer = composeSessionSettingsLayer({ acw, mcpjsonLayer, permissionsLayer });
+  let sessionSettings = { file: null, error: null };
+  let requireSettingsApplied = false;
+  if (cliLayer !== null) {
+    if (delivery.settingsDelivery === 'initialize') {
+      options.settings = cliLayer;
+      options.settingsDelivery = 'initialize';
+      requireSettingsApplied = Boolean(mcpjsonLayer || permissionsLayer);
+    } else {
+      sessionSettings = writeSessionSettingsLayer({ acw, mcpjsonLayer, permissionsLayer });
+      if (sessionSettings.file) options.extraArgs = { ...(options.extraArgs || {}), settings: sessionSettings.file };
+    }
+  }
   const acwTmpFile = sessionSettings.file;
-  if (acwTmpFile) options.extraArgs = { ...(options.extraArgs || {}), settings: acwTmpFile };
   // 手动禁用的 MCP 工具:模型这一回合看不到它们(解决 paper-search crossref 噪音等)。
   const disallowedMcpTools = buildDisallowedMcpTools();
   if (disallowedMcpTools.length) options.disallowedTools = disallowedMcpTools;
@@ -4292,7 +4404,6 @@ async function handleChatPost(req, res) {
     options.resumeSessionAt = rewindPoint.forkAtUuid;
     if (rewindPoint.dropsTurnUuid) options.resumeDropsTurn = rewindPoint.dropsTurnUuid;
   }
-  const claudePath = resolveUserClaude();
   if (claudePath) options.pathToClaudeCodeExecutable = claudePath;
   // r225:同一个命令行此前报过支持 onFailure 才加(见 hookOnFailureKnownSupported);回调出错或返回形态不合规时拦下这次调用。
   if (hookOnFailureKnownSupported(claudePath)) options.hooks.PreToolUse[0].onFailure = 'block';
@@ -4324,18 +4435,60 @@ async function handleChatPost(req, res) {
   }
 
   applySessionOptions(slot, options); // r151c:按会话挂工具(没挂接 = 跳过)
+  const hasExternalMcp = Boolean(
+    options.mcpServers && Object.values(options.mcpServers).some((s) => s && s.type !== 'sdk'),
+  );
+  let requireMcpApplied = false;
+  if (hasExternalMcp) {
+    options.mcpServersDelivery = delivery.mcpServersDelivery;
+    if (delivery.mcpServersDelivery === 'initialize') requireMcpApplied = true;
+    else logMcpArgvFallbackOnce(claudePath);
+  }
+  const requireInitVerify = requireSettingsApplied || requireMcpApplied;
+  let resolveInitVerify = null;
+  let rejectInitVerify = null;
+  let initVerifySettled = false;
+  const initVerifyPromise = requireInitVerify
+    ? new Promise((resolve, reject) => { resolveInitVerify = resolve; rejectInitVerify = reject; })
+    : null;
+  if (initVerifyPromise) initVerifyPromise.catch(() => {});
+  const settleInitOk = () => { if (!initVerifySettled) { initVerifySettled = true; resolveInitVerify?.(true); } };
+  const settleInitErr = (e) => { if (!initVerifySettled) { initVerifySettled = true; rejectInitVerify?.(e); } };
 
   let q;
-  // r225 第 21 条:带了 onFailure 时第一条消息等握手成功再交(见 makeInitGatedInput),握手被拒时可去掉它重起一次。
+  // r225 第 21 条 / r313:带 onFailure 或需强校验安全设置/受控 MCP 时,首条消息等握手确认通过后才交付。
   const hookBlockOn = () => (options.hooks?.PreToolUse || []).some((mm) => mm?.onFailure === 'block');
   const startQuery = () => {
+    if (options.settings !== undefined && options.extraArgs?.settings !== undefined) {
+      throw new Error('invariant: options.settings and extraArgs.settings are mutually exclusive');
+    }
     const gate = hookBlockOn() ? makeInitGatedInput(input.iterable) : null;
-    const qq = query({ prompt: gate ? gate.iterable : input.iterable, options });
+    const activeGate = gate || (requireInitVerify ? makeInitGatedInput(input.iterable) : null);
+    const qq = query({ prompt: activeGate ? activeGate.iterable : input.iterable, options });
     let init = null;
     try { init = qq.initializationResult?.() ?? null; } catch {}
-    if (gate) gate.setInit(init);
     // r225:能力探测(不 await,不挡发送);探到的结果只影响之后新起的进程。
     if (init) init.then((r) => noteHookOnFailureSupport(claudePath, r), () => {});
+    if (init) init.then((r) => { const v = parseCliVersion(r?.claude_code_version); if (v) slot.cliVersion = v; }, () => {});
+    if (requireInitVerify) {
+      const verified = verifyInitHandshake(init, {
+        requireSettingsApplied,
+        requireMcpApplied,
+        shouldIgnoreError: (e) => cliStartPhase && hookBlockOn() && HOOK_ON_FAILURE_REJECTED_RE.test(String(e?.message || '')),
+        onOk: settleInitOk,
+        onErr: settleInitErr,
+      });
+      if (activeGate) activeGate.setInit(verified);
+    } else {
+      if (activeGate) activeGate.setInit(init);
+      if (init && cliLayer !== null && delivery.settingsDelivery === 'initialize') {
+        init.then((r) => {
+          if (r?.settings_applied !== true) {
+            console.warn('[chat] initialize 握手未确认应用会话设置层(settings_applied !== true)');
+          }
+        }, () => {});
+      }
+    }
     notifyProcessStarted(qq);
     return qq;
   };
@@ -4432,6 +4585,7 @@ async function handleChatPost(req, res) {
   };
   const finalize = (opts) => {
     cancelClose();
+    slot.retryWaitUntil = 0;
     // r185:这一轮结束了,回合结束广播(下面 maybeBroadcastTurnComplete)接手刷新侧栏,不再盯新会话文件。
     slot.newSessionFileWatch?.stop();
     slot.newSessionFileWatch = null;
@@ -4524,9 +4678,11 @@ async function handleChatPost(req, res) {
   const armStall = () => {
     clearTimeout(stallTimer);
     const stallMs = resolveStallMs(readStallTimeoutSync(), STALL_MS_ENV_RAW);
-    stallTimer = setTimeout(() => {
-      // 判据(忙判据 + R1 降级守卫 + revived)见 shouldStallWatchdogFire / stallWatchdogBusy 的注释。
-      if (shouldStallWatchdogFire(slot, Date.now())) {
+    const retryRem = Math.max(0, (slot.retryWaitUntil || 0) - Date.now());
+    const onStallTimeout = () => {
+      const now = Date.now();
+      // 判据(忙判据 + R1 降级守卫 + revived + retryWaitUntil)见 shouldStallWatchdogFire / stallWatchdogBusy 的注释。
+      if (shouldStallWatchdogFire(slot, now)) {
         // r151k:本会话还有卡在等用户回答(权限卡 / AskUserQuestion / ExitPlanMode /
         // elicitation / dialog 共用 pending 表)→ 这是「等用户」不是「上游卡死」:
         // 不 abort、不发 stall_notice,重新武装等下一窗。用户答复后卡从表里删掉,
@@ -4557,10 +4713,17 @@ async function handleChatPost(req, res) {
         slot.closing = true;
         try { slot.abort?.abort(); } catch {}
         finalize();
-      } else if (!slot.idle) {
-        armStall(); // 子代理仍在跑等条件不满足:继续观察下一窗
+      } else if (!slot.pumpEnded && (!slot.idle || (slot.retryWaitUntil || 0) > now)) {
+        armStall(); // 等待窗未到期或子代理仍在跑等条件不满足:继续观察下一窗,绝不静默失活
       }
-    }, stallMs);
+    };
+    if (retryRem > 0) {
+      stallTimer = setTimeout(onStallTimeout, Math.min(retryRem + stallMs, 2_147_483_647));
+    } else {
+      stallTimer = setTimeout(() => {
+        onStallTimeout();
+      }, stallMs);
+    }
   };
   // r217(接口 3.3):这个进程带回退点冷启动时,吐出 system/init 之前出现错误结果或报错退出(不看文字)→ 删回退点,发送流里先发一行
   // cgui_rewind_cleared,再照现有方式发错误结果与结束(只做一次;删不掉时不发这一行,记一行日志)。
@@ -4600,6 +4763,28 @@ async function handleChatPost(req, res) {
         }
       };
       for await (const m of queryWithOnFailureRetry()) {
+        // r313:长 Hook 30s 心跳零二次解析直判;非活跃/收尾期直接丢弃,活跃期喂狗并仅实时推在线 SSE(不增 seq)。
+        const isHeartbeat = m?.type === 'tool_progress' && m?.heartbeat === true;
+        if (isHeartbeat) {
+          if (slot.idle || closeTimer) continue;
+          armStall();
+          noteTurnFirstLine(slot);
+          deliverLine(slot, JSON.stringify(m), { isHeartbeat: true });
+          continue;
+        }
+        // r313:api_retry 等待保护窗双源合并与 4 个流内清零点(均先清零再调 armStall)。
+        if (
+          m.type === 'assistant'
+          || m.type === 'stream_event'
+          || m.type === 'result'
+          || (m.type === 'tool_progress' && m.heartbeat !== true)
+        ) {
+          slot.retryWaitUntil = 0;
+        } else if (m.type === 'system' && m.subtype === 'api_retry') {
+          const retryNow = Date.now();
+          const waitMs = computeRetryWaitMs(m, retryNow);
+          if (waitMs > 0) slot.retryWaitUntil = retryNow + waitMs;
+        }
         armStall(); // 任何入站消息=上游还活着,重置静默计时
         noteTurnFirstLine(slot); // R13:进程开口了 = 初始化完成,撤掉 15s 超时表(每回合只认第一条)
         const line = JSON.stringify(m);
@@ -4631,6 +4816,8 @@ async function handleChatPost(req, res) {
         if (m.type === 'system' && m.subtype === 'init') {
           slot.cliInitSeen = true;
           slot.cliCapabilities = Array.isArray(m.capabilities) ? m.capabilities : [];
+          const initCliVer = parseCliVersion(m.claude_code_version);
+          if (initCliVer) slot.cliVersion = initCliVer;
           if (!slot.cliCapabilities.includes('msg_lifecycle_v1')) markLaterWithoutLifecycle(procId);
         }
         if (m.type === 'system' && m.subtype === 'init') rewindStartPending = false; // r217(接口 3.3):吐出 init 即过了启动阶段
@@ -4929,13 +5116,49 @@ async function handleChatPost(req, res) {
       noteSlotEnded(procId, { aborted: abort.signal.aborted, at: Date.now() });
       unregisterSlot(procId);
       finishSlot(slot, procId);
+      if (requireInitVerify && !initVerifySettled) settleInitErr(new Error(startFailureReason(slot)));
     }
   })();
 
-  // R13:等本回合的进程开口(见 armTurnStartup),再决定报"已送达"还是"未知"。等到了就立刻
-  // 回,不必等满窗口(正常冷启 ~1-5s);15 秒没等到 → 504 CHAT_START_TIMEOUT。这条是合同
-  // 「初始化15秒超时504」在本服务的落点:SSE 侧没有 HTTP 状态可回,判据只能落在 POST 响应上;
-  // 同一判决另经 SSE 的 error 事件对观察者可见(见 armTurnStartup 注释)。
+  // R13 / r313:等本回合的进程开口(及必要的 initialize 安全设置/受控 MCP 强校验),共享同一 15s 启动超时。
+  const abortInitVerifyFailure = (reasonMsg) => {
+    slot.closing = true;
+    slot.headless = false;
+    slot.headlessDenyCount = 0;
+    slot.retryWaitUntil = 0;
+    if (slot.startupTimer) { clearTimeout(slot.startupTimer); slot.startupTimer = null; }
+    if (turnRecord && !turnRecord.stopRequested) dropTurnRecord(turnRecord);
+    slot.turnRecord = null;
+    if (messageUuid) abortHandoff(messageUuid);
+    try { abort.abort(); } catch {}
+    try { slot.query?.close?.(); } catch {}
+    try { input.close(); } catch {}
+    activeProcesses.delete(procId);
+    return res.status(500).json({
+      ok: false,
+      code: 'CHAT_START_FAILED',
+      error: `会话进程启动失败：${String(reasonMsg || '命令行未确认安全初始化').slice(0, 200)}`,
+      pid: procId, runId: procId, model, delivered: false, status: 'failed',
+      ...(rewindClearedInfo ? { rewindCleared: rewindClearedInfo } : {}),
+    });
+  };
+  if (requireInitVerify) {
+    const startDeadline = typeof slot.startupDeadline === 'number'
+      ? slot.startupDeadline
+      : (Date.now() + CHAT_START_TIMEOUT_MS);
+    const initWaitMs = Math.max(100, startDeadline - Date.now());
+    let initTimer = null;
+    const initOutcome = await Promise.race([
+      initVerifyPromise.then(() => ({ ok: true }), (e) => ({ ok: false, err: e })),
+      new Promise((resolve) => {
+        initTimer = setTimeout(() => resolve({ ok: false, err: new Error('命令行 15 秒内未确认加载会话安全设置层/受控 MCP 服务，已中止启动') }), initWaitMs);
+        initTimer.unref?.();
+      }),
+    ]);
+    if (initTimer) clearTimeout(initTimer);
+    if (!initOutcome.ok) return abortInitVerifyFailure(initOutcome.err?.message || String(initOutcome.err));
+    slot.startupRemainingMs = Math.max(100, startDeadline - Date.now());
+  }
   if (!(await waitTurnStartup(slot))) {
     // 批次8-项13:唤醒时泵已收尾(finishSlot 先置 pumpEnded 再唤醒;15 秒超时表不置它)= 进程在吐出
     // 首条事件前就退出了。这是"启动失败"不是"还在初始化",两者对用户的正确动作相反(前者要看错误、
@@ -5223,8 +5446,17 @@ export function userWaitingOnSession(sessionId) {
 // 它不回应控制请求,停止请求也送不到,所以不发 interrupt 再等,直接走强制中止(同冷启前清理收尾中旧进程的那段):置关闭中、本回合按
 // "收到停止请求"结束、中止 SDK(结束手上的回合、进程退出,连带它起的后台命令与子代理)、关输入。不能只关输入让它跑完手上的回合:
 // 进程出过结果后关输入,控制通道当场断开,这一回合剩下的放行请求、PreToolUse 回调的答复都送不回去。
+const _mcpArgvFallbackLogged = new Set();
+function logMcpArgvFallbackOnce(claudePath) {
+  const key = cliIdentityKey(claudePath) || String(claudePath || '(bundled)');
+  if (_mcpArgvFallbackLogged.has(key)) return;
+  _mcpArgvFallbackLogged.add(key);
+  console.warn(`[chat] 外置 CLI 版本低于 2.1.326 或未知(${claudePath || '(bundled)'})，外部 MCP 投递回退 argv 模式，建议升级 Claude Code CLI`);
+}
+
 function abortUnswitchedSlot(slot) {
   slot.closing = true;
+  slot.retryWaitUntil = 0;
   if (slot.runtimeTurn) slot.runtimeTurn.stopRequested = true;
   // r151g 项6:回合记录也要记成"已停止"(settleSlotTurn 按 rec.stopRequested 定终态)。只置 runtimeTurn
   // 会让被中止的回合被记成 completed,与停止接口不一致、同 clientTurnId 重发的回执也报 completed。
@@ -5233,53 +5465,177 @@ function abortUnswitchedSlot(slot) {
   try { slot.input?.close(); } catch {}
 }
 
-// r49b①:热切逐 slot 记结果。CLI 2.1.240 的 guardPermissionModeChange 会拒掉一部分切换
-// (auto 受模型门控、bypass 未带 dangerously-skip 启动),原来整段包在 `catch {}` 里吞掉,
-// 响应里成功与被拒长得一模一样 → 界面停在一个根本没生效的档上。被拒的 slot 一个字段都不改:
-// canUseTool 继续按【旧档】裁决,绝不按没生效的新档放行。
-// 纯逻辑,tests/unit/check-mode-switch-failure.mjs 真 import(mock slot.query,不打真实 CLI)。
-// r151e ④:每个进程的控制请求限时 timeoutMs(默认 PERMISSION_MODE_SWITCH_TIMEOUT_MS;参数只为单测注入)。
-// r151f:只发给可用进程(slotUsable)。没回应的一律中止(failed 那一项带 aborted: true),档位字段不改(撤掉 r151e 判官修复的回写);
-// 被明确拒绝的:有进程切成(接口回 200)时同样中止,一个都没切成(接口回 409、界面回滚)时照旧保留、一个字段都不改(r49b①)。
-// 中止在返回之前发起(进程退出可以稍后完成)。
+/**
+ * r313:链式校验 initialize 握手确认结果(settings_applied / mcp_servers_applied)。
+ * 任何校验抛错或 init reject(非 shouldIgnoreError 命中)均立即同步回调 onErr,
+ * 避免 Promise.then(onFulfilled, onRejected) 吞掉 onFulfilled 抛错并挂死至 15s 超时。
+ */
+export function verifyInitHandshake(init, {
+  requireSettingsApplied = false,
+  requireMcpApplied = false,
+  shouldIgnoreError = () => false,
+  onOk = () => {},
+  onErr = () => {},
+} = {}) {
+  const verified = init
+    ? Promise.resolve(init).then((r) => {
+      if (requireSettingsApplied && r?.settings_applied !== true) {
+        throw new Error('命令行未确认加载会话安全设置层，已中止启动');
+      }
+      if (requireMcpApplied && r?.mcp_servers_applied !== true) {
+        throw new Error('命令行未确认加载受控 MCP 服务，已中止启动');
+      }
+      onOk(r);
+      return r;
+    }).catch((e) => {
+      if (!shouldIgnoreError(e)) onErr(e);
+      throw e;
+    })
+    : Promise.reject(new Error('命令行未返回初始化握手确认，已中止启动')).catch((e) => {
+      onErr(e);
+      throw e;
+    });
+  verified.catch(() => {});
+  return verified;
+}
+
+/** r313:仅明确观测到 CLI 版本 >= 2.1.358 的槽位强制要求有效权限回执(旧 CLI 或未设版本的单测 mock 槽保持兼容回落)。 */
+function slotExpectsPermissionReceipt(slot) {
+  return Boolean(slot && Array.isArray(slot.cliVersion) && versionAtLeast(slot.cliVersion, [2, 1, 358]));
+}
+
+/**
+ * r313:解析 SDK 0.3.358 setPermissionMode() 的 { mode? } 回执(三态):
+ * - ok:       mode 为合法六档之一
+ * - fallback: 旧 CLI(<2.1.358)或版本未知时无回执对象/mode 为 null/undefined(向后兼容回落 requestedSdkMode)
+ * - invalid:  空串/未知字符串/非法类型，或 >=2.1.358 槽位收到被 SDK 折叠的 null/undefined(绝不回落宽松请求档)
+ */
+export function parsePermissionModeReceipt(requestedSdkMode, rawResult, { expectReceipt = false } = {}) {
+  if (rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult) && typeof rawResult.mode === 'string') {
+    if (VALID_PERMISSION_MODES.has(rawResult.mode)) {
+      return { status: 'ok', mode: rawResult.mode, sdkMode: rawResult.mode };
+    }
+    return {
+      status: 'invalid',
+      rawMode: rawResult.mode,
+      reason: `命令行返回了无法识别的权限模式(${rawResult.mode})`,
+    };
+  }
+  if (rawResult == null || (typeof rawResult === 'object' && !Array.isArray(rawResult) && rawResult.mode == null)) {
+    if (expectReceipt === true) {
+      return {
+        status: 'invalid',
+        rawMode: String(rawResult?.mode ?? ''),
+        reason: 'CLI 未返回合法权限模式回执（缺失或非白名单模式）',
+      };
+    }
+    return { status: 'fallback', mode: requestedSdkMode, sdkMode: requestedSdkMode };
+  }
+  const rawMode = (rawResult && typeof rawResult === 'object' && 'mode' in rawResult)
+    ? rawResult.mode
+    : rawResult;
+  return {
+    status: 'invalid',
+    rawMode: String(rawMode),
+    reason: `命令行返回了无法识别的权限模式(${String(rawMode)})`,
+  };
+}
+
+// r49b① / r151f / r313:热切逐 slot 记结果,消费 setPermissionMode() 回执并在 SDK 域比对;
+// 多槽位分歧时按 MODE_STRICTNESS 全序取最严格档、中止其余分歧/非法槽位;
+// 返回对象保持 { attempted, delivered, failed } 可枚举形状兼容既有单测,同时附带
+// effectiveMode / adjusted / abortedProcIds / survivingProcIds 属性供路由与单测读取。
 export async function applyPermissionModeToSlots(procs, sessionId, mode, { timeoutMs = PERMISSION_MODE_SWITCH_TIMEOUT_MS } = {}) {
   const sdkMode = sdkModeForGuiMode(mode);
-  // r151f 修法 5:各可用进程同时发、同时等(多个进程都不回应时超时不再逐个累加);结果仍按进程顺序逐个记
   const targets = [...procs.values()].filter((slot) => slot.sessionId === sessionId && slot.query && slotUsable(slot));
-  const errors = await Promise.all(targets.map(async (slot) => {
+  const outcomes = await Promise.all(targets.map(async (slot) => {
     try {
-      await withControlTimeout(slot.query.setPermissionMode(sdkMode), timeoutMs, '切档请求');
-      slot.guiMode = mode;
-      slot.permissionMode = mode;
-      slot.sdkMode = sdkMode; // #26:常驻复用的 plan 热切判据与此保持同步
-      return null;
+      const rawResult = await withControlTimeout(slot.query.setPermissionMode(sdkMode), timeoutMs, '切档请求');
+      const receipt = parsePermissionModeReceipt(sdkMode, rawResult, { expectReceipt: slotExpectsPermissionReceipt(slot) });
+      if (receipt.status === 'invalid') {
+        console.warn(`[chat] 切档收到非法或缺失权限模式回执(${receipt.reason || receipt.rawMode})，中止失步进程 sid=${slot.sessionId}`);
+        return { kind: 'invalid', receipt };
+      }
+      const slotAdjusted = receipt.mode !== sdkMode;
+      const slotGuiMode = slotAdjusted ? receipt.mode : mode;
+      return { kind: 'ok', slotGuiMode, receipt };
     } catch (e) {
-      return e || new Error('切档请求失败');
+      return { kind: 'error', err: e || new Error('切档请求失败') };
     }
   }));
-  let delivered = 0;
+
+  const succeededEntries = [];
+  outcomes.forEach((o, i) => {
+    if (o.kind === 'ok') succeededEntries.push({ slot: targets[i], slotGuiMode: o.slotGuiMode });
+  });
+  const effectiveMode = succeededEntries.length > 0
+    ? (strictestPermissionMode(succeededEntries.map((x) => x.slotGuiMode)) || mode)
+    : (targets.length === 0 ? mode : null);
+
   const failed = [];
-  const refused = []; // 被命令行明确拒绝的 { slot, item }:按整体结果定去留,见下
+  const abortedProcIds = new Set();
+  const survivingProcIds = new Set();
+  const survivingSlots = [];
+  const hasSuccess = succeededEntries.length > 0;
+
   targets.forEach((slot, i) => {
-    const e = errors[i];
-    if (!e) { delivered++; return; }
+    const o = outcomes[i];
+    if (o.kind === 'ok') {
+      if (o.slotGuiMode !== effectiveMode) {
+        abortUnswitchedSlot(slot);
+        if (slot.runId) abortedProcIds.add(slot.runId);
+        failed.push({
+          sessionId: slot.sessionId,
+          error: '权限档位与本会话最严格生效档不一致，已中止进程',
+          aborted: true,
+        });
+      } else {
+        survivingSlots.push(slot);
+      }
+      return;
+    }
+    if (o.kind === 'invalid') {
+      abortUnswitchedSlot(slot);
+      if (slot.runId) abortedProcIds.add(slot.runId);
+      failed.push({
+        sessionId: slot.sessionId,
+        error: o.receipt.reason || `命令行返回了无法识别的权限模式(${o.receipt.rawMode})`,
+        aborted: true,
+      });
+      return;
+    }
+    const e = o.err;
     const item = { sessionId: slot.sessionId, error: e?.message || String(e) };
     failed.push(item);
-    // 超时 = 结果不明(命令行可能在超时之后才切过去),档位字段不改(晚到的结果也改不了:上面的赋值只在按时兑现时才跑),中止它
-    if (e?.controlTimeout) {
+    if (e?.controlTimeout || hasSuccess) {
       abortUnswitchedSlot(slot);
       item.aborted = true;
-    } else {
-      refused.push({ slot, item });
+      if (slot.runId) abortedProcIds.add(slot.runId);
     }
   });
-  if (delivered > 0) {
-    for (const { slot, item } of refused) {
-      abortUnswitchedSlot(slot);
-      item.aborted = true;
+
+  const effectiveSdkMode = effectiveMode === mode ? sdkMode : effectiveMode;
+  for (const slot of survivingSlots) {
+    slot.guiMode = effectiveMode;
+    slot.permissionMode = effectiveMode;
+    slot.sdkMode = effectiveSdkMode;
+    slot.effectiveMode = effectiveMode;
+    if (slot.runId) survivingProcIds.add(slot.runId);
+    if (effectiveMode !== mode) {
+      deliverModeMismatch(slot, { requested: mode, effective: effectiveMode });
     }
   }
-  return { attempted: targets.length, delivered, failed };
+
+  const delivered = survivingSlots.length;
+  const adjusted = delivered > 0 && effectiveMode !== mode;
+  const result = { attempted: targets.length, delivered, failed };
+  Object.defineProperties(result, {
+    effectiveMode: { value: effectiveMode, enumerable: false, configurable: true },
+    adjusted: { value: adjusted, enumerable: false, configurable: true },
+    abortedProcIds: { value: abortedProcIds, enumerable: false, configurable: true },
+    survivingProcIds: { value: survivingProcIds, enumerable: false, configurable: true },
+  });
+  return result;
 }
 
 // r49b②:init 回报的生效档位 vs GUI 请求档。GUI 六档 → SDK 三值本就是多对一
@@ -5343,21 +5699,25 @@ async function respondPermissionModeSwitch(res, sessionId, mode, switchKey) {
   try {
     applied = await applyPermissionModeToSlots(activeProcesses, sessionId, mode);
   } finally {
-    // r151g 项2:完成时(200 或 409 都算)同步记:代数 +1、确认档位、清"切档进行中"标记。三者之间没有 await,
-    // 所以之后到达的消息不会读到"代数变了但确认档位还是旧的"这类中间态。
+    // r151g 项2 / r313:完成时(200 或 409 都算)同步记:代数 +1、确认档位(实际生效档)、清"切档进行中"标记。
     const allFailed = !!applied && applied.attempted > 0 && applied.delivered === 0;
-    finishSessionModeSwitch(sessionId, switchKey, applied ? (allFailed ? beforeMode : mode) : null);
+    finishSessionModeSwitch(sessionId, switchKey, applied ? (allFailed ? beforeMode : (applied.effectiveMode || mode)) : null);
   }
-  const { attempted, delivered, failed } = applied;
-  // A1 切档重裁:对该会话已 pending 的卡按【新档】重新自动裁决(判定与 canUseTool 共用
-  // autoDecide 同一份)。allow/deny 走既有 settle 幂等路径,null 的卡保持等待用户。
-  // 原客户端"切放任批量放行"effect 与各 mode 抢答分支的职责全部由这里接管。
-  // r49b①:全部被拒时跳过——档位没生效,按新档重裁 = 按幻觉档放行/拒绝。
-  // r151a T-Y10 ①:切到第三方 auto 时,挂着的卡同样不走"MCP 自动执行"名单(只在切 auto 时才读 settings)。
-  const tpForRejudge = mode === 'auto' && !settingsProviderIsOfficial();
+  const { attempted, delivered, failed, effectiveMode, adjusted, abortedProcIds, survivingProcIds } = applied;
+  // r313:无论最终返回 200 还是 409,先按 procId 精准清理所有被中止槽位(超时/非法回执/分歧/被拒)的挂起权限卡。
+  for (const pid of abortedProcIds || []) {
+    try { dropPendingForProc(pid, '进程已中止'); } catch {}
+  }
+  // A1 / r313 切档重裁:仅对存活槽位的挂起卡按实际生效档位 effectiveMode 重裁;全拒/全非法时跳过。
+  const resolvedMode = effectiveMode || mode;
+  const tpForRejudge = resolvedMode === 'auto' && !settingsProviderIsOfficial();
   if (delivered > 0 || attempted === 0) {
     try {
-      resolvePendingForSession(sessionId, (r) => rejudgePendingForMode(mode, r, { thirdParty: tpForRejudge }));
+      resolvePendingForSession(
+        sessionId,
+        (r) => rejudgePendingForMode(resolvedMode, r, { thirdParty: tpForRejudge }),
+        delivered > 0 ? { allowedProcIds: survivingProcIds } : undefined,
+      );
     } catch {}
   }
   // 有进程却一个都没收下 = 切档失败,如实回 409 带 CLI 原文(前端据此回滚档位并显示原因);
@@ -5368,11 +5728,8 @@ async function respondPermissionModeSwitch(res, sessionId, mode, switchKey) {
       error: failed[0]?.error || '权限档位切换被 CLI 拒绝',
     });
   }
-  // r151c:切档生效(或会话没有进程)时通知(没挂接 = 跳过)。钩子在返回之前已同步记下最新档位、踢过调度器 —— 从上面清掉
-  // "切档进行中"标记到这里没有 await(判官 S2)。
-  const persisted = callRuntimeHook('modeChange', { sessionId, mode });
-  // r151e(主会话裁定):等新档位写进发送档案再回 200,最多 MODE_CHANGE_PERSIST_WAIT_MS —— 否则回 200 后立即重启服务时,盘上还是
-  // 切档前(可能更宽)的档位。超时照常回 200,写入在后台继续(写失败照旧打标记);persisted 不会拒绝(见 callRuntimeHook)。
+  // r151c:切档生效(或会话没有进程)时通知(没挂接 = 跳过),传入实际生效档 resolvedMode。
+  const persisted = callRuntimeHook('modeChange', { sessionId, mode: resolvedMode });
   if (persisted && typeof persisted.then === 'function') {
     let waitTimer = null;
     await Promise.race([persisted, new Promise((resolve) => {
@@ -5381,7 +5738,7 @@ async function respondPermissionModeSwitch(res, sessionId, mode, switchKey) {
     })]);
     clearTimeout(waitTimer);
   }
-  res.json({ ok: true, attempted, delivered, failed });
+  res.json({ ok: true, attempted, delivered, failed, effectiveMode: resolvedMode, adjusted: Boolean(adjusted) });
 }
 
 // ── 引导注入(无打断 steering)────────────────────────────────────────────────
@@ -6160,6 +6517,8 @@ router.get('/chat/:pid/stream', (req, res) => {
       try { if (JSON.parse(line).type === 'done') safeEnd(); } catch {}
     }
   };
+  // r313:ephemeral 实时帧(长 Hook 30s 心跳)不走 stampStreamNotice,省略 id: 行与 seq 字段直接写出。
+  onLine.ephemeral = (line) => { safeWrite('data: ' + line + '\n\n'); };
 
   // r177:先判(依赖"此前没人读过"与溢出标记的原值),再无条件置"已读" —— 任何一次接上之后,
   // 下一个连接拿到的缓冲都不再是从回合起点起的全部内容。
@@ -6409,6 +6768,7 @@ function stopTimeoutResult(pid, owner) {
 // 停止的实际动作(硬/选择性两条路径的时序与改动前逐字节一致)。flags = {hard, allTasks},
 // 只认显式 true(路由层已归一)。返回值 = 该请求的 JSON 响应体。
 export function applyStop(slot, pid, flags) { // export 仅为可单测(check-stop-timing-behavior.mjs)
+  slot.retryWaitUntil = 0;
   // SDK:interrupt 让当前回合优雅停;abort 兜底强停;close input 让 generator 收尾。
   // **不能 await interrupt**(用户实报"按停止后子代理继续跑到完"的根因):回合正在跑
   // 子代理时,CLI 对 interrupt 控制请求的响应可能等到子代理收尾才回,await 会把下面的
@@ -6445,7 +6805,8 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
   // 完全不碰 → 会话停了卡片却残留在最前方(用户实报)。dropPendingForSession 会 settle 那些
   // Promise(deny,防 CLI 永久挂死)+ 按 sessionId 广播 permission:resolved,前端经现成 WS 路径
   // 自动清掉【该会话】的卡片,天然分屏隔离。hard 与选择性两条路径都要清,故置于分支之前。
-  if (slot.sessionId) { try { dropPendingForSession(slot.sessionId); } catch {} }
+  // r313:按 procId 精准清理,避免同 sessionId 下多槽位时误杀存活槽位卡。
+  try { dropPendingForSlot(slot, pid, { reason: 'CLI 进程已退出' }); } catch {}
 
   if (hard) {
     // ===== hard 路径:全杀(删会话/编辑重发/进程管理),与旧 A 版行为一致。 =====
