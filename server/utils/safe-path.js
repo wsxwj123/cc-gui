@@ -536,13 +536,92 @@ async function registeredDirCreatedAtMs(projectDir, lstatOf) {
   }
 }
 
-// 门禁用:直接读盘取登记的完整路径与登记时间 { cwd, registeredAtMs }(列工作区走画像缓存;门禁这一支只在上级本身是链接时才走到,
-// 不接缓存)。登记时间:来自 .cgui-meta.json 的取它的 addedAt;来自会话记录的取登记目录本身的创建时间(registeredDirCreatedAtMs),
-// 不取会话文件的:换成链接之后在该路径新起的会话会成为修改时间最新、提供 cwd 的那份,而登记目录不晚于其中任何会话文件创建,
-// 也不受「只看最新 REGISTERED_CWD_PROBE_MAX 个」的限制。取不到 null。lstatOf 同门禁(单测可注入)。
-// r249d:会话记录只读普通文件(信任快照与门禁共用这里):名字以 .jsonl 结尾、却是命名管道、设备文件、目录的不算会话,不占
-// 「最新 REGISTERED_CWD_PROBE_MAX 个」的名额;读的时候再在打开的句柄上核一次(parseJsonl 的 regularOnly),两次之间被换掉的同样不读。
-async function registeredRecordOnDisk(projectDir, lstatOf) {
+// R243-5: registeredRecordOnDisk 进程内有界 LRU 缓存。
+// 无 .cgui-meta.json 的历史登记目录每次校验都要 readdir + 串行 stat + 读 jsonl 文件头,会话多或慢盘时显著拖慢门禁。
+// 命中前核对目录 + sidecar(或追踪的 .jsonl 集合)的纳秒级 BigInt stat 指纹,确保原地覆写、增删文件立即失效;
+// jsonl 两档分层:常规 .jsonl <= 16 时追踪全部常规文件(任意既有文件原地改写 0ms 失效);> 16 时追踪探查链上全部前导文件
+// 与命中文件并附带 2s 绝对 TTL(兼顾大目录性能与旧文件原地跃迁的陈旧窗口上限)。仅在默认 lstatPromise 下启用,
+// 保留单测注入自定义 lstatOf 的零副作用行为;空/无效结果绝不缓存。
+const REGISTERED_RECORD_CACHE_MAX = 512;
+const REGISTERED_RECORD_TRACK_ALL_JSONL_MAX = 16;
+const REGISTERED_RECORD_LARGE_JSONL_TTL_MS = 2000;
+const registeredRecordCache = new Map();
+let registeredRecordCacheHits = 0;
+let registeredRecordCacheMisses = 0;
+
+/** 归一化登记目录缓存键:win32 去 \\?\ 长路径前缀、词法 resolve 并小写;其余平台按 path.resolve。 */
+export function registeredRecordCacheKey(projectDir, platform = process.platform) {
+  if (platform === 'win32') {
+    return nodePath.win32.resolve(stripWin32LongPrefix(projectDir)).toLowerCase();
+  }
+  return nodePath.resolve(projectDir);
+}
+
+/** 清空路径门禁的登记记录进程内缓存并重置统计计数。 */
+export function clearRegisteredRecordCache() {
+  registeredRecordCache.clear();
+  registeredRecordCacheHits = 0;
+  registeredRecordCacheMisses = 0;
+}
+
+/** 返回路径门禁登记记录缓存统计快照({ hits, misses, size, maxSize })。 */
+export function getRegisteredRecordCacheStats() {
+  return {
+    hits: registeredRecordCacheHits,
+    misses: registeredRecordCacheMisses,
+    size: registeredRecordCache.size,
+    maxSize: REGISTERED_RECORD_CACHE_MAX,
+  };
+}
+
+// 统一 BigInt stat 指纹:与同文件 entryIdOf 统一用 { bigint: true },避免 Windows NTFS 64 位 ino 丢精度并达到纳秒级防碰撞。
+function statFingerprint(st) {
+  return `${st.dev ?? 0n}:${st.ino ?? 0n}:${st.mode ?? 0n}:${st.mtimeNs}:${st.ctimeNs}:${st.birthtimeNs ?? 0n}:${st.size}`;
+}
+
+// 登记目录指纹:真实目录一次 lstat 即拿到目录元数据;若目录本身是符号链接再跟一层 stat 同时感知链接替换与目标变更。
+async function dirFingerprintOf(projectDir) {
+  try {
+    const lst = await lstatPromise(projectDir, { bigint: true });
+    if (lst.isDirectory()) return `D:${statFingerprint(lst)}`;
+    if (lst.isSymbolicLink()) {
+      const tst = await statPromise(projectDir, { bigint: true });
+      return tst.isDirectory() ? `L:${statFingerprint(lst)}|D:${statFingerprint(tst)}` : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// 普通文件指纹(.cgui-meta.json 或追踪的 .jsonl):缺失/不可 stat 记 'ENOENT',普通文件记 'F:<sig>',非普通文件记 'N:<sig>'。
+async function fileFingerprintOf(filePath) {
+  try {
+    const st = await statPromise(filePath, { bigint: true });
+    return st.isFile() ? `F:${statFingerprint(st)}` : `N:${statFingerprint(st)}`;
+  } catch {
+    return 'ENOENT';
+  }
+}
+
+function touchRegisteredRecordCache(key, entry) {
+  registeredRecordCache.delete(key);
+  registeredRecordCache.set(key, entry);
+  while (registeredRecordCache.size > REGISTERED_RECORD_CACHE_MAX) {
+    registeredRecordCache.delete(registeredRecordCache.keys().next().value);
+  }
+}
+
+function isCacheableRegisteredRecord(rec) {
+  return typeof rec?.cwd === 'string' && rec.cwd.length > 0
+    && typeof rec?.registeredAtMs === 'number' && Number.isFinite(rec.registeredAtMs);
+}
+
+async function readRegisteredRecordOnDiskRaw(projectDir, lstatOf) {
+  const sessionFileSigs = new Map();
+  let orderedSessionFiles = [];
+  const probedSessionFiles = [];
+  let hitSessionFile = null;
   const { cwd, sidecarCwd, addedAt } = await registeredCwdOf(projectDir, {
     newestSessionFiles: async () => {
       let names = [];
@@ -550,17 +629,145 @@ async function registeredRecordOnDisk(projectDir, lstatOf) {
       const timed = [];
       for (const f of names) {
         try {
-          const st = await statPromise(join(projectDir, f));
-          if (st.isFile()) timed.push({ f, t: st.mtimeMs });
+          const st = await statPromise(join(projectDir, f), { bigint: true });
+          if (st.isFile()) {
+            sessionFileSigs.set(f, `F:${statFingerprint(st)}`);
+            timed.push({ f, t: st.mtimeNs });
+          }
         } catch { /* 跳过 */ }
       }
-      return timed.sort((a, b) => b.t - a.t).map((x) => x.f);
+      orderedSessionFiles = timed.sort((a, b) => (b.t > a.t ? 1 : b.t < a.t ? -1 : 0)).map((x) => x.f);
+      return orderedSessionFiles;
     },
-    cwdOfSession: async (f) => (await parseJsonl(join(projectDir, f), { limit: 10, regularOnly: true }))
-      .find((r) => typeof r?.cwd === 'string' && r.cwd)?.cwd || null,
+    cwdOfSession: async (f) => {
+      probedSessionFiles.push(f);
+      const found = (await parseJsonl(join(projectDir, f), { limit: 10, regularOnly: true }))
+        .find((r) => typeof r?.cwd === 'string' && r.cwd)?.cwd || null;
+      if (typeof found === 'string' && found) hitSessionFile = f;
+      return found;
+    },
   });
-  if (sidecarCwd) return { cwd, registeredAtMs: addedAt };
-  return { cwd, registeredAtMs: cwd ? await registeredDirCreatedAtMs(projectDir, lstatOf) : null };
+  if (sidecarCwd) {
+    return { cwd, registeredAtMs: addedAt, source: 'sidecar', jsonlCount: 0, trackedFiles: [] };
+  }
+  const registeredAtMs = cwd ? await registeredDirCreatedAtMs(projectDir, lstatOf) : null;
+  const jsonlCount = orderedSessionFiles.length;
+  const trackedNames = hitSessionFile
+    ? (jsonlCount <= REGISTERED_RECORD_TRACK_ALL_JSONL_MAX ? orderedSessionFiles : probedSessionFiles)
+    : [];
+  const trackedFiles = trackedNames.map((f) => [f, sessionFileSigs.get(f) ?? '']);
+  return {
+    cwd,
+    registeredAtMs,
+    source: hitSessionFile ? 'jsonl' : null,
+    jsonlCount,
+    trackedFiles,
+  };
+}
+
+// 门禁用:读盘取登记的完整路径与登记时间 { cwd, registeredAtMs }(默认 lstatPromise 下走有界指纹缓存)。
+// 登记时间:来自 .cgui-meta.json 的取它的 addedAt;来自会话记录的取登记目录本身的创建时间(registeredDirCreatedAtMs),
+// 不取会话文件的:换成链接之后在该路径新起的会话会成为修改时间最新、提供 cwd 的那份,而登记目录不晚于其中任何会话文件创建,
+// 也不受「只看最新 REGISTERED_CWD_PROBE_MAX 个」的限制。取不到 null。lstatOf 同门禁(单测可注入)。
+// r249d:会话记录只读普通文件(信任快照与门禁共用这里):名字以 .jsonl 结尾、却是命名管道、设备文件、目录的不算会话,不占
+// 「最新 REGISTERED_CWD_PROBE_MAX 个」的名额;读的时候再在打开的句柄上核一次(parseJsonl 的 regularOnly),两次之间被换掉的同样不读。
+async function registeredRecordOnDisk(projectDir, lstatOf) {
+  if (typeof projectDir !== 'string' || !projectDir) return { cwd: null, registeredAtMs: null };
+  if (lstatOf !== lstatPromise) {
+    const raw = await readRegisteredRecordOnDiskRaw(projectDir, lstatOf);
+    return { cwd: raw.cwd, registeredAtMs: raw.registeredAtMs };
+  }
+
+  const cacheKey = registeredRecordCacheKey(projectDir);
+  const metaPath = join(projectDir, '.cgui-meta.json');
+  const [dirSigBefore, metaSigBefore] = await Promise.all([
+    dirFingerprintOf(projectDir),
+    fileFingerprintOf(metaPath),
+  ]);
+
+  const cached = registeredRecordCache.get(cacheKey);
+  if (cached && dirSigBefore !== null && dirSigBefore === cached.dirSig) {
+    if (cached.source === 'sidecar') {
+      if (metaSigBefore !== 'ENOENT' && metaSigBefore === cached.metaSig) {
+        registeredRecordCacheHits += 1;
+        touchRegisteredRecordCache(cacheKey, cached);
+        return { cwd: cached.cwd, registeredAtMs: cached.registeredAtMs };
+      }
+    } else if (
+      cached.source === 'jsonl'
+      && metaSigBefore === 'ENOENT'
+      && (cached.expiresAt === null || Date.now() < cached.expiresAt)
+      && Array.isArray(cached.trackedFiles)
+      && cached.trackedFiles.length > 0
+    ) {
+      const curSigs = await Promise.all(
+        cached.trackedFiles.map(([f]) => fileFingerprintOf(join(projectDir, f))),
+      );
+      if (curSigs.every((sig, i) => sig !== 'ENOENT' && sig === cached.trackedFiles[i][1])) {
+        registeredRecordCacheHits += 1;
+        touchRegisteredRecordCache(cacheKey, cached);
+        return { cwd: cached.cwd, registeredAtMs: cached.registeredAtMs };
+      }
+    }
+  }
+
+  if (cached && registeredRecordCache.get(cacheKey) === cached) {
+    registeredRecordCache.delete(cacheKey);
+  }
+  registeredRecordCacheMisses += 1;
+  if (dirSigBefore === null) {
+    registeredRecordCache.delete(cacheKey);
+    return { cwd: null, registeredAtMs: null };
+  }
+
+  const raw = await readRegisteredRecordOnDiskRaw(projectDir, lstatOf);
+  const result = { cwd: raw.cwd, registeredAtMs: raw.registeredAtMs };
+  if (!isCacheableRegisteredRecord(result)) {
+    registeredRecordCache.delete(cacheKey);
+    return result;
+  }
+
+  // 写入缓存前复核指纹:若读盘瞬间目录/sidecar/追踪源文件集合被替换,跳过写入避免脏条目。
+  const [dirSigAfter, metaSigAfter] = await Promise.all([
+    dirFingerprintOf(projectDir),
+    fileFingerprintOf(metaPath),
+  ]);
+  if (dirSigAfter === null || dirSigAfter !== dirSigBefore) return result;
+
+  if (raw.source === 'sidecar') {
+    if (metaSigBefore.startsWith('F:') && metaSigAfter === metaSigBefore) {
+      touchRegisteredRecordCache(cacheKey, {
+        source: 'sidecar',
+        dirSig: dirSigAfter,
+        metaSig: metaSigAfter,
+        trackedFiles: null,
+        expiresAt: null,
+        cwd: result.cwd,
+        registeredAtMs: result.registeredAtMs,
+      });
+    }
+  } else if (raw.source === 'jsonl' && raw.trackedFiles.length > 0) {
+    if (metaSigBefore === 'ENOENT' && metaSigAfter === 'ENOENT') {
+      const afterSigs = await Promise.all(
+        raw.trackedFiles.map(([f]) => fileFingerprintOf(join(projectDir, f))),
+      );
+      const allStable = afterSigs.every((sig, i) => sig.startsWith('F:') && sig === raw.trackedFiles[i][1]);
+      if (allStable) {
+        touchRegisteredRecordCache(cacheKey, {
+          source: 'jsonl',
+          dirSig: dirSigAfter,
+          metaSig: 'ENOENT',
+          trackedFiles: raw.trackedFiles,
+          expiresAt: raw.jsonlCount > REGISTERED_RECORD_TRACK_ALL_JSONL_MAX
+            ? Date.now() + REGISTERED_RECORD_LARGE_JSONL_TTL_MS
+            : null,
+          cwd: result.cwd,
+          registeredAtMs: result.registeredAtMs,
+        });
+      }
+    }
+  }
+  return result;
 }
 
 /**
