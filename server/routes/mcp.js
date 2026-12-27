@@ -22,6 +22,14 @@ import {
 } from '../services/native-catalog.js';
 import { cleanText, parseMcpServerMessage } from '../services/native-catalog-parse.js';
 import { decideMcpjson, ApprovalError, isMcpjsonNotApproved, notApprovedBody, mcpjsonStatus } from '../services/mcpjson-approval.js'; // r249b
+import { isSessionIdShape } from '../services/session-reader.js';
+import {
+  PluginGitUrlError, isStrictPluginIdentifier, isStrictlyInsideDir,
+  normalizePluginGitUrl, assertSafePluginGitUrl,
+} from '../utils/plugin-git-url.js';
+import {
+  setPluginCacheInvalidator, reloadLiveSessionsPlugins, notifyPluginsChanged, emptyPluginReloadSummary,
+} from '../services/plugin-reload.js';
 
 const execFileP = promisify(execFile);
 
@@ -652,6 +660,28 @@ function invalidateMcpListCache() {
   mcpListCache.invalidate();
   availablePluginsCache = null; // 装/卸插件后 installed 标记会变,一并失效
   try { invalidateDetailsCache(); } catch {}
+}
+setPluginCacheInvalidator(invalidateMcpListCache);
+
+let pluginStampSeq = 0;
+function pluginStampFilePath() {
+  return join(homedir(), '.claude', 'gui', 'plugin-config.stamp');
+}
+// r318: 插件独立换代戳与全量缓存失效（与 mcp-config.stamp 分离，使热重载成功可仅同步插件键而不掩盖 MCP 改动）。
+async function invalidatePluginCache() {
+  invalidateMcpListCache();
+  invalidateCatalog();
+  const stampFile = pluginStampFilePath();
+  try {
+    await mkdir(dirname(stampFile), { recursive: true });
+    await writeFile(stampFile, `${Date.now()}-${++pluginStampSeq}\n`);
+  } catch {}
+}
+async function finalizePluginMutation(reason) {
+  await invalidatePluginCache();
+  const reload = await reloadLiveSessionsPlugins({ reason });
+  notifyPluginsChanged({ reason, reload });
+  return reload;
 }
 // 增删改 MCP(含登录/登出/插件变动):清缓存 + touch 换代戳,让 chat.js 常驻进程兼容键计入其
 // mtime → 同会话下条消息自动换新进程加载新 MCP。不能直接用 ~/.claude.json 的 mtime(CLI 每次
@@ -1956,8 +1986,8 @@ router.put('/plugins/:name/enable', async (req, res) => {
     if (rejectOptionLikePluginName(name, res)) return;
     ran = true;
     await runClaude(['plugin', 'enable', name], { timeout: 15000 });
-    invalidateMcpCache();
-    res.json({ ok: true, name, enabled: true });
+    const reload = await finalizePluginMutation('enable');
+    res.json({ ok: true, name, enabled: true, reload });
   } catch (err) {
     if (ran) invalidateMcpListCache();
     return sendPluginPublicError(res, err, { fallback: '启用失败' });
@@ -1972,8 +2002,8 @@ router.put('/plugins/:name/disable', async (req, res) => {
     if (rejectOptionLikePluginName(name, res)) return;
     ran = true;
     await runClaude(['plugin', 'disable', name], { timeout: 15000 });
-    invalidateMcpCache();
-    res.json({ ok: true, name, enabled: false });
+    const reload = await finalizePluginMutation('disable');
+    res.json({ ok: true, name, enabled: false, reload });
   } catch (err) {
     if (ran) invalidateMcpListCache();
     return sendPluginPublicError(res, err, { fallback: '停用失败' });
@@ -1990,7 +2020,9 @@ router.post('/plugins/:name/update', async (req, res) => {
     const mk = name.includes('@') ? name.split('@')[1] : '';
     const readVer = async () => {
       try {
-        const reg = JSON.parse(await readFile(join(CLAUDE_DIR, 'plugins', 'installed_plugins.json'), 'utf-8'));
+        const cfg = cliConfigDir(process.env, homedir());
+        const baseDir = !cfg.unsafe ? cfg.dir : CLAUDE_DIR;
+        const reg = JSON.parse(await readFile(join(baseDir, 'plugins', 'installed_plugins.json'), 'utf-8'));
         return reg?.plugins?.[name]?.[0]?.version || null;
       } catch { return null; }
     };
@@ -2004,12 +2036,20 @@ router.post('/plugins/:name/update', async (req, res) => {
       } catch {}
     }
     await runClaude(['plugin', 'update', name], { timeout: 90000 });
-    invalidateMcpCache();
     const version = await readVer(); // 更新后版本(前端弹窗"已更新为 vX")
     // changed:版本号都在且变了=真更新;都在且没变=无更新;版本号缺失(无声明)=判不了(undefined),
     // 前端保留旧通用文案不误报版本。
     const changed = (version != null && beforeVersion != null) ? (version !== beforeVersion) : undefined;
-    res.json({ ok: true, name, version, changed, note: '已更新,新会话生效' });
+    let reload;
+    if (changed === false) {
+      // r318: 版本无变化时仅失效内存缓存，不写 plugin-config.stamp，跳过热重载。
+      invalidateMcpListCache();
+      invalidateCatalog();
+      reload = emptyPluginReloadSummary({ skippedUnchanged: true });
+    } else {
+      reload = await finalizePluginMutation('update');
+    }
+    res.json({ ok: true, name, version, changed, note: '已更新,新会话生效', reload });
   } catch (err) {
     return sendPluginPublicError(res, err, { fallback: '更新失败' });
   }
@@ -2022,8 +2062,8 @@ router.delete('/plugins/:name', async (req, res) => {
     if (!/^[A-Za-z0-9._@\-/]{1,100}$/.test(name)) throw new Error('invalid plugin name');
     if (rejectOptionLikePluginName(name, res)) return;   // r150c S6
     await runClaude(['plugin', 'uninstall', name], { timeout: 30000 });
-    invalidateMcpCache();
-    res.json({ ok: true, name });
+    const reload = await finalizePluginMutation('uninstall');
+    res.json({ ok: true, name, reload });
   } catch (err) {
     return sendPluginPublicError(res, err, { fallback: '卸载失败' });
   }
@@ -2098,6 +2138,7 @@ export function sanitizePluginErrorText(value, limit = PLUGIN_ERROR_FIELD_LIMIT)
   text = text.replace(/\b([a-z][a-z\d+.-]*:\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@');
   text = text.replace(/\b((?:Proxy-)?Authorization\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]');
   text = text.replace(/\b(Bearer|Basic)\s+(?:"[^"]*"|'[^']*'|[^\s"',;}\]]+)/gi, '$1 [REDACTED]');
+  text = text.replace(/\b(?:sk-ant-[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]');
   text = text.replace(/([?&])([^=&#\s]+)=([^&#\s]*)/g, (match, marker, key) => (
     isPluginSensitiveKey(key) ? `${marker}${key}=[REDACTED]` : match
   ));
@@ -2516,14 +2557,530 @@ router.post('/plugins/install', async (req, res) => {
       ...(isCustom ? { repo: null } : {}),
       env: childEnv,
     });
-    invalidateMcpCache();
-    res.json({ ok: true, name });
+    const reload = await finalizePluginMutation('install');
+    res.json({ ok: true, name, reload });
   } catch (err) {
     return sendPluginPublicError(res, err, {
       structured: true,
       stage: 'plugin-install',
       fallback: '安装失败',
     });
+  }
+});
+
+// ── r318: Git URL 直装（预检 / 安装）与插件安全热重载 ─────────────────────────────────────
+const MARKETPLACE_MANIFEST_MAX_BYTES = 1024 * 1024;
+const MARKETPLACE_PLUGINS_LIMIT = 200;
+const PLUGIN_GIT_ERROR_LIMIT = 1024;
+
+function tryParsePluginJsonStream(text) {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed) return null;
+  try {
+    const whole = JSON.parse(trimmed);
+    if (whole && typeof whole === 'object' && !Array.isArray(whole)) return whole;
+  } catch {}
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line.startsWith('{') || !line.endsWith('}')) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj) && (
+        typeof obj.outcome === 'string'
+        || typeof obj.command === 'string'
+        || typeof obj.marketplace === 'string'
+        || typeof obj.failureCode === 'string'
+        || (obj.shownCommand && typeof obj.shownCommand === 'object')
+      )) {
+        return obj;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+/**
+ * 解析 `claude plugin ... --json` 输出：先整段 JSON.parse，失败则逆向逐行提取 JSON 对象，
+ * stdout 无命中且 stderr 非空时对 stderr 兜底解析。
+ */
+export function parsePluginCliJson(stdout, stderr = '') {
+  const fromOut = tryParsePluginJsonStream(stdout);
+  if (fromOut) return fromOut;
+  if (stderr) return tryParsePluginJsonStream(stderr);
+  return null;
+}
+
+/** 检测 CLI 是否在任一阶段拒绝执行未经人工审批的安装命令或脚本（command_source / headersHelper）。 */
+export function isPluginCommandConfirmationRequired(cliJson, rawText = '') {
+  if (cliJson && typeof cliJson === 'object' && !Array.isArray(cliJson)) {
+    if (cliJson.shownCommand && typeof cliJson.shownCommand === 'object') return true;
+    if (/command_source_refused|headers_?helper.*refused/i.test(String(cliJson.failureCode || ''))) return true;
+  }
+  const plain = stripPluginAnsi(rawText || '');
+  return /has not been reviewed yet, so it was not run|pass -y\/--yes to accept the command shown above/i.test(plain);
+}
+
+function sendGitPluginError(res, status, code, message, detail = null) {
+  const safeCode = typeof code === 'string' && code ? code : 'CLI_EXIT_NONZERO';
+  const safeError = sanitizePluginErrorText(message || '插件操作失败', PLUGIN_GIT_ERROR_LIMIT) || '插件操作失败';
+  const body = { code: safeCode, error: safeError };
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    body.detail = sanitizePluginPublicValue(detail);
+  }
+  if (Buffer.byteLength(JSON.stringify(body), 'utf8') > PLUGIN_PUBLIC_RESPONSE_LIMIT) {
+    if (body.detail && typeof body.detail === 'object') {
+      body.detail = sanitizePluginPublicValue({
+        stage: body.detail.stage,
+        code: body.detail.code,
+        retryable: !!body.detail.retryable,
+        timeoutMs: body.detail.timeoutMs,
+        killed: !!body.detail.killed,
+        timedOut: !!body.detail.timedOut,
+        cliExitCode: body.detail.cliExitCode ?? null,
+        signal: body.detail.signal ?? null,
+      });
+    }
+    if (Buffer.byteLength(JSON.stringify(body), 'utf8') > PLUGIN_PUBLIC_RESPONSE_LIMIT) {
+      delete body.detail;
+    }
+  }
+  return res.status(status).json(body);
+}
+
+async function runGitPluginCli(stage, args, { run = runClaude, env }) {
+  try {
+    const out = await run(args, {
+      timeout: PLUGIN_CLI_TIMEOUT_MS,
+      env,
+      killTreeOnTimeout: true,
+      returnBoth: true,
+    });
+    const stdout = typeof out === 'string' ? out : String(out?.stdout ?? '');
+    const stderr = typeof out === 'string' ? '' : String(out?.stderr ?? '');
+    return { ok: true, stdout, stderr };
+  } catch (error) {
+    const stdout = String(error?.stdout ?? '');
+    const stderr = String(error?.stderr ?? '');
+    const cliError = pluginCliError(stage, error);
+    return { ok: false, stdout, stderr, error, cliError };
+  }
+}
+
+function cleanManifestField(value, maxLen) {
+  if (typeof value !== 'string') return '';
+  return stripPluginAnsi(value)
+    .replace(/[\x00-\x1f\x7f\p{Cf}]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+/**
+ * 安全读取指定已注册市场的 `.claude-plugin/marketplace.json` 候选插件列表。
+ * 强制校验 cfg.unsafe、known_marketplaces 自有属性、双 realpath + 跨平台子树边界、1MB 上限与 200 条上限；
+ * 任何异常直接抛出 PluginGitUrlError，绝不回退执行其他列举命令。
+ */
+export async function readMarketplacePluginsSafely(marketplace, { env = process.env, home = homedir() } = {}) {
+  if (!isStrictPluginIdentifier(marketplace)) {
+    throw new PluginGitUrlError('MARKETPLACE_MANIFEST_INVALID', 400, '仓库市场名称不合法');
+  }
+  const cfg = cliConfigDir(env, home);
+  if (cfg.unsafe) {
+    throw new PluginGitUrlError('MARKETPLACE_PATH_UNSAFE', 400, 'CLAUDE_CONFIG_DIR 配置路径不安全，已拒绝读取市场清单');
+  }
+  let known;
+  try {
+    known = JSON.parse(await readFile(join(cfg.dir, 'plugins', 'known_marketplaces.json'), 'utf-8'));
+  } catch {
+    throw new PluginGitUrlError('MARKETPLACE_MANIFEST_INVALID', 400, '无法读取已注册市场记录');
+  }
+  if (!known || typeof known !== 'object' || Array.isArray(known) || !Object.hasOwn(known, marketplace)) {
+    throw new PluginGitUrlError('MARKETPLACE_MANIFEST_INVALID', 400, '未找到对应的已注册市场记录');
+  }
+  const entry = known[marketplace];
+  if (!entry || typeof entry !== 'object' || typeof entry.installLocation !== 'string' || !entry.installLocation) {
+    throw new PluginGitUrlError('MARKETPLACE_MANIFEST_INVALID', 400, '市场记录缺少有效的本地目录路径');
+  }
+
+  const baseDir = join(cfg.dir, 'plugins', 'marketplaces');
+  let realBase;
+  let realInstall;
+  try {
+    realBase = await realpath(baseDir);
+    realInstall = await realpath(entry.installLocation);
+  } catch {
+    throw new PluginGitUrlError('MARKETPLACE_PATH_UNSAFE', 400, '市场目录不存在或路径校验失败');
+  }
+  if (!isStrictlyInsideDir(realBase, realInstall)) {
+    throw new PluginGitUrlError('MARKETPLACE_PATH_UNSAFE', 400, '市场目录越出配置目录边界，已拒绝读取');
+  }
+
+  const manifestPath = join(realInstall, '.claude-plugin', 'marketplace.json');
+  let realManifest;
+  try {
+    realManifest = await realpath(manifestPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new PluginGitUrlError(
+        'MARKETPLACE_MANIFEST_MISSING',
+        400,
+        '该仓库缺少 .claude-plugin/marketplace.json 市场清单，暂不支持裸单插件仓库',
+      );
+    }
+    throw new PluginGitUrlError('MARKETPLACE_PATH_UNSAFE', 400, '市场清单路径校验失败');
+  }
+  if (!isStrictlyInsideDir(realInstall, realManifest)) {
+    throw new PluginGitUrlError('MARKETPLACE_PATH_UNSAFE', 400, '市场清单符号链接越出仓库目录边界，已拒绝读取');
+  }
+
+  let st;
+  try {
+    st = await stat(realManifest);
+  } catch {
+    throw new PluginGitUrlError('MARKETPLACE_MANIFEST_INVALID', 400, '无法访问市场清单文件');
+  }
+  if (!st.isFile() || st.size > MARKETPLACE_MANIFEST_MAX_BYTES) {
+    throw new PluginGitUrlError('MARKETPLACE_MANIFEST_INVALID', 400, '市场清单非普通文件或超过 1MB 大小上限');
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(await readFile(realManifest, 'utf-8'));
+  } catch {
+    throw new PluginGitUrlError('MARKETPLACE_MANIFEST_INVALID', 400, '市场清单 JSON 解析失败');
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) || !Array.isArray(manifest.plugins)) {
+    throw new PluginGitUrlError('MARKETPLACE_MANIFEST_INVALID', 400, '市场清单缺少有效的 plugins 列表');
+  }
+
+  let installedPlugins = null;
+  try {
+    const reg = JSON.parse(await readFile(join(cfg.dir, 'plugins', 'installed_plugins.json'), 'utf-8'));
+    if (reg && typeof reg === 'object' && reg.plugins && typeof reg.plugins === 'object' && !Array.isArray(reg.plugins)) {
+      installedPlugins = reg.plugins;
+    }
+  } catch {}
+
+  const seen = new Set();
+  const plugins = [];
+  for (const raw of manifest.plugins) {
+    if (plugins.length >= MARKETPLACE_PLUGINS_LIMIT) break;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    if (!isStrictPluginIdentifier(raw.name) || seen.has(raw.name)) continue;
+    seen.add(raw.name);
+    const fullId = `${raw.name}@${marketplace}`;
+    const regEntry = installedPlugins && Object.hasOwn(installedPlugins, fullId) ? installedPlugins[fullId] : null;
+    const installed = Array.isArray(regEntry) ? regEntry.length > 0 : Boolean(regEntry);
+    plugins.push({
+      name: raw.name,
+      description: cleanManifestField(raw.description, 300),
+      version: cleanManifestField(raw.version, 64),
+      installed,
+    });
+  }
+  return plugins;
+}
+
+function marketplaceSourceMatchesSpec(source, parsed) {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return false;
+  const srcRef = (typeof source.ref === 'string' && source.ref) ? source.ref : null;
+  if (source.source === 'git' && typeof source.url === 'string') {
+    if (srcRef === parsed.ref && source.url === parsed.normalizedUrl) return true;
+    if (srcRef === null && source.url === parsed.canonicalSpec) return true;
+    try {
+      const norm = normalizePluginGitUrl(source.url);
+      const effectiveRef = srcRef ?? norm.ref;
+      return norm.normalizedUrl === parsed.normalizedUrl && effectiveRef === parsed.ref;
+    } catch {
+      return false;
+    }
+  }
+  if (source.source === 'github' && typeof source.repo === 'string') {
+    if (parsed.protocol !== 'https' || parsed.host !== 'github.com' || parsed.port !== null) return false;
+    if (srcRef !== parsed.ref) return false;
+    const srcRepo = source.repo.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+    const dstRepo = parsed.repoPath.replace(/\.git$/i, '');
+    return srcRepo.toLowerCase() === dstRepo.toLowerCase();
+  }
+  return false;
+}
+
+async function findReusableMarketplaceForSpec(parsed, { env = process.env, home = homedir() } = {}) {
+  const cfg = cliConfigDir(env, home);
+  if (cfg.unsafe) {
+    throw new PluginGitUrlError('MARKETPLACE_PATH_UNSAFE', 400, 'CLAUDE_CONFIG_DIR 配置路径不安全，已拒绝安装');
+  }
+  let known;
+  try {
+    known = JSON.parse(await readFile(join(cfg.dir, 'plugins', 'known_marketplaces.json'), 'utf-8'));
+  } catch {
+    return null;
+  }
+  if (!known || typeof known !== 'object' || Array.isArray(known)) return null;
+  const baseDir = join(cfg.dir, 'plugins', 'marketplaces');
+  for (const mktName of Object.keys(known)) {
+    if (!Object.hasOwn(known, mktName) || !isStrictPluginIdentifier(mktName)) continue;
+    const entry = known[mktName];
+    if (!entry || typeof entry !== 'object') continue;
+    if (!marketplaceSourceMatchesSpec(entry.source, parsed)) continue;
+    if (typeof entry.installLocation !== 'string' || !entry.installLocation) {
+      throw new PluginGitUrlError('MARKETPLACE_PATH_UNSAFE', 400, '已注册市场目录路径异常，已拒绝复用');
+    }
+    let realBase;
+    let realInstall;
+    try {
+      realBase = await realpath(baseDir);
+      realInstall = await realpath(entry.installLocation);
+    } catch {
+      throw new PluginGitUrlError('MARKETPLACE_PATH_UNSAFE', 400, '已注册市场目录路径校验失败，已拒绝复用');
+    }
+    if (!isStrictlyInsideDir(realBase, realInstall)) {
+      throw new PluginGitUrlError('MARKETPLACE_PATH_UNSAFE', 400, '已注册市场目录越出配置目录边界，已拒绝复用');
+    }
+    const manifestPath = join(realInstall, '.claude-plugin', 'marketplace.json');
+    let realManifest;
+    try {
+      realManifest = await realpath(manifestPath);
+    } catch {
+      continue;
+    }
+    if (!isStrictlyInsideDir(realInstall, realManifest)) {
+      throw new PluginGitUrlError('MARKETPLACE_PATH_UNSAFE', 400, '已注册市场清单符号链接越界，已拒绝复用');
+    }
+    return mktName;
+  }
+  return null;
+}
+
+// POST /api/plugins/git/inspect — 纯校验与规范化（零副作用，不启动外部命令、不发起克隆）
+router.post('/plugins/git/inspect', async (req, res) => {
+  try {
+    const parsed = await assertSafePluginGitUrl(req.body?.url);
+    return res.json({
+      ok: true,
+      protocol: parsed.protocol,
+      host: parsed.host,
+      repoPath: parsed.repoPath,
+      normalizedUrl: parsed.normalizedUrl,
+      ref: parsed.ref,
+      canonicalSpec: parsed.canonicalSpec,
+      fakeIpDetected: parsed.fakeIpDetected,
+    });
+  } catch (err) {
+    if (err instanceof PluginGitUrlError) {
+      return sendGitPluginError(res, err.status, err.code, err.message);
+    }
+    return sendGitPluginError(res, 400, 'INVALID_GIT_URL', err?.message || '仓库地址校验失败');
+  }
+});
+
+// POST /api/plugins/install-git — 两步安全 Git URL 直装（强制 confirmedSpec、-- 分隔、禁 -y、双 realpath 门）
+router.post('/plugins/install-git', async (req, res) => {
+  try {
+    // 1. 实时二次规范化与双栈 DNS SSRF 校验
+    const parsed = await assertSafePluginGitUrl(req.body?.url);
+
+    // 2. confirmedSpec 必填且与实时规范化结果逐字一致
+    const confirmedSpec = req.body?.confirmedSpec;
+    if (typeof confirmedSpec !== 'string' || !confirmedSpec || confirmedSpec !== parsed.canonicalSpec) {
+      return sendGitPluginError(
+        res,
+        400,
+        'CONFIRM_MISMATCH',
+        '确认地址与当前规范化仓库地址不一致，请重新核对确认后再安装',
+      );
+    }
+
+    // 3. 可选 pluginName 严格白名单校验
+    const hasPluginName = req.body?.pluginName !== undefined && req.body?.pluginName !== null && req.body?.pluginName !== '';
+    let requestedPluginName = null;
+    if (hasPluginName) {
+      if (typeof req.body.pluginName !== 'string' || !isStrictPluginIdentifier(req.body.pluginName)) {
+        return sendGitPluginError(res, 400, 'INVALID_PLUGIN_NAME', '插件名称不合法');
+      }
+      requestedPluginName = req.body.pluginName;
+    }
+
+    // 4. 构建安全子进程环境：固定 GIT_TERMINAL_PROMPT=0；SSH 绝不注入 HTTP 代理
+    let childEnv;
+    if (parsed.protocol === 'https') {
+      try {
+        childEnv = { ...(await marketplaceProxyEnv()), GIT_TERMINAL_PROMPT: '0' };
+      } catch (err) {
+        const pe = proxyPreflightError(err);
+        return sendGitPluginError(res, 500, pe.details.code, pe.details.message, pe.details);
+      }
+    } else {
+      childEnv = { ...pluginEnvWithoutProxy(), GIT_TERMINAL_PROMPT: '0' };
+    }
+
+    // 5. 多插件二次提交携带 pluginName 时，同源且路径合法的已注册市场跳过重复克隆
+    let marketplace = null;
+    if (requestedPluginName) {
+      marketplace = await findReusableMarketplaceForSpec(parsed);
+    }
+
+    // 6. 执行 `claude plugin marketplace add --json -- <canonicalSpec>`（严禁传 -y）
+    if (!marketplace) {
+      const addRes = await runGitPluginCli(
+        'marketplace-add',
+        ['plugin', 'marketplace', 'add', '--json', '--', parsed.canonicalSpec],
+        { run: runClaude, env: childEnv },
+      );
+      const addJson = parsePluginCliJson(addRes.stdout, addRes.stderr);
+      const addCombined = `${addRes.stdout}\n${addRes.stderr}`;
+      if (!addRes.ok || addJson?.outcome === 'failed') {
+        if (isPluginCommandConfirmationRequired(addJson, addCombined)) {
+          return sendGitPluginError(
+            res,
+            409,
+            'PLUGIN_COMMAND_CONFIRM_REQUIRED',
+            '该仓库市场包含需人工审批的本地命令或脚本，已基于安全策略拦截（请在终端核验后手动安装）',
+          );
+        }
+        const plainAdd = stripPluginAnsi(addCombined);
+        if (addJson?.failureCode === 'manifest_missing'
+          || /manifest_missing|marketplace\.json.*not found|missing.*\.claude-plugin\/marketplace\.json/i.test(plainAdd)) {
+          return sendGitPluginError(
+            res,
+            400,
+            'MARKETPLACE_MANIFEST_MISSING',
+            '该仓库缺少 .claude-plugin/marketplace.json 市场清单，暂不支持裸单插件仓库',
+          );
+        }
+        if (addJson?.failureCode === 'declared'
+          || addJson?.failureCode === 'source_conflict'
+          || addJson?.failureCode === 'marketplace_source_conflict'
+          || /already (?:declared|registered|installed|exists|added) with (?:a )?different|different source|source conflict/i.test(plainAdd)) {
+          return sendGitPluginError(
+            res,
+            409,
+            'MARKETPLACE_SOURCE_CONFLICT',
+            '同名插件市场已以其他仓库地址或分支注册，请先处理冲突后再安装',
+          );
+        }
+        const detail = addRes.cliError?.details || pluginCliError('marketplace-add', addRes.error || new Error(addJson?.message || '添加市场失败')).details;
+        const timedOut = detail?.code === 'CLI_TIMEOUT';
+        return sendGitPluginError(
+          res,
+          timedOut ? 504 : 500,
+          timedOut ? 'CLI_TIMEOUT' : 'CLI_EXIT_NONZERO',
+          addJson?.message || detail?.message || '添加 Git 仓库市场失败',
+          detail,
+        );
+      }
+      const extracted = typeof addJson?.marketplace === 'string' && addJson.marketplace
+        ? addJson.marketplace
+        : (typeof addJson?.name === 'string' ? addJson.name : '');
+      if (!isStrictPluginIdentifier(extracted)) {
+        return sendGitPluginError(res, 400, 'MARKETPLACE_MANIFEST_INVALID', '无法从市场返回结果中识别合法的市场名称');
+      }
+      marketplace = extracted;
+    }
+
+    // 7. 安全读取仓库市场清单（双 realpath + 1MB + 200 条上限，绝不回退执行 list --available）
+    const plugins = await readMarketplacePluginsSafely(marketplace);
+    if (!requestedPluginName && plugins.length === 0) {
+      return sendGitPluginError(res, 400, 'MARKETPLACE_EMPTY', '该仓库市场清单中不包含可安装的合法插件');
+    }
+    if (!requestedPluginName && plugins.length >= 2) {
+      invalidateMcpListCache();
+      return res.json({
+        ok: true,
+        status: 'select_plugin',
+        marketplace,
+        normalizedUrl: parsed.normalizedUrl,
+        ref: parsed.ref,
+        canonicalSpec: parsed.canonicalSpec,
+        fakeIpDetected: parsed.fakeIpDetected,
+        plugins,
+      });
+    }
+
+    const targetName = requestedPluginName || plugins[0].name;
+    if (!isStrictPluginIdentifier(targetName) || !plugins.some((p) => p.name === targetName)) {
+      return sendGitPluginError(res, 404, 'PLUGIN_NOT_FOUND_IN_REPO', `仓库市场「${marketplace}」中未找到插件「${targetName}」`);
+    }
+
+    // 8. 执行 `claude plugin install --json -- <targetName>@<marketplace>`（严禁传 -y/--yes/--accept-command）
+    const fullTarget = `${targetName}@${marketplace}`;
+    const installRes = await runGitPluginCli(
+      'plugin-install',
+      ['plugin', 'install', '--json', '--', fullTarget],
+      { run: runClaude, env: childEnv },
+    );
+    const installJson = parsePluginCliJson(installRes.stdout, installRes.stderr);
+    const installCombined = `${installRes.stdout}\n${installRes.stderr}`;
+    if (!installRes.ok || installJson?.outcome === 'failed') {
+      if (isPluginCommandConfirmationRequired(installJson, installCombined)) {
+        return sendGitPluginError(
+          res,
+          409,
+          'PLUGIN_COMMAND_CONFIRM_REQUIRED',
+          '该插件需在本地执行未经审批的安装命令或脚本，已基于安全策略拦截（请在终端核验后手动安装）',
+        );
+      }
+      const detail = installRes.cliError?.details || pluginCliError('plugin-install', installRes.error || new Error(installJson?.message || '安装插件失败')).details;
+      const timedOut = detail?.code === 'CLI_TIMEOUT';
+      return sendGitPluginError(
+        res,
+        timedOut ? 504 : 500,
+        timedOut ? 'CLI_TIMEOUT' : 'CLI_EXIT_NONZERO',
+        installJson?.message || detail?.message || '安装插件失败',
+        detail,
+      );
+    }
+
+    const reload = await finalizePluginMutation('install-git');
+    return res.json({
+      ok: true,
+      status: 'installed',
+      name: targetName,
+      plugin: fullTarget,
+      marketplace,
+      normalizedUrl: parsed.normalizedUrl,
+      ref: parsed.ref,
+      reload,
+    });
+  } catch (err) {
+    if (err instanceof PluginGitUrlError) {
+      return sendGitPluginError(res, err.status, err.code, err.message);
+    }
+    const detail = err instanceof PluginCliError ? err.details : null;
+    const timedOut = detail?.code === 'CLI_TIMEOUT';
+    return sendGitPluginError(
+      res,
+      timedOut ? 504 : 500,
+      timedOut ? 'CLI_TIMEOUT' : (detail?.code || 'CLI_EXIT_NONZERO'),
+      detail?.message || err?.message || 'Git 仓库插件安装失败',
+      detail,
+    );
+  }
+});
+
+// POST /api/plugins/reload — 手动触发常驻会话安全热重载（可选 { sessionId }）
+router.post('/plugins/reload', async (req, res) => {
+  try {
+    const rawSid = req.body?.sessionId;
+    let targetSid = null;
+    if (rawSid !== undefined && rawSid !== null) {
+      if (typeof rawSid !== 'string' || !isSessionIdShape(rawSid)) {
+        return sendGitPluginError(res, 400, 'INVALID_SESSION_ID', 'sessionId 格式不合法');
+      }
+      targetSid = rawSid;
+    }
+    if (!targetSid) {
+      await invalidatePluginCache();
+    } else {
+      invalidateMcpListCache();
+      invalidateCatalog();
+    }
+    const reload = await reloadLiveSessionsPlugins({ sessionId: targetSid, reason: 'manual' });
+    notifyPluginsChanged({ reason: 'manual', reload });
+    return res.json({ ok: true, reload });
+  } catch (err) {
+    return sendGitPluginError(res, 500, 'PLUGIN_RELOAD_FAILED', err?.message || '热重载插件失败');
   }
 });
 
