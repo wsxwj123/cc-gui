@@ -21,6 +21,15 @@ async function check(name, fn) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const put = (f, s) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, s); };
+// r313:兼容 0600 临时路径文件(版本未知/低版本回退)与内联对象(>=2.1.327 initialize)两种 settings 传参形态。
+function readSettingsObj(o) {
+  if (typeof o?.settings === 'string') {
+    const st = fs.lstatSync(o.settings);
+    assert.equal(st.isFile(), true, `settings 路径必须指向常规文件: ${o.settings}`);
+    return JSON.parse(fs.readFileSync(o.settings, 'utf8'));
+  }
+  return o?.settings;
+}
 
 // ── 夹具:隔离家目录与工作区 ──
 const ROOT = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'r229-unit-'));
@@ -108,8 +117,9 @@ await check('C1 清单进程选项:输入流不产出、不连 MCP、挡钩子�
   assert.equal(o.strictMcpConfig, true);
   assert.equal(o.persistSession, false);
   assert.deepEqual(o.settingSources, ['user', 'project', 'local']);
-  assert.deepEqual(o.settings, { disableAllHooks: true, apiKeyHelper: '', awsAuthRefresh: '', awsCredentialExport: '', otelHeadersHelper: '', cleanupPeriodDays: 30 });
-  assert.deepEqual({ ...PROBE_SETTINGS, cleanupPeriodDays: 30 }, o.settings);
+  const c1Settings = readSettingsObj(o);
+  assert.deepEqual(c1Settings, { disableAllHooks: true, apiKeyHelper: '', awsAuthRefresh: '', awsCredentialExport: '', otelHeadersHelper: '', cleanupPeriodDays: 30 });
+  assert.deepEqual({ ...PROBE_SETTINGS, cleanupPeriodDays: 30 }, c1Settings);
   assert.equal(o.pathToClaudeCodeExecutable, '/fake/claude');
   assert.equal(o.cwd, ws);
   assert.equal(o.env.MARK, 'clean-env');
@@ -151,11 +161,11 @@ await check('C1s 会话记录保留天数:三类读清单的进程都在命令�
     assert.equal(sdk.calls.length, 3, label);
     const [withWs, neutral, tools] = sdk.calls.map((c) => c.options);
     assert.deepEqual([withWs.cwd, neutral.cwd, tools.cwd], [ws, NEUTRAL, ws], label);
-    assert.deepEqual(withWs.settings, { ...PROBE_SETTINGS, cleanupPeriodDays: want }, label);
-    assert.deepEqual(neutral.settings, { ...PROBE_SETTINGS, cleanupPeriodDays: want }, label);
-    assert.deepEqual(tools.settings, { ...PROBE_SETTINGS, allowedMcpServers: [{ serverName: 'srv' }], cleanupPeriodDays: want }, label);
+    assert.deepEqual(readSettingsObj(withWs), { ...PROBE_SETTINGS, cleanupPeriodDays: want }, label);
+    assert.deepEqual(readSettingsObj(neutral), { ...PROBE_SETTINGS, cleanupPeriodDays: want }, label);
+    assert.deepEqual(readSettingsObj(tools), { ...PROBE_SETTINGS, allowedMcpServers: [{ serverName: 'srv' }], cleanupPeriodDays: want }, label);
     for (const o of [withWs, neutral, tools]) {
-      const v = o.settings.cleanupPeriodDays;
+      const v = readSettingsObj(o).cleanupPeriodDays;
       assert.ok(Number.isInteger(v) && v >= 1 && v <= 36500, `${label}:${v}`);
     }
   }
@@ -168,7 +178,38 @@ await check('C1s 会话记录保留天数:三类读清单的进程都在命令�
   await cat.readCommands({ cwd: ws });
   put(path.join(home, '.claude', 'settings.json'), '{"cleanupPeriodDays":9}');
   await cat.readCommands({ cwd: ws, refresh: true });
-  assert.deepEqual(sdk.calls.map((c) => c.options.settings.cleanupPeriodDays), [7, 9]);
+  assert.deepEqual(sdk.calls.map((c) => readSettingsObj(c.options).cleanupPeriodDays), [7, 9]);
+});
+await check('C1d r313 settings 投递分流:ver=null 优先 0600 临时路径文件;ver>=2.1.327 走 initialize;写盘失败兜底 argv', async () => {
+  const wsNull = wsN('c1d-null');
+  const { cat: catNull, sdk: sdkNull } = mk({ getCliVersion: async () => null });
+  await catNull.readCommands({ cwd: wsNull });
+  const optNull = sdkNull.calls[0].options;
+  assert.equal(typeof optNull.settings, 'string', 'ver=null 应优先走 0600 临时路径文件');
+  assert.equal(optNull.settingsDelivery, undefined);
+  if (process.platform !== 'win32') {
+    assert.equal(fs.lstatSync(optNull.settings).mode & 0o777, 0o600, '临时设置文件权限应为 0600');
+  }
+  assert.deepEqual(readSettingsObj(optNull), { ...PROBE_SETTINGS, cleanupPeriodDays: 30 });
+
+  const wsNew = wsN('c1d-new');
+  const sdkNew = makeSdk(() => ({ init: { ...INIT, settings_applied: true } }));
+  const { cat: catNew } = mk({ sdk: sdkNew, getCliVersion: async () => [2, 1, 358] });
+  await catNew.readCommands({ cwd: wsNew });
+  const optNew = sdkNew.calls[0].options;
+  assert.equal(optNew.settingsDelivery, 'initialize');
+  assert.equal(typeof optNew.settings, 'object');
+  assert.deepEqual(optNew.settings, { ...PROBE_SETTINGS, cleanupPeriodDays: 30 });
+
+  const wsFallback = wsN('c1d-fb');
+  const { cat: catFb, sdk: sdkFb } = mk({
+    getCliVersion: async () => null,
+    neutralDir: () => { throw new Error('unwritable'); },
+  });
+  await catFb.readCommands({ cwd: wsFallback });
+  const optFb = sdkFb.calls[0].options;
+  assert.equal(optFb.settingsDelivery, 'argv');
+  assert.equal(typeof optFb.settings, 'object');
 });
 await check('C1b 输入流一条消息都不推(关闭前 next() 一直挂着,关闭后结束且不带值)', async () => {
   const sdk = makeSdk(() => ({ init: 'hang' }));
@@ -440,9 +481,10 @@ await check('T1 工具清单进程:不设空 MCP 与 strictMcpConfig,只放行�
   const o = sdk.calls[0].options;
   assert.equal('mcpServers' in o, false);
   assert.equal('strictMcpConfig' in o, false);
-  assert.deepEqual(o.settings.allowedMcpServers, [{ serverName: 'srv' }]);
-  assert.equal(o.settings.disableAllHooks, true);
-  assert.equal(o.settings.apiKeyHelper, '');
+  const t1Settings = readSettingsObj(o);
+  assert.deepEqual(t1Settings.allowedMcpServers, [{ serverName: 'srv' }]);
+  assert.equal(t1Settings.disableAllHooks, true);
+  assert.equal(t1Settings.apiKeyHelper, '');
   assert.equal(o.persistSession, false);
   assert.deepEqual([r.status, r.scope, r.native.origin], ['connected', 'user', 'probe']);
   assert.deepEqual(r.tools, [{ name: 'ping', readOnly: true }, { name: 'wipe', destructive: true }, { name: 'echo' }]);
@@ -455,8 +497,9 @@ await check('T1b r249b 工具清单进程带工作区 .mcp.json 拦截名单;名
   const ws = wsN('t1b');
   await cat.readMcpTools({ cwd: ws, name: 'srv' });
   assert.deepEqual(seen, [ws], '按工具清单进程的工作目录取名单');
-  assert.deepEqual(sdk.calls[0].options.settings.disabledMcpjsonServers, ['b', 'my.srv x']);
-  assert.deepEqual(sdk.calls[0].options.settings.allowedMcpServers, [{ serverName: 'srv' }]);
+  const t1bSettings = readSettingsObj(sdk.calls[0].options);
+  assert.deepEqual(t1bSettings.disabledMcpjsonServers, ['b', 'my.srv x']);
+  assert.deepEqual(t1bSettings.allowedMcpServers, [{ serverName: 'srv' }]);
   const sdk2 = makeSdk(() => ({ status: () => [connected('srv')] }));
   const { cat: cat2 } = mk({ sdk: sdk2, mcpjsonLaunch: async () => ({ off: [], noMcp: true }) });
   const ws2 = wsN('t1b-none');
@@ -509,7 +552,11 @@ await check('T5 第 9 行:服务器不在结果里 → MCP_NOT_FOUND(404)', asyn
   assert.deepEqual([e.code, e.status], ['MCP_NOT_FOUND', 404]);
 });
 await check('T6 failed / needs-auth:tools=null、error 为原文;原文为空时 failed 仍给非空 error', async () => {
-  const sdk = makeSdk((rec) => ({ status: () => [{ name: rec.options.settings.allowedMcpServers[0].serverName === 'dead' ? 'dead' : 'na', status: rec.options.settings.allowedMcpServers[0].serverName === 'dead' ? 'failed' : 'needs-auth', error: rec.options.settings.allowedMcpServers[0].serverName === 'dead' ? `ENOENT: posix_spawn '/nonexistent'${String.fromCharCode(0x202e)}` : '' }] }));
+  const sdk = makeSdk((rec) => {
+    const s = readSettingsObj(rec.options);
+    const isDead = s.allowedMcpServers[0].serverName === 'dead';
+    return { status: () => [{ name: isDead ? 'dead' : 'na', status: isDead ? 'failed' : 'needs-auth', error: isDead ? `ENOENT: posix_spawn '/nonexistent'${String.fromCharCode(0x202e)}` : '' }] };
+  });
   const { cat } = mk({ sdk });
   const ws = wsN('t6');
   const r = await cat.readMcpTools({ cwd: ws, name: 'dead' });

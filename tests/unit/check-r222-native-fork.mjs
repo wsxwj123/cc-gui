@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path';
 import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const PINNED_SDK_VERSION = '0.3.318';
+const PINNED_SDK_VERSION = '0.3.358';
 const SELF = fileURLToPath(import.meta.url);
 const ROOT = join(dirname(SELF), '..', '..');
 

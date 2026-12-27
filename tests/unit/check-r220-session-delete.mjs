@@ -182,8 +182,8 @@ try {
     let pkgDir = dirname(fileURLToPath(import.meta.resolve('@anthropic-ai/claude-agent-sdk')));
     while (!existsSync(join(pkgDir, 'package.json')) && dirname(pkgDir) !== pkgDir) pkgDir = dirname(pkgDir);
     const pkg = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'));
-    eq([pkg.name, pkg.version], ['@anthropic-ai/claude-agent-sdk', '0.3.318'],
-      'U5 已装开发包版本是 0.3.318;版本变了先人工复核 deleteSession 的删法(删哪些对象、按什么找目录),再改这里');
+    eq([pkg.name, pkg.version], ['@anthropic-ai/claude-agent-sdk', '0.3.358'],
+      'U5 已装开发包版本是 0.3.358;版本变了先人工复核 deleteSession 的删法(删哪些对象、按什么找目录),再改这里');
     const wsRoute = join(TMP, 'ws-route'); const wsSdk = join(TMP, 'ws-sdk');
     mkdirSync(wsRoute); mkdirSync(wsSdk);
     const hRoute = projectDirNameOf(realpathSync(wsRoute));

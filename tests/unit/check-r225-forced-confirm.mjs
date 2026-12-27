@@ -116,7 +116,10 @@ await check('rejudgePendingForMode:逐步确认 / 规划 / 自动照旧用 autoD
 await check('切档接口改走 rejudgePendingForMode(源码锚,恰好一处)', async () => {
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(join(root, 'server/routes/chat.js'), 'utf8');
-  assert.equal((src.match(/resolvePendingForSession\(sessionId, \(r\) => rejudgePendingForMode\(mode, r, \{ thirdParty: tpForRejudge \}\)\);/g) || []).length, 1);
+  assert.equal(
+    (src.match(/resolvePendingForSession\(\s*sessionId,\s*\(r\) => rejudgePendingForMode\(resolvedMode, r, \{ thirdParty: tpForRejudge \}\),\s*delivered > 0 \? \{ allowedProcIds: survivingProcIds \} : undefined,\s*\);/g) || []).length,
+    1,
+  );
 });
 await check('接受编辑:工作区外写文件(命令行只给 decisionReasonType=workingDir、不给 blockedPath)按文件路径弹工作区外卡;授权此目录 → addDirectories@session;相对路径不派生(r241 起所有档位都派生)', async () => {
   const slot = mkSlot('acceptEdits');

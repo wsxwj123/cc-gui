@@ -98,8 +98,8 @@ const count = (re) => (chatSrc.match(re) || []).length;
 assert.equal(count(/res\.status\(409\)\.json\(\{\s*ok: false, attempted, delivered: 0, failed,/g), 1,
   '全拒必须回 409(前端据此回滚档位),且恰好一处');
 assert.equal(count(/error: failed\[0\]\?\.error/g), 1, '409 必须带 CLI 错误原文(failed[0].error),恰好一处');
-assert.equal(count(/res\.json\(\{ ok: true, attempted, delivered, failed \}\)/g), 1,
-  '部分成功回 200 并带 failed 明细,恰好一处');
+assert.equal(count(/res\.json\(\{ ok: true, attempted, delivered, failed(?:,\s*effectiveMode:[^,}]+,\s*adjusted:[^}]+)? \}\)/g), 1,
+  '部分成功回 200 并带 failed 明细(可含 effectiveMode/adjusted),恰好一处');
 assert.ok(!/await slot\.query\.setPermissionMode\(sdkMode\);[\s\S]{0,200}\} catch \{\}/.test(chatSrc),
   '切档不得再有吞异常的空 catch');
 assert.ok(/if \(delivered > 0 \|\| attempted === 0\) \{\s*\n\s*try \{\s*\n\s*resolvePendingForSession/.test(chatSrc),

@@ -13,7 +13,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { resolveClaude, claudeExecSpec } from '../utils/claude-resolver.js';
+import { resolveClaude, claudeExecSpec, parseCliVersion, versionAtLeast as versionAtLeastTuple } from '../utils/claude-resolver.js';
 import { cleanChildEnv } from '../utils/child-env.js';
 import { registeredCwdOnDisk, isWindowsNetworkPath, checkWorkspacePath, isPathInsideWith, stripWin32LongPrefix } from '../utils/safe-path.js';
 import { ownEmptyDir } from '../utils/own-empty-dir.js';
@@ -58,15 +58,10 @@ export function claudeConfigPath(env = process.env, home = os.homedir()) {
 }
 const recordPath = () => path.join(os.homedir(), '.claude-gui', 'workspace-trust.json');
 
-/** 「2.1.341 (Claude Code)」→ [2,1,341];认不出 null。 */
-export function parseCliVersion(out) {
-  const m = /(\d+)\.(\d+)\.(\d+)/.exec(String(out || ''));
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
-}
+/** 「2.1.341 (Claude Code)」→ [2,1,341];认不出 null(复用 claude-resolver.js 唯一实现)。 */
+export { parseCliVersion };
 export function versionAtLeast(v, min = TRUST_MIN_CLI) {
-  if (!Array.isArray(v)) return false;
-  for (let i = 0; i < 3; i += 1) { if (v[i] !== min[i]) return v[i] > min[i]; }
-  return true;
+  return versionAtLeastTuple(v, min);
 }
 
 // ── 运行期状态 ───────────────────────────────────────────────────────────────────────────────
