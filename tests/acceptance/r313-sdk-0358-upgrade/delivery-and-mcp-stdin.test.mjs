@@ -5,7 +5,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { createIsolatedServer as _createIsolatedServer, sleep, uniq, waitFor } from './helpers/harness.mjs';
+import {
+  WIN_SDK_FAKE_CLI_SKIP,
+  createIsolatedServer as _createIsolatedServer,
+  sleep,
+  uniq,
+  waitFor,
+} from './helpers/harness.mjs';
 
 const createIsolatedServer = (tag, opts = {}) => _createIsolatedServer(tag, { portRange: [6711, 6719], ...opts });
 
@@ -33,7 +39,7 @@ async function enableFakeComputerUse(inst) {
   }
 }
 
-test('T01 [正常主路径·行为2] 2.1.358 CLI + 第三方压缩窗口动态设置层：argv 无 --settings、临时目录无设置文件、改经 stdin initialize 投递且互斥', async () => {
+test('T01 [正常主路径·行为2] 2.1.358 CLI + 第三方压缩窗口动态设置层：argv 无 --settings、临时目录无设置文件、改经 stdin initialize 投递且互斥', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t01', {
     cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'standard' },
   });
@@ -90,25 +96,44 @@ test('T01 [正常主路径·行为2] 2.1.358 CLI + 第三方压缩窗口动态�
   }
 });
 
-test('T02 [错误路径·行为1] 2.1.358 CLI + 电脑操控外部 stdio MCP：argv 无 --mcp-config 与访问令牌；未确认即失败闭合返回 500 CHAT_START_FAILED 并中止子进程', async () => {
+test('T02 [错误路径·行为1] 2.1.358 CLI + 电脑操控外部 stdio MCP：argv 无 --mcp-config 与访问令牌；未确认即失败闭合返回 500 CHAT_START_FAILED 并中止子进程', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t02', {
-    cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'no_mcp_ack' },
+    cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'no_mcp_ack', keepAliveOnInitFail: true },
     withFakeDriver: true,
   });
   try {
     await inst.trustWorkspaceViaApi(inst.ws);
     await enableFakeComputerUse(inst);
     const sid = crypto.randomUUID();
+    const startedAt = Date.now();
     const res = await inst.api('POST', '/api/chat', {
       sessionId: sid,
       cwd: inst.ws,
       prompt: 'T02 cu mcp fail-closed check',
       permissionMode: 'default',
     });
+    const elapsedMs = Date.now() - startedAt;
 
     assert.equal(res.status, 500, `CLI 未确认外部 MCP 时必须失败闭合返回 500，实际: ${res.status} ${res.text}`);
     assert.equal(res.body?.ok, false);
     assert.equal(res.body?.code, 'CHAT_START_FAILED', `错误码应为 CHAT_START_FAILED，实际: ${res.text}`);
+    assert.ok(elapsedMs < 4_000, `未确认外部 MCP 应在 4000ms 内快速失败闭合（远小于 15s 启动超时），实际耗时 ${elapsedMs}ms: ${res.text}`);
+    const errMsg = String(res.body?.error || '');
+    assert.match(
+      errMsg,
+      /(?:未确认|did not confirm)[\s\S]*(?:MCP|mcp_servers|电脑操控)|受控\s*MCP|外部\s*MCP/i,
+      `body.error 应包含外部 MCP 安全校验失败原因关键词，实际: ${res.text}`,
+    );
+    assert.equal(
+      errMsg.includes('进程在初始化完成前已退出'),
+      false,
+      `body.error 不得落回通用的「进程在初始化完成前已退出」，实际: ${res.text}`,
+    );
+    assert.equal(
+      /超时|timed?\s*out/i.test(errMsg),
+      false,
+      `body.error 不得落回通用启动超时，实际: ${res.text}`,
+    );
 
     const logs = inst.readCliLogs();
     const sessionStart = logs.find((r) => r.kind === 'session_start' && r.sid === sid);
@@ -122,16 +147,16 @@ test('T02 [错误路径·行为1] 2.1.358 CLI + 电脑操控外部 stdio MCP：a
     const initStr = JSON.stringify(initStdin.request || {});
     assert.match(initStr, /ccgui-computer-use|ccgui-cu-access/, `stdin initialize 应投递受控外部 MCP 配置: ${initStr.slice(0, 600)}`);
 
-    const exited = await waitFor(() => (!isProcessAlive(sessionStart.pid) ? true : null), 6_000, 100);
-    assert.equal(exited, true, `未确认外部 MCP 的 CLI 子进程(${sessionStart.pid})应立即被中止退出`);
+    const exited = await waitFor(() => (!isProcessAlive(sessionStart.pid) ? true : null), 3_000, 50);
+    assert.equal(exited, true, `忽略 stdin EOF 保活的假 CLI 子进程(${sessionStart.pid})应在收到 500 后短时间内被服务端主动中止退出`);
   } finally {
     await inst.stop();
   }
 });
 
-test('T03 [错误路径·行为2] 2.1.358 CLI + .mcp.json 禁用名单安全设置层：argv 无 --settings、无临时文件；未确认即失败闭合返回 500 CHAT_START_FAILED 并中止子进程', async () => {
+test('T03 [错误路径·行为2] 2.1.358 CLI + .mcp.json 禁用名单安全设置层：argv 无 --settings、无临时文件；未确认即失败闭合返回 500 CHAT_START_FAILED 并中止子进程', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t03', {
-    cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'no_settings_ack' },
+    cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'no_settings_ack', keepAliveOnInitFail: true },
   });
   try {
     // 写入未批准的 .mcp.json 服务器以触发禁用名单安全设置层
@@ -143,16 +168,35 @@ test('T03 [错误路径·行为2] 2.1.358 CLI + .mcp.json 禁用名单安全设�
 
     const beforeTmpFiles = new Set(fs.readdirSync(inst.tmpDir));
     const sid = crypto.randomUUID();
+    const startedAt = Date.now();
     const res = await inst.api('POST', '/api/chat', {
       sessionId: sid,
       cwd: inst.ws,
       prompt: 'T03 mcpjson disable list fail-closed',
       permissionMode: 'default',
     });
+    const elapsedMs = Date.now() - startedAt;
 
     assert.equal(res.status, 500, `CLI 未确认安全设置层时必须失败闭合返回 500，实际: ${res.status} ${res.text}`);
     assert.equal(res.body?.ok, false);
     assert.equal(res.body?.code, 'CHAT_START_FAILED', `错误码应为 CHAT_START_FAILED，实际: ${res.text}`);
+    assert.ok(elapsedMs < 4_000, `未确认安全设置层应在 4000ms 内快速失败闭合（远小于 15s 启动超时），实际耗时 ${elapsedMs}ms: ${res.text}`);
+    const errMsg = String(res.body?.error || '');
+    assert.match(
+      errMsg,
+      /(?:未确认|did not confirm)[\s\S]*(?:设置|settings)|安全设置|设置层|settings_applied/i,
+      `body.error 应包含安全设置层校验失败原因关键词，实际: ${res.text}`,
+    );
+    assert.equal(
+      errMsg.includes('进程在初始化完成前已退出'),
+      false,
+      `body.error 不得落回通用的「进程在初始化完成前已退出」，实际: ${res.text}`,
+    );
+    assert.equal(
+      /超时|timed?\s*out/i.test(errMsg),
+      false,
+      `body.error 不得落回通用启动超时，实际: ${res.text}`,
+    );
 
     const logs = inst.readCliLogs();
     const sessionStart = logs.find((r) => r.kind === 'session_start' && r.sid === sid);
@@ -166,14 +210,14 @@ test('T03 [错误路径·行为2] 2.1.358 CLI + .mcp.json 禁用名单安全设�
     assert.ok(initStdin, '应通过 stdin 发送 initialize 握手');
     assert.match(JSON.stringify(initStdin.request || {}), /r313-blocked-proj-mcp/, 'stdin initialize 应携带 .mcp.json 禁用名单');
 
-    const exited = await waitFor(() => (!isProcessAlive(sessionStart.pid) ? true : null), 6_000, 100);
-    assert.equal(exited, true, `未确认安全设置层的 CLI 子进程(${sessionStart.pid})应被中止退出`);
+    const exited = await waitFor(() => (!isProcessAlive(sessionStart.pid) ? true : null), 3_000, 50);
+    assert.equal(exited, true, `忽略 stdin EOF 保活的假 CLI 子进程(${sessionStart.pid})应在收到 500 后短时间内被服务端主动中止退出`);
   } finally {
     await inst.stop();
   }
 });
 
-test('T04 [兼容回退与错误路径·行为3/4] 低版本 CLI(<2.1.326) 自动回退命令行/临时文件启动成功；临时目录不可写时安全策略失败闭合返回 500 且不启动 CLI', async () => {
+test('T04 [兼容回退与错误路径·行为3/4] 低版本 CLI(<2.1.326) 自动回退命令行/临时文件启动成功；临时目录不可写时安全策略失败闭合返回 500 且不启动 CLI', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t04', {
     cliConfig: { version: '2.1.320 (Claude Code)', initMode: 'standard' },
     withFakeDriver: true,
@@ -283,7 +327,7 @@ test('T04 [兼容回退与错误路径·行为3/4] 低版本 CLI(<2.1.326) 自�
   }
 });
 
-test('T05 [反向用例·行为5] 2.1.358 CLI 原生目录探测 GET /api/slash-commands：正常返回且 argv 无 --settings、stderr 无废弃警告', async () => {
+test('T05 [反向用例·行为5] 2.1.358 CLI 原生目录探测 GET /api/slash-commands：正常返回且 argv 无 --settings、stderr 无废弃警告', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t05', {
     cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'standard' },
   });
@@ -308,6 +352,7 @@ test('T05 [反向用例·行为5] 2.1.358 CLI 原生目录探测 GET /api/slash-
 
 test('T06 [正常主路径与冲突·行为6/7] 2.1.358 CLI POST/PUT /api/mcp 走 add-json - + stdin、argv 零密钥、非法头 warning 不泄值、同名 409', async () => {
   const inst = await createIsolatedServer('t06', {
+    mcpOnly: true,
     cliConfig: { version: '2.1.358 (Claude Code)', supportAddJsonStdin: true },
   });
   try {
@@ -409,6 +454,7 @@ test('T07 [边界与往返·行为8] MCP disable/enable 往返（含带空格参
     env: { ROUNDTRIP_SECRET: 'rt-secret-1122' },
   };
   const inst = await createIsolatedServer('t07', {
+    mcpOnly: true,
     cliConfig: { version: '2.1.358 (Claude Code)', supportAddJsonStdin: true },
     initialClaudeJson: {
       hasCompletedOnboarding: true,
@@ -499,6 +545,7 @@ test('T07 [边界与往返·行为8] MCP disable/enable 往返（含带空格参
 
 test('T08 [安全边界与回退脱敏·行为7/8/9] 非法名称/作用域 400 零执行；旧 CLI 自动回退 200；CLI 失败 500 脱敏 [REDACTED] 且保留禁用条目', async () => {
   const inst = await createIsolatedServer('t08', {
+    mcpOnly: true,
     cliConfig: { version: '2.1.320 (Claude Code)', supportAddJsonStdin: false },
   });
   try {

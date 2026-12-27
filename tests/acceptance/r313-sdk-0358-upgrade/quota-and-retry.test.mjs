@@ -3,11 +3,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { createIsolatedServer as _createIsolatedServer } from './helpers/harness.mjs';
+import {
+  WIN_SDK_FAKE_CLI_SKIP,
+  createIsolatedServer as _createIsolatedServer,
+} from './helpers/harness.mjs';
 
 const createIsolatedServer = (tag, opts = {}) => _createIsolatedServer(tag, { portRange: [6730, 6739], ...opts });
 
-test('T16 [正常主路径与边界钳位·行为16] GET /api/subscription-usage 返回 1 位小数 percentPrecise、保留整数 percent 分档基线并钳位 [0, 100]', async () => {
+test('T16 [正常主路径与边界钳位·行为16] GET /api/subscription-usage 返回 1 位小数 percentPrecise、保留整数 percent 分档基线并钳位 [0, 100]', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   // 组 1：89.84 → 89.8 (整数 90)，99.8 → 99.8 (整数 100)，12.44 → 12.4 (整数 12)
   const inst1 = await createIsolatedServer('t16a', {
     cliConfig: {
@@ -63,7 +66,7 @@ test('T16 [正常主路径与边界钳位·行为16] GET /api/subscription-usage
   }
 });
 
-test('T17 [边界与错误契约·行为17] utilization_precise 缺失/null/非法返回 null；基础 utilization 为 null 整段为 null；全缺失返回 CLI_RESPONSE_INVALID', async () => {
+test('T17 [边界与错误契约·行为17] utilization_precise 缺失/null/非法返回 null；基础 utilization 为 null 整段为 null；全缺失返回 CLI_RESPONSE_INVALID', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   // 1) utilization_precise 缺失 / null / 非法字符串 → percentPrecise 均为 null
   const inst1 = await createIsolatedServer('t17a', {
     cliConfig: {
@@ -145,7 +148,7 @@ test('T17 [边界与错误契约·行为17] utilization_precise 缺失/null/非�
   }
 });
 
-test('T18 [正常主路径与恢复·行为18] api_retry 携带未来 usage_limit.resets_at 延长看门狗并保留常规宽限；正文输出后立即恢复常规静默超时', async () => {
+test('T18 [正常主路径与恢复·行为18] api_retry 携带未来 usage_limit.resets_at 延长看门狗并保留常规宽限；正文输出后立即恢复常规静默超时', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t18', {
     extraEnv: { CGUI_STALL_MS: '2000' },
   });
@@ -217,7 +220,7 @@ test('T18 [正常主路径与恢复·行为18] api_retry 携带未来 usage_limi
   }
 });
 
-test('T19 [异常边界与保护上限·行为19] api_retry 携带过期 resets_at/缺重试次数/超长特殊字符类型及超 6h 未来重置时刻：服务端零崩溃且看门狗安全', async () => {
+test('T19 [异常边界与保护上限·行为19] api_retry 携带过期 resets_at/缺重试次数/超长特殊字符类型及超 6h 未来重置时刻：服务端零崩溃且看门狗安全', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t19', {
     extraEnv: { CGUI_STALL_MS: '2000' },
   });

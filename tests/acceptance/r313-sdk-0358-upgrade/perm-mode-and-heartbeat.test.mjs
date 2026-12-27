@@ -5,7 +5,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { createIsolatedServer as _createIsolatedServer, sleep, uniq, waitFor } from './helpers/harness.mjs';
+import {
+  WIN_SDK_FAKE_CLI_SKIP,
+  createIsolatedServer as _createIsolatedServer,
+  sleep,
+  uniq,
+  waitFor,
+} from './helpers/harness.mjs';
 
 const createIsolatedServer = (tag, opts = {}) => _createIsolatedServer(tag, { portRange: [6720, 6729], ...opts });
 
@@ -13,7 +19,7 @@ const isProcessAlive = (pid) => {
   try { process.kill(Number(pid), 0); return true; } catch (e) { return !(e && e.code === 'ESRCH'); }
 };
 
-test('T09 [正常主路径·行为10] 单进程切档回执偏移：返回 effectiveMode+adjusted、SSE 推 mode_mismatch、挂起卡按实际档重裁、闲置切档 attempted=0', async () => {
+test('T09 [正常主路径·行为10] 单进程切档回执偏移：返回 effectiveMode+adjusted、SSE 推 mode_mismatch、挂起卡按实际档重裁、闲置切档 attempted=0', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t09');
   const ws = await inst.openWs();
   const holdRelease = 't09-release';
@@ -90,7 +96,7 @@ test('T09 [正常主路径·行为10] 单进程切档回执偏移：返回 effec
   }
 });
 
-test('T10 [并发与多槽位最严收敛·行为11] 同一会话双活跃进程回执分歧（宽 vs 严 / 合法 vs 未知）：取最严合法档、中止其余槽位并先清其挂起卡、仅存活槽位重裁', async () => {
+test('T10 [并发与多槽位最严收敛·行为11] 同一会话双活跃进程回执分歧（宽 vs 严 / 合法 vs 未知）：取最严合法档、中止其余槽位并先清其挂起卡、仅存活槽位重裁', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t10');
   const ws = await inst.openWs();
   const relA1 = 't10-rel-a1';
@@ -295,7 +301,7 @@ test('T10 [并发与多槽位最严收敛·行为11] 同一会话双活跃进程
   }
 });
 
-test('T11 [错误路径与边界·行为12] 缺参/非法 mode 400、第三方未开 auto 409、CLI 回执空串 "" 或未知模式 → 409 中止进程且绝不放行挂起卡', async () => {
+test('T11 [错误路径与边界·行为12] 缺参/非法 mode 400、第三方未开 auto 409、CLI 回执空串 "" 或未知模式 → 409 中止进程且绝不放行挂起卡', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t11');
   const ws = await inst.openWs();
   const rel = 't11-rel';
@@ -377,7 +383,7 @@ test('T11 [错误路径与边界·行为12] 缺参/非法 mode 400、第三方�
   }
 });
 
-test('T12 [向后兼容与回归·行为12] 旧版 CLI 回执缺省/{mode:null} 兼容返回 200 adjusted:false；明确拒切返回 409 不中止进程且后续可用', async () => {
+test('T12 [向后兼容与回归·行为12] 旧版 CLI 回执缺省/{mode:null} 兼容返回 200 adjusted:false；明确拒切返回 409 不中止进程且后续可用', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t12', {
     cliConfig: { version: '2.1.320 (Claude Code)' },
   });
@@ -436,7 +442,7 @@ test('T12 [向后兼容与回归·行为12] 旧版 CLI 回执缺省/{mode:null} 
   }
 });
 
-test('T13 [复用热切与冷启回退·行为13] 复用空闲进程热切偏移返回 effectivePermissionMode + mode_mismatch；热切未知模式自动放弃复用转全新冷启', async () => {
+test('T13 [复用热切与冷启回退·行为13] 复用空闲进程热切偏移返回 effectivePermissionMode + mode_mismatch；热切未知模式自动放弃复用转全新冷启', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t13');
   try {
     const sid = crypto.randomUUID();
@@ -515,7 +521,7 @@ test('T13 [复用热切与冷启回退·行为13] 复用空闲进程热切偏移
   }
 });
 
-test('T14 [正常主路径·行为14] 活跃会话长 Hook 心跳喂狗：总耗时超过 CGUI_STALL_MS 不触发 stall_notice、在线 SSE 实时收到心跳并正常收尾', async () => {
+test('T14 [正常主路径·行为14] 活跃会话长 Hook 心跳喂狗：总耗时超过 CGUI_STALL_MS 不触发 stall_notice、在线 SSE 实时收到心跳并正常收尾', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t14', {
     extraEnv: { CGUI_STALL_MS: '2500' },
   });
@@ -567,7 +573,7 @@ test('T14 [正常主路径·行为14] 活跃会话长 Hook 心跳喂狗：总耗
   }
 });
 
-test('T15 [序号隔离与反向生命周期·行为15] 心跳帧无 SSE id/JSON seq、重连 afterSeq 严格连续无跳号且不回放心跳；收尾去抖窗与空闲期丢弃心跳', async () => {
+test('T15 [序号隔离与反向生命周期·行为15] 心跳帧无 SSE id/JSON seq、重连 afterSeq 严格连续无跳号且不回放心跳；收尾去抖窗与空闲期丢弃心跳', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t15');
   const goHb = 't15-go-hb';
   const goAfter = 't15-go-after';

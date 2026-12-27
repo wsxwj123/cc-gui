@@ -17,6 +17,10 @@ export const WORKTREE = path.resolve(__dirname, '..', '..', '..', '..');
 export const SERVER_ENTRY = path.join(WORKTREE, 'server', 'index.js');
 const CU_PRELOAD = path.join(WORKTREE, 'tests', 'unit', 'q8-helpers', 'cu-preload.mjs');
 
+export const WIN_SDK_FAKE_CLI_SKIP = process.platform === 'win32'
+  ? 'Windows SDK spawn 仅接受原生 .exe，假 CLI 聊天/探测验收仅在 POSIX 运行（Windows 由 T06–T08、跨平台单测及真机清单覆盖）'
+  : false;
+
 const RESERVED_PORTS = new Set([6677, 6689, 6710, 8788, 8789, 8798, 8799]);
 const MIN_PORT = 6711;
 const MAX_PORT = 6739;
@@ -574,6 +578,9 @@ function resolvePermSwitchRule(req) {
   return c.permSwitch || null;
 }
 
+let keepAliveOnClose = false;
+let keepAliveTimer = null;
+
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {
   if (!line.trim()) return;
@@ -593,6 +600,10 @@ rl.on('line', (line) => {
     const c = cfg();
     if (req.subtype === 'initialize') {
       if (c.initMode === 'empty') {
+        if (c.keepAliveOnInitFail) {
+          keepAliveOnClose = true;
+          if (!keepAliveTimer) keepAliveTimer = setTimeout(() => process.exit(0), 30_000);
+        }
         out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
         return;
       }
@@ -605,12 +616,27 @@ rl.on('line', (line) => {
         || argv.includes('--await-initialize')
         || /\bmcp[_-]?servers\b/i.test(initFieldsArg)
       );
+      const unackedSettings = hasSettings && c.initMode === 'no_settings_ack';
+      const unackedMcp = hasMcpServers && c.initMode === 'no_mcp_ack';
       const initResp = { commands: [], output_style: 'default', available_output_styles: ['default'] };
-      if (hasSettings && c.initMode !== 'no_settings_ack') {
-        initResp.settings_applied = true;
+      if (hasSettings) {
+        if (unackedSettings) {
+          if (c.keepAliveOnInitFail) initResp.settings_applied = false;
+        } else {
+          initResp.settings_applied = true;
+        }
       }
-      if (hasMcpServers && c.initMode !== 'no_mcp_ack') {
-        initResp.mcp_servers_applied = true;
+      if (hasMcpServers) {
+        if (unackedMcp) {
+          if (c.keepAliveOnInitFail) initResp.mcp_servers_applied = false;
+        } else {
+          initResp.mcp_servers_applied = true;
+        }
+      }
+      if (c.keepAliveOnInitFail && (unackedSettings || unackedMcp)) {
+        // 故意忽略 stdin EOF 并用定时器保活（30s 兜底防孤儿），验证服务端主动信号中止而非依赖 stdin 关闭
+        keepAliveOnClose = true;
+        if (!keepAliveTimer) keepAliveTimer = setTimeout(() => process.exit(0), 30_000);
       }
       out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: initResp } });
       return;
@@ -670,7 +696,10 @@ rl.on('line', (line) => {
     void pump();
   }
 });
-rl.on('close', () => process.exit(0));
+rl.on('close', () => {
+  if (keepAliveOnClose) return;
+  process.exit(0);
+});
 `;
 }
 
@@ -732,7 +761,14 @@ export async function createIsolatedServer(tag, {
   initialClaudeJson = null,
   initialSettings = null,
   portRange = [MIN_PORT, MAX_PORT],
+  mcpOnly = false,
 } = {}) {
+  if (process.platform === 'win32' && mcpOnly !== true) {
+    throw new Error(
+      'Windows 下 SDK 聊天/探测主路径仅接受原生 .exe，禁止以 .cmd 假 CLI 写入 claude-bin.json 以防穿透真实捆绑 CLI；'
+      + '仅 MCP 子命令验收可传 { mcpOnly: true }，其余用例须标注 { skip: WIN_SDK_FAKE_CLI_SKIP }',
+    );
+  }
   // macOS 下 Unix domain socket sun_path 上限约 103 字节，开启假 cua-driver 时使用较短的 /tmp 基准目录
   const tmpBase = withFakeDriver && process.platform === 'darwin' ? '/tmp' : os.tmpdir();
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(tmpBase, `r313-${tag}-`)));
