@@ -246,6 +246,7 @@ export function buildAutomationSubmitPayload(formValues, { enabled = false, conf
     runAt: formValues.scheduleType === 'once' ? zonedWallTimeToIso(formValues.runAtLocal, timezone) : null,
     timezone,
     permissionMode: formValues.permissionMode,
+    denyInsteadOfPrompting: Boolean(formValues.denyInsteadOfPrompting),
     sessionMode: formValues.sessionMode,
     executionEnv: formValues.executionEnv,
     worktreeBaseRef: formValues.executionEnv === 'worktree' && String(formValues.worktreeBaseRef || '').trim()
@@ -327,6 +328,7 @@ function buildInitialForm(task, defaultCwd) {
       runAtLocal: formatDateTimeInTimeZone(null, defaultTz),
       timezone: defaultTz,
       permissionMode: 'default',
+      denyInsteadOfPrompting: true,
       sessionMode: 'new',
       executionEnv: 'local',
       worktreeBaseRef: '',
@@ -348,6 +350,7 @@ function buildInitialForm(task, defaultCwd) {
     runAtLocal: formatDateTimeInTimeZone(task.runAt, taskTz),
     timezone: taskTz,
     permissionMode: task.permissionMode || 'default',
+    denyInsteadOfPrompting: task.denyInsteadOfPrompting !== false,
     sessionMode: task.sessionMode || 'new',
     executionEnv: task.executionEnv || 'local',
     worktreeBaseRef: task.worktreeBaseRef || '',
@@ -1136,6 +1139,24 @@ export function AutomationsPanel({ onOpenSession = null }) {
                   <span>全放行模式会在后台无人值守时跳过命令与文件写入审批，保存前须完成显式二次确认。</span>
                 </div>
               )}
+
+              <label className="flex items-start gap-2 rounded-md border border-canvas-deep bg-canvas px-2.5 py-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="automation-deny-instead-of-prompting"
+                  checked={Boolean(formValues.denyInsteadOfPrompting)}
+                  onChange={(e) => setFormValues((v) => ({ ...v, denyInsteadOfPrompting: e.target.checked }))}
+                  className="mt-0.5 accent-accent shrink-0"
+                />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="text-[11px] text-ink font-medium leading-snug">
+                    遇需人工确认时静默拒绝（denyInsteadOfPrompting）
+                  </div>
+                  <div className="text-[10.5px] text-ink-faint leading-snug">
+                    默认开启，定时任务遇到需人工确认的操作时直接静默拒绝，不阻塞等待；取消勾选后改由无头默认策略拦截。
+                  </div>
+                </div>
+              </label>
 
               <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-1">

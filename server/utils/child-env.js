@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { stripInheritedProviderEnv } from './provider-env.js';
 import { autoModeServerInjection, autoModeModelInjection } from '../services/auto-audit.js';
 import { readThirdPartyAutoSync } from '../routes/prefs.js';
+import { readDisableResponseCompressionSync } from './prefs-json.js';
 
 // X2(深层):剥离【宿主 Claude Code 会话】的标识变量。当 GUI app 从一个正在运行的
 // claude 会话里被启动(macOS `open -a` 会透传调用方环境)时,server 继承了
@@ -36,8 +37,14 @@ export function cleanChildEnv() {
   // 切换路径,升级 claude 不失效。官方 OAuth 渠道(无 BASE_URL)不注入。
   // **必须在 stripHostClaudeEnv 之后注入**:strip 会把所有 CLAUDE_CODE_* 整类删掉,
   // 先注后 strip = 注了个寂寞(实测抓到的真 bug,别再挪回去)。
+  let se = {};
+  let hasSettings = false;
   try {
-    const se = JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8'))?.env || {};
+    const rawSettings = readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8').replace(/^\uFEFF/, '');
+    se = JSON.parse(rawSettings)?.env || {};
+    hasSettings = true;
+  } catch {}
+  if (hasSettings) {
     if (se.ANTHROPIC_BASE_URL && se.CLAUDE_CODE_ATTRIBUTION_HEADER === undefined) {
       out.CLAUDE_CODE_ATTRIBUTION_HEADER = '0';
     }
@@ -52,6 +59,11 @@ export function cleanChildEnv() {
     // → 全部工具调用被拒)。规则见 autoModeModelInjection;同样必须在 strip 之后(宿主同名键先剥掉)。
     const amm = autoModeModelInjection(se, readThirdPartyAutoSync());
     if (amm !== null) out.CLAUDE_CODE_AUTO_MODE_MODEL = amm;
-  } catch {}
+  }
+  // r312:「禁用模型响应压缩」开关开启且 settings.json 未显式设置时注入 CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION=1。
+  // 必须在 stripHostClaudeEnv 之后注入；尊重用户在 settings.json 中的显式值；settings.json 缺失时亦正常生效。
+  if (se.CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION === undefined && readDisableResponseCompressionSync()) {
+    out.CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION = '1';
+  }
   return out;
 }

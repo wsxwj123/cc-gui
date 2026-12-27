@@ -322,6 +322,10 @@ export function useWebSocket() {
             case 'image-inline':
               if (typeof data.enabled === 'boolean') window.dispatchEvent(new CustomEvent('cgui:image-inline', { detail: { enabled: data.enabled } }));
               break;
+            // r312:「禁用模型响应压缩」开关多窗口实时同步。
+            case 'disable-response-compression':
+              if (typeof data.enabled === 'boolean') window.dispatchEvent(new CustomEvent('cgui:disable-response-compression', { detail: { enabled: data.enabled } }));
+              break;
             // r298:「允许联网获取同步歌词（lrclib.net）」开关经模块私有通道跨窗口实时同步（防皮肤伪造全局事件）。
             case 'media-lyrics':
               if (typeof data.enabled === 'boolean') syncMediaLyricsEnabled(data.enabled);

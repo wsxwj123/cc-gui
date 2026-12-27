@@ -13,7 +13,7 @@ import {
 } from '../services/session-reader.js';
 import { applySessionSyncPut, normalizeSessionSync, SYNC_KINDS } from '../session-sync.js';
 import { ensureBackup } from '../utils/guarded-json.js';
-import { parsePrefsJson } from '../utils/prefs-json.js';
+import { parsePrefsJson, readDisableResponseCompressionSync } from '../utils/prefs-json.js';
 
 // Server-side preferences that must be SHARED across devices (phone + Mac).
 // Today this is just the hidden-projects list: it used to live in each
@@ -52,6 +52,9 @@ export function readMediaLyricsEnabledSync() {
   try { return parsePrefsJson(readFileSync(PREFS_PATH, 'utf-8'))?.mediaLyricsEnabled !== false; }
   catch { return true; }
 }
+
+// r312:「禁用模型响应压缩」开关的同步读取实现位于零外部依赖的 utils/prefs-json.js，此处继续 re-export 保持既有导出面。
+export { readDisableResponseCompressionSync };
 
 // r298: 联网歌词开关关闭时的进程内通知钩子（供 lyricsService 立即清 LRU 并 abort 在途上游请求，避免循环依赖）。
 const mediaLyricsDisabledHooks = new Set();
@@ -522,6 +525,30 @@ router.put('/prefs/media-lyrics', async (req, res) => {
     }
   }
   broadcast({ type: 'media-lyrics', enabled });
+  res.json({ ok: true, enabled });
+});
+
+// r312:「禁用模型响应压缩」偏好开关（默认关）。
+// 开启后同时作用于 CLI 环境变量（CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION=1）与两路本地代理上游请求头（Accept-Encoding: identity）。
+router.get('/prefs/disable-response-compression', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.json({ enabled: readDisableResponseCompressionSync() });
+});
+router.put('/prefs/disable-response-compression', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.enabled !== 'boolean') {
+    return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: 'enabled 必须是布尔值' });
+  }
+  const { enabled } = body;
+  try {
+    await updatePrefs((prefs) => { prefs.disableResponseCompression = enabled; });
+  } catch {
+    return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '保存失败，请重试' });
+  }
+  broadcast({ type: 'disable-response-compression', enabled });
   res.json({ ok: true, enabled });
 });
 

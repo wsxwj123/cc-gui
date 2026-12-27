@@ -927,6 +927,7 @@ async function runPipeline(ctx) {
       runId: ctx.runId,
       key: ctx.key,
       headless: true,
+      denyInsteadOfPrompting: task.denyInsteadOfPrompting !== false,
       ...(ctx.managedWorktree ? { managedWorktree: { mainCwd: ctx.managedWorktree.mainCwd } } : {}),
     };
 
