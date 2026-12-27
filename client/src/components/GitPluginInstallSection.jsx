@@ -156,7 +156,7 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
       data-testid="plugin-git-install-section"
       className={`${compact ? 'bg-canvas-warm border border-canvas-deep rounded-lg p-2.5' : 'border-b border-canvas-deep pb-3'} space-y-2`}
     >
-      <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink font-body">
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-medium text-ink font-body">
         <GitBranch size={12} className="text-accent shrink-0" />
         <span>从 Git 仓库安装</span>
         <span className="text-[10px] font-normal text-ink-faint">（仅公网 https:// 或 git@，支持 #ref）</span>

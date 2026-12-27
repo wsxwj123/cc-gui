@@ -45,6 +45,7 @@ import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWith
 import { liveRegistration } from '../services/cli-session-registry.js';
 import { setLiveQueryLookup, pickLiveQueries, cliConfigDir as resolveCliConfigDir } from '../services/native-catalog.js';
 import { setPluginReloader } from '../services/plugin-reload.js';
+import { sanitizePluginErrorText } from '../utils/plugin-git-url.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
 import { NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, isDangerousCommand, isNarrowConfirmCommand, modeBreadth, nativeModeHookDecision, strictestPermissionMode } from '../utils/perm-shared.js';
 import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
@@ -5334,12 +5335,8 @@ export const PLUGIN_RELOAD_CAPABILITY = 'reload_plugins_refuse_if_busy_v1';
 export const LIVE_PLUGIN_RELOAD_TIMEOUT_MS = 10 * 1000;
 let pluginReloadSeq = 0;
 
-function sanitizeReloadReasonText(raw, limit = 200) {
-  return String(raw ?? '')
-    .replace(/(?:\x1B\[|\x9B)[0-?]*[ -/]*[@-~]/g, '')
-    .replace(/[\x00-\x1f\x7f\p{Cf}]/gu, ' ')
-    .replace(/\b([a-z][a-z\d+.-]*:\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@')
-    .replace(/\b(Bearer|Basic)\s+[^\s"',;}\]]+/gi, '$1 [REDACTED]')
+export function sanitizeReloadReasonText(raw, limit = 200) {
+  return sanitizePluginErrorText(raw, limit)
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, limit);
@@ -5456,6 +5453,14 @@ export async function reloadPluginsInActiveProcesses({
     if (slot.reservedBy === token) slot.reservedBy = null;
 
     if (raceResult.ok) {
+      if (slot.pluginReloadTimedOut || !slotUsable(slot)) {
+        return {
+          sessionId: sid,
+          status: 'failed',
+          code: 'reload_plugins_failed',
+          reason: '热重载期间会话已关闭或退出，新插件将在下一条消息生效',
+        };
+      }
       const val = (raceResult.value && typeof raceResult.value === 'object') ? raceResult.value : {};
       const pluginCount = Array.isArray(val.plugins) ? val.plugins.length : (Number.isFinite(val.pluginCount) ? val.pluginCount : 0);
       const commandCount = Array.isArray(val.commands) ? val.commands.length : (Number.isFinite(val.commandCount) ? val.commandCount : 0);
@@ -5463,7 +5468,7 @@ export async function reloadPluginsInActiveProcesses({
       const mcpServerCount = Array.isArray(val.mcpServers) ? val.mcpServers.length : (Number.isFinite(val.mcpServerCount) ? val.mcpServerCount : 0);
       const rawErrCount = Number.isFinite(val.error_count) ? val.error_count : (Number.isFinite(val.errorCount) ? val.errorCount : 0);
       const errorCount = Math.max(0, Math.trunc(rawErrCount));
-      if (errorCount === 0 && !slot.pluginReloadTimedOut && slotUsable(slot)) {
+      if (errorCount === 0) {
         slot.compatKey = withPluginStateSynced(slot.compatKey, beforeSnap);
       }
       return {

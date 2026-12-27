@@ -34,6 +34,8 @@ const {
   parsePluginCliJson,
   isPluginCommandConfirmationRequired,
   readMarketplacePluginsSafely,
+  pluginEnvWithoutProxy,
+  marketplaceProxyEnv,
 } = await import('../../server/routes/mcp.js');
 
 const {
@@ -41,6 +43,7 @@ const {
   withMcpWsEpoch,
   withPluginStateSynced,
   reloadPluginsInActiveProcesses,
+  sanitizeReloadReasonText,
   PLUGIN_RELOAD_CAPABILITY,
 } = await import('../../server/routes/chat.js');
 
@@ -285,12 +288,17 @@ test('跨平台路径包含校验与长路径剥离：POSIX + Windows 盘符大�
   assert.equal(stripWin32LongPrefix('\\\\?\\UNC\\srv\\share\\dir'), '\\\\srv\\share\\dir');
 
   assert.equal(isStrictlyInsideDir('/a/b', '/a/b/c', { platform: 'darwin' }), true);
+  assert.equal(isStrictlyInsideDir('/a/b', '/a/b/..foo', { platform: 'darwin' }), true);
   assert.equal(isStrictlyInsideDir('/a/b', '/a/b', { platform: 'darwin' }), false);
   assert.equal(isStrictlyInsideDir('/a/b', '/a/bc', { platform: 'darwin' }), false);
   assert.equal(isStrictlyInsideDir('/a/b', '/a/b/../c', { platform: 'darwin' }), false);
 
   assert.equal(
     isStrictlyInsideDir('C:\\Users\\Dev\\.claude\\plugins\\marketplaces', '\\\\?\\c:\\users\\dev\\.claude\\plugins\\marketplaces\\my-mkt', { platform: 'win32' }),
+    true,
+  );
+  assert.equal(
+    isStrictlyInsideDir('C:\\Users\\Dev\\.claude\\plugins\\marketplaces', 'C:\\Users\\Dev\\.claude\\plugins\\marketplaces\\..foo', { platform: 'win32' }),
     true,
   );
   assert.equal(
@@ -320,6 +328,26 @@ test('CLI JSON 解析与命令源拦截：前后杂行、stderr 兜底与 shownC
   assert.equal(fromStderr?.failureCode, 'manifest_missing');
   assert.equal(isPluginCommandConfirmationRequired(fromStderr, 'pass -y/--yes to accept the command shown above'), true);
   assert.equal(isPluginCommandConfirmationRequired({ outcome: 'ok' }, 'all good'), false);
+
+  // 前导警告行 + 多行缩进 JSON + 尾随文本回退切片解析
+  const prettyMultiline = [
+    'Warning: marketplace requires review',
+    'Note: additional context',
+    '{',
+    '  "command": "install",',
+    '  "outcome": "failed",',
+    '  "failureCode": "command_source_refused",',
+    '  "shownCommand": {',
+    '    "kind": "command_source",',
+    '    "command": "echo hi"',
+    '  }',
+    '}',
+    'Error: command refused',
+  ].join('\n');
+  const parsedPretty = parsePluginCliJson(prettyMultiline, '');
+  assert.equal(parsedPretty?.failureCode, 'command_source_refused');
+  assert.equal(parsedPretty?.shownCommand?.kind, 'command_source');
+  assert.equal(isPluginCommandConfirmationRequired(parsedPretty, prettyMultiline), true);
 });
 
 test('安全市场清单读取：cfg.unsafe / 路径越界 / 符号链接逃逸 / 超 1MB / 坏 JSON / 200 条上限 / installed 标记', async () => {
@@ -394,6 +422,106 @@ test('安全市场清单读取：cfg.unsafe / 路径越界 / 符号链接逃逸 
   assert.equal(list[0].installed, true);
   assert.equal(list[0].description, 'desc-0');
   assert.equal(list[1].installed, false);
+
+  // 带 UTF-8 BOM 的 known_marketplaces / marketplace.json / installed_plugins.json 兼容解析
+  const bomCfg = path.join(ROOT, 'cfg-bom');
+  const bomMkt = path.join(bomCfg, 'plugins', 'marketplaces', 'bom-mkt');
+  fs.mkdirSync(path.join(bomMkt, '.claude-plugin'), { recursive: true });
+  const withBom = (obj) => `\uFEFF${JSON.stringify(obj)}`;
+  fs.writeFileSync(path.join(bomMkt, '.claude-plugin', 'marketplace.json'), withBom({
+    plugins: [{ name: 'bom-plug', version: '2.0.0', description: 'bom ok' }],
+  }));
+  fs.writeFileSync(path.join(bomCfg, 'plugins', 'known_marketplaces.json'), withBom({
+    'bom-mkt': { installLocation: bomMkt },
+  }));
+  fs.writeFileSync(path.join(bomCfg, 'plugins', 'installed_plugins.json'), withBom({
+    plugins: { 'bom-plug@bom-mkt': [{ version: '2.0.0' }] },
+  }));
+  const bomList = await readMarketplacePluginsSafely('bom-mkt', { env: { CLAUDE_CONFIG_DIR: bomCfg }, home: HOME });
+  assert.equal(bomList.length, 1);
+  assert.equal(bomList[0].name, 'bom-plug');
+  assert.equal(bomList[0].installed, true);
+});
+
+test('混合大小写代理环境变量清理与探活：Http_Proxy / Https_Proxy / All_Proxy 全覆盖', async () => {
+  // SSH 路径：pluginEnvWithoutProxy 清除全部大小写变体
+  const cleaned = pluginEnvWithoutProxy({
+    Http_Proxy: 'http://127.0.0.1:7897',
+    Https_Proxy: 'http://127.0.0.1:7897',
+    All_Proxy: 'socks5://127.0.0.1:7897',
+    ALL_PROXY: 'socks5://127.0.0.1:7897',
+    HTTP_PROXY: 'http://127.0.0.1:7897',
+    KEEP_ME: 'ok',
+  });
+  assert.equal('Http_Proxy' in cleaned, false);
+  assert.equal('Https_Proxy' in cleaned, false);
+  assert.equal('All_Proxy' in cleaned, false);
+  assert.equal('ALL_PROXY' in cleaned, false);
+  assert.equal('HTTP_PROXY' in cleaned, false);
+  assert.equal(cleaned.KEEP_ME, 'ok');
+
+  // HTTPS 路径：marketplaceProxyEnv 探活全部大小写变体，死代理全删，活代理保留
+  const probed = [];
+  const aliveEnv = await marketplaceProxyEnv(
+    async () => null,
+    {
+      Http_Proxy: 'http://dead-proxy:1',
+      Https_Proxy: 'http://alive-proxy:8080',
+      All_Proxy: 'socks5://dead-proxy:1',
+      KEEP_ME: 'ok',
+    },
+    async (u) => {
+      probed.push(u);
+      return u.includes('alive-proxy');
+    },
+  );
+  assert.equal(probed.length, 3);
+  assert.equal('Http_Proxy' in aliveEnv, false, '死的 Http_Proxy 必须被删除');
+  assert.equal('All_Proxy' in aliveEnv, false, '死的 All_Proxy 必须被删除');
+  assert.equal(aliveEnv.Https_Proxy, 'http://alive-proxy:8080', '活的 Https_Proxy 应保留');
+  assert.equal(aliveEnv.KEEP_ME, 'ok');
+});
+
+test('sanitizeReloadReasonText 脱敏水位：CSI/OSC/DCS/C1、userinfo@、Bearer/Basic、Auth 头、主流密钥前缀与敏感键值', () => {
+  const dirty = [
+    '\x1b]0;evil-osc-title\x07',
+    '\x1b]52;c;base64data\x1b\\',
+    '\x1bP1$rDCS_PAYLOAD\x1b\\',
+    '\x1b[31merr\x1b[0m\x90hidden\x9c',
+    'https://alice:TopPass99@git.example.com/o/r.git',
+    'Authorization: Bearer ghp_LeakyGitHubToken123456',
+    'Proxy-Authorization: Basic dXNlcjpwYXNz',
+    'sk-ant-api03-SecretClaudeKey12345',
+    'sk-OpenAiSecretKey1234567890abcd',
+    'github_pat_11AAABBBCCCDDDEEE',
+    'glpat-GitLabSecretToken999',
+    'AIzaSyDummyGoogleApiKey1234567890',
+    'AKIAIOSFODNN7EXAMPLE',
+    'api_key=MyInlineSecret888',
+    '?access_token=QuerySecret777',
+  ].join(' ');
+
+  const out = sanitizeReloadReasonText(dirty, 200);
+  assert.ok(out.length <= 200);
+  for (const leaked of [
+    'evil-osc-title',
+    'base64data',
+    'DCS_PAYLOAD',
+    'TopPass99',
+    'ghp_LeakyGitHubToken123456',
+    'dXNlcjpwYXNz',
+    'sk-ant-api03-SecretClaudeKey12345',
+    'sk-OpenAiSecretKey1234567890abcd',
+    'github_pat_11AAABBBCCCDDDEEE',
+    'glpat-GitLabSecretToken999',
+    'AIzaSyDummyGoogleApiKey1234567890',
+    'AKIAIOSFODNN7EXAMPLE',
+    'MyInlineSecret888',
+    'QuerySecret777',
+  ]) {
+    assert.equal(out.includes(leaked), false, `脱敏结果不应包含敏感/控制内容 ${leaked}: ${out}`);
+  }
+  assert.equal(/[\x00-\x1f\x7f\x80-\x9f]/.test(out), false, `脱敏结果不应残余控制字符: ${JSON.stringify(out)}`);
 });
 
 test('超时杀树与 Windows taskkill / winCmdSpawnSpec 跨平台防护', () => {
@@ -613,6 +741,28 @@ test('热重载单槽锁、初始化态、能力门禁、errorCount>0、并发�
     assert.equal(sTimeoutRes.reloadingPlugins, false);
     assert.equal(sTimeoutRes.compatKey, baseCompat, '超时晚到 resolve 绝不得回写 compatKey');
     assert.equal(unhandled.length, 0, `绝不得触发 UnhandledPromiseRejection: ${unhandled}`);
+
+    // 4. 热重载在途期间槽位被外部关闭/退出（!slotUsable）→ 返回 failed 而非 reloaded 且不更新 compatKey
+    const sClosedMidFlight = makeSlot({
+      sessionId: '11111111-1111-4111-8111-000000000012',
+      query: {
+        reloadPlugins: async () => {
+          sClosedMidFlight.exitCode = 0;
+          sClosedMidFlight.closing = true;
+          return { plugins: ['a'], commands: [], agents: [], mcpServers: [], error_count: 0 };
+        },
+      },
+    });
+    const midRes = await reloadPluginsInActiveProcesses({
+      procs: new Map([['pm', sClosedMidFlight]]),
+      readSnap: () => snap,
+    });
+    assert.equal(midRes.total, 1);
+    assert.equal(midRes.reloaded, 0);
+    assert.equal(midRes.failed, 1);
+    assert.equal(midRes.sessions[0].status, 'failed');
+    assert.equal(midRes.sessions[0].code, 'reload_plugins_failed');
+    assert.equal(sClosedMidFlight.compatKey, baseCompat, '在途关闭的槽位不得更新 compatKey');
   } finally {
     process.off('unhandledRejection', onUnhandled);
   }

@@ -98,7 +98,7 @@ export function isStrictlyInsideDir(baseDir, targetPath, { platform = process.pl
     rel
     && rel !== '.'
     && rel !== '..'
-    && !rel.startsWith('..')
+    && !rel.startsWith(`..${pathApi.sep}`)
     && !pathApi.isAbsolute(rel),
   );
 }
@@ -576,4 +576,75 @@ export async function assertSafePluginGitUrl(rawInput, { lookup = dns.lookup, ti
     return { ...parsed, fakeIpDetected: true };
   }
   throw new PluginGitUrlError('BLOCKED_HOST', 400, '目标域名解析到本机、内网、链路本地或保留地址，已拒绝连接');
+}
+
+// ── 共用插件错误与终端控制序列脱敏纯函数（供 mcp.js 与 chat.js 共享唯一脱敏水位） ──────────────
+export const PLUGIN_ERROR_FIELD_LIMIT = 4096;
+const PLUGIN_SECRET_KEY_SUFFIXES = new Set([
+  'auth', 'authorization', 'credential', 'credentials', 'token', 'key', 'secret', 'password',
+  'passwd', 'pwd', 'apikey', 'accesskey',
+]);
+// 全小写/全大写连写(monkey/donkey…)以 `key` 结尾却不是密钥;连写兜底的白名单。
+const PLUGIN_NOT_SECRET_WORDS = new Set(['monkey', 'donkey', 'turkey', 'hockey', 'jockey', 'whiskey']);
+
+export function stripPluginAnsi(value) {
+  let text = String(value ?? '');
+  // String controls first: OSC may end in BEL or ST; DCS/SOS/PM/APC end in ST.
+  // 有界否定字符类替代惰性 [\s\S]*?:防无终止符超长输入二次回溯。
+  text = text.replace(/(?:\x1B\]|\x9D)[^\x07\x1B\x9C]{0,8192}(?:\x07|\x1B\\|\x9C)/g, '');
+  text = text.replace(/(?:\x1B[P^_X]|[\x90\x98\x9E\x9F])[^\x1B\x9C]{0,8192}(?:\x1B\\|\x9C)/g, '');
+  // CSI has both the 7-bit ESC [ and single-byte C1 forms.
+  text = text.replace(/(?:\x1B\[|\x9B)[0-?]*[ -/]*[@-~]/g, '');
+  text = text.replace(/\x1B[@-_]/g, '');
+  return text.replace(/[\x80-\x9F]/g, '');
+}
+
+export function isPluginSensitiveKey(key) {
+  const raw = String(key || '').replace(/[\x00-\x1F\x7F\p{Cf}\u034F\u180B-\u180F\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu, '');
+  const words = raw
+    .replace(/([a-z\d])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .split(/[^A-Za-z\d]+/)
+    .filter(Boolean);
+  if (words.length > 0 && PLUGIN_SECRET_KEY_SUFFIXES.has(words.at(-1).toLowerCase())) return true;
+  const flat = raw.replace(/[^a-z\d]/gi, '').toLowerCase();
+  if (PLUGIN_NOT_SECRET_WORDS.has(flat)) return false;
+  return /(?:token|key|secret|password|passwd|credential)s?$/.test(flat);
+}
+
+export function sanitizePluginErrorText(value, limit = PLUGIN_ERROR_FIELD_LIMIT) {
+  let text = stripPluginAnsi(value);
+  text = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cf}\u034f\u180b-\u180f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '');
+  text = text.replace(/\b([a-z][a-z\d+.-]*:\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@');
+  text = text.replace(/\b((?:Proxy-)?Authorization\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]');
+  text = text.replace(/\b(Bearer|Basic)\s+(?:"[^"]*"|'[^']*'|[^\s"',;}\]]+)/gi, '$1 [REDACTED]');
+  text = text.replace(
+    /\b(?:sk-ant-[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16})\b/g,
+    '[REDACTED]',
+  );
+  text = text.replace(/([?&])([^=&#\s]+)=([^&#\s]*)/g, (match, marker, key) => (
+    isPluginSensitiveKey(key) ? `${marker}${key}=[REDACTED]` : match
+  ));
+  text = text.replace(/(["']?)([A-Za-z][A-Za-z\d_.-]*)\1(\s*[:=]\s*)(["'])(.*?)\4/g,
+    (match, keyQuote, key, separator, valueQuote) => (
+      isPluginSensitiveKey(key)
+        ? `${keyQuote}${key}${keyQuote}${separator}${valueQuote}[REDACTED]${valueQuote}`
+        : match
+    ));
+  text = text.replace(/\b([A-Za-z][A-Za-z\d_.-]*)(\s*[:=]\s*)(?!\[REDACTED\])([^\r\n,;&}\]]+)/g,
+    (match, key, separator) => (
+      isPluginSensitiveKey(key) ? `${key}${separator}[REDACTED]` : match
+    ));
+  return text.trim().slice(0, Math.max(0, Math.min(Number(limit) || PLUGIN_ERROR_FIELD_LIMIT, PLUGIN_ERROR_FIELD_LIMIT)));
+}
+
+export function sanitizePluginPublicValue(value, key = '') {
+  if (isPluginSensitiveKey(key)) return '[REDACTED]';
+  if (typeof value === 'string') return sanitizePluginErrorText(value);
+  if (Array.isArray(value)) return value.map((entry) => sanitizePluginPublicValue(entry));
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([childKey, childValue]) => [
+    String(childKey).slice(0, 128),
+    sanitizePluginPublicValue(childValue, childKey),
+  ]));
 }

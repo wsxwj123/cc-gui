@@ -26,7 +26,9 @@ import { isSessionIdShape } from '../services/session-reader.js';
 import {
   PluginGitUrlError, isStrictPluginIdentifier, isStrictlyInsideDir,
   normalizePluginGitUrl, assertSafePluginGitUrl,
+  stripPluginAnsi, sanitizePluginErrorText, sanitizePluginPublicValue,
 } from '../utils/plugin-git-url.js';
+export { stripPluginAnsi, sanitizePluginErrorText, sanitizePluginPublicValue };
 import {
   setPluginCacheInvalidator, reloadLiveSessionsPlugins, notifyPluginsChanged, emptyPluginReloadSummary,
 } from '../services/plugin-reload.js';
@@ -433,6 +435,8 @@ async function runClaude(args, {
     // r110:Windows 经 cmd.exe 起 claude.cmd 时,claudeCommand 给的 spawn 选项必须并进来,
     // 否则参数里的 `mcp<2` 会被 cmd 当成 stdin 重定向(paper-search 添加失败的根因)。
     ...execOpts,
+    // r318: Windows 装机版执行最长 120s 的插件 CLI 时禁止弹出控制台黑窗。
+    windowsHide: true,
   });
   if (stdin != null && p.child?.stdin) {
     p.child.stdin.on('error', () => {});
@@ -2022,7 +2026,8 @@ router.post('/plugins/:name/update', async (req, res) => {
       try {
         const cfg = cliConfigDir(process.env, homedir());
         const baseDir = !cfg.unsafe ? cfg.dir : CLAUDE_DIR;
-        const reg = JSON.parse(await readFile(join(baseDir, 'plugins', 'installed_plugins.json'), 'utf-8'));
+        const raw = await readFile(join(baseDir, 'plugins', 'installed_plugins.json'), 'utf-8');
+        const reg = JSON.parse(raw.replace(/^\uFEFF/, ''));
         return reg?.plugins?.[name]?.[0]?.version || null;
       } catch { return null; }
     };
@@ -2080,90 +2085,15 @@ const OFFICIAL_MARKETPLACE = 'claude-plugins-official';
 const OFFICIAL_MARKETPLACE_REPO = 'anthropics/claude-plugins-official';
 export const PLUGIN_CLI_TIMEOUT_MS = 120000;
 const PLUGIN_PROXY_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'];
-const PLUGIN_ERROR_FIELD_LIMIT = 4096;
+const PLUGIN_PROXY_KEY_NAMES_LOWER = new Set(['http_proxy', 'https_proxy', 'all_proxy']);
 const PLUGIN_PUBLIC_RESPONSE_LIMIT = 16 * 1024;
-const PLUGIN_SECRET_KEY_SUFFIXES = new Set([
-  'auth', 'authorization', 'credential', 'credentials', 'token', 'key', 'secret', 'password',
-  'passwd', 'pwd', 'apikey', 'accesskey',
-]);
-// 全小写/全大写连写(monkey/donkey…)以 `key` 结尾却不是密钥;连写兜底的白名单。
-const PLUGIN_NOT_SECRET_WORDS = new Set(['monkey', 'donkey', 'turkey', 'hockey', 'jockey', 'whiskey']);
 
-function pluginEnvWithoutProxy(baseEnv = process.env) {
+export function pluginEnvWithoutProxy(baseEnv = process.env) {
   const env = { ...baseEnv };
-  for (const key of PLUGIN_PROXY_KEYS) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (PLUGIN_PROXY_KEY_NAMES_LOWER.has(key.toLowerCase())) delete env[key];
+  }
   return env;
-}
-
-// CLI stderr may echo repository/proxy credentials. Redact at the backend error boundary so
-// every caller (including non-GUI clients) receives the same bounded, safe diagnostic.
-export function stripPluginAnsi(value) {
-  let text = String(value ?? '');
-  // String controls first: OSC may end in BEL or ST; DCS/SOS/PM/APC end in ST.
-  // 有界否定字符类替代惰性 [\s\S]*?:无终止符时后者对每个起点重扫全串(二次复杂度),
-  // 400KB 恶意输入可阻塞事件循环挂死后端。字符串控制序列合法长度远小于 8192。
-  text = text.replace(/(?:\x1B\]|\x9D)[^\x07\x1B\x9C]{0,8192}(?:\x07|\x1B\\|\x9C)/g, '');
-  text = text.replace(/(?:\x1B[P^_X]|[\x90\x98\x9E\x9F])[^\x1B\x9C]{0,8192}(?:\x1B\\|\x9C)/g, '');
-  // CSI has both the 7-bit ESC [ and single-byte C1 forms.
-  text = text.replace(/(?:\x1B\[|\x9B)[0-?]*[ -/]*[@-~]/g, '');
-  text = text.replace(/\x1B[@-_]/g, '');
-  return text.replace(/[\x80-\x9F]/g, '');
-}
-
-function isPluginSensitiveKey(key) {
-  // 先剥零宽/控制字符,否则 `to<ZWSP>ken=` 会把敏感词劈开、绕过下面的按词判定。
-  // 覆盖:控制符 + DEL、Unicode 格式类全类(Cf:软连字符/零宽/方向标记/BOM 等)、
-  // CGJ、变体选择符全三段(蒙文 180B-180F + 基本面 FE00-FE0F + 增补面 E0100-E01EF)
-  // ——枚举漏一个就是绕过(180B-180D/180F 是 Mn 不在 Cf 内,判官 R-1 实测劈键)。
-  const raw = String(key || '').replace(/[\x00-\x1F\x7F\p{Cf}\u034F\u180B-\u180F\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu, '');
-  const words = raw
-    .replace(/([a-z\d])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .split(/[^A-Za-z\d]+/)
-    .filter(Boolean);
-  if (words.length > 0 && PLUGIN_SECRET_KEY_SUFFIXES.has(words.at(-1).toLowerCase())) return true;
-  // 连写兜底(旧版语义):apikey/APIKEY/accesstoken/secretkey/authtoken/passwd… 无分隔符,
-  // 按词切分只剩一个整词命不中后缀集 → 这里按后缀正则再兜一层。monkey 等假阳性先排除。
-  const flat = raw.replace(/[^a-z\d]/gi, '').toLowerCase();
-  if (PLUGIN_NOT_SECRET_WORDS.has(flat)) return false;
-  return /(?:token|key|secret|password|passwd|credential)s?$/.test(flat);
-}
-
-export function sanitizePluginErrorText(value, limit = PLUGIN_ERROR_FIELD_LIMIT) {
-  let text = stripPluginAnsi(value);
-  // 控制符之外,零宽/软连字符也必须在下面所有键捕获/凭证正则之前剥掉,类与
-  // isPluginSensitiveKey 对齐(保留 \t\n\r:行式正则依赖行边界)。否则 `au<ZWSP>th=`
-  // 把键劈开后双向失灵:敏感值漏检、`mon<ZWSP>key=` 反被误遮、`Bear<ZWSP>er` 绕过。
-  text = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cf}\u034f\u180b-\u180f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '');
-  text = text.replace(/\b([a-z][a-z\d+.-]*:\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@');
-  text = text.replace(/\b((?:Proxy-)?Authorization\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]');
-  text = text.replace(/\b(Bearer|Basic)\s+(?:"[^"]*"|'[^']*'|[^\s"',;}\]]+)/gi, '$1 [REDACTED]');
-  text = text.replace(/\b(?:sk-ant-[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]');
-  text = text.replace(/([?&])([^=&#\s]+)=([^&#\s]*)/g, (match, marker, key) => (
-    isPluginSensitiveKey(key) ? `${marker}${key}=[REDACTED]` : match
-  ));
-  text = text.replace(/(["']?)([A-Za-z][A-Za-z\d_.-]*)\1(\s*[:=]\s*)(["'])(.*?)\4/g,
-    (match, keyQuote, key, separator, valueQuote) => (
-      isPluginSensitiveKey(key)
-        ? `${keyQuote}${key}${keyQuote}${separator}${valueQuote}[REDACTED]${valueQuote}`
-        : match
-    ));
-  text = text.replace(/\b([A-Za-z][A-Za-z\d_.-]*)(\s*[:=]\s*)(?!\[REDACTED\])([^\r\n,;&}\]]+)/g,
-    (match, key, separator) => (
-      isPluginSensitiveKey(key) ? `${key}${separator}[REDACTED]` : match
-    ));
-  return text.trim().slice(0, Math.max(0, Math.min(Number(limit) || PLUGIN_ERROR_FIELD_LIMIT, PLUGIN_ERROR_FIELD_LIMIT)));
-}
-
-export function sanitizePluginPublicValue(value, key = '') {
-  if (isPluginSensitiveKey(key)) return '[REDACTED]';
-  if (typeof value === 'string') return sanitizePluginErrorText(value);
-  if (Array.isArray(value)) return value.map((entry) => sanitizePluginPublicValue(entry));
-  if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.entries(value).map(([childKey, childValue]) => [
-    String(childKey).slice(0, 128),
-    sanitizePluginPublicValue(childValue, childKey),
-  ]));
 }
 
 function rawPluginErrorText(err) {
@@ -2233,7 +2163,8 @@ export async function marketplaceProxyEnv(
   probe = probePluginProxy,
 ) {
   const env = { ...baseEnv };
-  for (const key of PLUGIN_PROXY_KEYS) {
+  for (const key of Object.keys(env)) {
+    if (!PLUGIN_PROXY_KEY_NAMES_LOWER.has(key.toLowerCase())) continue;
     const inherited = env[key];
     if (!inherited || !(await probe(inherited))) delete env[key];
   }
@@ -2573,6 +2504,18 @@ const MARKETPLACE_MANIFEST_MAX_BYTES = 1024 * 1024;
 const MARKETPLACE_PLUGINS_LIMIT = 200;
 const PLUGIN_GIT_ERROR_LIMIT = 1024;
 
+function isPluginCliJsonObject(obj) {
+  return Boolean(
+    obj && typeof obj === 'object' && !Array.isArray(obj) && (
+      typeof obj.outcome === 'string'
+      || typeof obj.command === 'string'
+      || typeof obj.marketplace === 'string'
+      || typeof obj.failureCode === 'string'
+      || (obj.shownCommand && typeof obj.shownCommand === 'object')
+    ),
+  );
+}
+
 function tryParsePluginJsonStream(text) {
   const trimmed = String(text ?? '').trim();
   if (!trimmed) return null;
@@ -2581,21 +2524,35 @@ function tryParsePluginJsonStream(text) {
     if (whole && typeof whole === 'object' && !Array.isArray(whole)) return whole;
   } catch {}
   const lines = trimmed.split(/\r?\n/);
+  // 1. 单行 JSON 逆向扫描
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i].trim();
     if (!line.startsWith('{') || !line.endsWith('}')) continue;
     try {
       const obj = JSON.parse(line);
-      if (obj && typeof obj === 'object' && !Array.isArray(obj) && (
-        typeof obj.outcome === 'string'
-        || typeof obj.command === 'string'
-        || typeof obj.marketplace === 'string'
-        || typeof obj.failureCode === 'string'
-        || (obj.shownCommand && typeof obj.shownCommand === 'object')
-      )) {
-        return obj;
-      }
+      if (isPluginCliJsonObject(obj)) return obj;
     } catch {}
+  }
+  // 2. 前导/尾随非 JSON 警告行 + 多行缩进 JSON 回退切片解析（有界扫描，防二次开销）
+  const endLines = [];
+  const startLines = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const t = lines[i].trim();
+    if (t.startsWith('{')) startLines.push(i);
+    if (t.endsWith('}')) endLines.push(i);
+  }
+  let attempts = 0;
+  for (let ei = endLines.length - 1; ei >= 0 && attempts < 64; ei -= 1) {
+    const endLine = endLines[ei];
+    for (let si = startLines.length - 1; si >= 0 && attempts < 64; si -= 1) {
+      const startLine = startLines[si];
+      if (startLine >= endLine) continue;
+      attempts += 1;
+      try {
+        const obj = JSON.parse(lines.slice(startLine, endLine + 1).join('\n'));
+        if (isPluginCliJsonObject(obj)) return obj;
+      } catch {}
+    }
   }
   return null;
 }
@@ -2676,6 +2633,25 @@ function cleanManifestField(value, maxLen) {
     .slice(0, maxLen);
 }
 
+async function readPluginJsonFile(filePath, label, { allowMissing = false } = {}) {
+  let raw;
+  try {
+    raw = await readFile(filePath, 'utf-8');
+  } catch (err) {
+    if (allowMissing && err?.code === 'ENOENT') return null;
+    if (err?.code !== 'ENOENT') {
+      console.error(`[plugins] 读取 ${label} 失败: ${sanitizePluginErrorText(err?.message || String(err), 200)}`);
+    }
+    throw err;
+  }
+  try {
+    return JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch (err) {
+    console.error(`[plugins] 解析 ${label} JSON 失败: ${sanitizePluginErrorText(err?.message || String(err), 200)}`);
+    throw err;
+  }
+}
+
 /**
  * 安全读取指定已注册市场的 `.claude-plugin/marketplace.json` 候选插件列表。
  * 强制校验 cfg.unsafe、known_marketplaces 自有属性、双 realpath + 跨平台子树边界、1MB 上限与 200 条上限；
@@ -2691,7 +2667,7 @@ export async function readMarketplacePluginsSafely(marketplace, { env = process.
   }
   let known;
   try {
-    known = JSON.parse(await readFile(join(cfg.dir, 'plugins', 'known_marketplaces.json'), 'utf-8'));
+    known = await readPluginJsonFile(join(cfg.dir, 'plugins', 'known_marketplaces.json'), 'known_marketplaces.json');
   } catch {
     throw new PluginGitUrlError('MARKETPLACE_MANIFEST_INVALID', 400, '无法读取已注册市场记录');
   }
@@ -2746,7 +2722,7 @@ export async function readMarketplacePluginsSafely(marketplace, { env = process.
 
   let manifest;
   try {
-    manifest = JSON.parse(await readFile(realManifest, 'utf-8'));
+    manifest = await readPluginJsonFile(realManifest, 'marketplace.json');
   } catch {
     throw new PluginGitUrlError('MARKETPLACE_MANIFEST_INVALID', 400, '市场清单 JSON 解析失败');
   }
@@ -2756,7 +2732,7 @@ export async function readMarketplacePluginsSafely(marketplace, { env = process.
 
   let installedPlugins = null;
   try {
-    const reg = JSON.parse(await readFile(join(cfg.dir, 'plugins', 'installed_plugins.json'), 'utf-8'));
+    const reg = await readPluginJsonFile(join(cfg.dir, 'plugins', 'installed_plugins.json'), 'installed_plugins.json', { allowMissing: true });
     if (reg && typeof reg === 'object' && reg.plugins && typeof reg.plugins === 'object' && !Array.isArray(reg.plugins)) {
       installedPlugins = reg.plugins;
     }
@@ -2813,7 +2789,7 @@ async function findReusableMarketplaceForSpec(parsed, { env = process.env, home 
   }
   let known;
   try {
-    known = JSON.parse(await readFile(join(cfg.dir, 'plugins', 'known_marketplaces.json'), 'utf-8'));
+    known = await readPluginJsonFile(join(cfg.dir, 'plugins', 'known_marketplaces.json'), 'known_marketplaces.json', { allowMissing: true });
   } catch {
     return null;
   }
@@ -2930,15 +2906,20 @@ router.post('/plugins/install-git', async (req, res) => {
       );
       const addJson = parsePluginCliJson(addRes.stdout, addRes.stderr);
       const addCombined = `${addRes.stdout}\n${addRes.stderr}`;
-      if (!addRes.ok || addJson?.outcome === 'failed') {
-        if (isPluginCommandConfirmationRequired(addJson, addCombined)) {
-          return sendGitPluginError(
-            res,
-            409,
-            'PLUGIN_COMMAND_CONFIRM_REQUIRED',
-            '该仓库市场包含需人工审批的本地命令或脚本，已基于安全策略拦截（请在终端核验后手动安装）',
-          );
-        }
+      // 先于 !addRes.ok 检查需人工审批的命令源（防 exit 0 + shownCommand 漏拦）
+      if (isPluginCommandConfirmationRequired(addJson, addCombined)) {
+        return sendGitPluginError(
+          res,
+          409,
+          'PLUGIN_COMMAND_CONFIRM_REQUIRED',
+          '该仓库市场包含需人工审批的本地命令或脚本，已基于安全策略拦截（请在终端核验后手动安装）',
+        );
+      }
+      const addHasFailureCode = typeof addJson?.failureCode === 'string' && addJson.failureCode.trim().length > 0;
+      const addOutcomeNotOk = typeof addJson?.outcome === 'string'
+        && addJson.outcome.trim().length > 0
+        && !/^(?:ok|success|succeeded|added|already_added|already_exists)$/i.test(addJson.outcome.trim());
+      if (!addRes.ok || addHasFailureCode || addOutcomeNotOk) {
         const plainAdd = stripPluginAnsi(addCombined);
         if (addJson?.failureCode === 'manifest_missing'
           || /manifest_missing|marketplace\.json.*not found|missing.*\.claude-plugin\/marketplace\.json/i.test(plainAdd)) {
@@ -3012,15 +2993,20 @@ router.post('/plugins/install-git', async (req, res) => {
     );
     const installJson = parsePluginCliJson(installRes.stdout, installRes.stderr);
     const installCombined = `${installRes.stdout}\n${installRes.stderr}`;
-    if (!installRes.ok || installJson?.outcome === 'failed') {
-      if (isPluginCommandConfirmationRequired(installJson, installCombined)) {
-        return sendGitPluginError(
-          res,
-          409,
-          'PLUGIN_COMMAND_CONFIRM_REQUIRED',
-          '该插件需在本地执行未经审批的安装命令或脚本，已基于安全策略拦截（请在终端核验后手动安装）',
-        );
-      }
+    // 先于 !installRes.ok 检查需人工审批的命令源（防 exit 0 + shownCommand 误报 installed）
+    if (isPluginCommandConfirmationRequired(installJson, installCombined)) {
+      return sendGitPluginError(
+        res,
+        409,
+        'PLUGIN_COMMAND_CONFIRM_REQUIRED',
+        '该插件需在本地执行未经审批的安装命令或脚本，已基于安全策略拦截（请在终端核验后手动安装）',
+      );
+    }
+    const installHasFailureCode = typeof installJson?.failureCode === 'string' && installJson.failureCode.trim().length > 0;
+    const installOutcomeNotOk = typeof installJson?.outcome === 'string'
+      && installJson.outcome.trim().length > 0
+      && !/^(?:ok|success|succeeded|installed|already_installed)$/i.test(installJson.outcome.trim());
+    if (!installRes.ok || installHasFailureCode || installOutcomeNotOk) {
       const detail = installRes.cliError?.details || pluginCliError('plugin-install', installRes.error || new Error(installJson?.message || '安装插件失败')).details;
       const timedOut = detail?.code === 'CLI_TIMEOUT';
       return sendGitPluginError(
