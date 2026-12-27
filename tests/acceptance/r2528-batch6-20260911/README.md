@@ -11,7 +11,12 @@ Scope: **R25**（思考签名与历史处理兼容：历史变换 dry-run/提交
 ## 跑法
 
 ```bash
-# 只列用例（不连服务）
+# 一键断网沙箱隔离运行（推荐，自动起隔离后端 + 本机假上游 + 生成临时夹具清单，退出自动清理）
+bash tests/acceptance/r2528-batch6-20260911/run.sh --collect
+bash tests/acceptance/r2528-batch6-20260911/run.sh -g 'R25-05|R25-10|R25-11|R25-25|R28-02'
+bash tests/acceptance/r2528-batch6-20260911/run.sh
+
+# 手动跑法（只列用例，不连服务）
 npx playwright test -c tests/acceptance/r2528-batch6-20260911/playwright.config.mjs --list
 
 # 全量（隔离实例；BASE_URL 必填）

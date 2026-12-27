@@ -105,7 +105,10 @@ test('B48 在 fork 出来的会话里点历史消息上的按钮：进当前这�
   const forked = page.getByTestId(TID.pane).nth(1);
   await expect(origin, '第一个窗格仍是原会话').toHaveAttribute('data-owner-key', originKey);
   await expect(forked, '第二个窗格应当是分叉出来的另一条会话').not.toHaveAttribute('data-owner-key', originKey);
-  await forked.getByRole('button', { name: '触发' }).click({ timeout: 15_000 });
+  // R222-2: 等分叉窗格内的 genui 块与按钮稳定渲染就绪后再点，避免落到旧窗格或加载占位态。
+  const forkedBtn = forked.getByTestId(TID.block).first().getByRole('button', { name: '触发' });
+  await expect(forkedBtn, '分叉窗格应完整渲染出历史消息里的触发按钮').toBeVisible({ timeout: 15_000 });
+  await forkedBtn.click();
   await expect(marks(forked)).toHaveCount(1, { timeout: 10_000 });
   await expect(marks(origin), '原会话里不该多出这条').toHaveCount(0);
 });
