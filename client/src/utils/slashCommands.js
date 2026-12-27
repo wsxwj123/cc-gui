@@ -7,20 +7,41 @@ export function slashBlocked(cmd, isAnthropic) {
 }
 
 /**
- * 整串小写前缀匹配;第三方端点下被阻止的命令沉底,其余保持服务端给的顺序
+ * 小写前缀匹配（整串前缀优先，未命中时对含 `:` 的命令如 `/server:skill` 尝试冒号后段前缀匹配）；
+ * 第三方端点下被阻止的命令沉底，同组内整串前缀命中优先于冒号后段命中，其余保持服务端原顺序
  * (Array#sort 稳定)。不以 `/` 开头一律返回空。
  */
 export function filterSlashCommands(commands, text, isAnthropic) {
   const q = String(text ?? '').toLowerCase();
   if (!q.startsWith('/') || !Array.isArray(commands)) return [];
-  return commands
-    .filter((c) => typeof c?.name === 'string' && c.name.toLowerCase().startsWith(q))
-    .sort((a, b) => {
-      const ab = slashBlocked(a, isAnthropic);
-      const bb = slashBlocked(b, isAnthropic);
-      if (ab !== bb) return ab ? 1 : -1;
-      return 0;
-    });
+  const matched = [];
+  for (const c of commands) {
+    if (typeof c?.name !== 'string') continue;
+    const lower = c.name.toLowerCase();
+    if (lower.startsWith(q)) {
+      matched.push({ cmd: c, rank: 0 });
+      continue;
+    }
+    if (q.length > 1) {
+      const colonIdx = lower.indexOf(':');
+      if (colonIdx >= 0) {
+        const afterFirst = lower.slice(colonIdx + 1);
+        const lastColonIdx = lower.lastIndexOf(':');
+        const afterLast = lastColonIdx > colonIdx ? lower.slice(lastColonIdx + 1) : '';
+        if (`/${afterFirst}`.startsWith(q) || (afterLast && `/${afterLast}`.startsWith(q))) {
+          matched.push({ cmd: c, rank: 1 });
+        }
+      }
+    }
+  }
+  matched.sort((a, b) => {
+    const ab = slashBlocked(a.cmd, isAnthropic);
+    const bb = slashBlocked(b.cmd, isAnthropic);
+    if (ab !== bb) return ab ? 1 : -1;
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    return 0;
+  });
+  return matched.map((m) => m.cmd);
 }
 
 /**

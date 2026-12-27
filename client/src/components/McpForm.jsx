@@ -21,10 +21,16 @@ function toolsViewOf(status, d) {
   if (status === 409 && d?.code === 'MCP_NAME_UNSUPPORTED' && typeof d.error === 'string' && d.error) return { kind: 'message', text: d.error };
   if (status !== 200) return { kind: 'error', text: (typeof d?.error === 'string' && d.error) || `读取失败(HTTP ${status})` };
   if (d?.status === 'connected' && Array.isArray(d.tools)) return { kind: 'list', tools: d.tools };
-  if (d?.status === 'failed') return { kind: 'error', text: (typeof d.error === 'string' && d.error.trim()) || '连接失败,命令行没有给出原因' };
+  const sm = typeof d?.serverMessage === 'string' ? d.serverMessage.trim() : '';
+  if (d?.status === 'failed') {
+    const errText = (typeof d.error === 'string' && d.error.trim()) || '';
+    if (errText && sm && !errText.includes(sm)) return { kind: 'error', text: `${errText}\n服务端返回：${sm}` };
+    return { kind: 'error', text: errText || sm || '连接失败,命令行没有给出原因' };
+  }
   const base = TOOL_STATUS_TEXT[d?.status] || `状态:${String(d?.status || '未知')}`;
-  const extra = typeof d?.error === 'string' && d.error.trim() && d.status !== 'needs-session' ? `\n${d.error.trim()}` : '';
-  return { kind: 'message', text: base + extra };
+  const errExtra = typeof d?.error === 'string' && d.error.trim() && d.status !== 'needs-session' ? `\n${d.error.trim()}` : '';
+  const smExtra = sm && d?.status !== 'needs-session' && !errExtra.includes(sm) ? `\n服务端返回：${sm}` : '';
+  return { kind: 'message', text: base + errExtra + smExtra };
 }
 // 工具注解 → 小标签(原生只给名字与注解,不给说明)
 const toolAnnotationTags = (t) => [

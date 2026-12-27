@@ -109,7 +109,7 @@ export function SlashCommandMenu({
               </span>
             )}
             <span className="text-[9px] px-1 py-0.5 bg-canvas-deep text-ink-ghost rounded font-mono shrink-0">
-              {TYPE_LABELS[c.source] || TYPE_LABELS.other}
+              {c.source === 'mcp' && c.mcpKind === 'skill' ? 'MCP 技能' : (TYPE_LABELS[c.source] || TYPE_LABELS.other)}
             </span>
           </button>
         );

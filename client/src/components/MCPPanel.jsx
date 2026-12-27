@@ -13,15 +13,7 @@ import { makeFetchGate } from '../utils/fetchGate.js';
 import { useStore } from '../stores/sessionStore.js';
 import { notifyMcpjsonChanged, MCPJSON_STATE_LABEL, MCPJSON_VIA_LABEL, MCPJSON_DECISION_LABEL, mcpjsonDecisions, mcpjsonCommandLine } from '../utils/mcpjsonApproval.js'; // r249b
 import { usePanelScope } from './PanelScopeContext.jsx';
-
-// /api/mcp/:name/ping 结果 → 展示文案(PingButton 与「添加后自动探测」共用)。
-// 失败时优先展示真实子进程 stderr(后端 spawn 抓的),这才是用户要看的"为什么连不上"。
-function formatPingDetail(d) {
-  const head = `${d.ms}ms${d.httpStatus ? ` · HTTP ${d.httpStatus}` : ''}${d.detail ? ' · ' + d.detail : ''}`;
-  return d.status === 'ok'
-    ? head
-    : `${head}${d.stderr ? '\n\n' + d.stderr : '\n(未捕获到子进程报错;可能是命令静默挂起或网络超时)'}`;
-}
+import { formatPingDetail } from '../utils/mcpPingFormat.js';
 
 // ── 电脑操控卡片(r250:内置 cua-driver)─────────────────────────────────
 // 状态从 GET /api/computer-use/status 读取,提示文案与 testid 对齐 INTERFACE §2.1;
