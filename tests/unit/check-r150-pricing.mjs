@@ -367,14 +367,57 @@ await check('P1 对照:远程表里是不带前缀的旧式 Claude 键、内置�
   expectPrice('claude-3-5-sonnet-x', { tier: 'official-compat', exact: false, in: 100, out: 100, cr: 10, cw: 125 });
 });
 
-// ── P3 / R3 裸别名 ──────────────────────────────────────────
-await check('P3 / R3 裸别名:opus / sonnet / haiku 按 5.5 的价算(原来指向 4.7 / 4.6 / 4.5);fable 按 5.1 的价算(原来指向 5)', async () => {
+// ── P3 / R3 / r310 裸别名与 5.6/5.2/远端分档 ────────────────
+await check('P3 / R3 / r310 裸别名:opus / sonnet 指向 5.6、haiku 指向 5.5(含分档)、fable 指向 5.2(对齐 CLI 2.1.358)', async () => {
   useRemote({});
-  expectPrice('opus', { tier: 'offline', ...V55['claude-opus-5-5'] });
-  expectPrice('sonnet', { tier: 'offline', ...V55['claude-sonnet-5-5'] });
-  expectPrice('haiku', { tier: 'offline', ...HAIKU_BASE });
-  expectPrice('haiku', { tier: 'offline', ...HAIKU_LONG }, '别名 haiku、提示 30 万', 300_000);
-  expectPrice('fable', { tier: 'offline', in: 10, out: 50, cr: 0.25, cw: 12.5 });
+  expectPrice('opus', { tier: 'offline', exact: true, in: 4, out: 20, cr: 0.2, cw: 5, w1h: 8 });
+  expectPrice('sonnet', { tier: 'offline', exact: true, in: 2, out: 10, cr: 0.1, cw: 2.5, w1h: 4 });
+  expectPrice('haiku', { tier: 'offline', exact: true, ...HAIKU_BASE });
+  expectPrice('haiku', { tier: 'offline', exact: true, ...HAIKU_LONG }, '别名 haiku、提示 30 万', 300_000);
+  expectPrice('fable', { tier: 'offline', exact: true, in: 8, out: 40, cr: 0.2, cw: 10, w1h: 16 });
+});
+
+await check('r310 5.6 / 5.2 内置价目与远端 compat 字段(cacheWrite5m/cacheWrite1h/longPrompt 含 snake_case 与聚合边界)', async () => {
+  useRemote({});
+  expectPrice('claude-opus-5-6', { tier: 'offline', exact: true, in: 4, out: 20, cr: 0.2, cw: 5, w1h: 8 });
+  expectPrice('claude-sonnet-5-6', { tier: 'offline', exact: true, in: 2, out: 10, cr: 0.1, cw: 2.5, w1h: 4 });
+  expectPrice('claude-fable-5-2', { tier: 'offline', exact: true, in: 8, out: 40, cr: 0.2, cw: 10, w1h: 16 });
+  expectPrice('claude-mythos-5-2', { tier: 'offline', exact: true, in: 8, out: 40, cr: 0.2, cw: 10, w1h: 16 });
+  expectPrice('claude-fable-5-2-20261201', { tier: 'offline', in: 8, out: 40, cr: 0.2, cw: 10, w1h: 16 });
+
+  // 远端 snake_case gateway 写法 + long_prompt 边界与聚合/逐次判档
+  useRemote({
+    'anthropic/claude-opus-5.9': {
+      input: 6, output: 30, cache_read: 0.3, cache_write_5m: 7.5, cache_write_1h: 12,
+      long_prompt: {
+        above_prompt_tokens: 200_000,
+        input: 9, output: 45, cache_read: 0.45, cache_write_5m: 11.25, cache_write_1h: 18,
+      },
+    },
+  });
+  expectPrice('claude-opus-5-9', { tier: 'official-compat', exact: true, in: 6, out: 30, cr: 0.3, cw: 7.5, w1h: 12 }, '远端恰好等于阈值走基础档', 200_000);
+  expectPrice('claude-opus-5-9', { tier: 'official-compat', exact: true, in: 9, out: 45, cr: 0.45, cw: 11.25, w1h: 18 }, '远端严格大于阈值走高档', 200_001);
+  assert.deepEqual(four('claude-opus-5-9', 200_001).applied, [{ minPromptTokens: 200_000 }]);
+  // 聚合场景(opts.aggregated)不套高档
+  const aggPrice = resolvePrice('claude-opus-5-9', { provider, fullPromptTokens: 300_000, aggregated: true });
+  near(aggPrice.prices.input, 6, 'resolvePrice aggregated=true 走基础档');
+  const aggPanel = aggregateCost('claude-opus-5-9', { input: 300_000, output: 10_000, cacheRead: 0, cacheWrite: 0 }, provider);
+  near(aggPanel.usd, (300_000 * 6 + 10_000 * 30) / M, '远端 long_prompt 汇总面板按基础档');
+  // 逐次明细分别判档(1 次基础档 + 1 次高档)
+  const smallCall = { input_tokens: 100_000, output_tokens: 1000 };
+  const bigCall = { input_tokens: 250_000, output_tokens: 1000 };
+  const msgCost = computeCostForMessage({
+    model: 'claude-opus-5-9',
+    usage: { input_tokens: 350_000, output_tokens: 2000 },
+    usageCalls: [{ usage: smallCall }, { usage: bigCall }],
+  }, provider);
+  near(msgCost.totalUsd, (100_000 * 6 + 1000 * 30 + 250_000 * 9 + 1000 * 45) / M, '远端 long_prompt 逐次判档');
+  // 无明细时按基础档
+  const noCallsCost = computeCostForMessage({
+    model: 'claude-opus-5-9',
+    usage: { input_tokens: 350_000, output_tokens: 2000 },
+  }, provider);
+  near(noCallsCost.totalUsd, (350_000 * 6 + 2000 * 30) / M, '远端 long_prompt 无明细按基础档');
 });
 
 console.log(failed ? `\n${failed} 项失败` : '\n全部通过');

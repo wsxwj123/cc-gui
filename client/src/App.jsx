@@ -13695,7 +13695,7 @@ function MobileModelPage({ permKey }) {
         <div className="flex-1 min-w-0">
           <div className="text-[14px] font-body text-ink">1M 上下文</div>
           <div className="text-[11px] text-ink-faint font-body leading-snug">
-            给当前模型追加 [1m] 后缀。opus-4.6 / sonnet-4.6 原生窗口为 200K，需开启此项才是 1M；opus-4.7 及以上、sonnet-5、fable-5 原生即 1M，开启无额外效果。改动在下一条消息发出时生效。
+            给当前模型追加 [1m] 后缀。opus-4.6 / sonnet-4.6 原生窗口为 200K，需开启此项才是 1M；opus-4.7 及以上、sonnet-5 及以上、haiku-5.5、fable-5 系列原生即 1M，开启无额外效果。改动在下一条消息发出时生效。
           </div>
         </div>
         <span className={`text-[10px] px-2 py-0.5 rounded font-mono shrink-0 ${has1m ? 'bg-accent text-on-accent' : 'bg-canvas-deep text-ink-faint'}`}>

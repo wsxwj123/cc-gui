@@ -36,11 +36,14 @@ await check('上下文窗口:5.5 的其他写法同样是 1M(带日期后缀、�
 await check('上下文窗口对照:既有结论不变', async () => {
   const want = {
     'claude-opus-5': 1_000_000, 'claude-sonnet-5': 1_000_000, 'claude-opus-4-7': 1_000_000, 'claude-opus-4-8': 1_000_000,
-    'claude-fable-5-1': 1_000_000, 'opus': 1_000_000, 'sonnet': 1_000_000,
+    'claude-fable-5-1': 1_000_000, 'claude-fable-5-2': 1_000_000, 'claude-mythos-5-2': 1_000_000,
+    'claude-opus-5-6': 1_000_000, 'claude-sonnet-5-6': 1_000_000, 'opus': 1_000_000, 'sonnet': 1_000_000,
     'claude-opus-4-6': 200_000, 'claude-sonnet-4-6': 200_000, 'claude-sonnet-4-5': 200_000, 'claude-opus-4-5': 200_000,
     'claude-haiku-4-5': 200_000, 'claude-haiku-4-5-20251001': 200_000, 'claude-3-5-haiku-20241022': 200_000, 'haiku': 200_000,
     'claude-sonnet-5-20260101': 200_000,   // 5 代带日期:原来就按保守 200K,不动
-    'claude-opus-5-50': 200_000,           // 不是 5.5
+    'claude-haiku-5-50': 200_000,          // haiku 仅 5.5 原生 1M,数字续接挡回 200K
+    'claude-opus-5-05': 200_000,           // 前导零不进 5.5+ 档
+    'claude-opus-5-500': 200_000,          // 三位数字续接不误中 5.x
     'claude-opus-4-6[1m]': 1_000_000, 'gpt-5.6-sol': 1_050_000, 'kimi-k3': 1_048_576, 'deepseek-chat': 131_072,
   };
   for (const [id, win] of Object.entries(want)) assert.equal(nativeContextWindow(id), win, id);
