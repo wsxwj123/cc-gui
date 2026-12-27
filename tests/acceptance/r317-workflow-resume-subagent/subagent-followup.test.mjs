@@ -60,7 +60,7 @@ test('T14 [历史普通子代理复开追问主路径·行为13] cwd 回填、�
       },
     ]);
 
-    // 第 1 次追问：不传 cwd 测试从母会话记录自动回填
+    // 第 1 次追问：不传 cwd 测试从母会话记录自动回填（default 档下子代理 Read 须走正当权限审批卡）
     const r1 = await inst.api('POST', '/api/subagents/followup', {
       parentSessionId: fx.sid,
       projectHash: inst.projectHash,
@@ -81,8 +81,34 @@ test('T14 [历史普通子代理复开追问主路径·行为13] cwd 回填、�
 
     const sse1 = inst.openSse(r1.body.pid);
     try {
+      // default 档下：主线程越权调用须被白名单直接拒绝（不入审批队列），主线程匹配工具自动放行，
+      // 携带 agent_id 的子代理 Read 不被主线程白名单误拒，而是依全站 default 边界进入人工确认卡
+      const pendingRead = await waitFor(async () => {
+        const res = await inst.api('GET', '/api/permissions/pending');
+        if (res.status !== 200 || !Array.isArray(res.body?.items)) return null;
+        return res.body.items.find((item) => item.sessionId === fx.sid) || null;
+      }, 15_000);
+      assert.ok(pendingRead, 'default 档下子代理 Read 应触发人工确认卡而非卡死或被白名单误拒');
+      assert.equal(pendingRead.toolName, 'Read', `应仅由子代理 Read 触发审批卡，实际工具: ${pendingRead.toolName}`);
+      assert.equal(pendingRead.procId, r1.body.pid);
+      assert.equal(pendingRead.toolInput?.file_path, path.join(inst.ws, 'README.md'));
+      assert.ok(typeof pendingRead.id === 'string' && pendingRead.id.length > 0);
+      assert.ok(typeof pendingRead.nonce === 'string' && pendingRead.nonce.length > 0);
+
+      const approveRes = await inst.api('POST', `/api/permissions/respond/${encodeURIComponent(pendingRead.id)}`, {
+        decision: 'allow',
+        nonce: pendingRead.nonce,
+      });
+      assert.equal(approveRes.status, 200, `审批接口应返回 200: ${approveRes.text}`);
+      assert.equal(approveRes.body?.ok, true);
+
       const done1 = await sse1.waitEvent((e) => e && e.type === 'done', 20_000);
       assert.ok(done1, '第 1 次追问回合应正常结束');
+
+      const afterPending = await inst.api('GET', '/api/permissions/pending');
+      assert.equal(afterPending.status, 200);
+      const remaining = (afterPending.body?.items || []).filter((item) => item.sessionId === fx.sid);
+      assert.equal(remaining.length, 0, `审批放行后不应残留待确认项: ${JSON.stringify(remaining)}`);
     } finally { sse1.close(); }
 
     // 校验工具白名单与子代理 agent_id 豁免
