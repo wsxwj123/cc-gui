@@ -883,8 +883,32 @@ export async function createIsolatedServer(tag, {
       for (const p of cliPids) {
         try { process.kill(p, 'SIGKILL'); } catch {}
       }
+      if (cliPids.size > 0) {
+        const isAlive = (p) => {
+          try { process.kill(p, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+        };
+        const deadline = Date.now() + 1_000;
+        while (Date.now() < deadline && [...cliPids].some(isAlive)) {
+          await sleep(40);
+        }
+      }
       releasePort(port);
-      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      const TRANSIENT_RM_CODES = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM']);
+      const maxPasses = 5;
+      for (let attempt = 0; attempt < maxPasses; attempt += 1) {
+        try {
+          await fs.promises.rm(tmp, { recursive: true, force: true, maxRetries: 12, retryDelay: 120 });
+          break;
+        } catch (err) {
+          if (err?.code === 'ENOENT') break;
+          if (!TRANSIENT_RM_CODES.has(err?.code)) throw err;
+          if (attempt + 1 < maxPasses) {
+            await sleep(150 * (attempt + 1));
+          } else {
+            process.stderr.write(`[r317-harness] cleanup skipped residual ${err.code} on ${tmp}\n`);
+          }
+        }
+      }
     },
   };
 
