@@ -50,6 +50,48 @@ test('claude-resolver: 版本解析、投递模式门控与捆绑 SDK 版本读�
   if (bundledPath) {
     assert.deepEqual(await resolver.getSdkCliVersion(bundledPath), [2, 1, 358], '显式传入捆绑 CLI 路径应短路复用捆绑版本号');
   }
+
+  // POSIX: 忽略 SIGTERM 的探测脚本（含子进程）超时后必须在 <1000ms 内被 -pid SIGKILL 整组杀净
+  if (process.platform !== 'win32') {
+    const pidFile = path.join(ROOT, 'stubborn-probe.pid');
+    const childPidFile = path.join(ROOT, 'stubborn-child.pid');
+    const stubScript = path.join(ROOT, 'stubborn-probe.sh');
+    fs.writeFileSync(
+      stubScript,
+      `#!/bin/sh\ntrap '' TERM\necho $$ > ${JSON.stringify(pidFile)}\nsleep 30 &\necho $! > ${JSON.stringify(childPidFile)}\nwait\n`,
+      { mode: 0o755 },
+    );
+    fs.chmodSync(stubScript, 0o755);
+
+    // 给新建脚本预留 macOS 沙盒/首次 exec 校验时间，确保进入 trap '' TERM 并写出 PID 后再触发超时
+    const probeRes = await resolver.execBinaryProbe(stubScript, [], 900);
+    const tAfterTimeout = Date.now();
+    assert.deepEqual(probeRes, { ok: false, stdout: '' });
+
+    const readPid = (f) => {
+      if (!fs.existsSync(f)) return null;
+      const n = Number(fs.readFileSync(f, 'utf8').trim());
+      return Number.isInteger(n) && n > 0 ? n : null;
+    };
+    const isGone = (pid) => {
+      try { process.kill(pid, 0); return false; } catch (e) { return Boolean(e && e.code === 'ESRCH'); }
+    };
+    const rootPid = readPid(pidFile);
+    const subPid = readPid(childPidFile);
+    assert.ok(rootPid, '假探测脚本应写出自身 PID');
+
+    let allDead = false;
+    while (Date.now() - tAfterTimeout < 1000) {
+      if (isGone(rootPid) && (!subPid || isGone(subPid))) { allDead = true; break; }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    if (!allDead) {
+      try { process.kill(-rootPid, 'SIGKILL'); } catch {}
+      try { process.kill(rootPid, 'SIGKILL'); } catch {}
+      if (subPid) { try { process.kill(subPid, 'SIGKILL'); } catch {} }
+    }
+    assert.equal(allDead, true, '忽略 SIGTERM 的探测进程组必须在 <1000ms 内被 SIGKILL 彻底终止');
+  }
 });
 
 test('chat.js: verifyInitHandshake 链式校验失败立即触发 onErr 且不挂死', async () => {
@@ -362,7 +404,7 @@ test('mcp.js: assertSafeName 防注入、buildAddJsonConfig 与 redactSecretValu
   assert.equal('env' in httpCfg, false, 'http/sse 配置不应附带 env 字段');
   assert.deepEqual(dropped, ['Bad Key']);
 
-  // 脱敏按长度降序替换 >= 4 凭据值，不误伤 < 4 短串
+  // 脱敏按长度降序替换 >= 4 凭据值，同时覆盖含引号/反斜杠的 JSON 转义形式，不误伤 < 4 短串
   const redacted = mcp.redactSecretValues(
     'stderr: failed auth Bearer super-secret-key-123 and key=super-secret-key and short=abc',
     ['super-secret-key', 'Bearer super-secret-key-123', 'abc'],
@@ -370,6 +412,25 @@ test('mcp.js: assertSafeName 防注入、buildAddJsonConfig 与 redactSecretValu
   assert.equal(redacted.includes('super-secret-key'), false);
   assert.equal(redacted.includes('abc'), true);
   assert.equal(redacted.includes('[REDACTED]'), true);
+
+  const trickySecret = 'tok"quote\\slash-9988';
+  const jsonStderr = `CLI_FAIL stdin=${JSON.stringify({ env: { K: trickySecret } })}`;
+  const redactedJson = mcp.redactSecretValues(jsonStderr, [trickySecret]);
+  assert.equal(redactedJson.includes('quote'), false, `JSON 转义凭据必须脱敏: ${redactedJson}`);
+  assert.equal(redactedJson.includes('[REDACTED]'), true);
+
+  // buildAddArgs 兼容直接传入 { command, args }（旧 CLI 回退不误报「命令不能为空」）
+  assert.deepEqual(
+    mcp.buildAddArgs({
+      name: 'compat-srv',
+      transport: 'stdio',
+      scope: 'user',
+      command: 'node',
+      args: ['-e', 'console.log(1)', 'arg with space'],
+      env: { FOO: 'bar' },
+    }),
+    ['mcp', 'add', '-s', 'user', 'compat-srv', '-e', 'FOO=bar', '--', 'node', '-e', 'console.log(1)', 'arg with space'],
+  );
 });
 
 test('chat.js + liveStatus.js: 心跳隔离、api_retry 看门狗保护与等待文案格式化全边界', () => {

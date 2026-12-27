@@ -790,15 +790,19 @@ function killProbeChildTree(child) {
     }
     return null;
   }
-  try { child.kill('SIGTERM'); } catch {}
+  const sendSignal = (sig) => {
+    try { process.kill(-child.pid, sig); }
+    catch { try { child.kill(sig); } catch {} }
+  };
+  sendSignal('SIGTERM');
   const hardKillTimer = setTimeout(() => {
-    try { child.kill('SIGKILL'); } catch {}
+    sendSignal('SIGKILL');
   }, 300);
   hardKillTimer.unref?.();
   return hardKillTimer;
 }
 
-async function execBinaryProbe(binPath, args, timeout = BINARY_PROBE_TIMEOUT_MS) {
+export async function execBinaryProbe(binPath, args, timeout = BINARY_PROBE_TIMEOUT_MS) {
   const spec = claudeExecSpec(binPath, args);
   let cwd;
   try { cwd = ownEmptyDir(); } catch { return { ok: false, stdout: '' }; }
@@ -806,6 +810,7 @@ async function execBinaryProbe(binPath, args, timeout = BINARY_PROBE_TIMEOUT_MS)
     let settled = false;
     let timedOut = false;
     let overflowed = false;
+    let exited = false;
     let outBytes = 0;
     let errBytes = 0;
     let hardKillTimer = null;
@@ -815,6 +820,7 @@ async function execBinaryProbe(binPath, args, timeout = BINARY_PROBE_TIMEOUT_MS)
       child = spawn(spec.file, spec.args, {
         cwd,
         stdio: ['ignore', 'pipe', 'pipe'],
+        detached: !isWin,
         windowsHide: true,
         ...spec.opts,
       });
@@ -823,16 +829,23 @@ async function execBinaryProbe(binPath, args, timeout = BINARY_PROBE_TIMEOUT_MS)
       return;
     }
 
+    const clearHardKill = () => {
+      exited = true;
+      if (hardKillTimer) {
+        clearTimeout(hardKillTimer);
+        hardKillTimer = null;
+      }
+    };
+
     const finish = (ok, stdout = '') => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (hardKillTimer) clearTimeout(hardKillTimer);
       resolve({ ok, stdout });
     };
 
     const abortChild = () => {
-      if (!hardKillTimer) hardKillTimer = killProbeChildTree(child);
+      if (!exited && !hardKillTimer) hardKillTimer = killProbeChildTree(child);
     };
 
     const timer = setTimeout(() => {
@@ -842,6 +855,7 @@ async function execBinaryProbe(binPath, args, timeout = BINARY_PROBE_TIMEOUT_MS)
     }, timeout);
     timer.unref?.();
 
+    child.once('exit', clearHardKill);
     child.stdout?.on('data', (chunk) => {
       if (settled || overflowed) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
@@ -866,8 +880,12 @@ async function execBinaryProbe(binPath, args, timeout = BINARY_PROBE_TIMEOUT_MS)
       }
     });
 
-    child.on('error', () => finish(false, ''));
+    child.on('error', () => {
+      clearHardKill();
+      finish(false, '');
+    });
     child.on('close', (code) => {
+      clearHardKill();
       if (timedOut || overflowed || code !== 0) {
         finish(false, '');
         return;

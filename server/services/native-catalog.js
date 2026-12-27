@@ -579,6 +579,8 @@ export function createNativeCatalog(overrides = {}) {
       const existing = await fsp.readFile(file, 'utf8');
       if (existing === text) {
         await fsp.chmod(file, 0o600).catch(() => {});
+        const nowSec = d.now() / 1000;
+        await fsp.utimes(file, nowSec, nowSec).catch(() => {});
         return file;
       }
     } catch { /* 不存在或不可读:重写 */ }

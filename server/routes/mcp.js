@@ -231,8 +231,12 @@ async function probeStdioStderr(cfg, timeoutMs = 6000) {
     const killTree = () => {
       if (!child || child.pid == null) return;
       try {
-        if (isWin) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-        else process.kill(-child.pid, 'SIGKILL'); // detached → 负 pid 杀整个进程组(连 npx/uvx fork 的子进程)
+        if (isWin) {
+          const killer = spawn(taskkillExePath(), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+          killer.on('error', () => { try { child.kill('SIGKILL'); } catch {} });
+        } else {
+          process.kill(-child.pid, 'SIGKILL'); // detached → 负 pid 杀整个进程组(连 npx/uvx fork 的子进程)
+        }
       } catch { try { child.kill('SIGKILL'); } catch {} }
     };
     const finish = (suffix = '') => {
@@ -313,13 +317,19 @@ export function redactSecretValues(text, secretValues = []) {
   let out = String(text ?? '');
   if (!out || !Array.isArray(secretValues) || secretValues.length === 0) return out;
   const uniq = new Set();
+  const addVariants = (candidate) => {
+    if (typeof candidate !== 'string' || candidate.length < 4) return;
+    uniq.add(candidate);
+    const jsonEscaped = JSON.stringify(candidate).slice(1, -1);
+    if (jsonEscaped.length >= 4) uniq.add(jsonEscaped);
+  };
   for (const raw of secretValues) {
     if (typeof raw !== 'string') continue;
-    if (raw.length >= 4) uniq.add(raw);
+    addVariants(raw);
     const trimmed = raw.trim();
-    if (trimmed.length >= 4) uniq.add(trimmed);
+    addVariants(trimmed);
     const authMatch = /^(?:Bearer|Basic)\s+(\S{4,})$/i.exec(trimmed);
-    if (authMatch && authMatch[1].length >= 4) uniq.add(authMatch[1]);
+    if (authMatch) addVariants(authMatch[1]);
   }
   const sorted = [...uniq].sort((a, b) => b.length - a.length);
   for (const secret of sorted) {
@@ -426,8 +436,12 @@ async function runClaude(args, {
       timedOut = true;
       if (child?.pid != null) {
         try {
-          if (isWin) spawn(taskkillExePath(), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-          else process.kill(-child.pid, 'SIGKILL');
+          if (isWin) {
+            const killer = spawn(taskkillExePath(), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+            killer.on('error', () => { try { child.kill('SIGKILL'); } catch {} });
+          } else {
+            process.kill(-child.pid, 'SIGKILL');
+          }
         } catch { try { child.kill('SIGKILL'); } catch {} }
       }
     }, timeout);
@@ -1383,7 +1397,7 @@ export function buildAddJsonConfig(input, droppedHeaderKeys = []) {
 // export 供单测(tests/unit/check-mcp-add-headers.mjs)直接断言参数组装。
 // droppedHeaderKeys(可选,调用方传入数组):收集因键名非法被丢弃的请求头键,
 // 供 add/编辑端点在响应里带 warning —— 否则用户"保存成功"但该头没提交,连接失败无线索。
-export function buildAddArgs({ name, transport, commandLine, url, env, headers, scope }, droppedHeaderKeys = []) {
+export function buildAddArgs({ name, transport, commandLine, command: rawCommand, args: rawCmdArgs, url, env, headers, scope }, droppedHeaderKeys = []) {
   const args = ['mcp', 'add'];
   if (transport === 'http' || transport === 'sse') args.push('-t', transport);
   args.push('-s', scope || 'user');
@@ -1408,7 +1422,10 @@ export function buildAddArgs({ name, transport, commandLine, url, env, headers, 
     // url 在前,-H/-e 放末尾(变长参数在结尾不会吞掉其它位置参数)。
     args.push(url.trim(), ...headerFlags, ...envFlags);
   } else {
-    const { command, args: cargs } = parseCommandLine(commandLine);
+    const parsed = (typeof rawCommand === 'string' && rawCommand.trim())
+      ? { command: rawCommand.trim(), args: Array.isArray(rawCmdArgs) ? rawCmdArgs.map(String) : [] }
+      : parseCommandLine(commandLine);
+    const { command, args: cargs } = parsed;
     if (!command) throw badRequestError('命令不能为空');
     // -e 在 -- 之前;-- 之后是子进程命令,会终止 -e 的变长吞噬。
     args.push(...envFlags, '--', command, ...cargs);

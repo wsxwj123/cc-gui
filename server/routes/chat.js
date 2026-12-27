@@ -45,7 +45,7 @@ import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWith
 import { liveRegistration } from '../services/cli-session-registry.js';
 import { setLiveQueryLookup, pickLiveQueries } from '../services/native-catalog.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
-import { NATIVE_GUI_MODES, MODE_STRICTNESS, isCliModeWider, isConfirmCommand, isDangerousCommand, isNarrowConfirmCommand, modeBreadth, nativeModeHookDecision, strictestPermissionMode } from '../utils/perm-shared.js';
+import { NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, isDangerousCommand, isNarrowConfirmCommand, modeBreadth, nativeModeHookDecision, strictestPermissionMode } from '../utils/perm-shared.js';
 import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 import { normalizeRewindResult, outcomeOfRejection, rewindFailure } from '../services/native-file-rewind.js';
@@ -3101,7 +3101,9 @@ function wakeTurnStarters(slot, ok) {
 export function waitTurnStartup(slot, timeoutMs = CHAT_START_TIMEOUT_MS) {
   if (slot.turnSawLine) return Promise.resolve(true);
   if (slot.startTimedOut) return Promise.resolve(false);
-  const effectiveMs = typeof slot.startupRemainingMs === 'number' ? slot.startupRemainingMs : timeoutMs;
+  const effectiveMs = typeof slot.startupRemainingMs === 'number'
+    ? slot.startupRemainingMs
+    : (typeof slot.startupDeadline === 'number' ? Math.max(100, slot.startupDeadline - Date.now()) : timeoutMs);
   return new Promise((resolve) => {
     const waiter = (ok) => { clearTimeout(timer); resolve(ok !== false); };
     const timer = setTimeout(() => {
@@ -4246,7 +4248,6 @@ async function handleChatPost(req, res) {
   if (!internal) clearUserWaiting(sessionId);
   slot.nulWatcher = startWinNulWatcher(workingDir);
   if (turnRecord) bindTurnRecord(turnRecord, procId, slot); // R13:本回合的权威身份就此落位
-  armTurnStartup(slot); // R13:冷启路径才等初始化(复用路径上面已置 turnSawLine=true)
   notifyTurnStart(slot, procId, false, turnTag, req, turnParams); // r151b:回合开始(没挂接 = 跳过)
 
   // 首条用户消息(streaming-input);保持 input 打开作 control 通道。
@@ -4282,6 +4283,10 @@ async function handleChatPost(req, res) {
   const cliVer = await getSdkCliVersion(claudePath);
   slot.cliVersion = Array.isArray(cliVer) ? cliVer : null;
   const delivery = resolveDeliveryModes(cliVer);
+  // R13 / r313:前置路径/版本探测完成后、临近起子进程前统一武装 15s 启动超时，与 initTimer 共用同一截止时刻。
+  const startupDeadline = Date.now() + CHAT_START_TIMEOUT_MS;
+  slot.startupDeadline = startupDeadline;
+  armTurnStartup(slot, Math.max(100, startupDeadline - Date.now()));
   const options = {
     model,
     ...mcpjsonStrict,
@@ -5138,12 +5143,15 @@ async function handleChatPost(req, res) {
     });
   };
   if (requireInitVerify) {
-    const startDeadline = Date.now() + CHAT_START_TIMEOUT_MS;
+    const startDeadline = typeof slot.startupDeadline === 'number'
+      ? slot.startupDeadline
+      : (Date.now() + CHAT_START_TIMEOUT_MS);
+    const initWaitMs = Math.max(100, startDeadline - Date.now());
     let initTimer = null;
     const initOutcome = await Promise.race([
       initVerifyPromise.then(() => ({ ok: true }), (e) => ({ ok: false, err: e })),
       new Promise((resolve) => {
-        initTimer = setTimeout(() => resolve({ ok: false, err: new Error('命令行 15 秒内未确认加载会话安全设置层/受控 MCP 服务，已中止启动') }), CHAT_START_TIMEOUT_MS);
+        initTimer = setTimeout(() => resolve({ ok: false, err: new Error('命令行 15 秒内未确认加载会话安全设置层/受控 MCP 服务，已中止启动') }), initWaitMs);
         initTimer.unref?.();
       }),
     ]);
