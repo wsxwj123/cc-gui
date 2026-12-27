@@ -1087,6 +1087,63 @@ test('R2 安全审计封堵：受保护配置通配绕过、Windows 盘根与无
       );
     }
     assert.equal(fs.existsSync(settingsFile), false);
+
+    // 4) R3 一刀切封堵回归断言：. / .. 段、盘符相对路径、花括号内通配、静态锚点软链 .claude、shell 保留字与版本化解释器及高危子命令
+    const linkDir = path.join(ws, 'cfg-link');
+    fs.symlinkSync(path.join(ws, '.claude'), linkDir);
+    const r3Rejected = [
+      'Edit(.claude/./settings.json)',
+      'Edit(//Users/alice/.claude/sub/../settings*.json)',
+      'Edit(//Users/alice/ws/{.claud*,foo}/settings.json)',
+      'Edit(//Users/alice/ws/*/{settings*.json,foo})',
+      'Edit(//Users/alice/ws/{.claude.js*,foo})',
+      'Edit(src/*/../../outside.txt)',
+      'Edit(src/*/../../**)',
+      'Edit(//Users/alice/ws/a/*/../../../../**)',
+      'Edit(C:/foo/*/../../../**)',
+      'Edit(C:foo/**)',
+      'Edit(C:../**)',
+      'Edit(C:settings.json)',
+      `Edit(/${path.join(linkDir, '*', 'foo.txt')})`,
+      'Bash(.:*)',
+      'Bash(! env:*)',
+      'Bash(! bash:*)',
+      'Bash(python3.11:*)',
+      'Bash(python3.12 -c:*)',
+      'Bash(python2:*)',
+      'Bash(osascript -e:*)',
+      'Bash(npx -y:*)',
+      'Bash(uvx ruff:*)',
+      'Bash(bunx tsc:*)',
+      'Bash(pnpx vite:*)',
+      'Bash(uv run:*)',
+      'Bash(git -c:*)',
+      'Bash(git -c core.sshCommand=evil status:*)',
+      'Bash(git --exec-path=/tmp:*)',
+      'Bash(git --git-dir=/tmp:*)',
+      'Bash(git config:*)',
+      'Bash(npm exec:*)',
+      'Bash(npm run:*)',
+      'Bash(pnpm dlx:*)',
+      'Bash(yarn dlx:*)',
+    ];
+    for (const r of r3Rejected) {
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), false, `R3 必须拒绝: ${r}`);
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: null, home }), false, `R3 无 cwd 同样必须拒绝: ${r}`);
+    }
+
+    const r3Accepted = [
+      'Edit(//Users/alice/ws/src/app.js)',
+      `Edit(/${path.join(ws, 'src', 'app.js')})`,
+      'Bash(echo hello)',
+      'Bash(git status)',
+      'Bash(git status:*)',
+      'Bash(npm test:*)',
+      'Bash(npm run test:*)',
+    ];
+    for (const r of r3Accepted) {
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), true, `R3 合法规则不应误杀: ${r}`);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

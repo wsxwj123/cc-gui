@@ -61,14 +61,14 @@ export { withSettingsWriteLock };
  */
 export async function appendUserAllowRules(
   ruleStrings,
-  { settingsPath = SETTINGS_PATH, onSelfPermWrite = null, home = homedir() } = {},
+  { settingsPath = SETTINGS_PATH, onSelfPermWrite = null, home = homedir(), cwd = null } = {},
 ) {
   const normalized = Array.isArray(ruleStrings)
     ? [...new Set(ruleStrings.filter((r) => typeof r === 'string' && r.trim()).map((r) => r.trim()))]
     : [];
   if (!normalized.length) return { rules: [], added: [] };
   for (const rule of normalized) {
-    if (!isSafeAlwaysAllowRule(rule, { home })) {
+    if (!isSafeAlwaysAllowRule(rule, { home, cwd })) {
       const err = new Error(`拒绝写入不安全或格式非法的永久权限规则：${rule}`);
       err.status = 409;
       err.code = 'ALWAYS_ALLOW_SUPPRESSED';

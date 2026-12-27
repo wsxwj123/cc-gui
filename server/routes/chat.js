@@ -2606,8 +2606,9 @@ export function makeCanUseTool(slot) {
       const r = await ask();
       if (r.decision === 'allow') {
         // 批准计划 → 切到执行档(写仍弹窗)。SDK 模式切换由前端额外 POST /chat/permission-mode
-        // 完成;这里更新 guiMode 供本回合后续 canUseTool 判定。
+        // 完成;这里更新 guiMode 与 effectiveMode 供本回合后续 canUseTool 判定。
         slot.guiMode = 'acceptEdits';
+        slot.effectiveMode = 'acceptEdits';
         return { behavior: 'allow', updatedInput: input };
       }
       // 切档重裁(resolvePendingForSession)送来的 U5 deny:用户已切出规划,不能再附
@@ -5522,7 +5523,7 @@ async function handleChatPostInner(req, res, contCtx) {
                   }
                   const denialId = randomUUID();
                   if (always) {
-                    await appendUserAllowRules(targetRules, { onSelfPermWrite: noteSelfPermissionWrite });
+                    await appendUserAllowRules(targetRules, { onSelfPermWrite: noteSelfPermissionWrite, cwd: slot.cwd });
                     if (!isStillActive() || !sessionIsStillAutoMode(targetSid)) return { stale: true };
                     let hotApplied = false;
                     try {
