@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r311-acc-')));
@@ -43,9 +43,10 @@ let srvProc = null;
 let baseUrl = '';
 
 async function startHarness() {
+  const memoryRoutesUrl = pathToFileURL(path.join(repoRoot, 'server/routes/memory.js')).href;
   const script = `
     import express from 'express';
-    import memoryRoutes from ${JSON.stringify(path.join(repoRoot, 'server/routes/memory.js'))};
+    import memoryRoutes from ${JSON.stringify(memoryRoutesUrl)};
     const app = express();
     app.use(express.json());
     app.use('/api', memoryRoutes);
@@ -88,8 +89,25 @@ test.before(async () => {
   await startHarness();
 });
 
-test.after(() => {
-  if (srvProc && !srvProc.killed) srvProc.kill('SIGTERM');
+test.after(async () => {
+  if (srvProc && srvProc.exitCode === null && srvProc.signalCode === null) {
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        try { srvProc.kill('SIGKILL'); } catch {}
+        resolve();
+      }, 2000);
+      srvProc.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      try {
+        srvProc.kill('SIGTERM');
+      } catch {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+  }
   fs.rmSync(TMP, { recursive: true, force: true });
 });
 
