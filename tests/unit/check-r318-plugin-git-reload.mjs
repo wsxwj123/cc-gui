@@ -4,8 +4,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import express from 'express';
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r318-unit-')));
 const HOME = path.join(ROOT, 'home');
@@ -31,6 +33,7 @@ const {
 } = await import('../../server/utils/plugin-git-url.js');
 
 const {
+  default: mcpRouter,
   parsePluginCliJson,
   isPluginCommandConfirmationRequired,
   readMarketplacePluginsSafely,
@@ -83,6 +86,14 @@ test('Git URL 规范化：合法 https:// 与 git@ 路径、端口、#ref 准确
   const pubIp = normalizePluginGitUrl('https://93.184.216.34/team/plug');
   assert.equal(pubIp.host, '93.184.216.34');
   assert.equal(pubIp.normalizedUrl, 'https://93.184.216.34/team/plug.git');
+
+  // HTTPS 大写 .GIT / 混合大小写 .Git 强制归一化为小写 .git
+  const upperGit = normalizePluginGitUrl('https://github.com/Owner/Repo.GIT#v1');
+  assert.equal(upperGit.repoPath, 'Owner/Repo.git');
+  assert.equal(upperGit.normalizedUrl, 'https://github.com/Owner/Repo.git');
+  assert.equal(upperGit.canonicalSpec, 'https://github.com/Owner/Repo.git#v1');
+  const mixedGit = normalizePluginGitUrl('https://codeberg.org/team/Plug.Git/');
+  assert.equal(mixedGit.normalizedUrl, 'https://codeberg.org/team/Plug.git');
 });
 
 test('Git URL 协议与语法白名单：非字符串/非法协议/本地路径/元字符/端口:0/非法#ref/明文凭据全拦截', () => {
@@ -268,13 +279,26 @@ test('双栈 DNS 守卫：全公网、全 198.18 fake-IP、混杂受限段拦截
     (e) => e instanceof PluginGitUrlError && e.code === 'BLOCKED_HOST',
   );
 
-  // 单标签虚构 SSH 别名与解析失败 → fail-closed DNS_FAILED
+  // 单标签虚构 SSH 别名与解析失败 → fail-closed DNS_FAILED；
+  // 即使 DNS 返回公网 IP、Clash 198.18 Fake-IP 或内网 IP 也一律拒报 BLOCKED_HOST（0% 放行）
   await assert.rejects(
     () => assertSafePluginGitUrl('git@my-custom-alias:org/plug.git', {
       lookup: async () => { throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' }); },
     }),
     (e) => e instanceof PluginGitUrlError && e.code === 'DNS_FAILED',
   );
+  for (const resolved of [
+    [{ address: '140.82.121.4', family: 4 }],
+    [{ address: '198.18.0.42', family: 4 }],
+    [{ address: '10.0.0.5', family: 4 }],
+  ]) {
+    await assert.rejects(
+      () => assertSafePluginGitUrl('git@alias:org/repo.git', {
+        lookup: async () => resolved,
+      }),
+      (e) => e instanceof PluginGitUrlError && e.status === 400 && e.code === 'BLOCKED_HOST',
+    );
+  }
   await assert.rejects(
     () => assertSafePluginGitUrl('https://nope.example.com/org/plug.git', {
       lookup: async () => [],
@@ -460,10 +484,11 @@ test('混合大小写代理环境变量清理与探活：Http_Proxy / Https_Prox
   assert.equal('HTTP_PROXY' in cleaned, false);
   assert.equal(cleaned.KEEP_ME, 'ok');
 
-  // HTTPS 路径：marketplaceProxyEnv 探活全部大小写变体，死代理全删，活代理保留
+  // HTTPS 路径：marketplaceProxyEnv 探活全部大小写变体，死代理全删，活代理保留且不再触发 detect 二次注入
   const probed = [];
+  let detectCalled = false;
   const aliveEnv = await marketplaceProxyEnv(
-    async () => null,
+    async () => { detectCalled = true; return 'http://127.0.0.1:7897'; },
     {
       Http_Proxy: 'http://dead-proxy:1',
       Https_Proxy: 'http://alive-proxy:8080',
@@ -476,19 +501,62 @@ test('混合大小写代理环境变量清理与探活：Http_Proxy / Https_Prox
     },
   );
   assert.equal(probed.length, 3);
+  assert.equal(detectCalled, false, '已存在存活的混合大小写代理时不得再调用 detect 二次注入');
   assert.equal('Http_Proxy' in aliveEnv, false, '死的 Http_Proxy 必须被删除');
   assert.equal('All_Proxy' in aliveEnv, false, '死的 All_Proxy 必须被删除');
+  assert.equal('HTTPS_PROXY' in aliveEnv, false, '不得二次写入 HTTPS_PROXY 覆盖 Https_Proxy');
+  assert.equal('https_proxy' in aliveEnv, false, '不得二次写入 https_proxy 覆盖 Https_Proxy');
   assert.equal(aliveEnv.Https_Proxy, 'http://alive-proxy:8080', '活的 Https_Proxy 应保留');
   assert.equal(aliveEnv.KEEP_ME, 'ok');
+
+  // 无任何存活代理时正常触发 detect 补全标准代理键
+  let detectFallbackCalled = false;
+  const fallbackEnv = await marketplaceProxyEnv(
+    async () => { detectFallbackCalled = true; return 'http://127.0.0.1:7897'; },
+    { Http_Proxy: 'http://dead-proxy:1', KEEP_ME: 'ok' },
+    async (u) => u.includes('7897'),
+  );
+  assert.equal(detectFallbackCalled, true);
+  assert.equal(fallbackEnv.HTTPS_PROXY, 'http://127.0.0.1:7897');
+  assert.equal('Http_Proxy' in fallbackEnv, false);
 });
 
-test('sanitizeReloadReasonText 脱敏水位：CSI/OSC/DCS/C1、userinfo@、Bearer/Basic、Auth 头、主流密钥前缀与敏感键值', () => {
+test('install-git 前置 cfg.unsafe 拦截：不安全 CLAUDE_CONFIG_DIR（未传 pluginName）零外部子进程直接返 400 MARKETPLACE_PATH_UNSAFE', async () => {
+  const app = express();
+  app.use(express.json());
+  app.use('/api', mcpRouter);
+  const server = http.createServer(app);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const prevCfg = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    process.env.CLAUDE_CONFIG_DIR = 'relative/unsafe/dir';
+    // 用字面公网 IPv4 避免真实外网 DNS 查询，直达步骤 3.5 的 cfg.unsafe 门禁
+    const spec = 'https://93.184.216.34/team/plug.git';
+    const res = await fetch(`http://127.0.0.1:${port}/api/plugins/install-git`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: spec, confirmedSpec: spec }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 400);
+    assert.equal(body.code, 'MARKETPLACE_PATH_UNSAFE');
+    assert.equal(typeof body.error, 'string');
+  } finally {
+    if (prevCfg === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevCfg;
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('sanitizeReloadReasonText 脱敏水位：CSI/OSC/DCS/C1、userinfo@（含密码内 @）、Bearer/Basic、Auth 头、主流密钥前缀与敏感键值', () => {
   const dirty = [
     '\x1b]0;evil-osc-title\x07',
     '\x1b]52;c;base64data\x1b\\',
     '\x1bP1$rDCS_PAYLOAD\x1b\\',
     '\x1b[31merr\x1b[0m\x90hidden\x9c',
     'https://alice:TopPass99@git.example.com/o/r.git',
+    'https://bob:p@ss@Word77@git.example.com/o/r.git',
     'Authorization: Bearer ghp_LeakyGitHubToken123456',
     'Proxy-Authorization: Basic dXNlcjpwYXNz',
     'sk-ant-api03-SecretClaudeKey12345',
@@ -501,13 +569,15 @@ test('sanitizeReloadReasonText 脱敏水位：CSI/OSC/DCS/C1、userinfo@、Beare
     '?access_token=QuerySecret777',
   ].join(' ');
 
-  const out = sanitizeReloadReasonText(dirty, 200);
-  assert.ok(out.length <= 200);
+  const out = sanitizeReloadReasonText(dirty, 400);
+  assert.ok(out.length <= 400);
   for (const leaked of [
     'evil-osc-title',
     'base64data',
     'DCS_PAYLOAD',
     'TopPass99',
+    'p@ss',
+    'Word77',
     'ghp_LeakyGitHubToken123456',
     'dXNlcjpwYXNz',
     'sk-ant-api03-SecretClaudeKey12345',
@@ -603,6 +673,16 @@ test('chatCompatKey 拆分 pluginsFp/pluginStamp 与 withPluginStateSynced 防 T
     withPluginStateSynced(kAfter, { pluginsFp: JSON.parse(kProviderChanged).pluginsFp, pluginStamp: JSON.parse(kProviderChanged).pluginStamp }),
     kProviderChanged,
   );
+
+  // 带 UTF-8 BOM 的 settings.json 正常解析，不误退回 unreadable
+  const bomPayload = JSON.stringify({
+    env: { ANTHROPIC_BASE_URL: 'https://b.example' },
+    enabledPlugins: { 'p1@m1': true },
+  });
+  writeWithMtime(settingsFile, `\uFEFF${bomPayload}`);
+  const kBom = chatCompatKey(baseArgs);
+  assert.equal(kBom, kProviderChanged, '带 UTF-8 BOM 的 settings.json 应产出与无 BOM 一致的兼容键');
+  assert.equal(JSON.parse(kBom).settingsFp.startsWith('unreadable:'), false);
 });
 
 test('热重载单槽锁、初始化态、能力门禁、errorCount>0、并发互斥与超时隔离（零 UnhandledPromiseRejection）', async () => {

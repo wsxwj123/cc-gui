@@ -370,8 +370,10 @@ function validateRepoSegments(rawPath, { ensureGitSuffix }) {
   if (/\.json$/i.test(last)) {
     throw new PluginGitUrlError('INVALID_GIT_URL', 400, '不支持指向 .json 文件，请输入 Git 仓库地址');
   }
-  if (ensureGitSuffix && !/\.git$/i.test(last)) {
-    segments[segments.length - 1] = `${last}.git`;
+  if (ensureGitSuffix) {
+    segments[segments.length - 1] = /\.git$/i.test(last)
+      ? last.replace(/\.git$/i, '.git')
+      : `${last}.git`;
   }
   return segments;
 }
@@ -565,6 +567,15 @@ export async function assertSafePluginGitUrl(rawInput, { lookup = dns.lookup, ti
   if (!Array.isArray(records) || records.length === 0) {
     throw new PluginGitUrlError('DNS_FAILED', 400, `无法解析仓库主机名「${parsed.host}」`);
   }
+  // 无点单标签主机（仅 git@ SSH 别名可能到达此处）：绝不放行任何解析结果
+  // （防 Clash Fake-IP 或企业 DNS search suffix 补全导致走 ~/.ssh/config 别名/ProxyCommand 绕过）。
+  if (!parsed.host.includes('.')) {
+    throw new PluginGitUrlError(
+      'BLOCKED_HOST',
+      400,
+      `SSH 仓库主机「${parsed.host}」必须为完整公网域名（FQDN），禁止使用无点单标签别名`,
+    );
+  }
   const addresses = records.map((r) => (typeof r === 'string' ? r : r?.address));
   if (addresses.some((addr) => typeof addr !== 'string' || !addr)) {
     throw new PluginGitUrlError('BLOCKED_HOST', 400, '目标域名 DNS 解析结果异常，已拒绝连接');
@@ -615,7 +626,7 @@ export function isPluginSensitiveKey(key) {
 export function sanitizePluginErrorText(value, limit = PLUGIN_ERROR_FIELD_LIMIT) {
   let text = stripPluginAnsi(value);
   text = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cf}\u034f\u180b-\u180f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '');
-  text = text.replace(/\b([a-z][a-z\d+.-]*:\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@');
+  text = text.replace(/\b([a-z][a-z\d+.-]*:\/\/)([^/\s]+)@/gi, '$1[REDACTED]@');
   text = text.replace(/\b((?:Proxy-)?Authorization\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]');
   text = text.replace(/\b(Bearer|Basic)\s+(?:"[^"]*"|'[^']*'|[^\s"',;}\]]+)/gi, '$1 [REDACTED]');
   text = text.replace(

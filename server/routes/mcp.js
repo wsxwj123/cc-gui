@@ -11,6 +11,7 @@ import { syncMcpToAgents } from './agents.js';
 import { assertPublicBaseURL } from './settings.js';
 import { claudeCommand, winLivePathDirsAsync, resolveClaude, cliSupportsAddJsonStdin } from '../utils/claude-resolver.js';
 import { winCmdSpawnSpec, taskkillExePath } from '../utils/win-cmd.js';
+import { readRegularFileCapped } from '../utils/read-capped.js';
 import { detectUv, detectLocalProxy, probeTcp, isLoopbackProxyHost } from './version-check.js';
 import { searchRegistry, browseRegistry } from '../services/mcp-registry.js';
 import { assertWritable, isConfigGuardError, sendConfigGuardError } from '../utils/guarded-json.js';
@@ -537,7 +538,14 @@ export async function listToolsFromCfg(cfg, timeoutMs = 15000) {
     const finish = (tools, note) => {
       if (done) return; done = true;
       clearTimeout(timer);
-      try { if (isWin && child?.pid) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); else child?.kill('SIGKILL'); } catch {}
+      try {
+        if (isWin && child?.pid) {
+          const killer = spawn(taskkillExePath(), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+          killer.on('error', () => { try { child.kill('SIGKILL'); } catch {} });
+        } else {
+          child?.kill('SIGKILL');
+        }
+      } catch {}
       resolve({ transport: 'stdio', tools, note });
     };
     child.on('error', (e) => finish(null, e.code === 'ENOENT' ? missingCommandHint(cfg.command) : `启动失败: ${e.message}`));
@@ -2168,10 +2176,14 @@ export async function marketplaceProxyEnv(
     const inherited = env[key];
     if (!inherited || !(await probe(inherited))) delete env[key];
   }
-  const detected = await Promise.resolve().then(() => detect({ baseEnv: env })).catch(() => null);
-  if (detected && await probe(detected)) {
-    for (const key of PLUGIN_PROXY_KEYS) {
-      if (!env[key]) env[key] = detected;
+  // r318: 存在任意大小写已存活代理键时跳过 detect 补全，避免 Windows 混合大小写代理键冲突覆盖用户显式配置。
+  const hasAliveProxy = Object.keys(env).some((k) => PLUGIN_PROXY_KEY_NAMES_LOWER.has(k.toLowerCase()));
+  if (!hasAliveProxy) {
+    const detected = await Promise.resolve().then(() => detect({ baseEnv: env })).catch(() => null);
+    if (detected && await probe(detected)) {
+      for (const key of PLUGIN_PROXY_KEYS) {
+        if (!env[key]) env[key] = detected;
+      }
     }
   }
   return env;
@@ -2633,10 +2645,12 @@ function cleanManifestField(value, maxLen) {
     .slice(0, maxLen);
 }
 
-async function readPluginJsonFile(filePath, label, { allowMissing = false } = {}) {
+const PLUGIN_JSON_MAX_BYTES = 16 * 1024 * 1024;
+
+async function readPluginJsonFile(filePath, label, { allowMissing = false, maxBytes = PLUGIN_JSON_MAX_BYTES } = {}) {
   let raw;
   try {
-    raw = await readFile(filePath, 'utf-8');
+    raw = await readRegularFileCapped(filePath, maxBytes);
   } catch (err) {
     if (allowMissing && err?.code === 'ENOENT') return null;
     if (err?.code !== 'ENOENT') {
@@ -2722,7 +2736,7 @@ export async function readMarketplacePluginsSafely(marketplace, { env = process.
 
   let manifest;
   try {
-    manifest = await readPluginJsonFile(realManifest, 'marketplace.json');
+    manifest = await readPluginJsonFile(realManifest, 'marketplace.json', { maxBytes: MARKETPLACE_MANIFEST_MAX_BYTES });
   } catch {
     throw new PluginGitUrlError('MARKETPLACE_MANIFEST_INVALID', 400, '市场清单 JSON 解析失败');
   }
@@ -2878,6 +2892,12 @@ router.post('/plugins/install-git', async (req, res) => {
       requestedPluginName = req.body.pluginName;
     }
 
+    // 3.5. 在启动任何外部子进程前强制校验 CLAUDE_CONFIG_DIR 安全性（防不安全路径触发无谓克隆）
+    const cfgCheck = cliConfigDir(process.env, homedir());
+    if (cfgCheck.unsafe) {
+      return sendGitPluginError(res, 400, 'MARKETPLACE_PATH_UNSAFE', 'CLAUDE_CONFIG_DIR 配置路径不安全，已拒绝安装');
+    }
+
     // 4. 构建安全子进程环境：固定 GIT_TERMINAL_PROMPT=0；SSH 绝不注入 HTTP 代理
     let childEnv;
     if (parsed.protocol === 'https') {
@@ -3002,12 +3022,13 @@ router.post('/plugins/install-git', async (req, res) => {
         '该插件需在本地执行未经审批的安装命令或脚本，已基于安全策略拦截（请在终端核验后手动安装）',
       );
     }
+    const installMissingJson = installJson === null;
     const installHasFailureCode = typeof installJson?.failureCode === 'string' && installJson.failureCode.trim().length > 0;
     const installOutcomeNotOk = typeof installJson?.outcome === 'string'
       && installJson.outcome.trim().length > 0
       && !/^(?:ok|success|succeeded|installed|already_installed)$/i.test(installJson.outcome.trim());
-    if (!installRes.ok || installHasFailureCode || installOutcomeNotOk) {
-      const detail = installRes.cliError?.details || pluginCliError('plugin-install', installRes.error || new Error(installJson?.message || '安装插件失败')).details;
+    if (!installRes.ok || installMissingJson || installHasFailureCode || installOutcomeNotOk) {
+      const detail = installRes.cliError?.details || pluginCliError('plugin-install', installRes.error || new Error(installJson?.message || '安装插件失败（CLI 未返回有效结果）')).details;
       const timedOut = detail?.code === 'CLI_TIMEOUT';
       return sendGitPluginError(
         res,

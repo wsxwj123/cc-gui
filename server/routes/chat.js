@@ -2571,7 +2571,7 @@ function readSettingsSplit() {
   if (settingsSplitCache.path === settingsPath && mtime === settingsSplitCache.mtime) return settingsSplitCache;   // 快路:IO 与旧版等价
   let nonPerm = '', perm = '', pluginsFp = '';
   try {
-    const s = JSON.parse(readFileSync(settingsPath, 'utf8')) || {};
+    const s = JSON.parse(readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '')) || {};
     perm = JSON.stringify(s.permissions ?? null);
     delete s.permissions;
     // r318: 拆分插件相关配置指纹，使热重载成功时可仅同步 pluginsFp 而不掩盖 Provider/MCP/权限改动。
@@ -4706,6 +4706,10 @@ async function handleChatPost(req, res) {
         const now = Date.now();
         const idleMs = idleMsNow();
         if (idleMs === null) { slot.idleTimer = null; return; } // 用户中途改成 never:不再自动关
+        if (slot.reloadingPlugins || slot.reservedBy) {
+          slot.idleTimer = setTimeout(idleReclaim, idleMs);
+          return;
+        }
         if (hasFreshLiveTask(slot.liveTasks, now)) {
           slot.idleTimer = setTimeout(idleReclaim, idleMs);
           return;
