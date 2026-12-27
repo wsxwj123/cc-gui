@@ -34,6 +34,7 @@ import { processAlive, processStartTime } from './cli-session-registry.js';
 import {
   buildCommandList, buildMcpCommandList, mergeAgentLists, agentInfoFromFile,
   parsePluginDetails, pluginDetailsArgs, isPluginNameOk, cleanText, cleanMultiline,
+  parseMcpServerMessage,
 } from './native-catalog-parse.js';
 
 // 命令行层设置(优先级高于用户、工作区、本地三层)。disableAllHooks 挡住四层的会话开始 / 结束钩子(E10);
@@ -930,9 +931,8 @@ export function createNativeCatalog(overrides = {}) {
       out.tools = null;
       const reason = cleanText(s?.error);
       let sm = cleanText(s?.serverMessage, 500);
-      if (!sm && typeof s?.error === 'string' && /Server message:/i.test(s.error)) {
-        const m = s.error.match(/Server message:\s*([^\r\n]+)/i);
-        if (m) sm = cleanText(m[1], 500);
+      if (!sm && typeof s?.error === 'string') {
+        sm = parseMcpServerMessage(s.error);
       }
       if (sm) out.serverMessage = sm;
       if (reason) out.error = reason;

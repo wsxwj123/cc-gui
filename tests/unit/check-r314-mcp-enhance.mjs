@@ -10,7 +10,11 @@ import {
   probeHttpJsonRpcError,
 } from '../../server/routes/mcp.js';
 import { assertPublicBaseURL } from '../../server/routes/settings.js';
-import { buildMcpCommandList, MCP_SKILL_DESC } from '../../server/services/native-catalog-parse.js';
+import { buildMcpCommandList, MCP_SKILL_DESC, parseMcpServerMessage as parseMcpServerMessageFromParse } from '../../server/services/native-catalog-parse.js';
+import { createNativeCatalog } from '../../server/services/native-catalog.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { formatPingDetail } from '../../client/src/utils/mcpPingFormat.js';
 import { filterSlashCommands } from '../../client/src/utils/slashCommands.js';
 
@@ -363,6 +367,178 @@ await check('U15 filterSlashCommands: 冒号后段匹配、整串优先、第三
   ]);
   assert.strictEqual(got[0], src[2], '不克隆原对象');
   assert.deepEqual(src.map((c) => c.name), snap, '不修改入参数组');
+});
+
+// ── 7. 审查修复回归覆盖（HTML/script/孤立<、零宽+前导/、多事件 SSE、共享解析、maxBytes 夹紧）──
+await check('U16 extractJsonRpcErrorMessage: 剥除 script/style（含未闭合尾部）与注释、块标签识别 HTML、纯文本不误吞孤立 <', () => {
+  // <script>/<style> 及其正文、未闭合尾部、HTML 注释均不得泄露
+  assert.equal(
+    extractJsonRpcErrorMessage('<div><script>alert("xss")</script><style>body{color:red}</style></div>', ''),
+    '',
+  );
+  assert.equal(
+    extractJsonRpcErrorMessage('<script>alert(1) // unclosed tail', ''),
+    '',
+  );
+  assert.equal(
+    extractJsonRpcErrorMessage('<html><head><title>502 <!-- secret --> <script>evil()</script> Bad Gateway</title></head></html>', 'text/html'),
+    '502     Bad Gateway',
+  );
+  // 常见 HTML 块标签开头识别为 HTML：有 h1 提取标题，无标题返回空串
+  assert.equal(
+    extractJsonRpcErrorMessage('<div><h1>504 Gateway Timeout</h1><p>try again</p></div>', ''),
+    '504 Gateway Timeout',
+  );
+  assert.equal(
+    extractJsonRpcErrorMessage('<p>internal proxy error</p>', ''),
+    '',
+  );
+  // 纯文本中的孤立 `<` 不吞到下一个 `>`；末尾未闭合 <script> 仍被剥除
+  const isolated = extractJsonRpcErrorMessage('Value < 10 for <token>', 'text/plain');
+  assert.match(isolated, /^Value < 10 for/);
+  assert.equal(
+    extractJsonRpcErrorMessage('Threshold a < b and c > d', 'text/plain'),
+    'Threshold a < b and c > d',
+  );
+  assert.equal(
+    extractJsonRpcErrorMessage('Rate limit exceeded <script>alert(1)', 'text/plain'),
+    'Rate limit exceeded',
+  );
+  // 线性性能：64KB 重复未闭合 `<script` 与 `<a ` 不发生指数回溯
+  const t0 = performance.now();
+  extractJsonRpcErrorMessage('<script>'.repeat(8192), 'text/html');
+  extractJsonRpcErrorMessage('<a '.repeat(20000), 'text/plain');
+  assert.ok(performance.now() - t0 < 200, '恶意长输入应在 200ms 内完成');
+});
+
+await check('U17 buildMcpCommandList: 前导空白/零宽/双向控制字符 + / 不产出双斜杠且不绕过过滤', () => {
+  const raw = [
+    { name: ' /plug:skill', description: 'Leading space + slash plugin bypass attempt' },
+    { name: `${ch(0x200b)}/plug:skill`, description: 'ZWSP + slash plugin bypass attempt' },
+    { name: `${ch(0x202e)}/base:cmd`, description: 'Bidi + slash base bypass attempt' },
+    { name: `${ch(0x200b)}/github:review`, description: 'Valid MCP skill with ZWSP + slash' },
+    { name: ' /github:review', description: 'Duplicate of github:review with leading space' },
+    { name: `${ch(0x200b)}/mcp__srv__prompt`, description: 'ZWSP + slash mcp__ prefix' },
+  ];
+  const res = buildMcpCommandList(raw, {
+    pluginNames: new Set(['plug']),
+    baseCommandNames: new Set(['base:cmd']),
+  });
+  assert.deepEqual(res.map((c) => c.name), ['/github:review']);
+  assert.ok(res.every((c) => !c.name.startsWith('//')), '绝不能产出双斜杠命令名');
+});
+
+await check('U18 extractJsonRpcErrorMessage & probeHttpJsonRpcError: 多事件 SSE（endpoint/心跳后接 error；无错误不泄露 event:/data:）', async () => {
+  const multiSse = [
+    'event: endpoint',
+    'data: /mcp/messages?sessionId=abc',
+    '',
+    ': keep-alive heartbeat',
+    '',
+    'event: message',
+    'data: {"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Token expired in SSE"}}',
+    '',
+  ].join('\n');
+  assert.equal(extractJsonRpcErrorMessage(multiSse, 'text/event-stream'), '[-32001] Token expired in SSE');
+  // 未声明 content-type 的多事件 SSE 也能识别
+  assert.equal(extractJsonRpcErrorMessage(multiSse, ''), '[-32001] Token expired in SSE');
+
+  // 仅有 endpoint 与心跳的无错误 SSE 不得跌落透出原始 event:/data:
+  const noErrSse = 'event: endpoint\ndata: /mcp/messages?sessionId=abc\n\n: ping\n\n';
+  assert.equal(extractJsonRpcErrorMessage(noErrSse, 'text/event-stream'), '');
+  assert.equal(extractJsonRpcErrorMessage(noErrSse, ''), '');
+
+  // HTTP 200 多事件 SSE 中第二条是 JSON-RPC error 时正确提取
+  const msg200Sse = await probeHttpJsonRpcError('http://127.0.0.1:19999/sse', {
+    assertUrl: assertPublicBaseURL,
+    fetchImpl: async () => ({
+      status: 200,
+      ok: true,
+      headers: new Headers({ 'content-type': 'text/event-stream' }),
+      text: async () => multiSse,
+    }),
+  });
+  assert.equal(msg200Sse, '[-32001] Token expired in SSE');
+
+  // HTTP 502 无错误 SSE 回退到 HTTP 502（不透出 event:/data:）
+  const msg502Sse = await probeHttpJsonRpcError('http://127.0.0.1:19999/sse502', {
+    assertUrl: assertPublicBaseURL,
+    fetchImpl: async () => ({
+      status: 502,
+      ok: false,
+      headers: new Headers({ 'content-type': 'text/event-stream' }),
+      text: async () => noErrSse,
+    }),
+  });
+  assert.equal(msg502Sse, 'HTTP 502');
+});
+
+await check('U19 parseMcpServerMessage 跨模块共享与 shapeServerStatus 多行 Server message 续行解析', async () => {
+  assert.strictEqual(parseMcpServerMessage, parseMcpServerMessageFromParse, 'mcp.js 应 re-export 同一函数引用');
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r314-u19-')));
+  try {
+    const ws = path.join(tmp, 'ws');
+    fs.mkdirSync(ws, { recursive: true });
+    const cat = createNativeCatalog({
+      home: () => tmp,
+      resolveCli: () => '/fake/claude',
+      isTrusted: async () => true,
+      resolveWorkspace: async (p) => ({ ok: true, lexical: p, real: p }),
+    });
+    cat.setLiveQueryLookup({
+      list: () => [{
+        sessionId: 's1',
+        cwd: ws,
+        query: {
+          mcpServerStatus: async () => [{
+            name: 'multi-err',
+            status: 'failed',
+            scope: 'user',
+            error: 'Connection failed\n  Server message: Line one reason\n    Line two detail\n  OtherField: ignored',
+          }],
+        },
+      }],
+    });
+    const tools = await cat.readMcpTools({ cwd: ws, name: 'multi-err', sessionId: 's1' });
+    assert.equal(tools.status, 'failed');
+    assert.equal(tools.serverMessage, 'Line one reason Line two detail');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+await check('U20 probeHttpJsonRpcError: maxBytes 夹紧在 [1, 16KB]（超大值/负数/0/NaN/Infinity）', async () => {
+  const runWithLimit = async (maxBytes) => {
+    let reads = 0;
+    const chunk = new Uint8Array(8192).fill(66); // 'B' * 8192
+    await probeHttpJsonRpcError('http://127.0.0.1:19999/cap', {
+      assertUrl: assertPublicBaseURL,
+      maxBytes,
+      fetchImpl: async () => ({
+        status: 500,
+        ok: false,
+        headers: new Headers({ 'content-type': 'text/plain' }),
+        body: {
+          getReader() {
+            return {
+              async read() {
+                reads += 1;
+                if (reads > 20) return { done: true, value: undefined };
+                return { done: false, value: chunk };
+              },
+              async cancel() {},
+            };
+          },
+        },
+      }),
+    });
+    return reads;
+  };
+  assert.equal(await runWithLimit(100 * 1024 * 1024), 2, '超大 maxBytes 须夹紧到 16KB（2 个 8KB 分片）');
+  assert.equal(await runWithLimit(Infinity), 2, 'Infinity 须回落到 16KB');
+  assert.equal(await runWithLimit(NaN), 2, 'NaN 须回落到 16KB');
+  assert.equal(await runWithLimit(0), 1, '0 须夹紧到 1 字节（1 次读取即止）');
+  assert.equal(await runWithLimit(-100), 1, '负数须夹紧到 1 字节');
 });
 
 console.log(`check-r314-mcp-enhance: ${pass} passed, ${fail} failed`);

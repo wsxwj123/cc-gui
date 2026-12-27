@@ -2,6 +2,7 @@
 // 命令行给的名字、说明、插件详情都是外部数据:一律经 cleanText 变成纯文本再交给页面。
 
 export const TEXT_MAX = 300;
+export const MCP_SERVER_MSG_MAX = 500;
 export const NO_DESC = '命令行未提供说明';
 export const MCP_PROMPT_DESC = 'MCP 服务器提供的提示命令';
 export const MCP_SKILL_DESC = 'MCP 服务器提供的技能';
@@ -135,6 +136,31 @@ export function buildCommandList(nativeCommands, pluginNames) {
 }
 
 /**
+ * 从 CLI `claude mcp get` 输出或报错文本解析 `Server message:`（支持单行与更深缩进续行）。
+ * 经 cleanText 清洗 C0/C1、双向控制字符与零宽字符，最长 500 字符；无时返回 ''。
+ */
+export function parseMcpServerMessage(output) {
+  if (typeof output !== 'string' || !output) return '';
+  const lines = output.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^(\s*)Server message:\s*(.*)$/i.exec(lines[i]);
+    if (!m) continue;
+    const baseIndent = m[1].length;
+    const parts = [];
+    if (m[2].trim()) parts.push(m[2].trim());
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const next = lines[j];
+      if (!next.trim()) break;
+      const indent = (next.match(/^(\s*)/)?.[1] || '').length;
+      if (indent <= baseIndent) break;
+      parts.push(next.trim());
+    }
+    return cleanText(parts.join(' '), MCP_SERVER_MSG_MAX);
+  }
+  return '';
+}
+
+/**
  * 活会话 supportedCommands() 里的 MCP 条目 → 接口条目(source=mcp);其余条目不要。
  * - 原有 MCP 提示条目(mcp__ 或 ` (MCP)` 后缀):转为可执行写法 `/mcp__<server>__<prompt>`。
  * - 传入 opts({ pluginNames, baseCommandNames }) 时,同时识别活会话多出的 MCP Skills(`<server>:<skill>`):
@@ -165,7 +191,8 @@ export function buildMcpCommandList(sessionCommands, opts = null) {
     if (!hasCtx || cmd.builtin === true) continue;
     const rawNoSlash = stripSlash(cmd.name);
     if (!rawNoSlash || rawNoSlash.startsWith('mcp__') || rawNoSlash.endsWith(MCP_SUFFIX)) continue;
-    const bare = cleanText(rawNoSlash);
+    // cleanText 可能剥掉前导空白/零宽/双向控制字符并暴露出新的前导 `/`；再次 stripSlash 防止双斜杠或绕过过滤
+    const bare = stripSlash(cleanText(rawNoSlash));
     if (!bare || /\s/.test(bare) || bare.startsWith('mcp__') || bare.endsWith(MCP_SUFFIX)) continue;
     const colonIdx = bare.indexOf(':');
     if (colonIdx <= 0 || colonIdx === bare.length - 1) continue;
