@@ -7696,7 +7696,7 @@ router.post('/subagents/followup', async (req, res) => {
   if (!rawCwd) {
     return res.status(400).json({ ok: false, code: 'SUBAGENT_INVALID_INPUT', error: '缺少有效工作目录且无法从母会话记录回填' });
   }
-  const cwdGate = await checkWorkspacePath(rawCwd, { label: 'cwd', mustExist: true });
+  const cwdGate = await checkWorkspacePath(rawCwd, { label: 'cwd', mustExist: true, requireCanonical: true });
   if (!cwdGate.ok) {
     return res.status(400).json({ ok: false, code: 'SUBAGENT_INVALID_INPUT', error: '工作目录无效或未通过安全校验' });
   }
@@ -7837,6 +7837,9 @@ router.post('/subagents/followup', async (req, res) => {
         toolUseId,
         turnEpoch: Number.isFinite(out.body.turnEpoch) && out.body.turnEpoch >= 1 ? out.body.turnEpoch : 1,
       });
+    }
+    if (out.status === 400) {
+      return res.status(400).json({ ok: false, code: 'SUBAGENT_INVALID_INPUT', error: out.body?.error || '工作目录或请求参数无效' });
     }
     if (out.status === 403) {
       return res.status(403).json(out.body || { ok: false, code: 'WORKSPACE_UNTRUSTED', error: '工作区尚未受信任' });

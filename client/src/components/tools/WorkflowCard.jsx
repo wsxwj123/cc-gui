@@ -218,15 +218,18 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
   ].filter(Boolean).join(' · ');
   const canStop = runStatus === 'running' && !!agent;
   const snapshotLoading = Boolean(ref && !snapshot && !snapshotSettled && runStatus !== 'running');
+  const isForkedSourceWorkflow = Boolean(ownerSessionId && ref?.sid && ownerSessionId !== ref.sid);
   const showResumeBtn = Boolean(ref && runStatus !== 'running' && snapshot?.resumable === true);
-  const resumeDisabled = isResuming || sessionBusy || permMode === 'plan';
-  const resumeTitle = isResuming
-    ? '正在发起断点续跑…'
-    : permMode === 'plan'
-      ? '当前会话处于只读规划模式（plan），请切换权限模式后再续跑'
-      : sessionBusy
-        ? '所属母会话当前正在回复中，请等待空闲后再续跑'
-        : '断点续跑：跳过已完成助手并复用缓存结果，继续执行未完成步骤';
+  const resumeDisabled = isForkedSourceWorkflow || isResuming || sessionBusy || permMode === 'plan';
+  const resumeTitle = isForkedSourceWorkflow
+    ? '该工作流记录属于分叉前的源会话，请切换回源会话后再发起断点续跑'
+    : isResuming
+      ? '正在发起断点续跑…'
+      : permMode === 'plan'
+        ? '当前会话处于只读规划模式（plan），请切换权限模式后再续跑'
+        : sessionBusy
+          ? '所属母会话当前正在回复中，请等待空闲后再续跑'
+          : '断点续跑：跳过已完成助手并复用缓存结果，继续执行未完成步骤';
 
   const stopWorkflow = async (e) => {
     e?.stopPropagation?.();

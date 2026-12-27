@@ -7287,6 +7287,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // 从此没有任何追加通道,只剩一条承诺"自动追加"的后台横幅(用户实报"重开会话历史空")。
         // 追加通道断了,至少把已落盘的历史补回来,别让窗格空着(本分支从没起过流,没有别处补)。
         if (streamSid && streamOwnerPh) { try { await fetchMessagesForTab(streamSid, streamOwnerPh, { silent: true }); } catch {} }
+        if (streamRes.status === 404) {
+          streamProcExited = true;
+          return;
+        }
         recoverAttach();
         return; // 本 return 照样走 finally,finalizeInFlightRef 的 ±1 配对不破
       }
@@ -9834,7 +9838,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const detail = e?.detail;
       if (!detail || detail.claimed || !detail.pid || !detail.sessionId) return;
       const curSid = getLocalSession()?.sessionId || null;
-      if (curSid !== detail.sessionId || streamingRef.current) return;
+      if (curSid !== detail.sessionId || streamingRef.current || !handleSendRef.current) return;
       detail.claimed = true;
       reattachedPidRef.current = null;
       handleSendRef.current?.(null, { reattachPid: String(detail.pid), expectedTurnEpoch: detail.turnEpoch ?? null });

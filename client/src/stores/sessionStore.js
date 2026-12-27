@@ -1227,6 +1227,12 @@ export function recordSettledTurnEpoch(pid, turnEpoch, opts = {}) {
   return defaultTurnTracker.recordSettledTurnEpoch(pid, turnEpoch, opts);
 }
 
+function dispatchWindowEventSafe(type, detail) {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(type, { detail }));
+  }
+}
+
 async function consumeBackgroundTurnStream(pid, sessionId, turnEpoch, myToken, getState) {
   const key = String(pid);
   let lastEpoch = Number.isFinite(turnEpoch) && turnEpoch > 0 ? turnEpoch : null;
@@ -1258,32 +1264,96 @@ async function consumeBackgroundTurnStream(pid, sessionId, turnEpoch, myToken, g
             wasTakenOver = true;
             break;
           }
-          if (ev?.type === 'system' && ev.subtype === 'task_started' && ev.task_id && ev.tool_use_id && ev.task_type === 'local_agent') {
+          if (ev?.type === 'system' && ev.subtype === 'task_started' && ev.task_id && ev.tool_use_id) {
             const st = getState();
             const ownerSid = ev.session_id || sessionId || null;
-            const origKey = resolveReopenedAgentOrigKey({
-              activeAgents: st.activeAgents,
-              sessions: st.sessions,
-              sessionId: ownerSid,
-              taskId: ev.task_id,
-            });
-            if (origKey) {
-              if (ev.tool_use_id !== origKey) registerSendAlias(ev.tool_use_id, origKey);
-              const prevOrig = st.activeAgents?.[origKey];
-              st.upsertAgent(origKey, {
-                status: 'working',
-                taskManaged: true,
+            if (ev.task_type === 'local_agent') {
+              const origKey = resolveReopenedAgentOrigKey({
+                activeAgents: st.activeAgents,
+                sessions: st.sessions,
+                sessionId: ownerSid,
                 taskId: ev.task_id,
-                agentTaskId: ev.task_id,
-                activeRunToolUseId: ev.tool_use_id,
-                followupStarted: true,
-                followupError: null,
-                optimisticStop: false,
-                terminalAuthoritative: false,
-                historyFinal: true,
-                sessionId: prevOrig?.sessionId || ownerSid,
+              });
+              if (origKey) {
+                if (ev.tool_use_id !== origKey) registerSendAlias(ev.tool_use_id, origKey);
+                const prevOrig = st.activeAgents?.[origKey];
+                st.upsertAgent(origKey, {
+                  status: 'working',
+                  taskManaged: true,
+                  taskId: ev.task_id,
+                  agentTaskId: ev.task_id,
+                  activeRunToolUseId: ev.tool_use_id,
+                  followupStarted: true,
+                  followupError: null,
+                  optimisticStop: false,
+                  terminalAuthoritative: false,
+                  historyFinal: true,
+                  sessionId: prevOrig?.sessionId || ownerSid,
+                });
+              }
+            } else if (ev.task_type === 'local_workflow' && !st.activeAgents?.[ev.tool_use_id]) {
+              st.upsertAgent(ev.tool_use_id, {
+                workflow: true,
+                taskManaged: true,
+                name: ev.workflow_name || 'workflow',
+                description: ev.description || '',
+                status: 'working',
+                startedAt: Date.now(),
+                taskId: ev.task_id,
+                sessionId: ownerSid,
               });
             }
+          } else if (ev?.type === 'system' && ev.subtype === 'task_notification') {
+            // 与服务端 writeStampedLine 的 WS 兜底（task-notification-bg）字段 100% 对齐，避免后台消费占住监听器导致丢终态。
+            dispatchWindowEventSafe('cgui:task-notification-bg', {
+              type: 'task-notification-bg',
+              sessionId: ev.session_id || sessionId || null,
+              tool_use_id: ev.tool_use_id || null,
+              task_id: ev.task_id || null,
+              status: ev.status || 'completed',
+            });
+          } else if (ev?.type === 'system' && ev.subtype === 'task_progress') {
+            if (ev.tool_use_id) {
+              const st = getState();
+              const targetId = resolveSendAlias(ev.tool_use_id) || ev.tool_use_id;
+              const desc = ev.summary || ev.description;
+              if (desc && st.activeAgents?.[targetId]) {
+                st.upsertAgent(targetId, { description: desc });
+              }
+            }
+            if (Array.isArray(ev.workflow_progress)) {
+              // 与服务端 writeStampedLine 的 WS 兜底（workflow-progress-bg）字段 100% 对齐。
+              dispatchWindowEventSafe('cgui:workflow-progress-bg', {
+                type: 'workflow-progress-bg',
+                sessionId: ev.session_id || sessionId || null,
+                tool_use_id: ev.tool_use_id || null,
+                task_id: ev.task_id || null,
+                workflow_progress: ev.workflow_progress,
+                ts: Date.now(),
+              });
+            }
+          } else if (ev?.type === 'system' && ev.subtype === 'task_updated') {
+            const stStatus = ev.patch?.status;
+            if (stStatus === 'completed' || stStatus === 'failed' || stStatus === 'killed') {
+              dispatchWindowEventSafe('cgui:task-notification-bg', {
+                type: 'task-notification-bg',
+                sessionId: ev.session_id || sessionId || null,
+                tool_use_id: ev.tool_use_id || null,
+                task_id: ev.task_id || null,
+                status: stStatus,
+              });
+            }
+          } else if (ev?.type === 'subagent_usage' && ev.subagentUsage) {
+            // 与服务端 writeStampedLine 的 WS 兜底（subagent-usage-bg）字段 100% 对齐。
+            dispatchWindowEventSafe('cgui:subagent-usage-bg', {
+              type: 'subagent-usage-bg',
+              sessionId: ev.sessionId || ev.session_id || sessionId || null,
+              tool_use_id: ev.tool_use_id || null,
+              subagentUsage: ev.subagentUsage,
+            });
+          } else if (ev?.type === 'prompt_suggestion' && ev.suggestion) {
+            const targetSid = ev.session_id || sessionId || null;
+            if (targetSid) getState().setPromptSuggestionFor?.(targetSid, ev.suggestion);
           } else if (ev?.type === 'result' && !ev.parent_tool_use_id) {
             const ep = Number.isFinite(ev.turnEpoch) && ev.turnEpoch > 0 ? ev.turnEpoch : lastEpoch;
             if (Number.isFinite(ep)) lastEpoch = ep;

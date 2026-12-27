@@ -1038,3 +1038,213 @@ test('10. R2 安全加固：POST /api/workflow-run/resume 拒绝非 UUID 形状�
   assert.equal(body?.ok, false);
   assert.equal(body?.code, 'WORKFLOW_INVALID_INPUT');
 });
+
+test('11. R3 安全加固：/workflow-run/resume 与 /subagents/followup 拒绝含 .. 段的路径并将普通文件 cwd 的 400 精确返回（不折叠 500）', async () => {
+  const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'r317-r3-cwd-'));
+  try {
+    const { execFileSync } = await import('node:child_process');
+    const ph = '-tmp-r3-proj';
+    const sid = '44444444-5555-4666-8777-888888888888';
+    const runId = 'wf_r3cwd-001';
+    const projDir = path.join(tmpHome, '.claude', 'projects', ph);
+    const wfDir = path.join(projDir, sid, 'workflows');
+    const scriptsDir = path.join(wfDir, 'scripts');
+    const journalDir = path.join(projDir, sid, 'subagents', 'workflows', runId);
+    const subDir = path.join(projDir, sid, 'subagents');
+    mkdirSync(scriptsDir, { recursive: true });
+    mkdirSync(journalDir, { recursive: true });
+    mkdirSync(subDir, { recursive: true });
+
+    const normalFile = path.join(tmpHome, 'not-a-dir.txt');
+    writeFileSync(normalFile, 'hello', 'utf8');
+    const subLinkTarget = path.join(tmpHome, 'sub');
+    mkdirSync(subLinkTarget, { recursive: true });
+    // 故意保留字面 `..` 段（不用 path.join，后者会提前词法消解）
+    const dotdotCwd = `${subLinkTarget}${path.sep}..`;
+
+    const scriptFile = path.join(scriptsDir, 'job.mjs');
+    writeFileSync(scriptFile, 'export default () => {};\n', 'utf8');
+    writeFileSync(path.join(journalDir, 'journal.jsonl'), '{"ok":true}\n', 'utf8');
+    writeFileSync(path.join(wfDir, `${runId}.json`), JSON.stringify({
+      runId,
+      workflowName: 'r3-wf',
+      status: 'stopped',
+      scriptPath: scriptFile,
+      workflowProgress: [{ type: 'workflow_agent', index: 0, label: 'A', agentId: 'ag_wf01', state: 'error' }],
+    }), 'utf8');
+
+    const sessionLines = [
+      JSON.stringify({ type: 'user', cwd: tmpHome, permissionMode: 'default', message: { role: 'user', content: 'init' } }),
+      JSON.stringify({
+        type: 'assistant',
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_r3_sub', name: 'Agent', input: {} }] },
+      }),
+      JSON.stringify({
+        type: 'user',
+        toolUseResult: { agentId: 'ag_r3sub01' },
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_r3_sub', content: 'done' }] },
+      }),
+    ];
+    writeFileSync(path.join(projDir, `${sid}.jsonl`), `${sessionLines.join('\n')}\n`, 'utf8');
+    writeFileSync(path.join(subDir, 'agent-ag_r3sub01.jsonl'), `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } })}\n`, 'utf8');
+
+    const script = `
+      import assert from 'node:assert/strict';
+      import agentsRouter from './server/routes/agents.js';
+      import chatRouter from './server/routes/chat.js';
+
+      const invokePost = async (router, routePath, body) => {
+        const layer = router.stack.find((l) => l.route?.path === routePath && l.route.methods?.post);
+        assert.ok(layer, 'missing route ' + routePath);
+        const handler = layer.route.stack[layer.route.stack.length - 1].handle;
+        let status = 200;
+        let jsonBody = null;
+        const res = { status(c) { status = c; return this; }, json(b) { jsonBody = b; return this; } };
+        await handler({ body }, res);
+        return { status, body: jsonBody };
+      };
+
+      const ph = ${JSON.stringify(ph)};
+      const sid = ${JSON.stringify(sid)};
+      const runId = ${JSON.stringify(runId)};
+      const dotdotCwd = ${JSON.stringify(dotdotCwd)};
+      const normalFile = ${JSON.stringify(normalFile)};
+
+      // 1) 含 .. 段的 cwd 被 requireCanonical:true 拦截为 400
+      const wfDot = await invokePost(agentsRouter, '/workflow-run/resume', { projectHash: ph, sid, runId, cwd: dotdotCwd });
+      assert.equal(wfDot.status, 400);
+      assert.equal(wfDot.body?.code, 'WORKFLOW_INVALID_INPUT');
+
+      const subDot = await invokePost(chatRouter, '/subagents/followup', {
+        parentSessionId: sid, projectHash: ph, toolUseId: 'tu_r3_sub', agentId: 'ag_r3sub01', text: '追问', cwd: dotdotCwd,
+      });
+      assert.equal(subDot.status, 400);
+      assert.equal(subDot.body?.code, 'SUBAGENT_INVALID_INPUT');
+
+      // 2) 普通文件（非目录）作为 cwd 触发 startInternalTurn 400 时，精确映射 400 而非 500
+      const wfFile = await invokePost(agentsRouter, '/workflow-run/resume', { projectHash: ph, sid, runId, cwd: normalFile });
+      assert.equal(wfFile.status, 400, '普通文件 cwd 必须返回 400 而非 500: ' + JSON.stringify(wfFile));
+      assert.equal(wfFile.body?.code, 'WORKFLOW_INVALID_INPUT');
+
+      const subFile = await invokePost(chatRouter, '/subagents/followup', {
+        parentSessionId: sid, projectHash: ph, toolUseId: 'tu_r3_sub', agentId: 'ag_r3sub01', text: '追问', cwd: normalFile,
+      });
+      assert.equal(subFile.status, 400, '普通文件 cwd 必须返回 400 而非 500: ' + JSON.stringify(subFile));
+      assert.equal(subFile.body?.code, 'SUBAGENT_INVALID_INPUT');
+      console.log('R3_CWD_OK');
+    `;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'),
+      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome },
+      encoding: 'utf8',
+    });
+    assert.match(out, /R3_CWD_OK/);
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('12. R3 修复：consumeBackgroundTurnStream 同源消费并转发 task_notification / workflow_progress / subagent_usage', async () => {
+  const storage = new Map();
+  const dispatched = [];
+  const prevLs = globalThis.localStorage;
+  const prevFetch = globalThis.fetch;
+  const prevWindow = globalThis.window;
+  const prevCustomEvent = globalThis.CustomEvent;
+  globalThis.localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+  globalThis.CustomEvent = class MockCustomEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.detail = init.detail;
+    }
+  };
+  globalThis.window = {
+    dispatchEvent(ev) {
+      // 模拟无窗格 claim cgui:attach-turn-stream，其余全部记录
+      dispatched.push({ type: ev.type, detail: ev.detail });
+      return true;
+    },
+  };
+  try {
+    const { useStore } = await import('../../client/src/stores/sessionStore.js');
+    const encoder = new TextEncoder();
+    const frames = [
+      { type: 'system', subtype: 'task_started', task_id: 'twf_bg_1', tool_use_id: 'tu_wf_bg_1', task_type: 'local_workflow', workflow_name: 'bg-wf', session_id: SID },
+      {
+        type: 'system',
+        subtype: 'task_progress',
+        task_id: 'twf_bg_1',
+        tool_use_id: 'tu_wf_bg_1',
+        summary: '正在跑阶段 2',
+        workflow_progress: [{ type: 'workflow_phase', index: 0, title: 'P1' }],
+        session_id: SID,
+      },
+      { type: 'system', subtype: 'task_notification', task_id: 'twf_bg_1', tool_use_id: 'tu_wf_bg_1', status: 'completed', session_id: SID },
+      { type: 'subagent_usage', tool_use_id: 'tu_wf_bg_1', subagentUsage: { toolUseId: 'tu_wf_bg_1', totalUsd: 0.12 }, session_id: SID },
+      { type: 'result', turnEpoch: 1 },
+      { type: 'done', exitCode: 0, keepAlive: true, procExited: false, turnEpoch: 1 },
+    ];
+    const encoded = frames.map((f) => encoder.encode(`data: ${JSON.stringify(f)}\n\n`));
+    globalThis.fetch = async (url) => {
+      if (String(url) === '/api/chat/sdk-bg-relay/stream') {
+        let i = 0;
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  if (i >= encoded.length) return { value: undefined, done: true };
+                  return { value: encoded[i++], done: false };
+                },
+              };
+            },
+          },
+        };
+      }
+      return { ok: false, status: 404, body: null, json: async () => null };
+    };
+
+    const attached = useStore.getState().ensureTurnStreamAttached(SID, 'sdk-bg-relay', 1);
+    assert.equal(attached, true);
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 1) local_workflow 启动补建最小工作流条目并更新描述
+    const wfEntry = useStore.getState().activeAgents.tu_wf_bg_1;
+    assert.ok(wfEntry && wfEntry.workflow === true);
+    assert.equal(wfEntry.description, '正在跑阶段 2');
+
+    // 2) 三类原本走 WS 兜底的关键事件均按 100% 对齐字段转发
+    const wfProgEv = dispatched.find((e) => e.type === 'cgui:workflow-progress-bg');
+    assert.ok(wfProgEv, '应转发 cgui:workflow-progress-bg');
+    assert.equal(wfProgEv.detail.tool_use_id, 'tu_wf_bg_1');
+    assert.equal(wfProgEv.detail.task_id, 'twf_bg_1');
+    assert.equal(wfProgEv.detail.sessionId, SID);
+    assert.deepEqual(wfProgEv.detail.workflow_progress, [{ type: 'workflow_phase', index: 0, title: 'P1' }]);
+
+    const notifEv = dispatched.find((e) => e.type === 'cgui:task-notification-bg');
+    assert.ok(notifEv, '应转发 cgui:task-notification-bg');
+    assert.equal(notifEv.detail.tool_use_id, 'tu_wf_bg_1');
+    assert.equal(notifEv.detail.task_id, 'twf_bg_1');
+    assert.equal(notifEv.detail.status, 'completed');
+    assert.equal(notifEv.detail.sessionId, SID);
+
+    const usageEv = dispatched.find((e) => e.type === 'cgui:subagent-usage-bg');
+    assert.ok(usageEv, '应转发 cgui:subagent-usage-bg');
+    assert.equal(usageEv.detail.tool_use_id, 'tu_wf_bg_1');
+    assert.equal(usageEv.detail.sessionId, SID);
+    assert.deepEqual(usageEv.detail.subagentUsage, { toolUseId: 'tu_wf_bg_1', totalUsd: 0.12 });
+  } finally {
+    globalThis.localStorage = prevLs;
+    globalThis.fetch = prevFetch;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevCustomEvent === undefined) delete globalThis.CustomEvent;
+    else globalThis.CustomEvent = prevCustomEvent;
+  }
+});
