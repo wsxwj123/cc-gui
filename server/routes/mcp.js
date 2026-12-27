@@ -2034,8 +2034,7 @@ router.post('/plugins/:name/update', async (req, res) => {
       try {
         const cfg = cliConfigDir(process.env, homedir());
         const baseDir = !cfg.unsafe ? cfg.dir : CLAUDE_DIR;
-        const raw = await readFile(join(baseDir, 'plugins', 'installed_plugins.json'), 'utf-8');
-        const reg = JSON.parse(raw.replace(/^\uFEFF/, ''));
+        const reg = await readPluginJsonFile(join(baseDir, 'plugins', 'installed_plugins.json'), 'installed_plugins.json', { allowMissing: true });
         return reg?.plugins?.[name]?.[0]?.version || null;
       } catch { return null; }
     };
@@ -2176,13 +2175,18 @@ export async function marketplaceProxyEnv(
     const inherited = env[key];
     if (!inherited || !(await probe(inherited))) delete env[key];
   }
-  // r318: 存在任意大小写已存活代理键时跳过 detect 补全，避免 Windows 混合大小写代理键冲突覆盖用户显式配置。
-  const hasAliveProxy = Object.keys(env).some((k) => PLUGIN_PROXY_KEY_NAMES_LOWER.has(k.toLowerCase()));
-  if (!hasAliveProxy) {
+  // r318: 按小写协议逻辑键去重补缺：已有 all_proxy 或同时拥有 http_proxy + https_proxy 时跳过 detect()；
+  // 否则仅补缺失协议键，绝不向已存在任意大小写变体的协议重复写入标准键（防 Windows 混合大小写冲突）。
+  const aliveLower = new Set(
+    Object.keys(env)
+      .map((k) => k.toLowerCase())
+      .filter((k) => PLUGIN_PROXY_KEY_NAMES_LOWER.has(k)),
+  );
+  if (!(aliveLower.has('all_proxy') || (aliveLower.has('http_proxy') && aliveLower.has('https_proxy')))) {
     const detected = await Promise.resolve().then(() => detect({ baseEnv: env })).catch(() => null);
     if (detected && await probe(detected)) {
       for (const key of PLUGIN_PROXY_KEYS) {
-        if (!env[key]) env[key] = detected;
+        if (!aliveLower.has(key.toLowerCase()) && !env[key]) env[key] = detected;
       }
     }
   }
@@ -2533,7 +2537,7 @@ function tryParsePluginJsonStream(text) {
   if (!trimmed) return null;
   try {
     const whole = JSON.parse(trimmed);
-    if (whole && typeof whole === 'object' && !Array.isArray(whole)) return whole;
+    if (isPluginCliJsonObject(whole)) return whole;
   } catch {}
   const lines = trimmed.split(/\r?\n/);
   // 1. 单行 JSON 逆向扫描
@@ -3024,10 +3028,9 @@ router.post('/plugins/install-git', async (req, res) => {
     }
     const installMissingJson = installJson === null;
     const installHasFailureCode = typeof installJson?.failureCode === 'string' && installJson.failureCode.trim().length > 0;
-    const installOutcomeNotOk = typeof installJson?.outcome === 'string'
-      && installJson.outcome.trim().length > 0
-      && !/^(?:ok|success|succeeded|installed|already_installed)$/i.test(installJson.outcome.trim());
-    if (!installRes.ok || installMissingJson || installHasFailureCode || installOutcomeNotOk) {
+    const installOutcomeOk = typeof installJson?.outcome === 'string'
+      && /^(?:ok|success|succeeded|installed|already_installed)$/i.test(installJson.outcome.trim());
+    if (!installRes.ok || installMissingJson || installHasFailureCode || !installOutcomeOk) {
       const detail = installRes.cliError?.details || pluginCliError('plugin-install', installRes.error || new Error(installJson?.message || '安装插件失败（CLI 未返回有效结果）')).details;
       const timedOut = detail?.code === 'CLI_TIMEOUT';
       return sendGitPluginError(

@@ -532,11 +532,12 @@ export function MCPPanel() {
     if (wsCwdRef.current) readWsState(wsCwdRef.current);
     if (pluginRefreshInFlightRef.current) return pluginRefreshInFlightRef.current;
     lastPluginRefreshStartRef.current = Date.now();
-    const p = reloadAfterChange(silent, force).finally(() => {
-      pluginRefreshInFlightRef.current = null;
+    let tracked = null;
+    tracked = reloadAfterChange(silent, force).finally(() => {
+      if (pluginRefreshInFlightRef.current === tracked) pluginRefreshInFlightRef.current = null;
     });
-    pluginRefreshInFlightRef.current = p;
-    return p;
+    pluginRefreshInFlightRef.current = tracked;
+    return tracked;
   };
   const reloadPluginsMergedRef = useRef(reloadPluginsMerged);
   reloadPluginsMergedRef.current = reloadPluginsMerged;
@@ -619,10 +620,11 @@ export function MCPPanel() {
         if (wsCwdRef.current) readWsState(wsCwdRef.current);
         lastPluginRefreshStartRef.current = Date.now();
         fetchGate.current.invalidate();
-        const p = fetchData(true, true);
-        pluginRefreshInFlightRef.current = p.finally(() => {
-          if (pluginRefreshInFlightRef.current === p) pluginRefreshInFlightRef.current = null;
+        let tracked = null;
+        tracked = fetchData(true, true).finally(() => {
+          if (pluginRefreshInFlightRef.current === tracked) pluginRefreshInFlightRef.current = null;
         });
+        pluginRefreshInFlightRef.current = tracked;
       })
       .catch((err) => {
         console.error('Plugin toggle failed:', err);

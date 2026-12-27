@@ -484,11 +484,12 @@ test('混合大小写代理环境变量清理与探活：Http_Proxy / Https_Prox
   assert.equal('HTTP_PROXY' in cleaned, false);
   assert.equal(cleaned.KEEP_ME, 'ok');
 
-  // HTTPS 路径：marketplaceProxyEnv 探活全部大小写变体，死代理全删，活代理保留且不再触发 detect 二次注入
+  // HTTPS 路径：marketplaceProxyEnv 按小写协议逻辑键去重补缺
+  // 1) 仅有 Https_Proxy 存活时：保留 Https_Proxy，绝不写入 HTTPS_PROXY/https_proxy，缺失的 HTTP_PROXY/http_proxy 正常补齐
   const probed = [];
-  let detectCalled = false;
-  const aliveEnv = await marketplaceProxyEnv(
-    async () => { detectCalled = true; return 'http://127.0.0.1:7897'; },
+  let detectPartialCalled = false;
+  const partialEnv = await marketplaceProxyEnv(
+    async () => { detectPartialCalled = true; return 'http://127.0.0.1:7897'; },
     {
       Http_Proxy: 'http://dead-proxy:1',
       Https_Proxy: 'http://alive-proxy:8080',
@@ -497,19 +498,45 @@ test('混合大小写代理环境变量清理与探活：Http_Proxy / Https_Prox
     },
     async (u) => {
       probed.push(u);
-      return u.includes('alive-proxy');
+      return u.includes('alive-proxy') || u.includes('7897');
     },
   );
-  assert.equal(probed.length, 3);
-  assert.equal(detectCalled, false, '已存在存活的混合大小写代理时不得再调用 detect 二次注入');
-  assert.equal('Http_Proxy' in aliveEnv, false, '死的 Http_Proxy 必须被删除');
-  assert.equal('All_Proxy' in aliveEnv, false, '死的 All_Proxy 必须被删除');
-  assert.equal('HTTPS_PROXY' in aliveEnv, false, '不得二次写入 HTTPS_PROXY 覆盖 Https_Proxy');
-  assert.equal('https_proxy' in aliveEnv, false, '不得二次写入 https_proxy 覆盖 Https_Proxy');
-  assert.equal(aliveEnv.Https_Proxy, 'http://alive-proxy:8080', '活的 Https_Proxy 应保留');
-  assert.equal(aliveEnv.KEEP_ME, 'ok');
+  assert.equal(probed.length, 4); // 3 个继承代理 + 1 个 detect 返回探活
+  assert.equal(detectPartialCalled, true, '缺少 http_proxy 协议键时应调用 detect 补缺');
+  assert.equal('Http_Proxy' in partialEnv, false, '死的 Http_Proxy 必须被删除');
+  assert.equal('All_Proxy' in partialEnv, false, '死的 All_Proxy 必须被删除');
+  assert.equal('HTTPS_PROXY' in partialEnv, false, '已有 Https_Proxy 时不得二次写入 HTTPS_PROXY');
+  assert.equal('https_proxy' in partialEnv, false, '已有 Https_Proxy 时不得二次写入 https_proxy');
+  assert.equal(partialEnv.Https_Proxy, 'http://alive-proxy:8080', '活的 Https_Proxy 应保留');
+  assert.equal(partialEnv.HTTP_PROXY, 'http://127.0.0.1:7897', '缺失的 HTTP_PROXY 应补齐');
+  assert.equal(partialEnv.http_proxy, 'http://127.0.0.1:7897', '缺失的 http_proxy 应补齐');
+  assert.equal(partialEnv.KEEP_ME, 'ok');
 
-  // 无任何存活代理时正常触发 detect 补全标准代理键
+  // 2) Http_Proxy 与 Https_Proxy 均存活（或 All_Proxy 存活）时，直接跳过 detect()
+  let detectSkippedDual = false;
+  const dualEnv = await marketplaceProxyEnv(
+    async () => { detectSkippedDual = true; return 'http://127.0.0.1:7897'; },
+    { Http_Proxy: 'http://alive-http:8080', Https_Proxy: 'http://alive-https:8080', KEEP_ME: 'ok' },
+    async () => true,
+  );
+  assert.equal(detectSkippedDual, false, 'http_proxy 与 https_proxy 均存活时应跳过 detect');
+  assert.equal('HTTP_PROXY' in dualEnv, false);
+  assert.equal('HTTPS_PROXY' in dualEnv, false);
+  assert.equal(dualEnv.Http_Proxy, 'http://alive-http:8080');
+  assert.equal(dualEnv.Https_Proxy, 'http://alive-https:8080');
+
+  let detectSkippedAll = false;
+  const allEnv = await marketplaceProxyEnv(
+    async () => { detectSkippedAll = true; return 'http://127.0.0.1:7897'; },
+    { All_Proxy: 'socks5://alive-all:1080', KEEP_ME: 'ok' },
+    async () => true,
+  );
+  assert.equal(detectSkippedAll, false, 'All_Proxy 存活时应跳过 detect');
+  assert.equal('HTTP_PROXY' in allEnv, false);
+  assert.equal('HTTPS_PROXY' in allEnv, false);
+  assert.equal(allEnv.All_Proxy, 'socks5://alive-all:1080');
+
+  // 3) 无任何存活代理时正常触发 detect 补全标准代理键
   let detectFallbackCalled = false;
   const fallbackEnv = await marketplaceProxyEnv(
     async () => { detectFallbackCalled = true; return 'http://127.0.0.1:7897'; },

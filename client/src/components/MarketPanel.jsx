@@ -48,6 +48,7 @@ export function MarketPanel() {
   const [justInstalled, setJustInstalled] = useState(() => new Set()); // 本次会话内装成功的(后端列表有缓存,不会立刻翻态)
   const plReqSeqRef = useRef(0);
   const plInFlightRef = useRef(false);
+  const plPendingRefreshRef = useRef(false);
   const plChangedTimerRef = useRef(null);
   const lastPlFetchAtRef = useRef(0);
   useEffect(() => {
@@ -64,19 +65,36 @@ export function MarketPanel() {
         if (!alive || seq !== plReqSeqRef.current) return;
         if (!r.ok) throw new Error(d.error || '获取插件列表失败');
         setPl(d);
-      } catch (e) { if (alive && seq === plReqSeqRef.current) setPlErr(e.message); }
-      if (alive && seq === plReqSeqRef.current) setPlLoading(false);
-      plInFlightRef.current = false;
+      } catch (e) {
+        if (alive && seq === plReqSeqRef.current) setPlErr(e.message);
+      } finally {
+        if (seq === plReqSeqRef.current) {
+          plInFlightRef.current = false;
+          if (alive) {
+            setPlLoading(false);
+            if (plPendingRefreshRef.current) {
+              plPendingRefreshRef.current = false;
+              setJustInstalled(new Set());
+              setPlFresh((v) => v + 1);
+            }
+          }
+        }
+      }
     }, 350);
     return () => { alive = false; clearTimeout(t); };
   }, [tab, q, plFresh]);
 
-  // r318: 收到 plugins-changed 时对插件页做 250ms 尾沿防抖 + in-flight 合并刷新，避免单次变更重复拉取。
+  // r318: 收到 plugins-changed 时对插件页做 250ms 尾沿防抖 + in-flight 合并刷新，避免单次变更重复拉取；
+  // 请求在途期间收到新变更时置位 plPendingRefreshRef，在当前请求 finally 自动补拉一次。
   const schedulePlRefresh = () => {
     if (plChangedTimerRef.current) clearTimeout(plChangedTimerRef.current);
     plChangedTimerRef.current = setTimeout(() => {
       plChangedTimerRef.current = null;
-      if (plInFlightRef.current || Date.now() - lastPlFetchAtRef.current < 400) return;
+      if (plInFlightRef.current) {
+        plPendingRefreshRef.current = true;
+        return;
+      }
+      if (Date.now() - lastPlFetchAtRef.current < 400) return;
       setJustInstalled(new Set());
       setPlFresh((v) => v + 1);
     }, 250);
@@ -87,6 +105,7 @@ export function MarketPanel() {
     window.addEventListener('cgui:plugins-changed', onPluginsChanged);
     return () => {
       window.removeEventListener('cgui:plugins-changed', onPluginsChanged);
+      plPendingRefreshRef.current = false;
       if (plChangedTimerRef.current) { clearTimeout(plChangedTimerRef.current); plChangedTimerRef.current = null; }
     };
   }, [tab]);

@@ -626,7 +626,7 @@ export function isPluginSensitiveKey(key) {
 export function sanitizePluginErrorText(value, limit = PLUGIN_ERROR_FIELD_LIMIT) {
   let text = stripPluginAnsi(value);
   text = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cf}\u034f\u180b-\u180f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '');
-  text = text.replace(/\b([a-z][a-z\d+.-]*:\/\/)([^/\s]+)@/gi, '$1[REDACTED]@');
+  text = text.replace(/\b([a-z][a-z\d+.-]*:\/\/)([^/\s"'<>]+)@/gi, '$1[REDACTED]@');
   text = text.replace(/\b((?:Proxy-)?Authorization\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]');
   text = text.replace(/\b(Bearer|Basic)\s+(?:"[^"]*"|'[^']*'|[^\s"',;}\]]+)/gi, '$1 [REDACTED]');
   text = text.replace(

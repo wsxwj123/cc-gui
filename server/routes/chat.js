@@ -4614,6 +4614,7 @@ async function handleChatPost(req, res) {
   // 已在关闭中(停止、关旧开新、删除)的不碰:关闭方自己掌握关输入的时机(停止要先经输入发 stopTask / interrupt)。返回是否关了。
   const closeIdleWithoutBgTasks = () => {
     if (!slot.idle || slot.keepAlive || slot.closing || slot.pumpEnded) return false;
+    if (slot.reloadingPlugins || slot.reservedBy) return false;
     if (hasFreshLiveTask(slot.liveTasks, Date.now())) return false;
     // r223(接口 3.7 ③):还有交给命令行、没有终态的排队消息(finalize 的 holdForQueued)→ 不关:关了输入命令行会先把它们跑完再退,
     // 那一轮的输出没有接流的空闲段可接。调用方照旧再挂一次检查,编号都有终态(开始了 / 撤回了)后照常关。
