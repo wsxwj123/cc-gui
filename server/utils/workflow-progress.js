@@ -7,17 +7,23 @@
 // 投影 = 键白名单。既是省流量(73 助手档一条 45–125KB、每 ~10s 一份),也是别把
 // promptPreview(写给助手的整段提示词原文)往前端和日志里搬。
 import { homedir } from 'os';
-import { join as pathJoin } from 'path';
+import nodePath, { join as pathJoin } from 'path';
+import { WF_RUN_ID as CANON_WF_RUN_ID, WF_AGENT_ID as CANON_WF_AGENT_ID } from './controlled-prompts.js';
 
 // runId 闸门:连 `.` `/` `\` 都不允许 —— 快照文件名由它拼出来,放宽一格就是路径穿透。
 // 失败方向 = 拒绝(读不到快照 → 界面降级),不会穿透。
-export const WF_RUN_ID = /^wf_[A-Za-z0-9-]{4,64}$/;
+export const WF_RUN_ID = CANON_WF_RUN_ID;
 // projectHash / sid 闸门:排除纯点名(`.` `..`)防上跳。routes/agents.js 的
 // /workflow-agents 复用同一个对象(那边 re-export),不许各写一份正则(会漂)。
 export const WF_SAFE_ID = /^(?!\.+$)[A-Za-z0-9._-]+$/;
+// r317:工作流内/普通子代理标识与工具调用标识统一闸门(零 fs 前置校验)。
+export const WF_AGENT_ID = CANON_WF_AGENT_ID;
+export const WF_TOOL_USE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 // 快照读取上限。1000 助手(官方上限)的快照实测量级 ≈800KB,32MB 是"这文件不对劲"的判据,
 // 不是正常容量线;超限直接 413,绝不先读进内存再判(单进程后端,读 33MB = 全局卡顿)。
 export const WF_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+// r317:持久化运行参数 JSON 序列化上限(64 KiB)。
+export const WF_MAX_ARGS_BYTES = 65536;
 
 // 进度条目的键白名单。缺失的键一律不补默认值(补了前端会把"未知"当成有值)。
 const PHASE_KEYS = ['type', 'index', 'title'];
@@ -52,25 +58,165 @@ export function projectWorkflowProgress(entries) {
   return out;
 }
 
+function isWithinDirBoundary(filePath, dir, joinFn) {
+  if (!filePath || !dir) return false;
+  const probe = joinFn(dir, 'x');
+  const prefix = probe.slice(0, -1);
+  return filePath.startsWith(prefix);
+}
+
 /**
  * 快照路径拼装 + 三参闸门。任一参数不过校验 → null,**不拼路径**
  * (拼出来再判 = 把穿透路径交给了调用方)。
  * @returns {{path:string, root:string, segments:string[]}|null}
  *   segments = 需要逐段 lstat 查符号链接的四条路径(少一段,那一段换成软链就穿透了)。
  */
-export function workflowSnapshotPath(projectHash, sid, runId, { home = homedir(), join = pathJoin } = {}) {
+export function workflowSnapshotPath(projectHash, sid, runId, { home = homedir(), projectsRealRoot = null, join = pathJoin } = {}) {
   if (typeof projectHash !== 'string' || !WF_SAFE_ID.test(projectHash)) return null;
   if (typeof sid !== 'string' || !WF_SAFE_ID.test(sid)) return null;
   if (typeof runId !== 'string' || !WF_RUN_ID.test(runId)) return null;
-  const projects = join(home, '.claude', 'projects');
+  const projects = projectsRealRoot || join(home, '.claude', 'projects');
   const root = join(projects, projectHash, sid, 'workflows');
   const path = join(root, runId + '.json');
-  if (!path.startsWith(root)) return null;   // join 归一化后仍越界 = 不该发生,发生了就拒
+  if (!isWithinDirBoundary(path, root, join)) return null;   // join 归一化后仍越界 = 不该发生,发生了就拒
   return {
     path,
     root,
     segments: [join(projects, projectHash), join(projects, projectHash, sid), root, path],
   };
+}
+
+/**
+ * r317:工作流执行日志 journal.jsonl 路径拼装 + 三参闸门(零 fs)。
+ * 返回 6 段逐级 lstat 路径:<projectHash> → <sid> → subagents → workflows → <runId> → journal.jsonl。
+ */
+export function workflowJournalPath(projectHash, sid, runId, { home = homedir(), projectsRealRoot = null, join = pathJoin } = {}) {
+  if (typeof projectHash !== 'string' || !WF_SAFE_ID.test(projectHash)) return null;
+  if (typeof sid !== 'string' || !WF_SAFE_ID.test(sid)) return null;
+  if (typeof runId !== 'string' || !WF_RUN_ID.test(runId)) return null;
+  const projects = projectsRealRoot || join(home, '.claude', 'projects');
+  const seg1 = join(projects, projectHash);
+  const seg2 = join(seg1, sid);
+  const seg3 = join(seg2, 'subagents');
+  const seg4 = join(seg3, 'workflows');
+  const seg5 = join(seg4, runId);
+  const filePath = join(seg5, 'journal.jsonl');
+  if (!isWithinDirBoundary(filePath, seg5, join)) return null;
+  return {
+    path: filePath,
+    root: seg5,
+    segments: [seg1, seg2, seg3, seg4, seg5, filePath],
+  };
+}
+
+const WF_SCRIPT_BASENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:m?js|ts)$/;
+
+function extractSingleScriptRel(rawScriptPath, projectHash, sid, {
+  home = homedir(),
+  projectsRoot = null,
+  projectsRealRoot = null,
+  pathMod = nodePath,
+  platform = process.platform,
+} = {}) {
+  if (typeof rawScriptPath !== 'string' || !rawScriptPath || rawScriptPath.includes('\0')) return null;
+  if (typeof projectHash !== 'string' || !WF_SAFE_ID.test(projectHash)) return null;
+  if (typeof sid !== 'string' || !WF_SAFE_ID.test(sid)) return null;
+  if (!pathMod.isAbsolute(rawScriptPath)) return null;
+
+  const logicalProjects = projectsRoot || pathMod.join(home, '.claude', 'projects');
+  const realProjects = projectsRealRoot || logicalProjects;
+  const sep = pathMod.sep;
+  const isWin = platform === 'win32' || pathMod === nodePath.win32;
+  const norm = (p) => {
+    const n = pathMod.normalize(p);
+    return n.length > 1 && (n.endsWith('/') || n.endsWith('\\')) ? n.slice(0, -1) : n;
+  };
+  const scriptsRealRoot = norm(pathMod.join(realProjects, projectHash, sid, 'workflows', 'scripts'));
+  const scriptsLogicalRoot = norm(pathMod.join(logicalProjects, projectHash, sid, 'workflows', 'scripts'));
+  const normalizedRaw = pathMod.normalize(rawScriptPath);
+
+  const matchPrefix = (root) => {
+    const prefix = root.endsWith(sep) ? root : root + sep;
+    const hit = isWin
+      ? (normalizedRaw.length >= prefix.length && normalizedRaw.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase())
+      : normalizedRaw.startsWith(prefix);
+    if (!hit) return null;
+    return normalizedRaw.slice(prefix.length);
+  };
+
+  let rel = matchPrefix(scriptsRealRoot);
+  if (rel === null && scriptsLogicalRoot !== scriptsRealRoot) {
+    rel = matchPrefix(scriptsLogicalRoot);
+  }
+  if (rel === null || !rel || rel.includes('/') || rel.includes('\\')) return null;
+  return { rel, realProjects, scriptsRealRoot };
+}
+
+/**
+ * r317:判断快照记录的脚本路径是否指向 scripts 目录下的隐藏文件(以 '.' 开头但非 '.'/'..')。
+ * 用于与越界/非法脚本区分返回 hidden_script 原因枚举。
+ */
+export function isHiddenWorkflowScriptPath(rawScriptPath, projectHash, sid, opts = {}) {
+  const hit = extractSingleScriptRel(rawScriptPath, projectHash, sid, opts);
+  if (!hit) return false;
+  return hit.rel !== '.' && hit.rel !== '..' && hit.rel.startsWith('.');
+}
+
+/**
+ * r317:校验快照持久化脚本路径并统一映射为 projectsRealRoot 下的规范物理路径(零 fs)。
+ * 兼容逻辑/物理基目录双前缀与 Windows 大小写不敏感比较,保留文件名原始大小写。
+ * 返回 { path, segments }(5 段逐级 lstat)或 null。
+ */
+export function validateWorkflowScriptPath(rawScriptPath, projectHash, sid, opts = {}) {
+  const pathMod = opts.pathMod || nodePath;
+  const hit = extractSingleScriptRel(rawScriptPath, projectHash, sid, opts);
+  if (!hit) return null;
+  if (!WF_SCRIPT_BASENAME_RE.test(hit.rel)) return null;
+  const seg1 = pathMod.join(hit.realProjects, projectHash);
+  const seg2 = pathMod.join(seg1, sid);
+  const seg3 = pathMod.join(seg2, 'workflows');
+  const seg4 = pathMod.join(seg3, 'scripts');
+  const canonicalScriptPath = pathMod.join(seg4, hit.rel);
+  return {
+    path: canonicalScriptPath,
+    segments: [seg1, seg2, seg3, seg4, canonicalScriptPath],
+  };
+}
+
+const RESUMABLE_SNAPSHOT_STATUSES = new Set(['failed', 'killed', 'stopped', 'running', 'completed']);
+
+/**
+ * r317:纯函数 4 级优先级判定工作流快照是否允许断点续跑(零 fs)。
+ *   优先级 1:isActiveRun === true → running
+ *   优先级 2:status === 'completed' 且含 ≥1 条 workflow_agent 且全为 done/cached(无 error/skipped)→ completed_all
+ *   优先级 3:可续跑状态(failed/killed/stopped/非活跃 running/含未完成或 0 助手的 completed)→ 查 scriptPath/hiddenScript,通过则交路由层做 fs lstat
+ *   优先级 4:其余未知 status → status_unknown
+ */
+export function classifyWorkflowResumability(rawSnapshot, { isActiveRun = false } = {}) {
+  if (isActiveRun === true) return { resumable: false, reason: 'running' };
+  if (!rawSnapshot || typeof rawSnapshot !== 'object' || Array.isArray(rawSnapshot)) {
+    return { resumable: false, reason: 'status_unknown' };
+  }
+  const status = typeof rawSnapshot.status === 'string' ? rawSnapshot.status : '';
+  const progress = Array.isArray(rawSnapshot.workflowProgress) ? rawSnapshot.workflowProgress : [];
+  const agents = progress.filter((e) => e && typeof e === 'object' && e.type === 'workflow_agent');
+  if (
+    status === 'completed'
+    && agents.length > 0
+    && agents.every((a) => (a.state === 'done' || a.cached === true) && a.skipped !== true && a.state !== 'error')
+  ) {
+    return { resumable: false, reason: 'completed_all' };
+  }
+  if (!RESUMABLE_SNAPSHOT_STATUSES.has(status)) {
+    return { resumable: false, reason: 'status_unknown' };
+  }
+  if (rawSnapshot.hiddenScript === true) {
+    return { resumable: false, reason: 'hidden_script' };
+  }
+  if (typeof rawSnapshot.scriptPath !== 'string' || !rawSnapshot.scriptPath.trim()) {
+    return { resumable: false, reason: 'script_missing' };
+  }
+  return { resumable: true, reason: null };
 }
 
 // 值为 null/undefined 的可选键整个不出现;0 / '' / false 是有效值,照常写入。

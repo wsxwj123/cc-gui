@@ -214,3 +214,30 @@ export function getWorkflowSnapshot(ref, { fetcher = defaultFetcher, taskId = nu
   while (snapshotCache.size > SNAPSHOT_CACHE_MAX) snapshotCache.delete(snapshotCache.keys().next().value);
   return p;
 }
+
+// r317:发起或完成工作流续跑后失效同 runId 的快照缓存，保证重新拉取最新状态与 resumable 元字段。
+export function invalidateWorkflowSnapshotCache(runId = null) {
+  if (!runId) {
+    snapshotCache.clear();
+    return;
+  }
+  const prefix = `${runId}\u0000`;
+  for (const key of [...snapshotCache.keys()]) {
+    if (key.startsWith(prefix)) snapshotCache.delete(key);
+  }
+}
+
+const RESUME_UNAVAILABLE_TEXT = {
+  running: '该工作流正在运行中，请先停止后再续跑',
+  completed_all: '全部助手已成功完成，无需续跑',
+  script_missing: '持久化脚本缺失，无法续跑',
+  script_invalid: '持久化脚本路径无效或受限，无法续跑',
+  hidden_script: '隐藏脚本不支持断点续跑',
+  journal_missing: '执行日志缺失，无法续跑',
+  journal_invalid: '执行日志无效或损坏，无法续跑',
+  status_unknown: '工作流状态未知，暂不支持续跑',
+};
+
+export function resumeUnavailableText(reason) {
+  return (reason && RESUME_UNAVAILABLE_TEXT[reason]) || '当前不可断点续跑';
+}

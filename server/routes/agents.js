@@ -1,19 +1,25 @@
 import { Router } from 'express';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { readFile, readdir, writeFile, mkdir, stat, lstat, open, unlink } from 'fs/promises';
-import { join, dirname } from 'path';
+import { readFile, readdir, writeFile, mkdir, stat, lstat, realpath, open, unlink } from 'fs/promises';
+import nodePath, { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { homedir } from 'os';
-import { getActiveChatProcesses, claudeSpawn, cleanChildEnv, safeModelArg, stopBgTaskNative } from './chat.js';
+import {
+  getActiveChatProcesses, claudeSpawn, cleanChildEnv, safeModelArg, stopBgTaskNative,
+  startInternalTurn, isWorkflowRunActive, isChatSessionBusy, isChatSessionExternallyLocked, getLiveSessionPermissionMode,
+} from './chat.js';
 import { checkWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
 import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { resolveClaude } from '../utils/claude-resolver.js';
 import { winCmdLineBudget } from '../utils/win-cmd.js';
 import {
-  WF_RUN_ID, WF_SAFE_ID as WF_SAFE_ID_CANON, WF_MAX_SNAPSHOT_BYTES,
-  workflowSnapshotPath, projectWorkflowSnapshot,
+  WF_RUN_ID, WF_SAFE_ID as WF_SAFE_ID_CANON, WF_MAX_SNAPSHOT_BYTES, WF_MAX_ARGS_BYTES,
+  workflowSnapshotPath, workflowJournalPath, validateWorkflowScriptPath, isHiddenWorkflowScriptPath,
+  classifyWorkflowResumability, projectWorkflowSnapshot,
 } from '../utils/workflow-progress.js';
+import { buildWorkflowResumePrompt, sanitizeWorkflowName } from '../utils/controlled-prompts.js';
+import { readSessionRecordedCwdAndMode, isSessionIdShape } from '../services/session-reader.js';
 import { dropPendingForSession } from './permissions.js';
 import { bgHookSettings, writeBgHookSettings, emptyMcpConfigSpec, hooksOffReason } from '../utils/bg-hook-settings.js';
 import { mcpjsonLaunch } from '../services/mcpjson-approval.js'; // r249b
@@ -230,6 +236,7 @@ router.get('/agents/active', async (req, res) => {
       // r198:活动段编号与被用户停止的那一段(chat.js activitySegment)。页面的停止闩锁据此判断"被停的那一段过去了没有"。
       ...(typeof p.segment === 'string' ? { segment: p.segment } : {}),
       ...(p.stoppedSegment ? { stoppedSegment: p.stoppedSegment } : {}),
+      ...(Array.isArray(p.liveSubagents) && p.liveSubagents.length ? { liveSubagents: p.liveSubagents } : {}),
     });
     seenPids.add(Number(p.pid));
     if (p.sessionId) seenSessionIds.add(p.sessionId);
@@ -334,6 +341,67 @@ router.get('/workflow-agents', async (req, res) => {
 // 次序不能换:符号链接门必须早于 ENOENT(悬空软链的 lstat 不报错但 readFile 会跟随),
 // 体积门必须早于 readFile(33MB 读进单进程后端 = 全局卡顿)。
 // 只读:本路由不含任何写操作;错误 body 只有一个 error 键、不回显路径。
+// r317:工作流断点续跑进程内并发防重集合(key: `${sid}:${runId}`)。
+const resumingRunsInFlight = new Set();
+
+async function inspectWorkflowResumability({ parsed, projectHash, sid, runId, projectsRoot, projectsRealRoot, activeOverride = null }) {
+  const isActiveRun = activeOverride !== null
+    ? activeOverride
+    : (resumingRunsInFlight.has(`${sid}:${runId}`) || isWorkflowRunActive(sid, runId, parsed?.taskId || null));
+  const base = classifyWorkflowResumability(parsed, { isActiveRun });
+  if (!base.resumable) return { resumable: false, reason: base.reason, scriptPath: null };
+
+  const pathOpts = { projectsRoot, projectsRealRoot, pathMod: nodePath, platform: process.platform };
+  if (isHiddenWorkflowScriptPath(parsed.scriptPath, projectHash, sid, pathOpts)) {
+    return { resumable: false, reason: 'hidden_script', scriptPath: null };
+  }
+  const scriptCheck = validateWorkflowScriptPath(parsed.scriptPath, projectHash, sid, pathOpts);
+  if (!scriptCheck) {
+    return { resumable: false, reason: 'script_invalid', scriptPath: null };
+  }
+  let scriptStat = null;
+  for (const seg of scriptCheck.segments) {
+    try {
+      scriptStat = await lstat(seg);
+    } catch (e) {
+      if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') {
+        return { resumable: false, reason: 'script_missing', scriptPath: null };
+      }
+      return { resumable: false, reason: 'script_invalid', scriptPath: null };
+    }
+    if (scriptStat.isSymbolicLink()) {
+      return { resumable: false, reason: 'script_invalid', scriptPath: null };
+    }
+  }
+  if (!scriptStat || !scriptStat.isFile()) {
+    return { resumable: false, reason: 'script_invalid', scriptPath: null };
+  }
+
+  const journalCheck = workflowJournalPath(projectHash, sid, runId, { projectsRealRoot, join });
+  if (!journalCheck) {
+    return { resumable: false, reason: 'journal_invalid', scriptPath: null };
+  }
+  let journalStat = null;
+  for (const seg of journalCheck.segments) {
+    try {
+      journalStat = await lstat(seg);
+    } catch (e) {
+      if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') {
+        return { resumable: false, reason: 'journal_missing', scriptPath: null };
+      }
+      return { resumable: false, reason: 'journal_invalid', scriptPath: null };
+    }
+    if (journalStat.isSymbolicLink()) {
+      return { resumable: false, reason: 'journal_invalid', scriptPath: null };
+    }
+  }
+  if (!journalStat || !journalStat.isFile() || journalStat.size === 0) {
+    return { resumable: false, reason: 'journal_invalid', scriptPath: null };
+  }
+
+  return { resumable: true, reason: null, scriptPath: scriptCheck.path };
+}
+
 router.get('/workflow-run', async (req, res) => {
   const projectHash = String(req.query.projectHash || '');
   const sid = String(req.query.sid || '');
@@ -342,7 +410,16 @@ router.get('/workflow-run', async (req, res) => {
   if (!WF_SAFE_ID.test(projectHash) || !WF_SAFE_ID.test(sid) || !WF_RUN_ID.test(runId)) {
     return res.status(400).json({ error: 'bad_request' });
   }
-  const target = workflowSnapshotPath(projectHash, sid, runId);
+  const projectsRoot = join(homedir(), '.claude', 'projects');
+  let projectsRealRoot;
+  try {
+    projectsRealRoot = await realpath(projectsRoot);
+  } catch (e) {
+    const code = e?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return res.status(404).json({ error: 'not_found' });
+    return res.status(500).json({ error: 'unreadable' });
+  }
+  const target = workflowSnapshotPath(projectHash, sid, runId, { projectsRealRoot, join });
   if (!target) return res.status(400).json({ error: 'bad_request' });   // startsWith(root) 兜底
   // 符号链接门:正则与 startsWith 只挡字符串穿透。若 <sid> 目录或 <runId>.json 本身是
   // 指向 ~/.claude.json 的软链,字符串校验全过、readFile 跟随链接读到目标,同名键
@@ -373,7 +450,244 @@ router.get('/workflow-run', async (req, res) => {
   try { parsed = JSON.parse(raw); } catch { return res.status(422).json({ error: 'corrupt' }); }
   const snapshot = projectWorkflowSnapshot(parsed);
   if (!snapshot) return res.status(422).json({ error: 'corrupt' });      // 顶层不是对象(数组等)
-  res.json({ ...snapshot, projectHash, sid });
+  const resumeInfo = await inspectWorkflowResumability({
+    parsed, projectHash, sid, runId, projectsRoot, projectsRealRoot,
+  });
+  res.json({
+    ...snapshot,
+    projectHash,
+    sid,
+    resumable: resumeInfo.resumable,
+    resumeUnavailableReason: resumeInfo.reason,
+  });
+});
+
+// r317:POST /api/workflow-run/resume — 触发工作流一键断点续跑（只读快照与日志，经主会话受控回合触发原生 Workflow 续跑）。
+const RESUME_ALLOWED_MODES = new Set(['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']);
+router.post('/workflow-run/resume', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const projectHash = typeof body.projectHash === 'string' ? body.projectHash : '';
+  const sid = typeof body.sid === 'string' ? body.sid : '';
+  const runId = typeof body.runId === 'string' ? body.runId : '';
+
+  // 1) 三参零 fs 校验（sid 必须满足 UUID 形状，与 /stop-workflow-agent、/subagents/followup 及 holdSendOpLock 一致）
+  if (!WF_SAFE_ID.test(projectHash) || !WF_SAFE_ID.test(sid) || !isSessionIdShape(sid) || !WF_RUN_ID.test(runId)) {
+    return res.status(400).json({ ok: false, code: 'WORKFLOW_INVALID_INPUT', error: '缺少必填参数或工作流标识格式非法' });
+  }
+
+  // 2) 读任何磁盘文件之前，先 realpath(projectsRoot) + 逐段 lstat 校验项目目录与母转写文件（阻断软链穿越）
+  const projectsRoot = join(homedir(), '.claude', 'projects');
+  let projectsRealRoot = null;
+  try {
+    projectsRealRoot = await realpath(projectsRoot);
+  } catch (e) {
+    if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') {
+      return res.status(500).json({ ok: false, code: 'WORKFLOW_RESUME_FAILED', error: '读取工作流快照目录失败' });
+    }
+  }
+  if (projectsRealRoot) {
+    const mainSegs = [
+      join(projectsRealRoot, projectHash),
+      join(projectsRealRoot, projectHash, `${sid}.jsonl`),
+    ];
+    for (const seg of mainSegs) {
+      let ms;
+      try {
+        ms = await lstat(seg);
+      } catch (e) {
+        if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') break;
+        return res.status(500).json({ ok: false, code: 'WORKFLOW_RESUME_FAILED', error: '读取会话元数据失败' });
+      }
+      if (ms.isSymbolicLink()) {
+        return res.status(400).json({ ok: false, code: 'WORKFLOW_INVALID_INPUT', error: '会话记录路径包含非法符号链接' });
+      }
+    }
+  }
+
+  // 3) 解析并门禁校验 cwd（严格限定在 projectHash 下且逐段拒绝软链，绝不跨项目回退扫描）
+  const recorded = await readSessionRecordedCwdAndMode(sid, {
+    projectHash,
+    strictProjectHash: true,
+    rejectSymlink: true,
+  });
+  const rawCwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : (recorded.cwd || '');
+  if (!rawCwd) {
+    return res.status(400).json({ ok: false, code: 'WORKFLOW_INVALID_INPUT', error: '缺少有效工作目录且无法从所属会话记录回填' });
+  }
+  const cwdGate = await checkWorkspacePath(rawCwd, { label: 'cwd', mustExist: true, requireCanonical: true });
+  if (!cwdGate.ok) {
+    return res.status(400).json({ ok: false, code: 'WORKFLOW_INVALID_INPUT', error: '工作目录无效或未通过安全校验' });
+  }
+
+  // 4) plan 只读规划模式硬拒（不越权切活进程档；无存活进程且用户显式传入合法非 plan 档时按用户所选放行）
+  const reqMode = typeof body.permissionMode === 'string' && body.permissionMode ? body.permissionMode : null;
+  const liveMode = getLiveSessionPermissionMode(sid);
+  const hasExplicitNonPlanMode = Boolean(reqMode && reqMode !== 'plan' && RESUME_ALLOWED_MODES.has(reqMode));
+  if (
+    reqMode === 'plan'
+    || liveMode === 'plan'
+    || (!liveMode && !hasExplicitNonPlanMode && recorded.permissionMode === 'plan')
+  ) {
+    return res.status(409).json({ ok: false, code: 'WORKFLOW_PLAN_MODE_FORBIDDEN', error: '当前会话处于只读规划模式，无法执行工作流断点续跑' });
+  }
+  const effectiveMode = liveMode || (hasExplicitNonPlanMode ? reqMode : (recorded.permissionMode || 'default'));
+
+  // 5) 快照读取：4 段逐段 lstat 软链门（软链 400）→ 404 → 413 → 422
+  if (!projectsRealRoot) {
+    return res.status(404).json({ ok: false, code: 'WORKFLOW_NOT_FOUND', error: '找不到指定工作流快照' });
+  }
+  const target = workflowSnapshotPath(projectHash, sid, runId, { projectsRealRoot, join });
+  if (!target) {
+    return res.status(400).json({ ok: false, code: 'WORKFLOW_INVALID_INPUT', error: '工作流快照定位参数无效' });
+  }
+  let snapStat = null;
+  for (const seg of target.segments) {
+    try {
+      snapStat = await lstat(seg);
+    } catch (e) {
+      if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') {
+        return res.status(404).json({ ok: false, code: 'WORKFLOW_NOT_FOUND', error: '找不到指定工作流快照' });
+      }
+      return res.status(500).json({ ok: false, code: 'WORKFLOW_RESUME_FAILED', error: '读取工作流快照元数据失败' });
+    }
+    if (snapStat.isSymbolicLink()) {
+      return res.status(400).json({ ok: false, code: 'WORKFLOW_INVALID_INPUT', error: '工作流快照路径包含非法符号链接' });
+    }
+  }
+  if (snapStat.isDirectory()) {
+    return res.status(404).json({ ok: false, code: 'WORKFLOW_NOT_FOUND', error: '找不到指定工作流快照' });
+  }
+  if (snapStat.size > WF_MAX_SNAPSHOT_BYTES) {
+    return res.status(413).json({ ok: false, code: 'WORKFLOW_SNAPSHOT_TOO_LARGE', error: '工作流快照体积超出 32 MiB 上限' });
+  }
+  if (snapStat.size === 0) {
+    return res.status(422).json({ ok: false, code: 'WORKFLOW_SNAPSHOT_CORRUPT', error: '工作流快照文件为空或已损坏' });
+  }
+
+  let raw;
+  try {
+    raw = await readFile(target.path, 'utf-8');
+  } catch (e) {
+    if (e?.code === 'ENOENT' || e?.code === 'EISDIR') {
+      return res.status(404).json({ ok: false, code: 'WORKFLOW_NOT_FOUND', error: '找不到指定工作流快照' });
+    }
+    return res.status(500).json({ ok: false, code: 'WORKFLOW_RESUME_FAILED', error: '读取工作流快照失败' });
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return res.status(422).json({ ok: false, code: 'WORKFLOW_SNAPSHOT_CORRUPT', error: '工作流快照 JSON 格式损坏' });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return res.status(422).json({ ok: false, code: 'WORKFLOW_SNAPSHOT_CORRUPT', error: '工作流快照结构非法' });
+  }
+
+  // 5) 活跃运行态与会话忙检查
+  const runKey = `${sid}:${runId}`;
+  if (resumingRunsInFlight.has(runKey) || isWorkflowRunActive(sid, runId, parsed.taskId || null)) {
+    return res.status(409).json({ ok: false, code: 'WORKFLOW_STILL_RUNNING', error: '该工作流仍在运行中，请先停止后再续跑' });
+  }
+  if (isChatSessionBusy(sid)) {
+    return res.status(409).json({ ok: false, code: 'SESSION_BUSY', error: '所属母会话当前正在回复中，请等待空闲后再续跑' });
+  }
+
+  // 6) 原保存 args 体积上限（64 KiB）检查
+  if (parsed.args !== undefined) {
+    let serializedArgs;
+    try {
+      serializedArgs = JSON.stringify(parsed.args);
+    } catch {
+      return res.status(422).json({ ok: false, code: 'WORKFLOW_SNAPSHOT_CORRUPT', error: '工作流参数无法序列化' });
+    }
+    if (typeof serializedArgs !== 'string' || Buffer.byteLength(serializedArgs, 'utf8') > WF_MAX_ARGS_BYTES) {
+      return res.status(422).json({ ok: false, code: 'WORKFLOW_SNAPSHOT_CORRUPT', error: '工作流参数体积超出 64 KiB 上限' });
+    }
+  }
+
+  // 7) 可续跑性、脚本 5 段 lstat 与 journal 6 段 lstat 核验
+  const resumeInfo = await inspectWorkflowResumability({
+    parsed, projectHash, sid, runId, projectsRoot, projectsRealRoot, activeOverride: false,
+  });
+  if (!resumeInfo.resumable) {
+    if (resumeInfo.reason === 'completed_all') {
+      return res.status(409).json({ ok: false, code: 'WORKFLOW_ALREADY_COMPLETED', error: '该工作流已全部成功完成，无需续跑' });
+    }
+    return res.status(409).json({
+      ok: false,
+      code: 'WORKFLOW_NOT_RESUMABLE',
+      reason: resumeInfo.reason,
+      error: '该工作流当前不满足断点续跑条件',
+    });
+  }
+
+  // 8) 进程内并发防重占位 + 紧邻起回合前核验外部占用与启动主会话受控续跑回合
+  if (resumingRunsInFlight.has(runKey)) {
+    return res.status(409).json({ ok: false, code: 'WORKFLOW_STILL_RUNNING', error: '该工作流正在发起断点续跑，请勿重复提交' });
+  }
+  resumingRunsInFlight.add(runKey);
+  try {
+    if (isChatSessionBusy(sid)) {
+      return res.status(409).json({ ok: false, code: 'SESSION_BUSY', error: '所属母会话当前正在回复中，请等待空闲后再续跑' });
+    }
+    if (await isChatSessionExternallyLocked(sid)) {
+      return res.status(409).json({ ok: false, code: 'SESSION_LOCKED_EXTERNALLY', error: '所属母会话正被外部终端或其他进程占用' });
+    }
+    const safeWfName = sanitizeWorkflowName(parsed.workflowName);
+    const prompt = buildWorkflowResumePrompt({
+      runId,
+      workflowName: safeWfName,
+      scriptPath: resumeInfo.scriptPath,
+      args: parsed.args,
+    });
+    // cwd 传通过门禁后的原始 rawCwd，避免改写尾斜杠/盘符大小写导致 CLI --resume 定位错项目目录；
+    // permissionMode 以按 liveMode 优先算出的 effectiveMode 为准，避免意外热切活进程权限档。
+    const turnBody = {
+      sessionId: sid,
+      cwd: rawCwd,
+      prompt,
+      ...(typeof body.model === 'string' && body.model ? { model: body.model } : {}),
+      ...(effectiveMode && RESUME_ALLOWED_MODES.has(effectiveMode) ? { permissionMode: effectiveMode } : {}),
+      ...(typeof body.effort === 'string' && body.effort ? { effort: body.effort } : {}),
+      ...(typeof body.clientTurnId === 'string' && body.clientTurnId ? { clientTurnId: body.clientTurnId } : {}),
+    };
+    const out = await startInternalTurn(turnBody, {
+      kind: 'workflow-resume',
+      guard: {
+        kind: 'workflow-resume',
+        expectedRunId: runId,
+        expectedScriptPath: resumeInfo.scriptPath,
+        expectedArgs: parsed.args,
+        allowedToolUseId: null,
+      },
+    });
+    if (out.status === 200 && out.body?.ok) {
+      return res.json({
+        ok: true,
+        pid: out.body.pid,
+        turnRunId: out.body.runId || out.body.pid,
+        workflowRunId: runId,
+        workflowName: safeWfName,
+        sessionId: sid,
+        turnEpoch: Number.isFinite(out.body.turnEpoch) && out.body.turnEpoch >= 1 ? out.body.turnEpoch : 1,
+      });
+    }
+    if (out.status === 400) {
+      return res.status(400).json({ ok: false, code: 'WORKFLOW_INVALID_INPUT', error: out.body?.error || '工作目录或请求参数无效' });
+    }
+    if (out.status === 403) {
+      return res.status(403).json(out.body || { ok: false, code: 'WORKSPACE_UNTRUSTED', error: '工作区尚未受信任' });
+    }
+    if (out.status === 409 && out.body?.code === 'CHAT_SESSION_BUSY') {
+      return res.status(409).json({ ok: false, code: 'SESSION_BUSY', error: '所属母会话当前正在回复中，请等待空闲后再续跑' });
+    }
+    return res.status(500).json({ ok: false, code: 'WORKFLOW_RESUME_FAILED', error: '启动工作流断点续跑回合失败' });
+  } catch (e) {
+    console.warn('[agents] workflow-run/resume failed:', String(e?.message || e).slice(0, 200));
+    return res.status(500).json({ ok: false, code: 'WORKFLOW_RESUME_FAILED', error: '启动工作流断点续跑回合失败' });
+  } finally {
+    resumingRunsInFlight.delete(runKey);
+  }
 });
 
 // ── 后台代理(claude --bg / claude agents)────────────────────────────────

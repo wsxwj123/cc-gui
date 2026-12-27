@@ -1,5 +1,5 @@
 import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { Layers, Loader2, Square } from '../Icon.jsx';
+import { Layers, Loader2, RotateCw, Square } from '../Icon.jsx';
 import { useStore } from '../../stores/sessionStore.js';
 import { resolveOwnedAgent } from '../../utils/agentOwner.js';
 import { confirmDialog } from '../../utils/confirmDialog.jsx';
@@ -8,7 +8,7 @@ import { stopNoOwnerNotice } from './TaskCard.jsx';
 import { SubagentCostContext, SubagentCostTag } from './SubagentCost.jsx';
 import {
   agentDisplayState, effectiveRunStatus, getWorkflowSnapshot, groupWorkflowPhases,
-  phaseRowQuota, resolveRunRef, runDisplayStatus, selectWorkflowSource,
+  phaseRowQuota, resolveRunRef, resumeUnavailableText, runDisplayStatus, selectWorkflowSource,
 } from '../../utils/workflowView.js';
 
 // 工作流卡片:聊天内联与监控面板共用的唯一渲染组件。
@@ -77,7 +77,7 @@ function agentDuration(entry, isRunning) {
   return null;
 }
 
-function AgentRow({ entry, index, state, onOpen, compact }) {
+function AgentRow({ entry, index, state, onOpen, canStop = false, stopping = false, onStop = null, compact }) {
   const label = clip(entry?.label) || `助手 ${index + 1}`;
   const tokens = fmtTokens(entry?.tokens);
   // 现算耗时的门 = 这一行自己的显示态在活跃态里,不是整个运行在不在跑。
@@ -115,6 +115,18 @@ function AgentRow({ entry, index, state, onOpen, compact }) {
       )}
       {dur && <span className="shrink-0 font-mono text-[10px] text-ink-faint tabular-nums">{dur}</span>}
       {tokens && <span className="shrink-0 font-mono text-[10px] text-ink-faint tabular-nums">{tokens}</span>}
+      {canStop && typeof onStop === 'function' && (
+        <button
+          type="button"
+          disabled={stopping}
+          onClick={(e) => { e.stopPropagation(); onStop(e); }}
+          title="仅停止该工作流助手，其余并行助手继续运行"
+          className="shrink-0 px-1 py-px rounded border border-canvas-deep bg-canvas text-[10px] text-ink-muted hover:text-error hover:border-error/40 hover:bg-error/10 disabled:opacity-50 transition-colors font-body flex items-center gap-0.5"
+        >
+          {stopping ? <Loader2 size={8} className="animate-spin" /> : <Square size={8} className="fill-current" />}
+          {!compact && '停止'}
+        </button>
+      )}
       <Badge state={state} />
     </div>
   );
@@ -125,6 +137,7 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
   // 会话的 id —— 不校验就会渲染源会话正在跑的工作流,停止键也停到源会话头上。
   const agent = resolveOwnedAgent(useStore((s) => s.activeAgents[toolUseId]), ownerSessionId);
   const [snapshot, setSnapshot] = useState(null);
+  const [snapshotSettled, setSnapshotSettled] = useState(false);
   const askedRef = useRef(false);
   const [override, setOverride] = useState(() => new Map());
   const [showAll, setShowAll] = useState(() => new Set());
@@ -132,6 +145,13 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
 
   const runStatus = runDisplayStatus(agent);
   const { ref, taskId } = resolveRunRef({ toolCall, agent });
+  const effOwnerSid = ownerSessionId || agent?.sessionId || ref?.sid || null;
+  const isResuming = useStore((s) => Boolean(ref?.runId && s.resumingWorkflowRuns?.[ref.runId]));
+  const stoppingWfAgents = useStore((s) => s.stoppingWfAgents);
+  const explicitSessionPermMode = useStore((s) => (effOwnerSid ? s.permissionModeBySession?.[effOwnerSid] : null) || null);
+  const globalPermMode = useStore((s) => s.permissionMode);
+  const permMode = explicitSessionPermMode || globalPermMode || 'default';
+  const sessionBusy = useStore((s) => Boolean(effOwnerSid && s.runningSessionIds?.has(effOwnerSid)));
 
   // 快照只在【非运行中】取:live 还在跑时读快照 = 读到上一轮续跑覆写的记录,界面会谎称
   // "已完成"。失败静默(不弹窗),但要把"已请求"复位 —— 用户点停止那条路必然赶在快照
@@ -142,13 +162,21 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
     if (askedRef.current || !ref || runStatus === 'running') return;
     askedRef.current = true;
     let alive = true;
+    setSnapshotSettled(false);
     // taskId 一起给:同一个脚本续跑会覆写同名快照文件,缓存只按 runId 分键就会拿到上一轮那份。
     getWorkflowSnapshot(ref, { taskId }).then((s) => {
-      if (!s) { askedRef.current = false; return; }
-      if (alive) setSnapshot(s);
+      if (!s) {
+        askedRef.current = false;
+        if (alive) setSnapshotSettled(true);
+        return;
+      }
+      if (alive) {
+        setSnapshot(s);
+        setSnapshotSettled(true);
+      }
     });
     return () => { alive = false; };
-  }, [ref?.runId, ref?.projectHash, ref?.sid, runStatus]);
+  }, [ref?.runId, ref?.projectHash, ref?.sid, runStatus, taskId]);
 
   const pick = selectWorkflowSource({
     live: agent ? { progress: agent.wfProgress || null, status: runStatus, taskId: agent.taskId || null, startedAt: agent.startedAt ?? null } : null,
@@ -189,6 +217,19 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
     totals.toolCalls > 0 ? `${totals.toolCalls} 次工具` : null,
   ].filter(Boolean).join(' · ');
   const canStop = runStatus === 'running' && !!agent;
+  const snapshotLoading = Boolean(ref && !snapshot && !snapshotSettled && runStatus !== 'running');
+  const isForkedSourceWorkflow = Boolean(ownerSessionId && ref?.sid && ownerSessionId !== ref.sid);
+  const showResumeBtn = Boolean(ref && runStatus !== 'running' && snapshot?.resumable === true);
+  const resumeDisabled = isForkedSourceWorkflow || isResuming || sessionBusy || permMode === 'plan';
+  const resumeTitle = isForkedSourceWorkflow
+    ? '该工作流记录属于分叉前的源会话，请切换回源会话后再发起断点续跑'
+    : isResuming
+      ? '正在发起断点续跑…'
+      : permMode === 'plan'
+        ? '当前会话处于只读规划模式（plan），请切换权限模式后再续跑'
+        : sessionBusy
+          ? '所属母会话当前正在回复中，请等待空闲后再续跑'
+          : '断点续跑：跳过已完成助手并复用缓存结果，继续执行未完成步骤';
 
   const stopWorkflow = async (e) => {
     e?.stopPropagation?.();
@@ -199,6 +240,34 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
     // 网络失败(同样返回 stopped:false)说成"对话进程已结束,无法再停止",而进程其实活着 ——
     // 用户以为停不掉就放弃重试。文案与 TaskCard / SubagentView 共用同一个函数。
     if (r?.noOwner) confirmDialog(stopNoOwnerNotice(r.procAlive), { confirmText: '知道了' });
+  };
+
+  const handleResumeWorkflow = async (e) => {
+    e?.stopPropagation?.();
+    if (!ref || resumeDisabled) return;
+    const ok = await confirmDialog('发起工作流断点续跑？已完成的助手将直接跳过并复用缓存结果，仅继续执行失败或未完成的步骤。');
+    if (!ok) return;
+    const r = await useStore.getState().resumeWorkflowRun({
+      projectHash: ref.projectHash,
+      sid: ref.sid,
+      runId: ref.runId,
+      ...(explicitSessionPermMode ? { permissionMode: explicitSessionPermMode } : {}),
+    });
+    if (!r?.ok) {
+      const detail = r?.reason ? `（${resumeUnavailableText(r.reason)}）` : '';
+      confirmDialog(`${r?.error || '断点续跑失败'}${detail}`, { confirmText: '知道了' });
+    }
+  };
+
+  const stopSingleWorkflowAgent = async (entry) => {
+    if (!entry?.agentId || !effOwnerSid) return;
+    const label = clip(entry.label, 60) || entry.agentId;
+    const ok = await confirmDialog(`停止工作流内助手「${label}」？该助手将转为已跳过，其余并行助手与整个工作流继续运行。`, { danger: true });
+    if (!ok) return;
+    const r = await useStore.getState().stopWorkflowAgent(effOwnerSid, toolUseId, entry.agentId);
+    if (!r?.ok && !r?.busy && r?.error) {
+      confirmDialog(r.error, { confirmText: '知道了' });
+    }
   };
 
   // 点开单个助手看完整对话:复用既有子代理视图链路(store 键 'agent-<agentId>' +
@@ -214,6 +283,8 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
       // hydrated:这条是为了看转写现补的,不进监控桶、不被 level 剪枝。
       hydrated: true,
       wfInner: true,
+      wfParentToolUseId: toolUseId,
+      wfAgentId: entry.agentId,
       name: clip(entry.label, 80) || entry.agentId,
       agentType: entry.agentType || null,
       model: entry.model || null,
@@ -312,6 +383,28 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
             <Square size={9} className="fill-current" />{!compact && '停止整个工作流'}
           </button>
         )}
+        {snapshotLoading && (
+          <button
+            type="button"
+            disabled
+            className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas text-[10px] text-ink-faint opacity-60 font-body flex items-center gap-1"
+            title="正在加载工作流快照状态…"
+          >
+            <Loader2 size={9} className="animate-spin" />{!compact && '断点续跑'}
+          </button>
+        )}
+        {showResumeBtn && (
+          <button
+            type="button"
+            disabled={resumeDisabled}
+            onClick={handleResumeWorkflow}
+            title={resumeTitle}
+            className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas text-[10px] text-ink-muted hover:text-accent hover:border-accent/40 hover:bg-accent-subtle disabled:opacity-50 disabled:cursor-not-allowed transition-colors font-body flex items-center gap-1"
+          >
+            {isResuming ? <Loader2 size={9} className="animate-spin" /> : <RotateCw size={9} />}
+            {!compact && (isResuming ? '续跑中…' : '断点续跑')}
+          </button>
+        )}
       </div>
 
       {/* 降级横幅:续跑覆盖 / 未留下阶段信息 / 未提供进度信息。启动窗内单独走骨架。 */}
@@ -355,16 +448,23 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
                 </button>
                 {open && g.agents.length > 0 && (
                   <div className={`${compact ? 'px-1.5' : 'px-2'} pb-1.5 space-y-px`}>
-                    {shown.map((a, i) => (
-                      <AgentRow
-                        key={a.agentId ?? ('i' + i)}
-                        entry={a}
-                        index={i}
-                        state={agentDisplayState(a, effStatus)}
-                        compact={compact}
-                        onOpen={typeof onOpenAgent === 'function' ? () => openAgent(a) : null}
-                      />
-                    ))}
+                    {shown.map((a, i) => {
+                      const rowState = agentDisplayState(a, effStatus);
+                      const rowCanStop = runStatus === 'running' && rowState === 'running' && !!a?.agentId && !!effOwnerSid;
+                      return (
+                        <AgentRow
+                          key={a.agentId ?? ('i' + i)}
+                          entry={a}
+                          index={i}
+                          state={rowState}
+                          compact={compact}
+                          canStop={rowCanStop}
+                          stopping={Boolean(a?.agentId && stoppingWfAgents?.[a.agentId])}
+                          onStop={rowCanStop ? () => stopSingleWorkflowAgent(a) : null}
+                          onOpen={typeof onOpenAgent === 'function' ? () => openAgent(a) : null}
+                        />
+                      );
+                    })}
                     {!full && g.agents.length > quota && (
                       <button
                         onClick={() => setShowAll((p) => new Set(p).add(g.key))}
@@ -423,10 +523,16 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
         </div>
       )}
 
-      {/* 内层助手行没有停止按钮,原因写在这里,免得用户以为按钮丢了。 */}
-      {totals.agents > 0 && (
+      {/* r317:运行中且已分配标识的工作流助手支持单停，或展示不可续跑原因提示。 */}
+      {totals.agents > 0 && runStatus === 'running' && (
         <div className={`${pad} py-1.5 border-t border-canvas-deep text-[10px] text-ink-faint font-body`}>
-          工作流内的单个助手无法单独停止;可停止整个工作流。
+          运行中且已分配标识的单个助手支持单独停止；其余助手将继续运行。
+        </div>
+      )}
+      {!showResumeBtn && !snapshotLoading && runStatus !== 'running' && snapshot?.resumeUnavailableReason
+        && snapshot.resumeUnavailableReason !== 'completed_all' && snapshot.resumeUnavailableReason !== 'running' && (
+        <div className={`${pad} py-1.5 border-t border-canvas-deep text-[10px] text-ink-faint font-body`}>
+          {resumeUnavailableText(snapshot.resumeUnavailableReason)}
         </div>
       )}
     </div>

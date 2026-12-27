@@ -8,8 +8,89 @@
 // 同一份判据只写一遍,三处才可能长期一致。
 
 import { finalizePendingToolCalls, applyFinalizedToBlocks } from './toolResult.js';
+import {
+  CONTROLLED_PROMPT_MAX_CHARS as SERVER_CONTROLLED_PROMPT_MAX_CHARS,
+  sanitizeUserFollowupText as serverSanitizeUserFollowupText,
+} from '../../../server/utils/controlled-prompts.js';
 
 export const TASK_TOOL_NAMES = new Set(['Task', 'Agent']);
+export const CONTROLLED_PROMPT_MAX_CHARS = SERVER_CONTROLLED_PROMPT_MAX_CHARS;
+// r317:直接复用零 fs / 零 Node 依赖的 server/utils/controlled-prompts.js 同源清洗函数，彻底消除双份漂移。
+export const sanitizeUserFollowupText = serverSanitizeUserFollowupText;
+
+export function subagentDraftKey(parentSessionId, agentId) {
+  if (!parentSessionId || !agentId) return null;
+  return `${parentSessionId}:${agentId}`;
+}
+
+/**
+ * r317:复开历史普通子代理双键归位纯函数。
+ * 优先按同 sessionId 且 (taskId === taskId || agentTaskId === taskId) 命中内存中原条目 origKey；
+ * 刷新重连后内存为空时，回落扫描同母会话 sessions 历史元数据 (metaAgent.sessionId === 'agent-' + taskId)。
+ */
+export function resolveReopenedAgentOrigKey({ activeAgents = {}, sessions = [], sessionId = null, taskId = null } = {}) {
+  if (!taskId) return null;
+  for (const [k, a] of Object.entries(activeAgents || {})) {
+    if (!a) continue;
+    if (sessionId && a.sessionId && a.sessionId !== sessionId) continue;
+    if (a.taskId === taskId || a.agentTaskId === taskId) return k;
+  }
+  const expectedAgentSid = `agent-${taskId}`;
+  for (const sess of (Array.isArray(sessions) ? sessions : [])) {
+    if (!sess) continue;
+    if (sessionId && sess.sessionId !== sessionId) continue;
+    const hit = (sess.subagents || []).find((m) => m && !m.workflowId && m.sessionId === expectedAgentSid && m.toolUseId);
+    if (hit) return hit.toolUseId;
+  }
+  return null;
+}
+
+export const FOLLOWUP_DEADLOCK_ERROR_TEXT = '主会话未能触发子代理复开，已恢复原状态，可重试或返回主会话查看回复。';
+
+/**
+ * r317:防死锁回滚纯函数（严格按 turnEpoch 比对；仅当进程确认已退出 procExited===true 或缺省 epoch 流关闭时兜底）。
+ * 找出所有归属该 pid 且 followupStarted === false 的未唤醒追问条目，返回需要回滚的补丁清单。
+ */
+export function collectFollowupDeadlockRollbacks({
+  activeAgents = {},
+  pid = null,
+  settledTurnEpoch = null,
+  streamClosed = false,
+  procExited = false,
+} = {}) {
+  if (!pid) return [];
+  const pidStr = String(pid);
+  const out = [];
+  for (const [origKey, a] of Object.entries(activeAgents || {})) {
+    if (!a || a.followupStarted !== false) continue;
+    if (String(a.followupPid || '') !== pidStr) continue;
+    const epochMatched = procExited === true
+      || (Number.isFinite(settledTurnEpoch) && Number.isFinite(a.followupTurnEpoch) && a.followupTurnEpoch <= settledTurnEpoch)
+      || (streamClosed === true && !Number.isFinite(settledTurnEpoch) && !Number.isFinite(a.followupTurnEpoch));
+    if (!epochMatched) continue;
+    const prevStatus = a.prevStatusBeforeFollowup || 'done';
+    const draftKey = subagentDraftKey(a.sessionId, a.agentTaskId || a.taskId);
+    const draftText = typeof a.pendingFollowup?.text === 'string' ? a.pendingFollowup.text : '';
+    out.push({
+      origKey,
+      prevStatus,
+      draftKey,
+      draftText,
+      patch: {
+        status: prevStatus,
+        terminalAuthoritative: true,
+        followupPending: false,
+        followupStarted: null,
+        followupPid: null,
+        followupTurnEpoch: null,
+        prevStatusBeforeFollowup: null,
+        pendingFollowup: null,
+        followupError: FOLLOWUP_DEADLOCK_ERROR_TEXT,
+      },
+    });
+  }
+  return out;
+}
 // 终态词汇与 server 的 AGENT_TERMINAL_STATUSES 同一套(GUI 侧写 done/error/stopped)。
 export const AGENT_TERMINAL_STATUSES = new Set(['done', 'error', 'stopped']);
 // CLI 的 task-notification 用的是另一套拼写(completed/failed/stopped/killed)—— 两套都要认,
@@ -259,6 +340,29 @@ export function agentDisplayMessages(agent, { running = false } = {}) {
   // 结束后只画历史、实时内容丢弃,原先由实时回合承担的这一步落到历史回合上,否则卡片一直转圈。
   const out = (history && aborted && !running) ? settled.map((m) => (m?.type === 'turn' ? finalizeTurnTools(m) : m)) : settled;
   if (!history && agent.prompt) out.push({ uuid: `agent-prompt:${id}`, type: 'user', text: agent.prompt, timestamp: startedIso });
+  // r317:乐观追问气泡去重仅扫描 history.slice(baseHistoryLen) 新增区间，防止连续发送相同短语被更早历史误消。
+  const pendingFollowup = agent?.pendingFollowup && typeof agent.pendingFollowup.text === 'string' && agent.pendingFollowup.text
+    ? agent.pendingFollowup
+    : null;
+  if (pendingFollowup) {
+    const baseLen = Number.isFinite(pendingFollowup.baseHistoryLen) && pendingFollowup.baseHistoryLen >= 0
+      ? pendingFollowup.baseHistoryLen
+      : 0;
+    const addedHistory = Array.isArray(history) ? history.slice(baseLen) : [];
+    const alreadyInAdded = addedHistory.some(
+      (m) => m?.type === 'user' && m.fromCoordinator === true && String(m.text || '').trim() === pendingFollowup.text,
+    );
+    if (!alreadyInAdded) {
+      out.push({
+        uuid: `agent-followup-pending:${id}`,
+        type: 'user',
+        text: pendingFollowup.text,
+        fromCoordinator: true,
+        pending: true,
+        timestamp: Number.isFinite(pendingFollowup.sentAt) ? new Date(pendingFollowup.sentAt).toISOString() : null,
+      });
+    }
+  }
   let live = agentLiveBlocks(blocks, { historyMessages: history, historyBlockCount: agent.historyBlockCount, streamMarks: agent.streamMarks });
   live = live.filter((b) => b && (b.type === 'text' || b.type === 'thinking' || b.type === 'tool_use'));
   const tail = out[out.length - 1];
