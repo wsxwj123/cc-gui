@@ -20,6 +20,7 @@ import {
   readMcpTools, readPluginDetails, invalidateCatalog, CatalogError, toggleMcpInWorkspace, readWorkspaceMcpState,
   PROBE_SETTINGS, cliConfigDir,
 } from '../services/native-catalog.js';
+import { cleanText } from '../services/native-catalog-parse.js';
 import { decideMcpjson, ApprovalError, isMcpjsonNotApproved, notApprovedBody, mcpjsonStatus } from '../services/mcpjson-approval.js'; // r249b
 
 const execFileP = promisify(execFile);
@@ -865,6 +866,264 @@ async function getServerDetails(name) {
   }
 }
 
+const MCP_SERVER_MSG_MAX = 500;
+const MCP_JSONRPC_ERR_MAX = 300;
+const MCP_HTTP_PROBE_TIMEOUT_MS = 5000;
+const MCP_HTTP_PROBE_MAX_BYTES = 16 * 1024;
+
+/**
+ * 从 CLI `claude mcp get` 输出解析 `Server message:`（支持单行与更深缩进续行）。
+ * 经 cleanText 清洗 C0/C1、双向控制字符与零宽字符，最长 500 字符；无时返回 ''。
+ */
+export function parseMcpServerMessage(output) {
+  if (typeof output !== 'string' || !output) return '';
+  const lines = output.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^(\s*)Server message:\s*(.*)$/i.exec(lines[i]);
+    if (!m) continue;
+    const baseIndent = m[1].length;
+    const parts = [];
+    if (m[2].trim()) parts.push(m[2].trim());
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const next = lines[j];
+      if (!next.trim()) break;
+      const indent = (next.match(/^(\s*)/)?.[1] || '').length;
+      if (indent <= baseIndent) break;
+      parts.push(next.trim());
+    }
+    return cleanText(parts.join(' '), MCP_SERVER_MSG_MAX);
+  }
+  return '';
+}
+
+function stripHtmlTags(html) {
+  let out = '';
+  let inTag = false;
+  for (let i = 0; i < html.length; i += 1) {
+    const ch = html[i];
+    if (ch === '<') { inTag = true; continue; }
+    if (ch === '>') { inTag = false; out += ' '; continue; }
+    if (!inTag) out += ch;
+  }
+  return out
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ');
+}
+
+function extractHtmlTagText(html, tag) {
+  const lower = html.toLowerCase();
+  const openTag = `<${tag}`;
+  const closeTag = `</${tag}`;
+  let from = 0;
+  while (from < lower.length) {
+    const start = lower.indexOf(openTag, from);
+    if (start < 0) return '';
+    const after = lower[start + openTag.length];
+    if (after && after !== '>' && !/\s/.test(after)) {
+      from = start + openTag.length;
+      continue;
+    }
+    const gt = lower.indexOf('>', start + openTag.length);
+    if (gt < 0) return '';
+    const end = lower.indexOf(closeTag, gt + 1);
+    if (end < 0) return '';
+    return cleanText(stripHtmlTags(html.slice(gt + 1, end)), MCP_JSONRPC_ERR_MAX);
+  }
+  return '';
+}
+
+function extractMessageFromJsonObject(parsed) {
+  const obj = Array.isArray(parsed)
+    ? parsed.find((x) => x && typeof x === 'object' && (x.error != null || typeof x.message === 'string'))
+    : parsed;
+  if (!obj || typeof obj !== 'object') return '';
+  if (obj.error !== undefined && obj.error !== null) {
+    if (typeof obj.error === 'string') {
+      const desc = typeof obj.error_description === 'string' && obj.error_description.trim()
+        ? `${obj.error}: ${obj.error_description}`
+        : obj.error;
+      return cleanText(desc, MCP_JSONRPC_ERR_MAX);
+    }
+    if (typeof obj.error === 'object' && !Array.isArray(obj.error)) {
+      const code = (typeof obj.error.code === 'number' || (typeof obj.error.code === 'string' && obj.error.code.trim()))
+        ? String(obj.error.code).trim()
+        : '';
+      let msg = typeof obj.error.message === 'string' ? obj.error.message.trim() : '';
+      const data = obj.error.data;
+      const detail = typeof data === 'string'
+        ? data.trim()
+        : (data && typeof data === 'object' && typeof data.message === 'string' ? data.message.trim() : '');
+      if (!msg && detail) msg = detail;
+      else if (msg && detail && !msg.includes(detail)) msg = `${msg}: ${detail}`;
+      if (msg) return cleanText(code ? `[${code}] ${msg}` : msg, MCP_JSONRPC_ERR_MAX);
+      if (code) return cleanText(`JSON-RPC error [${code}]`, MCP_JSONRPC_ERR_MAX);
+    }
+  }
+  if (typeof obj.message === 'string' && obj.message.trim()) return cleanText(obj.message, MCP_JSONRPC_ERR_MAX);
+  if (typeof obj.detail === 'string' && obj.detail.trim()) return cleanText(obj.detail, MCP_JSONRPC_ERR_MAX);
+  return '';
+}
+
+function extractSseJsonPayload(raw) {
+  const lines = raw.split(/\r?\n/);
+  const dataLines = [];
+  for (const line of lines) {
+    if (/^data:/i.test(line)) dataLines.push(line.slice(5).trim());
+    else if (!line.trim() && dataLines.length) break;
+  }
+  return dataLines.join('\n').trim();
+}
+
+/**
+ * 从 HTTP 响应体提取清洗后的错误消息：
+ * - JSON / SSE JSON-RPC 2.0 错误体：提取 error.message（可附 [code] / data）或 message/detail；
+ * - HTML 错误页：仅提取 <title>（或 <h1>）清洗摘要，绝不透出原始 HTML 标签；
+ * - 纯文本：剥离可能的标签后经 cleanText 清洗并截短（≤300 字符）。
+ */
+export function extractJsonRpcErrorMessage(body, contentType = '') {
+  if (typeof body !== 'string') return '';
+  const trimmed = body.trim();
+  if (!trimmed) return '';
+  const ct = String(contentType || '').toLowerCase();
+
+  // SSE (text/event-stream) 尝试提取 data: JSON
+  if (ct.includes('text/event-stream') || (/^(?:event|data):/i.test(trimmed) && /\bdata:/i.test(trimmed))) {
+    const payload = extractSseJsonPayload(trimmed);
+    if (payload && (payload.startsWith('{') || payload.startsWith('['))) {
+      try {
+        const parsed = JSON.parse(payload);
+        if (parsed && typeof parsed === 'object') return extractMessageFromJsonObject(parsed);
+      } catch { /* 非法 JSON 回落 */ }
+    }
+  }
+
+  // JSON（JSON-RPC 2.0 / REST 错误体）
+  if (ct.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') return extractMessageFromJsonObject(parsed);
+    } catch { /* 非合法 JSON 回落到后续判定 */ }
+  }
+
+  // HTML 错误页：只取标题摘要，绝不透出原始标签
+  const looksHtml = ct.includes('text/html')
+    || ct.includes('application/xhtml')
+    || /^<(?:!doctype\b|html\b|head\b|body\b|\?xml\b)/i.test(trimmed);
+  if (looksHtml) {
+    const title = extractHtmlTagText(trimmed, 'title');
+    if (title) return title;
+    const h1 = extractHtmlTagText(trimmed, 'h1');
+    if (h1) return h1;
+    return '';
+  }
+
+  // 纯文本（防御性剥除零星标签）
+  const plain = /<[a-z!/][^>]*>/i.test(trimmed) ? stripHtmlTags(trimmed) : trimmed;
+  return cleanText(plain, MCP_JSONRPC_ERR_MAX);
+}
+
+async function readResponseTextCapped(res, maxBytes = MCP_HTTP_PROBE_MAX_BYTES) {
+  if (!res) return '';
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.byteLength) continue;
+        const remain = maxBytes - total;
+        const slice = value.byteLength > remain ? value.subarray(0, remain) : value;
+        chunks.push(slice);
+        total += slice.byteLength;
+        if (total >= maxBytes) break;
+      }
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+    const merged = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+    return merged.toString('utf8');
+  }
+  if (typeof res.text === 'function') {
+    const t = await res.text();
+    return Buffer.from(String(t || ''), 'utf8').subarray(0, maxBytes).toString('utf8');
+  }
+  return '';
+}
+
+/**
+ * 对远程 HTTP MCP 端点发一次轻量无凭证 JSON-RPC initialize POST 探测，提取服务端错误消息。
+ * 严格守卫：先过 assertPublicBaseURL，redirect:'manual' 遇 3xx 忽略不跟，超时 ≤5000ms，响应体 ≤16KB。
+ */
+export async function probeHttpJsonRpcError(url, {
+  fetchImpl = fetch,
+  assertUrl = assertPublicBaseURL,
+  timeoutMs = MCP_HTTP_PROBE_TIMEOUT_MS,
+  maxBytes = MCP_HTTP_PROBE_MAX_BYTES,
+} = {}) {
+  try {
+    await assertUrl(url);
+  } catch {
+    return '';
+  }
+  const ac = new AbortController();
+  const limitMs = Math.min(Math.max(100, Number(timeoutMs) || MCP_HTTP_PROBE_TIMEOUT_MS), MCP_HTTP_PROBE_TIMEOUT_MS);
+  const timer = setTimeout(() => ac.abort(), limitMs);
+  try {
+    const r = await fetchImpl(url, {
+      method: 'POST',
+      redirect: 'manual',
+      signal: ac.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'claude-gui', version: '1' },
+        },
+      }),
+    });
+    if (r.status >= 300 && r.status < 400) {
+      r.body?.cancel?.().catch(() => {});
+      return '';
+    }
+    const ct = r.headers?.get?.('content-type') || '';
+    const text = await readResponseTextCapped(r, maxBytes);
+    if (r.ok) {
+      // 2xx 仅在响应体本身是 JSON-RPC error 对象时才提取，避免把 200 正常纯文本误报为错误
+      const trimmed = text.trim();
+      const candidate = ct.toLowerCase().includes('text/event-stream')
+        ? extractSseJsonPayload(trimmed)
+        : trimmed;
+      if (candidate.startsWith('{') || candidate.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(candidate);
+          const obj = Array.isArray(parsed) ? parsed.find((x) => x && typeof x === 'object' && x.error != null) : parsed;
+          if (obj && typeof obj === 'object' && obj.error != null) {
+            return extractMessageFromJsonObject(obj);
+          }
+        } catch { /* ignore */ }
+      }
+      return '';
+    }
+    const extracted = extractJsonRpcErrorMessage(text, ct);
+    return extracted || `HTTP ${r.status}`;
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * GET /api/mcp/:name/ping
  * Hit `claude mcp get <name>` to verify the server is registered and (for
@@ -914,11 +1173,13 @@ router.get('/mcp/:name/ping', async (req, res) => {
     // If it's an HTTP transport, attempt a HEAD ping too — purely informational.
     const urlMatch = output && output.match(/URL:\s*(https?:\/\/\S+)/);
     let httpStatus = null;
+    let urlAllowed = false;
     if (urlMatch) {
       try {
         // SSRF 守卫(与 provider baseURL 同口径,本机环回 MCP 放行):URL 来自 MCP 配置,
         // server 主动 fetch 前挡内网/云元数据地址。
         await assertPublicBaseURL(urlMatch[1]);
+        urlAllowed = true;
         // SSRF 防护:redirect 必须 manual。assertPublicBaseURL 只校验初始 URL,
         // follow 会让 302 绕进私网/云元数据地址。ping 场景不需要跟跳,3xx 直接按失败处理。
         const r = await fetch(urlMatch[1], { method: 'HEAD', redirect: 'manual' });
@@ -938,6 +1199,11 @@ router.get('/mcp/:name/ping', async (req, res) => {
           detail = err.message;
         }
       }
+    }
+    // r314:解析 CLI 输出中的 Server message；若为 HTTP 失败且 CLI 未给出，则发一次无凭证轻量 JSON-RPC initialize 探测。
+    let serverMessage = status === 'error' ? parseMcpServerMessage(output) : '';
+    if (status === 'error' && urlMatch && urlAllowed && !serverMessage) {
+      serverMessage = await probeHttpJsonRpcError(urlMatch[1]);
     }
     // stdio 失败:claude mcp get 只说 "Failed to connect",不吐真因。自己 spawn 该命令
     // 抓早期 stderr,给用户看到具体原因(命令未找到 / 包无可执行入口 / 缺依赖等)。
@@ -967,6 +1233,7 @@ router.get('/mcp/:name/ping', async (req, res) => {
       httpStatus,
       output: (output || '').slice(0, 1500),
       detail,
+      serverMessage,
       stderr, // 真实子进程报错(stdio 失败时),前端展示
     });
   } catch (err) {

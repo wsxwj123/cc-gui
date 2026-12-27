@@ -801,16 +801,16 @@ export function createNativeCatalog(overrides = {}) {
     return { value: null, origin: 'probe', stale: false, error: r.error, at: d.now() };
   }
 
-  async function sessionMcpCommands(q) {
+  async function sessionMcpCommands(q, ctx) {
     let p;
     try { p = Promise.resolve(q.supportedCommands()); } catch { return []; }
     const r = await raceTimeout(p.then((v) => v, () => []), d.sessionCommandsTimeoutMs);
-    return r === TIMEOUT ? [] : buildMcpCommandList(r);
+    return r === TIMEOUT ? [] : buildMcpCommandList(r, ctx);
   }
 
   /**
    * 斜杠命令。返回 { commands, native };commands 为 null 表示没读到(调用方用内置命令兜底)。永不抛错。
-   * cwd 不可用 → 按中立目录读,error=INVALID_INPUT;MCP 提示命令只取自 sessionId 对应的、正在运行的、工作区与请求相同的会话进程。
+   * cwd 不可用 → 按中立目录读,error=INVALID_INPUT;MCP 提示与技能命令只取自 sessionId 对应的、正在运行的、工作区与请求相同的会话进程。
    */
   async function readCommands({ cwd, sessionId, refresh } = {}) {
     try {
@@ -825,12 +825,16 @@ export function createNativeCatalog(overrides = {}) {
         if (Array.isArray(cat.value.commands)) commands = buildCommandList(cat.value.commands, new Set(cat.value.pluginNames));
         else error = error || nativeError(new CatalogError('CLI_TOO_OLD'));
       }
-      // MCP 提示命令只取这个会话号、且工作区与请求相同的进程;不按工作区找别的会话;没有可用工作区不借(安全审计修复四)
+      // MCP 提示与技能命令只取这个会话号、且工作区与请求相同的进程;不按工作区找别的会话;没有可用工作区不借(安全审计修复四)
       if (commands && catCwd && typeof sessionId === 'string' && sessionId) {
         const q = findLive({ sessionId, cwd: c.cwd, sessionOnly: true });
         if (q) {
           const names = new Set(commands.map((x) => x.name));
-          for (const m of await sessionMcpCommands(q)) if (!names.has(m.name)) { names.add(m.name); commands.push(m); }
+          const ctx = {
+            pluginNames: new Set(cat.value?.pluginNames || []),
+            baseCommandNames: new Set(commands.map((x) => x.name.replace(/^\/+/, ''))),
+          };
+          for (const m of await sessionMcpCommands(q, ctx)) if (!names.has(m.name)) { names.add(m.name); commands.push(m); }
         }
       }
       if (!error && c.invalid) error = nativeError(new CatalogError('INVALID_INPUT', '工作区路径不可用,已按中立目录读取'));
@@ -925,7 +929,14 @@ export function createNativeCatalog(overrides = {}) {
     } else {
       out.tools = null;
       const reason = cleanText(s?.error);
+      let sm = cleanText(s?.serverMessage, 500);
+      if (!sm && typeof s?.error === 'string' && /Server message:/i.test(s.error)) {
+        const m = s.error.match(/Server message:\s*([^\r\n]+)/i);
+        if (m) sm = cleanText(m[1], 500);
+      }
+      if (sm) out.serverMessage = sm;
       if (reason) out.error = reason;
+      else if (sm) out.error = sm;
       else if (status === 'failed') out.error = FAILED_NO_REASON;
     }
     return out;

@@ -4,6 +4,7 @@
 export const TEXT_MAX = 300;
 export const NO_DESC = '命令行未提供说明';
 export const MCP_PROMPT_DESC = 'MCP 服务器提供的提示命令';
+export const MCP_SKILL_DESC = 'MCP 服务器提供的技能';
 
 // 要去掉的字符:C0 控制字符、DEL 与 C1 控制字符、双向控制字符(U+202A–U+202E、U+2066–U+2069、U+200E、U+200F、U+061C)、
 // 零宽字符(U+200B–U+200D、U+2060、U+FEFF)。按码点判断,源码里不出现这些字符本身。
@@ -133,15 +134,58 @@ export function buildCommandList(nativeCommands, pluginNames) {
   return out;
 }
 
-/** 活会话 supportedCommands() 里的 MCP 提示条目 → 接口条目(name 为可执行写法,source=mcp);其余条目不要。 */
-export function buildMcpCommandList(sessionCommands) {
+/**
+ * 活会话 supportedCommands() 里的 MCP 条目 → 接口条目(source=mcp);其余条目不要。
+ * - 原有 MCP 提示条目(mcp__ 或 ` (MCP)` 后缀):转为可执行写法 `/mcp__<server>__<prompt>`。
+ * - 传入 opts({ pluginNames, baseCommandNames }) 时,同时识别活会话多出的 MCP Skills(`<server>:<skill>`):
+ *   保留原名 `/<server>:<skill>`,标记 mcpKind: 'skill'。
+ * - 不传 opts(或未提供识别上下文)时保持与旧版 100% 一致。
+ */
+export function buildMcpCommandList(sessionCommands, opts = null) {
   const out = [];
   const seen = new Set();
+  const hasCtx = !!opts && typeof opts === 'object'
+    && (opts.pluginNames != null || opts.baseCommandNames != null);
+  const pluginNames = opts?.pluginNames instanceof Set
+    ? opts.pluginNames
+    : new Set(Array.isArray(opts?.pluginNames) ? opts.pluginNames : []);
+  const baseCommandNames = opts?.baseCommandNames instanceof Set
+    ? opts.baseCommandNames
+    : new Set(Array.isArray(opts?.baseCommandNames) ? opts.baseCommandNames : []);
+
   for (const cmd of Array.isArray(sessionCommands) ? sessionCommands : []) {
-    const runnable = cleanText(mcpPromptCommandName(cmd?.name) || '');
-    if (!runnable || seen.has(runnable)) continue;
-    seen.add(runnable);
-    out.push({ name: `/${runnable}`, desc: cleanText(cmd.description) || MCP_PROMPT_DESC, source: 'mcp', ...optionalFields(cmd) });
+    if (!cmd || typeof cmd !== 'object') continue;
+    const runnable = cleanText(mcpPromptCommandName(cmd.name) || '');
+    if (runnable) {
+      if (seen.has(runnable)) continue;
+      seen.add(runnable);
+      out.push({ name: `/${runnable}`, desc: cleanText(cmd.description) || MCP_PROMPT_DESC, source: 'mcp', ...optionalFields(cmd) });
+      continue;
+    }
+    if (!hasCtx || cmd.builtin === true) continue;
+    const rawNoSlash = stripSlash(cmd.name);
+    if (!rawNoSlash || rawNoSlash.startsWith('mcp__') || rawNoSlash.endsWith(MCP_SUFFIX)) continue;
+    const bare = cleanText(rawNoSlash);
+    if (!bare || /\s/.test(bare) || bare.startsWith('mcp__') || bare.endsWith(MCP_SUFFIX)) continue;
+    const colonIdx = bare.indexOf(':');
+    if (colonIdx <= 0 || colonIdx === bare.length - 1) continue;
+    const parts = bare.split(':');
+    if (parts.some((p) => !p)) continue;
+    const server = parts[0];
+    if (pluginNames.has(server)) continue;
+    const rawDesc = typeof cmd.description === 'string' ? cmd.description.trimEnd() : '';
+    const cleanedDesc = cleanText(cmd.description);
+    if (rawDesc.endsWith('(user)') || rawDesc.endsWith('(project)')
+      || cleanedDesc.endsWith('(user)') || cleanedDesc.endsWith('(project)')) continue;
+    if (baseCommandNames.has(bare) || seen.has(bare)) continue;
+    seen.add(bare);
+    out.push({
+      name: `/${bare}`,
+      desc: cleanedDesc || MCP_SKILL_DESC,
+      source: 'mcp',
+      mcpKind: 'skill',
+      ...optionalFields(cmd),
+    });
   }
   return out;
 }
