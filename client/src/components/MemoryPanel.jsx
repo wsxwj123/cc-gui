@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useStore } from '../stores/sessionStore.js';
-import { Save, RefreshCw, Check, Lock, Trash2, ChevronLeft, Brain, BookText, Sparkles, Copy, ChevronDown, ChevronRight, Search } from './Icon.jsx';
+import { Save, RefreshCw, Check, Lock, Trash2, ChevronLeft, Brain, BookText, Sparkles, Copy, ChevronDown, ChevronRight, Search, AlertTriangle, GitBranch } from './Icon.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { useMultiSelect, SelModeToggle, BatchBar, SelCheckbox } from './MultiSelect.jsx';
 import { copyText } from '../utils/clipboard.js';
@@ -138,10 +138,22 @@ function ClaudeMdEditor({ cwd }) {
   );
 }
 
+function formatMemoryKb(bytes, limitBytes) {
+  const n = Number(bytes) || 0;
+  const kb = n / 1000;
+  if (n > limitBytes && Number(kb.toFixed(1)) <= limitBytes / 1000) {
+    return (Math.ceil(n / 100) / 10).toFixed(1);
+  }
+  return kb.toFixed(1);
+}
+
 // 自动记忆:CLI 在 ~/.claude/projects/<hash>/memory/ 自写的跨会话记忆。
 // 列表(name+description)→ 点开编辑/删除;删除联动清 MEMORY.md 索引行(后端做)。
 function AutoMemoryTab({ cwd }) {
   const [entries, setEntries] = useState([]);
+  const [indexStats, setIndexStats] = useState(null);
+  const [memoryRoot, setMemoryRoot] = useState('');
+  const [alignedToGitRoot, setAlignedToGitRoot] = useState(false);
   const ms = useMultiSelect();
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
@@ -150,21 +162,50 @@ function AutoMemoryTab({ cwd }) {
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const savedTimerRef = useRef(null);
-  useEffect(() => () => clearTimeout(savedTimerRef.current), []);
+  const loadSeqRef = useRef(0);
+  useEffect(() => () => { loadSeqRef.current += 1; clearTimeout(savedTimerRef.current); }, []);
 
   const load = useCallback(async () => {
-    if (!cwd) { setEntries([]); setErr('请先在左侧选择一个工作区'); return; }
+    const seq = ++loadSeqRef.current;
+    if (!cwd) {
+      setEntries([]);
+      setIndexStats(null);
+      setMemoryRoot('');
+      setAlignedToGitRoot(false);
+      setLoading(false);
+      setErr('请先在左侧选择一个工作区');
+      return;
+    }
     setLoading(true); setErr('');
     try {
       const r = await fetch(`/api/memory/entries?cwd=${encodeURIComponent(cwd)}`);
       const d = await r.json();
+      if (seq !== loadSeqRef.current) return;
       if (!r.ok) throw new Error(d.error || '加载失败');
       setEntries(d.entries || []);
-    } catch (e) { setErr(e.message); }
-    setLoading(false);
+      setIndexStats(d.indexStats || null);
+      setMemoryRoot(typeof d.memoryRoot === 'string' ? d.memoryRoot : '');
+      setAlignedToGitRoot(Boolean(d.alignedToGitRoot));
+    } catch (e) {
+      if (seq !== loadSeqRef.current) return;
+      setEntries([]);
+      setIndexStats(null);
+      setMemoryRoot('');
+      setAlignedToGitRoot(false);
+      setErr(e.message);
+    }
+    if (seq === loadSeqRef.current) setLoading(false);
   }, [cwd]);
 
-  useEffect(() => { setEditing(null); ms.exit(); load(); }, [load]);
+  useEffect(() => {
+    setEditing(null);
+    setEntries([]);
+    setIndexStats(null);
+    setMemoryRoot('');
+    setAlignedToGitRoot(false);
+    ms.exit();
+    load();
+  }, [load]);
 
   const open = async (file) => {
     setErr('');
@@ -240,20 +281,74 @@ function AutoMemoryTab({ cwd }) {
     );
   }
 
+  const lineLimit = indexStats?.lineLimit ?? 200;
+  const byteLimit = indexStats?.byteLimit ?? 25_000;
+  const kbLimit = Math.round(byteLimit / 1000);
+  const showGitRootHint = Boolean(alignedToGitRoot && memoryRoot);
+  const memoryRootName = memoryRoot
+    ? (memoryRoot.replace(/[/\\]+$/, '').split(/[/\\]/).pop() || memoryRoot)
+    : '';
+  const overLimitReasons = [];
+  if (indexStats?.overLineLimit) overLimitReasons.push(`超过 ${lineLimit} 行上限（当前 ${indexStats.lines} 行）`);
+  if (indexStats?.overByteLimit) {
+    overLimitReasons.push(`超过 ${kbLimit} KB 上限（当前 ${formatMemoryKb(indexStats.bytes, byteLimit)} KB）`);
+  }
+
   return (
     <div className="flex-1 min-h-0 flex flex-col">
-      <div className="flex items-center gap-2 px-3 py-2 border-b border-canvas-deep shrink-0">
-        <span className="text-[10px] text-ink-faint font-body flex-1">
-          Claude 自动记下的工作区经验(每会话开头自动载入)。共 {entries.length} 条
-        </span>
+      <div className="flex items-start gap-2 px-3 py-2 border-b border-canvas-deep shrink-0">
+        <div className="flex-1 min-w-0">
+          <div className="text-[10px] text-ink-faint font-body">
+            Claude 自动记下的工作区经验(每会话开头自动载入)。共 {entries.length} 条
+          </div>
+          {indexStats?.exists && (
+            <div className="text-[10px] text-ink-faint font-mono mt-0.5 flex items-center gap-1.5 flex-wrap">
+              <span>MEMORY.md：</span>
+              <span className={indexStats.overLineLimit ? 'text-error font-medium' : ''}>
+                {indexStats.lines}/{lineLimit} 行
+              </span>
+              <span>·</span>
+              <span
+                className={indexStats.overByteLimit ? 'text-error font-medium' : ''}
+                title={`${indexStats.bytes} / ${byteLimit} 字节`}
+              >
+                {formatMemoryKb(indexStats.bytes, byteLimit)}/{kbLimit} KB
+              </span>
+            </div>
+          )}
+          {showGitRootHint && (
+            <div
+              className="text-[10px] text-ink-muted font-body mt-0.5 flex items-center gap-1 min-w-0"
+              title={memoryRoot}
+            >
+              <GitBranch size={10} className="shrink-0 text-accent/80" />
+              <span className="truncate">已对齐到 Git 主仓根目录的自动记忆（{memoryRootName}）</span>
+            </div>
+          )}
+        </div>
         {entries.length > 0 && <SelModeToggle selMode={ms.selMode} onToggle={() => (ms.selMode ? ms.exit() : ms.enter())} size={12} />}
-        <button onClick={load} disabled={loading} className="p-1 text-ink-faint hover:text-ink" title="重新加载">
+        <button onClick={load} disabled={loading} className="p-1 text-ink-faint hover:text-ink shrink-0" title="重新加载">
           <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
         </button>
       </div>
       {ms.selMode && <BatchBar count={ms.count} busy={ms.busy} onDelete={onBatchDelete} onExit={ms.exit} noun="条记忆"
         allIds={entries.map((e) => e.file)} onSetAll={ms.setAll} selectedSet={ms.selected} />}
       {err && <div className="px-3 py-2 text-xs text-amber-700 font-body shrink-0">{err}</div>}
+      {indexStats?.truncated && (
+        <div
+          data-testid="memory-index-limit-warning"
+          role="alert"
+          className="mx-3 mt-2 px-2.5 py-2 rounded-md bg-error-subtle text-error border border-error/30 flex items-start gap-2 text-[11px] font-body leading-snug shrink-0"
+        >
+          <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+          <div className="min-w-0 flex-1">
+            <div className="font-medium">MEMORY.md 索引已超限，启动载入时将被截断</div>
+            <div className="mt-0.5 opacity-90">
+              当前{overLimitReasons.join('，且')}。Claude 会话启动载入自动记忆时会截断超出部分，建议合并或精简记忆条目。
+            </div>
+          </div>
+        </div>
+      )}
       <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-canvas-deep/50">
         {entries.length === 0 && !loading && (
           <div className="px-3 py-6 text-center text-[11px] text-ink-faint font-body">

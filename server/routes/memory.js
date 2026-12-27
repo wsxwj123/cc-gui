@@ -8,6 +8,7 @@ import { readFile, writeFile, mkdir, stat, lstat, readdir, unlink } from 'fs/pro
 import { homedir, platform } from 'os';
 import { join, dirname } from 'path';
 import { isPathInside, checkWorkspacePath, checkFileInsideDir, resolveProjectDirName, PATH_GATE_MESSAGES } from '../utils/safe-path.js';
+import { findGitRoot, normPath } from '../services/worktree-ops.js';
 
 const router = Router();
 const HOME = homedir();
@@ -84,24 +85,191 @@ router.put('/memory', async (req, res) => {
 // CLI 把跨会话记忆写在 ~/.claude/projects/<hash>/memory/:MEMORY.md 是索引
 // (每条一行 `- [标题](file.md) — 描述`),每条记忆一个 kebab-case .md(frontmatter
 // name/description)。GUI 提供 查/改/删;MEMORY.md 本身只读展示,删除条目时联动
-// 删掉它的索引行。目录名与命令行一致(r219:safe-path.js 的 resolveProjectDirName)。
-// 局限:命令行在 git 仓库子目录、工作树里把记忆放在(主)仓库根目录的名字下,这里按工作目录换算,两种工作区里对不上。
+// 删掉它的索引行。目录名与命令行一致(r219:safe-path.js 的 resolveProjectDirName),
+// 在 git 仓库子目录与 linked worktree 内按 R219-2 对齐主仓根目录的自动记忆。
 
 const MEMORY_PROJECTS_DIR = join(HOME, '.claude', 'projects');
 const CWD_TIMEOUT_ERROR = '读取工作区路径超时,请稍后重试';
+const MEMORY_DIR_TIMEOUT_MS = 5000;
+const TIMEOUT_SENTINEL = Symbol('memory-dir-timeout');
 
-// cwd → { dir, registered } 或 { status, error }(r243)。先过路径门禁(允许不存在:目录已删的工作区仍可查看、清理它的
-// 记忆;空串、相对路径、非字符串 400;越界 403;超时 504),再按命令行的规则换算目录名(真实路径、macOS 上 NFC、超长截断
-// 加校验码、projects 下已有只差大小写的目录时用它的拼写,限时 5 秒),再看 projects/<名> 是否已存在且是真实目录(lstat,
-// 不跟随链接)= 已登记。写入不再新建登记(R219-1:原来写入会建出任意路径对应的目录,该路径随即被文件浏览、终端当作工作区)。
+export const MEMORY_INDEX_MAX_LINES = 200;
+export const MEMORY_INDEX_MAX_BYTES = 25_000;
+
+/**
+ * 统计 MEMORY.md 索引文件的行数、UTF-8 字节数与截断告警状态（对齐 CLI 200 行 / 25,000 字节上限）。
+ */
+export function computeMemoryIndexStats(content, exists) {
+  const isExisting = Boolean(exists);
+  const raw = typeof content === 'string' ? content : String(content ?? '');
+  if (!isExisting || raw.length === 0) {
+    return {
+      exists: isExisting,
+      lines: 0,
+      bytes: 0,
+      lineLimit: MEMORY_INDEX_MAX_LINES,
+      byteLimit: MEMORY_INDEX_MAX_BYTES,
+      overLineLimit: false,
+      overByteLimit: false,
+      truncated: false,
+    };
+  }
+  const bytes = Buffer.byteLength(raw, 'utf8');
+  const parts = raw.split(/\r?\n/);
+  if (raw.endsWith('\n')) parts.pop();
+  const lines = parts.length;
+  const overLineLimit = lines > MEMORY_INDEX_MAX_LINES;
+  const overByteLimit = bytes > MEMORY_INDEX_MAX_BYTES;
+  return {
+    exists: true,
+    lines,
+    bytes,
+    lineLimit: MEMORY_INDEX_MAX_LINES,
+    byteLimit: MEMORY_INDEX_MAX_BYTES,
+    overLineLimit,
+    overByteLimit,
+    truncated: overLineLimit || overByteLimit,
+  };
+}
+
+async function withTimeout(promise, ms, onTimeout) {
+  if (!(ms > 0)) {
+    onTimeout?.();
+    return TIMEOUT_SENTINEL;
+  }
+  let timer;
+  const timeoutP = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      onTimeout?.();
+      resolve(TIMEOUT_SENTINEL);
+    }, ms);
+  });
+  try {
+    return await Promise.race([promise, timeoutP]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function isRegisteredProjectDir(projectDir, left) {
+  const st = await withTimeout(lstat(projectDir).catch(() => null), left());
+  if (st === TIMEOUT_SENTINEL) return { timedOut: true, registered: false };
+  return { timedOut: false, registered: !!st && st.isDirectory() };
+}
+
+function memoryRootOf(gate, resolved) {
+  if (process.platform === 'win32') return gate.real || resolved.canonical || gate.lexical;
+  return resolved.canonical || gate.real || gate.lexical;
+}
+
+// cwd → { dir, registered, memoryRoot, alignedToGitRoot } 或 { status, error }(r243 + r311)。
+// 1. 先过首道路径门禁(允许不存在:目录已删的工作区仍可查看、清理它的记忆;空串、相对路径、非字符串 400;越界 403;超时 504)。
+// 2. 整次路径门禁、git 主仓根解析与目录名换算共享 5 秒上限,任一步超时统一返回 504。
+// 3. cwd 目录存在时尝试用 findGitRoot 归一到 Git 主仓根目录(子目录与 linked worktree),且对 gitRoot 再过一次门禁;
+//    未过门禁(如指向 $HOME 外未登记主仓)绝不采用 gitRoot,直接回退按 cwd 自身处理。
+// 4. 若主仓已登记(projects/<名> 为真实目录,lstat 不跟随链接)→ 用主仓(alignedToGitRoot: true);若主仓未登记但 cwd 自身已登记 →
+//    回退 cwd(历史兼容,alignedToGitRoot: false);都未登记 → 返回主仓(registered: false,alignedToGitRoot: true),写入仍严守 R219-1。
 async function memoryDirFor(cwd) {
-  const g = await checkWorkspacePath(cwd, { label: 'cwd', mustExist: false });
+  const deadline = Date.now() + MEMORY_DIR_TIMEOUT_MS;
+  const left = () => deadline - Date.now();
+  const timeoutRes = () => ({ status: 504, error: CWD_TIMEOUT_ERROR });
+
+  const g = await checkWorkspacePath(cwd, { label: 'cwd', mustExist: false, timeoutMs: left() });
   if (!g.ok) return { status: g.status, error: g.message };
-  const { name, timedOut } = await resolveProjectDirName(g.lexical, { timeoutMs: 5000, projectsDir: MEMORY_PROJECTS_DIR });
-  if (timedOut) return { status: 504, error: CWD_TIMEOUT_ERROR };
-  const projectDir = join(MEMORY_PROJECTS_DIR, name);
-  const st = await lstat(projectDir).catch(() => null);
-  return { dir: join(projectDir, 'memory'), registered: !!st && st.isDirectory() };
+
+  let gitRootGate = null;
+  const dirStat = await withTimeout(stat(g.real).catch(() => null), left());
+  if (dirStat === TIMEOUT_SENTINEL) return timeoutRes();
+  if (dirStat?.isDirectory()) {
+    const rem = left();
+    if (!(rem > 0)) return timeoutRes();
+    const ac = new AbortController();
+    let gitTimedOut = false;
+    // 外层 withTimeout + AbortController 作为唯一超时源，findGitRoot 内部超时略宽避免先于外层触发而静默降级
+    const gitRoot = await withTimeout(
+      findGitRoot(g.real, { signal: ac.signal, timeoutMs: rem + 1500 }).catch((err) => {
+        if (ac.signal.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError' || err?.killed) {
+          gitTimedOut = true;
+        }
+        return null;
+      }),
+      rem,
+      () => ac.abort(),
+    );
+    if (gitRoot === TIMEOUT_SENTINEL || gitTimedOut) return timeoutRes();
+    if (gitRoot && normPath(gitRoot) !== normPath(g.real)) {
+      const gg = await checkWorkspacePath(gitRoot, { label: 'cwd', mustExist: false, timeoutMs: left() });
+      if (gg.ok) {
+        if (normPath(gg.real) !== normPath(g.real)) gitRootGate = gg;
+      } else if (gg.code === 'TIMEOUT') {
+        return timeoutRes();
+      }
+    }
+  }
+
+  if (gitRootGate) {
+    const mainRem = left();
+    if (!(mainRem > 0)) return timeoutRes();
+    const mainResolved = await withTimeout(
+      resolveProjectDirName(gitRootGate.lexical, { timeoutMs: mainRem, projectsDir: MEMORY_PROJECTS_DIR }),
+      mainRem,
+    );
+    if (mainResolved === TIMEOUT_SENTINEL || mainResolved.timedOut) return timeoutRes();
+    const mainProjectDir = join(MEMORY_PROJECTS_DIR, mainResolved.name);
+    const mainReg = await isRegisteredProjectDir(mainProjectDir, left);
+    if (mainReg.timedOut) return timeoutRes();
+    const mainMemoryRoot = memoryRootOf(gitRootGate, mainResolved);
+    if (mainReg.registered) {
+      return {
+        dir: join(mainProjectDir, 'memory'),
+        registered: true,
+        memoryRoot: mainMemoryRoot,
+        alignedToGitRoot: true,
+      };
+    }
+
+    const cwdRem = left();
+    if (!(cwdRem > 0)) return timeoutRes();
+    const cwdResolved = await withTimeout(
+      resolveProjectDirName(g.lexical, { timeoutMs: cwdRem, projectsDir: MEMORY_PROJECTS_DIR }),
+      cwdRem,
+    );
+    if (cwdResolved === TIMEOUT_SENTINEL || cwdResolved.timedOut) return timeoutRes();
+    const cwdProjectDir = join(MEMORY_PROJECTS_DIR, cwdResolved.name);
+    const cwdReg = await isRegisteredProjectDir(cwdProjectDir, left);
+    if (cwdReg.timedOut) return timeoutRes();
+    if (cwdReg.registered) {
+      return {
+        dir: join(cwdProjectDir, 'memory'),
+        registered: true,
+        memoryRoot: memoryRootOf(g, cwdResolved),
+        alignedToGitRoot: false,
+      };
+    }
+    return {
+      dir: join(mainProjectDir, 'memory'),
+      registered: false,
+      memoryRoot: mainMemoryRoot,
+      alignedToGitRoot: true,
+    };
+  }
+
+  const cwdRem = left();
+  if (!(cwdRem > 0)) return timeoutRes();
+  const cwdResolved = await withTimeout(
+    resolveProjectDirName(g.lexical, { timeoutMs: cwdRem, projectsDir: MEMORY_PROJECTS_DIR }),
+    cwdRem,
+  );
+  if (cwdResolved === TIMEOUT_SENTINEL || cwdResolved.timedOut) return timeoutRes();
+  const cwdProjectDir = join(MEMORY_PROJECTS_DIR, cwdResolved.name);
+  const cwdReg = await isRegisteredProjectDir(cwdProjectDir, left);
+  if (cwdReg.timedOut) return timeoutRes();
+  return {
+    dir: join(cwdProjectDir, 'memory'),
+    registered: cwdReg.registered,
+    memoryRoot: memoryRootOf(g, cwdResolved),
+    alignedToGitRoot: false,
+  };
 }
 
 // 文件名白名单 + isPathInside 双保险(safe-path)。MEMORY.md 索引不许直接写/删。
@@ -123,21 +291,34 @@ function parseEntryMeta(content) {
   return meta;
 }
 
-// GET /api/memory/entries?cwd= — 列出该项目全部自动记忆 + 索引原文
+// GET /api/memory/entries?cwd= — 列出该项目全部自动记忆 + 索引原文与超限统计
 router.get('/memory/entries', async (req, res) => {
   const cwd = String(req.query.cwd || '');
   if (!cwd) return res.status(400).json({ error: 'cwd 必填' });
   const m = await memoryDirFor(req.query.cwd);
   if (!m.dir) return res.status(m.status).json({ error: m.error });
-  const { dir } = m;
-  if (!m.registered) return res.json({ dir, index: '', entries: [] }); // 合规但未登记:没有自动记忆
+  const { dir, memoryRoot, alignedToGitRoot } = m;
+  if (!m.registered) {
+    return res.json({
+      dir,
+      index: '',
+      entries: [],
+      indexStats: computeMemoryIndexStats('', false),
+      memoryRoot,
+      alignedToGitRoot: Boolean(alignedToGitRoot),
+    }); // 合规但未登记:没有自动记忆
+  }
   const entries = [];
   let index = '';
+  let indexExists = false;
   try {
     for (const f of await readdir(dir)) {
       if (!f.endsWith('.md')) continue;
       if (f === 'MEMORY.md') {
-        try { index = await readFile(join(dir, f), 'utf-8'); } catch {}
+        try {
+          index = await readFile(join(dir, f), 'utf-8');
+          indexExists = true;
+        } catch {}
         continue;
       }
       const p = safeEntryPath(dir, f);
@@ -150,7 +331,14 @@ router.get('/memory/entries', async (req, res) => {
     }
   } catch { /* 目录不存在 = 该项目还没有自动记忆 */ }
   entries.sort((a, b) => b.mtime - a.mtime);
-  res.json({ dir, index, entries });
+  res.json({
+    dir,
+    index,
+    entries,
+    indexStats: computeMemoryIndexStats(index, indexExists),
+    memoryRoot,
+    alignedToGitRoot: Boolean(alignedToGitRoot),
+  });
 });
 
 // GET /api/memory/entries/:file?cwd=
