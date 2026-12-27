@@ -1024,9 +1024,11 @@ test('R2 安全审计封堵：受保护配置通配绕过、Windows 盘根与无
       assert.equal(isSafeAlwaysAllowRule(r, { cwd: null, home }), false, `无 cwd 必须拒绝: ${r}`);
       assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), false, `有 cwd 同样必须拒绝盘根或逃逸: ${r}`);
     }
-    // 无 cwd 时相对通配 Fail-Closed；有 cwd 且严格留在工作区内时放行
-    assert.equal(isSafeAlwaysAllowRule('Edit(src/*.js)', { cwd: null, home }), false, '无 cwd 相对通配必须 fail-closed');
-    assert.equal(isSafeAlwaysAllowRule('Edit(src/*.js)', { cwd: ws, home }), true, '有 cwd 且在工作区内的合法通配可放行');
+    // 白名单形态 B 仅允许末尾单段 `/*` 或 `/**`；段内通配（如 `*.js`）无论有无 cwd 一律拒绝，纯目录 `src/**` 仅在有 cwd 且工作区内放行
+    assert.equal(isSafeAlwaysAllowRule('Edit(src/*.js)', { cwd: null, home }), false, '段内通配必须拒绝');
+    assert.equal(isSafeAlwaysAllowRule('Edit(src/*.js)', { cwd: ws, home }), false, '白名单形态 B 禁止段内通配 *.js');
+    assert.equal(isSafeAlwaysAllowRule('Edit(src/**)', { cwd: null, home }), false, '无 cwd 相对目录通配必须 fail-closed');
+    assert.equal(isSafeAlwaysAllowRule('Edit(src/**)', { cwd: ws, home }), true, '有 cwd 且在工作区内的合法末尾 /** 目录通配放行');
     assert.equal(isSafeAlwaysAllowRule('Edit(//x/**)', { cwd: ws, home }), true, '特定非受保护子目录通配保持兼容');
 
     // 3) Runner 包装词、Shell/解释器与高危裸前缀 `:*` 绕过全拦截
@@ -1134,15 +1136,45 @@ test('R2 安全审计封堵：受保护配置通配绕过、Windows 盘根与无
 
     const r3Accepted = [
       'Edit(//Users/alice/ws/src/app.js)',
+      'Edit(//Users/alice/ws/src/**)',
       `Edit(/${path.join(ws, 'src', 'app.js')})`,
       'Bash(echo hello)',
       'Bash(git status)',
       'Bash(git status:*)',
+      'Bash(git diff:*)',
+      'Bash(git log:*)',
       'Bash(npm test:*)',
       'Bash(npm run test:*)',
     ];
     for (const r of r3Accepted) {
-      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), true, `R3 合法规则不应误杀: ${r}`);
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), true, `合法规则不应误杀: ${r}`);
+    }
+
+    // 5) R4 白名单一刀切回归：全部实测复现绕过样例必须拒绝（无论有无 cwd）
+    const r4Rejected = [
+      'Edit(C:/Users/Alic*/**)',
+      'Edit(C:/U*/**)',
+      'Edit(C:/foo*)',
+      'Edit(//Users/alice/ws/[].]claude/settings.json)',
+      'Edit(//Users/alice/ws/[!]a]claude/settings.json)',
+      'Edit(//Users/alice/ws/[[:punct:]]claude/settings.json)',
+      'Edit(//Users/alice/ws/[].]claude.json)',
+      'Edit(.claude/hooks/pre.sh)',
+      'Edit(//Users/alice/ws/.claud?/hooks/pre.sh)',
+      'Bash(FOO="a b" env:*)',
+      'Bash(FOO="a b" python3.11:*)',
+      'Bash(git --no-pager:*)',
+      'Bash(uv --quiet:*)',
+      'Bash(npm --silent exec:*)',
+      'Bash(git -""c core.sshCommand=evil:*)',
+      'Bash(pip3.12:*)',
+      'Bash(git push:*)',
+      'Bash(git reset:*)',
+      'Bash(git clean:*)',
+    ];
+    for (const r of r4Rejected) {
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), false, `R4 白名单必须拒绝: ${r}`);
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: null, home }), false, `R4 无 cwd 同样必须拒绝: ${r}`);
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

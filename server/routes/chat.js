@@ -2606,8 +2606,9 @@ export function makeCanUseTool(slot) {
       const r = await ask();
       if (r.decision === 'allow') {
         // 批准计划 → 切到执行档(写仍弹窗)。SDK 模式切换由前端额外 POST /chat/permission-mode
-        // 完成;这里更新 guiMode 与 effectiveMode 供本回合后续 canUseTool 判定。
+        // 完成;这里同步更新 guiMode / permissionMode / effectiveMode 供本回合后续 canUseTool 判定。
         slot.guiMode = 'acceptEdits';
+        slot.permissionMode = 'acceptEdits';
         slot.effectiveMode = 'acceptEdits';
         return { behavior: 'allow', updatedInput: input };
       }
