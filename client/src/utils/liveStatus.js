@@ -181,3 +181,87 @@ export function isLiveLineHostedByGroup({ blocks = [], stopping = false, compact
   const { phase } = liveLabelFromBlocks({ blocks, stopping, compacting });
   return phase === 'tool' || phase === 'thinking';
 }
+
+// ── r313:长 Hook 30s 心跳与 api_retry(含 usage_limit.resets_at)等待状态格式化 ────
+const RATE_LIMIT_TYPE_LABELS = Object.freeze({
+  five_hour: '5 小时',
+  seven_day: '本周',
+  seven_day_opus: '本周 Opus',
+  seven_day_sonnet: '本周 Sonnet',
+  seven_day_overage_included: '本周含超额',
+  overage: '超额',
+});
+
+function cleanShortStatusName(value, maxLen = 32) {
+  if (typeof value !== 'string') return '';
+  let stripped = '';
+  for (const ch of value) {
+    const code = ch.codePointAt(0);
+    if (code < 0x20 || code === 0x7f) continue;
+    stripped += ch;
+  }
+  const normalized = stripped.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  return Array.from(normalized).slice(0, maxLen).join('').trim();
+}
+
+function formatLocalResetTime(resetMs, nowMs) {
+  const target = new Date(resetMs);
+  const now = new Date(nowMs);
+  const pad = (n) => String(n).padStart(2, '0');
+  const hhmm = `${pad(target.getHours())}:${pad(target.getMinutes())}`;
+  const sameDay = target.getFullYear() === now.getFullYear()
+    && target.getMonth() === now.getMonth()
+    && target.getDate() === now.getDate();
+  return sameDay ? hhmm : `${target.getMonth() + 1}月${target.getDate()}日 ${hhmm}`;
+}
+
+/**
+ * 格式化长 Hook 30s 心跳等待提示(纯函数,零 React/DOM 依赖)。
+ * 仅当 elapsed_time_seconds 为有限正数时附「（已运行 Ns）」。
+ */
+export function formatHookHeartbeatStatus(event) {
+  const name = cleanShortStatusName(event?.tool_name, 32) || '钩子';
+  const elapsed = event?.elapsed_time_seconds;
+  const secPart = (typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed > 0)
+    ? `（已运行 ${Math.round(elapsed)}s）`
+    : '';
+  return { text: `正在执行钩子 ${name}${secPart}…`, kind: 'hook_heartbeat' };
+}
+
+/**
+ * 格式化 system/api_retry 等待提示(纯函数,零 React/DOM 依赖):
+ * - 携带有效 usage_limit.resets_at 时展示限额窗口名、本地重置时间(同日 HH:mm / 跨日 M月d日 HH:mm)或「即将自动重试」;
+ * - 无有效 usage_limit.resets_at 时保持原有失败原因、等待秒数与重试次数文案。
+ */
+export function formatApiRetryStatus(event, nowMs = Date.now()) {
+  const attempt = event?.attempt;
+  const maxRetries = event?.max_retries;
+  const hasAttempt = Number.isInteger(attempt) && attempt > 0
+    && Number.isInteger(maxRetries) && maxRetries > 0;
+  const attemptPart = hasAttempt ? `（第 ${attempt}/${maxRetries} 次）` : '';
+
+  const ul = event?.usage_limit;
+  const resetsAtSec = ul && typeof ul === 'object' ? ul.resets_at : undefined;
+  if (typeof resetsAtSec === 'number' && Number.isFinite(resetsAtSec) && resetsAtSec > 0) {
+    const rawType = ul.rate_limit_type;
+    const typeText = (typeof rawType === 'string' && Object.prototype.hasOwnProperty.call(RATE_LIMIT_TYPE_LABELS, rawType))
+      ? RATE_LIMIT_TYPE_LABELS[rawType]
+      : cleanShortStatusName(rawType, 32);
+    const resetMs = resetsAtSec * 1000;
+    if (resetMs <= nowMs) {
+      return { text: `已达${typeText}用量限额，即将自动重试${attemptPart}…`, kind: 'api_retry' };
+    }
+    const resetStr = formatLocalResetTime(resetMs, nowMs);
+    return { text: `已达${typeText}用量限额，预计 ${resetStr} 重置后自动重试${attemptPart}…`, kind: 'api_retry' };
+  }
+
+  const rawDelay = Number(event?.retry_delay_ms);
+  const waitS = Number.isFinite(rawDelay) && rawDelay > 0 ? Math.ceil(rawDelay / 1000) : 0;
+  const cause = event?.error_status ? `HTTP ${event.error_status}` : '连接失败';
+  const legacyAttempt = hasAttempt ? ` 第 ${attempt}/${maxRetries} 次` : '';
+  return {
+    text: `API 请求失败(${cause}),${waitS ? `${waitS}s 后` : ''}自动重试${legacyAttempt}…`,
+    kind: 'api_retry',
+  };
+}

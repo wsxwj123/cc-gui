@@ -63,18 +63,38 @@ function roundPercent(v) {
   return null;
 }
 
+// r313:CLI utilization_precise 钳位 [0, 100] 并保留 1 位小数;无值或非法返回 null。
+export function roundPrecisePercent(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    return Math.round(Math.min(100, Math.max(0, v)) * 10) / 10;
+  }
+  return null;
+}
+
 function validTime(iso) {
   if (typeof iso !== 'string' || !iso) return null;
   return Number.isNaN(Date.parse(iso)) ? null : iso;
 }
 
-// 一段额度窗口 → 合同的三段形态。percent 缺失(utilization 为 null)整段记 null,
+// 一段额度窗口 → 合同的窗口形态。percent 缺失(utilization 为 null)整段记 null,
 // 不写 0 —— 0 是"已用 0%",与"不知道"是两件事。
 function segment(window) {
   if (!window || typeof window !== 'object') return null;
   const percent = roundPercent(window.utilization);
   if (percent === null) return null;
-  return { percent, resetAt: validTime(window.resets_at), resetText: formatReset(window.resets_at) };
+  return {
+    percent,
+    percentPrecise: roundPrecisePercent(window.utilization_precise),
+    resetAt: validTime(window.resets_at),
+    resetText: formatReset(window.resets_at),
+  };
+}
+
+// 兼容升级前的旧 stale 缓存:若窗口对象缺少 percentPrecise 键,自动补齐为 null。
+function normalizeCachedSegment(seg) {
+  if (!seg || typeof seg !== 'object') return seg ?? null;
+  if (Object.prototype.hasOwnProperty.call(seg, 'percentPrecise')) return seg;
+  return { ...seg, percentPrecise: null };
 }
 
 /**
@@ -199,6 +219,12 @@ export function buildQuotaPayload({ result, previous, fetchedAt }) {
   if (previous) {
     return {
       ...previous,
+      session: normalizeCachedSegment(previous.session),
+      weekAll: normalizeCachedSegment(previous.weekAll),
+      weekScoped: normalizeCachedSegment(previous.weekScoped),
+      ...(Array.isArray(previous.modelScoped)
+        ? { modelScoped: previous.modelScoped.map(normalizeCachedSegment) }
+        : {}),
       status: 'stale',
       degraded: true,
       fetchedAt: previous.fetchedAt, // 旧值的时间:陈旧就明说陈旧

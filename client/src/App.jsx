@@ -102,7 +102,7 @@ function queueOwnerSnapshot(cwd, projectHash, messages) {
   const m = lastRealModelMsg(messages);
   return { cwd: cwd || null, projectHash: projectHash || null, histMsg: m ? { model: m.model, timestamp: m.timestamp || null } : null };
 }
-import { useStore, THEME_FAMILIES, FONT_OPTIONS, systemPrefersDark, flushAgentDeltas, RUN_ID } from './stores/sessionStore.js';
+import { useStore, THEME_FAMILIES, FONT_OPTIONS, systemPrefersDark, flushAgentDeltas, RUN_ID, PERMISSION_MODES, hasInflightPermissionModeSwitch } from './stores/sessionStore.js';
 import { useWebSocket } from './hooks/useWebSocket.js';
 import { MessageBubble } from './components/MessageBubble.jsx';
 import { MarkdownRenderer } from './components/MarkdownRenderer.jsx';
@@ -121,7 +121,7 @@ import ChatWidthResizeHandles from './components/ChatWidthResizeHandles.jsx';
 import { STORAGE_KEY_CHAT_CONTENT_WIDTH, readChatContentWidth, applyChatContentWidth } from './utils/chatWidth.js';
 import { LoadingMark } from './components/LoadingBits.jsx';
 import { LiveStatusLine } from './components/LiveStatusLine.jsx';
-import { liveStatusLabel, isLiveLineHostedByGroup } from './utils/liveStatus.js';
+import { liveStatusLabel, isLiveLineHostedByGroup, formatHookHeartbeatStatus, formatApiRetryStatus } from './utils/liveStatus.js';
 import { pickReattachHostTurn, pickReattachActiveTurn, REATTACH_TAIL_ENTRY_TYPE } from './utils/reattachLiveHost.js';
 import { DEFAULT_LOADING_STYLE, DEFAULT_LOADING_SPEED } from './utils/loadingPrefs.js';
 import { ORBIT_VARIANTS, RANDOM_POOL } from './utils/orbitVariants.js';
@@ -4386,6 +4386,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const hasPendingInteraction = useStore((s) =>
     s.pendingPermissions.some((p) =>
       (p.sessionId && p.sessionId === _pendingSid) || (!p.sessionId && paneIsActive)));
+  // r313:弹出权限确认卡时自动清除长 Hook 心跳提示(用户此刻在等确认,不再显示钩子执行中)。
+  useEffect(() => {
+    if (hasPendingInteraction) {
+      setLiveStatus((prev) => (prev?.kind === 'hook_heartbeat' ? null : prev));
+    }
+  }, [hasPendingInteraction]);
   // 窗内检索(Cmd/Ctrl+F)开关 —— 仅当前聚焦 pane 响应。
   const [searchOpen, setSearchOpen] = useState(false);
   useEffect(() => {
@@ -4760,6 +4766,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 服务端 slot.draftId 就是它,不是 draft-<hash>-<id> 那种客户端队列键)。停止时只在
   // pid 仍对得上时把它当身份发给 /stop,见 handleStop。
   const activeProcOwnerRef = useRef(null);
+  const streamLastSeqRef = useRef(null); // r313:仅在收到有限数字 seq 时推进(心跳帧无 seq 不污染游标)
   // 每次真正进入发送/reattach 起流前同步递增。旧 finally 的异步轮询只认自己的 token，
   // 不再等 /api/chat 返回 pid 才判断新回合是否已经开始。
   const streamTurnTokenRef = useRef(0);
@@ -7124,6 +7131,19 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       if (startTimedOut) {
         // r197:初始化超时不抛错(见上面 startTimedOut 处):往下照常认领 pid、接流。
       } else if (!res.ok || !respJson.pid) throw new Error(respJson.error || `发送失败 (${res.status})`);
+      // r313:复用常驻空闲进程热切时 CLI 调整了生效权限模式 → 在无更新在途切档时静默校正选择器(不发二次 POST)。
+      if (
+        typeof respJson.effectivePermissionMode === 'string'
+        && PERMISSION_MODES.includes(respJson.effectivePermissionMode)
+        && respJson.effectivePermissionMode !== permissionMode
+        && !hasInflightPermissionModeSwitch(sessionQueueKey)
+      ) {
+        useStore.getState().syncEffectivePermissionMode(
+          sessionQueueKey,
+          respJson.effectivePermissionMode,
+          `权限档位已调整为 ${respJson.effectivePermissionMode}（原请求 ${permissionMode}）`,
+        );
+      }
       // r152b:服务端沿用了带着后台任务的旧进程、配置改动延后生效 → 给发送时那个会话一行提示
       // (窗格还在它上面就直接显示,已切走就留言,切回时显示;写法同 SESSION_BUSY_QUEUED_NOTICE)。没有该字段不提示。
       if (respJson.configDeferred === true) {
@@ -7198,6 +7218,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 本 pane 仍是自己"的误伤(升级后 queueKeyFor 已是真 sid,而闭包 owner 还是 draft 键 ⇒
       // 纯判等会拒绝自己)。
       const recoverAttach = () => {
+        setLiveStatus((prev) => (prev?.kind === 'hook_heartbeat' ? null : prev));
         reattachedPidRef.current = null;   // 清 reattach 守卫,允许重连
         const tries = nextAttachTry(attachFailRef.current, String(pid), ATTACH_MAX_TRIES);
         attachFailRef.current = tries;
@@ -7371,6 +7392,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // 容器的 data-run-id —— "这一格现在看的是哪次运行"。同值 setState 会被 React
           // 短路,不产生每帧重渲。
           if (typeof event.runId === 'string' && event.runId) setStreamRunId(event.runId);
+          // r313:仅在收到有限数字 seq 时单调推进续接游标;长 Hook 心跳帧不含 seq,绝不污染 lastSeq。
+          if (typeof event.seq === 'number' && Number.isFinite(event.seq)) {
+            streamLastSeqRef.current = Math.max(streamLastSeqRef.current ?? -1, event.seq);
+          }
 
           // r68:服务端明说 earlyLines 缓冲溢出丢过尾部(MAX_EARLY_LINES,离开极久时)⇒
           // 这次重放不完整。种回的正文会中段缺一块而客户端毫不知情 —— "悄悄丢字"比"空窗"
@@ -7717,17 +7742,27 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             }
           }
           if (event.type === 'system' && event.subtype === 'mode_mismatch') {
+            const ownerSid = streamOwnerSid();
             const mUuid = `mode-mismatch-${event.requested}-${event.effective}${event.reason ? `-${event.reason}` : ''}`;
             setChatMessages((prev) => (prev.some((m) => m.uuid === mUuid) ? prev : [...prev, {
               uuid: mUuid,
               type: 'mode-mismatch',
-              ownerKey: streamOwnerSid(),
+              ownerKey: ownerSid,
               timestamp: new Date().toISOString(),
               requested: event.requested,
               effective: event.effective,
               // r151a:服务端门控降级(第三方 auto 未开启)时带 reason,提示行换说法。
               ...(typeof event.reason === 'string' ? { reason: event.reason } : {}),
             }]));
+            // r313:在无更新在途切档时静默校正选择器状态,绝不触发二次 POST。
+            if (
+              ownerSid
+              && typeof event.effective === 'string'
+              && PERMISSION_MODES.includes(event.effective)
+              && !hasInflightPermissionModeSwitch(ownerSid)
+            ) {
+              useStore.getState().syncEffectivePermissionMode(ownerSid, event.effective, null);
+            }
           }
           // r200:命令行中途换了模型(原模型的回复被安全检查拦下,设置里允许不问直接换)。在这一轮里加一行说明;
           // 命令行也把这条写进会话记录 —— 它不是本地提示,回合落盘后随本地副本清掉,由读历史那份接手(同一 uuid),
@@ -7894,15 +7929,28 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               setAuditChecking((prev) => (prev.some((x) => x.id === cid) ? prev.filter((x) => x.id !== cid) : prev));
             }
           }
+          // r313:长 Hook 30s 心跳 —— 仅当前查看的活跃会话响应,绝不覆盖有效 api_retry / rate_limit 提示;
+          // 非心跳 tool_progress 到达时清掉旧心跳提示。
+          if (event.type === 'tool_progress') {
+            if (event.heartbeat === true) {
+              if (isCurrentTurn() && paneStillOn(sessionQueueKey)) {
+                setLiveStatus((prev) => (
+                  prev?.kind === 'api_retry' || prev?.kind === 'rate_limit'
+                    ? prev
+                    : formatHookHeartbeatStatus(event)
+                ));
+              }
+              continue;
+            }
+            setLiveStatus((prev) => (prev?.kind === 'hook_heartbeat' ? null : prev));
+          }
           if (event.type === 'system' && event.subtype === 'api_retry') {
             stepStartedAt = 0;
             stepFirstDeltaAt = 0;
             stepLastDeltaAt = 0;
             stepOutTok = 0;
             stepDeltaChars = 0;
-            const waitS = Math.ceil((event.retry_delay_ms || 0) / 1000);
-            const cause = event.error_status ? `HTTP ${event.error_status}` : '连接失败';
-            setLiveStatus({ text: `API 请求失败(${cause}),${waitS ? `${waitS}s 后` : ''}自动重试 第 ${event.attempt}/${event.max_retries} 次…` });
+            setLiveStatus(formatApiRetryStatus(event));
           }
           // 等待状态(G):限流信息(顶层事件,非 system subtype —— sdk.d.ts 实测)。
           // { type:'rate_limit_event', rate_limit_info:{ status, resetsAt?, utilization? } }
@@ -7911,9 +7959,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             const ri = event.rate_limit_info;
             if (ri.status === 'rejected' || ri.status === 'allowed_warning') {
               const reset = ri.resetsAt ? new Date(ri.resetsAt * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '';
-              setLiveStatus({ text: ri.status === 'rejected'
-                ? `已达用量限额${reset ? `,${reset} 重置` : ''},等待中…`
-                : `用量接近限额${typeof ri.utilization === 'number' ? `(${Math.round(ri.utilization)}%)` : ''}${reset ? `,${reset} 重置` : ''}` });
+              setLiveStatus({
+                kind: 'rate_limit',
+                text: ri.status === 'rejected'
+                  ? `已达用量限额${reset ? `,${reset} 重置` : ''},等待中…`
+                  : `用量接近限额${typeof ri.utilization === 'number' ? `(${Math.round(ri.utilization)}%)` : ''}${reset ? `,${reset} 重置` : ''}`,
+              });
             } else if (ri.status === 'allowed') {
               setLiveStatus((prev) => (prev ? null : prev));
             }
@@ -8028,6 +8079,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 }
               }
             } else if (ev.type === 'content_block_start') {
+              setLiveStatus((prev) => (prev?.kind === 'hook_heartbeat' ? null : prev));
               markSawOutput(); // r65:主回合有块开始(text/thinking/tool_use)= 已有产出,离开 Connecting
               partialBlocksSeen = true; // 主回合的块已由 partial 路径接管(见 partialBlocksSeen 声明处)
               const cb = ev.content_block || {};
@@ -8368,6 +8420,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 }]);
               }
               if (block.type === 'tool_result') {
+                setLiveStatus((prev) => (prev?.kind === 'hook_heartbeat' ? null : prev));
                 if (block.tool_use_id) recordToolResultId(block.tool_use_id);
                 // r151a:该工具的结果到了,「正在审核」随之收起(没等到 done 的情形)。
                 if (block.tool_use_id) setAuditChecking((prev) => (prev.some((x) => x.id === block.tool_use_id) ? prev.filter((x) => x.id !== block.tool_use_id) : prev));
@@ -9735,6 +9788,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 回话(那条没有本地流、没有 finally 可等)。前台分支【不】在回话时就清,理由见下面注释。
     flushAgentDeltas(); // r148 P4:子代理的增量缓冲同样在停止这一刻落下去
     streamCommitFlushRef.current?.();
+    setLiveStatus((prev) => (prev?.kind === 'hook_heartbeat' ? null : prev));
     if (pid) setStopping(true);
     if (abortLocalStream) abortRef.current?.abort();
     // R13:停止请求带上期望身份(owner)。只发【能证明属于这个 pid 的 owner】:本端起流时

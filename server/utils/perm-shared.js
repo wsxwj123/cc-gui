@@ -3105,6 +3105,28 @@ export function isHookConfirmCommand(toolName, input) {
 
 // 档位宽窄(方案 9.1):规划 = 逐步确认 = 不打扰 < 接受编辑 < 自动 < 放任。认不出的档位返回 null。
 const MODE_BREADTH = { plan: 0, default: 0, dontAsk: 0, acceptEdits: 1, auto: 2, bypassPermissions: 3 };
+// r313:六档严格度全序(与 MODE_BREADTH 严格单调反向一致,同级 0 内取确定性安全顺序 plan > dontAsk > default)。
+export const MODE_STRICTNESS = Object.freeze({
+  plan: 5,
+  dontAsk: 4,
+  default: 3,
+  acceptEdits: 2,
+  auto: 1,
+  bypassPermissions: 0,
+});
+export function strictestPermissionMode(modes) {
+  let best = null;
+  let bestRank = -1;
+  for (const mode of modes || []) {
+    if (typeof mode !== 'string' || !Object.prototype.hasOwnProperty.call(MODE_STRICTNESS, mode)) continue;
+    const rank = MODE_STRICTNESS[mode];
+    if (rank > bestRank) {
+      best = mode;
+      bestRank = rank;
+    }
+  }
+  return best;
+}
 export function modeBreadth(mode) {
   return typeof mode === 'string' && Object.prototype.hasOwnProperty.call(MODE_BREADTH, mode) ? MODE_BREADTH[mode] : null;
 }

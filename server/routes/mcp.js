@@ -9,7 +9,7 @@ import { promisify } from 'util';
 import { ownEmptyDir } from '../services/launch-gate.js';
 import { syncMcpToAgents } from './agents.js';
 import { assertPublicBaseURL } from './settings.js';
-import { claudeCommand, winLivePathDirsAsync } from '../utils/claude-resolver.js';
+import { claudeCommand, winLivePathDirsAsync, resolveClaude, cliSupportsAddJsonStdin } from '../utils/claude-resolver.js';
 import { winCmdSpawnSpec } from '../utils/win-cmd.js';
 import { detectUv, detectLocalProxy, probeTcp, isLoopbackProxyHost } from './version-check.js';
 import { searchRegistry, browseRegistry } from '../services/mcp-registry.js';
@@ -308,6 +308,76 @@ async function withProbeSettings(args) {
   }
 }
 
+// r313:将凭据值(env 值 / headers 值,过滤长度 < 4 的短串防误伤常规词,按长度降序)替换为 [REDACTED]。
+export function redactSecretValues(text, secretValues = []) {
+  let out = String(text ?? '');
+  if (!out || !Array.isArray(secretValues) || secretValues.length === 0) return out;
+  const uniq = new Set();
+  for (const raw of secretValues) {
+    if (typeof raw !== 'string') continue;
+    if (raw.length >= 4) uniq.add(raw);
+    const trimmed = raw.trim();
+    if (trimmed.length >= 4) uniq.add(trimmed);
+    const authMatch = /^(?:Bearer|Basic)\s+(\S{4,})$/i.exec(trimmed);
+    if (authMatch && authMatch[1].length >= 4) uniq.add(authMatch[1]);
+  }
+  const sorted = [...uniq].sort((a, b) => b.length - a.length);
+  for (const secret of sorted) {
+    out = out.split(secret).join('[REDACTED]');
+  }
+  return out;
+}
+
+function collectMcpSecrets({ env, headers, raw } = {}) {
+  const out = [];
+  const pushVals = (obj) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+    for (const v of Object.values(obj)) {
+      if (typeof v === 'string' && v.length >= 4) out.push(v);
+    }
+  };
+  pushVals(env);
+  pushVals(headers);
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    pushVals(raw.env);
+    pushVals(raw.headers);
+  }
+  return out;
+}
+
+// r313:构造对上层安全抛出的 CLI 错误 —— 屏蔽 err.cmd 与含完整 args 的默认 "Command failed: ..." 文案,
+// 剥离 stderr 中可能回显的完整命令行参数串,并对 stderr/message 执行已知凭据值 [REDACTED] 脱敏。
+function sanitizeMcpCliError(err, redactSecrets = [], fallback = '命令执行失败', args = []) {
+  const rawStderr = err?.stderr ? String(err.stderr).trim() : '';
+  let msg = rawStderr;
+  if (!msg) {
+    const rawMsg = String(err?.message || '').trim();
+    if (/^Command failed:/i.test(rawMsg)) {
+      const rest = rawMsg.split(/\r?\n/).slice(1).join('\n').trim();
+      msg = rest || fallback;
+    } else {
+      msg = rawMsg || fallback;
+    }
+  }
+  let safeMsg = redactSecretValues(msg, redactSecrets);
+  if (Array.isArray(args) && args.length >= 2) {
+    const rawJoined = args.join(' ');
+    const redactedJoined = redactSecretValues(rawJoined, redactSecrets);
+    for (const needle of [rawJoined, redactedJoined]) {
+      if (needle && safeMsg.includes(needle)) {
+        safeMsg = safeMsg.split(needle).join('[REDACTED]');
+      }
+    }
+  }
+  safeMsg = safeMsg.trim() || fallback;
+  const out = new Error(safeMsg);
+  if (err?.killed) out.killed = true;
+  if (err?.code !== undefined) out.code = err.code;
+  if (err?.signal !== undefined) out.signal = err.signal;
+  out.stderr = safeMsg;
+  return out;
+}
+
 // All `claude ...` invocations go through execFile with an args array — no shell, no injection.
 // Async (not execFileSync) so a slow CLI cold start doesn't freeze the whole event loop —
 // and with it every other client's live SSE stream — for up to `timeout` ms.
@@ -318,11 +388,17 @@ async function runClaude(args, {
   extraEnv = null,
   env = null,
   killTreeOnTimeout = false,
+  stdin = null,
+  redactSecrets = null,
+  stripClaudeCode = false,
+  returnBoth = false,
 } = {}) {
   // 路径解析统一走 claude-resolver(与检测面板/聊天链路同源,PATH 外安装位也可用);
   // Windows 的 .cmd/.bat 不是真正可执行文件,claudeCommand 已包好 cmd.exe /c。
   const { file, args: fullArgs, opts: execOpts } = claudeCommand(await withProbeSettings(args));
   const isWin = process.platform === 'win32';
+  const childEnv = env ? { ...env } : { ...process.env, ...(extraEnv || {}) };
+  if (stripClaudeCode) delete childEnv.CLAUDECODE;
   // Windows:直接子进程是 cmd.exe,execFile 内建超时只 TerminateProcess 掉 cmd.exe,真正的
   // claude(mcp login 时内含 OAuth 回调 HTTP server)成孤儿占死端口 → 重试登录一直失败。
   // 故 Win 关掉内建超时、自管定时器 taskkill /T 杀整棵树(cmd 存活时杀它会连带 claude)。
@@ -331,7 +407,7 @@ async function runClaude(args, {
     encoding: 'utf-8',
     cwd: ownEmptyDir(), // r249a:mcp 子命令固定在 CC-GUI 自有空目录起,不在后端当前目录起
     timeout: (isWin || killTreeOnTimeout) ? 0 : timeout,
-    env: env ? { ...env } : { ...process.env, ...(extraEnv || {}) },
+    env: childEnv,
     maxBuffer: 8 * 1024 * 1024,
     // 插件 CLI 可能再拉起 git/包装器；独立进程组才能在 120 秒边界清掉整棵树。
     detached: killTreeOnTimeout && !isWin,
@@ -339,6 +415,10 @@ async function runClaude(args, {
     // 否则参数里的 `mcp<2` 会被 cmd 当成 stdin 重定向(paper-search 添加失败的根因)。
     ...execOpts,
   });
+  if (stdin != null && p.child?.stdin) {
+    p.child.stdin.on('error', () => {});
+    p.child.stdin.end(String(stdin), 'utf8');
+  }
   let timedOut = false, timer = null;
   if ((isWin || killTreeOnTimeout) && timeout > 0) {
     const child = p.child;
@@ -353,10 +433,11 @@ async function runClaude(args, {
     }, timeout);
   }
   try {
-    const { stdout } = await p;
-    return stdout;
+    const res = await p;
+    return returnBoth ? res : res.stdout;
   } catch (err) {
     if (timedOut) err.killed = true; // 与非 Win execFile 内建超时同语义:login 端点靠 err.killed 判超时
+    if (redactSecrets != null) throw sanitizeMcpCliError(err, redactSecrets, '命令执行失败', args);
     throw err;
   } finally {
     if (timer) clearTimeout(timer);
@@ -364,11 +445,26 @@ async function runClaude(args, {
 }
 
 // 允许空格:claude.ai connector 的服务器名带空格(如 "claude.ai Google Drive")。
-// 所有 claude 调用走 execFile 参数数组无 shell,空格不构成注入面。
+// r313:禁止前导 '-' (防 CLI 选项注入)、双引号、Windows cmd.exe 元字符(&|<>^%!)与全部 ASCII 控制字符。
 const NAME_RE = /^[A-Za-z0-9_.:@/ -]{1,128}$/;
-function assertSafeName(name) {
-  if (typeof name !== 'string' || !NAME_RE.test(name)) {
-    throw new Error('invalid MCP server name');
+const UNSAFE_NAME_CHAR_RE = /["&|<>^%!\x00-\x1f\x7f]/;
+const VALID_MCP_SCOPES = new Set(['user', 'project', 'local']);
+
+function badRequestError(message) {
+  const err = new Error(message);
+  err.status = 400;
+  return err;
+}
+
+export function assertSafeName(name) {
+  if (typeof name !== 'string' || !name || !name.trim()) {
+    throw badRequestError('invalid MCP server name');
+  }
+  if (name.startsWith('-') || name.trim().startsWith('-')) {
+    throw badRequestError('MCP 服务器名称不能以 - 开头');
+  }
+  if (UNSAFE_NAME_CHAR_RE.test(name) || !NAME_RE.test(name)) {
+    throw badRequestError('invalid MCP server name');
   }
 }
 
@@ -1014,6 +1110,13 @@ router.put('/mcp/:name/enable', async (req, res) => {
     const config = disabled[name];
     if (!config) return res.status(404).json({ error: 'Server not found in disabled list' });
 
+    const scope = (config.scope === undefined || config.scope === null || config.scope === '')
+      ? 'user'
+      : String(config.scope);
+    if (!VALID_MCP_SCOPES.has(scope)) {
+      return res.status(400).json({ error: `非法的 MCP 作用域: ${scope}` });
+    }
+
     const isHttp = config.transport === 'http' || config.transport === 'sse';
     const httpUrl = config.url || config.command;
     // 旧版禁用的 http/sse 服务器可能没存 URL(命令为空)→ 无法重建连接。给出可操作的
@@ -1023,15 +1126,38 @@ router.put('/mcp/:name/enable', async (req, res) => {
         error: `无法启用「${name}」：该 ${config.transport} 服务器的连接地址(URL)未保存(早期版本禁用 http MCP 时丢了 URL)。请点删除后用「添加」重新填写 URL 即可。`,
       });
     }
+    const secrets = collectMcpSecrets({ env: config.env, headers: config.headers, raw: config.raw });
+    const useStdin = await cliSupportsAddJsonStdin(resolveClaude()?.path || null);
     let args;
+    let stdin = null;
     if (config.raw && typeof config.raw === 'object' && !Array.isArray(config.raw)) {
-      // r145 F2:禁用时存了 CLI 原条目 → add-json 原样写回同一 scope(command / args / env / headers 全保真)。
-      args = ['mcp', 'add-json', '-s', String(config.scope || 'user'), name, JSON.stringify(config.raw)];
+      // r145 F2 / r313:禁用时存了 CLI 原条目 → 支持 add-json - 时经 stdin 原样写回同一 scope,否则回退 argv。
+      if (useStdin) {
+        args = ['mcp', 'add-json', '-s', scope, name, '-'];
+        stdin = JSON.stringify(config.raw);
+      } else {
+        args = ['mcp', 'add-json', '-s', scope, name, JSON.stringify(config.raw)];
+      }
+    } else if (useStdin) {
+      // r313:无 raw 的旧版禁用条目同样统一走 add-json - stdin(stdio 无损保留 command/args 数组,http/sse 不附带 env)。
+      const cfg = isHttp
+        ? buildAddJsonConfig({ transport: config.transport, url: String(httpUrl).trim(), headers: config.headers || {} })
+        : buildAddJsonConfig({
+          transport: 'stdio',
+          command: String(config.command || '').trim(),
+          args: Array.isArray(config.args) ? config.args.map(String) : [],
+          env: config.env || {},
+        });
+      args = ['mcp', 'add-json', '-s', scope, name, '-'];
+      stdin = JSON.stringify(cfg);
     } else {
-      // 旧版禁用条目(无 raw)或禁用时读不到原条目:按存下的字段重建。
+      // 旧 CLI 回退:按存下的字段重建 `mcp add`。
+      if (!isHttp && (!config.command || !String(config.command).trim())) {
+        return res.status(400).json({ error: '命令不能为空' });
+      }
       args = ['mcp', 'add'];
       if (isHttp) args.push('--transport', config.transport);
-      if (config.scope) args.push('-s', String(config.scope));
+      args.push('-s', scope);
       args.push(name);
       if (isHttp) {
         args.push(String(httpUrl).trim());
@@ -1049,7 +1175,7 @@ router.put('/mcp/:name/enable', async (req, res) => {
     }
 
     try {
-      await runClaude(args, { timeout: 15000 });
+      await runClaude(args, { timeout: 15000, stdin, redactSecrets: secrets, stripClaudeCode: true });
     } catch (e) {
       // "already exists" = 它其实已在 claude 注册(disabled.json 是残留)→ 当作启用
       // 成功,清理残留即可,不再把这当失败回滚开关。
@@ -1061,7 +1187,7 @@ router.put('/mcp/:name/enable', async (req, res) => {
     invalidateMcpCache();
     res.json({ ok: true, name, enabled: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
@@ -1149,6 +1275,111 @@ async function rewriteUvCommandLine(commandLine) {
   } catch { return commandLine; }
 }
 
+// r313:共享 MCP 表单输入规范化与校验(POST /mcp 与 PUT /mcp/:name/config 共用)。
+async function normalizeMcpFormInput(body, droppedHeaderKeys = []) {
+  const b = body && typeof body === 'object' ? body : {};
+  assertSafeName(b.name);
+  const rawScope = b.scope;
+  if (rawScope !== undefined && rawScope !== null && rawScope !== '' && !VALID_MCP_SCOPES.has(String(rawScope))) {
+    throw badRequestError(`非法的 MCP 作用域: ${rawScope}`);
+  }
+  const scope = VALID_MCP_SCOPES.has(rawScope) ? rawScope : 'user';
+  const transport = ['stdio', 'http', 'sse'].includes(b.transport) ? b.transport : 'stdio';
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(b.env || {})) {
+    const key = String(k || '').trim();
+    if (key) cleanEnv[key] = String(v ?? '');
+  }
+  if (transport === 'http' || transport === 'sse') {
+    const url = String(b.url || '').trim();
+    if (!url) throw badRequestError('URL 不能为空');
+    const cleanHeaders = {};
+    for (const [k, v] of Object.entries(b.headers || {})) {
+      const key = String(k || '').trim();
+      if (HEADER_KEY_RE.test(key)) cleanHeaders[key] = String(v ?? '');
+      else if (key) droppedHeaderKeys.push(key);
+    }
+    return {
+      name: b.name,
+      scope,
+      transport,
+      url,
+      headers: cleanHeaders,
+      env: cleanEnv,
+      commandLine: '',
+      command: '',
+      args: [],
+    };
+  }
+  let commandLine = typeof b.commandLine === 'string' ? b.commandLine : '';
+  let command = '';
+  let args = [];
+  if (typeof b.command === 'string' && b.command.trim() && Array.isArray(b.args) && !commandLine) {
+    command = b.command.trim();
+    args = b.args.map(String);
+  } else {
+    commandLine = await rewriteUvCommandLine(commandLine);
+    const parsed = parseCommandLine(commandLine);
+    command = parsed.command;
+    args = parsed.args;
+  }
+  if (!command) throw badRequestError('命令不能为空');
+  return {
+    name: b.name,
+    scope,
+    transport: 'stdio',
+    url: '',
+    headers: {},
+    env: cleanEnv,
+    commandLine,
+    command,
+    args,
+  };
+}
+
+// r313:组装 `claude mcp add-json` 的 JSON 配置对象(支持规范化输入或原始表单对象;http/sse 不附带无效 env)。
+export function buildAddJsonConfig(input, droppedHeaderKeys = []) {
+  const b = input && typeof input === 'object' ? input : {};
+  const transport = ['stdio', 'http', 'sse'].includes(b.transport) ? b.transport : 'stdio';
+  if (transport === 'http' || transport === 'sse') {
+    const url = String(b.url || '').trim();
+    if (!url) throw badRequestError('URL 不能为空');
+    const cleanHeaders = {};
+    for (const [k, v] of Object.entries(b.headers || {})) {
+      const key = String(k || '').trim();
+      if (HEADER_KEY_RE.test(key)) cleanHeaders[key] = String(v ?? '');
+      else if (key) droppedHeaderKeys.push(key);
+    }
+    return {
+      type: transport,
+      url,
+      ...(Object.keys(cleanHeaders).length ? { headers: cleanHeaders } : {}),
+    };
+  }
+  let command = '';
+  let args = [];
+  if (typeof b.command === 'string' && b.command.trim() && Array.isArray(b.args)) {
+    command = b.command.trim();
+    args = b.args.map(String);
+  } else {
+    const parsed = parseCommandLine(b.commandLine);
+    command = parsed.command;
+    args = parsed.args;
+  }
+  if (!command) throw badRequestError('命令不能为空');
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(b.env || {})) {
+    const key = String(k || '').trim();
+    if (key) cleanEnv[key] = String(v ?? '');
+  }
+  return {
+    type: 'stdio',
+    command,
+    args,
+    ...(Object.keys(cleanEnv).length ? { env: cleanEnv } : {}),
+  };
+}
+
 // export 供单测(tests/unit/check-mcp-add-headers.mjs)直接断言参数组装。
 // droppedHeaderKeys(可选,调用方传入数组):收集因键名非法被丢弃的请求头键,
 // 供 add/编辑端点在响应里带 warning —— 否则用户"保存成功"但该头没提交,连接失败无线索。
@@ -1164,7 +1395,7 @@ export function buildAddArgs({ name, transport, commandLine, url, env, headers, 
     if (k && k.trim()) envFlags.push('-e', `${k.trim()}=${v ?? ''}`);
   }
   if (transport === 'http' || transport === 'sse') {
-    if (!url || !url.trim()) throw new Error('URL 不能为空');
+    if (!url || !url.trim()) throw badRequestError('URL 不能为空');
     // 自定义请求头:每对一个 `-H "Key: Value"`(CLI 2026-07 实抓:-H, --header <header...>)。
     // 键名限 RFC 7230 token 字符,含冒号/空格的非法键整对丢弃并记入 droppedHeaderKeys
     // (键来自表单/注册表,是数据不是指令;只记键名不记值,避免密钥进日志/响应)。
@@ -1178,7 +1409,7 @@ export function buildAddArgs({ name, transport, commandLine, url, env, headers, 
     args.push(url.trim(), ...headerFlags, ...envFlags);
   } else {
     const { command, args: cargs } = parseCommandLine(commandLine);
-    if (!command) throw new Error('命令不能为空');
+    if (!command) throw badRequestError('命令不能为空');
     // -e 在 -- 之前;-- 之后是子进程命令,会终止 -e 的变长吞噬。
     args.push(...envFlags, '--', command, ...cargs);
   }
@@ -1190,10 +1421,10 @@ function droppedHeaderWarning(keys) {
   return `请求头 ${keys.join('、')} 的键名含非法字符(仅允许字母数字与 !#$%&'*+.^_\`|~-),已忽略未提交,该 server 可能因此连不上。`;
 }
 
-// 跑 `claude mcp add`。坑:同名已存在时它把 "already exists" 打到 **stderr** 且**退出码 0**
+// 跑 `claude mcp add` / `claude mcp add-json <name> -`。坑:同名已存在时它把 "already exists" 打到 **stderr** 且**退出码 0**
 // (既不覆盖也不报错)→ runClaude 只取 stdout、execFileP 不 reject → 会"假成功"(GUI 显示
-// 添加成功但其实没加上/没改)。这里捕获 stderr 显式检测,变成明确的 409 错误。
-async function runMcpAdd(args, name) {
+// 添加成功但其实没加上/没改)。这里捕获 stderr 显式检测,变成明确的 409 错误,并在失败出口脱敏凭据与屏蔽完整 args。
+async function runMcpAdd(args, name, { stdin = null, redactSecrets = [] } = {}) {
   const exists = () => {
     const err = new Error(`MCP 服务器「${name}」已存在,未做修改。请先删除它,或改用「编辑」修改配置。`);
     err.status = 409;
@@ -1201,15 +1432,18 @@ async function runMcpAdd(args, name) {
   };
   let res;
   try {
-    // r110:opts 必须并进来 —— Windows 上 claude 是 claude.cmd,经 cmd.exe 起时参数里的
-    // `mcp<2`(paper-search 预设的合法参数)会被 cmd 当成 stdin 重定向,报"找不到指定的文件"。
-    const { file, args: fullArgs, opts: execOpts } = claudeCommand(await withProbeSettings(args));
-    res = await execFileP(file, fullArgs, { encoding: 'utf-8', cwd: ownEmptyDir(), timeout: 20000, env: { ...process.env }, maxBuffer: 8 * 1024 * 1024, ...execOpts });
+    res = await runClaude(args, {
+      timeout: 20000,
+      stdin,
+      redactSecrets,
+      stripClaudeCode: true,
+      returnBoth: true,
+    });
   } catch (e) {
     // 同名已存在时 claude mcp add **退出码非零** 且把 "already exists" 打到 stderr → 走这里。
     const stderr = (e.stderr?.toString() || e.message || '').trim();
     if (/already exists/i.test(stderr)) throw exists();
-    throw new Error(stderr || '添加失败'); // 其它硬失败:抛上游 stderr,比 "Command failed" 有用
+    throw sanitizeMcpCliError(e, redactSecrets, '添加失败', args); // 其它硬失败:抛脱敏后的上游 stderr
   }
   // 防御:万一某版本退出 0 仍把 already exists 打 stderr(此分支在 try 外,不会被上面 catch 吞)。
   if (/already exists/i.test(res.stderr || '')) throw exists();
@@ -1220,21 +1454,28 @@ async function runMcpAdd(args, name) {
 router.post('/mcp', async (req, res) => {
   try {
     const b = req.body || {};
-    assertSafeName(b.name);
-    const scope = ['user', 'project', 'local'].includes(b.scope) ? b.scope : 'user';
-    const transport = ['stdio', 'http', 'sse'].includes(b.transport) ? b.transport : 'stdio';
-    if (transport === 'stdio') b.commandLine = await rewriteUvCommandLine(b.commandLine);
     const droppedHeaderKeys = [];
-    const args = buildAddArgs({ ...b, transport, scope }, droppedHeaderKeys);
-    await runMcpAdd(args, b.name); // 检测"already exists"假成功
-    await setAutoApprove(b.name, !!b.autoApprove);
-    await setMeta(b.name, b.label);
+    const norm = await normalizeMcpFormInput(b, droppedHeaderKeys);
+    const secrets = collectMcpSecrets({ env: norm.env, headers: norm.headers });
+    const useStdin = await cliSupportsAddJsonStdin(resolveClaude()?.path || null);
+    if (useStdin) {
+      const cfg = buildAddJsonConfig(norm);
+      await runMcpAdd(['mcp', 'add-json', '-s', norm.scope, norm.name, '-'], norm.name, {
+        stdin: JSON.stringify(cfg),
+        redactSecrets: secrets,
+      });
+    } else {
+      const args = buildAddArgs(norm, []);
+      await runMcpAdd(args, norm.name, { redactSecrets: secrets });
+    }
+    await setAutoApprove(norm.name, !!b.autoApprove);
+    await setMeta(norm.name, b.label);
     // 新增即启用:清掉可能存在的同名禁用残留
-    try { const dis = await readDisabled(); if (dis[b.name]) { delete dis[b.name]; await writeDisabled(dis); } } catch {}
-    try { await syncMcpToAgents({ add: [b.name] }); } catch {} // 自动让所有 agent 能用这个 MCP
+    try { const dis = await readDisabled(); if (dis[norm.name]) { delete dis[norm.name]; await writeDisabled(dis); } } catch {}
+    try { await syncMcpToAgents({ add: [norm.name] }); } catch {} // 自动让所有 agent 能用这个 MCP
     invalidateMcpCache();
-    const hint = transport === 'stdio' ? await absCommandHint(b.commandLine) : '';
-    res.json({ ok: true, name: b.name, ...(hint ? { hint } : {}), ...(droppedHeaderKeys.length ? { warning: droppedHeaderWarning(droppedHeaderKeys) } : {}) });
+    const hint = norm.transport === 'stdio' ? await absCommandHint(norm.commandLine) : '';
+    res.json({ ok: true, name: norm.name, ...(hint ? { hint } : {}), ...(droppedHeaderKeys.length ? { warning: droppedHeaderWarning(droppedHeaderKeys) } : {}) });
   } catch (err) { res.status(err.status || 500).json({ error: err.message }); }
 });
 
@@ -1244,13 +1485,15 @@ router.put('/mcp/:name/config', async (req, res) => {
     const { name } = req.params;
     assertSafeName(name);
     const b = req.body || {};
-    assertSafeName(b.name || name);
     const newName = b.name || name;
-    const scope = ['user', 'project', 'local'].includes(b.scope) ? b.scope : 'user';
-    const transport = ['stdio', 'http', 'sse'].includes(b.transport) ? b.transport : 'stdio';
-    if (transport === 'stdio') b.commandLine = await rewriteUvCommandLine(b.commandLine);
     const droppedHeaderKeys = [];
-    const addArgs = buildAddArgs({ ...b, name: newName, transport, scope }, droppedHeaderKeys);
+    const norm = await normalizeMcpFormInput({ ...b, name: newName }, droppedHeaderKeys);
+    const secrets = collectMcpSecrets({ env: norm.env, headers: norm.headers });
+    const useStdin = await cliSupportsAddJsonStdin(resolveClaude()?.path || null);
+    const addStdin = useStdin ? JSON.stringify(buildAddJsonConfig(norm)) : null;
+    const addArgs = useStdin
+      ? ['mcp', 'add-json', '-s', norm.scope, newName, '-']
+      : buildAddArgs(norm, []);
     // 改名场景:若目标名已被另一个服务器占用,必须在删除旧的之前拦下 —— 否则先 remove 旧的、
     // 再 add 撞 "already exists" 静默失败 → 旧服务器没了、新的没加上 = 数据丢失。
     if (newName !== name && await getServerDetails(newName)) {
@@ -1261,7 +1504,7 @@ router.put('/mcp/:name/config', async (req, res) => {
       try { await runClaude(['mcp', 'remove', name, '-s', s]); } catch {}
     }
     try { const dis = await readDisabled(); if (dis[name]) { delete dis[name]; await writeDisabled(dis); } } catch {}
-    await runMcpAdd(addArgs, newName);
+    await runMcpAdd(addArgs, newName, { stdin: addStdin, redactSecrets: secrets });
     // 改名时迁移 autoapprove / meta
     if (newName !== name) { await setAutoApprove(name, false); await setMeta(name, ''); }
     await setAutoApprove(newName, !!b.autoApprove);
@@ -1269,7 +1512,7 @@ router.put('/mcp/:name/config', async (req, res) => {
     // 改名:同步各 agent 的工具引用(旧名移除、新名加入);同名编辑无需动。
     if (newName !== name) { try { await syncMcpToAgents({ add: [newName], remove: [name] }); } catch {} }
     invalidateMcpCache();
-    const hint = transport === 'stdio' ? await absCommandHint(b.commandLine) : '';
+    const hint = norm.transport === 'stdio' ? await absCommandHint(norm.commandLine) : '';
     res.json({ ok: true, name: newName, ...(hint ? { hint } : {}), ...(droppedHeaderKeys.length ? { warning: droppedHeaderWarning(droppedHeaderKeys) } : {}) });
   } catch (err) { res.status(err.status || 500).json({ error: err.message }); }
 });

@@ -24,7 +24,7 @@ async function safeExecAsync(file, args, timeout = 5000, extra = {}) {
   try { const { stdout } = await execFileP(file, args, { timeout, ...extra }); return String(stdout).trim(); }
   catch (e) { return e?.stdout ? String(e.stdout).trim() : ''; }
 }
-import { existsSync, statSync, readdirSync, readFileSync, writeFileSync, mkdirSync, realpathSync, openSync, readSync, closeSync } from 'fs';
+import { existsSync, statSync, readdirSync, readFileSync, writeFileSync, mkdirSync, realpathSync, openSync, readSync, closeSync, promises as fsp } from 'fs';
 import { homedir } from 'os';
 import { join, dirname } from 'path';
 import { createRequire } from 'module';
@@ -670,4 +670,192 @@ export function pauseClaudeOverride() {
   _missAt = 0;
   _installsCache = null;
   return true;
+}
+
+// ── r313:统一 CLI 版本解析、二进制能力探测缓存与投递模式判定 ──────────────────────────
+/** 「2.1.358 (Claude Code)」→ [2, 1, 358];认不出返回 null。 */
+export function parseCliVersion(out) {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(String(out || ''));
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+/** 比较三元组版本号 ver >= min。 */
+export function versionAtLeast(ver, min) {
+  if (!Array.isArray(ver) || !Array.isArray(min) || ver.length < 3 || min.length < 3) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (ver[i] !== min[i]) return ver[i] > min[i];
+  }
+  return true;
+}
+
+const BINARY_PROBE_TIMEOUT_MS = 2000;
+const ADD_JSON_STDIN_RE = /\bor\s+-\s+to\s+read\b|read it from stdin/i;
+
+/**
+ * 基于 fs.promises.stat（跟随软链解析真实目标文件元数据）的通用二进制能力探测缓存：
+ * - key: `${binPath}|${st.size}|${st.mtimeMs}`（stat 失败退回 `binPath` 并走失败短 TTL）
+ * - probe 约定返回 `{ ok: true, value }` 或 `{ ok: false }`（抛错视同 `{ ok: false }`）
+ * - ok: true（含明确结论 value: false）走 ttlOkMs（60s）；ok: false 或 stat 失败走 ttlFailMs（5s）
+ * - 同 key 并发共享 in-flight Promise；LRU 上限默认 64。
+ */
+export function createBinaryProbeCache({
+  probe,
+  ttlOkMs = 60_000,
+  ttlFailMs = 5_000,
+  maxEntries = 64,
+  stat = fsp.stat,
+  now = Date.now,
+} = {}) {
+  const cache = new Map();    // key -> { result: { ok, value }, expiresAt }
+  const inflight = new Map(); // key -> Promise<{ ok, value }>
+
+  function touchLru(key, entry) {
+    cache.delete(key);
+    cache.set(key, entry);
+    while (cache.size > maxEntries) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+
+  async function get(binPath) {
+    if (typeof binPath !== 'string' || !binPath) return { ok: false, value: null };
+    let key = binPath;
+    let statOk = false;
+    try {
+      const st = await stat(binPath);
+      if (st && typeof st.size === 'number' && typeof st.mtimeMs === 'number') {
+        key = `${binPath}|${st.size}|${st.mtimeMs}`;
+        statOk = true;
+      }
+    } catch {
+      key = binPath;
+      statOk = false;
+    }
+
+    const hit = cache.get(key);
+    if (hit) {
+      if (now() < hit.expiresAt) {
+        touchLru(key, hit);
+        return hit.result;
+      }
+      cache.delete(key);
+    }
+
+    const pending = inflight.get(key);
+    if (pending) return pending;
+
+    const p = (async () => {
+      let result = { ok: false, value: null };
+      try {
+        const raw = await probe(binPath);
+        if (raw && raw.ok === true) {
+          result = { ok: true, value: raw.value };
+        }
+      } catch {
+        result = { ok: false, value: null };
+      }
+      const ttl = statOk && result.ok ? ttlOkMs : ttlFailMs;
+      touchLru(key, { result, expiresAt: now() + ttl });
+      return result;
+    })();
+    inflight.set(key, p);
+    try {
+      return await p;
+    } finally {
+      if (inflight.get(key) === p) inflight.delete(key);
+    }
+  }
+
+  return {
+    get,
+    clear() { cache.clear(); inflight.clear(); },
+    size: () => cache.size,
+  };
+}
+
+async function execBinaryProbe(binPath, args, timeout = BINARY_PROBE_TIMEOUT_MS) {
+  const spec = claudeExecSpec(binPath, args);
+  let cwd;
+  try { cwd = ownEmptyDir(); } catch { return { ok: false, stdout: '' }; }
+  try {
+    const { stdout } = await execFileP(spec.file, spec.args, {
+      encoding: 'utf8',
+      timeout,
+      windowsHide: true,
+      maxBuffer: 1024 * 1024,
+      cwd,
+      ...spec.opts,
+    });
+    return { ok: true, stdout: String(stdout || '') };
+  } catch {
+    return { ok: false, stdout: '' };
+  }
+}
+
+const _versionProbeCache = createBinaryProbeCache({
+  probe: async (binPath) => {
+    const r = await execBinaryProbe(binPath, ['--version']);
+    if (!r.ok) return { ok: false };
+    const ver = parseCliVersion(r.stdout);
+    return ver ? { ok: true, value: ver } : { ok: false };
+  },
+});
+
+const _addJsonStdinProbeCache = createBinaryProbeCache({
+  probe: async (binPath) => {
+    const r = await execBinaryProbe(binPath, ['mcp', 'add-json', '--help']);
+    if (!r.ok) return { ok: false };
+    return { ok: true, value: ADD_JSON_STDIN_RE.test(r.stdout) };
+  },
+});
+
+let _bundledCliVersionCache;
+function readBundledSdkCliVersion() {
+  if (_bundledCliVersionCache !== undefined) return _bundledCliVersionCache;
+  try {
+    let pkgDir = dirname(requireHere.resolve('@anthropic-ai/claude-agent-sdk'));
+    while (!existsSync(join(pkgDir, 'package.json')) && dirname(pkgDir) !== pkgDir) {
+      pkgDir = dirname(pkgDir);
+    }
+    const pkg = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'));
+    _bundledCliVersionCache = parseCliVersion(pkg?.claudeCodeVersion);
+  } catch {
+    _bundledCliVersionCache = null;
+  }
+  return _bundledCliVersionCache;
+}
+
+/**
+ * 查询 SDK 实际驱动的 CLI 版本三元组：
+ * - claudePath 为空 → 读并缓存 @anthropic-ai/claude-agent-sdk/package.json 的 claudeCodeVersion；
+ * - claudePath 非空 → 走统一二进制能力缓存执行 `--version`。
+ */
+export async function getSdkCliVersion(claudePath) {
+  if (!claudePath) return readBundledSdkCliVersion();
+  const res = await _versionProbeCache.get(claudePath);
+  return res.ok ? res.value : null;
+}
+
+/** 查询给定 CLI 是否支持 `claude mcp add-json <name> -`（stdin 传参）。 */
+export async function cliSupportsAddJsonStdin(claudePath) {
+  if (!claudePath) return false;
+  const res = await _addJsonStdinProbeCache.get(claudePath);
+  return res.ok && res.value === true;
+}
+
+/** 根据 CLI 版本三元组判定外部 MCP 与会话设置层的投递通道（旧版/未知自动回退 argv）。 */
+export function resolveDeliveryModes(versionTuple) {
+  return {
+    mcpServersDelivery: versionAtLeast(versionTuple, [2, 1, 326]) ? 'initialize' : 'argv',
+    settingsDelivery: versionAtLeast(versionTuple, [2, 1, 327]) ? 'initialize' : 'argv',
+  };
+}
+
+/** 仅供单测清空二进制能力探测缓存。 */
+export function _clearBinaryProbeCachesForTest() {
+  _versionProbeCache.clear();
+  _addJsonStdinProbeCache.clear();
+  _bundledCliVersionCache = undefined;
 }

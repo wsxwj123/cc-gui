@@ -81,8 +81,8 @@ try {
   // r241:危险判断换成 perm-shared.js 的 isDangerousCommand(Bash 与 PowerShell)
   assert.ok(auto.indexOf("mode === 'dontAsk'") < auto.indexOf('isDangerousCommand(toolName, input)'),
     'dontAsk 分支必须排在危险 Bash 弹卡之前,否则该档会弹窗');
-  // r225:切档重裁改走 rejudgePendingForMode(切到不打扰档时在飞卡片按执行前检查规则放行或拒绝,见 check-r225-forced-confirm)。
-  assert.ok(/resolvePendingForSession\(sessionId, \(r\) => rejudgePendingForMode\(mode, r,/.test(chat),
+  // r225 / r313:切档重裁改走 rejudgePendingForMode(按实际生效档 resolvedMode 且限定存活槽位重裁,见 check-r225-forced-confirm)。
+  assert.ok(/resolvePendingForSession\(\s*sessionId,\s*\(r\) => rejudgePendingForMode\((?:mode|resolvedMode), r,/.test(chat),
     '切档重裁走 rejudgePendingForMode:切到不打扰档时在飞卡片才会被自动判掉');
 
   const store = readFileSync(join(root, 'client/src/stores/sessionStore.js'), 'utf8');

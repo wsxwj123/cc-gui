@@ -149,7 +149,7 @@ export function requestUserDialog({ dialogKind, payload, toolUseID, sessionId, c
  * resolve 值: { decision:'allow'|'deny', reason?, updatedInput?, always?, authorizeDir? }
  * blockedPath:SDK canUseTool 第三参透传的沙箱越界路径 → 前端渲染"越界访问"卡。
  */
-export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, insideWorkspace, decisionReason, toolUseID, mustPrompt, forcedConfirm, noAlways, decisionReasonType, authDirs, authDirRefused, alwaysRules }) {
+export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, insideWorkspace, decisionReason, toolUseID, procId, mustPrompt, forcedConfirm, noAlways, decisionReasonType, authDirs, authDirRefused, alwaysRules }) {
   return new Promise((resolve) => {
     const id = randomUUID();
     const request = {
@@ -160,6 +160,7 @@ export function requestPermission({ toolName, toolInput, sessionId, cwd, blocked
       cwd: cwd || null,
       hookEvent: 'canUseTool',
       createdAt: Date.now(),
+      ...(procId ? { procId } : {}),
       ...(blockedPath ? { blockedPath } : {}),
       // r241(R225-1):卡片样式标记 —— blockedPath 落在命令行当前的工作目录集合内(工作区、额外目录、本会话授权过的目录),
       // 前端画普通确认卡样式(「记住」只有「仅此次」);仍带 blockedPath,照旧不吃会话白名单。只在为真且带 blockedPath 时出现。
@@ -367,9 +368,11 @@ router.get('/permissions/pending', (req, res) => {
  * 非 null 走既有 pending.delete + settle + broadcast 路径 —— 与用户手答完全同构,天然幂等:
  * 用户在途手答先到的话条目已不在表里,重裁不会二次 settle(先答先赢)。
  */
-export function resolvePendingForSession(sessionId, decide) {
+export function resolvePendingForSession(sessionId, decide, { allowedProcIds = null } = {}) {
+  const procFilter = allowedProcIds instanceof Set ? allowedProcIds : null;
   for (const [id, slot] of pending.entries()) {
     if (slot.request.sessionId !== sessionId) continue;
+    if (procFilter && slot.request.procId && !procFilter.has(slot.request.procId)) continue;
     // 切档只重裁工具授权。kind 卡(MCP 表单 / CLI 对话框)不是权限请求,decide(autoDecide)
     // 对它无意义:toolName 为空会落进「其余 → 按档位裁决」,把用户正在填的表单静默判掉。
     if (slot.request.kind) continue;
@@ -387,6 +390,21 @@ export function resolvePendingForSession(sessionId, decide) {
       broadcast({ type: 'permission:resolved', id, decision });
     }
   }
+}
+
+export function dropPendingForProc(procId, reason = '进程已中止') {
+  if (!procId) return 0;
+  let dropped = 0;
+  for (const [id, slot] of pending.entries()) {
+    if (slot.request?.procId === procId) {
+      pending.delete(id);
+      dropped += 1;
+      if (settle(slot, { decision: 'deny', reason })) {
+        broadcast({ type: 'permission:resolved', id, decision: 'deny' });
+      }
+    }
+  }
+  return dropped;
 }
 
 export function dropPendingForSession(sessionId) {
