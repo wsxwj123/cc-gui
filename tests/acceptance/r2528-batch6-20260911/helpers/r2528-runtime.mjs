@@ -355,7 +355,7 @@ export function expectPreviewEnvelope(body) {
   expect(typeof body.previewToken, 'previewToken 必须是字符串').toBe('string');
   expect(body.previewToken.length, 'previewToken 不能为空').toBeGreaterThan(0);
   // r217 起 trim / trim-before-tool 的 expiresAt 按毫秒数字返回，其余历史操作返回 ISO 字符串，两者均须为合法时间戳。
-  const expiresMs = typeof body.expiresAt === 'number' ? body.expiresAt : Date.parse(body.expiresAt);
+  const expiresMs = typeof body.expiresAt === 'number' ? body.expiresAt : (typeof body.expiresAt === 'string' ? Date.parse(body.expiresAt) : NaN);
   expect(Number.isFinite(expiresMs) && expiresMs > 0, `expiresAt 必须是可解析时间（got ${body.expiresAt}）`).toBe(true);
   expect(typeof body.changed, 'changed 必须是布尔').toBe('boolean');
   expect(body.report !== undefined && body.report !== null, 'report 必须存在').toBe(true);
