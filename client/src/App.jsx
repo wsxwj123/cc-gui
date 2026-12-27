@@ -108,7 +108,7 @@ import { MessageBubble } from './components/MessageBubble.jsx';
 import { MarkdownRenderer } from './components/MarkdownRenderer.jsx';
 import { GenuiActionProvider, useGenuiActionCapability } from './genui/host/action-context.jsx';
 import { TurnBubble, StripRoundContext, LiveHostContext } from './components/TurnBubble.jsx';
-import { MessageList, CompactDivider, DenialNotice, TaskNoticeRow } from './components/MessageList.jsx';
+import { MessageList, CompactDivider, DenialNotice, AutoDenialCircuitOpenNotice, TaskNoticeRow } from './components/MessageList.jsx';
 import { makeReattachTail, tailMarkBlockDone, tailAssignUuid, tailMarkSnapshot, tailMarkEnded, tailMarkSettled, tailReadBack, visibleTailBlocks, lastPromptTs } from './utils/reattachTail.js';
 import { stripSummary, tailBlockInfo, latestToolTitles } from './utils/streamStatus.js';
 import { initialSpan, extendUp, needsExtend, sliceRows, resolveAutoFrom } from './utils/mountWindow.js';
@@ -5385,7 +5385,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               if (rollbackBusyFor(rollbackBusyRef.current, drainKey)) return;
               // r223:弹队首改经 shiftForDrain —— 排队回合在跑时不发;带 fromReconcile 的队首先再核
               void shiftForDrain(drainKey, () => !cancelled && !streamingRef.current && !backgroundPidRef.current && queueKeyFor(getLocalSession()) === drainKey).then((q) => {
-                if (q?.text) handleSendRef.current?.(q.text, q.opts || (q.hidden ? { hiddenUserMessage: true } : {}));
+                if (q?.text || q?.opts?.autoContinueDenialId) handleSendRef.current?.(q.text ?? '', q.opts || (q.hidden ? { hiddenUserMessage: true } : {}));
               });
             }, 50);
           }
@@ -6275,7 +6275,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       if (getLocalSession()?.sessionId !== sid || streamingRef.current || backgroundPidRef.current || finalizeInFlightRef.current > 0) return;
       if (rollbackBusyFor(rollbackBusyRef.current, sid)) return;
       void shiftForDrain(sid, () => getLocalSession()?.sessionId === sid && !streamingRef.current && !backgroundPidRef.current).then((q) => {
-        if (q?.text) handleSendRef.current?.(q.text, q.opts || (q.hidden ? { hiddenUserMessage: true } : {}));
+        if (q?.text || q?.opts?.autoContinueDenialId) handleSendRef.current?.(q.text ?? '', q.opts || (q.hidden ? { hiddenUserMessage: true } : {}));
       });
     }, 50);
   }, [getLocalSession, onQueueDelivered, shiftForDrain]);
@@ -6284,7 +6284,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // onQueued 是 onEnqueueFailure 的对称件(PLAN §1.2.4):发送方回报三态,调用方不用
     // 靠 isStreaming 猜忙不忙 —— isStreaming 说的是"本条 turn 还在产出",而入队判据是
     // "会话忙不忙"(下面那道门读 streamingRef/backgroundPidRef),两者并不等价。
-    const { reattachPid, appendSystemPrompt, hiddenUserMessage = false, meta, onEnqueueFailure, onQueued } = opts;
+    const { reattachPid, appendSystemPrompt, hiddenUserMessage = false, meta, onEnqueueFailure, onQueued, autoContinueDenialId = null, displayText: optDisplayText = null, noAttachments = false } = opts;
+    const isAutoContinue = typeof autoContinueDenialId === 'string' && autoContinueDenialId.trim().length > 0;
     // r208:发起这条消息的会话此刻显示的消息(数组引用),函数一进来、任何等待之前同步取。下面「这一轮开始前已有几轮回复」
     // (turnsBefore)、历史模型(_hist)、入队快照(_queueOwner)都从它取:它们在剥思考块 / 拍文件快照的等待之后,那时用户可能
     // 已把窗格切到别的会话,现读窗格会拿到那个会话的消息。剥思考块只去掉思考内容、不改轮数与模型,用等待前的这份结果相同。
@@ -6292,8 +6293,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r207:发送开头那份消息左边还有没有更早的页(回合结束 peek 只取最后一页,据此把页里的回合数换回整份的口径)。
     const originHasOlderAtStart = pagingHasOlder(useStore.getState().historyPagingByTab?.[paneIndexNow()], getLocalSession()?.sessionId);
     // 自动标题的素材(下面每一处 POST /api/chat/title 的触发条件与 firstUser 都用它,不直接用 prompt):
-    // 隐藏发送(点卡片处理跨会话消息、工具重做、队列隐藏条目及它们的自动重发)不是用户写的话,不拿去起标题;用户手打的它就是 prompt。
-    const autoTitlePrompt = xsAutoTitlePrompt(prompt, opts);
+    // 隐藏发送(点卡片处理跨会话消息、工具重做、队列隐藏条目及它们的自动重发)与自动续跑不是用户写的话,不拿去起标题;用户手打的它就是 prompt。
+    const autoTitlePrompt = isAutoContinue ? '' : xsAutoTitlePrompt(prompt, opts);
     // Intercept the /remote-control (alias /rc) command. It CANNOT be sent
     // through `claude -p` — slash commands are interactive-only and the CLI
     // rejects them ("isn't available in this environment"). Instead we launch
@@ -6598,13 +6599,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const pushBubble = () => {
       const bubble = {
         uuid: userMsgUuid, type: 'user', ownerKey: bubbleOwnerKey,
-        timestamp: userMsgTimestamp, text: prompt,
+        timestamp: userMsgTimestamp,
+        text: isAutoContinue ? (optDisplayText || '已放行并继续执行') : prompt,
         // r216:回滚按它定位(uuid 仍是 chat-user-…:多处代码靠这个前缀判断「还没写进记录」)
         messageUuid: userMessageUuid,
         // L3: 附件卡片渲染数据。displayText 是去附件标签后的纯文本(气泡显示用),
         // attachments 用于渲染缩略图/文件名卡片。prompt(text)仍是给 CLI 的完整 outbound。
-        attachments: meta?.attachments,
-        displayText: meta?.displayText,
+        attachments: (noAttachments || isAutoContinue) ? undefined : meta?.attachments,
+        displayText: isAutoContinue ? (optDisplayText || '已放行并继续执行') : (optDisplayText || meta?.displayText),
       };
       dropStashedLocalNotices(noticeOwnerKeys); // r246:新一轮开始,切走时暂存的上一轮提示不再补回(窗格已切走也要撤)
       if (!paneStillOn(bubbleOwnerKey)) { stashUserBubbles(bubbleOwnerKey, [bubble]); return; }
@@ -6615,7 +6617,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     pushBubble();
     // L4:所有附件 sidecar 先进入持久 outbox，再尝试 POST。draft 先以会话 ownerKey
     // 记账，init 拿到真实 sid 后统一绑定；真实 session 发送也走同一条可靠链。
-    if (meta?.attachments?.length > 0) {
+    if (!noAttachments && !isAutoContinue && meta?.attachments?.length > 0) {
       // R07:messageId 用本条人工消息的身份(此时是本地 uuid;CLI 落盘的 uuid 不同,
       // 读回由旧 textHash 条目兜底)。并入路径的 uuid 与落盘一致,走身份索引。
       const payload = { messageId: userMsgUuid, text: prompt, attachments: meta.attachments, displayText: meta.displayText || '' };
@@ -6974,7 +6976,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 取舍的注释在那里)。各输入取值的时刻与改前相同:档位、模型、思考强度在上面的等待之前取好;常驻、花费上限、genui
       // 开关在这里现读(改前就在请求体字面量里现读)。
       const _chatReq = buildChatRequestBody({
-        prompt,
+        prompt: isAutoContinue ? '' : prompt,
+        autoContinueDenialId: isAutoContinue ? autoContinueDenialId.trim() : undefined,
         clientTurnId,
         serverEpoch: turnEpoch,
         sessionId: sid,
@@ -7711,6 +7714,20 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               // r151a:自动档审核的两种说法用 decision_reason(审核给的原因),同样截 300 字。
               kind: denialKind(event.decision_reason_type, event.decision_reason, event.message),
               reason: String(event.decision_reason || event.message || '').slice(0, 300),
+            }]));
+          }
+          // r316: 自动模式续跑防死循环熔断事件，保留在本地提示列表防止回合落盘时被整清。
+          if (event.type === 'system' && event.subtype === 'auto_denial_circuit_open') {
+            const cUuid = 'denial-circuit-' + (event.uuid || event.tool_use_id || Date.now());
+            setChatMessages((prev) => (prev.some((m) => m.uuid === cUuid) ? prev : [...prev, {
+              uuid: cUuid,
+              type: 'denial-circuit-open',
+              ownerKey: streamOwnerSid(),
+              timestamp: new Date().toISOString(),
+              toolName: event.tool_name || '',
+              toolUseId: event.tool_use_id || '',
+              reason: event.reason || '',
+              message: String(event.message || '自动续跑已触发防死循环熔断保护，请手动发送消息继续。').slice(0, 300),
             }]));
           }
           // r49b②:CLI init 回报的生效档位与请求档不一致(guard 拒了 auto/plan)——
@@ -9569,9 +9586,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             if (rollbackBusyFor(rollbackBusyRef.current, drainKey)) return;
             // r223:弹队首改经 shiftForDrain —— 排队回合在跑时不发;带 fromReconcile 的队首先再核。
             void shiftForDrain(drainKey, () => queueKeyFor(getLocalSession()) === drainKey && !streamingRef.current).then((next) => {
-              // 透传入队时的 opts(尤其 hiddenUserMessage)——否则计划执行这种隐藏续跑消息
-              // 出队重发时会变成可见的用户气泡(#5)。
-              if (next?.text) handleSendRef.current?.(next.text, next.opts || (next.hidden ? { hiddenUserMessage: true } : {}));
+              // 透传入队时的 opts(尤其 hiddenUserMessage / autoContinueDenialId)——否则计划执行或自动续跑消息
+              // 出队重发时会丢掉标记(#5 / r316)。
+              if (next?.text || next?.opts?.autoContinueDenialId) handleSendRef.current?.(next.text ?? '', next.opts || (next.hidden ? { hiddenUserMessage: true } : {}));
             });
           }, 50);
         }
@@ -9610,6 +9627,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // Ref to handleSend so the finally-block drain doesn't form a circular closure dep.
   const handleSendRef = useRef(null);
   useEffect(() => { handleSendRef.current = handleSend; }, [handleSend]);
+
+  // r316: 自动模式事后拦截操作卡放行后的自动续跑回调（校验归属本窗格，绕过空文本校验且不夹带任何附件）。
+  const handleAutoContinue = useCallback((continuation) => {
+    if (!continuation?.denialId) return;
+    const curSid = getLocalSession()?.sessionId || null;
+    if (continuation.sessionId && curSid && continuation.sessionId.toLowerCase() !== curSid.toLowerCase()) return;
+    handleSendRef.current?.('', {
+      autoContinueDenialId: continuation.denialId,
+      displayText: '已放行并继续执行',
+      noAttachments: true,
+    });
+  }, [getLocalSession]);
 
   // r223(接口 3.9.2 触发):本会话队列变化(含推送改写)、回合开始(流拿到进程号或后台进程出现)、「排队回合在跑」变化、草稿迁移到
   // 真会话编号后 → 交付器看一次(交付器在状态库只有一份,先把条目写成 sending 的一方才发请求,多个窗格同时调也不会重复交付)。
@@ -10275,7 +10304,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     });
     if (!sendNow) return;
     const q = useStore.getState().shiftMessage(draftKey);
-    if (q?.text) handleSendRef.current?.(q.text, q.opts || {});
+    if (q?.text || q?.opts?.autoContinueDenialId) handleSendRef.current?.(q.text ?? '', q.opts || {});
   }, [homeFirstDraftId]);
 
   // r211:回滚类操作动磁盘之前,停下本窗格在跑的回合并等它停稳(r188 修法 A,原写在 handleRollback 里)。
@@ -12603,6 +12632,8 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                     ? <PeerMessageBubble message={msg} />
                     : msg.type === 'denial'
                     ? <DenialNotice denial={msg} />
+                    : msg.type === 'denial-circuit-open'
+                    ? <AutoDenialCircuitOpenNotice notice={msg} />
                     : msg.type === 'model-fallback'
                     ? <ModelFallbackNotice notice={msg} />
                     : msg.type === 'mode-mismatch'
@@ -12813,6 +12844,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         onBtwOpen={(messages.length > 0 || selectedSession?.sessionId || paneCount <= 1) ? openBtw : undefined}
         btwUnread={btwUnread}
         mobileChrome={mobileChrome}
+        onAutoContinue={handleAutoContinue}
       />
     </div>
   );

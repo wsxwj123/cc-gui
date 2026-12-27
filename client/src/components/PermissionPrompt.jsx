@@ -3,7 +3,7 @@ import { AlertCircle, Loader2, ClipboardList, ShieldAlert, FormInput, MessageSqu
 import { useStore } from '../stores/sessionStore.js';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
-import { isDangerousCommand, respondPermission } from '../hooks/useWebSocket.js';
+import { isDangerousCommand, respondPermission, respondPermissionDetailed } from '../hooks/useWebSocket.js';
 import { isActivatableTarget, isEditableTarget } from '../utils/escAction.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { elicitFields, elicitMissing, buildElicitContent, initialElicitValues } from '../utils/elicitSchema.js';
@@ -77,8 +77,14 @@ function renderInput(toolName, input) {
 // sdk.d.ts 声明为 string,但它直接来自 CLI 的 decision_reason,不排除对象形态;
 // 取不出可读文本就整行不显示,绝不渲染成 [object Object]。
 // r151a:自动审核连续拦下多次后,CLI 把这次调用交给宿主 —— 原因之前加一行中文说明(INTERFACE Y.3.4)。
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, 'g');
+function stripAnsiText(text) {
+  return String(text || '').replace(ANSI_ESCAPE_RE, '');
+}
+
 function DecisionReason({ reason }) {
-  const text = typeof reason === 'string' ? reason : (typeof reason?.reason === 'string' ? reason.reason : '');
+  const raw = typeof reason === 'string' ? reason : (typeof reason?.reason === 'string' ? reason.reason : '');
+  const text = stripAnsiText(raw);
   if (!text.trim()) return null;
   return (
     <>
@@ -823,6 +829,139 @@ function RefusalDialogCard({ req, onChoose, onCancel, processing, position, hydr
   );
 }
 
+// r316: 独立承接自动模式未检查回退卡（autoModeUnchecked）与事后显式拦截操作卡（kind: 'auto_denial'）。
+// 严格禁用全局 Enter 一键批准（仅保留 Esc 快捷拒绝，提交处理期间按钮全禁用并屏蔽 Esc）；
+// 默认焦点落在安全的「拒绝」按钮；命中禁持久化时隐藏「始终放行」并展示服务端明确中文原因。
+function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMsg, position, hydrate, tabIndex }) {
+  const [collapsed, setCollapsed] = useState(false);
+  const isAutoDenial = req.kind === 'auto_denial';
+  const summary = inputSummary(req) || String(req.toolName || '');
+  const alwaysRules = Array.isArray(req.alwaysRules) ? req.alwaysRules.filter((r) => typeof r === 'string' && r) : [];
+  const noAlways = req.noAlways === true
+    || req.suppressAlwaysAllowRule === true
+    || req.autoModeUnchecked === true
+    || alwaysRules.length === 0;
+  const noAlwaysReason = typeof req.noAlwaysReason === 'string' && req.noAlwaysReason.trim()
+    ? req.noAlwaysReason.trim()
+    : (req.autoModeUnchecked === true
+      ? '当前通道未执行自动模式安全检查，仅支持本次放行'
+      : '当前操作禁止写入永久放行规则，仅支持本次放行');
+
+  const handleDeny = () => {
+    if (processing) return;
+    if (isAutoDenial) onResolveAutoDenial(req, 'deny', false);
+    else onResolve(req, 'deny');
+  };
+  const handleAllowOnce = () => {
+    if (processing) return;
+    if (isAutoDenial) onResolveAutoDenial(req, 'allow', false);
+    else onResolve(req, 'allow');
+  };
+  const handleAllowAlways = () => {
+    if (processing || noAlways) return;
+    if (isAutoDenial) onResolveAutoDenial(req, 'allow', true);
+    else onResolve(req, 'allow', null, undefined, { always: true });
+  };
+
+  useEffect(() => {
+    if (!hydrate) return;
+    if (position !== 0) return;
+    const onKey = (e) => {
+      if (processing) return;
+      if (!paneHasKeyboard(tabIndex)) return;
+      if (isEditableTarget(e.target)) return;
+      // 禁用全局 Enter 一键批准；仅保留 Esc 快捷拒绝。
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        handleDeny();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [hydrate, position, tabIndex, processing, req, onResolve, onResolveAutoDenial]);
+
+  return (
+    <div
+      data-testid={isAutoDenial ? 'auto-denial-card' : 'auto-unchecked-card'}
+      onKeyDown={exitControlOnEsc}
+      className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative"
+    >
+      <div className={`px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep ${isAutoDenial ? 'bg-rose-500/10' : 'bg-amber-500/10'}`}>
+        <div className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${isAutoDenial ? 'bg-rose-100' : 'bg-amber-100'}`}>
+          <ShieldAlert size={13} className={isAutoDenial ? 'text-rose-700' : 'text-amber-700'} />
+        </div>
+        <div className="text-[13px] font-medium text-ink flex items-center gap-1.5 flex-1 min-w-0">
+          <span className="shrink-0">{isAutoDenial ? '自动模式已拦截' : '自动模式未检查 · 需人工确认'}</span>
+          <span className={`px-1.5 py-0.5 rounded font-mono text-[11px] ${toolBadgeClass(req.toolName)}`}>
+            {req.toolName}
+          </span>
+        </div>
+        <CardHeadTail collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} summary={summary}>
+          {req.cwd && (
+            <div className="text-[10px] text-ink-faint font-mono truncate max-w-[40%]" title={req.cwd}>
+              {req.cwd}
+            </div>
+          )}
+        </CardHeadTail>
+      </div>
+      <CardBody collapsed={collapsed}>
+        <DecisionReason reason={req.decisionReason} />
+        {renderInput(req.toolName, req.toolInput)}
+      </CardBody>
+      {!noAlways && alwaysRules.length > 0 && (
+        <div data-testid="always-rule-preview" className="px-4 py-1.5 text-[11px] text-ink-muted border-t border-canvas-deep break-all">
+          「始终放行」将写入权限规则：{alwaysRules.map((rule, i) => (
+            <span key={i}>{i > 0 && '、'}<span className="font-mono text-ink">{rule}</span></span>
+          ))}
+        </div>
+      )}
+      {noAlways && (
+        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[11px] text-amber-800 bg-amber-50/70 border-t border-canvas-deep">
+          {noAlwaysReason}
+        </div>
+      )}
+      {errorMsg && (
+        <div data-testid="auto-mode-card-error" className="px-4 py-1.5 text-[11px] text-rose-700 bg-rose-50 border-t border-rose-200">
+          {errorMsg}
+        </div>
+      )}
+      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
+        <button
+          type="button"
+          autoFocus
+          disabled={processing}
+          onClick={handleDeny}
+          className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted border border-canvas-deep bg-canvas hover:bg-canvas-deep disabled:opacity-50"
+          title="Esc"
+        >拒绝</button>
+        <div className="ml-auto flex items-center gap-2">
+          {!noAlways && (
+            <button
+              type="button"
+              disabled={processing}
+              onClick={handleAllowAlways}
+              className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink border border-canvas-deep bg-canvas hover:bg-canvas-deep disabled:opacity-50 inline-flex items-center gap-1.5"
+              title="将精确权限规则写入 ~/.claude/settings.json 并继续执行"
+            >
+              {processing && <Loader2 size={11} className="animate-spin" />}
+              {isAutoDenial ? '始终放行并续跑' : '始终放行'}
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={processing}
+            onClick={handleAllowOnce}
+            className="px-3 py-1.5 rounded-md text-[12px] font-medium text-on-accent bg-accent hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5"
+          >
+            {processing && <Loader2 size={11} className="animate-spin" />}
+            {isAutoDenial ? '仅本次放行并续跑' : '仅本次放行'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, onResolveSame, sameCount, processing, position, hydrate, tabIndex }) {
   // remember:none=仅此次;session=本会话白名单(localStorage,行为同旧版);
   // always=写 settings.json 的 permissions.allow 规则(经服务端 updatedPermissions,
@@ -867,6 +1006,8 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
       const t = e.target;
       if (isEditableTarget(t)) return; // 口径统一在 utils/escAction.js
       if (e.key === 'Enter') {
+        // r316: defaultToNo / requireUserConfirmed（含连拦 3 次阻塞卡）禁用全局 Enter 一键批准，防止误触。
+        if (req.defaultToNo === true || req.requireUserConfirmed === true) return;
         // 焦点在「拒绝」等按钮 / 链接上:Enter 归控件自己(按钮的原生激活)。不让行的话 preventDefault
         // 掉了按钮的激活、再执行 doAllow —— Tab 到「拒绝」按 Enter 变成允许,选了「始终允许」时还写永久规则(r147 K3)。
         if (isActivatableTarget(t)) return;
@@ -930,6 +1071,11 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
           ))}
         </div>
       )}
+      {noAlways && req.noAlwaysReason && (
+        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[11px] text-amber-800 bg-amber-50/70 border-t border-canvas-deep">
+          {req.noAlwaysReason}
+        </div>
+      )}
       <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
         <label className="flex items-center gap-1.5 text-[11px] text-ink-muted mr-auto select-none">
           记住
@@ -937,7 +1083,7 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
             value={remember}
             onChange={(e) => setRemember(e.target.value)}
             className="text-[11px] border border-canvas-deep rounded px-1 py-0.5 bg-canvas text-ink"
-            title={noAlways ? '该命令/工具在当前模式下不提供永久授权' : '“始终允许”写入 ~/.claude/settings.json 的 permissions.allow，终端 CLI 同样生效'}
+            title={noAlways ? (req.noAlwaysReason || '该命令/工具在当前模式下不提供永久授权') : '“始终允许”写入 ~/.claude/settings.json 的 permissions.allow，终端 CLI 同样生效'}
           >
             <option value="none">仅此次</option>
             {/* draft(sessionId=null)不写白名单、不补扫(见 whitelistAndAllow)—— 该选项实际
@@ -969,7 +1115,13 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
 
 function PendingPill({ req, position }) {
   // kind 卡没有 toolName(它们不是工具授权),按类型给个标签,否则排队里是一枚空徽章。
-  const label = req.kind === 'elicitation' ? '填写信息' : req.kind === 'dialog' ? '拒答处理' : req.toolName;
+  const label = req.kind === 'elicitation'
+    ? '填写信息'
+    : req.kind === 'dialog'
+      ? '拒答处理'
+      : req.kind === 'auto_denial'
+        ? '自动拦截'
+        : req.toolName;
   return (
     <div className="rounded-lg bg-canvas/60 border border-canvas-deep px-3 py-1.5 flex items-center gap-2 opacity-70">
       <span className="text-[10px] font-mono text-ink-faint shrink-0">{position + 1}</span>
@@ -977,7 +1129,11 @@ function PendingPill({ req, position }) {
         <span className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${toolBadgeClass(req.toolName)}`}>{label}</span>
       </span>
       <span className="font-mono text-[11px] text-ink-faint truncate flex-1">
-        {req.kind ? String(req.message || req.serverName || '') : inputSummary(req)}
+        {req.kind === 'auto_denial'
+          ? (inputSummary(req) || String(req.decisionReason || req.toolName || ''))
+          : req.kind
+            ? String(req.message || req.serverName || '')
+            : inputSummary(req)}
       </span>
     </div>
   );
@@ -1001,7 +1157,7 @@ function cwdWithin(cwd, base) {
 // 避免对同一 id 重复 respond。两个实例共享 store,审批/驳回按 id 幂等。
 // tabIndex:本实例所属窗格身份(SessionDetail→ChatInput 传入)。分屏④出口用它严判
 // "活动窗格";null(SubagentView 等未传的调用方)退回按会话匹配的旧行为。
-export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydrate = true, tabIndex = null }) {
+export function PermissionPrompt({ sessionId = null, onExecutePlan = null, onAutoContinue = null, hydrate = true, tabIndex = null }) {
   const all = useStore((s) => s.pendingPermissions);
   const globalSid = useStore((s) => s.selectedSession?.sessionId);
   const paneSessions = useStore((s) => s.paneSessions);
@@ -1010,6 +1166,7 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
   const removePendingPermission = useStore((s) => s.removePendingPermission);
   const whitelist = useStore((s) => s.whitelistPermissionTool);
   const [busyId, setBusyId] = useState(null);
+  const [cardErrors, setCardErrors] = useState({});
   // This card belongs to a specific pane's session. Prefer the explicit prop
   // (correct in split mode where each pane has its own session); fall back to
   // the global selection for single-pane callers.
@@ -1073,7 +1230,7 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
   //    会被整个藏掉 —— 用户看不到、代理等不到答复,只能超时按拒绝处理。这类请求无家可归
   //    是常态而非异常,故一律显示(单窗格);分屏只在活动窗格显示,防同一请求每格弹一遍。
   //    卡片自带"后台代理"标记,不会被误认成当前会话发起的操作。
-  const mine = paneCount === 1
+  const rawMine = paneCount === 1
     ? all.filter((p) => {
         if (p.bgAgent) return true;                          // ⑤
         if (!p.sessionId) return true;                       // ②
@@ -1106,6 +1263,8 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
         const panePath = active?.projectPath || projectPath;
         return !panePath || !p.cwd || cwdWithin(p.cwd, panePath);              // ④
       });
+  // r316: 稳定排序确保阻塞式权限确认卡始终优先于非阻塞事后拦截卡（kind: 'auto_denial'）展示。
+  const mine = [...rawMine].sort((a, b) => Number(a.kind === 'auto_denial') - Number(b.kind === 'auto_denial'));
   if (mine.length === 0) return null;
 
   const resolve = async (req, decision, reason, updatedInput, extra) => {
@@ -1133,6 +1292,34 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
     // 卡片去留交给先行的那次提交)。
     if (ok) removePendingPermission(req.id);
     setBusyId(null);
+  };
+
+  // r316: 事后显式拦截操作卡应答处理（提交中置禁用态、可恢复错误留卡展示、成功且 autoContinue 时携票据续跑）。
+  const resolveAutoDenial = async (req, decision, always = false) => {
+    setBusyId(req.id);
+    setCardErrors((prev) => {
+      if (!prev[req.id]) return prev;
+      const next = { ...prev };
+      delete next[req.id];
+      return next;
+    });
+    const res = await respondPermissionDetailed(req.id, {
+      decision,
+      nonce: req.nonce,
+      userConfirmed: true,
+      ...(always ? { always: true } : {}),
+    });
+    setBusyId(null);
+    if (res.ok) {
+      removePendingPermission(req.id);
+      if (res.body?.autoContinue === true && res.body?.continuation?.denialId) {
+        onAutoContinue?.(res.body.continuation);
+      }
+      return;
+    }
+    if (!res.terminal) {
+      setCardErrors((prev) => ({ ...prev, [req.id]: res.error || res.body?.error || '操作失败，请稍后重试' }));
+    }
   };
 
   const whitelistAndAllow = async (req) => {
@@ -1207,8 +1394,12 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
       && p.sessionId !== req.sessionId
       && paneSidSet.has(p.sessionId)
       && sameInputKey(p) === sameInputKey(req)
-      // r225:强制确认卡逐张由用户自己点,不随别的窗格一并裁决
+      // r225 / r316: 强制确认卡、事后拦截卡、未检查回退卡、需人工点击确认卡与默认拒绝卡均逐张确认，不跨窗格批量裁决。
       && p.forcedConfirm !== true && req.forcedConfirm !== true
+      && p.kind !== 'auto_denial' && req.kind !== 'auto_denial'
+      && p.autoModeUnchecked !== true && req.autoModeUnchecked !== true
+      && p.requireUserConfirmed !== true && req.requireUserConfirmed !== true
+      && p.defaultToNo !== true && req.defaultToNo !== true
   );
   const resolveSame = async (req, decision) => {
     const others = matchesAcrossPanes(req);
@@ -1244,6 +1435,18 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, hydra
           onChoose={chooseDialog}
           onCancel={(r) => resolve(r, 'deny')}
           processing={busyId === mine[0].id}
+          position={0}
+          hydrate={hydrate}
+          tabIndex={tabIndex}
+        />
+      ) : (mine[0].kind === 'auto_denial' || mine[0].autoModeUnchecked === true) ? (
+        <AutoModeCard
+          key={mine[0].id}
+          req={mine[0]}
+          onResolve={resolve}
+          onResolveAutoDenial={resolveAutoDenial}
+          processing={busyId === mine[0].id}
+          errorMsg={cardErrors[mine[0].id] || null}
           position={0}
           hydrate={hydrate}
           tabIndex={tabIndex}

@@ -139,6 +139,42 @@ export function cancelRespond(id) {
   if (f) f.cancelled = true;
 }
 
+// r316: 事后显式拦截操作卡（kind: 'auto_denial'）单次提交器。
+// 返回结构化结果 { ok, status, body, error } 供卡片直接读取 continuation 票据或就地展示
+// 409 SETTINGS_CORRUPTED / ALWAYS_ALLOW_SUPPRESSED / DENIAL_RESOLVING 错误，不后台静默无限重发。
+export async function respondPermissionDetailed(id, body) {
+  if (inFlightResponds.has(id)) {
+    return { ok: false, status: 409, body: { code: 'DENIAL_RESOLVING' }, error: '操作正在提交中，请稍候' };
+  }
+  const flight = { cancelled: false };
+  inFlightResponds.set(id, flight);
+  const hadCard = useStore.getState().pendingPermissions.some((p) => p.id === id);
+  const cardNonce = useStore.getState().pendingPermissions.find((p) => p.id === id)?.nonce;
+  const headers = { 'Content-Type': 'application/json' };
+  if (body?.nonce == null && cardNonce) headers['X-CGUI-Nonce'] = cardNonce;
+  else if (typeof body?.nonce === 'string' && body.nonce) headers['X-CGUI-Nonce'] = body.nonce;
+  try {
+    const r = await fetch(`/api/permissions/respond/${id}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok) return { ok: true, status: r.status, body: data };
+    if (r.status === 403) {
+      try { console.warn('[cgui-perm] respond 403(nonce 无效,终态):', id); } catch {}
+      if (hadCard) useStore.getState().removePendingPermission(id);
+      return { ok: false, status: 403, body: data, terminal: true, error: data?.error || '请求凭证已过期' };
+    }
+    return { ok: false, status: r.status, body: data, error: data?.error || `操作失败（HTTP ${r.status}）` };
+  } catch {
+    return { ok: false, status: 0, body: null, error: '网络连接异常，请稍后重试' };
+  } finally {
+    inFlightResponds.delete(id);
+  }
+}
+
 // permission:request 的完整处理:危险命令强制弹红卡,白名单(用户显式授权)放行,其余弹卡。
 // A1 裁决单点化:mode 相关的 auto-allow/deny(bypass/plan/acceptEdits/U5 切出 plan)已全部
 // 上收服务端 —— canUseTool 广播前按真值 slot.guiMode 裁决过,能到达这里的请求都是服务端

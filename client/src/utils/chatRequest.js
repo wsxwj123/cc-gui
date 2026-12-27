@@ -57,7 +57,7 @@ export function buildChatRequestBody(input = {}) {
     modelPin, histModel, globalModel, availableModels, customModels, officialAnthropic, context1m,
     effort: requestedEffort, modelEffortMeta,
     addDirs, globalRead, keepAlive, maxBudgetUsd, promptSuggestions, genui,
-    messageUuid,
+    messageUuid, autoContinueDenialId,
   } = input || {};
   const gate = gateThirdPartyAuto(requestedMode, autoAuditStatus, providerHint);
   // 模型:pin → 历史模型 → 全局默认,过当前 provider 白名单(routing.resolveSendModel);1M 标记兜底与徽章同一规则。
@@ -96,6 +96,9 @@ export function buildChatRequestBody(input = {}) {
     maxBudgetUsd: maxBudgetUsd || undefined,
     promptSuggestions,
     genui: genui !== false,
+    ...(typeof autoContinueDenialId === 'string' && autoContinueDenialId.trim()
+      ? { autoContinueDenialId: autoContinueDenialId.trim() }
+      : {}),
   };
   return { body, autoDowngraded: gate.downgraded, model };
 }

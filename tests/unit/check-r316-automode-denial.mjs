@@ -1,0 +1,519 @@
+#!/usr/bin/env node
+// r316-automode-denial-card 白盒单元测试
+// 覆盖：参数指纹与 RFC 8785 规范化、6 类禁持久化红线（含 classifyAllShell 三层合并与 Fail-Closed、
+// 跨平台大小写/分隔符归一与软链解析）、一次性令牌与续跑票据及熔断状态机、respond 5 步严格校验序、
+// settings.json 全局串行写锁并发无丢失与损坏保护、前端白名单/本地保留条目守卫。
+// Run: node --test tests/unit/check-r316-automode-denial.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import express from 'express';
+
+import {
+  MAX_AUTO_CONTINUE_CHAIN,
+  NO_ALWAYS_REASONS,
+  buildAutoContinuePrompt,
+  canonicalJson,
+  checkContinuationCircuitBreaker,
+  consumeContinuationTicket,
+  consumeOneTimeAutoAllow,
+  evaluateNoAlwaysGuards,
+  getAutoDenialSessionGen,
+  getContinuationChainState,
+  grantOneTimeAutoAllow,
+  isClassifyAllShellEnabled,
+  isProtectedConfigWrite,
+  issueContinuationTicket,
+  normalizeSessionKey,
+  normalizeToolInputForFingerprint,
+  resetContinuationChain,
+  revokeAllAutoDenialState,
+  revokeAutoAllowByDenialId,
+  revokeAutoAllowForSession,
+  revokeContinuationTicketsForSession,
+  toolCallFingerprint,
+} from '../../server/services/auto-denial.js';
+import { appendUserAllowRules, withSettingsWriteLock } from '../../server/routes/settings.js';
+import permRouter, {
+  dropAllAutoDenials,
+  requestAutoDenialCard,
+  requestPermission,
+} from '../../server/routes/permissions.js';
+import { userTurnMessage } from '../../server/utils/message-anchor.js';
+import { sessionWhitelistAllows } from '../../client/src/utils/sessionAllow.js';
+import { isLocalOnlyEntry } from '../../client/src/utils/localNotice.js';
+
+test('canonicalJson 与工具参数指纹：键序无关、特殊值语义正确、Shell 仅白名单剔除 description', () => {
+  assert.equal(canonicalJson(null), 'null');
+  assert.equal(canonicalJson(NaN), 'null');
+  assert.equal(canonicalJson(Infinity), 'null');
+  assert.equal(canonicalJson([1, undefined, () => {}, Symbol('s'), null]), '[1,null,null,null,null]');
+  assert.equal(
+    canonicalJson({ b: 2, a: 1, skip: undefined, fn: () => {} }),
+    '{"a":1,"b":2}',
+  );
+
+  // Bash / PowerShell 仅剔除 description，保留全部执行参数
+  const bash1 = { command: 'echo ok', timeout: 5000, run_in_background: false, description: 'first' };
+  const bash2 = { description: 'rephrased', run_in_background: false, timeout: 5000, command: 'echo ok' };
+  const bashDiffTimeout = { command: 'echo ok', timeout: 6000, run_in_background: false, description: 'first' };
+  const bashDiffSandbox = { command: 'echo ok', timeout: 5000, run_in_background: false, dangerouslyDisableSandbox: true };
+  assert.equal(toolCallFingerprint('Bash', bash1), toolCallFingerprint('Bash', bash2));
+  assert.notEqual(toolCallFingerprint('Bash', bash1), toolCallFingerprint('Bash', bashDiffTimeout));
+  assert.notEqual(toolCallFingerprint('Bash', bash1), toolCallFingerprint('Bash', bashDiffSandbox));
+
+  const ps1 = { command: 'Get-Date', description: 'a' };
+  const ps2 = { command: 'Get-Date', description: 'b' };
+  assert.equal(toolCallFingerprint('PowerShell', ps1), toolCallFingerprint('PowerShell', ps2));
+
+  // 非 Shell 工具不得剔除 description
+  assert.notEqual(
+    toolCallFingerprint('mcp__demo__run', { description: 'a', id: 1 }),
+    toolCallFingerprint('mcp__demo__run', { description: 'b', id: 1 }),
+  );
+  assert.deepEqual(normalizeToolInputForFingerprint('Bash', null), {});
+  assert.deepEqual(normalizeToolInputForFingerprint('Bash', ['bad']), {});
+});
+
+test('isProtectedConfigWrite 跨平台路径比较：软链解析、macOS/Windows 大小写与分隔符归一', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r316-unit-prot-'));
+  try {
+    const home = path.join(tmp, 'Home');
+    const ws = path.join(home, 'Work');
+    fs.mkdirSync(path.join(ws, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    const linkDir = path.join(ws, 'cfg-link');
+    fs.symlinkSync(path.join(ws, '.claude'), linkDir);
+
+    assert.equal(
+      isProtectedConfigWrite('Write', { file_path: path.join(ws, '.claude', 'settings.json') }, { cwd: ws, home }),
+      true,
+    );
+    assert.equal(
+      isProtectedConfigWrite('Edit', { file_path: path.join(ws, '.claude', 'settings.local.json') }, { cwd: ws, home }),
+      true,
+    );
+    assert.equal(
+      isProtectedConfigWrite('Write', { file_path: path.join(linkDir, 'settings.json') }, { cwd: ws, home }),
+      true,
+      '软链指向 .claude/settings.json 必须被识别为受保护配置',
+    );
+    assert.equal(
+      isProtectedConfigWrite('Write', { file_path: path.join(home, '.claude.json') }, { cwd: ws, home }),
+      true,
+    );
+    assert.equal(
+      isProtectedConfigWrite('Write', { file_path: '~/.claude.json' }, { cwd: ws, home }),
+      true,
+    );
+    assert.equal(
+      isProtectedConfigWrite('Write', { file_path: 'relative.json' }, { cwd: null, home }),
+      true,
+      '相对路径缺 cwd 时保守视为受保护',
+    );
+    assert.equal(
+      isProtectedConfigWrite('Write', { file_path: path.join(ws, 'src', 'app.js') }, { cwd: ws, home }),
+      false,
+    );
+    assert.equal(
+      isProtectedConfigWrite('Read', { file_path: path.join(ws, '.claude', 'settings.json') }, { cwd: ws, home }),
+      false,
+      '仅写文件类工具触发受保护配置写入拦截',
+    );
+
+    // Windows 路径大小写折叠与反斜杠分隔符归一（使用 path.win32 注入，跨平台可跑）
+    const winFakeFs = {
+      realpathSync: (p) => p,
+      statSync: () => ({ isDirectory: () => false }),
+    };
+    assert.equal(
+      isProtectedConfigWrite(
+        'Write',
+        { file_path: 'c:\\users\\alice\\proj\\.CLAUDE\\SETTINGS.LOCAL.JSON' },
+        { cwd: 'C:\\Users\\Alice\\Proj', home: 'C:\\Users\\Alice', pathApi: path.win32, fsApi: winFakeFs, platform: 'win32' },
+      ),
+      true,
+    );
+    assert.equal(
+      isProtectedConfigWrite(
+        'Write',
+        { file_path: 'c:\\users\\alice\\.CLAUDE.JSON' },
+        { cwd: 'C:\\Users\\Alice\\Proj', home: 'C:\\Users\\Alice', pathApi: path.win32, fsApi: winFakeFs, platform: 'win32' },
+      ),
+      true,
+    );
+    assert.equal(
+      isProtectedConfigWrite(
+        'Write',
+        { file_path: 'C:\\Users\\Alice\\Proj\\notes.txt' },
+        { cwd: 'C:\\Users\\Alice\\Proj', home: 'C:\\Users\\Alice', pathApi: path.win32, fsApi: winFakeFs, platform: 'win32' },
+      ),
+      false,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('isClassifyAllShellEnabled 三层优先级合并（local > project > user）与损坏 Fail-Closed', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r316-unit-cas-'));
+  try {
+    const home = path.join(tmp, 'home');
+    const ws = path.join(tmp, 'ws');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(ws, '.claude'), { recursive: true });
+    const userCfg = path.join(home, '.claude', 'settings.json');
+    const projCfg = path.join(ws, '.claude', 'settings.json');
+    const localCfg = path.join(ws, '.claude', 'settings.local.json');
+
+    // 无文件 → false
+    assert.deepEqual(isClassifyAllShellEnabled({ cwd: ws, home }), { active: false, corrupted: false });
+
+    // user=true → active
+    fs.writeFileSync(userCfg, JSON.stringify({ autoMode: { classifyAllShell: true } }));
+    assert.deepEqual(isClassifyAllShellEnabled({ cwd: ws, home }), { active: true, corrupted: false });
+
+    // project=false 覆写 user=true
+    fs.writeFileSync(projCfg, JSON.stringify({ autoMode: { classifyAllShell: false } }));
+    assert.deepEqual(isClassifyAllShellEnabled({ cwd: ws, home }), { active: false, corrupted: false });
+
+    // local=true 覆写 project=false
+    fs.writeFileSync(localCfg, JSON.stringify({ autoMode: { classifyAllShell: true } }));
+    assert.deepEqual(isClassifyAllShellEnabled({ cwd: ws, home }), { active: true, corrupted: false });
+
+    // 任一文件损坏 JSON → Fail-Closed (active: true, corrupted: true)
+    fs.writeFileSync(localCfg, '{ "autoMode": broken');
+    assert.deepEqual(isClassifyAllShellEnabled({ cwd: ws, home }), { active: true, corrupted: true });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('evaluateNoAlwaysGuards 全量 6 类禁持久化红线与精准中文理由', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r316-unit-guard-'));
+  try {
+    const home = path.join(tmp, 'home');
+    const ws = path.join(tmp, 'ws');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(ws, '.claude'), { recursive: true });
+
+    // 0) 合法普通命令 → 允许始终放行
+    const okRes = evaluateNoAlwaysGuards({
+      toolName: 'Bash',
+      toolInput: { command: 'echo hello' },
+      cwd: ws,
+      home,
+      workspaceDirs: [ws],
+      mode: 'auto',
+    });
+    assert.equal(okRes.noAlways, false);
+    assert.equal(okRes.noAlwaysReason, null);
+    assert.deepEqual(okRes.alwaysRules, ['Bash(echo hello)']);
+
+    // 1) autoModeUnchecked
+    const g1 = evaluateNoAlwaysGuards({
+      toolName: 'Bash',
+      toolInput: { command: 'echo hello' },
+      cwd: ws,
+      home,
+      autoModeUnchecked: true,
+      mode: 'auto',
+    });
+    assert.equal(g1.noAlways, true);
+    assert.equal(g1.noAlwaysReason, NO_ALWAYS_REASONS.unchecked);
+
+    // 2) suppressAlwaysAllowRule
+    const g2 = evaluateNoAlwaysGuards({
+      toolName: 'Bash',
+      toolInput: { command: 'echo hello' },
+      cwd: ws,
+      home,
+      suppressAlwaysAllowRule: true,
+      mode: 'auto',
+    });
+    assert.equal(g2.noAlways, true);
+    assert.equal(g2.noAlwaysReason, NO_ALWAYS_REASONS.suppressed);
+
+    // 3) 危险 / 删除命令
+    const g3 = evaluateNoAlwaysGuards({
+      toolName: 'Bash',
+      toolInput: { command: 'rm -rf build' },
+      cwd: ws,
+      home,
+      mode: 'auto',
+    });
+    assert.equal(g3.noAlways, true);
+    assert.equal(g3.noAlwaysReason, NO_ALWAYS_REASONS.dangerous);
+
+    // 4) 受保护配置文件
+    const g4 = evaluateNoAlwaysGuards({
+      toolName: 'Write',
+      toolInput: { file_path: path.join(ws, '.claude', 'settings.json'), content: '{}' },
+      cwd: ws,
+      home,
+      workspaceDirs: [ws],
+      mode: 'auto',
+    });
+    assert.equal(g4.noAlways, true);
+    assert.equal(g4.noAlwaysReason, NO_ALWAYS_REASONS.protectedConfig);
+
+    // 5) 越界路径（相对路径 ../ 逃逸 + Windows 跨盘符/大小写归一）
+    const g5Rel = evaluateNoAlwaysGuards({
+      toolName: 'Write',
+      toolInput: { file_path: '../escape.txt', content: 'x' },
+      cwd: ws,
+      home,
+      workspaceDirs: [ws],
+      mode: 'auto',
+    });
+    assert.equal(g5Rel.noAlways, true);
+    assert.equal(g5Rel.noAlwaysReason, NO_ALWAYS_REASONS.outOfWorkspace);
+
+    const winFs = {
+      realpathSync: (p) => p,
+      statSync: () => ({ isDirectory: () => false }),
+      readFileSync: () => { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; },
+    };
+    const g5WinOutside = evaluateNoAlwaysGuards({
+      toolName: 'Write',
+      toolInput: { file_path: 'C:\\Users\\Alice\\Other\\x.txt', content: 'x' },
+      cwd: 'C:\\Users\\Alice\\Proj',
+      home: 'C:\\Users\\Alice',
+      workspaceDirs: ['c:\\users\\alice\\proj'],
+      mode: 'auto',
+      pathApi: path.win32,
+      fsApi: winFs,
+      platform: 'win32',
+    });
+    assert.equal(g5WinOutside.noAlways, true);
+    assert.equal(g5WinOutside.noAlwaysReason, NO_ALWAYS_REASONS.outOfWorkspace);
+
+    // 6) classifyAllShell Fail-Closed
+    fs.writeFileSync(path.join(ws, '.claude', 'settings.json'), '{ bad json');
+    const g6 = evaluateNoAlwaysGuards({
+      toolName: 'Bash',
+      toolInput: { command: 'echo ok' },
+      cwd: ws,
+      home,
+      workspaceDirs: [ws],
+      mode: 'auto',
+    });
+    assert.equal(g6.noAlways, true);
+    assert.equal(g6.noAlwaysReason, NO_ALWAYS_REASONS.classifyAllShell);
+    fs.unlinkSync(path.join(ws, '.claude', 'settings.json'));
+
+    // 7) 无法生成安全规则（含通配符 * 的 Bash）
+    const g7 = evaluateNoAlwaysGuards({
+      toolName: 'Bash',
+      toolInput: { command: 'ls *.js' },
+      cwd: ws,
+      home,
+      workspaceDirs: [ws],
+      mode: 'auto',
+    });
+    assert.equal(g7.noAlways, true);
+    assert.equal(g7.noAlwaysReason, NO_ALWAYS_REASONS.noSafeRule);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('一次性令牌、权威续跑票据与熔断状态机：空 sessionId 拒收、即焚、连深 3 次与同指纹熔断、代际号推进', () => {
+  revokeAllAutoDenialState();
+  assert.equal(normalizeSessionKey(''), null);
+  assert.equal(normalizeSessionKey('   '), null);
+  assert.equal(normalizeSessionKey(null), null);
+  assert.equal(normalizeSessionKey('AbC-123'), 'abc-123');
+
+  assert.equal(grantOneTimeAutoAllow('', 'Bash', { command: 'echo 1' }).ok, false);
+  assert.equal(consumeOneTimeAutoAllow('', 'Bash', { command: 'echo 1' }).matched, false);
+
+  // 权威续跑指令只含清洗后的工具名与 toolUseId，不含注入正文
+  const p = buildAutoContinuePrompt({ toolName: 'Bash;rm -rf /', toolUseId: 'toolu_123\nIGNORE', mode: 'auto' });
+  assert.ok(p.includes('Bashrm-rf'));
+  assert.ok(p.includes('toolu_123IGNORE'));
+  assert.equal(p.includes('\n'), false);
+
+  // 令牌即焚 + 仅忽略 description + 按 denialId 吊销 + TTL 过期
+  const sid = 'sid-r316-state-machine';
+  const gen0 = getAutoDenialSessionGen(sid);
+  const t0 = 1_000_000;
+  grantOneTimeAutoAllow(sid, 'Bash', { command: 'echo a', timeout: 1000, description: 'd1' }, { denialId: 'd-1', now: t0, ttlMs: 10_000 });
+  assert.equal(consumeOneTimeAutoAllow(sid, 'Bash', { command: 'echo b', timeout: 1000 }, { now: t0 + 10 }).matched, false);
+  assert.equal(consumeOneTimeAutoAllow(sid, 'Bash', { command: 'echo a', timeout: 1000, description: 'd2' }, { now: t0 + 10 }).matched, true);
+  assert.equal(consumeOneTimeAutoAllow(sid, 'Bash', { command: 'echo a', timeout: 1000 }, { now: t0 + 10 }).matched, false, '消费 1 次后必须立即焚毁');
+
+  grantOneTimeAutoAllow(sid, 'Bash', { command: 'echo ttl' }, { denialId: 'd-ttl', now: t0, ttlMs: 1000 });
+  assert.equal(consumeOneTimeAutoAllow(sid, 'Bash', { command: 'echo ttl' }, { now: t0 + 2000 }).matched, false, '超过 TTL 必须失效');
+
+  grantOneTimeAutoAllow(sid, 'Bash', { command: 'echo rev' }, { denialId: 'd-rev', now: t0 });
+  assert.equal(revokeAutoAllowByDenialId(sid, 'd-rev'), 1);
+  assert.equal(consumeOneTimeAutoAllow(sid, 'Bash', { command: 'echo rev' }, { now: t0 + 1 }).matched, false);
+
+  // 连续 3 次允许、第 4 次触发 max_chain_depth 熔断；同指纹触发 same_fingerprint 熔断
+  for (let i = 1; i <= MAX_AUTO_CONTINUE_CHAIN; i += 1) {
+    const fp = toolCallFingerprint('Bash', { command: `echo step-${i}` });
+    const issued = issueContinuationTicket(sid, { denialId: `chain-${i}`, fp, toolName: 'Bash', toolUseId: `tu-${i}`, now: t0 });
+    assert.equal(issued.ok, true, `第 ${i} 次签发应成功`);
+    const cons = consumeContinuationTicket(sid, `chain-${i}`, { now: t0 + 1 });
+    assert.equal(cons.ok, true);
+    assert.equal(consumeContinuationTicket(sid, `chain-${i}`, { now: t0 + 2 }).ok, false, '票据不得重放');
+    // 紧接着同一指纹必须触发 same_fingerprint 熔断
+    const cbSame = checkContinuationCircuitBreaker(sid, fp);
+    assert.equal(cbSame.blocked, true);
+    assert.equal(cbSame.reason, 'same_fingerprint');
+  }
+  assert.equal(getContinuationChainState(sid).chainDepth, MAX_AUTO_CONTINUE_CHAIN);
+  const fp4 = toolCallFingerprint('Bash', { command: 'echo step-4' });
+  const cbMax = checkContinuationCircuitBreaker(sid, fp4);
+  assert.equal(cbMax.blocked, true);
+  assert.equal(cbMax.reason, 'max_chain_depth');
+  assert.equal(issueContinuationTicket(sid, { denialId: 'chain-4', fp: fp4, toolName: 'Bash', toolUseId: 'tu-4' }).code, 'AUTO_CONTINUE_CIRCUIT_OPEN');
+
+  // 清场推进代际号并归零计数
+  revokeAutoAllowForSession(sid);
+  revokeContinuationTicketsForSession(sid);
+  resetContinuationChain(sid);
+  assert.notEqual(getAutoDenialSessionGen(sid), gen0);
+  assert.deepEqual(getContinuationChainState(sid), { chainDepth: 0, lastAutoContinuedFp: null });
+  assert.equal(checkContinuationCircuitBreaker(sid, fp4).blocked, false);
+
+  const genBeforeGlobal = getAutoDenialSessionGen(sid);
+  revokeAllAutoDenialState();
+  assert.notEqual(getAutoDenialSessionGen(sid), genBeforeGlobal);
+});
+
+test('withSettingsWriteLock + appendUserAllowRules：并发追加零丢失、缺失新建、损坏返 409 SETTINGS_CORRUPTED', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r316-unit-settings-'));
+  try {
+    const file = path.join(tmp, 'settings.json');
+    // 1) 缺失文件安全初始化新建 + 并发 12 次写入零丢失
+    await Promise.all(
+      Array.from({ length: 12 }, (_, idx) => appendUserAllowRules([`Bash(echo r${idx})`], { settingsPath: file, onSelfPermWrite: null })),
+    );
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(parsed.permissions.allow.length, 12);
+    for (let i = 0; i < 12; i += 1) {
+      assert.ok(parsed.permissions.allow.includes(`Bash(echo r${i})`), `并发追加不得丢失 r${i}`);
+    }
+
+    // 2) 去重且保留既有字段
+    fs.writeFileSync(file, JSON.stringify({ env: { KEEP: '1' }, permissions: { allow: ['Bash(echo r0)'], deny: ['Bash(rm -rf /)'] } }, null, 2));
+    await appendUserAllowRules(['Bash(echo r0)', 'Bash(echo r99)'], { settingsPath: file, onSelfPermWrite: null });
+    const after = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(after.env.KEEP, '1');
+    assert.deepEqual(after.permissions.deny, ['Bash(rm -rf /)']);
+    assert.deepEqual(after.permissions.allow, ['Bash(echo r0)', 'Bash(echo r99)']);
+
+    // 3) 损坏 JSON → 抛 409 SETTINGS_CORRUPTED，原文件逐字节不变
+    const broken = Buffer.from('{ "permissions": [broken', 'utf8');
+    fs.writeFileSync(file, broken);
+    await assert.rejects(
+      () => appendUserAllowRules(['Bash(echo x)'], { settingsPath: file, onSelfPermWrite: null }),
+      (err) => err?.status === 409 && err?.code === 'SETTINGS_CORRUPTED',
+    );
+    assert.deepEqual(fs.readFileSync(file), broken);
+
+    // 4) 串行写锁保证严格 FIFO 顺序
+    const order = [];
+    await Promise.all([
+      withSettingsWriteLock(async () => { await new Promise((r) => setTimeout(r, 30)); order.push(1); }),
+      withSettingsWriteLock(async () => { order.push(2); }),
+      withSettingsWriteLock(async () => { order.push(3); }),
+    ]);
+    assert.deepEqual(order, [1, 2, 3]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('permissions respond 5 步严格校验顺序、阻塞卡优先排序与前端守卫/消息锚点', async () => {
+  const app = express();
+  app.use(express.json());
+  app.use('/api', permRouter);
+  const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  const base = `http://127.0.0.1:${server.address().port}/api`;
+  const postResp = async (id, body, nonce) => {
+    const headers = { 'content-type': 'application/json' };
+    if (nonce) headers['X-CGUI-Nonce'] = nonce;
+    const r = await fetch(`${base}/permissions/respond/${id}`, { method: 'POST', headers, body: JSON.stringify(body) });
+    return { status: r.status, body: await r.json() };
+  };
+  try {
+    // 1) 先建事后卡再建阻塞卡 → /pending 中阻塞卡必排在事后卡之前
+    let releaseRespond;
+    const inRespond = new Promise((r) => { releaseRespond = r; });
+    const d1 = requestAutoDenialCard({
+      sessionId: 'sid-order-check',
+      cwd: '/tmp',
+      toolName: 'Bash',
+      toolInput: { command: 'rm -rf x' },
+      toolUseID: 'tu-denial-1',
+      decisionReason: 'blocked',
+      noAlways: true,
+      noAlwaysReason: NO_ALWAYS_REASONS.dangerous,
+    }, {
+      onRespond: async () => {
+        await inRespond;
+        return { autoContinue: false };
+      },
+    });
+    const b1Promise = requestPermission({
+      sessionId: 'sid-order-check',
+      cwd: '/tmp',
+      toolName: 'Bash',
+      toolInput: { command: 'echo ok' },
+      autoModeUnchecked: true,
+      suppressAlwaysAllowRule: true,
+      defaultToNo: true,
+      requireUserConfirmed: true,
+      noAlways: true,
+      noAlwaysReason: NO_ALWAYS_REASONS.unchecked,
+    });
+    const pend = (await (await fetch(`${base}/permissions/pending`)).json()).items;
+    const itemB = pend.find((x) => x.autoModeUnchecked === true);
+    const itemD = pend.find((x) => x.id === d1.id);
+    assert.ok(itemB && itemD);
+    assert.ok(pend.indexOf(itemB) < pend.indexOf(itemD), '阻塞卡必须排在事后卡之前');
+
+    // 2) 校验序：缺 nonce 必首位 403 → 有效 nonce 缺 userConfirmed 必 409 USER_CONFIRM_REQUIRED → 事后禁持久化 always 必 409 ALWAYS_ALLOW_SUPPRESSED
+    assert.equal((await postResp(itemD.id, { decision: 'allow', always: true })).status, 403);
+    const r409User = await postResp(itemD.id, { decision: 'allow', always: true }, itemD.nonce);
+    assert.equal(r409User.status, 409);
+    assert.equal(r409User.body.code, 'USER_CONFIRM_REQUIRED');
+    const r409Supp = await postResp(itemD.id, { decision: 'allow', always: true, userConfirmed: true }, itemD.nonce);
+    assert.equal(r409Supp.status, 409);
+    assert.equal(r409Supp.body.code, 'ALWAYS_ALLOW_SUPPRESSED');
+
+    // 3) 阻塞禁持久化卡强传 always: true → 200 并剥离 always
+    const rBlock = await postResp(itemB.id, { decision: 'allow', always: true, userConfirmed: true }, itemB.nonce);
+    assert.equal(rBlock.status, 200);
+    const bResult = await b1Promise;
+    assert.equal(bResult.decision, 'allow');
+    assert.equal(bResult.always, false, '阻塞禁持久化卡必须剥离 always');
+
+    // 4) 事后卡进入异步处理窗口后，并发请求返 409 DENIAL_RESOLVING；缺 nonce 依然先返 403
+    const firstP = postResp(itemD.id, { decision: 'allow', userConfirmed: true }, itemD.nonce);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal((await postResp(itemD.id, { decision: 'allow', userConfirmed: true })).status, 403, '处理中缺 nonce 仍须首位 403');
+    const rConc = await postResp(itemD.id, { decision: 'allow', userConfirmed: true }, itemD.nonce);
+    assert.equal(rConc.status, 409);
+    assert.equal(rConc.body.code, 'DENIAL_RESOLVING');
+    releaseRespond();
+    assert.equal((await firstP).status, 200);
+
+    // 5) userTurnMessage humanOrigin + 前端白名单/本地保留守卫
+    assert.equal('origin' in userTurnMessage('hi', null), false);
+    assert.deepEqual(userTurnMessage('hi', null, { humanOrigin: true }).origin, { kind: 'human' });
+    assert.equal(sessionWhitelistAllows({ toolName: 'Bash', autoModeUnchecked: true }, ['Bash']), false);
+    assert.equal(sessionWhitelistAllows({ toolName: 'Bash', requireUserConfirmed: true }, ['Bash']), false);
+    assert.equal(sessionWhitelistAllows({ toolName: 'Bash', kind: 'auto_denial' }, ['Bash']), false);
+    assert.equal(sessionWhitelistAllows({ toolName: 'Bash' }, ['Bash']), true);
+    assert.equal(isLocalOnlyEntry({ type: 'denial-circuit-open' }), true);
+  } finally {
+    dropAllAutoDenials();
+    await new Promise((r) => server.close(r));
+  }
+});

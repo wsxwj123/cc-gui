@@ -19,10 +19,10 @@ export function isLocalNotice(m) {
   return !!m && m.type === 'turn' && LOCAL_NOTICE_KINDS.includes(m.localNotice);
 }
 
-// 只活在本地、永远没有历史孪生的条目:旁问、自动拒绝提示、模式提示、本地提示。
+// 只活在本地、永远没有历史孪生的条目:旁问、自动拒绝提示、模式提示、自动续跑熔断提示、本地提示。
 export function isLocalOnlyEntry(m) {
   if (!m) return false;
-  return m.type === 'btw' || m.type === 'denial' || m.type === 'mode-mismatch' || isLocalNotice(m);
+  return m.type === 'btw' || m.type === 'denial' || m.type === 'mode-mismatch' || m.type === 'denial-circuit-open' || isLocalNotice(m);
 }
 
 // r246:命令行在用户停止时写进会话记录的打断标记 —— 用户类型的记录,文字以 `[Request interrupted` 开头

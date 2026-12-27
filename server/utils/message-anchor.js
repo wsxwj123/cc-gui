@@ -33,11 +33,13 @@ export function isRefId(value) {
 
 /**
  * 交给命令行的用户消息对象(冷启动与复用常驻进程两处推入共用)。
- * 带合法编号时多一个 uuid 字段,命令行用它作提问行编号;不带时与改动前逐字相同。
+ * 带合法编号时多一个 uuid 字段,命令行用它作提问行编号;humanOrigin=true 时附加
+ * origin:{ kind:'human' }(自动续跑用);均不带时与改动前逐字相同。
  */
-export function userTurnMessage(content, messageUuid) {
+export function userTurnMessage(content, messageUuid, { humanOrigin = false } = {}) {
   const message = { type: 'user', message: { role: 'user', content } };
   if (isMessageUuid(messageUuid)) message.uuid = messageUuid;
+  if (humanOrigin === true) message.origin = { kind: 'human' };
   return message;
 }
 
