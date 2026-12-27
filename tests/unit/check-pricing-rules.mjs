@@ -79,6 +79,10 @@ for (const value of [null, undefined, 123, {}, []]) {
 }
 
 // ── 7. 别名表:只登记有证据的条目,同名模型不许伪造别名 ────────────────────
+assert.equal(OFFICIAL_MODEL_ALIASES['claude-opus-5-6'], 'Claude Opus 5.6');
+assert.equal(OFFICIAL_MODEL_ALIASES['claude-sonnet-5-6'], 'Claude Sonnet 5.6');
+assert.equal(OFFICIAL_MODEL_ALIASES['claude-fable-5-2'], 'Claude Fable 5.2');
+assert.equal(OFFICIAL_MODEL_ALIASES['claude-mythos-5-2'], 'Claude Mythos 5.2');
 assert.equal(OFFICIAL_MODEL_ALIASES['claude-fable-5-1'], 'Claude Fable 5.1');
 assert.equal(OFFICIAL_MODEL_ALIASES['claude-mythos-5-1'], 'Claude Mythos 5.1');
 assert.equal(OFFICIAL_MODEL_ALIASES['claude-opus-5'], 'Claude Opus 5');

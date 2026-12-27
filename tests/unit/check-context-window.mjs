@@ -43,6 +43,26 @@ assert.equal(nativeContextWindow('claude-opus-4-8[1m]'), M1, '[1m] 后缀 1M');
 assert.equal(nativeContextWindow('claude-opus-4-6[1m]'), M1, 'opus-4.6 的 1M 只能靠 [1m](裸 id 是 200K)');
 assert.equal(nativeContextWindow('claude-sonnet-4-6[1m]'), M1, 'sonnet-4.6 同理');
 
+// ── 5.5 / 5.6 / 5.2 系列原生 1M 与数字边界(r150 / r310)──────
+assert.equal(nativeContextWindow('claude-opus-5-5'), M1, 'opus-5.5 原生 1M');
+assert.equal(nativeContextWindow('claude-sonnet-5-5'), M1, 'sonnet-5.5 原生 1M');
+assert.equal(nativeContextWindow('claude-haiku-5-5'), M1, 'haiku-5.5 原生 1M');
+assert.equal(nativeContextWindow('claude-opus-5-6'), M1, 'opus-5.6 原生 1M');
+assert.equal(nativeContextWindow('claude-sonnet-5-6'), M1, 'sonnet-5.6 原生 1M');
+assert.equal(nativeContextWindow('claude-opus-5.6'), M1, 'opus-5.6 点写法原生 1M');
+assert.equal(nativeContextWindow('claude-sonnet-5.6'), M1, 'sonnet-5.6 点写法原生 1M');
+assert.equal(nativeContextWindow('claude-opus-5-6-20261201'), M1, 'opus-5.6 带日期后缀原生 1M');
+assert.equal(nativeContextWindow('claude-sonnet-5-6-20261201'), M1, 'sonnet-5.6 带日期后缀原生 1M');
+assert.equal(nativeContextWindow('claude-opus-5-10'), M1, '5.5 及之后两位小版本 1M');
+assert.equal(nativeContextWindow('claude-fable-5-2'), M1, 'fable-5.2 原生 1M');
+assert.equal(nativeContextWindow('claude-mythos-5-2'), M1, 'mythos-5.2 原生 1M');
+assert.equal(nativeContextWindow('claude-fable-5-2-20261201'), M1, 'fable-5.2 带日期后缀原生 1M');
+assert.equal(nativeContextWindow('claude-opus-5-6[1m]'), M1, 'opus-5.6[1m] 1M');
+assert.equal(nativeContextWindow('claude-sonnet-5-6[1m]'), M1, 'sonnet-5.6[1m] 1M');
+assert.equal(nativeContextWindow('claude-opus-5-05'), K200, '前导零不进 5.5+ 档');
+assert.equal(nativeContextWindow('claude-opus-5-500'), K200, '三位数字续接不误中 5.x');
+assert.equal(nativeContextWindow('claude-haiku-5-50'), K200, 'haiku 仅 5.5 原生 1M,数字续接挡回 200K');
+
 // ── 未来带日期新代:保守挡回 200K(断言现状)─────────────────
 // (?![\d-]) 使 sonnet-5-20260101 / opus-5-20260101 不中 1M 支 → 200K。这是刻意的保守
 // 现状:错小不错大(分母偏小只多警告);真跑过 1M 的会话由运行时推断自愈(6bfc207:

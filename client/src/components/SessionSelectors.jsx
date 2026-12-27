@@ -1005,7 +1005,7 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
             <div className="flex-1 min-w-0">
               <div className="text-xs font-medium text-ink font-body">1M 上下文</div>
               <div className="text-[10px] text-ink-faint font-body leading-snug">
-                给当前模型追加 <code className="font-mono">[1m]</code> 后缀。opus-4.6 / sonnet-4.6 原生窗口为 200K，需开启此项才是 1M；opus-4.7 及以上、sonnet-5、fable-5 原生即 1M，开启无额外效果。改动在下一条消息发出时生效（当前回合的进程沿用旧窗口）。
+                给当前模型追加 <code className="font-mono">[1m]</code> 后缀。opus-4.6 / sonnet-4.6 原生窗口为 200K，需开启此项才是 1M；opus-4.7 及以上、sonnet-5 及以上、haiku-5.5、fable-5 系列原生即 1M，开启无额外效果。改动在下一条消息发出时生效（当前回合的进程沿用旧窗口）。
               </div>
             </div>
             <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono shrink-0 ${

@@ -149,9 +149,9 @@ assert.ok(Math.abs(luna.totalUsd - (0.2 + 1.2)) < 1e-9, `gpt-5.6-luna ${luna?.to
 // MiMo UltraSpeed 独立档 ¥9/¥18:不许被 'mimo-v2.5-pro'(¥3/¥6)前缀兜底吃掉(少算 3×)。
 const ultra = computeCost('mimo-v2.5-pro-ultraspeed', { input_tokens: 1_000_000, output_tokens: 1_000_000 });
 assert.ok(Math.abs(ultra.totalUsd - (9 + 18) / CNY) < 1e-9, `mimo ultraspeed ${ultra?.totalUsd} != ${(9 + 18) / CNY}`);
-// 裸别名 'fable'(历史 717 条)原先四路查价全落空 → 现走 ALIASES 到 claude-fable-5($10/$50)。
+// 裸别名 'fable' 走 ALIASES 对齐 CLI 2.1.358 指向 claude-fable-5-2($8/$40)。
 const fableAlias = computeCost('fable', { input_tokens: 1_000_000, output_tokens: 1_000_000 });
-assert.ok(Math.abs(fableAlias.totalUsd - (10 + 50)) < 1e-9, `fable 别名 ${fableAlias?.totalUsd} != 60`);
+assert.ok(Math.abs(fableAlias.totalUsd - (8 + 40)) < 1e-9, `fable 别名 ${fableAlias?.totalUsd} != 48`);
 // 带命名空间的聚合平台 id:去掉命名空间按上游模型计价。
 const nsKimi = computeCost('moonshotai/kimi-k3', { input_tokens: 1_000_000, output_tokens: 1_000_000 });
 assert.ok(Math.abs(nsKimi.totalUsd - (20 + 100) / CNY) < 1e-9, `moonshotai/kimi-k3 ${nsKimi?.totalUsd} != ${(20 + 100) / CNY}`);

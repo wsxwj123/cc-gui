@@ -134,14 +134,18 @@ export function normalizeOfficialName(displayName) {
  * 经本表命中属「精确命中」——它等价于「有人核对过这两个 id 是同一个模型」。
  */
 export const OFFICIAL_MODEL_ALIASES = {
+  'claude-fable-5-2': 'Claude Fable 5.2',
+  'claude-mythos-5-2': 'Claude Mythos 5.2',
   'claude-fable-5-1': 'Claude Fable 5.1',
   'claude-mythos-5-1': 'Claude Mythos 5.1',
   'claude-fable-5': 'Claude Fable 5',
   'claude-mythos-5': 'Claude Mythos 5',
+  'claude-opus-5-6': 'Claude Opus 5.6',
   'claude-opus-5': 'Claude Opus 5',
   'claude-opus-4-8': 'Claude Opus 4.8',
   'claude-opus-4-7': 'Claude Opus 4.7',
   'claude-opus-4-6': 'Claude Opus 4.6',
+  'claude-sonnet-5-6': 'Claude Sonnet 5.6',
   'claude-sonnet-5': 'Claude Sonnet 5',
   'claude-sonnet-4-6': 'Claude Sonnet 4.6',
   'claude-sonnet-4-5': 'Claude Sonnet 4.5',

@@ -50,6 +50,9 @@ const PRICES = {
   // Fable 5 / Mythos 5(限量): $10/$50,cw $12.50,cr $1(用新 tokenizer,token 量 ~+30%)。
   'claude-fable-5':              usd(10, 50, 1, 12.5),
   'claude-mythos-5':             usd(10, 50, 1, 12.5),
+  // Fable 5.2 / Mythos 5.2(r310,对齐 CLI 2.1.354 & 2.1.321):$8/$40、命中 $0.20、5m 写 $10(1h 写自动补为 $16)。
+  'claude-fable-5-2':            usd(8, 40, 0.2, 10),
+  'claude-mythos-5-2':           usd(8, 40, 0.2, 10),
   // Fable 5.1 / Mythos 5.1:官方页 $10/$50、**命中价 $0.25**(0.025×,与 5 代的 0.1× 不同)。
   // 不补这两行时,'claude-fable-5-1' 靠最长前缀命中 'claude-fable-5' → 命中价被算成 $1(4× 高估)。
   'claude-fable-5-1':            usd(10, 50, 0.25, 12.5),
@@ -71,6 +74,10 @@ const PRICES = {
   //     long_prompt:{above_prompt_tokens:1e5,input:0.5,output:2.5,cache_write_5m:0.625,cache_write_1h:1,cache_read:0.05}}
   // 即:提示不超过 10 万 token 的调用按基础档;超过 10 万的那次调用**整次**(输入 / 输出 / 缓存读写)按高档。
   // 登记方式与判定口径见下方「内置表的提示长度分档」(longPrompt 字段)。
+  // 5.6 一代(r310,对齐 CLI 2.1.354):opus 5.6 = $4/$20、命中 $0.20、5m 写 $5(1h 写自动补为 $8);
+  // sonnet 5.6 = $2/$10、命中 $0.10、5m 写 $2.50(1h 写自动补为 $4)。
+  'claude-opus-5-6':             usd(4, 20, 0.2, 5),
+  'claude-sonnet-5-6':           usd(2, 10, 0.1, 2.5),
   'claude-opus-5-5':             usd(4, 20, 0.2, 5),
   'claude-sonnet-5-5':           usd(2, 10, 0.1, 2.5),
   'claude-haiku-5-5':            usd(0.1, 0.5, 0.01, 0.125, {
@@ -568,14 +575,16 @@ if (typeof window !== 'undefined') {
 //  bedrock / vertex 的 sonnet、haiku 是 4-5 —— 本应用不走这些通道,不建模。)
 // r150 R3:fable 由 5 改为 5.1 —— 同一份目录里 aliases.fable.default 是 claude-fable-5-1(只有企业网关登录
 // gateway 那一列是 claude-fable-5)。两代的输入 / 输出价相同,差在命中价($0.25 对 $1)。
+// r310:裸别名默认指向对齐 CLI 2.1.358 —— sonnet → claude-sonnet-5-6、opus → claude-opus-5-6、
+// haiku → claude-haiku-5-5、fable → claude-fable-5-2。
 const ALIASES = {
-  'sonnet': 'claude-sonnet-5-5',
-  'opus':   'claude-opus-5-5',
+  'sonnet': 'claude-sonnet-5-6',
+  'opus':   'claude-opus-5-6',
   'haiku':  'claude-haiku-5-5',
   // 与上面三条同理:CLI 发裸 'fable' 时原先四路查价全落空 = 无价可显。
   // (本机 3749 个 jsonl 的 assistant 消息里实际出现 0 次 —— 上一版注释写的"717 条"
   //  是拿 rg 抓 "model":" 时把 Agent 工具入参 model:"fable" 也算进去了,不是真调用。)
-  'fable':  'claude-fable-5-1',
+  'fable':  'claude-fable-5-2',
 };
 
 // 按 model id 查内置离线表(纯解析,不碰 provider):精确 → 别名 → 去日期后缀 → 最长前缀
@@ -774,6 +783,46 @@ function officialCandidates(model) {
 
 const fail = (reason, extra = {}) => ({ ok: false, reason, detail: REASON_DETAIL[reason], ...extra });
 
+/** 从内置表或远端 compat 条目提取标准化四维+1h 写价（兼容 camelCase 与 snake_case）。 */
+function readEntryPrices(entry) {
+  if (!entry || typeof entry !== 'object') return {};
+  return {
+    input: entry.input,
+    output: entry.output,
+    cacheRead: entry.cacheRead ?? entry.cache_read,
+    cacheWrite5m: entry.cacheWrite5m ?? entry.cache_write_5m ?? entry.cacheWrite,
+    cacheWrite1h: entry.cacheWrite1h ?? entry.cache_write_1h,
+  };
+}
+
+/** 提取条目的提示长度分档定义（兼容 longPrompt / long_prompt 及 above / abovePromptTokens / above_prompt_tokens）。 */
+function readLongPromptTier(entry) {
+  const tier = entry && typeof entry === 'object' ? (entry.longPrompt ?? entry.long_prompt) : null;
+  if (!tier || typeof tier !== 'object') return null;
+  const above = tier.above ?? tier.abovePromptTokens ?? tier.above_prompt_tokens;
+  return typeof above === 'number' && Number.isFinite(above) ? { tier, above } : null;
+}
+
+/** 统一执行内置表与远端 compat 表的提示长度分档判定（严格大于 above 时整次调用切高档；fullPromptTokens 为 null 时走基础档）。 */
+function resolveLongPrompt(entry, fullPromptTokens) {
+  const base = readEntryPrices(entry);
+  const lp = readLongPromptTier(entry);
+  if (lp && fullPromptTokens != null && fullPromptTokens > lp.above) {
+    const high = readEntryPrices(lp.tier);
+    return {
+      prices: {
+        input: high.input ?? base.input,
+        output: high.output ?? base.output,
+        cacheRead: high.cacheRead ?? base.cacheRead,
+        cacheWrite5m: high.cacheWrite5m ?? base.cacheWrite5m,
+        cacheWrite1h: high.cacheWrite1h ?? (high.input !== undefined ? undefined : base.cacheWrite1h),
+      },
+      applied: [{ minPromptTokens: lp.above }],
+    };
+  }
+  return { prices: base, applied: [] };
+}
+
 /**
  * 取价(纯函数,无副作用,不发网络请求 —— 只读已缓存的 catalog)。
  * 返回 {ok:true, tier, matchedExactly, currency, unit, prices:{input,output,cacheRead,cacheWrite5m,cacheWrite1h},
@@ -783,8 +832,10 @@ const fail = (reason, extra = {}) => ({ ok: false, reason, detail: REASON_DETAIL
 export function resolvePrice(model, opts = {}) {
   const provider = opts.provider || null;
   const promptTokens = typeof opts.promptTokens === 'number' && Number.isFinite(opts.promptTokens) ? opts.promptTokens : null;
-  // r150 R1:这次调用的提示总量(输入 + 缓存读 + 缓存写),只给内置表的提示长度分档用;不知道就是 null。
-  const fullPromptTokens = typeof opts.fullPromptTokens === 'number' && Number.isFinite(opts.fullPromptTokens) ? opts.fullPromptTokens : null;
+  // r150 R1 + r310:这次调用的提示总量(输入 + 缓存读 + 缓存写),给内置表与远端 compat 表的提示长度分档用;
+  // 聚合场景(opts.aggregated)或不知道单次提示量时为 null(走基础档)。
+  const fullPromptTokens = !opts.aggregated && typeof opts.fullPromptTokens === 'number' && Number.isFinite(opts.fullPromptTokens)
+    ? opts.fullPromptTokens : null;
   const ts = parseTimestamp(opts.at);
   const skipped = [];
 
@@ -882,16 +933,17 @@ export function resolvePrice(model, opts = {}) {
   const builtinId = offlineClaudeId(model);
   const compat = builtinId ? null : remoteLookupDetailed(model);
   if (compat) {
-    const e = compat.entry;
-    // r150:远程表每个模型只有四个数,没有 1 小时档的缓存写价。Claude 家族按 input × 2 补 —— 与内置表同一条
-    // 规则(见上方「Claude 家族 1h 写价 = input×2」那段)。P1 之前 Claude 模型命中不了这一层,不存在这个问题;
-    // P1 之后不补的话,带 1 小时档写量的调用会变成「写费未知」,没有两档分配的又会被当成单档价去算。
-    // 别的厂商不补(它们没有这条规则)。
-    const write1h = e.cacheWrite1h ?? (claudeCanon(model) && typeof e.input === 'number' ? e.input * 2 : null);
+    const { prices: ep, applied } = resolveLongPrompt(compat.entry, fullPromptTokens);
+    // r150 + r310:远程表条目未显式提供 cacheWrite1h/cache_write_1h 时,Claude 家族按 input × 2 补
+    // —— 与内置表同一条规则(见上方「Claude 家族 1h 写价 = input×2」那段)。别的厂商不补(它们没有这条规则)。
+    const write1h = ep.cacheWrite1h ?? (claudeCanon(model) && typeof ep.input === 'number' ? ep.input * 2 : null);
     return {
       ok: true, tier: 'official-compat', matchedExactly: compat.matchedExactly, currency: 'USD', unit: UNIT,
-      prices: { input: e.input ?? null, output: e.output ?? null, cacheRead: e.cacheRead ?? null, cacheWrite5m: e.cacheWrite ?? null, cacheWrite1h: write1h },
-      quoteId: null, sourceUrl: null, fetchedAt: null, appliedConditions: [], skipped, note: null, retired: false,
+      prices: {
+        input: ep.input ?? null, output: ep.output ?? null, cacheRead: ep.cacheRead ?? null,
+        cacheWrite5m: ep.cacheWrite5m ?? null, cacheWrite1h: write1h,
+      },
+      quoteId: null, sourceUrl: null, fetchedAt: null, appliedConditions: applied, skipped, note: null, retired: false,
     };
   }
 
@@ -901,17 +953,15 @@ export function resolvePrice(model, opts = {}) {
   // builtinId:内置表里有这个 Claude 模型时,用归一化后的名字去查(点写法 / 大小写不同的名字逐字查不到)。
   const offline = offlineLookup(builtinId ?? model, provider);
   if (offline) {
-    let e = offline.entry;
-    const applied = [];
+    const e = offline.entry;
     // r150 R1:提示长度分档(见上方「内置表的提示长度分档」)。不知道提示量 → 基础档。
-    const tier = e.longPrompt;
-    if (tier && fullPromptTokens != null && fullPromptTokens > tier.above) {
-      e = { ...e, ...tier };
-      applied.push({ minPromptTokens: tier.above });
-    }
+    const { prices: ep, applied } = resolveLongPrompt(e, fullPromptTokens);
     return {
       ok: true, tier: 'offline', matchedExactly: offline.matchedExactly, currency: e.currency || 'USD', unit: UNIT,
-      prices: { input: e.input ?? null, output: e.output ?? null, cacheRead: e.cacheRead ?? null, cacheWrite5m: e.cacheWrite ?? null, cacheWrite1h: e.cacheWrite1h ?? null },
+      prices: {
+        input: ep.input ?? null, output: ep.output ?? null, cacheRead: ep.cacheRead ?? null,
+        cacheWrite5m: ep.cacheWrite5m ?? null, cacheWrite1h: ep.cacheWrite1h ?? null,
+      },
       quoteId: null, sourceUrl: null, fetchedAt: null, appliedConditions: applied, skipped,
       note: e.note || null, retired: !!e.retired,
     };
@@ -1220,23 +1270,27 @@ export function computeCostForMessage(message, provider) {
       ...(unknown.includes('cacheWrite') ? { writeUnknown: true } : {}),
     };
   }
-  // r150 R1:按内置表的提示长度分档计价的模型(haiku 5.5),档位要按每次调用各自判 —— message.usage 是这一轮
-  // 所有调用的合计,拿合计去比会把"每次 5 万提示、共 3 次"误判成高档。有逐次明细就逐次算再相加;
+  // r150 R1 + r310:按内置表或远端 compat 表的提示长度分档计价的模型(如 haiku 5.5),档位要按每次调用各自判 ——
+  // message.usage 是这一轮所有调用的合计,拿合计去比会把"每次 5 万提示、共 3 次"误判成高档。有逐次明细就逐次算再相加;
   // 明细里有一项算不出(用量畸形)就不拼半截,仍按合计算。
-  if (calls && calls.length && usesOfflinePromptTiers(model, provider, message.timestamp)) {
+  if (calls && calls.length && usesPromptTiers(model, provider, message.timestamp)) {
     const summed = sumCallCosts(model, calls, provider, message.timestamp);
     if (summed) return summed;
   }
   // r150c S1:走到这里手里只有 message.usage —— 这一轮所有调用的合计,不是哪一次调用的量。标成合计,
-  // 内置表的提示长度分档不拿它去判(按基础档算,与用量面板同口径)。原来拿合计去比:3 次调用、每次提示 5 万,
+  // 提示长度分档不拿它去判(按基础档算,与用量面板同口径)。原来拿合计去比:3 次调用、每次提示 5 万,
   // 有明细时 $0.00252,没明细时算成 $0.0126。
   return computeCost(model, message.usage, provider, { at: message.timestamp, aggregated: true });
 }
 
-/** 这个模型此刻是不是按内置表里"带提示长度分档"的条目计价(用户没自填、官方报价层也没命中)。 */
-function usesOfflinePromptTiers(model, provider, at) {
-  if (!offlineLookup(offlineClaudeId(model) ?? model, provider)?.entry?.longPrompt) return false;   // 先查内置表(便宜),绝大多数模型在这里就返回
-  return resolvePrice(model, { provider, at }).tier === 'offline';
+/** 这个模型此刻是不是按内置表或远端 compat 表里"带提示长度分档"的条目计价(用户没自填、官方报价层也没命中)。 */
+function usesPromptTiers(model, provider, at) {
+  const builtinId = offlineClaudeId(model);
+  const offlineHas = !!readLongPromptTier(offlineLookup(builtinId ?? model, provider)?.entry);
+  const remoteHas = !builtinId && !!readLongPromptTier(remoteLookupDetailed(model)?.entry);
+  if (!offlineHas && !remoteHas) return false;
+  const tier = resolvePrice(model, { provider, at }).tier;
+  return (tier === 'offline' && offlineHas) || (tier === 'official-compat' && remoteHas);
 }
 
 /**
