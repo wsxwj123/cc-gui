@@ -219,7 +219,7 @@ import { quotaValueText } from './utils/quotaFormat.js';
 import { aggregateHistoryCost, computeCostForMessage, displayUsd, formatCost, setUserPrices, observeOfficialBilling } from './utils/pricing.js';
 import { extractToolResultText, toolResultFromBlock, finalizePendingToolCalls, applyFinalizedToBlocks } from './utils/toolResult.js';
 import { rebuildTodosFromTaskCalls } from './utils/todos.js';
-import { firstSteerableIndex, persistedSteerKeys, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, createQueueId, isDelivered, firstDrainableIndex, isDraftQueueKey } from './utils/steerQueue.js';
+import { firstSteerableIndex, persistedSteerKeys, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, createQueueId, isDelivered, firstDrainableIndex, isDraftQueueKey, isAutoContinueItem } from './utils/steerQueue.js';
 import { QUEUE_NOTICE, reviewEvidenceUuids } from './utils/nativeQueue.js';
 import { leaveSessionNotice, mergeDraftText, takeSessionNotice, migrateNoticeOwner } from './utils/sessionNotice.js';
 import { imageAttachNoticeText } from './utils/imageAttachNotice.js';
@@ -3048,9 +3048,11 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
                 className="px-2 py-0.5 rounded hover:bg-amber-100 text-amber-700 text-[10px] shrink-0"
               >全部丢弃</button>
             </div>
-            {orphanEntries.map(({ queueKey, item, rowKey }) => (
+            {orphanEntries.map(({ queueKey, item, rowKey }) => {
+              const label = item?.text || item?.opts?.displayText || '（空消息）';
+              return (
               <div key={rowKey} className="flex items-center gap-2 py-0.5 border-t border-amber-200/50 first:border-t-0">
-                <span className="flex-1 min-w-0 truncate" title={item?.text || ''}>{item?.text || '（空消息）'}</span>
+                <span className="flex-1 min-w-0 truncate" title={item?.text || item?.opts?.displayText || ''}>{label}</span>
                 <button
                   onClick={() => fillOrphan(queueKey, item)}
                   className="px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium shrink-0"
@@ -3060,7 +3062,8 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
                   className="px-2 py-0.5 rounded hover:bg-amber-100 text-amber-700 text-[10px] shrink-0"
                 >丢弃</button>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
         {/* r275: 首页 textarea 保持 focus:outline-none 零黑框，外框提供克制柔和的 focus-within 边框提亮。 */}
@@ -5385,7 +5388,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               if (rollbackBusyFor(rollbackBusyRef.current, drainKey)) return;
               // r223:弹队首改经 shiftForDrain —— 排队回合在跑时不发;带 fromReconcile 的队首先再核
               void shiftForDrain(drainKey, () => !cancelled && !streamingRef.current && !backgroundPidRef.current && queueKeyFor(getLocalSession()) === drainKey).then((q) => {
-                if (q?.text || q?.opts?.autoContinueDenialId) handleSendRef.current?.(q.text ?? '', q.opts || (q.hidden ? { hiddenUserMessage: true } : {}));
+                if (q?.text || isAutoContinueItem(q)) handleSendRef.current?.(q.text ?? '', q.opts || (q.hidden ? { hiddenUserMessage: true } : {}));
               });
             }, 50);
           }
@@ -6275,7 +6278,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       if (getLocalSession()?.sessionId !== sid || streamingRef.current || backgroundPidRef.current || finalizeInFlightRef.current > 0) return;
       if (rollbackBusyFor(rollbackBusyRef.current, sid)) return;
       void shiftForDrain(sid, () => getLocalSession()?.sessionId === sid && !streamingRef.current && !backgroundPidRef.current).then((q) => {
-        if (q?.text || q?.opts?.autoContinueDenialId) handleSendRef.current?.(q.text ?? '', q.opts || (q.hidden ? { hiddenUserMessage: true } : {}));
+        if (q?.text || isAutoContinueItem(q)) handleSendRef.current?.(q.text ?? '', q.opts || (q.hidden ? { hiddenUserMessage: true } : {}));
       });
     }, 50);
   }, [getLocalSession, onQueueDelivered, shiftForDrain]);
@@ -6359,15 +6362,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 编辑重发(#4):若存在待回滚目标,此刻才执行破坏性回退——还原文件 + 裁剪历史,
     // 然后把(可能已编辑过的)文本作为新一轮发出。复用 handleRollback('both') 的成熟
     // 路径(trim/文件还原/重发),避免重复逻辑。必须先清待回滚再调用,防止重发递归。
-    if (!reattachPid && !hiddenUserMessage && pendingEditRef.current && handleRollbackRef.current) {
+    if (!reattachPid && !hiddenUserMessage && !isAutoContinue && pendingEditRef.current && handleRollbackRef.current) {
       const pending = pendingEditRef.current;
       setPendingEditRollback(null);
       handleRollbackRef.current(pending.msg, { mode: 'both', resendText: { prompt, options: opts } });
       return;
     }
     // handleRollbackRef 尚未就绪(极短的首渲窗口):清掉待回滚,继续走正常发送兜底,
-    // 避免静默吞掉这次发送。
-    if (pendingEditRef.current && !handleRollbackRef.current) setPendingEditRollback(null);
+    // 避免静默吞掉这次发送。自动续跑不触发也不清空待编辑回滚状态。
+    if (!isAutoContinue && pendingEditRef.current && !handleRollbackRef.current) setPendingEditRollback(null);
     // On a normal send, gate against duplicate streams and enqueue overflow.
     // On reattach, the caller is the backgroundPid effect — we WANT it to take
     // over the stream, so skip the gate and the prep work (no user bubble,
@@ -9588,7 +9591,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             void shiftForDrain(drainKey, () => queueKeyFor(getLocalSession()) === drainKey && !streamingRef.current).then((next) => {
               // 透传入队时的 opts(尤其 hiddenUserMessage / autoContinueDenialId)——否则计划执行或自动续跑消息
               // 出队重发时会丢掉标记(#5 / r316)。
-              if (next?.text || next?.opts?.autoContinueDenialId) handleSendRef.current?.(next.text ?? '', next.opts || (next.hidden ? { hiddenUserMessage: true } : {}));
+              if (next?.text || isAutoContinueItem(next)) handleSendRef.current?.(next.text ?? '', next.opts || (next.hidden ? { hiddenUserMessage: true } : {}));
             });
           }, 50);
         }
@@ -9628,11 +9631,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const handleSendRef = useRef(null);
   useEffect(() => { handleSendRef.current = handleSend; }, [handleSend]);
 
-  // r316: 自动模式事后拦截操作卡放行后的自动续跑回调（校验归属本窗格，绕过空文本校验且不夹带任何附件）。
+  // r316: 自动模式事后拦截操作卡放行后的自动续跑回调（严格要求归属本窗格当前会话，绕过空文本校验且不夹带任何附件）。
   const handleAutoContinue = useCallback((continuation) => {
-    if (!continuation?.denialId) return;
+    if (!continuation?.denialId || !continuation?.sessionId) return;
     const curSid = getLocalSession()?.sessionId || null;
-    if (continuation.sessionId && curSid && continuation.sessionId.toLowerCase() !== curSid.toLowerCase()) return;
+    if (!curSid || String(continuation.sessionId).toLowerCase() !== String(curSid).toLowerCase()) return;
     handleSendRef.current?.('', {
       autoContinueDenialId: continuation.denialId,
       displayText: '已放行并继续执行',
@@ -10304,7 +10307,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     });
     if (!sendNow) return;
     const q = useStore.getState().shiftMessage(draftKey);
-    if (q?.text || q?.opts?.autoContinueDenialId) handleSendRef.current?.(q.text ?? '', q.opts || {});
+    if (q?.text || isAutoContinueItem(q)) handleSendRef.current?.(q.text ?? '', q.opts || {});
   }, [homeFirstDraftId]);
 
   // r211:回滚类操作动磁盘之前,停下本窗格在跑的回合并等它停稳(r188 修法 A,原写在 handleRollback 里)。
@@ -12208,6 +12211,7 @@ ${statsScopeLabel}`;
             active={paneIsActive}
             parentSessionId={selectedSession?.sessionId || null}
             parentTitle={sessionTitle || '母会话'}
+            onAutoContinue={handleAutoContinue}
             onBack={() => useStore.getState().setViewingAgent(tabIndex, null)}
           />
         </div>

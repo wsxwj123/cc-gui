@@ -1,7 +1,11 @@
-import { readFile, writeFile, stat } from 'fs/promises';
+import { readFile, stat } from 'fs/promises';
 import { join } from 'path';
 import { homedir } from 'os';
 import { readJsonGuarded, guardError, ConfigGuardError } from '../utils/guarded-json.js';
+import { atomicWriteJson } from '../utils/atomic-json.js';
+import { withSettingsWriteLock } from '../utils/settings-lock.js';
+
+const stripBom = (raw) => String(raw || '').replace(/^\uFEFF/, '');
 
 const CLAUDE_SETTINGS = join(homedir(), '.claude', 'settings.json');
 // Written by switchToOpenAIUpstream when an OpenAI-format provider is active.
@@ -13,12 +17,12 @@ const OPENAI_ACTIVE = join(homedir(), '.claude-gui', 'openai-active.json');
 const ANTHROPIC_ACTIVE = join(homedir(), '.claude-gui', 'anthropic-active.json');
 
 async function readOpenAIActive() {
-  try { return JSON.parse(await readFile(OPENAI_ACTIVE, 'utf-8')); }
+  try { return JSON.parse(stripBom(await readFile(OPENAI_ACTIVE, 'utf-8'))); }
   catch { return null; }
 }
 
 async function readAnthropicActive() {
-  try { return JSON.parse(await readFile(ANTHROPIC_ACTIVE, 'utf-8')); }
+  try { return JSON.parse(stripBom(await readFile(ANTHROPIC_ACTIVE, 'utf-8'))); }
   catch { return null; }
 }
 
@@ -31,7 +35,7 @@ async function readSettings() {
     const st = await stat(CLAUDE_SETTINGS);
     const mtime = st.mtimeMs;
     if (settingsCache && mtime === settingsCacheMtime) return settingsCache;
-    settingsCache = JSON.parse(await readFile(CLAUDE_SETTINGS, 'utf-8'));
+    settingsCache = JSON.parse(stripBom(await readFile(CLAUDE_SETTINGS, 'utf-8')));
     settingsCacheMtime = mtime;
   } catch {
     settingsCache = {};
@@ -314,21 +318,23 @@ export async function getAvailableModels() {
  * Set the default model in settings.json env section.
  */
 export async function setDefaultModel(modelId) {
-  // r145 F1:写路径现读盘;损坏 / 读不出抛 409,不写(原来 readSettings 把任何失败都当 {})。
-  const settings = await readClaudeSettingsForWrite();
-  // 防线之一(写入拒绝):官方端点下不接受非 claude 模型名。挡在写盘前,残留就进不了
-  // settings.json —— 否则每个读点都要自愈一遍,且 CLI 会拿着它直接向官方发请求。
-  // 守卫放在这里(不在路由里)是为了覆盖所有调用方;err.status 让路由回 400 而非 500。
-  if (isForeignModelResidue(settings.env?.ANTHROPIC_BASE_URL || '', modelId)) {
-    const err = new Error(`当前是 Claude 官方端点,不接受非 claude 模型名 "${modelId}"。切换到对应的第三方 provider 后再选该模型。`);
-    err.status = 400;
-    throw err;
-  }
-  if (!settings.env) settings.env = {};
-  settings.env.ANTHROPIC_MODEL = modelId;
-  await writeFile(CLAUDE_SETTINGS, JSON.stringify(settings, null, 2) + '\n');
-  settingsCache = settings;
-  try { settingsCacheMtime = (await stat(CLAUDE_SETTINGS)).mtimeMs; } catch {}
+  // r145 F1 + r316: 走全局 settings 写锁 + 锁内现读盘 + 原子落盘，防并发改写覆盖 permissions.allow 或写半截。
+  return withSettingsWriteLock(async () => {
+    const settings = await readClaudeSettingsForWrite();
+    // 防线之一(写入拒绝):官方端点下不接受非 claude 模型名。挡在写盘前,残留就进不了
+    // settings.json —— 否则每个读点都要自愈一遍,且 CLI 会拿着它直接向官方发请求。
+    // 守卫放在这里(不在路由里)是为了覆盖所有调用方;err.status 让路由回 400 而非 500。
+    if (isForeignModelResidue(settings.env?.ANTHROPIC_BASE_URL || '', modelId)) {
+      const err = new Error(`当前是 Claude 官方端点,不接受非 claude 模型名 "${modelId}"。切换到对应的第三方 provider 后再选该模型。`);
+      err.status = 400;
+      throw err;
+    }
+    if (!settings.env) settings.env = {};
+    settings.env.ANTHROPIC_MODEL = modelId;
+    await atomicWriteJson(CLAUDE_SETTINGS, settings);
+    settingsCache = settings;
+    try { settingsCacheMtime = (await stat(CLAUDE_SETTINGS)).mtimeMs; } catch {}
+  });
 }
 
 /**

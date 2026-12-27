@@ -4,6 +4,7 @@
 import path, { dirname, extname } from 'node:path';
 import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { isDangerousCommand, isNarrowConfirmCommand } from './perm-shared.js';
 
 /**
  * "始终允许" → 权限规则更新(r225 T6 改白名单;9.10 第 20c 条收窄)。命令行建议里只采用 addRules(behavior=allow):
@@ -23,28 +24,191 @@ import { homedir } from 'node:os';
  * 算不出规则返回 [](调用方据此不给「始终允许」)。destination=userSettings:写 ~/.claude/settings.json,跨会话、跨 GUI/终端生效。
  */
 export function buildAlwaysAllowUpdates(toolName, input, suggestions, { cwd = null, home = homedir(), pathApi = path, fsApi = DEFAULT_FS, platform = process.platform } = {}) {
+  const ruleOpts = { cwd, home, pathApi, fsApi, platform };
   const out = [];
   for (const s of Array.isArray(suggestions) ? suggestions : []) {
     if (s?.type !== 'addRules' || s.behavior !== 'allow' || !Array.isArray(s.rules)) continue;
-    const rules = s.rules.filter((r) => r && typeof r.toolName === 'string' && r.toolName
-      && ((typeof r.ruleContent === 'string' && r.ruleContent) || !CONTENT_REQUIRED_TOOLS.has(r.toolName)));
+    const rules = s.rules.filter((r) => isSafeAlwaysAllowRule(r, ruleOpts));
     if (rules.length) out.push({ ...s, rules, destination: 'userSettings' });
   }
   if (out.length) return out;
-  const rule = fallbackAlwaysRule(toolName, input, { cwd, home, pathApi, fsApi, platform });
-  return rule ? [{ type: 'addRules', rules: [rule], behavior: 'allow', destination: 'userSettings' }] : [];
+  const rule = fallbackAlwaysRule(toolName, input, ruleOpts);
+  return rule && isSafeAlwaysAllowRule(rule, ruleOpts)
+    ? [{ type: 'addRules', rules: [rule], behavior: 'allow', destination: 'userSettings' }]
+    : [];
 }
 
 const WRITE_RULE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const READ_FILE_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'NotebookRead']);
+const FILE_RULE_TOOLS = new Set([...WRITE_RULE_TOOLS, ...READ_FILE_TOOLS]);
 const COMMAND_RULE_TOOLS = new Set(['Bash', 'PowerShell']);
-const CONTENT_REQUIRED_TOOLS = new Set([...WRITE_RULE_TOOLS, ...READ_FILE_TOOLS, ...COMMAND_RULE_TOOLS]);
+const CONTENT_REQUIRED_TOOLS = new Set([...FILE_RULE_TOOLS, ...COMMAND_RULE_TOOLS, 'WebFetch']);
+const SAFE_TOOL_NAME_RE = /^[A-Za-z0-9_.:-]+$/;
+const PROTECTED_SETTINGS_BASENAME_RE = /^settings(\..+)?\.json$/i;
 // 路径规则按 gitignore 写法匹配:* ? [ ] \ { } 会被当通配或转义,结尾空白会被去掉 —— 含这些的路径不写规则(不给「始终允许」)。
 const UNSAFE_RULE_PATH_CHARS = /[*?[\]\\{}]|\s$/;
 function hasControlChar(s) {
   for (let i = 0; i < s.length; i += 1) { const c = s.charCodeAt(i); if (c < 32 || c === 127) return true; }
   return false;
 }
+function hasBalancedParens(s) {
+  let depth = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+function parsePermissionRuleSpec(rule) {
+  if (typeof rule === 'string') {
+    const trimmed = rule.trim();
+    if (!trimmed || trimmed !== rule || hasControlChar(trimmed)) return null;
+    const openIdx = trimmed.indexOf('(');
+    const closeIdx = trimmed.indexOf(')');
+    if (openIdx === -1 && closeIdx === -1) {
+      if (!SAFE_TOOL_NAME_RE.test(trimmed)) return null;
+      return { toolName: trimmed, ruleContent: '', hasParens: false };
+    }
+    if (openIdx <= 0 || !trimmed.endsWith(')')) return null;
+    const toolName = trimmed.slice(0, openIdx);
+    if (!SAFE_TOOL_NAME_RE.test(toolName)) return null;
+    let depth = 0;
+    for (let i = openIdx; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') {
+        depth -= 1;
+        if (depth < 0) return null;
+        if (depth === 0 && i !== trimmed.length - 1) return null;
+      }
+    }
+    if (depth !== 0) return null;
+    const ruleContent = trimmed.slice(openIdx + 1, -1);
+    return { toolName, ruleContent, hasParens: true };
+  }
+  if (rule && typeof rule === 'object' && !Array.isArray(rule)) {
+    const toolName = typeof rule.toolName === 'string' ? rule.toolName : '';
+    if (!toolName || hasControlChar(toolName) || !SAFE_TOOL_NAME_RE.test(toolName)) return null;
+    if (rule.ruleContent === undefined || rule.ruleContent === null) {
+      return { toolName, ruleContent: '', hasParens: false };
+    }
+    if (typeof rule.ruleContent !== 'string' || hasControlChar(rule.ruleContent)) return null;
+    if (rule.ruleContent && !hasBalancedParens(rule.ruleContent)) return null;
+    return { toolName, ruleContent: rule.ruleContent, hasParens: rule.ruleContent.length > 0 };
+  }
+  return null;
+}
+
+function ruleTargetsProtectedPath(spec, { cwd, home, pathApi, fsApi, platform }) {
+  const norm = spec.replace(/\\/g, '/').trim();
+  if (!norm) return true;
+  // 去掉末尾递归/单层通配，保留前缀路径以识别受保护配置目录/文件及根目录/家目录
+  const withoutGlob = norm.replace(/\/+(?:\*\*|\*|\?)+$/, '');
+  const candidateRaw = withoutGlob || norm;
+  // Claude 路径规则以 `//abs/path` 表达文件系统绝对路径（对应单 `/` 绝对路径）
+  let fsPath = candidateRaw;
+  if (fsPath.startsWith('//')) fsPath = fsPath.slice(1);
+  if (/^~(?:$|\/)/.test(fsPath)) {
+    if (!home) return true;
+    fsPath = fsPath === '~' ? home : pathApi.join(home, fsPath.slice(2));
+  }
+  const hasGlobInPrefix = /[*?[\]{}]/.test(fsPath);
+  const ci = pathApi.sep === '\\' || platform === 'win32' || platform === 'darwin';
+  const fold = (s) => (ci ? String(s).toLowerCase() : String(s));
+
+  // 字符串级兜底检查受保护 .claude 片段（含通配规则如 **/.claude/settings.json）
+  const segs = norm.split('/').filter(Boolean).map((s) => fold(s));
+  for (let i = 0; i < segs.length; i += 1) {
+    if (segs[i] === '.claude') {
+      const next = segs[i + 1];
+      if (!next || next === '*' || next === '**' || PROTECTED_SETTINGS_BASENAME_RE.test(next)) return true;
+    }
+    if (segs[i] === '.claude.json') return true;
+  }
+
+  if (hasGlobInPrefix) return false;
+
+  const base = typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : null;
+  const resolvedInput = pathApi.isAbsolute(fsPath)
+    ? pathApi.resolve(fsPath)
+    : (base ? pathApi.resolve(base, fsPath) : null);
+  if (!resolvedInput) return false;
+
+  const realFn = fsApi?.realpathSync || DEFAULT_FS.realpathSync;
+  const resolvedReal = realpathNearest(resolvedInput, pathApi, realFn);
+  const homeTargets = [];
+  if (typeof home === 'string' && home) {
+    const hAbs = pathApi.resolve(home);
+    const hReal = realpathNearest(hAbs, pathApi, realFn);
+    homeTargets.push(fold(pathApi.join(hAbs, '.claude.json')), fold(pathApi.join(hReal, '.claude.json')));
+  }
+  for (const cand of [resolvedInput, resolvedReal]) {
+    const bn = pathApi.basename(cand);
+    const pn = fold(pathApi.basename(pathApi.dirname(cand)));
+    if (fold(bn) === '.claude') return true;
+    if (pn === '.claude' && PROTECTED_SETTINGS_BASENAME_RE.test(bn)) return true;
+    if (homeTargets.includes(fold(cand))) return true;
+  }
+  // 含通配（如 Edit(//Users/**) 或 Edit(//home/alice/**)）且锚定根目录、家目录或其上级 → 拒绝
+  if (withoutGlob !== norm && (dirAuthRefused(resolvedInput, home, pathApi, fsApi || DEFAULT_FS, platform)
+    || dirAuthRefused(resolvedReal, home, pathApi, fsApi || DEFAULT_FS, platform))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 永久权限规则安全底线校验（前后端规则构造、守卫与 settings.json 写盘全链路共用）：
+ * - 拒绝控制字符（含 \r/\n）、不配对括号、空规则体 `Tool()` / `Tool(   )`
+ * - 拒绝宽泛规则（Bash(*)/Bash(:*)/Edit(*)/Edit(**)/Edit(/**)/Write(*)/裸命令或裸文件工具等）
+ * - 拒绝危险命令规则与指向受保护 Claude 配置文件/目录（.claude/settings*.json、.claude.json）的规则
+ */
+export function isSafeAlwaysAllowRule(rule, { cwd = null, home = homedir(), pathApi = path, fsApi = DEFAULT_FS, platform = process.platform } = {}) {
+  const parsed = parsePermissionRuleSpec(rule);
+  if (!parsed) return false;
+  const { toolName, ruleContent, hasParens } = parsed;
+  const spec = ruleContent.trim();
+  if (hasParens && !spec) return false;
+  if (!spec) return !CONTENT_REQUIRED_TOOLS.has(toolName);
+
+  if (COMMAND_RULE_TOOLS.has(toolName)) {
+    if (/^[*\s:?]+$/.test(spec)) return false;
+    if (/^[*?:]/.test(spec)) return false;
+    const prefix = spec.endsWith(':*') ? spec.slice(0, -2).trim() : spec;
+    if (!prefix || /[*?]/.test(prefix)) return false;
+    if (!/[A-Za-z0-9_/\\.-]/.test(prefix)) return false;
+    if (isDangerousCommand(toolName, { command: prefix }) || isNarrowConfirmCommand(toolName, { command: prefix })) {
+      return false;
+    }
+    return true;
+  }
+
+  if (toolName === 'WebFetch') {
+    if (!spec.startsWith('domain:')) return false;
+    const host = spec.slice('domain:'.length).trim();
+    if (!host || /[*?\s/]/.test(host)) return false;
+    return true;
+  }
+
+  if (FILE_RULE_TOOLS.has(toolName)) {
+    const norm = spec.replace(/\\/g, '/');
+    const stripped = norm.replace(/^\/+/, '');
+    if (!stripped) return false;
+    if (/^[*/?.~\s]+$/.test(stripped)) return false;
+    if (/^(?:\.{1,2}|~)(?:\/+(?:\*+|\?+))*\/?$/.test(stripped)) return false;
+    if (ruleTargetsProtectedPath(norm, { cwd, home, pathApi, fsApi, platform })) return false;
+    return true;
+  }
+
+  // 其余工具（如 MCP）若带规则内容，禁止纯通配符
+  if (/^[*\s:?]+$/.test(spec)) return false;
+  return true;
+}
+
 function isExistingDir(p, fsApi) {
   try { return fsApi.statSync(p).isDirectory(); } catch { return false; }
 }
@@ -60,7 +224,11 @@ function fallbackAlwaysRule(toolName, input, { cwd, home, pathApi, fsApi, platfo
   if (WRITE_RULE_TOOLS.has(toolName)) {
     // Windows 上路径规则的写法没有实测过:不写(发版前 Windows 兼容审查实测后再开)。
     if (platform === 'win32' || pathApi.sep === '\\') return null;
-    const raw = input && typeof input === 'object' ? (input.file_path ?? input.notebook_path) : null;
+    let raw = null;
+    if (input && typeof input === 'object') {
+      if (typeof input.file_path === 'string' && input.file_path.length > 0) raw = input.file_path;
+      else if (typeof input.notebook_path === 'string' && input.notebook_path.length > 0) raw = input.notebook_path;
+    }
     if (typeof raw !== 'string' || !raw) return null;
     // 第 30 条 d 项:~ 开头的路径命令行按家目录展开,这里按工作目录解析会得出与实际写入位置不符的规则(如 Edit(//<工作区>/~/x.txt)),
     // 不写规则(卡片不给「始终允许」)。

@@ -365,6 +365,7 @@ function steerBlockTitle(canSteer, queueItems) {
     case 'review': return '队列最前面有一条并入结果无法确认的消息：先「取回为新消息」「保留不发」或删除它，后面的消息才能并入。';
     case 'claiming': return '队列最前面有一条消息正在安全取回，完成后才能并入下一条。';
     case 'bg-sending': return '队列最前面的消息正在自动发出，发出之前不能并入下一条。'; // r196
+    case 'auto-continue': return '队列最前面是一条自动续跑消息，需等当前回合结束后自动发出，不能并入当前回合。';
     case 'hidden': return '队列最前面还有一条系统消息（如计划续跑）尚未处理，处理完成后才能并入。';
     default: return '队列最前面没有可并入的消息。消息留在队列中，回合结束后自动发出。';
   }

@@ -41,7 +41,7 @@ function subagentLiveLabel(agent, blocks) {
 // r244:消息区与主会话页面是同一个 MessageList(头像、时间、复制、用量行、续派消息、聊天模式折叠都与主会话一致),
 // 不传重做 / 回滚 / 分叉回调,对应按钮不画。数据 = 读过的转写消息(historyMessages)+ 流式块现拼的一个回合
 // (utils/agentView.js 的 agentDisplayMessages);底部另有它自己的待办条。
-export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, parentTitle, parentSessionId = null, onBack }) {
+export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, parentTitle, parentSessionId = null, onAutoContinue = null, onBack }) {
   // 与 TaskCard 同一归属判定:activeAgents 按 tool_use.id 全局唯一,分支(fork)会话
   // 复制出的卡片撞源会话的 id —— 不校验就会在分支窗格里渲染【源会话正在流的实时内容】,
   // 停止键也会停到源会话。归属不符时按"数据不可用"处理(走下面的 !agent 早退)。
@@ -413,7 +413,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
           二者共享 store,按 id 幂等;hydrate 交给母会话那张避免重复 respond)。 */}
       <div className="shrink-0 px-6">
         <div className="max-w-[var(--content-max)] mx-auto">
-          <PermissionPrompt sessionId={parentSessionId} hydrate={false} />
+          <PermissionPrompt sessionId={parentSessionId} hydrate={false} onAutoContinue={onAutoContinue} />
         </div>
       </div>
     </div>

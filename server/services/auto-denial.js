@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { isDangerousCommand, isNarrowConfirmCommand } from '../utils/perm-shared.js';
-import { buildAlwaysAllowUpdates, formatPermissionRule, isPathInsideDirs } from '../utils/permission-rules.js';
+import { buildAlwaysAllowUpdates, formatPermissionRule, isPathInsideDirs, isSafeAlwaysAllowRule } from '../utils/permission-rules.js';
 
 const DEFAULT_FS = {
   readFileSync: fs.readFileSync,
@@ -113,9 +113,24 @@ function mergeFsApi(fsApi) {
   };
 }
 
+const TOOL_PATH_KEYS = ['file_path', 'notebook_path', 'path'];
+
+/** 提取 toolInput 中全部非空字符串路径字段，避免 file_path: "" 短路跳过 notebook_path/path。 */
+function extractNonEmptyToolPaths(toolInput, keys = TOOL_PATH_KEYS) {
+  if (!toolInput || typeof toolInput !== 'object') return [];
+  const out = [];
+  for (const key of keys) {
+    const val = toolInput[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      out.push(val.trim());
+    }
+  }
+  return out;
+}
+
 /**
  * 写文件类工具目标是否为受保护 Claude 配置文件（.claude/settings*.json 或 <home>/.claude.json）。
- * 跨平台解析软链并按 win32/darwin 大小写折叠；相对路径缺合法绝对 cwd 时保守视为受保护。
+ * 跨平台解析软链并按 win32/darwin 大小写折叠；检查全部非空路径字段；相对路径缺合法绝对 cwd 时保守视为受保护。
  */
 export function isProtectedConfigWrite(
   toolName,
@@ -123,16 +138,11 @@ export function isProtectedConfigWrite(
   { cwd = null, home = homedir(), pathApi = path, fsApi = null, platform = process.platform } = {},
 ) {
   if (!WRITE_CONFIG_TOOLS.has(toolName)) return false;
-  const raw = toolInput && typeof toolInput === 'object' ? (toolInput.file_path ?? toolInput.notebook_path) : null;
-  if (typeof raw !== 'string' || !raw.trim()) return false;
-  const expanded = expandTildePath(raw.trim(), home, pathApi);
+  const paths = extractNonEmptyToolPaths(toolInput, TOOL_PATH_KEYS);
+  if (!paths.length) return false;
   const base = typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : null;
-  if (!pathApi.isAbsolute(expanded) && !base) return true;
-  const given = base ? pathApi.resolve(base, expanded) : pathApi.resolve(expanded);
   const io = mergeFsApi(fsApi);
-  const resolved = realpathNearest(given, pathApi, io.realpathSync);
   const fold = makeFold(pathApi, platform);
-  const candidates = [given, resolved];
 
   const homeTargets = [];
   if (typeof home === 'string' && home) {
@@ -141,19 +151,25 @@ export function isProtectedConfigWrite(
     homeTargets.push(fold(pathApi.join(hAbs, '.claude.json')), fold(pathApi.join(hReal, '.claude.json')));
   }
 
-  for (const cand of candidates) {
-    const baseName = pathApi.basename(cand);
-    const parentName = fold(pathApi.basename(pathApi.dirname(cand)));
-    if (parentName === '.claude' && PROTECTED_SETTINGS_RE.test(baseName)) return true;
-    const folded = fold(cand);
-    if (homeTargets.includes(folded)) return true;
+  for (const raw of paths) {
+    const expanded = expandTildePath(raw, home, pathApi);
+    if (!pathApi.isAbsolute(expanded) && !base) return true;
+    const given = base ? pathApi.resolve(base, expanded) : pathApi.resolve(expanded);
+    const resolved = realpathNearest(given, pathApi, io.realpathSync);
+    for (const cand of [given, resolved]) {
+      const baseName = pathApi.basename(cand);
+      const parentName = fold(pathApi.basename(pathApi.dirname(cand)));
+      if (parentName === '.claude' && PROTECTED_SETTINGS_RE.test(baseName)) return true;
+      const folded = fold(cand);
+      if (homeTargets.includes(folded)) return true;
+    }
   }
   return false;
 }
 
 /**
  * 三层合并（user → project → local）判定 autoMode.classifyAllShell 是否生效。
- * 任一存在的文件读盘失败或 JSON 损坏时 Fail-Closed 返回 { active: true, corrupted: true }。
+ * 任一存在的文件读盘失败或 JSON 损坏时 Fail-Closed 返回 { active: true, corrupted: true }；解析前剥离 UTF-8 BOM。
  */
 export function isClassifyAllShellEnabled({ cwd = null, home = homedir(), pathApi = path, fsApi = null } = {}) {
   const io = mergeFsApi(fsApi);
@@ -174,7 +190,7 @@ export function isClassifyAllShellEnabled({ cwd = null, home = homedir(), pathAp
     }
     let parsed;
     try {
-      parsed = JSON.parse(raw);
+      parsed = JSON.parse(String(raw).replace(/^\uFEFF/, ''));
     } catch {
       return { active: true, corrupted: true };
     }
@@ -190,15 +206,16 @@ export function isClassifyAllShellEnabled({ cwd = null, home = homedir(), pathAp
 
 function isInputPathOutsideWorkspace(toolInput, { cwd, home, workspaceDirs, pathApi, fsApi, platform }) {
   if (!Array.isArray(workspaceDirs)) return false;
-  const raw = toolInput && typeof toolInput === 'object'
-    ? (toolInput.file_path ?? toolInput.notebook_path ?? toolInput.path)
-    : null;
-  if (typeof raw !== 'string' || !raw.trim()) return false;
-  const expanded = expandTildePath(raw.trim(), home, pathApi);
+  const paths = extractNonEmptyToolPaths(toolInput, TOOL_PATH_KEYS);
+  if (!paths.length) return false;
   const base = typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : null;
-  if (!pathApi.isAbsolute(expanded) && !base) return true;
-  if (!workspaceDirs.length) return true;
-  return !isPathInsideDirs(expanded, workspaceDirs, { cwd: base, pathApi, fsApi, platform });
+  for (const raw of paths) {
+    const expanded = expandTildePath(raw, home, pathApi);
+    if (!pathApi.isAbsolute(expanded) && !base) return true;
+    if (!workspaceDirs.length) return true;
+    if (!isPathInsideDirs(expanded, workspaceDirs, { cwd: base, pathApi, fsApi, platform })) return true;
+  }
+  return false;
 }
 
 /**
@@ -256,7 +273,9 @@ export function evaluateNoAlwaysGuards({
   if (mode === 'auto' && SHELL_TOOLS.has(toolName) && isClassifyAllShellEnabled({ cwd, home, pathApi, fsApi: io }).active) {
     return blocked(NO_ALWAYS_REASONS.classifyAllShell);
   }
-  if (!alwaysRules.length) return blocked(NO_ALWAYS_REASONS.noSafeRule);
+  if (!alwaysRules.length || !alwaysRules.every((r) => isSafeAlwaysAllowRule(r, { cwd, home, pathApi, fsApi: io, platform }))) {
+    return blocked(NO_ALWAYS_REASONS.noSafeRule);
+  }
 
   return {
     noAlways: false,
@@ -428,6 +447,20 @@ export function issueContinuationTicket(
   return { ok: true, ticket };
 }
 
+/** 只读预检续跑票据（不删除、不递增 chainDepth，用于忙碌检查前的入口合法性校验，避免 409 busy 焚票）。 */
+export function peekContinuationTicket(sessionId, denialId, { now = Date.now() } = {}) {
+  const sidKey = normalizeSessionKey(sessionId);
+  const did = typeof denialId === 'string' ? denialId.trim() : '';
+  if (!sidKey || !did) return { ok: false };
+  const map = ticketsBySession.get(sidKey);
+  if (!map) return { ok: false };
+  const ticket = map.get(did);
+  if (!ticket || ticket.expiresAt <= now) return { ok: false };
+  const cb = checkContinuationCircuitBreaker(sidKey, ticket.fp);
+  if (cb.blocked) return { ok: false, circuitOpen: true, reason: cb.reason, error: cb.message };
+  return { ok: true, prompt: ticket.prompt, fp: ticket.fp, denialId: ticket.denialId };
+}
+
 /** 核销续跑票据（一次性即删，并推进本会话连跑深度与最近指纹）。 */
 export function consumeContinuationTicket(sessionId, denialId, { now = Date.now() } = {}) {
   const sidKey = normalizeSessionKey(sessionId);
@@ -440,6 +473,8 @@ export function consumeContinuationTicket(sessionId, denialId, { now = Date.now(
   map.delete(did);
   if (!map.size) ticketsBySession.delete(sidKey);
   if (ticket.expiresAt <= now) return { ok: false };
+  const cb = checkContinuationCircuitBreaker(sidKey, ticket.fp);
+  if (cb.blocked) return { ok: false, circuitOpen: true, reason: cb.reason, error: cb.message };
   const prev = chainBySession.get(sidKey) || { chainDepth: 0, lastAutoContinuedFp: null };
   chainBySession.set(sidKey, {
     chainDepth: (prev.chainDepth | 0) + 1,

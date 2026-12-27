@@ -278,10 +278,19 @@ export function pendingUserCardCount(sessionId) {
 // 泄漏;所属进程结束时 dropPendingForSession 会清,不会永久悬挂。
 const NO_TTL_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
 const PENDING_TTL_MS = 15 * 60 * 1000;
+const AUTO_DENIAL_TTL_MS = 30 * 60 * 1000;
 setInterval(() => {
   const now = Date.now();
   for (const [id, slot] of pending.entries()) {
-    // kind 卡(elicitation/dialog)同属「等人回来做决定」:撤单权在上游(MCP 服务器 /
+    // r316: 事后显式拦截卡（auto_denial）设 30 分钟独立 TTL，防止未点卡片长期滞留内存。
+    if (slot.request.kind === 'auto_denial') {
+      if (!slot.resolving && now - slot.request.createdAt > AUTO_DENIAL_TTL_MS) {
+        pending.delete(id);
+        broadcast({ type: 'permission:resolved', id, decision: 'timeout' });
+      }
+      continue;
+    }
+    // 其余 kind 卡(elicitation/dialog)同属「等人回来做决定」:撤单权在上游(MCP 服务器 /
     // CLI park deadline),经 signal 到达,本地不再叠一层 15 分钟。
     if (slot.request.kind || NO_TTL_TOOLS.has(slot.request.toolName)) continue;
     if (now - slot.request.createdAt > PENDING_TTL_MS) {
@@ -489,8 +498,11 @@ router.get('/permissions/pending', (req, res) => {
  */
 export function resolvePendingForSession(sessionId, decide, { allowedProcIds = null } = {}) {
   const procFilter = allowedProcIds instanceof Set ? allowedProcIds : null;
+  const sidKey = normalizeSessionKey(sessionId);
   for (const [id, slot] of pending.entries()) {
-    if (slot.request.sessionId !== sessionId) continue;
+    const slotSid = slot.request.sessionId;
+    const match = sidKey ? normalizeSessionKey(slotSid) === sidKey : slotSid === sessionId;
+    if (!match) continue;
     if (procFilter && slot.request.procId && !procFilter.has(slot.request.procId)) continue;
     // 切档只重裁工具授权。kind 卡(MCP 表单 / CLI 对话框)不是权限请求,decide(autoDecide)
     // 对它无意义:toolName 为空会落进「其余 → 按档位裁决」,把用户正在填的表单静默判掉。

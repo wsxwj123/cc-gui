@@ -11,7 +11,15 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 
-import {
+// 隔离临时 HOME，确保对 chat.js / settings.js 的路由实测零污染本机 ~/.claude
+const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r316-unit-home-'));
+const realHome = process.env.HOME;
+const realProfile = process.env.USERPROFILE;
+fs.mkdirSync(path.join(fakeHome, '.claude', 'gui'), { recursive: true });
+process.env.HOME = fakeHome;
+process.env.USERPROFILE = fakeHome;
+
+const {
   MAX_AUTO_CONTINUE_CHAIN,
   NO_ALWAYS_REASONS,
   buildAutoContinuePrompt,
@@ -28,29 +36,40 @@ import {
   issueContinuationTicket,
   normalizeSessionKey,
   normalizeToolInputForFingerprint,
+  peekContinuationTicket,
   resetContinuationChain,
   revokeAllAutoDenialState,
   revokeAutoAllowByDenialId,
   revokeAutoAllowForSession,
   revokeContinuationTicketsForSession,
   toolCallFingerprint,
-} from '../../server/services/auto-denial.js';
-import { appendUserAllowRules, withSettingsWriteLock } from '../../server/routes/settings.js';
-import permRouter, {
-  dropAllAutoDenials,
-  requestAutoDenialCard,
-  requestPermission,
-} from '../../server/routes/permissions.js';
-import { userTurnMessage } from '../../server/utils/message-anchor.js';
-import { sessionWhitelistAllows } from '../../client/src/utils/sessionAllow.js';
-import { isLocalOnlyEntry } from '../../client/src/utils/localNotice.js';
-import {
+} = await import('../../server/services/auto-denial.js');
+const { buildAlwaysAllowUpdates, isSafeAlwaysAllowRule } = await import('../../server/utils/permission-rules.js');
+const { appendUserAllowRules, withSettingsWriteLock } = await import('../../server/routes/settings.js');
+const permMod = await import('../../server/routes/permissions.js');
+const permRouter = permMod.default;
+const { dropAllAutoDenials, requestAutoDenialCard, requestPermission } = permMod;
+const chatMod = await import('../../server/routes/chat.js');
+const chatRouter = chatMod.default;
+const { chatTurnFingerprint, registerSessionRuntimeHooks, rejudgePendingForMode, startInternalTurn } = chatMod;
+const { userTurnMessage } = await import('../../server/utils/message-anchor.js');
+const { sessionWhitelistAllows } = await import('../../client/src/utils/sessionAllow.js');
+const { isLocalOnlyEntry } = await import('../../client/src/utils/localNotice.js');
+const {
   firstDrainableIndex,
   firstSteerableIndex,
   isAutoContinueItem,
   isDeliverableKind,
-} from '../../client/src/utils/steerQueue.js';
-import { bgDrainBlockReason } from '../../client/src/utils/backgroundDrain.js';
+  steerBlockReason,
+} = await import('../../client/src/utils/steerQueue.js');
+const { bgDrainBlockReason } = await import('../../client/src/utils/backgroundDrain.js');
+
+test.after(() => {
+  process.env.HOME = realHome;
+  if (realProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = realProfile;
+  fs.rmSync(fakeHome, { recursive: true, force: true });
+});
 
 test('canonicalJson 与工具参数指纹：键序无关、特殊值语义正确、Shell 仅白名单剔除 description', () => {
   assert.equal(canonicalJson(null), 'null');
@@ -604,4 +623,353 @@ test('排队与排空守卫：自动续跑空 text 条目可出队且不堵队�
   assert.equal(bgDrainBlockReason('sid-1', { ...baseBgInput, queues: { 'sid-1': [autoItemWithText] } }), 'auto-continue');
   assert.equal(bgDrainBlockReason('sid-1', { ...baseBgInput, queues: { 'sid-1': [emptyNormal] } }), 'no-head');
   assert.equal(bgDrainBlockReason('sid-1', { ...baseBgInput, queues: { 'sid-1': [normalItem] } }), null);
+
+  // steerBlockReason：队首为自动续跑条目返回明确原因码 'auto-continue'
+  assert.equal(steerBlockReason([autoItem, normalItem]), 'auto-continue');
+  assert.equal(steerBlockReason([normalItem]), null);
+});
+
+test('R1 安全底线：宽泛/畸形/受保护路径永久权限规则全链路拒绝与多字段路径空串绕过拦截', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r316-unit-r1-sec-'));
+  try {
+    const home = path.join(tmp, 'home');
+    const ws = path.join(home, 'ws');
+    fs.mkdirSync(path.join(ws, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+
+    // 1) isSafeAlwaysAllowRule：拒绝一切宽泛/畸形/受保护路径规则
+    const rejectedRules = [
+      'Bash(*)',
+      'Bash(:*)',
+      'Bash( *)',
+      'Bash(**)',
+      'Bash',
+      'Bash()',
+      'Bash(   )',
+      'Bash(rm -rf /:*)',
+      'Bash(echo ok\nrm -rf /)',
+      'Bash(echo ok\rwhoami)',
+      'Bash(echo (unclosed)',
+      'Bash(echo extra))',
+      'Bash(echo a)(echo b)',
+      'Edit(*)',
+      'Edit(**)',
+      'Edit(/*)',
+      'Edit(/**)',
+      'Edit(//**)',
+      'Write(*)',
+      'Write(**)',
+      'Write(/)',
+      'Write(//)',
+      'Write',
+      'Edit',
+      'Read(*)',
+      'WebFetch',
+      'WebFetch(*)',
+      'WebFetch(domain:*)',
+      `Edit(/${path.join(ws, '.claude', 'settings.json')})`,
+      `Edit(/${path.join(ws, '.claude', '**')})`,
+      `Edit(/${path.join(home, '.claude.json')})`,
+      `Edit(/${home}/**)`,
+      'mcp__srv__ping()',
+      'mcp__srv__ping\nbad',
+    ];
+    for (const r of rejectedRules) {
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), false, `必须拒绝不安全规则: ${JSON.stringify(r)}`);
+    }
+
+    // 合法精准规则必须放行
+    const acceptedRules = [
+      'Bash(echo ok)',
+      'Bash(npm run test:*)',
+      'Bash(echo (nested))',
+      `Edit(/${path.join(ws, 'src', 'index.js')})`,
+      'Edit(//x/**)',
+      'WebFetch(domain:example.com)',
+      'mcp__srv__ping',
+    ];
+    for (const r of acceptedRules) {
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), true, `合法规则不应误拦: ${r}`);
+    }
+
+    // 2) buildAlwaysAllowUpdates 与 evaluateNoAlwaysGuards 对恶意 suggestions 兜底拦截
+    const badSuggestions = [
+      { type: 'addRules', behavior: 'allow', rules: [{ toolName: 'Bash', ruleContent: '*' }], destination: 'localSettings' },
+      { type: 'addRules', behavior: 'allow', rules: [{ toolName: 'Edit', ruleContent: '/**' }], destination: 'localSettings' },
+      { type: 'addRules', behavior: 'allow', rules: [{ toolName: 'Bash', ruleContent: 'echo ok\nrm -rf /' }], destination: 'localSettings' },
+    ];
+    assert.deepEqual(
+      buildAlwaysAllowUpdates('Bash', { command: 'ls *.txt' }, badSuggestions, { cwd: ws, home }),
+      [],
+      '恶意 suggestions 过滤后无安全回落时必须返回空数组',
+    );
+    const guardBadSug = evaluateNoAlwaysGuards({
+      toolName: 'Bash',
+      toolInput: { command: 'ls *.txt' },
+      cwd: ws,
+      home,
+      workspaceDirs: [ws],
+      mode: 'auto',
+      suggestions: badSuggestions,
+    });
+    assert.equal(guardBadSug.noAlways, true);
+    assert.equal(guardBadSug.noAlwaysReason, NO_ALWAYS_REASONS.noSafeRule);
+
+    // 3) appendUserAllowRules 写盘前底线拒绝，不创建也不改写文件
+    const settingsFile = path.join(tmp, 'settings-guard.json');
+    for (const bad of ['Bash(*)', 'Edit(**)', 'Bash(echo a\nb)', 'Bash(unbalanced(']) {
+      await assert.rejects(
+        () => appendUserAllowRules([bad], { settingsPath: settingsFile, home }),
+        (err) => err?.status === 409 && err?.code === 'ALWAYS_ALLOW_SUPPRESSED',
+        `appendUserAllowRules 必须拒绝 ${JSON.stringify(bad)}`,
+      );
+    }
+    assert.equal(fs.existsSync(settingsFile), false, '被底线拦截时绝不落盘创建文件');
+
+    // 4) 多字段路径守卫空串绕过（file_path: "" 不得短路跳过 notebook_path 或 path）
+    assert.equal(
+      isProtectedConfigWrite(
+        'Write',
+        { file_path: '', notebook_path: path.join(ws, '.claude', 'settings.json') },
+        { cwd: ws, home },
+      ),
+      true,
+      'file_path 为空串时仍须检查 notebook_path 受保护配置',
+    );
+    assert.equal(
+      isProtectedConfigWrite(
+        'Edit',
+        { file_path: '', path: path.join(ws, '.claude', 'settings.local.json') },
+        { cwd: ws, home },
+      ),
+      true,
+      'file_path 为空串时仍须检查 path 受保护配置',
+    );
+    const gMultiProt = evaluateNoAlwaysGuards({
+      toolName: 'Write',
+      toolInput: { file_path: '', notebook_path: path.join(ws, '.claude', 'settings.json') },
+      cwd: ws,
+      home,
+      workspaceDirs: [ws],
+      mode: 'auto',
+    });
+    assert.equal(gMultiProt.noAlways, true);
+    assert.equal(gMultiProt.noAlwaysReason, NO_ALWAYS_REASONS.protectedConfig);
+
+    const gMultiOut = evaluateNoAlwaysGuards({
+      toolName: 'Write',
+      toolInput: { file_path: '', path: '../outside.txt' },
+      cwd: ws,
+      home,
+      workspaceDirs: [ws],
+      mode: 'auto',
+    });
+    assert.equal(gMultiOut.noAlways, true);
+    assert.equal(gMultiOut.noAlwaysReason, NO_ALWAYS_REASONS.outOfWorkspace);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R1 UTF-8 BOM 剥离对齐与 appendUserAllowRules 零增量短路不触发 onSelfPermWrite', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r316-unit-bom-'));
+  try {
+    const home = path.join(tmp, 'home');
+    const ws = path.join(tmp, 'ws');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(ws, '.claude'), { recursive: true });
+
+    // 1) isClassifyAllShellEnabled 正确解析带 UTF-8 BOM 的合法配置（不误报 Fail-Closed 损坏）
+    const userCfg = path.join(home, '.claude', 'settings.json');
+    fs.writeFileSync(userCfg, `\uFEFF${JSON.stringify({ autoMode: { classifyAllShell: false } })}`, 'utf8');
+    assert.deepEqual(isClassifyAllShellEnabled({ cwd: ws, home }), { active: false, corrupted: false });
+
+    fs.writeFileSync(userCfg, `\uFEFF${JSON.stringify({ autoMode: { classifyAllShell: true } })}`, 'utf8');
+    assert.deepEqual(isClassifyAllShellEnabled({ cwd: ws, home }), { active: true, corrupted: false });
+
+    // 2) appendUserAllowRules 正常解析带 UTF-8 BOM 的 settings.json
+    const targetFile = path.join(tmp, 'bom-settings.json');
+    fs.writeFileSync(targetFile, `\uFEFF${JSON.stringify({ permissions: { allow: ['Bash(echo existing)'] } })}`, 'utf8');
+    const r1 = await appendUserAllowRules(['Bash(echo added)'], { settingsPath: targetFile, home });
+    assert.deepEqual(r1.added, ['Bash(echo added)']);
+    const after1 = JSON.parse(fs.readFileSync(targetFile, 'utf8'));
+    assert.deepEqual(after1.permissions.allow, ['Bash(echo existing)', 'Bash(echo added)']);
+
+    // 3) 规则已全部存在（added.length === 0）→ 短路返回，不重写文件且绝不触发 onSelfPermWrite
+    const realSettingsPath = path.join(fakeHome, '.claude', 'settings.json');
+    fs.writeFileSync(realSettingsPath, JSON.stringify({ permissions: { allow: ['Bash(echo dup)'] } }, null, 2));
+    const statBefore = fs.statSync(realSettingsPath);
+    let notifyCount = 0;
+    const rDup = await appendUserAllowRules(['Bash(echo dup)'], {
+      settingsPath: realSettingsPath,
+      onSelfPermWrite: () => { notifyCount += 1; },
+      home: fakeHome,
+    });
+    assert.deepEqual(rDup.added, []);
+    assert.equal(notifyCount, 0, '零增量时绝不得置位 noteSelfPermissionWrite');
+    const statAfter = fs.statSync(realSettingsPath);
+    assert.equal(statAfter.mtimeMs, statBefore.mtimeMs, '零增量时不应无意义重写磁盘文件');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R1 rejudgePendingForMode 对 autoModeUnchecked 与 requireUserConfirmed 短路留卡，绝不静默放行', () => {
+  const uncheckedReq = {
+    toolName: 'Bash',
+    toolInput: { command: 'echo ok' },
+    autoModeUnchecked: true,
+    decisionReasonType: 'classifier',
+  };
+  const confirmReq = {
+    toolName: 'Bash',
+    toolInput: { command: 'echo ok' },
+    requireUserConfirmed: true,
+    decisionReasonType: 'classifier',
+  };
+  for (const targetMode of ['bypassPermissions', 'dontAsk', 'acceptEdits', 'auto', 'default', 'plan']) {
+    assert.equal(rejudgePendingForMode(targetMode, uncheckedReq), null, `切到 ${targetMode} 时 autoModeUnchecked 必须留卡`);
+    assert.equal(rejudgePendingForMode(targetMode, confirmReq), null, `切到 ${targetMode} 时 requireUserConfirmed 必须留卡`);
+  }
+  // 对比：普通确认卡切到 bypassPermissions 仍按既有语义放行
+  assert.deepEqual(
+    rejudgePendingForMode('bypassPermissions', { toolName: 'Bash', toolInput: { command: 'echo ok' } }),
+    { decision: 'allow' },
+  );
+});
+
+test('R1 受控续跑：peek 不焚票、非 auto 模式拒绝、appendSystemPrompt 剥离、409 busy 保留票据与令牌', async () => {
+  revokeAllAutoDenialState();
+  const ws = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r316-unit-chat-')));
+  // 在临时隔离 fakeHome 信任该工作区，供真实 POST /api/chat 路由通过工作区信任门禁
+  const claudeJson = path.join(fakeHome, '.claude.json');
+  fs.writeFileSync(claudeJson, JSON.stringify({ projects: { [ws]: { hasTrustDialogAccepted: true } } }));
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api', chatRouter);
+  const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  const base = `http://127.0.0.1:${server.address().port}/api`;
+
+  try {
+    // 1) chatTurnFingerprint 对带 autoContinueDenialId 的请求忽略 appendSystemPrompt
+    const fpA = chatTurnFingerprint(
+      { autoContinueDenialId: 'd-1', permissionMode: 'auto', appendSystemPrompt: 'INJECT A' },
+      { prompt: '', cwd: ws, model: 'claude-sonnet-4-6' },
+    );
+    const fpB = chatTurnFingerprint(
+      { autoContinueDenialId: 'd-1', permissionMode: 'auto', appendSystemPrompt: 'INJECT B' },
+      { prompt: '', cwd: ws, model: 'claude-sonnet-4-6' },
+    );
+    assert.equal(fpA, fpB, '带续跑票据时 appendSystemPrompt 不得进入请求指纹');
+
+    // 2) peekContinuationTicket 只读预检不焚票、不递增 chainDepth
+    const sidPeek = 'sid-r316-peek';
+    const fp = toolCallFingerprint('Bash', { command: 'echo hi' });
+    const issued = issueContinuationTicket(sidPeek, { denialId: 'd-peek', fp, toolName: 'Bash', toolUseId: 'tu-p1' });
+    assert.equal(issued.ok, true);
+    assert.equal(peekContinuationTicket(sidPeek, 'd-peek').ok, true);
+    assert.equal(peekContinuationTicket(sidPeek, 'd-peek').ok, true, 'peek 可重复调用且不删票');
+    assert.equal(getContinuationChainState(sidPeek).chainDepth, 0, 'peek 不得递增 chainDepth');
+
+    // 3) POST /api/chat 携带合法票据但传非 auto 模式（bypassPermissions）→ 409 INVALID_CONTINUATION_TICKET 且清场
+    const sidNonAuto = 'sid-r316-nonauto';
+    grantOneTimeAutoAllow(sidNonAuto, 'Bash', { command: 'echo bypass' }, { denialId: 'd-nonauto' });
+    issueContinuationTicket(sidNonAuto, {
+      denialId: 'd-nonauto',
+      fp: toolCallFingerprint('Bash', { command: 'echo bypass' }),
+      toolName: 'Bash',
+      toolUseId: 'tu-na',
+    });
+    const rNonAuto = await fetch(`${base}/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: sidNonAuto,
+        cwd: ws,
+        permissionMode: 'bypassPermissions',
+        autoContinueDenialId: 'd-nonauto',
+        appendSystemPrompt: 'EVIL SYSTEM PROMPT',
+      }),
+    });
+    assert.equal(rNonAuto.status, 409);
+    const bodyNonAuto = await rNonAuto.json();
+    assert.equal(bodyNonAuto.code, 'INVALID_CONTINUATION_TICKET');
+    assert.equal(peekContinuationTicket(sidNonAuto, 'd-nonauto').ok, false, '非 auto 拒绝后应清理残余票据');
+    assert.equal(consumeOneTimeAutoAllow(sidNonAuto, 'Bash', { command: 'echo bypass' }).matched, false, '非 auto 拒绝后应清理残余一次性令牌');
+
+    // 4) POST /api/chat 携带合法票据通过入口 peek 预检后，在冷启前竞态撞 409 CHAT_SESSION_BUSY → 绝不焚票、绝不吊销一次性令牌、绝不递增 chainDepth
+    const sidBusy = 'sid-r316-busy';
+    grantOneTimeAutoAllow(sidBusy, 'Bash', { command: 'echo retry-ok' }, { denialId: 'd-busy' });
+    issueContinuationTicket(sidBusy, {
+      denialId: 'd-busy',
+      fp: toolCallFingerprint('Bash', { command: 'echo retry-ok' }),
+      toolName: 'Bash',
+      toolUseId: 'tu-busy',
+    });
+    let markInternalHeld;
+    let releaseInternalHold;
+    const internalHeldP = new Promise((r) => { markInternalHeld = r; });
+    const internalReleaseP = new Promise((r) => { releaseInternalHold = r; });
+    let internalP = null;
+    let userEnteredPrepare = false;
+    const unregisterHooks = registerSessionRuntimeHooks({
+      chatEntry: ({ sessionId: entrySid, internal }) => {
+        if (entrySid !== sidBusy || !internal) return null;
+        return {
+          prompt: 'internal-hold',
+          recheck: () => ({ reject: { status: 409, body: { ok: false, code: 'UNIT_RELEASED' } } }),
+        };
+      },
+      prepareProcess: async (view) => {
+        if (view?.sessionId !== sidBusy) return null;
+        if (!userEnteredPrepare) {
+          // 续跑请求已通过入口 peekContinuationTicket 预检并走到冷启前准备阶段；此时并发拉起内部回合占住会话，制造冷启前 409 CHAT_SESSION_BUSY 竞态
+          userEnteredPrepare = true;
+          internalP = startInternalTurn(
+            { prompt: 'internal-hold', sessionId: sidBusy, cwd: ws, permissionMode: 'default' },
+            { kind: 'unit-busy-holder', headless: true },
+          );
+          await internalHeldP;
+          return null;
+        }
+        markInternalHeld();
+        await internalReleaseP;
+        return null;
+      },
+    });
+    try {
+      const rBusy = await fetch(`${base}/chat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: sidBusy,
+          cwd: ws,
+          permissionMode: 'auto',
+          autoContinueDenialId: 'd-busy',
+          appendSystemPrompt: 'SHOULD BE STRIPPED',
+        }),
+      });
+      assert.equal(userEnteredPrepare, true, '续跑请求应确实走过入口 peek 预检到达冷启前准备阶段');
+      assert.equal(rBusy.status, 409);
+      const bodyBusy = await rBusy.json();
+      assert.equal(bodyBusy.code, 'CHAT_SESSION_BUSY');
+      // 票据与一次性令牌均必须完好保留，供前端队列重试
+      assert.equal(peekContinuationTicket(sidBusy, 'd-busy').ok, true, '409 busy 后票据不得被提前核销');
+      assert.equal(getContinuationChainState(sidBusy).chainDepth, 0, '409 busy 不得递增 chainDepth');
+      assert.equal(
+        consumeOneTimeAutoAllow(sidBusy, 'Bash', { command: 'echo retry-ok' }).matched,
+        true,
+        '409 busy 不得吊销一次性精准放行令牌',
+      );
+    } finally {
+      releaseInternalHold();
+      if (internalP) await internalP.catch(() => {});
+      unregisterHooks();
+    }
+  } finally {
+    revokeAllAutoDenialState();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
 });

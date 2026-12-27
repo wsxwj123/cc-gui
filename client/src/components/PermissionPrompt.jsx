@@ -77,9 +77,21 @@ function renderInput(toolName, input) {
 // sdk.d.ts 声明为 string,但它直接来自 CLI 的 decision_reason,不排除对象形态;
 // 取不出可读文本就整行不显示,绝不渲染成 [object Object]。
 // r151a:自动审核连续拦下多次后,CLI 把这次调用交给宿主 —— 原因之前加一行中文说明(INTERFACE Y.3.4)。
-const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, 'g');
+const ESC_CHAR = String.fromCharCode(27);
+const BEL_CHAR = String.fromCharCode(7);
+const ANSI_OSC_RE = new RegExp(`${ESC_CHAR}\\][^${BEL_CHAR}${ESC_CHAR}]*(?:${BEL_CHAR}|${ESC_CHAR}\\\\)`, 'g');
+const ANSI_CSI_RE = new RegExp(`${ESC_CHAR}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
+const ANSI_OTHER_ESC_RE = new RegExp(`${ESC_CHAR}[@-Z\\\\-_]`, 'g');
+const INVISIBLE_CTRL_RE = new RegExp(
+  `[${String.fromCharCode(0)}-${String.fromCharCode(8)}${String.fromCharCode(11)}-${String.fromCharCode(31)}${String.fromCharCode(127)}-${String.fromCharCode(159)}]`,
+  'g',
+);
 function stripAnsiText(text) {
-  return String(text || '').replace(ANSI_ESCAPE_RE, '');
+  return String(text || '')
+    .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_OTHER_ESC_RE, '')
+    .replace(INVISIBLE_CTRL_RE, '');
 }
 
 function DecisionReason({ reason }) {

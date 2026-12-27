@@ -195,6 +195,7 @@ export function steerBlockReason(list) {
   // r223:已交付队首的原因码就是它的交付状态(sending / withdrawing / reconcile / steering;steering 的说明沿用改动前
   // 「已并入、等待模型读到」那一句)。
   if (isDelivered(head)) return DELIVERY_BARRIER_STATES.has(head.delivery.state) || head.delivery.state === 'steering' ? head.delivery.state : 'none';
+  if (isAutoContinueItem(head)) return 'auto-continue';
   if (head?.steerState === 'claiming') return 'claiming';
   if (head?.steerState === 'bg-sending') return 'bg-sending'; // r196:正在自动发出
   if (head?.steerState === 'needs-review' || head?.attemptWasAmbiguous) return 'review';
