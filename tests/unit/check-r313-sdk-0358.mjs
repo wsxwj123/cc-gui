@@ -241,6 +241,37 @@ test('perm-shared & chat & permissions: 权限严格度全序、三态回执、�
   permissions.resolvePendingForSession('sid-perm-p', () => ({ decision: 'allow' }), { allowedProcIds: new Set(['proc-alive']) });
   const aliveRes = await pB;
   assert.equal(aliveRes.decision, 'allow');
+
+  // r313: 多槽位场景下单槽退出(dropPendingForSlot)仅清自身 procId 与无主卡,绝不误杀同会话仍存活槽位的挂起卡
+  const sidMulti = 'sid-multi-slot-exit';
+  const deadSlot = { runId: 'sdk-dead', sessionId: sidMulti, pumpEnded: true, exitCode: 0 };
+  const aliveSlot = { runId: 'sdk-alive', sessionId: sidMulti, pumpEnded: false, exitCode: null };
+  const procsMulti = new Map([['sdk-dead', deadSlot], ['sdk-alive', aliveSlot]]);
+
+  const cardDead = permissions.requestPermission({ toolName: 'Write', toolInput: { file_path: '/tmp/dead.txt' }, sessionId: sidMulti, procId: 'sdk-dead' });
+  const cardAlive = permissions.requestPermission({ toolName: 'Write', toolInput: { file_path: '/tmp/alive.txt' }, sessionId: sidMulti, procId: 'sdk-alive' });
+  const cardUnowned = permissions.requestPermission({ toolName: 'Write', toolInput: { file_path: '/tmp/unowned.txt' }, sessionId: sidMulti });
+
+  let aliveSettledEarly = false;
+  cardAlive.then(() => { aliveSettledEarly = true; });
+  assert.equal(chat.dropPendingForSlot(deadSlot, 'sdk-dead', { procs: procsMulti }), 1);
+  const deadCardRes = await cardDead;
+  const unownedCardRes = await cardUnowned;
+  assert.equal(deadCardRes.decision, 'deny');
+  assert.equal(deadCardRes.reason, 'CLI 进程已退出');
+  assert.equal(unownedCardRes.decision, 'deny');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(aliveSettledEarly, false, '同会话仍存活槽位的挂起权限卡不得被退出槽位误清');
+  assert.equal(permissions.pendingUserCardCount(sidMulti), 1, '存活槽位挂起卡应完好保留');
+
+  // 最后一个存活槽位退出时,其挂起卡应正常清除并归零
+  aliveSlot.pumpEnded = true;
+  aliveSlot.exitCode = 0;
+  assert.equal(chat.dropPendingForSlot(aliveSlot, 'sdk-alive', { procs: procsMulti }), 1);
+  const aliveCardRes = await cardAlive;
+  assert.equal(aliveCardRes.decision, 'deny');
+  assert.equal(aliveCardRes.reason, 'CLI 进程已退出');
+  assert.equal(permissions.pendingUserCardCount(sidMulti), 0);
 });
 
 test('mcp.js: assertSafeName 防注入、buildAddJsonConfig 与 redactSecretValues 脱敏', () => {

@@ -117,7 +117,7 @@ export function userDialogResultFrom(payload = {}) {
 }
 
 /** MCP elicitation(SDK onElicitation)。只有外部 stdio/http server 会发,进程内 SDK server 不支持。 */
-export function requestElicitation({ serverName, message, requestedSchema, title, displayName, description, sessionId, cwd, signal }) {
+export function requestElicitation({ serverName, message, requestedSchema, title, displayName, description, sessionId, cwd, procId, signal }) {
   return requestCard({
     kind: 'elicitation',
     serverName: serverName || 'MCP',
@@ -126,18 +126,20 @@ export function requestElicitation({ serverName, message, requestedSchema, title
     ...(title ? { title } : {}),
     ...(displayName ? { displayName } : {}),
     ...(description ? { description } : {}),
+    ...(procId ? { procId } : {}),
     sessionId: sessionId || null,
     cwd: cwd || null,
   }, { signal, translate: elicitationResultFrom });
 }
 
 /** CLI request_user_dialog(SDK onUserDialog)。当前只声明 refusal_fallback_prompt 一种。 */
-export function requestUserDialog({ dialogKind, payload, toolUseID, sessionId, cwd, signal }) {
+export function requestUserDialog({ dialogKind, payload, toolUseID, sessionId, cwd, procId, signal }) {
   return requestCard({
     kind: 'dialog',
     dialogKind: String(dialogKind || ''),
     payload: (payload && typeof payload === 'object') ? payload : {},
     ...(toolUseID ? { toolUseID } : {}),
+    ...(procId ? { procId } : {}),
     sessionId: sessionId || null,
     cwd: cwd || null,
   }, { signal, translate: userDialogResultFrom });
@@ -407,13 +409,13 @@ export function dropPendingForProc(procId, reason = '进程已中止') {
   return dropped;
 }
 
-export function dropPendingForSession(sessionId) {
+export function dropPendingForSession(sessionId, { onlyUnowned = false, reason = 'CLI 进程已退出' } = {}) {
   for (const [id, slot] of pending.entries()) {
-    if (slot.request.sessionId === sessionId) {
-      pending.delete(id);
-      if (settle(slot, { decision: 'deny', reason: 'CLI 进程已退出' })) {
-        broadcast({ type: 'permission:resolved', id, decision: 'deny' });
-      }
+    if (slot.request.sessionId !== sessionId) continue;
+    if (onlyUnowned && slot.request.procId) continue;
+    pending.delete(id);
+    if (settle(slot, { decision: 'deny', reason })) {
+      broadcast({ type: 'permission:resolved', id, decision: 'deny' });
     }
   }
 }

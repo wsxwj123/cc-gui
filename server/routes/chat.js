@@ -1461,6 +1461,32 @@ export function registerLedgerSlot(procId, slot) {
   });
 }
 
+// r313:单槽位退出/停止时精准清理本槽挂起权限卡;同一 sessionId 下仍有其他存活槽位时,
+// 只清本槽 procId 与无主卡(procId 缺失),绝不误杀其他存活槽位仍在等待用户的挂起卡。
+export function dropPendingForSlot(slot, procId, { procs = activeProcesses, reason = 'CLI 进程已退出' } = {}) {
+  const pid = procId || slot?.runId || null;
+  let dropped = 0;
+  if (pid) {
+    try { dropped += dropPendingForProc(pid, reason); } catch {}
+  }
+  const sessionId = slot?.sessionId;
+  if (!sessionId) return dropped;
+  let hasOtherLive = false;
+  if (procs && typeof procs[Symbol.iterator] === 'function') {
+    for (const [otherPid, other] of procs) {
+      if (!other || other === slot || (pid && otherPid === pid)) continue;
+      if (other.sessionId === sessionId && !other.pumpEnded && other.exitCode === null) {
+        hasOtherLive = true;
+        break;
+      }
+    }
+  }
+  try {
+    dropPendingForSession(sessionId, { onlyUnowned: hasOtherLive, reason });
+  } catch {}
+  return dropped;
+}
+
 // 消息泵结束(result 后 generator 自然结束 / 出错 / 中断)收尾一次。
 function finishSlot(slot, procId) {
   if (slot.pumpEnded) return;
@@ -1483,7 +1509,7 @@ function finishSlot(slot, procId) {
   slot.finishedAt = Date.now();
   try { slot.nulWatcher?.close(); } catch {}
   sweepWinNulFiles(slot.cwd);
-  if (slot.sessionId) { try { dropPendingForSession(slot.sessionId); } catch {} }
+  try { dropPendingForSlot(slot, procId, { reason: 'CLI 进程已退出' }); } catch {}
   // closePersistentForSession 的等待方:进程收尾完成,可以安全读写 jsonl 了。
   if (slot.closeWaiters?.length) {
     const ws = slot.closeWaiters;
@@ -4296,7 +4322,7 @@ async function handleChatPost(req, res) {
       slot.headless === true
         ? Promise.resolve({ action: 'cancel' })
         : requestElicitation({
-          ...request, sessionId: slot.sessionId, cwd: slot.cwd, signal: opts.signal,
+          ...request, sessionId: slot.sessionId, cwd: slot.cwd, procId: slot.runId, signal: opts.signal,
         })
     ),
     // CLI 要宿主渲染阻塞对话框。onUserDialog 与 supportedDialogKinds 必须成对给:
@@ -4306,7 +4332,7 @@ async function handleChatPost(req, res) {
       slot.headless === true
         ? Promise.resolve({ behavior: 'cancelled' })
         : request?.dialogKind === 'refusal_fallback_prompt'
-          ? requestUserDialog({ ...request, sessionId: slot.sessionId, cwd: slot.cwd, signal: opts.signal })
+          ? requestUserDialog({ ...request, sessionId: slot.sessionId, cwd: slot.cwd, procId: slot.runId, signal: opts.signal })
           // 协议要求:认不出的 kind 必须回 cancelled,CLI 据此走该对话框的默认行为。
           : Promise.resolve({ behavior: 'cancelled' })
     ),
@@ -6747,7 +6773,8 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
   // 完全不碰 → 会话停了卡片却残留在最前方(用户实报)。dropPendingForSession 会 settle 那些
   // Promise(deny,防 CLI 永久挂死)+ 按 sessionId 广播 permission:resolved,前端经现成 WS 路径
   // 自动清掉【该会话】的卡片,天然分屏隔离。hard 与选择性两条路径都要清,故置于分支之前。
-  if (slot.sessionId) { try { dropPendingForSession(slot.sessionId); } catch {} }
+  // r313:按 procId 精准清理,避免同 sessionId 下多槽位时误杀存活槽位卡。
+  try { dropPendingForSlot(slot, pid, { reason: 'CLI 进程已退出' }); } catch {}
 
   if (hard) {
     // ===== hard 路径:全杀(删会话/编辑重发/进程管理),与旧 A 版行为一致。 =====
