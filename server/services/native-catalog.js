@@ -534,13 +534,47 @@ export function createNativeCatalog(overrides = {}) {
     setTimeout(tick, 200).unref?.();
   }
 
+  const PROBE_SETTINGS_MAX_FILES = 16;
+  const PROBE_SETTINGS_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  const PROBE_SETTINGS_FILE_RE = /^catalog-settings-[0-9a-f]+\.json$/;
+
+  /** r313:轻量有界裁剪同目录过期(>24h)或超量(>16)的 catalog-settings-*.json,静默容错不影响主链路。 */
+  async function pruneOldProbeSettingsFiles(dir, keepName) {
+    try {
+      const names = (await fsp.readdir(dir)).filter((n) => PROBE_SETTINGS_FILE_RE.test(n) && n !== keepName);
+      if (!names.length) return;
+      const nowMs = d.now();
+      const entries = [];
+      for (const n of names) {
+        const full = path.join(dir, n);
+        try {
+          const st = await fsp.stat(full);
+          if (nowMs - st.mtimeMs > PROBE_SETTINGS_MAX_AGE_MS) {
+            await fsp.unlink(full).catch(() => {});
+          } else {
+            entries.push({ full, mtimeMs: st.mtimeMs });
+          }
+        } catch { /* 已被清理或不可访问:忽略 */ }
+      }
+      const maxRemaining = Math.max(0, PROBE_SETTINGS_MAX_FILES - 1);
+      if (entries.length > maxRemaining) {
+        entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        const dropCount = entries.length - maxRemaining;
+        for (let i = 0; i < dropCount; i += 1) {
+          await fsp.unlink(entries[i].full).catch(() => {});
+        }
+      }
+    } catch { /* 静默容错 */ }
+  }
+
   /** r313:低版本外置 CLI(<2.1.327)回退优先写自有空目录 0600 原子路径文件(避免内联 JSON 进 argv 与废弃警告)。 */
   async function writeProbeSettingsFile(settings) {
     const text = JSON.stringify(settings);
     const hash = createHash('sha1').update(text).digest('hex').slice(0, 12);
     let dir;
     try { dir = d.neutralDir(); } catch { return null; }
-    const file = path.join(dir, `catalog-settings-${hash}.json`);
+    const baseName = `catalog-settings-${hash}.json`;
+    const file = path.join(dir, baseName);
     try {
       const existing = await fsp.readFile(file, 'utf8');
       if (existing === text) {
@@ -553,6 +587,7 @@ export function createNativeCatalog(overrides = {}) {
       await fsp.writeFile(tmp, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
       await fsp.chmod(tmp, 0o600).catch(() => {});
       await fsp.rename(tmp, file);
+      void pruneOldProbeSettingsFiles(dir, baseName);
       return file;
     } catch (e) {
       if (e?.code !== 'EEXIST') await fsp.unlink(tmp).catch(() => {});
@@ -568,18 +603,17 @@ export function createNativeCatalog(overrides = {}) {
     let ver = null;
     try {
       const left = deadline - d.now();
+      const versionBudget = d.platform === 'win32' ? 6500 : 2500;
       if (left > 0) {
-        const v = await raceTimeout(Promise.resolve().then(() => d.getCliVersion(cli)), Math.min(left, 2500));
+        const v = await raceTimeout(Promise.resolve().then(() => d.getCliVersion(cli)), Math.min(left, versionBudget));
         if (v !== TIMEOUT && Array.isArray(v)) ver = v;
       }
     } catch { ver = null; }
     if (ver && resolveDeliveryModes(ver).settingsDelivery === 'initialize') {
       return { settingsOpt: { ...settings }, settingsDelivery: 'initialize', requireSettingsApplied: true };
     }
-    if (ver) {
-      const file = await writeProbeSettingsFile(settings).catch(() => null);
-      if (file) return { settingsOpt: file, settingsDelivery: undefined, requireSettingsApplied: false };
-    }
+    const file = await writeProbeSettingsFile(settings).catch(() => null);
+    if (file) return { settingsOpt: file, settingsDelivery: undefined, requireSettingsApplied: false };
     return { settingsOpt: { ...settings }, settingsDelivery: 'argv', requireSettingsApplied: false };
   }
 

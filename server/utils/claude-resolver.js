@@ -10,9 +10,9 @@
 // 解析顺序:PATH(which/where)→ login shell(非 Win)→ npm 全局 prefix → 固定候选
 // (原生安装/homebrew/npm 自定义 prefix/volta/pnpm/yarn/nvm/fnm/scoop 等)。
 // 命中即缓存(按 mtime + 存在性失效);未命中短 TTL 负缓存,装好后无需重启即可生效。
-import { execFileSync, execFile } from 'child_process';
+import { execFileSync, execFile, spawn } from 'child_process';
 import { promisify } from 'util';
-import { winCmdSpawnSpec } from './win-cmd.js';
+import { winCmdSpawnSpec, taskkillExePath } from './win-cmd.js';
 import { ownEmptyDir } from './own-empty-dir.js';
 const execFileP = promisify(execFile);
 // 同 safeExec 但**异步**(不阻塞事件循环)。非零退出也救回已捕获的 stdout(同 safeExecStdout)。
@@ -26,7 +26,7 @@ async function safeExecAsync(file, args, timeout = 5000, extra = {}) {
 }
 import { existsSync, statSync, readdirSync, readFileSync, writeFileSync, mkdirSync, realpathSync, openSync, readSync, closeSync, promises as fsp } from 'fs';
 import { homedir } from 'os';
-import { join, dirname } from 'path';
+import { join, dirname, win32 as winPath, posix as posixPath } from 'path';
 import { createRequire } from 'module';
 
 const isWin = process.platform === 'win32';
@@ -688,7 +688,8 @@ export function versionAtLeast(ver, min) {
   return true;
 }
 
-const BINARY_PROBE_TIMEOUT_MS = 2000;
+const BINARY_PROBE_TIMEOUT_MS = isWin ? 6000 : 2000;
+const BINARY_PROBE_MAX_BYTES = 1024 * 1024;
 const ADD_JSON_STDIN_RE = /\bor\s+-\s+to\s+read\b|read it from stdin/i;
 
 /**
@@ -775,23 +776,105 @@ export function createBinaryProbeCache({
   };
 }
 
+function killProbeChildTree(child) {
+  if (!child || child.pid == null) return null;
+  if (isWin) {
+    try {
+      const killer = spawn(taskkillExePath(), ['/pid', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => { try { child.kill(); } catch {} });
+    } catch {
+      try { child.kill(); } catch {}
+    }
+    return null;
+  }
+  try { child.kill('SIGTERM'); } catch {}
+  const hardKillTimer = setTimeout(() => {
+    try { child.kill('SIGKILL'); } catch {}
+  }, 300);
+  hardKillTimer.unref?.();
+  return hardKillTimer;
+}
+
 async function execBinaryProbe(binPath, args, timeout = BINARY_PROBE_TIMEOUT_MS) {
   const spec = claudeExecSpec(binPath, args);
   let cwd;
   try { cwd = ownEmptyDir(); } catch { return { ok: false, stdout: '' }; }
-  try {
-    const { stdout } = await execFileP(spec.file, spec.args, {
-      encoding: 'utf8',
-      timeout,
-      windowsHide: true,
-      maxBuffer: 1024 * 1024,
-      cwd,
-      ...spec.opts,
+  return new Promise((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let overflowed = false;
+    let outBytes = 0;
+    let errBytes = 0;
+    let hardKillTimer = null;
+    const chunks = [];
+    let child;
+    try {
+      child = spawn(spec.file, spec.args, {
+        cwd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        ...spec.opts,
+      });
+    } catch {
+      resolve({ ok: false, stdout: '' });
+      return;
+    }
+
+    const finish = (ok, stdout = '') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (hardKillTimer) clearTimeout(hardKillTimer);
+      resolve({ ok, stdout });
+    };
+
+    const abortChild = () => {
+      if (!hardKillTimer) hardKillTimer = killProbeChildTree(child);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      abortChild();
+      finish(false, '');
+    }, timeout);
+    timer.unref?.();
+
+    child.stdout?.on('data', (chunk) => {
+      if (settled || overflowed) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      outBytes += buf.length;
+      if (outBytes > BINARY_PROBE_MAX_BYTES) {
+        overflowed = true;
+        abortChild();
+        finish(false, '');
+        return;
+      }
+      chunks.push(buf);
     });
-    return { ok: true, stdout: String(stdout || '') };
-  } catch {
-    return { ok: false, stdout: '' };
-  }
+
+    child.stderr?.on('data', (chunk) => {
+      if (settled || overflowed) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      errBytes += buf.length;
+      if (errBytes > BINARY_PROBE_MAX_BYTES) {
+        overflowed = true;
+        abortChild();
+        finish(false, '');
+      }
+    });
+
+    child.on('error', () => finish(false, ''));
+    child.on('close', (code) => {
+      if (timedOut || overflowed || code !== 0) {
+        finish(false, '');
+        return;
+      }
+      finish(true, Buffer.concat(chunks).toString('utf8'));
+    });
+  });
 }
 
 const _versionProbeCache = createBinaryProbeCache({
@@ -827,13 +910,37 @@ function readBundledSdkCliVersion() {
   return _bundledCliVersionCache;
 }
 
+function normalizeCliComparePath(p, platform = process.platform) {
+  if (typeof p !== 'string' || !p) return '';
+  if (platform === 'win32') {
+    const r = winPath.resolve(p.replace(/\//g, '\\'));
+    const root = winPath.parse(r).root;
+    return (r.length > root.length ? r.replace(/\\+$/, '') : r).toLowerCase();
+  }
+  try {
+    return posixPath.resolve(realpathSync(p));
+  } catch {
+    return posixPath.resolve(p);
+  }
+}
+
+function isSameCliPath(a, b, platform = process.platform) {
+  const na = normalizeCliComparePath(a, platform);
+  const nb = normalizeCliComparePath(b, platform);
+  return Boolean(na && nb && na === nb);
+}
+
 /**
  * 查询 SDK 实际驱动的 CLI 版本三元组：
- * - claudePath 为空 → 读并缓存 @anthropic-ai/claude-agent-sdk/package.json 的 claudeCodeVersion；
- * - claudePath 非空 → 走统一二进制能力缓存执行 `--version`。
+ * - claudePath 为空或规范化后等于捆绑 SDK CLI 路径 → 直接读并缓存 SDK package.json 的 claudeCodeVersion；
+ * - 其他外置 claudePath → 走统一二进制能力缓存执行 `--version`。
  */
 export async function getSdkCliVersion(claudePath) {
   if (!claudePath) return readBundledSdkCliVersion();
+  const bundled = bundledSdkCliPath();
+  if (bundled && isSameCliPath(claudePath, bundled)) {
+    return readBundledSdkCliVersion();
+  }
   const res = await _versionProbeCache.get(claudePath);
   return res.ok ? res.value : null;
 }

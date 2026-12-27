@@ -4466,24 +4466,13 @@ async function handleChatPost(req, res) {
     if (init) init.then((r) => noteHookOnFailureSupport(claudePath, r), () => {});
     if (init) init.then((r) => { const v = parseCliVersion(r?.claude_code_version); if (v) slot.cliVersion = v; }, () => {});
     if (requireInitVerify) {
-      const verified = init
-        ? Promise.resolve(init).then((r) => {
-          if (requireSettingsApplied && r?.settings_applied !== true) {
-            throw new Error('命令行未确认加载会话安全设置层，已中止启动');
-          }
-          if (requireMcpApplied && r?.mcp_servers_applied !== true) {
-            throw new Error('命令行未确认加载受控 MCP 服务，已中止启动');
-          }
-          settleInitOk();
-          return r;
-        }, (e) => {
-          if (!(cliStartPhase && hookBlockOn() && HOOK_ON_FAILURE_REJECTED_RE.test(String(e?.message || '')))) {
-            settleInitErr(e);
-          }
-          throw e;
-        })
-        : Promise.reject(new Error('命令行未返回初始化握手确认，已中止启动'));
-      verified.catch((e) => { if (!init) settleInitErr(e); });
+      const verified = verifyInitHandshake(init, {
+        requireSettingsApplied,
+        requireMcpApplied,
+        shouldIgnoreError: (e) => cliStartPhase && hookBlockOn() && HOOK_ON_FAILURE_REJECTED_RE.test(String(e?.message || '')),
+        onOk: settleInitOk,
+        onErr: settleInitErr,
+      });
       if (activeGate) activeGate.setInit(verified);
     } else {
       if (activeGate) activeGate.setInit(init);
@@ -4719,7 +4708,7 @@ async function handleChatPost(req, res) {
         slot.closing = true;
         try { slot.abort?.abort(); } catch {}
         finalize();
-      } else if (!slot.idle || (slot.retryWaitUntil || 0) > now) {
+      } else if (!slot.pumpEnded && (!slot.idle || (slot.retryWaitUntil || 0) > now)) {
         armStall(); // 等待窗未到期或子代理仍在跑等条件不满足:继续观察下一窗,绝不静默失活
       }
     };
@@ -5137,6 +5126,7 @@ async function handleChatPost(req, res) {
     slot.turnRecord = null;
     if (messageUuid) abortHandoff(messageUuid);
     try { abort.abort(); } catch {}
+    try { slot.query?.close?.(); } catch {}
     try { input.close(); } catch {}
     activeProcesses.delete(procId);
     return res.status(500).json({
@@ -5465,6 +5455,40 @@ function abortUnswitchedSlot(slot) {
   if (slot.turnRecord) slot.turnRecord.stopRequested = true;
   try { slot.abort?.abort(); } catch {}
   try { slot.input?.close(); } catch {}
+}
+
+/**
+ * r313:链式校验 initialize 握手确认结果(settings_applied / mcp_servers_applied)。
+ * 任何校验抛错或 init reject(非 shouldIgnoreError 命中)均立即同步回调 onErr,
+ * 避免 Promise.then(onFulfilled, onRejected) 吞掉 onFulfilled 抛错并挂死至 15s 超时。
+ */
+export function verifyInitHandshake(init, {
+  requireSettingsApplied = false,
+  requireMcpApplied = false,
+  shouldIgnoreError = () => false,
+  onOk = () => {},
+  onErr = () => {},
+} = {}) {
+  const verified = init
+    ? Promise.resolve(init).then((r) => {
+      if (requireSettingsApplied && r?.settings_applied !== true) {
+        throw new Error('命令行未确认加载会话安全设置层，已中止启动');
+      }
+      if (requireMcpApplied && r?.mcp_servers_applied !== true) {
+        throw new Error('命令行未确认加载受控 MCP 服务，已中止启动');
+      }
+      onOk(r);
+      return r;
+    }).catch((e) => {
+      if (!shouldIgnoreError(e)) onErr(e);
+      throw e;
+    })
+    : Promise.reject(new Error('命令行未返回初始化握手确认，已中止启动')).catch((e) => {
+      onErr(e);
+      throw e;
+    });
+  verified.catch(() => {});
+  return verified;
 }
 
 /** r313:仅明确观测到 CLI 版本 >= 2.1.358 的槽位强制要求有效权限回执(旧 CLI 或未设版本的单测 mock 槽保持兼容回落)。 */

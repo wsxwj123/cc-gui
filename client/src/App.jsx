@@ -4766,7 +4766,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 服务端 slot.draftId 就是它,不是 draft-<hash>-<id> 那种客户端队列键)。停止时只在
   // pid 仍对得上时把它当身份发给 /stop,见 handleStop。
   const activeProcOwnerRef = useRef(null);
-  const streamLastSeqRef = useRef(null); // r313:仅在收到有限数字 seq 时推进(心跳帧无 seq 不污染游标)
   // 每次真正进入发送/reattach 起流前同步递增。旧 finally 的异步轮询只认自己的 token，
   // 不再等 /api/chat 返回 pid 才判断新回合是否已经开始。
   const streamTurnTokenRef = useRef(0);
@@ -7392,10 +7391,6 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // 容器的 data-run-id —— "这一格现在看的是哪次运行"。同值 setState 会被 React
           // 短路,不产生每帧重渲。
           if (typeof event.runId === 'string' && event.runId) setStreamRunId(event.runId);
-          // r313:仅在收到有限数字 seq 时单调推进续接游标;长 Hook 心跳帧不含 seq,绝不污染 lastSeq。
-          if (typeof event.seq === 'number' && Number.isFinite(event.seq)) {
-            streamLastSeqRef.current = Math.max(streamLastSeqRef.current ?? -1, event.seq);
-          }
 
           // r68:服务端明说 earlyLines 缓冲溢出丢过尾部(MAX_EARLY_LINES,离开极久时)⇒
           // 这次重放不完整。种回的正文会中段缺一块而客户端毫不知情 —— "悄悄丢字"比"空窗"

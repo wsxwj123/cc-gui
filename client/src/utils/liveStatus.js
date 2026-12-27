@@ -208,6 +208,7 @@ function cleanShortStatusName(value, maxLen = 32) {
 function formatLocalResetTime(resetMs, nowMs) {
   const target = new Date(resetMs);
   const now = new Date(nowMs);
+  if (!Number.isFinite(target.getTime()) || !Number.isFinite(now.getTime())) return null;
   const pad = (n) => String(n).padStart(2, '0');
   const hhmm = `${pad(target.getHours())}:${pad(target.getMinutes())}`;
   const sameDay = target.getFullYear() === now.getFullYear()
@@ -253,6 +254,9 @@ export function formatApiRetryStatus(event, nowMs = Date.now()) {
       return { text: `已达${typeText}用量限额，即将自动重试${attemptPart}…`, kind: 'api_retry' };
     }
     const resetStr = formatLocalResetTime(resetMs, nowMs);
+    if (!resetStr) {
+      return { text: `已达${typeText}用量限额，即将自动重试${attemptPart}…`, kind: 'api_retry' };
+    }
     return { text: `已达${typeText}用量限额，预计 ${resetStr} 重置后自动重试${attemptPart}…`, kind: 'api_retry' };
   }
 

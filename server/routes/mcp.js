@@ -10,7 +10,7 @@ import { ownEmptyDir } from '../services/launch-gate.js';
 import { syncMcpToAgents } from './agents.js';
 import { assertPublicBaseURL } from './settings.js';
 import { claudeCommand, winLivePathDirsAsync, resolveClaude, cliSupportsAddJsonStdin } from '../utils/claude-resolver.js';
-import { winCmdSpawnSpec } from '../utils/win-cmd.js';
+import { winCmdSpawnSpec, taskkillExePath } from '../utils/win-cmd.js';
 import { detectUv, detectLocalProxy, probeTcp, isLoopbackProxyHost } from './version-check.js';
 import { searchRegistry, browseRegistry } from '../services/mcp-registry.js';
 import { assertWritable, isConfigGuardError, sendConfigGuardError } from '../utils/guarded-json.js';
@@ -426,7 +426,7 @@ async function runClaude(args, {
       timedOut = true;
       if (child?.pid != null) {
         try {
-          if (isWin) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+          if (isWin) spawn(taskkillExePath(), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
           else process.kill(-child.pid, 'SIGKILL');
         } catch { try { child.kill('SIGKILL'); } catch {} }
       }
@@ -1107,7 +1107,7 @@ router.put('/mcp/:name/enable', async (req, res) => {
     const { name } = req.params;
     assertSafeName(name);
     const disabled = await readDisabled();
-    const config = disabled[name];
+    const config = Object.prototype.hasOwnProperty.call(disabled, name) ? disabled[name] : null;
     if (!config) return res.status(404).json({ error: 'Server not found in disabled list' });
 
     const scope = (config.scope === undefined || config.scope === null || config.scope === '')

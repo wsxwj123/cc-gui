@@ -29,7 +29,7 @@ const subUsage = await import('../../server/routes/subscription-usage.js');
 const liveStatus = await import('../../client/src/utils/liveStatus.js');
 
 test.after(() => {
-  fs.rmSync(ROOT, { recursive: true, force: true });
+  fs.rmSync(ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 test('claude-resolver: 版本解析、投递模式门控与捆绑 SDK 版本读取', async () => {
@@ -46,6 +46,58 @@ test('claude-resolver: 版本解析、投递模式门控与捆绑 SDK 版本读�
 
   const bundled = await resolver.getSdkCliVersion(null);
   assert.deepEqual(bundled, [2, 1, 358], '捆绑 CLI 版本应从 SDK package.json 读取为 2.1.358');
+  const bundledPath = resolver.bundledSdkCliPath();
+  if (bundledPath) {
+    assert.deepEqual(await resolver.getSdkCliVersion(bundledPath), [2, 1, 358], '显式传入捆绑 CLI 路径应短路复用捆绑版本号');
+  }
+});
+
+test('chat.js: verifyInitHandshake 链式校验失败立即触发 onErr 且不挂死', async () => {
+  // 1) CLI resolve { settings_applied: false } 后永不退出，应 <500ms 触发 onErr 且保留精确安全文案
+  const t0 = Date.now();
+  let err1 = null;
+  let ok1 = false;
+  const errPromise1 = new Promise((resolve) => {
+    chat.verifyInitHandshake(Promise.resolve({ settings_applied: false }), {
+      requireSettingsApplied: true,
+      onOk: () => { ok1 = true; },
+      onErr: (e) => { err1 = e; resolve(e); },
+    });
+  });
+  await errPromise1;
+  assert.equal(ok1, false);
+  assert.ok(Date.now() - t0 < 500, 'settings_applied=false 必须立即失败收口，不得等待 15s 超时');
+  assert.match(String(err1?.message || ''), /会话安全设置层/);
+
+  // 2) settings_applied=true 但 mcp_servers_applied=false 立即触发 onErr
+  let err2 = null;
+  await new Promise((resolve) => {
+    chat.verifyInitHandshake(Promise.resolve({ settings_applied: true, mcp_servers_applied: false }), {
+      requireSettingsApplied: true,
+      requireMcpApplied: true,
+      onErr: (e) => { err2 = e; resolve(e); },
+    });
+  });
+  assert.match(String(err2?.message || ''), /受控 MCP 服务/);
+
+  // 3) shouldIgnoreError 命中时不触发 onErr；非忽略 reject 立即触发 onErr
+  let ignoredErrCalled = false;
+  const vIgnored = chat.verifyInitHandshake(Promise.reject(new Error('retryable onFailure')), {
+    requireSettingsApplied: true,
+    shouldIgnoreError: (e) => /retryable/.test(String(e?.message || '')),
+    onErr: () => { ignoredErrCalled = true; },
+  });
+  await assert.rejects(vIgnored, /retryable/);
+  assert.equal(ignoredErrCalled, false);
+
+  let okAll = false;
+  const vOk = chat.verifyInitHandshake(Promise.resolve({ settings_applied: true, mcp_servers_applied: true }), {
+    requireSettingsApplied: true,
+    requireMcpApplied: true,
+    onOk: () => { okAll = true; },
+  });
+  await vOk;
+  assert.equal(okAll, true);
 });
 
 test('claude-resolver: createBinaryProbeCache 覆盖软链 stat、TTL、in-flight 去重与 LRU 上限', async () => {
@@ -359,6 +411,12 @@ test('chat.js + liveStatus.js: 心跳隔离、api_retry 看门狗保护与等待
 
   const s4 = liveStatus.formatApiRetryStatus({ error_status: 429, retry_delay_ms: 4200, attempt: 2, max_retries: 5 }, baseNow);
   assert.equal(s4.text, 'API 请求失败(HTTP 429),5s 后自动重试 第 2/5 次…');
+
+  // 超大有限 resets_at（导致 Date 越界 Invalid Date）不得渲染 NaN，应安全降级
+  const s5 = liveStatus.formatApiRetryStatus({ attempt: 1, max_retries: 3, usage_limit: { rate_limit_type: 'five_hour', resets_at: 1e16 } }, baseNow);
+  assert.equal(s5.kind, 'api_retry');
+  assert.equal(s5.text.includes('NaN'), false, `超大 resets_at 不得渲染 NaN: ${s5.text}`);
+  assert.equal(s5.text, '已达5 小时用量限额，即将自动重试（第 1/3 次）…');
 });
 
 test('subscription-usage.js: percentPrecise 精确解析、边界钳位与旧 stale 缓存补齐', () => {
