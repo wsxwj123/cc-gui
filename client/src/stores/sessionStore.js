@@ -8,7 +8,12 @@ import { newDeliveryUuid, deliveryUuids, requestDeliver, requestSteer, requestWi
 import { isValidContextResponse, shouldReplaceContextCache } from '../utils/contextCache.js';
 import { reducePinned, initialExpandedProjects, toggleExpanded, mergeSessionList, mergeHiddenOrder, DEFAULT_SIDEBAR_FILTERS } from '../utils/projectPanel.js';
 import { mergeProviderLists } from '../utils/providerList.js';
-import { appendAgentModel, isRealModelName, agentStreamMark } from '../utils/agentView.js';
+import {
+  appendAgentModel, isRealModelName, agentStreamMark,
+  CONTROLLED_PROMPT_MAX_CHARS, sanitizeUserFollowupText, subagentDraftKey,
+  collectFollowupDeadlockRollbacks,
+} from '../utils/agentView.js';
+import { invalidateWorkflowSnapshotCache } from '../utils/workflowView.js';
 import { fetchProviderList } from '../utils/providerListFetch.js';
 import { attachmentMetaForPersistence, attachmentSidecarNotice, draftSidecarBindingsForSessions, recoverAttachmentSidecarBindings, writeDraftAttachmentsMirror, readDraftAttachmentsMirror, moveDraftAttachmentsMirror, findMissingUploads, newDraftAttachmentId } from '../utils/attachments.js';
 import { rotatedPaneGenerations } from '../utils/sessionFlowIdentity.js';
@@ -1025,6 +1030,103 @@ export async function requestMoveToBackground(sessionId, toolUseId = null) {
   };
 }
 
+// r317:store 层按 pid 去重挂载 SSE 流、回合结算代数守卫与复开子代理别名表。
+const attachedTurnPids = new Set();
+const lastSettledTurnEpoch = new Map(); // pid -> number (进程退出断流推至 Infinity)
+const sendAliasToOrigToolUse = new Map(); // SendMessage tool_use_id -> orig Agent tool_use_id
+const resumingRunBindings = new Map(); // runId -> { pid, sid }
+
+export function registerSendAlias(sendToolUseId, origToolUseId) {
+  if (!sendToolUseId || !origToolUseId) return;
+  sendAliasToOrigToolUse.set(String(sendToolUseId), String(origToolUseId));
+}
+
+export function resolveSendAlias(toolUseId) {
+  if (!toolUseId) return null;
+  return sendAliasToOrigToolUse.get(String(toolUseId)) || null;
+}
+
+export function clearSendAliasesForOrig(origToolUseId) {
+  if (!origToolUseId) return;
+  const target = String(origToolUseId);
+  for (const [k, v] of [...sendAliasToOrigToolUse.entries()]) {
+    if (v === target) sendAliasToOrigToolUse.delete(k);
+  }
+}
+
+export function markTurnStreamAttached(pid) {
+  if (!pid) return;
+  attachedTurnPids.add(String(pid));
+}
+
+export function markTurnStreamDetached(pid, { procEnded = false } = {}) {
+  if (!pid) return;
+  const key = String(pid);
+  attachedTurnPids.delete(key);
+  if (procEnded) lastSettledTurnEpoch.set(key, Infinity);
+}
+
+export function isTurnStreamAttached(pid) {
+  return !!pid && attachedTurnPids.has(String(pid));
+}
+
+export function getLastSettledTurnEpoch(pid) {
+  if (!pid) return 0;
+  return lastSettledTurnEpoch.get(String(pid)) || 0;
+}
+
+export function recordSettledTurnEpoch(pid, turnEpoch, { streamClosed = false } = {}) {
+  if (!pid) return 0;
+  const key = String(pid);
+  const prev = lastSettledTurnEpoch.get(key) || 0;
+  const next = streamClosed
+    ? Math.max(prev, Number.isFinite(turnEpoch) ? turnEpoch : prev, Infinity)
+    : (Number.isFinite(turnEpoch) ? Math.max(prev, turnEpoch) : prev);
+  lastSettledTurnEpoch.set(key, next);
+  return next;
+}
+
+export function resetTurnTrackingForTest() {
+  attachedTurnPids.clear();
+  lastSettledTurnEpoch.clear();
+  sendAliasToOrigToolUse.clear();
+  resumingRunBindings.clear();
+}
+
+async function consumeBackgroundTurnStream(pid, turnEpoch, getState) {
+  const key = String(pid);
+  try {
+    const res = await fetch(`/api/chat/${encodeURIComponent(key)}/stream`);
+    if (!res.ok || !res.body) return;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) >= 0) {
+        const raw = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        for (const line of raw.split(/\r?\n/)) {
+          if (!line.startsWith('data: ')) continue;
+          let ev;
+          try { ev = JSON.parse(line.slice(6)); } catch { continue; }
+          if (ev?.type === 'result' && !ev.parent_tool_use_id) {
+            getState().settleTurnEpoch(key, turnEpoch, { streamClosed: false });
+          } else if (ev?.type === 'done') {
+            getState().settleTurnEpoch(key, turnEpoch, { streamClosed: true });
+          }
+        }
+      }
+    }
+  } catch { /* ignore */ } finally {
+    markTurnStreamDetached(key, { procEnded: true });
+    getState().settleTurnEpoch(key, turnEpoch, { streamClosed: true });
+  }
+}
+
 export const useStore = create((set, get) => ({
   // Data
   projects: [],
@@ -1294,6 +1396,10 @@ export const useStore = create((set, get) => ({
   // App.jsx reader populates this; AgentMonitorPanel + TaskCard render it.
   activeAgents: {},
   viewingAgentByTab: {},  // #9/AZ6:per-tab 在主区打开的子代理 id(分屏隔离,原全局单值会让 A 的子代理占用 B 窗格)
+  // r317:工作流续跑联动禁用表 { [runId]: true }、工作流内单停防连点表 { [agentId]: true }、子代理独立草稿表 { [`${sid}:${agentId}`]: string }
+  resumingWorkflowRuns: {},
+  stoppingWfAgents: {},
+  subagentDrafts: {},
 
   // 直播补齐(2026-09-13):子代理【完成那一刻】服务端随事件推来的金额条目,键 = toolUseId
   // (与卡片、与历史 subUsage.agents[] 同一把键)。条目形状与历史那条逐字段相同,故消费端
@@ -2277,6 +2383,7 @@ export const useStore = create((set, get) => ({
   // again.
   closePane: (i) => {
     const cur = get();
+    const closingSid = cur.paneSessions?.[i]?.sessionId || null;
     if (cur.paneCount <= 1) {
       // Last pane: don't drop count to 0, just clear its session binding.
       const next = [...cur.paneSessions];
@@ -2296,6 +2403,7 @@ export const useStore = create((set, get) => ({
       writeLs('cgui-selected-session', null);
       writeLs('cgui-pane-sessions', next);
       get().reclaimOrphanClaimDrafts(); // ②旧 pane id 已被换掉,回收指向它的 claim 槽
+      if (closingSid) get().cleanupSessionEphemeralState(closingSid);
       return;
     }
     const sessions = [...cur.paneSessions];
@@ -2341,6 +2449,9 @@ export const useStore = create((set, get) => ({
       messages: msgs[0] || [],
     });
     get().reclaimOrphanClaimDrafts(); // ②被关 pane 的 id 已出列,回收指向它的 claim 槽
+    if (closingSid && !sessions.slice(0, newCount).some((p) => p?.sessionId === closingSid)) {
+      get().cleanupSessionEphemeralState(closingSid);
+    }
   },
   // Tab-index setter, clamped.
   setActiveTabIndex: (i) => {
@@ -2782,10 +2893,13 @@ export const useStore = create((set, get) => ({
   //      保留 taskManaged,真权威终态到达时 finalizeAgent(authoritative) 仍可覆盖为真实状态。
   //   2. 复用 stopSessionProcs 的 pid 解析(按 sessionId 扇出该会话全部 slot),POST stop-task
   //      {toolUseId, sessionId};只属主且会话匹配的 slot stopped:true,其余无害 no-op。
-  stopSingleTask: async (sessionId, toolUseId) => {
+  stopSingleTask: async (sessionId, toolUseId, { targetToolUseId = null, agentId = null } = {}) => {
     if (!toolUseId) return;
     const st = get();
     const ag = st.activeAgents[toolUseId];
+    // r317:分离前端 UI 状态键(toolUseId / origKey)与服务端任务定位键(复开后的 activeRunToolUseId 与刷新兜底 agentId)。
+    const reqToolUseId = targetToolUseId || ag?.activeRunToolUseId || toolUseId;
+    const reqAgentId = agentId || ag?.agentTaskId || ag?.taskId || null;
     const prevStatus = ag?.status;
     const didOptimistic = ag && !['done', 'error', 'stopped'].includes(prevStatus);
     // optimisticStop 显式标记「这条 stopped 是我们乐观写的」——权威 stopped 落到乐观 stopped 上
@@ -2799,7 +2913,12 @@ export const useStore = create((set, get) => ({
       // 服务端两条都认)。response.ok 不判定成败 —— 四档结果都可能是 409/200,判据在 body.code/stopped。
       const results = await Promise.allSettled(procs.map((a) => fetch(`/api/chat/${a.pid}/stop-task`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ parentSessionId: sessionId, parentPid: String(a.pid), toolUseId }),
+        body: JSON.stringify({
+          parentSessionId: sessionId,
+          parentPid: String(a.pid),
+          toolUseId: reqToolUseId,
+          ...(reqAgentId ? { agentId: reqAgentId } : {}),
+        }),
         signal: AbortSignal.timeout(25000),
       }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) }))));
       // S1:无一命中(所有属主 pid 都 stopped:false)= 该 task 已不在任何 slot 的 liveTasks。
@@ -2878,6 +2997,339 @@ export const useStore = create((set, get) => ({
         get().upsertAgent(toolUseId, { status: prevStatus || 'working', finishedAt: null, optimisticStop: false });
       }
       return { stopped: false, noOwner: false, procAlive: false, code: 'STOP_REQUEST_FAILED', error: '停止请求失败或超时，子代理可能仍在运行，请重试。' };
+    }
+  },
+  // r317:子代理独立草稿管理（键 `${parentSessionId}:${agentId}`，与主会话草稿完全隔离）。
+  setSubagentDraft: (parentSessionId, agentId, text) => {
+    const key = subagentDraftKey(parentSessionId, agentId);
+    if (!key) return;
+    const val = typeof text === 'string' ? text : '';
+    set((s) => {
+      if ((s.subagentDrafts?.[key] || '') === val) return s;
+      const next = { ...(s.subagentDrafts || {}) };
+      if (!val) delete next[key];
+      else next[key] = val;
+      return { subagentDrafts: next };
+    });
+  },
+  clearSubagentDraft: (parentSessionId, agentId) => {
+    const key = subagentDraftKey(parentSessionId, agentId);
+    if (!key) return;
+    set((s) => {
+      if (!s.subagentDrafts || !(key in s.subagentDrafts)) return s;
+      const next = { ...s.subagentDrafts };
+      delete next[key];
+      return { subagentDrafts: next };
+    });
+  },
+  clearSubagentFollowupError: (toolUseId) => {
+    if (!toolUseId) return;
+    const cur = get().activeAgents?.[toolUseId];
+    if (cur?.followupError) get().upsertAgent(toolUseId, { followupError: null });
+  },
+  // r317:会话关闭/删除时清理该会话绑定的临时草稿、续跑标记与别名映射。
+  cleanupSessionEphemeralState: (sessionId) => {
+    if (!sessionId) return;
+    const prefix = `${sessionId}:`;
+    set((s) => {
+      let draftsChanged = false;
+      const nextDrafts = { ...(s.subagentDrafts || {}) };
+      for (const k of Object.keys(nextDrafts)) {
+        if (k.startsWith(prefix)) { delete nextDrafts[k]; draftsChanged = true; }
+      }
+      let resumingChanged = false;
+      const nextResuming = { ...(s.resumingWorkflowRuns || {}) };
+      for (const [rid, info] of [...resumingRunBindings.entries()]) {
+        if (info?.sid === sessionId) {
+          resumingRunBindings.delete(rid);
+          if (rid in nextResuming) { delete nextResuming[rid]; resumingChanged = true; }
+        }
+      }
+      if (!draftsChanged && !resumingChanged) return s;
+      return {
+        ...(draftsChanged ? { subagentDrafts: nextDrafts } : {}),
+        ...(resumingChanged ? { resumingWorkflowRuns: nextResuming } : {}),
+      };
+    });
+    const agents = get().activeAgents || {};
+    for (const [origKey, a] of Object.entries(agents)) {
+      if (a?.sessionId === sessionId) {
+        clearSendAliasesForOrig(origKey);
+        if (a.followupPid) lastSettledTurnEpoch.delete(String(a.followupPid));
+      }
+    }
+  },
+  // r317:按 pid 去重协调挂载 SSE 流（有窗格则直接交由窗格接流，无窗格则后台轻量消费确保结算回滚不漏）。
+  ensureTurnStreamAttached: (sessionId, pid, turnEpoch = null) => {
+    if (!pid) return false;
+    const key = String(pid);
+    if (attachedTurnPids.has(key)) return false;
+    attachedTurnPids.add(key);
+    let claimed = false;
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      const detail = { sessionId, pid: key, turnEpoch, claimed: false };
+      window.dispatchEvent(new CustomEvent('cgui:attach-turn-stream', { detail }));
+      claimed = detail.claimed === true;
+    }
+    if (!claimed && typeof fetch === 'function') {
+      void consumeBackgroundTurnStream(key, turnEpoch, get);
+    }
+    return true;
+  },
+  // r317:主回合 result 或流结束时按 turnEpoch 结算并触发未唤醒子代理追问的防死锁回滚，同步释放同 pid 的续跑禁用态。
+  settleTurnEpoch: (pid, settledTurnEpoch = null, { streamClosed = false } = {}) => {
+    if (!pid) return [];
+    const key = String(pid);
+    recordSettledTurnEpoch(key, settledTurnEpoch, { streamClosed });
+    // 释放绑定到该 pid 的工作流续跑禁用态
+    const releaseRunIds = [];
+    for (const [rid, info] of [...resumingRunBindings.entries()]) {
+      if (String(info?.pid || '') === key) {
+        releaseRunIds.push(rid);
+        resumingRunBindings.delete(rid);
+      }
+    }
+    if (releaseRunIds.length) {
+      set((s) => {
+        const next = { ...(s.resumingWorkflowRuns || {}) };
+        let changed = false;
+        for (const rid of releaseRunIds) {
+          if (rid in next) { delete next[rid]; changed = true; }
+        }
+        return changed ? { resumingWorkflowRuns: next } : s;
+      });
+    }
+    // 查未唤醒的历史子代理追问并回滚防死锁
+    const rollbacks = collectFollowupDeadlockRollbacks({
+      activeAgents: get().activeAgents,
+      pid: key,
+      settledTurnEpoch,
+      streamClosed,
+    });
+    for (const rb of rollbacks) {
+      get().upsertAgent(rb.origKey, rb.patch);
+      if (rb.draftKey && rb.draftText) {
+        set((s) => ({
+          subagentDrafts: { ...(s.subagentDrafts || {}), [rb.draftKey]: rb.draftText },
+        }));
+      }
+    }
+    return rollbacks;
+  },
+  // r317:单停工作流内运行中指定子代理。
+  stopWorkflowAgent: async (sessionId, workflowToolUseId, agentId) => {
+    if (!sessionId || !workflowToolUseId || !agentId) {
+      return { ok: false, stopped: false, error: '缺少停止所需的标识参数' };
+    }
+    if (get().stoppingWfAgents?.[agentId]) {
+      return { ok: false, stopped: false, busy: true };
+    }
+    set((s) => ({ stoppingWfAgents: { ...(s.stoppingWfAgents || {}), [agentId]: true } }));
+    try {
+      const d = await fetch('/api/agents/active', { signal: AbortSignal.timeout(15000) }).then((r) => r.json());
+      const procs = (d.agents || []).filter((a) => a.kind === 'chat-process' && a.sessionId === sessionId && a.stoppable === true);
+      if (!procs.length) {
+        return { ok: false, stopped: false, code: 'AGENT_NOT_RUNNING', error: '对应运行进程已退出或父工作流已结束' };
+      }
+      const results = await Promise.allSettled(procs.map((a) => fetch(`/api/chat/${encodeURIComponent(a.pid)}/stop-workflow-agent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parentSessionId: sessionId, workflowToolUseId, agentId }),
+        signal: AbortSignal.timeout(25000),
+      }).then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) }))));
+
+      const bodies = results.filter((r) => r.status === 'fulfilled').map((r) => r.value || {});
+      const okHit = bodies.find((b) => b.body?.ok === true);
+      if (okHit) {
+        const finalStatus = okHit.body.status || (okHit.body.stopped ? 'skipped' : 'done');
+        const innerKey = `agent-${agentId}`;
+        if (get().activeAgents?.[innerKey]) {
+          get().upsertAgent(innerKey, {
+            status: finalStatus === 'done' ? 'done' : (finalStatus === 'error' ? 'error' : 'stopped'),
+            finishedAt: Date.now(),
+            terminalAuthoritative: true,
+          });
+        }
+        const wfAgent = get().activeAgents?.[workflowToolUseId];
+        if (Array.isArray(wfAgent?.wfProgress)) {
+          const nextProgress = wfAgent.wfProgress.map((row) => (
+            row?.type === 'workflow_agent' && row.agentId === agentId
+              ? (finalStatus === 'done'
+                ? { ...row, state: 'done', skipped: false }
+                : { ...row, state: finalStatus === 'skipped' ? 'error' : finalStatus, skipped: finalStatus === 'skipped' })
+              : row
+          ));
+          get().upsertAgent(workflowToolUseId, { wfProgress: nextProgress, wfProgressAt: Date.now() });
+        }
+        return { ok: true, stopped: okHit.body.stopped === true, status: finalStatus };
+      }
+      if (results.some((r) => r.status === 'rejected')) {
+        return { ok: false, stopped: false, code: 'STOP_REQUEST_FAILED', error: '停止请求失败或超时，助手可能仍在运行，请重试。' };
+      }
+      const fail = bodies.find((b) => b.body?.ok === false) || {};
+      const code = fail.body?.code || null;
+      const errMap = {
+        AGENT_STOP_TIMEOUT: '停止未被确认（15 秒内未见助手转入终态），它可能仍在运行，可稍后重试。',
+        AGENT_OWNER_MISMATCH: '该工作流不属于当前母会话，未发出停止。',
+        AGENT_NOT_RUNNING: '对应运行进程已退出或父工作流已结束。',
+        AGENT_STOP_FAILED: '底层停止指令执行失败，请重试。',
+      };
+      return { ok: false, stopped: false, code, error: errMap[code] || fail.body?.error || '停止工作流助手失败。' };
+    } catch {
+      return { ok: false, stopped: false, code: 'STOP_REQUEST_FAILED', error: '停止请求失败或超时，助手可能仍在运行，请重试。' };
+    } finally {
+      set((s) => {
+        const next = { ...(s.stoppingWfAgents || {}) };
+        delete next[agentId];
+        return { stoppingWfAgents: next };
+      });
+    }
+  },
+  // r317:触发工作流一键断点续跑（同 runId 全界面联动禁用防重复提交）。
+  resumeWorkflowRun: async ({ projectHash, sid, runId, cwd, model, permissionMode, effort, clientTurnId }) => {
+    if (!projectHash || !sid || !runId) {
+      return { ok: false, code: 'WORKFLOW_INVALID_INPUT', error: '缺少工作流断点续跑参数' };
+    }
+    if (get().resumingWorkflowRuns?.[runId]) {
+      return { ok: false, code: 'WORKFLOW_STILL_RUNNING', error: '该工作流正在发起断点续跑' };
+    }
+    set((s) => ({ resumingWorkflowRuns: { ...(s.resumingWorkflowRuns || {}), [runId]: true } }));
+    const releaseNow = () => {
+      resumingRunBindings.delete(runId);
+      set((s) => {
+        if (!s.resumingWorkflowRuns || !(runId in s.resumingWorkflowRuns)) return s;
+        const next = { ...s.resumingWorkflowRuns };
+        delete next[runId];
+        return { resumingWorkflowRuns: next };
+      });
+    };
+    try {
+      const r = await fetch('/api/workflow-run/resume', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectHash,
+          sid,
+          runId,
+          ...(cwd ? { cwd } : {}),
+          ...(model ? { model } : {}),
+          ...(permissionMode ? { permissionMode } : {}),
+          ...(effort ? { effort } : {}),
+          ...(clientTurnId ? { clientTurnId } : {}),
+        }),
+        signal: AbortSignal.timeout(30000),
+      });
+      const data = await r.json().catch(() => null);
+      if (!r.ok || !data?.ok) {
+        releaseNow();
+        return {
+          ok: false,
+          status: r.status,
+          code: data?.code || 'WORKFLOW_RESUME_FAILED',
+          reason: data?.reason || null,
+          error: data?.error || '发起工作流断点续跑失败',
+        };
+      }
+      invalidateWorkflowSnapshotCache(runId);
+      resumingRunBindings.set(runId, { pid: String(data.pid), sid });
+      if (getLastSettledTurnEpoch(data.pid) >= (data.turnEpoch || 1)) {
+        releaseNow();
+      } else {
+        get().ensureTurnStreamAttached(sid, data.pid, data.turnEpoch);
+      }
+      return { ok: true, ...data };
+    } catch {
+      releaseNow();
+      return { ok: false, code: 'WORKFLOW_RESUME_FAILED', error: '发起工作流断点续跑请求失败，请重试' };
+    }
+  },
+  // r317:向历史已结束普通子代理复开追问（请求前预置态 + 早到 SSE 不覆写 + turnEpoch 防死锁回滚）。
+  sendSubagentFollowup: async ({ parentSessionId, projectHash, toolUseId, agentId, text, cwd, model, permissionMode, effort, clientTurnId }) => {
+    const normalizedText = sanitizeUserFollowupText(text);
+    if (!parentSessionId || !projectHash || !toolUseId || !agentId || !normalizedText || normalizedText.length > CONTROLLED_PROMPT_MAX_CHARS) {
+      return { ok: false, code: 'SUBAGENT_INVALID_INPUT', error: '追问内容为空、超长或缺少必要参数' };
+    }
+    const prev = get().activeAgents?.[toolUseId];
+    const prevStatusBeforeFollowup = prev?.status || 'done';
+    const baseHistoryLen = Array.isArray(prev?.historyMessages) ? prev.historyMessages.length : 0;
+    const sentAt = Date.now();
+    get().upsertAgent(toolUseId, {
+      sessionId: parentSessionId,
+      status: 'working',
+      agentTaskId: agentId,
+      taskId: prev?.taskId || agentId,
+      prevStatusBeforeFollowup,
+      historyFinal: true,
+      terminalAuthoritative: false,
+      followupPending: true,
+      followupStarted: false,
+      followupError: null,
+      pendingFollowup: { text: normalizedText, sentAt, baseHistoryLen },
+    });
+
+    const rollbackImmediate = (errText) => {
+      get().upsertAgent(toolUseId, {
+        status: prevStatusBeforeFollowup,
+        terminalAuthoritative: true,
+        followupPending: false,
+        followupStarted: null,
+        followupPid: null,
+        followupTurnEpoch: null,
+        prevStatusBeforeFollowup: null,
+        pendingFollowup: null,
+        followupError: errText || '发送子代理追问失败',
+      });
+    };
+
+    try {
+      const r = await fetch('/api/subagents/followup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          parentSessionId,
+          projectHash,
+          toolUseId,
+          agentId,
+          text: normalizedText,
+          ...(cwd ? { cwd } : {}),
+          ...(model ? { model } : {}),
+          ...(permissionMode ? { permissionMode } : {}),
+          ...(effort ? { effort } : {}),
+          ...(clientTurnId ? { clientTurnId } : {}),
+        }),
+        signal: AbortSignal.timeout(30000),
+      });
+      const data = await r.json().catch(() => null);
+      if (!r.ok || !data?.ok) {
+        rollbackImmediate(data?.error || '发送子代理追问失败');
+        return {
+          ok: false,
+          status: r.status,
+          code: data?.code || 'SUBAGENT_FOLLOWUP_FAILED',
+          error: data?.error || '发送子代理追问失败',
+        };
+      }
+      // 成功：清空草稿，合并写入 followupPid/followupTurnEpoch，绝不覆写早到 SSE 已置 true 的 followupStarted！
+      get().clearSubagentDraft(parentSessionId, agentId);
+      const cur = get().activeAgents?.[toolUseId];
+      const alreadyStarted = cur?.followupStarted === true;
+      const turnEpoch = Number.isFinite(data.turnEpoch) ? data.turnEpoch : 1;
+      get().upsertAgent(toolUseId, {
+        followupPending: false,
+        followupStarted: alreadyStarted,
+        followupPid: String(data.pid),
+        followupTurnEpoch: turnEpoch,
+      });
+      // 常驻进程极快结束竞态守卫：若 result 已早于 HTTP 响应到达且仍未唤醒，当场触发回滚防死锁！
+      if (!alreadyStarted && getLastSettledTurnEpoch(data.pid) >= turnEpoch) {
+        get().settleTurnEpoch(data.pid, turnEpoch, { streamClosed: false });
+      } else {
+        get().ensureTurnStreamAttached(parentSessionId, data.pid, turnEpoch);
+      }
+      return { ok: true, ...data };
+    } catch {
+      rollbackImmediate('发送子代理追问请求失败，请重试');
+      return { ok: false, code: 'SUBAGENT_FOLLOWUP_FAILED', error: '发送子代理追问请求失败，请重试' };
     }
   },
   // #9/AZ6 子代理会话窗口:按 tab 记录在主区打开查看的子代理 id(null = 看正常会话)。

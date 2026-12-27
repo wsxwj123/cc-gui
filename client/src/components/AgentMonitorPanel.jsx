@@ -12,6 +12,8 @@ import {
 } from '../utils/agentView.js';
 import ErrorPlainText from './ErrorPlainText.jsx';
 import { usePanelScope } from './PanelScopeContext.jsx';
+import { confirmDialog } from '../utils/confirmDialog.jsx';
+import { stopNoOwnerNotice } from './tools/TaskCard.jsx';
 
 function fmtElapsed(ms) {
   if (!ms || ms < 0) return '—';
@@ -462,6 +464,31 @@ function AgentCard({ agent }) {
             {!inOpenPane && (
               <span className="text-[9px] px-1 py-px bg-canvas-deep text-ink-muted rounded font-body shrink-0" title="该子代理归属的会话未打开在任何窗格,点放大自动跳转">
                 后台会话
+              </span>
+            )}
+            {!terminal && !agent.workflow && agent.id && agent.sessionId && (
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  const r = await useStore.getState().stopSingleTask(agent.sessionId, agent.id);
+                  if (r?.noOwner) confirmDialog(stopNoOwnerNotice(r.procAlive), { confirmText: '知道了' });
+                  else if (r?.error) confirmDialog(r.error, { confirmText: '知道了' });
+                }}
+                onKeyDown={async (e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const r = await useStore.getState().stopSingleTask(agent.sessionId, agent.id);
+                    if (r?.noOwner) confirmDialog(stopNoOwnerNotice(r.procAlive), { confirmText: '知道了' });
+                    else if (r?.error) confirmDialog(r.error, { confirmText: '知道了' });
+                  }
+                }}
+                className="px-1.5 py-px rounded bg-canvas-deep text-ink-muted hover:text-error hover:bg-error/10 cursor-pointer flex items-center gap-0.5 text-[10px] font-body"
+                title="单停该运行中子代理"
+              >
+                <Square size={8} className="fill-current" />停止
               </span>
             )}
             <StatusBadge status={agent.status} />

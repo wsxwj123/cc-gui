@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, ChevronDown, GitBranch, Loader2, Square } from './Icon.jsx';
+import { Bot, ChevronDown, GitBranch, Loader2, Send, Square, X } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { MessageList } from './MessageList.jsx';
@@ -12,7 +12,11 @@ import { liveStatusLabel, isLiveLineHostedByGroup } from '../utils/liveStatus.js
 import { tailBlockInfo, latestToolTitles } from '../utils/streamStatus.js';
 import { stopNoOwnerNotice } from './tools/TaskCard.jsx';
 import { resolveOwnedAgent } from '../utils/agentOwner.js';
-import { AGENT_TERMINAL_STATUSES, agentTerminalAuthoritative, agentSourceState, taskRunEvidence, agentModelLabel, agentDisplayMessages, fetchAgentHistory, endedHistoryReplacesLive } from '../utils/agentView.js';
+import {
+  AGENT_TERMINAL_STATUSES, agentTerminalAuthoritative, agentSourceState, taskRunEvidence,
+  agentModelLabel, agentDisplayMessages, fetchAgentHistory, endedHistoryReplacesLive,
+  sanitizeUserFollowupText, subagentDraftKey, CONTROLLED_PROMPT_MAX_CHARS,
+} from '../utils/agentView.js';
 import { modelRefusalText } from '../utils/modelFallback.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { advanceScrollTransaction, beginScrollTransaction, keyRequestsReading, shouldPauseAutoScroll } from '../utils/scroll.js';
@@ -120,6 +124,15 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   // 在跑的子代理结束时再读一次,结束后以历史为准。读不回来就保持原样(只画流);转写位置还不知道时等它出现再读。
   const historySid = agent?.agentSessionId || metaAgent?.sessionId || null;
   const historyHash = agent?.agentProjectHash || metaAgent?.projectHash || metaSess?.projectHash || null;
+  const effParentSid = parentSessionId || agent?.sessionId || metaSess?.sessionId || null;
+  const resolvedAgentId = agent?.agentTaskId || agent?.taskId
+    || (typeof historySid === 'string' && historySid.startsWith('agent-') ? historySid.slice('agent-'.length) : null);
+  const draftKey = subagentDraftKey(effParentSid, resolvedAgentId);
+  const followupDraft = useStore((s) => (draftKey ? (s.subagentDrafts?.[draftKey] || '') : ''));
+  const parentBusy = useStore((s) => Boolean(effParentSid && s.runningSessionIds?.has(effParentSid)));
+  const parentPermMode = useStore((s) => (effParentSid && s.permissionModeBySession?.[effParentSid]) || s.permissionMode || 'default');
+  const stoppingWf = useStore((s) => Boolean(agent?.wfAgentId && s.stoppingWfAgents?.[agent.wfAgentId]));
+  const [sendingFollowup, setSendingFollowup] = useState(false);
   const hasAgent = !!agent;
   const hydratedEntry = !!agent?.hydrated;
   const ended = hasAgent && AGENT_TERMINAL_STATUSES.has(status);
@@ -247,13 +260,39 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
     stopped:  { label: '已停止', cls: 'text-ink-muted' },
   }[running ? 'working' : status] || { label: running ? '工作中' : status, cls: 'text-ink-muted' });
 
+  const canStopWfInner = canStop && Boolean(agent?.wfInner && agent?.wfParentToolUseId && agent?.wfAgentId);
+  const canShowFollowupInput = !running && !agent?.wfInner && agent?.hasTranscript !== false
+    && Boolean(effParentSid && historyHash && resolvedAgentId);
+  const followupBlockedReason = parentPermMode === 'plan'
+    ? '当前会话处于只读规划模式（plan），请切换权限模式后再追问。'
+    : parentBusy
+      ? '母会话当前正在回复中，请等待母会话空闲后再追问。'
+      : null;
+
+  const handleSendFollowup = async () => {
+    if (!canShowFollowupInput || followupBlockedReason || sendingFollowup) return;
+    const cleaned = sanitizeUserFollowupText(followupDraft);
+    if (!cleaned || cleaned.length > CONTROLLED_PROMPT_MAX_CHARS) return;
+    setSendingFollowup(true);
+    try {
+      await useStore.getState().sendSubagentFollowup({
+        parentSessionId: effParentSid,
+        projectHash: historyHash,
+        toolUseId: agentId,
+        agentId: resolvedAgentId,
+        text: cleaned,
+        cwd: metaSess?.projectPath || undefined,
+        permissionMode: parentPermMode,
+      });
+    } finally {
+      setSendingFollowup(false);
+    }
+  };
+
+  // bg-canvas 不透明 — 杜绝下层母会话内容透视(玻璃效果导致"下方显示母会话信息")
+  // 身份只发布在这一个容器上:data-parent-session-id + data-tool-use-id(= 身份本身,
+  // 不看窗格位置/模型名)。多一层/少一层都会让"这个视图属于谁"变得可争议。
   return (
-    // B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):子代理结果是只读面 —— 这里的内容
-    // 是子代理的产出回显,不是用户的操作面。整棵子树退出,包括它内嵌的工具卡与权限卡。
-    <GenuiActionProvider value={null}>
-    {/* bg-canvas 不透明 — 杜绝下层母会话内容透视(玻璃效果导致"下方显示母会话信息") */}
-    {/* 身份只发布在这一个容器上:data-parent-session-id + data-tool-use-id(= 身份本身,
-        不看窗格位置/模型名)。多一层/少一层都会让"这个视图属于谁"变得可争议。 */}
     <div
       data-cgui="subagent-view"
       data-parent-session-id={parentSessionId || undefined}
@@ -318,14 +357,22 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
                 复制品
               </span>
             )}
-            {/* 部件①单卡停止:非终态时显示。停止链路走 store action(反查 pid + stop-task 端点 +
-                乐观收尾)。sessionId 以【本视图所属母会话】为准,agent 捕获值垫底 ——
-                agent.sessionId 是发起时钉的会话,分支场景下它指向源会话(Bug5 现象②)。 */}
-            {/* 工作流内层助手停不了:CLI 的停止指令只认"任务"这一级,内层 agentId 不在
-                任务表里,拿它去调只会静默落空并显示误导性的"任务表中已不存在"。原位置
-                改放一行说明,免得用户以为按钮丢了。 */}
-            {agent?.wfInner && (
-              <span className="text-ink-faint font-body">工作流内的单个助手无法单独停止;可停止整个工作流。</span>
+            {/* r317:工作流内运行中且有 wfAgentId 的助手支持单停；其余内层助手不显示停止按钮。 */}
+            {canStopWfInner && (
+              <button
+                type="button"
+                disabled={stoppingWf}
+                onClick={async () => {
+                  const ok = await confirmDialog(`停止工作流内助手「${name}」？该助手将转为已跳过，其余并行助手与整个工作流继续运行。`, { danger: true });
+                  if (!ok) return;
+                  const r = await useStore.getState().stopWorkflowAgent(effParentSid, agent.wfParentToolUseId, agent.wfAgentId);
+                  if (!r?.ok && !r?.busy && r?.error) confirmDialog(r.error, { confirmText: '知道了' });
+                }}
+                className="px-1.5 py-px rounded bg-canvas-deep text-ink-muted hover:text-error hover:bg-error/10 disabled:opacity-50 flex items-center gap-1 transition-colors font-body"
+                title="停止该工作流内助手"
+              >
+                {stoppingWf ? <Loader2 size={9} className="animate-spin" /> : <Square size={9} className="fill-current" />}停止
+              </button>
             )}
             {canStop && !agent?.wfInner && (
               <button
@@ -333,7 +380,10 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
                   // D5:同 TaskCard —— 没有 slot 认领(provider 不发 task 事件)时给一次提示,
                   // 否则卡片闪一下转回运行中、零解释。R12:stop-task 的四档结果(错归属/
                   // 只有历史/超时未确认)都有各自的人话,不再静默失败。
-                  const r = await useStore.getState().stopSingleTask(parentSessionId || agent.sessionId, agentId);
+                  const r = await useStore.getState().stopSingleTask(parentSessionId || agent.sessionId, agentId, {
+                    targetToolUseId: agent.activeRunToolUseId || null,
+                    agentId: agent.agentTaskId || agent.taskId || null,
+                  });
                   if (r?.noOwner) confirmDialog(stopNoOwnerNotice(r.procAlive), { confirmText: '知道了' });
                   else if (r?.error) confirmDialog(r.error, { confirmText: '知道了' });
                 }}
@@ -348,6 +398,8 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
         </div>
       </div>
 
+      {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):仅包裹消息流与待办/权限只读面，底部独立追问输入栏位于外部。 */}
+      <GenuiActionProvider value={null}>
       {/* 消息流 — 正常会话气泡样式 */}
       <div className="flex-1 min-h-0 relative">
         <div
@@ -416,7 +468,73 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
           <PermissionPrompt sessionId={parentSessionId} hydrate={false} />
         </div>
       </div>
+      </GenuiActionProvider>
+
+      {/* r317:历史已结束普通子代理复开追问底部栏（严守定案 3：运行中隐藏；工作流内子代理与复制品显示客观原因提示）。 */}
+      {agent?.followupError && (
+        <div className="shrink-0 px-6 pt-2">
+          <div className="max-w-[var(--content-max)] mx-auto flex items-center gap-2 px-3 py-1.5 rounded-lg bg-error-subtle border border-error/30 text-[11.5px] text-error font-body">
+            <span className="flex-1 min-w-0">{agent.followupError}</span>
+            <button
+              type="button"
+              onClick={() => useStore.getState().clearSubagentFollowupError(agentId)}
+              className="shrink-0 p-0.5 rounded hover:bg-error/10"
+              aria-label="关闭失败提示"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      )}
+      {!running && agent?.wfInner && (
+        <div className="shrink-0 px-6 py-2.5 border-t border-canvas-deep bg-canvas-warm/40">
+          <div className="max-w-[var(--content-max)] mx-auto text-[11px] text-ink-faint font-body">
+            工作流内的子代理不支持复开追问。
+          </div>
+        </div>
+      )}
+      {!running && !agent?.wfInner && agent?.hasTranscript === false && (
+        <div className="shrink-0 px-6 py-2.5 border-t border-canvas-deep bg-canvas-warm/40">
+          <div className="max-w-[var(--content-max)] mx-auto text-[11px] text-ink-faint font-body">
+            该子代理属于会话复制品，无独立历史记录，不支持复开追问。
+          </div>
+        </div>
+      )}
+      {canShowFollowupInput && (
+        <div data-testid="subagent-followup-bar" className="shrink-0 px-6 py-3 border-t border-canvas-deep bg-canvas">
+          <div className="max-w-[var(--content-max)] mx-auto space-y-1.5">
+            {followupBlockedReason && (
+              <div className="text-[11px] text-ink-faint font-body">{followupBlockedReason}</div>
+            )}
+            <div className="flex items-end gap-2">
+              <textarea
+                rows={2}
+                value={followupDraft}
+                disabled={Boolean(followupBlockedReason) || sendingFollowup}
+                onChange={(e) => useStore.getState().setSubagentDraft(effParentSid, resolvedAgentId, e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
+                    e.preventDefault();
+                    void handleSendFollowup();
+                  }
+                }}
+                placeholder="向该历史子代理继续追问（保留原对话上下文，Enter 发送 / Shift+Enter 换行）…"
+                className="flex-1 min-w-0 resize-none rounded-lg border border-canvas-deep bg-canvas-warm px-3 py-2 text-[13px] font-body text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent disabled:opacity-50"
+              />
+              <button
+                type="button"
+                disabled={Boolean(followupBlockedReason) || sendingFollowup || !sanitizeUserFollowupText(followupDraft)}
+                onClick={() => void handleSendFollowup()}
+                className="shrink-0 px-3 py-2 rounded-lg bg-accent text-white text-[12px] font-body flex items-center gap-1.5 hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed transition-opacity"
+                title="发送追问"
+              >
+                {sendingFollowup ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}
+                追问
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
-    </GenuiActionProvider>
   );
 }

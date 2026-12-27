@@ -19,7 +19,11 @@ import { readSessionSubagentUsage, attachSubagentUsage, readAgentToolUseId, real
 export { readSubagentUsageForToolUse } from './subagent-usage.js';
 import { sliceMessagesForPage } from '../utils/history-pagination.js';
 import { buildHistoryStats } from '../utils/history-stats.js';
-import { parseWorkflowLaunchText, parseWorkflowTranscriptDir } from '../utils/workflow-progress.js';
+import {
+  WF_SAFE_ID, WF_RUN_ID, WF_AGENT_ID, WF_TOOL_USE_ID,
+  parseWorkflowLaunchText, parseWorkflowTranscriptDir,
+} from '../utils/workflow-progress.js';
+import { parseControlledPrompt } from '../utils/controlled-prompts.js';
 import { scanProfile, PROFILE_VERSION } from './session-profile.js';
 import { getEntry, getRawEntry, putEntry, ensureProjectLoaded, noteScan } from './session-index.js';
 import { branchFilter, sdkDirOf, isRewindPointLive, sdkReadFailureOf, sdkBranchForeignTo, isPromptLine } from '../utils/session-branch.js';
@@ -2391,6 +2395,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
           // r223(接口 3.8):合批提问行多给 mergedUuids,附件按推入顺序合并(合并前各编号在前、提问行自己的 uuid 最后,
           // 与命令行拼接文字的先后一致);其余提问行与改动前逐字节相同。
           const mergedUuids = mergedSendUuidsOf(record);
+          const syntheticAction = !loc.parentSessionId ? parseControlledPrompt(shownText) : null;
           messages.push({
             type: 'user',
             uuid: record.uuid,
@@ -2398,6 +2403,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
             timestamp: record.timestamp,
             sessionId: record.sessionId,
             permissionMode: record.permissionMode,
+            ...(syntheticAction ? { syntheticAction } : {}),
             ...(isGenuiAction(shownText) ? { genuiAction: true } : {}),
             ...(mergedUuids
               ? { ...mergedAttachmentFields(attachmentsSidecar, [...mergedUuids, record.uuid], text), mergedUuids }
@@ -2805,6 +2811,143 @@ export async function findAgentRunEvidence(parentSessionId, toolUseId) {
     });
   } catch { return null; }
   return found;
+}
+
+/**
+ * r317:只读读取母会话转写记录中真实落盘的 cwd 与最近一条 permissionMode（绝不 decodeProjectHash 伪造 cwd）。
+ */
+export async function readSessionRecordedCwdAndMode(sessionId, { projectHash } = {}) {
+  if (!isSessionIdShape(sessionId)) return { found: false, cwd: null, permissionMode: null };
+  const filePath = await findSessionFile(sessionId, { projectHash });
+  if (!filePath) return { found: false, cwd: null, permissionMode: null };
+  try {
+    const { head, tail } = await readJsonlEdges(filePath, 20);
+    const cwd = cwdFromHead(head) || cwdFromHead(tail) || null;
+    let permissionMode = null;
+    for (let i = tail.length - 1; i >= 0; i -= 1) {
+      if (typeof tail[i]?.permissionMode === 'string' && tail[i].permissionMode) {
+        permissionMode = tail[i].permissionMode;
+        break;
+      }
+    }
+    if (!permissionMode) {
+      for (let i = head.length - 1; i >= 0; i -= 1) {
+        if (typeof head[i]?.permissionMode === 'string' && head[i].permissionMode) {
+          permissionMode = head[i].permissionMode;
+          break;
+        }
+      }
+    }
+    return { found: true, cwd, permissionMode };
+  } catch {
+    return { found: false, cwd: null, permissionMode: null };
+  }
+}
+
+const LAUNCH_AGENT_ID_RE = /agentId:\s*([A-Za-z0-9_-]{4,64})/;
+
+/**
+ * r317:核验母会话主转写中 toolUseId 与 agentId 的归属一致性（阻断同会话跨子代理 (T1, A2) 拼凑）。
+ * 规则：
+ *   1) toolUseId 明确绑定到目标 agentId → true；
+ *   2) 任一侧存在不同的明确绑定（T1→A1 或 A2←T2）→ false；
+ *   3) 仅当 toolUseId 确有派发记录但尚未写回绑定且该 agentId 未被他处绑定时允许降级通过 → true。
+ */
+export async function verifySubagentOwnership(parentSessionId, toolUseId, agentId, { projectHash } = {}) {
+  if (!isSessionIdShape(parentSessionId)) return false;
+  if (typeof toolUseId !== 'string' || !WF_TOOL_USE_ID.test(toolUseId)) return false;
+  if (typeof agentId !== 'string' || !WF_AGENT_ID.test(agentId)) return false;
+  const filePath = await findSessionFile(parentSessionId, { projectHash });
+  if (!filePath) return false;
+
+  const dispatchedTools = new Set();
+  const toolToAgents = new Map();
+  const agentToTools = new Map();
+  const bind = (tuid, aid) => {
+    if (!tuid || !aid || !WF_AGENT_ID.test(aid)) return;
+    if (!toolToAgents.has(tuid)) toolToAgents.set(tuid, new Set());
+    toolToAgents.get(tuid).add(aid);
+    if (!agentToTools.has(aid)) agentToTools.set(aid, new Set());
+    agentToTools.get(aid).add(tuid);
+  };
+
+  try {
+    await readJsonlEdges(filePath, 0, (raw) => {
+      if (!raw.includes('tool_use') && !raw.includes('tool_result') && !raw.includes(agentId)) return;
+      let rec;
+      try { rec = JSON.parse(raw); } catch { return; }
+      const content = rec?.message?.content;
+      if (!Array.isArray(content)) return;
+      for (const b of content) {
+        if (!b || typeof b !== 'object') continue;
+        if (b.type === 'tool_use' && (b.name === 'Agent' || b.name === 'Task') && typeof b.id === 'string') {
+          dispatchedTools.add(b.id);
+        } else if (b.type === 'tool_result' && typeof b.tool_use_id === 'string') {
+          const turAid = typeof rec.toolUseResult?.agentId === 'string' ? rec.toolUseResult.agentId : null;
+          if (turAid) bind(b.tool_use_id, turAid);
+          const bodyStr = typeof b.content === 'string'
+            ? b.content
+            : (Array.isArray(b.content) ? b.content.map((c) => (typeof c?.text === 'string' ? c.text : '')).join('\n') : '');
+          const m = bodyStr ? LAUNCH_AGENT_ID_RE.exec(bodyStr) : null;
+          if (m?.[1]) bind(b.tool_use_id, m[1]);
+        }
+      }
+    });
+  } catch {
+    return false;
+  }
+
+  const boundForTool = toolToAgents.get(toolUseId);
+  const boundForAgent = agentToTools.get(agentId);
+  if (boundForTool && boundForTool.has(agentId)) return true;
+  if (boundForTool && boundForTool.size > 0) return false;
+  if (boundForAgent && boundForAgent.size > 0) return false;
+  return dispatchedTools.has(toolUseId);
+}
+
+/**
+ * r317:只读检索母会话主转写中某 workflowToolUseId 对应的工作流运行三元组（离线证据查找用，零路径透传）。
+ */
+export async function findWorkflowRunForToolUse(parentSessionId, workflowToolUseId) {
+  if (!isSessionIdShape(parentSessionId)) return { seen: false, workflowRun: null };
+  if (typeof workflowToolUseId !== 'string' || !WF_TOOL_USE_ID.test(workflowToolUseId)) return { seen: false, workflowRun: null };
+  const filePath = await findSessionFile(parentSessionId);
+  if (!filePath) return { seen: false, workflowRun: null };
+  const dirHash = basename(dirname(filePath));
+  let seen = false;
+  let workflowRun = null;
+  try {
+    await readJsonlEdges(filePath, 0, (raw) => {
+      if (!raw.includes(workflowToolUseId)) return;
+      let rec;
+      try { rec = JSON.parse(raw); } catch { return; }
+      const content = rec?.message?.content;
+      if (!Array.isArray(content)) return;
+      for (const b of content) {
+        if (!b || typeof b !== 'object') continue;
+        if (b.type === 'tool_use' && b.id === workflowToolUseId && b.name === 'Workflow') {
+          seen = true;
+        } else if (b.type === 'tool_result' && b.tool_use_id === workflowToolUseId) {
+          seen = true;
+          const body = toolResultBody(b.content);
+          const wr = workflowRunOf(rec.toolUseResult, body.content);
+          if (wr) {
+            workflowRun = {
+              runId: wr.runId && WF_RUN_ID.test(wr.runId) ? wr.runId : null,
+              projectHash: (wr.projectHash && WF_SAFE_ID.test(wr.projectHash))
+                ? wr.projectHash
+                : (WF_SAFE_ID.test(dirHash) ? dirHash : null),
+              sid: (wr.sid && WF_SAFE_ID.test(wr.sid)) ? wr.sid : parentSessionId,
+              taskId: wr.taskId || null,
+            };
+          }
+        }
+      }
+    });
+  } catch {
+    return { seen: false, workflowRun: null };
+  }
+  return { seen, workflowRun };
 }
 
 /**
