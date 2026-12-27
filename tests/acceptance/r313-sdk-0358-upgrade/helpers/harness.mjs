@@ -169,6 +169,33 @@ if (argv.includes('--version') || argv.includes('-v')) {
 
 // 3. --help / -h
 if (argv.includes('--help') || argv.includes('-h')) {
+  const c = cfg();
+  const mcpHelpIdx = argv.indexOf('mcp');
+  if (mcpHelpIdx >= 0 && argv[mcpHelpIdx + 1] === 'add-json') {
+    appendLog({ kind: 'mcp_help', argv, supportAddJsonStdin: c.supportAddJsonStdin !== false });
+    if (c.supportAddJsonStdin !== false) {
+      console.log([
+        'Usage: claude mcp add-json [options] <name> <json>',
+        '',
+        'Add an MCP server (stdio, SSE, HTTP, or WebSocket) with a JSON string, or - to read it from stdin',
+        '',
+        'Options:',
+        '  -s, --scope <scope>  Configuration scope (local, user, or project) (default: "local")',
+        '  -h, --help           display help for command',
+      ].join('\\n'));
+    } else {
+      console.log([
+        'Usage: claude mcp add-json [options] <name> <json>',
+        '',
+        'Add an MCP server (stdio, SSE, HTTP, or WebSocket) with a JSON string',
+        '',
+        'Options:',
+        '  -s, --scope <scope>  Configuration scope (local, user, or project) (default: "local")',
+        '  -h, --help           display help for command',
+      ].join('\\n'));
+    }
+    process.exit(0);
+  }
   console.log('Usage: claude [options]');
   process.exit(0);
 }
@@ -221,22 +248,50 @@ if (mcpIdx >= 0 && !argv.includes('--input-format')) {
     if (proj.mcpServers && proj.mcpServers[name]) return { scope: 'project', entry: proj.mcpServers[name] };
     return null;
   };
-  const removeServer = (name) => {
+  const hasServerInScope = (scope, name) => {
+    if (scope === 'local') {
+      const data = loadClaudeJson();
+      const cwd = fs.realpathSync(process.cwd());
+      return Boolean(data.projects && data.projects[cwd] && data.projects[cwd].mcpServers && data.projects[cwd].mcpServers[name]);
+    }
+    if (scope === 'project') {
+      const proj = readJson(path.join(process.cwd(), '.mcp.json'), {});
+      return Boolean(proj.mcpServers && proj.mcpServers[name]);
+    }
+    const data = loadClaudeJson();
+    return Boolean(data.mcpServers && data.mcpServers[name]);
+  };
+  const parseScopeAndPositional = (args) => {
+    let scope = null;
+    const positional = [];
+    for (let i = 0; i < args.length; i += 1) {
+      if ((args[i] === '-s' || args[i] === '--scope') && args[i + 1]) { scope = args[i + 1]; i += 1; }
+      else if (args[i].startsWith('--scope=')) { scope = args[i].slice(8); }
+      else positional.push(args[i]);
+    }
+    return { scope, positional };
+  };
+  const removeServer = (name, scope = null) => {
     const data = loadClaudeJson();
     let removed = false;
-    if (data.mcpServers && data.mcpServers[name]) { delete data.mcpServers[name]; removed = true; }
-    if (data.projects) {
+    if ((!scope || scope === 'user') && data.mcpServers && data.mcpServers[name]) {
+      delete data.mcpServers[name];
+      removed = true;
+    }
+    if ((!scope || scope === 'local') && data.projects) {
       for (const p of Object.values(data.projects)) {
         if (p && p.mcpServers && p.mcpServers[name]) { delete p.mcpServers[name]; removed = true; }
       }
     }
     if (removed) writeJson(claudeJsonPath, data);
-    const mcpFile = path.join(process.cwd(), '.mcp.json');
-    const proj = readJson(mcpFile, null);
-    if (proj && proj.mcpServers && proj.mcpServers[name]) {
-      delete proj.mcpServers[name];
-      writeJson(mcpFile, proj);
-      removed = true;
+    if (!scope || scope === 'project') {
+      const mcpFile = path.join(process.cwd(), '.mcp.json');
+      const proj = readJson(mcpFile, null);
+      if (proj && proj.mcpServers && proj.mcpServers[name]) {
+        delete proj.mcpServers[name];
+        writeJson(mcpFile, proj);
+        removed = true;
+      }
     }
     return removed;
   };
@@ -252,7 +307,8 @@ if (mcpIdx >= 0 && !argv.includes('--input-format')) {
     process.exit(0);
   }
   if (sub === 'get') {
-    const name = rest[rest.length - 1];
+    const { positional } = parseScopeAndPositional(rest);
+    const name = positional[0];
     const found = findServer(name);
     if (!found) { console.error('Server not found: ' + name); process.exit(1); }
     const s = found.entry;
@@ -265,9 +321,10 @@ if (mcpIdx >= 0 && !argv.includes('--input-format')) {
     process.exit(0);
   }
   if (sub === 'remove') {
-    const name = rest[rest.length - 1];
+    const { scope, positional } = parseScopeAndPositional(rest);
+    const name = positional[0];
     if (c.failRemove) { console.error('Simulated remove failure'); process.exit(1); }
-    removeServer(name);
+    removeServer(name, scope);
     process.exit(0);
   }
 
@@ -282,14 +339,13 @@ if (mcpIdx >= 0 && !argv.includes('--input-format')) {
       console.error("error: unknown option '-' or invalid JSON '-'");
       process.exit(1);
     }
-    let scope = 'user';
-    const positional = [];
-    for (let i = 0; i < rest.length; i += 1) {
-      if ((rest[i] === '-s' || rest[i] === '--scope') && rest[i + 1]) { scope = rest[i + 1]; i += 1; }
-      else if (rest[i].startsWith('--scope=')) { scope = rest[i].slice(8); }
-      else positional.push(rest[i]);
-    }
+    const { scope: parsedScope, positional } = parseScopeAndPositional(rest);
+    const scope = parsedScope || 'user';
     const name = positional[0];
+    if (hasServerInScope(scope, name)) {
+      console.error('MCP server ' + name + ' already exists in ' + scope + ' config');
+      process.exit(1);
+    }
     const rawJson = positional[1] === '-' ? stdinText : positional[1];
     let parsed;
     try { parsed = JSON.parse(rawJson); } catch (e) {
@@ -327,6 +383,10 @@ if (mcpIdx >= 0 && !argv.includes('--input-format')) {
       positional.push(tok);
     }
     const name = positional[0];
+    if (hasServerInScope(scope, name)) {
+      console.error('MCP server ' + name + ' already exists in ' + scope + ' config');
+      process.exit(1);
+    }
     if (transport === 'http' || transport === 'sse') {
       const entry = { type: transport, url: positional[1] || '' };
       if (Object.keys(headersObj).length) entry.headers = headersObj;
@@ -536,7 +596,23 @@ rl.on('line', (line) => {
         out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
         return;
       }
-      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands: [], output_style: 'default', available_output_styles: ['default'] } } });
+      const initFieldsArg = argOf('--initialize-fields') || '';
+      const hasSettings = (req.settings !== undefined && req.settings !== null)
+        || /\bsettings\b/.test(initFieldsArg);
+      const hasMcpServers = Boolean(
+        (req.mcpServers && typeof req.mcpServers === 'object' && Object.keys(req.mcpServers).length > 0)
+        || (req.mcp_servers && typeof req.mcp_servers === 'object' && Object.keys(req.mcp_servers).length > 0)
+        || argv.includes('--await-initialize')
+        || /\bmcp[_-]?servers\b/i.test(initFieldsArg)
+      );
+      const initResp = { commands: [], output_style: 'default', available_output_styles: ['default'] };
+      if (hasSettings && c.initMode !== 'no_settings_ack') {
+        initResp.settings_applied = true;
+      }
+      if (hasMcpServers && c.initMode !== 'no_mcp_ack') {
+        initResp.mcp_servers_applied = true;
+      }
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: initResp } });
       return;
     }
     if (req.subtype === 'get_usage') {

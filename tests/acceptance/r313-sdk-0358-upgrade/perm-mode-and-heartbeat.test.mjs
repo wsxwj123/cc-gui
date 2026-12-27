@@ -93,33 +93,34 @@ test('T09 [正常主路径·行为10] 单进程切档回执偏移：返回 effec
 test('T10 [并发与多槽位最严收敛·行为11] 同一会话双活跃进程回执分歧（宽 vs 严 / 合法 vs 未知）：取最严合法档、中止其余槽位并先清其挂起卡、仅存活槽位重裁', async () => {
   const inst = await createIsolatedServer('t10');
   const ws = await inst.openWs();
-  const relA = 't10-rel-a';
+  const relA1 = 't10-rel-a1';
+  const relA2 = 't10-rel-a2';
   const relB = 't10-rel-b';
   try {
-    // 场景 A：双活跃进程（通过并发无 sessionId 启动并在 init 中回报同一 sharedSid）
-    // 进程 #1 回执较宽 bypassPermissions，进程 #2 回执较严 acceptEdits
-    const sharedSidA = crypto.randomUUID();
+    // 场景 A1：双活跃进程并发启动并回报同一 sharedSidA1；
+    // 槽位 p1 回执较宽 bypassPermissions，槽位 p2 回执最严 dontAsk → 收敛 dontAsk，
+    // 中止 p1 并先清其挂起卡，仅存活槽位 p2 的 Write 挂起卡按 dontAsk 自动拒绝并继续完结回合。
+    const sharedSidA1 = crypto.randomUUID();
     const fileP1 = path.join(inst.ws, `t10-p1-${uniq()}.txt`);
     const fileP2 = path.join(inst.ws, `t10-p2-${uniq()}.txt`);
     const idP1 = `toolu_t10_p1_${uniq()}`;
     const idP2 = `toolu_t10_p2_${uniq()}`;
 
     inst.writeScript('t10-p1', [
+      { sleep: 250 },
       { canUseTool: { tool_name: 'Write', tool_use_id: idP1, input: { file_path: fileP1, content: 'P1_ABORTED_NO_WRITE' } } },
-      { waitFile: relA },
+      { waitFile: relA1 },
     ]);
     inst.writeScript('t10-p2', [
-      { canUseTool: { tool_name: 'Write', tool_use_id: idP2, input: { file_path: fileP2, content: 'P2_SURVIVED_ALLOW' } } },
-      { waitFile: relA },
+      { sleep: 250 },
+      { canUseTool: { tool_name: 'Write', tool_use_id: idP2, input: { file_path: fileP2, content: 'P2_DENIED_BY_DONTASK' } } },
+      { say: 'T10_P2_AFTER_DONTASK_DENY' },
+      { waitFile: relA1 },
     ]);
 
-    // 先配置按进程启动序号 #1 宽、#2 严
-    inst.setPermRuleByIdx(1, { kind: 'override', mode: 'bypassPermissions' });
-    inst.setPermRuleByIdx(2, { kind: 'override', mode: 'acceptEdits' });
-
     const [c1, c2] = await Promise.all([
-      inst.api('POST', '/api/chat', { cwd: inst.ws, prompt: `R313_SID:${sharedSidA} R313_SCRIPT:t10-p1`, permissionMode: 'default' }),
-      inst.api('POST', '/api/chat', { cwd: inst.ws, prompt: `R313_SID:${sharedSidA} R313_SCRIPT:t10-p2`, permissionMode: 'default' }),
+      inst.api('POST', '/api/chat', { cwd: inst.ws, prompt: `R313_SID:${sharedSidA1} R313_SCRIPT:t10-p1`, permissionMode: 'default' }),
+      inst.api('POST', '/api/chat', { cwd: inst.ws, prompt: `R313_SID:${sharedSidA1} R313_SCRIPT:t10-p2`, permissionMode: 'default' }),
     ]);
     assert.equal(c1.status, 200, c1.text);
     assert.equal(c2.status, 200, c2.text);
@@ -127,40 +128,139 @@ test('T10 [并发与多槽位最严收敛·行为11] 同一会话双活跃进程
     const card1 = await ws.waitMsg((m) => m && m.type === 'permission:request' && m.request?.toolUseID === idP1, 15_000);
     const card2 = await ws.waitMsg((m) => m && m.type === 'permission:request' && m.request?.toolUseID === idP2, 15_000);
     assert.ok(card1 && card2, '前置: 两个槽位均应挂起各自 Write 权限卡');
+    assert.equal(card1.request?.sessionId, sharedSidA1, '前置: 槽位 p1 挂起卡应已绑定 sharedSidA1');
+    assert.equal(card2.request?.sessionId, sharedSidA1, '前置: 槽位 p2 挂起卡应已绑定 sharedSidA1');
 
-    const startsA = inst.readCliLogs().filter((r) => r.kind === 'session_start');
-    const proc1 = startsA.find((r) => r.procIndex === 1);
-    const proc2 = startsA.find((r) => r.procIndex === 2);
-    assert.ok(proc1 && proc2 && proc1.pid !== proc2.pid, '前置: 应存在两个独立假 CLI 进程');
+    const turnsA1 = inst.readCliLogs().filter((r) => r.kind === 'turn' && r.sid === sharedSidA1);
+    const turnP1 = turnsA1.find((r) => r.text.includes('t10-p1'));
+    const turnP2 = turnsA1.find((r) => r.text.includes('t10-p2'));
+    assert.ok(turnP1 && turnP2 && turnP1.pid !== turnP2.pid, '前置: 应存在两个独立假 CLI 进程');
 
-    const swA = await inst.api('POST', '/api/chat/permission-mode', {
-      sessionId: sharedSidA,
+    inst.setPermRuleByPid(turnP1.pid, { kind: 'override', mode: 'bypassPermissions' });
+    inst.setPermRuleByPid(turnP2.pid, { kind: 'override', mode: 'dontAsk' });
+
+    const sseP2 = inst.openSse(c2.body.pid);
+    try {
+      const swA1 = await inst.api('POST', '/api/chat/permission-mode', {
+        sessionId: sharedSidA1,
+        mode: 'bypassPermissions',
+      });
+      assert.equal(swA1.status, 200, `部分存活最严收敛应返回 200: ${swA1.text}`);
+      assert.equal(swA1.body?.ok, true);
+      assert.equal(swA1.body?.attempted, 2, `应向两个可用槽位发切档: ${swA1.text}`);
+      assert.equal(swA1.body?.delivered, 1, `仅最严槽位存活: ${swA1.text}`);
+      assert.equal(swA1.body?.effectiveMode, 'dontAsk', `应收敛至最严格档 dontAsk: ${swA1.text}`);
+      assert.equal(swA1.body?.adjusted, true);
+      assert.equal(Array.isArray(swA1.body?.failed) && swA1.body.failed.length, 1, `应记录 1 个被中止的分歧槽位: ${swA1.text}`);
+      assert.equal(swA1.body.failed[0].aborted, true, `分歧被中止项须带 aborted: true: ${swA1.text}`);
+
+      const proc1Gone = await waitFor(() => (!isProcessAlive(turnP1.pid) ? true : null), 6_000, 100);
+      assert.equal(proc1Gone, true, `宽松分歧槽位进程(${turnP1.pid})应已被中止退出`);
+      const card1Cleared = await ws.waitMsg((m) => m && m.type === 'permission:resolved' && m.id === card1.request.id, 6_000);
+      assert.ok(card1Cleared, '被中止槽位 p1 的挂起权限卡应被清理（WS 广播 permission:resolved）');
+      assert.equal(fs.existsSync(fileP1), false, '被中止槽位的挂起卡应先清理，绝不放行写文件');
+
+      const p2DenyRec = await waitFor(
+        () => inst.readCliLogs().find((r) => r.kind === 'perm_response' && r.pid === turnP2.pid && r.request?.tool_use_id === idP2),
+        8_000,
+        50,
+      );
+      assert.ok(p2DenyRec, '存活槽位 p2 的挂起 Write 卡应按 effectiveMode(dontAsk) 立即重裁回执');
+      assert.notEqual(p2DenyRec.timedOut, true, '存活槽位 p2 挂起卡重裁不应超时');
+      assert.equal(
+        JSON.stringify(p2DenyRec.response || {}).includes('"behavior":"deny"'),
+        true,
+        `存活槽位 p2 挂起 Write 卡按 dontAsk 重裁应返回 deny，实际: ${JSON.stringify(p2DenyRec.response)}`,
+      );
+      assert.notEqual(
+        p2DenyRec.response?.response?.message,
+        'CLI 进程已退出',
+        `存活槽位 p2 的拒绝原因必须是 dontAsk 策略重裁，不得被中止槽位退出误清为 "CLI 进程已退出": ${JSON.stringify(p2DenyRec.response)}`,
+      );
+      assert.equal(fs.existsSync(fileP2), false, '按 dontAsk 拒绝后绝不得写入目标文件');
+      assert.equal(isProcessAlive(turnP2.pid), true, '最严存活槽位 p2 进程应保持存活');
+
+      const p2Continued = await sseP2.waitEvent(
+        (e) => e && e.type === 'assistant' && JSON.stringify(e).includes('T10_P2_AFTER_DONTASK_DENY'),
+        8_000,
+      );
+      assert.ok(p2Continued, '存活槽位 p2 在挂起卡按 dontAsk 自动拒绝后应继续产出后续内容');
+    } finally {
+      inst.touchCtl(relA1);
+      sseP2.close();
+    }
+
+    // 场景 A2：双活跃进程分别回执 bypassPermissions 与 acceptEdits → 收敛 acceptEdits；
+    // 分歧槽位 p3 中止清卡，存活槽位 p4 挂起 Write 卡遵守既有 acceptEdits 留卡契约（不自动代放行）
+    const sharedSidA2 = crypto.randomUUID();
+    const fileP3 = path.join(inst.ws, `t10-p3-${uniq()}.txt`);
+    const fileP4 = path.join(inst.ws, `t10-p4-${uniq()}.txt`);
+    const idP3 = `toolu_t10_p3_${uniq()}`;
+    const idP4 = `toolu_t10_p4_${uniq()}`;
+
+    inst.writeScript('t10-p3', [
+      { sleep: 250 },
+      { canUseTool: { tool_name: 'Write', tool_use_id: idP3, input: { file_path: fileP3, content: 'P3_ABORTED_NO_WRITE' } } },
+      { waitFile: relA2 },
+    ]);
+    inst.writeScript('t10-p4', [
+      { sleep: 250 },
+      { canUseTool: { tool_name: 'Write', tool_use_id: idP4, input: { file_path: fileP4, content: 'P4_HOLD_UNDER_ACCEPT_EDITS' } } },
+      { waitFile: relA2 },
+    ]);
+
+    const [c3, c4] = await Promise.all([
+      inst.api('POST', '/api/chat', { cwd: inst.ws, prompt: `R313_SID:${sharedSidA2} R313_SCRIPT:t10-p3`, permissionMode: 'default' }),
+      inst.api('POST', '/api/chat', { cwd: inst.ws, prompt: `R313_SID:${sharedSidA2} R313_SCRIPT:t10-p4`, permissionMode: 'default' }),
+    ]);
+    assert.equal(c3.status, 200, c3.text);
+    assert.equal(c4.status, 200, c4.text);
+
+    const card3 = await ws.waitMsg((m) => m && m.type === 'permission:request' && m.request?.toolUseID === idP3, 15_000);
+    const card4 = await ws.waitMsg((m) => m && m.type === 'permission:request' && m.request?.toolUseID === idP4, 15_000);
+    assert.ok(card3 && card4, '前置: 场景 A2 两个槽位均应挂起各自 Write 权限卡');
+    assert.equal(card3.request?.sessionId, sharedSidA2, '前置: 槽位 p3 挂起卡应已绑定 sharedSidA2');
+    assert.equal(card4.request?.sessionId, sharedSidA2, '前置: 槽位 p4 挂起卡应已绑定 sharedSidA2');
+
+    const turnsA2 = inst.readCliLogs().filter((r) => r.kind === 'turn' && r.sid === sharedSidA2);
+    const turnP3 = turnsA2.find((r) => r.text.includes('t10-p3'));
+    const turnP4 = turnsA2.find((r) => r.text.includes('t10-p4'));
+    assert.ok(turnP3 && turnP4 && turnP3.pid !== turnP4.pid, '前置: 场景 A2 应存在两个独立假 CLI 进程');
+
+    inst.setPermRuleByPid(turnP3.pid, { kind: 'override', mode: 'bypassPermissions' });
+    inst.setPermRuleByPid(turnP4.pid, { kind: 'override', mode: 'acceptEdits' });
+
+    const swA2 = await inst.api('POST', '/api/chat/permission-mode', {
+      sessionId: sharedSidA2,
       mode: 'bypassPermissions',
     });
-    assert.equal(swA.status, 200, `部分存活最严收敛应返回 200: ${swA.text}`);
-    assert.equal(swA.body?.ok, true);
-    assert.equal(swA.body?.attempted, 2, `应向两个可用槽位发切档: ${swA.text}`);
-    assert.equal(swA.body?.delivered, 1, `仅最严槽位存活: ${swA.text}`);
-    assert.equal(swA.body?.effectiveMode, 'acceptEdits', `应收敛至最严格档 acceptEdits: ${swA.text}`);
-    assert.equal(swA.body?.adjusted, true);
-    assert.equal(Array.isArray(swA.body?.failed) && swA.body.failed.length, 1, `应记录 1 个被中止的分歧槽位: ${swA.text}`);
-    assert.equal(swA.body.failed[0].aborted, true, `分歧被中止项须带 aborted: true: ${swA.text}`);
+    assert.equal(swA2.status, 200, `acceptEdits 最严收敛应返回 200: ${swA2.text}`);
+    assert.equal(swA2.body?.attempted, 2);
+    assert.equal(swA2.body?.delivered, 1);
+    assert.equal(swA2.body?.effectiveMode, 'acceptEdits');
+    assert.equal(swA2.body?.adjusted, true);
+    assert.equal(swA2.body?.failed?.length, 1);
+    assert.equal(swA2.body.failed[0].aborted, true);
 
-    const proc1Gone = await waitFor(() => (!isProcessAlive(proc1.pid) ? true : null), 6_000, 100);
-    assert.equal(proc1Gone, true, `宽松分歧槽位进程(${proc1.pid})应已被中止退出`);
-    assert.equal(fs.existsSync(fileP1), false, '被中止槽位的挂起卡应先清理，绝不放行写文件');
+    const proc3Gone = await waitFor(() => (!isProcessAlive(turnP3.pid) ? true : null), 6_000, 100);
+    assert.equal(proc3Gone, true, `分歧槽位 p3(${turnP3.pid})应已被中止退出`);
+    const card3Cleared = await ws.waitMsg((m) => m && m.type === 'permission:resolved' && m.id === card3.request.id, 6_000);
+    assert.ok(card3Cleared, '被中止槽位 p3 的挂起权限卡应被清理（WS 广播 permission:resolved）');
+    assert.equal(fs.existsSync(fileP3), false, '被中止槽位 p3 挂起卡绝不得放行写文件');
 
-    const fileP2Written = await waitFor(() => (fs.existsSync(fileP2) ? true : null), 6_000, 100);
-    assert.equal(fileP2Written, true, '仅存活槽位的 Write 挂起卡应按 effectiveMode(acceptEdits) 重裁自动放行');
-
-    inst.touchCtl(relA);
+    await sleep(600);
+    assert.equal(isProcessAlive(turnP4.pid), true, '收敛至 acceptEdits 的存活槽位 p4 应保持存活');
+    assert.equal(fs.existsSync(fileP4), false, 'acceptEdits 档对挂起 Write 卡保持留卡等待人工确认，不得自动代放行');
+    const card4Resolved = ws.msgs.find((m) => m && m.type === 'permission:resolved' && m.id === card4.request.id);
+    assert.equal(card4Resolved, undefined, `acceptEdits 留卡期间存活槽位 p4 的权限卡不应被清除，实际: ${JSON.stringify(card4Resolved)}`);
+    const p4Resp = inst.readCliLogs().find((r) => r.kind === 'perm_response' && r.pid === turnP4.pid && r.request?.tool_use_id === idP4);
+    assert.equal(p4Resp, undefined, `acceptEdits 留卡期间不得自动对 p4 Write 权限卡代裁决，实际: ${JSON.stringify(p4Resp)}`);
+    inst.touchCtl(relA2);
 
     // 场景 B：双活跃进程中一进程回执合法 plan、另一进程回执无法识别的未知模式
     const sharedSidB = crypto.randomUUID();
     inst.writeScript('t10-b1', [{ waitFile: relB }]);
     inst.writeScript('t10-b2', [{ waitFile: relB }]);
-    inst.setPermRuleByIdx(3, { kind: 'override', mode: 'plan' });
-    inst.setPermRuleByIdx(4, { kind: 'unknown', mode: 'corrupt_unknown_mode' });
 
     const [b1, b2] = await Promise.all([
       inst.api('POST', '/api/chat', { cwd: inst.ws, prompt: `R313_SID:${sharedSidB} R313_SCRIPT:t10-b1`, permissionMode: 'default' }),
@@ -169,6 +269,12 @@ test('T10 [并发与多槽位最严收敛·行为11] 同一会话双活跃进程
     assert.equal(b1.status, 200, b1.text);
     assert.equal(b2.status, 200, b2.text);
     await waitFor(() => (inst.readCliLogs().filter((r) => r.kind === 'turn' && r.sid === sharedSidB).length >= 2 ? true : null), 10_000, 100);
+    const turnsB = inst.readCliLogs().filter((r) => r.kind === 'turn' && r.sid === sharedSidB);
+    const turnB1 = turnsB.find((r) => r.text.includes('t10-b1'));
+    const turnB2 = turnsB.find((r) => r.text.includes('t10-b2'));
+    assert.ok(turnB1 && turnB2 && turnB1.pid !== turnB2.pid, '前置: 场景 B 应存在两个独立假 CLI 进程');
+    inst.setPermRuleByPid(turnB1.pid, { kind: 'override', mode: 'plan' });
+    inst.setPermRuleByPid(turnB2.pid, { kind: 'unknown', mode: 'corrupt_unknown_mode' });
 
     const swB = await inst.api('POST', '/api/chat/permission-mode', {
       sessionId: sharedSidB,
@@ -181,7 +287,8 @@ test('T10 [并发与多槽位最严收敛·行为11] 同一会话双活跃进程
     assert.equal(swB.body?.failed?.length, 1);
     assert.equal(swB.body.failed[0].aborted, true, '回执未知模式的槽位须被中止并标 aborted: true');
   } finally {
-    inst.touchCtl(relA);
+    inst.touchCtl(relA1);
+    inst.touchCtl(relA2);
     inst.touchCtl(relB);
     ws.close();
     await inst.stop();
@@ -271,9 +378,12 @@ test('T11 [错误路径与边界·行为12] 缺参/非法 mode 400、第三方�
 });
 
 test('T12 [向后兼容与回归·行为12] 旧版 CLI 回执缺省/{mode:null} 兼容返回 200 adjusted:false；明确拒切返回 409 不中止进程且后续可用', async () => {
-  const inst = await createIsolatedServer('t12');
+  const inst = await createIsolatedServer('t12', {
+    cliConfig: { version: '2.1.320 (Claude Code)' },
+  });
   const rel = 't12-rel';
   try {
+    await inst.trustWorkspaceViaApi(inst.ws);
     const sid = crypto.randomUUID();
     inst.writeScript('t12-hold', [{ waitFile: rel }, { say: 'T12_FIRST_DONE' }]);
     const chat = await inst.api('POST', '/api/chat', {
@@ -494,7 +604,7 @@ test('T15 [序号隔离与反向生命周期·行为15] 心跳帧无 SSE id/JSON
       assert.ok(beforeEv, '前置: 应收到心跳前的真实事件');
       const nonHbSeqs = sse1.events.map((e) => e?.seq).filter((s) => Number.isFinite(s));
       assert.ok(nonHbSeqs.length > 0, '真实事件应携带有限数字 seq');
-      lastNonHbSeq = nonHbSeqs[nonHbSeqs.length - 1];
+      lastNonHbSeq = Math.max(...nonHbSeqs);
 
       // 放行 3 条心跳并校验原始 SSE 帧与 JSON 字段
       inst.touchCtl(goHb);

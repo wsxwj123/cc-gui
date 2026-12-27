@@ -92,7 +92,7 @@ test('T01 [正常主路径·行为2] 2.1.358 CLI + 第三方压缩窗口动态�
 
 test('T02 [错误路径·行为1] 2.1.358 CLI + 电脑操控外部 stdio MCP：argv 无 --mcp-config 与访问令牌；未确认即失败闭合返回 500 CHAT_START_FAILED 并中止子进程', async () => {
   const inst = await createIsolatedServer('t02', {
-    cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'empty' },
+    cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'no_mcp_ack' },
     withFakeDriver: true,
   });
   try {
@@ -131,7 +131,7 @@ test('T02 [错误路径·行为1] 2.1.358 CLI + 电脑操控外部 stdio MCP：a
 
 test('T03 [错误路径·行为2] 2.1.358 CLI + .mcp.json 禁用名单安全设置层：argv 无 --settings、无临时文件；未确认即失败闭合返回 500 CHAT_START_FAILED 并中止子进程', async () => {
   const inst = await createIsolatedServer('t03', {
-    cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'empty' },
+    cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'no_settings_ack' },
   });
   try {
     // 写入未批准的 .mcp.json 服务器以触发禁用名单安全设置层
