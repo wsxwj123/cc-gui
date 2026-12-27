@@ -130,10 +130,11 @@ export function isSafeGitArgs(args) {
  * · 其余形态要求 cwd 已信任,否则抛 WORKSPACE_NOT_TRUSTED。
  */
 export async function gitIn(cwd, args, opts = {}) {
-  if (isTrustedSync(cwd)) return execFileP('git', ['-C', cwd, ...args], opts);
-  if (isSafeGitArgs(args)) return execFileP('git', ['-C', cwd, ...args], { ...opts, env: noLazyFetchEnv(opts.env || process.env) });
+  const execOpts = { windowsHide: true, ...opts };
+  if (isTrustedSync(cwd)) return execFileP('git', ['-C', cwd, ...args], execOpts);
+  if (isSafeGitArgs(args)) return execFileP('git', ['-C', cwd, ...args], { ...execOpts, env: noLazyFetchEnv(opts.env || process.env) });
   if (!(await isWorkspaceTrusted(cwd))) throw notTrustedError(cwd);
-  return execFileP('git', ['-C', cwd, ...args], opts);
+  return execFileP('git', ['-C', cwd, ...args], execOpts);
 }
 
 /**

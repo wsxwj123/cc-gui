@@ -88,20 +88,32 @@ export const isValidCommitSha = (s) => typeof s === 'string' && COMMIT_SHA_RE.te
 
 /**
  * 向上查找所在仓库主工作树根；在 linked worktree 内调用时通过 --git-common-dir 归一至主仓根。
+ * 子模块（.git/modules/<name>）与 --separate-git-dir 下 common-dir 末段并非 .git，直接返回当前工作树顶层目录。
  */
 export async function findGitRoot(start, { signal, timeoutMs = 5000 } = {}) {
   let cwd = start;
   for (let i = 0; i < 24 && cwd; i += 1) {
     if (signal?.aborted) throw Object.assign(new Error('操作已中止'), { code: 'ABORT_ERR', name: 'AbortError' });
+    let hasDotGit = false;
     try {
       await stat(join(cwd, '.git'));
+      hasDotGit = true;
+    } catch {}
+    if (hasDotGit) {
+      if (signal?.aborted) throw Object.assign(new Error('操作已中止'), { code: 'ABORT_ERR', name: 'AbortError' });
       try {
         const { stdout } = await gitIn(cwd, ['rev-parse', '--git-common-dir'], { timeout: timeoutMs, signal });
-        return dirname(pathResolve(cwd, stdout.trim()));
-      } catch {
+        const rawCommonDir = stdout.trim();
+        if (rawCommonDir) {
+          const commonDir = pathResolve(cwd, rawCommonDir);
+          if (basename(commonDir).toLowerCase() === '.git') return dirname(commonDir);
+        }
+        return cwd;
+      } catch (err) {
+        if (signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError' || err?.killed) throw err;
         return cwd;
       }
-    } catch {}
+    }
     const parent = dirname(cwd);
     if (parent === cwd) break;
     cwd = parent;

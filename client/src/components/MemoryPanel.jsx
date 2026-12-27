@@ -138,22 +138,6 @@ function ClaudeMdEditor({ cwd }) {
   );
 }
 
-// 跨平台路径归一化，用于比对 memoryRoot 与当前 cwd 是否指向同一目录（兼容 / 与 \ 及 Windows 盘符大小写）。
-function normalizePathForCompare(p) {
-  const raw = String(p ?? '').trim();
-  if (!raw) return '';
-  let s = raw;
-  if (/^\\\\\?\\UNC\\/i.test(s)) s = `\\\\${s.slice(8)}`;
-  else if (s.startsWith('\\\\?\\')) s = s.slice(4);
-  s = s.replace(/\\/g, '/');
-  if (/^[A-Za-z]:/.test(s)) {
-    s = s.replace(/\/+$/, '');
-    if (/^[A-Za-z]:$/.test(s)) s += '/';
-    return s.toLowerCase();
-  }
-  return s.replace(/\/+$/, '') || '/';
-}
-
 function formatMemoryKb(bytes, limitBytes) {
   const n = Number(bytes) || 0;
   const kb = n / 1000;
@@ -169,6 +153,7 @@ function AutoMemoryTab({ cwd }) {
   const [entries, setEntries] = useState([]);
   const [indexStats, setIndexStats] = useState(null);
   const [memoryRoot, setMemoryRoot] = useState('');
+  const [alignedToGitRoot, setAlignedToGitRoot] = useState(false);
   const ms = useMultiSelect();
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
@@ -186,6 +171,7 @@ function AutoMemoryTab({ cwd }) {
       setEntries([]);
       setIndexStats(null);
       setMemoryRoot('');
+      setAlignedToGitRoot(false);
       setLoading(false);
       setErr('请先在左侧选择一个工作区');
       return;
@@ -199,8 +185,13 @@ function AutoMemoryTab({ cwd }) {
       setEntries(d.entries || []);
       setIndexStats(d.indexStats || null);
       setMemoryRoot(typeof d.memoryRoot === 'string' ? d.memoryRoot : '');
+      setAlignedToGitRoot(Boolean(d.alignedToGitRoot));
     } catch (e) {
       if (seq !== loadSeqRef.current) return;
+      setEntries([]);
+      setIndexStats(null);
+      setMemoryRoot('');
+      setAlignedToGitRoot(false);
       setErr(e.message);
     }
     if (seq === loadSeqRef.current) setLoading(false);
@@ -208,8 +199,10 @@ function AutoMemoryTab({ cwd }) {
 
   useEffect(() => {
     setEditing(null);
+    setEntries([]);
     setIndexStats(null);
     setMemoryRoot('');
+    setAlignedToGitRoot(false);
     ms.exit();
     load();
   }, [load]);
@@ -291,9 +284,7 @@ function AutoMemoryTab({ cwd }) {
   const lineLimit = indexStats?.lineLimit ?? 200;
   const byteLimit = indexStats?.byteLimit ?? 25_000;
   const kbLimit = Math.round(byteLimit / 1000);
-  const alignedToGitRoot = Boolean(
-    memoryRoot && cwd && normalizePathForCompare(memoryRoot) !== normalizePathForCompare(cwd),
-  );
+  const showGitRootHint = Boolean(alignedToGitRoot && memoryRoot);
   const memoryRootName = memoryRoot
     ? (memoryRoot.replace(/[/\\]+$/, '').split(/[/\\]/).pop() || memoryRoot)
     : '';
@@ -325,7 +316,7 @@ function AutoMemoryTab({ cwd }) {
               </span>
             </div>
           )}
-          {alignedToGitRoot && (
+          {showGitRootHint && (
             <div
               className="text-[10px] text-ink-muted font-body mt-0.5 flex items-center gap-1 min-w-0"
               title={memoryRoot}

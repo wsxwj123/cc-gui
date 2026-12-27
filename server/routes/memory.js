@@ -162,13 +162,13 @@ function memoryRootOf(gate, resolved) {
   return resolved.canonical || gate.real || gate.lexical;
 }
 
-// cwd → { dir, registered, memoryRoot } 或 { status, error }(r243 + r311)。
+// cwd → { dir, registered, memoryRoot, alignedToGitRoot } 或 { status, error }(r243 + r311)。
 // 1. 先过首道路径门禁(允许不存在:目录已删的工作区仍可查看、清理它的记忆;空串、相对路径、非字符串 400;越界 403;超时 504)。
 // 2. 整次路径门禁、git 主仓根解析与目录名换算共享 5 秒上限,任一步超时统一返回 504。
 // 3. cwd 目录存在时尝试用 findGitRoot 归一到 Git 主仓根目录(子目录与 linked worktree),且对 gitRoot 再过一次门禁;
 //    未过门禁(如指向 $HOME 外未登记主仓)绝不采用 gitRoot,直接回退按 cwd 自身处理。
-// 4. 若主仓已登记(projects/<名> 为真实目录,lstat 不跟随链接)→ 用主仓;若主仓未登记但 cwd 自身已登记 → 回退 cwd(历史兼容);
-//    都未登记 → 返回主仓(registered: false),写入仍严守 R219-1(403 未登记,不新建登记)。
+// 4. 若主仓已登记(projects/<名> 为真实目录,lstat 不跟随链接)→ 用主仓(alignedToGitRoot: true);若主仓未登记但 cwd 自身已登记 →
+//    回退 cwd(历史兼容,alignedToGitRoot: false);都未登记 → 返回主仓(registered: false,alignedToGitRoot: true),写入仍严守 R219-1。
 async function memoryDirFor(cwd) {
   const deadline = Date.now() + MEMORY_DIR_TIMEOUT_MS;
   const left = () => deadline - Date.now();
@@ -184,12 +184,19 @@ async function memoryDirFor(cwd) {
     const rem = left();
     if (!(rem > 0)) return timeoutRes();
     const ac = new AbortController();
+    let gitTimedOut = false;
+    // 外层 withTimeout + AbortController 作为唯一超时源，findGitRoot 内部超时略宽避免先于外层触发而静默降级
     const gitRoot = await withTimeout(
-      findGitRoot(g.real, { signal: ac.signal, timeoutMs: rem }).catch(() => null),
+      findGitRoot(g.real, { signal: ac.signal, timeoutMs: rem + 1500 }).catch((err) => {
+        if (ac.signal.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError' || err?.killed) {
+          gitTimedOut = true;
+        }
+        return null;
+      }),
       rem,
       () => ac.abort(),
     );
-    if (gitRoot === TIMEOUT_SENTINEL) return timeoutRes();
+    if (gitRoot === TIMEOUT_SENTINEL || gitTimedOut) return timeoutRes();
     if (gitRoot && normPath(gitRoot) !== normPath(g.real)) {
       const gg = await checkWorkspacePath(gitRoot, { label: 'cwd', mustExist: false, timeoutMs: left() });
       if (gg.ok) {
@@ -213,7 +220,12 @@ async function memoryDirFor(cwd) {
     if (mainReg.timedOut) return timeoutRes();
     const mainMemoryRoot = memoryRootOf(gitRootGate, mainResolved);
     if (mainReg.registered) {
-      return { dir: join(mainProjectDir, 'memory'), registered: true, memoryRoot: mainMemoryRoot };
+      return {
+        dir: join(mainProjectDir, 'memory'),
+        registered: true,
+        memoryRoot: mainMemoryRoot,
+        alignedToGitRoot: true,
+      };
     }
 
     const cwdRem = left();
@@ -227,9 +239,19 @@ async function memoryDirFor(cwd) {
     const cwdReg = await isRegisteredProjectDir(cwdProjectDir, left);
     if (cwdReg.timedOut) return timeoutRes();
     if (cwdReg.registered) {
-      return { dir: join(cwdProjectDir, 'memory'), registered: true, memoryRoot: memoryRootOf(g, cwdResolved) };
+      return {
+        dir: join(cwdProjectDir, 'memory'),
+        registered: true,
+        memoryRoot: memoryRootOf(g, cwdResolved),
+        alignedToGitRoot: false,
+      };
     }
-    return { dir: join(mainProjectDir, 'memory'), registered: false, memoryRoot: mainMemoryRoot };
+    return {
+      dir: join(mainProjectDir, 'memory'),
+      registered: false,
+      memoryRoot: mainMemoryRoot,
+      alignedToGitRoot: true,
+    };
   }
 
   const cwdRem = left();
@@ -246,6 +268,7 @@ async function memoryDirFor(cwd) {
     dir: join(cwdProjectDir, 'memory'),
     registered: cwdReg.registered,
     memoryRoot: memoryRootOf(g, cwdResolved),
+    alignedToGitRoot: false,
   };
 }
 
@@ -274,7 +297,7 @@ router.get('/memory/entries', async (req, res) => {
   if (!cwd) return res.status(400).json({ error: 'cwd 必填' });
   const m = await memoryDirFor(req.query.cwd);
   if (!m.dir) return res.status(m.status).json({ error: m.error });
-  const { dir, memoryRoot } = m;
+  const { dir, memoryRoot, alignedToGitRoot } = m;
   if (!m.registered) {
     return res.json({
       dir,
@@ -282,6 +305,7 @@ router.get('/memory/entries', async (req, res) => {
       entries: [],
       indexStats: computeMemoryIndexStats('', false),
       memoryRoot,
+      alignedToGitRoot: Boolean(alignedToGitRoot),
     }); // 合规但未登记:没有自动记忆
   }
   const entries = [];
@@ -313,6 +337,7 @@ router.get('/memory/entries', async (req, res) => {
     entries,
     indexStats: computeMemoryIndexStats(index, indexExists),
     memoryRoot,
+    alignedToGitRoot: Boolean(alignedToGitRoot),
   });
 });
 
