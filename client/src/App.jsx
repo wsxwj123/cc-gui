@@ -2777,8 +2777,8 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
     let cancelled = false;
     let retryTimer = null;
     // 首页没有会话,不带会话编号;后端返回旧值(native.stale)时 3 秒后再取一次,重取的那次不再接着重取
-    const load = (allowRetry = true) => {
-      fetchSlashCommands(project?.path || '')
+    const load = (allowRetry = true, { refresh = false } = {}) => {
+      fetchSlashCommands(project?.path || '', refresh ? { refresh: true } : undefined)
         .then((d) => {
           if (cancelled) return;
           setSlash(d);
@@ -2788,8 +2788,15 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
     };
     load();
     const onFocus = () => load();
+    const onPluginsChanged = () => load(true, { refresh: true });
     window.addEventListener('focus', onFocus);
-    return () => { cancelled = true; clearTimeout(retryTimer); window.removeEventListener('focus', onFocus); };
+    window.addEventListener('cgui:plugins-changed', onPluginsChanged);
+    return () => {
+      cancelled = true;
+      clearTimeout(retryTimer);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('cgui:plugins-changed', onPluginsChanged);
+    };
   }, [project?.path]);
   const filteredCmds = filterSlashCommands(slash.commands, text, slash.isAnthropic);
   useEffect(() => {

@@ -43,7 +43,9 @@ import { cleanChildEnv, stripHostClaudeEnv } from '../utils/child-env.js';
 export { cleanChildEnv, stripHostClaudeEnv };
 import { beginHandoff, abortHandoff, noteLifecycle, noteSlotEnded, markLaterWithoutLifecycle, registerSlot, unregisterSlot, withdrawUuidsOfSlot, withdrawPendingOfSlot, pendingHandoffs, interruptCancelQueuedOfSlot, handoffVerdictOf, handoffStateOf, sessionHandoffs, withdrawUuids as withdrawSessionUuids } from '../services/handoff-ledger.js';
 import { liveRegistration } from '../services/cli-session-registry.js';
-import { setLiveQueryLookup, pickLiveQueries } from '../services/native-catalog.js';
+import { setLiveQueryLookup, pickLiveQueries, cliConfigDir as resolveCliConfigDir } from '../services/native-catalog.js';
+import { setPluginReloader } from '../services/plugin-reload.js';
+import { sanitizePluginErrorText } from '../utils/plugin-git-url.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
 import { NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, isDangerousCommand, isNarrowConfirmCommand, modeBreadth, nativeModeHookDecision, strictestPermissionMode } from '../utils/perm-shared.js';
 import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
@@ -2506,7 +2508,7 @@ export function resolveSnapshotOn() {
 // (r89 实测:第 2/3 回合不再弹卡),为它重建进程 = 纯浪费一次全量前缀失配。
 // 拆法:非 permissions 部分取内容指纹进键(env/hooks/model 等是 spawn 时定死的,必须冷启);
 // permissions 只有【外部】改动才推进代数进键。
-let settingsSplitCache = { mtime: -1, nonPerm: '', perm: '' };
+let settingsSplitCache = { path: '', mtime: -1, nonPerm: '', perm: '', pluginsFp: '' };
 let lastPermFp = null;      // 上次观测到的 permissions 指纹(null = 尚未建立基线)
 let permEpoch = 0;          // 外部权限改动代数
 let pendingSelfPermWrite = false;
@@ -2541,24 +2543,75 @@ export function withMcpWsEpoch(compatKey, epoch) {
   return JSON.stringify(key);
 }
 
+// r318: 仅同步兼容键中的 pluginsFp 与 pluginStamp，严禁触碰 settingsFp / permEpoch / mcpStampMtime / mcpWs，
+// 并保持 mcpWs 仍在最后一位（与 chatCompatKey 输出顺序逐字一致）。
+export function withPluginStateSynced(compatKey, { pluginsFp = '', pluginStamp = '' } = {}) {
+  if (typeof compatKey !== 'string') return compatKey;
+  let key;
+  try { key = JSON.parse(compatKey); } catch { return compatKey; }
+  if (!key || typeof key !== 'object' || Array.isArray(key)) return compatKey;
+  const hadMcpWs = Object.hasOwn(key, 'mcpWs');
+  const mcpWsVal = key.mcpWs;
+  delete key.pluginsFp;
+  delete key.pluginStamp;
+  delete key.mcpWs;
+  if (typeof pluginsFp === 'string' && pluginsFp) key.pluginsFp = pluginsFp;
+  if (typeof pluginStamp === 'string' && pluginStamp) key.pluginStamp = pluginStamp;
+  if (hadMcpWs) key.mcpWs = mcpWsVal;
+  return JSON.stringify(key);
+}
+
 export function noteSelfPermissionWrite() { pendingSelfPermWrite = true; } // export 仅为可单测
 
 function readSettingsSplit() {
+  const cfg = resolveCliConfigDir(process.env, homedir());
+  const settingsPath = !cfg.unsafe ? cfg.settingsFile : pathJoin(homedir(), '.claude', 'settings.json');
   let mtime = 0;
-  try { mtime = statSync(pathJoin(homedir(), '.claude', 'settings.json')).mtimeMs; } catch {}
-  if (mtime === settingsSplitCache.mtime) return settingsSplitCache;   // 快路:IO 与旧版等价
-  let nonPerm = '', perm = '';
+  try { mtime = statSync(settingsPath).mtimeMs; } catch {}
+  if (settingsSplitCache.path === settingsPath && mtime === settingsSplitCache.mtime) return settingsSplitCache;   // 快路:IO 与旧版等价
+  let nonPerm = '', perm = '', pluginsFp = '';
   try {
-    const s = JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8')) || {};
+    const s = JSON.parse(readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '')) || {};
     perm = JSON.stringify(s.permissions ?? null);
     delete s.permissions;
+    // r318: 拆分插件相关配置指纹，使热重载成功时可仅同步 pluginsFp 而不掩盖 Provider/MCP/权限改动。
+    if (Object.hasOwn(s, 'enabledPlugins') || Object.hasOwn(s, 'extraKnownMarketplaces')) {
+      pluginsFp = createHash('sha1').update(JSON.stringify({
+        enabledPlugins: s.enabledPlugins ?? null,
+        extraKnownMarketplaces: s.extraKnownMarketplaces ?? null,
+      })).digest('hex');
+    }
+    delete s.enabledPlugins;
+    delete s.extraKnownMarketplaces;
     // 取 sha1 摘要而不是原文:这一串会进常驻进程复用键(chatCompatKey 的返回值会被日志/
     // 诊断输出携带),settings.json 的 env 里有明文 API key,原文进键 = 凭证外泄面。
     // 摘要满足键的全部需求(同内容同值、任何改动即变),不需要可逆。
     nonPerm = createHash('sha1').update(JSON.stringify(s)).digest('hex');
-  } catch { nonPerm = 'unreadable:' + mtime; perm = 'unreadable:' + mtime; }  // 读不出/坏 JSON → 恒变 → 保守冷启
-  settingsSplitCache = { mtime, nonPerm, perm };
+  } catch (err) {
+    nonPerm = 'unreadable:' + mtime;
+    perm = 'unreadable:' + mtime;
+    // 文件不存在(ENOENT)时 pluginsFp 保持空串(零插件配置时兼容键与基线逐字一致);坏 JSON 则保守冷启。
+    pluginsFp = err?.code === 'ENOENT' ? '' : ('unreadable:' + mtime);
+  }  // 读不出/坏 JSON → 恒变 → 保守冷启
+  settingsSplitCache = { path: settingsPath, mtime, nonPerm, perm, pluginsFp };
   return settingsSplitCache;
+}
+
+function readPluginStamp() {
+  const file = pathJoin(homedir(), '.claude', 'gui', 'plugin-config.stamp');
+  try {
+    const st = statSync(file);
+    const content = readFileSync(file, 'utf8').trim();
+    return `${st.mtimeMs}:${content}`;
+  } catch {
+    return '';
+  }
+}
+
+function readCurrentPluginCompatSnapshot() {
+  const { pluginsFp } = readSettingsSplit();
+  const pluginStamp = readPluginStamp();
+  return { pluginsFp, pluginStamp };
 }
 
 let cuGrantsCompatCache = { file: '', ino: -1, mtimeMs: -1, size: -1, disableBrowserTools: false };
@@ -2608,7 +2661,8 @@ function resolveCuDisableBrowserTools(explicit) {
 }
 
 export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone, cuDisableBrowserTools, headless, denyInsteadOfPrompting, disableResponseCompression }) { // export 仅为可单测
-  const { nonPerm, perm } = readSettingsSplit();
+  const { nonPerm, perm, pluginsFp } = readSettingsSplit();
+  const pluginStamp = readPluginStamp();
   if (lastPermFp === null) lastPermFp = perm;              // 首次调用建基线,不推进代数
   else if (perm !== lastPermFp) {
     lastPermFp = perm;
@@ -2681,6 +2735,9 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
     ...(denyInsteadOfPrompting ? { denyInsteadOfPrompting: 1 } : {}),
     // r312: 禁用响应压缩环境变量（spawn 时定死）；仅开启时出现，关闭时键与改动前逐字相同。
     ...(disableResponseCompression ? { disableResponseCompression: 1 } : {}),
+    // r318: 插件配置指纹与插件换代戳；默认为空时省略(与基线逐字一致)，热重载成功仅同步这两键(见 withPluginStateSynced)。
+    ...(pluginsFp ? { pluginsFp } : {}),
+    ...(pluginStamp ? { pluginStamp } : {}),
     // r230:这个工作区的 MCP 代数(按工作区停用 / 启用 MCP 服务器后加一);必须排在最后,为 0 时不出现(见 withMcpWsEpoch)。
     ...(mcpWs ? { mcpWs } : {}),
   });
@@ -4225,6 +4282,9 @@ async function handleChatPost(req, res) {
     queuedTurn: false,
     cliPid: null,            // r223 第二批第 18 条:开发包起的命令行进程号(onProcessSpawned),核对接口排除自己的登记用
     cliInitSeen: false,      // r223 第三批第 27 条:进程是否已输出过 system/init(之前不按能力表判旧版,见 pushToBusySlot)
+    cliInitPending: false,   // r318:SDK initialize 控制握手是否仍在进行中
+    reloadingPlugins: false, // r318:是否正在执行安全热重载(防重复并发热重载)
+    pluginReloadTimedOut: false, // r318:单槽热重载超时退池标志(晚到结果绝不回写 compatKey)
     cancelQueuedInterrupt: null, // r223 修:最近一次带 cancel_queued 的中断的记号(registerLedgerSlot 发出时置,hard 停回合读)
     // r151q 第 9 项 (a):本回合是不是内部回合(跨会话自动处理)且还在跑。复用开新回合时重写,回合收尾时清掉。
     internalTurn: !!internal,
@@ -4467,6 +4527,17 @@ async function handleChatPost(req, res) {
     const qq = query({ prompt: activeGate ? activeGate.iterable : input.iterable, options });
     let init = null;
     try { init = qq.initializationResult?.() ?? null; } catch {}
+    if (init && typeof init.then === 'function') {
+      slot.cliInitPending = true;
+      const trackedInit = init;
+      slot._trackedInit = trackedInit;
+      trackedInit.then(
+        () => { if (slot._trackedInit === trackedInit) slot.cliInitPending = false; },
+        () => { if (slot._trackedInit === trackedInit) slot.cliInitPending = false; },
+      );
+    } else {
+      slot.cliInitPending = false;
+    }
     // r225:能力探测(不 await,不挡发送);探到的结果只影响之后新起的进程。
     if (init) init.then((r) => noteHookOnFailureSupport(claudePath, r), () => {});
     if (init) init.then((r) => { const v = parseCliVersion(r?.claude_code_version); if (v) slot.cliVersion = v; }, () => {});
@@ -4543,6 +4614,7 @@ async function handleChatPost(req, res) {
   // 已在关闭中(停止、关旧开新、删除)的不碰:关闭方自己掌握关输入的时机(停止要先经输入发 stopTask / interrupt)。返回是否关了。
   const closeIdleWithoutBgTasks = () => {
     if (!slot.idle || slot.keepAlive || slot.closing || slot.pumpEnded) return false;
+    if (slot.reloadingPlugins || slot.reservedBy) return false;
     if (hasFreshLiveTask(slot.liveTasks, Date.now())) return false;
     // r223(接口 3.7 ③):还有交给命令行、没有终态的排队消息(finalize 的 holdForQueued)→ 不关:关了输入命令行会先把它们跑完再退,
     // 那一轮的输出没有接流的空闲段可接。调用方照旧再挂一次检查,编号都有终态(开始了 / 撤回了)后照常关。
@@ -4635,6 +4707,10 @@ async function handleChatPost(req, res) {
         const now = Date.now();
         const idleMs = idleMsNow();
         if (idleMs === null) { slot.idleTimer = null; return; } // 用户中途改成 never:不再自动关
+        if (slot.reloadingPlugins || slot.reservedBy) {
+          slot.idleTimer = setTimeout(idleReclaim, idleMs);
+          return;
+        }
         if (hasFreshLiveTask(slot.liveTasks, now)) {
           slot.idleTimer = setTimeout(idleReclaim, idleMs);
           return;
@@ -5256,8 +5332,199 @@ export function beginSessionModeSwitch(switchKey) {
 // 跨会话判定的"存活进程档位"用同一判据。关闭中、输入已关的进程不收切档请求、不计数、档位字段不动:它们不再接新回合,手上通常
 // 也没有回合;输入关了控制请求本就送不到(取代 r151d 的"输入已关只改本地档位、算收下"—— 那会造出本地档位与命令行档位对不上的进程)。
 function slotUsable(slot) {
-  return slot.exitCode === null && !slot.pumpEnded && !slot.closing && !slot.input?.isClosed?.();
+  return slot.exitCode === null && !slot.pumpEnded && !slot.closing && !slot.pluginReloadTimedOut && !slot.input?.isClosed?.();
 }
+
+// ── r318: 常驻会话安全热重载（reloadPlugins({ refuseIfBusy: true })） ─────────────────────────
+export const PLUGIN_RELOAD_CAPABILITY = 'reload_plugins_refuse_if_busy_v1';
+export const LIVE_PLUGIN_RELOAD_TIMEOUT_MS = 10 * 1000;
+let pluginReloadSeq = 0;
+
+export function sanitizeReloadReasonText(raw, limit = 200) {
+  return sanitizePluginErrorText(raw, limit)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, limit);
+}
+
+/**
+ * 对当前存活且可用的常驻会话并行执行安全热重载（单槽隔离，不中断忙碌/初始化/旧版会话）。
+ * procs / readSnap 仅用于白盒单测注入。
+ */
+export async function reloadPluginsInActiveProcesses({
+  sessionId = null,
+  timeoutMs = LIVE_PLUGIN_RELOAD_TIMEOUT_MS,
+  procs = activeProcesses,
+  readSnap = readCurrentPluginCompatSnapshot,
+} = {}) {
+  const candidates = [];
+  for (const slot of procs.values()) {
+    if (!slot || !slotUsable(slot) || slot.pluginReloadTimedOut) continue;
+    if (sessionId && slot.sessionId !== sessionId) continue;
+    candidates.push(slot);
+  }
+
+  const sessions = await Promise.all(candidates.map(async (slot) => {
+    const sid = slot.sessionId || null;
+    if (!slot.cliInitSeen || slot.cliInitPending) {
+      return {
+        sessionId: sid,
+        status: 'busy',
+        code: 'reload_plugins_initializing',
+        reason: '会话正在初始化中，已跳过热重载，请稍后重试或下一回合自动生效',
+      };
+    }
+    if (slot.reloadingPlugins) {
+      return {
+        sessionId: sid,
+        status: 'busy',
+        code: 'reload_plugins_busy',
+        reason: '该会话正在执行热重载，已跳过重复请求',
+      };
+    }
+
+    const isBusyNow = () => !slot.idle || Boolean(slot.reservedBy) || hasFreshNonShellTask(slot.liveTasks);
+    const supportsSafeReload = typeof slot.query?.reloadPlugins === 'function'
+      && Array.isArray(slot.cliCapabilities)
+      && slot.cliCapabilities.includes(PLUGIN_RELOAD_CAPABILITY);
+
+    if (!supportsSafeReload) {
+      if (isBusyNow()) {
+        return {
+          sessionId: sid,
+          status: 'busy',
+          code: 'reload_plugins_busy',
+          reason: '会话正在运行中，已跳过热重载，待空闲后重试或下一条消息自动生效',
+        };
+      }
+      return {
+        sessionId: sid,
+        status: 'unsupported',
+        code: 'reload_plugins_unsupported',
+        reason: '当前会话 CLI 不支持安全热重载，新插件将在下一条消息自动生效',
+      };
+    }
+
+    if (isBusyNow()) {
+      return {
+        sessionId: sid,
+        status: 'busy',
+        code: 'reload_plugins_busy',
+        reason: '会话正在运行中，已跳过热重载，待空闲后重试或下一条消息自动生效',
+      };
+    }
+
+    // 独占占位 + 发起前磁盘快照（防热重载期间外部并发改动产生 TOCTOU）
+    const token = `plugin-reload-${++pluginReloadSeq}`;
+    slot.reservedBy = token;
+    slot.reloadingPlugins = true;
+    const beforeSnap = readSnap();
+
+    const TIMEOUT_SENTINEL = Symbol('plugin-reload-timeout');
+    const reloadPromise = Promise.resolve().then(() => slot.query.reloadPlugins({ refuseIfBusy: true }));
+    // 独立挂载 catch 包装，彻底消除超时后晚到 reject 引发的 UnhandledPromiseRejection
+    const settledPromise = reloadPromise.then(
+      (value) => ({ ok: true, value }),
+      (err) => ({ ok: false, err }),
+    );
+
+    let timer = null;
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(TIMEOUT_SENTINEL), timeoutMs);
+      timer.unref?.();
+    });
+
+    const raceResult = await Promise.race([settledPromise, timeoutPromise]);
+    if (timer) clearTimeout(timer);
+
+    // 全部状态变更收敛至唯一 if / else 分支
+    if (raceResult === TIMEOUT_SENTINEL) {
+      slot.pluginReloadTimedOut = true;
+      slot.closing = true;
+      if (slot.reservedBy === token) slot.reservedBy = null;
+      try { slot.input?.close?.(); } catch {}
+      settledPromise.finally(() => {
+        slot.reloadingPlugins = false;
+      });
+      return {
+        sessionId: sid,
+        status: 'failed',
+        code: 'reload_plugins_failed',
+        reason: '热重载超时，该会话将在下一条消息自动重启生效',
+      };
+    }
+
+    slot.reloadingPlugins = false;
+    if (slot.reservedBy === token) slot.reservedBy = null;
+
+    if (raceResult.ok) {
+      if (slot.pluginReloadTimedOut || !slotUsable(slot)) {
+        return {
+          sessionId: sid,
+          status: 'failed',
+          code: 'reload_plugins_failed',
+          reason: '热重载期间会话已关闭或退出，新插件将在下一条消息生效',
+        };
+      }
+      const val = (raceResult.value && typeof raceResult.value === 'object') ? raceResult.value : {};
+      const pluginCount = Array.isArray(val.plugins) ? val.plugins.length : (Number.isFinite(val.pluginCount) ? val.pluginCount : 0);
+      const commandCount = Array.isArray(val.commands) ? val.commands.length : (Number.isFinite(val.commandCount) ? val.commandCount : 0);
+      const agentCount = Array.isArray(val.agents) ? val.agents.length : (Number.isFinite(val.agentCount) ? val.agentCount : 0);
+      const mcpServerCount = Array.isArray(val.mcpServers) ? val.mcpServers.length : (Number.isFinite(val.mcpServerCount) ? val.mcpServerCount : 0);
+      const rawErrCount = Number.isFinite(val.error_count) ? val.error_count : (Number.isFinite(val.errorCount) ? val.errorCount : 0);
+      const errorCount = Math.max(0, Math.trunc(rawErrCount));
+      if (errorCount === 0) {
+        slot.compatKey = withPluginStateSynced(slot.compatKey, beforeSnap);
+      }
+      return {
+        sessionId: sid,
+        status: 'reloaded',
+        pluginCount,
+        commandCount,
+        agentCount,
+        mcpServerCount,
+        errorCount,
+      };
+    }
+
+    const err = raceResult.err;
+    const errCode = typeof err?.errorCode === 'string' ? err.errorCode : '';
+    const errMsg = typeof err?.message === 'string' ? err.message : String(err || '');
+    if (errCode === 'reload_plugins_busy' || /session is busy/i.test(errMsg)) {
+      return {
+        sessionId: sid,
+        status: 'busy',
+        code: 'reload_plugins_busy',
+        reason: '会话正忙，已跳过热重载，待空闲后重试或下一条消息自动生效',
+      };
+    }
+    if (/unsupported|unknown control request/i.test(errMsg)) {
+      return {
+        sessionId: sid,
+        status: 'unsupported',
+        code: 'reload_plugins_unsupported',
+        reason: '当前会话 CLI 不支持安全热重载，新插件将在下一条消息自动生效',
+      };
+    }
+    return {
+      sessionId: sid,
+      status: 'failed',
+      code: 'reload_plugins_failed',
+      reason: sanitizeReloadReasonText(errMsg) || '热重载失败，新插件将在下一条消息自动生效',
+    };
+  }));
+
+  const summary = { total: sessions.length, reloaded: 0, busy: 0, unsupported: 0, failed: 0, sessions };
+  for (const s of sessions) {
+    if (s.status === 'reloaded') summary.reloaded += 1;
+    else if (s.status === 'busy') summary.busy += 1;
+    else if (s.status === 'unsupported') summary.unsupported += 1;
+    else summary.failed += 1;
+  }
+  return summary;
+}
+
+setPluginReloader(reloadPluginsInActiveProcesses);
 
 // ── r151g 项2:按会话记"切档代数 + 确认档位" ─────────────────────────────────────────────
 // 一条消息进来时记下当时的代数(handleChatPost 的 modeGenAtEntry);切档请求完成时(200 或 409 都算)
