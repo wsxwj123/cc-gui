@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import {
   WIN_SDK_FAKE_CLI_SKIP,
   createIsolatedServer as _createIsolatedServer,
+  sleep,
 } from './helpers/harness.mjs';
 
 const createIsolatedServer = (tag, opts = {}) => _createIsolatedServer(tag, { portRange: [6730, 6739], ...opts });
@@ -66,8 +67,8 @@ test('T16 [正常主路径与边界钳位·行为16] GET /api/subscription-usage
   }
 });
 
-test('T17 [边界与错误契约·行为17] utilization_precise 缺失/null/非法返回 null；基础 utilization 为 null 整段为 null；全缺失返回 CLI_RESPONSE_INVALID', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
-  // 1) utilization_precise 缺失 / null / 非法字符串 → percentPrecise 均为 null
+test('T17 [边界与错误契约·行为17] utilization_precise 缺失/null/非法返回 null（含 modelScoped[]）；基础 utilization 为 null 整段为 null；全缺失返回 CLI_RESPONSE_INVALID；临时失败降级 stale 保留 percentPrecise', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
+  // 1) utilization_precise 缺失 / null / 非法字符串（含分模型窗口 modelScoped[]）→ 缺失时 percentPrecise 为 null、有效值保留 1 位小数
   const inst1 = await createIsolatedServer('t17a', {
     cliConfig: {
       version: '2.1.358 (Claude Code)',
@@ -76,15 +77,22 @@ test('T17 [边界与错误契约·行为17] utilization_precise 缺失/null/非�
         rate_limits: {
           five_hour: { utilization: 42, resets_at: '2027-01-01T00:00:00Z' },
           seven_day: { utilization: 65, utilization_precise: null, resets_at: '2027-01-05T00:00:00Z' },
+          seven_day_opus: { utilization: 33, resets_at: '2027-01-05T00:00:00Z' },
           seven_day_sonnet: { utilization: 18, utilization_precise: 'not-a-number', resets_at: '2027-01-05T00:00:00Z' },
+          model_scoped: [
+            { display_name: 'Opus', rate_limit_type: 'seven_day_opus', utilization: 33, resets_at: '2027-01-05T00:00:00Z' },
+            { display_name: 'Sonnet', rate_limit_type: 'seven_day_sonnet', utilization: 18, utilization_precise: 'not-a-number', resets_at: '2027-01-05T00:00:00Z' },
+            { display_name: 'Haiku', rate_limit_type: 'seven_day_haiku', utilization: 10, utilization_precise: 9.84, resets_at: '2027-01-05T00:00:00Z' },
+          ],
         },
       },
     },
   });
   try {
     const r1 = await inst1.api('GET', '/api/subscription-usage?probe=1');
+    const firstProbeAt = Date.now();
     assert.equal(r1.status, 200, r1.text);
-    assert.equal(r1.body?.status, 'available');
+    assert.equal(r1.body?.status, 'available', r1.text);
     assert.equal(Object.prototype.hasOwnProperty.call(r1.body.session || {}, 'percentPrecise'), true, `session 须显式包含 percentPrecise 字段: ${r1.text}`);
     assert.equal(r1.body.session?.percent, 42);
     assert.equal(r1.body.session?.percentPrecise, null);
@@ -92,59 +100,123 @@ test('T17 [边界与错误契约·行为17] utilization_precise 缺失/null/非�
     assert.equal(r1.body.weekAll?.percent, 65);
     assert.equal(r1.body.weekAll?.percentPrecise, null);
     assert.equal(Object.prototype.hasOwnProperty.call(r1.body.weekScoped || {}, 'percentPrecise'), true);
-    assert.equal(r1.body.weekScoped?.percent, 18);
+    assert.equal(r1.body.weekScoped?.percent, 33);
     assert.equal(r1.body.weekScoped?.percentPrecise, null);
+
+    assert.equal(Array.isArray(r1.body.modelScoped), true, `应返回 modelScoped 数组: ${r1.text}`);
+    assert.equal(r1.body.modelScoped.length, 3, `modelScoped 应包含 3 个分模型窗口: ${r1.text}`);
+    for (const item of r1.body.modelScoped) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(item || {}, 'percentPrecise'),
+        true,
+        `modelScoped[] 每个元素须显式含 percentPrecise 字段: ${JSON.stringify(item)}`,
+      );
+    }
+    const opus1 = r1.body.modelScoped.find((x) => x.label === 'Opus');
+    const sonnet1 = r1.body.modelScoped.find((x) => x.label === 'Sonnet');
+    const haiku1 = r1.body.modelScoped.find((x) => x.label === 'Haiku');
+    assert.ok(opus1 && sonnet1 && haiku1, `modelScoped 应包含 Opus/Sonnet/Haiku: ${JSON.stringify(r1.body.modelScoped)}`);
+    assert.equal(opus1.percent, 33);
+    assert.equal(opus1.percentPrecise, null);
+    assert.equal(sonnet1.percent, 18);
+    assert.equal(sonnet1.percentPrecise, null);
+    assert.equal(haiku1.percent, 10);
+    assert.equal(haiku1.percentPrecise, 9.8);
+
+    // 预置 inst1 下一次探测临时失败，等待 60s 缓存窗期间并发完成子场景 2、3
+    inst1.setCliConfig({ usageError: 'simulated temporary outage' });
+
+    // 2) 单窗口基础 utilization 为 null（即使带了 utilization_precise）→ 该段返回 null，不伪造 0/0.0；单独 seven_day_opus 缺失 precise 返回 null
+    const inst2 = await createIsolatedServer('t17b', {
+      cliConfig: {
+        version: '2.1.358 (Claude Code)',
+        usageResponse: {
+          rate_limits_available: true,
+          rate_limits: {
+            five_hour: { utilization: null, utilization_precise: 12.3, resets_at: '2027-01-01T00:00:00Z' },
+            seven_day: { utilization: 50, utilization_precise: 49.5, resets_at: '2027-01-05T00:00:00Z' },
+            seven_day_opus: { utilization: 25, resets_at: '2027-01-05T00:00:00Z' },
+          },
+        },
+      },
+    });
+    try {
+      const r2 = await inst2.api('GET', '/api/subscription-usage?probe=1');
+      assert.equal(r2.status, 200, r2.text);
+      assert.equal(r2.body?.status, 'available');
+      assert.equal(r2.body.session, null, `基础 utilization 为 null 时整段必须为 null，不得伪造 0: ${r2.text}`);
+      assert.equal(r2.body.weekAll?.percent, 50);
+      assert.equal(r2.body.weekAll?.percentPrecise, 49.5);
+      assert.equal(Object.prototype.hasOwnProperty.call(r2.body.weekScoped || {}, 'percentPrecise'), true);
+      assert.equal(r2.body.weekScoped?.percent, 25);
+      assert.equal(r2.body.weekScoped?.percentPrecise, null);
+    } finally {
+      await inst2.stop();
+    }
+
+    // 3) rate_limits_available: true 但全部窗口 utilization 缺失 → unavailable + CLI_RESPONSE_INVALID
+    const inst3 = await createIsolatedServer('t17c', {
+      cliConfig: {
+        version: '2.1.358 (Claude Code)',
+        usageResponse: {
+          rate_limits_available: true,
+          rate_limits: {
+            five_hour: { utilization: null, resets_at: '2027-01-01T00:00:00Z' },
+            seven_day: { utilization: null, resets_at: '2027-01-05T00:00:00Z' },
+          },
+        },
+      },
+    });
+    try {
+      const r3 = await inst3.api('GET', '/api/subscription-usage?probe=1');
+      assert.equal(r3.status, 200, r3.text);
+      assert.equal(r3.body?.status, 'unavailable', r3.text);
+      assert.equal(r3.body?.code, 'CLI_RESPONSE_INVALID', r3.text);
+      assert.equal(r3.body?.session, null);
+      assert.equal(r3.body?.weekAll, null);
+      assert.equal(r3.body?.weekScoped, null);
+    } finally {
+      await inst3.stop();
+    }
+
+    // 4) 缓存降级 stale 场景：跨过 60s 正缓存窗口后探测临时失败 → 200, status === 'stale', degraded === true, 非空窗口均显式含 percentPrecise
+    const waitRemainMs = Math.max(0, 61_500 - (Date.now() - firstProbeAt));
+    if (waitRemainMs > 0) await sleep(waitRemainMs);
+
+    const rStale = await inst1.api('GET', '/api/subscription-usage?probe=1');
+    assert.equal(rStale.status, 200, `临时失败降级 stale 应返回 200: ${rStale.text}`);
+    assert.equal(rStale.body?.status, 'stale', `有上次成功缓存时临时失败应降级为 stale: ${rStale.text}`);
+    assert.equal(rStale.body?.degraded, true, `stale 降级响应须标记 degraded === true: ${rStale.text}`);
+    assert.equal(rStale.body?.fetchedAt, r1.body.fetchedAt, `stale 响应应保留上次成功的 fetchedAt: ${rStale.text}`);
+
+    for (const key of ['session', 'weekAll', 'weekScoped']) {
+      assert.ok(rStale.body?.[key], `stale 响应应保留非空窗口 ${key}: ${rStale.text}`);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(rStale.body[key], 'percentPrecise'),
+        true,
+        `stale 响应非空窗口 ${key} 须显式含 percentPrecise: ${JSON.stringify(rStale.body[key])}`,
+      );
+    }
+    assert.equal(rStale.body.session.percent, 42);
+    assert.equal(rStale.body.session.percentPrecise, null);
+    assert.equal(rStale.body.weekAll.percent, 65);
+    assert.equal(rStale.body.weekAll.percentPrecise, null);
+    assert.equal(rStale.body.weekScoped.percent, 33);
+    assert.equal(rStale.body.weekScoped.percentPrecise, null);
+
+    assert.equal(Array.isArray(rStale.body.modelScoped) && rStale.body.modelScoped.length, 3, `stale 应保留 modelScoped[]: ${rStale.text}`);
+    for (const item of rStale.body.modelScoped) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(item || {}, 'percentPrecise'),
+        true,
+        `stale modelScoped[] 每个元素须显式含 percentPrecise: ${JSON.stringify(item)}`,
+      );
+    }
+    assert.equal(rStale.body.modelScoped.find((x) => x.label === 'Opus')?.percentPrecise, null);
+    assert.equal(rStale.body.modelScoped.find((x) => x.label === 'Sonnet')?.percentPrecise, null);
+    assert.equal(rStale.body.modelScoped.find((x) => x.label === 'Haiku')?.percentPrecise, 9.8);
   } finally {
     await inst1.stop();
-  }
-
-  // 2) 单窗口基础 utilization 为 null（即使带了 utilization_precise）→ 该段返回 null，不伪造 0/0.0
-  const inst2 = await createIsolatedServer('t17b', {
-    cliConfig: {
-      version: '2.1.358 (Claude Code)',
-      usageResponse: {
-        rate_limits_available: true,
-        rate_limits: {
-          five_hour: { utilization: null, utilization_precise: 12.3, resets_at: '2027-01-01T00:00:00Z' },
-          seven_day: { utilization: 50, utilization_precise: 49.5, resets_at: '2027-01-05T00:00:00Z' },
-        },
-      },
-    },
-  });
-  try {
-    const r2 = await inst2.api('GET', '/api/subscription-usage?probe=1');
-    assert.equal(r2.status, 200, r2.text);
-    assert.equal(r2.body?.status, 'available');
-    assert.equal(r2.body.session, null, `基础 utilization 为 null 时整段必须为 null，不得伪造 0: ${r2.text}`);
-    assert.equal(r2.body.weekAll?.percent, 50);
-    assert.equal(r2.body.weekAll?.percentPrecise, 49.5);
-  } finally {
-    await inst2.stop();
-  }
-
-  // 3) rate_limits_available: true 但全部窗口 utilization 缺失 → unavailable + CLI_RESPONSE_INVALID
-  const inst3 = await createIsolatedServer('t17c', {
-    cliConfig: {
-      version: '2.1.358 (Claude Code)',
-      usageResponse: {
-        rate_limits_available: true,
-        rate_limits: {
-          five_hour: { utilization: null, resets_at: '2027-01-01T00:00:00Z' },
-          seven_day: { utilization: null, resets_at: '2027-01-05T00:00:00Z' },
-        },
-      },
-    },
-  });
-  try {
-    const r3 = await inst3.api('GET', '/api/subscription-usage?probe=1');
-    assert.equal(r3.status, 200, r3.text);
-    assert.equal(r3.body?.status, 'unavailable', r3.text);
-    assert.equal(r3.body?.code, 'CLI_RESPONSE_INVALID', r3.text);
-    assert.equal(r3.body?.session, null);
-    assert.equal(r3.body?.weekAll, null);
-    assert.equal(r3.body?.weekScoped, null);
-  } finally {
-    await inst3.stop();
   }
 });
 

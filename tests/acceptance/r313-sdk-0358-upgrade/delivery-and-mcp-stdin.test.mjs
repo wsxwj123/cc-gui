@@ -96,14 +96,54 @@ test('T01 [正常主路径·行为2] 2.1.358 CLI + 第三方压缩窗口动态�
   }
 });
 
-test('T02 [错误路径·行为1] 2.1.358 CLI + 电脑操控外部 stdio MCP：argv 无 --mcp-config 与访问令牌；未确认即失败闭合返回 500 CHAT_START_FAILED 并中止子进程', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
+test('T02 [正常主路径与失败闭合·行为1] 2.1.358 CLI + 电脑操控外部 stdio MCP：argv 无 --mcp-config 与访问令牌、经 stdin 确认后 200 正常完结；未确认即 <4s 失败闭合返回 500 并强杀', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t02', {
-    cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'no_mcp_ack', keepAliveOnInitFail: true },
+    cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'standard' },
     withFakeDriver: true,
   });
   try {
     await inst.trustWorkspaceViaApi(inst.ws);
     await enableFakeComputerUse(inst);
+
+    // 子场景 A（正向成功）：假 CLI 正常确认 mcp_servers_applied: true → 200 且含 pid、SSE 正文与 result 正常收尾
+    const sidOk = crypto.randomUUID();
+    const okRes = await inst.api('POST', '/api/chat', {
+      sessionId: sidOk,
+      cwd: inst.ws,
+      prompt: 'T02 cu mcp normal turn',
+      permissionMode: 'default',
+    });
+    assert.equal(okRes.status, 200, `CLI 正常确认外部 MCP 时应返回 200，实际: ${okRes.status} ${okRes.text}`);
+    assert.ok(okRes.body?.pid, `200 响应应包含 pid: ${okRes.text}`);
+    const sse = inst.openSse(okRes.body.pid);
+    try {
+      const resultEv = await sse.waitEvent((e) => e && e.type === 'result', 15_000);
+      assert.ok(resultEv, '正向场景 SSE 流应收到 result 终态事件');
+      assert.equal(resultEv.is_error, false, `正向场景 result.is_error 应为 false: ${JSON.stringify(resultEv)}`);
+      const doneEv = await sse.waitEvent((e) => e && e.type === 'done', 15_000);
+      assert.ok(doneEv, '正向场景 SSE 流应正常 done 收尾');
+      assert.equal(
+        sse.events.some((e) => e?.type === 'assistant' && JSON.stringify(e).includes('R313_OK:T02 cu mcp normal turn')),
+        true,
+        `正向场景 SSE 流应收到模型正文响应，已收事件类型: ${JSON.stringify(sse.events.map((e) => e?.type))}`,
+      );
+    } finally {
+      sse.close();
+    }
+
+    const okLogs = inst.readCliLogs();
+    const okStart = okLogs.find((r) => r.kind === 'session_start' && r.sid === sidOk);
+    assert.ok(okStart, '正向场景应记录达标 CLI 会话启动');
+    const okArgvJoined = okStart.argv.join(' ');
+    assert.equal(hasFlag(okStart.argv, '--mcp-config'), false, `正向场景 2.1.358 argv 不得出现 --mcp-config: ${okArgvJoined}`);
+    assert.equal(okArgvJoined.includes('CCGUI_CU_ACCESS_TOKEN'), false, `正向场景 argv 不得泄露电脑操控访问令牌: ${okArgvJoined}`);
+    const okInitStdin = okLogs.find((r) => r.kind === 'stdin' && r.sid === sidOk && r.subtype === 'initialize');
+    assert.ok(okInitStdin, '正向场景应通过 stdin 发送 initialize 握手');
+    const okInitStr = JSON.stringify(okInitStdin.request || {});
+    assert.match(okInitStr, /ccgui-computer-use|ccgui-cu-access/, `正向场景 stdin initialize 应投递外部 MCP 配置: ${okInitStr.slice(0, 600)}`);
+
+    // 子场景 B（未确认失败闭合）：假 CLI 未确认 mcp_servers_applied 且保活 → <4s 返回 500 CHAT_START_FAILED 并强杀
+    inst.setCliConfig({ initMode: 'no_mcp_ack', keepAliveOnInitFail: true });
     const sid = crypto.randomUUID();
     const startedAt = Date.now();
     const res = await inst.api('POST', '/api/chat', {
@@ -154,9 +194,9 @@ test('T02 [错误路径·行为1] 2.1.358 CLI + 电脑操控外部 stdio MCP：a
   }
 });
 
-test('T03 [错误路径·行为2] 2.1.358 CLI + .mcp.json 禁用名单安全设置层：argv 无 --settings、无临时文件；未确认即失败闭合返回 500 CHAT_START_FAILED 并中止子进程', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
+test('T03 [正常主路径与失败闭合·行为2] 2.1.358 CLI + .mcp.json 禁用名单安全设置层：argv 无 --settings、无临时文件、经 stdin 确认后 200 正常完结；未确认即 <4s 失败闭合返回 500 并强杀', { skip: WIN_SDK_FAKE_CLI_SKIP }, async () => {
   const inst = await createIsolatedServer('t03', {
-    cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'no_settings_ack', keepAliveOnInitFail: true },
+    cliConfig: { version: '2.1.358 (Claude Code)', initMode: 'standard' },
   });
   try {
     // 写入未批准的 .mcp.json 服务器以触发禁用名单安全设置层
@@ -166,6 +206,46 @@ test('T03 [错误路径·行为2] 2.1.358 CLI + .mcp.json 禁用名单安全设�
       },
     }, null, 2));
 
+    // 子场景 A（正向成功）：假 CLI 正常确认 settings_applied: true → 200、SSE 正常收尾、argv 无 --settings、无临时文件、stdin 携带禁用名单 settings
+    const beforeTmpOk = new Set(fs.readdirSync(inst.tmpDir));
+    const sidOk = crypto.randomUUID();
+    const okRes = await inst.api('POST', '/api/chat', {
+      sessionId: sidOk,
+      cwd: inst.ws,
+      prompt: 'T03 mcpjson disable list ok',
+      permissionMode: 'default',
+    });
+    assert.equal(okRes.status, 200, `CLI 正常确认安全设置层时应返回 200，实际: ${okRes.status} ${okRes.text}`);
+    assert.ok(okRes.body?.pid, `200 响应应包含 pid: ${okRes.text}`);
+    const sse = inst.openSse(okRes.body.pid);
+    try {
+      const resultEv = await sse.waitEvent((e) => e && e.type === 'result', 15_000);
+      assert.ok(resultEv, '正向场景 SSE 流应收到 result 终态事件');
+      assert.equal(resultEv.is_error, false, `正向场景 result.is_error 应为 false: ${JSON.stringify(resultEv)}`);
+      const doneEv = await sse.waitEvent((e) => e && e.type === 'done', 15_000);
+      assert.ok(doneEv, '正向场景 SSE 流应正常 done 收尾');
+      assert.equal(
+        sse.events.some((e) => e?.type === 'assistant' && JSON.stringify(e).includes('R313_OK:T03 mcpjson disable list ok')),
+        true,
+        `正向场景 SSE 流应收到模型正文响应，已收事件类型: ${JSON.stringify(sse.events.map((e) => e?.type))}`,
+      );
+    } finally {
+      sse.close();
+    }
+
+    const okLogs = inst.readCliLogs();
+    const okStart = okLogs.find((r) => r.kind === 'session_start' && r.sid === sidOk);
+    assert.ok(okStart, '正向场景应记录达标 CLI 启动');
+    assert.equal(hasFlag(okStart.argv, '--settings'), false, `正向场景 2.1.358 argv 不得出现 --settings: ${JSON.stringify(okStart.argv)}`);
+    const newTmpJsonOk = fs.readdirSync(inst.tmpDir).filter((f) => !beforeTmpOk.has(f) && f.endsWith('.json'));
+    assert.deepEqual(newTmpJsonOk, [], `正向场景临时目录不应新建会话临时设置文件: ${JSON.stringify(newTmpJsonOk)}`);
+    const okInitStdin = okLogs.find((r) => r.kind === 'stdin' && r.sid === sidOk && r.subtype === 'initialize');
+    assert.ok(okInitStdin, '正向场景应通过 stdin 发送 initialize 握手');
+    assert.ok(okInitStdin.request?.settings && typeof okInitStdin.request.settings === 'object', `正向场景 stdin initialize 应携带 settings 对象: ${JSON.stringify(okInitStdin.request || {})}`);
+    assert.match(JSON.stringify(okInitStdin.request.settings), /r313-blocked-proj-mcp/, '正向场景 stdin initialize.settings 应携带 .mcp.json 禁用名单');
+
+    // 子场景 B（未确认失败闭合）：假 CLI 未确认 settings_applied 且保活 → <4s 返回 500 CHAT_START_FAILED 并强杀
+    inst.setCliConfig({ initMode: 'no_settings_ack', keepAliveOnInitFail: true });
     const beforeTmpFiles = new Set(fs.readdirSync(inst.tmpDir));
     const sid = crypto.randomUUID();
     const startedAt = Date.now();
@@ -561,6 +641,22 @@ test('T08 [安全边界与回退脱敏·行为7/8/9] 非法名称/作用域 400 
       });
       assert.equal(rPost.status, 400, `POST 非法名称 ${JSON.stringify(bad)} 应返回 400，实际: ${rPost.status} ${rPost.text}`);
 
+      const rPutPath = await inst.api('PUT', `/api/mcp/${encodeURIComponent(bad)}/config`, {
+        name: bad,
+        scope: 'user',
+        transport: 'stdio',
+        commandLine: 'node -e 1',
+      });
+      assert.equal(rPutPath.status, 400, `PUT config 非法路径名称 ${JSON.stringify(bad)} 应返回 400，实际: ${rPutPath.status} ${rPutPath.text}`);
+
+      const rPutBody = await inst.api('PUT', '/api/mcp/valid-srv/config', {
+        name: bad,
+        scope: 'user',
+        transport: 'stdio',
+        commandLine: 'node -e 1',
+      });
+      assert.equal(rPutBody.status, 400, `PUT config 非法目标名称 ${JSON.stringify(bad)} 应返回 400，实际: ${rPutBody.status} ${rPutBody.text}`);
+
       const rEna = await inst.api('PUT', `/api/mcp/${encodeURIComponent(bad)}/enable`);
       assert.equal(rEna.status, 400, `PUT enable 非法名称 ${JSON.stringify(bad)} 应返回 400，实际: ${rEna.status} ${rEna.text}`);
     }
@@ -580,7 +676,7 @@ test('T08 [安全边界与回退脱敏·行为7/8/9] 非法名称/作用域 400 
     const rNoUrl = await inst.api('PUT', '/api/mcp/http-no-url/enable');
     assert.equal(rNoUrl.status, 400, `旧版 HTTP 缺 URL 应 400: ${rNoUrl.text}`);
 
-    const cliDuringReject = inst.readCliLogs().filter((r) => r.kind === 'mcp');
+    const cliDuringReject = inst.readCliLogs().filter((r) => r.kind === 'mcp' || r.kind === 'mcp_help');
     assert.equal(cliDuringReject.length, 0, `400 校验拒绝期间不得调用 CLI，实际: ${JSON.stringify(cliDuringReject)}`);
 
     // 2) 不支持 add-json - 的旧版 CLI 自动回退传统方式并全部返回 200
