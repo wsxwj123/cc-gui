@@ -2499,16 +2499,18 @@ export function makeCanUseTool(slot) {
       }
       if (!guardVerdict?.allow) {
         const denyReason = guardVerdict?.reason || '系统代发回合拒绝执行非白名单工具';
-        deliverLine(slot, JSON.stringify({
-          type: 'system',
-          subtype: 'permission_denied',
-          tool_name: toolName,
-          tool_use_id: opts?.toolUseID || '',
-          decision_reason_type: 'hook',
-          message: denyReason,
-          session_id: slot.sessionId || '',
-          uuid: randomUUID(),
-        }));
+        try {
+          deliverLine(slot, JSON.stringify({
+            type: 'system',
+            subtype: 'permission_denied',
+            tool_name: toolName,
+            tool_use_id: opts?.toolUseID || '',
+            decision_reason_type: 'hook',
+            message: denyReason,
+            session_id: slot.sessionId || '',
+            uuid: randomUUID(),
+          }));
+        } catch {}
         return { behavior: 'deny', message: denyReason };
       }
       return { behavior: 'allow', updatedInput: input };
@@ -6722,9 +6724,20 @@ export function openBlockPrefixLines(slot, afterSeq, replayNotice, openBlockPara
   return out;
 }
 
-// 泵已收尾但那次 done 没进缓冲(竞态窗口):补一条终态;盖章同样交给 onLine 的唯一写出口。
+// r317:构造 /chat/:pid/stream 追平补发的 done 事件；严格区分「进程已退出/关闭」与「常驻保活空闲」，
+// 对回合间空闲但存活的常驻进程必须标 procExited: false, keepAlive: true，防止前端误将存活进程标为已退出。
+export function buildStreamCatchupDoneEvent(slot) {
+  const procExited = !slot || slot.pumpEnded === true || slot.exitCode !== null || slot.closing === true;
+  const turnEpoch = (slot?.turnEpoch | 0) + 1;
+  if (procExited) {
+    return { type: 'done', exitCode: slot?.exitCode ?? 0, procExited: true, turnEpoch };
+  }
+  return { type: 'done', exitCode: 0, keepAlive: true, procExited: false, turnEpoch };
+}
+
+// 泵已收尾或常驻保活空闲但那次 done 没进缓冲(竞态窗口):补一条终态;盖章同样交给 onLine 的唯一写出口。
 function emitPumpEndedDone(slot, onLine) {
-  onLine(JSON.stringify({ type: 'done', exitCode: slot.exitCode ?? 0, procExited: true, turnEpoch: (slot.turnEpoch | 0) + 1 }));
+  onLine(JSON.stringify(buildStreamCatchupDoneEvent(slot)));
 }
 
 // R13:一个 SSE 帧 = id 行(runId:seq)+ data 行。id 直接取自已盖章行尾部,不重新解析整行。
@@ -7442,7 +7455,7 @@ async function hasOfflineWorkflowAgentEvidence(parentSessionId, workflowToolUseI
     if (fin && fin.wfToolUseId === workflowToolUseId) return true;
   }
   // 2) 只读检索母会话主转写与工作流快照（全程严格正则 + 逐段 lstat 防软链）
-  const found = await findWorkflowRunForToolUse(parentSessionId, workflowToolUseId);
+  const found = await findWorkflowRunForToolUse(parentSessionId, workflowToolUseId, { rejectSymlink: true });
   if (!found?.seen) return false;
   const wr = found.workflowRun;
   if (wr?.projectHash && wr?.sid && wr?.runId) {
@@ -7673,8 +7686,12 @@ router.post('/subagents/followup', async (req, res) => {
     }
   }
 
-  // 3) 解析并门禁校验 cwd（缺失时从母会话记录真实 cwd 回填，不伪造）
-  const recorded = await readSessionRecordedCwdAndMode(parentSessionId, { projectHash });
+  // 3) 解析并门禁校验 cwd（严格限定在 projectHash 下且逐段拒绝软链，绝不跨项目回退扫描）
+  const recorded = await readSessionRecordedCwdAndMode(parentSessionId, {
+    projectHash,
+    strictProjectHash: true,
+    rejectSymlink: true,
+  });
   const rawCwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : (recorded.cwd || '');
   if (!rawCwd) {
     return res.status(400).json({ ok: false, code: 'SUBAGENT_INVALID_INPUT', error: '缺少有效工作目录且无法从母会话记录回填' });
@@ -7743,8 +7760,12 @@ router.post('/subagents/followup', async (req, res) => {
     return res.status(404).json({ ok: false, code: 'SUBAGENT_TRANSCRIPT_NOT_FOUND', error: '找不到该子代理的独立历史记录' });
   }
 
-  // 6) 母会话 toolUseId <-> agentId 归属核验（阻断同会话跨子代理拼凑）
-  const owned = await verifySubagentOwnership(parentSessionId, toolUseId, agentId, { projectHash });
+  // 6) 母会话 toolUseId <-> agentId 归属核验（阻断同会话跨子代理拼凑与跨项目回退/软链绕过）
+  const owned = await verifySubagentOwnership(parentSessionId, toolUseId, agentId, {
+    projectHash,
+    strictProjectHash: true,
+    rejectSymlink: true,
+  });
   if (!owned) {
     return res.status(404).json({ ok: false, code: 'SUBAGENT_TRANSCRIPT_NOT_FOUND', error: '子代理与母会话调用记录归属不匹配' });
   }
@@ -7764,13 +7785,17 @@ router.post('/subagents/followup', async (req, res) => {
     }
   }
   if (hasLiveSessionProc) {
-    const ev = await findAgentRunEvidence(parentSessionId, toolUseId).catch(() => null);
+    const ev = await findAgentRunEvidence(parentSessionId, toolUseId, {
+      projectHash,
+      strictProjectHash: true,
+      rejectSymlink: true,
+    }).catch(() => null);
     if (ev?.seen === true && ev.status === null) {
       return res.status(409).json({ ok: false, code: 'SUBAGENT_STILL_RUNNING', error: '该子代理当前仍在运行中，不支持走历史复开追问' });
     }
   }
 
-  // 8) 主会话非忙与外部占用检查
+  // 8) 主会话非忙与外部占用检查（紧邻 startInternalTurn 前夕核验，最小化竞争窗口）
   if (isChatSessionBusy(parentSessionId)) {
     return res.status(409).json({ ok: false, code: 'SESSION_BUSY', error: '母会话当前正在回复中，请等待空闲后再追问' });
   }
@@ -7779,13 +7804,15 @@ router.post('/subagents/followup', async (req, res) => {
   }
 
   // 9) 构造带随机 nonce 的受控追问指令并经 startInternalTurn 串行发起
+  // cwd 传通过门禁后的原始 rawCwd，避免改变尾斜杠/盘符大小写导致 CLI --resume 定位错项目目录；
+  // permissionMode 以按 liveMode 优先算出的 effectiveMode 为准，避免意外热切活进程权限档。
   const prompt = buildSubagentFollowupPrompt({ agentId, userText: cleanedText });
   const turnBody = {
     sessionId: parentSessionId,
-    cwd: cwdGate.lexical,
+    cwd: rawCwd,
     prompt,
     ...(typeof body.model === 'string' && body.model ? { model: body.model } : {}),
-    ...(reqMode && VALID_PERMISSION_MODES.has(reqMode) ? { permissionMode: reqMode } : (effectiveMode && VALID_PERMISSION_MODES.has(effectiveMode) ? { permissionMode: effectiveMode } : {})),
+    ...(effectiveMode && VALID_PERMISSION_MODES.has(effectiveMode) ? { permissionMode: effectiveMode } : {}),
     ...(typeof body.effort === 'string' && body.effort ? { effort: body.effort } : {}),
     ...(typeof body.clientTurnId === 'string' && body.clientTurnId ? { clientTurnId: body.clientTurnId } : {}),
   };
@@ -7810,6 +7837,9 @@ router.post('/subagents/followup', async (req, res) => {
         toolUseId,
         turnEpoch: Number.isFinite(out.body.turnEpoch) && out.body.turnEpoch >= 1 ? out.body.turnEpoch : 1,
       });
+    }
+    if (out.status === 403) {
+      return res.status(403).json(out.body || { ok: false, code: 'WORKSPACE_UNTRUSTED', error: '工作区尚未受信任' });
     }
     if (out.status === 409 && out.body?.code === 'CHAT_SESSION_BUSY') {
       return res.status(409).json({ ok: false, code: 'SESSION_BUSY', error: '母会话当前正在回复中，请等待空闲后再追问' });

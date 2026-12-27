@@ -19,7 +19,7 @@ import {
   classifyWorkflowResumability, projectWorkflowSnapshot,
 } from '../utils/workflow-progress.js';
 import { buildWorkflowResumePrompt, sanitizeWorkflowName } from '../utils/controlled-prompts.js';
-import { readSessionRecordedCwdAndMode } from '../services/session-reader.js';
+import { readSessionRecordedCwdAndMode, isSessionIdShape } from '../services/session-reader.js';
 import { dropPendingForSession } from './permissions.js';
 import { bgHookSettings, writeBgHookSettings, emptyMcpConfigSpec, hooksOffReason } from '../utils/bg-hook-settings.js';
 import { mcpjsonLaunch } from '../services/mcpjson-approval.js'; // r249b
@@ -470,8 +470,8 @@ router.post('/workflow-run/resume', async (req, res) => {
   const sid = typeof body.sid === 'string' ? body.sid : '';
   const runId = typeof body.runId === 'string' ? body.runId : '';
 
-  // 1) 三参零 fs 校验
-  if (!WF_SAFE_ID.test(projectHash) || !WF_SAFE_ID.test(sid) || !WF_RUN_ID.test(runId)) {
+  // 1) 三参零 fs 校验（sid 必须满足 UUID 形状，与 /stop-workflow-agent、/subagents/followup 及 holdSendOpLock 一致）
+  if (!WF_SAFE_ID.test(projectHash) || !WF_SAFE_ID.test(sid) || !isSessionIdShape(sid) || !WF_RUN_ID.test(runId)) {
     return res.status(400).json({ ok: false, code: 'WORKFLOW_INVALID_INPUT', error: '缺少必填参数或工作流标识格式非法' });
   }
 
@@ -504,8 +504,12 @@ router.post('/workflow-run/resume', async (req, res) => {
     }
   }
 
-  // 3) 解析并门禁校验 cwd（缺失时从母会话记录真实 cwd 回填）
-  const recorded = await readSessionRecordedCwdAndMode(sid, { projectHash });
+  // 3) 解析并门禁校验 cwd（严格限定在 projectHash 下且逐段拒绝软链，绝不跨项目回退扫描）
+  const recorded = await readSessionRecordedCwdAndMode(sid, {
+    projectHash,
+    strictProjectHash: true,
+    rejectSymlink: true,
+  });
   const rawCwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : (recorded.cwd || '');
   if (!rawCwd) {
     return res.status(400).json({ ok: false, code: 'WORKFLOW_INVALID_INPUT', error: '缺少有效工作目录且无法从所属会话记录回填' });
@@ -579,16 +583,13 @@ router.post('/workflow-run/resume', async (req, res) => {
     return res.status(422).json({ ok: false, code: 'WORKFLOW_SNAPSHOT_CORRUPT', error: '工作流快照结构非法' });
   }
 
-  // 5) 活跃运行态与会话互斥检查
+  // 5) 活跃运行态与会话忙检查
   const runKey = `${sid}:${runId}`;
   if (resumingRunsInFlight.has(runKey) || isWorkflowRunActive(sid, runId, parsed.taskId || null)) {
     return res.status(409).json({ ok: false, code: 'WORKFLOW_STILL_RUNNING', error: '该工作流仍在运行中，请先停止后再续跑' });
   }
   if (isChatSessionBusy(sid)) {
     return res.status(409).json({ ok: false, code: 'SESSION_BUSY', error: '所属母会话当前正在回复中，请等待空闲后再续跑' });
-  }
-  if (await isChatSessionExternallyLocked(sid)) {
-    return res.status(409).json({ ok: false, code: 'SESSION_LOCKED_EXTERNALLY', error: '所属母会话正被外部终端或其他进程占用' });
   }
 
   // 6) 原保存 args 体积上限（64 KiB）检查
@@ -620,12 +621,18 @@ router.post('/workflow-run/resume', async (req, res) => {
     });
   }
 
-  // 8) 进程内并发防重占位 + 启动主会话受控续跑回合
+  // 8) 进程内并发防重占位 + 紧邻起回合前核验外部占用与启动主会话受控续跑回合
   if (resumingRunsInFlight.has(runKey)) {
     return res.status(409).json({ ok: false, code: 'WORKFLOW_STILL_RUNNING', error: '该工作流正在发起断点续跑，请勿重复提交' });
   }
   resumingRunsInFlight.add(runKey);
   try {
+    if (isChatSessionBusy(sid)) {
+      return res.status(409).json({ ok: false, code: 'SESSION_BUSY', error: '所属母会话当前正在回复中，请等待空闲后再续跑' });
+    }
+    if (await isChatSessionExternallyLocked(sid)) {
+      return res.status(409).json({ ok: false, code: 'SESSION_LOCKED_EXTERNALLY', error: '所属母会话正被外部终端或其他进程占用' });
+    }
     const safeWfName = sanitizeWorkflowName(parsed.workflowName);
     const prompt = buildWorkflowResumePrompt({
       runId,
@@ -633,12 +640,14 @@ router.post('/workflow-run/resume', async (req, res) => {
       scriptPath: resumeInfo.scriptPath,
       args: parsed.args,
     });
+    // cwd 传通过门禁后的原始 rawCwd，避免改写尾斜杠/盘符大小写导致 CLI --resume 定位错项目目录；
+    // permissionMode 以按 liveMode 优先算出的 effectiveMode 为准，避免意外热切活进程权限档。
     const turnBody = {
       sessionId: sid,
-      cwd: cwdGate.lexical,
+      cwd: rawCwd,
       prompt,
       ...(typeof body.model === 'string' && body.model ? { model: body.model } : {}),
-      ...(reqMode && RESUME_ALLOWED_MODES.has(reqMode) ? { permissionMode: reqMode } : (effectiveMode && RESUME_ALLOWED_MODES.has(effectiveMode) ? { permissionMode: effectiveMode } : {})),
+      ...(effectiveMode && RESUME_ALLOWED_MODES.has(effectiveMode) ? { permissionMode: effectiveMode } : {}),
       ...(typeof body.effort === 'string' && body.effort ? { effort: body.effort } : {}),
       ...(typeof body.clientTurnId === 'string' && body.clientTurnId ? { clientTurnId: body.clientTurnId } : {}),
     };
@@ -662,6 +671,9 @@ router.post('/workflow-run/resume', async (req, res) => {
         sessionId: sid,
         turnEpoch: Number.isFinite(out.body.turnEpoch) && out.body.turnEpoch >= 1 ? out.body.turnEpoch : 1,
       });
+    }
+    if (out.status === 403) {
+      return res.status(403).json(out.body || { ok: false, code: 'WORKSPACE_UNTRUSTED', error: '工作区尚未受信任' });
     }
     if (out.status === 409 && out.body?.code === 'CHAT_SESSION_BUSY') {
       return res.status(409).json({ ok: false, code: 'SESSION_BUSY', error: '所属母会话当前正在回复中，请等待空闲后再续跑' });

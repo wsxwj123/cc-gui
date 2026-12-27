@@ -148,7 +148,9 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
   const effOwnerSid = ownerSessionId || agent?.sessionId || ref?.sid || null;
   const isResuming = useStore((s) => Boolean(ref?.runId && s.resumingWorkflowRuns?.[ref.runId]));
   const stoppingWfAgents = useStore((s) => s.stoppingWfAgents);
-  const permMode = useStore((s) => (effOwnerSid && s.permissionModeBySession?.[effOwnerSid]) || s.permissionMode || 'default');
+  const explicitSessionPermMode = useStore((s) => (effOwnerSid ? s.permissionModeBySession?.[effOwnerSid] : null) || null);
+  const globalPermMode = useStore((s) => s.permissionMode);
+  const permMode = explicitSessionPermMode || globalPermMode || 'default';
   const sessionBusy = useStore((s) => Boolean(effOwnerSid && s.runningSessionIds?.has(effOwnerSid)));
 
   // 快照只在【非运行中】取:live 还在跑时读快照 = 读到上一轮续跑覆写的记录,界面会谎称
@@ -246,7 +248,7 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
       projectHash: ref.projectHash,
       sid: ref.sid,
       runId: ref.runId,
-      permissionMode: permMode,
+      ...(explicitSessionPermMode ? { permissionMode: explicitSessionPermMode } : {}),
     });
     if (!r?.ok) {
       const detail = r?.reason ? `（${resumeUnavailableText(r.reason)}）` : '';

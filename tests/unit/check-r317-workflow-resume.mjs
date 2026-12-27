@@ -34,12 +34,13 @@ import {
   resolveLiveTaskForStop,
   makePreToolUseHook,
   makeCanUseTool,
+  buildStreamCatchupDoneEvent,
 } from '../../server/routes/chat.js';
 import {
   readSessionRecordedCwdAndMode,
   verifySubagentOwnership,
 } from '../../server/services/session-reader.js';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import {
@@ -819,4 +820,221 @@ test('7. session-reader 加固：verifySubagentOwnership 隔离非 Agent 工具�
     if (prevHome !== undefined) process.env.HOME = prevHome;
     rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+test('8. R2 安全加固：detached(takeover) 不抹除新窗格登记/不误回滚、常驻空闲不发 procExited:true、exitedEpoch 不毒化新回合', async () => {
+  // 8a. 服务端 buildStreamCatchupDoneEvent 区分常驻空闲与进程退出
+  assert.deepEqual(
+    buildStreamCatchupDoneEvent({ idle: true, pumpEnded: false, exitCode: null, closing: false, turnEpoch: 1 }),
+    { type: 'done', exitCode: 0, keepAlive: true, procExited: false, turnEpoch: 2 },
+    '回合间空闲的存活常驻进程绝不得发 procExited:true',
+  );
+  assert.deepEqual(
+    buildStreamCatchupDoneEvent({ idle: false, pumpEnded: true, exitCode: 0, closing: false, turnEpoch: 1 }),
+    { type: 'done', exitCode: 0, procExited: true, turnEpoch: 2 },
+  );
+  assert.deepEqual(
+    buildStreamCatchupDoneEvent({ idle: true, pumpEnded: false, exitCode: null, closing: true, turnEpoch: 2 }),
+    { type: 'done', exitCode: 0, procExited: true, turnEpoch: 3 },
+  );
+
+  // 8b. createTurnTracker：连接 token 隔离 + exitedTurnEpochs 仅拦截 <= exitedEpoch
+  const storage = new Map();
+  const prevLs = globalThis.localStorage;
+  const prevFetch = globalThis.fetch;
+  globalThis.localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+  try {
+    const storeMod = await import('../../client/src/stores/sessionStore.js');
+    const {
+      useStore,
+      createTurnTracker,
+      markTurnStreamAttached,
+      isTurnStreamAttached,
+      getExitedTurnEpoch,
+    } = storeMod;
+
+    const tk = createTurnTracker();
+    const t1 = tk.markTurnStreamAttached('sdk-tok');
+    const t2 = tk.markTurnStreamAttached('sdk-tok'); // 模拟新窗格接管换领新 token
+    assert.notEqual(t1, t2);
+    assert.equal(tk.markTurnStreamDetached('sdk-tok', { procExited: false, token: t1 }), false, '旧连接 token 不得抹除新窗格登记');
+    assert.equal(tk.isTurnStreamAttached('sdk-tok'), true);
+    assert.equal(tk.markTurnStreamDetached('sdk-tok', { procExited: true, settledTurnEpoch: 1, token: t2 }), true);
+    assert.equal(tk.isTurnStreamAttached('sdk-tok'), false);
+    assert.equal(tk.getExitedTurnEpoch('sdk-tok'), 1);
+    assert.equal(tk.hasSettledTurnEpoch('sdk-tok', 1), true);
+    assert.equal(tk.hasSettledTurnEpoch('sdk-tok', 2), false, 'epoch=1 的退出记录绝不得毒化 epoch=2');
+
+    // 8c. 后台流 consumeBackgroundTurnStream 收到 detached(takeover) 时：
+    //     不抹除新窗格登记、不写 exitedTurnEpochs、不触发死锁回滚、不释放 resumingWorkflowRuns
+    useStore.getState().upsertAgent('tu_takeover', {
+      sessionId: SID, status: 'done', agentTaskId: 'ag_tk01', taskId: 'ag_tk01', historyMessages: [],
+    });
+    const encoder = new TextEncoder();
+    let releaseDetached;
+    const holdDetached = new Promise((r) => { releaseDetached = r; });
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u === '/api/subagents/followup') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true, pid: 'sdk-takeover', turnRunId: 'sdk-takeover',
+            sessionId: SID, agentId: 'ag_tk01', toolUseId: 'tu_takeover', turnEpoch: 2,
+          }),
+        };
+      }
+      if (u === '/api/chat/sdk-takeover/stream') {
+        const chunks = [
+          encoder.encode(`data: ${JSON.stringify({ type: 'detached', reason: 'takeover' })}\n\n`),
+        ];
+        let idx = 0;
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  if (idx === 0) await holdDetached;
+                  if (idx >= chunks.length) return { value: undefined, done: true };
+                  return { value: chunks[idx++], done: false };
+                },
+              };
+            },
+          },
+        };
+      }
+      return { ok: false, status: 404, body: null, json: async () => null };
+    };
+    const fuRes = await useStore.getState().sendSubagentFollowup({
+      parentSessionId: SID, projectHash: HASH, toolUseId: 'tu_takeover', agentId: 'ag_tk01', text: '接管测试',
+    });
+    assert.equal(fuRes.ok, true);
+    // 同步绑定一个同 pid 的续跑标记并模拟新窗格接管（换领新 token）
+    useStore.setState((s) => ({ resumingWorkflowRuns: { ...(s.resumingWorkflowRuns || {}), wf_tk001: true } }));
+    const paneToken = markTurnStreamAttached('sdk-takeover');
+    assert.ok(paneToken);
+    // 放行旧后台流收到 detached(takeover) 并进入 finally
+    releaseDetached();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(isTurnStreamAttached('sdk-takeover'), true, '旧后台流被接管退出不得抹除新窗格的 attached 登记');
+    assert.equal(getExitedTurnEpoch('sdk-takeover'), null, '被接管绝不得记入 exitedTurnEpochs');
+    assert.equal(useStore.getState().activeAgents.tu_takeover.status, 'working', '被接管绝不得误触发死锁回滚');
+    assert.equal(useStore.getState().activeAgents.tu_takeover.followupError, null);
+    assert.equal(useStore.getState().resumingWorkflowRuns.wf_tk001, true, '被接管绝不得提前释放 resumingWorkflowRuns');
+
+    // 8d. makeCanUseTool 明确拒绝分支里 deliverLine 异常隔离，仍稳定返回 deny
+    const badSlot = {
+      sessionId: SID,
+      internalGuard: { kind: 'workflow-resume', expectedRunId: RUN, expectedScriptPath: '/x/a.mjs', expectedArgs: undefined, allowedToolUseId: null },
+      get listeners() { throw new Error('broken-listeners'); },
+    };
+    const canUse = makeCanUseTool(badSlot);
+    const denyOut = await canUse('Bash', { command: 'whoami' }, { toolUseID: 'tu_bad_deliver' });
+    assert.equal(denyOut?.behavior, 'deny', 'deliverLine 异常绝不得阻止明确拒绝返回 deny');
+  } finally {
+    globalThis.localStorage = prevLs;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('9. R2 安全加固：strictProjectHash 阻断跨项目回退、rejectSymlink 逐段拦截软链、权威 toolUseResult.agentId 不被正文污染', async () => {
+  const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'r317-r2-reader-'));
+  try {
+    const { execFileSync } = await import('node:child_process');
+    const phA = '-tmp-proj-alpha';
+    const phB = '-tmp-proj-beta';
+    const phLink = '-tmp-proj-symlink';
+    const sid = '22222222-3333-4444-8555-666666666666';
+    const sidLink = '33333333-4444-4555-8666-777777777777';
+    const projectsDir = path.join(tmpHome, '.claude', 'projects');
+    const dirA = path.join(projectsDir, phA);
+    const dirB = path.join(projectsDir, phB);
+    const outsideDir = path.join(tmpHome, 'outside');
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    // dirA 故意不放 sid.jsonl，只放在 dirB（测试 strictProjectHash: true 禁止回退到 dirB）
+    // 同时 dirB 的单块 tool_result 带权威 toolUseResult.agentId = ag_auth01，但自由正文提及另一个 agentId: ag_other99
+    const dirBLines = [
+      JSON.stringify({ type: 'user', cwd: '/work/beta', permissionMode: 'default', message: { role: 'user', content: 'hi' } }),
+      JSON.stringify({
+        type: 'assistant',
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_auth_1', name: 'Agent', input: {} }] },
+      }),
+      JSON.stringify({
+        type: 'user',
+        toolUseResult: { agentId: 'ag_auth01' },
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'tu_auth_1', content: 'done; note previous agentId: ag_other99 was unrelated' }],
+        },
+      }),
+    ];
+    writeFileSync(path.join(dirB, `${sid}.jsonl`), `${dirBLines.join('\n')}\n`, 'utf8');
+
+    // 软链场景：项目目录软链 + 会话文件软链
+    const secretFile = path.join(outsideDir, 'secret.jsonl');
+    writeFileSync(secretFile, `${JSON.stringify({ type: 'user', cwd: '/outside', permissionMode: 'default', message: { role: 'user', content: 'secret' } })}\n`, 'utf8');
+    symlinkSync(outsideDir, path.join(projectsDir, phLink));
+    symlinkSync(secretFile, path.join(dirA, `${sidLink}.jsonl`));
+
+    const script = `
+      import assert from 'node:assert/strict';
+      import { findSessionFile, readSessionRecordedCwdAndMode, verifySubagentOwnership } from './server/services/session-reader.js';
+      const phA = ${JSON.stringify(phA)};
+      const phB = ${JSON.stringify(phB)};
+      const phLink = ${JSON.stringify(phLink)};
+      const sid = ${JSON.stringify(sid)};
+      const sidLink = ${JSON.stringify(sidLink)};
+
+      // 1) strictProjectHash: true 绝不从 phA 回退扫描到 phB
+      assert.equal(await findSessionFile(sid, { projectHash: phA, strictProjectHash: true, rejectSymlink: true }), null);
+      assert.equal((await readSessionRecordedCwdAndMode(sid, { projectHash: phA, strictProjectHash: true, rejectSymlink: true })).found, false);
+      assert.equal(await verifySubagentOwnership(sid, 'tu_auth_1', 'ag_auth01', { projectHash: phA, strictProjectHash: true, rejectSymlink: true }), false);
+
+      // 2) rejectSymlink: true 拒绝项目目录软链与会话文件软链（含省略 projectHash 时）
+      assert.equal(await findSessionFile(sidLink, { projectHash: phA, strictProjectHash: true, rejectSymlink: true }), null);
+      assert.equal(await findSessionFile(sidLink, { rejectSymlink: true }), null);
+      assert.equal(await findSessionFile(sid, { projectHash: phLink, strictProjectHash: true, rejectSymlink: true }), null);
+
+      // 3) 权威 toolUseResult.agentId = ag_auth01 生效，正文提及的 ag_other99 绝不污染绑定
+      assert.equal(await verifySubagentOwnership(sid, 'tu_auth_1', 'ag_auth01', { projectHash: phB, strictProjectHash: true, rejectSymlink: true }), true);
+      assert.equal(await verifySubagentOwnership(sid, 'tu_auth_1', 'ag_other99', { projectHash: phB, strictProjectHash: true, rejectSymlink: true }), false);
+      console.log('R2_READER_OK');
+    `;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'),
+      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome },
+      encoding: 'utf8',
+    });
+    assert.match(out, /R2_READER_OK/);
+  } finally {
+    rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('10. R2 安全加固：POST /api/workflow-run/resume 拒绝非 UUID 形状的 sid（返回 400 WORKFLOW_INVALID_INPUT）', async () => {
+  const { default: agentsRouter } = await import('../../server/routes/agents.js');
+  const layer = agentsRouter.stack.find((l) => l.route?.path === '/workflow-run/resume' && l.route.methods?.post);
+  assert.ok(layer, '应已注册 POST /workflow-run/resume 路由');
+  const handler = layer.route.stack[layer.route.stack.length - 1].handle;
+  let statusCode = 200;
+  let body = null;
+  const req = { body: { projectHash: HASH, sid: 'not-a-valid-uuid-sid', runId: RUN } };
+  const res = {
+    status(c) { statusCode = c; return this; },
+    json(b) { body = b; return this; },
+  };
+  await handler(req, res);
+  assert.equal(statusCode, 400);
+  assert.equal(body?.ok, false);
+  assert.equal(body?.code, 'WORKFLOW_INVALID_INPUT');
 });

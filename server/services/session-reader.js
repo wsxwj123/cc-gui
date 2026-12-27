@@ -655,21 +655,55 @@ export function isSessionIdShape(value) {
   return SESSION_ID_SHAPE.test(String(value ?? ''));
 }
 
+async function resolveSessionFileInProject(dirName, sessionId, { rejectSymlink = false, projectsRealRoot = null } = {}) {
+  if (typeof dirName !== 'string' || !PROJECT_DIR_NAME_RE.test(dirName)) return null;
+  if (!rejectSymlink) {
+    const p = join(PROJECTS_DIR, dirName, `${sessionId}.jsonl`);
+    return existsSync(p) ? p : null;
+  }
+  let baseRoot = projectsRealRoot;
+  if (!baseRoot) {
+    try { baseRoot = await realpath(PROJECTS_DIR); } catch { return null; }
+  }
+  const dirPath = join(baseRoot, dirName);
+  let dirStat;
+  try { dirStat = await lstat(dirPath); } catch { return null; }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+  const filePath = join(dirPath, `${sessionId}.jsonl`);
+  let fileStat;
+  try { fileStat = await lstat(filePath); } catch { return null; }
+  if (fileStat.isSymbolicLink() || !fileStat.isFile()) return null;
+  return filePath;
+}
+
 /**
  * sessionId → 会话 jsonl 绝对路径。给了 projectHash(格式合格)且该项目目录里有 `<sid>.jsonl` 时返回它;否则逐个项目目录
  * (readdir 顺序)探 `<sid>.jsonl`,返回第一份命中的。同一编号可能在多个项目目录各有一份(例如 Claude 桌面版切进工作树时
  * 会把会话复制进工作树的项目目录接着写),此时返回的是 readdir 顺序的第一份,不一定是正在用的那份。找不到返回 null
  * (未落盘的 draft 会话就是这种情况)。这里是唯一的路径拼接闸门,校验不过连 fs 都不碰。
+ * r317 安全选项：
+ *   - strictProjectHash: true 时仅检查指定的 projectHash 目录，绝不回退全目录扫描（防跨项目归属混淆）；
+ *   - rejectSymlink: true 时经 realpath(PROJECTS_DIR) 后对项目目录与 `<sid>.jsonl` 逐段执行 lstat 拒绝符号链接。
  */
-export async function findSessionFile(sessionId, { projectHash } = {}) {
+export async function findSessionFile(sessionId, { projectHash, strictProjectHash = false, rejectSymlink = false } = {}) {
   if (!isSessionIdShape(sessionId)) return null;
-  const inProject = (dirName) => join(PROJECTS_DIR, dirName, `${sessionId}.jsonl`);
-  if (typeof projectHash === 'string' && PROJECT_DIR_NAME_RE.test(projectHash) && existsSync(inProject(projectHash))) return inProject(projectHash);
+  let projectsRealRoot = null;
+  if (rejectSymlink) {
+    try { projectsRealRoot = await realpath(PROJECTS_DIR); } catch { return null; }
+  }
+  if (strictProjectHash) {
+    if (typeof projectHash !== 'string' || !PROJECT_DIR_NAME_RE.test(projectHash)) return null;
+    return resolveSessionFileInProject(projectHash, sessionId, { rejectSymlink, projectsRealRoot });
+  }
+  if (typeof projectHash === 'string' && PROJECT_DIR_NAME_RE.test(projectHash)) {
+    const direct = await resolveSessionFileInProject(projectHash, sessionId, { rejectSymlink, projectsRealRoot });
+    if (direct) return direct;
+  }
   let dirs;
-  try { dirs = await readdir(PROJECTS_DIR); } catch { return null; }
+  try { dirs = await readdir(projectsRealRoot || PROJECTS_DIR); } catch { return null; }
   for (const d of dirs) {
-    const p = inProject(d);
-    if (existsSync(p)) return p;
+    const p = await resolveSessionFileInProject(d, sessionId, { rejectSymlink, projectsRealRoot });
+    if (p) return p;
   }
   return null;
 }
@@ -2791,9 +2825,9 @@ export function agentEvidenceInRecord(record, toolUseId) {
  * 调用方据此区分"只有历史、没有运行实例"(409 AGENT_NOT_RUNNING)与"从未找到该身份"(404)。
  * status 只有能从通知/结构化结果确证时才给:宁可 null,不猜一个假终态。
  */
-export async function findAgentRunEvidence(parentSessionId, toolUseId) {
+export async function findAgentRunEvidence(parentSessionId, toolUseId, { projectHash, strictProjectHash = false, rejectSymlink = false } = {}) {
   if (!toolUseId) return null;
-  const filePath = await findSessionFile(parentSessionId);
+  const filePath = await findSessionFile(parentSessionId, { projectHash, strictProjectHash, rejectSymlink });
   if (!filePath) return null;
   let found = null;
   try {
@@ -2816,9 +2850,9 @@ export async function findAgentRunEvidence(parentSessionId, toolUseId) {
  * r317:只读读取母会话转写记录中真实落盘的 cwd 与最后一条 permissionMode（绝不 decodeProjectHash 伪造 cwd）。
  * 全文件轻量流式扫描：不因尾部超过 20 条非用户记录而回退 head 漏检最近的 permissionMode。
  */
-export async function readSessionRecordedCwdAndMode(sessionId, { projectHash } = {}) {
+export async function readSessionRecordedCwdAndMode(sessionId, { projectHash, strictProjectHash = false, rejectSymlink = false } = {}) {
   if (!isSessionIdShape(sessionId)) return { found: false, cwd: null, permissionMode: null };
-  const filePath = await findSessionFile(sessionId, { projectHash });
+  const filePath = await findSessionFile(sessionId, { projectHash, strictProjectHash, rejectSymlink });
   if (!filePath) return { found: false, cwd: null, permissionMode: null };
   let cwd = null;
   let permissionMode = null;
@@ -2853,11 +2887,11 @@ const LAUNCH_AGENT_ID_RE = /agentId:\s*([A-Za-z0-9_-]{4,64})/;
  *   3) 任一侧存在不同的明确绑定（T1→A1 或 A2←T2）→ false；
  *   4) 仅当 toolUseId 确有 Agent/Task 派发记录且双方均无冲突绑定时降级通过 → true。
  */
-export async function verifySubagentOwnership(parentSessionId, toolUseId, agentId, { projectHash } = {}) {
+export async function verifySubagentOwnership(parentSessionId, toolUseId, agentId, { projectHash, strictProjectHash = false, rejectSymlink = false } = {}) {
   if (!isSessionIdShape(parentSessionId)) return false;
   if (typeof toolUseId !== 'string' || !WF_TOOL_USE_ID.test(toolUseId)) return false;
   if (typeof agentId !== 'string' || !WF_AGENT_ID.test(agentId)) return false;
-  const filePath = await findSessionFile(parentSessionId, { projectHash });
+  const filePath = await findSessionFile(parentSessionId, { projectHash, strictProjectHash, rejectSymlink });
   if (!filePath) return false;
 
   const dispatchedTools = new Set();
@@ -2882,15 +2916,17 @@ export async function verifySubagentOwnership(parentSessionId, toolUseId, agentI
         if (b.type === 'tool_use' && (b.name === 'Agent' || b.name === 'Task') && typeof b.id === 'string') {
           dispatchedTools.add(b.id);
         } else if (b.type === 'tool_result' && typeof b.tool_use_id === 'string') {
+          // r317:单块 tool_result 已有权威 toolUseResult.agentId 时不再正则扫自由文本，防止正文中提及另一子代理 agentId 污染归属。
           if (singleTurAid && WF_AGENT_ID.test(singleTurAid)) {
             candidateBindings.push([b.tool_use_id, singleTurAid]);
-          }
-          const bodyStr = typeof b.content === 'string'
-            ? b.content
-            : (Array.isArray(b.content) ? b.content.map((c) => (typeof c?.text === 'string' ? c.text : '')).join('\n') : '');
-          const m = bodyStr ? LAUNCH_AGENT_ID_RE.exec(bodyStr) : null;
-          if (m?.[1] && WF_AGENT_ID.test(m[1])) {
-            candidateBindings.push([b.tool_use_id, m[1]]);
+          } else {
+            const bodyStr = typeof b.content === 'string'
+              ? b.content
+              : (Array.isArray(b.content) ? b.content.map((c) => (typeof c?.text === 'string' ? c.text : '')).join('\n') : '');
+            const m = bodyStr ? LAUNCH_AGENT_ID_RE.exec(bodyStr) : null;
+            if (m?.[1] && WF_AGENT_ID.test(m[1])) {
+              candidateBindings.push([b.tool_use_id, m[1]]);
+            }
           }
         }
       }
@@ -2922,10 +2958,10 @@ export async function verifySubagentOwnership(parentSessionId, toolUseId, agentI
 /**
  * r317:只读检索母会话主转写中某 workflowToolUseId 对应的工作流运行三元组（离线证据查找用，零路径透传）。
  */
-export async function findWorkflowRunForToolUse(parentSessionId, workflowToolUseId) {
+export async function findWorkflowRunForToolUse(parentSessionId, workflowToolUseId, { projectHash, strictProjectHash = false, rejectSymlink = false } = {}) {
   if (!isSessionIdShape(parentSessionId)) return { seen: false, workflowRun: null };
   if (typeof workflowToolUseId !== 'string' || !WF_TOOL_USE_ID.test(workflowToolUseId)) return { seen: false, workflowRun: null };
-  const filePath = await findSessionFile(parentSessionId);
+  const filePath = await findSessionFile(parentSessionId, { projectHash, strictProjectHash, rejectSymlink });
   if (!filePath) return { seen: false, workflowRun: null };
   const dirHash = basename(dirname(filePath));
   let seen = false;

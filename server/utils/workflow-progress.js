@@ -138,7 +138,7 @@ function extractSingleScriptRel(rawScriptPath, projectHash, sid, {
   const matchPrefix = (root) => {
     const prefix = root.endsWith(sep) ? root : root + sep;
     const hit = isWin
-      ? normalizedRaw.toLowerCase().startsWith(prefix.toLowerCase())
+      ? (normalizedRaw.length >= prefix.length && normalizedRaw.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase())
       : normalizedRaw.startsWith(prefix);
     if (!hit) return null;
     return normalizedRaw.slice(prefix.length);

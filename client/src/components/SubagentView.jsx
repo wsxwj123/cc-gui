@@ -130,7 +130,9 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   const draftKey = subagentDraftKey(effParentSid, resolvedAgentId);
   const followupDraft = useStore((s) => (draftKey ? (s.subagentDrafts?.[draftKey] || '') : ''));
   const parentBusy = useStore((s) => Boolean(effParentSid && s.runningSessionIds?.has(effParentSid)));
-  const parentPermMode = useStore((s) => (effParentSid && s.permissionModeBySession?.[effParentSid]) || s.permissionMode || 'default');
+  const explicitParentPermMode = useStore((s) => (effParentSid ? s.permissionModeBySession?.[effParentSid] : null) || null);
+  const globalPermMode = useStore((s) => s.permissionMode);
+  const parentPermMode = explicitParentPermMode || globalPermMode || 'default';
   const stoppingWf = useStore((s) => Boolean(agent?.wfAgentId && s.stoppingWfAgents?.[agent.wfAgentId]));
   const [sendingFollowup, setSendingFollowup] = useState(false);
   const hasAgent = !!agent;
@@ -282,7 +284,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
         agentId: resolvedAgentId,
         text: cleaned,
         cwd: metaSess?.projectPath || undefined,
-        permissionMode: parentPermMode,
+        ...(explicitParentPermMode ? { permissionMode: explicitParentPermMode } : {}),
       });
     } finally {
       setSendingFollowup(false);

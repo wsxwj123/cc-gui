@@ -6907,6 +6907,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     };
     window.addEventListener('cgui:queue-lifecycle', onStreamSteerAbsorbed);
     let streamActivePid = null;
+    let streamAttachToken = null;
     let streamSawDone = false;
     let streamProcExited = false;
     let streamLastTurnEpoch = Number.isFinite(expectedTurnEpoch) && expectedTurnEpoch > 0 ? expectedTurnEpoch : null;
@@ -6920,7 +6921,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // live tokens flow as if they never left.
         pid = reattachPid;
         streamActivePid = String(pid);
-        markTurnStreamAttached(pid);
+        streamAttachToken = markTurnStreamAttached(pid);
         activeProcRef.current = pid;
         // R13:reattach 的 owner = 本 pane 当前会话(sid 优先;draft 期给原始 draftId)。
         activeProcOwnerRef.current = { pid: String(pid), owner: selectedSession?.sessionId || selectedSession?.draftId || null };
@@ -7278,7 +7279,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         }, 1500);
       };
       // r191:没有快照的重接带 openBlock=1 —— 服务端从正在写的那一段的开头起回放(有快照的重接已种回前半截,不带)。
-      if (pid) { streamActivePid = String(pid); markTurnStreamAttached(pid); }
+      if (pid) { streamActivePid = String(pid); streamAttachToken = markTurnStreamAttached(pid); }
       const streamRes = await fetch(`/api/chat/${pid}/stream${reattachPid && !seeded ? '?openBlock=1' : ''}`, { signal: controller.signal });
       if (!streamRes.ok) {
         // 非 2xx(409「已被占用」已由服务端改成新连接接管,这里是防御):响应体是 JSON 不是
@@ -9212,11 +9213,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 审查视线,也会碰到明令不许动的 F1 drain 本体(:5946-5956)。
       try {
       if (streamActivePid) {
-        const procExited = streamProcExited || turnAborted || streamSawFatalErr;
-        markTurnStreamDetached(streamActivePid, { procExited });
-        if (streamSawDone || procExited) {
-          const _stFin = useStore.getState();
-          const _ep = streamLastTurnEpoch ?? _stFin.getPendingTurnEpochForPid(streamActivePid);
+        const procExited = streamProcExited === true;
+        const _stFin = useStore.getState();
+        const _ep = streamLastTurnEpoch ?? _stFin.getPendingTurnEpochForPid(streamActivePid);
+        markTurnStreamDetached(streamActivePid, { procExited, settledTurnEpoch: _ep, token: streamAttachToken });
+        if (streamSawDone || procExited || turnAborted || streamSawFatalErr) {
           _stFin.settleTurnEpoch(streamActivePid, _ep, { streamClosed: true, procExited });
         }
       }
