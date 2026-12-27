@@ -16,7 +16,7 @@ import { GoalBar } from './GoalBar.jsx';
 import { SessionMonitorDrawer } from './SessionMonitorDrawer.jsx';
 import { ImageLightbox } from './ImageLightbox.jsx';
 import { AnchoredPopover, ModelSelector } from './SessionSelectors.jsx';
-import { isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp } from '../utils/steerQueue.js';
+import { isAutoContinueItem, isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp } from '../utils/steerQueue.js';
 import { holdReasonText } from '../utils/backgroundDrain.js';
 import { QUEUE_NOTICE } from '../utils/nativeQueue.js';
 import { ElapsedTime } from './LoadingBits.jsx';
@@ -1080,7 +1080,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       for (let i = queueItems.length - 1; i >= 0; i--) {
         const q = queueItems[i];
         if (isDelivered(q) && q.delivery.state !== 'queued') continue;
-        if (!q?.hidden && !isSteerBarrier(q) && q?.steerState !== 'kept') { lastIdx = i; break; }
+        if (!q?.hidden && !isAutoContinueItem(q) && !isSteerBarrier(q) && q?.steerState !== 'kept') { lastIdx = i; break; }
       }
       if (lastIdx >= 0 && onEditFromQueue) {
         e.preventDefault();
@@ -1602,12 +1602,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               )}
             </div>
             <ul className="divide-y divide-accent/10">
-              {queueItems.map((q, i) => (
+              {queueItems.map((q, i) => {
                 // 隐藏续跑消息(如计划执行)不在队列里显示(#5)。返回 null 而不是过滤数组 ——
                 // 编辑/删除回调按下标操作 store,索引必须与 store 对齐。
                 // 已并入、等模型读到的条目(r223 起是已交给命令行的 steering 条目;读到要等下一个工具调用,实测几秒~几分钟)
                 // 照常画出,状态行写清它在等什么:队首卡在它身上时「⚡ 并入」是灰的,r116 起如实画出来,不让按钮灰得没头没脑。
-                q.hidden ? null :
+                if (q.hidden) return null;
+                const label = q.text || q.opts?.displayText || '';
+                return (
                 <li key={q.queueId || `${q.queuedAt}-${i}`} data-testid="queue-item" className="px-3 py-1.5 flex items-start gap-2 group hover:bg-accent/5">
                   <span className="text-[10px] text-ink-faint font-mono shrink-0 mt-0.5">#{i + 1}</span>
                   <div className="flex-1 min-w-0">
@@ -1615,7 +1617,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                         display,产物 CSS 里 .block 在后、同权重把它覆盖掉,line-clamp 完全
                         空转 —— 60 行的消息会把排队条撑到 650px。truncate = nowrap + 省略号,
                         一行高度与消息长短无关;全文仍走 title 悬停。 */}
-                    <span className={`block truncate leading-snug ${isSteeringItem(q) ? 'text-ink-faint' : 'text-ink-soft'}`} title={q.text}>{q.text}</span>
+                    <span className={`block truncate leading-snug ${isSteeringItem(q) ? 'text-ink-faint' : 'text-ink-soft'}`} title={label}>{label}</span>
                     {/* r116:在途并入的可见形态 —— 它在等模型读到它(落盘要等下一个工具调用),
                         秒表如实告诉用户"等了多久"(没有秒表就看不出是卡住还是在等)。
                         它没有按钮:结果未定,不给撤回/删除(那会与对账竞态)。
@@ -1660,8 +1662,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                         </button>
                       </>
                     )}
-                    {/* r223:已交给命令行的条目只有 queued 可取出(先撤回,确认后回填) */}
-                    {onEditFromQueue && !isSteerBarrier(q) && (!isDelivered(q) || q.delivery.state === 'queued') && (
+                    {/* r223:已交给命令行的条目只有 queued 可取出(先撤回,确认后回填); r316:自动续跑条目跳过编辑以防丢失 denialId */}
+                    {onEditFromQueue && !isAutoContinueItem(q) && !isSteerBarrier(q) && (!isDelivered(q) || q.delivery.state === 'queued') && (
                       <button
                         onClick={() => onEditFromQueue(q.queueId)}
                         className="p-1 hover:bg-accent/15 rounded"
@@ -1699,7 +1701,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                     )}
                   </div>
                 </li>
-              ))}
+                );
+              })}
             </ul>
           </div>
         )}

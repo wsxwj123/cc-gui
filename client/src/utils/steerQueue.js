@@ -58,6 +58,11 @@ export function isSteerBarrier(item) {
   return !!(item && (BARRIER_STATES.has(item.steerState) || item.attemptWasAmbiguous));
 }
 
+// r316: 自动模式事后拦截卡放行后的自动续跑排队条目（text 允许为空，靠 opts.autoContinueDenialId 走 POST /api/chat 核销）。
+export function isAutoContinueItem(item) {
+  return typeof item?.opts?.autoContinueDenialId === 'string' && item.opts.autoContinueDenialId.trim().length > 0;
+}
+
 // ── r223:命令行自带消息队列(接口 3.9 / 3.10)──────────────────────────────────────────
 // 交付编号格式(接口 3.0 MSG_UUID)。一个编号只交付一次,条目转回本地待发后再交付必须换新编号。
 export const MSG_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -93,8 +98,9 @@ export function isLocalOnlyCommand(text) {
 }
 
 // 可交给命令行的条目种类:排除隐藏续跑(hidden / hiddenUserMessage,含取回占位槽)、跨会话「处理」(opts.xsProcess)、
-// 上面的留本地命令,以及空文字(交付接口对空内容回 400)。
+// r316 自动续跑票据条目(必须走 POST /api/chat 消费 denialId)、上面的留本地命令,以及空文字(交付接口对空内容回 400)。
 export function isDeliverableKind(item) {
+  if (isAutoContinueItem(item)) return false;
   if (!item || typeof item.text !== 'string' || !item.text.trim()) return false;
   if (item.hidden || item.claimDraft || item.opts?.hiddenUserMessage || item.opts?.xsProcess) return false;
   return !isLocalOnlyCommand(item.text);
@@ -163,14 +169,16 @@ export function firstDrainableIndex(list, now = Date.now()) {
   const head = list[i];
   if (isDelivered(head)) return -1;
   if (Number(head?.busyRetryAt) > now) return -1;
-  return head?.text && !isSteerBarrier(head) ? i : -1;
+  return (head?.text || isAutoContinueItem(head)) && !isSteerBarrier(head) ? i : -1;
 }
 
 // r223:已交付的队首只有 queued 可并入(走接口 3.3);sending / withdrawing / reconcile / steering 挡住。
+// r316:自动续跑票据条目不可并入当前回合，必须等当前回合结束后走 POST /api/chat 核销。
 export function firstSteerableIndex(list) {
   const i = firstNonKeptIndex(list);
   if (i < 0) return -1;
   const head = list[i];
+  if (isAutoContinueItem(head)) return -1;
   if (isDelivered(head)) return head.delivery.state === 'queued' && head.text && !head.hidden ? i : -1;
   return head?.text && !head.hidden && !isSteerBarrier(head) ? i : -1;
 }

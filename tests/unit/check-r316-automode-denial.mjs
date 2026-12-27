@@ -44,6 +44,13 @@ import permRouter, {
 import { userTurnMessage } from '../../server/utils/message-anchor.js';
 import { sessionWhitelistAllows } from '../../client/src/utils/sessionAllow.js';
 import { isLocalOnlyEntry } from '../../client/src/utils/localNotice.js';
+import {
+  firstDrainableIndex,
+  firstSteerableIndex,
+  isAutoContinueItem,
+  isDeliverableKind,
+} from '../../client/src/utils/steerQueue.js';
+import { bgDrainBlockReason } from '../../client/src/utils/backgroundDrain.js';
 
 test('canonicalJson 与工具参数指纹：键序无关、特殊值语义正确、Shell 仅白名单剔除 description', () => {
   assert.equal(canonicalJson(null), 'null');
@@ -516,4 +523,85 @@ test('permissions respond 5 步严格校验顺序、阻塞卡优先排序与前�
     dropAllAutoDenials();
     await new Promise((r) => server.close(r));
   }
+});
+
+test('排队与排空守卫：自动续跑空 text 条目可出队且不堵队列，同时禁止 deliver / steer / 后台排空', () => {
+  const autoItem = {
+    queueId: 'q-auto-1',
+    text: '',
+    runId: 'run-1',
+    owner: { cwd: '/tmp/ws' },
+    opts: { autoContinueDenialId: 'denial-uuid-1', displayText: '已放行并继续执行', noAttachments: true },
+  };
+  const autoItemWithText = {
+    queueId: 'q-auto-2',
+    text: 'ignored',
+    runId: 'run-1',
+    owner: { cwd: '/tmp/ws' },
+    opts: { autoContinueDenialId: 'denial-uuid-2' },
+  };
+  const emptyNormal = {
+    queueId: 'q-empty',
+    text: '',
+    runId: 'run-1',
+    owner: { cwd: '/tmp/ws' },
+    opts: {},
+  };
+  const whitespaceTicket = {
+    queueId: 'q-ws',
+    text: '',
+    runId: 'run-1',
+    owner: { cwd: '/tmp/ws' },
+    opts: { autoContinueDenialId: '   ' },
+  };
+  const normalItem = {
+    queueId: 'q-norm',
+    text: '后续普通消息',
+    runId: 'run-1',
+    owner: { cwd: '/tmp/ws' },
+    opts: {},
+  };
+
+  // isAutoContinueItem
+  assert.equal(isAutoContinueItem(autoItem), true);
+  assert.equal(isAutoContinueItem(autoItemWithText), true);
+  assert.equal(isAutoContinueItem(emptyNormal), false);
+  assert.equal(isAutoContinueItem(whitespaceTicket), false);
+  assert.equal(isAutoContinueItem(normalItem), false);
+  assert.equal(isAutoContinueItem(null), false);
+
+  // firstDrainableIndex：空 text 带 autoContinueDenialId 必须可出队；空 text 无 denialId 仍不可出队；barrier 仍拦截
+  assert.equal(firstDrainableIndex([autoItem, normalItem], 1000), 0);
+  assert.equal(firstDrainableIndex([{ queueId: 'k', text: 'x', steerState: 'kept' }, autoItem], 1000), 1);
+  assert.equal(firstDrainableIndex([{ ...autoItem, steerState: 'needs-review' }, normalItem], 1000), -1);
+  assert.equal(firstDrainableIndex([emptyNormal, normalItem], 1000), -1);
+  assert.equal(firstDrainableIndex([whitespaceTicket, normalItem], 1000), -1);
+
+  // isDeliverableKind：自动续跑条目（无论 text 是否为空）不得走原生 deliver
+  assert.equal(isDeliverableKind(autoItem), false);
+  assert.equal(isDeliverableKind(autoItemWithText), false);
+  assert.equal(isDeliverableKind(emptyNormal), false);
+  assert.equal(isDeliverableKind(normalItem), true);
+
+  // firstSteerableIndex：自动续跑条目不可并入，也不越过它并入后续普通消息
+  assert.equal(firstSteerableIndex([autoItem, normalItem]), -1);
+  assert.equal(firstSteerableIndex([autoItemWithText, normalItem]), -1);
+  assert.equal(firstSteerableIndex([normalItem]), 0);
+
+  // bgDrainBlockReason：自动续跑条目返回 'auto-continue' 留给窗格排空；空普通条目返回 'no-head'；普通条目可后台排空返回 null
+  const baseBgInput = {
+    runId: 'run-1',
+    now: 1000,
+    items: [],
+    inFlight: new Map(),
+    nextTryAt: new Map(),
+    pendingDelete: new Set(),
+    remoteControlled: {},
+    lastProviderBySession: {},
+    currentProviderHint: 'anthropic',
+  };
+  assert.equal(bgDrainBlockReason('sid-1', { ...baseBgInput, queues: { 'sid-1': [autoItem, normalItem] } }), 'auto-continue');
+  assert.equal(bgDrainBlockReason('sid-1', { ...baseBgInput, queues: { 'sid-1': [autoItemWithText] } }), 'auto-continue');
+  assert.equal(bgDrainBlockReason('sid-1', { ...baseBgInput, queues: { 'sid-1': [emptyNormal] } }), 'no-head');
+  assert.equal(bgDrainBlockReason('sid-1', { ...baseBgInput, queues: { 'sid-1': [normalItem] } }), null);
 });
