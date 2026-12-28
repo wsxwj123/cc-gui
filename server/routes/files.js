@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { readdir, stat, lstat, readFile, readlink, writeFile, rm, unlink } from 'fs/promises';
 import { createReadStream, watch as fsWatch } from 'fs';
 import { broadcast } from '../broadcast.js';
-import { dirname, join, resolve, relative, extname, isAbsolute, win32 } from 'path';
+import { basename, dirname, join, resolve, relative, extname, isAbsolute, posix, win32 } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
@@ -22,7 +22,7 @@ import {
   hasWindowsReservedOrAds,
   stripLocalWinLongPrefix,
 } from '../utils/artifact-id.js';
-import { ensureHomeRealCached, isProtectedArtifactPath } from '../services/session-artifacts.js';
+import { ensureHomeRealCached, isProtectedArtifactPath, isRuntimeDirPath } from '../services/session-artifacts.js';
 import { gitIn } from '../services/launch-gate.js';
 import { isWorkspaceTrusted } from '../services/workspace-trust.js';
 import { rawResponseSecurityHeaders } from '../utils/raw-response-headers.js';
@@ -67,12 +67,13 @@ function normalizeProtectedRelForMatch(relPath) {
 }
 
 function matchProtectedHomeRel(rel, { includeAncestors = false } = {}) {
-  if (typeof rel !== 'string' || !rel) return false;
+  if (typeof rel !== 'string') return false;
+  if (rel === '') return includeAncestors;
   const normRel = normalizeProtectedRelForMatch(rel);
-  if (!normRel || normRel === '.' || normRel === '..' || normRel.startsWith('../') || normRel.startsWith('/')) {
-    return false;
-  }
+  if (!normRel || normRel === '.') return includeAncestors;
+  if (normRel.startsWith('/')) return false;
   const segs = normRel.split('/');
+  if (segs.every((s) => s === '..')) return includeAncestors;
   if (segs.includes('..')) return false;
   if (PROTECTED_WRITE_RELPATHS_LOWER.has(normRel)) return true;
   for (const dir of PROTECTED_HOME_DIR_PREFIXES) {
@@ -100,27 +101,30 @@ export function precheckProtectedLexical(rawPath, { includeAncestors = false, ho
   if (isWin ? hasWindowsReservedOrAds(rawPath) : NTFS_ADS_RE.test(rawPath)) {
     return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '路径命中系统保留设备名或非法数据流' };
   }
-  const pathMod = isWin ? win32 : { resolve, relative, isAbsolute };
+  const pathMod = isWin ? win32 : posix;
   const basePath = isWin ? stripWin32LongPrefix(stripped.path) : stripped.path;
-  if (isCuaRuntimePath(basePath)) {
+  if (isRuntimeDirPath(basePath, { includeAncestors, isWin })) {
     return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护,不提供通用文件访问' };
   }
   const homeLex = pathMod.resolve(isWin ? stripWin32LongPrefix(home) : home);
   const candLex = pathMod.resolve(basePath);
   const lexRel = pathMod.relative(homeLex, candLex);
-  if (lexRel && !pathMod.isAbsolute(lexRel) && matchProtectedHomeRel(lexRel, { includeAncestors })) {
+  if (!pathMod.isAbsolute(lexRel) && matchProtectedHomeRel(lexRel, { includeAncestors })) {
     return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护,不提供通用文件访问' };
   }
   return null;
 }
 
 async function resolveBestEffortRealpath(targetPath, { realpathFn = realpathNative, timeoutMs = PATH_GATE_TIMEOUT_MS, isWin = platform() === 'win32' } = {}) {
-  const pathMod = isWin ? win32 : { dirname, join, resolve };
+  const pathMod = isWin ? win32 : posix;
+  const deadline = Date.now() + Math.max(1, timeoutMs);
   const rawNorm = isWin ? stripWin32LongPrefix(String(targetPath || '')) : String(targetPath || '');
   let cur = pathMod.resolve(rawNorm);
   const tail = [];
   for (;;) {
-    const res = await realpathWithinLimit(realpathFn, cur, timeoutMs);
+    const rem = deadline - Date.now();
+    if (rem <= 0) return REALPATH_TIMED_OUT;
+    const res = await realpathWithinLimit(realpathFn, cur, rem);
     if (res === REALPATH_TIMED_OUT) return REALPATH_TIMED_OUT;
     if (typeof res === 'string' && res) {
       const realBase = isWin ? stripWin32LongPrefix(res) : res;
@@ -144,7 +148,7 @@ export async function isProtectedHomePath(
     isWin = platform() === 'win32',
   } = {},
 ) {
-  const pathMod = isWin ? win32 : { resolve, relative, isAbsolute };
+  const pathMod = isWin ? win32 : posix;
   const candidates = [];
   if (typeof rawOrRealPath === 'string' && rawOrRealPath) candidates.push(rawOrRealPath);
   if (typeof resolvedPath === 'string' && resolvedPath && resolvedPath !== rawOrRealPath) candidates.push(resolvedPath);
@@ -163,15 +167,15 @@ export async function isProtectedHomePath(
     if (stripped.isUnsafeNetworkOrDevice || isWindowsNetworkPath(stripped.path, isWin ? 'win32' : 'posix')) return true;
     const candBase = isWin ? stripWin32LongPrefix(stripped.path) : stripped.path;
     const candLex = pathMod.resolve(candBase);
-    if (isCuaRuntimePath(candLex)) return true;
+    if (isRuntimeDirPath(candLex, { includeAncestors, isWin })) return true;
     const candReal = await resolveBestEffortRealpath(candBase, { realpathFn, timeoutMs, isWin });
     if (candReal === REALPATH_TIMED_OUT) return true;
-    if (typeof candReal === 'string' && candReal && isCuaRuntimePath(candReal)) return true;
+    if (typeof candReal === 'string' && candReal && isRuntimeDirPath(candReal, { includeAncestors, isWin })) return true;
     for (const root of homeRoots) {
       for (const p of [candLex, candReal]) {
         if (typeof p !== 'string' || !p) continue;
         const rel = pathMod.relative(root, p);
-        if (rel && !pathMod.isAbsolute(rel) && matchProtectedHomeRel(rel, { includeAncestors })) {
+        if (!pathMod.isAbsolute(rel) && matchProtectedHomeRel(rel, { includeAncestors })) {
           return true;
         }
       }
@@ -352,11 +356,11 @@ router.get('/files/list', async (req, res) => {
  */
 router.get('/files/read', async (req, res) => {
   try {
+    await ensureHomeRealCached();
     const lexBlocked = precheckProtectedLexical(req.query.path);
     if (lexBlocked) {
       return res.status(lexBlocked.status).json({ ok: false, code: lexBlocked.code, error: lexBlocked.error });
     }
-    await ensureHomeRealCached();
     const real = await safePath(req.query.path);
     // 凭据/鉴权配置不经通用读端点吐明文:write/delete 早有 PROTECTED_WRITE_RELPATHS 拦,read
     // 之前没有 → authed 客户端/文件树预览能读出 .credentials.json(OAuth token)、network.json
@@ -463,11 +467,11 @@ router.get('/files/read', async (req, res) => {
  */
 router.post('/files/open', async (req, res) => {
   try {
+    await ensureHomeRealCached();
     const lexBlocked = precheckProtectedLexical(req.body?.path);
     if (lexBlocked) {
       return res.status(lexBlocked.status).json({ error: lexBlocked.error });
     }
-    await ensureHomeRealCached();
     const real = await safePath(req.body?.path);
     if (await isProtectedHomePath(req.body?.path, real)) {
       return res.status(403).json({ error: '该文件受保护,不可经通用文件打开接口访问' });
@@ -602,11 +606,11 @@ router.put('/files/write', async (req, res) => {
     if (Buffer.byteLength(content, 'utf-8') > MAX_WRITE_BYTES) {
       return res.status(413).json({ error: 'file too large to save (>5MB)' });
     }
+    await ensureHomeRealCached();
     const lexBlocked = precheckProtectedLexical(p);
     if (lexBlocked) {
       return res.status(lexBlocked.status).json({ error: lexBlocked.error });
     }
-    await ensureHomeRealCached();
     const real = await safePath(p);
     if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(p, real)) {
       return res.status(403).json({ error: '该文件受保护,请通过对应的设置界面修改(不可经通用文件写覆盖)' });
@@ -636,11 +640,11 @@ router.post('/files/delete', async (req, res) => {
     if (req.body?.confirm !== true) {
       return res.status(400).json({ error: '删除需带 confirm:true 确认' });
     }
+    await ensureHomeRealCached();
     const lexBlocked = precheckProtectedLexical(req.body?.path, { includeAncestors: true });
     if (lexBlocked) {
       return res.status(lexBlocked.status).json({ error: lexBlocked.error });
     }
-    await ensureHomeRealCached();
     const real = await safePath(req.body?.path);
     // 最后一段是符号链接:只删链接本身(unlink),绝不 rm -rf 其指向的目标目录 —— 即便
     // 目标在工作区内,用户点"删除"意图是删这个链接,不是清空它指向的真实目录。safePath 已
@@ -651,6 +655,17 @@ router.post('/files/delete', async (req, res) => {
       if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, orig)) || await isProtectedHomePath(orig, real, { includeAncestors: true })) {
         return res.status(403).json({ error: '该文件受保护,不可删除' });
       }
+      // 防双层软链绕过（如 ~/alias -> ~/.claude 后删除 ~/alias/settings.json 软链自身）
+      const parentReal = await realpathWithinLimit(realpathNative, dirname(orig), PATH_GATE_TIMEOUT_MS);
+      if (parentReal === REALPATH_TIMED_OUT) {
+        return res.status(403).json({ error: '该文件受保护,不可删除' });
+      }
+      if (typeof parentReal === 'string' && parentReal) {
+        const origViaParentReal = join(stripWin32LongPrefix(parentReal), basename(orig));
+        if (await isProtectedHomePath(origViaParentReal, real, { includeAncestors: true })) {
+          return res.status(403).json({ error: '该文件受保护,不可删除' });
+        }
+      }
       await unlink(orig);
       return res.json({ ok: true, path: orig });
     }
@@ -660,13 +675,19 @@ router.post('/files/delete', async (req, res) => {
     // 拒绝删除 HOME 本身/已知工作区根:误触根节点的兜底(树 UI 不给根出删除项,双保险)。
     // Windows 大小写不敏感文件系统 + CLI cwd 常以小写盘符记录(d:\proj)→ real(realpath
     // 已规范盘符/大小写)与 resolve(客户端原串)直接 === 可不匹配,第二道保险悄悄失效;
-    // 故 win32 下不分大小写比较。
-    const sameFsPath = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+    // 故 win32 下剥除 \\?\ 前缀后不分大小写比较，并叠加展开后的 homeReal 形成双保险。
+    const normCmp = (v) => (process.platform === 'win32' ? stripWin32LongPrefix(v).toLowerCase() : v);
+    const sameFsPath = (a, b) => normCmp(a) === normCmp(b);
+    const homeRealRaw = await realpathWithinLimit(realpathNative, HOME, PATH_GATE_TIMEOUT_MS);
+    if (homeRealRaw === REALPATH_TIMED_OUT) {
+      return res.status(403).json({ error: '该目录受保护,不可删除' });
+    }
+    const homeReal = typeof homeRealRaw === 'string' && homeRealRaw ? stripWin32LongPrefix(homeRealRaw) : null;
     // rootPath 缺失时 resolve('')=server cwd,拿它比较等于没比(P3):只在客户端确实传了 rootPath 时比。
     const rootReal = req.body?.rootPath ? resolve(req.body.rootPath) : null;
     // HOME 永远不许删;项目根目录默认拒绝,仅当前端根删除流程显式带 allowRoot:true
     // (走过"删除项目文件夹"危险确认框)才放行 —— 误触根节点的兜底保留,授权删除放开。
-    if (sameFsPath(real, HOME) || (rootReal && sameFsPath(real, rootReal) && req.body?.allowRoot !== true)) {
+    if (sameFsPath(real, HOME) || (homeReal && sameFsPath(real, homeReal)) || (rootReal && sameFsPath(real, rootReal) && req.body?.allowRoot !== true)) {
       return res.status(400).json({ error: '不允许删除根目录' });
     }
     // maxRetries:Windows 上文件被占用(刚"用默认 App 打开"又删)EBUSY/EPERM 概率高,直接报错。

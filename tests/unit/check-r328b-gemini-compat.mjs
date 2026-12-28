@@ -592,6 +592,70 @@ assert.equal(hOff['Accept-Encoding'], 'identity');
     false,
     'Windows 工作区 .env 不得误拦',
   );
+
+  // R4: includeAncestors: true 覆盖 $HOME 自身、其上级祖先目录及软链 $HOME 自身/父目录
+  const symHome = '/var/folders/alice-link';
+  const realHome = '/private/var/folders/alice-real';
+  const symHomeRealFn = async (p) => {
+    if (p === symHome) return realHome;
+    if (p.startsWith(`${symHome}/`)) return `${realHome}${p.slice(symHome.length)}`;
+    return p;
+  };
+  for (const homeAnc of [symHome, realHome, '/private/var/folders', '/private/var', '/private', '/']) {
+    assert.equal(
+      await isProtectedHomePath(homeAnc, null, {
+        includeAncestors: true,
+        home: symHome,
+        realpathFn: symHomeRealFn,
+        isWin: false,
+      }),
+      true,
+      `includeAncestors 应拦截软链 $HOME 自身或其父目录: ${homeAnc}`,
+    );
+  }
+  assert.equal(
+    await isProtectedHomePath('/tmp/other-workspace', null, {
+      includeAncestors: true,
+      home: symHome,
+      realpathFn: symHomeRealFn,
+      isWin: false,
+    }),
+    false,
+    'includeAncestors 不得误拦无关工作区',
+  );
+
+  // R4: resolveBestEffortRealpath 共享总 deadline（每步 35ms 延时、总预算 50ms -> 超时 fail-closed）
+  let slowCalls = 0;
+  assert.equal(
+    await isProtectedHomePath('/tmp/a/b/c/d/e/f.txt', null, {
+      home: fakeHome,
+      realpathFn: async (p) => {
+        if (p === fakeHome) return fakeHome;
+        slowCalls += 1;
+        await new Promise((r) => setTimeout(r, 35));
+        const err = new Error('ENOENT');
+        err.code = 'ENOENT';
+        throw err;
+      },
+      timeoutMs: 50,
+      isWin: false,
+    }),
+    true,
+    '逐级 realpath 共享总 deadline 超时后必须 fail-closed 返回 true',
+  );
+  assert.ok(slowCalls >= 1 && slowCalls <= 3, `共享总 deadline 应及时止损 (实际调用 ${slowCalls} 次)`);
+
+  // R4: isRuntimeDirPath 纯内存判定（含祖先目录）
+  const { isRuntimeDirPath } = await import('../../server/services/session-artifacts.js');
+  const { RUNTIME_DIR } = await import('../../server/computer-use/cu-common.js');
+  if (typeof RUNTIME_DIR === 'string' && RUNTIME_DIR) {
+    assert.equal(isRuntimeDirPath(RUNTIME_DIR, { includeAncestors: false }), true, '运行目录自身应拦截');
+    assert.equal(isRuntimeDirPath(`${RUNTIME_DIR}/sub/file.sock`, { includeAncestors: false }), true, '运行目录子路径应拦截');
+    const rtParent = RUNTIME_DIR.slice(0, RUNTIME_DIR.lastIndexOf('/'));
+    if (rtParent) {
+      assert.equal(isRuntimeDirPath(rtParent, { includeAncestors: true }), true, 'includeAncestors 应拦截运行目录父目录');
+    }
+  }
 }
 
 console.log('check-r328b-gemini-compat: all passed');

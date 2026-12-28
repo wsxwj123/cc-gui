@@ -236,6 +236,8 @@ function extractRelativeSegments(targetPath, baseDir, { caseInsensitive = true, 
 const homeRealCache = new Map();
 const configDirRealCache = new Map();
 const runtimeRealCache = new Map();
+const runtimeNegCache = new Map();
+const RUNTIME_NEG_TTL_MS = 60_000;
 const MAX_HOME_REAL_CACHE = 32;
 
 function pushMacSystemAliases(out, raw, { caseInsensitive = true, platform = process.platform } = {}) {
@@ -281,8 +283,16 @@ export async function ensureHomeRealCached(homeOverride, configDirOverride = nul
     if (cr.real) cacheBoundedSet(configDirRealCache, effConfigDir, cr.real);
   }
   if (typeof RUNTIME_DIR === 'string' && RUNTIME_DIR && !runtimeRealCache.has(RUNTIME_DIR) && isNativeOsAbsolute(RUNTIME_DIR)) {
-    const rt = await realpathOutcome(RUNTIME_DIR, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
-    if (rt.real) cacheBoundedSet(runtimeRealCache, RUNTIME_DIR, rt.real);
+    const negAt = runtimeNegCache.get(RUNTIME_DIR);
+    if (!negAt || Date.now() - negAt >= RUNTIME_NEG_TTL_MS) {
+      const rt = await realpathOutcome(RUNTIME_DIR, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
+      if (rt.real) {
+        cacheBoundedSet(runtimeRealCache, RUNTIME_DIR, rt.real);
+        runtimeNegCache.delete(RUNTIME_DIR);
+      } else {
+        cacheBoundedSet(runtimeNegCache, RUNTIME_DIR, Date.now());
+      }
+    }
   }
 }
 
@@ -318,6 +328,31 @@ function resolveRuntimeDirCandidates({ platform = process.platform } = {}) {
     if (cachedReal) pushMacSystemAliases(out, cachedReal, { caseInsensitive: true, platform });
   }
   return out;
+}
+
+/**
+ * 纯内存零 I/O 判定路径是否命中电脑操控运行目录（消费 ensureHomeRealCached() 预热的真实路径缓存）。
+ * includeAncestors=true 时同时拦截运行目录自身及其祖先目录，防止递归删除清空运行目录。
+ */
+export function isRuntimeDirPath(rawPath, { includeAncestors = false, isWin = process.platform === 'win32' } = {}) {
+  if (typeof rawPath !== 'string' || !rawPath) return false;
+  const { path: stripped, isUnsafeNetworkOrDevice } = stripLocalWinLongPrefix(rawPath);
+  if (isUnsafeNetworkOrDevice) return true;
+  const plat = isWin ? 'win32' : 'posix';
+  const targetNorm = normalizeLowerSlash(stripped);
+  if (!targetNorm) return false;
+  const targetAliases = expandMacAliases(targetNorm, plat);
+  const runtimeNorms = resolveRuntimeDirCandidates({ platform: plat });
+  for (const ta of targetAliases) {
+    const taClean = ta.replace(/\/+$/g, '');
+    for (const rt of runtimeNorms) {
+      const rtClean = rt.replace(/\/+$/g, '');
+      if (!rtClean) continue;
+      if (ta === rtClean || ta.startsWith(`${rtClean}/`)) return true;
+      if (includeAncestors && (ta === '/' || (taClean && rtClean.startsWith(`${taClean}/`)))) return true;
+    }
+  }
+  return false;
 }
 
 /**

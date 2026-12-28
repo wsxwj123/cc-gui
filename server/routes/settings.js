@@ -4132,6 +4132,7 @@ export function restoreGeminiProvider() {
       if (!boundPort || boundPort <= 0) return;
       // 若重启后代理端口发生变化（例如首选端口被占用回退临时端口或覆写端口变更），同步更新 settings.json 指向实际监听端口。
       const expectedBase = `http://127.0.0.1:${boundPort}`;
+      let stillActive = false;
       try {
         await withSettingsWriteLock(async () => {
           const cur = await readClaudeSettingsForWrite();
@@ -4139,6 +4140,7 @@ export function restoreGeminiProvider() {
           let latestActive;
           try { latestActive = JSON.parse(await readFile(GEMINI_ACTIVE_PATH, 'utf-8')); } catch { return; }
           if (!latestActive?.providerId || latestActive.providerId !== active.providerId) return;
+          stillActive = true;
           const curBase = String(cur?.env?.ANTHROPIC_BASE_URL || '').replace(/\/+$/, '');
           if (curBase.startsWith('http://127.0.0.1:') && curBase !== expectedBase) {
             const next = { ...cur, env: { ...(cur.env || {}), ANTHROPIC_BASE_URL: expectedBase } };
@@ -4146,6 +4148,7 @@ export function restoreGeminiProvider() {
           }
         });
       } catch {}
+      if (!stillActive) return;
       const target = settingsModel || active.model || active.defaultModel || (active.models || [])[0] || '';
       const gmPool = getOrCreateCustomPool(customRec);
       setGeminiUpstream({
