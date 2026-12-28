@@ -30,8 +30,7 @@ export default function WorktreeSessionPopover({
   const [cleaning, setCleaning] = useState(false);
 
   const capsuleRef = useRef(null);
-  const cwdRef = useRef(cwd);
-  cwdRef.current = cwd;
+  const sessionEpochRef = useRef(0);
   const reqSeqRef = useRef(0);
   const abortRef = useRef(null);
   const rawId = useId();
@@ -75,17 +74,20 @@ export default function WorktreeSessionPopover({
   }, [cwd]);
 
   useEffect(() => {
+    sessionEpochRef.current += 1;
     setOpen(false);
     setSummary(null);
     setSelectedFiles(new Set());
     setNotice('');
     setError('');
+    setCommitMsg('');
     setCommitOpen(false);
     setSubmittingCommit(false);
     setMerging(false);
     setCleaning(false);
     fetchSummary();
     return () => {
+      sessionEpochRef.current += 1;
       reqSeqRef.current += 1;
       abortRef.current?.abort();
       abortRef.current = null;
@@ -137,6 +139,7 @@ export default function WorktreeSessionPopover({
   const submitCommit = async () => {
     if (submittingCommit || !summary?.worktreePath) return;
     const capturedCwd = cwd;
+    const capturedEpoch = sessionEpochRef.current;
     const files = Array.from(selectedFiles);
     const message = commitMsg.trim();
     if (files.length === 0) {
@@ -151,7 +154,7 @@ export default function WorktreeSessionPopover({
       `确认将已勾选的 ${files.length} 个文件提交到当前分支 ${summary.branch || '(detached)'}？\n\n提交说明：${message}`,
       { confirmText: '确认提交', cancelText: '取消' },
     );
-    if (!confirmed || cwdRef.current !== capturedCwd) return;
+    if (!confirmed || sessionEpochRef.current !== capturedEpoch) return;
 
     setSubmittingCommit(true);
     setError('');
@@ -168,7 +171,7 @@ export default function WorktreeSessionPopover({
         }),
       });
       const d = await r.json().catch(() => ({}));
-      if (cwdRef.current !== capturedCwd) return;
+      if (sessionEpochRef.current !== capturedEpoch) return;
       if (!r.ok) {
         setError(d.error || `本地提交失败 (HTTP ${r.status})`);
         return;
@@ -178,16 +181,16 @@ export default function WorktreeSessionPopover({
       setNotice(`已本地提交 ${d.committed ?? files.length} 个文件（${String(d.sha || '').slice(0, 7)}）。`);
       await fetchSummary();
     } catch (err) {
-      if (cwdRef.current !== capturedCwd) return;
+      if (sessionEpochRef.current !== capturedEpoch) return;
       setError(err?.message || '本地提交失败');
     } finally {
-      if (cwdRef.current === capturedCwd) setSubmittingCommit(false);
+      if (sessionEpochRef.current === capturedEpoch) setSubmittingCommit(false);
     }
   };
 
   const handleLocalMerge = async () => {
     if (merging || !summary?.root || !summary?.worktreePath || !mg?.canAutoMerge) return;
-    const capturedCwd = cwd;
+    const capturedEpoch = sessionEpochRef.current;
     const dirtyWarn = dirtyCount > 0
       ? `\n\n注意：当前 Worktree 仍有 ${dirtyCount} 个未提交改动，本地合并仅包含已提交改动，不包含这些未提交文件。`
       : '';
@@ -195,7 +198,7 @@ export default function WorktreeSessionPopover({
       `确认将本地分支 ${summary.branch} 合并到主分支 ${summary.mainBranch}？\n\n仅执行纯本地合并（绝不自动 git push）；若发生冲突将自动回滚并列出冲突文件。${dirtyWarn}`,
       { confirmText: '确认本地合并', cancelText: '取消' },
     );
-    if (!confirmed || cwdRef.current !== capturedCwd) return;
+    if (!confirmed || sessionEpochRef.current !== capturedEpoch) return;
 
     setMerging(true);
     setError('');
@@ -207,7 +210,7 @@ export default function WorktreeSessionPopover({
         body: JSON.stringify({ cwd: summary.root, path: summary.worktreePath }),
       });
       const d = await r.json().catch(() => ({}));
-      if (cwdRef.current !== capturedCwd) return;
+      if (sessionEpochRef.current !== capturedEpoch) return;
       if (!r.ok || !d.ok) {
         const conflictInfo = Array.isArray(d.conflicts) && d.conflicts.length > 0
           ? `冲突文件：${d.conflicts.join('、')}`
@@ -218,16 +221,17 @@ export default function WorktreeSessionPopover({
       setNotice(`已合并 ${d.mergedCommits ?? 0} 个提交至 ${d.targetBranch}${d.warning ? `（${d.warning}）` : ''}。`);
       await fetchSummary();
     } catch (err) {
-      if (cwdRef.current !== capturedCwd) return;
+      if (sessionEpochRef.current !== capturedEpoch) return;
       setError(err?.message || '本地合并失败');
     } finally {
-      if (cwdRef.current === capturedCwd) setMerging(false);
+      if (sessionEpochRef.current === capturedEpoch) setMerging(false);
     }
   };
 
   const handleSafeCleanup = async () => {
     if (cleaning || isBusy || !summary) return;
     const capturedCwd = cwd;
+    const capturedEpoch = sessionEpochRef.current;
     const dirtyNote = dirtyCount > 0
       ? `\n\n警告：该 Worktree 仍有 ${dirtyCount} 个未提交文件，清理将强制丢弃这些未提交改动且不可恢复！`
       : '\n\n当前工作树无未提交改动。';
@@ -244,7 +248,7 @@ export default function WorktreeSessionPopover({
     );
     const confirmed = typeof res === 'object' && res !== null ? res.confirmed : Boolean(res);
     const deleteBranch = typeof res === 'object' && res !== null ? Boolean(res.checked) : false;
-    if (!confirmed || cwdRef.current !== capturedCwd) return;
+    if (!confirmed || sessionEpochRef.current !== capturedEpoch) return;
 
     setCleaning(true);
     setError('');
@@ -261,7 +265,7 @@ export default function WorktreeSessionPopover({
         }),
       });
       const d = await r.json().catch(() => ({}));
-      if (cwdRef.current !== capturedCwd) return;
+      if (sessionEpochRef.current !== capturedEpoch) return;
       if (!r.ok) {
         if (d.code === 'WORKTREE_PATH_BUSY') {
           setError(d.error || '工作树目录正被外部程序（如终端、编辑器或文件管理器）占用，请关闭占用窗口后重试。');
@@ -278,10 +282,10 @@ export default function WorktreeSessionPopover({
         branchDeleted: d.branchDeleted,
       });
     } catch (err) {
-      if (cwdRef.current !== capturedCwd) return;
+      if (sessionEpochRef.current !== capturedEpoch) return;
       setError(err?.message || '清理 Worktree 失败');
     } finally {
-      if (cwdRef.current === capturedCwd) setCleaning(false);
+      if (sessionEpochRef.current === capturedEpoch) setCleaning(false);
     }
   };
 

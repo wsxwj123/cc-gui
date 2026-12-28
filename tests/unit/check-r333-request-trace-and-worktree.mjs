@@ -12,6 +12,7 @@ import { performance } from 'node:perf_hooks';
 import {
   createRequestTraceStore,
   requestTraceStore,
+  redactGenericCredentials,
   sanitizeSensitiveText,
   sanitizeErrorSummary,
   sanitizeUrlField,
@@ -888,5 +889,92 @@ test('r333-R4-3 allowManagedSiblingOutsideHome 拒 Windows 驱动器相对根路
     assert.equal(resSym, null, '缺失叶路径父级经外部软链重定向时必须拒绝');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('r333-R5-1 ESC_QUOTED 多轮幂等零引号增殖、跨行转义零泄露、%3D/%09/%5B/%7B 编码前缀与 60KiB 压测', () => {
+  // 1) 合法双层转义 JSON 反复扫描 4 次：精确幂等且为合法 JSON，零裸引号增殖
+  const validNested = '{"error":"{\\"api_key\\":\\"SECRET_123\\"}"}';
+  let curValid = validNested;
+  for (let i = 0; i < 4; i += 1) {
+    curValid = sanitizeSensitiveText(curValid, []);
+    assert.equal(curValid, '{"error":"{\\"api_key\\":\\"[REDACTED]\\\"}"}', `第 ${i + 1} 轮 sanitizeSensitiveText 应保持精确合法 JSON`);
+  }
+  assert.equal(sanitizeErrorSummary(validNested, []), '{"error":"{\\"api_key\\":\\"[REDACTED]\\\"}"}');
+  const outValid = sanitizeRecordForOutput({
+    id: 'r5-1', seq: 1, startedAt: 1, finishedAt: 2,
+    protocol: 'openai', transport: 'openai_chat', providerName: 'p',
+    upstreamUrl: 'https://api.example.com/v1', requestedModel: 'm', effectiveModel: 'm',
+    status: 'error', httpStatus: 500, headersMs: 1, ttfbMs: 1, durationMs: 2,
+    stopReason: null, usage: null,
+    keyFailover: { attempts: 1, switchedCount: 0, finalSlot: 'slot#1', triedSlots: ['slot#1'] },
+    errorCategory: 'unknown', errorSubKind: null, errorSummary: validNested,
+    requestSkeleton: null, truncated: false,
+  }, []);
+  assert.equal(outValid.errorSummary, '{"error":"{\\"api_key\\":\\"[REDACTED]\\\"}"}');
+  assert.doesNotThrow(() => JSON.parse(outValid.errorSummary));
+
+  // 2) 外层截断态反复扫描 4 次：幂等停在 {"error":"{\"api_key\":\"[REDACTED]\""}，零裸引号增殖
+  const truncNested = '{"error":"{\\"api_key\\":\\"MY_SECRET_123"}';
+  let curTrunc = truncNested;
+  for (let i = 0; i < 4; i += 1) {
+    curTrunc = sanitizeSensitiveText(curTrunc, []);
+    assert.equal(curTrunc, '{"error":"{\\"api_key\\":\\"[REDACTED]\\""}', `第 ${i + 1} 轮外层截断态应幂等无引号增殖`);
+  }
+
+  // 3) Authorization: Bearer \"SECRET_123\" 脱敏后无孤立裸引号
+  assert.equal(sanitizeSensitiveText('Authorization: Bearer \\"SECRET_123\\"', []), 'Authorization: [REDACTED]');
+
+  // 4) 跨行转义含内引号（sanitizeSensitiveText + redactGenericCredentials 双路径零明文泄露）
+  const multilineCases = [
+    ['{\\"cookie\\":\\"sid=\\\\\\"LEAK_COOKIE_SECRET_123\nnext_line\\"}', 'LEAK_COOKIE_SECRET_123'],
+    ['{\\"set-cookie\\":\\"a=\\\\\\"LEAK_SETCOOKIE_456\r\nother\\"}', 'LEAK_SETCOOKIE_456'],
+    ['{\\"api_key\\":\\"val=\\\\\\"LEAK_APIKEY_789\nnext\\"}', 'LEAK_APIKEY_789'],
+    ['Authorization: Bearer \\"abc\\\\\\"LEAK_SCHEME_222\nnext', 'LEAK_SCHEME_222'],
+  ];
+  for (const [sample, secret] of multilineCases) {
+    const s1 = sanitizeSensitiveText(sample, []);
+    const s2 = redactGenericCredentials(sample);
+    assert.equal(s1.includes(secret), false, `sanitizeSensitiveText 跨行漏脱敏: ${secret}\n实际: ${s1}`);
+    assert.equal(s2.includes(secret), false, `redactGenericCredentials 跨行漏脱敏: ${secret}\n实际: ${s2}`);
+  }
+
+  // 5) %3D / %09 / %5B / %7B 编码前缀全覆盖且不误伤词内子串
+  const encRaw = [
+    'https://x.test%3Fhdr%3DBearer%20SEC_3D_BEARER&a=1',
+    'https://x.test%3Fhdr%3DAuthorization%3A%20Custom%20SEC_3D_AUTH&a=1',
+    'https://x.test%3Fhdr%3DCookie%3A%20sid%3DSEC_3D_COOKIE&a=1',
+    'foo%09Authorization%3A%20Custom%20SEC_09_AUTH&a=1',
+    'foo%09Bearer%20SEC_09_BEARER&a=1',
+    '%7BBearer%20SEC_7B',
+    '%5BBearer%20SEC_5B',
+    'safe1=mycookie%3A%20SAFE_WORD_COOKIE&safe2=myBearer%20SAFE_WORD_BEARER',
+  ].join('\n');
+  const encCleaned = sanitizeSensitiveText(encRaw, []);
+  for (const secret of [
+    'SEC_3D_BEARER',
+    'SEC_3D_AUTH',
+    'SEC_3D_COOKIE',
+    'SEC_09_AUTH',
+    'SEC_09_BEARER',
+    'SEC_7B',
+    'SEC_5B',
+  ]) {
+    assert.equal(encCleaned.includes(secret), false, `R5 编码前缀漏脱敏: ${secret}\n实际: ${encCleaned}`);
+  }
+  assert.ok(encCleaned.includes('SAFE_WORD_COOKIE'), '不应误伤 mycookie');
+  assert.ok(encCleaned.includes('SAFE_WORD_BEARER'), '不应误伤 myBearer');
+
+  // 6) 60KiB 恶意构造线性压测 (< 20ms)
+  const stressCases = [
+    ['esc-15k-escaped-quote-nl', `{\\"api_key\\":\\"${'\\\\\\"'.repeat(15_000)}\n`],
+    ['esc-15k-triple-bs-a-bare-quote', `{\\"api_key\\":\\"${'\\\\\\a'.repeat(15_000)}"x`],
+    ['esc-60k-plain-bare-quote', `{\\"api_key\\":\\"${'a'.repeat(60_000)}"x`],
+  ];
+  for (const [name, payload] of stressCases) {
+    const t0 = performance.now();
+    sanitizeSensitiveText(payload, []);
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 20, `R5 压测 [${name}] 耗时应 < 20ms，实际 ${elapsed.toFixed(2)}ms`);
   }
 });

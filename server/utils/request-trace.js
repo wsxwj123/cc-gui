@@ -51,8 +51,8 @@ const EXT_SECRET_KEY_PATTERN = [
 
 // 嵌套转义 JSON 值体（单字符原子无内部量词，固定 4k 反斜杠 / 3反斜杠+引号 / 1~3反斜杠+非引号非反斜杠，严格线性 O(N) 防 ReDoS）
 const ESC_QUOTED_BODY = '(?:[^"\\\\\\r\\n]|\\\\\\\\\\\\\\\\|\\\\\\\\\\\\"|\\\\{1,3}[^"\\\\\\r\\n])+';
-// 尾部允许裸 `"` 零宽止步，既避免外层 JSON 截断态 `{"error":"{\"api_key\":\"MY_SECRET_123"}` 泄露明文，又不吞外层闭合引号
-const ESC_QUOTED_END = '(?:\\\\{1,3}(?="|$)|\\\\\\\\"|\\\\"|(?=")|$)';
+// 尾部优先匹配标准闭合 \"，再兼容偶反斜杠+裸引号、跨行 \r/\n 零宽止步与外层 JSON 裸引号截断（零裸引号增殖、跨行零泄露）
+const ESC_QUOTED_END = '(?:\\\\"|\\\\\\\\(?=")|\\\\{1,3}(?=\\r|\\n|$)|(?="|\\r|\\n)|$)';
 
 // 三形态引号凭据匹配构造器：双引号 / 单引号 / 嵌套转义 JSON 引号（无 4096 长度截断盲区，线性 O(N) 防 ReDoS，尾部兜底截断残片）
 function buildQuotedMatchers(keyPattern) {
@@ -91,8 +91,8 @@ const URL_ENCODED_EMBEDDED_CREDS_RE = /(https?%3A%2F%2F)(?:[^%\s"'@:]|%(?!2[Ff]|
 const URL_QUERY_SECRET_RE = /([?&](?:key|api[_-]?key|token|access[_-]?token|auth|secret|password|sig|signature)=)[^&\s#"']+/gi;
 // 放开编码引号 %22/%27 包裹值，停在真实查询/行分隔符（&/#/%26/%23/%20/%0A/%0D）
 const URL_ENCODED_QUERY_SECRET_RE = /((?:%3F|%26|[?&])(?:key|api[_-]?key|token|access[_-]?token|auth|secret|password|sig|signature)(?:%3D|=))(?:[^%\s&#"']|%(?!(?:26|23|20|0[aAdD])))+/gi;
-// 显式边界前缀（行首、非词字符或百分号编码分隔符 %0A/%0D/%20/%22/%26/%27/%2C/%3A/%3B/%3F），避免紧贴编码分隔符时 \b 失效且不误伤词内子串
-const URL_ENC_PREFIX = '(^|[^A-Za-z0-9_-]|%(?:0[aAdD]|20|22|26|27|2[Cc]|3[AaBbFf]))';
+// 显式边界前缀（行首、非词字符或百分号编码分隔符 %09/%0A/%0D/%20/%22/%26/%27/%2C/%3A/%3B/%3D/%3F/%5B/%7B），避免紧贴编码分隔符时 \b 失效且不误伤词内子串
+const URL_ENC_PREFIX = '(^|[^A-Za-z0-9_-]|%(?:0[9aAdD]|20|22|26|27|2[Cc]|3[AaBbDdFf]|5[Bb]|7[Bb]))';
 const URL_ENCODED_COOKIE_RE = new RegExp(
   `${URL_ENC_PREFIX}((?:set-)?cookie%3A)(?:[^%\\s&#"']|%(?!(?:26|23|0[aAdD])))+`,
   'gi',
