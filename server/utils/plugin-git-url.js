@@ -552,7 +552,11 @@ async function lookupWithTimeout(lookup, host, timeoutMs) {
 export async function assertSafePluginGitUrl(rawInput, { lookup = dns.lookup, timeoutMs = 5000 } = {}) {
   const parsed = normalizePluginGitUrl(rawInput);
   if (net.isIP(parsed.host) !== 0) {
-    return { ...parsed, fakeIpDetected: false };
+    return {
+      ...parsed,
+      fakeIpDetected: false,
+      resolvedRecords: [{ address: parsed.host, family: net.isIP(parsed.host) === 6 ? 6 : 4 }],
+    };
   }
   let records;
   try {
@@ -580,11 +584,15 @@ export async function assertSafePluginGitUrl(rawInput, { lookup = dns.lookup, ti
   if (addresses.some((addr) => typeof addr !== 'string' || !addr)) {
     throw new PluginGitUrlError('BLOCKED_HOST', 400, '目标域名 DNS 解析结果异常，已拒绝连接');
   }
+  const resolvedRecords = addresses.map((address) => ({
+    address,
+    family: net.isIP(address) === 6 ? 6 : 4,
+  }));
   if (addresses.every((addr) => !isBlockedIp(addr, { allowClashFakeIp: false }))) {
-    return { ...parsed, fakeIpDetected: false };
+    return { ...parsed, fakeIpDetected: false, resolvedRecords };
   }
   if (addresses.every((addr) => isIpv4In198_18(addr))) {
-    return { ...parsed, fakeIpDetected: true };
+    return { ...parsed, fakeIpDetected: true, resolvedRecords };
   }
   throw new PluginGitUrlError('BLOCKED_HOST', 400, '目标域名解析到本机、内网、链路本地或保留地址，已拒绝连接');
 }
@@ -601,9 +609,9 @@ const PLUGIN_NOT_SECRET_WORDS = new Set(['monkey', 'donkey', 'turkey', 'hockey',
 export function stripPluginAnsi(value) {
   let text = String(value ?? '');
   // String controls first: OSC may end in BEL or ST; DCS/SOS/PM/APC end in ST.
-  // 有界否定字符类替代惰性 [\s\S]*?:防无终止符超长输入二次回溯。
-  text = text.replace(/(?:\x1B\]|\x9D)[^\x07\x1B\x9C]{0,8192}(?:\x07|\x1B\\|\x9C)/g, '');
-  text = text.replace(/(?:\x1B[P^_X]|[\x90\x98\x9E\x9F])[^\x1B\x9C]{0,8192}(?:\x1B\\|\x9C)/g, '');
+  // 否定字符类同时排除起始 C1 字节 (\x90\x98\x9D-\x9F)，彻底阻断连续 C1 字符引发的二次回溯。
+  text = text.replace(/(?:\x1B\]|\x9D)[^\x07\x1B\x90\x98\x9C-\x9F]{0,8192}(?:\x07|\x1B\\|\x9C)/g, '');
+  text = text.replace(/(?:\x1B[P^_X]|[\x90\x98\x9E\x9F])[^\x1B\x90\x98\x9C-\x9F]{0,8192}(?:\x1B\\|\x9C)/g, '');
   // CSI has both the 7-bit ESC [ and single-byte C1 forms.
   text = text.replace(/(?:\x1B\[|\x9B)[0-?]*[ -/]*[@-~]/g, '');
   text = text.replace(/\x1B[@-_]/g, '');
@@ -624,25 +632,46 @@ export function isPluginSensitiveKey(key) {
 }
 
 export function sanitizePluginErrorText(value, limit = PLUGIN_ERROR_FIELD_LIMIT) {
-  let text = stripPluginAnsi(value);
-  text = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cf}\u034f\u180b-\u180f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '');
-  text = text.replace(/\b([a-z][a-z\d+.-]*:\/\/)([^/\s"'<>]+)@/gi, '$1[REDACTED]@');
+  const effectiveLimit = Math.max(0, Math.min(Number(limit) || PLUGIN_ERROR_FIELD_LIMIT, PLUGIN_ERROR_FIELD_LIMIT));
+  const inputCap = Math.max(effectiveLimit * 4, 32768);
+  let text = stripPluginAnsi(String(value ?? '').slice(0, inputCap));
+  text = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Default_Ignorable_Code_Point}\p{Cf}\u034f\u180b-\u180f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '');
+  text = text.replace(/(?<![a-z\d+.-])([a-z][a-z\d+.-]{0,31}:\/\/)([^/\s"'<>]{1,512})@/gi, '$1[REDACTED]@');
   text = text.replace(/\b((?:Proxy-)?Authorization\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]');
   text = text.replace(/\b(Bearer|Basic)\s+(?:"[^"]*"|'[^']*'|[^\s"',;}\]]+)/gi, '$1 [REDACTED]');
   text = text.replace(
     /\b(?:sk-ant-[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16})\b/g,
     '[REDACTED]',
   );
-  text = text.replace(/([?&])([^=&#\s]+)=([^&#\s]*)/g, (match, marker, key) => (
+  text = text.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,16384}?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+    '[REDACTED_PRIVATE_KEY]',
+  );
+  text = text.replace(
+    /(https?:\/\/hooks\.slack\.com\/services\/)[A-Za-z0-9/_-]+/gi,
+    '$1[REDACTED]',
+  );
+  text = text.replace(
+    /(https?:\/\/discord(?:app)?\.com\/api\/webhooks\/\d+\/)[A-Za-z0-9_-]+/gi,
+    '$1[REDACTED]',
+  );
+  text = text.replace(/([?&])([^=&#\s]{1,128})=([^&#\s]{0,512})/g, (match, marker, key) => (
     isPluginSensitiveKey(key) ? `${marker}${key}=[REDACTED]` : match
   ));
-  text = text.replace(/(["']?)([A-Za-z][A-Za-z\d_.-]*)\1(\s*[:=]\s*)(["'])(.*?)\4/g,
+  // 拆分为带引号键名与词首锚定无引号键名两分支，消除可选引号组在超长字母串上的 O(N^2) 回溯
+  text = text.replace(/(["'])([A-Za-z][A-Za-z\d_.-]{0,127})\1([ \t]{0,16}[:=][ \t]{0,16})(["'])([^\r\n"']{0,512})\4/g,
     (match, keyQuote, key, separator, valueQuote) => (
       isPluginSensitiveKey(key)
         ? `${keyQuote}${key}${keyQuote}${separator}${valueQuote}[REDACTED]${valueQuote}`
         : match
     ));
-  text = text.replace(/\b([A-Za-z][A-Za-z\d_.-]*)(\s*[:=]\s*)(?!\[REDACTED\])([^\r\n,;&}\]]+)/g,
+  text = text.replace(/(?<![A-Za-z\d_.-])([A-Za-z][A-Za-z\d_.-]{0,127})([ \t]{0,16}[:=][ \t]{0,16})(["'])([^\r\n"']{0,512})\3/g,
+    (match, key, separator, valueQuote) => (
+      isPluginSensitiveKey(key)
+        ? `${key}${separator}${valueQuote}[REDACTED]${valueQuote}`
+        : match
+    ));
+  text = text.replace(/(?<![A-Za-z\d_.-])([A-Za-z][A-Za-z\d_.-]{0,127})([ \t]{0,16}[:=][ \t]{0,16})(?!\[REDACTED\])([^\r\n,;&}\]]{1,512})/g,
     (match, key, separator) => (
       isPluginSensitiveKey(key) ? `${key}${separator}[REDACTED]` : match
     ));

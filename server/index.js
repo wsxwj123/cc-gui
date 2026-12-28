@@ -61,7 +61,8 @@ import cliInstallerRoutes, {
 import { shutdownCliInstaller, sweepManagedCliOnBoot } from './services/cli-installer.js';
 import downloadUpdateRoutes from './routes/download-update.js';
 import openUrlRoutes from './routes/open-url.js';
-import skillsRoutes from './routes/skills.js';
+import skillsRoutes, { skillsBodyErrorHandler } from './routes/skills.js';
+import { cleanupAllSkillStagesSync, sweepSkillStageOnBoot } from './services/skill-staging.js';
 import backgroundsRoutes from './routes/backgrounds.js';
 import avatarsRoutes from './routes/avatars.js';
 import skinsPacksRoutes from './routes/skins-packs.js';
@@ -340,7 +341,7 @@ app.use('/api/automations', (_req, res, next) => {
   next();
 });
 // r327: 确保 /api/cli-installer* 与 /api/onboarding* 的全部响应（含 Host/CORS/K3 403、鉴权 401 及 JSON 解析错 400）均携带 no-store 头。
-app.use(['/api/cli-installer', '/api/onboarding'], (_req, res, next) => {
+app.use(['/api/cli-installer', '/api/onboarding', '/api/skills'], (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   next();
 });
@@ -507,6 +508,7 @@ const chatJsonParser = express.json({
 app.use((req, res, next) => {
   const np = req.normalizedPath || req.path || '';
   const rawP = req.path || '';
+  const rawNorm = rawP.toLowerCase().replace(/\/+$/, '');
   // r335: /api/tunnel/* 与 /api/remote-hosts/* 使用路由级 16 KiB 严格 JSON 解析器（双轨 OR 匹配）
   if (matchesApiPrefix(req, '/api/tunnel') || matchesApiPrefix(req, '/api/remote-hosts')) {
     return next();
@@ -514,7 +516,11 @@ app.use((req, res, next) => {
   if (req.method === 'POST' && (isChatBodyPath(np) || isChatBodyPath(rawP) || isQueueBodyPath(np) || isQueueBodyPath(rawP))) {
     return chatJsonParser(req, res, next);
   }
-  return (np === '/api/skins/import-dir' && rawP.toLowerCase().replace(/\/+$/, '') === '/api/skins/import-dir')
+  // r332: POST /api/skills/stage/archive 使用路由级流式 binary/multipart 解析与 15 MiB 上限
+  if (req.method === 'POST' && (np === '/api/skills/stage/archive' || rawNorm === '/api/skills/stage/archive')) {
+    return next();
+  }
+  return (np === '/api/skins/import-dir' && rawNorm === '/api/skins/import-dir')
     ? next()
     : jsonParser(req, res, next);
 });
@@ -750,6 +756,7 @@ app.use('/api', cliInstallerBodyErrorHandler);
 app.use('/api', downloadUpdateRoutes);
 app.use('/api', openUrlRoutes);
 app.use('/api', skillsRoutes);
+app.use('/api', skillsBodyErrorHandler);
 app.use('/api', backgroundsRoutes);
 app.use('/api', avatarsRoutes); // r78 provider 头像(上传/抓取落地 + 回源)
 app.use('/api', skinsPacksRoutes); // r11-③ 皮肤包(/api/skins,避开既有 /api/skills)
@@ -1476,6 +1483,7 @@ registerShutdownTask('queued-release', () => releaseQueuedForShutdown(queueShutd
 registerShutdownTask('automations-scheduler', stopAutomationsScheduler, { phase: 'kill' });
 registerShutdownTask('gemini-proxy', () => stopGeminiProxy(), { phase: 'release' });
 registerShutdownTask('cli-installer', shutdownCliInstaller, { phase: 'kill' });
+registerShutdownTask('skills-stage-cleanup', cleanupAllSkillStagesSync, { phase: 'kill' });
 installShutdownSignals();
 
 // 运行时切换监听地址(局域网开关),不重启进程。Tauri 双击启动没有 watchdog,靠它
@@ -1613,6 +1621,8 @@ server.listen(PORT, HOST, () => {
   // (~/.claude-gui/session-index/),重启后不再从零扫,预热彻底没有存在理由,整块删除。
   // r327: 启动异步安全巡检，清理上次遗留的非活跃 .staging-* 与超过 2 版的陈旧托管目录
   sweepManagedCliOnBoot().catch((e) => console.warn('[cli-installer] boot sweep failed:', e?.message || e));
+  // r332: 启动清理遗留技能暂存目录与孤儿 .cgui-installing-*（仅目标完好时清理 .cgui-backup-*）
+  sweepSkillStageOnBoot().catch((e) => console.warn('[skills] boot stage sweep failed:', e?.message || e));
   // r26-H3:旧版落盘的 custom-providers.json 可能是 0644,启动时 best-effort 收 0600。
   ensureCustomProvidersMode().catch(() => {});
   // r333: 主动异步预热全池密钥与备注快照（custom-providers / settings.json / cc-switch），消除冷启动脱敏盲区。

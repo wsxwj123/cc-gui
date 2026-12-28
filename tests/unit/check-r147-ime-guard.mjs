@@ -151,6 +151,9 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机私钥路径输入框(r335)', anchor: 'data-testid="ssh-host-identity-input"', action: 'submitForm()' },
   { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机远端工作目录输入框(r335)', anchor: 'data-testid="ssh-host-workdir-input"', action: 'submitForm()' },
   { file: 'client/src/components/UnifiedSidebar.jsx', what: '添加工作区路径弹窗输入框(r329c)', anchor: 'placeholder="~/Desktop/my-project"', action: 'submitAddProjectDialog()' },
+  { file: 'client/src/components/SkillsPanel.jsx', what: '公网 Git URL 技能导入输入框(r332)', anchor: 'data-testid="skill-git-url-input"', action: 'handleStageGitUrl()' },
+  { file: 'client/src/components/SkillsPanel.jsx', what: '单文件 .md 技能手输 ID 输入框(r332)', anchor: 'data-testid="skill-inline-md-id-input"', action: 'submitInlineMdId()' },
+  { file: 'client/src/components/SkillSecurityAuditModal.jsx', what: '安全体检弹窗冲突另存新 ID 输入框(r332)', anchor: 'data-testid="skill-audit-rename-input"', action: 'handleCommit()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -175,6 +178,8 @@ const K5_LISTENERS = [
   { file: 'client/src/components/DiffViewer.jsx', what: 'Diff 行内批注编辑器 Esc 取消(r329)', anchor: 'const onEsc = (e) =>', action: 'setSelection(null)' },
   { file: 'client/src/components/OnboardingWizard.jsx', what: '首启开箱向导 Esc 关闭(r327)', anchor: 'const onEsc = (e) =>', action: 'closeRef.current?.()' },
   { file: 'client/src/components/InlineCommentLayer.jsx', what: '文件与产物行内评论框 Esc 取消(r329b)', within: 'function InlineCommentComposer(', anchor: 'const onEsc = (e) =>', action: 'onCancelRef.current?.()' },
+  { file: 'client/src/components/SkillSecurityAuditModal.jsx', what: '技能安全体检报告弹窗 Esc 关闭(r332)', anchor: 'const onEsc = (e) =>', action: 'handleCancelRef.current?.()' },
+  { file: 'client/src/components/SkillPreviewModal.jsx', what: '内置精选中文技能预览弹窗 Esc 关闭(r332)', anchor: 'const onEsc = (e) =>', action: 'onCloseRef.current?.()' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {
