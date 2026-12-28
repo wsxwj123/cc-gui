@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState, useRef } from 'react';
-import { FileText, Edit3, Terminal, RefreshCw, ChevronDown, ChevronRight, ExternalLink, RotateCcw, Check, Eye, EyeOff } from './Icon.jsx';
+import React, { useEffect, useMemo, useState, useRef, useCallback } from 'react';
+import { FileText, Edit3, Terminal, RefreshCw, ChevronDown, ChevronRight, ExternalLink, RotateCcw, Check, Eye, EyeOff, MessageSquare, Send, Trash2 } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { DiffViewer } from './DiffViewer.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -9,6 +9,42 @@ import {
 } from '../utils/historyOps.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
 import { detectDuplicateBasenames, formatSmartFileParts } from '../utils/fileLabel.js';
+import {
+  formatAnnotationsForPrompt,
+  clampSessionAnnotations,
+  normalizeAnnotationEntry,
+  sanitizeStoredAnnotations,
+  resolveComposerTargetKey,
+} from '../utils/diffAnnotations.js';
+
+const ANNOTATION_STORAGE_PREFIX = 'cgui-diff-annotations-';
+const EMPTY_ANNOTATIONS = Object.freeze([]);
+
+function loadSessionAnnotations(sid) {
+  if (!sid) return [];
+  try {
+    const raw = sessionStorage.getItem(`${ANNOTATION_STORAGE_PREFIX}${sid}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return sanitizeStoredAnnotations(parsed);
+  } catch {
+    return [];
+  }
+}
+
+function persistSessionAnnotations(sid, list) {
+  if (!sid) return;
+  try {
+    const key = `${ANNOTATION_STORAGE_PREFIX}${sid}`;
+    const safeList = sanitizeStoredAnnotations(list);
+    if (safeList.length === 0) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, JSON.stringify(safeList));
+  } catch {}
+}
+
+function createAnnotationId() {
+  return globalThis.crypto?.randomUUID?.() || `ann-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
 function formatTime(ts) {
   if (!ts) return '';
@@ -38,7 +74,17 @@ function groupByTurn(changes) {
   return [...byIndex.values()].sort((a, b) => b.turnIndex - a.turnIndex);
 }
 
-function ChangeItem({ change, duplicateBasenames, sessionId, projectHash, reviewed, onToggleReviewed }) {
+function ChangeItem({
+  change,
+  duplicateBasenames,
+  sessionId,
+  projectHash,
+  reviewed,
+  onToggleReviewed,
+  annotations = EMPTY_ANNOTATIONS,
+  onAddAnnotation,
+  onDeleteAnnotation,
+}) {
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState(null);
   const [reverted, setReverted] = useState(false);
@@ -156,6 +202,15 @@ function ChangeItem({ change, duplicateBasenames, sessionId, projectHash, review
             {change.additions > 0 && <span className="text-green-600">+{change.additions}</span>}
           </span>
         )}
+        {annotations.length > 0 && (
+          <span
+            className="inline-flex items-center gap-0.5 text-[10px] font-mono text-accent bg-accent-subtle px-1 rounded shrink-0"
+            title={`该文件变更含 ${annotations.length} 条批注`}
+          >
+            <MessageSquare size={9} />
+            {annotations.length}
+          </span>
+        )}
         {flash && (
           <span className="flex items-center gap-0.5 text-[10px] text-success shrink-0 animate-fade-up">
             <Check size={10} /> {flash}
@@ -199,7 +254,14 @@ function ChangeItem({ change, duplicateBasenames, sessionId, projectHash, review
           </div>
           {change.diff ? (
             <div className="border border-canvas-sunken rounded-md overflow-hidden">
-              <DiffViewer diff={change.diff} maxHeight="max-h-96" />
+              <DiffViewer
+                diff={change.diff}
+                maxHeight="max-h-96"
+                annotations={annotations}
+                onAddAnnotation={onAddAnnotation}
+                onDeleteAnnotation={onDeleteAnnotation}
+                filePath={change.file}
+              />
             </div>
           ) : change.type === 'bash' ? (
             <div className="text-[11px] text-ink-faint font-body bg-canvas-warm border border-canvas-sunken rounded p-2">
@@ -236,6 +298,125 @@ export function FileChangesPanel({ sessionId, projectHash }) {
   const [loadError, setLoadError] = useState(null);
   const [reviewedMap, setReviewedMap] = useState({});
   const storageKey = sessionId ? `cgui-file-review-${sessionId}` : null;
+
+  // r329: 按 sessionId 隔离存储 Diff 行内批注（Map 结构 + sessionStorage 持久化），
+  // 切换会话首帧即按新 sessionId 读取，避免跨会话串扰或旧帧闪现。
+  const [annotationsBySession, setAnnotationsBySession] = useState(() => (
+    sessionId ? { [sessionId]: loadSessionAnnotations(sessionId) } : {}
+  ));
+
+  useEffect(() => {
+    if (!sessionId) return;
+    setAnnotationsBySession((prev) => (
+      Object.prototype.hasOwnProperty.call(prev, sessionId)
+        ? prev
+        : { ...prev, [sessionId]: loadSessionAnnotations(sessionId) }
+    ));
+  }, [sessionId]);
+
+  const sessionAnnotations = useMemo(() => {
+    if (!sessionId) return EMPTY_ANNOTATIONS;
+    if (Object.prototype.hasOwnProperty.call(annotationsBySession, sessionId)) {
+      return annotationsBySession[sessionId];
+    }
+    return loadSessionAnnotations(sessionId);
+  }, [sessionId, annotationsBySession]);
+
+  const annotationsByChange = useMemo(() => {
+    const map = new Map();
+    for (const ann of sessionAnnotations) {
+      if (!ann || !ann.changeKey) continue;
+      if (!map.has(ann.changeKey)) map.set(ann.changeKey, []);
+      map.get(ann.changeKey).push(ann);
+    }
+    return map;
+  }, [sessionAnnotations]);
+
+  const [filledFlash, setFilledFlash] = useState(false);
+  const [fillWarning, setFillWarning] = useState('');
+  const filledTimerRef = useRef(null);
+  const warningTimerRef = useRef(null);
+  useEffect(() => () => {
+    clearTimeout(filledTimerRef.current);
+    clearTimeout(warningTimerRef.current);
+  }, []);
+  useEffect(() => {
+    setFilledFlash(false);
+    setFillWarning('');
+    clearTimeout(filledTimerRef.current);
+    clearTimeout(warningTimerRef.current);
+  }, [sessionId]);
+
+  const addAnnotation = useCallback((changeKey, fallbackFilePath, payload) => {
+    if (!sessionId) return;
+    const entry = normalizeAnnotationEntry({
+      id: createAnnotationId(),
+      changeKey,
+      filePath: payload?.filePath || fallbackFilePath || '',
+      lineLabel: payload?.lineLabel || '',
+      startRowIndex: payload?.startRowIndex,
+      endRowIndex: payload?.endRowIndex,
+      startLine: payload?.startLine,
+      snippet: payload?.snippet || '',
+      comment: payload?.comment,
+      createdAt: Date.now(),
+    });
+    if (!entry) return;
+    setAnnotationsBySession((prev) => {
+      const current = Object.prototype.hasOwnProperty.call(prev, sessionId)
+        ? prev[sessionId]
+        : loadSessionAnnotations(sessionId);
+      const next = clampSessionAnnotations([...current, entry]);
+      persistSessionAnnotations(sessionId, next);
+      return { ...prev, [sessionId]: next };
+    });
+  }, [sessionId]);
+
+  const deleteAnnotation = useCallback((annotationId) => {
+    if (!sessionId || !annotationId) return;
+    setAnnotationsBySession((prev) => {
+      const current = Object.prototype.hasOwnProperty.call(prev, sessionId)
+        ? prev[sessionId]
+        : loadSessionAnnotations(sessionId);
+      const next = current.filter((a) => a.id !== annotationId);
+      persistSessionAnnotations(sessionId, next);
+      return { ...prev, [sessionId]: next };
+    });
+  }, [sessionId]);
+
+  const clearAnnotations = useCallback(() => {
+    if (!sessionId) return;
+    persistSessionAnnotations(sessionId, []);
+    setAnnotationsBySession((prev) => ({ ...prev, [sessionId]: [] }));
+  }, [sessionId]);
+
+  const fillAnnotationsToComposer = useCallback(() => {
+    const text = formatAnnotationsForPrompt(sessionAnnotations);
+    if (!text) return;
+    // 与 FileExplorerPanel.jsx:463 及 ChatInput.jsx permKey 严格同口径计算 targetKey：
+    // 仅看前 paneCount 个活跃窗格，优先命中聚焦窗格同会话，再回落首个同会话窗格；
+    // 若面板锁定在未于主区打开的会话，严禁跨会话错填进其他窗格，改为给出清晰内联提示。
+    const state = useStore.getState();
+    const route = resolveComposerTargetKey({
+      sessionId,
+      paneSessions: state.paneSessions,
+      paneCount: state.paneCount,
+      activeTabIndex: state.activeTabIndex,
+      selectedSession: state.selectedSession,
+    });
+    if (!route.matched || !route.targetKey) {
+      setFillWarning('请先在主区打开该会话后再回填');
+      clearTimeout(warningTimerRef.current);
+      warningTimerRef.current = setTimeout(() => setFillWarning(''), 3000);
+      return;
+    }
+    setFillWarning('');
+    clearTimeout(warningTimerRef.current);
+    window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail: { text, append: true, targetKey: route.targetKey } }));
+    setFilledFlash(true);
+    clearTimeout(filledTimerRef.current);
+    filledTimerRef.current = setTimeout(() => setFilledFlash(false), 1500);
+  }, [sessionAnnotations, sessionId]);
 
   useEffect(() => {
     if (!storageKey) { setReviewedMap({}); return; }
@@ -356,6 +537,43 @@ export function FileChangesPanel({ sessionId, projectHash }) {
           </button>
         </div>
       </div>
+      {sessionAnnotations.length > 0 && (
+        <div
+          data-testid="diff-annotations-summary"
+          className="mb-2 rounded-md border border-accent/25 bg-accent-subtle/60 px-2.5 py-1.5 space-y-1"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className="inline-flex items-center gap-1 text-[11px] font-body text-ink whitespace-nowrap shrink-0">
+              <MessageSquare size={11} className="text-accent shrink-0" />
+              <span>{sessionAnnotations.length} 条批注</span>
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={fillAnnotationsToComposer}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-body bg-accent text-on-accent hover:bg-accent/90 transition-colors whitespace-nowrap shrink-0"
+              >
+                {filledFlash ? <Check size={10} /> : <Send size={10} />}
+                {filledFlash ? '已回填' : '回填到输入框'}
+              </button>
+              <button
+                type="button"
+                onClick={clearAnnotations}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-body text-ink-muted hover:text-error hover:bg-error/10 transition-colors whitespace-nowrap shrink-0"
+                title="清空当前会话全部批注"
+              >
+                <Trash2 size={10} />
+                清空批注
+              </button>
+            </div>
+          </div>
+          {fillWarning && (
+            <div role="status" className="text-[10px] font-body text-warning">
+              {fillWarning}
+            </div>
+          )}
+        </div>
+      )}
       {groupByTurn(changes).map((group) => (
         <div key={group.turnIndex} className="space-y-1.5">
           <div className="flex items-center gap-2 px-1 pt-2 pb-1 border-b border-canvas-deep/40">
@@ -365,17 +583,23 @@ export function FileChangesPanel({ sessionId, projectHash }) {
             </span>
             <span className="text-[9px] text-ink-faint font-mono shrink-0 ml-auto">{formatTime(group.turnTs)}</span>
           </div>
-          {group.items.map((change, i) => (
-            <ChangeItem
-              key={reviewKey(change) || i}
-              change={change}
-              duplicateBasenames={duplicateBasenames}
-              sessionId={sessionId}
-              projectHash={projectHash}
-              reviewed={!!reviewedMap[reviewKey(change)]}
-              onToggleReviewed={toggleReviewed}
-            />
-          ))}
+          {group.items.map((change, i) => {
+            const cKey = reviewKey(change);
+            return (
+              <ChangeItem
+                key={cKey || i}
+                change={change}
+                duplicateBasenames={duplicateBasenames}
+                sessionId={sessionId}
+                projectHash={projectHash}
+                reviewed={!!reviewedMap[cKey]}
+                onToggleReviewed={toggleReviewed}
+                annotations={annotationsByChange.get(cKey) || EMPTY_ANNOTATIONS}
+                onAddAnnotation={(note) => addAnnotation(cKey, change.file, note)}
+                onDeleteAnnotation={deleteAnnotation}
+              />
+            );
+          })}
         </div>
       ))}
     </div>

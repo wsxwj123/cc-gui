@@ -11,8 +11,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const src = fs.readFileSync(path.join(root, 'client/src/components/DiffViewer.jsx'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'client/src/index.css'), 'utf8');
 
-// 对外签名
-assert.match(src, /export function DiffViewer\(\{ diff, maxHeight = 'max-h-72' \}\)/, 'DiffViewer 签名(diff、maxHeight 默认值)不变');
+// 对外签名(保持 diff、maxHeight 默认值不变，允许后跟可选附加解构 props)
+assert.match(src, /export function DiffViewer\(\{ diff, maxHeight = 'max-h-72'(?:,[^)]*)?\s*\}\)/, 'DiffViewer 签名(diff、maxHeight 默认值)不变');
 assert.match(src, /export function parseDiffLines\(diffText\)/, 'parseDiffLines 导出签名不变');
 
 // 内层网格:在滚动容器里、包住全部行
