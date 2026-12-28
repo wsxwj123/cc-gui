@@ -12,6 +12,8 @@
     "build": "node scripts/public-build.cjs build",
     "build:local": "node scripts/gen-release-notes.mjs && cd client && npx eslint src && npx vite build",
     "build:media-key": "node scripts/build-darwin-media-key.mjs",
+    "prepare:runtime": "node scripts/prepare-bundled-runtime.mjs",
+    "verify:runtime": "node scripts/prepare-bundled-runtime.mjs --verify-only",
     "build:tauri": "node scripts/require-public-build.cjs && npm run build:media-key && npm run build:local",
     "gen:readme-changelog": "node scripts/gen-changelog-md.mjs --readme",
     "audit:public": "node scripts/audit-public.cjs",

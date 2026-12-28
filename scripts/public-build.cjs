@@ -83,15 +83,42 @@ function localSignEnv() {
   return {};
 }
 
-function run(command, args) {
+function run(command, args, extraEnv = {}) {
   const result = spawnSync(command, args, {
     cwd: root,
     stdio: 'inherit',
-    env: { ...process.env, CGUI_PUBLIC_BUILD: '1', ...(args[1] === 'build' && command === 'cargo' ? localSignEnv() : {}) },
+    env: { ...process.env, CGUI_PUBLIC_BUILD: '1', ...extraEnv },
   });
   if (result.error) throw result.error;
   if (result.signal) return 1;
   return result.status ?? 1;
+}
+
+function verifyMacBundleAfterBuild() {
+  if (process.platform !== 'darwin') return 0;
+  const appPath = path.join(root, 'src-tauri', 'target', 'release', 'bundle', 'macos', 'CC-GUI.app');
+  if (!existsSync(appPath)) return 0;
+  const codesignCheck = run('codesign', ['--verify', '--deep', '--strict', appPath]);
+  if (codesignCheck !== 0) return codesignCheck;
+  const bundledRuntimeDir = path.join(appPath, 'Contents', 'Resources', '_up_', 'vendor', 'bundled-runtime');
+  if (existsSync(bundledRuntimeDir)) {
+    const verifyRes = run('node', ['scripts/prepare-bundled-runtime.mjs', '--verify-only', '--out-dir', bundledRuntimeDir]);
+    if (verifyRes !== 0) return verifyRes;
+    const bundledNode = path.join(bundledRuntimeDir, 'bin', 'node');
+    const serverModules = path.join(appPath, 'Contents', 'Resources', '_up_', 'node_modules');
+    if (existsSync(bundledNode) && existsSync(path.join(serverModules, 'node-pty'))) {
+      const ptySmoke = spawnSync(
+        bundledNode,
+        ['-e', "const pty = require(process.argv[1]); const p = pty.spawn('/bin/sh', ['-c', 'echo PTY_OK_R326'], { cols: 80, rows: 24 }); let out=''; p.onData(d => out += d); p.onExit(({ exitCode }) => { if (exitCode !== 0 || !out.includes('PTY_OK_R326')) process.exit(1); });", path.join(serverModules, 'node-pty')],
+        { stdio: 'inherit', timeout: 15000 },
+      );
+      if (ptySmoke.error || ptySmoke.status !== 0) {
+        console.error('[public-build] 包内 node-pty 烟测失败');
+        return 1;
+      }
+    }
+  }
+  return 0;
 }
 
 const mode = process.argv[2] || 'build';
@@ -110,7 +137,18 @@ let moved = [];
 let status = 1;
 try {
   moveLocalFilesOut(moved);
-  status = run(command[0], command[1]);
+  const signEnv = (mode === 'tauri' && command[0] === 'cargo') ? localSignEnv() : {};
+  // r326: 正式打包前先确定 APPLE_SIGNING_IDENTITY，再准备并签好随包运行时（严禁打包后再改写已签名字节）。
+  if (mode === 'tauri' && process.env.CGUI_SKIP_PREPARE_RUNTIME !== '1') {
+    const prepStatus = run('node', ['scripts/prepare-bundled-runtime.mjs'], signEnv);
+    if (prepStatus !== 0) {
+      status = prepStatus;
+    } else {
+      status = run(command[0], command[1], signEnv);
+    }
+  } else {
+    status = run(command[0], command[1], signEnv);
+  }
 } finally {
   restoreLocalFiles(moved);
   // restoreLocalFiles only renames files back, leaving empty dir scaffolding in
@@ -120,5 +158,9 @@ try {
 }
 
 if (status !== 0) process.exit(status);
-if (mode === 'tauri') process.env.CGUI_AUDIT_TAURI_BUNDLE = '1';
+if (mode === 'tauri') {
+  const verifyStatus = verifyMacBundleAfterBuild();
+  if (verifyStatus !== 0) process.exit(verifyStatus);
+  process.env.CGUI_AUDIT_TAURI_BUNDLE = '1';
+}
 process.exit(run('node', ['scripts/audit-public.cjs']));

@@ -66,6 +66,18 @@ jobs:
       - name: Fetch cua-driver
         run: node scripts/fetch-cua-driver.mjs
 
+      # r326:缓存并准备内置核心运行环境（Node.js 22 LTS / uv / uvx / rg / cloudflared / Windows PortableGit）。
+      - name: Cache bundled runtime
+        uses: actions/cache@v4
+        with:
+          path: vendor/.runtime-cache
+          key: bundled-runtime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vendor/bundled-runtime.lock.json') }}
+          restore-keys: |
+            bundled-runtime-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Prepare bundled runtime
+        run: node scripts/prepare-bundled-runtime.mjs
+
       # Build ONLY — no release inputs, so tauri-action just bundles per-OS
       # installers (dmg on macOS, nsis/msi on Windows; bundle.targets="all").
       # CGUI_PUBLIC_BUILD=1 satisfies require-public-build.cjs; a CI checkout has
@@ -111,7 +123,10 @@ jobs:
           未公证 app 加隔离标记并阻止打开。上述命令仅移除该标记,不修改 app 本身。
           TXT
           hdiutil convert "$DMG" -format UDRW -o /tmp/rw.dmg
-          hdiutil resize -size 300m /tmp/rw.dmg || true
+          RW_MB=$(du -sm /tmp/rw.dmg | awk '{print $1}')
+          NEED_MB=$(( RW_MB + 64 ))
+          if [ "$NEED_MB" -lt 256 ]; then NEED_MB=256; fi
+          hdiutil resize -size "${NEED_MB}m" /tmp/rw.dmg
           DEV=$(hdiutil attach /tmp/rw.dmg -nobrowse -noverify | grep '/Volumes/')
           MOUNT=$(echo "$DEV" | sed -E 's|.*(/Volumes/.*)$|\1|')
           DISK=$(echo "$DEV" | awk '{print $1}')
@@ -166,7 +181,7 @@ jobs:
           node scripts/gen-changelog-md.mjs --release "$TAG" > changes.md || : > changes.md
           [ -s changes.md ] || echo "release notes: no CHANGELOG entry for $TAG"
           cat > notes.md <<'EOF'
-          未签名安装包,首次打开需手动放行。当前安装包会调用本机 Node.js 启动内置后端,运行机器需已安装 Node.js 20+ 和 Claude Code CLI。
+          未签名安装包,首次打开需手动放行。安装包已内置核心运行环境（Node.js 22 LTS、uv/uvx、ripgrep、cloudflared；Windows 另含 PortableGit / Git Bash），无需预装 Node.js；使用前仍需安装 Claude Code CLI（内置 Node.js 若受损会自动回退系统 Node.js）。
 
           - **macOS**:仅支持 Apple Silicon(M 系列芯片)。打开 `.dmg`,把 **CC-GUI** 拖进「应用程序」,然后在「终端」执行下面这行命令,之后即可正常双击打开 app:
 

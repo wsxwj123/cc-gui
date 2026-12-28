@@ -7,7 +7,7 @@
 
 ; 装前钩子:先杀残留进程树,再让 NSIS 覆盖写文件。
 ; 根因:GUI 点关闭=最小化到托盘(托盘式设计,后端常驻),后端 node 的 cwd =
-; <安装目录>\resources\_up_;Windows 不能覆盖被活进程占用 cwd 的目录,残留 node 会让
+; <安装目录>\_up_(Windows 无 resources\ 层;macOS 为 Contents/Resources/_up_);Windows 不能覆盖被活进程占用 cwd 的目录,残留 node 会让
 ; NSIS 覆盖安装报"无法 write"。锁源是 node(cwd 在安装目录),Claude GUI.exe 只是症状。
 ; 原则:杀不到 = 没残留,属正常;任何一步失败都不 abort 安装(不 IfErrors/不 Abort)。
 !macro NSIS_HOOK_PREINSTALL
@@ -47,6 +47,9 @@
 
 !macro NSIS_HOOK_POSTINSTALL
   Push $0
+  ; r326: 优先检测随包内置 node.exe,存在则直接放行、免弹窗且不打开外部下载页。
+  IfFileExists "$INSTDIR\_up_\vendor\bundled-runtime\bin\node.exe" cgui_node_ok 0
+  IfFileExists "$INSTDIR\vendor\bundled-runtime\bin\node.exe" cgui_node_ok 0
   ; 安装器是【提权进程】,PATH 是管理员的,`where node` 看不到当前登录用户 PATH 里的
   ; node(用户报:安装时说没装、装完运行时又检测到)。所以先按固定位逐个查——与运行时
   ; lib.rs 的 windows_node_candidates 同一份清单,覆盖 per-user / nvm / scoop / volta。

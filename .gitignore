@@ -45,3 +45,7 @@ vendor/cua-driver/
 
 # r305:scripts/build-darwin-media-key.mjs 编译的 macOS 原生媒体键 helper(不进库)
 vendor/darwin-media-key/
+
+# r326:scripts/prepare-bundled-runtime.mjs 组装的内置核心运行环境与下载缓存(不进库;版本与 SHA256 锁在 vendor/bundled-runtime.lock.json)
+vendor/bundled-runtime/
+vendor/.runtime-cache/
