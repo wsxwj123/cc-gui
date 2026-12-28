@@ -448,7 +448,7 @@ export function SidebarFooter({
         ) : appVersion ? (
           <span
             data-testid="sidebar-version-placeholder"
-            className="text-[11px] font-mono text-ink-faint tabular-nums px-1.5 select-none truncate"
+            className="text-[11px] font-mono text-ink-faint tabular-nums px-1.5 select-text truncate"
             title={`CC-GUI v${appVersion}`}
           >
             {appVersion}
@@ -570,7 +570,7 @@ export function SidebarCollapsedRail({
         ) : compactTail ? (
           <span
             data-testid="sidebar-version-placeholder"
-            className="w-7 h-5 inline-flex items-center justify-center text-[9.5px] font-mono text-ink-faint tabular-nums select-none"
+            className="w-7 h-5 inline-flex items-center justify-center text-[9.5px] font-mono text-ink-faint tabular-nums select-text"
             title={`CC-GUI v${appVersion}`}
           >
             {compactTail}

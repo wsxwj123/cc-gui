@@ -279,7 +279,7 @@ export function SidebarUpdateControl({
           aria-label={summary.label}
           aria-expanded={open}
           aria-haspopup="dialog"
-          className={`w-7 h-7 rounded-md border border-transparent transition-colors inline-flex items-center justify-center shrink-0 tabular-nums select-none ${toneClass}`}
+          className={`w-7 h-7 rounded-md border border-transparent transition-colors inline-flex items-center justify-center shrink-0 tabular-nums select-text ${toneClass}`}
         >
           {summary.compactLabel ? (
             <span className="text-[9.5px] font-mono leading-none">{summary.compactLabel}</span>
@@ -299,7 +299,7 @@ export function SidebarUpdateControl({
           aria-label={summary.label}
           aria-expanded={open}
           aria-haspopup="dialog"
-          className={`cgui-stable-btn h-7 px-2 rounded-md transition-colors text-[11px] font-body shrink-0 select-none ${toneClass}`}
+          className={`cgui-stable-btn h-7 px-2 rounded-md transition-colors text-[11px] font-body shrink-0 select-text ${toneClass}`}
         >
           {reserveSlots.map((slot) => (
             <span key={slot} className="cgui-stable-slot" aria-hidden="true">

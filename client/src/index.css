@@ -213,7 +213,7 @@
   --glass-edge: rgba(0, 0, 0, 0.08);
   --glass-edge-outer: rgba(0, 0, 0, 0.06);
   --glass-shadow: 0 1px 1px rgba(0, 0, 0, 0.04), 0 14px 40px -16px rgba(0, 0, 0, 0.14);
-  --scrollbar-thumb: rgba(0, 0, 0, 0.20);
+  --scrollbar-thumb: rgba(0, 0, 0, 0.14);
   --scrollbar-thumb-hover: rgba(0, 0, 0, 0.34);
   /* 界面不透明度(设置→外观):按此百分比缩放各玻璃面板 background 的 alpha,
      让全局背景图按需透出。100% = 各主题原始外观(不改变现状);越低越透。
@@ -258,6 +258,8 @@
   color-scheme: light;
   --glass-border-w: 1px;
   --cg-ambient-glow: none;
+  --cg-ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --cg-dur-fast: 140ms;
   --shadow-panel: 0 0 #0000;          /* 面板浮雕(玻璃:thick 三层阴影) */
   --shadow-bevel: 0 0 #0000;          /* 内高光斜面(玻璃:specular/shade 内阴影) */
   --shadow-bar: 0 0 #0000;            /* 顶栏内高光 */
@@ -375,7 +377,7 @@
   --glass-edge: rgba(255, 255, 255, 0.09);
   --glass-edge-outer: rgba(0, 0, 0, 0.52);
   --glass-shadow: 0 1px 1px rgba(0, 0, 0, 0.42), 0 14px 40px -16px rgba(0, 0, 0, 0.58);
-  --scrollbar-thumb: rgba(255, 255, 255, 0.15);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.12);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
 
   --cg-hover:         color-mix(in srgb, var(--color-ink) 9%, transparent);
@@ -1780,6 +1782,8 @@
   html { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
 }
 
+html, body { overscroll-behavior: none; }
+
 body {
   font-family: var(--font-ui);
   color: var(--color-ink);
@@ -1815,7 +1819,11 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 * { scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb, var(--color-ink-ghost)) transparent; }
 *::-webkit-scrollbar { width: 6px; height: 6px; }
 *::-webkit-scrollbar-track { background: transparent; }
-*::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 6px; }
+*::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 6px;
+  transition: background-color var(--cg-dur-fast) var(--cg-ease-out);
+}
 *::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); }
 
 /* ════════════════════════════════════════════════════════════════
@@ -2326,7 +2334,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   background: var(--color-accent);
   border-radius: 2px;
   opacity: 0; transform: scaleY(0.4);
-  transition: all 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: opacity 0.22s ease, transform 0.22s var(--cg-ease-out);
 }
 .sidebar-item:hover { background: var(--color-canvas-warm); }
 .sidebar-item.active { background: var(--color-accent-subtle); }
@@ -3615,6 +3623,48 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   }
   .cg-hover-strong:hover {
     background-color: var(--cg-hover-strong);
+  }
+}
+
+/* r323/P2-2: 细粒度控件级防误选；显式保护侧栏版本号、输入/可编辑区可拖拽选中复制 */
+header[data-cgui="topbar"] button,
+.mobile-topbar button,
+[data-cgui="panel-dock"] button,
+[data-testid="sidebar-collapsed-rail"] button,
+[data-cgui="sidebar"] button:not([data-testid="version-update-btn"]),
+[data-cgui="sidebar"] .sidebar-item,
+[data-testid="right-panel-header"] button,
+.cgui-resizer,
+.cgui-resizer-y,
+.cgui-chat-width-handle,
+.cgui-chat-width-badge,
+[role="tab"] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+[data-cgui="sidebar"] button[data-testid="version-update-btn"],
+[data-testid="version-update-btn"],
+[data-testid="sidebar-version-placeholder"],
+input,
+textarea,
+[contenteditable]:not([contenteditable="false"]) {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* r323/P2-2: 减弱动态效果时，按钮与交互控件过渡降为瞬时 */
+@media (prefers-reduced-motion: reduce) {
+  button,
+  [role="tab"],
+  .sidebar-item,
+  .sidebar-item::before,
+  .cg-hover,
+  .cg-hover-strong,
+  .btn-glass,
+  .btn-accent,
+  .provider-mark,
+  *::-webkit-scrollbar-thumb {
+    transition-duration: 0.001s !important;
   }
 }
 
