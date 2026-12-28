@@ -1568,6 +1568,7 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
       clientRes.end();
     } catch {
       if (!sentStop) abortProxyTiming(timingEntry);
+      ctx?.onStreamFailed?.();
       if (!clientRes.writableEnded) { try { clientRes.end(); } catch {} }
     }
   };
@@ -1596,6 +1597,18 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
     if (rem.length > STREAM_LINE_MAX_UNITS) {
       parseFailures++;
       rem = '';
+      if (parseFailures >= PARSE_FAIL_MAX) {
+        aborted = true;
+        abortProxyTiming(timingEntry);
+        upstreamRes.stop?.();
+        ctx?.onStreamFailed?.();
+        if (!started && !clientRes.headersSent) {
+          sendUpstreamError(clientRes, { status: 502, message: '上游流解析失败次数过多,回复不完整,已中止', noRetry: true, secrets: ctx.secrets });
+        } else if (!clientRes.writableEnded) {
+          try { clientRes.end(); } catch {}
+        }
+        return;
+      }
     }
   });
   upstreamRes.on('end', () => {
@@ -2145,15 +2158,19 @@ async function handle(req, clientRes) {
       codeStatus: hit.codeStatus,
       message: hit.message,
       codes: hit.codes,
+      contentType: 'application/json',
       notReply: false,
       startedAt,
     });
+    const outHeaders = buildDiagHeaders(diag, failoverTried);
+    const rewrite = diag.status !== 429 ? normalizeContextOverflow : undefined;
+    lastErrorPayload = { status: diag.status, message: hit.message, noRetry: diag.noRetry, rewrite, headers: outHeaders };
     pool.markFailure(pickedSlot.id, { category: diag.category, keyStateHint: diag.keyStateHint, retryAfterMs: diag.retryAfterMs, isAccountSuspended: diag.isAccountSuspended });
     if (canTryNextKey(diag) && tryPickNextSlot()) {
       return { retry: true };
     }
     if (!clientRes.headersSent) {
-      sendOkBodyError(clientRes, ec, ctx, normalizeContextOverflow, buildDiagHeaders(diag, failoverTried));
+      sendOkBodyError(clientRes, ec, ctx, normalizeContextOverflow, outHeaders);
     } else {
       sendOkBodyError(clientRes, ec, ctx, normalizeContextOverflow);
     }
@@ -2167,6 +2184,7 @@ async function handle(req, clientRes) {
 
     const baseHeadersTimeout = resolveUpstreamHeadersTimeoutMs();
     const remBudget = FAILOVER_BUDGET_MS - (Date.now() - startedAt);
+    if (failoverTried > 0 && remBudget <= 0) break;
     const timeoutMs = failoverTried > 0
       ? Math.max(100, Math.min(baseHeadersTimeout, remBudget))
       : baseHeadersTimeout;
@@ -2253,6 +2271,9 @@ async function handle(req, clientRes) {
     // Ollama 两种 404 精确区分：非 JSON 端点不存在回退 /v1/chat/completions（绝不注 options.num_ctx）；JSON 模型不存在直归 model_not_found_or_denied
     if (usingOllama && upstreamResp.status === 404) {
       if (!isOllamaModelNotFound404(txt, ct) && totalAttempts < MAX_TOTAL_UPSTREAM_ATTEMPTS) {
+        const r404 = reasonFromBodyText(txt, ctx.secrets);
+        const d404 = diagnoseUpstreamError({ status: 404, message: r404.message, codes: r404.codes, contentType: ct, headers: upstreamResp.headers, startedAt });
+        lastErrorPayload = { status: d404.status, message: r404.message, noRetry: d404.noRetry, headers: buildDiagHeaders(d404, failoverTried) };
         ollamaFallbackToV1 = true;
         continue;
       }
@@ -2260,6 +2281,9 @@ async function handle(req, clientRes) {
 
     // Ollama 自动注入 options.num_ctx 被 400/422 明确拒收时同 Key 剥离重试一次
     if (usingOllama && ollamaInfo?.numCtxAutoInjected && !ollamaNumCtxStripped && shouldStripOllamaNumCtx(upstreamResp.status, txt) && totalAttempts < MAX_TOTAL_UPSTREAM_ATTEMPTS) {
+      const r400 = reasonFromBodyText(txt, ctx.secrets);
+      const d400 = diagnoseUpstreamError({ status: upstreamResp.status, message: r400.message, codes: r400.codes, contentType: ct, headers: upstreamResp.headers, startedAt });
+      lastErrorPayload = { status: d400.status, message: r400.message, noRetry: d400.noRetry, headers: buildDiagHeaders(d400, failoverTried) };
       ollamaNumCtxStripped = true;
       const nextOpts = { ...(currentOllamaReq.options || {}) };
       delete nextOpts.num_ctx;

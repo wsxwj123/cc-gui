@@ -523,6 +523,7 @@ async function handle(req, clientRes) {
 
     const baseHeadersTimeout = resolveUpstreamHeadersTimeoutMs();
     const remBudget = FAILOVER_BUDGET_MS - (Date.now() - startedAt);
+    if (failoverTried > 0 && remBudget <= 0) break;
     const timeoutMs = failoverTried > 0
       ? Math.max(100, Math.min(baseHeadersTimeout, remBudget))
       : baseHeadersTimeout;
@@ -612,6 +613,11 @@ async function handle(req, clientRes) {
         headers: upstreamResp.headers,
         startedAt,
       });
+      const extraHeaders = buildDiagHeaders(diag, failoverTried);
+      if (diag.category === 'rate_limited' && diag.retryAfterMs) {
+        extraHeaders['Retry-After'] = String(Math.max(1, Math.ceil(diag.retryAfterMs / 1000)));
+      }
+      lastErrorState = { status: upstreamResp.status, ct, buf, overflow, extraHeaders, diag };
       if (isMessagesPost) {
         pool.markFailure(pickedSlot.id, {
           category: diag.category,
@@ -624,11 +630,6 @@ async function handle(req, clientRes) {
           if (next) { slot = next; failoverTried += 1; continue; }
         }
       }
-      const extraHeaders = buildDiagHeaders(diag, failoverTried);
-      if (diag.category === 'rate_limited' && diag.retryAfterMs) {
-        extraHeaders['Retry-After'] = String(Math.max(1, Math.ceil(diag.retryAfterMs / 1000)));
-      }
-      lastErrorState = { status: upstreamResp.status, ct, buf, overflow, extraHeaders, diag };
       respondErrorBody(clientRes, upstreamResp.status, ct, buf, overflow, ctx, extraHeaders, diag);
       return;
     }
@@ -650,9 +651,15 @@ async function handle(req, clientRes) {
           codeStatus: effCodeStatus,
           message: hit.message,
           codes: hit.codes,
+          contentType: 'application/json',
           notReply: false,
           startedAt,
         });
+        const extraHeaders = buildDiagHeaders(diag, failoverTried);
+        const rewrite = diag.status !== 429 ? normalizeContextOverflow : undefined;
+        lastErrorState = {
+          directError: { status: diag.status, message: hit.message, noRetry: diag.noRetry, rewrite, headers: extraHeaders },
+        };
         pool.markFailure(pickedSlot.id, {
           category: diag.category,
           keyStateHint: diag.keyStateHint,
@@ -663,12 +670,14 @@ async function handle(req, clientRes) {
           const next = pool.pick({ excludeIds: triedKeyIds });
           if (next) { slot = next; failoverTried += 1; continue; }
         }
-        const extraHeaders = buildDiagHeaders(diag, failoverTried);
-        if (preStreamErr.overrideStatus !== null) {
-          sendUpstreamError(clientRes, { status: diag.status, message: hit.message, noRetry: diag.noRetry, secrets: matcher, headers: extraHeaders });
-        } else {
-          sendUpstreamError(clientRes, { status: diag.status, message: hit.message, noRetry: diag.noRetry, secrets: matcher, headers: extraHeaders });
-        }
+        sendUpstreamError(clientRes, {
+          status: diag.status,
+          message: hit.message,
+          noRetry: diag.noRetry,
+          secrets: matcher,
+          rewrite,
+          headers: extraHeaders,
+        });
       }
       return;
     }
@@ -701,7 +710,9 @@ async function handle(req, clientRes) {
   }
 
   if (!clientGone && !clientRes.writableEnded) {
-    if (lastErrorState) {
+    if (lastErrorState?.directError) {
+      sendUpstreamError(clientRes, { ...lastErrorState.directError, secrets: matcher });
+    } else if (lastErrorState) {
       respondErrorBody(clientRes, lastErrorState.status, lastErrorState.ct, lastErrorState.buf, lastErrorState.overflow, ctx, lastErrorState.extraHeaders, lastErrorState.diag);
     } else {
       sendUpstreamError(clientRes, {

@@ -36,7 +36,7 @@ export function ProviderKeyPoolEditor({
 
   const items = Array.isArray(backupKeys) ? backupKeys : [];
   const hasPrimary = isEdit ? Boolean(primarySnapshot?.hasKey || hasPrimaryInput) : Boolean(hasPrimaryInput);
-  const enabledCount = items.filter((k) => k.enabled !== false).length + (hasPrimary ? 1 : 0);
+  const enabledCount = items.filter((k) => k.enabled !== false && (k.isExisting ? k.hasKey : Boolean(k.key?.trim()))).length + (hasPrimary ? 1 : 0);
   const hasFault = [primarySnapshot, ...items].some((k) => k && (k.status === 'cooling' || k.status === 'invalid'));
 
   const addBackup = () => {

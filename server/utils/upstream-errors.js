@@ -1494,7 +1494,7 @@ export function diagnoseUpstreamError({
     });
   }
   if (effStatus === 403) {
-    if (isWafOrHtml403(contentType, headers, msg)) {
+    if (!is200Error && isWafOrHtml403(contentType, headers, msg)) {
       return finalize({ category: 'gateway_transient', outStatus: 403, baseNoRetry: false, baseFailoverable: false, keyStateHint: null });
     }
     return finalize({ category: 'auth_forbidden', outStatus: 403, baseNoRetry: true, baseFailoverable: true, keyStateHint: 'cooling' });
@@ -1714,7 +1714,7 @@ export function sendNotReplyError(res, raw, ctx, summaryOverride, extraHeaders =
 export function sendOkBodyError(res, obj, ctx, rewrite, extraHeaders = {}) {
   const hit = extractUpstreamError(obj) || { codeStatus: null, message: summarizeUpstreamBody(obj, ctx.secrets), codes: [] };
   const cls = classifyUpstreamError({ status: hit.codeStatus ?? 502, message: hit.message, codes: hit.codes, notReply: hit.codeStatus === null, startedAt: ctx.startedAt });
-  const diag = diagnoseUpstreamError({ status: 200, codeStatus: hit.codeStatus, message: hit.message, codes: hit.codes, notReply: false, startedAt: ctx.startedAt });
+  const diag = diagnoseUpstreamError({ status: 200, codeStatus: hit.codeStatus, message: hit.message, codes: hit.codes, contentType: 'application/json', notReply: false, startedAt: ctx.startedAt });
   const headers = { ...buildDiagHeaders(diag, ctx?.failoverTried || 0), ...extraHeaders };
   sendUpstreamError(res, { status: cls.status, message: hit.message, noRetry: cls.noRetry, secrets: ctx.secrets, rewrite: cls.status === 429 ? undefined : rewrite, headers });
 }

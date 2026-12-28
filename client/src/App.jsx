@@ -14826,7 +14826,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       if (eff.type === 'openai') body.providerKind = providerKind || null;
       else if (isEdit) body.providerKind = null;
       const sendSave = async (extra = {}) => {
-        const resp = await fetch(isEdit ? `/api/custom-providers/${editing.id}` : '/api/custom-providers', {
+        const resp = await fetch(isEdit ? `/api/custom-providers/${encodeURIComponent(editing.id)}` : '/api/custom-providers', {
           method: isEdit ? 'PUT' : 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ...body, ...extra }),

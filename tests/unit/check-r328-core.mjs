@@ -27,7 +27,7 @@ import {
   diagnoseUpstreamError,
 } from '../../server/utils/upstream-errors.js';
 import {
-  setOpenAIUpstream, startOpenAIProxy, stopOpenAIProxy, streamOpenAIToAnthropic,
+  setOpenAIUpstream, startOpenAIProxy, stopOpenAIProxy, streamOpenAIToAnthropic, streamOllamaToAnthropic,
 } from '../../server/services/openai-proxy.js';
 import {
   setAnthropicUpstream, startAnthropicProxy, stopAnthropicProxy,
@@ -419,6 +419,81 @@ await runAsync('R1-8 错标 text/plain SSE 回放分支支持首事件 200+error
     await stopOpenAIProxy();
     await up.close();
   }
+});
+
+await runAsync('R2-1 200+error (code:403) 与 Anthropic SSE permission_error 归 auth_forbidden 并切 Key', async () => {
+  const d403 = diagnoseUpstreamError({ status: 200, codeStatus: 403, message: 'denied', contentType: 'text/event-stream' });
+  assert.equal(d403.category, 'auth_forbidden');
+  assert.equal(d403.status, 403);
+  assert.equal(d403.noRetry, true);
+  assert.equal(d403.failoverable, true);
+
+  const k0 = 'sk-r2-sse403-0-000111222333';
+  const k1 = 'sk-r2-sse403-1-000111222333';
+  const up = await startFakeHttp((req, res) => {
+    const auth = req.headers.authorization || '';
+    if (auth.includes(k0)) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('event: error\ndata: {"type":"error","error":{"type":"permission_error","message":"forbidden key"}}\n\n');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end('event: message_start\ndata: {"type":"message_start","message":{"id":"msg_ok","usage":{"input_tokens":1,"output_tokens":0}}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n');
+  });
+  const anPort = await startAnthropicProxy(0);
+  try {
+    setAnthropicUpstream({ baseURL: `http://127.0.0.1:${up.port}`, authToken: k0, apiKeys: [{ id: 'b1', key: k1, enabled: true }] });
+    const r = await fetch(`http://127.0.0.1:${anPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm1', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    const text = await r.text();
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('x-cgui-key-failover-tried'), '1');
+    assert.ok(text.includes('msg_ok'));
+  } finally {
+    await stopAnthropicProxy();
+    await up.close();
+  }
+});
+
+await runAsync('R2-2 streamOllamaToAnthropic 超长无换行流触发 PARSE_FAIL_MAX 早停与 onStreamFailed', async () => {
+  const ls = {};
+  let stopped = false;
+  let failedCalled = 0;
+  let body = '';
+  const res = {
+    statusCode: 0, headers: {}, headersSent: false, writableEnded: false, destroyed: false,
+    writeHead(s, h) { res.statusCode = s; res.headers = h || {}; res.headersSent = true; },
+    write(c) { body += String(c); },
+    end(c) { if (c) body += String(c); res.writableEnded = true; },
+  };
+  streamOllamaToAnthropic(
+    { on(ev, cb) { ls[ev] = cb; return this; }, stop() { stopped = true; } },
+    res,
+    'm1',
+    { secrets: [], startedAt: Date.now(), onStreamFailed: () => { failedCalled += 1; } },
+  );
+  // 连续投喂超长无换行分片（每片 > 4 MiB）直至触发 PARSE_FAIL_MAX
+  const chunk = Buffer.alloc(4 * 1024 * 1024 + 16, 0x61);
+  for (let i = 0; i < 1200 && !stopped; i += 1) {
+    ls.data(chunk);
+  }
+  assert.equal(stopped, true, '超长无换行流达到 PARSE_FAIL_MAX 后必须立即中止');
+  assert.equal(failedCalled, 1, '超长无换行早停必须调用 onStreamFailed');
+  assert.equal(res.statusCode, 502);
+  assert.equal(res.headers['x-should-retry'], 'false');
+  assert.ok(body.includes('解析失败次数过多'));
+});
+
+ok('R2-顺手2/3 对象型工具参数超 256 KiB 拒收与 CRLF 含空格空行复位反引号', () => {
+  const bigObj = { pad: 'z'.repeat(MAX_TOOL_ARGS_UNITS + 10) };
+  assert.equal(repairToolArgumentsJson(bigObj).ok, false);
+  assert.equal(repairToolArgumentsJson(bigObj).error, 'tool_args_too_large');
+  const crlf = '正文 `未闭合\r\n   \r\n<think>应识别</think>尾';
+  const segs = splitThinkTags(crlf);
+  assert.equal(segs.filter((s) => s.type === 'thinking').map((s) => s.text).join('|'), '应识别');
 });
 
 console.log(`Summary: ${passed} passed, 0 failed`);

@@ -466,6 +466,13 @@ export function repairToolArgumentsJson(raw, opts = {}) {
     return { ok: true, value: {}, repaired: raw !== '{}', method: 'empty', error: null };
   }
   if (isPlainObject(raw)) {
+    let serializedLen;
+    try { serializedLen = JSON.stringify(raw).length; } catch {
+      return { ok: false, value: null, repaired: false, method: 'none', error: 'tool_args_invalid_json' };
+    }
+    if (serializedLen > MAX_TOOL_ARGS_UNITS) {
+      return { ok: false, value: null, repaired: false, method: 'none', error: 'tool_args_too_large' };
+    }
     return { ok: true, value: raw, repaired: false, method: 'direct', error: null };
   }
   if (typeof raw !== 'string') {
@@ -787,9 +794,10 @@ export function createThinkTagParser() {
     if (inFence && atLineStart) {
       if (fenceClosePhase) {
         if (ch === '\n') {
+          const shouldClose = fenceCloseOnlyWs;
           emitCurrent(lineStartBuf + '\n');
           resetLineStartProbe();
-          if (fenceCloseOnlyWs) {
+          if (shouldClose) {
             inFence = false;
             fenceChar = '';
             fenceLen = 0;
@@ -899,11 +907,17 @@ export function createThinkTagParser() {
         if (fc === '`') {
           tickRunLen += fl;
           if (ch !== '`') finalizeTickRun();
-        } else if (s.trim() === '' && ch === '\n') {
-          // 仅含空格的空行也触发正文空行复位
+        } else if (s.trim() === '' && (ch === '\n' || ch === '\r')) {
+          // 仅含空格的空行（含 CRLF 形态 \r\n  \r\n）保留 pendingBlankLine 状态
         } else {
           pendingBlankLine = false;
         }
+      }
+      if (ch === '\r' && (!s || s.trim() === '') && fc === '') {
+        emitCurrent('\r');
+        atLineStart = true;
+        resetLineStartProbe();
+        return;
       }
       if (ch === '\n' && s && s.trim() === '') {
         // 保留 pendingBlankLine 状态以识别 `\n   \n`
