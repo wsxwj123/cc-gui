@@ -10,6 +10,7 @@ import { ownEmptyDir } from '../services/launch-gate.js';
 import { syncMcpToAgents } from './agents.js';
 import { assertPublicBaseURL } from './settings.js';
 import { claudeCommand, winLivePathDirsAsync, resolveClaude, cliSupportsAddJsonStdin } from '../utils/claude-resolver.js';
+import { stripShellRuntimeEnv } from '../utils/child-env.js';
 import { winCmdSpawnSpec, taskkillExePath } from '../utils/win-cmd.js';
 import { readRegularFileCapped } from '../utils/read-capped.js';
 import { detectUv, detectLocalProxy, probeTcp, isLoopbackProxyHost } from './version-check.js';
@@ -236,7 +237,7 @@ async function probeStdioStderr(cfg, timeoutMs = 6000) {
   const isWin = process.platform === 'win32';
   // 先解析命令(spawnMcpCommand 是 async),再进 Promise 包事件流。
   const spawnIt = await spawnMcpCommand(cfg.command, Array.isArray(cfg.args) ? cfg.args : [], {
-    env: { ...process.env, ...(cfg.env || {}) },
+    env: { ...stripShellRuntimeEnv(process.env), ...(cfg.env || {}) },
     stdio: ['ignore', 'ignore', 'pipe'],
     // 非 Win:独立进程组,便于负 pid 杀掉命令 fork 出的真实 server 子进程,不留孤儿。
     detached: !isWin,
@@ -424,7 +425,7 @@ async function runClaude(args, {
   // Windows 的 .cmd/.bat 不是真正可执行文件,claudeCommand 已包好 cmd.exe /c。
   const { file, args: fullArgs, opts: execOpts } = claudeCommand(await withProbeSettings(args));
   const isWin = process.platform === 'win32';
-  const childEnv = env ? { ...env } : { ...process.env, ...(extraEnv || {}) };
+  const childEnv = env ? stripShellRuntimeEnv(env) : { ...stripShellRuntimeEnv(process.env), ...(extraEnv || {}) };
   if (stripClaudeCode) delete childEnv.CLAUDECODE;
   // Windows:直接子进程是 cmd.exe,execFile 内建超时只 TerminateProcess 掉 cmd.exe,真正的
   // claude(mcp login 时内含 OAuth 回调 HTTP server)成孤儿占死端口 → 重试登录一直失败。
@@ -537,7 +538,7 @@ export async function listToolsFromCfg(cfg, timeoutMs = 15000) {
   const isWin = process.platform === 'win32';
   // 先解析命令(spawnMcpCommand 是 async:Windows where.exe + .cmd 包 cmd.exe,不过 shell)。
   const spawnIt = await spawnMcpCommand(cfg.command, Array.isArray(cfg.args) ? cfg.args : [], {
-    env: { ...process.env, ...(cfg.env || {}) }, stdio: ['pipe', 'pipe', 'ignore'],
+    env: { ...stripShellRuntimeEnv(process.env), ...(cfg.env || {}) }, stdio: ['pipe', 'pipe', 'ignore'],
   }).catch((e) => e);
   if (spawnIt instanceof Error) return { transport: 'stdio', tools: null, note: `启动失败: ${spawnIt.message}` };
   const child = spawnIt;

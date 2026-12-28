@@ -13,6 +13,8 @@
 //   3. Wait until the port answers, then navigate the window to it.
 //   4. Kill the child we spawned when the window is destroyed.
 
+mod tray;
+
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -21,7 +23,7 @@ use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
-use tauri_plugin_window_state::{AppHandleExt, StateFlags, WindowExt};
+use tauri_plugin_window_state::{StateFlags, WindowExt};
 
 const BACKEND_HOST: &str = "127.0.0.1";
 const DEFAULT_BACKEND_PORT: u16 = 6677;
@@ -196,7 +198,7 @@ fn autosave_worker(app: tauri::AppHandle) {
         // 界面冻住。run_on_main_thread 从后台线程调用时不等待执行完成。
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
-            let _ = handle.save_window_state(window_state_flags());
+            tray::save_window_state_and_snapshot(&handle);
         });
         // 与 note_autosave_event 的约定:持有状态锁时确认没有新事件、再释放“有等待线程”
         // 标志,避免“事件刚记录、标志刚释放”之间漏掉最后一次落盘。
@@ -263,11 +265,15 @@ fn sanitize_restored_window(window: &tauri::WebviewWindow) {
     }
 }
 
-// Holds the backend child IFF we spawned it (None when we reused an existing one).
-struct Backend(Mutex<Option<Child>>);
-// S1: 实际使用的后端端口。退出时按端口补杀 —— 复用的 server(非本实例 spawn,
-// Backend state 为空)此前退出时无人杀,是 Windows"完全退出后 cmd 仍在"的根因。
-struct BackendPort(Mutex<Option<u16>>);
+// r335b: 单一托管后端归属状态机（替代原 Backend + BackendPort 双锁），
+// 严格区分：本壳子进程 / 启动复用且验明正身的本副本托管后端 / 外部无归属后端。
+enum BackendOwnership {
+    Spawned(Child),
+    ReusedOwned { port: u16, fingerprint: String },
+    ExternalUnowned,
+}
+
+struct ManagedBackend(Mutex<Option<BackendOwnership>>);
 
 fn non_empty_env(key: &str) -> Option<String> {
     std::env::var(key)
@@ -297,21 +303,17 @@ fn user_home_dir() -> Option<String> {
     }
 }
 
-// P1: 关闭行为配置。~/.claude-gui/close-behavior.json {"behavior":"ask|minimize|quit"}
+// P1/r335b: 关闭行为配置。~/.claude-gui/close-behavior.json {"behavior":"ask|minimize|quit"}
 // GUI 设置页通过 server 端点写同一文件;Rust 侧每次 CloseRequested 时现读(无缓存,改完即生效)。
-fn read_close_behavior() -> String {
+fn read_close_behavior() -> tray::CloseBehavior {
     let Some(home) = user_home_dir() else {
-        return "ask".to_string();
+        return tray::CloseBehavior::Ask;
     };
     let p = PathBuf::from(home).join(".claude-gui").join("close-behavior.json");
-    if let Ok(s) = std::fs::read_to_string(&p) {
-        for key in ["\"minimize\"", "\"quit\"", "\"ask\""] {
-            if s.contains(&format!("\"behavior\": {key}")) || s.contains(&format!("\"behavior\":{key}")) {
-                return key.trim_matches('"').to_string();
-            }
-        }
+    match std::fs::read_to_string(&p) {
+        Ok(s) => tray::parse_close_behavior_json(&s),
+        Err(_) => tray::CloseBehavior::Ask,
     }
-    "ask".to_string()
 }
 
 // F1 全局热键截图:读 ~/.claude-gui/hotkey.json {"enabled":bool,"accelerator":"CmdOrCtrl+Shift+2"}。
@@ -390,11 +392,38 @@ fn set_screenshot_hotkey(app: tauri::AppHandle, enabled: bool, accel: String) ->
 // 截图完成后由前端调用,把 GUI 主窗带回前台展示已入框的截图(取消/失败不调,不打扰)。
 #[tauri::command]
 fn focus_main_window(app: tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+    tray::show_main_window(&app);
+}
+
+// r335b: 统一显式退出入口（托盘菜单「完全退出 CC-GUI」与设置页 quit_app 命令共用）。
+// 绕过 CloseRequested 拦截与 ask 询问框，先回护普通可见态几何快照并立即 drop 托盘图标，再触发退出。
+pub(crate) fn request_app_quit(app: &tauri::AppHandle) {
+    if tray::mark_quitting() {
+        return;
     }
+    log_startup("[tauri] explicit quit requested");
+    tray::save_window_state_and_snapshot(app);
+    tray::remove_tray(app);
+    if let Some(w) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        let skip_hide = w.is_fullscreen().unwrap_or(false);
+        #[cfg(not(target_os = "macos"))]
+        let skip_hide = false;
+        if !skip_hide {
+            let _ = w.hide();
+        }
+    }
+    app.exit(0);
+}
+
+// r335b: 桌面版设置页「完全退出应用」按钮调用的无参原生退出命令（ACL + 入口主窗标签纵深校验）。
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle, window: tauri::Window) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅允许主窗口执行退出操作".to_string());
+    }
+    request_app_quit(&app);
+    Ok(())
 }
 
 // r250 安全修复:把后端写到 ~/.claude-gui/cu-runtime/panel-token 的电脑操控面板凭证交给原生页面。
@@ -423,17 +452,13 @@ fn cu_grant_token() -> Result<String, String> {
 // (6677-6687)会被 ACL 拒,且被 catch{console.warn} 静默吞掉 = 用户"点重启没反应"的根因。
 #[tauri::command]
 fn restart_app(app: tauri::AppHandle) {
-    if let Some(backend) = app.try_state::<Backend>() {
-        if let Ok(mut guard) = backend.0.lock() {
-            if let Some(mut child) = guard.take() {
-                kill_backend_tree(&mut child);
-                let _ = child.wait(); // 回收,确保端口释放后新实例才起
-            }
-        }
-    }
-    // W: app.restart() 在主线程调用时不保证投递 RunEvent::Exit(自动更新"重启"会绕过
-    // 退出钩子),这里先显式落盘窗口状态,保证更新重启后几何一致。
-    let _ = app.save_window_state(window_state_flags());
+    let _ = tray::mark_quitting();
+    // W/r335b: app.restart() 在主线程调用时不保证投递 RunEvent::Exit(自动更新"重启"会绕过
+    // 退出钩子),这里先显式落盘并回护合法可见窗口快照、同步移除托盘图标并单点回收本壳托管后端。
+    tray::save_window_state_and_snapshot(&app);
+    tray::restore_window_state_snapshot_if_hidden_or_fullscreen(&app);
+    tray::remove_tray(&app);
+    cleanup_backend_on_exit(&app);
     app.restart(); // Tauri: cleanup_before_exit + spawn 新实例 + exit;返回 !
 }
 
@@ -500,8 +525,8 @@ fn kill_backend_tree(child: &mut Child) {
     {
         use std::os::windows::process::CommandExt;
         let pid = child.id();
-        // CREATE_NO_WINDOW:GUI 进程下 spawn console 程序不闪黑窗(退出瞬间弹 cmd 窗)
-        let _ = Command::new("taskkill")
+        // CREATE_NO_WINDOW + System32 绝对路径:GUI 进程下不闪黑窗且防工作目录 PATH 劫持
+        let _ = Command::new(tray::windows_system32_exe("taskkill.exe"))
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .creation_flags(0x08000000)
             .status();
@@ -734,6 +759,97 @@ fn http_get_contains(port: u16, path: &str, needle: &str) -> bool {
         }
     }
     false
+}
+
+// r335b: 退出前与启动复用阶段探测 /api/health，严格核验 managedByShell=true 与副本单向指纹。
+// 硬总超时 <= 1000ms（connect 300ms + 单次 read 上限 600ms + 总截止 950ms），防慢后端卡死退出路径。
+fn backend_health_matches_shell_instance(port: u16, expected_fp: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(950);
+    let Ok(mut addrs) = backend_addr(port).to_socket_addrs() else {
+        return false;
+    };
+    let Some(addr) = addrs.next() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let req = format!(
+        "GET /api/health HTTP/1.1\r\nHost: {BACKEND_HOST}:{port}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    while raw.len() < 16_384 {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let step_timeout = rem.min(Duration::from_millis(600));
+        let _ = stream.set_read_timeout(Some(step_timeout));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    tray::parse_health_ownership_match(&text, expected_fp)
+}
+
+fn reused_process_owned_on_os(app: &tauri::AppHandle, port: u16) -> bool {
+    #[cfg(not(target_os = "windows"))]
+    {
+        stale_backend_owned_by_us(app, port)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (app, port);
+        true
+    }
+}
+
+// r335b: 单点幂等退出后端清理（仅从 RunEvent::Exit 与 restart_app 调用，单次 .take() 收口）。
+fn cleanup_backend_on_exit(app: &tauri::AppHandle) {
+    let owned = app
+        .try_state::<ManagedBackend>()
+        .and_then(|state| state.0.lock().ok().and_then(|mut guard| guard.take()));
+    match owned {
+        Some(BackendOwnership::Spawned(mut child)) => {
+            let alive = matches!(child.try_wait(), Ok(None));
+            if alive
+                && tray::decide_backend_cleanup(true, None, false, false)
+                    == tray::BackendCleanupPlan::KillSpawnedChild
+            {
+                kill_backend_tree(&mut child);
+                let _ = child.wait();
+            } else {
+                log_startup("[tauri] spawned backend already exited before shutdown cleanup");
+            }
+        }
+        Some(BackendOwnership::ReusedOwned { port, fingerprint }) => {
+            let health_ok = backend_health_matches_shell_instance(port, &fingerprint);
+            let os_owned = health_ok && reused_process_owned_on_os(app, port);
+            match tray::decide_backend_cleanup(false, Some(port), os_owned, health_ok) {
+                tray::BackendCleanupPlan::TerminateOwnedReusedPort(p) => {
+                    terminate_port_backend(p);
+                }
+                _ => {
+                    log_startup(&format!(
+                        "[tauri] skipping termination on port {port}: backend ownership changed or external"
+                    ));
+                }
+            }
+        }
+        Some(BackendOwnership::ExternalUnowned) | None => {
+            log_startup("[tauri] no owned backend to terminate on exit");
+        }
+    }
 }
 
 // Resolve server/index.js: prefer the bundled resource dir, fall back to the
@@ -1751,28 +1867,48 @@ fn kill_stale_backend(port: u16) {
     }
 }
 
-// S1: 退出时按端口杀后端整棵树。与 kill_stale_backend 的区别:只匹配 LISTENING
-// 行(不误伤恰好连着该端口的客户端进程,如浏览器),Windows 加 /T 杀树 +
-// CREATE_NO_WINDOW(退出瞬间不闪 cmd 窗)。
+// S1/r335b: 退出时按端口杀后端整棵树。与 kill_stale_backend 的区别:只匹配 LISTENING
+// 行(不误伤恰好连着该端口的客户端进程,如浏览器);Windows 零 cmd.exe 纯 Rust 调用 System32
+// 绝对路径 netstat.exe + taskkill.exe(/T 杀树 + CREATE_NO_WINDOW 不闪黑窗)。
 fn kill_port_tree(port: u16) {
     #[cfg(not(target_os = "windows"))]
-    let result = Command::new("sh")
-        .arg("-c")
-        .arg(format!("lsof -ti tcp:{port} -sTCP:LISTEN | xargs kill -9"))
-        .status();
+    {
+        let result = Command::new("sh")
+            .arg("-c")
+            .arg(format!("lsof -ti tcp:{port} -sTCP:LISTEN | xargs kill -9"))
+            .status();
+        if let Err(e) = result {
+            log_startup(&format!("[tauri] kill_port_tree({port}) failed: {e}"));
+        }
+    }
     #[cfg(target_os = "windows")]
-    let result = {
+    {
         use std::os::windows::process::CommandExt;
-        let mut c = Command::new("cmd");
-        c.args([
-            "/C",
-            &format!("for /f \"tokens=5\" %a in ('netstat -ano ^| findstr :{port} ^| findstr LISTENING') do taskkill /F /T /PID %a"),
-        ]);
-        c.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        c.status()
-    };
-    if let Err(e) = result {
-        log_startup(&format!("[tauri] kill_port_tree({port}) failed: {e}"));
+        let netstat_exe = tray::windows_system32_exe("netstat.exe");
+        let taskkill_exe = tray::windows_system32_exe("taskkill.exe");
+        match Command::new(&netstat_exe)
+            .args(["-ano", "-p", "TCP"])
+            .creation_flags(0x08000000)
+            .output()
+        {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                for pid in tray::parse_windows_netstat_listening_pids(&stdout, port) {
+                    if let Err(e) = Command::new(&taskkill_exe)
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .creation_flags(0x08000000)
+                        .status()
+                    {
+                        log_startup(&format!(
+                            "[tauri] kill_port_tree({port}) taskkill pid={pid} failed: {e}"
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                log_startup(&format!("[tauri] kill_port_tree({port}) netstat failed: {e}"));
+            }
+        }
     }
 }
 
@@ -1987,17 +2123,12 @@ pub fn run() {
         )
         // F1: 全局热键截图。插件在此挂载,具体快捷键在 setup 里按 ~/.claude-gui/hotkey.json 注册。
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        // L1: 单例插件 — 双击 app 时不开新进程,把已有窗口前置聚焦,避免每次都开新窗口
-        // 且不踩坏 6677 上活着的 server(浏览器 session 不掉)。
+        // L1: 单例插件 — 双击 app 时不开新进程,经统一入口把隐藏/最小化/后台窗口前置聚焦,
+        // 避免每次都开新窗口且不踩坏 6677 上活着的 server(浏览器 session 不掉)。
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            tray::show_main_window(app);
         }))
-        .manage(Backend(Mutex::new(None)))
-        .manage(BackendPort(Mutex::new(None)));
+        .manage(ManagedBackend(Mutex::new(None)));
     // r29 自愈①:挂渲染进程终止钩子(macOS/iOS 生效;Windows 无此 API,见
     // on_webview_process_terminated 注释里的查证)。cfg 门与 tauri 该方法自身的
     // cfg(any(macos, ios)) 一致,其它平台不编译这段。
@@ -2007,8 +2138,14 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     let builder = builder.menu(build_app_menu);
     builder
-        // F1: 设置页实时重注册热键 + 截图完成后置前主窗。app 本地命令无需 capability 授权。
-        .invoke_handler(tauri::generate_handler![set_screenshot_hotkey, focus_main_window, restart_app, cu_grant_token])
+        // F1/r335b: 注册 app 自定义命令（ACL 权限配套 build.rs 与 capabilities/app-hotkey.json）。
+        .invoke_handler(tauri::generate_handler![
+            set_screenshot_hotkey,
+            focus_main_window,
+            restart_app,
+            cu_grant_token,
+            quit_app
+        ])
         .setup(|app| {
             // ① 启动加速:窗口带内置启动页立即创建并显示。后端初始化(健康检查/杀旧
             // 进程/spawn node + 等端口就绪,常规 1~3s,杀旧/重试路径可达 20s+)以前全部
@@ -2109,15 +2246,20 @@ pub fn run() {
             let _ = window.show();
             let _ = window.set_focus();
             log_startup("[tauri] window shown on splash page (state restored)");
+            // r335b: 预加载既有合法窗口几何快照（首次冷启动在普通可见态拍初始快照），并立即初始化系统托盘。
+            tray::preload_or_capture_initial_window_state_snapshot(app.handle());
+            let _ = tray::setup_tray(app.handle());
             // 层级修复①:窗口可能晚于 app 激活。若用户启动瞬间点了别的 app,窗口首次
             // 显示会落在其它窗口后面。延迟 600ms 再 set_focus 一次,赢下启动激活竞态;
-            // 间隔足够短,不算抢焦点。
+            // 间隔足够短,不算抢焦点。r335b: 若已进入退出或已隐藏进托盘则不抢焦点。
             {
                 let w2 = window.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(600));
-                    let _ = w2.unminimize();
-                    let _ = w2.set_focus();
+                    if !tray::is_quitting() && w2.is_visible().unwrap_or(false) {
+                        let _ = w2.unminimize();
+                        let _ = w2.set_focus();
+                    }
                 });
             }
 
@@ -2152,7 +2294,30 @@ pub fn run() {
 
             if healthy && version_ok && local_ok {
                 selected_port = Some(DEFAULT_BACKEND_PORT);
-                log_startup("[tauri] reused healthy backend on port 6677 (version matched)");
+                let my_fp = resolve_server_entry(&handle).map(|entry| {
+                    tray::compute_instance_fingerprint_from_path(&strip_verbatim_prefix(entry))
+                });
+                let owned = my_fp.as_deref().is_some_and(|fp| {
+                    backend_health_matches_shell_instance(DEFAULT_BACKEND_PORT, fp)
+                        && reused_process_owned_on_os(&handle, DEFAULT_BACKEND_PORT)
+                });
+                if owned {
+                    let fp = my_fp.unwrap();
+                    *handle.state::<ManagedBackend>().0.lock().unwrap() =
+                        Some(BackendOwnership::ReusedOwned {
+                            port: DEFAULT_BACKEND_PORT,
+                            fingerprint: fp,
+                        });
+                    log_startup(
+                        "[tauri] reused owned shell backend on port 6677 (version + fingerprint matched)",
+                    );
+                } else {
+                    *handle.state::<ManagedBackend>().0.lock().unwrap() =
+                        Some(BackendOwnership::ExternalUnowned);
+                    log_startup(
+                        "[tauri] reused external/unowned backend on port 6677 (will not terminate on exit)",
+                    );
+                }
             } else {
                 // 6677 上是"旧版本(stale)"或"缺 local routes"的 server,不能复用。stale 是
                 // cli-check 等旧代码误判(装了 claude 仍提示未装)的根因:杀掉它、等端口释放,
@@ -2223,17 +2388,20 @@ pub fn run() {
                             Ok(mut child) => {
                                 match wait_child_until_accepting(&mut child, port, Duration::from_secs(20)) {
                                     Ok(()) => {
-                                        *handle.state::<Backend>().0.lock().unwrap() = Some(child);
+                                        *handle.state::<ManagedBackend>().0.lock().unwrap() =
+                                            Some(BackendOwnership::Spawned(child));
                                         selected_port = Some(port);
                                         log_startup(&format!("[tauri] spawned backend on port {port} (source={source:?})"));
-                                        // r29 取证:5s 间隔 try_wait 监护线程
+                                        // r29/r335b 取证:5s 间隔 try_wait 监护线程（单锁 ManagedBackend）
                                         {
                                             let h = handle.clone();
                                             std::thread::spawn(move || loop {
                                                 std::thread::sleep(Duration::from_secs(5));
-                                                let state = h.state::<Backend>();
+                                                let state = h.state::<ManagedBackend>();
                                                 let mut guard = state.0.lock().unwrap();
-                                                let Some(child) = guard.as_mut() else { break };
+                                                let Some(BackendOwnership::Spawned(child)) = guard.as_mut() else {
+                                                    break;
+                                                };
                                                 match child.try_wait() {
                                                     Ok(Some(status)) => {
                                                         let msg = format!(
@@ -2354,8 +2522,6 @@ pub fn run() {
                     return;
                 }
             };
-            *handle.state::<BackendPort>().0.lock().unwrap() = Some(port);
-
             // Q2: 顶层文档 URL 带每次启动不同的 ?b= 时间戳 —— 让 WKWebView/代理等任何
             // 按 URL 作 key 的缓存全部 miss,根治"壳里端出旧 index.html"的整类问题。
             // SPA 不读 query,?b= 无副作用;hash 资源仍按文件名长缓存不受影响。
@@ -2376,90 +2542,105 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // r335b: 仅处理主窗口事件，防止次级/弹窗窗口触发隐藏托盘、保存几何或退出逻辑。
+            if window.label() != "main" {
+                return;
+            }
             match event {
-                // P1: 点关闭按钮 → 按配置决定 最小化/退出/询问。
+                // P1/r335b: 点关闭按钮 → 按状态机决策放行退出 / 隐藏到托盘 / 降级最小化 / 询问用户。
                 tauri::WindowEvent::CloseRequested { api, .. } => {
-                    // W: 退出和最小化两条分支都先按当前几何落盘(此时窗口还没最小化,
-                    // update_state 不会把 -32000 之类的最小化坐标写进去)。取消关闭也无害。
-                    let _ = window.app_handle().save_window_state(window_state_flags());
-                    let behavior = read_close_behavior();
-                    match behavior.as_str() {
-                        "minimize" => {
+                    let app = window.app_handle();
+                    let action = tray::decide_close_action(
+                        read_close_behavior(),
+                        tray::is_quitting(),
+                        tray::is_tray_available(),
+                    );
+                    match action {
+                        tray::CloseAction::AllowClose => {
+                            if !tray::is_quitting() {
+                                tray::save_window_state_and_snapshot(app);
+                                let _ = tray::mark_quitting();
+                                tray::remove_tray(app);
+                            }
+                        }
+                        tray::CloseAction::HideToTray => {
+                            tray::save_window_state_and_snapshot(app);
+                            api.prevent_close();
+                            tray::hide_main_window_to_tray(window);
+                        }
+                        tray::CloseAction::MinimizeWindow => {
+                            tray::save_window_state_and_snapshot(app);
                             api.prevent_close();
                             let _ = window.minimize();
                         }
-                        "quit" => { /* 放行,Destroyed 里杀后端树 */ }
-                        _ => {
-                            // ask(默认):原生三按钮对话框。"是"=退出,"否"=最小化,"取消"=不动。
-                            // 固定选择(不再询问)在 设置→概览→关闭行为 里改。
+                        tray::CloseAction::PromptUser => {
+                            // ask(默认): 绑定主窗防落于窗口后方；「是」完全退出、「否」最小化到托盘、「取消」保持打开。
                             let choice = rfd::MessageDialog::new()
-                                .set_title("关闭 cc-gui")
-                                .set_description("退出会结束后台服务(6677)及其子进程。\n\n「是」退出 · 「否」最小化\n\n要固定选择不再询问:设置 → 概览 → 关闭行为")
+                                .set_parent(window)
+                                .set_title("关闭 CC-GUI")
+                                .set_description(
+                                    "退出会结束后台服务及其全部子进程。\n\n\
+                                     「是」完全退出 · 「否」最小化到托盘 · 「取消」保持打开\n\n\
+                                     要固定选择不再询问：设置 → 常规 → 关闭窗口行为",
+                                )
                                 .set_buttons(rfd::MessageButtons::YesNoCancel)
                                 .show();
+                            // 弹窗阻塞期间若已由托盘菜单 / Cmd+Q / 设置页并发触发退出，立即放行关闭。
+                            if tray::is_quitting() {
+                                return;
+                            }
                             match choice {
-                                rfd::MessageDialogResult::Yes => { /* 放行退出 */ }
-                                rfd::MessageDialogResult::No => {
-                                    api.prevent_close();
-                                    let _ = window.minimize();
+                                rfd::MessageDialogResult::Yes => {
+                                    tray::save_window_state_and_snapshot(app);
+                                    let _ = tray::mark_quitting();
+                                    tray::remove_tray(app);
                                 }
-                                _ => { api.prevent_close(); }
+                                rfd::MessageDialogResult::No => {
+                                    tray::save_window_state_and_snapshot(app);
+                                    api.prevent_close();
+                                    if tray::is_tray_available() {
+                                        tray::hide_main_window_to_tray(window);
+                                    } else {
+                                        let _ = window.minimize();
+                                    }
+                                }
+                                _ => {
+                                    api.prevent_close();
+                                }
                             }
                         }
                     }
                 }
-                tauri::WindowEvent::Destroyed => {
-                    if let Some(mut child) = window
-                        .app_handle()
-                        .state::<Backend>()
-                        .0
-                        .lock()
-                        .unwrap()
-                        .take()
-                    {
-                        kill_backend_tree(&mut child);
-                    }
-                    // S1: 复用的 server(本实例没 spawn,上面 take 不到)按端口补杀,
-                    // 否则 Windows 选"完全退出"后旧 server 的 cmd 仍留着。r223:非 Windows 先发 SIGTERM。
-                    if let Some(port) = *window.app_handle().state::<BackendPort>().0.lock().unwrap() {
-                        terminate_port_backend(port);
-                    }
-                }
-                // W: 移动 / 缩放时低频自动落盘,覆盖不经过 Exit 的退出路径(见 autosave 注释)。
+                // W/r335b: 仅普通可见态下的移动 / 缩放才调度自动落盘，隐藏或全屏期间绝不覆写几何快照。
                 tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                    note_autosave_event(window.app_handle());
+                    if tray::is_window_normal_visible(window) {
+                        note_autosave_event(window.app_handle());
+                    }
                 }
                 _ => {}
             }
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        // S1: Destroyed 只覆盖"点关闭按钮"路径;Cmd+Q / AppleScript quit / 系统注销
-        // 不经过它(实测退出后 6677 仍在监听)。RunEvent::Exit 是所有退出路径的必经
-        // 点,在这里统一杀 —— 与 Destroyed 重复执行无害(杀进程幂等)。
+        // S1/r335b: 统一收口所有退出路径（点关闭、托盘退出、Cmd+Q、Dock 退出、设置页 quit_app、系统注销）。
         .run(|app_handle, event| {
             match event {
-                tauri::RunEvent::Exit => {
-                    // W: 所有退出路径(Cmd+Q、系统注销、退出分支)都会到这里,且此时窗口
-                    // 还没销毁,能读到真实几何。插件自身也在 Exit 保存一次,重复写无害。
-                    let _ = app_handle.save_window_state(window_state_flags());
-                    if let Some(mut child) = app_handle.state::<Backend>().0.lock().unwrap().take() {
-                        kill_backend_tree(&mut child);
-                    }
-                    if let Some(port) = *app_handle.state::<BackendPort>().0.lock().unwrap() {
-                        terminate_port_backend(port);
-                    }
+                tauri::RunEvent::ExitRequested { .. } => {
+                    let _ = tray::mark_quitting();
                 }
-                // 层级修复②(macOS):点 Dock 图标重开 —— 原来完全没处理,窗口被别的窗口
-                // 盖住/最小化时点图标毫无反应,用户感知为"GUI 一直沉在最底层"。标准做法:
-                // Reopen 时 unminimize + show + set_focus 把主窗带回最前(普通软件的行为)。
+                tauri::RunEvent::Exit => {
+                    let _ = tray::mark_quitting();
+                    tray::save_window_state_and_snapshot(app_handle);
+                    // 用户回调晚于 tauri-plugin-window-state 2.4.1 的 on_event(Exit)：
+                    // 若在隐藏态或全屏态退出，回写最近一次合法可见态快照撤销插件脏写。
+                    tray::restore_window_state_snapshot_if_hidden_or_fullscreen(app_handle);
+                    tray::remove_tray(app_handle);
+                    cleanup_backend_on_exit(app_handle);
+                }
+                // 层级修复②(macOS): 点 Dock 图标统一经 show_main_window 唤醒（含全屏 app.hide() 态恢复与多屏校正）。
                 #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => {
-                    if let Some(w) = app_handle.get_webview_window("main") {
-                        let _ = w.unminimize();
-                        let _ = w.show();
-                        let _ = w.set_focus();
-                    }
+                    tray::show_main_window(app_handle);
                 }
                 _ => {}
             }

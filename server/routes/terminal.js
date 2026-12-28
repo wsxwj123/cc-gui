@@ -8,6 +8,7 @@ import { loadPty } from './remote-control.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
 import { resolveRemoteHostForTerminal } from '../services/remote-hosts.js';
 import { buildCleanSshEnv, buildSshTerminalArgs } from '../utils/tunnel-ssh-guard.js';
+import { stripShellRuntimeEnv } from '../utils/child-env.js';
 
 // 内置终端:node-pty ↔ 浏览器 xterm.js 的 WS 桥。
 // 复用现有 /ws 连接(WebSocketServer 带 path 过滤,同 server 再挂第二个 wss 抢不到
@@ -410,18 +411,19 @@ async function spawnPty({ cols, rows, dir }) {
   const pty = await loadPty();
   if (process.platform === 'win32') {
     // 交互式 cmd.exe:无参数,不经 claudeCommand;裸名在 winpty 回退路径下不搜 PATH,
-    // 照 remote-control 的做法给绝对路径。
+    // 照 remote-control 的做法给绝对路径。r335b: 剥离桌面壳内部变量(如 CGUI_TAURI),防终端手起服务误判归属。
     const cmdAbs = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
-    return pty.spawn(cmdAbs, [], { name: 'xterm-color', cols, rows, cwd: dir, env: process.env });
+    return pty.spawn(cmdAbs, [], { name: 'xterm-color', cols, rows, cwd: dir, env: stripShellRuntimeEnv(process.env) });
   }
   // login shell(-l):补齐 Homebrew/版本管理器 shim 的 PATH,与用户手动开终端同体验
   const shell = process.env.SHELL || '/bin/bash';
   // GUI 从 Finder 启动时进程常无 LANG → zsh 落到 C locale → 中文输出/输入全乱码。
-  // 终端环境强制 UTF-8 locale(继承进程已有值,缺省兜底 en_US.UTF-8)。
+  // 终端环境强制 UTF-8 locale(继承进程已有值,缺省兜底 en_US.UTF-8),并剥离桌面壳内部变量。
+  const cleanEnv = stripShellRuntimeEnv(process.env);
   const termEnv = {
-    ...process.env,
-    LANG: process.env.LANG || 'en_US.UTF-8',
-    LC_CTYPE: process.env.LC_CTYPE || 'en_US.UTF-8',
+    ...cleanEnv,
+    LANG: cleanEnv.LANG || 'en_US.UTF-8',
+    LC_CTYPE: cleanEnv.LC_CTYPE || 'en_US.UTF-8',
   };
   return pty.spawn(shell, ['-l'], { name: 'xterm-256color', cols, rows, cwd: dir, env: termEnv });
 }
