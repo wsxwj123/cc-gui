@@ -1,19 +1,36 @@
 import { Router } from 'express';
-import { resolve as pathResolve } from 'path';
-import { stat } from 'fs/promises';
-import { checkWorkspacePath, resolveProjectDirName } from '../utils/safe-path.js';
+import path, { dirname, resolve as pathResolve } from 'path';
+import { stat, lstat } from 'fs/promises';
+import { homedir } from 'os';
+import {
+  checkWorkspacePath,
+  resolveProjectDirName,
+  isPathInsideWith,
+  stripWin32LongPrefix,
+  realpathNative,
+} from '../utils/safe-path.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
 import { gitIn } from '../services/launch-gate.js';
-import { workspaceTrustGate, isWorkspaceTrusted } from '../services/workspace-trust.js';
+import { isWorkspaceTrusted, notTrustedBody, recordTrustedManagedWorktree } from '../services/workspace-trust.js';
+import { getActiveChatProcesses, closePersistentForSession } from './chat.js';
+import { isWorktreePathInActiveRun } from '../services/automations-runner.js';
 import {
   findGitRoot,
   normPath,
+  sameWorktreePath,
+  canonicalizePathWithMissingTail,
+  isSameOrSubWorktreePath,
+  isUnsafeNetworkOrDevicePath,
+  resolveWorktreeTrustPrecheck,
+  verifyWorktreeBidirectionalPointer,
+  worktreeContainerFor,
   dirtyFiles,
   isValidBaseRef,
   listWorktrees,
   createManagedWorktree,
   removeManagedWorktree,
   mergeWorktreeIntoMain,
+  buildMergeGuidance,
   gitIdentityEnv,
 } from '../services/worktree-ops.js';
 
@@ -21,63 +38,559 @@ export { dirtyFiles, isValidBaseRef, mergeWorktreeIntoMain };
 
 const router = Router();
 
-// r243:路径门禁 = 按真实路径在家目录内或已登记工作区内(Windows 项目常在 D:\ 等其他盘,工作区例外照旧;工作区里指向外部的
-// 链接不放行);../. 段仍拒。返回字面路径(保持 git、工作树里的路径形态);被拒抛带 status 的错误(400,超时 504)。
-async function safe(p) {
-  const g = await checkWorkspacePath(p, { requireCanonical: true, legacy: true, mustExist: false });
-  if (!g.ok) throw Object.assign(new Error(g.message), { status: g.status });
-  return g.lexical;
+const MAX_DIRTY_FILES_PREVIEW = 50;
+
+// r333: 放行位于 $HOME 外且主仓已在工作区白名单登记的受管兄弟 Worktree（<trustedMain>-worktrees/<name> 或其子目录），
+// 参照 workspace-trust.js:343-355 严防软链逃逸与非受管目录越界，并强制验证 .git 双向互指（绝不放行伪造 .git 借道）。
+export async function allowManagedSiblingOutsideHome(
+  rawPath,
+  {
+    mustExist = false,
+    platform = process.platform,
+    home = homedir(),
+    checkPathFn = checkWorkspacePath,
+    realpathFn = realpathNative,
+    lstatFn = lstat,
+  } = {},
+) {
+  if (typeof rawPath !== 'string' || !rawPath || isUnsafeNetworkOrDevicePath(rawPath, platform) || hasRelativePathSegment(rawPath)) {
+    return null;
+  }
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const cleanReal = (p) => (platform === 'win32' ? stripWin32LongPrefix(p) : p);
+  const strippedInput = platform === 'win32' ? stripWin32LongPrefix(rawPath) : rawPath;
+  if (!pathMod.isAbsolute(strippedInput)) return null;
+  // Windows 显式要求盘符绝对路径，拒绝 `\ext\repo-worktrees\wt-1` 驱动器相对根路径
+  if (platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(strippedInput)) return null;
+
+  const lexical = platform === 'win32'
+    ? pathMod.resolve(strippedInput.replace(/\//g, '\\'))
+    : pathMod.resolve(strippedInput.replace(/\\/g, '/'));
+
+  let targetExists = false;
+  let realTarget = null;
+  try {
+    const st = await lstatFn(lexical);
+    if (st.isSymbolicLink() || !st.isDirectory()) return null;
+    realTarget = cleanReal(await realpathFn(lexical));
+    // 非缺失叶目标要求词法路径与真实路径一致（防直接调用传入外部软链逃逸）
+    if (normPath(lexical, platform) !== normPath(realTarget, platform)) return null;
+    targetExists = true;
+  } catch (err) {
+    if (mustExist || err?.code !== 'ENOENT') return null;
+  }
+
+  const canonTarget = targetExists
+    ? normPath(realTarget, platform)
+    : await canonicalizePathWithMissingTail(lexical, { platform, realpathFn });
+  if (!canonTarget) return null;
+
+  // 枚举路径上全部匹配的 *-worktrees 祖先段（防受管树内部含 *-worktrees 子目录时只判首个而误拒）
+  const basePath = targetExists ? realTarget : lexical;
+  const candidates = [];
+  let cur = basePath;
+  for (let depth = 0; depth < 32 && cur; depth += 1) {
+    const parent = pathMod.dirname(cur);
+    if (parent === cur) break;
+    const parentBase = pathMod.basename(parent);
+    const m = /^(.+)-worktrees$/i.exec(parentBase);
+    if (m && m[1]) {
+      candidates.push({ containerDir: parent, wtEntryDir: cur, mainName: m[1] });
+    }
+    cur = parent;
+  }
+  if (candidates.length === 0) return null;
+
+  let homeReal = cleanReal(home);
+  try { homeReal = cleanReal(await realpathFn(home)); } catch {}
+
+  for (const { containerDir, wtEntryDir, mainName } of candidates) {
+    // 缺失叶目录（prunable）只允许直接位于受管容器下的单层叶路径
+    if (!targetExists && normPath(wtEntryDir, platform) !== normPath(lexical, platform)) continue;
+
+    const candidateMain = pathMod.join(pathMod.dirname(containerDir), mainName);
+    let realContainer;
+    let realMain;
+    try {
+      const [contSt, mainSt, dotGitSt] = await Promise.all([
+        lstatFn(containerDir),
+        lstatFn(candidateMain),
+        lstatFn(pathMod.join(candidateMain, '.git')),
+      ]);
+      if (
+        contSt.isSymbolicLink() || !contSt.isDirectory()
+        || mainSt.isSymbolicLink() || !mainSt.isDirectory()
+        || dotGitSt.isSymbolicLink() || !dotGitSt.isDirectory()
+      ) {
+        continue;
+      }
+      [realContainer, realMain] = await Promise.all([
+        realpathFn(containerDir).then(cleanReal),
+        realpathFn(candidateMain).then(cleanReal),
+      ]);
+    } catch {
+      continue;
+    }
+
+    // 主仓必须在 $HOME 之外且本身已通过标准工作区白名单门禁
+    if (isPathInsideWith(pathMod, realMain, cleanReal(home)) || isPathInsideWith(pathMod, realMain, homeReal)) {
+      continue;
+    }
+    const mainGate = await checkPathFn(realMain, { requireCanonical: true, legacy: false, mustExist: true, platform, home });
+    if (!mainGate?.ok) continue;
+
+    if (targetExists) {
+      try {
+        const wtSt = await lstatFn(wtEntryDir);
+        if (wtSt.isSymbolicLink() || !wtSt.isDirectory()) continue;
+        const realWtEntry = cleanReal(await realpathFn(wtEntryDir));
+        if (!isPathInsideWith(pathMod, realWtEntry, realContainer) || normPath(realWtEntry, platform) === normPath(realContainer, platform)) {
+          continue;
+        }
+        if (!isPathInsideWith(pathMod, realTarget, realWtEntry)) continue;
+        // 必须通过纯 FS 双向互指校验（wtEntryDir/.git -> realMain/.git/worktrees/<id> 且反向 gitdir 回指）
+        const biOk = await verifyWorktreeBidirectionalPointer(realWtEntry, realMain, { platform, realpathFn, lstatFn });
+        if (!biOk) continue;
+      } catch {
+        continue;
+      }
+      return { ok: true, lexical, real: realTarget };
+    }
+
+    if (
+      normPath(lexical, platform) === canonTarget
+      && isPathInsideWith(pathMod, canonTarget, normPath(realContainer, platform))
+    ) {
+      return { ok: true, lexical, real: canonTarget };
+    }
+  }
+
+  return null;
 }
 
-/** 校验 query/body 里的 path 是本仓 `git worktree list` 登记的树。
- *  safe() 只挡 $HOME 外与 ../,白名单再收紧到"只能对本仓 worktree 执行 git",
- *  不开任意路径 git 执行口。校验失败已写响应,调用方拿到 null 直接 return。 */
+// r243: 保留既有路由使用的路径门禁（r333 补齐 $HOME 外已登记主仓的受管兄弟 Worktree 放行）
+async function safe(p) {
+  const g = await checkWorkspacePath(p, { requireCanonical: true, legacy: true, mustExist: false });
+  if (g.ok) return g.lexical;
+  if (g.code === 'OUTSIDE') {
+    const sibling = await allowManagedSiblingOutsideHome(p, { mustExist: false });
+    if (sibling?.ok) return sibling.lexical;
+  }
+  throw Object.assign(new Error(g.message), { status: g.status });
+}
+
+function hasRelativePathSegment(p) {
+  return String(p).split(/[\\/]+/).some((seg) => seg === '.' || seg === '..');
+}
+
+async function checkWorktreeCwd(rawCwd, { mustExist = true, invalidCode = 'INVALID_CWD' } = {}) {
+  if (typeof rawCwd !== 'string' || !rawCwd || isUnsafeNetworkOrDevicePath(rawCwd) || hasRelativePathSegment(rawCwd)) {
+    return { ok: false, status: 400, code: invalidCode, error: '工作目录路径无效' };
+  }
+  const g = await checkWorkspacePath(rawCwd, { requireCanonical: true, legacy: false, mustExist });
+  if (!g.ok) {
+    if (g.code === 'OUTSIDE') {
+      const sibling = await allowManagedSiblingOutsideHome(rawCwd, { mustExist });
+      if (sibling?.ok) return sibling;
+    }
+    if (g.code === 'TIMEOUT') {
+      return { ok: false, status: 504, code: 'WORKSPACE_TIMEOUT', error: g.message || '工作区路径解析超时' };
+    }
+    if (g.code === 'OUTSIDE' || g.code === 'LINK_OUTSIDE') {
+      return { ok: false, status: 403, code: 'FORBIDDEN_WORKSPACE', error: g.message || '路径超出允许的工作区范围' };
+    }
+    return { ok: false, status: 400, code: invalidCode, error: g.message || '工作目录路径无效' };
+  }
+  return { ok: true, lexical: g.lexical, real: g.real };
+}
+
+async function checkWorktreeDeletePath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath || isUnsafeNetworkOrDevicePath(rawPath) || hasRelativePathSegment(rawPath)) {
+    return { ok: false, status: 400, code: 'INVALID_PATH', error: '待清理的工作树路径无效' };
+  }
+  const g = await checkWorkspacePath(rawPath, { requireCanonical: true, legacy: false, mustExist: false });
+  if (!g.ok) {
+    if (g.code === 'OUTSIDE') {
+      const sibling = await allowManagedSiblingOutsideHome(rawPath, { mustExist: false });
+      if (sibling?.ok) return sibling;
+    }
+    if (g.code === 'TIMEOUT') {
+      return { ok: false, status: 504, code: 'WORKSPACE_TIMEOUT', error: g.message || '工作树路径解析超时' };
+    }
+    if (g.code === 'OUTSIDE' || g.code === 'LINK_OUTSIDE') {
+      return { ok: false, status: 403, code: 'FORBIDDEN_WORKSPACE', error: g.message || '待清理路径超出允许的工作区范围' };
+    }
+    return { ok: false, status: 400, code: 'INVALID_PATH', error: g.message || '待清理的工作树路径无效' };
+  }
+  return { ok: true, lexical: g.lexical, real: g.real };
+}
+
+function sendNotTrusted(res, directory) {
+  return res.status(403).json(notTrustedBody(null, { directory }));
+}
+
+function isRunningChatProcess(p) {
+  if (!p) return false;
+  if (p.turnRunning === true) return true;
+  return !p.finishedAt && !p.idle && p.exitCode === null;
+}
+
+async function hasActiveProcessInWorktree(wtPath) {
+  const procs = getActiveChatProcesses();
+  for (const p of procs) {
+    if (!isRunningChatProcess(p) || !p.cwd) continue;
+    if (await isSameOrSubWorktreePath(p.cwd, wtPath)) return true;
+  }
+  if (await isWorktreePathInActiveRun(wtPath)) return true;
+  return false;
+}
+
+async function closeIdlePersistentProcessesInWorktree(wtPath) {
+  const procs = getActiveChatProcesses();
+  for (const p of procs) {
+    if (!p || !p.idle || !p.cwd || !p.sessionId) continue;
+    try {
+      if (await isSameOrSubWorktreePath(p.cwd, wtPath)) {
+        closePersistentForSession(p.sessionId);
+      }
+    } catch { /* 忽略清理闲置保活进程异常 */ }
+  }
+}
+
+function mapCreateError(err) {
+  const reason = err?.reason;
+  if (err?.code === 'INVALID_WORKTREE_NAME' || reason === 'invalid_name') {
+    return { status: 400, code: 'INVALID_WORKTREE_NAME', error: err.message || '工作树名称不合法' };
+  }
+  if (reason === 'not_git_repo') {
+    return { status: 400, code: 'NOT_GIT_REPO', error: '当前目录不是 Git 仓库' };
+  }
+  if (reason === 'no_head') {
+    return { status: 400, code: 'NO_GIT_HEAD', error: '当前 Git 仓库尚无任何提交记录，请先创建首次提交' };
+  }
+  if (reason === 'invalid_base') {
+    return { status: 400, code: 'INVALID_BASE_REF', error: err.message || '基线分支或提交引用格式非法' };
+  }
+  if (reason === 'base_not_found') {
+    return { status: 400, code: 'BASE_REF_NOT_FOUND', error: err.message || '未找到指定的基线分支或提交' };
+  }
+  if (reason === 'target_exists' || err?.code === 'AUTO_WORKTREE_ALREADY_EXISTS') {
+    return { status: 409, code: 'WORKTREE_ALREADY_EXISTS', error: err.message || '目标工作树目录已存在' };
+  }
+  if (reason === 'branch_in_use' || err?.code === 'WORKTREE_BRANCH_IN_USE') {
+    return { status: 409, code: 'WORKTREE_BRANCH_IN_USE', error: err.message || '目标分支已被另一工作树检出' };
+  }
+  return {
+    status: err?.status || 500,
+    code: err?.code || 'WORKTREE_CREATE_FAILED',
+    error: err?.message || '创建工作树失败',
+  };
+}
+
+/** 校验 query/body 里的 path 是本仓 `git worktree list` 登记的树。 */
 async function requireWorktree(req, res, { needTrust = false } = {}) {
   const src = req.method === 'GET' ? req.query : (req.body || {});
   const cwd = await safe(String(src.cwd || ''));
   const wtPath = await safe(String(src.path || ''));
-  // r249a:写操作(提交、合并)与只读的提交列表、脏文件清单在任何 git 调用之前判定工作区信任(工作树与主仓同一个根),
-  // 未信任回 403(接口文件 3.1 节的返回体)、不跑 git
+  let pre = null;
   if (needTrust) {
-    const deny = await workspaceTrustGate(cwd);
-    if (deny) { res.status(deny.status).json(deny.body); return null; }
+    pre = await resolveWorktreeTrustPrecheck(cwd);
+    if (!pre.isGitRepo) {
+      res.status(400).json({ code: 'NOT_GIT_REPO', error: '当前目录不是 Git 仓库' });
+      return null;
+    }
+    if (!pre.trusted) {
+      sendNotTrusted(res, cwd);
+      return null;
+    }
   }
-  const root = await findGitRoot(cwd);
-  if (!root) { res.status(400).json({ error: 'not inside a git repo' }); return null; }
-  const out = await gitIn(root, ['worktree', 'list', '--porcelain'], { timeout: 10000 });
-  const target = normPath(wtPath);
-  const listed = out.stdout.split('\n')
-    .some((l) => l.startsWith('worktree ') && normPath(l.slice(9)) === target);
-  if (!listed) { res.status(400).json({ error: 'path is not a worktree of this repo' }); return null; }
-  return { root, wtPath };
+  const root = pre?.candidateRoot || await findGitRoot(cwd);
+  if (!root) { res.status(400).json({ code: 'NOT_GIT_REPO', error: 'not inside a git repo' }); return null; }
+  const trees = await listWorktrees(root, { timeoutMs: 10000 });
+  const canonTarget = await canonicalizePathWithMissingTail(wtPath);
+  let hit = null;
+  for (const t of trees) {
+    const canonT = await canonicalizePathWithMissingTail(t.path);
+    if ((canonTarget && canonT && canonTarget === canonT) || await sameWorktreePath(t.path, wtPath)) {
+      hit = t;
+      break;
+    }
+  }
+  if (!hit) { res.status(400).json({ code: 'NOT_REPO_WORKTREE', error: 'path is not a worktree of this repo' }); return null; }
+  return { root, wtPath: hit.path };
 }
 
-/** POST /api/worktree  { cwd, name?, base? } → creates a sibling worktree
- *  base(可选):分支名或 commit,新建分支从它出发;缺省保持现状(当前 HEAD)。 */
+/** POST /api/worktree { cwd, name?, base? } → 创建受管独立 Worktree（统一纯 FS 前置信任、防套娃、严格命名校验） */
 router.post('/worktree', async (req, res) => {
   try {
-    const cwd = await safe(req.body?.cwd || '');
-    // r249a:工作区未信任 → 403,判定在任何 git 调用之前(worktree add 会检出文件,执行仓库配置里的过滤器)
-    { const deny = await workspaceTrustGate(cwd); if (deny) return res.status(deny.status).json(deny.body); }
-    const root = await findGitRoot(cwd);
-    if (!root) return res.status(400).json({ error: 'not inside a git repo' });
+    const cwdCheck = await checkWorktreeCwd(req.body?.cwd, { mustExist: true });
+    if (!cwdCheck.ok) {
+      return res.status(cwdCheck.status).json({ code: cwdCheck.code, error: cwdCheck.error });
+    }
+    const cwd = cwdCheck.lexical;
+
+    // 统一纯 FS 前置信任门禁（零未信任 git 派生）
+    const pre = await resolveWorktreeTrustPrecheck(cwd, { allowMissingLeaf: false });
+    if (pre.kind === 'not_git') {
+      return res.status(400).json({ code: 'NOT_GIT_REPO', error: '当前目录不是 Git 仓库' });
+    }
+    if (!pre.trusted || !pre.candidateRoot) {
+      return sendNotTrusted(res, cwd);
+    }
+
+    // 防套娃：linked_worktree 归拢至主仓 candidateRoot，在主仓旁受管容器建平级兄弟树
+    const mainRoot = pre.candidateRoot;
     const created = await createManagedWorktree({
-      cwd,
-      root,
+      cwd: mainRoot,
+      root: mainRoot,
       name: req.body?.name,
       base: req.body?.base ?? null,
+      strictName: true,
+      requireHead: true,
     });
-    res.json({
+    // 刚在已信任主仓旁建出的受管 Worktree 登记到内存托管映射表，供紧随其后的首条消息与状态查询无缝承接主仓信任
+    recordTrustedManagedWorktree(created.path, created.root);
+
+    return res.json({
       ok: true,
       path: created.path,
       branch: created.branch,
       root: created.root,
       reusedBranch: created.reusedBranch,
       base: created.base,
+      baseHead: created.baseHead,
       projectHash: created.projectHash,
     });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message });
+    const mapped = mapCreateError(err);
+    return res.status(mapped.status).json({ code: mapped.code, error: mapped.error });
+  }
+});
+
+/** GET /api/worktree/session-summary?cwd=<path> → 会话级 Worktree 状态与合并指引（纯只读、零未信任 git 派生） */
+router.get('/worktree/session-summary', async (req, res) => {
+  try {
+    const rawCwd = typeof req.query?.cwd === 'string' ? req.query.cwd : '';
+    const cwdCheck = await checkWorktreeCwd(rawCwd, { mustExist: false });
+    if (!cwdCheck.ok) {
+      return res.status(cwdCheck.status).json({ code: cwdCheck.code, error: cwdCheck.error });
+    }
+    const cwd = cwdCheck.lexical;
+
+    // 统一纯 FS 前置信任门禁（零未信任 git 派生）
+    const pre = await resolveWorktreeTrustPrecheck(cwd, { allowMissingLeaf: true });
+    if (pre.kind === 'not_git') {
+      return res.json({ ok: true, isGitRepo: false, isWorktree: false });
+    }
+    if (pre.kind === 'untrusted_abnormal') {
+      return res.json({
+        ok: true,
+        isGitRepo: true,
+        isWorktree: pre.isWorktree,
+        trusted: false,
+        isManaged: false,
+        prunable: false,
+        root: null,
+        worktreePath: pre.worktreeRoot || cwd,
+        branch: null,
+      });
+    }
+    if (!pre.trusted || !pre.candidateRoot) {
+      if (pre.kind === 'linked_worktree' || pre.kind === 'prunable_candidate') {
+        return res.json({
+          ok: true,
+          isGitRepo: true,
+          isWorktree: true,
+          trusted: false,
+          isManaged: false,
+          prunable: false,
+          root: null,
+          worktreePath: pre.worktreeRoot || cwd,
+          branch: null,
+        });
+      }
+      return res.json({
+        ok: true,
+        isGitRepo: true,
+        isWorktree: false,
+        trusted: false,
+        root: null,
+        branch: null,
+      });
+    }
+
+    const root = pre.candidateRoot;
+
+    // 主工作树或 Submodule / 非 Worktree 仓库
+    if (pre.kind === 'main_repo' || pre.kind === 'non_worktree_git') {
+      let branch = null;
+      try {
+        const sym = await gitIn(root, ['symbolic-ref', '--short', '-q', 'HEAD'], { timeout: 4000 });
+        branch = sym.stdout.trim() || null;
+      } catch {
+        branch = null;
+      }
+      return res.json({
+        ok: true,
+        isGitRepo: true,
+        isWorktree: false,
+        trusted: true,
+        root,
+        branch,
+      });
+    }
+
+    // 独立 Worktree 或 prunable 候选：查询主仓登记清单
+    const trees = await listWorktrees(root, { timeoutMs: 10000 });
+    const mainEntry = trees.find((t) => t.isMain) || null;
+    const mainBranch = mainEntry?.branch || null;
+
+    if (pre.kind === 'prunable_candidate') {
+      const canonTarget = await canonicalizePathWithMissingTail(cwd);
+      let hit = null;
+      for (const t of trees) {
+        if (t.isMain || !t.prunable) continue;
+        const canonT = await canonicalizePathWithMissingTail(t.path);
+        if (canonTarget && canonT && canonTarget === canonT) {
+          hit = t;
+          break;
+        }
+      }
+      if (!hit) {
+        return res.json({ ok: true, isGitRepo: false, isWorktree: false });
+      }
+      const container = worktreeContainerFor(root);
+      const canonHit = await canonicalizePathWithMissingTail(hit.path);
+      const isManaged = Boolean(
+        canonHit
+        && normPath(dirname(canonHit)) === normPath(container)
+        && typeof hit.branch === 'string'
+        && hit.branch.startsWith('gui/'),
+      );
+      return res.json({
+        ok: true,
+        isGitRepo: true,
+        isWorktree: true,
+        trusted: true,
+        isManaged,
+        prunable: true,
+        root,
+        worktreePath: hit.path,
+        branch: hit.branch || null,
+        headSha: hit.head || null,
+        mainBranch,
+        mainDirtyCount: 0,
+        dirtyFileCount: 0,
+        dirtyFiles: [],
+        aheadCount: 0,
+        behindCount: 0,
+        hasActiveProcess: false,
+        mergeGuidance: buildMergeGuidance({ prunable: true }),
+      });
+    }
+
+    // 活跃 linked_worktree：用预检定位的 worktreeRoot 精确匹配 listWorktrees 条目（支持 cwd 在子目录内）
+    const matchKey = pre.worktreeRoot || cwd;
+    let hit = null;
+    for (const t of trees) {
+      if (t.isMain) continue;
+      if (await sameWorktreePath(t.path, matchKey)) {
+        hit = t;
+        break;
+      }
+    }
+    if (!hit) {
+      let branch = null;
+      try {
+        const sym = await gitIn(root, ['symbolic-ref', '--short', '-q', 'HEAD'], { timeout: 4000 });
+        branch = sym.stdout.trim() || null;
+      } catch {}
+      return res.json({
+        ok: true,
+        isGitRepo: true,
+        isWorktree: false,
+        trusted: true,
+        root,
+        branch,
+      });
+    }
+
+    const branch = hit.branch || null;
+    const isManaged = Boolean(
+      pre.inManagedContainer
+      && pre.bidirectionalVerified
+      && typeof branch === 'string'
+      && branch.startsWith('gui/'),
+    );
+
+    const [wtDirtyRaw, mainDirtyRaw, hasActiveProcess] = await Promise.all([
+      dirtyFiles(hit.path, { timeoutMs: 10000 }).catch(() => []),
+      dirtyFiles(root, { timeoutMs: 10000 }).catch(() => []),
+      hasActiveProcessInWorktree(hit.path),
+    ]);
+
+    const wtDirtyFiltered = wtDirtyRaw.filter((f) => f && f.origin !== true);
+    const mainDirtyFiltered = mainDirtyRaw.filter((f) => f && f.origin !== true);
+    const dirtyFileCount = wtDirtyFiltered.length;
+    const dirtyFilesPreview = wtDirtyFiltered
+      .slice(0, MAX_DIRTY_FILES_PREVIEW)
+      .map((f) => ({ file: f.file, status: f.status }));
+    const mainDirtyCount = mainDirtyFiltered.length;
+
+    let aheadCount = null;
+    let behindCount = null;
+    if (branch && mainBranch) {
+      try {
+        const [aOut, bOut] = await Promise.all([
+          gitIn(hit.path, ['rev-list', '--count', `refs/heads/${mainBranch}..HEAD`], { timeout: 4000 }),
+          gitIn(hit.path, ['rev-list', '--count', `HEAD..refs/heads/${mainBranch}`], { timeout: 4000 }),
+        ]);
+        aheadCount = Number.parseInt(aOut.stdout.trim(), 10) || 0;
+        behindCount = Number.parseInt(bOut.stdout.trim(), 10) || 0;
+      } catch {
+        aheadCount = 0;
+        behindCount = 0;
+      }
+    }
+
+    const mergeGuidance = buildMergeGuidance({
+      prunable: false,
+      hasActiveProcess,
+      root,
+      worktreePath: hit.path,
+      branch,
+      mainBranch,
+      mainDirtyCount,
+      dirtyFileCount,
+      aheadCount,
+      behindCount,
+    });
+
+    return res.json({
+      ok: true,
+      isGitRepo: true,
+      isWorktree: true,
+      trusted: true,
+      isManaged,
+      prunable: false,
+      root,
+      worktreePath: hit.path,
+      branch,
+      headSha: hit.head || null,
+      mainBranch,
+      mainDirtyCount,
+      dirtyFileCount,
+      dirtyFiles: dirtyFilesPreview,
+      aheadCount,
+      behindCount,
+      hasActiveProcess,
+      mergeGuidance,
+    });
+  } catch (err) {
+    return res.status(err?.status || 500).json({
+      code: err?.code || 'WORKTREE_SUMMARY_ERROR',
+      error: err?.message || '读取工作树状态失败',
+    });
   }
 });
 
@@ -218,7 +731,7 @@ router.post('/worktree/merge', async (req, res) => {
     const ctx = await requireWorktree(req, res, { needTrust: true });
     if (!ctx) return;
     const { root, wtPath } = ctx;
-    if (normPath(wtPath) === normPath(root)) {
+    if (await sameWorktreePath(wtPath, root)) {
       return res.status(400).json({ error: '不能对主工作树自身执行合并' });
     }
     const result = await mergeWorktreeIntoMain(root, wtPath);
@@ -245,26 +758,96 @@ router.post('/worktree/reveal', async (req, res) => {
   }
 });
 
-/** DELETE /api/worktree  { cwd, path, force?, deleteBranch? } */
+/** DELETE /api/worktree { cwd, path, force?, deleteBranch? } → 安全清理 Worktree */
 router.delete('/worktree', async (req, res) => {
   try {
-    const cwd = await safe(req.body?.cwd || '');
-    const wtPath = await safe(req.body?.path || '');
-    // r249a:工作区未信任 → 403,判定在任何 git 调用之前(删树、删分支是写操作)
-    { const deny = await workspaceTrustGate(cwd); if (deny) return res.status(deny.status).json(deny.body); }
-    const root = await findGitRoot(cwd);
-    if (!root) return res.status(400).json({ error: 'not inside a git repo' });
-    if (normPath(wtPath) === normPath(root)) return res.status(400).json({ error: 'refusing to remove main worktree' });
+    const cwdCheck = await checkWorktreeCwd(req.body?.cwd, { mustExist: true });
+    if (!cwdCheck.ok) {
+      return res.status(cwdCheck.status).json({ code: cwdCheck.code, error: cwdCheck.error });
+    }
+    const pathCheck = await checkWorktreeDeletePath(req.body?.path);
+    if (!pathCheck.ok) {
+      return res.status(pathCheck.status).json({ code: pathCheck.code, error: pathCheck.error });
+    }
+    const cwd = cwdCheck.lexical;
+    const rawTargetPath = pathCheck.lexical;
+
+    // 统一纯 FS 前置信任门禁（零未信任 git 派生）
+    const pre = await resolveWorktreeTrustPrecheck(cwd, { allowMissingLeaf: false });
+    if (pre.kind === 'not_git') {
+      return res.status(400).json({ code: 'NOT_GIT_REPO', error: '当前目录不是 Git 仓库' });
+    }
+    if (!pre.trusted || !pre.candidateRoot) {
+      return sendNotTrusted(res, cwd);
+    }
+
+    const root = pre.candidateRoot;
+    const trees = await listWorktrees(root, { timeoutMs: 10000 });
+    const mainEntry = trees.find((t) => t.isMain) || null;
+    const mainBranch = mainEntry?.branch || null;
+
+    // 请求 path 与 listed.path 双方经 canonicalizePathWithMissingTail 规范化匹配，后续全程仅使用受控 listed.path
+    const canonReqPath = await canonicalizePathWithMissingTail(rawTargetPath);
+    let listed = null;
+    for (const t of trees) {
+      const canonListed = await canonicalizePathWithMissingTail(t.path);
+      if (canonReqPath && canonListed && canonReqPath === canonListed) {
+        listed = t;
+        break;
+      }
+    }
+    if (!listed) {
+      return res.status(400).json({ code: 'NOT_REPO_WORKTREE', error: '目标路径不在当前仓库已登记的工作树列表中' });
+    }
+    if (listed.isMain) {
+      return res.status(400).json({ code: 'CANNOT_REMOVE_MAIN', error: '禁止清理主工作树目录' });
+    }
+
+    // 活跃进程与自动化占用拦截（按目录边界覆子目录，防误伤兄弟目录）
+    if (!listed.prunable) {
+      const inUse = await hasActiveProcessInWorktree(listed.path);
+      if (inUse) {
+        return res.status(409).json({
+          code: 'WORKTREE_IN_USE',
+          error: '该工作树（或其子目录）仍有活跃会话或自动化任务正在运行，请先停止后再清理',
+        });
+      }
+    }
+
+    // 脏树拦截（force !== true）
+    const force = req.body?.force === true;
+    if (!listed.prunable && !force) {
+      const rawDirty = await dirtyFiles(listed.path, { timeoutMs: 10000 });
+      const dirtyCount = rawDirty.filter((f) => f && f.origin !== true).length;
+      if (dirtyCount > 0) {
+        return res.status(409).json({
+          code: 'WORKTREE_DIRTY',
+          dirtyFileCount: dirtyCount,
+          error: `该工作树存在 ${dirtyCount} 个未提交改动，确认丢弃后方可强制清理`,
+        });
+      }
+    }
+
+    // 释放该目录上可能存在的已闲置保活子进程句柄（非运行态），防止 Windows 句柄占用
+    if (!listed.prunable) {
+      await closeIdlePersistentProcessesInWorktree(listed.path);
+    }
+
     const out = await removeManagedWorktree({
-      cwd,
+      cwd: root,
       root,
-      wtPath,
-      force: req.body?.force === true,
+      wtPath: listed.path,
+      listedEntry: listed,
+      mainBranch,
+      force,
       deleteBranch: req.body?.deleteBranch === true,
     });
-    res.json(out);
+    return res.json(out);
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message });
+    return res.status(err?.status || 500).json({
+      code: err?.code || 'WORKTREE_DELETE_FAILED',
+      error: err?.message || '清理工作树失败',
+    });
   }
 });
 

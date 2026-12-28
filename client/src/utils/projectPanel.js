@@ -3,7 +3,7 @@
 
 // worktree 判据与分屏跟随兜底(App.jsx)同款:GUI 建的树在 <repo>-worktrees/ 下,
 // CLI agent 自动建的在 <repo>/.claude/worktrees/ 下。
-export const WORKTREE_PATH_RE = /-worktrees[\\/]|[\\/]\.claude[\\/]worktrees[\\/]/;
+export const WORKTREE_PATH_RE = /-worktrees[\\/]|[\\/]\.claude[\\/]worktrees[\\/]/i;
 
 const activityTs = (p) => {
   const t = p?.lastActivity ? new Date(p.lastActivity).getTime() : NaN;
@@ -297,7 +297,7 @@ export function clampPaneIndex(i, paneCount) {
 // (调用方据此跳过 set,订阅零通知)。
 // r26-I9:字段清单补 customTitle/aiTitle —— 标题改了但其它字段全同时,旧清单判「行相等」
 // 复用旧对象身份,新标题永远渲染不出来(改标题不重渲)。
-const SESSION_ROW_FIELDS = ['sessionId', 'firstPrompt', 'archived', 'messageCount', 'model', 'lastActivity', 'projectPath', 'projectHash', 'customTitle', 'aiTitle', 'isAutomation'];
+const SESSION_ROW_FIELDS = ['sessionId', 'firstPrompt', 'archived', 'messageCount', 'model', 'lastActivity', 'projectPath', 'projectHash', 'customTitle', 'aiTitle', 'isAutomation', 'isWorktree', 'worktreeBranch'];
 
 export function sameSessionRow(a, b) {
   if (a === b) return true;

@@ -139,6 +139,8 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/ArtifactsPanel.jsx', what: '制品抽屉本地文件预览路径输入框(r330)', anchor: 'data-testid="artifacts-local-preview-input"', action: 'submitLocalPreviewInput()' },
   { file: 'client/src/components/OnboardingWizard.jsx', what: '首启向导步骤 2 API Key 输入框(r327)', anchor: 'data-testid="onboarding-api-key-input"', action: 'handleSaveProvider()' },
   { file: 'client/src/components/OnboardingWizard.jsx', what: '首启向导步骤 2 模型名输入框(r327)', anchor: 'data-testid="onboarding-model-input"', action: 'handleSaveProvider()' },
+  { file: 'client/src/App.jsx', what: '新建会话首页可选 Worktree 名称输入框(r333)', anchor: 'data-testid="home-worktree-name-input"', action: 'submit()' },
+  { file: 'client/src/components/WorktreeSessionPopover.jsx', what: 'Worktree 顶栏收尾弹层本地提交说明输入框(r333)', anchor: 'data-testid="wt-session-commit-input"', action: 'submitCommit()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

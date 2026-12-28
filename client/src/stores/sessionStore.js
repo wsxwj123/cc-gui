@@ -1646,6 +1646,10 @@ export const useStore = create((set, get) => ({
     if (text) set({ attachmentRecoveryNotice: { id: Date.now(), text } });
   },
   dismissAttachmentRecoveryNotice: () => set({ attachmentRecoveryNotice: null }),
+  // r333: 跨页面 Worktree 操作提醒（如 HomeState 复用本地已有分支后页面切换卸载，提醒仍持续可见）
+  worktreeNotice: null,
+  showWorktreeNotice: (text) => set({ worktreeNotice: text ? { id: Date.now(), text: String(text) } : null }),
+  dismissWorktreeNotice: () => set({ worktreeNotice: null }),
 
   // splitMode = 派生自 `paneCount > 1`,导出给按 `if (splitMode)` 分支的调用方(App.jsx 多处)。
   // 取同一个 INITIAL_PANE_COUNT:原来这里重读一次存储且不夹上界,存了 8 就成了
