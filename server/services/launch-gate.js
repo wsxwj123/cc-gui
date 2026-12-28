@@ -9,6 +9,7 @@
 //   本次运行未判定为已信任时,放行的子命令在关掉部分克隆按需取对象的环境里跑(见 gitIn)。
 // tests/unit/check-r249a-launch-gate-scan.mjs 扫描绕过这两个入口的直接调用。
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -16,6 +17,7 @@ import { promisify } from 'node:util';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
 import { isTrustedSync, isWorkspaceTrusted, notTrustedBody, noLazyFetchEnv } from './workspace-trust.js';
 import { ownEmptyDir } from '../utils/own-empty-dir.js';
+import { stripWin32LongPrefix, realpathNative } from '../utils/safe-path.js';
 
 const execFileP = promisify(execFile);
 
@@ -154,4 +156,50 @@ export async function gitGlobalConfigGet(key, { env = process.env, timeoutMs = 5
     if (e?.code === 1) return null;
     throw e;
   }
+}
+
+/**
+ * 构造空目录初始化专用的隔离环境变量：
+ * - 关掉部分克隆按需取对象（noLazyFetchEnv）；
+ * - 按大小写不敏感剔除所有异写旧键（如 Windows 下的 `git_ceiling_directories`）；
+ * - Windows 下剥离 `\\?\` 长路径前缀后将 `GIT_CEILING_DIRECTORIES` 钉在父目录，截断上层仓库查找。
+ */
+export function buildGitInitEmptyDirEnv(realDir, { env = process.env, platform = process.platform } = {}) {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const cleanReal = platform === 'win32' ? stripWin32LongPrefix(realDir) : realDir;
+  const base = noLazyFetchEnv(env);
+  const childEnv = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (k.toUpperCase() !== 'GIT_CEILING_DIRECTORIES') childEnv[k] = v;
+  }
+  childEnv.GIT_CEILING_DIRECTORIES = pathApi.dirname(cleanReal);
+  return childEnv;
+}
+
+/**
+ * r329c: 仅针对本次新建的全新空目录执行 `git init` 的受控异步专用出口。
+ * 强校验：目标必须存在、非符号链接、是目录、严格为空目录且非文件系统根；
+ * Windows 下剥离 `\\?\` 长路径前缀，子进程使用 noLazyFetchEnv 与清洗后的 GIT_CEILING_DIRECTORIES，
+ * 并经参数数组 `['-C', real, 'init']` 执行。
+ */
+export async function gitInitNewEmptyDir(dir, { timeout = 8000, env = process.env, platform = process.platform } = {}) {
+  if (typeof dir !== 'string' || !dir.trim()) {
+    throw Object.assign(new Error('目标路径无效'), { code: 'EINVAL' });
+  }
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const lst = await fsp.lstat(dir);
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    throw Object.assign(new Error('目标路径不是普通目录'), { code: 'ENOTDIR' });
+  }
+  const entries = await fsp.readdir(dir);
+  if (entries.length !== 0) {
+    throw Object.assign(new Error('目标目录非空，拒绝通过空目录专用通道初始化'), { code: 'ENOTEMPTY' });
+  }
+  const rawReal = await realpathNative(dir);
+  const real = platform === 'win32' ? stripWin32LongPrefix(rawReal) : rawReal;
+  if (pathApi.parse(real).root === real) {
+    throw Object.assign(new Error('禁止在文件系统根目录初始化仓库'), { code: 'EPERM' });
+  }
+  const childEnv = buildGitInitEmptyDirEnv(real, { env, platform });
+  return execFileP('git', ['-C', real, 'init'], { timeout, windowsHide: true, env: childEnv });
 }

@@ -276,7 +276,7 @@ import { resolveNativeWindowTheme, createNativeThemeSyncer } from './utils/nativ
 import { OFFICIAL_LOGIN_HINT, notifyOauthMissing } from './utils/officialAuth.js';
 import { lastUserIndex, locateRiskAnchor, RISK_CONTINUE_PROMPT } from './utils/contentRisk.js';
 import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback, readOwnEffort, sanitizeCustomModels } from './utils/effortCaps.js';
-import { stripWorkspaceTrailingSlash, normalizeWorkspacePathForCompare } from './utils/projectPanel.js';
+import { stripWorkspaceTrailingSlash, normalizeWorkspacePathForCompare, parentDirectoryOfPath } from './utils/projectPanel.js';
 import { ProviderThinkingEditor } from './components/ProviderThinkingEditor.jsx';
 import { UnifiedSidebar } from './components/UnifiedSidebar.jsx';
 import WorktreeSessionPopover from './components/WorktreeSessionPopover.jsx';
@@ -1357,11 +1357,25 @@ function TopbarWorkspacePicker() {
       const data = await pickDirectory({ prompt: '选择工作区目录', startDir: lastStart || undefined });
       const picked = data?.path;
       if (!picked) return;
+      // 与 UnifiedSidebar.registerProjectPath 保持一致：先过工作区信任门禁，再探测目录决定是否询问初始化 Git
       if (!(await ensureWorkspaceTrusted(picked))) return;
+      let initGit = false;
+      try {
+        const pr = await fetch(`/api/projects/probe-dir?path=${encodeURIComponent(picked)}`, { cache: 'no-store' });
+        const pd = pr.ok ? await pr.json().catch(() => null) : null;
+        if (pd?.defaultInitGit === true) {
+          initGit = await confirmDialog(
+            '检测到所选文件夹为空目录，是否同时初始化 Git 仓库？',
+            { confirmText: '同时初始化', cancelText: '仅添加工作区' },
+          );
+        }
+      } catch {
+        initGit = false;
+      }
       const r = await fetch('/api/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ _addProject: picked }),
+        body: JSON.stringify({ _addProject: picked, _initGit: initGit }),
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) return;
@@ -1370,6 +1384,9 @@ function TopbarWorkspacePicker() {
       const fresh = useStore.getState().projects || [];
       const clean = d.addedPath || stripWorkspaceTrailingSlash(picked);
       const cleanNorm = normalizeWorkspacePathForCompare(clean);
+      try {
+        localStorage.setItem('cgui-picker-last-start', parentDirectoryOfPath(clean));
+      } catch {}
       const proj = (d.addedHash && fresh.find((p) => p.hash === d.addedHash))
         || fresh.find((p) => p?.path && normalizeWorkspacePathForCompare(p.path) === cleanNorm)
         || (d.addedHash ? { path: clean, hash: d.addedHash, sessionCount: 0, lastActivity: null } : null);
@@ -1379,6 +1396,17 @@ function TopbarWorkspacePicker() {
         if (proj.hash) {
           window.dispatchEvent(new CustomEvent('cgui:reveal-project', { detail: { hash: proj.hash } }));
         }
+      }
+      if (d.gitInitError) {
+        useStore.getState().pushCompletionToast({
+          sessionId: null,
+          projectHash: d.addedHash || null,
+          session: null,
+          title: '已添加工作区',
+          suffix: '提示',
+          summary: `初始化 Git 仓库失败（${d.gitInitError}），工作区已正常添加。`,
+          ts: Date.now(),
+        });
       }
     } catch {}
   };

@@ -799,3 +799,18 @@ export function normalizeWorkspacePathForCompare(rawPath) {
   if (/^\/+$/.test(unified)) return '/';
   return unified.replace(/\/+$/, '').toLowerCase();
 }
+
+/**
+ * 跨平台提取目录的父路径（用于记忆系统文件选择器起始目录）：
+ * - Windows `C:\proj` / `C:/proj/` → `C:\`（绝不退化为盘相对路径 `C:`）；
+ * - Windows `C:\` → `C:\`；POSIX `/a` / `/` → `/`；空串回退 `/`。
+ */
+export function parentDirectoryOfPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return '/';
+  const clean = stripWorkspaceTrailingSlash(rawPath.trim());
+  if (/^[a-zA-Z]:[/\\]$/.test(clean)) return `${clean.slice(0, 2)}\\`;
+  if (clean === '/') return '/';
+  const parent = clean.replace(/[/\\][^/\\]+$/, '');
+  if (/^[a-zA-Z]:$/.test(parent)) return `${parent}\\`;
+  return parent || '/';
+}

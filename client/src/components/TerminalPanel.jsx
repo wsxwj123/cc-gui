@@ -7,8 +7,16 @@ import { refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
 import {
   readTerminalTheme, subscribeTerminalTheme, TERMINAL_FONT_FAMILY, TERMINAL_FONT_SIZE,
 } from '../utils/terminalTheme.js';
-import { Plus, Server, X } from './Icon.jsx';
+import { ArrowDownToLine, Check, Plus, Server, X } from './Icon.jsx';
 import { usePanelScope } from './PanelScopeContext.jsx';
+import { useStore } from '../stores/sessionStore.js';
+import {
+  stripTerminalAnsi,
+  extractTerminalLines,
+  extractTerminalContext,
+  formatTerminalContextForPrompt,
+  resolveTerminalComposerTarget,
+} from '../utils/terminalContext.js';
 
 // 内置终端面板:node-pty(服务端)↔ xterm.js(本组件)的 WS 桥,帧协议见
 // server/routes/terminal.js(v3)。复用主 /ws 通道(term-* 前缀分流),本面板自己
@@ -77,9 +85,12 @@ function initialTabs() {
 }
 
 export function TerminalPanel() {
-  const { effectiveProject } = usePanelScope();
+  const { isLocked, lockedScope, effectiveProject, effectiveSession } = usePanelScope();
   const scopeCwdRef = useRef(effectiveProject?.path || '');
   scopeCwdRef.current = effectiveProject?.path || '';
+  const scopeStateRef = useRef({ isLocked, lockedScope, effectiveSession });
+  scopeStateRef.current = { isLocked, lockedScope, effectiveSession };
+  const activeSessionKey = effectiveSession?.sessionId || effectiveSession?.draftId || '';
   const stageRef = useRef(null);
   const hostRefs = useRef(new Map());   // tabId -> 挂载 div(每 tab 常驻 DOM,滚回不丢)
   const termsRef = useRef(new Map());   // tabId -> { term, fit }
@@ -116,6 +127,10 @@ export function TerminalPanel() {
   const [error, setError] = useState('');
   const [sshHosts, setSshHosts] = useState([]);
   const [sshMenuOpen, setSshMenuOpen] = useState(false);
+  const [injectedFlash, setInjectedFlash] = useState(false);
+  const [injectNotice, setInjectNotice] = useState('');
+  const injectFlashTimerRef = useRef(null);
+  const injectNoticeTimerRef = useRef(null);
 
   const goState = useCallback((s) => { stateRef.current = s; setState(s); }, []);
   const goActive = useCallback((id) => { activeIdRef.current = id; setActiveId(id); }, []);
@@ -285,6 +300,7 @@ export function TerminalPanel() {
           setTabs((prev) => prev.map((t) => {
             if (t.id !== m.id) return t;
             const next = t.exited ? { ...t, exited: false, exitCode: undefined } : { ...t };
+            if (typeof m.cwd === 'string' && m.cwd.trim()) next.cwd = m.cwd.trim();
             if (m.kind === 'ssh') {
               next.kind = 'ssh';
               next.sshHostId = m.sshHostId || next.sshHostId;
@@ -356,6 +372,111 @@ export function TerminalPanel() {
       })();
     }
   }, [send, teardownConnections, goState]);
+
+  const clearInjectFeedback = useCallback(() => {
+    if (injectFlashTimerRef.current) {
+      clearTimeout(injectFlashTimerRef.current);
+      injectFlashTimerRef.current = null;
+    }
+    if (injectNoticeTimerRef.current) {
+      clearTimeout(injectNoticeTimerRef.current);
+      injectNoticeTimerRef.current = null;
+    }
+    setInjectedFlash(false);
+    setInjectNotice('');
+  }, []);
+
+  // 切换终端标签或活动会话时清理残留的注入提示/闪现态
+  useEffect(() => {
+    clearInjectFeedback();
+  }, [activeId, activeSessionKey, clearInjectFeedback]);
+
+  const showInjectNotice = useCallback((msg) => {
+    setInjectNotice(msg);
+    if (injectNoticeTimerRef.current) clearTimeout(injectNoticeTimerRef.current);
+    injectNoticeTimerRef.current = setTimeout(() => {
+      injectNoticeTimerRef.current = null;
+      if (mountedRef.current) setInjectNotice('');
+    }, 3000);
+  }, []);
+
+  const handleInjectContext = useCallback(() => {
+    const activeTabId = activeIdRef.current;
+    const entry = termsRef.current.get(activeTabId);
+    const term = entry?.term;
+    if (!term) {
+      showInjectNotice('终端尚未就绪，请稍后再试');
+      return;
+    }
+
+    const selection = typeof term.getSelection === 'function' ? term.getSelection() : '';
+    const selectionTail = selection.length > 65536 ? selection.slice(-65536) : selection;
+    const hasSelection = stripTerminalAnsi(selectionTail).trim().length > 0;
+    // 选区非空时跳过全缓冲扫描，避免长 scrollback 无谓遍历
+    const lines = hasSelection ? [] : extractTerminalLines(term.buffer?.active);
+    const ctx = extractTerminalContext({ selection: hasSelection ? selection : '', lines });
+    if (!ctx.content) {
+      showInjectNotice('当前终端暂无可注入的输出');
+      return;
+    }
+
+    const storeState = useStore.getState();
+    const { isLocked: locked, lockedScope: lScope, effectiveSession: effSess } = scopeStateRef.current;
+    const route = resolveTerminalComposerTarget({
+      isLocked: locked,
+      lockedProjectHash: lScope?.projectHash || '',
+      lockedProjectPath: lScope?.projectPath || '',
+      effectiveSession: effSess,
+      paneSessions: storeState.paneSessions,
+      paneCount: storeState.paneCount,
+      activeTabIndex: storeState.activeTabIndex,
+      selectedSession: storeState.selectedSession,
+      selectedProject: storeState.selectedProject,
+      projectsCount: Array.isArray(storeState.projects) ? storeState.projects.length : null,
+    });
+    if (!route.matched || !route.targetKey) {
+      showInjectNotice(
+        route.reason === 'no-project'
+          ? '请先添加工作区并打开会话后再注入终端输出'
+          : '当前锁定项目的会话未在主区打开，请先打开该会话后再注入',
+      );
+      return;
+    }
+
+    const tabIdx = tabsRef.current.findIndex((t) => t.id === activeTabId);
+    const tabMeta = tabIdx >= 0 ? tabsRef.current[tabIdx] : null;
+    const tabLabel = tabMeta?.sshLabel || (tabIdx >= 0 ? `终端 ${tabIdx + 1}` : '终端');
+    const text = formatTerminalContextForPrompt({
+      content: ctx.content,
+      source: ctx.source,
+      tabLabel,
+      cwd: tabMeta?.kind === 'ssh' ? '' : (tabMeta?.cwd || scopeCwdRef.current || ''),
+    });
+    if (!text) {
+      showInjectNotice('当前终端暂无可注入的输出');
+      return;
+    }
+
+    setInjectNotice('');
+    if (injectNoticeTimerRef.current) {
+      clearTimeout(injectNoticeTimerRef.current);
+      injectNoticeTimerRef.current = null;
+    }
+    window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
+      detail: {
+        text,
+        append: true,
+        mode: 'append',
+        targetKey: route.targetKey,
+      },
+    }));
+    setInjectedFlash(true);
+    if (injectFlashTimerRef.current) clearTimeout(injectFlashTimerRef.current);
+    injectFlashTimerRef.current = setTimeout(() => {
+      injectFlashTimerRef.current = null;
+      if (mountedRef.current) setInjectedFlash(false);
+    }, 1500);
+  }, [showInjectNotice]);
 
   // ── 标签操作 ──
   const addTab = useCallback(() => {
@@ -470,6 +591,14 @@ export function TerminalPanel() {
     return () => {
       mountedRef.current = false;
       if (fitRaf) cancelAnimationFrame(fitRaf);
+      if (injectFlashTimerRef.current) {
+        clearTimeout(injectFlashTimerRef.current);
+        injectFlashTimerRef.current = null;
+      }
+      if (injectNoticeTimerRef.current) {
+        clearTimeout(injectNoticeTimerRef.current);
+        injectNoticeTimerRef.current = null;
+      }
       ro.disconnect();
       // 收起面板/卸载 = detach:只分离显示,shell 与缓冲保留(R01);显式 ✕ 才 close。
       // 凭据清单留在 sessionStorage,重新打开面板凭 token 重连续看。
@@ -546,6 +675,22 @@ export function TerminalPanel() {
           </div>
         )}
         <span className="flex-1" />
+        <button
+          type="button"
+          data-testid="terminal-inject-context-btn"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={handleInjectContext}
+          disabled={state === 'unavailable'}
+          title="将选中输出（无选区则取最近输出）脱敏后注入当前对话输入框"
+          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[0.75rem] font-body transition-colors shrink-0 disabled:opacity-40 ${
+            injectedFlash
+              ? 'border-accent/40 bg-accent-subtle text-accent'
+              : 'border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-warm'
+          }`}
+        >
+          {injectedFlash ? <Check size={12} /> : <ArrowDownToLine size={12} />}
+          <span>{injectedFlash ? '已注入' : '注入上下文'}</span>
+        </button>
         {state === 'live' && <span className="text-[0.75rem] text-green-600 font-body shrink-0">● {tabs.filter((t) => !t.exited).length} 运行</span>}
         {(state === 'ws-dead' || tabs.some((t) => t.exited)) && (
           <button onClick={connect} className="px-2 py-0.5 rounded border border-canvas-deep hover:bg-canvas-warm text-[0.75rem] font-body shrink-0">
@@ -571,6 +716,16 @@ export function TerminalPanel() {
           />
         ))}
       </div>
+      {/* 终端上下文注入提示（无可用会话/无输出时内联提示，绝不跨会话错填） */}
+      {state !== 'unavailable' && injectNotice && (
+        <div
+          role="status"
+          data-testid="terminal-inject-notice"
+          className="px-3 py-1.5 text-[0.75rem] text-amber-600 font-body border-t border-canvas-deep"
+        >
+          {injectNotice}
+        </div>
+      )}
       {/* 终端的可读错误(重启记录过期、被拒等):面板内联提示,不静默吞掉 */}
       {state !== 'unavailable' && error && (
         <div className="px-3 py-1.5 text-[0.75rem] text-amber-600 font-body border-t border-canvas-deep">{error}</div>
