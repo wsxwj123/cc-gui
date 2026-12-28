@@ -260,8 +260,10 @@ function consumeScriptToken(session, token) {
 
 /**
  * 构建注入的选区与 1A 评论桥接脚本（私有闭包双口令 + 捕获吞噬握手切入 MessageChannel）。
+ * 仅在宿主顶层窗口的直接隔离预览 iframe 中激活，通过 window.parent / window.top 身份比较隔离嵌套子帧，
+ * 避免跨源属性读取触发 WebKit/WKWebView C++ 层错误上报。
  */
-function buildPickerBridgeScript(session) {
+export function buildPickerBridgeScript(session) {
   const cfg = JSON.stringify({
     channel: PREVIEW_CHANNEL,
     parentOrigin: session.parentOrigin,
@@ -272,12 +274,7 @@ function buildPickerBridgeScript(session) {
   return `(function () {
   'use strict';
   try {
-    if (window.parent === window) return;
-    try {
-      if (window.frameElement !== null) return;
-    } catch (_crossOriginFrameErr) {
-      // 跨源父窗口下访问 frameElement 可能抛 SecurityError，说明本页正是顶层隔离预览 iframe
-    }
+    if (window.parent === window || window.parent !== window.top) return;
   } catch (_e) {
     return;
   }

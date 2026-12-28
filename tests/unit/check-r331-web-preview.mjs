@@ -36,6 +36,7 @@ import {
   removeRecentPreviewUrl,
   sanitizeRecentPreviewUrls,
 } from '../../client/src/utils/webPreviewStorage.js';
+import { buildPickerBridgeScript } from '../../server/services/web-preview-proxy.js';
 
 let pass = 0;
 let fail = 0;
@@ -367,6 +368,17 @@ check('8. webPreviewStorage 强校验：仅存合法回环 URL、去重、最多
   assert.equal(saved[0], 'http://localhost:5111/');
   removeRecentPreviewUrl('http://localhost:5111/', st, [6775]);
   assert.equal(readRecentPreviewUrls(st, [6775]).includes('http://localhost:5111/'), false);
+});
+
+check('9. 桥接脚本 WebKit/WKWebView 跨源零告警：严禁访问 window.frameElement，使用 window.parent !== window.top 隔离嵌套子帧', () => {
+  const src = buildPickerBridgeScript({
+    parentOrigin: 'http://127.0.0.1:6775',
+    pickerNonce: 'a'.repeat(64),
+    controlNonce: 'b'.repeat(64),
+  });
+  assert.equal(src.includes('window.frameElement'), false, '桥接脚本不得访问 window.frameElement（会触发 WebKit 跨源 pageerror）');
+  assert.equal(/\bframeElement\b/.test(src), false, '桥接脚本不得引用 frameElement');
+  assert.ok(src.includes('window.parent === window || window.parent !== window.top'), '桥接脚本须通过 window.parent / window.top 身份比较隔离嵌套子 iframe');
 });
 
 console.log(`\ncheck-r331-web-preview: ${pass} passed, ${fail} failed`);
