@@ -163,7 +163,13 @@ test('T21 [前端·权限规则页] 三栏实时校验与告警、MCP参数快�
     const expectedRule = 'mcp__demo__ping(repo:prod*)';
     await expect(page.getByText(expectedRule).first(), '构造器应实时预览拼接规则').toBeVisible();
 
-    const builderAddBtn = page.getByRole('button', { name: /添加.*规则|加入|添加/ }).filter({ hasText: /添加/ }).first();
+    const builderSection = page.locator('section, div, form')
+      .filter({ has: builderSelect })
+      .filter({ has: serverInput })
+      .filter({ hasText: expectedRule })
+      .filter({ has: page.getByRole('button', { name: /添加.*规则|加入/ }) })
+      .last();
+    const builderAddBtn = builderSection.getByRole('button', { name: /添加.*规则|加入/ }).first();
     await builderAddBtn.click();
 
     // 校验已展示徽章且落盘

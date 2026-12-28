@@ -287,8 +287,27 @@ if (argv[0] === 'doctor' && !argv.includes('--input-format')) {
       ? dcfg.stdout
       : 'Diagnostics\\n └ Currently running: npm-global (2.1.358)\\n └ Platform: darwin-arm64\\n └ Search: OK (bundled)\\n └ Auto-updates: enabled\\n\\nConnectivity\\n └ API (127.0.0.1): answered HTTP 200 in 1 ms\\n';
     const stderrText = typeof dcfg.stderr === 'string' ? dcfg.stderr : '';
-    if (stdoutText) process.stdout.write(stdoutText);
-    if (stderrText) process.stderr.write(stderrText);
+    const writeAndFlush = (stream, text) => {
+      if (!text) return Promise.resolve();
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        stream.on('error', finish);
+        try {
+          stream.write(text, finish);
+        } catch {
+          finish();
+        }
+      });
+    };
+    await Promise.all([
+      writeAndFlush(process.stdout, stdoutText),
+      writeAndFlush(process.stderr, stderrText),
+    ]);
     process.exit(Number.isInteger(dcfg.exitCode) ? dcfg.exitCode : 0);
   };
   void runDoctor();

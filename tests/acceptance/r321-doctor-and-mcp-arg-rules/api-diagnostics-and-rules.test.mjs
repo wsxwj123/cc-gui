@@ -1577,6 +1577,7 @@ test('T18 [运行时·ask参数规则与优先级] 覆盖自动执行与各模�
       cronExpr: '0 9 * * 1-5',
       timezone: 'Asia/Shanghai',
       permissionMode: 'bypassPermissions',
+      confirmBypass: true,
       enabled: false,
     });
     assert.equal(createTask.status, 201, createTask.text);
