@@ -572,8 +572,11 @@ function FontPicker() {
           <span className="flex-1 min-w-0 truncate text-[13px] text-ink" style={{ fontFamily: e.css }}>{e.name}</span>
           {selected && <Check size={14} className="text-accent shrink-0" />}
         </button>
-        <button type="button" onClick={(ev) => { ev.stopPropagation(); toggleFav(e.key); }}
-          className="shrink-0 p-0.5 text-ink-faint hover:text-amber-500" title={faved ? '取消收藏' : '收藏（置顶）'}>
+        <button type="button" onClick={() => toggleFav(e.key)}
+          className="shrink-0 p-0.5 text-ink-faint hover:text-amber-500"
+          title={faved ? '取消收藏' : '收藏（置顶）'}
+          aria-label={faved ? `取消收藏 ${e.name}` : `收藏 ${e.name}`}
+          aria-pressed={faved}>
           <Star size={14} className={faved ? 'fill-amber-400 text-amber-400' : ''} />
         </button>
       </div>
@@ -746,7 +749,7 @@ function ThemeToggle() {
 
   return (
     <div ref={wrapRef} className="relative">
-      <button onClick={() => setOpen((v) => !v)}
+      <button type="button" onClick={() => setOpen((v) => !v)}
         data-cgui="theme-btn"
         data-tour="theme-toggle"
         aria-haspopup="dialog"
@@ -2537,23 +2540,26 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
             <span
               data-cgui="session-active-dot"
               aria-hidden="true"
-              className={`w-1.5 h-1.5 rounded-full shrink-0 ${xsUnread > 0 ? '' : 'ml-auto'} transition-opacity ${menuOpen ? 'opacity-0' : 'md:group-hover:opacity-0'}`}
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${xsUnread > 0 ? '' : 'ml-auto'} transition-opacity ${menuOpen ? 'opacity-0' : 'md:group-hover:opacity-0 md:group-focus-within:opacity-0'}`}
               style={{ background: 'var(--cgui-brand)' }}
             />
           )}
         </div>
       )}
-      {/* r11-p3-3(dsh 式):5 图标横排撤销,行尾只留 ⋯ 触发钮(hover/菜单开时可见,
+      {/* r11-p3-3(dsh 式):5 图标横排撤销,行尾只留 ⋯ 触发钮(hover/键盘聚焦/菜单开时可见,
           触屏常显),全部操作收进 AnchoredPopover 菜单。菜单是 portal 自管外点/Esc 的
           既有组件;会话行不在任何自关弹层内,无 p2-2 型误关面(SkinManagerDialog 那类
           让位机制不需要)。删除项走既有 confirmDialog。 */}
       {!renaming && !selMode && (
-      <div data-cgui="session-actions" className={`absolute top-1.5 right-1 flex items-center transition-opacity ${menuOpen ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100'}`}>
+      <div data-cgui="session-actions" className={`absolute top-1.5 right-1 flex items-center transition-opacity ${menuOpen ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100'}`}>
         <button
+          type="button"
           ref={menuBtnRef}
           data-testid="session-actions-btn"
           onClick={(e) => { e.stopPropagation(); setMenuOpen((v) => !v); }}
-          className={`p-1 rounded-md ${isSelected ? 'md:bg-[var(--cgui-surface-elevated)]' : 'md:bg-canvas-warm'} hover:bg-canvas-deep/60 transition-colors ${menuOpen ? 'bg-canvas-deep/60' : ''}`}
+          aria-label="会话操作"
+          aria-expanded={menuOpen}
+          className={`p-1 rounded-md md:bg-canvas-warm hover:bg-canvas-deep/60 transition-colors ${menuOpen ? 'bg-canvas-deep/60' : ''}`}
           title="会话操作"
         >
           <MoreHorizontal size={14} className="text-ink-muted" />
@@ -3280,14 +3286,15 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
                 约 24px 宽,两个字竖排还盖在项目名上(用户实测截图)。图标按钮宽高固定,
                 字体调大也只是图标跟着大,永远不会挤出文字换行。 */}
             <button
+              type="button"
               data-testid="home-send"
               onClick={submit}
               disabled={!!attachmentBlockReason(attachments) || (!text.trim() && attachments.length === 0) || !project}
-              className="ml-auto btn-accent shrink-0 h-8 px-3.5 max-md:w-8 max-md:px-0 rounded-control text-[12px] font-medium inline-flex items-center justify-center gap-1.5 max-md:gap-0 disabled:opacity-40"
+              className="ml-auto btn-accent shrink-0 h-8 px-3.5 max-md:w-8 max-md:px-0 rounded-control text-[12px] font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5 max-md:gap-0"
               title="发送"
               aria-label="发送"
             >
-              <span className="cgui-action-label max-md:hidden">发送</span>
+              <span className="cgui-action-label max-md:hidden whitespace-nowrap">发送</span>
               <Send size={13} className="shrink-0" />
             </button>
           </div>

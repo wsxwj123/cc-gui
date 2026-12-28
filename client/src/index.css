@@ -2022,16 +2022,11 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   box-shadow: none;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
-:root[data-cgui-theme^="glass-classic"] .cgui-quick-tile {
-  border-radius: 10px;
-  -webkit-backdrop-filter: var(--backdrop-soft);
-  backdrop-filter: var(--backdrop-soft);
-}
-.cgui-quick-tile:hover {
-  background: var(--cgui-surface-elevated);
+.cgui-quick-tile:hover:not(.is-active) {
+  background: var(--cg-hover);
   color: var(--color-ink);
-  border-color: var(--cg-border-subtle);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  border-color: transparent;
+  box-shadow: none;
 }
 .cgui-quick-tile.is-active {
   background: var(--cgui-surface-elevated);
@@ -2046,14 +2041,27 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   border-color: transparent;
   box-shadow: none;
 }
-:root[data-theme="dark"] .cgui-quick-tile:hover,
-:root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile:hover,
+:root[data-theme="dark"] .cgui-quick-tile:hover:not(.is-active),
+:root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile:hover:not(.is-active) {
+  background: var(--cg-hover);
+  color: var(--color-ink);
+  border-color: transparent;
+  box-shadow: none;
+}
 :root[data-theme="dark"] .cgui-quick-tile.is-active,
 :root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile.is-active {
   background: var(--cgui-surface-elevated);
   color: var(--color-ink);
   border-color: rgba(255, 255, 255, 0.09);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+:root[data-cgui-theme^="glass-classic"] .cgui-quick-tile {
+  border-radius: 10px;
+  -webkit-backdrop-filter: var(--backdrop-soft);
+  backdrop-filter: var(--backdrop-soft);
+}
+:root[data-cgui-theme^="glass-classic"] .cgui-quick-tile.is-active {
+  background: var(--glass-thick-bg);
 }
 
 /* r276: 面板拖拽期间暂停过渡动画与 iframe 指针事件，保障 120fps 零卡顿跟手 */
@@ -2397,6 +2405,19 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item::before {
   display: none;
 }
+:root[data-cgui-theme^="glass-classic"] [data-cgui="session-active-dot"],
+:root[data-cgui-skin] [data-cgui="session-active-dot"] {
+  display: none;
+}
+@media (min-width: 768px) {
+  :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active + [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
+    background: var(--cgui-surface-elevated);
+  }
+  :root[data-cgui-theme^="glass-classic"] .sidebar-item.active + [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]),
+  :root[data-cgui-skin] .sidebar-item.active + [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
+    background: transparent;
+  }
+}
 
 /* ════════════════════════════════════════════════════════════════
    Chat composer
@@ -2731,6 +2752,10 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   background: var(--cg-hover-strong);
   color: var(--color-ink-faint);
   box-shadow: none;
+}
+:root[data-cgui-skin] [data-cgui="send-btn"]:disabled,
+:root[data-cgui-skin] [data-testid="home-send"]:disabled {
+  opacity: 0.45;
 }
 
 /* ── Phone app shell ─────────────────────────────────────────── */
@@ -3457,8 +3482,11 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   .cgui-perm-label, .cgui-effort-label { display: none; }
   .cgui-model-label { max-width: 72px; }
 }
-@container (max-width: 300px) {
-  .cgui-composer-tools .cgui-action-label { display: none; }
+@container (max-width: 360px) {
+  .cgui-composer-tools [data-cgui="send-btn"] .cgui-action-label,
+  .cgui-composer-tools [data-testid="home-send"] .cgui-action-label {
+    display: none;
+  }
   .cgui-composer-tools [data-cgui="send-btn"],
   .cgui-composer-tools [data-testid="home-send"] {
     width: 32px;
@@ -3466,6 +3494,9 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
     padding-right: 0;
     gap: 0;
   }
+}
+@container (max-width: 300px) {
+  .cgui-composer-tools .cgui-action-label { display: none; }
 }
 @container cgui-composer-shell (max-width: 280px) {
   .cgui-composer-tools { gap: 2px; }

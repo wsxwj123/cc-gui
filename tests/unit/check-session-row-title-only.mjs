@@ -55,7 +55,7 @@ import { sessionRowTooltip } from '../../client/src/utils/sessionTitle.js';
   assert.match(item, /setExpanded\(!expanded\)/, 't2: 子代理折叠三角保留');
   assert.match(item, /ChevronRight/, 't2: 折叠三角图标保留');
   assert.match(item, /<MoreHorizontal size=\{14\}/, 't2-p3-3: 行尾 ⋯ 触发钮(哨兵b锚)');
-  assert.match(item, /\(menuOpen \|\| isSelected\) \? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100'/, 't2-p3-3: hover/选中/菜单开可见,触屏常显');
+  assert.match(item, /menuOpen \? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100'/, 't2-p3-3: hover/键盘聚焦/菜单开可见,触屏常显');
   assert.match(item, /<AnchoredPopover anchorRef=\{menuBtnRef\} open=\{menuOpen\}/, 't2-p3-3: 菜单走既有 AnchoredPopover(glass-popover/portal 自管外点)');
   assert.match(item, /confirmDialog\('删除该会话的本地历史记录？操作不可恢复。', \{ danger: true/, 't2-p3-3: 删除走 confirmDialog(Tauri 红线)');
   assert.doesNotMatch(item, /<DeleteButton/, 't2-p3-3: 行内 morph 删除钮退役(菜单内确认)');

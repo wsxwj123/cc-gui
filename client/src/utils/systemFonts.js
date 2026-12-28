@@ -25,7 +25,7 @@ export const FONT_OPTIONS = [
   { id: 'newsreader', name: '衬线 (Newsreader)',       family: 'Newsreader',       css: "'Newsreader', 'Songti SC', 'Source Han Serif SC', 'STSong', 'SimSun', Georgia, serif" },
   { id: 'times',      name: 'Times New Roman',         family: 'Times New Roman',  css: "'Times New Roman', Times, serif" },
   { id: 'georgia',    name: 'Georgia',                 family: 'Georgia',          css: "Georgia, 'Times New Roman', serif" },
-  { id: 'sans',       name: '默认无衬线 (DM Sans)',    family: 'DM Sans',          css: "'DM Sans', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, system-ui, sans-serif" },
+  { id: 'sans',       name: '默认无衬线 (DM Sans)',    family: 'DM Sans',          css: "'DM Sans', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, system-ui, sans-serif" },
   { id: 'mono',       name: '等宽 (JetBrains Mono)',   family: 'JetBrains Mono',   css: "'JetBrains Mono', ui-monospace, monospace" },
 ];
 
