@@ -19,6 +19,7 @@ import {
 } from '../utils/agentView.js';
 import { modelRefusalText } from '../utils/modelFallback.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
+import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { advanceScrollTransaction, beginScrollTransaction, keyRequestsReading, shouldPauseAutoScroll } from '../utils/scroll.js';
 
 const EMPTY_BLOCKS = [];
@@ -515,7 +516,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
                 disabled={Boolean(followupBlockedReason) || sendingFollowup}
                 onChange={(e) => useStore.getState().setSubagentDraft(effParentSid, resolvedAgentId, e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing) {
+                  if (e.key === 'Enter' && !e.shiftKey && !isImeReactKeydown(e)) {
                     e.preventDefault();
                     void handleSendFollowup();
                   }

@@ -948,7 +948,7 @@ function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMs
           className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted border border-canvas-deep bg-canvas hover:bg-canvas-deep disabled:opacity-50"
           title="Esc"
         >拒绝</button>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           {!noAlways && (
             <button
               type="button"

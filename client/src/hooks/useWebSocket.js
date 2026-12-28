@@ -76,8 +76,12 @@ const inFlightResponds = new Map();
 //   见下)。
 // 服务端 15min TTL 与进程退出 dropPendingForSession 都会让重试命中
 // alreadyResolved 收敛,不存在永久重试。
-export async function respondPermission(id, body) {
-  if (inFlightResponds.has(id)) return false; // 同 id 并发提交只跑一个
+export async function respondPermission(id, body, { detailed = false } = {}) {
+  if (inFlightResponds.has(id)) {
+    return detailed
+      ? { ok: false, status: 409, body: { code: 'DENIAL_RESOLVING' }, error: '操作正在提交中，请稍候' }
+      : false; // 同 id 并发提交只跑一个
+  }
   const flight = { cancelled: false };
   inFlightResponds.set(id, flight);
   // 提交发起时卡片是否在 store 里:auto-allow/deny 分支从不入卡,对它们
@@ -90,16 +94,27 @@ export async function respondPermission(id, body) {
   const cardNonce = useStore.getState().pendingPermissions.find((p) => p.id === id)?.nonce;
   const headers = { 'Content-Type': 'application/json' };
   if (body?.nonce == null && cardNonce) headers['X-CGUI-Nonce'] = cardNonce;
+  else if (detailed && typeof body?.nonce === 'string' && body.nonce) headers['X-CGUI-Nonce'] = body.nonce;
   try {
     for (let attempt = 0; ; attempt++) {
-      if (flight.cancelled) return false;
+      if (flight.cancelled) return detailed ? { ok: false, status: 0, body: null, error: '操作已取消' } : false;
       try {
         const r = await fetch(`/api/permissions/respond/${id}`, {
           method: 'POST',
           headers,
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(8_000),
+          signal: AbortSignal.timeout(detailed ? 15_000 : 8_000),
         });
+        if (detailed) {
+          const data = await r.json().catch(() => ({}));
+          if (r.ok) return { ok: true, status: r.status, body: data };
+          if (r.status === 403) {
+            try { console.warn('[cgui-perm] respond 403(nonce 无效,终态):', id); } catch {}
+            if (hadCard) useStore.getState().removePendingPermission(id);
+            return { ok: false, status: 403, body: data, terminal: true, error: data?.error || '请求凭证已过期' };
+          }
+          return { ok: false, status: r.status, body: data, error: data?.error || `操作失败（HTTP ${r.status}）` };
+        }
         if (r.ok) return true; // 含 alreadyResolved —— 都算送达
         // r27-review1:403 = nonce 闸拒绝(r26-H1,终态)——nonce 与服务端 slot 逐字
         // 比对,不符重试再多次也不会变对(典型:手机缓存了 H1 之前的旧前端,根本没
@@ -120,7 +135,10 @@ export async function respondPermission(id, body) {
           try { console.warn('[cgui-perm] respond 409(需在界面上点卡片确认,终态不再重试,卡保留):', id); } catch {}
           return false;
         }
-      } catch { /* 半死连接/超时,落到重试 */ }
+      } catch {
+        if (detailed) return { ok: false, status: 0, body: null, error: '网络连接异常，请稍后重试' };
+        /* 半死连接/超时,落到重试 */
+      }
       // 1s/2s/4s/8s 封顶的递增间隔:连接刚抖一下时快速恢复,持续断开时不刷屏
       await new Promise((ok) => setTimeout(ok, Math.min(1_000 * 2 ** attempt, 8_000)));
       if (hadCard && !useStore.getState().pendingPermissions.some((p) => p.id === id)) {
@@ -139,40 +157,11 @@ export function cancelRespond(id) {
   if (f) f.cancelled = true;
 }
 
-// r316: 事后显式拦截操作卡（kind: 'auto_denial'）单次提交器。
+// r316: 事后显式拦截操作卡（kind: 'auto_denial'）单次提交器（经 respondPermission 单入口送达）。
 // 返回结构化结果 { ok, status, body, error } 供卡片直接读取 continuation 票据或就地展示
 // 409 SETTINGS_CORRUPTED / ALWAYS_ALLOW_SUPPRESSED / DENIAL_RESOLVING 错误，不后台静默无限重发。
 export async function respondPermissionDetailed(id, body) {
-  if (inFlightResponds.has(id)) {
-    return { ok: false, status: 409, body: { code: 'DENIAL_RESOLVING' }, error: '操作正在提交中，请稍候' };
-  }
-  const flight = { cancelled: false };
-  inFlightResponds.set(id, flight);
-  const hadCard = useStore.getState().pendingPermissions.some((p) => p.id === id);
-  const cardNonce = useStore.getState().pendingPermissions.find((p) => p.id === id)?.nonce;
-  const headers = { 'Content-Type': 'application/json' };
-  if (body?.nonce == null && cardNonce) headers['X-CGUI-Nonce'] = cardNonce;
-  else if (typeof body?.nonce === 'string' && body.nonce) headers['X-CGUI-Nonce'] = body.nonce;
-  try {
-    const r = await fetch(`/api/permissions/respond/${id}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15_000),
-    });
-    const data = await r.json().catch(() => ({}));
-    if (r.ok) return { ok: true, status: r.status, body: data };
-    if (r.status === 403) {
-      try { console.warn('[cgui-perm] respond 403(nonce 无效,终态):', id); } catch {}
-      if (hadCard) useStore.getState().removePendingPermission(id);
-      return { ok: false, status: 403, body: data, terminal: true, error: data?.error || '请求凭证已过期' };
-    }
-    return { ok: false, status: r.status, body: data, error: data?.error || `操作失败（HTTP ${r.status}）` };
-  } catch {
-    return { ok: false, status: 0, body: null, error: '网络连接异常，请稍后重试' };
-  } finally {
-    inFlightResponds.delete(id);
-  }
+  return respondPermission(id, body, { detailed: true });
 }
 
 // permission:request 的完整处理:危险命令强制弹红卡,白名单(用户显式授权)放行,其余弹卡。

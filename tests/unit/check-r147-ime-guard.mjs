@@ -130,6 +130,8 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/SettingsPanel.jsx', what: '轻量快速模型 id(~:2576)', within: 'function SmallFastModelInput(', anchor: 'onBlur={commit}', action: 'blur()' },
   { file: 'client/src/App.jsx', what: '头像 URL / emoji(~:11120)', anchor: 'placeholder="图片 URL(https)或 emoji"', action: 'applyAvatarInput()' },
   { file: 'client/src/components/PermissionPrompt.jsx', what: '计划修改意见(⌘/Ctrl+Enter,~:217)', anchor: 'placeholder="告诉 Claude 该如何修改这份计划...（⌘/Ctrl+Enter 提交）"', action: 'submitRefine()' },
+  { file: 'client/src/components/SubagentView.jsx', what: '历史子代理追问输入框(r317)', anchor: 'placeholder="向该历史子代理继续追问（保留原对话上下文，Enter 发送 / Shift+Enter 换行）…"', action: 'handleSendFollowup()' },
+  { file: 'client/src/components/GitPluginInstallSection.jsx', what: 'Git 仓库插件直装 URL 输入框(r318)', anchor: 'data-testid="plugin-git-url-input"', action: 'handleInspectAndInstall()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

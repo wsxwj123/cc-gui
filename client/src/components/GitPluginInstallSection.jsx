@@ -6,7 +6,7 @@ import { useState, useRef, useEffect } from 'react';
 import { GitBranch, Download, RefreshCw, Check, AlertTriangle } from './Icon.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { formatPluginReloadNotice } from '../utils/builtinPlugins.js';
-import { isImeKeydown } from '../utils/imeGuard.js';
+import { isImeReactKeydown } from '../utils/imeGuard.js';
 
 function isNetworkDisconnectError(err) {
   if (!err) return false;
@@ -171,7 +171,7 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
             if (error) setError('');
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !isImeKeydown(e)) {
+            if (e.key === 'Enter' && !isImeReactKeydown(e)) {
               e.preventDefault();
               void handleInspectAndInstall();
             }
