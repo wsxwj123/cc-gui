@@ -6,8 +6,8 @@
 // ③T2 JS 静态校验器(validateT2Script——黑名单字样即拒载)。
 
 // ── token 白名单 ─────────────────────────────────────────────────
-// 原 31 token(INTERFACE §1.3)+ r11-⑧ 形状 token 11 个 = 42;
-// v1 实际接受 41:--glass-shadow 仍延 v2(盲审处置 #11,不复活)。
+// 原 31 token(INTERFACE §1.3)+ r11-⑧/r324 形状 token 12 个 = 43;
+// v1 实际接受 42:--glass-shadow 仍延 v2(盲审处置 #11,不复活)。
 // --glass-underlay 为内部合成机制 token,刻意不入白名单(皮肤不可写)。
 export const SKIN_TOKENS = [
   // 画布(4)
@@ -25,8 +25,8 @@ export const SKIN_TOKENS = [
   '--glass-shadow',
   // 圆角(5)
   '--radius-sm', '--radius-md', '--radius-lg', '--radius-xl', '--radius-2xl',
-  // ── r11-⑧ 形状 token(11) ──
-  '--radius-panel', '--radius-control',
+  // ── r11-⑧/r324 形状 token(12) ──
+  '--radius-panel', '--radius-control', '--radius-popover',
   '--shadow-panel', '--shadow-bevel', '--shadow-bar', '--shadow-capsule',
   '--shadow-popover', '--shadow-accent', '--shadow-accent-hover',
   '--backdrop-glass', '--backdrop-soft',

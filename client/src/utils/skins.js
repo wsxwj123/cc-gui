@@ -17,7 +17,7 @@ export const SKIN_TOKENS_CLIENT = [
   '--glass-specular', '--glass-shade', '--glass-edge', '--glass-edge-outer',
   '--glass-shadow',
   '--radius-sm', '--radius-md', '--radius-lg', '--radius-xl', '--radius-2xl',
-  '--radius-panel', '--radius-control',
+  '--radius-panel', '--radius-control', '--radius-popover',
   '--shadow-panel', '--shadow-bevel', '--shadow-bar', '--shadow-capsule',
   '--shadow-popover', '--shadow-accent', '--shadow-accent-hover',
   '--backdrop-glass', '--backdrop-soft',

@@ -39,7 +39,7 @@ check('1. src-tauri/src/lib.rs 仅在 macOS 下启用 TitleBarStyle::Overlay 与
   assert.match(rs, /\.min_inner_size\(900\.0,\s*600\.0\)/, '窗口最小尺寸 900x600 保持不变');
 });
 
-check('2. src-tauri/capabilities/window-badge.json 严格声明 5 条合法权限且保留 windows/remote.urls', () => {
+check('2. src-tauri/capabilities/window-badge.json 严格声明 6 条合法权限且保留 windows/remote.urls', () => {
   const cap = JSON.parse(read('src-tauri/capabilities/window-badge.json'));
   assert.deepEqual(cap.windows, ['main']);
   assert.equal(cap.remote?.urls?.length, 11);
@@ -52,8 +52,9 @@ check('2. src-tauri/capabilities/window-badge.json 严格声明 5 条合法权�
     'core:window:allow-start-dragging',
     'core:window:allow-internal-toggle-maximize',
     'core:window:allow-is-fullscreen',
+    'core:window:allow-set-theme',
   ];
-  assert.deepEqual([...cap.permissions].sort(), [...expectedPerms].sort(), '权限列表须严格为这 5 条合法权限');
+  assert.deepEqual([...cap.permissions].sort(), [...expectedPerms].sort(), '权限列表须严格为这 6 条合法权限');
   assert.ok(!cap.permissions.includes('core:window:allow-toggle-maximize'), '不得包含无效权限名 core:window:allow-toggle-maximize');
 });
 

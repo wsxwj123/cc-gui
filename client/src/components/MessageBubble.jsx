@@ -365,8 +365,10 @@ function RollbackMenu({ message, onAction }) {
       {/* Bigger hit area + permanently visible (50% opacity) so user can find &
           click it without first hover-locating a 1-character-wide icon. */}
       <button
+        type="button"
         onClick={toggle}
-        className="opacity-60 hover:opacity-100 transition-opacity p-1.5 hover:bg-canvas-deep rounded inline-flex items-center justify-center"
+        aria-expanded={open ? 'true' : 'false'}
+        className="transition-colors p-1.5 hover:bg-[var(--cg-hover)] rounded-control inline-flex items-center justify-center"
         title="回滚 / 重新编辑"
       >
         <RotateCcw size={14} className="text-ink-muted" />
@@ -536,7 +538,7 @@ function UsageDisplay({ message }) {
       data-cgui="usage-line"
       data-usage-scope="message"
       title={`缓存命中 ${cacheRead.toLocaleString()} · 缓存写入 ${cacheWrite.toLocaleString()}\n本轮累计读取 ${(input + cacheRead + cacheWrite).toLocaleString()}（= 输入 ${input.toLocaleString()} + 缓存命中 ${cacheRead.toLocaleString()} + 缓存写入 ${cacheWrite.toLocaleString()}；一轮里模型每次调用 API 都要重读整段上下文，累计读取量会大于单次上下文大小）\n整轮命中率 ${formatHitPctOrDash(turnHitPct, turnDenominator)}（= 整轮 cache_read /（普通 input + cache_read + cache_creation），整轮所有 API 调用累计加权；切模型或进程冷启的那一轮偏低属正常。分母 0 显示 —）${usageRateTitleSuffix}`}
-      className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-ink-faint mt-2 pt-2 border-t border-canvas-deep/50"
+      className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-ink-faint mt-1.5 pt-0.5 opacity-70 hover:opacity-100 transition-opacity"
     >
       <span>输入 {input.toLocaleString()}</span>
       <span>输出 {output.toLocaleString()}</span>
@@ -639,7 +641,7 @@ export function MessageBubble({ message, onRollback, onFork }) {
       // data-message-id:本产品唯一的非秘密消息身份(INTERFACE「可观察身份」)。历史卡、
       // 实时气泡、并入气泡都走这里,所以一处就全覆盖;带图消息的图片/灯箱也在同一个
       // 容器里,黑盒可用它按消息圈定图片序列。
-      <div data-cgui="message-user" data-testid="message-card" data-message-id={message.uuid || undefined} className="group px-6 py-4 animate-fade-up" style={{ animationDuration: '0.25s' }}>
+      <div data-cgui="message-user" data-testid="message-card" data-message-id={message.uuid || undefined} className="group/user-msg px-6 py-4 animate-fade-up" style={{ animationDuration: '0.25s' }}>
         <div className="max-w-[var(--content-max)] mx-auto flex flex-row-reverse gap-3">
           <div className="shrink-0 mt-0.5">
             <UserAvatar />
@@ -657,14 +659,16 @@ export function MessageBubble({ message, onRollback, onFork }) {
                   已并入
                 </span>
               )}
-              {onRollback && <RollbackMenu message={message} onAction={(a) => onRollback(message, a)} />}
-              {onFork && (
-                <button onClick={() => onFork(message.uuid)} title="从这条消息分叉出一条新线(只保留到此为止的上下文,丢弃其后对话,原会话不动)"
-                  className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors">
-                  <GitBranch size={11} /><span className="cgui-action-label hidden md:inline">分叉</span>
-                </button>
-              )}
-              <CopyButton text={message.text} />
+              <span className="cgui-user-actions inline-flex items-center gap-1">
+                {onRollback && <RollbackMenu message={message} onAction={(a) => onRollback(message, a)} />}
+                {onFork && (
+                  <button onClick={() => onFork(message.uuid)} title="从这条消息分叉出一条新线(只保留到此为止的上下文,丢弃其后对话,原会话不动)"
+                    className="flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[10px] text-ink-faint hover:text-accent hover:bg-[var(--cg-hover)] transition-colors">
+                    <GitBranch size={11} /><span className="cgui-action-label hidden md:inline">分叉</span>
+                  </button>
+                )}
+                <CopyButton text={message.text} />
+              </span>
               <span className="text-[11px] text-ink-faint font-mono">{formatTime(message.timestamp)}</span>
               <span className="text-[13px] font-medium text-ink font-body">你</span>
             </div>

@@ -548,10 +548,10 @@ fn percent_encode(s: &str) -> String {
 fn splash_url() -> String {
     let html = r##"<!doctype html><html><head><meta charset="utf-8"><title>cc-gui</title><style>
 html,body{height:100%;margin:0}
-body{display:flex;align-items:center;justify-content:center;background:#faf9f5;color:#3d3929;font:14px -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
-@media (prefers-color-scheme:dark){body{background:#262624;color:#c2c0b6}}
+body{display:flex;align-items:center;justify-content:center;background:#FAFAFB;color:#18181B;font:14px -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+@media (prefers-color-scheme:dark){body{background:#161619;color:#F4F4F6}.spin{border-top-color:#D96E48}}
 .box{text-align:center}
-.spin{width:28px;height:28px;margin:0 auto 14px;border:3px solid rgba(125,125,125,.25);border-top-color:#d97757;border-radius:50%;animation:r .9s linear infinite}
+.spin{width:28px;height:28px;margin:0 auto 14px;border:3px solid rgba(125,125,125,.25);border-top-color:#18181B;border-radius:50%;animation:r .9s linear infinite}
 @keyframes r{to{transform:rotate(360deg)}}
 </style></head><body><div data-tauri-drag-region style="position:fixed;inset:0 0 auto 0;height:38px"></div><div class="box"><div class="spin"></div><div id="st">正在启动后台服务…</div></div></body></html>"##;
     format!("data:text/html;charset=utf-8,{}", percent_encode(html))
@@ -1427,6 +1427,7 @@ pub fn run() {
             // HTML5 ondrop 永远收不到文件(用户报"输入框拖不进 PDF/图片")。关掉后
             // 交给前端 ChatInput 的 handleDrop(HTML5 drag-drop)处理。
             .disable_drag_drop_handler()
+            .background_color(tauri::window::Color(250, 250, 251, 255))
             .center();
             // r274/r275:macOS 原生窗口采用 Overlay 一体化顶栏 + 隐藏标题文字,
             // 消除独立系统标题栏与居中「cc-gui」字样,仅保留左上红黄绿灯悬浮于应用顶栏。
@@ -1435,6 +1436,10 @@ pub fn run() {
             let window_builder = window_builder
                 .title_bar_style(tauri::TitleBarStyle::Overlay)
                 .hidden_title(true);
+            // r324/P2-1: 独立语句对齐 macOS 交通灯到 44pt 顶栏视觉中线（不修改上方 Overlay 链以保持守卫锚点）
+            #[cfg(target_os = "macos")]
+            let window_builder = window_builder
+                .traffic_light_position(tauri::LogicalPosition::new(14.0, 30.0));
             // r29 自愈②(Windows):GPU 进程崩溃后自动重启(去掉 Chromium 的崩溃次数
             // 上限),见 WEBVIEW2_BROWSER_ARGS 注释。非 Windows 平台该方法是 no-op,
             // 这里用 cfg 只在 Windows 上接线并把所用参数落日志(取证可查)。
@@ -1469,6 +1474,12 @@ pub fn run() {
             let _ = window.restore_state(window_state_flags());
             sanitize_restored_window(&window);
             RESTORING_WINDOW_STATE.store(false, std::sync::atomic::Ordering::Relaxed);
+            // r324/P2-1: show() 前按当前系统外观对齐深色初始窗口底色（#161619），避免冷启动浅色闪屏
+            if let Ok(tauri::Theme::Dark) = window.theme() {
+                if let Err(e) = window.set_background_color(Some(tauri::window::Color(22, 22, 25, 255))) {
+                    log_startup(&format!("[tauri] set_background_color failed: {e}"));
+                }
+            }
             let _ = window.show();
             let _ = window.set_focus();
             log_startup("[tauri] window shown on splash page (state restored)");

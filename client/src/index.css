@@ -245,6 +245,7 @@
      @theme 命名空间(build 不报错但工具类不生成,已实测踩过)。 */
   --radius-panel: 8px;      /* 面板/卡片/弹层(rounded-xl/2xl 收敛点) */
   --radius-control: 6px;    /* 控件:按钮/输入框(btn-accent/btn-glass) */
+  --radius-popover: 12px;   /* 浮层下拉与桌面主输入区 */
 }
 
 /* 形状 token(续,r11-⑧):shadow / backdrop / underlay 刻意放在【@theme 之外】的
@@ -418,6 +419,7 @@
   --radius-2xl: 12px;
   --radius-panel: 12px;
   --radius-control: 10px;
+  --radius-popover: 12px;
   --shadow-panel:
     inset 0 1px 0 var(--glass-specular),
     inset 0 -1px 0 var(--glass-shade),
@@ -1815,9 +1817,10 @@ body {
    Below ~1100px it pins to 768px (the old fixed width → no change on laptops);
    past that it scales to a 1120px ceiling (long lines hurt readability). */
 html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
-/* r293: 单窗格用户自定义列宽仅作用于单窗格非移动/非子代理聊天容器，不污染多窗格、SubagentView 与移动端。 */
+/* r293/r324: 单窗格默认阅读列宽收敛至 720–820px（基于 --app-w 避 WKWebView zoom 双重除算），
+   保留用户手拖自定义 --cgui-single-pane-content-max 持久化，不污染多窗格、SubagentView 与移动端。 */
 [data-cgui-single-chat="1"] {
-  --content-max: var(--cgui-single-pane-content-max, clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px));
+  --content-max: var(--cgui-single-pane-content-max, clamp(720px, calc(var(--app-w, 100vw) * 0.68), 820px));
 }
 
 /* ── Scrollbars — barely there, glass-friendly ─────────────────
@@ -1914,7 +1917,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
      default light mode (#FFFFFF) and solid theme canvas/elevated surface elsewhere. */
   background: var(--cgui-surface-elevated, var(--color-canvas));
   border: var(--glass-border-w, 1px) solid var(--glass-edge);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-popover);
   box-shadow: var(--shadow-popover);
   transform: translateZ(0);
 }
@@ -1953,7 +1956,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   background: color-mix(in srgb, var(--cgui-rail-bg) var(--surface-alpha), transparent);
 }
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .glass-popover {
-  border-radius: 12px;
+  border-radius: var(--radius-popover);
   border-color: var(--color-canvas-deep);
   box-shadow: 0 16px 40px -10px rgba(0, 0, 0, 0.16), 0 0 0 1px rgba(0, 0, 0, 0.06);
 }
@@ -1967,7 +1970,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 :where(:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .cgui-home-composer {
   background: var(--cgui-surface-elevated);
   border: 1px solid var(--color-canvas-sunken);
-  border-radius: 14px;
+  border-radius: var(--radius-popover);
   box-shadow: 0 2px 10px -4px rgba(0, 0, 0, 0.07);
 }
 :where(:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .chat-composer,
@@ -1992,17 +1995,21 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   }
 }
 .cgui-quick-tile {
-  background: var(--cgui-surface-elevated);
+  background: transparent;
   color: var(--color-ink-soft);
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--color-ink) 8%, transparent);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  border-radius: var(--radius-panel);
+  border: 1px solid transparent;
+  box-shadow: none;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
+:root[data-cgui-theme^="glass-classic"] .cgui-quick-tile {
+  border-radius: 10px;
+}
 .cgui-quick-tile:hover {
+  background: var(--cg-hover);
   color: var(--color-ink);
-  border-color: color-mix(in srgb, var(--color-ink) 16%, transparent);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
+  border-color: color-mix(in srgb, var(--color-ink) 12%, transparent);
+  box-shadow: none;
 }
 .cgui-quick-tile.is-active {
   background: var(--color-accent);
@@ -2013,14 +2020,14 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 }
 :root[data-theme="dark"] .cgui-quick-tile,
 :root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile {
-  background: var(--cgui-surface-elevated);
-  border-color: color-mix(in srgb, var(--color-ink) 10%, transparent);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
 }
 :root[data-theme="dark"] .cgui-quick-tile:hover,
 :root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile:hover {
-  background: color-mix(in srgb, var(--color-ink) 6%, var(--cgui-surface-elevated));
-  border-color: color-mix(in srgb, var(--color-ink) 18%, transparent);
+  background: var(--cg-hover);
+  border-color: color-mix(in srgb, var(--color-ink) 16%, transparent);
 }
 :root[data-theme="dark"] .cgui-quick-tile.is-active,
 :root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile.is-active {
@@ -2058,6 +2065,11 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
    当自定义皮肤在窗口顶部注入独立标题栏并将 [data-cgui="topbar"] 推至第二行时，自动挂 data-cgui-topbar-displaced="1" 消除多余 78px 空白） */
 :root[data-cgui-mac-overlay="1"] [data-cgui="topbar"]:not([data-cgui-topbar-displaced="1"]) {
   padding-left: calc(78px / var(--ui-zoom, 1));
+}
+/* r324/P2-1: macOS 桌面壳一体化顶栏保持恒定 44pt 视觉高（底限 36px 避免大字号缩放裁切 28px 控件），原生全屏进出零高度跳变 */
+:root[data-cgui-mac-shell="1"] [data-cgui="topbar"]:not([data-cgui-topbar-displaced="1"]) {
+  height: max(36px, calc(44px / var(--ui-zoom, 1)));
+  min-height: max(36px, calc(44px / var(--ui-zoom, 1)));
 }
 
 /* r13-p2-17 / r275:右侧面板通栏(单线分隔统一由 .cgui-resizer 承担,无双边框) */
@@ -2355,13 +2367,50 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 /* ════════════════════════════════════════════════════════════════
    Chat composer
    ════════════════════════════════════════════════════════════════ */
-.chat-composer {
-  /* Bounded radius (overrides glass-capsule's 9999px, which is defined earlier
-   * so source order wins). 9999px turned a tall+narrow composer — split panes,
-   * multi-line text — into a giant circle. 26px keeps the pill look at single
-   * line height yet stays a rounded-rect when the box grows tall. */
-  border-radius: 1.625rem;
+.chat-composer,
+.cgui-home-composer {
+  /* r324: 桌面默认与浮层统一 12px (--radius-popover)，保留皮肤对 --radius-popover 覆写；
+     玻璃拟态(经典)在桌面下显式保留 1.625rem 胶囊圆角，移动端断点保留 22px。 */
+  border-radius: var(--radius-popover);
   transition: box-shadow 0.22s ease, border-color 0.22s ease;
+}
+@media (min-width: 768px) {
+  :root[data-cgui-theme^="glass-classic"] .chat-composer {
+    border-radius: 1.625rem;
+  }
+}
+
+/* r324/P1-1: 用户消息操作钮桌面精细指针静止隐藏且不拦截指针，悬停/聚焦/回滚菜单展开时显现；移动与触控大屏常驻 */
+.cgui-user-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (hover: hover) and (pointer: fine) and (min-width: 768px) {
+  .cgui-user-actions {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 150ms ease;
+  }
+  .group\/user-msg:hover .cgui-user-actions,
+  .group\/user-msg:focus-within .cgui-user-actions,
+  .cgui-user-actions:has([aria-expanded="true"]) {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+/* r324/P1-3: 设置面板主要分区轻分组卡片，取代密集 border-t 横分割线，兼容 280px 窄宽 */
+.settings-group-card {
+  border-radius: var(--radius-panel);
+  background: color-mix(in srgb, var(--color-canvas-warm) 60%, transparent);
+  padding: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 640px) {
+  .settings-group-card {
+    padding: 12px;
+  }
 }
 /* r275/r277: 承接 r274 @layer base :focus-visible（textarea 点击零黑框），
  * 外层容器提供克制柔和的暖陶 :focus-within 边框提亮（无生硬黑框与重型阴影）。 */
@@ -3393,16 +3442,20 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
     padding-left: 5px;
     padding-right: 5px;
   }
-  .cgui-composer-tools [data-cgui="attach-btn"],
-  .cgui-composer-tools [data-cgui="aside-btn"],
-  .cgui-composer-tools [data-testid="home-attachment-add"] {
-    width: 26px;
-    height: 26px;
-  }
   .cgui-composer-tools [data-testid="project-selector"] {
     padding-left: 6px;
     padding-right: 6px;
     gap: 3px;
+  }
+}
+@media (min-width: 768px) {
+  @container (max-width: 280px) {
+    .cgui-composer-tools [data-cgui="attach-btn"],
+    .cgui-composer-tools [data-cgui="aside-btn"],
+    .cgui-composer-tools [data-testid="home-attachment-add"] {
+      width: 26px;
+      height: 26px;
+    }
   }
 }
 @container cgui-composer-shell (max-width: 220px) {
@@ -3418,12 +3471,6 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
     padding-left: 4px;
     padding-right: 4px;
   }
-  .cgui-composer-tools [data-cgui="attach-btn"],
-  .cgui-composer-tools [data-cgui="aside-btn"],
-  .cgui-composer-tools [data-testid="home-attachment-add"] {
-    width: 26px;
-    height: 26px;
-  }
   .cgui-composer-tools [data-testid="project-selector"] {
     padding-left: 5px;
     padding-right: 5px;
@@ -3434,8 +3481,11 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 /* ═══ r158:工具卡统一骨架(ToolCardShell)═══
    只用 --cg-* 派生色与主题基础色;状态靠图标色与边:出错红边、已停止虚线边略淡。 */
 .tc-card {
-  border: 1px solid var(--cg-line); border-radius: 10px;
+  border: 1px solid var(--cg-line); border-radius: var(--radius-panel);
   background: var(--color-canvas); overflow: hidden; min-width: 0;
+}
+:root[data-cgui-theme^="glass-classic"] .tc-card {
+  border-radius: 10px;
 }
 .tc-card[data-status="err"] { border-color: color-mix(in srgb, var(--color-error) 38%, var(--cg-line)); }
 .tc-card[data-status="stopped"] { border-style: dashed; opacity: .86; }
@@ -3512,8 +3562,11 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 .tc-code {
   display: flex; flex-direction: column; overflow: hidden; margin: 0;
   min-width: 0; max-width: 100%;
-  background: var(--cg-code-bg); border: 1px solid var(--cg-line); border-radius: 11px;
+  background: var(--cg-code-bg); border: 1px solid var(--cg-line); border-radius: var(--radius-panel);
   color: var(--color-ink-soft);
+}
+:root[data-cgui-theme^="glass-classic"] .tc-code {
+  border-radius: 11px;
 }
 .tc-code.tc-code-folds { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
 .tc-code-bar {
@@ -3543,9 +3596,12 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 /* 折叠按钮:底部「展开剩余 N 行 ▾ / 收起」接在块下沿;展开后右上角另有「收起 ▴」(避开工具条) */
 .tc-code-more {
   display: block; width: 100%; padding: 6px; cursor: pointer;
-  border: 1px solid var(--cg-line); border-top: 0; border-radius: 0 0 11px 11px;
+  border: 1px solid var(--cg-line); border-top: 0; border-radius: 0 0 var(--radius-panel) var(--radius-panel);
   background: var(--cg-fill); color: var(--color-ink-muted);
   font: 12px/1.4 var(--font-ui); transition: color .15s, background-color .15s;
+}
+:root[data-cgui-theme^="glass-classic"] .tc-code-more {
+  border-radius: 0 0 11px 11px;
 }
 .tc-code-more:hover { background: var(--cg-fill-2); color: var(--color-ink); }
 .tc-code-up {

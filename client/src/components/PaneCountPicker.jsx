@@ -29,7 +29,7 @@ export function PaneCountPicker() {
         aria-haspopup="menu"
         aria-expanded={open}
         title={`分屏数量（当前 ${paneCount}，可选 1–6）`}
-        className={`h-7 px-2 py-1 rounded-md transition-colors flex items-center gap-1 text-[11px] font-body ${
+        className={`h-7 px-2 rounded-control transition-colors flex items-center gap-1 text-[11px] font-body ${
           paneCount > 1
             ? 'bg-accent-subtle text-accent font-medium'
             : 'text-ink-muted hover:text-ink cg-hover'
@@ -63,7 +63,7 @@ export function PaneCountPicker() {
                 data-testid={`pane-count-${n}`}
                 aria-pressed={active}
                 onClick={() => pick(n)}
-                className={`h-7 rounded-md text-[12px] font-mono tabular-nums transition-colors inline-flex items-center justify-center ${
+                className={`h-7 rounded-control text-[12px] font-mono tabular-nums transition-colors inline-flex items-center justify-center ${
                   active
                     ? 'bg-accent text-on-accent font-medium'
                     : 'hover:bg-canvas-warm text-ink'

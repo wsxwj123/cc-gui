@@ -46,7 +46,7 @@ const { SKIN_TOKENS, validateSkinVar } = await import('../../server/utils/skin-v
 
 // ① parity 矩阵:全量 token × 值形态,两侧判定逐字全等
 {
-  assert.equal(SKIN_TOKENS_CLIENT.length, 42, '① 夹具:白名单 42 token(哨兵锚)');
+  assert.equal(SKIN_TOKENS_CLIENT.length, 43, '① 夹具:白名单 43 token(哨兵锚)');
   const validFor = (t) => {
     if (t.startsWith('--color-') || t.startsWith('--glass-')) return '#aabbcc';
     if (t.startsWith('--radius-')) return '9px';
@@ -79,7 +79,7 @@ const { SKIN_TOKENS, validateSkinVar } = await import('../../server/utils/skin-v
       compared++;
     }
   }
-  assert.ok(compared >= 42 * 10, `① 矩阵规模(实际 ${compared})`);
+  assert.ok(compared >= 43 * 10, `① 矩阵规模(实际 ${compared})`);
 }
 
 // ② bootReplay 哨兵:篡改缓存的注入值被挡,合法值照常

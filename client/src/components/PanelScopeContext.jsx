@@ -324,11 +324,11 @@ export function RightPanelHeader({
   return (
     <div
       data-testid="right-panel-header"
-      className="flex items-center justify-between gap-2 px-2.5 py-1.5 border-b border-canvas-deep shrink-0 min-w-0 bg-canvas-warm/40"
+      className="flex items-center justify-between gap-2 px-2.5 py-1.5 border-b border-canvas-deep/45 shrink-0 min-w-0 bg-canvas-warm/50"
     >
       <div className="flex items-center gap-1.5 min-w-0 flex-1">
         <Icon size={14} className="text-accent shrink-0" />
-        <span className="text-xs font-medium text-ink font-body truncate shrink-0 max-w-[140px]">
+        <span className="text-xs font-medium text-ink font-body truncate shrink-0 max-w-[96px]">
           {meta?.shortLabel || meta?.label || panelId}
         </span>
 
@@ -337,10 +337,10 @@ export function RightPanelHeader({
           data-scope-kind={projectScoped ? 'project' : 'global'}
           data-scope-locked={isLocked && projectScoped ? '1' : '0'}
           title={scopeTitle}
-          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body min-w-0 max-w-[180px] truncate border ${
+          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[10.5px] font-body min-w-0 flex-1 max-w-[180px] truncate ${
             projectScoped && isLocked
-              ? 'bg-accent-subtle text-accent border-accent/25'
-              : 'bg-canvas-warm text-ink-muted border-canvas-deep/70'
+              ? 'bg-accent-subtle text-accent'
+              : 'bg-[var(--cg-hover)] text-ink-muted'
           }`}
         >
           {projectScoped ? (
@@ -372,7 +372,7 @@ export function RightPanelHeader({
             aria-pressed={isLocked}
             aria-label={isLocked ? '恢复跟随活动会话' : '锁定当前项目'}
             title={isLocked ? '已锁定当前项目（点击恢复跟随活动会话）' : '锁定当前项目（切换会话窗格时保持不变）'}
-            className={`w-7 h-7 rounded-md inline-flex items-center justify-center shrink-0 transition-colors disabled:opacity-40 ${
+            className={`w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 transition-colors disabled:opacity-40 ${
               isLocked
                 ? 'bg-accent-subtle text-accent hover:bg-accent/15'
                 : 'text-ink-muted hover:text-ink cg-hover'
@@ -390,7 +390,7 @@ export function RightPanelHeader({
             aria-pressed={isExpanded}
             aria-label={isExpanded ? '还原侧栏' : '扩大到主区'}
             title={isExpanded ? '还原侧栏' : '扩大到主区'}
-            className={`w-7 h-7 rounded-md inline-flex items-center justify-center shrink-0 transition-colors ${
+            className={`w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 transition-colors ${
               isExpanded
                 ? 'bg-accent-subtle text-accent hover:bg-accent/15'
                 : 'text-ink-muted hover:text-ink cg-hover'
@@ -406,7 +406,7 @@ export function RightPanelHeader({
           onClick={onClose}
           title="收起面板"
           aria-label="收起面板"
-          className="w-7 h-7 rounded-md inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover transition-colors"
+          className="w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover transition-colors"
         >
           <X size={14} />
         </button>

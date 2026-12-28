@@ -315,9 +315,9 @@ export function SettingsPanel() {
       {tab === 'general' && <GeneralTab settings={settings} />}
       {tab === 'session' && <SessionTab settings={settings} onSave={save} onEnvPatch={envPatch} saving={saving} />}
       {tab === 'env' && (
-        <div className="space-y-5">
+        <div className="space-y-3">
           <div id="set-env-check"><EnvCheckPanel asModal={false} /></div>
-          <div id="set-diagnostics" className="border-t border-canvas-deep pt-4">
+          <div id="set-diagnostics" className="settings-group-card">
             <DiagnosticsSection />
           </div>
         </div>
@@ -333,29 +333,28 @@ export function SettingsPanel() {
       )}
       {tab === 'network' && <div id="set-network"><NetworkTab /></div>}
       {tab === 'advanced' && (
-        <div className="space-y-5">
+        <div className="space-y-3">
           {/* 修正批#7:环境变量编辑器自原 Provider tab 迁入(该 tab 已删,provider 相关
               env 键切 provider 时由服务端写,这里是手动兜底编辑口)。
               用户要求置顶:原来排在 settings.json 全文编辑器和存储清理之后,要翻很久才够得着,
-              而它是本 tab 唯一的高频编辑项。分隔线(border-t)跟着首块的身份走 —— 谁在最上面
-              谁不带,否则顶部会多出一条悬空横线。 */}
+              而它是本 tab 唯一的高频编辑项。 */}
           <div>
             <EnvVarsSection settings={settings} onEnvPatch={envPatch} saving={saving} />
           </div>
-          <div id="set-json" className="border-t border-canvas-deep pt-4">
+          <div id="set-json" className="settings-group-card">
             <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-2">原始配置 settings.json</div>
             <JsonTab rawJson={rawJson} setRawJson={setRawJson} onSave={() => save()}
               onReset={() => { setRawJson(JSON.stringify(settings, null, 2)); setError(null); }}
               saving={saving} saved={saved} />
           </div>
-          <div id="set-storage" className="border-t border-canvas-deep pt-4">
+          <div id="set-storage" className="settings-group-card">
             <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-2">存储清理</div>
             <StorageTab />
           </div>
           {/* R44:进程管理自坞 rail 迁入(能力原样保留,只挪入口):直接内嵌同一个
               ProcessPanel 组件(不复制)。embedded 去掉它自带的 padding/滚动容器,
               由本 tab 的滚动条承担。Cmd/Ctrl+7 仍可单独把面板开到右侧。 */}
-          <div id="set-processes" className="border-t border-canvas-deep pt-4">
+          <div id="set-processes" className="settings-group-card">
             <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-2">进程管理 / 停止</div>
             <ProcessPanel embedded />
           </div>
@@ -890,8 +889,8 @@ function CheckpointsTab() {
 
   return (
     <div className="space-y-3">
-      <div className="text-[11px] text-ink-faint font-body leading-relaxed bg-canvas-warm border border-canvas-deep rounded-lg p-2.5">
-        <b>这是什么：</b>停用前每次发消息前存下的整目录快照，存在 <code className="font-mono">~/.claude/gui/checkpoints</code>（Windows 在 <code className="font-mono">%USERPROFILE%\.claude\gui\checkpoints</code>）。现在文件还原改用命令行自己的备份，不再新建这类快照，旧快照也不会自动删除。
+      <div className="text-[11px] text-ink-faint font-body leading-relaxed bg-canvas-warm border border-canvas-deep rounded-lg p-2.5 break-words">
+        <b>这是什么：</b>停用前每次发消息前存下的整目录快照，存在 <code className="font-mono break-all">~/.claude/gui/checkpoints</code>（Windows 在 <code className="font-mono break-all">%USERPROFILE%\.claude\gui\checkpoints</code>）。现在文件还原改用命令行自己的备份，不再新建这类快照，旧快照也不会自动删除。
         <br /><b>删了有什么影响：</b>只是没法再用它们恢复，<b>不影响当前对话、已有文件和命令行自己的备份</b>。
       </div>
 
@@ -938,12 +937,12 @@ function CheckpointsTab() {
         </div>
       )}
 
-      <div className="border-t border-canvas-deep pt-3 space-y-2.5">
+      <div className="border-t border-canvas-deep/35 pt-3 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
             <div className="text-xs font-medium text-ink font-body">已删会话遗留的命令行原生备份</div>
-            <div className="text-[11px] text-ink-faint font-body mt-0.5">
-              位于 <code className="font-mono">~/.claude/file-history</code>，仅列出对应会话已删除且当前未在使用的遗留目录。
+            <div className="text-[11px] text-ink-faint font-body mt-0.5 break-words">
+              位于 <code className="font-mono break-all">~/.claude/file-history</code>，仅列出对应会话已删除且当前未在使用的遗留目录。
             </div>
           </div>
           {nativeData.sessions.length > 0 && (
@@ -1422,7 +1421,7 @@ function CcUpdater() {
           {/* 检测够不到的安装位的手动出口:claude 明明装了却显示"未安装"时,在终端跑
               which claude(mac/linux)/ where claude(win)拿到路径填这里。GUI 绝不删 claude,
               显示未安装=解析没找到,不是被删。 */}
-          <div className="border-t border-amber-700/20 pt-2 mt-1 space-y-1.5">
+          <div className="border-t border-canvas-deep/35 pt-2.5 mt-1 space-y-1.5">
             <div className="text-[11px] text-ink-muted font-body">
               已经装了却检测不到?手动指定 claude 路径
               <span className="block text-[10px] text-ink-faint mt-0.5">
@@ -1555,7 +1554,7 @@ function CcUpdater() {
       {/* 使用哪个 Claude:原生版/npm 版两个按钮常驻(不论是否安装)。点击时先重扫一遍
           安装列表(覆盖"刚在终端装完回来点"的场景):该方式已装→直接切换;未装→确认后打开
           终端安装。下方仍列出检测到的全部安装(brew/多处并存时可精确钉选某一处)。 */}
-      <div ref={installListRef} className="border-t border-canvas-deep/60 pt-2 space-y-1.5">
+      <div ref={installListRef} className="border-t border-canvas-deep/35 pt-2.5 space-y-1.5">
         <div className="text-[11px] text-ink-muted font-body">
           使用哪个 Claude{Array.isArray(installs) && installs.length > 0 && (
             <span className="text-ink-faint">(检测到 {installs.length} 处安装)</span>
@@ -1938,7 +1937,7 @@ function FullDiskAccessCard() {
         </button>
       </div>
       {!granted && !checking && (
-        <div className="border-t border-[var(--cg-warn-border)] px-3 py-2.5 space-y-2 bg-[var(--cg-warn-bg)]">
+        <div className="border-t border-canvas-deep/35 px-3 py-2.5 space-y-2 bg-[var(--cg-warn-bg)]">
           <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-ink-muted font-body">
             <li>点下方按钮打开 系统设置 → 完全磁盘访问</li>
             <li>点 <span className="px-1 rounded bg-canvas-deep font-mono text-[10px]">+</span> 选 <span className="font-mono text-[10px]">/Applications/cc-gui.app</span></li>
@@ -1996,7 +1995,7 @@ function EnvEditor({ env, onEnvPatch, saving }) {
   };
 
   return (
-    <div className="border-t border-canvas-deep">
+    <div className="border-t border-canvas-deep/35">
       {Object.keys(draft).length === 0 && (
         <div className="px-3 py-2.5 text-[11px] text-ink-faint font-body">暂无环境变量,可在下方新增。</div>
       )}
@@ -2038,7 +2037,7 @@ function EnvEditor({ env, onEnvPatch, saving }) {
           </div>
         ))}
       </div>
-      <div className="px-3 py-2 flex items-center gap-2 border-t border-canvas-deep/60">
+      <div className="px-3 py-2 flex items-center gap-2 border-t border-canvas-deep/35">
         <input value={newKey} onChange={(e) => setNewKey(e.target.value.toUpperCase())}
           placeholder="新变量名" disabled={saving}
           className="w-[42%] text-[11px] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
@@ -2706,7 +2705,7 @@ function GeneralTab({ settings }) {
       <div id="set-media-lyrics"><MediaLyricsSection /></div>
       {/* 回滚点占用落在默认 tab(不是「高级 → 存储清理」):它是会吃几十 G 的空间问题,
           用户找它时不该先猜在哪个 tab;与 .bak 清理同形(见 StorageTab)。 */}
-      <div id="set-checkpoints" className="border-t border-canvas-deep pt-4">
+      <div id="set-checkpoints" className="settings-group-card">
         <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-2">回滚点占用</div>
         <CheckpointsTab />
       </div>
@@ -3508,7 +3507,7 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
               <span className="text-[10px] text-ink-faint font-body flex-1">{desc}</span>
               <span className="text-[10px] text-ink-faint font-mono">{lists[key].length}</span>
             </div>
-            <div className="border-t border-canvas-deep px-3 py-2 space-y-1.5">
+            <div className="border-t border-canvas-deep/35 px-3 py-2 space-y-1.5">
               {lists[key].map((rule, idx) => {
                 const isEditingRow = editing && editing.list === key && editing.idx === idx;
                 const badgeKind = classifyRuleForBadge(rule, key);
@@ -3757,7 +3756,7 @@ function HooksTab({ settings, onSave, saving, saved }) {
               <span className="text-[10px] text-ink-faint font-mono">{count}</span>
             </button>
             {isOpen && (
-              <div className="border-t border-canvas-deep px-3 py-2 space-y-1.5">
+              <div className="border-t border-canvas-deep/35 px-3 py-2 space-y-1.5">
                 {groups.map((g, gi) => (
                   (g.hooks || []).map((h, ci) => (
                     <div key={`${gi}-${ci}`} className="flex items-start gap-2 group">
@@ -3774,7 +3773,7 @@ function HooksTab({ settings, onSave, saving, saved }) {
                   ))
                 ))}
                 {adding === event ? (
-                  <div className="space-y-1.5 pt-1.5 border-t border-canvas-deep">
+                  <div className="space-y-1.5 pt-2 border-t border-canvas-deep/35">
                     <input value={newMatcher} onChange={(e) => setNewMatcher(e.target.value)}
                       placeholder="matcher (可选，如 Bash, '' 匹配全部)"
                       className="w-full bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono" />
