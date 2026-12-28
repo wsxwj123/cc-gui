@@ -255,6 +255,62 @@ export async function refetchPendingPermissions() {
   } catch { /* 网络暂不可用,下个心跳 tick 再对账 */ }
 }
 
+// r319: 维护当前活跃 WS 连接与最新聚焦会话列表（WS 未就绪或重连时自动补发）
+let activeWsForFocus = null;
+let latestFocusSessionIds = [];
+const latestPeersBySession = new Map();
+
+function clearSessionPeersCache() {
+  if (latestPeersBySession.size === 0) return;
+  const staleSids = [];
+  for (const [sid, peers] of latestPeersBySession.entries()) {
+    if (peers > 1) staleSids.push(sid);
+  }
+  latestPeersBySession.clear();
+  if (typeof window !== 'undefined') {
+    for (const sid of staleSids) {
+      try {
+        window.dispatchEvent(new CustomEvent('cgui:session-peers', {
+          detail: { sessionId: sid, peers: 1 },
+        }));
+      } catch {}
+    }
+  }
+}
+
+function normalizeFocusSessionIds(sessionIds) {
+  if (!Array.isArray(sessionIds)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const id of sessionIds) {
+    if (typeof id !== 'string') continue;
+    const trimmed = id.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+export function getSessionPeerCount(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return 1;
+  return latestPeersBySession.get(sessionId) || 1;
+}
+
+export function sendSessionFocus(sessionIds) {
+  latestFocusSessionIds = normalizeFocusSessionIds(sessionIds);
+  const keep = new Set(latestFocusSessionIds);
+  for (const sid of latestPeersBySession.keys()) {
+    if (!keep.has(sid)) latestPeersBySession.delete(sid);
+  }
+  if (activeWsForFocus && activeWsForFocus.readyState === 1) {
+    try {
+      activeWsForFocus.send(JSON.stringify({ type: 'session-focus', sessionIds: latestFocusSessionIds }));
+    } catch {}
+  }
+}
+
 export function useWebSocket() {
   const wsRef = useRef(null);
   const reconnectRef = useRef(null);
@@ -284,11 +340,18 @@ export function useWebSocket() {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        activeWsForFocus = ws;
         if (reconnectRef.current) {
           clearTimeout(reconnectRef.current);
           reconnectRef.current = null;
         }
         lastMsgRef.current = Date.now();
+        // r319: 首连与重连时自动补发当前打开的聚焦会话列表，恢复多宿主冲突计数
+        if (latestFocusSessionIds.length > 0) {
+          try {
+            ws.send(JSON.stringify({ type: 'session-focus', sessionIds: latestFocusSessionIds }));
+          } catch {}
+        }
         // r250:原生 Tauri 外壳宿主经原生命令取面板凭证(非 Tauri 立即返回空串,WS 帧路径保留在下方 switch)。
         void loadCuGrantTokenFromTauri();
         // 重连成功即补拉断线期间错过的权限卡(首连时列表通常为空,幂等无害)。
@@ -370,7 +433,23 @@ export function useWebSocket() {
                   localStorage.setItem('cgui-provider-fp', fp);
                 }
               } catch {}
-              window.dispatchEvent(new CustomEvent('cgui:provider-change'));
+              window.dispatchEvent(new CustomEvent('cgui:provider-change', {
+                detail: { providerFp: data.providerFp || null },
+              }));
+              break;
+            case 'session-peers':
+              // r319: 同一会话被多宿主/多窗口同时打开时的实时连接数通知（仅接收当前仍在聚焦列表中的会话，忽略迟到帧）
+              if (
+                typeof data.sessionId === 'string'
+                && Number.isFinite(Number(data.peers))
+                && latestFocusSessionIds.includes(data.sessionId)
+              ) {
+                const peers = Math.max(0, Number(data.peers));
+                latestPeersBySession.set(data.sessionId, peers);
+                window.dispatchEvent(new CustomEvent('cgui:session-peers', {
+                  detail: { sessionId: data.sessionId, peers },
+                }));
+              }
               break;
             case 'file-change':
               // When a .jsonl session log changes/appears under ~/.claude/projects/,
@@ -535,6 +614,10 @@ export function useWebSocket() {
       };
 
       ws.onclose = () => {
+        if (activeWsForFocus === ws) {
+          activeWsForFocus = null;
+          clearSessionPeersCache();
+        }
         if (cancelled) return;
         reconnectRef.current = setTimeout(connect, 3000);
       };
@@ -577,7 +660,14 @@ export function useWebSocket() {
         // 判官建议1:先摘掉老 socket 的 onclose 再重连 —— 否则切前台时老 socket 的
         // onclose 事件可能在 connect() 之后补触发、再排一个 3s 重连定时器;弱网下新
         // 连接握手 >3s 时定时器先响 → 双连接(重复广播/toast)。摘掉后彻底无竞态。
-        if (ws) { ws.onclose = null; try { ws.close(); } catch {} }
+        if (ws) {
+          if (activeWsForFocus === ws) {
+            activeWsForFocus = null;
+            clearSessionPeersCache();
+          }
+          ws.onclose = null;
+          try { ws.close(); } catch {}
+        }
         if (reconnectRef.current) { clearTimeout(reconnectRef.current); reconnectRef.current = null; }
         connect();
       } else if (ws.readyState === 1) {
@@ -596,6 +686,10 @@ export function useWebSocket() {
         reconnectRef.current = null;
       }
       if (wsRef.current) {
+        if (activeWsForFocus === wsRef.current) {
+          activeWsForFocus = null;
+          clearSessionPeersCache();
+        }
         wsRef.current.onclose = null; // prevent reconnect after unmount
         try { wsRef.current.close(); } catch {}
       }

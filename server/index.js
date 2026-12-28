@@ -6,7 +6,6 @@ import cors from 'cors';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { existsSync, readFileSync, mkdirSync, watch as fsWatch } from 'fs';
-import { createHash } from 'crypto';
 import sessionRoutes, { projectsRoot } from './routes/sessions.js';
 import sessionHistoryRoutes from './routes/session-history.js';
 import fileRewindRoutes from './routes/file-rewind.js';
@@ -79,7 +78,7 @@ import { getDefaultModel, getAvailableModels, setDefaultModel } from './services
 import { isConfigGuardError, sendConfigGuardError } from './utils/guarded-json.js';
 import { readdir } from 'fs/promises';
 import { homedir, networkInterfaces } from 'os';
-import { stripInheritedProviderEnv } from './utils/provider-env.js';
+import { stripInheritedProviderEnv, computeProviderFingerprint } from './utils/provider-env.js';
 import { SERVER_EPOCH } from './utils/server-epoch.js';
 
 // 宿主 env 隔离(必须是模块体的第一条语句):Claude Desktop / 一个 claude 会话起的 server
@@ -987,10 +986,111 @@ server.on('error', (err) => {
 });
 
 // Track connected clients（clients/broadcast 抽到 ./broadcast.js,避免 route 反向 import 本文件成环）
+// r319: 多宿主会话聚焦计数（内存态，随 ws close/error 清理，绝不跨连接泄漏）
+const SESSION_FOCUS_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const MAX_SESSION_FOCUS_IDS = 12;
+const MAX_SESSION_FOCUS_SCAN = 64;
+const wsFocusSessions = new Map(); // ws -> Set<string>
+const sessionFocusPeers = new Map(); // sessionId -> Set<ws>
+
+function normalizeSessionFocusIds(rawIds) {
+  const out = new Set();
+  if (!Array.isArray(rawIds)) return out;
+  const limit = Math.min(rawIds.length, MAX_SESSION_FOCUS_SCAN);
+  for (let i = 0; i < limit; i += 1) {
+    const item = rawIds[i];
+    if (typeof item !== 'string' || !SESSION_FOCUS_ID_RE.test(item)) continue;
+    out.add(item);
+    if (out.size >= MAX_SESSION_FOCUS_IDS) break;
+  }
+  return out;
+}
+
+function sendSessionPeersTo(peer, sessionId, count) {
+  if (!peer || peer.readyState !== 1) return;
+  try {
+    peer.send(JSON.stringify({ type: 'session-peers', sessionId, peers: count }));
+  } catch {}
+}
+
+function notifySessionPeers(sessionId) {
+  const peers = sessionFocusPeers.get(sessionId);
+  if (!peers || peers.size === 0) return;
+  const payload = JSON.stringify({ type: 'session-peers', sessionId, peers: peers.size });
+  for (const peer of peers) {
+    if (peer.readyState === 1) {
+      try { peer.send(payload); } catch {}
+    }
+  }
+}
+
+function updateWsSessionFocus(ws, rawIds) {
+  if (!ws || ws.readyState !== 1) return;
+  const prev = wsFocusSessions.get(ws) || new Set();
+  const next = normalizeSessionFocusIds(rawIds);
+  const affected = new Set([...prev, ...next]);
+  const prevCounts = new Map();
+  for (const sid of affected) {
+    prevCounts.set(sid, sessionFocusPeers.get(sid)?.size || 0);
+  }
+
+  for (const sid of prev) {
+    if (!next.has(sid)) {
+      const peers = sessionFocusPeers.get(sid);
+      if (peers) {
+        peers.delete(ws);
+        if (peers.size === 0) sessionFocusPeers.delete(sid);
+      }
+    }
+  }
+  for (const sid of next) {
+    let peers = sessionFocusPeers.get(sid);
+    if (!peers) {
+      peers = new Set();
+      sessionFocusPeers.set(sid, peers);
+    }
+    peers.add(ws);
+  }
+  if (next.size > 0) wsFocusSessions.set(ws, next);
+  else wsFocusSessions.delete(ws);
+
+  for (const sid of affected) {
+    const nextCount = sessionFocusPeers.get(sid)?.size || 0;
+    const prevCount = prevCounts.get(sid) || 0;
+    if (nextCount !== prevCount) {
+      notifySessionPeers(sid);
+    } else if (next.has(sid)) {
+      // peers 总数未变时不打扰其他连接，仅向主动上报的当前连接单发确认
+      sendSessionPeersTo(ws, sid, nextCount);
+    }
+  }
+}
+
+function clearWsSessionFocus(ws) {
+  const prev = wsFocusSessions.get(ws);
+  if (!prev || prev.size === 0) {
+    wsFocusSessions.delete(ws);
+    return;
+  }
+  wsFocusSessions.delete(ws);
+  for (const sid of prev) {
+    const peers = sessionFocusPeers.get(sid);
+    if (peers) {
+      peers.delete(ws);
+      if (peers.size === 0) sessionFocusPeers.delete(sid);
+      else notifySessionPeers(sid);
+    }
+  }
+}
+
 wss.on('connection', (ws) => {
   clients.add(ws);
-  ws.on('close', () => clients.delete(ws));
-  ws.on('error', () => clients.delete(ws));
+  const cleanupWs = () => {
+    clients.delete(ws);
+    clearWsSessionFocus(ws);
+  };
+  ws.on('close', cleanupWs);
+  ws.on('error', cleanupWs);
   // r154/r250:电脑操控授权的面板凭证。原生 Tauri 外壳宿主(CGUI_TAURI=1)下不再经 WebSocket 下发——
   // 页面由外壳通过原生命令 cu_grant_token() 读取 ~/.claude-gui/cu-runtime/panel-token 取得,普通浏览器
   // 页面(含模型自带浏览器工具打开的页面)收不到凭证。非 Tauri 宿主(开发/测试/旧验收自起后端)保持原样,
@@ -1017,6 +1117,13 @@ wss.on('connection', (ws) => {
     // 内置终端帧按类型分流到 terminal 桥(routes/terminal.js)
     if (typeof msg?.type === 'string' && msg.type.startsWith('term-')) {
       handleTerminalMessage(ws, msg);
+      return;
+    }
+    if (msg?.type === 'session-focus') {
+      const rawList = Array.isArray(msg.sessionIds)
+        ? msg.sessionIds
+        : (typeof msg.sessionId === 'string' ? [msg.sessionId] : []);
+      updateWsSessionFocus(ws, rawList);
       return;
     }
     if (msg?.type === 'ping' && ws.readyState === 1) ws.send('{"type":"pong"}');
@@ -1046,11 +1153,7 @@ let watcher = null;
 function broadcastProviderChange(filePath) {
   let providerFp = null;
   try {
-    const raw = JSON.parse(readFileSync(filePath, 'utf8'));
-    const env = raw?.env || {};
-    const base = String(env.ANTHROPIC_BASE_URL || 'official');
-    const cred = String(env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || '');
-    providerFp = base + '|' + createHash('sha256').update(cred).digest('hex').slice(0, 12);
+    providerFp = computeProviderFingerprint({ settingsPath: filePath });
   } catch {}
   broadcast({ type: 'provider-change', path: filePath, providerFp });
 }
