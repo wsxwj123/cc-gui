@@ -3,6 +3,14 @@ import { nextDockCode } from '../utils/artifactDock.js';
 import { mergeSyncedMap, syncableKey, pushLocalOnlyKeys, createInFlightCounter, shouldMarkMigrated } from '../utils/sessionSync.js';
 import { DEFAULT_READING_FONT, FONT_OPTIONS, readingFontCss, sanitizeReadingFontId } from '../utils/systemFonts.js';
 import { resolveLoadingStyle, readLoadingSpeed, normalizeLoadingSpeed } from '../utils/loadingPrefs.js';
+import {
+  FONT_SCALE_STORAGE_KEY,
+  FONT_SCALE_SCHEMA_KEY,
+  FONT_SCALE_SCHEMA_VERSION,
+  normalizeFontScaleInput,
+  resolveAndMigrateFontScale,
+  applyFontScaleToDocument,
+} from '../utils/fontScale.js';
 import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, stripSteerState, queueKeyFor, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields, isDelivered, firstDeliverableIndex, firstSteerableIndex, orderQueue, placeLocal, DELIVERY_UNCONFIRMED } from '../utils/steerQueue.js';
 import { newDeliveryUuid, deliveryUuids, requestDeliver, requestSteer, requestWithdraw, requestPromote, requestStatus, withdrawResultOf, decideAfterDeliver, decideAfterSteer, decideAfterPromote, decideAfterWithdraw, decideAfterStatus, decideRecheck, RECONCILE_RETRY_MS, RECONCILE_HOLD_LIMIT, RECONCILE_MAX_WAIT_MS, QUEUE_UUIDS_MAX } from '../utils/nativeQueue.js';
 import { isValidContextResponse, shouldReplaceContextCache } from '../utils/contextCache.js';
@@ -1798,14 +1806,10 @@ export const useStore = create((set, get) => ({
   // /respond is called OR `permission:resolved` arrives (e.g. CLI exited).
   pendingPermissions: [],
 
-  // 0.80 ~ 1.40, applied as `document.documentElement.style.zoom` on mount.
-  // Use zoom (not html font-size) so px-hardcoded Tailwind classes also scale.
+  // r325: 原生 1×（零 zoom）四档字号缩放，由 html.style.fontSize = 16 * scale 驱动。
   uiFontScale: (() => {
-    try {
-      const v = parseFloat(localStorage.getItem('cgui-ui-font-scale') || '');
-      if (Number.isFinite(v) && v >= 0.6 && v <= 2) return v;
-    } catch {}
-    return 1.2; // 默认"大"(用户偏好);仅当用户从未手动选过才生效
+    try { return resolveAndMigrateFontScale(typeof localStorage !== 'undefined' ? localStorage : null); }
+    catch { return 1; }
   })(),
 
   // "AI 思考中"加载动画样式(主题弹窗可选)。默认 random(随机,r159 起);r164 起升级后第一次打开
@@ -2934,16 +2938,13 @@ export const useStore = create((set, get) => ({
   },
 
   setUiFontScale: (v) => {
-    const n = Math.max(0.6, Math.min(2, Number(v) || 1));
+    const n = normalizeFontScaleInput(v);
     set({ uiFontScale: n });
-    try { localStorage.setItem('cgui-ui-font-scale', String(n)); } catch {}
     try {
-      document.documentElement.style.zoom = String(n);
-      // Mirror into a CSS var so the root container can size itself as
-      // calc(100dvh / var(--ui-zoom)) — otherwise zoom>1 makes the page taller
-      // than the viewport and the bottom composer scrolls off-screen.
-      document.documentElement.style.setProperty('--ui-zoom', String(n));
+      localStorage.setItem(FONT_SCALE_STORAGE_KEY, String(n));
+      localStorage.setItem(FONT_SCALE_SCHEMA_KEY, FONT_SCALE_SCHEMA_VERSION);
     } catch {}
+    applyFontScaleToDocument(n);
   },
   // Apply a (family, tone) pair: persists both, derives the variant id, and
   // syncs data-theme + data-cgui-theme on <html>. data-theme-system is handled

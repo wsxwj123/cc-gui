@@ -111,7 +111,7 @@ function StatusDotBadge({
       <span
         data-testid={panelId ? `panel-badge-${panelId}` : undefined}
         data-status={statusInfo.kind || 'attention'}
-        className={`${posClass} min-w-[14px] h-[14px] px-1 rounded-full bg-red-500 text-white text-[9px] font-semibold font-mono leading-none inline-flex items-center justify-center tabular-nums pointer-events-none select-none`}
+        className={`${posClass} min-w-[14px] h-[14px] px-1 rounded-full bg-red-500 text-white text-[0.6875rem] font-semibold font-mono leading-none inline-flex items-center justify-center tabular-nums pointer-events-none select-none`}
         title={statusInfo.title || ''}
       >
         {badgeText}
@@ -205,7 +205,7 @@ export function SidebarQuickPanelsExpanded({
       className="shrink-0 px-2.5 pt-2.5 pb-2.5 border-b border-canvas-deep/55"
     >
       <div className="flex items-center justify-between gap-2 mb-2">
-        <span className="text-[10.5px] font-medium tracking-wide text-ink-faint font-body select-none">
+        <span className="text-[0.75rem] font-medium tracking-wide text-ink-faint font-body select-none">
           快捷面板
         </span>
         <button
@@ -217,7 +217,7 @@ export function SidebarQuickPanelsExpanded({
           aria-haspopup="dialog"
           aria-expanded={moreOpen}
           title={hiddenStatus ? `更多功能面板（${hiddenStatus.title}）` : '查看与自定义更多功能面板'}
-          className={`relative h-7 px-1.5 rounded-control text-[11px] font-body inline-flex items-center gap-0.5 transition-colors shrink-0 ${
+          className={`relative h-7 px-1.5 rounded-control text-[0.75rem] font-body inline-flex items-center gap-0.5 transition-colors shrink-0 ${
             moreOpen
               ? 'bg-accent-subtle text-accent'
               : 'text-ink-muted hover:text-ink cg-hover'
@@ -232,7 +232,7 @@ export function SidebarQuickPanelsExpanded({
       {pinned.length === 0 ? (
         <div
           data-testid="quick-panels-empty"
-          className="px-2 py-2 rounded-md border border-dashed border-canvas-deep/80 text-[11px] text-ink-faint font-body text-center leading-snug"
+          className="px-2 py-2 rounded-md border border-dashed border-canvas-deep/80 text-[0.75rem] text-ink-faint font-body text-center leading-snug"
         >
           暂未固定，点“更多”固定常用面板
         </div>
@@ -259,7 +259,7 @@ export function SidebarQuickPanelsExpanded({
                 }`}
               >
                 <Icon size={15} className="shrink-0" />
-                <span className="text-[10.5px] leading-tight truncate max-w-full">{meta.shortLabel}</span>
+                <span className="text-[0.75rem] leading-tight truncate max-w-full">{meta.shortLabel}</span>
                 <StatusDotBadge
                   statusInfo={statusInfo}
                   panelId={id}
@@ -283,14 +283,14 @@ export function SidebarQuickPanelsExpanded({
         className="w-[228px] max-w-[calc(var(--app-w,100vw)-1.5rem)] rounded-panel border border-canvas-deep shadow-popover p-2.5 space-y-2 max-h-[calc(var(--app-h,100dvh)-6rem)] overflow-y-auto"
       >
         <div>
-          <div className="flex items-center justify-between text-[10.5px] text-ink-faint font-body mb-1.5">
+          <div className="flex items-center justify-between text-[0.75rem] text-ink-faint font-body mb-1.5">
             <span>已固定快捷面板</span>
             <span className="font-mono tabular-nums">
               {pinned.length}/{TOOL_PANEL_IDS.length}
             </span>
           </div>
           {pinned.length === 0 ? (
-            <div className="text-[11px] text-ink-faint font-body px-2 py-1.5 rounded-md bg-canvas-warm/60">
+            <div className="text-[0.75rem] text-ink-faint font-body px-2 py-1.5 rounded-md bg-canvas-warm/60">
               当前未固定任何项，点下方图钉可固定到快捷面板
             </div>
           ) : (
@@ -303,7 +303,7 @@ export function SidebarQuickPanelsExpanded({
                   <span
                     key={id}
                     data-testid={`pinned-chip-${id}`}
-                    className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-md bg-canvas-warm border border-canvas-deep/70 text-[11px] text-ink font-body"
+                    className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-md bg-canvas-warm border border-canvas-deep/70 text-[0.75rem] text-ink font-body"
                   >
                     <Icon size={11} className="text-ink-muted shrink-0" />
                     <span>{meta.shortLabel}</span>
@@ -325,13 +325,13 @@ export function SidebarQuickPanelsExpanded({
         </div>
 
         <div className="border-t border-canvas-deep/60 pt-2">
-          <div className="text-[10.5px] text-ink-faint font-body mb-1">
+          <div className="text-[0.75rem] text-ink-faint font-body mb-1">
             更多功能面板（共 {hiddenIds.length} 项）
           </div>
           {hiddenIds.length === 0 ? (
             <div
               data-testid="quick-panels-all-pinned"
-              className="text-[11px] text-ink-faint font-body px-2 py-1.5 rounded-md bg-canvas-warm/60 leading-snug"
+              className="text-[0.75rem] text-ink-faint font-body px-2 py-1.5 rounded-md bg-canvas-warm/60 leading-snug"
             >
               全部 {TOOL_PANEL_IDS.length} 项已固定，点上方 × 可取消固定
             </div>
@@ -367,12 +367,12 @@ export function SidebarQuickPanelsExpanded({
                         <StatusDotBadge statusInfo={statusInfo} dotOnly className="-top-0.5 -right-0.5" />
                       )}
                     </span>
-                    <span className="min-w-0 flex-1 truncate text-[12px]">{meta.shortLabel}</span>
+                    <span className="min-w-0 flex-1 truncate text-[0.8125rem]">{meta.shortLabel}</span>
                     {formatBadgeCount(statusInfo?.badgeCount) && (
                       <StatusDotBadge statusInfo={statusInfo} panelId={id} inlineBadge />
                     )}
                     {shortcut && (
-                      <span className="shrink-0 text-[10px] font-mono text-ink-faint">
+                      <span className="shrink-0 text-[0.75rem] font-mono text-ink-faint">
                         {shortcut}
                       </span>
                     )}
@@ -425,7 +425,7 @@ export function SidebarFooter({
         aria-pressed={active}
         aria-label="设置"
         title={`设置${settingsShortcut ? ` (${settingsShortcut})` : ''}`}
-        className={`relative h-7 px-2 rounded-control transition-colors inline-flex items-center gap-1.5 text-[11.5px] font-body shrink-0 ${
+        className={`relative h-7 px-2 rounded-control transition-colors inline-flex items-center gap-1.5 text-[0.75rem] font-body shrink-0 ${
           active
             ? 'bg-accent-subtle text-accent font-medium'
             : 'text-ink-muted hover:text-ink cg-hover'
@@ -448,7 +448,7 @@ export function SidebarFooter({
         ) : appVersion ? (
           <span
             data-testid="sidebar-version-placeholder"
-            className="text-[11px] font-mono text-ink-faint tabular-nums px-1.5 select-text truncate"
+            className="text-[0.75rem] font-mono text-ink-faint tabular-nums px-1.5 select-text truncate"
             title={`CC-GUI v${appVersion}`}
           >
             {appVersion}
@@ -501,7 +501,7 @@ export function SidebarCollapsedRail({
         aria-label={meta.shortLabel}
         aria-pressed={active}
         title={panelTooltip(id, isMac, statusInfo)}
-        className={`relative w-7 h-7 rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
+        className={`relative w-[28px] h-[28px] rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
           active
             ? 'bg-accent-subtle text-accent'
             : 'text-ink-muted hover:text-ink cg-hover'
@@ -512,7 +512,7 @@ export function SidebarCollapsedRail({
           statusInfo={statusInfo}
           panelId={id}
           className="top-0.5 right-0.5"
-          badgeClassName="-top-1 -right-1.5 !min-w-[13px] !h-[13px] !px-[3px] !text-[8.5px]"
+          badgeClassName="-top-1 -right-1.5 !min-w-[14px] !h-[14px] !px-[3px] !text-[0.6875rem]"
         />
       </button>
     );
@@ -547,7 +547,7 @@ export function SidebarCollapsedRail({
           aria-label="设置"
           aria-pressed={settingsActive}
           title={`设置${settingsShortcut ? ` (${settingsShortcut})` : ''}`}
-          className={`relative w-7 h-7 rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
+          className={`relative w-[28px] h-[28px] rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
             settingsActive
               ? 'bg-accent-subtle text-accent'
               : 'text-ink-muted hover:text-ink cg-hover'
@@ -570,7 +570,7 @@ export function SidebarCollapsedRail({
         ) : compactTail ? (
           <span
             data-testid="sidebar-version-placeholder"
-            className="w-7 h-5 inline-flex items-center justify-center text-[9.5px] font-mono text-ink-faint tabular-nums select-text"
+            className="w-[32px] h-[20px] inline-flex items-center justify-center text-[0.6875rem] font-mono text-ink-faint tabular-nums select-text"
             title={`CC-GUI v${appVersion}`}
           >
             {compactTail}

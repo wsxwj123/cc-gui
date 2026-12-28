@@ -44,7 +44,7 @@ function CollapsibleUserText({ text }) {
             = 绿底上一道白边。mask 不含任何颜色假设,所有主题/皮肤天然正确。 */}
         <div
           ref={ref}
-          className="text-[15px] font-reading leading-relaxed whitespace-pre-wrap text-ink overflow-hidden"
+          className="text-[0.875rem] font-reading leading-[1.65] whitespace-pre-wrap text-ink overflow-hidden"
           style={collapsed ? {
             maxHeight: COLLAPSED_MAX_PX,
             WebkitMaskImage: 'linear-gradient(to bottom, #000 calc(100% - 40px), transparent 100%)',
@@ -57,7 +57,7 @@ function CollapsibleUserText({ text }) {
       {overflowing && (
         <button
           onClick={() => setExpanded((v) => !v)}
-          className="mt-1 text-[12px] text-accent hover:underline font-body"
+          className="mt-1 text-[0.8125rem] text-accent hover:underline font-body"
         >
           {expanded ? '收起' : '展开全部'}
         </button>
@@ -89,7 +89,7 @@ function GenuiActionFold({ text, messageId = null }) {
             aria-expanded={open ? 'true' : 'false'}
             onClick={() => setOpen((v) => !v)}
             title="模型生成的界面上的一次操作，已以你的名义发出这条消息。点击查看原文"
-            className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-accent/12 text-accent text-[10px] font-body hover:bg-accent/20 transition-colors cursor-pointer max-w-full"
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-accent/12 text-accent text-[0.75rem] font-body hover:bg-accent/20 transition-colors cursor-pointer max-w-full"
           >
             <span className="shrink-0">界面操作</span>
             <span className="font-mono truncate">{action || '(数据块无法解析)'}</span>
@@ -97,7 +97,7 @@ function GenuiActionFold({ text, messageId = null }) {
           </button>
           {open && (
             <div data-testid="genui-action-message-body"
-              className="mt-1 p-3 rounded-lg bg-canvas-warm border border-canvas-deep text-[11px] text-ink-muted whitespace-pre-wrap break-all max-h-64 overflow-y-auto font-mono leading-relaxed text-left">
+              className="mt-1 p-3 rounded-lg bg-canvas-warm border border-canvas-deep text-[0.75rem] text-ink-muted whitespace-pre-wrap break-all max-h-64 overflow-y-auto font-mono leading-relaxed text-left">
               <Linkify text={text} />
             </div>
           )}
@@ -126,14 +126,14 @@ function SyntheticActionFold({ action, text, messageId = null }) {
             aria-expanded={open ? 'true' : 'false'}
             onClick={() => setOpen((v) => !v)}
             title="由系统代发的受控指令，点击查看完整原文"
-            className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-ink-muted text-[10.5px] font-body hover:text-ink hover:border-accent/40 transition-colors cursor-pointer max-w-full"
+            className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-ink-muted text-[0.75rem] font-body hover:text-ink hover:border-accent/40 transition-colors cursor-pointer max-w-full"
           >
             <span className="shrink-0 text-accent font-medium">{badge}</span>
-            {summary && <span className="truncate font-mono text-[10px] text-ink-faint">{summary}</span>}
+            {summary && <span className="truncate font-mono text-[0.75rem] text-ink-faint">{summary}</span>}
           </button>
           {open && (
             <div data-testid="synthetic-action-message-body"
-              className="mt-1 p-3 rounded-lg bg-canvas-warm border border-canvas-deep text-[11px] text-ink-muted whitespace-pre-wrap break-all max-h-64 overflow-y-auto font-mono leading-relaxed text-left">
+              className="mt-1 p-3 rounded-lg bg-canvas-warm border border-canvas-deep text-[0.75rem] text-ink-muted whitespace-pre-wrap break-all max-h-64 overflow-y-auto font-mono leading-relaxed text-left">
               <Linkify text={text} />
             </div>
           )}
@@ -292,7 +292,7 @@ function RollbackMenu({ message, onAction }) {
       style={{ position: 'fixed', left: coords.left, top: coords.top, width: coords.w || 256, transform: `translate(-100%, ${coords.ty})`, zIndex: 9999 }}
       className="max-w-[calc(var(--app-w,100vw)-16px)] max-h-[min(80vh,calc(var(--app-h,100dvh)-2rem))] overflow-y-auto py-1 rounded-lg shadow-popover bg-canvas border border-canvas-deep animate-glass-rise"
     >
-      <div className="px-3 py-2 text-[10px] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep">
+      <div className="px-3 py-2 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep">
         回滚此消息
       </div>
       <button
@@ -301,8 +301,8 @@ function RollbackMenu({ message, onAction }) {
       >
         <RotateCcw size={13} className="text-accent mt-0.5 shrink-0" />
         <div>
-          <div className="text-[13px] font-medium text-ink font-body">仅回退消息</div>
-          <div className="text-[11px] text-ink-faint font-body">裁剪会话后自动重发，不动工作区文件</div>
+          <div className="text-[0.8125rem] font-medium text-ink font-body">仅回退消息</div>
+          <div className="text-[0.75rem] text-ink-faint font-body">裁剪会话后自动重发，不动工作区文件</div>
         </div>
       </button>
       <button
@@ -311,8 +311,8 @@ function RollbackMenu({ message, onAction }) {
       >
         <RotateCcw size={13} className="text-amber-600 mt-0.5 shrink-0" />
         <div>
-          <div className="text-[13px] font-medium text-ink font-body">回退消息和文件</div>
-          <div className="text-[11px] text-ink-faint font-body">还原写文件、改文件工具改过的文件，裁剪会话，再次发送本条</div>
+          <div className="text-[0.8125rem] font-medium text-ink font-body">回退消息和文件</div>
+          <div className="text-[0.75rem] text-ink-faint font-body">还原写文件、改文件工具改过的文件，裁剪会话，再次发送本条</div>
         </div>
       </button>
       <button
@@ -321,8 +321,8 @@ function RollbackMenu({ message, onAction }) {
       >
         <Pencil size={13} className="text-accent mt-0.5 shrink-0" />
         <div>
-          <div className="text-[13px] font-medium text-ink font-body">编辑后重发</div>
-          <div className="text-[11px] text-ink-faint font-body">自动回退文件，文本回到输入框</div>
+          <div className="text-[0.8125rem] font-medium text-ink font-body">编辑后重发</div>
+          <div className="text-[0.75rem] text-ink-faint font-body">自动回退文件，文本回到输入框</div>
         </div>
       </button>
       {/* r228(接口 3.1.1):只还原文件,对话不动(走命令行自己的文件备份) */}
@@ -332,8 +332,8 @@ function RollbackMenu({ message, onAction }) {
       >
         <FileDiff size={13} className="text-amber-600 mt-0.5 shrink-0" />
         <div>
-          <div className="text-[13px] font-medium text-ink font-body">只还原文件</div>
-          <div className="text-[11px] text-ink-faint font-body">把写文件、改文件工具改过的文件还原到这条消息发送前，对话保持原样</div>
+          <div className="text-[0.8125rem] font-medium text-ink font-body">只还原文件</div>
+          <div className="text-[0.75rem] text-ink-faint font-body">把写文件、改文件工具改过的文件还原到这条消息发送前，对话保持原样</div>
         </div>
       </button>
       <div className="border-t border-canvas-deep" />
@@ -343,8 +343,8 @@ function RollbackMenu({ message, onAction }) {
       >
         <Archive size={13} className="text-accent mt-0.5 shrink-0" />
         <div>
-          <div className="text-[13px] font-medium text-ink font-body">压缩此前对话</div>
-          <div className="text-[11px] text-ink-faint font-body">此条之前的对话替换为 AI 摘要，此条及之后保留，降低上下文占用</div>
+          <div className="text-[0.8125rem] font-medium text-ink font-body">压缩此前对话</div>
+          <div className="text-[0.75rem] text-ink-faint font-body">此条之前的对话替换为 AI 摘要，此条及之后保留，降低上下文占用</div>
         </div>
       </button>
       <button
@@ -353,8 +353,8 @@ function RollbackMenu({ message, onAction }) {
       >
         <Scissors size={13} className="text-amber-600 mt-0.5 shrink-0" />
         <div>
-          <div className="text-[13px] font-medium text-ink font-body">总结后回退到此处</div>
-          <div className="text-[11px] text-ink-faint font-body">回退到此条之前，此条及之后的对话压缩为摘要保留在上下文中</div>
+          <div className="text-[0.8125rem] font-medium text-ink font-body">总结后回退到此处</div>
+          <div className="text-[0.75rem] text-ink-faint font-body">回退到此条之前，此条及之后的对话压缩为摘要保留在上下文中</div>
         </div>
       </button>
     </div>
@@ -421,13 +421,13 @@ function UserAttachmentCard({ attachment, duplicateBasenames, onOpenImage, onIma
   const fullPathTitle = formatAttachmentTitle(attachment, fileParts);
   const splitExt = shouldSplitFileExt(fileParts, 24);
   const labelNode = splitExt ? (
-    <div className="text-[12px] text-ink font-body flex items-baseline min-w-0 overflow-hidden" title={fullPathTitle}>
+    <div className="text-[0.8125rem] text-ink font-body flex items-baseline min-w-0 overflow-hidden" title={fullPathTitle}>
       {fileParts.parentDir && <span className="text-ink-faint shrink-0">{fileParts.parentDir}/</span>}
       <span className="truncate min-w-0">{fileParts.stem}</span>
       <span className="shrink-0">{fileParts.ext}</span>
     </div>
   ) : (
-    <div className="text-[12px] text-ink font-body truncate" title={fullPathTitle}>
+    <div className="text-[0.8125rem] text-ink font-body truncate" title={fullPathTitle}>
       {fileParts.parentDir && <span className="text-ink-faint">{fileParts.parentDir}/</span>}
       <span>{fileParts.basename || attachment?.name}</span>
     </div>
@@ -452,7 +452,7 @@ function UserAttachmentCard({ attachment, duplicateBasenames, onOpenImage, onIma
         </div>
         <div className="min-w-0">
           {labelNode}
-          <div className="text-[10px] text-ink-faint font-body">图片不可用</div>
+          <div className="text-[0.75rem] text-ink-faint font-body">图片不可用</div>
         </div>
       </div>
     );
@@ -484,7 +484,7 @@ function UserAttachmentCard({ attachment, duplicateBasenames, onOpenImage, onIma
       )}
       <div className="min-w-0">
         {labelNode}
-        {attachment?.bytes ? <div className="text-[10px] text-ink-faint font-mono">{(attachment.bytes/1024).toFixed(1)} KB</div> : null}
+        {attachment?.bytes ? <div className="text-[0.75rem] text-ink-faint font-mono">{(attachment.bytes/1024).toFixed(1)} KB</div> : null}
       </div>
     </div>
   );
@@ -538,7 +538,7 @@ function UsageDisplay({ message }) {
       data-cgui="usage-line"
       data-usage-scope="message"
       title={`缓存命中 ${cacheRead.toLocaleString()} · 缓存写入 ${cacheWrite.toLocaleString()}\n本轮累计读取 ${(input + cacheRead + cacheWrite).toLocaleString()}（= 输入 ${input.toLocaleString()} + 缓存命中 ${cacheRead.toLocaleString()} + 缓存写入 ${cacheWrite.toLocaleString()}；一轮里模型每次调用 API 都要重读整段上下文，累计读取量会大于单次上下文大小）\n整轮命中率 ${formatHitPctOrDash(turnHitPct, turnDenominator)}（= 整轮 cache_read /（普通 input + cache_read + cache_creation），整轮所有 API 调用累计加权；切模型或进程冷启的那一轮偏低属正常。分母 0 显示 —）${usageRateTitleSuffix}`}
-      className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-ink-faint mt-1.5 pt-0.5 opacity-70 hover:opacity-100 transition-opacity"
+      className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[0.75rem] text-ink-faint mt-1.5 pt-0.5 opacity-70 hover:opacity-100 transition-opacity"
     >
       <span>输入 {input.toLocaleString()}</span>
       <span>输出 {output.toLocaleString()}</span>
@@ -573,7 +573,7 @@ function UsageDisplay({ message }) {
             title={`${costSourceLabel(cost)}\n${costTitle(cost)}`}
           >{formatCost(displayUsd(cost.totalUsd, cost.currency))}</span>
           {costUnknownNote(cost) && (
-            <span className="text-[9px] text-ink-ghost" title="金额是已知小计，不含被判定为未知的那部分费用">{costUnknownNote(cost)}</span>
+            <span className="text-[0.6875rem] text-ink-ghost" title="金额是已知小计，不含被判定为未知的那部分费用">{costUnknownNote(cost)}</span>
           )}
         </span>
       )}
@@ -654,7 +654,7 @@ export function MessageBubble({ message, onRollback, onFork }) {
                   trim 按它自己的 uuid 定位;实时气泡由调用方先解析落盘锚点再回退)。
                   分叉仍旧不开:它按"真·用户提问"找回合边界,attachment 行不是提问。 */}
               {message.steered && (
-                <span className="px-1.5 py-0.5 rounded bg-accent/12 text-accent text-[10px] font-body"
+                <span className="px-1.5 py-0.5 rounded bg-accent/12 text-accent text-[0.75rem] font-body"
                   title="这条消息是在上一个回复进行中并入的，模型在同一回合里读到了它">
                   已并入
                 </span>
@@ -663,14 +663,14 @@ export function MessageBubble({ message, onRollback, onFork }) {
                 {onRollback && <RollbackMenu message={message} onAction={(a) => onRollback(message, a)} />}
                 {onFork && (
                   <button onClick={() => onFork(message.uuid)} title="从这条消息分叉出一条新线(只保留到此为止的上下文,丢弃其后对话,原会话不动)"
-                    className="flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[10px] text-ink-faint hover:text-accent hover:bg-[var(--cg-hover)] transition-colors">
+                    className="flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[0.75rem] text-ink-faint hover:text-accent hover:bg-[var(--cg-hover)] transition-colors">
                     <GitBranch size={11} /><span className="cgui-action-label hidden md:inline">分叉</span>
                   </button>
                 )}
                 <CopyButton text={message.text} />
               </span>
-              <span className="text-[11px] text-ink-faint font-mono">{formatTime(message.timestamp)}</span>
-              <span className="text-[13px] font-medium text-ink font-body">你</span>
+              <span className="text-[0.75rem] text-ink-faint font-mono">{formatTime(message.timestamp)}</span>
+              <span className="text-[0.8125rem] font-medium text-ink font-body">你</span>
             </div>
             <div className="chat-user-bubble max-w-[85%] bg-canvas-warm border border-canvas-deep rounded-lg px-4 py-2.5">
               {/* L3: 附件在文本上方,符合"附件→说明"的自然阅读顺序;CLI 仍收带 @path 的完整 outbound */}
@@ -720,7 +720,7 @@ export function MessageBubble({ message, onRollback, onFork }) {
           <div className="flex items-center gap-2 mb-1.5">
             <AssistantName model={message.model} />
             {message.model && <ModelBadge model={message.model} compact />}
-            <span className="text-[11px] text-ink-faint font-mono">{formatTime(message.timestamp)}</span>
+            <span className="text-[0.75rem] text-ink-faint font-mono">{formatTime(message.timestamp)}</span>
             <div className="flex-1" />
             <CopyButton text={message.text} />
           </div>
@@ -731,7 +731,7 @@ export function MessageBubble({ message, onRollback, onFork }) {
                 type="button"
                 onClick={() => setShowThinking(!showThinking)}
                 aria-expanded={showThinking ? 'true' : 'false'}
-                className="cg-fold flex items-center gap-1.5 text-[11px] cursor-pointer font-body"
+                className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body"
               >
                 <Brain size={12} className="shrink-0" />
                 <span className="truncate">{thinkingLabel(message.thinking)}</span>

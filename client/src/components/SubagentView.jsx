@@ -305,7 +305,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
       {/* 标题栏 — 与正常会话 header 同样式,层级:母会话 / 子代理 */}
       <div className="glass-bar shrink-0 px-6 py-3 border-b border-canvas-deep">
         <div className="max-w-[var(--content-max)] mx-auto min-w-0">
-          <div className="flex items-center gap-2 text-[15px] font-display font-semibold min-w-0">
+          <div className="flex items-center gap-2 text-[0.9375rem] font-display font-semibold min-w-0">
             <button
               onClick={onBack}
               className="text-ink-muted hover:text-accent transition-colors truncate max-w-[40%] shrink-0"
@@ -317,7 +317,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
             <Bot size={15} className="text-violet-600 shrink-0" />
             <span className="text-ink truncate">{name}</span>
           </div>
-          <div className="flex items-center gap-2 mt-0.5 text-[11px] font-mono text-ink-faint flex-wrap">
+          <div className="flex items-center gap-2 mt-0.5 text-[0.75rem] font-mono text-ink-faint flex-wrap">
             {agentModel && (
               <span className="px-1.5 py-px cg-tone-violet rounded" title="该子代理实际使用的模型">
                 {agentModel}
@@ -476,7 +476,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
       {/* r317:历史已结束普通子代理复开追问底部栏（严守定案 3：运行中隐藏；工作流内子代理与复制品显示客观原因提示）。 */}
       {agent?.followupError && (
         <div className="shrink-0 px-6 pt-2">
-          <div className="max-w-[var(--content-max)] mx-auto flex items-center gap-2 px-3 py-1.5 rounded-lg bg-error-subtle border border-error/30 text-[11.5px] text-error font-body">
+          <div className="max-w-[var(--content-max)] mx-auto flex items-center gap-2 px-3 py-1.5 rounded-lg bg-error-subtle border border-error/30 text-[0.75rem] text-error font-body">
             <span className="flex-1 min-w-0">{agent.followupError}</span>
             <button
               type="button"
@@ -491,14 +491,14 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
       )}
       {!running && agent?.wfInner && (
         <div className="shrink-0 px-6 py-2.5 border-t border-canvas-deep bg-canvas-warm/40">
-          <div className="max-w-[var(--content-max)] mx-auto text-[11px] text-ink-faint font-body">
+          <div className="max-w-[var(--content-max)] mx-auto text-[0.75rem] text-ink-faint font-body">
             工作流内的子代理不支持复开追问。
           </div>
         </div>
       )}
       {!running && !agent?.wfInner && agent?.hasTranscript === false && (
         <div className="shrink-0 px-6 py-2.5 border-t border-canvas-deep bg-canvas-warm/40">
-          <div className="max-w-[var(--content-max)] mx-auto text-[11px] text-ink-faint font-body">
+          <div className="max-w-[var(--content-max)] mx-auto text-[0.75rem] text-ink-faint font-body">
             该子代理属于会话复制品，无独立历史记录，不支持复开追问。
           </div>
         </div>
@@ -507,7 +507,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
         <div data-testid="subagent-followup-bar" className="shrink-0 px-6 py-3 border-t border-canvas-deep bg-canvas">
           <div className="max-w-[var(--content-max)] mx-auto space-y-1.5">
             {followupBlockedReason && (
-              <div className="text-[11px] text-ink-faint font-body">{followupBlockedReason}</div>
+              <div className="text-[0.75rem] text-ink-faint font-body">{followupBlockedReason}</div>
             )}
             <div className="flex items-end gap-2">
               <textarea
@@ -522,13 +522,13 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
                   }
                 }}
                 placeholder="向该历史子代理继续追问（保留原对话上下文，Enter 发送 / Shift+Enter 换行）…"
-                className="flex-1 min-w-0 resize-none rounded-lg border border-canvas-deep bg-canvas-warm px-3 py-2 text-[16px] sm:text-[13px] font-body text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent disabled:opacity-50"
+                className="flex-1 min-w-0 resize-none rounded-lg border border-canvas-deep bg-canvas-warm px-3 py-2 text-[1rem] sm:text-[0.8125rem] font-body text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent disabled:opacity-50"
               />
               <button
                 type="button"
                 disabled={Boolean(followupBlockedReason) || sendingFollowup || !sanitizeUserFollowupText(followupDraft)}
                 onClick={() => void handleSendFollowup()}
-                className="shrink-0 px-3 py-2 rounded-lg bg-accent text-white text-[12px] font-body flex items-center gap-1.5 hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed transition-opacity"
+                className="shrink-0 px-3 py-2 rounded-lg bg-accent text-white text-[0.8125rem] font-body flex items-center gap-1.5 hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed transition-opacity"
                 title="发送追问"
               >
                 {sendingFollowup ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}

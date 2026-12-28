@@ -74,7 +74,7 @@ function ToolCallWithRetry({ toolCall, onRetryTool, hoverOnly = false, children 
         <div className={`flex justify-end ${hoverOnly ? 'opacity-0 group-hover/tcretry:opacity-100 max-md:opacity-60 transition-opacity' : ''}`}>
           <button
             onClick={() => onRetryTool(toolCall)}
-            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-accent-muted bg-accent-subtle/40 text-[11px] font-medium text-accent hover:bg-accent-subtle hover:border-accent transition-colors font-body"
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-accent-muted bg-accent-subtle/40 text-[0.75rem] font-medium text-accent hover:bg-accent-subtle hover:border-accent transition-colors font-body"
             title="回退到这个工具调用之前，让 AI 从这一步重新执行"
           >
             <RotateCcw size={12} />
@@ -444,16 +444,16 @@ function ToolCallsGroup({ toolCalls, onRetryTool }) {
         <span className="text-xs font-body">
           {totalCalls} 次工具调用
         </span>
-        <span className="text-[10px] font-mono">
+        <span className="text-[0.75rem] font-mono">
           ({summaryParts.join(', ')})
         </span>
         {groups.agent.length > 0 && (
-          <span className="text-[10px] text-accent bg-accent-subtle border border-accent-muted rounded px-1.5 py-px font-mono flex items-center gap-1 shrink-0">
+          <span className="text-[0.75rem] text-accent bg-accent-subtle border border-accent-muted rounded px-1.5 py-px font-mono flex items-center gap-1 shrink-0">
             <Bot size={10} /> 含 {groups.agent.length} 个子代理调用
           </span>
         )}
         {errorCount > 0 && (
-          <span className="text-[10px] text-error ml-auto">{errorCount} 错误</span>
+          <span className="text-[0.75rem] text-error ml-auto">{errorCount} 错误</span>
         )}
       </button>
 
@@ -468,7 +468,7 @@ function ToolCallsGroup({ toolCalls, onRetryTool }) {
               <div key={cat}>
                 <div className="flex items-center gap-1.5 mb-1.5">
                   <CatIcon size={11} className={cfg.color} />
-                  <span className={`text-[10px] font-medium ${cfg.color}`}>
+                  <span className={`text-[0.75rem] font-medium ${cfg.color}`}>
                     {cfg.label} ({items.length})
                   </span>
                 </div>
@@ -607,7 +607,7 @@ function ThinkingFold({ content, live = false }) {
       <button
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open ? 'true' : 'false'}
-        className="cg-fold flex items-center gap-1.5 text-[11px] cursor-pointer font-body w-full text-left"
+        className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body w-full text-left"
       >
         <Brain size={12} className={`shrink-0 ${live ? 'entry-live' : ''}`} />
         <span className="truncate">{thinkingLabel(text)}</span>
@@ -891,7 +891,7 @@ function UsageDisplay({ message, hideCost = false }) {
       data-cgui="usage-line"
       data-usage-scope="turn"
       title={`缓存命中 ${cacheRead.toLocaleString()} · 缓存写入 ${cacheWrite.toLocaleString()}\n本轮累计读取 ${(input + cacheRead + cacheWrite).toLocaleString()}（= 输入 ${input.toLocaleString()} + 缓存命中 ${cacheRead.toLocaleString()} + 缓存写入 ${cacheWrite.toLocaleString()}；一轮里模型每次调用 API 都要重读整段上下文，累计读取量会大于单次上下文大小）\n整轮命中率 ${cacheRead + cacheWrite + input > 0 ? formatHitPct(cacheHitPct(cacheRead, cacheWrite, input)) : '—'}（= 整轮 cache_read /（普通 input + cache_read + cache_creation），整轮所有 API 调用累计加权；切模型或进程冷启的那一轮偏低属正常。分母 0 显示 —）${usageRateTitleSuffix}`}
-      className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-ink-faint mt-1.5 pt-0.5 opacity-70 hover:opacity-100 transition-opacity"
+      className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[0.75rem] text-ink-faint mt-1.5 pt-0.5 opacity-70 hover:opacity-100 transition-opacity"
     >
       <span title="input_tokens — 仅指未命中缓存的新 token(Anthropic 计费口径),不是全部输入">输入 {input.toLocaleString()}</span>
       <span>输出 {output.toLocaleString()}</span>
@@ -937,14 +937,14 @@ function UsageDisplay({ message, hideCost = false }) {
             {formatCost(authoritative ? costUsd : displayUsd(cost.totalUsd, cost.currency))}
           </span>
           {cost && costUnknownNote(cost) && (
-            <span className="text-[9px] text-ink-ghost" title="上面金额是已知小计，不含被判定为未知的那部分费用">
+            <span className="text-[0.6875rem] text-ink-ghost" title="上面金额是已知小计，不含被判定为未知的那部分费用">
               {costUnknownNote(cost)}
             </span>
           )}
         </>
       ) : (
         !usage.ccgui_usage?.codes?.length && unavailable && (
-          <span className="ml-auto text-[9px] text-ink-ghost" title={`${unavailable.detail}（费用未知，不显示 0）`}>
+          <span className="ml-auto text-[0.6875rem] text-ink-ghost" title={`${unavailable.detail}（费用未知，不显示 0）`}>
             {COST_REASON_TEXT[unavailable.reason] || COST_REASON_TEXT.NO_PRICE}
           </span>
         )
@@ -1000,13 +1000,13 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
   // 点开还原完整过程;展开后给一行"收起过程"。两条在有序 blocks 与 legacy 路径共用。
   const chatFoldBar = (label) => (
     <button key="chat-fold" type="button" aria-expanded="false" onClick={() => setChatExpanded(true)}
-      className="cg-fold flex items-center gap-1.5 text-[11px] cursor-pointer font-body mt-1">
+      className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body mt-1">
       <span>{label}</span>
     </button>
   );
   const chatUnfoldBar = (
     <button key="chat-unfold" type="button" aria-expanded="true" onClick={() => setChatExpanded(false)}
-      className="cg-fold flex items-center gap-1.5 text-[11px] cursor-pointer font-body mt-1">
+      className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body mt-1">
       <span>收起过程</span>
     </button>
   );
@@ -1105,7 +1105,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
         'streaming') 切到 chatMessages(key='chat-assistant-…') 再切到 jsonl(真 uuid),
         三次换 key → React 反复卸载重挂 TurnBubble。若固化后的 turn 仍带 animate-fade-up,
         每次重挂都会重放淡入 → 用户看到"回复完成后闪烁一下再显示"。固化 turn 去掉动画即可。 */}
-    <div ref={bubbleRef} className={`group px-6 py-4 ${isLiveStream ? 'animate-fade-up' : ''}`} style={isLiveStream ? { animationDuration: '0.25s' } : undefined}>
+    <div ref={bubbleRef} data-cgui="message-assistant" className={`group px-6 py-4 ${isLiveStream ? 'animate-fade-up' : ''}`} style={isLiveStream ? { animationDuration: '0.25s' } : undefined}>
       <div className="max-w-[var(--content-max)] mx-auto flex items-start gap-4">
         {/* Avatar — tinted by the actual provider behind the model.
             无 mt + 标题行 min-h-[34px] items-center → 头像与「Claude …」标题行等高、
@@ -1118,7 +1118,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
           <div className="flex items-center gap-2 mb-1.5 min-h-[34px]">
             <AssistantName model={turn.model} />
             {turn.model && <ModelBadge model={turn.model} compact />}
-            <span className="text-[11px] text-ink-faint font-mono">{formatTime(turn.timestamp)}</span>
+            <span className="text-[0.75rem] text-ink-faint font-mono">{formatTime(turn.timestamp)}</span>
             <div className="flex-1" />
             {onRetry && !isTurnActive && (
               // Bug #6:重做这一轮回复。AI 模型本身随机,重做不保证调同一组工具 —
@@ -1126,7 +1126,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
               // 一键 = trim 到这条 turn 之前的 user message + resend 它(复用 handleRollback)。
               <button
                 onClick={() => onRetry(turn)}
-                className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"
                 title="回滚到这条 AI 回复之前,让 AI 重新生成(包括重新调工具)"
               >
                 <RotateCcw size={11} />
@@ -1139,7 +1139,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
             {onFork && (
               <button
                 onClick={() => onFork(turn.uuid)}
-                className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"
                 title="从这条回复分叉出一条新线(只保留到此为止的上下文,丢弃其后对话,原会话不动)"
               >
                 <GitBranch size={11} />
@@ -1168,7 +1168,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
               if (cut >= 0) { renderBlocks = markedBlocks.slice(0, cut); showRetrying = true; }
             }
             const trailing = (showRetrying && retryActive) ? (
-              <div key="retrying" className="flex items-center gap-2 text-[12px] text-accent font-body px-1 py-1.5">
+              <div key="retrying" className="flex items-center gap-2 text-[0.8125rem] text-accent font-body px-1 py-1.5">
                 <Loader2 size={12} className="animate-spin" />
                 <span>正在重做此工具…</span>
               </div>
@@ -1205,7 +1205,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
                     type="button"
                     onClick={() => setShowThinking(!showThinking)}
                     aria-expanded={showThinking ? 'true' : 'false'}
-                    className="cg-fold flex items-center gap-1.5 text-[11px] cursor-pointer font-body"
+                    className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body"
                   >
                     <Brain size={12} className="shrink-0" />
                     <span className="truncate">{thinkingLabel(fullThinking)}</span>
@@ -1240,7 +1240,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
                 chatFoldBar(`执行了 ${inlineCalls.length + groupedCalls.length} 步操作`)}
               {chatMode && chatExpanded && (hasInlineCalls || hasGroupedCalls) && chatUnfoldBar}
               {legacyShowRetrying && retryActive && (
-                <div className="flex items-center gap-2 text-[12px] text-accent font-body px-1 py-1.5">
+                <div className="flex items-center gap-2 text-[0.8125rem] text-accent font-body px-1 py-1.5">
                   <Loader2 size={12} className="animate-spin" />
                   <span>正在重做此工具…</span>
                 </div>
@@ -1271,7 +1271,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
               {onRetry && !isTurnActive && (
                 <button
                   onClick={() => onRetry(turn)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[0.75rem] text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"
                   title="回滚到这条 AI 回复之前，让 AI 重新生成"
                 >
                   <RotateCcw size={12} />

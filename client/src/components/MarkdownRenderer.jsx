@@ -100,7 +100,7 @@ const markdownComponents = {
 
   // ── Paragraph ─────────────────────────────────────────────────
   p: ({ children }) => (
-    <p className="my-3 leading-relaxed">{children}</p>
+    <p className="my-3 leading-[1.65]">{children}</p>
   ),
 
   // ── Blockquote ────────────────────────────────────────────────
@@ -251,7 +251,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   );
 
   return (
-    <div className="markdown-content text-[15px] font-reading leading-relaxed">
+    <div className="markdown-content text-[0.875rem] font-reading leading-[1.65]">
       {/* remarkGfm: GitHub-flavored markdown — tables, strikethrough, task
           lists, autolinks. Without it Claude's `| col | col |` tables come
           out as a single run-on text line (which is what was happening). */}
