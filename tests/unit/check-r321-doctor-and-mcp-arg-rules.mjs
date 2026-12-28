@@ -3,6 +3,9 @@
 // doctor 输出解析与脱敏、以及 makeCanUseTool / rejudgePendingForMode 的 rule-ask 收紧边界。
 // Run: node tests/unit/check-r321-doctor-and-mcp-arg-rules.mjs
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   validatePermissionRule,
   validatePermissionsPatch,
@@ -13,7 +16,12 @@ import {
   isStrictlyInsideDir,
   maskHomePath,
   stripWin32Prefix,
+  findEnvKeyEntries,
   resolveEffectiveConfigDir,
+  inspectClaudeConfigDir,
+  prepareDoctorChildEnv,
+  resolveSafeSubdir,
+  scanBrokenConfigs,
   validateMarkdownFrontmatter,
   sanitizeDoctorText,
   truncateUtf8Bytes,
@@ -21,6 +29,7 @@ import {
   VALID_HOOK_EVENTS,
   DOCTOR_MAX_BYTES,
 } from '../../server/services/diagnostics.js';
+import { resolveSettingsPath } from '../../server/routes/settings.js';
 import {
   makeCanUseTool,
   rejudgePendingForMode,
@@ -330,6 +339,163 @@ await check('运行时权限收紧：isRuleAsk 覆盖 sessionAutoAllow / dontAsk
   const editAskReq = { toolName: 'Edit', toolInput: { file_path: '/tmp/app.js' }, decisionReasonType: 'rule' };
   assert.equal(rejudgePendingForMode('plan', editAskReq)?.decision, 'deny', 'plan 下写源码命中 rule-ask 必须维持硬拒绝');
   assert.equal(rejudgePendingForMode('bypassPermissions', editAskReq), null, 'bypassPermissions 下 Edit rule-ask 必须留卡');
+});
+
+// ── 6. R1 审计修复专项测试：ReDoS 线性性能、Windows 大小写 env、TOCTOU 真实路径复核 ──
+
+await check('R1 重要-1 (A3 ReDoS)：256 KB 空格无 # frontmatter 与 256 KB 换行加空格 parseDoctorOutput 均 <500ms 完成', () => {
+  // 1) Frontmatter 256 KB 空格无 # 标量（旧 /\s+#.*$/ 触发 O(N^2) 回溯 >30s）
+  const hugeSpaces = 'a' + ' '.repeat(256 * 1024) + 'b';
+  const fmText = `---\nname: redos-agent\ndescription: ${hugeSpaces}\n---\nbody\n`;
+  const t0 = performance.now();
+  const fmRes = validateMarkdownFrontmatter(fmText, { kind: 'agent' });
+  const dtFm = performance.now() - t0;
+  assert.equal(fmRes.ok, true);
+  assert.ok(dtFm < 500, `Frontmatter 256KB 空格行耗时应 <500ms，实际=${dtFm.toFixed(1)}ms`);
+
+  // 验证行尾空白后 # 注释仍正确剥离，但字面紧贴 # 不误切
+  const hashRes = validateMarkdownFrontmatter('---\nname: c#sharp\ndescription: desc#tag # trailing comment\n---\n', { kind: 'agent' });
+  assert.equal(hashRes.ok, true);
+  assert.equal(hashRes.fields.name, 'c#sharp');
+  assert.equal(hashRes.fields.description, 'desc#tag');
+
+  // 2) Doctor 256 KB 换行加空格无匹配节头（旧 /(?:^|\n)\s*Diagnostics\s*(?:\n|$)/i 触发 O(N^2) 回溯 >40s）
+  const hugeNewlines = ' \n'.repeat(131_072);
+  const t1 = performance.now();
+  const docRes = parseDoctorOutput(hugeNewlines);
+  const dtDoc = performance.now() - t1;
+  assert.equal(docRes.hasValidReport, false);
+  assert.ok(dtDoc < 500, `parseDoctorOutput 256KB 换行加空格耗时应 <500ms，实际=${dtDoc.toFixed(1)}ms`);
+});
+
+await check('R1 重要-2 (A1/Windows 大小写 env)：win32 下 Claude_Config_Dir 变体在检测、回落、路径拼接与 childEnv 清洗中全覆盖', async () => {
+  // findEnvKeyEntries
+  assert.equal(findEnvKeyEntries({ Claude_Config_Dir: '~/bad' }, 'CLAUDE_CONFIG_DIR', 'win32').length, 1);
+  assert.equal(findEnvKeyEntries({ Claude_Config_Dir: '~/bad' }, 'CLAUDE_CONFIG_DIR', 'darwin').length, 0);
+
+  // resolveEffectiveConfigDir + resolveSettingsPath
+  assert.equal(
+    resolveEffectiveConfigDir({ Claude_Config_Dir: 'C:\\Users\\Alice\\custom' }, 'C:\\Users\\Alice', 'win32'),
+    'C:\\Users\\Alice\\custom',
+  );
+  assert.equal(
+    resolveSettingsPath({ Claude_Config_Dir: 'C:\\Users\\Alice\\custom' }, 'C:\\Users\\Alice', 'win32'),
+    'C:\\Users\\Alice\\custom\\settings.json',
+  );
+  assert.equal(
+    resolveEffectiveConfigDir({ Claude_Config_Dir: '~/bad' }, 'C:\\Users\\Alice', 'win32'),
+    'C:\\Users\\Alice\\.claude',
+  );
+  // 同一 env 对象同时含合法与非法大小写变体：保守回落默认目录
+  assert.equal(
+    resolveEffectiveConfigDir({ CLAUDE_CONFIG_DIR: 'C:\\Users\\Alice\\ok', claude_config_dir: '~/bad' }, 'C:\\Users\\Alice', 'win32'),
+    'C:\\Users\\Alice\\.claude',
+  );
+
+  // inspectClaudeConfigDir（纯内存/不存在目录只检 process_env 变体 + suggestedPath 清洗 bidi）
+  const insp1 = await inspectClaudeConfigDir({
+    env: { Claude_Config_Dir: '~/bad' },
+    home: 'C:\\Users\\Alice',
+    platform: 'win32',
+  });
+  assert.equal(insp1.status, 'error');
+  assert.equal(insp1.usingFallbackDefault, true);
+  assert.equal(insp1.issues.length, 1);
+  assert.equal(insp1.issues[0].code, 'UNEXPANDED_TILDE');
+  assert.equal(insp1.issues[0].suggestedPath, 'C:\\Users\\Alice\\bad');
+
+  // suggestedPath 剥除双向控制字符
+  const inspBidi = await inspectClaudeConfigDir({
+    env: { Claude_Config_Dir: '~/sub\u202edir' },
+    home: 'C:\\Users\\Alice',
+    platform: 'win32',
+  });
+  assert.equal(inspBidi.issues[0].code, 'UNEXPANDED_TILDE');
+  assert.equal(/[\u202a-\u202e\u2066-\u2069]/.test(inspBidi.issues[0].suggestedPath || ''), false);
+
+  // 同一 env 存在合法 + 非法两个大小写变体时不得漏检非法值
+  const inspMulti = await inspectClaudeConfigDir({
+    env: { CLAUDE_CONFIG_DIR: 'C:\\Users\\Alice\\ok', claude_config_dir: '~/evil' },
+    home: 'C:\\Users\\Alice',
+    platform: 'win32',
+  });
+  assert.equal(inspMulti.status, 'error');
+  assert.equal(inspMulti.usingFallbackDefault, true);
+  assert.ok(inspMulti.issues.some((i) => i.code === 'UNEXPANDED_TILDE'));
+
+  // prepareDoctorChildEnv：Windows 下大小写变体全清理 + env 注入一致
+  const cBad = prepareDoctorChildEnv({
+    env: { Claude_Config_Dir: '~/bad' },
+    platform: 'win32',
+    baseCleanEnv: { PATH: 'C:\\Windows', claude_config_dir: 'C:\\old' },
+  });
+  assert.equal(cBad.configDirSanitized, true);
+  assert.equal(findEnvKeyEntries(cBad.childEnv, 'CLAUDE_CONFIG_DIR', 'win32').length, 0);
+
+  const cEmpty = prepareDoctorChildEnv({
+    env: { claude_config_dir: '' },
+    platform: 'win32',
+    baseCleanEnv: { PATH: 'C:\\Windows', Claude_Config_Dir: '~/stale' },
+  });
+  assert.equal(cEmpty.configDirSanitized, false);
+  assert.equal(findEnvKeyEntries(cEmpty.childEnv, 'CLAUDE_CONFIG_DIR', 'win32').length, 0);
+
+  const cValid = prepareDoctorChildEnv({
+    env: { Claude_Config_Dir: 'C:\\Users\\Alice\\ok' },
+    platform: 'win32',
+    baseCleanEnv: { PATH: 'C:\\Windows' },
+  });
+  assert.equal(cValid.configDirSanitized, false);
+  assert.equal(cValid.childEnv.CLAUDE_CONFIG_DIR, 'C:\\Users\\Alice\\ok');
+  assert.equal(Object.hasOwn(cValid.childEnv, 'Claude_Config_Dir'), false);
+
+  const cMixed = prepareDoctorChildEnv({
+    env: { CLAUDE_CONFIG_DIR: 'C:\\Users\\Alice\\ok', claude_config_dir: '~/bad' },
+    platform: 'win32',
+    baseCleanEnv: { PATH: 'C:\\Windows' },
+  });
+  assert.equal(cMixed.configDirSanitized, true);
+  assert.equal(findEnvKeyEntries(cMixed.childEnv, 'CLAUDE_CONFIG_DIR', 'win32').length, 0);
+});
+
+await check('R1 重要-3 (B6 TOCTOU)：resolveSafeSubdir 非软链逃逸复核与软链目录走真实路径遍历', async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r321-toctou-unit-')));
+  try {
+    const homeDir = path.join(tmp, 'home');
+    const anchor = path.join(homeDir, '.claude');
+    const outsideDir = path.join(tmp, 'outside');
+    const outsideSub = path.join(outsideDir, 'sub-dir');
+    fs.mkdirSync(anchor, { recursive: true });
+    fs.mkdirSync(outsideSub, { recursive: true });
+
+    let canSymlink = true;
+    try {
+      fs.symlinkSync(outsideDir, path.join(tmp, 'via-link'), 'dir');
+    } catch {
+      canSymlink = false;
+    }
+
+    if (canSymlink) {
+      // 1) 父路径含软链、目标 sub-dir 自身非软链 → resolveSafeSubdir 非软链分支经 realpath 复核拦截
+      const escapeRes = await resolveSafeSubdir(path.join(tmp, 'via-link', 'sub-dir'), anchor);
+      assert.equal(escapeRes.error?.reasonCode, 'SYMLINK_OUTSIDE_ROOT');
+
+      // 2) 锚点内合法软链目录 agents -> real-agents、skills -> real-skills：通过真实路径扫描且 displayPath 保持逻辑脱敏路径
+      const realAgents = path.join(anchor, 'real-agents');
+      const realSkills = path.join(anchor, 'real-skills');
+      fs.mkdirSync(realAgents, { recursive: true });
+      fs.mkdirSync(path.join(realSkills, 's1'), { recursive: true });
+      fs.writeFileSync(path.join(realAgents, 'bad-in-link.md'), 'no frontmatter', 'utf8');
+      fs.symlinkSync(realAgents, path.join(anchor, 'agents'), 'dir');
+      fs.symlinkSync(realSkills, path.join(anchor, 'skills'), 'dir');
+
+      const broken = await scanBrokenConfigs({ env: {}, home: homeDir });
+      assert.ok(broken.agents.some((a) => a.reasonCode === 'MISSING_FRONTMATTER' && a.displayPath.endsWith('agents/bad-in-link.md') || a.displayPath.endsWith('agents\\bad-in-link.md')));
+      assert.ok(broken.skills.some((s) => s.reasonCode === 'MISSING_SKILL_MD' && (s.displayPath.endsWith('skills/s1') || s.displayPath.endsWith('skills\\s1'))));
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
 });
 
 console.log(failed ? `\ncheck-r321-doctor-and-mcp-arg-rules: ${failed} 项失败` : '\ncheck-r321-doctor-and-mcp-arg-rules: 全部通过');

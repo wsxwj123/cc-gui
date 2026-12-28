@@ -182,10 +182,27 @@ export function maskHomePath(absPath, home = homedir(), platform = process.platf
   return cleanText(normP, 1024);
 }
 
+export function findEnvKeyEntries(obj, keyName, platform = process.platform) {
+  if (!obj || typeof obj !== 'object') return [];
+  if (platform !== 'win32') {
+    return Object.hasOwn(obj, keyName) ? [[keyName, obj[keyName]]] : [];
+  }
+  const target = String(keyName).toUpperCase();
+  const out = [];
+  for (const k of Object.keys(obj)) {
+    if (k.toUpperCase() === target) out.push([k, obj[k]]);
+  }
+  return out;
+}
+
 export function resolveEffectiveConfigDir(env = process.env, home = homedir(), platform = process.platform) {
-  const raw = env && typeof env === 'object' ? env.CLAUDE_CONFIG_DIR : undefined;
-  if (isStrictAbsolutePath(raw, platform)) return raw;
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const entries = findEnvKeyEntries(env, 'CLAUDE_CONFIG_DIR', platform);
+  const nonEmpty = entries.filter(([, v]) => v !== undefined && v !== null && v !== '');
+  if (nonEmpty.length > 0 && nonEmpty.every(([, v]) => isStrictAbsolutePath(v, platform))) {
+    const exact = nonEmpty.find(([k]) => k === 'CLAUDE_CONFIG_DIR');
+    return exact ? exact[1] : nonEmpty[0][1];
+  }
   return pathApi.join(home, '.claude');
 }
 
@@ -292,6 +309,16 @@ function configDirFixHint(source, platform) {
   return '请在 shell 启动脚本（如 ~/.zshrc 或 ~/.bashrc）中将 CLAUDE_CONFIG_DIR 设为展开后的绝对路径（如 "$HOME/.claude"），不要在引号内写字面 ~。';
 }
 
+function sanitizeSuggestedPath(p, platform) {
+  if (typeof p !== 'string' || !p) return null;
+  const cleaned = p
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(BIDI_CHARS_RE, '')
+    .replace(ALL_CTRL_RE, '');
+  if (cleaned.length > 1024) return null;
+  return isStrictAbsolutePath(cleaned, platform) ? cleaned : null;
+}
+
 function classifyConfigDirValue(val, source, { home, platform }) {
   if (val === undefined || val === null || val === '') return null;
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
@@ -333,7 +360,7 @@ function classifyConfigDirValue(val, source, { home, platform }) {
   if (trimmed === '~' || /^~[/\\]/.test(trimmed)) {
     const rest = trimmed === '~' ? '' : trimmed.slice(2);
     const expanded = rest ? pathApi.join(home, rest) : home;
-    const suggestedPath = isStrictAbsolutePath(expanded, platform) ? expanded : null;
+    const suggestedPath = sanitizeSuggestedPath(expanded, platform);
     return {
       source,
       code: 'UNEXPANDED_TILDE',
@@ -358,7 +385,7 @@ function classifyConfigDirValue(val, source, { home, platform }) {
   }
 
   if (val !== trimmed) {
-    const suggestedPath = isStrictAbsolutePath(trimmed, platform) ? trimmed : null;
+    const suggestedPath = sanitizeSuggestedPath(trimmed, platform);
     return {
       source,
       code: 'WHITESPACE_CONFIG_DIR',
@@ -392,23 +419,24 @@ export async function inspectClaudeConfigDir({
 } = {}) {
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const issues = [];
-  const rawProcessVal = env && typeof env === 'object' && Object.hasOwn(env, 'CLAUDE_CONFIG_DIR')
-    ? env.CLAUDE_CONFIG_DIR
-    : undefined;
+  const procEntries = findEnvKeyEntries(env, 'CLAUDE_CONFIG_DIR', platform);
+  for (const [, rawVal] of procEntries) {
+    const procIssue = classifyConfigDirValue(rawVal, 'process_env', { home, platform });
+    if (procIssue) issues.push(procIssue);
+  }
 
-  const procIssue = classifyConfigDirValue(rawProcessVal, 'process_env', { home, platform });
-  if (procIssue) issues.push(procIssue);
-
-  const hasNonEmptyProcessVal = rawProcessVal !== undefined && rawProcessVal !== null && rawProcessVal !== '';
-  const processDirValid = typeof rawProcessVal === 'string' && isStrictAbsolutePath(rawProcessVal, platform);
+  const nonEmptyProc = procEntries.filter(([, v]) => v !== undefined && v !== null && v !== '');
+  const hasNonEmptyProcessVal = nonEmptyProc.length > 0;
+  const processDirValid = hasNonEmptyProcessVal
+    && nonEmptyProc.every(([, v]) => typeof v === 'string' && isStrictAbsolutePath(v, platform));
   const usingFallbackDefault = hasNonEmptyProcessVal && !processDirValid;
 
-  const effectiveAbsDir = processDirValid ? rawProcessVal : pathApi.join(home, '.claude');
+  const effectiveAbsDir = resolveEffectiveConfigDir(env, home, platform);
   const defaultDir = pathApi.join(home, '.claude');
 
   const candidateDirs = [defaultDir];
-  if (processDirValid && normalizeDirKey(rawProcessVal, platform) !== normalizeDirKey(defaultDir, platform)) {
-    candidateDirs.push(rawProcessVal);
+  if (processDirValid && normalizeDirKey(effectiveAbsDir, platform) !== normalizeDirKey(defaultDir, platform)) {
+    candidateDirs.push(effectiveAbsDir);
   }
 
   const seenDirs = new Set();
@@ -434,9 +462,11 @@ export async function inspectClaudeConfigDir({
         continue;
       }
       if (!isPlainObject(parsed) || !isPlainObject(parsed.env)) continue;
-      if (!Object.hasOwn(parsed.env, 'CLAUDE_CONFIG_DIR')) continue;
-      const settingsIssue = classifyConfigDirValue(parsed.env.CLAUDE_CONFIG_DIR, 'settings_env', { home, platform });
-      if (settingsIssue) issues.push(settingsIssue);
+      const settingsEntries = findEnvKeyEntries(parsed.env, 'CLAUDE_CONFIG_DIR', platform);
+      for (const [, sVal] of settingsEntries) {
+        const settingsIssue = classifyConfigDirValue(sVal, 'settings_env', { home, platform });
+        if (settingsIssue) issues.push(settingsIssue);
+      }
     }
   }
 
@@ -651,8 +681,14 @@ export function validateMarkdownFrontmatter(text, { kind = 'agent' } = {}) {
       continue;
     }
 
-    // 普通未引号标量：剥离空白后的 # 注释，不误伤字面 [v2] 或引号
-    const unquoted = valTrim.replace(/\s+#.*$/, '').trim();
+    // 普通未引号标量：O(N) 线性扫描剥离首个前导空白后的 # 注释，杜绝回溯 ReDoS，且不误伤字面 [v2] 或引号
+    let unquoted = valTrim;
+    for (let j = 1; j < valTrim.length; j += 1) {
+      if (valTrim[j] === '#' && /\s/.test(valTrim[j - 1])) {
+        unquoted = valTrim.slice(0, j).trim();
+        break;
+      }
+    }
     topFields.set(key, unquoted);
   }
 
@@ -694,7 +730,7 @@ function makeBrokenItem(scope, absPath, { reasonCode, severity = 'error', reason
   };
 }
 
-async function resolveSafeSubdir(dirPath, realAnchor, { platform }) {
+export async function resolveSafeSubdir(dirPath, realAnchor, { platform = process.platform } = {}) {
   let lst;
   try {
     lst = await fsp.lstat(dirPath);
@@ -732,31 +768,39 @@ async function resolveSafeSubdir(dirPath, realAnchor, { platform }) {
   } catch {
     return { error: { reasonCode: 'UNREADABLE', severity: 'error', reason: '无法解析目录真实路径' } };
   }
+  if (!isStrictlyInsideDir(realAnchor, realDir, { platform })) {
+    return { error: { reasonCode: 'SYMLINK_OUTSIDE_ROOT', severity: 'error', reason: '目录真实路径越出所属配置目录，出于安全策略已跳过' } };
+  }
   return { ok: true, realDir };
 }
 
-async function scanAgentsDir(scope, anchorPath, realAnchor, out, { home, platform }) {
+function cmpCodePoint(a, b) {
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+async function scanAgentsDir(scope, displayAnchorPath, realAnchor, out, { home, platform }) {
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  const agentsDir = pathApi.join(anchorPath, 'agents');
-  const rootCheck = await resolveSafeSubdir(agentsDir, realAnchor, { platform });
+  const fsAgentsDir = pathApi.join(realAnchor, 'agents');
+  const dispAgentsDir = pathApi.join(displayAnchorPath, 'agents');
+  const rootCheck = await resolveSafeSubdir(fsAgentsDir, realAnchor, { platform });
   if (rootCheck.missing) return;
   if (rootCheck.error) {
-    out.agents.push(makeBrokenItem(scope, agentsDir, rootCheck.error, { home, platform }));
+    out.agents.push(makeBrokenItem(scope, dispAgentsDir, rootCheck.error, { home, platform }));
     return;
   }
 
   const visitedDirs = new Set([normalizeDirKey(rootCheck.realDir, platform)]);
   let scannedCount = 0;
 
-  const walk = async (curDir, depth) => {
+  const walk = async (curRealDir, curDisplayDir, depth) => {
     let entries;
     try {
-      entries = await fsp.readdir(curDir, { withFileTypes: true });
+      entries = await fsp.readdir(curRealDir, { withFileTypes: true });
     } catch {
-      out.agents.push(makeBrokenItem(scope, curDir, { reasonCode: 'UNREADABLE', severity: 'error', reason: 'agents 目录不可读' }, { home, platform }));
+      out.agents.push(makeBrokenItem(scope, curDisplayDir, { reasonCode: 'UNREADABLE', severity: 'error', reason: 'agents 目录不可读' }, { home, platform }));
       return;
     }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    entries.sort(cmpCodePoint);
 
     for (const ent of entries) {
       if (ent.name.startsWith('.') || ent.name === 'node_modules') continue;
@@ -766,39 +810,40 @@ async function scanAgentsDir(scope, anchorPath, realAnchor, out, { home, platfor
         return;
       }
 
-      const fullPath = pathApi.join(curDir, ent.name);
+      const fsPath = pathApi.join(curRealDir, ent.name);
+      const dispPath = pathApi.join(curDisplayDir, ent.name);
       if (ent.isSymbolicLink()) {
         let realTarget;
         try {
-          realTarget = await fsp.realpath(fullPath);
+          realTarget = await fsp.realpath(fsPath);
         } catch {
-          out.agents.push(makeBrokenItem(scope, fullPath, { reasonCode: 'BROKEN_SYMLINK', severity: 'error', reason: '符号链接目标不存在或存在循环引用' }, { home, platform }));
+          out.agents.push(makeBrokenItem(scope, dispPath, { reasonCode: 'BROKEN_SYMLINK', severity: 'error', reason: '符号链接目标不存在或存在循环引用' }, { home, platform }));
           continue;
         }
         if (!isStrictlyInsideDir(realAnchor, realTarget, { platform })) {
-          out.agents.push(makeBrokenItem(scope, fullPath, { reasonCode: 'SYMLINK_OUTSIDE_ROOT', severity: 'error', reason: '符号链接指向所属配置目录之外，出于安全策略已跳过' }, { home, platform }));
+          out.agents.push(makeBrokenItem(scope, dispPath, { reasonCode: 'SYMLINK_OUTSIDE_ROOT', severity: 'error', reason: '符号链接指向所属配置目录之外，出于安全策略已跳过' }, { home, platform }));
           continue;
         }
         let targetStat;
         try {
           targetStat = await fsp.lstat(realTarget);
         } catch {
-          out.agents.push(makeBrokenItem(scope, fullPath, { reasonCode: 'UNREADABLE', severity: 'error', reason: '符号链接目标不可访问' }, { home, platform }));
+          out.agents.push(makeBrokenItem(scope, dispPath, { reasonCode: 'UNREADABLE', severity: 'error', reason: '符号链接目标不可访问' }, { home, platform }));
           continue;
         }
         if (targetStat.isDirectory()) {
           const dKey = normalizeDirKey(realTarget, platform);
           if (visitedDirs.has(dKey) || depth >= AGENTS_MAX_DEPTH) continue;
           visitedDirs.add(dKey);
-          await walk(fullPath, depth + 1);
+          await walk(realTarget, dispPath, depth + 1);
           if (out.truncated) return;
           continue;
         }
         if (!targetStat.isFile()) {
-          out.agents.push(makeBrokenItem(scope, fullPath, { reasonCode: 'UNREADABLE', severity: 'error', reason: '符号链接目标不是普通文件' }, { home, platform }));
+          out.agents.push(makeBrokenItem(scope, dispPath, { reasonCode: 'UNREADABLE', severity: 'error', reason: '符号链接目标不是普通文件' }, { home, platform }));
           continue;
         }
-        await checkAgentFile(scope, fullPath, ent.name, depth, realAnchor, out, { home, platform });
+        await checkAgentFile(scope, realTarget, dispPath, ent.name, depth, realAnchor, out, { home, platform });
         continue;
       }
 
@@ -806,47 +851,47 @@ async function scanAgentsDir(scope, anchorPath, realAnchor, out, { home, platfor
         if (depth >= AGENTS_MAX_DEPTH) continue;
         let realSub;
         try {
-          realSub = await fsp.realpath(fullPath);
+          realSub = await fsp.realpath(fsPath);
         } catch {
-          out.agents.push(makeBrokenItem(scope, fullPath, { reasonCode: 'UNREADABLE', severity: 'error', reason: '子目录无法解析' }, { home, platform }));
+          out.agents.push(makeBrokenItem(scope, dispPath, { reasonCode: 'UNREADABLE', severity: 'error', reason: '子目录无法解析' }, { home, platform }));
           continue;
         }
         if (!isStrictlyInsideDir(realAnchor, realSub, { platform })) {
-          out.agents.push(makeBrokenItem(scope, fullPath, { reasonCode: 'SYMLINK_OUTSIDE_ROOT', severity: 'error', reason: '子目录解析路径越出所属配置目录' }, { home, platform }));
+          out.agents.push(makeBrokenItem(scope, dispPath, { reasonCode: 'SYMLINK_OUTSIDE_ROOT', severity: 'error', reason: '子目录解析路径越出所属配置目录' }, { home, platform }));
           continue;
         }
         const dKey = normalizeDirKey(realSub, platform);
         if (visitedDirs.has(dKey)) continue;
         visitedDirs.add(dKey);
-        await walk(fullPath, depth + 1);
+        await walk(realSub, dispPath, depth + 1);
         if (out.truncated) return;
         continue;
       }
 
-      await checkAgentFile(scope, fullPath, ent.name, depth, realAnchor, out, { home, platform });
+      await checkAgentFile(scope, fsPath, dispPath, ent.name, depth, realAnchor, out, { home, platform });
     }
   };
 
-  await walk(agentsDir, 1);
+  await walk(rootCheck.realDir, dispAgentsDir, 1);
 }
 
-async function checkAgentFile(scope, fullPath, name, depth, realAnchor, out, { home, platform }) {
+async function checkAgentFile(scope, fsPath, displayPath, name, depth, realAnchor, out, { home, platform }) {
   const lower = name.toLowerCase();
   const isMd = lower.endsWith('.md');
   const isTopJson = depth === 1 && lower.endsWith('.json');
   if (!isMd && !isTopJson) return;
 
-  const readRes = await readRegularFileSafe(fullPath, realAnchor, AGENT_SKILL_MAX_BYTES, { platform });
+  const readRes = await readRegularFileSafe(fsPath, realAnchor, AGENT_SKILL_MAX_BYTES, { platform });
   if (readRes.missing) return;
   if (readRes.error) {
-    out.agents.push(makeBrokenItem(scope, fullPath, readRes.error, { home, platform }));
+    out.agents.push(makeBrokenItem(scope, displayPath, readRes.error, { home, platform }));
     return;
   }
 
   if (isMd) {
     const fmRes = validateMarkdownFrontmatter(readRes.text, { kind: 'agent' });
     if (!fmRes.ok) {
-      out.agents.push(makeBrokenItem(scope, fullPath, fmRes, { home, platform }));
+      out.agents.push(makeBrokenItem(scope, displayPath, fmRes, { home, platform }));
     }
     return;
   }
@@ -856,17 +901,17 @@ async function checkAgentFile(scope, fullPath, name, depth, realAnchor, out, { h
   try {
     parsed = JSON.parse(readRes.text.replace(/^\uFEFF/, ''));
   } catch {
-    out.agents.push(makeBrokenItem(scope, fullPath, { reasonCode: 'INVALID_JSON', severity: 'error', reason: 'Agent JSON 文件语法无效' }, { home, platform }));
+    out.agents.push(makeBrokenItem(scope, displayPath, { reasonCode: 'INVALID_JSON', severity: 'error', reason: 'Agent JSON 文件语法无效' }, { home, platform }));
     return;
   }
   if (!isPlainObject(parsed)) {
-    out.agents.push(makeBrokenItem(scope, fullPath, { reasonCode: 'INVALID_JSON', severity: 'error', reason: 'Agent JSON 顶层必须是对象' }, { home, platform }));
+    out.agents.push(makeBrokenItem(scope, displayPath, { reasonCode: 'INVALID_JSON', severity: 'error', reason: 'Agent JSON 顶层必须是对象' }, { home, platform }));
     return;
   }
   const agentName = typeof parsed.name === 'string' ? parsed.name.trim() : '';
   const agentDesc = typeof parsed.description === 'string' ? parsed.description.trim() : '';
   if (!agentName || !agentDesc) {
-    out.agents.push(makeBrokenItem(scope, fullPath, {
+    out.agents.push(makeBrokenItem(scope, displayPath, {
       reasonCode: 'MISSING_REQUIRED_FIELD',
       severity: 'error',
       reason: !agentName ? 'Agent JSON 缺少非空 name 字段' : 'Agent JSON 缺少非空 description 字段',
@@ -875,28 +920,29 @@ async function checkAgentFile(scope, fullPath, name, depth, realAnchor, out, { h
   }
   const nameRes = validateAgentName(agentName);
   if (!nameRes.ok) {
-    out.agents.push(makeBrokenItem(scope, fullPath, nameRes, { home, platform }));
+    out.agents.push(makeBrokenItem(scope, displayPath, nameRes, { home, platform }));
   }
 }
 
-async function scanSkillsDir(scope, anchorPath, realAnchor, out, { home, platform }) {
+async function scanSkillsDir(scope, displayAnchorPath, realAnchor, out, { home, platform }) {
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  const skillsDir = pathApi.join(anchorPath, 'skills');
-  const rootCheck = await resolveSafeSubdir(skillsDir, realAnchor, { platform });
+  const fsSkillsDir = pathApi.join(realAnchor, 'skills');
+  const dispSkillsDir = pathApi.join(displayAnchorPath, 'skills');
+  const rootCheck = await resolveSafeSubdir(fsSkillsDir, realAnchor, { platform });
   if (rootCheck.missing) return;
   if (rootCheck.error) {
-    out.skills.push(makeBrokenItem(scope, skillsDir, rootCheck.error, { home, platform }));
+    out.skills.push(makeBrokenItem(scope, dispSkillsDir, rootCheck.error, { home, platform }));
     return;
   }
 
   let entries;
   try {
-    entries = await fsp.readdir(skillsDir, { withFileTypes: true });
+    entries = await fsp.readdir(rootCheck.realDir, { withFileTypes: true });
   } catch {
-    out.skills.push(makeBrokenItem(scope, skillsDir, { reasonCode: 'UNREADABLE', severity: 'error', reason: 'skills 目录不可读' }, { home, platform }));
+    out.skills.push(makeBrokenItem(scope, dispSkillsDir, { reasonCode: 'UNREADABLE', severity: 'error', reason: 'skills 目录不可读' }, { home, platform }));
     return;
   }
-  entries.sort((a, b) => a.name.localeCompare(b.name));
+  entries.sort(cmpCodePoint);
 
   let scannedCount = 0;
   for (const ent of entries) {
@@ -907,67 +953,85 @@ async function scanSkillsDir(scope, anchorPath, realAnchor, out, { home, platfor
       break;
     }
 
-    const entryPath = pathApi.join(skillsDir, ent.name);
+    const fsEntryPath = pathApi.join(rootCheck.realDir, ent.name);
+    const dispEntryPath = pathApi.join(dispSkillsDir, ent.name);
+    let skillRealDir = null;
+
     if (ent.isSymbolicLink()) {
       let realTarget;
       try {
-        realTarget = await fsp.realpath(entryPath);
+        realTarget = await fsp.realpath(fsEntryPath);
       } catch {
-        out.skills.push(makeBrokenItem(scope, entryPath, { reasonCode: 'BROKEN_SYMLINK', severity: 'error', reason: '技能符号链接已损坏或存在循环引用' }, { home, platform }));
+        out.skills.push(makeBrokenItem(scope, dispEntryPath, { reasonCode: 'BROKEN_SYMLINK', severity: 'error', reason: '技能符号链接已损坏或存在循环引用' }, { home, platform }));
         continue;
       }
       if (!isStrictlyInsideDir(realAnchor, realTarget, { platform })) {
-        out.skills.push(makeBrokenItem(scope, entryPath, { reasonCode: 'SYMLINK_OUTSIDE_ROOT', severity: 'error', reason: '技能符号链接指向所属配置目录之外，出于安全策略已跳过' }, { home, platform }));
+        out.skills.push(makeBrokenItem(scope, dispEntryPath, { reasonCode: 'SYMLINK_OUTSIDE_ROOT', severity: 'error', reason: '技能符号链接指向所属配置目录之外，出于安全策略已跳过' }, { home, platform }));
         continue;
       }
       let targetStat;
       try {
         targetStat = await fsp.lstat(realTarget);
       } catch {
-        out.skills.push(makeBrokenItem(scope, entryPath, { reasonCode: 'UNREADABLE', severity: 'error', reason: '技能符号链接目标不可访问' }, { home, platform }));
+        out.skills.push(makeBrokenItem(scope, dispEntryPath, { reasonCode: 'UNREADABLE', severity: 'error', reason: '技能符号链接目标不可访问' }, { home, platform }));
         continue;
       }
       if (!targetStat.isDirectory()) continue;
-    } else if (!ent.isDirectory()) {
+      skillRealDir = realTarget;
+    } else if (ent.isDirectory()) {
+      let realSub;
+      try {
+        realSub = await fsp.realpath(fsEntryPath);
+      } catch {
+        out.skills.push(makeBrokenItem(scope, dispEntryPath, { reasonCode: 'UNREADABLE', severity: 'error', reason: '技能子目录无法解析真实路径' }, { home, platform }));
+        continue;
+      }
+      if (!isStrictlyInsideDir(realAnchor, realSub, { platform })) {
+        out.skills.push(makeBrokenItem(scope, dispEntryPath, { reasonCode: 'SYMLINK_OUTSIDE_ROOT', severity: 'error', reason: '技能子目录真实路径越出所属配置目录，出于安全策略已跳过' }, { home, platform }));
+        continue;
+      }
+      skillRealDir = realSub;
+    } else {
       // 跳过 skills/ 下的顶层普通文件（如 README.md / LICENSE）
       continue;
     }
 
-    // 定位 SKILL.md 或 skill.md（精确枚举目录项以兼容大小写敏感与不敏感系统）
+    // 定位 SKILL.md 或 skill.md（基于已校验真实目录，兼容大小写敏感与不敏感系统）
     let subNames;
     try {
-      subNames = await fsp.readdir(entryPath);
+      subNames = await fsp.readdir(skillRealDir);
     } catch {
-      out.skills.push(makeBrokenItem(scope, entryPath, { reasonCode: 'UNREADABLE', severity: 'error', reason: '技能子目录不可读' }, { home, platform }));
+      out.skills.push(makeBrokenItem(scope, dispEntryPath, { reasonCode: 'UNREADABLE', severity: 'error', reason: '技能子目录不可读' }, { home, platform }));
       continue;
     }
     const skillMdName = subNames.find((n) => n === 'SKILL.md') || subNames.find((n) => n === 'skill.md');
     if (!skillMdName) {
-      out.skills.push(makeBrokenItem(scope, entryPath, { reasonCode: 'MISSING_SKILL_MD', severity: 'warning', reason: '技能目录缺少 SKILL.md 文件' }, { home, platform }));
+      out.skills.push(makeBrokenItem(scope, dispEntryPath, { reasonCode: 'MISSING_SKILL_MD', severity: 'warning', reason: '技能目录缺少 SKILL.md 文件' }, { home, platform }));
       continue;
     }
-    const skillMdPath = pathApi.join(entryPath, skillMdName);
-    const readRes = await readRegularFileSafe(skillMdPath, realAnchor, AGENT_SKILL_MAX_BYTES, { platform });
+    const fsSkillMdPath = pathApi.join(skillRealDir, skillMdName);
+    const dispSkillMdPath = pathApi.join(dispEntryPath, skillMdName);
+    const readRes = await readRegularFileSafe(fsSkillMdPath, realAnchor, AGENT_SKILL_MAX_BYTES, { platform });
     if (readRes.missing) {
-      out.skills.push(makeBrokenItem(scope, entryPath, { reasonCode: 'MISSING_SKILL_MD', severity: 'warning', reason: '技能目录缺少 SKILL.md 文件' }, { home, platform }));
+      out.skills.push(makeBrokenItem(scope, dispEntryPath, { reasonCode: 'MISSING_SKILL_MD', severity: 'warning', reason: '技能目录缺少 SKILL.md 文件' }, { home, platform }));
       continue;
     }
     if (readRes.error) {
-      out.skills.push(makeBrokenItem(scope, skillMdPath, readRes.error, { home, platform }));
+      out.skills.push(makeBrokenItem(scope, dispSkillMdPath, readRes.error, { home, platform }));
       continue;
     }
     const fmRes = validateMarkdownFrontmatter(readRes.text, { kind: 'skill' });
     if (!fmRes.ok) {
-      out.skills.push(makeBrokenItem(scope, skillMdPath, fmRes, { home, platform }));
+      out.skills.push(makeBrokenItem(scope, dispSkillMdPath, fmRes, { home, platform }));
     }
   }
 }
 
-async function scanHooksFile(scope, filePath, realAnchor, out, { home, platform }) {
-  const readRes = await readRegularFileSafe(filePath, realAnchor, SETTINGS_SCAN_MAX_BYTES, { platform });
+async function scanHooksFile(scope, fsFilePath, displayFilePath, realAnchor, out, { home, platform }) {
+  const readRes = await readRegularFileSafe(fsFilePath, realAnchor, SETTINGS_SCAN_MAX_BYTES, { platform });
   if (readRes.missing) return;
   if (readRes.error) {
-    out.hooks.push(makeBrokenItem(scope, filePath, readRes.error, { home, platform }));
+    out.hooks.push(makeBrokenItem(scope, displayFilePath, readRes.error, { home, platform }));
     return;
   }
 
@@ -975,18 +1039,19 @@ async function scanHooksFile(scope, filePath, realAnchor, out, { home, platform 
   try {
     parsed = JSON.parse(readRes.text.replace(/^\uFEFF/, ''));
   } catch {
-    out.hooks.push(makeBrokenItem(scope, filePath, { reasonCode: 'INVALID_JSON', severity: 'error', reason: '设置文件 JSON 语法损坏' }, { home, platform }));
+    out.hooks.push(makeBrokenItem(scope, displayFilePath, { reasonCode: 'INVALID_JSON', severity: 'error', reason: '设置文件 JSON 语法损坏' }, { home, platform }));
     return;
   }
   if (!isPlainObject(parsed)) {
-    out.hooks.push(makeBrokenItem(scope, filePath, { reasonCode: 'INVALID_JSON', severity: 'error', reason: '设置文件顶层必须是 JSON 对象' }, { home, platform }));
+    out.hooks.push(makeBrokenItem(scope, displayFilePath, { reasonCode: 'INVALID_JSON', severity: 'error', reason: '设置文件顶层必须是 JSON 对象' }, { home, platform }));
     return;
   }
   if (!Object.hasOwn(parsed, 'hooks') || parsed.hooks === undefined) return;
   if (!isPlainObject(parsed.hooks)) {
-    out.hooks.push(makeBrokenItem(scope, filePath, { reasonCode: 'INVALID_HOOKS_CONTAINER', severity: 'error', reason: 'hooks 配置必须是普通对象' }, { home, platform }));
+    out.hooks.push(makeBrokenItem(scope, displayFilePath, { reasonCode: 'INVALID_HOOKS_CONTAINER', severity: 'error', reason: 'hooks 配置必须是普通对象' }, { home, platform }));
     return;
   }
+  const filePath = displayFilePath;
 
   // 单文件内事件键 + 分组 + hook 项共享 500 检查单元上限
   let units = 0;
@@ -1180,12 +1245,19 @@ async function scanHooksFile(scope, filePath, realAnchor, out, { home, platform 
   }
 }
 
-async function scanScopeRoot(scope, anchorPath, realAnchor, out, { home, platform }) {
+async function scanScopeRoot(scope, displayAnchorPath, realAnchor, out, { home, platform }) {
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  await scanAgentsDir(scope, anchorPath, realAnchor, out, { home, platform });
-  await scanSkillsDir(scope, anchorPath, realAnchor, out, { home, platform });
+  await scanAgentsDir(scope, displayAnchorPath, realAnchor, out, { home, platform });
+  await scanSkillsDir(scope, displayAnchorPath, realAnchor, out, { home, platform });
   for (const fileName of ['settings.json', 'settings.local.json']) {
-    await scanHooksFile(scope, pathApi.join(anchorPath, fileName), realAnchor, out, { home, platform });
+    await scanHooksFile(
+      scope,
+      pathApi.join(realAnchor, fileName),
+      pathApi.join(displayAnchorPath, fileName),
+      realAnchor,
+      out,
+      { home, platform },
+    );
   }
 }
 
@@ -1467,10 +1539,10 @@ export function parseDoctorOutput(rawStdout, rawStderr = '', { truncated = false
   const stderrTrim = sanitizedStderr.trim();
   const stderrSummary = stderrTrim ? sliceCodePointsSafe(stderrTrim, 1024) : null;
 
-  const hasValidReport = /claude\s+code\s+doctor/i.test(rawOutput)
-    || /(?:^|\n)\s*Diagnostics\s*(?:\n|$)/i.test(rawOutput)
-    || /(?:^|\n)\s*Connectivity\s*(?:\n|$)/i.test(rawOutput)
-    || /Currently\s+running\s*:/i.test(rawOutput);
+  const hasValidReport = /claude[ \t]+code[ \t]+doctor/i.test(rawOutput)
+    || /^[ \t]*Diagnostics[ \t]*$/im.test(rawOutput)
+    || /^[ \t]*Connectivity[ \t]*$/im.test(rawOutput)
+    || /Currently[ \t]+running[ \t]*:/i.test(rawOutput);
 
   const sections = {
     diagnostics: [],
@@ -1576,6 +1648,53 @@ function killDoctorTree(pid, platform = process.platform) {
   t.unref?.();
 }
 
+/**
+ * 构造并清洗 claude doctor 子进程环境变量：
+ * - 支持传入自定义 env（env !== process.env 时与 baseCleanEnv 一致合并）；
+ * - 跨平台处理 Windows 环境变量名大小写不敏感（剔除全部 CLAUDE_CONFIG_DIR 变体，任一非空非法值置 configDirSanitized=true；
+ *   仅空串维持 false；仅存在合法绝对路径时以规范键 CLAUDE_CONFIG_DIR 保留）。
+ */
+export function prepareDoctorChildEnv({
+  env = process.env,
+  platform = process.platform,
+  baseCleanEnv = cleanChildEnv(),
+} = {}) {
+  const childEnv = { ...(baseCleanEnv && typeof baseCleanEnv === 'object' ? baseCleanEnv : {}) };
+  if (env && typeof env === 'object' && env !== process.env) {
+    // 同步调用方注入的 CLAUDE_CONFIG_DIR 变体（先清空 baseCleanEnv 中所有大小写变体，避免进程环境污染注入 env）
+    for (const [k] of findEnvKeyEntries(childEnv, 'CLAUDE_CONFIG_DIR', platform)) {
+      delete childEnv[k];
+    }
+    for (const [k, v] of findEnvKeyEntries(env, 'CLAUDE_CONFIG_DIR', platform)) {
+      if (v !== undefined) childEnv[k] = v;
+    }
+  }
+
+  const matched = findEnvKeyEntries(childEnv, 'CLAUDE_CONFIG_DIR', platform);
+  for (const [k] of matched) delete childEnv[k];
+
+  let configDirSanitized = false;
+  const nonEmpty = matched.filter(([, v]) => v !== undefined && v !== null && v !== '');
+  if (nonEmpty.length > 0) {
+    const hasInvalid = nonEmpty.some(([, v]) => typeof v !== 'string' || !isStrictAbsolutePath(v, platform));
+    if (hasInvalid) {
+      configDirSanitized = true;
+    } else {
+      const exact = nonEmpty.find(([k]) => k === 'CLAUDE_CONFIG_DIR');
+      childEnv.CLAUDE_CONFIG_DIR = exact ? exact[1] : nonEmpty[0][1];
+    }
+  }
+  return { childEnv, configDirSanitized };
+}
+
+function maskHomeInMessage(msg, home, platform) {
+  if (typeof msg !== 'string' || !msg) return '';
+  if (typeof home !== 'string' || !home) return msg;
+  const escapedHome = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(escapedHome, platform === 'win32' ? 'gi' : 'g');
+  return msg.replace(re, '~');
+}
+
 const doctorInFlight = new Map(); // runKey -> Promise<{ status, body }>
 
 export async function runClaudeDoctor({
@@ -1646,18 +1765,7 @@ export async function runClaudeDoctor({
         runCwd = tmpDir;
       }
 
-      const childEnv = cleanChildEnv();
-      let configDirSanitized = false;
-      if (Object.hasOwn(childEnv, 'CLAUDE_CONFIG_DIR')) {
-        const val = childEnv.CLAUDE_CONFIG_DIR;
-        if (val === '') {
-          delete childEnv.CLAUDE_CONFIG_DIR;
-          configDirSanitized = false;
-        } else if (!isStrictAbsolutePath(val, platform)) {
-          delete childEnv.CLAUDE_CONFIG_DIR;
-          configDirSanitized = true;
-        }
-      }
+      const { childEnv, configDirSanitized } = prepareDoctorChildEnv({ env, platform });
 
       const timeoutMs = resolveDoctorTimeoutMs(env);
       const spec = claudeExecSpec(cli.path, ['doctor'], platform);
@@ -1748,11 +1856,15 @@ export async function runClaudeDoctor({
         if (execRes.spawnError.code === 'ENOENT') {
           return { status: 503, body: { code: 'CLI_UNAVAILABLE', error: '无法启动 Claude Code CLI（可执行文件不存在）' } };
         }
+        const safeSpawnErr = cleanText(
+          maskHomeInMessage(sanitizeDoctorText(String(execRes.spawnError.message || '启动 claude doctor 失败')), home, platform),
+          300,
+        ) || '启动 claude doctor 失败';
         return {
           status: 502,
           body: {
             code: 'DOCTOR_FAILED',
-            error: cleanText(String(execRes.spawnError.message || '启动 claude doctor 失败'), 300),
+            error: safeSpawnErr,
             exitCode: null,
             signal: null,
             rawOutput: '',

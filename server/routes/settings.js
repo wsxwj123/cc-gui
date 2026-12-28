@@ -5,7 +5,7 @@ import { readFile, writeFile, mkdir, copyFile, unlink, readdir, rename, chmod, s
 import { existsSync } from 'fs';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
-import { join, isAbsolute, dirname } from 'path';
+import path, { join, isAbsolute, dirname } from 'path';
 import { homedir } from 'os';
 import { randomUUID } from 'crypto';
 import { checkWorkspacePath, checkFileInsideDir, isPathInside, resolveProjectDirName } from '../utils/safe-path.js';
@@ -61,7 +61,8 @@ const SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
 const parseJsonStripBom = (raw) => JSON.parse(String(raw || '').replace(/^\uFEFF/, ''));
 
 export function resolveSettingsPath(env = process.env, home = homedir(), platform = process.platform) {
-  return join(resolveEffectiveConfigDir(env, home, platform), 'settings.json');
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  return pathApi.join(resolveEffectiveConfigDir(env, home, platform), 'settings.json');
 }
 
 export function enqueueSettingsWrite(fn) {

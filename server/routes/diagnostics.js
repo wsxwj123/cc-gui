@@ -15,7 +15,8 @@ router.get('/diagnostics/local', async (req, res) => {
     }
     return res.status(200).json(result.body);
   } catch (err) {
-    return res.status(500).json({ code: 'DIAGNOSTICS_ERROR', error: err?.message || '本地诊断执行失败' });
+    console.warn('[diagnostics] local error:', err?.code || err?.name || 'Error');
+    return res.status(500).json({ code: 'DIAGNOSTICS_ERROR', error: '本地诊断执行失败' });
   }
 });
 
@@ -30,7 +31,8 @@ router.post('/diagnostics/doctor', async (req, res) => {
     const result = await runClaudeDoctor({ cwd: hasCwd ? body.cwd : undefined });
     return res.status(result.status).json(result.body);
   } catch (err) {
-    return res.status(500).json({ code: 'DOCTOR_ERROR', error: err?.message || '运行 claude doctor 失败' });
+    console.warn('[diagnostics] doctor error:', err?.code || err?.name || 'Error');
+    return res.status(500).json({ code: 'DOCTOR_ERROR', error: '运行 claude doctor 失败' });
   }
 });
 
