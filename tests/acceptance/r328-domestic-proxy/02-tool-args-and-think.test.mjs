@@ -261,15 +261,36 @@ test('T10 <think> 纯空白丢弃、未闭合冲刷、孤立 </think> 保留与 
     res.writeHead(200, { 'content-type': SSE_CT, connection: 'close' });
     await writeChunk(res, oaChunk({ content: '甲<th' }));
     await writeChunk(res, oaChunk({ reasoning_content: '外置思考' }));
-    await writeChunk(res, oaChunk({ content: 'ink>内联思考</think>乙' }));
+    await writeChunk(res, oaChunk({ content: '<think>内联思考</think>乙' }));
     await writeChunk(res, oaChunk({}, 'stop'));
     await writeChunk(res, oaData('[DONE]'));
     res.end();
   });
   const rDual = await callOa(true);
-  const { blocks: dualBlocks } = reconstructSseBlocks(rDual.text);
+  assert.equal(rDual.status, 200, `双通道流式响应应为 200，实际 ${rDual.status}`);
+  const { events: dualEvents, blocks: dualBlocks } = reconstructSseBlocks(rDual.text);
+  assert.ok(dualEvents.some((e) => e.event === 'message_stop'), '双通道流式响应应正常结束并发送 message_stop');
+  assert.ok(dualBlocks.length >= 3, `双通道应至少产出 [text, thinking..., text] 语义块，实际 ${JSON.stringify(dualBlocks)}`);
+  for (let i = 0; i < dualBlocks.length; i += 1) {
+    assert.equal(dualBlocks[i].index, i, `双通道块序号应从 0 严格连续，位置 ${i} 实际 ${dualBlocks[i].index}`);
+  }
+  assert.equal(dualBlocks[0]?.type, 'text', `首块应为 text，实际 ${JSON.stringify(dualBlocks[0])}`);
+  assert.equal(dualBlocks[0]?.text, '甲<th', `半截标签前缀应按到达顺序先冲刷至正文且不丢字节，实际 ${JSON.stringify(dualBlocks[0]?.text)}`);
+  const midBlocks = dualBlocks.slice(1, -1);
+  assert.ok(
+    midBlocks.length >= 1 && midBlocks.every((b) => b.type === 'thinking' && b.thinking.trim().length > 0),
+    `中间块应全部为非空 thinking 块，实际 ${JSON.stringify(midBlocks)}`,
+  );
+  const midThinking = midBlocks.map((b) => b.thinking).join('');
+  assert.equal(midThinking, '外置思考内联思考', `外置思考与内联思考应按到达顺序完整输出且标签状态未损坏，实际 ${JSON.stringify(midThinking)}`);
+  const lastBlock = dualBlocks[dualBlocks.length - 1];
+  assert.equal(lastBlock?.type, 'text', `尾块应为 text，实际 ${JSON.stringify(lastBlock)}`);
+  assert.equal(lastBlock?.text, '乙', `闭合 </think> 后的正文应完整输出，实际 ${JSON.stringify(lastBlock?.text)}`);
   const allText = dualBlocks.filter((b) => b.type === 'text').map((b) => b.text).join('');
-  const allThink = dualBlocks.filter((b) => b.type === 'thinking').map((b) => b.thinking).join('');
-  assert.equal(allText, '甲乙', `双通道正文不应丢字节或损坏标签，实际 ${JSON.stringify(allText)}`);
-  assert.ok(allThink.includes('外置思考') && allThink.includes('内联思考'), `双通道思考应完整保留，实际 ${JSON.stringify(allThink)}`);
+  assert.equal(allText, '甲<th乙', `双通道正文不应丢字节或乱序，实际 ${JSON.stringify(allText)}`);
+  assert.ok(
+    !allText.includes('<think>') && !allText.includes('</think>')
+      && !midThinking.includes('<think>') && !midThinking.includes('</think>'),
+    `不应残留未解释的 <think> 或 </think>，text=${JSON.stringify(allText)}, thinking=${JSON.stringify(midThinking)}`,
+  );
 });
