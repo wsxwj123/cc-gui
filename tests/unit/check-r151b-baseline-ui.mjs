@@ -161,10 +161,16 @@ const EXPECTED = {
   //   侧栏视图按钮补充 data-testid="sidebar-view-menu-btn" 与筛选状态徽标容器(+648 字节,sidebar 10355→11003、
   //   sidebar-collapsed 8066→8714,差值完全相等且非置顶态下会话行 0 字节变动;seed 补齐 hiddenProjects:[] 对齐水合后挂载态);
   //   总开关关时不得出现 xs-* / xsession-* 守卫照旧生效。
-  'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'send-btn'], len: 5378, sha: 'fa81beb91774aed4' },
-  'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'queue-btn', 'stop-btn'], len: 6180, sha: 'd1cd78944ea447ff' },
-  sidebar: { testids: ['session-actions-btn', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 11003, sha: 'c46548b16b52fd66' },
-  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8714, sha: '63673b5061292e6e' },
+  // r323/r324/r324b 同步(只读渲染,三个场景 turn-text / turn-tool / tool-group 的长度与指纹逐字不变):
+  //   ① r323/r324 通用悬停与高度/圆角样式收敛导致 input-streaming 6180→6211(+31 字节)、sidebar-collapsed 8714→8743(+29 字节);
+  //   ② r324b 将 ChatInput send-btn 改为圆角矩形「发送 + 图标」钮并补 type="button"/aria-label/whitespace-nowrap(+187 字节),
+  //      叠加 ① 共 +218 字节:input-idle 5378→5596;
+  //   ③ r324b 为 SessionItem 的 session-actions 补 md:group-focus-within:opacity-100 及按钮 type/aria-label/aria-expanded(每行 +88 字节 × 2 = +176 字节),
+  //      叠加 ① 共 +205 字节:sidebar 11003→11208;testid / cgui 集合完全不变,总开关关时不得出现 xs-* / xsession-* 守卫照旧生效。
+  'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'send-btn'], len: 5596, sha: '713fca2eaa98dd37' },
+  'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'queue-btn', 'stop-btn'], len: 6211, sha: '2ad593c0e1255ed2' },
+  sidebar: { testids: ['session-actions-btn', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 11208, sha: 'ff6c9429b0e6f198' },
+  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8743, sha: '126c877a8cde8c08' },
 };
 
 const renderer = await loadRenderer();

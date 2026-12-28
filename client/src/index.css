@@ -5,6 +5,13 @@
 [data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) .cgui-action-label {
   display: none;
 }
+[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) [data-cgui="send-btn"],
+[data-cgui-pane-split][data-pane-count]:not([data-pane-count="1"]) [data-testid="home-send"] {
+  width: 32px;
+  padding-left: 0;
+  padding-right: 0;
+  gap: 0;
+}
 
 /* genui 的 --dsw-* 别名层(PLAN r64 §1.6)。必须在 :root 上、必须先于业务样式导入。 */
 @import "./genui/host/genui-tokens.css";
@@ -174,9 +181,9 @@
   --font-reading: 'DM Sans', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 
-  /* ── Canvas — 默认主题:三层明度台阶(侧栏 #F6F6F8 < 画布 #FAFAFB < 抬升面 #FFFFFF) ─── */
+  /* ── Canvas — 默认主题:三层明度台阶(侧栏 #F3F3F6 < 画布 #FAFAFB < 抬升面 #FFFFFF) ─── */
   --color-canvas: #FAFAFB;
-  --color-canvas-warm: #F6F6F8;
+  --color-canvas-warm: #F3F3F6;
   --color-canvas-deep: #E4E4E8;
   --color-canvas-sunken: #D1D1D7;
 
@@ -296,6 +303,7 @@
   --cgui-brand-border: rgba(196, 90, 54, 0.48);
   --cgui-rail-bg: #EFEFF3;
   --cgui-surface-elevated: #FFFFFF;
+  --cg-border-subtle: color-mix(in srgb, var(--color-ink) 8%, transparent);
 
   /* r323: 交互悬停层(2) + 状态语义层(13) + 分类标签层(4) = 19 个语义/分类色变量 */
   --cg-hover:         color-mix(in srgb, var(--color-ink) 5%, transparent);
@@ -356,6 +364,7 @@
   --cgui-brand-border: rgba(217, 110, 72, 0.55);
   --cgui-rail-bg: #131316;
   --cgui-surface-elevated: #222227;
+  --cg-border-subtle: color-mix(in srgb, var(--color-ink) 10%, transparent);
 
   --color-success: #22C55E;
   --color-error: #EF4444;
@@ -1792,7 +1801,7 @@
   html { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
 }
 
-html, body { overscroll-behavior: none; }
+html, body { overscroll-behavior: none; background-color: var(--color-canvas); }
 
 body {
   font-family: var(--font-ui);
@@ -1948,7 +1957,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) [data-cgui="sidebar"].sidebar-flank {
   background: color-mix(in srgb, var(--color-canvas-warm) var(--surface-alpha), transparent);
 }
-:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) [data-cgui="sidebar"].sidebar-flank .sidebar-item:hover,
+:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) [data-cgui="sidebar"].sidebar-flank .sidebar-item:not(.active):hover,
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) [data-cgui="sidebar"].sidebar-flank .hover\:bg-canvas-warm:hover {
   background: color-mix(in srgb, var(--color-ink) 5.5%, transparent);
 }
@@ -1971,14 +1980,25 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   background: var(--cgui-surface-elevated);
   border: 1px solid var(--color-canvas-sunken);
   border-radius: var(--radius-popover);
-  box-shadow: 0 2px 10px -4px rgba(0, 0, 0, 0.07);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
 }
 :where(:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .chat-composer,
 :where(:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .cgui-home-composer,
 :where(:root[data-theme="auto"]:where([data-theme-system="dark"]):not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .chat-composer,
 :where(:root[data-theme="auto"]:where([data-theme-system="dark"]):not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .cgui-home-composer {
   border-color: var(--color-canvas-deep);
-  box-shadow: 0 4px 14px -6px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
+}
+:where(:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-theme^="wechat-"]):not([data-cgui-skin])) .chat-user-bubble {
+  background: var(--cgui-surface-elevated);
+  border-color: var(--cg-border-subtle);
+  border-radius: 12px 12px 4px 12px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+}
+:where(:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-theme^="wechat-"]):not([data-cgui-skin])) .chat-user-bubble,
+:where(:root[data-theme="auto"]:where([data-theme-system="dark"]):not([data-cgui-theme^="glass-classic"]):not([data-cgui-theme^="wechat-"]):not([data-cgui-skin])) .chat-user-bubble {
+  border-color: rgba(255, 255, 255, 0.09);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
 }
 :where(:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .cgui-home-composer:focus-within {
   border-color: var(--cgui-brand-border);
@@ -2002,21 +2022,18 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   box-shadow: none;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
-:root[data-cgui-theme^="glass-classic"] .cgui-quick-tile {
-  border-radius: 10px;
-}
-.cgui-quick-tile:hover {
+.cgui-quick-tile:hover:not(.is-active) {
   background: var(--cg-hover);
   color: var(--color-ink);
-  border-color: color-mix(in srgb, var(--color-ink) 12%, transparent);
+  border-color: transparent;
   box-shadow: none;
 }
 .cgui-quick-tile.is-active {
-  background: var(--color-accent);
-  color: var(--color-on-accent);
-  border-color: var(--color-accent);
+  background: var(--cgui-surface-elevated);
+  color: var(--color-ink);
+  border-color: var(--cg-border-subtle);
   font-weight: 500;
-  box-shadow: 0 2px 5px color-mix(in srgb, var(--color-accent) 26%, transparent);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 :root[data-theme="dark"] .cgui-quick-tile,
 :root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile {
@@ -2024,16 +2041,27 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   border-color: transparent;
   box-shadow: none;
 }
-:root[data-theme="dark"] .cgui-quick-tile:hover,
-:root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile:hover {
+:root[data-theme="dark"] .cgui-quick-tile:hover:not(.is-active),
+:root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile:hover:not(.is-active) {
   background: var(--cg-hover);
-  border-color: color-mix(in srgb, var(--color-ink) 16%, transparent);
+  color: var(--color-ink);
+  border-color: transparent;
+  box-shadow: none;
 }
 :root[data-theme="dark"] .cgui-quick-tile.is-active,
 :root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile.is-active {
-  background: var(--color-ink);
-  color: var(--color-canvas);
-  border-color: var(--color-ink);
+  background: var(--cgui-surface-elevated);
+  color: var(--color-ink);
+  border-color: rgba(255, 255, 255, 0.09);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+:root[data-cgui-theme^="glass-classic"] .cgui-quick-tile {
+  border-radius: 10px;
+  -webkit-backdrop-filter: var(--backdrop-soft);
+  backdrop-filter: var(--backdrop-soft);
+}
+:root[data-cgui-theme^="glass-classic"] .cgui-quick-tile.is-active {
+  background: var(--glass-thick-bg);
 }
 
 /* r276: 面板拖拽期间暂停过渡动画与 iframe 指针事件，保障 120fps 零卡顿跟手 */
@@ -2360,8 +2388,35 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 .sidebar-item.active::before, .sidebar-item:hover::before {
   opacity: 1; transform: scaleY(1);
 }
-:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active::before {
-  background: var(--cgui-brand);
+:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item {
+  border: 1px solid transparent;
+}
+:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active {
+  background: var(--cgui-surface-elevated);
+  border-color: var(--cg-border-subtle);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active,
+:root[data-theme="auto"]:where([data-theme-system="dark"]):not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active {
+  background: var(--cgui-surface-elevated);
+  border-color: rgba(255, 255, 255, 0.09);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.30);
+}
+:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item::before {
+  display: none;
+}
+:root[data-cgui-theme^="glass-classic"] [data-cgui="session-active-dot"],
+:root[data-cgui-skin] [data-cgui="session-active-dot"] {
+  display: none;
+}
+@media (min-width: 768px) {
+  :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active + [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
+    background: var(--cgui-surface-elevated);
+  }
+  :root[data-cgui-theme^="glass-classic"] .sidebar-item.active + [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]),
+  :root[data-cgui-skin] .sidebar-item.active + [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
+    background: transparent;
+  }
 }
 
 /* ════════════════════════════════════════════════════════════════
@@ -2698,6 +2753,10 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   color: var(--color-ink-faint);
   box-shadow: none;
 }
+:root[data-cgui-skin] [data-cgui="send-btn"]:disabled,
+:root[data-cgui-skin] [data-testid="home-send"]:disabled {
+  opacity: 0.45;
+}
 
 /* ── Phone app shell ─────────────────────────────────────────── */
 @media (max-width: 767px) {
@@ -2843,9 +2902,11 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 
   .chat-composer .btn-accent,
   .chat-composer button[title="发送"] {
-    width: 38px;
-    height: 38px;
-    min-width: 38px;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    padding-left: 0;
+    padding-right: 0;
   }
 }
 
@@ -3420,6 +3481,19 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 @container (max-width: 400px) {
   .cgui-perm-label, .cgui-effort-label { display: none; }
   .cgui-model-label { max-width: 72px; }
+}
+@container (max-width: 360px) {
+  .cgui-composer-tools [data-cgui="send-btn"] .cgui-action-label,
+  .cgui-composer-tools [data-testid="home-send"] .cgui-action-label {
+    display: none;
+  }
+  .cgui-composer-tools [data-cgui="send-btn"],
+  .cgui-composer-tools [data-testid="home-send"] {
+    width: 32px;
+    padding-left: 0;
+    padding-right: 0;
+    gap: 0;
+  }
 }
 @container (max-width: 300px) {
   .cgui-composer-tools .cgui-action-label { display: none; }

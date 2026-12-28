@@ -498,7 +498,7 @@ async function postPermissionMode(sessionId, mode, prevMode) {
 // base 字段,改 id 会让用户已选主题与已装皮肤失配。
 export const THEME_FAMILIES = [
   { id: 'default', name: '默认',
-    light: { id: '', bg: '#FAFAFB', bg2: '#F6F6F8', fg: '#18181B', accent: '#C45A36' },
+    light: { id: '', bg: '#FAFAFB', bg2: '#F3F3F6', fg: '#18181B', accent: '#C45A36' },
     dark:  { id: '', bg: '#161619', bg2: '#1D1D21', fg: '#F4F4F6', accent: '#D96E48' } },
   // r277: 精选 9 套高质感浅/深双态配色（与默认「曜石暖陶」同源三层灰阶与高对比度校对）
   { id: 'porcelain-teal', name: '青瓷静石',
@@ -599,9 +599,15 @@ function initFavoriteFonts() {
   const v = readLs('cgui-font-favorites', []);
   return Array.isArray(v) ? v : [];
 }
-// Apply a reading-font value to the <html> --font-reading custom property.
+// Apply a reading-font value to both --font-reading and --font-ui on <html>
+// so the full interface (home, sidebar, topbar, inputs, chat prose) follows the
+// user's choice while --font-mono stays intact for code and tabular figures.
 export function applyReadingFont(id) {
-  try { document.documentElement.style.setProperty('--font-reading', readingFontCss(sanitizeReadingFontId(id))); } catch {}
+  try {
+    const safeId = sanitizeReadingFontId(id);
+    document.documentElement.style.setProperty('--font-reading', readingFontCss(safeId));
+    document.documentElement.style.setProperty('--font-ui', readingFontCss(safeId));
+  } catch {}
 }
 
 // Monotonic counter for fresh stable pane identity tokens (see paneIds).

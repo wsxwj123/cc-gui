@@ -41,7 +41,7 @@ export const PANEL_MAP_ORDER = Object.freeze([
 // 14 个功能面板白名单（硬排除独立底栏入口 settings）
 export const TOOL_PANEL_IDS = Object.freeze(PANEL_MAP_ORDER.filter((id) => id !== 'settings'));
 
-export const DEFAULT_PINNED_PANELS = Object.freeze(['files', 'mcp', 'skills', 'usage']);
+export const DEFAULT_PINNED_PANELS = Object.freeze(['files', 'mcp', 'skills', 'market']);
 
 export const EXPANDABLE_PANEL_IDS = Object.freeze(['term', 'changes', 'artifacts']);
 
@@ -148,7 +148,7 @@ export const PANEL_META = Object.freeze({
   market: Object.freeze({
     id: 'market',
     shortcutKey: null,
-    shortLabel: '市场',
+    shortLabel: '插件',
     label: '扩展市场（Skill · 插件 · MCP 浏览与安装）',
     scope: 'global',
     defaultWidth: 380,

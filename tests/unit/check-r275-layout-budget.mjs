@@ -73,7 +73,7 @@ check('1. 15 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   assert.ok(!TOOL_PANEL_IDS.includes('settings'), 'TOOL_PANEL_IDS 不得包含 settings');
   assert.ok(TOOL_PANEL_IDS.includes('automations'), 'TOOL_PANEL_IDS 须包含 automations');
   assert.ok(TOOL_PANEL_IDS.includes('artifacts'), 'TOOL_PANEL_IDS 须包含 artifacts');
-  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'mcp', 'skills', 'usage']);
+  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'mcp', 'skills', 'market']);
 
   const appSrc = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
   const m = appSrc.match(/const PANEL_MAP = \{([\s\S]*?)\n\};/);
@@ -104,6 +104,7 @@ check('1. 15 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   assert.equal(formatPanelShortcut('memory', true), '');
   assert.equal(formatPanelShortcut('automations', true), '');
   assert.equal(formatPanelShortcut('artifacts', true), '');
+  assert.equal(PANEL_META.market.shortLabel, '插件');
   assert.equal(PANEL_META.automations.shortLabel, '自动化');
   assert.equal(PANEL_META.automations.label, '定时自动化与收件箱');
   assert.equal(PANEL_META.artifacts.shortLabel, '制品');

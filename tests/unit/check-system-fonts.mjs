@@ -10,7 +10,7 @@ import {
 
 // ── 默认预设与 readingFontCss:预设 id 命中 css;安全系统族名回退;非法值拦截 ──
 assert.equal(DEFAULT_READING_FONT, 'sans', '默认阅读字体为 sans');
-const sansCss = "'DM Sans', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, system-ui, sans-serif";
+const sansCss = "'DM Sans', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, system-ui, sans-serif";
 assert.equal(readingFontCss('sans'), sansCss, '预设 sans 返回中英无衬线栈');
 assert.equal(
   readingFontCss('newsreader'),

@@ -1547,16 +1547,19 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               </button>
             ) : (
               <button
+                type="button"
                 data-cgui="send-btn"
                 onClick={() => handleSend()}
                 disabled={!!attachmentBlockReason(attachments) || (!text.trim() && attachments.length === 0) || disabled || rcLocked}
-                className="btn-accent shrink-0 w-8 h-8 rounded-full flex items-center justify-center"
+                className="btn-accent shrink-0 h-8 px-3.5 max-md:w-8 max-md:px-0 rounded-control text-[12px] font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5 max-md:gap-0"
                 title="发送"
+                aria-label="发送"
               >
+                <span className="cgui-action-label max-md:hidden whitespace-nowrap">发送</span>
                 {disabled ? (
-                  <Loader2 size={14} className="text-white/80 animate-spin" />
+                  <Loader2 size={13} className="animate-spin shrink-0" />
                 ) : (
-                  <Send size={14} className="text-white -mr-0.5" />
+                  <Send size={13} className="shrink-0" />
                 )}
               </button>
             )}

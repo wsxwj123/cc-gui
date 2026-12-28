@@ -565,7 +565,7 @@ test('T09 [B-SURF-3] 暖陶与晴空主题保留专属背景，自定义皮肤�
   expect(accent, '激活自定义皮肤后 --color-accent 应被皮肤覆盖').toBe('#2563EB');
 });
 
-test('T10 [B-SURF-4] 默认浅色呈现 #F6F6F8 / #FAFAFB / #FFFFFF 三层台阶与色卡预览，可达主题折叠行对比度合格', async ({ page }) => {
+test('T10 [B-SURF-4] 默认浅色呈现 #F3F3F6 / #FAFAFB / #FFFFFF 三层台阶与色卡预览，可达主题折叠行对比度合格', async ({ page }) => {
   await openDemoSession(page);
   await switchTheme(page, '浅色', '默认');
   const layers = await page.evaluate(() => {
@@ -586,7 +586,7 @@ test('T10 [B-SURF-4] 默认浅色呈现 #F6F6F8 / #FAFAFB / #FFFFFF 三层台阶
   });
   expect(toHex(parseRgba(layers.canvasVar)), `默认浅色主画布应为 #FAFAFB，实测：${layers.canvasVar}`).toBe('#FAFAFB');
   expect(toHex(parseRgba(layers.bodyBg)), `默认浅色 body 背景应为 #FAFAFB，实测：${layers.bodyBg}`).toBe('#FAFAFB');
-  expect(toHex(parseRgba(layers.sidebarBg)), `默认浅色侧栏底色应为 #F6F6F8，实测：${layers.sidebarBg}`).toBe('#F6F6F8');
+  expect(toHex(parseRgba(layers.sidebarBg)), `默认浅色侧栏底色应为 #F3F3F6，实测：${layers.sidebarBg}`).toBe('#F3F3F6');
 
   // 检查主题弹层底色（抬升面 #FFFFFF）及「默认」色卡预览画布色 (#FAFAFB)
   const pop = await openThemePopover(page, '配色');
@@ -711,7 +711,7 @@ test('T12 [B-THEME-2] 悬停态浅暗深亮清晰可辨；设置诊断状态块�
   // 1) 悬停顶栏主题按钮与侧栏「文件」按钮
   for (const [mode, fam, expectDark] of [['浅色', '默认', false], ['深色', '默认', true], ['深色', '靛青工坊', true], ['深色', '松烟苔绿', true]]) {
     await switchTheme(page, mode, fam);
-    const btn = page.locator('[data-cgui="topbar"]').getByRole('button', { name: '主题' }).first();
+    const btn = page.locator('[data-cgui="topbar"]').getByRole('button', { name: '外观' }).first();
     await page.mouse.move(10, 10);
     await page.waitForTimeout(220);
     const before = await normalizeColorInPage(page, await btn.evaluate((el) => getComputedStyle(el).backgroundColor));
