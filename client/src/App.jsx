@@ -275,7 +275,8 @@ import { copyText } from './utils/clipboard.js';
 import { resolveNativeWindowTheme, createNativeThemeSyncer } from './utils/nativeTheme.js';
 import { OFFICIAL_LOGIN_HINT, notifyOauthMissing } from './utils/officialAuth.js';
 import { lastUserIndex, locateRiskAnchor, RISK_CONTINUE_PROMPT } from './utils/contentRisk.js';
-import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback, readOwnEffort } from './utils/effortCaps.js';
+import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback, readOwnEffort, sanitizeCustomModels } from './utils/effortCaps.js';
+import { stripWorkspaceTrailingSlash, normalizeWorkspacePathForCompare } from './utils/projectPanel.js';
 import { ProviderThinkingEditor } from './components/ProviderThinkingEditor.jsx';
 import { UnifiedSidebar } from './components/UnifiedSidebar.jsx';
 import { escRoute, idleEscAction, escYieldCardId, isEditableTarget } from './utils/escAction.js';
@@ -1365,9 +1366,10 @@ function TopbarWorkspacePicker() {
       const st = useStore.getState();
       await st.fetchProjects();
       const fresh = useStore.getState().projects || [];
-      const clean = d.addedPath || picked.replace(/[/\\]+$/, '') || picked;
+      const clean = d.addedPath || stripWorkspaceTrailingSlash(picked);
+      const cleanNorm = normalizeWorkspacePathForCompare(clean);
       const proj = (d.addedHash && fresh.find((p) => p.hash === d.addedHash))
-        || fresh.find((p) => p.path === clean)
+        || fresh.find((p) => p?.path && normalizeWorkspacePathForCompare(p.path) === cleanNorm)
         || (d.addedHash ? { path: clean, hash: d.addedHash, sessionCount: 0, lastActivity: null } : null);
       if (proj) {
         st.setSelectedProject(proj);
@@ -2000,7 +2002,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
 
   // 拖动相邻两可见分屏的分隔线：普通相邻走 dragAdjacentPaneWeights，折叠态跳号可见相邻仅重分配该两屏权重和、冻结其余隐藏分屏。
   const startResize = (leftIdx, rightIdx) => (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || e.ctrlKey) return;
     e.preventDefault();
     e.stopPropagation();
     activeSplitDragCleanupRef.current?.();
@@ -10161,7 +10163,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // r223(接口 3.9.9):页面认为会话有在跑的回合时在顶栏切模型或思考强度 → 记「回合中切过设置」,撤回这个会话排着的 later 消息转回
   // 本地待发(steering 属于当前这一轮,不动)。只认同一会话键上的值变化(切会话、草稿迁移不算)。
   const settingsModelPin = useStore((s) => (sessionQueueKey ? s.modelBySession[sessionQueueKey] : undefined));
-  const settingsEffortPin = useStore((s) => (sessionQueueKey ? s.effortBySession?.[sessionQueueKey] : undefined));
+  const settingsEffortPin = useStore((s) => (sessionQueueKey ? readOwnEffort(s.effortBySession, sessionQueueKey, '') : ''));
   const settingsSeenRef = useRef(null);
   useEffect(() => {
     const seen = settingsSeenRef.current;
@@ -14388,12 +14390,13 @@ function MobileModelPage({ permKey }) {
     useStore.getState().setModelFor(permKey, has1m ? base : `${base}[1m]`);
   };
   const addCustom = (v) => { useStore.getState().addCustomModel(v); pick(v); };
+  const safeCustomModels = sanitizeCustomModels(customModels);
   // r304: 手机端「拉取最新」复用桌面同一条候选拉取 + ModelPickModal 勾选写回链路。
   const doFetch = async () => {
     setFetching(true); setFetchNote('');
     try {
       const { candidates, existing, note } = await fetchProviderModelCandidates({
-        curProv, provider, availableModels, customModels, fetched, hasSelection,
+        curProv, provider, availableModels, customModels: safeCustomModels, fetched, hasSelection,
       });
       if (!candidates.length) {
         setFetchNote(note);
@@ -14415,11 +14418,11 @@ function MobileModelPage({ permKey }) {
   };
   const q = query.trim().toLowerCase();
   const match = (id, name) => !q || id.toLowerCase().includes(q) || (name || '').toLowerCase().includes(q);
-  const customRows = customModels
+  const customRows = safeCustomModels
     .filter((id) => !availableModels.some((m) => m.id === id))
     .map((id) => ({ id, name: id.replace(/\[1m\]/i, ''), context1m: /\[1m\]/i.test(id) }));
   const fetchedRows = ((isCustomProvider || hasSelection) ? EMPTY_ARRAY : fetched)
-    .filter((id) => !availableModels.some((m) => m.id === id) && !customModels.includes(id))
+    .filter((id) => !availableModels.some((m) => m.id === id) && !safeCustomModels.includes(id))
     .filter((id) => match(id, id))
     .map((id) => ({ id, name: id }));
   return (

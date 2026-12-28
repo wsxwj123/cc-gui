@@ -97,7 +97,7 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
   }, [scrollContainerRef, hasTurnScrubber]);
 
   const startDrag = (side) => (e) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.pointerType !== 'touch' && e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     activeCleanupRef.current?.();

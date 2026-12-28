@@ -38,15 +38,23 @@ import {
   EFFORT_ORDER,
   EFFORT_LEVELS,
   effortCapsFor,
+  effortSourceNote,
   effortAllowed,
   effortMemoryKey,
   resolveEffortOnModelChange,
+  sanitizeGlobalEffort,
+  readGlobalEffort,
   sanitizeEffortBySession,
   readEffortBySession,
   readOwnEffort,
   sanitizeCustomModels,
   readCustomModels,
 } from '../../client/src/utils/effortCaps.js';
+import { mergeSyncedMap, pushLocalOnlyKeys } from '../../client/src/utils/sessionSync.js';
+import {
+  stripWorkspaceTrailingSlash,
+  normalizeWorkspacePathForCompare,
+} from '../../client/src/utils/projectPanel.js';
 
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
@@ -412,6 +420,72 @@ check('M10-2 损坏 localStorage (effortBySession / customModels) 强校验自�
   const stCm = makeStorage({ 'cgui-custom-models': '[123, null, "", "valid-id", "valid-id"]' });
   assert.deepEqual(readCustomModels(stCm), ['valid-id']);
   assert.equal(stCm.getItem('cgui-custom-models'), '["valid-id"]');
+});
+
+check('M10-3 远端同步原型污染/数组防御、modelMeta 原型拒绝、全局 effort 强校验与跨平台路径归一', () => {
+  // 1) 远端同步载荷含 __proto__ 污染键与非法档位：不清空合法本地会话、不污染 Object.prototype
+  const localEffort = sanitizeEffortBySession({ 'sid-local': 'high', 'draft-1': 'low' });
+  const maliciousServer = JSON.parse('{"__proto__":{"polluted":"high"},"constructor":"max","sid-remote":"max","sid-bad":"ultra"}');
+  const cleanServer = sanitizeEffortBySession(maliciousServer);
+  const mergedEffort = sanitizeEffortBySession(mergeSyncedMap(localEffort, cleanServer));
+  assert.equal(Object.getPrototypeOf(mergedEffort), null);
+  assert.equal(({}).polluted, undefined, 'mergeSyncedMap 与 sanitizeEffortBySession 不得污染全局 Object.prototype');
+  assert.equal(mergedEffort['sid-local'], 'high', '合法本地会话必须保留');
+  assert.equal(mergedEffort['draft-1'], 'low', '草稿会话必须保留');
+  assert.equal(mergedEffort['sid-remote'], 'max', '合法远端会话应合入');
+  assert.equal(Object.prototype.hasOwnProperty.call(mergedEffort, 'sid-bad'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(mergedEffort, '__proto__'), false);
+
+  // 远端载荷为数组时被彻底忽略，不覆盖也不清空合法本地会话
+  const mergedArr = sanitizeEffortBySession(mergeSyncedMap(localEffort, ['high', 'low']));
+  assert.equal(mergedArr['sid-local'], 'high');
+  assert.equal(Object.prototype.hasOwnProperty.call(mergedArr, '0'), false);
+  // mergeSyncedMap 自身对原始恶意对象直接调用也必须跳过危险键并拒绝数组
+  const rawMerged = mergeSyncedMap({ 'sid-a': 'v1' }, maliciousServer);
+  assert.equal(Object.getPrototypeOf(rawMerged), null);
+  assert.equal(rawMerged['sid-a'], 'v1');
+  assert.equal(rawMerged['sid-remote'], 'max');
+  assert.equal(Object.prototype.hasOwnProperty.call(rawMerged, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(rawMerged, 'constructor'), false);
+  assert.equal(({}).polluted, undefined);
+  assert.deepEqual(pushLocalOnlyKeys({ 'sid-1': 'high', toString: 'low', '__proto__': 'high' }, {}), ['sid-1', 'toString']);
+  assert.deepEqual(pushLocalOnlyKeys(['a', 'b'], {}), []);
+
+  // 2) effortCapsFor / effortSourceNote 拒绝 __proto__ 自有属性污染及数组 modelMeta
+  const protoMeta = JSON.parse('{"__proto__":{"reasoning":false,"source":"table-variant","viaId":"evil"}}');
+  assert.deepEqual(effortCapsFor(protoMeta, '__proto__'), { reasoning: true, efforts: null });
+  assert.equal(effortSourceNote(protoMeta, '__proto__'), '');
+  assert.deepEqual(effortCapsFor([{ reasoning: false }], '0'), { reasoning: true, efforts: null });
+  assert.equal(effortSourceNote([{ source: 'table-variant', viaId: 'x' }], '0'), '');
+
+  // 3) 非法全局 cgui-effort 回退 '' 并自愈存储；readOwnEffort 回退值同步校验
+  assert.equal(sanitizeGlobalEffort('ultra'), '');
+  assert.equal(sanitizeGlobalEffort(123), '');
+  assert.equal(sanitizeGlobalEffort('xhigh'), 'xhigh');
+  const stEff = makeStorage({ 'cgui-effort': 'ultra-invalid' });
+  assert.equal(readGlobalEffort(stEff), '');
+  assert.equal(stEff.getItem('cgui-effort'), '');
+  assert.equal(readOwnEffort({}, 'missing-sid', 'ultra-invalid'), '');
+  assert.equal(readOwnEffort({}, 'missing-sid', 'medium'), 'medium');
+
+  // 4) Windows 盘符根与 POSIX 根去尾斜杠保护 + 跨平台大小写/斜杠路径比对
+  assert.equal(stripWorkspaceTrailingSlash('C:\\'), 'C:\\');
+  assert.equal(stripWorkspaceTrailingSlash('C:\\\\'), 'C:\\');
+  assert.equal(stripWorkspaceTrailingSlash('C:/'), 'C:/');
+  assert.equal(stripWorkspaceTrailingSlash('C:\\Users\\Demo\\'), 'C:\\Users\\Demo');
+  assert.equal(stripWorkspaceTrailingSlash('/'), '/');
+  assert.equal(stripWorkspaceTrailingSlash('///'), '/');
+  assert.equal(stripWorkspaceTrailingSlash('/Users/Demo/'), '/Users/Demo');
+  assert.equal(normalizeWorkspacePathForCompare('C:\\'), normalizeWorkspacePathForCompare('c:/'));
+  assert.equal(
+    normalizeWorkspacePathForCompare('C:\\Users\\Demo\\Repo\\'),
+    normalizeWorkspacePathForCompare('c:/users/demo/repo'),
+  );
+  assert.equal(normalizeWorkspacePathForCompare('/'), '/');
+  assert.equal(
+    normalizeWorkspacePathForCompare('/Users/Demo/Repo/'),
+    normalizeWorkspacePathForCompare('/users/demo/repo'),
+  );
 });
 
 console.log(`\ncheck-r325-ui-flagship: ${pass} passed, ${fails.length} failed`);

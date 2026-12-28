@@ -39,6 +39,20 @@ export function isDangerousObjectKey(key) {
   return typeof key !== 'string' || !key || DANGEROUS_KEYS.has(key);
 }
 
+export function sanitizeGlobalEffort(val) {
+  return (typeof val === 'string' && VALID_EFFORT_VALUES.has(val)) ? val : '';
+}
+
+export function readGlobalEffort(storage = typeof localStorage !== 'undefined' ? localStorage : null, key = 'cgui-effort') {
+  if (!storage || typeof storage.getItem !== 'function') return '';
+  let raw = null;
+  try { raw = storage.getItem(key); } catch { return ''; }
+  if (raw == null) return '';
+  if (VALID_EFFORT_VALUES.has(raw)) return raw;
+  try { storage.setItem?.(key, ''); } catch {}
+  return '';
+}
+
 // 强校验 cgui-effort-by-session：仅接受 plain object，过滤原型链污染键，仅保留合法档位值，返回无原型安全字典。
 export function sanitizeEffortBySession(raw) {
   const out = Object.create(null);
@@ -76,13 +90,14 @@ export function readEffortBySession(storage = typeof localStorage !== 'undefined
 }
 
 export function readOwnEffort(map, sessionKey, fallbackEffort = '') {
-  if (!sessionKey || isDangerousObjectKey(sessionKey)) return fallbackEffort;
-  if (!map || typeof map !== 'object' || Array.isArray(map)) return fallbackEffort;
+  const safeFallback = sanitizeGlobalEffort(fallbackEffort);
+  if (!sessionKey || isDangerousObjectKey(sessionKey)) return safeFallback;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return safeFallback;
   if (Object.prototype.hasOwnProperty.call(map, sessionKey)) {
     const val = map[sessionKey];
     if (typeof val === 'string' && VALID_EFFORT_VALUES.has(val)) return val;
   }
-  return fallbackEffort;
+  return safeFallback;
 }
 
 // 强校验 cgui-custom-models：仅保留非空字符串并去重。
@@ -122,7 +137,9 @@ export function readCustomModels(storage = typeof localStorage !== 'undefined' ?
 // 当前模型的能力。查询剥 [1m] 后缀(1M 变体与本体同能力)。
 export function effortCapsFor(modelMeta, modelId) {
   const bare = String(modelId || '').replace(/\[1m\]/i, '');
-  const entry = (modelMeta && typeof modelMeta === 'object' && bare && Object.prototype.hasOwnProperty.call(modelMeta, bare))
+  const entry = (modelMeta && typeof modelMeta === 'object' && !Array.isArray(modelMeta)
+    && bare && !isDangerousObjectKey(bare)
+    && Object.prototype.hasOwnProperty.call(modelMeta, bare))
     ? modelMeta[bare]
     : null;
   return {
@@ -135,7 +152,9 @@ export function effortCapsFor(modelMeta, modelId) {
 // 下拉里如实说明档位取自哪个 id;精确命中/家族正则/无声明一律返回 ''(不显示)。
 export function effortSourceNote(modelMeta, modelId) {
   const bare = String(modelId || '').replace(/\[1m\]/i, '');
-  const entry = (modelMeta && typeof modelMeta === 'object' && bare && Object.prototype.hasOwnProperty.call(modelMeta, bare))
+  const entry = (modelMeta && typeof modelMeta === 'object' && !Array.isArray(modelMeta)
+    && bare && !isDangerousObjectKey(bare)
+    && Object.prototype.hasOwnProperty.call(modelMeta, bare))
     ? modelMeta[bare]
     : null;
   if (entry?.source !== 'table-variant' || !entry?.viaId) return '';

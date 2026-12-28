@@ -62,7 +62,7 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
   }, []);
 
   const onMouseDown = useCallback((e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || e.ctrlKey) return;
     e.preventDefault();
     activeCleanupRef.current?.();
 
@@ -239,7 +239,7 @@ export function Splitter({
   }, []);
 
   const handleDown = useCallback((e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || e.ctrlKey) return;
     dragCleanupRef.current?.();
     try { flushSync(() => setDragging(true)); } catch { setDragging(true); }
     const cleanup = () => {

@@ -3,6 +3,8 @@ import { nextDockCode } from '../utils/artifactDock.js';
 import {
   VALID_EFFORT_VALUES,
   isDangerousObjectKey,
+  sanitizeGlobalEffort,
+  readGlobalEffort,
   sanitizeEffortBySession,
   readEffortBySession,
   readOwnEffort,
@@ -1447,7 +1449,7 @@ export const useStore = create((set, get) => ({
   // 不许写 `|| []` —— 新引用会触发 React #185 白屏)。
   providerRows: [],
   // CLI session knobs. Persisted to localStorage so they survive reload.
-  effort: (() => { try { return (typeof localStorage !== 'undefined' && localStorage.getItem('cgui-effort')) || ''; } catch { return ''; } })(),
+  effort: readGlobalEffort(),
   addDirs: readLsArr('cgui-add-dirs'),
   // 默认 'default'(每个工具调用弹窗征求同意)。曾默认 'plan'(Bug #9),但选择器
   // 回退 'default'、而 banner/getPermissionModeFor 回退全局('plan') → 新建会话出现
@@ -1972,7 +1974,11 @@ export const useStore = create((set, get) => ({
   setSessions: (sessions) => set({ sessions }),
   setMessages: (messages) => set({ messages }),
   setCurrentModel: (model) => set({ currentModel: model }),
-  setEffort: (e) => { set({ effort: e }); try { localStorage.setItem('cgui-effort', e); } catch {} },
+  setEffort: (e) => {
+    const clean = sanitizeGlobalEffort(e);
+    set({ effort: clean });
+    try { localStorage.setItem('cgui-effort', clean); } catch {}
+  },
   setAddDirs: (dirs) => { set({ addDirs: dirs }); writeLs('cgui-add-dirs', dirs); },
   // setPermissionMode(mode, key?) — when `key` is given, store it against that
   // session and also refresh the active mirror. Without a key it just sets the
@@ -2140,8 +2146,12 @@ export const useStore = create((set, get) => ({
     const patch = {};
     const pushes = []; // Promise<boolean>[];仅 pushLocalOnly 时非空,供 marker 门控
     for (const [srvKey, stateKey, lsKey, kind] of specs) {
-      const server = (d && d[srvKey] && typeof d[srvKey] === 'object') ? d[srvKey] : {};
-      const local = get()[stateKey] || {};
+      const rawServer = (d && d[srvKey] && typeof d[srvKey] === 'object' && !Array.isArray(d[srvKey])) ? d[srvKey] : {};
+      const rawLocal = get()[stateKey];
+      const server = stateKey === 'effortBySession' ? sanitizeEffortBySession(rawServer) : rawServer;
+      const local = stateKey === 'effortBySession'
+        ? sanitizeEffortBySession(rawLocal)
+        : ((rawLocal && typeof rawLocal === 'object' && !Array.isArray(rawLocal)) ? rawLocal : {});
       const skip = new Set(
         syncInFlight.keys().filter((t) => t.startsWith(kind + ':')).map((t) => t.slice(kind.length + 1)),
       );
@@ -5317,7 +5327,7 @@ export const useStore = create((set, get) => ({
       if (data.model) set({ currentModel: data.model });
       set({ availableModels: Array.isArray(data.available) ? data.available : [] });
       // r10-9:当前 provider 的每模型思考能力声明(EffortSelector 按当前模型自适应)。
-      set({ modelEffortMeta: (data.modelMeta && typeof data.modelMeta === 'object') ? data.modelMeta : null });
+      set({ modelEffortMeta: (data.modelMeta && typeof data.modelMeta === 'object' && !Array.isArray(data.modelMeta)) ? data.modelMeta : null });
       // 手机批#3:providerName 一并写入(桌面由 ModelSelector 的 load 写;手机端不挂
       // ModelSelector,菜单里"当前 Provider"的显示靠这里)。
       if (data.provider != null) set({ providerName: data.provider });
@@ -5325,8 +5335,9 @@ export const useStore = create((set, get) => ({
       // 思考强度(CLAUDE_CODE_EFFORT_LEVEL)显示,免得"settings 设了 high 却显示默认"。
       // 用户在 GUI 选过则尊重其选择(localStorage 有值,不覆盖)。
       try {
-        if (!localStorage.getItem('cgui-effort') && data.defaultEffort) set({ effort: data.defaultEffort });
-        set({ defaultEffort: data.defaultEffort || '' }); // 判官建议:三个 /api/model 消费点同步此字段,防文案短暂陈旧
+        const defEffort = sanitizeGlobalEffort(data.defaultEffort);
+        if (!localStorage.getItem('cgui-effort') && defEffort) set({ effort: defEffort });
+        set({ defaultEffort: defEffort }); // 判官建议:三个 /api/model 消费点同步此字段,防文案短暂陈旧
       } catch {}
     } catch {}
   },

@@ -169,7 +169,7 @@ export function ensureResizeStylesOnTop(doc) {
   }
 }
 
-export const ALLOWED_LIVE_PROPS = Object.freeze(new Set([
+const _ALLOWED_LIVE_PROPS = new Set([
   'width',
   'height',
   'flex-grow',
@@ -177,21 +177,44 @@ export const ALLOWED_LIVE_PROPS = Object.freeze(new Set([
   '--content-max',
   'opacity',
   'content',
-]));
+]);
+
+export const ALLOWED_LIVE_PROPS = Object.freeze({
+  has: (prop) => _ALLOWED_LIVE_PROPS.has(prop),
+  get size() { return _ALLOWED_LIVE_PROPS.size; },
+  [Symbol.iterator]: () => _ALLOWED_LIVE_PROPS.values(),
+});
+
+const LIVE_LENGTH_VALUE_RE = /^(?:0|(?:[0-9]+(?:\.[0-9]+)?)(?:px|%|em|rem|vw|vh|dvw|dvh))$/;
+const LIVE_NUMBER_VALUE_RE = /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
 
 function isSafeLiveValue(prop, val) {
   if (val === '' || val == null) return true;
+  if (typeof val !== 'string' && typeof val !== 'number') return false;
   if (typeof val === 'number' && !Number.isFinite(val)) return false;
   const s = String(val);
   if (!s.length || s.length > 128) return false;
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001F\u007F;{}\\]/.test(s)) return false;
   if (s.includes('/*') || s.includes('*/')) return false;
-  if (/(?:^|[^a-z])(?:nan|infinity)(?:px|%|em|rem|vw|vh|[^a-z]|$)/i.test(s)) return false;
+
+  if (prop === 'width' || prop === 'height' || prop === 'min-width' || prop === '--content-max') {
+    return LIVE_LENGTH_VALUE_RE.test(s);
+  }
+  if (prop === 'flex-grow') {
+    if (!LIVE_NUMBER_VALUE_RE.test(s)) return false;
+    const n = Number(s);
+    return Number.isFinite(n) && n >= 0;
+  }
+  if (prop === 'opacity') {
+    if (!LIVE_NUMBER_VALUE_RE.test(s)) return false;
+    const n = Number(s);
+    return Number.isFinite(n) && n >= 0 && n <= 1;
+  }
   if (prop === 'content') {
     return /^"[^"\\\r\n;{}]*"$/.test(s) || /^'[^'\\\r\n;{}]*'$/.test(s);
   }
-  return true;
+  return false;
 }
 
 export function setLiveRule(slot, prop, val, fallbackEl = null, doc = null) {

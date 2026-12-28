@@ -16,7 +16,7 @@ import { ModelPickModal, replaceModelLines, stripJunkModels } from './ModelPickM
 import { fetchProviderList, getCachedProviderList } from '../utils/providerListFetch.js';
 import ProviderListWarning from './ProviderListWarning.jsx';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
-import { EFFORT_LEVELS, effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback, readOwnEffort, sanitizeCustomModels } from '../utils/effortCaps.js';
+import { EFFORT_LEVELS, effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback, sanitizeGlobalEffort, readOwnEffort, sanitizeCustomModels } from '../utils/effortCaps.js';
 
 const EMPTY_ARRAY = Object.freeze([]);
 
@@ -581,8 +581,9 @@ export function loadModelCatalog(force = false) {
       if (data.model) useStore.setState({ currentModel: data.model });
       if (Array.isArray(data.available)) useStore.setState({ availableModels: data.available });
       try {
-        if (!localStorage.getItem('cgui-effort') && data.defaultEffort) useStore.setState({ effort: data.defaultEffort });
-        useStore.setState({ defaultEffort: data.defaultEffort || '' });
+        const defEffort = sanitizeGlobalEffort(data.defaultEffort);
+        if (!localStorage.getItem('cgui-effort') && defEffort) useStore.setState({ effort: defEffort });
+        useStore.setState({ defaultEffort: defEffort });
       } catch {}
       _emitModelCatalog();
     }).catch(() => {});
@@ -693,9 +694,10 @@ export async function fetchProviderModelCandidates({
   const isCustom = prov?.kind === 'custom';
   // 预勾集必须在写入实时目录之前取:官方 / 导入项没有选择时,下拉里并入的就是上一次的实时目录,
   // 拉完再算会把本次目录里的新模型也当成"正在显示"全部预勾。
+  const safeCustomModels = sanitizeCustomModels(customModels);
   const shownBefore = isCustom
     ? (prov.models || [])
-    : [...availableModels.map((m) => m.id), ...(hasSelection ? [] : fetched), ...customModels];
+    : [...availableModels.map((m) => m.id), ...(hasSelection ? [] : fetched), ...safeCustomModels];
   const reqBody = prov?.id ? { id: prov.id } : {};
   const r = await fetch('/api/provider/fetch-models', {
     method: 'POST',

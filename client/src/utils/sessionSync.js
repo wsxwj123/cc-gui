@@ -9,13 +9,30 @@
 //     批量清除(切 provider)靠 provider-fp/clearModelOverrides 在每端本地执行,
 //     不依赖这里;③会话删除的 GC 残留无害(map 只在该会话打开时被读)。
 //   - skip(如正在提交中的键)不被服务端覆盖,保留本地值。
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainMapObject(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
 export function mergeSyncedMap(local, server, skip) {
-  const l = (local && typeof local === 'object') ? local : {};
-  const s = (server && typeof server === 'object') ? server : {};
-  const next = { ...l };
-  for (const k of Object.keys(s)) {
-    if (skip && skip.has(k)) continue;
-    next[k] = s[k];
+  const l = isPlainMapObject(local) ? local : null;
+  const s = isPlainMapObject(server) ? server : null;
+  const next = Object.create(null);
+  if (l) {
+    for (const k of Object.keys(l)) {
+      if (DANGEROUS_KEYS.has(k)) continue;
+      next[k] = l[k];
+    }
+  }
+  if (s) {
+    for (const k of Object.keys(s)) {
+      if (DANGEROUS_KEYS.has(k)) continue;
+      if (skip && skip.has(k)) continue;
+      next[k] = s[k];
+    }
   }
   return next;
 }
@@ -30,9 +47,12 @@ export const syncableKey = (key) => typeof key === 'string' && !!key && !key.sta
 // 会话下次发送报 invalid model。三张 map 同待遇(permissionModes/effortPins 虽无
 // clear 语义,但删会话 GC 同样会被回推复活)。
 export function pushLocalOnlyKeys(local, server) {
-  const l = (local && typeof local === 'object') ? local : {};
-  const s = (server && typeof server === 'object') ? server : {};
-  return Object.keys(l).filter((k) => syncableKey(k) && !(k in s));
+  const l = isPlainMapObject(local) ? local : null;
+  const s = isPlainMapObject(server) ? server : null;
+  if (!l) return [];
+  return Object.keys(l).filter(
+    (k) => !DANGEROUS_KEYS.has(k) && syncableKey(k) && (!s || !Object.prototype.hasOwnProperty.call(s, k)),
+  );
 }
 
 // 审计批低危#1:首次迁移的 marker 置位判据 —— 回推批次「全部成功」才置位。
