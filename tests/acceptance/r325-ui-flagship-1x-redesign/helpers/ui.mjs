@@ -37,6 +37,17 @@ export function getFakeCtlDir() {
 export function setFakeScenario(sid, scenario) {
   const ctl = getFakeCtlDir();
   fs.mkdirSync(ctl, { recursive: true });
+  // 清理该会话上次残留的控制与任务状态文件，防止陈旧 .kill 误杀新启假 CLI
+  for (const suffix of ['kill', 'inject.json', 'complete']) {
+    try { fs.unlinkSync(path.join(ctl, `${sid}.${suffix}`)); } catch {}
+  }
+  try {
+    for (const name of fs.readdirSync(ctl)) {
+      if (name.startsWith(`${sid}.task-`)) {
+        try { fs.unlinkSync(path.join(ctl, name)); } catch {}
+      }
+    }
+  } catch {}
   fs.writeFileSync(path.join(ctl, `${sid}.scenario.json`), JSON.stringify(scenario));
 }
 
@@ -60,16 +71,125 @@ export function readFakeTaskStatus(sid, taskId) {
   }
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === 'EPERM';
+  }
+}
+
+function sleepSyncMs(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const until = Date.now() + ms;
+    while (Date.now() < until) { /* fallback */ }
+  }
+}
+
 export function killAllFakeClis() {
   const ctl = process.env.R325_FAKE_CTL;
   if (!ctl || !fs.existsSync(ctl)) return;
+  const aliveTargets = [];
   for (const name of fs.readdirSync(ctl)) {
-    if (name.endsWith('.started')) {
-      try {
-        fs.writeFileSync(path.join(ctl, name.replace(/\.started$/, '.kill')), '1');
-      } catch {}
+    if (!name.endsWith('.started')) continue;
+    const startedPath = path.join(ctl, name);
+    const killPath = path.join(ctl, name.replace(/\.started$/, '.kill'));
+    let pid = 0;
+    try {
+      const m = fs.readFileSync(startedPath, 'utf8').match(/pid=(\d+)/);
+      if (m) pid = Number(m[1]);
+    } catch {}
+    if (isPidAlive(pid)) {
+      try { fs.writeFileSync(killPath, String(Date.now())); } catch {}
+      aliveTargets.push({ pid, startedPath, killPath });
+    } else {
+      // 进程已结束：直接清掉陈旧 .started 与 .kill，绝不写新 .kill 误杀后续用例
+      try { fs.unlinkSync(startedPath); } catch {}
+      try { fs.unlinkSync(killPath); } catch {}
     }
   }
+  if (aliveTargets.length > 0) {
+    const deadline = Date.now() + 450;
+    while (Date.now() < deadline && aliveTargets.some((t) => isPidAlive(t.pid))) {
+      sleepSyncMs(40);
+    }
+    for (const t of aliveTargets) {
+      if (isPidAlive(t.pid)) {
+        try { process.kill(t.pid, 'SIGTERM'); } catch {}
+        sleepSyncMs(40);
+      }
+      try { fs.unlinkSync(t.startedPath); } catch {}
+      try { fs.unlinkSync(t.killPath); } catch {}
+    }
+  }
+  // 清理残余的孤儿控制文件
+  for (const name of fs.readdirSync(ctl)) {
+    if (name.endsWith('.kill') || name.endsWith('.inject.json') || name.endsWith('.complete')) {
+      try { fs.unlinkSync(path.join(ctl, name)); } catch {}
+    }
+  }
+}
+
+async function activateProviderById(id, model) {
+  const body = model ? { id, model } : { id };
+  const sw = await apiJson('POST', '/api/provider/switch', body);
+  if (sw.status === 200) return sw;
+  if (sw.status === 404) {
+    return apiJson('POST', `/api/custom-providers/${encodeURIComponent(id)}/activate`, model ? { model } : {});
+  }
+  return sw;
+}
+
+/**
+ * 经公开 API 创建并激活含支持思考模型（claude-opus-4-6）与声明不支持思考模型（gpt-4o, reasoning:false）
+ * 的临时自定义 Provider，返回 restore() 用于在 finally 中安全切回原官方 Provider 并删除临时 Provider。
+ */
+export async function withTemporaryNoThinkProvider() {
+  const before = await apiJson('GET', '/api/providers');
+  expect(before.status, `GET /api/providers 应返回 200: ${before.text}`).toBe(200);
+  const allBuiltin = before.json?.providers ?? [];
+  const allCustom = before.json?.customProviders ?? [];
+  const current = allCustom.find((p) => p.isCurrent) || allBuiltin.find((p) => p.isCurrent);
+  const official = allBuiltin.find(
+    (p) => p.category === 'official' || p.appType === 'claude' || p.format === 'claude' || /official/i.test(String(p.id)),
+  );
+  const restoreId = current?.id || official?.id || 'official';
+
+  const created = await apiJson('POST', '/api/custom-providers', {
+    name: `R325-NoThink-${Date.now().toString(36)}`,
+    type: 'anthropic',
+    baseURL: 'http://127.0.0.1:19995',
+    apiKey: 'sk-r325-offline-no-think',
+    models: ['claude-opus-4-6', 'gpt-4o'],
+    defaultModel: 'claude-opus-4-6',
+    modelMeta: {
+      'claude-opus-4-6': { reasoning: true },
+      'gpt-4o': { reasoning: false },
+    },
+  });
+  expect(created.status, `POST /api/custom-providers 应返回 200: ${created.text}`).toBe(200);
+  const id = created.json?.id || created.json?.provider?.id;
+  expect(id, `创建自定义 Provider 应返回 id: ${created.text}`).toBeTruthy();
+
+  const sw = await activateProviderById(id, 'claude-opus-4-6');
+  expect(sw.status, `激活临时自定义 Provider 应返回 200: ${sw.text}`).toBe(200);
+
+  return {
+    id,
+    restoreId,
+    async restore() {
+      const r1 = await activateProviderById(restoreId).catch(() => ({ status: 0 }));
+      if (!r1 || r1.status !== 200) {
+        const fallbackId = official?.id || (restoreId === 'official' ? 'builtin-official' : 'official');
+        await activateProviderById(fallbackId).catch(() => {});
+      }
+      await apiJson('DELETE', `/api/custom-providers/${encodeURIComponent(id)}`).catch(() => {});
+    },
+  };
 }
 
 export async function apiJson(method, pathname, body = undefined) {
@@ -134,9 +254,9 @@ export function compositeOver(fg, bg) {
 export function relLum(c) {
   const ch = (v) => {
     const x = Math.max(0, Math.min(1, v / 255));
-    return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+    return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
   };
-  return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.722 * ch(c.b);
+  return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
 }
 
 export function contrastRatio(c1, c2) {
@@ -302,16 +422,20 @@ export async function dismissOverlays(page) {
   }
 }
 
+let _openHomeSeedSeq = 0;
+
 /**
- * 打开应用首页。initStorage 仅在该 tab 首次加载时写入（借 sessionStorage 哨兵），
- * 避免后续 page.reload() 覆写刚持久化好的 localStorage 状态。
+ * 打开应用首页。initStorage 仅在该 tab 首次加载时写入（按每个 token 独立 sessionStorage 哨兵），
+ * 避免同一 page 多次调用 openHome 后在后续 page.reload() 轮流覆写刚持久化好的 localStorage 状态。
  */
 export async function openHome(page, { initStorage = null, cleanStorage = false } = {}) {
   await stubUpdateEndpoints(page);
-  const seedToken = `r325-seed-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  _openHomeSeedSeq += 1;
+  const seedToken = `r325-seed-${_openHomeSeedSeq}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   await page.addInitScript(({ init, doClean, token }) => {
     try {
-      if (sessionStorage.getItem('__r325_seed_token') !== token) {
+      const doneKey = `__r325_seeded_${token}`;
+      if (!sessionStorage.getItem(doneKey)) {
         if (doClean) localStorage.clear();
         localStorage.setItem('cgui-tour-seen', '1');
         localStorage.setItem('cgui-env-dismissed', '1');
@@ -321,7 +445,7 @@ export async function openHome(page, { initStorage = null, cleanStorage = false 
             else localStorage.setItem(k, String(v));
           }
         }
-        sessionStorage.setItem('__r325_seed_token', token);
+        sessionStorage.setItem(doneKey, '1');
       }
     } catch {}
   }, { init: initStorage, doClean: cleanStorage, token: seedToken });

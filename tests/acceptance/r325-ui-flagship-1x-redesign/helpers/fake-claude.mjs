@@ -57,9 +57,19 @@ const writeTaskState = (taskId, status) => {
 };
 
 const oneShot = Boolean(argv.includes('-p')) && !argv.includes('--input-format');
+const cleanupOwnStarted = () => {
+  try {
+    const raw = readRaw(ctlPath('started'));
+    if (raw && raw.includes(`pid=${process.pid}`)) rmQuiet(ctlPath('started'));
+  } catch {}
+};
 try {
   fs.mkdirSync(CTL, { recursive: true });
-  if (!oneShot) fs.writeFileSync(ctlPath('started'), `${stamp()} pid=${process.pid}`);
+  if (!oneShot) {
+    // 清除早于本进程启动的陈旧 .kill 文件，避免上个用例残留误杀新启进程
+    rmQuiet(ctlPath('kill'));
+    fs.writeFileSync(ctlPath('started'), `${stamp()} pid=${process.pid}`);
+  }
 } catch {}
 
 if (oneShot) {
@@ -230,6 +240,7 @@ function handleControl(msg) {
 const pollTimer = setInterval(() => {
   if (readRaw(ctlPath('kill')) !== null) {
     rmQuiet(ctlPath('kill'));
+    cleanupOwnStarted();
     clearInterval(pollTimer);
     process.exit(0);
   }
@@ -273,5 +284,11 @@ rl.on('line', (line) => {
 });
 rl.on('close', () => {
   clearInterval(pollTimer);
+  cleanupOwnStarted();
   setTimeout(() => process.exit(0), 200).unref();
+});
+process.on('SIGTERM', () => {
+  clearInterval(pollTimer);
+  cleanupOwnStarted();
+  process.exit(0);
 });
