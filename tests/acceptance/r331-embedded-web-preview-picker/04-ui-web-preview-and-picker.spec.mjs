@@ -218,25 +218,84 @@ async function hoverAndOpenComment(page, panel, frame, elementSelector) {
   return pop;
 }
 
-async function selectTextRangeInFrame(frame, selector) {
+async function selectTextRangeInFrame(page, frame, selector) {
   const el = frame.locator(selector).first();
   await expect(el).toBeVisible({ timeout: 10_000 });
   await el.scrollIntoViewIfNeeded();
-  await el.evaluate((node) => {
-    const range = document.createRange();
-    range.selectNodeContents(node);
-    const sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
-    document.dispatchEvent(new Event('selectionchange'));
-    const rect = node.getBoundingClientRect();
-    node.dispatchEvent(new MouseEvent('mouseup', {
-      bubbles: true,
-      cancelable: true,
-      clientX: rect.left + Math.min(80, rect.width / 2),
-      clientY: rect.top + Math.min(12, rect.height / 2),
-    }));
+
+  const box = await el.boundingBox();
+  expect(box && box.width > 0 && box.height > 0, `元素 ${selector} 须具备有效可视区域`).toBe(true);
+
+  // 仅用 Range 做只读几何测量（不操作 Selection、不派发合成事件），精准定位首行可见文字坐标
+  const rel = await el.evaluate((node) => {
+    const elRect = node.getBoundingClientRect();
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    let textRect = null;
+    while (walker.nextNode()) {
+      const tn = walker.currentNode;
+      if (!tn.nodeValue || !tn.nodeValue.trim()) continue;
+      const r = document.createRange();
+      r.selectNodeContents(tn);
+      for (const cr of r.getClientRects()) {
+        if (cr.width > 2 && cr.height > 2) {
+          textRect = { left: cr.left, top: cr.top, width: cr.width, height: cr.height };
+          break;
+        }
+      }
+      if (textRect) break;
+    }
+    const targetRect = textRect || {
+      left: elRect.left,
+      top: elRect.top,
+      width: elRect.width,
+      height: elRect.height,
+    };
+    return {
+      elWidth: elRect.width,
+      elHeight: elRect.height,
+      dx: targetRect.left - elRect.left,
+      dy: targetRect.top - elRect.top,
+      width: targetRect.width,
+      height: targetRect.height,
+    };
   });
+
+  const scaleX = rel.elWidth > 0 ? box.width / rel.elWidth : 1;
+  const scaleY = rel.elHeight > 0 ? box.height / rel.elHeight : 1;
+  const textLeft = box.x + rel.dx * scaleX;
+  const textTop = box.y + rel.dy * scaleY;
+  const textW = Math.max(24, rel.width * scaleX);
+  const textH = Math.max(8, rel.height * scaleY);
+
+  // 起点与终点控制在首行文字内部中前段，避免拖出右侧边界或误触元素右上角悬停「+」按钮
+  const dragSpan1 = Math.min(Math.max(48, textW * 0.45), Math.max(16, textW - 24));
+  const dragSpan2 = Math.min(Math.max(36, textW * 0.35), Math.max(14, textW - 32));
+  const attempts = [
+    {
+      startX: textLeft + Math.min(8, textW * 0.08),
+      endX: textLeft + Math.min(8, textW * 0.08) + dragSpan1,
+      midY: textTop + textH * 0.5,
+    },
+    {
+      startX: textLeft + Math.min(14, textW * 0.12),
+      endX: textLeft + Math.min(14, textW * 0.12) + dragSpan2,
+      midY: textTop + textH * 0.45,
+    },
+  ];
+
+  let selected = '';
+  for (const { startX, endX, midY } of attempts) {
+    await page.mouse.move(startX, midY);
+    await page.mouse.down();
+    await page.mouse.move(endX, midY, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForTimeout(80);
+    selected = await frame.locator('body').evaluate(() => (window.getSelection()?.toString() || '').trim());
+    if (selected.length > 0) break;
+  }
+
+  expect(selected.length, `真实鼠标拖拽须在 ${selector} 内划中非空文字`).toBeGreaterThan(0);
+  return selected;
 }
 
 function assertAllCodeFencesClosed(text) {
@@ -426,7 +485,7 @@ test('T20 [§3.3, S16-①] 文字划选出 +（抑制容器点击）、滚动夹
   await setPickerMode(panel, true);
 
   // 1. 段落划选文字：释放鼠标时不得误触发容器点击弹出评论框，且出现划选 + 按钮
-  await selectTextRangeInFrame(frame, '#select-para');
+  await selectTextRangeInFrame(page, frame, '#select-para');
   await page.waitForTimeout(200);
   expect(await inlinePopover(page).isVisible().catch(() => false), '划选后须抑制后续容器点击，未点 + 不得直接弹窗').toBe(false);
 
@@ -665,7 +724,7 @@ test('T23 [§3.3, S12] 属性白名单、中英文表单/划选脱敏、200 字�
 
   // 4. 划选敏感表单区域内文字 -> 同样脱敏为 [已隐藏敏感输入]
   await ta.fill('');
-  await selectTextRangeInFrame(frame, '#sensitive-hint-text');
+  await selectTextRangeInFrame(page, frame, '#sensitive-hint-text');
   await page.waitForTimeout(150);
   const selPlus = frame.getByRole('button', { name: /^\+|添加评论|评论/ }).first()
     .or(panel.getByRole('button', { name: /^\+|添加评论/ }).first())
