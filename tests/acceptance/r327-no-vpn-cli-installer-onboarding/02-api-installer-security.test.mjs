@@ -88,18 +88,55 @@ test('T08 [反向·本机回环、Host/Origin/Sec-Fetch-Site、Content-Type 与�
 
     // 6. 非本机回环连接（经本机 LAN IP 访问）-> 403 LOCAL_ONLY；onboarding/status 返回 localInstallAllowed:false
     if (lanIp) {
-      const rLan = await rawRequest({ port: srv.port }, 'GET', '/api/cli-installer/status', {
-        host: lanIp, headers: { Host: `${lanIp}:${srv.port}` },
-      });
-      assert.equal(rLan.status, 403, `LAN 连接受保护端点应返 403，实际 ${rLan.status}`);
-      assert.equal(rLan.json?.code, 'LOCAL_ONLY');
+      let lanPort = srv.port;
+      let extraLanSrv = null;
+      const netSt = await srv.api('GET', '/api/network');
+      if (netSt.status === 200 && netSt.json?.lanMode === false) {
+        // 含 *.local.js 的本地私用构建默认不自动生成随机密码，HOST=0.0.0.0 会按安全策略回落 127.0.0.1；
+        // 先经公开接口在独立隔离目录设置测试密码并启用 0.0.0.0，再以同一目录重启监听 LAN。
+        const runDirLan = makeRunDir('t08-lan');
+        const stubLan = await createMirrorStub(runDirLan);
+        const seedSrv = await startIsolatedServer({ tag: 't08-lan-seed', existingRunDir: runDirLan, stub: stubLan, includeSystemPath: false });
+        try {
+          const setNet = await seedSrv.api('POST', '/api/network', {
+            host: '0.0.0.0',
+            port: seedSrv.port,
+            password: 'r327-lan-test-pass',
+          });
+          assert.equal(setNet.status, 200, `开启测试 LAN 监听应返 200，实际 ${setNet.status}: ${setNet.text}`);
+        } finally {
+          await seedSrv.stop({ cleanupDir: false });
+        }
+        extraLanSrv = await startIsolatedServer({
+          tag: 't08-lan-live',
+          host: '0.0.0.0',
+          existingRunDir: runDirLan,
+          stub: stubLan,
+          includeSystemPath: false,
+        });
+        lanPort = extraLanSrv.port;
+        extraLanSrv._stubLan = stubLan;
+      }
+      try {
+        const rLan = await rawRequest({ port: lanPort }, 'GET', '/api/cli-installer/status', {
+          host: lanIp, headers: { Host: `${lanIp}:${lanPort}` },
+        });
+        assert.equal(rLan.status, 403, `LAN 连接受保护端点应返 403，实际 ${rLan.status}`);
+        assert.equal(rLan.json?.code, 'LOCAL_ONLY');
 
-      const rOnbLan = await rawRequest({ port: srv.port }, 'GET', '/api/onboarding/status', {
-        host: lanIp, headers: { Host: `${lanIp}:${srv.port}` },
-      });
-      assert.ok([200, 401].includes(rOnbLan.status));
-      if (rOnbLan.status === 200) {
-        assert.equal(rOnbLan.json.localInstallAllowed, false, 'LAN 来源 localInstallAllowed 须为 false');
+        const rOnbLan = await rawRequest({ port: lanPort }, 'GET', '/api/onboarding/status', {
+          host: lanIp, headers: { Host: `${lanIp}:${lanPort}` },
+        });
+        assert.ok([200, 401].includes(rOnbLan.status));
+        if (rOnbLan.status === 200) {
+          assert.equal(rOnbLan.json.localInstallAllowed, false, 'LAN 来源 localInstallAllowed 须为 false');
+        }
+      } finally {
+        if (extraLanSrv) {
+          const st = extraLanSrv._stubLan;
+          await extraLanSrv.stop({ cleanupDir: true });
+          if (st) await st.close();
+        }
       }
     }
   });
