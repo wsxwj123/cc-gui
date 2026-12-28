@@ -137,6 +137,8 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/DiffViewer.jsx', what: 'Diff 行内审查批注输入框(r329)', anchor: 'placeholder="输入批注内容（Enter 保存，Esc 取消）"', action: 'saveAnnotation()' },
   { file: 'client/src/components/OfficeMediaPreview.jsx', what: 'Excel 分页跳页输入框(r330)', anchor: 'data-testid="xlsx-page-jump-input"', action: 'commitPageJump()' },
   { file: 'client/src/components/ArtifactsPanel.jsx', what: '制品抽屉本地文件预览路径输入框(r330)', anchor: 'data-testid="artifacts-local-preview-input"', action: 'submitLocalPreviewInput()' },
+  { file: 'client/src/components/OnboardingWizard.jsx', what: '首启向导步骤 2 API Key 输入框(r327)', anchor: 'data-testid="onboarding-api-key-input"', action: 'handleSaveProvider()' },
+  { file: 'client/src/components/OnboardingWizard.jsx', what: '首启向导步骤 2 模型名输入框(r327)', anchor: 'data-testid="onboarding-model-input"', action: 'handleSaveProvider()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -158,6 +160,7 @@ const K5_LISTENERS = [
   { file: 'client/src/App.jsx', what: 'Provider 管理弹窗(~:9754)', within: 'function ProviderManagerModal(', anchor: 'const onEsc = (e) =>', action: 'tryClose()' },
   { file: 'client/src/components/ModelPickModal.jsx', what: '模型勾选弹窗(~:44)', anchor: 'const onKey = (e) =>', action: "setQuery('')" },
   { file: 'client/src/components/DiffViewer.jsx', what: 'Diff 行内批注编辑器 Esc 取消(r329)', anchor: 'const onEsc = (e) =>', action: 'setSelection(null)' },
+  { file: 'client/src/components/OnboardingWizard.jsx', what: '首启开箱向导 Esc 关闭(r327)', anchor: 'const onEsc = (e) =>', action: 'closeRef.current?.()' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {

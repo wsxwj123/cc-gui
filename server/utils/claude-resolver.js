@@ -24,9 +24,9 @@ async function safeExecAsync(file, args, timeout = 5000, extra = {}) {
   try { const { stdout } = await execFileP(file, args, { timeout, ...extra }); return String(stdout).trim(); }
   catch (e) { return e?.stdout ? String(e.stdout).trim() : ''; }
 }
-import { existsSync, statSync, readdirSync, readFileSync, writeFileSync, mkdirSync, realpathSync, openSync, readSync, closeSync, promises as fsp } from 'fs';
+import { existsSync, statSync, lstatSync, readdirSync, readFileSync, writeFileSync, mkdirSync, realpathSync, openSync, readSync, closeSync, promises as fsp } from 'fs';
 import { homedir } from 'os';
-import { join, dirname, win32 as winPath, posix as posixPath } from 'path';
+import { join, dirname, resolve as resolvePath, sep as pathSep, win32 as winPath, posix as posixPath } from 'path';
 import { createRequire } from 'module';
 
 const isWin = process.platform === 'win32';
@@ -34,6 +34,157 @@ const isWin = process.platform === 'win32';
 let _cache = null;   // { path, via, mtimeMs } | null
 let _missAt = 0;     // 上次全部策略落空的时间戳(负缓存)
 const MISS_TTL_MS = 15_000;
+
+const MANAGED_SAFE_DIR_RE = /^[0-9A-Za-z._-]{1,128}$/;
+const MANAGED_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const MANAGED_BIN_NAMES = new Set(['claude', 'claude.exe']);
+const MANAGED_MAX_CURRENT_BYTES = 64 * 1024;
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function getManagedGuiAnchor() {
+  return join(homedir(), '.claude-gui');
+}
+
+export function getManagedCliRoot() {
+  return join(getManagedGuiAnchor(), 'cli');
+}
+
+function normManagedCompare(p, platform = process.platform) {
+  const s = String(p || '')
+    .replace(/^\\\\\?\\UNC\\/i, '\\\\')
+    .replace(/^\\\\\?\\/, '');
+  if (platform === 'win32') return winPath.resolve(s.replace(/\//g, '\\')).toLowerCase();
+  return posixPath.resolve(s);
+}
+
+/** 判断路径（含解析真实路径后）是否落入 ~/.claude-gui/cli 托管目录内。 */
+export function isPathInsideManagedCli(targetPath, platform = process.platform) {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) return false;
+  const root = getManagedCliRoot();
+  const rootNorm = normManagedCompare(root, platform);
+  const sep = platform === 'win32' ? '\\' : '/';
+  const check = (candidate) => {
+    const c = normManagedCompare(candidate, platform);
+    return c === rootNorm || c.startsWith(rootNorm + sep);
+  };
+  if (check(targetPath)) return true;
+  try {
+    const realRoot = realpathSync.native ? realpathSync.native(root) : realpathSync(root);
+    const realTarget = realpathSync.native ? realpathSync.native(targetPath) : realpathSync(targetPath);
+    const rRootNorm = normManagedCompare(realRoot, platform);
+    const rTargetNorm = normManagedCompare(realTarget, platform);
+    return rTargetNorm === rRootNorm || rTargetNorm.startsWith(rRootNorm + sep);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 以 ~/.claude-gui 为根逐级 lstat 核验托管目录子路径：拒绝任意一级符号链及 Windows 重解析点，
+ * 并在最终段经 realpath.native 校验路径严格锚定在托管根内。
+ */
+export function verifyManagedChainSync(relSegments, { expectDir = false, expectFile = false, expectExecutable = false } = {}) {
+  const anchor = getManagedGuiAnchor();
+  let anchorSt;
+  try { anchorSt = lstatSync(anchor); } catch { return null; }
+  if (anchorSt.isSymbolicLink() || !anchorSt.isDirectory()) return null;
+  let anchorReal;
+  try { anchorReal = realpathSync.native ? realpathSync.native(anchor) : realpathSync(anchor); } catch { return null; }
+
+  let cur = anchor;
+  const segs = Array.isArray(relSegments) ? relSegments : [relSegments];
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i];
+    if (typeof seg !== 'string' || !seg || seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\\') || /[\x00-\x1f\x7f]/.test(seg)) {
+      return null;
+    }
+    cur = join(cur, seg);
+    let st;
+    try { st = lstatSync(cur); } catch { return null; }
+    if (st.isSymbolicLink()) return null;
+    const isLast = i === segs.length - 1;
+    if (isLast) {
+      if (expectDir && !st.isDirectory()) return null;
+      if (expectFile) {
+        if (!st.isFile() || st.size <= 0) return null;
+        if (expectExecutable && !isWin && (st.mode & 0o111) === 0) return null;
+      }
+    } else if (!st.isDirectory()) {
+      return null;
+    }
+  }
+
+  let finalReal;
+  try { finalReal = realpathSync.native ? realpathSync.native(cur) : realpathSync(cur); } catch { return null; }
+  const sep = isWin ? '\\' : '/';
+  const aNorm = normManagedCompare(anchorReal);
+  const fNorm = normManagedCompare(finalReal);
+  if (fNorm !== aNorm && !fNorm.startsWith(aNorm + sep)) return null;
+  return { path: cur, real: finalReal };
+}
+
+function parseSafeJsonStrict(rawText) {
+  if (typeof rawText !== 'string' || /"(?:__proto__|constructor|prototype)"\s*:/.test(rawText)) return null;
+  try {
+    const obj = JSON.parse(rawText, (k, v) => {
+      if (FORBIDDEN_JSON_KEYS.has(k)) throw new Error('forbidden key');
+      return v;
+    });
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 读取并校验托管 CLI 的单真值指针 ~/.claude-gui/cli/current.json 及其目标可执行文件。
+ * 任一环节含符号链、越界、格式异常或目标文件缺失均 fail-closed 返回 null。
+ */
+export function resolveManagedClaude() {
+  const curCheck = verifyManagedChainSync(['cli', 'current.json'], { expectFile: true });
+  if (!curCheck) return null;
+  let st;
+  try { st = lstatSync(curCheck.path); } catch { return null; }
+  if (!st.isFile() || st.isSymbolicLink() || st.size > MANAGED_MAX_CURRENT_BYTES) return null;
+
+  let rawText;
+  try { rawText = readFileSync(curCheck.path, 'utf8').replace(/^\uFEFF/, ''); } catch { return null; }
+  const data = parseSafeJsonStrict(rawText);
+  if (!data || data.schemaVersion !== 1) return null;
+  if (typeof data.version !== 'string' || data.version.length > 64 || !MANAGED_VERSION_RE.test(data.version)) return null;
+  if (typeof data.dirName !== 'string' || !MANAGED_SAFE_DIR_RE.test(data.dirName) || data.dirName === '.' || data.dirName === '..') return null;
+  if (typeof data.binaryName !== 'string' || !MANAGED_BIN_NAMES.has(data.binaryName)) return null;
+  if (isWin && data.binaryName !== 'claude.exe') return null;
+
+  const binCheck = verifyManagedChainSync(['cli', 'versions', data.dirName, data.binaryName], {
+    expectFile: true,
+    expectExecutable: true,
+  });
+  if (!binCheck) return null;
+
+  return {
+    schemaVersion: 1,
+    version: data.version,
+    dirName: data.dirName,
+    platformKey: typeof data.platformKey === 'string' ? data.platformKey : null,
+    binaryName: data.binaryName,
+    source: typeof data.source === 'string' ? data.source : null,
+    preferOverSystem: data.preferOverSystem === true,
+    integrity: typeof data.integrity === 'string' ? data.integrity : null,
+    sha256: typeof data.sha256 === 'string' ? data.sha256 : null,
+    bytes: Number.isFinite(data.bytes) ? data.bytes : null,
+    installedAt: typeof data.installedAt === 'string' ? data.installedAt : null,
+    path: binCheck.path,
+    real: binCheck.real,
+  };
+}
+
+/** 立即清空 resolver 缓存与安装列表缓存（托管安装切换/卸载后即时生效）。 */
+export function clearClaudeResolverCache() {
+  _cache = null;
+  _missAt = 0;
+  _installsCache = null;
+}
 
 // 用户手动指定用哪个 claude(设置→更新页"切换")。多个安装并存时,自动优先级
 // (PATH→login-shell→npm-prefix→已知路径)会选中第一个命中的,用户可能想用另一个。
@@ -274,6 +425,8 @@ function fixedCandidates() {
 function doResolve() {
   const ov = readOverride();
   if (ov && existsSync(ov)) return { path: ov, via: 'override' };
+  const managed = resolveManagedClaude();
+  if (managed && managed.preferOverSystem) return { path: managed.path, via: 'managed' };
   const p1 = fromPath();
   if (p1 && existsSync(p1)) return { path: p1, via: 'PATH' };
   const p2 = fromLoginShell();
@@ -287,6 +440,7 @@ function doResolve() {
   for (const p of fixedCandidates()) {
     try { if (existsSync(p)) return { path: p, via: 'known-path' }; } catch {}
   }
+  if (managed) return { path: managed.path, via: 'managed' };
   return null;
 }
 
@@ -319,6 +473,8 @@ export function resolveClaude({ refresh = false } = {}) {
 async function doResolveAsync() {
   const ov = readOverride();
   if (ov && existsSync(ov)) return { path: ov, via: 'override' };
+  const managed = resolveManagedClaude();
+  if (managed && managed.preferOverSystem) return { path: managed.path, via: 'managed' };
   const p1 = await fromPathAsync();
   if (p1 && existsSync(p1)) return { path: p1, via: 'PATH' };
   const p2 = await fromLoginShellAsync();
@@ -332,6 +488,7 @@ async function doResolveAsync() {
   for (const p of fixedCandidates()) {
     try { if (existsSync(p)) return { path: p, via: 'known-path' }; } catch {}
   }
+  if (managed) return { path: managed.path, via: 'managed' };
   return null;
 }
 
@@ -594,7 +751,7 @@ export function classifyShim(real, pkgDirOverride = null) {
 // (`<prefix>\node_modules\@anthropic-ai\claude-code\bin\claude.exe`)——两者 realpath 各是自己
 // →旧逻辑列成两条重复项(用户实测)。key 把包内二进制映射回 npm 前缀、shim 用其所在目录,
 // 同一 prefix 即合并成一条;原生版/不同 prefix 的 key 不同,仍各算一个。
-function buildInstalls(paths) {
+function buildInstalls(paths, managed = null) {
   const seen = new Set();
   const out = [];
   const keyOf = (real) => {
@@ -602,6 +759,17 @@ function buildInstalls(paths) {
     const m = low.match(/^(.*)\/node_modules\/@anthropic-ai\/claude-code\//);
     return m ? m[1] : low.replace(/\/[^/]*$/, ''); // 包内二进制→前缀;否则→所在目录
   };
+  const managedReal = managed?.real ? keyOf(managed.real) : null;
+  if (managed && managed.path && managed.real) {
+    seen.add(managedReal);
+    out.push({
+      path: managed.path,
+      real: managed.real,
+      managed: true,
+      source: 'managed',
+      mirrorSource: managed.source || null,
+    });
+  }
   for (const p of paths) {
     if (!p || !existsSync(p)) continue;
     let real = p;
@@ -616,7 +784,8 @@ function buildInstalls(paths) {
 }
 
 export function listClaudeInstalls() {
-  return buildInstalls([fromPath(), fromLoginShell(), ...fromNpmPrefix(), ...fromWinLivePath(), ...fixedCandidates()]);
+  const managed = resolveManagedClaude();
+  return buildInstalls([fromPath(), fromLoginShell(), ...fromNpmPrefix(), ...fromWinLivePath(), ...fixedCandidates()], managed);
 }
 
 // ⚡ 异步版:唯一"每次全量扫所有策略"的重活。同步版在 Windows 上以 cmd/PowerShell 冷启动
@@ -632,8 +801,9 @@ export async function listClaudeInstallsAsync() {
   // 一整套 where/login-shell/npm/powershell 冷启动。第一个存 promise,后续并发直接 await 它。
   if (_installsInflight) return _installsInflight;
   _installsInflight = (async () => {
+    const managed = resolveManagedClaude();
     const [p1, login, npm, live] = await Promise.all([fromPathAsync(), fromLoginShellAsync(), fromNpmPrefixAsync(), fromWinLivePathAsync()]);
-    const list = buildInstalls([p1, login, ...npm, ...live, ...fixedCandidates()]);
+    const list = buildInstalls([p1, login, ...npm, ...live, ...fixedCandidates()], managed);
     _installsCache = { at: Date.now(), list };
     return list;
   })();

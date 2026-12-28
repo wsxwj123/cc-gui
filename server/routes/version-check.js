@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { readFileSync, writeFileSync, existsSync, realpathSync, readdirSync } from 'fs';
-import { resolveClaudeAsync, listClaudeInstallsAsync, getClaudeOverride, setClaudeOverride, getClaudeOverrideRaw, pauseClaudeOverride, winLivePathDirsAsync, classifyShim, claudeExecSpec } from '../utils/claude-resolver.js';
+import { resolveClaudeAsync, listClaudeInstallsAsync, getClaudeOverride, setClaudeOverride, getClaudeOverrideRaw, pauseClaudeOverride, winLivePathDirsAsync, classifyShim, claudeExecSpec, isPathInsideManagedCli } from '../utils/claude-resolver.js';
+import { isCliInstallRunning, setBeforeManagedUninstallHook, setExternalUpdateRunningChecker, setLiveProxyDetector, syncManagedPreferFromClaudeActive } from '../services/cli-installer.js';
 import { scanAllTools, nodeMeets, NODE_MIN_MAJOR, probeNpm } from '../utils/env-scanner.js';
 import { parsePrefsJson } from '../utils/prefs-json.js';
 import { gfetch } from '../utils/github-fetch.js'; // r14-1:GitHub 直连失败/限流自动走本机代理
@@ -440,6 +441,7 @@ async function fetchNativeLatest() {
 // 按真实落点(解 symlink 后)把 claude 安装分类成 native/npm/brew。Windows 无软链概念,
 // 直接用入口路径匹配;mac/linux 传 readlink -f 解析后的 target。
 function classifyClaudePath(real) {
+  if (isPathInsideManagedCli(real)) return 'managed';
   if (process.platform === 'win32') {
     if (/AnthropicClaude|\\\.claude\\local|\\\.local\\bin|\\claude\\versions\\/i.test(real)) return 'native';
     if (/npm|node_modules|nodejs/i.test(real)) return 'npm';
@@ -842,8 +844,10 @@ router.get('/claude-version-check', async (req, res) => {
   // r252:TOCTOU 防护 —— detectInstall/getClaudeVersion 耗时期间若恰好启动了更新，复检一次。
   const updatingNow = isUpdating || updateTask.status === 'running';
   if (updatingNow && (!currentVersion || !claudePath)) {
+    const cachedVer = (claudePath && ccVersionByPath.get(claudePath)) || [...ccVersionByPath.values()].pop() || null;
     return res.json({
-      currentVersion: (claudePath && ccVersionByPath.get(claudePath)) || [...ccVersionByPath.values()].pop() || null,
+      currentVersion: cachedVer,
+      version: cachedVer,
       latestVersion: ccCache || null,
       installed: true,
       updating: true,
@@ -860,12 +864,12 @@ router.get('/claude-version-check', async (req, res) => {
     // (杀毒实时扫描、npm shim 里 node 冷启动 >8s)= 已装但探测失败,别误报"未安装"诱导重装。
     if (claudePath) {
       return res.json({
-        currentVersion: null, installed: true, updating: updatingNow, method, path: claudePath,
+        currentVersion: null, version: null, installed: true, updating: updatingNow, method, path: claudePath,
         error: '已检测到 Claude 但读取版本超时(可能被杀毒扫描拦截),稍后重试',
       });
     }
     return res.json({
-      currentVersion: null, installed: false, updating: updatingNow,
+      currentVersion: null, version: null, installed: false, updating: updatingNow,
       installCommand: installCmdFor(),
       error: 'Claude Code 未安装或不在 PATH',
     });
@@ -896,11 +900,12 @@ router.get('/claude-version-check', async (req, res) => {
         latest = ccCache;
         const mins = Math.max(1, Math.round((now - ccCachedAt) / 60000));
         staleError = `${err.message || '版本查询失败'}(这次没查成,显示的是 ${mins} 分钟前的结果)`;
-      } else return res.json({ currentVersion, installed: true, updating: updatingNow, method, path: claudePath, error: err.message || '版本查询失败' });
+      } else return res.json({ currentVersion, version: currentVersion, installed: true, updating: updatingNow, method, path: claudePath, error: err.message || '版本查询失败' });
     }
   }
   res.json({
     currentVersion,
+    version: currentVersion,
     latestVersion: latest,
     installed: true,
     updating: updatingNow,
@@ -924,6 +929,9 @@ router.get('/claude-version-check', async (req, res) => {
  * 终端路径没有任何超时定时器(也正因如此从没毁过用户的安装,见 startUpdateTimers)。
  */
 router.post('/claude-update', async (req, res) => {
+  if (isCliInstallRunning()) {
+    return res.status(409).json({ ok: false, code: 'INSTALL_IN_PROGRESS', error: '应用托管 CLI 安装正在进行中，请先等待完成或取消' });
+  }
   const { method, path: claudePath } = await detectInstall();
   // r13-p2-20:按用户选择的渠道解析(auto=跟随安装方式;npm 装的默认走 npm,镜像源更快)
   // r26-C1:跨渠道(npm 渠道 × 非 npm 安装)裸调用拒绝执行 —— 命令会写进 npm 前缀的
@@ -996,6 +1004,15 @@ export const updateTask = {
   restored: null,          // 自动回钉钉选的回执(r12-①c)
   listeners: new Set(),    // 当前挂着的 SSE 响应
 };
+
+setExternalUpdateRunningChecker(() => updateTask.status === 'running');
+setLiveProxyDetector(() => detectLiveProxy());
+setBeforeManagedUninstallHook(async () => {
+  if (process.platform !== 'win32') return;
+  let closed = 0;
+  try { closed = closeAllPersistentProcesses(); } catch {}
+  if (closed > 0) await new Promise((r) => setTimeout(r, 800));
+});
 
 function taskPush(evt) {
   if (evt.type === 'log') {
@@ -1074,6 +1091,9 @@ export function startStreamHeartbeat(res, ms = heartbeat.ms) {
 }
 
 router.post('/claude-update/stream', async (req, res) => {
+  if (isCliInstallRunning()) {
+    return res.status(409).json({ ok: false, code: 'INSTALL_IN_PROGRESS', error: '应用托管 CLI 安装正在进行中，请先等待完成或取消' });
+  }
   res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' });
   startStreamHeartbeat(res); // r62:静默期保活(下面所有分支都可能长时间零输出)
 
@@ -1361,13 +1381,14 @@ router.get('/claude-installs', async (_req, res) => {
   const activeKey = norm(activeReal);
   const installs = await Promise.all(list.map(async (it) => ({
     path: it.path,
-    method: classifyClaudePath(it.real),
+    method: it.managed ? 'managed' : classifyClaudePath(it.real),
     // 探测超时回退该路径上次探到的版本;二进制真没了(ENOENT 等)如实为 null。
     // R8-1:broken 的壳包(bin 还是文本 stub)不再跑 --version —— 执行文本 stub 必失败,
     // 白等一次超时;version 如实 null。前端(设置页安装列表)按 broken 渲染警示徽标并
     // 禁选;PUT /claude-active 服务端同判 broken 拒绝(双保险,防旧前端选中坏项)。
     version: it.broken ? null : await getClaudeVersion(it.path),
     active: !!activeKey && norm(it.real) === activeKey,
+    ...(it.managed ? { source: 'managed', managed: true, mirrorSource: it.mirrorSource || null } : {}),
     // R8-1:npm 引导壳标注(只增字段,老前端忽略)。shim=引导壳安装;broken=未完成
     // (postinstall 没落真二进制,切过去 spawn 必废),reason 给人话原因。
     ...(it.shim ? { shim: true } : {}),
@@ -1418,11 +1439,23 @@ router.put('/claude-active', async (req, res) => {
     }
   }
   try {
+    if (p && isPathInsideManagedCli(p)) {
+      // r327: 托管路径单真值激活分流 —— 严禁向 claude-bin.json 写入带版本号的托管路径防 overrideDead；
+      // 仅当托管版真实存在且成功启用时才清原 override，否则返 404 不改动用户原有 override。
+      const switched = await syncManagedPreferFromClaudeActive(true, { clearOverride: true });
+      if (!switched) {
+        return res.status(404).json({ ok: false, code: 'MANAGED_NOT_INSTALLED', error: '目标应用托管版 CLI 未安装或已失效' });
+      }
+      const active = await resolveClaudeAsync({ refresh: true });
+      return res.json({ ok: true, active: active?.path || '', via: active?.via || null });
+    }
+    // 切到外部系统路径或清空回自动时，同步取消托管版优先标志避免被反向抢占。
+    await syncManagedPreferFromClaudeActive(false);
     setClaudeOverride(p);
     const active = await resolveClaudeAsync({ refresh: true });
     res.json({ ok: true, active: active?.path || '', via: active?.via || null });
   } catch (e) {
-    res.status(500).json({ error: e.message || '写入失败' });
+    res.status(e?.status || 500).json({ ...(e?.code ? { ok: false, code: e.code } : {}), error: e.message || '写入失败' });
   }
 });
 
@@ -1642,7 +1675,9 @@ router.get('/env-check', async (req, res) => {
   const claudeVersion = await getClaudeVersion(claudePath);
   // claude 的全部安装:复用 resolver 的全策略列举(与设置页"切换用哪个 claude"同源)。
   const claudeInstalls = await Promise.all((await listClaudeInstallsAsync()).map(async (it) => ({
-    path: it.path, version: await getClaudeVersion(it.path),
+    path: it.path,
+    version: await getClaudeVersion(it.path),
+    ...(it.managed ? { source: 'managed', managed: true } : {}),
   })));
   // 主检测(PATH 优先)落空但全量扫描扫到了(典型:装在非 C 盘/非常规目录且 PATH 没配)
   // → 以扫描首个命中兜底报"已安装",resolvedPath 指向它。
@@ -1675,6 +1710,7 @@ router.get('/env-check', async (req, res) => {
     claude: {
       // 解析到路径即算已装(即便 --version 超时未取到版本号),避免"已装但探测慢"被误报未安装。
       installed: !!claudePath, version: claudeVersion || null, method, required: true,
+      ...(method === 'managed' ? { source: 'managed', managed: true } : {}),
       resolvedPath: claudePath || null, via: via || null,
       versionProbeFailed: !!claudePath && !claudeVersion,
       installs: claudeInstalls,

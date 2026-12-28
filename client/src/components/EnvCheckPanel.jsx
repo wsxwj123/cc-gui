@@ -1,5 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
-import { RefreshCw, Check, X, Download, Terminal, ChevronDown, ChevronRight, AlertTriangle } from './Icon.jsx';
+import { RefreshCw, Check, X, Download, Terminal, ChevronDown, ChevronRight, AlertTriangle, Sparkles } from './Icon.jsx';
+import CliInstallerCard from './CliInstallerCard.jsx';
+import { useOnboardingStore } from '../stores/onboardingStore.js';
 
 // 统一环境检查面板:node(硬需求,app 能跑=必在)/ claude CLI(硬需求)/ python(可选,
 // 部分技能需要)。每项显示状态 + 缺失时一键在终端安装 + 重新检测。
@@ -78,11 +80,28 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
     } catch {}
   };
 
+  const openWizardManual = useOnboardingStore((s) => s.openWizardManual);
+  const onboardingStatus = useOnboardingStore((s) => s.onboardingStatus);
+  const localInstallAllowed = onboardingStatus?.localInstallAllowed !== false;
+
   const body = (
     <div className="space-y-3">
-      <div className="flex items-center gap-2">
-        <Terminal size={16} className="text-accent" />
-        <div className="text-[14px] font-medium text-ink font-body">环境检查</div>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Terminal size={16} className="text-accent" />
+          <div className="text-[14px] font-medium text-ink font-body">环境检查</div>
+        </div>
+        {!asModal && (
+          <button
+            type="button"
+            data-testid="env-reopen-onboarding-btn"
+            onClick={() => openWizardManual()}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas text-[11px] text-ink-muted hover:text-ink cg-hover"
+          >
+            <Sparkles size={11} className="text-accent" />
+            <span>重新打开开箱向导</span>
+          </button>
+        )}
       </div>
       <p className="text-[12px] text-ink-muted font-body leading-snug">
         cc-gui 需要以下组件。缺失项可点「安装」在终端里一键装,装完点「重新检测」。
@@ -106,6 +125,7 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
                 <div className="text-[13px] font-medium text-ink font-body flex items-center gap-2">
                   {row.label}
                   {!row.required && <span className="text-[10px] text-ink-faint border border-canvas-deep rounded px-1">可选</span>}
+                  {ok && item?.managed && <span className="text-[10px] text-accent border border-accent/40 rounded px-1">应用托管</span>}
                   {ok && ver && <span className="text-[10px] text-ink-faint font-mono">{ver}</span>}
                   {belowMin && (
                     <span className="text-[10px] text-warning font-body">版本过低,需 ≥ {item.minVersion}</span>
@@ -221,6 +241,15 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
                 <span className="text-[11px] text-error font-body shrink-0">缺失(请重装 node 后重开)</span>
               )}
               </div>
+              {row.key === 'claude' && !ok && data && (
+                <div className="mt-2.5">
+                  <CliInstallerCard
+                    compact
+                    localInstallAllowed={localInstallAllowed}
+                    onInstalled={() => check(true)}
+                  />
+                </div>
+              )}
               {isExpanded && installs.length > 1 && (
                 <div className="mt-1.5 ml-8 space-y-1">
                   {installs.map((ins) => {
