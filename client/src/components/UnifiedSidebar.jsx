@@ -1514,13 +1514,13 @@ export function UnifiedSidebar() {
     if (entry) {
       const text = sessionEmptyHint({ accessError: entry?.hint, query: q, fallback });
       return (
-        <span className="text-amber-700" title={entry.hint}>
+        <span className="text-[var(--cg-warn-ink)]" title={entry.hint}>
           {text}
           {showAccessSettingsButton({ accessError: entry.hint, canOpenSettings: entry.canOpenSettings }) && (
             <button
               type="button"
               onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-              className="ml-1.5 px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium align-middle"
+              className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium align-middle"
               title="打开「系统设置 → 隐私与安全性 → 完全磁盘访问」；已勾选的先取消再重新勾选"
             >打开系统设置</button>
           )}
@@ -2156,14 +2156,14 @@ export function UnifiedSidebar() {
         <div
           role="status"
           data-testid="sidebar-error-banner"
-          className="mx-2.5 mb-2 px-2.5 py-1.5 rounded-md border border-amber-300/70 bg-amber-50/90 text-[11px] text-amber-900 font-body flex items-center justify-between gap-2"
+          className="mx-2.5 mb-2 px-2.5 py-1.5 rounded-md border cg-tone-warn text-[11px] font-body flex items-center justify-between gap-2"
         >
           <span className="min-w-0 break-words">{sidebarNotice}</span>
           <button
             type="button"
             onClick={() => setSidebarNotice('')}
             aria-label="关闭提示"
-            className="shrink-0 p-0.5 rounded hover:bg-amber-200/60 text-amber-800"
+            className="shrink-0 p-0.5 rounded hover:bg-[var(--cg-warn-border)]"
           >
             <X size={11} />
           </button>
@@ -2415,10 +2415,10 @@ export function UnifiedSidebar() {
                               }
                             }}
                             title="系统拒绝访问该会话目录，点击查看权限指引"
-                            className="flex-1 min-w-0 text-left px-2.5 py-1.5 rounded-md cursor-pointer hover:bg-amber-50/70 transition-colors flex items-center gap-1.5"
+                            className="flex-1 min-w-0 text-left px-2.5 py-1.5 rounded-md cursor-pointer hover:bg-[var(--cg-warn-bg)] transition-colors flex items-center gap-1.5"
                           >
-                            <AlertTriangle size={12} className="text-amber-600 shrink-0" />
-                            <span className="text-[12px] text-amber-800 truncate font-body min-w-0">
+                            <AlertTriangle size={12} className="text-[var(--cg-warn-ink)] shrink-0" />
+                            <span className="text-[12px] text-[var(--cg-warn-ink)] truncate font-body min-w-0">
                               无法读取（权限受限 · {session.sessionId.slice(0, 8)}）
                             </span>
                             {projLabel && (
@@ -2439,13 +2439,13 @@ export function UnifiedSidebar() {
                           </button>
                         </div>
                         {isGuideOpen && (
-                          <div className="mx-2 mb-1 px-2.5 py-1.5 rounded-md bg-amber-50/80 border border-amber-200/80 text-[10.5px] text-amber-900 font-body space-y-1">
+                          <div className="mx-2 mb-1 px-2.5 py-1.5 rounded-md cg-tone-warn border text-[10.5px] font-body space-y-1">
                             <div>系统拒绝访问该置顶会话目录，本地会话文件未丢失。请在系统设置授予完全磁盘访问权限后重试。</div>
                             {isMac && (
                               <button
                                 type="button"
                                 onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-                                className="px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium"
+                                className="px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium"
                               >
                                 打开系统设置
                               </button>
@@ -2643,13 +2643,13 @@ export function UnifiedSidebar() {
         {hiddenLoaded && view.groupMode !== 'single' && rows.length === 0 && (
           <div className="px-4 py-8 text-center">
             {!q && !hiddenOnly && projectsAccessError ? (
-              <p className="text-xs text-amber-700 font-body" title={projectsAccessError.hint}>
+              <p className="text-xs text-[var(--cg-warn-ink)] font-body" title={projectsAccessError.hint}>
                 {projectsAccessError.hint || ACCESS_DENIED_HINT}
                 {projectsAccessError.canOpenSettings && (
                   <button
                     type="button"
                     onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-                    className="ml-1.5 px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium align-middle"
+                    className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium align-middle"
                     title="打开「系统设置 → 隐私与安全性 → 完全磁盘访问」；已勾选的先取消再重新勾选"
                   >打开系统设置</button>
                 )}
@@ -2850,14 +2850,14 @@ function WorktreePickerModal({
                       <span className="text-[9px] px-1.5 py-0.5 bg-accent/15 text-accent rounded font-mono">当前</span>
                     )}
                     {t.prunable && (
-                      <span className="text-[9px] px-1.5 py-0.5 bg-red-50 text-red-600 rounded font-mono">目录已丢失</span>
+                      <span className="text-[9px] px-1.5 py-0.5 cg-tone-err rounded font-mono">目录已丢失</span>
                     )}
                     {t.aheadCount > 0 && (
                       <button
                         type="button"
                         onClick={(e) => { e.stopPropagation(); toggleWtCommits(t); }}
                         title={`领先${wtBaseLabel(t)} ${t.aheadCount} 个提交,点击查看列表`}
-                        className={`text-[9px] px-1.5 py-0.5 rounded font-mono transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'bg-sky-50 text-sky-700 hover:bg-sky-100'}`}
+                        className={`text-[9px] px-1.5 py-0.5 rounded font-mono transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info hover:bg-[var(--cg-info-border)]'}`}
                       >
                         领先 {t.aheadCount} 提交
                       </button>
@@ -2865,7 +2865,7 @@ function WorktreePickerModal({
                     {t.behindCount > 0 && (
                       <span
                         title={`${wtBaseLabel(t)}有 ${t.behindCount} 个此树没有的提交`}
-                        className="text-[9px] px-1.5 py-0.5 rounded font-mono bg-orange-50 text-orange-700"
+                        className="text-[9px] px-1.5 py-0.5 rounded font-mono cg-tone-warn"
                       >
                         落后 {t.behindCount}
                       </span>

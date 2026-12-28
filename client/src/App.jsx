@@ -490,7 +490,7 @@ function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal =
                 <p className="px-3 py-4 text-[11px] text-ink-faint text-center font-body">还没有 checkpoint</p>
               ) : entries.map((e) => (
                 <button key={e.messageUuid} onClick={() => restore(e)}
-                  className="w-full text-left px-3 py-2 border-b border-white/5 hover:bg-black/5">
+                  className="w-full text-left px-3 py-2 border-b border-white/5 cg-hover">
                   {/* 提问前 80 字(服务端已压掉连续空白、截好),整段显示,不再单行截断 */}
                   <div className="text-[11px] font-mono text-ink-soft break-words">{e.label}</div>
                   {e.ts ? (
@@ -617,7 +617,7 @@ function ThemeAppearanceBody() {
   return (
     <>
       {/* ── Tone (light / dark / follow-system):全局开关,常驻页签上方 ───────── */}
-          <div className="flex items-center gap-1 p-1 rounded-panel bg-black/5">
+          <div className="flex items-center gap-1 p-1 rounded-panel cg-bg-hover">
             {TONES.map(({ id, label, Icon }) => (
               <button key={id} onClick={() => setTheme(themeFamily, id)}
                 className={`flex-1 flex items-center justify-center gap-1 py-1.5 rounded-lg text-[11px] font-body transition-colors ${
@@ -744,7 +744,7 @@ function ThemeToggle() {
         data-tour="theme-toggle"
         aria-haspopup="dialog"
         aria-expanded={open}
-        className="min-w-7 px-2 py-1 rounded-md text-ink-muted hover:text-ink hover:bg-black/5 transition-colors flex items-center justify-center gap-1 text-[11px] font-body"
+        className="min-w-7 px-2 py-1 rounded-md text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[11px] font-body"
         title="主题与外观">
         <ToneIcon size={13} className="shrink-0" />
         <span className="ctrl-label whitespace-nowrap">主题</span>
@@ -1307,7 +1307,7 @@ function TopbarWorkspacePicker() {
         aria-haspopup="listbox"
         aria-expanded={open}
         title={selectedProject ? `切换工作区：${formatPath(selectedProject.path)}` : '选择工作区'}
-        className="h-7 px-2 py-1 rounded-md hover:bg-black/5 text-[11px] font-mono text-ink flex items-center gap-1.5 min-w-0 transition-colors"
+        className="h-7 px-2 py-1 rounded-md cg-hover text-[11px] font-mono text-ink flex items-center gap-1.5 min-w-0 transition-colors"
       >
         <FolderOpen size={13} className="text-ink-muted shrink-0" />
         <span className="ctrl-label truncate max-w-[128px]">{label}</span>
@@ -2377,10 +2377,10 @@ export function DeleteButton({ onConfirm, onArmedChange }) {
         setArmed(true); onArmedChange?.(true);
         timerRef.current = setTimeout(() => { setArmed(false); onArmedChange?.(false); timerRef.current = null; }, 3000);
       }}
-      className="p-1 rounded hover:bg-red-50"
+      className="p-1 rounded hover:bg-[var(--cg-err-bg)]"
       title="删除本地会话历史（点击后再点确认）"
     >
-      <Trash2 size={12} className="text-ink-faint hover:text-red-600" />
+      <Trash2 size={12} className="text-ink-faint hover:text-[var(--cg-err-ink)]" />
     </button>
   );
 }
@@ -3080,26 +3080,26 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
         {/* r26-B1:上次没发出去的排队消息(孤儿 draft 队列)。填入=进当前 Home
             输入框(本地 setText,不回流 messageQueue);丢弃=从孤儿表摘除。 */}
         {orphanEntries.length > 0 && (
-          <div className="w-full mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] font-body text-amber-900">
+          <div className="w-full mb-3 rounded-lg border cg-tone-warn px-3 py-2 text-[12px] font-body">
             <div className="flex items-center gap-2 mb-1">
               <span className="flex-1 min-w-0">上次有 {orphanEntries.length} 条未发出的排队消息</span>
               <button
                 onClick={() => useStore.getState().discardOrphanDraftQueuesFor(project?.hash)}
-                className="px-2 py-0.5 rounded hover:bg-amber-100 text-amber-700 text-[10px] shrink-0"
+                className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
               >全部丢弃</button>
             </div>
             {orphanEntries.map(({ queueKey, item, rowKey }) => {
               const label = item?.text || item?.opts?.displayText || '（空消息）';
               return (
-              <div key={rowKey} className="flex items-center gap-2 py-0.5 border-t border-amber-200/50 first:border-t-0">
+              <div key={rowKey} className="flex items-center gap-2 py-0.5 border-t border-[var(--cg-warn-border)] first:border-t-0">
                 <span className="flex-1 min-w-0 truncate" title={item?.text || item?.opts?.displayText || ''}>{label}</span>
                 <button
                   onClick={() => fillOrphan(queueKey, item)}
-                  className="px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium shrink-0"
+                  className="px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium shrink-0"
                 >填入输入框</button>
                 <button
                   onClick={() => useStore.getState().takeOrphanDraftMessage(queueKey, item?.queueId)}
-                  className="px-2 py-0.5 rounded hover:bg-amber-100 text-amber-700 text-[10px] shrink-0"
+                  className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
                 >丢弃</button>
               </div>
               );
@@ -3178,7 +3178,7 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
               type="button"
               data-testid="home-attachment-add"
               onClick={() => homeFileInputRef.current?.click()}
-              className="shrink-0 h-7 w-7 rounded-md hover:bg-black/5 text-ink-muted hover:text-accent flex items-center justify-center transition-colors"
+              className="shrink-0 h-7 w-7 rounded-md cg-hover text-ink-muted hover:text-accent flex items-center justify-center transition-colors"
               title="添加附件（可多选）"
               aria-label="添加附件"
             >
@@ -3468,25 +3468,25 @@ function PermissionModeHintBanner({ permKey }) {
     setDismissed(true);
   };
   return (
-    <div className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md bg-amber-50 border border-amber-200 flex items-center gap-2 gap-y-1.5 flex-wrap text-[11px] font-body animate-fade-up">
-      <Shield size={13} className="text-amber-600 shrink-0" />
-      <span className="text-amber-800 flex-1 min-w-[12rem]">
+    <div className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md cg-tone-warn border flex items-center gap-2 gap-y-1.5 flex-wrap text-[11px] font-body animate-fade-up">
+      <Shield size={13} className="shrink-0" />
+      <span className="flex-1 min-w-[12rem]">
         当前是<b>规划模式</b>:AI 会先生成执行计划,你审批后再动手。
         纯问答(不调工具)不会弹窗;想直接干活可切"逐步确认"或"接受编辑"。
       </span>
       <button
         onClick={() => setPermissionMode('default', permKey)}
-        className="px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium shrink-0"
+        className="px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium shrink-0"
         title="每次工具调用都弹窗征求你同意"
       >切逐步确认</button>
       <button
         onClick={() => setPermissionMode('acceptEdits', permKey)}
-        className="px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium shrink-0"
+        className="px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium shrink-0"
         title="只读类自动允许,写入类弹窗"
       >接受编辑</button>
       <button
         onClick={dismiss}
-        className="px-2 py-0.5 rounded hover:bg-amber-100 text-amber-700 text-[10px] shrink-0"
+        className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
         title="永久隐藏此提示(仍可通过权限模式选择器手动切换)"
       >忽略</button>
     </div>
@@ -3570,8 +3570,8 @@ export function GitInitBanner({ cwd }) {
 
   if (status === 'tcc') {
     return (
-      <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-[12px] font-body text-amber-900 flex items-center gap-2 flex-wrap">
-        <Shield size={13} className="text-amber-600 shrink-0" />
+      <div className="cg-tone-warn border-b px-4 py-2 text-[12px] font-body flex items-center gap-2 flex-wrap">
+        <Shield size={13} className="shrink-0" />
         <span className="flex-1 min-w-[12rem]">
           系统拒绝了对该文件夹的访问。{access?.hint}
         </span>
@@ -3580,12 +3580,12 @@ export function GitInitBanner({ cwd }) {
         {access?.canOpenSettings && (
           <button
             onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-            className="px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium shrink-0"
+            className="px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium shrink-0"
           >打开系统设置</button>
         )}
         <button
           onClick={() => setKick((k) => k + 1)}
-          className="px-2 py-0.5 rounded hover:bg-amber-100 text-amber-700 text-[10px] shrink-0"
+          className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
         >重新检测</button>
       </div>
     );
@@ -3595,18 +3595,18 @@ export function GitInitBanner({ cwd }) {
     // r65:人话 + 可复制的修复命令,不含原始 stderr。此态下所有依赖 git 的功能
     // (worktree / 回滚 / diff)都不可用,装完 CLT 点「重新检测」即恢复。
     return (
-      <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-[12px] font-body text-amber-900 flex items-center gap-2 flex-wrap">
-        <GitBranch size={13} className="text-amber-600 shrink-0" />
+      <div className="cg-tone-warn border-b px-4 py-2 text-[12px] font-body flex items-center gap-2 flex-wrap">
+        <GitBranch size={13} className="shrink-0" />
         <span className="flex-1 min-w-[12rem]">
           macOS 的 git 由命令行开发者工具提供，本机尚未安装。在终端执行 <code className="font-mono select-all">{devtoolsCmd}</code>，按提示完成安装后点「重新检测」。
         </span>
         <button
           onClick={() => { copyText(devtoolsCmd); }}
-          className="px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium shrink-0"
+          className="px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium shrink-0"
         >复制命令</button>
         <button
           onClick={() => setKick((k) => k + 1)}
-          className="px-2 py-0.5 rounded hover:bg-amber-100 text-amber-700 text-[10px] shrink-0"
+          className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
         >重新检测</button>
       </div>
     );
@@ -3615,14 +3615,14 @@ export function GitInitBanner({ cwd }) {
   if (status === 'giterror') {
     // r26-E1:探测失败横幅 —— 只给「重新检测」,不挂初始化引导、不指去开权限。
     return (
-      <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-[12px] font-body text-amber-900 flex items-center gap-2 flex-wrap">
-        <GitBranch size={13} className="text-amber-600 shrink-0" />
+      <div className="cg-tone-warn border-b px-4 py-2 text-[12px] font-body flex items-center gap-2 flex-wrap">
+        <GitBranch size={13} className="shrink-0" />
         <span className="flex-1 min-w-[12rem] break-words">
           git 状态探测失败{gitErr?.detail ? `：${gitErr.detail}` : (gitErr?.error ? `：${gitErr.error}` : '')}
         </span>
         <button
           onClick={() => setKick((k) => k + 1)}
-          className="px-2 py-0.5 rounded hover:bg-amber-100 text-amber-700 text-[10px] shrink-0"
+          className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
         >重新检测</button>
       </div>
     );
@@ -3630,14 +3630,14 @@ export function GitInitBanner({ cwd }) {
 
   if (status === 'nogit') {
     return (
-      <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-[12px] font-body text-amber-900 flex items-center gap-2 flex-wrap">
-        <GitBranch size={13} className="text-amber-600 shrink-0" />
+      <div className="cg-tone-warn border-b px-4 py-2 text-[12px] font-body flex items-center gap-2 flex-wrap">
+        <GitBranch size={13} className="shrink-0" />
         <span className="flex-1 min-w-[12rem]">
           未检测到 <b>git</b>。装上 git 才能初始化仓库 / 回滚 AI 的修改。可在 通用 → 环境 里安装，或到 <b>git-scm.com</b> 下载。
         </span>
         <button
           onClick={() => setKick((k) => k + 1)}
-          className="px-2 py-0.5 rounded hover:bg-amber-100 text-amber-700 text-[10px] shrink-0"
+          className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
         >重新检测</button>
       </div>
     );
@@ -3706,8 +3706,8 @@ export function GitInitBanner({ cwd }) {
   // 且大目录的 add 可能跑几十秒 —— 说清楚在等什么,别让用户以为按钮没反应。
   if (status === 'busy') {
     return (
-      <div className="min-w-0 overflow-hidden bg-amber-50 border-b border-amber-200 px-4 py-2 text-[12px] font-body text-amber-900 flex items-center gap-2">
-        <GitBranch size={13} className="text-amber-700 shrink-0" />
+      <div className="min-w-0 overflow-hidden cg-tone-warn border-b px-4 py-2 text-[12px] font-body flex items-center gap-2">
+        <GitBranch size={13} className="shrink-0" />
         <span className="flex-1 min-w-0 break-words">正在创建基线提交…目录较大时这一步（<code className="font-mono">git add</code>）可能需要几十秒。</span>
       </div>
     );
@@ -3715,8 +3715,8 @@ export function GitInitBanner({ cwd }) {
 
   if (status === 'done') {
     return (
-      <div className="min-w-0 overflow-hidden bg-green-50 border-b border-green-200 px-4 py-2 text-[12px] font-body text-green-800 flex items-center gap-2">
-        <GitBranch size={13} className="text-green-700 shrink-0" />
+      <div className="min-w-0 overflow-hidden cg-tone-ok border-b px-4 py-2 text-[12px] font-body flex items-center gap-2">
+        <GitBranch size={13} className="shrink-0" />
         {/* 两条来路共用:非仓库(init + 基线提交)与零提交仓库(只补基线提交)。 */}
         <span className="flex-1 min-w-0 break-words">已创建基线提交，AI 的修改可随时回滚。</span>
       </div>
@@ -3731,9 +3731,9 @@ export function GitInitBanner({ cwd }) {
   // 同时把解释性长句收进 title —— 侧栏里要的是"要不要点",不是长篇理由。
   if (status === 'nocommit') {
     return (
-      <div className="min-w-0 overflow-hidden bg-amber-50 border-b border-amber-200 px-4 py-2 text-[12px] font-body text-amber-900 flex flex-col gap-1.5">
+      <div className="min-w-0 overflow-hidden cg-tone-warn border-b px-4 py-2 text-[12px] font-body flex flex-col gap-1.5">
         <div className="flex items-start gap-2 min-w-0">
-        <GitBranch size={13} className="text-amber-700 shrink-0 mt-0.5" />
+        <GitBranch size={13} className="shrink-0 mt-0.5" />
         <span className="flex-1 min-w-0 break-words"
           title={repoRoot && repoRoot !== cwd
             ? '本文件夹属于上层 git 仓库，该仓库还没有任何提交。worktree 与基于 git 的回滚需要至少一个提交。'
@@ -3746,14 +3746,14 @@ export function GitInitBanner({ cwd }) {
           {/* 仓库根常常在项目目录的上层(用户实景:项目是空文件夹,仓库根是它的父目录),
               不说清楚的话用户不知道自己在给哪个仓库补提交。 */}
           {repoRoot && repoRoot !== cwd && (
-            <span className="block text-[10.5px] text-amber-700 mt-0.5 font-mono truncate" title={repoRoot}>上层仓库根：{repoRoot}</span>
+            <span className="block text-[10.5px] opacity-90 mt-0.5 font-mono truncate" title={repoRoot}>上层仓库根：{repoRoot}</span>
           )}
         </span>
         </div>
         <div className="flex items-center justify-end gap-1.5 flex-wrap">
           <button
             onClick={dismiss}
-            className="px-2 py-1 rounded text-amber-800 text-[11px] hover:bg-amber-100 shrink-0"
+            className="px-2 py-1 rounded text-[11px] hover:bg-[var(--cg-warn-border)] shrink-0"
           >
             本会话忽略
           </button>
@@ -3770,25 +3770,25 @@ export function GitInitBanner({ cwd }) {
 
   if (status === 'partial') {
     return (
-      <div className="min-w-0 overflow-hidden bg-amber-50 border-b border-amber-200 px-4 py-2 text-[12px] font-body text-amber-900 flex items-start gap-2">
-        <GitBranch size={13} className="text-amber-700 shrink-0 mt-0.5" />
+      <div className="min-w-0 overflow-hidden cg-tone-warn border-b px-4 py-2 text-[12px] font-body flex items-start gap-2">
+        <GitBranch size={13} className="shrink-0 mt-0.5" />
         {/* 原文案写死"已 git init、目录含嵌入式仓库",但目录已是仓库时根本没 init 过,
             失败原因也可能是目录过大导致 add 超时(用户实测)。改为如实转述服务端原因。 */}
         <span className="flex-1 min-w-0 break-words">
           <b>基线提交未完成</b>
           ：暂存或提交这一步失败（目录过大、含嵌入式 git 仓库等）。回滚仍可用（基于发送前的 checkpoint），但全量基线提交没有记录。
-          {warning && <span className="block text-[10.5px] text-amber-700 mt-1 font-mono truncate" title={warning}>{warning.slice(0, 200)}</span>}
+          {warning && <span className="block text-[10.5px] opacity-90 mt-1 font-mono truncate" title={warning}>{warning.slice(0, 200)}</span>}
         </span>
         <button onClick={init} className="px-2 py-1 rounded bg-amber-700 text-white text-[11px] font-medium hover:bg-amber-800 shrink-0">重试</button>
-        <button onClick={dismiss} className="text-amber-700 hover:text-amber-900 underline text-[11px] shrink-0">本会话忽略</button>
+        <button onClick={dismiss} className="underline text-[11px] shrink-0">本会话忽略</button>
       </div>
     );
   }
 
   return (
-    <div className="min-w-0 bg-amber-50 border-b border-amber-200 px-4 py-2 text-[12px] font-body text-amber-900 flex flex-col gap-2">
+    <div className="min-w-0 cg-tone-warn border-b px-4 py-2 text-[12px] font-body flex flex-col gap-2">
       <div className="min-w-0 flex items-start gap-2">
-        <GitBranch size={13} className="text-amber-700 shrink-0 mt-0.5" />
+        <GitBranch size={13} className="shrink-0 mt-0.5" />
         <span className="min-w-0 whitespace-normal">本文件夹未git初始化</span>
       </div>
       <div className="min-w-0 flex flex-wrap gap-1.5">
@@ -3800,7 +3800,7 @@ export function GitInitBanner({ cwd }) {
         </button>
         <button
           onClick={dismiss}
-          className="min-w-0 max-w-full flex-[1_1_7rem] px-2 py-1 rounded text-amber-800 text-[11px] hover:bg-amber-100 whitespace-nowrap"
+          className="min-w-0 max-w-full flex-[1_1_7rem] px-2 py-1 rounded text-[11px] hover:bg-[var(--cg-warn-border)] whitespace-nowrap"
         >
           本会话忽略
         </button>
@@ -3863,9 +3863,9 @@ function AutoCompactBanner({ contextPct, idle, enabled, onCompact }) {
 
   if (!armed) return null;
   return (
-    <div className="shrink-0 mx-6 mt-2 px-3 py-2.5 rounded-md bg-amber-50 border border-amber-200 animate-fade-up">
+    <div className="shrink-0 mx-6 mt-2 px-3 py-2.5 rounded-md cg-tone-warn border animate-fade-up">
       <div className="flex items-center gap-2 flex-wrap">
-        <span className="text-amber-800 text-[12px] font-body leading-snug">
+        <span className="text-[12px] font-body leading-snug">
           上下文已达 <b>{contextPct}%</b>，当前 provider 不会自动压缩 —— 建议手动压缩(/compact)后再继续。
         </span>
         <button
@@ -3874,7 +3874,7 @@ function AutoCompactBanner({ contextPct, idle, enabled, onCompact }) {
         >立即压缩</button>
         <button
           onClick={() => { setArmed(false); dismissedRef.current = true; }}
-          className="px-2.5 py-1 rounded text-[12px] font-medium text-amber-800 border border-amber-300 hover:bg-amber-100"
+          className="px-2.5 py-1 rounded text-[12px] font-medium border border-[var(--cg-warn-border)] hover:bg-[var(--cg-warn-border)]"
           title="本轮不再提示，上下文占比降回阈值下后才会重新提醒"
         >取消</button>
       </div>
@@ -4031,7 +4031,7 @@ function SessionHeaderMore({ children, forceOpenSignal = 0 }) {
   }, [open]);
   return (
     <span ref={wrapRef} data-cgui="session-menu" data-tour="session-menu" className="inline-flex items-center gap-1">
-      {open && <span className="cgui-dock-rail inline-flex items-center gap-1 rounded-panel bg-black/5 px-1 py-0.5">{children}</span>}
+      {open && <span className="cgui-dock-rail inline-flex items-center gap-1 rounded-panel cg-bg-hover px-1 py-0.5">{children}</span>}
       <button
         onClick={() => setOpen((v) => !v)}
         title="更多会话操作（导出 Markdown / Checkpoint 时间线）"
@@ -12684,10 +12684,10 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         <div data-testid="stream-conn-notice"
           className={`shrink-0 mx-6 mt-2 px-3 py-2 rounded-md border flex items-start gap-2 animate-fade-up ${
             streamConnNotice === 'takeover'
-              ? 'bg-sky-50 border-sky-200'
-              : 'bg-amber-50 border-amber-200'
+              ? 'cg-tone-info'
+              : 'cg-tone-warn'
           }`}>
-          <span className={`text-[12px] font-body leading-snug flex-1 ${streamConnNotice === 'takeover' ? 'text-sky-700' : 'text-amber-700'}`}>
+          <span className="text-[12px] font-body leading-snug flex-1">
             {streamConnNotice === 'takeover'
               ? '↪ 此运行已在另一处查看'
               : streamConnNotice === 'gap'
@@ -12696,7 +12696,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
           </span>
           <button
             onClick={() => setStreamConnNotice(null)}
-            className={`${streamConnNotice === 'takeover' ? 'text-sky-600 hover:text-sky-800' : 'text-amber-600 hover:text-amber-800'} text-[14px] leading-none px-1`}
+            className="opacity-75 hover:opacity-100 text-[14px] leading-none px-1"
             title="关闭"
           >×</button>
         </div>
@@ -12786,8 +12786,8 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
           stripped thinking blocks from on-disk jsonl so cc switch's new
           backend won't reject the resumed history. */}
       {!(ctxOverflow && ctxOverflow.ownerKey === sessionQueueKey) && shownNotice && (
-        <div className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md bg-amber-50 border border-amber-200 flex items-start gap-2 animate-fade-up">
-          <span className="text-amber-700 text-[12px] font-body leading-snug flex-1">
+        <div className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md cg-tone-warn border flex items-start gap-2 animate-fade-up">
+          <span className="text-[12px] font-body leading-snug flex-1">
             {/* r198:plain 的提示(转到后台的结果)不带图标,整行就是提示原文 */}
             {shownNotice.plain ? null : '🔄 '}{shownNotice.text}
           </span>
@@ -12804,12 +12804,12 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 // 短路就永不重跑(这条踩过)。
                 setAttachRetryNonce((n) => n + 1);
               }}
-              className="shrink-0 px-2 py-0.5 rounded text-[12px] font-medium text-amber-800 border border-amber-300 hover:bg-amber-100"
+              className="shrink-0 px-2 py-0.5 rounded text-[12px] font-medium border border-[var(--cg-warn-border)] hover:bg-[var(--cg-warn-border)]"
             >重试</button>
           )}
           <button
             onClick={() => setProviderSwitchNotice(null)}
-            className="text-amber-600 hover:text-amber-800 text-[14px] leading-none px-1"
+            className="opacity-75 hover:opacity-100 text-[14px] leading-none px-1"
             title="关闭"
           >×</button>
         </div>
@@ -12828,8 +12828,8 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
       {/* G4:上下文超窗 / compact 失败(413) 的恢复引导。带操作按钮,不自动重试。
           串扰#8:按归属门控,只在触发它的会话下显示(切会话不残留,不搞异步清理)。 */}
       {ctxOverflow && ctxOverflow.ownerKey === sessionQueueKey && (
-        <div className="shrink-0 mx-6 mt-2 px-3 py-2.5 rounded-md bg-red-50 border border-red-200 animate-fade-up">
-          <div className="text-red-700 text-[12px] font-body leading-snug mb-2">
+        <div className="shrink-0 mx-6 mt-2 px-3 py-2.5 rounded-md cg-tone-err border animate-fade-up">
+          <div className="text-[12px] font-body leading-snug mb-2">
             ⚠️ {ctxOverflow.wasCompact ? '/compact 失败' : '上下文超出模型窗口'}：
             {ctxOverflow.limit
               ? `当前对话 ${Math.round(ctxOverflow.used / 1000)}k tokens，已超过该模型的真实上下文窗口 ${Math.round(ctxOverflow.limit / 1000)}k。`
@@ -12868,11 +12868,11 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 useStore.getState().setPaneMessages(tabIndex, []);
                 setCtxOverflow(null);
               }}
-              className="px-2.5 py-1 rounded text-[12px] font-medium text-red-700 border border-red-300 hover:bg-red-100"
+              className="px-2.5 py-1 rounded text-[12px] font-medium border border-[var(--cg-err-border)] hover:bg-[var(--cg-err-border)]"
               title="在同一工作区新建一个空会话"
             >新建会话</button>
-            <span className="text-[11px] text-red-600/80">或：把鼠标悬停到较早的消息上 → 回滚，删除最旧的对话轮次后再继续。</span>
-            <button onClick={() => setCtxOverflow(null)} className="ml-auto text-red-500 hover:text-red-700 text-[14px] leading-none px-1" title="关闭">×</button>
+            <span className="text-[11px] opacity-80">或：把鼠标悬停到较早的消息上 → 回滚，删除最旧的对话轮次后再继续。</span>
+            <button onClick={() => setCtxOverflow(null)} className="ml-auto opacity-75 hover:opacity-100 text-[14px] leading-none px-1" title="关闭">×</button>
           </div>
         </div>
       )}
@@ -13696,7 +13696,7 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
 
   const tone = contextPct >= 80 ? 'text-error bg-error-subtle'
     : contextPct >= 60 ? 'text-warning bg-warning/15'
-    : 'text-ink-faint hover:bg-black/5';
+    : 'text-ink-faint cg-hover';
 
   const cats = data?.categories || [];
   const totalForBar = data?.windowTokens || contextWindow || 1;
@@ -13825,9 +13825,9 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
         <div className="px-3 pt-2 pb-1 space-y-2">
           {['系统提示', '工具定义', '消息'].map((n) => (
             <div key={n} className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-sm bg-black/10 shrink-0" />
+              <span className="w-2 h-2 rounded-sm bg-[var(--cg-hover-strong)] shrink-0" />
               <span className="text-[11px] text-ink-faint font-body flex-1">{n}</span>
-              <span className="h-2 w-10 rounded bg-black/10 animate-pulse" />
+              <span className="h-2 w-10 rounded bg-[var(--cg-hover-strong)] animate-pulse" />
             </div>
           ))}
           <div className="text-[10px] text-ink-faint font-body">{sessionId ? '计算中…' : '发送首条消息后开始统计'}</div>
@@ -13849,7 +13849,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
             </div>
           )}
           {/* 分段进度条 */}
-          <div className="h-2 w-full rounded-full bg-black/10 overflow-hidden flex mb-3">
+          <div className="h-2 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden flex mb-3">
             {cats.filter((c) => !/free space/i.test(c.name)).map((c, i) => (
               <div key={c.name} title={`${c.name}: ${fmtTok(c.tokens)}`}
                 style={{ width: `${(c.tokens / totalForBar) * 100}%`, background: CTX_COLORS[i % CTX_COLORS.length] }} />
@@ -17228,7 +17228,7 @@ export default function App() {
             onClick={toggleSidebar}
             aria-pressed={!sidebarCollapsed}
             className={`w-7 h-7 rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
-              !sidebarCollapsed ? 'text-ink hover:bg-black/5' : 'text-ink-muted hover:text-ink hover:bg-black/5'
+              !sidebarCollapsed ? 'text-ink cg-hover' : 'text-ink-muted hover:text-ink cg-hover'
             }`}
             title={sidebarCollapsed ? '展开左侧栏' : '收起左侧栏'}
             aria-label={sidebarCollapsed ? '展开左侧栏' : '收起左侧栏'}
@@ -17240,7 +17240,7 @@ export default function App() {
             data-tour="topbar-new-session"
             data-testid="topbar-new-session"
             onClick={startDesktopNewChat}
-            className="w-7 h-7 rounded-md transition-colors inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink hover:bg-black/5"
+            className="w-7 h-7 rounded-md transition-colors inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover"
             title="新建会话"
             aria-label="新建会话"
           >
@@ -17280,7 +17280,7 @@ export default function App() {
               onClick={() => { setTourModal(true); setTourOpen(true); }}
               title="使用指引 — 逐个介绍界面功能"
               aria-label="使用指引"
-              className="cgui-atomic-btn min-w-7 h-7 px-2 py-1 rounded-md text-ink-muted hover:text-ink hover:bg-black/5 transition-colors flex items-center justify-center gap-1 text-[11px] font-body shrink-0"
+              className="cgui-atomic-btn min-w-7 h-7 px-2 py-1 rounded-md text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[11px] font-body shrink-0"
             >
               <HelpCircle size={13} className="shrink-0" />
               <span className="ctrl-label whitespace-nowrap">指引</span>
@@ -17368,7 +17368,7 @@ export default function App() {
         >
           <div className="glass-popover w-[420px] max-w-[calc(100%-1.5rem)] rounded-panel shadow-popover animate-glass-rise overflow-hidden pointer-events-auto">
             <div className="px-5 py-4 flex items-start gap-3">
-              <div className="w-9 h-9 rounded-lg bg-amber-100 flex items-center justify-center shrink-0 text-amber-600"><Sparkles size={18} /></div>
+              <div className="w-9 h-9 rounded-lg cg-tone-warn flex items-center justify-center shrink-0"><Sparkles size={18} /></div>
               <div className="flex-1 min-w-0">
                 <div className="text-[14px] font-medium text-ink font-body">发现新版本</div>
                 <div className="text-[12px] text-ink-soft font-body mt-1 space-y-0.5">

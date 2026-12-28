@@ -418,9 +418,9 @@ export function AgentsPanel() {
               {!ms.selMode && a.editable && (
                 <div className="absolute right-1 top-1 flex opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                   <button onClick={() => open(key)} title="编辑该子代理"
-                    className="p-1 rounded text-ink-faint hover:text-accent hover:bg-black/5"><Pencil size={11} /></button>
+                    className="p-1 rounded text-ink-faint hover:text-accent cg-hover"><Pencil size={11} /></button>
                   <button onClick={() => del(a)} title="删除该子代理"
-                    className="p-1 rounded text-ink-faint hover:text-red-500 hover:bg-black/5"><Trash2 size={11} /></button>
+                    className="p-1 rounded text-ink-faint hover:text-red-500 cg-hover"><Trash2 size={11} /></button>
                 </div>
               )}
             </div>
@@ -443,10 +443,10 @@ export function AgentsPanel() {
                   <p>保存已中止:文件在编辑期间被修改(可能是 MCP 自动同步改写了 tools 字段),请查看差异后重试。</p>
                   <div className="flex gap-2">
                     <button onClick={() => { setContent(conflict.content); setFileMtime(conflict.mtimeMs); setConflict(null); }}
-                      className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 hover:bg-amber-500/20"
+                      className="px-1.5 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)]"
                       title="用磁盘上的最新内容替换编辑区(丢弃本次未保存的修改)">加载最新</button>
                     <button onClick={() => save(true)}
-                      className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 hover:bg-amber-500/20"
+                      className="px-1.5 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)]"
                       title="用编辑区内容覆盖磁盘文件(丢弃外部改动,含 MCP 同步结果)">强制覆盖</button>
                   </div>
                 </div>

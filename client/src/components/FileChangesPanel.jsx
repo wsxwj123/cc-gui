@@ -164,7 +164,7 @@ function ChangeItem({ change, duplicateBasenames, sessionId, projectHash, review
         <span className="flex items-center gap-1 shrink-0">
           <button
             onClick={(e) => { e.stopPropagation(); onToggleReviewed(change); }}
-            className={`p-1 rounded transition-colors ${reviewed ? 'bg-success/10 hover:bg-success/15' : 'hover:bg-black/10'}`}
+            className={`p-1 rounded transition-colors ${reviewed ? 'bg-success/10 hover:bg-success/15' : 'cg-hover-strong'}`}
             title={reviewed ? '标记为未审查' : '标记为已审查'}
           >
             {reviewed ? <EyeOff size={11} className="text-success" /> : <Eye size={11} className="text-ink-muted" />}
@@ -172,7 +172,7 @@ function ChangeItem({ change, duplicateBasenames, sessionId, projectHash, review
           {change.file && (
             <span className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
             <button onClick={open} disabled={busy === 'open'}
-              className="p-1 hover:bg-black/10 rounded" title="在编辑器中打开">
+              className="p-1 cg-hover-strong rounded" title="在编辑器中打开">
               <ExternalLink size={11} className="text-ink-muted" />
             </button>
             <button onClick={revert} disabled={busy === 'revert' || reverted}

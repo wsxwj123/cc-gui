@@ -220,7 +220,7 @@ export function SidebarQuickPanelsExpanded({
           className={`relative h-6 px-1.5 rounded-md text-[11px] font-body inline-flex items-center gap-0.5 transition-colors shrink-0 ${
             moreOpen
               ? 'bg-accent-subtle text-accent'
-              : 'text-ink-muted hover:text-ink hover:bg-black/5'
+              : 'text-ink-muted hover:text-ink cg-hover'
           }`}
         >
           <span>更多</span>
@@ -313,7 +313,7 @@ export function SidebarQuickPanelsExpanded({
                       onClick={() => handleUnpinClick(id)}
                       aria-label={`取消固定${meta.shortLabel}`}
                       title={`取消固定「${meta.shortLabel}」`}
-                      className="w-4 h-4 rounded inline-flex items-center justify-center text-ink-faint hover:text-ink hover:bg-black/10 transition-colors"
+                      className="w-4 h-4 rounded inline-flex items-center justify-center text-ink-faint hover:text-ink cg-hover-strong transition-colors"
                     >
                       <X size={10} />
                     </button>
@@ -428,7 +428,7 @@ export function SidebarFooter({
         className={`relative h-7 px-2 rounded-md transition-colors inline-flex items-center gap-1.5 text-[11.5px] font-body shrink-0 ${
           active
             ? 'bg-accent-subtle text-accent font-medium'
-            : 'text-ink-muted hover:text-ink hover:bg-black/5'
+            : 'text-ink-muted hover:text-ink cg-hover'
         }`}
       >
         <Settings size={14} className="shrink-0" />
@@ -504,7 +504,7 @@ export function SidebarCollapsedRail({
         className={`relative w-7 h-7 rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
           active
             ? 'bg-accent-subtle text-accent'
-            : 'text-ink-muted hover:text-ink hover:bg-black/5'
+            : 'text-ink-muted hover:text-ink cg-hover'
         }`}
       >
         <Icon size={15} className="shrink-0" />
@@ -550,7 +550,7 @@ export function SidebarCollapsedRail({
           className={`relative w-7 h-7 rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
             settingsActive
               ? 'bg-accent-subtle text-accent'
-              : 'text-ink-muted hover:text-ink hover:bg-black/5'
+              : 'text-ink-muted hover:text-ink cg-hover'
           }`}
         >
           <Settings size={15} className="shrink-0" />

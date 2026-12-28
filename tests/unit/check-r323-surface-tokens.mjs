@@ -1,0 +1,199 @@
+#!/usr/bin/env node
+// r323: 表面令牌、字体预加载、抗锯齿条件化、光斑权重与 Tuned v6 语义色对比度静态守卫。
+// 运行：node tests/unit/check-r323-surface-tokens.mjs
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join, relative } from 'node:path';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const cssRaw = readFileSync(join(root, 'client/src/index.css'), 'utf8');
+const css = cssRaw.replace(/\/\*[\s\S]*?\*\//g, '');
+const html = readFileSync(join(root, 'client/index.html'), 'utf8');
+
+function walk(dir, out = []) {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) walk(p, out);
+    else if (/\.(jsx|tsx|css)$/.test(e.name)) out.push(p);
+  }
+  return out;
+}
+
+// ── 1. 源码扫描：零 prefers-color-scheme: dark、零非玻璃 0.5px 边框、零 bg-black/{5,10}、零 bg-*-50/100 ──
+{
+  const files = walk(join(root, 'client/src')).filter((p) => {
+    const rel = relative(root, p).replace(/\\/g, '/');
+    return rel !== 'client/src/sandbox/sandboxBase.css';
+  });
+  assert.ok(files.length >= 24, `扫描文件数异常: ${files.length}`);
+
+  const reMediaDark = /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)/;
+  const reBorderHalf = /border(?:-(?:top|right|bottom|left))?\s*:[^;]*\b0\.5px\b/;
+  const reBlackLow = /(?:^|[\s:"'`{])(?:(?:hover|focus|active|group-hover|disabled):)?bg-black\/(?:5|10)(?=$|[\s"'`}/])/;
+  const reTint = /(?:^|[\s:"'`{])(?:(?:hover|focus|active|group-hover|disabled):)?bg-(?:red|rose|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink)-(?:50|100)(?:\/\d+)?(?=$|[\s"'`}/])/;
+
+  const offenders = [];
+  for (const p of files) {
+    const rel = relative(root, p).replace(/\\/g, '/');
+    const text = readFileSync(p, 'utf8');
+    const clean = rel.endsWith('.css') ? text.replace(/\/\*[\s\S]*?\*\//g, '') : text;
+    const lines = clean.split('\n');
+    lines.forEach((line, i) => {
+      const no = i + 1;
+      if (reMediaDark.test(line)) offenders.push(`${rel}:${no} 残留 @media (prefers-color-scheme: dark)`);
+      if (rel.endsWith('.css') && reBorderHalf.test(line)) offenders.push(`${rel}:${no} 残留非变量 0.5px 边框`);
+      if (/\.(jsx|tsx)$/.test(rel) && reBlackLow.test(line)) offenders.push(`${rel}:${no} 残留 bg-black/{5,10}`);
+      if (/\.(jsx|tsx)$/.test(rel) && reTint.test(line)) offenders.push(`${rel}:${no} 残留 bg-*-50/100`);
+    });
+  }
+  assert.deepEqual(offenders, [], `源码令牌守卫失败:\n  ${offenders.join('\n  ')}`);
+}
+
+// ── 2. 50 主题 × 2 表面 × 5 语义色 WCAG 对比度（Tuned v6 + 3 低对比覆写） ──
+{
+  const rgb = (h) => [1, 3, 5].map((k) => parseInt(h.slice(k, k + 2), 16));
+  const lin = (c) => {
+    const v = c / 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  const lum = ([r, g, b]) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  const contrast = (a, b) => {
+    const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+    return (x + 0.05) / (y + 0.05);
+  };
+  const mix = (a, b, t) => a.map((v, i) => v * t + b[i] * (1 - t));
+  const isHex = (v) => /^#[0-9a-f]{6}$/i.test(v || '');
+
+  const parseVars = (body) => Object.fromEntries(
+    [...body.matchAll(/--([a-z0-9-]+):\s*([^;]+);/gi)].map((m) => [m[1], m[2].trim()]),
+  );
+  const hexVars = (vars) => Object.fromEntries(Object.entries(vars).filter(([, v]) => isHex(v)));
+
+  const rules = [];
+  for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    rules.push({ sel: m[1].trim(), vars: parseVars(m[2]), body: m[2] });
+  }
+
+  const themeMatch = css.match(/@theme\s*\{([^{}]*)\}/);
+  assert.ok(themeMatch, '找不到 @theme 块');
+  const lightThemeVars = hexVars(parseVars(themeMatch[1]));
+
+  const rootSem = rules.find((r) => r.sel === ':root' && r.vars['cg-warn-ink']);
+  assert.ok(rootSem, '找不到定义 --cg-warn-ink 的 plain :root 块');
+  assert.match(rootSem.body, /color-scheme\s*:\s*light\s*;/, ':root 缺少 color-scheme: light');
+  assert.equal(rootSem.vars['cg-ambient-glow'], 'none', ':root 默认 --cg-ambient-glow 应为 none');
+  assert.equal(rootSem.vars['glass-border-w'], '1px', ':root 默认 --glass-border-w 应为 1px');
+
+  const darkRule = rules.find((r) => /^:root\[data-theme="dark"\]/.test(r.sel) && r.vars['cg-warn-ink']);
+  assert.ok(darkRule, '找不到包含 --cg-warn-ink 的深色 mixin');
+  assert.match(darkRule.body, /color-scheme\s*:\s*dark\s*;/, '深色 mixin 缺少 color-scheme: dark');
+  const darkBase = hexVars(darkRule.vars);
+
+  const NEED = ['color-canvas', 'color-canvas-warm', 'color-ink'];
+  const complete = (v) => NEED.every((k) => v[k]);
+
+  const themes = new Map();
+  themes.set('default-light', { ...lightThemeVars, ...hexVars(rootSem.vars) });
+  themes.set('default-dark', { ...darkBase });
+
+  for (const r of rules) {
+    const parts = r.sel.split(',').map((s) => s.trim());
+    const names = parts.map((p) => p.match(/^:root\[data-cgui-theme="([a-z0-9-]+)"\]$/)?.[1]);
+    if (!names.length || names.some((n) => !n)) continue;
+    const hv = hexVars(r.vars);
+    if (!Object.keys(hv).length) continue;
+    for (const n of names) themes.set(n, { ...(themes.get(n) || {}), ...hv });
+  }
+  for (const [n, v] of [...themes]) if (!complete(v)) themes.delete(n);
+  assert.ok(themes.size >= 50, `应解析到 50 个主题，实际: ${themes.size}`);
+
+  const LOW_CONTRAST = ['solarized-light', 'tokyonight-day', 'solarized-dark'];
+  const TONES = [
+    ['warn', 'color-warning'],
+    ['err', 'color-error'],
+    ['ok', 'color-success'],
+    ['info', 'cg-info-base'],
+    ['violet', 'cg-violet-base'],
+  ];
+
+  // 校验 3 个低对比度主题显式覆写 5 组 ink 为 var(--color-ink)
+  const lowRule = rules.find((r) =>
+    LOW_CONTRAST.every((t) => r.sel.includes(`:root[data-cgui-theme="${t}"]`)),
+  );
+  assert.ok(lowRule, '找不到 3 个原生低对比度主题的覆写块');
+  for (const [tone] of TONES) {
+    assert.equal(lowRule.vars[`cg-${tone}-ink`], 'var(--color-ink)', `${tone} 低对比覆写应为 var(--color-ink)`);
+  }
+
+  const resolveMix = (expr, env) => {
+    const m = expr.match(/^color-mix\(in srgb,\s*var\(--([a-z0-9-]+)\)\s*([\d.]+)%,\s*(transparent|var\(--([a-z0-9-]+)\))\s*\)$/);
+    assert.ok(m, `无法解析 color-mix 公式: ${expr}`);
+    const fgHex = env[m[1]];
+    assert.ok(isHex(fgHex), `缺少基色变量 --${m[1]} (${expr})`);
+    const t = Number(m[2]) / 100;
+    if (m[3] === 'transparent') return { rgb: rgb(fgHex), alpha: t };
+    const bgHex = env[m[4]];
+    assert.ok(isHex(bgHex), `缺少混底变量 --${m[4]} (${expr})`);
+    return { rgb: mix(rgb(fgHex), rgb(bgHex), t), alpha: 1 };
+  };
+
+  const problems = [];
+  for (const [name, raw] of themes) {
+    const isDark = lum(rgb(raw['color-canvas'])) < 0.25;
+    const baseVars = isDark ? darkBase : lightThemeVars;
+    const semVars = isDark ? darkRule.vars : rootSem.vars;
+    const env = { ...baseVars, ...raw };
+    for (const fixedKey of ['cg-info-base', 'cg-violet-base']) {
+      if (!isHex(env[fixedKey])) env[fixedKey] = semVars[fixedKey];
+    }
+    for (const surfaceKey of ['color-canvas', 'color-canvas-warm']) {
+      const surf = rgb(env[surfaceKey]);
+      for (const [tone] of TONES) {
+        const bgSpec = resolveMix(semVars[`cg-${tone}-bg`], env);
+        const bgComposite = mix(bgSpec.rgb, surf, bgSpec.alpha);
+        const fgRgb = LOW_CONTRAST.includes(name)
+          ? rgb(env['color-ink'])
+          : resolveMix(semVars[`cg-${tone}-ink`], env).rgb;
+        const ratio = contrast(fgRgb, bgComposite);
+        if (!LOW_CONTRAST.includes(name) && ratio < 4.5) {
+          problems.push(`${name} (${surfaceKey}) ${tone}: ${ratio.toFixed(2)} < 4.5`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(problems, [], `语义色对比度低于 4.5:\n  ${problems.join('\n  ')}`);
+}
+
+// ── 3. client/index.html 预加载与零外链 ──
+{
+  const preloadRe = /<link\b[^>]*rel=["']preload["'][^>]*href=["']\/fonts\/dmsans-normal-latin\.woff2["'][^>]*>/i;
+  const m = html.match(preloadRe);
+  assert.ok(m, 'index.html 缺少本地 dmsans-normal-latin.woff2 preload');
+  assert.match(m[0], /\bcrossorigin\b/i, 'preload 必须带 crossorigin 以与 @font-face 合并请求');
+  assert.match(m[0], /\bas=["']font["']/i, 'preload 必须带 as="font"');
+  assert.match(m[0], /\btype=["']font\/woff2["']/i, 'preload 必须带 type="font/woff2"');
+  assert.doesNotMatch(html, /fonts\.googleapis\.com|fonts\.gstatic\.com/i, 'index.html 禁含外网字体主机');
+  assert.doesNotMatch(html, /rel=["']preload["'][^>]*newsreader|newsreader[^>]*rel=["']preload["']/i, 'index.html 不得预加载 newsreader');
+}
+
+// ── 4. 抗锯齿条件化、光斑权重与注释安全 ──
+{
+  assert.equal(cssRaw.includes('-*' + '/'), false, 'index.css 禁止出现提前闭合注释序列');
+  const smoothMatches = [...css.matchAll(/-webkit-font-smoothing\s*:\s*antialiased/g)];
+  assert.equal(smoothMatches.length, 1, '应仅有一处 -webkit-font-smoothing: antialiased');
+  const dppxBlock = css.match(/@media\s*[^{]*2dppx[^{]*\{[^}]*html\s*\{[^}]*-webkit-font-smoothing\s*:\s*antialiased[^}]*\}\s*\}/s);
+  assert.ok(dppxBlock, 'html -webkit-font-smoothing 必须限定在 2dppx 媒体查询内');
+  assert.match(css, /body\s*\{[^}]*background-image\s*:\s*var\(--cg-ambient-glow,\s*none\)/s, 'body 必须使用 var(--cg-ambient-glow, none)');
+  assert.doesNotMatch(css, /:root\[data-cgui-theme[^\]]*\]\s+body\s*\{/, '禁止 :root[data-cgui-theme] body 高权重覆写');
+  assert.doesNotMatch(css, /:root\[data-theme="dark"\]\s+body\s*\{/, '禁止 :root[data-theme="dark"] body 高权重覆写');
+  for (const t of ['claude-warm', 'claude-dark', 'skyline-light', 'skyline-dark']) {
+    assert.match(css, new RegExp(`:root\\[data-cgui-theme="${t}"\\]\\s*\\{[^}]*--cg-ambient-glow:`, 's'), `${t} 应声明 --cg-ambient-glow`);
+  }
+  for (const t of ['espresso-copper-light', 'espresso-copper-dark']) {
+    assert.doesNotMatch(css, new RegExp(`:root\\[data-cgui-theme="${t}"\\]\\s*\\{[^}]*--cg-ambient-glow:`, 's'), `${t} 应保持纯净无光斑`);
+  }
+  assert.match(css, /@layer utilities\s*\{[\s\S]*\.cg-tone-violet\s*\{/, '工具类应置于 @layer utilities 内');
+}
+
+console.log('✓ check-r323-surface-tokens: all passed');

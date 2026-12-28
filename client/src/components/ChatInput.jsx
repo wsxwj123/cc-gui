@@ -162,7 +162,7 @@ export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up
         }}
         data-testid="permission-mode-selector"
         aria-haspopup="listbox" aria-expanded={open}
-        className="flex items-center gap-1 px-2 py-1 rounded-md hover:bg-black/5 transition-colors min-w-0 max-w-full overflow-hidden"
+        className="flex items-center gap-1 px-2 py-1 rounded-md cg-hover transition-colors min-w-0 max-w-full overflow-hidden"
         title={`权限模式: ${current.label} — ${descOf(permissionMode)}`}>
         <Icon size={12} className={`${current.tone} shrink-0`} />
         <span className={`ctrl-label cgui-perm-label text-[11px] font-body whitespace-nowrap min-w-0 truncate ${current.tone}`}>{current.label}</span>
@@ -190,7 +190,7 @@ export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up
                 tabIndex={activeIndex === index ? 0 : -1}
                 onFocus={() => setActiveIndex(index)}
                 onClick={() => selectIndex(index)}
-                className={`w-full text-left px-3 py-2 flex items-start gap-2 ${permissionMode === m ? 'bg-accent/12' : ''} hover:bg-black/5`}>
+                className={`w-full text-left px-3 py-2 flex items-start gap-2 ${permissionMode === m ? 'bg-accent/12' : ''} cg-hover`}>
                 <MIcon size={13} className={`${meta.tone} mt-0.5 shrink-0`} />
                 <div className="flex-1 min-w-0">
                   <div className="text-xs font-medium text-ink font-body">{meta.label}</div>
@@ -291,7 +291,7 @@ export function EffortSelector({ permKey = null, hideLabel = false, tourAnchor =
   return (
     <div ref={wrapRef} className="relative min-w-0" data-cgui="effort-selector" data-tour={tourAnchor ? 'effort-selector' : undefined}>
       <button onClick={() => setOpen(!open)}
-        className={`flex items-center gap-1 px-2 py-1 rounded-md transition-colors min-w-0 max-w-full overflow-hidden ${locked ? 'opacity-45 cursor-default' : 'hover:bg-black/5'}`}
+        className={`flex items-center gap-1 px-2 py-1 rounded-md transition-colors min-w-0 max-w-full overflow-hidden ${locked ? 'opacity-45 cursor-default' : 'cg-hover'}`}
         title={locked
           ? '该模型不支持思考'
           : openAIProtocol
@@ -325,7 +325,7 @@ export function EffortSelector({ permKey = null, hideLabel = false, tourAnchor =
                 : '未设全局,由模型自适应';
             return (
             <button key={e.id || 'default'} onClick={() => { setEffort(e.id); setOpen(false); }}
-              className={`w-full text-left px-3 py-1.5 hover:bg-black/5 flex items-center justify-between ${effort === e.id ? 'bg-accent/12' : ''}`}>
+              className={`w-full text-left px-3 py-1.5 cg-hover flex items-center justify-between ${effort === e.id ? 'bg-accent/12' : ''}`}>
               <div>
                 <div className="text-xs font-medium text-ink font-body">{e.label}</div>
                 <div className="text-[10px] text-ink-faint font-body">{desc}</div>
@@ -1196,7 +1196,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       )}
       {rcLocked && (
         <div className="px-6 pt-3">
-          <div className="max-w-[var(--content-max)] mx-auto flex items-center justify-between gap-3 rounded-lg border border-green-200 bg-green-50 px-3 py-2 text-[12px] text-green-800 font-body">
+          <div className="max-w-[var(--content-max)] mx-auto flex items-center justify-between gap-3 rounded-lg border cg-tone-ok px-3 py-2 text-[12px] font-body">
             <span className="flex items-center gap-1.5">
               <Smartphone size={14} /> 已交给手机远程控制 · 输入框已锁定以避免双写
             </span>
@@ -1283,14 +1283,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 onDismissSuggestion?.();
                 later(() => textareaRef.current?.focus(), 0);
               }}
-              className="shrink-0 p-1.5 rounded-full hover:bg-black/5 text-ink-faint hover:text-accent transition-colors"
+              className="shrink-0 p-1.5 rounded-full cg-hover text-ink-faint hover:text-accent transition-colors"
               title="填入输入框编辑"
             >
               <Pencil size={11} />
             </button>
             <button
               onClick={() => onDismissSuggestion?.()}
-              className="shrink-0 p-1.5 rounded-full hover:bg-black/5 text-ink-faint hover:text-ink transition-colors"
+              className="shrink-0 p-1.5 rounded-full cg-hover text-ink-faint hover:text-ink transition-colors"
               title="忽略此建议"
             >
               <X size={11} />
@@ -1388,7 +1388,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               aria-pressed={!xsFolded}
               title={`跨会话待处理消息 (${xsCount}) — 点击一键收起/展开`}
               className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
-                !xsFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-amber-400/60 bg-amber-50 text-amber-800'
+                !xsFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'cg-tone-warn'
               }`}
             >
               <CornerLeftUp size={11} className="shrink-0" />
@@ -1468,7 +1468,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               data-tour={paneIsActive ? 'attach' : undefined}
               onClick={() => fileInputRef.current?.click()}
               disabled={disabled || rcLocked}
-              className="shrink-0 h-8 w-8 rounded-full hover:bg-black/5 text-ink-muted hover:text-accent flex items-center justify-center transition-colors disabled:opacity-50"
+              className="shrink-0 h-8 w-8 rounded-full cg-hover text-ink-muted hover:text-accent flex items-center justify-center transition-colors disabled:opacity-50"
               title="添加附件（图片、PDF 或文件）"
             >
               <Paperclip size={15} />
@@ -1480,7 +1480,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 data-cgui="aside-btn"
                 data-tour={paneIsActive ? 'aside' : undefined}
                 onClick={onBtwOpen}
-                className="shrink-0 h-8 w-8 rounded-full hover:bg-black/5 text-ink-muted hover:text-accent flex items-center justify-center transition-colors relative"
+                className="shrink-0 h-8 w-8 rounded-full cg-hover text-ink-muted hover:text-accent flex items-center justify-center transition-colors relative"
                 title="旁问（不打断当前工作、不写入会话历史）"
               >
                 <MessagesSquare size={15} />
@@ -1507,7 +1507,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 {onBackground && (
                   <button
                     onClick={onBackground}
-                    className="shrink-0 h-8 px-2.5 rounded-md bg-canvas-warm border border-canvas-deep hover:bg-black/5 text-ink-soft flex items-center justify-center transition-colors text-[11px] font-medium"
+                    className="shrink-0 h-8 px-2.5 rounded-md bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center transition-colors text-[11px] font-medium"
                     title="本回合转入后台继续运行,完成后自动提示;期间可切换到其它会话"
                   >
                     <ArrowDownToLine size={11} />
@@ -1523,7 +1523,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               <button
                 data-cgui="stop-background-btn"
                 onClick={() => onStopBackground(sessionId)}
-                className="shrink-0 h-8 px-2.5 rounded-md bg-canvas-warm border border-canvas-deep hover:bg-black/5 text-ink-soft flex items-center justify-center gap-1.5 max-md:gap-0 transition-colors text-[11px] font-medium"
+                className="shrink-0 h-8 px-2.5 rounded-md bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center gap-1.5 max-md:gap-0 transition-colors text-[11px] font-medium"
                 title="停止本会话所有后台子代理与 teammate。run_in_background 启动的 Bash 长任务不在范围内，需在进程管理中单独停止。"
               >
                 <Square size={11} className="fill-current" />
@@ -1567,8 +1567,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             CLI process still working in the background (user came back to a
             session they had left mid-stream). */}
         {backgroundWorking && (
-          <div className="mt-2 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 flex items-center gap-2 text-[11px] font-body text-amber-900">
-            <Loader2 size={11} className="text-amber-700 animate-spin shrink-0" />
+          <div className="mt-2 px-3 py-1.5 rounded-lg cg-tone-warn border flex items-center gap-2 text-[11px] font-body">
+            <Loader2 size={11} className="animate-spin shrink-0" />
             <span className="flex-1">
               这个会话仍在后台工作中 · 新内容会随生成自动追加
             </span>
@@ -1697,10 +1697,10 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                           }
                           onRemoveFromQueue(q.queueId);
                         }}
-                        className="p-1 hover:bg-red-100 rounded"
+                        className="p-1 hover:bg-[var(--cg-err-bg)] rounded"
                         title="从队列删除"
                       >
-                        <X size={11} className="text-ink-faint hover:text-red-600" />
+                        <X size={11} className="text-ink-faint hover:text-[var(--cg-err-ink)]" />
                       </button>
                     )}
                   </div>

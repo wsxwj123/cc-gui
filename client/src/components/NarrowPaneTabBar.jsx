@@ -117,7 +117,7 @@ export function NarrowPaneTabBar({
                   ? 'bg-canvas border-accent/40 text-ink font-medium'
                   : isVisible
                     ? 'bg-canvas/60 border-canvas-deep/70 text-ink-soft hover:bg-canvas'
-                    : 'bg-transparent border-transparent text-ink-muted hover:text-ink hover:bg-black/5'
+                    : 'bg-transparent border-transparent text-ink-muted hover:text-ink cg-hover'
               }`}
             >
               <span className="font-mono text-[10px] text-ink-faint shrink-0">{i + 1}</span>

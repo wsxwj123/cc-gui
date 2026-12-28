@@ -9,8 +9,8 @@ export function FullDiskAccessModal({ onOpenSettings, onDismiss }) {
     <div className="fixed inset-0 z-[210] flex items-center justify-center bg-black/45 backdrop-blur-soft animate-fade-in">
       <div className="glass-popover w-[500px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[min(85vh,calc(var(--app-h,100dvh)-2rem))] overflow-y-auto rounded-panel shadow-popover animate-glass-rise">
         <div className="px-5 py-4 border-b border-canvas-deep flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-amber-100 flex items-center justify-center shrink-0">
-            <ShieldAlert size={16} className="text-amber-700" />
+          <div className="w-8 h-8 rounded-lg cg-tone-warn flex items-center justify-center shrink-0">
+            <ShieldAlert size={16} />
           </div>
           <div className="flex-1 text-[14px] font-medium text-ink font-body">需要文件访问权限</div>
           <button onClick={onDismiss} className="p-1.5 hover:bg-canvas-warm rounded transition-colors">

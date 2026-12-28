@@ -30,9 +30,9 @@ const HOOK_EVENTS = [
 // 生效时机徽章:标注该设置改动后何时起作用。
 // immediate=对下一次发送/操作即生效;session=需新开会话;restart=需重启应用/服务。
 const EFFECT_BADGE = {
-  immediate: ['即时', 'bg-emerald-50 text-emerald-700 border-emerald-200'],
-  session: ['新会话生效', 'bg-sky-50 text-sky-700 border-sky-200'],
-  restart: ['重启生效', 'bg-amber-50 text-amber-700 border-amber-200'],
+  immediate: ['即时', 'cg-tone-ok'],
+  session: ['新会话生效', 'cg-tone-info'],
+  restart: ['重启生效', 'cg-tone-warn'],
 };
 function EffectBadge({ level }) {
   const [label, cls] = EFFECT_BADGE[level] || EFFECT_BADGE.immediate;
@@ -453,8 +453,8 @@ function NetworkTab() {
   return (
     <div className="space-y-4">
       {cfg.downgraded && (
-        <div className="flex items-start gap-2 text-[11px] text-red-800 bg-red-50 border border-red-200 rounded-lg p-2.5 font-body leading-relaxed">
-          <AlertCircle size={14} className="mt-0.5 shrink-0 text-red-600" />
+        <div className="flex items-start gap-2 text-[11px] cg-tone-err border rounded-lg p-2.5 font-body leading-relaxed">
+          <AlertCircle size={14} className="mt-0.5 shrink-0" />
           <span>
             配置中已开启局域网访问,但<b>未设置访问密码</b>,启动时已安全回落到仅本机(0.0.0.0 无密码不允许绑定)。
             在下方输入访问密码并点「保存」,再点「重启 / 应用绑定」即可恢复局域网访问。
@@ -462,11 +462,11 @@ function NetworkTab() {
         </div>
       )}
       {cfg.defaultPassword && (
-        <div className="flex items-start gap-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5 font-body leading-relaxed">
-          <AlertCircle size={14} className="mt-0.5 shrink-0 text-amber-600" />
+        <div className="flex items-start gap-2 text-[11px] cg-tone-warn border rounded-lg p-2.5 font-body leading-relaxed">
+          <AlertCircle size={14} className="mt-0.5 shrink-0" />
           <span>
             局域网访问已默认开启,{cfg.defaultPasswordPlain
-              ? <>本机随机默认密码是 <b className="font-mono select-all bg-amber-100 px-1 rounded">{cfg.defaultPasswordPlain}</b>(手机/其它设备连接时输入这个)。</>
+              ? <>本机随机默认密码是 <b className="font-mono select-all bg-[var(--cg-warn-border)] px-1 rounded">{cfg.defaultPasswordPlain}</b>(手机/其它设备连接时输入这个)。</>
               : <>已生成随机默认密码。出于安全,明文仅在<b>电脑本机</b>的「通用 → 网络」页显示,远程设备上不显示——请到电脑上查看,或在下方直接改成新密码。</>}
             这是自动生成的临时密码,<b>建议在下方改成自己好记的强密码</b>;若只在本机用,可取消下方「局域网访问」勾选并重启回到仅本机。
           </span>
@@ -747,13 +747,13 @@ function StorageTab() {
                 <div className="flex-1 min-w-0">
                   <div className="text-[12px] text-ink font-body flex items-center gap-1.5 min-w-0">
                     {s.state === 'gone' && (
-                      <span data-testid="histbak-gone" className={`${HISTBAK_TAG} bg-amber-100 text-amber-700 border-amber-200`}>会话已删除</span>
+                      <span data-testid="histbak-gone" className={`${HISTBAK_TAG} cg-tone-warn`}>会话已删除</span>
                     )}
                     {s.state === 'elsewhere' && (
                       <span data-testid="histbak-elsewhere" className={`${HISTBAK_TAG} bg-canvas text-ink-muted border-canvas-deep`}>会话记录在别的工作区目录</span>
                     )}
                     {plainBaks > 0 && (
-                      <span data-testid="histbak-plain-bak" className={`${HISTBAK_TAG} bg-amber-100 text-amber-700 border-amber-200`}>含 .jsonl.bak</span>
+                      <span data-testid="histbak-plain-bak" className={`${HISTBAK_TAG} cg-tone-warn`}>含 .jsonl.bak</span>
                     )}
                     <span data-testid="histbak-title" className="truncate" title={title}>{title}</span>
                   </div>
@@ -1009,10 +1009,10 @@ function NpmUpgradeHint({ state }) {
   };
   if (state.npmUpgradeCommand) {
     return (
-      <div className="text-[11px] text-amber-800 bg-amber-100/60 border border-amber-300 rounded p-2 space-y-1.5">
+      <div className="text-[11px] cg-tone-warn border rounded p-2 space-y-1.5">
         <div>你是用 npm 安装的，升级请执行：</div>
         <div className="flex items-center gap-2">
-          <code className="font-mono bg-amber-50 border border-amber-200 rounded px-1.5 py-1 flex-1 select-all">
+          <code className="font-mono cg-tone-warn border rounded px-1.5 py-1 flex-1 select-all">
             {state.npmUpgradeCommand}
           </code>
           <button
@@ -1027,7 +1027,7 @@ function NpmUpgradeHint({ state }) {
     );
   }
   return (
-    <div className="text-[11px] text-amber-800 bg-amber-100/60 border border-amber-300 rounded p-2 space-y-1">
+    <div className="text-[11px] cg-tone-warn border rounded p-2 space-y-1">
       <div>
         {state.npmChannelUnknown
           ? '暂时查询不到 npm 通道的最新版本（可能是 registry 不可达）。'
@@ -1058,12 +1058,12 @@ function UpdateAvailable({ state }) {
   // 一直 connecting)。这里不提供任何下载/自动更新按钮,只留说明与查看链接,升级走本地重建。
   if (state.localBuild === true) {
     return (
-      <div className="text-[12px] bg-amber-50 border border-amber-200 text-amber-900 rounded p-2.5 space-y-1.5">
+      <div className="text-[12px] cg-tone-warn border rounded p-2.5 space-y-1.5">
         <div className="flex items-center gap-1.5">
           <span>公开版新版:</span>
           <b className="font-mono">v{state.latestVersion}</b>
         </div>
-        <div className="text-amber-800">
+        <div className="opacity-95">
           当前是本机构建(含 bot 与本地签名)。app 内更新会拉公开版覆盖,导致 bot 丢失、FDA 失效——请用本地重建脚本升级,勿在此下载。
         </div>
         <button
@@ -1077,14 +1077,14 @@ function UpdateAvailable({ state }) {
   }
 
   return (
-    <div className="text-[12px] bg-amber-50 border border-amber-200 text-amber-900 rounded p-2.5 space-y-2">
+    <div className="text-[12px] cg-tone-warn border rounded p-2.5 space-y-2">
       {/* r63:npm 装法的升级指引,置于卡片最顶部(viaMirror 提示之前)。不隐藏、不禁用
           任何现有按钮 —— 启动器只升不降,两条升级路径不冲突。 */}
       <NpmUpgradeHint state={state} />
       {/* r26-C4:版本信息来自 jsDelivr 镜像(viaMirror)= GitHub API/直连全败过,
           下方 assets 直链大概率也下不动 —— 先给手动指引,不让用户点了白等。 */}
       {state.viaMirror && (
-        <div className="text-[11px] text-amber-800 bg-amber-100/60 border border-amber-300 rounded p-2">
+        <div className="text-[11px] cg-tone-warn border rounded p-2">
           检测到镜像源(jsDelivr):自动下载可能失败,建议
           <button
             onClick={(e) => { e.preventDefault(); openExternalUrl(state.htmlUrl); }}
@@ -1096,7 +1096,7 @@ function UpdateAvailable({ state }) {
         <span>新版本可用:</span>
         <b className="font-mono">v{state.latestVersion}</b>
         {state.publishedAt && (
-          <span className="text-amber-700 text-[11px]">
+          <span className="text-[11px] opacity-90">
             ({new Date(state.publishedAt).toLocaleDateString()})
           </span>
         )}
@@ -1174,7 +1174,7 @@ function UpdateAvailable({ state }) {
         </div>
       )}
       {canAutoUpdate && au.status === 'ready' && (
-        <div className="text-[12px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded p-2">
+        <div className="text-[12px] cg-tone-ok border rounded p-2">
           ✓ 更新已下载并安装完成,点「立即重启」后即为新版本。
         </div>
       )}
@@ -1184,7 +1184,7 @@ function UpdateAvailable({ state }) {
       {/* 自动更新通道异常不再静默:latest.json 不可达/格式坏/签名校验失败时,用户(和维护者)
           需要知道更新链断了,而不是永远以为"没有新版本"。仍可用下方手动下载流完成更新。 */}
       {au.status === 'fallback' && (
-        <div className="text-[12px] text-amber-700 bg-amber-50 border border-amber-200 rounded p-2">
+        <div className="text-[12px] cg-tone-warn border rounded p-2">
           自动更新通道异常,已回落手动下载{au.message ? `:${au.message}` : ''}
         </div>
       )}
@@ -1202,9 +1202,9 @@ function UpdateAvailable({ state }) {
       )}
 
       {dl.status === 'done' && (
-        <div className="text-[12px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded p-2 space-y-1">
+        <div className="text-[12px] cg-tone-ok border rounded p-2 space-y-1">
           <div>✓ 已下载并打开安装包</div>
-          <div className="text-[11px] text-emerald-700 break-all">{dl.path}</div>
+          <div className="text-[11px] break-all">{dl.path}</div>
           <div className="text-[11px] text-ink-muted">
             {dl.platform === 'darwin'
               ? '把弹出的「cc-gui.app」拖到「应用程序」即可。装完关闭旧版,运行新版。'
@@ -1384,7 +1384,7 @@ function CcUpdater() {
             <button
               onClick={() => doInstall('native')}
               disabled={updating}
-              className="px-3 py-1.5 text-[12px] border border-amber-700/50 text-amber-800 rounded-md hover:bg-amber-50 disabled:opacity-50 flex items-center gap-1.5"
+              className="px-3 py-1.5 text-[12px] border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded-md hover:bg-[var(--cg-warn-bg)] disabled:opacity-50 flex items-center gap-1.5"
             >
               官方安装器
             </button>
@@ -1437,12 +1437,12 @@ function CcUpdater() {
       )}
       {state.status === 'ok' && (
         (state.updating || updateRunning) ? (
-          <div className="text-[12px] text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 flex items-center gap-1.5">
+          <div className="text-[12px] cg-tone-warn border rounded p-2 flex items-center gap-1.5">
             <RefreshCw size={12} className="animate-spin shrink-0" />
             <span>Claude Code 正在后台更新中…</span>
           </div>
         ) : state.hasUpdate ? (
-          <div className="text-[12px] bg-amber-50 border border-amber-200 text-amber-900 rounded p-2.5 space-y-2">
+          <div className="text-[12px] cg-tone-warn border rounded p-2.5 space-y-2">
             <div className="flex items-center gap-1.5">
               <span>Claude Code 新版:</span><b className="font-mono">v{state.latestVersion}</b>
             </div>
@@ -1455,7 +1455,7 @@ function CcUpdater() {
                 {updating ? <><RefreshCw size={12} className="animate-spin" />更新中…</> : <>⬇️ 一键更新</>}
               </button>
               <button onClick={doUpdateTerminal} disabled={updating}
-                className="text-[11px] text-amber-800/80 hover:text-amber-900 underline disabled:opacity-50"
+                className="text-[11px] underline opacity-85 hover:opacity-100 disabled:opacity-50"
                 title="若应用内更新卡住(如 npm 需 sudo),改用外部终端">改用终端</button>
             </div>
           </div>
@@ -1542,7 +1542,7 @@ function CcUpdater() {
       )}
       {/* r12-①c:自动恢复回执(更新流/扫描任一触发点回钉成功后提示一次)。 */}
       {restoredNote != null && (
-        <div className="text-[12px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded p-2 break-words">
+        <div className="text-[12px] cg-tone-ok border rounded p-2 break-words">
           ✓ 已自动恢复你的手动指定:<code className="font-mono break-all">{restoredNote}</code>
         </div>
       )}
@@ -1666,7 +1666,7 @@ function CcUpdater() {
       )}
       {result && (
         result.ok
-          ? <div className="text-[12px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded p-2 break-words">
+          ? <div className="text-[12px] cg-tone-ok border rounded p-2 break-words">
               {result.installedMethod
                 ? <>✓ 检测到 {result.installedMethod === 'npm' ? 'npm 版' : '原生版'}安装完成,已自动切换使用。</>
                 : result.done
@@ -1916,10 +1916,10 @@ function FullDiskAccessCard() {
   const granted = status.canReadDownloads === true;
 
   return (
-    <div className={`border rounded-lg overflow-hidden ${granted ? 'border-canvas-deep' : 'border-amber-300/60'}`}>
-      <div className={`flex items-center gap-2.5 px-3 py-2.5 ${granted ? 'bg-canvas-warm' : 'bg-amber-50'}`}>
-        <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${granted ? 'bg-emerald-100' : 'bg-amber-100'}`}>
-          {granted ? <ShieldCheck size={15} className="text-emerald-600" /> : <ShieldAlert size={15} className="text-amber-700" />}
+    <div className={`border rounded-lg overflow-hidden ${granted ? 'border-canvas-deep' : 'border-[var(--cg-warn-border)]'}`}>
+      <div className={`flex items-center gap-2.5 px-3 py-2.5 ${granted ? 'bg-canvas-warm' : 'bg-[var(--cg-warn-bg)]'}`}>
+        <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${granted ? 'cg-tone-ok' : 'cg-tone-warn'}`}>
+          {granted ? <ShieldCheck size={15} /> : <ShieldAlert size={15} />}
         </div>
         <div className="flex-1 min-w-0">
           <div className="text-xs font-medium text-ink font-body">完全磁盘访问 (FDA)</div>
@@ -1932,7 +1932,7 @@ function FullDiskAccessCard() {
         </button>
       </div>
       {!granted && !checking && (
-        <div className="border-t border-amber-200/60 px-3 py-2.5 space-y-2 bg-amber-50/40">
+        <div className="border-t border-[var(--cg-warn-border)] px-3 py-2.5 space-y-2 bg-[var(--cg-warn-bg)]">
           <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-ink-muted font-body">
             <li>点下方按钮打开 系统设置 → 完全磁盘访问</li>
             <li>点 <span className="px-1 rounded bg-canvas-deep font-mono text-[10px]">+</span> 选 <span className="font-mono text-[10px]">/Applications/cc-gui.app</span></li>
@@ -3242,10 +3242,10 @@ function ThirdPartyAutoSection() {
 }
 
 const MCP_BADGE_META = {
-  mcp_tool_param: ['MCP 参数', 'bg-violet-50 text-violet-700 border-violet-200'],
-  mcp_tool: ['MCP 工具', 'bg-sky-50 text-sky-700 border-sky-200'],
-  mcp_server_wildcard: ['MCP 通配', 'bg-amber-50 text-amber-800 border-amber-200'],
-  mcp_server: ['MCP 整服', 'bg-teal-50 text-teal-700 border-teal-200'],
+  mcp_tool_param: ['MCP 参数', 'cg-tone-violet'],
+  mcp_tool: ['MCP 工具', 'cg-tone-info'],
+  mcp_server_wildcard: ['MCP 通配', 'cg-tone-warn'],
+  mcp_server: ['MCP 整服', 'cg-tone-info'],
 };
 
 function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
@@ -3400,10 +3400,10 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
       )}
 
       {lastWarnings.length > 0 && (
-        <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-2 space-y-1 text-[11px] text-amber-800 font-body">
+        <div className="rounded-lg border cg-tone-warn px-2.5 py-2 space-y-1 text-[11px] font-body">
           {lastWarnings.map((w, i) => (
             <div key={`${w.code}-${i}`} className="flex items-start gap-1.5">
-              <AlertTriangle size={12} className="shrink-0 mt-0.5 text-amber-700" />
+              <AlertTriangle size={12} className="shrink-0 mt-0.5" />
               <span>{w.message}</span>
             </div>
           ))}
@@ -3480,10 +3480,10 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
           </div>
         )}
         {builderValidation?.valid && builderValidation.warnings?.length > 0 && (
-          <div className="space-y-0.5 text-[11px] text-amber-800 bg-amber-50/70 border border-amber-200 rounded px-2 py-1 font-body">
+          <div className="space-y-0.5 text-[11px] cg-tone-warn border rounded px-2 py-1 font-body">
             {builderValidation.warnings.map((w, i) => (
               <div key={`${w.code}-${i}`} className="flex items-start gap-1">
-                <AlertTriangle size={11} className="shrink-0 mt-0.5 text-amber-700" />
+                <AlertTriangle size={11} className="shrink-0 mt-0.5" />
                 <span>{w.message}</span>
               </div>
             ))}
@@ -3608,10 +3608,10 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
                   </div>
                 )}
                 {draftCheck?.valid && draftCheck.warnings?.length > 0 && (
-                  <div className="text-[10.5px] text-amber-800 bg-amber-50/70 border border-amber-200 rounded px-2 py-1 font-body space-y-0.5">
+                  <div className="text-[10.5px] cg-tone-warn border rounded px-2 py-1 font-body space-y-0.5">
                     {draftCheck.warnings.map((w, i) => (
                       <div key={`${w.code}-${i}`} className="flex items-start gap-1">
-                        <AlertTriangle size={11} className="shrink-0 mt-0.5 text-amber-700" />
+                        <AlertTriangle size={11} className="shrink-0 mt-0.5" />
                         <span>{w.message}</span>
                       </div>
                     ))}
@@ -3800,7 +3800,7 @@ function HooksTab({ settings, onSave, saving, saved }) {
 function JsonTab({ rawJson, setRawJson, onSave, onReset, saving, saved }) {
   return (
     <div className="space-y-3">
-      <div className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2.5 font-body leading-snug space-y-1">
+      <div className="text-[11px] cg-tone-warn border rounded-lg p-2.5 font-body leading-snug space-y-1">
         <div>⚠️ 这是 <code className="font-mono">~/.claude/settings.json</code> 全文。保存=覆盖此处显示的所有字段;你<b>没看到/不小心删掉</b>的 hooks/mcpServers/enabledPlugins 也会丢。</div>
         <div>编辑前先点右上角刷新,避免和「切 provider」/模型选择器的写入冲突(会用旧值覆盖新值)。一般场景建议用 更新/会话/Hooks 等专用 tab,不直接动这里。</div>
       </div>

@@ -326,7 +326,7 @@ export function RemoteControlButton({ session, stacked }) {
           : 'min-w-7 px-2 py-1 rounded-md flex items-center justify-center gap-1 text-[11px] font-body'
       } ${active
         ? 'bg-success/15 text-success'
-        : stacked ? 'text-ink-muted hover:text-ink hover:bg-black/5' : 'hover:bg-canvas-deep text-ink-muted'}`}
+        : stacked ? 'text-ink-muted hover:text-ink cg-hover' : 'hover:bg-canvas-deep text-ink-muted'}`}
     >
       {busy
         ? <Loader2 size={stacked ? 15 : 13} className="shrink-0 animate-spin" />
@@ -925,7 +925,7 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
         if (next && !_modelCatalogState.loaded) loadModelCatalog(false);
       }}
         className={isComposer
-          ? 'flex items-center gap-1 px-2 py-1 rounded-md hover:bg-black/5 transition-colors min-w-0 max-w-full overflow-hidden'
+          ? 'flex items-center gap-1 px-2 py-1 rounded-md cg-hover transition-colors min-w-0 max-w-full overflow-hidden'
           : `flex items-center gap-1 px-2 py-1 rounded-md hover:bg-canvas-deep transition-colors overflow-hidden ${compact ? '' : 'px-2.5'}`}
         title={`模型: ${currentModel}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''}`}>
         <Cpu size={12} className="text-ink-muted shrink-0" />

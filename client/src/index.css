@@ -255,6 +255,7 @@
    扁平阴影用 0 0 #0000(等效无影)而非 none:值要能安全出现在 box-shadow
    逗号列表(--tw-shadow 组合链)里,none 在列表中非法。 */
 :root {
+  color-scheme: light;
   --glass-border-w: 1px;
   --cg-ambient-glow: none;
   --shadow-panel: 0 0 #0000;          /* 面板浮雕(玻璃:thick 三层阴影) */
@@ -292,6 +293,32 @@
   --cgui-brand-border: rgba(196, 90, 54, 0.48);
   --cgui-rail-bg: #EFEFF3;
   --cgui-surface-elevated: #FFFFFF;
+
+  /* r323: 交互悬停层(2) + 状态语义层(13) + 分类标签层(4) = 19 个语义/分类色变量 */
+  --cg-hover:         color-mix(in srgb, var(--color-ink) 5%, transparent);
+  --cg-hover-strong:  color-mix(in srgb, var(--color-ink) 10%, transparent);
+
+  --cg-warn-bg:       color-mix(in srgb, var(--color-warning) 8%, transparent);
+  --cg-warn-border:   color-mix(in srgb, var(--color-warning) 28%, transparent);
+  --cg-warn-ink:      color-mix(in srgb, var(--color-warning) 38%, var(--color-ink));
+
+  --cg-err-bg:        color-mix(in srgb, var(--color-error) 8%, transparent);
+  --cg-err-border:    color-mix(in srgb, var(--color-error) 28%, transparent);
+  --cg-err-ink:       color-mix(in srgb, var(--color-error) 65%, var(--color-ink));
+
+  --cg-ok-bg:         color-mix(in srgb, var(--color-success) 8%, transparent);
+  --cg-ok-border:     color-mix(in srgb, var(--color-success) 28%, transparent);
+  --cg-ok-ink:        color-mix(in srgb, var(--color-success) 60%, var(--color-ink));
+
+  --cg-info-base:     #0369A1;
+  --cg-info-bg:       color-mix(in srgb, var(--cg-info-base) 8%, transparent);
+  --cg-info-border:   color-mix(in srgb, var(--cg-info-base) 26%, transparent);
+  --cg-info-ink:      color-mix(in srgb, var(--cg-info-base) 72%, var(--color-ink));
+
+  --cg-violet-base:   #6D28D9;
+  --cg-violet-bg:     color-mix(in srgb, var(--cg-violet-base) 8%, transparent);
+  --cg-violet-border: color-mix(in srgb, var(--cg-violet-base) 26%, transparent);
+  --cg-violet-ink:    color-mix(in srgb, var(--cg-violet-base) 72%, var(--color-ink));
 }
 :where(:root[data-cgui-theme]:not([data-cgui-theme="glass-classic"]):not([data-cgui-theme="glass-classic-dark"])) {
   --cgui-brand: var(--color-accent);
@@ -308,6 +335,7 @@
  * if data-theme="auto" + system-dark. */
 :root[data-theme="dark"],
 :root[data-theme="auto"]:where([data-theme-system="dark"]) {
+  color-scheme: dark;
   /* 默认主题深色 — 对齐版式 C 原型：冷蓝墨灰阶 + 温润暖陶强调色 + 清晰层次。 */
   --color-canvas: #161619;
   --color-canvas-warm: #1D1D21;
@@ -349,6 +377,26 @@
   --glass-shadow: 0 1px 1px rgba(0, 0, 0, 0.42), 0 14px 40px -16px rgba(0, 0, 0, 0.58);
   --scrollbar-thumb: rgba(255, 255, 255, 0.15);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+
+  --cg-hover:         color-mix(in srgb, var(--color-ink) 9%, transparent);
+  --cg-hover-strong:  color-mix(in srgb, var(--color-ink) 15%, transparent);
+  --cg-warn-bg:       color-mix(in srgb, var(--color-warning) 13%, transparent);
+  --cg-warn-border:   color-mix(in srgb, var(--color-warning) 32%, transparent);
+  --cg-warn-ink:      color-mix(in srgb, var(--color-warning) 48%, var(--color-ink));
+  --cg-err-bg:        color-mix(in srgb, var(--color-error) 13%, transparent);
+  --cg-err-border:    color-mix(in srgb, var(--color-error) 34%, transparent);
+  --cg-err-ink:       color-mix(in srgb, var(--color-error) 45%, var(--color-ink));
+  --cg-ok-bg:         color-mix(in srgb, var(--color-success) 13%, transparent);
+  --cg-ok-border:     color-mix(in srgb, var(--color-success) 32%, transparent);
+  --cg-ok-ink:        color-mix(in srgb, var(--color-success) 45%, var(--color-ink));
+  --cg-info-base:     #38BDF8;
+  --cg-info-bg:       color-mix(in srgb, var(--cg-info-base) 13%, transparent);
+  --cg-info-border:   color-mix(in srgb, var(--cg-info-base) 32%, transparent);
+  --cg-info-ink:      color-mix(in srgb, var(--cg-info-base) 55%, var(--color-ink));
+  --cg-violet-base:   #A78BFA;
+  --cg-violet-bg:     color-mix(in srgb, var(--cg-violet-base) 13%, transparent);
+  --cg-violet-border: color-mix(in srgb, var(--cg-violet-base) 32%, transparent);
+  --cg-violet-ink:    color-mix(in srgb, var(--cg-violet-base) 55%, var(--color-ink));
 }
 
 /* ── r11-⑧ 玻璃拟态(经典)— shape 恢复块 ─────────────────────────
@@ -1767,15 +1815,8 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 * { scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb, var(--color-ink-ghost)) transparent; }
 *::-webkit-scrollbar { width: 6px; height: 6px; }
 *::-webkit-scrollbar-track { background: transparent; }
-*::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb, rgba(0, 0, 0, 0.18)); border-radius: 6px; }
-*::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover, rgba(0, 0, 0, 0.28)); }
-/* Only let the system dark preference drive scrollbar color when the user
-   hasn't explicitly picked a theme — otherwise dark scrollbar would clash
-   with a chosen light theme on a dark-mode OS. */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-cgui-theme]) *::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); }
-  :root:not([data-cgui-theme]) *::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); }
-}
+*::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 6px; }
+*::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); }
 
 /* ════════════════════════════════════════════════════════════════
    Liquid Glass surface kit
@@ -2232,8 +2273,10 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   background: var(--color-accent-muted);
   color: var(--color-accent-hover);
 }
-@media (prefers-color-scheme: dark) {
-  ::selection { background: var(--color-accent-muted); color: var(--color-ink); }
+:root[data-theme="dark"] ::selection,
+:root[data-theme="auto"]:where([data-theme-system="dark"]) ::selection {
+  background: var(--color-accent-muted);
+  color: var(--color-ink);
 }
 /* 深色代码/终端块背景恒为深色(#211e19 / #1e1e1e 等,不随主题翻转)。全局 ::selection 的
    文字色在浅色模式下是深色 → 选中时深字撞深底看不清。对这类块强制高对比:半透明白高亮 +
@@ -2556,11 +2599,8 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   border-radius: 9999px;
   font-size: 10px;
   font-weight: 500;
-  background: rgba(0, 0, 0, 0.06);
-  color: var(--color-ink-muted);
-}
-@media (prefers-color-scheme: dark) {
-  .chip { background: rgba(255, 255, 255, 0.10); color: var(--color-ink-soft); }
+  background: var(--cg-hover-strong);
+  color: var(--color-ink-soft);
 }
 .chip-accent { background: var(--color-accent-subtle); color: var(--color-accent); }
 .chip-warning { background: rgba(255, 159, 10, 0.18); color: var(--color-warning); }
@@ -2590,12 +2630,9 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 .btn-accent:hover { background: var(--color-accent-hover); box-shadow: var(--shadow-accent-hover); }
 .btn-accent:active { transform: scale(0.98); }
 .btn-accent:disabled {
-  background: rgba(0, 0, 0, 0.08);
+  background: var(--cg-hover-strong);
   color: var(--color-ink-faint);
   box-shadow: none;
-}
-@media (prefers-color-scheme: dark) {
-  .btn-accent:disabled { background: rgba(255, 255, 255, 0.10); }
 }
 
 /* ── Phone app shell ─────────────────────────────────────────── */
@@ -3535,7 +3572,51 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
    solarized-dark 4.75),折叠行再调淡就看不清了。优先保证看得清:折叠行与正文同色。 */
 :root[data-cgui-theme="solarized-light"],
 :root[data-cgui-theme="tokyonight-day"],
-:root[data-cgui-theme="solarized-dark"] { --cg-fold-fg: var(--color-ink-soft); }
+:root[data-cgui-theme="solarized-dark"] {
+  --cg-fold-fg: var(--color-ink-soft);
+  --cg-warn-ink: var(--color-ink);
+  --cg-err-ink: var(--color-ink);
+  --cg-ok-ink: var(--color-ink);
+  --cg-info-ink: var(--color-ink);
+  --cg-violet-ink: var(--color-ink);
+}
+
+@layer utilities {
+  .cg-tone-warn {
+    background-color: var(--cg-warn-bg);
+    border-color: var(--cg-warn-border);
+    color: var(--cg-warn-ink);
+  }
+  .cg-tone-err {
+    background-color: var(--cg-err-bg);
+    border-color: var(--cg-err-border);
+    color: var(--cg-err-ink);
+  }
+  .cg-tone-ok {
+    background-color: var(--cg-ok-bg);
+    border-color: var(--cg-ok-border);
+    color: var(--cg-ok-ink);
+  }
+  .cg-tone-info {
+    background-color: var(--cg-info-bg);
+    border-color: var(--cg-info-border);
+    color: var(--cg-info-ink);
+  }
+  .cg-tone-violet {
+    background-color: var(--cg-violet-bg);
+    border-color: var(--cg-violet-border);
+    color: var(--cg-violet-ink);
+  }
+  .cg-bg-hover {
+    background-color: var(--cg-hover);
+  }
+  .cg-hover:hover {
+    background-color: var(--cg-hover);
+  }
+  .cg-hover-strong:hover {
+    background-color: var(--cg-hover-strong);
+  }
+}
 
 /* r275: 局部状态按钮零抖动（grid-area: 1/1 叠放最长槽位 + 等宽数字 + 透明边框占位） */
 .cgui-stable-btn {

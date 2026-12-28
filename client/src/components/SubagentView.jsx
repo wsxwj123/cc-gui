@@ -319,7 +319,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
           </div>
           <div className="flex items-center gap-2 mt-0.5 text-[11px] font-mono text-ink-faint flex-wrap">
             {agentModel && (
-              <span className="px-1.5 py-px bg-violet-100 text-violet-700 rounded" title="该子代理实际使用的模型">
+              <span className="px-1.5 py-px cg-tone-violet rounded" title="该子代理实际使用的模型">
                 {agentModel}
               </span>
             )}
@@ -340,7 +340,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
                 或 cwd 本身就是独立 worktree 目录),便于后期合并回主分支。文本优先分支名
                 (jsonl 顶层 gitBranch),比 agent-xxx 目录名有语义。 */}
             {metaAgent?.cwd && /[/\\]\.claude[/\\]worktrees[/\\]|worktree/i.test(metaAgent.cwd) && (
-              <span className="px-1.5 py-px bg-amber-100 text-amber-700 rounded flex items-center gap-1" title={`该子代理工作在独立 worktree:${metaAgent.cwd}${metaAgent.gitBranch ? `(分支 ${metaAgent.gitBranch})` : ''}`}>
+              <span className="px-1.5 py-px cg-tone-warn rounded flex items-center gap-1" title={`该子代理工作在独立 worktree:${metaAgent.cwd}${metaAgent.gitBranch ? `(分支 ${metaAgent.gitBranch})` : ''}`}>
                 <GitBranch size={9} />{metaAgent.gitBranch || metaAgent.cwd.split(/[/\\]/).pop()}
               </span>
             )}
@@ -350,7 +350,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
             </span>
             {/* R12 来源:实时 = 源还在跑;历史 = 只剩磁盘上的转写(本次没在跑)。 */}
             <span
-              className={`px-1.5 py-px rounded font-body ${running ? 'bg-blue-50 text-blue-700' : 'bg-canvas-deep text-ink-muted'}`}
+              className={`px-1.5 py-px rounded font-body ${running ? 'cg-tone-info' : 'bg-canvas-deep text-ink-muted'}`}
               title={running ? '源子代理仍在运行' : '本次没有运行实例,内容来自已落盘的历史转写'}
             >
               {sourceLabel}
