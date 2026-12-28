@@ -90,6 +90,7 @@ function seedSession(sid, prompt, reply, offsetMs) {
   const base = { parentUuid: null, isSidechain: false, userType: 'external', cwd: wsPath, sessionId: sid, version: '2.1.76', gitBranch: '' };
   const ts = Date.now() - offsetMs;
   const lines = [
+    { type: 'summary', summary: prompt, leafUuid: `a-${sid}` },
     { ...base, type: 'user', isMeta: false, uuid: `u-${sid}`, timestamp: new Date(ts).toISOString(), message: { role: 'user', content: prompt } },
     {
       ...base,
