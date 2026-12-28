@@ -105,31 +105,34 @@ function expandMacPathAliases(normPath, plat) {
 /** 异步限时解析并缓存 $HOME 真实路径（供 /api/files/read 在软链 $HOME / Windows 短名下精准识别 7 份核心凭据）。 */
 export async function ensureFilesHomeRealCached(homeOverride = HOME) {
   const h = typeof homeOverride === 'string' && homeOverride ? homeOverride : HOME;
-  if (!h) return null;
-  if (filesHomeRealCache.has(h)) return filesHomeRealCache.get(h);
-  if (!isNativeAbsoluteHome(h)) return null;
+  if (!h) return { real: null, timedOut: false };
+  if (filesHomeRealCache.has(h)) return { real: filesHomeRealCache.get(h), timedOut: false };
+  if (!isNativeAbsoluteHome(h)) return { real: null, timedOut: false };
   const r = await realpathOutcome(h, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
+  if (r.timedOut) return { real: null, timedOut: true };
   if (r.real) {
-    if (filesHomeRealCache.size >= MAX_FILES_HOME_REAL_CACHE) {
+    if (filesHomeRealCache.size >= MAX_FILES_HOME_REAL_CACHE && !filesHomeRealCache.has(h)) {
       filesHomeRealCache.delete(filesHomeRealCache.keys().next().value);
     }
     filesHomeRealCache.set(h, r.real);
-    return r.real;
+    return { real: r.real, timedOut: false };
   }
-  return null;
+  return { real: null, timedOut: false };
 }
 
 /**
  * 仅判定 candidatePath 是否命中 PROTECTED_WRITE_RELPATHS 7 份核心凭据配置文件集合（§1.6 边界）：
  * 同时比对未展开 home 与真实 homeReal（并展开 macOS /var↔/private/var、/tmp↔/private/tmp 别名，
- * 以及 Windows/macOS 大小写与分隔符归一）；绝不拦截用户工作区内的 .env / secrets.yaml / *.key 等普通项目文件。
+ * 以及 Windows/macOS 大小写与分隔符归一；非 win32 折叠前导连续 `/` 避免误走 UNC 分支）；
+ * 绝不拦截用户工作区内的 .env / secrets.yaml / *.key 等普通项目文件。
  */
 export function isProtectedCoreHomeFile(candidatePath, options = {}) {
   if (typeof candidatePath !== 'string' || !candidatePath) return false;
   const plat = options.platform || process.platform;
   const ci = plat !== 'linux';
   const normOne = (p) => {
-    const k = normalizeArtifactPathKey(p);
+    const prepared = plat !== 'win32' && typeof p === 'string' ? p.replace(/^\/+/, '/') : p;
+    const k = normalizeArtifactPathKey(prepared);
     if (!k) return null;
     return ci ? k.toLowerCase() : k;
   };
@@ -357,14 +360,26 @@ async function handleFilesRead(req, res) {
     if (typeof rawQueryPath === 'string' && hasWindowsReservedOrAds(rawQueryPath)) {
       return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '路径命中系统保留设备名或非法数据流' });
     }
-    // 异步预热 $HOME / RUNTIME_DIR 真实路径缓存（覆盖软链 $HOME、macOS /var↔/private/var、Windows 短名）
-    await Promise.all([ensureHomeRealCached(), ensureFilesHomeRealCached()]);
+    // 异步预热 $HOME 真实路径缓存（覆盖软链 $HOME、macOS /var↔/private/var、Windows 短名）；
+    // 瞬态超时 fail-closed 返 504，防止软链 $HOME 在超时窗口漏检核心凭据。
+    const homeRealState = await ensureFilesHomeRealCached();
+    if (homeRealState.timedOut) {
+      return res.status(504).json({ ok: false, code: 'FILE_READ_TIMEOUT', error: '解析用户家目录超时，请稍后重试' });
+    }
     if (typeof rawQueryPath === 'string') {
-      const strippedPre = stripLocalWinLongPrefix(rawQueryPath);
+      let prePath = rawQueryPath;
+      let canPrecheck = true;
+      if (process.platform === 'win32') {
+        const strippedPre = stripLocalWinLongPrefix(rawQueryPath);
+        if (strippedPre.isUnsafeNetworkOrDevice) canPrecheck = false;
+        else prePath = strippedPre.path;
+      } else {
+        prePath = rawQueryPath.replace(/^\/+/, '/');
+      }
       if (
-        !strippedPre.isUnsafeNetworkOrDevice
-        && isStrictAbsoluteOfficePath(strippedPre.path)
-        && isProtectedCoreHomeFile(strippedPre.path)
+        canPrecheck
+        && isStrictAbsoluteOfficePath(prePath)
+        && isProtectedCoreHomeFile(prePath)
       ) {
         return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
       }
