@@ -5,6 +5,7 @@ import {
 } from './Icon.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { useStore } from '../stores/sessionStore.js';
+import RequestTraceSection from './RequestTraceSection.jsx';
 
 const SOURCE_LABELS = {
   process_env: '进程环境变量',
@@ -415,6 +416,9 @@ export default function DiagnosticsSection() {
           </div>
         )}
       </div>
+
+      {/* r333: 模型 API 请求诊断追踪（纯内存有界脱敏环形缓存） */}
+      <RequestTraceSection />
     </div>
   );
 }

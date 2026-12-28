@@ -15,8 +15,8 @@ import { createHash } from 'crypto';
 import { open } from 'fs/promises';
 import { readBytesAt, readTailWindow, newLineBreaker } from '../utils/jsonl-parser.js';
 
-// r242 起为 2:断行改为只认 \n,含 U+2028 / U+2029 的会话行数与头尾窗口口径变了,旧画像一律重扫。
-export const PROFILE_VERSION = 2;
+// r242 起为 2；r333 升为 3：补充 headGitBranch / tailGitBranch 以零 git 派生支持会话列表 Worktree 分支标识。
+export const PROFILE_VERSION = 3;
 
 const HEAD_SIZE = 40;      // 会话边窗口(head/tailRaw 各 40 条),= 今天的 edgeSize 40
 const HEAD10 = 10;         // listProjects 的 cwd10 只需要前 10 条可解析记录

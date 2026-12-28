@@ -33,6 +33,29 @@ import { normalizeUserIdInBody } from '../utils/user-id-normalize.js';
 import { resolveUpstreamModel, noteModelFallback } from '../utils/model-fallback.js';
 import { recordProxyTimingStart, abortProxyTiming } from '../utils/proxy-timing.js';
 import { readDisableResponseCompressionSync } from '../utils/prefs-json.js';
+import { requestTraceStore } from '../utils/request-trace.js';
+
+function extractAnthropicTraceUsage(u) {
+  if (!isPlainObject(u)) return null;
+  const pick = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null);
+  const inputTokens = pick(u.input_tokens);
+  const outputTokens = pick(u.output_tokens);
+  const cacheReadTokens = pick(u.cache_read_input_tokens);
+  const cacheCreationTokens = pick(u.cache_creation_input_tokens);
+  if (inputTokens === null && outputTokens === null && cacheReadTokens === null && cacheCreationTokens === null) return null;
+  return { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens };
+}
+
+function mergeTraceUsage(base, patch) {
+  if (!patch) return base;
+  if (!base) return { ...patch };
+  return {
+    inputTokens: patch.inputTokens !== null ? patch.inputTokens : base.inputTokens,
+    outputTokens: patch.outputTokens !== null ? patch.outputTokens : base.outputTokens,
+    cacheReadTokens: patch.cacheReadTokens !== null ? patch.cacheReadTokens : base.cacheReadTokens,
+    cacheCreationTokens: patch.cacheCreationTokens !== null ? patch.cacheCreationTokens : base.cacheCreationTokens,
+  };
+}
 
 // Fixed loopback port (distinct from openai-proxy's 8788) so the URL written into
 // settings.json survives watchdog restarts. Ephemeral fallback if it's taken.
@@ -98,6 +121,9 @@ export function setAnthropicUpstream(next) {
     : (next.model ? String(next.model) : '');
   upstream = {
     baseURL: String(next.baseURL).replace(/\/+$/, ''),
+    providerName: typeof next.providerName === 'string' && next.providerName.trim()
+      ? next.providerName.trim()
+      : 'Anthropic 透传代理',
     authToken,
     apiKeys,
     keyPoolStrategy,
@@ -110,6 +136,12 @@ export function setAnthropicUpstream(next) {
   };
   return upstream;
 }
+
+requestTraceStore.registerSecretProvider('anthropic', () => {
+  if (!upstream) return [];
+  const list = upstream.pool?.getAllSecrets?.() || [];
+  return list.length ? list : (upstream.authToken ? [upstream.authToken] : []);
+});
 
 export function getAnthropicKeyPool() {
   return upstream?.pool || null;
@@ -409,10 +441,27 @@ function applyModelFallbackToBody(body, up) {
 
 async function handle(req, clientRes) {
   const startedAt = Date.now(); // r240:从代理收到请求起计时(超过 10 秒才决定回错误的,一律别重试)
+  const isMessagesPost = req.method === 'POST' && String(req.url || '').split('?')[0] === '/v1/messages';
   // 快照 upstream:整个请求生命周期只用这一份。否则回合在途(await fetch 前后)时
   // 用户切 provider 改了模块级 upstream → 同一请求可能被发到新 baseURL / 注入新 token。
   const up = upstream;
   if (!up) {
+    if (isMessagesPost) {
+      const tr = requestTraceStore.beginRequestTrace({
+        protocol: 'anthropic',
+        transport: 'anthropic_messages',
+        providerName: 'Anthropic 透传代理',
+        upstreamUrl: '',
+        bodyBytes: 0,
+        startedAt,
+      });
+      tr.finish({
+        status: 'error',
+        httpStatus: 503,
+        errorCategory: 'upstream_unconfigured',
+        errorSummary: 'anthropic upstream not configured',
+      });
+    }
     clientRes.writeHead(503, { 'Content-Type': 'application/json' });
     clientRes.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'anthropic upstream not configured' } }));
     return;
@@ -473,6 +522,30 @@ async function handle(req, clientRes) {
   }
 
   // 仅对 /v1/messages 做规范化(其他端点不动)
+  let trace = null;
+  let wantStream = false;
+  const secretList = allSecrets.length ? allSecrets : [up.authToken].filter(Boolean);
+  if (isMessagesPost) {
+    const rawBytes = Buffer.isBuffer(body) ? body.length : Buffer.byteLength(String(body || ''), 'utf8');
+    let origParsed = null;
+    try { origParsed = body ? JSON.parse(body.toString('utf-8')) : null; } catch {}
+    const origRequestedModel = typeof origParsed?.model === 'string' ? origParsed.model : null;
+    const effModel = origRequestedModel ? resolveUpstreamModel(origRequestedModel, up) : null;
+    wantStream = origParsed?.stream === true;
+    trace = requestTraceStore.beginRequestTrace({
+      protocol: 'anthropic',
+      transport: 'anthropic_messages',
+      providerName: up.providerName || 'Anthropic 透传代理',
+      upstreamUrl: up.baseURL + req.url,
+      requestedModel: origRequestedModel,
+      effectiveModel: effModel,
+      requestBody: origParsed,
+      bodyBytes: rawBytes,
+      startedAt,
+      secrets: secretList,
+    });
+    origParsed = null;
+  }
   if (body && req.url && req.url.includes('/v1/messages') && req.method === 'POST') {
     // r151m:转发前把 body.model 按当前 provider 的 models/defaultModel 兜底映射,
     // 与下面两个 normalize 同段处理(只改写上游请求体,响应仍透传)。
@@ -508,7 +581,6 @@ async function handle(req, clientRes) {
 
   const url = up.baseURL + req.url;
   // r240/r255/r328: 整池全量凭证打码（含已停用备用 Key）
-  const secretList = allSecrets.length ? allSecrets : [up.authToken].filter(Boolean);
   const matcher = compileSecretMatcher(secretList);
   let clientGone = Boolean(clientRes.destroyed && !clientRes.writableEnded);
   let onClientClose = null;
@@ -519,22 +591,24 @@ async function handle(req, clientRes) {
     startedAt,
     singleKeyMode,
     failoverTried: 0,
+    trace,
     setOnClientClose: (fn) => {
       onClientClose = fn;
       if (clientGone && fn) { try { fn(); } catch {} }
     },
   };
-  const isMessagesPost = req.method === 'POST' && req.url.split('?')[0] === '/v1/messages';
-  let wantStream = false;
-  if (isMessagesPost) { try { wantStream = JSON.parse(String(body)).stream === true; } catch {} }
 
   clientRes.on('close', () => {
     if (clientRes.writableEnded) return;
     clientGone = true;
     activeAc?.abort();
     if (onClientClose) { try { onClientClose(); } catch {} }
+    trace?.finish({ status: 'aborted' });
   });
-  if (clientGone) return;
+  if (clientGone) {
+    trace?.finish({ status: 'aborted' });
+    return;
+  }
 
   let slot = null;
   if (!singleKeyMode) {
@@ -542,6 +616,12 @@ async function handle(req, clientRes) {
     if (!slot) {
       const exh = pool.getExhaustedResponse();
       if (exh) {
+        trace?.finish({
+          status: 'error',
+          httpStatus: exh.status,
+          errorCategory: exh.category,
+          errorSummary: exh.message,
+        });
         const eh = { 'x-cgui-error-category': exh.category };
         if (exh.retryAfterSec) eh['Retry-After'] = String(exh.retryAfterSec);
         sendUpstreamError(clientRes, {
@@ -593,6 +673,12 @@ async function handle(req, clientRes) {
     ctx.failoverTried = failoverTried;
     const pickedSlot = slot;
     ctx.onSuccess = () => { pool.markSuccess(pickedSlot.id, pickedSlot.epoch); };
+    trace?.recordAttempt({
+      slotIndex: pickedSlot.index,
+      hasKey: Boolean(pickedSlot.key),
+      upstreamUrl: url,
+      transport: 'anthropic_messages',
+    });
 
     let upstreamResp;
     const ac = new AbortController();
@@ -614,9 +700,11 @@ async function handle(req, clientRes) {
     } catch (err) {
       if (clientGone) return;
       if (timedOut || isUpstreamHeadersTimeoutError(err)) {
+        const msg = formatUpstreamHeadersTimeoutMessage(timeoutMs);
+        trace?.finish({ status: 'error', httpStatus: 502, errorCategory: 'headers_timeout', errorSummary: msg });
         sendUpstreamError(clientRes, {
           status: 502,
-          message: formatUpstreamHeadersTimeoutMessage(timeoutMs),
+          message: msg,
           noRetry: true,
           secrets: matcher,
           headers: buildDiagHeaders({ category: 'headers_timeout' }, failoverTried),
@@ -640,15 +728,24 @@ async function handle(req, clientRes) {
           const pReason = pText.trim() ? reasonFromBodyText(pText, matcher) : { message: '', codes: [] };
           const pDiag = diagnoseUpstreamError({ status: probe.status, message: pReason.message, codes: pReason.codes, contentType: probe.contentType || 'application/json', startedAt });
           pool.markFailure(pickedSlot.id, { category: pDiag.category, keyStateHint: pDiag.keyStateHint, retryAfterMs: pDiag.retryAfterMs, isAccountSuspended: pDiag.isAccountSuspended });
+          trace?.finish({
+            status: 'error',
+            httpStatus: pDiag.status,
+            errorCategory: pDiag.category,
+            errorSubKind: pDiag.subKind,
+            errorSummary: pReason.message || `HTTP ${probe.status}`,
+          });
           respondErrorBody(clientRes, probe.status, probe.contentType || 'application/json', probe.body, false, ctx, buildDiagHeaders(pDiag, failoverTried), pDiag);
           return;
         }
       }
       const diag = diagnoseUpstreamError({ status: 502, fetchKind: kind, startedAt });
       const noRetry = fetchFailureNoRetry(kind) || diag.noRetry;
+      const msg = 'upstream fetch failed: ' + (err?.message || '');
+      trace?.finish({ status: 'error', httpStatus: 502, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: msg });
       sendUpstreamError(clientRes, {
         status: 502,
-        message: 'upstream fetch failed: ' + (err?.message || ''),
+        message: msg,
         noRetry,
         secrets: matcher,
         headers: buildDiagHeaders(diag, failoverTried),
@@ -658,6 +755,7 @@ async function handle(req, clientRes) {
       clearTimeout(timer);
     }
 
+    trace?.markHeaders();
     const ct = upstreamResp.headers.get('content-type') || 'application/json';
 
     if (!upstreamResp.ok) {
@@ -677,7 +775,7 @@ async function handle(req, clientRes) {
       if (diag.category === 'rate_limited' && diag.retryAfterMs) {
         extraHeaders['Retry-After'] = String(Math.max(1, Math.ceil(diag.retryAfterMs / 1000)));
       }
-      lastErrorState = { status: upstreamResp.status, ct, buf, overflow, extraHeaders, diag };
+      lastErrorState = { status: upstreamResp.status, ct, buf, overflow, extraHeaders, diag, message: reason.message };
       // r328b: 跨 Provider 切回严格验签的第三方 Anthropic 中转遇 400 思考签名错误时，
       // 同 Key 反应式剥离全部历史 thinking 块、剔除变空消息并合并相邻同角色后重试 1 次（不标 Key 故障）。
       if (
@@ -707,6 +805,13 @@ async function handle(req, clientRes) {
           if (next) { slot = next; failoverTried += 1; continue; }
         }
       }
+      trace?.finish({
+        status: 'error',
+        httpStatus: diag.status,
+        errorCategory: diag.category,
+        errorSubKind: diag.subKind,
+        errorSummary: reason.message,
+      });
       respondErrorBody(clientRes, upstreamResp.status, ct, buf, overflow, ctx, extraHeaders, diag);
       return;
     }
@@ -735,7 +840,7 @@ async function handle(req, clientRes) {
         const extraHeaders = buildDiagHeaders(diag, failoverTried);
         const rewrite = diag.status !== 429 ? normalizeContextOverflow : undefined;
         lastErrorState = {
-          directError: { status: diag.status, message: hit.message, noRetry: diag.noRetry, rewrite, headers: extraHeaders },
+          directError: { status: diag.status, message: hit.message, noRetry: diag.noRetry, rewrite, headers: extraHeaders, category: diag.category, subKind: diag.subKind },
         };
         pool.markFailure(pickedSlot.id, {
           category: diag.category,
@@ -747,6 +852,13 @@ async function handle(req, clientRes) {
           const next = pool.pick({ excludeIds: triedKeyIds });
           if (next) { slot = next; failoverTried += 1; continue; }
         }
+        trace?.finish({
+          status: 'error',
+          httpStatus: diag.status,
+          errorCategory: diag.category,
+          errorSubKind: diag.subKind,
+          errorSummary: hit.message,
+        });
         sendUpstreamError(clientRes, {
           status: diag.status,
           message: hit.message,
@@ -788,10 +900,30 @@ async function handle(req, clientRes) {
 
   if (!clientGone && !clientRes.writableEnded) {
     if (lastErrorState?.directError) {
+      trace?.finish({
+        status: 'error',
+        httpStatus: lastErrorState.directError.status,
+        errorCategory: lastErrorState.directError.category || 'unknown',
+        errorSubKind: lastErrorState.directError.subKind || null,
+        errorSummary: lastErrorState.directError.message,
+      });
       sendUpstreamError(clientRes, { ...lastErrorState.directError, secrets: matcher });
     } else if (lastErrorState) {
+      trace?.finish({
+        status: 'error',
+        httpStatus: lastErrorState.diag?.status ?? lastErrorState.status,
+        errorCategory: lastErrorState.diag?.category || 'unknown',
+        errorSubKind: lastErrorState.diag?.subKind || null,
+        errorSummary: lastErrorState.message || '',
+      });
       respondErrorBody(clientRes, lastErrorState.status, lastErrorState.ct, lastErrorState.buf, lastErrorState.overflow, ctx, lastErrorState.extraHeaders, lastErrorState.diag);
     } else {
+      trace?.finish({
+        status: 'error',
+        httpStatus: 502,
+        errorCategory: 'unknown',
+        errorSummary: 'upstream retry attempts exhausted',
+      });
       sendUpstreamError(clientRes, {
         status: 502,
         message: 'upstream retry attempts exhausted',
@@ -1378,7 +1510,49 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
   });
 
   // 透传(r255 增量定界 + 块边界 <=64 KiB 分批 + 快/慢路径 + 正向白名单超长块门禁与流式守卫 + 末尾换行保留)。
-  const passThrough = async (sse = true) => {
+  let traceMeta = { stopReason: null, usage: null, sawFirstContent: false };
+  const sniffSseBlockForTrace = (blockUtf8) => {
+    if (!ctx.trace || !blockUtf8 || blockUtf8.length > 32768) return;
+    if (!traceMeta.sawFirstContent && blockUtf8.includes('"content_block_delta"')) {
+      traceMeta.sawFirstContent = true;
+      ctx.trace.markFirstContent();
+    }
+    if (blockUtf8.includes('"message_start"') || blockUtf8.includes('"message_delta"')) {
+      const ev = readSseBlock(blockUtf8);
+      if (!ev.data) return;
+      const parsed = parseOrUndefined(ev.data);
+      if (!isPlainObject(parsed)) return;
+      if (parsed.type === 'message_start' && isPlainObject(parsed.message)) {
+        if (parsed.message.usage) {
+          traceMeta.usage = mergeTraceUsage(traceMeta.usage, extractAnthropicTraceUsage(parsed.message.usage));
+        }
+      } else if (parsed.type === 'message_delta') {
+        if (typeof parsed.delta?.stop_reason === 'string') traceMeta.stopReason = parsed.delta.stop_reason;
+        if (parsed.usage) {
+          traceMeta.usage = mergeTraceUsage(traceMeta.usage, extractAnthropicTraceUsage(parsed.usage));
+        }
+      }
+    }
+  };
+  const sniffCompleteBatchForTrace = (batchUtf8) => {
+    if (!ctx.trace || !batchUtf8) return;
+    if (!traceMeta.sawFirstContent && batchUtf8.includes('"content_block_delta"')) {
+      traceMeta.sawFirstContent = true;
+      ctx.trace.markFirstContent();
+    }
+    if (!batchUtf8.includes('"message_start"') && !batchUtf8.includes('"message_delta"')) return;
+    for (let pos = 0; pos < batchUtf8.length;) {
+      const e = nextBlockEnd(batchUtf8, pos);
+      const blk = e ? batchUtf8.slice(pos, e.end) : batchUtf8.slice(pos);
+      pos = e ? e.next : batchUtf8.length;
+      if (blk.length > 0 && blk.length <= 32768) sniffSseBlockForTrace(blk);
+    }
+  };
+  const passThrough = async (sse = true, presetMeta = null) => {
+    if (presetMeta) {
+      if (presetMeta.stopReason !== undefined) traceMeta.stopReason = presetMeta.stopReason;
+      if (presetMeta.usage !== undefined) traceMeta.usage = presetMeta.usage;
+    }
     let pendParts = []; // 未闭合段分片暂存,避免 4096x256B 未闭合块触发 V8 ConsString O(n^2) 展平
     let pendLen = 0;
     let pendTail = ''; // 未闭合段末尾最多 3 字节(用于跨块边界增量探查)
@@ -1513,6 +1687,9 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       nonSseCarry = win.slice(-4096);
     };
     const emit = (blockBin, sepBin) => {
+      if (!oversized && blockBin.length <= 32768) {
+        sniffSseBlockForTrace(Buffer.from(blockBin, 'latin1').toString('utf8'));
+      }
       const r = oversized ? null : redactSseBlock(blockBin, matcher);
       oversized = false;
       if (r === null) writeBin(blockBin + sepBin);
@@ -1557,6 +1734,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         const batch = completePart.slice(batchStart, batchEnd);
         batchStart = batchEnd;
         const batchUtf8 = Buffer.from(batch, 'latin1').toString('utf8');
+        sniffCompleteBatchForTrace(batchUtf8);
         if (!batchNeedsSlowPath(batchUtf8) && !textHasSecret(batchUtf8, matcher)) {
           writeBin(batch);
           continue;
@@ -1776,10 +1954,19 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       const { obj, data } = fatal;
       const hit = (obj && extractUpstreamError(obj)) || { message: summarizeUpstreamBody(obj ?? data, matcher) };
       const type = isPlainObject(obj?.error) && typeof obj.error.type === 'string' ? obj.error.type : 'api_error';
+      ctx.trace?.finish({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: hit.message });
       sendUpstreamError(clientRes, { status: 502, message: hit.message, type, noRetry: true, secrets: matcher });
       return;
     }
-    try { clientRes.end(); } catch { abortProxyTiming(timingEntry); }
+    try {
+      clientRes.end();
+      ctx.trace?.finish({
+        status: 'ok',
+        httpStatus: status,
+        stopReason: traceMeta.stopReason,
+        usage: traceMeta.usage,
+      });
+    } catch { abortProxyTiming(timingEntry); }
   };
 
   let sseLike = false;
@@ -1910,7 +2097,10 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
             source: 'anthropic-proxy',
           });
         }
-        await passThrough(false);
+        await passThrough(false, {
+          stopReason: typeof j.stop_reason === 'string' ? j.stop_reason : null,
+          usage: extractAnthropicTraceUsage(j.usage),
+        });
         return;
       }
       if (isPlainObject(j) && j.error) {

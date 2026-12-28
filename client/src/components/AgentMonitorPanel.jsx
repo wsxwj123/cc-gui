@@ -1,5 +1,6 @@
 import React, { useContext, useEffect, useMemo, useState, useRef } from 'react';
-import { Bot, Loader2, Square, Clock, RefreshCw, Terminal, ChevronDown, ChevronRight, Maximize2, PlayCircle } from './Icon.jsx';
+import { Bot, Loader2, Square, Clock, RefreshCw, Terminal, ChevronDown, ChevronRight, Maximize2, PlayCircle, Activity } from './Icon.jsx';
+import RequestTraceSection from './RequestTraceSection.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { WorkflowCard } from './tools/WorkflowCard.jsx';
@@ -44,9 +45,13 @@ const writeFold = (id, open) => {
 function FoldableSection({ id, icon, title, defaultOpen = true, children }) {
   const [open, setOpen] = useState(() => readFold()[id] ?? defaultOpen);
   return (
-    <section>
-      <button onClick={() => setOpen((v) => { writeFold(id, !v); return !v; })}
-        className="w-full text-left text-[10px] uppercase tracking-widest text-ink-faint font-body mb-2 flex items-center gap-1.5 hover:text-ink-muted transition-colors">
+    <section className="min-w-0">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => { writeFold(id, !v); return !v; })}
+        className="w-full text-left text-[10px] uppercase tracking-widest text-ink-faint font-body mb-2 flex items-center gap-1.5 hover:text-ink-muted transition-colors"
+      >
         {open ? <ChevronDown size={10} className="shrink-0" /> : <ChevronRight size={10} className="shrink-0" />}
         {icon}{title}
       </button>
@@ -1381,6 +1386,11 @@ export function AgentMonitorPanel() {
               {loading ? '加载中…' : '没有活跃的 subagent'}
             </div>
           )}
+        </FoldableSection>
+
+        {/* r333: 底部默认折叠的模型 API 请求追踪快捷区（展开时按需拉取） */}
+        <FoldableSection id="api-request-traces" icon={<Activity size={10} />} title="模型 API 请求追踪" defaultOpen={false}>
+          <RequestTraceSection compact />
         </FoldableSection>
       </div>
     </div>

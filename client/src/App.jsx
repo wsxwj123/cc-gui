@@ -274,6 +274,8 @@ import { lastUserIndex, locateRiskAnchor, RISK_CONTINUE_PROMPT } from './utils/c
 import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback } from './utils/effortCaps.js';
 import { ProviderThinkingEditor } from './components/ProviderThinkingEditor.jsx';
 import { UnifiedSidebar } from './components/UnifiedSidebar.jsx';
+import WorktreeSessionPopover from './components/WorktreeSessionPopover.jsx';
+import { WORKTREE_PATH_RE } from './utils/projectPanel.js';
 import { escRoute, idleEscAction, escYieldCardId, isEditableTarget } from './utils/escAction.js';
 import { isImeKeydown, isImeReactKeydown } from './utils/imeGuard.js';
 import { waitingSessionKeys, countAttention, applyAttentionBadge } from './utils/attention.js';
@@ -2490,6 +2492,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (selMode) onToggleSelect?.(session); else onSelect(session); } }}
           title={sessionRowTooltip({
             projectName: projectLabel,
+            worktreeBranch: session.worktreeBranch || null,
             model: pinModel || session.model,
             messageCount: session.messageCount,
             subagentCount: session.subagents?.length,
@@ -2522,6 +2525,15 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
           <span className={`text-[13px] truncate font-body min-w-0 ${isSelected ? 'font-semibold text-ink' : 'text-ink-soft'}`}>
             {resolveSessionTitle(session, customTitle, autoTitle) || '(空会话)'}
           </span>
+          {session.worktreeBranch && (
+            <span
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[10px] font-mono text-ink-muted max-w-[96px] truncate shrink-0"
+              title={`Worktree 分支：${session.worktreeBranch}`}
+            >
+              <GitBranch size={9} className="text-accent shrink-0" />
+              <span className="truncate">{session.worktreeBranch}</span>
+            </span>
+          )}
           {projectLabel && (
             <span className="text-[10.5px] text-ink-faint truncate max-w-[38%] shrink-0 font-body" title={projectLabel}>
               {projectLabel}
@@ -2765,6 +2777,12 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
   }, []);
   const [attachmentError, setAttachmentError] = useState('');
   const [restoredOrphan, setRestoredOrphan] = useState(null);
+  // r333: 新建会话首页一键隔离 Git Worktree 状态（对已是 Worktree 的项目自动禁用防套娃）
+  const [isolateWorktree, setIsolateWorktree] = useState(false);
+  const [wtCustomName, setWtCustomName] = useState('');
+  const [wtCreating, setWtCreating] = useState(false);
+  const [wtError, setWtError] = useState('');
+  const [wtNotice, setWtNotice] = useState('');
   const homeFileInputRef = useRef(null);
   const homeInputRef = useRef(null);
   useEffect(() => {
@@ -2851,6 +2869,12 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
     [projects, hiddenHashes, focusedProjectHash]);
   // selectedProject 仍按原样传:用户显式打开的隐藏项目(侧栏窗格豁免同理)不该被踢掉。
   const project = pickHomeProject({ chosenHash, focusedProjectHash, projects: visibleProjects, selectedProject });
+  const isCurrentWorktree = Boolean(project?.isWorktree || WORKTREE_PATH_RE.test(project?.path || ''));
+  useEffect(() => {
+    if (isCurrentWorktree && isolateWorktree) setIsolateWorktree(false);
+    setWtError('');
+    setWtNotice('');
+  }, [isCurrentWorktree, project?.hash]);
   // ── 斜杠命令(与会话内同一套) ──────────────────────────────
   // cwd = 所选项目路径(它就是新会话的 cwd),项目级命令随项目切换重取;
   // focus 重取:切走再切回 / 终端 cc switch 换了 provider 后,列表与置灰状态跟着变。
@@ -3010,17 +3034,64 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
     if (at.keyDown(e)) return;
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
   };
-  const submit = () => {
+  const submit = async () => {
+    if (wtCreating) return;
     const built = buildAttachmentMessage(text, attachments);
     if (!built || !project) return;
+    setWtError('');
+    setWtNotice('');
+
+    let targetProject = project;
+    let createdWorktreeMeta = null;
+    if (isolateWorktree && !isCurrentWorktree) {
+      if (!(await ensureWorkspaceTrusted(project.path))) return;
+      setWtCreating(true);
+      try {
+        const payload = { cwd: project.path };
+        if (wtCustomName !== '') payload.name = wtCustomName;
+        const r = await fetch('/api/worktree', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          setWtError(d.error || `创建隔离 Worktree 失败 (HTTP ${r.status})`);
+          return;
+        }
+        if (d.reusedBranch) {
+          setWtNotice(`已复用已有本地分支 ${d.branch}（保留其既有提交历史）。`);
+        }
+        targetProject = {
+          hash: d.projectHash,
+          path: d.path,
+          isWorktree: true,
+          sessionCount: 0,
+          lastActivity: new Date().toISOString(),
+        };
+        createdWorktreeMeta = { isWorktree: true, worktreeBranch: d.branch || null };
+      } catch (err) {
+        setWtError(`创建隔离 Worktree 失败：${err?.message || '网络异常'}`);
+        return;
+      } finally {
+        setWtCreating(false);
+      }
+    }
+
     const st = useStore.getState();
+    if (createdWorktreeMeta) {
+      st.setSelectedProject(targetProject);
+      st.ensureProjectExpanded(targetProject.hash);
+      st.fetchProjects();
+    }
     // r31:先领 draftId 再 seed —— seed 要写到 `draft-<hash>-<draftId>`(窗格 permKey)才被
     // 读到,否则落到旧形态 `draft-<hash>` 孤儿键,新建会话不继承思考强度。
     const _did = newDraftId();
-    seedNewSessionDefaults(project.hash, _did); // 与侧栏新建同一 seed(力度继承/权限 default)
+    seedNewSessionDefaults(targetProject.hash, _did); // 与侧栏新建同一 seed(力度继承/权限 default)
     // r26-B5:先造 draft 再入队 —— 队列键带 draftId,与同项目其他 draft 窗格隔离。
-    const _homeDraft = buildHomeDraft(project, _did);
-    if (!_homeDraft) return; // 项目缺 path 造不出 draft(旧代码会入队后清空窗格,键还匹配不上)
+    const _rawDraft = buildHomeDraft(targetProject, _did);
+    if (!_rawDraft) return; // 项目缺 path 造不出 draft(旧代码会入队后清空窗格,键还匹配不上)
+    const _homeDraft = createdWorktreeMeta ? { ..._rawDraft, ...createdWorktreeMeta } : _rawDraft;
     // r80(A1):把顶栏在 Home 选的模型从「待发」键交接到这条真 draft 键上,后续由既有
     // init 迁移(:4904 migrateSessionKey(draftKey, 真 sid))落到真 sessionId —— 交接链
     // 全程复用同一个 store 原语。force=true:用户的显式选择压过 seed 的继承值。
@@ -3165,6 +3236,19 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
             {attachmentError}
           </div>
         )}
+        {wtError && (
+          <div role="alert" aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-err px-2.5 py-1.5 text-[11.5px] font-body leading-snug flex items-start justify-between gap-2">
+            <span className="break-words">{wtError}</span>
+            <button type="button" onClick={() => setWtError('')} aria-label="关闭错误提示" className="shrink-0 opacity-70 hover:opacity-100">
+              <X size={12} />
+            </button>
+          </div>
+        )}
+        {wtNotice && (
+          <div aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-warn px-2.5 py-1.5 text-[11.5px] font-body leading-snug">
+            {wtNotice}
+          </div>
+        )}
         <div className="cgui-home-composer w-full relative border border-canvas-deep/70 bg-canvas-warm/60 transition-colors focus-within:border-accent/45">
           <input
             ref={homeFileInputRef}
@@ -3281,6 +3365,25 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
                 </button>
               </AnchoredPopover>
             </div>
+            <button
+              type="button"
+              data-testid="home-worktree-toggle"
+              aria-pressed={isolateWorktree && !isCurrentWorktree}
+              disabled={isCurrentWorktree || !project || wtCreating}
+              onClick={() => {
+                setWtError('');
+                setIsolateWorktree((v) => !v);
+              }}
+              title={isCurrentWorktree ? '当前工作区已是独立 Worktree，无需重复隔离' : '发送首条消息时在独立 Git Worktree 中隔离启动会话'}
+              className={`shrink-0 h-7 px-2 rounded-md border text-[11.5px] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                isolateWorktree && !isCurrentWorktree
+                  ? 'border-accent bg-accent/12 text-accent font-medium'
+                  : 'border-canvas-deep/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
+              }`}
+            >
+              <GitBranch size={12} className="shrink-0" />
+              <span className="whitespace-nowrap">隔离 Worktree</span>
+            </button>
             {/* r115:与会话内发送键同款圆形图标键(ChatInput 的 send-btn)。
                 原来是「发送」二字的文字按钮且没有 shrink-0 —— 手机上这一行放不下时它被压成
                 约 24px 宽,两个字竖排还盖在项目名上(用户实测截图)。图标按钮宽高固定,
@@ -3289,15 +3392,33 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
               type="button"
               data-testid="home-send"
               onClick={submit}
-              disabled={!!attachmentBlockReason(attachments) || (!text.trim() && attachments.length === 0) || !project}
+              disabled={wtCreating || !!attachmentBlockReason(attachments) || (!text.trim() && attachments.length === 0) || !project}
               className="ml-auto btn-accent shrink-0 h-8 px-3.5 max-md:w-8 max-md:px-0 rounded-control text-[12px] font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5 max-md:gap-0"
               title="发送"
               aria-label="发送"
             >
-              <span className="cgui-action-label max-md:hidden whitespace-nowrap">发送</span>
+              <span className="cgui-action-label max-md:hidden whitespace-nowrap">{wtCreating ? '创建中' : '发送'}</span>
               <Send size={13} className="shrink-0" />
             </button>
           </div>
+          {isolateWorktree && !isCurrentWorktree && (
+            <div className="px-2.5 pb-2 flex items-center gap-2 min-w-0">
+              <input
+                type="text"
+                data-testid="home-worktree-name-input"
+                value={wtCustomName}
+                onChange={(e) => { setWtCustomName(e.target.value); if (wtError) setWtError(''); }}
+                onKeyDown={(e) => {
+                  if (isImeReactKeydown(e)) return;
+                  if (e.key === 'Enter') { e.preventDefault(); submit(); }
+                }}
+                placeholder="可选 Worktree 名称（留空自动命名）"
+                aria-label="可选 Worktree 名称"
+                className="flex-1 min-w-0 rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[12px] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
+              />
+              <span className="text-[10.5px] text-ink-faint font-body shrink-0 max-sm:hidden">将在独立分支中隔离运行</span>
+            </div>
+          )}
           {/* r97:与会话内同一套斜杠命令 / @ 引用。位置固定在工具行之后:插到 textarea 之前会顶掉
               附件粘贴/拖放的既有保护窗口。
               r130 弹出方向按布局分:分屏首页 composer 仍垂直居中(上方紧贴顶栏、下方有空),保留 r97 的
@@ -12583,6 +12704,20 @@ ${statsScopeLabel}`;
             )}
           </div>
           <div className="flex items-center gap-1 shrink-0">
+            <WorktreeSessionPopover
+              cwd={selectedSession?.projectPath || selectedProject?.path || ''}
+              branchHint={selectedSession?.worktreeBranch || null}
+              isStreaming={liveVisible && isStreaming}
+              onCleaned={(info) => {
+                const st = useStore.getState();
+                st.fetchProjects();
+                if (info?.root) {
+                  const mainProj = st.projects.find((p) => p?.path === info.root);
+                  if (mainProj) st.setSelectedProject(mainProj);
+                }
+                closePaneGuarded(tabIndex);
+              }}
+            />
             {/* P1.2 徽章零态壳:有会话即渲染(不再 contextTokens>0 门控);8 位编号/消息数/
                 最近API命中率与统计信息统一收进弹层(badgeInfo)。 */}
             <span data-cgui="badge-context" data-tour="ctx-badge" className="inline-flex shrink-0">
@@ -12684,6 +12819,20 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               tabIndex={tabIndex}
               isStreaming={liveVisible && isStreaming}
               compact
+            />
+            <WorktreeSessionPopover
+              cwd={selectedSession?.projectPath || selectedProject?.path || ''}
+              branchHint={selectedSession?.worktreeBranch || null}
+              isStreaming={liveVisible && isStreaming}
+              onCleaned={(info) => {
+                const st = useStore.getState();
+                st.fetchProjects();
+                if (info?.root) {
+                  const mainProj = st.projects.find((p) => p?.path === info.root);
+                  if (mainProj) st.setSelectedProject(mainProj);
+                }
+                closePaneGuarded(tabIndex);
+              }}
             />
           </div>
           {/* r151l 窄复审②:手机上 title 提示看不到 → 费用口径必须有一行可见文字:

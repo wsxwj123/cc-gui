@@ -39,6 +39,7 @@ import {
   filterProjectsByCriteria,
   composePinnedEntries,
   collectVisibleSessionKeys,
+  WORKTREE_PATH_RE,
 } from '../utils/projectPanel.js';
 import { pickDirectory, isTauri } from '../utils/pickDirectory.js';
 import { completionTracker, subscribeDots, getDotsVersion } from '../utils/sessionDots.js';
@@ -109,12 +110,14 @@ function ProjectRowMenu({
   onTogglePin,
   onHide,
   onWorktree,
+  onQuickWorktree = null,
   onToggleArchived,
 }) {
   const [open, setOpen] = useState(false);
   const btnRef = useRef(null);
   const item = 'w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[12px] text-ink-soft font-body hover:bg-canvas-warm transition-colors';
   const run = (fn) => (e) => { e.stopPropagation(); setOpen(false); fn?.(e); };
+  const isWorktreeProject = Boolean(project?.isWorktree || WORKTREE_PATH_RE.test(project?.path || ''));
   return (
     <>
       <button
@@ -126,7 +129,7 @@ function ProjectRowMenu({
       >
         <MoreHorizontal size={13} className="text-ink-muted" />
       </button>
-      <AnchoredPopover anchorRef={btnRef} open={open} onRequestClose={() => setOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} className="w-48 py-1">
+      <AnchoredPopover anchorRef={btnRef} open={open} onRequestClose={() => setOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} className="w-52 py-1">
         {!project.virtual && (
           <button role="menuitem" onClick={run(onReveal)} className={item}>
             <FolderOpen size={12} className="text-ink-faint" />在文件夹中显示
@@ -136,6 +139,16 @@ function ProjectRowMenu({
           <Pin size={12} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />
           {pinned ? '取消置顶' : '置顶到列表最前'}
         </button>
+        {!isWorktreeProject && onQuickWorktree && (
+          <button
+            role="menuitem"
+            onClick={run(onQuickWorktree)}
+            className={item}
+            title="自动命名派生独立 Worktree 并直接新建会话（防套娃）"
+          >
+            <GitBranch size={12} className="text-accent" />一键新建隔离 Worktree 会话
+          </button>
+        )}
         <button
           role="menuitem"
           data-cgui="new-worktree-btn"
@@ -1878,6 +1891,8 @@ export function UnifiedSidebar() {
       sessionId: null,
       projectHash: wtHash,
       projectPath: tree.path,
+      isWorktree: true,
+      worktreeBranch: tree.branch || null,
       firstPrompt: `新会话 · ${tree.branch || formatPathShort(tree.path)}`,
     };
     if (splitMode) {
@@ -1889,6 +1904,53 @@ export function UnifiedSidebar() {
       st.setPaneMessages(0, []);
     }
     setWtProject(null);
+  };
+  const quickNewWorktreeSession = async (project) => {
+    if (!project?.path) return;
+    if (project.isWorktree || WORKTREE_PATH_RE.test(project.path)) return;
+    if (!(await ensureWorkspaceTrusted(project.path))) return;
+    try {
+      const r = await fetch('/api/worktree', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cwd: project.path }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        return confirmDialog('一键创建隔离 Worktree 失败：' + (d.error || r.status), { confirmText: '知道了' });
+      }
+      const wtHash = d.projectHash;
+      if (!wtHash) return;
+      seedNewSessionDefaults(wtHash);
+      const st = useStore.getState();
+      const wtProj = st.projects.find((p) => p.hash === wtHash)
+        || { hash: wtHash, path: d.path, isWorktree: true, sessionCount: 0, lastActivity: new Date().toISOString() };
+      st.setSelectedProject(wtProj);
+      st.fetchProjects();
+      st.fetchSessions(wtHash);
+      st.ensureProjectExpanded(wtHash);
+      st.fetchSessionsForPanel(wtHash);
+      const draft = {
+        draft: true,
+        draftId: newDraftId(),
+        sessionId: null,
+        projectHash: wtHash,
+        projectPath: d.path,
+        isWorktree: true,
+        worktreeBranch: d.branch || null,
+        firstPrompt: `新会话 · ${d.branch || formatPathShort(d.path)}`,
+      };
+      if (splitMode) {
+        st.setActiveTabSession(draft);
+        st.setPaneMessages(activeTabIndex, []);
+      } else {
+        st.setSelectedSession(draft);
+        useStore.setState({ messages: [] });
+        st.setPaneMessages(0, []);
+      }
+    } catch (err) {
+      confirmDialog('一键创建隔离 Worktree 失败：' + (err?.message || '网络错误'), { confirmText: '知道了' });
+    }
   };
   const createWorktree = async () => {
     if (!wtProject) return;
@@ -2349,6 +2411,7 @@ export function UnifiedSidebar() {
                             onTogglePin={() => void togglePinProject(hash)}
                             onHide={() => toggleHidden(hash)}
                             onWorktree={() => openWorktreePicker(project)}
+                            onQuickWorktree={() => quickNewWorktreeSession(project)}
                             onToggleArchived={() => { if (!pinnedExpandedSet.has(hash)) togglePinnedProject(hash); toggleArchivedView(hash); }}
                           />
                         </div>
@@ -2607,6 +2670,7 @@ export function UnifiedSidebar() {
                     onTogglePin={() => void togglePinProject(hash)}
                     onHide={() => toggleHidden(hash)}
                     onWorktree={() => openWorktreePicker(project)}
+                    onQuickWorktree={() => quickNewWorktreeSession(project)}
                     onToggleArchived={() => { if (!expandedSet.has(hash)) toggleProject(hash); toggleArchivedView(hash); }}
                   />
                 </div>

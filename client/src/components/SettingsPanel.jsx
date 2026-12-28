@@ -79,6 +79,7 @@ const SETTINGS_INDEX = [
   { id: 'set-env-editor', tab: 'advanced', title: '环境变量', keys: 'env 变量 environment anthropic provider' },
   { id: 'set-env-check', tab: 'env', title: '环境检查(node / claude / python / git / uv)', keys: '环境 依赖 node python git uv 安装' },
   { id: 'set-diagnostics', tab: 'env', title: '配置诊断与连通性（claude doctor / CLAUDE_CONFIG_DIR / 损坏配置）', keys: '诊断 doctor 连通性 connectivity CLAUDE_CONFIG_DIR 损坏 broken agent skill hook' },
+  { id: 'set-request-traces', tab: 'env', title: '模型 API 请求诊断追踪（本地代理 / TTFB / 脱敏导出）', keys: '请求追踪 诊断追踪 trace 代理 proxy ttfb 缓存 failover 导出 api' },
   { id: 'set-permissions', tab: 'permissions', title: '权限规则(允许 / 询问 / 拒绝)', keys: 'permissions allow ask deny 权限 规则 工具 mcp 参数' },
   { id: 'set-third-party-auto', tab: 'permissions', title: '第三方 provider 的自动档', keys: 'auto 自动 审核 审核模型 第三方 provider 分类器 classifier sonnet 不可用' },
   { id: 'set-hooks', tab: 'hooks', title: 'Hooks 钩子脚本', keys: 'hooks 钩子 脚本 事件' },

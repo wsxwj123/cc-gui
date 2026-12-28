@@ -135,6 +135,8 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/SettingsPanel.jsx', what: 'MCP 参数规则构造器模式输入框(r321)', anchor: 'data-testid="mcp-param-pattern-input"', action: 'addBuilderRule()' },
   { file: 'client/src/components/SettingsPanel.jsx', what: '权限规则行内编辑输入框(r321)', anchor: 'data-testid="perm-rule-edit-input"', action: 'saveEditRule()' },
   { file: 'client/src/components/DiffViewer.jsx', what: 'Diff 行内审查批注输入框(r329)', anchor: 'placeholder="输入批注内容（Enter 保存，Esc 取消）"', action: 'saveAnnotation()' },
+  { file: 'client/src/App.jsx', what: '新建会话首页可选 Worktree 名称输入框(r333)', anchor: 'data-testid="home-worktree-name-input"', action: 'submit()' },
+  { file: 'client/src/components/WorktreeSessionPopover.jsx', what: 'Worktree 顶栏收尾弹层本地提交说明输入框(r333)', anchor: 'data-testid="wt-session-commit-input"', action: 'submitCommit()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

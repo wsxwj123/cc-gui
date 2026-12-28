@@ -53,6 +53,25 @@ import { revealInFileManager } from '../utils/reveal-path.js';
 import { atomicWriteJson } from '../utils/atomic-json.js';
 import { withSettingsWriteLock } from '../utils/settings-lock.js';
 import { isSafeAlwaysAllowRule } from '../utils/permission-rules.js';
+import { requestTraceStore } from '../utils/request-trace.js';
+
+let configuredProviderSecrets = [];
+function refreshConfiguredProviderSecrets(list) {
+  const out = new Set();
+  for (const p of (Array.isArray(list) ? list : [])) {
+    if (!p || typeof p !== 'object') continue;
+    if (typeof p.apiKey === 'string' && p.apiKey.length >= 4) out.add(p.apiKey);
+    if (typeof p.authToken === 'string' && p.authToken.length >= 4) out.add(p.authToken);
+    if (typeof p.quotaKey === 'string' && p.quotaKey.length >= 4) out.add(p.quotaKey);
+    if (Array.isArray(p.apiKeys)) {
+      for (const slot of p.apiKeys) {
+        if (slot && typeof slot.key === 'string' && slot.key.length >= 4) out.add(slot.key);
+      }
+    }
+  }
+  configuredProviderSecrets = Array.from(out);
+}
+requestTraceStore.registerSecretProvider('configured-providers', () => configuredProviderSecrets);
 import {
   PERMISSION_RULE_LISTS,
   MAX_RULES_PER_LIST,
@@ -601,6 +620,7 @@ export async function readCustomProvidersDetailed() {
     if (meta) next.modelMeta = meta; else delete next.modelMeta;
     return next;
   });
+  refreshConfiguredProviderSecrets(list);
   return { list, warning: null, corruptWarning: null };
 }
 
@@ -807,6 +827,7 @@ async function writeCustomProviders(list) {
     // 空列表覆盖它。放在队列里紧贴 rename,前面的读-改与这里之间文件被改坏也拦得住。
     await assertWritable(CUSTOM_PROVIDERS_PATH);
     await atomicWriteJson(CUSTOM_PROVIDERS_PATH, wire, { mode: 0o600 });
+    refreshConfiguredProviderSecrets(list);
   });
   _customProvidersQueue = run;
   return run;
@@ -2118,6 +2139,7 @@ async function switchToOpenAIUpstream(up, requestedModel, res) {
     : new ApiKeyPool({ primaryKey: up.apiKey || '', apiKeys: up.apiKeys || [], strategy: up.keyPoolStrategy || 'failover' });
   setOpenAIUpstream({
     baseURL: up.baseURL,
+    providerName: up.name,
     apiKey: up.apiKey,
     apiKeys: up.apiKeys || [],
     keyPoolStrategy: up.keyPoolStrategy || 'failover',
@@ -2247,6 +2269,7 @@ async function switchToAnthropicUpstream(up, requestedModel, res) {
     : new ApiKeyPool({ primaryKey: up.authToken || '', apiKeys: up.apiKeys || [], strategy: up.keyPoolStrategy || 'failover' });
   setAnthropicUpstream({
     baseURL: up.baseURL,
+    providerName: up.name,
     authToken: up.authToken,
     apiKeys: up.apiKeys || [],
     keyPoolStrategy: up.keyPoolStrategy || 'failover',
@@ -2330,6 +2353,7 @@ async function switchToGeminiUpstream(up, requestedModel, res) {
     : new ApiKeyPool({ primaryKey: up.apiKey || '', apiKeys: up.apiKeys || [], strategy: up.keyPoolStrategy || 'failover' });
   setGeminiUpstream({
     baseURL: up.baseURL,
+    providerName: up.name,
     apiKey: up.apiKey,
     apiKeys: up.apiKeys || [],
     keyPoolStrategy: up.keyPoolStrategy || 'failover',
@@ -4050,6 +4074,7 @@ export async function restoreOpenAIProvider() {
   const pool = customRec ? getOrCreateCustomPool(customRec) : null;
   setOpenAIUpstream({
     baseURL: upstream.baseURL,
+    providerName: customRec?.name || hit?.name || active.name,
     apiKey: upstream.apiKey,
     apiKeys: customRec?.apiKeys || [],
     keyPoolStrategy: customRec?.keyPoolStrategy || 'failover',
@@ -4099,6 +4124,7 @@ export async function restoreAnthropicProvider() {
   const anPool = customAnRec ? getOrCreateCustomPool(customAnRec) : null;
   setAnthropicUpstream({
     baseURL,
+    providerName: customAnRec?.name || active.name,
     authToken,
     apiKeys: customAnRec?.apiKeys || [],
     keyPoolStrategy: customAnRec?.keyPoolStrategy || 'failover',
@@ -4154,6 +4180,7 @@ export function restoreGeminiProvider() {
       const gmPool = getOrCreateCustomPool(customRec);
       setGeminiUpstream({
         baseURL: customRec.baseURL,
+        providerName: customRec.name || active.name,
         apiKey: customRec.apiKey,
         apiKeys: customRec.apiKeys || [],
         keyPoolStrategy: customRec.keyPoolStrategy || 'failover',

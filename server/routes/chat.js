@@ -13,6 +13,7 @@ import { mcpjsonLaunch } from '../services/mcpjson-approval.js'; // r249b
 // r249a:开发包会话经 cliQuery 把关(未信任工作区不起进程);保留本文件对开发包的导入,单测的开发包替身照常生效。
 const query = (p) => cliQuery(p, sdkQuery);
 import { workspaceTrustGate, isWorkspaceTrusted, isManagedWorktreeTrustedForInternal } from '../services/workspace-trust.js';
+import { resolveWorktreeTrustPrecheck } from '../services/worktree-ops.js';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, readFirstRealUserText, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence, readSessionRecordedCwdAndMode, verifySubagentOwnership, findWorkflowRunForToolUse } from '../services/session-reader.js';
 import { dropAutoDenialsForSession, dropPendingForProc, dropPendingForSession, pendingUserCardCount, requestAutoDenialCard, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
@@ -3996,7 +3997,8 @@ async function handleChatPostInner(req, res, contCtx) {
   }
 
   // r249a:工作区未信任 → 403(在回合登记、建会话、写 .cgui-meta.json、起进程之前;被拒的 clientTurnId 没有登记,信任后可原样重发)。
-  // r300 (F5): 仅当私有 Symbol INTERNAL_TURN 且 kind==='automation' && managedWorktree 时，若直接门禁未命中，再走 4 条件托管 Worktree 核验；外部 HTTP 请求门槛零放宽。
+  // r300 (F5): 仅当私有 Symbol INTERNAL_TURN 且 kind==='automation' && managedWorktree 时，若直接门禁未命中，再走 4 条件托管 Worktree 核验。
+  // r333: 统一受管 Worktree 信任语义——位于已信任主仓旁受管容器直接子目录且纯 FS 双向互指（非软链、非伪造）的受管 Worktree 继承主仓信任。
   {
     let deny = await workspaceTrustGate(workingDir);
     if (deny && req[INTERNAL_TURN]?.kind === 'automation' && req[INTERNAL_TURN]?.managedWorktree) {
@@ -4005,6 +4007,12 @@ async function handleChatPostInner(req, res, contCtx) {
         wtPath: workingDir,
       });
       if (ok?.trusted === true) deny = null;
+    }
+    if (deny) {
+      const pre = await resolveWorktreeTrustPrecheck(workingDir);
+      if (pre.kind === 'linked_worktree' && pre.bidirectionalVerified && pre.inManagedContainer && pre.trusted === true) {
+        deny = null;
+      }
     }
     if (deny) return res.status(deny.status).json(deny.body);
   }
