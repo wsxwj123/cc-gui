@@ -2686,26 +2686,32 @@ export function makeCanUseTool(slot) {
       }
       return { behavior: 'allow', updatedInput: input };
     }
+    // r321: 首行提取 decisionReasonType / decisionReasonText / isRuleAsk（全量可选链，置于顶层 isSessionAutoAllowed 之前，确保 permissions.ask 绝不被任何早于分流的捷径自动放行）。
+    const decisionReasonType = (typeof opts?.decisionReasonType === 'string' && opts.decisionReasonType)
+      ? opts.decisionReasonType
+      : (typeof opts?.decisionReason?.type === 'string' && opts.decisionReason.type ? opts.decisionReason.type : null);
+    const decisionReasonText = typeof opts?.decisionReason === 'string'
+      ? opts.decisionReason
+      : (typeof opts?.decisionReason?.message === 'string' && opts.decisionReason.message ? opts.decisionReason.message : null);
+    const isRuleAsk = decisionReasonType === 'rule';
     // r151c 槽级放行:本槽冷启时经 sessionOptions 挂上的工具里声明免确认的那几个,且挂上它们的挂接点仍在位(见 applySessionOptions)。
-    // 先于下面一切判定;不按名字认(没经它挂上工具的槽、挂接点撤了之后,同名工具照既有规则走)。
-    if (isSessionAutoAllowed(slot.sessionAutoAllow, toolName)) {
+    // 先于下面一切判定;不按名字认(没经它挂上工具的槽、挂接点撤了之后,同名工具照既有规则走)。命中 permissions.ask(isRuleAsk)时绝不放行。
+    if (!isRuleAsk && isSessionAutoAllowed(slot.sessionAutoAllow, toolName)) {
       return { behavior: 'allow', updatedInput: input };
     }
-    // r225:decisionReasonType(命令行为什么问,开发包类型声明里没有、运行时有)记进挂起记录,切档重裁据此认「原因不明」的请求。
-    const decisionReasonType = typeof opts.decisionReasonType === 'string' && opts.decisionReasonType ? opts.decisionReasonType : null;
     // r316: 消费 SDK 0.3.358 Auto Mode 新增字段（suppressAlwaysAllowRule / autoModeUnchecked / defaultToNo / requiresUserInteraction / nonBlocking / protectedFile / decisionReasonCode）。
-    const suppressAlwaysAllowRule = opts.suppressAlwaysAllowRule === true;
-    const autoModeUnchecked = opts.autoModeUnchecked === true;
-    const requiresUserInteraction = opts.requiresUserInteraction === true;
-    const nonBlocking = opts.nonBlocking === true;
-    const protectedFile = typeof opts.protectedFile === 'string' && opts.protectedFile
+    const suppressAlwaysAllowRule = opts?.suppressAlwaysAllowRule === true;
+    const autoModeUnchecked = opts?.autoModeUnchecked === true;
+    const requiresUserInteraction = opts?.requiresUserInteraction === true;
+    const nonBlocking = opts?.nonBlocking === true;
+    const protectedFile = typeof opts?.protectedFile === 'string' && opts.protectedFile
       ? opts.protectedFile
-      : (opts.protectedFile === true ? true : null);
-    const decisionReasonCode = typeof opts.decisionReasonCode === 'string' && opts.decisionReasonCode ? opts.decisionReasonCode : null;
-    const defaultToNo = opts.defaultToNo === true || decisionReasonType === 'classifier';
+      : (opts?.protectedFile === true ? true : null);
+    const decisionReasonCode = typeof opts?.decisionReasonCode === 'string' && opts.decisionReasonCode ? opts.decisionReasonCode : null;
+    const defaultToNo = opts?.defaultToNo === true || decisionReasonType === 'classifier';
     const requireUserConfirmed = autoModeUnchecked || requiresUserInteraction || decisionReasonType === 'classifier';
     if (decisionReasonType === 'classifier') {
-      const rec = opts.toolUseID && slot.turnToolUses instanceof Map ? slot.turnToolUses.get(opts.toolUseID) : null;
+      const rec = opts?.toolUseID && slot.turnToolUses instanceof Map ? slot.turnToolUses.get(opts.toolUseID) : null;
       const stepIdx = rec ? rec.stepIndex : (slot.turnStepSeq || 0);
       slot.turnClassifierHandledStep = Math.max(
         typeof slot.turnClassifierHandledStep === 'number' ? slot.turnClassifierHandledStep : -1,
@@ -2715,14 +2721,14 @@ export function makeCanUseTool(slot) {
     // r225:命令行对工作区外的写文件、读文件不给 blockedPath,只给 decisionReasonType='workingDir'(2.1.334 / 2.1.341 实测),据此取调用里的
     // 绝对路径(file_path / notebook_path / path)当越界路径,弹工作区外路径卡;「授权此目录」回 addDirectories@session。
     // r241(R225-1):所有档位都这样认(原来只在「接受编辑」档:其余档位写文件越界弹普通卡,「规划」档读工作区外文件被当成不越界的读放行)。
-    const blockedPath = typeof opts.blockedPath === 'string' && opts.blockedPath ? opts.blockedPath : null;
+    const blockedPath = typeof opts?.blockedPath === 'string' && opts.blockedPath ? opts.blockedPath : null;
     const boundary = blockedPath || (decisionReasonType === 'workingDir' ? inputFilePath(input) : null);
     // r241(R225-1):命令行对 Bash 带路径的询问一律带 blockedPath,工作区内也带。只有 blockedPath(不是 workingDir)时与命令行当前的工作目录集合比较,
     // 落在集合内的打样式标记,前端画普通确认卡样式;仍带 blockedPath,照旧不吃会话白名单、没有「始终允许」(本轮只改样式,用户卡点 1 第 6 件)。
     const insideWorkspace = !!blockedPath && decisionReasonType !== 'workingDir' && await blockedPathInsideWorkspace(slot, blockedPath);
     // r225 安全修复三:「授权此目录」实际授权的目录(命令行建议优先,否则规范化推出);根目录、家目录及其上级不允许整体授权。放进挂起记录给卡片显示。
     // r241:只有工作区外路径卡有「授权此目录」,工作区内的路径询问不算。
-    const dirAuth = boundary && !insideWorkspace ? resolveDirAuthTarget({ blockedPath: boundary, toolName, cwd: slot.cwd, suggestions: opts.suggestions, home: homedir() }) : null;
+    const dirAuth = boundary && !insideWorkspace ? resolveDirAuthTarget({ blockedPath: boundary, toolName, cwd: slot.cwd, suggestions: opts?.suggestions, home: homedir() }) : null;
     // r316: 接入统一禁持久化安全守卫（7 级优先级），统一采用 effectiveSlotMode(slot) 判定当前生效模式。
     const activeMode = effectiveSlotMode(slot);
     const guardWorkspaceDirs = (activeMode === 'auto' || decisionReasonType === 'classifier')
@@ -2739,7 +2745,7 @@ export function makeCanUseTool(slot) {
       suppressAlwaysAllowRule,
       autoModeUnchecked,
       mode: activeMode,
-      suggestions: opts.suggestions,
+      suggestions: opts?.suggestions,
     });
     const alwaysUpdates = guards.alwaysUpdates;
     const alwaysRules = guards.alwaysRules;
@@ -2758,7 +2764,7 @@ export function makeCanUseTool(slot) {
         type: 'system',
         subtype: 'permission_denied',
         tool_name: toolName,
-        tool_use_id: opts.toolUseID || '',
+        tool_use_id: opts?.toolUseID || '',
         decision_reason_type: 'headless',
         message: reason,
         session_id: slot.sessionId || '',
@@ -2772,10 +2778,11 @@ export function makeCanUseTool(slot) {
       const mustPrompt = thirdPartyAutoMustPrompt({ thirdParty: slot.thirdPartyProvider === true, mode: slot.guiMode })
         || autoModeUnchecked
         || requiresUserInteraction
-        || decisionReasonType === 'classifier';
+        || decisionReasonType === 'classifier'
+        || isRuleAsk;
       return requestPermission({
         toolName, toolInput: input, sessionId: slot.sessionId, cwd: slot.cwd,
-        blockedPath: boundary, insideWorkspace, decisionReason: opts.decisionReason || null, toolUseID: opts.toolUseID || null,
+        blockedPath: boundary, insideWorkspace, decisionReason: decisionReasonText, toolUseID: opts?.toolUseID || null,
         procId: slot.runId || null,
         decisionReasonType,
         ...(suppressAlwaysAllowRule ? { suppressAlwaysAllowRule: true } : {}),
@@ -2786,7 +2793,8 @@ export function makeCanUseTool(slot) {
         ...(requireUserConfirmed ? { requireUserConfirmed: true } : {}),
         ...(dirAuth ? { authDirs: dirAuth.dirs, authDirRefused: dirAuth.refused } : {}),
         ...extra,
-        // r151a 审查 M1 / r316: 第三方 auto 档、未检查回退、连拦上交与 requiresUserInteraction 均不吃会话白名单。
+        ...(isRuleAsk || extra.noSession === true ? { noSession: true } : {}),
+        // r151a 审查 M1 / r316 / r321: 第三方 auto 档、未检查回退、连拦上交、requiresUserInteraction 与 permissions.ask 均不吃会话白名单。
         mustPrompt,
       });
     };
@@ -2861,45 +2869,69 @@ export function makeCanUseTool(slot) {
     // 或执行前检查返回 ask),不经 autoDecide。「接受编辑」档的删除 / 危险命令强制确认:卡上没有「始终允许」,会话白名单不能代答
     // (应答接口只认带用户点击标记的应答)。执行前检查的卡没有命令行建议时也不给「始终允许」。
     if (NATIVE_GUI_MODES.has(mode)) {
+      if (mode === 'dontAsk' && isRuleAsk) {
+        if (slot.headless === true) {
+          const denied = headlessDeny(DONT_ASK_DENY_REASON);
+          return { behavior: 'deny', message: denied.reason };
+        }
+        deliverLine(slot, JSON.stringify({
+          type: 'system',
+          subtype: 'permission_denied',
+          tool_name: toolName,
+          tool_use_id: opts?.toolUseID || '',
+          decision_reason_type: 'rule',
+          message: DONT_ASK_DENY_REASON,
+          session_id: slot.sessionId || '',
+          uuid: randomUUID(),
+        }));
+        return { behavior: 'deny', message: DONT_ASK_DENY_REASON };
+      }
       const dangerous = isDangerousCommand(toolName, input);
       const forcedConfirm = mode === 'acceptEdits' && isConfirmCommand(toolName, input);
-      const hasSuggestions = Array.isArray(opts.suggestions) && opts.suggestions.length > 0;
-      // r241 / r316:带越界路径的询问与统一安全守卫命中时均不给「始终允许」,服务端同样忽略 always。
-      const nativeNoAlways = forcedConfirm || dangerous || !!boundary || (decisionReasonType === 'hook' && !hasSuggestions) || guards.noAlways;
-      const hookNoSugReason = (decisionReasonType === 'hook' && !hasSuggestions) ? '执行前检查未提供安全规则建议，仅支持本次放行' : null;
-      const r = await ask({ forcedConfirm, ...withAlways(nativeNoAlways, hookNoSugReason) });
+      const hasSuggestions = Array.isArray(opts?.suggestions) && opts.suggestions.length > 0;
+      // r241 / r316 / r321:带越界路径、统一安全守卫命中或 permissions.ask 规则触发时均不给「始终允许」,服务端同样忽略 always。
+      const nativeNoAlways = forcedConfirm || dangerous || !!boundary || (decisionReasonType === 'hook' && !hasSuggestions) || guards.noAlways || isRuleAsk;
+      const hookNoSugReason = isRuleAsk
+        ? '命中 permissions.ask 权限规则，仅支持本次放行'
+        : ((decisionReasonType === 'hook' && !hasSuggestions) ? '执行前检查未提供安全规则建议，仅支持本次放行' : null);
+      const r = await ask({ forcedConfirm, ...(isRuleAsk ? { noSession: true } : {}), ...withAlways(nativeNoAlways, hookNoSugReason) });
       if (r.decision === 'allow') return allowResult(r, { allowAlways: !nativeNoAlways });
       return { behavior: 'deny', message: r.reason || (forcedConfirm || dangerous ? '用户拒绝执行该命令' : '用户拒绝执行该工具') };
     }
     // 其余档位(逐步确认 / 规划 / 自动)的自动裁决统一走 autoDecide(与切档重裁共用一份判定,详见其注释)。
     // r316: autoModeUnchecked === true 时短路跳过 autoDecide，直接弹未检查人工回退卡。
+    // r321: 命中 permissions.ask(isRuleAsk) 时仍先执行 autoDecide 保留原有硬拒绝(如 plan 档写源码)，仅对 allow/null 降级强制弹卡。
     const verdict = autoModeUnchecked
       ? null
       : autoDecide(mode, toolName, input, boundary, { thirdParty: slot.thirdPartyProvider === true });
     if (verdict) {
       if (verdict.decision === 'allow') {
-        return allowResult(verdict.authorizeDir ? { authorizeDir: verdict.authorizeDir } : {}, { allowAlways: false });
+        if (!isRuleAsk) {
+          return allowResult(verdict.authorizeDir ? { authorizeDir: verdict.authorizeDir } : {}, { allowAlways: false });
+        }
+        // isRuleAsk 命中时绝不自动放行，继续落入下方强制弹卡分支
+      } else {
+        // 自动拒绝要让用户看见原因。实测 CLI 2.1.220 只为【它自己】短路的拒绝(deny 规则、
+        // 分类器)发 system/permission_denied;canUseTool 返回的 deny 它不发 —— 不补这一条,
+        // GUI 模拟的档位拒绝(不打扰档、规划模式写拦)在界面上就只剩一条 is_error 的
+        // tool_result,拒绝原因等于没有。形状与 SDK 那条事件一致,客户端按 tool_use_id 去重
+        // (将来 CLI 补发同一次调用也不会出现两行)。
+        if (slot.headless === true) {
+          const denied = headlessDeny(verdict.reason || HEADLESS_DENY_REASON);
+          return { behavior: 'deny', message: denied.reason };
+        }
+        deliverLine(slot, JSON.stringify({
+          type: 'system',
+          subtype: 'permission_denied',
+          tool_name: toolName,
+          tool_use_id: opts?.toolUseID || '',
+          decision_reason_type: 'mode',
+          message: verdict.reason || '',
+          session_id: slot.sessionId || '',
+          uuid: randomUUID(),
+        }));
+        return { behavior: 'deny', message: verdict.reason };
       }
-      // 自动拒绝要让用户看见原因。实测 CLI 2.1.220 只为【它自己】短路的拒绝(deny 规则、
-      // 分类器)发 system/permission_denied;canUseTool 返回的 deny 它不发 —— 不补这一条,
-      // GUI 模拟的档位拒绝(不打扰档、规划模式写拦)在界面上就只剩一条 is_error 的
-      // tool_result,拒绝原因等于没有。形状与 SDK 那条事件一致,客户端按 tool_use_id 去重
-      // (将来 CLI 补发同一次调用也不会出现两行)。
-      if (slot.headless === true) {
-        const denied = headlessDeny(verdict.reason || HEADLESS_DENY_REASON);
-        return { behavior: 'deny', message: denied.reason };
-      }
-      deliverLine(slot, JSON.stringify({
-        type: 'system',
-        subtype: 'permission_denied',
-        tool_name: toolName,
-        tool_use_id: opts.toolUseID || '',
-        decision_reason_type: 'mode',
-        message: verdict.reason || '',
-        session_id: slot.sessionId || '',
-        uuid: randomUUID(),
-      }));
-      return { behavior: 'deny', message: verdict.reason };
     }
     // null = 弹卡等用户。plan 档的写类/Bash 与危险命令忽略 always(不写持久规则:
     // 规划期不留跨会话授权;危险命令写下 allow 规则会让 CLI 规则层直接放行绕过 G3 强拦)。
@@ -2908,11 +2940,13 @@ export function makeCanUseTool(slot) {
     const forcedConfirm = isNarrowConfirmCommand(toolName, input);
     const dangerous = isDangerousCommand(toolName, input);
     const planCommand = mode === 'plan' && (toolName === 'Bash' || toolName === 'PowerShell');
-    const noAlways = forcedConfirm || dangerous || !!boundary || planCommand || (mode === 'plan' && WRITE_CLASS.has(toolName)) || guards.noAlways;
-    const planNoAlwaysReason = (planCommand || (mode === 'plan' && WRITE_CLASS.has(toolName)))
-      ? '规划模式下该操作禁止写入永久放行规则，仅支持本次放行'
-      : null;
-    const r = await ask({ ...(forcedConfirm ? { forcedConfirm: true } : {}), ...withAlways(noAlways, planNoAlwaysReason) });
+    const noAlways = forcedConfirm || dangerous || !!boundary || planCommand || (mode === 'plan' && WRITE_CLASS.has(toolName)) || guards.noAlways || isRuleAsk;
+    const planNoAlwaysReason = isRuleAsk
+      ? '命中 permissions.ask 权限规则，仅支持本次放行'
+      : ((planCommand || (mode === 'plan' && WRITE_CLASS.has(toolName)))
+        ? '规划模式下该操作禁止写入永久放行规则，仅支持本次放行'
+        : null);
+    const r = await ask({ ...(forcedConfirm ? { forcedConfirm: true } : {}), ...(isRuleAsk ? { noSession: true } : {}), ...withAlways(noAlways, planNoAlwaysReason) });
     if (r.decision === 'allow') return allowResult(r, { allowAlways: !noAlways });
     const fallbackReason = (mode === 'plan' && WRITE_CLASS.has(toolName)) ? '规划模式下该写入被拒绝'
       : planCommand ? '规划模式下该命令被拒绝'
@@ -6789,6 +6823,13 @@ export function rejudgePendingForMode(mode, r, { thirdParty = false } = {}) {
   if (toolName === 'AskUserQuestion') return null;
   if (r?.autoModeUnchecked === true || r?.requireUserConfirmed === true) return null;
   if (toolName === 'ExitPlanMode') return autoDecide(mode, toolName, r.toolInput, null);
+  if (r?.decisionReasonType === 'rule') {
+    if (mode === 'dontAsk') return { decision: 'deny', reason: DONT_ASK_DENY_REASON };
+    if (mode === 'bypassPermissions' || mode === 'acceptEdits') return null;
+    const boundary = r.blockedPath || null;
+    const v = autoDecide(mode, toolName, r.toolInput, boundary, { thirdParty });
+    return v?.decision === 'deny' ? v : null;
+  }
   if (mode === 'bypassPermissions') return { decision: 'allow' };
   if (mode === 'dontAsk') {
     const v = nativeModeHookDecision({ mode, toolName, toolInput: r.toolInput, mcpAutoApproved: mcpAutoApproved(String(toolName || '')) });
