@@ -274,6 +274,19 @@ export async function startIsolatedServer({
   if (!fs.existsSync(permFlag)) {
     fs.writeFileSync(permFlag, `${new Date().toISOString()}\n`);
   }
+  // 本机主仓含 gitignored 的 *.local.js 时不会自动生默认密码，HOST=0.0.0.0 会按安全红线回落 127.0.0.1；
+  // 显式请求绑定 0.0.0.0 的隔离测试实例预先写入临时测试密码哈希，保证公开/本机双环境一致可绑 LAN。
+  const netCfgPath = path.join(home, '.claude-gui', 'network.json');
+  if (host === '0.0.0.0' && !fs.existsSync(netCfgPath)) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync('r335-lan-init-pass', salt, 64).toString('hex');
+    fs.writeFileSync(netCfgPath, `${JSON.stringify({
+      host: '0.0.0.0',
+      passwordHash: { salt, hash },
+      defaultPassword: true,
+      passwordStrong: false,
+    }, null, 2)}\n`, { mode: 0o600 });
+  }
 
   // 在 shim 脚本内部自导出控制文件路径，完全不依赖被测服务向子进程透传自定义环境变量
   const cfShimEnv = {
