@@ -301,7 +301,6 @@ export function buildPickerBridgeScript(session) {
   var arrayIsArray = Array.isArray;
   var boolCtor = Boolean;
   var strCtor = String;
-  var numIsFinite = Number.isFinite;
   var callHasOwn = uncurry(Object.prototype.hasOwnProperty);
   var callStrCharCodeAt = uncurry(String.prototype.charCodeAt);
   var callStrSlice = uncurry(String.prototype.slice);
@@ -312,13 +311,10 @@ export function buildPickerBridgeScript(session) {
   var callStrSplit = uncurry(String.prototype.split);
   var callArrPush = uncurry(Array.prototype.push);
   var callArrJoin = uncurry(Array.prototype.join);
-  var callArrSlice = uncurry(Array.prototype.slice);
-  var callArrUnshift = uncurry(Array.prototype.unshift);
   var callRegExpTest = uncurry(RegExp.prototype.test);
 
   var callWeakMapGet = uncurry(WeakMap.prototype.get);
   var callWeakMapSet = uncurry(WeakMap.prototype.set);
-  var callWeakMapDelete = uncurry(WeakMap.prototype.delete);
 
   var callEtAddListener = uncurry(EventTarget.prototype.addEventListener);
   var callEtRemoveListener = uncurry(EventTarget.prototype.removeEventListener);
@@ -348,9 +344,6 @@ export function buildPickerBridgeScript(session) {
   var callGetMsgData = cacheProtoGetter(MessageEvent.prototype, 'data');
   var callGetMsgPorts = cacheProtoGetter(MessageEvent.prototype, 'ports');
 
-  var callPortPostMessage = typeof MessagePort !== 'undefined' && MessagePort.prototype && typeof MessagePort.prototype.postMessage === 'function'
-    ? uncurry(MessagePort.prototype.postMessage)
-    : null;
   var callPortStart = typeof MessagePort !== 'undefined' && MessagePort.prototype && typeof MessagePort.prototype.start === 'function'
     ? uncurry(MessagePort.prototype.start)
     : null;
@@ -434,6 +427,9 @@ export function buildPickerBridgeScript(session) {
   var SKIP_TAGS = makeNullSet(['script', 'style', 'noscript', 'iframe']);
   var VOID_TAGS = makeNullSet([
     'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+  ]);
+  var KEYBOARD_SEL_KEYS = makeNullSet([
+    'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown', 'Shift',
   ]);
 
   function cloneNullProto(val, depth) {
@@ -595,27 +591,10 @@ export function buildPickerBridgeScript(session) {
       scheduleAnchorUpdate();
     }
   }
-  // 预留顶层缓存的原生工具函数引用
-  void callPortPostMessage;
-  void callWeakMapDelete;
-  void strCtor;
-  void numIsFinite;
-  void callStrSlice;
-  void callStrTrim;
-  void callStrToLowerCase;
-  void callStrIndexOf;
-  void callStrReplace;
-  void callStrSplit;
-  void callArrPush;
-  void callArrJoin;
-  void callArrSlice;
-  void callArrUnshift;
-  void callRegExpTest;
-
   // ── 敏感识别、属性白名单与结构化提取 ──────────────────────────────────────
   function isEditableEl(el) {
     if (!el || el.nodeType !== 1) return false;
-    var tag = el.tagName.toLowerCase();
+    var tag = callStrToLowerCase(strCtor(el.tagName || ''));
     if (tag === 'input' || tag === 'textarea') return true;
     if (el.isContentEditable) return true;
     return false;
@@ -624,18 +603,18 @@ export function buildPickerBridgeScript(session) {
   function isSensitiveEl(el) {
     if (!el || el.nodeType !== 1) return false;
     if (!isEditableEl(el)) return false;
-    var tag = el.tagName.toLowerCase();
-    var type = tag === 'input' ? String(el.getAttribute('type') || el.type || '').toLowerCase() : '';
+    var tag = callStrToLowerCase(strCtor(el.tagName || ''));
+    var type = tag === 'input' ? callStrToLowerCase(strCtor(el.getAttribute('type') || el.type || '')) : '';
     if (type === 'password') return true;
-    var ac = String(el.getAttribute('autocomplete') || '');
-    if (SENSITIVE_AUTO_RE.test(ac)) return true;
-    var meta = [
+    var ac = strCtor(el.getAttribute('autocomplete') || '');
+    if (callRegExpTest(SENSITIVE_AUTO_RE, ac)) return true;
+    var meta = callArrJoin([
       el.getAttribute('name') || '',
       el.getAttribute('id') || '',
       el.getAttribute('aria-label') || '',
       el.getAttribute('placeholder') || '',
-    ].join(' ');
-    return SENSITIVE_ATTR_RE.test(meta);
+    ], ' ');
+    return callRegExpTest(SENSITIVE_ATTR_RE, meta);
   }
 
   function hasSensitiveInside(el) {
@@ -654,7 +633,7 @@ export function buildPickerBridgeScript(session) {
     var cur = node && node.nodeType === 1 ? node : (node ? node.parentElement : null);
     while (cur && cur.nodeType === 1) {
       if (isSensitiveEl(cur)) return true;
-      var t = cur.tagName.toLowerCase();
+      var t = callStrToLowerCase(strCtor(cur.tagName || ''));
       if (t === 'input' || t === 'textarea') return true;
       if (t === 'form' && hasSensitiveInside(cur)) return true;
       cur = cur.parentElement;
@@ -663,11 +642,18 @@ export function buildPickerBridgeScript(session) {
   }
 
   function escapeAttrVal(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    var out = strCtor(s);
+    out = callStrReplace(out, /&/g, '&amp;');
+    out = callStrReplace(out, /"/g, '&quot;');
+    out = callStrReplace(out, /</g, '&lt;');
+    return callStrReplace(out, />/g, '&gt;');
   }
 
   function escapeTextNode(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    var out = strCtor(s);
+    out = callStrReplace(out, /&/g, '&amp;');
+    out = callStrReplace(out, /</g, '&lt;');
+    return callStrReplace(out, />/g, '&gt;');
   }
 
   function collectSensitiveValues(el) {
@@ -677,7 +663,7 @@ export function buildPickerBridgeScript(session) {
     try {
       var cur = el && el.nodeType === 1 ? el : (el ? el.parentElement : null);
       while (cur && cur.nodeType === 1) {
-        if (cur.tagName.toLowerCase() === 'form') { root = cur; break; }
+        if (callStrToLowerCase(strCtor(cur.tagName || '')) === 'form') { root = cur; break; }
         cur = cur.parentElement;
       }
       if (!root && el && el.nodeType === 1) root = el;
@@ -686,13 +672,14 @@ export function buildPickerBridgeScript(session) {
       for (var i = 0; i < inputs.length; i += 1) {
         var inp = inputs[i];
         if (!isSensitiveEl(inp)) continue;
-        var raw = (inp.tagName.toLowerCase() === 'input' || inp.tagName.toLowerCase() === 'textarea')
-          ? String(inp.value || inp.getAttribute('value') || '')
-          : String(inp.textContent || '');
-        var trimmed = raw.trim();
+        var inpTag = callStrToLowerCase(strCtor(inp.tagName || ''));
+        var raw = (inpTag === 'input' || inpTag === 'textarea')
+          ? strCtor(inp.value || inp.getAttribute('value') || '')
+          : strCtor(inp.textContent || '');
+        var trimmed = callStrTrim(raw);
         if (trimmed.length >= 4 && !seen[trimmed]) {
           seen[trimmed] = 1;
-          vals.push(trimmed);
+          callArrPush(vals, trimmed);
         }
       }
     } catch (_e) {}
@@ -700,12 +687,12 @@ export function buildPickerBridgeScript(session) {
   }
 
   function scrubSensitiveValues(text, secretVals) {
-    var out = String(text || '');
+    var out = strCtor(text || '');
     if (!out || !secretVals || !secretVals.length) return out;
     for (var i = 0; i < secretVals.length; i += 1) {
       var sv = secretVals[i];
-      if (sv && out.indexOf(sv) >= 0) {
-        out = out.split(sv).join(SENSITIVE_MASK);
+      if (sv && callStrIndexOf(out, sv) >= 0) {
+        out = callArrJoin(callStrSplit(out, sv), SENSITIVE_MASK);
       }
     }
     return out;
@@ -713,7 +700,7 @@ export function buildPickerBridgeScript(session) {
 
   function extractSafeText(el) {
     if (!el || el.nodeType !== 1) return '';
-    var tag = el.tagName.toLowerCase();
+    var tag = callStrToLowerCase(strCtor(el.tagName || ''));
     if (tag === 'input' || tag === 'textarea' || isSensitiveEl(el)) {
       return SENSITIVE_MASK;
     }
@@ -723,45 +710,45 @@ export function buildPickerBridgeScript(session) {
       if (!node || parts.length > 400) return;
       if (node === hostEl) return;
       if (node.nodeType === 3) {
-        var t = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
-        if (t) parts.push(scrubSensitiveValues(t, secretVals));
+        var t = callStrTrim(callStrReplace(strCtor(node.nodeValue || ''), /\\s+/g, ' '));
+        if (t) callArrPush(parts, scrubSensitiveValues(t, secretVals));
         return;
       }
       if (node.nodeType !== 1) return;
-      var nt = node.tagName.toLowerCase();
+      var nt = callStrToLowerCase(strCtor(node.tagName || ''));
       if (SKIP_TAGS[nt]) return;
       if (nt === 'input' || nt === 'textarea' || isSensitiveEl(node)) {
-        parts.push(SENSITIVE_MASK);
+        callArrPush(parts, SENSITIVE_MASK);
         return;
       }
       var kids = node.childNodes;
       for (var i = 0; i < kids.length; i += 1) walk(kids[i]);
     }
     walk(el);
-    var joined = scrubSensitiveValues(parts.join(' ').replace(/\\s+/g, ' ').trim(), secretVals);
-    return joined.slice(0, 300);
+    var joined = scrubSensitiveValues(callStrTrim(callStrReplace(callArrJoin(parts, ' '), /\\s+/g, ' ')), secretVals);
+    return callStrSlice(joined, 0, 300);
   }
 
   function extractSafeOuterHtml(el, depth, secretVals) {
     if (!el || el.nodeType !== 1 || depth > 3) return '';
     if (el === hostEl) return '';
     var secrets = secretVals || (depth === 0 ? collectSensitiveValues(el) : []);
-    var tag = el.tagName.toLowerCase();
+    var tag = callStrToLowerCase(strCtor(el.tagName || ''));
     if (SKIP_TAGS[tag]) return '';
 
     var attrs = [];
     var attrList = el.attributes || [];
     for (var i = 0; i < attrList.length; i += 1) {
       var a = attrList[i];
-      var name = String(a.name || '').toLowerCase();
-      if (!name || name.indexOf('on') === 0 || name === 'value' || name === 'srcdoc') continue;
-      if (!(ATTR_WHITELIST[name] || name.indexOf('aria-') === 0)) continue;
-      var val = String(a.value || '');
-      if (/^\\s*data:/i.test(val) && val.length > 128) val = DATA_URI_MASK;
+      var name = callStrToLowerCase(strCtor(a.name || ''));
+      if (!name || callStrIndexOf(name, 'on') === 0 || name === 'value' || name === 'srcdoc') continue;
+      if (!(ATTR_WHITELIST[name] || callStrIndexOf(name, 'aria-') === 0)) continue;
+      var val = strCtor(a.value || '');
+      if (callRegExpTest(/^\\s*data:/i, val) && val.length > 128) val = DATA_URI_MASK;
       else val = scrubSensitiveValues(val, secrets);
-      attrs.push(name + '="' + escapeAttrVal(val) + '"');
+      callArrPush(attrs, name + '="' + escapeAttrVal(val) + '"');
     }
-    var openTag = '<' + tag + (attrs.length ? ' ' + attrs.join(' ') : '') + '>';
+    var openTag = '<' + tag + (attrs.length ? ' ' + callArrJoin(attrs, ' ') : '') + '>';
     if (VOID_TAGS[tag]) return openTag;
 
     if (tag === 'textarea' || isSensitiveEl(el)) {
@@ -1295,13 +1282,14 @@ export function buildPickerBridgeScript(session) {
         }
         guard += 1;
       }
-      placed.push({ x: bx, y: by });
+      callArrPush(placed, { x: bx, y: by });
 
       var btn = callCreateElement(document, 'button');
       btn.type = 'button';
       btn.className = 'badge-btn';
-      btn.textContent = '#' + String(item.index || (i + 1));
-      btn.setAttribute('aria-label', '编辑评论 #' + String(item.index || (i + 1)));
+      var badgeIdxStr = strCtor(item.index || (i + 1));
+      btn.textContent = '#' + badgeIdxStr;
+      btn.setAttribute('aria-label', '编辑评论 #' + badgeIdxStr);
       applyStyles(btn, {
         position: 'fixed',
         left: bx + 'px',
@@ -1434,14 +1422,14 @@ export function buildPickerBridgeScript(session) {
       handleSelectionCheck(0, 0);
     }, true);
 
-    callEtAddListener(document, 'selectionchange', function (ev) {
+    callEtAddListener(document, 'keyup', function (ev) {
       if (!isEventTrusted(ev)) return;
-      if (!pickerEnabled || pointerDownPt) return;
+      if (!pickerEnabled || isOverlayEvent(ev)) return;
+      if (!ev.shiftKey && !KEYBOARD_SEL_KEYS[ev.key]) return;
       var selInfo = extractSafeSelection();
       if (selInfo && selInfo.text.length > 0) {
         ensureOverlay();
         lockedSelection = selInfo;
-        armSuppressClick();
         var r = selInfo.rect;
         positionPlusAtRect({ left: r.left, top: r.top, right: r.left + r.width, bottom: r.top + r.height });
       }

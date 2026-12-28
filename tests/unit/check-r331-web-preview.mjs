@@ -527,7 +527,7 @@ function rawHttpExchange({ host, port, family = 4, rawRequest }) {
   });
 }
 
-check('13. 预览代理协议与安全收口实测（302 CL:0 / chunked 跳过注入零 CL+TE 冲突 / 剥 Clear-Site-Data+Refresh / 封无 Referer 外部 iframe / origin-form / zlib maxOutputLength / isActivePreviewProxyOrigin）', async () => {
+check('13. 预览代理协议与安全收口实测（302 CL:0 / chunked 跳过注入零 CL+TE 冲突 / 剥 Clear-Site-Data+Refresh / 封无 Referer 外部 iframe / origin-form / zlib 16 KiB 分块流式解压 5 MiB 硬限 / isActivePreviewProxyOrigin）', async () => {
   // 构造超过 5 MiB 解压体积的高压缩比 gzip 炸弹（压缩体仅 ~6 KiB）
   const bombPlain = Buffer.from(`<!DOCTYPE html><html><head></head><body>${'A'.repeat(MAX_HTML_INJECT_BYTES + 4096)}</body></html>`, 'utf8');
   const bombGzip = zlib.gzipSync(bombPlain);
@@ -939,14 +939,27 @@ check('14. VM 沙盒实测：原型劫持（charCodeAt/toJSON/get/set）零泄�
       return ev;
     }
 
-    // A. 恶意污染后触发 SPA 跳转上报，验证零异常且 UP_NONCE 零泄露
+    function makeGetterTrustedEvent(ctor, args, trusted, configurable = false) {
+      const ev = new ctor(...args);
+      const desc = Object.create(null);
+      desc.get = function () { return trusted; };
+      desc.configurable = configurable;
+      desc.enumerable = true;
+      Object.defineProperty(ev, 'isTrusted', desc);
+      return ev;
+    }
+
+    // A. 恶意污染（含 Object.prototype.get/set）后触发 SPA 跳转（含数组载荷走 cloneNullProto 数组分支），验证零异常且 UP_NONCE 零泄露
+    document.title = ['nested-arr-item', { tag: 'probe' }];
     history.pushState({}, '', '/steal');
     const afterPushCount = __posted.length;
+    document.title = 'Sandbox Page';
 
-    // B. 伪造握手事件（isTrusted: false / 可配置 isTrusted: true / 原型继承 isTrusted: true）均须被拒绝
+    // B. 伪造握手事件（isTrusted: false / 可配置数据属性 / 可配置 getter 访问器 / 原型继承）均须被拒绝
     const fakePort1 = new MessagePort();
     const fakePort2 = new MessagePort();
     const fakePort3 = new MessagePort();
+    const fakePort4 = new MessagePort();
     const validBindData = {
       channel: ${JSON.stringify(PREVIEW_CHANNEL)},
       nonce: ${JSON.stringify(DOWN_NONCE)},
@@ -957,17 +970,20 @@ check('14. VM 沙盒实测：原型劫持（charCodeAt/toJSON/get/set）零泄�
     }], false, false));
     window.__emit('message', makeTrustedEvent(MessageEvent, ['message', {
       origin: ${JSON.stringify(PARENT_ORIGIN)}, source: __parentWin, data: validBindData, ports: [fakePort2],
-    }], true, true)); // configurable: true 伪造对象 -> fail-closed 拒绝
+    }], true, true)); // configurable: true 数据属性伪造 -> fail-closed 拒绝
+    window.__emit('message', makeGetterTrustedEvent(MessageEvent, ['message', {
+      origin: ${JSON.stringify(PARENT_ORIGIN)}, source: __parentWin, data: validBindData, ports: [fakePort3],
+    }], true, true)); // configurable: true getter 访问器伪造 -> fail-closed 拒绝
     const protoFakeMsg = Object.create({ isTrusted: true });
     protoFakeMsg.origin = ${JSON.stringify(PARENT_ORIGIN)};
     protoFakeMsg.source = __parentWin;
     protoFakeMsg.data = validBindData;
-    protoFakeMsg.ports = [fakePort3];
+    protoFakeMsg.ports = [fakePort4];
     window.__emit('message', protoFakeMsg);
 
-    // C. 真实不可配置 isTrusted: true 握手 -> 成功绑定 realPort
+    // C. 真实不可配置 getter 访问器 { get() { return true; }, configurable: false } 握手（模拟 Chromium/Blink）-> 成功绑定 realPort
     const realPort = new MessagePort();
-    window.__emit('message', makeTrustedEvent(MessageEvent, ['message', {
+    window.__emit('message', makeGetterTrustedEvent(MessageEvent, ['message', {
       origin: ${JSON.stringify(PARENT_ORIGIN)}, source: __parentWin, data: validBindData, ports: [realPort],
     }], true, false));
 
@@ -985,29 +1001,44 @@ check('14. VM 沙盒实测：原型劫持（charCodeAt/toJSON/get/set）零泄�
     const badgesLayer = shadowChildren.find((n) => n.className === 'badges-layer');
     const badgesAfterUntrustedControl = badgesLayer ? badgesLayer.childNodes.length : -1;
 
-    // E. 真实 isTrusted=true 控制指令开启标注并同步 #1 徽标
+    // E. 真实 isTrusted=true（数据属性与不可配置 getter）控制指令开启标注并同步 #1 徽标
     realPort.__emit('message', makeTrustedEvent(MessageEvent, ['message', {
       data: { channel: ${JSON.stringify(PREVIEW_CHANNEL)}, type: 'picker:set-mode', enabled: true },
     }], true, false));
-    realPort.__emit('message', makeTrustedEvent(MessageEvent, ['message', {
+    realPort.__emit('message', makeGetterTrustedEvent(MessageEvent, ['message', {
       data: { channel: ${JSON.stringify(PREVIEW_CHANNEL)}, type: 'picker:sync-annotations', items: [{ id: ${JSON.stringify(ANNOT_ID)}, selector: '#hero-btn', index: 1 }] },
     }], true, false));
     const badgesAfterTrustedControl = badgesLayer ? badgesLayer.childNodes.length : -1;
 
-    // F. 派发 isTrusted=false 的 mouseup 与 selectionchange -> 均须被拒绝（不浮出 +）
+    // F. 派发 isTrusted=false 的 mouseup 与页面零交互 sel.addRange() 触发的 isTrusted=true selectionchange -> 均不得浮出 +、不得写 lockedSelection、不得吞后续真实点击
     const beforeMouseupPosted = __posted.length;
     document.__emit('mouseup', makeTrustedEvent(Event, ['mouseup'], false, false));
-    document.__emit('selectionchange', makeTrustedEvent(Event, ['selectionchange'], false, false));
-    const plusDisplayAfterUntrustedMouseup = plusBtn ? plusBtn.style.display : 'missing';
+    document.__emit('selectionchange', makeTrustedEvent(Event, ['selectionchange'], true, false));
+    const plusDisplayAfterZeroInteractionSelChange = plusBtn ? plusBtn.style.display : 'missing';
     const afterMouseupPosted = __posted.length;
 
-    // G. 对 #1 徽标派发伪造点击（isTrusted=false 与 configurable:true）均拒绝；真实 isTrusted=true 点击成功上报且不泄露 annotationId/UP_NONCE
+    // 紧接着派发一次真实用户点击 __targetEl -> 必须立即上报 picker:selected（证明 selectionchange 未触发 armSuppressClick 或 lockedSelection 吞点击）
+    const realClickEv = makeGetterTrustedEvent(Event, ['click'], true, false);
+    realClickEv.target = __targetEl;
+    document.__emit('click', realClickEv);
+    const afterRealClickAfterSelChangePosted = __posted.length;
+    const clickPostedType = __posted[__posted.length - 1] && __posted[__posted.length - 1].msg.type;
+
+    // 键盘真实 Shift+ArrowRight keyup -> 允许展示 + 按钮
+    const keyupEv = makeTrustedEvent(Event, ['keyup'], true, false);
+    keyupEv.shiftKey = true;
+    keyupEv.key = 'ArrowRight';
+    document.__emit('keyup', keyupEv);
+    const plusDisplayAfterTrustedKeyup = plusBtn ? plusBtn.style.display : 'missing';
+
+    // G. 对 #1 徽标派发伪造点击（isTrusted=false / 可配置数据属性 / 可配置 getter）均拒绝；真实不可配置 getter 点击成功上报且不泄露 annotationId/UP_NONCE
     const badgeBtn = badgesLayer.childNodes[0];
     const beforeBadgeClickPosted = __posted.length;
     badgeBtn.__emit('click', makeTrustedEvent(Event, ['click'], false, false));
     badgeBtn.__emit('click', makeTrustedEvent(Event, ['click'], true, true));
+    badgeBtn.__emit('click', makeGetterTrustedEvent(Event, ['click'], true, true));
     const afterUntrustedBadgeClickPosted = __posted.length;
-    badgeBtn.__emit('click', makeTrustedEvent(Event, ['click'], true, false));
+    badgeBtn.__emit('click', makeGetterTrustedEvent(Event, ['click'], true, false));
     const afterTrustedBadgeClickPosted = __posted.length;
     const lastPosted = __posted[__posted.length - 1];
 
@@ -1022,13 +1053,16 @@ check('14. VM 沙盒实测：原型劫持（charCodeAt/toJSON/get/set）零泄�
     ({
       afterPushCount,
       pushMsg: __posted[1],
-      fakePortsStarted: [fakePort1.started, fakePort2.started, fakePort3.started],
+      fakePortsStarted: [fakePort1.started, fakePort2.started, fakePort3.started, fakePort4.started],
       realPortStarted: realPort.started,
       badgesAfterUntrustedControl,
       badgesAfterTrustedControl,
-      plusDisplayAfterUntrustedMouseup,
+      plusDisplayAfterZeroInteractionSelChange,
       beforeMouseupPosted,
       afterMouseupPosted,
+      afterRealClickAfterSelChangePosted,
+      clickPostedType,
+      plusDisplayAfterTrustedKeyup,
       beforeBadgeClickPosted,
       afterUntrustedBadgeClickPosted,
       afterTrustedBadgeClickPosted,
@@ -1037,27 +1071,33 @@ check('14. VM 沙盒实测：原型劫持（charCodeAt/toJSON/get/set）零泄�
     });
   `, ctx);
 
-  // 断言 A：pushState 在原型污染下零异常上报，且 UP_NONCE / annotationId 零泄露
+  // 断言 A：pushState 含数组字段在 Object.prototype.get/set 污染下零异常克隆上报，且 UP_NONCE 零泄露
   assert.equal(result.afterPushCount, 2, 'history.pushState(/steal) 须成功上报 picker:navigated');
   assert.equal(result.pushMsg.msg.type, 'picker:navigated');
   assert.equal(result.pushMsg.msg.path, '/steal');
   assert.equal(result.pushMsg.msg.nonce, UP_NONCE);
+  assert.equal(Array.isArray(result.pushMsg.msg.title), true, '含数组字段须经 cloneNullProto 数组分支零异常克隆');
+  assert.equal(result.pushMsg.msg.title[0], 'nested-arr-item');
+  assert.equal(result.pushMsg.msg.title[1].tag, 'probe');
 
-  // 断言 B & C：伪造握手全拒绝、真实不可配置 isTrusted=true 握手成功
-  assert.deepEqual([...result.fakePortsStarted], [false, false, false], '三种伪造握手事件均不得绑定伪端口');
-  assert.equal(result.realPortStarted, true, '真实不可配置 isTrusted=true 握手须成功绑定端口');
+  // 断言 B & C：4 种伪造握手全拒绝、真实不可配置 getter isTrusted=true 握手成功
+  assert.deepEqual([...result.fakePortsStarted], [false, false, false, false], '四种伪造握手事件（含可配置 getter）均不得绑定伪端口');
+  assert.equal(result.realPortStarted, true, '真实不可配置 getter isTrusted=true 握手须成功绑定端口');
 
-  // 断言 D & E：onControlMessage 拒绝 isTrusted=false、接受 isTrusted=true
+  // 断言 D & E：onControlMessage 拒绝 isTrusted=false、接受真实数据属性与不可配置 getter
   assert.equal(result.badgesAfterUntrustedControl, 0, 'isTrusted=false 的 sync-annotations 须被拒绝');
   assert.equal(result.badgesAfterTrustedControl, 1, 'isTrusted=true 的 sync-annotations 须渲染 #1 徽标');
 
-  // 断言 F：mouseup 与 selectionchange 拒绝 isTrusted=false
-  assert.equal(result.plusDisplayAfterUntrustedMouseup, 'none', 'isTrusted=false 的 mouseup/selectionchange 不得展示 + 钮');
-  assert.equal(result.afterMouseupPosted, result.beforeMouseupPosted, 'isTrusted=false 的 mouseup 不得上报任何消息');
+  // 断言 F：mouseup(untrusted) 与零交互 selectionchange(trusted) 均不浮出 + 且绝不吞后续真实点击；键盘 Shift+ArrowRight keyup 正常浮出 +
+  assert.equal(result.plusDisplayAfterZeroInteractionSelChange, 'none', '零交互 selectionchange 与 untrusted mouseup 不得展示 + 钮');
+  assert.equal(result.afterMouseupPosted, result.beforeMouseupPosted, '零交互 selectionchange 与 untrusted mouseup 不得上报消息');
+  assert.equal(result.afterRealClickAfterSelChangePosted, result.afterMouseupPosted + 1, '零交互 selectionchange 不得触发 armSuppressClick 或 lockedSelection 吞掉后续真实点击');
+  assert.equal(result.clickPostedType, 'picker:selected');
+  assert.equal(result.plusDisplayAfterTrustedKeyup, 'inline-flex', '真实键盘 Shift+ArrowRight keyup 划选须展示 + 钮');
 
-  // 断言 G：徽标点击拒绝伪造事件、放行真实事件且全链路 0 原型泄露
+  // 断言 G：徽标点击拒绝伪造事件（含可配置 getter）、放行真实不可配置 getter 点击且全链路 0 原型泄露
   assert.equal(result.afterUntrustedBadgeClickPosted, result.beforeBadgeClickPosted, '徽标伪造点击须全部被拒绝');
-  assert.equal(result.afterTrustedBadgeClickPosted, result.beforeBadgeClickPosted + 1, '真实徽标点击须上报 picker:edit-annotation');
+  assert.equal(result.afterTrustedBadgeClickPosted, result.beforeBadgeClickPosted + 1, '真实不可配置 getter 徽标点击须上报 picker:edit-annotation');
   assert.equal(result.lastPosted.msg.type, 'picker:edit-annotation');
   assert.equal(result.lastPosted.msg.annotationId, ANNOT_ID);
 
