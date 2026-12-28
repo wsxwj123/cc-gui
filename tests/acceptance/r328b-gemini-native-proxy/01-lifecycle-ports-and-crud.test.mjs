@@ -369,7 +369,7 @@ test('T04 新增内置预设 gemini-native 价目接入、type="gemini" 完整 C
   });
   assert.equal(msg.status, 200);
 
-  // 仅筛选 .claude-gui 下真实敏感落盘文件（凭据文件、含密钥/上游地址/签名的状态或索引文件、POSIX 0600 文件），避免误扫公开缓存
+  // 仅筛选 .claude-gui 下真实敏感落盘文件（凭据文件、含密钥/上游地址/签名的状态或索引文件），避免误扫 prefs.json 等非敏感文件或公开缓存
   const credBase = path.basename(srv.customProvidersPath).toLowerCase();
   const sensitiveMarkers = [secretMain, up.baseURL, 'sig-t04-secret-token'];
   const files = fs.readdirSync(srv.cguiDir).filter((f) => {
@@ -378,7 +378,6 @@ test('T04 新增内置预设 gemini-native 价目接入、type="gemini" 完整 C
     const st = fs.statSync(full);
     if (!st.isFile()) return false;
     if (f.toLowerCase() === credBase) return true;
-    if (process.platform !== 'win32' && (st.mode & 0o777) === 0o600) return true;
     const content = fs.readFileSync(full, 'utf8');
     return sensitiveMarkers.some((m) => content.includes(m));
   });
